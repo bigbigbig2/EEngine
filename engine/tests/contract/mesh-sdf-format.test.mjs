@@ -142,7 +142,7 @@ test("native cook writes a mesh SDF section that both pack validators accept", a
   const out = join(root, ".local/mesh-sdf-format/pack");
   rmSync(out, { recursive: true, force: true });
   const source = join(root, "validation/public/assets/eengine/glb-web-product-v1.glb");
-  const cook = spawnSync(cooker, [source, "--out", out, "--threads", "4"], { encoding: "utf8", windowsHide: true, timeout: 180_000 });
+  const cook = spawnSync(cooker, [source, "--out", out, "--threads", "4", "--pack-format", "6"], { encoding: "utf8", windowsHide: true, timeout: 180_000 });
   assert.equal(cook.status, 0, cook.error?.message ?? cook.stdout + cook.stderr);
   const evidence = JSON.parse(cook.stdout.trim().split("\n").at(-1));
   assert.ok(evidence.sdfBricks > 0 && evidence.sdfPages > 0 && evidence.sdfCompressedBytes > 0);
@@ -223,7 +223,7 @@ test("native domain-list cook resolves MASK through the coverage column", async 
   if (oracle.skip) return t.skip(`原生编译器不可用：${oracle.skip}`);
   const { out } = oracle;
   const domain = join(out, "mask-quad.oelod");
-  const cook = spawnSync(cooker, [join(out, "mask-quad.ocanon"), "--domain-output", domain, "--threads", "2"], {
+  const cook = spawnSync(cooker, [join(out, "mask-quad.ocanon"), "--domain-output", domain, "--threads", "2", "--pack-format", "6"], {
     encoding: "utf8",
     windowsHide: true,
     timeout: 120_000
@@ -236,7 +236,7 @@ test("native domain-list cook resolves MASK through the coverage column", async 
     const list = join(out, `domains-${coverage === "-" ? "none" : coverage}.txt`);
     const column = coverage === "-" ? "-" : join(out, `mask-${coverage}.ecov`);
     writeFileSync(list, `0\t${bytes}\t1\t${column}\t${domain}\n`);
-    const run = spawnSync(cooker, [list, "--domain-list", "1", "--out", dir, "--threads", "2"], {
+    const run = spawnSync(cooker, [list, "--domain-list", "1", "--out", dir, "--threads", "2", "--pack-format", "6"], {
       encoding: "utf8",
       windowsHide: true,
       timeout: 120_000
@@ -291,7 +291,7 @@ test("P1-2: OEGPACK 7 domain list keeps the OEGPACK 6 mesh SDF (MASK, scale, ded
   const v4 = join(out, "p12-domain.oelod"), v5 = join(out, "p12-domain-v5.oelod"), plain = join(out, "p12-plain.oelod");
   const domainRun = run([join(out, "mask-quad.ocanon"), "--domain-output", v4, "--pack-format", "7",
     "--domain-output-v5", v5, "--max-instance-scale", String(scale), "--threads", "2"]);
-  run([join(out, "mask-quad.ocanon"), "--domain-output", plain, "--threads", "2"]);
+  run([join(out, "mask-quad.ocanon"), "--domain-output", plain, "--threads", "2", "--pack-format", "6"]);
   assert.equal(sha(readFileSync(v4)), sha(readFileSync(plain)), "the V7 cook must leave the V4 domain byte-identical");
   assert.equal(readFileSync(v5).subarray(0, 8).toString("latin1"), "OELOD005");
   // §3.5: largest q = 2^k with √3/2·q ≤ 0.125 mm / 2.5.
@@ -327,7 +327,7 @@ test("P1-2: OEGPACK 7 domain list keeps the OEGPACK 6 mesh SDF (MASK, scale, ded
       writeFileSync(list, rows.map(([s, c]) => format === 6
         ? `0\t${b4}\t${s}\t${c}\t${v4}`
         : `0\t${b4}\t${s}\t${c}\t0\t${b5}\t${v5}\t${v4}`).join("\n") + "\n");
-      const evidence = run([list, "--domain-list", "1", "--out", dir, "--threads", "2", ...(format === 7 ? ["--pack-format", "7"] : [])]);
+      const evidence = run([list, "--domain-list", "1", "--out", dir, "--threads", "2", "--pack-format", String(format)]);
       const file = readdirSync(dir).find((f) => f.endsWith(".oegpack"));
       const validate = spawnSync(cooker, ["validate", join(dir, file)], { encoding: "utf8", windowsHide: true, timeout: 300_000 });
       assert.equal(validate.status, 0, validate.stdout + validate.stderr);

@@ -63,7 +63,7 @@ function sectionWithoutOffsets(bytes, assetCount) {
 
 test("decision (28): V6 and V7 carry the same mesh SDF section and pages", { timeout: 300_000 }, async (t) => {
   if (!existsSync(cooker)) return t.skip("native cooker not built");
-  const v6 = cook("v6", []);
+  const v6 = cook("v6", ["--pack-format", "6"]);
   const v7 = cook("v7", ["--pack-format", "7", "--position-step-log2", String(STEP)]);
   const p6 = await openOegPackV6(source(v6.bytes));
   const p7 = await openOegPackV7(source(v7.bytes));

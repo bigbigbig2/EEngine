@@ -394,7 +394,7 @@ export async function compileOfflineGeometry(options) {
                                 "--max-instance-scale",
                                 String(lodFormat(task).maxInstanceScale)
                               ]
-                            : []),
+                            : ["--pack-format", String(packFormat)]),
                           "--memory-limit",
                           String(workerBytes),
                           "--domain-bytes",

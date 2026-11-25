@@ -27,7 +27,7 @@ function walk(dir) {
 
 function cookOne(name, src, pack) {
   return new Promise((resolve, reject) => {
-    const child = spawn(cooker, [join(root, src), "--out", pack, "--threads", "8"], { windowsHide: true });
+    const child = spawn(cooker, [join(root, src), "--out", pack, "--threads", "8", "--pack-format", "6"], { windowsHide: true });
     let log = "";
     child.stdout.on("data", (d) => { log = (log + d).slice(-4000); });
     child.stderr.on("data", (d) => { log = (log + d).slice(-4000); });

@@ -18,7 +18,7 @@ installGeometryZstdNodeHost();
 const root=await mkdtemp(join(tmpdir(),"eengine-oeg5-"));
 const input=join(root,"source.glb");await writeFile(input,buildFixtureGlb());
 function cook(name,threads=1,extra=[]) {
- const output=join(root,name),run=spawnSync(NATIVE_COOKER_PATH,[input,"--out",output,"--threads",String(threads),...extra],{encoding:"utf8",windowsHide:true});
+ const output=join(root,name),run=spawnSync(NATIVE_COOKER_PATH,[input,"--out",output,"--threads",String(threads),"--pack-format","6",...extra],{encoding:"utf8",windowsHide:true});
  assert.equal(run.status,0,run.stderr);return output;
 }
 async function packs(output) {

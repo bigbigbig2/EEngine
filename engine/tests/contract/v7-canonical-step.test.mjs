@@ -56,6 +56,6 @@ test("M2-1c-i: canonical input cooks to OEGPACK 7 and validates; explicit step m
   for (const bad of [["--position-step-log2", "1"], ["--position-step-log2", "-41"], ["--position-step-log2", "-3x"]]) {
     assert.notEqual(cook("bad", bad).r.status, 0, `${bad.join(" ")} must be rejected`);
   }
-  const v6 = spawnSync(cooker, [input, "--out", join(out, "v6"), "--canonical-input", "1", "--position-step-log2", "-10"], { encoding: "utf8" });
+  const v6 = spawnSync(cooker, [input, "--out", join(out, "v6"), "--canonical-input", "1", "--pack-format", "6", "--position-step-log2", "-10"], { encoding: "utf8" });
   assert.notEqual(v6.status, 0, "--position-step-log2 without --pack-format 7 must be rejected");
 });

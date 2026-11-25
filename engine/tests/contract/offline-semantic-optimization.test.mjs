@@ -40,7 +40,7 @@ async function compile(name, options = {}) {
     output = join(root, name);
   await writeFile(input, offlineSemanticFixture(options).glb);
   const catalog = await readOfflineCatalog(input);
-  const compiled = await compileOfflineGeometry({ input, output, catalog, cas: join(root, "cas") });
+  const compiled = await compileOfflineGeometry({ input, output, catalog, cas: join(root, "cas"), ...(options?.packFormat ? { packFormat: options.packFormat } : {}) });
   return { input, output, catalog, compiled };
 }
 
@@ -350,17 +350,17 @@ test("changing one primitive rebuilds assembly but reuses sibling LOD domains", 
     await writeFile(domain, corrupt);
     await writeFile(list, `0\t${corrupt.length}\t1\t-\t${domain}\n`);
     await assert.rejects(
-      runNative(NATIVE_COOKER_PATH, [list, "--domain-list", "1", "--out", join(root, "rejected")]),
+      runNative(NATIVE_COOKER_PATH, [list, "--domain-list", "1", "--out", join(root, "rejected"), "--pack-format", "6"]),
       /cooked domain/i
     );
   }
 });
 
 test("domain capacity admits oversized singletons without changing LOD bytes and rejects cached oversize inputs", async () => {
-  const a = await compile("domain-capacity");
+  const a = await compile("domain-capacity", { packFormat: 6 });
   const smallest = Math.min(...a.compiled.jobs.map((job) => job.lodBytes));
   const largest = Math.max(...a.compiled.jobs.map((job) => job.lodBytes));
-  const common = { input: a.input, catalog: a.catalog, cas: join(root, "cas") };
+  const common = { input: a.input, catalog: a.catalog, cas: join(root, "cas"), packFormat: 6 };
   const b = await compileOfflineGeometry({
     ...common,
     output: join(root, "domain-singletons"),
@@ -386,7 +386,7 @@ test("domain capacity admits oversized singletons without changing LOD bytes and
     const worker = await pool.acquire(budget);
     try {
       await worker.run([...sourceArgs, "--prepare-only", "1", "--memory-limit", String(budget)]);
-      return await worker.run([a.input, "--prepared", "1", "--domain-output", target,
+      return await worker.run([a.input, "--prepared", "1", "--domain-output", target, "--pack-format", "6",
         ...(capacity === undefined ? [] : ["--domain-bytes", String(capacity)]), "--memory-limit", String(budget)]);
     } finally { worker.release(); await pool.close(); }
   };
@@ -403,9 +403,9 @@ test("domain capacity admits oversized singletons without changing LOD bytes and
   // Columns: offset, bytes, largest instance scale (mesh SDF resolution), MASK coverage, absolute path.
   const list = join(root, "domain-capacity-list.txt"), extent = "0\t" + bytes + "\t1\t-\t" + exact + "\n";
   await writeFile(list, extent);
-  await assert.rejects(runNative(NATIVE_COOKER_PATH, [list, "--domain-list", "1", "--out", join(root, "domain-reader-rejected"), "--domain-bytes", String(bytes - 1)]), /Prototype cooked input exceeds domain capacity/);
+  await assert.rejects(runNative(NATIVE_COOKER_PATH, [list, "--domain-list", "1", "--out", join(root, "domain-reader-rejected"), "--pack-format", "6", "--domain-bytes", String(bytes - 1)]), /Prototype cooked input exceeds domain capacity/);
   await writeFile(list, extent + extent);
-  await assert.rejects(runNative(NATIVE_COOKER_PATH, [list, "--domain-list", "1", "--out", join(root, "domain-sum-rejected"), "--domain-bytes", String(bytes)]), /Prototype cooked input exceeds domain capacity/);
+  await assert.rejects(runNative(NATIVE_COOKER_PATH, [list, "--domain-list", "1", "--out", join(root, "domain-sum-rejected"), "--pack-format", "6", "--domain-bytes", String(bytes)]), /Prototype cooked input exceeds domain capacity/);
 
 });
 
@@ -555,7 +555,7 @@ for (const smooth of [false, true]) test(`all six live streams preserve leaf att
     document.meshes[0].primitives[0].attributes.COLOR_0 = accessor(new Float32Array(colors), "VEC4");
   }).glb);
   const catalog = await readOfflineCatalog(input),
-    compiled = await compileOfflineGeometry({ input, output, catalog, cas: join(root, "cas") });
+    compiled = await compileOfflineGeometry({ input, output, catalog, cas: join(root, "cas"), packFormat: 6 });
   assert.equal(compiled.jobs[0].cookAttributeMask, 63);
   // Independent source GLB accessor oracle, not a retired canonical CAS file.
   const source = await readFile(input), jsonBytes = source.readUInt32LE(12);
