@@ -173,7 +173,7 @@ test("activation wait reports a rejected descriptor instead of polling forever",
   try {
     await coordinator.open("https://example.test/invalid-activation.glb");
     coordinator.grantOutputCredits(2, PAGE_BYTES * 2);
-    await assert.rejects(consumeActivationCut(coordinator, product), /Noncanonical compact geometry/);
+    await assert.rejects(consumeActivationCut(coordinator, product), /Noncanonical quantized geometry format/);
   } finally { coordinator.dispose(); }
 });
 
