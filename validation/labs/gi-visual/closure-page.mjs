@@ -119,6 +119,34 @@ export function installClosure() {
       const fractions = Object.fromEntries(Object.entries(counts).map(([k, v]) => [k, +(v / count).toFixed(4)]));
       return { rays: count, counts, fractions };
     },
+    /** GI trace stats of the last submitted frame (world_resolve rays that entered the
+     * world trace): totals and 64-bin step/sample histograms. Needs pipelines built with
+     * trace stats (walk-timing --trace-stats); all zero otherwise. Diagnostics readback. */
+    async traceStats() {
+      const current = screen();
+      if (!current) return null;
+      const { work, traceStatsOffset } = current.diagnosticResources;
+      const words = 4 + 2 * 64;
+      const staging = renderer.device.createBuffer({ size: words * 4, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+      const encoder = renderer.device.createCommandEncoder();
+      encoder.copyBufferToBuffer(work, traceStatsOffset, staging, 0, words * 4);
+      renderer.device.queue.submit([encoder.finish()]);
+      await staging.mapAsync(GPUMapMode.READ);
+      const u = new Uint32Array(staging.getMappedRange().slice(0));
+      staging.destroy();
+      const rays = u[0];
+      const percentile = (offset, q) => {
+        let seen = 0;
+        for (let bin = 0; bin < 64; bin++) {
+          seen += u[offset + bin];
+          if (seen >= q * rays) return bin;
+        }
+        return 63;
+      };
+      return { rays, meanSteps: rays ? u[1] / rays : 0, meanSamples: rays ? u[2] / rays : 0, meanRestarts: rays ? u[3] / rays : 0,
+        p50Steps: percentile(4, 0.5), p95Steps: percentile(4, 0.95), p50Samples: percentile(68, 0.5), p95Samples: percentile(68, 0.95),
+        stepHistogram: [...u.subarray(4, 68)], sampleHistogram: [...u.subarray(68, 132)] };
+    },
     /** GiRenderer.cost snapshot: frameDispatches is a formula (GiRenderer.ts cost), not measured. */
     cost() {
       const c = gv.giEvidence();

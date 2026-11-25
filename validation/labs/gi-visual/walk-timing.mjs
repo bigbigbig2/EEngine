@@ -47,6 +47,11 @@ try {
       log("console-error", { text: message.text().slice(0, 600) });
     }
   });
+  // --trace-stats: GI screen pipelines count world trace steps (diagnostics; GiScreen.ts
+  // reads the global when it builds pipelines). Timings of such a run carry the counters.
+  if (args.includes("--trace-stats")) {
+    await page.addInitScript(() => { globalThis.__EENGINE_GI_TRACE_STATS__ = true; });
+  }
   await page.goto(`${lab.origin}/integrated/sponza/?performanceCapture=1&renderScale=1`, { waitUntil: "domcontentloaded", timeout: 180000 });
   const loadStarted = Date.now();
   for (;;) {
@@ -90,6 +95,12 @@ try {
     await closure("walkPose", name);
     await gv("settle", { frames: 90 });
     const t = await closure("walkTiming", name, frames, dt);
+    if (args.includes("--trace-stats")) {
+      const traceStats = await closure("traceStats");
+      summary.traceStats = { ...(summary.traceStats ?? {}), [name]: traceStats };
+      const { stepHistogram, sampleHistogram, ...brief } = traceStats ?? {};
+      log("trace-stats", { name, ...brief });
+    }
     const top = Object.entries(t.scopes).map(([id, v]) => ({ id, name: scopeName[id] ?? id, ...v }))
       .sort((a, b) => b.p95 - a.p95).slice(0, 18);
     const gi = Object.entries(t.scopes).filter(([id]) => /^GI/.test(scopeName[id] ?? "")).reduce((sum, [, v]) => sum + v.p50, 0);

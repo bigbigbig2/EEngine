@@ -10,6 +10,7 @@ import {
   GI_SCREEN_PROBE_HISTORY,
   GI_SCREEN_PROBE_REGIONS,
   GI_SCREEN_STAGES,
+  GI_TRACE_STATS_WORDS,
   giRadianceCaptureWgsl,
   giRadianceClampLuminance,
   giScreenWgsl,
@@ -104,7 +105,8 @@ export function planGiScreenCapacity(width: number, height: number, policy: GiSc
   // counter, one ray index per possible hit and one side cache claim per slot.
   const probeBytes =
     (GI_SCREEN_PROBE_REGIONS.setup * probeCount + traceBatches * activeColumns * activeRows) * GI_SCREEN_ABI.probeBytes;
-  const workBytes = 4 * (1 + raysPerFrame + probeCount);
+  // Tail: GI trace stats words (diagnostics; written only by trace-stats pipelines).
+  const workBytes = 4 * (1 + raysPerFrame + probeCount + GI_TRACE_STATS_WORDS);
   // Rays: per-ray result plus the drawn direction / importance weight (W6 S4b).
   const rayBytes = 2 * raysPerFrame * GI_SCREEN_ABI.rayBytes;
   const bufferBytes = GI_SCREEN_ABI.frameBytes + rayBytes + probeBytes + workBytes;
@@ -212,11 +214,22 @@ const CAPTURE_LAYOUT: readonly GPUBindGroupLayoutEntry[] = [
 
 const pipelineCache = new WeakMap<GPUDevice, Map<string, Promise<ScreenPipelines>>>();
 
+/** GI trace stats (diagnostics, default off): pipelines built after this is set count
+ * world trace steps/samples/restarts into the screen work tail. Never on in production. */
+let giTraceStatsEnabled = false;
+
+export function setGiTraceStats(enabled: boolean): void {
+  giTraceStatsEnabled = enabled;
+}
+
 function screenPipelines(lighting: GiWorldLighting): Promise<ScreenPipelines> {
   const device = lighting.device;
   const variant = lighting.environmentVariant;
   const layouts = lighting.screenLayouts;
-  const key = `${variant.physical}/${variant.clouds}`;
+  // Labs enable it before the page builds its pipelines (an init script sets the global).
+  const traceStats =
+    giTraceStatsEnabled || (globalThis as { __EENGINE_GI_TRACE_STATS__?: unknown }).__EENGINE_GI_TRACE_STATS__ === true;
+  const key = `${variant.physical}/${variant.clouds}/${traceStats}`;
   let perDevice = pipelineCache.get(device);
   if (perDevice === undefined) {
     perDevice = new Map();
@@ -232,7 +245,7 @@ function screenPipelines(lighting: GiWorldLighting): Promise<ScreenPipelines> {
     });
     const module = device.createShaderModule({
       label: "GI/screen probes",
-      code: giScreenWgsl(variant.physical, variant.clouds)
+      code: giScreenWgsl(variant.physical, variant.clouds, traceStats)
     });
     const captureLayout = device.createPipelineLayout({
       label: "GI/radiance capture",
@@ -391,7 +404,8 @@ export class GiScreen extends GiGpuOwner {
         capacity.probeBytes,
         GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
       );
-      this.work = this.allocate("screen hit queue", capacity.workBytes, GPUBufferUsage.STORAGE);
+      // COPY_SRC: trace stats tail readback (diagnostics only); frames never read it back.
+      this.work = this.allocate("screen hit queue", capacity.workBytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
       const texture = (
         label: string,
         format: GPUTextureFormat = "rgba16float",
@@ -486,8 +500,19 @@ export class GiScreen extends GiGpuOwner {
     readonly rays: GPUBuffer;
     readonly reconstructed: GPUTexture;
     readonly radianceHistory: GPUTexture;
+    readonly work: GPUBuffer;
+    /** Byte offset of the GI trace stats tail in `work` (GI_TRACE_STATS_WORDS u32). */
+    readonly traceStatsOffset: number;
   } {
-    return { probes: this.probes, rays: this.rays, reconstructed: this.reconstructed, radianceHistory: this.radianceHistory };
+    const probeCount = this.capacity.probeColumns * this.capacity.probeRows;
+    return {
+      probes: this.probes,
+      rays: this.rays,
+      reconstructed: this.reconstructed,
+      radianceHistory: this.radianceHistory,
+      work: this.work,
+      traceStatsOffset: 4 * (1 + this.capacity.raysPerFrame + probeCount)
+    };
   }
 
   /** GI U1 diagnostics: whether the next encoded frame reads a captured radiance history. */

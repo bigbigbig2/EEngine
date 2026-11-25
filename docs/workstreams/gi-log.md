@@ -51,3 +51,8 @@ verifies:
 - 事故：上一块 `git worktree remove --force` 穿过 junction 删掉主仓库 .local/assets 与 .local/audit。重建范围：只重 cook Sponza，并 fetch extreme-web-asset 源（Spark kernel，只克隆不构建）；其他资产不重建。
 - Sponza release 46 个 product 全带 SDF；世界端不常驻根因为空闲实例槽零 affine 触发 singular，修为跳过非 Active 槽（`905de72d`）。residentBricks 51447，worldHit 0.077。
 - oracle：7/9 过；sun-bounce 20 项照旧失败（非世界端根因）；gi-screen 收敛 15 帧 > 8（修前直接抛错）。test:node 68 失败、无 GI。
+
+## 2026-11-25 c5d-1：世界追踪步数计数
+
+- 诊断计数缓冲（默认关）实测：均值 10.9 步、P95 38、1.05 采样/步、0.27 重启；根因修正为长尾发散 + 8 角读，非重复采样。
+

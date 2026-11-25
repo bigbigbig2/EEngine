@@ -222,7 +222,13 @@ const GI_RADIANCE_DEPTH_SLOPE = 0.03;
  * passed behind it. Fixed algorithm constant, not a quality setting. */
 export const GI_SCREEN_HIT_THICKNESS = Object.freeze({ base: 0.15, slope: 0.02 });
 
-export function giScreenWgsl(physical: boolean, clouds: boolean): string {
+/** Words of the GI trace stats tail of the screen work buffer (gi_trace_stats_record):
+ * four totals plus a 64-bin step and a 64-bin sample histogram. */
+export const GI_TRACE_STATS_WORDS = 4 + 2 * 64;
+
+/** traceStats: diagnostics only (world_resolve counts steps/samples/restarts per
+ * world-traced ray); production pipelines are built with false. */
+export function giScreenWgsl(physical: boolean, clouds: boolean, traceStats = false): string {
   const environment = giWorldEnvironmentWgsl(physical, clouds);
   return /* wgsl */ `
 const PI: f32 = 3.141592653589793;
@@ -956,10 +962,38 @@ fn gi_world_trace_from_surface(start: vec3f, direction: vec3f, normal: vec3f, t_
   if (hit.status == GI_TRACE_HIT && hit.t < 2.0 * h &&
       dot(gi_world_normal(hit.level, start + direction * hit.t), normal) > 0.5) {
     let skip = hit.t + h;
+    let first = hit;
     hit = gi_world_trace_continued(start + direction * skip, direction, max(t_max - skip, 0.0), seed);
     hit.t += skip;
+    hit.steps += first.steps;
+    hit.samples += first.samples;
+    hit.restarts += first.restarts + 1u;
   }
   return hit;
+}
+
+// GI trace stats (diagnostics, off in production: GI_TRACE_STATS is a compile-time
+// constant and the pipelines are only built with it on by giScreenTraceStats(true)).
+// Tail of screen_work after the side cache claims: [0] traced rays, [1] steps,
+// [2] samples, [3] restarts, [4..4+64) step histogram, [68..68+64) sample histogram.
+const GI_TRACE_STATS: bool = ${traceStats ? "true" : "false"};
+const GI_TRACE_STATS_BINS: u32 = 64u;
+
+fn gi_trace_stats_base() -> u32 {
+  return 1u + gi_ray_count() + frame.size.z * frame.size.w;
+}
+
+fn gi_trace_stats_record(hit: GiTraceResult) {
+  if (!GI_TRACE_STATS) {
+    return;
+  }
+  let base = gi_trace_stats_base();
+  atomicAdd(&screen_work[base], 1u);
+  atomicAdd(&screen_work[base + 1u], hit.steps);
+  atomicAdd(&screen_work[base + 2u], hit.samples);
+  atomicAdd(&screen_work[base + 3u], hit.restarts);
+  atomicAdd(&screen_work[base + 4u + min(hit.steps, GI_TRACE_STATS_BINS - 1u)], 1u);
+  atomicAdd(&screen_work[base + 4u + GI_TRACE_STATS_BINS + min(hit.samples, GI_TRACE_STATS_BINS - 1u)], 1u);
 }
 
 // rays[]: [0, count) per-ray result (radiance, GI_SCREEN_RAY_CLASS), [count, 2 count)
@@ -1108,6 +1142,10 @@ fn probe_setup(@builtin(global_invocation_id) id: vec3u) {
   if (id.x == 0u) {
     atomicStore(&screen_work[0], 0u);
   }
+  // GI trace stats: per-frame counters (diagnostics only), cleared before world_resolve.
+  if (GI_TRACE_STATS && id.x < 4u + 2u * GI_TRACE_STATS_BINS) {
+    atomicStore(&screen_work[gi_trace_stats_base() + id.x], 0u);
+  }
   if (id.x >= gi_trace_slots()) {
     return;
   }
@@ -1216,6 +1254,7 @@ fn world_resolve(@builtin(global_invocation_id) id: vec3u) {
   let lift = 1.5 * h * (1.0 - saturate(pending.x / (3.0 * h)));
   let start = probe.origin + probe.direction * pending.x + probe.normal * lift;
   let world = gi_world_trace_from_surface(start, probe.direction, probe.normal, frame.forward.w, seed);
+  gi_trace_stats_record(world);
   let end = start + probe.direction * world.t;
   if (world.status == GI_TRACE_HIT) {
     // P2-3 (design 5.4): the hit point lit by last frame's radiance, depth-validated

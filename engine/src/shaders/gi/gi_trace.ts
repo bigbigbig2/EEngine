@@ -74,6 +74,11 @@ struct GiTraceResult {
   level: u32,
   // 1 when the ray was answered by a coarser level because a brick was pending.
   fallback: u32,
+  // Diagnostics (GI trace stats): field samples taken (gi_world_sample calls of the
+  // step loop, climbs and descents included) and trace restarts (continued level,
+  // surface skip). Free to compute; only written out when trace stats are enabled.
+  samples: u32,
+  restarts: u32,
 }
 
 const GI_SAMPLE_OK: u32 = 0u;
@@ -183,6 +188,8 @@ fn gi_world_trace_continued(origin: vec3f, direction: vec3f, t_max: f32, seed: u
     var next = gi_world_trace_level(origin + direction * start, direction, max(t_max - start, 0.0), seed, coarse);
     next.t += start;
     next.steps += hit.steps;
+    next.samples += hit.samples;
+    next.restarts = hit.restarts + 1u;
     next.fallback = max(next.fallback, hit.fallback);
     hit = next;
   }
@@ -190,7 +197,8 @@ fn gi_world_trace_continued(origin: vec3f, direction: vec3f, t_max: f32, seed: u
 }
 
 fn gi_world_trace_level(origin: vec3f, direction: vec3f, t_max: f32, seed: u32, first_level: u32) -> GiTraceResult {
-  var result = GiTraceResult(GI_TRACE_EXHAUSTED, 0.0, 0u, first_level, 0u);
+  var result = GiTraceResult(GI_TRACE_EXHAUSTED, 0.0, 0u, first_level, 0u, 0u, 0u);
+  var samples = 0u;
   let max_steps = gi_world.grid.z;
   let levels = gi_world.grid.x;
   var t = 0.0;
@@ -210,12 +218,14 @@ fn gi_world_trace_level(origin: vec3f, direction: vec3f, t_max: f32, seed: u32, 
     steps++;
     let p = origin + direction * t;
     var s = gi_world_sample(level, p);
+    samples++;
     while (s.status != GI_SAMPLE_OK && level + 1u < levels) {
       if (s.status == GI_SAMPLE_PENDING) {
         fallback = 1u;
       }
       level++;
       s = gi_world_sample(level, p);
+      samples++;
     }
     var v = gi_world_voxel_size(level);
     // Near a surface on a climbed level: descend while the finer level holds p, so a hit
@@ -224,6 +234,7 @@ fn gi_world_trace_level(origin: vec3f, direction: vec3f, t_max: f32, seed: u32, 
     // confirm hits on the finest composed level, or its coarse d < v seals slits.
     while (s.status == GI_SAMPLE_OK && level > 0u && s.d < 2.0 * v) {
       let finer = gi_world_sample(level - 1u, p);
+      samples++;
       if (finer.status != GI_SAMPLE_OK) {
         break;
       }
@@ -261,6 +272,7 @@ fn gi_world_trace_level(origin: vec3f, direction: vec3f, t_max: f32, seed: u32, 
   result.steps = steps;
   result.level = level;
   result.fallback = fallback;
+  result.samples = samples;
   return result;
 }
 `;
