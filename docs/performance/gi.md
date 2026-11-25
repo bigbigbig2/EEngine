@@ -528,3 +528,5 @@ V4 的数字不能用：不写反馈时页面得不到使用标记，截图清�
 - 新增诊断计数：`world_resolve` 对进入世界追踪的射线累计 steps / samples（`gi_world_sample` 调用，含上爬下探）/ restarts（continued + 跳过自表面），写到 screen_work 尾部 132 个字（4 个合计 + 两组 64 格直方图）。生产默认关：`GI_TRACE_STATS` 是编译期常量，只有 `setGiTraceStats(true)` 或 lab 的 `walk-timing --trace-stats` 才建开启的管线。
 - 实测（开计数、无探针）：世界追踪射线 75 934 条/帧；步数均值 10.87、P50 6、P95 38；采样均值 11.43（≈1.05 次/步）；重启均值 0.27。开计数时 242 P50 23.43 / P95 26.37 ms（原子操作额外开销，不作基线）。
 - 修正 c5a 根因：上爬下探重复采样只占约 5%，不是主因；“每步只采样一次”“合并重启”预期收益很小。成本在长尾：P95 38 步，是均值的 3.5 倍，同一 warp 内的发散让整组按最长射线计时。另一部分在每次采样的 8 角随机读。下一步改为优先压缩 pending 队列并间接 dispatch，减少空 lane，再处理长尾。
+
+- c5f-1 (47891d6d)：world_resolve 改为压缩队列+间接 dispatch。242 无计数 arcade P50 18.61→14.7–18.1 ms，P95 21.61→24.8–29.6 ms（P95 变差，噪声大）；equivalence/toggle/light-change 过，sun-bounce 20 项同前，gi-screen floor 0.0394。无探针无计数。
