@@ -106,7 +106,7 @@ export interface InstancePatchBatch {
 }
 
 /** Structural subset implemented by GPUCommandContext and browser evidence commands. */
-export interface GpuSceneCommand {
+interface GpuSceneCommand {
   readonly device: GPUDevice;
   readonly closed?: boolean;
   readonly gpuDone: Promise<void>;
@@ -158,7 +158,7 @@ export interface InstancePatchResult {
   readonly density: number;
 }
 
-export interface GpuSceneEvidence {
+interface GpuSceneEvidence {
   readonly schemaVersion: 2;
   readonly abiVersion: number;
   readonly recordStride: number;
@@ -272,7 +272,7 @@ const U32_MAX = 0xffffffff;
 const NEVER_PATCHED_FRAME = U32_MAX;
 
 /** Public semantic flags accepted by InstanceSource; byte layout stays internal. */
-export const INSTANCE_SOURCE_FLAGS = GPU_INSTANCE_FLAGS;
+const INSTANCE_SOURCE_FLAGS = GPU_INSTANCE_FLAGS;
 
 /**
  * Unique owner of physical instance records and per-world active-slot domains.

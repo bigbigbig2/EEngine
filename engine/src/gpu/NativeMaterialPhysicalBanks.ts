@@ -4,7 +4,7 @@ import type { CompiledAppearanceGraph } from "../material/AppearanceGraphCompile
 import type { Texture } from "../texture/Texture.js";
 import type { TextureSurfacePublication } from "./TextureSurfacePublication.js";
 
-export interface NativePhysicalTextureBank {
+interface NativePhysicalTextureBank {
   readonly segment: number;
   readonly view: GPUTextureView;
 }
@@ -16,7 +16,7 @@ export interface NativeMaterialPhysicalBankProfile {
   readonly slots: ReadonlyMap<number, number>;
 }
 
-export interface NativeMaterialBankRequirement {
+interface NativeMaterialBankRequirement {
   readonly banks: readonly NativePhysicalTextureBank[];
   readonly limit: number;
 }

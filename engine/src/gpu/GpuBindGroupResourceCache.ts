@@ -87,7 +87,7 @@ interface TupleNode<TValue extends object> {
   value: TValue | undefined;
 }
 
-export interface GpuBindGroupResourceCacheEvidence {
+interface GpuBindGroupResourceCacheEvidence {
   readonly requestCount: number;
   readonly creationCount: number;
 }

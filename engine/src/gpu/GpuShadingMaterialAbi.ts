@@ -8,7 +8,7 @@ import { GPU_SHADING_PROGRAM_COUNT } from "./GpuShadingProgramAbi.js";
 import { GPU_CLOSURE_MATERIAL_STRIDE, GPU_CLOSURE_MATERIAL_WGSL } from "./GpuClosureMaterialAbi.js";
 
 export const GPU_SHADING_MATERIAL_ABI_VERSION = 8;
-export const GPU_SHADING_MATERIAL_HEADER_STRIDE = 48;
+const GPU_SHADING_MATERIAL_HEADER_STRIDE = 48;
 export const GPU_SHADING_MATERIAL_RECORD_STRIDE =
   GPU_SHADING_MATERIAL_HEADER_STRIDE + GPU_MATERIAL_VISIBILITY_RECORD_STRIDE + GPU_CLOSURE_MATERIAL_STRIDE;
 export const GPU_SHADING_TEXTURE_ROUTE_STRIDE = 32;
@@ -32,7 +32,7 @@ export const GPU_SHADING_MATERIAL_HEADER_OFFSETS = Object.freeze({
   samplingSignature: 36,
 } as const);
 
-export interface GpuShadingMaterialRecordHeader {
+interface GpuShadingMaterialRecordHeader {
   readonly programId: number;
   readonly textureBindingSetId: number;
   readonly materialGeneration: number;
@@ -43,7 +43,7 @@ export interface GpuShadingMaterialRecordHeader {
   readonly featureMask?: number;
 }
 
-export interface GpuShadingTextureRouteRecord {
+interface GpuShadingTextureRouteRecord {
   readonly textureRef: number;
   readonly textureGeneration: number;
   readonly publicationRevision: number;

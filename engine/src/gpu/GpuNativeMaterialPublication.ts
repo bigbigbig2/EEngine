@@ -53,7 +53,7 @@ export interface NativeMaterialPublicationSource {
   }>;
 }
 
-export interface NativeMaterialPublishedEntry {
+interface NativeMaterialPublishedEntry {
   readonly materialSlot: number;
   readonly constantBase: number;
   readonly programIndex: number;
@@ -64,12 +64,12 @@ export interface NativeMaterialPublishedEntry {
   readonly valueRevision: number;
 }
 
-export interface NativeMaterialExecutionBin {
+interface NativeMaterialExecutionBin {
   readonly programIndex: number;
   readonly bindingSet: number;
 }
 
-export interface NativeRasterClass {
+interface NativeRasterClass {
   readonly hashed?: boolean;
   readonly sides: number;
   /** Class zero is universal OPAQUE and has no material evaluator/resources. */
@@ -79,7 +79,7 @@ export interface NativeRasterClass {
   readonly frameInputs: Float32Array<ArrayBuffer>;
 }
 
-export interface NativeTransparentRoute {
+interface NativeTransparentRoute {
   readonly program: NativeMaterialProgram;
   readonly descriptor: AppearanceRenderDescriptor;
   readonly materialEntries: readonly GPUBindGroupEntry[];
@@ -91,7 +91,7 @@ export interface NativeTransparentRoute {
 
 /** Pins immutable constants/programs while an already encoded query finishes.
  * Texture allocations are retained independently by their residency owner. */
-export interface NativeMaterialQueryLease {
+interface NativeMaterialQueryLease {
   readonly valid: boolean;
   readonly publication: GpuNativeMaterialPublication;
   release(): void;
@@ -109,7 +109,7 @@ struct NativeRasterDirectoryEntry {
 
 /** Slot-indexed 32B Native directory. Revisions are publication-owned fields. */
 export const NATIVE_MATERIAL_DIRECTORY_WORDS = FINAL_PIXEL_DIRECTORY_WORDS;
-export const NATIVE_RASTER_DIRECTORY_WORDS = 4;
+const NATIVE_RASTER_DIRECTORY_WORDS = 4;
 export const NATIVE_MATERIAL_RASTER_CONSTANT_WORDS = 2;
 export const NATIVE_MATERIAL_DIRECTORY_WGSL = FINAL_PIXEL_DIRECTORY_WGSL;
 

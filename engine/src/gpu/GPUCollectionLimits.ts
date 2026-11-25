@@ -6,7 +6,7 @@ import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import type { GPUBufferAllocator } from "./GPUBufferAllocator.js";
 import { recordGpuReadback, submitGpuCommands, writeGpuBuffer } from "./GpuQueueEvidence.js";
 
-export enum GPUCollectionKind {
+enum GPUCollectionKind {
   Meshes = 0,
   Meshlets = 1,
   ObjectPropertyReference = 2,
@@ -20,7 +20,7 @@ const COLLECTION_ELEMENT_BYTES: Readonly<Record<GPUCollectionKind, number>> = {
   [GPUCollectionKind.ObjectPropertyReference]: 2 * Uint32Array.BYTES_PER_ELEMENT,
 };
 
-export class GPUCollectionStatistics {
+class GPUCollectionStatistics {
   readonly stat_buffer: GPUBuffer;
   private readonly cursors: Uint32Array;
   private readonly records: Uint32Array;

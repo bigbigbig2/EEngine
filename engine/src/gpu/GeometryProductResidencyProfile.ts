@@ -2,20 +2,20 @@ import { OEGPACK_V4_PAGE_BYTES } from "../assets/GeometryAbiV4.js";
 import { GEOMETRY_PRODUCT_GPU_BANK_BYTES_MAX_V1 } from "./GeometryProductGpuAbiV1.js";
 
 /** Phase H profile selector ABI. This changes physical capacity only; Product/Page ABI stays V1. */
-export const GEOMETRY_PRODUCT_RESIDENCY_PROFILE_ABI_VERSION_V1 = 1;
-export const GEOMETRY_PRODUCT_RESIDENCY_BANK_COUNT_V1 = 4;
-export const GEOMETRY_PRODUCT_PORTABLE_BANK_BYTES_V1 = 128 * 1024 * 1024;
-export const GEOMETRY_PRODUCT_BALANCED_BANK_BYTES_V1 = 192 * 1024 * 1024;
-export const GEOMETRY_PRODUCT_HIGH_END_BANK_BYTES_V1 = 256 * 1024 * 1024;
-export const GEOMETRY_PRODUCT_PORTABLE_CAPACITY_BYTES_V1 =
+const GEOMETRY_PRODUCT_RESIDENCY_PROFILE_ABI_VERSION_V1 = 1;
+const GEOMETRY_PRODUCT_RESIDENCY_BANK_COUNT_V1 = 4;
+const GEOMETRY_PRODUCT_PORTABLE_BANK_BYTES_V1 = 128 * 1024 * 1024;
+const GEOMETRY_PRODUCT_BALANCED_BANK_BYTES_V1 = 192 * 1024 * 1024;
+const GEOMETRY_PRODUCT_HIGH_END_BANK_BYTES_V1 = 256 * 1024 * 1024;
+const GEOMETRY_PRODUCT_PORTABLE_CAPACITY_BYTES_V1 =
   GEOMETRY_PRODUCT_PORTABLE_BANK_BYTES_V1 * GEOMETRY_PRODUCT_RESIDENCY_BANK_COUNT_V1;
-export const GEOMETRY_PRODUCT_BALANCED_CAPACITY_BYTES_V1 =
+const GEOMETRY_PRODUCT_BALANCED_CAPACITY_BYTES_V1 =
   GEOMETRY_PRODUCT_BALANCED_BANK_BYTES_V1 * GEOMETRY_PRODUCT_RESIDENCY_BANK_COUNT_V1;
-export const GEOMETRY_PRODUCT_HIGH_END_CAPACITY_BYTES_V1 =
+const GEOMETRY_PRODUCT_HIGH_END_CAPACITY_BYTES_V1 =
   GEOMETRY_PRODUCT_HIGH_END_BANK_BYTES_V1 * GEOMETRY_PRODUCT_RESIDENCY_BANK_COUNT_V1;
 
-export type GeometryProductResidencyProfileIdV1 = "Portable" | "Balanced" | "HighEnd";
-export type GeometryProductResidencyProfileRequestV1 = GeometryProductResidencyProfileIdV1 | "auto";
+type GeometryProductResidencyProfileIdV1 = "Portable" | "Balanced" | "HighEnd";
+type GeometryProductResidencyProfileRequestV1 = GeometryProductResidencyProfileIdV1 | "auto";
 
 /** Only negotiated WebGPU limits are accepted. Physical adapter VRAM is deliberately absent. */
 export interface GeometryProductResidencyLimitsV1 {
@@ -25,7 +25,7 @@ export interface GeometryProductResidencyLimitsV1 {
 }
 
 /** Delayed counters may promote an auto profile, but never increase a configured cap. */
-export interface GeometryProductResidencyRuntimeEvidenceV1 {
+interface GeometryProductResidencyRuntimeEvidenceV1 {
   readonly residentBytes?: number;
   readonly retiringBytes?: number;
   readonly demandOverflow?: number;

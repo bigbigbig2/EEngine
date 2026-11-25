@@ -5,7 +5,7 @@
 import { GPUTextureContext } from "./GPUTextureContext.js";
 import { estimateTextureBytes, type ResourceAccounting } from "./ResourceAccounting.js";
 
-export type GPUTexturePoolDescriptor = {
+type GPUTexturePoolDescriptor = {
   width: number;
   height: number;
   depthOrArrayLayers?: number;
@@ -15,7 +15,7 @@ export type GPUTexturePoolDescriptor = {
   mipLevelCount?: number;
 };
 
-export interface GPUTextureAllocatorEvidence {
+interface GPUTextureAllocatorEvidence {
   readonly allocatedBytes: number;
   readonly pendingBytes: number;
   readonly cachedBytes: number;

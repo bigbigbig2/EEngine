@@ -68,10 +68,10 @@ export function viewGeometryControlSnapshot(bytes: ArrayBuffer): ViewGeometryCon
 // so one packet admits up to 2^24 refs; the traversal ref queue (2^20) is the
 // practical ceiling and the byte budget bounds triangles, not refs.
 export const VIEW_GEOMETRY_BIN_WORDS = 12;
-export const VIEW_GEOMETRY_KEY_FORMAT: GPUTextureFormat = "rg32uint";
-export const VIEW_GEOMETRY_KEY_BYTES = 8;
-export const VIEW_GEOMETRY_REJECT_BYTES = 32;
-export const VIEW_GEOMETRY_STATUS = Object.freeze({
+const VIEW_GEOMETRY_KEY_FORMAT: GPUTextureFormat = "rg32uint";
+const VIEW_GEOMETRY_KEY_BYTES = 8;
+const VIEW_GEOMETRY_REJECT_BYTES = 32;
+const VIEW_GEOMETRY_STATUS = Object.freeze({
   InvalidMetadata: 1,
   CapacityCertificate: 2,
   InvalidDescriptor: 4,

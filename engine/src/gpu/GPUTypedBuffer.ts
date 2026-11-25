@@ -8,7 +8,7 @@ import { writeGpuBuffer } from "./GpuQueueEvidence.js";
 
 const TYPED_BUFFER_SCRATCH = new ArrayBuffer(1024);
 
-export type GPUTypedBufferCreateOptions<T> = {
+type GPUTypedBufferCreateOptions<T> = {
   label?: string;
   device: GPUDevice;
   type: WebGPUType;

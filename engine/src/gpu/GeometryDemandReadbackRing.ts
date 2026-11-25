@@ -6,11 +6,11 @@
  * eligible for mapping.  A caller must provide the actual WebGPU map operation,
  * which keeps this class testable without manufacturing a fake GPU device.
  */
-export const GEOMETRY_DEMAND_READBACK_MAX_BYTES_V1 = 256 * 1024;
+const GEOMETRY_DEMAND_READBACK_MAX_BYTES_V1 = 256 * 1024;
 
-export type GeometryDemandReadbackSlotStateV1 = "free" | "encoded" | "submitted" | "mapping" | "ready";
+type GeometryDemandReadbackSlotStateV1 = "free" | "encoded" | "submitted" | "mapping" | "ready";
 
-export interface GeometryDemandReadbackSlotV1 {
+interface GeometryDemandReadbackSlotV1 {
   readonly index: number;
   readonly byteLength: number;
   readonly storage: ArrayBuffer;
@@ -18,13 +18,13 @@ export interface GeometryDemandReadbackSlotV1 {
   submittedFrame: number;
 }
 
-export interface GeometryDemandReadbackResultV1 {
+interface GeometryDemandReadbackResultV1 {
   readonly slotIndex: number;
   readonly frameIndex: number;
   readonly bytes: ArrayBuffer;
 }
 
-export interface GeometryDemandReadbackRingOptionsV1 {
+interface GeometryDemandReadbackRingOptionsV1 {
   readonly slotCount?: number;
   readonly bytesPerSlot?: number;
   /** Maps an old slot after GPU completion; never called by submit(). */

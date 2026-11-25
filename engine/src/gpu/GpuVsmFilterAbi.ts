@@ -41,7 +41,7 @@ export function packVsmFilterData(noise: Uint8Array): Uint8Array<ArrayBuffer> {
 
 // Equal-area Vogel disk, r=sqrt((i+.5)/4), theta=i*pi*(3-sqrt(5)).
 // Precomputed on the host; the shader never evaluates per-tap trig/sqrt.
-export const VSM_VOGEL_POINTS = Object.freeze(
+const VSM_VOGEL_POINTS = Object.freeze(
   Array.from({ length: 4 }, (_, index) => {
     const radius = Math.sqrt((index + 0.5) / 4);
     const angle = index * Math.PI * (3 - Math.sqrt(5));

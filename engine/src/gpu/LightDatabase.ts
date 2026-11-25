@@ -24,7 +24,7 @@ import type { GraphicsContext } from "./GraphicsContext.js";
 import { assertDirectionalLightCapacity, MAX_DIRECTIONAL_LIGHTS } from "./LightCapacity.js";
 
 export { assertDirectionalLightCapacity, MAX_DIRECTIONAL_LIGHTS } from "./LightCapacity.js";
-export const LIGHT_FLAG_CASTS_SHADOW = 1;
+const LIGHT_FLAG_CASTS_SHADOW = 1;
 
 export type DirectionalLightRecord = {
   direction: ArrayLike<number>;
@@ -56,7 +56,7 @@ export type ShadowSpotRecord = {
   projection: ArrayLike<number>;
 };
 
-export const DIRECTIONAL_LIGHT_RECORD_TYPE = StructType.from(
+const DIRECTIONAL_LIGHT_RECORD_TYPE = StructType.from(
   {
     direction: WGSL_vec3f,
     color: WGSL_vec3f,
@@ -94,7 +94,7 @@ export const SPOT_LIGHT_RECORD_TYPE = StructType.from({
   shadow_id: WGSL_u32,
 }).pack();
 
-export const SHADOW_SPOT_RECORD_TYPE = StructType.from(
+const SHADOW_SPOT_RECORD_TYPE = StructType.from(
   {
     atlas: WGSL_vec4f,
     projection: WGSL_mat4x4f,
@@ -102,9 +102,9 @@ export const SHADOW_SPOT_RECORD_TYPE = StructType.from(
   "WgslJavaScriptCompiler",
 );
 
-export const SHADOW_DIRECTIONAL_RECORD_TYPE = ArrayType.from(SHADOW_SPOT_RECORD_TYPE, 3);
+const SHADOW_DIRECTIONAL_RECORD_TYPE = ArrayType.from(SHADOW_SPOT_RECORD_TYPE, 3);
 
-export const LIGHT_INCIDENT_TYPE = StructType.from(
+const LIGHT_INCIDENT_TYPE = StructType.from(
   {
     direction: WGSL_vec3f,
     color: WGSL_vec3f,
@@ -523,11 +523,11 @@ fn path_light_importance_spot(
 
 export const LIGHT_DATABASE_READ_CHUNK = CodeChunk.from("", [lightPageAccessChunk, lightIncidentChunk]);
 export const LIGHT_DATABASE_READ_WGSL = LIGHT_DATABASE_READ_CHUNK.compile().text;
-export const LIGHT_DATABASE_SAMPLE_WGSL = CodeChunk.from("", [
+const LIGHT_DATABASE_SAMPLE_WGSL = CodeChunk.from("", [
   LIGHT_DATABASE_READ_CHUNK,
   lightSamplingChunk,
 ]).compile().text;
-export const LIGHT_DATABASE_PATH_TRACING_WGSL = CodeChunk.from("", [
+const LIGHT_DATABASE_PATH_TRACING_WGSL = CodeChunk.from("", [
   LIGHT_DATABASE_READ_CHUNK,
   lightSamplingChunk,
   pathTracingLightImportanceChunk,

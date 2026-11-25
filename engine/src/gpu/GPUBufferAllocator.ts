@@ -18,7 +18,7 @@ type CachedBuffer = {
   last_use_time: number;
 };
 
-export interface GPUBufferAllocatorEvidence {
+interface GPUBufferAllocatorEvidence {
   readonly allocatedBytes: number;
   readonly activeBytes: number;
   readonly pendingBytes: number;

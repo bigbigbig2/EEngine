@@ -3,7 +3,7 @@ export const VT_ATLAS_TILES = 16;
 export const VT_ATLAS_SIZE = VT_TILE_SIZE * VT_ATLAS_TILES;
 export const VT_PAGE_CAPACITY = 1_048_576;
 export const VT_TABLE_WIDTH = 1024;
-export const VT_FEEDBACK_CAPACITY = 65_536;
+const VT_FEEDBACK_CAPACITY = 65_536;
 export const VT_FEEDBACK_HEADER_WORDS = 16;
 export const VT_MIP_WORDS = 4;
 /** Schema4 logical dimensions reach 65536: log2(65536) + 1. */

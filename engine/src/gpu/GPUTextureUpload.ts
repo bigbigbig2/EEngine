@@ -10,7 +10,7 @@ import { textureMipLevelCount } from "./GPUTextureContext.js";
 import { id } from "./GPUTextureDescriptors.js";
 import { recordGpuExternalImageUpload, writeGpuTexture } from "./GpuQueueEvidence.js";
 
-export type GpuImage = Pick<
+type GpuImage = Pick<
   TextureImage,
   | "id"
   | "width"

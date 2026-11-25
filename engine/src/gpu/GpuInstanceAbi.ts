@@ -7,10 +7,10 @@ export const GPU_INSTANCE_STATIC_RECORD_STRIDE = 64;
 export const GPU_INSTANCE_DYNAMIC_RECORD_STRIDE = 112;
 export const GPU_INSTANCE_RECORD_STRIDE =
   GPU_INSTANCE_STATIC_RECORD_STRIDE + GPU_INSTANCE_DYNAMIC_RECORD_STRIDE;
-export const GPU_INSTANCE_FALLBACK_RECORD_INDEX = 0;
+const GPU_INSTANCE_FALLBACK_RECORD_INDEX = 0;
 /** GpuScene owns this immutable lineage beside physical instance records. */
 export const GPU_INSTANCE_IDENTITY_STRIDE = 16;
-export const GPU_INSTANCE_MOTION_RELATIVE_DETERMINANT_EPSILON = 1e-8;
+const GPU_INSTANCE_MOTION_RELATIVE_DETERMINANT_EPSILON = 1e-8;
 /** ADR-0013 compile-time ShadingBinId copied unchanged into MeshletWork. */
 export const GPU_INSTANCE_SHADING_BIN_SHIFT = 8;
 export const GPU_INSTANCE_SHADING_BIN_MASK = (GPU_SHADING_BIN_COUNT - 1) << GPU_INSTANCE_SHADING_BIN_SHIFT;
@@ -67,7 +67,7 @@ export const GPU_INSTANCE_RECORD_OFFSETS = Object.freeze({
   instance_lifetime_generation: 172
 } as const);
 
-export const GPU_INSTANCE_RECORD_SCHEMA = Object.freeze({
+const GPU_INSTANCE_RECORD_SCHEMA = Object.freeze({
   abiVersion: GPU_INSTANCE_ABI_VERSION,
   stride: GPU_INSTANCE_RECORD_STRIDE,
   staticStride: GPU_INSTANCE_STATIC_RECORD_STRIDE,
@@ -75,7 +75,7 @@ export const GPU_INSTANCE_RECORD_SCHEMA = Object.freeze({
   offsets: GPU_INSTANCE_RECORD_OFFSETS
 } as const);
 
-export interface GpuInstanceRecordCpu {
+interface GpuInstanceRecordCpu {
   readonly geometryRecordIndex: number;
   readonly geometryGeneration: number;
   /** ProductTableSlot for a virtual-geometry asset reference; zero for ordinary geometry. */
@@ -98,7 +98,7 @@ export interface GpuInstanceRecordCpu {
   readonly deformationMotionValid?: boolean;
 }
 
-export interface GpuInstanceMotionScratch {
+interface GpuInstanceMotionScratch {
   readonly current: Float32Array;
   readonly previous: Float32Array;
   readonly inverseCurrent: Float32Array;

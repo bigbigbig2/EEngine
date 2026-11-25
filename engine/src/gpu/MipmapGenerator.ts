@@ -15,14 +15,14 @@ import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import { submitGpuCommands, writeGpuBuffer } from "./GpuQueueEvidence.js";
 import type { CachedRenderPipelineDescriptor, CachedShaderModuleDescriptor } from "./GPUDescriptorCaches.js";
 
-export type MipmapFilterConfig = {
+type MipmapFilterConfig = {
   filter: number;
   base_filter: number;
   support: number;
   skip_distance: number;
 };
 
-export const MIPMAP_FILTER_CONFIGS: Readonly<Record<number, MipmapFilterConfig>> = {
+const MIPMAP_FILTER_CONFIGS: Readonly<Record<number, MipmapFilterConfig>> = {
   [TextureFilterType.Linear]: {
     filter: 0,
     base_filter: 0,

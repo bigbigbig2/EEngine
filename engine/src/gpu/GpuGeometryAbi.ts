@@ -16,13 +16,13 @@ export const GPU_MESHLET_RECORD_STRIDE = 128;
 
 type GpuAbiFieldKind = "u32" | "f32" | "vec4f";
 
-export interface GpuAbiField {
+interface GpuAbiField {
   readonly name: string;
   readonly kind: GpuAbiFieldKind;
   readonly byteOffset: number;
 }
 
-export interface GpuRecordSchema {
+interface GpuRecordSchema {
   readonly name: string;
   readonly stride: number;
   readonly fields: readonly GpuAbiField[];
@@ -124,24 +124,24 @@ const MESHLET_FIELDS: readonly GpuAbiField[] = [
   { name: "_pad1", kind: "u32", byteOffset: 124 }
 ];
 
-export const GPU_GEOMETRY_RECORD_SCHEMA = createSchema(
+const GPU_GEOMETRY_RECORD_SCHEMA = createSchema(
   "GpuGeometryRecord",
   GPU_GEOMETRY_RECORD_STRIDE,
   GEOMETRY_FIELDS
 );
-export const GPU_CLUSTER_RECORD_SCHEMA = createSchema(
+const GPU_CLUSTER_RECORD_SCHEMA = createSchema(
   "GpuClusterRecord",
   GPU_CLUSTER_RECORD_STRIDE,
   CLUSTER_FIELDS
 );
-export const GPU_MESHLET_RECORD_SCHEMA = createSchema(
+const GPU_MESHLET_RECORD_SCHEMA = createSchema(
   "GpuMeshletRecord",
   GPU_MESHLET_RECORD_STRIDE,
   MESHLET_FIELDS
 );
 
 export const GPU_GEOMETRY_RECORD_WGSL = GPU_GEOMETRY_RECORD_SCHEMA.wgsl;
-export const GPU_CLUSTER_RECORD_WGSL = GPU_CLUSTER_RECORD_SCHEMA.wgsl;
+const GPU_CLUSTER_RECORD_WGSL = GPU_CLUSTER_RECORD_SCHEMA.wgsl;
 export const GPU_MESHLET_RECORD_WGSL = GPU_MESHLET_RECORD_SCHEMA.wgsl;
 
 export const GPU_POSITION_FORMAT = Object.freeze({
@@ -201,7 +201,7 @@ fn eengine_geometry_position(
 }
 `;
 
-export interface GpuGeometryRecordCpu {
+interface GpuGeometryRecordCpu {
   readonly boundsSphere: ArrayLike<number>;
   readonly boundsMin: ArrayLike<number>;
   readonly boundsMax: ArrayLike<number>;

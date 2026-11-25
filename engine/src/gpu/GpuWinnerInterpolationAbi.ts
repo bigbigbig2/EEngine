@@ -1,9 +1,9 @@
 /** Internal frame-only ABI. A VisibilityKey never supplies a persistent surface identity. */
-export const WINNER_COEFFICIENT_STRIDE = 48;
-export const WINNER_DICTIONARY_STRIDE = 8;
-export const WINNER_CONTROL_STRIDE = 32;
-export const WINNER_INDIRECT_STRIDE = 16;
-export const WINNER_INTERPOLATION_FLAGS = Object.freeze({ value: 1, dx: 2, dy: 4 });
+const WINNER_COEFFICIENT_STRIDE = 48;
+const WINNER_DICTIONARY_STRIDE = 8;
+const WINNER_CONTROL_STRIDE = 32;
+const WINNER_INDIRECT_STRIDE = 16;
+const WINNER_INTERPOLATION_FLAGS = Object.freeze({ value: 1, dx: 2, dy: 4 });
 
 export const WINNER_COEFFICIENT_WGSL = /* wgsl */ `
 struct WinnerCoefficients {
@@ -26,8 +26,8 @@ const WINNER_DY_VALID: u32 = ${WINNER_INTERPOLATION_FLAGS.dy}u;
  * interpolation read these exact clip positions. Triangles contain 3 local u8
  * indices; original corner order is preserved, including mirrored instances.
  * The owner retains all buffers until the last frame consumer completes. */
-export const FRAME_GEOMETRY_MESHLET_STRIDE = 24;
-export const FRAME_GEOMETRY_WGSL = /* wgsl */ `
+const FRAME_GEOMETRY_MESHLET_STRIDE = 24;
+const FRAME_GEOMETRY_WGSL = /* wgsl */ `
 struct FrameGeometryMeshlet {
   vertex_base: u32,
   triangle_base: u32,
@@ -45,7 +45,7 @@ struct FrameGeometryDirectory {
 }
 `;
 
-export const WINNER_HASH_WGSL = /* wgsl */ `
+const WINNER_HASH_WGSL = /* wgsl */ `
 fn winner_hash(key: u32) -> u32 {
   var v = key ^ (key >> 16u);
   v *= 0x7feb352du;
@@ -54,7 +54,7 @@ fn winner_hash(key: u32) -> u32 {
   return v ^ (v >> 16u);
 }
 `;
-export const WINNER_DICTIONARY_WGSL = /* wgsl */ `
+const WINNER_DICTIONARY_WGSL = /* wgsl */ `
 struct WinnerDictionaryEntry {
   key: atomic<u32>,
   coefficient_slot: u32,

@@ -1,5 +1,5 @@
 import { textureBlockInfo } from "./ResourceAccounting.js";
-export type GpuSubmitOwnerKind = "render-frame" | "one-shot" | "tool" | "debug-readback" | "recovery";
+type GpuSubmitOwnerKind = "render-frame" | "one-shot" | "tool" | "debug-readback" | "recovery";
 
 const GPU_SUBMIT_OWNER_BY_LABEL = new Map<string, GpuSubmitOwnerKind>([
   ["Renderer/visibility-frame", "render-frame"],

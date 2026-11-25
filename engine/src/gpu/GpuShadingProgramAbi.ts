@@ -1,12 +1,12 @@
 /** ADR-0013 compile-time shading identity shared by CPU publication and WGSL. */
-export const GPU_SHADING_PROGRAM_ABI_VERSION = 3;
-export const GPU_SHADING_DEPENDENCY_LUT_VERSION = 2;
+const GPU_SHADING_PROGRAM_ABI_VERSION = 3;
+const GPU_SHADING_DEPENDENCY_LUT_VERSION = 2;
 export const GPU_SHADING_PROGRAM_COUNT = 16;
-export const GPU_SHADING_PROGRAM_INVALID = 0xff;
-export const GPU_SHADING_BIN_PROGRAM_MASK = 0x0f;
-export const GPU_SHADING_BIN_TEXTURE_SET_SHIFT = 4;
-export const GPU_SHADING_BIN_TEXTURE_SET_MASK = 0;
-export const GPU_SHADING_BIN_RESERVED_MASK = 0xf0;
+const GPU_SHADING_PROGRAM_INVALID = 0xff;
+const GPU_SHADING_BIN_PROGRAM_MASK = 0x0f;
+const GPU_SHADING_BIN_TEXTURE_SET_SHIFT = 4;
+const GPU_SHADING_BIN_TEXTURE_SET_MASK = 0;
+const GPU_SHADING_BIN_RESERVED_MASK = 0xf0;
 /** Scene/material association identity, distinct from native execution-bin indices.
  * Derive from the local bit layout, avoiding TextureBindingSetPolicy's import cycle. */
 export const GPU_SHADING_BIN_COUNT = (GPU_SHADING_BIN_PROGRAM_MASK | GPU_SHADING_BIN_TEXTURE_SET_MASK) + 1;
@@ -45,9 +45,9 @@ export const GPU_SHADING_DEPENDENCY = Object.freeze({
 } as const);
 
 export const GPU_SHADING_DEPENDENCY_COUNT = 11;
-export const GPU_SHADING_DEPENDENCY_VALID_MASK = (1 << GPU_SHADING_DEPENDENCY_COUNT) - 1;
+const GPU_SHADING_DEPENDENCY_VALID_MASK = (1 << GPU_SHADING_DEPENDENCY_COUNT) - 1;
 
-export type GpuShadingModel = "unlit" | "standard-pbr";
+type GpuShadingModel = "unlit" | "standard-pbr";
 
 export interface GpuShadingMaterialProfile {
   readonly shadingModel: GpuShadingModel | (string & {});
@@ -71,14 +71,14 @@ export interface GpuShadingGeometryProfile {
   readonly hasTangent: boolean;
 }
 
-export interface GpuShadingIdentity {
+interface GpuShadingIdentity {
   readonly dependencyMask: number;
   readonly programId: number;
   readonly textureBindingSetId: number;
   readonly binId: number;
 }
 
-export type ShadingIdentityPublicationErrorCode =
+type ShadingIdentityPublicationErrorCode =
   | "UNSUPPORTED_SHADING_MODEL"
   | "MISSING_UV0"
   | "MISSING_UV1"
@@ -110,11 +110,11 @@ const LUT_ENTRY_COUNT = 1 << 6;
  * Versioned material/geometry dependency LUT. Invalid entries are 0xff. The
  * same frozen values are emitted into GPU_SHADING_PROGRAM_WGSL.
  */
-export const GPU_SHADING_PROGRAM_LUT = Object.freeze(
+const GPU_SHADING_PROGRAM_LUT = Object.freeze(
   Array.from({ length: LUT_ENTRY_COUNT }, (_, index) => programForLutIndex(index)),
 );
 
-export const GPU_SHADING_PROGRAM_NAMES = Object.freeze([
+const GPU_SHADING_PROGRAM_NAMES = Object.freeze([
   "UnlitFactor",
   "UnlitFactorColor",
   "UnlitTexture",
@@ -198,7 +198,7 @@ export function deriveGpuShadingIdentity(
   });
 }
 
-export function shadingProgramIdForDependencyMask(dependencyMask: number): number {
+function shadingProgramIdForDependencyMask(dependencyMask: number): number {
   validateDependencyMask(dependencyMask);
   if (
     (dependencyMask & (GPU_SHADING_DEPENDENCY.OcclusionTexture | GPU_SHADING_DEPENDENCY.ExtensionTexture)) !==
@@ -217,7 +217,7 @@ export function shadingProgramIdForDependencyMask(dependencyMask: number): numbe
   return programId;
 }
 
-export function shadingProgramUsesTextures(programId: number): boolean {
+function shadingProgramUsesTextures(programId: number): boolean {
   validateProgramId(programId);
   return (
     programId !== GPU_SHADING_PROGRAM.UnlitFactor &&
@@ -225,14 +225,14 @@ export function shadingProgramUsesTextures(programId: number): boolean {
     programId !== GPU_SHADING_PROGRAM.PbrFactor
   );
 }
-export function encodeGpuShadingBinId(programId: number, textureBindingSetId: number): number {
+function encodeGpuShadingBinId(programId: number, textureBindingSetId: number): number {
   validateProgramId(programId);
   validateTextureBindingSetId(textureBindingSetId);
   // Native execution bins own resource identity. Scene flags classify dependencies only.
   return programId;
 }
 
-export function decodeGpuShadingBinId(binId: number): Readonly<{
+function decodeGpuShadingBinId(binId: number): Readonly<{
   programId: number;
   textureBindingSetId: number;
 }> {
@@ -245,7 +245,7 @@ export function decodeGpuShadingBinId(binId: number): Readonly<{
   return Object.freeze({ programId, textureBindingSetId });
 }
 
-export const GPU_SHADING_PROGRAM_WGSL = /* wgsl */ `
+const GPU_SHADING_PROGRAM_WGSL = /* wgsl */ `
 const EENGINE_SHADING_PROGRAM_ABI_VERSION: u32 = ${GPU_SHADING_PROGRAM_ABI_VERSION}u;
 const EENGINE_SHADING_DEPENDENCY_LUT_VERSION: u32 = ${GPU_SHADING_DEPENDENCY_LUT_VERSION}u;
 const EENGINE_SHADING_PROGRAM_COUNT: u32 = ${GPU_SHADING_PROGRAM_COUNT}u;

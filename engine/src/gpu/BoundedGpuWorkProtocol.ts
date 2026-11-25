@@ -1,5 +1,5 @@
 /** CPU-side control plane for existing GPU work streams; never a shared buffer ABI. */
-export interface BoundedGpuWorkStreamInput {
+interface BoundedGpuWorkStreamInput {
   readonly name: string;
   readonly producer: string;
   readonly gpuConsumer: string;
@@ -14,7 +14,7 @@ export interface BoundedGpuWorkStreamInput {
   readonly maxStorageBindingBytes: number;
 }
 
-export interface BoundedGpuWorkStreamPlan
+interface BoundedGpuWorkStreamPlan
   extends Omit<BoundedGpuWorkStreamInput, "maxBufferBytes" | "maxStorageBindingBytes"> {
   readonly bufferBytes: number;
 }

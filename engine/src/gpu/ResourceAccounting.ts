@@ -1,4 +1,4 @@
-export type AccountedResourceKind = "buffer" | "texture" | "sampler" | "bindGroup" | "pipeline";
+type AccountedResourceKind = "buffer" | "texture" | "sampler" | "bindGroup" | "pipeline";
 export type AccountedResourceCategory =
   | "resident"
   | "transient"
@@ -9,7 +9,7 @@ export type AccountedResourceCategory =
   | "readback"
   | "profiler";
 
-export interface ResourceAccountedInput {
+interface ResourceAccountedInput {
   readonly kind: AccountedResourceKind;
   readonly category?: AccountedResourceCategory;
   readonly owner: string;
@@ -22,7 +22,7 @@ export interface ResourceHandle extends Omit<ResourceAccountedInput, "category">
   readonly category: AccountedResourceCategory;
 }
 
-export interface ResourceCategorySnapshot {
+interface ResourceCategorySnapshot {
   readonly bytes: number;
   readonly peakBytes: number;
   readonly count: number;
@@ -53,7 +53,7 @@ export interface ResourceAccountingSnapshot {
   readonly owners: Readonly<Record<string, Readonly<Partial<Record<AccountedResourceKind, number>>>>>;
 }
 
-export interface ResourceAccountingEvent {
+interface ResourceAccountingEvent {
   readonly sequence: number;
   readonly atMs: number;
   readonly action: "created" | "retired" | "reactivated" | "destroyed" | "borrowed" | "suballocation";
@@ -66,7 +66,7 @@ export interface ResourceAccountingEvent {
 }
 
 /** Explicit bounded diagnostic recording; never required by production consumers. */
-export interface ResourceAccountingRecording {
+interface ResourceAccountingRecording {
   readonly schemaVersion: 1;
   readonly initial: readonly (ResourceHandle & { readonly retired: boolean })[];
   readonly events: readonly ResourceAccountingEvent[];
@@ -423,7 +423,7 @@ const COMPRESSED_FORMAT_BLOCKS: Readonly<Record<string, TextureBlockInfo>> = {
   "eac-rg11snorm": block(4, 4, 16)
 };
 
-export function estimateBufferBytes(input: { readonly size: number }): number {
+function estimateBufferBytes(input: { readonly size: number }): number {
   if (!Number.isFinite(input.size)) throw new RangeError("buffer size must be finite");
   if (!Number.isInteger(input.size) || input.size < 0) {
     throw new RangeError("buffer size must be a non-negative integer");

@@ -1,13 +1,13 @@
 import { VSM_PAGE_WORK_WGSL } from "./GpuVsmAdmissionAbi.js";
 
 /** Bounded frame-local source chunks; no persistent geometry cache. */
-export const VSM_SOURCE_VERTICES = 256;
-export const VSM_SOURCE_TRIANGLES = 128;
-export const VSM_SOURCE_MESHLET_WORDS = 10;
+const VSM_SOURCE_VERTICES = 256;
+const VSM_SOURCE_TRIANGLES = 128;
+const VSM_SOURCE_MESHLET_WORDS = 10;
 export const VSM_RASTER_STATUS_BYTES = 256;
 export const VSM_RASTER_STATUS_LIVE_BYTES = 48;
-export const VSM_CHUNK_SETTINGS_BYTES = 64;
-export const VSM_RASTER_STATUS_WGSL = /* wgsl */ `
+const VSM_CHUNK_SETTINGS_BYTES = 64;
+const VSM_RASTER_STATUS_WGSL = /* wgsl */ `
 struct VsmRasterStatus {
   failure: atomic<u32>,
   expected_chunks: u32,

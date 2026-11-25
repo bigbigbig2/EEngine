@@ -57,7 +57,7 @@ const FRAME_SPIKE_RATIO = 1.5;
 const REFERENCE_FRAME_TIME_MS = 1000 / 60;
 const MAX_FRAME_BUDGET_SCALE = 4;
 
-export type GeometryPageOperationStateV1 =
+type GeometryPageOperationStateV1 =
   | "absent"
   | "queued"
   | "producing-or-reading"
@@ -67,9 +67,9 @@ export type GeometryPageOperationStateV1 =
   | "resident"
   | "retiring"
   | "failed";
-export type GeometryPageSchedulerCameraStateV1 = "stable" | "moving" | "cut";
+type GeometryPageSchedulerCameraStateV1 = "stable" | "moving" | "cut";
 
-export interface GeometryPageUploadSinkV1 {
+interface GeometryPageUploadSinkV1 {
   /** Includes any resident expansion recorded by this upload, beyond transport bytes. */
   uploadCost?(page: GeometryPageProductV1, identity: GeometryPageDemandV1): number;
   /** False means bounded physical capacity is busy; keep the verified page queued.
@@ -78,7 +78,7 @@ export interface GeometryPageUploadSinkV1 {
 }
 
 /** One frame's bounded mapping publication, grouped by owning Product. */
-export interface GeometryPagePublicationBatchV1 {
+interface GeometryPagePublicationBatchV1 {
   readonly productGeneration: number;
   readonly pageIds: readonly number[];
 }
@@ -97,7 +97,7 @@ export interface GeometryPagePublicationHintV1 {
   readonly metadataRegions?: number;
 }
 
-export interface GeometryPublicationSelectionV1 {
+interface GeometryPublicationSelectionV1 {
   readonly nowMs: number;
   readonly maxWaitMs: number;
   readonly maxDamageUnits?: number;
@@ -162,7 +162,7 @@ export interface GeometryPageSchedulerOptionsV1 {
   readonly maxReadBatchPages?: number;
 }
 
-export interface GeometryPageSchedulerAdaptiveEvidenceV1 {
+interface GeometryPageSchedulerAdaptiveEvidenceV1 {
   readonly enabled: boolean;
   readonly pressureSamples: number;
   readonly budgetChanges: number;
@@ -238,7 +238,7 @@ export interface GeometryPageSchedulerEvidenceV1 {
   readonly adaptive: GeometryPageSchedulerAdaptiveEvidenceV1;
 }
 
-export interface GeometryPageRegistrationOptionsV1 {
+interface GeometryPageRegistrationOptionsV1 {
   readonly preparePage?: (page: GeometryPageProductV1) => Promise<void>;
   /** Defaults to scheduler ownership. Use external when Residency owns the source. */
   readonly sourceOwnership?: "scheduler" | "external";

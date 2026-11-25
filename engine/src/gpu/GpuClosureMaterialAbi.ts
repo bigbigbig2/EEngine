@@ -7,10 +7,10 @@ import {
   isUsableTexture
 } from "./GpuMaterialVisibilityAbi.js";
 
-export const GPU_CLOSURE_MATERIAL_ABI_VERSION = 1;
-export const GPU_CLOSURE_TEXTURE_ROLE_STRIDE = 48;
+const GPU_CLOSURE_MATERIAL_ABI_VERSION = 1;
+const GPU_CLOSURE_TEXTURE_ROLE_STRIDE = 48;
 export const GPU_CLOSURE_MATERIAL_STRIDE = 272;
-export const GPU_CLOSURE_TEXTURE_ROLES = Object.freeze([
+const GPU_CLOSURE_TEXTURE_ROLES = Object.freeze([
   "specular",
   "specularColor",
   "coat",

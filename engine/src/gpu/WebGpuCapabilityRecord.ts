@@ -1,11 +1,11 @@
 import { textureBindingSetPolicy, type TextureBindingSetPolicyRecord } from "./TextureBindingSetPolicy.js";
 
-export interface WebGpuApiProbes {
+interface WebGpuApiProbes {
   readonly immediateData: boolean;
   readonly transientAttachments: boolean;
 }
 
-export interface WebGpuSpecializationRecord {
+interface WebGpuSpecializationRecord {
   readonly textureCompression: "bc" | "astc" | "etc2" | "rgba8";
   readonly subgroups: boolean;
   readonly primitiveIndex: boolean;

@@ -1,21 +1,21 @@
 import type { GeometryPageLocationV1 } from "./VirtualGeometryResidency.js";
 
-export const GEOMETRY_PRODUCT_GPU_ABI_VERSION_V1 = 8;
+const GEOMETRY_PRODUCT_GPU_ABI_VERSION_V1 = 8;
 export const GEOMETRY_PAGE_LOCATION_STRIDE = 32;
 export const GEOMETRY_PAGE_LOCATION_NON_RESIDENT = 0xffffffff;
 export const GEOMETRY_PAGE_LOCATION_RESIDENT = 1;
 export const GEOMETRY_PAGE_LOCATION_PINNED = 2;
-export const GEOMETRY_PRODUCT_GPU_PAGE_SHIFT_V1 = 18;
-export const GEOMETRY_PRODUCT_GPU_PAGE_BYTES_V1 = 1 << GEOMETRY_PRODUCT_GPU_PAGE_SHIFT_V1;
-export const GEOMETRY_PRODUCT_GPU_BANK_COUNT_MAX_V1 = 4;
+const GEOMETRY_PRODUCT_GPU_PAGE_SHIFT_V1 = 18;
+const GEOMETRY_PRODUCT_GPU_PAGE_BYTES_V1 = 1 << GEOMETRY_PRODUCT_GPU_PAGE_SHIFT_V1;
+const GEOMETRY_PRODUCT_GPU_BANK_COUNT_MAX_V1 = 4;
 /** Low 30 bits of packed frame geometry addresses hold the bank byte offset. */
 export const GEOMETRY_PRODUCT_GPU_BANK_BYTES_MAX_V1 = 0x40000000;
 export const GEOMETRY_PRODUCT_TABLE_RECORD_STRIDE_V1 = 64;
-export const GEOMETRY_PRODUCT_ASSET_REFERENCE_STRIDE_V1 = 16;
+const GEOMETRY_PRODUCT_ASSET_REFERENCE_STRIDE_V1 = 16;
 export const GEOMETRY_PRODUCT_TABLE_FLAG_ACTIVE_V1 = 1;
 export const GEOMETRY_PRODUCT_METADATA_HEAP_HEADER_BYTES_V1 = 64;
 
-export interface GeometryProductMetadataHeapHeaderV1 {
+interface GeometryProductMetadataHeapHeaderV1 {
   /** Actual physical capacity within the packed resident address namespace. */
   readonly bankByteCapacity: number;
   readonly productCount: number;
@@ -54,7 +54,7 @@ export interface GeometryProductAssetReferenceV1 {
   readonly assetRecordIndex: number;
   readonly flags: 0;
 }
-export interface GeometryProductResolvedAssetV1 {
+interface GeometryProductResolvedAssetV1 {
   readonly productTableSlot: number;
   readonly productGeneration: number;
   readonly assetWordOffset: number;
@@ -71,7 +71,7 @@ export interface GeometryProductResolvedAssetV1 {
   readonly vertexFormatCount: number;
 }
 
-export interface GeometryProductGpuLocationValidationV1 {
+interface GeometryProductGpuLocationValidationV1 {
   readonly valid: boolean;
   readonly resident: boolean;
   readonly bankIndex: number;

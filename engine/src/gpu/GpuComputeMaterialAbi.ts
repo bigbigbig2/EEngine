@@ -1,5 +1,5 @@
 /** ADR-0009 Step 3 compact material working-set / SurfaceLite ABI. */
-export const GPU_COMPUTE_MATERIAL_ABI_VERSION = 2;
+const GPU_COMPUTE_MATERIAL_ABI_VERSION = 2;
 
 /**
  * Four storage textures stay on the portable maxStorageTexturesPerShaderStage
@@ -10,14 +10,14 @@ export const GPU_COMPUTE_MATERIAL_ABI_VERSION = 2;
  * Material slot identity is recovered from VisibilityKey -> MeshletWork when
  * a debug consumer requests it; it is not duplicated per pixel.
  */
-export const GPU_COMPUTE_MATERIAL_FORMATS = Object.freeze({
+const GPU_COMPUTE_MATERIAL_FORMATS = Object.freeze({
   normal: "rgba16uint",
   albedoAo: "rgba8unorm",
   material: "rg32uint",
   velocity: "rg16float",
 } as const);
 
-export interface GpuShadingSurfaceNormalEncoding {
+interface GpuShadingSurfaceNormalEncoding {
   readonly format: "rgba16uint";
   readonly maxValue: 65535;
 }
@@ -45,7 +45,7 @@ export function gpuShadingSurfaceNormalPipelineConstants(
   }) as Readonly<Record<typeof GPU_SHADING_SURFACE_NORMAL_OVERRIDE_NAME, number>>;
 }
 
-export const GPU_SHADING_SURFACE_FLAGS = Object.freeze({
+const GPU_SHADING_SURFACE_FLAGS = Object.freeze({
   Valid: 1 << 0,
   MotionValid: 1 << 1,
   Reactive: 1 << 2,
@@ -56,9 +56,9 @@ export const GPU_SHADING_SURFACE_FLAGS = Object.freeze({
   Unlit: 1 << 7,
 } as const);
 
-export const GPU_SHADING_SURFACE_DEFINED_FLAGS_MASK = 0x00ff;
-export const GPU_SHADING_SURFACE_FLAGS_SHIFT = 16;
-export const GPU_SHADING_SURFACE_PACKED_FLAGS_MASK = 0xffff0000;
+const GPU_SHADING_SURFACE_DEFINED_FLAGS_MASK = 0x00ff;
+const GPU_SHADING_SURFACE_FLAGS_SHIFT = 16;
+const GPU_SHADING_SURFACE_PACKED_FLAGS_MASK = 0xffff0000;
 
 /**
  * Shared compact flag/normal helpers. This is deliberately not a declaration
@@ -89,10 +89,10 @@ fn eengine_surface_has_flag(packed: u32, flag: u32) -> bool {
 }
 `;
 
-export const GPU_COMPUTE_MATERIAL_BYTES_PER_PIXEL_WITHOUT_VELOCITY = 20;
-export const GPU_COMPUTE_MATERIAL_BYTES_PER_PIXEL = 24;
+const GPU_COMPUTE_MATERIAL_BYTES_PER_PIXEL_WITHOUT_VELOCITY = 20;
+const GPU_COMPUTE_MATERIAL_BYTES_PER_PIXEL = 24;
 
-export function gpuComputeMaterialBytesPerPixel(options: Readonly<{ velocity: boolean }>): number {
+function gpuComputeMaterialBytesPerPixel(options: Readonly<{ velocity: boolean }>): number {
   return options.velocity
     ? GPU_COMPUTE_MATERIAL_BYTES_PER_PIXEL
     : GPU_COMPUTE_MATERIAL_BYTES_PER_PIXEL_WITHOUT_VELOCITY;
@@ -113,16 +113,16 @@ export const GPU_SHADING_SURFACE_LITE_PROFILE: GpuShadingSurfaceLiteProfile = Ob
   bytesPerPixelWithoutVelocity: GPU_COMPUTE_MATERIAL_BYTES_PER_PIXEL_WITHOUT_VELOCITY,
 });
 
-export const GPU_COMPUTE_MATERIAL_PACKED_CHANNELS = Object.freeze({
+const GPU_COMPUTE_MATERIAL_PACKED_CHANNELS = Object.freeze({
   pbrFlags: 0,
   emissive: 1,
 } as const);
 
-export function packComputeMaterialPbr(metallic: number, roughness: number): number {
+function packComputeMaterialPbr(metallic: number, roughness: number): number {
   return packUnorm8(metallic) | (packUnorm8(roughness) << 8);
 }
 
-export function unpackComputeMaterialPbr(packed: number): readonly [number, number] {
+function unpackComputeMaterialPbr(packed: number): readonly [number, number] {
   if (!Number.isInteger(packed) || packed < 0 || packed > 0xffff) {
     throw new RangeError("Packed SurfaceLite PBR must be a u16");
   }

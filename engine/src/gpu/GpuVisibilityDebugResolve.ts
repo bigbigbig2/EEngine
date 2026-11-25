@@ -6,11 +6,11 @@ import {
 } from "./GpuMaterialVisibilityAbi.js";
 import { decodeVisibilityKey, type VisibilityKey } from "./GpuVisibilityKeyAbi.js";
 
-export const GPU_VISIBILITY_DEBUG_RESOLVE_ABI_VERSION = 3;
-export const GPU_VISIBILITY_DEBUG_SETTINGS_U32_COUNT = 8;
+const GPU_VISIBILITY_DEBUG_RESOLVE_ABI_VERSION = 3;
+const GPU_VISIBILITY_DEBUG_SETTINGS_U32_COUNT = 8;
 export const GPU_VISIBILITY_DEBUG_SETTINGS_SIZE = GPU_VISIBILITY_DEBUG_SETTINGS_U32_COUNT * 4;
 
-export const GPU_VISIBILITY_DEBUG_STATUS = Object.freeze({
+const GPU_VISIBILITY_DEBUG_STATUS = Object.freeze({
   Valid: 0,
   Empty: 1,
   InvalidKey: 2,
@@ -26,7 +26,7 @@ export const GPU_VISIBILITY_DEBUG_STATUS = Object.freeze({
   BlendMaterial: 12
 } as const);
 
-export type GpuVisibilityDebugStatus =
+type GpuVisibilityDebugStatus =
   (typeof GPU_VISIBILITY_DEBUG_STATUS)[keyof typeof GPU_VISIBILITY_DEBUG_STATUS];
 
 export const GPU_VISIBILITY_DEBUG_COLORS = Object.freeze({
@@ -60,14 +60,14 @@ const EENGINE_VIS_DEBUG_IDENTITY_MISMATCH: u32 = ${GPU_VISIBILITY_DEBUG_STATUS.I
 const EENGINE_VIS_DEBUG_BLEND_MATERIAL: u32 = ${GPU_VISIBILITY_DEBUG_STATUS.BlendMaterial}u;
 `;
 
-export interface GpuVisibilityDebugInstanceRecord {
+interface GpuVisibilityDebugInstanceRecord {
   readonly geometryRecordIndex: number;
   readonly materialHandle: number;
   readonly flags: number;
   readonly debugId: number;
 }
 
-export interface GpuVisibilityDebugResolveTables {
+interface GpuVisibilityDebugResolveTables {
   readonly descriptors: readonly Readonly<{
     triangleCount: number;
     cluster: number;
@@ -80,7 +80,7 @@ export interface GpuVisibilityDebugResolveTables {
   readonly geometryRecordCount: number;
   readonly materials: readonly Pick<GpuMaterialVisibilityPackedSource, "alphaMode" | "flags">[];
 }
-export type GpuVisibilityDebugResolveResult = Readonly<{
+type GpuVisibilityDebugResolveResult = Readonly<{
   kind: "empty" | "invalid" | "valid";
   status: GpuVisibilityDebugStatus;
   reason: string;
@@ -96,7 +96,7 @@ export type GpuVisibilityDebugResolveResult = Readonly<{
 }>;
 
 /** CPU oracle for the final resident identity, independent of packet order. */
-export function resolveVisibilityDebugReference(
+function resolveVisibilityDebugReference(
   key: VisibilityKey,
   tables: GpuVisibilityDebugResolveTables
 ): GpuVisibilityDebugResolveResult {

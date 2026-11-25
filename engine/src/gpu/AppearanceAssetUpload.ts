@@ -6,12 +6,12 @@ export interface AppearanceAssetDestination {
   readonly texture: GPUTexture;
   readonly layer: number;
 }
-export interface AppearanceAssetUploadBudget {
+interface AppearanceAssetUploadBudget {
   readonly maxUploadBytes: number;
   readonly maxResidentBytes: number;
   readonly maxStagingBytes: number;
 }
-export interface StagedAppearanceAssetUpload {
+interface StagedAppearanceAssetUpload {
   readonly residency: RuntimeAssetResidencyState;
   readonly evidence: Readonly<{
     payloadBytes: number;

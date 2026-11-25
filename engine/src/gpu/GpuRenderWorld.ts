@@ -101,7 +101,7 @@ export interface VirtualGeometrySceneSource {
   readonly debugIds?: Uint32Array;
 }
 
-export interface PackedSceneMaterialPatch {
+interface PackedSceneMaterialPatch {
   readonly indices: Uint32Array;
   /** Indices into the Packed Scene material dictionary, never GPU slots or material.id. */
   readonly materialIndices: Uint32Array;
@@ -126,14 +126,14 @@ export interface GpuRenderWorldEvidence {
   readonly privateSubmitCount: 0;
 }
 
-export const GPU_RENDER_WORLD_SHADING_PUBLICATION_SCHEMA_VERSION = 1;
+const GPU_RENDER_WORLD_SHADING_PUBLICATION_SCHEMA_VERSION = 1;
 
 /**
  * Device-independent scene truth consumed by the renderer-side sparse-shading
  * revision owner. Extent, output dependencies and capability specialization
  * are deliberately absent because they are render-context state.
  */
-export interface GpuRenderWorldShadingPublication {
+interface GpuRenderWorldShadingPublication {
   readonly schemaVersion: 1;
   readonly revision: number;
   readonly materialGeneration: number;

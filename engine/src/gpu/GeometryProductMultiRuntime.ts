@@ -47,11 +47,11 @@ import {
 } from "./VirtualGeometryResidency.js";
 
 /** Phase E logical multi-Product table and lifecycle ABI version. */
-export const GEOMETRY_PRODUCT_MULTI_RUNTIME_ABI_VERSION_V1 = 1;
+const GEOMETRY_PRODUCT_MULTI_RUNTIME_ABI_VERSION_V1 = 1;
 /** ADR-0018's first promoted scale gate. */
-export const GEOMETRY_PRODUCT_MULTI_RUNTIME_MIN_CAPACITY_V1 = 1;
+const GEOMETRY_PRODUCT_MULTI_RUNTIME_MIN_CAPACITY_V1 = 1;
 
-export type GeometryProductShardStateV1 =
+type GeometryProductShardStateV1 =
   | "loading"
   | "active"
   | "dormant"
@@ -59,13 +59,13 @@ export type GeometryProductShardStateV1 =
   | "released"
   | "failed";
 
-export interface GeometryProductInstanceIdentityV1 {
+interface GeometryProductInstanceIdentityV1 {
   readonly productTableSlot: number;
   readonly productGeneration: number;
   readonly assetRecordIndex: number;
 }
 
-export interface GeometryProductPageIdentityV1 {
+interface GeometryProductPageIdentityV1 {
   readonly productTableSlot: number;
   readonly productGeneration: number;
   readonly pageId: number;
@@ -82,7 +82,7 @@ export interface GeometryProductShardHandleV1 {
   readonly state: GeometryProductShardStateV1;
 }
 
-export interface GeometryProductMultiRuntimeEvidenceV1 {
+interface GeometryProductMultiRuntimeEvidenceV1 {
   readonly abiVersion: 1;
   readonly capacityPending: boolean;
   readonly slotCapacity: number;
@@ -115,7 +115,7 @@ export interface GeometryProductMultiRuntimeEvidenceV1 {
   readonly lastError: string | null;
 }
 
-export type GeometryProductPageStageResultV1 = "staged" | "stale" | "rejected";
+type GeometryProductPageStageResultV1 = "staged" | "stale" | "rejected";
 
 interface ProductEntry {
   readonly slot: number;

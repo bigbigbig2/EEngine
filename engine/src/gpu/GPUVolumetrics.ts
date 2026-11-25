@@ -11,7 +11,7 @@ import { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import { GPUIndexedRecordTable } from "./GPUIndexedRecordTable.js";
 import { GPUTypedBuffer } from "./GPUTypedBuffer.js";
 
-export const GPU_VOLUMETRIC_PARTICLE_TYPE = StructType.from(
+const GPU_VOLUMETRIC_PARTICLE_TYPE = StructType.from(
   {
     scattering: WGSL_vec3f,
     extinction: WGSL_vec3f,
@@ -21,7 +21,7 @@ export const GPU_VOLUMETRIC_PARTICLE_TYPE = StructType.from(
   "GPUVolumetricParticleSpec",
 );
 
-export const GPU_VOLUMETRIC_INSTANCE_TYPE = StructType.from(
+const GPU_VOLUMETRIC_INSTANCE_TYPE = StructType.from(
   {
     particle_spec: GPU_VOLUMETRIC_PARTICLE_TYPE,
     transform: WGSL_mat4x4f,
@@ -32,16 +32,16 @@ export const GPU_VOLUMETRIC_INSTANCE_TYPE = StructType.from(
   "GPUVolumetricInstance",
 );
 
-export const GPU_VOLUMETRIC_METADATA_TYPE = StructType.from(
+const GPU_VOLUMETRIC_METADATA_TYPE = StructType.from(
   { instance_count: WGSL_u32 },
   "GPUVolumetricMetadata",
 );
 
-export const GPU_VOLUMETRIC_RECORD_BYTES = GPU_VOLUMETRIC_INSTANCE_TYPE.aligned_size;
-export const GPU_VOLUMETRIC_METADATA_BYTES = GPU_VOLUMETRIC_METADATA_TYPE.size;
-export const GPU_VOLUMETRICS_UPDATE_LABEL = "volumetrics update";
+const GPU_VOLUMETRIC_RECORD_BYTES = GPU_VOLUMETRIC_INSTANCE_TYPE.aligned_size;
+const GPU_VOLUMETRIC_METADATA_BYTES = GPU_VOLUMETRIC_METADATA_TYPE.size;
+const GPU_VOLUMETRICS_UPDATE_LABEL = "volumetrics update";
 
-export type GPUVolumetricRecord = {
+type GPUVolumetricRecord = {
   particle_spec: {
     scattering: ArrayLike<number>;
     extinction: ArrayLike<number>;
@@ -54,7 +54,7 @@ export type GPUVolumetricRecord = {
   density: number;
 };
 
-export function packGPUVolumetricRecord(
+function packGPUVolumetricRecord(
   value: GPUVolumetricRecord,
   target: ArrayBuffer,
   byteOffset = 0,

@@ -17,11 +17,11 @@ import { geometryQueryCut, type GeometryQueryCut } from "./GeometryQueryCut.js";
  * the source Product section, including its full remaps, stays authoritative.
  * A terminal prefix and source-primitive remaps follow the records. All offsets
  * are segment-local. Traversal addresses are never persistent surface IDs. */
-export const GEOMETRY_QUERY_DIRECTORY_MAGIC = 0x31445147;
-export const GEOMETRY_QUERY_DIRECTORY_HEADER_BYTES = 32;
+const GEOMETRY_QUERY_DIRECTORY_MAGIC = 0x31445147;
+const GEOMETRY_QUERY_DIRECTORY_HEADER_BYTES = 32;
 export const GEOMETRY_QUERY_DIRECTORY_CLUSTER_BYTES = 112;
 
-export interface GeometryQueryDirectorySegment {
+interface GeometryQueryDirectorySegment {
   readonly bytes: Uint8Array<ArrayBuffer>;
   readonly prefixWordOffset: number;
   readonly primitiveCount: number;
