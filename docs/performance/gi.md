@@ -506,3 +506,19 @@ V4 的数字不能用：不写反馈时页面得不到使用标记，截图清�
 - 走动开/关 FPS：arcade 22.27 / 48.09（0.46），atrium 16.80 / 47.49（0.35）；GI rebuilds 16 / 34，giFullRebuilds 0 / 0，最长重建 2370 ms；场景 rebuilds 12、fullRebuilds 1。
 - 稳定性：static CV 0.109，flicker p95 0.338（重投影 0.030）。
 - Bistro 未跑：资产在 .local 事故中丢失，用户要求不重建。
+
+## 2026-11-25 GI 性能诊断 c5a（Sponza arcade 走动，HEAD 27891261，GTX 1650 Ti / Chrome 158）
+
+- scope 映射核实：`GI_SCREEN_SCOPES`（GiScreen.ts:22）与 NativeScopeCatalog 一致，242 = world_resolve。闭合 `worldMs` = 228–231（世界 SDF/光照 pass），不是 world_resolve；上一轮“world_resolve 0.026”是把 worldMs 误读成了 world_resolve。`traceMs` = 241+232+242+243。
+- c3f 静态窗口各 pass P50/P95（ms）：242 world_resolve 16.85/18.22；232 march 0.71/0.97；236 reconstruct 0.62/0.95；239/240 denoise 0.24/0.23；233 project 0.22；243 hit_resolve 0.22；237 temporal 0.20；315 capture 0.08；其余 < 0.1。dispatch：march/hit/world_resolve 均为 ceil(146880/64)=2295 组（满射线数，world_resolve 内按 PENDING_MISS 提前返回；约 65k 条进入世界追踪）。
+- 走动计时（walk-timing `--frames=64 --walks=arcade`，每组单独冷启动）：
+  | 状态 | 242 P50/P95 | 帧 GPU P50 |
+  |---|---|---|
+  | 无探针，traceMaxSteps 48（基线） | 18.61 / 21.61 | 40.21 |
+  | 无探针，traceMaxSteps 12 | 20.31 / 20.96 | 41.46 |
+  | 有探针：world_resolve 追踪前返回 | 0.03 / 0.03 | 21.26 |
+  | 有探针：追踪后立即返回（steps 48） | 20.33 / 29.76 | 41.77 |
+  | 有探针：追踪后立即返回 + traceMaxSteps 1 | 4.72 / 5.49 | 26.31 |
+- 结论：17.8 ms 全在 `gi_world_trace_from_surface` 内（命中后法线/辐射处理可忽略）。步数上限 48→12 无变化，说明射线平均步数已 < 12；但单步预算也要 4.7 ms ⇒ 每条射线的“单步”成本极高：每步 `gi_world_sample` 8 角存储读 + 行就绪检查，未就绪/窗外时逐层上爬重采（最多 5 层），近表面逐层下探再采，`trace_continued` 与 `from_surface` 各可再起一次追踪（最坏 4 个内联追踪循环）。约 65k 射线 × ~280 ns/射线，主因是每步多次 8 角随机读（17.7 MB 场缓冲，cache 不友好）与内联循环导致的寄存器压力/占用率，而非步数。
+- 未完成（交接）：每射线步数调试计数缓冲、优化项、2370 ms 长帧归因、闭合重跑均未做。所有探针已移除，主树无探针残留（`rg C5A-PROBE` 为空）。
+- 建议下一步优化（按预期收益）：① 每步只做 1 次采样：上爬/下探改为按 brick 行就绪掩码选层，不重复 8 角读；② 行就绪检查按 brick 缓存（8 角最多 2 个 brick/轴）；③ 合并 from_surface 重启与 continued 为单循环，降低寄存器压力；④ world_resolve 改为压缩后的 pending 队列间接 dispatch（屏幕段 hit 队列已有同类做法）。
