@@ -9,6 +9,11 @@ verifies:
     - engine/src/shaders/gi/gi_screen.ts#world_resolve
     - engine/src/shaders/native/native_surface.ts#native_gi_irradiance
     - engine/src/gpu/VirtualGeometryResidency.ts#retainQueryGeometry
+    - engine/src/gpu/GeometryQueryCut.ts#geometryQueryCut
+    - engine/src/gpu/GpuVisibilityKeyAbi.ts#decodeVisibilityKey
+    - engine/src/material/AppearanceGraphCompiler.ts#selectAppearanceProductProgram
+    - engine/src/shaders/native/native_material.ts#lowerNativeMaterial
+    - engine/src/framegraph/GPUCommandContext.ts#observeSubmission
   files:
     - engine/src/render/pipeline/RendererCore.ts
     - engine/src/render/program/FrameProgramLowering.ts
@@ -18,7 +23,7 @@ verifies:
 
 # GI 重构设计：世界空间辐照场与有界软件追踪
 
-**首选验证架构：光在世界空间生成和更新，View 只负责低率采样与跨边缘重建。** 先证明离屏反弹、薄墙遮挡及整帧收益，再决定是否把短程精确追踪加回采样路径。不是给现有 `world_resolve` 补一层卡片，也不是已经批准上线。执行范围、阈值与进度见 [GI 工作线](../workstreams/gi.md)；现役行为见 [Shading domain](../domains/shading.md)，实测只入 [性能页](../performance/gi.md)。
+**目标架构：世界空间独立生成辐照，View 做低率 gather，只对少量未决连接请求短段可见性。** B0 已验证离屏光照并否决纯粗距离矩；下文给出 B1 的生产闭环设计，不代表已实现或已批准切换。不是给旧 `world_resolve` 补卡片。执行范围、阈值与进度见 [GI 工作线](../workstreams/gi.md)；现役行为见 [Shading domain](../domains/shading.md)，实测只入 [性能页](../performance/gi.md)。
 
 ## 产品合同
 
@@ -71,14 +76,16 @@ Visibility + Depth ────────→ View GI: 真实表面代表点 �
 
 - **Asset/Scene** 仍负责几何、纹理、实例和材质身份以及租约。World GI 拥有查询工作集、光照估计与瞬态工作；跨 View 共享，priority 可以用需求包围盒，身份不能用 View ID 或像素坐标。直接光 provider 不从 View 的阴影图/HDR 回读离屏光。除非能证明世界位置覆盖和版本一致，不能把现有 View VSM 当任意离屏点的可见性答案。
 - **World 查询结果**：以单位长度世界方向、世界米制 `t` 表达；变换到资产空间不重新归一化该方向，或显式把区间和 `t` 转回世界米。`Hit` 表示最靠前且距离误差、实例/面身份、面侧、几何法线可用的交点；需要实际取材时带重心/UV 输入。`ClearSegment` 只证明指定区间无遮挡，供近段交接和有限可见性查询；只有 `Escape` 才表示整条所需路径直到天空边界无阻挡。`Unknown` 记录未驻留、身份不明、长度/步数截断、溢出等原因；遮挡域超出验证盒不自动变成天空。
-- **命中照明**：固定场景线性 Rec.2020，`L_o = L_e + ρ_d × (E_sun + E_sky) / π`；`ρ_d` 是实际漫反射分量，不是 baseColor。几何法线负责偏移、面侧和拒绝穿过几何背面的光；材质法线仅在可用时参与着色。`E_sun` 用独立太阳方向及 World 遮挡，`E_sky` 用同一环境和单独计价的有界方向采样；未决的照明查询不能记成已证明的阴影或全亮。显式太阳走 `E_sun` 与接收面现有直接光通路，GI 的 sky 采样不得再积分同一个解析太阳盘；若环境源已包含太阳能量，先拆分或禁用重复来源。`Escape` 贡献接收点的未被挡天空，`Hit` 才贡献面出射光（含一次反弹或自发光）。不读相机 HDR，不把已经反弹的场写回命中照明。
+- **命中照明**：`L_o = L_e + ρ_d × (E_sun + E_sky) / π`；`ρ_d` 是实际漫反射分量，不是 baseColor。几何法线负责偏移、面侧和拒绝穿过几何背面的光；材质法线仅在可用时参与着色。B1 与 `NativeSurface` 的材质/IBL 入口统一为**场景线性 Rec.709 原色、无曝光**：现役在最终写 HDR 时才转 Rec.2020 并乘曝光；不能把 Rec.2020 的 D 当材质工作空间直接消费。`E_sun` 用独立太阳方向及 World 遮挡，`E_sky` 用同一环境和单独计价的有界方向采样；未决的照明查询不能记成已证明的阴影或全亮。显式太阳走 `E_sun` 与接收面现有直接光通路，GI 的 sky 采样不得再积分同一个解析太阳盘；若环境源已包含太阳能量，先拆分或禁用重复来源。`Escape` 贡献接收点的未被挡天空，`Hit` 才贡献面出射光（含一次反弹或自发光）。不读相机 HDR，不把已经反弹的场写回命中照明。
 - **World 场产品**：储存按接收法线可取的预积分漫反射 `D(n) = (1/π)∫ L_i(ω) max(n·ω,0) dω`、供点到 probe 判断的方向距离矩、可用样本覆盖与版本。天空可见度用已知 `Escape` 方向的 cosine-weighted 比例估计并记录未决质量，不能从距离矩直接推导。取样同时做场覆盖、距离可见性、法线与该 Probe 位置分类；低置信或无有效探针时降低权重或返回 invalid，不跨墙用最近亮 probe 填满。
 - **View 产品**：每个低率 texel 从 winner/depth 选一个真实前景样本，不能平均前后两层造一个不存在的表面。首轮用几何法线，约束邻域共面、相同表面身份或已证明同连续面；深度相近不替代身份。full-rate 着色只做少量重建 taps；不为 GI 默认物化全屏材质或法线。法线贴图与高频法线的近似误差用对照量化，必要时在 B1 讨论廉价的额外 Surface 产品，而不是默认增添 G-buffer。View history 只稳定重建噪声，按表面/范围/数据版本拒斥，不生产 World radiance。
 - **NativeSurface 及直接消费者**：保留 `D` 含 `1/π` 的单位，接收端乘其自身 `material.diffuse` 一次，预曝光只在既有着色输出链应用。GI 与 diffuse IBL 按置信度混合，不能叠加；缺 GI 的默认环境分支并非对该表面无阻挡的证明。D 和天空可见度分别校验有效性：有效黑值完整参与，未知不可钳暗 IBL；fallback 最终可能变亮，因此关 GI 回退也要计入画质与时域判例。低率信号从同一合格表面或同一组重建候选得出。base/coat 继续使用同一可解释的环境/局部近似，与 SSSR 中扣除的 baseline **同源同权重**；不要把 D 当物理镜面辐亮度。GI 局部失效时只给正确表面发时域响应；旧的 cache share/历史长度 debug 通道用新事件代替。
 
-## B0：最小闭环验证设计
+## B0：端到端验证模块
 
 B0 在验证侧闭合 `几何/材质 fixture → 有界命中与照明 → World 场 → View D/有效性 → 验证渲染与数值读回`。保留真实可编译的 WGSL、现有 FrameGraph/生产宿主能力，候选不挂公开 GI 开关，不以 CPU 镜像或独立 demo 支持率宣称生产性能。工作线定义具体场景、判据与退出条件。
+
+本节为**一个**决策闭环，而不是五张按环节交付的卡。几何结果由照明消费，照明由场积分消费，场由低率 View 消费；轨迹与现役基线共同约束结论。下文分节仅为依赖与故障定位，首个查询通过不代表已验证架构。整卡如何持续推进、集中验收和何时可判否，见 [B0 模块卡](../workstreams/gi.md#b0可判定的世界-gi-纵切)。
 
 首个纵切用一个有限覆盖盒、固定 probe 地址和每次一个激活的太阳/天空版本；换光用两个连续版本验证。使用真实产品的小资产集检验源数据与 shader 成本；无法用同质量覆盖完整实景时，拆分成本并记录缺证，不以外推数字宣布达标。B0 以固定场/显式状态验证发布，不做生产 streaming，也不依赖时域滤波达成第一轮质量。
 
@@ -99,6 +106,8 @@ B0 在验证侧闭合 `几何/材质 fixture → 有界命中与照明 → World
 先以每个 2×2 像素组选一个有效 opaque winner 为起点，以同面有效样本占优、深度/位置稳定为排序，最终选实际像素的 key 和位置；不在 resolve 合并前后层。使用 `VisibilityKey + Depth` 求测量点，几何法线用可证明同面的深度差分或从 winner 三角形重建；两者皆不可用时不制造法线。比较这种 1/4 像素数 gather 与更低率/块自适应候选。在所属 probe 格的最多 8 个邻居中按覆盖、同侧和距离矩过滤，再用三线性/法线权重归一采样；全率合成最多取附近低率候选，先拒绝错面而非只选最近深度。薄层或全不合格时返回明确 unsupported；对边缘的额外可见性查询只在验证侧有限抽样，证明收益后再决定生产写域和预算，不给每个低率像素追加世界射线。View resize/传送时拒斥旧样本，World 仍可用。
 
 若主方案通过墙体隔离但丢失小窗/近光反射高频，限于同一验证场景加一个高频对照：短程使用屏幕可见几何或近世界精确候选，可靠 hit 计算该面的 `L_o`；只对已证实近段可通行的路径，在实际交接点按方向查询有覆盖和可见性资格的远场 `L_i`。近段 unknown 不读远场当答案，近段 hit 不再累加远场；禁止拿低阶 `D` 或任意距离外的 SH 值直接填 `L_i`。该对照仍输出同一 D/visibility，并计入额外存储与 View pass；需要完整高路径才能成立则退回选型，不把原型偷偷升级为第二条生产 GI。
+
+**收窄后的候选。** [B0 反例](../performance/gi.md#b0-端到端与实景校准)否决了用粗方向距离矩或最小距离单独认证可见性的做法。保留 World 估计与低率重建；先把有界接收点→探针短段查询作为消歧证据，仍只插值可见 probe 的 D，不把它当成高频 radiance 交接方案。当前 GPU 通路只在验证盒内对选定连接开查询；生产候选如需此步骤，必须先通过便宜的可靠性分类，按显式预算选少量不确定连接，拒绝未确认连接，并在实景评估拒绝覆盖、尾延时与真实材质成本。不把每个低率表面的全部邻居变成追踪任务，也不从小盒计时推导生产预算。
 
 ### 4. 事务、失效与释放
 
@@ -121,16 +130,79 @@ B0 在验证侧闭合 `几何/材质 fixture → 有界命中与照明 → World
 | View 与全率合成 | 1080p 内部半宽半高已有 518,400 位置，8 probe 就是 4,147,200 候选访问/视图，尚未计双纹理、重建、历史与 NativeSurface 读取。早拒、稀疏 representative、方向布局/局部性比少一次 dispatch 更值得查；若低率 gather 还是带宽瓶颈，不能仅把 13 pass 换成若干个重采样 pass。 |
 | 光照、绑定与整帧 | 分开记录命中分类、Group/BindingSet、实际材质和 VT、sun occlusion、场发布、View 与 NativeSurface 差额。统一算整帧 GPU P95、GI 开关差额（匹配其他效果）、冷启动、更新尾延时、多 View、最大同时驻留。实际布局逐 pass 统计 storage/uniform buffer、sampled/storage textures、samplers、group、binding size 对齐及 workgroup/dispatch 尺寸；当前 `RendererCore` 因虚拟几何至少请求 16 个每阶段 storage buffer，不以假定八个或可选特性替代 `device.limits`。无 subgroup/f16 专项时同一语义；不为 specialization 另建 owner。 |
 
+## B1：生产闭环设计
+
+**选择**：用现有资产空间 SDF 做可证明的跳空，必要时从同一查询的真实叶几何确认首交；World 用方向辐照场摊销光照，View 用表面约束与有界近段消歧。B0 的解析平面及 CPU 重采样只是对照，并非生产输入。若 SDF 为识别命中而付出的精化、双驻留或未决覆盖不合算，B1 在验证侧用宽 BVH 替换**整个查询内核**做同合同对照；选一个进入生产。SDF 不是必须保住的既有投入。
+
+### 生产帧图与写域
+
+```text
+Cooked Product / GpuScene / VT                   环境 owner
+   资产页 + 实例/材质发布 + 代际/租约         Sun/Sky snapshot（无曝光）
+                      └───────────┬──────────────┘
+                                  ▼
+ World Update · 每 World 每 serial 至多一次，有需求/预算才运行
+   准入 → 选脏 probe → 查询/精化 → 命中材质/遮挡 → 积分写候选槽
+                                  └── 提交后供后续 serial 消费
+
+ 主可见性（最终 winner/Depth）          本 serial 冻结的已提交 World 快照
+                  └──────────────────────┬──────────────────────┘
+                                         ▼
+ View Gather · 每 View：2×2 真表面 → 探针分类 → 可选短段 → 低率 D/状态
+                                         ▼
+ NativeSurface · 全率身份/平面校验 → 漫反射替换、环境反射基底/时域响应
+                          ├─ HDR + 同源 baseline → SSSR
+                          └─ TemporalSeed → 现有时域链
+```
+
+`RendererCore` 只准备 `Scene/World` 和该帧冻结的 View 输入。World 更新依赖 Scene 和环境发布，不读 View depth/HDR；收集 View 对覆盖的需求可以跨帧，主相机不拥有 World。World 与 View 的粗粒度节点分别下沉到 FrameGraph；宏节点内只按真实写后读依赖组织 queue/kernel，不承诺 pass 数。GI 无正式消费者则不建图。`D`、支撑度/sky/响应和低率代表面信息由 GI 拥有；`NativeSurface` 仍是唯一 opaque HDR writer。删旧 HDR capture 节点而不是给它换源。FrameGraph 只在 SSSR 仍要求时保留共享 GI/SSSR 的原 `NearestDepth` producer。
+
+### 世界几何、材质与光照
+
+| 边界 | B1 实现合同 |
+| --- | --- |
+| 工作域与驻留 | `GeometryMeshSdfSourceV1` 的资产页保持原格式；运行时按 World 工作集建稀疏区块的实例贡献索引，不再合成密集距离窗口。索引按实例当前 world bounds 与保守误差覆盖，保留遮挡域（含离屏投影者）与空/未知区分。用 `geometryQueryCut(..., "exact")` 对少量相关资产/区域请求叶页，依赖现有 streaming owner，不在帧中构造/等待目录。`VirtualGeometryResidency::retainQueryGeometry` 只免顶点/索引 payload 全复制；目录会分段并另分配，页会被钉住，段绑定、IO 和滞留都入账。精确是相对于该 Product 的叶几何，不等于未量化源网格。 |
+| 首交身份与查询 | 遍历前进距离满足 B0 证明，应用实例逆变换时保留世界米制 `t`，保守处理量化/非均匀缩放、镜像绕序和双面几何。稀疏砖只用于前进/缩小区间；使用受限叶候选精化，回传 Product slot/generation、绑定代、实例身份及版本、叶簇/局部 primitive、重心、几何面侧与距离。经 GpuScene/Native 发布解析 material，不用 View 的短寿命 `VisibilityKey` 或砖 ID 当 World hit。查询不能跳过更近的未知候选，未就绪目录、候选/步骤溢出和身份不明明确为 `Unknown`。积极退化只减预算，不把截断变成 `Escape`。 |
+| MASK 与遮挡 | Opaque 可在确认最近有效面后结束。MASK 分离「找候选 → alpha/cutoff → 接受或从该面后继续」；跨越 rejection 需保留区间和几何误差，限制续追次数，不能将第一面被裁切直接当天空。复用 `nativeMaterialCoverageProgram` 的 alpha 语义、材质 UV/变换与 cutoff，光线不沿用屏幕 hashed-alpha 随机判据。Cook 的 `maskExcluded`（无覆盖）不是透明。太阳/天空遮挡和局部段查询也用同样的 any-hit MASK 语义；缺页/续追额度耗尽意味着未知，已知遮挡才是零。透明/蒙皮不在 B1 的场景资格内，明确记录不支持，不使用 opaque 代理悄悄通过。 |
+| 取材 | 在 `GpuNativeMaterialScene`/publication 的既有数据域解析实例参数及 `(Program, BindingSet)`，为命中派生只包含 alpha/漫反射率/自发光及必要法线的 `selectAppearanceProductProgram`→`lowerNativeMaterial` 求值变体；复用材质常量、采样器映射和 PBR 漫反射定义。先分桶准入工作，再间接执行，禁止 ray lane 动态解释材质。几何插值使用重心，向采样 callback 提供由射线足迹及三角形 world→UV 雅可比推得的显式梯度/LOD；采用夹断的保守足迹，退化 UV、grazing、材质图的 View/非局部依赖不可直接复用屏幕输入。VT 复用共享页表与可用 mip 的契约，反馈需出自受预算的世界需求，不复用屏幕中心或调试反馈；可用的后备 mip 按真实图像误差验证，阻断 alpha 结论的缺页不视为 clear。先证明已有反馈/发布可接入；若需改外部材料或 VT 契约则停问。 |
+| 世界照明 | 复用 `RendererCore` 当前物理环境/原始 authored radiance 入参及现有环境采样数学，绑定到同一照明快照；距离阈值、世界位置和相位按同一空间约定。World 命中点用同一有界查询验证太阳和有限采样天空；太阳可按估计零漫反射率省查询，emission 不随遮挡归零。需要使用 View VSM 的方案不成立：`OpaqueDirectionalLightPass` 是当前 winner 的直接光产品，不证明离屏可见性。B1 不做 GI 多反弹，也不把 View 阴影、曝光或 HDR 作为材质/照明输入。 |
+
+**场写域。** 从规则稀疏局部格（稳定世界键而非镜头格）选当前有需求、已驻留及过期的 probe，用 deadline/age 给远离相机的有效请求保底。按方向存八面体预积分 D（查询方向为接收法线）、距离矩（查询方向为探针→接收点）、天空和各自有效权重。距离矩以确定的有效范围归一化，`Escape` 的距离可参与统计但不能为超出该范围的接收点担保。B0 的六面场可保留作对照，不是生产表示。比较的是同错误门槛下的成本；距矩不给几何确证，未知样本不给满置信度。第一版分清 `已知零 / 有效 / 无效 / 独立天空可用`，对未取得完整资格的 D 走中性分支，不缩小分母填亮。不要以清空旧光之后连续数帧回退蒙混换光验收。
+
+**有界 GPU 工作的衔接。** 先按实际 probe 需求生成主查询；只有准入的潜在 MASK 才进覆盖队列。遇透明 reject 时将恢复游标、原 ray id 与当前区间写 continuation，用有最大轮数的 indirect 批推进；尚未结束的 lane 仍是 `Unknown`。已确认普通 hit 才产生材质和照明 work；太阳/天空 any-hit 复用遮挡查询机制和 alpha 语义，单独保证阶段容量。GPU 内建计数/indirect 参数和固定消费者序列，不用 CPU 回读决定当帧轮数。超限和 continuation 失败均按原 ray id 写无效信号，不悄悄少写样本。起始可按 Product/geometry bank 分段绑定，若同 ray 横跨多个目录段，最终只接受全部必需段已比较得到的最早有效面，未覆盖更近段不得落入「已确认」队列；性能量化包含跨段合并。
+
+### View 连接判定与合成
+
+1. **入场。** 从最终 `VisibilityKey + Depth` 和冻结的帧几何绑定恢复代表像素；按 2×2 中有效且同侧支持最多的表面选择实际像素，平局固定像素顺序。`GpuVisibilityKeyAbi` 的实例/descriptor/primitive 只在该帧快照有意义；不把原 key 留作脱离租约的时域身份。通过 `native_surface_frontend` 的 winner 解析/位置求值重用已有几何，与 NativeSurface 同一深度约定；不加全屏法线/材质缓冲。
+2. **三级分类。** 在最多八个邻近 probe 内先做 epoch、位置和覆盖、同侧检验，剔除不合格 probe（不是判定物理遮挡）。其余连接分已确认 clear、已确认 blocked、待定。`Clear` 初始仅从足够保守的证据授权，例如短段完全落在同代、完整覆盖的空区内，且不需要越过未认证边界。首版用有限格交段和局部保守占用作为快路径。接收点天然靠近面，**不能只用粗格是否非空**：末格如果仅被接收面的候选包围盒占据，也必须验证端点前的区间（例如交保守局部包围盒，不相交才跳过；收端自身相交只在误差范围和同一表面下排除）。否则判未决，并单测末格造成的请求率；不能靠加大 offset 穿过薄面。视线相似、同墙侧或距矩权重高都不能单独判 clear。距矩可以给未决候选排序；持久复用的段只有在端点（或已证明不变的包络）、探针位置和相关代都匹配时才可复用，初版不量化端点换错误命中。
+3. **有界消歧。** 只把预权重最高的少量未决连接（起始每代表最多一条）写到 GPU compact work list；按低率像素/块及 View 分配预算，记录请求、入队、拒绝与饥饿情况；溢出保留为未决。用同一选定 World tracer 做 `probe→receiver` 有限段，端点偏移要经薄边判例；仅返回 `ClearSegment` 的合格邻居进入归一化。预算不足时当前像素只从已确认邻居估计（不足则 invalid）；不临时发全屏补射线。多个 View 共享 World，却有各自的 View 成本和总预算，不能靠重复 World update 找回遗漏。
+4. **低率发布与全率消费。** D 与 `skyValid`、coverage、代表面身份/视深/几何平面、局部 reset 绑定为同一版本。全率先查自属 tile 再查附近至多四个低率候选（总 tap 上限固定），先按 winner、平面与法线交叉校验；零支持不能扩大到隔墙样本。`NativeSurface` 漫反射输出 `mix(现有 diffuse IBL, D × receiverDiffuse × materialVisibility × contact, weight)`；`weight` 对无效为 0，对完整可信（包括有效黑）为 1；低置信只能对已通过有效性检查的样本调整。`contact` 只作用未表达的近接触项，AO 不重复积分；只有独立合格的 sky 语义才可调环境退路。base/coat 保持与 SSSR baseline 同源同权重；GI 只是低频环境近似，不增加镜面 GI 层。向 TemporalSeed 发按有效表面对齐的 reset/响应；若半率时域必要，历史携带表面连续性与 World 的兼容性证明，不反向给 World 写光。没有 GI 都走现有中性资源及同一材质程序。
+
+### 多视图事务、容量与失效
+
+- **稳定帧**：`f` 的所有 View 绑定已提交的同一 World snapshot；World 只写不被任何在途消费者引用的槽和候选索引。提交前不改变已提交映射；`GPUCommandContext.observeSubmission` 的 submitted 钩推进下一 serial 的 publication，不等 GPU 完成才发布读权（同队列有序）；等最后一次读取/写入 fence 才许可复用。只改本批槽、分片目录/索引，不每帧复制大 atlas。不为 GI 私自 `queue.submit`，不从本帧 GPU 回读驱动调度。
+- **事件帧**：resize/cut 重置 View 的有限历史或表面产品，World 保留稳定区域。灯和环境以显式输入版本驱动，变化后优先更新正在消费的脏 probe；无资格的旧光不冒充新代。几何、MASK、材质或 VT 的内容版本需覆盖最先可能受影响的主射线和遮挡依赖；不能证明空间受影响域时保守让该有限 World 的已发布样本失效，并计恢复成本。只有记录了完整依赖才可更细粒度复用；双 View 共享失效代际。
+- **抢占/关闭**：Device、产品、几何、材质 epoch 随每次异步请求携带，上传超期作废。`abort` 回退未提交候选，已排队的 staging 写仍等 fence；提交失败与 device lost 作废/poison，拒绝把 rejected fence 当作成功回收。disable、profile 改变、world/view dispose 停新工作并释放绑定租约，不维持双 atlas 作永久兜底。未支持、未覆盖或超限有可观测状态，功能退路是中性绑定，不是旧 GI。
+
+### B1 成本账与移植验据
+
+| 边界 | 先核算什么 |
+| --- | --- |
+| World/查询 | 固定 `U×R` 主射线、`Q` 照明射线、每射线区块/节点/精化/MASK 续追、每帧几何页与冷构建上限；分别量 hit、有效着色、unknown 分布与尾部步数。基础版逐 pass 核算目录段/四个 shared geometry banks、实例与请求/输出 storage buffers；不把命中求值的材质、VT bindings 同时塞进 traversal layout。 |
+| View 与第三类工作 | 1080p 2×2 上限 518,400 代表，最多约 415 万候选访问/视图（推算）。候选访问不是射线许可；`V` 条短段上限按 **World/帧与 View** 同时限额，单列短查询、拒绝覆盖与全率采样带宽。测 0%/高不确定率和双 View；若多视图超限只限新需求，不复制 World 或放宽几何证明。 |
+| 实际绑定与峰值 | 用 `RendererCore` 现有 core WebGPU 档（因虚拟几何至少请求每阶段 16 个 storage buffers），逐 compute/layout 统计实际绑定可见性、使用字节、动态 offset、纹理格式/尺寸、indirect 范围与工作组。计算峰值含钉住的额外页、目录、候选与 retired 槽、主/追加 work scratch、PSO/binding 变体和 View；原生产开关 off 不留 GI 页或工作。特性超限拆剖面/改布局或拒绝，不做隐式跨 ABI 或截身份。 |
+| Donor 验据 | 固定 [账本](../porting/renderer.md#6-全局光照) revision；先建立上游同输入的核级对照，再将数据/语义适配到本地，最后以真实消费验收。Brixelizer 只择层级/跳空/局部 traversal 核，距离下界、缺页与真实 hit 自行闭合；`pmndrs/gi` 优先复用八面体编码/采样、积分和调度核，去掉给已证遮挡项的权重 floor；`pmndrs/bvh` 作为预算/身份触发的宽 BVH 验证候选，需保留 tinybvh attribution。B0 原型和公开 Lumen 材料不宣称源代码采用。 |
+
 ## 生产替换与遗留清单
 
-B0 不动生产默认路径。B1 进入条件：有可读的技术/性能证据，命中表示及照明路线可承受真实 PBR/VT，且所有 FrameProgram/NativeSurface 直接消费者已确定。B1 先在验证侧闭合、一次切换后删除旧 owner；不是上线后长期双跑。若低率方案不够好，验证短程挑战者后选一个 gather；若都不合格，留下失败证据并重新选型，不以旧桥接宣布重构成功。
+B0 不动生产默认路径。B1 允许构建和验证一条完整候选，但**接入真实材质/真实消费者并满足工作线闸门之前不切默认**。完成后在同一模块提交集内原子迁移、删旧 owner，不留下运行时双路或适配桥；失败回验证侧改设计，回退用 Git。B0 中卡片捕获的 `Native raster coverage requires a scalar alpha output` 是现役 GI-on 基线失败，不把隔离诊断当原样基线；B1 切换会删除那个未消费的独有 capture 分支，但必须回归仍共用 alpha helper 的主可见性与 VSM，而不是删共享能力或放松 alpha 合同。
 
 | 边界 | 处理 |
 | --- | --- |
 | 调用与跨效果合同 | 留 `RendererCore` composition root、FrameProgram 生产/消费顺序、开关与质量档语义、中性绑定、帧间/多 View 生命周期、全率 fused 及 SSSR 能量替换。必要时新命名/ABI 但一处切换，`globalIlluminationEvidence` 改为 coverage/unknown/committed age/预算及状态；同步 Debug、DevTools 范围及示例就绪判断。 |
 | View 旧主链 | 删除 `GiScreen`/`gi_screen` 旧射线与侧缓存、前帧 HDR 捕获节点和纹理、时空投影/旧统计、GI 独有的 NearestDepth 读依赖（如最终技术不需要）；保留 **SSSR 的** `NearestDepthPyramid`。可复用语义和必要数学，不保留老 pass 或逐射线类别的兼容实现。 |
 | World 旧主链 | 删除由屏幕喂养的 `GiWorldLighting` / `gi_world_lighting` 旧 SH 缓存与读写 ABI，删旧稠密 `GiSdfClipmap`/行计划/旧合成和相应 tracer 路径。不整套搬运 `GiRenderer`/`GiWorld` 的调度。环境采样若复用，迁出旧 cache 绑定层再删旧 owner；`GiSdfLayout`、砖解码和 `GiGpuOwner` 的通用部分按契约复核才留，`GiSdfWorld` 不得包成第二个世界 owner。 |
-| 卡片写入链 | 删除 `GiSurfaceCache`、`GiSurfaceCacheLayout`、`GiCardCapture`、`native_card_capture`、仅供 GI 的 capture directory/routes、特殊 Capture 可见角色/顶点分支及预留 scope/类别。检索唯一消费者后删除，不能动共享 Native material/bin/geometry 或透明路径。若 B0 证据证明缓存命中属性划算，重新按真实 hit identity、脏面积、几何工作和读侧设计最小存储，不续用现有整套卡片。 |
+| 卡片写入链 | 删除 `GiSurfaceCache`、`GiSurfaceCacheLayout`、`GiCardCapture`、`native_card_capture`、仅供 GI 的 capture directory/routes、特殊 Capture 可见角色/顶点分支及预留 scope/类别。检索唯一消费者后删除；保留 `native_coverage`、正常 Native material/bin/geometry 和透明路径。若 B1 以后证据证明缓存命中属性划算，另按真实 hit identity、脏面积、几何工作和读侧设计最小存储，不续用现有整套卡片。 |
 | 共享资产与回归 | 保留 OEGPACK 7 SDF 段、Native/WASM cook 契约、Product 数据及通用几何驻留。若最终不用该资产产品，再单独按全部消费者、格式兼容和产物收据审批退出。迁移 `engine/tests` 与 `tools/gpu-oracle/registry.mjs` 中仍有效的能量、天空/薄墙、运动、换光、容量、toggle/fence 断言；退休 `gi-screen-equivalence` 的旧 kernel 位级等同、旧 pass/scope、卡片布局断言和仅依赖旧 owner 的 `gi-visual` 诊断，保留真实场景机位与时间序列价值。现存源码注释中的旧设计路径随 owner 切换清理；共享 cooker 头改指格式规范时须按规则维护产物收据。 |
 
 ## 来源与复用边界
