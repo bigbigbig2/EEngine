@@ -217,7 +217,7 @@ export function validateSample(
   }
 }
 
-export function validateMetricDescriptor(metric: MetricDescriptor): void {
+function validateMetricDescriptor(metric: MetricDescriptor): void {
   for (const name of ["id", "unit", "owner", "group", "coverage", "definition", "source"] as const) {
     if (typeof metric[name] !== "string" || !metric[name] || metric[name].length > 4096) {
       throw new Error("Invalid metric descriptor text");
@@ -234,7 +234,7 @@ export function validateMetricDescriptor(metric: MetricDescriptor): void {
   }
 }
 
-export function validateScopeDescriptor(scope: ScopeDescriptor): void {
+function validateScopeDescriptor(scope: ScopeDescriptor): void {
   if (
     !Number.isSafeInteger(scope.id) ||
     scope.id < 0 ||
@@ -249,7 +249,7 @@ export function validateScopeDescriptor(scope: ScopeDescriptor): void {
   }
 }
 
-export function validateInstrumentationProfile(
+function validateInstrumentationProfile(
   profile: InstrumentationProfile,
   catalog: MetricCatalog
 ): void {

@@ -1,6 +1,6 @@
 import type { GpuTimingFrame } from "./GpuTimingRuntime.js";
 
-export interface NativeScopeBinding {
+interface NativeScopeBinding {
   readonly timing: GpuTimingFrame;
   readonly occurrences: Uint32Array;
   readonly clockDomain: string;
