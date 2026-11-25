@@ -60,7 +60,7 @@ export interface ResourceEntry {
   last: PassNodeRef | null;
 }
 
-export interface PassNodeRef {
+interface PassNodeRef {
   id: number;
   name: string;
 }
@@ -69,6 +69,6 @@ export function isTransientEntry(entry: ResourceEntry): boolean {
   return !entry.imported;
 }
 
-export function isImportedEntry(entry: ResourceEntry): boolean {
+function isImportedEntry(entry: ResourceEntry): boolean {
   return entry.imported;
 }
