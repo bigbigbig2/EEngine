@@ -2,7 +2,7 @@
 // (performanceCapture=1 exposes window.rendererDevTools). It takes over frame
 // submission so every frame is stepped explicitly, and reads back the production
 // GI products (D, screen rays, world directory) without changing them.
-import { GI_WORLD_STORE_ABI as STORE } from "../../../engine/src/render/gi/GiV3Abi.ts";
+import { GI_WORLD_STORE_ABI as STORE } from "../../../engine/src/render/gi/GiWorldAbi.ts";
 import { GI_SCREEN_RAY_CLASS } from "../../../engine/src/shaders/gi/gi_screen.ts";
 
 const RAY_NAMES = Object.fromEntries(Object.entries(GI_SCREEN_RAY_CLASS).map(([k, v]) => [v, k]));
@@ -200,15 +200,13 @@ export function install() {
       renderer.render_debug_view = name;
     },
     async world() {
-      const store = gi()?.world?.world;
-      if (!store) return null;
-      const capacity = store.capacity;
-      const words = new Uint32Array(await readBuffer(renderer.device, store.bricks, capacity.bricksBytes));
-      const lookup = { outside: 0, empty: 0, surface: 0, pending: 0 };
-      const names = Object.fromEntries(Object.entries(STORE.lookupStatus).map(([k, v]) => [v, k]));
-      for (let ring = 0; ring < capacity.ringCount; ring++) lookup[names[words[capacity.lookupWordBase + ring * 4 + 3] & 255] ?? "outside"]++;
-      const control = new Uint32Array(await readBuffer(renderer.device, store.control, STORE.controlHeaderWords * 4));
-      return { lookup, gather: { exhausted: control[STORE.control.exhaustedSamples], hit: control[STORE.control.hitSamples], miss: control[STORE.control.missSamples] } };
+      // P2-3: the voxel store is gone; the SDF clipmap reports its composition backlog
+      // (dirty rows) and the atlas residency through GI evidence. `lookup` keeps the
+      // closure's shape: pending = uncomposed clipmap rows, surface = resident bricks.
+      const evidence = api.giEvidence();
+      if (!evidence?.worldReady || evidence.buildBacklog === null) return null;
+      const sdf = evidence.sdf ?? null;
+      return { lookup: { pending: evidence.buildBacklog, surface: Math.max(1, sdf?.residentBricks ?? sdf?.bricks ?? 1) }, sdf, prepare: evidence.prepare ?? null };
     },
     /** GI world V4: per-level composition of the world (lookup states) and of the
      * persistent residency rows (pending / empty / sources), against the physical

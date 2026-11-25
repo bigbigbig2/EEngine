@@ -204,12 +204,18 @@ try {
   const points = { floor: [0, 0.3, 0], mid: [0, 5, 0] };
   const views = [[0.017, 1, 0], [0.766, 0.643, 0], [0, 0.643, 0.766], [-0.766, 0.643, 0], [0, 0.643, -0.766]];
   const N = 24;
+  // P2-3 retired the voxel store this audit compares against; record the gap instead of
+  // aborting the session (the sky term itself is measured by the reference export, step 2).
+  let skyRetired = null;
   for (const [name, p] of Object.entries(points)) {
+    if (skyRetired) break;
     const bins = new Map();
     for (const v of views) {
       await gv("pose", p, p.map((c, i) => c + v[i]), true);
       await gv("settle", { frames: 48 });
-      const r = await page.evaluate(() => window.giSkyAudit.meshCompare({ stride: 32 }));
+      let r;
+      try { r = await page.evaluate(() => window.giSkyAudit.meshCompare({ stride: 32 })); }
+      catch (error) { skyRetired = String(error?.message ?? error).split("\n")[0]; break; }
       for (const [dx, dy, dz, meshSky, voxelSky] of r.rays) {
         if (dy <= 0) continue;
         const key = Math.floor((dx + 1) / 2 * N) + N * Math.floor((dz + 1) / 2 * N);
@@ -218,16 +224,21 @@ try {
         bins.set(key, b);
       }
     }
+    if (skyRetired) break;
     let covered = 0, mesh = 0, voxel = 0;
     for (const b of bins.values()) { covered++; mesh += b.mesh / b.n; voxel += b.voxel / b.n; }
     sky[name] = (voxel / covered) / (mesh / covered);
   }
-  await gv("pose", [-8, 7, 0.4], [4, 0, 0.4], true);
-  await gv("settle", { frames: 96 });
-  await gv("step", 1);
-  const probe = await page.evaluate(() => window.giSkyAudit.probeAudit({ maxProbes: 300, dirs: 48 }));
-  summary.metrics.sky = { floorVoxelMesh: sky.floor, midVoxelMesh: sky.mid, voxelMesh: Math.min(sky.floor, sky.mid),
-    probeOverVoxel: probe.gpuSkyFraction / Math.max(1e-6, probe.cpuVoxelSkyLifted) };
+  if (skyRetired) {
+    summary.metrics.sky = { retired: true, reason: `voxel sky audit unavailable after P2-3: ${skyRetired}` };
+  } else {
+    await gv("pose", [-8, 7, 0.4], [4, 0, 0.4], true);
+    await gv("settle", { frames: 96 });
+    await gv("step", 1);
+    const probe = await page.evaluate(() => window.giSkyAudit.probeAudit({ maxProbes: 300, dirs: 48 }));
+    summary.metrics.sky = { floorVoxelMesh: sky.floor, midVoxelMesh: sky.mid, voxelMesh: Math.min(sky.floor, sky.mid),
+      probeOverVoxel: probe.gpuSkyFraction / Math.max(1e-6, probe.cpuVoxelSkyLifted) };
+  }
   summary.steps.sky = { ms: Date.now() - skyStarted };
   log("sky", summary.metrics.sky);
   await save();

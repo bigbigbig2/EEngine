@@ -22,7 +22,7 @@ const { buildGlbSceneCatalog } = await import(dist("loaders/gltf/streaming/GlbSc
 const { WebGeometryRuntimeCooker } = await import(dist("assets/web-cook/WebGeometryRuntimeCooker.js"));
 const layout = await import(dist("render/gi/GiSdfLayout.js"));
 const { giClipmapOrigins } = await import(dist("render/gi/GiWorldResidencyPlan.js"));
-const { GI_V3_DEFAULTS } = await import(dist("render/gi/GiV3Settings.js"));
+const { GI_WORLD_DEFAULTS } = await import(dist("render/gi/GiWorldSettings.js"));
 const { GI_SDF_WORLD_DEFAULTS } = await import(dist("render/gi/GiSdfWorld.js"));
 const Module = (
   await import(
@@ -79,9 +79,9 @@ sceneAssets.forEach((primitive, asset) => {
 });
 
 const settings = {
-  baseVoxelSize: GI_V3_DEFAULTS.baseVoxelSize,
-  levels: GI_V3_DEFAULTS.levels,
-  logicalBricksPerAxis: GI_V3_DEFAULTS.logicalBricksPerAxis
+  baseVoxelSize: GI_WORLD_DEFAULTS.baseVoxelSize,
+  levels: GI_WORLD_DEFAULTS.levels,
+  logicalBricksPerAxis: GI_WORLD_DEFAULTS.logicalBricksPerAxis
 };
 const capacity = layout.giSdfAtlasCapacity(GI_SDF_WORLD_DEFAULTS.atlas);
 // A walk along the nave (Sponza is ~30 m long on x after the 0.008 node scale).

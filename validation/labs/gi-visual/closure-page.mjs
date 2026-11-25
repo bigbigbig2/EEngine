@@ -132,7 +132,7 @@ export function installClosure() {
         frameMs: distribution(frames), longFrames: long.length, longPer10s: (long.length * 10) / seconds,
         longMaxMs: long.length ? Math.max(...long) : 0,
         giRebuilds: before && after ? after.rebuilds - before.rebuilds : null,
-        giRebuildReasons: before && after ? Object.fromEntries(Object.keys(after.reasons).map((k) => [k, after.reasons[k] - before.reasons[k]])) : null,
+        giRebuildReasons: before && after ? Object.fromEntries(Object.keys(after.reasons ?? {}).map((k) => [k, after.reasons[k] - (before.reasons?.[k] ?? 0)])) : null,
         giMaxRebuildMs: after?.maxRebuildMs ?? null };
     },
     /** GI world V4 acceptance diagnostics: GPU timestamps while walking a closure walk
