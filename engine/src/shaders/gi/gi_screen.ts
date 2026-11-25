@@ -93,7 +93,11 @@ export const GI_SCREEN_RAY_CLASS = Object.freeze({
   worldNearest: 7,
   // P2-3: a world hit whose reprojection was rejected (off last frame's screen,
   // occluded there, or no capture): no radiance until the P3 radiance cache.
-  worldUnlit: 8
+  worldUnlit: 8,
+  // P3-S1 (reserved, not produced until S2): a world hit shaded from the surface cache
+  // cards, and one with no card coverage that falls back to the world radiance cache.
+  worldCard: 9,
+  worldCacheFallback: 10
 });
 
 /** Class of a rays[].w value (worldCached carries a sky fraction). */
