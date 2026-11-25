@@ -477,3 +477,22 @@ V4 的数字不能用：不写反馈时页面得不到使用标记，截图清�
 - 参考比：arcade 772、atrium 43.7、gallery 49.1（目标 0.8–1.25）；sky 分项 2071 / 68.6 / 198，sun 0.079 / 0.355 / 0.033 —— 天空项严重过亮、太阳项过暗，劣于 P1。
 - 稳定性：static CV 0.004，flicker p95 0.086（重投影 0.002）。
 - 天空 voxel/mesh 审计随 P2-3 退役，未测；射线类别直方图、worldCached/worldNearest、frameDispatches、图集上传本次闭合脚本未输出，未测。
+
+### P2 闭合：scope 242 是谁（源码推算，2026-11-25，不改算法）
+
+- scope 242 = `world_resolve`（GiScreen.ts:26 `GI_SCREEN_SCOPES`，shader gi_screen.ts:1203），dispatch `[ceil(rays/64), 1]`（GiScreen.ts:658），workgroup 64。
+- 射线数：`traceBatches(2) × ceil(cols/2) × ceil(rows/2) × raysPerProbe(36)`（GiScreen.ts:100，probeSpacing 16）；1080p 实测 146 880 条 → 2 295 个 workgroup。
+- 只有 `rays[].w == PENDING_MISS`（屏幕段未命中）的射线进 `gi_world_trace_from_surface`，步数上限 `traceMaxSteps`（performance 48，GiWorldSettings.ts:11）。
+- 推算：本轮 pending 射线 = environmentMiss 89 229 条；上界 89 229 × 48 ≈ 4.28 M 步；scope 242 P50 4.36 ms ⇒ ≈1.0 ns/步、≈49 ns/射线，与“几乎每条 pending 射线都走满 48 步”一致。4.5 ms 的主因是 pending 射线数 × 满步数，而非 resolve 尾部着色。
+
+### P2 闭合第二轮（2026-11-25，HEAD 6bb8ea47，`2026-11-25T04-41-25.211Z-p2-c4c`）
+
+- 设备/工具同上（`--label=p2-c4c --any-adapter --headed`）；天空回归仍在（gi-c3d-fixup 二分中），数字照记。
+- GI P50 7.12 ms（trace 5.23，world 0.026，denoise 0.47）；scope 242 P50 4.36 / P95 7.52；帧 GPU P50 23.96 / P95 36.28 ms。
+- 射线类别直方图（最后一帧 rays[].w，146 880 条）：screenRadiance 57 651（39.25%）、environmentMiss 89 229（60.75%）、worldHit / worldCached / worldNearest / worldUnlit 均 0。
+- SDF 图集：atlasBytes 33 554 432，residentBricks 0，pendingUploadBricks 0，uploadedBytes 0（每帧上传 0 B）。**世界 SDF 未驻留任何 brick，所有屏幕未命中射线直接落到环境** —— 与 sky 分项过亮（2071 / 68.6 / 198）、sun 过暗一致，是天空回归的直接候选原因（转告 gi-c3d-fixup）。
+- frameDispatches 16（公式，GiRenderer.ts:516 cost，非实测）；窗口内实测有计时的 GI scope 15 个（228 305 241 232 242 243 233 306 234 235 236 239 240 237 315），每 scope 一个 dispatch 点，公式与实测差 1。
+- 走动 GI 开 / 关：arcade 22.5 / 33.6 FPS（比 0.67），atrium 22.0 / 48.3 FPS（比 0.46）；GI 开长帧 220 / 217 每 10 s，关 77 / 1。
+- 走动重建：arcade rebuilds 16、atrium 33，原因全为 `window`，fullRebuilds 0，composedRowsSubmitted 2 304 / 4 752，maxRebuildMs 4.28 —— 走动只有窗口增量重建，无整份重建；长帧不由重建造成（GI 关后 atrium 长帧近 0，长帧来自 GI 常驻成本）。
+- 稳定性：static CV 0.004，flicker p95 0.086（重投影 0.002）；参考比 772 / 43.7 / 49.1 与上一轮相同。
+- 结论：P2 **未闭合**。门：GI P50 7.12 > 5.99 FAIL；参考比 FAIL；sky voxel/mesh 审计已退役未测；稳定性、开关、页面错误 PASS。
