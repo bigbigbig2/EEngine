@@ -39,3 +39,5 @@ verifies:
 - 没跑：完整 test:node、sssr-*（既存失败，非 GI）、P2 闭合。
 
 - 2026-11-25（R3 追踪）：T2 近表面降层，gi-world-trace hits 1317→1314、exhausted 0、fallbacks 91→101、maxHitDistance 门槛 1.9→1.1；T3 续追 +1 级；W3 √ 下界证明保留；W4 确认不截断。7 个 GI oracle 全 PASS，equivalence 类别失配 0.137%。
+
+- 2026-11-25（R3 屏幕）：S6 `e6c41a4b` 去掉 writeFrame/encodeCapture 每帧分配；S3 `44a480e5` visibility g/b/a 复用深度匹配 texel（`6404b8f6` 同步契约测试期望）；S4 `00f53044` 厚度阈值移入 `GI_SCREEN_HIT_THICKNESS`；S5 `450f1be9` 非有限样本权重置 0 并按有效样本数归一化，pdf 下限 36·pdf ≥ 0.5；S2 保持单点（决策记录）。7 个 GI oracle 全 PASS；equivalence 从 exact 变为门槛内（classMismatch 0.0014 < 0.002，来自 S3），类别 worldUnlit 0.361→0.359、screenRadiance 0.271→0.270、worldHit 0.139→0.139、environmentMiss 0.230→0.231，快照未重冻。
