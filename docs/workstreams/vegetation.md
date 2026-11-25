@@ -28,7 +28,7 @@ verifies:
 - **进度**：M0 ✅（`8f3dd8c6`、`62186b97`、`8d016d2b`）；M1 ✅ 已闭合：M1-1/M1-2 `51d826ea`、M1-3 `3185cf56`、M1-4 `2fdc69bd`、M1-5 `f4b91811`、M1-6 `1bf1b45d`、M1-4b `ee7e9d8e`、M1-7 + M1-8 `b75f54d8`…`255f830e`、切包 `5619d1f5`…`22c0ff59`、M1-9（D5 去体素）`76dc946c`。M2-0（评审修复）、M2–M8 未开始。引擎运行时代码尚未改动；V4 cook 与 V5 cook 并存，V4 读取在 M2-1 一次删除。
 - **没跑的检查**：M2-0 评审结论只读源码得出，未跑任何新增 oracle；GPU 侧（VSM 共用实例、时域保护门控）未在开 VSM 的场景验证；Zorah 未重新 cook。
 - **test:node 基线**（2026-11-25 本地运行）：通过 1113、失败 119；其中 118 条在已知清单，**新增 1 条** `web-cook-wasm-artifact.test.mjs`（`GeometryMeshTransport.h` 源码收据过期，需重发 WASM 或刷新收据）。
-- **下一步**：M2-0-9 设计修正、M2-0-10 卡片阈值标定（并行）。
+- **下一步**：M2-1 TS 加载 OEGPACK 7 / ABI V5，删 V6/V4 读取；Web cooker 升 V5。
 - **已知代价**：去掉体素层（决定 (27)）后，苔藓、蕨类、pine_cover 在中距离直接溶解进地面层，体积感变弱，由地面层（M5）与替身（M4）承接。
 - 设计 2026-11-25 合并为一份；旧的架构 / 实现设计移入 `docs/history/design/`（见日志同日条目）。工作区遗留：根批次修复在 `stash@{0}`（决定 I18，不提交）。
 
@@ -46,12 +46,12 @@ verifies:
 | 8 个视角整帧 GPU | ≤ 16.6 ms |
 | 替身 / 网格亮度比（正面光、背光、从上方） | 每项 0.95–1.05 |
 | 轮廓 IoU（替身对网格） | ≥ 0.92 |
-| 卡片几何化 | **待重新标定**：基线 2.9 实测 IoU 0.890–0.978（仅 fern 达 0.975）、粗层材质增长 16–30 倍，只有 MASK 域合计 3.45 倍满足 ≤ 4 倍；只覆盖 Pine。M2-0-10 给出新口径（世界容差 0.25 mm 为主判据、IoU / 增长按材质分档），cook 达不到即失败 |
+| 卡片几何化 | 世界容差 0.25 mm 为主判据；part 材质 IoU ≥ 0.95、MASK 域增长 ≤ 4 倍为 cook 硬门（不达即失败）；coarse-layer 材质 IoU 只报告。Pine 实测 part 最低 0.9519、MASK 3.45 倍（见 [性能 §2.11](../performance/vegetation.md)）；只覆盖 Pine |
 | 溶解带闪烁（时域方差） | ≤ 纯网格基线 1.2 倍 |
 | 运动路径 | 无洞、无可见跳变；帧时间 p95 ≤ 20 ms |
 | Zorah 回归 | 运动 FPS 和画面不低于 OEGPACK 6 |
 | 显存 | 替身完整级 ≤ 256 MiB，基础级全部驻留 |
-| 画质 oracle | **缺口**：亮度比、IoU、闪烁只有阈值没有代码；M2-0-10 定义输入视角、参考图生成和比较方法后，上面的画质行才可验收 |
+| 画质 oracle | 已定义（性能 §2.11）：3 视角线性 HDR Rec.709 luma 亮度比、覆盖掩码 IoU、静止 64 帧溶解带时域方差比；参考图为同机同会话纯网格。代码 M2 闭合实现 |
 
 ## 当前设计
 
@@ -95,8 +95,8 @@ verifies:
 | M2-0-6 | V4 cook golden 哈希清单入库 | test:node 门禁比对 4 场景 918 文件 | ✅ `ee3dae25`：逐字节比对，两次 cook 一致，test:node 新增失败 0；M2-0-5 端到端 −0 读回 `cecfdbbd` |
 | M2-0-7 | scene-assembly-input：实例化节点不再静默丢几何（S1）；归一化整型 ROTATION/SCALE 按类型读（S2） | 两个合同测试反例 | ✅ `c3da908c`：S1/S2 合同测试 5/5，Pine 输入不变 |
 | M2-0-8 | 绑定数检查 `banks+9` → `banks+10`（`ViewGeometryExecution.ts:74`，实际 14 个存储缓冲） | 检查与布局一致的单测 | ✅ `dde1c229`：上限从绑定布局推导（`banks+10`），真机 GPU 未验 |
-| M2-0-9 | 设计修正（先改设计再动代码）：派生槽溢出不出洞（F14，第 0 层无 cluster 兜底）；VSM 分视图派生区或停在粗层（共用 `main.instances`）；时域保护门控改为「有 hashed 路由或存在 VegetationScene」，溶解与替身覆盖率也设覆盖率位；种子溢出改为提高 SSE，不计入 `plant_culled`；删除 §6.2 第二次 HZB 构建 | 设计对应章节已改；派生容量缩小的 GPU oracle 用例写好（M2-5 跑） | 未开始 |
-| M2-0-10 | 卡片阈值重新标定 + 画质 oracle 定义；cook 达不到即失败，不再静默退回 0.5 | 目标表新口径；cardify-scene 阶梯 / 模式选择有测试 | 未开始 |
+| M2-0-9 | 设计修正（先改设计再动代码）：派生槽溢出不出洞（F14，第 0 层无 cluster 兜底）；VSM 分视图派生区或停在粗层（共用 `main.instances`）；时域保护门控改为「有 hashed 路由或存在 VegetationScene」，溶解与替身覆盖率也设覆盖率位；种子溢出改为提高 SSE，不计入 `plant_culled`；删除 §6.2 第二次 HZB 构建 | 设计对应章节已改；派生容量缩小的 GPU oracle 用例写好（M2-5 跑） | ✅ `bfb1b7c0`：设计已改（F14 回退父粗层、种子溢出计 seed_overflow 提 SSE、VSM 停粗层、删第二次 HZB）；GPU oracle 骨架 7 条断言，M2-5 注册并跑 |
+| M2-0-10 | 卡片阈值重新标定 + 画质 oracle 定义；cook 达不到即失败，不再静默退回 0.5 | 目标表新口径；cardify-scene 阶梯 / 模式选择有测试 | ✅ `8cff6c98`：part IoU ≥ 0.95、MASK ≤ 4 倍硬门，不达 cook 失败；卡片契约 6/6，V4 golden 通过 |
 | M2-1 | TS 加载 OEGPACK 7 / ABI V5，删 V6/V4 读取；Web cooker 升 V5 | 夹具重 cook 后现有 oracle 通过 | 未开始 |
 | M2-2 | 发布 VegetationScene、植物侧表、`instanceToPlant` | 契约测试 | 未开始 |
 | M2-3 | 派生帧实例 + 派生 identity + `eengine_frame_instance_build` | `vegetation-part-ref` oracle | 未开始 |

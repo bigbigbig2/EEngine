@@ -160,3 +160,5 @@ verifies:
 - 遗留：原生端到端 −0 读回测试；全量 test:node 未跑。
 
 - M2-0-6 `ee3dae25`：V4 golden 清单 4 场景 918 文件入 test:node 门禁；并行 cook 约 45 s；更新须 `node tools/v4-cook-golden.mjs --twice --update`。M2-0-5 端到端读回 `cecfdbbd`。
+
+- M2-0-9 `bfb1b7c0`：设计修正 + 派生溢出 GPU oracle 骨架（未注册，M2-5）。M2-0-10 `8cff6c98`：卡片门禁重标定，不达 cook 失败；画质 oracle 定义。遗留：只验 Pine；画质 oracle 未实现。
