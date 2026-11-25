@@ -27,9 +27,9 @@ verifies:
 
 | Owner | 核心源码入口 | 当前职责与直接消费者 |
 | :--- | :--- | :--- |
-| **ResidentClusterHeap** | `ResidentClusterHeap.ts`、`ResidentClusterAbi.ts` | 设备共享常驻 80B Cluster 描述符；字 18 在页准备期写入 `meshoptimizer` 保守法线锥（零离线重 Cook）。 |
+| **ResidentClusterHeap** | `ResidentClusterHeap.ts`、`ResidentClusterAbi.ts` | 设备共享常驻 96 B Cluster 描述符，包含 V5 量化位置原点与步长；页准备期计算保守法线锥。 |
 | **ViewGeometryExecution（V6 M3）** | `ViewGeometryExecution.ts`、`view_geometry_selection.ts`、`view_geometry_packet.ts`、`native_packet_visibility.ts` | 无 `seed_tasks` 波次遍历 + 余子式法线锥背面剔除 + `2048B` LDS 唯一顶点预投影微三角剔除 + 单窗 `#directRefs` + `GPURenderBundle` 光栅；输出 ABI5 `rg32uint` VisibilityKey（实例槽 + 24b descriptor + 8b primitive）。同 View 的主视图、透明与阴影共享 `FrameInstances`（336B/槽）。 |
-| **HierarchicalZBuffer（V6 M3）** | `HierarchicalZBuffer.ts`、`hzb_reduce.ts` | 单 Pass 构建 `rg16float` 保守深度金字塔并内联条件恢复参数生成（0-reject 跳过晚剔除），供 VG、SSSR 与 XeGTAO 消费。 |
+| **HierarchicalZBuffer（V6 M3）** | `HierarchicalZBuffer.ts`、`hzb_reduce.ts`、`FrameProgramLowering.ts` | `rg16float` 保守深度金字塔。late recheck 路径先构建 HZB 供恢复，再按恢复工作条件更新最终 HZB；不能按图节点数推断实际 GPU 工作。 |
 | **VSM 阴影管线（V6 M4）** | `VsmDepthBoundsPass` → `VsmReceiverDemandPass` → `VsmAllocatePagesPass` → `VsmAtlasRasterPass` (`VsmGeometryRaster`) → `VsmInvalidationPass` | 管理 `depth32float` Atlas、局部物理槽拓扑失效、单 View `point/stable-PCF` 安全深度延迟，以及由 `publish_dirty` 统一发布的 32B 选中页投影记录（供 broad phase/SAT/双裁剪路径共享）。 |
 
 ## 已知缺口与待处理项
