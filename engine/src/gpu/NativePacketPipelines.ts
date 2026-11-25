@@ -35,6 +35,9 @@ export const GI_CARD_CAPTURE_COLOR_FORMATS = Object.freeze([
   "rgba8unorm"
 ] as const satisfies readonly GPUTextureFormat[]);
 
+/** Card capture depth: same reverse-Z depth32float as the packet raster pipelines. */
+export const GI_CARD_CAPTURE_DEPTH_FORMAT = "depth32float" satisfies GPUTextureFormat;
+
 export function nativeCapturePipelineDescriptor(shader: NativePacketVisibilityShader, cullMode: GPUCullMode) {
   const base = nativePacketPipelineDescriptor(shader, cullMode);
   return {

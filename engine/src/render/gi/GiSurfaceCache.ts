@@ -48,7 +48,7 @@ export const GI_CARD_EMISSIVE_SCALE = 16;
 
 const TEXEL_BYTES = { albedo: 4, normal: 4, emissive: 4 } as const;
 const BUFFER_USAGE = 0x80 /* STORAGE */ | 0x08 /* COPY_DST */ | 0x04; /* COPY_SRC (oracles) */
-const TEXTURE_USAGE = 0x04 /* TEXTURE_BINDING */ | 0x10 /* RENDER_ATTACHMENT */ | 0x01; /* COPY_SRC (oracles) */
+const TEXTURE_USAGE = 0x04 /* TEXTURE_BINDING */ | 0x10 /* RENDER_ATTACHMENT */ | 0x02 /* COPY_DST (capture) */ | 0x01; /* COPY_SRC (oracles) */
 
 export interface GiSurfaceCachePrepareInput {
   readonly assets: readonly GiSdfAssetInput[];
@@ -64,6 +64,8 @@ export interface GiCardInstance {
   readonly cardDesc: number;
   readonly desc: GiCardDesc;
   readonly atlasRect: { readonly x: number; readonly y: number; readonly size: number };
+  /** Asset -> world of the card's instance (column-major affine), for the capture view. */
+  readonly transform: ArrayLike<number>;
   /** Frame serial of the last capture; -1 = pending. */
   lastCaptureFrame: number;
 }
@@ -285,6 +287,7 @@ export class GiSurfaceCache extends GiGpuOwner {
           cardDesc: entry.card,
           desc: assetCards[instance.asset]![entry.card]!,
           atlasRect: rect,
+          transform: instance.transform,
           lastCaptureFrame: moved ? -1 : previous.lastCaptureFrame
         });
       }

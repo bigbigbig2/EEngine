@@ -11,6 +11,7 @@ import type { PhysicalEnvironmentView } from "../environment/PhysicalEnvironment
 import type { GPUViewContext } from "../ViewContext.js";
 import type { GlobalIlluminationSettings } from "./GlobalIlluminationSettings.js";
 import { GiWorld } from "./GiWorld.js";
+import { GiCardCapture } from "./GiCardCapture.js";
 import { giWorldSettings } from "./GiWorldSettings.js";
 import type { GiWorldLightingCapture } from "./GiWorldLighting.js";
 import { GI_SCREEN_POLICIES, GiScreen, type GiScreenCaptureInput, type ScreenPipelinesHandle } from "./GiScreen.js";
@@ -53,6 +54,8 @@ export interface GiRendererFrame {
   readonly capture: GiWorldLightingCapture;
   /** Native material publication the card capture evaluates; null without a Native scene. */
   readonly materials: GpuNativeMaterialPublication | null;
+  /** Render world the card capture selects from. */
+  readonly runtime: GpuRenderWorldRuntime;
   readonly serial: number;
   readonly camera: {
     readonly position: readonly [number, number, number];
@@ -207,6 +210,7 @@ export class GiRenderer {
   }
 
   private materialRevision = 0;
+  private cardCapture: GiCardCapture | null = null;
 
   private lightingResponse(input: GiRendererFrameInput): boolean {
     if (this.responseFrame !== input.frameIndex) {
@@ -333,6 +337,7 @@ export class GiRenderer {
       pipelines: active ? this.pipelines : null,
       capture,
       materials,
+      runtime: input.runtime,
       serial: input.frameIndex,
       camera: {
         position,
@@ -354,6 +359,20 @@ export class GiRenderer {
     if (world !== null && frame.primary && this.encodedSerial !== frame.serial && !this.stopped) {
       this.encodedSerial = frame.serial;
       world.encodeFrame(frame.command, { serial: frame.serial });
+      // GI P3-S1: budgeted card capture after the plan is applied (also while GI is inactive).
+      const cache = world.surfaceCache;
+      if (cache !== null && frame.materials !== null && frame.materials.captureDirectory !== null) {
+        if (this.cardCapture?.cache !== cache) {
+          const previous = this.cardCapture;
+          if (previous !== null) frame.command.destroyAfterGpuDone({ destroy: () => previous.destroy() });
+          this.cardCapture = new GiCardCapture(this.graphics, cache);
+        }
+        this.cardCapture.encode(frame.command, {
+          serial: frame.serial,
+          publication: frame.materials,
+          runtime: frame.runtime
+        });
+      }
     }
     if (!frame.active) {
       return;
@@ -537,7 +556,8 @@ export class GiRenderer {
       prepare: evidence,
       sdf: world?.sdfWorld?.evidence() ?? null,
       // GI P3-S1: surface cache cards / coverage / bytes (no shading consumer yet).
-      surfaceCache: world?.surfaceCache?.evidence() ?? null
+      surfaceCache: world?.surfaceCache?.evidence() ?? null,
+      cardCapture: this.cardCapture?.evidence() ?? null
     });
   }
 
@@ -561,7 +581,10 @@ export class GiRenderer {
     }
     const world = this.world;
     this.world = null;
+    const capture = this.cardCapture;
+    this.cardCapture = null;
     const destroy = (): Promise<void> | undefined => {
+      capture?.destroy();
       const retired = world?.retire();
       this.neutralDiffuse.destroy();
       this.neutralEnvironment.destroy();

@@ -249,6 +249,22 @@ export class ViewGeometryExecution {
   ): Promise<void> {
     return prepareNativePacketPipelines(graphics, publication);
   }
+  /** GI P3-S1: compiles every capture route x side pipeline of `publication`. */
+  static prepareCapturePipelines(
+    graphics: GraphicsContext,
+    publication: GpuNativeMaterialPublication
+  ): Promise<void> {
+    const provoking = !graphics.device.features.has("primitive-index" as GPUFeatureName);
+    const jobs: Promise<unknown>[] = [];
+    for (const route of publication.captureRoutes) {
+      const shader = ViewGeometryExecution.captureShader(route, 4, provoking, graphics.foliage.sampling);
+      for (const side of [0, 1] as const) {
+        if ((route.sides & (1 << side)) === 0) continue;
+        jobs.push(graphics.render_pipelines.prepare(nativeCapturePipelineDescriptor(shader, side ? "none" : "back")));
+      }
+    }
+    return Promise.all(jobs).then(() => undefined);
+  }
 
   readonly capacity: ViewGeometryCapacity;
   readonly plan: GeometryTraversalPlanPages;
@@ -1141,7 +1157,9 @@ export class ViewGeometryExecution {
       this.#packetWords[3] = frame.generation;
       this.#packetWords[4] = this.capacity.indexWord;
       this.#packetWords[5] = this.capacity.primitiveWord;
-      this.#packetWords[6] = packedViewport;
+      // Capture disables the packet micro-cull: it projects with the main camera's
+      // object_to_clip, not the card views.
+      this.#packetWords[6] = this.role === "capture" ? 0 : packedViewport;
       this.#packetWords[7] = this.capacity.triangleCapacity;
       device.queue.writeBuffer(this.#packetSettings, 0, this.#packetWords);
       encoder.copyBufferToBuffer(this.camera, 384, this.#rasterView, 0, 64);
