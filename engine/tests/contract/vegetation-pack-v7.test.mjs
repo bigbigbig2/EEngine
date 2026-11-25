@@ -494,3 +494,32 @@ test("M2-0-2 F8: assembly reserved flag bit 2 (former hasVoxel) must be zero", (
   encodeAssemblyRecord(view, 0, { ...record, flags: ASSEMBLY_FLAGS.reservedMustBeZero });
   assert.throws(() => decodeAssemblyRecord(view, 0), { message: "Vegetation section: assembly reserved flag bit 2 must be zero" });
 });
+
+// M2-0-4 (F15) positive: a cell pack whose only group is PART_PROXY carries no vertex formats;
+// the writer, C++ reader and TS reader all accept it (before the fix both readers rejected it).
+test("OEGPACK 7 oracle: PART_PROXY-only cell pack with an empty format table is accepted", async (t) => {
+  if (!existsSync(cooker)) return t.skip("原生 cooker 未构建（npm --prefix engine run build:native-cooker）");
+  const dir = join(root, ".local/vegetation-pack-v7-proxy-only");
+  rmSync(dir, { recursive: true, force: true });
+  mkdirSync(dir, { recursive: true });
+  const place = (part, s) => `c ${part} ${s} 0 0 0 ${s} 0 0 0 ${s} 0 0 0`;
+  const job = [
+    `part 0 3 ${join(fixtures, "mask-part.canonical")} ${join(fixtures, "coverage-m003-64.ecov")}`,
+    `part 1 12 ${join(fixtures, "opaque-part.canonical")} -`,
+    "cell 0 0 0 0 -1 0 4 2 4", "assembly tree 4", place(1, 1), "patch shrub-a 4 1 0", place(1, 0.5), "end"
+  ].join("\n");
+  writeFileSync(join(dir, "job.txt"), job + "\n");
+  const packDir = join(dir, "pack");
+  const cooked = spawnSync(cooker, ["vegetation-assembly", join(dir, "job.txt"), dir, "--threads", "4", "--pack", packDir], { encoding: "utf8", windowsHide: true, timeout: 300_000 });
+  assert.equal(cooked.status, 0, cooked.stderr);
+  const speciesPath = findPack(join(packDir, "species")), cellPath = findPack(join(packDir, "cell-0"));
+  const bytes = new Uint8Array(readFileSync(cellPath));
+  const l = layout(bytes);
+  assert.equal(l.u32(60), 0, "cell pack should have an empty vertex format table");
+  assert.ok(l.groupCount > 0, "cell pack should keep its PART_PROXY group");
+  for (let g = 0; g < l.groupCount; g++) assert.ok(l.groupFlags(g) & PROXY, `group ${g} is not PART_PROXY`);
+  const cpp = cliValidate(cellPath, false, [speciesPath]);
+  assert.ok(cpp, "C++ rejects the PART_PROXY-only cell pack");
+  const ts = await openOegPackV7(memory(bytes), { verifyPages: true, imports: [memory(new Uint8Array(readFileSync(speciesPath)))] });
+  assert.equal(String(ts.firstFrameEnd), String(cpp.firstFrameEnd));
+});
