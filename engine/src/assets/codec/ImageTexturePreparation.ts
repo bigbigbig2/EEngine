@@ -67,15 +67,6 @@ export function registerImageDirectorySnapshot(
   directoryOrigins.set(snapshot, source);
 }
 
-function imageLeaseSource(lease: ImageTextureLease): ImageTextureDirectory {
-  assertImageTextureLease(lease);
-  const source = directoryOrigins.get(lease.directory);
-  if (!source) {
-    throw new Error("Image receipt directory was not registered by its preparation owner");
-  }
-  return source;
-}
-
 /** Unique consumer handles share immutable CPU backing; closed handles cannot record again. */
 export class ImageTextureLease {
   private readonly backing: { refs: number; retired: boolean; release(): void };

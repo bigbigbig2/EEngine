@@ -9,7 +9,6 @@ import {
 export const IMAGE_PAGE_INTERIOR = 128;
 export const IMAGE_PAGE_GUTTER = 8;
 export const IMAGE_PAGE_SIZE = IMAGE_PAGE_INTERIOR + 2 * IMAGE_PAGE_GUTTER;
-const IMAGE_PAGE_MAX_OWNERS = 16;
 const pageSources = new WeakMap<ImagePagePlan, ImageTextureDirectory>();
 const tailLevels = new WeakSet<ImageTailLevel>();
 // Preserve the established protected-tail packing, including block-aligned gutters.

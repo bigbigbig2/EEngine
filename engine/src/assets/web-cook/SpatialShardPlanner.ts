@@ -24,7 +24,6 @@ import {
 import type { GlbPrimitiveRangeReader } from "./gltf/GlbPrimitiveCanonicalizer.js";
 
 export const WEB_SPATIAL_SHARD_PARTITION_VERSION = "morton-radix-prefix-v1";
-const WEB_SPATIAL_SHARD_MIN_TRIANGLES = 256 * 1024;
 const WEB_SPATIAL_SHARD_MAX_TRIANGLES = 2 * 1024 * 1024;
 const DEFAULT_BUCKET_BITS = 12;
 const SCAN_TRIANGLES = 64 * 1024;

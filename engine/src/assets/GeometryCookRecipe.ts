@@ -1,6 +1,4 @@
-/** Deterministic, device-independent inputs that affect cooked geometry bytes. */
 
-const GEOMETRY_COOK_RECIPE_V4_VERSION = 5;
 export const UPSTREAM_GEOMETRY_REFERENCE_COMMIT = "9e1f07b159d3cb777f1c67ed31fc11fd117986f4";
 
 /** Native kHierarchy* constants: same clusters and DAG, different recorded parent error. */

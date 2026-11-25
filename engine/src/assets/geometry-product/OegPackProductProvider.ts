@@ -151,9 +151,6 @@ function throwIfAborted(signal?: AbortSignal): void {
       ? signal.reason
       : new DOMException("The operation was aborted", "AbortError");
 }
-function fromHex(value: string): Uint8Array {
-  return fromHexBytes(value, 32);
-}
 function fromHexBytes(value: string, byteLength: number): Uint8Array {
   if (!new RegExp(`^[0-9a-f]{${byteLength * 2}}$`, "u").test(value))
     throw new Error(`expected ${byteLength}-byte lowercase hex`);

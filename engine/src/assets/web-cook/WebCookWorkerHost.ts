@@ -267,10 +267,6 @@ export class WebCookWorkerHost {
   }
 }
 
-function installWebCookWorkerHost(options: WebCookWorkerHostOptions): WebCookWorkerHost {
-  return new WebCookWorkerHost(options);
-}
-
 function assertCommand(value: unknown): WebCookCommand {
   if (!value || typeof value !== "object")
     throw new TypeError("Web Cook Worker received a non-object command");

@@ -310,38 +310,6 @@ export async function openRuntimeAssetPackageV2(
   });
 }
 
-function selectRuntimeAssetVariantV2(
-  manifest: RuntimeAssetManifestV2,
-  availableFeatures: ReadonlySet<string>,
-  preferredProfiles: readonly string[] = [],
-  availableLimits?: Readonly<Record<string, number>>,
-): RuntimeAssetVariantV2 {
-  const profileRank = new Map(preferredProfiles.map((profile, index) => [profile, index]));
-  const candidates = manifest.variants
-    .filter((variant) => variant.requiredFeatures.every((feature) => availableFeatures.has(feature)))
-    .filter(
-      (variant) =>
-        availableLimits === undefined ||
-        variant.requiredLimits.every(({ name, min }) => {
-          const actual = availableLimits[name];
-          return actual !== undefined && Number.isFinite(actual) && actual >= min;
-        }),
-    )
-    .sort((left, right) => {
-      const leftRank = profileRank.get(left.profile) ?? Number.MAX_SAFE_INTEGER;
-      const rightRank = profileRank.get(right.profile) ?? Number.MAX_SAFE_INTEGER;
-      return leftRank - rightRank || left.id.localeCompare(right.id);
-    });
-  const selected = candidates[0];
-  if (selected === undefined) {
-    throw manifestError(
-      "variant-unavailable",
-      `Asset '${manifest.assetId}' has no variant compatible with the enabled capability set`,
-    );
-  }
-  return selected;
-}
-
 function validateManifest(raw: unknown): RuntimeAssetManifestV2 {
   if (!isRecord(raw)) throw manifestError("manifest-shape", "Runtime Asset Manifest V2 must be an object");
   const manifest = normalizeManifest(raw as unknown as RuntimeAssetManifestV2);

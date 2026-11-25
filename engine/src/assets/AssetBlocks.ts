@@ -1,7 +1,5 @@
 import { decodeGeometryZstd, decodeGeometryMeshZstd } from "./codec/GeometryZstd.js";
 import { imageTextureHash } from "./ImageTextureProduct.js";
-
-const ASSET_BLOCK_DIRECTORY_BYTES = 64;
 export interface AssetBlock {
   readonly blobId: string;
   readonly offset: bigint;

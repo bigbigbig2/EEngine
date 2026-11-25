@@ -6,10 +6,6 @@ import {
 } from "../GeometryAbiV4.js";
 
 const GEOMETRY_QUERY_VERSION = 5;
-const GEOMETRY_QUERY_INDEX_HEADER_BYTES = 128;
-const GEOMETRY_QUERY_GROUP_BYTES = 64;
-const GEOMETRY_QUERY_CLUSTER_BYTES = 8;
-const GEOMETRY_QUERY_PAGE_DIRECTORY_BYTES = 48;
 const INVALID = 0xffffffff;
 
 export interface GeometryQueryIndex {
