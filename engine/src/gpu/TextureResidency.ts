@@ -28,8 +28,6 @@ import { textureBindingSetPolicy } from "./TextureBindingSetPolicy.js";
 import { encodeSamplerClass, GPU_MATERIAL_VISIBILITY_SAMPLER } from "./GpuMaterialVisibilityAbi.js";
 import { selectAppearanceProductProgram } from "../material/AppearanceGraphCompiler.js";
 import { TransparencyMode } from "../material/enums.js";
-
-const TEXTURE_RESIDENCY_MAX_SIZE = 16384;
 const TEXTURE_RESIDENCY_BUDGET_BYTES = 2 * 1024 * 1024 * 1024;
 interface TextureBindingSetBankDescriptor {
   readonly bindingSlot: number;

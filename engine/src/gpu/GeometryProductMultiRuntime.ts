@@ -1706,19 +1706,6 @@ function copyBytes(source: Uint8Array): Uint8Array<ArrayBuffer> {
   return bytes;
 }
 
-function align16(value: number): number {
-  const result = Math.ceil(value / 16) * 16;
-  if (!Number.isSafeInteger(result)) throw new RangeError("Geometry Product metadata heap size overflow");
-  return result;
-}
-
-function alignDown16(value: number): number {
-  const result = Math.floor(value / 16) * 16;
-  if (!Number.isSafeInteger(result) || result <= 0)
-    throw new RangeError("Geometry Product metadata heap size is invalid");
-  return result;
-}
-
 /** Small CPU free-range list. Published ranges never move; callers free after fences. */
 class MetadataRanges {
   readonly #free: Array<{ begin: number; count: number }>;

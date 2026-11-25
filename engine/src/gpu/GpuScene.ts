@@ -271,9 +271,6 @@ const STORAGE_USAGE = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBuff
 const U32_MAX = 0xffffffff;
 const NEVER_PATCHED_FRAME = U32_MAX;
 
-/** Public semantic flags accepted by InstanceSource; byte layout stays internal. */
-const INSTANCE_SOURCE_FLAGS = GPU_INSTANCE_FLAGS;
-
 /**
  * Unique owner of physical instance records and per-world active-slot domains.
  * Slots stay stable across non-tail removal; only active ordinals swap. All

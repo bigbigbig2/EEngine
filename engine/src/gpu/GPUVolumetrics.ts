@@ -38,8 +38,6 @@ const GPU_VOLUMETRIC_METADATA_TYPE = StructType.from(
 );
 
 const GPU_VOLUMETRIC_RECORD_BYTES = GPU_VOLUMETRIC_INSTANCE_TYPE.aligned_size;
-const GPU_VOLUMETRIC_METADATA_BYTES = GPU_VOLUMETRIC_METADATA_TYPE.size;
-const GPU_VOLUMETRICS_UPDATE_LABEL = "volumetrics update";
 
 type GPUVolumetricRecord = {
   particle_spec: {

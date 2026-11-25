@@ -423,14 +423,6 @@ const COMPRESSED_FORMAT_BLOCKS: Readonly<Record<string, TextureBlockInfo>> = {
   "eac-rg11snorm": block(4, 4, 16)
 };
 
-function estimateBufferBytes(input: { readonly size: number }): number {
-  if (!Number.isFinite(input.size)) throw new RangeError("buffer size must be finite");
-  if (!Number.isInteger(input.size) || input.size < 0) {
-    throw new RangeError("buffer size must be a non-negative integer");
-  }
-  return input.size;
-}
-
 export function estimateTextureBytes(input: {
   format: string;
   width: number;
