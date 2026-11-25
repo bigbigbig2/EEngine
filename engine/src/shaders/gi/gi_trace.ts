@@ -173,13 +173,13 @@ fn gi_world_trace(origin: vec3f, direction: vec3f, t_max: f32, seed: u32) -> GiT
 }
 
 // A ray that exhausts its step budget among dense geometry continues from its end
-// point two clipmap levels coarser (larger steps), so it still reaches a hit or the
+// point one clipmap level coarser (larger steps; one level keeps the W1 error at 2x, not 4x), so it still reaches a hit or the
 // sky; a ray still exhausted there reads the brick radiance cache.
 fn gi_world_trace_continued(origin: vec3f, direction: vec3f, t_max: f32, seed: u32) -> GiTraceResult {
   var hit = gi_world_trace_level(origin, direction, t_max, seed, 0u);
   if (hit.status == GI_TRACE_EXHAUSTED && hit.t < t_max) {
     let start = hit.t;
-    let coarse = min(hit.level + 2u, gi_world.grid.x - 1u);
+    let coarse = min(hit.level + 1u, gi_world.grid.x - 1u);
     var next = gi_world_trace_level(origin + direction * start, direction, max(t_max - start, 0.0), seed, coarse);
     next.t += start;
     next.steps += hit.steps;
