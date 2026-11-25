@@ -628,7 +628,8 @@ export function giSdfSceneInstances(
   for (let slot = 0; slot < count; slot++) {
     const at = slot * GPU_INSTANCE_RECORD_STRIDE;
     const flags = records.getUint32(at + GPU_INSTANCE_RECORD_OFFSETS.flags, true);
-    if ((flags & GPU_INSTANCE_FLAGS.GeometryPending) !== 0) continue;
+    // Free slots (Active clear) keep a zero affine; they are not scene instances.
+    if ((flags & GPU_INSTANCE_FLAGS.Active) === 0 || (flags & GPU_INSTANCE_FLAGS.GeometryPending) !== 0) continue;
     const product = bySlot.get(records.getUint32(at + GPU_INSTANCE_RECORD_OFFSETS.product_table_slot, true));
     const local =
       records.getUint32(at + GPU_INSTANCE_RECORD_OFFSETS.geometry_record_index, true) -

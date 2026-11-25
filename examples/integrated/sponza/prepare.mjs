@@ -76,9 +76,12 @@ if (!process.argv.includes("--download-only")) {
   assert.equal(manifest.source.images, 69);
   assert.equal(document.materials.filter((m) => m.alphaMode === "MASK").length, 3);
   const published = await publishScenePackage(scratch, paths.root);
-  const nativeBuild = JSON.parse(
-    await readFile(resolve(root, ".local/extreme-web-asset/native-build.json"), "utf8")
-  );
+  // The AVIF encoder build record is provenance only; the BC cook path does not consume it.
+  const nativeBuildPath = resolve(root, ".local/extreme-web-asset/native-build.json");
+  const nativeBuild = await readFile(nativeBuildPath, "utf8").then(JSON.parse, (error) => {
+    if (error.code !== "ENOENT") throw error;
+    return null;
+  });
   await atomicWrite(
     resolve(assets, "scene-info.json"),
     JSON.stringify(

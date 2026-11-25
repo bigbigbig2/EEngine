@@ -128,7 +128,8 @@ export function installClosure() {
         worldPasses: c.worldPasses, screenPasses: c.screenPasses, capturePasses: c.capturePasses,
         worldBytes: c.worldBytes, screenBytes: c.screenBytes, prepare: c.prepare,
         sdf: s ? { atlasBytes: s.atlasBytes, residentBricks: s.residentBricks, pendingUploadBricks: s.pendingUploadBricks,
-          uploadedBricks: s.uploadedBricks, uploadedBytes: s.uploadedBytes, residentMips: s.residentMips, missingMips: s.missingMips } : null };
+          uploadedBricks: s.uploadedBricks, uploadedBytes: s.uploadedBytes, residentMips: s.residentMips, missingMips: s.missingMips,
+          productsWithoutSdf: s.productsWithoutSdf, unmappedInstances: s.unmappedInstances, products: s.products, instances: s.instances } : null };
     },
     walkPose(name) {
       const [position, target] = WALKS[name](0);
