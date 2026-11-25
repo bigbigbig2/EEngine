@@ -1,6 +1,7 @@
 import { WORLD_RAY_INSTANCE_WGSL } from "../render/rayquery/WorldRayAbi.js";
 import { GEOMETRY_QUERY_DIRECTORY_CLUSTER_BYTES } from "../gpu/GeometryQueryDirectory.js";
 import { frameGeometrySourceWgsl, FRAME_ATTRIBUTE_OCT_DECODE_WGSL } from "./geometry_source_decode.js";
+import { GEOMETRY_LAYOUT_V5 } from "../assets/GeometryLayoutV5.generated.js";
 
 /* Altered WGSL adaptation of RadeonRays
  * c8890b96b1f976bedd2cd280cc170dff5d655e0a,
@@ -90,14 +91,16 @@ fn query_triangle(index: u32) -> QueryTriangle {
   let format = product_heap[at + 5u];
   let counts = frame_vertex_load_resident(location, group, local_meshlet,
     at + 24u, format + 1u, format);
-  let stride = source_format0 & 0xffffu;
+  let stride = source_format.stride;
   let primitive = target_primitive - product_heap[geometry.prefix_word + low];
+  // V5 vertex block: streams + optional sign bits + optional wide high words.
+  let vertex_bytes = geometry_v5_high_offset(counts.x, source_format) +
+    select(0u, counts.x * ${GEOMETRY_LAYOUT_V5.vertex.positionHighWidth}u, (source_meshlet.flags & ${GEOMETRY_LAYOUT_V5.meshletFlags.widePosition}u) != 0u);
   if (counts.x == 0u || counts.x > 128u || primitive >= counts.y ||
       counts.y != product_heap[at + 3u] || stride == 0u ||
-      (source_resident_address & 0x3fffffffu) < group_byte ||
-      (source_resident_address & 0x3fffffffu) - group_byte > payload ||
-      counts.x * stride + select(0u, (counts.x + 7u) / 8u, (source_format2 >> 24u) == 1u) >
-        payload - ((source_resident_address & 0x3fffffffu) - group_byte)) {
+      source_vertex_byte < group_byte ||
+      source_vertex_byte - group_byte > payload ||
+      vertex_bytes > payload - (source_vertex_byte - group_byte)) {
     return result;
   }
   let v0 = frame_triangle_corner(primitive, 0u);
