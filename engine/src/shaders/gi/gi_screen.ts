@@ -217,6 +217,11 @@ export function giRadianceClampLuminance(sunIrradiance: readonly [number, number
 const GI_RADIANCE_DEPTH_SLACK = 0.1;
 const GI_RADIANCE_DEPTH_SLOPE = 0.03;
 
+/** R3 S4: screen-hit thickness of the screen trace (single source for CPU and WGSL):
+ * a ray more than `base` m + `slope` x surface linear depth behind the front surface
+ * passed behind it. Fixed algorithm constant, not a quality setting. */
+export const GI_SCREEN_HIT_THICKNESS = Object.freeze({ base: 0.15, slope: 0.02 });
+
 export function giScreenWgsl(physical: boolean, clouds: boolean): string {
   const environment = giWorldEnvironmentWgsl(physical, clouds);
   return /* wgsl */ `
@@ -226,6 +231,8 @@ const GI_PROBE_SPACING: u32 = ${GI_SCREEN_ABI.probeSpacing}u;
 const GI_RAYS: u32 = ${GI_SCREEN_ABI.raysPerProbe}u;
 const GI_RADIANCE_DEPTH_SLACK: f32 = ${GI_RADIANCE_DEPTH_SLACK.toFixed(3)};
 const GI_RADIANCE_DEPTH_SLOPE: f32 = ${GI_RADIANCE_DEPTH_SLOPE.toFixed(3)};
+const GI_SCREEN_HIT_THICKNESS_BASE: f32 = ${GI_SCREEN_HIT_THICKNESS.base.toFixed(3)};
+const GI_SCREEN_HIT_THICKNESS_SLOPE: f32 = ${GI_SCREEN_HIT_THICKNESS.slope.toFixed(3)};
 
 fn saturate(v: f32) -> f32 {
   return clamp(v, 0.0, 1.0);
@@ -896,8 +903,8 @@ fn gi_screen_trace(origin: vec3f, direction: vec3f) -> GiScreenHit {
   let surface_world = gi_pixel_position(pixel, depth);
   let surface_depth = gi_linear_depth(surface_world);
   let ray_depth = gi_linear_depth(gi_unproject(position.xy, position.z));
-  // Thickness: a ray more than 15 cm (+2%) behind the front surface passed behind it.
-  if (ray_depth - surface_depth > 0.15 + surface_depth * 0.02) {
+  // Thickness (GI_SCREEN_HIT_THICKNESS): a ray further behind the front surface passed behind it.
+  if (ray_depth - surface_depth > GI_SCREEN_HIT_THICKNESS_BASE + surface_depth * GI_SCREEN_HIT_THICKNESS_SLOPE) {
     return result;
   }
   let surface = gi_surface(pixel);
