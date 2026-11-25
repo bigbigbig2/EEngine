@@ -77,10 +77,15 @@ test("GI D is one bilateral read without provenance or repeated pi/AO; blends wi
   assert.match(descriptor.source, /let gi = native_gi_irradiance\(pixel, view_depth\);/);
   // GI world V4: D and diffuse IBL x probe sky visibility blend by probe confidence
   // (visibility a); an unsupported texel (gi.a = 0) keeps the occluded IBL only.
+  // R3 S3: every visibility channel comes from the one depth-matched texel that also
+  // gives the sky visibility (r), never from an unmatched pixel >> 1 texel.
+  assert.match(descriptor.source, /let gi_visibility = native_gi_visibility_texel\(pixel, view_depth\);\s+let gi_sky = gi_visibility.r;/);
   assert.match(
     descriptor.source,
-    /let gi_weight = select\(0.0, mix\(NATIVE_GI_FRESH_WEIGHT, 1.0, saturate\(native_gi_visibility_channels\(pixel\).a\)\), gi.a > 0.0\);/
+    /let gi_weight = select\(0.0, mix\(NATIVE_GI_FRESH_WEIGHT, 1.0, saturate\(gi_visibility.a\)\), gi.a > 0.0\);/
   );
+  assert.match(descriptor.source, /return NATIVE_GI_REACTIVE \* native_gi_visibility_texel\(pixel, view_depth\).g;/);
+  assert.doesNotMatch(descriptor.source, /native_gi_visibility_channels|native_gi_sky_visibility/);
   assert.match(
     descriptor.source,
     /mix\(irradiance \* material.diffuse \* RECIPROCAL_PI \* diffuse_ao \* gi_sky,\s+gi.rgb \* material.diffuse \* occlusion.material_visibility \* gi_contact, gi_weight\)/
