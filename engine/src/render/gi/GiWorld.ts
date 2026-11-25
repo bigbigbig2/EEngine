@@ -29,6 +29,14 @@ export interface GiWorldPrepareEvidence {
   readonly composedRows: number;
   readonly publicationRevision: number;
   readonly pendingSources: number;
+  /** Plans counted as world rebuilds (every plan re-plans the SDF residency), per reason. */
+  readonly rebuilds: number;
+  readonly reasons: Readonly<Record<string, number>>;
+  readonly maxRebuildMs: number;
+  /** Full-world plans ("initial"): every clipmap row re-targeted at once. */
+  readonly fullRebuilds: number;
+  /** Clipmap rows submitted for incremental composition since creation. */
+  readonly composedRowsSubmitted: number;
 }
 
 export interface GiWorldPrepareInput {
@@ -80,6 +88,9 @@ export class GiWorld {
   private plans = 0;
   private lastReason: string | null = null;
   private lastPrepareMs = 0;
+  private maxPrepareMs = 0;
+  private readonly reasonCounts: Record<string, number> = {};
+  private rowsSubmitted = 0;
   private stopped = false;
   private readonly retirements = new Set<Promise<void>>();
 
@@ -103,7 +114,12 @@ export class GiWorld {
       coarseDirtyRows: Number.isFinite(this.coarseDirty) ? this.coarseDirty : -1,
       composedRows: this.clipmap?.composedRows ?? 0,
       publicationRevision: this.sdf?.publication?.revision ?? 0,
-      pendingSources: this.sdf?.pendingSources ?? 0
+      pendingSources: this.sdf?.pendingSources ?? 0,
+      rebuilds: this.plans,
+      reasons: Object.freeze({ ...this.reasonCounts }),
+      maxRebuildMs: this.maxPrepareMs,
+      fullRebuilds: this.reasonCounts.initial ?? 0,
+      composedRowsSubmitted: this.rowsSubmitted
     });
   }
 
@@ -240,6 +256,8 @@ export class GiWorld {
     this.plans++;
     this.lastReason = reason;
     this.lastPrepareMs = performance.now() - started;
+    this.maxPrepareMs = Math.max(this.maxPrepareMs, this.lastPrepareMs);
+    this.reasonCounts[reason] = (this.reasonCounts[reason] ?? 0) + 1;
     return true;
   }
 
@@ -284,7 +302,10 @@ export class GiWorld {
     if (rows.length > 0) {
       const state = this.composeState;
       command.observeSubmission({
-        submitted: () => state.commit(rows, serial, signatures),
+        submitted: () => {
+          state.commit(rows, serial, signatures);
+          this.rowsSubmitted += rows.length;
+        },
         aborted: () => state.revert(rows, serial),
         failed: () => state.revert(rows, serial)
       });
