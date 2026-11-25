@@ -884,6 +884,13 @@ entry: "runPineMaterialGpu",
       "Production compact Page attributes vs independent CPU scalar math, all masks, banks and cross-word reads."
   }),
   Object.freeze({
+    name: "geometry-source-decode-v5",
+    file: "engine/tests/oracle/geometry-source-decode-v5-gpu.mjs",
+    entry: "runGeometrySourceDecodeV5GpuOracle",
+    description:
+      "Unwired V5 WGSL meshlet decode vs CPU oracles: bit-exact positions (narrow/wide), uv, tangent sign 1/2; all optional streams."
+  }),
+  Object.freeze({
     name: "vsm-bias",
     file: "engine/tests/oracle/vsm-bias-gpu.mjs",
     entry: "runVsmBiasGpuOracle",

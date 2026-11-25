@@ -67,3 +67,5 @@ examples/modules/scgi-cornell-box/assets/cooked/
 # Pinned Sponza originals and generated deployment remain local.
 examples/integrated/sponza/assets/source/
 examples/integrated/sponza/assets/cooked/
+
+/tmp/

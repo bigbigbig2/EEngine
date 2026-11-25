@@ -1,7 +1,7 @@
 #pragma once
 
 // Geometry ABI V5 position quantization: decode and validation (vegetation M1-5).
-// Contract: docs/design/eengine-vegetation-implementation-2026-11.md §3.5.
+// Contract: docs/design/eengine-vegetation-2026-11.md
 
 #include "GeometryCooker.h"
 

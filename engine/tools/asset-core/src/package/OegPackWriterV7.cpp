@@ -1,7 +1,8 @@
-// OEGPACK 7 writer (vegetation M1-7 + M1-8). Contract: docs/design/eengine-vegetation-implementation-2026-11.md
+// OEGPACK 7 writer (vegetation M1-7 + M1-8). Contract: docs/design/eengine-vegetation-2026-11.md
 // §3.1, §3.9 and §5.11 step 5. Block encoding and Product identity are shared with the OEGPACK 6 writer
 // (OegPackBlocks.h); the OEGPACK 6 path is untouched.
 #include "eengine_asset/OegPackWriter.h"
+#include "eengine_asset/OegPackBuilderV7.h"
 #include "eengine_asset/DecodedGeometryProduct.h"
 #include "eengine_asset/NativePath.h"
 #include "eengine_asset/OegPackCodec.h"
@@ -59,93 +60,31 @@ void WriteHeaderV7(std::vector<std::uint8_t>& bytes, const OegPackHeaderV5& head
 
 }  // namespace
 
+namespace {
+class FileSinkV7 final : public OegPackSinkV7 {
+public:
+    explicit FileSinkV7(std::ofstream& stream) : stream_(stream) {}
+    void Append(const std::uint8_t* data, std::size_t size) override {
+        stream_.write(reinterpret_cast<const char*>(data), std::streamsize(size));
+        if (!stream_) throw std::runtime_error("Cannot append OEGPACK 7 stream");
+    }
+    void WritePrefix(const std::uint8_t* data, std::size_t size) override {
+        stream_.seekp(0);
+        stream_.write(reinterpret_cast<const char*>(data), std::streamsize(size));
+        stream_.flush();
+        if (!stream_) throw std::runtime_error("Cannot finalize OEGPACK 7 metadata");
+    }
+private:
+    std::ofstream& stream_;
+};
+}  // namespace
+
+// M2-1c-i: the byte layout lives in BuildOegPackV7 (OegPackBuilderV7.cpp, no windows.h); this adds
+// the streamed file sink, the atomic commit and the final validation.
 WrittenPackV7 WritePackV7(const std::string& outputDirectory, std::vector<CookedAssetV5> assets,
                           const std::vector<std::uint32_t>& sourceIndices, const Hash256& productRecipeHash,
                           const VegetationPackInputV7& vegetation, std::uint32_t workerCount,
-                          const std::vector<std::string>& importPaths) {
-    const std::uint32_t marker = 0x01020304u;
-    if (*reinterpret_cast<const std::uint8_t*>(&marker) != 0x04u) throw std::runtime_error("OEGPACK 7 writer requires a little-endian host");
-    // §3.11 / decision (18): the writer owns tables 3, 11 and 12; it appends 11 and 12 to the section end.
-    std::vector<std::uint8_t> vegetationSection = vegetation.section;
-    const auto& partInstances = vegetation.partInstances;
-    if (vegetationSection.empty() && (!partInstances.empty() || !vegetation.imports.empty())) {
-        vegetationSection.assign(kVegetationDirectoryBytesV5, 0u);
-        for (std::uint32_t t = 0u; t < kVegetationTableCountV5; ++t) {
-            const VegetationTableEntryV5 entry{0u, 0u, kVegetationTableStrideV5[t]};
-            std::memcpy(vegetationSection.data() + t * sizeof(entry), &entry, sizeof(entry));
-        }
-    }
-    if (!vegetationSection.empty() && (vegetationSection.size() < kVegetationDirectoryBytesV5 || vegetationSection.size() % 16u != 0u))
-        throw std::runtime_error("vegetation section must hold its directory and be 16-byte sized");
-    if (partInstances.size() >= kInvalidId || vegetation.imports.size() >= kInvalidId) throw std::runtime_error("vegetation table count overflows u32");
-    std::vector<PartInstancePageV5> instancePages;
-    for (std::size_t first = 0u; first < partInstances.size(); first += kPartInstancesPerPageV5) {
-        PartInstancePageV5 page{};
-        page.firstEntry = std::uint32_t(first);
-        page.entryCount = std::uint32_t(std::min<std::size_t>(kPartInstancesPerPageV5, partInstances.size() - first));
-        const auto digest = Sha256(reinterpret_cast<const std::uint8_t*>(partInstances.data() + first), std::size_t(page.entryCount) * sizeof(PartInstanceV5));
-        std::copy(digest.begin(), digest.begin() + 16, page.sha256Prefix);
-        instancePages.push_back(page);
-    }
-    if (!vegetationSection.empty()) {
-        for (std::uint32_t t : {std::uint32_t(kVegetationPartInstance), std::uint32_t(kVegetationPartInstancePage), std::uint32_t(kVegetationPackImport)}) {
-            VegetationTableEntryV5 entry{};
-            std::memcpy(&entry, vegetationSection.data() + t * sizeof(entry), sizeof(entry));
-            if (entry.offset != 0u || entry.count != 0u || entry.stride != kVegetationTableStrideV5[t])
-                throw std::runtime_error("vegetation tables 3 / 11 / 12 are owned by the writer");
-        }
-        const auto appendTable = [&](std::uint32_t t, const void* data, std::size_t count) {
-            if (count == 0u) return;
-            const std::size_t at = vegetationSection.size(), bytes = count * kVegetationTableStrideV5[t];
-            vegetationSection.resize(std::size_t(AlignUpV7(at + bytes, 16u)), 0u);
-            std::memcpy(vegetationSection.data() + at, data, bytes);
-            const VegetationTableEntryV5 entry{at, std::uint32_t(count), kVegetationTableStrideV5[t]};
-            std::memcpy(vegetationSection.data() + t * sizeof(entry), &entry, sizeof(entry));
-        };
-        appendTable(kVegetationPartInstancePage, instancePages.data(), instancePages.size());
-        appendTable(kVegetationPackImport, vegetation.imports.data(), vegetation.imports.size());
-    }
-    DecodedGeometryProductV5 product = PackDecodedGeometryProductV5(std::move(assets), productRecipeHash);
-    // §3.9: bootstrap pages come first (the packing core sorts them to page ids 0..k-1).
-    std::uint32_t bootstrapPages = 0u;
-    for (const auto& page : product.pages) {
-        if (page.bootstrap) { if (bootstrapPages != std::uint32_t(&page - product.pages.data())) throw std::runtime_error("bootstrap pages are not a page-id prefix"); ++bootstrapPages; }
-    }
-
-    OegPackHeaderV5 header{};
-    std::copy(kOegPackMagicV4.begin(), kOegPackMagicV4.end(), header.magic);
-    header.formatMajor = kOegPackFormatMajorV5; header.formatMinor = kOegPackFormatMinorV5;
-    header.endianMarker = kOegPackEndianMarker; header.headerBytes = kOegPackHeaderBytesV5;
-    header.pageShift = kGeometryPageShiftV4; header.pageBytes = kGeometryPageBytesV4;
-    header.defaultCodec = kPageCodecZstdFrame;
-    header.assetCount = std::uint32_t(product.assets.size()); header.rootNodeIndexCount = std::uint32_t(product.roots.size());
-    header.hierarchyNodeCount = std::uint32_t(product.hierarchy.size()); header.groupCount = std::uint32_t(product.groups.size());
-    header.pageCount = std::uint32_t(product.pages.size()); header.vertexFormatCount = std::uint32_t(product.formats.size());
-    header.bootstrapPageCount = std::uint32_t(product.bootstrapPages.size());
-    std::uint64_t cursor = sizeof(header);
-    header.assetDirectoryOffset = cursor; cursor = AlignUpV7(cursor + product.assets.size() * sizeof(GeometryAssetRecordV5), 16u);
-    header.rootNodeIndexOffset = cursor; cursor = AlignUpV7(cursor + product.roots.size() * 4u, 16u);
-    header.hierarchyOffset = cursor; cursor = AlignUpV7(cursor + product.hierarchy.size() * sizeof(GeometryHierarchyNodeV5), 16u);
-    header.groupDirectoryOffset = cursor; cursor = AlignUpV7(cursor + product.groups.size() * sizeof(GeometryGroupDirectoryV5), 16u);
-    header.pageDirectoryOffset = cursor; cursor = AlignUpV7(cursor + product.pages.size() * 32u, 16u);
-    header.bootstrapPageOffset = cursor; cursor = AlignUpV7(cursor + product.bootstrapPages.size() * 4u, 16u);
-    header.vertexFormatOffset = cursor; cursor = AlignUpV7(cursor + product.formats.size() * sizeof(VertexFormatRecordV5), 16u);
-    header.querySectionOffset = cursor; header.querySectionBytes = product.queryIndex.size();
-    header.controlSectionOffset = AlignUpV7(cursor + header.querySectionBytes, 16u);
-    header.controlSectionBytes = product.controlIndex.size();
-    const std::uint64_t blockOffset = AlignUpV7(header.controlSectionOffset + header.controlSectionBytes, 16u);
-    std::vector<EncodedBlock> blocks(product.pages.size() * 2u);
-    cursor = blockOffset + blocks.size() * 64u;
-    // §3.9: no mesh SDF on the vegetation path; the vegetation section follows the block directory.
-    header.sdfSectionOffset = 0u; header.sdfSectionBytes = 0u;
-    if (!vegetationSection.empty()) {
-        header.vegetationSectionOffset = AlignUpV7(cursor, 16u);
-        header.vegetationSectionBytes = vegetationSection.size();
-        cursor = header.vegetationSectionOffset + header.vegetationSectionBytes;
-    }
-    // Atlas and ground blobs arrive with M4 / M5; bakeEnvironmentHash128 stays zero without bakes.
-    header.pageBlobOffset = AlignUpV7(cursor, 256u);
-
+                          const std::vector<std::string>& importPaths, const MeshSdfSectionV1* meshSdf) {
     const std::string pending = JoinPathV7(outputDirectory, "geometry-" + std::to_string(GetCurrentProcessId()) + ".v7.partial");
     struct PendingFile {
         std::filesystem::path path;
@@ -154,110 +93,22 @@ WrittenPackV7 WritePackV7(const std::string& outputDirectory, std::vector<Cooked
     } pendingFile{NativePath(pending)};
     std::ofstream stream(pendingFile.path, std::ios::binary | std::ios::trunc);
     if (!stream) throw std::runtime_error("Cannot create OEGPACK 7 stream");
-    {
-        const std::vector<char> zeros(64u * 1024u, 0);
-        for (std::uint64_t at = 0u; at < header.pageBlobOffset;) {
-            const auto count = std::min<std::uint64_t>(zeros.size(), header.pageBlobOffset - at);
-            stream.write(zeros.data(), std::streamsize(count));
-            at += count;
-        }
-    }
-    // Bounded window: at most `window` encoded page pairs are live; blocks stream in page order,
-    // so the bootstrap prefix of the page ids is the first-frame prefix of the file.
-    cursor = header.pageBlobOffset;
-    // §3.11 page data order: bootstrap pages → (atlas, empty) → PartInstance blob (64 KiB aligned) → rest.
-    std::uint64_t firstFrameEnd = 0u, partInstanceOffset = 0u;
-    bool partInstanceWritten = false;
-    const auto writePartInstanceBlob = [&]() {
-        if (partInstanceWritten) return;
-        partInstanceWritten = true;
-        firstFrameEnd = cursor;
-        if (firstFrameEnd > kVegetationFirstFrameLimitBytesV5)
-            throw std::runtime_error("OEGPACK 7 first frame " + std::to_string(firstFrameEnd) + " B exceeds the 64 MiB limit");
-        if (partInstances.empty()) return;
-        const std::uint64_t aligned = AlignUpV7(cursor, kPartInstanceBlobAlignmentV5);
-        const std::vector<char> pad(std::size_t(aligned - cursor), 0);
-        if (!pad.empty()) stream.write(pad.data(), std::streamsize(pad.size()));
-        partInstanceOffset = aligned;
-        const std::uint64_t bytes = std::uint64_t(partInstances.size()) * sizeof(PartInstanceV5);
-        stream.write(reinterpret_cast<const char*>(partInstances.data()), std::streamsize(bytes));
-        cursor = aligned + bytes;
-        if (!stream) throw std::runtime_error("Cannot write OEGPACK 7 PartInstance blob");
-    };
-    if (bootstrapPages == 0u) writePartInstanceBlob();
-    const std::size_t window = std::max<std::size_t>(1u, std::max(workerCount, 1u)) * 2u;
-    for (std::size_t first = 0u; first < product.pages.size(); first += window) {
-        const std::size_t count = std::min(window, product.pages.size() - first);
-        ParallelFor(count, std::max(1u, workerCount), [&](std::size_t local) {
-            const std::size_t page = first + local;
-            // Mesh transport (codec 2) parses 44-byte V4 meshlet headers; V5 pages stay on Zstd (decision M1-8 (7)).
-            blocks[page * 2u] = EncodeBlock(product.pages[page].bytes, 0u, std::uint32_t(page), false);
-            blocks[page * 2u + 1u] = EncodeBlock(product.queryPages[page], 1u, std::uint32_t(page), false);
-        });
-        for (std::size_t index = first * 2u; index < (first + count) * 2u; ++index) {
-            if (index == std::size_t(bootstrapPages) * 2u) writePartInstanceBlob();
-            auto& block = blocks[index];
-            block.offset = cursor;
-            cursor += block.encodedBytes;
-            stream.write(reinterpret_cast<const char*>(block.encoded.data()), block.encodedBytes);
-            std::vector<std::uint8_t>().swap(block.encoded);
-        }
-        if (!stream) throw std::runtime_error("Cannot append OEGPACK 7 page window");
-    }
-    writePartInstanceBlob();  // all pages bootstrap (or none): the blob follows them
-    header.fileBytes = cursor;
-    if (!partInstances.empty()) {
-        // Decision (17): table 3 offset is back-filled with the absolute blob offset.
-        const VegetationTableEntryV5 entry{partInstanceOffset, std::uint32_t(partInstances.size()), kVegetationTableStrideV5[kVegetationPartInstance]};
-        std::memcpy(vegetationSection.data() + kVegetationPartInstance * sizeof(entry), &entry, sizeof(entry));
-    }
-    std::copy(productRecipeHash.begin(), productRecipeHash.end(), header.recipeHash);
-
-    std::vector<std::uint8_t> bytes(std::size_t(header.pageBlobOffset), 0u);
-    WriteHeaderV7(bytes, header);
-    WriteRecordsV7(bytes, header.assetDirectoryOffset, product.assets);
-    WriteRecordsV7(bytes, header.rootNodeIndexOffset, product.roots);
-    WriteRecordsV7(bytes, header.hierarchyOffset, product.hierarchy);
-    WriteRecordsV7(bytes, header.groupDirectoryOffset, product.groups);
-    for (std::size_t p = 0u; p < product.pages.size(); ++p) {
-        const auto& page = product.pages[p];
-        auto* record = bytes.data() + header.pageDirectoryOffset + p * 32u;
-        std::copy(page.decodedHash128.begin(), page.decodedHash128.end(), record);
-        EncodeRecordV4(record + 16u, page.firstGroup); EncodeRecordV4(record + 20u, page.groupCount);
-        EncodeRecordV4(record + 24u, page.usedBytes); EncodeRecordV4(record + 28u, page.bootstrap ? kGroupBootstrap : 0u);
-    }
-    WriteRecordsV7(bytes, header.bootstrapPageOffset, product.bootstrapPages);
-    WriteFormatsV7(bytes, header.vertexFormatOffset, product.formats);
-    std::copy(product.queryIndex.begin(), product.queryIndex.end(), bytes.begin() + std::ptrdiff_t(header.querySectionOffset));
-    std::copy(product.controlIndex.begin(), product.controlIndex.end(), bytes.begin() + std::ptrdiff_t(header.controlSectionOffset));
-    for (std::size_t i = 0u; i < blocks.size(); ++i) WriteBlockRecord(bytes.data() + blockOffset + i * 64u, blocks[i]);
-    if (!vegetationSection.empty())
-        std::copy(vegetationSection.begin(), vegetationSection.end(), bytes.begin() + std::ptrdiff_t(header.vegetationSectionOffset));
-    const auto productId = pack_detail::ProductIdentity(bytes, header);
-    std::copy(productId.begin(), productId.end(), header.productId);
-    WriteHeaderV7(bytes, header);
-    const Hash256 packHash = Sha256(bytes.data(), std::size_t(header.pageBlobOffset));
-    std::copy(packHash.begin(), packHash.end(), header.packContentHash);
-    WriteHeaderV7(bytes, header);
-
-    const std::string id = Hex(packHash);
-    const std::string path = JoinPathV7(outputDirectory, "geometry-" + id.substr(0u, 20u) + ".oegpack");
-    stream.seekp(0);
-    stream.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
-    stream.flush();
-    if (!stream) throw std::runtime_error("Cannot finalize OEGPACK 7 metadata");
+    FileSinkV7 sink(stream);
+    const auto built = BuildOegPackV7(std::move(assets), productRecipeHash, vegetation, workerCount, sink, meshSdf);
     stream.close();
     if (!stream) throw std::runtime_error("Cannot close OEGPACK 7 stream");
+    const std::string id = Hex(built.packId);
+    const std::string path = JoinPathV7(outputDirectory, "geometry-" + id.substr(0u, 20u) + ".oegpack");
     if (!MoveFileExW(pendingFile.path.c_str(), NativePath(path).c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
         throw std::runtime_error("Cannot commit OEGPACK 7 stream");
     pendingFile.committed = true;
     ValidateOegPackV7File(path, true, importPaths);
 
     WrittenPackV7 written;
-    written.path = path; written.packId = packHash; written.sourceAssetIndices = sourceIndices;
-    written.fileBytes = header.fileBytes; written.pageBlobOffset = header.pageBlobOffset;
-    written.firstFrameEnd = firstFrameEnd;
-    written.bootstrapPageCount = bootstrapPages;
+    written.path = path; written.packId = built.packId; written.sourceAssetIndices = sourceIndices;
+    written.fileBytes = built.fileBytes; written.pageBlobOffset = built.pageBlobOffset;
+    written.firstFrameEnd = built.firstFrameEnd;
+    written.bootstrapPageCount = built.bootstrapPageCount;
     return written;
 }
 
@@ -314,7 +165,7 @@ std::vector<std::pair<std::uint32_t, std::uint32_t>> ValidateQueryIndexV7(const 
         const bool proxy = IsProxyV7(groups[g]);
         if (owner >= assets.size() || g < assets[owner].groupBegin || std::uint64_t(g) >= std::uint64_t(assets[owner].groupBegin) + assets[owner].groupCount ||
             Word(bytes,at) != groups[g].pageId || begin != next || (proxy ? count != 0u : (count != counts[g] || count == 0u || count > 128u)) ||
-            std::uint64_t(begin) + count > nClusters || Word(bytes,at+16u) >= h.vertexFormatCount || Word(bytes,at+20u) > 254u ||
+            std::uint64_t(begin) + count > nClusters || (proxy ? Word(bytes,at+16u) != 0u : Word(bytes,at+16u) >= h.vertexFormatCount) || Word(bytes,at+20u) > 254u ||
             Word(bytes,at+24u) != groups[g].flags || Word(bytes,at+56u) != 0u || Word(bytes,at+60u) != 0u ||
             !std::isfinite(RealV7(bytes,at+28u)) || RealV7(bytes,at+28u) < 0.0f) throw std::runtime_error("Invalid OEGPACK 7 query group/cluster domain");
         next += count;
@@ -362,8 +213,9 @@ OegPackV7Summary ValidateOegPackV7File(const std::string& path, bool verifyPages
     if (header.endianMarker != kOegPackEndianMarker || header.headerBytes != kOegPackHeaderBytesV5) throw std::runtime_error("invalid endian/header contract");
     if (header.pageShift != 18u || header.pageBytes != kGeometryPageBytesV4) throw std::runtime_error("invalid page size contract");
     if (header.flags != 0u || header.defaultCodec != kPageCodecZstdFrame || header.reserved0 != 0u) throw std::runtime_error("header flags/default codec/reserved bytes are invalid");
-    // Vegetation path: no mesh SDF (§3.9); atlas / ground blobs and bakes arrive with M4 / M5.
-    if (header.sdfSectionOffset != 0u || header.sdfSectionBytes != 0u) throw std::runtime_error("OEGPACK 7 vegetation pack carries a mesh SDF section");
+    // Decision (28): mesh SDF section allowed with the OEGPACK 6 rules; atlas / ground blobs and bakes arrive with M4 / M5.
+    if ((header.sdfSectionBytes == 0u) != (header.sdfSectionOffset == 0u) || header.sdfSectionBytes >= kInvalidId)
+        throw std::runtime_error("mesh SDF section range is noncanonical");
     if (header.atlasBlobOffset != 0u || header.atlasBlobBytes != 0u || header.groundBlobOffset != 0u || header.groundBlobBytes != 0u)
         throw std::runtime_error("atlas / ground blobs are not admitted before M4 / M5");
     if (std::any_of(header.bakeEnvironmentHash128, header.bakeEnvironmentHash128 + 16u, [](auto v){ return v != 0u; }))
@@ -395,6 +247,10 @@ OegPackV7Summary ValidateOegPackV7File(const std::string& path, bool verifyPages
     validateTable(header.controlSectionOffset, header.controlSectionBytes, 1u, "control section");
     const auto blockOffset = AlignUpV7(header.controlSectionOffset + header.controlSectionBytes, 16u);
     validateTable(blockOffset, std::uint64_t(header.pageCount) * 2u, 64u, "asset blocks");
+    if (header.sdfSectionBytes != 0u) {
+        if (header.sdfSectionOffset != AlignUpV7(previousTableEnd, 16u)) throw std::runtime_error("mesh SDF section does not follow the block directory");
+        validateTable(header.sdfSectionOffset, header.sdfSectionBytes, 1u, "mesh SDF section");
+    }
     std::uint64_t partInstanceOffset = 0u;
     std::uint32_t partInstanceCount = 0u;
     if (header.vegetationSectionBytes != 0u) {
@@ -441,13 +297,16 @@ OegPackV7Summary ValidateOegPackV7File(const std::string& path, bool verifyPages
         auto& page = pages[p]; std::copy(record, record + 16u, page.decodedContentHash128);
         page.firstGroup = Word(record,16u); page.groupCount = Word(record,20u); page.decodedBytes = Word(record,24u); page.flags = Word(record,28u);
     }
-    // Decision (26): a pack with no groups (a cell pack of groupless patch domains only) has no vertex formats.
-    if (assets.empty() || roots.empty() || hierarchy.empty() || (formats.empty() && !groups.empty()))
+    // Decision (26) / F15: only groups with vertex data need formats; a pack whose groups are all
+    // PART_PROXY (or that has no groups) carries no vertex formats.
+    const bool needsFormats = std::any_of(groups.begin(), groups.end(), [](const auto& g) { return !IsProxyV7(g); });
+    if (assets.empty() || roots.empty() || hierarchy.empty() || (formats.empty() && needsFormats))
         throw std::runtime_error(std::string("required resident metadata table is empty (") + (assets.empty() ? "assets " : "") +
                                  (roots.empty() ? "roots " : "") + (hierarchy.empty() ? "hierarchy " : "") + (formats.empty() ? "formats" : "") + ")");
     for (const auto& format : formats) if (!IsGeometryVertexFormatV5(format)) throw std::runtime_error("noncanonical V5 vertex format");
     for (std::uint32_t root : roots) if (root >= hierarchy.size()) throw std::runtime_error("root node index is invalid");
     for (const auto& g : groups) {
+        if ((g.flags & kGroupV5ReservedMustBeZero) != 0u) throw std::runtime_error("group reserved flag bit 6 must be zero");
         if ((g.flags & ~kGroupV5CookMask) != 0u) throw std::runtime_error("group flags are invalid");
         if (IsProxyV7(g) && (g.pageId != kInvalidId || g.payloadBytes != 0u || g.offsetInDecodedPage != 0u || (g.flags & kGroupBootstrap) != 0u))
             throw std::runtime_error("PART_PROXY group must be an unpaged, non-bootstrap header");
@@ -459,6 +318,7 @@ OegPackV7Summary ValidateOegPackV7File(const std::string& path, bool verifyPages
         if (std::uint64_t(asset.rootNodeBegin) + asset.rootNodeCount > roots.size() || std::uint64_t(asset.hierarchyBegin) + asset.hierarchyCount > hierarchy.size() ||
             std::uint64_t(asset.groupBegin) + asset.groupCount > groups.size() || std::uint64_t(asset.bootstrapPageBegin) + asset.bootstrapPageCount > bootstrap.size())
             throw std::runtime_error("asset metadata range is invalid");
+        if ((asset.flags & kAssetV5ReservedMustBeZero) != 0u) throw std::runtime_error("asset reserved flag bit 3 must be zero");
         if ((asset.flags & ~kAssetV5KnownMask) != 0u || (asset.flags & kAssetV5Quantized) == 0u || asset.reserved[0] != 0u || asset.reserved[1] != 0u)
             throw std::runtime_error("asset flags/reserved fields are invalid");
         const bool domain = (asset.flags & kDomainFlagsV7) != 0u;
@@ -690,6 +550,23 @@ OegPackV7Summary ValidateOegPackV7File(const std::string& path, bool verifyPages
         if (!std::equal(pageIdentity.begin(), pageIdentity.end(), page.decodedContentHash128)) throw std::runtime_error("decoded page identity mismatch");
     }
     skipPartInstanceBlob();  // all pages bootstrap (or none)
+    if (header.sdfSectionBytes != 0u) {
+        // Decision (28): same section and page rules as ValidateOegPackV4File; pages follow every geometry page.
+        const MeshSdfSectionViewV1 sdf = ValidateMeshSdfSectionV1(bytes.data() + header.sdfSectionOffset, header.sdfSectionBytes, header.assetCount);
+        for (std::uint32_t page = 0u; page < sdf.pageCount; ++page) {
+            const auto* record = bytes.data() + header.sdfSectionOffset + sdf.pageDirectoryOffset + std::size_t(page) * kAssetBlockRecordBytes;
+            const std::uint32_t pageBricks = std::min(kMeshSdfBricksPerPageV1, sdf.brickCount - page * kMeshSdfBricksPerPageV1);
+            if (Word(record, 48u) > 1u || Word(record, 44u) != pageBricks * kMeshSdfBrickBytesV1)
+                throw std::runtime_error("mesh SDF page record is invalid");
+            const auto decoded = DecodeBlock(input, fileBytes, record, kAssetBlockKindMeshSdf, page, cursor, verifyPages);
+            if (!verifyPages) continue;
+            for (std::uint32_t brick = 0u; brick < pageBricks; ++brick) {
+                const auto* samples = decoded.data() + std::size_t(brick) * kMeshSdfBrickBytesV1;
+                if (std::all_of(samples, samples + kMeshSdfBrickBytesV1, [](std::uint8_t v) { return v == 255u; }))
+                    throw std::runtime_error("mesh SDF stores a brick without any sample inside the band");
+            }
+        }
+    }
     if (cursor != fileBytes) throw std::runtime_error("pack has trailing or unindexed page bytes");
     // §3.11 imports: depth 1, no cycle; asset ordinal space = imported assets → own assets.
     std::uint64_t importedAssets = 0u;
@@ -719,9 +596,121 @@ OegPackV7Summary ValidateOegPackV7File(const std::string& path, bool verifyPages
         if (ordinal >= importedAssets) return (assets[std::size_t(ordinal - importedAssets)].flags & kDomainFlagsV7) != 0u;
         return !importedDomain.empty() && importedDomain[std::size_t(ordinal)] != 0u;
     };
+    // M2-0-1 (F3): TS validateVegetationReferences ported rule for rule, same order and messages.
+    std::vector<AssemblyDomainV5> vegetationDomains;
+    std::vector<PartProxyRecordV5> partProxies;
+    if (header.vegetationSectionBytes != 0u) {
+        const auto* section = bytes.data() + header.vegetationSectionOffset;
+        const auto check = [](bool ok, const char* message) {
+            if (!ok) throw std::runtime_error(std::string("Vegetation section: ") + message);
+        };
+        const auto tableAt = [&](std::uint32_t t, std::uint32_t& count) { count = Word(section, t*16u + 8u); return section + Word(section, t*16u); };
+        const auto record = [](const std::uint8_t* base, std::size_t i, auto& out) { std::memcpy(&out, base + i * sizeof(out), sizeof(out)); };
+        std::uint32_t nA2A = 0u, nAssembly = 0u, nDomain = 0u, nProxy = 0u, nImpostor = 0u, nFrame = 0u, nAtlas = 0u, nDepth = 0u;
+        const auto* a2aTable = tableAt(kVegetationAssetToAssembly, nA2A);
+        const auto* assemblyTable = tableAt(kVegetationAssembly, nAssembly);
+        const auto* domainTable = tableAt(kVegetationAssemblyDomain, nDomain);
+        const auto* proxyTable = tableAt(kVegetationPartProxy, nProxy);
+        const auto* impostorTable = tableAt(kVegetationImpostorDescriptor, nImpostor);
+        tableAt(kVegetationFrameLocation, nFrame);
+        const auto* atlasTable = tableAt(kVegetationAtlasPage, nAtlas);
+        tableAt(kVegetationImpostorDepthGrid, nDepth);
+        std::vector<std::uint32_t> assetToAssembly(nA2A);
+        for (std::uint32_t i = 0u; i < nA2A; ++i) record(a2aTable, i, assetToAssembly[i]);
+        vegetationDomains.resize(nDomain);
+        for (std::uint32_t i = 0u; i < nDomain; ++i) record(domainTable, i, vegetationDomains[i]);
+        check(nA2A == 0u || nA2A == assets.size(), "AssetToAssembly must have one entry per asset");
+        for (const auto assembly : assetToAssembly) check(assembly == kInvalidId || assembly < nAssembly, "asset maps to a missing assembly");
+        std::uint64_t nextDomain = 0u;
+        for (std::uint32_t index = 0u; index < nAssembly; ++index) {
+            AssemblyRecordV5 assembly{}; record(assemblyTable, index, assembly);
+            check((assembly.flags & kAssemblyReservedMustBeZero) == 0u, "assembly reserved flag bit 2 must be zero");
+            check(assembly.firstDomain == nextDomain && assembly.domainCount > 0u, "assembly domains must be contiguous");
+            nextDomain += assembly.domainCount;
+            check(nextDomain <= nDomain, "assembly domain range exceeds the table");
+            check(assembly.impostor == kInvalidId || assembly.impostor < nImpostor, "assembly references a missing impostor");
+            check((assembly.flags & kAssemblyScatterPatch) == 0u || assembly.impostor == kInvalidId, "scatter patches have no impostor (I20)");
+            // M2-0-3 (V1): AssetToAssembly is indexed by local asset; domain.asset is an ordinal.
+            for (std::uint64_t d = assembly.firstDomain; d < std::uint64_t(assembly.firstDomain) + assembly.domainCount; ++d) {
+                const auto local = std::int64_t(vegetationDomains[std::size_t(d)].asset) - std::int64_t(importedAssets);
+                check(local >= 0 && local < std::int64_t(nA2A) && assetToAssembly[std::size_t(local)] == index,
+                      "domain asset does not map back to its assembly");
+            }
+        }
+        check(nAssembly == 0u || nextDomain == nDomain, "every domain belongs to exactly one assembly");
+        std::uint64_t nextPart = 0u;
+        for (const auto& domain : vegetationDomains) {
+            const auto own = std::int64_t(domain.asset) - std::int64_t(importedAssets);
+            check(own >= 0 && own < std::int64_t(assets.size()), "domain asset or material out of range");
+            check(domain.firstPartInstance == nextPart, "domain part instances must be contiguous");
+            check(domain.partInstanceCount <= kMaxPartInstancesPerDomainV5, "domain exceeds the PART_REF ordinal limit");
+            nextPart += domain.partInstanceCount;
+        }
+        check(nextPart == partInstances.size(), "every part instance belongs to exactly one domain");
+        for (const auto& part : partInstances) {
+            check(std::uint64_t(part.partAsset) < importedAssets + assets.size(), "part asset out of range");
+            const auto local = std::int64_t(part.partAsset) - std::int64_t(importedAssets);
+            check(local < 0 || nA2A == 0u || assetToAssembly[std::size_t(local)] == kInvalidId, "a part asset cannot be an assembly domain");
+            check(part.proxyGroup == kInvalidId || part.proxyGroup < groups.size(), "part proxy group out of range");
+        }
+        partProxies.resize(nProxy);
+        for (std::uint32_t i = 0u; i < nProxy; ++i) {
+            auto& proxy = partProxies[i]; record(proxyTable, i, proxy);
+            check(proxy.group < groups.size() && proxy.domainAsset < assets.size(), "proxy group or asset out of range");
+            check(proxy.partInstance < partInstances.size(), "proxy references a missing part instance");
+            check(partInstances[proxy.partInstance].proxyGroup == proxy.group, "proxy and part instance disagree on the group");
+            check(std::isfinite(proxy.error) && proxy.error >= 0.0f, "proxy error must be finite and non-negative");
+        }
+        std::uint64_t nextFrame = 0u, baseFrames = 0u;
+        for (std::uint32_t i = 0u; i < nImpostor; ++i) {
+            ImpostorDescriptorV5 impostor{}; record(impostorTable, i, impostor);
+            check(impostor.firstFrameLocation == nextFrame, "impostor frame locations must be contiguous");
+            const std::uint64_t frames = std::uint64_t(impostor.grid) * impostor.grid;
+            nextFrame += (impostor.flags & 1u) ? frames * 2u : frames;
+            baseFrames += frames;
+        }
+        check(nextFrame == nFrame, "frame location count mismatch");
+        check(nDepth == baseFrames, "one depth grid per base-level frame");
+        std::uint64_t atlasBlobBytes = 0u; std::memcpy(&atlasBlobBytes, bytes.data() + 312u, sizeof(atlasBlobBytes));
+        for (std::uint32_t i = 0u; i < nAtlas; ++i) {
+            AtlasPageV5 page{}; record(atlasTable, i, page);
+            check(page.blobOffset + page.bytes <= atlasBlobBytes, "atlas page is outside the atlas blob");
+        }
+    }
     for (const auto& instance : partInstances) {
         if (std::uint64_t(instance.partAsset) >= importedAssets + assets.size()) throw std::runtime_error("PartInstance part asset is outside the ordinal space");
         if (isDomainOrdinal(instance.partAsset)) throw std::runtime_error("PartInstance part asset is an assembly / patch domain");
+    }
+    // M2-0-1 F1 / F2: after serialization, every PART_REF is re-checked against its domain record, its
+    // PART_PROXY group (query graph error, bit-exact) and E_proxy. Ground handoff (proxyGroup INVALID) skips F2.
+    {
+        std::vector<const AssemblyDomainV5*> domainOf(assets.size(), nullptr);
+        for (const auto& domain : vegetationDomains)
+            if (domain.asset >= importedAssets && domain.asset - importedAssets < assets.size()) domainOf[std::size_t(domain.asset - importedAssets)] = &domain;
+        std::vector<float> eProxy(partInstances.size(), 0.0f);
+        std::vector<std::uint8_t> hasProxy(partInstances.size(), 0u);
+        for (const auto& proxy : partProxies) { eProxy[proxy.partInstance] = proxy.error; hasProxy[proxy.partInstance] = 1u; }
+        for (std::size_t a = 0u; a < assets.size(); ++a) {
+            const auto& asset = assets[a];
+            if ((asset.flags & kDomainFlagsV7) == 0u) continue;
+            for (std::uint32_t n = asset.hierarchyBegin; n < asset.hierarchyBegin + asset.hierarchyCount; ++n) {
+                const auto& node = hierarchy[n];
+                if (IsGroupLeafV4(node.packedNodeData) || !IsPartRefV5(node.packedNodeData)) continue;
+                const auto* domain = domainOf[a];
+                if (!domain) throw std::runtime_error("PART_REF domain asset has no AssemblyDomain record");
+                const auto ref = PartRefInstanceV5(node.packedNodeData);
+                if (ref >= domain->partInstanceCount) throw std::runtime_error("PART_REF ordinal exceeds its domain partInstanceCount");
+                const auto instance = domain->firstPartInstance + ref;
+                const auto proxyGroup = partInstances[instance].proxyGroup;
+                if (proxyGroup == kInvalidId) continue;
+                if (proxyGroup >= asset.groupCount || !IsProxyV7(groups[asset.groupBegin + proxyGroup]))
+                    throw std::runtime_error("PART_REF proxy group is not a PART_PROXY group of its domain");
+                std::uint32_t switchBits = 0u; std::memcpy(&switchBits, &node.maxParentError, 4u);
+                if (Word(query, 128u + std::size_t(asset.groupBegin + proxyGroup) * 64u + 28u) != switchBits)
+                    throw std::runtime_error("PART_REF switch error differs from its PART_PROXY group error");
+                if (hasProxy[instance] && !(node.maxParentError >= eProxy[instance])) throw std::runtime_error("PART_REF switch error is below E_proxy");
+            }
+        }
     }
     if (verifyPages) {
         for (std::uint32_t g = 0u; g < groups.size(); ++g)

@@ -1,6 +1,7 @@
 import { GEOMETRY_GROUP_EFFECTIVE } from "../gpu/GeometryGroupReadiness.js";
-import { GEOMETRY_LAYOUT_V4 as L } from "../assets/GeometryLayoutV4.generated.js";
-import { OEGPACK_V4_PAGE_BYTES, OEGPACK_V4_MESHLET_HEADER_BYTES } from "../assets/GeometryAbiV4.js";
+import { GEOMETRY_LAYOUT_V5 as L } from "../assets/GeometryLayoutV5.generated.js";
+import { OEGPACK_V4_PAGE_BYTES } from "../assets/GeometryAbiV4.js";
+import { GEOMETRY_V5_MESHLET_HEADER_BYTES } from "../assets/GeometryAbiV5.js";
 import { GEOMETRY_PRODUCT_GPU_WGSL_V1 } from "../gpu/GeometryProductGpuAbiV1.js";
 
 /**
@@ -16,7 +17,7 @@ ${GEOMETRY_PRODUCT_GPU_WGSL_V1}
 
 const EENGINE_VIRTUAL_GEOMETRY_PAGE_BYTES_V1: u32 = ${OEGPACK_V4_PAGE_BYTES}u;
 const EENGINE_VIRTUAL_GEOMETRY_GROUP_HEADER_BYTES_V1: u32 = 64u;
-const EENGINE_VIRTUAL_GEOMETRY_MESHLET_HEADER_BYTES_V1: u32 = ${OEGPACK_V4_MESHLET_HEADER_BYTES}u;
+const EENGINE_VIRTUAL_GEOMETRY_MESHLET_HEADER_BYTES_V1: u32 = ${GEOMETRY_V5_MESHLET_HEADER_BYTES}u;
 const EENGINE_VIRTUAL_GEOMETRY_GROUP_FLAGS_MASK_V1: u32 = 0x1ffu;
 const EENGINE_VIRTUAL_GROUP_EFFECTIVE: u32 = ${GEOMETRY_GROUP_EFFECTIVE}u;
 
@@ -62,6 +63,7 @@ struct EEngineVirtualMeshletHeaderV1 {
   flags: u32,
   bounds_min: vec3f,
   bounds_max: vec3f,
+  position_origin: vec3i,
 };
 
 fn eengine_virtual_invalid_hierarchy_node_v1() -> EEngineVirtualHierarchyNodeV1 {
@@ -83,7 +85,7 @@ fn eengine_virtual_invalid_group_header_v1() -> EEngineVirtualGroupHeaderV1 {
 fn eengine_virtual_invalid_meshlet_header_v1() -> EEngineVirtualMeshletHeaderV1 {
   return EEngineVirtualMeshletHeaderV1(
     false, 0u, 0u, 0u, 0u, 0xffffffffu, 0u, 0u,
-    vec3f(0.0), vec3f(0.0)
+    vec3f(0.0), vec3f(0.0), vec3i(0)
   );
 }
 
@@ -283,7 +285,9 @@ fn eengine_virtual_meshlet_header_v1(
   return EEngineVirtualMeshletHeaderV1(
     valid, vertex_count, triangle_count, vertex_offset, triangle_offset,
     (*bank)[at + ${L.meshlet.refineGroupId / 4}u], (*bank)[at + ${L.meshlet.materialId / 4}u], counts >> 16u,
-    bounds_min, bounds_max
+    bounds_min, bounds_max,
+    vec3i(bitcast<i32>((*bank)[at + ${L.meshlet.positionOrigin / 4}u]), bitcast<i32>((*bank)[at + ${L.meshlet.positionOrigin / 4 + 1}u]),
+      bitcast<i32>((*bank)[at + ${L.meshlet.positionOrigin / 4 + 2}u]))
   );
 }
 `;

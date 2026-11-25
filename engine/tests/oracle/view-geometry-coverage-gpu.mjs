@@ -1,3 +1,4 @@
+import { quantizeSourcePositionsV5 } from "../helpers/v5-position-quantize.mjs";
 import assert from "node:assert/strict";
 import { Renderer } from "../../.test-dist/render/pipeline/RendererCore.js";
 import { Scene } from "../../.test-dist/scene/Scene.js";
@@ -80,7 +81,11 @@ async function runCoverage(clusterRecovery, rejectPressure = false) {
       resources.push(result); if (typeof value !== "number") device.queue.writeBuffer(result, 0, value); return result;
     };
     if (clusterRecovery) renderer.packed_visibility_sse_threshold = 0.000001;
-    const vertex = buffer(sourcePositions, GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST);
+    // Decision (a): the cooked product is V5-quantized, so the independent reference
+    // rasterizes the source snapped with the cooker's exact rule (auto step =
+    // ChoosePositionStepLog2V5(1.25e-4 m, extent); f32 input, round-half-even of
+    // p*2^-k, times 2^k). Comparison below stays exact (missing = extra = 0).
+    const vertex = buffer(quantizeSourcePositionsV5(sourcePositions), GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST);
     const index = buffer(sourceIndices, GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST);
     const transforms = buffer(new Float32Array(matrices.flat()), GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST);
     const view = buffer(64, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);

@@ -1,10 +1,11 @@
-import { openOegPackV6, MemoryRangeReadablePackV6 } from '../.test-dist/assets/OegPackV6.js';
+import { openOegPackV7 } from "../.test-dist/assets/OegPackV7.js";
+import { MemoryRangeReadablePackV6 } from '../.test-dist/assets/OegPackV6.js';
 import { inspectGeometryPack } from './asset-size-geometry.mjs';
 
 /** The existing complete accounting inspector, with bounded immutable range reads. */
 export async function inspectGeometryProduct(product, read) {
   const metadata = await read(product.metadata, 64 * 1024 ** 2);
-  const pack = await openOegPackV6(new MemoryRangeReadablePackV6(metadata));
+  const pack = await openOegPackV7(new MemoryRangeReadablePackV6(metadata));
   const spans = [{ at: 0, bytes: metadata.length, id: product.metadata }], remarks = [];
   for (let page = 0; page < pack.pages.length; page++)for (const kind of ['geometry', 'query']) {
     const block = pack.pages[page][kind];

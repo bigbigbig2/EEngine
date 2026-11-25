@@ -29,7 +29,7 @@ export const GEOMETRY_LAYOUT_V5 = {
     "part": 1,
     "assemblyDomain": 2,
     "scatterPatch": 4,
-    "voxel": 8,
+    "reservedMustBeZero": 8,
     "quantized": 16
   },
   "groupFlags": {
@@ -39,7 +39,7 @@ export const GEOMETRY_LAYOUT_V5 = {
     "blend": 8,
     "twoSided": 16,
     "simplificationFallback": 32,
-    "voxel": 64,
+    "reservedMustBeZero": 64,
     "partProxy": 128,
     "runtimeEffective": 256
   },

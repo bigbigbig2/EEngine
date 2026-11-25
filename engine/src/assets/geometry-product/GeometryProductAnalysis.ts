@@ -1,4 +1,4 @@
-import { decodeVertexFormatV4 } from "../GeometryAbiV4.js";
+import { decodeVertexFormatV5 } from "../GeometryAbiV5.js";
 import { geometryControlIndex, importGeometryControlIndex, type GeometryControlIndex } from "./GeometryControlIndex.js";
 import { assertAssetWorkerResult } from "../codec/AssetWorkerPool.js";
 import { encodeGeometryProductDescriptorBinaryV1 } from "./GeometryProductBinaryV1.js";
@@ -93,7 +93,7 @@ export async function analyzeGeometryProduct(
       count = assets.getUint32(asset * 128 + 92, true);
     for (let group = begin; group < begin + count; group++) {
       const format = query.view.getUint32(query.groups + group * 64 + 16, true);
-      mask |= decodeVertexFormatV4(formats, format * 16).attributeMask;
+      mask |= decodeVertexFormatV5(formats, format * 16).attributeMask;
     }
     attributeMasks[asset] = mask;
   }
@@ -117,7 +117,7 @@ export interface GeometryMetadataTask {
   readonly bytes: ArrayBuffer;
 }
 export type GeometryPackDirectory = Pick<
-  import("../OegPackV6.js").OegPackV6,
+  import("../OegPackV7.js").OegPackV7,
   "header" | "assets" | "groups" | "pages" | "vertexFormats" | "meshSdf"
 >;
 export type GeometryMetadataResult = Pick<GeometryMetadataTask, "version" | "kind" | "session" | "task"> &

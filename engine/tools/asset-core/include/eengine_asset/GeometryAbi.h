@@ -179,7 +179,7 @@ static_assert(offsetof(MeshletHeaderV4, bboxMin) == layout_v4::meshlet_bboxMin);
 static_assert(offsetof(MeshletHeaderV4, bboxMax) == layout_v4::meshlet_bboxMax);
 
 // ---------------------------------------------------------------------------
-// Geometry ABI V5 (OEGPACK 7). See docs/design/eengine-vegetation-implementation-2026-11.md §3.
+// Geometry ABI V5 (OEGPACK 7). See docs/design/eengine-vegetation-2026-11.md
 // Records whose layout is unchanged keep the V4 struct until M2-1 renames them.
 // ---------------------------------------------------------------------------
 
@@ -194,19 +194,19 @@ enum GeometryGroupFlagsV5 : std::uint32_t {
     kGroupV5Blend = layout_v5::groupFlags_blend,
     kGroupV5TwoSided = layout_v5::groupFlags_twoSided,
     kGroupV5SimplificationFallback = layout_v5::groupFlags_simplificationFallback,
-    kGroupV5Voxel = layout_v5::groupFlags_voxel,
+    kGroupV5ReservedMustBeZero = layout_v5::groupFlags_reservedMustBeZero,  // decision (27): former voxel bit
     kGroupV5PartProxy = layout_v5::groupFlags_partProxy,
 };
-inline constexpr std::uint32_t kGroupV5CookMask = 0xffu;
+inline constexpr std::uint32_t kGroupV5CookMask = 0xbfu;
 
 enum GeometryAssetFlagsV5 : std::uint32_t {
     kAssetV5Part = layout_v5::assetFlags_part,
     kAssetV5AssemblyDomain = layout_v5::assetFlags_assemblyDomain,
     kAssetV5ScatterPatch = layout_v5::assetFlags_scatterPatch,
-    kAssetV5Voxel = layout_v5::assetFlags_voxel,
+    kAssetV5ReservedMustBeZero = layout_v5::assetFlags_reservedMustBeZero,  // decision (27): former voxel bit
     kAssetV5Quantized = layout_v5::assetFlags_quantized,
 };
-inline constexpr std::uint32_t kAssetV5KnownMask = 0x1fu;
+inline constexpr std::uint32_t kAssetV5KnownMask = 0x17u;
 
 /** Vertex group header marker for voxel groups (§3.6). */
 inline constexpr std::uint8_t kVoxelVertexFormatIdV5 = 0xffu;

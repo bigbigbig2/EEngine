@@ -10,10 +10,9 @@ import {
   type GeometryMetadataResult,
 } from "../../geometry-product/GeometryProductAnalysis.js";
 import { descriptorFromOegPack } from "../../geometry-product/OegPackDescriptor.js";
-import { decodeVertexFormatV4 } from "../../GeometryAbiV4.js";
-import { decodeGroupDirectoryV4 } from "../../OegPackV6.js";
-import { openOegPackV6, MemoryRangeReadablePackV6 } from "../../OegPackV6.js";
-import { decodeOegPackPageV5 } from "../../OegPackV6.js";
+import { decodeVertexFormatV5 } from "../../GeometryAbiV5.js";
+import { MemoryRangeReadablePackV6 } from "../../OegPackRange.js";
+import { openOegPackV7, decodeOegPackV7Page } from "../../OegPackV7.js";
 import {
   prepareProductResidentAttributes,
   prepareResidentDrawPage,
@@ -94,7 +93,7 @@ scope.onmessage = (event) => {
     void (async () => {
       let result: GeometryMetadataResult;
       try {
-        const pack = await openOegPackV6(new MemoryRangeReadablePackV6(input.bytes));
+        const pack = await openOegPackV7(new MemoryRangeReadablePackV6(input.bytes));
         const descriptor = descriptorFromOegPack(pack);
         const data = await analyzeGeometryProduct(descriptor);
         const { header, assets, groups, pages, vertexFormats, meshSdf } = pack;
@@ -240,10 +239,10 @@ async function prepareBatch(batch: CookedGeometryBatch, staged: StagedInputs): P
       registrations.set(entry.key, {
         ...entry.value,
         groups: Array.from({ length: groups.byteLength / 16 }, (_, id) =>
-          decodeGroupDirectoryV4(groups, id * 16),
+          ({ pageId: groups.getUint32(id * 16, true), offsetInDecodedPage: groups.getUint32(id * 16 + 4, true), payloadBytes: groups.getUint32(id * 16 + 8, true), flags: groups.getUint32(id * 16 + 12, true) }),
         ),
         formats: Array.from({ length: formats.byteLength / 16 }, (_, id) =>
-          decodeVertexFormatV4(formats, id * 16),
+          decodeVertexFormatV5(formats, id * 16),
         ),
       });
     }
@@ -377,7 +376,7 @@ async function prepare(
         if (offset < 0 || offset + encodedBytes > payload.byteLength) {
           throw new Error("Cooked span does not contain its full page domain");
         }
-        const decoded = await decodeOegPackPageV5(
+        const decoded = await decodeOegPackV7Page(
           pageId,
           payload.subarray(offset, offset + entry.compressedBytes),
           task.purpose === "query"

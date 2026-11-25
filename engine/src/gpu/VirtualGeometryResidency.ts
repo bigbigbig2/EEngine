@@ -1,3 +1,4 @@
+import { RESIDENT_CLUSTER_WORDS } from "./ResidentClusterAbi.js";
 import type { GeometryPageReadPurpose } from "../assets/geometry-product/GeometryProductV1.js";
 import type { GeometryMeshSdfSourceV1 } from "../assets/geometry-product/GeometryMeshSdfSourceV1.js";
 import { residentGroupDirectory } from "../assets/geometry-product/GeometryControlIndex.js";
@@ -1522,7 +1523,7 @@ export class VirtualGeometryResidency {
     if (!prepared.draw) throw new Error("Geometry replacement requires prepared descriptors");
     return {
       bytes: prepared.rawPayloadBytes,
-      descriptors: prepared.draw.rows.length / 20,
+      descriptors: prepared.draw.rows.length / RESIDENT_CLUSTER_WORDS,
       topologyWords: this.device.features.has("primitive-index" as GPUFeatureName) ? 0 : prepared.draw.topology.length
     };
   }

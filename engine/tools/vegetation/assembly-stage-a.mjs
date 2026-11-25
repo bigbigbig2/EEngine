@@ -37,6 +37,22 @@ function run(args, { stream = false } = {}) {
 
 const affine12 = (m) => [m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10], m[12], m[13], m[14]];
 
+// M2-0-5: component transforms are written as f32 bit patterns (`0x` + 8 hex digits) so the cooker
+// reads back exactly the same bits (−0 and subnormals included); decimal text only kept the value.
+const f32BitsView = new DataView(new ArrayBuffer(4));
+export function f32BitsText(v) {
+  f32BitsView.setFloat32(0, v, true);
+  return `0x${f32BitsView.getUint32(0, true).toString(16).padStart(8, "0")}`;
+}
+export function parseF32Text(token) {
+  if (/^0[xX][0-9a-fA-F]{8}$/.test(token)) {
+    f32BitsView.setUint32(0, Number.parseInt(token.slice(2), 16), true);
+    return f32BitsView.getFloat32(0, true);
+  }
+  return Math.fround(Number(token));
+}
+export const componentLine = (part, m12) => `c ${part} ${m12.map(f32BitsText).join(" ")}`;
+
 function transformedBox(gltf, mesh, primitive, m) {
   const a = gltf.accessors[gltf.meshes[mesh].primitives[primitive].attributes.POSITION];
   const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
@@ -52,7 +68,7 @@ function transformedBox(gltf, mesh, primitive, m) {
 }
 
 export async function assemblyStageA(gltfPath, manifestDir, cardifyDir, coverageDir, outDir,
-  { assemblies: only = null, threads = 8, layoutDir = null, patchEvery = 1 } = {}) {
+  { assemblies: only = null, threads = 8, layoutDir = null, patchEvery = 1, packDir = null } = {}) {
   const gltf = JSON.parse(await readFile(gltfPath, "utf8"));
   const manifest = JSON.parse(await readFile(join(manifestDir, "assembly-manifest.json"), "utf8"));
   const cardify = JSON.parse(await readFile(join(cardifyDir, "cardify-report.json"), "utf8"));
@@ -103,7 +119,7 @@ export async function assemblyStageA(gltfPath, manifestDir, cardifyDir, coverage
     for (const part of assembly.parts) {
       const box = transformedBox(gltf, part.mesh, part.primitive, part.transform);
       for (let k = 0; k < 3; ++k) { min[k] = Math.min(min[k], box.min[k]); max[k] = Math.max(max[k], box.max[k]); }
-      components.push(`c ${await partFor(part.mesh, part.primitive)} ${affine12(part.transform).map((v) => Math.fround(v)).join(" ")}`);
+      components.push(componentLine(await partFor(part.mesh, part.primitive), affine12(part.transform)));
     }
     const size = Math.hypot(max[0] - min[0], max[1] - min[1], max[2] - min[2]);
     const plantScale = plantScaleOf.get(assemblyIndex) ?? 1;
@@ -138,7 +154,9 @@ export async function assemblyStageA(gltfPath, manifestDir, cardifyDir, coverage
   }
   const jobPath = join(outDir, "job.txt");
   await writeFile(jobPath, [...partLines, ...assemblyLines].join("\n") + "\n");
-  const summary = JSON.parse((await run(["vegetation-assembly", jobPath, outDir, "--threads", String(threads)], { stream: true })).trim().split("\n").pop());
+  // packDir (M2-1b, cook-offline-scene.mjs --vegetation): also write the OEGPACK 7 species / cell packs.
+  const packArgs = packDir ? ["--pack", packDir] : [];
+  const summary = JSON.parse((await run(["vegetation-assembly", jobPath, outDir, "--threads", String(threads), ...packArgs], { stream: true })).trim().split("\n").pop());
   const report = JSON.parse(await readFile(join(outDir, "assembly-report.json"), "utf8"));
   return { summary, report };
 }

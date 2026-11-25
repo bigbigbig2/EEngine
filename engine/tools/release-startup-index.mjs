@@ -1,6 +1,7 @@
+import { openOegPackV7 } from "../.test-dist/assets/OegPackV7.js";
 import { readInstanceProduct } from "../.test-dist/assets/InstanceProduct.js";
 import { readImageTextureDirectory } from "../.test-dist/assets/ImageTextureProduct.js";
-import { openOegPackV6, MemoryRangeReadablePackV6 } from "../.test-dist/assets/OegPackV6.js";
+import { MemoryRangeReadablePackV6 } from "../.test-dist/assets/OegPackV6.js";
 import { ImageTexturePages } from "../.test-dist/assets/ImageTexturePages.js";
 
 export async function buildReleaseStartupIndex(sceneId, read) {
@@ -34,7 +35,7 @@ export async function buildReleaseStartupIndex(sceneId, read) {
         }
         const geometry = await json(model.geometry);
         if (!preparedGeometry.has(model.geometry)) {
-          const pack = await openOegPackV6(
+          const pack = await openOegPackV7(
             new MemoryRangeReadablePackV6(await read(geometry.metadata, 64 * 1024 ** 2)),
           );
           packs.set(model.geometry, pack);

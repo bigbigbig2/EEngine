@@ -1,5 +1,5 @@
 // OEGPACK 7 vegetation section (§3.7–§3.8) and Release side tables (§3.10).
-// Contract: docs/design/eengine-vegetation-implementation-2026-11.md.
+// Contract: docs/design/eengine-vegetation-2026-11.md.
 // C++ mirror: engine/tools/asset-core/include/eengine_asset/VegetationFormat.h.
 import { decodeFloat16, encodeFloat16 } from "../../core/Float16.js";
 
@@ -54,11 +54,12 @@ export const VEGETATION_TABLE_ALIGNMENT = 8;
 export const ASSEMBLY_CLASS = Object.freeze({ tree: 0, foliageOnly: 1, solid: 2 });
 export const ASSEMBLY_FLAGS = Object.freeze({
   classMask: 0x3,
-  hasVoxel: 1 << 2,
+  /** Decision (27): former hasVoxel bit, must be zero. */
+  reservedMustBeZero: 1 << 2,
   scatterPatch: 1 << 3,
   hasImpostor: 1 << 4
 });
-const ASSEMBLY_KNOWN_FLAGS = 0x1f;
+const ASSEMBLY_KNOWN_FLAGS = 0x1b;
 export const IMPOSTOR_GRID_SIZES = Object.freeze([8, 12, 16]);
 export const DEPTH_GRID_VERTICES_PER_SIDE = 17;
 export const DEPTH_GRID_CELLS_PER_SIDE = 16;
@@ -190,6 +191,7 @@ export interface AssemblyRecord {
 
 export function decodeAssemblyRecord(view: DataView, at: number): AssemblyRecord {
   const flags = view.getUint16(at + 46, true);
+  if ((flags & ASSEMBLY_FLAGS.reservedMustBeZero) !== 0) throw new RangeError("Vegetation section: assembly reserved flag bit 2 must be zero");
   if ((flags & ~ASSEMBLY_KNOWN_FLAGS) !== 0 || (flags & ASSEMBLY_FLAGS.classMask) > ASSEMBLY_CLASS.solid) {
     throw new RangeError("Unknown assembly flags");
   }
@@ -620,6 +622,10 @@ export function validateVegetationReferences(section: VegetationSection, limits:
   for (const assembly of assetToAssembly) {
     check(assembly === VEGETATION_INVALID_ID || assembly < assemblies.length, "asset maps to a missing assembly");
   }
+  // §3.11 asset ordinal space: imported packs' assets (import order), then this pack's assets.
+  // AssetToAssembly is indexed by local asset, domain.asset is an ordinal (M2-0-3, V1).
+  const importedAssets = section.packImports.reduce((sum, entry) => sum + entry.assetCount, 0);
+  const localOf = (asset: number): number => asset - importedAssets;
   let nextDomain = 0;
   assemblies.forEach((assembly, index) => {
     check(assembly.firstDomain === nextDomain && assembly.domainCount > 0, "assembly domains must be contiguous");
@@ -634,15 +640,13 @@ export function validateVegetationReferences(section: VegetationSection, limits:
       "scatter patches have no impostor (I20)"
     );
     for (let d = assembly.firstDomain; d < assembly.firstDomain + assembly.domainCount; ++d) {
-      check(assetToAssembly[domains[d]!.asset] === index, "domain asset does not map back to its assembly");
+      const local = localOf(domains[d]!.asset);
+      check(local >= 0 && local < assetToAssembly.length && assetToAssembly[local] === index, "domain asset does not map back to its assembly");
     }
   });
   // Decision 24: a pack without Assembly records (current cooker output, e.g. cell packs holding only
   // patch domains) carries bare domains; C++ ValidateOegPackV7File accepts that, so TS does too.
   check(assemblies.length === 0 || nextDomain === domains.length, "every domain belongs to exactly one assembly");
-  // §3.11 asset ordinal space: imported packs' assets (import order), then this pack's assets.
-  const importedAssets = section.packImports.reduce((sum, entry) => sum + entry.assetCount, 0);
-  const localOf = (asset: number): number => asset - importedAssets;
   let nextPart = 0;
   for (const domain of domains) {
     // Domain assets are ordinals too (§3.11, decision 24): they must name one of this pack's own assets.

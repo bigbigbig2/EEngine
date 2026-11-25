@@ -28,7 +28,7 @@ namespace {
 
 using namespace eengine::asset;
 
-constexpr std::uint32_t kTestAbiVersion = 12u;
+constexpr std::uint32_t kTestAbiVersion = 14u;
 
 constexpr std::size_t AlignUp(std::size_t value, std::size_t alignment) {
     return (value + alignment - 1u) & ~(alignment - 1u);
@@ -1122,8 +1122,11 @@ int main() try {
     // recipe/canonical byte layout (including the ABI version word) so that any
     // accidental edit to the fixture is caught before it can mask a real
     // regression in the cooker.
-    if (Hex(Sha256(canonical)) != "90fb6ff7eab80c2edd8c6e9f375ff664315488642f4842ff80c25650ed07fd0b") throw std::runtime_error("canonical fixture digest " + Hex(Sha256(canonical)));
-    if (Hex(Sha256(recipe)) != "a63793cbcfd8a08a6dd6b76b2a6653339042b5c273ac099d67b83f8de6df784a") throw std::runtime_error("recipe fixture digest " + Hex(Sha256(recipe)));
+    // ABI 12->14 (2026-11-25): both fixtures embed the ABI version word at byte 8, so both
+    // digests changed. Recipe word 76 is now the V5 position step log2 (0 = auto, same rule
+    // as the native canonical cook); the fixture already wrote 0 there, so no other byte moved.
+    if (Hex(Sha256(canonical)) != "db6a091efc46fd58ffb6a9e0304c0c271d4f53fe63fd5eba4f704e7d669b7717") throw std::runtime_error("canonical fixture digest " + Hex(Sha256(canonical)));
+    if (Hex(Sha256(recipe)) != "09d81dde98c9f9ed72a858781e360ba8b759a9ea9aacbdd30b4050a4b899df8f") throw std::runtime_error("recipe fixture digest " + Hex(Sha256(recipe)));
     AssertTwoPhaseParity(canonical, recipe);
     AssertWindowedBuilderParity(recipe);
     AssertMeshSdfStage(canonical, recipe);

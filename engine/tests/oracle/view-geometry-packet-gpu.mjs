@@ -3,6 +3,7 @@ import { viewGeometryPacketWgsl } from "../../.test-dist/shaders/view_geometry_p
 import { viewGeometryCapacity, VIEW_GEOMETRY_CONTROL_BYTES } from "../../.test-dist/gpu/ViewGeometryAbi.js";
 import { GPU_FRAME_INSTANCE_STRIDE, GPU_FRAME_INSTANCE_OFFSETS as FRAME } from "../../.test-dist/gpu/GpuFrameInstanceAbi.js";
 import { GPU_INSTANCE_RECORD_OFFSETS as INSTANCE } from "../../.test-dist/gpu/GpuInstanceAbi.js";
+import { RESIDENT_CLUSTER_WORDS } from "../../.test-dist/gpu/ResidentClusterAbi.js";
 import { geometryProvokingTopology } from "../../.test-dist/assets/codec/GeometryZstd.js";
 
 /** Production packet kernels against independent source topology expectations.
@@ -29,14 +30,16 @@ export async function runViewGeometryPacketGpuOracle(device) {
       const plan = viewGeometryCapacity(128, 4, provoking);
       const descriptors = new Uint32Array(65536);
       descriptors[0] = counts.length + 1;
-      let tail = (counts.length + 1) * 20;
+      let tail = (counts.length + 1) * RESIDENT_CLUSTER_WORDS;
       const topologies = [];
       for (let i = 0; i < counts.length; i++) {
         const triangles = Uint8Array.from({ length: counts[i] * 3 }, (_, at) => at % 3);
         const topology = provoking ? await geometryProvokingTopology(triangles, 3) : null;
         topologies.push(topology);
-        const at = (i + 1) * 20;
+        const at = (i + 1) * RESIDENT_CLUSTER_WORDS;
         descriptors.set([0, 0, 48, 3 | (counts[i] << 8), 3, 0, 0, 0, i, 0, 1, 0], at);
+        // V5 position origin (-128, -128, 128) at step 2^-8.
+        descriptors.set([-128 >>> 0, -128 >>> 0, 128, -8 >>> 0], at + 20);
         if (topology) {
           descriptors[at + 19] = tail;
           descriptors.set([topology.reorder.length, 0, ...topology.reorder], tail);
@@ -46,7 +49,9 @@ export async function runViewGeometryPacketGpuOracle(device) {
         }
       }
       const bankBytes = new Uint8Array(48 + 128 * 3);
-      new Float32Array(bankBytes.buffer, 0, 9).set([-0.5, 0.5, 0, -0.5, -0.5, 0.5, 0.5, 0.5, 0.5]);
+      // Geometry ABI V5 block, 3 vertices: u16 xy @0, oct normal @12, u16 z @24;
+      // decodes exactly to the former SoA x=[-0.5,0.5,0] y=[-0.5,-0.5,0.5] z=0.5.
+      new Uint16Array(bankBytes.buffer, 0, 6).set([0, 0, 256, 0, 128, 256]);
       for (let at = 48; at < bankBytes.length; at++) bankBytes[at] = (at - 48) % 3;
       const frozen = new Uint8Array(counts.length * GPU_FRAME_INSTANCE_STRIDE);
       const frozenView = new DataView(frozen.buffer);

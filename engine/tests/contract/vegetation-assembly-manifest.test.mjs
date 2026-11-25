@@ -11,7 +11,7 @@ import {
   sha256,
   PLANT_ROW_BYTES
 } from "../../tools/vegetation/assembly-manifest.mjs";
-import { deriveSceneAssemblyManifest, trsMatrix } from "../../tools/vegetation/scene-assembly-input.mjs";
+import { deriveSceneAssemblyManifest, readAccessorVectors, trsMatrix } from "../../tools/vegetation/scene-assembly-input.mjs";
 
 const box = (r) => ({ min: [-r, -r, -r], max: [r, r, r] });
 const yaw = (angle) => [0, Math.sin(angle / 2), 0, Math.cos(angle / 2)];
@@ -142,4 +142,50 @@ test("placement composition and tolerance", () => {
   assert.equal(plantSeed(3, 77), plantSeed(3, 77));
   assert.notEqual(plantSeed(3, 77), plantSeed(3, 78));
   assert.notEqual(plantSeed(3, 77), plantSeed(77, 3));
+});
+
+test("S1: instanced mesh nodes inside a repeated subtree are not replaced (no geometry dropped)", () => {
+  const { gltf, readInstanceTransforms } = syntheticScene();
+  const inner = [];
+  for (const root of gltf.scenes[0].nodes) {
+    const node = gltf.nodes[root];
+    if (node.name !== "pine") continue;
+    const n = gltf.nodes.push({ mesh: 1, extensions: { EXT_mesh_gpu_instancing: { attributes: { TRANSLATION: 0 } } } }) - 1;
+    node.children.push(n);
+    inner.push(n);
+  }
+  const reads = (n) => (inner.includes(n) ? [trsMatrix([0, 1, 0]), trsMatrix([0, 2, 0])] : readInstanceTransforms(n));
+  const { manifest } = deriveSceneAssemblyManifest(gltf, reads);
+  assert.equal(manifest.assemblies.length, 1);
+  assert.ok(inner.length >= 2);
+  for (const n of inner) assert.ok(!manifest.assemblies[0].parts.some((p) => p.node === n), `instanced node ${n} became a part`);
+  const kept = inner.filter((n) => !manifest.replacedNodes.includes(n) || manifest.scatter.some((s) => s.mesh === 1));
+  assert.equal(kept.length, inner.length);
+  assert.throws(() => deriveSceneAssemblyManifest(gltf, () => null), /no readable instance transforms/);
+});
+
+test("S2: instance accessors decode componentType and normalized", () => {
+  const buf = Buffer.alloc(32);
+  buf.writeInt16LE(32767, 0); buf.writeInt16LE(-32768, 2); buf.writeInt16LE(0, 4); buf.writeInt16LE(16384, 6);
+  buf.writeUInt8(255, 8); buf.writeUInt8(0, 9); buf.writeUInt8(51, 10);
+  buf.writeFloatLE(-0, 12); buf.writeFloatLE(2.5, 16); buf.writeFloatLE(3, 20);
+  const gltf = {
+    bufferViews: [{ buffer: 0, byteOffset: 0 }, { buffer: 0, byteOffset: 8 }, { buffer: 0, byteOffset: 12 }],
+    accessors: [
+      { bufferView: 0, componentType: 5122, normalized: true, count: 1, type: "VEC4" },
+      { bufferView: 1, componentType: 5121, normalized: true, count: 1, type: "VEC3" },
+      { bufferView: 2, componentType: 5126, count: 1, type: "VEC3" },
+      { bufferView: 0, componentType: 5122, count: 1, type: "VEC4" },
+      { bufferView: 0, componentType: 5125, count: 1, type: "VEC4" }
+    ]
+  };
+  const [r] = readAccessorVectors(gltf, [buf], 0, 4);
+  assert.deepEqual(r.slice(0, 3), [1, -1, 0]);
+  assert.ok(Math.abs(r[3] - 16384 / 32767) < 1e-12);
+  assert.deepEqual(readAccessorVectors(gltf, [buf], 1, 3)[0], [1, 0, 0.2]);
+  const [f] = readAccessorVectors(gltf, [buf], 2, 3);
+  assert.ok(Object.is(f[0], -0));
+  assert.deepEqual(f.slice(1), [2.5, 3]);
+  assert.throws(() => readAccessorVectors(gltf, [buf], 3, 4), /must be normalized/);
+  assert.throws(() => readAccessorVectors(gltf, [buf], 4, 4), /unsupported componentType/);
 });

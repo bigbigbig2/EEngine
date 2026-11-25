@@ -3,7 +3,7 @@ id: specs/oegpack-7
 state: current
 verifies:
   files:
-    - docs/design/eengine-vegetation-architecture-2026-11.md
+    - docs/design/eengine-vegetation-2026-11.md
     - docs/workstreams/vegetation.md
     - engine/tools/asset-core/include/eengine_asset/OegPackFormat.h
     - engine/tools/asset-core/include/eengine_asset/GeometryCooker.h
@@ -44,7 +44,7 @@ verifies:
 
 # OEGPACK 7 格式
 
-从 [植被实现设计](../design/eengine-vegetation-implementation-2026-11.md) 拆出；格式事实只记在本页。
+从植被实现设计（现为 [历史文档](../history/design/eengine-vegetation-implementation-2026-11.md)）拆出；当前设计见 [植被设计](../design/eengine-vegetation-2026-11.md)；格式事实只记在本页。
 
 
 所有多字节字段都是小端。下表里的"偏移"是相对记录起点的字节偏移。
@@ -280,7 +280,7 @@ let p  = vec3f(ip) * q;                              // q 是 2 的幂，乘法�
 - **没有载荷组的域**（地面接管的斑块域 `kGroundHandoff` 是 0 组；粗层只剩一个终端 PART_PROXY 组的装配域只有 PART_PROXY 组）：没有页。装配域 / 斑块域在没有载荷组时允许 `bootstrapPageCount = 0`（`groupCount` 可为 0），首帧由 PART_REF 指向的部件资产各自的 bootstrap 页回答；有载荷组的域、普通资产和部件资产仍要求 ≥ 1 个 bootstrap 页。装页核心与读包器只在 V5 路径按资产标志放宽，V4 不变。PART_PROXY 组不由层级叶子到达（它的叶子已换成 PART_REF 子树），层级可达性检查对它豁免，它经由 refine 边到达。
 - **Product 配方哈希**：V5 资产的量化步长写在各自的 recipe 里（§3.5），所以同一个包里的资产 recipe 哈希不同。OEGPACK 7 头部的 `recipeHash` 取"步长归零"的 V5 配方（`positionStepLog2 = 0`）的哈希，装页时按它校验一致；每个资产的实际步长由它的顶点格式记录 `positionStepLog2` 给出（2026-11-24 M1-8 实现决定）。
 - **层级修补**：组包时 `PART_REF` 节点不加 `nodeBase`（它的载荷是域内部件实例序号，不是节点号），只有组叶子加 `groupBase`、内部节点加 `nodeBase`。
-- **SDF 段**：植被路径写的 OEGPACK 7 不带网格 SDF（`sdfSectionOffset = sdfSectionBytes = 0`）。现有网格 SDF 从资产的精确叶子割生成（GI P2-1a / P2-1b，`83964040`），装配域和斑块域没有精确叶子；植被 SDF 由 GI 工作线在需要时补。
+- **SDF 段**（决定 (28)，2026-11-25）：OEGPACK 7 可带网格 SDF 段，段内字节布局与 OEGPACK 6 完全相同（`MeshSdfFormat.h` V1：头、资产记录、brick 表、页目录；页块 kind 2，raw / Zstd）。位置：段目录在元数据内，16 字节对齐紧跟块目录、在植被段之前（`sdfSectionOffset = AlignUp(块目录末尾, 16)`）；SDF 页在全部几何页（以及 PartInstance 块）之后按页序排列，不进首帧前缀。SDF 由**量化前**的精确叶子割生成（与 V6 相同的 `ExtractMeshSdfLeafTrianglesV1` 输入），所以同一输入的 V6 / V7 SDF 段（除页块的文件偏移外）和解码页逐字节一致。校验（C++ `ValidateOegPackV7File` 与 TS `openOegPackV7` 同规则）：长度 0 当且仅当偏移 0、长度 < 2³²−1；段须紧跟块目录且在元数据内；段内容按 `ValidateMeshSdfSectionV1`；页块按序覆盖几何页之后的文件区间，`cursor == fileBytes`。`productId` 不含 SDF，`packContentHash` 覆盖段目录。植被路径（装配域、斑块域）仍不写 SDF：它们没有精确叶子；植被 SDF 由 GI 工作线在需要时补。
 - **植被段**放在元数据里：紧跟 SDF 段（没有 SDF 段时紧跟 asset block 目录），16 B 对齐。所以它被 `packContentHash` 覆盖，启动时随元数据 `[0, pageBlobOffset)` 一起读进来。
 - **页数据顺序**（从 `pageBlobOffset` 起）：bootstrap 页（页号从 0 起连续，每页几何块、查询块）→ 图集 blob（先基础级 `pool = 0` 的页，再完整级，M4 填）→ 非 bootstrap 页 → 地面 blob（M5 填）→ SDF 页。
 - **首帧范围** = `[0, firstFrameEnd)`：`firstFrameEnd` 是最后一个 bootstrap 页块的末尾和最后一个基础级图集页的末尾中较大的一个。C++ 和 TS 按同一规则从页目录、block 目录和 AtlasPage 表算出（不存进头部）；读包校验要求所有 bootstrap 页块、基础级图集页都在范围内，非 bootstrap 页块、完整级图集页、地面 blob 和 SDF 页都在范围外。
@@ -347,6 +347,7 @@ Release 的实例目录（现有 instance shards）里，植物的每个材质�
 - **块 2e oracle 与读包对齐**（决定 (24)，2026-11-25，用户授权代为决定）：(a) CLI `validate <pack> [--metadata-only] [--import <path>]...` 把导入路径按 PackImport 顺序交给 `ValidateOegPackV7File`，给了就做导入哈希 / 资产数 / 深度 1 / 导入装配域不可作部件的检查，个数不符即拒。(b) TS `openOegPackV7` 与 C++ 写包对齐：不带 Assembly 记录的包（cell 包只有斑块域）允许裸域；域 `asset` 按拼接序号解释且必须落在本包自有资产内；斑块 PartInstance 的 `proxyGroup` 可为 INVALID（斑块无 PART_PROXY）。(c) oracle 反例的重算哈希依次覆盖 query、产品哈希、PartInstancePage（子表 11）页哈希、包内容哈希（含子表 12）。理由：C++ 已产出并接受这些包，TS 读侧拒绝是假阴性；导入检查须在 CLI 可达才能做双边 oracle。影响：画质不变；只放宽与 C++ 一致的规则，不新增格式字段。
 - **oracle 拒绝规则命中加固**（决定 (25)，2026-11-25，用户授权代为决定）：(a) 首帧 64 MiB 检查在两侧都前移到块覆盖遍历之前，按最后一个 bootstrap query 的 claimed offset+bytes 判定，超限即报首帧规则本身；(b) TS 在解码植被节序号范围前先按 PackImport 解析导入（哈希 / 资产数 / 深度），与 C++ 顺序一致；(c) oracle 每个反例断言 C++ stderr 与 TS 消息都匹配目标规则关键字；首帧超限反例改为只扩 fileBytes、保持 pageBlobOffset 等元数据不动，不再依赖偏移值扫描替换。理由：反例被别的规则先拒会掩盖目标规则回归。影响：画质与格式不变，上限未放宽。
 - **无组 cell 包**（决定 (26)，2026-11-25，用户授权代为决定）：只含 0 组斑块域的 cell 包没有几何组，因而没有顶点格式表；C++ 校验与 TS 读包在组表为空时允许顶点格式表为空，其余必需表（资产 / 根 / 层级）仍不得为空。理由：Pine 全量切包 cell 28/53/60 触发假拒；补一条空格式会多写无用记录。影响：格式字段不变，画质不变。
+- **终端 PART_PROXY 域无格式**（决定 (26) 补充，2026-11-25 M2-0-4 / F15，用户授权代为决定）：顶点格式表只在存在非 PART_PROXY 组时必需；组全为 PART_PROXY（或无组）的包允许格式表为空。PART_PROXY 组的 query 组记录 format id 必须为 0（不引用格式表），否则按 "Invalid OEGPACK 7 query group/cluster domain" 拒绝；缺格式时报错文本列出空表名（如 `required resident metadata table is empty (formats)`），C++ 与 TS 一致。理由：PART_PROXY 组无顶点数据，强求格式会对终端代理域假拒或迫使写无用记录。影响：格式字段不变，画质不变，规则只对无顶点数据的组放宽。
 - **D5 判定：去掉体素层**（决定 (27)，2026-11-25 M1-9，用户授权代为决定）：按 §9 规则在 Pine 切包产物（layout-v3 + stage-a-m19 装配报告，18,459 个顶层单位）上用 CPU 代理割测量（1080p、竖直 60°、眼高 1.7 m、8 个水平视角；三角形割取每单位三角形数 ≤ 0.5/覆盖像素的最细一级；体素区为投影半径 4–64 px 的单位，砖 ≈ 2 px、4³、占用 0.4、可见壳 2 层）。最差视角砖数 6,395,886（判据 ≤ 50 万，超 12.8 倍），8 个视角砖数 72–640 万；同一割下体素区被替换的三角形 53–98 万，三角形/砖比 0.15–0.74（判据 ≥ 4）。两条判据都不满足 → 去掉体素层：M3 删除，格式里 `kAssemblyHasVoxel` 与体素组标志保留为恒 0（V5 字段不变，不再升级格式），cook 不写体素数据；替身切换阈值 τ 往近推，由 M4 闭合测量标定；coarse-layer 材质（苔藓、蕨类、pine_cover）的中距离表示按 M1-4b 的备选：在部件根误差到 1 像素的距离溶解进地面层。理由：中距离植被三角形本就稀疏（每单位几百到几千个），体素在同一覆盖面积上要多一个数量级的图元，X2 已证 100 万砖 ≥ 1.4 ms。影响：性能——省掉 M3 的体素队列与光栅（按代理数字最差视角约 9 ms 以上），GPU 中距离全部走三角形 + 替身；画质——苔藓蕨类中距离靠地面层颜色承接，体积感弱于体素，由 M5 地面层与 M4 替身覆盖。局限：代理未做遮挡剔除与真实 SSE，砖数是上界估计；但即使砖数减到 1/12 也不满足比值判据。
 
 **运行时准入（M2）**：物种包启动时整包准入（首帧一次范围读）；cell 包按 cell 与相机的距离（CellRecord 包围盒 + `maxCullDistance`）做 cell 级准入 / 逐出，每个 cell 一次范围读 `[0, firstFrameEnd)`；PartInstance 页在 GPU 遍历报告某 cell 有部件需展开时按页请求（流式反馈，cell 级聚合）。CPU 只做 cell 级工作，不逐植物、不逐部件（执行守则 3）。

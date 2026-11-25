@@ -1915,7 +1915,11 @@ function decodeStoredVertexComponent(
           descriptor.dataType,
           descriptor.normalized,
         );
-  return raw * descriptor.decodeScale[component]! + descriptor.decodeBias[component]!;
+  // A zero bias must not be added: -0 + 0 is +0, which would fold half -0 (0x8000)
+  // to +0 while the WGSL unpack2x16float consumer keeps the sign bit.
+  const bias = descriptor.decodeBias[component]!;
+  const scaled = raw * descriptor.decodeScale[component]!;
+  return bias === 0 ? scaled : scaled + bias;
 }
 
 function validateMaterials(

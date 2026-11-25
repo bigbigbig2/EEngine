@@ -1,4 +1,4 @@
-// 植被工作线 M0-2：平台试验 X1–X3（见 docs/design/eengine-vegetation-implementation-2026-11.md「平台试验」）。
+// 植被工作线 M0-2：平台试验 X1–X3（见 docs/design/eengine-vegetation-2026-11.md「平台试验」）。
 // 独立 WebGPU 页面，不加载引擎代码。Chrome 无头模式，开启开发者时间戳（不量化）。
 //   X1 替身代理盒写 frag_depth 与提前深度测试的成本比（判据 ≤ 2.5）
 //   X2 100 万块体素砖两遍 32 位原子光栅 + 全屏合并（判据 ≤ 1.0 ms）

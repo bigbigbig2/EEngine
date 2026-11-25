@@ -2,13 +2,20 @@ import { open, readFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { crc32, zstdDecompressSync } from "node:zlib";
 import { decodeMeshTransport } from "./decode-asset-transport.mjs";
-import { OEGPACK_V4_HEADER_BYTES as HEADER_BYTES } from "../.test-dist/assets/GeometryAbiV4.js";
+import {
+  OEGPACK_V7_HEADER_BYTES as HEADER_BYTES,
+  GEOMETRY_V5_MESHLET_HEADER_BYTES,
+  GEOMETRY_V5_MESHLET_FLAGS,
+  decodeMeshletHeaderV5,
+  decodeOegPackHeaderTailV7,
+  decodeVertexFormatV5,
+  geometryMeshletVertexBytesV5,
+  geometryPositionHighOffsetV5
+} from "../.test-dist/assets/GeometryAbiV5.js";
 import { decodeMeshSdfSectionV1, meshSdfSectionLayoutV1 } from "../.test-dist/assets/MeshSdfFormatV1.js";
 
-// Reuse the production layout source; this tool never creates or rewrites a pack.
-const layout = JSON.parse(
-  await readFile(new URL("./asset-core/geometry-layout-v4.json", import.meta.url), "utf8")
-);
+// Reuse the production V5 layout (OEGPACK 7); this tool never creates or rewrites a pack.
+const layout = { meshletHeaderBytes: GEOMETRY_V5_MESHLET_HEADER_BYTES };
 const PAGE_BYTES = 262144;
 const fields = [
   "groups",
@@ -76,15 +83,21 @@ export async function inspectGeometryPack(path, { signal, blob, remark, readRang
     const u64 = (at) => requireCount(Number(header.readBigUInt64LE(at)), "u64 offset");
     if (
       header.subarray(0, 8).toString("ascii") !== "OEGPACK\0" ||
-      u32(8) !== 6 ||
+      u32(8) !== 7 ||
       u32(12) !== 0 ||
       u32(16) !== 0x01020304 ||
       u32(20) !== HEADER_BYTES ||
       u32(28) !== PAGE_BYTES ||
       u64(136) !== size
     ) {
-      throw new Error("Size accounting requires a complete current OEGPACK6");
+      throw new Error("Size accounting requires a complete current OEGPACK7");
     }
+    const tail = decodeOegPackHeaderTailV7(
+      new DataView(header.buffer, header.byteOffset, header.byteLength),
+      BigInt(size)
+    );
+    const vegetationOffset = Number(tail.vegetationSection.offset),
+      vegetationBytes = Number(tail.vegetationSection.bytes);
     const result = {
       fileBytes: size,
       encodedPageBytes: 0,
@@ -196,10 +209,16 @@ export async function inspectGeometryPack(path, { signal, blob, remark, readRang
       sdfBytes = u64(280);
     if ((sdfOffset === 0) !== (sdfBytes === 0) || (sdfBytes && sdfOffset !== Math.ceil((blockOffset + blockBytes) / 16) * 16))
       throw new Error("Invalid mesh SDF section extent");
-    if (Math.ceil((sdfBytes ? sdfOffset + sdfBytes : blockOffset + blockBytes) / 256) * 256 !== prefix)
+    const beforeVegetation = sdfBytes ? sdfOffset + sdfBytes : blockOffset + blockBytes;
+    // OEGPACK 7: the vegetation section directory follows the mesh SDF (or block) directory.
+    if (vegetationBytes && vegetationOffset !== Math.ceil(beforeVegetation / 16) * 16)
+      throw new Error("Invalid vegetation section extent");
+    if (Math.ceil((vegetationBytes ? vegetationOffset + vegetationBytes : beforeVegetation) / 256) * 256 !== prefix)
       throw new Error("Invalid block directory extent");
-    result.directoryBytes += blockBytes + controlBytes + sdfBytes;
-    result.packagingBytes += prefix - queryOffset - queryBytes - controlBytes - blockBytes - sdfBytes;
+    result.vegetationSectionBytes = vegetationBytes;
+    result.directoryBytes += blockBytes + controlBytes + sdfBytes + vegetationBytes;
+    result.packagingBytes +=
+      prefix - queryOffset - queryBytes - controlBytes - blockBytes - sdfBytes - vegetationBytes;
     const sdfSection = sdfBytes
       ? decodeMeshSdfSectionV1(
           (({ buffer, byteOffset, byteLength }) => new DataView(buffer, byteOffset, byteLength))(await read(sdfOffset, sdfBytes)),
@@ -389,19 +408,15 @@ export async function inspectGeometryPack(path, { signal, blob, remark, readRang
           lod = data.readUInt8(46),
           meshlets = data.readUInt16LE(44),
           f = formatId * 16;
-        const mask = formats.readUInt16LE(f + 2),
-          sign = formats.readUInt8(f + 11),
-          stride = formats.readUInt16LE(f);
-        const expectedStride =
-          16 + [4, 8, 16, 32].filter((bit) => mask & bit).length * 4 + (sign === 2 ? 2 : 0);
-        if (
-          (mask & 3) !== 3 ||
-          mask & ~63 ||
-          formats.readUInt8(f + 10) !== 2 ||
-          stride !== expectedStride ||
-          (mask & 4 ? ![1, 2].includes(sign) : sign !== 0)
-        )
-          throw new Error("Unsupported geometry vertex representation");
+        const format = (() => {
+          try {
+            return decodeVertexFormatV5(new DataView(formats.buffer, formats.byteOffset, formats.byteLength), f);
+          } catch {
+            throw new Error("Unsupported geometry vertex representation");
+          }
+        })();
+        const mask = format.attributeMask,
+          sign = format.tangentSignEncoding;
         if (!seenFormats.has(formatId)) {
           seenFormats.add(formatId);
           for (const [bit, name] of [
@@ -442,28 +457,33 @@ export async function inspectGeometryPack(path, { signal, blob, remark, readRang
         });
         let triangleCursor = triangleAt,
           vertexCursor = vertexAt;
+        const groupView = new DataView(data.buffer, data.byteOffset, data.byteLength);
         for (let m = 0; m < meshlets; m++) {
           const ma = meshletAt + m * layout.meshletHeaderBytes;
-          const vertices = data.readUInt8(ma),
-            triangles = data.readUInt8(ma + 1);
+          const meshlet = decodeMeshletHeaderV5(groupView, ma);
+          const vertices = meshlet.vertexCount,
+            triangles = meshlet.triangleCount;
+          const wide = (meshlet.flags & GEOMETRY_V5_MESHLET_FLAGS.widePosition) !== 0;
           const signBytes = sign === 1 ? Math.ceil(vertices / 8) : sign === 2 ? vertices * 2 : 0;
-          const vertexBytes = Math.ceil((vertices * stride + (sign === 1 ? signBytes : 0)) / 4) * 4;
+          const vertexBytes = geometryMeshletVertexBytesV5(vertices, format, wide);
           if (
             !vertices ||
             vertices > 128 ||
             !triangles ||
-            data.readUInt32LE(ma + 4) !== vertexCursor ||
-            data.readUInt32LE(ma + 4) + vertexBytes > bytes ||
-            data.readUInt32LE(ma + 8) < triangleAt ||
-            data.readUInt32LE(ma + 8) !== triangleCursor ||
-            data.readUInt32LE(ma + 8) + triangles * 3 > vertexAt
+            meshlet.vertexByteOffset !== vertexCursor ||
+            meshlet.vertexByteOffset + vertexBytes > bytes ||
+            meshlet.triangleByteOffset < triangleAt ||
+            meshlet.triangleByteOffset !== triangleCursor ||
+            meshlet.triangleByteOffset + triangles * 3 > vertexAt ||
+            geometryPositionHighOffsetV5(vertices, format) > vertexBytes
           )
             throw new Error("Invalid meshlet extent");
           triangleCursor += Math.ceil((triangles * 3) / 4) * 4;
           vertexCursor += vertexBytes;
           row.vertices += vertices;
           row.triangles += triangles;
-          row.positionBytes += vertices * 12;
+          // V5 quantized position: u16 x|y stream, u16 z stream, optional u16×3 wide high words.
+          row.positionBytes += vertices * (6 + (wide ? 6 : 0));
           row.normalBytes += vertices * 4;
           row.tangentBytes += mask & 4 ? vertices * 4 : 0;
           row.tangentSignBytes += signBytes;

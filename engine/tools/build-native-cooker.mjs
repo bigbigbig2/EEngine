@@ -80,6 +80,7 @@ const sources = [
   join(coreDir, "src", "geometry", "MeshSdfMask.cpp"),
   join(coreDir, "src", "product", "DecodedGeometryProduct.cpp"),
   join(coreDir, "src", "package", "OegPackWriter.cpp"),
+  join(coreDir, "src", "package", "OegPackBuilderV7.cpp"),
   join(coreDir, "src", "package", "OegPackWriterV7.cpp"),
   join(coreDir, "src", "vegetation", "Cardify.cpp"),
   join(coreDir, "src", "vegetation", "AssemblyDag.cpp"),
@@ -105,7 +106,7 @@ const args = [
   // Pinned clipper2 uses std::back_inserter without <iterator>; libstdc++ includes it
   // transitively, libc++ (llvm-mingw) does not. Force-include instead of editing the
   // hash-pinned vendor header.
-  ...(msvcTarget ? ["/FIiterator"] : ["-include", "iterator"]),
+  "-include", "iterator",
   `-I${join(coreDir, "include")}`,
   `-I${meshoptimizerDir}`,
   `-I${join(clipper.dir, "include")}`,
@@ -156,7 +157,7 @@ await writeFile(
   join(dirname(output), "source.json"),
   JSON.stringify(
     {
-      profile: "OEGPACK6 G5 Query5 WebABI12 + clod-coverage-error-v7|clod-max-error-v1 Meshlet/Zstd9 Exact transport",
+      profile: "OEGPACK6 G5 Query5 WebABI14 + clod-coverage-error-v7|clod-max-error-v1 Meshlet/Zstd9 Exact transport",
       compiler: spawnSync(compiler, ["--version"], { encoding: "utf8", windowsHide: true }).stdout.trim(),
       args,
       inputs,

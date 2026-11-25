@@ -1,3 +1,4 @@
+import { openOegPackV7 } from "../.test-dist/assets/OegPackV7.js";
 import { readFile } from "node:fs/promises";
 import { resolve, join, relative, isAbsolute } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -9,7 +10,7 @@ import {
   geometryPageLayoutHints
 } from "./asset-package-planner.mjs";
 import { readBlob } from "./asset-release-accounting.mjs";
-import { openOegPackV6, MemoryRangeReadablePackV6 } from "../.test-dist/assets/OegPackV6.js";
+import { MemoryRangeReadablePackV6 } from "../.test-dist/assets/OegPackV6.js";
 import { readImageTextureDirectory } from "../.test-dist/assets/ImageTextureProduct.js";
 import { buildReleaseStartupIndex } from "./release-startup-index.mjs";
 
@@ -65,7 +66,7 @@ export async function repackAssetRelease(
         model = JSON.parse(await read(oldId));
       if (model.domains.every((domain) => domain.boundsSphere !== undefined)) continue;
       const product = JSON.parse(await read(model.geometry));
-      const pack = await openOegPackV6(
+      const pack = await openOegPackV7(
         new MemoryRangeReadablePackV6(await read(product.metadata, 64 * 1024 ** 2))
       );
       for (const domain of model.domains) {
@@ -169,7 +170,7 @@ export async function assignReleaseLocality(blobs, sceneId, read) {
   for (const blob of byId.values()) {
     if (blob.kind === "geometry-product") {
       const product = await json(blob.id);
-      const pack = await openOegPackV6(
+      const pack = await openOegPackV7(
         new MemoryRangeReadablePackV6(await read(product.metadata, 64 * 1024 ** 2))
       );
       const dependencyGroup = `geometry/${product.productId}`,

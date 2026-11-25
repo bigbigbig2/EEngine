@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { RESIDENT_CLUSTER_WORDS } from "../../.test-dist/gpu/ResidentClusterAbi.js";
+import { GEOMETRY_V5_MESHLET_HEADER_BYTES } from "../../.test-dist/assets/GeometryAbiV5.js";
 import { viewGeometrySelectionWgsl } from "../../.test-dist/shaders/view_geometry_selection.js";
 import { VIEW_GEOMETRY_CONTROL_BYTES } from "../../.test-dist/gpu/ViewGeometryAbi.js";
 import { GPU_FRAME_INSTANCE_STRIDE } from "../../.test-dist/gpu/GpuFrameInstanceAbi.js";
@@ -33,14 +35,14 @@ export async function runViewGeometryGroupExtentGpuOracle(device) {
     metadata[72 + 11] = 1;
     metadata.set([0, 0, 8192, 0x100], 84);
     metadata.set([4, 0, 7, 8192, 1, 128, 9, 0], 108);
-    const heap = new Uint32Array(129 * 20);
+    const heap = new Uint32Array(129 * RESIDENT_CLUSTER_WORDS);
     heap[0] = 129;
     const bankWords = new Uint32Array(2048);
     for (let cluster = 0; cluster < 128; cluster++) {
-      const at = (cluster + 1) * 20;
+      const at = (cluster + 1) * RESIDENT_CLUSTER_WORDS;
       heap.set([0, 0, 0, 3 | (1 << 8), 3, 0, 0, 0, cluster, 0, 9], at);
       new Float32Array(heap.buffer).set([-0.5, -0.5, 0, 0.5, 0.5, 0], at + 12);
-      bankWords[(64 + cluster * 44 + 12) / 4] = 0xffffffff;
+      bankWords[(64 + cluster * GEOMETRY_V5_MESHLET_HEADER_BYTES + 12) / 4] = 0xffffffff;
     }
     const frames = new Uint8Array(tasksCount * GPU_FRAME_INSTANCE_STRIDE);
     const frameView = new DataView(frames.buffer);

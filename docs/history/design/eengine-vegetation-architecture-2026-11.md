@@ -1,9 +1,8 @@
 ---
 id: design/eengine-vegetation-architecture-2026-11
-state: current
+state: history
 verifies:
   files:
-    - docs/design/eengine-vegetation-implementation-2026-11.md
     - docs/workstreams/vegetation.md
     - engine/src/render/GeometryTraversalPlan.ts
     - engine/src/shaders/view_geometry_selection.ts

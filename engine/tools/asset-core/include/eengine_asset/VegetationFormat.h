@@ -1,7 +1,7 @@
 #pragma once
 
 // OEGPACK 7 vegetation section and Release side tables.
-// Contract: docs/design/eengine-vegetation-implementation-2026-11.md §3.7–§3.10.
+// Contract: docs/design/eengine-vegetation-2026-11.md§3.10.
 // TS mirror: engine/src/assets/geometry-product/VegetationSections.ts.
 
 #include <cstddef>
@@ -68,10 +68,11 @@ enum AssemblyClassV5 : std::uint16_t {
 
 enum AssemblyFlagsV5 : std::uint16_t {
     kAssemblyClassMask = 0x3u,
-    kAssemblyHasVoxel = 1u << 2u,
+    kAssemblyReservedMustBeZero = 1u << 2u,  // decision (27): former hasVoxel bit
     kAssemblyScatterPatch = 1u << 3u,
     kAssemblyHasImpostor = 1u << 4u,
 };
+inline constexpr std::uint16_t kAssemblyKnownMaskV5 = 0x1bu;
 
 struct AssemblyRecordV5 {
     float boundsSphere[4];

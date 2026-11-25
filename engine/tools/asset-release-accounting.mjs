@@ -1,8 +1,9 @@
+import { openOegPackV7 } from "../.test-dist/assets/OegPackV7.js";
 import { readFile, open } from "node:fs/promises";
 import { join } from "node:path";
 import { verifyAssetRelease } from "./asset-package-planner.mjs";
 import { inspectGeometryPack, geometryCounts, addCounts } from "./asset-size-geometry.mjs";
-import { openOegPackV6, MemoryRangeReadablePackV6 } from "../.test-dist/assets/OegPackV6.js";
+import { MemoryRangeReadablePackV6 } from "../.test-dist/assets/OegPackV6.js";
 import { imagePlaneConstant, readImageTextureDirectory } from "../.test-dist/assets/ImageTextureProduct.js";
 import { runGeometryWorkers } from "./offline-geometry-worker-pool.mjs";
 

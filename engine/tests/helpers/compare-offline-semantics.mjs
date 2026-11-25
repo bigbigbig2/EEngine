@@ -6,10 +6,10 @@ import { createHash } from "node:crypto";
 import { readBlob } from "../../tools/asset-release-accounting.mjs";
 import { verifyAssetRelease } from "../../tools/asset-package-planner.mjs";
 import {
-  openOegPackV6,
-  MemoryRangeReadablePackV6,
-  decodeOegPackPageV5
-} from "../../.test-dist/assets/OegPackV6.js";
+  openOegPackV7 as openOegPackV6,
+  decodeOegPackV7Page as decodeOegPackPageV5
+} from "../../.test-dist/assets/OegPackV7.js";
+import { MemoryRangeReadablePackV6 } from "../../.test-dist/assets/OegPackRange.js";
 import { descriptorFromOegPack } from "../../.test-dist/assets/geometry-product/OegPackProductProvider.js";
 import {
   geometryQueryIndex,
@@ -17,10 +17,13 @@ import {
   geometryQueryPrimitiveIdentity
 } from "../../.test-dist/assets/geometry-product/GeometryQueryProduct.js";
 import {
-  decodeGroupHeaderV4,
-  decodeMeshletHeaderV4,
-  OEGPACK_V4_MESHLET_HEADER_BYTES
+  decodeGroupHeaderV4
 } from "../../.test-dist/assets/GeometryAbiV4.js";
+import {
+  decodeMeshletHeaderV5 as decodeMeshletHeaderV4,
+  decodeMeshletPositionsV5,
+  GEOMETRY_V5_MESHLET_HEADER_BYTES as OEGPACK_V4_MESHLET_HEADER_BYTES
+} from "../../.test-dist/assets/GeometryAbiV5.js";
 import { readInstanceProduct } from "../../.test-dist/assets/InstanceProduct.js";
 import { decodeFloat16 } from "../../.test-dist/core/Float16.js";
 
@@ -106,12 +109,19 @@ async function inspect(directory) {
                 ),
                 base = entry.offsetInDecodedPage + meshlet.vertexByteOffset,
                 count = meshlet.vertexCount;
+              // V5: quantized positions; the semantic is the decoded f32 bit pattern.
+              const positions = decodeMeshletPositionsV5(
+                new DataView(decoded.bytes.buffer, decoded.bytes.byteOffset + entry.offsetInDecodedPage),
+                meshlet,
+                format
+              );
               for (let axis = 0; axis < 3; axis++) {
-                const at = base + axis * count * 4 + local * 4,
-                  value = view.getFloat32(at, true);
+                const value = positions[local * 3 + axis];
                 assert.ok(Number.isFinite(value));
-                positionBits.writeUInt32LE(view.getUint32(at, true), (corner * 3 + axis) * 4);
-                chunks.push(Buffer.from(decoded.bytes.subarray(at, at + 4)));
+                const word = Buffer.alloc(4);
+                word.writeFloatLE(value);
+                positionBits.writeUInt32LE(word.readUInt32LE(0), (corner * 3 + axis) * 4);
+                chunks.push(word);
               }
               for (const offset of [
                 format.normalOffset,

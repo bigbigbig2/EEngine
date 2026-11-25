@@ -28,7 +28,7 @@ verifies:
 ## 调研与设计（2026-11-23）
 
 - 读完 SmartImposter 源码（本地副本 `.local/ref/SmartImposter`，fe2ac7cc，MIT）、UE 5.8/5.9 Nanite Foliage 与 Assemblies 文档、《巫师 4》Unreal Fest 植被分享转录。
-- 写定[架构设计](../design/eengine-vegetation-architecture-2026-11.md)和[实现设计](../design/eengine-vegetation-implementation-2026-11.md)；用户确认 D1–D4，其余实现层决策 I1–I19 见工作线决策记录。
+- 写定[架构设计](../history/design/eengine-vegetation-architecture-2026-11.md)和[实现设计](../history/design/eengine-vegetation-implementation-2026-11.md)；用户确认 D1–D4，其余实现层决策 I1–I19 见工作线决策记录。
 - 下一步：M0-1、M0-2。
 
 ## M0-1：存 stash（2026-11-23）
@@ -119,3 +119,52 @@ verifies:
 - plantScale 隔离：物种包 +0.41%、首帧 +0.07%、cell 包不变（基线 2.15，8d638781）；test-node 多出的 1 条是已知 flaky offline-catalog（native-cooker-temp）。
 - D5：voxel-budget.mjs 在 Pine 18,459 个顶层单位、8 视角代理割：最差 6,395,886 砖（判据 ≤ 50 万），三角形/砖 0.15–0.74（判据 ≥ 4）→ 去掉体素层（决定 27），M3 删除。
 - M1 闭合核对表与遗留清单写进工作线；M2 暂停等待用户指示。
+
+## 2026-11-25 文档：合并为单一设计并重写工作线
+
+- 架构设计与实现设计合并为 docs/design/eengine-vegetation-2026-11.md，旧两份移入 docs/history/design/。
+- 工作线按模板重写：状态一屏、M0/M1 一行一步带哈希、新增 M2-0 评审修复（证据为本地评审报告，未入库）、M3 标删除。
+- 决策压缩为一行一条，(11)–(27) 链接 OEGPACK 7 规格；待验证问题重编号，去掉已关闭与体素项。
+- 检查：未跑（只改文档）。test:node 基线 pass 1113 / fail 119，新增 1 条 web-cook-wasm-artifact 收据过期。
+
+## 2026-11-25 M2-0-1 校验器双向补齐
+
+- F1：两侧读包查 PART_REF 序号 < 所在域 `partInstanceCount`，域资产无 AssemblyDomain 记录即拒。
+- F2：序列化后复查 PART_REF `maxParentError` 与本域 PART_PROXY 组的 query 图误差按位相等，且 ≥ PartProxy 表 E_proxy；ground handoff 跳过。
+- F3：TS 装配 / 域 / PartInstance / PartProxy / 替身表语义检查移植到 C++；C++ 逐页深度检查（组头、meshlet、三角索引、量化顶点在包围盒内、query 页、叶子双射、页 identity）移植到 TS。
+- 现行 cook 不写 PartProxy 表（计数 0），E_proxy 复查只在表存在时生效。
+- 证据：`vegetation-pack-v7.test.mjs` 新增 9 个反例，C++ 与 TS 错误文本完全一致。
+
+## 2026-11-25 M2-0-2 体素保留位拒绝非 0
+
+- 资产 bit3、组 bit6、装配 bit2 改名 reservedMustBeZero；掩码 0x1f→0x17、0xff→0xbf、装配 0x1f→0x1b（layout JSON 与生成文件同步）。
+- 写包前检查资产 / 组 / 装配记录；C++ 读包（OegPackWriterV7、DecodedGeometryProduct）与 TS 读包（OegPackV7、decodeAssemblyRecord）拒绝。
+- 证据：vegetation-pack-v7 反例 9→11，资产 / 组位双边报错一致；装配 bit2 只有 TS 手构记录反例，C++ 侧缺带 Assembly 的测试包。
+- 重建原生 cooker 与两份 Web cooker WASM，收据已刷新；check:quick 五项通过。
+
+## 2026-11-25 M2-0-3 V1 资产序号减导入偏移
+
+- 根因：AssemblyDomain.asset 是 §3.11 序号（导入资产在前），AssetToAssembly 按本包资产索引；TS 与 C++ 读包（OegPackWriterV7.cpp）直接用序号索引。DecodedGeometryProduct / AssemblyDag 无此索引。
+- 修复：两侧先减导入资产总数并做越界检查；cook（cli/main.cpp）新写 Assembly 与 AssetToAssembly 表。
+- 复现：回退 TS 修复后带导入的 cell 包正例失败（pass 1 / fail 1），恢复后 2/2。
+- 新增 cell 包装配 bit2 反例，C++ 与 TS 报错一致；F1 反例同步搬 AssetToAssembly 映射。
+- 写包侧 bit2 反例未补：cook 不会产出该位，测试无法从 CLI 构造非法写包输入。
+- WASM 不重建：改动的 C++ 文件不在两份收据 inputs 内，收据仍有效。
+
+## 2026-11-25 M2-0-4/5/7/8（调度员 + 后台接力）
+
+- M2-0-4 `8e14a6e3` `8b2cd5ee`：仅 PART_PROXY 组的包可空格式表；PART_PROXY 组 format id 须为 0；正例在 TS 产物上撤修复可复现失败，C++ 侧未撤修复复现。
+- M2-0-5 `9ae87c7e`：stage-a `c` 行写 f32 位模式，十进制仍可读，拒 NaN/Inf；golden 清单须在此后生成。
+- M2-0-7 `c3da908c`：实例化节点不并入部件（S1），实例访问器按类型解码（S2）。
+- M2-0-8 `dde1c229`：存储缓冲上限从布局推导，实际 `banks+10`。
+- 遗留：原生端到端 −0 读回测试；全量 test:node 未跑。
+
+- M2-0-6 `ee3dae25`：V4 golden 清单 4 场景 918 文件入 test:node 门禁；并行 cook 约 45 s；更新须 `node tools/v4-cook-golden.mjs --twice --update`。M2-0-5 端到端读回 `cecfdbbd`。
+
+- M2-0-9 `bfb1b7c0`：设计修正 + 派生溢出 GPU oracle 骨架（未注册，M2-5）。M2-0-10 `8cff6c98`：卡片门禁重标定，不达 cook 失败；画质 oracle 定义。遗留：只验 Pine；画质 oracle 未实现。
+
+## 2026-11-25 P1-2 domain list 迁 OEGPACK 7（决定 (29)）
+
+- 第一段 `--pack-format 7 --domain-output` 同次 cook 写 V4 精确叶子域（与 V6 逐字节一致）+ OELOD005 V5 域；步长 0.125 mm ÷ mesh 最大放置缩放，缩放进 LOD 动作描述符。第二段 8 列列表，V4 叶子出 SDF、V5 资产写 OEGPACK 7；去重规则同 V6。离线入口 `--pack-format 7`（`cook-range-gltf-scene.mjs`），默认仍 6。
+- oracle（`mesh-sdf-format.test.mjs` 新增 1 条）：单域 MASK + 缩放 2.5、同几何不同覆盖（冲突排除 MASK）、同几何同覆盖三例，V6/V7 SDF 段（去页偏移）与解码页 SHA 一致，C++ validate 与 TS openOegPackV7 通过；V5 截断域与五列旧列表被拒。
+- 遗留：未在真实场景（Bistro/Pine）跑离线两段 V7 cook；域缓存翻倍未实测。

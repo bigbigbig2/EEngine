@@ -1,9 +1,11 @@
 #pragma once
 
 #include "GeometryCooker.h"
+#include "MeshSdf.h"
 #include "OegPackFormat.h"
 #include "VegetationFormat.h"
 
+#include <climits>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -38,6 +40,25 @@ void ValidateOegPackV4File(const std::string& path, bool verifyPagePayloads);
 // OEGPACK 7 (vegetation M1-7 + M1-8, implementation design §3.9 / §5.11).
 // ---------------------------------------------------------------------------
 
+/**
+ * M2-1b: plain glTF cook written as OEGPACK 7 / ABI V5 (no vegetation section, no mesh SDF), one pack
+ * per unique asset. Direct glTF or canonical (OECAN003) input; `--pack-format 7` on the CLI. OEGPACK 6 stays the default
+ * until M2-1d removes it.
+ */
+inline constexpr std::int32_t kAutoPositionStepV7 = INT32_MIN;
+
+WriteSceneResultV4 CookAndWriteSceneV7(
+    const std::string& inputPath,
+    const std::string& outputDirectory,
+    const GeometryCookRecipeV4& recipe,
+    std::uint32_t workerCount,
+    GltfImportSelection selection = {},
+    // M2-1c-i: explicit position step exponent (step = 2^k m) for every asset; kAutoPositionStepV7 keeps
+    // the default rule 0.125 mm / largest placement scale.
+    std::int32_t positionStepLog2 = kAutoPositionStepV7,
+    // P1-2: threads for the mesh SDF of a domain list (0 = workerCount). Output never depends on it.
+    std::uint32_t sdfThreads = 0u);
+
 struct WrittenPackV7 {
     std::string path;
     Hash256 packId{};
@@ -71,7 +92,8 @@ struct VegetationPackInputV7 {
 WrittenPackV7 WritePackV7(const std::string& outputDirectory, std::vector<CookedAssetV5> assets,
                           const std::vector<std::uint32_t>& sourceIndices, const Hash256& productRecipeHash,
                           const VegetationPackInputV7& vegetation, std::uint32_t workerCount,
-                          const std::vector<std::string>& importPaths = {});
+                          const std::vector<std::string>& importPaths = {},
+                          const MeshSdfSectionV1* meshSdf = nullptr);
 
 struct OegPackV7Summary {
     std::uint64_t fileBytes = 0u;

@@ -1,6 +1,7 @@
 import { readFile, mkdir, copyFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { openOegPackV6, MemoryRangeReadablePackV6 } from "../../.test-dist/assets/OegPackV6.js";
+import { openOegPackV7 as openOegPackV6 } from "../../.test-dist/assets/OegPackV7.js";
+import { MemoryRangeReadablePackV6 } from "../../.test-dist/assets/OegPackRange.js";
 const source = resolve(".local/p2-research/venice-current");
 const output = resolve(".local/validation/geometry-transport");
 await mkdir(output, { recursive: true });

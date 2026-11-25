@@ -179,6 +179,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     else if (option === "--border-dilation") options.borderDilation = value;
     else if (option === "--cook-threads") options.cookThreads = Number(value);
     else if (option === "--import-concurrency") options.importConcurrency = Number(value);
+    else if (option === "--pack-format") {
+      if (value !== "6" && value !== "7") throw new Error("--pack-format must be 6 or 7");
+      options.packFormat = Number(value);
+    }
     else throw new Error(`Unknown option ${option}`);
   }
   const abort = new AbortController();

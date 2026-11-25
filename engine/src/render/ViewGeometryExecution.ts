@@ -67,23 +67,8 @@ const TRAVERSAL_PLAN_PAGE_INSTANCES = 1024;
 
 const provokingProfile = (device: GPUDevice) => !device.features.has("primitive-index" as GPUFeatureName);
 
-function pipelinePack(graphics: GraphicsContext): PipelinePack {
-  const device = graphics.device,
-    banks = bankProfile(device),
-    provoking = provokingProfile(device);
-  let profiles = packs.get(device);
-  if (!profiles) packs.set(device, (profiles = new Map()));
-  const key = `${banks}/${provoking}`;
-  const cached = profiles.get(key);
-  if (cached) return cached;
-  if (
-    device.limits.maxStorageBuffersPerShaderStage < banks + 9 ||
-    device.limits.maxBindGroups < 4 ||
-    device.limits.maxComputeInvocationsPerWorkgroup < 64 ||
-    device.limits.maxComputeWorkgroupStorageSize < 12288
-  ) {
-    throw new RangeError("View geometry execution exceeds the negotiated device capability profile");
-  }
+/** Bind group layout entries of every view geometry compute layout for a bank profile. */
+export function viewGeometryLayoutEntries(banks: number) {
   const read = (binding: number): GPUBindGroupLayoutEntry => ({
     binding,
     visibility: 4,
@@ -99,10 +84,8 @@ function pipelinePack(graphics: GraphicsContext): PipelinePack {
     visibility: 4,
     buffer: { type: "uniform", minBindingSize }
   });
-  const instanceLayout = device.createBindGroupLayout({
-    entries: [uniform(0, 624), uniform(1, 16), read(2), read(3), write(4)]
-  });
-  const selectionEntries = [
+  const instance = [uniform(0, 624), uniform(1, 16), read(2), read(3), write(4)];
+  const selection = [
     uniform(0, 256),
     uniform(1, 128),
     read(2),
@@ -112,20 +95,60 @@ function pipelinePack(graphics: GraphicsContext): PipelinePack {
     write(6),
     write(7)
   ];
-  for (let i = 0; i < banks; i++) selectionEntries.push(read(8 + i));
-  const selectionLayout = device.createBindGroupLayout({ entries: selectionEntries });
-  const hzbLayout = device.createBindGroupLayout({
-    entries: [
-      { binding: 0, visibility: 4, texture: { sampleType: "unfilterable-float" } },
-      write(1),
-      write(2),
-      read(3)
-    ]
-  });
-  const dispatchLayout = device.createBindGroupLayout({ entries: [write(0)] });
-  const packetEntries = [uniform(0, 32), write(1), read(2), read(3), read(4), write(5), write(6)];
-  for (let i = 0; i < banks; i++) packetEntries.push(read(7 + i));
-  const packetLayout = device.createBindGroupLayout({ entries: packetEntries });
+  for (let i = 0; i < banks; i++) selection.push(read(8 + i));
+  const hzb: GPUBindGroupLayoutEntry[] = [
+    { binding: 0, visibility: 4, texture: { sampleType: "unfilterable-float" } },
+    write(1),
+    write(2),
+    read(3)
+  ];
+  const dispatch = [write(0)];
+  const packet = [uniform(0, 32), write(1), read(2), read(3), read(4), write(5), write(6)];
+  for (let i = 0; i < banks; i++) packet.push(read(7 + i));
+  return { instance, selection, hzb, dispatch, packet };
+}
+
+/** Bind group layout sets used by the view geometry compute pipelines. */
+export function viewGeometryPipelineLayoutSets(banks: number) {
+  const e = viewGeometryLayoutEntries(banks);
+  return [[e.instance], [e.selection, e.hzb], [e.selection, e.hzb, e.dispatch], [e.packet, e.dispatch], [e.packet]];
+}
+
+const isStorage = (entry: GPUBindGroupLayoutEntry) =>
+  entry.buffer?.type === "storage" || entry.buffer?.type === "read-only-storage";
+
+/** Largest per-stage storage buffer count over all view geometry pipeline layouts. */
+export function viewGeometryStorageBuffersPerStage(banks: number) {
+  return Math.max(
+    ...viewGeometryPipelineLayoutSets(banks).map((set) =>
+      set.reduce((sum, entries) => sum + entries.filter(isStorage).length, 0)
+    )
+  );
+}
+
+function pipelinePack(graphics: GraphicsContext): PipelinePack {
+  const device = graphics.device,
+    banks = bankProfile(device),
+    provoking = provokingProfile(device);
+  let profiles = packs.get(device);
+  if (!profiles) packs.set(device, (profiles = new Map()));
+  const key = `${banks}/${provoking}`;
+  const cached = profiles.get(key);
+  if (cached) return cached;
+  if (
+    device.limits.maxStorageBuffersPerShaderStage < viewGeometryStorageBuffersPerStage(banks) ||
+    device.limits.maxBindGroups < 4 ||
+    device.limits.maxComputeInvocationsPerWorkgroup < 64 ||
+    device.limits.maxComputeWorkgroupStorageSize < 12288
+  ) {
+    throw new RangeError("View geometry execution exceeds the negotiated device capability profile");
+  }
+  const entries = viewGeometryLayoutEntries(banks);
+  const instanceLayout = device.createBindGroupLayout({ entries: entries.instance });
+  const selectionLayout = device.createBindGroupLayout({ entries: entries.selection });
+  const hzbLayout = device.createBindGroupLayout({ entries: entries.hzb });
+  const dispatchLayout = device.createBindGroupLayout({ entries: entries.dispatch });
+  const packetLayout = device.createBindGroupLayout({ entries: entries.packet });
   const instanceModule = device.createShaderModule({
     code: VIEW_GEOMETRY_INSTANCES_WGSL,
     label: "Geometry/frozen instance snapshot"

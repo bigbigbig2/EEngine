@@ -118,6 +118,34 @@ struct DecodedGeometryProductV5 {
 DecodedGeometryProductV5 PackDecodedGeometryProductV5(
     std::vector<CookedAssetV5> cooked, const Hash256& recipeHash);
 
+/** OEGPACK 7 descriptor stage: as the V1 plan, with V5 records; pages stay unallocated. */
+struct DecodedGeometryProductPlanV5 {
+    std::vector<std::uint8_t> controlIndex;
+    std::vector<std::uint8_t> queryIndex;
+    std::vector<std::vector<std::uint8_t>> queryPages;
+    std::vector<GeometryAssetRecordV5> assets;
+    std::vector<std::uint32_t> roots;
+    std::vector<GeometryHierarchyNodeV5> hierarchy;
+    std::vector<GeometryGroupDirectoryV5> groups;
+    std::vector<VertexFormatRecordV5> formats;
+    std::vector<std::uint32_t> bootstrapPages;
+    std::vector<DecodedGeometryPagePlanV1> pages;
+};
+
+/**
+ * V5 descriptor stage through the same packing core as PackDecodedGeometryProductV5 (one
+ * encoding, two drivers): page layout, identity and records are identical to the whole-pack path.
+ */
+DecodedGeometryProductPlanV5 PlanDecodedGeometryProductV5(
+    std::vector<CookedAssetV5> cooked, const Hash256& recipeHash,
+    std::vector<SerializedGroupV4>& retainedGroups);
+
+/** Payload stage for one planned V5 page; byte-identical to the page PackDecodedGeometryProductV5 emits. */
+DecodedGeometryPageV1 MaterializeDecodedGeometryPageV5(
+    const DecodedGeometryProductPlanV5& plan,
+    const std::vector<SerializedGroupV4>& retainedGroups,
+    std::uint32_t pageId);
+
 /**
  * Descriptor-stage assembly: identical page packing and identity rollup as
  * `AssembleDecodedGeometryProductV1`, but no page payload buffer is allocated.

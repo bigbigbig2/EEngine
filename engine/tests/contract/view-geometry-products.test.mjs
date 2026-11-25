@@ -1,3 +1,4 @@
+import { GEOMETRY_V5_MESHLET_HEADER_BYTES } from "../../.test-dist/assets/GeometryAbiV5.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { triangleProductFixture, streamingProductFixture } from "../helpers/geometry-product-fixture.mjs";
@@ -139,7 +140,7 @@ test("complementary cut bound dominates independent enumeration of a shared-desc
     children.forEach((child, local) => {
       const c = clusters + first++ * 16;
       control.setUint32(c, child >>> 0, true); control.setUint32(c + 4, 3 | (1 << 16), true);
-      control.setUint32(c + 12, 64 + local * 44, true);
+      control.setUint32(c + 12, 64 + local * GEOMETRY_V5_MESHLET_HEADER_BYTES, true);
     });
   });
   const descriptor = { ...base, assetRecords, hierarchyNodes, groupDirectory,

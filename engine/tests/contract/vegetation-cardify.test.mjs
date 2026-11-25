@@ -6,6 +6,10 @@ import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import { CLIPPER2_COMPAT_FLAGS, compilerProbe } from "../../tools/native-compiler.mjs";
 import { encodeEcov, evaluateCoverage } from "../../tools/vegetation/coverage-descriptor.mjs";
+import {
+  DEFAULT_IOU_TARGET, DEFAULT_MAX_SCENE_GROWTH, DEFAULT_PART_IOU_FLOOR,
+  cardifyTargetViolations, chooseLadderStep, selectMode
+} from "../../tools/vegetation/cardify-scene.mjs";
 import { AppearanceGraphBuilder, snapshotAppearanceTexture } from "../../.test-dist/material/AppearanceGraph.js";
 import { compileAppearanceGraph, selectAppearanceProductProgram } from "../../.test-dist/material/AppearanceGraphCompiler.js";
 import { Texture } from "../../.test-dist/texture/Texture.js";
@@ -156,4 +160,40 @@ test("coverage evaluation runs the material's own alpha program (texel table and
   const program3 = compileAppearanceGraph(k.build());
   const r3 = evaluateCoverage({ coverage: selectAppearanceProductProgram(program3, { alpha: program3.outputs.alpha }), textureIndexOf: () => 0, images: new Map(), cutoff: 0.5 });
   assert.equal(r3.reducible, false);
+});
+
+// Pine cardify-v2 measurements (docs/performance/vegetation.md §2.9): ladder rows as reported.
+const fernLadder = [[0.5, 0.9891], [0.75, 0.9891], [1, 0.98853], [1.25, 0.98614], [1.5, 0.98319], [2, 0.97773], [2.5, 0.97197]]
+  .map(([tolerance, iou]) => ({ tolerance, iou }));
+const pineMaterials = [
+  ["pine_twig", "part", 0.5, 0.95188, 3], ["fir_twig", "part", 0.5, 0.95271, 4.87], ["grass_medium_01", "part", 0.5, 0.96158, 2.72],
+  ["fern_02", "coarse-layer", 2, 0.97773, 2], ["pine_cover", "coarse-layer", 0.5, 0.96423, 3.85], ["moss_01", "coarse-layer", 0.5, 0.88978, 9.77]
+].map(([name, mode, tolerance, iou, effectiveToleranceTexels]) => ({ name, mode, tolerance, iou, effectiveToleranceTexels }));
+
+test("tolerance ladder: largest step at or above the IoU target, null when the finest misses", () => {
+  assert.equal(chooseLadderStep(fernLadder, DEFAULT_IOU_TARGET), 2);
+  assert.equal(chooseLadderStep(fernLadder, 0.99), null);
+  // Stops at the first miss even if a later step would pass again.
+  assert.equal(chooseLadderStep([{ tolerance: 0.5, iou: 0.98 }, { tolerance: 1, iou: 0.97 }, { tolerance: 2, iou: 0.98 }], 0.975), 0.5);
+  assert.equal(chooseLadderStep([{ tolerance: 0.5, iou: 0.95188 }], DEFAULT_IOU_TARGET), null);
+});
+
+test("mode selection: growth at the limit stays part, above it becomes coarse-layer", () => {
+  assert.equal(selectMode(8, 8), "part");
+  assert.equal(selectMode(8.0001, 8), "coarse-layer");
+  assert.equal(selectMode(4.38), "part");
+  assert.equal(selectMode(16.45), "coarse-layer");
+});
+
+test("cardify gates: Pine passes; a part material below the floor or excess growth fails with actual vs threshold", () => {
+  assert.equal(DEFAULT_PART_IOU_FLOOR, 0.95);
+  assert.equal(DEFAULT_MAX_SCENE_GROWTH, 4);
+  assert.deepEqual(cardifyTargetViolations({ materials: pineMaterials, growth: 3.4486 }), []);
+  // moss (IoU 0.890) as part: the old code accepted it silently at tolerance 0.5.
+  const moss = pineMaterials.map((m) => (m.name === "moss_01" ? { ...m, mode: "part" } : m));
+  const [failure, ...rest] = cardifyTargetViolations({ materials: moss, growth: 3.4486 });
+  assert.equal(rest.length, 0);
+  assert.match(failure, /moss_01: part-mode IoU 0\.8898 < floor 0\.95 \(tolerance 0\.5/);
+  assert.deepEqual(cardifyTargetViolations({ materials: pineMaterials, growth: 4.59 }), ["MASK-domain growth x4.590 > budget x4"]);
+  assert.equal(cardifyTargetViolations({ materials: [{ ...pineMaterials[0], iou: Number.NaN }], growth: 1 }).length, 1, "NaN IoU fails");
 });

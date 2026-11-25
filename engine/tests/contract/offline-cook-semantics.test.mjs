@@ -217,11 +217,18 @@ function native(args) {
   assert.equal(result.status, 0, result.stderr);
   return JSON.parse(result.stdout);
 }
+// Each cook gets a private compiler store next to its output. The default store
+// (.local/asset-compiler-segments-v2) is shared by every process, and its
+// exclusive producer-geometry lock made concurrent test files contend.
 function offline(input, output) {
   return spawnSync(
     process.execPath,
     [resolve("engine/tools/cook-offline-scene.mjs"), input, output, "1", "--fixed"],
-    { encoding: "utf8", windowsHide: true }
+    {
+      encoding: "utf8",
+      windowsHide: true,
+      env: { ...process.env, EENGINE_ASSET_COMPILER_STORE: `${output}-cas` }
+    }
   );
 }
 
@@ -257,7 +264,7 @@ test("Native, range and ordinary offline import select one scene and preserve th
   fixture.document.buffers = [{ uri: "data.bin", byteLength: fixture.bin.length }];
   await writeFile(join(root, "scene.gltf"), JSON.stringify(fixture.document));
   const rangeOut = join(root, "range");
-  const result = await cookRangeScene({ input: join(root, "scene.gltf"), output: rangeOut });
+  const result = await cookRangeScene({ input: join(root, "scene.gltf"), output: rangeOut, cas: join(root, "range-cas") });
   assert.equal(result.source.meshes, 1);
   assert.equal(result.source.triangles, 2);
   assert.equal(JSON.parse(await readFile(join(rangeOut, "cook-receipt.json"))).source.primitives, 1);

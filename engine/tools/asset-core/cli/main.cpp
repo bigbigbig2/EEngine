@@ -9,6 +9,7 @@
 #include "eengine_asset/VegetationFormat.h"
 #include "eengine_asset/Hash.h"
 #include <cstring>
+#include <cmath>
 #include <numeric>
 #include "../src/ParallelFor.h"
 #include <chrono>
@@ -261,7 +262,28 @@ int RunVegetationAssembly(const std::string& jobPath, const std::string& outDir,
             if (assemblies.empty()) throw std::runtime_error("Component outside an assembly");
             std::uint32_t part = 0u; std::array<float, 12> m{};
             in >> part;
-            for (auto& v : m) in >> v;
+            // M2-0-5: each value is either a u32 bit pattern `0x` + 8 hex digits (bit-exact, keeps −0 and
+            // subnormals; written by assembly-stage-a.mjs) or a decimal float (hand-written test jobs).
+            for (auto& v : m) {
+                std::string token;
+                if (!(in >> token)) break;
+                if (token.size() == 10u && token[0] == '0' && (token[1] == 'x' || token[1] == 'X')) {
+                    std::uint32_t bits = 0u;
+                    for (std::size_t k = 2u; k < 10u; ++k) {
+                        const char ch = token[k];
+                        std::uint32_t d;
+                        if (ch >= '0' && ch <= '9') d = std::uint32_t(ch - '0');
+                        else if (ch >= 'a' && ch <= 'f') d = std::uint32_t(ch - 'a' + 10);
+                        else if (ch >= 'A' && ch <= 'F') d = std::uint32_t(ch - 'A' + 10);
+                        else throw std::runtime_error("Invalid component bit pattern: " + line);
+                        bits = (bits << 4u) | d;
+                    }
+                    std::memcpy(&v, &bits, sizeof v);
+                } else {
+                    v = ParseFloat(token, "component value");
+                }
+                if (!std::isfinite(v)) throw std::runtime_error("Non-finite component value: " + line);
+            }
             if (!in || !specs.count(part)) throw std::runtime_error("Invalid component record: " + line);
             assemblies.back().components.push_back({part, m});
         } else if (kind != "end") {
@@ -325,6 +347,9 @@ int RunVegetationAssembly(const std::string& jobPath, const std::string& outDir,
         std::vector<CookedAssetV5> assets;  // parts first (slot order), then merged parts / domains
         std::vector<AssemblyDomainV5> domains;
         std::vector<PartInstanceV5> instances;
+        // M2-0-3: one Assembly record per job assembly / patch with domains in this pack (§3.7).
+        std::vector<AssemblyRecordV5> assemblies;
+        std::vector<std::size_t> assemblySource;
     };
     // §3.11 split (decision 21): `pack` is the species pack (parts, merged parts, tree domains and
     // patches without a cell); cellPacks[c] holds only cell c's patch domains. Cell-pack domain asset
@@ -406,6 +431,16 @@ int RunVegetationAssembly(const std::string& jobPath, const std::string& outDir,
                 // Parts (also merged ones) always live in the species pack; a cell patch domain goes to its cell pack.
                 PackState& target = assembly.cell >= 0 ? cellPacks[std::uint32_t(assembly.cell)] : *pack;
                 AssemblyDomainV5 record{std::uint32_t(target.assets.size()), std::uint32_t(target.instances.size()), std::uint32_t(parts2.instances.size()), material};
+                if (target.assemblySource.empty() || target.assemblySource.back() != a) {
+                    AssemblyRecordV5 assemblyRecord{};
+                    assemblyRecord.firstDomain = std::uint32_t(target.domains.size());
+                    assemblyRecord.flags = assembly.patch ? std::uint16_t(kAssemblyScatterPatch) : std::uint16_t(0u);
+                    assemblyRecord.impostor = kInvalidId;
+                    assemblyRecord.lodScale = 1.0f;
+                    target.assemblies.push_back(assemblyRecord);
+                    target.assemblySource.push_back(a);
+                }
+                ++target.assemblies.back().domainCount;
                 target.domains.push_back(record);
                 target.assets.push_back(std::move(domainAsset));
                 for (std::size_t i = 0u; i < parts2.instances.size(); ++i) {
@@ -447,15 +482,32 @@ int RunVegetationAssembly(const std::string& jobPath, const std::string& outDir,
         const auto writeOne = [&](const std::string& dir, PackState& state, const std::vector<PackImportV5>& imports,
                                   const std::vector<std::string>& importPaths) {
             // Vegetation section (§3.7): directory + AssemblyDomain table; the writer owns tables 3 / 11 / 12.
-            const std::uint64_t domainOffset = kVegetationDirectoryBytesV5;
+            // M2-0-3: + AssetToAssembly (local asset -> Assembly) and Assembly tables. Domain assets are
+            // ordinals (imported assets first, §3.11), AssetToAssembly is indexed by local asset.
+            std::uint64_t importedAssets = 0u;
+            for (const auto& imp : imports) importedAssets += imp.assetCount;
+            std::vector<std::uint32_t> assetToAssembly;
+            if (!state.assemblies.empty()) {
+                assetToAssembly.assign(state.assets.size(), kInvalidId);
+                for (std::uint32_t a = 0u; a < state.assemblies.size(); ++a)
+                    for (std::uint32_t d = state.assemblies[a].firstDomain; d < state.assemblies[a].firstDomain + state.assemblies[a].domainCount; ++d)
+                        assetToAssembly.at(std::size_t(state.domains[d].asset - importedAssets)) = a;
+            }
+            const std::uint64_t a2aOffset = kVegetationDirectoryBytesV5;
+            const std::uint64_t assemblyOffset = align16(a2aOffset + assetToAssembly.size() * sizeof(std::uint32_t));
+            const std::uint64_t domainOffset = align16(assemblyOffset + state.assemblies.size() * sizeof(AssemblyRecordV5));
             VegetationPackInputV7 vegetation;
             auto& section = vegetation.section;
             section.assign(std::size_t(align16(domainOffset + state.domains.size() * sizeof(AssemblyDomainV5))), 0u);
             for (std::uint32_t t = 0u; t < kVegetationTableCountV5; ++t) {
                 VegetationTableEntryV5 entry{0u, 0u, kVegetationTableStrideV5[t]};
                 if (t == kVegetationAssemblyDomain && !state.domains.empty()) { entry.offset = domainOffset; entry.count = std::uint32_t(state.domains.size()); }
+                if (t == kVegetationAssetToAssembly && !assetToAssembly.empty()) { entry.offset = a2aOffset; entry.count = std::uint32_t(assetToAssembly.size()); }
+                if (t == kVegetationAssembly && !state.assemblies.empty()) { entry.offset = assemblyOffset; entry.count = std::uint32_t(state.assemblies.size()); }
                 std::memcpy(section.data() + t * sizeof(entry), &entry, sizeof(entry));
             }
+            if (!assetToAssembly.empty()) std::memcpy(section.data() + a2aOffset, assetToAssembly.data(), assetToAssembly.size() * sizeof(std::uint32_t));
+            if (!state.assemblies.empty()) std::memcpy(section.data() + assemblyOffset, state.assemblies.data(), state.assemblies.size() * sizeof(AssemblyRecordV5));
             if (!state.domains.empty()) std::memcpy(section.data() + domainOffset, state.domains.data(), state.domains.size() * sizeof(AssemblyDomainV5));
             vegetation.partInstances = state.instances;
             vegetation.imports = imports;
@@ -614,8 +666,13 @@ int RunCommand(int argc, char** argv) {
         std::string canonicalOutput;
         bool prepareOnly = false, consumePrepared = false;
         std::string domainOutput;
+        std::string domainOutputV5;          // P1-2, --pack-format 7 --domain-output only
+        double maxInstanceScale = 0.0;       // P1-2, selects the V5 domain step (§3.5)
+        std::int32_t domainPositionStepLog2 = 0;
         std::uint32_t threads = std::max(1u, std::thread::hardware_concurrency());
         std::uint32_t sdfThreads = 0u;
+        std::int32_t positionStepLog2 = eengine::asset::kAutoPositionStepV7;  // M2-1c-i, --pack-format 7 only
+        std::uint32_t packFormat = 7u;  // P1-3: default OEGPACK 7 / ABI V5; 6 kept until P1-5 removal
         std::uint64_t shardBytes = 256ull * 1024ull * 1024ull;
         std::uint64_t memoryLimit = 2ull * 1024ull * 1024ull * 1024ull;
         eengine::asset::GeometryCookRecipeV4 recipe;
@@ -631,6 +688,13 @@ int RunCommand(int argc, char** argv) {
             else if (option == "--canonical-input") selection.canonicalInput = ParseU64(value, "canonical-input") == 1u;
             else if (option == "--domain-list") selection.domainList = ParseU64(value, "domain-list") == 1u;
             else if (option == "--domain-output") domainOutput = value;
+            else if (option == "--domain-output-v5") domainOutputV5 = value;
+            else if (option == "--max-instance-scale") {
+                if (value.empty() || value.find_first_not_of("0123456789.eE+-") != std::string::npos)
+                    throw std::runtime_error("Invalid --max-instance-scale");
+                maxInstanceScale = std::stod(value);
+                if (!(maxInstanceScale > 0.0) || !std::isfinite(maxInstanceScale)) throw std::runtime_error("Invalid --max-instance-scale");
+            }
             else if (option == "--threads") threads = ParseU32(value, "threads");
             else if (option == "--sdf-threads") sdfThreads = ParseU32(value, "sdf-threads");
             else if (option == "--memory-limit") memoryLimit = ParseU64(value, "memory-limit");
@@ -646,6 +710,15 @@ int RunCommand(int argc, char** argv) {
             }
             else if (option.starts_with("--uv-weight-") && option.size() == 13u && option.back() >= '0' && option.back() <= '3')
                 selection.uvWeights[option.back() - '0'] = ParseFloat(value, "UV weight");
+            else if (option == "--pack-format") {
+                if (value != "6" && value != "7") throw std::runtime_error("--pack-format must be 6 or 7");
+                packFormat = std::uint32_t(value[0] - '0');
+            }
+            else if (option == "--position-step-log2") {
+                std::size_t used = 0u; const int k = std::stoi(value, &used);
+                if (used != value.size()) throw std::runtime_error("Invalid --position-step-log2");
+                positionStepLog2 = k;
+            }
             else if (option == "--shard-bytes") shardBytes = ParseU64(value, "shard-bytes");
             else if (option == "--meshlet-vertices") recipe.meshletMaxVertices = ParseU32(value, "meshlet-vertices");
             else if (option == "--meshlet-triangles") recipe.meshletMaxTriangles = ParseU32(value, "meshlet-triangles");
@@ -702,6 +775,25 @@ int RunCommand(int argc, char** argv) {
             if (consumePrepared && (!prepared || preparedPath != input)) throw std::runtime_error("Prepared geometry session mismatch");
             auto canonical = consumePrepared ? std::move(*prepared) : eengine::asset::ReadCanonicalPrototype(input);
             if (consumePrepared) prepared.reset();
+            if (packFormat == 7u) {
+                // P1-2: one cook writes the exact V4 leaf domain (mesh SDF source, byte-identical to the
+                // OEGPACK 6 path) and the ABI V5 domain that the OEGPACK 7 pack carries.
+                if (domainOutputV5.empty() || !(maxInstanceScale > 0.0) || !std::isfinite(maxInstanceScale))
+                    throw std::runtime_error("--pack-format 7 --domain-output requires --domain-output-v5 and --max-instance-scale");
+                eengine::asset::GeometryCookRecipeV4 v5 = recipe;
+                v5.positionQuantization = eengine::asset::kPositionQuantizedV5;
+                double extent = 0.0;
+                for (int k = 0; k < 3; ++k) extent = std::max({extent, std::abs(double(canonical.boundsMin[k])), std::abs(double(canonical.boundsMax[k]))});
+                v5.positionStepLog2 = positionStepLog2 != eengine::asset::kAutoPositionStepV7 ? positionStepLog2
+                    : eengine::asset::ChoosePositionStepLog2V5(1.25e-4 / std::max(maxInstanceScale, 1e-6), extent * 1.01 + 1e-3);
+                eengine::asset::CookEvidenceV4 v5Evidence;
+                const auto domainV5 = eengine::asset::CookGeometryAssetV5(canonical, v5, v5Evidence, {threads});
+                eengine::asset::WriteCookedGeometryDomainV5(domainOutputV5, domainV5, selection.cookedDomainCapacityBytes);
+                (void)eengine::asset::ReadCookedGeometryDomainV5(domainOutputV5, selection.cookedDomainCapacityBytes);
+                domainPositionStepLog2 = v5.positionStepLog2;
+            } else if (!domainOutputV5.empty() || maxInstanceScale != 0.0) {
+                throw std::runtime_error("--domain-output-v5 and --max-instance-scale require --pack-format 7");
+            }
             const auto domain = eengine::asset::CookGeometryAssetV4(canonical, recipe, domainEvidence, {threads});
             eengine::asset::WriteCookedGeometryDomain(domainOutput, domain, selection.cookedDomainCapacityBytes);
             PROCESS_MEMORY_COUNTERS_EX counters{}; counters.cb = sizeof(counters);
@@ -725,8 +817,10 @@ int RunCommand(int argc, char** argv) {
                       << ",\"peakWorkingBytes\":" << counters.PeakWorkingSetSize << "}\n";
             return 0;
         }
-        const auto result = domainOutput.empty() ? eengine::asset::CookAndWriteSceneV4(input, output, recipe, shardBytes, threads, selection, sdfThreads)
-            : eengine::asset::WriteSceneResultV4{};
+        if (packFormat != 7u && positionStepLog2 != eengine::asset::kAutoPositionStepV7) throw std::runtime_error("--position-step-log2 requires --pack-format 7");
+        const auto result = !domainOutput.empty() ? eengine::asset::WriteSceneResultV4{}
+            : packFormat == 7u ? eengine::asset::CookAndWriteSceneV7(input, output, recipe, threads, selection, positionStepLog2, sdfThreads)
+            : eengine::asset::CookAndWriteSceneV4(input, output, recipe, shardBytes, threads, selection, sdfThreads);
         const auto& e = domainOutput.empty() ? result.evidence : domainEvidence;
         std::string scenePath = result.scenePath;
         std::replace(scenePath.begin(), scenePath.end(), '\\', '/');
@@ -768,6 +862,7 @@ int RunCommand(int argc, char** argv) {
                   << ",\"sdfMaskCoverageConflicts\":" << e.sdfMaskCoverageConflicts
                   << ",\"sdfBlendTrianglesExcluded\":" << e.sdfBlendTrianglesExcluded
                   << ",\"sdfWallMilliseconds\":" << e.sdfWallMilliseconds
+                  << ",\"positionStepLog2\":" << domainPositionStepLog2
                   << ",\"peakWorkingBytes\":" << e.peakWorkingBytes << "}\n";
         return 0;
     } catch (const std::exception& error) {

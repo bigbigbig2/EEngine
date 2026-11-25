@@ -1,4 +1,4 @@
-// Vegetation assembly manifest (docs/design/eengine-vegetation-implementation-2026-11.md §5.2).
+// Vegetation assembly manifest (docs/design/eengine-vegetation-2026-11.md).
 //
 // One manifest describes, for one glTF scene, which placements become plants of an
 // assembly, which become scatter placements (cut into patches by cook stage A), and

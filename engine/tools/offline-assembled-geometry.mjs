@@ -8,7 +8,8 @@ import {
   offlineGeometryRecipe,
   geometryAssemblyDescriptor,
   meshInstanceScales,
-  domainInstanceScale
+  domainInstanceScale,
+  lodOutputsByName
 } from "./offline-geometry-checkpoint.mjs";
 import { offlineMaskCoverages, domainMaskCoverage } from "./offline-mask-coverage.mjs";
 import { offlineMaterialInputs } from "./offline-material-usage.mjs";
@@ -57,6 +58,13 @@ export async function readAssembledOfflineGeometry({
     report.limits.prototypeTargetBytes !== prototypeTargetBytes
   )
     throw new Error("Assembled geometry capacity/grouping changed");
+  // P1-3: reports without packFormat predate OEGPACK 7 and were assembled as V6; resume keeps their identity.
+  const packFormat = report.packFormat ?? 6;
+  if (packFormat !== 6 && packFormat !== 7) throw new Error("Assembled geometry pack format must be 6 or 7");
+  const sdfScales = await meshInstanceScales(catalog.placements);
+  const lodFormat = (task) =>
+    packFormat === 7 ? { maxInstanceScale: domainInstanceScale(sdfScales, { task }) } : undefined;
+  const lodFiles = packFormat === 7 ? ["domain.oelod", "domain-v5.oelod"] : ["domain.oelod"];
   // Same split as compileOfflineGeometry: indexes/LOD domains in lodCas, assembly in cas.
   const store = new AssetCompilerStore(lodCas ?? cas, signal),
     assemblyStore = new AssetCompilerStore(cas, signal),
@@ -78,7 +86,7 @@ export async function readAssembledOfflineGeometry({
       const lod = await store.actionMetadata(index.value.lodKey);
       if (canonicalJson(index.value.imported) !== canonicalJson(lod.value?.imported))
         throw new Error("Assembled source index imported identity mismatch");
-      tasks.push({ task, lodKey: lod.key, lodBlob: lod.outputs[0] });
+      tasks.push({ task, lodKey: lod.key, lodBlob: lod.outputs.find((item) => item.name === "domain.oelod") });
       onProgress?.({ phase: "restore-source-index", completed: tasks.length, total: catalog.tasks.length });
     }
     checkpoint = createOfflineGeometryCheckpoint({ sourceSnapshot: catalog.sourceSnapshot, cookerHash, geometryRecipe, tasks });
@@ -89,6 +97,8 @@ export async function readAssembledOfflineGeometry({
     geometryRecipe,
     materialInputs,
     store,
+    lodFormat,
+    lodFiles,
     domainCapacityBytes,
     signal,
     onProgress
@@ -104,17 +114,17 @@ export async function readAssembledOfflineGeometry({
   )
     throw new Error("Assembled geometry coverage mismatch");
   const state = { packs: [], assets: [], prototypes: [], packIds: new Map(), assetIds: new Map() };
-  const sdfScales = await meshInstanceScales(catalog.placements);
   const maskCoverages = await offlineMaskCoverages({ catalog, materialInputs, store, signal });
   let ordinal = 0;
   for (const [index, group] of groups.entries()) {
     signal?.throwIfAborted();
     const descriptor = geometryAssemblyDescriptor(
       cookerHash,
-      group.map((d) => d.lodBlob.id),
+      group.flatMap((d) => (packFormat === 7 ? lodOutputsByName(d.lod.outputs, lodFiles).map((item) => item.id) : [d.lodBlob.id])),
       geometryRecipe,
       group.map((d) => domainInstanceScale(sdfScales, d)),
-      group.map((d) => domainMaskCoverage(maskCoverages, d))
+      group.map((d) => domainMaskCoverage(maskCoverages, d)),
+      packFormat
     );
     const key = actionKey({ schema: "eengine-action-v1", ...descriptor });
     const action = await assemblyStore.actionMetadata(key);

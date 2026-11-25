@@ -1,3 +1,4 @@
+import { openOegPackV7 } from "../.test-dist/assets/OegPackV7.js";
 import { mkdir, readFile, writeFile, open } from "node:fs/promises";
 import { resolve, join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -17,7 +18,7 @@ import { assignReleaseLocality } from "./repack-asset-release.mjs";
 import { compileMaterialProduct, productBytes } from "../.test-dist/assets/MaterialProduct.js";
 import { writeInstanceProduct } from "../.test-dist/assets/InstanceProduct.js";
 import { readImageTextureDirectory } from "../.test-dist/assets/ImageTextureProduct.js";
-import { MemoryRangeReadablePackV6, openOegPackV6 } from "../.test-dist/assets/OegPackV6.js";
+import { MemoryRangeReadablePackV6 } from "../.test-dist/assets/OegPackV6.js";
 import { offlineMaterialInputs } from "./offline-material-usage.mjs";
 import { mapOfflineWork } from "./offline-work.mjs";
 import { readImagePayloadIndex } from "./image-payloads.mjs";
@@ -153,7 +154,7 @@ export async function compileAssetRelease({
         const header = await read(0n, 256),
           prefixBytes = Number(header.readBigUInt64LE(128));
         const prefix = await read(0n, prefixBytes);
-        const pack = await openOegPackV6(new MemoryRangeReadablePackV6(prefix));
+        const pack = await openOegPackV7(new MemoryRangeReadablePackV6(prefix));
         geometryBounds.push(pack.assets.map((asset) => ({ min: asset.boundsMin, max: asset.boundsMax })));
         const metadata = await put(prefix, "geometry-metadata", 0);
         const dependencyGroup = `geometry/${pack.header.productId}`;

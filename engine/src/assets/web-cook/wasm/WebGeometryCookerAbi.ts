@@ -2,7 +2,7 @@ import { createGeometryCookRecipeV4, type GeometryCookRecipeV4 } from "../../Geo
 
 import type { GeometryAppearanceProfile } from "../../GeometryAppearanceProfile.js";
 
-export const WEB_GEOMETRY_COOKER_ABI_VERSION = 12;
+export const WEB_GEOMETRY_COOKER_ABI_VERSION = 14;
 export const WEB_GEOMETRY_CANONICAL_HEADER_BYTES = 128;
 export const WEB_GEOMETRY_CANONICAL_DOMAIN_BYTES = 48;
 export const WEB_GEOMETRY_CANONICAL_VERTEX_FLOATS = 18;
@@ -154,6 +154,18 @@ export interface EmscriptenWebGeometryCookerModuleV1 {
   ): number;
   /** Returns the assets still to build (0: section ready), or 0xffffffff on failure. */
   _eengine_web_geometry_cook_sdf_step(handle: number, maxAssets: number): number;
+  /** ABI 13 (M2-1c-ii): complete OEGPACK 7 / ABI V5 pack of one canonical input. */
+  _eengine_web_geometry_cook_v5_pack(
+    canonicalInput: number,
+    canonicalInputBytes: number,
+    recipeInput: number,
+    recipeInputBytes: number,
+    positionStepLog2: number,
+    maxPackBytes: bigint
+  ): number;
+  _eengine_web_geometry_cook_v5_pack_size(pack: number): number;
+  _eengine_web_geometry_cook_v5_pack_copy(pack: number, output: number, outputBytes: number): number;
+  _eengine_web_geometry_cook_v5_pack_destroy(pack: number): void;
 }
 
 /** Inputs of the mesh SDF stage, one entry per Product asset in asset order. */
@@ -329,10 +341,15 @@ export function encodeWebCanonicalGeometryV1(domains: readonly WebCanonicalGeome
   return bytes.buffer;
 }
 
-export function encodeWebGeometryCookRecipeV1(input: Partial<GeometryCookRecipeV4> = {}): ArrayBuffer {
+export function encodeWebGeometryCookRecipeV1(
+  input: Partial<GeometryCookRecipeV4> = {},
+  positionStepLog2: number | "auto" = "auto",
+): ArrayBuffer {
   const recipe = createGeometryCookRecipeV4(input);
   if (!Number.isSafeInteger(recipe.bootstrapGeometryBudgetBytes) || recipe.bootstrapGeometryBudgetBytes < 0)
     throw new RangeError("bootstrapGeometryBudgetBytes must be a non-negative safe integer");
+  if (positionStepLog2 !== "auto" && (!Number.isInteger(positionStepLog2) || positionStepLog2 < -40 || positionStepLog2 > -1))
+    throw new RangeError("positionStepLog2 must be \"auto\" or an integer in [-40, -1]");
   const bytes = new Uint8Array(WEB_GEOMETRY_RECIPE_BYTES),
     view = new DataView(bytes.buffer);
   bytes.set(RECIPE_MAGIC);
@@ -348,7 +365,9 @@ export function encodeWebGeometryCookRecipeV1(input: Partial<GeometryCookRecipeV
   view.setUint32(52, recipe.simplifyPermissive ? 1 : 0, true);
   view.setUint32(68, recipe.hierarchyFanout, true);
   view.setUint32(72, recipe.pageShift, true);
-  // Words 32/48/56/60/64/76 are reserved in ABI 9; zero-filled buffer is canonical.
+  // Words 32/48/56/60/64 are reserved; zero-filled buffer is canonical. ABI 14: word 76 is the V5
+  // position step of the paged cook (i32; 0 = automatic, the native canonical rule per domain).
+  view.setInt32(76, positionStepLog2 === "auto" ? 0 : positionStepLog2, true);
   const bootstrap = BigInt(recipe.bootstrapGeometryBudgetBytes);
   view.setUint32(80, Number(bootstrap & 0xffffffffn), true);
   view.setUint32(84, Number(bootstrap >> 32n), true);
@@ -816,6 +835,53 @@ function withStagedInputs<T>(
 function requireHandle(handle: number, module: EmscriptenWebGeometryCookerModuleV1): number {
   if (!handle) throw new Error(readLastError(module) || "Web geometry cook failed");
   return handle;
+}
+
+/**
+ * ABI 13 (M2-1c-ii): cooks one canonical input as ABI V5 and returns the complete OEGPACK 7 file
+ * (no vegetation section, no mesh SDF), byte-identical to the native
+ * `--pack-format 7 --canonical-input 1 --position-step-log2 <positionStepLog2>` pack.
+ * Additive: the ABI V4 section entry points are unchanged.
+ */
+export function cookWebGeometryV5PackV1(
+  module: EmscriptenWebGeometryCookerModuleV1,
+  canonicalInput: ArrayBuffer,
+  recipeInput: ArrayBuffer,
+  positionStepLog2: number,
+  maxPackBytes: number
+): Uint8Array<ArrayBuffer> {
+  if (!Number.isInteger(positionStepLog2) || positionStepLog2 < -40 || positionStepLog2 > 0)
+    throw new RangeError("positionStepLog2 must be an integer in [-40, 0]");
+  if (!Number.isSafeInteger(maxPackBytes) || maxPackBytes <= 0)
+    throw new RangeError("maxPackBytes must be a positive safe integer");
+  const pack = withStagedInputs(module, canonicalInput, recipeInput, WEB_GEOMETRY_PAGE_BYTES, (canonicalAddress, recipeAddress) =>
+    requireHandle(
+      module._eengine_web_geometry_cook_v5_pack(
+        canonicalAddress,
+        canonicalInput.byteLength,
+        recipeAddress,
+        recipeInput.byteLength,
+        positionStepLog2,
+        BigInt(maxPackBytes)
+      ),
+      module
+    )
+  );
+  try {
+    const size = module._eengine_web_geometry_cook_v5_pack_size(pack);
+    if (!Number.isSafeInteger(size) || size <= 0) throw new Error("Web OEGPACK 7 pack is empty");
+    const address = module._malloc(size);
+    if (!address) throw new Error("Web OEGPACK 7 pack allocation failed");
+    try {
+      if (module._eengine_web_geometry_cook_v5_pack_copy(pack, address, size) !== 1)
+        throw new Error("Web OEGPACK 7 pack copy failed");
+      return module.HEAPU8.slice(address, address + size);
+    } finally {
+      module._free(address);
+    }
+  } finally {
+    module._eengine_web_geometry_cook_v5_pack_destroy(pack);
+  }
 }
 
 function readLastError(module: EmscriptenWebGeometryCookerModuleV1): string {

@@ -1,5 +1,5 @@
 // Geometry ABI V5 / OEGPACK 7 records whose layout differs from V4.
-// Contract: docs/design/eengine-vegetation-implementation-2026-11.md §3.1–§3.6.
+// Contract: docs/design/eengine-vegetation-2026-11.md§3.6.
 // C++ mirror: engine/tools/asset-core/include/eengine_asset/{GeometryAbi,OegPackFormat}.h.
 // Records with unchanged layout (asset record, hierarchy node, group directory, group
 // header, page directory) keep their V4 decoders until M2-1 renames them.
@@ -23,10 +23,10 @@ export const GEOMETRY_V5_MESHLET_HEADER_BYTES = L.meshletHeaderBytes;
 export const GEOMETRY_V5_MESHLET_LAYOUT = L.meshlet;
 export const GEOMETRY_V5_VERTEX_FORMAT_STRIDE = 16;
 export const GEOMETRY_V5_ASSET_FLAGS = L.assetFlags;
-export const GEOMETRY_V5_ASSET_KNOWN_MASK = 0x1f;
+export const GEOMETRY_V5_ASSET_KNOWN_MASK = 0x17;
 export const GEOMETRY_V5_GROUP_FLAGS = L.groupFlags;
 /** Bits cook may write in a group directory entry; bit 8 is the runtime EFFECTIVE bit. */
-export const GEOMETRY_V5_GROUP_COOK_MASK = 0xff;
+export const GEOMETRY_V5_GROUP_COOK_MASK = 0xbf;
 export const GEOMETRY_V5_VOXEL_VERTEX_FORMAT_ID = 0xff;
 export const GEOMETRY_V5_MAX_PART_INSTANCES_PER_DOMAIN = 65536;
 export const GEOMETRY_V5_MIN_POSITION_STEP_LOG2 = -24;

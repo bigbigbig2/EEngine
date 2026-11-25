@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { RESIDENT_CLUSTER_WORDS } from "../../.test-dist/gpu/ResidentClusterAbi.js";
+import { GEOMETRY_V5_MESHLET_HEADER_BYTES } from "../../.test-dist/assets/GeometryAbiV5.js";
 import { baseline } from "./reference/view-geometry-c/baseline.mjs";
 import { masks } from "./reference/view-geometry-c/masks.mjs";
 import { viewGeometrySelectionWgsl } from "../../.test-dist/shaders/view_geometry_selection.js";
@@ -19,9 +21,10 @@ function groupWidth(code, width) {
 }
 
 function adaptFrameInstanceAbi(code) {
-  // Frozen references predate later ABI growth: frame-instance motion normals
-  // and the packet overflow words of the View control header (review 10.19).
-  return code.replace(
+  // Frozen references predate later ABI growth: frame-instance motion normals,
+  // the packet overflow words of the View control header (review 10.19), and the
+  // P1-3 V5 cut (ResidentCluster 20->24 words, meshlet header 44->56 B).
+  return code.replaceAll("RESIDENT_CLUSTER_WORDS: u32 = 20u", `RESIDENT_CLUSTER_WORDS: u32 = ${RESIDENT_CLUSTER_WORDS}u`).replaceAll("64u + local * 44u;", `64u + local * ${GEOMETRY_V5_MESHLET_HEADER_BYTES}u;`).replace(
     "  normal_z: vec4f,\n}",
     "  normal_z: vec4f,\n  motion_normal_x: vec4f,\n  motion_normal_y: vec4f,\n  motion_normal_z: vec4f,\n}"
   ).replace(
@@ -162,15 +165,15 @@ export async function runViewGeometryCGpu(device) {
     metadata.set([0, 0, 8192, 0x100], 84);
     metadata[84 + 4 + 3] = maxClusters;
     metadata.set([4, 0, 7, 8192, 1, maxClusters, 9, 0], 108);
-    const heap = new Uint32Array((maxClusters + 1) * 20);
+    const heap = new Uint32Array((maxClusters + 1) * RESIDENT_CLUSTER_WORDS);
     heap[0] = maxClusters + 1;
     for (let cluster = 0; cluster < maxClusters; cluster++) {
-      const at = (cluster + 1) * 20;
+      const at = (cluster + 1) * RESIDENT_CLUSTER_WORDS;
       heap.set([0, 0, 0, 3 | (1 << 8), 3, 0, 0, 0, cluster, 0, 9], at);
       new Float32Array(heap.buffer).set([-0.5, -0.5, 0, 0.5, 0.5, 0], at + 12);
     }
     const bankWords = new Uint32Array(2048);
-    for (let cluster = 0; cluster < maxClusters; cluster++) bankWords[(64 + cluster * 44 + 12) / 4] = 0xffffffff;
+    for (let cluster = 0; cluster < maxClusters; cluster++) bankWords[(64 + cluster * GEOMETRY_V5_MESHLET_HEADER_BYTES + 12) / 4] = 0xffffffff;
     const frameBytes = new Uint8Array(taskCount * GPU_FRAME_INSTANCE_STRIDE);
     for (let instance = 0; instance < taskCount; instance++) {
       const at = instance * GPU_FRAME_INSTANCE_STRIDE;
@@ -378,7 +381,7 @@ export async function runViewGeometryCGpu(device) {
       frameView.setFloat32(instance * GPU_FRAME_INSTANCE_STRIDE + FRAME.normalX + 12, 1, true);
     }
     const packetHeap = heap.slice();
-    for (let cluster = 1; cluster <= 128; cluster++) packetHeap[cluster * 20 + 3] = 3 | (128 << 8);
+    for (let cluster = 1; cluster <= 128; cluster++) packetHeap[cluster * RESIDENT_CLUSTER_WORDS + 3] = 3 | (128 << 8);
     const triangleBytes = new Uint8Array(388);
     for (let corner = 0; corner < 384; corner++) triangleBytes[corner] = corner % 3;
     const materials = new Uint32Array(256 * 4);

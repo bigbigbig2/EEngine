@@ -27,6 +27,37 @@ export const DEFAULT_IOU_TARGET = 0.975;
 /** 0.25 mm: a quarter pixel at 1 m (1080p, 60° vertical FOV), the nearest expected view. */
 export const DEFAULT_WORLD_TOLERANCE_METRES = 0.00025;
 export const DEFAULT_MAX_PART_GROWTH = 8;
+/**
+ * M2-0-10 gates (calibrated on Pine, docs/performance/vegetation.md §2.11). A part-mode material
+ * replaces MASK in every DAG level, so its area-weighted IoU at the chosen tolerance must reach
+ * the floor; coarse-layer materials keep MASK in the part and are gated by the proxy error (M1-4).
+ * The unique MASK-domain growth after mode selection must stay within the scene budget.
+ */
+export const DEFAULT_PART_IOU_FLOOR = 0.95;
+export const DEFAULT_MAX_SCENE_GROWTH = 4;
+
+/** Largest ladder step whose IoU reaches the target, or null (rows must follow ladder order). */
+export function chooseLadderStep(ladder, iouTarget) {
+  let chosen = null;
+  for (const row of ladder) {
+    if (row.iou < iouTarget) break;
+    chosen = row.tolerance;
+  }
+  return chosen;
+}
+
+export const selectMode = (growth, maxGrowth = DEFAULT_MAX_PART_GROWTH) => (growth <= maxGrowth ? "part" : "coarse-layer");
+
+/** Every violated gate as "what: actual vs threshold"; empty when the cook may proceed. */
+export function cardifyTargetViolations(report, { partIouFloor = DEFAULT_PART_IOU_FLOOR, maxSceneGrowth = DEFAULT_MAX_SCENE_GROWTH } = {}) {
+  const failures = [];
+  for (const m of report.materials)
+    if (m.mode === "part" && !(m.iou >= partIouFloor))
+      failures.push(`${m.name}: part-mode IoU ${m.iou.toFixed(4)} < floor ${partIouFloor} (tolerance ${m.tolerance}, effective ${m.effectiveToleranceTexels.toFixed(2)} texel)`);
+  if (!(report.growth <= maxSceneGrowth))
+    failures.push(`MASK-domain growth x${report.growth.toFixed(3)} > budget x${maxSceneGrowth}`);
+  return failures;
+}
 
 function run(args) {
   return new Promise((accept, reject) => {
@@ -90,7 +121,8 @@ export async function placementScales(gltf, gltfPath, quantile = 0.95) {
 
 export async function cardifyScene(gltfPath, coverageDir, outDir, {
   threads = 8, meshes = null, iouTarget = DEFAULT_IOU_TARGET,
-  worldTolerance = DEFAULT_WORLD_TOLERANCE_METRES, maxGrowth = DEFAULT_MAX_PART_GROWTH
+  worldTolerance = DEFAULT_WORLD_TOLERANCE_METRES, maxGrowth = DEFAULT_MAX_PART_GROWTH,
+  partIouFloor = DEFAULT_PART_IOU_FLOOR, maxSceneGrowth = DEFAULT_MAX_SCENE_GROWTH
 } = {}) {
   const gltf = JSON.parse(await readFile(gltfPath, "utf8"));
   const coverage = JSON.parse(await readFile(join(coverageDir, "coverage-descriptors.json"), "utf8"));
@@ -138,9 +170,10 @@ export async function cardifyScene(gltfPath, coverageDir, outDir, {
       const iou = areaWeightedIou(rows);
       ladder.push({ tolerance, iou: Number(iou.toFixed(5)), growth: Number((sum(rows, (r) => r.outputTriangles) / sum(rows, (r) => r.sourceTriangles)).toFixed(3)) });
       if (iou < iouTarget) break;
-      chosen = tolerance;
     }
-    // The finest step is used when even it misses the target; the report says so.
+    chosen = chooseLadderStep(ladder, iouTarget);
+    // No step reaches the target: the finest step is the only candidate, and the part-mode IoU
+    // floor below decides whether the cook may proceed (M2-0-10; no silent acceptance).
     const tolerance = chosen ?? TOLERANCE_LADDER[0];
     const rows = [];
     for (const item of items) {
@@ -155,7 +188,7 @@ export async function cardifyScene(gltfPath, coverageDir, outDir, {
     const growth = output / source;
     const entry = {
       material, name: descriptor.name, primitives: items.length, tolerance, meetsIouTarget: chosen !== null,
-      mode: growth <= maxGrowth ? "part" : "coarse-layer",
+      mode: selectMode(growth, maxGrowth),
       sourceTriangles: source, outputTriangles: output, growth,
       placedGrowth: placedSource ? placedOutput / placedSource : null, iou: areaWeightedIou(rows),
       minPrimitiveIou: Math.min(...rows.map((r) => r.iou)), sourceAreaTexels: sum(rows, (r) => r.sourceAreaTexels),
@@ -179,7 +212,10 @@ export async function cardifyScene(gltfPath, coverageDir, outDir, {
   };
   report.growthAllCardified = report.outputTriangles / Math.max(1, allSource);
   report.growth = report.partModeTriangles / Math.max(1, allSource);
+  report.gates = { partIouFloor, maxSceneGrowth };
+  report.failures = cardifyTargetViolations(report, report.gates);
   await writeFile(join(outDir, "cardify-report.json"), JSON.stringify(report, null, 2));
+  if (report.failures.length) throw new Error(`cardify targets not met:\n  ${report.failures.join("\n  ")}`);
   return report;
 }
 
@@ -192,7 +228,9 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     meshes: option("--meshes") ? new Set(option("--meshes").split(",").map(Number)) : null,
     iouTarget: Number(option("--iou-target") ?? DEFAULT_IOU_TARGET),
     worldTolerance: Number(option("--world-tolerance") ?? DEFAULT_WORLD_TOLERANCE_METRES),
-    maxGrowth: Number(option("--max-growth") ?? DEFAULT_MAX_PART_GROWTH)
+    maxGrowth: Number(option("--max-growth") ?? DEFAULT_MAX_PART_GROWTH),
+    partIouFloor: Number(option("--part-iou-floor") ?? DEFAULT_PART_IOU_FLOOR),
+    maxSceneGrowth: Number(option("--max-scene-growth") ?? DEFAULT_MAX_SCENE_GROWTH)
   });
   console.log(`MASK triangles ${report.sourceTriangles} -> ${report.partModeTriangles} with mode selection (x${report.growth.toFixed(2)}); all cardified x${report.growthAllCardified.toFixed(2)}`);
 }

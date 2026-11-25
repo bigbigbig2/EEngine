@@ -3,7 +3,7 @@ import {
   geometryProductGpuBudgetEvidence,
   reserveGeometryProductMetadataBytes
 } from "./GeometryProductGpuBudget.js";
-import { RESIDENT_CLUSTER_BYTES } from "./ResidentClusterAbi.js";
+import { RESIDENT_CLUSTER_BYTES, RESIDENT_CLUSTER_WORDS } from "./ResidentClusterAbi.js";
 import type { ResidentClusterPage } from "../assets/geometry-product/ResidentClusterPage.js";
 
 export interface ResidentClusterAllocation {
@@ -94,7 +94,7 @@ export class ResidentClusterHeap {
     if (this.#destroyed) {
       throw new Error("Resident cluster heap is destroyed");
     }
-    const count = page.rows.length / 20;
+    const count = page.rows.length / RESIDENT_CLUSTER_WORDS;
     if (!Number.isInteger(count) || count < 1 || count >= this.descriptorCapacity) {
       throw new RangeError("Resident page descriptor count is invalid");
     }
@@ -130,7 +130,7 @@ export class ResidentClusterHeap {
     try {
       const rows = new Uint32Array(page.rows);
       for (let cluster = 0; cluster < count; cluster++) {
-        const at = cluster * 20;
+        const at = cluster * RESIDENT_CLUSTER_WORDS;
         rows[at] = bank;
         rows[at + 1] = rows[at + 1]! + payloadByte;
         rows[at + 2] = rows[at + 2]! + payloadByte;

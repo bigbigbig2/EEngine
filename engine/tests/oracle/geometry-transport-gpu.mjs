@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { openOegPackV6, HttpRangeReadablePackV6 } from "../../.test-dist/assets/OegPackV6.js";
+import { openOegPackV7 as openOegPackV6 } from "../../.test-dist/assets/OegPackV7.js";
+import { HttpRangeReadablePackV6 } from "../../.test-dist/assets/OegPackRange.js";
 import { descriptorFromOegPack } from "../../.test-dist/assets/geometry-product/OegPackProductProvider.js";
 import { releasePreparedPage } from "../../.test-dist/assets/geometry-product/GeometryProductResidentAttributes.js";
 import { CookedAssetPreparation } from "../../.test-dist/assets/codec/CookedAssetPreparation.js";

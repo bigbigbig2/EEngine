@@ -45,6 +45,23 @@ enum OengineWebGeometryCookPageStatusV1 : std::uint32_t {
 #endif
 
 EENGINE_WEB_COOK_EXPORT std::uint32_t eengine_web_geometry_cook_abi_version();
+/**
+ * ABI 13 (M2-1c-ii): cooks one canonical input as ABI V5 and returns a handle to a complete
+ * OEGPACK 7 file (no vegetation section, no mesh SDF), byte-identical to the native
+ * `--pack-format 7 --canonical-input 1 --position-step-log2 <stepLog2>` pack of the same geometry
+ * and recipe. 0 on failure (see last_error). Release with eengine_web_geometry_cook_v5_pack_destroy.
+ */
+EENGINE_WEB_COOK_EXPORT std::uintptr_t eengine_web_geometry_cook_v5_pack(
+    const std::uint8_t* canonicalInput,
+    std::size_t canonicalInputBytes,
+    const std::uint8_t* recipeInput,
+    std::size_t recipeInputBytes,
+    std::int32_t positionStepLog2,
+    std::uint64_t maxPackBytes);
+EENGINE_WEB_COOK_EXPORT std::size_t eengine_web_geometry_cook_v5_pack_size(std::uintptr_t pack);
+EENGINE_WEB_COOK_EXPORT std::uint32_t eengine_web_geometry_cook_v5_pack_copy(
+    std::uintptr_t pack, std::uint8_t* output, std::size_t outputBytes);
+EENGINE_WEB_COOK_EXPORT void eengine_web_geometry_cook_v5_pack_destroy(std::uintptr_t pack);
 EENGINE_WEB_COOK_EXPORT std::uintptr_t eengine_web_geometry_cook(
     const std::uint8_t* canonicalInput,
     std::size_t canonicalInputBytes,

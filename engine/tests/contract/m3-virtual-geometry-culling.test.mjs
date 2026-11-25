@@ -29,14 +29,16 @@ function unpackSnorm4(word) {
   return [s8(0), s8(8), s8(16), s8(24)];
 }
 
-test("ResidentCluster cone ABI keeps 80-byte descriptor stride and encodes planar/degenerate cones", async () => {
-  assert.equal(RESIDENT_CLUSTER_WORDS, 20);
-  assert.equal(RESIDENT_CLUSTER_BYTES, 80);
+test("ResidentCluster cone ABI keeps 96-byte descriptor stride (V5 origin/step words) and encodes planar/degenerate cones", async () => {
+  assert.equal(RESIDENT_CLUSTER_WORDS, 24);
+  assert.equal(RESIDENT_CLUSTER_BYTES, 96);
+  assert.equal(RESIDENT_CLUSTER_OFFSETS.positionOrigin, 20);
+  assert.equal(RESIDENT_CLUSTER_OFFSETS.positionStep, 23);
   assert.equal(RESIDENT_CLUSTER_OFFSETS.cone, 18);
 
   const { descriptor, page } = triangleProductFixture();
   const prepared = await prepareResidentClusterPage(descriptor, 0, page.buffer.slice(page.byteOffset, page.byteOffset + page.byteLength), false);
-  assert.equal(prepared.rows.length, 20);
+  assert.equal(prepared.rows.length, 24);
   const cone = prepared.rows[RESIDENT_CLUSTER_OFFSETS.cone];
   assert.notEqual(cone, 0, "planar triangle cluster must produce a valid normal cone");
   const [ax, ay, az, cutoff] = unpackSnorm4(cone);

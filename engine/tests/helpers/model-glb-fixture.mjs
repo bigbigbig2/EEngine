@@ -1,6 +1,8 @@
 // Real 1x1 PNG for tests that exercise source-image admission as well as geometry.
-export const opaquePixelPng = new Uint8Array(Buffer.from(
-  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aZ1sAAAAASUVORK5CYII=", "base64"));
+// Decoded with atob so the fixture stays loadable in the browser distribution consumer.
+export const opaquePixelPng = Uint8Array.from(
+  atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aZ1sAAAAASUVORK5CYII="),
+  (c) => c.charCodeAt(0));
 
 /** @param {(document: any, accessor: (...args: any[]) => number) => void} edit */
 export function modelGlbFixture(edit = () => {}, imageBytes = new Uint8Array([1, 2, 3, 4])) {

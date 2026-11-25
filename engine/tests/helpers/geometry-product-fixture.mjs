@@ -1,7 +1,10 @@
+import { encodeVertexFormatV5, geometryVertexFormatV5 } from "../../.test-dist/assets/GeometryAbiV5.js";
 import { attachTriangleQuerySection } from "./geometry-query-fixture.mjs";
-// A real V4 triangle page, shared by CPU and browser oracles. Transport hashes
+// A real Geometry ABI V5 triangle page (56 B meshlet header, quantized u16
+// positions at step 2^-10), shared by CPU and browser oracles. Transport hashes
 // are assigned by callers that exercise source integrity, not guessed here.
 export const TRIANGLE_PRODUCT_PAYLOAD_BYTES = 176;
+export const TRIANGLE_PRODUCT_POSITION_STEP_LOG2 = -10;
 
 export function writeTriangleProductPage(page) {
   page.fill(0, 0, TRIANGLE_PRODUCT_PAYLOAD_BYTES);
@@ -9,13 +12,14 @@ export function writeTriangleProductPage(page) {
   view.setFloat32(12, 1, true);
   view.setUint16(44, 1, true);
   view.setUint32(48, 64, true);
-  view.setUint32(52, 112, true);
-  view.setUint32(56, 116, true);
+  view.setUint32(52, 120, true);
+  view.setUint32(56, 124, true);
   view.setUint32(60, TRIANGLE_PRODUCT_PAYLOAD_BYTES, true);
+  // V5 meshlet header @64 (56 B).
   view.setUint8(64, 3);
   view.setUint8(65, 1);
-  view.setUint32(68, 116, true);
-  view.setUint32(72, 112, true);
+  view.setUint32(68, 124, true);
+  view.setUint32(72, 120, true);
   view.setUint32(76, 0xffffffff, true);
   for (const [axis, low, high] of [[0, -0.5, 0.5], [1, -0.5, 0.5], [2, 0, 0]]) {
     view.setFloat32(16 + axis * 4, low, true);
@@ -23,19 +27,23 @@ export function writeTriangleProductPage(page) {
     view.setFloat32(84 + axis * 4, low, true);
     view.setFloat32(96 + axis * 4, high, true);
   }
-  page.set([0, 1, 2], 112);
+  const scale = 2 ** -TRIANGLE_PRODUCT_POSITION_STEP_LOG2;
+  const origin = [-0.5 * scale, -0.5 * scale, 0];
+  origin.forEach((value, axis) => view.setInt32(108 + axis * 4, value, true));
+  page.set([0, 1, 2], 120);
+  // V5 vertex block @124, n = 3, mask 3: u16 xy (0), oct normal (4n, +Z = 0), u16 z (8n).
   for (const [index, position] of [
     [0, [-0.5, -0.5, 0]],
     [1, [0.5, -0.5, 0]],
     [2, [0, 0.5, 0]],
   ]) {
-    for (let axis = 0; axis < 3; axis++) {
-      view.setFloat32(116 + (axis * 3 + index) * 4, position[axis], true);
-    }
+    const q = position.map((value, axis) => value * scale - origin[axis]);
+    view.setUint16(124 + index * 4, q[0], true);
+    view.setUint16(124 + index * 4 + 2, q[1], true);
+    view.setUint16(124 + 8 * 3 + index * 2, q[2], true);
   }
   return page;
 }
-
 export function triangleProductFixture() {
   const page = writeTriangleProductPage(new Uint8Array(TRIANGLE_PRODUCT_PAYLOAD_BYTES));
   const assetRecords = new Uint8Array(128);
@@ -63,11 +71,7 @@ export function triangleProductFixture() {
   new DataView(pageRecords.buffer).setUint32(28, 1, true);
   const vertexFormats = new Uint8Array(16);
   const format = new DataView(vertexFormats.buffer);
-  format.setUint16(0, 16, true);
-  format.setUint16(2, 3, true);
-  format.setUint8(5, 12);
-  format.setUint8(10, 2);
-  vertexFormats.fill(255, 6, 10);
+  encodeVertexFormatV5(format, 0, geometryVertexFormatV5(3, 0, TRIANGLE_PRODUCT_POSITION_STEP_LOG2));
   const descriptor = {
     schemaVersion: 5,
     productId: new Uint8Array(32).fill(2),

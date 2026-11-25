@@ -7,10 +7,10 @@ import { fileURLToPath } from "node:url";
 import { zstdDecompressSync } from "node:zlib";
 import { verifyAssetRelease } from "../../tools/asset-package-planner.mjs";
 import {
-  openOegPackV6,
-  MemoryRangeReadablePackV6,
-  decodeOegPackPageV5
-} from "../../.test-dist/assets/OegPackV6.js";
+  openOegPackV7 as openOegPackV6,
+  decodeOegPackV7Page as decodeOegPackPageV5
+} from "../../.test-dist/assets/OegPackV7.js";
+import { MemoryRangeReadablePackV6 } from "../../.test-dist/assets/OegPackRange.js";
 import { descriptorFromOegPack } from "../../.test-dist/assets/geometry-product/OegPackProductProvider.js";
 import { prepareProductResidentAttributes } from "../../.test-dist/assets/geometry-product/GeometryProductResidentAttributes.js";
 import {

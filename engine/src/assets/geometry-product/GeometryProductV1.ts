@@ -1,4 +1,4 @@
-import { decodeVertexFormatV4 } from "../GeometryAbiV4.js";
+import { decodeVertexFormatV5, GEOMETRY_V5_ASSET_KNOWN_MASK } from "../GeometryAbiV5.js";
 import {
   OEGPACK_V4_ASSET_STRIDE,
   OEGPACK_V4_GROUP_DIRECTORY_STRIDE,
@@ -355,7 +355,7 @@ export function validateGeometryProductDescriptorV1(
   );
   for (let at = 0; at + 16 <= descriptor.vertexFormats.byteLength; at += 16) {
     try {
-      decodeVertexFormatV4(formatView, at);
+      decodeVertexFormatV5(formatView, at);
     } catch (error) {
       issue("vertex-format", String(error), "vertexFormats", at / 16);
     }
@@ -417,8 +417,8 @@ export function validateGeometryProductDescriptorV1(
       groupSpan = view.getUint32(at + 92, true);
     const bootstrapBegin = view.getUint32(at + 96, true),
       bootstrapCount = view.getUint32(at + 100, true);
-    if (view.getUint32(at + 116, true) !== 0)
-      issue("reserved", `asset ${asset} flags/reserved must be zero`, "assetRecords", asset);
+    if ((view.getUint32(at + 116, true) & ~GEOMETRY_V5_ASSET_KNOWN_MASK) !== 0)
+      issue("reserved", `asset ${asset} flags outside the V5 known mask`, "assetRecords", asset);
     if (
       !rootCount ||
       rootBegin + rootCount > roots.length ||

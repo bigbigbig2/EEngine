@@ -2,7 +2,7 @@ import type { GeometryPageReadPurpose } from "./GeometryProductV1.js";
 import { descriptorFromOegPack } from "./OegPackDescriptor.js";
 export { descriptorFromOegPack } from "./OegPackDescriptor.js";
 import { cookedAssetPreparation } from "../codec/CookedAssetPreparation.js";
-import { openOegPackV6, type OegPackDecodedPageV5, type OegPackV6 } from "../OegPackV6.js";
+import type { OegPackV7DecodedPage as OegPackDecodedPageV5, OegPackV7 } from "../OegPackV7.js";
 import { meshSdfSourceFromPackV1, type GeometryMeshSdfSourceV1 } from "./GeometryMeshSdfSourceV1.js";
 import {
   markPageIntegrityPreverifiedV1,
@@ -28,11 +28,11 @@ export interface OegPackPreparation {
 }
 
 export class OegPackProductProvider implements GeometryProductProviderV1 {
-  readonly #packPromise: Promise<OegPackV6>;
+  readonly #packPromise: Promise<OegPackV7>;
   #released = false;
 
   constructor(
-    pack: OegPackV6 | Promise<OegPackV6>,
+    pack: OegPackV7 | Promise<OegPackV7>,
     readonly preparation?: OegPackPreparation
   ) {
     this.#packPromise = Promise.resolve(pack);
@@ -60,7 +60,7 @@ export class OegPackProductProvider implements GeometryProductProviderV1 {
 export class OegPackProductRevisionSource implements GeometryProductRevisionSourceV1 {
   #released = false;
   constructor(
-    readonly pack: OegPackV6,
+    readonly pack: OegPackV7,
     readonly descriptor: GeometryProductDescriptorV1,
     readonly prepared?: OegPackPreparedReader
   ) {}

@@ -1,5 +1,5 @@
 // Vegetation part split (§5.5) and assembly coarse layer (§5.6).
-// Contract: docs/design/eengine-vegetation-implementation-2026-11.md; header AssemblyCook.h.
+// Contract: docs/design/eengine-vegetation-2026-11.md; header AssemblyCook.h.
 #include "eengine_asset/AssemblyCook.h"
 #include "eengine_asset/CanonicalGeometry.h"
 

@@ -1,3 +1,4 @@
+import { quantizeSourcePositionsV5 } from "../helpers/v5-position-quantize.mjs";
 import assert from "node:assert/strict";
 import { Renderer } from "../../.test-dist/render/pipeline/RendererCore.js";
 import { Scene } from "../../.test-dist/scene/Scene.js";
@@ -142,7 +143,8 @@ export async function runM3VirtualGeometryCullingGpu() {
 
     // Independent raw source hardware rasterizer reference for exact Q0 pixel coverage check.
     const refVb = makeBuffer(sphere.positions.byteLength, GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST);
-    device.queue.writeBuffer(refVb, 0, sphere.positions);
+    // Decision (a): reference rasterizes the source snapped to the cooker's V5 lattice.
+    device.queue.writeBuffer(refVb, 0, quantizeSourcePositionsV5(sphere.positions));
     const refIb = makeBuffer(sphere.indices.byteLength, GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST);
     device.queue.writeBuffer(refIb, 0, sphere.indices);
     const makeInstanceVb = (list) => {

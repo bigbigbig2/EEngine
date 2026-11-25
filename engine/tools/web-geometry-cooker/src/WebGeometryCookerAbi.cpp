@@ -7,7 +7,9 @@
 #include "eengine_asset/Hash.h"
 #include "eengine_asset/MeshSdf.h"
 #include "eengine_asset/MeshSdfMask.h"
+#include "eengine_asset/OegPackBuilderV7.h"
 #include "eengine_asset/OegPackCodec.h"
+#include "eengine_asset/OegPackWriter.h"
 
 #include <algorithm>
 #include <array>
@@ -28,7 +30,7 @@ namespace {
 
 using namespace eengine::asset;
 
-constexpr std::uint32_t kAbiVersion = 12u;
+constexpr std::uint32_t kAbiVersion = 14u;
 /** Upper bound on per-cook worker threads; the pthread pool is sized the same. */
 constexpr std::uint32_t kMaxCookThreads = 8u;
 constexpr std::uint32_t kCanonicalHeaderBytes = 128u;
@@ -43,7 +45,7 @@ thread_local std::string gLastError;
 
 struct CookResult {
     /** Descriptor-stage skeleton: final IDs and layout, no page payloads. */
-    DecodedGeometryProductPlanV1 plan;
+    DecodedGeometryProductPlanV5 plan;
     /** Group payloads retained for on-demand page materialisation. */
     std::vector<SerializedGroupV4> retainedGroups;
     /**
@@ -88,11 +90,17 @@ struct CookResult {
     }
 };
 
+/** ABI 14 recipe word 76: kAutoPositionStepWeb picks the step per domain like the native canonical path. */
+constexpr std::int32_t kAutoPositionStepWeb = std::numeric_limits<std::int32_t>::min();
+
 struct CookBuilder {
     GeometryCookRecipeV4 recipe;
     std::uint64_t maxDecodedProductBytes = 0u;
-    std::vector<CookedAssetV4> cooked;
+    std::vector<CookedAssetV5> cooked;
     CookEvidenceV4 evidence;
+    std::int32_t positionStepLog2 = kAutoPositionStepWeb;
+    /** Decision (28) option 1: SDF leaf cut from the unquantized V4 cook of the same domain. */
+    std::vector<MeshSdfTriangleSoupV1> sdfSoups;
 };
 
 void AddU32(Sha256Builder& hash, std::uint32_t value) {
@@ -183,7 +191,7 @@ void RequireZero(
 }
 
 GeometryCookRecipeV4 DecodeRecipe(
-    const std::uint8_t* bytes, std::size_t byteLength) {
+    const std::uint8_t* bytes, std::size_t byteLength, std::int32_t* positionStepLog2 = nullptr) {
     if (!bytes || byteLength != kRecipeBytes ||
         !std::equal(kRecipeMagic.begin(), kRecipeMagic.end(), bytes)) {
         throw std::runtime_error("invalid Web geometry recipe header");
@@ -206,7 +214,12 @@ GeometryCookRecipeV4 DecodeRecipe(
     recipe.simplifyPermissive = (flags & 1u) != 0u;
     recipe.hierarchyFanout = ReadU32(bytes, 68u);
     recipe.pageShift = ReadU32(bytes, 72u);
-    if (ReadU32(bytes, 76u) != 0u) throw std::runtime_error("recipe reserved word must be zero");
+    // ABI 14: word 76 is the V5 position step (i32). 0 = automatic (native canonical rule), else [-40, -1].
+    {
+        const std::int32_t step = std::int32_t(ReadU32(bytes, 76u));
+        if (step != 0 && (step < -40 || step > -1)) throw std::runtime_error("recipe positionStepLog2 must be 0 (auto) or in [-40, -1]");
+        if (positionStepLog2) *positionStepLog2 = step == 0 ? kAutoPositionStepWeb : step;
+    }
     recipe.bootstrapGeometryBudgetBytes =
         std::uint64_t(ReadU32(bytes, 80u)) |
         (std::uint64_t(ReadU32(bytes, 84u)) << 32u);
@@ -360,40 +373,62 @@ void AppendCanonicalWindow(
         singles[domainIndex].domains.push_back(std::move(asset.domains[domainIndex]));
         FinalizeCanonicalGeometryAssetV4(singles[domainIndex]);
     }
-    std::vector<CookedAssetV4> cooked(domainCount);
+    std::vector<CookedAssetV5> cooked(domainCount);
+    std::vector<MeshSdfTriangleSoupV1> soups(domainCount);
     std::vector<CookEvidenceV4> domainEvidence(domainCount);
+    // ABI 14: every domain cooks as V5 (the runtime Product is V5-only). The step is the recipe's
+    // explicit one, or the native canonical rule (identity instance, scale 1) per domain. The mesh
+    // SDF leaf cut comes from the unquantized V4 cook of the same domain (decision (28) option 1),
+    // exactly like eengine_web_geometry_cook_v5_pack and the native canonical V7 path.
+    const auto cookOne = [&](std::size_t index) {
+        const CanonicalGeometryAsset& single = singles[index];
+        GeometryCookRecipeV4 v5 = builder.recipe;
+        v5.positionQuantization = kPositionQuantizedV5;
+        if (builder.positionStepLog2 != kAutoPositionStepWeb) {
+            v5.positionStepLog2 = builder.positionStepLog2;
+        } else {
+            double extent = 0.0;
+            for (int k = 0; k < 3; ++k) extent = std::max({extent, std::abs(double(single.boundsMin[k])), std::abs(double(single.boundsMax[k]))});
+            v5.positionStepLog2 = ChoosePositionStepLog2V5(1.25e-4, extent * 1.01 + 1e-3);
+        }
+        cooked[index] = CookGeometryAssetV5(single, v5, domainEvidence[index]);
+        CookEvidenceV4 sdfEvidence;
+        soups[index] = ExtractMeshSdfLeafTrianglesV1(CookGeometryAssetV4(single, builder.recipe, sdfEvidence));
+    };
     const std::uint32_t concurrency = CookConcurrency(domainCount);
     if (concurrency <= 1u) {
-        for (std::size_t index = 0u; index < domainCount; ++index) {
-            cooked[index] = CookGeometryAssetV4(singles[index], builder.recipe, domainEvidence[index]);
-        }
+        for (std::size_t index = 0u; index < domainCount; ++index) cookOne(index);
     } else {
         for (std::size_t begin = 0u; begin < domainCount; begin += concurrency) {
             const std::size_t end = std::min(domainCount, begin + std::size_t(concurrency));
             std::vector<std::future<void>> tasks;
             tasks.reserve(end - begin);
             for (std::size_t index = begin; index < end; ++index) {
-                tasks.push_back(std::async(std::launch::async, [&, index]() {
-                    cooked[index] = CookGeometryAssetV4(singles[index], builder.recipe, domainEvidence[index]);
-                }));
+                tasks.push_back(std::async(std::launch::async, [&, index]() { cookOne(index); }));
             }
             for (auto& task : tasks) task.get();
         }
     }
     for (const CookEvidenceV4& item : domainEvidence) AddEvidence(builder.evidence, item);
-    for (CookedAssetV4& item : cooked) builder.cooked.push_back(std::move(item));
+    for (CookedAssetV5& item : cooked) builder.cooked.push_back(std::move(item));
+    for (MeshSdfTriangleSoupV1& soup : soups) builder.sdfSoups.push_back(std::move(soup));
+}
+
+Hash256 ProductRecipeHashV5(const GeometryCookRecipeV4& recipe) {
+    GeometryCookRecipeV4 productRecipe = recipe;
+    productRecipe.positionQuantization = kPositionQuantizedV5;
+    productRecipe.positionStepLog2 = 0;
+    return Sha256(CanonicalRecipeJson(productRecipe));
 }
 
 std::unique_ptr<CookResult> FinishBuilder(CookBuilder&& builder) {
     if (builder.cooked.empty()) throw std::runtime_error("canonical window builder contains no assets");
     auto result = std::make_unique<CookResult>();
     result->evidence = builder.evidence;
-    // The product assembly consumes the cooked assets; their exact leaf cut is what the
-    // offline pack writer feeds the mesh SDF (OegPackWriter.cpp BuildMeshSdfSection).
-    result->sdfSoups.reserve(builder.cooked.size());
-    for (const CookedAssetV4& asset : builder.cooked) result->sdfSoups.push_back(ExtractMeshSdfLeafTrianglesV1(asset));
+    result->sdfSoups = std::move(builder.sdfSoups);
     result->sdfCoverages.resize(builder.cooked.size());
-    result->plan = PlanDecodedGeometryProductV1(std::move(builder.cooked), result->retainedGroups);
+    result->recipeHash = ProductRecipeHashV5(builder.recipe);
+    result->plan = PlanDecodedGeometryProductV5(std::move(builder.cooked), result->recipeHash, result->retainedGroups);
     if (result->plan.assets.size() != result->sdfSoups.size()) {
         throw std::runtime_error("Product asset count differs from the cooked assets");
     }
@@ -404,13 +439,14 @@ std::unique_ptr<CookResult> FinishBuilder(CookBuilder&& builder) {
     if (decodedBytes > builder.maxDecodedProductBytes || bootstrapPayloadBytes > builder.recipe.bootstrapGeometryBudgetBytes) {
         throw std::runtime_error("decoded Geometry Product exceeds admitted budget");
     }
-    result->recipeHash = Sha256(CanonicalRecipeJson(builder.recipe));
     result->assetRecords = EncodeRecords(result->plan.assets);
     result->rootNodeIds = EncodeRecords(result->plan.roots);
     result->hierarchyNodes = EncodeRecords(result->plan.hierarchy);
     result->groupDirectory = EncodeRecords(result->plan.groups);
     result->bootstrapPageIds = EncodeRecords(result->plan.bootstrapPages);
-    result->vertexFormats = EncodeRecords(result->plan.formats);
+    result->vertexFormats.assign(result->plan.formats.size() * sizeof(VertexFormatRecordV5), 0u);
+    for (std::size_t i = 0u; i < result->plan.formats.size(); ++i)
+        EncodeRecordV5(result->vertexFormats.data() + i * sizeof(VertexFormatRecordV5), result->plan.formats[i]);
     result->pageRecords.resize(result->plan.pages.size() * 32u, 0u);
     for (std::size_t pageIndex = 0u; pageIndex < result->plan.pages.size(); ++pageIndex) {
         const DecodedGeometryPagePlanV1& page = result->plan.pages[pageIndex];
@@ -432,7 +468,9 @@ std::unique_ptr<CookResult> Cook(
     if (maxDecodedProductBytes < kGeometryPageBytesV4) {
         throw std::runtime_error("decoded Product budget cannot hold one page");
     }
-    CookBuilder builder{DecodeRecipe(recipeInput, recipeInputBytes), maxDecodedProductBytes, {}, {}};
+    CookBuilder builder;
+    builder.recipe = DecodeRecipe(recipeInput, recipeInputBytes, &builder.positionStepLog2);
+    builder.maxDecodedProductBytes = maxDecodedProductBytes;
     AppendCanonicalWindow(builder, canonicalInput, canonicalInputBytes);
     return FinishBuilder(std::move(builder));
 }
@@ -449,7 +487,7 @@ void SealContentManifest(CookResult& result) {
     std::vector<Hash256> pageDigests(result.plan.pages.size());
     for (std::uint32_t pageId = 0u; pageId < result.plan.pages.size(); ++pageId) {
         result.pages[pageId] = std::make_shared<const DecodedGeometryPageV1>(
-            MaterializeDecodedGeometryPageV1(result.plan, result.retainedGroups, pageId));
+            MaterializeDecodedGeometryPageV5(result.plan, result.retainedGroups, pageId));
         pageDigests[pageId] = Sha256(result.pages[pageId]->bytes);
     }
     Sha256Builder contentManifest;
@@ -478,7 +516,7 @@ bool EnsurePageMaterialized(CookResult& result, std::uint32_t pageId) {
     if (pageId >= result.plan.pages.size()) return false;
     if (!result.pages[pageId]) {
         result.pages[pageId] = std::make_shared<const DecodedGeometryPageV1>(
-            MaterializeDecodedGeometryPageV1(result.plan, result.retainedGroups, pageId));
+            MaterializeDecodedGeometryPageV5(result.plan, result.retainedGroups, pageId));
     }
     return true;
 }
@@ -690,7 +728,7 @@ std::uintptr_t eengine_web_geometry_cook_builder_begin(
         gLastError.clear();
         if (maxDecodedProductBytes < kGeometryPageBytesV4) throw std::runtime_error("decoded Product budget cannot hold one page");
         auto builder = std::make_unique<CookBuilder>();
-        builder->recipe = DecodeRecipe(recipeInput, recipeInputBytes);
+        builder->recipe = DecodeRecipe(recipeInput, recipeInputBytes, &builder->positionStepLog2);
         builder->maxDecodedProductBytes = maxDecodedProductBytes;
         return reinterpret_cast<std::uintptr_t>(builder.release());
     } catch (const std::exception& error) {
@@ -935,6 +973,68 @@ std::uint32_t eengine_web_geometry_cook_sdf_step(std::uintptr_t handle, std::uin
         SetError(error);
         return 0xffffffffu;
     }
+}
+
+// M2-1c-ii (ABI 13): one canonical input cooked as V5 and packed as a complete OEGPACK 7 file
+// (no vegetation section, no mesh SDF) through the same BuildOegPackV7Bytes core the native
+// `--pack-format 7 --canonical-input 1 --position-step-log2 k` path writes, so identical inputs
+// give identical bytes. All domains of the canonical input form one asset, like the native
+// canonical prototype. `maxPackBytes` caps the returned file size.
+std::uintptr_t eengine_web_geometry_cook_v5_pack(
+    const std::uint8_t* canonicalInput, std::size_t canonicalInputBytes,
+    const std::uint8_t* recipeInput, std::size_t recipeInputBytes,
+    std::int32_t positionStepLog2, std::uint64_t maxPackBytes) {
+    try {
+        gLastError.clear();
+        if (positionStepLog2 < -40 || positionStepLog2 > 0)
+            throw std::runtime_error("positionStepLog2 must be in [-40, 0]");
+        const GeometryCookRecipeV4 recipe = DecodeRecipe(recipeInput, recipeInputBytes);
+        const CanonicalGeometryAsset canonical = DecodeCanonicalInput(canonicalInput, canonicalInputBytes);
+        GeometryCookRecipeV4 productRecipe = recipe;
+        productRecipe.positionQuantization = kPositionQuantizedV5;
+        productRecipe.positionStepLog2 = 0;
+        const Hash256 productRecipeHash = Sha256(CanonicalRecipeJson(productRecipe));
+        GeometryCookRecipeV4 v5 = recipe;
+        v5.positionQuantization = kPositionQuantizedV5;
+        v5.positionStepLog2 = positionStepLog2;
+        const std::uint32_t threads = std::max(1u, std::min(std::thread::hardware_concurrency(), kMaxCookThreads));
+        CookEvidenceV4 evidence;
+        GeometryCookExecutionV4 execution;
+        execution.threads = threads;
+        std::vector<CookedAssetV5> assets;
+        assets.push_back(CookGeometryAssetV5(canonical, v5, evidence, execution));
+        // Decision (28) option 1: mesh SDF from the unquantized exact leaf cut, exactly as the native
+        // canonical V7 path (identity placement → instance scale 1, no MASK coverage).
+        CookEvidenceV4 sdfEvidence;
+        const CookedAssetV4 sdfLeaves = CookGeometryAssetV4(canonical, recipe, sdfEvidence, execution);
+        std::vector<MeshSdfAssetV1> sdfAssets;
+        sdfAssets.push_back(BuildMeshSdfAssetV1(ExtractMeshSdfLeafTrianglesV1(sdfLeaves), MeshSdfAssetBrixelSizeV1(1.0), threads));
+        const MeshSdfSectionV1 meshSdf = SerializeMeshSdfSectionV1(sdfAssets);
+        auto built = std::make_unique<BuiltOegPackV7>(
+            BuildOegPackV7Bytes(std::move(assets), productRecipeHash, VegetationPackInputV7{}, threads, &meshSdf));
+        if (built->bytes.size() > maxPackBytes) throw std::runtime_error("OEGPACK 7 exceeds admitted pack budget");
+        return reinterpret_cast<std::uintptr_t>(built.release());
+    } catch (const std::exception& error) {
+        SetError(error);
+        return 0u;
+    }
+}
+
+std::size_t eengine_web_geometry_cook_v5_pack_size(std::uintptr_t pack) {
+    return pack ? reinterpret_cast<const BuiltOegPackV7*>(pack)->bytes.size() : 0u;
+}
+
+std::uint32_t eengine_web_geometry_cook_v5_pack_copy(
+    std::uintptr_t pack, std::uint8_t* output, std::size_t outputBytes) {
+    if (!pack || !output) return 0u;
+    const auto& bytes = reinterpret_cast<const BuiltOegPackV7*>(pack)->bytes;
+    if (outputBytes != bytes.size()) return 0u;
+    std::copy(bytes.begin(), bytes.end(), output);
+    return 1u;
+}
+
+void eengine_web_geometry_cook_v5_pack_destroy(std::uintptr_t pack) {
+    delete reinterpret_cast<BuiltOegPackV7*>(pack);
 }
 
 std::uint32_t eengine_web_geometry_cook_copy_last_error(

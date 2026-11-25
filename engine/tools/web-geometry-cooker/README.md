@@ -1,5 +1,7 @@
 # EEngine Web Geometry Cooker
 
+ABI 13 (2026-11-25, vegetation M2-1c-ii): additive `eengine_web_geometry_cook_v5_pack` cooks one canonical input as ABI V5 and returns a complete OEGPACK 7 file (no vegetation section, no mesh SDF), byte-identical to native `--pack-format 7 --canonical-input 1 --position-step-log2 k`; the pinned Zstd encoder (level 9, windowLog 19, checksum) is compiled in. The V4 section exports below are unchanged until M2-1d.
+
 ABI 12 (2026-11-24, GI P2-1c): every finished handle keeps the exact leaf cut of each Product
 asset, and the separate mesh SDF stage (`eengine_web_geometry_cook_set_sdf_coverage`,
 `eengine_web_geometry_cook_build_sdf`, sections 14 / 15 / 16) builds the same SDF section as the
@@ -117,4 +119,4 @@ Historical 2026-09-30 record before the Surface phase-one rebuild: experimental 
 
 E4 uses compact SoA4 pages and 44-byte meshlet headers. Publish both native-built WASM profiles with `node engine/tools/publish-web-geometry-cooker.mjs`; paired artifacts and source/build SHA256 receipts are emitted together. Offline transport is independent Zstd/raw, not a second Web cooker path. Full scene recook and integration belong to E5.
 
-The current ABI (WebABI12, paired with OEGPACK6 G5 Query5) carries Material Usage emission masks, effective geometry prefixes, independently authenticated Query pages and the per-Product exact leaf cut used for GI SDF (see top of this file). Older ABI artifacts must be regenerated. Current format versions: `docs/domains/virtual-assets.md`.
+The current ABI (WebABI14, paired with OEGPACK6 G5 Query5) carries Material Usage emission masks, effective geometry prefixes, independently authenticated Query pages and the per-Product exact leaf cut used for GI SDF (see top of this file). Older ABI artifacts must be regenerated. Current format versions: `docs/domains/virtual-assets.md`.

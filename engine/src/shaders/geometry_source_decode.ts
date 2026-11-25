@@ -10,6 +10,8 @@ import {
   virtualGeometryVertexHeadersWgsl
 } from "./virtual_geometry_product.js";
 import { GEOMETRY_VERTEX_DATA_TYPE_CODE as T } from "../assets/GeometryAssetPackage.js";
+import { GEOMETRY_LAYOUT_V5 as V5 } from "../assets/GeometryLayoutV5.generated.js";
+import { GEOMETRY_SOURCE_DECODE_V5_WGSL } from "./geometry_source_decode_v5.js";
 
 /** Selected meshlet-local vertices once per frame; ordinary decode is the
  * published Geometry ABI; Product attributes are decoded directly on the GPU
@@ -19,6 +21,10 @@ export function frameGeometrySourceWgsl(
   perInvocation = false,
   directProduct = false
 ): string {
+  if (product && !directProduct) {
+    // V5 decode needs the meshlet header (position origin); no work record carries it.
+    throw new Error("Product geometry decode requires the direct Product entry points");
+  }
   if (directProduct && !product) {
     throw new Error("Direct Product decode requires Product geometry");
   }
@@ -36,20 +42,6 @@ ${Array.from({ length: 4 }, (_, i) => `  if bank == ${i}u { return arrayLength(&
   return 0u;
 }
 ${directProduct ? virtualGeometryVertexHeadersWgsl() : ""}
-fn frame_vertex_u8(bank: u32, byte: u32) -> u32 {
-  return (frame_vertex_word(bank, byte >> 2u) >> ((byte & 3u) * 8u)) & 0xffu;
-}
-fn frame_vertex_u16(bank: u32, byte: u32) -> u32 {
-  let shift = (byte & 3u) * 8u;
-  let w0 = frame_vertex_word(bank, byte >> 2u);
-  if shift <= 16u { return (w0 >> shift) & 0xffffu; }
-  let w1 = frame_vertex_word(bank, (byte >> 2u) + 1u);
-  return ((w0 >> 24u) | (w1 << 8u)) & 0xffffu;
-}
-fn frame_vertex_u32(bank: u32, byte: u32) -> u32 {
-  // V4 groups and meshlet payloads are word-aligned; every u32 stream is 4B.
-  return frame_vertex_word(bank, byte >> 2u);
-}
 ${
   directProduct
     ? /* wgsl */ `
@@ -63,19 +55,34 @@ fn frame_vertex_meshlet_header(location: EEngineGeometryPageLookupV1, group: EEn
 `
     : ""
 }
+${GEOMETRY_SOURCE_DECODE_V5_WGSL}
 var<workgroup> source_bank: u32;
 var<workgroup> source_triangle_byte: u32;
-var<workgroup> source_resident_address: u32;
+var<workgroup> source_vertex_byte: u32;
 var<workgroup> source_format_word: u32;
-var<workgroup> source_format0: u32;
-var<workgroup> source_format1: u32;
-var<workgroup> source_format2: u32;
+var<workgroup> source_meshlet: GeometryV5Meshlet;
+var<workgroup> source_format: GeometryV5Format;
 var<workgroup> source_vertex_count: u32;
+fn geometry_v5_word(word: u32) -> u32 { return frame_vertex_word(source_bank, word); }
+/** Raw 16 B V5 format record (GeometryAbiV5.encodeVertexFormatV5) from the metadata heap. */
 fn frame_vertex_load_format(word: u32) {
   source_format_word = word;
-  source_format0 = product_heap[word];
-  source_format1 = product_heap[word + 1u];
-  source_format2 = product_heap[word + 2u];
+  let w0 = product_heap[word];
+  let w1 = product_heap[word + 1u];
+  let w2 = product_heap[word + 2u];
+  let w3 = product_heap[word + 3u];
+  var f: GeometryV5Format;
+  f.stride = w0 & 0xffffu;
+  f.mask = w0 >> 16u;
+  f.normal_offset = (w1 >> 8u) & 0xffu;
+  f.tangent_offset = (w1 >> 16u) & 0xffu;
+  f.uv0_offset = w1 >> 24u;
+  f.uv1_offset = w2 & 0xffu;
+  f.color_offset = (w2 >> 8u) & 0xffu;
+  f.tangent_sign_encoding = w2 >> 24u;
+  f.position_step_log2 = bitcast<i32>(w3 << 24u) >> 24u;
+  f.position_z_offset = ${V5.vertex.optionalStreamBegin}u + ${V5.vertex.optionalStreamWidth}u * countOneBits(f.mask & 60u);
+  source_format = f;
 }
 ${
   directProduct
@@ -88,10 +95,23 @@ fn frame_vertex_load_resident(location: EEngineGeometryPageLookupV1,
   let meshlet = frame_vertex_meshlet_header(location, group, header, local_meshlet);
   if !header.valid || !meshlet.valid || header.vertex_format_id >= format_count ||
       (expected_format != 0xffffffffu && header.vertex_format_id != expected_format) { return vec2u(0u); }
-  source_vertex_count = meshlet.vertex_count;
+  let group_byte = location.byte_offset + group.offset_in_page;
   source_bank = location.bank_index;
-  source_triangle_byte = location.byte_offset + group.offset_in_page + meshlet.triangle_byte_offset;
-  source_resident_address = (location.bank_index << 30u) | (location.byte_offset + group.offset_in_page + meshlet.vertex_byte_offset);
+  source_vertex_count = meshlet.vertex_count;
+  source_triangle_byte = group_byte + meshlet.triangle_byte_offset;
+  source_vertex_byte = group_byte + meshlet.vertex_byte_offset;
+  var m: GeometryV5Meshlet;
+  m.vertex_count = meshlet.vertex_count;
+  m.triangle_count = meshlet.triangle_count;
+  m.flags = meshlet.flags;
+  m.vertex_byte_offset = meshlet.vertex_byte_offset;
+  m.triangle_byte_offset = meshlet.triangle_byte_offset;
+  m.refine_group_id = meshlet.refine_group_id;
+  m.material_id = meshlet.material_id;
+  m.bbox_min = meshlet.bounds_min;
+  m.bbox_max = meshlet.bounds_max;
+  m.position_origin = meshlet.position_origin;
+  source_meshlet = m;
   frame_vertex_load_format(format_word + select(header.vertex_format_id * 4u, 0u, expected_format != 0xffffffffu));
   return vec2u(meshlet.vertex_count, meshlet.triangle_count);
 }
@@ -106,84 +126,20 @@ fn frame_vertex_load_product(asset: EEngineGeometryProductResolvedAssetV1,
 `
     : ""
 }
-${
-  directProduct
-    ? ""
-    : /* wgsl */ `
-fn frame_vertex_load_source(work: EEngineMeshletRasterWork) -> vec2u {
-  source_resident_address = work.resident_address;
-  source_bank = work.resident_address >> 30u;
-  source_triangle_byte = work.triangle_address;
-  source_vertex_count = work.counts & 255u;
-  frame_vertex_load_format(work.format_word);
-  return vec2u(source_vertex_count, (work.counts >> 8u) & 255u);
-}`
-}
 fn frame_vertex_position(vertex: u32) -> vec3f {
-  let pos_offset = source_format1 & 0xffu;
-  let bank = source_resident_address >> 30u;
-  let at = (source_resident_address & 0x3fffffffu) + vertex * 4u + pos_offset * source_vertex_count;
-  return vec3f(
-    bitcast<f32>(frame_vertex_u32(bank, at)),
-    bitcast<f32>(frame_vertex_u32(bank, at + source_vertex_count * 4u)),
-    bitcast<f32>(frame_vertex_u32(bank, at + source_vertex_count * 8u))
-  );
+  return frame_vertex_position_v5(source_vertex_byte, source_meshlet, source_format, vertex);
 }
 fn frame_vertex_normal(vertex: u32) -> vec4f {
-  let format0 = source_format0;
-  if (format0 & 0x20000u) == 0u { return vec4f(0.0, 0.0, 1.0, 0.0); }
-  let norm_offset = (source_format1 >> 8u) & 0xffu;
-  let bank = source_resident_address >> 30u;
-  let at = (source_resident_address & 0x3fffffffu) + vertex * 4u + norm_offset * source_vertex_count;
-  return vec4f(frame_oct_decode(frame_vertex_u32(bank, at)), 0.0);
+  return vec4f(frame_vertex_normal_v5(source_vertex_byte, source_meshlet, source_format, vertex), 0.0);
 }
 fn frame_vertex_tangent(vertex: u32) -> vec4f {
-  let format0 = source_format0;
-  if (format0 & 0x40000u) == 0u { return vec4f(1.0, 0.0, 0.0, 1.0); }
-  let stride = format0 & 0xffffu;
-  let tan_offset = (source_format1 >> 16u) & 0xffu;
-  let bank = source_resident_address >> 30u;
-  let at = (source_resident_address & 0x3fffffffu) + vertex * 4u + tan_offset * source_vertex_count;
-  let xyz = frame_oct_decode(frame_vertex_u32(bank, at));
-  let encoding = source_format2 >> 24u;
-  let sign_base = (source_resident_address & 0x3fffffffu) +
-    source_vertex_count * (stride - select(0u, 2u, encoding == 2u));
-  var w = 1.0;
-  if encoding == 1u {
-    w = select(1.0, -1.0, ((frame_vertex_u8(bank, sign_base + vertex / 8u) >> (vertex & 7u)) & 1u) != 0u);
-  } else {
-    let bits = frame_vertex_u16(bank, sign_base + vertex * 2u);
-    let signed = bitcast<i32>(bits << 16u) >> 16u;
-    w = max(-1.0, f32(signed) / 32767.0);
-  }
-  return vec4f(xyz, w);
+  return frame_vertex_tangent_v5(source_vertex_byte, source_meshlet, source_format, vertex);
 }
 fn frame_vertex_uv(vertex: u32, uvSet: u32) -> vec2f {
-  let format0 = source_format0;
-  let bank = source_resident_address >> 30u;
-  let vbase = (source_resident_address & 0x3fffffffu) + vertex * 4u;
-  if uvSet == 0u && (format0 & 0x80000u) != 0u {
-    let uv0_offset = (source_format1 >> 24u) & 0xffu;
-    return unpack2x16float(frame_vertex_u32(bank, vbase + uv0_offset * source_vertex_count));
-  }
-  if uvSet == 1u && (format0 & 0x100000u) != 0u {
-    let uv1_offset = source_format2 & 0xffu;
-    return unpack2x16float(frame_vertex_u32(bank, vbase + uv1_offset * source_vertex_count));
-  }
-  return vec2f(0.0);
+  return frame_vertex_uv_v5(source_vertex_byte, source_meshlet, source_format, vertex, uvSet);
 }
 fn frame_vertex_color(vertex: u32) -> vec4f {
-  let format0 = source_format0;
-  if (format0 & 0x200000u) == 0u { return vec4f(1.0); }
-  let color_offset = (source_format2 >> 8u) & 0xffu;
-  let bank = source_resident_address >> 30u;
-  let at = (source_resident_address & 0x3fffffffu) + vertex * 4u + color_offset * source_vertex_count;
-  return vec4f(
-    f32(frame_vertex_u8(bank, at)) * (1.0 / 255.0),
-    f32(frame_vertex_u8(bank, at + 1u)) * (1.0 / 255.0),
-    f32(frame_vertex_u8(bank, at + 2u)) * (1.0 / 255.0),
-    1.0
-  );
+  return frame_vertex_color_v5(source_vertex_byte, source_meshlet, source_format, vertex);
 }
 fn frame_triangle_corner(triangle: u32, corner: u32) -> u32 {
   let byte = source_triangle_byte + triangle * 3u + corner;
