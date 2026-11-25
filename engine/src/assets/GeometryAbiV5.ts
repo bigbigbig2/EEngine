@@ -1,5 +1,5 @@
 // Geometry ABI V5 / OEGPACK 7 records whose layout differs from V4.
-// Contract: docs/design/eengine-vegetation-implementation-2026-11.md §3.1–§3.6.
+// Contract: docs/design/eengine-vegetation-2026-11.md§3.6.
 // C++ mirror: engine/tools/asset-core/include/eengine_asset/{GeometryAbi,OegPackFormat}.h.
 // Records with unchanged layout (asset record, hierarchy node, group directory, group
 // header, page directory) keep their V4 decoders until M2-1 renames them.

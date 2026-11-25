@@ -28,7 +28,7 @@ verifies:
 ## 调研与设计（2026-11-23）
 
 - 读完 SmartImposter 源码（本地副本 `.local/ref/SmartImposter`，fe2ac7cc，MIT）、UE 5.8/5.9 Nanite Foliage 与 Assemblies 文档、《巫师 4》Unreal Fest 植被分享转录。
-- 写定[架构设计](../design/eengine-vegetation-architecture-2026-11.md)和[实现设计](../design/eengine-vegetation-implementation-2026-11.md)；用户确认 D1–D4，其余实现层决策 I1–I19 见工作线决策记录。
+- 写定[架构设计](../history/design/eengine-vegetation-architecture-2026-11.md)和[实现设计](../history/design/eengine-vegetation-implementation-2026-11.md)；用户确认 D1–D4，其余实现层决策 I1–I19 见工作线决策记录。
 - 下一步：M0-1、M0-2。
 
 ## M0-1：存 stash（2026-11-23）
@@ -119,3 +119,10 @@ verifies:
 - plantScale 隔离：物种包 +0.41%、首帧 +0.07%、cell 包不变（基线 2.15，8d638781）；test-node 多出的 1 条是已知 flaky offline-catalog（native-cooker-temp）。
 - D5：voxel-budget.mjs 在 Pine 18,459 个顶层单位、8 视角代理割：最差 6,395,886 砖（判据 ≤ 50 万），三角形/砖 0.15–0.74（判据 ≥ 4）→ 去掉体素层（决定 27），M3 删除。
 - M1 闭合核对表与遗留清单写进工作线；M2 暂停等待用户指示。
+
+## 2026-11-25 文档：合并为单一设计并重写工作线
+
+- 架构设计与实现设计合并为 docs/design/eengine-vegetation-2026-11.md，旧两份移入 docs/history/design/。
+- 工作线按模板重写：状态一屏、M0/M1 一行一步带哈希、新增 M2-0 评审修复（证据为本地评审报告，未入库）、M3 标删除。
+- 决策压缩为一行一条，(11)–(27) 链接 OEGPACK 7 规格；待验证问题重编号，去掉已关闭与体素项。
+- 检查：未跑（只改文档）。test:node 基线 pass 1113 / fail 119，新增 1 条 web-cook-wasm-artifact 收据过期。

@@ -3,7 +3,7 @@ id: specs/oegpack-7
 state: current
 verifies:
   files:
-    - docs/design/eengine-vegetation-architecture-2026-11.md
+    - docs/design/eengine-vegetation-2026-11.md
     - docs/workstreams/vegetation.md
     - engine/tools/asset-core/include/eengine_asset/OegPackFormat.h
     - engine/tools/asset-core/include/eengine_asset/GeometryCooker.h
@@ -45,7 +45,7 @@ verifies:
 
 # OEGPACK 7 格式
 
-从 [植被实现设计](../design/eengine-vegetation-implementation-2026-11.md) 拆出；格式事实只记在本页。
+从植被实现设计（现为 [历史文档](../history/design/eengine-vegetation-implementation-2026-11.md)）拆出；当前设计见 [植被设计](../design/eengine-vegetation-2026-11.md)；格式事实只记在本页。
 
 
 所有多字节字段都是小端。下表里的"偏移"是相对记录起点的字节偏移。

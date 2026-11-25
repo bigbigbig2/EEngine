@@ -1,5 +1,5 @@
 // OEGPACK 7 vegetation section (§3.7–§3.8) and Release side tables (§3.10).
-// Contract: docs/design/eengine-vegetation-implementation-2026-11.md.
+// Contract: docs/design/eengine-vegetation-2026-11.md.
 // C++ mirror: engine/tools/asset-core/include/eengine_asset/VegetationFormat.h.
 import { decodeFloat16, encodeFloat16 } from "../../core/Float16.js";
 
