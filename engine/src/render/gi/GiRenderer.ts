@@ -3,6 +3,7 @@ import { GI_SCREEN_STAGES } from "../../shaders/gi/gi_screen.js";
 import { GI_WORLD_LIGHTING_STAGES } from "../../shaders/gi/gi_world_lighting.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
 import type { GpuRenderWorldRuntime } from "../../gpu/GpuRenderWorld.js";
+import type { GpuNativeMaterialPublication } from "../../gpu/GpuNativeMaterialPublication.js";
 import type { GPULightCollection } from "../../gpu/LightDatabase.js";
 import type { VirtualGeometryResidency } from "../../gpu/VirtualGeometryResidency.js";
 import type { ResourceHandle } from "../../gpu/ResourceAccounting.js";
@@ -50,6 +51,8 @@ export interface GiRendererFrame {
   readonly screen: GiScreen | null;
   readonly pipelines: ScreenPipelinesHandle | null;
   readonly capture: GiWorldLightingCapture;
+  /** Native material publication the card capture evaluates; null without a Native scene. */
+  readonly materials: GpuNativeMaterialPublication | null;
   readonly serial: number;
   readonly camera: {
     readonly position: readonly [number, number, number];
@@ -190,6 +193,21 @@ export class GiRenderer {
   private responseFrame = -1;
 
   /** Detects a lighting event once per frame; returns whether this frame responds to one. */
+  /** Native publication for the card capture. A new scene snapshot (revision) always
+   * builds a new publication; the revision, not object identity, drives card invalidation. */
+  private materials(input: GiRendererFrameInput): GpuNativeMaterialPublication | null {
+    const scene = input.runtime.nativeMaterials;
+    const revision = scene?.revision ?? 0;
+    if (revision !== this.materialRevision) {
+      this.materialRevision = revision;
+      this.world?.surfaceCache?.invalidateMaterials();
+    }
+    if (scene === null || revision === 0) return null;
+    return scene.publication;
+  }
+
+  private materialRevision = 0;
+
   private lightingResponse(input: GiRendererFrameInput): boolean {
     if (this.responseFrame !== input.frameIndex) {
       this.responseFrame = input.frameIndex;
@@ -301,6 +319,7 @@ export class GiRenderer {
       );
     }
     this.schedule();
+    const materials = this.materials(input);
     const response = this.lightingResponse(input);
     const screen = active ? state.screen : null;
     return Object.freeze({
@@ -313,6 +332,7 @@ export class GiRenderer {
       screen,
       pipelines: active ? this.pipelines : null,
       capture,
+      materials,
       serial: input.frameIndex,
       camera: {
         position,

@@ -330,6 +330,15 @@ export class GiSurfaceCache extends GiGpuOwner {
     this.#writeTables();
   }
 
+  /** Material publication changed: every card is re-captured (pending), none is evicted. */
+  invalidateMaterials(): void {
+    // A plan prepared against the old publication is invalidated too.
+    for (const card of this.#plan?.cards ?? []) card.lastCaptureFrame = -1;
+    if (this.#cards.length === 0) return;
+    for (const card of this.#cards) card.lastCaptureFrame = -1;
+    this.#writeTables();
+  }
+
   #writeTables(): void {
     const table = new ArrayBuffer(Math.max(16, this.#cards.length * GI_CARD_RECORD_BYTES));
     const f32 = new Float32Array(table);
