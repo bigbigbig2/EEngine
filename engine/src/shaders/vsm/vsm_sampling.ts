@@ -671,6 +671,6 @@ export function vsmFilterNoiseWgsl(_noiseWordOffset = "vsm_constants.identity.w"
   return "";
 }
 
-export const VSM_FILTER_NOISE_WGSL = vsmFilterNoiseWgsl();
+const VSM_FILTER_NOISE_WGSL = vsmFilterNoiseWgsl();
 
 export const VSM_SAMPLING_WGSL = vsmSamplingWgsl();

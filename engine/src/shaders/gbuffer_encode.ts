@@ -8,7 +8,7 @@ import {
 } from "../gpu/GpuComputeMaterialAbi.js";
 
 /** Pipeline-overridable constant used by the M6 candidate normal layout. */
-export const GBUFFER_NORMAL_MAX_VALUE_OVERRIDE = GPU_SHADING_SURFACE_NORMAL_OVERRIDE_NAME;
+const GBUFFER_NORMAL_MAX_VALUE_OVERRIDE = GPU_SHADING_SURFACE_NORMAL_OVERRIDE_NAME;
 
 export const GBUFFER_ENCODE_WGSL = /* wgsl */ `
 override ${GBUFFER_NORMAL_MAX_VALUE_OVERRIDE}: f32 = ${GPU_SHADING_SURFACE_NORMAL_ENCODING.maxValue}.0;

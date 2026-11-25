@@ -2,7 +2,7 @@ import { GI_WORLD_STORE_WGSL } from "../../render/gi/GiV3Abi.js";
 
 /** Binding declarations for a world store consumer. Names are fixed because the
  * trace/sample library below addresses them directly. */
-export interface GiWorldBindingLayout {
+interface GiWorldBindingLayout {
   readonly group: number;
   /** Uniform GiWorldParams. */
   readonly params: number;

@@ -5,7 +5,7 @@ import { SSSR_COMMON_WGSL } from "./sssr_common.js";
 import { NATIVE_ENVIRONMENT_SAMPLE_WGSL } from "../native/native_environment_sample.js";
 
 // AMD MIT: ffx_sssr_intersect.h::SampleGGXVNDF (Heitz 2018).
-export const SSSR_VNDF_WGSL = /* wgsl */ `
+const SSSR_VNDF_WGSL = /* wgsl */ `
 fn sssr_sample_ggx_vndf(view: vec3f, alpha: f32, random: vec2f) -> vec3f {
   let vh = normalize(vec3f(alpha * view.xy, view.z));
   let lensq = dot(vh.xy, vh.xy);

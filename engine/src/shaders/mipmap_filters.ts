@@ -68,7 +68,7 @@ fn debug_group_size(value: f32, b: f32, c: f32) -> f32 {
 }
 `;
 
-export const MIPMAP_FILTER_LINEAR_WGSL = /* wgsl */ `
+const MIPMAP_FILTER_LINEAR_WGSL = /* wgsl */ `
 ${MIPMAP_BINDINGS}
 
 @fragment
@@ -77,7 +77,7 @@ fn main(@location(0) uv: vec2f) -> @location(0) vec4f {
 }
 `;
 
-export const MIPMAP_FILTER_LINEAR_NORMAL_WGSL = /* wgsl */ `
+const MIPMAP_FILTER_LINEAR_NORMAL_WGSL = /* wgsl */ `
 ${MIPMAP_BINDINGS}
 
 @fragment
@@ -90,7 +90,7 @@ fn main(@location(0) uv: vec2f) -> @location(0) vec4f {
 }
 `;
 
-export const MIPMAP_FILTER_MAGIC_BASE_WGSL = /* wgsl */ `
+const MIPMAP_FILTER_MAGIC_BASE_WGSL = /* wgsl */ `
 ${MIPMAP_BINDINGS}
 ${UV_TO_TEXEL}
 
@@ -142,7 +142,7 @@ fn main(@location(0) uv: vec2f) -> @location(0) vec4f {
 }
 `;
 
-export const MIPMAP_FILTER_MITCHELL_WGSL = /* wgsl */ `
+const MIPMAP_FILTER_MITCHELL_WGSL = /* wgsl */ `
 ${MIPMAP_BINDINGS}
 ${UV_TO_TEXEL}
 ${BC_CUBIC}
@@ -184,7 +184,7 @@ fn main(@location(0) uv: vec2f) -> @location(0) vec4f {
 }
 `;
 
-export const MIPMAP_FILTER_MKS_2021_WGSL = /* wgsl */ `
+const MIPMAP_FILTER_MKS_2021_WGSL = /* wgsl */ `
 ${MIPMAP_BINDINGS}
 ${UV_TO_TEXEL}
 
@@ -243,7 +243,7 @@ fn main(@location(0) uv: vec2f) -> @location(0) vec4f {
 }
 `;
 
-export const MIPMAP_FILTER_MAGIC_SHARP_WGSL = /* wgsl */ `
+const MIPMAP_FILTER_MAGIC_SHARP_WGSL = /* wgsl */ `
 ${MIPMAP_BINDINGS}
 
 fn add_children(distance: i32) -> f32 {
@@ -281,7 +281,7 @@ fn main(
 }
 `;
 
-export const MIPMAP_FILTER_CATMULL_ROM_WGSL = /* wgsl */ `
+const MIPMAP_FILTER_CATMULL_ROM_WGSL = /* wgsl */ `
 ${MIPMAP_BINDINGS}
 ${UV_TO_TEXEL}
 ${BC_CUBIC}
@@ -323,7 +323,7 @@ fn main(@location(0) uv: vec2f) -> @location(0) vec4f {
 }
 `;
 
-export const MIPMAP_FILTER_WRONSKI_2021_WGSL = /* wgsl */ `
+const MIPMAP_FILTER_WRONSKI_2021_WGSL = /* wgsl */ `
 ${MIPMAP_BINDINGS}
 ${UV_TO_TEXEL}
 

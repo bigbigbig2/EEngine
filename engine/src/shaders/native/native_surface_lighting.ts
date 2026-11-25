@@ -2,7 +2,7 @@ import { GPU_INSTANCE_FLAGS } from "../../gpu/GpuInstanceAbi.js";
 import { atmosphereRuntimeWgsl } from "../atmosphere/runtime.js";
 import { cloudBindingsWgsl } from "../clouds.js";
 
-export interface NativeSurfacePhysicalSunProvider {
+interface NativeSurfacePhysicalSunProvider {
   /** PhysicalEnvironmentRuntime.parameters; the existing 64-byte uniform. */
   readonly parameters: GPUBuffer;
 }

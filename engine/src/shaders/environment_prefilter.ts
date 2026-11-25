@@ -2,8 +2,8 @@
  * FX-03 environment convolution. The mathematical invariants come from
  * Filament CubemapIBL.cpp; octahedral storage is an engine/WebGPU adaptation.
  */
-export const ENVIRONMENT_PREFILTER_WORKGROUP_SIZE = 8;
-export const ENVIRONMENT_SPECULAR_SAMPLE_COUNT = 128;
+const ENVIRONMENT_PREFILTER_WORKGROUP_SIZE = 8;
+const ENVIRONMENT_SPECULAR_SAMPLE_COUNT = 128;
 export const ENVIRONMENT_DIFFUSE_SAMPLE_COUNT = 256;
 
 export const ENVIRONMENT_PREFILTER_WGSL = /* wgsl */ `

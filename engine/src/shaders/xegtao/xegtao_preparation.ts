@@ -5,7 +5,7 @@
  */
 import { XE_GTAO_PREP_UNIFORM_WGSL } from "../../render/ao/XeGtaoPreparationAbi.js";
 
-export const XE_GTAO_EDGES_WGSL = /* wgsl */ `
+const XE_GTAO_EDGES_WGSL = /* wgsl */ `
 fn xe_edges(center: f32, left: f32, right: f32, top: f32, bottom: f32) -> vec4f {
   let delta = vec4f(left, right, top, bottom) - vec4f(center);
   let lr = (delta.y - delta.x) * 0.5;

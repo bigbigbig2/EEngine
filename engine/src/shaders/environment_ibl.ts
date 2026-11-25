@@ -5,8 +5,8 @@
 import { PACKED_CAMERA_TYPE } from "./packed_camera.js";
 import { GPU_SHADING_SURFACE_NORMAL_WGSL } from "../gpu/GpuComputeMaterialAbi.js";
 
-export const ENVIRONMENT_BACKGROUND_FORMAT = "rgba16float" as const;
-export const IBL_DIFFUSE_FORMAT = "rgba16float" as const;
+const ENVIRONMENT_BACKGROUND_FORMAT = "rgba16float" as const;
+const IBL_DIFFUSE_FORMAT = "rgba16float" as const;
 
 export const OCTAHEDRAL_MAPPING_WGSL = /* wgsl */ `
 ${GPU_SHADING_SURFACE_NORMAL_WGSL}
@@ -67,7 +67,7 @@ fn bilinear_weights(fraction: vec2f) -> vec4f {
 }
 `;
 
-export const OCTAHEDRAL_SAMPLE_WGSL = /* wgsl */ `
+const OCTAHEDRAL_SAMPLE_WGSL = /* wgsl */ `
 ${OCTAHEDRAL_MAPPING_WGSL}
 fn sample_octahedral_bilinear(
   source: texture_2d<f32>,
@@ -120,7 +120,7 @@ fn sample_prefiltered_environment(
 }
 `;
 
-export const FULLSCREEN_TRIANGLE_WGSL = /* wgsl */ `
+const FULLSCREEN_TRIANGLE_WGSL = /* wgsl */ `
 const FULLSCREEN_POSITIONS = array<vec2f, 3>(
   vec2f(-1.0, -1.0),
   vec2f( 3.0, -1.0),
@@ -142,7 +142,7 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> FullscreenVertexOutput {
 }
 `;
 
-export const ENVIRONMENT_BACKGROUND_WGSL = /* wgsl */ `
+const ENVIRONMENT_BACKGROUND_WGSL = /* wgsl */ `
 ${PACKED_CAMERA_TYPE.wgsl_declaration}
 
 struct PipelineCacheKey {
@@ -185,7 +185,7 @@ fn fs_main(
 }
 `;
 
-export const IBL_DIFFUSE_WGSL = /* wgsl */ `
+const IBL_DIFFUSE_WGSL = /* wgsl */ `
 @group(0) @binding(0) var count: texture_2d<u32>;
 @group(0) @binding(1) var radix: texture_2d<f32>;
 @group(0) @binding(2) var sec_radix_passes: texture_2d<f32>;

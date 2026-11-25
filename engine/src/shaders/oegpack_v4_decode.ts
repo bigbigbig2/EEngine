@@ -9,7 +9,7 @@ import {
  * Workgroup: 1x1x1. Access: read-only ABI words and one invocation-owned output.
  * Atomics: none. Capability: WebGPU core.
  */
-export const OEGPACK_V4_DECODE_WORKGROUP_SIZE = 1;
+const OEGPACK_V4_DECODE_WORKGROUP_SIZE = 1;
 
 export const oegPackV4DecodeWgsl = /* wgsl */ `
 const HIERARCHY_WORDS: u32 = ${OEGPACK_V4_HIERARCHY_STRIDE / 4}u;
