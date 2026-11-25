@@ -15,6 +15,10 @@
 2. 只依赖页大小 / 层级 / 组头 / asset 步长的约 18 个 GeometryAbiV4 消费方不迁：V5 与 V4 这些字节相同（OegPackV7 自身复用 `decodeGroupHeaderV4`/`decodeHierarchyNodeV4`）。改名属 P1-5 删除 V4 时一并处理。
 3. `geometryAssemblyDescriptor` 默认仍为 6：`offline-assembled-geometry.mjs`（resume-publication 路径）不传 packFormat、按 V6 单 blob 域读；改默认会静默改变其语义。
 
+## 停止点（需上级决定）
+
+`engine/tests/oracle/geometry-differential-corpus.test.mjs` 第 263–278 行：最细 cut 三角形按 f32 位置与源三角形**精确**多重集比对。V5 位置量化（步长 0.125 mm ÷ 最大缩放），迁 V7 后位置不再与源逐位一致；迁移需把源也按同一步长量化后比对，或改为容差比对——属于改变/放宽断言，按授权停下。备选：(a) 源侧按 `decodeQuantizedPositionV5` 同步量化后仍精确比对（推荐：断言强度不变，只换参照）；(b) 保留 V6 对照到 P1-5。
+
 ## 剩余
 
 - `offline-assembled-geometry.mjs` resume 路径迁 V7（域按 V4+V5 两个 blob，传 packFormat 7）。
