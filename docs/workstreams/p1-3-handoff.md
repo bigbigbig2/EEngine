@@ -85,3 +85,11 @@
 - 剩余清单 2/3/5/6/7 未开始。
 - 追加诊断（8bd9d0df 之后）：view-geometry-coverage 几乎无像素的根因已定位——shaders/resident_geometry.ts 第 17 行 resident_position 仍按 V4 SoA float32（x/y/z 各 count 个 u32）读位置；resident_normal（第 39 行起，偏移 count*12）及其后的 uv/tangent/optional 流同样是 V4 顶点块布局。V5 顶点块为 u16 xy（offset 0）+ 法线（4）+ 可选流（8 起，每流 4）+ u16 z（position_z_offset）+ wide 高位，位置 = (origin + offset) * 2^step（参考实现 geometry_source_decode_v5.ts frame_vertex_position_v5 / geometry_v5_format / geometry_v5_high_offset）。ResidentCluster（gpu/ResidentClusterAbi.ts，20 字）没有 position_origin / step / wide 标志字段。
   - 下一步（体量大，未开始）：ResidentCluster 增加 originXYZ、step、wide 字段（RESIDENT_CLUSTER_WORDS 20→24 或复用 format 位），找到写 resident cluster 堆的生产者（git grep RESIDENT_CLUSTER_OFFSETS）从 V5 meshlet 头（positionOrigin @44、flags）与格式记录（step @12）填入；resident_geometry.ts 的 position/normal/uv/tangent 全部改为 V5 布局并复用 geometry_source_decode_v5.ts 的解码（不写第二份）；然后重跑 view-geometry-coverage、view-geometry-cluster-recovery、m3-virtual-geometry-culling（m3 卡 refining 很可能同源）。
+
+## 本轮（098b4275 之后）驻留顶点读取迁 V5 —— 剩余清单 1、2 完成
+
+- 5a66e2f6：ResidentCluster 20→24 字（positionOrigin 20..22 i32、positionStep 23 i32；wide 用既有 flags bit5），CPU/WGSL 同步；ResidentClusterPage 从 V5 meshlet 头/格式记录填充；resident_geometry.ts 位置/法线/uv/切线/颜色改调 geometry_source_decode_v5.ts（geometry_v5_word 经 private resident_v5_bank 适配），删除 V4 SoA float32 读取。法线锥输入由交错 xyz 转 SoA（ccacfc43 引入的契约测试基线失败，已修）。三角形夹具 geometry-product-fixture.mjs 迁 V5 页。
+- 后续提交：ResidentClusterHeap/VirtualGeometryResidency 的 rows.length/20 → RESIDENT_CLUSTER_WORDS；resident-attribute-decode-gpu 夹具迁 V5（含 wide、两种切线符号）；coverage 与 m3 参考光栅按 V5 同规则量化源位置（共享 tests/helpers/v5-position-quantize.mjs，方案 a，断言强度不变）；m3 第 238 行诊断已移除。
+- GPU oracle（nvidia turing）全部 PASS：view-geometry-coverage、view-geometry-cluster-recovery、m3-virtual-geometry-culling、gi-sdf-world、gi-v3-world、gi-v3-trace、geometry-source-decode-v5、product-attribute-decode。
+- 决策待写入：ResidentCluster 布局 80→96 B（新增 origin/step 字，不复用 format 位：step 为 i8 范围但 origin 需 3×i32，无空位）；参考光栅量化同方案 a。
+- 下一步：剩余清单 3（geometry-reconstruction-cornell，AssetRelease.ts:641），然后 4（generate-geometry-transport-gpu.mjs 迁 V7）。
