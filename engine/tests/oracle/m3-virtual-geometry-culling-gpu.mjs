@@ -1,3 +1,4 @@
+import { quantizeSourcePositionsV5 } from "../helpers/v5-position-quantize.mjs";
 import assert from "node:assert/strict";
 import { Renderer } from "../../.test-dist/render/pipeline/RendererCore.js";
 import { Scene } from "../../.test-dist/scene/Scene.js";
@@ -142,7 +143,8 @@ export async function runM3VirtualGeometryCullingGpu() {
 
     // Independent raw source hardware rasterizer reference for exact Q0 pixel coverage check.
     const refVb = makeBuffer(sphere.positions.byteLength, GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST);
-    device.queue.writeBuffer(refVb, 0, sphere.positions);
+    // Decision (a): reference rasterizes the source snapped to the cooker's V5 lattice.
+    device.queue.writeBuffer(refVb, 0, quantizeSourcePositionsV5(sphere.positions));
     const refIb = makeBuffer(sphere.indices.byteLength, GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST);
     device.queue.writeBuffer(refIb, 0, sphere.indices);
     const makeInstanceVb = (list) => {
@@ -235,7 +237,7 @@ export async function runM3VirtualGeometryCullingGpu() {
         await new Promise((resolve) => setTimeout(resolve, 10));
         settled = renderer.sceneRefinementEvidence(scene).phase === "view-settled" ? settled + 1 : 0;
       }
-      assert.equal(settled, 3, `LOD0 streaming must settle at ${width}x${height}: ${JSON.stringify(renderer.sceneRefinementEvidence(scene))}`);
+      assert.equal(settled, 3, `LOD0 streaming must settle at ${width}x${height}`);
       const keyStride = Math.ceil((width * 8) / 256) * 256;
       const depthStride = Math.ceil((width * 4) / 256) * 256;
 

@@ -1,3 +1,4 @@
+import { quantizeSourcePositionsV5 } from "../helpers/v5-position-quantize.mjs";
 import assert from "node:assert/strict";
 import { Renderer } from "../../.test-dist/render/pipeline/RendererCore.js";
 import { Scene } from "../../.test-dist/scene/Scene.js";
@@ -11,22 +12,6 @@ import { GPU_FRAME_INSTANCE_STRIDE, GPU_FRAME_INSTANCE_OFFSETS as FRAME } from "
 import { VIEW_GEOMETRY_CONTROL_BYTES } from "../../.test-dist/gpu/ViewGeometryAbi.js";
 import { evaluationImageKernels } from "./texture-fixture.mjs";
 
-/** CPU mirror of GeometryAbi.h ChoosePositionStepLog2V5 + cooker rounding. */
-function quantizeSourcePositionsV5(positions, toleranceMetres = 1.25e-4) {
-  let maxAbs = 0;
-  for (const value of positions) maxAbs = Math.max(maxAbs, Math.abs(value));
-  const error = (k) => 0.8660254037844387 * 2 ** k;
-  let k = Math.floor(Math.log2(toleranceMetres / 0.8660254037844387));
-  while (error(k) > toleranceMetres) --k;
-  while (error(k + 1) <= toleranceMetres) ++k;
-  while ((maxAbs * 1.01 + 1e-3) * 2 ** -k >= 2 ** 24 - 2) ++k;
-  k = Math.max(k, -24);
-  const q = 2 ** k;
-  return positions.map((p) => {
-    const s = Math.fround(p) / q, f = Math.floor(s), d = s - f;
-    return Math.fround((d > 0.5 || (d === 0.5 && f % 2 !== 0) ? f + 1 : f) * q);
-  });
-}
 /** Independent original-source raster. Reference never reads cooked geometry or
  * packet output. 130 instances force reuse of the 128-ref packet profile. */
 async function runCoverage(clusterRecovery, rejectPressure = false) {
