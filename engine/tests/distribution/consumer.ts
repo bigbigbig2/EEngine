@@ -146,8 +146,8 @@ export async function runDistributionConsumer() {
     check(Number(renderer.frame_count) === 3, "textured native frame must submit");
     await renderer.device.queue.onSubmittedWorkDone();
     check(errors.length === 0, errors.join("\n"));
-    // Installed-package GI exercises the voxel world build (WorldRay source/
-    // material bindings), screen probes and the public settings API.
+    // Installed-package GI exercises the mesh SDF world (clipmap composition
+    // and sphere trace), screen probes and the public settings API.
     const giMaterial = new StandardMaterial();
     giMaterial.diffuse_color.set(0.7, 0.3, 0.1, 1);
     const giMesh = Mesh.from(new BoxGeometry(2, 2, 2), giMaterial);

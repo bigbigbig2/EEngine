@@ -1,21 +1,21 @@
 import { GPU_INSTANCE_RECORD_WGSL } from "../gpu/GpuInstanceAbi.js";
-import { WORLD_RAY_INSTANCE_WGSL } from "../render/rayquery/WorldRayAbi.js";
+import { GEOMETRY_QUERY_INSTANCE_WGSL } from "../gpu/GeometryQueryInstanceAbi.js";
 
 /** Shared affine truth. Bounds are computed once, independent of AS shards. */
 export function geometryQueryTransformsWgsl(): string {
   return /* wgsl */ `
 ${GPU_INSTANCE_RECORD_WGSL}
-${WORLD_RAY_INSTANCE_WGSL}
+${GEOMETRY_QUERY_INSTANCE_WGSL}
 @group(0) @binding(0) var<storage, read> source: array<EEngineInstanceRecord>;
 @group(0) @binding(1) var<storage, read> identities: array<vec4u>;
-@group(0) @binding(2) var<storage, read_write> output: array<WorldRayInstance>;
+@group(0) @binding(2) var<storage, read_write> output: array<GeometryQueryInstance>;
 @group(0) @binding(3) var<storage, read_write> bounds: array<vec4f>;
 @compute @workgroup_size(128)
 fn main(@builtin(global_invocation_id) id: vec3u) {
   if (id.x >= arrayLength(&source)) { return; }
   let instance = source[id.x];
   let lineage = identities[id.x];
-  var result: WorldRayInstance;
+  var result: GeometryQueryInstance;
   var low = vec3f(0.0);
   var high = vec3f(0.0);
   var valid = eengine_instance_active(instance) && eengine_instance_virtual_geometry(instance) &&

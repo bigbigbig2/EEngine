@@ -790,8 +790,8 @@ export async function runNativeSurfaceProductionGpuOracle(
           "Scheduled query coverage did not reach the ordinary frame publication"
         );
       }
-      // Inline WorldRay source/material/unknown/fence behavior now belongs to
-      // the GI world oracles; this raster oracle retains full query-page streaming.
+      // GI world source/fence behavior belongs to the GI world oracles;
+      // this raster oracle retains full query-page streaming.
       await tick();
     }
     const initialization = renderer.initializationEvidence(scene);
