@@ -66,3 +66,20 @@
   - 所需工作：Web cooker 的分页 plan/producePage（及 builder）路径输出 V5 页（C++ cooker 侧 + ABI 版本），再经 D:\shu\emsdk 用 ngine/tools/publish-web-geometry-cooker.mjs 重建 WASM、刷新 source.json（仍列 GeometryLayoutV4.generated.h，已确认过期）。这是剩余清单第 4 步，且是第 5 步所有基于 Web cook 的 GPU oracle（gi-sdf-world、gi-v3-world 等）的前置。
   - 下一步：读 ngine/tools/asset-core 下 Web cook 的 plan/page 入口（engine_web_geometry_cook_plan 的 C++ 实现）确认其页编码是否已有 V5 分支；若无，需新增 V5 分页输出——这是格式/ABI 变更，体量大。
 - 剩余清单 2、3、4、5、6、7 未开始（除上述诊断）。
+本轮（e838f02b 之后）Web 分页 cook 切 V5
+
+- 根因已逐行核实（与推断一致）：WebGeometryCookerAbi.cpp 分页路径 AppendCanonicalWindow 用 CookGeometryAssetV4、FinishBuilder 用 PlanDecodedGeometryProductV1，只出 V4 页；只有整包 cook_v5_pack 走 V5。
+- 87d402d7：Web cooker 分页 plan/producePage/builder 改为 CookGeometryAssetV5 + 新导出的 PlanDecodedGeometryProductV5 / MaterializeDecodedGeometryPageV5（DecodedGeometryProduct.h/.cpp，与 PackDecodedGeometryProductV5 共用同一打包核心，PackDecodedGeometryProductV5 改为调用 MaterializeDecodedGeometryPageV5，没有第二份编码）。SDF 叶切仍取同一 domain 的未量化 V4 cook（决策 28 方案 1）。recipeHash = V5 产品配方（step 0）。配方字 76 = V5 位置步长 i32（0 = 自动：ChoosePositionStepLog2V5(1.25e-4, extent*1.01+1e-3)，与原生 canonical 规则一致；否则 [-40,-1]）。ABI 13→14（cpp kAbiVersion、TS WEB_GEOMETRY_COOKER_ABI_VERSION、encodeWebGeometryCookRecipeV1 新增 positionStepLog2 参数默认 "auto"、publish 脚本 abiVersion 14 并加入 geometry-layout-v5.json）。用 D:\shu\emsdk 重建两套 WASM 并刷新 source.json。
+  - source.json 仍列 GeometryLayoutV4.generated.h：不是过期——GeometryAbi.h 第 3 行仍 include 它，脚本按目录收集，真实输入。未删除。
+  - 原生 cooker 未重建（asset-core 共享源 DecodedGeometryProduct.cpp 有改动，但对原生 V7 输出字节不变：PackDecodedGeometryProductV5 只是抽出函数）。原生重建 + 字节对比未做。
+- 9ea6d9ea：GeometryControlIndex.ts 第 92 行 G5 cluster 头偏移硬编码 44 → GEOMETRY_V5_MESHLET_HEADER_BYTES。
+- 61392df2：shaders/view_geometry_selection.ts 第 381 行细化读取 meshlet 头步长 44 → 56（refineGroupId 偏移 V4/V5 同为 12）。修前 m3 每帧 status=1。
+- m3-virtual-geometry-culling-gpu.mjs 第 238 行断言消息附加 sceneRefinementEvidence（只加诊断信息，断言不变）。
+- GPU oracle（nvidia turing）：PASS gi-sdf-world（frames 11, publishedBricks 654）、geometry-source-decode-v5（maxError 5.96e-8）、gi-v3-world（checked 47952, maxNearError 0.205）、gi-v3-trace、product-attribute-decode。
+- FAIL（待查，均为 Web cook 切 V5 后暴露的 V4 残留消费方，按“会让现有功能回退”属停止点）：
+  - m3-virtual-geometry-culling：phase 停在 refining、vsmValid=false，30 s 未 view-settled。
+  - view-geometry-coverage / view-geometry-cluster-recovery：view-geometry-coverage-gpu.mjs 第 180 行 assert.ok(pixels > 1000) 失败（几乎无像素）。virtual_geometry_product.ts 已用 V5 布局；下一步查 GeometryTraversalPlan.ts（第 6-13 行仍从 GeometryAbiV4 导入 hierarchy 辅助）、VirtualGeometryResidency.ts 第 24 行、oegpack_v4_decode.ts 的使用者、resident 顶点拉取着色器的顶点格式（V4 float32 位置 vs V5 量化）。
+  - geometry-reconstruction-cornell：AssetRelease.ts 第 641 行 Release metadata status/encoding mismatch（加载 .local 资源 404/403，可能是发布产物缺失，未确认是否与本改动相关）。
+  - geometry-transport：fixture 404（.local/validation/geometry-transport/ 不存在，需 tests/helpers/generate-geometry-transport-gpu.mjs 迁 V7 后生成，剩余清单第 4 项）。
+- 未跑：C++ WebGeometryCookerAbiTest（kTestAbiVersion 仍为 12，配方 fixture digest 会变，需迁）、check:quick、node tools/test-node.mjs、test:distribution。
+- 剩余清单 2/3/5/6/7 未开始。
