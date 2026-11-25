@@ -29,7 +29,8 @@ verifies:
 - **没跑的检查**：P2 闭合；P2-3 之后的世界端性能基线。
 - **N1（2026-11-25）**：`GiV3*` 已改名为 `GiWorld*` / `GiClipmap*`，测试与 oracle 改为 `gi-world` / `gi-world-trace` / `gi-screen(-shaders)` / `gi-clipmap-window`，纯改名，GI oracle 全绿。
 - **R3（2026-11-25）**：S3–S6 与 T2/T3/W3 已提交，S2/W4 按决策记录维持现状；7 个 GI oracle 全过；equivalence 不再逐位一致但在门槛内（classMismatch 0.0014 < 0.002，来自 S3），快照未重冻。
-- **下一步**：查 SSSR HDR replacement 失败的来源；P2 闭合。
+- **3f（2026-11-25，`905de72d`）**：.local 事故后只重 cook Sponza，release 46 个 product 全带 SDF（productsWithoutSdf 0）。世界端不常驻的根因不是 cook，而是空闲 GPU 实例槽（Active 清零、affine 为 0）进入 SDF 实例收集，触发 `GI SDF instance transform is singular`；改为跳过非 Active 槽。修后 residentBricks 51447，worldHit 0.077、worldUnlit 0.367。GI oracle 9 项：7 过（equivalence exact，未重冻）；`gi-sun-bounce` 仍 20 项失败（R/B 31.09 vs 21.02，与世界端无关，未修）；`gi-screen` 新失败「turn converges within 8 frames」（实测 15 帧，修前该 oracle 直接抛 singular，属世界端上线后暴露）。test:node 68 项失败，均非 GI。
+- **下一步**：gi-screen 收敛帧数；sun-bounce 红墙偏色；P2 闭合性能（GI 19.6 ms 远超 3.5 ms）；Bistro 闭合待重建资产。
 - **已知代价**：屏幕外没见过的表面没有间接光（`worldUnlit` 写 0，开放问题 S1），P2 的太阳项预期低于 P1，不算回归。
 
 ## 目标与验收
@@ -64,7 +65,7 @@ verifies:
 | R1 审评修复批次 | L1 容量错误 → GI inactive；W1 保守量 0.866v；T1 最粗层待合成 → EXHAUSTED；O1 修 `sssr-production-gpu` 里的 `surfelGiEvidence` | 超过 `maxInstances` 的场景不抛错、`gi.active` = false 并带原因；薄板 0.3v 不穿透；封闭房间冷启动天空可见度为 0；sssr oracle 能跑 | ✅ `d63bac6c`；GI oracle 全过，equivalence 快照重冻结 `6b5e7c9c`；sssr oracle 能跑但 HDR 断言失败（R1 之前就有） |
 | R2 退休链清理 | 删 `world_ray_geometry.ts`、`WorldRayBindings.ts`、`GpuNativeMaterialScene` 的废字段；`WorldRayAbi` 改名；修 4 处过时注释（AS、voxel fallback、GI voxel source、SCGI） | rg 0 命中；check:quick、frame-program 契约 | ✅ `d63bac6c` + `7551ee15`（改名 `gpu/GeometryQueryInstanceAbi.ts`）；engine/ 内 0 命中，docs/ 只剩退休记录与历史文件清单 |
 | R3 屏幕 / 追踪待修项 | S2 重投影改为 2×2 取深度最接近者，或改注释；S3 visibility 的 g/b/a 复用深度匹配坐标；S4 厚度阈值移入 Settings / ABI；S5 非有限样本剔除、pdf 下限；S6 去掉每帧两处分配；T2 粗层命中阈值与降层（a6aa7cfe 完成）；T3 续追 +1 级（d3ff4d1b 完成）；W3 √ 下界证明或改 max（ddaecf3f 证明保留，剪切单实例 oracle 未补）；W4 网格截断时的保守性（核实：超 maxGridEntries 整体抛容量错误→GI inactive，不截断，已有契约测试） | 每项一条：gi-screen-equivalence 射线不变或类别占比变化可解释；W3 剪切单实例 oracle 不高估；T2 狭缝 hit.t 对解析值 | 屏幕端 ✅：S2 保持单点（决策）、S3 `44a480e5`+`6404b8f6`、S4 `00f53044`、S5 `450f1be9`、S6 `e6c41a4b`；追踪 ✅：T2 `a6aa7cfe`、T3 `d3ff4d1b`、W3 保留 √ `ddaecf3f`、W4 不截断；遗留测试已补：W3 剪切 `418fb504`、T2/T3 狭缝+续追 `fc24f9d4`（暴露续追封缝，修 `0bd9a47a`）；W4 渲染器级恢复契约未补（布局层 RangeError 已覆盖）；修复后 gi-screen-equivalence classMismatch 0.0034 > 0.002，快照待按流程重冻 |
-| P2 闭合 | Sponza + Bistro，对比 P1 闭合 | 设计「最小验证证据」的闭合口径；记录 `worldUnlit` 占比 | 未跑 |
+| P2 闭合 | Sponza + Bistro，对比 P1 闭合 | 设计「最小验证证据」的闭合口径；记录 `worldUnlit` 占比 | Sponza 已跑（`905de72d`，数字见性能页）：worldUnlit 0.367；GI P50 19.6 ms、world 0.026 ms ❌预算；走动开/关 FPS 0.46 / 0.35 ❌；天空审计 P2-3 后退役；静态 CV 0.109、flicker 0.338 ❌。Bistro 未跑：资产在 .local 事故中丢失，用户要求不重建 |
 | N1 GiV3 改名 | `GiV3*` → `GiWorld*` / `GiClipmap*`，`GiClipmapWindowPlan` 同时改名，owner 标签与 5 个测试文件名一起改，不留别名 | check:quick、gi oracle 全套 | ✅ 2026-11-25 单独提交；check:quick、GI 契约单测、gi-screen-shaders / gi-sdf-world / gi-world / gi-world-trace / gi-screen-equivalence / gi-screen / gi-toggle 全部通过 |
 | P3 | 命中点表面 / 缓存（先解决开放问题 P1、S1）；命中点直接光照采样 VSM | 先写设计；`worldUnlit` 消失，离屏亮墙参考对比 | 未开始 |
 | P4 | 屏幕端 pass 合并（目标约 7 个）与补丁复评 | `frameDispatches` 下降、equivalence 不变 | 未开始 |
@@ -100,6 +101,8 @@ verifies:
 - 2026-11-25（R3 追踪，用户授权代为决定）：T2 在 d < 2v 且更细层已合成时逐级降回细层，命中只在最细可用层确认；T3 续追改为 +1 级；W3 √ 组合经证明保留（q 为凸盒投影、表面在盒内 ⇒ 钝角，|p−s|² ≥ out² + |q−s|²，σmin 对两项都成立；审评反例中 d(q) ≤ |q−s|，不高估）；W4 网格超容量仍整体报容量错误（不截断）。理由：稳定优先，不让粗层封缝或高估距离。影响：步数小幅增加，hits 以 gi-world-trace 前后数字记录。
 - 2026-11-25（R3 屏幕，用户授权代为决定）：S2 保持单点读取（只改注释，算法不变）。理由：radiance history 只存 rgb + 线性深度，没有法线，2×2 取最近深度加法线检查要扩 capture ABI（多一张法线纹理或打包），每个屏幕命中多 3 次 load，而拒绝的命中照样走世界端，不会出错；稳定优先，等 P4 合并 pass 时和 F2-2 一起评估。S5 的 pdf 下限定为 36·pdf ≥ 0.5：probe_setup 恒混入一半均匀分布，所以这是真实下界（权重 ≤ 2）。S4 厚度属固定算法常量，放在 gi_screen.ts 的 GI_SCREEN_HIT_THICKNESS，不进用户设置。影响：S2 没有画质变化；S5 只在出现非有限样本时改变结果。
 - 2026-11-25（R3 遗留测试，用户授权代为决定）：新增狭缝 oracle 暴露 T2/T3 组合缺陷——续追从 hit.level+1 起步时降层下限是 first_level，命中在粗层确认，3 个最细 v 的缝被 level 1 的 d < v 全部封死（512/512 射线在 t≈2.4 命中，真值 ≈4.8）。改为降层下限恒为 level 0（与 T2"命中只在最细可用层确认"一致）。理由：稳定优先，续追不应重新引入 T2 修掉的封缝。影响：续追射线近表面多几次细层采样。
+
+- 2026-11-25（3f，用户授权代为决定）：SDF 实例收集跳过非 Active 槽；`examples/integrated/sponza/prepare.mjs` 在 AVIF 编码器构建记录缺失时记为 null（只作来源记录，BC cook 不用）。理由：空闲槽不是场景实例；后者是非 GI 接线的最小改动，让事故后的 Sponza cook 能跑。
 
 ## 待验证问题
 

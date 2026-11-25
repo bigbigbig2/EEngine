@@ -45,3 +45,9 @@ verifies:
 - 2026-11-25 R3 遗留测试：gi-world 加剪切+diag(3,1,0.5)+旋转单实例，110808 体素 0 高估，近表面最大低估 1.058 m（418fb504）。gi-world-trace 加 3v 狭缝：96 步 512/512 命中、0 封缝、最大 1.024 v；24 步续追前 100% exhausted、后 0%、平均 39.4 步（fc24f9d4）。狭缝暴露续追降层下限 first_level 封缝（512/512 在 t≈2.4 命中），改为 level 0（0bd9a47a）。副作用：gi-screen-equivalence classMismatch 0.0034 > 0.002 待重冻快照；gi-sun-bounce 修复前即失败（20 项）。test:node 1054/178，无 GI 失败。
 
 - 2026-11-25（gi-c4c）：闭合脚本补射线直方图、frameDispatches、SDF 上传、GI 关闭走动（6bb8ea47）。Sponza 第二轮（HEAD 6bb8ea47）：GI P50 7.12，scope 242=world_resolve 4.36 ms（89 229 pending 射线 × ≤48 步）；直方图 screenRadiance 39.3% / environmentMiss 60.8% / 世界类 0；residentBricks 0、上传 0 —— 世界 SDF 未驻留，疑为天空回归根因；frameDispatches 16（公式）对实测 15 scope；开/关 FPS 0.67 / 0.46；走动 rebuilds 16/33 全 window、fullRebuilds 0。P2 未闭合。test:node 1056/178，无 GI 失败。
+
+## 2026-11-25 3f：Sponza 重建与世界端接线
+
+- 事故：上一块 `git worktree remove --force` 穿过 junction 删掉主仓库 .local/assets 与 .local/audit。重建范围：只重 cook Sponza，并 fetch extreme-web-asset 源（Spark kernel，只克隆不构建）；其他资产不重建。
+- Sponza release 46 个 product 全带 SDF；世界端不常驻根因为空闲实例槽零 affine 触发 singular，修为跳过非 Active 槽（`905de72d`）。residentBricks 51447，worldHit 0.077。
+- oracle：7/9 过；sun-bounce 20 项照旧失败（非世界端根因）；gi-screen 收敛 15 帧 > 8（修前直接抛错）。test:node 68 失败、无 GI。

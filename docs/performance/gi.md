@@ -496,3 +496,13 @@ V4 的数字不能用：不写反馈时页面得不到使用标记，截图清�
 - 走动重建：arcade rebuilds 16、atrium 33，原因全为 `window`，fullRebuilds 0，composedRowsSubmitted 2 304 / 4 752，maxRebuildMs 4.28 —— 走动只有窗口增量重建，无整份重建；长帧不由重建造成（GI 关后 atrium 长帧近 0，长帧来自 GI 常驻成本）。
 - 稳定性：static CV 0.004，flicker p95 0.086（重投影 0.002）；参考比 772 / 43.7 / 49.1 与上一轮相同。
 - 结论：P2 **未闭合**。门：GI P50 7.12 > 5.99 FAIL；参考比 FAIL；sky voxel/mesh 审计已退役未测；稳定性、开关、页面错误 PASS。
+
+## 2026-11-25 P2 闭合（Sponza，3f，`905de72d`，GTX 1650 Ti / Chrome 158）
+
+- SDF：residentBricks 51447，uploaded 26.3 MB，residentMips 288，products 46 / instances 103，productsWithoutSdf 0。
+- 射线直方图（146880 条/帧）：screenRadiance 0.556、worldUnlit 0.367、worldHit 0.0767、environmentMiss 0.0003、worldCached 0、worldNearest 0。
+- GI P50 19.64 ms（trace 17.80、world_resolve 0.026、denoise 0.46）；帧 GPU P50 36.1 / P95 37.3 ms。
+- 参考比（总 / 太阳 / 天空）：arcade 0.125 / 0.137 / 0.098；atrium 0.780 / 1.583 / 0.284；gallery 0.093 / 0.071 / 0.154。天空体素审计 P2-3 后退役（无数字）。
+- 走动开/关 FPS：arcade 22.27 / 48.09（0.46），atrium 16.80 / 47.49（0.35）；GI rebuilds 16 / 34，giFullRebuilds 0 / 0，最长重建 2370 ms；场景 rebuilds 12、fullRebuilds 1。
+- 稳定性：static CV 0.109，flicker p95 0.338（重投影 0.030）。
+- Bistro 未跑：资产在 .local 事故中丢失，用户要求不重建。
