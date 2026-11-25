@@ -261,6 +261,7 @@ M0、M1（含切包与 D5 判定）已落地；运行时尚未接入 OEGPACK 7�
 | 实例访问器按 `componentType` / `normalized` 解码（S2，用户授权代为决定） | 支持 float 与归一化 byte/ubyte/short/ushort（glTF 2.0 解码公式，有符号取 max(c/max,−1)）；非归一化整型拒绝 | glTF 与 EXT_mesh_gpu_instancing 允许归一化整型 ROTATION/SCALE；非归一化整型不是合法 TRS，拒绝比误读安全 |
 | stage-a `c` 行十进制兼容（M2-0-5，用户授权代为决定） | 写出用 f32 位模式 `0x????????`；读取仍接受十进制 | 稳定优先：手写测试 job 不失效。影响：位精确只对新写出的 job 成立 |
 | stage-a `c` 行拒绝 NaN / Inf（M2-0-5，用户授权代为决定） | cooker 读 `c` 行遇 NaN/Inf 报错 | 从入口挡住非法变换。影响：此前可能被静默接受的坏输入现在 cook 失败 |
+| V4 cook golden 门禁形态（M2-0-6，用户授权代为决定） | 清单 `engine/tests/fixtures/v4-cook-golden/manifest.txt` 记 4 场景（cornell / dungeon / venicemask / sponza）918 个文件的 sha256，按相对路径码元排序、LF；门禁 `engine/tests/contract/v4-cook-golden.test.mjs` 只比对、列出增删改文件；更新须显式 `node tools/v4-cook-golden.mjs --twice --update`（先证两次 cook 一致再写）；4 场景并行 cook；cooker 或场景源缺失时跳过而非失败 | 稳定优先：逐字节比对不放宽，测试永不自动重写清单；并行使门禁约 45 s，落在 test:node 单文件 90 s 预算内。影响：任何改变 V4 输出的改动都须同时提交新清单并在提交信息说明；无原生 cooker 的环境不覆盖此门禁 |
 
 ## Cost Card
 
@@ -331,7 +332,7 @@ M2 部件展开一次切换（同一单元）：V1/V2/V2b、GPU 种子、`PART_R
 - **模块检查**：`npm run check:quick`、`npm run test:node`（对照已知失败清单）、asset-core C++ 测试（`VegetationFormatV5Test`、`AssemblyDagTest`、`PositionQuantizationTest`）。
 - **离线 oracle**（每条 C++ 与 TS 双边）：PART_REF 序号越域、`maxParentError` ≠ 代理组误差、子节点数 0 的内部节点、体素位非 0、导入偏移下标、只含终端 PART_PROXY 域的无格式包（应接受）、装配 / 域 / PartProxy 表语义、逐页深度检查。
 - **卡片几何化**：每材质 IoU 与增长写进报告，不达标 cook 失败；验收覆盖 Pine 之外至少一个物种集；目标表（IoU 0.975、增长 ≤ 4 倍）按实测重新标定后写进工作线「目标与验收」。
-- **V4 输出不变**：golden 哈希清单入库，取代一次性人工比对。
+- **V4 输出不变**：golden 哈希清单入库，取代一次性人工比对（M2-0-6 已落地，见决定表）。
 - **放置还原**：stage-a 变换文本用十六进制浮点或 u32 位模式，断言位级相等（当前文本格式丢 −0，只有数值相等）。
 - **GPU oracle（M2）**：`vegetation-part-ref` 逐字段比对派生记录与 CPU 参考（含上一帧变换与法线余子式）、容量 + 1 时 `derived_dropped` = 1 且无洞无越界；首遍被拒恢复遍可见时槽号唯一；VSM 开启时主视图派生记录在 VSM 编码前后不变；transparent 派生计数为 0；`vegetation-dissolve` 每像素只有一份表示，TAA 与 FSR3 两档下溶解带像素带随机覆盖率位；最深装配 × 部件组合下 `finish_traversal` status 为 0；HZB `lastBuildCount` 每帧 1。
 - **闭合**：`validation/labs/pine-forest/forest-measure.mjs` 同机同会话一次加载、8 个视角 + 运动路径；Zorah 回归；VSM 路径另在 VSM 打开的夹具上验证（Pine 关着 VSM）。
