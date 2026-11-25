@@ -32,7 +32,7 @@ export const DATA_TYPE_BYTE_SIZE: Record<string, number> = {
   [DataType.Float64]: 8,
 };
 
-export const DATA_VIEW_GETTERS: Record<string, string> = {
+const DATA_VIEW_GETTERS: Record<string, string> = {
   [DataType.Uint8]: "getUint8",
   [DataType.Uint16]: "getUint16",
   [DataType.Uint32]: "getUint32",
@@ -45,7 +45,7 @@ export const DATA_VIEW_GETTERS: Record<string, string> = {
   [DataType.Float64]: "getFloat64",
 };
 
-export const DATA_VIEW_SETTERS: Record<string, string> = {
+const DATA_VIEW_SETTERS: Record<string, string> = {
   [DataType.Uint8]: "setUint8",
   [DataType.Uint16]: "setUint16",
   [DataType.Uint32]: "setUint32",
@@ -58,7 +58,7 @@ export const DATA_VIEW_SETTERS: Record<string, string> = {
   [DataType.Float64]: "setFloat64",
 };
 
-export function sizeOfDataType(e: string): number {
+function sizeOfDataType(e: string): number {
   const t = DATA_TYPE_BYTE_SIZE[e];
   if (t === undefined) throw new Error(`Unsupported type '${e}'`);
   return t;
@@ -71,7 +71,7 @@ export function enumKeyOf(e: Record<string, unknown>, t: unknown): string | unde
   return undefined;
 }
 
-export class CompiledFunctionKey {
+class CompiledFunctionKey {
   name: string | undefined;
   args: string[];
   body: string;
@@ -110,7 +110,7 @@ export class CompiledFunctionKey {
   }
 }
 
-export class FunctionCompiler {
+class FunctionCompiler {
   readonly cache: WeightedCache<CompiledFunctionKey, Function>;
 
   constructor() {
@@ -140,7 +140,7 @@ export class FunctionCompiler {
   static INSTANCE = new FunctionCompiler();
 }
 
-export function compileCellWriter(
+function compileCellWriter(
   e: string,
   t: number,
   n: BinaryEndiannessValue = BinaryEndianness.BigEndian,
@@ -158,7 +158,7 @@ export function compileCellWriter(
   }) as (dataView: DataView, byteOffset: number, value: unknown) => void;
 }
 
-export function compileCellReader(
+function compileCellReader(
   e: string,
   t: number,
   n: BinaryEndiannessValue = BinaryEndianness.BigEndian,
@@ -176,10 +176,10 @@ export function compileCellReader(
   }) as (dataView: DataView, byteOffset: number) => unknown;
 }
 
-export type CellReader = (dataView: DataView, byteOffset: number) => unknown;
-export type CellWriter = (dataView: DataView, byteOffset: number, value: unknown) => void;
-export type RowReader = (dataView: DataView, byteOffset: number, result: unknown[]) => void;
-export type RowWriter = (dataView: DataView, byteOffset: number, record: ArrayLike<unknown>) => void;
+type CellReader = (dataView: DataView, byteOffset: number) => unknown;
+type CellWriter = (dataView: DataView, byteOffset: number, value: unknown) => void;
+type RowReader = (dataView: DataView, byteOffset: number, result: unknown[]) => void;
+type RowWriter = (dataView: DataView, byteOffset: number, record: ArrayLike<unknown>) => void;
 
 export class TableSpec {
   readonly types: DataTypeName[] | string[];
@@ -289,7 +289,7 @@ export class TableSpec {
 
 (TableSpec.prototype as { isRowFirstTableSpec?: boolean }).isRowFirstTableSpec = true;
 
-export const tableSpecCache = new WeightedCache<string, TableSpec>({
+const tableSpecCache = new WeightedCache<string, TableSpec>({
   keyHashFunction: hashString as (k: string) => number,
 });
 
@@ -309,7 +309,7 @@ function allocTableBuffer(byteLength: number, shared = false): ArrayBuffer {
   return new ArrayBuffer(byteLength);
 }
 
-export class StructuredTable {
+class StructuredTable {
   spec: TableSpec;
   data: ArrayBuffer;
   length = 0;

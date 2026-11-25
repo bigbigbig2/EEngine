@@ -6,7 +6,7 @@ import { alignCeil, hashString } from "./memoryUtils.js";
 import { hashMix } from "./hashMix.js";
 import { arrayDeepEquals } from "./math/mathUtils.js";
 
-export function pushUnique<T>(e: T[], t: T): boolean {
+function pushUnique<T>(e: T[], t: T): boolean {
   if (e.indexOf(t) === -1) {
     e.push(t);
     return true;
@@ -14,9 +14,9 @@ export function pushUnique<T>(e: T[], t: T): boolean {
   return false;
 }
 
-export const WGSL_EXT_SUBGROUPS = "subgroups";
+const WGSL_EXT_SUBGROUPS = "subgroups";
 /** WGSL language-extension spelling; the GPUFeatureName uses hyphens instead. */
-export const WGSL_EXT_TEXTURE_FORMATS_TIER1 = "texture_formats_tier1";
+const WGSL_EXT_TEXTURE_FORMATS_TIER1 = "texture_formats_tier1";
 
 export class WebGPUType {
   get tag(): string {
@@ -104,7 +104,7 @@ export class PrimitiveType extends WebGPUType {
 
 (PrimitiveType.prototype as { isPrimitive?: boolean }).isPrimitive = true;
 
-export class AtomicType extends PrimitiveType {
+class AtomicType extends PrimitiveType {
   static override from(e: string, t: number, n: number): AtomicType {
     const r = new AtomicType();
     r.from(e, t, n);
@@ -118,7 +118,7 @@ export const WGSL_bool = PrimitiveType.from("bool", 4, 4);
 export const WGSL_i32 = PrimitiveType.from("i32", 4, 4);
 export const WGSL_u32 = PrimitiveType.from("u32", 4, 4);
 export const WGSL_f32 = PrimitiveType.from("f32", 4, 4);
-export const WGSL_f16 = PrimitiveType.from("f16", 2, 2);
+const WGSL_f16 = PrimitiveType.from("f16", 2, 2);
 export const WGSL_vec2i = PrimitiveType.from("vec2<i32>", 8, 8);
 export const WGSL_vec2u = PrimitiveType.from("vec2<u32>", 8, 8);
 export const WGSL_vec2f = PrimitiveType.from("vec2<f32>", 8, 8);
@@ -128,27 +128,27 @@ export const WGSL_vec3f = PrimitiveType.from("vec3<f32>", 16, 12);
 export const WGSL_vec4i = PrimitiveType.from("vec4<i32>", 16, 16);
 export const WGSL_vec4u = PrimitiveType.from("vec4<u32>", 16, 16);
 export const WGSL_vec4f = PrimitiveType.from("vec4<f32>", 16, 16);
-export const WGSL_mat2x2f = PrimitiveType.from("mat2x2<f32>", 8, 16);
+const WGSL_mat2x2f = PrimitiveType.from("mat2x2<f32>", 8, 16);
 export const WGSL_mat3x2f = PrimitiveType.from("mat3x2<f32>", 8, 24);
-export const WGSL_mat4x2f = PrimitiveType.from("mat4x2<f32>", 8, 32);
+const WGSL_mat4x2f = PrimitiveType.from("mat4x2<f32>", 8, 32);
 export const WGSL_mat2x3f = PrimitiveType.from("mat2x3<f32>", 16, 32);
 export const WGSL_mat3x3f = PrimitiveType.from("mat3x3<f32>", 16, 48);
-export const WGSL_mat4x3f = PrimitiveType.from("mat4x3<f32>", 16, 64);
-export const WGSL_mat2x4f = PrimitiveType.from("mat2x4<f32>", 16, 32);
-export const WGSL_mat3x4f = PrimitiveType.from("mat3x4<f32>", 16, 48);
+const WGSL_mat4x3f = PrimitiveType.from("mat4x3<f32>", 16, 64);
+const WGSL_mat2x4f = PrimitiveType.from("mat2x4<f32>", 16, 32);
+const WGSL_mat3x4f = PrimitiveType.from("mat3x4<f32>", 16, 48);
 export const WGSL_mat4x4f = PrimitiveType.from("mat4x4<f32>", 16, 64);
-export const WGSL_vec2h = PrimitiveType.from("vec2<f16>", 4, 4);
-export const WGSL_vec3h = PrimitiveType.from("vec3<f16>", 8, 6);
-export const WGSL_vec4h = PrimitiveType.from("vec4<f16>", 8, 8);
-export const WGSL_mat2x2h = PrimitiveType.from("mat2x2<f16>", 4, 8);
-export const WGSL_mat3x2h = PrimitiveType.from("mat3x2<f16>", 4, 12);
-export const WGSL_mat4x2h = PrimitiveType.from("mat4x2<f16>", 4, 16);
-export const WGSL_mat2x3h = PrimitiveType.from("mat2x3<f16>", 8, 16);
-export const WGSL_mat3x3h = PrimitiveType.from("mat3x3<f16>", 8, 24);
-export const WGSL_mat4x3h = PrimitiveType.from("mat4x3<f16>", 8, 32);
-export const WGSL_mat2x4h = PrimitiveType.from("mat2x4<f16>", 8, 16);
-export const WGSL_mat3x4h = PrimitiveType.from("mat3x4<f16>", 8, 24);
-export const WGSL_mat4x4h = PrimitiveType.from("mat4x4<f16>", 8, 32);
+const WGSL_vec2h = PrimitiveType.from("vec2<f16>", 4, 4);
+const WGSL_vec3h = PrimitiveType.from("vec3<f16>", 8, 6);
+const WGSL_vec4h = PrimitiveType.from("vec4<f16>", 8, 8);
+const WGSL_mat2x2h = PrimitiveType.from("mat2x2<f16>", 4, 8);
+const WGSL_mat3x2h = PrimitiveType.from("mat3x2<f16>", 4, 12);
+const WGSL_mat4x2h = PrimitiveType.from("mat4x2<f16>", 4, 16);
+const WGSL_mat2x3h = PrimitiveType.from("mat2x3<f16>", 8, 16);
+const WGSL_mat3x3h = PrimitiveType.from("mat3x3<f16>", 8, 24);
+const WGSL_mat4x3h = PrimitiveType.from("mat4x3<f16>", 8, 32);
+const WGSL_mat2x4h = PrimitiveType.from("mat2x4<f16>", 8, 16);
+const WGSL_mat3x4h = PrimitiveType.from("mat3x4<f16>", 8, 24);
+const WGSL_mat4x4h = PrimitiveType.from("mat4x4<f16>", 8, 32);
 export const WGSL_atomic_u32 = AtomicType.from("atomic<u32>", 4, 4);
 export const WGSL_atomic_i32 = AtomicType.from("atomic<i32>", 4, 4);
 

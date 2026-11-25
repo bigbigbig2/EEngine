@@ -2,8 +2,8 @@
  * 信号系统：管理回调注册、单次监听、静默派发以及派发期间的安全移除。
  */
 
-export type SignalHandler<T = void> = (payload: T) => void;
-export type ChangeSignalHandler = Function;
+type SignalHandler<T = void> = (payload: T) => void;
+type ChangeSignalHandler = Function;
 
 export class Signal<T = void> {
   private readonly handlers = new Set<SignalHandler<T>>();

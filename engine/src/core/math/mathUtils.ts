@@ -10,7 +10,7 @@ export function clamp01(e: number): number {
   return e < 0 ? 0 : e > 1 ? 1 : e;
 }
 
-export function roughlyEqual(e: number, t: number, n = 1e-7): boolean {
+function roughlyEqual(e: number, t: number, n = 1e-7): boolean {
   return Math.abs(e - t) <= n;
 }
 
@@ -19,10 +19,10 @@ export function lerp(e: number, t: number, n: number): number {
 }
 
 export const DEG2RAD = Math.PI / 180;
-export const MATH_EPS = 1e-7;
+const MATH_EPS = 1e-7;
 export const TWO_PI = 2 * Math.PI;
 
-export function hypot4(e: number, t: number, n: number, r: number): number {
+function hypot4(e: number, t: number, n: number, r: number): number {
   return Math.sqrt(e * e + t * t + n * n + r * r);
 }
 
@@ -41,7 +41,7 @@ export function lengthSquared3(e: number, t: number, n: number): number {
   return e * e + t * t + n * n;
 }
 
-export function lerpVec3(
+function lerpVec3(
   e: { set: (x: number, y: number, z: number) => unknown },
   t: number,
   n: number,
@@ -65,12 +65,12 @@ export function dot3(e: number, t: number, n: number, r: number, s: number, a: n
   return e * r + t * s + n * a;
 }
 
-export function inverseLerp(e: number, t: number, n: number): number {
+function inverseLerp(e: number, t: number, n: number): number {
   const r = t - e;
   return r === 0 ? 0 : (n - e) / r;
 }
 
-export function writeNormalizedPlane4(
+function writeNormalizedPlane4(
   e: Float32Array | number[],
   t: number,
   n: number,
@@ -121,15 +121,15 @@ export function fmin(e: number, t: number): number {
   return e < t ? e : t;
 }
 
-export function lengthSquared2(e: number, t: number): number {
+function lengthSquared2(e: number, t: number): number {
   return e * e + t * t;
 }
 
-export function hypot2(e: number, t: number): number {
+function hypot2(e: number, t: number): number {
   return Math.sqrt(e * e + t * t);
 }
 
-export function nowSeconds(): number {
+function nowSeconds(): number {
   const me = typeof performance !== "undefined" && typeof performance.now === "function" ? performance : Date;
   return 0.001 * me.now();
 }

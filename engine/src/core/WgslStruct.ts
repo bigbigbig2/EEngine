@@ -10,11 +10,11 @@ import { BitSet } from "./BitSet.js";
 import { LineBuilder } from "./LineBuilder.js";
 import { WebGPUType, ArrayType, CodeChunk, PRIMITIVE_BY_TAG } from "./WebGPUTypes.js";
 
-export const STRUCT_PACK_ALIGN = 16;
+const STRUCT_PACK_ALIGN = 16;
 
 const ARRAY_TYPE_RE = /array\s*<\s*(?<type>[^,]+)\s*(?:,\s*(?<count>[0-9]+))?\s*>/;
 
-export function parseWgslType(e: string): WebGPUType {
+function parseWgslType(e: string): WebGPUType {
   const t = e.match(ARRAY_TYPE_RE);
   if (t !== null) {
     const g = t.groups!;
@@ -28,7 +28,7 @@ export function parseWgslType(e: string): WebGPUType {
   return n;
 }
 
-export function findAlignedClearRange(e: BitSet, t: number, n: number, r: number): number {
+function findAlignedClearRange(e: BitSet, t: number, n: number, r: number): number {
   let s = alignCeil(r, t);
   for (;;) {
     s = alignCeil(e.nextClearBit(s), t);
@@ -45,7 +45,7 @@ export function findAlignedClearRange(e: BitSet, t: number, n: number, r: number
   }
 }
 
-export class WgslAttribute {
+class WgslAttribute {
   name = "";
   parameters: unknown[] = [];
 
@@ -84,9 +84,9 @@ export class WgslAttribute {
   }
 }
 
-export const ATTR_ALIGN = "align";
+const ATTR_ALIGN = "align";
 
-export class WgslStructField {
+class WgslStructField {
   attributes: WgslAttribute[] = [];
   offset = 0;
   type!: WebGPUType;
@@ -169,11 +169,11 @@ export class WgslStructField {
 
 let structNameSeq = 0;
 
-export function nextStructName(): string {
+function nextStructName(): string {
   return "Struct_" + structNameSeq++;
 }
 
-export function resetStructNameSeq(n = 0): void {
+function resetStructNameSeq(n = 0): void {
   structNameSeq = n;
 }
 

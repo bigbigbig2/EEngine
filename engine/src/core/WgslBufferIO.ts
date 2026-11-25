@@ -29,19 +29,19 @@ import {
 } from "./WebGPUTypes.js";
 import { StructType } from "./WgslStruct.js";
 
-export function readFloat32N(e: BinaryReader, t: number): Float32Array {
+function readFloat32N(e: BinaryReader, t: number): Float32Array {
   const n = new Float32Array(t);
   e.readFloat32Array(n, 0, t);
   return n;
 }
 
-export function readInt32N(e: BinaryReader, t: number): Uint32Array {
+function readInt32N(e: BinaryReader, t: number): Uint32Array {
   const n = new Uint32Array(t);
   e.readInt32Array(n as unknown as Int32Array, 0, t);
   return n;
 }
 
-export function readUint32N(e: BinaryReader, t: number): Uint32Array {
+function readUint32N(e: BinaryReader, t: number): Uint32Array {
   const n = new Uint32Array(t);
   e.readUint32Array(n, 0, t);
   return n;
@@ -197,7 +197,7 @@ export function writeWgslValue(e: unknown, t: BinaryReader, n: WebGPUType): void
   }
 }
 
-export const wgslScratchReader = new BinaryReader();
+const wgslScratchReader = new BinaryReader();
 wgslScratchReader.endianness = detectNativeEndianness();
 
 export function writeWgslToBuffer(e: unknown, t: WebGPUType, n: ArrayBuffer, r = 0): void {

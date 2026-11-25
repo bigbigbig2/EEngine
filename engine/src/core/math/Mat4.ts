@@ -123,7 +123,7 @@ export function mat4Multiply(out: Float32Array, a: ArrayLike<number>, b: ArrayLi
   return out;
 }
 
-export function mat4Perspective(
+function mat4Perspective(
   out: Float32Array,
   fovy: number,
   aspect: number,
@@ -155,7 +155,7 @@ export function mat4PerspectiveInfiniteReverseZ(
   return out;
 }
 
-export function mat4ViewFromWorldTransform(out: Float32Array, world: ArrayLike<number>): Float32Array {
+function mat4ViewFromWorldTransform(out: Float32Array, world: ArrayLike<number>): Float32Array {
   const n = world[12]!;
   const r = world[13]!;
   const s = world[14]!;
@@ -206,7 +206,7 @@ export function mat4ExtractFrustumPlanes(out: Float32Array, vp: ArrayLike<number
   writePlane(20, t[2]!, t[6]!, t[10]!, t[14]!);
 }
 
-export function mat4LookAt(
+function mat4LookAt(
   out: Float32Array,
   eye: { x: number; y: number; z: number },
   center: { x: number; y: number; z: number },
@@ -311,7 +311,7 @@ export function mat4FromTRS(
   return out;
 }
 
-export function mat4ApplyDirection(
+function mat4ApplyDirection(
   out: { x: number; y: number; z: number },
   m: ArrayLike<number>,
   v: { x: number; y: number; z: number }
@@ -367,7 +367,7 @@ export function mat4TransformPoint(
   out.z = (m[2]! * a + m[6]! * i + m[10]! * o + m[14]!) * w;
 }
 
-export function mat4MaxColumnScale(m: ArrayLike<number>): number {
+function mat4MaxColumnScale(m: ArrayLike<number>): number {
   const c0 = m[0]! * m[0]! + m[1]! * m[1]! + m[2]! * m[2]!;
   const c1 = m[4]! * m[4]! + m[5]! * m[5]! + m[6]! * m[6]!;
   const c2 = m[8]! * m[8]! + m[9]! * m[9]! + m[10]! * m[10]!;
@@ -549,7 +549,7 @@ export function mat4RotateZ(out: Float32Array, a: ArrayLike<number>, rad: number
   return out;
 }
 
-export function mat4Ortho(
+function mat4Ortho(
   out: Float32Array,
   left: number,
   right: number,
@@ -580,7 +580,7 @@ export function mat4Ortho(
   return out;
 }
 
-export function mat4Create(): Float32Array {
+function mat4Create(): Float32Array {
   return mat4Identity();
 }
 
@@ -590,11 +590,11 @@ export function mat4Clone(a: ArrayLike<number>): Float32Array {
   return t;
 }
 
-export function vec3Create(): Float32Array {
+function vec3Create(): Float32Array {
   return new Float32Array(3);
 }
 
-export function vec3FromValues(e: number, t: number, n: number): Float32Array {
+function vec3FromValues(e: number, t: number, n: number): Float32Array {
   const r = new Float32Array(3);
   r[0] = e;
   r[1] = t;
@@ -602,35 +602,35 @@ export function vec3FromValues(e: number, t: number, n: number): Float32Array {
   return r;
 }
 
-export function vec3Copy(out: Float32Array, a: ArrayLike<number>): Float32Array {
+function vec3Copy(out: Float32Array, a: ArrayLike<number>): Float32Array {
   out[0] = a[0]!;
   out[1] = a[1]!;
   out[2] = a[2]!;
   return out;
 }
 
-export function vec3Set(out: Float32Array, x: number, y: number, z: number): Float32Array {
+function vec3Set(out: Float32Array, x: number, y: number, z: number): Float32Array {
   out[0] = x;
   out[1] = y;
   out[2] = z;
   return out;
 }
 
-export function vec3Min(out: Float32Array, a: ArrayLike<number>, b: ArrayLike<number>): Float32Array {
+function vec3Min(out: Float32Array, a: ArrayLike<number>, b: ArrayLike<number>): Float32Array {
   out[0] = Math.min(a[0]!, b[0]!);
   out[1] = Math.min(a[1]!, b[1]!);
   out[2] = Math.min(a[2]!, b[2]!);
   return out;
 }
 
-export function vec3Max(out: Float32Array, a: ArrayLike<number>, b: ArrayLike<number>): Float32Array {
+function vec3Max(out: Float32Array, a: ArrayLike<number>, b: ArrayLike<number>): Float32Array {
   out[0] = Math.max(a[0]!, b[0]!);
   out[1] = Math.max(a[1]!, b[1]!);
   out[2] = Math.max(a[2]!, b[2]!);
   return out;
 }
 
-export function vec3TransformMat4(
+function vec3TransformMat4(
   out: Float32Array,
   a: ArrayLike<number>,
   m: ArrayLike<number>
@@ -646,7 +646,7 @@ export function vec3TransformMat4(
   return out;
 }
 
-export function quatCreate(): Float32Array {
+function quatCreate(): Float32Array {
   const e = new Float32Array(4);
   e[3] = 1;
   return e;
@@ -704,7 +704,7 @@ export function mat4Translate(
   return out;
 }
 
-export function aabbExtentLength(
+function aabbExtentLength(
   x0: number,
   y0: number,
   z0: number,
@@ -718,7 +718,7 @@ export function aabbExtentLength(
   return Math.sqrt(dx * dx + dy * dy + dz * dz);
 }
 
-export function aabbToBoundingSphere(
+function aabbToBoundingSphere(
   out: Float32Array,
   x0: number,
   y0: number,

@@ -12,7 +12,7 @@ export function hashFloat(e: number): number {
   return (G - ((((e - t) * G) >>> 0) as number)) ^ t;
 }
 
-export function hashU32Range(e: ArrayLike<number>, t: number, n: number): number {
+function hashU32Range(e: ArrayLike<number>, t: number, n: number): number {
   let r = n;
   for (let s = t; s < n; s += 1) {
     r = (r << 5) - r + ((e[s]! >>> 0) as number);
@@ -65,7 +65,7 @@ export function hashArrayBuffer(buffer: ArrayBuffer, offset = 0, byteLength?: nu
   }
 }
 
-export function arrayBufferEquals(
+function arrayBufferEquals(
   a: ArrayBuffer,
   aOffset: number,
   b: ArrayBuffer,

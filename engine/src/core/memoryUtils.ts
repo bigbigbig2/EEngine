@@ -36,7 +36,7 @@ export function copyArrayBufferRange(e: ArrayBuffer, t: number, n: ArrayBuffer, 
   i.set(a);
 }
 
-export function copyTypedArrayContents(
+function copyTypedArrayContents(
   e: ArrayLike<number> & {
     length: number;
     buffer?: ArrayBuffer;
@@ -136,7 +136,7 @@ export function nextPowerOfTwo(e: number): number {
   return t >>> 0;
 }
 
-export function isPowerOfTwo(e: number): boolean {
+function isPowerOfTwo(e: number): boolean {
   return (e & (e - 1)) === 0;
 }
 

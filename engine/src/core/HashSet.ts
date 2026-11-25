@@ -5,13 +5,13 @@
 import { HashMap, type KeyEqualityFunction, type KeyHashFunction } from "./HashMap.js";
 import { equalsViaMethod, hashViaMethod } from "./memoryUtils.js";
 
-export interface HashSetOptions<K> {
+interface HashSetOptions<K> {
   keyHashFunction?: KeyHashFunction<K>;
   keyEqualityFunction?: KeyEqualityFunction<K>;
   capacity?: number;
 }
 
-export class HashSet<K = unknown> {
+class HashSet<K = unknown> {
   readonly __map: HashMap<K, K>;
 
   constructor({
@@ -77,4 +77,4 @@ export class HashSet<K = unknown> {
   }
 }
 
-export const Wo = HashSet;
+const Wo = HashSet;
