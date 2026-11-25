@@ -9,6 +9,7 @@
 #include "eengine_asset/VegetationFormat.h"
 #include "eengine_asset/Hash.h"
 #include <cstring>
+#include <cmath>
 #include <numeric>
 #include "../src/ParallelFor.h"
 #include <chrono>
@@ -261,7 +262,28 @@ int RunVegetationAssembly(const std::string& jobPath, const std::string& outDir,
             if (assemblies.empty()) throw std::runtime_error("Component outside an assembly");
             std::uint32_t part = 0u; std::array<float, 12> m{};
             in >> part;
-            for (auto& v : m) in >> v;
+            // M2-0-5: each value is either a u32 bit pattern `0x` + 8 hex digits (bit-exact, keeps −0 and
+            // subnormals; written by assembly-stage-a.mjs) or a decimal float (hand-written test jobs).
+            for (auto& v : m) {
+                std::string token;
+                if (!(in >> token)) break;
+                if (token.size() == 10u && token[0] == '0' && (token[1] == 'x' || token[1] == 'X')) {
+                    std::uint32_t bits = 0u;
+                    for (std::size_t k = 2u; k < 10u; ++k) {
+                        const char ch = token[k];
+                        std::uint32_t d;
+                        if (ch >= '0' && ch <= '9') d = std::uint32_t(ch - '0');
+                        else if (ch >= 'a' && ch <= 'f') d = std::uint32_t(ch - 'a' + 10);
+                        else if (ch >= 'A' && ch <= 'F') d = std::uint32_t(ch - 'A' + 10);
+                        else throw std::runtime_error("Invalid component bit pattern: " + line);
+                        bits = (bits << 4u) | d;
+                    }
+                    std::memcpy(&v, &bits, sizeof v);
+                } else {
+                    v = ParseFloat(token, "component value");
+                }
+                if (!std::isfinite(v)) throw std::runtime_error("Non-finite component value: " + line);
+            }
             if (!in || !specs.count(part)) throw std::runtime_error("Invalid component record: " + line);
             assemblies.back().components.push_back({part, m});
         } else if (kind != "end") {
