@@ -115,10 +115,14 @@ class Surface {
         unsigned axis = 0u;
         for (unsigned i = 1u; i < 3u; ++i) if (node.high[i] - node.low[i] > node.high[axis] - node.low[axis]) axis = i;
         const auto middle = first + count / 2u;
-        std::nth_element(order.begin() + first, order.begin() + middle, order.begin() + first + count,
+        // Total order (key, then index) and a full sort: std::nth_element leaves an
+        // implementation-defined order (MSVC STL vs libc++), which changes leaf scan
+        // order and thus which nearest candidate wins among equal distances.
+        std::sort(order.begin() + first, order.begin() + first + count,
             [&](auto a, auto b) {
-                return triangles[a][0][axis] + triangles[a][1][axis] + triangles[a][2][axis] <
-                    triangles[b][0][axis] + triangles[b][1][axis] + triangles[b][2][axis];
+                const double ka = triangles[a][0][axis] + triangles[a][1][axis] + triangles[a][2][axis];
+                const double kb = triangles[b][0][axis] + triangles[b][1][axis] + triangles[b][2][axis];
+                return ka < kb || (ka == kb && a < b);
             });
         const auto left = Build(first, middle - first), right = Build(middle, first + count - middle);
         nodes[id].left = left; nodes[id].right = right;

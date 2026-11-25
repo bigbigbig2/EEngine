@@ -32,7 +32,7 @@
     "engine/tools/asset-core/src/geometry/CanonicalGeometry.cpp": "113c49bc5ae5246c198cae3addc5ee90d6300308a961b83befd6ac636187da2b",
     "engine/tools/asset-core/src/geometry/CookedGeometryDomain.cpp": "80618ffff6b90a9034fd448546f5005ae5cf90179ffa33e6cabc6e604b9efb9d",
     "engine/tools/asset-core/src/geometry/GeometryCooker.cpp": "b4704d9ce05cb55c1950f431a671b669fb7f51f58a8c1482f1484d9f0ffcd959",
-    "engine/tools/asset-core/src/geometry/GeometryCoverageError.h": "02bf3717802ce3c4cf8a35374d5fbb74ec60f7c3938f9e699fb51bcc918074cf",
+    "engine/tools/asset-core/src/geometry/GeometryCoverageError.h": "b4f59c7e30c20eea0009b22a04aafb761426983644a270eb6d9602319f82c727",
     "engine/tools/asset-core/src/geometry/MeshSdf.cpp": "f3e4285cfab8c545ac46162fd10c25fac3b67a6ca53a6581a1d9eaae5b24754a",
     "engine/tools/asset-core/src/geometry/MeshSdfMask.cpp": "acba83317f27198d2fdfecd15f5c1187dae0ed6a8745b44e4a10695409b412e7",
     "engine/tools/asset-core/src/geometry/PositionQuantization.cpp": "2b3e2136c77d57d41b056052d01a1093d3ce727b93f4c028351c6ba5b19bd53f",
@@ -128,6 +128,6 @@
   "cmakeCacheSha256": "fe49ef0398e55092b048f835383f4fa6a8d346980534ba8795503db9a8cade22",
   "hashes": {
     "eengine-web-geometry-cooker.mjs": "fdf9cf0196d16faef30d85395a42c423b92793d4e09775c9c5dcb614211de93a",
-    "eengine-web-geometry-cooker.wasm": "d556509cc771ea8bfdb87e78b35a0a80b84ae8ce903c2795ef5e7911196b69f4"
+    "eengine-web-geometry-cooker.wasm": "60e3ba0175a3de7611438c58eafecf4bad68852ebe2ff9c820827f66e45a04c2"
   }
 }

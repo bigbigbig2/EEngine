@@ -187,41 +187,19 @@ test("M2-1c-ii: Web V5 pack is byte-identical to the native OEGPACK 7 pack and v
   assert.equal(v.status, 0, `validate failed: ${v.stderr}`);
 });
 
-// KNOWN GAP, NOT A RELAXED STANDARD. On the real-world opaque-part fixture (non-dyadic
-// coordinates) Web and native differ by exactly one float32 in page 1 (bytes 40-42 of the
-// decoded page payload) and by one byte of total pack length, because a libm-backed function
-// in the cook math rounds differently under Emscripten and MSVC. Fixing it is M2-1c-iii
-// (deterministic implementation on both sides). This test pins the difference exactly: if it
-// grows, shrinks, moves or disappears the test fails and this record must be updated.
-test("M2-1c-ii known gap: opaque-part Web/native difference is pinned exactly (M2-1c-iii)", { timeout: 300_000 }, async (t) => {
+// M2-1c-iii: the real-world opaque-part fixture (non-dyadic coordinates) is strictly
+// byte-identical too. The former one-float gap came from the coverage-error BVH: its
+// std::nth_element partition order is implementation-defined (MSVC STL vs libc++), so the
+// nearest candidate chosen among equal distances differed. The BVH now uses a total order.
+test("M2-1c-iii: opaque-part Web V5 pack is byte-identical to native OEGPACK 7 and validates", { timeout: 300_000 }, async (t) => {
   if (!existsSync(cooker)) return t.skip("native cooker not built");
   const web = await webCooker();
   const webBytes = web(opaquePart, STEP);
   const nativeBytes = nativePack(opaquePart, STEP, "opaque");
-  assert.equal(webBytes.byteLength, 18_926, "Web opaque-part pack length changed");
-  assert.equal(nativeBytes.byteLength, 18_927, "native opaque-part pack length changed");
-  const webPack = await openPack(webBytes),
-    nativePack7 = await openPack(nativeBytes);
-  assert.equal(webPack.pages.length, nativePack7.pages.length, "page count changed");
-  for (let p = 0; p < webPack.pages.length; p++) {
-    const a = (await webPack.readPage(p)).bytes,
-      b = (await nativePack7.readPage(p)).bytes;
-    assert.equal(a.byteLength, b.byteLength, `page ${p} decoded size differs`);
-    const diff = [];
-    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) diff.push(i);
-    if (p !== 1) {
-      assert.deepEqual(diff, [], `page ${p} must be identical`);
-      continue;
-    }
-    assert.ok(diff.length > 0 && diff.every((i) => i >= 40 && i <= 42), `page 1 must differ only inside bytes 40-42, got ${diff}`);
-    const bits = (bytes) => new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(40, true);
-    assert.equal(bits(a), 0x3d9b42d5, "Web page 1 float at offset 40 changed");
-    assert.equal(bits(b), 0x3d9d1fb5, "native page 1 float at offset 40 changed");
-  }
+  assert.equal(webBytes.byteLength, nativeBytes.byteLength, "Web and native opaque-part sizes differ");
+  assert.equal(sha(webBytes), sha(nativeBytes), "Web and native opaque-part packs must be byte-identical");
+  const webPath = join(out, "web-opaque.oegpack");
+  writeFileSync(webPath, webBytes);
+  const v = spawnSync(cooker, ["validate", webPath], { encoding: "utf8" });
+  assert.equal(v.status, 0, `validate failed: ${v.stderr}`);
 });
-
-async function openPack(bytes) {
-  const { openOegPackV7 } = await import("../../.test-dist/assets/OegPackV7.js");
-  const { MemoryRangeReadablePack } = await import("../../.test-dist/assets/OegPackRange.js");
-  return openOegPackV7(new MemoryRangeReadablePack(bytes));
-}
