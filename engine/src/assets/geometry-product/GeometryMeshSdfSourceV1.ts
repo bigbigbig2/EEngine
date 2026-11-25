@@ -6,7 +6,6 @@
 // OEGPACK or its Release blobs; the Web route holds the pages its WASM stage produced.
 
 import { decodeAssetBlock, type AssetBlock } from "../AssetBlocks.js";
-import type { OegPackV6 } from "../OegPackV6.js";
 import type { OegPackV7 } from "../OegPackV7.js";
 import {
   MESH_SDF_BRICK_BYTES_V1,
@@ -39,7 +38,7 @@ export function meshSdfBrickBytesV1(page: Uint8Array, brick: number): Uint8Array
 
 /** The pack's SDF section (OEGPACK 6, or OEGPACK 7 per decision (28)), or null when the pack has none. */
 export function meshSdfSourceFromPackV1(
-  pack: Pick<OegPackV6, "meshSdf" | "readMeshSdfPage"> | Pick<OegPackV7, "meshSdf" | "readMeshSdfPage">
+  pack: Pick<OegPackV7, "meshSdf" | "readMeshSdfPage">
 ): GeometryMeshSdfSourceV1 | null {
   const section = pack.meshSdf;
   if (section === null) return null;

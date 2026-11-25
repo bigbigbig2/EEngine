@@ -1,9 +1,7 @@
-import { decodeVertexFormatV4, geometryVertexPayloadBytes } from "../GeometryAbiV4.js";
+import { decodeVertexFormatV5, geometryMeshletVertexBytesV5, GEOMETRY_V5_MESHLET_HEADER_BYTES, GEOMETRY_V5_MESHLET_LAYOUT as M, GEOMETRY_V5_MESHLET_FLAGS } from "../GeometryAbiV5.js";
 import {
   decodeGroupHeaderV4,
   OEGPACK_V4_PAGE_BYTES,
-  OEGPACK_V4_MESHLET_HEADER_BYTES,
-  OEGPACK_V4_MESHLET_LAYOUT as M
 } from "../GeometryAbiV4.js";
 import { decodeGeometryProductPageRecordV1, type GeometryProductDescriptorV1 } from "./GeometryProductV1.js";
 import { geometryProductWorkload } from "./GeometryProductWorkload.js";
@@ -152,7 +150,7 @@ export function prepareProductResidentAttributes(
       header.meshletCount < 1 ||
       header.meshletCount > 128 ||
       header.meshletHeaderOffset < 64 ||
-      header.meshletHeaderOffset + header.meshletCount * OEGPACK_V4_MESHLET_HEADER_BYTES >
+      header.meshletHeaderOffset + header.meshletCount * GEOMETRY_V5_MESHLET_HEADER_BYTES >
         header.triangleDataOffset ||
       header.triangleDataOffset > header.vertexDataOffset ||
       header.vertexDataOffset > payload ||
@@ -170,10 +168,10 @@ export function prepareProductResidentAttributes(
       groupBounds[localGroup * 6 + axis] = bounds[axis]!;
       groupBounds[localGroup * 6 + 3 + axis] = boundsMax[axis]!;
     }
-    const format = decodeVertexFormatV4(formats, header.vertexFormatId * 16);
+    const format = decodeVertexFormatV5(formats, header.vertexFormatId * 16);
     for (let local = 0; local < header.meshletCount; local++) {
       // Fields are read in place: no header object or bound arrays per meshlet.
-      const at = offset + header.meshletHeaderOffset + local * OEGPACK_V4_MESHLET_HEADER_BYTES;
+      const at = offset + header.meshletHeaderOffset + local * GEOMETRY_V5_MESHLET_HEADER_BYTES;
       const vertexCount = page.getUint8(at + M.vertexCount);
       const meshletTriangles = page.getUint8(at + M.triangleCount);
       const vertexByteOffset = page.getUint32(at + M.vertexByteOffset, true);
@@ -186,7 +184,7 @@ export function prepareProductResidentAttributes(
         meshletTriangles > 128 ||
         vertexByteOffset < header.vertexDataOffset ||
         ((offset + vertexByteOffset) & 3) !== 0 ||
-        vertexByteOffset + geometryVertexPayloadBytes(vertexCount, format) > payload ||
+        vertexByteOffset + geometryMeshletVertexBytesV5(vertexCount, format, (page.getUint16(at + M.flags, true) & GEOMETRY_V5_MESHLET_FLAGS.widePosition) !== 0) > payload ||
         triangleByteOffset < header.triangleDataOffset ||
         triangleByteOffset + meshletTriangles * 3 > header.vertexDataOffset
       ) {

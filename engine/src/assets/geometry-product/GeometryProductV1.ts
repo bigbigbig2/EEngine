@@ -1,4 +1,4 @@
-import { decodeVertexFormatV4 } from "../GeometryAbiV4.js";
+import { decodeVertexFormatV5 } from "../GeometryAbiV5.js";
 import {
   OEGPACK_V4_ASSET_STRIDE,
   OEGPACK_V4_GROUP_DIRECTORY_STRIDE,
@@ -355,7 +355,7 @@ export function validateGeometryProductDescriptorV1(
   );
   for (let at = 0; at + 16 <= descriptor.vertexFormats.byteLength; at += 16) {
     try {
-      decodeVertexFormatV4(formatView, at);
+      decodeVertexFormatV5(formatView, at);
     } catch (error) {
       issue("vertex-format", String(error), "vertexFormats", at / 16);
     }

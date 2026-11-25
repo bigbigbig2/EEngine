@@ -1,4 +1,5 @@
-import { decodeGroupHeaderV4, decodeMeshletHeaderV4, decodeVertexFormatV4 } from "../GeometryAbiV4.js";
+import { decodeGroupHeaderV4 } from "../GeometryAbiV4.js";
+import { decodeMeshletHeaderV5, decodeMeshletPositionsV5, decodeVertexFormatV5, geometryMeshletVertexBytesV5, GEOMETRY_V5_MESHLET_HEADER_BYTES, GEOMETRY_V5_MESHLET_FLAGS } from "../GeometryAbiV5.js";
 import { geometryControlIndex, GEOMETRY_CONTROL_CLUSTER_BYTES, GEOMETRY_CONTROL_GROUP_BYTES } from "./GeometryControlIndex.js";
 import type { GeometryProductDescriptorV1 } from "./GeometryProductV1.js";
 import {
@@ -68,10 +69,10 @@ export async function prepareResidentClusterPage(
     const groupAt = control.groups + group * 80;
     const offset = directory.getUint32(group * 16 + 4, true);
     const header = decodeGroupHeaderV4(page, offset);
-    const format = decodeVertexFormatV4(formats, header.vertexFormatId * 16);
+    const format = decodeVertexFormatV5(formats, header.vertexFormatId * 16);
     const clusterBegin = control.view.getUint32(groupAt + 8, true);
     for (let local = 0; local < header.meshletCount; local++, cursor++) {
-      const cluster = decodeMeshletHeaderV4(page, offset + header.meshletHeaderOffset + local * 44);
+      const cluster = decodeMeshletHeaderV5(page, offset + header.meshletHeaderOffset + local * GEOMETRY_V5_MESHLET_HEADER_BYTES);
       const at = cursor * 20;
       rows[at + 1] = offset + cluster.vertexByteOffset;
       rows[at + 2] = offset + cluster.triangleByteOffset;
@@ -89,9 +90,9 @@ export async function prepareResidentClusterPage(
           ? new Uint8Array(bytes, triangleBytes, cluster.triangleCount * 3)
           : undefined;
       rows[at + 18] =
-        original && (vertexBytes & 3) === 0 && vertexBytes + cluster.vertexCount * 12 <= bytes.byteLength
+        original && vertexBytes + geometryMeshletVertexBytesV5(cluster.vertexCount, format, (cluster.flags & GEOMETRY_V5_MESHLET_FLAGS.widePosition) !== 0) <= bytes.byteLength
           ? computeResidentClusterCone(
-              new Float32Array(bytes, vertexBytes, cluster.vertexCount * 3),
+              decodeMeshletPositionsV5(new DataView(bytes, offset), cluster, format),
               cluster.vertexCount,
               original,
               cluster.triangleCount
