@@ -198,7 +198,24 @@ export async function runGiScreenGpu() {
       await renderer.device.queue.onSubmittedWorkDone();
       if (i < 16 || i >= 32) {
         const texels = await readTexture(renderer.device, screen.diffuse);
-        if (i < 16) turn.push({ frame: i, ...statistics(texels) });
+        if (i < 16) {
+          // Diagnostics: per-class ray fractions and mean luminance of this frame's rays.
+          const words = await readBuffer(diagnostics.rays);
+          const rayCount = Math.min(screen.capacity.raysPerFrame, words.length / 4);
+          const classes = {};
+          for (let r = 0; r < rayCount; r++) {
+            const kind = Math.round(words[r * 4 + 3]);
+            if (kind <= 0) continue;
+            const entry = classes[kind] ?? (classes[kind] = { n: 0, lum: 0 });
+            entry.n++;
+            entry.lum += 0.2126 * words[r * 4] + 0.7152 * words[r * 4 + 1] + 0.0722 * words[r * 4 + 2];
+          }
+          const rayClasses = {};
+          for (const [kind, entry] of Object.entries(classes)) {
+            rayClasses[kind] = { fraction: +(entry.n / rayCount).toFixed(4), meanLum: +(entry.lum / entry.n).toExponential(3) };
+          }
+          turn.push({ frame: i, ...statistics(texels), rayClasses });
+        }
         frames.set(i, luminance(texels));
       }
     }
