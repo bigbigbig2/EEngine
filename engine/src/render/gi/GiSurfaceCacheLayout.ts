@@ -31,7 +31,7 @@ export const GI_CARD_MIN_COVERAGE = 0.05;
 
 /**
  * Bytes per atlas texel of the capture channels: albedo + opacity rgba8unorm,
- * octahedral normal + depth rgba8unorm, emissive rgba16float. Radiance (rgba16float) joins in S2.
+ * octahedral normal + depth rgba8unorm, emissive rgba8unorm (fixed-scale HDR encode, GI_CARD_EMISSIVE_SCALE). Radiance (rgba16float) joins in S2.
  */
 export const GI_CARD_TEXEL_BYTES = 4 + 4 + 8;
 

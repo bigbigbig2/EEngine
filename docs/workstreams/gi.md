@@ -110,6 +110,7 @@ verifies:
 - 2026-11-25（R3 遗留测试，用户授权代为决定）：新增狭缝 oracle 暴露 T2/T3 组合缺陷——续追从 hit.level+1 起步时降层下限是 first_level，命中在粗层确认，3 个最细 v 的缝被 level 1 的 d < v 全部封死（512/512 射线在 t≈2.4 命中，真值 ≈4.8）。改为降层下限恒为 level 0（与 T2"命中只在最细可用层确认"一致）。理由：稳定优先，续追不应重新引入 T2 修掉的封缝。影响：续追射线近表面多几次细层采样。
 
 - 2026-11-25（3f，用户授权代为决定）：SDF 实例收集跳过非 Active 槽；`examples/integrated/sponza/prepare.mjs` 在 AVIF 编码器构建记录缺失时记为 null（只作来源记录，BC cook 不用）。理由：空闲槽不是场景实例；后者是非 GI 接线的最小改动，让事故后的 Sponza cook 能跑。
+- 2026-11-25（P3-S1，用户授权代为决定）：卡片 emissive 图集用 rgba8，2048² 档三张图集约 32 MiB。理由：gi-screen 有 120 MiB world+screen 显存断言，rgba16f 时约 66 MiB 会超出；不改门槛。
 
 ## P3 设计输入（c6 汇总）
 

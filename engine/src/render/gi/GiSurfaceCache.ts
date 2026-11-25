@@ -37,10 +37,16 @@ export const GI_CARD_FLAG_PENDING = 1;
 export const GI_CARD_ATLAS_FORMATS = Object.freeze({
   albedo: "rgba8unorm",
   normal: "rgba8unorm",
-  emissive: "rgba16float"
+  // Emissive is rgba8unorm with a fixed-scale encoding: stored = radiance / GI_CARD_EMISSIVE_SCALE,
+  // decoded as stored * GI_CARD_EMISSIVE_SCALE. rgba16float would push the 2048² tier past the
+  // gi-screen 120 MiB world+screen budget (see docs/workstreams/gi.md decision log, 2026-11-25).
+  emissive: "rgba8unorm"
 } as const);
 
-const TEXEL_BYTES = { albedo: 4, normal: 4, emissive: 8 } as const;
+/** Fixed HDR range of the rgba8unorm emissive atlas (encode divides, decode multiplies). */
+export const GI_CARD_EMISSIVE_SCALE = 16;
+
+const TEXEL_BYTES = { albedo: 4, normal: 4, emissive: 4 } as const;
 const BUFFER_USAGE = 0x80 /* STORAGE */ | 0x08 /* COPY_DST */ | 0x04; /* COPY_SRC (oracles) */
 const TEXTURE_USAGE = 0x04 /* TEXTURE_BINDING */ | 0x10 /* RENDER_ATTACHMENT */ | 0x01; /* COPY_SRC (oracles) */
 
