@@ -41,3 +41,5 @@ verifies:
 - 2026-11-25（R3 追踪）：T2 近表面降层，gi-world-trace hits 1317→1314、exhausted 0、fallbacks 91→101、maxHitDistance 门槛 1.9→1.1；T3 续追 +1 级；W3 √ 下界证明保留；W4 确认不截断。7 个 GI oracle 全 PASS，equivalence 类别失配 0.137%。
 
 - 2026-11-25（R3 屏幕）：S6 `e6c41a4b` 去掉 writeFrame/encodeCapture 每帧分配；S3 `44a480e5` visibility g/b/a 复用深度匹配 texel（`6404b8f6` 同步契约测试期望）；S4 `00f53044` 厚度阈值移入 `GI_SCREEN_HIT_THICKNESS`；S5 `450f1be9` 非有限样本权重置 0 并按有效样本数归一化，pdf 下限 36·pdf ≥ 0.5；S2 保持单点（决策记录）。7 个 GI oracle 全 PASS；equivalence 从 exact 变为门槛内（classMismatch 0.0014 < 0.002，来自 S3），类别 worldUnlit 0.361→0.359、screenRadiance 0.271→0.270、worldHit 0.139→0.139、environmentMiss 0.230→0.231，快照未重冻。
+
+- 2026-11-25 R3 遗留测试：gi-world 加剪切+diag(3,1,0.5)+旋转单实例，110808 体素 0 高估，近表面最大低估 1.058 m（418fb504）。gi-world-trace 加 3v 狭缝：96 步 512/512 命中、0 封缝、最大 1.024 v；24 步续追前 100% exhausted、后 0%、平均 39.4 步（fc24f9d4）。狭缝暴露续追降层下限 first_level 封缝（512/512 在 t≈2.4 命中），改为 level 0（0bd9a47a）。副作用：gi-screen-equivalence classMismatch 0.0034 > 0.002 待重冻快照；gi-sun-bounce 修复前即失败（20 项）。test:node 1054/178，无 GI 失败。
