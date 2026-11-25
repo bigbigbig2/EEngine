@@ -318,6 +318,7 @@ export async function runGiWorldGpu(device) {
   await world.retire();
   await device.queue.onSubmittedWorkDone();
   evidence.anisotropic = await anisotropicPlacements(device, graphics, accounting, module);
+  evidence.sheared = await shearedPlacement(device, graphics, accounting, module);
   for (const owner of ["GI/sdf", "GI/clipmap"]) {
     const remaining = Object.values(accounting.snapshot().owners[owner] ?? {}).reduce((sum, bytes) => sum + bytes, 0);
     check(remaining === 0, `${owner} releases every byte (${remaining} B left)`);
@@ -433,4 +434,127 @@ async function anisotropicPlacements(device, graphics, accounting, module) {
   check(unsafe === 0, `anisotropic: composed distances never exceed the truth (${unsafe}/${checked}, max ${maxUnsafe.toFixed(4)} m): ${JSON.stringify(result.over)}`);
   check(result.tightFraction >= 0.99, `anisotropic: open space reads at least half its distance (${JSON.stringify(result)})`);
   return result;
+}
+
+/**
+ * W3: one unit cube placed with shear + non-uniform scale (3, 1, 0.5) + rotation. The
+ * composed distance is a lower bound only if the shear-aware sigma_min bound holds; truth
+ * is the exact distance to the six world-space parallelogram faces.
+ */
+async function shearedPlacement(device, graphics, accounting, module) {
+  const revision = await cookWasmGeometryProductRevisionV1(module, encodeWebCanonicalGeometryV1([cube(0.5)]), encodeWebGeometryCookRecipeV1(), {
+    producerId: "gi-world-oracle-sheared",
+    producerVersion: "1",
+    revision: 0,
+    sourceIdentityKind: "content-sha256",
+    sourceIdentityHash: new Uint8Array(32),
+    maxDecodedProductBytes: 16 * 262144
+  });
+  const sdf = await revision.buildMeshSdf({ maxInstanceScales: [3] });
+  const productId = revision.product.productId.slice();
+  revision.release();
+  const source = meshSdfSourceFromPagesV1(sdf.sectionBytes, 1, sdf.pages.map((page) => page.slice(0)));
+  // L = Rz(30deg) Rx(20deg) H S, H: x += 0.6 y, S = diag(3, 1, 0.5).
+  const mul = (a, b) => a.map((row) => [0, 1, 2].map((j) => row.reduce((sum, value, k) => sum + value * b[k][j], 0)));
+  const cz = Math.cos(Math.PI / 6), sz = Math.sin(Math.PI / 6), cx = Math.cos(Math.PI / 9), sx = Math.sin(Math.PI / 9);
+  const L = mul(mul(mul([[cz, -sz, 0], [sz, cz, 0], [0, 0, 1]], [[1, 0, 0], [0, cx, -sx], [0, sx, cx]]), [[1, 0.6, 0], [0, 1, 0], [0, 0, 1]]), [[3, 0, 0], [0, 1, 0], [0, 0, 0.5]]);
+  const centre = [0.4, 0.3, -0.2];
+  const transform = new Float32Array([L[0][0], L[1][0], L[2][0], 0, L[0][1], L[1][1], L[2][1], 0, L[0][2], L[1][2], L[2][2], 0, ...centre, 1]);
+  const records = new Uint8Array(GPU_INSTANCE_RECORD_STRIDE);
+  writeGpuInstanceRecord(records, 0, {
+    geometryRecordIndex: 20,
+    geometryGeneration: 1,
+    productTableSlot: 5,
+    materialHandle: 1,
+    flags: GPU_INSTANCE_FLAGS.Active,
+    debugId: 0,
+    boundsSphere: [0, 0, 0, 1],
+    boundsMin: [-0.5, -0.5, -0.5],
+    boundsMax: [0.5, 0.5, 0.5],
+    currentObjectToWorld: transform,
+    previousObjectToWorld: transform
+  });
+  const handle = {};
+  const scene = {
+    hasDomain: (value) => value === handle,
+    queryBindingsReadable: () => true,
+    bindings: () => ({ contentRevision: 1 }),
+    geometryTraversalRecords: () => new DataView(records.buffer)
+  };
+  const product = {
+    descriptor: { productId, revision: 0, assetRecords: new Uint8Array(128) },
+    productTableSlot: 5,
+    productGeneration: 1,
+    assetReferenceBegin: 20,
+    openMeshSdf: async () => source
+  };
+  const input = { scene, world: handle, products: [product] };
+  const settings = { levels: 3, logicalBricksPerAxis: 6, baseVoxelSize: 0.2, composeRowsPerFrame: 256 };
+  const world = new GiWorld(device, 1, accounting, settings, { atlas: { bricks: [32, 16, 8] } });
+  world.setCamera([0.5, 0.5, 0.5]);
+  world.observe(input);
+  check(await world.prepare(input), "sheared: first plan");
+  for (let serial = 1; serial < 200; serial++) {
+    const command = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
+    world.encodeFrame(command, { serial });
+    command.finish();
+    await command.gpuDone;
+    if (world.prepareEvidence.dirtyRows === 0 && world.ready) break;
+  }
+  check(world.prepareEvidence.dirtyRows === 0, "sheared: every row composes");
+  const field = new Float32Array((await readWords(device, world.world.field, 0, world.world.field.size)).buffer);
+  // World-space faces: corner + two edge vectors (columns of L).
+  const col = (j) => [L[0][j], L[1][j], L[2][j]];
+  const add = (a, b, s = 1) => a.map((v, i) => v + s * b[i]);
+  const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const faces = [];
+  for (let axis = 0; axis < 3; axis++)
+    for (const sign of [-0.5, 0.5]) {
+      const u = col((axis + 1) % 3), w = col((axis + 2) % 3);
+      faces.push({ o: add(add(add(centre, col(axis), sign), u, -0.5), w, -0.5), u, w });
+    }
+  const segment = (p, a, d) => {
+    const s = Math.min(1, Math.max(0, dot(add(p, a, -1), d) / dot(d, d)));
+    return Math.hypot(...add(p, add(a, d, s), -1));
+  };
+  const faceDistance = (p, { o, u, w }) => {
+    // Solve p - o = a u + b w + c n in the face's (non-orthogonal) basis.
+    const q = add(p, o, -1);
+    const uu = dot(u, u), uw = dot(u, w), ww = dot(w, w), qu = dot(q, u), qw = dot(q, w);
+    const det = uu * ww - uw * uw;
+    const a = (qu * ww - qw * uw) / det, b = (qw * uu - qu * uw) / det;
+    if (a >= 0 && a <= 1 && b >= 0 && b <= 1) return Math.hypot(...add(q, add(u.map((v) => v * a), w, b), -1));
+    const ou = add(o, u), ow = add(o, w);
+    return Math.min(segment(p, o, u), segment(p, o, w), segment(p, ou, w), segment(p, ow, u));
+  };
+  const truth = (p) => Math.min(...faces.map((face) => faceDistance(p, face)));
+  const rows = settings.levels * settings.logicalBricksPerAxis ** 3;
+  let checked = 0, unsafe = 0, maxUnsafe = 0, maxUnder = 0, nearChecked = 0, maxNearUnder = 0;
+  const over = [];
+  for (let row = 0; row < rows; row++) {
+    const { level, coord } = giRingCoord(row, world.origins, settings.logicalBricksPerAxis);
+    const v = settings.baseVoxelSize * 2 ** level;
+    for (let cell = 0; cell < 512; cell += 3) {
+      const voxel = [coord[0] * 8 + (cell % 8), coord[1] * 8 + ((cell >> 3) % 8), coord[2] * 8 + (cell >> 6)];
+      const p = voxel.map((c) => (c + 0.5) * v);
+      const value = field[fieldIndex(settings, level, voxel)];
+      const exact = truth(p);
+      checked++;
+      if (value > exact + 2e-3) {
+        unsafe++;
+        maxUnsafe = Math.max(maxUnsafe, value - exact);
+        if (over.length < 6) over.push({ level, p: p.map((c) => +c.toFixed(2)), exact: +exact.toFixed(3), value: +value.toFixed(3) });
+      }
+      maxUnder = Math.max(maxUnder, exact - value);
+      if (exact < 2 * v) {
+        nearChecked++;
+        maxNearUnder = Math.max(maxNearUnder, exact - value);
+      }
+    }
+  }
+  await world.retire();
+  await device.queue.onSubmittedWorkDone();
+  check(unsafe === 0, `sheared: composed distances never exceed the truth (${unsafe}/${checked}, max ${maxUnsafe.toFixed(4)} m): ${JSON.stringify(over)}`);
+  check(nearChecked > 50, `sheared: fixture covers the surface (${nearChecked})`);
+  return { checked, unsafe, nearChecked, maxUnder, maxNearUnder };
 }
