@@ -1,3 +1,4 @@
+import { GEOMETRY_V5_MESHLET_HEADER_BYTES } from "../GeometryAbiV5.js";
 import type { GeometryProductDescriptorV1 } from "./GeometryProductV1.js";
 import type { GeometryTraversalBounds } from "./GeometryTraversalBounds.js";
 
@@ -89,7 +90,7 @@ export function geometryControlIndex(descriptor: GeometryProductDescriptorV1): G
       const c = clusters + cluster * GEOMETRY_CONTROL_CLUSTER_BYTES;
       const fine = read(c), packed = read(c + 4);
       if ((packed & 65535) < 1 || (packed & 65535) > 128 || packed >>> 16 < 1 || packed >>> 16 > 128 ||
-          read(c + 12) !== 64 + (cluster - begin) * 44) {
+          read(c + 12) !== 64 + (cluster - begin) * GEOMETRY_V5_MESHLET_HEADER_BYTES) {
         throw new Error("G5 cluster counts/layout are invalid");
       }
       if (fine === 0xffffffff) {
