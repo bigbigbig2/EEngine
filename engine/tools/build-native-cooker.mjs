@@ -157,7 +157,7 @@ await writeFile(
   join(dirname(output), "source.json"),
   JSON.stringify(
     {
-      profile: "OEGPACK6 G5 Query5 WebABI12 + clod-coverage-error-v7|clod-max-error-v1 Meshlet/Zstd9 Exact transport",
+      profile: "OEGPACK6 G5 Query5 WebABI13 + clod-coverage-error-v7|clod-max-error-v1 Meshlet/Zstd9 Exact transport",
       compiler: spawnSync(compiler, ["--version"], { encoding: "utf8", windowsHide: true }).stdout.trim(),
       args,
       inputs,

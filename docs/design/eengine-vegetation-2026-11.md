@@ -271,6 +271,8 @@ M0、M1（含切包与 D5 判定）已落地；运行时尚未接入 OEGPACK 7�
 | M2-1c 拆为 1c-i / 1c-ii（用户授权代为决定） | 1c-i 只动原生侧：拆出纯内存的 `BuildOegPackV7Bytes`（`OegPackBuilderV7.{h,cpp}`，不依赖 windows.h 与文件系统，可编进 WASM），`WritePackV7` 改为文件 sink 调同一核心；`--pack-format 7` 支持 canonical 输入与显式 `--position-step-log2`。1c-ii 再做 Web cooker V5 链路、ABI 13 与 `consumer.ts:67` 版本断言。 | 原生改动先由 V5 golden 逐字节把关（1c-i 实测不变），Web 侧只增加 | ABI 13 和过期断言留到 1c-ii；1c-i 不改 Web cooker |
 | Web V5 页编码坚持与原生逐字节一致（用户授权代为决定） | 两份 Web cooker WASM 都编进 zstd 压缩器，Web V5 输出与原生 `--pack-format 7` 对同一输入逐字节一致 | 保留原始要求，避免以后出现两套页编码 | WASM 体积增长；1c-ii 实测后单份 WASM 增长超过 300 KB 就回报调度员重新评估 |
 | V7 显式量化步长参数（用户授权代为决定） | 原生 `--position-step-log2 <k>`（步长 2^k m，k ∈ [−40, 0]），只在 `--pack-format 7` 下有效，作用于本次 cook 的每个资产；不传时仍按 0.125 mm ÷ 最大放置缩放选。canonical 输入按单位放置 cook 一个原型 | Web 侧拿不到原生的放置信息，需要显式传步长才能和原生对齐；默认规则不变，现有输出不变 | domain list 仍只出 V6，到 1d 迁移 |
+| M2-1c-ii WASM 体积（用户授权代为决定） | 只给 zstd 源加 `-Oz`，并排除 dfast / greedy / btopt / btultra 块压缩器（只留 9 级用到的 lazy / lazy2 / btlazy2）；decompress 保留（builder 校验 zstd 帧头）。cooker 其余代码优化级别不变 | 初版增长 +439,423 / +440,327 B，超过 300 KB 上限；优化后 single 833,238 B（+247,339）、threads 859,693 B（+248,254），符合原口径。逐字节一致由 `web-native-v7-parity` 判定 | 无 |
+| M2-1c-ii 一致性判定口径（用户授权代为决定） | 严格 SHA-256 一致使用二进制精确网格夹具（坐标与法线都是二进制有理数，测试内生成 GLB，再经原生 `--canonical-output` 得到 OECAN003，不提交二进制文件）；opaque-part 在 k=-14 下的已知差异单独钉死：页 1 偏移 40（组头 `parentError`）Web 0x3d9b42d5 / 原生 0x3d9d1fb5，包长 18,926 / 18,927，其余页逐字节一致 | 已知缺口，不是放宽标准；差异变多、变少、移动或消失都会让测试失败 | M2-1c-iii：两端改用确定性实现消除差异 |
 
 ## Cost Card
 

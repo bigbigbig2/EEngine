@@ -7,7 +7,9 @@
 #include "eengine_asset/Hash.h"
 #include "eengine_asset/MeshSdf.h"
 #include "eengine_asset/MeshSdfMask.h"
+#include "eengine_asset/OegPackBuilderV7.h"
 #include "eengine_asset/OegPackCodec.h"
+#include "eengine_asset/OegPackWriter.h"
 
 #include <algorithm>
 #include <array>
@@ -28,7 +30,7 @@ namespace {
 
 using namespace eengine::asset;
 
-constexpr std::uint32_t kAbiVersion = 12u;
+constexpr std::uint32_t kAbiVersion = 13u;
 /** Upper bound on per-cook worker threads; the pthread pool is sized the same. */
 constexpr std::uint32_t kMaxCookThreads = 8u;
 constexpr std::uint32_t kCanonicalHeaderBytes = 128u;
@@ -935,6 +937,61 @@ std::uint32_t eengine_web_geometry_cook_sdf_step(std::uintptr_t handle, std::uin
         SetError(error);
         return 0xffffffffu;
     }
+}
+
+// M2-1c-ii (ABI 13): one canonical input cooked as V5 and packed as a complete OEGPACK 7 file
+// (no vegetation section, no mesh SDF) through the same BuildOegPackV7Bytes core the native
+// `--pack-format 7 --canonical-input 1 --position-step-log2 k` path writes, so identical inputs
+// give identical bytes. All domains of the canonical input form one asset, like the native
+// canonical prototype. `maxPackBytes` caps the returned file size.
+std::uintptr_t eengine_web_geometry_cook_v5_pack(
+    const std::uint8_t* canonicalInput, std::size_t canonicalInputBytes,
+    const std::uint8_t* recipeInput, std::size_t recipeInputBytes,
+    std::int32_t positionStepLog2, std::uint64_t maxPackBytes) {
+    try {
+        gLastError.clear();
+        if (positionStepLog2 < -40 || positionStepLog2 > 0)
+            throw std::runtime_error("positionStepLog2 must be in [-40, 0]");
+        const GeometryCookRecipeV4 recipe = DecodeRecipe(recipeInput, recipeInputBytes);
+        const CanonicalGeometryAsset canonical = DecodeCanonicalInput(canonicalInput, canonicalInputBytes);
+        GeometryCookRecipeV4 productRecipe = recipe;
+        productRecipe.positionQuantization = kPositionQuantizedV5;
+        productRecipe.positionStepLog2 = 0;
+        const Hash256 productRecipeHash = Sha256(CanonicalRecipeJson(productRecipe));
+        GeometryCookRecipeV4 v5 = recipe;
+        v5.positionQuantization = kPositionQuantizedV5;
+        v5.positionStepLog2 = positionStepLog2;
+        const std::uint32_t threads = std::max(1u, std::min(std::thread::hardware_concurrency(), kMaxCookThreads));
+        CookEvidenceV4 evidence;
+        GeometryCookExecutionV4 execution;
+        execution.threads = threads;
+        std::vector<CookedAssetV5> assets;
+        assets.push_back(CookGeometryAssetV5(canonical, v5, evidence, execution));
+        auto built = std::make_unique<BuiltOegPackV7>(
+            BuildOegPackV7Bytes(std::move(assets), productRecipeHash, VegetationPackInputV7{}, threads));
+        if (built->bytes.size() > maxPackBytes) throw std::runtime_error("OEGPACK 7 exceeds admitted pack budget");
+        return reinterpret_cast<std::uintptr_t>(built.release());
+    } catch (const std::exception& error) {
+        SetError(error);
+        return 0u;
+    }
+}
+
+std::size_t eengine_web_geometry_cook_v5_pack_size(std::uintptr_t pack) {
+    return pack ? reinterpret_cast<const BuiltOegPackV7*>(pack)->bytes.size() : 0u;
+}
+
+std::uint32_t eengine_web_geometry_cook_v5_pack_copy(
+    std::uintptr_t pack, std::uint8_t* output, std::size_t outputBytes) {
+    if (!pack || !output) return 0u;
+    const auto& bytes = reinterpret_cast<const BuiltOegPackV7*>(pack)->bytes;
+    if (outputBytes != bytes.size()) return 0u;
+    std::copy(bytes.begin(), bytes.end(), output);
+    return 1u;
+}
+
+void eengine_web_geometry_cook_v5_pack_destroy(std::uintptr_t pack) {
+    delete reinterpret_cast<BuiltOegPackV7*>(pack);
 }
 
 std::uint32_t eengine_web_geometry_cook_copy_last_error(

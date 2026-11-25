@@ -28,6 +28,8 @@ for (const path of [
   join(core, "src/geometry"),
   join(core, "src/product"),
   join(core, "src/vegetation"),
+  // M2-1c-ii (ABI 13): the pinned Zstd encoder compiled into the WASM.
+  join(core, "vendor/zstd"),
   join(core, "vendor/meshoptimizer"),
   // GI P2-1c mesh SDF: MASK triangles are cut by Cardify (Clipper2 + earcut).
   join(core, "vendor/clipper2"),
@@ -39,6 +41,9 @@ for (const path of [
   join(core, "src/OegPackCodec.cpp"),
   join(core, "src/GeometryCookRecipe.cpp"),
   join(core, "src/ParallelFor.h"),
+  // M2-1c-ii (ABI 13): the in-memory OEGPACK 7 builder core compiled into the WASM.
+  join(core, "src/package/OegPackBuilderV7.cpp"),
+  join(core, "src/package/OegPackBlocks.h"),
   join(web, "CMakeLists.txt"),
   join(core, "geometry-layout-v4.json"),
   fileURLToPath(import.meta.url)
@@ -94,7 +99,7 @@ for (const [build, subdirectory, profile] of [
     join(out, "source.json"),
     JSON.stringify(
       {
-        abiVersion: 12,
+        abiVersion: 13,
         geometryMajor: 5,
         profile,
         compiler: compiler.stdout.trim(),
@@ -106,5 +111,5 @@ for (const [build, subdirectory, profile] of [
       2
     ) + "\n"
   );
-  console.log(`${profile}: copied paired ABI12 JS/WASM with source/build hashes`);
+  console.log(`${profile}: copied paired ABI13 JS/WASM with source/build hashes`);
 }
