@@ -142,3 +142,21 @@ state: current
   - native-surface-frontend-production：Production Surface did not encode（capture 未被 renderFrame 包装写入）；native-surface-acceptance：S3 publication did not become ready。origin/master 基线 worktree 因缺 .local 资产（"not found" JSON）无法对照，**是否 P1-3 引起未定**，下一步需定位。
   - geometry-reconstruction-dungeon：small-02/dungeon 发布产物本地不存在（同 cornell 的 404 情形）。
   - venice / geometry-transport：源数据缺失，按用户指示跳过（待用户提供）。
+
+## 本轮（b613590a 之后）依赖恢复、基线定性与验收进度
+
+- 依赖：根 / engine / validation / tools/atmosphere-port 
+pm ci 成功；examples 无 package-lock，
+pm install 成功（生成的 examples/package-lock.json 与被改写的 yarn.lock、examples/yarn.lock 已还原，不入库）。各 package.json 无 postinstall / patch-package / file: 依赖。node_modules 均非 junction。
+- .local/extreme-web-asset：按 sources.json 逐文件 sha256 校验 61/61 一致，spark/src/shaders 23 个文件存在，无需恢复。build:test 通过。
+- 基线 worktree D:\shu\engine-base-p13（origin/master 3677a868，独立 npm ci，资产以 robocopy 复制，非链接）：
+  - native-surface-frontend-production：基线同样 FAIL "Production Surface did not encode" → **非 P1-3 引起**。
+  - native-surface-acceptance：基线 FAIL "Independent point-light delta 32: 0.0325927734375 vs 0.034916…@1766,994"。master 上 FAIL "S3 publication did not become ready"（200 次 tick 内 _lastFrameDeferral=publication-ready）；诊断性把等待上限临时放到 4000（未提交）后，master 失败点与基线**完全相同**（同一数值同一像素）。结论：最终失败为既有问题；但 master 上管线/发布就绪变慢、超出 200 次 tick，**是否 P1-3 引起未定**（推断：V5 着色器变体编译耗时增加），下一步需对比两边就绪所需 tick 数。
+- geometry-reconstruction-dungeon：源资产 examples/integrated/dungeon-warkarma-texture-compression/assets/dungeon_warkarma.glb（sha256 CAC0FC8C…AAFB1）存在，按 cornell 同方式 V7 重新发布：
+  `node engine/tools/cook-offline-scene.mjs examples/integrated/dungeon-warkarma-texture-compression/assets/dungeon_warkarma.glb .local/virtual-geometry-rebuild-20261108-01/small-02/dungeon-cook 1 --vt --fixed`，再 `publishScenePackage(dungeon-cook, small-02/dungeon)`；releaseId a7f1f718…e202，10341 products / 287 files / 38016700 B。GPU oracle **PASS**（4 阶段 geometryStatus 0）。
+- 35a99ecd：文档与原生 cooker profile 的 WebABI 13→14，交接文档补 frontmatter；check:quick **通过**。
+- e5170d6c：原生默认 7 后，V6 专项测试与 compile-offline-geometry 的 packFormat 6 domain cook 显式传 `--pack-format 6`（断言未改）。
+- test-node（e5170d6c 前一次全量）：pass 1114 / fail 141（known 118，**new 23**）/ skipped 3。e5170d6c 之后单独复跑已转绿：mesh-sdf-format 3、oegpack-v6 3/4、oegpack-v7-mesh-sdf 1、offline-semantic-optimization 4、v4-cook-golden 1、v7-canonical-step 1，共 13 项。
+- **仍待修的新增失败（10 项）**：oegpack-v6「Native OEGPACK6 is deterministic…」（descriptorFromOegPack 现只接 V7 元数据，需改为 V7 包或 V6 描述符入口）；cooked-asset-worker（80 B 驻留行/44 B 夹具）；geometry-product-binary、geometry-product-residency-profile、virtual-geometry-product（V4 顶点格式夹具被 V5 判为非规范）；resident-cluster-capacity ×2（20 字驻留行 → 24 字）；view-geometry-products（44 B meshlet 头 → 56 B）；web-geometry-cooker-abi（fixture 摘要/ABI 14）；web-cook-activation-reserve（错误文本 Noncanonical compact → quantized，需确认语义）。均为夹具未迁 V5，不需放宽断言。
+- vsm-bias：基线 origin/master engine/src 同样无 vsm_sample_page 定义 → 既有问题。
+- 未完成：上述 10 项、test:distribution、25 项 GPU oracle 全量复跑、最终提交。
