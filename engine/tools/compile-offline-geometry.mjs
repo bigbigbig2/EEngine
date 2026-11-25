@@ -36,7 +36,8 @@ import {
   meshInstanceScales,
   domainInstanceScale,
   geometryImportDescriptor,
-  geometrySourceIndexDescriptor
+  geometrySourceIndexDescriptor,
+  lodOutputsByName
 } from "./offline-geometry-checkpoint.mjs";
 import { offlineMaskCoverages, domainMaskCoverage, stageDomainMaskCoverage } from "./offline-mask-coverage.mjs";
 
@@ -283,10 +284,9 @@ export async function compileOfflineGeometry(options) {
                   },
                   { producer }
                 );
-                const lodBlob = lod.outputs[0];
+                const lodBlob = lodOutputsByName(lod.outputs, lodFiles)?.[0];
                 if (
-                  lod.outputs.length !== lodFiles.length ||
-                  lod.outputs.some((item, index) => item.name !== lodFiles[index]) ||
+          !lodBlob ||
                   lod.outputs.some((item) => item.bytes > domainCapacityBytes) ||
                   lodBlob.bytes > domainCapacityBytes
                 )
@@ -412,8 +412,8 @@ export async function compileOfflineGeometry(options) {
                   },
                   { deferCommit: true, onCacheHit: releaseWorker, producer }
                 );
-                const lodBlob = lod.outputs[0];
-                if (lod.outputs.length !== lodFiles.length || lod.outputs.some((item, index) => item.name !== lodFiles[index] || item.bytes > domainCapacityBytes))
+                const lodBlob = lodOutputsByName(lod.outputs, lodFiles)?.[0];
+                if (!lodBlob || lod.outputs.some((item) => item.bytes > domainCapacityBytes))
                   throw new Error("Cooked domain exceeds capacity or changed its outputs");
                 await taskStore.geometryIndex(
                   importIndex,
@@ -499,7 +499,7 @@ export async function compileOfflineGeometry(options) {
       options.onProgress?.({ ...progress, stage: "start" });
       const descriptor = geometryAssemblyDescriptor(
         assemblyCookerHash,
-        group.flatMap((domain) => (packFormat === 7 ? domain.lod.outputs.map((item) => item.id) : [domain.lodBlob.id])),
+        group.flatMap((domain) => (packFormat === 7 ? lodOutputsByName(domain.lod.outputs, lodFiles).map((item) => item.id) : [domain.lodBlob.id])),
         geometryRecipe,
         group.map((domain) => domainInstanceScale(sdfScales, domain)),
         group.map((domain) => domainMaskCoverage(maskCoverages, domain)),
@@ -520,7 +520,7 @@ export async function compileOfflineGeometry(options) {
             if (/[\t\r\n]/.test(source.path)) throw new Error("Invalid domain extent path");
             group[index].assemblyExtent = source;
             if (packFormat === 7) {
-              const v5 = domain.lod.outputs[1];
+              const v5 = lodOutputsByName(domain.lod.outputs, lodFiles)[1];
               const extent = await lodStore.extent(v5.id, v5.bytes, (event) =>
                 options.onProgress?.({ ...progress, stage: "verify-lod", ...event })
               );
@@ -749,6 +749,7 @@ export async function compileOfflineGeometry(options) {
       prototypes,
       limits: { memoryLimit, domainCapacityBytes, prototypeTargetBytes },
       geometryRecipe,
+      packFormat,
       sourceTriangles: result.sourceTriangles,
       peakWorkingBytes: result.peakWorkingBytes
     });

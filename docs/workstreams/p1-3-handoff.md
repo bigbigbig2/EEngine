@@ -41,3 +41,18 @@
 2. `engine/tools/cook-range-gltf-scene.mjs` 第 182–184 行 → 传入 compile 调用。
 3. `engine/tools/offline-assembled-geometry.mjs` 第 112 行 `geometryAssemblyDescriptor(...)`。
 4. `engine/tests/oracle/geometry-transport-gpu.mjs` 与 helpers 的 `openOegPackV6` → V7。
+## 本轮新增（fecdfd6f 之后）
+
+- 原生 cooker 已按 74641f5a 源码重建（旧二进制 16:51 早于源码 17:48，是离线发布测试失败的根因之一）。
+- `lodOutputsByName`（offline-geometry-checkpoint.mjs）：CAS 按文件名排序输出，`domain-v5.oelod` 排在 `domain.oelod` 前；compile / checkpoint / resume 全部改按名取 V4、V5，不再按位置。
+- `offline-assembled-geometry.mjs` resume 迁 V7：读 `geometry-cook.json` 的 `packFormat`（缺省 6 = 旧报告，保持身份），传 lodFormat/lodFiles 与 V4+V5 两个 blob；`compile-offline-geometry.mjs` 报告写入 `packFormat`。
+- 发布 / 校验工具换 `openOegPackV7`：compile-asset-release、repack-asset-release、release-startup-index、asset-release-accounting、offline-geometry-verifier、offline-geometry-inspector。
+- `OegPackV7AssetRecord` 补 assetId / boundsSphere / boundsMin / boundsMax（字节布局与 V6 相同）。
+- `GeometryProductV1` 资产 flags 校验改为 V5 已知掩码（quantized=16 合法）。
+
+## 当前测试状态（本轮）
+
+- offline-publication-resume / placement-stream / publication-concurrency + differential-corpus：pass 14，fail 3。
+  - 2 项：`engine/tools/asset-size-geometry.mjs` 第 76–86 行 `inspectGeometryPack` 只认 OEGPACK 6 头（u32(8)!==6）、V4 layout json 与 V4 meshlet/顶点计数 → **下一步**：按 V7 头（352 B、尾部字段 decodeOegPackHeaderTailV7）与 V5 meshlet 56 B / geometryMeshletVertexBytesV5 重写计数，不改断言。
+  - 1 项：Nyx harness，已知失败（env:upstream-geometry；本次运行未设 UPSTREAM_GEOMETRY_SOURCE_DIR，设了也因 checkout 缺 MiniEngine/Model/MeshletBuilder.cpp 失败）。
+- build:test：通过（含 OegPackV7.ts / GeometryProductV1.ts 改动）。check:quick、全量 test-node、test:distribution、GPU oracle：本轮未跑。

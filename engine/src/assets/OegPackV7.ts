@@ -59,6 +59,11 @@ export class OegPackV7Error extends Error {
 }
 
 export interface OegPackV7AssetRecord {
+  /** Asset record bytes 0..80 are laid out as in OEGPACK 6 (id, bounds sphere, AABB). */
+  readonly assetId: string;
+  readonly boundsSphere: readonly [number, number, number, number];
+  readonly boundsMin: readonly [number, number, number];
+  readonly boundsMax: readonly [number, number, number];
   readonly rootNodeBegin: number;
   readonly rootNodeCount: number;
   readonly hierarchyBegin: number;
@@ -287,7 +292,13 @@ export async function openOegPackV7(source: RangeReadablePack, options: OegPackV
   const assets: OegPackV7AssetRecord[] = [];
   for (let a = 0; a < assetCount; a++) {
     const at = Number(u64(72)) + a * ASSET_STRIDE;
+    const f32 = (offset: number, count: number) =>
+      Object.freeze(Array.from({ length: count }, (_, i) => view.getFloat32(at + offset + i * 4, true)));
     assets.push({
+      assetId: Array.from(metadata.subarray(at, at + 32), (b) => b.toString(16).padStart(2, "0")).join(""),
+      boundsSphere: f32(32, 4) as unknown as readonly [number, number, number, number],
+      boundsMin: f32(48, 3) as unknown as readonly [number, number, number],
+      boundsMax: f32(60, 3) as unknown as readonly [number, number, number],
       rootNodeBegin: w(at + 72), rootNodeCount: w(at + 76), hierarchyBegin: w(at + 80), hierarchyCount: w(at + 84),
       groupBegin: w(at + 88), groupCount: w(at + 92), bootstrapPageBegin: w(at + 96), bootstrapPageCount: w(at + 100),
       sourceTriangleCount: w(at + 104), flags: w(at + 116)

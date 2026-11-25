@@ -50,6 +50,16 @@ export function geometrySourceIndexDescriptor(task, usage, compatibility, cooker
   };
 }
 
+/**
+ * LOD outputs in `lodFiles` order (V4 then V5 for OEGPACK 7), or null when the set differs.
+ * The CAS lists action outputs sorted by name, so "domain-v5.oelod" precedes "domain.oelod".
+ */
+export function lodOutputsByName(outputs, lodFiles) {
+  if (!Array.isArray(outputs) || outputs.length !== lodFiles.length) return null;
+  const ordered = lodFiles.map((name) => outputs.find((item) => item.name === name));
+  return ordered.every(Boolean) ? ordered : null;
+}
+
 /** Prototype assembly identity; shared by fresh assembly and publication resume. */
 /**
  * Assembly identity. `meshSdfInstanceScales[i]` is the largest linear scale of any placement of domain i:
@@ -192,13 +202,13 @@ export async function loadOfflineGeometryCheckpoint(checkpoint, context) {
         canonicalJson(
           geometryImportDescriptor(task, usage, compatibility, cookerHash, imported.canonicalHash, geometryRecipe, lodFormat(task))
         ) ||
-      lod.outputs.length !== lodFiles.length ||
-      lod.outputs.some((item, index) => item.name !== lodFiles[index] || item.bytes > domainCapacityBytes) ||
-      canonicalJson(lod.outputs[0]) !== canonicalJson(prepared.lodBlob)
+      !lodOutputsByName(lod.outputs, lodFiles) ||
+      lod.outputs.some((item) => item.bytes > domainCapacityBytes) ||
+      canonicalJson(lodOutputsByName(lod.outputs, lodFiles)[0]) !== canonicalJson(prepared.lodBlob)
     ) {
       throw new Error("Prepared domain recipe/output mismatch");
     }
-    const lodBlob = lod.outputs[0];
+    const lodBlob = lodOutputsByName(lod.outputs, lodFiles)[0];
     if (lodBlob.bytes > domainCapacityBytes) throw new Error("Cooked domain exceeds capacity");
     // The actual assembly consumer authenticates the immutable domain bytes.
     domains.push({
