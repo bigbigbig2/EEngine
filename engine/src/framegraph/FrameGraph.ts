@@ -77,8 +77,6 @@ export class FrameGraphContext {
   }
 }
 
-type FrameGraphExecuteContext = FrameGraphContext;
-
 interface FrameGraphEvidence {
   readonly builds: number;
   readonly compiled: boolean;

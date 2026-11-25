@@ -68,7 +68,3 @@ interface PassNodeRef {
 export function isTransientEntry(entry: ResourceEntry): boolean {
   return !entry.imported;
 }
-
-function isImportedEntry(entry: ResourceEntry): boolean {
-  return entry.imported;
-}
