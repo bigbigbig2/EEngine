@@ -183,11 +183,12 @@ M0、M1（含切包与 D5 判定）已落地；运行时尚未接入 OEGPACK 7�
 - **GPU 种子**：V2 把种子写成恢复遍的 8 字记录格式，复用 `batch.w != 0` 读原子计数的路径，不新增模式分支。`maxDepth` 用 cook 时静态上界 max(装配域深度) + max(部件深度)，写进 VegetationScene，不来自读回。GPU 批的拒绝区按 `VEGETATION_SEED_CAPACITY` 固定额度，否则份额为 0 会关掉恢复遍。
 - **展开**：`select_nodes` 遇到需要细化的 `PART_REF` 时分配派生帧实例槽（同一个帧实例缓冲尾部，`derivedBase = highWaterCount`，通过 uniform 传入），用与 `view_geometry_instances` 同一个构建函数写完整 336 B 记录（`GPU_FRAME_INSTANCE_STRIDE`，含上一帧变换 = 植物上一帧 × 部件、generation、flags）与派生 identity；所有按槽读 identity 的消费者改走 `eengine_instance_identity(slot)`。派生计数只在 begin 清零，首遍槽在恢复遍保持有效；计数读取前 `min(capacity)`。
 - **派生区溢出（修正）**：M1-4b 之后第 0 层没有 cluster，[E_proxy, G₀) 区间只有部件本身能画，派生槽满时不展开就会让部件整体消失。正确语义：溢出的 `PART_REF` 由更粗一级（第 1 层粗层 cluster）回答——遍历在该 PART_PROXY 组的父层终止，等价于把该部件的切换阈值临时抬到 G₀ 以上；同时计 `derived_dropped` 并由 RendererCore 提高植被 SSE（延迟一帧消费）。GPU oracle 用缩小的派生容量断言无洞。
-- **种子溢出（修正）**：`VEGETATION_SEED_OVERFLOW` 的植物不得计入 `plant_culled` 消失；溢出植物按装配根（最粗粗层）或 IMPOSTOR 回答，计独立计数并触发 SSE 回退。
+- **派生区溢出不出洞（F14，M2-0-9）**：溢出判定在分配之前做（`atomicAdd` 返回值 ≥ 容量即回退，不写越界槽），回退目标固定为该 PART_PROXY 组的父层粗层 cluster，后者在 cook 时保证存在（第 0 层无 cluster，不能作兜底）；同一 `PART_REF` 在首遍与恢复遍的回退结论一致。`derived_dropped` 进植被统计头，RendererCore 下一帧把植被 SSE 乘 1.25（上限 4×，连续 8 帧无溢出后每帧回落 1/8）。
+- **种子溢出（修正，M2-0-9）**：`VEGETATION_SEED_OVERFLOW` 的植物不计入 `plant_culled`，单独计 `seed_overflow`；当帧按装配根（最粗粗层）或 IMPOSTOR 回答，不消失；回退手段是提高植被 SSE（与派生溢出共用同一 SSE 控制，取两者较大倍率），不丢植物。
 - **角色**：transparent 角色不展开 `PART_REF`（植被已无透明材质），以 role 常量禁用并断言派生计数为 0。
-- **VSM**：VSM 的 `ViewGeometryExecution` 与主视图共享 `main.instances`（`ShadowGeometryWork.ts` 第 94–104 行），而且编码在主视图光栅之后。选定：**VSM 不展开 `PART_REF`**，只在 clipmap 级 ≤ `L_mesh` 时用 DAG 并停在装配粗层（闭合，不出洞），粗级用替身（M4）。这样共享缓冲保持对 VSM 只读。
-- **HZB**：每帧仍只构建一次（体素合并步骤不存在）；植物恢复计数并进现有恢复控制头，条件重建判定同时看主几何与植被恢复，不新增 HZB pass。
-- **时域门控（修正）**：现在 FSR3 foliage pass、TAA foliage 保护、覆盖率帧相位都只在存在 `alpha_method === "hashed"` 材质时打开；卡片几何化后 Pine 没有 MASK，保护整体失效，溶解带被当成普通不透明表面。正确设计：溶解类片元与替身覆盖率裁剪片元由 `native_temporal_seed` 置同一个随机覆盖率位；门控改为"有 hashed 路由 **或** VegetationScene 存在"，FSR3 与 TAA 共用这一判定；`veg_rand` 的帧号与覆盖率帧相位共用 `preparedFrameIndex`，不另立帧号源。
+- **VSM**：VSM 的 `ViewGeometryExecution` 与主视图共享 `main.instances`（`ShadowGeometryWork.ts` 第 94–104 行），而且编码在主视图光栅之后。选定：**VSM 不展开 `PART_REF`**，只在 clipmap 级 ≤ `L_mesh` 时用 DAG 并停在装配粗层（闭合，不出洞），粗级用替身（M4）。这样共享缓冲保持对 VSM 只读。（M2-0-9 复核：选"停在粗层"而非"VSM 分视图派生区"，理由见方案比较「派生帧实例」；VSM 的 `select_nodes` 以 role 常量禁用 `PART_REF` 展开，派生计数恒 0。）
+- **HZB**：每帧仍只构建一次（体素合并步骤不存在）；植物恢复计数并进现有恢复控制头，条件重建判定同时看主几何与植被恢复，不新增 HZB pass。原计划中 V2b 之后的第二次 HZB 构建已删除（M2-0-9）：V2b 复用主几何当帧 HZB，oracle 断言 `lastBuildCount` 每帧 1。
+- **时域门控（修正）**：现在 FSR3 foliage pass、TAA foliage 保护、覆盖率帧相位都只在存在 `alpha_method === "hashed"` 材质时打开；卡片几何化后 Pine 没有 MASK，保护整体失效，溶解带被当成普通不透明表面。正确设计：溶解类片元与替身覆盖率裁剪片元由 `native_temporal_seed` 置同一个随机覆盖率位；门控改为"有 hashed 路由 **或** VegetationScene 存在"，FSR3 与 TAA 共用这一判定；`veg_rand` 的帧号与覆盖率帧相位共用 `preparedFrameIndex`，不另立帧号源。溶解带与替身覆盖率裁剪片元都设覆盖率位（M2-0-9），使 FSR3 reactive / TAA 保护覆盖到它们。
 - **溶解**：植物处于 BOTH 或绘制距离溶解时，其 cluster 进"溶解"光栅类，片元按 `veg_rand(pixel, frame, plant_seed, channel)` 丢弃；只有溶解带植物付代价。
 - **查询**：GI SDF、世界光线、几何查询只看装配粗层的一级查询割，不展开部件。
 
@@ -261,6 +262,9 @@ M0、M1（含切包与 D5 判定）已落地；运行时尚未接入 OEGPACK 7�
 | 实例访问器按 `componentType` / `normalized` 解码（S2，用户授权代为决定） | 支持 float 与归一化 byte/ubyte/short/ushort（glTF 2.0 解码公式，有符号取 max(c/max,−1)）；非归一化整型拒绝 | glTF 与 EXT_mesh_gpu_instancing 允许归一化整型 ROTATION/SCALE；非归一化整型不是合法 TRS，拒绝比误读安全 |
 | stage-a `c` 行十进制兼容（M2-0-5，用户授权代为决定） | 写出用 f32 位模式 `0x????????`；读取仍接受十进制 | 稳定优先：手写测试 job 不失效。影响：位精确只对新写出的 job 成立 |
 | stage-a `c` 行拒绝 NaN / Inf（M2-0-5，用户授权代为决定） | cooker 读 `c` 行遇 NaN/Inf 报错 | 从入口挡住非法变换。影响：此前可能被静默接受的坏输入现在 cook 失败 |
+| 派生溢出 SSE 控制参数（M2-0-9，用户授权代为决定） | 溢出帧下一帧 ×1.25，上限 4×，连续 8 帧无溢出后每帧回落 1/8；种子溢出共用此控制 | 稳定优先：乘性升、缓慢降避免 SSE 振荡；共用一套控制避免两套回退互相打架。影响：溢出时远处细节变粗但不出洞；参数由 M2-5 闭合测量复核 |
+| VSM 停在粗层而非分视图派生区（M2-0-9，用户授权代为决定） | VSM 不展开 `PART_REF` | 稳定优先：共享 `main.instances` 对 VSM 保持只读，不新增计数与显存；阴影细节损失在 clipmap 粗级本就不可见。影响：近景阴影用装配粗层轮廓 |
+| 派生容量缩小 oracle 暂不注册（M2-0-9，用户授权代为决定） | `engine/tests/oracle/vegetation-derived-overflow-gpu.mjs` 入库，契约测试只检查加载与断言清单，M2-5 运行时落地后再注册进 `tools/gpu-oracle/registry.mjs` | 运行时尚无 VegetationScene，提前注册会让 GPU 门禁必然失败。影响：M2-5 须注册并真跑 |
 | V4 cook golden 门禁形态（M2-0-6，用户授权代为决定） | 清单 `engine/tests/fixtures/v4-cook-golden/manifest.txt` 记 4 场景（cornell / dungeon / venicemask / sponza）918 个文件的 sha256，按相对路径码元排序、LF；门禁 `engine/tests/contract/v4-cook-golden.test.mjs` 只比对、列出增删改文件；更新须显式 `node tools/v4-cook-golden.mjs --twice --update`（先证两次 cook 一致再写）；4 场景并行 cook；cooker 或场景源缺失时跳过而非失败 | 稳定优先：逐字节比对不放宽，测试永不自动重写清单；并行使门禁约 45 s，落在 test:node 单文件 90 s 预算内。影响：任何改变 V4 输出的改动都须同时提交新清单并在提交信息说明；无原生 cooker 的环境不覆盖此门禁 |
 
 ## Cost Card
