@@ -99,13 +99,9 @@ function emulate(settings, origins, host, origin, direction, tMax, steps) {
     }
     const v = voxel(level);
     if (s.status === 1) return { status: MISS, t, level, fallback };
-    if (s.status === 2) {
-      fallback = 1;
-      t += 4 * v;
-      continue;
-    }
-    const e = s.d - 0.5 * v;
-    if (e < 0.5 * v) return { status: HIT, t, level, fallback };
+    if (s.status === 2) return { status: EXHAUSTED, t, level, fallback: 1 };
+    const e = s.d - 0.8660254 * v;
+    if (s.d < v) return { status: HIT, t, level, fallback };
     if (e > 8 * v && level + 1 < settings.levels) level++;
     t += e;
   }

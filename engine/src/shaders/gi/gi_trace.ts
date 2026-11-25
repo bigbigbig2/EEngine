@@ -224,13 +224,17 @@ fn gi_world_trace_level(origin: vec3f, direction: vec3f, t_max: f32, seed: u32, 
       break;
     }
     if (s.status == GI_SAMPLE_PENDING) {
-      // Coarsest brick not composed yet: crossed in half-brick steps.
+      // Coarsest brick not composed yet: stop here instead of stepping blind (that
+      // crossed walls); the caller reads the brick cache or last frame's radiance.
       fallback = 1u;
-      t += 4.0 * v;
-      continue;
+      result.status = GI_TRACE_EXHAUSTED;
+      break;
     }
-    let e = s.d - 0.5 * v;
-    if (e < 0.5 * v) {
+    // Trilinear interpolation of the corner distances over-estimates the true distance
+    // by up to half the voxel diagonal, (sqrt(3) / 2) v, so the safe step subtracts it.
+    let e = s.d - 0.8660254 * v;
+    // Hit within one voxel of the field (unchanged from the 0.5 v form: d < v).
+    if (s.d < v) {
       result.status = GI_TRACE_HIT;
       break;
     }

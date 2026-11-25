@@ -202,8 +202,6 @@ export class GpuNativeMaterialScene {
     command: GPUCommandContext,
     private readonly physicalSun: boolean,
     initialReflectionProfile: SssrProfile = "off",
-    /** Unused since GI P2-3 (the voxel material projection is gone); removed with the P4 cleanup. */
-    _globalIllumination = false,
     private localLights = true,
     initialVsmFilter: VsmFilterMode = "stable-pcf",
     initialAmbientOcclusion: AmbientOcclusionConsumer = "scalar",

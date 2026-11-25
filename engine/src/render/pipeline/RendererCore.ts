@@ -2918,7 +2918,7 @@ export class Renderer {
     ) {
       this.prepareScratchExtent(state, width, height, viewport.width, viewport.height);
       // Incompatible pixel histories cannot be used at the new extent. Retire
-      // them before replacement allocation, while retaining the GI world/AS.
+      // them before replacement allocation, while retaining the GI world.
       state.nativeTaa.releaseHistory();
       state.fsr3.releaseHistory();
       state.seed.releaseHistory();

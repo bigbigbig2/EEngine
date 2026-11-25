@@ -101,6 +101,13 @@ export class GiRenderer {
   private idleFrames = 0;
   private stopped = false;
   private failure: unknown;
+  /** Last background plan rejected for capacity; GI binds the neutral D until the
+   * planned input (instance world or product list) changes. */
+  private capacityFailure: {
+    readonly message: string;
+    readonly world: GpuRenderWorldRuntime["instanceHandle"];
+    readonly products: readonly VirtualGeometryResidency[];
+  } | null = null;
   private encodedSerial = -1;
   private pipelines: ScreenPipelinesHandle | null = null;
   private pipelinePreparation: Promise<void> | null = null;
@@ -277,6 +284,7 @@ export class GiRenderer {
       this.views.set(input.view, state);
     }
     const active =
+      this.capacityFailure === null &&
       world !== null &&
       world.ready &&
       lighting !== null &&
@@ -366,6 +374,15 @@ export class GiRenderer {
     if (this.pumping !== null || this.stopped) {
       return;
     }
+    const capacity = this.capacityFailure;
+    const latest = this.latest;
+    if (capacity !== null) {
+      if (latest !== null && latest.runtime.instanceHandle === capacity.world && latest.products === capacity.products) {
+        return;
+      }
+      this.capacityFailure = null;
+      this.idleFrames = IDLE_REFRESH_FRAMES;
+    }
     this.idleFrames++;
     const world = this.world;
     const due =
@@ -377,12 +394,24 @@ export class GiRenderer {
       return;
     }
     this.idleFrames = 0;
+    const planned = this.latest;
     const pump = Promise.resolve()
       .then(() => this.pump())
       .catch((error) => {
-        if (!this.stopped) {
-          this.failure = error;
+        if (this.stopped) {
+          return;
         }
+        if (error instanceof RangeError && planned !== null) {
+          // Capacity (e.g. SDF instances over maxInstances): GI stays inactive and
+          // observable through `cost.capacityFailure`; no replan until the input changes.
+          this.capacityFailure = {
+            message: error.message,
+            world: planned.runtime.instanceHandle,
+            products: planned.products
+          };
+          return;
+        }
+        this.failure = error;
       });
     this.pumping = pump;
     void pump.finally(() => {
@@ -471,6 +500,8 @@ export class GiRenderer {
     return Object.freeze({
       profile: this.settings.profile,
       worldReady: world?.ready ?? false,
+      // Capacity rejection of the last plan (GI inactive until the input changes); null otherwise.
+      capacityFailure: this.capacityFailure?.message ?? null,
       views: this.views.size,
       screens,
       worldBytes: world?.allocatedBytes ?? 0,

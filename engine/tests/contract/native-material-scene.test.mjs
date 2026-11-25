@@ -240,7 +240,6 @@ test("bootstrap defers shadow dependencies and publishes full quality only after
     true,
     "off",
     false,
-    false,
     "stable-pcf",
     "off",
     false,
@@ -315,7 +314,6 @@ test("bootstrap upgrade discards edits during compilation and releases pending r
     true,
     "off",
     false,
-    false,
     "stable-pcf",
     "off",
     false,
@@ -383,7 +381,6 @@ test("startup scene keeps post-upgrade material refresh asynchronous and atomic"
     upload,
     true,
     "off",
-    false,
     false,
     "stable-pcf",
     "off",
@@ -744,7 +741,6 @@ test("new world reuses immutable material work but owns independent values and G
       upload,
       false,
       "off",
-      false,
       true,
       "stable-pcf",
       "scalar",
@@ -801,8 +797,7 @@ test("hashed coverage parameters publish atomically across abort/retry and retai
     new Map(),
     upload,
     false,
-    "off",
-    true
+    "off"
   );
   await scene.ready;
   upload.onBeforeFinish.send1(upload);

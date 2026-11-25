@@ -1797,13 +1797,13 @@ export async function runSssrProductionGpuOracle(options = {}) {
     renderer.fsr3_enabled = true;
     renderer.temporal_jitter_enabled = true;
     renderer.setAmbientOcclusionSettings({ enabled: true, mode: "directional" });
-    renderer.setSurfelGiSettings({ enabled: true, capacity: 128 });
+    renderer.setGlobalIlluminationSettings({ enabled: true });
     await tick();
     await tick();
     const combinedStages = renderer.mainFrameGraphEvidence().program.stages;
     check(
-      renderer.surfelGiEvidence(combinedScene)?.frames.some((frame) => frame > 0),
-      "real SurfelGI world history committed alongside SSR"
+      renderer.globalIlluminationEvidence(combinedScene) !== null,
+      "real GI owner live alongside SSR"
     );
     check(
       combinedStages.includes("sssr") && combinedStages.includes("fsr3") && (captured.geometry.residentClusters && captured.geometry.banks.length === 4),
@@ -1816,10 +1816,10 @@ export async function runSssrProductionGpuOracle(options = {}) {
     const combinedHdr = await read("corrected");
     check(combinedHdr.every(Number.isFinite), "combined pre-FSR HDR is finite");
     const combinedEnergy = await inspectEnergy();
-    renderer.setSurfelGiSettings({ enabled: false });
+    renderer.setGlobalIlluminationSettings({ enabled: false });
     await tick();
     check(
-      renderer.surfelGiEvidence(combinedScene) === null && (await read("corrected")).every(Number.isFinite),
+      renderer.globalIlluminationEvidence(combinedScene) === null && (await read("corrected")).every(Number.isFinite),
       "GI retirement retains finite corrected HDR and the SSR owner"
     );
     results.push({ name: "Product-SurfelGI-VSM-AO-SSSR-native-AA-composition", combinedEnergy });

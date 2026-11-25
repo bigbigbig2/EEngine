@@ -213,7 +213,7 @@ export function giRadianceClampLuminance(sunIrradiance: readonly [number, number
 }
 
 /** GI U1: linear depth slack (m) and slope of the reprojection test of a screen hit
- * against its captured texel (half extent, nearest of 2x2). */
+ * against its captured texel (half extent; one point load of the texel, no normal test). */
 const GI_RADIANCE_DEPTH_SLACK = 0.1;
 const GI_RADIANCE_DEPTH_SLOPE = 0.03;
 
@@ -1239,7 +1239,8 @@ fn world_resolve(@builtin(global_invocation_id) id: vec3u) {
     return;
   }
   // Miss: the ray left the captured world. A pending brick is no outcome (the trace
-  // goes on one level coarser), so a brick not composed yet never reads the sky.
+  // goes on one level coarser, and a pending coarsest brick ends it EXHAUSTED above),
+  // so a brick not composed yet never reads the sky.
   gi_store_ray(id.x, gi_environment(end, probe.direction), ${GI_SCREEN_RAY_CLASS.environmentMiss}.0);
 }
 

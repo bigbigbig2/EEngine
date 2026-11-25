@@ -697,7 +697,7 @@ export class GiScreen extends GiGpuOwner {
    * Encode after Native Surface wrote `radiance` and after this frame's screen passes
    * (they read the previous capture from the same texture); the FrameGraph orders both.
    * A frame that skips it (debug views that rewrite Native Surface/HDR) leaves the
-   * next frame without a radiance history: its screen hits take the voxel fallback.
+   * next frame without a radiance history: its world hits stay dark (worldUnlit).
    */
   encodeCapture(command: GPUCommandContext, input: GiScreenCaptureInput, pipelines: ScreenPipelinesHandle): void {
     const encoding = this.encoding;

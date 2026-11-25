@@ -188,7 +188,7 @@ export async function accountScene(
       remark({
         object: uri,
         decision: "retained",
-        consumer: "resident validation / GeometryQueryCut / SCGI",
+        consumer: "resident validation / GeometryQueryCut",
         evidence: "measured",
         reason:
           "Query4 stores a bounded graph and independent per-geometry-page source identity blocks; sequence/default columns avoid expanded maps",

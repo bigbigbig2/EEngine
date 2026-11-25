@@ -640,7 +640,6 @@ export class GpuRenderWorld {
         command,
         physicalSun,
         reflectionProfile,
-        globalIllumination,
         localLights,
         vsmFilter,
         ambientOcclusion,
