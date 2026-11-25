@@ -18,7 +18,7 @@ async function compile(device, label, code) {
 }
 
 /** Every production GI/nearest-depth shader variant compiles on the real adapter. */
-export async function runGiV3ScreenShaderGpu() {
+export async function runGiScreenShaderGpu() {
   const adapter = await navigator.gpu.requestAdapter();
   assert.ok(adapter, "WebGPU adapter");
   const device = await adapter.requestDevice();
@@ -89,7 +89,7 @@ function statistics(texels) {
  * world becomes live without frame waits, D support/statistics, and a 180 degree
  * camera turn (first frame has no black supported texels; frames to converge).
  */
-export async function runGiV3ScreenGpu() {
+export async function runGiScreenGpu() {
   const renderer = new Renderer({
     autoExposure: false,
     fixedExposure: 5,

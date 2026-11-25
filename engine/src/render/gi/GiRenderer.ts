@@ -10,7 +10,7 @@ import type { PhysicalEnvironmentView } from "../environment/PhysicalEnvironment
 import type { GPUViewContext } from "../ViewContext.js";
 import type { GlobalIlluminationSettings } from "./GlobalIlluminationSettings.js";
 import { GiWorld } from "./GiWorld.js";
-import { giV3Settings } from "./GiV3Settings.js";
+import { giWorldSettings } from "./GiWorldSettings.js";
 import type { GiWorldLightingCapture } from "./GiWorldLighting.js";
 import { GI_SCREEN_POLICIES, GiScreen, type GiScreenCaptureInput, type ScreenPipelinesHandle } from "./GiScreen.js";
 
@@ -432,7 +432,7 @@ export class GiRenderer {
       this.graphics.device,
       this.deviceEpoch,
       this.graphics.resource_accounting,
-      giV3Settings({ profile: this.settings.profile })
+      giWorldSettings({ profile: this.settings.profile })
     ));
     const primary = this.views.values().next().value;
     if (primary !== undefined) {

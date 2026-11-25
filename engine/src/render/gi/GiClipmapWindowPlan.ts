@@ -1,5 +1,5 @@
-import { giV3BrickOrigin, giV3WrapCoordinate } from "./GiV3Math.js";
-import type { GiV3Settings } from "./GiV3Settings.js";
+import { giClipmapBrickOrigin, giClipmapWrapCoordinate } from "./GiClipmapMath.js";
+import type { GiWorldSettings } from "./GiWorldSettings.js";
 
 /**
  * GI world: host-side planning of the clipmap windows (P2: the composed mesh SDF
@@ -22,7 +22,7 @@ export type GiLevelOrigins = readonly GiLevelOrigin[];
  * camera position, keeping each previous origin inside its hysteresis band. */
 export function giClipmapOrigins(
   position: readonly [number, number, number],
-  settings: Pick<GiV3Settings, "baseVoxelSize" | "levels" | "logicalBricksPerAxis">,
+  settings: Pick<GiWorldSettings, "baseVoxelSize" | "levels" | "logicalBricksPerAxis">,
   previous?: GiLevelOrigins | null
 ): GiLevelOrigins {
   const dimension = settings.logicalBricksPerAxis;
@@ -36,7 +36,7 @@ export function giClipmapOrigins(
     const edge = 8 * size;
     const origin: [number, number, number] = [0, 0, 0];
     for (let axis = 0; axis < 3; axis++) {
-      let value = giV3BrickOrigin(position[axis]!, size, dimension);
+      let value = giClipmapBrickOrigin(position[axis]!, size, dimension);
       const kept = previous?.[level]?.[axis];
       if (kept !== undefined) {
         // Camera position relative to the kept window's central brick, in bricks.
@@ -71,8 +71,8 @@ export function giChangedLevels(previous: GiLevelOrigins | null, next: GiLevelOr
 export function giRingIndex(level: number, coord: GiLevelOrigin, dimension: number): number {
   return (
     level * dimension ** 3 +
-    giV3WrapCoordinate(coord[0], dimension) +
-    dimension * (giV3WrapCoordinate(coord[1], dimension) + dimension * giV3WrapCoordinate(coord[2], dimension))
+    giClipmapWrapCoordinate(coord[0], dimension) +
+    dimension * (giClipmapWrapCoordinate(coord[1], dimension) + dimension * giClipmapWrapCoordinate(coord[2], dimension))
   );
 }
 
@@ -91,7 +91,7 @@ export function giRingCoord(ring: number, origins: GiLevelOrigins, dimension: nu
     throw new RangeError("GI ring index exceeds the clipmap levels");
   }
   const coord = [0, 1, 2].map((axis) => {
-    const base = giV3WrapCoordinate(origin[axis]!, dimension);
+    const base = giClipmapWrapCoordinate(origin[axis]!, dimension);
     return origin[axis]! + ((wrapped[axis]! - base + dimension) % dimension);
   }) as [number, number, number];
   return { level, coord };

@@ -13,9 +13,9 @@ import {
   type GiClipmapGeometry
 } from "./GiSdfClipmapPlan.js";
 import { GiSdfWorld, giSdfWorldProduct, type GiSdfPublication, type GiSdfWorldSettings } from "./GiSdfWorld.js";
-import { giV3Settings, type GiV3Settings } from "./GiV3Settings.js";
+import { giWorldSettings, type GiWorldSettings } from "./GiWorldSettings.js";
 import { GiWorldLighting, sameGiLightingCapture, type GiWorldLightingCapture, type GiWorldLightingFrame } from "./GiWorldLighting.js";
-import { giClipmapOrigins, giSameOrigin, type GiLevelOrigin, type GiLevelOrigins } from "./GiWorldResidencyPlan.js";
+import { giClipmapOrigins, giSameOrigin, type GiLevelOrigin, type GiLevelOrigins } from "./GiClipmapWindowPlan.js";
 
 /** Diagnostics of the GI world (P2-3, mesh SDF). */
 export interface GiWorldPrepareEvidence {
@@ -60,7 +60,7 @@ function originsKey(origins: GiLevelOrigins): string {
  * is ready once every brick of the coarsest level is composed.
  */
 export class GiWorld {
-  readonly settings: GiV3Settings;
+  readonly settings: GiWorldSettings;
   private sdf: GiSdfWorld | null = null;
   private clipmap: GiSdfClipmap | null = null;
   private creating: Promise<void> | null = null;
@@ -87,10 +87,10 @@ export class GiWorld {
     private readonly device: GPUDevice,
     readonly deviceEpoch: number,
     private readonly accounting?: ResourceAccounting,
-    settings: Partial<GiV3Settings> = {},
+    settings: Partial<GiWorldSettings> = {},
     private readonly sdfSettings: Partial<GiSdfWorldSettings> = {}
   ) {
-    this.settings = giV3Settings(settings);
+    this.settings = giWorldSettings(settings);
     this.composeState = new GiComposeState(giClipmapRows({ levels: this.settings.levels, bricksPerAxis: this.settings.logicalBricksPerAxis }));
   }
 

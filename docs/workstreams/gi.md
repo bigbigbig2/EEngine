@@ -12,8 +12,8 @@ verifies:
     - engine/src/shaders/gi/gi_sdf_compose.ts
     - engine/src/shaders/gi/gi_trace.ts
     - engine/src/shaders/gi/gi_screen.ts
-    - engine/tests/oracle/gi-v3-world-gpu.mjs
-    - engine/tests/oracle/gi-v3-trace-gpu.mjs
+    - engine/tests/oracle/gi-world-gpu.mjs
+    - engine/tests/oracle/gi-world-trace-gpu.mjs
     - engine/tests/oracle/gi-screen-equivalence-gpu.mjs
     - engine/tests/oracle/gi-sdf-world-gpu.mjs
 ---
@@ -24,10 +24,11 @@ verifies:
 
 - **进度**：P0 ✅、P1 ✅（已跑闭合）、P2-1a / 1b / 1c ✅、P2-2 ✅；**P2-3 已提交（`8eb04322`），但没有验证**。之后的提交只有目录拉平（`83ae3b7f`）、shader 分目录（`612f48a4`）和文档修正（`bed9252f`），不改 GI 行为。
 - **审评（2026-11-25）**：R1 已提交 `d63bac6c`；R2 收尾 `7551ee15`；equivalence 快照按 R1 重冻结 `6b5e7c9c`。
-- **GPU oracle（2026-11-25，本机 nvidia turing，Chrome 158）**：`gi-sdf-world` ✅（654 brick 上传、35 常驻）；`gi-v3-world` ✅（readyFrame 4，maxNearError 0.205，traceHits 256，各向异性 unsafe 0/262656）；`gi-v3-trace` ✅（4096/4096 一致，hits 1317，exhausted 0，fallbacks 91，maxBehind 0）；`gi-screen-equivalence` ✅ exact（快照 R1；worldUnlit 0.361、screenRadiance 0.271、worldHit 0.139、environmentMiss 0.230、worldNearest 0）；`gi-v3-screen` ✅（worldReady，frameDispatches 16，capacityFailure null）；`sssr-production` / `sssr-phase12-production` ❌ `HDR replacement 1188/0: 0.277 > 1.2e-4`，回退 R1 的 GI 源码后同样失败，不是 R1 引入，原因待查（SSSR 能量断言，不在 GI 范围）。
+- **GPU oracle（2026-11-25，本机 nvidia turing，Chrome 158）**：`gi-sdf-world` ✅（654 brick 上传、35 常驻）；`gi-world` ✅（readyFrame 4，maxNearError 0.205，traceHits 256，各向异性 unsafe 0/262656）；`gi-world-trace` ✅（4096/4096 一致，hits 1317，exhausted 0，fallbacks 91，maxBehind 0）；`gi-screen-equivalence` ✅ exact（快照 R1；worldUnlit 0.361、screenRadiance 0.271、worldHit 0.139、environmentMiss 0.230、worldNearest 0）；`gi-screen` ✅（worldReady，frameDispatches 16，capacityFailure null）；`sssr-production` / `sssr-phase12-production` ❌ `HDR replacement 1188/0: 0.277 > 1.2e-4`，回退 R1 的 GI 源码后同样失败，不是 R1 引入，原因待查（SSSR 能量断言，不在 GI 范围）。
 - **test:node**：清单外 63 项，均非 GI：本机环境（cooker 写 TEMP 失败 42、g++ 8.1 无 c++20 11、ffmpeg 缺 2 等）和 3 个测试文件导入已不存在的导出（native-material-bindings、native-visibility、geometry-product-workload）。
 - **没跑的检查**：P2 闭合；P2-3 之后的世界端性能基线。
-- **下一步**：查 SSSR HDR replacement 失败的来源；N1 改名；P2 闭合。
+- **N1（2026-11-25）**：`GiV3*` 已改名为 `GiWorld*` / `GiClipmap*`，测试与 oracle 改为 `gi-world` / `gi-world-trace` / `gi-screen(-shaders)` / `gi-clipmap-window`，纯改名，GI oracle 全绿。
+- **下一步**：查 SSSR HDR replacement 失败的来源；P2 闭合。
 - **已知代价**：屏幕外没见过的表面没有间接光（`worldUnlit` 写 0，开放问题 S1），P2 的太阳项预期低于 P1，不算回归。
 
 ## 目标与验收
@@ -63,7 +64,7 @@ verifies:
 | R2 退休链清理 | 删 `world_ray_geometry.ts`、`WorldRayBindings.ts`、`GpuNativeMaterialScene` 的废字段；`WorldRayAbi` 改名；修 4 处过时注释（AS、voxel fallback、GI voxel source、SCGI） | rg 0 命中；check:quick、frame-program 契约 | ✅ `d63bac6c` + `7551ee15`（改名 `gpu/GeometryQueryInstanceAbi.ts`）；engine/ 内 0 命中，docs/ 只剩退休记录与历史文件清单 |
 | R3 屏幕 / 追踪待修项 | S2 重投影改为 2×2 取深度最接近者，或改注释；S3 visibility 的 g/b/a 复用深度匹配坐标；S4 厚度阈值移入 Settings / ABI；S5 非有限样本剔除、pdf 下限；S6 去掉每帧两处分配；T2 粗层命中阈值与降层；T3 续追 +1 级；W3 √ 下界证明或改 max；W4 网格截断时的保守性 | 每项一条：gi-screen-equivalence 射线不变或类别占比变化可解释；W3 剪切单实例 oracle 不高估；T2 狭缝 hit.t 对解析值 | 未开始 |
 | P2 闭合 | Sponza + Bistro，对比 P1 闭合 | 设计「最小验证证据」的闭合口径；记录 `worldUnlit` 占比 | 未跑 |
-| N1 GiV3 改名 | `GiV3*` → `GiWorld*` / `GiClipmap*`，`GiWorldResidencyPlan` 同时改名，owner 标签与 5 个测试文件名一起改，不留别名 | check:quick、gi oracle 全套 | 未开始（与 P2 收尾同批或单独提交，待定） |
+| N1 GiV3 改名 | `GiV3*` → `GiWorld*` / `GiClipmap*`，`GiClipmapWindowPlan` 同时改名，owner 标签与 5 个测试文件名一起改，不留别名 | check:quick、gi oracle 全套 | ✅ 2026-11-25 单独提交；check:quick、GI 契约单测、gi-screen-shaders / gi-sdf-world / gi-world / gi-world-trace / gi-screen-equivalence / gi-screen / gi-toggle 全部通过 |
 | P3 | 命中点表面 / 缓存（先解决开放问题 P1、S1）；命中点直接光照采样 VSM | 先写设计；`worldUnlit` 消失，离屏亮墙参考对比 | 未开始 |
 | P4 | 屏幕端 pass 合并（目标约 7 个）与补丁复评 | `frameDispatches` 下降、equivalence 不变 | 未开始 |
 
@@ -78,6 +79,7 @@ verifies:
 - 2026-11-23：radiance history 半分辨率 `rgba16float`；截断阈值为 2 × 太阳辐照度亮度 / π，没有太阳时不截断。
 - 2026-11-23：重投影深度容差 0.1 m + 3%；屏幕步数上限 64，`screenDistance` = 200 m。
 - 2026-11-24：P2 只换几何表示；世界命中点只读上一帧画面，失败为 0，P3 替换（用户选甲）。
+- 2026-11-25：N1 新名（用户授权代为决定）：`GiV3Abi`→`GiWorldAbi`（`GI_WORLD_ABI`），`GiV3Settings`→`GiWorldSettings`（`GI_WORLD_DEFAULTS` / `giWorldSettings`），`GiV3Math`→`GiClipmapMath`（`giClipmapWrapCoordinate` / `giClipmapBrickOrigin`），`GiWorldResidencyPlan`→`GiClipmapWindowPlan`；owner 标签 `GI V3/*`→`GI/*`（`GI/screen probes` 已描述内容，`GI/` 前缀与 `GI/sdf`、`GI/clipmap` 一致）；oracle `gi-v3-world/trace/screen(-shaders)`→`gi-world` / `gi-world-trace` / `gi-screen` / `gi-screen-shaders`。理由：均无现有符号冲突；`gi-world-trace` 而非 `gi-trace` 以标明世界端。
 - 2026-11-24：clipmap 密集存储、合成不用原子；h = 0.1 m，三级 mip；无符号 r8。
 - 2026-11-24：MASK 按材质 `alphaCutoff` 切开三角形；Web cooker 同步产出 SDF；只支持刚体，蒙皮不在 P2。
 - 2026-11-24：SDF 段在 OEGPACK 头 272 / 280，由 6.0 写包器写，7.0 沿用。

@@ -5,8 +5,8 @@ import test from "node:test";
 
 const layout = await import("../../.test-dist/render/gi/GiSdfLayout.js");
 const { giClipmapOrigins, giRingIndex } =
-  await import("../../.test-dist/render/gi/GiWorldResidencyPlan.js");
-const { GI_V3_DEFAULTS } = await import("../../.test-dist/render/gi/GiV3Settings.js");
+  await import("../../.test-dist/render/gi/GiClipmapWindowPlan.js");
+const { GI_WORLD_DEFAULTS } = await import("../../.test-dist/render/gi/GiWorldSettings.js");
 const sdfFormat = await import("../../.test-dist/assets/MeshSdfFormatV1.js");
 const abi = await import("../../.test-dist/assets/web-cook/wasm/WebGeometryCookerAbi.js");
 const { cookWasmGeometryProductRevisionV1 } =
@@ -87,9 +87,9 @@ async function section() {
 }
 
 const settings = {
-  baseVoxelSize: GI_V3_DEFAULTS.baseVoxelSize,
-  levels: GI_V3_DEFAULTS.levels,
-  logicalBricksPerAxis: GI_V3_DEFAULTS.logicalBricksPerAxis
+  baseVoxelSize: GI_WORLD_DEFAULTS.baseVoxelSize,
+  levels: GI_WORLD_DEFAULTS.levels,
+  logicalBricksPerAxis: GI_WORLD_DEFAULTS.logicalBricksPerAxis
 };
 const translate = (x, y, z, s = 1) => new Float32Array([s, 0, 0, 0, 0, s, 0, 0, 0, 0, s, 0, x, y, z, 1]);
 function geometryAt(camera) {

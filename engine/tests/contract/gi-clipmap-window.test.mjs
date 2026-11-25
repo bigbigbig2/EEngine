@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { giV3Settings } from "../../.test-dist/render/gi/GiV3Settings.js";
+import { giWorldSettings } from "../../.test-dist/render/gi/GiWorldSettings.js";
 import {
   giChangedLevels,
   giClipmapOrigins,
   giRingCoord,
   giRingIndex,
   giScrolledRows
-} from "../../.test-dist/render/gi/GiWorldResidencyPlan.js";
+} from "../../.test-dist/render/gi/GiClipmapWindowPlan.js";
 import {
   GiComposeState,
   giComposeOrder,
@@ -15,13 +15,13 @@ import {
   giSdfInstanceSignatures
 } from "../../.test-dist/render/gi/GiSdfClipmapPlan.js";
 
-const settings = giV3Settings();
+const settings = giWorldSettings();
 const n = settings.logicalBricksPerAxis;
 const levels = settings.levels;
 
 test("GI clipmap: a window re-centres only past a quarter brick beyond its central brick", () => {
   // One level, 4 bricks per axis (central brick = origin + 2), edge 1.6 m.
-  const one = giV3Settings({ levels: 1, logicalBricksPerAxis: 4 });
+  const one = giWorldSettings({ levels: 1, logicalBricksPerAxis: 4 });
   let origins = giClipmapOrigins([0, 0, 0], one);
   assert.equal(origins[0][0], -2);
   // 1.2 bricks into the window: still inside central brick + hysteresis.

@@ -29,8 +29,8 @@ import {
   giSdfSceneInstances,
   giSdfSlotTexel
 } from "../../.test-dist/render/gi/GiSdfLayout.js";
-import { giClipmapOrigins } from "../../.test-dist/render/gi/GiWorldResidencyPlan.js";
-import { GI_V3_DEFAULTS } from "../../.test-dist/render/gi/GiV3Settings.js";
+import { giClipmapOrigins } from "../../.test-dist/render/gi/GiClipmapWindowPlan.js";
+import { GI_WORLD_DEFAULTS } from "../../.test-dist/render/gi/GiWorldSettings.js";
 import {
   writeGpuInstanceRecord,
   GPU_INSTANCE_RECORD_STRIDE,
@@ -167,9 +167,9 @@ export async function runGiSdfWorldGpu(device) {
   place(1, 1, translate(3, 0, 0));
   place(2, 0, translate(40, 0, 0, 2));
   const settings = {
-    baseVoxelSize: GI_V3_DEFAULTS.baseVoxelSize,
-    levels: GI_V3_DEFAULTS.levels,
-    logicalBricksPerAxis: GI_V3_DEFAULTS.logicalBricksPerAxis
+    baseVoxelSize: GI_WORLD_DEFAULTS.baseVoxelSize,
+    levels: GI_WORLD_DEFAULTS.levels,
+    logicalBricksPerAxis: GI_WORLD_DEFAULTS.logicalBricksPerAxis
   };
   const product = {
     key: "oracle",

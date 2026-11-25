@@ -6,10 +6,10 @@
 //       is at most one voxel of its level in front of it; a clear ray never hits.
 // Pending rows (not composed for the brick the window holds) are answered one level
 // coarser and flagged; leaving the coarsest window is a miss.
-import { giV3Settings } from "../../.test-dist/render/gi/GiV3Settings.js";
-import { GI_WORLD_STORE_ABI as STORE, encodeGiWorldParams } from "../../.test-dist/render/gi/GiV3Abi.js";
+import { giWorldSettings } from "../../.test-dist/render/gi/GiWorldSettings.js";
+import { GI_WORLD_STORE_ABI as STORE, encodeGiWorldParams } from "../../.test-dist/render/gi/GiWorldAbi.js";
 import { giWorldTraceBatchWgsl } from "../../.test-dist/shaders/gi/gi_trace.js";
-import { giRingIndex } from "../../.test-dist/render/gi/GiWorldResidencyPlan.js";
+import { giRingIndex } from "../../.test-dist/render/gi/GiClipmapWindowPlan.js";
 import { fieldIndex, syntheticClipmap } from "./reference/gi-world-synthetic.mjs";
 
 const MISS = STORE.traceStatus.miss;
@@ -24,7 +24,7 @@ function lcg(seed) {
   };
 }
 function check(condition, message) {
-  if (!condition) throw new Error(`gi-v3-trace: ${message}`);
+  if (!condition) throw new Error(`gi-world-trace: ${message}`);
 }
 
 const SPHERES = [
@@ -107,8 +107,8 @@ function emulate(settings, origins, host, origin, direction, tMax, steps) {
   }
 }
 
-export async function runGiV3TraceGpu(device) {
-  const settings = giV3Settings({ levels: 3, logicalBricksPerAxis: 6, baseVoxelSize: 0.2, profile: "quality" });
+export async function runGiWorldTraceGpu(device) {
+  const settings = giWorldSettings({ levels: 3, logicalBricksPerAxis: 6, baseVoxelSize: 0.2, profile: "quality" });
   const half = settings.logicalBricksPerAxis / 2;
   const origins = Array.from({ length: settings.levels }, () => [-half, -half, -half]);
   // Pending: a slab of level-0 bricks (x = 0 column) and one level-1 brick.

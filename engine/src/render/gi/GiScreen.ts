@@ -227,19 +227,19 @@ function screenPipelines(lighting: GiWorldLighting): Promise<ScreenPipelines> {
     const cache = geometryQueryPipelines(device);
     const screenLayout = cache.layouts.obtainBindGroupLayout({ entries: [...SCREEN_LAYOUT] });
     const layout = device.createPipelineLayout({
-      label: "GI V3/screen probes",
+      label: "GI/screen probes",
       bindGroupLayouts: [screenLayout, layouts.world, layouts.capture]
     });
     const module = device.createShaderModule({
-      label: "GI V3/screen probes",
+      label: "GI/screen probes",
       code: giScreenWgsl(variant.physical, variant.clouds)
     });
     const captureLayout = device.createPipelineLayout({
-      label: "GI V3/radiance capture",
+      label: "GI/radiance capture",
       bindGroupLayouts: [cache.layouts.obtainBindGroupLayout({ entries: [...CAPTURE_LAYOUT] })]
     });
     const captureModule = device.createShaderModule({
-      label: "GI V3/radiance capture",
+      label: "GI/radiance capture",
       code: giRadianceCaptureWgsl()
     });
     pending = (async () => {
@@ -248,14 +248,14 @@ function screenPipelines(lighting: GiWorldLighting): Promise<ScreenPipelines> {
         stages.set(
           stage,
           await device.createComputePipelineAsync({
-            label: `GI V3/screen ${stage}`,
+            label: `GI/screen ${stage}`,
             layout,
             compute: { module, entryPoint: stage }
           })
         );
       }
       const capture = await device.createComputePipelineAsync({
-        label: "GI V3/radiance capture",
+        label: "GI/radiance capture",
         layout: captureLayout,
         compute: { module: captureModule, entryPoint: "radiance_capture" }
       });
@@ -366,7 +366,7 @@ export class GiScreen extends GiGpuOwner {
     accounting?: ResourceAccounting
   ) {
     const capacity = planGiScreenCapacity(width, height, policy);
-    super(device, "GI V3/screen probes", capacity.bufferBytes + 4096, accounting);
+    super(device, "GI/screen probes", capacity.bufferBytes + 4096, accounting);
     this.capacity = capacity;
     this.policy = policy;
     const textures: GPUTexture[] = [];
@@ -391,7 +391,7 @@ export class GiScreen extends GiGpuOwner {
         height = capacity.outputHeight
       ): GPUTexture => {
         const resource = device.createTexture({
-          label: `GI V3/screen ${label}`,
+          label: `GI/screen ${label}`,
           size: [width, height],
           format,
           // COPY_SRC: diagnostic/oracle readback only; never read back by frames.
@@ -401,7 +401,7 @@ export class GiScreen extends GiGpuOwner {
         const handle = accounting?.created(
           {
             kind: "texture",
-            owner: "GI V3/screen probes",
+            owner: "GI/screen probes",
             category: "resident",
             label: resource.label,
             bytes: width * height * (format === "rgba8unorm" ? 4 : format === "rgba32float" ? 16 : 8)
@@ -420,7 +420,7 @@ export class GiScreen extends GiGpuOwner {
       this.geometry = texture("surface cache", "rgba32float");
       this.radianceHistory = texture("radiance history", "rgba16float", capacity.radianceWidth, capacity.radianceHeight);
       this.geometryDummy = device.createTexture({
-        label: "GI V3/screen surface cache stand-in",
+        label: "GI/screen surface cache stand-in",
         size: [1, 1],
         format: "rgba32float",
         usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
@@ -543,7 +543,7 @@ export class GiScreen extends GiGpuOwner {
       for (const [label, read, write, writesGeometry] of variants) {
         groups.push(
           this.device.createBindGroup({
-            label: `GI V3/screen probes ${label} ${parity}`,
+            label: `GI/screen probes ${label} ${parity}`,
             layout,
             entries: [
               { binding: B.frame, resource: { buffer: this.frameBuffer } },
@@ -659,7 +659,7 @@ export class GiScreen extends GiGpuOwner {
       temporal: [Math.ceil(capacity.outputWidth / 8), Math.ceil(capacity.outputHeight / 8)]
     };
     for (const stage of GI_SCREEN_STAGES) {
-      const pass = beginNativeComputePass(command, GI_SCREEN_SCOPES[stage], { label: `GI V3/screen ${stage}` });
+      const pass = beginNativeComputePass(command, GI_SCREEN_SCOPES[stage], { label: `GI/screen ${stage}` });
       pass.setPipeline(pipelines.stages.get(stage)!);
       pass.setBindGroup(0, stageGroups[stage] ?? frameGroup);
       pass.setBindGroup(1, worldGroup);
@@ -714,7 +714,7 @@ export class GiScreen extends GiGpuOwner {
     let cached = this.captureGroup;
     if (cached === null || !key.every((value, index) => value === cached!.key[index])) {
       const group = this.device.createBindGroup({
-        label: "GI V3/radiance capture",
+        label: "GI/radiance capture",
         layout: pipelines.captureLayout,
         entries: [
           { binding: C.frame, resource: { buffer: this.frameBuffer } },
@@ -727,7 +727,7 @@ export class GiScreen extends GiGpuOwner {
       cached = { key, group };
       this.captureGroup = cached;
     }
-    const pass = beginNativeComputePass(command, GI_RADIANCE_CAPTURE_SCOPE, { label: "GI V3/radiance capture" });
+    const pass = beginNativeComputePass(command, GI_RADIANCE_CAPTURE_SCOPE, { label: "GI/radiance capture" });
     pass.setPipeline(pipelines.capture);
     pass.setBindGroup(0, cached.group);
     pass.dispatchWorkgroups(

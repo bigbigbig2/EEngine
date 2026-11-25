@@ -31,3 +31,9 @@ verifies:
 - sssr-production / phase12：HDR replacement 断言失败（0.277 > 1.2e-4），回退 R1 的 GI 源码后同样失败，非 R1 引入，未修。
 - test:node：清单外 63 项，全部为本机环境或非 GI 的过时导入，GI 测试无新失败。
 - 没跑：P2 闭合（加载 Sponza / Bistro，归入里程碑）。
+
+## 2026-11-25 N1 GiV3 改名
+
+- `GiV3Abi/Math/Settings`、`GiWorldResidencyPlan` → `GiWorldAbi` / `GiClipmapMath` / `GiWorldSettings` / `GiClipmapWindowPlan`；owner 标签 `GI V3/*` → `GI/*`；4 个测试文件 git mv（`gi-world-gpu`、`gi-world-trace-gpu`、`gi-screen-gpu`、`gi-clipmap-window.test`），registry / VALIDATION / 设计文档同步，不留别名。
+- 检查：check:quick PASS；GI 契约单测 16/16；GPU oracle gi-screen-shaders、gi-sdf-world、gi-world、gi-world-trace、gi-screen-equivalence（exact）、gi-screen、gi-toggle 全部通过，数值与改名前一致。
+- 没跑：完整 test:node、sssr-*（既存失败，非 GI）、P2 闭合。

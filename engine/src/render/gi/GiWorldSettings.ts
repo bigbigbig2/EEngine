@@ -17,7 +17,7 @@ export const GI_WORLD_PROFILES: Readonly<Record<GiWorldProfileName, GiWorldProfi
  * bricks of 8^3 voxels each, voxel size `baseVoxelSize` x 2^level. Each window holds a
  * dense composed distance field; `composeRowsPerFrame` bricks are (re)composed per frame.
  */
-export interface GiV3Settings {
+export interface GiWorldSettings {
   readonly enabled: boolean;
   readonly profile: GiWorldProfileName;
   readonly baseVoxelSize: number;
@@ -30,7 +30,7 @@ export interface GiV3Settings {
   readonly diagnostics: boolean;
 }
 
-export const GI_V3_DEFAULTS: GiV3Settings = Object.freeze({
+export const GI_WORLD_DEFAULTS: GiWorldSettings = Object.freeze({
   enabled: false,
   profile: "performance",
   baseVoxelSize: 0.2,
@@ -42,40 +42,40 @@ export const GI_V3_DEFAULTS: GiV3Settings = Object.freeze({
   diagnostics: false
 });
 
-export function giWorldProfile(settings: Pick<GiV3Settings, "profile">): GiWorldProfile {
+export function giWorldProfile(settings: Pick<GiWorldSettings, "profile">): GiWorldProfile {
   return GI_WORLD_PROFILES[settings.profile];
 }
 
-export function giV3Settings(patch: Partial<GiV3Settings> = {}): GiV3Settings {
+export function giWorldSettings(patch: Partial<GiWorldSettings> = {}): GiWorldSettings {
   for (const key of Object.keys(patch)) {
-    if (!Object.hasOwn(GI_V3_DEFAULTS, key)) {
-      throw new RangeError(`Unknown GI V3 setting '${key}'`);
+    if (!Object.hasOwn(GI_WORLD_DEFAULTS, key)) {
+      throw new RangeError(`Unknown GI world setting '${key}'`);
     }
   }
-  const value = { ...GI_V3_DEFAULTS, ...patch };
-  for (const key of Object.keys(GI_V3_DEFAULTS) as Array<keyof GiV3Settings>) {
+  const value = { ...GI_WORLD_DEFAULTS, ...patch };
+  for (const key of Object.keys(GI_WORLD_DEFAULTS) as Array<keyof GiWorldSettings>) {
     if (key === "enabled" || key === "diagnostics") {
       if (typeof value[key] !== "boolean") {
-        throw new RangeError(`GI V3 ${key} must be boolean`);
+        throw new RangeError(`GI world ${key} must be boolean`);
       }
     } else if (key === "profile") {
       if (!Object.hasOwn(GI_WORLD_PROFILES, value.profile)) {
-        throw new RangeError("GI V3 profile must be 'performance' or 'quality'");
+        throw new RangeError("GI world profile must be 'performance' or 'quality'");
       }
     } else if (key === "baseVoxelSize" || key === "radianceScale") {
       const number = value[key];
       if (!Number.isFinite(Math.fround(number)) || number <= 0 || Math.fround(number) === 0) {
-        throw new RangeError(`GI V3 ${key} must be positive finite f32`);
+        throw new RangeError(`GI world ${key} must be positive finite f32`);
       }
     } else if (!Number.isSafeInteger(value[key]) || (value[key] as number) < 1) {
-      throw new RangeError(`GI V3 ${key} must be a positive safe integer`);
+      throw new RangeError(`GI world ${key} must be a positive safe integer`);
     }
   }
   if (value.levels > 16 || value.logicalBricksPerAxis < 2 || value.logicalBricksPerAxis > 64) {
-    throw new RangeError("GI V3 clipmap dimensions exceed the planning domain");
+    throw new RangeError("GI world clipmap dimensions exceed the planning domain");
   }
   if (value.composeRowsPerFrame > 65535) {
-    throw new RangeError("GI V3 composeRowsPerFrame exceeds one dispatch dimension");
+    throw new RangeError("GI world composeRowsPerFrame exceeds one dispatch dimension");
   }
   return Object.freeze(value);
 }

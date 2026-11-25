@@ -1,7 +1,7 @@
 /** Internal GI world ABI (P2, mesh SDF world). CPU and WGSL layouts below are the
  * single source of truth for the composed clipmap, its trace consumers and the brick
  * radiance cache. */
-export const GI_V3_ABI = Object.freeze({
+export const GI_WORLD_ABI = Object.freeze({
   version: 3,
   brickEdge: 8,
   voxelsPerBrick: 512
@@ -9,7 +9,7 @@ export const GI_V3_ABI = Object.freeze({
 
 /**
  * GI world store (one per GiWorld device epoch), addressed by ring row: row r of
- * level k is giRingIndex(k, brick coordinate) (GiWorldResidencyPlan), 12^3 rows per
+ * level k is giRingIndex(k, brick coordinate) (GiClipmapWindowPlan), 12^3 rows per
  * level by default; voxel v of the window is (wrap(brick) x 8 + v mod 8) on each axis.
  *
  * `field`: f32 per voxel, level-major, (x + D (y + D z)) with D = 8 x bricks per

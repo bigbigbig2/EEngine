@@ -18,7 +18,7 @@ import { ROOM_BOXES, ROOM_POSE, ROOM_SUN, ROOM_SKY } from "./fixtures/gi-screen-
 
 const WIDTH = 1280;
 const HEIGHT = 720;
-const isGi = (label) => /^GI\b|GI V3|GI\//.test(label);
+const isGi = (label) => /^GI\b|GI\//.test(label);
 
 export async function runGiToggleGpu() {
   const renderer = new Renderer({

@@ -90,7 +90,7 @@ export class GiWorldLighting extends GiGpuOwner {
     readonly lighting: GiWorldLightingCapture,
     accounting?: ResourceAccounting
   ) {
-    super(world.device, "GI V3/world lighting", 1024 * 1024, accounting);
+    super(world.device, "GI/world lighting", 1024 * 1024, accounting);
     const lease = lighting.retain();
     this.lease = lease;
     this.releases.push(() => lease.release());
@@ -182,12 +182,12 @@ export class GiWorldLighting extends GiGpuOwner {
     const layouts = [worldEntries, workEntries, lightingEntries].map((entries) =>
       cache.layouts.obtainBindGroupLayout({ entries: [...entries] })
     );
-    const module = { label: "GI V3/world lighting", code: giWorldLightingWgsl() };
+    const module = { label: "GI/world lighting", code: giWorldLightingWgsl() };
     for (const stage of GI_WORLD_LIGHTING_STAGES) {
       this.pipelines.set(
         stage,
         await cache.prepare({
-          label: `GI V3/world lighting ${stage}`,
+          label: `GI/world lighting ${stage}`,
           layout: { bindGroupLayouts: [worldEntries, workEntries].map((entries) => ({ entries: [...entries] })) },
           compute: { module, entryPoint: stage }
         })
@@ -195,7 +195,7 @@ export class GiWorldLighting extends GiGpuOwner {
     }
     this.worldLayout = layouts[0]!;
     this.worldGroup = device.createBindGroup({
-      label: "GI V3/world store",
+      label: "GI/world store",
       layout: layouts[0]!,
       entries: [
         { binding: B.world.params, resource: { buffer: this.world.params } },
@@ -206,13 +206,13 @@ export class GiWorldLighting extends GiGpuOwner {
       ]
     });
     this.workGroup = device.createBindGroup({
-      label: "GI V3/world lighting frame",
+      label: "GI/world lighting frame",
       layout: layouts[1]!,
       entries: [{ binding: B.work.frame, resource: { buffer: this.frame } }]
     });
     this.lightingLayout = layouts[2]!;
     this.lightingGroup = device.createBindGroup({
-      label: "GI V3/world lighting capture",
+      label: "GI/world lighting capture",
       layout: layouts[2]!,
       entries: [
         { binding: B.lighting.environment, resource: this.lighting.environment },
@@ -283,9 +283,9 @@ export class GiWorldLighting extends GiGpuOwner {
       const timing = input.timing;
       const pass =
         timing === undefined
-          ? beginNativeComputePass(command, GI_WORLD_LIGHTING_SCOPES[stage], { label: `GI V3/world lighting ${stage}` })
+          ? beginNativeComputePass(command, GI_WORLD_LIGHTING_SCOPES[stage], { label: `GI/world lighting ${stage}` })
           : command.gpu_encoder.beginComputePass({
-              label: `GI V3/world lighting ${stage}`,
+              label: `GI/world lighting ${stage}`,
               timestampWrites: {
                 querySet: timing.querySet,
                 beginningOfPassWriteIndex: timing.first + index * 2,

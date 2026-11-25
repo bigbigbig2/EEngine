@@ -7,7 +7,7 @@
 //   - a deterministic slot allocation in one brick atlas (8^3 r8unorm texels per brick);
 //   - the asset record table and the dense per-(asset, mip) brick lookup;
 //   - the SDF instance records (world -> asset affine, conservative distance scale);
-//   - the instance grid: for every clipmap brick (ring row, GiWorldResidencyPlan.giRingIndex),
+//   - the instance grid: for every clipmap brick (ring row, GiClipmapWindowPlan.giRingIndex),
 //     the instances whose SDF box of that level's mip reaches it (composition input).
 
 import {
@@ -24,8 +24,8 @@ import {
   GPU_INSTANCE_RECORD_OFFSETS,
   GPU_INSTANCE_RECORD_STRIDE
 } from "../../gpu/GpuInstanceAbi.js";
-import { giRingIndex, type GiLevelOrigins } from "./GiWorldResidencyPlan.js";
-import type { GiV3Settings } from "./GiV3Settings.js";
+import { giRingIndex, type GiLevelOrigins } from "./GiClipmapWindowPlan.js";
+import type { GiWorldSettings } from "./GiWorldSettings.js";
 
 export const GI_SDF_ASSET_RECORD_BYTES = 64;
 export const GI_SDF_INSTANCE_RECORD_BYTES = 96;
@@ -93,7 +93,7 @@ export interface GiSdfInstanceInput {
 
 export interface GiSdfWorldGeometry {
   readonly origins: GiLevelOrigins;
-  readonly settings: Pick<GiV3Settings, "baseVoxelSize" | "levels" | "logicalBricksPerAxis">;
+  readonly settings: Pick<GiWorldSettings, "baseVoxelSize" | "levels" | "logicalBricksPerAxis">;
   readonly camera: readonly [number, number, number];
 }
 

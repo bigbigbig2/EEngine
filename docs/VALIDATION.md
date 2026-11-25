@@ -65,15 +65,15 @@ verifies:
 
 | 检查 | 命令 | 场景 |
 | --- | --- | --- |
-| 着色器编译 | `node tools/gpu-oracle.mjs gi-v3-screen-shaders` | 无（约 3 s） |
-| 世界端追踪、光照、体素、世界 | `gi-v3-trace`、`gi-v3-lighting`、`gi-v3-voxel`、`gi-v3-world` | 合成 |
+| 着色器编译 | `node tools/gpu-oracle.mjs gi-screen-shaders` | 无（约 3 s） |
+| 世界端追踪、世界 | `gi-world-trace`、`gi-world` | 合成 |
 | 太阳反弹（解析真值） | `gi-sun-bounce` | 合成，改世界端或光照时跑 |
 | 画质定量（漏光、薄墙、MASK） | `gi-quality` | 合成 |
 | 屏幕追踪等价性（射线逐条对比冻结参考） | `gi-screen-equivalence` | 合成房间（约 1 min）；参考快照在 `fixtures/gi-screen-reference.mjs` |
 | 运动稳定性（probe 历史被拒比例、D 闪烁：同一像素 / 重投影到同一表面点） | `gi-screen-motion` | 合成柱廊（约 2 min），只做版本间的相对比较 |
 | 光照突变恢复（太阳仰角突降 30° 后，剩余误差降到突变量 10% 以内的帧数；目标 ≤ 30 只报告，超过 60 帧才失败） | `gi-light-change` | 合成房间（约 1 min） |
 | 运行时开关 GI（关 90 帧再开，每帧提交成功、不编译任何材质程序） | `gi-toggle` | 合成房间（约 1 min） |
-| ~~`gi-v3-screen`、`gi-v3-sponza`~~ | 加载完整 Sponza，**归入闭合** | Sponza |
+| `gi-screen`（`gi-v3-sponza` 已在 P2-3 删除） | 加载完整 Sponza，**归入闭合** | Sponza |
 
 ## 4. 闭合
 

@@ -22,7 +22,7 @@ verifies:
     - engine/src/render/gi/GiSdfClipmap.ts
     - engine/src/render/gi/GiSdfClipmapPlan.ts
     - engine/src/render/gi/GiWorldLighting.ts
-    - engine/src/render/gi/GiWorldResidencyPlan.ts
+    - engine/src/render/gi/GiClipmapWindowPlan.ts
     - engine/src/shaders/gi/gi_sdf_compose.ts
     - engine/src/render/gi/GlobalIlluminationSettings.ts
     - engine/src/shaders/gi/gi_trace.ts
@@ -47,7 +47,7 @@ verifies:
 ## GI 方案 S
 
 - **公开设置**：`globalIllumination: { enabled, profile: "performance" | "quality", contactOcclusion }`（`contactOcclusion` ∈ [0, 1]，默认 0.5；`GlobalIlluminationSettings.ts`，`Renderer.setGlobalIlluminationSettings`），不保留 `surfelGi` 别名。Sponza / Dungeon / Bistro 示例默认开启性能档；Bistro 用 `?gi=0` 关闭、`?gi=quality` 切到对比档，Bistro 的验证脚本固定传 `gi=0`，与历史基线一致。
-- **Owner 链**：`RendererCore` → `GiRenderer`（每个 World 一个）→ 世界端 `GiWorld`（网格 SDF 图集与常驻 `GiSdfWorld`、clipmap 窗口 `GiWorldResidencyPlan`（只算原点与环索引）、clipmap `GiSdfClipmap` / `GiSdfClipmapPlan`）/ `GiWorldLighting` + 每个 View 一个 `GiScreen`（每帧 13 pass，NativeSurface 之后 1 个 radiance capture）→ FrameProgram `indirect-diffuse` → `NativeSurface` Final Pixel 读取一次。`NearestDepthPyramid`（r32float，mip 1..6）由 GI 屏幕追踪和 SSSR 共用。
+- **Owner 链**：`RendererCore` → `GiRenderer`（每个 World 一个）→ 世界端 `GiWorld`（网格 SDF 图集与常驻 `GiSdfWorld`、clipmap 窗口 `GiClipmapWindowPlan`（只算原点与环索引）、clipmap `GiSdfClipmap` / `GiSdfClipmapPlan`）/ `GiWorldLighting` + 每个 View 一个 `GiScreen`（每帧 13 pass，NativeSurface 之后 1 个 radiance capture）→ FrameProgram `indirect-diffuse` → `NativeSurface` Final Pixel 读取一次。`NearestDepthPyramid`（r32float，mip 1..6）由 GI 屏幕追踪和 SSSR 共用。
 - **固定 dispatch**：`GiRenderer.cost.frameDispatches` 为 16（合成 1 + 缓存解析 1 + 屏幕 13 + radiance capture 1）；合成只在有脏行时编码。与材质数、光源数无关。DevTools scope：309 合成、228 缓存解析；屏幕 305 probe reproject、241 probe setup、232 screen march、243 hit resolve、242 world resolve、233 project、306 cache store、234–235 filter near / far、236 reconstruct、239–240 denoise near / far、237 temporal、315 radiance capture；238 NearestDepth。
 - **射线类别**（`GI_SCREEN_RAY_CLASS`，存在 `rays[].w`）：1 `screenRadiance`、4 `worldHit`（SDF 命中读上一帧辐射度）、5 `environmentMiss`、6 `worldCached`（步数用完读 brick 缓存）、7 `worldNearest`（步数用完读终点处上一帧画面）、8 `worldUnlit`（SDF 命中但重投影被拒，为 0）。2 / 3 在 P1 删除。
 - **光照事件**（W6 S6）：`GiRenderer` 每帧比较太阳方向（> 5°）、太阳亮度（> 20%）和光源 / 环境 epoch；触发后 32 帧内屏幕 probe 历史上限从 8 降到 2、D 时域混合 ≥ 0.5，brick 缓存跟得更快。

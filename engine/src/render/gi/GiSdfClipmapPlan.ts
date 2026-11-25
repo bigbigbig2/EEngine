@@ -6,7 +6,7 @@
 //     exactly when its signature differs from the one it was composed with;
 //   - the composition order: coarsest level first, then nearest the camera.
 
-import { giRingCoord, type GiLevelOrigins } from "./GiWorldResidencyPlan.js";
+import { giRingCoord, type GiLevelOrigins } from "./GiClipmapWindowPlan.js";
 import type { GiSdfAssetInput, GiSdfInstanceGrid, GiSdfInstanceInput } from "./GiSdfLayout.js";
 
 export interface GiClipmapGeometry {

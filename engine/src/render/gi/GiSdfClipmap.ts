@@ -11,10 +11,10 @@ import type { ResourceAccounting } from "../../gpu/ResourceAccounting.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { GI_SDF_COMPOSE_BINDINGS as B, giSdfComposeWgsl } from "../../shaders/gi/gi_sdf_compose.js";
 import { GiGpuOwner } from "./GiGpuOwner.js";
-import { GI_WORLD_STORE_ABI as STORE, encodeGiWorldParams } from "./GiV3Abi.js";
-import type { GiV3Settings } from "./GiV3Settings.js";
-import { giWorldProfile } from "./GiV3Settings.js";
-import type { GiLevelOrigins } from "./GiWorldResidencyPlan.js";
+import { GI_WORLD_STORE_ABI as STORE, encodeGiWorldParams } from "./GiWorldAbi.js";
+import type { GiWorldSettings } from "./GiWorldSettings.js";
+import { giWorldProfile } from "./GiWorldSettings.js";
+import type { GiLevelOrigins } from "./GiClipmapWindowPlan.js";
 import type { GiSdfWorldBindings } from "./GiSdfWorld.js";
 
 /** Devtools scope ids (NativeScopeCatalog): the composition reuses the retired build slot. */
@@ -56,7 +56,7 @@ export class GiSdfClipmap extends GiGpuOwner {
 
   private constructor(
     device: GPUDevice,
-    readonly settings: GiV3Settings,
+    readonly settings: GiWorldSettings,
     accounting?: ResourceAccounting
   ) {
     const ringCount = settings.levels * settings.logicalBricksPerAxis ** 3;
@@ -89,7 +89,7 @@ export class GiSdfClipmap extends GiGpuOwner {
     });
   }
 
-  static async create(device: GPUDevice, settings: GiV3Settings, accounting?: ResourceAccounting): Promise<GiSdfClipmap> {
+  static async create(device: GPUDevice, settings: GiWorldSettings, accounting?: ResourceAccounting): Promise<GiSdfClipmap> {
     const owner = new GiSdfClipmap(device, settings, accounting);
     try {
       const entries: GPUBindGroupLayoutEntry[] = [

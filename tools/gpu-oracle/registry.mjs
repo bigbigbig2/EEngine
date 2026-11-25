@@ -11,17 +11,17 @@
 
 const entries = [
   Object.freeze({
-    name: "gi-v3-screen-shaders",
-    file: "engine/tests/oracle/gi-v3-screen-gpu.mjs",
-    entry: "runGiV3ScreenShaderGpu",
+    name: "gi-screen-shaders",
+    file: "engine/tests/oracle/gi-screen-gpu.mjs",
+    entry: "runGiScreenShaderGpu",
     timeoutMs: 120000,
     description:
       "Every production GI screen-probe (physical/cloud variants), world cache resolve, clipmap composition, trace batch and shared nearest-depth shader compiles on the real adapter."
   }),
   Object.freeze({
-    name: "gi-v3-screen",
-    file: "engine/tests/oracle/gi-v3-screen-gpu.mjs",
-    entry: "runGiV3ScreenGpu",
+    name: "gi-screen",
+    file: "engine/tests/oracle/gi-screen-gpu.mjs",
+    entry: "runGiScreenGpu",
     allowPrefixes: [".local/assets/sponza/", ".local/extreme-web-asset/", "engine/src/render/assets/"],
     timeoutMs: 900000,
     description:
@@ -98,9 +98,9 @@ const entries = [
       "GI quality acceptance (design §7.9.3) through the production Renderer: thin-wall contact occlusion and sealed-room leakage, MASK canopy transmission and noise, rigid-body residue and recovery frames, against an independent CPU path-traced reference."
   }),
   Object.freeze({
-    name: "gi-v3-trace",
-    file: "engine/tests/oracle/gi-v3-trace-gpu.mjs",
-    entry: "runGiV3TraceGpu",
+    name: "gi-world-trace",
+    file: "engine/tests/oracle/gi-world-trace-gpu.mjs",
+    entry: "runGiWorldTraceGpu",
     timeoutMs: 120000,
     description:
       "GI P2-3 world sphere trace on an analytic composed clipmap (spheres and a zero-thickness wall): ray-by-ray vs a double-precision emulation, conservative hits vs the analytic surfaces, pending-row fallback, window exits."
@@ -115,9 +115,9 @@ const entries = [
       "GI P2-2 mesh SDF world on a real Web-cooked SDF: bounded multi-frame atlas upload (texels read back), asset/lookup/instance/grid tables equal to the CPU contract, window move eviction and slot reuse, capacity refusal, Model store SDF copy, retirement."
   }),
   Object.freeze({
-    name: "gi-v3-world",
-    file: "engine/tests/oracle/gi-v3-world-gpu.mjs",
-    entry: "runGiV3WorldGpu",
+    name: "gi-world",
+    file: "engine/tests/oracle/gi-world-gpu.mjs",
+    entry: "runGiWorldGpu",
     allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/"],
     timeoutMs: 180000,
     description:

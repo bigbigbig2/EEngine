@@ -23,15 +23,15 @@ import {
 import { cookWasmGeometryProductRevisionV1 } from "../../.test-dist/assets/geometry-product/WasmGeometryProductV1.js";
 import { meshSdfSourceFromPagesV1 } from "../../.test-dist/assets/geometry-product/GeometryMeshSdfSourceV1.js";
 import { GiWorld } from "../../.test-dist/render/gi/GiWorld.js";
-import { giRingCoord } from "../../.test-dist/render/gi/GiWorldResidencyPlan.js";
-import { GI_WORLD_STORE_ABI as STORE } from "../../.test-dist/render/gi/GiV3Abi.js";
+import { giRingCoord } from "../../.test-dist/render/gi/GiClipmapWindowPlan.js";
+import { GI_WORLD_STORE_ABI as STORE } from "../../.test-dist/render/gi/GiWorldAbi.js";
 import { giWorldTraceBatchWgsl } from "../../.test-dist/shaders/gi/gi_trace.js";
 import { writeGpuInstanceRecord, GPU_INSTANCE_RECORD_STRIDE, GPU_INSTANCE_FLAGS } from "../../.test-dist/gpu/GpuInstanceAbi.js";
 import { fieldIndex, readWords } from "./reference/gi-world-synthetic.mjs";
 
 const F = WEB_GEOMETRY_CANONICAL_VERTEX_FLOATS;
 function check(condition, message) {
-  if (!condition) throw new Error(`gi-v3-world: ${message}`);
+  if (!condition) throw new Error(`gi-world: ${message}`);
 }
 function cube(half) {
   const positions = [[-1, -1, -1], [1, -1, -1], [1, 1, -1], [-1, 1, -1], [-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1]];
@@ -61,7 +61,7 @@ function cubeSurfaceDistance(p, c, a) {
   return Math.abs(outside + inside);
 }
 
-export async function runGiV3WorldGpu(device) {
+export async function runGiWorldGpu(device) {
   const graphics = new GraphicsContext(device);
   const accounting = new ResourceAccounting();
   const module = await createDefaultWebGeometryCookerModule();

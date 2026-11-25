@@ -10,11 +10,11 @@ verifies:
     - engine/src/render/gi/GiSdfLayout.ts
     - engine/src/render/gi/GiSdfClipmap.ts
     - engine/src/render/gi/GiSdfClipmapPlan.ts
-    - engine/src/render/gi/GiWorldResidencyPlan.ts
+    - engine/src/render/gi/GiClipmapWindowPlan.ts
     - engine/src/render/gi/GiWorldLighting.ts
     - engine/src/render/gi/GiScreen.ts
-    - engine/src/render/gi/GiV3Abi.ts
-    - engine/src/render/gi/GiV3Settings.ts
+    - engine/src/render/gi/GiWorldAbi.ts
+    - engine/src/render/gi/GiWorldSettings.ts
     - engine/src/render/gi/GiGpuOwner.ts
     - engine/src/shaders/gi/gi_sdf_compose.ts
     - engine/src/shaders/gi/gi_trace.ts
@@ -76,7 +76,7 @@ verifies:
 | 离线 / Web cook | `MeshSdf.cpp`、`MeshSdfMask.cpp`、`OegPackWriter.cpp`、`web-geometry-cooker`（同一份 C++ 编成的 wasm）、`WebCookMeshSdf.ts` | 每个资产的网格 SDF 段（三级 mip，每个 brick 8³ r8） | 实例、窗口、GPU 资源 |
 | 几何产品源 | `GeometryMeshSdfSourceV1.ts`、修订源的 `openMeshSdf()` | 校验过的段；按页读出的解码后 brick | 常驻决策、GPU 资源 |
 | `GiRenderer` | `GiRenderer.ts` | 每个 scene world / device epoch 一个实例；唯一的 `indirect-diffuse` 生产者；View 表、后台 pump、光照事件、中性纹理、inactive 原因、退役 | 算法 |
-| `GiWorld` | `GiWorld.ts` + 纯函数 `GiWorldResidencyPlan.ts` | 期望窗口（clipmap 原点、环索引、滚动行：`giClipmapOrigins` / `giRingIndex` / `giScrolledRows`，**只算这些，不做 SDF 常驻**）、计划触发、合成调度（`GiComposeState`）、光照 owner 的替换 | brick 常驻与上传 |
+| `GiWorld` | `GiWorld.ts` + 纯函数 `GiClipmapWindowPlan.ts` | 期望窗口（clipmap 原点、环索引、滚动行：`giClipmapOrigins` / `giRingIndex` / `giScrolledRows`，**只算这些，不做 SDF 常驻**）、计划触发、合成调度（`GiComposeState`）、光照 owner 的替换 | brick 常驻与上传 |
 | `GiSdfWorld` | `GiSdfWorld.ts` + 纯函数 `GiSdfLayout.ts`（`planGiSdfResidency`） | 图集、资产表、查找表、实例表、实例网格（CSR）；SDF 常驻准入、上传与发布 | 合成后的距离 |
 | `GiSdfClipmap` | `GiSdfClipmap.ts` + 纯函数 `GiSdfClipmapPlan.ts`、`gi_sdf_compose.ts` | 合成后的密集距离场、行键、brick 辐射度缓存及其累加器、合成 pass | 追踪 |
 | `GiWorldLighting` | `GiWorldLighting.ts`、`gi_world_lighting.ts` | 光照捕获（环境、物理天空参数）、世界 bind group、缓存解析 pass | 命中点光照 |
@@ -85,7 +85,7 @@ verifies:
 
 `GiGpuOwner` 是这些 GPU owner 的共同基类，负责：准入字节上限、`allocate`、使用 fence、未提交命令的释放（`releaseUnsubmitted`）和退役。
 
-公开设置（`GlobalIlluminationSettings.ts`）：`globalIllumination: { enabled, profile: "performance" | "quality", contactOcclusion }`，`contactOcclusion` 取值 [0, 1]，默认 0.5。内部设置是 `GiV3Settings` / `GI_V3_DEFAULTS` 和 `GI_SDF_WORLD_DEFAULTS`，不对用户公开。
+公开设置（`GlobalIlluminationSettings.ts`）：`globalIllumination: { enabled, profile: "performance" | "quality", contactOcclusion }`，`contactOcclusion` 取值 [0, 1]，默认 0.5。内部设置是 `GiWorldSettings` / `GI_WORLD_DEFAULTS` 和 `GI_SDF_WORLD_DEFAULTS`，不对用户公开。
 
 ### 数据路径
 
@@ -125,7 +125,7 @@ radiance capture（scope 315）：NativeSurface HDR + 深度 → 半分辨率 ra
 - **身份**：几何产品的 `productId` 不包含 SDF；`packContentHash` 覆盖段目录，每页用自己的 SHA-256 认证。
 - **图集**：3D `r8unorm`，可过滤。默认 64 × 64 × 16 = 65,536 个 brick（512 × 512 × 128 texel，32 MiB，`GI_SDF_DEFAULT_ATLAS`），只用 `queue.writeTexture` 写入。常驻粒度是整个（资产, mip）；准入时粗 mip 优先，再按距离排序。
 - **表**（布局见 `GiSdfLayout.ts`）：资产记录 64 B；每个已发布的 mip 一张稠密查找表（u32 槽号，总量上限 `maxLookupEntries` = 4M 项）；实例记录 96 B（世界→资产仿射的三行、资产号、最小奇异值、场景槽、物体空间 bounds，上限 `maxInstances` = 262,144）；按 clipmap ring 行存的 CSR 实例网格（上限 `maxGridEntries` = 1M 项），列出 SDF 盒外扩一个 brick 后与该行相交的实例。
-- **clipmap**：5 层，每层 12³ 个 brick，每个 brick 8³ 个体素，最细体素 0.2 m（`GI_V3_DEFAULTS`：`levels`、`logicalBricksPerAxis`、`baseVoxelSize`）。距离场是 **f32 存储缓冲**（每层 96³，`GiSdfClipmap.field`），不是纹理。采用环形寻址；行键 `vec4u(coord, GI_ROW_COMPOSED)` 标记一个 brick 已合成，追踪时比较 `row.xyz == coord`，环形回绕后读到的旧行会被拒绝。
+- **clipmap**：5 层，每层 12³ 个 brick，每个 brick 8³ 个体素，最细体素 0.2 m（`GI_WORLD_DEFAULTS`：`levels`、`logicalBricksPerAxis`、`baseVoxelSize`）。距离场是 **f32 存储缓冲**（每层 96³，`GiSdfClipmap.field`），不是纹理。采用环形寻址；行键 `vec4u(coord, GI_ROW_COMPOSED)` 标记一个 brick 已合成，追踪时比较 `row.xyz == coord`，环形回绕后读到的旧行会被拒绝。
 - **合成**（`gi_sdf_compose.ts`）：一个工作组处理一个 ring 行，一个 lane 负责 8 个体素；每个体素只有一个写者，不用原子。行键由 lane 0 在 `workgroupBarrier` 之后最后写入。体素值 = min(各实例下界, 8v + 到 brick 面的距离)。实例下界 = max(√(out² + (near × σmin)²), 到实例几何盒的世界距离)，其中 q 是 mip 网格盒上的最近点，near 是 q 处的图集三线性距离减半个 brixel，out 是 p 到 q 的世界距离：列正交时按轴精确换算，否则乘最小奇异值。所请求的 mip 不常驻时，先找更粗的 mip，再找更细的。√ 组合在非正交仿射下是否仍是下界，见下文「下一阶段开放问题」W3。
 - **重合成**：`GiSdfClipmapPlan` 给每个 ring 行算一个 64 位内容签名（brick 坐标、列出的实例及其摆放、资产、常驻 mip），签名变了才重新合成。顺序是最粗层优先，再按离相机的距离。提交成功才 `commit`；命令中止或失败则 `revert`。
 - **追踪**（`gi_trace.ts`）：每条射线一个 lane。从窗口包含起点、且三线性足迹全部已合成的最细层开始。步长 e = d − 0.866v（三线性插值最多把 1-Lipschitz 距离高估 √3/2·v），e < 0.5v 判为命中，e > 8v 时升一层（只升不降）。点出窗或所在 brick 待合成时，改问更粗一层并记 `fallback`。**最粗层的 brick 也待合成时，射线停下并返回 `GI_TRACE_EXHAUSTED`**，交给缓存 / 终点画面退路，不再推进。步数上限 `traceMaxSteps` 为 48（performance）/ 96（quality）。用完时从终点往粗两层再追一次（`gi_world_trace_continued`）。
@@ -179,7 +179,7 @@ P4（屏幕端从 13 + 1 个 pass 收拢到 6–7 个；复评 W1 / R3 / W8 / V1
 | S1 | 离屏世界命中写 0 | `gi_screen.ts` 中 `previous.w == 0` 时写 `vec3f(0)` + `worldUnlit`，仍计入 SH；被拒的屏幕命中也走这条路 → 系统性偏暗，转身和屏幕边缘最明显 | 甲：保持现状，等 P3；乙：剔除这类样本后重新归一化（偏差小、方差大，且需要复评 V4 `FRESH_WEIGHT`） | 类别直方图中 `worldUnlit` 的占比；对比路径追踪参考的平均辐照度 |
 | P1 | 场只有无符号距离，撑不起 P3 | 无反照率、无法线；`gi_world_normal` 用中心差分，双面薄片处梯度为 0，无法区分内外，也定不了 VSM bias 方向 | 甲：扩展 brick 格式（有符号距离或法线 + 反照率）；乙：另建命中点表面缓存（Lumen surface cache / 卡片式），与几何 brick 的分辨率解耦 | P3 设计时比较字节、cook 成本和 Sponza 开放面片 |
 | W3 | 非正交仿射下 √(out² + (near·σmin)²) 是否高估 | 盒外最近点 q 在资产空间求得；钝角不等式只在正交时成立 | 甲：证明它是下界并补测试；乙：改为 max(out, near·σmin) | 构造"表面在盒面上、剪切摆放"的单实例 oracle，比较合成值与精确距离 |
-| N1 | `GiV3*` 命名 | `GiV3Abi.ts` / `GiV3Math.ts` / `GiV3Settings.ts`，`GI_V3_DEFAULTS`、`giV3Settings`、`giV3BrickOrigin` 等，owner 标签 "GI V3/screen probes"，5 个测试文件名 | 一次改为 `GiWorld*` / `GiClipmap*`（同时把 `GiWorldResidencyPlan` 改名为 clipmap 窗口类名），不留别名 | 纯重命名；check:quick + gi oracle 全套 |
+| N1 | `GiV3*` 命名 | `GiWorldAbi.ts` / `GiClipmapMath.ts` / `GiWorldSettings.ts`，`GI_WORLD_DEFAULTS`、`giWorldSettings`、`giClipmapBrickOrigin` 等，owner 标签 "GI/screen probes"，5 个测试文件名 | 一次改为 `GiWorld*` / `GiClipmap*`（同时把 `GiClipmapWindowPlan` 改名为 clipmap 窗口类名），不留别名 | ✅ 2026-11-25 完成（纯重命名；check:quick + gi oracle 全套通过） |
 | L2 | 环境租约是空实现 | `GiRenderer.capture` 中 `retain: () => ({ valid: true, release() {} })` | 取环境 owner 的真实租约；或者证明 epoch 必然随纹理变化，然后删掉 `retain` | 替换 authored IBL 的单元测试 |
 
 ## 方案比较
@@ -321,7 +321,7 @@ Sponza：离线 16 线程装配 SDF 约 23.5 s，段压缩后 2.22 MiB（性能�
 | --- | --- | --- |
 | AMD FidelityFX SDK v1.1.4 `c6efa6bf7f2027b3ec94f28578bb5965eabb9e55` · MIT：Brixelizer、Brixelizer GI（`.local/ref/FidelityFX-SDK` 稀疏 checkout） | 8³ brick、r8 无符号距离、级联 → `GiSdfWorld` 图集与 clipmap；按区域失效重建 → `GiSdfClipmapPlan` 行签名；逐级联 sphere tracing、只升不降 → `gi_world_trace_level`；GI 缓存只由上一帧画面填充（`EmitPrimaryRayRadiance` 读 `SamplePrevLitOutput`）→ `world_resolve` 命中光照。**不同之处**：Brixelizer 在运行时从三角形建 brick，本地离线 cook；Brixelizer 用稀疏 brick + 间接寻址，本地用密集存储；本地没有对应的距离传播 pass | 参考架构 · 本地集成（未移植代码） |
 | UE5 Lumen 公开文档（Mesh Distance Field、Global Distance Field、Screen Probe Gather、Surface Cache） | 网格 DF 离线、全局 DF 合成 → cook + compose；屏幕追踪读上一帧场景颜色 → `hit_resolve`；Surface Cache 是开放问题 P1 的候选乙 | 参考（仅文档） |
-| SamG-Coder/solstice `7f12a9e7e22088c67099092ba39b46b3bca509d1` · MIT（`engine/src/shaders/gi/gi_voxel-LICENSE.txt`） | `screen_trace.wgsl` → `gi_screen_trace`；`probe_common` / `probe_project` / `probe_integrate` → probe SH9 投影与积分；`math.wgsl` 的 PCG → `GiV3Abi::gi_pcg`。`voxelize.wgsl` / `voxel_light.wgsl` 的移植随体素链在 P2-3 删除 | 忠实移植（屏幕端数学） |
+| SamG-Coder/solstice `7f12a9e7e22088c67099092ba39b46b3bca509d1` · MIT（`engine/src/shaders/gi/gi_voxel-LICENSE.txt`） | `screen_trace.wgsl` → `gi_screen_trace`；`probe_common` / `probe_project` / `probe_integrate` → probe SH9 投影与积分；`math.wgsl` 的 PCG → `GiWorldAbi::gi_pcg`。`voxelize.wgsl` / `voxel_light.wgsl` 的移植随体素链在 P2-3 删除 | 忠实移植（屏幕端数学） |
 | AMD GI-1.0（Boisse et al., 2022，论文） | 重投影 probe 网格与 probe 侧缓存 → `probe_reproject`、W8 侧缓存 | 参考（未移植代码） |
 | Godot SDFGI（MIT）、NVIDIA SHaRC、Capsaicin 哈希网格 | P3 候选参考，本文不展开 | — |
 
@@ -329,7 +329,7 @@ Sponza：离线 16 线程装配 SDF 约 23.5 s，段压缩后 2.22 MiB（性能�
 
 ## 删除边界
 
-P2-3 一次删除（`8eb04322`）：`gi_voxel_build.ts`、`gi_world_residency.ts`、`GiVoxelWorld`、`GiWorldSource`、`GiWorldResidency`、`GiSourceCatalog`、`GiV3Capacity`、`NativeGiMaterial`、`WorldRayMaterial`；`GpuNativeMaterialScene` 的 GI 材质目录与事务；世界光照的 schedule / direct / gather / publish；`gi_trace` 的占用 DDA 与前缀 popcount；oracle `gi-v3-voxel`、`gi-v3-lighting`、`gi-v3-sponza`。没有 A/B bridge，也没有 fallback。保留并按新表示重写的 oracle：`gi-v3-world`、`gi-v3-trace`、`gi-screen-equivalence`（参考快照重新冻结）、`gi-sdf-world`。
+P2-3 一次删除（`8eb04322`）：`gi_voxel_build.ts`、`gi_world_residency.ts`、`GiVoxelWorld`、`GiWorldSource`、`GiWorldResidency`、`GiSourceCatalog`、`GiV3Capacity`、`NativeGiMaterial`、`WorldRayMaterial`；`GpuNativeMaterialScene` 的 GI 材质目录与事务；世界光照的 schedule / direct / gather / publish；`gi_trace` 的占用 DDA 与前缀 popcount；oracle `gi-v3-voxel`、`gi-v3-lighting`、`gi-v3-sponza`。没有 A/B bridge，也没有 fallback。保留并按新表示重写的 oracle：`gi-world`、`gi-world-trace`、`gi-screen-equivalence`（参考快照重新冻结）、`gi-sdf-world`。
 
 退休链残留（审评发现，待在审评修复批次中删除，不保留）：
 
@@ -344,7 +344,7 @@ P2-3 一次删除（`8eb04322`）：`gi_voxel_build.ts`、`gi_world_residency.ts
 ## 最小验证证据
 
 - 模块检查：`npm run check:quick`；`npm run test:node`（对照已知失败清单）。
-- GPU oracle：`gi-sdf-world`（图集逐 texel、表逐字节）；`gi-v3-world`（合成距离不高估，包括各向异性和剪切摆放，W3；空旷处至少读到一半距离）；`gi-v3-trace`（0.866v 下薄板厚 0.3v 不穿透；最粗层未合成时返回 EXHAUSTED，封闭房间冷启动时天空可见度为 0）；`gi-screen-equivalence`（世界端射线合计 ≥ 0.1，其中重投影命中 ≥ 0.02）；`gi-v3-screen`；修复 O1 后的 `sssr-production-gpu`。
+- GPU oracle：`gi-sdf-world`（图集逐 texel、表逐字节）；`gi-world`（合成距离不高估，包括各向异性和剪切摆放，W3；空旷处至少读到一半距离）；`gi-world-trace`（0.866v 下薄板厚 0.3v 不穿透；最粗层未合成时返回 EXHAUSTED，封闭房间冷启动时天空可见度为 0）；`gi-screen-equivalence`（世界端射线合计 ≥ 0.1，其中重投影命中 ≥ 0.02）；`gi-screen`；修复 O1 后的 `sssr-production-gpu`。
 - 生命周期：一个超过 `maxInstances` 的场景，`render` 不抛错、`gi.active` 为 false，证据中有原因（L1）。
 - P2 闭合：同机同会话，先跑 `cc0186c4` 作基线，再跑 P2；Sponza 一次加载 + Bistro 走动。口径：世界端 GPU 时间 ≤ 0.5 ms，世界续追约 0.8 ms，天空项不比 P1 差，Bistro 没有整份重建造成的卡顿，记录 `worldUnlit` 占比（S1 的输入）；太阳项下降不算回归。
 

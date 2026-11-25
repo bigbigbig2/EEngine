@@ -1,8 +1,8 @@
 // Synthetic GI world helpers (P2-3): readbacks and a composed clipmap written directly
 // from an analytic unsigned distance function, for trace oracles that must not depend
 // on the composition pass.
-import { GI_WORLD_STORE_ABI as STORE } from "../../../.test-dist/render/gi/GiV3Abi.js";
-import { giRingCoord, giRingIndex } from "../../../.test-dist/render/gi/GiWorldResidencyPlan.js";
+import { GI_WORLD_STORE_ABI as STORE } from "../../../.test-dist/render/gi/GiWorldAbi.js";
+import { giRingCoord, giRingIndex } from "../../../.test-dist/render/gi/GiClipmapWindowPlan.js";
 
 export function wrap(c, d) {
   return ((c % d) + d) % d;
