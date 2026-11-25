@@ -466,3 +466,14 @@ V4 的数字不能用：不写反馈时页面得不到使用标记，截图清�
 | 刚体移动恢复 | 到达处 2 帧、离开处 13 帧；收敛误差 1–2% |
 | live → 世界完整 | 16–96 帧（brick 按材质 / 纹理批次从 Unknown 变为 Surface） |
 
+
+## P2 闭合实测（2026-11-25，Sponza）
+
+- 设备：NVIDIA GeForce GTX 1650 Ti（Turing），Chrome 158，Windows；提交 34734e7d；工具 `node validation/labs/gi-visual/closure.mjs --label=p2 --any-adapter`；产物 `.local/audit/gi-closure/2026-11-25T04-25-33.668Z-p2/summary.json`（未入库）。
+- 口径：128 帧 GPU timestamp P50/P95，按 pass scope；P1 基线取本文 2.2m 节（P1 闭合产物不在本机，回归门用 W6 S1 门）。Bistro 未跑。
+- GI 合计 P50 7.29 ms（门 ≤5.99，W6 目标 4.5）；trace 5.40；世界端（scope 228）0.026 ms；denoise 0.47；scope 242 P50 4.54 / P95 5.26 ms 为最大项；232 0.66、236 0.63、239 0.24、240 0.23、233 0.22、237 0.21。
+- 帧 GPU P50 24.16 / P95 25.33 ms；GI 开关运行时切换 ok。
+- 走动 arcade / atrium：产出 22.4 / 21.8 FPS，长帧 212 / 210 每 10 s（>2.5 vsync），最长 69.5 ms；giRebuilds 读数为 null（prepare evidence 不再给 rebuilds），整份重建未能证伪。
+- 参考比：arcade 772、atrium 43.7、gallery 49.1（目标 0.8–1.25）；sky 分项 2071 / 68.6 / 198，sun 0.079 / 0.355 / 0.033 —— 天空项严重过亮、太阳项过暗，劣于 P1。
+- 稳定性：static CV 0.004，flicker p95 0.086（重投影 0.002）。
+- 天空 voxel/mesh 审计随 P2-3 退役，未测；射线类别直方图、worldCached/worldNearest、frameDispatches、图集上传本次闭合脚本未输出，未测。
