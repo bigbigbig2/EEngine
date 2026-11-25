@@ -1,4 +1,4 @@
-// OEGPACK 7 writer (vegetation M1-7 + M1-8). Contract: docs/design/eengine-vegetation-implementation-2026-11.md
+// OEGPACK 7 writer (vegetation M1-7 + M1-8). Contract: docs/design/eengine-vegetation-2026-11.md
 // §3.1, §3.9 and §5.11 step 5. Block encoding and Product identity are shared with the OEGPACK 6 writer
 // (OegPackBlocks.h); the OEGPACK 6 path is untouched.
 #include "eengine_asset/OegPackWriter.h"
@@ -719,9 +719,117 @@ OegPackV7Summary ValidateOegPackV7File(const std::string& path, bool verifyPages
         if (ordinal >= importedAssets) return (assets[std::size_t(ordinal - importedAssets)].flags & kDomainFlagsV7) != 0u;
         return !importedDomain.empty() && importedDomain[std::size_t(ordinal)] != 0u;
     };
+    // M2-0-1 (F3): TS validateVegetationReferences ported rule for rule, same order and messages.
+    std::vector<AssemblyDomainV5> vegetationDomains;
+    std::vector<PartProxyRecordV5> partProxies;
+    if (header.vegetationSectionBytes != 0u) {
+        const auto* section = bytes.data() + header.vegetationSectionOffset;
+        const auto check = [](bool ok, const char* message) {
+            if (!ok) throw std::runtime_error(std::string("Vegetation section: ") + message);
+        };
+        const auto tableAt = [&](std::uint32_t t, std::uint32_t& count) { count = Word(section, t*16u + 8u); return section + Word(section, t*16u); };
+        const auto record = [](const std::uint8_t* base, std::size_t i, auto& out) { std::memcpy(&out, base + i * sizeof(out), sizeof(out)); };
+        std::uint32_t nA2A = 0u, nAssembly = 0u, nDomain = 0u, nProxy = 0u, nImpostor = 0u, nFrame = 0u, nAtlas = 0u, nDepth = 0u;
+        const auto* a2aTable = tableAt(kVegetationAssetToAssembly, nA2A);
+        const auto* assemblyTable = tableAt(kVegetationAssembly, nAssembly);
+        const auto* domainTable = tableAt(kVegetationAssemblyDomain, nDomain);
+        const auto* proxyTable = tableAt(kVegetationPartProxy, nProxy);
+        const auto* impostorTable = tableAt(kVegetationImpostorDescriptor, nImpostor);
+        tableAt(kVegetationFrameLocation, nFrame);
+        const auto* atlasTable = tableAt(kVegetationAtlasPage, nAtlas);
+        tableAt(kVegetationImpostorDepthGrid, nDepth);
+        std::vector<std::uint32_t> assetToAssembly(nA2A);
+        for (std::uint32_t i = 0u; i < nA2A; ++i) record(a2aTable, i, assetToAssembly[i]);
+        vegetationDomains.resize(nDomain);
+        for (std::uint32_t i = 0u; i < nDomain; ++i) record(domainTable, i, vegetationDomains[i]);
+        check(nA2A == 0u || nA2A == assets.size(), "AssetToAssembly must have one entry per asset");
+        for (const auto assembly : assetToAssembly) check(assembly == kInvalidId || assembly < nAssembly, "asset maps to a missing assembly");
+        std::uint64_t nextDomain = 0u;
+        for (std::uint32_t index = 0u; index < nAssembly; ++index) {
+            AssemblyRecordV5 assembly{}; record(assemblyTable, index, assembly);
+            check(assembly.firstDomain == nextDomain && assembly.domainCount > 0u, "assembly domains must be contiguous");
+            nextDomain += assembly.domainCount;
+            check(nextDomain <= nDomain, "assembly domain range exceeds the table");
+            check(assembly.impostor == kInvalidId || assembly.impostor < nImpostor, "assembly references a missing impostor");
+            check((assembly.flags & kAssemblyScatterPatch) == 0u || assembly.impostor == kInvalidId, "scatter patches have no impostor (I20)");
+            for (std::uint64_t d = assembly.firstDomain; d < std::uint64_t(assembly.firstDomain) + assembly.domainCount; ++d)
+                check(vegetationDomains[std::size_t(d)].asset < nA2A && assetToAssembly[vegetationDomains[std::size_t(d)].asset] == index,
+                      "domain asset does not map back to its assembly");
+        }
+        check(nAssembly == 0u || nextDomain == nDomain, "every domain belongs to exactly one assembly");
+        std::uint64_t nextPart = 0u;
+        for (const auto& domain : vegetationDomains) {
+            const auto own = std::int64_t(domain.asset) - std::int64_t(importedAssets);
+            check(own >= 0 && own < std::int64_t(assets.size()), "domain asset or material out of range");
+            check(domain.firstPartInstance == nextPart, "domain part instances must be contiguous");
+            check(domain.partInstanceCount <= kMaxPartInstancesPerDomainV5, "domain exceeds the PART_REF ordinal limit");
+            nextPart += domain.partInstanceCount;
+        }
+        check(nextPart == partInstances.size(), "every part instance belongs to exactly one domain");
+        for (const auto& part : partInstances) {
+            check(std::uint64_t(part.partAsset) < importedAssets + assets.size(), "part asset out of range");
+            const auto local = std::int64_t(part.partAsset) - std::int64_t(importedAssets);
+            check(local < 0 || nA2A == 0u || assetToAssembly[std::size_t(local)] == kInvalidId, "a part asset cannot be an assembly domain");
+            check(part.proxyGroup == kInvalidId || part.proxyGroup < groups.size(), "part proxy group out of range");
+        }
+        partProxies.resize(nProxy);
+        for (std::uint32_t i = 0u; i < nProxy; ++i) {
+            auto& proxy = partProxies[i]; record(proxyTable, i, proxy);
+            check(proxy.group < groups.size() && proxy.domainAsset < assets.size(), "proxy group or asset out of range");
+            check(proxy.partInstance < partInstances.size(), "proxy references a missing part instance");
+            check(partInstances[proxy.partInstance].proxyGroup == proxy.group, "proxy and part instance disagree on the group");
+            check(std::isfinite(proxy.error) && proxy.error >= 0.0f, "proxy error must be finite and non-negative");
+        }
+        std::uint64_t nextFrame = 0u, baseFrames = 0u;
+        for (std::uint32_t i = 0u; i < nImpostor; ++i) {
+            ImpostorDescriptorV5 impostor{}; record(impostorTable, i, impostor);
+            check(impostor.firstFrameLocation == nextFrame, "impostor frame locations must be contiguous");
+            const std::uint64_t frames = std::uint64_t(impostor.grid) * impostor.grid;
+            nextFrame += (impostor.flags & 1u) ? frames * 2u : frames;
+            baseFrames += frames;
+        }
+        check(nextFrame == nFrame, "frame location count mismatch");
+        check(nDepth == baseFrames, "one depth grid per base-level frame");
+        std::uint64_t atlasBlobBytes = 0u; std::memcpy(&atlasBlobBytes, bytes.data() + 312u, sizeof(atlasBlobBytes));
+        for (std::uint32_t i = 0u; i < nAtlas; ++i) {
+            AtlasPageV5 page{}; record(atlasTable, i, page);
+            check(page.blobOffset + page.bytes <= atlasBlobBytes, "atlas page is outside the atlas blob");
+        }
+    }
     for (const auto& instance : partInstances) {
         if (std::uint64_t(instance.partAsset) >= importedAssets + assets.size()) throw std::runtime_error("PartInstance part asset is outside the ordinal space");
         if (isDomainOrdinal(instance.partAsset)) throw std::runtime_error("PartInstance part asset is an assembly / patch domain");
+    }
+    // M2-0-1 F1 / F2: after serialization, every PART_REF is re-checked against its domain record, its
+    // PART_PROXY group (query graph error, bit-exact) and E_proxy. Ground handoff (proxyGroup INVALID) skips F2.
+    {
+        std::vector<const AssemblyDomainV5*> domainOf(assets.size(), nullptr);
+        for (const auto& domain : vegetationDomains)
+            if (domain.asset >= importedAssets && domain.asset - importedAssets < assets.size()) domainOf[std::size_t(domain.asset - importedAssets)] = &domain;
+        std::vector<float> eProxy(partInstances.size(), 0.0f);
+        std::vector<std::uint8_t> hasProxy(partInstances.size(), 0u);
+        for (const auto& proxy : partProxies) { eProxy[proxy.partInstance] = proxy.error; hasProxy[proxy.partInstance] = 1u; }
+        for (std::size_t a = 0u; a < assets.size(); ++a) {
+            const auto& asset = assets[a];
+            if ((asset.flags & kDomainFlagsV7) == 0u) continue;
+            for (std::uint32_t n = asset.hierarchyBegin; n < asset.hierarchyBegin + asset.hierarchyCount; ++n) {
+                const auto& node = hierarchy[n];
+                if (IsGroupLeafV4(node.packedNodeData) || !IsPartRefV5(node.packedNodeData)) continue;
+                const auto* domain = domainOf[a];
+                if (!domain) throw std::runtime_error("PART_REF domain asset has no AssemblyDomain record");
+                const auto ref = PartRefInstanceV5(node.packedNodeData);
+                if (ref >= domain->partInstanceCount) throw std::runtime_error("PART_REF ordinal exceeds its domain partInstanceCount");
+                const auto instance = domain->firstPartInstance + ref;
+                const auto proxyGroup = partInstances[instance].proxyGroup;
+                if (proxyGroup == kInvalidId) continue;
+                if (proxyGroup >= asset.groupCount || !IsProxyV7(groups[asset.groupBegin + proxyGroup]))
+                    throw std::runtime_error("PART_REF proxy group is not a PART_PROXY group of its domain");
+                std::uint32_t switchBits = 0u; std::memcpy(&switchBits, &node.maxParentError, 4u);
+                if (Word(query, 128u + std::size_t(asset.groupBegin + proxyGroup) * 64u + 28u) != switchBits)
+                    throw std::runtime_error("PART_REF switch error differs from its PART_PROXY group error");
+                if (hasProxy[instance] && !(node.maxParentError >= eProxy[instance])) throw std::runtime_error("PART_REF switch error is below E_proxy");
+            }
+        }
     }
     if (verifyPages) {
         for (std::uint32_t g = 0u; g < groups.size(); ++g)

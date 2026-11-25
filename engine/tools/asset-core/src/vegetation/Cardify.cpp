@@ -1,4 +1,4 @@
-// Card geometrization. Contract: docs/design/eengine-vegetation-implementation-2026-11.md §5.4.
+// Card geometrization. Contract: docs/design/eengine-vegetation-2026-11.md
 //
 // Per source triangle (deduplicated by its UV triple):
 //   1. map the UV triangle into the coverage lattice (texel centres at integers);

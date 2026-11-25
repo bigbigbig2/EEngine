@@ -126,3 +126,11 @@ verifies:
 - 工作线按模板重写：状态一屏、M0/M1 一行一步带哈希、新增 M2-0 评审修复（证据为本地评审报告，未入库）、M3 标删除。
 - 决策压缩为一行一条，(11)–(27) 链接 OEGPACK 7 规格；待验证问题重编号，去掉已关闭与体素项。
 - 检查：未跑（只改文档）。test:node 基线 pass 1113 / fail 119，新增 1 条 web-cook-wasm-artifact 收据过期。
+
+## 2026-11-25 M2-0-1 校验器双向补齐
+
+- F1：两侧读包查 PART_REF 序号 < 所在域 `partInstanceCount`，域资产无 AssemblyDomain 记录即拒。
+- F2：序列化后复查 PART_REF `maxParentError` 与本域 PART_PROXY 组的 query 图误差按位相等，且 ≥ PartProxy 表 E_proxy；ground handoff 跳过。
+- F3：TS 装配 / 域 / PartInstance / PartProxy / 替身表语义检查移植到 C++；C++ 逐页深度检查（组头、meshlet、三角索引、量化顶点在包围盒内、query 页、叶子双射、页 identity）移植到 TS。
+- 现行 cook 不写 PartProxy 表（计数 0），E_proxy 复查只在表存在时生效。
+- 证据：`vegetation-pack-v7.test.mjs` 新增 9 个反例，C++ 与 TS 错误文本完全一致。

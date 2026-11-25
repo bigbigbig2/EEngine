@@ -105,7 +105,7 @@ const args = [
   // Pinned clipper2 uses std::back_inserter without <iterator>; libstdc++ includes it
   // transitively, libc++ (llvm-mingw) does not. Force-include instead of editing the
   // hash-pinned vendor header.
-  ...(msvcTarget ? ["/FIiterator"] : ["-include", "iterator"]),
+  "-include", "iterator",
   `-I${join(coreDir, "include")}`,
   `-I${meshoptimizerDir}`,
   `-I${join(clipper.dir, "include")}`,

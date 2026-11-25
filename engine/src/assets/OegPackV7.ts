@@ -8,6 +8,12 @@
  * import it directly (engine/AGENTS.md entry rules).
  */
 import { readAssetBlock, decodeAssetBlock, type AssetBlock } from "./AssetBlocks.js";
+import { decodeGroupHeaderV4 } from "./GeometryAbiV4.js";
+import {
+  decodeMeshletHeaderV5, decodeMeshletPositionsV5, decodeVertexFormatV5, geometryMeshletVertexBytesV5,
+  GEOMETRY_V5_MAX_QUANTIZED_MAGNITUDE, GEOMETRY_V5_MESHLET_FLAGS, GEOMETRY_V5_MESHLET_HEADER_BYTES, GEOMETRY_V5_MESHLET_KNOWN_FLAGS,
+  type VertexFormatRecordV5
+} from "./GeometryAbiV5.js";
 import { GEOMETRY_LAYOUT_V5 } from "./GeometryLayoutV5.generated.js";
 import type { RangeReadablePackV6 } from "./OegPackV6.js";
 import { decodeVegetationSection, VEGETATION_TABLE, type PackImport, type VegetationSection } from "./geometry-product/VegetationSections.js";
@@ -375,19 +381,80 @@ export async function openOegPackV7(source: RangeReadablePackV6, options: OegPac
       }
     }
   }
+  // M2-0-1 F1 / F2 (mirrors C++): after serialization every PART_REF is re-checked against its domain
+  // record, its PART_PROXY group (query graph error, bit-exact) and E_proxy. Ground handoff skips F2.
+  {
+    const importedAssets = vegetation?.packImports.reduce((sum, entry) => sum + entry.assetCount, 0) ?? 0;
+    const domainOf = new Map<number, { firstPartInstance: number; partInstanceCount: number }>();
+    for (const domain of vegetation?.domains ?? []) domainOf.set(domain.asset - importedAssets, domain);
+    const parts = vegetation?.partInstances ?? [];
+    const eProxy = new Map<number, number>();
+    for (const proxy of vegetation?.partProxies ?? []) eProxy.set(proxy.partInstance, proxy.error);
+    const bits = new DataView(new ArrayBuffer(4));
+    assets.forEach((asset, a) => {
+      if ((asset.flags & ASSET_DOMAIN) === 0) return;
+      for (let n = asset.hierarchyBegin; n < asset.hierarchyBegin + asset.hierarchyCount; n++) {
+        const p = packed(n);
+        if ((p & 1) !== 0 || p >>> 28 !== 0) continue;
+        const domain = domainOf.get(a);
+        if (!domain) fail("PART_REF domain asset has no AssemblyDomain record");
+        const ref = (p >>> 1) & 0x07ffffff;
+        if (ref >= domain!.partInstanceCount) fail("PART_REF ordinal exceeds its domain partInstanceCount");
+        const instance = domain!.firstPartInstance + ref;
+        const proxyGroup = parts[instance]!.proxyGroup;
+        if (proxyGroup === INVALID) continue;
+        if (proxyGroup >= asset.groupCount || !isProxy(groups[asset.groupBegin + proxyGroup]!))
+          fail("PART_REF proxy group is not a PART_PROXY group of its domain");
+        const error = f(nodeAt(n) + 40);
+        bits.setFloat32(0, error, true);
+        if (w(Number(queryOffset) + 128 + (asset.groupBegin + proxyGroup) * 64 + 28) !== bits.getUint32(0, true))
+          fail("PART_REF switch error differs from its PART_PROXY group error");
+        const e = eProxy.get(instance);
+        if (e !== undefined && !(error >= e)) fail("PART_REF switch error is below E_proxy");
+      }
+    });
+  }
   if (options.verifyPages) {
+    // M2-0-1 (F3): the C++ ValidateOegPackV7File page walk, rule for rule and message for message.
     const present = new Uint8Array(groupCount);
+    const q = Number(queryOffset);
+    const qw = (at: number) => w(q + at), qr = (at: number) => f(q + at);
+    const clusterOffset = qw(68), queryPageOffset = qw(72);
+    const formats: VertexFormatRecordV5[] = [];
+    try {
+      for (let i = 0; i < formatCount; i++) formats.push(decodeVertexFormatV5(view, Number(u64(112)) + i * FORMAT_STRIDE));
+    } catch (error) {
+      throw new OegPackV7Error((error as Error).message);
+    }
+    const leafSeen = assets.map((a) => new Uint8Array(Math.ceil(a.sourceTriangleCount / 8)));
+    const leafCount = new Uint32Array(assetCount);
     for (let p = 0; p < pageCount; p++) {
       const page = pages[p]!;
       const encoded = new Uint8Array(await source.read(page.geometry.offset, page.geometry.encodedBytes + page.query.encodedBytes, options.signal));
-      let decoded: Uint8Array;
+      let decoded: Uint8Array, qp: Uint8Array;
       try {
         decoded = await decodeAssetBlock(page.geometry, encoded.subarray(0, page.geometry.encodedBytes));
-        await decodeAssetBlock(page.query, encoded.subarray(page.geometry.encodedBytes));
+        qp = await decodeAssetBlock(page.query, encoded.subarray(page.geometry.encodedBytes));
       } catch (error) {
         throw new OegPackV7Error((error as Error).message);
       }
+      const qv = new DataView(qp.buffer, qp.byteOffset, qp.byteLength);
+      const pw = (at: number) => qv.getUint32(at, true);
+      const queryAt = queryPageOffset + p * 48;
+      if (qp.byteLength < 64 || !equalBytes(await sha256(qp), metadata.subarray(q + queryAt, q + queryAt + 32)) || qp.byteLength !== qw(queryAt + 32) ||
+        pw(0) !== 0x3550514f || pw(4) !== 5 || pw(8) !== p || pw(12) !== qw(queryAt + 36) || pw(16) !== qp.byteLength || pw(20) !== 64 ||
+        pw(24) !== 64 + pw(12) * 20 || pw(24) > qp.byteLength || qp.subarray(28, 64).some((v) => v !== 0))
+        fail("Query page identity/extent mismatch");
+      let queryRecord = 0, queryValue = 0;
+      const mapValue = (at: number, mode: number, count: number, local: number, vertex: boolean): number => {
+        const base = pw(at);
+        if (mode === 0) { if (base + count > INVALID) fail("Query sequence overflows identity domain"); return base + local; }
+        if (mode === 2 && vertex && base === INVALID) return INVALID;
+        if (mode !== 1 || base !== queryValue || pw(24) + (base + count) * 4 > qp.byteLength) fail("Invalid query correspondence range/encoding");
+        return pw(pw(24) + (base + local) * 4);
+      };
       let containsBootstrap = false;
+      const ids: number[] = [], sizes: number[] = [], digests: Uint8Array[] = [];
       for (let g = page.firstGroup; g < page.firstGroup + page.groupCount; g++) {
         if (g >= groupCount) fail("Page group range exceeds directory");
         const group = groups[g]!;
@@ -395,11 +462,68 @@ export async function openOegPackV7(source: RangeReadablePackV6, options: OegPac
         containsBootstrap ||= (group.flags & GROUP_BOOTSTRAP) !== 0;
         if (group.pageId !== p || group.offsetInDecodedPage % 16 !== 0 || group.offsetInDecodedPage + group.payloadBytes > decoded.byteLength || group.payloadBytes < 64)
           fail("group page mapping is invalid");
+        const groupBytes = decoded.subarray(group.offsetInDecodedPage, group.offsetInDecodedPage + group.payloadBytes);
+        ids.push(g); sizes.push(group.payloadBytes); digests.push(await sha256(groupBytes));
+        const gv = new DataView(groupBytes.buffer, groupBytes.byteOffset, groupBytes.byteLength);
+        const header = decodeGroupHeaderV4(gv, 0);
+        if (header.payloadBytes !== group.payloadBytes || header.meshletCount === 0 || header.meshletCount > 128 || header.vertexFormatId >= formats.length)
+          fail("group header is invalid");
+        if (!header.boundsSphere.every(Number.isFinite)) fail("group sphere is non-finite");
+        if (!Number.isFinite(header.parentError)) fail("group parent error is non-finite");
+        if (header.meshletHeaderOffset !== 64 || 64 + header.meshletCount * GEOMETRY_V5_MESHLET_HEADER_BYTES > header.triangleDataOffset ||
+          header.triangleDataOffset > header.vertexDataOffset || header.vertexDataOffset > header.payloadBytes) fail("group section offsets are invalid");
         present[g] = 1;
+        const format = formats[header.vertexFormatId]!;
+        const graphAt = 128 + g * 64, owner = qw(graphAt + 4);
+        for (let m = 0; m < header.meshletCount; m++) {
+          const meshlet = decodeMeshletHeaderV5(gv, 64 + m * GEOMETRY_V5_MESHLET_HEADER_BYTES);
+          if (meshlet.vertexCount === 0 || meshlet.vertexCount > 128 || meshlet.triangleCount === 0 || meshlet.triangleCount > 128) fail("meshlet count exceeds limits");
+          if ((meshlet.flags & ~GEOMETRY_V5_MESHLET_KNOWN_FLAGS) !== 0) fail("meshlet flags are invalid");
+          const cluster = qw(graphAt + 8) + m;
+          const record = 64 + queryRecord++ * 20;
+          if (queryRecord > pw(12) || pw(record) !== cluster || qw(graphAt + 12) !== header.meshletCount || qw(graphAt + 16) !== header.vertexFormatId ||
+            qw(graphAt + 20) !== header.lodLevel || qw(clusterOffset + cluster * 8) !== meshlet.refineGroupId ||
+            qw(clusterOffset + cluster * 8 + 4) !== ((meshlet.triangleCount | (meshlet.vertexCount << 16)) >>> 0))
+            fail("Query graph/page disagrees with shared geometry");
+          const primitiveMode = pw(record + 4), vertexMode = pw(record + 12);
+          for (let t = 0; t < meshlet.triangleCount; t++) {
+            const id = mapValue(record + 8, primitiveMode, meshlet.triangleCount, t, false);
+            if (id === INVALID) fail("Invalid query primitive identity");
+            if (meshlet.refineGroupId === INVALID) {
+              const seen = leafSeen[owner]!;
+              if (id >= assets[owner]!.sourceTriangleCount || (seen[id >>> 3]! & (1 << (id & 7)))) fail("Query leaf mapping is not bijective");
+              seen[id >>> 3]! |= 1 << (id & 7); leafCount[owner]!++;
+            }
+          }
+          if (primitiveMode === 1) queryValue += meshlet.triangleCount;
+          for (let v = 0; v < meshlet.vertexCount; v++) {
+            const id = mapValue(record + 16, vertexMode, meshlet.vertexCount, v, true);
+            if (meshlet.refineGroupId === INVALID && id === INVALID) fail("Exact leaf lacks source vertex correspondence");
+          }
+          if (vertexMode === 1) queryValue += meshlet.vertexCount;
+          const wide = (meshlet.flags & GEOMETRY_V5_MESHLET_FLAGS.widePosition) !== 0;
+          const triangleEnd = meshlet.triangleByteOffset + meshlet.triangleCount * 3;
+          const vertexEnd = meshlet.vertexByteOffset + geometryMeshletVertexBytesV5(meshlet.vertexCount, format, wide);
+          if (meshlet.triangleByteOffset < header.triangleDataOffset || triangleEnd > header.vertexDataOffset ||
+            meshlet.vertexByteOffset < header.vertexDataOffset || vertexEnd > header.payloadBytes) fail("meshlet data offset is invalid");
+          for (let i = 0; i < meshlet.triangleCount * 3; i++) if (groupBytes[meshlet.triangleByteOffset + i]! >= meshlet.vertexCount) fail("meshlet local triangle index is invalid");
+          for (let k = 0; k < 3; k++) if (Math.abs(meshlet.positionOrigin[k]!) >= GEOMETRY_V5_MAX_QUANTIZED_MAGNITUDE) fail("meshlet position origin exceeds the 2^24 lattice");
+          const positions = decodeMeshletPositionsV5(gv, meshlet, format);
+          for (let i = 0; i < positions.length; i++) {
+            const k = i % 3, value = positions[i]!;
+            if (!Number.isFinite(value) || value < meshlet.bboxMin[k]! || value > meshlet.bboxMax[k]! || value < header.bboxMin[k]! || value > header.bboxMax[k]! ||
+              value < qr(graphAt + 32 + k * 4) || value > qr(graphAt + 44 + k * 4))
+              fail("query/shared bounds do not contain decoded quantized vertex");
+          }
+        }
       }
+      if (queryRecord !== pw(12) || pw(24) + queryValue * 4 !== qp.byteLength) fail("Query page has unowned clusters/correspondence");
       if (((page.flags & GROUP_BOOTSTRAP) !== 0) !== containsBootstrap) fail("page bootstrap summary is inconsistent");
+      const pageRecordAt = Number(u64(104)) + p * PAGE_STRIDE;
+      if (!equalBytes(await pageIdentity(ids, sizes, digests), metadata.subarray(pageRecordAt, pageRecordAt + 16))) fail("decoded page identity mismatch");
     }
     for (let g = 0; g < groupCount; g++) if (!isProxy(groups[g]!) && !present[g]) fail("a group payload was not decoded from any page");
+    assets.forEach((asset, a) => { if (leafCount[a] !== asset.sourceTriangleCount) fail("Query exact cut omits primitives"); });
   }
   if (vegBytes !== 0n && vegOffset + vegBytes > firstFrameEnd) fail("vegetation section lies outside the first-frame range");
   for (let p = bootstrapPrefix; p < pageCount; p++) if (pages[p]!.geometry.offset < firstFrameEnd) fail("non-bootstrap page block lies inside the first-frame range");
@@ -548,6 +672,21 @@ async function productIdentity(metadata: Uint8Array): Promise<Uint8Array> {
 
 async function sha256(bytes: Uint8Array): Promise<Uint8Array> {
   return new Uint8Array(await crypto.subtle.digest("SHA-256", bytes as Uint8Array<ArrayBuffer>));
+}
+
+/** C++ ComputeGeometryPageIdentityV1: SHA-256 prefix over the page's (group id, bytes, payload digest) list. */
+async function pageIdentity(ids: readonly number[], sizes: readonly number[], digests: readonly Uint8Array[]): Promise<Uint8Array> {
+  const tag = new TextEncoder().encode("EENGINE-GEOMETRY-PAGE-IDENTITY-V1");
+  const joined = new Uint8Array(tag.length + 4 + ids.length * 40);
+  const view = new DataView(joined.buffer);
+  joined.set(tag, 0);
+  let at = tag.length;
+  view.setUint32(at, ids.length, true); at += 4;
+  for (let i = 0; i < ids.length; i++) {
+    view.setUint32(at, ids[i]!, true); view.setUint32(at + 4, sizes[i]!, true);
+    joined.set(digests[i]!, at + 8); at += 40;
+  }
+  return (await sha256(joined)).subarray(0, 16);
 }
 
 function equalBytes(a: Uint8Array, b: Uint8Array): boolean {

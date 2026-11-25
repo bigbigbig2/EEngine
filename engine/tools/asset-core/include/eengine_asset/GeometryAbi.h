@@ -179,7 +179,7 @@ static_assert(offsetof(MeshletHeaderV4, bboxMin) == layout_v4::meshlet_bboxMin);
 static_assert(offsetof(MeshletHeaderV4, bboxMax) == layout_v4::meshlet_bboxMax);
 
 // ---------------------------------------------------------------------------
-// Geometry ABI V5 (OEGPACK 7). See docs/design/eengine-vegetation-implementation-2026-11.md §3.
+// Geometry ABI V5 (OEGPACK 7). See docs/design/eengine-vegetation-2026-11.md
 // Records whose layout is unchanged keep the V4 struct until M2-1 renames them.
 // ---------------------------------------------------------------------------
 

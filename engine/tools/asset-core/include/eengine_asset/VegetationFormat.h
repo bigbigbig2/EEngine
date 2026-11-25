@@ -1,7 +1,7 @@
 #pragma once
 
 // OEGPACK 7 vegetation section and Release side tables.
-// Contract: docs/design/eengine-vegetation-implementation-2026-11.md §3.7–§3.10.
+// Contract: docs/design/eengine-vegetation-2026-11.md§3.10.
 // TS mirror: engine/src/assets/geometry-product/VegetationSections.ts.
 
 #include <cstddef>

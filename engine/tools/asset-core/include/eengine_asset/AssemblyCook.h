@@ -1,7 +1,7 @@
 #pragma once
 
 // Vegetation assemblies: part split (§5.5), assembly coarse-layer DAG and PART_PROXY (§5.6).
-// Contract: docs/design/eengine-vegetation-implementation-2026-11.md.
+// Contract: docs/design/eengine-vegetation-2026-11.md.
 //
 // A plant is an assembly; an assembly has one material domain per material. Each domain
 // owns part instances (a part asset + a part -> assembly affine). The coarse layer of a

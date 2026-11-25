@@ -360,4 +360,62 @@ test("OEGPACK 7 oracle: C++ and TS agree on species + cell packs and reject §3.
     ++cellRejected;
   }
   assert.equal(cellRejected, 9);
+
+  // M2-0-1: F1 / F2 / F3 rules. Each corruption is rehashed; C++ and TS must report the identical text.
+  const T_DOMAIN = 2;
+  const nodeAt = (l, n) => l.u64(88) + n * 48;
+  const refNodes = [];
+  for (let n = 0; n < h.u32(48); n++) {
+    const p = h.u32(nodeAt(h, n) + 44);
+    if ((p & 1) === 0 && p >>> 28 === 0 && n >= h.u32(domain.at + 80) && n < h.u32(domain.at + 80) + h.u32(domain.at + 84)) refNodes.push(n);
+  }
+  assert.ok(refNodes.length >= 2, "species domain has too few PART_REF nodes");
+  const domainRecord = (l) => l.veg + l.table(T_DOMAIN).offset;
+  const strict = {
+    "F1 PART_REF 序号越过域 partInstanceCount": [false, "PART_REF ordinal exceeds its domain partInstanceCount", (b, l) => {
+      l.v.setUint32(nodeAt(l, refNodes[0]) + 44, l.u32(domainRecord(l) + 8) << 1, true);
+    }],
+    "F1 域资产无 AssemblyDomain 记录": [false, "PART_REF domain asset has no AssemblyDomain record", (b, l) => {
+      l.v.setUint32(domainRecord(l), h.assets.findIndex((a) => (a.flags & 6) === 0), true);
+    }],
+    "F2 PART_REF 切换误差 ≠ 代理组误差": [false, "PART_REF switch error differs from its PART_PROXY group error", (b, l) => {
+      const at = nodeAt(l, refNodes[0]) + 40;
+      l.v.setFloat32(at, l.v.getFloat32(at, true) * 1.5, true);
+    }],
+    "F2 proxyGroup 不是本域 PART_PROXY 组": [false, "PART_REF proxy group is not a PART_PROXY group of its domain", (b, l) => {
+      const blob = l.table(T_PART_INSTANCE);
+      const nonProxy = [...Array(domain.groupCount).keys()].find((g) => !(l.groupFlags(domain.groupBegin + g) & PROXY));
+      for (let i = 0; i < blob.count; i++) l.v.setUint32(blob.offset + i * PART_INSTANCE_STRIDE + 56, nonProxy, true);
+    }],
+    "F3 域部件实例不连续": [false, "Vegetation section: domain part instances must be contiguous", (b, l) => {
+      l.v.setUint32(domainRecord(l) + 4, 1, true);
+    }],
+    "F3 部件实例不全属于域": [false, "Vegetation section: every part instance belongs to exactly one domain", (b, l) => {
+      l.v.setUint32(domainRecord(l) + 8, l.u32(domainRecord(l) + 8) - 1, true);
+    }],
+    "F3 proxyGroup 越界": [false, "Vegetation section: part proxy group out of range", (b, l) => {
+      l.v.setUint32(l.table(T_PART_INSTANCE).offset + 56, l.groupCount + 5, true);
+    }],
+    "F3 逐页：页 identity 不符": [true, "decoded page identity mismatch", (b, l) => { b[l.pages] ^= 0xff; }],
+    "F3 逐页：精确割漏三角形": [true, "Query exact cut omits primitives", (b, l) => {
+      l.v.setUint32(part.at + 104, l.u32(part.at + 104) + 1, true);
+    }]
+  };
+  let strictRejected = 0;
+  for (const [name, [pages, message, corrupt]] of Object.entries(strict)) {
+    const bytes = original.slice();
+    corrupt(bytes, layout(bytes));
+    rehash(bytes);
+    const path = join(out, `corrupt-m2-${strictRejected}.oegpack`);
+    writeFileSync(path, bytes);
+    const cppMsg = cliReject(path, !pages);
+    assert.ok(cppMsg !== null, `C++ accepts: ${name}`);
+    const cppLine = /eengine-asset-cooker: (.*)/.exec(cppMsg)?.[1]?.trim();
+    const tsMsg = await openOegPackV7(memory(bytes), { verifyPages: pages }).then(() => null, (e) => String(e?.message ?? e));
+    console.log(`[oracle-msg] M2-0-1 ${name}\n  CPP: ${cppLine}\n  TS: ${tsMsg}`);
+    assert.equal(cppLine, message, `C++ rejects ${name} for another rule`);
+    assert.equal(tsMsg, message, `TS rejects ${name} for another rule`);
+    ++strictRejected;
+  }
+  assert.equal(strictRejected, 9);
 });
