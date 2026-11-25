@@ -43,7 +43,7 @@ import {
   type ScreenSpaceReflectionsSettings
 } from "./ScreenSpaceReflectionsSettings.js";
 
-export interface SssrCamera {
+interface SssrCamera {
   readonly projection: ArrayLike<number>;
   readonly inverseProjection: ArrayLike<number>;
   readonly view: ArrayLike<number>;
@@ -56,7 +56,7 @@ export interface SssrCamera {
  * Depth is FINAL opaque reverse-Z, radiance is pre-SSR Rec2020 x GPU P;
  * environment is the existing linear Rec709 octahedral specular texture.
  * Seed.xy is current_uv-previous_uv. No CPU exposure surrogate is accepted. */
-export interface SssrFrameInput {
+interface SssrFrameInput {
   readonly lobeCount: SssrLobeCount;
   readonly output?: GPUTexture;
   readonly width: number;

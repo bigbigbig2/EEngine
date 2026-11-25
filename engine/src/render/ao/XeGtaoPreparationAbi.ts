@@ -6,10 +6,10 @@
 export const XE_GTAO_PREP_BYTES = 96;
 export const XE_GTAO_DEFAULT_RADIUS_MULTIPLIER = 1.457;
 export const XE_GTAO_DEFAULT_FALLOFF_RANGE = 0.615;
-export const XE_GTAO_DEFAULT_SAMPLE_DISTRIBUTION_POWER = 2;
-export const XE_GTAO_DEFAULT_THIN_OCCLUDER_COMPENSATION = 0;
-export const XE_GTAO_DEFAULT_FINAL_VALUE_POWER = 2.2;
-export const XE_GTAO_DEFAULT_DEPTH_MIP_SAMPLING_OFFSET = 3.3;
+const XE_GTAO_DEFAULT_SAMPLE_DISTRIBUTION_POWER = 2;
+const XE_GTAO_DEFAULT_THIN_OCCLUDER_COMPENSATION = 0;
+const XE_GTAO_DEFAULT_FINAL_VALUE_POWER = 2.2;
+const XE_GTAO_DEFAULT_DEPTH_MIP_SAMPLING_OFFSET = 3.3;
 
 /** WGSL may flush subnormal operands/results to zero. Main divides by the
  * falloff range, so every radius stage must be a finite normal f32. */
@@ -58,7 +58,7 @@ fn xe_depth_mip_filter(depths: vec4f) -> f32 {
 }
 `;
 
-export interface XeGtaoPreparationValues {
+interface XeGtaoPreparationValues {
   readonly width: number;
   readonly height: number;
   /** The jittered projection uploaded to GPUCameraState for this frame. */
@@ -130,7 +130,7 @@ export function packXeGtaoPreparation(input: XeGtaoPreparationValues): ArrayBuff
 }
 
 /** Source XeGTAO_DepthMIPFilter in f64 for focused CPU comparison. */
-export function xeGtaoWeightedDepth4(
+function xeGtaoWeightedDepth4(
   depths: readonly [number, number, number, number],
   radiusWorldUnits: number
 ): number {

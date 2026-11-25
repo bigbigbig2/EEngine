@@ -1,13 +1,13 @@
 /** Settings are internal until the atomic production cutover (W5). Fixed algorithm
  * constants are intentionally absent from user-editable quality controls. */
-export type GiWorldProfileName = "performance" | "quality";
+type GiWorldProfileName = "performance" | "quality";
 
-export interface GiWorldProfile {
+interface GiWorldProfile {
   /** Fixed per-lane step limit of one world sphere trace; exhaustion reads the brick radiance cache. */
   readonly traceMaxSteps: number;
 }
 
-export const GI_WORLD_PROFILES: Readonly<Record<GiWorldProfileName, GiWorldProfile>> = Object.freeze({
+const GI_WORLD_PROFILES: Readonly<Record<GiWorldProfileName, GiWorldProfile>> = Object.freeze({
   performance: Object.freeze({ traceMaxSteps: 48 }),
   quality: Object.freeze({ traceMaxSteps: 96 })
 });

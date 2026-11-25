@@ -1,4 +1,4 @@
-export const SSSR_NOISE_TABLE_SHA256 = "11b613c467f85e4ad558dc7d3e5b046f0fc3207c607dbb289623fdff922cf612";
+const SSSR_NOISE_TABLE_SHA256 = "11b613c467f85e4ad558dc7d3e5b046f0fc3207c607dbb289623fdff922cf612";
 
 /** Immutable AMD 1spp Sobol + scrambling data. No ranking table is consumed.
  * Loading performs no GPU allocation; the reflection owner owns the upload. */

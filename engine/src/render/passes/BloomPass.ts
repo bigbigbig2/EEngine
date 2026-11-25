@@ -402,4 +402,4 @@ export class BloomPass {
   }
 }
 
-export const BLOOM_WGSL = WGSL;
+const BLOOM_WGSL = WGSL;

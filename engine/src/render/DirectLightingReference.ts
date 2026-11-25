@@ -7,9 +7,9 @@
  * frame.
  */
 
-export type DirectRgb = readonly [number, number, number];
+type DirectRgb = readonly [number, number, number];
 
-export interface DirectLightingReferenceInput {
+interface DirectLightingReferenceInput {
   readonly albedo: DirectRgb;
   readonly metallic: number;
   readonly roughness: number;
@@ -20,7 +20,7 @@ export interface DirectLightingReferenceInput {
   readonly radiance: DirectRgb;
 }
 
-export interface DirectLightingReferenceOutput {
+interface DirectLightingReferenceOutput {
   readonly fresnel: DirectRgb;
   readonly diffuse: DirectRgb;
   readonly specular: DirectRgb;
@@ -31,13 +31,13 @@ const PI = Math.PI;
 const RECIPROCAL_PI = 1 / PI;
 const EPSILON = 1e-7;
 
-export function schlickFresnel(f0: DirectRgb, f90: number, cosine: number): DirectRgb {
+function schlickFresnel(f0: DirectRgb, f90: number, cosine: number): DirectRgb {
   const oneMinus = 1 - clamp01(cosine);
   const fifth = oneMinus ** 5;
   return [f0[0] + (f90 - f0[0]) * fifth, f0[1] + (f90 - f0[1]) * fifth, f0[2] + (f90 - f0[2]) * fifth];
 }
 
-export function evaluateDirectLighting(input: DirectLightingReferenceInput): DirectLightingReferenceOutput {
+function evaluateDirectLighting(input: DirectLightingReferenceInput): DirectLightingReferenceOutput {
   const metallic = clamp01(input.metallic);
   const roughness = Math.max(input.roughness, 0.02);
   const noL = clamp01(input.noL);

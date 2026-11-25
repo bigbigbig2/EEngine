@@ -1,8 +1,8 @@
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
 
-export const FOLIAGE_NOISE_WIDTH = 128;
-export const FOLIAGE_NOISE_FRAMES = 32;
-export const FOLIAGE_NOISE_BYTES = FOLIAGE_NOISE_WIDTH ** 2 * FOLIAGE_NOISE_FRAMES;
+const FOLIAGE_NOISE_WIDTH = 128;
+const FOLIAGE_NOISE_FRAMES = 32;
+const FOLIAGE_NOISE_BYTES = FOLIAGE_NOISE_WIDTH ** 2 * FOLIAGE_NOISE_FRAMES;
 const SOURCE_HASH = "f0625b9d869ac09e6f916ba54a56dfb94b0f717960251f55b62a994064f0f245";
 let source: Promise<Uint8Array<ArrayBuffer>> | undefined;
 

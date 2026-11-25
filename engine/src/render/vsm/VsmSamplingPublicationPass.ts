@@ -9,7 +9,7 @@ import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import { VSM_SAMPLING_PUBLICATION_WGSL } from "../../shaders/vsm/vsm_sampling_publication.js";
 import { vsmMipStorageAxis } from "./VsmPageState.js";
 
-export const VSM_SAMPLING_DESCRIPTOR_BYTES = 16;
+const VSM_SAMPLING_DESCRIPTOR_BYTES = 16;
 
 export function vsmSamplingDescriptorCount(pages: number, levels: number): number {
   if (

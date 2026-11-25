@@ -18,7 +18,7 @@ import { GiWorldLighting, sameGiLightingCapture, type GiWorldLightingCapture, ty
 import { giClipmapOrigins, giSameOrigin, type GiLevelOrigin, type GiLevelOrigins } from "./GiWorldResidencyPlan.js";
 
 /** Diagnostics of the GI world (P2-3, mesh SDF). */
-export interface GiWorldPrepareEvidence {
+interface GiWorldPrepareEvidence {
   /** SDF world plans prepared (instance capture + residency) and why the last one ran. */
   readonly plans: number;
   readonly lastReason: string | null;
@@ -31,13 +31,13 @@ export interface GiWorldPrepareEvidence {
   readonly pendingSources: number;
 }
 
-export interface GiWorldPrepareInput {
+interface GiWorldPrepareInput {
   readonly scene: GpuScene;
   readonly world: InstanceSetHandle;
   readonly products: readonly VirtualGeometryResidency[];
 }
 
-export interface GiWorldFrameInput {
+interface GiWorldFrameInput {
   readonly serial: number;
   /** Optional timestamps of the composition pass (2 query slots from `first`). */
   readonly timing?: { readonly querySet: GPUQuerySet; readonly first: number };

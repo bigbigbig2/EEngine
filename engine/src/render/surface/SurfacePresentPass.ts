@@ -107,7 +107,7 @@ fn vs(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
 }
 `;
 
-export const SURFACE_PRESENT_WGSL = /* wgsl */ `
+const SURFACE_PRESENT_WGSL = /* wgsl */ `
 ${PRESENT_COMMON_WGSL}
 
 @fragment
@@ -126,7 +126,7 @@ fn fs(@builtin(position) position: vec4f) -> @location(0) vec4f {
 
 /** EEngine HDR specialization: static Filament grade and GT7 live in an extended
  * rgba16float LUT. The canvas receives linear Display-P3 with 250-nit units. */
-export const SURFACE_PRESENT_HDR_WGSL = /* wgsl */ `
+const SURFACE_PRESENT_HDR_WGSL = /* wgsl */ `
 ${PRESENT_COMMON_WGSL}
 
 @fragment
@@ -145,7 +145,7 @@ fn fs_hdr(@builtin(position) position: vec4f) -> @location(0) vec4f {
 
 /** Debug views are authored in display-linear colors, so they must bypass the
  * scene exposure and display LUT used by the production radiance path. */
-export const SURFACE_PRESENT_DEBUG_WGSL = /* wgsl */ `
+const SURFACE_PRESENT_DEBUG_WGSL = /* wgsl */ `
 @group(0) @binding(0) var debug_color: texture_2d<f32>;
 @group(0) @binding(1) var<uniform> output_size: vec2u;
 
@@ -167,7 +167,7 @@ fn fs(@builtin(position) position: vec4f) -> @location(0) vec4f {
 }
 `;
 
-export interface SurfacePresentPostOptions {
+interface SurfacePresentPostOptions {
   readonly bloomGlow?: ResourceId | null;
   readonly bloomWeight?: number;
   readonly rcasSharpness?: number | null;

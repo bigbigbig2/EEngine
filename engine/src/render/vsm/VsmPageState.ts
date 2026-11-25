@@ -37,14 +37,14 @@ export interface VsmMetaEntry {
   readonly owner: number;
 }
 
-export interface VsmDemandHeader {
+interface VsmDemandHeader {
   readonly fineCount: number;
   readonly written: number;
   readonly overflow: number;
   readonly generation: number;
 }
 
-export interface VsmDemandRecord {
+interface VsmDemandRecord {
   readonly virtualPage: number;
   readonly slot: number;
   readonly worldX: number;

@@ -1,7 +1,7 @@
 /** Internal GI world ABI (P2, mesh SDF world). CPU and WGSL layouts below are the
  * single source of truth for the composed clipmap, its trace consumers and the brick
  * radiance cache. */
-export const GI_V3_ABI = Object.freeze({
+const GI_V3_ABI = Object.freeze({
   version: 3,
   brickEdge: 8,
   voxelsPerBrick: 512

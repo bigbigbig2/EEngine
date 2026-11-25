@@ -12,7 +12,7 @@ import {
   hierarchyNodeMeshletCountV4
 } from "../assets/GeometryAbiV4.js";
 
-export interface GeometryTraversalSeed {
+interface GeometryTraversalSeed {
   readonly instance: number;
   readonly geometry: number;
   readonly node: number;

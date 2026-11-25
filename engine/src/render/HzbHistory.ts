@@ -9,7 +9,7 @@ export type HzbHistoryRevision = {
   readonly format: number;
 };
 
-export type HzbHistoryInvalidationReason =
+type HzbHistoryInvalidationReason =
   | "initial"
   | "resize"
   | "camera-cut"

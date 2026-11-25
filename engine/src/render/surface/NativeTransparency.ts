@@ -11,7 +11,7 @@ import type { ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import { NATIVE_OIT_LAYER_COUNT } from "../../shaders/native/native_transparency.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 
-export interface NativeTransparencyFrame {
+interface NativeTransparencyFrame {
   readonly geometry: NativeSurfaceGeometry;
   readonly publication: GpuNativeMaterialPublication;
   readonly capacity: number;

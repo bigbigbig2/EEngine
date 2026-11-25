@@ -1,5 +1,5 @@
 /** Completed production observation only; never selects GPU workload. */
-export interface SceneRefinementSample {
+interface SceneRefinementSample {
   readonly frame: number;
   readonly mainFrame: number;
   readonly shadowFrame: number;
@@ -16,7 +16,7 @@ export interface SceneRefinementSample {
   readonly limited: boolean;
   readonly error: string | null;
 }
-export type SceneRefinementPhase =
+type SceneRefinementPhase =
   | "bootstrap-ready"
   | "first-completed"
   | "refining"

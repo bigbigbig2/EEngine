@@ -18,11 +18,11 @@ export function virtualEntryCount(capabilities: VsmCapabilities): number {
   return capabilities.virtualEntryCount;
 }
 
-export function allocationRecordCapacity(capabilities: VsmCapabilities): number {
+function allocationRecordCapacity(capabilities: VsmCapabilities): number {
   return capabilities.residentSlots;
 }
 
-export function requireResidencyBuffers(resources: VsmResources): {
+function requireResidencyBuffers(resources: VsmResources): {
   pageTable: GPUBuffer;
   metaTable: GPUBuffer;
   allocation: GPUBuffer;

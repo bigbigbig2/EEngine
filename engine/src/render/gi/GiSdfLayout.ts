@@ -36,7 +36,7 @@ export const GI_SDF_NO_LOOKUP = 0xffffffff;
 /** Asset record flag bits 0..2: mip m is usable (resident, or resident-empty). */
 export const GI_SDF_ASSET_MIP_RESIDENT = (mip: number): number => 1 << mip;
 /** Section asset flags (MESH_SDF_ASSET_FLAGS) live in bits 8..15 of the asset record flags. */
-export const GI_SDF_ASSET_SECTION_FLAGS_SHIFT = 8;
+const GI_SDF_ASSET_SECTION_FLAGS_SHIFT = 8;
 
 export interface GiSdfAtlasLayout {
   /** Bricks per atlas axis; the 3D texture is 8x these texels. */
@@ -97,7 +97,7 @@ export interface GiSdfWorldGeometry {
   readonly camera: readonly [number, number, number];
 }
 
-export type GiAabb = readonly [number, number, number, number, number, number];
+type GiAabb = readonly [number, number, number, number, number, number];
 
 function record(input: GiSdfAssetInput): MeshSdfAssetRecordV1 {
   const value = input.section.assets[input.asset];
@@ -151,7 +151,7 @@ export function giLevelWindowBox(geometry: GiSdfWorldGeometry, level: number): G
   ];
 }
 
-export function giAabbIntersects(a: GiAabb, b: GiAabb): boolean {
+function giAabbIntersects(a: GiAabb, b: GiAabb): boolean {
   return a[0] <= b[3] && b[0] <= a[3] && a[1] <= b[4] && b[1] <= a[4] && a[2] <= b[5] && b[2] <= a[5];
 }
 
@@ -210,13 +210,13 @@ export function giSdfDemands(
 }
 
 /** Persistent slot state of the atlas; plans are computed against a snapshot of it. */
-export interface GiSdfAtlasState {
+interface GiSdfAtlasState {
   readonly capacity: number;
   /** Asset-mip key -> its slots (brick i of the mip in section order -> slots[i]). */
   readonly resident: ReadonlyMap<string, Uint32Array>;
 }
 
-export interface GiSdfResidencyPlan {
+interface GiSdfResidencyPlan {
   readonly evict: readonly string[];
   readonly admit: readonly { readonly demand: GiSdfDemand; readonly slots: Uint32Array }[];
   /** Kept from the snapshot (demanded and still admitted). */
@@ -288,7 +288,7 @@ export interface GiSdfPublishedMip {
   readonly slots: Uint32Array;
 }
 
-export interface GiSdfTables {
+interface GiSdfTables {
   /** GI_SDF_ASSET_RECORD_BYTES per asset of the plan. */
   readonly assets: Uint8Array<ArrayBuffer>;
   /** u32 entries: dense brick grid of each published mip (z, y, x order), slot or EMPTY. */
@@ -484,7 +484,7 @@ export function encodeGiSdfInstances(instances: readonly GiSdfInstanceInput[]): 
 }
 
 /** True when the 3x3 linear part's columns are orthogonal (relative 1e-5): rotation x axis scale. */
-export function giOrthogonalColumns(m: ArrayLike<number>): boolean {
+function giOrthogonalColumns(m: ArrayLike<number>): boolean {
   const c = [0, 1, 2].map((j) => [m[j * 4]!, m[j * 4 + 1]!, m[j * 4 + 2]!]);
   const dot = (a: number[], b: number[]): number => a[0]! * b[0]! + a[1]! * b[1]! + a[2]! * b[2]!;
   for (const [i, j] of [
@@ -558,7 +558,7 @@ export function buildGiSdfInstanceGrid(
 }
 
 /** One upload run: consecutive atlas slots along x in one brick row, texels packed for writeTexture. */
-export interface GiSdfUploadRun {
+interface GiSdfUploadRun {
   readonly slot: number;
   readonly bricks: number;
   /** 512 x bricks bytes: rows of 8 x bricks texels, 8 rows per image, 8 images. */
@@ -605,7 +605,7 @@ export function packGiSdfUploadRuns(
 }
 
 /** A scene instance that maps to a Product with an SDF source. */
-export interface GiSdfSceneProduct {
+interface GiSdfSceneProduct {
   readonly productTableSlot: number;
   readonly assetReferenceBegin: number;
   readonly assetCount: number;

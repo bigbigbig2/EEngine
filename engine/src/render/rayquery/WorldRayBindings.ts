@@ -1,8 +1,8 @@
-export interface WorldRayBindingGroup {
+interface WorldRayBindingGroup {
   readonly entries: readonly GPUBindGroupLayoutEntry[];
 }
 
-export interface WorldRayBindingCost {
+interface WorldRayBindingCost {
   readonly storage: number;
   readonly uniform: number;
   readonly sampled: number;
@@ -12,7 +12,7 @@ export interface WorldRayBindingCost {
 
 /** Runs on cold immutable-publication preparation, before creating resources.
  * No capability fallback, truncated union or implicit bindless representation. */
-export function validateWorldRayBindings(
+function validateWorldRayBindings(
   limits: Pick<
     GPUSupportedLimits,
     | "maxBindGroups"

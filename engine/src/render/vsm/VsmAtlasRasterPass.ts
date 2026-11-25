@@ -26,7 +26,7 @@ import type { VsmResources } from "./VsmResources.js";
 import { VSM_CONTENT_VERSION_WGSL } from "../../shaders/vsm/vsm_content_version.js";
 import { VsmSamplingPublicationPass } from "./VsmSamplingPublicationPass.js";
 
-export interface VsmAtlasRasterInputs {
+interface VsmAtlasRasterInputs {
   readonly meshletWork: ResourceId;
   readonly meshletBounds: ResourceId;
   readonly workCapacity: number;

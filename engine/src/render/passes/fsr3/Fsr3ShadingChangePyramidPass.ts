@@ -10,7 +10,7 @@ import { FSR3_UPSCALER_CONSTANTS_WGSL } from "./Fsr3UpscalerConstants.js";
 // SDK 1.1.4 ffx_fsr3upscaler_shading_change_pyramid.h. The SPD 2x2
 // reductions are sequenced as mip dispatches on the same encoder. Float32
 // intermediate values and each RG16 store match the source callbacks.
-export const FSR3_SHADING_PYRAMID_SOURCE_WGSL = /* wgsl */ `
+const FSR3_SHADING_PYRAMID_SOURCE_WGSL = /* wgsl */ `
 ${FSR3_UPSCALER_CONSTANTS_WGSL}
 @group(0) @binding(0) var dilated_motion: texture_2d<f32>;
 @group(0) @binding(1) var current_luma: texture_2d<f32>;
@@ -138,7 +138,7 @@ interface PipelinePair {
   readonly pipeline: PreparedComputePipeline;
 }
 
-export const FSR3_SHADING_PYRAMID_FUSED_WGSL =
+const FSR3_SHADING_PYRAMID_FUSED_WGSL =
   FSR3_SHADING_PYRAMID_SOURCE_WGSL.slice(
     0,
     FSR3_SHADING_PYRAMID_SOURCE_WGSL.indexOf("var<workgroup> source_values")

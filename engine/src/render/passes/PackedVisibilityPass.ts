@@ -71,7 +71,7 @@ export interface PackedVisibilityLateRecheckInputs {
   readonly depth: ResourceId;
   readonly sourceFrame: VisibilityFrame;
 }
-export interface PackedVisibilityDebugBindings {
+interface PackedVisibilityDebugBindings {
   readonly instances: GPUBuffer;
   readonly meshlets: GPUBuffer;
   readonly meshletWork: GPUBuffer;
@@ -105,7 +105,7 @@ export interface PreparedPackedVisibility {
   readonly shadowGeometry?: PreparedShadowGeometry | null;
   readonly currentHzbLateRecheck: boolean;
 }
-export const PACKED_VISIBILITY_FRAGMENT_EVIDENCE = Object.freeze({
+const PACKED_VISIBILITY_FRAGMENT_EVIDENCE = Object.freeze({
   submittedFragments: Object.freeze({
     status: "unsupported" as const,
     blockerTaskId: "WEBGPU-01-PIPELINE-STATISTICS",
@@ -398,7 +398,7 @@ export class PackedVisibilityPass {
     this.#retiring.clear();
   }
 }
-export function packedVisibilityAttachmentDescriptor(width: number, height: number) {
+function packedVisibilityAttachmentDescriptor(width: number, height: number) {
   return {
     kind: "transient_texture" as const,
     width,

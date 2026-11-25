@@ -7,13 +7,13 @@ import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
 import { GPU_VISIBILITY_KEY_WGSL } from "../../gpu/GpuVisibilityKeyAbi.js";
 import { resolveTextureView } from "../RenderTargetViews.js";
 
-export const VISIBILITY_COUNTER_WORKGROUP_SIZE = 8;
+const VISIBILITY_COUNTER_WORKGROUP_SIZE = 8;
 const WORKGROUP_ELEMENT_COUNT = VISIBILITY_COUNTER_WORKGROUP_SIZE * VISIBILITY_COUNTER_WORKGROUP_SIZE;
 const EMPTY_PIXEL_INDEX = counterByteOffset("emptyVisibilityPixels") / 4;
 const INVALID_KEY_INDEX = counterByteOffset("invalidVisibilityKeys") / 4;
 const GEOMETRY_VISIBLE_PIXEL_INDEX = counterByteOffset("geometryVisiblePixels") / 4;
 
-export const VISIBILITY_COUNTER_WGSL = /* wgsl */ `
+const VISIBILITY_COUNTER_WGSL = /* wgsl */ `
 ${GPU_VISIBILITY_KEY_WGSL}
 
 @group(0) @binding(0) var visibility_values: texture_2d<u32>;

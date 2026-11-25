@@ -18,7 +18,7 @@ export type PhysicalEnvironmentView = Readonly<{
 
 export const DEFAULT_CLEAR_SKY_PROBE_HORIZONTAL_STEP_METERS = 100;
 export const DEFAULT_CLEAR_SKY_PROBE_VERTICAL_STEP_METERS = 5;
-export const CLEAR_SKY_PROBE_HYSTERESIS_RATIO = 0.75;
+const CLEAR_SKY_PROBE_HYSTERESIS_RATIO = 0.75;
 
 export function validateClearSkyProbeSpacingMeters(
   horizontalStepMeters: number,

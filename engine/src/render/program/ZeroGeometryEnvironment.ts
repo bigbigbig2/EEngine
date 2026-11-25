@@ -11,7 +11,7 @@ import type { EnvironmentResolvePass } from "../passes/EnvironmentResolvePass.js
 import type { BloomPass } from "../passes/BloomPass.js";
 import type { SurfacePresentPass } from "../surface/SurfacePresentPass.js";
 
-export interface ZeroGeometryEnvironmentBindings {
+interface ZeroGeometryEnvironmentBindings {
   fog?: import("../environment/FogView.js").FogFrame | null;
   localLights?: import("../lighting/LocalLightWorkGenerator.js").LocalLightWorkFrame | null;
   fogOwner?: import("../environment/FogView.js").FogView;

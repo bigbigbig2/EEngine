@@ -9,7 +9,7 @@ import { PACKED_CAMERA_TYPE } from "../../shaders/packed_camera.js";
 import { cloudEntries, cloudLayoutEntries, type CloudSelection } from "./CloudResources.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 
-export interface CloudViewProducts {
+interface CloudViewProducts {
   readonly luminance: GPUTexture;
   readonly transmission: GPUTexture;
   readonly table: GPUBuffer;

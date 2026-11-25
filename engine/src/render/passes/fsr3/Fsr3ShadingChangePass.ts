@@ -9,7 +9,7 @@ import { FSR3_UPSCALER_CONSTANTS_WGSL } from "./Fsr3UpscalerConstants.js";
 
 // Translation of pinned ffx_fsr3upscaler_shading_change.h, including its
 // three explicit pyramid samples and the SDK's jittered ClampUv mapping.
-export const FSR3_SHADING_CHANGE_WGSL = /* wgsl */ `
+const FSR3_SHADING_CHANGE_WGSL = /* wgsl */ `
 ${FSR3_UPSCALER_CONSTANTS_WGSL}
 @group(0) @binding(0) var spd_mip0: texture_2d<f32>;
 @group(0) @binding(1) var spd_mip1: texture_2d<f32>;

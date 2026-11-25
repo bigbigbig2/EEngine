@@ -43,7 +43,7 @@ export interface ExposureSettings {
   readonly highlightBand: number;
 }
 
-export const EXPOSURE_COMPENSATION_POINTS = 4;
+const EXPOSURE_COMPENSATION_POINTS = 4;
 
 export const DEFAULT_EXPOSURE_SETTINGS: Readonly<ExposureSettings> = Object.freeze({
   // Includes dim scenes and un-pre-exposed HDR up to 65536; unlike the old

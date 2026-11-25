@@ -21,10 +21,10 @@ export const SSSR_UNIFORM_BYTES = 544;
 /** Scalar/vec2 storage layout, 24 bytes: pixel, reverse-Z, packed base/coat.
  * Exact identity is borrowed from current/previous full Native identity at the mapped pixel. */
 export const SSSR_WORK_SURFACE_BYTES = 24;
-export const SSSR_RAY_BYTES = 8;
+const SSSR_RAY_BYTES = 8;
 export const SSSR_COUNT_BYTES = 12;
 export const SSSR_TRACE_ARGS_BYTES = 12;
-export const SSSR_MAX_DEPTH_MIPS = 7;
+const SSSR_MAX_DEPTH_MIPS = 7;
 export const SSSR_PREPARE_ARGS_OFFSET = SSSR_TRACE_ARGS_BYTES * 2 + 4;
 export const SSSR_INDIRECT_ARGS_BYTES = SSSR_PREPARE_ARGS_OFFSET + SSSR_MAX_DEPTH_MIPS * SSSR_TRACE_ARGS_BYTES;
 export const SSSR_INDIRECT_LAYOUT_WGSL = /* wgsl */ `
@@ -41,9 +41,9 @@ struct SssrIndirectWork {
 }
 `;
 export const SSSR_NOISE_BYTES = 819200;
-export const SSSR_SOURCE_REVISION = "c6efa6bf7f2027b3ec94f28578bb5965eabb9e55";
+const SSSR_SOURCE_REVISION = "c6efa6bf7f2027b3ec94f28578bb5965eabb9e55";
 
-export const SSSR_ROUGHNESS_ROUTING_WGSL = /* wgsl */ `
+const SSSR_ROUGHNESS_ROUTING_WGSL = /* wgsl */ `
 fn sssr_roughness_weight(alpha: f32, maximum_alpha: f32) -> f32 {
   return 1.0 - smoothstep(maximum_alpha * (81.0 / 121.0), maximum_alpha, alpha);
 }

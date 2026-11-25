@@ -13,7 +13,7 @@ import { mat4FromTranslationScale, mat4Multiply } from "../core/math/Mat4.js";
 import { GPUCameraState } from "./GPUCameraState.js";
 import { HierarchicalZBuffer } from "./HierarchicalZBuffer.js";
 
-export const GPU_VIEW_TYPE = StructType.from(
+const GPU_VIEW_TYPE = StructType.from(
   {
     projection_matrix: WGSL_mat4x4f,
     width: WGSL_u32,
@@ -199,4 +199,4 @@ export class GPUViewContext {
   }
 }
 
-export type ViewHandle = GPUViewContext;
+type ViewHandle = GPUViewContext;

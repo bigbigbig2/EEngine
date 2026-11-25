@@ -6,11 +6,11 @@ import { GPUTextureContext } from "../gpu/GPUTextureContext.js";
 import { gd, id } from "../gpu/GPUTextureDescriptors.js";
 import type { GPUTextureManager } from "../gpu/GPUTextureManager.js";
 import { GPU_HDR_FORMAT } from "../gpu/GpuHdrAbi.js";
-export const VIS_DEPTH_FORMAT: GPUTextureFormat = "depth32float";
+const VIS_DEPTH_FORMAT: GPUTextureFormat = "depth32float";
 
-export const HDR_COLOR_FORMAT: GPUTextureFormat = GPU_HDR_FORMAT;
+const HDR_COLOR_FORMAT: GPUTextureFormat = GPU_HDR_FORMAT;
 
-export type RenderTargetImportBundle = {
+type RenderTargetImportBundle = {
   depth: GPUTextureContext;
   width: number;
   height: number;

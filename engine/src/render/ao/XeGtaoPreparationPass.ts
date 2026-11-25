@@ -12,7 +12,7 @@ import {
   XE_GTAO_PREFILTER_REDUCE_WGSL
 } from "../../shaders/xegtao/xegtao_preparation.js";
 
-export interface XeGtaoPreparationFrame {
+interface XeGtaoPreparationFrame {
   readonly camera: GPUCameraState;
   readonly radiusMeters: number;
   readonly metersPerWorldUnit: number;
@@ -21,7 +21,7 @@ export interface XeGtaoPreparationFrame {
   readonly strength?: number;
 }
 
-export interface XeGtaoPreparationInputs {
+interface XeGtaoPreparationInputs {
   readonly width: number;
   readonly height: number;
   readonly depth: ResourceId;

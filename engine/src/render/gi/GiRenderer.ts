@@ -14,7 +14,7 @@ import { giV3Settings } from "./GiV3Settings.js";
 import type { GiWorldLightingCapture } from "./GiWorldLighting.js";
 import { GI_SCREEN_POLICIES, GiScreen, type GiScreenCaptureInput, type ScreenPipelinesHandle } from "./GiScreen.js";
 
-export interface GiRendererFrameInput {
+interface GiRendererFrameInput {
   readonly command: GPUCommandContext;
   readonly view: GPUViewContext;
   readonly runtime: GpuRenderWorldRuntime;
