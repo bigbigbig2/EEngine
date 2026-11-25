@@ -18,7 +18,7 @@ export function nativeSurfaceRgbDebugModeWgsl(value: string): string {
   return `((${value} >= ${m.baseColor}u && ${value} <= ${m.roughness}u) || (${value} >= ${m.giDiffuse}u && ${value} <= ${m.giProbeConfidence}u))`;
 }
 
-export const NATIVE_SURFACE_DEBUG_MODES: Readonly<Partial<Record<RenderDebugView, number>>> = Object.freeze({
+const NATIVE_SURFACE_DEBUG_MODES: Readonly<Partial<Record<RenderDebugView, number>>> = Object.freeze({
   "vt-wanted-mip": NATIVE_SURFACE_DEBUG_MODE.wantedMip,
   "vt-actual-mip": NATIVE_SURFACE_DEBUG_MODE.actualMip,
   "vt-fallback": NATIVE_SURFACE_DEBUG_MODE.fallback,

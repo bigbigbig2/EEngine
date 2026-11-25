@@ -1,16 +1,16 @@
 /** Version of the JSON contract shared by EEngine benchmark artifacts. */
-export const BENCHMARK_RESULT_SCHEMA_VERSION = 5;
+const BENCHMARK_RESULT_SCHEMA_VERSION = 5;
 
-export type BenchmarkPowerPreference = GPUPowerPreference | "unknown";
+type BenchmarkPowerPreference = GPUPowerPreference | "unknown";
 
-export interface BenchmarkEngineIdentity {
+interface BenchmarkEngineIdentity {
   commit: string;
   dirty: boolean;
   dirtyReasons: string[];
   contentHash: string;
 }
 
-export interface BenchmarkPlatformIdentity {
+interface BenchmarkPlatformIdentity {
   os: string;
   browser: string;
   userAgent: string;
@@ -24,20 +24,20 @@ export interface BenchmarkAdapterIdentity {
   driver?: string | null;
 }
 
-export type BenchmarkBaselineRole =
+type BenchmarkBaselineRole =
   | "observability-smoke"
   | "frame-smoke"
   | "minimum-a"
   | "minimum-b"
   | "engine-generality-c";
 
-export interface BenchmarkWebGpuEnvironmentInput {
+interface BenchmarkWebGpuEnvironmentInput {
   features: Iterable<string>;
   limits: Readonly<Record<string, number>>;
   powerPreference: BenchmarkPowerPreference;
 }
 
-export interface BenchmarkFrameEnvironment {
+interface BenchmarkFrameEnvironment {
   canvasWidth: number;
   canvasHeight: number;
   internalWidth: number;
@@ -45,7 +45,7 @@ export interface BenchmarkFrameEnvironment {
   dpr: number;
 }
 
-export interface BenchmarkRunEnvironmentInput {
+interface BenchmarkRunEnvironmentInput {
   runId: string;
   runGroupId: string;
   sessionId: string;
@@ -59,7 +59,7 @@ export interface BenchmarkRunEnvironmentInput {
   readbackRingSlots: number;
 }
 
-export interface BenchmarkEnvironmentInput {
+interface BenchmarkEnvironmentInput {
   capturedAt?: string;
   engine: BenchmarkEngineIdentity;
   platform: BenchmarkPlatformIdentity;
@@ -69,7 +69,7 @@ export interface BenchmarkEnvironmentInput {
   run: BenchmarkRunEnvironmentInput;
 }
 
-export interface BenchmarkEnvironmentManifest {
+interface BenchmarkEnvironmentManifest {
   schemaVersion: number;
   capturedAt: string;
   engine: BenchmarkEngineIdentity;

@@ -1,16 +1,16 @@
 
 
-export const GPU_COUNTER_SCHEMA_VERSION = 31;
+const GPU_COUNTER_SCHEMA_VERSION = 31;
 export const GPU_COUNTER_BYTE_SIZE = 848;
 
 /** Stable schema holes; indices are never silently reused across ABI revisions. */
-export const GPU_COUNTER_RESERVED_INDICES = Object.freeze([
+const GPU_COUNTER_RESERVED_INDICES = Object.freeze([
   16, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 9, 10, 12, 88, 89, 90, 91,
   92, 93, 94, 95, 96, 97, 125, 126, 128, 129, 130, 131
 ] as const);
 
 /** Stable queueOverflowMask bits; material/light bits are reserved until wired. */
-export const GPU_QUEUE_OVERFLOW_BITS = {
+const GPU_QUEUE_OVERFLOW_BITS = {
   sceneMeshList: 1 << 0,
   meshletList: 1 << 1,
   materialMeshletList: 1 << 2,
@@ -517,7 +517,7 @@ export const GPU_COUNTER_FIELDS = [
 ] as const;
 
 export type GpuCounterFieldName = (typeof GPU_COUNTER_FIELDS)[number]["name"];
-export type GpuCounterValues = Record<GpuCounterFieldName, number>;
+type GpuCounterValues = Record<GpuCounterFieldName, number>;
 
 export function counterByteOffset(field: GpuCounterFieldName): number {
   const definition = GPU_COUNTER_FIELDS.find((candidate) => candidate.name === field);
