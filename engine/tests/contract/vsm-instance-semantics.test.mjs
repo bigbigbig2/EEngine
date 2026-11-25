@@ -72,8 +72,8 @@ test("Native pack and Model V2 release preserve explicit cast/receive flags", as
   const input = resolve(directory, "source.glb"),
     output = resolve(directory, "release");
   const catalog = await readOfflineCatalog(input);
-  const compiled = await compileOfflineGeometry({ input, output, catalog });
-  const release = await compileAssetRelease({ output, compiled, catalog });
+  const compiled = await compileOfflineGeometry({ input, output, catalog, cas: resolve(directory, "cas") });
+  const release = await compileAssetRelease({ output, compiled, catalog, cas: resolve(directory, "cas") });
   const flags = [];
   for (const row of release.rows.filter((row) => row.kind === "instance")) {
     const block = readInstanceProduct(await readBlob(output, release.rows, row.id));

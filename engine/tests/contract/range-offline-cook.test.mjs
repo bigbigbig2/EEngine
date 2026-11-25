@@ -130,8 +130,8 @@ test("range native cook matches uncompressed geometry and preserves materials, i
     compressed = await fixture(directory, true);
   const rawOut = join(directory, "raw-out"),
     compressedOut = join(directory, "compressed-out");
-  const a = await cookRangeScene({ input: raw.path, output: rawOut, cooker });
-  const b = await cookRangeScene({ input: compressed.path, output: compressedOut, cooker });
+  const a = await cookRangeScene({ input: raw.path, output: rawOut, cooker, cas: join(directory, "cas") });
+  const b = await cookRangeScene({ input: compressed.path, output: compressedOut, cooker, cas: join(directory, "cas") });
   assert.ok(
     b.jobs.every((job) => job.reused),
     "equal decoded canonical primitives reuse raw-input LOD actions"
@@ -195,13 +195,13 @@ test("range native cook matches uncompressed geometry and preserves materials, i
     const bytes = await readFile(join(compressedOut, pack.uri));
     assert.deepEqual(bytes, await readFile(join(rawOut, pack.uri)));
   }
-  const repeated = await cookRangeScene({ input: compressed.path, output: compressedOut, cooker });
+  const repeated = await cookRangeScene({ input: compressed.path, output: compressedOut, cooker, cas: join(directory, "cas") });
   assert.equal(repeated.packageBytes, b.packageBytes);
   const corrupt = await open(join(compressedOut, packs[0].uri), "r+");
   await corrupt.write(Buffer.from([255]), 0, 1, 255);
   await corrupt.close();
   await assert.rejects(
-    cookRangeScene({ input: compressed.path, output: compressedOut, cooker }),
+    cookRangeScene({ input: compressed.path, output: compressedOut, cooker, cas: join(directory, "cas") }),
     /checksum mismatch/
   );
 });
