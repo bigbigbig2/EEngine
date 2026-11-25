@@ -104,3 +104,9 @@
 - tests/helpers/generate-geometry-transport-gpu.mjs 已在 e059823f 改为 openOegPackV7（别名 openOegPackV6，待 P1-5 改名）。
 - 生成源 `.local/p2-research/venice-current`（含 codec 2 页的当前包）与 `.local/p2-research/venice`（同 productId 的无损基线）本地均不存在（Test-Path False），无法生成 `.local/validation/geometry-transport/`。需要：按 V7 重新发布 venice 的 zstd 版与无损版到上述目录（或改脚本指向现有 V7 产物，但需同 productId 的两种 codec 包），再生成并跑 geometry-transport oracle。
 - 下一步：剩余清单 5（C++ WebGeometryCookerAbiTest kTestAbiVersion 12→14、配方 fixture 摘要；原生 cooker 重建与 V7 字节对比），6，7（全量验收），8（最终提交）均未开始。
+
+## 本轮（ce3d1cbd 之后）
+
+- 81d7eb06：WebGeometryCookerAbiTest kTestAbiVersion 12→14，canonical/recipe fixture 摘要更新（两者第 8 字节为 ABI 版本字；配方字 76 = V5 步长 log2，fixture 原为 0 不变）。clang+Ninja 原生构建（-UNDEBUG -DNOMINMAX；MSVC 不认 -Wextra）oracle passed。
+- 原生 cooker 按当前源码重建（UPSTREAM_GEOMETRY_SOURCE_DIR=.local/sources/Nyx-bc7e5b1e…）；另以 87d402d7^（e838f02b，DecodedGeometryProduct.cpp 改动前）worktree 构建对照二进制。两者 --pack-format 7 --threads 1 对 glb-web-product-v1.glb（3 文件）与 venice_mask.glb（7 文件，含 5 个 oegpack）输出**逐字节一致**。
+- 下一步：剩余清单 3（grep 20 字/80 B/44 B 残留）。
