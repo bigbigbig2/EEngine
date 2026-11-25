@@ -61,3 +61,5 @@ verifies:
 - 2026-11-25（c5e/c5g/c5i 诊断，sun-bounce 回归）：9715c32a PASS（红墙 E .998、R/B 1.547）；8eb04322 起红墙 E .348、R/B 3.89，地面 R/B 31.0（参考 21.0），中间 6 提交 oracle 报 GI never live 无法二分。射线类别：worldUnlit 25.8% 存 0（gi_screen.ts world_resolve），screenRadiance/worldHit 读上一帧全辐射度（含 GI，R/B 7.5/6.5，9715 体素 2.4）→ 能量缺口 + 红色重复相乘。对照（c5i，c20400cd）：worldUnlit→brick cache 红墙 E .377 R/B 4.07、地面 R/B 31.1；捕获×0.5 红墙 E .162 R/B 3.38、地面 R/B 29.8。两者都不是修复。radiance_history 是 Native Surface 全 HDR（direct+GI），没有只含直接光的来源，命中点也没有反照率来源；直接光-only 对照与"cache×反照率"需要新数据（直接光捕获或反照率图集/表面卡片），未运行。615c652f 在 master 上。
 
 - 2026-11-25 c5j-1：direct-only 捕获（binding 10，门控 ≥5，1650 Ti 上限 8）前→后：红墙 E 0.348→0.301、地面 R/B 31.0→29.1、gallery 太阳 0.42/0.32/0.60→0.06/0.23/0.25、arcade 失败 4→5、gi-screen f8 0.551→0.527 floor 0.0398→0.0420 收敛 null；toggle/light-change/equivalence 过。变差，已回滚（补丁 tmp/c5j-t1-direct-only.patch）。无探针。242/native surface P50/P95 未跑（画质先不过）。
+
+- 2026-11-25 c6：P2 按现状收（用户决定）。收敛差异核实为波动；Sponza 闭合 GI P50 13.2–13.4 ms、walk GI 合计 arcade 16.2–16.4 / atrium 35.9–36.2 ms、开/关 FPS 0.49/0.37、worldUnlit 0.366，均未达预算；2370 ms 为异步规划墙钟非长帧；sun-bounce 与 gi-screen 转身收敛等 P3；gi.md 增 P3 设计输入。无探针无计数。任务 2/3 未做。

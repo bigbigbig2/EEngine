@@ -30,7 +30,9 @@ verifies:
 - **N1（2026-11-25）**：`GiV3*` 已改名为 `GiWorld*` / `GiClipmap*`，测试与 oracle 改为 `gi-world` / `gi-world-trace` / `gi-screen(-shaders)` / `gi-clipmap-window`，纯改名，GI oracle 全绿。
 - **R3（2026-11-25）**：S3–S6 与 T2/T3/W3 已提交，S2/W4 按决策记录维持现状；7 个 GI oracle 全过；equivalence 不再逐位一致但在门槛内（classMismatch 0.0014 < 0.002，来自 S3），快照未重冻。
 - **3f（2026-11-25，`905de72d`）**：.local 事故后只重 cook Sponza，release 46 个 product 全带 SDF（productsWithoutSdf 0）。世界端不常驻的根因不是 cook，而是空闲 GPU 实例槽（Active 清零、affine 为 0）进入 SDF 实例收集，触发 `GI SDF instance transform is singular`；改为跳过非 Active 槽。修后 residentBricks 51447，worldHit 0.077、worldUnlit 0.367。GI oracle 9 项：7 过（equivalence exact，未重冻）；`gi-sun-bounce` 仍 20 项失败（R/B 31.09 vs 21.02，与世界端无关，未修）；`gi-screen` 新失败「turn converges within 8 frames」（实测 15 帧，修前该 oracle 直接抛 singular，属世界端上线后暴露）。test:node 68 项失败，均非 GI。
-- **下一步**：gi-screen 收敛帧数；sun-bounce 红墙偏色；P2 闭合性能（GI 19.6 ms 远超 3.5 ms）；Bistro 闭合待重建资产。
+- **c5a–c6 结论（2026-11-25）**：成本全在 242 world_resolve 的 `gi_world_trace_from_surface`；步数均值 10.87、P50 6、P95 38，采样 1.05/步，重启 0.27/射线 ⇒ 主因是长尾 warp 发散与 8 角随机读，不是重复采样。47891d6d 压缩队列+间接 dispatch：arcade 242 P50 19.1–19.9→12.9–13.2 ms。c6 交替核实转身收敛：47891d6d^ f8 0.40–0.61 / f15 0.25–0.40 / floor 0.044–0.051，HEAD f8 0.55–0.58 / f15 0.34–0.37 / floor 0.042–0.056，范围重叠，非可确认回归。「最长重建 2370 ms」是 `GiWorld` 的 `maxPrepareMs`（异步 `sdf.prepare` 墙钟），不是帧时长；同次走动最长帧 56–84 ms。
+- **P2 按现状收（用户决定）**：性能未达预算（见步骤表 P2 闭合行与性能页 c6）；画质 `gi-sun-bounce` 20 项、`gi-screen` 转身 8 帧收敛记为**等 P3**，断言与门槛不改。
+- **下一步**：P3 设计（输入见下「P3 设计输入」）；Bistro 闭合待重建资产。
 - **已知代价**：屏幕外没见过的表面没有间接光（`worldUnlit` 写 0，开放问题 S1），P2 的太阳项预期低于 P1，不算回归。
 - **c5j-1（2026-11-25）**：direct-only 捕获（Native Surface 第 5 个存储纹理 binding 10，按 maxStorageTexturesPerShaderStage ≥ 5 门控，1650 Ti/Chrome 158 实测 8）实现后变差，已回滚，补丁存 tmp：红墙 E 0.348→0.301、地面 R/B 31.0→29.1（参考 21.0）、gallery 太阳项全降（0.42/0.32/0.60→0.06/0.23/0.25）、arcade 失败 4→5；gi-screen f8 0.551→0.527、floor 0.0398→0.0420、收敛仍 null；toggle/light-change/equivalence 过。结论：缺的是 worldUnlit 与多次反弹，不是重复相乘。
 
@@ -66,7 +68,7 @@ verifies:
 | R1 审评修复批次 | L1 容量错误 → GI inactive；W1 保守量 0.866v；T1 最粗层待合成 → EXHAUSTED；O1 修 `sssr-production-gpu` 里的 `surfelGiEvidence` | 超过 `maxInstances` 的场景不抛错、`gi.active` = false 并带原因；薄板 0.3v 不穿透；封闭房间冷启动天空可见度为 0；sssr oracle 能跑 | ✅ `d63bac6c`；GI oracle 全过，equivalence 快照重冻结 `6b5e7c9c`；sssr oracle 能跑但 HDR 断言失败（R1 之前就有） |
 | R2 退休链清理 | 删 `world_ray_geometry.ts`、`WorldRayBindings.ts`、`GpuNativeMaterialScene` 的废字段；`WorldRayAbi` 改名；修 4 处过时注释（AS、voxel fallback、GI voxel source、SCGI） | rg 0 命中；check:quick、frame-program 契约 | ✅ `d63bac6c` + `7551ee15`（改名 `gpu/GeometryQueryInstanceAbi.ts`）；engine/ 内 0 命中，docs/ 只剩退休记录与历史文件清单 |
 | R3 屏幕 / 追踪待修项 | S2 重投影改为 2×2 取深度最接近者，或改注释；S3 visibility 的 g/b/a 复用深度匹配坐标；S4 厚度阈值移入 Settings / ABI；S5 非有限样本剔除、pdf 下限；S6 去掉每帧两处分配；T2 粗层命中阈值与降层（a6aa7cfe 完成）；T3 续追 +1 级（d3ff4d1b 完成）；W3 √ 下界证明或改 max（ddaecf3f 证明保留，剪切单实例 oracle 未补）；W4 网格截断时的保守性（核实：超 maxGridEntries 整体抛容量错误→GI inactive，不截断，已有契约测试） | 每项一条：gi-screen-equivalence 射线不变或类别占比变化可解释；W3 剪切单实例 oracle 不高估；T2 狭缝 hit.t 对解析值 | 屏幕端 ✅：S2 保持单点（决策）、S3 `44a480e5`+`6404b8f6`、S4 `00f53044`、S5 `450f1be9`、S6 `e6c41a4b`；追踪 ✅：T2 `a6aa7cfe`、T3 `d3ff4d1b`、W3 保留 √ `ddaecf3f`、W4 不截断；遗留测试已补：W3 剪切 `418fb504`、T2/T3 狭缝+续追 `fc24f9d4`（暴露续追封缝，修 `0bd9a47a`）；W4 渲染器级恢复契约未补（布局层 RangeError 已覆盖）；修复后 gi-screen-equivalence classMismatch 0.0034 > 0.002，快照待按流程重冻 |
-| P2 闭合 | Sponza + Bistro，对比 P1 闭合 | 设计「最小验证证据」的闭合口径；记录 `worldUnlit` 占比 | Sponza 已跑（`905de72d`，数字见性能页）：worldUnlit 0.367；GI P50 19.6 ms、world 0.026 ms ❌预算；走动开/关 FPS 0.46 / 0.35 ❌；天空审计 P2-3 后退役；静态 CV 0.109、flicker 0.338 ❌。Bistro 未跑：资产在 .local 事故中丢失，用户要求不重建 |
+| P2 闭合 | Sponza + Bistro，对比 P1 闭合 | 设计「最小验证证据」的闭合口径；记录 `worldUnlit` 占比 | 按现状收（c6，HEAD，3 次冷启动，无探针无计数）：GI P50 13.2–13.4 ms（905de72d 19.6）、帧 GPU P95 30.8–31.3（37.3）；242 world_resolve P50/P95 arcade 12.9–13.1/14.8–14.9、atrium 32.4–32.5/35.8–36.4 ms；walk GI 合计 arcade 16.2–16.4、atrium 35.9–36.2 ms ❌预算 3.5（差 4.6×/10×）；走动开/关 FPS arcade 0.49–0.50、atrium 0.36–0.37 ❌0.85；worldUnlit 0.365–0.367；静态 CV 0.110、flicker 0.339–0.341 ❌；天空审计退役。上次「world 0.026 ms」是把 worldMs（228–231 合成）误读成 world_resolve，已更正。画质两项（gi-sun-bounce 20 项、gi-screen 转身 8 帧收敛）等 P3。Bistro 未跑（资产丢失，不重建） |
 | N1 GiV3 改名 | `GiV3*` → `GiWorld*` / `GiClipmap*`，`GiClipmapWindowPlan` 同时改名，owner 标签与 5 个测试文件名一起改，不留别名 | check:quick、gi oracle 全套 | ✅ 2026-11-25 单独提交；check:quick、GI 契约单测、gi-screen-shaders / gi-sdf-world / gi-world / gi-world-trace / gi-screen-equivalence / gi-screen / gi-toggle 全部通过 |
 | P3 | 命中点表面 / 缓存（先解决开放问题 P1、S1）；命中点直接光照采样 VSM | 先写设计；`worldUnlit` 消失，离屏亮墙参考对比 | 未开始 |
 | P4 | 屏幕端 pass 合并（目标约 7 个）与补丁复评 | `frameDispatches` 下降、equivalence 不变 | 未开始 |
@@ -105,13 +107,21 @@ verifies:
 
 - 2026-11-25（3f，用户授权代为决定）：SDF 实例收集跳过非 Active 槽；`examples/integrated/sponza/prepare.mjs` 在 AVIF 编码器构建记录缺失时记为 null（只作来源记录，BC cook 不用）。理由：空闲槽不是场景实例；后者是非 GI 接线的最小改动，让事故后的 Sponza cook 能跑。
 
+## P3 设计输入（c6 汇总）
+
+- **worldUnlit**：Sponza 闭合占 0.365–0.367（146880 射线/帧），来源 world_resolve 命中点落在上一帧视野外写 0；equivalence 场景 0.361。
+- **sun-bounce 差距**：9715c32a（体素）红墙 E 0.998、R/B 1.547；P2 红墙 E 0.348、R/B 3.89，地面 R/B 31.0（参考 21.0）。能量缺口（worldUnlit 0 + 无多次反弹）与红色重复相乘（screenRadiance/worldHit 读含 GI 的全 HDR）。
+- **direct-only 对照（c5j-1，已回滚）**：红墙 E 0.348→0.301、地面 R/B 31.0→29.1、gallery 太阳 0.42/0.32/0.60→0.06/0.23/0.25；gi-screen f8 0.551→0.527。结论：缺的是离屏表面数据与反弹，不是重复相乘。brick cache 代 worldUnlit：红墙 E 0.377（c5i），也不是修复。
+- **世界追踪成本结构**：242 world_resolve 占 GI 合计约 80%（arcade 12.9–13.1 / 16.2–16.4 ms，atrium 32.4 / 35.9–36.2 ms）；约 7.6 万射线进入世界追踪，步数均值 10.87 / P95 38，采样 1.05/步，重启 0.27/射线；单步上限 1 仍 4.7 ms ⇒ 成本在每步 8 角随机读与长尾发散。预算差距：GI 合计 ≤3.5 ms 对实测 16–36 ms（4.6–10×）；开/关 FPS 0.85 对 0.49 / 0.37。P3 需要把世界射线数或每射线成本降一个数量级（例如命中点表面缓存/辐射度缓存替代逐射线长追踪）。
+
 ## 待验证问题
 
 - P2-3 的 GPU 正确性：合成距离不高估、trace 与 equivalence 的覆盖门槛（世界端射线 ≥ 0.1，其中重投影命中 ≥ 0.02）。关闭条件：oracle 通过。
-- 0.866v 带来的步数增幅；不做 JFA / eikonal 传播时空旷处的步数是否够；步数用完的比例（`worldCached` / `worldNearest`）。关闭条件：P2 闭合的类别直方图。
+- ~~0.866v 带来的步数增幅；步数用完的比例（`worldCached` / `worldNearest`）~~ 已关（c5d-1/c6）：步数均值 10.87、P50 6、P95 38；worldCached / worldNearest ≈ 0（146880 中 ≤ 3 条）。
 - 合成 pass 没有逐行审过：barrier 与行键写入顺序、64 位签名碰撞、commit / revert。关闭条件：读代码 + 合成 oracle。
 - `lastFence` 是否覆盖本帧尚未提交的 GI 命令（关闭 GI、`WorldRenderState.destroy`）。关闭条件：读赋值处并补测试。
-- 相机 cut 时 `resetHistory` 从哪里来；GeometryQuery* 现在由谁消费。关闭条件：读 `RendererCore`。
+- ~~相机 cut 时 `resetHistory` 从哪里来~~ 已关（c5 系列读 `RendererCore`）；GeometryQuery* 消费方仍待读。
+- ~~`worldUnlit` 来源~~ 已关：`gi_screen.ts` world_resolve 对命中点落在上一帧视野外的射线写 0（P2 设计「失败为 0」），Sponza 占 0.365–0.367。
 - `screen_work` 实际分配的尺寸是否 ≥ 1 + 射线数 + 缓存槽数。关闭条件：读 `GiScreen` 分配处。
 - 生命周期分支没有测试：L1、设备丢失后重建、`releaseWorldGi`、释放 primary View 后的接管（L4）、resize 后 screen 退役。关闭条件：GiRenderer 的 Node 契约测试（mock device）。
 - Cost Card 中"待测"各项，以及 `docs/performance/gi.md` 缺 P2-3 之后的世界端基线。关闭条件：P2 闭合。
@@ -122,4 +132,5 @@ verifies:
 - P1 遗留，P2 闭合时复查：天空项略降、pan 闪烁 p95 升 18%、屏幕命中射线能量偏低、截断系数只在 Sponza 看过、深度容差没有标定。
 - 外部对比（Brixelizer / Lumen / DDGI / SDFGI）在审评中没有做，留给 P3 设计。
 
+- 2026-11-25（c6，用户决定）：按现状收 P2。`gi-sun-bounce` 20 项失败与 `gi-screen` 转身 8 帧内收敛记为「等 P3」，原因：worldUnlit 存 0（命中点落在旧视野外）与缺多次反弹（P2-3 删 GI 材质投影后命中点无反照率×直接光）；不改断言、不降门槛。P2 只把性能做完并如实记录差距；P3 另行设计。
 - 2026-11-25（c5j，用户授权代为决定）：direct-only 捕获采用方案 1（授权改 NativeSurface.ts / FrameProgramLowering.ts，第 5 个存储纹理按设备上限门控、不足退回完整 HDR）；实测变差，按规则回滚不提交。
