@@ -4,6 +4,7 @@
 #include "OegPackFormat.h"
 #include "VegetationFormat.h"
 
+#include <climits>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -40,15 +41,20 @@ void ValidateOegPackV4File(const std::string& path, bool verifyPagePayloads);
 
 /**
  * M2-1b: plain glTF cook written as OEGPACK 7 / ABI V5 (no vegetation section, no mesh SDF), one pack
- * per unique asset. Direct glTF input only; `--pack-format 7` on the CLI. OEGPACK 6 stays the default
+ * per unique asset. Direct glTF or canonical (OECAN003) input; `--pack-format 7` on the CLI. OEGPACK 6 stays the default
  * until M2-1d removes it.
  */
+inline constexpr std::int32_t kAutoPositionStepV7 = INT32_MIN;
+
 WriteSceneResultV4 CookAndWriteSceneV7(
     const std::string& inputPath,
     const std::string& outputDirectory,
     const GeometryCookRecipeV4& recipe,
     std::uint32_t workerCount,
-    GltfImportSelection selection = {});
+    GltfImportSelection selection = {},
+    // M2-1c-i: explicit position step exponent (step = 2^k m) for every asset; kAutoPositionStepV7 keeps
+    // the default rule 0.125 mm / largest placement scale.
+    std::int32_t positionStepLog2 = kAutoPositionStepV7);
 
 struct WrittenPackV7 {
     std::string path;

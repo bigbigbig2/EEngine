@@ -633,18 +633,28 @@ WriteSceneResultV4 CookAndWriteSceneV4(
 // M2-1b: the plain (non-vegetation) glTF cook written as OEGPACK 7 / ABI V5 (no vegetation section,
 // no mesh SDF). One pack per unique asset, like the V4 direct path. Quantization step per asset from
 // the §3.5 tolerance 0.125 mm divided by the largest placement scale of the selection (same rule as
-// vegetation parts). Domain lists and canonical inputs stay V4-only until 1d.
+// vegetation parts) unless positionStepLog2 is explicit. Canonical input (M2-1c-i) cooks one prototype
+// with an identity placement; domain lists stay V4-only until 1d.
 WriteSceneResultV4 CookAndWriteSceneV7(
     const std::string& inputPath, const std::string& outputDirectory,
-    const GeometryCookRecipeV4& recipe, std::uint32_t workerCount, GltfImportSelection selection) {
+    const GeometryCookRecipeV4& recipe, std::uint32_t workerCount, GltfImportSelection selection,
+    std::int32_t positionStepLog2) {
     RequireLittleEndian(); ValidateRecipe(recipe);
-    if (selection.domainList || selection.canonicalInput)
-        throw std::runtime_error("--pack-format 7 supports direct glTF input only (domain lists / canonical input remain OEGPACK 6 until M2-1d)");
+    if (selection.domainList)
+        throw std::runtime_error("--pack-format 7 does not support domain lists yet (OEGPACK 6 until M2-1d)");
+    if (positionStepLog2 != kAutoPositionStepV7 && (positionStepLog2 < -40 || positionStepLog2 > 0))
+        throw std::runtime_error("--position-step-log2 must be in [-40, 0]");
     const auto started = std::chrono::steady_clock::now();
     CreateDirectories(outputDirectory);
     std::cerr << "phase=import\n";
     ImportedSceneV4 imported;
-    if (selection.prototypeOnly) {
+    if (selection.canonicalInput) {
+        imported.assets.push_back(ReadCanonicalPrototype(inputPath));
+        SceneInstanceV4 instance;
+        instance.worldTransform = {1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1};
+        imported.instances.push_back(instance);
+        selection.prototypeOnly = true;
+    } else if (selection.prototypeOnly) {
         imported = ImportGltfCanonical(inputPath, selection);
     } else {
         imported = ImportGltfPlacements(inputPath);
@@ -685,7 +695,8 @@ WriteSceneResultV4 CookAndWriteSceneV7(
         v5.positionQuantization = kPositionQuantizedV5;
         double extent = 0.0;
         for (int k = 0; k < 3; ++k) extent = std::max({extent, std::abs(double(canonical.boundsMin[k])), std::abs(double(canonical.boundsMax[k]))});
-        v5.positionStepLog2 = ChoosePositionStepLog2V5(1.25e-4 / std::max(sceneMaxInstanceScale, 1e-6), extent * 1.01 + 1e-3);
+        v5.positionStepLog2 = positionStepLog2 != kAutoPositionStepV7 ? positionStepLog2
+            : ChoosePositionStepLog2V5(1.25e-4 / std::max(sceneMaxInstanceScale, 1e-6), extent * 1.01 + 1e-3);
         CookEvidenceV4 evidence;
         GeometryCookExecutionV4 execution;
         execution.threads = std::max(1u, workerCount);

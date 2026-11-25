@@ -668,6 +668,7 @@ int RunCommand(int argc, char** argv) {
         std::string domainOutput;
         std::uint32_t threads = std::max(1u, std::thread::hardware_concurrency());
         std::uint32_t sdfThreads = 0u;
+        std::int32_t positionStepLog2 = eengine::asset::kAutoPositionStepV7;  // M2-1c-i, --pack-format 7 only
         std::uint32_t packFormat = 6u;  // M2-1b: 7 = OEGPACK 7 / ABI V5 plain cook; 6 removed in M2-1d
         std::uint64_t shardBytes = 256ull * 1024ull * 1024ull;
         std::uint64_t memoryLimit = 2ull * 1024ull * 1024ull * 1024ull;
@@ -702,6 +703,11 @@ int RunCommand(int argc, char** argv) {
             else if (option == "--pack-format") {
                 if (value != "6" && value != "7") throw std::runtime_error("--pack-format must be 6 or 7");
                 packFormat = std::uint32_t(value[0] - '0');
+            }
+            else if (option == "--position-step-log2") {
+                std::size_t used = 0u; const int k = std::stoi(value, &used);
+                if (used != value.size()) throw std::runtime_error("Invalid --position-step-log2");
+                positionStepLog2 = k;
             }
             else if (option == "--shard-bytes") shardBytes = ParseU64(value, "shard-bytes");
             else if (option == "--meshlet-vertices") recipe.meshletMaxVertices = ParseU32(value, "meshlet-vertices");
@@ -782,9 +788,10 @@ int RunCommand(int argc, char** argv) {
                       << ",\"peakWorkingBytes\":" << counters.PeakWorkingSetSize << "}\n";
             return 0;
         }
+        if (packFormat != 7u && positionStepLog2 != eengine::asset::kAutoPositionStepV7) throw std::runtime_error("--position-step-log2 requires --pack-format 7");
         if (packFormat == 7u && !domainOutput.empty()) throw std::runtime_error("--pack-format 7 does not support --domain-output");
         const auto result = !domainOutput.empty() ? eengine::asset::WriteSceneResultV4{}
-            : packFormat == 7u ? eengine::asset::CookAndWriteSceneV7(input, output, recipe, threads, selection)
+            : packFormat == 7u ? eengine::asset::CookAndWriteSceneV7(input, output, recipe, threads, selection, positionStepLog2)
             : eengine::asset::CookAndWriteSceneV4(input, output, recipe, shardBytes, threads, selection, sdfThreads);
         const auto& e = domainOutput.empty() ? result.evidence : domainEvidence;
         std::string scenePath = result.scenePath;
