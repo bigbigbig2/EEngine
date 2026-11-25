@@ -53,6 +53,16 @@
 ## 当前测试状态（本轮）
 
 - offline-publication-resume / placement-stream / publication-concurrency + differential-corpus：pass 14，fail 3。
-  - 2 项：`engine/tools/asset-size-geometry.mjs` 第 76–86 行 `inspectGeometryPack` 只认 OEGPACK 6 头（u32(8)!==6）、V4 layout json 与 V4 meshlet/顶点计数 → **下一步**：按 V7 头（352 B、尾部字段 decodeOegPackHeaderTailV7）与 V5 meshlet 56 B / geometryMeshletVertexBytesV5 重写计数，不改断言。
+  - （a403ee8f 已修，3 个测试文件 11/11 通过）原 2 项：`engine/tools/asset-size-geometry.mjs` 第 76–86 行 `inspectGeometryPack` 只认 OEGPACK 6 头（u32(8)!==6）、V4 layout json 与 V4 meshlet/顶点计数 → **下一步**：按 V7 头（352 B、尾部字段 decodeOegPackHeaderTailV7）与 V5 meshlet 56 B / geometryMeshletVertexBytesV5 重写计数，不改断言。
   - 1 项：Nyx harness，已知失败（env:upstream-geometry；本次运行未设 UPSTREAM_GEOMETRY_SOURCE_DIR，设了也因 checkout 缺 MiniEngine/Model/MeshletBuilder.cpp 失败）。
 - build:test：通过（含 OegPackV7.ts / GeometryProductV1.ts 改动）。check:quick、全量 test-node、test:distribution、GPU oracle：本轮未跑。
+
+## 本轮（a403ee8f 之后）GPU 证据与新阻塞
+
+- a403ee8f：asset-size-geometry 迁 V7 头 + V5 meshlet/顶点计数；offline-publication-resume / placement-stream / publication-concurrency **11/11 通过**。
+- build:test：up to date。
+- **GPU oracle gi-sdf-world（nvidia turing 真实适配器）：FAIL**，GeometryProductValidationError: RangeError: Noncanonical quantized geometry format; recook source（oracle 311 ms 即抛，未进入着色器编译阶段）。
+  - 根因（推断，未逐行核实）：oracle 经 cookWasmGeometryProductRevisionV1（WasmGeometryProductV1.ts 第 151 行）→ cookWebGeometryWasmV1 / planWebGeometryWasmV1（WebGeometryCookerAbi.ts 第 657/692 行），即 **ABI V4 分页流式入口**；ABI 13 只新增了整包 cookWebGeometryV5PackV1（第 839 行）。运行时 GeometryProductV1 已切 V5，于是 V4 顶点格式记录被 decodeVertexFormatV5 判为非规范。
+  - 所需工作：Web cooker 的分页 plan/producePage（及 builder）路径输出 V5 页（C++ cooker 侧 + ABI 版本），再经 D:\shu\emsdk 用 ngine/tools/publish-web-geometry-cooker.mjs 重建 WASM、刷新 source.json（仍列 GeometryLayoutV4.generated.h，已确认过期）。这是剩余清单第 4 步，且是第 5 步所有基于 Web cook 的 GPU oracle（gi-sdf-world、gi-v3-world 等）的前置。
+  - 下一步：读 ngine/tools/asset-core 下 Web cook 的 plan/page 入口（engine_web_geometry_cook_plan 的 C++ 实现）确认其页编码是否已有 V5 分支；若无，需新增 V5 分页输出——这是格式/ABI 变更，体量大。
+- 剩余清单 2、3、4、5、6、7 未开始（除上述诊断）。
