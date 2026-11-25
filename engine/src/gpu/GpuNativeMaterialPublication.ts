@@ -23,6 +23,12 @@ export interface NativeMaterialPublicationSource {
   readonly program: NativeMaterialProgram;
   /** Full composed native shader and explicit resource layout, including route callbacks. */
   readonly descriptor?: AppearanceProgramDescriptor;
+  /** Opaque/MASK card-capture resources for the complete program; transparent sources omit it. */
+  readonly capture?: Readonly<{
+    layoutEntries: readonly GPUBindGroupLayoutEntry[];
+    materialEntries: readonly GPUBindGroupEntry[];
+    inputs?: Float32Array<ArrayBuffer>;
+  }>;
   readonly forward?: Readonly<{
     descriptor: AppearanceRenderDescriptor;
     insertion: AppearanceRenderDescriptor;
@@ -89,6 +95,24 @@ export interface NativeTransparentRoute {
   readonly temporal: AppearanceRenderDescriptor;
 }
 
+/** Card-capture route: complete material program and resources for one opaque/MASK class.
+ * Unlike NativeRasterClass this is never coverage-only and never hashed: MASK uses its
+ * fixed cutoff because cards need a stable average color. */
+export interface NativeCaptureRoute {
+  readonly program: NativeMaterialProgram;
+  readonly layoutEntries: readonly GPUBindGroupLayoutEntry[];
+  readonly materialEntries: readonly GPUBindGroupEntry[];
+  readonly frameInputs: Float32Array<ArrayBuffer>;
+  /** Bitwise OR of merged sources' sides. */
+  readonly sides: number;
+  readonly alphaMask: boolean;
+}
+
+/** [constant_base, capture_route, flags(alphaMask), valid]; WGSL reuses
+ * NativeRasterDirectoryEntry with raster_class read as the capture route. */
+export const NATIVE_CAPTURE_DIRECTORY_WORDS = 4;
+export const NATIVE_CAPTURE_ROUTE_LIMIT = 128;
+
 /** Pins immutable constants/programs while an already encoded query finishes.
  * Texture allocations are retained independently by their residency owner. */
 export interface NativeMaterialQueryLease {
@@ -127,6 +151,9 @@ export class GpuNativeMaterialPublication {
   readonly rasterClasses: readonly NativeRasterClass[];
   readonly transparentRoutes: readonly NativeTransparentRoute[];
   readonly transparentDirectory: GPUBuffer;
+  readonly captureRoutes: readonly NativeCaptureRoute[];
+  /** Slot-indexed capture directory; null when no opaque/MASK source carries capture. */
+  readonly captureDirectory: GPUBuffer | null;
   readonly rasterConstants: GPUBuffer;
   readonly rasterDirectory: GPUBuffer;
   readonly materialSlotCount: number;
@@ -172,6 +199,8 @@ export class GpuNativeMaterialPublication {
     const checkedDescriptors = new Set<AppearanceProgramDescriptor>();
     const transparentEntries: number[][] = [];
     const transparentRoutes: NativeTransparentRoute[] = [];
+    const captureEntries: number[][] = [];
+    const captureRoutes: NativeCaptureRoute[] = [];
     let directoryCount = 1;
     // Validate every source and total allocation before acquiring or creating resources.
     for (const source of sources) {
@@ -373,6 +402,7 @@ export class GpuNativeMaterialPublication {
       constantBytes +
       directoryBytes +
       (sources.some((source) => source.forward) ? 2 : 1) * rasterDirectoryBytes +
+      (sources.some((source) => !source.forward && source.capture) ? rasterDirectoryBytes : 0) +
       rasterConstantBytes;
     this.materialSlotCount = directoryCount;
     const buffers: GPUBuffer[] = [];
@@ -425,6 +455,57 @@ export class GpuNativeMaterialPublication {
         }
         if (!source.descriptor) {
           throw new Error("Opaque publication requires its compute descriptor");
+        }
+        if (source.capture) {
+          const capture = source.capture;
+          const alphaMask = source.raster?.alphaMask ?? false;
+          const sides = source.sides ?? 3;
+          const inputs =
+            capture.inputs ?? new Float32Array(Math.max(1, source.program.inputCount) * 4);
+          if (
+            inputs.length !== Math.max(1, source.program.inputCount) * 4 ||
+            !inputs.every(Number.isFinite)
+          ) {
+            throw new RangeError("Native capture publication requires every finite input slot");
+          }
+          // Same shape as the raster-class merge, without hashed: capture always uses cutoff.
+          let route = captureRoutes.findIndex(
+            (candidate) =>
+              candidate.program.key === source.program.key &&
+              candidate.alphaMask === alphaMask &&
+              candidate.materialEntries.length === capture.materialEntries.length &&
+              candidate.materialEntries.every(
+                (entry, i) =>
+                  entry.binding === capture.materialEntries[i]!.binding &&
+                  entry.resource === capture.materialEntries[i]!.resource
+              ) &&
+              (source.program.instanceInputs ||
+                candidate.frameInputs.every((value, i) => Object.is(value, inputs[i])))
+          );
+          if (route < 0) {
+            if (captureRoutes.length >= NATIVE_CAPTURE_ROUTE_LIMIT) {
+              throw new RangeError("Native capture admits at most 128 complete program/binding routes");
+            }
+            route = captureRoutes.length;
+            captureRoutes.push(
+              Object.freeze({
+                program: source.program,
+                layoutEntries: Object.freeze(
+                  capture.layoutEntries.map((entry) => Object.freeze(structuredClone(entry)))
+                ),
+                materialEntries: Object.freeze([...capture.materialEntries]),
+                frameInputs: inputs.slice(),
+                sides,
+                alphaMask
+              })
+            );
+          } else {
+            const existing = captureRoutes[route]!;
+            if ((existing.sides | sides) !== existing.sides) {
+              captureRoutes[route] = Object.freeze({ ...existing, sides: existing.sides | sides });
+            }
+          }
+          captureEntries[index] = [entries[index]!.constantBase, route, Number(alphaMask), 1];
         }
         let programIndex = descriptorPrograms.get(source.descriptor);
         if (programIndex === undefined) {
@@ -505,6 +586,27 @@ export class GpuNativeMaterialPublication {
         this.transparentDirectory.unmap();
       } else {
         this.transparentDirectory = this.rasterDirectory;
+      }
+      this.captureRoutes = Object.freeze(captureRoutes);
+      if (captureRoutes.length) {
+        const captureDirectory = device.createBuffer({
+          label: "GI/native capture directory",
+          size: rasterDirectoryBytes,
+          usage: GPUBufferUsage.STORAGE,
+          mappedAtCreation: true
+        });
+        this.captureDirectory = captureDirectory;
+        buffers.push(captureDirectory);
+        const words = new Uint32Array(captureDirectory.getMappedRange());
+        sources.forEach((source, index) => {
+          if (captureEntries[index]) {
+            words.set(captureEntries[index]!, source.materialSlot * NATIVE_CAPTURE_DIRECTORY_WORDS);
+          }
+        });
+        captureDirectory.unmap();
+      } else {
+        // No borrowing: rasterDirectory marks opaque slots valid, which capture must not inherit.
+        this.captureDirectory = null;
       }
       this.data = device.createBuffer({
         label: "Native/material publication",
@@ -712,6 +814,7 @@ export class GpuNativeMaterialPublication {
     if (this.transparentDirectory !== this.rasterDirectory) {
       this.transparentDirectory.destroy();
     }
+    this.captureDirectory?.destroy();
     this.accountingHandles.forEach((handle) => this.accounting?.destroyed(handle));
     this.accountingHandles.length = 0;
     this.leases.forEach((lease) => lease.release());

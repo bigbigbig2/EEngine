@@ -348,3 +348,45 @@ test("Appearance rejects oversized shared storage before creating any program re
   assert.equal(f.compiles.length, 0);
   f.registry.destroy();
 });
+
+test("capture routes merge identical complete programs, keep MASK apart and index the slot directory", () => {
+  const f = fixture();
+  const texture = {};
+  const capture = { layoutEntries: [{ binding: 0 }], materialEntries: [{ binding: 0, resource: texture }] };
+  const base = f.source();
+  const mask = {
+    coverage: { program: base.program, layoutEntries: [], materialEntries: [] },
+    raster: { alphaCutoff: 0.5, alphaMask: true, alphaHash: undefined },
+  };
+  const p = new GpuNativeMaterialPublication(f.device, f.registry, [
+    { ...f.source(0.3, 0), sides: 1, capture },
+    { ...f.source(0.4, 2), sides: 2, capture },
+    { ...f.source(0.5, 3), ...mask, capture },
+    f.source(0.6, 4),
+  ]);
+  assert.equal(p.captureRoutes.length, 2, "same program/resources merge; MASK does not merge with opaque");
+  assert.equal(p.captureRoutes[0].sides, 3, "merged sides are bitwise OR");
+  assert.equal(p.captureRoutes[0].alphaMask, false);
+  assert.equal(p.captureRoutes[1].alphaMask, true);
+  assert.equal(p.captureRoutes[0].materialEntries[0].resource, texture);
+  const words = new Uint32Array(p.captureDirectory.bytes);
+  assert.equal(words.length, 5 * 4);
+  const bases = p.entries.map((entry) => entry.constantBase);
+  assert.deepEqual([...words.subarray(0, 4)], [bases[0], 0, 0, 1]);
+  assert.deepEqual([...words.subarray(4, 8)], [0, 0, 0, 0], "unused slot stays invalid");
+  assert.deepEqual([...words.subarray(8, 12)], [bases[1], 0, 0, 1]);
+  assert.deepEqual([...words.subarray(12, 16)], [bases[2], 1, 1, 1]);
+  assert.equal(words[16 + 3], 0, "source without capture stays invalid");
+  p.destroy();
+  assert.ok(p.captureDirectory.destroyed);
+  const none = new GpuNativeMaterialPublication(f.device, f.registry, [f.source()]);
+  assert.equal(none.captureDirectory, null, "no capture route never borrows rasterDirectory");
+  assert.equal(none.captureRoutes.length, 0);
+  none.destroy();
+  const many = Array.from({ length: 129 }, (_, slot) => ({
+    ...f.source(0.3, slot),
+    capture: { layoutEntries: [], materialEntries: [{ binding: 0, resource: {} }] },
+  }));
+  assert.throws(() => new GpuNativeMaterialPublication(f.device, f.registry, many), /at most 128/);
+  f.registry.destroy();
+});

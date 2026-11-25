@@ -111,6 +111,7 @@ verifies:
 
 - 2026-11-25（3f，用户授权代为决定）：SDF 实例收集跳过非 Active 槽；`examples/integrated/sponza/prepare.mjs` 在 AVIF 编码器构建记录缺失时记为 null（只作来源记录，BC cook 不用）。理由：空闲槽不是场景实例；后者是非 GI 接线的最小改动，让事故后的 Sponza cook 能跑。
 - 2026-11-25（P3-S1，用户授权代为决定）：卡片 emissive 图集用 rgba8，2048² 档三张图集约 32 MiB。理由：gi-screen 有 120 MiB world+screen 显存断言，rgba16f 时约 66 MiB 会超出；不改门槛。
+- 2026-11-25（P3-S1，用户决定）：扩展材质发布，为不透明和 MASK 材质输出捕获路由（结构照 NativeTransparentRoute），卡片捕获用完整材质求值。B1 选 c：S1 接受合并 selection 后每卡重复绘制全集的代价，靠每帧 texel 预算限制卡数并实测 GPU 时间，按卡分区留到后续。B3：alphaHash 的 MASK 材质在卡片上改用固定 cutoff（卡片需要稳定平均色，hash 噪点有害）。B2：无捕获路由时 captureDirectory 为 null，不借用 rasterDirectory。
 
 ## P3 设计输入（c6 汇总）
 

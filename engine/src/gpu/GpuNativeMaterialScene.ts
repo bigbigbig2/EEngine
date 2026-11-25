@@ -1064,7 +1064,14 @@ export class GpuNativeMaterialScene {
         );
       }
       variants.set(key, descriptor);
-      complete.push({ ...source, ...descriptor });
+      complete.push({
+        ...source,
+        ...descriptor,
+        capture: {
+          layoutEntries: bindings[index]!.layoutEntries,
+          materialEntries: bindings[index]!.entries
+        }
+      });
     }
     this.descriptors = descriptors;
     const publication = new GpuNativeMaterialPublication(
