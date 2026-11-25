@@ -32,11 +32,3 @@ export function shouldLoadImageSource(allowed: Set<number> | null, sourceIndex: 
   if (allowed === null) return true;
   return allowed.has(sourceIndex);
 }
-
-const DEFAULT_GLTF_IMAGE_SLOTS = Object.freeze([
-  "baseColorTexture",
-  "metallicRoughnessTexture",
-  "normalTexture",
-  "emissiveTexture",
-  "occlusionTexture",
-] as const);

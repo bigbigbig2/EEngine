@@ -45,8 +45,6 @@ function buildUsdPreviewSurfaceMaterial(
   return n;
 }
 
-const oc = buildUsdPreviewSurfaceMaterial;
-
 export function buildUsdMaterials(specs: UsdSpecsByPath): Map<string, StandardMaterial> {
   const t = new Map<string, StandardMaterial>();
   for (const n of Object.keys(specs)) {

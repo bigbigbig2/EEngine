@@ -82,8 +82,6 @@ export class GltfAabb3 {
   }
 }
 
-const B_ = GltfAabb3;
-
 function asVec3(a: ArrayLike<number>): { x: number; y: number; z: number } {
   return { x: a[0]!, y: a[1]!, z: a[2]! };
 }

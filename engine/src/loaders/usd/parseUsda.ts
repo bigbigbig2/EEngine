@@ -34,8 +34,6 @@ function stripLineComment(line: string): string {
   return line;
 }
 
-const J_ = stripLineComment;
-
 function indexOfEqualsOutsideQuotes(line: string): number {
   let inString = false;
   let quote: string | null = null;
@@ -59,8 +57,6 @@ function indexOfEqualsOutsideQuotes(line: string): number {
   }
   return -1;
 }
-
-const K_ = indexOfEqualsOutsideQuotes;
 
 function stripBlockComments(text: string): string {
   return text.replace(/\/\*[\s\S]*?\*\//g, "");
@@ -344,8 +340,6 @@ export function parseUsda(text: string): UsdaParseResult {
   visitPrims(tree, "/", specsByPath);
   return { specsByPath };
 }
-
-const X_ = parseUsda;
 
 export function decodeUtf8(buffer: ArrayBuffer): string {
   return new TextDecoder("utf-8").decode(new Uint8Array(buffer));
