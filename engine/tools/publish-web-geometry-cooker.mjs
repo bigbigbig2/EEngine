@@ -46,6 +46,7 @@ for (const path of [
   join(core, "src/package/OegPackBlocks.h"),
   join(web, "CMakeLists.txt"),
   join(core, "geometry-layout-v4.json"),
+  join(core, "geometry-layout-v5.json"),
   fileURLToPath(import.meta.url)
 ]) {
   inputs[path.slice(root.length).replaceAll("\\", "/")] = hash(await readFile(path));
@@ -99,7 +100,7 @@ for (const [build, subdirectory, profile] of [
     join(out, "source.json"),
     JSON.stringify(
       {
-        abiVersion: 13,
+        abiVersion: 14,
         geometryMajor: 5,
         profile,
         compiler: compiler.stdout.trim(),
@@ -111,5 +112,5 @@ for (const [build, subdirectory, profile] of [
       2
     ) + "\n"
   );
-  console.log(`${profile}: copied paired ABI13 JS/WASM with source/build hashes`);
+  console.log(`${profile}: copied paired ABI14 JS/WASM with source/build hashes`);
 }

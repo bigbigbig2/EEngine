@@ -309,20 +309,6 @@ void PatchAssetForProduct(
  * a product produced by the monolithic path cannot drift. `materializePages`
  * only controls whether 256 KiB payload buffers are actually filled.
  */
-/** OEGPACK 7 descriptor stage: as the V1 plan, with V5 vertex formats. */
-struct DecodedGeometryProductPlanV5 {
-    std::vector<std::uint8_t> controlIndex;
-    std::vector<std::uint8_t> queryIndex;
-    std::vector<std::vector<std::uint8_t>> queryPages;
-    std::vector<GeometryAssetRecordV5> assets;
-    std::vector<std::uint32_t> roots;
-    std::vector<GeometryHierarchyNodeV5> hierarchy;
-    std::vector<GeometryGroupDirectoryV5> groups;
-    std::vector<VertexFormatRecordV5> formats;
-    std::vector<std::uint32_t> bootstrapPages;
-    std::vector<DecodedGeometryPagePlanV1> pages;
-};
-
 inline constexpr std::uint32_t kAssetV5DomainMask = kAssetV5AssemblyDomain | kAssetV5ScatterPatch;
 
 /**
@@ -635,6 +621,41 @@ DecodedGeometryProductV1 AssembleDecodedGeometryProductV1(
     return product;
 }
 
+DecodedGeometryProductPlanV5 PlanDecodedGeometryProductV5(
+    std::vector<CookedAssetV5> cooked, const Hash256& recipeHash,
+    std::vector<SerializedGroupV4>& retainedGroups) {
+    DecodedGeometryProductPlanV5 plan = PackDecodedGeometryProductCore<MeshletHeaderV5, true, DecodedGeometryProductPlanV5>(
+        std::move(cooked), &recipeHash, &retainedGroups, /*materializePages=*/false);
+    if (retainedGroups.size() != plan.groups.size()) throw std::runtime_error("planned V5 Geometry Product lost Group payloads");
+    return plan;
+}
+
+DecodedGeometryPageV1 MaterializeDecodedGeometryPageV5(
+    const DecodedGeometryProductPlanV5& plan,
+    const std::vector<SerializedGroupV4>& retained,
+    std::uint32_t pageId) {
+    if (pageId >= plan.pages.size()) throw std::runtime_error("decoded V5 page index is out of range");
+    const DecodedGeometryPagePlanV1& planned = plan.pages[pageId];
+    DecodedGeometryPageV1 page;
+    page.bytes.assign(planned.usedBytes, 0u);
+    std::vector<std::uint32_t> ids, sizes;
+    std::vector<Hash256> digests;
+    for (std::uint32_t g = planned.firstGroup; g < planned.firstGroup + planned.groupCount; ++g) {
+        const auto& directory = plan.groups.at(g);
+        const auto& group = retained.at(g);
+        if (directory.pageId != pageId || group.bytes.size() != directory.payloadBytes ||
+            std::uint64_t(directory.offsetInDecodedPage) + directory.payloadBytes > page.bytes.size())
+            throw std::runtime_error("planned V5 page layout is inconsistent");
+        std::copy(group.bytes.begin(), group.bytes.end(), page.bytes.begin() + directory.offsetInDecodedPage);
+        ids.push_back(g); sizes.push_back(directory.payloadBytes); digests.push_back(Sha256(group.bytes));
+    }
+    page.decodedHash128 = ComputeGeometryPageIdentityV1(ids, sizes, digests);
+    if (page.decodedHash128 != planned.decodedHash128) throw std::runtime_error("materialized V5 page identity does not match the plan");
+    page.firstGroup = planned.firstGroup; page.groupCount = planned.groupCount;
+    page.usedBytes = planned.usedBytes; page.lodLevel = planned.lodLevel; page.bootstrap = planned.bootstrap;
+    return page;
+}
+
 DecodedGeometryProductV5 PackDecodedGeometryProductV5(
     std::vector<CookedAssetV5> cooked, const Hash256& recipeHash) {
     std::vector<SerializedGroupV4> retained;
@@ -642,27 +663,8 @@ DecodedGeometryProductV5 PackDecodedGeometryProductV5(
         std::move(cooked), &recipeHash, &retained, /*materializePages=*/true);
     DecodedGeometryProductV5 product;
     product.pages.reserve(plan.pages.size());
-    for (std::uint32_t pageId = 0u; pageId < plan.pages.size(); ++pageId) {
-        const DecodedGeometryPagePlanV1& planned = plan.pages[pageId];
-        DecodedGeometryPageV1 page;
-        page.bytes.assign(planned.usedBytes, 0u);
-        std::vector<std::uint32_t> ids, sizes;
-        std::vector<Hash256> digests;
-        for (std::uint32_t g = planned.firstGroup; g < planned.firstGroup + planned.groupCount; ++g) {
-            const auto& directory = plan.groups.at(g);
-            const auto& group = retained.at(g);
-            if (directory.pageId != pageId || group.bytes.size() != directory.payloadBytes ||
-                std::uint64_t(directory.offsetInDecodedPage) + directory.payloadBytes > page.bytes.size())
-                throw std::runtime_error("planned V5 page layout is inconsistent");
-            std::copy(group.bytes.begin(), group.bytes.end(), page.bytes.begin() + directory.offsetInDecodedPage);
-            ids.push_back(g); sizes.push_back(directory.payloadBytes); digests.push_back(Sha256(group.bytes));
-        }
-        page.decodedHash128 = ComputeGeometryPageIdentityV1(ids, sizes, digests);
-        if (page.decodedHash128 != planned.decodedHash128) throw std::runtime_error("materialized V5 page identity does not match the plan");
-        page.firstGroup = planned.firstGroup; page.groupCount = planned.groupCount;
-        page.usedBytes = planned.usedBytes; page.lodLevel = planned.lodLevel; page.bootstrap = planned.bootstrap;
-        product.pages.push_back(std::move(page));
-    }
+    for (std::uint32_t pageId = 0u; pageId < plan.pages.size(); ++pageId)
+        product.pages.push_back(MaterializeDecodedGeometryPageV5(plan, retained, pageId));
     product.controlIndex = std::move(plan.controlIndex);
     product.queryIndex = std::move(plan.queryIndex);
     product.queryPages = std::move(plan.queryPages);
