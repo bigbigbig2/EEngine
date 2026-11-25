@@ -30,8 +30,15 @@ export function nativePacketVisibilityShader(
   provoking: boolean,
   forward?: NativePacketForwardFragment,
   hashed = false,
-  foliageSampling: FoliageSettings["sampling"] = "stratified"
+  foliageSampling: FoliageSettings["sampling"] = "stratified",
+  // "instance": frame instance object_to_clip (main camera). "view": the bound
+  // view's clip_from_world (GI P3-S1 surface-card capture, one 256 B view slot per card).
+  vertexSpace: "instance" | "view" = "instance"
 ): NativePacketVisibilityShader {
+  const clipPosition =
+    vertexSpace === "view"
+      ? "view.clip_from_world * (eengine_instance_current_object_to_world(instance.source) * vec4f(resident_position(raster_cluster, local_vertex), 1.0))"
+      : "instance.object_to_clip * vec4f(resident_position(raster_cluster, local_vertex), 1.0)";
   if (program === null && materialLayout.length !== 0) {
     throw new RangeError("OPAQUE visibility cannot bind material textures");
   }
@@ -179,7 +186,7 @@ fn native_visibility_vertex(@builtin(vertex_index) vertex: u32) -> NativeVisibil
   let instance = frame_instances[cluster_ref.instance_slot];
   raster_cluster = resident_cluster_read(&resident_heap, cluster_ref.descriptor_slot);
   let local_vertex = ${provoking ? "resident_heap[raster_cluster.topology + 2u + alias_index]" : "alias_index"};
-  output.position = instance.object_to_clip * vec4f(resident_position(raster_cluster, local_vertex), 1.0);
+  output.position = ${clipPosition};
   output.identity = vec2u(cluster_ref.instance_slot, cluster_ref.descriptor_slot);
   output.primitive = alias_index;
   ${
