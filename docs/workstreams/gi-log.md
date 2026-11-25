@@ -23,3 +23,11 @@ verifies:
 - 设计按审评修复后的行为写（L1 inactive、W1 0.866v、T1 EXHAUSTED）。修复由另一个代理在工作树中修改，本条记录时没有提交。
 - Shading domain：补上 `contactOcclusion`，`GiWorldResidencyPlan` 改写为 clipmap 窗口，删除过时的 GI 材质目录陷阱。
 - 只改文档。没跑：test:node、全部 GPU oracle、P2 闭合。
+
+## 2026-11-25 R1/R2 验证与收尾
+
+- R2 收尾：`WorldRayAbi` → `gpu/GeometryQueryInstanceAbi.ts`（`7551ee15`），不留别名；engine/ 内 WorldRay 0 命中。
+- GPU oracle：gi-sdf-world、gi-v3-world、gi-v3-trace、gi-v3-screen 通过；gi-screen-equivalence 旧快照 mismatch 0.0071（回退 R1 的 gi_trace 后 exact），按规则重冻结为 R1（`6b5e7c9c`），新快照 exact，门槛未改。
+- sssr-production / phase12：HDR replacement 断言失败（0.277 > 1.2e-4），回退 R1 的 GI 源码后同样失败，非 R1 引入，未修。
+- test:node：清单外 63 项，全部为本机环境或非 GI 的过时导入，GI 测试无新失败。
+- 没跑：P2 闭合（加载 Sponza / Bistro，归入里程碑）。
