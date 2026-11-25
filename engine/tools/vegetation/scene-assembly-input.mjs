@@ -117,6 +117,8 @@ export function deriveSceneAssemblyManifest(gltf, readInstanceTransforms = () =>
     }
     plants.push({ assembly, node: index, transform: world[index].map(Math.fround) });
     const mark = (n) => {
+      // S1: instanced mesh nodes are not assembly parts; leave them (and their subtree) ordinary so no geometry is dropped.
+      if (nodes[n].mesh !== undefined && nodes[n].extensions?.EXT_mesh_gpu_instancing) return;
       inAssembly[n] = 1;
       if (nodes[n].mesh !== undefined) replaced.add(n);
       for (const child of nodes[n].children ?? []) mark(child);
@@ -135,6 +137,9 @@ export function deriveSceneAssemblyManifest(gltf, readInstanceTransforms = () =>
     const node = nodes[index];
     if (inAssembly[index] || node.mesh === undefined) continue;
     const instances = node.extensions?.EXT_mesh_gpu_instancing ? readInstanceTransforms(index) : null;
+    if (node.extensions?.EXT_mesh_gpu_instancing && !Array.isArray(instances)) {
+      throw new Error(`scene-assembly-input: EXT_mesh_gpu_instancing node ${index} has no readable instance transforms`);
+    }
     if (instances) for (const m of instances) add(node.mesh, index, mul4(world[index], m));
     else add(node.mesh, index, world[index]);
   }
@@ -195,19 +200,42 @@ export function deriveSceneAssemblyManifest(gltf, readInstanceTransforms = () =>
   return { manifest, binaries };
 }
 
+const COMPONENT = {
+  5126: { size: 4, read: (d, o) => d.getFloat32(o, true), norm: null },
+  5120: { size: 1, read: (d, o) => d.getInt8(o), norm: (c) => Math.max(c / 127, -1) },
+  5121: { size: 1, read: (d, o) => d.getUint8(o), norm: (c) => c / 255 },
+  5122: { size: 2, read: (d, o) => d.getInt16(o, true), norm: (c) => Math.max(c / 32767, -1) },
+  5123: { size: 2, read: (d, o) => d.getUint16(o, true), norm: (c) => c / 65535 }
+};
+
+/**
+ * S2: reads an accessor as float vectors honouring componentType and normalized
+ * (glTF 2.0 §3.11 decoding; EXT_mesh_gpu_instancing allows normalized byte/short ROTATION/SCALE).
+ * Non-normalized integer components are rejected: they are not valid instance TRS.
+ */
+export function readAccessorVectors(gltf, buffers, accessor, width) {
+  const a = gltf.accessors[accessor], v = gltf.bufferViews[a.bufferView];
+  const c = COMPONENT[a.componentType];
+  if (!c) throw new Error(`scene-assembly-input: accessor ${accessor} has unsupported componentType ${a.componentType}`);
+  if (c.norm && !a.normalized) throw new Error(`scene-assembly-input: accessor ${accessor} integer componentType ${a.componentType} must be normalized`);
+  const elementBytes = Math.ceil((c.size * width) / 4) * 4;
+  const stride = v.byteStride ?? elementBytes;
+  const base = (v.byteOffset ?? 0) + (a.byteOffset ?? 0);
+  const b = buffers[v.buffer];
+  const d = new DataView(b.buffer, b.byteOffset, b.byteLength);
+  return Array.from({ length: a.count }, (_, i) => Array.from({ length: width }, (_, k) => {
+    const raw = c.read(d, base + i * stride + k * c.size);
+    return c.norm ? c.norm(raw) : raw;
+  }));
+}
+
 async function main() {
   const [gltfArg, outArg] = process.argv.slice(2);
   if (!gltfArg || !outArg) throw new Error("usage: scene-assembly-input.mjs <scene.gltf> <out-dir>");
   const path = resolve(gltfArg);
   const gltf = JSON.parse(await readFile(path, "utf8"));
   const buffers = await Promise.all((gltf.buffers ?? []).map((b) => readFile(join(dirname(path), decodeURIComponent(b.uri)))));
-  const readVec = (accessor, width) => {
-    const a = gltf.accessors[accessor], v = gltf.bufferViews[a.bufferView];
-    const stride = v.byteStride ?? width * 4;
-    const base = (v.byteOffset ?? 0) + (a.byteOffset ?? 0);
-    const b = buffers[v.buffer];
-    return Array.from({ length: a.count }, (_, i) => Array.from({ length: width }, (_, k) => b.readFloatLE(base + i * stride + k * 4)));
-  };
+  const readVec = (accessor, width) => readAccessorVectors(gltf, buffers, accessor, width);
   const readInstanceTransforms = (index) => {
     const attributes = gltf.nodes[index].extensions.EXT_mesh_gpu_instancing.attributes;
     const t = attributes.TRANSLATION !== undefined ? readVec(attributes.TRANSLATION, 3) : null;
