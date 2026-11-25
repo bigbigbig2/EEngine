@@ -1,3 +1,8 @@
+---
+id: p1-3-handoff
+state: current
+---
+
 # P1-3 接力交接（master，WIP 提交）
 
 > 临时文件；最终验收提交时删除。用户决定（2026-11-25）：不用分支，直接在 master 上分多个 WIP 提交完成；中间提交可能 CPU / 着色器不一致。原分支 veg-p1-3-v7-runtime 已快进合入 master 并删除。
