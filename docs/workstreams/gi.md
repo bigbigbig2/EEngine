@@ -32,6 +32,7 @@ verifies:
 - **3f（2026-11-25，`905de72d`）**：.local 事故后只重 cook Sponza，release 46 个 product 全带 SDF（productsWithoutSdf 0）。世界端不常驻的根因不是 cook，而是空闲 GPU 实例槽（Active 清零、affine 为 0）进入 SDF 实例收集，触发 `GI SDF instance transform is singular`；改为跳过非 Active 槽。修后 residentBricks 51447，worldHit 0.077、worldUnlit 0.367。GI oracle 9 项：7 过（equivalence exact，未重冻）；`gi-sun-bounce` 仍 20 项失败（R/B 31.09 vs 21.02，与世界端无关，未修）；`gi-screen` 新失败「turn converges within 8 frames」（实测 15 帧，修前该 oracle 直接抛 singular，属世界端上线后暴露）。test:node 68 项失败，均非 GI。
 - **下一步**：gi-screen 收敛帧数；sun-bounce 红墙偏色；P2 闭合性能（GI 19.6 ms 远超 3.5 ms）；Bistro 闭合待重建资产。
 - **已知代价**：屏幕外没见过的表面没有间接光（`worldUnlit` 写 0，开放问题 S1），P2 的太阳项预期低于 P1，不算回归。
+- **c5j-1（2026-11-25）**：direct-only 捕获（Native Surface 第 5 个存储纹理 binding 10，按 maxStorageTexturesPerShaderStage ≥ 5 门控，1650 Ti/Chrome 158 实测 8）实现后变差，已回滚，补丁存 tmp：红墙 E 0.348→0.301、地面 R/B 31.0→29.1（参考 21.0）、gallery 太阳项全降（0.42/0.32/0.60→0.06/0.23/0.25）、arcade 失败 4→5；gi-screen f8 0.551→0.527、floor 0.0398→0.0420、收敛仍 null；toggle/light-change/equivalence 过。结论：缺的是 worldUnlit 与多次反弹，不是重复相乘。
 
 ## 目标与验收
 
@@ -120,3 +121,5 @@ verifies:
 - Web 端覆盖率图像中 alpha 为 0 处的 RGB 不可观测，依赖 RGB 的 alpha 程序会与离线结果不同。
 - P1 遗留，P2 闭合时复查：天空项略降、pan 闪烁 p95 升 18%、屏幕命中射线能量偏低、截断系数只在 Sponza 看过、深度容差没有标定。
 - 外部对比（Brixelizer / Lumen / DDGI / SDFGI）在审评中没有做，留给 P3 设计。
+
+- 2026-11-25（c5j，用户授权代为决定）：direct-only 捕获采用方案 1（授权改 NativeSurface.ts / FrameProgramLowering.ts，第 5 个存储纹理按设备上限门控、不足退回完整 HDR）；实测变差，按规则回滚不提交。
