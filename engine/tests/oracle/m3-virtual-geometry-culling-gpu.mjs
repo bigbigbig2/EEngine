@@ -235,7 +235,7 @@ export async function runM3VirtualGeometryCullingGpu() {
         await new Promise((resolve) => setTimeout(resolve, 10));
         settled = renderer.sceneRefinementEvidence(scene).phase === "view-settled" ? settled + 1 : 0;
       }
-      assert.equal(settled, 3, `LOD0 streaming must settle at ${width}x${height}`);
+      assert.equal(settled, 3, `LOD0 streaming must settle at ${width}x${height}: ${JSON.stringify(renderer.sceneRefinementEvidence(scene))}`);
       const keyStride = Math.ceil((width * 8) / 256) * 256;
       const depthStride = Math.ceil((width * 4) / 256) * 256;
 

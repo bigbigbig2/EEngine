@@ -378,7 +378,7 @@ fn select_groups(@builtin(workgroup_id) workgroup: vec3u, @builtin(num_workgroup
           selected = !selection_cone_occluded(cluster.bounds_min, cluster.bounds_max, cluster.cone, eye_obj);
         }
         if selected {
-          let header = location.byte_offset + group.offset_in_page + 64u + local * 44u;
+          let header = location.byte_offset + group.offset_in_page + 64u + local * 56u; // V5 meshlet header (GEOMETRY_V5_MESHLET_HEADER_BYTES)
           let fine_local = resident_bank_word(location.bank_index, (header + 12u) / 4u);
           if fine_local != 0xffffffffu {
             let fine = eengine_virtual_refine_group_v1(&metadata, asset, fine_local);
