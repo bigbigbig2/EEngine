@@ -38,7 +38,7 @@ verifies:
 
 本文是 GI 唯一的设计依据。它取代 2026-11-23 的「GI 改造方案」、「GI P2 实施设计」（已在 `docs/history/design/`），并吸收了 2026-11-25 的 GI 审评（审评稿未入库，结论并入本文与 [GI 工作线](../workstreams/gi.md)）。本文只写设计：问题、边界、数据路径、生命周期、方案取舍、成本、来源、删除边界和验证口径。进度、决策和偏离记录写在工作线；实测数字只写在[性能基线](../performance/README.md)；测试规则只写在 [VALIDATION](../VALIDATION.md)。精确 ABI 和字节布局以源码为准，本文只给入口。
 
-范围到 P2（网格 SDF 世界）为止。下一个模块边界是 P3「命中点表面与世界辐射度缓存」。本文只写 P2 交给它的接口和待决问题，不展开它的设计。
+范围到 P3（独立表面缓存 + 世界辐射度缓存，2026-11-25 用户拍板）为止。P2 的结构写在「当前事实」；P3 的设计写在「P3：表面缓存与世界辐射度缓存」一章，实施进度见工作线 P3-S1…S4。
 
 ## 问题
 
@@ -63,7 +63,7 @@ verifies:
 - 硬件光追和三角形精确求交（浏览器 WebGPU 没有这些能力）。
 - 蒙皮物体的 GI 几何：几何产品本身不支持 SkinnedMesh（`SceneGeometryCanonicalizerV1.ts` 遇到会报错）。
 - 镜面间接光（由 SSSR 负责）；局部光的 GI 阴影。
-- P3 / P4 的详细设计。
+- P4 的详细设计。
 
 ## 当前事实（源码，commit `8eb04322` + 审评修复批次）
 
@@ -168,7 +168,9 @@ P2 在 P3 边界交出的接口：
 
 - **几何**：`GiSdfClipmap` 的距离场、行键，以及 `gi_world_trace*` 函数库。
 - **命中点**：`world_resolve` 里"命中 → 重投影读上一帧，否则 `worldUnlit`"这一步是唯一的替换点。P3 接上后直接替换它，不留中间产物。
-- **退路**：`worldCached` / `cache_store` / `cache_resolve` 是否由 P3 取代，由 P3 设计决定。
+- **退路**：`worldCached` / `cache_store` / `cache_resolve` 保留，P3 把 brick 辐射度缓存改为卡片喂料的世界辐射度缓存（见「P3」一章）。
+
+P3 的目标结构：`GiSurfaceCache` owner 挂在 `GiWorld` 旁（图集、实例卡片表、捕获 / 光照 pass）；`world_resolve` 的 HIT 分支改为 命中点 → 实例 → 卡片 → 卡片辐射度，无覆盖时回退世界辐射度缓存；删除 worldHit 屏幕重投影（D4）。开放问题 S1（离屏写 0）与 P1（无符号场无表面数据）由 P3 解决。
 
 P4（屏幕端从 13 + 1 个 pass 收拢到 6–7 个；复评 W1 / R3 / W8 / V1 / V2 / V4）在 P3 之后另行设计。审评给出的合并候选：reproject + setup、hit + world resolve（改按射线 dispatch，或用 indirect）、project + cache_store、reconstruct + denoise。约束：`screen_work[0]` 和 claims 的两次清零必须排在 `screen_march` 之前；capture 不能并到屏幕 pass 前面（radiance history 是单张纹理，读写只靠 pass 边界隔开）。
 
@@ -176,11 +178,121 @@ P4（屏幕端从 13 + 1 个 pass 收拢到 6–7 个；复评 W1 / R3 / W8 / V1
 
 | ID | 问题 | 现状（源码） | 候选 | 决定前需要的证据 |
 | --- | --- | --- | --- | --- |
-| S1 | 离屏世界命中写 0 | `gi_screen.ts` 中 `previous.w == 0` 时写 `vec3f(0)` + `worldUnlit`，仍计入 SH；被拒的屏幕命中也走这条路 → 系统性偏暗，转身和屏幕边缘最明显 | 甲：保持现状，等 P3；乙：剔除这类样本后重新归一化（偏差小、方差大，且需要复评 V4 `FRESH_WEIGHT`） | 类别直方图中 `worldUnlit` 的占比；对比路径追踪参考的平均辐照度 |
-| P1 | 场只有无符号距离，撑不起 P3 | 无反照率、无法线；`gi_world_normal` 用中心差分，双面薄片处梯度为 0，无法区分内外，也定不了 VSM bias 方向 | 甲：扩展 brick 格式（有符号距离或法线 + 反照率）；乙：另建命中点表面缓存（Lumen surface cache / 卡片式），与几何 brick 的分辨率解耦 | P3 设计时比较字节、cook 成本和 Sponza 开放面片 |
+| S1 | 离屏世界命中写 0（**由 P3 解决**：卡片辐射度 + 世界缓存回退，2026-11-25 拍板） | `gi_screen.ts` 中 `previous.w == 0` 时写 `vec3f(0)` + `worldUnlit`，仍计入 SH；被拒的屏幕命中也走这条路 → 系统性偏暗，转身和屏幕边缘最明显 | 甲：保持现状，等 P3；乙：剔除这类样本后重新归一化（偏差小、方差大，且需要复评 V4 `FRESH_WEIGHT`） | 类别直方图中 `worldUnlit` 的占比；对比路径追踪参考的平均辐照度 |
+| P1 | 场只有无符号距离，撑不起 P3（**已决：乙，独立表面缓存**，2026-11-25） | 无反照率、无法线；`gi_world_normal` 用中心差分，双面薄片处梯度为 0，无法区分内外，也定不了 VSM bias 方向 | 甲：扩展 brick 格式（有符号距离或法线 + 反照率）；乙：另建命中点表面缓存（Lumen surface cache / 卡片式），与几何 brick 的分辨率解耦 | P3 设计时比较字节、cook 成本和 Sponza 开放面片 |
 | W3 | 非正交仿射下 √(out² + (near·σmin)²) 是否高估 | 盒外最近点 q 在资产空间求得；钝角不等式只在正交时成立 | 甲：证明它是下界并补测试；乙：改为 max(out, near·σmin) | 构造"表面在盒面上、剪切摆放"的单实例 oracle，比较合成值与精确距离 |
 | N1 | `GiV3*` 命名 | `GiWorldAbi.ts` / `GiClipmapMath.ts` / `GiWorldSettings.ts`，`GI_WORLD_DEFAULTS`、`giWorldSettings`、`giClipmapBrickOrigin` 等，owner 标签 "GI/screen probes"，5 个测试文件名 | 一次改为 `GiWorld*` / `GiClipmap*`（同时把 `GiClipmapWindowPlan` 改名为 clipmap 窗口类名），不留别名 | ✅ 2026-11-25 完成（纯重命名；check:quick + gi oracle 全套通过） |
 | L2 | 环境租约是空实现 | `GiRenderer.capture` 中 `retain: () => ({ valid: true, release() {} })` | 取环境 owner 的真实租约；或者证明 epoch 必然随纹理变化，然后删掉 `retain` | 替换 authored IBL 的单元测试 |
+
+## P3：表面缓存与世界辐射度缓存（2026-11-25 用户拍板）
+
+### 问题
+
+世界命中点只有几何（无符号 SDF），着色只能重投影上一帧 HDR，视野外写 0（Sponza `worldUnlit` 0.365–0.367）；没有多次反弹。c5j 证明"重复相乘"不是主因（direct-only 捕获反而变差），缺的是**离屏表面数据 + 反弹**。
+
+### 方案
+
+1. **表面缓存**（Lumen 式卡片）：每个几何产品若干张轴向卡片（OBB、朝向、texel 密度），运行时用材质程序的捕获变体在 GPU 上正交光栅进物理图集，存 albedo / normal / depth / emissive / opacity。
+2. **卡片光照**：每帧预算内重算卡片 texel 的直接光（太阳 + VSM / SDF 阴影兜底、局部光、天空、自发光）＋ 间接光（读上一帧世界缓存，β 阻尼），写卡片辐射度图集。
+3. **世界辐射度缓存**：复用 brick 辐射度缓存（`cache_resolve`，scope 228）的位置与生命周期，喂料改为卡片辐射度；它是多次反弹的源和无卡片覆盖时的退路。
+4. **命中点着色替换**：`world_resolve` 的 HIT 分支改为 命中点 → 实例（SDF 实例网格）→ 卡片 → UV → 卡片辐射度；无覆盖回退世界缓存；不再读上一帧 HDR（D4）。屏幕段（`hit_resolve`、capture）不变。
+
+### 决策（D1–D4 与调整）
+
+- **D1**：离线卡片描述 + 运行时 GPU 材质捕获。S1 先在运行时从 SDF bounds / brick 推导卡片，S4 离线化（ABI 13 同伴段，离线与 Web 字节一致）。丙（离线烘焙纹理）拒绝：材质参数 / 动画、ABI 体积、Web cook 时间不划算。
+- **簇切分提前到 S1**：大合并网格按 SDF brick 簇切分（每簇 ≤ 4 m 立方，每产品上限 64 卡），每簇轴向 ≤ 6 卡，覆盖 < 5% 的方向不生成；运行时从 SDF 推导，**不改 cooker**。
+- **D2**：卡片太阳阴影 VSM 优先；页不常驻（`VsmPageQuery` 无效）时 SDF 阴影射线兜底（16 步、粗层起步）。
+- **D3**：世界射线截短读缓存（近程追踪 + 远程缓存）放到 S4。
+- **D4**：删除 worldHit 屏幕重投影。
+- cooker 源码（S1 不改）：`engine/tools/asset-core/src/geometry/MeshSdf.cpp`、`MeshSdfMask.cpp`；写包 `engine/tools/asset-core/src/package/OegPackWriter.cpp`（`BuildMeshSdfSection`）、`OegPackWriterV7.cpp`；Web `engine/tools/web-geometry-cooker/src/WebGeometryCookerAbi.cpp`；头文件 `engine/tools/asset-core/include/eengine_asset/MeshSdf*.h`；测试 `engine/tools/asset-core/tests/MeshSdfTest.cpp`、`MeshSdfMaskTest.cpp`。
+
+### 表面缓存
+
+- **图集**：物理 4096² 分 32 × 32 个 128² 页；卡片 8²–128²（2 的幂），页内伙伴分配，>128² 截到 128²。默认档只启用 2048²（256 页）以适配 4 GB 卡，quality 档 4096²。
+
+| 纹理 | 格式 | 内容 | 2048² / 4096² |
+| --- | --- | --- | --- |
+| `cardAlbedo` | rgba8unorm | rgb 反照率，a = opacity | 16 / 64 MiB |
+| `cardNormal` | rgba8unorm | 八面体法线 + 深度 | 16 / 64 MiB |
+| `cardEmissive` | rgba16float | 自发光 | 32 / 128 MiB |
+| `cardRadiance`（S2） | rgba16float | 直接 + 间接 | 32 / 128 MiB |
+
+- 字节进 `GiGpuOwner` 准入上限，超限按 L1 同口径 GI inactive（证据带原因，帧照常绑定中性 D）。
+- **实例卡片表**：卡片属于实例（世界空间捕获），描述属于资产。实例记录加 `cardBase` 或旁表；`GiCardInstance { instance, cardDesc, atlasRect, mipSize, lastLitFrame, flags }`，上限 16k。
+- **分辨率**：按相机距离 4 档（≤ 8 m 128²，≤ 16 m 64²，≤ 32 m 32²，其余 16² / 8²），换档重新分配并重捕获。
+- **流送**：`GiWorld.prepare` 后台 pump 里与 SDF 计划同批算卡片需求、准入（按距离）和驱逐（按距离 LRU，禁止 readback）；每帧捕获 ≤ 256k texel；未捕获卡片标 `pending`。
+- **命中点 → 卡片**：推到表面 → 查 CSR 实例网格行内最近实例 → 实例卡片里按 `dot(-n_card, n_hit)` 取 1–3 张，|深度差| < 2 texel 视为覆盖并按法线权重混合；opacity < 0.5 不计权；全部失配回退世界缓存（`worldCacheFallback`，灰体 0.3 × 缓存辐照度 / π），冷启动空缓存才写 0。S4 可加每 brick 主导实例。
+
+### 卡片光照
+
+- 直接光：位置由 OBB + 深度重建；太阳按 D2；局部光复用 `shade_standard_material_direct` 光表（不阴影）；天空 = brick 缓存 sky 可见度 × 环境漫反射；加自发光。
+- 间接光：读**上一帧**世界缓存 SH 在卡片法线方向的 E_ind；L = albedo/π × (E_direct + β·E_ind) + emissive，β 默认 0.6（Godot 0.5，> 1 发散），入 `GiWorldSettings`。
+- 时域：新捕获 α = 1，否则 0.25；光照事件 0.5。
+- 调度：每帧 ≤ 256k texel，优先级 新捕获 > 光照事件 > 近 > 最久未更新；CPU 排序，GPU indirect 一卡一组；静止时远卡每 64 帧一次。
+
+### 世界辐射度缓存
+
+沿用 clipmap brick 缓存（每 brick L1 SH + sky）。新 pass `card_to_cache`：每 brick 中心沿 6–12 方向追 ≤ 1 brick 的短射线，命中读卡片（每帧 ≤ 2048 brick × 8 射线）；屏幕射线的 `cache_store` 保留为附加样本；`cache_resolve` 与 α 地板 0.0625 不变。卡片读缓存 + 缓存读卡片 = 每帧一次反弹的迭代，β 控制收敛。
+
+### 命中点着色替换
+
+HIT 分支：推到表面 → 卡片读取 → `worldCard`；回退 → `worldCacheFallback`；冷启动 → `worldUnlit`（目标 < 1%）。删除 `gi_screen_previous_radiance` 调用与 `worldHit` 类；EXHAUSTED 分支不变，`worldNearest` 可删。屏幕段仍读完整 HDR，这是正确的多次反弹。核心假设：地面 R/B 偏红源于离屏能量缺口，卡片补齐后应回落（S2 实证）。
+
+### 外部对比
+
+| 引擎 | 做法 | 采纳 |
+| --- | --- | --- |
+| UE5 Lumen（[技术细节](https://dev.epicgames.com/documentation/en-us/unreal-engine/lumen-technical-details-in-unreal-engine)、[CTU 论文](https://dcgi.fel.cvut.cz/wp-content/wpallimport-dist/theses/pdf/theses-2025-macesond-thesis.pdf)） | Mesh Card、4096² 图集 128² 页、捕获与光照分预算、读上一帧缓存 = 多次反弹 | 图集布局、轴向卡、预算、反弹方式 |
+| Bloom Engine（[013-lumen-surface-cache](https://github.com/Bloom-Engine/engine/blob/main/docs/perf/013-lumen-surface-cache.md)） | 64² 定长卡片 4096² 图集 | 定长分配的备选 |
+| AMD Brixelizer GI（[GPUOpen](https://gpuopen.com/fidelityfx-brixelizer/)、[手册](https://gpuopen.com/manuals/fidelityfx_sdk/techniques/brixelizer-gi/)） | 无卡片，brick SH 缓存 | 证明 brick 缓存可做世界缓存；c5i 实测缺反照率（红墙 E 0.377）⇒ 必须配卡片 |
+| Godot SDFGI（[文档](https://docs.godotengine.org/en/latest/tutorials/3d/global_illumination/using_sdfgi.html)） | 级联 SDF + 体素反照率，Bounce Feedback 0.5 | β 阻尼参数 |
+| DDGI | probe 网格 + Chebyshev 可见性 | 不采用（已有 brick 缓存） |
+| EA GIBS（[Advances 2024](https://advances.realtimerendering.com/s2024/content/EA-GIBS2/Apers_Advances-s2024_Shipping-Dynamic-GI.pdf)） | 屏幕生成 surfel | 不采用（依赖屏幕发现，正是 worldUnlit 病根）；借鉴更新调度 |
+
+### 验收口径
+
+| 项 | 门槛 | P2 现值 |
+| --- | --- | --- |
+| worldUnlit（Sponza、equivalence） | ≤ 0.01，worldHit 类消失 | 0.365–0.367 / 0.361 |
+| gi-sun-bounce | 20 项全过（红墙 E ≥ 0.8、R/B ≤ 1.8、地面 R/B 参考 21.0 ±25%） | E 0.348、R/B 3.89、地面 31.0 |
+| gi-screen 转身 | 8 帧内收敛 | f8 0.55–0.58 |
+| gi-toggle / gi-light-change | 通过；光照事件后卡片 ≤ 16 帧更新完 | 过 |
+| gi-screen-equivalence | 类别直方图变化按流程重冻，classMismatch 只看屏幕类 | 门槛内 |
+| gi-world / gi-world-trace / gi-sdf-world | 不退化 | 过 |
+| 性能 | GI 合计不明显差于 c6（arcade ~16 / atrium ~36 ms），非硬指标 | 16.2 / 36 |
+
+新 oracle：`gi-surface-cache`（S1，捕获 albedo 对 GBuffer / 材质值、覆盖率、卡片数、字节）；`gi-card-lookup`、`gi-offscreen-wall`（S2）；`gi-bounce-convergence`（S3）；`gi-card-shadow`（S2）。
+
+### 分步（S1–S4）
+
+| 步 | 内容 | 验收 |
+| --- | --- | --- |
+| S1 表面缓存数据通路 | `GiSurfaceCache` owner（图集分配器纯函数 + 单测、默认档、字节上限 / inactive）；实例卡片表；运行时从 SDF bounds / brick 推导轴向卡片并按 brick 簇切分；pump 内准入 / 驱逐；卡片材质捕获 pass（复用材质程序生成器，正交光栅 albedo / normal / depth / emissive / opacity，含 MASK）；类别加 `worldCard` / `worldCacheFallback`（暂不产出）。不接入着色 | 分配器单测；`gi-surface-cache`；check:quick；equivalence / toggle / light-change / world / world-trace 不变；Sponza 卡片数 / 覆盖率 / 字节与 GI P50 增量入证据 |
+| S2 卡片直接光 + 命中替换 | `card_light_direct`（D2）；`world_resolve` HIT 走卡片查找与回退；删 worldHit（D4） | worldUnlit ≤ 0.01；`gi-offscreen-wall`、`gi-card-lookup`；红墙 E 上升、R/B 回落 |
+| S3 多次反弹 + 调度 | `card_to_cache`；β 阻尼；优先级、texel 预算、indirect；光照事件失效；换档重捕获 | sun-bounce 20 项；`gi-bounce-convergence`；转身 8 帧收敛 |
+| S4 离线化 + 性能 + 闭合 | 卡片描述离线化（ABI 13 同伴段，离线 / Web 字节一致，簇切分移入 cook）；D3 截短；brick 主导实例；dispatch 合并；Sponza 闭合、equivalence 重冻 | MeshSdfTest 同类测试；242 降 ≥ 2×；本节全表 |
+
+### 性能粗估（1650 Ti，2048² 默认档）
+
+| pass | 估算 |
+| --- | --- |
+| 卡片捕获（摊销，≤ 256k texel / 帧） | 走动 0.2–0.5 ms，稳定 ~0 |
+| 卡片直接 + 间接光 | 0.45–0.95 ms（SDF 兜底多时 ≤ 1.5） |
+| card_to_cache（≤ 16k 短射线） | 0.2–0.4 ms |
+| world_resolve 卡片查找增量 | +0.5–1.0 ms |
+| 删 worldHit | −0.05 ms |
+| **合计新增** | **1.4–2.8 ms，上限约 4 ms** |
+
+S3 结束预计 arcade 17.5–19、atrium 37.5–39 ms；S4 截短后预期 242 降 2–4×。
+
+### 风险
+
+1. 核心假设（R/B 回落）不成立 → 复查屏幕段读完整 HDR 的反馈。
+2. 离屏 VSM 页缺失，SDF 阴影兜底在薄结构漏光；无符号场的射线起点偏移靠卡片法线。
+3. 运行时簇切分的覆盖率不足（S4 离线化可改进）。
+4. 显存：4 GB 卡上卡片 + SDF 图集 + VSM，靠 `GiGpuOwner` 上限与 inactive。
+5. β 反馈闪烁 / 发散；缓存 α 地板 + 卡片 α 双重时域导致光照事件后拖尾 > 16 帧。
+6. 材质生成器耦合、MASK 正确性、图集碎片。
 
 ## 方案比较
 
