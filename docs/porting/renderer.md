@@ -84,14 +84,18 @@ verifies:
 
 ---
 
-## 6. 全局光照（方案 S，P2-3 起世界端为网格 SDF）
+## 6. 全局光照
 
 随包许可：`engine/src/shaders/gi/gi_voxel-LICENSE.txt`（Solstice MIT，文件名沿用体素时代，现只覆盖屏幕端数学）。WebGIYA 的 `engine/src/render/assets/surfel-gi/{LICENSE.webgiya.txt, NOTICE.txt, source.json, blue-noise-rgba8.bin}` 随 Surfel GI V2 在 W5 删除。
 
 | 上游来源 / Revision / License | 源参考文件与函数 | 本地 Owner → 产品 → 消费者 | 采用状态与边界 |
 | :--- | :--- | :--- | :--- |
 | [SamG-Coder/solstice](https://github.com/SamG-Coder/solstice/tree/7f12a9e7e22088c67099092ba39b46b3bca509d1) `7f12a9e7e22088c67099092ba39b46b3bca509d1` · `MIT` | `gi/{probe_common, probe_project, probe_integrate, screen_trace}.wgsl`、`math.wgsl`（PCG） | `gi_screen.ts`（probe SH9 投影 / 积分、NearestDepth 层级屏幕追踪 `gi_screen_trace`）→ `GiScreen` → FrameProgram `indirect-diffuse` → `NativeSurface`；`GiWorldAbi::gi_pcg` | **忠实移植 · 已采用**（屏幕端数学；`gi-screen` 生产 GI 支撑率 / 收敛 / 180° 转身）。`voxelize.wgsl` / `voxel_light.wgsl` 的移植（`gi_voxel_build.ts`、世界体素光照）随体素链在 P2-3（`8eb04322`）删除 |
-| AMD FidelityFX Brixelizer / Brixelizer GI（FidelityFX SDK v1.1.4 `c6efa6bf7f2027b3ec94f28578bb5965eabb9e55` · `MIT`）、UE5 Lumen 公开资料（仅文档） | Brixelizer：8³ brick、r8 无符号距离、级联、按区域失效、逐级联 sphere tracing、GI 缓存只由上一帧画面填充；Lumen：Mesh DF + Global DF | 离线 / Web cook `MeshSdf.cpp` → `GiSdfWorld`（图集 + 表）→ `GiSdfClipmap` 合成（`gi_sdf_compose`）→ `gi_trace` → `GiScreen.world_resolve` | **参考架构 · 本地集成**（无代码移植）：距离离线 cook（Brixelizer 运行时从三角形建）；clipmap 密集存储无间接；实例网格外扩代替距离传播；见 [GI 设计](../design/eengine-gi-2026-11.md#来源)。GPU oracle 与生产闭合未跑，不提高采用声明 |
-| ~~WebGIYA / Surfel GI 参考~~ · `MIT` | Surfel 级联网格、MSME/Guiding 积分与 Resolve | ~~`SurfelGiRenderer` + `WorldRayScene`~~ | **已退役（W5，2026-11-20）**：随 Surfel GI V2 整体删除，追溯见 Git `a2a1afe5` |
-| ~~RadeonRays `c8890b96`~~ · `MIT` | `intersector_common.hlsl` 三角形求交 | ~~`world_ray_intersection.ts::triangle_hit`~~ | **已退役（W5）**：唯一消费者 `WorldRayScene`/`WorldRayBvh` 随 Surfel V2 删除；方案 S 不做三角形精确求交 |
+| [AMD FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/c6efa6bf7f2027b3ec94f28578bb5965eabb9e55) v1.1.4 `c6efa6bf7f2027b3ec94f28578bb5965eabb9e55` · `MIT` | `sdk/include/FidelityFX/gpu/brixelizer/ffx_brixelizer_trace_ops.h::FfxBrixelizerTraverseRaw`：粗 AABB、砖索引、局部距离查询，返回 brick id/UVWC，而非实例和材质 | 现役 `MeshSdf.cpp` → `GiSdfWorld` → `GiSdfClipmap` → `gi_trace` 参考距离砖和级联；B0 拟验证 AABB→brick 稀疏遍历核 | **现役参考，无代码移植；B0 复用候选**。不搬运行时建砖、DX12/Wave 假设和 Brixelizer GI 缓存；WebGPU 绑定、保守距离及命中身份需要本地闭合 |
+| UE5 Lumen [技术说明](https://dev.epicgames.com/documentation/en-us/unreal-engine/lumen-technical-details-in-unreal-engine) · [性能指南](https://dev.epicgames.com/documentation/en-us/unreal-engine/lumen-performance-guide-for-unreal-engine) · [5.1 发布说明](https://dev.epicgames.com/documentation/zh-cn/unreal-engine/unreal-engine-5.1-release-notes?application_version=5.1) · [SIGGRAPH 2022](https://advances.realtimerendering.com/s2022/SIGGRAPH2022-Advances-Lumen-Wright%20et%20al.pdf) | Mesh/Global DF 软件追踪、软件命中对象关联、Surface Cache、Irradiance Field Gather 与 Screen Probe Gather / World Space Radiance Cache | 现役世界距离场和写入侧卡片概念参考；新设计参考场的摊销与按画质选择 gather | **仅公开技术资料**。不移植 UE 源码；现役卡片无生产读取者，B0 不续建卡片链 |
+| [pmndrs/gi](https://github.com/pmndrs/gi/tree/14d16556473324d6817da48d411a2dd5a2f85674) `14d16556473324d6817da48d411a2dd5a2f85674` · `MIT` | `packages/ddgi-core/src/techniques/ddgi/wgsl/{sample,schedule,trace,mark,scroll}.ts`：方向距离矩、采样权重和预算更新 | B0 验证 World 场积分、遮挡距离矩与调度，不复制上游场景/材质系统 | **拟择核验证，未采用**。上游 Chebyshev 权重有非零下限；已知被遮挡样本在本地不得贡献，薄墙/跨代语义另验 |
+| [pmndrs/bvh](https://github.com/pmndrs/bvh/tree/6163232053d200ab0655293e3144cec1d3eccc30) `6163232053d200ab0655293e3144cec1d3eccc30` · `MIT` | `src/trace/wgsl.ts`、`src/trace/wgsl-wide.ts` 中 BVH4/CWBVH8（来自 tinybvh 的遍历需保留 notices），closest/any-hit 与命中信息 | B0 几何精确性/总账失败时的验证挑战者；与本地 geometry query cut、驻留和实例表核算 | **条件候选，未采用**。不是恢复已移除的 `WorldRay`；尚未证明可避免复制或额外驻留 |
+
+首选与试验边界见 [GI 重构设计](../design/eengine-gi-world-gather-2026-11.md#来源与复用边界)。候选核通过许可证、独立语义验证和真实生产消费才改变采用声明。卡片对照：[Bloom Engine](https://github.com/Bloom-Engine/engine/tree/730ef66e7d683946646cc7323c05a8f6f54cebc5)（`730ef66e7d683946646cc7323c05a8f6f54cebc5` · `MIT`）的 `native/shared/src/renderer/shaders/{gi,ssgi}.rs` 有实际卡片光照读取，但依赖硬件 ray query；离线对照：[Godot LightmapperRD](https://github.com/godotengine/godot/blob/f62fdbde15035c5576dad93e586201f4d41ef0cb/modules/lightmapper_rd/lm_compute.glsl)（4.5.1 `f62fdbde15035c5576dad93e586201f4d41ef0cb` · `MIT`）。均为路线对照，不是实施项。
+
 | Tweakpane（MIT） | 示例参数调试面板 UI | `examples/shared/debug-panel.ts` | 仅用于 `examples/`，不进入 `engine/` 核心包 |

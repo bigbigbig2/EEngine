@@ -22,7 +22,7 @@ verifies:
 
 ## 2. 工作线
 
-- [GI](workstreams/gi.md) · [设计](design/eengine-gi-2026-11.md) · [日志](workstreams/gi-log.md)
+- [GI](workstreams/gi.md) · [世界辐照场设计](design/eengine-gi-world-gather-2026-11.md) · [日志](workstreams/gi-log.md)
 - [植被](workstreams/vegetation.md) · [设计](design/eengine-vegetation-2026-11.md) · [当前接力](workstreams/p1-3-handoff.md) · [日志](workstreams/vegetation-log.md)
 - [材质 PSO 冷编译](workstreams/pso-cold-compile.md) · [日志](workstreams/pso-cold-compile-log.md)
 - [虚拟几何流送](workstreams/geometry-streaming-convergence.md) · [设计](design/eengine-geometry-streaming-convergence-2026-11.md)
