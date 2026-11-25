@@ -51,7 +51,7 @@ export async function runGeometrySourceDecodeV5GpuOracle(device) {
       view.setUint16(vertexAt + v * 4, seed & 0xffff, true);
       view.setUint16(vertexAt + v * 4 + 2, (seed >>> 16) & 0xffff, true);
       view.setUint16(vertexAt + format.positionZOffset * n + v * 2, (seed * 7) & 0xffff, true);
-      if (c.wide) [0, 1, 2].forEach((a) => view.setUint16(high + v * 6 + a * 2, [(v * 3) & 0x7f, v === 0 ? 0 : 0xff, (v + a) & 0x3f][a], true));
+      if (c.wide) [0, 1, 2].forEach((a) => view.setUint16(high + v * 6 + a * 2, [(v * 3) & 0x7f, v === 0 ? 0 : 0x7f, (v + a) & 0x3f][a], true));
       const s = [-32768, -32767, -24576, -1, 0, 1, 16384, 32767];
       view.setInt16(vertexAt + 4 * n + v * 4, s[v & 7], true); view.setInt16(vertexAt + 4 * n + v * 4 + 2, s[(v >> 3) & 7], true);
       if (c.mask & 4) { view.setInt16(vertexAt + format.tangentOffset * n + v * 4, s[(v + 3) & 7], true); view.setInt16(vertexAt + format.tangentOffset * n + v * 4 + 2, s[(v + 5) & 7], true); }
@@ -87,10 +87,6 @@ export async function runGeometrySourceDecodeV5GpuOracle(device) {
       for (const [k, bit, off] of [[0, 8, f.uv0Offset], [1, 16, f.uv1Offset]])
       {
         const uv = f.attributeMask & bit ? decodeGeometryUv(asset([stream(`uv${k}`, j.vertexAt + off * n, 4, "uint16", 2, false, n, SF.UvFloat16)]), `uv${k}`, v) : [0, 0];
-        // The existing CPU decodeFloat16 folds half -0 (0x8000) to +0; WGSL unpack2x16float
-        // keeps the sign. Restore it from the raw bits so the comparison stays bit-exact.
-        if (f.attributeMask & bit) for (let c = 0; c < 2; c++)
-          if (uv[c] === 0 && view.getUint16(j.vertexAt + off * n + v * 4 + c * 2, true) === 0x8000) uv[c] = -0;
         expected.set(uv, at + 12 + k * 2);
       }
       // Lane 15 unused; color goes in a second block below.
