@@ -630,6 +630,99 @@ WriteSceneResultV4 CookAndWriteSceneV4(
     return result;
 }
 
+// M2-1b: the plain (non-vegetation) glTF cook written as OEGPACK 7 / ABI V5 (no vegetation section,
+// no mesh SDF). One pack per unique asset, like the V4 direct path. Quantization step per asset from
+// the §3.5 tolerance 0.125 mm divided by the largest placement scale of the selection (same rule as
+// vegetation parts). Domain lists and canonical inputs stay V4-only until 1d.
+WriteSceneResultV4 CookAndWriteSceneV7(
+    const std::string& inputPath, const std::string& outputDirectory,
+    const GeometryCookRecipeV4& recipe, std::uint32_t workerCount, GltfImportSelection selection) {
+    RequireLittleEndian(); ValidateRecipe(recipe);
+    if (selection.domainList || selection.canonicalInput)
+        throw std::runtime_error("--pack-format 7 supports direct glTF input only (domain lists / canonical input remain OEGPACK 6 until M2-1d)");
+    const auto started = std::chrono::steady_clock::now();
+    CreateDirectories(outputDirectory);
+    std::cerr << "phase=import\n";
+    ImportedSceneV4 imported;
+    if (selection.prototypeOnly) {
+        imported = ImportGltfCanonical(inputPath, selection);
+    } else {
+        imported = ImportGltfPlacements(inputPath);
+        imported.instances.erase(std::remove_if(imported.instances.begin(), imported.instances.end(), [&](const auto& instance) {
+            return (selection.mesh != kInvalidId && instance.sourceMesh != selection.mesh) ||
+                (selection.primitive != kInvalidId && instance.sourcePrimitive != selection.primitive);
+        }), imported.instances.end());
+    }
+    if (imported.instances.empty()) throw std::runtime_error("Selected source has no primitive placements");
+    double sceneMaxInstanceScale = 0.0;
+    for (const auto& instance : imported.instances) sceneMaxInstanceScale = std::max(sceneMaxInstanceScale, MaxLinearScaleV1(instance.worldTransform));
+    GeometryCookRecipeV4 productRecipe = recipe;
+    productRecipe.positionQuantization = kPositionQuantizedV5;
+    productRecipe.positionStepLog2 = 0;
+    const Hash256 productRecipeHash = Sha256(CanonicalRecipeJson(productRecipe));
+    WriteSceneResultV4 result;
+    result.evidence.sourceBytes = FileSize(inputPath);
+    std::map<std::pair<std::uint32_t, std::uint32_t>, std::uint32_t> tasks;
+    for (const auto& instance : imported.instances) tasks.emplace(std::make_pair(instance.sourceMesh, instance.sourcePrimitive), kInvalidId);
+    std::unordered_map<std::string, std::uint32_t> assetsByContent;
+    std::vector<CookedAssetV4> cooked;  // assetId only, for the scene manifest
+    for (auto& [task, assetIndex] : tasks) {
+        ImportedSceneV4 primitive;
+        if (selection.prototypeOnly) {
+            primitive.assets = std::move(imported.assets);
+        } else {
+            GltfImportSelection selected = selection;
+            selected.mesh = task.first; selected.primitive = task.second;
+            selected.prototypeOnly = true;
+            primitive = ImportGltfCanonical(inputPath, selected);
+        }
+        if (primitive.assets.size() != 1u) throw std::runtime_error("Primitive task has more than one canonical asset");
+        const auto& canonical = primitive.assets[0];
+        const std::string identity = Hex(canonical.sourceHash);
+        const auto found = assetsByContent.find(identity);
+        if (found != assetsByContent.end()) { assetIndex = found->second; continue; }
+        GeometryCookRecipeV4 v5 = recipe;
+        v5.positionQuantization = kPositionQuantizedV5;
+        double extent = 0.0;
+        for (int k = 0; k < 3; ++k) extent = std::max({extent, std::abs(double(canonical.boundsMin[k])), std::abs(double(canonical.boundsMax[k]))});
+        v5.positionStepLog2 = ChoosePositionStepLog2V5(1.25e-4 / std::max(sceneMaxInstanceScale, 1e-6), extent * 1.01 + 1e-3);
+        CookEvidenceV4 evidence;
+        GeometryCookExecutionV4 execution;
+        execution.threads = std::max(1u, workerCount);
+        auto asset = CookGeometryAssetV5(canonical, v5, evidence, execution);
+        AddEvidence(result.evidence, evidence);
+        for (const auto& domain : canonical.domains)
+            result.evidence.uniqueGeometryBytes += domain.vertices.size() * sizeof(CanonicalVertex) + domain.indices.size() * sizeof(std::uint32_t);
+        assetIndex = std::uint32_t(cooked.size());
+        assetsByContent.emplace(identity, assetIndex);
+        CookedAssetV4 metadata;
+        metadata.assetId = asset.assetId;
+        cooked.push_back(std::move(metadata));
+        std::vector<CookedAssetV5> packAssets;
+        packAssets.push_back(std::move(asset));
+        const auto written = WritePackV7(outputDirectory, std::move(packAssets), {assetIndex}, productRecipeHash, {}, std::max(1u, workerCount));
+        result.evidence.bootstrapPageCount += written.bootstrapPageCount;
+        result.packs.push_back({written.path, written.packId, {assetIndex}});
+    }
+    for (auto& instance : imported.instances) instance.assetIndex = tasks.at({instance.sourceMesh, instance.sourcePrimitive});
+    result.scenePath = JoinPath(outputDirectory, "scene.oescene");
+    WriteSceneManifest(result.scenePath, imported, cooked, result.packs, false);
+    std::ofstream sourceMap(NativePath(JoinPath(outputDirectory, "source-map.json")), std::ios::binary | std::ios::trunc);
+    sourceMap << "{\"instances\":[";
+    for (std::size_t i = 0; i < imported.instances.size(); ++i) {
+        const auto& instance = imported.instances[i];
+        sourceMap << (i ? "," : "") << "{\"node\":" << instance.sourceNode << ",\"mesh\":" << instance.sourceMesh
+            << ",\"primitive\":" << instance.sourcePrimitive << ",\"instance\":" << instance.sourceInstance
+            << ",\"material\":" << instance.material << "}";
+    }
+    sourceMap << "]}\n";
+    if (!sourceMap) throw std::runtime_error("Cannot write source provenance");
+    result.evidence.peakWorkingBytes = std::max(result.evidence.peakWorkingBytes, PeakWorkingSetBytes());
+    result.evidence.cookWallMilliseconds =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+    return result;
+}
+
 void ValidateOegPackV4File(const std::string& path, bool verifyPages) {
     RequireLittleEndian();
     const auto fileBytes = FileSize(path);

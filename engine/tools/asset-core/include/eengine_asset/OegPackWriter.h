@@ -38,6 +38,18 @@ void ValidateOegPackV4File(const std::string& path, bool verifyPagePayloads);
 // OEGPACK 7 (vegetation M1-7 + M1-8, implementation design §3.9 / §5.11).
 // ---------------------------------------------------------------------------
 
+/**
+ * M2-1b: plain glTF cook written as OEGPACK 7 / ABI V5 (no vegetation section, no mesh SDF), one pack
+ * per unique asset. Direct glTF input only; `--pack-format 7` on the CLI. OEGPACK 6 stays the default
+ * until M2-1d removes it.
+ */
+WriteSceneResultV4 CookAndWriteSceneV7(
+    const std::string& inputPath,
+    const std::string& outputDirectory,
+    const GeometryCookRecipeV4& recipe,
+    std::uint32_t workerCount,
+    GltfImportSelection selection = {});
+
 struct WrittenPackV7 {
     std::string path;
     Hash256 packId{};

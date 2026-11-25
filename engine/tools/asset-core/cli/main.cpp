@@ -668,6 +668,7 @@ int RunCommand(int argc, char** argv) {
         std::string domainOutput;
         std::uint32_t threads = std::max(1u, std::thread::hardware_concurrency());
         std::uint32_t sdfThreads = 0u;
+        std::uint32_t packFormat = 6u;  // M2-1b: 7 = OEGPACK 7 / ABI V5 plain cook; 6 removed in M2-1d
         std::uint64_t shardBytes = 256ull * 1024ull * 1024ull;
         std::uint64_t memoryLimit = 2ull * 1024ull * 1024ull * 1024ull;
         eengine::asset::GeometryCookRecipeV4 recipe;
@@ -698,6 +699,10 @@ int RunCommand(int argc, char** argv) {
             }
             else if (option.starts_with("--uv-weight-") && option.size() == 13u && option.back() >= '0' && option.back() <= '3')
                 selection.uvWeights[option.back() - '0'] = ParseFloat(value, "UV weight");
+            else if (option == "--pack-format") {
+                if (value != "6" && value != "7") throw std::runtime_error("--pack-format must be 6 or 7");
+                packFormat = std::uint32_t(value[0] - '0');
+            }
             else if (option == "--shard-bytes") shardBytes = ParseU64(value, "shard-bytes");
             else if (option == "--meshlet-vertices") recipe.meshletMaxVertices = ParseU32(value, "meshlet-vertices");
             else if (option == "--meshlet-triangles") recipe.meshletMaxTriangles = ParseU32(value, "meshlet-triangles");
@@ -777,8 +782,10 @@ int RunCommand(int argc, char** argv) {
                       << ",\"peakWorkingBytes\":" << counters.PeakWorkingSetSize << "}\n";
             return 0;
         }
-        const auto result = domainOutput.empty() ? eengine::asset::CookAndWriteSceneV4(input, output, recipe, shardBytes, threads, selection, sdfThreads)
-            : eengine::asset::WriteSceneResultV4{};
+        if (packFormat == 7u && !domainOutput.empty()) throw std::runtime_error("--pack-format 7 does not support --domain-output");
+        const auto result = !domainOutput.empty() ? eengine::asset::WriteSceneResultV4{}
+            : packFormat == 7u ? eengine::asset::CookAndWriteSceneV7(input, output, recipe, threads, selection)
+            : eengine::asset::CookAndWriteSceneV4(input, output, recipe, shardBytes, threads, selection, sdfThreads);
         const auto& e = domainOutput.empty() ? result.evidence : domainEvidence;
         std::string scenePath = result.scenePath;
         std::replace(scenePath.begin(), scenePath.end(), '\\', '/');

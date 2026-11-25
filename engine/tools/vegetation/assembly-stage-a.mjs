@@ -68,7 +68,7 @@ function transformedBox(gltf, mesh, primitive, m) {
 }
 
 export async function assemblyStageA(gltfPath, manifestDir, cardifyDir, coverageDir, outDir,
-  { assemblies: only = null, threads = 8, layoutDir = null, patchEvery = 1 } = {}) {
+  { assemblies: only = null, threads = 8, layoutDir = null, patchEvery = 1, packDir = null } = {}) {
   const gltf = JSON.parse(await readFile(gltfPath, "utf8"));
   const manifest = JSON.parse(await readFile(join(manifestDir, "assembly-manifest.json"), "utf8"));
   const cardify = JSON.parse(await readFile(join(cardifyDir, "cardify-report.json"), "utf8"));
@@ -154,7 +154,9 @@ export async function assemblyStageA(gltfPath, manifestDir, cardifyDir, coverage
   }
   const jobPath = join(outDir, "job.txt");
   await writeFile(jobPath, [...partLines, ...assemblyLines].join("\n") + "\n");
-  const summary = JSON.parse((await run(["vegetation-assembly", jobPath, outDir, "--threads", String(threads)], { stream: true })).trim().split("\n").pop());
+  // packDir (M2-1b, cook-offline-scene.mjs --vegetation): also write the OEGPACK 7 species / cell packs.
+  const packArgs = packDir ? ["--pack", packDir] : [];
+  const summary = JSON.parse((await run(["vegetation-assembly", jobPath, outDir, "--threads", String(threads), ...packArgs], { stream: true })).trim().split("\n").pop());
   const report = JSON.parse(await readFile(join(outDir, "assembly-report.json"), "utf8"));
   return { summary, report };
 }

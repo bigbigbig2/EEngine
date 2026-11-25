@@ -481,7 +481,30 @@ export async function cookOfflineScene(options) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
 try {
-  if (process.argv[2] === "--texture-worker") {
+  if (process.argv[2] === "--vegetation") {
+    // M2-1b: vegetation stage A + OEGPACK 7 species / cell packs, folded into this entry point.
+    //   cook-offline-scene.mjs --vegetation <scene.gltf> <manifest-dir> <cardify-dir> <coverage-dir> <out-dir>
+    //     [--pack <pack-dir>] [--assemblies a,b|none] [--layout <layout-dir> [--patch-every N]] [--threads N]
+    const [gltfArg, manifestArg, cardifyArg, coverageArg, outArg, ...rest] = process.argv.slice(3);
+    if (!outArg) throw new Error("usage: cook-offline-scene.mjs --vegetation <scene.gltf> <manifest-dir> <cardify-dir> <coverage-dir> <out-dir> [--pack <dir>] [--assemblies a,b] [--layout <dir> [--patch-every N]] [--threads N]");
+    const option = (name) => {
+      const i = rest.indexOf(name);
+      if (i < 0) return undefined;
+      if (!rest[i + 1] || rest[i + 1].startsWith("--")) throw new Error(`${name} requires a value`);
+      return rest[i + 1];
+    };
+    const { assemblyStageA } = await import("./vegetation/assembly-stage-a.mjs");
+    const threads = Number(option("--threads") ?? 8), patchEvery = Number(option("--patch-every") ?? 1);
+    if (!Number.isSafeInteger(threads) || threads < 1) throw new Error("--threads must be a positive integer");
+    if (!Number.isSafeInteger(patchEvery) || patchEvery < 1) throw new Error("--patch-every must be a positive integer");
+    const { summary } = await assemblyStageA(resolve(gltfArg), resolve(manifestArg), resolve(cardifyArg), resolve(coverageArg), resolve(outArg), {
+      assemblies: option("--assemblies") ? new Set(option("--assemblies").split(",")) : null,
+      threads, patchEvery,
+      layoutDir: option("--layout") ? resolve(option("--layout")) : null,
+      packDir: option("--pack") ? resolve(option("--pack")) : null
+    });
+    console.log(JSON.stringify(summary));
+  } else if (process.argv[2] === "--texture-worker") {
     let busy = false;
     process.on("message", async (message) => {
       if (busy) throw new Error("Texture worker accepts one image at a time");
