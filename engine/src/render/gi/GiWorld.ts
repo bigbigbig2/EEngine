@@ -16,6 +16,8 @@ import { GiSdfWorld, giSdfWorldProduct, type GiSdfPublication, type GiSdfWorldSe
 import { giWorldSettings, type GiWorldSettings } from "./GiWorldSettings.js";
 import { GiWorldLighting, sameGiLightingCapture, type GiWorldLightingCapture, type GiWorldLightingFrame } from "./GiWorldLighting.js";
 import { giClipmapOrigins, giSameOrigin, type GiLevelOrigin, type GiLevelOrigins } from "./GiClipmapWindowPlan.js";
+import { GiSurfaceCache } from "./GiSurfaceCache.js";
+import { GI_CARD_ATLAS_TIERS } from "./GiSurfaceCacheLayout.js";
 
 /** Diagnostics of the GI world (P2-3, mesh SDF). */
 export interface GiWorldPrepareEvidence {
@@ -71,6 +73,8 @@ export class GiWorld {
   readonly settings: GiWorldSettings;
   private sdf: GiSdfWorld | null = null;
   private clipmap: GiSdfClipmap | null = null;
+  /** GI P3-S1 surface cache (cards); no shading consumer yet. */
+  private cards: GiSurfaceCache | null = null;
   private creating: Promise<void> | null = null;
   private lighting: GiWorldLighting | null = null;
   private readonly retiredLighting = new Set<GiWorldLighting>();
@@ -133,6 +137,11 @@ export class GiWorld {
     return this.sdf;
   }
 
+  /** The surface cache (GI P3-S1), once created. */
+  get surfaceCache(): GiSurfaceCache | null {
+    return this.cards;
+  }
+
   get worldLighting(): GiWorldLighting | null {
     return this.lighting;
   }
@@ -193,17 +202,21 @@ export class GiWorld {
     if (this.sdf !== null && this.clipmap !== null) return;
     this.creating ??= (async () => {
       const sdf = new GiSdfWorld(this.device, this.sdfSettings, this.accounting);
+      let cards: GiSurfaceCache | null = null;
       try {
+        // GI P3-S1: over its byte ceiling the constructor throws RangeError -> GI inactive (L1).
+        cards = new GiSurfaceCache(this.device, GI_CARD_ATLAS_TIERS.performance, this.accounting);
         const clipmap = await GiSdfClipmap.create(this.device, this.settings, this.accounting);
         if (this.stopped) {
-          await Promise.all([sdf.retire(), clipmap.retire()]);
+          await Promise.all([sdf.retire(), clipmap.retire(), cards.retire()]);
           return;
         }
         clipmap.setAtlas(sdf.settings.atlas.bricks);
         this.sdf = sdf;
         this.clipmap = clipmap;
+        this.cards = cards;
       } catch (error) {
-        await sdf.retire();
+        await Promise.all([sdf.retire(), cards?.retire()]);
         throw error;
       }
     })().finally(() => {
@@ -249,6 +262,12 @@ export class GiWorld {
       geometry: { origins, settings: this.settings, camera: this.camera }
     });
     if (!planned || this.stopped) return false;
+    // GI P3-S1: card admission / eviction in the same batch as the SDF plan (host only).
+    const planInput = sdf.preparedPlanInput;
+    const cards = this.surfaceCache;
+    if (planInput !== null && cards !== null) {
+      cards.prepare({ assets: planInput.assets, instances: planInput.instances, camera: this.camera });
+    }
     sdf.retainProducts(input.products.map((product) => giSdfWorldProduct(product).key));
     this.lastOrigins = originsKey(origins);
     this.lastSceneRevision = sceneRevision;
@@ -285,6 +304,7 @@ export class GiWorld {
     const clipmap = this.clipmap;
     if (sdf === null || clipmap === null) return;
     sdf.encode(command);
+    this.cards?.encode(command);
     const publication = sdf.publication;
     const bindings = sdf.bindings();
     if (publication === null || bindings === null) return;
@@ -374,6 +394,7 @@ export class GiWorld {
   get allocatedBytes(): number {
     let bytes = (this.sdf?.byteLength ?? 0) + (this.clipmap?.byteLength ?? 0) + (this.lighting?.byteLength ?? 0);
     if (this.sdf !== null) bytes += this.sdf.evidence().atlasBytes;
+    if (this.cards !== null) bytes += this.cards.byteLength + this.cards.textureBytes;
     for (const owner of this.retiredLighting) bytes += owner.byteLength;
     return bytes;
   }
@@ -383,9 +404,10 @@ export class GiWorld {
     if (!this.stopped) {
       this.stopped = true;
       await this.creating?.catch(() => undefined);
-      const owners = [this.sdf, this.clipmap, this.lighting].filter((owner) => owner !== null);
+      const owners = [this.sdf, this.clipmap, this.lighting, this.cards].filter((owner) => owner !== null);
       this.sdf = null;
       this.clipmap = null;
+      this.cards = null;
       this.lighting = null;
       for (const owner of owners) {
         const retirement = owner!.retire();

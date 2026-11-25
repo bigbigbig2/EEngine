@@ -515,7 +515,9 @@ export class GiRenderer {
       capturePasses: 1,
       frameDispatches: 1 + GI_WORLD_LIGHTING_STAGES.length + GI_SCREEN_STAGES.length + 1,
       prepare: evidence,
-      sdf: world?.sdfWorld?.evidence() ?? null
+      sdf: world?.sdfWorld?.evidence() ?? null,
+      // GI P3-S1: surface cache cards / coverage / bytes (no shading consumer yet).
+      surfaceCache: world?.surfaceCache?.evidence() ?? null
     });
   }
 

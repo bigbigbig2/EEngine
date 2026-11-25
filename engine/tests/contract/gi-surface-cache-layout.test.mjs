@@ -17,7 +17,7 @@ test("GI surface cache: tiers, pages and admitted bytes", () => {
   assert.equal(giCardAtlasPages(GI_CARD_ATLAS_TIERS.performance), 256);
   assert.equal(giCardAtlasPages(GI_CARD_ATLAS_TIERS.quality), 1024);
   // 2048^2 x 16 B + 16k x 64 B card table.
-  assert.equal(giCardAtlasBytes(GI_CARD_ATLAS_TIERS.performance), 2048 * 2048 * 16 + 16384 * 64);
+  assert.equal(giCardAtlasBytes(GI_CARD_ATLAS_TIERS.performance), 2048 * 2048 * 16 + 16384 * 64 + 65536 * 8);
 });
 
 test("GI surface cache: allocator packs buddies, never overlaps, and frees exactly", () => {

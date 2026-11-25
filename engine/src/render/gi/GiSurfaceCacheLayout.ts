@@ -22,6 +22,9 @@ export const GI_CARD_MAX_TEXELS = 128;
 export const GI_CARD_RECORD_BYTES = 64;
 export const GI_CARD_MAX_CARDS = 16384;
 export const GI_CARD_MAX_PER_PRODUCT = 64;
+/** SDF instances the instance -> card side table covers (firstCard, cardCount: 8 B each). */
+export const GI_CARD_MAX_INSTANCES = 65536;
+export const GI_CARD_INSTANCE_RANGE_BYTES = 8;
 export const GI_CARD_CLUSTER_METRES = 4;
 /** A direction whose projected brick coverage is below this ratio gets no card. */
 export const GI_CARD_MIN_COVERAGE = 0.05;
@@ -47,9 +50,13 @@ export function giCardAtlasPages(tier: GiCardAtlasTier): number {
   return perAxis * perAxis;
 }
 
-/** Texture bytes of a tier plus the card table: the owner's admitted byte ceiling. */
+/** Texture bytes of a tier plus the card table and instance side table: the owner's byte ceiling. */
 export function giCardAtlasBytes(tier: GiCardAtlasTier): number {
-  return tier.size * tier.size * GI_CARD_TEXEL_BYTES + GI_CARD_MAX_CARDS * GI_CARD_RECORD_BYTES;
+  return (
+    tier.size * tier.size * GI_CARD_TEXEL_BYTES +
+    GI_CARD_MAX_CARDS * GI_CARD_RECORD_BYTES +
+    GI_CARD_MAX_INSTANCES * GI_CARD_INSTANCE_RANGE_BYTES
+  );
 }
 
 export interface GiCardRect {

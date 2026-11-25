@@ -252,6 +252,12 @@ export class GiSdfWorld extends GiGpuOwner {
     return this.#plan !== null;
   }
 
+  /** Assets and instances of the plan waiting for encode() (GI P3-S1: card admission). */
+  get preparedPlanInput(): { readonly assets: readonly GiSdfAssetInput[]; readonly instances: readonly GiSdfInstanceInput[] } | null {
+    const plan = this.#plan;
+    return plan === null ? null : { assets: plan.assets, instances: plan.instances };
+  }
+
   /** A Product SDF settled since the last plan: planning again adds it. */
   get sourcesChanged(): boolean {
     return this.#sourcesChanged;
