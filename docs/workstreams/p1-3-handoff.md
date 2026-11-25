@@ -110,3 +110,12 @@
 - 81d7eb06：WebGeometryCookerAbiTest kTestAbiVersion 12→14，canonical/recipe fixture 摘要更新（两者第 8 字节为 ABI 版本字；配方字 76 = V5 步长 log2，fixture 原为 0 不变）。clang+Ninja 原生构建（-UNDEBUG -DNOMINMAX；MSVC 不认 -Wextra）oracle passed。
 - 原生 cooker 按当前源码重建（UPSTREAM_GEOMETRY_SOURCE_DIR=.local/sources/Nyx-bc7e5b1e…）；另以 87d402d7^（e838f02b，DecodedGeometryProduct.cpp 改动前）worktree 构建对照二进制。两者 --pack-format 7 --threads 1 对 glb-web-product-v1.glb（3 文件）与 venice_mask.glb（7 文件，含 5 个 oegpack）输出**逐字节一致**。
 - 下一步：剩余清单 3（grep 20 字/80 B/44 B 残留）。
+
+## 本轮续（03808142 之后）
+
+- d3b6e541：view-geometry-c / view-geometry-group-extent oracle 夹具写死 20 字驻留行与 44 B meshlet 头 → RESIDENT_CLUSTER_WORDS / GEOMETRY_V5_MESHLET_HEADER_BYTES；冻结参考着色器 baseline/masks 经 adaptFrameInstanceAbi 按同一 ABI 增长替换（不改冻结文件）。修前 view-geometry-c FAIL（complete refs 0 !== 1025），修后两者 GPU PASS。
+- 27ba5ac4：web-cook-wasm-artifact 测试迁 ABI 14 + V5 meshlet/顶点解码；修前 4 项新增失败，修后 8/8。
+- 剩余清单 3 grep 结论：其余 `*20` 为 query 段记录步长（GeometryQueryProduct / offline-verifier-oracle / oegpack-v6），`groups*80` 为控制索引组记录步长（GeometryForwardedIndices），均非 ResidentCluster，不改。cooked-cold-start-fastpath 的 44 B 夹具属已知失败清单中的 3 项（V6 夹具，P1-5 随 V6 删除）。
+- 剩余清单 4：compare-offline-semantics、offline-verifier-oracle、geometry-transport-gpu、generate-geometry-transport-gpu、corpus 已实际读 V7（仅以别名沿用 V6 名，改名属 P1-5）。
+- 第 5 步调查（未完成）：cornell 源 glb 本地存在（examples/modules/scgi-cornell-box/assets/source/three-ssgi-cornell.glb，prepare.mjs 经 cook-offline-scene.mjs --vt --fixed 发布到示例目录）；但 `.local/virtual-geometry-rebuild-20261108-01/cornell-01/release` 的原发布命令/配置在仓库中无记录（只有 86350d9b 的 oracle 引用）。venice 的 `.local/p2-research/venice{,-current}` 与 `.local/build/geometry-reconstruction/venice-20261107-01` 均不存在，生成脚本未入库。
+- 未开始：第 5 步重新发布、第 6 步全量验收、第 7 步最终提交。
