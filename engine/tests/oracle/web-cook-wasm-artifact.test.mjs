@@ -17,11 +17,11 @@ const {
 const Module = (await import("../../src/assets/web-cook/wasm/vendor/eengine-web-geometry-cooker.mjs"))
   .default;
 
-test("portable and pthread artifacts bind ABI13 to their actual source/build hashes", async () => {
+test("portable and pthread artifacts bind ABI14 to their actual source/build hashes", async () => {
   for (const profile of ["", "threads/"]) {
     const base = new URL(`../../src/assets/web-cook/wasm/vendor/${profile}`, import.meta.url);
     const receipt = JSON.parse(await readFile(new URL("source.json", base), "utf8"));
-    assert.equal(receipt.abiVersion, 13);
+    assert.equal(receipt.abiVersion, 14);
     assert.equal(receipt.geometryMajor, 5);
     for (const [name, expected] of Object.entries(receipt.hashes)) {
       assert.equal(createHash("sha256").update(await readFile(new URL(name, base))).digest("hex"), expected);
@@ -84,9 +84,10 @@ test("actual cooker query metadata covers every shared meshlet and exact refinem
 });
 
 test("actual WASM lean Product keeps UV seams and two-sided geometry without continuity payload", async () => {
-  const { decodeGroupHeaderV4, decodeMeshletHeaderV4 } = await import(
-    "../../.test-dist/assets/GeometryAbiV4.js"
-  );
+  // V5 keeps the V4 group header bytes; meshlet headers and vertex blocks are V5.
+  const { decodeGroupHeaderV4 } = await import("../../.test-dist/assets/GeometryAbiV4.js");
+  const { GEOMETRY_V5_MESHLET_HEADER_BYTES: MESHLET_BYTES, decodeMeshletHeaderV5, decodeMeshletPositionsV5, decodeVertexFormatV5 } =
+    await import("../../.test-dist/assets/GeometryAbiV5.js");
   const xy = [
       [0, 0],
       [1, 0],
@@ -124,18 +125,19 @@ test("actual WASM lean Product keeps UV seams and two-sided geometry without con
       const group = new DataView(page, offset, length),
         header = decodeGroupHeaderV4(group);
       for (let m = 0; m < header.meshletCount; m++) {
-        const meshlet = decodeMeshletHeaderV4(group, header.meshletHeaderOffset + m * 44);
+        const meshlet = decodeMeshletHeaderV5(group, header.meshletHeaderOffset + m * MESHLET_BYTES);
         const end = Math.ceil((meshlet.triangleByteOffset + meshlet.triangleCount * 3) / 4) * 4;
         if (m + 1 < header.meshletCount) {
-          const next = decodeMeshletHeaderV4(group, header.meshletHeaderOffset + (m + 1) * 44);
+          const next = decodeMeshletHeaderV5(group, header.meshletHeaderOffset + (m + 1) * MESHLET_BYTES);
           assert.equal(next.triangleByteOffset, end);
         } else {
           assert.equal(header.vertexDataOffset, Math.ceil(end / 16) * 16);
         }
         const formats = result.descriptorSections().vertexFormats;
         const format = new DataView(formats.buffer, formats.byteOffset, formats.byteLength);
-        const stride = format.getUint16(header.vertexFormatId * 16, true);
-        const uv = format.getUint8(header.vertexFormatId * 16 + 7);
+        const vertexFormat = decodeVertexFormatV5(format, header.vertexFormatId * 16);
+        const positions = decodeMeshletPositionsV5(group, meshlet, vertexFormat);
+        const uv = meshlet.vertexByteOffset + vertexFormat.uv0Offset * meshlet.vertexCount;
         const { decodeFloat16 } = await import("../../.test-dist/core/Float16.js");
         // Compare packed source wedges directly: UV0 charts differ by exactly 2,
         // while source positions and UV1 match along the shared edge.
@@ -143,8 +145,7 @@ test("actual WASM lean Product keeps UV seams and two-sided geometry without con
           const corners = [];
           for (let c = 0; c < 3; c++) {
             const local = group.getUint8(meshlet.triangleByteOffset + primitive * 3 + c);
-            const at = meshlet.vertexByteOffset + local * 4;
-            corners.push({ x: group.getFloat32(at, true), u: decodeFloat16(group.getUint16(at + uv * meshlet.vertexCount, true)) });
+            corners.push({ x: positions[local * 3], u: decodeFloat16(group.getUint16(uv + local * 4, true)) });
           }
           records.push(corners);
         }
@@ -248,9 +249,10 @@ function hardSeamBoxesCanonical() {
 }
 
 test("coarse LOD reduces real geometry while preserving corner attributes", async () => {
-  const { decodeGroupHeaderV4, decodeMeshletHeaderV4 } = await import(
-    "../../.test-dist/assets/GeometryAbiV4.js"
-  );
+  // V5 keeps the V4 group header bytes; meshlet headers and vertex blocks are V5.
+  const { decodeGroupHeaderV4 } = await import("../../.test-dist/assets/GeometryAbiV4.js");
+  const { GEOMETRY_V5_MESHLET_HEADER_BYTES: MESHLET_BYTES, decodeMeshletHeaderV5, decodeMeshletPositionsV5, decodeVertexFormatV5 } =
+    await import("../../.test-dist/assets/GeometryAbiV5.js");
   const module = await loadArtifact();
   const fixtures = [
     {
@@ -335,24 +337,19 @@ test("coarse LOD reduces real geometry while preserving corner attributes", asyn
           const level = levels.get(header.lodLevel) ?? { triangles: 0, meshlets: 0 };
           level.meshlets += header.meshletCount;
           levels.set(header.lodLevel, level);
-          const stride = formats.getUint16(format, true),
-            positionOffset = formats.getUint8(format + 4),
-            normalOffset = formats.getUint8(format + 5);
+          const vertexFormat = decodeVertexFormatV5(formats, format);
           for (let m = 0; m < header.meshletCount; m++) {
-            const meshlet = decodeMeshletHeaderV4(group, header.meshletHeaderOffset + m * 44);
+            const meshlet = decodeMeshletHeaderV5(group, header.meshletHeaderOffset + m * MESHLET_BYTES);
             level.triangles += meshlet.triangleCount;
+            const positions = decodeMeshletPositionsV5(group, meshlet, vertexFormat);
+            const normals = meshlet.vertexByteOffset + vertexFormat.normalOffset * meshlet.vertexCount;
             for (let t = 0; t < meshlet.triangleCount; t++) {
-              const vertices = [0, 1, 2].map(
-                (c) =>
-                  meshlet.vertexByteOffset + group.getUint8(meshlet.triangleByteOffset + t * 3 + c) * 4,
-              );
-              const p = vertices.map((at) =>
-                [0, 1, 2].map((axis) => group.getFloat32(at + (positionOffset + axis * 4) * meshlet.vertexCount, true)),
-              );
+              const vertices = [0, 1, 2].map((c) => group.getUint8(meshlet.triangleByteOffset + t * 3 + c));
+              const p = vertices.map((local) => [0, 1, 2].map((axis) => positions[local * 3 + axis]));
               const geometric = normalize(cross(subtract(p[1], p[0]), subtract(p[2], p[0])));
-              for (const at of vertices) {
-                let x = Math.max(-1, group.getInt16(at + normalOffset * meshlet.vertexCount, true) / 32767);
-                let y = Math.max(-1, group.getInt16(at + normalOffset * meshlet.vertexCount + 2, true) / 32767);
+              for (const local of vertices) {
+                let x = Math.max(-1, group.getInt16(normals + local * 4, true) / 32767);
+                let y = Math.max(-1, group.getInt16(normals + local * 4 + 2, true) / 32767);
                 const z = 1 - Math.abs(x) - Math.abs(y);
                 if (z < 0) {
                   const oldX = x;
@@ -417,7 +414,7 @@ test("checked-in Web geometry artifact consumes independent canonical windows", 
 test("checked-in Web geometry artifact executes the Product ABI", async () => {
   const module = await loadArtifact();
   assert.equal(module._eengine_web_geometry_cook_abi_version(), WEB_GEOMETRY_COOKER_ABI_VERSION);
-  assert.equal(WEB_GEOMETRY_COOKER_ABI_VERSION, 13);
+  assert.equal(WEB_GEOMETRY_COOKER_ABI_VERSION, 14);
   const result = cookWebGeometryWasmV1(
     module,
     triangleCanonical(),
