@@ -141,3 +141,12 @@ verifies:
 - 写包前检查资产 / 组 / 装配记录；C++ 读包（OegPackWriterV7、DecodedGeometryProduct）与 TS 读包（OegPackV7、decodeAssemblyRecord）拒绝。
 - 证据：vegetation-pack-v7 反例 9→11，资产 / 组位双边报错一致；装配 bit2 只有 TS 手构记录反例，C++ 侧缺带 Assembly 的测试包。
 - 重建原生 cooker 与两份 Web cooker WASM，收据已刷新；check:quick 五项通过。
+
+## 2026-11-25 M2-0-3 V1 资产序号减导入偏移
+
+- 根因：AssemblyDomain.asset 是 §3.11 序号（导入资产在前），AssetToAssembly 按本包资产索引；TS 与 C++ 读包（OegPackWriterV7.cpp）直接用序号索引。DecodedGeometryProduct / AssemblyDag 无此索引。
+- 修复：两侧先减导入资产总数并做越界检查；cook（cli/main.cpp）新写 Assembly 与 AssetToAssembly 表。
+- 复现：回退 TS 修复后带导入的 cell 包正例失败（pass 1 / fail 1），恢复后 2/2。
+- 新增 cell 包装配 bit2 反例，C++ 与 TS 报错一致；F1 反例同步搬 AssetToAssembly 映射。
+- 写包侧 bit2 反例未补：cook 不会产出该位，测试无法从 CLI 构造非法写包输入。
+- WASM 不重建：改动的 C++ 文件不在两份收据 inputs 内，收据仍有效。

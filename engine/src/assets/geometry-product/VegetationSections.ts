@@ -622,6 +622,10 @@ export function validateVegetationReferences(section: VegetationSection, limits:
   for (const assembly of assetToAssembly) {
     check(assembly === VEGETATION_INVALID_ID || assembly < assemblies.length, "asset maps to a missing assembly");
   }
+  // §3.11 asset ordinal space: imported packs' assets (import order), then this pack's assets.
+  // AssetToAssembly is indexed by local asset, domain.asset is an ordinal (M2-0-3, V1).
+  const importedAssets = section.packImports.reduce((sum, entry) => sum + entry.assetCount, 0);
+  const localOf = (asset: number): number => asset - importedAssets;
   let nextDomain = 0;
   assemblies.forEach((assembly, index) => {
     check(assembly.firstDomain === nextDomain && assembly.domainCount > 0, "assembly domains must be contiguous");
@@ -636,15 +640,13 @@ export function validateVegetationReferences(section: VegetationSection, limits:
       "scatter patches have no impostor (I20)"
     );
     for (let d = assembly.firstDomain; d < assembly.firstDomain + assembly.domainCount; ++d) {
-      check(assetToAssembly[domains[d]!.asset] === index, "domain asset does not map back to its assembly");
+      const local = localOf(domains[d]!.asset);
+      check(local >= 0 && local < assetToAssembly.length && assetToAssembly[local] === index, "domain asset does not map back to its assembly");
     }
   });
   // Decision 24: a pack without Assembly records (current cooker output, e.g. cell packs holding only
   // patch domains) carries bare domains; C++ ValidateOegPackV7File accepts that, so TS does too.
   check(assemblies.length === 0 || nextDomain === domains.length, "every domain belongs to exactly one assembly");
-  // §3.11 asset ordinal space: imported packs' assets (import order), then this pack's assets.
-  const importedAssets = section.packImports.reduce((sum, entry) => sum + entry.assetCount, 0);
-  const localOf = (asset: number): number => asset - importedAssets;
   let nextPart = 0;
   for (const domain of domains) {
     // Domain assets are ordinals too (§3.11, decision 24): they must name one of this pack's own assets.

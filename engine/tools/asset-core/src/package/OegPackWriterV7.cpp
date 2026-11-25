@@ -769,9 +769,12 @@ OegPackV7Summary ValidateOegPackV7File(const std::string& path, bool verifyPages
             check(nextDomain <= nDomain, "assembly domain range exceeds the table");
             check(assembly.impostor == kInvalidId || assembly.impostor < nImpostor, "assembly references a missing impostor");
             check((assembly.flags & kAssemblyScatterPatch) == 0u || assembly.impostor == kInvalidId, "scatter patches have no impostor (I20)");
-            for (std::uint64_t d = assembly.firstDomain; d < std::uint64_t(assembly.firstDomain) + assembly.domainCount; ++d)
-                check(vegetationDomains[std::size_t(d)].asset < nA2A && assetToAssembly[vegetationDomains[std::size_t(d)].asset] == index,
+            // M2-0-3 (V1): AssetToAssembly is indexed by local asset; domain.asset is an ordinal.
+            for (std::uint64_t d = assembly.firstDomain; d < std::uint64_t(assembly.firstDomain) + assembly.domainCount; ++d) {
+                const auto local = std::int64_t(vegetationDomains[std::size_t(d)].asset) - std::int64_t(importedAssets);
+                check(local >= 0 && local < std::int64_t(nA2A) && assetToAssembly[std::size_t(local)] == index,
                       "domain asset does not map back to its assembly");
+            }
         }
         check(nAssembly == 0u || nextDomain == nDomain, "every domain belongs to exactly one assembly");
         std::uint64_t nextPart = 0u;

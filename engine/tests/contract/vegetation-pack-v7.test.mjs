@@ -377,7 +377,18 @@ test("OEGPACK 7 oracle: C++ and TS agree on species + cell packs and reject §3.
       l.v.setUint32(nodeAt(l, refNodes[0]) + 44, l.u32(domainRecord(l) + 8) << 1, true);
     }],
     "F1 域资产无 AssemblyDomain 记录": [false, "PART_REF domain asset has no AssemblyDomain record", (b, l) => {
-      l.v.setUint32(domainRecord(l), h.assets.findIndex((a) => (a.flags & 6) === 0), true);
+      // Cook now writes AssetToAssembly (M2-0-3): move the mapping with the domain so the structural
+      // "maps back to its assembly" check stays satisfied and the F1 rule is the one that fires.
+      assert.equal(l.table(T_PACK_IMPORT).count, 0, "F1 tamper assumes a pack without imports");
+      const dom = domainRecord(l), oldAsset = l.u32(dom);
+      const newAsset = h.assets.findIndex((a) => (a.flags & 6) === 0);
+      l.v.setUint32(dom, newAsset, true);
+      const a2a = l.table(0);
+      if (a2a.count) {
+        const assembly = l.u32(a2a.base + oldAsset * 4);
+        l.v.setUint32(a2a.base + oldAsset * 4, 0xffffffff, true);
+        l.v.setUint32(a2a.base + newAsset * 4, assembly, true);
+      }
     }],
     "F2 PART_REF 切换误差 ≠ 代理组误差": [false, "PART_REF switch error differs from its PART_PROXY group error", (b, l) => {
       const at = nodeAt(l, refNodes[0]) + 40;
@@ -426,6 +437,28 @@ test("OEGPACK 7 oracle: C++ and TS agree on species + cell packs and reject §3.
     ++strictRejected;
   }
   assert.equal(strictRejected, 11);
+
+  // M2-0-3 (V1): cell packs import species, so domain.asset is an ordinal (imported first) while
+  // AssetToAssembly is indexed by local asset. Positive above covers it; here the F8 assembly bit 2
+  // on a real Assembly record is rejected by both readers with the identical text.
+  const T_ASSEMBLY = 1;
+  {
+    const bytes = cellA.bytes.slice(), l = layout(bytes), asm = l.table(T_ASSEMBLY);
+    assert.ok(asm.count > 0, "cell pack has no Assembly record");
+    assert.ok(l.table(T_PACK_IMPORT).count > 0, "cell pack has no import");
+    const at = asm.base + 46;
+    l.v.setUint16(at, l.v.getUint16(at, true) | 4, true);
+    rehash(bytes);
+    const path = join(out, "corrupt-m203-assembly-bit2.oegpack");
+    writeFileSync(path, bytes);
+    const cppMsg = cliReject(path, true, [speciesPath]);
+    assert.ok(cppMsg !== null, "C++ accepts assembly reserved bit 2");
+    const cppLine = /eengine-asset-cooker: (.*)/.exec(cppMsg)?.[1]?.trim();
+    const tsMsg = await openOegPackV7(memory(bytes), { imports: [memory(original)] }).then(() => null, (e) => String(e?.message ?? e));
+    console.log(`[oracle-msg] M2-0-3 F8 装配保留位 bit2\n  CPP: ${cppLine}\n  TS: ${tsMsg}`);
+    assert.equal(tsMsg, "Vegetation section: assembly reserved flag bit 2 must be zero");
+    assert.equal(cppLine, tsMsg);
+  }
 });
 
 test("M2-0-2 F8: assembly reserved flag bit 2 (former hasVoxel) must be zero", () => {

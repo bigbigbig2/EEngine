@@ -325,6 +325,9 @@ int RunVegetationAssembly(const std::string& jobPath, const std::string& outDir,
         std::vector<CookedAssetV5> assets;  // parts first (slot order), then merged parts / domains
         std::vector<AssemblyDomainV5> domains;
         std::vector<PartInstanceV5> instances;
+        // M2-0-3: one Assembly record per job assembly / patch with domains in this pack (§3.7).
+        std::vector<AssemblyRecordV5> assemblies;
+        std::vector<std::size_t> assemblySource;
     };
     // §3.11 split (decision 21): `pack` is the species pack (parts, merged parts, tree domains and
     // patches without a cell); cellPacks[c] holds only cell c's patch domains. Cell-pack domain asset
@@ -406,6 +409,16 @@ int RunVegetationAssembly(const std::string& jobPath, const std::string& outDir,
                 // Parts (also merged ones) always live in the species pack; a cell patch domain goes to its cell pack.
                 PackState& target = assembly.cell >= 0 ? cellPacks[std::uint32_t(assembly.cell)] : *pack;
                 AssemblyDomainV5 record{std::uint32_t(target.assets.size()), std::uint32_t(target.instances.size()), std::uint32_t(parts2.instances.size()), material};
+                if (target.assemblySource.empty() || target.assemblySource.back() != a) {
+                    AssemblyRecordV5 assemblyRecord{};
+                    assemblyRecord.firstDomain = std::uint32_t(target.domains.size());
+                    assemblyRecord.flags = assembly.patch ? std::uint16_t(kAssemblyScatterPatch) : std::uint16_t(0u);
+                    assemblyRecord.impostor = kInvalidId;
+                    assemblyRecord.lodScale = 1.0f;
+                    target.assemblies.push_back(assemblyRecord);
+                    target.assemblySource.push_back(a);
+                }
+                ++target.assemblies.back().domainCount;
                 target.domains.push_back(record);
                 target.assets.push_back(std::move(domainAsset));
                 for (std::size_t i = 0u; i < parts2.instances.size(); ++i) {
@@ -447,15 +460,32 @@ int RunVegetationAssembly(const std::string& jobPath, const std::string& outDir,
         const auto writeOne = [&](const std::string& dir, PackState& state, const std::vector<PackImportV5>& imports,
                                   const std::vector<std::string>& importPaths) {
             // Vegetation section (§3.7): directory + AssemblyDomain table; the writer owns tables 3 / 11 / 12.
-            const std::uint64_t domainOffset = kVegetationDirectoryBytesV5;
+            // M2-0-3: + AssetToAssembly (local asset -> Assembly) and Assembly tables. Domain assets are
+            // ordinals (imported assets first, §3.11), AssetToAssembly is indexed by local asset.
+            std::uint64_t importedAssets = 0u;
+            for (const auto& imp : imports) importedAssets += imp.assetCount;
+            std::vector<std::uint32_t> assetToAssembly;
+            if (!state.assemblies.empty()) {
+                assetToAssembly.assign(state.assets.size(), kInvalidId);
+                for (std::uint32_t a = 0u; a < state.assemblies.size(); ++a)
+                    for (std::uint32_t d = state.assemblies[a].firstDomain; d < state.assemblies[a].firstDomain + state.assemblies[a].domainCount; ++d)
+                        assetToAssembly.at(std::size_t(state.domains[d].asset - importedAssets)) = a;
+            }
+            const std::uint64_t a2aOffset = kVegetationDirectoryBytesV5;
+            const std::uint64_t assemblyOffset = align16(a2aOffset + assetToAssembly.size() * sizeof(std::uint32_t));
+            const std::uint64_t domainOffset = align16(assemblyOffset + state.assemblies.size() * sizeof(AssemblyRecordV5));
             VegetationPackInputV7 vegetation;
             auto& section = vegetation.section;
             section.assign(std::size_t(align16(domainOffset + state.domains.size() * sizeof(AssemblyDomainV5))), 0u);
             for (std::uint32_t t = 0u; t < kVegetationTableCountV5; ++t) {
                 VegetationTableEntryV5 entry{0u, 0u, kVegetationTableStrideV5[t]};
                 if (t == kVegetationAssemblyDomain && !state.domains.empty()) { entry.offset = domainOffset; entry.count = std::uint32_t(state.domains.size()); }
+                if (t == kVegetationAssetToAssembly && !assetToAssembly.empty()) { entry.offset = a2aOffset; entry.count = std::uint32_t(assetToAssembly.size()); }
+                if (t == kVegetationAssembly && !state.assemblies.empty()) { entry.offset = assemblyOffset; entry.count = std::uint32_t(state.assemblies.size()); }
                 std::memcpy(section.data() + t * sizeof(entry), &entry, sizeof(entry));
             }
+            if (!assetToAssembly.empty()) std::memcpy(section.data() + a2aOffset, assetToAssembly.data(), assetToAssembly.size() * sizeof(std::uint32_t));
+            if (!state.assemblies.empty()) std::memcpy(section.data() + assemblyOffset, state.assemblies.data(), state.assemblies.size() * sizeof(AssemblyRecordV5));
             if (!state.domains.empty()) std::memcpy(section.data() + domainOffset, state.domains.data(), state.domains.size() * sizeof(AssemblyDomainV5));
             vegetation.partInstances = state.instances;
             vegetation.imports = imports;
