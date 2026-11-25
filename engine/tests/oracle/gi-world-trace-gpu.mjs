@@ -247,5 +247,104 @@ export async function runGiWorldTraceGpu(device) {
   check(graze <= hits * 0.05, `grazing hits without an analytic intersection stay rare (${graze}/${hits})`);
   check(hits > 500 && misses > 200 && fallbacks > 50, `fixture covers hits ${hits}, misses ${misses}, fallbacks ${fallbacks}`);
   for (const buffer of [params, field, rows, rayBuffer, results, staging]) buffer.destroy();
-  return { rays: rays.length, agree, hits, misses, exhausted, fallbacks, clearMisses, graze, maxBehind, maxHitDistance };
+  const slit = await slitTrace(device, pipeline, settings, origins);
+  return { slit, rays: rays.length, agree, hits, misses, exhausted, fallbacks, clearMisses, graze, maxBehind, maxHitDistance };
+}
+
+// T2/T3: two parallel plates (each 0.4 m thick) with a gap of 3 finest voxels, a back
+// wall at x = 3. Rays run down the gap and must reach the wall (a coarse level reading
+// d < v there would seal it). With a small step budget the same rays exhaust; the
+// continued trace (gi_world_trace_continued) resumes them one level coarser.
+async function slitTrace(device, defaultPipeline, settings, origins) {
+  const v0 = settings.baseVoxelSize;
+  const gap = 3 * v0;
+  const half = gap / 2;
+  // Gap centred on a level-0 voxel centre: interpolated d there is 1.5 v (the hit test is d < v).
+  const zc = 0.5 * v0;
+  const BACK_X = 3.0;
+  const slab = (z, lo, hi) => (z < lo ? lo - z : z > hi ? z - hi : 0);
+  const distance = (p) => Math.min(slab(p[2], zc + half, zc + half + 0.4), slab(p[2], zc - half - 0.4, zc - half), Math.abs(p[0] - BACK_X));
+  const host = syntheticClipmap(settings, origins, distance, new Set());
+  const random = lcg(0x511d);
+  const rays = [];
+  while (rays.length < 512) {
+    const origin = [-2 + random() * 0.5, (random() * 2 - 1) * 2, zc + (random() * 2 - 1) * 0.05 * v0];
+    const dy = (random() * 2 - 1) * 0.3;
+    const dz = 0; // in the gap plane: corners off it mix in the plate-adjacent voxels
+    const n = Math.hypot(1, dy, dz);
+    const direction = [1 / n, dy / n, dz / n];
+    const truth = (BACK_X - origin[0]) / direction[0];
+    const at = null;
+    const zAt = origin[2] + direction[2] * truth;
+    if (Math.abs(zAt - zc) > 0.05 * v0) continue;
+    rays.push({ origin, direction, truth });
+  }
+  const make = (bytes, usage) => {
+    const buffer = device.createBuffer({ size: Math.max(16, bytes.byteLength), usage: usage | GPUBufferUsage.COPY_DST });
+    device.queue.writeBuffer(buffer, 0, bytes);
+    return buffer;
+  };
+  const field = make(host.field, GPUBufferUsage.STORAGE);
+  const rowBuffer = make(new Uint32Array(host.rows.buffer), GPUBufferUsage.STORAGE);
+  const rayWords = new Float32Array(rays.length * 8);
+  rays.forEach((ray, i) => rayWords.set([...ray.origin, 20, ...ray.direction, 0], i * 8));
+  const rayBuffer = make(rayWords, GPUBufferUsage.STORAGE);
+  const code = giWorldTraceBatchWgsl().replace("gi_world_trace(ray.origin.xyz", "gi_world_trace_continued(ray.origin.xyz");
+  check(code.includes("= gi_world_trace_continued(ray.origin.xyz"), "slit: continued batch kernel");
+  const continuedPipeline = await device.createComputePipelineAsync({ layout: "auto", compute: { module: device.createShaderModule({ code }), entryPoint: "gi_trace_batch" } });
+  const run = async (pipeline, traceSteps) => {
+    const params = make(new Uint8Array(encodeGiWorldParams({ levels: settings.levels, bricksPerAxis: settings.logicalBricksPerAxis, traceSteps, serial: 1, baseVoxelSize: v0, radianceScale: 1, origins })), GPUBufferUsage.UNIFORM);
+    const results = device.createBuffer({ size: rays.length * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+    const staging = device.createBuffer({ size: rays.length * 16, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+    const encoder = device.createCommandEncoder();
+    const pass = encoder.beginComputePass();
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: params } }, { binding: 1, resource: { buffer: field } }, { binding: 2, resource: { buffer: rowBuffer } }] }));
+    pass.setBindGroup(1, device.createBindGroup({ layout: pipeline.getBindGroupLayout(1), entries: [{ binding: 0, resource: { buffer: rayBuffer } }, { binding: 1, resource: { buffer: results } }] }));
+    pass.dispatchWorkgroups(Math.ceil(rays.length / 64));
+    pass.end();
+    encoder.copyBufferToBuffer(results, 0, staging, 0, staging.size);
+    device.queue.submit([encoder.finish()]);
+    await staging.mapAsync(GPUMapMode.READ);
+    const out = new Uint32Array(staging.getMappedRange().slice(0));
+    staging.unmap();
+    for (const buffer of [params, results, staging]) buffer.destroy();
+    const outF = new Float32Array(out.buffer);
+    let hits = 0, exhausted = 0, sealed = 0, maxError = 0, maxAlong = 0, steps = 0;
+    const worst = [];
+    rays.forEach((ray, i) => {
+      const status = out[i * 4] & 255;
+      const level = (out[i * 4] >> 8) & 255;
+      const t = outF[i * 4 + 2];
+      steps += out[i * 4 + 1];
+      if (status === EXHAUSTED) exhausted++;
+      if (status !== HIT) return;
+      hits++;
+      // Same measure as the main T2 gate: distance of the hit point to the surface, in voxels
+      // of its level (along-ray |t - truth| also reported: it grows by 1/cos for oblique rays).
+      const at = ray.origin.map((value, axis) => value + ray.direction[axis] * t);
+      const error = distance(at) / (v0 * 2 ** level);
+      maxAlong = Math.max(maxAlong, Math.abs(t - ray.truth) / (v0 * 2 ** level));
+      if (t < ray.truth - 2 * v0 * 2 ** level) {
+        sealed++;
+        if (worst.length < 4) worst.push({ i, level, t: +t.toFixed(3), truth: +ray.truth.toFixed(3) });
+      } else {
+        if (error > maxError && worst.length < 4) worst.push({ i, level, t: +t.toFixed(4), truth: +ray.truth.toFixed(4), z: +at[2].toFixed(4), error: +error.toFixed(4), steps: out[i * 4 + 1] });
+        maxError = Math.max(maxError, error);
+      }
+    });
+    return { traceSteps, hits, exhausted, exhaustedFraction: exhausted / rays.length, sealed, maxError, maxAlong, meanSteps: steps / rays.length, worst };
+  };
+  const full = await run(defaultPipeline, 96);
+  const before = await run(defaultPipeline, 24);
+  const after = await run(continuedPipeline, 24);
+  for (const buffer of [field, rowBuffer, rayBuffer]) buffer.destroy();
+  const result = { rays: rays.length, gapVoxels: gap / v0, full, before, after };
+  check(full.hits === rays.length && full.sealed === 0, `slit: every ray down the gap reaches the back wall (${JSON.stringify(full)})`);
+  check(full.maxError <= 1.1, `slit: hit.t within 1.1 voxels of the wall (max ${full.maxError.toFixed(3)}): ${JSON.stringify(result)}`);
+  check(before.exhausted > rays.length * 0.5, `slit: a 24-step budget exhausts most rays (${JSON.stringify(before)})`);
+  check(after.exhaustedFraction < before.exhaustedFraction, `slit: continuation resolves exhausted rays (${JSON.stringify(result)})`);
+  check(after.sealed === 0, `slit: continued rays are not sealed by the coarser level (${JSON.stringify(after)})`);
+  check(after.maxError <= 1.1, `slit: continued hit.t within 1.1 voxels of their level (${JSON.stringify(after)})`);
+  return result;
 }
