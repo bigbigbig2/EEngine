@@ -119,3 +119,11 @@
 - 剩余清单 4：compare-offline-semantics、offline-verifier-oracle、geometry-transport-gpu、generate-geometry-transport-gpu、corpus 已实际读 V7（仅以别名沿用 V6 名，改名属 P1-5）。
 - 第 5 步调查（未完成）：cornell 源 glb 本地存在（examples/modules/scgi-cornell-box/assets/source/three-ssgi-cornell.glb，prepare.mjs 经 cook-offline-scene.mjs --vt --fixed 发布到示例目录）；但 `.local/virtual-geometry-rebuild-20261108-01/cornell-01/release` 的原发布命令/配置在仓库中无记录（只有 86350d9b 的 oracle 引用）。venice 的 `.local/p2-research/venice{,-current}` 与 `.local/build/geometry-reconstruction/venice-20261107-01` 均不存在，生成脚本未入库。
 - 未开始：第 5 步重新发布、第 6 步全量验收、第 7 步最终提交。
+
+## 本轮（b962192e 之后）cornell-01 重新发布 —— 剩余清单 3 完成
+
+- 发布命令（与 prepare.mjs 同一路径，cook-offline-scene.mjs --vt --fixed，原生 cooker 默认 packFormat 7；原命令未入库，以此为准）：
+  `node engine/tools/cook-offline-scene.mjs examples/modules/scgi-cornell-box/assets/source/three-ssgi-cornell.glb .local/virtual-geometry-rebuild-20261108-01/cornell-01/cook 1 --vt --fixed`
+  `node --input-type=module -e "import {publishScenePackage} from './engine/tools/extreme-web-asset/scene-package.mjs'; console.log(JSON.stringify(await publishScenePackage('.local/virtual-geometry-rebuild-20261108-01/cornell-01/cook','.local/virtual-geometry-rebuild-20261108-01/cornell-01/release')))"`
+- 源 sha256 5b942148…0074，releaseId eb89e33f…a510f，61 products / 71 files / 122029 B。.local/ 已在 .gitignore。
+- GPU oracle geometry-reconstruction-cornell（nvidia turing）：**PASS**，断言未改；4 个阶段 geometryStatus 0，litPixels 52224/40188/52224/52224。
