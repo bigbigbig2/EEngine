@@ -158,6 +158,11 @@ fn gi_sdf_instance_distance(index: u32, p: vec3f, level: u32) -> f32 {
     let beyond = local - clamp(local, bounds_low.xyz, bounds_high.xyz);
     bounds = select(length(beyond) * info.y, length(beyond * axis), orthogonal);
   }
+  // W3 (proved, kept): q is the projection of p on the convex box and every surface s is in it,
+  // so the angle at q is obtuse: |p-s|^2 >= |p-q|^2 + |q-s|^2 >= out^2 + near^2 (d(q) <= |q-s|).
+  // Orthogonal columns keep the box a world oriented box (q its world projection); otherwise
+  // |A x| >= smallest singular value x |x| scales both terms. A surface on the box face has
+  // d(q) <= |q-s|, so it does not overshoot either.
   return max(sqrt(out * out + near * near), bounds);
 }
 
