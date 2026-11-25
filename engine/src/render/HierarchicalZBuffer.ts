@@ -19,7 +19,6 @@ export { hzbMipLevelCount } from "./HzbReference.js";
 
 const HZB_FORMAT: GPUTextureFormat = "rg16float";
 const HZB_FORMAT_REVISION = 3;
-const HZB_COMPUTE_PASSES_PER_BUILD = 1;
 const SOURCE_REGION_BYTES = 16;
 
 const FROM_DEPTH_GROUP: GPUBindGroupLayoutDescriptor = {

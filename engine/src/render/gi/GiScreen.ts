@@ -272,11 +272,6 @@ function screenPipelines(lighting: GiWorldLighting): Promise<ScreenPipelines> {
   return pending;
 }
 
-/** Warm the screen pipelines of a lighting owner's environment variant. */
-function prepareGiScreenPipelines(lighting: GiWorldLighting): Promise<void> {
-  return screenPipelines(lighting).then(() => undefined);
-}
-
 interface GiScreenCamera {
   readonly position: readonly [number, number, number];
   readonly forward: readonly [number, number, number];

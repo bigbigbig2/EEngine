@@ -17,23 +17,3 @@ export interface VsmAllocationFrame {
 export function virtualEntryCount(capabilities: VsmCapabilities): number {
   return capabilities.virtualEntryCount;
 }
-
-function allocationRecordCapacity(capabilities: VsmCapabilities): number {
-  return capabilities.residentSlots;
-}
-
-function requireResidencyBuffers(resources: VsmResources): {
-  pageTable: GPUBuffer;
-  metaTable: GPUBuffer;
-  allocation: GPUBuffer;
-  overflowCounters: GPUBuffer;
-} {
-  const pageTable = resources.pageTable;
-  const metaTable = resources.metaTable;
-  const allocation = resources.allocation;
-  const overflowCounters = resources.overflowCounters;
-  if (!pageTable || !metaTable || !allocation || !overflowCounters) {
-    throw new Error("VSM residency buffers are unavailable for the negotiated profile");
-  }
-  return { pageTable, metaTable, allocation, overflowCounters };
-}

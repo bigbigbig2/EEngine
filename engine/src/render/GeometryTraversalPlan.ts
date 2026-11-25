@@ -11,14 +11,6 @@ import {
   hierarchyNodeIsGroupV4,
   hierarchyNodeMeshletCountV4
 } from "../assets/GeometryAbiV4.js";
-
-interface GeometryTraversalSeed {
-  readonly instance: number;
-  readonly geometry: number;
-  readonly node: number;
-  readonly upperBound: number;
-  readonly nodeBound: number;
-}
 export interface GeometryTraversalBatch {
   readonly first: number;
   readonly count: number;

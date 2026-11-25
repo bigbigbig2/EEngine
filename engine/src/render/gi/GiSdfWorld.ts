@@ -594,12 +594,6 @@ export class GiSdfWorld extends GiGpuOwner {
   }
 }
 
-/** Record sizes, re-exported for binding layouts (P2-3). */
-const GI_SDF_RECORD_BYTES = Object.freeze({
-  asset: GI_SDF_ASSET_RECORD_BYTES,
-  instance: GI_SDF_INSTANCE_RECORD_BYTES
-});
-
 /** Minimal view of a resident Product (VirtualGeometryResidency) the SDF world needs. */
 interface GiSdfResidentProduct {
   readonly descriptor: {

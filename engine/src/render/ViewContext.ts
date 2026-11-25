@@ -198,5 +198,3 @@ export class GPUViewContext {
     this.hierarchical_z_buffer.destroy();
   }
 }
-
-type ViewHandle = GPUViewContext;

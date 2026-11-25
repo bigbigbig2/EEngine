@@ -4,11 +4,6 @@ import {
   sanitizeReverseZDepth,
   type HzbLevel,
 } from "./HzbReference.js";
-/** Historical CPU reference only. Production uses ViewGeometryExecution's
- * subtree continuations and same-frame recovery against the current HZB. */
-const CURRENT_HZB_LATE_RECHECK_ABI_VERSION = 1;
-const CURRENT_HZB_LATE_RECHECK_RECORD_STRIDE = 32;
-const CURRENT_HZB_LATE_RECHECK_HEADER_STRIDE = 32;
 const CURRENT_HZB_LATE_RECHECK_MAX_CAPACITY = 65_536;
 
 export const CURRENT_HZB_LATE_RECHECK_FLAGS = Object.freeze({
@@ -132,16 +127,6 @@ export function recheckCurrentHzbCandidates(
     imageParity: imageParity ? "preserved" : "unknown",
     records: Object.freeze(retained),
   });
-}
-
-function candidateOccludedByCurrentHzb(
-  candidate: CurrentHzbLateRecheckCandidate,
-  view: CurrentHzbLateRecheckView,
-  epsilon = 1e-6,
-): boolean {
-  validateView(view);
-  if (!validCandidate(candidate)) return false;
-  return candidateOccluded(candidate, view, epsilon);
 }
 
 function candidateOccluded(

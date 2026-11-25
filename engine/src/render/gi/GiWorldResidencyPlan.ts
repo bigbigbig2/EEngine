@@ -113,10 +113,3 @@ export function giScrolledRows(previous: GiLevelOrigins | null, next: GiLevelOri
   }
   return rows;
 }
-
-/** Chebyshev distance of a window cell from the window centre, in bricks
- * (0 for the central cells, `half - 1` for the boundary shell). */
-function giWindowDistance(local: GiLevelOrigin, dimension: number): number {
-  const half = Math.floor(dimension / 2);
-  return Math.max(...local.map((offset) => Math.max(offset - half, half - 1 - offset)));
-}

@@ -105,23 +105,6 @@ export interface PreparedPackedVisibility {
   readonly shadowGeometry?: PreparedShadowGeometry | null;
   readonly currentHzbLateRecheck: boolean;
 }
-const PACKED_VISIBILITY_FRAGMENT_EVIDENCE = Object.freeze({
-  submittedFragments: Object.freeze({
-    status: "unsupported" as const,
-    blockerTaskId: "WEBGPU-01-PIPELINE-STATISTICS",
-    reason: "The negotiated WebGPU profile has no pipeline-statistics producer"
-  }),
-  usefulFragments: Object.freeze({
-    status: "supported" as const,
-    counter: "shadedPixels",
-    producer: "final VisibilityKey pixel reducer"
-  }),
-  invalidKeys: Object.freeze({
-    status: "supported" as const,
-    counter: "invalidVisibilityKeys",
-    producer: "final VisibilityKey pixel reducer"
-  })
-});
 
 /** Composition over the single new View geometry owner. Stable frames preserve
  * world membership, topology plans, buffers, pipelines and bindings. */

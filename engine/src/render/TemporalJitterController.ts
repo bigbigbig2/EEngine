@@ -63,22 +63,6 @@ export function resolveFrameJitter(
   return temporalEnabled ? taaJitter : ZERO_FRAME_JITTER;
 }
 
-function recommendedTaaJitterSequenceSize(
-  renderWidth: number,
-  renderHeight: number,
-  outputWidth: number,
-  outputHeight: number,
-): number {
-  const ratio = Math.max(1, outputWidth / Math.max(1, renderWidth));
-  const normalized = Math.min(1, Math.max(0, ratio - 1));
-  const base = 16 + (4 - 16) * normalized;
-  const areaRatio = Math.max(
-    1,
-    (outputWidth / Math.max(1, renderWidth)) * (outputHeight / Math.max(1, renderHeight)),
-  );
-  return Math.ceil(base * areaRatio);
-}
-
 function radicalInverse(base: number, index: number): number {
   let value = 0;
   let inverse = 1;

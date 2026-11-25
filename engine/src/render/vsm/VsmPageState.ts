@@ -37,20 +37,6 @@ export interface VsmMetaEntry {
   readonly owner: number;
 }
 
-interface VsmDemandHeader {
-  readonly fineCount: number;
-  readonly written: number;
-  readonly overflow: number;
-  readonly generation: number;
-}
-
-interface VsmDemandRecord {
-  readonly virtualPage: number;
-  readonly slot: number;
-  readonly worldX: number;
-  readonly worldY: number;
-}
-
 export function vsmEntriesPerClipLevel(pagesPerAxis: number): number {
   if (!Number.isInteger(pagesPerAxis) || pagesPerAxis < 1) {
     throw new RangeError("VSM pages per axis must be positive");
