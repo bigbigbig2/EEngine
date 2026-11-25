@@ -162,7 +162,8 @@ fn native_gi_debug_display(radiance: vec3f) -> vec3f {
   let exposed = max(radiance * settings.camera_position_exposure.w, vec3f(0.0));
   return pow(exposed / (vec3f(1.0) + exposed), vec3f(1.0 / 2.2));
 }
-fn native_gi_debug(ibl_incident: vec3f, gi: vec4f, gi_sky: f32, gi_scale: vec3f, pixel: vec2u, n_dot_v: f32) {
+fn native_gi_debug(ibl_incident: vec3f, gi: vec4f, gi_visibility: vec4f, gi_scale: vec3f, pixel: vec2u, n_dot_v: f32) {
+  let gi_sky = gi_visibility.r;
   let valid = gi.a > 0.0;
   let shade = 0.35 + 0.65 * n_dot_v;
   switch settings.source_payload.z {
@@ -182,18 +183,18 @@ fn native_gi_debug(ibl_incident: vec3f, gi: vec4f, gi_sky: f32, gi_scale: vec3f,
       native_surface_debug_rgb = native_gi_debug_display(ibl_incident);
     }
     case ${NATIVE_SURFACE_DEBUG_MODE.giHistoryReject}u: {
-      let reject = saturate(native_gi_visibility_channels(pixel).g);
+      let reject = saturate(gi_visibility.g);
       native_surface_debug_rgb = mix(vec3f(0.2) * shade, vec3f(1.0, 0.15, 0.05), reject);
     }
     case ${NATIVE_SURFACE_DEBUG_MODE.giCachedRays}u: {
       // Red: rays of the nearest probe that read the brick radiance cache (step budget
       // exhausted; 1/3 of them = full red); 3 bits above the 5-bit pixel history (W7 F3).
-      let cached = f32(u32(round(native_gi_visibility_channels(pixel).b * 255.0)) >> 5u) / 7.0;
+      let cached = f32(u32(round(gi_visibility.b * 255.0)) >> 5u) / 7.0;
       native_surface_debug_rgb = mix(vec3f(0.25) * shade, vec3f(1.0, 0.1, 0.05), cached);
     }
     case ${NATIVE_SURFACE_DEBUG_MODE.giProbeConfidence}u: {
       // Green: settled probes (full history); orange to red: fresh probes.
-      let confidence = saturate(native_gi_visibility_channels(pixel).a);
+      let confidence = saturate(gi_visibility.a);
       let fresh = mix(vec3f(1.0, 0.1, 0.05), vec3f(1.0, 0.75, 0.1), smoothstep(0.0, 0.5, confidence));
       native_surface_debug_rgb = mix(fresh, vec3f(0.15, 0.8, 0.3), smoothstep(0.5, 1.0, confidence)) * shade;
     }
@@ -218,16 +219,19 @@ const NATIVE_GI_DIFFUSE_WGSL = /* wgsl */ `
 // no estimate (neutral texture, world fallback, sky pixels). A half-extent
 // texel is chosen by the same depth match as D (its a = view depth), so a thin
 // edge pixel never inherits a sky / background texel's unoccluded 1.
-fn native_gi_sky_visibility(pixel: vec2u, view_depth: f32) -> f32 {
+// R3 S3: all four channels come from that one depth-matched texel, so the
+// reactivity (g), cache share (b) and probe confidence (a) of a thin edge pixel
+// match the surface whose r it uses.
+fn native_gi_visibility_texel(pixel: vec2u, view_depth: f32) -> vec4f {
   let size = vec2i(textureDimensions(native_gi_visibility));
   if (size.x <= 1) {
-    return 1.0;
+    return vec4f(1.0, 0.0, 0.0, 1.0);
   }
   if (u32(size.x) >= settings.dimensions.x) {
-    return textureLoad(native_gi_visibility, min(vec2i(pixel), size - vec2i(1)), 0).r;
+    return textureLoad(native_gi_visibility, min(vec2i(pixel), size - vec2i(1)), 0);
   }
   let base = vec2i(floor((vec2f(pixel) + 0.5) * 0.5 - 0.5));
-  var best = textureLoad(native_gi_visibility, min(vec2i(pixel >> vec2u(1u)), size - vec2i(1)), 0).r;
+  var best_at = min(vec2i(pixel >> vec2u(1u)), size - vec2i(1));
   var best_error = 3.0e38;
   for (var y = 0; y <= 1; y++) {
     for (var x = 0; x <= 1; x++) {
@@ -239,11 +243,11 @@ fn native_gi_sky_visibility(pixel: vec2u, view_depth: f32) -> f32 {
       let relative = abs(depth - view_depth) / max(view_depth, 1e-3);
       if (relative < best_error) {
         best_error = relative;
-        best = textureLoad(native_gi_visibility, at, 0).r;
+        best_at = at;
       }
     }
   }
-  return best;
+  return textureLoad(native_gi_visibility, best_at, 0);
 }
 
 // GI history rejection (W6 R3) as TAA reactivity: lets TAA follow D where GI
@@ -253,20 +257,11 @@ const NATIVE_GI_REACTIVE: f32 = 0.25;
 
 // GI world V4: weight of D at probe confidence 0 (the rest is occluded diffuse IBL).
 const NATIVE_GI_FRESH_WEIGHT: f32 = 0.5;
-fn native_gi_reactive(pixel: vec2u) -> f32 {
-  return NATIVE_GI_REACTIVE * native_gi_visibility_channels(pixel).g;
-}
-
-// Nearest visibility texel of a pixel (r sky visibility, g GI reactivity, b packed
-// brick-cache ray share and pixel history length, a probe confidence); neutral
-// without GI.
-fn native_gi_visibility_channels(pixel: vec2u) -> vec4f {
-  let size = vec2i(textureDimensions(native_gi_visibility));
-  if (size.x <= 1) {
-    return vec4f(1.0, 0.0, 0.0, 1.0);
-  }
-  let shift = select(1u, 0u, u32(size.x) >= settings.dimensions.x);
-  return textureLoad(native_gi_visibility, min(vec2i(pixel >> vec2u(shift)), size - vec2i(1)), 0);
+// Visibility texel channels: r sky visibility, g GI reactivity, b packed
+// brick-cache ray share and pixel history length, a probe confidence.
+fn native_gi_reactive(pixel: vec2u, position: vec3f) -> f32 {
+  let view_depth = max(-(settings.view_matrix * vec4f(position, 1.0)).z, 1e-4);
+  return NATIVE_GI_REACTIVE * native_gi_visibility_texel(pixel, view_depth).g;
 }
 
 // Environment specular behind GI occlusion (W6 R2): Lagarde specular occlusion
@@ -774,7 +769,7 @@ fn native_environment(material: StandardMaterial, normal: vec3f, direction: vec3
       : ""
   }
   let irradiance = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, diffuse_direction, 0u);
-  ${gi ? "let gi = native_gi_irradiance(pixel, view_depth);\n  let gi_sky = native_gi_sky_visibility(pixel, view_depth);" : ""}
+  ${gi ? "let gi = native_gi_irradiance(pixel, view_depth);\n  let gi_visibility = native_gi_visibility_texel(pixel, view_depth);\n  let gi_sky = gi_visibility.r;" : ""}
   let reflection = reflect(-direction, normal);
   let environment_radiance = sample_native_environment_atlas(environment_specular, environment_sampler, reflection, material.roughness);
   let radiance = ${gi ? "native_gi_specular(environment_radiance, gi, gi_sky, saturate(dot(normal, direction)), material.roughness)" : "environment_radiance"};
@@ -810,7 +805,7 @@ fn native_environment(material: StandardMaterial, normal: vec3f, direction: vec3
         // disocclusion lean on the occluded sky light, settled ones are pure D)
         // instead of a hard switch; an unsupported texel keeps occluded diffuse IBL.
         `let gi_contact = mix(vec3f(1.0), native_diffuse_multi_bounce(occlusion.screen_visibility, material.diffuse), saturate(bitcast<f32>(settings.source_payload.y)));
-  let gi_weight = select(0.0, mix(NATIVE_GI_FRESH_WEIGHT, 1.0, saturate(native_gi_visibility_channels(pixel).a)), gi.a > 0.0);
+  let gi_weight = select(0.0, mix(NATIVE_GI_FRESH_WEIGHT, 1.0, saturate(gi_visibility.a)), gi.a > 0.0);
   let diffuse = mix(irradiance * material.diffuse * RECIPROCAL_PI * diffuse_ao * gi_sky,
     gi.rgb * material.diffuse * occlusion.material_visibility * gi_contact, gi_weight);`
       : "let diffuse = irradiance * material.diffuse * RECIPROCAL_PI * diffuse_ao;"
@@ -838,7 +833,7 @@ fn native_environment(material: StandardMaterial, normal: vec3f, direction: vec3
   }
   ${
     gi && profile.diagnostic
-      ? "native_gi_debug(irradiance * RECIPROCAL_PI * diffuse_ao, gi, gi_sky, occlusion.material_visibility * gi_contact, pixel, saturate(dot(normal, direction)));"
+      ? "native_gi_debug(irradiance * RECIPROCAL_PI * diffuse_ao, gi, gi_visibility, occlusion.material_visibility * gi_contact, pixel, saturate(dot(normal, direction)));"
       : ""
   }
   if (lighting_mode == 2u) {
@@ -1253,7 +1248,7 @@ ${normalDecl}${tangentDecl}${material}
   const seedSurfaceBlock = profile.finalPixel
     ? /* wgsl */ `seed_surface(pixel, resolved_position, settings.view_matrix, instance_source,
     work, entry, select(select(0.0, 1.0, (raster_flags & 1u) != 0u), 0.5,
-      (raster_flags & ${NATIVE_MATERIAL_HASHED_ALPHA_FLAG}u) != 0u), ${gi ? "native_gi_reactive(pixel)" : "0.0"});`
+      (raster_flags & ${NATIVE_MATERIAL_HASHED_ALPHA_FLAG}u) != 0u), ${gi ? "native_gi_reactive(pixel, resolved_position)" : "0.0"});`
     : "";
   const fastSurfaceVt = !profile.diagnostic;
   const evaluatorSource = program.virtualTextures
