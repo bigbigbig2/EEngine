@@ -160,3 +160,15 @@ pm install 成功（生成的 examples/package-lock.json 与被改写的 yarn.lo
 - **仍待修的新增失败（10 项）**：oegpack-v6「Native OEGPACK6 is deterministic…」（descriptorFromOegPack 现只接 V7 元数据，需改为 V7 包或 V6 描述符入口）；cooked-asset-worker（80 B 驻留行/44 B 夹具）；geometry-product-binary、geometry-product-residency-profile、virtual-geometry-product（V4 顶点格式夹具被 V5 判为非规范）；resident-cluster-capacity ×2（20 字驻留行 → 24 字）；view-geometry-products（44 B meshlet 头 → 56 B）；web-geometry-cooker-abi（fixture 摘要/ABI 14）；web-cook-activation-reserve（错误文本 Noncanonical compact → quantized，需确认语义）。均为夹具未迁 V5，不需放宽断言。
 - vsm-bias：基线 origin/master engine/src 同样无 vsm_sample_page 定义 → 既有问题。
 - 未完成：上述 10 项、test:distribution、25 项 GPU oracle 全量复跑、最终提交。
+
+## 本轮续（78d85279 之后）
+
+- b6da87af：resident-cluster-capacity（20 字 → RESIDENT_CLUSTER_WORDS）与 view-geometry-products（meshlet 头 44 → GEOMETRY_V5_MESHLET_HEADER_BYTES）夹具迁移，6/6、8/8。
+- a9a8163e：web-geometry-cooker-abi 版本字 13→14 并按版本字刷新 canonical / recipe 两项摘要（30ae3ed8…3067、6cd4d7aa…a256，同 81d7eb06 做法），4/4；web-cook-activation-reserve 期望拒绝文本改为 V5 校验器同一拒绝 Noncanonical quantized geometry format，7/7。
+- **剩余新增失败（夹具未迁 V5，下一步具体位置）**：
+  1. virtual-geometry-product.test.mjs 第 18–98 行内联 ixture()：页写入已是 V5（writeTriangleProductPage），但 vertexFormats 仍按 V4 16 B 手写（第 65–74 行）、pageRecords 未写第 24/28 字、schemaVersion 3。改为与 helpers/geometry-product-fixture.mjs 	riangleProductFixture 相同的 ncodeVertexFormatV5(..., geometryVertexFormatV5(3, 0, -10)) 与页记录字段。第 100 行「page-cut corruption」与第 109 行「obsolete U16 / interleaved F32」两项需按 V5 页记录/格式字节重新选取篡改位（拒绝语义保持：V5 校验器对非规范编码报 Noncanonical quantized）——**此两项涉及断言篡改位重选，需核对不构成放宽**。
+  2. geometry-product-binary.test.mjs、geometry-product-residency-profile.test.mjs：同样的内联 V4 vertexFormats，按上一条迁移。
+  3. cooked-asset-worker.test.mjs 第 267–269 行：onePage 期望 1792，实际 1856（+64 = 2 页 × 驻留行 80→96 B 与 meshlet 头 44→56 B 的差额），按 ABI 常量重写公式。
+  4. oegpack-v6.test.mjs「Native OEGPACK6 is deterministic…」：descriptorFromOegPack 已只接 V7 元数据（metadataSlice 读 undefined），该用例对 V6 包调用 → 改为对 --pack-format 7 输出与 openOegPackV7 断言，或判为 V6 删除范围（P1-5）。
+- 未运行：上述修完后的全量 test-node、test:distribution、25 项 GPU oracle 全量复跑；native-surface-acceptance 就绪 tick 数对比；最终提交。
+- 基线 worktree D:\shu\engine-base-p13 保留（独立 npm ci，非 junction），最终收尾时 git worktree remove。
