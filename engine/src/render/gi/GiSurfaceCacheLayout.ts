@@ -26,6 +26,10 @@ export const GI_CARD_MAX_PER_PRODUCT = 64;
 export const GI_CARD_MAX_INSTANCES = 65536;
 export const GI_CARD_INSTANCE_RANGE_BYTES = 8;
 export const GI_CARD_CLUSTER_METRES = 4;
+/** Card texels captured per frame (Σ size² of the cards encoded in one capture pass). */
+export const GI_CARD_CAPTURE_TEXEL_BUDGET = 262144;
+/** Cards captured per frame at most (one 256 B view slot each). */
+export const GI_CARD_CAPTURE_MAX_CARDS = 256;
 /** A direction whose projected brick coverage is below this ratio gets no card. */
 export const GI_CARD_MIN_COVERAGE = 0.05;
 

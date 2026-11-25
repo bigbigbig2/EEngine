@@ -27,6 +27,25 @@ export function nativePacketPipelineDescriptor(shader: NativePacketVisibilitySha
     }
   };
 }
+/** GI P3-S1 card capture: three rgba8unorm card atlases (albedo, normal+depth, emissive),
+ * reverse-Z depth32float like the main packet raster, no blending. */
+export const GI_CARD_CAPTURE_COLOR_FORMATS = Object.freeze([
+  "rgba8unorm",
+  "rgba8unorm",
+  "rgba8unorm"
+] as const satisfies readonly GPUTextureFormat[]);
+
+export function nativeCapturePipelineDescriptor(shader: NativePacketVisibilityShader, cullMode: GPUCullMode) {
+  const base = nativePacketPipelineDescriptor(shader, cullMode);
+  return {
+    ...base,
+    fragment: {
+      ...base.fragment,
+      targets: GI_CARD_CAPTURE_COLOR_FORMATS.map((format) => ({ format: format as GPUTextureFormat }))
+    }
+  };
+}
+
 export async function prepareNativePacketPipelines(
   graphics: GraphicsContext,
   publication: GpuNativeMaterialPublication
