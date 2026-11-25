@@ -87,7 +87,7 @@ export function prepareAppearanceBake(
   return { program, dimensions, coordinateDomain: domains[0] ?? null, coordinateAt, evaluate };
 }
 
-export function validateAppearanceBakeOptions(
+function validateAppearanceBakeOptions(
   options: AppearanceBakeOptions,
 ): readonly { width: number; height: number }[] {
   if (

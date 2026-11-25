@@ -17,7 +17,7 @@ export const MATERIAL_CLOSURE_FAMILY = Object.freeze({
   Coated: 2
 } as const);
 
-export const MATERIAL_FEATURE = Object.freeze({
+const MATERIAL_FEATURE = Object.freeze({
   BaseTexture: 1 << 0,
   NormalTexture: 1 << 1,
   OrmTexture: 1 << 2,

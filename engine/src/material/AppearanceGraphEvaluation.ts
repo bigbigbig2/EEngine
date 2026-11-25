@@ -3,7 +3,7 @@ import type { AppearanceTextureBinding } from "./AppearanceGraph.js";
 import type { CompiledAppearanceGraph } from "./AppearanceGraphCompiler.js";
 import { decodeAppearanceNormalMoment } from "./AppearanceNormalFilter.js";
 
-export interface AppearanceEvaluationContext {
+interface AppearanceEvaluationContext {
   readonly inputs: Readonly<Record<string, readonly number[]>>;
   /** Sample/decode/filter at transformed UV. Never decode RGB alpha as sRGB. */
   readonly sample: (binding: AppearanceTextureBinding, uv: readonly [number, number]) => readonly number[];

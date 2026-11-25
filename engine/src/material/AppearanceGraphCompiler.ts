@@ -48,7 +48,7 @@ export interface AppearanceInstruction {
   readonly filter: "constant" | "affine" | "nonlinear";
 }
 
-export interface CompiledAppearanceSample {
+interface CompiledAppearanceSample {
   readonly binding: AppearanceTextureBinding;
   readonly uv: readonly [number, number];
   readonly readMask: number;
@@ -59,7 +59,7 @@ export interface CompiledAppearanceInput {
   readonly domain: AppearanceInputDomain;
   readonly range: AppearanceRange;
 }
-export interface AppearanceProductRoot {
+interface AppearanceProductRoot {
   readonly instruction: number;
   readonly dependency: number;
   readonly coordinateDomains: readonly string[];
