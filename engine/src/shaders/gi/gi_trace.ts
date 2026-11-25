@@ -220,7 +220,9 @@ fn gi_world_trace_level(origin: vec3f, direction: vec3f, t_max: f32, seed: u32, 
     var v = gi_world_voxel_size(level);
     // Near a surface on a climbed level: descend while the finer level holds p, so a hit
     // is only confirmed on the finest composed level (a coarse d < v seals gaps < v).
-    while (s.status == GI_SAMPLE_OK && level > first_level && s.d < 2.0 * v) {
+    // The floor is level 0, not first_level: a continued trace (first_level > 0) must also
+    // confirm hits on the finest composed level, or its coarse d < v seals slits.
+    while (s.status == GI_SAMPLE_OK && level > 0u && s.d < 2.0 * v) {
       let finer = gi_world_sample(level - 1u, p);
       if (finer.status != GI_SAMPLE_OK) {
         break;
