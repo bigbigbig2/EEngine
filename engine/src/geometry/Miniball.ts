@@ -595,13 +595,8 @@ export class Miniball {
     return e;
   }
 }
-
-const eo = SquareMatrix;
-const oo = PointCloud;
 export const io = Miniball;
 export const ao = AffineSupport;
-const Vi = square;
-const $i = dotN;
 export const to = dotRange;
 export const no = axpyRange;
 export const ro = givensCs;
