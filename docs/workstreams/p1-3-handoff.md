@@ -98,3 +98,9 @@
 
 - oracle 请求 `/.local/virtual-geometry-rebuild-20261108-01/cornell-01/release/release.json` → HTTP 404；`Test-Path` 为 False，该目录下只有 `zorah-358m-02`（2026-11-08）。AssetRelease.ts 第 636 行 `boundedResponse` 对 `status !== 200` 抛 "Release metadata status/encoding mismatch"，即 404 的直接后果，不涉及几何格式解码。
 - 结论：本地缺发布产物（fixture 缺失），与 V5/V7 迁移无关；未修。若需恢复须重新发布 cornell-01（且应按 V7 发布，旧 V6 包运行时已不读）。403 为同页其他可选资源请求，未逐条核实。
+
+## 剩余清单 4：geometry-transport fixture —— 阻塞（证据）
+
+- tests/helpers/generate-geometry-transport-gpu.mjs 已在 e059823f 改为 openOegPackV7（别名 openOegPackV6，待 P1-5 改名）。
+- 生成源 `.local/p2-research/venice-current`（含 codec 2 页的当前包）与 `.local/p2-research/venice`（同 productId 的无损基线）本地均不存在（Test-Path False），无法生成 `.local/validation/geometry-transport/`。需要：按 V7 重新发布 venice 的 zstd 版与无损版到上述目录（或改脚本指向现有 V7 产物，但需同 productId 的两种 codec 包），再生成并跑 geometry-transport oracle。
+- 下一步：剩余清单 5（C++ WebGeometryCookerAbiTest kTestAbiVersion 12→14、配方 fixture 摘要；原生 cooker 重建与 V7 字节对比），6，7（全量验收），8（最终提交）均未开始。
