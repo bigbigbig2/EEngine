@@ -204,7 +204,7 @@ P4（屏幕端从 13 + 1 个 pass 收拢到 6–7 个、清理 W1 / R3 / W8 侧�
 
 ### SDF 段的位置与 MASK
 
-- 段放在包元数据内，头部偏移 272 / 280（`sdfSectionOffset` / `sdfSectionBytes`），由现役 OEGPACK 6.0 写包器写；OEGPACK 7 的植被写包器沿用同一对字段。
+- 段放在包元数据内，头部偏移 272 / 280（`sdfSectionOffset` / `sdfSectionBytes`），由现役 OEGPACK 6.0 写包器写；OEGPACK 7 写包器（非植被资产）写同一段：段目录紧跟块目录、在植被段前，页在全部几何页之后，内容与 V6 逐字节一致（植被工作线决定 (28)，[格式](../specs/oegpack-7.md)）。
 - MASK 不在 brixel 上逐点判 alpha，而是先切开三角形：复用已有合同测试的植被代码，覆盖率来自材质自己的外观程序，得到精确几何。阈值是材质 `alphaCutoff`，不是固定 0.5。
 - Web cooker 在 P2 同步产出 SDF，不留"运行时导入没有世界几何"的第二条路径；SDF 是描述符之后的单独阶段（单线程 wasm 下 Sponza 的 SDF 要 31.6 s，是几何的 4 倍）。
 

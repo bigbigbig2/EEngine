@@ -84,7 +84,7 @@ private:
 WrittenPackV7 WritePackV7(const std::string& outputDirectory, std::vector<CookedAssetV5> assets,
                           const std::vector<std::uint32_t>& sourceIndices, const Hash256& productRecipeHash,
                           const VegetationPackInputV7& vegetation, std::uint32_t workerCount,
-                          const std::vector<std::string>& importPaths) {
+                          const std::vector<std::string>& importPaths, const MeshSdfSectionV1* meshSdf) {
     const std::string pending = JoinPathV7(outputDirectory, "geometry-" + std::to_string(GetCurrentProcessId()) + ".v7.partial");
     struct PendingFile {
         std::filesystem::path path;
@@ -94,7 +94,7 @@ WrittenPackV7 WritePackV7(const std::string& outputDirectory, std::vector<Cooked
     std::ofstream stream(pendingFile.path, std::ios::binary | std::ios::trunc);
     if (!stream) throw std::runtime_error("Cannot create OEGPACK 7 stream");
     FileSinkV7 sink(stream);
-    const auto built = BuildOegPackV7(std::move(assets), productRecipeHash, vegetation, workerCount, sink);
+    const auto built = BuildOegPackV7(std::move(assets), productRecipeHash, vegetation, workerCount, sink, meshSdf);
     stream.close();
     if (!stream) throw std::runtime_error("Cannot close OEGPACK 7 stream");
     const std::string id = Hex(built.packId);
@@ -213,8 +213,9 @@ OegPackV7Summary ValidateOegPackV7File(const std::string& path, bool verifyPages
     if (header.endianMarker != kOegPackEndianMarker || header.headerBytes != kOegPackHeaderBytesV5) throw std::runtime_error("invalid endian/header contract");
     if (header.pageShift != 18u || header.pageBytes != kGeometryPageBytesV4) throw std::runtime_error("invalid page size contract");
     if (header.flags != 0u || header.defaultCodec != kPageCodecZstdFrame || header.reserved0 != 0u) throw std::runtime_error("header flags/default codec/reserved bytes are invalid");
-    // Vegetation path: no mesh SDF (§3.9); atlas / ground blobs and bakes arrive with M4 / M5.
-    if (header.sdfSectionOffset != 0u || header.sdfSectionBytes != 0u) throw std::runtime_error("OEGPACK 7 vegetation pack carries a mesh SDF section");
+    // Decision (28): mesh SDF section allowed with the OEGPACK 6 rules; atlas / ground blobs and bakes arrive with M4 / M5.
+    if ((header.sdfSectionBytes == 0u) != (header.sdfSectionOffset == 0u) || header.sdfSectionBytes >= kInvalidId)
+        throw std::runtime_error("mesh SDF section range is noncanonical");
     if (header.atlasBlobOffset != 0u || header.atlasBlobBytes != 0u || header.groundBlobOffset != 0u || header.groundBlobBytes != 0u)
         throw std::runtime_error("atlas / ground blobs are not admitted before M4 / M5");
     if (std::any_of(header.bakeEnvironmentHash128, header.bakeEnvironmentHash128 + 16u, [](auto v){ return v != 0u; }))
@@ -246,6 +247,10 @@ OegPackV7Summary ValidateOegPackV7File(const std::string& path, bool verifyPages
     validateTable(header.controlSectionOffset, header.controlSectionBytes, 1u, "control section");
     const auto blockOffset = AlignUpV7(header.controlSectionOffset + header.controlSectionBytes, 16u);
     validateTable(blockOffset, std::uint64_t(header.pageCount) * 2u, 64u, "asset blocks");
+    if (header.sdfSectionBytes != 0u) {
+        if (header.sdfSectionOffset != AlignUpV7(previousTableEnd, 16u)) throw std::runtime_error("mesh SDF section does not follow the block directory");
+        validateTable(header.sdfSectionOffset, header.sdfSectionBytes, 1u, "mesh SDF section");
+    }
     std::uint64_t partInstanceOffset = 0u;
     std::uint32_t partInstanceCount = 0u;
     if (header.vegetationSectionBytes != 0u) {
@@ -545,6 +550,23 @@ OegPackV7Summary ValidateOegPackV7File(const std::string& path, bool verifyPages
         if (!std::equal(pageIdentity.begin(), pageIdentity.end(), page.decodedContentHash128)) throw std::runtime_error("decoded page identity mismatch");
     }
     skipPartInstanceBlob();  // all pages bootstrap (or none)
+    if (header.sdfSectionBytes != 0u) {
+        // Decision (28): same section and page rules as ValidateOegPackV4File; pages follow every geometry page.
+        const MeshSdfSectionViewV1 sdf = ValidateMeshSdfSectionV1(bytes.data() + header.sdfSectionOffset, header.sdfSectionBytes, header.assetCount);
+        for (std::uint32_t page = 0u; page < sdf.pageCount; ++page) {
+            const auto* record = bytes.data() + header.sdfSectionOffset + sdf.pageDirectoryOffset + std::size_t(page) * kAssetBlockRecordBytes;
+            const std::uint32_t pageBricks = std::min(kMeshSdfBricksPerPageV1, sdf.brickCount - page * kMeshSdfBricksPerPageV1);
+            if (Word(record, 48u) > 1u || Word(record, 44u) != pageBricks * kMeshSdfBrickBytesV1)
+                throw std::runtime_error("mesh SDF page record is invalid");
+            const auto decoded = DecodeBlock(input, fileBytes, record, kAssetBlockKindMeshSdf, page, cursor, verifyPages);
+            if (!verifyPages) continue;
+            for (std::uint32_t brick = 0u; brick < pageBricks; ++brick) {
+                const auto* samples = decoded.data() + std::size_t(brick) * kMeshSdfBrickBytesV1;
+                if (std::all_of(samples, samples + kMeshSdfBrickBytesV1, [](std::uint8_t v) { return v == 255u; }))
+                    throw std::runtime_error("mesh SDF stores a brick without any sample inside the band");
+            }
+        }
+    }
     if (cursor != fileBytes) throw std::runtime_error("pack has trailing or unindexed page bytes");
     // §3.11 imports: depth 1, no cycle; asset ordinal space = imported assets → own assets.
     std::uint64_t importedAssets = 0u;

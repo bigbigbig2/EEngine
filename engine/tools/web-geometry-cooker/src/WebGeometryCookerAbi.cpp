@@ -967,8 +967,15 @@ std::uintptr_t eengine_web_geometry_cook_v5_pack(
         execution.threads = threads;
         std::vector<CookedAssetV5> assets;
         assets.push_back(CookGeometryAssetV5(canonical, v5, evidence, execution));
+        // Decision (28) option 1: mesh SDF from the unquantized exact leaf cut, exactly as the native
+        // canonical V7 path (identity placement → instance scale 1, no MASK coverage).
+        CookEvidenceV4 sdfEvidence;
+        const CookedAssetV4 sdfLeaves = CookGeometryAssetV4(canonical, recipe, sdfEvidence, execution);
+        std::vector<MeshSdfAssetV1> sdfAssets;
+        sdfAssets.push_back(BuildMeshSdfAssetV1(ExtractMeshSdfLeafTrianglesV1(sdfLeaves), MeshSdfAssetBrixelSizeV1(1.0), threads));
+        const MeshSdfSectionV1 meshSdf = SerializeMeshSdfSectionV1(sdfAssets);
         auto built = std::make_unique<BuiltOegPackV7>(
-            BuildOegPackV7Bytes(std::move(assets), productRecipeHash, VegetationPackInputV7{}, threads));
+            BuildOegPackV7Bytes(std::move(assets), productRecipeHash, VegetationPackInputV7{}, threads, &meshSdf));
         if (built->bytes.size() > maxPackBytes) throw std::runtime_error("OEGPACK 7 exceeds admitted pack budget");
         return reinterpret_cast<std::uintptr_t>(built.release());
     } catch (const std::exception& error) {

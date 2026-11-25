@@ -1,6 +1,7 @@
 #pragma once
 
 #include "GeometryCooker.h"
+#include "MeshSdf.h"
 #include "OegPackFormat.h"
 #include "VegetationFormat.h"
 
@@ -89,7 +90,8 @@ struct VegetationPackInputV7 {
 WrittenPackV7 WritePackV7(const std::string& outputDirectory, std::vector<CookedAssetV5> assets,
                           const std::vector<std::uint32_t>& sourceIndices, const Hash256& productRecipeHash,
                           const VegetationPackInputV7& vegetation, std::uint32_t workerCount,
-                          const std::vector<std::string>& importPaths = {});
+                          const std::vector<std::string>& importPaths = {},
+                          const MeshSdfSectionV1* meshSdf = nullptr);
 
 struct OegPackV7Summary {
     std::uint64_t fileBytes = 0u;

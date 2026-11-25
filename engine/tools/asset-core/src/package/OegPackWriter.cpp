@@ -702,6 +702,12 @@ WriteSceneResultV4 CookAndWriteSceneV7(
         execution.threads = std::max(1u, workerCount);
         auto asset = CookGeometryAssetV5(canonical, v5, evidence, execution);
         AddEvidence(result.evidence, evidence);
+        // Decision (28) option 1: the mesh SDF comes from the unquantized exact leaf cut, the same
+        // CookedAssetV4 the OEGPACK 6 path feeds BuildMeshSdfSection, so V6 and V7 SDF bytes agree.
+        CookEvidenceV4 sdfCookEvidence;
+        const CookedAssetV4 sdfLeaves = CookGeometryAssetV4(canonical, recipe, sdfCookEvidence, execution);
+        const MeshSdfSectionV1 meshSdf = BuildMeshSdfSection({sdfLeaves}, {sceneMaxInstanceScale}, {nullptr},
+            std::max(1u, workerCount), result.evidence);
         for (const auto& domain : canonical.domains)
             result.evidence.uniqueGeometryBytes += domain.vertices.size() * sizeof(CanonicalVertex) + domain.indices.size() * sizeof(std::uint32_t);
         assetIndex = std::uint32_t(cooked.size());
@@ -711,7 +717,7 @@ WriteSceneResultV4 CookAndWriteSceneV7(
         cooked.push_back(std::move(metadata));
         std::vector<CookedAssetV5> packAssets;
         packAssets.push_back(std::move(asset));
-        const auto written = WritePackV7(outputDirectory, std::move(packAssets), {assetIndex}, productRecipeHash, {}, std::max(1u, workerCount));
+        const auto written = WritePackV7(outputDirectory, std::move(packAssets), {assetIndex}, productRecipeHash, {}, std::max(1u, workerCount), {}, &meshSdf);
         result.evidence.bootstrapPageCount += written.bootstrapPageCount;
         result.packs.push_back({written.path, written.packId, {assetIndex}});
     }

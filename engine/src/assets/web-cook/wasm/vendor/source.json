@@ -4,7 +4,7 @@
   "profile": "portable-single",
   "compiler": "emcc (Emscripten gcc/clang-like replacement + linker emulating GNU ld) 6.0.9 (4e4223852a0835923411059a3929907d7df1232e)\r\nCopyright (C) 2026 the Emscripten authors (see AUTHORS.txt)\r\nThis is free and open source software under the MIT license.\r\nThere is NO warranty; not even for MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.",
   "inputs": {
-    "engine/tools/web-geometry-cooker/src/WebGeometryCookerAbi.cpp": "474387d265756c1215dd0c8da6e0d457c9961781717e6fd5c01b3eaee05d7d4a",
+    "engine/tools/web-geometry-cooker/src/WebGeometryCookerAbi.cpp": "4827a8564a6ceff390cb23fed32e92b30564b8be7f636ab08356d1c042c6ba59",
     "engine/tools/web-geometry-cooker/include/eengine_web_geometry_cooker/WebGeometryCookerAbi.h": "6d953ad636be09688d4aedcbbf4e023ce1a3d5d0950c4e5d3caef146d2e5a92f",
     "engine/tools/asset-core/include/eengine_asset/AssemblyCook.h": "c377e9ffc58a0579092a92188baf2f4a9ff2cec2d8ad9e68453487af343f6c49",
     "engine/tools/asset-core/include/eengine_asset/CanonicalGeometry.h": "e7d0f95fcf28d42b5ff83a79c94fa74e4a2b09c6f6730cdc0bed81580188eda7",
@@ -23,10 +23,10 @@
     "engine/tools/asset-core/include/eengine_asset/MeshSdfFormat.h": "59650613b7266aa1f5d748380e40210562c7ae0d6b7d72be4ed71a8407e1b0f8",
     "engine/tools/asset-core/include/eengine_asset/MeshSdfMask.h": "83bce8a5fdf55285bd44edd947d17b7bd494ddb385ece434ba2b0e5ee41123b3",
     "engine/tools/asset-core/include/eengine_asset/NativePath.h": "e9fbfa489468df1e7ef86e80d73cc9bdf9abfb01162a39827300d2d482b5b104",
-    "engine/tools/asset-core/include/eengine_asset/OegPackBuilderV7.h": "04d9b09b2174223294ed169df8caf7e77d463cc73d79081da26ecdc35b87fed0",
+    "engine/tools/asset-core/include/eengine_asset/OegPackBuilderV7.h": "56ddc12a51b486e44b7d6ab36ae6651eabf43f8d4bf114862406224c4164d885",
     "engine/tools/asset-core/include/eengine_asset/OegPackCodec.h": "fb3191e80a0c87a61456693e0b02a8378b60f3370e0dacb6565822b636f780c1",
     "engine/tools/asset-core/include/eengine_asset/OegPackFormat.h": "197562f725c313380cbeaba954f34e3625415de00866a6598ac54167af86160c",
-    "engine/tools/asset-core/include/eengine_asset/OegPackWriter.h": "1207587b138505dbe0128400c95e1abf2fefe95e2726285c7fd0238ac8cdd268",
+    "engine/tools/asset-core/include/eengine_asset/OegPackWriter.h": "0bf345ad42cd972e32e43d225fa5aafba575374e977e8ea065427e432fba88f7",
     "engine/tools/asset-core/include/eengine_asset/PositionQuantization.h": "8b6c04a3a74a25375117dcb91405538af27a91f071bba75711e0fc9541dc2d69",
     "engine/tools/asset-core/include/eengine_asset/VegetationFormat.h": "d59f4af2a3272954c78a24494bf2b1f34d434f9e75995689911d101cd3613095",
     "engine/tools/asset-core/src/geometry/CanonicalGeometry.cpp": "113c49bc5ae5246c198cae3addc5ee90d6300308a961b83befd6ac636187da2b",
@@ -119,7 +119,7 @@
     "engine/tools/asset-core/src/OegPackCodec.cpp": "a68103cb73686ea67921d48c8d038319a709e4822cfc1ed913ed830eb0e52cac",
     "engine/tools/asset-core/src/GeometryCookRecipe.cpp": "c7b0096ff1d753c8b4963085493594e109c04aa9d2f593d9e75f9ebcc5ecf3b4",
     "engine/tools/asset-core/src/ParallelFor.h": "9191917703e7cf5a2f4e174d04501181b0cbee39ff547e7147edff837b102810",
-    "engine/tools/asset-core/src/package/OegPackBuilderV7.cpp": "7aac42c2cd88523fda5d5609ef5d8d7b70acdfda83a8e39ca9b81b5efdb769e6",
+    "engine/tools/asset-core/src/package/OegPackBuilderV7.cpp": "d55dbebc1ba55f66809832fd1f07ef83cf447a668c4bdd09f0dc5f6614b45a4d",
     "engine/tools/asset-core/src/package/OegPackBlocks.h": "3accacafa86f62474aba9f3cbdeb2fd24a1730df55e1e95ae493892abffb7781",
     "engine/tools/web-geometry-cooker/CMakeLists.txt": "4d025da3620904bc61abc45592c1f4624a6358ab40b6817e9dbc714e983968c2",
     "engine/tools/asset-core/geometry-layout-v4.json": "73c5227cc36e542ffee6471fb64f3a71b589f5957808383608fe761b0656fde6",
@@ -127,7 +127,7 @@
   },
   "cmakeCacheSha256": "8cb4028419526a99d3766f05f738ffb567c0c6729307ca6adf78a69a0671b45b",
   "hashes": {
-    "eengine-web-geometry-cooker.mjs": "63e8dc4ee99f6d8be0bcc3671fbdc4585482d853161d68f21288c9202d717d9c",
-    "eengine-web-geometry-cooker.wasm": "33d56f5940ae7f90009b3d6615f959292471038c7df6e5ceb23b43299f36226c"
+    "eengine-web-geometry-cooker.mjs": "7a21e30bcd0fc76488dbd2673909adf43c33c86a388ca13e75ef6d05f77f92c6",
+    "eengine-web-geometry-cooker.wasm": "c873ddb60f1c00d24cdaece8d3e6539b00be26da4253f4847f44aa213e4160d6"
   }
 }

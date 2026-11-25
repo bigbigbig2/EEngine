@@ -8,6 +8,7 @@
  * import it directly (engine/AGENTS.md entry rules).
  */
 import { readAssetBlock, decodeAssetBlock, type AssetBlock } from "./AssetBlocks.js";
+import { decodeMeshSdfSectionV1, type MeshSdfSectionV1 } from "./MeshSdfFormatV1.js";
 import { decodeGroupHeaderV4 } from "./GeometryAbiV4.js";
 import {
   decodeMeshletHeaderV5, decodeMeshletPositionsV5, decodeVertexFormatV5, geometryMeshletVertexBytesV5,
@@ -116,8 +117,8 @@ export interface OegPackV7 {
   readonly vertexFormats: readonly VertexFormatRecordV5[];
   readonly queryIndex: Uint8Array;
   readonly controlIndex: Uint8Array;
-  /** OEGPACK 7 packs carry no mesh SDF section (rejected at open); always null. */
-  readonly meshSdf: null;
+  /** Mesh SDF section (decision (28)), or null when the pack has none. */
+  readonly meshSdf: MeshSdfSectionV1 | null;
   readMeshSdfPage(pageId: number, signal?: AbortSignal): Promise<Uint8Array>;
   readPage(pageId: number, signal?: AbortSignal, purpose?: GeometryPageReadPurpose): Promise<OegPackV7DecodedPage>;
   readPages(pageIds: ArrayLike<number>, signal?: AbortSignal, purpose?: GeometryPageReadPurpose): Promise<readonly OegPackV7DecodedPage[]>;
@@ -198,7 +199,7 @@ export async function openOegPackV7(source: RangeReadablePack, options: OegPackV
   if (u32(16) !== 0x01020304 || u32(20) !== HEADER_BYTES) fail("invalid endian/header contract");
   if (u32(24) !== 18 || u32(28) !== 262144) fail("invalid page size contract");
   if (u32(32) !== 0 || u32(36) !== 1 || u32(68) !== 0) fail("header flags/default codec/reserved bytes are invalid");
-  if (u64(272) !== 0n || u64(280) !== 0n) fail("OEGPACK 7 vegetation pack carries a mesh SDF section");
+  if ((u64(280) === 0n) !== (u64(272) === 0n) || u64(280) >= 0xffffffffn) fail("mesh SDF section range is noncanonical");
   if (u64(304) !== 0n || u64(312) !== 0n || u64(320) !== 0n || u64(328) !== 0n) fail("atlas / ground blobs are not admitted before M4 / M5");
   if (head.subarray(336, 352).some((v) => v !== 0)) fail("bake environment hash must be zero without bakes");
   const vegOffset = u64(288), vegBytes = u64(296);
@@ -239,6 +240,18 @@ export async function openOegPackV7(source: RangeReadablePack, options: OegPackV
   table(controlOffset, controlBytes, "control section");
   const blockOffset = Number((controlOffset + controlBytes + 15n) & ~15n);
   table(BigInt(blockOffset), BigInt(pageCount * 2 * 64), "asset blocks");
+  // Decision (28): the mesh SDF section directory follows the block directory, before the vegetation section.
+  const sdfOffset = u64(272), sdfBytes = u64(280);
+  let meshSdf: MeshSdfSectionV1 | null = null;
+  if (sdfBytes !== 0n) {
+    if (sdfOffset !== ((previous + 15n) & ~15n)) fail("mesh SDF section does not follow the block directory");
+    table(sdfOffset, sdfBytes, "mesh SDF section");
+    try {
+      meshSdf = decodeMeshSdfSectionV1(new DataView(metadata.buffer, metadata.byteOffset + Number(sdfOffset), Number(sdfBytes)), assetCount);
+    } catch (error) {
+      throw new OegPackV7Error((error as Error).message);
+    }
+  }
   if (vegBytes !== 0n) {
     if (vegOffset !== ((previous + 15n) & ~15n)) fail("vegetation section does not follow the block directory");
     if (vegBytes < BigInt(VEGETATION_DIRECTORY_BYTES)) fail("vegetation section is shorter than its directory");
@@ -411,6 +424,15 @@ export async function openOegPackV7(source: RangeReadablePack, options: OegPackV
     pages.push({ ...page, geometry, query });
   }
   if (bootstrapPrefix === pageCount) await placePartBlob();
+  if (meshSdf !== null) {
+    // Decision (28): SDF pages follow every geometry page, in page order (same rules as ValidateOegPackV7File).
+    for (let page = 0; page < meshSdf.pages.length; page++) {
+      const block = meshSdf.pages[page]!;
+      if (block.codec > 1 || block.offset !== cursor || block.offset + BigInt(block.encodedBytes) > fileBytes)
+        fail("mesh SDF page record is invalid");
+      cursor += BigInt(block.encodedBytes);
+    }
+  }
   if (cursor !== fileBytes) fail("pack has trailing or unindexed page bytes");
   if (firstFrameEnd > FIRST_FRAME_LIMIT) fail("first-frame range exceeds the 64 MiB bootstrap limit");
   const packContentHash = metadata.slice(176, 208);
@@ -709,8 +731,14 @@ export async function openOegPackV7(source: RangeReadablePack, options: OegPackV
     return Object.freeze(Array.from(pageIds, (id) => result.get(id)!));
   };
   return Object.freeze({
-    source, header, rootNodeIndices, hierarchy, hierarchyBytes, vertexFormats, queryIndex, controlIndex, meshSdf: null,
-    async readMeshSdfPage(): Promise<Uint8Array> { throw new OegPackV7Error("OEGPACK 7 pack has no mesh SDF section"); },
+    source, header, rootNodeIndices, hierarchy, hierarchyBytes, vertexFormats, queryIndex, controlIndex, meshSdf,
+    async readMeshSdfPage(pageId: number, signal?: AbortSignal): Promise<Uint8Array> {
+      if (meshSdf === null) throw new OegPackV7Error("OEGPACK 7 pack has no mesh SDF section");
+      if (!Number.isInteger(pageId) || pageId < 0 || pageId >= meshSdf.pages.length) throw new RangeError(`mesh SDF page ${pageId} is out of range`);
+      const block = meshSdf.pages[pageId]!;
+      const encoded = new Uint8Array(await source.read(block.offset, block.encodedBytes, signal));
+      return decodeAssetBlock(block, encoded);
+    },
     readPage, readPages,
     fileBytes, pageBlobOffset, firstFrameEnd, bootstrapPageCount: bootstrapPrefix,
     vegetationSectionOffset: vegOffset, vegetationSectionBytes: vegBytes,

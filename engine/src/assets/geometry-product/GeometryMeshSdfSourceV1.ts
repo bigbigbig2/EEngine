@@ -7,6 +7,7 @@
 
 import { decodeAssetBlock, type AssetBlock } from "../AssetBlocks.js";
 import type { OegPackV6 } from "../OegPackV6.js";
+import type { OegPackV7 } from "../OegPackV7.js";
 import {
   MESH_SDF_BRICK_BYTES_V1,
   MESH_SDF_BRICKS_PER_PAGE_V1,
@@ -36,8 +37,10 @@ export function meshSdfBrickBytesV1(page: Uint8Array, brick: number): Uint8Array
   return page.subarray(slot * MESH_SDF_BRICK_BYTES_V1, (slot + 1) * MESH_SDF_BRICK_BYTES_V1);
 }
 
-/** The pack's SDF section, or null for a pack cooked before GI P2-1. */
-export function meshSdfSourceFromPackV1(pack: OegPackV6): GeometryMeshSdfSourceV1 | null {
+/** The pack's SDF section (OEGPACK 6, or OEGPACK 7 per decision (28)), or null when the pack has none. */
+export function meshSdfSourceFromPackV1(
+  pack: Pick<OegPackV6, "meshSdf" | "readMeshSdfPage"> | Pick<OegPackV7, "meshSdf" | "readMeshSdfPage">
+): GeometryMeshSdfSourceV1 | null {
   const section = pack.meshSdf;
   if (section === null) return null;
   return Object.freeze({

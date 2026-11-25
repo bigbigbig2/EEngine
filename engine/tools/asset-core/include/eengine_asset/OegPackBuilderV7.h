@@ -5,6 +5,7 @@
 // through an in-memory sink. Both produce identical bytes for identical inputs.
 
 #include "GeometryCooker.h"
+#include "MeshSdf.h"
 #include "OegPackFormat.h"
 #include "VegetationFormat.h"
 
@@ -33,12 +34,18 @@ public:
     virtual void WritePrefix(const std::uint8_t* data, std::size_t size) = 0;
 };
 
+/**
+ * `meshSdf` (optional, decision (28)): a serialized V1 mesh SDF section for the pack's assets, built
+ * from the unquantized exact leaf cut exactly as OEGPACK 6 does. Its directory is written after the
+ * block directory (before the vegetation section) and its pages after every geometry page.
+ */
 BuiltOegPackV7 BuildOegPackV7(std::vector<CookedAssetV5> assets, const Hash256& productRecipeHash,
                               const VegetationPackInputV7& vegetation, std::uint32_t workerCount,
-                              OegPackSinkV7& sink);
+                              OegPackSinkV7& sink, const MeshSdfSectionV1* meshSdf = nullptr);
 
 /** Pure in-memory build; byte-identical to the file WritePackV7 commits for the same inputs. */
 BuiltOegPackV7 BuildOegPackV7Bytes(std::vector<CookedAssetV5> assets, const Hash256& productRecipeHash,
-                                   const VegetationPackInputV7& vegetation, std::uint32_t workerCount);
+                                   const VegetationPackInputV7& vegetation, std::uint32_t workerCount,
+                                   const MeshSdfSectionV1* meshSdf = nullptr);
 
 }  // namespace eengine::asset

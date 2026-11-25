@@ -49,7 +49,7 @@ void WriteHeaderV7(std::vector<std::uint8_t>& bytes, const OegPackHeaderV5& head
 
 BuiltOegPackV7 BuildOegPackV7(std::vector<CookedAssetV5> assets, const Hash256& productRecipeHash,
                               const VegetationPackInputV7& vegetation, std::uint32_t workerCount,
-                              OegPackSinkV7& sink) {
+                              OegPackSinkV7& sink, const MeshSdfSectionV1* meshSdf) {
     const std::uint32_t marker = 0x01020304u;
     if (*reinterpret_cast<const std::uint8_t*>(&marker) != 0x04u) throw std::runtime_error("OEGPACK 7 writer requires a little-endian host");
     // §3.11 / decision (18): the writer owns tables 3, 11 and 12; it appends 11 and 12 to the section end.
@@ -137,8 +137,19 @@ BuiltOegPackV7 BuildOegPackV7(std::vector<CookedAssetV5> assets, const Hash256& 
     const std::uint64_t blockOffset = AlignUpV7(header.controlSectionOffset + header.controlSectionBytes, 16u);
     std::vector<EncodedBlock> blocks(product.pages.size() * 2u);
     cursor = blockOffset + blocks.size() * 64u;
-    // §3.9: no mesh SDF on the vegetation path; the vegetation section follows the block directory.
-    header.sdfSectionOffset = 0u; header.sdfSectionBytes = 0u;
+    // §1 / decision (28): the mesh SDF section directory follows the block directory, before the
+    // vegetation section; its pages follow every geometry page (outside the first frame).
+    std::vector<std::uint8_t> sdfSection;
+    if (meshSdf != nullptr) {
+        if (meshSdf->assetCount != product.assets.size()) throw std::runtime_error("mesh SDF asset count differs from the product");
+        if (meshSdf->pages.size() >= kInvalidId || meshSdf->section.empty()) throw std::runtime_error("mesh SDF section is invalid");
+        sdfSection = meshSdf->section;
+        header.sdfSectionOffset = AlignUpV7(cursor, 16u);
+        header.sdfSectionBytes = sdfSection.size();
+        cursor = header.sdfSectionOffset + header.sdfSectionBytes;
+    } else {
+        header.sdfSectionOffset = 0u; header.sdfSectionBytes = 0u;
+    }
     if (!vegetationSection.empty()) {
         header.vegetationSectionOffset = AlignUpV7(cursor, 16u);
         header.vegetationSectionBytes = vegetationSection.size();
@@ -196,6 +207,21 @@ BuiltOegPackV7 BuildOegPackV7(std::vector<CookedAssetV5> assets, const Hash256& 
         }
     }
     writePartInstanceBlob();  // all pages bootstrap (or none): the blob follows them
+    if (meshSdf != nullptr) {
+        // Same block encoding as OEGPACK 6 (OegPackWriter.cpp WritePack): kind kAssetBlockKindMeshSdf, page order.
+        std::vector<EncodedBlock> sdfBlocks(meshSdf->pages.size());
+        ParallelFor(sdfBlocks.size(), std::max(1u, workerCount), [&](std::size_t page) {
+            sdfBlocks[page] = EncodeBlock(meshSdf->pages[page], kAssetBlockKindMeshSdf, std::uint32_t(page));
+        });
+        for (std::size_t page = 0u; page < sdfBlocks.size(); ++page) {
+            auto& block = sdfBlocks[page];
+            block.offset = cursor;
+            cursor += block.encodedBytes;
+            sink.Append(block.encoded.data(), std::size_t(block.encodedBytes));
+            std::vector<std::uint8_t>().swap(block.encoded);
+            WriteBlockRecord(sdfSection.data() + meshSdf->layout.pageDirectoryOffset + page * kAssetBlockRecordBytes, block);
+        }
+    }
     header.fileBytes = cursor;
     if (!partInstances.empty()) {
         // Decision (17): table 3 offset is back-filled with the absolute blob offset.
@@ -222,6 +248,8 @@ BuiltOegPackV7 BuildOegPackV7(std::vector<CookedAssetV5> assets, const Hash256& 
     std::copy(product.queryIndex.begin(), product.queryIndex.end(), bytes.begin() + std::ptrdiff_t(header.querySectionOffset));
     std::copy(product.controlIndex.begin(), product.controlIndex.end(), bytes.begin() + std::ptrdiff_t(header.controlSectionOffset));
     for (std::size_t i = 0u; i < blocks.size(); ++i) WriteBlockRecord(bytes.data() + blockOffset + i * 64u, blocks[i]);
+    if (!sdfSection.empty())
+        std::copy(sdfSection.begin(), sdfSection.end(), bytes.begin() + std::ptrdiff_t(header.sdfSectionOffset));
     if (!vegetationSection.empty())
         std::copy(vegetationSection.begin(), vegetationSection.end(), bytes.begin() + std::ptrdiff_t(header.vegetationSectionOffset));
     const auto productId = pack_detail::ProductIdentity(bytes, header);
@@ -251,9 +279,10 @@ public:
 }  // namespace
 
 BuiltOegPackV7 BuildOegPackV7Bytes(std::vector<CookedAssetV5> assets, const Hash256& productRecipeHash,
-                                   const VegetationPackInputV7& vegetation, std::uint32_t workerCount) {
+                                   const VegetationPackInputV7& vegetation, std::uint32_t workerCount,
+                                   const MeshSdfSectionV1* meshSdf) {
     MemorySinkV7 sink;
-    auto built = BuildOegPackV7(std::move(assets), productRecipeHash, vegetation, workerCount, sink);
+    auto built = BuildOegPackV7(std::move(assets), productRecipeHash, vegetation, workerCount, sink, meshSdf);
     if (sink.bytes.size() != built.fileBytes) throw std::runtime_error("OEGPACK 7 in-memory build size mismatch");
     built.bytes = std::move(sink.bytes);
     return built;
