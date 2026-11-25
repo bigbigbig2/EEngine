@@ -1,5 +1,5 @@
 {
-  "about": "Known failures of `npm run test:node` (tools/test-node.mjs). Categories: env:* = missing local environment (docs/VALIDATION.md §3), stale:* = test outdated against the current owner (migrate or delete per AGENTS.md, never relax), timeout = hits the 90 s test timeout (skipped by default; --all runs it), flaky = passes or fails between identical runs (never counted as stale), unclassified = not yet triaged. Fixing a test means deleting its entry.",
+  "about": "Reviewed exceptions for tools/test-node.mjs; keys are repository-relative file plus test name, or <file> for a file-level failure. See docs/VALIDATION.md. Remove confirmed fixed entries; do not rebaseline from runner output.",
   "updated": "2026-11-23",
   "failures": [
     {
@@ -372,9 +372,9 @@
     },
     {
       "file": "engine/tests/contract/geometry-product-workload.test.mjs",
-      "test": "D:\\shu\\engine\\engine\\tests\\contract\\geometry-product-workload.test.mjs",
+      "test": "<file>",
       "category": "stale:geometry-product",
-      "reason": "imports geometryProductMeshletWorkCapacity, which GeometryProductWorkload no longer exports (fails on HEAD too); file-level key carries this checkout path"
+      "reason": "imports geometryProductMeshletWorkCapacity, which GeometryProductWorkload no longer exports (fails on HEAD too)"
     },
     {
       "file": "engine/tests/contract/model-content.test.mjs",
@@ -396,7 +396,7 @@
     },
     {
       "file": "engine/tests/contract/native-material-bindings.test.mjs",
-      "test": "D:\\shu\\engine\\engine\\tests\\contract\\native-material-bindings.test.mjs",
+      "test": "<file>",
       "category": "stale:retired-module",
       "reason": "Imports createNativeDiffuseBindings, removed from gpu/NativeMaterialBindings.ts in 7e02b45a (V6 M2); passed only against a stale .test-dist."
     },
@@ -408,7 +408,7 @@
     },
     {
       "file": "engine/tests/contract/native-visibility.test.mjs",
-      "test": "D:\\shu\\engine\\engine\\tests\\contract\\native-visibility.test.mjs",
+      "test": "<file>",
       "category": "stale:retired-module",
       "reason": "Imports shaders/native/native_visibility.js, deleted in 7e02b45a (V6 M2); passed only against a stale .test-dist. Retire or port with the native visibility owner."
     },

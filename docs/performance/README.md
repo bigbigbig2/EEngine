@@ -11,7 +11,7 @@ verifies:
 
 # 性能基线
 
-全部实测数字只记在本页。每组数字写明日期、设备、代码版本、测量工具和口径；比较两次计时，必须是同一个着色器哈希、同一 Chrome 和驱动（GPU 编译结果对 WGSL 写法敏感，见下文「计时注意」）。原始超大 JSON/CSV/PNG/PDF 归档已从工作树移除，需要时用 `git show 6c526446:docs/performance/<path>` 提取。
+实测摘要写入下方对应主题页，证据口径见 [验证入口](../VALIDATION.md#验收证据)。原始产物留 `.local/`；从工作树移出的旧大文件按需用 `git show 6c526446:docs/performance/<path>` 查阅。
 
 
 | 主题 | 页面 |

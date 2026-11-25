@@ -75,7 +75,7 @@ scene.dispose();
 
 `engine/dist/` 是可安装的库构建产物（含四入口 package exports、声明、共享 chunks、Worker/WASM、来源 notices）。当前包仍为 private / pre-v0.1；仓库尚未选择根 LICENSE，不能据此宣称可以直接公开发布。Vite 下游需配置 `worker: { format: "es" }`；无需复制源码或引擎专用插件。pthread 需要 COOP/COEP；非隔离页面使用明确的 portable profile。
 
-静态下游资产闭包：`node --test tools/tests/distribution-build.test.mjs`。独立安装 dist、严格声明编译及真实浏览器/GPU 消费：
+静态下游资产闭包：`npm run test:bundle`。独立安装 dist、严格声明编译及真实浏览器/GPU 消费：
 
 ```powershell
 $env:EENGINE_IMAGE_KERNELS_DIR = "<显式授权的 pinned kernel 目录>"

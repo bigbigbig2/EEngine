@@ -1,28 +1,12 @@
 ---
 name: eengine-validation
-description: Use when choosing, running, or interpreting EEngine checks — after any edit, before a commit, when a test fails, when a build artifact (Web cooker WASM) may be stale, or when recording measured numbers. Covers check:quick, check:unit, test:node and its known-failure ledger, artifact receipts, and where results go.
+description: Use when choosing, running, or interpreting EEngine checks, including before a commit, after a test failure, and when verifying artifact freshness or recording performance evidence.
 ---
 
 # EEngine 验证
 
-规则的唯一出处是 [docs/VALIDATION.md](../../../docs/VALIDATION.md)；本 skill 只给执行顺序。
+以 [验证入口](../../../docs/VALIDATION.md) 的命令和证据口径、根 `AGENTS.md` 的节奏、当前模块卡的验收为准。
 
-## 节奏
-
-| 时机 | 命令 | 耗时 |
-| --- | --- | --- |
-| 每次编辑 | `npm run check:quick`（三处 typecheck + 文档检查 + 产物新鲜度） | ~5 s |
-| 改了纯逻辑模块 | `npm run check:unit`（`engine/tests/unit`） | ~5 s |
-| 架构单元完成 | `npm run test:node`（全部 Node 合同/单元） | 分钟级，放后台 |
-| 里程碑 | VALIDATION 里的闭合流程（GPU，严格串行） | 长，先报预计耗时 |
-
-## 判读
-
-- `test:node` / `check:unit` 对照 `tools/test-node-known-failures.json`：退出码 0 = 没有清单外失败。修好一项就删条目；新失败先分类（生产回归 / 测试过时 / 环境），不要加进清单掩盖。
-- `artifacts` 失败 = 某个 `source.json` 的 `inputs` 与源码不符：先 `git diff <receipt 提交>..HEAD` 看是否逻辑改动，再按 receipt 的构建脚本重建（Web cooker：`EMSDK=<emsdk> node engine/tools/publish-web-geometry-cooker.mjs`），产物与源码改动同一提交。
-- `docs` 失败：`verifies.files` 只列具体文件，链接相对文档自身目录。
-
-## 记录
-
-- 实测数字只写 `docs/performance/` 对应主题页，带日期、设备、代码版本或着色器哈希、工具与口径。
-- 提交正文写实际跑了哪些检查、哪些没跑及原因。
+1. 先明确本次要证明的是文档路径、编译、数值、真实 GPU 消费、生命周期还是性能；选最小命令。不自动把静态检查升级成全量或 GPU 检查。
+2. 用新鲜构建、同条件对照和正确的宿主。收据失效找实际 producer 重建，不手改 hash。GPU 串行、长任务后台；只读评审不自行跑检查。
+3. 先分类再处理。已知失败对照不是全绿，跳过与缺环境不是覆盖；不自动刷新失败台账或放宽门槛。实测写性能页，工作线和提交只记证据链接、结论和未验证项。

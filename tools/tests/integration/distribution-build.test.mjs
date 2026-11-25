@@ -6,10 +6,10 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { preserveAssetUrl } from "../../engine/tools/preserve-asset-url.mjs";
+import { preserveAssetUrl } from "../../../engine/tools/preserve-asset-url.mjs";
 
-const engine = fileURLToPath(new URL("../../engine/", import.meta.url));
-const require = createRequire(new URL("../../engine/package.json", import.meta.url));
+const engine = fileURLToPath(new URL("../../../engine/", import.meta.url));
+const require = createRequire(new URL("../../../engine/package.json", import.meta.url));
 const viteRoot = path.dirname(require.resolve("vite/package.json"));
 const { build } = await import(pathToFileURL(path.join(viteRoot, "dist/node/index.js")).href);
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
@@ -117,6 +117,8 @@ test(
       assert.ok(scripts.some((file) => path.basename(file).startsWith("cooked-asset-worker-")));
       assert.ok(scripts.some((file) => path.basename(file).startsWith("WebCookWorkerEntrypoint-")));
     } finally {
+      assert.equal(path.dirname(path.resolve(directory)), path.resolve(tmpdir()));
+      assert.match(path.basename(directory), /^eengine-distribution-[^/\\]+$/);
       await rm(directory, { recursive: true, force: true });
     }
   }

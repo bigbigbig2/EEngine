@@ -13,7 +13,7 @@ verifies:
 | 领域 | 当前职责与范围 |
 | :--- | :--- |
 | [Frame Runtime](frame-runtime.md) | `RendererCore`、FrameGraph、FrameCoordinator、时域重建、后处理与资源寿命 |
-| [Virtual Assets](virtual-assets.md) | AssetRelease V2、OegPackV6、Cooked/Web 几何准备、`ScenePublication` 与 `GpuModelResidency` |
+| [Virtual Assets](virtual-assets.md) | AssetRelease、几何容器与 Cooked/Web 准备、`ScenePublication` 与 `GpuModelResidency` |
 | [Visibility](visibility.md) | `ViewGeometryExecution`、HZB、VisibilityKey ABI5 与 VSM 阴影管线 |
 | [Materials & Textures](materials-textures.md) | `GpuNativeMaterialScene`、AppearanceGraph、TextureResidency、VT 流送与图像编解码 |
 | [Shading](shading.md) | `OpaqueDirectionalLightPass`、`NativeSurface`、LocalLights、XeGTAO、SSSR、透明/天气与 GI |

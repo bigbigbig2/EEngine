@@ -8,10 +8,12 @@
     "format:check": "node tools/format.mjs --check",
     "style": "node tools/style-guard.mjs",
     "gpu-oracle": "node tools/gpu-oracle.mjs",
+    "check:docs": "node tools/check-docs.mjs",
     "check:quick": "node tools/check-quick.mjs",
     "check:unit": "npm --prefix engine run build:test && node tools/test-node.mjs \"engine/tests/unit/**/*.test.mjs\"",
     "test:node": "npm --prefix engine run build:test && node tools/test-node.mjs",
-    "test:infra": "npm --prefix validation run validate:registry && npm --prefix validation test && node --test --test-timeout=60000 \"tools/tests/*.test.mjs\""
+    "test:infra": "npm --prefix validation run validate:registry && npm --prefix validation test && node --test --test-timeout=60000 \"tools/tests/*.test.mjs\"",
+    "test:bundle": "node --test tools/tests/integration/distribution-build.test.mjs"
   },
   "dependencies": {
     "yaml": "^2.8.1"

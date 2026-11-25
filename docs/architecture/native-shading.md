@@ -102,7 +102,7 @@ Depth、Visibility、HDR 是现有核心产品；跨 pass normal、roughness、r
 
 替换已有架构时先完整构建新 producer→产品→全部直接 consumers 及绑定/reset/capacity，再在一个架构单元原子切换并删除旧依赖。阶段内允许临时断链，稳定边界只留一套 production ownership；不保留旧/新 runtime selector、桥接 ABI、adapter 或 fallback VM。Git 与历史记录负责追溯。
 
-退休的是表示和 owner，存活的 material numeric、导数/LOD、normal、coverage、HDR、motion、publication atomicity、abort/retry、device loss、唯一 writer 与 fence 语义迁移给新 owner。必需验证和失败分类统一见 [VALIDATION](../VALIDATION.md#validation-failure-contract)。
+退休的是表示和 owner，存活的 material numeric、导数/LOD、normal、coverage、HDR、motion、publication atomicity、abort/retry、device loss、唯一 writer 与 fence 语义迁移给新 owner。必需验证和失败分类统一见 [VALIDATION](../VALIDATION.md)。
 
 ## 5. 成本与推进纪律
 

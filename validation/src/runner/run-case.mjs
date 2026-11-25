@@ -14,8 +14,12 @@ const repositoryRoot = resolve(validationRoot, "..");
 const registryPath = resolve(validationRoot, "registry.generated.json");
 const registryBytes = await readFile(registryPath);
 const registry = requireValidRegistry(JSON.parse(registryBytes.toString("utf8")));
-const caseId = process.argv[2];
-if (process.argv.length !== 3) throw new Error("Usage: node src/runner/run-case.mjs <case-id>");
+const args = process.argv.slice(2);
+const caseIds = args.filter((arg) => !arg.startsWith("-"));
+if (caseIds.length !== 1 || args.some((arg) => arg.startsWith("-") && arg !== "--progress")) {
+  throw new Error("Usage: node validation/src/runner/run-case.mjs <case-id> [--progress]");
+}
+const [caseId] = caseIds;
 const selectedCase = registry.cases.find((item) => item.id === caseId);
 if (!selectedCase) {
   throw new Error(
@@ -152,7 +156,7 @@ try {
   const response = await page.goto(url.href, { waitUntil: "load", timeout: selectedCase.timeoutMs });
   if (!response?.ok()) throw new Error(`Navigation failed with status ${response?.status() ?? "none"}`);
   userAgent = await page.evaluate(() => navigator.userAgent);
-  if (process.argv.includes("--progress")) {
+  if (args.includes("--progress")) {
     progressTimer = setInterval(() => {
       void page.evaluate(() => {
         const snapshot = window.__EENGINE_VALIDATION__;

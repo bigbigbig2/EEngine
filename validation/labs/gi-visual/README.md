@@ -1,6 +1,10 @@
 # GI 效果测试（画面正确性 + 稳定性）
 
-这些脚本都会加载真实场景，只在闭合或资格时运行；什么时候跑、按什么顺序跑，以 [VALIDATION](../../../docs/VALIDATION.md) 为准，本页只说明脚本本身。GI 的数值测试（`gi-v3-*`、`gi-quality`）只能证明各模块自洽，看不出“画面对不对”。这里的三层测试直接检查画面：每层都输出截图和指标，指标超阈值即失败（退出码非 0）。
+什么时候跑以 [VALIDATION](../../../docs/VALIDATION.md) 和 [GI 工作线](../../../docs/workstreams/gi.md) 为准。合成 oracle 与真实场景检查提供不同证据；不要把任一用例通过当成全场景画质资格。
+
+## 闭合入口
+
+`node validation/labs/gi-visual/closure.mjs --label=<名称> --baseline=<同口径闭合目录>` 在一次 Sponza 会话内收集静止计时、参考对照、稳定性和走动数据，写 `.local/audit/gi-closure/<run>/summary.json`。不传 `--baseline` 时脚本使用历史 W6 默认值，不把不同采样流程、资产或设备的结果当等价回归基线。脚本分开报告回归失败和目标差距；旧 `gate.mjs` 不是当前闭合入口。
 
 | 层 | 入口 | 场景 | 参考值 | 抓什么问题 |
 | --- | --- | --- | --- | --- |

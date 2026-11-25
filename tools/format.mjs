@@ -21,8 +21,8 @@
  *    repository lives inside TypeScript template literals. Prettier leaves
  *    template literal *contents* untouched, but that is a property of the tool,
  *    not a guarantee of this repository — so `--verify-wgsl` proves it: it
- *    formats in memory, compares every template literal body, and only writes
- *    when all of them are identical. A formatter defect therefore fails the run
+ *    formats in memory and compares every template literal body. With explicit
+ *    --write it only writes when all of them are identical. A formatter defect therefore fails the run
  *    instead of silently corrupting a shader.
  * 3. **This tool only formats.** Rules Prettier cannot express — control-flow
  *    braces, one statement per line, WGSL statement layout inside strings,
@@ -35,7 +35,8 @@
  *   node tools/format.mjs --check [paths...]        report only; exit 1 if any differ
  *   node tools/format.mjs --write [paths...]        format in place
  *   node tools/format.mjs --list-different [paths...]
- *   node tools/format.mjs --verify-wgsl [paths...]  format + prove WGSL intact
+ *   node tools/format.mjs --verify-wgsl [paths...]  read-only check with WGSL proof
+ *   node tools/format.mjs --write --verify-wgsl [paths...]  write with WGSL proof
  *   node tools/format.mjs --check --json [paths...] machine-readable result
  *
  * `--json` reports structured findings without parsing human prose.
@@ -324,7 +325,7 @@ function printHelp() {
       "  --check            report files that differ (no writes); exit 1 if any",
       "  --write            format files in place",
       "  --list-different   list differing files only",
-      "  --verify-wgsl      format in memory, prove every template literal body is unchanged, then write",
+      "  --verify-wgsl      verify shader text (read-only unless paired with --write)",
       "  --json             machine-readable result on stdout",
       "",
       `Default targets: ${FORMAT_TARGETS.join(", ")}`,
@@ -333,8 +334,8 @@ function printHelp() {
   );
 }
 
-const MODES = new Set(["--check", "--write", "--list-different", "--verify-wgsl"]);
-const FLAGS = new Set(["--json"]);
+const MODES = new Set(["--check", "--write", "--list-different"]);
+const FLAGS = new Set(["--json", "--verify-wgsl"]);
 
 /**
  * Format until the output stops changing, and return the stable result.
@@ -370,8 +371,8 @@ async function formatUntilStable(prettier, source, file, maximumPasses = 8) {
 /**
  * Compare every template literal between two versions of a file.
  *
- * Shared by the read-only (`--check --verify-wgsl`) and writing
- * (`--verify-wgsl`) modes so both enforce the identical guarantee; two
+ * Shared by the read-only (`--verify-wgsl`) and writing
+ * (`--write --verify-wgsl`) modes so both enforce the identical guarantee; two
  * implementations would drift and one of them would end up weaker.
  */
 async function compareTemplateLiterals(ts, prettier, file, before, after) {
@@ -435,13 +436,19 @@ async function main() {
   const argv = process.argv.slice(2);
   // Flags are separated from the mode: taking the first `--` argument as the
   // mode makes `--check --json` fail with "unknown mode '--json'".
-  const mode = argv.find((arg) => MODES.has(arg)) ?? "--check";
+  const modes = new Set(argv.filter((arg) => MODES.has(arg)));
+  const mode = modes.values().next().value ?? "--check";
   const json = argv.includes("--json");
   const paths = argv.filter((arg) => !arg.startsWith("--"));
   const known = new Set([...MODES, ...FLAGS, "--help"]);
 
   if (argv.includes("--help")) {
     printHelp();
+    return;
+  }
+  if (modes.size > 1) {
+    process.stderr.write("format: choose exactly one of --check, --write or --list-different.\n");
+    process.exitCode = 2;
     return;
   }
   if (argv.some((arg) => arg.startsWith("--") && !known.has(arg))) {
@@ -475,11 +482,7 @@ async function main() {
   }
   const scope = paths.length > 0 ? paths.join(" ") : FORMAT_TARGETS.join(" ");
 
-  // `--check --verify-wgsl` is the read-only form of the guarantee: it proves
-  // that formatting would not alter any shader text, without writing anything.
-  // The verifier needs this combination — a check that mutates the tree is not
-  // a check.
-  const verifyWgsl = mode === "--verify-wgsl" || (mode === "--check" && argv.includes("--verify-wgsl"));
+  const verifyWgsl = argv.includes("--verify-wgsl");
   const readOnly = mode === "--check" || mode === "--list-different";
 
   // Verify mode needs the real parser to separate static shader text from
@@ -581,8 +584,6 @@ async function main() {
     return;
   }
 
-  // --write and --verify-wgsl both write; --verify-wgsl refuses to write at all
-  // when any shader text or interpolation would change.
   if (verifyWgsl && (staticFailures.length > 0 || expressionFailures.length > 0)) {
     for (const failure of staticFailures) {
       process.stderr.write(`FAIL ${toRepoPath(failure.file)}: ${failure.reason}\n`);
@@ -606,14 +607,14 @@ async function main() {
     written: pending.size,
     templateLiterals: literalCount,
     templateLiteralFiles: literalFiles,
-    wgslVerified: mode === "--verify-wgsl",
+    wgslVerified: verifyWgsl,
     prettier: prettier.version,
     scope,
   };
   if (json) process.stdout.write(JSON.stringify(written, null, 2) + "\n");
   else {
     process.stdout.write(summary + "\n");
-    if (mode === "--verify-wgsl") {
+    if (verifyWgsl) {
       process.stdout.write(
         "format: WGSL preservation verified — every shader text block byte-identical, " +
           "every interpolation semantically identical after formatting.\n",

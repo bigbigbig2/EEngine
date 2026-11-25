@@ -17,6 +17,9 @@ test("real tsc output rejects both changed production input and edited compiled 
   };
   await write("engine/src/index.ts", "export const value: number = 1;");
   await write("engine/src/assets/codec/vendor/ktx-software-4.4.2/read.js", "export const codec = 1;");
+  await write("engine/src/assets/web-cook/wasm/vendor/cooker.wasm", "fixture cooker data");
+  await write("engine/src/render/assets/clouds/noise.bin", "fixture cloud data");
+  await write("engine/src/render/assets/foliage/noise.bin", "fixture foliage data");
   await write("engine/src/render/assets/vsm/noise.bin", "fixture VSM data");
   await write("engine/src/render/assets/sssr/noise.bin", "fixture SSSR data");
   await write("engine/src/render/assets/textures/stbn_vec1.bin", "fixture filter data");

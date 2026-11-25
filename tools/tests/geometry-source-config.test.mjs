@@ -5,8 +5,6 @@ import { fileURLToPath } from "node:url";
 
 for (const name of [
   "build-native-cooker",
-  "build-web-geometry-cooker-oracle",
-  "publish-web-geometry-cooker",
   "build-geometry-meshlet-reference-harness",
   "build-geometry-model-reference-harness",
   "build-geometry-shader-reference-harness",
