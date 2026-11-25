@@ -1,66 +1,39 @@
 ---
 name: writing-technical-design
-description: Use when designing, re-designing, or merging the design of an EEngine module (renderer effect, GPU world/cache, asset cook path, FrameGraph stage, residency system, or any multi-step architecture unit), or when creating/repairing its workstream. Produces one design in docs/design/ plus one workstream page and append-only log in docs/workstreams/, traced from producer to every direct GPU consumer, with lifecycle, Cost Cards, rejected alternatives and pinned source provenance.
+description: Review, select, or write EEngine architecture for renderer effects, GPU data and residency, asset cooking, or major owner replacements. Start from product goals, compare whole-system tradeoffs, and turn the selected route into a verifiable design and workstream. Not for isolated bugs, tuning, or routine implementation.
 ---
 
-# EEngine module design
+# EEngine 技术设计
 
-一个大模块 = **一份设计 + 一份工作线 + 一份只追加日志**。设计回答"为什么是这个结构、它花多少"，工作线回答"做到哪了、证据是什么"。两者不重复。源码及其直接消费者是唯一最高事实源；文档与源码冲突时改文档。
+**先判断什么值得做，再把选中的方案写到能开工。** 源码及直接消费者决定现役事实，不决定目标架构。以根 `AGENTS.md`、[产品边界](../../../docs/PRODUCT.md)、[Native Shading 不变量](../../../docs/architecture/native-shading.md)、[WebGPU 能力合同](../../../docs/WEBGPU.md) 和 [文档规则](../../../docs/README.md#4-文档规则) 为准。
 
-仓库规则优先于本 skill：[docs/README](../../../docs/README.md) 的「文档规则」、根 `AGENTS.md`、[native-shading 不变量](../../../docs/architecture/native-shading.md)、[VALIDATION](../../../docs/VALIDATION.md)。发现冲突时按仓库规则做，并在汇报里指出。
+## 按请求选择模式
 
-## 什么时候用
-
-- 新的大模块（参照 GI P0–P4、植被、VSM、XeGTAO、SSSR 这种量级），或替换一个现役 owner。
-- 现有模块的设计散成多份、和源码对不上，需要合并重写。
-- 普通重构、单个 bug、参数调整**不用**：直接改代码，必要时在现有工作线记一行决策。
-
-## 产物与位置
-
-| 文件 | 内容 | 不放 |
+| 模式 | 交付 | 不默认做 |
 | --- | --- | --- |
-| `docs/design/eengine-<module>-<yyyy-mm>.md` | 问题、边界、数据路径、生命周期、方案比较、Cost Card、来源、删除边界、最小验证证据 | 进度、状态、日期化的实施段落、实测数字表、精确字节布局 |
-| `docs/workstreams/<module>.md` | 状态（顶部，≤ 一屏）、目标与验收、当前设计（只放链接）、步骤、决策记录（一行一条）、待验证问题 | 设计正文 |
-| `docs/workstreams/<module>-log.md` | 每步一条，≤ 10 行：提交、实现要点、测试、检查、没跑什么 | 改写旧条目 |
-| `docs/performance/README.md` | 实测数字（日期、设备、提交、工具、口径） | — |
-| `docs/porting/renderer.md` | 每个来源一行：revision、license、本地 owner→产品→消费者、采用状态 | 逐阶段映射（放设计「来源」一节） |
-| 源码头文件 / ABI 模块 | 精确 stride、偏移、位含义 | — |
+| **只读评审** | 按影响给发现、证据、建议；区分已证实问题、待验证风险和设计取舍 | 写文件、跑测试、重做选型或否决用户已定的产品合同 |
+| **架构选型** | 给产品合同、真正不同的候选、比较成本、否决条件和推荐；无胜者就保留未选定状态 | 给未选方案发生产施工卡，生成永久选型报告或实现原型 |
+| **模块设计** | 把已选路线写到下一模块可开工，更新唯一设计和现有工作线 | 实现代码、预写远期 ABI、复制仓库执行规则 |
 
-frontmatter 用仓库格式：`id`、`state: current | history`、`verifies.files`（设计列出它描述的全部源码与直接消费者）。不用上游的 `title/status/prd`。不默认创建 `docs/adr/`、`docs/specs/` 或新 skill，除非决策跨模块且长期有效。
+只读或讨论留在对话中。只在请求落文档时更新 `docs/design/` 的唯一设计、`docs/workstreams/` 的工作线和按规则追加的日志；已选路线明确且边界不变时，不重新组织选型。普通 bug、调参或局部重构不用本 skill。
 
-## 流程
+## 决策流程
 
-1. **读**：近目录 `AGENTS.md` → 对应 `docs/domains/` → 现有设计与工作线（只看结论）→ 源码与**每个直接消费者**（`RendererCore`、`FrameProgramLowering`、读产品的 pass）。`docs/history/` 只作背景，不作依据。
-2. **推演执行路径**：每帧顺序、相机运动、异步事务（后台 pump / Worker / 上传）、提交成败、设备丢失。写下来再写设计。
-3. **研究来源**：复杂或性能敏感的机制先找许可兼容的完整实现，读源码再读论文，见 [source-research.md](references/source-research.md)。
-4. **按模板写设计**：[design-template.md](references/design-template.md)。生命周期逐项过 [lifecycle-checklist.md](references/lifecycle-checklist.md)，每个重要机制一张 [Cost Card](references/cost-card.md)。
-5. **建或修工作线**：[workstream-template.md](references/workstream-template.md)。状态必须与 `git log` 一致：写清哪些提交已落地、哪些检查没跑。
-6. **清理**：被取代的设计 / 工作线 `git mv` 到 `docs/history/{design,workstreams}/`，frontmatter 改 `state: history` 并删掉 `verifies`；全仓库（排除 `docs/history/`）搜旧文件名、旧路径、`§x.y` 引用并改指新文档的标题锚点；修正来源账本里过期的行。
-7. **核实**：设计里每条事实能在源码找到出处；不一致处以源码为准并列进汇报。跑 `npm run check:quick`。
+1. **定产品合同。** 从目标设备/能力、内部与输出分辨率、代表场景、内容规模、变化频率和画质要求出发。分开硬约束、目标值和未知；写明用户能看到的失败、恢复上限，以及要比较的整帧 P95、效果增量、冷启动和同时驻留峰值。沿用已授权门槛，不猜硬件达标，不把历史数据当新合同。
+2. **沿路径核对现役。** 读相关 `AGENTS.md`、domain 和工作线状态；从入口沿真实选择分支、shader 生成与 ABI、写域和发布，一直追到每个受影响的直接消费者及最后使用 fence。覆盖关键相机/场景变化和失败路径。用符号或 `文件:行` 给依据；不要求无关长文件全文、不做阅读清册。区分源码事实、历史实测、推算和假设。
+3. **比较结构，不只比较参数。** 重大选型至少比较现役基线与一种改变表示、更新频率或 ownership 的可行路线；适用时考虑转移到 cook、减少或取消工作。先问工作属于资产、World、View、像素还是实际需求，能否共享或跳过。找许可兼容的成熟实现，优先复用经核对的必要阶段。先算生产闭环总账，再查风险机制；写出什么证据会推翻推荐。没有足够证据时只设计可证伪的最小实验，是否执行遵守用户授权与仓库验证规则。
+4. **全局写清，下一模块写透。** 全局只定产品语义、owner、主要数据流和依赖。开工模块交付 `producer → product → 全部直接 consumers`，写明写域、无效值、单位/坐标、版本、能力与准入、异常恢复、生产切换和验证判例。后续模块只写依赖、进入条件及待决问题，不锁未来类、布局与 ABI。新闭包验证后一次切换、删旧生产依赖、迁移有效断言；不留生产 A/B 桥。候选对照只在验证侧。
+5. **按证据交接。** 设计解释为什么、怎么实现、要证明什么；工作线拥有验收阈值、范围、状态与停问条件；日志追加实际决策和验证结果；实测数值只记性能页。编辑后的验证按 [eengine-validation](../eengine-validation/SKILL.md) 和用户范围执行。汇报推荐、否决理由、仍会改变结论的缺证和下一步；不交填表率，不把编译通过当生产证明。
 
-## 设计必须满足（自查清单）
+## 按需打开
 
-- [ ] 问题、负载（具体场景与规模）、期望行为、非目标分开写。
-- [ ] 「当前事实」与「目标架构」分开；替换已完成时目标 = 当前 + 下一模块边界的接口。
-- [ ] Owner 边界表：每个 owner 拥有什么、**不拥有什么**。
-- [ ] 数据路径从生产者（离线 cook / Web wasm / CPU 规划）到**每个**直接 GPU 消费者，标出在后台还是在帧命令里、哪个 FrameGraph 节点。
-- [ ] 生命周期表全部 9 项都有答案（见 checklist），没有的写"无"并说明为什么。
-- [ ] 方案比较：选定、放弃（含实施中试过又放弃的）各写理由；理由引用数据或源码约束。
-- [ ] 每个重要机制一张 Cost Card；数字来自源码推算（写出算式）或性能基线（写节号），其余标"待测"。
-- [ ] 来源钉 revision + license，逐阶段映射到本地，标 直接依赖 / 忠实移植 / 参考架构 / 本地集成；证据不齐不写"已采用"。
-- [ ] 删除边界：切换时一次删掉什么；不留 A/B bridge、adapter、fallback VM。
-- [ ] 最小验证证据：模块检查、具体 GPU oracle、闭合口径。
-- [ ] WebGPU 约束：原子、存储格式、可过滤性、绑定数、可选特性都按核心规范核对（见 `.agents/skills/webgpu`）。
-- [ ] 只写到下一个模块边界；不写进度；ABI 指向源码；跨文档链接到文档或标题，不写章节号。
+- [设计模板](references/design-template.md)：选型提案与开工设计；[工作线模板](references/workstream-template.md)：执行交接和记录。
+- [Cost Card](references/cost-card.md)：总账、热点成本和优化盈亏；[GPU 绑定预算](references/gpu-binding-budget.md)：真实设备与 pipeline 布局。
+- [生命周期清单](references/lifecycle-checklist.md)：产品发布、失败、代际与退役；[来源研究](references/source-research.md)：成熟实现、许可、移植和采用证据。
+- [示例](references/examples.md)：已闭合 SSSR；未选定的 GI 选型。
 
-## 硬规则
+## 文档边界
 
-- 一个模块同一时间只有一份 current 设计。合并时旧文档整体进 history，不在新文档里留"勘误""实施（日期）"段。
-- 设计变了直接改正文对应一节，再在工作线决策记录加一行。设计没有修订历史段。
-- 不编数字。没跑的检查在工作线状态和汇报里明说"没跑"。
-- 只为需要的东西写文档：不预先设计未来模块的类和缓冲布局。
-- 替换：先建好并验证新闭包，一次切换全部生产 ownership，立即删除旧依赖。
+沿用仓库 `id`、`state`、`verifies` 规则，只指真实存在的证据。设计不写日期化进度或实测流水；生产事实留在 domain，精确 ABI 以源码为准，来源同步账本。确实被取代的文档按仓库规则归档并修复入口，评审和候选阶段不提前归档。默认不建额外设计权威、执行目录、组件 skill 或 ADR。
 
-## 出处
-
-改编自上游 writing-technical-design（MIT，见 `LICENSE`）。上游原文保留在 [upstream-SKILL.md](references/upstream-SKILL.md) 与 [DEEP-RESEARCH.md](references/DEEP-RESEARCH.md)，只作来源评估方法的背景；其 `specs/design-*`、`skills/tech-*`、`.claude/rules/` 产物在 EEngine 不适用。
+改编自上游 writing-technical-design（MIT，见 `LICENSE`）；[上游原文](references/upstream/upstream-SKILL.md)仅作研究参考，不采用其文档治理体系。
