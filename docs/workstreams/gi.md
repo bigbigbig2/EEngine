@@ -22,11 +22,11 @@ verifies:
 
 ## 状态（2026-11-25）
 
-- **进度**：P0 ✅、P1 ✅（闭合已跑）、P2-1a / 1b / 1c ✅、P2-2 ✅、**P2-3 已提交（`8eb04322`）但未验证**；P2 闭合、P3、P4 未开始。
-- **P2-3 没跑的检查**：`npm run test:node`；GPU oracle `gi-v3-world`、`gi-v3-trace`、`gi-screen-equivalence`、`gi-sdf-world`、`gi-v3-screen`（提交只跑了 `check:quick`）。
-- **下一步**：在 GPU 机器上跑上面的模块检查；通过后跑 P2 闭合（同会话先 `cc0186c4` 基线，再 P2；Sponza 一次加载 + Bistro 走动）。
-- **已知代价**：屏幕外没见过的表面没有间接光（`worldUnlit`），P2 太阳项预期低于 P1，不算回归，P3 补。
-- 设计 2026-11-25 合并为一份；旧方案、P2 设计和旧工作线两页在 `docs/history/`（见日志同日条目）。
+- **进度**：P0 ✅、P1 ✅（已跑闭合）、P2-1a / 1b / 1c ✅、P2-2 ✅；**P2-3 已提交（`8eb04322`），但没有验证**。之后的提交只有目录拉平（`83ae3b7f`）、shader 分目录（`612f48a4`）和文档修正（`bed9252f`），不改 GI 行为。
+- **审评（2026-11-25）**：结论已并入设计与本页。审评修复批次（L1 / W1 / T1 / O1）由另一个代理在工作树中修改，**还没提交**；设计按修复后的行为写。
+- **没跑的检查**：`npm run test:node`；GPU oracle `gi-v3-world`、`gi-v3-trace`、`gi-screen-equivalence`、`gi-sdf-world`、`gi-v3-screen`、`sssr-production-gpu`；P2 闭合；P2-3 之后的世界端性能基线。P2-3 提交时只跑了 `check:quick`。
+- **下一步**：提交审评修复批次，然后在 GPU 机器上跑上面的模块检查和 oracle。
+- **已知代价**：屏幕外没见过的表面没有间接光（`worldUnlit` 写 0，开放问题 S1），P2 的太阳项预期低于 P1，不算回归。
 
 ## 目标与验收
 
@@ -35,10 +35,10 @@ verifies:
 | 步骤 | 验收 |
 | --- | --- |
 | P0 | GI 着色器能编译，模块检查通过 |
-| P1 | 一次 Sponza 闭合，单独看清 P1 的性能与太阳项 / 天空项变化 |
-| P2 | 世界端 GPU ≤ 0.5 ms、世界续追约 0.8 ms、Bistro 走动无整份重建卡顿、天空项不比 P1 差、旧体素链删净；太阳项下降不算回归 |
-| P3 | 命中点有世界辐射度缓存；直接光照采样 VSM |
-| P4 | 屏幕端 13 + 1 个 pass 降到 6–7 个；W1、R3、W8 侧缓存、V1 / V2 逐条检查 |
+| P1 | 一次 Sponza 闭合，单独看清 P1 的性能和太阳项 / 天空项变化 |
+| P2 | 世界端 GPU ≤ 0.5 ms、世界续追约 0.8 ms、Bistro 走动没有整份重建造成的卡顿、天空项不比 P1 差、旧体素链删净；太阳项下降不算回归 |
+| P3 | 命中点有表面数据和世界辐射度缓存；直接光照采样 VSM；`worldUnlit` 消失 |
+| P4 | 屏幕端 13 + 1 个 pass 降到 6–7 个；W1、R3、W8 侧缓存、V1 / V2、V4 逐条复评 |
 
 ## 当前设计
 
@@ -46,48 +46,66 @@ verifies:
 
 ## 步骤
 
-| 步骤 | 内容 | 状态 |
-| --- | --- | --- |
-| P0 | 修好 U1 半成品导致的着色器编译失败 | ✅ `48ea3af3` |
-| P1a（U1） | 屏幕命中读上一帧 HDR | ✅ `48ea3af3` |
-| P1b | 屏幕步进按 HZB 走全屏；被拒命中交给世界端；删修补逻辑 | ✅ |
-| P1 闭合 | Sponza 一次加载 | ✅ 2026-11-23（性能基线 2.2m） |
-| P2-1a | 离线网格 SDF 生成，SDF 段写包读包 | ✅ `6f2e146e` |
-| P2-1b | MASK 沿覆盖率轮廓切开 | ✅ `83964040` |
-| P2-1c | Web cooker 产出 SDF（ABI 12） | ✅ `83705d8d` |
-| P2-2 | 网格 SDF 上 GPU（图集、查找表、实例网格） | ✅ `4eb771d7` |
-| P2-3 | clipmap 合成、sphere tracing、命中光照；切换并删除体素链与 GI 材质投影 | 已提交 `8eb04322`，test:node 与 GPU oracle 未跑 |
-| P2 闭合 | Sponza + Bistro，对比 P1 闭合 | 未跑 |
-| P3 | 世界辐射度缓存；命中点直接光照采样 VSM | 未开始（先单独设计） |
-| P4 | 屏幕端收拢与补丁清理 | 未开始 |
+| 步骤 | 内容 | 验收口径 | 状态 |
+| --- | --- | --- | --- |
+| P0 | 修好 U1 半成品导致的着色器编译失败 | check:quick | ✅ `48ea3af3` |
+| P1a（U1） | 屏幕命中读上一帧 HDR | gi-screen-equivalence | ✅ `48ea3af3` |
+| P1b | 屏幕步进按 HZB 走全屏；被拒的命中交给世界端；删修补逻辑 | 同上 | ✅ |
+| P1 闭合 | 一次 Sponza 加载 | 性能基线 2.2m | ✅ 2026-11-23 |
+| P2-1a | 离线网格 SDF 生成，SDF 段写包、读包 | MeshSdfTest | ✅ `6f2e146e` |
+| P2-1b | MASK 沿覆盖率轮廓切开 | 合同测试 | ✅ `83964040` |
+| P2-1c | Web cooker 产出 SDF（ABI 12） | 离线与 Web 字节一致 | ✅ `83705d8d` |
+| P2-2 | 网格 SDF 上 GPU（图集、查找表、实例网格） | gi-sdf-world | ✅ `4eb771d7` |
+| P2-3 | clipmap 合成、sphere tracing、命中光照；切换并删除体素链与 GI 材质投影 | 设计「最小验证证据」 | 已提交 `8eb04322`；test:node 与 GPU oracle 没跑 |
+| R1 审评修复批次 | L1 容量错误 → GI inactive；W1 保守量 0.866v；T1 最粗层待合成 → EXHAUSTED；O1 修 `sssr-production-gpu` 里的 `surfelGiEvidence` | 超过 `maxInstances` 的场景不抛错、`gi.active` = false 并带原因；薄板 0.3v 不穿透；封闭房间冷启动天空可见度为 0；sssr oracle 能跑 | 工作树中修改，没提交 |
+| R2 退休链清理 | 删 `world_ray_geometry.ts`、`WorldRayBindings.ts`、`GpuNativeMaterialScene` 的废字段；`WorldRayAbi` 改名；修 4 处过时注释（AS、voxel fallback、GI voxel source、SCGI） | rg 0 命中；check:quick、frame-program 契约 | 未开始 |
+| R3 屏幕 / 追踪待修项 | S2 重投影改为 2×2 取深度最接近者，或改注释；S3 visibility 的 g/b/a 复用深度匹配坐标；S4 厚度阈值移入 Settings / ABI；S5 非有限样本剔除、pdf 下限；S6 去掉每帧两处分配；T2 粗层命中阈值与降层；T3 续追 +1 级；W3 √ 下界证明或改 max；W4 网格截断时的保守性 | 每项一条：gi-screen-equivalence 射线不变或类别占比变化可解释；W3 剪切单实例 oracle 不高估；T2 狭缝 hit.t 对解析值 | 未开始 |
+| P2 闭合 | Sponza + Bistro，对比 P1 闭合 | 设计「最小验证证据」的闭合口径；记录 `worldUnlit` 占比 | 未跑 |
+| N1 GiV3 改名 | `GiV3*` → `GiWorld*` / `GiClipmap*`，`GiWorldResidencyPlan` 同时改名，owner 标签与 5 个测试文件名一起改，不留别名 | check:quick、gi oracle 全套 | 未开始（与 P2 收尾同批或单独提交，待定） |
+| P3 | 命中点表面 / 缓存（先解决开放问题 P1、S1）；命中点直接光照采样 VSM | 先写设计；`worldUnlit` 消失，离屏亮墙参考对比 | 未开始 |
+| P4 | 屏幕端 pass 合并（目标约 7 个）与补丁复评 | `frameDispatches` 下降、equivalence 不变 | 未开始 |
 
 每步完成：跑 [VALIDATION](../VALIDATION.md) 规定的模块检查，改本页「状态」，日志追加一条。
 
 ## 决策记录
 
-旧工作线的逐条决策（2026-11-23 至 2026-11-24）原文保留在 [旧工作线](../history/workstreams/gi-rework.md#决策记录)，结论已并入设计。
+旧工作线的逐条决策（2026-11-23 至 2026-11-24）原文保留在[旧工作线](../history/workstreams/gi-rework.md#决策记录)，结论已并入设计。
 
 - 2026-11-23：采用 P0–P4 改造方案；P2 完成前不给体素路径做新返工（B1 / B3 / C 停止）。
 - 2026-11-23：重投影只用上一帧相机，不用运动矢量（用户同意保留）。
-- 2026-11-23：radiance history 半分辨率 `rgba16float`；截断阈值为场景亮度 2 × 太阳辐照度亮度 / π，无太阳不截断。
+- 2026-11-23：radiance history 半分辨率 `rgba16float`；截断阈值为 2 × 太阳辐照度亮度 / π，没有太阳时不截断。
 - 2026-11-23：重投影深度容差 0.1 m + 3%；屏幕步数上限 64，`screenDistance` = 200 m。
 - 2026-11-24：P2 只换几何表示；世界命中点只读上一帧画面，失败为 0，P3 替换（用户选甲）。
-- 2026-11-24：clipmap 密集存储、合成不用原子；h = 0.1 m 三级 mip；无符号 r8。
+- 2026-11-24：clipmap 密集存储、合成不用原子；h = 0.1 m，三级 mip；无符号 r8。
 - 2026-11-24：MASK 按材质 `alphaCutoff` 切开三角形；Web cooker 同步产出 SDF；只支持刚体，蒙皮不在 P2。
 - 2026-11-24：SDF 段在 OEGPACK 头 272 / 280，由 6.0 写包器写，7.0 沿用。
 - 2026-11-24：h 按资产最大实例缩放换算（0.1 m ÷ 最大缩放）；`productId` 不含 SDF。
-- 2026-11-24（P2-3）：实例网格盒体外扩一个 brick 代替 JFA 距离传播；是否还需传播看 P2 闭合。
-- 2026-11-24（P2-3）：非均匀缩放取 max(资产 SDF × 最小奇异值, 到实例包围盒距离)；梯度支撑平面放弃。
-- 2026-11-24（P2-3）：世界命中回退试过砖缓存入射辐射度与砖缓存辐照度两种，都放弃。
+- 2026-11-24（P2-3）：实例网格盒体外扩一个 brick，代替 JFA 距离传播；是否还需要传播看 P2 闭合。
+- 2026-11-24（P2-3）：非均匀缩放取 max(√(out² + (near·σmin)²), 到实例包围盒的距离)；梯度支撑平面放弃。
+- 2026-11-24（P2-3）：世界命中的退路试过砖缓存入射辐射度和砖缓存辐照度两种，都放弃。
 - 2026-11-24（P2-3）：删除原生 GI 材质投影；世界光照只剩 `cache_resolve`。
 - 2026-11-25：GI 文档合并为一份设计 + 本工作线；旧文档移入 `docs/history/`。
+- 2026-11-25（审评）：W1 追踪保守量从 0.5v 改为 0.866v（三线性插值的高估上界 √3/2·v）。
+- 2026-11-25（审评）：T1 最粗层待合成时射线终止并返回 EXHAUSTED，不再以半个 brick 盲步前进。
+- 2026-11-25（审评）：L1 后台规划的容量错误改为 GI inactive（证据中带原因），不让整帧失败；非容量错误照旧上抛。
+- 2026-11-25（审评）：S1 离屏写 0 先保留，作为 P3 前的开放问题；改动前先在 P2 闭合中量 `worldUnlit` 的占比。
+- 2026-11-25（审评）：P1 无符号场撑不起 P3 命中点着色；P3 设计先在"扩展 brick 格式"和"独立表面缓存"之间做选择。
+- 2026-11-25（审评）：退休链残留（WorldRay 孤儿文件、废字段、过时注释）一次删除，不留到 P4。
+- 2026-11-25（审评）：审评稿不入库，结论并入设计与本页后删除。
 
 ## 待验证问题
 
-- P2-3 的 GPU 正确性：合成距离无高估、trace 与 equivalence 覆盖门槛（世界端射线 ≥ 0.1、其中重投影命中 ≥ 0.02）。
-- 不做 JFA / eikonal 传播时空旷处的步数是否够；追踪步数用完的比例（`worldCached` / `worldNearest`）。
-- Bistro 的图集容量与上传预算；Web SDF 在主线程按解码态常驻（Sponza 约 25 MiB）没有单独预算。
-- pthread wasm 的浏览器内 SDF 计时；Pine 的 cook 时间与段大小（冻结源不在本机）。
-- Web 端覆盖率图像 alpha 为 0 处 RGB 不可观测，依赖 RGB 的 alpha 程序会与离线不同。
-- P1 遗留，P2 闭合复查：天空项略降、pan 闪烁 p95 升 18%、屏幕命中射线能量偏低、截断系数只在 Sponza 看过、深度容差未标定。
-- P3 范围：brick 辐射度缓存是否由 P3 缓存取代；命中点 VSM 精度（世界体素时代已采样 VSM 粗页）。
+- P2-3 的 GPU 正确性：合成距离不高估、trace 与 equivalence 的覆盖门槛（世界端射线 ≥ 0.1，其中重投影命中 ≥ 0.02）。关闭条件：oracle 通过。
+- 0.866v 带来的步数增幅；不做 JFA / eikonal 传播时空旷处的步数是否够；步数用完的比例（`worldCached` / `worldNearest`）。关闭条件：P2 闭合的类别直方图。
+- 合成 pass 没有逐行审过：barrier 与行键写入顺序、64 位签名碰撞、commit / revert。关闭条件：读代码 + 合成 oracle。
+- `lastFence` 是否覆盖本帧尚未提交的 GI 命令（关闭 GI、`WorldRenderState.destroy`）。关闭条件：读赋值处并补测试。
+- 相机 cut 时 `resetHistory` 从哪里来；GeometryQuery* 现在由谁消费。关闭条件：读 `RendererCore`。
+- `screen_work` 实际分配的尺寸是否 ≥ 1 + 射线数 + 缓存槽数。关闭条件：读 `GiScreen` 分配处。
+- 生命周期分支没有测试：L1、设备丢失后重建、`releaseWorldGi`、释放 primary View 后的接管（L4）、resize 后 screen 退役。关闭条件：GiRenderer 的 Node 契约测试（mock device）。
+- Cost Card 中"待测"各项，以及 `docs/performance/gi.md` 缺 P2-3 之后的世界端基线。关闭条件：P2 闭合。
+- P4 合并的依赖（filter / denoise 的邻域依赖能否合并）。关闭条件：P4 设计。
+- Bistro 的图集容量与上传预算；Web SDF 在主线程按解码态常驻（Sponza 约 25 MiB），没有单独预算。
+- pthread wasm 在浏览器内的 SDF 计时；Pine 的 cook 时间与段大小（冻结源不在本机）。
+- Web 端覆盖率图像中 alpha 为 0 处的 RGB 不可观测，依赖 RGB 的 alpha 程序会与离线结果不同。
+- P1 遗留，P2 闭合时复查：天空项略降、pan 闪烁 p95 升 18%、屏幕命中射线能量偏低、截断系数只在 Sponza 看过、深度容差没有标定。
+- 外部对比（Brixelizer / Lumen / DDGI / SDFGI）在审评中没有做，留给 P3 设计。

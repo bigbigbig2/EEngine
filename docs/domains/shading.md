@@ -46,8 +46,8 @@ verifies:
 
 ## GI 方案 S
 
-- **公开设置**：`globalIllumination: { enabled, profile: "performance" | "quality" }`（`GlobalIlluminationSettings.ts`，`Renderer.setGlobalIlluminationSettings`），不保留 `surfelGi` 别名。Sponza / Dungeon / Bistro 示例默认开启性能档；Bistro 用 `?gi=0` 关闭、`?gi=quality` 切到对比档，Bistro 的验证脚本固定传 `gi=0`，与历史基线一致。
-- **Owner 链**：`RendererCore` → `GiRenderer`（每个 World 一个）→ 世界端 `GiWorld`（网格 SDF 图集 `GiSdfWorld`、常驻 `GiWorldResidencyPlan`、clipmap `GiSdfClipmap` / `GiSdfClipmapPlan`）/ `GiWorldLighting` + 每个 View 一个 `GiScreen`（每帧 13 pass，NativeSurface 之后 1 个 radiance capture）→ FrameProgram `indirect-diffuse` → `NativeSurface` Final Pixel 读取一次。`NearestDepthPyramid`（r32float，mip 1..6）由 GI 屏幕追踪和 SSSR 共用。
+- **公开设置**：`globalIllumination: { enabled, profile: "performance" | "quality", contactOcclusion }`（`contactOcclusion` ∈ [0, 1]，默认 0.5；`GlobalIlluminationSettings.ts`，`Renderer.setGlobalIlluminationSettings`），不保留 `surfelGi` 别名。Sponza / Dungeon / Bistro 示例默认开启性能档；Bistro 用 `?gi=0` 关闭、`?gi=quality` 切到对比档，Bistro 的验证脚本固定传 `gi=0`，与历史基线一致。
+- **Owner 链**：`RendererCore` → `GiRenderer`（每个 World 一个）→ 世界端 `GiWorld`（网格 SDF 图集与常驻 `GiSdfWorld`、clipmap 窗口 `GiWorldResidencyPlan`（只算原点与环索引）、clipmap `GiSdfClipmap` / `GiSdfClipmapPlan`）/ `GiWorldLighting` + 每个 View 一个 `GiScreen`（每帧 13 pass，NativeSurface 之后 1 个 radiance capture）→ FrameProgram `indirect-diffuse` → `NativeSurface` Final Pixel 读取一次。`NearestDepthPyramid`（r32float，mip 1..6）由 GI 屏幕追踪和 SSSR 共用。
 - **固定 dispatch**：`GiRenderer.cost.frameDispatches` 为 16（合成 1 + 缓存解析 1 + 屏幕 13 + radiance capture 1）；合成只在有脏行时编码。与材质数、光源数无关。DevTools scope：309 合成、228 缓存解析；屏幕 305 probe reproject、241 probe setup、232 screen march、243 hit resolve、242 world resolve、233 project、306 cache store、234–235 filter near / far、236 reconstruct、239–240 denoise near / far、237 temporal、315 radiance capture；238 NearestDepth。
 - **射线类别**（`GI_SCREEN_RAY_CLASS`，存在 `rays[].w`）：1 `screenRadiance`、4 `worldHit`（SDF 命中读上一帧辐射度）、5 `environmentMiss`、6 `worldCached`（步数用完读 brick 缓存）、7 `worldNearest`（步数用完读终点处上一帧画面）、8 `worldUnlit`（SDF 命中但重投影被拒，为 0）。2 / 3 在 P1 删除。
 - **光照事件**（W6 S6）：`GiRenderer` 每帧比较太阳方向（> 5°）、太阳亮度（> 20%）和光源 / 环境 epoch；触发后 32 帧内屏幕 probe 历史上限从 8 降到 2、D 时域混合 ≥ 0.5，brick 缓存跟得更快。
@@ -56,7 +56,7 @@ verifies:
 
 | 部分 | 源码入口 | 结构 |
 | --- | --- | --- |
-| 常驻 | `GiWorldResidencyPlan`、`GiSdfWorld` | 资产网格 SDF（离线 cooker / Web cooker 产出，过程化模型按缩放 1 构建）按 mip 上传到 brick 图集；一个 mip 的 brick 全部上传后才进表，被驱逐的 mip 在槽被复用的同一帧离开表 |
+| 常驻 | `GiSdfWorld`、`GiSdfLayout.planGiSdfResidency` | 资产网格 SDF（离线 cooker / Web cooker 产出，过程化模型按缩放 1 构建）按 mip 上传到 brick 图集；一个 mip 的 brick 全部上传后才进表，被驱逐的 mip 在槽被复用的同一帧离开表 |
 | 世界表示 | `GiSdfClipmap`、`GiSdfClipmapPlan`、`gi_sdf_compose` | 网格 SDF clipmap：CPU 按环形行建 CSR 实例网格（盒体外扩一个 brick），GPU 合成（scope 309）全局距离；非均匀缩放的实例取 max(资产 SDF × 最小奇异值, 到实例包围盒的世界距离)，两项都是下界；世界命中读上一帧画面，读不到为 `worldUnlit`，P3 缓存接上后替换。细节见 [GI 设计](../design/eengine-gi-2026-11.md) |
 | 世界追踪 | `gi_trace` | 每条射线一个 lane 的 sphere tracing：步长 d − 0.5v，< 0.5v 命中，> 8v 升层（只升不降）；出窗或 brick 待合成时问粗一层；步数用完从粗两层续追一次，仍用完读 brick 缓存（`worldCached`）或终点处上一帧画面（`worldNearest`） |
 | 世界光照 | `GiWorldLighting`、`gi_world_lighting` | 只剩每帧 1 个 `cache_resolve`（scope 228）：折叠屏幕 probe 写入的 brick 辐射度缓存累加器。世界命中点没有自己的光照，读上一帧画面（P3 替换） |
@@ -66,7 +66,7 @@ verifies:
 
 - 多次失败来自 **fixture 自身**（stride 没随 ABI 迁移、assert shim 缺 `rejects`、共享 Scene 导致正确的 stale 拒绝、跨 device readback）。修 fixture，不放宽生产断言。
 - WGSL 保留字（`self`、`meta`、`target`、`filter`、`layout`、`active`）只在真实编译时暴露，必须真实编译，不能只做字符串检查。
-- **GI 材质目录不能只按 revision 缓存**：native 材质场景因 profile 变化重建时，revision 会从 1 重新计数，旧目录让全部新材质槽失效，世界整体变成 Unknown 并静默退回环境光，而 `worldReady` 仍为 true。判断 GI 是否生效要看 `lookup.pending`（V4 阶段 2 前叫 `lookup.unknown`，三个 oracle 曾因还在等旧字段而一直判不就绪），不能只看 live。
+- **判断 GI 是否生效看 `active`，不看 `enabled`**：世界未就绪、容量超限（L1，证据带原因）或光照 owner 未匹配时帧绑定中性 D，画面与无 GI 一致而不报错。（旧的「GI 材质目录按 revision 缓存」陷阱随 P2-3 删除材质目录而失效。）
 - **异步 pump 与帧交错**：pump 在帧之间运行并跨 `await`，期间普通帧继续编码。凡是在 pump 里调用"要求帧边界"的断言 API（`sealGeometry`、`retainGi`、query snapshot 的 currentness），都必须先用对应的非抛出谓词（`GiWorld.sealable`、`GpuNativeMaterialScene.giQueryAvailable`、`GpuScene.queryBindingsReadable`）判断，不满足就留给下一次 pump；把这类竞态当作致命错误，会让示例在 22–65 s 崩溃。只有带完整场景精化的真实整帧运行能暴露它们，隔离 oracle 不会。
 - **追踪 kernel 的计时对 WGSL 写法敏感**：语义相同的单体 trace kernel 换一种写法可以差一倍（W6 S3），所以拆成了四个小 kernel；比较计时仍必须是同一个着色器哈希。改追踪代码后跑 `gi-screen-equivalence` 确认射线不变。
 - **未提交命令里新建的 GPU 资源**：命令被中止（aborted）时，回调必须释放本命令新建的绑定缓冲（`GiGpuOwner.releaseUnsubmitted`），否则会累积到超出准入字节数，GI 报 "world store segment parameters exceeds the admitted owner bytes" 后失效（W7 修复）。

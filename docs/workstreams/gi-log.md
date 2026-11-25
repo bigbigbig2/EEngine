@@ -16,3 +16,10 @@ verifies:
 - 新设计按源码 `8eb04322` 重写：模块边界、完整数据路径与生命周期、方案比较（含 P2-3 放弃的回退和梯度支撑平面）、Cost Card、来源映射。
 - 来源账本 GI 一节、Shading domain、文档入口与源码注释里的旧引用改指新文档。
 - 只改文档和注释，没改代码。检查：`npm run check:quick`。
+
+## 2026-11-25 GI 审评与文档整理
+
+- 审评分三块（屏幕端、世界端、架构 / 生命周期），结论并入 [GI 设计](../design/eengine-gi-2026-11.md)（追踪保守量、容量超限、开放问题 S1 / P1 / W3 / N1 / L2、退休链残留）和工作线的步骤 R1–R3、N1 与决策记录；审评稿从未提交，已删除。
+- 设计按审评修复后的行为写（L1 inactive、W1 0.866v、T1 EXHAUSTED）。修复由另一个代理在工作树中修改，本条记录时没有提交。
+- Shading domain：补上 `contactOcclusion`，`GiWorldResidencyPlan` 改写为 clipmap 窗口，删除过时的 GI 材质目录陷阱。
+- 只改文档。没跑：test:node、全部 GPU oracle、P2 闭合。
