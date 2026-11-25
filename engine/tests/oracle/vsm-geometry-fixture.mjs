@@ -230,24 +230,40 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
       cameraWords.set(identity, 32);
       cameraWords.set([0, 0, 2], 60);
       const camera = make(256, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_SRC, cameraWords);
+      // Geometry ABI V5 positions: integer origin + u16 offsets at step 2^-8;
+      // the independent reference uses the same exactly representable values.
+      const positionStep = -8;
       const positions = [
         [-2.13, -1.91, 0.25],
         [5.27, -2.07, 0.25],
         [-2.09, 5.31, 0.25]
-      ];
+      ].map((vertex) => vertex.map((value) => Math.round(value * 2 ** -positionStep) * 2 ** positionStep));
       const residentWords = new Uint32Array(RESIDENT_CLUSTER_WORDS * 2);
       residentWords[0] = 2;
       residentWords.set([0, 0, 120, 6 | (1 << 8), 11], RESIDENT_CLUSTER_WORDS);
       const residentFloats = new Float32Array(residentWords.buffer);
       residentFloats.set([-2.13, -2.07, 0.25, 5.27, 5.31, 0.25], RESIDENT_CLUSTER_WORDS + 12);
       const resident = make(residentWords.byteLength, storage, residentWords);
+      // V5 block (6 vertices, mask 11): u16 xy @0, oct normal @24, uv0 @48, u16 z @72.
       const payloadWords = new Uint32Array(32);
-      const payloadFloats = new Float32Array(payloadWords.buffer);
-      for (let axis = 0; axis < 3; axis++)
-        for (let vertex = 0; vertex < 6; vertex++)
-          payloadFloats[axis * 6 + vertex] = positions[vertex % 3][axis];
-      payloadWords.set([0, 0x00003c00, 0x3c000000, 0, 0x00003c00, 0x3c000000], 24);
+      const payloadView = new DataView(payloadWords.buffer);
+      payloadWords.set([0, 0x00003c00, 0x3c000000, 0, 0x00003c00, 0x3c000000], 12);
       const payloadBytes = new Uint8Array(payloadWords.buffer);
+      const writePositionsV5 = (shiftX) => {
+        const grid = Array.from({ length: 6 }, (_, vertex) => positions[vertex % 3].map((value, axis) =>
+          Math.round((value + (axis === 0 && vertex >= 3 ? shiftX : 0)) * 2 ** -positionStep)));
+        const origin = [0, 1, 2].map((axis) => Math.min(...grid.map((vertex) => vertex[axis])));
+        grid.forEach((vertex, index) => {
+          const offset = vertex.map((value, axis) => value - origin[axis]);
+          check(offset.every((value) => value >= 0 && value <= 0xffff), "V5 fixture offsets exceed u16");
+          payloadView.setUint16(index * 4, offset[0], true);
+          payloadView.setUint16(index * 4 + 2, offset[1], true);
+          payloadView.setUint16(72 + index * 2, offset[2], true);
+        });
+        origin.forEach((value, axis) => { residentWords[RESIDENT_CLUSTER_WORDS + 20 + axis] = value >>> 0; });
+        residentWords[RESIDENT_CLUSTER_WORDS + 23] = positionStep >>> 0;
+      };
+      writePositionsV5(0);
       payloadBytes.set([0, 1, 2, 3, 4, 5], 120);
       const bank = make(payloadWords.byteLength, storage, payloadWords);
       const banks = [bank, bank, bank, bank];
@@ -340,9 +356,7 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
         allocWords[0] = allocWords[1] = noDirty ? 0 : sparsePages ? sparsePageCount : 2;
         device.queue.writeBuffer(allocation, 0, allocWords);
         payloadBytes.set(backface ? [0, 2, 1, 3, 5, 4] : [0, 1, 2, 3, 4, 5], 120);
-        for (let vertex = 3; vertex < 6; vertex++) {
-          payloadFloats[vertex] = positions[vertex - 3][0] + (disjoint ? 100 : 0);
-        }
+        writePositionsV5(disjoint ? 100 : 0);
         residentWords[RESIDENT_CLUSTER_WORDS + 3] = 6 | (triangles << 8);
         residentFloats[RESIDENT_CLUSTER_WORDS + 15] = disjoint ? 105.27 : 5.27;
         device.queue.writeBuffer(resident, 0, residentWords);
