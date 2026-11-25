@@ -48,7 +48,7 @@ export type ImageTextureResult = Omit<ImageTextureTask, "baseUrl" | "item" | "pl
 
 const liveLeases = new WeakSet<ImageTextureLease>();
 const importedResults = new WeakSet<object>();
-type ImageTextureLeaseDirectory = Pick<
+export type ImageTextureLeaseDirectory = Pick<
   ImageTextureDirectory,
   "planes" | "mipCount" | "recipe" | "sourceRevision"
 >;
@@ -65,6 +65,15 @@ export function registerImageDirectorySnapshot(
     throw new Error("Image receipt snapshot must be immutable");
   }
   directoryOrigins.set(snapshot, source);
+}
+
+export function imageLeaseSource(lease: ImageTextureLease): ImageTextureDirectory {
+  assertImageTextureLease(lease);
+  const source = directoryOrigins.get(lease.directory);
+  if (!source) {
+    throw new Error("Image receipt directory was not registered by its preparation owner");
+  }
+  return source;
 }
 
 /** Unique consumer handles share immutable CPU backing; closed handles cannot record again. */

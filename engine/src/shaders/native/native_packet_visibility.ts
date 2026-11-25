@@ -9,7 +9,7 @@ import { nativePublicationConstantAccessor } from "../../gpu/NativePublicationAb
 import type { FoliageSettings } from "../../render/foliage/FoliageSettings.js";
 import { FOLIAGE_FAST_SAMPLING_WGSL } from "../foliage_sampling.js";
 
-interface NativePacketForwardFragment {
+export interface NativePacketForwardFragment {
   readonly lit: boolean;
   readonly declarations: string;
   readonly body: string;

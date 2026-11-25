@@ -18,7 +18,7 @@ import type { GiLevelOrigins } from "./GiWorldResidencyPlan.js";
 import type { GiSdfWorldBindings } from "./GiSdfWorld.js";
 
 /** Devtools scope ids (NativeScopeCatalog): the composition reuses the retired build slot. */
-const GI_SDF_COMPOSE_SCOPE = 309;
+export const GI_SDF_COMPOSE_SCOPE = 309;
 
 const storage = (binding: number, write = false): GPUBindGroupLayoutEntry => ({
   binding,
@@ -26,7 +26,7 @@ const storage = (binding: number, write = false): GPUBindGroupLayoutEntry => ({
   buffer: { type: write ? "storage" : "read-only-storage" }
 });
 
-interface GiSdfClipmapFrame {
+export interface GiSdfClipmapFrame {
   readonly serial: number;
   readonly origins: GiLevelOrigins;
   readonly sdf: GiSdfWorldBindings;

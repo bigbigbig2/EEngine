@@ -5,7 +5,7 @@ import type { GraphicsContext } from "./GraphicsContext.js";
 import { GPULightCollection } from "./LightDatabase.js";
 import { GPUVolumetrics } from "./GPUVolumetrics.js";
 
-interface SceneEnvironmentFrameEvidence {
+export interface SceneEnvironmentFrameEvidence {
   readonly prepareCount: number;
   readonly changedLights: number;
   readonly fullResync: boolean;

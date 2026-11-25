@@ -13,9 +13,9 @@ import { resolveTextureView } from "../RenderTargetViews.js";
 import { fsr3JitterPhaseCount } from "../TemporalJitterController.js";
 import type { NativeTemporalSeed, NativeTemporalSeedGraphBinder } from "./NativeTemporalSeed.js";
 
-const NATIVE_TAA_UNIFORM_BYTES = 64;
+export const NATIVE_TAA_UNIFORM_BYTES = 64;
 
-interface NativeTaaFrameInput {
+export interface NativeTaaFrameInput {
   readonly width: number;
   readonly height: number;
   readonly jitter: readonly [number, number];
@@ -26,7 +26,7 @@ interface NativeTaaFrameInput {
   readonly historyReadIndex?: 0 | 1;
 }
 
-interface NativeTaaGraphInput {
+export interface NativeTaaGraphInput {
   readonly color: ResourceId;
   readonly depth: ResourceId;
   readonly seed: ResourceId;
@@ -67,7 +67,7 @@ interface NativeTaaCheckpoint {
 // YCoCg ray-box clipping + Lottes anti-flicker modulation (reference: Google Filament
 // taa.mat), and EEngine 128-bit identity disocclusion + foreground-shielded hashed
 // foliage Bernoulli variance relaxation.
-const NATIVE_TAA_WGSL = /* wgsl */ `
+export const NATIVE_TAA_WGSL = /* wgsl */ `
 ${TEMPORAL_SEED_CODEC_WGSL}
 
 struct NativeTaaUniforms {

@@ -28,8 +28,10 @@ import { textureBindingSetPolicy } from "./TextureBindingSetPolicy.js";
 import { encodeSamplerClass, GPU_MATERIAL_VISIBILITY_SAMPLER } from "./GpuMaterialVisibilityAbi.js";
 import { selectAppearanceProductProgram } from "../material/AppearanceGraphCompiler.js";
 import { TransparencyMode } from "../material/enums.js";
-const TEXTURE_RESIDENCY_BUDGET_BYTES = 2 * 1024 * 1024 * 1024;
-interface TextureBindingSetBankDescriptor {
+
+export const TEXTURE_RESIDENCY_MAX_SIZE = 16384;
+export const TEXTURE_RESIDENCY_BUDGET_BYTES = 2 * 1024 * 1024 * 1024;
+export interface TextureBindingSetBankDescriptor {
   readonly bindingSlot: number;
   readonly formatClass: GPUTextureFormat;
   readonly sizeClass: number;
@@ -56,7 +58,7 @@ export interface TextureResidencyStage {
   readonly textureMipRanges: ReadonlyMap<Texture, readonly [number, number]>;
   readonly surfacePublications: ReadonlyMap<Texture, TextureSurfacePublication>;
 }
-interface TextureResidencyDescriptor {
+export interface TextureResidencyDescriptor {
   readonly slot: number;
   readonly generation: number;
   readonly formatClass: GPUTextureFormat;

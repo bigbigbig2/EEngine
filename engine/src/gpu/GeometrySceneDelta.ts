@@ -18,7 +18,7 @@ export interface GeometrySceneDelta {
    * Valid only together with this receipt's previous source. */
   readonly appearanceUnchanged?: true;
 }
-interface GeometryInstanceDelta {
+export interface GeometryInstanceDelta {
   readonly world: InstanceSetHandle;
   readonly changed: Uint32Array;
   readonly edits: readonly GeometryRowEdit[];

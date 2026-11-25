@@ -28,7 +28,7 @@ import { frameGeometrySourceWgsl, FRAME_ATTRIBUTE_OCT_DECODE_WGSL } from "./geom
  * THE SOFTWARE.
  */
 
-function worldRaySourceWgsl(inlineMetadata = false): string {
+export function worldRaySourceWgsl(inlineMetadata = false): string {
   let code = /* wgsl */ `
 ${FRAME_ATTRIBUTE_OCT_DECODE_WGSL}
 ${frameGeometrySourceWgsl(true, true, true)}

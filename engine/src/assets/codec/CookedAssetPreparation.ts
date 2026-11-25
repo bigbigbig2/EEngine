@@ -108,7 +108,7 @@ const GEOMETRY_ADMISSION_TOTAL_FACTOR = 5;
 const GEOMETRY_ADMISSION_READY_FACTOR = 2;
 
 /** The single admission point a geometry scheduler consults before starting a read (review 10.6 D3). */
-interface GeometryReadAdmissionV1 {
+export interface GeometryReadAdmissionV1 {
   /** True when a read of `decodedBytes` would be admitted by preparation credit without queueing. */
   fits(decodedBytes: number): boolean;
   /** Called after preparation credit is returned; a held scheduler should pump again. */

@@ -1,4 +1,4 @@
-const GEOMETRY_PAGE_DEMAND_ABI_VERSION = 2;
+export const GEOMETRY_PAGE_DEMAND_ABI_VERSION = 2;
 export const GEOMETRY_PAGE_DEMAND_HEADER_BYTES = 32;
 export const GEOMETRY_PAGE_DEMAND_RECORD_BYTES = 16;
 export const GEOMETRY_PAGE_DEMAND_MAX_PRIORITY = 0xffff;
@@ -7,18 +7,18 @@ export const GEOMETRY_PAGE_DEMAND_FLAG_SHADOW = 1 << 17;
 export const GEOMETRY_PAGE_DEMAND_FLAG_PREDICTIVE = 1 << 18;
 export const GEOMETRY_PAGE_DEMAND_FLAG_RESIDENT_USAGE = 1 << 19;
 export const GEOMETRY_PAGE_DEMAND_DEFAULT_FLAGS_V1 = 0x0001ffff;
-const GEOMETRY_PAGE_DEMAND_FLAGS_MASK = 0x000f0000;
+export const GEOMETRY_PAGE_DEMAND_FLAGS_MASK = 0x000f0000;
 /** Readback ring upper bound for one bounded demand queue. */
-const GEOMETRY_PAGE_DEMAND_MAX_QUEUE_BYTES_V1 = 256 * 1024;
+export const GEOMETRY_PAGE_DEMAND_MAX_QUEUE_BYTES_V1 = 256 * 1024;
 export const GEOMETRY_PAGE_DEMAND_MAX_RECORD_CAPACITY_V1 = Math.floor(
   (GEOMETRY_PAGE_DEMAND_MAX_QUEUE_BYTES_V1 - GEOMETRY_PAGE_DEMAND_HEADER_BYTES) /
     (2 * GEOMETRY_PAGE_DEMAND_RECORD_BYTES)
 );
 /** Product-local request mask header: attempted, unique, duplicate, overflow. */
-const GEOMETRY_PAGE_DEMAND_MASK_HEADER_BYTES_V1 = 16;
-const GEOMETRY_PAGE_DEMAND_MASK_WORD_BYTES_V1 = 4;
+export const GEOMETRY_PAGE_DEMAND_MASK_HEADER_BYTES_V1 = 16;
+export const GEOMETRY_PAGE_DEMAND_MASK_WORD_BYTES_V1 = 4;
 /** The mask is frame-local scratch and must remain independently bounded. */
-const GEOMETRY_PAGE_DEMAND_MAX_MASK_BYTES_V1 = 1024 * 1024;
+export const GEOMETRY_PAGE_DEMAND_MAX_MASK_BYTES_V1 = 1024 * 1024;
 
 export interface GeometryPageDemandV1 {
   readonly productTableSlot: number;
@@ -34,7 +34,7 @@ export interface GeometryPageDemandV1 {
   readonly query?: boolean;
 }
 
-interface GeometryPageDemandQueueHeaderV1 {
+export interface GeometryPageDemandQueueHeaderV1 {
   readonly attempted: number;
   readonly capacity: number;
   readonly overflow: 0 | 1;
@@ -44,7 +44,7 @@ interface GeometryPageDemandQueueHeaderV1 {
   readonly usageOverflow: 0 | 1;
 }
 
-interface GeometryPageDemandQueueStateV1 {
+export interface GeometryPageDemandQueueStateV1 {
   attempted: number;
   capacity: number;
   overflow: 0 | 1;
@@ -55,7 +55,7 @@ interface GeometryPageDemandQueueStateV1 {
   readonly records: GeometryPageDemandV1[];
 }
 
-interface GeometryPageDemandMaskStateV1 {
+export interface GeometryPageDemandMaskStateV1 {
   readonly pageCount: number;
   readonly words: Uint32Array;
   attempted: number;

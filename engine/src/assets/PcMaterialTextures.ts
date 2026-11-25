@@ -9,7 +9,7 @@ import { ImageTextureSource } from "./ImageTextureSource.js";
 import type { ImageTextureSemantic } from "./ImageTextureProduct.js";
 import { imageTextureHash } from "./ImageTextureProduct.js";
 
-interface MaterialImagePreparationEvidence {
+export interface MaterialImagePreparationEvidence {
   readonly decodeMs: number;
   readonly encodeMs: number;
 }

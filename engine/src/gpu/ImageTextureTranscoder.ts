@@ -13,7 +13,7 @@ import type { CommandSubmissionObserver } from "../framegraph/GPUCommandContext.
 
 import { PreparedComputePipeline, PreparedRenderPipeline } from "./PreparedPipeline.js";
 
-type ImageEncoderVariant = "bc7-rgb" | "bc7-rgba" | "bc5-rg" | "bc4-r";
+export type ImageEncoderVariant = "bc7-rgb" | "bc7-rgba" | "bc5-rg" | "bc4-r";
 export interface ImageKernelSource {
   readonly revision: "b9ea643a08cb9eef3a9ddc64564089bdd6fd0daf";
   readonly scope: "local-evaluation" | "authorized-production";
@@ -25,7 +25,7 @@ export interface ImageRecordCommand {
   observeSubmission(observer: CommandSubmissionObserver): void;
 }
 
-interface ImageEncodeDestination {
+export interface ImageEncodeDestination {
   readonly texture: GPUTexture;
   readonly mip: number;
   readonly layer: number;

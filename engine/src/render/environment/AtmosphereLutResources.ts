@@ -4,7 +4,7 @@ import { atmosphereLutStages } from "../../shaders/atmosphere/lut.js";
 
 export type AtmosphereLutName =
   "transmittance" | "multipleScattering" | "scattering" | "higherOrderScattering" | "irradiance";
-const ATMOSPHERE_LUT_SIZES = Object.freeze({
+export const ATMOSPHERE_LUT_SIZES = Object.freeze({
   transmittance: [256, 64, 1],
   multipleScattering: [64, 64, 1],
   scattering: [256, 128, 32],

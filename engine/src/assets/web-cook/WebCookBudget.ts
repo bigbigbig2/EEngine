@@ -1,4 +1,4 @@
-interface WebCookGlobalBudgetLimits {
+export interface WebCookGlobalBudgetLimits {
   /** Maximum concurrently admitted CookSessions across the whole page. */
   readonly maxActiveSessions: number;
   /** Maximum live decoded output bytes across all sessions. */
@@ -9,7 +9,7 @@ interface WebCookGlobalBudgetLimits {
   readonly maxWasmBytes: number;
 }
 
-type WebCookBudgetKind = "output" | "source" | "wasm";
+export type WebCookBudgetKind = "output" | "source" | "wasm";
 
 export interface WebCookBudgetLease {
   readonly id: number;

@@ -1,13 +1,13 @@
 /** Internal binding range. Explicit sizes prevent a typed arena view from
  * accidentally binding the writable neighbours in the same GPUBuffer. */
-interface GpuStorageRange {
+export interface GpuStorageRange {
   readonly buffer: GPUBuffer;
   readonly offset: number;
   readonly size: number;
 }
-type GpuStorageInput = GPUBuffer | GpuStorageRange;
+export type GpuStorageInput = GPUBuffer | GpuStorageRange;
 
-function gpuStorageRange(
+export function gpuStorageRange(
   input: GpuStorageInput,
   limits: GPUSupportedLimits,
   minBytes: number,
@@ -31,7 +31,7 @@ function gpuStorageRange(
 
 /** Read/read overlap is legal; a writer must have a disjoint range from every
  * other binding in its dispatch. Validation happens at preparation, not lanes. */
-function requireDisjointStorageRanges(
+export function requireDisjointStorageRanges(
   reads: readonly GpuStorageRange[],
   writes: readonly GpuStorageRange[],
 ): void {

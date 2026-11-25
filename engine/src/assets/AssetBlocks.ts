@@ -1,5 +1,7 @@
 import { decodeGeometryZstd, decodeGeometryMeshZstd } from "./codec/GeometryZstd.js";
 import { imageTextureHash } from "./ImageTextureProduct.js";
+
+export const ASSET_BLOCK_DIRECTORY_BYTES = 64;
 export interface AssetBlock {
   readonly blobId: string;
   readonly offset: bigint;
@@ -18,7 +20,7 @@ const crcTable = Uint32Array.from({ length: 256 }, (_, index) => {
   return value >>> 0;
 });
 
-function assetBlockChecksum(bytes: Uint8Array): number {
+export function assetBlockChecksum(bytes: Uint8Array): number {
   let crc = 0xffffffff;
   for (let index = 0; index < bytes.length; index++) {
     crc = (crc >>> 8) ^ crcTable[(crc ^ bytes[index]!) & 255]!;

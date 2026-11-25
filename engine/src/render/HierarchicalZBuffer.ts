@@ -17,8 +17,9 @@ import type { ResourceHandle } from "../gpu/ResourceAccounting.js";
 
 export { hzbMipLevelCount } from "./HzbReference.js";
 
-const HZB_FORMAT: GPUTextureFormat = "rg16float";
-const HZB_FORMAT_REVISION = 3;
+export const HZB_FORMAT: GPUTextureFormat = "rg16float";
+export const HZB_FORMAT_REVISION = 3;
+export const HZB_COMPUTE_PASSES_PER_BUILD = 1;
 const SOURCE_REGION_BYTES = 16;
 
 const FROM_DEPTH_GROUP: GPUBindGroupLayoutDescriptor = {
@@ -101,7 +102,7 @@ fn main(@builtin(local_invocation_index) mip: u32) {
   }
 };
 
-type HzbFrameRevision = Partial<
+export type HzbFrameRevision = Partial<
   Pick<HzbHistoryRevision, "camera" | "renderScale" | "feature" | "format">
 >;
 

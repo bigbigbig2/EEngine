@@ -2,21 +2,21 @@ import { VIEW_GEOMETRY_WGSL } from "./ViewGeometryAbi.js";
 
 /** Final-pixel ABI5: instance32 + resident descriptor24/original primitive8.
  * Descriptor and instance lifetimes belong to the frozen frame context. */
-const GPU_VISIBILITY_KEY_ABI_VERSION = 5;
+export const GPU_VISIBILITY_KEY_ABI_VERSION = 5;
 export const GPU_VISIBILITY_KEY_EMPTY = 0xffffffff;
-const GPU_VISIBILITY_KEY_INVALID = 0xfffffffe;
-const GPU_VISIBILITY_KEY_DESCRIPTOR_BITS = 24;
-const GPU_VISIBILITY_KEY_DESCRIPTOR_MASK = 0x00ffffff;
-const GPU_VISIBILITY_KEY_LOCAL_PRIMITIVE_BITS = 8;
+export const GPU_VISIBILITY_KEY_INVALID = 0xfffffffe;
+export const GPU_VISIBILITY_KEY_DESCRIPTOR_BITS = 24;
+export const GPU_VISIBILITY_KEY_DESCRIPTOR_MASK = 0x00ffffff;
+export const GPU_VISIBILITY_KEY_LOCAL_PRIMITIVE_BITS = 8;
 export const GPU_VISIBILITY_KEY_LOCAL_PRIMITIVE_SHIFT = 24;
-const GPU_VISIBILITY_KEY_MAX_LOCAL_PRIMITIVE = 127;
-const GPU_VISIBILITY_KEY_MAX_DESCRIPTOR_SLOT = 0x00fffffe;
+export const GPU_VISIBILITY_KEY_MAX_LOCAL_PRIMITIVE = 127;
+export const GPU_VISIBILITY_KEY_MAX_DESCRIPTOR_SLOT = 0x00fffffe;
 export type VisibilityKey = readonly [number, number];
-interface GpuVisibilityBufferLimits {
+export interface GpuVisibilityBufferLimits {
   readonly maxBufferSize: number;
   readonly maxStorageBufferBindingSize: number;
 }
-const GPU_VISIBILITY_KEY_SCHEMA = Object.freeze({
+export const GPU_VISIBILITY_KEY_SCHEMA = Object.freeze({
   name: "EEngineVisibilityKeyV5",
   version: 5,
   bitCount: 64,
@@ -47,7 +47,7 @@ export function encodeVisibilityKey(
   }
   return Object.freeze([instanceSlot, (descriptorSlot | (primitive << 24)) >>> 0]);
 }
-type VisibilityKeyDecodeResult =
+export type VisibilityKeyDecodeResult =
   | Readonly<{ kind: "empty" }>
   | Readonly<{ kind: "invalid" }>
   | Readonly<{ kind: "valid"; instanceSlot: number; descriptorSlot: number; localPrimitive: number }>;
@@ -66,8 +66,8 @@ export function decodeVisibilityKey(key: VisibilityKey): VisibilityKeyDecodeResu
   }
   return Object.freeze({ kind: "valid", instanceSlot: key[0], descriptorSlot, localPrimitive });
 }
-const isVisibilityKeyEmpty = (key: VisibilityKey) => decodeVisibilityKey(key).kind === "empty";
-const isVisibilityKeyValid = (key: VisibilityKey) => decodeVisibilityKey(key).kind === "valid";
+export const isVisibilityKeyEmpty = (key: VisibilityKey) => decodeVisibilityKey(key).kind === "empty";
+export const isVisibilityKeyValid = (key: VisibilityKey) => decodeVisibilityKey(key).kind === "valid";
 
 export const GPU_VISIBILITY_KEY_WGSL = /* wgsl */ `
 ${VIEW_GEOMETRY_WGSL}
@@ -89,7 +89,7 @@ fn eengine_visibility_key_decode(key: vec2u) -> EEngineVisibilityKeyResolveResul
 fn eengine_visibility_key_is_valid(key: vec2u) -> bool { return view_geometry_key_decode(key).valid; }
 fn eengine_visibility_key_is_empty(key: vec2u) -> bool { return view_geometry_key_decode(key).empty; }
 `;
-function gpuVisibilityKeyRenderPassAttachments(
+export function gpuVisibilityKeyRenderPassAttachments(
   visibilityKey: GPUTextureView
 ): readonly GPURenderPassColorAttachment[] {
   return [

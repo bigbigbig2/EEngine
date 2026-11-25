@@ -18,8 +18,8 @@ function clamp(value: number, min: number, max: number): number {
   return value < min ? min : value > max ? max : value;
 }
 
-type OrbitControlsEvent = { readonly type: "change" | "start" | "end" };
-type OrbitControlsListener = (event: OrbitControlsEvent) => void;
+export type OrbitControlsEvent = { readonly type: "change" | "start" | "end" };
+export type OrbitControlsListener = (event: OrbitControlsEvent) => void;
 
 type PointerState = { x: number; y: number; pointerType: string };
 

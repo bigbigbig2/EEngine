@@ -5,7 +5,7 @@ import { LINEAR_REC709_TO_REC2020_WGSL } from "../working_color.js";
 // Full notices and source/asset manifest: render/assets/sssr.
 // Keep the permission notice INSIDE generated shader strings so production
 // bundling cannot strip it with ordinary TypeScript comments.
-const SSSR_LICENSE_WGSL = /* wgsl */ `
+export const SSSR_LICENSE_WGSL = /* wgsl */ `
 // Copyright (C) 2024 Advanced Micro Devices, Inc.
 // Copyright (c) 2015 Playdead (ClipAABB).
 //

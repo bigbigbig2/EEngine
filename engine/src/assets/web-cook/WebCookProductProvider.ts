@@ -13,7 +13,7 @@ import {
   type GeometryMeshSdfSourceV1
 } from "../geometry-product/GeometryMeshSdfSourceV1.js";
 
-interface WebCookProductProviderOptions {
+export interface WebCookProductProviderOptions {
   readonly maxBufferedPages: number;
   readonly maxBufferedBytes: number;
   readonly returnOutputCredits: (blockCount: number, bytes: number) => void;

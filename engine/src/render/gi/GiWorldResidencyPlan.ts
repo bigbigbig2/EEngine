@@ -13,7 +13,7 @@ import type { GiV3Settings } from "./GiV3Settings.js";
  * this, so a camera moving back and forth across a brick boundary (head bob,
  * standing on a boundary) does not scroll the window on every crossing.
  */
-const GI_RESIDENCY_HYSTERESIS_BRICKS = 0.25;
+export const GI_RESIDENCY_HYSTERESIS_BRICKS = 0.25;
 
 export type GiLevelOrigin = readonly [number, number, number];
 export type GiLevelOrigins = readonly GiLevelOrigin[];
@@ -112,4 +112,11 @@ export function giScrolledRows(previous: GiLevelOrigins | null, next: GiLevelOri
     }
   }
   return rows;
+}
+
+/** Chebyshev distance of a window cell from the window centre, in bricks
+ * (0 for the central cells, `half - 1` for the boundary shell). */
+export function giWindowDistance(local: GiLevelOrigin, dimension: number): number {
+  const half = Math.floor(dimension / 2);
+  return Math.max(...local.map((offset) => Math.max(offset - half, half - 1 - offset)));
 }

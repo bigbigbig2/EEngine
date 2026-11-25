@@ -3,7 +3,7 @@
 // C++ mirror: engine/tools/asset-core/include/eengine_asset/VegetationFormat.h.
 import { decodeFloat16, encodeFloat16 } from "../../core/Float16.js";
 
-const VEGETATION_INVALID_ID = 0xffffffff;
+export const VEGETATION_INVALID_ID = 0xffffffff;
 
 export const VEGETATION_TABLE = Object.freeze({
   assetToAssembly: 0,
@@ -23,10 +23,10 @@ export const VEGETATION_TABLE = Object.freeze({
 /** PartInstance entries per integrity page (64 KiB of 64-byte records), §3.11. */
 export const PART_INSTANCES_PER_PAGE = 1024;
 /** PartInstance blob alignment in the page data region. */
-const PART_INSTANCE_BLOB_ALIGNMENT = 65536;
+export const PART_INSTANCE_BLOB_ALIGNMENT = 65536;
 /** Hard limit on any vegetation pack's first frame. */
-const VEGETATION_FIRST_FRAME_LIMIT_BYTES = 64 * 1024 * 1024;
-type VegetationTableName = keyof typeof VEGETATION_TABLE;
+export const VEGETATION_FIRST_FRAME_LIMIT_BYTES = 64 * 1024 * 1024;
+export type VegetationTableName = keyof typeof VEGETATION_TABLE;
 export const VEGETATION_TABLE_NAMES = Object.freeze(
   Object.keys(VEGETATION_TABLE) as VegetationTableName[]
 );
@@ -45,11 +45,11 @@ export const VEGETATION_TABLE_STRIDE: Readonly<Record<VegetationTableName, numbe
   partInstancePage: 32,
   packImport: 48
 });
-const VEGETATION_TABLE_COUNT = VEGETATION_TABLE_NAMES.length;
-const VEGETATION_DIRECTORY_ENTRY_BYTES = 16;
+export const VEGETATION_TABLE_COUNT = VEGETATION_TABLE_NAMES.length;
+export const VEGETATION_DIRECTORY_ENTRY_BYTES = 16;
 export const VEGETATION_DIRECTORY_BYTES = VEGETATION_TABLE_COUNT * VEGETATION_DIRECTORY_ENTRY_BYTES;
 /** Tables start 8-byte aligned so u64 fields stay naturally aligned. */
-const VEGETATION_TABLE_ALIGNMENT = 8;
+export const VEGETATION_TABLE_ALIGNMENT = 8;
 
 export const ASSEMBLY_CLASS = Object.freeze({ tree: 0, foliageOnly: 1, solid: 2 });
 export const ASSEMBLY_FLAGS = Object.freeze({
@@ -59,9 +59,9 @@ export const ASSEMBLY_FLAGS = Object.freeze({
   hasImpostor: 1 << 4
 });
 const ASSEMBLY_KNOWN_FLAGS = 0x1f;
-const IMPOSTOR_GRID_SIZES = Object.freeze([8, 12, 16]);
-const DEPTH_GRID_VERTICES_PER_SIDE = 17;
-const DEPTH_GRID_CELLS_PER_SIDE = 16;
+export const IMPOSTOR_GRID_SIZES = Object.freeze([8, 12, 16]);
+export const DEPTH_GRID_VERTICES_PER_SIDE = 17;
+export const DEPTH_GRID_CELLS_PER_SIDE = 16;
 export const ATLAS_POOL = Object.freeze({ base: 0, full: 1 });
 export const ATLAS_CODEC = Object.freeze({ bc: 0, astcReserved: 1 });
 export const PLANT_FLAGS = Object.freeze({ impostorAllowed: 1 << 0, hasCullDistance: 1 << 1 });
@@ -86,13 +86,13 @@ function requireZero(value: number | bigint, what: string): void {
 
 // --- Directory --------------------------------------------------------------
 
-interface VegetationTableEntry {
+export interface VegetationTableEntry {
   /** Relative to the vegetation section start. */
   readonly offset: number;
   readonly count: number;
   readonly stride: number;
 }
-type VegetationDirectory = Readonly<Record<VegetationTableName, VegetationTableEntry>>;
+export type VegetationDirectory = Readonly<Record<VegetationTableName, VegetationTableEntry>>;
 
 /**
  * Validates the fixed 11-entry directory: canonical strides, empty tables at offset 0,
@@ -175,7 +175,7 @@ export function layoutVegetationDirectory(
 
 // --- Records ----------------------------------------------------------------
 
-interface AssemblyRecord {
+export interface AssemblyRecord {
   readonly boundsSphere: Vec4;
   readonly boundsMin: Vec3;
   readonly boundsMax: Vec3;
@@ -224,7 +224,7 @@ export function encodeAssemblyRecord(view: DataView, at: number, record: Assembl
   view.setFloat32(at + 60, record.queryCutError, true);
 }
 
-interface AssemblyDomain {
+export interface AssemblyDomain {
   readonly asset: number;
   readonly firstPartInstance: number;
   readonly partInstanceCount: number;
@@ -277,7 +277,7 @@ export function encodePartInstance(view: DataView, at: number, part: PartInstanc
   view.setUint32(at + 60, 0, true);
 }
 
-interface PartProxyRecord {
+export interface PartProxyRecord {
   readonly group: number;
   readonly domainAsset: number;
   readonly partInstance: number;
@@ -301,7 +301,7 @@ export function encodePartProxyRecord(view: DataView, at: number, proxy: PartPro
   view.setFloat32(at + 12, proxy.error, true);
 }
 
-interface ImpostorDescriptor {
+export interface ImpostorDescriptor {
   readonly centerRadius: Vec4;
   readonly boxMin: Vec3;
   readonly grid: number;
@@ -361,12 +361,12 @@ export function encodeImpostorDescriptor(view: DataView, at: number, descriptor:
 }
 
 /** Frame location entries per descriptor: base grid², then full grid² when flags bit0. */
-function impostorFrameLocationCount(descriptor: ImpostorDescriptor): number {
+export function impostorFrameLocationCount(descriptor: ImpostorDescriptor): number {
   const frames = descriptor.grid * descriptor.grid;
   return descriptor.flags & 1 ? frames * 2 : frames;
 }
 
-interface FrameLocation {
+export interface FrameLocation {
   readonly layer: number;
   readonly slotX: number;
   readonly slotY: number;
@@ -384,7 +384,7 @@ export function unpackFrameLocation(packed: number): FrameLocation {
   return Object.freeze({ layer: packed & 0xfff, slotX: (packed >>> 12) & 0x3ff, slotY: (packed >>> 22) & 0x3ff });
 }
 
-interface AtlasPage {
+export interface AtlasPage {
   readonly pool: number;
   readonly codec: number;
   readonly layer: number;
@@ -414,7 +414,7 @@ export function encodeAtlasPage(view: DataView, at: number, page: AtlasPage): vo
   view.setBigUint64(at + 8, page.blobOffset, true);
 }
 
-interface GroundTile {
+export interface GroundTile {
   readonly cell: number;
   readonly firstPage: number;
   readonly tilesX: number;
@@ -440,7 +440,7 @@ export function encodeGroundTile(view: DataView, at: number, tile: GroundTile): 
   view.setFloat32(at + 12, tile.texelMetres, true);
 }
 
-interface ImpostorDepthGrid {
+export interface ImpostorDepthGrid {
   /** 17×17 vertex heights, frame space [-1, 1] mapped to 0..255, rounded towards the viewer. */
   readonly height: Uint8Array;
   /** 16×16 empty-cell bits as 8 words; cell = x + 16y. */
@@ -497,7 +497,7 @@ export function encodePartInstancePage(view: DataView, at: number, page: PartIns
 }
 
 /** Pages tile the PartInstance table in order, 1,024 entries each, last page may be short. */
-function validatePartInstancePages(pages: readonly PartInstancePage[], partInstanceCount: number): void {
+export function validatePartInstancePages(pages: readonly PartInstancePage[], partInstanceCount: number): void {
   const expected = Math.ceil(partInstanceCount / PART_INSTANCES_PER_PAGE);
   if (pages.length !== expected) throw new RangeError("Vegetation partInstancePage count does not cover the table");
   pages.forEach((page, i) => {
@@ -546,7 +546,7 @@ export interface VegetationSection {
   readonly depthGrids: readonly ImpostorDepthGrid[];
 }
 
-interface VegetationSectionLimits {
+export interface VegetationSectionLimits {
   readonly assetCount: number;
   readonly materialCount: number;
   readonly groupCount: number;
@@ -611,7 +611,7 @@ function check(condition: boolean, message: string): void {
   if (!condition) throw new RangeError(`Vegetation section: ${message}`);
 }
 
-function validateVegetationReferences(section: VegetationSection, limits: VegetationSectionLimits): void {
+export function validateVegetationReferences(section: VegetationSection, limits: VegetationSectionLimits): void {
   const { assetToAssembly, assemblies, domains, partInstances, partProxies, impostors } = section;
   check(
     assetToAssembly.length === 0 || assetToAssembly.length === limits.assetCount,

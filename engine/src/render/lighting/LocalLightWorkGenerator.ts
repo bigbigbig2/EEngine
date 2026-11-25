@@ -54,7 +54,7 @@ export function localLightPublication(lights: GPULightCollection): LocalLightPub
   };
 }
 
-interface LocalLightPublication {
+export interface LocalLightPublication {
   readonly buffer: GPUBuffer;
   readonly revision: number;
   /** Exact staged-or-active DB slots; no old filtered list. */
@@ -62,7 +62,7 @@ interface LocalLightPublication {
   readonly currentRevision: () => number;
 }
 
-interface LocalLightView {
+export interface LocalLightView {
   readonly width: number;
   readonly height: number;
   readonly near: number;
@@ -72,7 +72,7 @@ interface LocalLightView {
   readonly view: ArrayLike<number>;
 }
 
-interface LocalLightWorkRequest {
+export interface LocalLightWorkRequest {
   /** Optional final frame-directory segment; caller owns its completion fence.
    * The producer writes it directly. No private lookup allocation or copy. */
   readonly lookupTarget?: GPUBufferBinding;

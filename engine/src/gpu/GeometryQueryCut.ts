@@ -24,7 +24,7 @@ export interface GeometryQueryAssetDemand {
  *   group with its coarse clusters, monotone towards the roots) is within the
  *   demand's `maximumError` (object space). Consumers that only need surface
  *   coverage at a known scale use it (GI world voxels). */
-type GeometryQueryRefinement = "exact" | "coverage-error";
+export type GeometryQueryRefinement = "exact" | "coverage-error";
 
 /** Immutable cold-publication plan. Physical page addresses are acquired only
  * after the existing streaming owner has published the complete selected cut. */

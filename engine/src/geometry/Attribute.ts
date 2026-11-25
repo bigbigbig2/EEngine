@@ -244,4 +244,27 @@ export class Attribute {
 
 (Attribute.prototype as { isAttribute?: boolean }).isAttribute = true;
 
+export function gatherAttributeByIndices(
+  e: { [i: number]: number },
+  t: BinaryReader,
+  n: Attribute,
+  r: number,
+): void {
+  const s = n.data;
+  const a = n.spec.itemSize;
+  for (let i = 0; i < r; i++) {
+    const idx = t.readUint32();
+    for (let j = 0; j < a; j++) {
+      e[i * a + j] = s[idx * a + j]!;
+    }
+  }
+}
+
 export { inferDataTypeFromArray as dataTypeFromArray, ctorFromDataType };
+
+export const Ji = AttributeSpec;
+export const Ki = Attribute;
+export const Xi = typedArrayEquals;
+export const Mi = gatherAttributeByIndices;
+export const Yi = inferDataTypeFromArray;
+export const Zi = ctorFromDataType;

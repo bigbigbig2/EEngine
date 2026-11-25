@@ -6,7 +6,7 @@ import {
   type GPUSceneEnvironmentEvidence,
 } from "./GPUSceneEnvironmentContext.js";
 
-interface GPUSceneEnvironmentManagerEvidence {
+export interface GPUSceneEnvironmentManagerEvidence {
   readonly contextCount: number;
   readonly prepareCount: number;
 }

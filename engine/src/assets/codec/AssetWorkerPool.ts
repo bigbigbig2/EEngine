@@ -8,7 +8,7 @@ export function assertAssetWorkerResult(value: unknown): asserts value is object
   }
 }
 
-interface AssetWorkerPoolOptions {
+export interface AssetWorkerPoolOptions {
   readonly maxWorkers: number;
   readonly maxInFlightEstimatedBytes: number;
   readonly maxQueuedTasks?: number;
@@ -37,13 +37,13 @@ interface AssetWorkerPoolOptions {
   readonly onWorkerRemoved?: (worker: Worker) => void;
 }
 
-interface AssetWorkerRegistration {
+export interface AssetWorkerRegistration {
   readonly key: string;
   readonly value: unknown;
   readonly bytes: number;
 }
 
-interface AssetWorkerTask<TRequest> {
+export interface AssetWorkerTask<TRequest> {
   readonly request: TRequest;
   readonly transfer: readonly Transferable[];
   readonly estimatedPeakBytes: number;
@@ -64,7 +64,7 @@ interface AssetWorkerTask<TRequest> {
   readonly discardOnCancel?: boolean;
 }
 
-interface AssetWorkerPoolEvidence {
+export interface AssetWorkerPoolEvidence {
   readonly workersCreated: number;
   readonly workersRetired: number;
   readonly activeWorkers: number;

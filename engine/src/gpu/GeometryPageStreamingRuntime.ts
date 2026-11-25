@@ -51,7 +51,7 @@ const PUBLICATION_GPU_TARGET_MS = (1000 / 60) * 1.1;
 const PUBLICATION_MIN_SCALE = 1 / 8;
 const PUBLICATION_SCALE_STEP = 1 / 8;
 
-interface GeometryPageStreamingRuntimeOptionsV1 {
+export interface GeometryPageStreamingRuntimeOptionsV1 {
   readonly scheduler?: GeometryPageSchedulerV1;
   readonly schedulerOptions?: GeometryPageSchedulerOptionsV1;
   readonly readback?: Omit<GpuGeometryDemandReadbackRingOptionsV1, "device">;
@@ -67,7 +67,7 @@ interface GeometryPageStreamingRuntimeOptionsV1 {
   readonly maxFeedbackBytes?: number;
 }
 
-interface GeometryPageStreamingPollEvidenceV1 {
+export interface GeometryPageStreamingPollEvidenceV1 {
   readonly completedFrame: number;
   readonly cancelled?: boolean;
   readonly mappedSlots: number;

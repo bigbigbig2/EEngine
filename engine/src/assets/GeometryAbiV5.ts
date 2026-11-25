@@ -6,10 +6,10 @@
 import { GEOMETRY_LAYOUT_V5 as L } from "./GeometryLayoutV5.generated.js";
 
 export const OEGPACK_V7_FORMAT_MAJOR = 7;
-const OEGPACK_V7_FORMAT_MINOR = 0;
+export const OEGPACK_V7_FORMAT_MINOR = 0;
 export const OEGPACK_V7_HEADER_BYTES = 352;
 /** Byte offsets of the fields OEGPACK 7 appends after the 288-byte V4 header. */
-const OEGPACK_V7_HEADER_TAIL = Object.freeze({
+export const OEGPACK_V7_HEADER_TAIL = Object.freeze({
   vegetationSectionOffset: 288,
   vegetationSectionBytes: 296,
   atlasBlobOffset: 304,
@@ -20,23 +20,23 @@ const OEGPACK_V7_HEADER_TAIL = Object.freeze({
 });
 
 export const GEOMETRY_V5_MESHLET_HEADER_BYTES = L.meshletHeaderBytes;
-const GEOMETRY_V5_MESHLET_LAYOUT = L.meshlet;
-const GEOMETRY_V5_VERTEX_FORMAT_STRIDE = 16;
-const GEOMETRY_V5_ASSET_FLAGS = L.assetFlags;
-const GEOMETRY_V5_ASSET_KNOWN_MASK = 0x1f;
-const GEOMETRY_V5_GROUP_FLAGS = L.groupFlags;
+export const GEOMETRY_V5_MESHLET_LAYOUT = L.meshlet;
+export const GEOMETRY_V5_VERTEX_FORMAT_STRIDE = 16;
+export const GEOMETRY_V5_ASSET_FLAGS = L.assetFlags;
+export const GEOMETRY_V5_ASSET_KNOWN_MASK = 0x1f;
+export const GEOMETRY_V5_GROUP_FLAGS = L.groupFlags;
 /** Bits cook may write in a group directory entry; bit 8 is the runtime EFFECTIVE bit. */
-const GEOMETRY_V5_GROUP_COOK_MASK = 0xff;
-const GEOMETRY_V5_VOXEL_VERTEX_FORMAT_ID = 0xff;
-const GEOMETRY_V5_MAX_PART_INSTANCES_PER_DOMAIN = 65536;
-const GEOMETRY_V5_MIN_POSITION_STEP_LOG2 = -24;
-const GEOMETRY_V5_MAX_POSITION_STEP_LOG2 = 8;
+export const GEOMETRY_V5_GROUP_COOK_MASK = 0xff;
+export const GEOMETRY_V5_VOXEL_VERTEX_FORMAT_ID = 0xff;
+export const GEOMETRY_V5_MAX_PART_INSTANCES_PER_DOMAIN = 65536;
+export const GEOMETRY_V5_MIN_POSITION_STEP_LOG2 = -24;
+export const GEOMETRY_V5_MAX_POSITION_STEP_LOG2 = 8;
 /** |origin + u| must stay below 2^24 so the integer to float conversion is exact. */
-const GEOMETRY_V5_MAX_QUANTIZED_MAGNITUDE = 1 << 24;
-const VOXEL_CLUSTER_HEADER_V5_BYTES = 32;
-const VOXEL_BRICK_V5_BYTES = 16;
-const VOXEL_ATTRIBUTE_V5_BYTES = 8;
-const VOXEL_MAX_BRICKS_PER_CLUSTER_V5 = 128;
+export const GEOMETRY_V5_MAX_QUANTIZED_MAGNITUDE = 1 << 24;
+export const VOXEL_CLUSTER_HEADER_V5_BYTES = 32;
+export const VOXEL_BRICK_V5_BYTES = 16;
+export const VOXEL_ATTRIBUTE_V5_BYTES = 8;
+export const VOXEL_MAX_BRICKS_PER_CLUSTER_V5 = 128;
 
 type Vec3 = readonly [number, number, number];
 type Vec4 = readonly [number, number, number, number];
@@ -55,7 +55,7 @@ export function bytesToHex(bytes: Uint8Array): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-function hexToBytes(hex: string, length: number): Uint8Array {
+export function hexToBytes(hex: string, length: number): Uint8Array {
   if (!/^[0-9a-f]*$/u.test(hex) || hex.length !== length * 2) {
     throw new RangeError(`Expected ${length * 2} lowercase hex digits`);
   }
@@ -64,12 +64,12 @@ function hexToBytes(hex: string, length: number): Uint8Array {
 
 // --- Header tail -----------------------------------------------------------
 
-interface OegPackByteRangeV7 {
+export interface OegPackByteRangeV7 {
   readonly offset: bigint;
   readonly bytes: bigint;
 }
 
-interface OegPackHeaderTailV7 {
+export interface OegPackHeaderTailV7 {
   readonly vegetationSection: OegPackByteRangeV7;
   readonly atlasBlob: OegPackByteRangeV7;
   readonly groundBlob: OegPackByteRangeV7;
@@ -133,7 +133,7 @@ export function hierarchyNodePartInstanceV5(packed: number): number {
 
 // --- Vertex format ----------------------------------------------------------
 
-interface VertexFormatRecordV5 {
+export interface VertexFormatRecordV5 {
   readonly streamBytesPerVertex: number;
   readonly attributeMask: number;
   /** xy stream: u16 x | u16 y << 16. */
@@ -196,10 +196,10 @@ export function geometryVertexPayloadBytesV5(count: number, format: VertexFormat
 
 /** Meshlet flags (V4 bits 0–4 unchanged; bit 5 = wide position offsets, M1-5). */
 export const GEOMETRY_V5_MESHLET_FLAGS = L.meshletFlags;
-const GEOMETRY_V5_MESHLET_KNOWN_FLAGS = 0x3f;
+export const GEOMETRY_V5_MESHLET_KNOWN_FLAGS = 0x3f;
 
 /** Byte offset of the wide high-word stream (u16 hx, hy, hz per vertex) inside a meshlet's vertices. */
-function geometryPositionHighOffsetV5(count: number, format: VertexFormatRecordV5): number {
+export function geometryPositionHighOffsetV5(count: number, format: VertexFormatRecordV5): number {
   return count * format.streamBytesPerVertex + (format.tangentSignEncoding === 1 ? Math.ceil(count / 8) : 0);
 }
 
@@ -281,7 +281,7 @@ export function decodeQuantizedPositionV5(
 
 // --- Meshlet header ---------------------------------------------------------
 
-interface MeshletHeaderV5 {
+export interface MeshletHeaderV5 {
   readonly vertexCount: number;
   readonly triangleCount: number;
   readonly flags: number;
@@ -327,7 +327,7 @@ export function encodeMeshletHeaderV5(view: DataView, at: number, header: Meshle
 
 // --- Voxel group payload ----------------------------------------------------
 
-interface VoxelClusterHeaderV5 {
+export interface VoxelClusterHeaderV5 {
   readonly origin: Vec3;
   readonly voxelSize: number;
   readonly firstBrick: number;
@@ -363,7 +363,7 @@ export function encodeVoxelClusterHeaderV5(view: DataView, at: number, header: V
   view.setUint32(at + 28, header.refineGroupId, true);
 }
 
-interface VoxelBrickV5 {
+export interface VoxelBrickV5 {
   /** 64 occupancy bits as [low, high]; bit = x + 4y + 16z. */
   readonly occupancy: readonly [number, number];
   readonly coord: Vec3;
@@ -406,7 +406,7 @@ export function voxelAttributeIndexV5(cluster: VoxelClusterHeaderV5, brick: Voxe
   return cluster.firstAttribute + brick.attributeOffset + before;
 }
 
-interface VoxelAttributeV5 {
+export interface VoxelAttributeV5 {
   readonly sqrtAlbedoRgb565: number;
   readonly normalOct: readonly [number, number];
   readonly normalCoherence: number;

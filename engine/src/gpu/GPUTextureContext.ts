@@ -22,7 +22,7 @@ import {
 
 let nextTextureContextId = 0;
 
-interface GPUTextureAccountingOptions {
+export interface GPUTextureAccountingOptions {
   readonly accounting?: ResourceAccounting;
   readonly category: AccountedResourceCategory;
   readonly owner: string;

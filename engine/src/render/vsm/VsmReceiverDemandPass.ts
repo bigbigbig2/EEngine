@@ -40,7 +40,7 @@ import { vsmExecutionTilesWgsl } from "../../shaders/vsm/vsm_execution_tiles.js"
 import type { NativeExecutionTiles } from "../surface/NativeExecutionTiles.js";
 import { NATIVE_EXECUTION_SHARED_BYTES } from "../../shaders/native/native_execution_bins.js";
 
-interface VsmReceiverDemandInputs {
+export interface VsmReceiverDemandInputs {
   readonly executionTiles?: {
     readonly owner: NativeExecutionTiles;
     prepare(resources: { get(id: ResourceId): unknown }): void;
@@ -74,7 +74,7 @@ interface VsmReceiverDemandInputs {
   readonly boundedFilterFootprintRadiusTexels?: number;
 }
 
-interface VsmDemandFrame {
+export interface VsmDemandFrame {
   readonly executionOutputs?: readonly ResourceId[];
   readonly demand: ResourceId;
   readonly priority: ResourceId;
@@ -165,7 +165,7 @@ export function packVsmSamplingConstants(input: VsmReceiverDemandInputs): ArrayB
   return data;
 }
 
-interface VsmReceiverDemandPreparation {
+export interface VsmReceiverDemandPreparation {
   /** Transparent receiver windows are compiled only for scenes with an
    * admitted transparency route. */
   readonly transparent?: boolean;

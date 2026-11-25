@@ -7,15 +7,15 @@ import { HashMap } from "./HashMap.js";
 import { equalsViaMethod, hashViaMethod } from "./memoryUtils.js";
 import type { KeyEqualityFunction, KeyHashFunction } from "./HashMap.js";
 
-function weightOne(_e?: unknown): number {
+export function weightOne(_e?: unknown): number {
   return 1;
 }
 
-function weightZero(_e?: unknown): number {
+export function weightZero(_e?: unknown): number {
   return 0;
 }
 
-class CacheElement<K = unknown, V = unknown> {
+export class CacheElement<K = unknown, V = unknown> {
   key: K | null = null;
   value: V | null = null;
   weight = 0;
@@ -34,7 +34,7 @@ class CacheElement<K = unknown, V = unknown> {
   }
 }
 
-interface WeightedCacheOptions<K, V> {
+export interface WeightedCacheOptions<K, V> {
   maxWeight?: number;
   keyWeigher?: (key: K) => number;
   valueWeigher?: (value: V) => number;

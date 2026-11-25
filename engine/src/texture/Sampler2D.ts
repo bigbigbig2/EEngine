@@ -500,7 +500,7 @@ export class Sampler2D {
   }
 }
 
-interface Sampler2DJson {
+export interface Sampler2DJson {
   height: number;
   width: number;
   itemSize: number;

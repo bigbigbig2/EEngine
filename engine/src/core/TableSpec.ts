@@ -32,7 +32,7 @@ export const DATA_TYPE_BYTE_SIZE: Record<string, number> = {
   [DataType.Float64]: 8,
 };
 
-const DATA_VIEW_GETTERS: Record<string, string> = {
+export const DATA_VIEW_GETTERS: Record<string, string> = {
   [DataType.Uint8]: "getUint8",
   [DataType.Uint16]: "getUint16",
   [DataType.Uint32]: "getUint32",
@@ -45,7 +45,7 @@ const DATA_VIEW_GETTERS: Record<string, string> = {
   [DataType.Float64]: "getFloat64",
 };
 
-const DATA_VIEW_SETTERS: Record<string, string> = {
+export const DATA_VIEW_SETTERS: Record<string, string> = {
   [DataType.Uint8]: "setUint8",
   [DataType.Uint16]: "setUint16",
   [DataType.Uint32]: "setUint32",
@@ -58,7 +58,7 @@ const DATA_VIEW_SETTERS: Record<string, string> = {
   [DataType.Float64]: "setFloat64",
 };
 
-function sizeOfDataType(e: string): number {
+export function sizeOfDataType(e: string): number {
   const t = DATA_TYPE_BYTE_SIZE[e];
   if (t === undefined) throw new Error(`Unsupported type '${e}'`);
   return t;
@@ -71,7 +71,7 @@ export function enumKeyOf(e: Record<string, unknown>, t: unknown): string | unde
   return undefined;
 }
 
-class CompiledFunctionKey {
+export class CompiledFunctionKey {
   name: string | undefined;
   args: string[];
   body: string;
@@ -110,7 +110,7 @@ class CompiledFunctionKey {
   }
 }
 
-class FunctionCompiler {
+export class FunctionCompiler {
   readonly cache: WeightedCache<CompiledFunctionKey, Function>;
 
   constructor() {
@@ -140,7 +140,7 @@ class FunctionCompiler {
   static INSTANCE = new FunctionCompiler();
 }
 
-function compileCellWriter(
+export function compileCellWriter(
   e: string,
   t: number,
   n: BinaryEndiannessValue = BinaryEndianness.BigEndian,
@@ -158,7 +158,7 @@ function compileCellWriter(
   }) as (dataView: DataView, byteOffset: number, value: unknown) => void;
 }
 
-function compileCellReader(
+export function compileCellReader(
   e: string,
   t: number,
   n: BinaryEndiannessValue = BinaryEndianness.BigEndian,
@@ -176,10 +176,10 @@ function compileCellReader(
   }) as (dataView: DataView, byteOffset: number) => unknown;
 }
 
-type CellReader = (dataView: DataView, byteOffset: number) => unknown;
-type CellWriter = (dataView: DataView, byteOffset: number, value: unknown) => void;
-type RowReader = (dataView: DataView, byteOffset: number, result: unknown[]) => void;
-type RowWriter = (dataView: DataView, byteOffset: number, record: ArrayLike<unknown>) => void;
+export type CellReader = (dataView: DataView, byteOffset: number) => unknown;
+export type CellWriter = (dataView: DataView, byteOffset: number, value: unknown) => void;
+export type RowReader = (dataView: DataView, byteOffset: number, result: unknown[]) => void;
+export type RowWriter = (dataView: DataView, byteOffset: number, record: ArrayLike<unknown>) => void;
 
 export class TableSpec {
   readonly types: DataTypeName[] | string[];
@@ -289,6 +289,242 @@ export class TableSpec {
 
 (TableSpec.prototype as { isRowFirstTableSpec?: boolean }).isRowFirstTableSpec = true;
 
-const tableSpecCache = new WeightedCache<string, TableSpec>({
+export const tableSpecCache = new WeightedCache<string, TableSpec>({
   keyHashFunction: hashString as (k: string) => number,
 });
+
+function allocTableBuffer(byteLength: number, shared = false): ArrayBuffer {
+  if (shared) {
+    const g = globalThis as {
+      crossOriginIsolated?: boolean;
+      SharedArrayBuffer?: typeof SharedArrayBuffer;
+    };
+    if (g.crossOriginIsolated && typeof g.SharedArrayBuffer === "function") {
+      return new g.SharedArrayBuffer(byteLength) as unknown as ArrayBuffer;
+    }
+    console.error(
+      "SharedArrayBuffer not supported because origin is not isolated, defaulting to ArrayBuffer instead",
+    );
+  }
+  return new ArrayBuffer(byteLength);
+}
+
+export class StructuredTable {
+  spec: TableSpec;
+  data: ArrayBuffer;
+  length = 0;
+  capacity = 8;
+  dataView: DataView;
+  readonly on = { added: new ChangeSignal() };
+
+  constructor(e: TableSpec, t = false) {
+    this.spec = e;
+    this.data = allocTableBuffer(8 * e.bytesPerRecord, t);
+    this.length = 0;
+    this.capacity = 8;
+    this.dataView = new DataView(this.data);
+    this.on = { added: new ChangeSignal() };
+  }
+
+  set array_buffer(e: ArrayBuffer) {
+    this.data = e;
+    this.dataView = new DataView(e);
+    this.capacity = Math.floor(e.byteLength / this.spec.bytesPerRecord);
+    this.length = 0;
+  }
+
+  get array_buffer(): ArrayBuffer {
+    return this.data;
+  }
+
+  hash(): number {
+    const e = this.data.byteLength;
+    const t = this.dataView;
+    let n = e;
+    const r = e >> 2;
+    const s = fmax(Math.floor(r / 31), 1);
+    const a = Math.floor(r / s);
+    for (let i = 0; i < a; i++) {
+      n = (n << 5) - n + t.getUint32((i * s) << 2);
+    }
+    return n;
+  }
+
+  setCapacity(e: number): void {
+    if (this.capacity === e) return;
+    const t = this.data;
+    const n = this.spec.bytesPerRecord;
+    const r = e * n;
+    let next: ArrayBuffer;
+    try {
+      const Ctor = this.data.constructor as new (n: number) => ArrayBuffer;
+      next = new Ctor(r);
+    } catch {
+      throw new Error("failed to create a new array buffer of size: " + r);
+    }
+    if (next.byteLength !== r) {
+      throw new Error("Generated array was truncated unexpectedly from " + r + " to " + next.byteLength);
+    }
+    const s = new Uint8Array(next);
+    const a = new Uint8Array(t);
+    const i = this.length * n;
+    try {
+      s.set(a.subarray(0, i), 0);
+    } catch (err) {
+      if (err instanceof RangeError) {
+        throw new Error(
+          "Failed to copy contents of original due to to size violation. OldSize: " +
+            i +
+            ", NewSize: " +
+            next.byteLength,
+        );
+      }
+      throw err;
+    }
+    this.data = next;
+    this.capacity = e;
+    this.dataView = new DataView(this.data, 0);
+  }
+
+  trim(): void {
+    this.setCapacity(this.length);
+  }
+
+  resize(e: number): void {
+    if (this.capacity < e) {
+      const t = Math.max(Math.ceil(1.5 * e), e + 32);
+      this.setCapacity(t);
+    } else if (0.5 * this.capacity > e) {
+      this.setCapacity(e);
+    }
+  }
+
+  writeCellValue(e: number, t: number, n: unknown): void {
+    const r = this.spec;
+    r.cellWriters[t]!(this.dataView, e * r.bytesPerRecord, n);
+  }
+
+  readCellValue(e: number, t: number): unknown {
+    const n = this.spec;
+    return n.cellReaders[t]!(this.dataView, e * n.bytesPerRecord);
+  }
+
+  removeRows(e: number, t: number): void {
+    const n = new Uint8Array(this.data);
+    const r = this.spec.bytesPerRecord;
+    const s = e * r;
+    n.copyWithin(s, s + t * r, this.length * r);
+    this.length -= t;
+    this.resize(this.length);
+  }
+
+  insertRows(e: number, t: number): void {
+    const n = this.length + t;
+    this.resize(n);
+    const r = this.spec.bytesPerRecord;
+    new Uint8Array(this.data).copyWithin((e + t) * r, e * r, n * r);
+    this.length = n;
+  }
+
+  createEmptyRow(): number {
+    const e = this.length + 1;
+    this.resize(e);
+    const t = this.length;
+    this.length = e;
+    return t;
+  }
+
+  addRow(e: ArrayLike<unknown>): number {
+    const t = this.createEmptyRow();
+    this.spec.writeRowMethod(this.dataView, this.spec.bytesPerRecord * t, e);
+    this.on.added.send2(t, e);
+    return t;
+  }
+
+  copyRow(e: number, t: number): void {
+    if (e === t) return;
+    const n = this.spec.bytesPerRecord;
+    const r = e * n;
+    const s = t * n;
+    const a = this.dataView;
+    for (let i = 0; i < n; i++) {
+      const v = a.getUint8(r + i);
+      a.setUint8(s + i, v);
+    }
+  }
+
+  readRow(e: number, t: unknown[] = []): unknown[] {
+    const n = this.spec;
+    n.readRowMethod(this.dataView, n.bytesPerRecord * e, t);
+    return t;
+  }
+
+  writeRow(e: number, t: ArrayLike<unknown>): void {
+    const n = this.spec;
+    n.writeRowMethod(this.dataView, n.bytesPerRecord * e, t);
+  }
+
+  clearRow(e: number): void {
+    const t = this.spec.bytesPerRecord;
+    const n = e * t;
+    const r = this.dataView;
+    for (let i = 0; i < t; i++) r.setUint8(n + i, 0);
+  }
+
+  reverse_rows(): void {
+    const e = this.spec.bytesPerRecord;
+    const t = new Uint8Array(e);
+    const n = new Uint8Array(this.data);
+    const r = this.length;
+    if (r <= 1) return;
+    const s = r - 1;
+    const a = s >>> 1;
+    for (let i = 0; i <= a; i++) {
+      const off = i * e;
+      copyArrayRange(n, off, t, 0, e);
+      const j = (s - i) * e;
+      n.copyWithin(off, j, j + e);
+      n.set(t, j);
+    }
+  }
+
+  clear(): void {
+    this.length = 0;
+    this.setCapacity(0);
+  }
+
+  toRowArray(): unknown[][] {
+    const e: unknown[][] = [];
+    for (let t = 0; t < this.length; t++) {
+      e.push(this.readRow(t));
+    }
+    return e;
+  }
+
+  printToConsole(): void {
+    console.table(this.toRowArray());
+  }
+
+  copy(e: StructuredTable): void {
+    if (!this.spec.equals(e.spec)) throw new Error("Different table specs");
+    const t = e.length;
+    this.resize(t);
+    this.length = e.length;
+    copyArrayBufferRange(e.data, 0, this.data, 0, e.spec.bytesPerRecord * t);
+  }
+
+  equals(e: StructuredTable | null | undefined): boolean {
+    if (e === this) return true;
+    if (e == null) return false;
+    if (!this.spec.equals(e.spec)) return false;
+    const t = this.length;
+    if (t !== e.length) return false;
+    const n = t * this.spec.bytesPerRecord;
+    const r = this.dataView;
+    const s = e.dataView;
+    for (let i = 0; i < n; i++) {
+      if (r.getUint8(i) !== s.getUint8(i)) return false;
+    }
+    return true;
+  }
+}

@@ -13,7 +13,7 @@ import { NATIVE_TEMPORAL_HASHED_COVERAGE_BIT } from "../../../gpu/FinalPixelAbi.
 // profile is: Bernoulli coverage EMA, neighbourhood statistical reset, depth/
 // motion/material/overlay rejection, gated spatial diffusion, then the existing
 // FSR history rectification consumer. No unrelated surface is allowed to relax.
-const FSR3_FOLIAGE_MEASURE_WGSL = /* wgsl */ `
+export const FSR3_FOLIAGE_MEASURE_WGSL = /* wgsl */ `
 ${FSR3_UPSCALER_CONSTANTS_WGSL}
 @group(0) @binding(0) var temporal_mask: texture_2d<f32>;
 @group(0) @binding(1) var depth: texture_depth_2d;
@@ -124,7 +124,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 }
 `;
 
-const FSR3_FOLIAGE_DIFFUSE_WGSL = /* wgsl */ `
+export const FSR3_FOLIAGE_DIFFUSE_WGSL = /* wgsl */ `
 ${FSR3_UPSCALER_CONSTANTS_WGSL}
 @group(0) @binding(0) var state: texture_2d<f32>;
 @group(0) @binding(1) var confidence: texture_2d<f32>;

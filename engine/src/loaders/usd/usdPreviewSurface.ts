@@ -8,7 +8,7 @@ import { StandardMaterial } from "../../material/StandardMaterial.js";
 import type { UsdSpecsByPath } from "./UsdExtensionRegistry.js";
 import { getAttrDefault } from "./usdAttrs.js";
 
-function buildUsdPreviewSurfaceMaterial(
+export function buildUsdPreviewSurfaceMaterial(
   materialPath: string,
   specs: UsdSpecsByPath,
 ): StandardMaterial {
@@ -44,6 +44,8 @@ function buildUsdPreviewSurfaceMaterial(
   }
   return n;
 }
+
+export const oc = buildUsdPreviewSurfaceMaterial;
 
 export function buildUsdMaterials(specs: UsdSpecsByPath): Map<string, StandardMaterial> {
   const t = new Map<string, StandardMaterial>();

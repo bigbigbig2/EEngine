@@ -1,8 +1,8 @@
 import { GPUTimer, type GPUTimerResult, type GPUTimerTimestampWrites } from "./GPUTimer.js";
 import type { ResourceAccounting, ResourceHandle } from "../gpu/ResourceAccounting.js";
 
-type GPUFrameTimingMode = "native";
-interface GPUFrameTimingEvidence {
+export type GPUFrameTimingMode = "native";
+export interface GPUFrameTimingEvidence {
   readonly mode: GPUFrameTimingMode;
   readonly queries: number;
   readonly markerPasses: number;

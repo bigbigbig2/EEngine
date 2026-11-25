@@ -20,7 +20,7 @@ import {
 const BIN_COUNT = EXPOSURE_BIN_COUNT;
 const HISTOGRAM_BYTES = BIN_COUNT * 4;
 
-interface RadiometryProducts {
+export interface RadiometryProducts {
   readonly previousExposure: ResourceId;
   readonly adaptedExposure: ResourceId;
 }

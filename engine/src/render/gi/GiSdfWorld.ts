@@ -76,7 +76,7 @@ export const GI_SDF_WORLD_DEFAULTS: GiSdfWorldSettings = Object.freeze({
 });
 
 /** One Geometry Product of the scene, as the GI world sees it (VirtualGeometryResidency). */
-interface GiSdfWorldProduct {
+export interface GiSdfWorldProduct {
   /** Stable identity (ProductID and revision); a new identity is a new SDF source. */
   readonly key: string;
   readonly productTableSlot: number;
@@ -85,7 +85,7 @@ interface GiSdfWorldProduct {
   openMeshSdf(signal?: AbortSignal): Promise<GeometryMeshSdfSourceV1 | null>;
 }
 
-interface GiSdfWorldPrepareInput {
+export interface GiSdfWorldPrepareInput {
   readonly products: readonly GiSdfWorldProduct[];
   /** GpuScene CPU instance records (GpuInstanceAbi layout) and their count. */
   readonly records: DataView;
@@ -107,7 +107,7 @@ export interface GiSdfWorldBindings {
   readonly revision: number;
 }
 
-interface GiSdfWorldEvidence {
+export interface GiSdfWorldEvidence {
   readonly products: number;
   readonly productsWithoutSdf: number;
   readonly assets: number;
@@ -594,8 +594,14 @@ export class GiSdfWorld extends GiGpuOwner {
   }
 }
 
+/** Record sizes, re-exported for binding layouts (P2-3). */
+export const GI_SDF_RECORD_BYTES = Object.freeze({
+  asset: GI_SDF_ASSET_RECORD_BYTES,
+  instance: GI_SDF_INSTANCE_RECORD_BYTES
+});
+
 /** Minimal view of a resident Product (VirtualGeometryResidency) the SDF world needs. */
-interface GiSdfResidentProduct {
+export interface GiSdfResidentProduct {
   readonly descriptor: {
     readonly productId: Uint8Array;
     readonly revision: number;

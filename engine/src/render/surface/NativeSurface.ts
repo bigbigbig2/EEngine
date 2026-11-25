@@ -98,7 +98,7 @@ export interface NativeSurfaceFrame {
   };
 }
 
-interface NativeSurfaceGraphProducts {
+export interface NativeSurfaceGraphProducts {
   readonly hdr: ResourceId;
   /** Written resource version, suitable for the subsequent Temporal read. */
   readonly reactive?: ResourceId;

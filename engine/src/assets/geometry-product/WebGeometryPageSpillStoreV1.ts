@@ -30,7 +30,7 @@ export interface WebGeometryPageArtifactV1 extends WebGeometryPageSpillKeyV1 {
   readonly bytes: ArrayBuffer;
   readonly queryBytes: ArrayBuffer;
 }
-type WebGeometryRenderPageArtifactV1 = Omit<WebGeometryPageArtifactV1, "queryBytes" | "queryChecksum">;
+export type WebGeometryRenderPageArtifactV1 = Omit<WebGeometryPageArtifactV1, "queryBytes" | "queryChecksum">;
 
 export interface WebGeometryPageSpillEvidenceV1 {
   readonly backend: "memory" | "opfs";

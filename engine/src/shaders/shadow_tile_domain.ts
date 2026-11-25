@@ -4,7 +4,7 @@ import { VSM_PAGE_WORK_WGSL } from "../gpu/GpuVsmAdmissionAbi.js";
 
 // Fine 64^2 -> 1^2 pyramid (172 words), coarse 4^2 -> 1^2 (one word).
 // Each clip starts on a 16B boundary. Both products contain SELECTED pages only.
-const SHADOW_TILE_WORDS_PER_CLIP = 176;
+export const SHADOW_TILE_WORDS_PER_CLIP = 176;
 export const SHADOW_TILE_DOMAIN_BYTES =
   VSM_SHADOW_DOMAIN_HEADER_BYTES + VSM_MAX_CLIP_LEVELS * SHADOW_TILE_WORDS_PER_CLIP * 4;
 const MATH = /* wgsl */ `

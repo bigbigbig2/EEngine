@@ -7,9 +7,9 @@ import {
 
 export const GEOMETRY_ASSET_SCHEMA_VERSION = 3;
 export const GEOMETRY_COOKER_VERSION = "eengine-geometry-cooker-v3.0.0";
-const GEOMETRY_DIRECTORY_RECORD_STRIDE = 192;
-const GEOMETRY_MESHLET_RECORD_STRIDE = 112;
-const GEOMETRY_CLUSTER_RECORD_STRIDE = 128;
+export const GEOMETRY_DIRECTORY_RECORD_STRIDE = 192;
+export const GEOMETRY_MESHLET_RECORD_STRIDE = 112;
+export const GEOMETRY_CLUSTER_RECORD_STRIDE = 128;
 export const GEOMETRY_BVH8_NODE_STRIDE = 352;
 export const GEOMETRY_VERTEX_STREAM_DESCRIPTOR_STRIDE = 128;
 export const GEOMETRY_MATERIAL_RANGE_STRIDE = 32;
@@ -42,9 +42,9 @@ export const GEOMETRY_DIRECTORY_FLAGS = Object.freeze({
   VisibilityFull: 1 << 7,
 });
 
-type GeometryVisibilityPath = "flat" | "shallow" | "full";
+export type GeometryVisibilityPath = "flat" | "shallow" | "full";
 
-const GEOMETRY_VISIBILITY_PATH_MASK =
+export const GEOMETRY_VISIBILITY_PATH_MASK =
   GEOMETRY_DIRECTORY_FLAGS.VisibilityFlat |
   GEOMETRY_DIRECTORY_FLAGS.VisibilityShallow |
   GEOMETRY_DIRECTORY_FLAGS.VisibilityFull;
@@ -107,7 +107,7 @@ const MESHLET_ALPHA_MASK = 0x3;
 const MESHLET_DOUBLE_SIDED = 1 << 2;
 const MESHLET_CONE_VALID = 1 << 3;
 const MESHLET_KNOWN_FLAGS = MESHLET_ALPHA_MASK | MESHLET_DOUBLE_SIDED | MESHLET_CONE_VALID;
-const GEOMETRY_CLUSTER_FLAGS = Object.freeze({
+export const GEOMETRY_CLUSTER_FLAGS = Object.freeze({
   Leaf: 1 << 0,
   SyntheticRoot: 1 << 1,
   MixedMaterial: 1 << 2,
@@ -119,7 +119,7 @@ const CLUSTER_KNOWN_FLAGS = Object.values(GEOMETRY_CLUSTER_FLAGS).reduce((flags,
 const HASH_BYTES = 32;
 const VERTEX_STREAM_SEMANTIC_BYTES = 32;
 
-type GeometryVertexDataType =
+export type GeometryVertexDataType =
   | "int8"
   | "uint8"
   | "int16"
@@ -141,9 +141,9 @@ export const GEOMETRY_VERTEX_DATA_TYPE_CODE = Object.freeze({
   float64: 8,
 } satisfies Readonly<Record<GeometryVertexDataType, number>>);
 
-type GeometryMeshletAlphaMode = "opaque" | "mask" | "blend";
+export type GeometryMeshletAlphaMode = "opaque" | "mask" | "blend";
 
-interface GeometryDirectoryRecord {
+export interface GeometryDirectoryRecord {
   readonly schemaVersion: number;
   readonly flags: number;
   readonly vertexCount: number;
@@ -171,7 +171,7 @@ interface GeometryDirectoryRecord {
   readonly recipeHash: Uint8Array;
 }
 
-interface GeometryMeshletRecord {
+export interface GeometryMeshletRecord {
   readonly vertexOffset: number;
   readonly vertexCount: number;
   readonly triangleOffset: number;
@@ -244,7 +244,7 @@ export interface GeometryBvh8Node {
   readonly childBoundsBox: readonly Float32Array[];
 }
 
-interface GeometryVertexStreamDescriptor {
+export interface GeometryVertexStreamDescriptor {
   readonly semantic: string;
   readonly dataByteOffset: number;
   readonly dataByteLength: number;
@@ -260,7 +260,7 @@ interface GeometryVertexStreamDescriptor {
   readonly componentMaximum: Float32Array;
 }
 
-interface GeometryMaterialRangeRecord {
+export interface GeometryMaterialRangeRecord {
   readonly firstTriangle: number;
   readonly triangleCount: number;
   readonly materialId: number;
@@ -269,7 +269,7 @@ interface GeometryMaterialRangeRecord {
   readonly doubleSided: boolean;
 }
 
-interface GeometryAssetValidationReport {
+export interface GeometryAssetValidationReport {
   readonly valid: boolean;
   readonly issues: readonly RuntimeAssetValidationIssue[];
 }
@@ -293,7 +293,7 @@ export interface GeometryAssetPackage {
   validate(): GeometryAssetValidationReport;
 }
 
-class GeometryAssetPackageError extends Error {
+export class GeometryAssetPackageError extends Error {
   readonly report: GeometryAssetValidationReport;
 
   constructor(report: GeometryAssetValidationReport) {
@@ -628,7 +628,7 @@ export function encodeGeometryMeshletRecords(records: readonly GeometryMeshletRe
   return bytes;
 }
 
-function encodeGeometryClusterRecords(records: readonly GeometryClusterRecord[]): Uint8Array {
+export function encodeGeometryClusterRecords(records: readonly GeometryClusterRecord[]): Uint8Array {
   const bytes = new Uint8Array(records.length * GEOMETRY_CLUSTER_RECORD_STRIDE);
   const view = new DataView(bytes.buffer);
   for (let index = 0; index < records.length; index++) {
@@ -755,7 +755,7 @@ export function encodeGeometryMaterialRanges(ranges: readonly GeometryMaterialRa
   return bytes;
 }
 
-function readGeometryDirectoryRecord(bytes: Uint8Array, index: number): GeometryDirectoryRecord {
+export function readGeometryDirectoryRecord(bytes: Uint8Array, index: number): GeometryDirectoryRecord {
   const offset = index * GEOMETRY_DIRECTORY_RECORD_STRIDE;
   assertRecordRange(bytes, offset, GEOMETRY_DIRECTORY_RECORD_STRIDE, "GeometryDirectory");
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -788,7 +788,7 @@ function readGeometryDirectoryRecord(bytes: Uint8Array, index: number): Geometry
   };
 }
 
-function readGeometryMeshletRecord(bytes: Uint8Array, index: number): GeometryMeshletRecord {
+export function readGeometryMeshletRecord(bytes: Uint8Array, index: number): GeometryMeshletRecord {
   const offset = index * GEOMETRY_MESHLET_RECORD_STRIDE;
   assertRecordRange(bytes, offset, GEOMETRY_MESHLET_RECORD_STRIDE, "MeshletRecord");
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -826,7 +826,7 @@ function readGeometryMeshletRecord(bytes: Uint8Array, index: number): GeometryMe
   });
 }
 
-function readGeometryClusterRecord(bytes: Uint8Array, index: number): GeometryClusterRecord {
+export function readGeometryClusterRecord(bytes: Uint8Array, index: number): GeometryClusterRecord {
   const offset = index * GEOMETRY_CLUSTER_RECORD_STRIDE;
   assertRecordRange(bytes, offset, GEOMETRY_CLUSTER_RECORD_STRIDE, "ClusterRecord");
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -862,7 +862,7 @@ function readGeometryClusterRecord(bytes: Uint8Array, index: number): GeometryCl
   });
 }
 
-function readGeometryBvh8Node(bytes: Uint8Array, index: number): GeometryBvh8Node {
+export function readGeometryBvh8Node(bytes: Uint8Array, index: number): GeometryBvh8Node {
   const offset = index * GEOMETRY_BVH8_NODE_STRIDE;
   assertRecordRange(bytes, offset, GEOMETRY_BVH8_NODE_STRIDE, "Bvh8Node");
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -896,7 +896,7 @@ function readGeometryBvh8Node(bytes: Uint8Array, index: number): GeometryBvh8Nod
   });
 }
 
-function readGeometryVertexStreamDescriptor(
+export function readGeometryVertexStreamDescriptor(
   bytes: Uint8Array,
   index: number,
 ): GeometryVertexStreamDescriptor {
@@ -925,7 +925,7 @@ function readGeometryVertexStreamDescriptor(
   });
 }
 
-function readGeometryMaterialRange(bytes: Uint8Array, index: number): GeometryMaterialRangeRecord {
+export function readGeometryMaterialRange(bytes: Uint8Array, index: number): GeometryMaterialRangeRecord {
   const offset = index * GEOMETRY_MATERIAL_RANGE_STRIDE;
   assertRecordRange(bytes, offset, GEOMETRY_MATERIAL_RANGE_STRIDE, "MaterialRange");
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -940,7 +940,7 @@ function readGeometryMaterialRange(bytes: Uint8Array, index: number): GeometryMa
   });
 }
 
-function encodeMeshletFlags(
+export function encodeMeshletFlags(
   alphaMode: GeometryMeshletAlphaMode,
   doubleSided: boolean,
   coneValid: boolean,
@@ -2120,7 +2120,7 @@ export function encodeGeometryVertexDataType(type: GeometryVertexDataType): numb
   }
 }
 
-function decodeGeometryVertexDataType(value: number): GeometryVertexDataType {
+export function decodeGeometryVertexDataType(value: number): GeometryVertexDataType {
   switch (value) {
     case GEOMETRY_VERTEX_DATA_TYPE_CODE.int8:
       return "int8";
@@ -2143,7 +2143,7 @@ function decodeGeometryVertexDataType(value: number): GeometryVertexDataType {
   }
 }
 
-function geometryVertexDataTypeBytes(type: GeometryVertexDataType): number {
+export function geometryVertexDataTypeBytes(type: GeometryVertexDataType): number {
   switch (type) {
     case "int8":
     case "uint8":

@@ -74,12 +74,12 @@ export function executionLayouts(device: GPUDevice, finalPixel: boolean) {
   return { classifyDescriptor, finalizeDescriptor };
 }
 
-interface NativeExecutionBin {
+export interface NativeExecutionBin {
   readonly programIndex: number;
   readonly bindingSet: number;
 }
 
-interface NativeExecutionBinsOptions {
+export interface NativeExecutionBinsOptions {
   readonly graphics?: GraphicsContext;
   readonly accounting?: ResourceAccounting;
   readonly width: number;
@@ -93,7 +93,7 @@ interface NativeExecutionBinsOptions {
   readonly window?: readonly [number, number];
 }
 
-interface NativeExecutionBinsInputs {
+export interface NativeExecutionBinsInputs {
   readonly visibility: GPUTextureView;
   readonly meshletWork: GPUBuffer;
   readonly frameInstances: GPUBuffer;
@@ -107,7 +107,7 @@ interface NativeExecutionBinsInputs {
   };
 }
 
-interface NativeExecutionBinsPlan {
+export interface NativeExecutionBinsPlan {
   readonly mode: "empty" | "dense" | "compact";
   readonly pixels: number;
   readonly windows: number;

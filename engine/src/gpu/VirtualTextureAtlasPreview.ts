@@ -2,9 +2,9 @@ import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import { PreparedComputePipeline } from "./PreparedPipeline.js";
 import type { ResourceAccounting, ResourceHandle } from "./ResourceAccounting.js";
 
-const VT_PREVIEW_SIZE = 384;
+export const VT_PREVIEW_SIZE = 384;
 
-interface VirtualTextureAtlasFrame {
+export interface VirtualTextureAtlasFrame {
   readonly frame: number;
   readonly source: number;
   readonly layer: number;
@@ -21,7 +21,7 @@ export interface VirtualTextureAtlasInput {
   readonly occupied: readonly number[];
 }
 
-const VIRTUAL_TEXTURE_ATLAS_PREVIEW_WGSL = /* wgsl */ `
+export const VIRTUAL_TEXTURE_ATLAS_PREVIEW_WGSL = /* wgsl */ `
 struct Settings { info: vec4u, first: vec4u, second: vec4u }
 @group(0) @binding(0) var atlas: texture_2d_array<f32>;
 @group(0) @binding(1) var output: texture_storage_2d<rgba8unorm, write>;

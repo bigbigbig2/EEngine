@@ -7,7 +7,7 @@ import {
   type ExposureSettings
 } from "./ExposureSettings.js";
 
-interface HistogramResult {
+export interface HistogramResult {
   /** Sample weights per bin (1 per sample unless centre weighting is on). */
   readonly bins: Uint32Array<ArrayBuffer>;
   readonly nonBlackPixels: number;
@@ -54,7 +54,7 @@ export function referenceRadiometryHistogram(
   }
   return { bins, nonBlackPixels };
 }
-interface AdaptedExposure {
+export interface AdaptedExposure {
   readonly luminance: number;
   readonly exposure: number;
   readonly meteredLuminance: number;

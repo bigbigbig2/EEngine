@@ -54,7 +54,7 @@ export interface MaterialProduct {
   }[];
 }
 
-function productJson(value: unknown): string {
+export function productJson(value: unknown): string {
   if (value === null || typeof value !== "object") {
     if (value === undefined || (typeof value === "number" && !Number.isFinite(value)))
       throw new Error("Invalid product JSON value");

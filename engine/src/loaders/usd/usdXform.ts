@@ -197,7 +197,7 @@ function mat4FromQuatXYZW(out: Float32Array, x: number, y: number, z: number, w:
 const _op = mat4Identity();
 const _acc = mat4Identity();
 
-function applyXformOp(e: Float32Array, opToken: string, value: unknown): void {
+export function applyXformOp(e: Float32Array, opToken: string, value: unknown): void {
   const r = opToken.replace(/^xformOp:/, "");
   mat4Identity(_op);
   const n = value as ArrayLike<number>;

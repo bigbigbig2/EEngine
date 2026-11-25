@@ -4,16 +4,16 @@
 
 let nextGPUBufferWrapperId = 0;
 
-interface GPUBufferDescriptorJson {
+export interface GPUBufferDescriptorJson {
   label?: string;
   size?: number;
   usage?: GPUBufferUsageFlags;
   mappedAtCreation?: boolean;
 }
 
-type GPUBufferDescriptorLike = Pick<GPUBufferDescriptor, "size" | "usage" | "mappedAtCreation">;
+export type GPUBufferDescriptorLike = Pick<GPUBufferDescriptor, "size" | "usage" | "mappedAtCreation">;
 
-class GPUBufferDescriptorState {
+export class GPUBufferDescriptorState {
   label = "";
   size = 0;
   usage: GPUBufferUsageFlags = 0;

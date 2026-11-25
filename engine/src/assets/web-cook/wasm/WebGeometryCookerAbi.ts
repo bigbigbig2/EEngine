@@ -7,7 +7,7 @@ export const WEB_GEOMETRY_CANONICAL_HEADER_BYTES = 128;
 export const WEB_GEOMETRY_CANONICAL_DOMAIN_BYTES = 48;
 export const WEB_GEOMETRY_CANONICAL_VERTEX_FLOATS = 18;
 export const WEB_GEOMETRY_CANONICAL_VERTEX_BYTES = WEB_GEOMETRY_CANONICAL_VERTEX_FLOATS * 4;
-const WEB_GEOMETRY_RECIPE_BYTES = 96;
+export const WEB_GEOMETRY_RECIPE_BYTES = 96;
 export const WEB_GEOMETRY_PAGE_BYTES = 262144;
 
 export const WEB_GEOMETRY_ATTRIBUTE_POSITION = 1 << 0;
@@ -66,7 +66,7 @@ export interface WebCanonicalGeometryDomainV1 {
   readonly preserveOpenBoundary?: boolean;
 }
 
-interface WebGeometryCookDescriptorSectionsV1 {
+export interface WebGeometryCookDescriptorSectionsV1 {
   readonly assetRecords: Uint8Array;
   readonly rootNodeIds: Uint32Array;
   readonly hierarchyNodes: Uint8Array;
@@ -539,7 +539,7 @@ export class WebGeometryCookWasmHandleV1 {
 export class WebGeometryCookWasmResultV1 extends WebGeometryCookWasmHandleV1 {}
 
 /** Outcome of one payload-stage advance. */
-interface WebGeometryProducedPageV1 {
+export interface WebGeometryProducedPageV1 {
   readonly status: number;
   /** Present only when `status` is `WEB_GEOMETRY_COOK_PAGE_READY`. */
   readonly bytes: ArrayBuffer | null;
@@ -706,7 +706,7 @@ export function planWebGeometryWasmV1(
 }
 
 /** Stateful descriptor builder that consumes and releases one canonical window at a time. */
-class WebGeometryCookWasmBuilderV1 {
+export class WebGeometryCookWasmBuilderV1 {
   #handle: number;
   constructor(
     readonly module: EmscriptenWebGeometryCookerModuleV1,

@@ -1,4 +1,4 @@
-interface CookedTextureCatalogEntry {
+export interface CookedTextureCatalogEntry {
   readonly uri: string;
   readonly identity: string;
 }

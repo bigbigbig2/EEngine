@@ -27,7 +27,7 @@ import {
   type NativeMaterialPhysicalBankProfile,
 } from "./NativeMaterialPhysicalBanks.js";
 
-interface NativeMaterialBindingSource {
+export interface NativeMaterialBindingSource {
   readonly graph: CompiledAppearanceGraph;
   readonly program: NativeMaterialProgram;
   readonly bindingSet: TextureBindingSet;

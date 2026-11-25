@@ -12,7 +12,7 @@ export function hashFloat(e: number): number {
   return (G - ((((e - t) * G) >>> 0) as number)) ^ t;
 }
 
-function hashU32Range(e: ArrayLike<number>, t: number, n: number): number {
+export function hashU32Range(e: ArrayLike<number>, t: number, n: number): number {
   let r = n;
   for (let s = t; s < n; s += 1) {
     r = (r << 5) - r + ((e[s]! >>> 0) as number);
@@ -63,4 +63,32 @@ export function hashArrayBuffer(buffer: ArrayBuffer, offset = 0, byteLength?: nu
     }
     return r | 0;
   }
+}
+
+export function arrayBufferEquals(
+  a: ArrayBuffer,
+  aOffset: number,
+  b: ArrayBuffer,
+  bOffset: number,
+  byteLength: number,
+): boolean {
+  if (a === b && aOffset === bOffset) return true;
+  if (byteLength === 0) return true;
+  if (a.byteLength < aOffset + byteLength || b.byteLength < bOffset + byteLength) {
+    return false;
+  }
+  const i = bufferCopyStride(aOffset, bOffset, byteLength);
+  let o: ArrayLike<number>;
+  let _: ArrayLike<number>;
+  if (i === 4) {
+    o = new Uint32Array(a, aOffset, byteLength >>> 2);
+    _ = new Uint32Array(b, bOffset, byteLength >>> 2);
+  } else if (i === 2) {
+    o = new Uint16Array(a, aOffset, byteLength >>> 1);
+    _ = new Uint16Array(b, bOffset, byteLength >>> 1);
+  } else {
+    o = new Uint8Array(a, aOffset, byteLength);
+    _ = new Uint8Array(b, bOffset, byteLength);
+  }
+  return arrayShallowEquals(o, _);
 }

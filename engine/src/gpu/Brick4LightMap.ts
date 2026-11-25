@@ -11,9 +11,9 @@ import {
  * The unavailable-provider buffer is never sampled, but WebGPU validates the
  * statically reachable storage layout before uniform control flow can reject it.
  */
-const BRICK4_LIGHT_MAP_MIN_BINDING_BYTES = 48;
+export const BRICK4_LIGHT_MAP_MIN_BINDING_BYTES = 48;
 
-interface Brick4LightMapEvidence {
+export interface Brick4LightMapEvidence {
   readonly registered: boolean;
   readonly available: boolean;
   readonly generation: number;

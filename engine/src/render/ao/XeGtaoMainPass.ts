@@ -10,7 +10,7 @@ import type { XeGtaoPreparedFields } from "./XeGtaoPreparationPass.js";
 import { buildXeGtaoHilbertLut } from "./XeGtaoNoise.js";
 import { AO_MODES, AO_PROFILES, type AmbientOcclusionMode } from "./AmbientOcclusionSettings.js";
 
-interface XeGtaoMainInputs {
+export interface XeGtaoMainInputs {
   readonly prepared: XeGtaoPreparedFields;
   readonly mode: AmbientOcclusionMode;
 }

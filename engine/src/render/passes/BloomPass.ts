@@ -401,3 +401,5 @@ export class BloomPass {
     this.bindGroups.clear();
   }
 }
+
+export const BLOOM_WGSL = WGSL;

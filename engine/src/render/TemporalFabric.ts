@@ -10,7 +10,7 @@ import {
 } from "./TemporalJitterController.js";
 import type { PreExposureContract } from "./RadiometryContract.js";
 
-interface TemporalFabricFrame {
+export interface TemporalFabricFrame {
   readonly frameIndex: number;
   readonly output: readonly [number, number];
   readonly internal: readonly [number, number];

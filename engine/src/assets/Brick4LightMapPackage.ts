@@ -1,10 +1,10 @@
 /** Device-independent, validated Brick4 storage package. */
 
-const BRICK4_LIGHT_MAP_SCHEMA_VERSION = 1;
-const BRICK4_STORAGE_HEADER_BYTES = 32;
-const BRICK4_NODE_PROBE_COUNT = 64;
-const BRICK4_BRANCH_WORDS = 93;
-const BRICK4_PROBE_WORDS = 7;
+export const BRICK4_LIGHT_MAP_SCHEMA_VERSION = 1;
+export const BRICK4_STORAGE_HEADER_BYTES = 32;
+export const BRICK4_NODE_PROBE_COUNT = 64;
+export const BRICK4_BRANCH_WORDS = 93;
+export const BRICK4_PROBE_WORDS = 7;
 
 export interface Brick4LightMapPackageV1 {
   readonly schemaVersion: 1;
@@ -28,7 +28,7 @@ export interface Brick4LightMapPackageValidation {
  * are intentionally rejected: the V1 residency contract publishes every
  * tree node and referenced SH probe atomically as one generation.
  */
-function createBrick4LightMapPackageV1(input: {
+export function createBrick4LightMapPackageV1(input: {
   readonly generation: number;
   readonly storage: ArrayBuffer | ArrayBufferView;
   readonly sourceUri: string;

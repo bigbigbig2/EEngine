@@ -3,7 +3,7 @@ import type { GeometryTraversalBounds } from "./GeometryTraversalBounds.js";
 
 export const GEOMETRY_CONTROL_GROUP_BYTES = 80;
 export const GEOMETRY_CONTROL_CLUSTER_BYTES = 16;
-const GEOMETRY_RESIDENT_GROUP_BYTES = 96;
+export const GEOMETRY_RESIDENT_GROUP_BYTES = 96;
 export interface GeometryTraversalAsset {
   readonly descriptor: GeometryProductDescriptorV1;
   readonly asset: number;

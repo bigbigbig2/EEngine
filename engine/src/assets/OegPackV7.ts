@@ -35,14 +35,14 @@ const ASSET_SCATTER_PATCH = GEOMETRY_LAYOUT_V5.assetFlags.scatterPatch;
 const ASSET_DOMAIN = GEOMETRY_LAYOUT_V5.assetFlags.assemblyDomain | ASSET_SCATTER_PATCH;
 const MAX_PART_INSTANCES = 65536;
 
-class OegPackV7Error extends Error {
+export class OegPackV7Error extends Error {
   constructor(message: string) {
     super(message);
     this.name = "OegPackV7Error";
   }
 }
 
-interface OegPackV7AssetRecord {
+export interface OegPackV7AssetRecord {
   readonly rootNodeBegin: number;
   readonly rootNodeCount: number;
   readonly hierarchyBegin: number;
@@ -55,14 +55,14 @@ interface OegPackV7AssetRecord {
   readonly flags: number;
 }
 
-interface OegPackV7Group {
+export interface OegPackV7Group {
   readonly pageId: number;
   readonly offsetInDecodedPage: number;
   readonly payloadBytes: number;
   readonly flags: number;
 }
 
-interface OegPackV7Page {
+export interface OegPackV7Page {
   readonly firstGroup: number;
   readonly groupCount: number;
   readonly decodedBytes: number;
@@ -93,9 +93,9 @@ export interface OegPackV7 {
 }
 
 /** An imported pack, given either as an already opened pack or as a range source to open (§3.11). */
-type OegPackV7ImportSource = OegPackV7 | RangeReadablePackV6;
+export type OegPackV7ImportSource = OegPackV7 | RangeReadablePackV6;
 
-interface OegPackV7OpenOptions {
+export interface OegPackV7OpenOptions {
   readonly signal?: AbortSignal;
   /** Decode every block and check page / group summaries (CLI `validate` without --metadata-only). */
   readonly verifyPages?: boolean;

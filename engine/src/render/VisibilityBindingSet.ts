@@ -12,3 +12,12 @@ export function visibilityBindingSet(input: VisibilityBindingSet): VisibilityBin
   }
   return Object.freeze({ ...input });
 }
+
+export function sameVisibilityBindingSet(left: VisibilityBindingSet, right: VisibilityBindingSet): boolean {
+  return (
+    left.camera === right.camera &&
+    left.counters === right.counters &&
+    left.countersEnabled === right.countersEnabled &&
+    left.sseThreshold === right.sseThreshold
+  );
+}

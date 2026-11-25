@@ -253,7 +253,7 @@ export class GeometryDemandSnapshot {
 /** Local WebGPU integration, not an upstream algorithm adoption. 64 lanes per
  * chunk; two linear bitmask reads and one serial prefix over N/64 chunks.
  * Two class records/page are separate to avoid concurrent non-atomic writers. */
-const GEOMETRY_DEMAND_COMPACTION_WGSL = /* wgsl */ `
+export const GEOMETRY_DEMAND_COMPACTION_WGSL = /* wgsl */ `
 struct Params { pages: u32, chunks: u32, capacity: u32, cursor: u32, frame: u32, a: u32, b: u32, c: u32 };
 struct Queue { header: array<u32, 8>, records: array<vec4<u32>> };
 // Scalar header preserves the 16B ABI without rounding a one-word tail to 32B.

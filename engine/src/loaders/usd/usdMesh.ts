@@ -14,7 +14,7 @@ import type { UsdSpecsByPath } from "./UsdExtensionRegistry.js";
 import { getAttrDefault, getAttrInterpolation, toFloat32Array, toNumberArray } from "./usdAttrs.js";
 import { expandFaceVaryingAttr, gatherIndexedAttr, gatherPrimvarIndices } from "./usdFaceVarying.js";
 
-function triangulateFaces(
+export function triangulateFaces(
   counts: ArrayLike<number>,
   indices: ArrayLike<number>,
 ): { indices: Uint32Array; triangle_count: number; face_map: Uint32Array } {
@@ -57,7 +57,7 @@ function triangulateFaces(
   };
 }
 
-function gatherIndexedAttrUsd(
+export function gatherIndexedAttrUsd(
   indices: ArrayLike<number>,
   source: Float32Array,
   itemSize: number,
@@ -65,7 +65,7 @@ function gatherIndexedAttrUsd(
   return gatherIndexedAttr(indices, source, itemSize);
 }
 
-function deindexUsdGeometry(
+export function deindexUsdGeometry(
   geometry: GeometryBuilder,
   positions: Float32Array,
   normals: Float32Array | null,

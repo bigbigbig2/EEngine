@@ -66,7 +66,7 @@ fn native_oit_transmission(layer: u32) -> f32 {
 }
 `;
 
-const NATIVE_LAYERED_OIT_TARGETS: readonly GPUColorTargetState[] = [
+export const NATIVE_LAYERED_OIT_TARGETS: readonly GPUColorTargetState[] = [
   ...NATIVE_OIT_TARGETS,
   {
     format: "rgba16float",

@@ -12,7 +12,7 @@ import {
   type GeometryPageProductV1
 } from "./GeometryProductV1.js";
 
-interface OegPackPreparedReader {
+export interface OegPackPreparedReader {
   readPages(
     pageIds: ArrayLike<number>,
     signal?: AbortSignal,
@@ -22,7 +22,7 @@ interface OegPackPreparedReader {
   release(): void;
 }
 
-interface OegPackPreparation {
+export interface OegPackPreparation {
   open(): OegPackPreparedReader;
   release(): void;
 }
@@ -150,6 +150,9 @@ function throwIfAborted(signal?: AbortSignal): void {
     throw signal.reason instanceof Error
       ? signal.reason
       : new DOMException("The operation was aborted", "AbortError");
+}
+function fromHex(value: string): Uint8Array {
+  return fromHexBytes(value, 32);
 }
 function fromHexBytes(value: string, byteLength: number): Uint8Array {
   if (!new RegExp(`^[0-9a-f]{${byteLength * 2}}$`, "u").test(value))

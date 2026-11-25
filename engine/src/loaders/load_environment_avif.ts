@@ -5,7 +5,7 @@
 import { TextureImage, Texture } from "../texture/Texture.js";
 import { decodeAvifOo } from "./decodeAvif.js";
 
-interface EnvSampler2D {
+export interface EnvSampler2D {
   width: number;
   height: number;
   itemSize: number;
@@ -29,7 +29,7 @@ function octahedralToDirection(out: Float32Array, offset: number, u: number, v: 
   out[offset + 2] = a * d;
 }
 
-function estimateSunDirection(e: EnvSampler2D): Float32Array {
+export function estimateSunDirection(e: EnvSampler2D): Float32Array {
   const { width: t, height: n, data: r } = e;
   const s = e.itemSize;
   let a = 0;

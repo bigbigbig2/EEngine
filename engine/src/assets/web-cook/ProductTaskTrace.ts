@@ -1,7 +1,7 @@
 import type { ProductWorkBudgetV1 } from "./CanonicalWindowPlanner.js";
 
 export type WebCookProductTaskPhase = "canonicalize" | "wasm-plan" | "spill" | "publish";
-type WebCookProductTaskEventKind =
+export type WebCookProductTaskEventKind =
   | "task-started"
   | "phase-started"
   | "phase-completed"

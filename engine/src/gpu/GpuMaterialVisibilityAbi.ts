@@ -27,7 +27,7 @@ export const GPU_MATERIAL_VISIBILITY_FLAGS = Object.freeze({
   HasOcclusionTexture: 1 << 9
 });
 
-const GPU_MATERIAL_VISIBILITY_ADDRESS_MODE = Object.freeze({
+export const GPU_MATERIAL_VISIBILITY_ADDRESS_MODE = Object.freeze({
   Clamp: 0,
   Repeat: 1,
   MirrorRepeat: 2
@@ -44,7 +44,7 @@ export const GPU_MATERIAL_VISIBILITY_SAMPLER = Object.freeze({
   Fallback: (1 << 4) | (1 << 2) | 1
 });
 
-const GPU_MATERIAL_VISIBILITY_OFFSETS = Object.freeze({
+export const GPU_MATERIAL_VISIBILITY_OFFSETS = Object.freeze({
   reserved0: 0,
   alpha_mode: 4,
   flags: 8,
@@ -116,7 +116,7 @@ export interface GpuMaterialVisibilityPackedSource {
   readonly occlusionRotationSin: number;
 }
 
-interface GpuMaterialVisibilitySource {
+export interface GpuMaterialVisibilitySource {
   readonly packed: GpuMaterialVisibilityPackedSource;
   readonly texture: Texture | null;
   readonly textures: readonly Texture[];

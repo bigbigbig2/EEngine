@@ -50,7 +50,7 @@ export type FrameProduct =
   | "shadow-allocation"
   | "shadow-sampling";
 
-type FrameProgramStage =
+export type FrameProgramStage =
   | "clear-present"
   | "visibility"
   | "hzb"
@@ -74,10 +74,10 @@ type FrameProgramStage =
   | "present";
 
 /** Finite physical AO profiles; numeric tuning stays in frame bindings. */
-type FrameAoProfile = "off" | AmbientOcclusionMode;
-type FrameVsmProfile = "off" | "vsm-directional-high" | "vsm-directional-bounded" | "shadow-disabled";
+export type FrameAoProfile = "off" | AmbientOcclusionMode;
+export type FrameVsmProfile = "off" | "vsm-directional-high" | "vsm-directional-bounded" | "shadow-disabled";
 
-type FrameProductFact = Readonly<{
+export type FrameProductFact = Readonly<{
   product: FrameProduct;
   producer: FrameProgramStage;
   consumers: readonly (FrameProgramStage | "canvas")[];
@@ -100,7 +100,7 @@ type FrameProgramBase = Readonly<{
   capabilityProfile: string;
 }>;
 
-type FrameProgramRequest = FrameProgramBase &
+export type FrameProgramRequest = FrameProgramBase &
   (
     | Readonly<{ kind: "empty" }>
     | Readonly<{

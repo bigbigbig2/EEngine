@@ -1,6 +1,6 @@
 import type { CompiledFrameGraph } from "./FrameGraph.js";
 
-type CompiledFrameGraphCacheObserver = {
+export type CompiledFrameGraphCacheObserver = {
   hit(): void;
   miss(): void;
   evict(): void;

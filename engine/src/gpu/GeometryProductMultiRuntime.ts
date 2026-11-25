@@ -47,11 +47,11 @@ import {
 } from "./VirtualGeometryResidency.js";
 
 /** Phase E logical multi-Product table and lifecycle ABI version. */
-const GEOMETRY_PRODUCT_MULTI_RUNTIME_ABI_VERSION_V1 = 1;
+export const GEOMETRY_PRODUCT_MULTI_RUNTIME_ABI_VERSION_V1 = 1;
 /** ADR-0018's first promoted scale gate. */
-const GEOMETRY_PRODUCT_MULTI_RUNTIME_MIN_CAPACITY_V1 = 1;
+export const GEOMETRY_PRODUCT_MULTI_RUNTIME_MIN_CAPACITY_V1 = 1;
 
-type GeometryProductShardStateV1 =
+export type GeometryProductShardStateV1 =
   | "loading"
   | "active"
   | "dormant"
@@ -59,13 +59,13 @@ type GeometryProductShardStateV1 =
   | "released"
   | "failed";
 
-interface GeometryProductInstanceIdentityV1 {
+export interface GeometryProductInstanceIdentityV1 {
   readonly productTableSlot: number;
   readonly productGeneration: number;
   readonly assetRecordIndex: number;
 }
 
-interface GeometryProductPageIdentityV1 {
+export interface GeometryProductPageIdentityV1 {
   readonly productTableSlot: number;
   readonly productGeneration: number;
   readonly pageId: number;
@@ -82,7 +82,7 @@ export interface GeometryProductShardHandleV1 {
   readonly state: GeometryProductShardStateV1;
 }
 
-interface GeometryProductMultiRuntimeEvidenceV1 {
+export interface GeometryProductMultiRuntimeEvidenceV1 {
   readonly abiVersion: 1;
   readonly capacityPending: boolean;
   readonly slotCapacity: number;
@@ -115,7 +115,7 @@ interface GeometryProductMultiRuntimeEvidenceV1 {
   readonly lastError: string | null;
 }
 
-type GeometryProductPageStageResultV1 = "staged" | "stale" | "rejected";
+export type GeometryProductPageStageResultV1 = "staged" | "stale" | "rejected";
 
 interface ProductEntry {
   readonly slot: number;
@@ -1704,6 +1704,19 @@ function copyBytes(source: Uint8Array): Uint8Array<ArrayBuffer> {
   const bytes = new Uint8Array(source.byteLength);
   bytes.set(source);
   return bytes;
+}
+
+function align16(value: number): number {
+  const result = Math.ceil(value / 16) * 16;
+  if (!Number.isSafeInteger(result)) throw new RangeError("Geometry Product metadata heap size overflow");
+  return result;
+}
+
+function alignDown16(value: number): number {
+  const result = Math.floor(value / 16) * 16;
+  if (!Number.isSafeInteger(result) || result <= 0)
+    throw new RangeError("Geometry Product metadata heap size is invalid");
+  return result;
 }
 
 /** Small CPU free-range list. Published ranges never move; callers free after fences. */

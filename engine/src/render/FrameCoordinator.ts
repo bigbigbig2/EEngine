@@ -9,7 +9,7 @@ export interface FrameEncoding {
   readonly command: GPUCommandContext;
 }
 
-interface FrameExecutionEvidence {
+export interface FrameExecutionEvidence {
   readonly frameIndex: number;
   readonly submitLabel: string;
   readonly closed: true;

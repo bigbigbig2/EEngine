@@ -45,6 +45,20 @@ Object.defineProperty(Hd.prototype, "isSamplerDescriptor", {
   configurable: true,
 });
 
+export const LINEAR_CLAMP_SAMPLER_DESCRIPTOR: GPUSamplerDescriptor = Object.freeze(
+  Hd.from({ magFilter: "linear" }),
+);
+
+export const SHADOW_COMPARISON_SAMPLER_DESCRIPTOR: GPUSamplerDescriptor = Object.freeze(
+  Hd.from({
+    compare: "greater",
+    minFilter: "linear",
+    magFilter: "linear",
+  }),
+);
+
+export const DEFAULT_MATERIAL_SAMPLER_DESCRIPTOR: GPUSamplerDescriptor = Object.freeze(Hd.from({}));
+
 export class GPUSamplerCache {
   private readonly cache = new Map<string, GPUSampler>();
 

@@ -38,16 +38,16 @@ export interface AlphaCoverageImage {
   readonly wrapT: number;
 }
 
-type AlphaCoverageAffine = readonly [number, number, number, number, number, number];
+export type AlphaCoverageAffine = readonly [number, number, number, number, number, number];
 
-interface AlphaCoverageSampleInfo {
+export interface AlphaCoverageSampleInfo {
   readonly texture: number;
   readonly readMask: number;
   readonly decode: AppearanceDecode;
   readonly affine: AlphaCoverageAffine;
 }
 
-type AlphaCoverageResult =
+export type AlphaCoverageResult =
   | {
       readonly reducible: true;
       readonly width: number;
@@ -64,7 +64,7 @@ type AlphaCoverageResult =
     }
   | { readonly reducible: false; readonly reason: string };
 
-interface EvaluateAlphaCoverageInput {
+export interface EvaluateAlphaCoverageInput {
   /** Alpha-only program: selectAppearanceProductProgram(program, { alpha: program.outputs.alpha }). */
   readonly coverage: CompiledAppearanceGraph;
   /** Source texture index of a sampled texture, or undefined when unknown. */

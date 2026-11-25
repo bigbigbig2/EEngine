@@ -150,7 +150,7 @@ ${solarOnly ? "" : CLOUD_DENSITY_WGSL + CLOUD_LIGHTING_WGSL + fogBindingsWgsl(gr
 `;
 }
 
-const CLOUD_SOLAR_WGSL = /* wgsl */ `
+export const CLOUD_SOLAR_WGSL = /* wgsl */ `
 struct CloudShadowLocation { uv: vec2f, nodes: vec3f }
 fn cloud_shadow_location(position: vec3f, offset: f32, cascade: u32) -> CloudShadowLocation {
   let p = cloud_parameters;

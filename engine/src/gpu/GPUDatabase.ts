@@ -30,13 +30,13 @@ import type { GraphicsContext } from "./GraphicsContext.js";
 
 export const GPU_DATABASE_WORD_BYTES = WGSL_u32.size;
 export const GPU_DATABASE_INVALID_PAGE = 0xffffffff;
-const GPU_DATABASE_DEFAULT_PAGE_BYTES = 131072;
-const GPU_DATABASE_DEFAULT_PAGE_LIMIT = 4096;
-const GPU_DATABASE_DEFAULT_INITIAL_BYTES = 1048576;
-const GPU_DATABASE_UPLOAD_BUFFER_LIMIT = 1048576;
-const GPU_DATABASE_UPLOAD_BATCH_BYTES = 262144;
-const GPU_DATABASE_GROW_ALIGNMENT = 65536;
-const GPU_DATABASE_UPLOAD_WORKGROUP_SIZE = 128;
+export const GPU_DATABASE_DEFAULT_PAGE_BYTES = 131072;
+export const GPU_DATABASE_DEFAULT_PAGE_LIMIT = 4096;
+export const GPU_DATABASE_DEFAULT_INITIAL_BYTES = 1048576;
+export const GPU_DATABASE_UPLOAD_BUFFER_LIMIT = 1048576;
+export const GPU_DATABASE_UPLOAD_BATCH_BYTES = 262144;
+export const GPU_DATABASE_GROW_ALIGNMENT = 65536;
+export const GPU_DATABASE_UPLOAD_WORKGROUP_SIZE = 128;
 
 function appendReadSequence(
   out: LineBuilder,
@@ -583,7 +583,7 @@ export class GPUDatabaseDefinition {
 
 (GPUDatabaseDefinition.prototype as { isGPUDatabaseDefinition?: boolean }).isGPUDatabaseDefinition = true;
 
-class GPUDatabasePage {
+export class GPUDatabasePage {
   index = 0;
   slot_offset = -1;
   gpu_version = 0;
@@ -597,7 +597,7 @@ class GPUDatabasePage {
   }
 }
 
-class FixedPageBufferPool {
+export class FixedPageBufferPool {
   private readonly pageWords: number;
   private readonly pooled: Uint32Array[] = [];
 
@@ -627,7 +627,7 @@ class FixedPageBufferPool {
   }
 }
 
-class FixedSlotAllocator {
+export class FixedSlotAllocator {
   private readonly slotSizeWords: number;
   private readonly slotCountValue: number;
   private readonly freeSlots: number[];
@@ -931,7 +931,7 @@ ${"    "}
 }
 ` + "        ";
 
-type GPUDatabaseOptions = {
+export type GPUDatabaseOptions = {
   definition: GPUDatabaseDefinition;
   device: GPUDevice;
   initial_data_size_bytes?: number;

@@ -1,7 +1,7 @@
 import type { LocatedImageItem } from "../ImageTexturePayload.js";
 import { checkedImageU64 } from "../ImageTextureProduct.js";
 
-interface ImageDeliveryRange {
+export interface ImageDeliveryRange {
   uri: string;
   priority: number;
   objectBytes: string;

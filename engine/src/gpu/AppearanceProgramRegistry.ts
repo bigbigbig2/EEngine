@@ -54,7 +54,7 @@ interface RenderEntry {
   refs: number;
 }
 
-interface AppearanceProgramBudget {
+export interface AppearanceProgramBudget {
   readonly maxPrograms: number;
   readonly maxRenderPrograms?: number;
   readonly maxConcurrentCompiles: number;

@@ -4,7 +4,7 @@ const LIVE = 2;
 const RETIRING = 3;
 const EXHAUSTED = 4;
 
-interface InstanceSlotReservation {
+export interface InstanceSlotReservation {
   readonly slots: Uint32Array;
   readonly generations: Uint32Array;
   commit(): void;

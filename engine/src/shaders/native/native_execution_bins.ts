@@ -189,7 +189,7 @@ fn classify(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups
 `;
 }
 
-const NATIVE_EXECUTION_CLASSIFY_WGSL = nativeExecutionClassifyWgsl();
+export const NATIVE_EXECUTION_CLASSIFY_WGSL = nativeExecutionClassifyWgsl();
 
 export const NATIVE_EXECUTION_FINALIZE_WGSL = /* wgsl */ `
 struct FinalizeSettings { bins: u32, tile_capacity: u32, metadata_words: u32, max_groups: u32,

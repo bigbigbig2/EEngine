@@ -8,13 +8,13 @@ import type { Texture } from "../../texture/Texture.js";
 import { TextureFilterType } from "../../texture/TextureFilterType.js";
 import type { GltfMaterial, GltfTextureInfo } from "./GltfLoader.js";
 
-const MIPMAP_ALBEDO_EMISSIVE = TextureFilterType.MagicKernelSharp;
+export const MIPMAP_ALBEDO_EMISSIVE = TextureFilterType.MagicKernelSharp;
 
 function saturate(v: number): number {
   return v < 0 ? 0 : v > 1 ? 1 : v;
 }
 
-function rewriteTransparencyMode(e: StandardMaterial): boolean {
+export function rewriteTransparencyMode(e: StandardMaterial): boolean {
   const albedoHasAlpha = (() => {
     const tex = e.texture_albedo;
     if (tex == null) return false;

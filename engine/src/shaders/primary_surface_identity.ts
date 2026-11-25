@@ -1,7 +1,7 @@
 /** Exact cross-frame tuple. Physical page addresses and frame VisibilityKey are
  * deliberately absent. Scene supplies set/local-slot lineage; geometry supplies
  * asset-local meshlet plus local primitive without packing/truncation. */
-const PRIMARY_SURFACE_IDENTITY_WGSL = /* wgsl */ `
+export const PRIMARY_SURFACE_IDENTITY_WGSL = /* wgsl */ `
 fn primary_surface_identity(lineage: vec4u, instance: EEngineInstanceRecord,
   asset: u32, meshlet: u32, primitive: u32, material_revision: u32) -> array<u32, 16> {
   var result: array<u32, 16>;

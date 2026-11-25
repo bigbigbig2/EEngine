@@ -27,7 +27,7 @@ export interface CloudLayerInput {
    * inside this layer (absent fields fall back to the snapshot values). */
   readonly noise?: CloudLayerNoise;
 }
-interface CloudLayerNoise {
+export interface CloudLayerNoise {
   readonly shapeScale?: number;
   readonly detailScale?: number;
   readonly shapeStretch?: number;
@@ -128,7 +128,7 @@ const layer = (altitude: number, thickness: number, density: number, detail = 1)
     profile: Object.freeze([0, 0, 0.75, 0.25] as const),
   });
 
-const CLOUD_SHAPE_SCALE_DEFAULT = 20000;
+export const CLOUD_SHAPE_SCALE_DEFAULT = 20000;
 /** Default view cloud grid: 1/2 internal resolution with a 4x4 interleave
  * (1/64 of internal pixels traced per frame). The former 1/4 grid magnified
  * every cloud texel to 4x4 screen pixels: smooth lost all erosion detail,
@@ -136,11 +136,11 @@ const CLOUD_SHAPE_SCALE_DEFAULT = 20000;
  * 0.67 -> 1.20, cloud GPU +~0.3 ms (sky-clouds, Turing, 1080p). */
 export const CLOUD_VIEW_DIVISOR_DEFAULT = 2;
 export const CLOUD_VIEW_PHASE_STRIDE_DEFAULT = 4;
-const CLOUD_DETAIL_SCALE_DEFAULT = 2500;
+export const CLOUD_DETAIL_SCALE_DEFAULT = 2500;
 /** Composite filter code (reserved.w): 0 smooth, 1 sharp, 2 cubic. Sharp is
  * clamped to the nearest 2x2 cloud texels, which on a 1/4 grid flattens each
  * 4x4 screen block into stair steps, so it falls back to smooth there. */
-function cloudUpsampleMode(weather: { readonly cloudUpsample?: "smooth" | "sharp" | "cubic"; readonly viewDivisor?: number }): number {
+export function cloudUpsampleMode(weather: { readonly cloudUpsample?: "smooth" | "sharp" | "cubic"; readonly viewDivisor?: number }): number {
   const divisor = weather.viewDivisor ?? CLOUD_VIEW_DIVISOR_DEFAULT;
   // Absent: sharp below the 1/4 grid (smooth B-spline on a 1/2 grid measured
   // the same 1px detail as the old 1/4 grid, 0.68 vs 1.20 sharp).

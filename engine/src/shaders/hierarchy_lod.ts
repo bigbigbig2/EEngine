@@ -135,7 +135,7 @@ fn hierarchy_projected_error_at_position(
 
 /** Directional shadow error is measured against the finest intersected dirty
  * page's actual texel. Traversal and Product coarse handoff share this kernel. */
-function hierarchyShadowLodWgsl(): string {
+export function hierarchyShadowLodWgsl(): string {
   return HIERARCHY_LOD_WGSL.replace(
     "return world_error / (*view).orthographic.x * (*view).sse.y;",
     "return hierarchy_shadow_error(world_error, sphere);"

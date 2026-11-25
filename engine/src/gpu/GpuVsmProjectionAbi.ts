@@ -20,7 +20,7 @@ export const VSM_SPATIAL_EMPTY_FILTER = 2;
 export const VSM_RESIDENCY_CONSTANT_BYTES = 48 + VSM_MAX_CLIP_LEVELS * 16;
 export const VSM_SHADOW_DOMAIN_HEADER_BYTES = 512;
 export const VSM_SHADOW_DOMAIN_CONSTANT_BYTES = (VSM_DIMENSIONS_WORD + 4) * 4;
-const VSM_RECEIVER_DESCRIPTOR_REFERENCES = VSM_MAX_CLIP_LEVELS * 2;
+export const VSM_RECEIVER_DESCRIPTOR_REFERENCES = VSM_MAX_CLIP_LEVELS * 2;
 export const VSM_DEPTH_DEFERRAL_WGSL = /* wgsl */ `
 fn vsm_ordered_depth(depth: f32) -> u32 {
   let bits = bitcast<u32>(depth);

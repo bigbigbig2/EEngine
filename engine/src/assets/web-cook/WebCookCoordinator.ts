@@ -39,7 +39,7 @@ export interface WebCookUnitContext {
   }): Promise<ArrayBuffer>;
 }
 
-interface WebCookProductPage {
+export interface WebCookProductPage {
   readonly pageId: number;
   readonly decodedHash128: Uint8Array;
   readonly decodedPageHash128: Uint8Array;
@@ -113,7 +113,7 @@ export interface WebRuntimeCooker {
   ): Promise<{ readonly sdf: { readonly sectionBytes: Uint8Array; readonly pages: readonly ArrayBuffer[] } }>;
 }
 
-interface WebCookCoordinatorOptions {
+export interface WebCookCoordinatorOptions {
   readonly budgets: WebCookBudgets;
   readonly runtimeProfile?: WebCookRuntimeProfile;
   readonly recipe?: Readonly<Record<string, unknown>>;
@@ -129,7 +129,7 @@ interface WebCookCoordinatorOptions {
   readonly selectBootstrap?: (catalog: GlbSceneCatalog) => readonly GlbCookPrimitive[];
 }
 
-interface WebCookCoordinatorEvidence {
+export interface WebCookCoordinatorEvidence {
   readonly state: "idle" | "opening" | "cooking" | "complete" | "cancelled" | "failed" | "disposed";
   readonly sessionGeneration: number;
   readonly catalogPrimitives: number;

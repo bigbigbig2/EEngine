@@ -13,7 +13,7 @@ import { VSM_BORDER, VSM_MAX_CLIP_LEVELS, VSM_PAGE_SIZE, VSM_PROJECTION_CONSTANT
 
 export { VSM_BORDER, VSM_PAGE_SIZE } from "../../gpu/GpuVsmProjectionAbi.js";
 
-type VsmProfile = "vsm-directional-high" | "vsm-directional-bounded" | "shadow-disabled";
+export type VsmProfile = "vsm-directional-high" | "vsm-directional-bounded" | "shadow-disabled";
 
 export interface VsmCapabilities {
   readonly profile: VsmProfile;

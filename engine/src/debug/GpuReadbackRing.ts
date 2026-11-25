@@ -4,7 +4,7 @@ import type {
   ResourceHandle as AccountingResourceHandle
 } from "../gpu/ResourceAccounting.js";
 
-interface GpuReadbackRingOptions {
+export interface GpuReadbackRingOptions {
   byteLength: number;
   slotCount?: number;
   label?: string;
@@ -14,12 +14,12 @@ interface GpuReadbackRingOptions {
   resourceCategory?: AccountedResourceCategory;
   resourceOwner?: string;
 }
-interface GpuReadbackIdentity {
+export interface GpuReadbackIdentity {
   readonly runId?: string;
   readonly deviceEpoch?: number;
   readonly sourceReceipt?: object;
 }
-interface GpuReadbackIssuance {
+export interface GpuReadbackIssuance {
   readonly deviceEpoch: number;
   readonly serial: number;
   readonly issuedAtHostMs: number;
@@ -36,7 +36,7 @@ export interface GpuReadbackFailure extends GpuReadbackIdentity {
   readonly error: unknown;
   readonly issuance?: GpuReadbackIssuance;
 }
-interface GpuReadbackRingStats {
+export interface GpuReadbackRingStats {
   slotCount: number;
   pending: number;
   completed: number;

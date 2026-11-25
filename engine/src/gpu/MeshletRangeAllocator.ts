@@ -9,7 +9,7 @@ export type MeshletRangeAllocation = {
   metadata: number;
 };
 
-type MeshletRangeStorageReport = {
+export type MeshletRangeStorageReport = {
   totalFreeSpace: number;
   largestFreeRegion: number;
 };

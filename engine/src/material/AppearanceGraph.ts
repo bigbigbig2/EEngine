@@ -1,19 +1,19 @@
 import type { Texture } from "../texture/Texture.js";
 
 /** Device-independent numeric IR. No GPU objects or frame scheduling live here. */
-type AppearanceWidth = 1 | 2 | 3 | 4;
+export type AppearanceWidth = 1 | 2 | 3 | 4;
 export type AppearanceRef = number;
 export type AppearanceInputDomain = "surface" | "geometry" | "dynamic" | "view" | "nonlocal";
 export type AppearanceDecode = "srgb-rgb" | "linear-rgb" | "linear-alpha";
-type AppearanceBinaryOp = "add" | "subtract" | "multiply" | "divide" | "min" | "max" | "pow";
-type AppearanceUnaryOp = "sin" | "cos" | "abs" | "sqrt";
+export type AppearanceBinaryOp = "add" | "subtract" | "multiply" | "divide" | "min" | "max" | "pow";
+export type AppearanceUnaryOp = "sin" | "cos" | "abs" | "sqrt";
 export type AppearanceOp = AppearanceBinaryOp | AppearanceUnaryOp | "mix" | "clamp";
 export interface AppearanceRange {
   readonly low: number;
   readonly high: number;
 }
 export const APPEARANCE_F32_MAX = 3.4028234663852886e38;
-const APPEARANCE_FINITE_RANGE: AppearanceRange = Object.freeze({
+export const APPEARANCE_FINITE_RANGE: AppearanceRange = Object.freeze({
   low: -APPEARANCE_F32_MAX,
   high: APPEARANCE_F32_MAX
 });

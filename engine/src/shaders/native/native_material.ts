@@ -36,7 +36,7 @@ export interface NativeMaterialProgram {
   readonly instanceInputs?: boolean;
 }
 
-type NativeMaterialFrequency = "constant" | "material" | "dynamic" | "resource" | "sample";
+export type NativeMaterialFrequency = "constant" | "material" | "dynamic" | "resource" | "sample";
 
 // Compiled graphs are immutable CPU artifacts. Stable publication checks must
 // not regenerate the evaluator source on every frame. No GPU values are cached.
@@ -389,7 +389,7 @@ export function nativeMaterialParameters(
  * dependencies retains C/X/Y, texture transforms and decode operations exactly;
  * unused texture callbacks (including VT feedback) are removed before WGSL DCE.
  */
-function projectNativeMaterial(
+export function projectNativeMaterial(
   program: NativeMaterialProgram,
   names: readonly string[],
 ): NativeMaterialProgram {

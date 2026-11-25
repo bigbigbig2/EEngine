@@ -12,7 +12,7 @@ import { GeometryTraversalBounds } from "../assets/geometry-product/GeometryTrav
  * identities never include it. Query physical residency does not imply it. */
 export const GEOMETRY_GROUP_EFFECTIVE = 0x100;
 
-interface GeometryGroupReadinessPlan {
+export interface GeometryGroupReadinessPlan {
   readonly changed: ReadonlyMap<number, boolean>;
   activate(): void;
   commit(): void;

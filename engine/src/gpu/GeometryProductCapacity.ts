@@ -16,7 +16,7 @@ export const GEOMETRY_METADATA_SECTIONS = [
   "page",
   "vertexFormat"
 ] as const;
-type GeometryMetadataSection = (typeof GEOMETRY_METADATA_SECTIONS)[number];
+export type GeometryMetadataSection = (typeof GEOMETRY_METADATA_SECTIONS)[number];
 export type GeometryMetadataCapacities = Readonly<Record<GeometryMetadataSection, number>>;
 
 export function geometryMetadataCounts(descriptor: GeometryProductDescriptorV1): GeometryMetadataCapacities {

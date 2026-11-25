@@ -32,7 +32,7 @@ function obtainDecoderModule(): Promise<AvifDecoderModule> {
   return decoderModule;
 }
 
-function isAvifFile(source: ArrayBuffer): boolean {
+export function isAvifFile(source: ArrayBuffer): boolean {
   if (source.byteLength < 12) return false;
   const brand = new Uint8Array(source, 4, 8);
   const value = String.fromCharCode.apply(null, Array.from(brand));

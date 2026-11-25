@@ -8,10 +8,10 @@ import {
   type RuntimeAssetValidationIssue,
 } from "./RuntimeAssetPackage.js";
 
-const RUNTIME_ASSET_MANIFEST_V2_SCHEMA_VERSION = 2;
-const RUNTIME_ASSET_MANIFEST_V2_SECTION = 0x100;
+export const RUNTIME_ASSET_MANIFEST_V2_SCHEMA_VERSION = 2;
+export const RUNTIME_ASSET_MANIFEST_V2_SECTION = 0x100;
 
-interface RuntimeAssetSourceProvenanceV2 {
+export interface RuntimeAssetSourceProvenanceV2 {
   readonly uri: string;
   readonly contentHash: string;
 }
@@ -45,7 +45,7 @@ export interface RuntimeAssetVariantV2 {
   readonly chunkIds: readonly string[];
 }
 
-interface RuntimeAssetLimitRequirementV2 {
+export interface RuntimeAssetLimitRequirementV2 {
   readonly name: string;
   readonly min: number;
 }
@@ -78,7 +78,7 @@ export interface RuntimeAssetChunkInputV2 {
   readonly data: ArrayBuffer | ArrayBufferView;
 }
 
-interface RuntimeAssetPackageWriteInputV2 {
+export interface RuntimeAssetPackageWriteInputV2 {
   readonly manifest: Omit<RuntimeAssetManifestV2, "schemaVersion" | "chunks">;
   readonly chunks: readonly RuntimeAssetChunkInputV2[];
 }
@@ -90,12 +90,12 @@ export interface RuntimeAssetPackageV2 {
   readonly metadataBytes: Uint8Array;
 }
 
-interface RuntimeAssetPackageV2OpenOptions {
+export interface RuntimeAssetPackageV2OpenOptions {
   /** When false, skips full-chunk SHA-256 recomputation while validating all layout/manifest contracts. Defaults to true. */
   readonly verifyHashes?: boolean;
 }
 
-class RuntimeAssetManifestV2Error extends Error {
+export class RuntimeAssetManifestV2Error extends Error {
   readonly issues: readonly RuntimeAssetValidationIssue[];
 
   constructor(issues: readonly RuntimeAssetValidationIssue[]) {
@@ -308,6 +308,38 @@ export async function openRuntimeAssetPackageV2(
     chunks,
     metadataBytes: section.bytes,
   });
+}
+
+export function selectRuntimeAssetVariantV2(
+  manifest: RuntimeAssetManifestV2,
+  availableFeatures: ReadonlySet<string>,
+  preferredProfiles: readonly string[] = [],
+  availableLimits?: Readonly<Record<string, number>>,
+): RuntimeAssetVariantV2 {
+  const profileRank = new Map(preferredProfiles.map((profile, index) => [profile, index]));
+  const candidates = manifest.variants
+    .filter((variant) => variant.requiredFeatures.every((feature) => availableFeatures.has(feature)))
+    .filter(
+      (variant) =>
+        availableLimits === undefined ||
+        variant.requiredLimits.every(({ name, min }) => {
+          const actual = availableLimits[name];
+          return actual !== undefined && Number.isFinite(actual) && actual >= min;
+        }),
+    )
+    .sort((left, right) => {
+      const leftRank = profileRank.get(left.profile) ?? Number.MAX_SAFE_INTEGER;
+      const rightRank = profileRank.get(right.profile) ?? Number.MAX_SAFE_INTEGER;
+      return leftRank - rightRank || left.id.localeCompare(right.id);
+    });
+  const selected = candidates[0];
+  if (selected === undefined) {
+    throw manifestError(
+      "variant-unavailable",
+      `Asset '${manifest.assetId}' has no variant compatible with the enabled capability set`,
+    );
+  }
+  return selected;
 }
 
 function validateManifest(raw: unknown): RuntimeAssetManifestV2 {

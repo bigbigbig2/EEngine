@@ -2,7 +2,7 @@
  * Slot zero is invalid; the 24-bit visibility namespace reserves its last slot. */
 export const RESIDENT_CLUSTER_WORDS = 20;
 export const RESIDENT_CLUSTER_BYTES = RESIDENT_CLUSTER_WORDS * 4;
-const RESIDENT_CLUSTER_MAX_SLOT = 0x00fffffe;
+export const RESIDENT_CLUSTER_MAX_SLOT = 0x00fffffe;
 export const RESIDENT_CLUSTER_OFFSETS = Object.freeze({
   bank: 0,
   vertexByte: 1,

@@ -1333,7 +1333,7 @@ export class GpuNativeMaterialScene {
   }
 }
 
-function nativeCoverageChanged(
+export function nativeCoverageChanged(
   previous: NativeMaterialPublicationSource | undefined,
   next: NativeMaterialPublicationSource
 ): boolean {

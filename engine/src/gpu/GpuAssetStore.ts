@@ -44,7 +44,7 @@ import type {
 
 declare const ASSET_HANDLE_BRAND: unique symbol;
 
-const GPU_SPARSE_SHADING_ASSET_HEAP_SCHEMA_VERSION = 1;
+export const GPU_SPARSE_SHADING_ASSET_HEAP_SCHEMA_VERSION = 1;
 
 /** Opaque CPU handle. Buffer offsets and GPU record addresses are intentionally absent. */
 export interface AssetHandle {
@@ -52,7 +52,7 @@ export interface AssetHandle {
 }
 
 /** Internal publication identity; callers never derive byte offsets from it. */
-interface GpuAssetPublicationIdentity {
+export interface GpuAssetPublicationIdentity {
   readonly slot: number;
   readonly generation: number;
 }
@@ -62,7 +62,7 @@ type AssetCommandSignal = {
 };
 
 /** Structural subset implemented by GPUCommandContext and browser test commands. */
-interface GpuAssetCommand {
+export interface GpuAssetCommand {
   readonly device: GPUDevice;
   readonly onFinished: AssetCommandSignal;
   readonly onAborted: AssetCommandSignal;
@@ -114,7 +114,7 @@ export interface GpuAssetBindings {
   }>;
 }
 
-interface GpuSparseShadingAssetHeapBindings {
+export interface GpuSparseShadingAssetHeapBindings {
   readonly schemaVersion: 1;
   readonly epoch: number;
   readonly assetMetadataHeap: GPUBuffer;
@@ -131,7 +131,7 @@ interface GpuSparseShadingAssetHeapBindings {
   readonly vertexPayloadBytes: number;
 }
 
-interface AssetResidencyEvidence {
+export interface AssetResidencyEvidence {
   readonly schemaVersion: 2;
   readonly abiVersion: number;
   readonly residentAssetCount: number;
@@ -171,7 +171,7 @@ interface AssetResidencyEvidence {
   }>;
 }
 
-interface AssetTableEvidence {
+export interface AssetTableEvidence {
   readonly stride: number;
   readonly highWaterBytes: number;
   readonly highWaterCount: number;

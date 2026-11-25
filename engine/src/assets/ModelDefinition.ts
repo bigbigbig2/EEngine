@@ -191,7 +191,7 @@ export class ModelDefinition {
 }
 
 /** Metadata, unlike image/page bytes, is small JSON and deeply immutable. */
-function immutableRecord(value: object): Readonly<Record<string, unknown>> {
+export function immutableRecord(value: object): Readonly<Record<string, unknown>> {
   const copy = structuredClone(value);
   const freeze = (entry: unknown): void => {
     if (entry !== null && typeof entry === "object") {

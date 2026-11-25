@@ -10,13 +10,13 @@ export function square(e: number): number {
   return e * e;
 }
 
-function dotN(e: ArrayLike<number>, t: ArrayLike<number>, n: number): number {
+export function dotN(e: ArrayLike<number>, t: ArrayLike<number>, n: number): number {
   let r = 0;
   for (let s = 0; s < n; s++) r += e[s]! * t[s]!;
   return r;
 }
 
-function dotRange(
+export function dotRange(
   e: ArrayLike<number> | { [i: number]: number },
   t: number,
   n: ArrayLike<number> | { [i: number]: number },
@@ -28,7 +28,7 @@ function dotRange(
   return a;
 }
 
-function axpyRange(
+export function axpyRange(
   e: { [i: number]: number },
   t: number,
   n: number,
@@ -41,7 +41,7 @@ function axpyRange(
   }
 }
 
-function givensCs(e: number, t: number, n: { [i: number]: number }): void {
+export function givensCs(e: number, t: number, n: { [i: number]: number }): void {
   if (t === 0) {
     n[0] = 1;
     n[1] = 0;
@@ -58,7 +58,7 @@ function givensCs(e: number, t: number, n: { [i: number]: number }): void {
   }
 }
 
-function applyGivensRows(
+export function applyGivensRows(
   e: { [i: number]: number },
   t: number,
   n: number,
@@ -74,7 +74,7 @@ function applyGivensRows(
   }
 }
 
-class SquareMatrix {
+export class SquareMatrix {
   size: number;
   type: string;
   data:
@@ -189,7 +189,7 @@ class SquareMatrix {
   }
 }
 
-interface PointSet {
+export interface PointSet {
   size(): number;
   dimension(): number;
   coord(e: number, t: number): number;
@@ -219,7 +219,7 @@ export class PointCloud implements PointSet {
   }
 }
 
-class AffineSupport {
+export class AffineSupport {
   S: PointSet;
   membership: BitSet;
   dim: number;
@@ -595,8 +595,13 @@ export class Miniball {
     return e;
   }
 }
+
+export const eo = SquareMatrix;
+export const oo = PointCloud;
 export const io = Miniball;
 export const ao = AffineSupport;
+export const Vi = square;
+export const $i = dotN;
 export const to = dotRange;
 export const no = axpyRange;
 export const ro = givensCs;

@@ -12,7 +12,7 @@ import type { VsmAllocationFrame } from "./VsmResidency.js";
 import type { VsmResources, VsmBufferKey } from "./VsmResources.js";
 import type { VsmDirectionalFrameConstants } from "./VsmProjection.js";
 
-interface VsmAllocatePagesInputs {
+export interface VsmAllocatePagesInputs {
   /** The receiver-produced complete request bitset, before compaction. */
   readonly demand: ResourceId;
   readonly priority: ResourceId;

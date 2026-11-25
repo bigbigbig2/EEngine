@@ -1,6 +1,6 @@
 import type { SampleStatus } from "./MetricCatalog.js";
 
-interface SeriesSummary {
+export interface SeriesSummary {
   readonly count: number;
   readonly min: number;
   readonly max: number;

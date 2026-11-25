@@ -2,7 +2,7 @@ import { Camera } from "./Camera.js";
 import { Node3D } from "../scene/Node3D.js";
 import { mat4PerspectiveInfiniteReverseZ } from "../core/math/Mat4.js";
 
-interface PerspectiveCameraOptions {
+export interface PerspectiveCameraOptions {
   readonly fovDegrees?: number;
   readonly near?: number;
   readonly far?: number;

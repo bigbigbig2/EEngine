@@ -55,7 +55,7 @@ export interface GlbCookMaterialDomain {
   readonly emissiveTexture?: GlbCookTextureSlot;
 }
 
-interface GlbCookTextureSlot {
+export interface GlbCookTextureSlot {
   readonly textureIndex: number;
   readonly texCoord: number;
   readonly offset: readonly [number, number];
@@ -108,7 +108,7 @@ export interface GlbSceneCatalog {
   readonly images: readonly GlbCookImageInfo[];
 }
 
-interface GlbSceneInstance {
+export interface GlbSceneInstance {
   readonly nodeIndex: number;
   readonly meshIndex: number;
   readonly worldMatrix: Float32Array;

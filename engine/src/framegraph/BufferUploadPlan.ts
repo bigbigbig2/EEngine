@@ -4,7 +4,7 @@ export interface BufferUploadRegion {
   readonly bytes: Uint8Array;
 }
 
-interface BufferUploadCopy {
+export interface BufferUploadCopy {
   readonly destination: GPUBuffer;
   readonly destinationOffset: number;
   readonly sourceOffset: number;

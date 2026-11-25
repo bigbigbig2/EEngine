@@ -1,6 +1,6 @@
 import type { GeometryPageDemandV1 } from "./GeometryPageDemandAbiV1.js";
 
-interface GeometryResidencyBid {
+export interface GeometryResidencyBid {
   readonly category: number;
   readonly priority: number;
 }

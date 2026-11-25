@@ -5,7 +5,11 @@ import {
   hierarchyNodeMeshletCountV4
 } from "../GeometryAbiV4.js";
 
-const GEOMETRY_QUERY_VERSION = 5;
+export const GEOMETRY_QUERY_VERSION = 5;
+export const GEOMETRY_QUERY_INDEX_HEADER_BYTES = 128;
+export const GEOMETRY_QUERY_GROUP_BYTES = 64;
+export const GEOMETRY_QUERY_CLUSTER_BYTES = 8;
+export const GEOMETRY_QUERY_PAGE_DIRECTORY_BYTES = 48;
 const INVALID = 0xffffffff;
 
 export interface GeometryQueryIndex {
@@ -25,7 +29,7 @@ export interface GeometryQueryIndex {
   readonly roots: Uint32Array;
 }
 
-interface GeometryQueryPage {
+export interface GeometryQueryPage {
   readonly bytes: Uint8Array;
   readonly view: DataView;
   readonly pageId: number;

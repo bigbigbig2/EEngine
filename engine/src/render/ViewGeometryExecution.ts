@@ -206,7 +206,7 @@ interface Batch {
   readonly recoveryGroup: GPUBindGroup;
 }
 
-interface ViewGeometryFrame {
+export interface ViewGeometryFrame {
   readonly shadowTiles?: GPUBuffer;
   readonly hierarchyView: GeometryHierarchyView;
   readonly viewportWidth: number;

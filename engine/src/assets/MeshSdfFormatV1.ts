@@ -4,21 +4,21 @@
 
 import { readAssetBlock, type AssetBlock } from "./AssetBlocks.js";
 
-const MESH_SDF_MAGIC_V1 = 0x4644534f; // "OSDF"
-const MESH_SDF_VERSION_V1 = 1;
-const MESH_SDF_HEADER_BYTES_V1 = 64;
+export const MESH_SDF_MAGIC_V1 = 0x4644534f; // "OSDF"
+export const MESH_SDF_VERSION_V1 = 1;
+export const MESH_SDF_HEADER_BYTES_V1 = 64;
 export const MESH_SDF_MIP_COUNT_V1 = 3;
 export const MESH_SDF_BRICK_BRIXELS_V1 = 8;
 export const MESH_SDF_BRICK_SPAN_V1 = MESH_SDF_BRICK_BRIXELS_V1 - 1;
 export const MESH_SDF_BRICK_BYTES_V1 = MESH_SDF_BRICK_BRIXELS_V1 ** 3;
 export const MESH_SDF_BAND_BRIXELS_V1 = 4;
 export const MESH_SDF_BRICKS_PER_PAGE_V1 = 128;
-const MESH_SDF_ASSET_RECORD_BYTES_V1 = 64;
-const MESH_SDF_BRICK_RECORD_BYTES_V1 = 8;
-const MESH_SDF_PAGE_RECORD_BYTES_V1 = 64;
+export const MESH_SDF_ASSET_RECORD_BYTES_V1 = 64;
+export const MESH_SDF_BRICK_RECORD_BYTES_V1 = 8;
+export const MESH_SDF_PAGE_RECORD_BYTES_V1 = 64;
 /** World-space h of mip 0, stored as f32 in the section header. Each asset stores its own h in asset units. */
 export const MESH_SDF_BRIXEL_METRES_V1 = Math.fround(0.1);
-const MESH_SDF_ASSET_BLOCK_KIND = 2;
+export const MESH_SDF_ASSET_BLOCK_KIND = 2;
 
 export const MESH_SDF_ASSET_FLAGS = Object.freeze({
   /** Some MASK triangles were excluded: no usable alpha coverage was supplied for them. */
@@ -54,14 +54,14 @@ export interface MeshSdfSectionV1 {
   readonly pages: readonly AssetBlock[];
 }
 
-interface MeshSdfSectionLayoutV1 {
+export interface MeshSdfSectionLayoutV1 {
   readonly assetRecordOffset: number;
   readonly brickTableOffset: number;
   readonly pageDirectoryOffset: number;
   readonly sectionBytes: number;
 }
 
-class MeshSdfFormatError extends Error {
+export class MeshSdfFormatError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "MeshSdfFormatError";
@@ -70,7 +70,7 @@ class MeshSdfFormatError extends Error {
 
 const align16 = (value: number) => (value + 15) & ~15;
 
-function meshSdfPageCountV1(brickCount: number): number {
+export function meshSdfPageCountV1(brickCount: number): number {
   return Math.ceil(brickCount / MESH_SDF_BRICKS_PER_PAGE_V1);
 }
 

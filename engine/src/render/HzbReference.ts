@@ -34,7 +34,7 @@ function coverageBounds(
   return [Math.max(0, first), Math.min(sourceSize, Math.max(first + 1, end))];
 }
 
-function reduceDepthToHzbLevel(
+export function reduceDepthToHzbLevel(
   source: ArrayLike<number>,
   sourceWidth: number,
   sourceHeight: number,
@@ -69,7 +69,7 @@ function reduceDepthToHzbLevel(
   return { width: outputWidth, height: outputHeight, minMax };
 }
 
-function reduceHzbLevel(source: HzbLevel): HzbLevel {
+export function reduceHzbLevel(source: HzbLevel): HzbLevel {
   const outputWidth = Math.max(1, source.width >> 1);
   const outputHeight = Math.max(1, source.height >> 1);
   const output = new Float32Array(outputWidth * outputHeight * 2);

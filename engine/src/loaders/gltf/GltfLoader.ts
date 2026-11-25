@@ -18,7 +18,7 @@ const DEFAULT_SCALE = [1, 1, 1];
 
 export type GltfFileMap = Map<string, File | Blob | ArrayBuffer>;
 
-interface GltfImageDef {
+export interface GltfImageDef {
   encodedSource?: ArrayBuffer;
   uri?: string;
   bufferView?: number;
@@ -202,13 +202,13 @@ export interface GltfTextureInfo {
   };
 }
 
-interface GltfSkin {
+export interface GltfSkin {
   name?: string;
   joints: number[];
   inverseBindMatrices?: number;
 }
 
-interface GltfPunctualLight {
+export interface GltfPunctualLight {
   type: string;
   name?: string;
   color?: number[];
@@ -218,7 +218,7 @@ interface GltfPunctualLight {
   extras?: { radius?: number; near_clip_distance?: number };
 }
 
-function resolveUri(uri: string, baseUrl: string): string {
+export function resolveUri(uri: string, baseUrl: string): string {
   return resolveRelativeUri(uri, baseUrl);
 }
 

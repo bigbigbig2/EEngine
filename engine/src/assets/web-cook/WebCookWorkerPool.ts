@@ -5,7 +5,7 @@ import {
 } from "./protocol/CookSessionProtocol.js";
 import type { WebCookWorkerPort } from "./WebCookWorkerTransport.js";
 
-interface WebCookWorkerPoolOptions {
+export interface WebCookWorkerPoolOptions {
   readonly maxWorkers: number;
   readonly createWorker: () => WebCookWorkerPort;
 }

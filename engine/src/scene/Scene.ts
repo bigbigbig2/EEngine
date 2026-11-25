@@ -20,6 +20,37 @@ function max2(e: number, t: number): number {
   return fmax(e, t);
 }
 
+export function aabbSetFromTransformedPositions(
+  out: SceneAABB,
+  positions: ArrayLike<number>,
+  floatCount: number,
+  matrix: ArrayLike<number>
+): void {
+  let s = Number.POSITIVE_INFINITY;
+  let a = Number.POSITIVE_INFINITY;
+  let i = Number.POSITIVE_INFINITY;
+  let o = Number.NEGATIVE_INFINITY;
+  let _ = Number.NEGATIVE_INFINITY;
+  let c = Number.NEGATIVE_INFINITY;
+  const r = matrix;
+  for (let e = 0; e < floatCount; e += 3) {
+    const n = positions[e]!;
+    const d = positions[e + 1]!;
+    const u = positions[e + 2]!;
+    const l = 1 / (r[3]! * n + r[7]! * d + r[11]! * u + r[15]!);
+    const f = (r[0]! * n + r[4]! * d + r[8]! * u + r[12]!) * l;
+    const h = (r[1]! * n + r[5]! * d + r[9]! * u + r[13]!) * l;
+    const m = (r[2]! * n + r[6]! * d + r[10]! * u + r[14]!) * l;
+    s = fmin(f, s);
+    a = fmin(h, a);
+    i = fmin(m, i);
+    o = fmax(f, o);
+    _ = fmax(h, _);
+    c = fmax(m, c);
+  }
+  out.setBounds(s, a, i, o, _, c);
+}
+
 function distanceAbovePlane(
   e: number,
   t: number,
@@ -102,7 +133,7 @@ function transformAabbByMatrix4(out: number[], src: ArrayLike<number>, m: ArrayL
   }
 }
 
-class SceneAABB {
+export class SceneAABB {
   declare readonly isAABB3: true;
   declare readonly length: 6;
   x0!: number;
@@ -756,7 +787,7 @@ class SceneAABB {
   }
 }
 
-interface SceneAABB {
+export interface SceneAABB {
   toArray(e?: number[], t?: number): number[];
   fromArray(e: ArrayLike<number>, t?: number): void;
 }
@@ -768,7 +799,7 @@ Object.assign(SceneAABB.prototype, {
   fromArray: SceneAABB.prototype.readFromArray
 });
 
-class SceneInstances {
+export class SceneInstances {
   private readonly _nodes: Node3D[] = [];
   private readonly _nodeSet = new Set<Node3D>();
   private _nodesView: readonly Node3D[] | null = null;

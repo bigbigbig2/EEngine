@@ -1,8 +1,8 @@
 import type { FrameGraphResourceDomain, ResourceId } from "../../framegraph/ResourceHandle.js";
 
-type ResolutionDomain = FrameGraphResourceDomain;
+export type ResolutionDomain = FrameGraphResourceDomain;
 
-interface TextureDomain<D extends ResolutionDomain = ResolutionDomain> {
+export interface TextureDomain<D extends ResolutionDomain = ResolutionDomain> {
   readonly domain: D;
   readonly width: number;
   readonly height: number;
@@ -10,7 +10,7 @@ interface TextureDomain<D extends ResolutionDomain = ResolutionDomain> {
 }
 
 /** Frame-local logical identity table consumed by VisibilityKey V2 users. */
-interface MeshletWorkFrame {
+export interface MeshletWorkFrame {
   readonly records: ResourceId;
   readonly capacity: number;
   readonly partition: 0;

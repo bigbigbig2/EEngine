@@ -106,7 +106,7 @@ export interface InstancePatchBatch {
 }
 
 /** Structural subset implemented by GPUCommandContext and browser evidence commands. */
-interface GpuSceneCommand {
+export interface GpuSceneCommand {
   readonly device: GPUDevice;
   readonly closed?: boolean;
   readonly gpuDone: Promise<void>;
@@ -158,7 +158,7 @@ export interface InstancePatchResult {
   readonly density: number;
 }
 
-interface GpuSceneEvidence {
+export interface GpuSceneEvidence {
   readonly schemaVersion: 2;
   readonly abiVersion: number;
   readonly recordStride: number;
@@ -270,6 +270,9 @@ const HANDLE_STATE = new WeakMap<object, HandleRuntimeState>();
 const STORAGE_USAGE = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
 const U32_MAX = 0xffffffff;
 const NEVER_PATCHED_FRAME = U32_MAX;
+
+/** Public semantic flags accepted by InstanceSource; byte layout stays internal. */
+export const INSTANCE_SOURCE_FLAGS = GPU_INSTANCE_FLAGS;
 
 /**
  * Unique owner of physical instance records and per-world active-slot domains.

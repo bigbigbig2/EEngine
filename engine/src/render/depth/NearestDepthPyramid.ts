@@ -4,16 +4,16 @@ import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { nearestDepthReduceWgsl } from "../../shaders/nearest_depth.js";
 
 /** Logical mips of the pyramid; mip 0 borrows the final depth. */
-const NEAREST_DEPTH_MAX_MIPS = 7;
+export const NEAREST_DEPTH_MAX_MIPS = 7;
 /** Devtools scope id of the reduction (NativeScopeCatalog). */
-const NEAREST_DEPTH_SCOPE = 238;
+export const NEAREST_DEPTH_SCOPE = 238;
 
-function nearestDepthMipCount(width: number, height: number): number {
+export function nearestDepthMipCount(width: number, height: number): number {
   return Math.min(NEAREST_DEPTH_MAX_MIPS, Math.floor(Math.log2(Math.max(width, height))) + 1);
 }
 
 /** Owned bytes: mips 1..N-1 of r32float; a 1-mip extent keeps one texel. */
-function nearestDepthBytes(width: number, height: number): number {
+export function nearestDepthBytes(width: number, height: number): number {
   const mipCount = nearestDepthMipCount(width, height);
   let bytes = mipCount === 1 ? 4 : 0;
   for (let mip = 1; mip < mipCount; mip++) {

@@ -43,7 +43,7 @@ ${"    "}
 }
 ` + "       ";
 
-const GPU_INDEXED_RECORD_UPLOAD_LAYOUT: GPUBindGroupLayoutDescriptor = {
+export const GPU_INDEXED_RECORD_UPLOAD_LAYOUT: GPUBindGroupLayoutDescriptor = {
   label: "",
   entries: [
     {
@@ -64,7 +64,7 @@ const GPU_INDEXED_RECORD_UPLOAD_LAYOUT: GPUBindGroupLayoutDescriptor = {
   ],
 };
 
-const GPU_INDEXED_RECORD_UPLOAD_PIPELINE: CachedComputePipelineDescriptor = {
+export const GPU_INDEXED_RECORD_UPLOAD_PIPELINE: CachedComputePipelineDescriptor = {
   label: "",
   layout: {
     label: "",
@@ -81,7 +81,7 @@ const GPU_INDEXED_RECORD_UPLOAD_SETTINGS_TYPE = StructType.from({
   record_size: WGSL_u32,
 }).pack();
 
-type GPUIndexedRecordTableOptions<T> = {
+export type GPUIndexedRecordTableOptions<T> = {
   device: GPUDevice;
   type: WebGPUType;
   recordSizeBytes: number;

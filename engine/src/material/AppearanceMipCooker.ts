@@ -12,7 +12,7 @@ export interface AppearanceSourceFootprint {
   readonly ddy: readonly [number, number];
   readonly chartLod: number;
 }
-interface AppearanceBakeBudget {
+export interface AppearanceBakeBudget {
   readonly absolute: number;
   readonly relative: number;
 }
@@ -34,7 +34,7 @@ export interface AppearanceBakeOptions {
     footprint: AppearanceSourceFootprint,
   ) => readonly number[];
 }
-interface AppearanceCookedMip {
+export interface AppearanceCookedMip {
   readonly width: number;
   readonly height: number;
   /** Cooker-owned scene-linear f32 intermediate, to transfer into the asset packing owner. */

@@ -82,6 +82,8 @@ export class GltfAabb3 {
   }
 }
 
+export const B_ = GltfAabb3;
+
 function asVec3(a: ArrayLike<number>): { x: number; y: number; z: number } {
   return { x: a[0]!, y: a[1]!, z: a[2]! };
 }
@@ -90,7 +92,7 @@ function asQuat(a: ArrayLike<number>): { x: number; y: number; z: number; w: num
   return { x: a[0]!, y: a[1]!, z: a[2]!, w: a[3]! };
 }
 
-function computeGltfNodeWorld(doc: GltfDocument, node: GltfNode, parentWorld: Float32Array): void {
+export function computeGltfNodeWorld(doc: GltfDocument, node: GltfNode, parentWorld: Float32Array): void {
   if (node.worldMatrix) return;
 
   if (node.matrix) {

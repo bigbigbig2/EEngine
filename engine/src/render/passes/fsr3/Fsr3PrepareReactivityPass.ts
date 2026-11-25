@@ -10,7 +10,7 @@ import { FSR3_UPSCALER_CONSTANTS_WGSL } from "./Fsr3UpscalerConstants.js";
 // SDK 1.1.4 ffx_fsr3upscaler_prepare_reactivity.h. The reconstructed-depth
 // SRV is the atomic buffer produced by Prepare Inputs; new locks are explicitly
 // cleared before sparse high-resolution writes on the same frame encoder.
-const FSR3_PREPARE_REACTIVITY_WGSL = /* wgsl */ `
+export const FSR3_PREPARE_REACTIVITY_WGSL = /* wgsl */ `
 ${FSR3_UPSCALER_CONSTANTS_WGSL}
 @group(0) @binding(0) var<storage, read> reconstructed_depth: array<u32>;
 @group(0) @binding(1) var dilated_motion: texture_2d<f32>;
@@ -216,7 +216,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 }
 `;
 
-interface Fsr3ReactivityOutput {
+export interface Fsr3ReactivityOutput {
   readonly masks: ResourceId;
   readonly newLocks: ResourceId;
   readonly accumulation: ResourceId;

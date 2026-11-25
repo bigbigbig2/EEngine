@@ -5,10 +5,12 @@ import {
   type GpuMaterialVisibilityPackedSource
 } from "./GpuMaterialVisibilityAbi.js";
 import { decodeVisibilityKey, type VisibilityKey } from "./GpuVisibilityKeyAbi.js";
-const GPU_VISIBILITY_DEBUG_SETTINGS_U32_COUNT = 8;
+
+export const GPU_VISIBILITY_DEBUG_RESOLVE_ABI_VERSION = 3;
+export const GPU_VISIBILITY_DEBUG_SETTINGS_U32_COUNT = 8;
 export const GPU_VISIBILITY_DEBUG_SETTINGS_SIZE = GPU_VISIBILITY_DEBUG_SETTINGS_U32_COUNT * 4;
 
-const GPU_VISIBILITY_DEBUG_STATUS = Object.freeze({
+export const GPU_VISIBILITY_DEBUG_STATUS = Object.freeze({
   Valid: 0,
   Empty: 1,
   InvalidKey: 2,
@@ -23,6 +25,9 @@ const GPU_VISIBILITY_DEBUG_STATUS = Object.freeze({
   IdentityMismatch: 11,
   BlendMaterial: 12
 } as const);
+
+export type GpuVisibilityDebugStatus =
+  (typeof GPU_VISIBILITY_DEBUG_STATUS)[keyof typeof GPU_VISIBILITY_DEBUG_STATUS];
 
 export const GPU_VISIBILITY_DEBUG_COLORS = Object.freeze({
   Empty: Object.freeze([0, 0, 0] as const),
@@ -54,3 +59,97 @@ const EENGINE_VIS_DEBUG_INACTIVE_INSTANCE: u32 = ${GPU_VISIBILITY_DEBUG_STATUS.I
 const EENGINE_VIS_DEBUG_IDENTITY_MISMATCH: u32 = ${GPU_VISIBILITY_DEBUG_STATUS.IdentityMismatch}u;
 const EENGINE_VIS_DEBUG_BLEND_MATERIAL: u32 = ${GPU_VISIBILITY_DEBUG_STATUS.BlendMaterial}u;
 `;
+
+export interface GpuVisibilityDebugInstanceRecord {
+  readonly geometryRecordIndex: number;
+  readonly materialHandle: number;
+  readonly flags: number;
+  readonly debugId: number;
+}
+
+export interface GpuVisibilityDebugResolveTables {
+  readonly descriptors: readonly Readonly<{
+    triangleCount: number;
+    cluster: number;
+    geometry: number;
+    generation: number;
+  }>[];
+  readonly visibilityGeneration: number;
+  readonly instanceGeneration: number;
+  readonly instances: readonly GpuVisibilityDebugInstanceRecord[];
+  readonly geometryRecordCount: number;
+  readonly materials: readonly Pick<GpuMaterialVisibilityPackedSource, "alphaMode" | "flags">[];
+}
+export type GpuVisibilityDebugResolveResult = Readonly<{
+  kind: "empty" | "invalid" | "valid";
+  status: GpuVisibilityDebugStatus;
+  reason: string;
+  descriptorSlot?: number;
+  meshletRecordIndex?: number;
+  localTriangle?: number;
+  instanceRecordIndex?: number;
+  instanceDebugId?: number;
+  geometryRecordIndex?: number;
+  materialHandle?: number;
+  alphaMode?: number;
+  materialFlags?: number;
+}>;
+
+/** CPU oracle for the final resident identity, independent of packet order. */
+export function resolveVisibilityDebugReference(
+  key: VisibilityKey,
+  tables: GpuVisibilityDebugResolveTables
+): GpuVisibilityDebugResolveResult {
+  const decoded = decodeVisibilityKey(key);
+  if (decoded.kind === "empty")
+    return Object.freeze({ kind: "empty", status: GPU_VISIBILITY_DEBUG_STATUS.Empty, reason: "empty" });
+  const fields: Partial<GpuVisibilityDebugResolveResult> = {};
+  const failure = (status: GpuVisibilityDebugStatus, reason: string): GpuVisibilityDebugResolveResult =>
+    Object.freeze({ ...fields, kind: "invalid", status, reason });
+  if (decoded.kind === "invalid") return failure(GPU_VISIBILITY_DEBUG_STATUS.InvalidKey, "reserved-key");
+  if (!tables.visibilityGeneration || tables.visibilityGeneration !== tables.instanceGeneration) {
+    return failure(GPU_VISIBILITY_DEBUG_STATUS.InvalidKey, "frozen-context-mismatch");
+  }
+  Object.assign(fields, {
+    descriptorSlot: decoded.descriptorSlot,
+    instanceRecordIndex: decoded.instanceSlot,
+    localTriangle: decoded.localPrimitive
+  });
+  const cluster = tables.descriptors[decoded.descriptorSlot];
+  if (!cluster || !cluster.generation)
+    return failure(GPU_VISIBILITY_DEBUG_STATUS.MeshletOutOfRange, "descriptor-out-of-range");
+  if (decoded.localPrimitive >= cluster.triangleCount)
+    return failure(GPU_VISIBILITY_DEBUG_STATUS.TriangleOutOfRange, "triangle-out-of-range");
+  const instance = tables.instances[decoded.instanceSlot];
+  if (!instance) return failure(GPU_VISIBILITY_DEBUG_STATUS.InstanceOutOfRange, "instance-out-of-range");
+  Object.assign(fields, {
+    meshletRecordIndex: cluster.cluster,
+    instanceDebugId: instance.debugId,
+    geometryRecordIndex: instance.geometryRecordIndex,
+    materialHandle: instance.materialHandle
+  });
+  if (
+    (instance.flags & (GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.GeometryPending)) !==
+    GPU_INSTANCE_FLAGS.Active
+  ) {
+    return failure(GPU_VISIBILITY_DEBUG_STATUS.InactiveInstance, "inactive-instance");
+  }
+  if (instance.geometryRecordIndex >= tables.geometryRecordCount)
+    return failure(GPU_VISIBILITY_DEBUG_STATUS.GeometryOutOfRange, "geometry-out-of-range");
+  if (instance.geometryRecordIndex !== cluster.geometry)
+    return failure(GPU_VISIBILITY_DEBUG_STATUS.IdentityMismatch, "descriptor-instance-mismatch");
+  const material = tables.materials[instance.materialHandle];
+  if (!material) return failure(GPU_VISIBILITY_DEBUG_STATUS.MaterialOutOfRange, "material-out-of-range");
+  if ((material.flags & GPU_MATERIAL_VISIBILITY_FLAGS.Valid) === 0)
+    return failure(GPU_VISIBILITY_DEBUG_STATUS.MaterialRecordInvalid, "material-record-invalid");
+  if (material.alphaMode === GPU_MATERIAL_VISIBILITY_ALPHA_MODE.Blend)
+    return failure(GPU_VISIBILITY_DEBUG_STATUS.BlendMaterial, "blend-in-opaque-visibility");
+  return Object.freeze({
+    ...fields,
+    kind: "valid",
+    status: GPU_VISIBILITY_DEBUG_STATUS.Valid,
+    reason: "valid",
+    alphaMode: material.alphaMode,
+    materialFlags: material.flags
+  });
+}

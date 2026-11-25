@@ -9,6 +9,7 @@ import {
 export const IMAGE_PAGE_INTERIOR = 128;
 export const IMAGE_PAGE_GUTTER = 8;
 export const IMAGE_PAGE_SIZE = IMAGE_PAGE_INTERIOR + 2 * IMAGE_PAGE_GUTTER;
+export const IMAGE_PAGE_MAX_OWNERS = 16;
 const pageSources = new WeakMap<ImagePagePlan, ImageTextureDirectory>();
 const tailLevels = new WeakSet<ImageTailLevel>();
 // Preserve the established protected-tail packing, including block-aligned gutters.
@@ -22,14 +23,14 @@ export const IMAGE_TAIL_ORIGINS = [
   [96, 80]
 ] as const;
 
-interface ImageTailLevel {
+export interface ImageTailLevel {
   readonly page: ImagePagePlan;
   readonly origin: readonly [number, number];
   readonly width: number;
   readonly height: number;
 }
 
-interface ImageTailPlan {
+export interface ImageTailPlan {
   readonly first: number;
   readonly levels: readonly ImageTailLevel[];
 }

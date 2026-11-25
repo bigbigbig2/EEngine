@@ -8,7 +8,7 @@
  * docs/porting/shading.md; this WGSL is EEngine-authored.
  */
 
-const EENGINE_ENVIRONMENT_BRDF_WGSL = /* wgsl */ `
+export const EENGINE_ENVIRONMENT_BRDF_WGSL = /* wgsl */ `
 fn eengine_ibl_directional_albedo(
   split_sum: vec2f,
   specular_f0: vec3f,
@@ -27,7 +27,7 @@ fn eengine_ibl_diffuse_energy(directional_albedo: vec3f) -> vec3f {
 }
 `;
 
-type EnvironmentBrdfVec3 = readonly [number, number, number];
+export type EnvironmentBrdfVec3 = readonly [number, number, number];
 
 /** CPU oracle for the exact WGSL algebra above. */
 export function evaluateEnvironmentBrdfReference(

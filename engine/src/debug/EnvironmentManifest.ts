@@ -1,16 +1,16 @@
 /** Version of the JSON contract shared by EEngine benchmark artifacts. */
-const BENCHMARK_RESULT_SCHEMA_VERSION = 5;
+export const BENCHMARK_RESULT_SCHEMA_VERSION = 5;
 
-type BenchmarkPowerPreference = GPUPowerPreference | "unknown";
+export type BenchmarkPowerPreference = GPUPowerPreference | "unknown";
 
-interface BenchmarkEngineIdentity {
+export interface BenchmarkEngineIdentity {
   commit: string;
   dirty: boolean;
   dirtyReasons: string[];
   contentHash: string;
 }
 
-interface BenchmarkPlatformIdentity {
+export interface BenchmarkPlatformIdentity {
   os: string;
   browser: string;
   userAgent: string;
@@ -24,20 +24,20 @@ export interface BenchmarkAdapterIdentity {
   driver?: string | null;
 }
 
-type BenchmarkBaselineRole =
+export type BenchmarkBaselineRole =
   | "observability-smoke"
   | "frame-smoke"
   | "minimum-a"
   | "minimum-b"
   | "engine-generality-c";
 
-interface BenchmarkWebGpuEnvironmentInput {
+export interface BenchmarkWebGpuEnvironmentInput {
   features: Iterable<string>;
   limits: Readonly<Record<string, number>>;
   powerPreference: BenchmarkPowerPreference;
 }
 
-interface BenchmarkFrameEnvironment {
+export interface BenchmarkFrameEnvironment {
   canvasWidth: number;
   canvasHeight: number;
   internalWidth: number;
@@ -45,7 +45,7 @@ interface BenchmarkFrameEnvironment {
   dpr: number;
 }
 
-interface BenchmarkRunEnvironmentInput {
+export interface BenchmarkRunEnvironmentInput {
   runId: string;
   runGroupId: string;
   sessionId: string;
@@ -59,7 +59,7 @@ interface BenchmarkRunEnvironmentInput {
   readbackRingSlots: number;
 }
 
-interface BenchmarkEnvironmentInput {
+export interface BenchmarkEnvironmentInput {
   capturedAt?: string;
   engine: BenchmarkEngineIdentity;
   platform: BenchmarkPlatformIdentity;
@@ -69,7 +69,7 @@ interface BenchmarkEnvironmentInput {
   run: BenchmarkRunEnvironmentInput;
 }
 
-interface BenchmarkEnvironmentManifest {
+export interface BenchmarkEnvironmentManifest {
   schemaVersion: number;
   capturedAt: string;
   engine: BenchmarkEngineIdentity;

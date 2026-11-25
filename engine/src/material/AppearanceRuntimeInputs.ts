@@ -1,7 +1,7 @@
 import type { StandardMaterial } from "./StandardMaterial.js";
 import { ChangeSignal } from "../core/Signal.js";
 
-type AppearanceDynamicValue = readonly [number, number?, number?, number?];
+export type AppearanceDynamicValue = readonly [number, number?, number?, number?];
 
 /** Frame inputs are numeric data. Mutation does not change program topology,
  * allocate GPU resources or require Scene resync. */

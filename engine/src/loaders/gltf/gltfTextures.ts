@@ -59,7 +59,7 @@ export interface GltfTextureDef {
   };
 }
 
-function imageFromBitmap(
+export function imageFromBitmap(
   bitmap: ImageBitmap | { encodedSource?: ArrayBuffer; mimeType?: string },
 ): TextureImage {
   if ("encodedSource" in bitmap && bitmap.encodedSource)

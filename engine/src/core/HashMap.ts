@@ -16,7 +16,7 @@ const HASH_TOMBSTONE = 4294967295;
 
 const EMPTY_BINS = new Uint32Array(0);
 
-class HashMapEntry<K = unknown, V = unknown> {
+export class HashMapEntry<K = unknown, V = unknown> {
   key: K | null;
   value: V | null;
   hash: number;
@@ -35,7 +35,7 @@ class HashMapEntry<K = unknown, V = unknown> {
 export type KeyHashFunction<K> = (key: K) => number;
 export type KeyEqualityFunction<K> = (a: K, b: K) => boolean;
 
-interface HashMapOptions<K> {
+export interface HashMapOptions<K> {
   keyHashFunction?: KeyHashFunction<K>;
   keyEqualityFunction?: KeyEqualityFunction<K>;
   capacity?: number;

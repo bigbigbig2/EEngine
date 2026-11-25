@@ -1,13 +1,13 @@
-const TEXTURE_HANDLE_ABI_VERSION = 2;
-const TEXTURE_HANDLE_INVALID = 0xffffffff;
-const TEXTURE_HANDLE_VERSION_SHIFT = 28;
-const TEXTURE_HANDLE_GENERATION_SHIFT = 12;
-const TEXTURE_HANDLE_SLOT_MASK = 0x00000fff;
-const TEXTURE_HANDLE_GENERATION_MASK = 0x0ffff000;
+export const TEXTURE_HANDLE_ABI_VERSION = 2;
+export const TEXTURE_HANDLE_INVALID = 0xffffffff;
+export const TEXTURE_HANDLE_VERSION_SHIFT = 28;
+export const TEXTURE_HANDLE_GENERATION_SHIFT = 12;
+export const TEXTURE_HANDLE_SLOT_MASK = 0x00000fff;
+export const TEXTURE_HANDLE_GENERATION_MASK = 0x0ffff000;
 export const TEXTURE_HANDLE_MAX_SLOT = TEXTURE_HANDLE_SLOT_MASK;
-const TEXTURE_HANDLE_MAX_GENERATION = 0xffff;
+export const TEXTURE_HANDLE_MAX_GENERATION = 0xffff;
 
-interface TextureHandle {
+export interface TextureHandle {
   readonly version: number;
   readonly slot: number;
   readonly generation: number;

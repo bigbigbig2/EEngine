@@ -9,7 +9,7 @@ import { PipelineCompilationQueue } from "./PipelineCompilationQueue.js";
 
 export type CachedShaderModuleDescriptor = GPUShaderModuleDescriptor;
 
-type ShaderCompilationDiagnostic = {
+export type ShaderCompilationDiagnostic = {
   readonly label: string;
   readonly type: GPUCompilationMessageType;
   readonly message: string;
@@ -24,15 +24,15 @@ export type CachedPipelineLayoutDescriptor = {
   bindGroupLayouts: readonly GPUBindGroupLayoutDescriptor[];
 };
 
-type CachedVertexState = Omit<GPUVertexState, "module"> & {
+export type CachedVertexState = Omit<GPUVertexState, "module"> & {
   module: CachedShaderModuleDescriptor;
 };
 
-type CachedFragmentState = Omit<GPUFragmentState, "module"> & {
+export type CachedFragmentState = Omit<GPUFragmentState, "module"> & {
   module: CachedShaderModuleDescriptor;
 };
 
-type CachedComputeState = Omit<GPUProgrammableStage, "module"> & {
+export type CachedComputeState = Omit<GPUProgrammableStage, "module"> & {
   module: CachedShaderModuleDescriptor;
 };
 
@@ -50,7 +50,7 @@ export type CachedComputePipelineDescriptor = Omit<GPUComputePipelineDescriptor,
   compute: CachedComputeState;
 };
 
-type CachedBindGroupDescriptor = {
+export type CachedBindGroupDescriptor = {
   layout: GPUBindGroupLayoutDescriptor;
   entries: readonly GPUBindingResource[];
 };
@@ -756,7 +756,7 @@ export class ComputePipelineCache {
 const objectIds = new WeakMap<object, number>();
 let nextObjectId = 0;
 
-function gpuDescriptorKey(value: unknown): string {
+export function gpuDescriptorKey(value: unknown): string {
   return encodeDescriptorValue(value);
 }
 

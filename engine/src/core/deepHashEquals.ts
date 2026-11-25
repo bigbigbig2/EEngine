@@ -24,6 +24,8 @@ export function deepHash(e: unknown, t = 3): number {
   return n;
 }
 
+export const Zo = deepHash;
+
 function arrayDeepEqualsWith(
   e: unknown[],
   t: unknown[],
@@ -80,3 +82,5 @@ export function deepEquals(
   }
   return true;
 }
+
+export const e_ = deepEquals;

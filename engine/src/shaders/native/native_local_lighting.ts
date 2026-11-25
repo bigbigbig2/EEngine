@@ -95,4 +95,4 @@ ${LIGHTING_BRDF_TYPES_WGSL}
 ${LIGHTING_BRDF_MATH_WGSL}`;
 }
 
-const NATIVE_LOCAL_LIGHTING = nativeLocalLighting();
+export const NATIVE_LOCAL_LIGHTING = nativeLocalLighting();

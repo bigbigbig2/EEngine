@@ -138,7 +138,7 @@ export interface GeometryQueryGeometryLease extends GeometryQueryPageLease {
   readonly segments: readonly GeometryQueryGeometrySegment[];
 }
 
-interface GeometryQueryGeometrySegment {
+export interface GeometryQueryGeometrySegment {
   readonly metadata: GPUBuffer;
   readonly queryTrianglePrefixWordOffset: number;
   readonly queryAssets: readonly {
@@ -151,7 +151,7 @@ interface GeometryQueryGeometrySegment {
 
 /** One asset's conservative changed object-space region for the frame that
  * carries `revision`. Produced when a page publishes or retires. */
-interface GeometryResidencyInfluenceV1 {
+export interface GeometryResidencyInfluenceV1 {
   readonly assetIndex: number;
   readonly min: readonly [number, number, number];
   readonly max: readonly [number, number, number];
@@ -170,7 +170,7 @@ interface GeometryPublication {
   readonly cost: GeometryMetadataPublicationCost;
 }
 
-interface GeometryMetadataPublicationCost {
+export interface GeometryMetadataPublicationCost {
   readonly payloadBytes: number;
   readonly metadataBytes: number;
   readonly metadataRegions: number;
@@ -178,7 +178,7 @@ interface GeometryMetadataPublicationCost {
   readonly retiredPages: number;
 }
 
-interface GeometryMetadataPublicationBudget {
+export interface GeometryMetadataPublicationBudget {
   readonly maxBytes: number;
   readonly maxRegions: number;
   readonly allowOversize: boolean;

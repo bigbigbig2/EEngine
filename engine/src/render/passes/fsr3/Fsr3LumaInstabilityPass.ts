@@ -10,7 +10,7 @@ import { FSR3_UPSCALER_CONSTANTS_WGSL } from "./Fsr3UpscalerConstants.js";
 // Full branch translation of pinned ffx_fsr3upscaler_luma_instability.h.
 // History is ping-ponged because WebGPU cannot sample and storage-write one
 // texture in the same dispatch. All FSR3 dispatches still share the frame submit.
-const FSR3_LUMA_INSTABILITY_WGSL = /* wgsl */ `
+export const FSR3_LUMA_INSTABILITY_WGSL = /* wgsl */ `
 ${FSR3_UPSCALER_CONSTANTS_WGSL}
 @group(0) @binding(0) var dilated_motion: texture_2d<f32>;
 @group(0) @binding(1) var dilated_reactive: texture_2d<f32>;
@@ -113,7 +113,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 }
 `;
 
-interface Fsr3LumaInstabilityOutput {
+export interface Fsr3LumaInstabilityOutput {
   readonly currentHistory: ResourceId;
   readonly instability: ResourceId;
 }

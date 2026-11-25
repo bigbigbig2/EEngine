@@ -19,7 +19,7 @@ import { createNativeTexture } from "../gpu/GPUTextureDescriptors.js";
 import type { CapturedTopology } from "../devtools/CaptureSchema.js";
 import type { AsyncSampleTicket } from "../devtools/FrameStore.js";
 
-type FrameGraphCommandEncoder = {
+export type FrameGraphCommandEncoder = {
   readonly gpu_encoder: GPUCommandEncoder;
   readonly device?: GPUDevice;
   readonly isGPUCommandContext?: boolean;
@@ -28,14 +28,14 @@ type FrameGraphCommandEncoder = {
   clearBuffer?(buffer: GPUBuffer, offset?: number, size?: number): void;
 };
 
-type FrameGraphGraphicsResources = {
+export type FrameGraphGraphicsResources = {
   readonly device: GPUDevice;
   readonly buffer_allocator_main: GPUBufferAllocator;
   readonly allocator_textures: GPUTextureAllocator;
 };
 
 /** Optional deep-capture hook for attributing CPU command-encoding cost per pass. */
-interface FrameGraphDiagnostics {
+export interface FrameGraphDiagnostics {
   beginPass(passId: number): AsyncSampleTicket | null;
   endPass(ticket: AsyncSampleTicket | null): void;
 }
@@ -77,7 +77,9 @@ export class FrameGraphContext {
   }
 }
 
-interface FrameGraphEvidence {
+export type FrameGraphExecuteContext = FrameGraphContext;
+
+export interface FrameGraphEvidence {
   readonly builds: number;
   readonly compiled: boolean;
   readonly totalPasses: number;
@@ -109,7 +111,7 @@ export function resolveGpuEncoder(ctx: FrameGraphContext): GPUCommandEncoder | u
   return undefined;
 }
 
-type PassExecuteFn<TData = unknown> = (
+export type PassExecuteFn<TData = unknown> = (
   data: TData,
   resources: PassResources,
   ctx: FrameGraphContext,
@@ -206,7 +208,7 @@ export class FrameGraphBindingLayout<TBindings> {
   }
 }
 
-type CompiledFrameGraphPassDump = {
+export type CompiledFrameGraphPassDump = {
   readonly id: number;
   readonly name: string;
   readonly stage: string;
@@ -223,7 +225,7 @@ type CompiledFrameGraphPassDump = {
   readonly releaseAfter?: readonly number[];
 };
 
-type CompiledFrameGraphResourceDump = {
+export type CompiledFrameGraphResourceDump = {
   readonly logicalSlot: number;
   readonly name: string;
   readonly imported: boolean;
@@ -236,14 +238,14 @@ type CompiledFrameGraphResourceDump = {
   readonly domain?: FrameGraphResourceDomain;
 };
 
-type FrameGraphEncoderWork = Readonly<{
+export type FrameGraphEncoderWork = Readonly<{
   readonly renderPasses: number;
   readonly computePasses: number;
   readonly dispatches: number;
   readonly draws: number;
 }>;
 
-type CompiledFrameGraphDump = {
+export type CompiledFrameGraphDump = {
   readonly name: string;
   readonly executablePassOrder: readonly number[];
   readonly passes: readonly CompiledFrameGraphPassDump[];
@@ -318,7 +320,7 @@ export class PassBuilder {
 }
 
 /** 在阶段执行时把逻辑资源句柄解析为实际 GPU 资源。 */
-class PassResources {
+export class PassResources {
   private graph: FrameGraph;
   private pass: PassNode;
   private readonly slots = new Set<ResourceEntry>();

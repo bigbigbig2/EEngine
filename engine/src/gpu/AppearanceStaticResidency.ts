@@ -4,7 +4,7 @@ import { stageAppearanceAssetUpload, type AppearanceAssetDestination } from "./A
 import type { AppearanceProgramRegistry } from "./AppearanceProgramRegistry.js";
 import type { ResourceAccounting, ResourceHandle } from "./ResourceAccounting.js";
 
-interface AppearanceStaticBudget {
+export interface AppearanceStaticBudget {
   readonly maxAssets: number;
   readonly maxResidentBytes: number;
   readonly maxUploadBytes: number;
@@ -28,7 +28,7 @@ interface Entry {
 }
 
 /** Stable physical key for a field in an immutable asset. Does not allocate GPU resources. */
-function appearanceStaticTextureKey(
+export function appearanceStaticTextureKey(
   asset: AppearanceAssetPackage,
   field: AppearanceAssetField,
 ): string | null {

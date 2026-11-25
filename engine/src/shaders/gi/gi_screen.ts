@@ -97,7 +97,7 @@ export const GI_SCREEN_RAY_CLASS = Object.freeze({
 });
 
 /** Class of a rays[].w value (worldCached carries a sky fraction). */
-function giScreenRayClass(w: number): number {
+export function giScreenRayClass(w: number): number {
   return Math.round(w);
 }
 

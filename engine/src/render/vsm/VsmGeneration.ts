@@ -1,5 +1,5 @@
 /** CPU transaction for VSM content/projection epochs. Page work stays on GPU. */
-type VsmInvalidationReason =
+export type VsmInvalidationReason =
   | "initial"
   | "device-epoch"
   | "scene"
@@ -9,7 +9,7 @@ type VsmInvalidationReason =
   | "resize"
   | "page-quantum"
   | "none";
-interface VsmGenerationInput {
+export interface VsmGenerationInput {
   readonly deviceEpoch: number;
   readonly scene: object;
   readonly sceneRevision: number;
@@ -52,7 +52,7 @@ const REASONS: VsmInvalidationReason[] = [
   "resize",
   "page-quantum"
 ];
-function vsmInvalidationReasonMask(reason: VsmInvalidationReason): number {
+export function vsmInvalidationReasonMask(reason: VsmInvalidationReason): number {
   const index = REASONS.indexOf(reason);
   return index < 0 ? 0 : 1 << index;
 }

@@ -11,7 +11,7 @@ import {
 } from "./VirtualGeometryResidency.js";
 import type { GeometryPageSchedulerV1 } from "./GeometryPageScheduler.js";
 
-type GeometryProductRevisionStateV1 =
+export type GeometryProductRevisionStateV1 =
   | "offered"
   | "validating"
   | "reserving"
@@ -23,7 +23,7 @@ type GeometryProductRevisionStateV1 =
   | "failed"
   | "cancelled";
 
-interface GeometryProductAdmissionEvidenceV1 {
+export interface GeometryProductAdmissionEvidenceV1 {
   readonly offered: number;
   readonly admitted: number;
   readonly active: number;
@@ -31,7 +31,7 @@ interface GeometryProductAdmissionEvidenceV1 {
   readonly cancelled: number;
 }
 
-interface GeometryProductAdmissionControllerEvidenceV1 {
+export interface GeometryProductAdmissionControllerEvidenceV1 {
   readonly state: "idle" | "consuming" | "complete" | "cancelled" | "failed";
   readonly offered: number;
   readonly activated: number;
@@ -318,7 +318,7 @@ export class GeometryProductAdmissionController {
   }
 }
 
-class GeometryProductAdmissionTransaction {
+export class GeometryProductAdmissionTransaction {
   readonly descriptor: GeometryProductDescriptorV1;
   readonly generation: number;
   readonly productTableSlot: number;

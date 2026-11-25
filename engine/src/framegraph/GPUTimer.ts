@@ -2,7 +2,7 @@
  * GPUTimer：负责帧图资源管理、依赖编排或 GPU 命令执行。
  */
 
-type GPUTimerPassType = "compute" | "render";
+export type GPUTimerPassType = "compute" | "render";
 
 export type GPUTimerResult = {
   label: string | undefined;

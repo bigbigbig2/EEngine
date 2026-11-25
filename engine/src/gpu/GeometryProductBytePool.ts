@@ -44,7 +44,7 @@ interface BankGeneration {
 
 /** Immutable physical bank generation. A derived geometry index may outlive
  * the frame which replaced the pool's current bindings. */
-interface GeometryBankLease {
+export interface GeometryBankLease {
   readonly banks: readonly GPUBuffer[];
   readonly bindingEpoch: number;
   release(): void;

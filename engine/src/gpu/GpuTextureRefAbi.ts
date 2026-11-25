@@ -1,14 +1,14 @@
-const GPU_TEXTURE_REF_ABI_VERSION = 3;
+export const GPU_TEXTURE_REF_ABI_VERSION = 3;
 export const GPU_TEXTURE_REF_INVALID = 0xffffffff;
-const GPU_TEXTURE_REF_VERSION_SHIFT = 28;
-const GPU_TEXTURE_REF_VERSION_MASK = 0xf0000000;
-const GPU_TEXTURE_REF_BANK_SHIFT = 24;
-const GPU_TEXTURE_REF_BANK_MASK = 0x0f000000;
-const GPU_TEXTURE_REF_ROUTING_SHIFT = 22;
-const GPU_TEXTURE_REF_ROUTING_MASK = 0x00c00000;
-const GPU_TEXTURE_REF_LAYER_MASK = 0x003fffff;
+export const GPU_TEXTURE_REF_VERSION_SHIFT = 28;
+export const GPU_TEXTURE_REF_VERSION_MASK = 0xf0000000;
+export const GPU_TEXTURE_REF_BANK_SHIFT = 24;
+export const GPU_TEXTURE_REF_BANK_MASK = 0x0f000000;
+export const GPU_TEXTURE_REF_ROUTING_SHIFT = 22;
+export const GPU_TEXTURE_REF_ROUTING_MASK = 0x00c00000;
+export const GPU_TEXTURE_REF_LAYER_MASK = 0x003fffff;
 
-const GPU_TEXTURE_REF_ROUTING = Object.freeze({
+export const GPU_TEXTURE_REF_ROUTING = Object.freeze({
   Identity: 0,
   AlphaFromRed: 1,
   AlphaFromAlpha: 2,
@@ -17,9 +17,9 @@ const GPU_TEXTURE_REF_ROUTING = Object.freeze({
 /** Bank bits address the bounded consumer profile. Residency publishes source
  * tuple slots; Native material publication remaps them into shared scene banks. */
 export const GPU_TEXTURE_BANK_COUNT = 16;
-const GPU_TEXTURE_BANK_ALL_MASK = (1 << GPU_TEXTURE_BANK_COUNT) - 1;
+export const GPU_TEXTURE_BANK_ALL_MASK = (1 << GPU_TEXTURE_BANK_COUNT) - 1;
 
-interface GpuTextureRef {
+export interface GpuTextureRef {
   readonly version: number;
   readonly bankClass: number;
   readonly routing: number;

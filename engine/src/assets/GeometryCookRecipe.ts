@@ -1,12 +1,14 @@
+/** Deterministic, device-independent inputs that affect cooked geometry bytes. */
 
+export const GEOMETRY_COOK_RECIPE_V4_VERSION = 5;
 export const UPSTREAM_GEOMETRY_REFERENCE_COMMIT = "9e1f07b159d3cb777f1c67ed31fc11fd117986f4";
 
 /** Native kHierarchy* constants: same clusters and DAG, different recorded parent error. */
-const GEOMETRY_HIERARCHY_ALGORITHMS_V4 = Object.freeze({
+export const GEOMETRY_HIERARCHY_ALGORITHMS_V4 = Object.freeze({
   certifiedCoverage: "meshoptimizer-clod-coverage-error-v7-9e1f07b159d3",
   maxError: "meshoptimizer-clod-max-error-v1-9e1f07b159d3"
 } as const);
-type GeometryHierarchyAlgorithmV4 =
+export type GeometryHierarchyAlgorithmV4 =
   (typeof GEOMETRY_HIERARCHY_ALGORITHMS_V4)[keyof typeof GEOMETRY_HIERARCHY_ALGORITHMS_V4];
 
 /** Runtime/debug mirror only; the native C++ recipe is production-authoritative. */

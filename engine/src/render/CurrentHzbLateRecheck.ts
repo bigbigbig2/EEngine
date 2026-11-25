@@ -4,7 +4,12 @@ import {
   sanitizeReverseZDepth,
   type HzbLevel,
 } from "./HzbReference.js";
-const CURRENT_HZB_LATE_RECHECK_MAX_CAPACITY = 65_536;
+/** Historical CPU reference only. Production uses ViewGeometryExecution's
+ * subtree continuations and same-frame recovery against the current HZB. */
+export const CURRENT_HZB_LATE_RECHECK_ABI_VERSION = 1;
+export const CURRENT_HZB_LATE_RECHECK_RECORD_STRIDE = 32;
+export const CURRENT_HZB_LATE_RECHECK_HEADER_STRIDE = 32;
+export const CURRENT_HZB_LATE_RECHECK_MAX_CAPACITY = 65_536;
 
 export const CURRENT_HZB_LATE_RECHECK_FLAGS = Object.freeze({
   /** Candidate was uncertain in the previous-HZB traversal. */
@@ -15,7 +20,7 @@ export const CURRENT_HZB_LATE_RECHECK_FLAGS = Object.freeze({
   Conservative: 1 << 2,
 } as const);
 
-interface CurrentHzbLateRecheckCandidate {
+export interface CurrentHzbLateRecheckCandidate {
   readonly workSlot: number;
   /** Normalized [minX, minY, maxX, maxY] in the current HZB view. */
   readonly screenRect: readonly [number, number, number, number];
@@ -26,13 +31,13 @@ interface CurrentHzbLateRecheckCandidate {
   readonly flags: number;
 }
 
-interface CurrentHzbLateRecheckView {
+export interface CurrentHzbLateRecheckView {
   readonly width: number;
   readonly height: number;
   readonly levels: readonly HzbLevel[];
 }
 
-interface CurrentHzbLateRecheckResult {
+export interface CurrentHzbLateRecheckResult {
   readonly attempted: number;
   readonly retained: number;
   readonly rejected: number;
@@ -127,6 +132,16 @@ export function recheckCurrentHzbCandidates(
     imageParity: imageParity ? "preserved" : "unknown",
     records: Object.freeze(retained),
   });
+}
+
+export function candidateOccludedByCurrentHzb(
+  candidate: CurrentHzbLateRecheckCandidate,
+  view: CurrentHzbLateRecheckView,
+  epsilon = 1e-6,
+): boolean {
+  validateView(view);
+  if (!validCandidate(candidate)) return false;
+  return candidateOccluded(candidate, view, epsilon);
 }
 
 function candidateOccluded(

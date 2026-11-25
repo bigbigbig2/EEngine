@@ -19,7 +19,7 @@ import {
 import { resolveTextureView } from "../RenderTargetViews.js";
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
 
-interface NativeTemporalSeedCamera {
+export interface NativeTemporalSeedCamera {
   readonly view: ArrayLike<number>;
   readonly projection: ArrayLike<number>;
   readonly inverseView: ArrayLike<number>;
@@ -37,7 +37,7 @@ interface SeedAllocation {
   readonly handles: readonly ResourceHandle[];
 }
 
-interface NativeTemporalSeedFrame {
+export interface NativeTemporalSeedFrame {
   readonly seed: GPUTexture;
   readonly response: GPUTexture;
   readonly identity: GPUTexture;
@@ -54,7 +54,7 @@ export type NativeTemporalSeedGraphBinder = <T extends object>(
   resolve: (runtime: NativeTemporalSeed) => T
 ) => T;
 
-type NativeTemporalSeedConsumer = "classification" | "inline-taa" | "surface-writer";
+export type NativeTemporalSeedConsumer = "classification" | "inline-taa" | "surface-writer";
 
 /** V5 Temporal owner shared by production Native and its direct consumers.
  * Seed/response are reusable frame scratch; identity is the exact existing

@@ -122,7 +122,7 @@ interface PipelinePair {
   readonly outputSide?: number;
 }
 
-interface Fsr3LumaPyramidOutput {
+export interface Fsr3LumaPyramidOutput {
   readonly farthestDepthMip1: ResourceId;
   readonly frameInfo: ResourceId;
 }

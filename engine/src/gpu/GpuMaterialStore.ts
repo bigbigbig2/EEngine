@@ -30,7 +30,7 @@ declare const GPU_MATERIAL_STAGE_HANDLE_BRAND: unique symbol;
  * material can legally require two association records (color/no-color), so
  * the association table preserves that promise with two slots per entry.
  */
-const GPU_MATERIAL_DICTIONARY_CAPACITY = 4096;
+export const GPU_MATERIAL_DICTIONARY_CAPACITY = 4096;
 export const GPU_MATERIAL_CAPACITY = GPU_MATERIAL_DICTIONARY_CAPACITY * 2;
 
 export interface GpuMaterialStageHandle {
@@ -51,7 +51,7 @@ export interface GpuMaterialAssociationSource {
   readonly textureBindingSetId: number;
 }
 
-interface GpuMaterialStage {
+export interface GpuMaterialStage {
   readonly handle: GpuMaterialStageHandle;
   readonly bindings: GpuMaterialBindings;
   /** GPU slots in exactly the same order as the staged association sources. */
@@ -67,7 +67,7 @@ interface GpuMaterialStage {
   readonly publicationRevision: number;
 }
 
-interface GpuMaterialStoreEvidence {
+export interface GpuMaterialStoreEvidence {
   readonly schemaVersion: 2;
   readonly abiVersion: number;
   readonly materialCapacity: number;

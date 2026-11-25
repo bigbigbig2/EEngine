@@ -15,7 +15,7 @@ import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import type { GiSdfClipmap } from "./GiSdfClipmap.js";
 
 /** Devtools scope ids of the world lighting pass (NativeScopeCatalog). */
-const GI_WORLD_LIGHTING_SCOPES: Readonly<Record<GiWorldLightingStage, number>> = Object.freeze({
+export const GI_WORLD_LIGHTING_SCOPES: Readonly<Record<GiWorldLightingStage, number>> = Object.freeze({
   cache_resolve: 228
 });
 
@@ -37,7 +37,7 @@ export interface GiWorldLightingCapture {
 /** Resource identities a lighting owner binds. Per-frame capture records (for
  * example a fresh PhysicalEnvironmentView object) with the same resources reuse
  * the owner; clouds are never captured by GI (copied parameters would churn). */
-function giLightingCaptureKey(lighting: GiWorldLightingCapture): readonly unknown[] {
+export function giLightingCaptureKey(lighting: GiWorldLightingCapture): readonly unknown[] {
   return [lighting.environment, lighting.physical?.parameters, lighting.physical?.luts, lighting.physical?.clouds ?? null];
 }
 

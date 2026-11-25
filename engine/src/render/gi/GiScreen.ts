@@ -19,7 +19,7 @@ import { GiGpuOwner } from "./GiGpuOwner.js";
 import type { GiWorldLighting } from "./GiWorldLighting.js";
 
 /** Devtools scope ids of the screen passes (NativeScopeCatalog). */
-const GI_SCREEN_SCOPES: Readonly<Record<GiScreenStage, number>> = Object.freeze({
+export const GI_SCREEN_SCOPES: Readonly<Record<GiScreenStage, number>> = Object.freeze({
   probe_reproject: 305,
   probe_setup: 241,
   screen_march: 232,
@@ -36,12 +36,12 @@ const GI_SCREEN_SCOPES: Readonly<Record<GiScreenStage, number>> = Object.freeze(
 });
 
 /** Devtools scope id of the GI U1 radiance capture (NativeScopeCatalog). */
-const GI_RADIANCE_CAPTURE_SCOPE = 315;
+export const GI_RADIANCE_CAPTURE_SCOPE = 315;
 
-type GiScreenResolution = "half" | "full";
+export type GiScreenResolution = "half" | "full";
 
 /** Screen probe tuning. Fixed by the profile; not a public quality surface. */
-interface GiScreenPolicy {
+export interface GiScreenPolicy {
   readonly resolution: GiScreenResolution;
   /** Screen trace length before the world continuation (P1: the full world distance,
    * so the hierarchical trace runs until it leaves the screen or runs out of steps). */
@@ -57,7 +57,7 @@ export const GI_SCREEN_POLICIES: Readonly<Record<"performance" | "quality", GiSc
   quality: Object.freeze({ resolution: "full", screenDistance: 200, worldDistance: 200, temporalAlpha: 0.1 })
 });
 
-interface GiScreenCapacity {
+export interface GiScreenCapacity {
   readonly width: number;
   readonly height: number;
   readonly probeColumns: number;
@@ -81,7 +81,7 @@ interface GiScreenCapacity {
 }
 
 /** Complete per-View admission; no capacity is clamped. */
-function planGiScreenCapacity(width: number, height: number, policy: GiScreenPolicy): GiScreenCapacity {
+export function planGiScreenCapacity(width: number, height: number, policy: GiScreenPolicy): GiScreenCapacity {
   if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width < 1 || height < 1) {
     throw new RangeError("GI screen extent must be positive integers");
   }
@@ -148,7 +148,7 @@ function pcg(v: number): number {
 /** CPU mirror of gi_active_tile (W7 P1-2, B4) for diagnostics: the rays[] slot that
  * traced probe tile (tx, ty) in the frame with this serial, or -1 if it was not
  * traced then. */
-function giScreenTracedSlot(capacity: GiScreenCapacity, serial: number, tx: number, ty: number): number {
+export function giScreenTracedSlot(capacity: GiScreenCapacity, serial: number, tx: number, ty: number): number {
   const bx = tx >> 1, by = ty >> 1;
   if (bx >= capacity.activeColumns || by >= capacity.activeRows) return -1;
   for (let batch = 0; batch < capacity.traceBatches; batch++) {
@@ -272,7 +272,12 @@ function screenPipelines(lighting: GiWorldLighting): Promise<ScreenPipelines> {
   return pending;
 }
 
-interface GiScreenCamera {
+/** Warm the screen pipelines of a lighting owner's environment variant. */
+export function prepareGiScreenPipelines(lighting: GiWorldLighting): Promise<void> {
+  return screenPipelines(lighting).then(() => undefined);
+}
+
+export interface GiScreenCamera {
   readonly position: readonly [number, number, number];
   readonly forward: readonly [number, number, number];
   readonly viewProjection: ArrayLike<number>;

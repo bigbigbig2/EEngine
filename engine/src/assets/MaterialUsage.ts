@@ -4,7 +4,7 @@ import { compileCanonicalMaterial } from "../material/CanonicalMaterial.js";
 import { selectAppearanceProductProgram } from "../material/AppearanceGraphCompiler.js";
 import { materialExactAlphaLeaves } from "./PcMaterialTextures.js";
 
-interface TextureUsageProfile {
+export interface TextureUsageProfile {
   readonly texture: number;
   readonly channelMask: number;
   readonly transferFunction: "srgb-rgb" | "linear-rgb" | "linear-alpha";

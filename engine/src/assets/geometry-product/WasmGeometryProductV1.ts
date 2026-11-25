@@ -85,7 +85,7 @@ export interface WasmMeshSdfProductV1 {
   readonly evidence: Readonly<Record<string, number>>;
 }
 
-interface WasmGeometryProductIdentifyInputV1 {
+export interface WasmGeometryProductIdentifyInputV1 {
   readonly producerId: string;
   readonly producerVersion: string;
   readonly sourceIdentityKind: GeometryProductSourceIdentityKind;
@@ -114,7 +114,7 @@ interface WasmGeometryProductIdentifyInputV1 {
  * identity + recipe hash + runtime profile + the cook content manifest. Callers
  * that share these inputs are guaranteed the same ProductID.
  */
-async function deriveGeometryProductIdV1(
+export async function deriveGeometryProductIdV1(
   producerId: string,
   producerVersion: string,
   sourceIdentityKind: GeometryProductSourceIdentityKind,

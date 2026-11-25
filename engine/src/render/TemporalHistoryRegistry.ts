@@ -1,6 +1,6 @@
 import type { PreExposureContract } from "./pipeline/FrameProducts.js";
 
-type TemporalHistoryInvalidationReason =
+export type TemporalHistoryInvalidationReason =
   | "initial"
   | "camera-cut"
   | "output-resize"
@@ -17,13 +17,13 @@ type TemporalHistoryInvalidationReason =
   | "explicit"
   | "abort";
 
-type TemporalHistoryResolutionDomain =
+export type TemporalHistoryResolutionDomain =
   | "output-full"
   | "internal-full"
   | "effect-resolution"
   | "scalar";
 
-type TemporalHistoryPreExposureConvention = "none" | "working-linear-rescale" | "invalidate-on-change";
+export type TemporalHistoryPreExposureConvention = "none" | "working-linear-rescale" | "invalidate-on-change";
 
 /** Immutable logical declaration; GPU allocation remains with the effect owner. */
 export interface TemporalHistoryDescriptor {
@@ -56,7 +56,7 @@ export interface TemporalHistoryRevision {
   readonly view: string;
 }
 
-interface TemporalHistoryState {
+export interface TemporalHistoryState {
   readonly name: string;
   readonly descriptor: TemporalHistoryDescriptor;
   readonly active: boolean;

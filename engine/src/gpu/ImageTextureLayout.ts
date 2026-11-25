@@ -4,7 +4,7 @@ import {
 } from "../assets/ImageTextureProduct.js";
 import { imageGpuFormat } from "./ImageTextureTranscoder.js";
 
-interface ImageTextureMipLayout {
+export interface ImageTextureMipLayout {
   readonly mip: number;
   readonly width: number;
   readonly height: number;

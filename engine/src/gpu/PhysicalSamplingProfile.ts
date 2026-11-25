@@ -4,9 +4,9 @@ import {
 } from "./TextureBindingSetPolicy.js";
 
 /** Physical resource shape only; closure family and authored material stay independent. */
-type ResidentSamplingProfile = "ResidentHot" | "ResidentOther";
+export type ResidentSamplingProfile = "ResidentHot" | "ResidentOther";
 
-interface PhysicalSamplingSelection {
+export interface PhysicalSamplingSelection {
   readonly profile: ResidentSamplingProfile;
   readonly bindingSetId: number;
   readonly textureBankSlots: number;

@@ -45,7 +45,7 @@ interface Fsr3HistoryTextures {
 }
 type TemporalHistoryName = Exclude<keyof Fsr3HistoryTextures, "policy">;
 
-interface Fsr3FrameInput {
+export interface Fsr3FrameInput {
   readonly renderWidth: number;
   readonly renderHeight: number;
   readonly outputWidth: number;
@@ -63,7 +63,7 @@ interface Fsr3FrameInput {
 }
 
 /** Resolve physical resources from the active frame, never from graph creation. */
-type Fsr3GraphResourceBinder = <T extends object>(
+export type Fsr3GraphResourceBinder = <T extends object>(
   name: string,
   resolve: (runtime: Fsr3UpscalerRuntime) => T
 ) => T;

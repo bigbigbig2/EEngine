@@ -20,7 +20,7 @@ import type { GeometryPageStreamingRuntimeV1 } from "./GeometryPageStreamingRunt
 
 /** Allocation profile for GPU-generated, world-domain query demand. Voxel size
  * and angular footprint are world units/radians, independent of screen LOD. */
-interface GeometryQueryWorkingSetProfile {
+export interface GeometryQueryWorkingSetProfile {
   /** Omitted means the full world, including infinite environment rays. */
   readonly domain?: GeometryQueryDomain;
   readonly voxelSize: number;

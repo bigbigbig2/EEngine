@@ -9,7 +9,7 @@ import type { Light } from "../light/Light.js";
 import type { Mesh } from "./Mesh.js";
 import type { Node3D } from "./Node3D.js";
 
-interface SceneTransformChange {
+export interface SceneTransformChange {
   readonly node: Node3D;
   readonly previousGlobal: Float32Array;
 }

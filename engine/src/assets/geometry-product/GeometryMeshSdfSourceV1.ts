@@ -22,6 +22,14 @@ export interface GeometryMeshSdfSourceV1 {
   readPage(page: number, signal?: AbortSignal): Promise<Uint8Array>;
 }
 
+/** Bricks of one page that belong to [first, first + count) of the section brick order. */
+export function meshSdfBrickRangePagesV1(first: number, count: number): readonly number[] {
+  if (count <= 0) return [];
+  const begin = Math.floor(first / MESH_SDF_BRICKS_PER_PAGE_V1);
+  const end = Math.floor((first + count - 1) / MESH_SDF_BRICKS_PER_PAGE_V1);
+  return Array.from({ length: end - begin + 1 }, (_, index) => begin + index);
+}
+
 /** Byte view of brick `brick` inside its decoded page. */
 export function meshSdfBrickBytesV1(page: Uint8Array, brick: number): Uint8Array {
   const slot = brick % MESH_SDF_BRICKS_PER_PAGE_V1;
@@ -93,7 +101,7 @@ export function meshSdfSourceFromBlobsV1(
 }
 
 /** Pages already decoded and authenticated by an earlier source (a materialized copy). */
-function meshSdfSourceFromDecodedPagesV1(
+export function meshSdfSourceFromDecodedPagesV1(
   section: MeshSdfSectionV1,
   pages: readonly Uint8Array[]
 ): GeometryMeshSdfSourceV1 {

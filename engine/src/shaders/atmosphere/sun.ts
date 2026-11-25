@@ -28,4 +28,4 @@ fn atmosphere_solar_luminance(irradiance: vec3f) -> vec3f {
 }
 `;
 }
-const ATMOSPHERE_SUN_WGSL = atmosphereSunWgsl();
+export const ATMOSPHERE_SUN_WGSL = atmosphereSunWgsl();

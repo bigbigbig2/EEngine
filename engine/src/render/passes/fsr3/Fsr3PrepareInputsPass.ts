@@ -14,7 +14,7 @@ import { FSR3_UPSCALER_CONSTANTS_WGSL } from "./Fsr3UpscalerConstants.js";
 // jittered motion vectors, full f32 arithmetic. The reconstructed-depth image
 // atomic is lowered to an atomic<u32> buffer.
 // Reverse depth uses atomicMax and a zero clear, exactly as the pinned GLSL callback.
-const FSR3_PREPARE_INPUTS_WGSL = /* wgsl */ `
+export const FSR3_PREPARE_INPUTS_WGSL = /* wgsl */ `
 ${FSR3_UPSCALER_CONSTANTS_WGSL}
 ${TEMPORAL_SEED_CODEC_WGSL}
 
@@ -126,7 +126,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 }
 `;
 
-interface Fsr3PreparedInputs {
+export interface Fsr3PreparedInputs {
   readonly dilatedMotion: ResourceId;
   readonly dilatedDepth: ResourceId;
   readonly farthestDepth: ResourceId;

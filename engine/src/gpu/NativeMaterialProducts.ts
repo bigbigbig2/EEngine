@@ -3,7 +3,7 @@ import type { AppearanceAssetField } from "../assets/AppearanceAssetPackage.js";
 import type { CompiledAppearanceGraph } from "../material/AppearanceGraphCompiler.js";
 import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 
-interface NativePackedProductField {
+export interface NativePackedProductField {
   /** Exact half-component offsets, including every original mip. */
   readonly offsets: readonly number[];
   readonly field: AppearanceAssetField;
