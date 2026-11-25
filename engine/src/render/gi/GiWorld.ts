@@ -394,7 +394,7 @@ export class GiWorld {
   get allocatedBytes(): number {
     let bytes = (this.sdf?.byteLength ?? 0) + (this.clipmap?.byteLength ?? 0) + (this.lighting?.byteLength ?? 0);
     if (this.sdf !== null) bytes += this.sdf.evidence().atlasBytes;
-    if (this.cards !== null) bytes += this.cards.byteLength + this.cards.textureBytes;
+    if (this.cards !== null) bytes += this.cards.byteLength + this.cards.allocatedTextureBytes;
     for (const owner of this.retiredLighting) bytes += owner.byteLength;
     return bytes;
   }

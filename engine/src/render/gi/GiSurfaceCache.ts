@@ -126,9 +126,10 @@ function instanceDistance(instance: GiSdfInstanceInput, camera: readonly [number
 
 export class GiSurfaceCache extends GiGpuOwner {
   readonly tier: GiCardAtlasTier;
-  readonly albedo: GPUTexture;
-  readonly normal: GPUTexture;
-  readonly emissive: GPUTexture;
+  #albedo: GPUTexture | null = null;
+  #normal: GPUTexture | null = null;
+  #emissive: GPUTexture | null = null;
+  readonly #createAtlas: () => void;
   readonly cardTable: GPUBuffer;
   /** Per SDF instance: (firstCard, cardCount) into the card table. */
   readonly instanceCards: GPUBuffer;
@@ -171,17 +172,49 @@ export class GiSurfaceCache extends GiGpuOwner {
       );
       return value;
     };
-    this.albedo = texture("albedo");
-    this.normal = texture("normal");
-    this.emissive = texture("emissive");
+    // Deferred: the atlas is allocated when the first plan admits a card (a scene without cards,
+    // or GI never planning, costs only the tables).
+    this.#createAtlas = () => {
+      this.#albedo = texture("albedo");
+      this.#normal = texture("normal");
+      this.#emissive = texture("emissive");
+    };
     this.cardTable = this.allocate("cards", GI_CARD_MAX_CARDS * GI_CARD_RECORD_BYTES, BUFFER_USAGE);
     this.instanceCards = this.allocate("instance-cards", GI_CARD_MAX_INSTANCES * 8, BUFFER_USAGE);
     this.releases.push(() => {
-      this.albedo.destroy();
-      this.normal.destroy();
-      this.emissive.destroy();
+      this.#albedo?.destroy();
+      this.#normal?.destroy();
+      this.#emissive?.destroy();
       for (const handle of this.#handles) if (handle !== undefined) accounting!.destroyed(handle);
     });
+  }
+
+  /** Atlas textures; null until the first capture needs them (ensureAtlas). */
+  get albedo(): GPUTexture | null {
+    return this.#albedo;
+  }
+
+  get normal(): GPUTexture | null {
+    return this.#normal;
+  }
+
+  get emissive(): GPUTexture | null {
+    return this.#emissive;
+  }
+
+  /** Bytes of the atlas textures actually allocated (0 before the first capture). */
+  get allocatedTextureBytes(): number {
+    return this.#albedo === null ? 0 : this.textureBytes;
+  }
+
+  /** Allocates the atlas once; called by the capture pass when a pending card is captured. */
+  ensureAtlas(): void {
+    if (!this.valid) {
+      throw new Error("GI surface cache is unavailable");
+    }
+    if (this.#albedo === null) {
+      this.#createAtlas();
+    }
   }
 
   get cards(): readonly GiCardInstance[] {
@@ -334,7 +367,7 @@ export class GiSurfaceCache extends GiGpuOwner {
       atlasOccupancy: this.#evidence.allocatedTexels / (this.tier.size * this.tier.size),
       meanCardCoverage: cards.length === 0 ? 0 : coverage / cards.length,
       usedPages: this.#evidence.usedPages,
-      textureBytes: this.textureBytes,
+      textureBytes: this.allocatedTextureBytes,
       bufferBytes: this.byteLength,
       maximumBytes: giCardAtlasBytes(this.tier),
       plans: this.#evidence.plans,
