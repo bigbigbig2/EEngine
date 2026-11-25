@@ -1,6 +1,6 @@
 /** G5 immutable resident-cluster address product. Raw words avoid vec3 padding.
  * Slot zero is invalid; the 24-bit visibility namespace reserves its last slot. */
-export const RESIDENT_CLUSTER_WORDS = 20;
+export const RESIDENT_CLUSTER_WORDS = 24;
 export const RESIDENT_CLUSTER_BYTES = RESIDENT_CLUSTER_WORDS * 4;
 export const RESIDENT_CLUSTER_MAX_SLOT = 0x00fffffe;
 export const RESIDENT_CLUSTER_OFFSETS = Object.freeze({
@@ -19,7 +19,11 @@ export const RESIDENT_CLUSTER_OFFSETS = Object.freeze({
   boundsMin: 12,
   boundsMax: 15,
   cone: 18,
-  topology: 19
+  topology: 19,
+  /** V5 cluster integer position origin (i32 x3, units of 2^positionStep). */
+  positionOrigin: 20,
+  /** V5 position step log2 (i32); wide offsets use flags bit widePosition. */
+  positionStep: 23
 });
 
 /** Invocation-local winner fields used by Surface and its Temporal writer. */
@@ -53,6 +57,8 @@ struct ResidentCluster {
   bounds_max: vec3f,
   cone: u32,
   topology: u32,
+  position_origin: vec3i,
+  position_step: i32,
 }
 fn resident_cluster_read(heap: ptr<storage, array<u32>, read>, slot: u32) -> ResidentCluster {
   let at = slot * RESIDENT_CLUSTER_WORDS;
@@ -62,13 +68,16 @@ fn resident_cluster_read(heap: ptr<storage, array<u32>, read>, slot: u32) -> Res
     (*heap)[at + 10u], (*heap)[at + 11u],
     bitcast<vec3f>(vec3u((*heap)[at + 12u], (*heap)[at + 13u], (*heap)[at + 14u])),
     bitcast<vec3f>(vec3u((*heap)[at + 15u], (*heap)[at + 16u], (*heap)[at + 17u])),
-    (*heap)[at + 18u], (*heap)[at + 19u]
+    (*heap)[at + 18u], (*heap)[at + 19u],
+    bitcast<vec3i>(vec3u((*heap)[at + 20u], (*heap)[at + 21u], (*heap)[at + 22u])),
+    bitcast<i32>((*heap)[at + 23u])
   );
 }
 `;
 
 /** Device-independent packed format: mask in bits0..5, sign encoding6..7.
- * Positions are f32 SoA, normal oct16, optional streams in mask order. */
+ * Vertex block is Geometry ABI V5 (quantized u16 positions + origin/step words);
+ * stream offsets are derived from mask/sign exactly as geometryVertexFormatV5. */
 export function residentClusterFormat(mask: number, tangentSignEncoding: number): number {
   if ((mask & 3) !== 3 || (mask & ~63) !== 0 || tangentSignEncoding < 0 || tangentSignEncoding > 2) {
     throw new RangeError("Resident cluster format is invalid");

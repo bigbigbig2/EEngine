@@ -4,10 +4,23 @@ import { geometryControlIndex, GEOMETRY_CONTROL_CLUSTER_BYTES, GEOMETRY_CONTROL_
 import type { GeometryProductDescriptorV1 } from "./GeometryProductV1.js";
 import {
   RESIDENT_CLUSTER_BYTES,
+  RESIDENT_CLUSTER_OFFSETS,
+  RESIDENT_CLUSTER_WORDS,
   computeResidentClusterCone,
   residentClusterFormat
 } from "../../gpu/ResidentClusterAbi.js";
 import { geometryProvokingTopology } from "../codec/GeometryZstd.js";
+
+/** decodeMeshletPositionsV5 yields interleaved xyz; the cone fit consumes SoA. */
+function residentSoAPositions(xyz: Float32Array, count: number): Float32Array {
+  const soa = new Float32Array(count * 3);
+  for (let i = 0; i < count; i++) {
+    soa[i] = xyz[i * 3]!;
+    soa[count + i] = xyz[i * 3 + 1]!;
+    soa[count * 2 + i] = xyz[i * 3 + 2]!;
+  }
+  return soa;
+}
 
 export interface ResidentClusterPage {
   /** Address-independent rows; device owner patches payload and lifetime only. */
@@ -73,7 +86,7 @@ export async function prepareResidentClusterPage(
     const clusterBegin = control.view.getUint32(groupAt + 8, true);
     for (let local = 0; local < header.meshletCount; local++, cursor++) {
       const cluster = decodeMeshletHeaderV5(page, offset + header.meshletHeaderOffset + local * GEOMETRY_V5_MESHLET_HEADER_BYTES);
-      const at = cursor * 20;
+      const at = cursor * RESIDENT_CLUSTER_WORDS;
       rows[at + 1] = offset + cluster.vertexByteOffset;
       rows[at + 2] = offset + cluster.triangleByteOffset;
       rows[at + 3] = cluster.vertexCount | (cluster.triangleCount << 8);
@@ -92,13 +105,17 @@ export async function prepareResidentClusterPage(
       rows[at + 18] =
         original && vertexBytes + geometryMeshletVertexBytesV5(cluster.vertexCount, format, (cluster.flags & GEOMETRY_V5_MESHLET_FLAGS.widePosition) !== 0) <= bytes.byteLength
           ? computeResidentClusterCone(
-              decodeMeshletPositionsV5(new DataView(bytes, offset), cluster, format),
+              residentSoAPositions(decodeMeshletPositionsV5(new DataView(bytes, offset), cluster, format), cluster.vertexCount),
               cluster.vertexCount,
               original,
               cluster.triangleCount
             )
           : 0;
       rows[at + 19] = 0xffffffff;
+      for (let axis = 0; axis < 3; axis++) {
+        view.setInt32((at + RESIDENT_CLUSTER_OFFSETS.positionOrigin + axis) * 4, cluster.positionOrigin[axis]!, true);
+      }
+      view.setInt32((at + RESIDENT_CLUSTER_OFFSETS.positionStep) * 4, format.positionStepLog2, true);
       for (let axis = 0; axis < 3; axis++) {
         view.setFloat32((at + 12 + axis) * 4, cluster.bboxMin[axis]!, true);
         view.setFloat32((at + 15 + axis) * 4, cluster.bboxMax[axis]!, true);
