@@ -93,3 +93,8 @@
 - GPU oracle（nvidia turing）全部 PASS：view-geometry-coverage、view-geometry-cluster-recovery、m3-virtual-geometry-culling、gi-sdf-world、gi-v3-world、gi-v3-trace、geometry-source-decode-v5、product-attribute-decode。
 - 决策待写入：ResidentCluster 布局 80→96 B（新增 origin/step 字，不复用 format 位：step 为 i8 范围但 origin 需 3×i32，无空位）；参考光栅量化同方案 a。
 - 下一步：剩余清单 3（geometry-reconstruction-cornell，AssetRelease.ts:641），然后 4（generate-geometry-transport-gpu.mjs 迁 V7）。
+
+## 剩余清单 3：geometry-reconstruction-cornell —— 非本次改动引起（证据）
+
+- oracle 请求 `/.local/virtual-geometry-rebuild-20261108-01/cornell-01/release/release.json` → HTTP 404；`Test-Path` 为 False，该目录下只有 `zorah-358m-02`（2026-11-08）。AssetRelease.ts 第 636 行 `boundedResponse` 对 `status !== 200` 抛 "Release metadata status/encoding mismatch"，即 404 的直接后果，不涉及几何格式解码。
+- 结论：本地缺发布产物（fixture 缺失），与 V5/V7 迁移无关；未修。若需恢复须重新发布 cornell-01（且应按 V7 发布，旧 V6 包运行时已不读）。403 为同页其他可选资源请求，未逐条核实。
