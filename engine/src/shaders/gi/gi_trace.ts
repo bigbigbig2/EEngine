@@ -217,7 +217,18 @@ fn gi_world_trace_level(origin: vec3f, direction: vec3f, t_max: f32, seed: u32, 
       level++;
       s = gi_world_sample(level, p);
     }
-    let v = gi_world_voxel_size(level);
+    var v = gi_world_voxel_size(level);
+    // Near a surface on a climbed level: descend while the finer level holds p, so a hit
+    // is only confirmed on the finest composed level (a coarse d < v seals gaps < v).
+    while (s.status == GI_SAMPLE_OK && level > first_level && s.d < 2.0 * v) {
+      let finer = gi_world_sample(level - 1u, p);
+      if (finer.status != GI_SAMPLE_OK) {
+        break;
+      }
+      level--;
+      s = finer;
+      v = gi_world_voxel_size(level);
+    }
     if (s.status == GI_SAMPLE_OUTSIDE) {
       // Left the coarsest window: the caller reads its environment.
       result.status = GI_TRACE_MISS;
@@ -239,7 +250,7 @@ fn gi_world_trace_level(origin: vec3f, direction: vec3f, t_max: f32, seed: u32, 
       break;
     }
     if (e > 8.0 * v && level + 1u < levels) {
-      // Far from every surface of this level: climb (only climb).
+      // Far from every surface of this level: climb (descent happens near surfaces above).
       level++;
     }
     t += e;

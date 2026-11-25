@@ -97,7 +97,14 @@ function emulate(settings, origins, host, origin, direction, tMax, steps) {
       level++;
       s = sample(level, p);
     }
-    const v = voxel(level);
+    let v = voxel(level);
+    while (s.status === 0 && level > 0 && s.d < 2 * v) {
+      const finer = sample(level - 1, p);
+      if (finer.status !== 0) break;
+      level--;
+      s = finer;
+      v = voxel(level);
+    }
     if (s.status === 1) return { status: MISS, t, level, fallback };
     if (s.status === 2) return { status: EXHAUSTED, t, level, fallback: 1 };
     const e = s.d - 0.8660254 * v;
@@ -235,7 +242,8 @@ export async function runGiWorldTraceGpu(device) {
   });
   check(agree >= rays.length * 0.995, `GPU and emulation agree on ${agree}/${rays.length} rays: ${JSON.stringify(disagreements)}`);
   check(maxBehind <= 0.37, `hits lie at most 0.37 voxels beyond the surface (max ${maxBehind.toFixed(4)} voxels)`);
-  check(maxHitDistance <= 1.9, `hits lie within 1.9 voxels of a surface (max ${maxHitDistance.toFixed(3)} voxels)`);
+  // T2: hits are confirmed on the finest composed level, so no coarse-level "fat" hits.
+  check(maxHitDistance <= 1.1, `hits lie within 1.1 voxels of a surface (max ${maxHitDistance.toFixed(3)} voxels)`);
   check(graze <= hits * 0.05, `grazing hits without an analytic intersection stay rare (${graze}/${hits})`);
   check(hits > 500 && misses > 200 && fallbacks > 50, `fixture covers hits ${hits}, misses ${misses}, fallbacks ${fallbacks}`);
   for (const buffer of [params, field, rows, rayBuffer, results, staging]) buffer.destroy();
