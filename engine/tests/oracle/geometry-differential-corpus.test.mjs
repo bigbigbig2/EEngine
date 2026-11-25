@@ -11,7 +11,9 @@ import { installGeometryZstdNodeHost } from "../helpers/geometry-zstd-node-host.
 globalThis.GPUBufferUsage ??= Object.freeze({ COPY_DST: 8, STORAGE: 128 });
 installGeometryZstdNodeHost();
 
-const { encodeWebCanonicalGeometryV1, encodeWebGeometryCookRecipeV1, cookWebGeometryWasmV1 } = await import(
+// Native offline auto step for this corpus: ChoosePositionStepLog2V5(1.25e-4 m / max scale 1, extent ≈ 4 m) = -13.
+const WEB_CORPUS_POSITION_STEP_LOG2 = -13;
+const { encodeWebCanonicalGeometryV1, encodeWebGeometryCookRecipeV1, cookWebGeometryV5PackV1 } = await import(
   "../../.test-dist/assets/web-cook/wasm/WebGeometryCookerAbi.js"
 );
 const { openGlbRangeSource } = await import("../../.test-dist/loaders/gltf/streaming/GlbRangeSource.js");
@@ -21,14 +23,20 @@ const { canonicalizeGlbPrimitiveV1 } = await import(
 );
 const {
   decodeGroupHeaderV4,
-  decodeMeshletHeaderV4,
   decodeHierarchyNodeV4,
   hierarchyNodeIsGroupV4,
   hierarchyNodeChildStartV4,
   hierarchyNodeChildCountV4,
   hierarchyNodeGroupIdV4,
 } = await import("../../.test-dist/assets/GeometryAbiV4.js");
-const { MemoryRangeReadablePackV6, openOegPackV6 } = await import("../../.test-dist/assets/OegPackV6.js");
+const { MemoryRangeReadablePackV6 } = await import("../../.test-dist/assets/OegPackV6.js");
+const { openOegPackV7 } = await import("../../.test-dist/assets/OegPackV7.js");
+const {
+  GEOMETRY_V5_MESHLET_HEADER_BYTES,
+  decodeMeshletHeaderV5,
+  decodeVertexFormatV5,
+  decodeMeshletPositionsV5,
+} = await import("../../.test-dist/assets/GeometryAbiV5.js");
 const { descriptorFromOegPack } = await import("../../.test-dist/assets/geometry-product/index.js");
 
 const cooker = NATIVE_COOKER_PATH;
@@ -185,17 +193,20 @@ async function cookWithWebRuntime(glb, module, recipe = {}) {
         }),
       );
     }
-    const result = cookWebGeometryWasmV1(
+    // P1-3: the runtime consumes OEGPACK 7 / ABI V5; cook the whole V7 pack with the step the native
+    // offline cooker auto-selects for this corpus (1.25e-4 m / scale 1 → 2^-13 m).
+    const packBytes = cookWebGeometryV5PackV1(
       module,
       encodeWebCanonicalGeometryV1(domains),
       encodeWebGeometryCookRecipeV1(recipe),
+      WEB_CORPUS_POSITION_STEP_LOG2,
       64 * 1024 * 1024,
     );
-    const sections = result.descriptorSections();
+    const pack = await openOegPackV7(new MemoryRangeReadablePackV6(packBytes));
+    const sections = descriptorFromOegPack(pack);
     const pages = [];
-    for (let pageId = 0; pageId < result.pageCount; pageId++)
-      pages.push(new Uint8Array(result.copyPage(pageId)));
-    result.release();
+    for (let pageId = 0; pageId < pack.pages.length; pageId++)
+      pages.push(new Uint8Array((await pack.readPage(pageId)).bytes));
     return {
       sections,
       pages,
@@ -211,7 +222,7 @@ async function cookWithNativeOffline(glb) {
   const input = join(root, "corpus.glb"),
     output = join(root, "out");
   await writeFile(input, glb);
-  const run = spawnSync(cooker, [input, "--out", output, "--threads", "1"], {
+  const run = spawnSync(cooker, [input, "--out", output, "--threads", "1", "--pack-format", "7"], {
     encoding: "utf8",
     windowsHide: true,
   });
@@ -219,7 +230,7 @@ async function cookWithNativeOffline(glb) {
   const files = await readdir(output);
   const packName = files.find((name) => name.endsWith(".oegpack"));
   assert.ok(packName, "native cooker must emit one .oegpack");
-  const pack = await openOegPackV6(
+  const pack = await openOegPackV7(
     new MemoryRangeReadablePackV6(new Uint8Array(await readFile(join(output, packName)))),
   );
   const descriptor = descriptorFromOegPack(pack);
@@ -254,23 +265,41 @@ function assertFinestGridCoverage(sections, pages, size) {
     sections.groupDirectory.byteOffset, sections.groupDirectory.byteLength);
   const formats = new DataView(sections.vertexFormats.buffer,
     sections.vertexFormats.byteOffset, sections.vertexFormats.byteLength);
+  let stepLog2;
   for (let group = 0; group < groups.byteLength / 16; group++) {
     const page = pages[groups.getUint32(group * 16, true)];
     const view = new DataView(page.buffer, page.byteOffset + groups.getUint32(group * 16 + 4, true),
       groups.getUint32(group * 16 + 8, true));
     const header = decodeGroupHeaderV4(view);
     if (header.lodLevel !== 0) continue;
-    const format = header.vertexFormatId * 16;
-    const stride = formats.getUint16(format, true), positionOffset = formats.getUint8(format + 4);
+    const format = decodeVertexFormatV5(formats, header.vertexFormatId * 16);
+    if (stepLog2 === undefined) {
+      stepLog2 = format.positionStepLog2;
+      // Decision (a): quantize the source with the cooker's exact rule (round-half-even of p·2^-k, f32 input),
+      // then compare the multiset exactly — same assertion strength, V5-quantized reference.
+      const q = 2 ** stepLog2;
+      const quantize = (p) => {
+        const s = Math.fround(p) / q, f = Math.floor(s), d = s - f;
+        const n = d > 0.5 || (d === 0.5 && f % 2 !== 0) ? f + 1 : f;
+        return Math.fround(n * q);
+      };
+      for (const [key, count] of [...expected]) {
+        expected.delete(key);
+        const corners = key.split("|").map((name) => name.split(",").map((v) => quantize(Number(v))));
+        const quantizedKey = triangleKey(corners);
+        expected.set(quantizedKey, (expected.get(quantizedKey) ?? 0) + count);
+      }
+    }
+    assert.equal(format.positionStepLog2, stepLog2, "finest cut must use one position step");
     for (let m = 0; m < header.meshletCount; m++) {
-      const meshlet = decodeMeshletHeaderV4(view, header.meshletHeaderOffset + m * 44);
+      const meshlet = decodeMeshletHeaderV5(view, header.meshletHeaderOffset + m * GEOMETRY_V5_MESHLET_HEADER_BYTES);
+      const positions = decodeMeshletPositionsV5(view, meshlet, format);
       for (let triangle = 0; triangle < meshlet.triangleCount; triangle++) {
         const corners = [];
         for (let corner = 0; corner < 3; corner++) {
           const local = view.getUint8(meshlet.triangleByteOffset + triangle * 3 + corner);
           assert.ok(local < meshlet.vertexCount, "finest source corner must be in range");
-          const at = meshlet.vertexByteOffset + local * 4 + positionOffset * meshlet.vertexCount;
-          corners.push([0, 4, 8].map((offset) => view.getFloat32(at + offset * meshlet.vertexCount, true)));
+          corners.push([0, 1, 2].map((axis) => positions[local * 3 + axis]));
         }
         const key = triangleKey(corners), remaining = expected.get(key) ?? 0;
         assert.ok(remaining > 0, "finest cut duplicated, changed or reversed a source triangle");
@@ -328,8 +357,12 @@ function summarize(sections, pages) {
     const header = decodeGroupHeaderV4(new DataView(page.buffer, page.byteOffset + offset, payload));
     const items = [];
     for (let meshlet = 0; meshlet < header.meshletCount; meshlet++) {
-      const item = decodeMeshletHeaderV4(
-        new DataView(page.buffer, page.byteOffset + offset + header.meshletHeaderOffset + meshlet * 44, 44),
+      const item = decodeMeshletHeaderV5(
+        new DataView(
+          page.buffer,
+          page.byteOffset + offset + header.meshletHeaderOffset + meshlet * GEOMETRY_V5_MESHLET_HEADER_BYTES,
+          GEOMETRY_V5_MESHLET_HEADER_BYTES,
+        ),
       );
       maxMeshletVertices = Math.max(maxMeshletVertices, item.vertexCount);
       maxMeshletTriangles = Math.max(maxMeshletTriangles, item.triangleCount);
