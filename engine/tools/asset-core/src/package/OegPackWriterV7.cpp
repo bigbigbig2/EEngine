@@ -105,7 +105,21 @@ WrittenPackV7 WritePackV7(const std::string& outputDirectory, std::vector<Cooked
         appendTable(kVegetationPartInstancePage, instancePages.data(), instancePages.size());
         appendTable(kVegetationPackImport, vegetation.imports.data(), vegetation.imports.size());
     }
+    if (!vegetationSection.empty()) {
+        VegetationTableEntryV5 entry{};
+        std::memcpy(&entry, vegetationSection.data() + kVegetationAssembly * sizeof(entry), sizeof(entry));
+        if (entry.offset + std::uint64_t(entry.count) * sizeof(AssemblyRecordV5) > vegetationSection.size())
+            throw std::runtime_error("vegetation assembly table exceeds the section");
+        for (std::uint32_t i = 0u; i < entry.count; ++i) {
+            AssemblyRecordV5 assembly{};
+            std::memcpy(&assembly, vegetationSection.data() + entry.offset + std::uint64_t(i) * sizeof(assembly), sizeof(assembly));
+            if ((assembly.flags & kAssemblyReservedMustBeZero) != 0u) throw std::runtime_error("Vegetation section: assembly reserved flag bit 2 must be zero");
+        }
+    }
     DecodedGeometryProductV5 product = PackDecodedGeometryProductV5(std::move(assets), productRecipeHash);
+    // Decision (27): reserved (former voxel) bits stay 0 before anything is written.
+    for (const auto& asset : product.assets) if ((asset.flags & kAssetV5ReservedMustBeZero) != 0u) throw std::runtime_error("asset reserved flag bit 3 must be zero");
+    for (const auto& group : product.groups) if ((group.flags & kGroupV5ReservedMustBeZero) != 0u) throw std::runtime_error("group reserved flag bit 6 must be zero");
     // §3.9: bootstrap pages come first (the packing core sorts them to page ids 0..k-1).
     std::uint32_t bootstrapPages = 0u;
     for (const auto& page : product.pages) {
@@ -448,6 +462,7 @@ OegPackV7Summary ValidateOegPackV7File(const std::string& path, bool verifyPages
     for (const auto& format : formats) if (!IsGeometryVertexFormatV5(format)) throw std::runtime_error("noncanonical V5 vertex format");
     for (std::uint32_t root : roots) if (root >= hierarchy.size()) throw std::runtime_error("root node index is invalid");
     for (const auto& g : groups) {
+        if ((g.flags & kGroupV5ReservedMustBeZero) != 0u) throw std::runtime_error("group reserved flag bit 6 must be zero");
         if ((g.flags & ~kGroupV5CookMask) != 0u) throw std::runtime_error("group flags are invalid");
         if (IsProxyV7(g) && (g.pageId != kInvalidId || g.payloadBytes != 0u || g.offsetInDecodedPage != 0u || (g.flags & kGroupBootstrap) != 0u))
             throw std::runtime_error("PART_PROXY group must be an unpaged, non-bootstrap header");
@@ -459,6 +474,7 @@ OegPackV7Summary ValidateOegPackV7File(const std::string& path, bool verifyPages
         if (std::uint64_t(asset.rootNodeBegin) + asset.rootNodeCount > roots.size() || std::uint64_t(asset.hierarchyBegin) + asset.hierarchyCount > hierarchy.size() ||
             std::uint64_t(asset.groupBegin) + asset.groupCount > groups.size() || std::uint64_t(asset.bootstrapPageBegin) + asset.bootstrapPageCount > bootstrap.size())
             throw std::runtime_error("asset metadata range is invalid");
+        if ((asset.flags & kAssetV5ReservedMustBeZero) != 0u) throw std::runtime_error("asset reserved flag bit 3 must be zero");
         if ((asset.flags & ~kAssetV5KnownMask) != 0u || (asset.flags & kAssetV5Quantized) == 0u || asset.reserved[0] != 0u || asset.reserved[1] != 0u)
             throw std::runtime_error("asset flags/reserved fields are invalid");
         const bool domain = (asset.flags & kDomainFlagsV7) != 0u;
@@ -747,6 +763,7 @@ OegPackV7Summary ValidateOegPackV7File(const std::string& path, bool verifyPages
         std::uint64_t nextDomain = 0u;
         for (std::uint32_t index = 0u; index < nAssembly; ++index) {
             AssemblyRecordV5 assembly{}; record(assemblyTable, index, assembly);
+            check((assembly.flags & kAssemblyReservedMustBeZero) == 0u, "assembly reserved flag bit 2 must be zero");
             check(assembly.firstDomain == nextDomain && assembly.domainCount > 0u, "assembly domains must be contiguous");
             nextDomain += assembly.domainCount;
             check(nextDomain <= nDomain, "assembly domain range exceeds the table");

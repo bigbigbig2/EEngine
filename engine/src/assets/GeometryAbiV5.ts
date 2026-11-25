@@ -23,10 +23,10 @@ export const GEOMETRY_V5_MESHLET_HEADER_BYTES = L.meshletHeaderBytes;
 export const GEOMETRY_V5_MESHLET_LAYOUT = L.meshlet;
 export const GEOMETRY_V5_VERTEX_FORMAT_STRIDE = 16;
 export const GEOMETRY_V5_ASSET_FLAGS = L.assetFlags;
-export const GEOMETRY_V5_ASSET_KNOWN_MASK = 0x1f;
+export const GEOMETRY_V5_ASSET_KNOWN_MASK = 0x17;
 export const GEOMETRY_V5_GROUP_FLAGS = L.groupFlags;
 /** Bits cook may write in a group directory entry; bit 8 is the runtime EFFECTIVE bit. */
-export const GEOMETRY_V5_GROUP_COOK_MASK = 0xff;
+export const GEOMETRY_V5_GROUP_COOK_MASK = 0xbf;
 export const GEOMETRY_V5_VOXEL_VERTEX_FORMAT_ID = 0xff;
 export const GEOMETRY_V5_MAX_PART_INSTANCES_PER_DOMAIN = 65536;
 export const GEOMETRY_V5_MIN_POSITION_STEP_LOG2 = -24;

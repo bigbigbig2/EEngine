@@ -9,6 +9,7 @@ import { NATIVE_TOOL_OUTPUTS, nativeToolPath } from "../../tools/native-tool-pat
 import { installGeometryZstdNodeHost } from "../helpers/geometry-zstd-node-host.mjs";
 import { MemoryRangeReadablePackV6 } from "../../.test-dist/assets/OegPackV6.js";
 import { openOegPackV7 } from "../../.test-dist/assets/OegPackV7.js";
+import { ASSEMBLY_FLAGS, VEGETATION_INVALID_ID, decodeAssemblyRecord, encodeAssemblyRecord } from "../../.test-dist/assets/geometry-product/VegetationSections.js";
 
 installGeometryZstdNodeHost();
 const root = fileURLToPath(new URL("../../../", import.meta.url));
@@ -399,6 +400,13 @@ test("OEGPACK 7 oracle: C++ and TS agree on species + cell packs and reject §3.
     "F3 逐页：页 identity 不符": [true, "decoded page identity mismatch", (b, l) => { b[l.pages] ^= 0xff; }],
     "F3 逐页：精确割漏三角形": [true, "Query exact cut omits primitives", (b, l) => {
       l.v.setUint32(part.at + 104, l.u32(part.at + 104) + 1, true);
+    }],
+    // M2-0-2 (F8, decision (27)): former voxel bits are reserved and must be zero.
+    "F8 资产保留位 bit3 非 0": [false, "asset reserved flag bit 3 must be zero", (b, l) => {
+      l.v.setUint32(l.assets[0].at + 116, l.assets[0].flags | 8, true);
+    }],
+    "F8 组保留位 bit6 非 0": [false, "group reserved flag bit 6 must be zero", (b, l) => {
+      setGroupFlags(b, l, 0, l.groupFlags(0) | 64);
     }]
   };
   let strictRejected = 0;
@@ -417,5 +425,19 @@ test("OEGPACK 7 oracle: C++ and TS agree on species + cell packs and reject §3.
     assert.equal(tsMsg, message, `TS rejects ${name} for another rule`);
     ++strictRejected;
   }
-  assert.equal(strictRejected, 9);
+  assert.equal(strictRejected, 11);
+});
+
+test("M2-0-2 F8: assembly reserved flag bit 2 (former hasVoxel) must be zero", () => {
+  // Fixture packs carry no Assembly records, so exercise the decoder directly.
+  const view = new DataView(new ArrayBuffer(64));
+  const record = {
+    boundsSphere: [0, 0, 0, 1], boundsMin: [-1, -1, -1], boundsMax: [1, 1, 1],
+    firstDomain: 0, domainCount: 1, flags: 0, impostor: VEGETATION_INVALID_ID,
+    lodScale: 1, cullDistance: 0, queryCutError: 0
+  };
+  encodeAssemblyRecord(view, 0, record);
+  assert.equal(decodeAssemblyRecord(view, 0).flags, 0);
+  encodeAssemblyRecord(view, 0, { ...record, flags: ASSEMBLY_FLAGS.reservedMustBeZero });
+  assert.throws(() => decodeAssemblyRecord(view, 0), { message: "Vegetation section: assembly reserved flag bit 2 must be zero" });
 });

@@ -353,6 +353,7 @@ PlanT PackDecodedGeometryProductCore(
         std::uint32_t assetFlags = 0u;
         if constexpr (kV5) {
             assetFlags = asset.assetFlags | kAssetV5Quantized;
+            if ((assetFlags & kAssetV5ReservedMustBeZero) != 0u) throw std::runtime_error("asset reserved flag bit 3 must be zero");
             if ((assetFlags & ~kAssetV5KnownMask) != 0u) throw std::runtime_error("V5 asset flags are invalid");
         }
         const bool groupless = kV5 && (assetFlags & kAssetV5DomainMask) != 0u;

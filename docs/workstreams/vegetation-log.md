@@ -134,3 +134,10 @@ verifies:
 - F3：TS 装配 / 域 / PartInstance / PartProxy / 替身表语义检查移植到 C++；C++ 逐页深度检查（组头、meshlet、三角索引、量化顶点在包围盒内、query 页、叶子双射、页 identity）移植到 TS。
 - 现行 cook 不写 PartProxy 表（计数 0），E_proxy 复查只在表存在时生效。
 - 证据：`vegetation-pack-v7.test.mjs` 新增 9 个反例，C++ 与 TS 错误文本完全一致。
+
+## 2026-11-25 M2-0-2 体素保留位拒绝非 0
+
+- 资产 bit3、组 bit6、装配 bit2 改名 reservedMustBeZero；掩码 0x1f→0x17、0xff→0xbf、装配 0x1f→0x1b（layout JSON 与生成文件同步）。
+- 写包前检查资产 / 组 / 装配记录；C++ 读包（OegPackWriterV7、DecodedGeometryProduct）与 TS 读包（OegPackV7、decodeAssemblyRecord）拒绝。
+- 证据：vegetation-pack-v7 反例 9→11，资产 / 组位双边报错一致；装配 bit2 只有 TS 手构记录反例，C++ 侧缺带 Assembly 的测试包。
+- 重建原生 cooker 与两份 Web cooker WASM，收据已刷新；check:quick 五项通过。

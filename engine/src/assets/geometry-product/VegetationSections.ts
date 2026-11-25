@@ -54,11 +54,12 @@ export const VEGETATION_TABLE_ALIGNMENT = 8;
 export const ASSEMBLY_CLASS = Object.freeze({ tree: 0, foliageOnly: 1, solid: 2 });
 export const ASSEMBLY_FLAGS = Object.freeze({
   classMask: 0x3,
-  hasVoxel: 1 << 2,
+  /** Decision (27): former hasVoxel bit, must be zero. */
+  reservedMustBeZero: 1 << 2,
   scatterPatch: 1 << 3,
   hasImpostor: 1 << 4
 });
-const ASSEMBLY_KNOWN_FLAGS = 0x1f;
+const ASSEMBLY_KNOWN_FLAGS = 0x1b;
 export const IMPOSTOR_GRID_SIZES = Object.freeze([8, 12, 16]);
 export const DEPTH_GRID_VERTICES_PER_SIDE = 17;
 export const DEPTH_GRID_CELLS_PER_SIDE = 16;
@@ -190,6 +191,7 @@ export interface AssemblyRecord {
 
 export function decodeAssemblyRecord(view: DataView, at: number): AssemblyRecord {
   const flags = view.getUint16(at + 46, true);
+  if ((flags & ASSEMBLY_FLAGS.reservedMustBeZero) !== 0) throw new RangeError("Vegetation section: assembly reserved flag bit 2 must be zero");
   if ((flags & ~ASSEMBLY_KNOWN_FLAGS) !== 0 || (flags & ASSEMBLY_FLAGS.classMask) > ASSEMBLY_CLASS.solid) {
     throw new RangeError("Unknown assembly flags");
   }

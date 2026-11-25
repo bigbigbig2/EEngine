@@ -34,8 +34,11 @@ const FIRST_FRAME_LIMIT = 64n * 1024n * 1024n;
 const VEGETATION_DIRECTORY_BYTES = VEGETATION_TABLE_STRIDES.length * 16;
 const GROUP_BOOTSTRAP = GEOMETRY_LAYOUT_V5.groupFlags.bootstrap;
 const GROUP_PART_PROXY = GEOMETRY_LAYOUT_V5.groupFlags.partProxy;
-const GROUP_COOK_MASK = 0xff;
-const ASSET_KNOWN_MASK = 0x1f;
+// Decision (27): the former voxel bits are reserved and must be zero.
+const GROUP_RESERVED_MUST_BE_ZERO = GEOMETRY_LAYOUT_V5.groupFlags.reservedMustBeZero;
+const ASSET_RESERVED_MUST_BE_ZERO = GEOMETRY_LAYOUT_V5.assetFlags.reservedMustBeZero;
+const GROUP_COOK_MASK = 0xbf;
+const ASSET_KNOWN_MASK = 0x17;
 const ASSET_QUANTIZED = GEOMETRY_LAYOUT_V5.assetFlags.quantized;
 const ASSET_SCATTER_PATCH = GEOMETRY_LAYOUT_V5.assetFlags.scatterPatch;
 const ASSET_DOMAIN = GEOMETRY_LAYOUT_V5.assetFlags.assemblyDomain | ASSET_SCATTER_PATCH;
@@ -222,6 +225,7 @@ export async function openOegPackV7(source: RangeReadablePackV6, options: OegPac
   for (const root of roots) if (root >= nodeCount) fail("root node index is invalid");
   const isProxy = (g: OegPackV7Group) => (g.flags & GROUP_PART_PROXY) !== 0;
   for (const g of groups) {
+    if ((g.flags & GROUP_RESERVED_MUST_BE_ZERO) !== 0) fail("group reserved flag bit 6 must be zero");
     if ((g.flags & ~GROUP_COOK_MASK) !== 0) fail("group flags are invalid");
     if (isProxy(g) && (g.pageId !== INVALID || g.payloadBytes !== 0 || g.offsetInDecodedPage !== 0 || (g.flags & GROUP_BOOTSTRAP) !== 0))
       fail("PART_PROXY group must be an unpaged, non-bootstrap header");
@@ -232,6 +236,7 @@ export async function openOegPackV7(source: RangeReadablePackV6, options: OegPac
     if (asset.rootNodeBegin + asset.rootNodeCount > rootCount || asset.hierarchyBegin + asset.hierarchyCount > nodeCount ||
       asset.groupBegin + asset.groupCount > groupCount || asset.bootstrapPageBegin + asset.bootstrapPageCount > bootstrapCount)
       fail("asset metadata range is invalid");
+    if ((asset.flags & ASSET_RESERVED_MUST_BE_ZERO) !== 0) fail("asset reserved flag bit 3 must be zero");
     if ((asset.flags & ~ASSET_KNOWN_MASK) !== 0 || (asset.flags & ASSET_QUANTIZED) === 0) fail("asset flags/reserved fields are invalid");
     const domain = (asset.flags & ASSET_DOMAIN) !== 0;
     if (domain && asset.sourceTriangleCount !== 0) fail("assembly / patch domain must have sourceTriangleCount = 0");
