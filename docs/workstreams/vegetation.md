@@ -28,7 +28,7 @@ verifies:
 - **进度**：M0 ✅（`8f3dd8c6`、`62186b97`、`8d016d2b`）；M1 ✅ 已闭合：M1-1/M1-2 `51d826ea`、M1-3 `3185cf56`、M1-4 `2fdc69bd`、M1-5 `f4b91811`、M1-6 `1bf1b45d`、M1-4b `ee7e9d8e`、M1-7 + M1-8 `b75f54d8`…`255f830e`、切包 `5619d1f5`…`22c0ff59`、M1-9（D5 去体素）`76dc946c`。M2-0（评审修复）、M2–M8 未开始。引擎运行时代码尚未改动；V4 cook 与 V5 cook 并存，V4 读取在 M2-1 一次删除。
 - **没跑的检查**：M2-0 评审结论只读源码得出，未跑任何新增 oracle；GPU 侧（VSM 共用实例、时域保护门控）未在开 VSM 的场景验证；Zorah 未重新 cook。
 - **test:node 基线**（2026-11-25 本地运行）：通过 1113、失败 119；其中 118 条在已知清单，**新增 1 条** `web-cook-wasm-artifact.test.mjs`（`GeometryMeshTransport.h` 源码收据过期，需重发 WASM 或刷新收据）。
-- **下一步**：M2-0-4。
+- **下一步**：M2-0-6 V4 cook golden 哈希清单（须基于 `9ae87c7e` 之后的 cook）。
 - **已知代价**：去掉体素层（决定 (27)）后，苔藓、蕨类、pine_cover 在中距离直接溶解进地面层，体积感变弱，由地面层（M5）与替身（M4）承接。
 - 设计 2026-11-25 合并为一份；旧的架构 / 实现设计移入 `docs/history/design/`（见日志同日条目）。工作区遗留：根批次修复在 `stash@{0}`（决定 I18，不提交）。
 
@@ -90,11 +90,11 @@ verifies:
 | **M2-0-1** | 校验器双向补齐：PART_REF 序号 < 域 `partInstanceCount`（F1）；序列化后复查 `maxParentError = G₀` 单调（F2，`GeometryCooker.cpp:1510`）；TS 的装配 / 域 / PartProxy 语义检查移植到 C++，C++ 逐页深度检查移植到 TS（F3） | 每条规则一个 oracle 反例，C++ 与 TS 拒绝信息命中同一规则 | ✅ 未提交：9 个新反例双边同文拒绝（`vegetation-pack-v7.test.mjs`） |
 | M2-0-2 | 体素保留位拒绝非 0（F8）：资产掩码 `0x17`、组掩码 `0xbf`、装配标志拒 bit2；写包、C++ 读包、TS 读包三处 | 三个反例双边拒绝 | ✅ 资产/组/装配位双边反例（装配 bit2 于 M2-0-3 用 cell 包补齐） |
 | M2-0-3 | V1：`VegetationSections.ts:637` 资产序号减导入偏移 | 带导入 + Assembly 的正例通过 | ✅ 域资产序号减导入资产数再查 AssetToAssembly（TS + C++ 读包）；cook 写 Assembly/AssetToAssembly，cell 包正例双边通过 |
-| M2-0-4 | F15：只含终端 PART_PROXY 域、无格式的包不误拒（同决定 (26) 一类） | 正例通过；有组却无格式仍拒 | 未开始 |
-| M2-0-5 | stage-a 变换文本改为位精确（`%a` 或 u32 位模式，保住 −0） | 放置逐位还原测试（不只是数值相等） | 未开始 |
+| M2-0-4 | F15：只含终端 PART_PROXY 域、无格式的包不误拒（同决定 (26) 一类） | 正例通过；有组却无格式仍拒 | ✅ `8e14a6e3` `8b2cd5ee`：仅 PART_PROXY 组可空格式表、PART_PROXY 组 format id 须为 0；正例 + 2 反例双边一致 |
+| M2-0-5 | stage-a 变换文本改为位精确（`%a` 或 u32 位模式，保住 −0） | 放置逐位还原测试（不只是数值相等） | ✅ `9ae87c7e`：`c` 行写 f32 位模式，逐位测试 3/3；原生端到端 −0 读回测试待补 |
 | M2-0-6 | V4 cook golden 哈希清单入库 | test:node 门禁比对 4 场景 918 文件 | 未开始 |
-| M2-0-7 | scene-assembly-input：实例化节点不再静默丢几何（S1）；归一化整型 ROTATION/SCALE 按类型读（S2） | 两个合同测试反例 | 未开始 |
-| M2-0-8 | 绑定数检查 `banks+9` → `banks+10`（`ViewGeometryExecution.ts:74`，实际 14 个存储缓冲） | 检查与布局一致的单测 | 未开始 |
+| M2-0-7 | scene-assembly-input：实例化节点不再静默丢几何（S1）；归一化整型 ROTATION/SCALE 按类型读（S2） | 两个合同测试反例 | ✅ `c3da908c`：S1/S2 合同测试 5/5，Pine 输入不变 |
+| M2-0-8 | 绑定数检查 `banks+9` → `banks+10`（`ViewGeometryExecution.ts:74`，实际 14 个存储缓冲） | 检查与布局一致的单测 | ✅ `dde1c229`：上限从绑定布局推导（`banks+10`），真机 GPU 未验 |
 | M2-0-9 | 设计修正（先改设计再动代码）：派生槽溢出不出洞（F14，第 0 层无 cluster 兜底）；VSM 分视图派生区或停在粗层（共用 `main.instances`）；时域保护门控改为「有 hashed 路由或存在 VegetationScene」，溶解与替身覆盖率也设覆盖率位；种子溢出改为提高 SSE，不计入 `plant_culled`；删除 §6.2 第二次 HZB 构建 | 设计对应章节已改；派生容量缩小的 GPU oracle 用例写好（M2-5 跑） | 未开始 |
 | M2-0-10 | 卡片阈值重新标定 + 画质 oracle 定义；cook 达不到即失败，不再静默退回 0.5 | 目标表新口径；cardify-scene 阶梯 / 模式选择有测试 | 未开始 |
 | M2-1 | TS 加载 OEGPACK 7 / ABI V5，删 V6/V4 读取；Web cooker 升 V5 | 夹具重 cook 后现有 oracle 通过 | 未开始 |
