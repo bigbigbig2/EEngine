@@ -127,3 +127,13 @@
   `node --input-type=module -e "import {publishScenePackage} from './engine/tools/extreme-web-asset/scene-package.mjs'; console.log(JSON.stringify(await publishScenePackage('.local/virtual-geometry-rebuild-20261108-01/cornell-01/cook','.local/virtual-geometry-rebuild-20261108-01/cornell-01/release')))"`
 - 源 sha256 5b942148…0074，releaseId eb89e33f…a510f，61 products / 71 files / 122029 B。.local/ 已在 .gitignore。
 - GPU oracle geometry-reconstruction-cornell（nvidia turing）：**PASS**，断言未改；4 个阶段 geometryStatus 0，litPixels 52224/40188/52224/52224。
+
+## 本轮（4a67b766 之后）拼接驻留几何的 GPU oracle 补跑
+
+- c64c14ae：vsm-resident-raster（vsm-geometry-fixture.mjs）与 native-raster-triangle-count（view-geometry-packet-gpu.mjs）夹具迁 24 字驻留行 + V5 顶点块（整数 origin/u16 偏移，步长 2^-8，参考位置取同一可精确表示值，断言不变）。修前分别 FAIL（深度 0 != 0.75；4 !== 0），修后 PASS；vsm-resident-raster-timing PASS。
+- 本轮 GPU PASS：view-geometry-coverage/cluster-recovery/c/group-extent、m3、gi-sdf-world、gi-v3-world、gi-v3-trace、geometry-source-decode-v5、product-attribute-decode、geometry-reconstruction-cornell/cornellquery、vsm-n3、vsm-v4-r1、vsm-local-invalidation、vsm-receiver-aggregation、vsm-jitter-support、geometry-shadow-view、native-surface-frontend、native-phase12、native-execution-bins、m2-surface-directional-vt。
+- 仍 FAIL（待定性）：
+  - vsm-bias：WGSL unresolved call target 'vsm_sample_page'。origin/master（3677a868）engine/src 同样无 n vsm_sample_page → 非 P1-3 引起（oracle 引用已删函数）。
+  - native-surface-frontend-production：Production Surface did not encode（capture 未被 renderFrame 包装写入）；native-surface-acceptance：S3 publication did not become ready。origin/master 基线 worktree 因缺 .local 资产（"not found" JSON）无法对照，**是否 P1-3 引起未定**，下一步需定位。
+  - geometry-reconstruction-dungeon：small-02/dungeon 发布产物本地不存在（同 cornell 的 404 情形）。
+  - venice / geometry-transport：源数据缺失，按用户指示跳过（待用户提供）。
