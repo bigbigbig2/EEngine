@@ -342,6 +342,8 @@ export class GiScreen extends GiGpuOwner {
   private readonly radianceHistory: GPUTexture;
   private readonly textureHandles: ResourceHandle[] = [];
   private readonly frameWords = new Uint32Array(GI_SCREEN_ABI.frameBytes / 4);
+  /** f32 view of frameWords, built once (no per-frame view allocation). */
+  private readonly frameFloats = new Float32Array(this.frameWords.buffer);
   private readonly views = new Map<GPUTexture, GPUTextureView>();
   private groups: {
     readonly key: readonly unknown[];
@@ -353,7 +355,13 @@ export class GiScreen extends GiGpuOwner {
   private radianceValid = false;
   /** GI U1: capture state of the frame being encoded (set by encode, marked by encodeCapture). */
   private encoding: { readonly command: GPUCommandContext; captured: boolean } | null = null;
-  private captureGroup: { readonly key: readonly unknown[]; readonly group: GPUBindGroup } | null = null;
+  private captureGroup: {
+    readonly radiance: GPUTexture;
+    readonly depth: GPUTexture;
+    readonly exposure: GPUBuffer;
+    readonly layout: GPUBindGroupLayout;
+    readonly group: GPUBindGroup;
+  } | null = null;
   private previous: { readonly position: number[]; readonly forward: number[]; readonly viewProjection: Float32Array } | null =
     null;
   private submittedFrames = 0;
@@ -578,7 +586,7 @@ export class GiScreen extends GiGpuOwner {
   ): void {
     const capacity = this.capacity;
     const words = this.frameWords;
-    const floats = new Float32Array(words.buffer);
+    const floats = this.frameFloats;
     const camera = input.camera;
     const previous = this.previous ?? {
       position: [...camera.position],
@@ -710,9 +718,14 @@ export class GiScreen extends GiGpuOwner {
     if (input.depth.width !== this.capacity.width || input.depth.height !== this.capacity.height) {
       throw new Error("GI radiance capture requires the admitted internal extent");
     }
-    const key = [input.radiance, input.depth, input.exposure, pipelines.captureLayout];
     let cached = this.captureGroup;
-    if (cached === null || !key.every((value, index) => value === cached!.key[index])) {
+    if (
+      cached === null ||
+      cached.radiance !== input.radiance ||
+      cached.depth !== input.depth ||
+      cached.exposure !== input.exposure ||
+      cached.layout !== pipelines.captureLayout
+    ) {
       const group = this.device.createBindGroup({
         label: "GI/radiance capture",
         layout: pipelines.captureLayout,
@@ -724,7 +737,13 @@ export class GiScreen extends GiGpuOwner {
           { binding: C.output, resource: this.view(this.radianceHistory) }
         ]
       });
-      cached = { key, group };
+      cached = {
+        radiance: input.radiance,
+        depth: input.depth,
+        exposure: input.exposure,
+        layout: pipelines.captureLayout,
+        group
+      };
       this.captureGroup = cached;
     }
     const pass = beginNativeComputePass(command, GI_RADIANCE_CAPTURE_SCOPE, { label: "GI/radiance capture" });
