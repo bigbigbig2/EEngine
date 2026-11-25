@@ -57,3 +57,5 @@ verifies:
 - 诊断计数缓冲（默认关）实测：均值 10.9 步、P95 38、1.05 采样/步、0.27 重启；根因修正为长尾发散 + 8 角读，非重复采样。
 
 - 2026-11-25 c5f-1：miss 队列+间接 dispatch（47891d6d），242 P50 降、P95 升；oracle 同前。
+
+- 2026-11-25（c5e/c5g/c5i 诊断，sun-bounce 回归）：9715c32a PASS（红墙 E .998、R/B 1.547）；8eb04322 起红墙 E .348、R/B 3.89，地面 R/B 31.0（参考 21.0），中间 6 提交 oracle 报 GI never live 无法二分。射线类别：worldUnlit 25.8% 存 0（gi_screen.ts world_resolve），screenRadiance/worldHit 读上一帧全辐射度（含 GI，R/B 7.5/6.5，9715 体素 2.4）→ 能量缺口 + 红色重复相乘。对照（c5i，c20400cd）：worldUnlit→brick cache 红墙 E .377 R/B 4.07、地面 R/B 31.1；捕获×0.5 红墙 E .162 R/B 3.38、地面 R/B 29.8。两者都不是修复。radiance_history 是 Native Surface 全 HDR（direct+GI），没有只含直接光的来源，命中点也没有反照率来源；直接光-only 对照与"cache×反照率"需要新数据（直接光捕获或反照率图集/表面卡片），未运行。615c652f 在 master 上。
