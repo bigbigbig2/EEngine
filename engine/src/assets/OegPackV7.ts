@@ -220,10 +220,12 @@ export async function openOegPackV7(source: RangeReadablePackV6, options: OegPac
     const at = Number(u64(104)) + p * PAGE_STRIDE;
     return { firstGroup: w(at + 16), groupCount: w(at + 20), decodedBytes: w(at + 24), flags: w(at + 28) };
   });
-  // Decision 26: a groupless pack (cell pack of 0-group patch domains only) carries no vertex formats.
-  if (assetCount === 0 || rootCount === 0 || nodeCount === 0 || (formatCount === 0 && groupCount !== 0)) fail("required resident metadata table is empty");
-  for (const root of roots) if (root >= nodeCount) fail("root node index is invalid");
   const isProxy = (g: OegPackV7Group) => (g.flags & GROUP_PART_PROXY) !== 0;
+  // Decision 26 / F15: only groups with vertex data need formats; a pack whose groups are all
+  // PART_PROXY (or that has no groups) carries no vertex formats.
+  if (assetCount === 0 || rootCount === 0 || nodeCount === 0 || (formatCount === 0 && groups.some((g) => !isProxy(g))))
+    fail(`required resident metadata table is empty (${assetCount === 0 ? "assets " : ""}${rootCount === 0 ? "roots " : ""}${nodeCount === 0 ? "hierarchy " : ""}${formatCount === 0 ? "formats" : ""})`);
+  for (const root of roots) if (root >= nodeCount) fail("root node index is invalid");
   for (const g of groups) {
     if ((g.flags & GROUP_RESERVED_MUST_BE_ZERO) !== 0) fail("group reserved flag bit 6 must be zero");
     if ((g.flags & ~GROUP_COOK_MASK) !== 0) fail("group flags are invalid");
@@ -629,7 +631,7 @@ function validateQueryIndex(
     const proxy = (groups[g]!.flags & GROUP_PART_PROXY) !== 0;
     const asset = assets[owner];
     if (!asset || g < asset.groupBegin || g >= asset.groupBegin + asset.groupCount || w(at) !== groups[g]!.pageId || begin !== next ||
-      (proxy ? count !== 0 : count !== counts[g] || count === 0 || count > 128) || begin + count > nClusters || w(at + 16) >= formatCount ||
+      (proxy ? count !== 0 : count !== counts[g] || count === 0 || count > 128) || begin + count > nClusters || (proxy ? w(at + 16) !== 0 : w(at + 16) >= formatCount) ||
       w(at + 20) > 254 || w(at + 24) !== groups[g]!.flags || w(at + 56) !== 0 || w(at + 60) !== 0 || !Number.isFinite(r(at + 28)) || r(at + 28) < 0)
       fail("Invalid OEGPACK 7 query group/cluster domain");
     next += count;

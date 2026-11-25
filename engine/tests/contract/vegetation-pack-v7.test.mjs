@@ -459,6 +459,26 @@ test("OEGPACK 7 oracle: C++ and TS agree on species + cell packs and reject §3.
     assert.equal(tsMsg, "Vegetation section: assembly reserved flag bit 2 must be zero");
     assert.equal(cppLine, tsMsg);
   }
+
+  // M2-0-4 (F15): formats are required only by groups with vertex data; PART_PROXY groups use format 0.
+  const f15 = {
+    "F15 有非 PART_PROXY 组却无格式": (b, l) => l.v.setUint32(60, 0, true),
+    "F15 PART_PROXY 组 format id 非 0": (b, l) => l.v.setUint32(l.query + 128 + proxyGroups[0] * 64 + 16, 1, true)
+  };
+  for (const [name, corrupt] of Object.entries(f15)) {
+    const bytes = original.slice();
+    corrupt(bytes, layout(bytes));
+    rehash(bytes);
+    const path = join(out, `corrupt-m204-${Object.keys(f15).indexOf(name)}.oegpack`);
+    writeFileSync(path, bytes);
+    const cppMsg = cliReject(path, true);
+    assert.ok(cppMsg !== null, `C++ accepts: ${name}`);
+    const cppLine = /eengine-asset-cooker: (.*)/.exec(cppMsg)?.[1]?.trim();
+    const tsMsg = await openOegPackV7(memory(bytes), {}).then(() => null, (e) => String(e?.message ?? e));
+    console.log(`[oracle-msg] M2-0-4 ${name}\n  CPP: ${cppLine}\n  TS: ${tsMsg}`);
+    assert.ok(tsMsg !== null, `TS accepts: ${name}`);
+    assert.equal(cppLine, tsMsg, `${name}: C++ and TS reject with different text`);
+  }
 });
 
 test("M2-0-2 F8: assembly reserved flag bit 2 (former hasVoxel) must be zero", () => {
