@@ -158,3 +158,5 @@ verifies:
 - M2-0-7 `c3da908c`：实例化节点不并入部件（S1），实例访问器按类型解码（S2）。
 - M2-0-8 `dde1c229`：存储缓冲上限从布局推导，实际 `banks+10`。
 - 遗留：原生端到端 −0 读回测试；全量 test:node 未跑。
+
+- M2-0-6 `ee3dae25`：V4 golden 清单 4 场景 918 文件入 test:node 门禁；并行 cook 约 45 s；更新须 `node tools/v4-cook-golden.mjs --twice --update`。M2-0-5 端到端读回 `cecfdbbd`。
