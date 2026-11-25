@@ -8,7 +8,7 @@ import { Geometry } from "./Geometry.js";
 import type { SourceGeometry } from "../assets/SourceGeometry.js";
 import { GeometryAttribute } from "./GeometryAttribute.js";
 
-export function buildBoxMesh(
+function buildBoxMesh(
   width = 1,
   height = 1,
   depth = 1,

@@ -10,13 +10,13 @@ export function square(e: number): number {
   return e * e;
 }
 
-export function dotN(e: ArrayLike<number>, t: ArrayLike<number>, n: number): number {
+function dotN(e: ArrayLike<number>, t: ArrayLike<number>, n: number): number {
   let r = 0;
   for (let s = 0; s < n; s++) r += e[s]! * t[s]!;
   return r;
 }
 
-export function dotRange(
+function dotRange(
   e: ArrayLike<number> | { [i: number]: number },
   t: number,
   n: ArrayLike<number> | { [i: number]: number },
@@ -28,7 +28,7 @@ export function dotRange(
   return a;
 }
 
-export function axpyRange(
+function axpyRange(
   e: { [i: number]: number },
   t: number,
   n: number,
@@ -41,7 +41,7 @@ export function axpyRange(
   }
 }
 
-export function givensCs(e: number, t: number, n: { [i: number]: number }): void {
+function givensCs(e: number, t: number, n: { [i: number]: number }): void {
   if (t === 0) {
     n[0] = 1;
     n[1] = 0;
@@ -58,7 +58,7 @@ export function givensCs(e: number, t: number, n: { [i: number]: number }): void
   }
 }
 
-export function applyGivensRows(
+function applyGivensRows(
   e: { [i: number]: number },
   t: number,
   n: number,
@@ -74,7 +74,7 @@ export function applyGivensRows(
   }
 }
 
-export class SquareMatrix {
+class SquareMatrix {
   size: number;
   type: string;
   data:
@@ -189,7 +189,7 @@ export class SquareMatrix {
   }
 }
 
-export interface PointSet {
+interface PointSet {
   size(): number;
   dimension(): number;
   coord(e: number, t: number): number;
@@ -219,7 +219,7 @@ export class PointCloud implements PointSet {
   }
 }
 
-export class AffineSupport {
+class AffineSupport {
   S: PointSet;
   membership: BitSet;
   dim: number;
@@ -596,12 +596,12 @@ export class Miniball {
   }
 }
 
-export const eo = SquareMatrix;
-export const oo = PointCloud;
+const eo = SquareMatrix;
+const oo = PointCloud;
 export const io = Miniball;
 export const ao = AffineSupport;
-export const Vi = square;
-export const $i = dotN;
+const Vi = square;
+const $i = dotN;
 export const to = dotRange;
 export const no = axpyRange;
 export const ro = givensCs;

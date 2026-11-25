@@ -244,7 +244,7 @@ export class Attribute {
 
 (Attribute.prototype as { isAttribute?: boolean }).isAttribute = true;
 
-export function gatherAttributeByIndices(
+function gatherAttributeByIndices(
   e: { [i: number]: number },
   t: BinaryReader,
   n: Attribute,
@@ -262,9 +262,9 @@ export function gatherAttributeByIndices(
 
 export { inferDataTypeFromArray as dataTypeFromArray, ctorFromDataType };
 
-export const Ji = AttributeSpec;
-export const Ki = Attribute;
-export const Xi = typedArrayEquals;
-export const Mi = gatherAttributeByIndices;
-export const Yi = inferDataTypeFromArray;
-export const Zi = ctorFromDataType;
+const Ji = AttributeSpec;
+const Ki = Attribute;
+const Xi = typedArrayEquals;
+const Mi = gatherAttributeByIndices;
+const Yi = inferDataTypeFromArray;
+const Zi = ctorFromDataType;

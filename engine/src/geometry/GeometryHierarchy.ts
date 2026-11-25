@@ -5,19 +5,19 @@ import {
 } from "../assets/GeometryAssetPackage.js";
 import { vec3 } from "gl-matrix";
 
-export interface GeometryHierarchyProjection {
+interface GeometryHierarchyProjection {
   readonly cameraPosition: readonly [number, number, number];
   readonly verticalFovRadians: number;
   readonly viewportHeight: number;
   readonly maxAxisScale: number;
 }
 
-export interface GeometryHierarchySelectionOptions extends GeometryHierarchyProjection {
+interface GeometryHierarchySelectionOptions extends GeometryHierarchyProjection {
   readonly sseThreshold: number;
   readonly maxVisitedClusters?: number;
 }
 
-export interface GeometryHierarchySelection {
+interface GeometryHierarchySelection {
   readonly selectedClusterIndices: readonly number[];
   readonly selectedMeshletIndices: readonly number[];
   readonly visitedClusters: number;
@@ -30,7 +30,7 @@ export interface GeometryHierarchySelection {
  * CPU oracle for the R3 GPU traversal. It performs no allocation proportional
  * to source triangles and never reads back GPU state.
  */
-export function selectGeometryHierarchy(
+function selectGeometryHierarchy(
   asset: GeometryAssetPackage,
   options: GeometryHierarchySelectionOptions,
 ): GeometryHierarchySelection {
@@ -103,7 +103,7 @@ export function selectGeometryHierarchy(
   });
 }
 
-export function projectedGeometryErrorPixels(
+function projectedGeometryErrorPixels(
   cluster: GeometryClusterRecord,
   projection: GeometryHierarchyProjection,
 ): number {
@@ -138,7 +138,7 @@ function validateProjection(projection: GeometryHierarchyProjection): void {
   }
 }
 
-export type GeometryHierarchyFrustumPlane = readonly [number, number, number, number];
+type GeometryHierarchyFrustumPlane = readonly [number, number, number, number];
 
 interface GeometryHierarchyViewBase {
   readonly cameraPosition: readonly [number, number, number];
@@ -146,20 +146,20 @@ interface GeometryHierarchyViewBase {
   readonly frustumPlanes: readonly GeometryHierarchyFrustumPlane[];
 }
 
-export interface GeometryHierarchyPerspectiveView extends GeometryHierarchyViewBase {
+interface GeometryHierarchyPerspectiveView extends GeometryHierarchyViewBase {
   readonly kind: "perspective";
   readonly verticalFovRadians: number;
   readonly nearPlane: number;
 }
 
-export interface GeometryHierarchyOrthographicView extends GeometryHierarchyViewBase {
+interface GeometryHierarchyOrthographicView extends GeometryHierarchyViewBase {
   readonly kind: "orthographic";
   readonly verticalWorldSize: number;
 }
 
 export type GeometryHierarchyView = GeometryHierarchyPerspectiveView | GeometryHierarchyOrthographicView;
 
-export interface GeometryHierarchyInstanceReference {
+interface GeometryHierarchyInstanceReference {
   readonly asset: GeometryAssetPackage;
   readonly instanceRecordIndex: number;
   readonly geometryRecordIndex: number;
@@ -170,14 +170,14 @@ export interface GeometryHierarchyInstanceReference {
   readonly objectToWorld: ArrayLike<number>;
 }
 
-export interface GeometryHierarchyInstanceSelectionOptions {
+interface GeometryHierarchyInstanceSelectionOptions {
   readonly view: GeometryHierarchyView;
   readonly sseThreshold: number;
   readonly rootQueueCapacity?: number;
   readonly traversalQueueCapacity?: number;
 }
 
-export interface GeometryHierarchySelectedCluster {
+interface GeometryHierarchySelectedCluster {
   readonly visibleClusterSlot: number;
   readonly instanceRecordIndex: number;
   readonly geometryRecordIndex: number;
@@ -186,7 +186,7 @@ export interface GeometryHierarchySelectedCluster {
   readonly materialHandle: number;
 }
 
-export interface GeometryHierarchyRasterWork {
+interface GeometryHierarchyRasterWork {
   readonly instanceRecordIndex: number;
   readonly geometryRecordIndex: number;
   readonly meshletRecordIndex: number;
@@ -194,7 +194,7 @@ export interface GeometryHierarchyRasterWork {
   readonly materialHandle: number;
 }
 
-export interface GeometryHierarchyTraversalRoundEvidence {
+interface GeometryHierarchyTraversalRoundEvidence {
   readonly roundIndex: number;
   readonly input: number;
   readonly written: number;
@@ -204,7 +204,7 @@ export interface GeometryHierarchyTraversalRoundEvidence {
   readonly fallback: number;
 }
 
-export interface GeometryHierarchyQueueEvidence {
+interface GeometryHierarchyQueueEvidence {
   readonly capacity: number;
   readonly written: number;
   readonly attempted: number;
@@ -213,7 +213,7 @@ export interface GeometryHierarchyQueueEvidence {
   readonly fallback: number;
 }
 
-export interface GeometryHierarchyInstanceSelection {
+interface GeometryHierarchyInstanceSelection {
   readonly selectedClusters: readonly GeometryHierarchySelectedCluster[];
   readonly rasterWork: readonly GeometryHierarchyRasterWork[];
   readonly rootQueue: GeometryHierarchyQueueEvidence;
@@ -249,7 +249,7 @@ interface PreparedHierarchyInstance {
  * overflow are explicit errors; traversal pressure degrades to a renderable
  * parent without publishing a partial child group.
  */
-export function selectGeometryHierarchyInstances(
+function selectGeometryHierarchyInstances(
   instances: readonly GeometryHierarchyInstanceReference[],
   options: GeometryHierarchyInstanceSelectionOptions,
 ): GeometryHierarchyInstanceSelection {
@@ -457,14 +457,14 @@ export function selectGeometryHierarchyInstances(
 }
 
 /** Maximum exact triangle count of any legal parent/children-exclusive cut. */
-export function computeGeometryMaxCutTriangles(asset: GeometryAssetPackage): number {
+function computeGeometryMaxCutTriangles(asset: GeometryAssetPackage): number {
   if (asset.clusters.length === 0) {
     return sumMeshletTriangles(asset, 0, asset.meshlets.length, "Geometry triangle count");
   }
   return analyzeGeometryHierarchy(asset).maxCutTriangles;
 }
 
-export function computePackedMaxCutTriangles(
+function computePackedMaxCutTriangles(
   instances: readonly Pick<GeometryHierarchyInstanceReference, "asset">[],
 ): number {
   let total = 0;
@@ -474,7 +474,7 @@ export function computePackedMaxCutTriangles(
   return total;
 }
 
-export interface GeometryHierarchyWorkCapacity {
+interface GeometryHierarchyWorkCapacity {
   readonly rootTraversalCapacity: number;
   readonly traversalWorkCapacity: number;
   readonly visibleClusterCapacity: number;
@@ -490,7 +490,7 @@ export interface GeometryHierarchyWorkCapacity {
  * Cluster and RasterWork capacities are the largest legal parent/children-
  * exclusive cuts. This is preparation/tool work and is never run per frame.
  */
-export function computePackedHierarchyWorkCapacity(
+function computePackedHierarchyWorkCapacity(
   instances: readonly Pick<GeometryHierarchyInstanceReference, "asset">[],
 ): GeometryHierarchyWorkCapacity {
   assertU32(instances.length, "Hierarchy instance count");
@@ -536,7 +536,7 @@ export function computePackedHierarchyWorkCapacity(
  * their hierarchy bounds, so preparation remains O(instance count) without
  * allocating one JavaScript wrapper object per Instance.
  */
-export function computeIndexedPackedHierarchyWorkCapacity(
+function computeIndexedPackedHierarchyWorkCapacity(
   geometries: readonly GeometryAssetPackage[],
   geometryIndices: Uint32Array,
 ): GeometryHierarchyWorkCapacity {

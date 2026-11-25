@@ -23,14 +23,14 @@ import { Attribute } from "./Attribute.js";
 import { GeometryAttribute } from "./GeometryAttribute.js";
 import { Miniball, PointCloud } from "./Miniball.js";
 
-export const GeometryFlag = {
+const GeometryFlag = {
   BoundsDirty: 1
 } as const;
 
 const faceNrmScratch = new Float64Array(3);
 const faceNrmScratchNonIdx = new Float64Array(3);
 
-export function addVec3At(e: { [i: number]: number }, t: number, n: ArrayLike<number>, r: number): void {
+function addVec3At(e: { [i: number]: number }, t: number, n: ArrayLike<number>, r: number): void {
   const s = n[r + 1]!;
   const a = n[r + 2]!;
   e[t] = (e[t] ?? 0) + n[r]!;
@@ -38,7 +38,7 @@ export function addVec3At(e: { [i: number]: number }, t: number, n: ArrayLike<nu
   e[t + 2] = (e[t + 2] ?? 0) + a;
 }
 
-export function faceNormalFromTri(
+function faceNormalFromTri(
   e: { [i: number]: number },
   t: number,
   n: number,
@@ -80,7 +80,7 @@ export function faceNormalFromTri(
   e[t + 2] = A * w;
 }
 
-export function normalizeVec3At(
+function normalizeVec3At(
   e: { [i: number]: number },
   t: number,
   n: ArrayLike<number>,
@@ -96,7 +96,7 @@ export function normalizeVec3At(
   e[t + 2] = i * _;
 }
 
-export function tangentHandedness(
+function tangentHandedness(
   e: number,
   t: number,
   n: number,
@@ -110,7 +110,7 @@ export function tangentHandedness(
   return (t * a - n * s) * i + (n * r - e * a) * o + (e * s - t * r) * _ < 0 ? -1 : 1;
 }
 
-export function fallbackTangentFromNormal(
+function fallbackTangentFromNormal(
   e: number,
   t: number,
   n: number,
@@ -150,7 +150,7 @@ export function fallbackTangentFromNormal(
   s[l + 3] = u;
 }
 
-export function addScalar3At(e: { [i: number]: number }, t: number, n: number, r: number, s: number): void {
+function addScalar3At(e: { [i: number]: number }, t: number, n: number, r: number, s: number): void {
   e[t] = (e[t] ?? 0) + n;
   e[t + 1] = (e[t + 1] ?? 0) + r;
   e[t + 2] = (e[t + 2] ?? 0) + s;
