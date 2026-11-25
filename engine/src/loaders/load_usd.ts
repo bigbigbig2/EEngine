@@ -24,7 +24,7 @@ import {
 } from "./usd/usdStageRoot.js";
 import { composeLocalXform } from "./usd/usdXform.js";
 
-export type LoadUsdOptions = {
+type LoadUsdOptions = {
   fileName?: string;
   extensions?: UsdExtensionRegistry;
 };

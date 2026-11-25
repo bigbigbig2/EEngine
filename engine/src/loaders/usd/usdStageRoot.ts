@@ -6,7 +6,7 @@ import { mat4Identity, mat4Multiply, mat4RotateX, mat4Scale } from "../../core/m
 import type { Node3D } from "../../scene/Node3D.js";
 import type { UsdSpecsByPath } from "./UsdExtensionRegistry.js";
 
-export type UsdStageRootMeta = {
+type UsdStageRootMeta = {
   upAxis: string;
   metersPerUnit: number;
   needsRootXform: boolean;

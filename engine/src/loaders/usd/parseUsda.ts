@@ -8,7 +8,7 @@ import { parseUsdValue, parseXformOpOrder, stripQuotes } from "./usdAttrs.js";
 const PRIM_RE = /^(def|over|class)\s+(?:(\w+)\s+)?"([^"]+)"$/;
 const ATTR_RE = /^(?:(uniform|custom)\s+)?(\w+(?:\[\])?)\s+(.+)$/;
 
-export function stripLineComment(line: string): string {
+function stripLineComment(line: string): string {
   if (line.trim().startsWith("#usda")) return line;
   let inString = false;
   let quote: string | null = null;
@@ -34,9 +34,9 @@ export function stripLineComment(line: string): string {
   return line;
 }
 
-export const J_ = stripLineComment;
+const J_ = stripLineComment;
 
-export function indexOfEqualsOutsideQuotes(line: string): number {
+function indexOfEqualsOutsideQuotes(line: string): number {
   let inString = false;
   let quote: string | null = null;
   let escaped = false;
@@ -60,13 +60,13 @@ export function indexOfEqualsOutsideQuotes(line: string): number {
   return -1;
 }
 
-export const K_ = indexOfEqualsOutsideQuotes;
+const K_ = indexOfEqualsOutsideQuotes;
 
-export function stripBlockComments(text: string): string {
+function stripBlockComments(text: string): string {
   return text.replace(/\/\*[\s\S]*?\*\//g, "");
 }
 
-export function flattenTripleQuotedStrings(text: string): string {
+function flattenTripleQuotedStrings(text: string): string {
   const output: string[] = [];
   let cursor = 0;
   let chunkStart = 0;
@@ -99,7 +99,7 @@ export function flattenTripleQuotedStrings(text: string): string {
   return output.join("");
 }
 
-export function joinMultilineBracketValues(text: string): string {
+function joinMultilineBracketValues(text: string): string {
   const lines = text.split("\n");
   const output: string[] = [];
   let joining = false;
@@ -144,15 +144,15 @@ export function joinMultilineBracketValues(text: string): string {
   return output.join("\n");
 }
 
-export function preprocessUsdaText(text: string): string {
+function preprocessUsdaText(text: string): string {
   return joinMultilineBracketValues(flattenTripleQuotedStrings(stripBlockComments(text)));
 }
 
-export interface BraceNode {
+interface BraceNode {
   [key: string]: BraceNode | string;
 }
 
-export function parseBraceTree(text: string): BraceNode {
+function parseBraceTree(text: string): BraceNode {
   const root: BraceNode = {};
   const lines = text.split("\n");
   let pendingKey: string | null = null;
@@ -332,7 +332,7 @@ function extractLayerMeta(tree: BraceNode): Record<string, unknown> {
   return fields;
 }
 
-export interface UsdaParseResult {
+interface UsdaParseResult {
   specsByPath: UsdSpecsByPath;
 }
 
@@ -345,7 +345,7 @@ export function parseUsda(text: string): UsdaParseResult {
   return { specsByPath };
 }
 
-export const X_ = parseUsda;
+const X_ = parseUsda;
 
 export function decodeUtf8(buffer: ArrayBuffer): string {
   return new TextDecoder("utf-8").decode(new Uint8Array(buffer));

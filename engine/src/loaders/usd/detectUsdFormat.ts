@@ -4,10 +4,10 @@
 
 import { pathExtension } from "../pathUtils.js";
 
-export const USDC_MAGIC = new Uint8Array([80, 88, 82, 45, 85, 83, 68, 67]);
-export const ZIP_LOCAL_MAGIC = new Uint8Array([80, 75, 3, 4]);
+const USDC_MAGIC = new Uint8Array([80, 88, 82, 45, 85, 83, 68, 67]);
+const ZIP_LOCAL_MAGIC = new Uint8Array([80, 75, 3, 4]);
 
-export type UsdFormat = "usda" | "usdc" | "usdz";
+type UsdFormat = "usda" | "usdc" | "usdz";
 
 function startsWith(bytes: Uint8Array, magic: Uint8Array): boolean {
   if (bytes.length < magic.length) return false;

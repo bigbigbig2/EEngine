@@ -16,12 +16,12 @@ import { GeometryAttribute } from "../../geometry/GeometryAttribute.js";
 import { DataType, ctorFromDataType, type DataTypeName } from "../../texture/DataType.js";
 import type { GltfAccessor, GltfBufferView, GltfDocument, GltfPrimitive } from "./GltfLoader.js";
 
-export interface GltfAttrCacheKey {
+interface GltfAttrCacheKey {
   attribute_accessor: number;
   name: string;
 }
 
-export interface GltfGeometryBuildContext {
+interface GltfGeometryBuildContext {
   attrCache: HashMap<GltfAttrCacheKey, Attribute>;
   primJsonCache: Map<string, Geometry>;
   sourcePrimJsonCache: Map<string, SourceGeometry>;
@@ -38,7 +38,7 @@ export function createGltfGeometryBuildContext(): GltfGeometryBuildContext {
   };
 }
 
-export const GLTF_COMPONENT = {
+const GLTF_COMPONENT = {
   BYTE: 5120,
   UNSIGNED_BYTE: 5121,
   SHORT: 5122,
@@ -47,9 +47,9 @@ export const GLTF_COMPONENT = {
   FLOAT: 5126
 } as const;
 
-export const GLTF_TRIANGLES = 4;
+const GLTF_TRIANGLES = 4;
 
-export function gltfTypeItemSize(type: string): number {
+function gltfTypeItemSize(type: string): number {
   switch (type) {
     case "SCALAR":
       return 1;
@@ -66,7 +66,7 @@ export function gltfTypeItemSize(type: string): number {
   }
 }
 
-export function gltfAttributeName(semantic: string): string {
+function gltfAttributeName(semantic: string): string {
   switch (semantic) {
     case "POSITION":
       return GeometryAttribute.Position;
@@ -134,7 +134,7 @@ function typedArrayCtor(componentType: number): TypedArrayCtor {
   }
 }
 
-export interface DecodedAccessor {
+interface DecodedAccessor {
   name: string;
   itemSize: number;
   count: number;
@@ -245,7 +245,7 @@ function readComponent(view: DataView, byteOffset: number, componentType: number
   }
 }
 
-export function accessorToAttribute(
+function accessorToAttribute(
   doc: GltfDocument,
   accessorIndex: number,
   name: string,
@@ -277,7 +277,7 @@ function accessorToAttributeUncached(doc: GltfDocument, accessorIndex: number, n
   return normalizeGltfAttribute(attr);
 }
 
-export const GLTF_ATTR_TARGET_SPEC: Record<
+const GLTF_ATTR_TARGET_SPEC: Record<
   string,
   { type: DataTypeName; itemSize: number; normalized: boolean }
 > = {
@@ -387,7 +387,7 @@ function convertAttributeToTarget(
   );
 }
 
-export function normalizeGltfAttribute(e: Attribute): Attribute {
+function normalizeGltfAttribute(e: Attribute): Attribute {
   const t = GLTF_ATTR_TARGET_SPEC[e.spec.name];
   if (t === undefined) return e;
   return convertAttributeToTarget(e, t.type, t.itemSize, t.normalized);

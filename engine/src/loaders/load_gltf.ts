@@ -83,7 +83,7 @@ const DEFAULT_LOAD_GLTF_LEDGER = new WebCookBudgetLedger({
   maxWasmBytes: 512 * 1024 * 1024
 });
 
-export interface PackedGltfSource {
+interface PackedGltfSource {
   readonly geometries: readonly SourceGeometry[];
   readonly materials: readonly StandardMaterial[];
   readonly geometryIndices: Uint32Array;
@@ -96,7 +96,7 @@ export interface PackedGltfSource {
   readonly debugIds: Uint32Array;
 }
 
-export function buildPackedGltfSource(doc: GltfDocument): PackedGltfSource {
+function buildPackedGltfSource(doc: GltfDocument): PackedGltfSource {
   const textures = buildGltfTextures(doc);
   const materials = (doc.materials ?? []).map((material) => parseGltfMaterial(material, textures));
   const defaultMaterial = new StandardMaterial();
@@ -376,7 +376,7 @@ export function load_gltf(source: string | Blob, options: LoadGltfOptions = {}):
  * hierarchy and BVH generation remains the Geometry Cooker responsibility.
  */
 /** @internal Legacy oracle/tool route; not exported from the public package. */
-export async function load_gltf_packed(
+async function load_gltf_packed(
   url: string,
   { fileMap }: { fileMap?: GltfFileMap } = {}
 ): Promise<PackedGltfSource> {

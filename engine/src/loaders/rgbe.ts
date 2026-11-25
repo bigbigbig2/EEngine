@@ -4,7 +4,7 @@
 
 import { floatToHalf } from "./float16.js";
 
-export interface RgbeHeader {
+interface RgbeHeader {
   valid: number;
   string: string;
   comments: string;
@@ -16,7 +16,7 @@ export interface RgbeHeader {
   height: number;
 }
 
-export interface RgbeDecodeResult {
+interface RgbeDecodeResult {
   width: number;
   height: number;
   data: Float32Array;
@@ -26,7 +26,7 @@ export interface RgbeDecodeResult {
   type: "float32";
 }
 
-export interface RgbeDecodeHalfResult {
+interface RgbeDecodeHalfResult {
   width: number;
   height: number;
   data: Uint16Array;
@@ -175,7 +175,7 @@ function decodeRleScanlines(e: Uint8Array, width: number, height: number): Uint8
   return s;
 }
 
-export function rgbeToFloat32(src: Uint8Array, srcOff: number, dst: Float32Array, dstOff: number): void {
+function rgbeToFloat32(src: Uint8Array, srcOff: number, dst: Float32Array, dstOff: number): void {
   const s = Math.pow(2, src[srcOff + 3]! - 128) / 255;
   dst[dstOff + 0] = src[srcOff + 0]! * s;
   dst[dstOff + 1] = src[srcOff + 1]! * s;
@@ -183,7 +183,7 @@ export function rgbeToFloat32(src: Uint8Array, srcOff: number, dst: Float32Array
   dst[dstOff + 3] = 1;
 }
 
-export function rgbeToHalf(src: Uint8Array, srcOff: number, dst: Uint16Array, dstOff: number): void {
+function rgbeToHalf(src: Uint8Array, srcOff: number, dst: Uint16Array, dstOff: number): void {
   const s = Math.pow(2, src[srcOff + 3]! - 128) / 255;
   dst[dstOff + 0] = floatToHalf(Math.min(src[srcOff + 0]! * s, 65504));
   dst[dstOff + 1] = floatToHalf(Math.min(src[srcOff + 1]! * s, 65504));
@@ -212,7 +212,7 @@ function frexpMantissa(e: number, expOut: Uint8Array, expOff: number): number {
   return a;
 }
 
-export function floatRgbToRgbe(out: Uint8Array, r: number, g: number, b: number): void {
+function floatRgbToRgbe(out: Uint8Array, r: number, g: number, b: number): void {
   let s = r;
   if (g > s) s = g;
   if (b > s) s = b;
@@ -259,7 +259,7 @@ function writeRleChannel(out: number[], t: Uint8Array, n: number): void {
   }
 }
 
-export function encodeRgbe(rgba: Float32Array, width: number, height: number): ArrayBuffer {
+function encodeRgbe(rgba: Float32Array, width: number, height: number): ArrayBuffer {
   if (width < 8 || width > 32767) {
     throw new Error("RGBE_WritePixels unsupported");
   }

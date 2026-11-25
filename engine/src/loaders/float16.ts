@@ -46,7 +46,7 @@ export function halfToFloat(h: number): number {
   return s * Math.pow(2, n - 15) * (1 + r / 1024);
 }
 
-export function float32ArrayToHalf(src: Float32Array): Uint16Array {
+function float32ArrayToHalf(src: Float32Array): Uint16Array {
   const n = src.length;
   const out = new Uint16Array(n);
   for (let i = 0; i < n; i++) out[i] = floatToHalf(src[i]!);

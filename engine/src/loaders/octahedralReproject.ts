@@ -12,7 +12,7 @@ function length3(x: number, y: number, z: number): number {
   return Math.sqrt(x * x + y * y + z * z);
 }
 
-export function octahedralDecode(out: Float32Array, t: number, n: number, r: number): number {
+function octahedralDecode(out: Float32Array, t: number, n: number, r: number): number {
   let s = n;
   let a = r;
   const i = Math.abs(s);
@@ -30,11 +30,11 @@ export function octahedralDecode(out: Float32Array, t: number, n: number, r: num
   return c;
 }
 
-export function gaussian1d(sigma: number, t: number): number {
+function gaussian1d(sigma: number, t: number): number {
   return Math.exp((-t * t) / (sigma * sigma * 2));
 }
 
-export function vanDerCorput(base: number, index: number): number {
+function vanDerCorput(base: number, index: number): number {
   let n = 0;
   let r = 1;
   let s = index >>> 0;
