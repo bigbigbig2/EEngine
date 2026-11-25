@@ -94,7 +94,7 @@ export class ResidentClusterHeap {
     if (this.#destroyed) {
       throw new Error("Resident cluster heap is destroyed");
     }
-    const count = page.rows.length / 20;
+    const count = page.rows.length / RESIDENT_CLUSTER_WORDS;
     if (!Number.isInteger(count) || count < 1 || count >= this.descriptorCapacity) {
       throw new RangeError("Resident page descriptor count is invalid");
     }

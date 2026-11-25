@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { RESIDENT_GEOMETRY_WGSL, residentGeometryBanks } from "../../.test-dist/shaders/resident_geometry.js";
 
-/** Immutable G5 SoA decoder versus independent scalar f32/oct/half/sign/color
+/** Immutable G5 V5 decoder versus independent scalar f32/oct/half/sign/color
  * math. Optional streams, all banks, both tangent-sign encodings and count
  * tails are exercised without borrowing any retired frame arena decoder. */
 export async function runProductAttributeDecodeGpuOracle(device) {
   const count = 1024, banks = Array.from({ length: 4 }, () => new ArrayBuffer(131072));
-  const rows = new Uint32Array((count + 1) * 20), expected = new Float32Array(count * 20), resources = [];
+  const rows = new Uint32Array((count + 1) * 24), expected = new Float32Array(count * 20), resources = [];
   const snorm = [-32768, -32767, -24576, -1, 0, 1, 16384, 32767];
   const half = [0, 0x8000, 1, 0x3c00, 0xbc00, 0x3555, 0x7bff, 0x0400];
   const halfValue = (word) => (word & 0x8000 ? -1 : 1) * (((word >> 10) & 31) === 0 ?
@@ -17,27 +17,47 @@ export async function runProductAttributeDecodeGpuOracle(device) {
     const length = Math.hypot(x, y, z); return [x / length, y / length, z / length];
   };
   rows[0] = count + 1;
+  // Geometry ABI V5 vertex block: u16 xy @0, oct normal @4n, optional streams
+  // from 8n in mask order, u16 z, then sign (enc 1 bits after stride*n, enc 2
+  // i16 after z), wide high u16x3 last. Expected values are independent scalar math.
+  const step = -10;
   for (let id = 0; id < count; id++) {
     const bank = id & 3, base = (id >> 2) * 512, vertices = id % 7 + 1, selected = vertices - 1;
     const mask = 3 | ((id >> 2) & 60), sign = mask & 4 ? (id & 1 ? 1 : 2) : 0;
-    rows.set([bank, base, 0, vertices | 256, mask | (sign << 6)], (id + 1) * 20);
+    const wide = id % 5 === 0;
+    const optional = [4, 8, 16, 32].filter((bit) => mask & bit).length;
+    const zOffset = 8 + optional * 4, stride = zOffset + 2 + (sign === 2 ? 2 : 0);
+    const offset = [(id * 977) & 0xffff, (id * 131 + 7) & 0xffff, (id * 61 + 3) & 0xffff];
+    const high = wide ? [id & 0x3f, (id >> 3) & 0x1f, 1] : [0, 0, 0];
+    const full = offset.map((value, axis) => value + high[axis] * 65536);
+    const quantized = [id * 37 - 100000, -id * 11, id * 5];
+    const origin = quantized.map((value, axis) => value - full[axis]);
+    const row = (id + 1) * 24;
+    rows.set([bank, base, 0, vertices | 256, mask | (sign << 6)], row);
+    rows[row + 11] = wide ? 32 : 0;
+    origin.forEach((value, axis) => { rows[row + 20 + axis] = value >>> 0; });
+    rows[row + 23] = step >>> 0;
     const bytes = new DataView(banks[bank]), at = id * 20;
-    const position = [Math.fround(id / 7 - 100), Math.fround(-id / 13), Math.fround(id / 8)];
-    position.forEach((value, axis) => bytes.setFloat32(base + (axis * vertices + selected) * 4, value, true));
-    expected.set([...position, 0], at);
+    bytes.setUint16(base + selected * 4, offset[0], true);
+    bytes.setUint16(base + selected * 4 + 2, offset[1], true);
+    bytes.setUint16(base + zOffset * vertices + selected * 2, offset[2], true);
+    if (wide) {
+      const highAt = base + vertices * stride + (sign === 1 ? Math.ceil(vertices / 8) : 0) + selected * 6;
+      high.forEach((value, axis) => bytes.setUint16(highAt + axis * 2, value, true));
+    }
+    expected.set([...quantized.map((value) => Math.fround(value * 2 ** step)), 0], at);
     const nx = snorm[id & 7], ny = snorm[(id >> 3) & 7];
-    bytes.setInt16(base + vertices * 12 + selected * 4, nx, true);
-    bytes.setInt16(base + vertices * 12 + selected * 4 + 2, ny, true);
+    bytes.setInt16(base + vertices * 4 + selected * 4, nx, true);
+    bytes.setInt16(base + vertices * 4 + selected * 4 + 2, ny, true);
     expected.set([...oct(nx, ny), 0], at + 4);
-    let stream = 16;
+    let stream = 8;
     if (mask & 4) {
       const tx = snorm[(id + 3) & 7], ty = snorm[((id >> 3) + 5) & 7];
       bytes.setInt16(base + vertices * stream + selected * 4, tx, true);
       bytes.setInt16(base + vertices * stream + selected * 4 + 2, ty, true); stream += 4;
-      const signAt = base + vertices * (16 + [4, 8, 16, 32].filter((bit) => mask & bit).length * 4);
       let value;
-      if (sign === 1) { bytes.setUint8(signAt + Math.floor(selected / 8), id & 2 ? 1 << (selected & 7) : 0); value = id & 2 ? -1 : 1; }
-      else { const packed = snorm[(id >> 1) & 7]; bytes.setInt16(signAt + selected * 2, packed, true); value = Math.max(-1, packed / 32767); }
+      if (sign === 1) { bytes.setUint8(base + vertices * stride + Math.floor(selected / 8), id & 2 ? 1 << (selected & 7) : 0); value = id & 2 ? -1 : 1; }
+      else { const packed = snorm[(id >> 1) & 7]; bytes.setInt16(base + (zOffset + 2) * vertices + selected * 2, packed, true); value = Math.max(-1, packed / 32767); }
       expected.set([...oct(tx, ty), value], at + 8);
     } else expected.set([1, 0, 0, 1], at + 8);
     for (let uv = 0; uv < 2; uv++) {
