@@ -1045,7 +1045,10 @@ fn gi_probe_sample(slot: u32, tile: vec2u, ray: u32, normal: vec3f) -> vec4f {
   let z = 1.0 - uv.x;
   let r = sqrt(max(0.0, 1.0 - z * z));
   let direction = gi_basis(normal) * vec3f(r * cos(TAU * uv.y), r * sin(TAU * uv.y), z);
-  return vec4f(direction, 1.0 / max(36.0 * gi_strata_pdf(setup, row * 6u + column), 1e-6));
+  // R3 S5: the strata pdf mixes in half uniform (probe_setup), so a cell's pdf is at
+  // least 0.5 / 36 and the weight at most 2; the floor states that bound instead of
+  // 1e-6 (weight up to 2.8e4), so a degenerate pdf cannot become a firefly.
+  return vec4f(direction, 1.0 / max(36.0 * gi_strata_pdf(setup, row * 6u + column), 0.5));
 }
 
 // Drawn ray of this trace (rays[gi_ray_count() + index] = (direction, -weight), written
@@ -1074,7 +1077,14 @@ fn gi_ray_seed(index: u32) -> u32 {
 
 fn gi_store_ray(index: u32, radiance: vec3f, ray_class: f32) {
   // w > 0 marks a traced ray; its value is the GI_SCREEN_RAY_CLASS (diagnostics).
-  rays[index] = select(vec4f(0.0, 0.0, 0.0, ray_class), vec4f(radiance, ray_class), gi_finite(radiance));
+  if (gi_finite(radiance)) {
+    rays[index] = vec4f(radiance, ray_class);
+    return;
+  }
+  // R3 S5: a non-finite radiance is culled, not counted black: the ray keeps its class
+  // but its drawn weight becomes 0, so project leaves it out of every estimator.
+  rays[index] = vec4f(0.0, 0.0, 0.0, ray_class);
+  rays[gi_ray_count() + index].w = 0.0;
 }
 
 // W8: this frame's raw grid from the previous one (gi_reprojected_probe); one lane
@@ -1426,10 +1436,16 @@ fn project(@builtin(global_invocation_id) id: vec3u) {
     }
     // Importance weights 1 / (36 pdf) (W6 S4b): the ray mean and every sum below are
     // estimators of hemisphere integrals with the trace's strata pdf.
+    // R3 S5: culled rays (weight 0, gi_store_ray) leave the sample count.
+    var samples = 0.0;
+    for (var ray = 0u; ray < GI_RAYS; ray++) {
+      samples += select(0.0, 1.0, gi_drawn_ray(id.x * GI_RAYS + ray).w > 0.0);
+    }
+    samples = max(samples, 1.0);
     var mean = vec3f(0.0);
     for (var ray = 0u; ray < GI_RAYS; ray++) {
       let sample = rays[id.x * GI_RAYS + ray];
-      mean += sample.xyz * gi_drawn_ray(id.x * GI_RAYS + ray).w / f32(GI_RAYS);
+      mean += sample.xyz * gi_drawn_ray(id.x * GI_RAYS + ray).w / samples;
     }
     // GI world V4: every ray has an outcome (a pending brick is traced one level
     // coarser), so no ray is replaced and every ray counts towards the visibility.
@@ -1442,7 +1458,7 @@ fn project(@builtin(global_invocation_id) id: vec3u) {
       let up = sh_basis(d);
       let down = sh_basis(d - 2.0 * dot(d, n) * n);
       for (var i = 0u; i < 9u; i++) {
-        probe.sh[i] += vec4f((sample.xyz * up[i] + mean * down[i]) * (TAU / f32(GI_RAYS) * drawn.w), 0.0);
+        probe.sh[i] += vec4f((sample.xyz * up[i] + mean * down[i]) * (TAU / samples * drawn.w), 0.0);
       }
       // Cosine-weighted visibility = sum(w cos v) / sum(w cos); a cached ray brings
       // the sky visibility of its brick.
