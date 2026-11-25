@@ -11,6 +11,25 @@
 
 const entries = [
   Object.freeze({
+    name: "gi-b0-world-field",
+    file: "engine/tests/oracle/gi-b0-world-field-gpu.mjs",
+    entry: "runGiB0WorldFieldGpu",
+    allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/"],
+    requiredFeatures: ["timestamp-query"],
+    timeoutMs: 120000,
+    description:
+      "Validation-only GI B0 query, offscreen hit lighting, World snapshot, low-rate gather and surface-aware composition."
+  }),
+  Object.freeze({
+    name: "gi-b0-sparse-trace",
+    file: "engine/tests/oracle/gi-b0-sparse-trace-gpu.mjs",
+    entry: "runGiB0SparseTraceGpu",
+    allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs: 120000,
+    description:
+      "Validation-only GI B0 sparse brick traversal: exact first crossings, thin edges, scoped clear vs escape, missing pages, and bounded refinement against independent triangle reference."
+  }),
+  Object.freeze({
     name: "gi-screen-shaders",
     file: "engine/tests/oracle/gi-screen-gpu.mjs",
     entry: "runGiScreenShaderGpu",

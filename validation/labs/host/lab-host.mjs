@@ -44,12 +44,22 @@ export function giStartupPlugin() {
   } };
 }
 
+function giB0DisableUnconsumedCards() {
+  return { name: "gi-b0-no-card-capture", enforce: "pre", transform(code, id) {
+    if (!id.split("?")[0].endsWith("/render/gi/GiCardCapture.ts")) return;
+    const entry = "    const cards = planGiCardCapture(this.cache.cards);";
+    if (code.split(entry).length !== 2) throw new Error("GI card capture changed; revalidate the B0 isolation diagnostic");
+    return code.replace(entry, "    const cards = planGiCardCapture([]);");
+  } };
+}
+
 /**
  * Vite profiles. Vite hashes plugin names into its dependency cache, so each plugin
  * set keeps its own cacheDir; sharing one directory re-optimises on every switch.
  */
 export const PROFILES = Object.freeze({
   "gi-visual": () => ({ plugins: [giStartupPlugin()], cacheDir: resolve(root, "examples/node_modules/.vite-gi-visual") }),
+  "gi-b0-no-cards": () => ({ plugins: [giStartupPlugin(), giB0DisableUnconsumedCards()], cacheDir: resolve(root, "examples/node_modules/.vite-gi-b0-no-cards") }),
   plain: () => ({ plugins: [] })
 });
 

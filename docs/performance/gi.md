@@ -11,6 +11,33 @@ verifies:
 
 口径规则见 [性能基线入口](README.md)。
 
+## B0 几何纵切
+
+- 基于 `a5c5f969` 的工作树，Chrome `158.0.8127.38`，硬件适配器 NVIDIA Turing，core WebGPU（设备每阶段 8 个 storage buffer，kernel 用 5 个、每组 64 lanes，无原子）。运行 `node tools/gpu-oracle.mjs gi-b0-sparse-trace --json`，本地原始报告为 `.local/validation/gi-b0/sparse-trace.json`；报告附宿主与测试构建指纹。
+- 526 条合成射线命中 82、有限 clear 2、escape 436、预期 unknown 6；追加 1 条容量压力、2 条重叠身份和 7 条 cooked 对照全部符合独立三角形参考或预注册的保守拒绝。主批次用 90,144 B GPU buffer（含 readback）；单射线观测上界 17 步、3 次细化，对照配置上限 128 步、8 次细化。`t` 与三角形参考的绝对容差为 20 µm，仅用于小盒内的 f32 运算，不是生产几何误差合同。
+- 真实 Cook 使用项目 portable WASM、一个 opaque 资产的重复放置/非均匀缩放和一个未提供遮罩覆盖的 MASK 资产。认证读取 1 个 mip0 页（65,536 B，94 个砖；2,408 次查样）。候选 CPU 重采样到有限测试盒，GPU 在必要时细化到解析面。MASK 会保守拒绝整格，被它碰到的邻近无遮挡射线也可能未知；这不是生产覆盖或生产取材的证明。
+- 这里是命中分类与工作量证据，**没有 GPU 时间戳、Sponza 帧基线或生产内存峰值**；下面的方案 S 数据仍是历史观测。
+
+## B0 端到端与实景校准
+
+**验证侧 GPU。** `node tools/gpu-oracle.mjs gi-b0-world-field --json`，原始输出 `.local/validation/gi-b0/world-field.json`。NVIDIA Turing、Chrome 158，使用 API 时间戳，主/追加 World 查询上界分别为 8,192 / 40,960，近程连接最多 1,024 条、2.5 m、32 步/条。实测红墙 3,072 条主射线、555 条照明可见性查询、峰值约 1.51 MiB（包含测试 readback）。离屏接收点场景线性 D 为 `(0.14701, 0.11886, 0.11718)`，独立单反弹 CPU 为 `(0.14675, 0.11887, 0.11721)`。同格移动并换中性材质，旧 epoch 拒绝，下一快照恢复并去除色偏；同 serial 的两个 View 读同一份快照，重试与中止无提前发布。
+
+| 固定窗口判例 | GPU 同侧 D / CPU | 粗方向距离矩跨墙 | 最小距离跨墙 | 短程查询跨墙 |
+| --- | --- | --- | --- | --- |
+| 封闭 | 0.05678 / 0.05377 | 拒绝；无距离门控误接受 | 拒绝 | 拒绝 |
+| 0.25 m 窄窗 | 0.07611 / 0.07242 | 窗中心误拒 | 误拒 | 接受 |
+| 0.75 m 开口 | 0.18059 / 0.18622 | 窗外遮挡误接受 | 挡住窗外，也误拒中心 | 接受中心、拒绝窗外 |
+
+- `64×64` 交错表面夹具中，2×2 采样支持 4,096/4,096 个像素，4×4 支持 2,048/4,096，未以跨面插值掩盖缺失。相同几何的小盒压力下，1,024 条短程查询 8 次 GPU 时间为 0.012–0.018 ms；这是 **替代 pass 的小样本计时**，没有场景级多材质、VT、显存和整帧增量资格。真实 WASM Cook 的半开 MASK 资产读 2 个认证页（97,792 B），测试一条被挡、一条透过；命中精化用解析覆盖，不能代替生产材质求值。
+- 同一 Sponza 源重烘焙 OEGPACK 7，Release ID `650d93f5ef91060593eb48e87efb59d5214c864c908de26e51095db7d7b6a8d7`。GTX 1650 Ti / Chrome `158.0.8127.38` / 1920×1080 / DPR 1 / 128 stepped frames，33.33 ms 步长。原样 GI-on 无法取基线：`GI/world compose and screen probes` 抛 `Native raster coverage requires a scalar alpha output`（`.local/validation/gi-b0/baseline-v7.err`）。隔离诊断只跳过无消费者的卡片绘制，保留现役世界与屏幕 GI；原样工作树没有修改该路径。
+
+| Sponza 路段 | 冷会话原样 GI-off P50 / P95 | 隔离诊断 GI-on P50 / P95 | 同诊断会话 GI-off P50 / P95 | 配对 P95(on − off) |
+| --- | ---: | ---: | ---: | ---: |
+| Arcade | 7.84 / 8.22 ms | 36.85 / 45.98 ms | 19.24 / 20.13 ms | 26.77 ms |
+| Atrium | 19.65 / 20.32 ms | 55.40 / 59.92 ms | 19.76 / 20.69 ms | 40.35 ms |
+
+- 原始 `summary.json` 位于 `.local/audit/gi-world-v4/2026-11-25T15-50-57.745Z-walk-timing/` 和 `2026-11-25T15-58-52.200Z-walk-timing/`；隔离复测含启动后稳定时刻、步号配对与实时时间。GI-on D 支持比例 96.9%（D texel 分母，不是几何覆盖率），稳定取样约 18 s（含 90 帧暖机，不是首个 D）。原样冷 GI-off 与诊断会话后段 GI-off 有状态差异，**不跨会话相减**。两次隔离 run 的 `world_resolve` 仍支配 GI 的热点；中庭原样 off 已超 16.667 ms，因此不给目前设备/表现档假设正的 60 FPS GI 余量。
+
 ## 2. GI 方案 S（GTX 1650 Ti，1920×1080，DPR 1，静止机位，128 帧 GPU 时间戳窗口）
 
 ### 2.1 W6 基线（S1 门禁 `2026-11-20T10-51-02.469Z-s1-baseline`，提交 `982ef3e8` 的工作树）

@@ -10,6 +10,8 @@
 // Output .local/audit/gi-world-v4/<UTC>-walk-timing/summary.json.
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
+import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import { openLab } from "../host/lab-host.mjs";
 
 const args = process.argv.slice(2);
@@ -33,12 +35,42 @@ const stats = (values) => {
   return { p50: v[Math.floor(v.length / 2)], p95: v[Math.min(v.length - 1, Math.floor(v.length * 0.95))], max: v.at(-1) };
 };
 const summary = { frames, dt, walks: {} };
+const calibration = args.includes("--b0-calibration");
+const offOnly = args.includes("--b0-off-only");
+const noCards = args.includes("--b0-no-cards-diagnostic");
+if (offOnly && (!calibration || args.includes("--realtime"))) {
+  throw new Error("--b0-off-only requires --b0-calibration and cannot run a GI-on realtime walk");
+}
+if (noCards && (!calibration || offOnly)) {
+  throw new Error("--b0-no-cards-diagnostic requires GI-on calibration; it is not a production measurement");
+}
 let lab;
 try {
   // ------------------------------------------------------------ load (the only one)
-  lab = await openLab({ folder: "sponza", port, chrome: option("chrome", "C:/Program Files/Google/Chrome/Application/chrome.exe"), headed: args.includes("--headed") });
+  lab = await openLab({ folder: "sponza", port, chrome: option("chrome", "C:/Program Files/Google/Chrome/Application/chrome.exe"), headed: args.includes("--headed"),
+    ...(noCards ? { profile: "gi-b0-no-cards", host: "off" } : {}) });
   const page = lab.page;
   await page.setViewportSize({ width: 1920, height: 1080 });
+  if (calibration) {
+    const identityFiles = [
+      ".local/assets/sponza/release.json",
+      "engine/src/shaders/gi/gi_screen.ts",
+      "engine/src/shaders/gi/gi_trace.ts",
+      "engine/src/shaders/native/native_surface.ts",
+      "engine/src/render/gi/GiCardCapture.ts",
+      "validation/labs/host/lab-host.mjs",
+      "validation/labs/gi-visual/walk-timing.mjs",
+      "validation/labs/gi-visual/closure-page.mjs"
+    ];
+    summary.identity = {
+      head: execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim(),
+      source: Object.fromEntries(await Promise.all(identityFiles.map(async (file) => [file,
+        createHash("sha256").update(await readFile(resolve(root, file))).digest("hex")]))),
+      browser: lab.chromeVersion,
+      variant: noCards ? "diagnostic-no-card-draws" : offOnly ? "production-gi-off" : "production",
+      input: { width: 1920, height: 1080, renderScale: 1 }
+    };
+  }
   const pageErrors = [];
   page.on("pageerror", (error) => pageErrors.push(String(error)));
   page.on("console", (message) => {
@@ -52,7 +84,7 @@ try {
   if (args.includes("--trace-stats")) {
     await page.addInitScript(() => { globalThis.__EENGINE_GI_TRACE_STATS__ = true; });
   }
-  await page.goto(`${lab.origin}/integrated/sponza/?performanceCapture=1&renderScale=1`, { waitUntil: "domcontentloaded", timeout: 180000 });
+  await page.goto(`${lab.origin}/integrated/sponza/?performanceCapture=1&renderScale=1${offOnly ? "&gi=0" : ""}`, { waitUntil: "domcontentloaded", timeout: 180000 });
   const loadStarted = Date.now();
   for (;;) {
     const state = await page.evaluate(() => ({ report: window.sponzaDemo?.report?.() ?? null, devtools: !!window.rendererDevTools }));
@@ -63,7 +95,8 @@ try {
   }
   const fs = (path) => `/@fs/${root.replaceAll("\\", "/")}/${path}`;
   const installed = await page.evaluate(async (u) => (await import(u)).install(), fs("validation/labs/gi-visual/page.mjs"));
-  if (installed.gi?.enabled !== true) throw new Error(`example GI is ${installed.gi?.enabled}, expected true`);
+  if (installed.gi?.enabled !== !offOnly) throw new Error(`example GI is ${installed.gi?.enabled}, expected ${!offOnly}`);
+  if (calibration) summary.giSettings = installed.gi;
   // The adapter the page actually got. On hybrid laptops Chrome can hand WebGPU the
   // integrated GPU (lab-host passes --force-high-performance-gpu); every number of
   // this session would then describe the wrong GPU. --any-adapter skips the check.
@@ -87,13 +120,29 @@ try {
   const gv = (name, ...params) => page.evaluate(({ name, params }) => window.giVisual[name](...params), { name, params });
   const closure = (name, ...params) => page.evaluate(({ name, params }) => window.giClosure[name](...params), { name, params });
   log("ready", { ms: Date.now() - loadStarted, gi: installed.gi });
-  await gv("settle", { frames: 90 });
+  summary.firstKnown = await gv("settle", { frames: 90, needGi: !offOnly });
+  if (calibration) {
+    summary.onDiffuse = await gv("d");
+    if (!offOnly && !(summary.firstKnown?.known && summary.onDiffuse?.supportedFraction > 0 && summary.onDiffuse?.meanLuminance > 0)) {
+      summary.onQualificationFailure = {
+        reason: "no-qualified-diffuse-product",
+        settle: summary.firstKnown,
+        diffuse: summary.onDiffuse,
+      };
+    }
+    if (offOnly && summary.onDiffuse !== null) throw new Error("GI-off unexpectedly retained a diffuse producer");
+    summary.device = await page.evaluate(() => {
+      const device = window.rendererDevTools.inspectRenderer().device;
+      return { features: [...device.features], storageBuffers: device.limits.maxStorageBuffersPerShaderStage,
+        userAgent: navigator.userAgent, dpr: devicePixelRatio };
+    });
+  }
   summary.source = await gv("sourceAudit");
   log("source", summary.source);
 
   for (const name of walks) {
     await closure("walkPose", name);
-    await gv("settle", { frames: 90 });
+    await gv("settle", { frames: 90, needGi: !offOnly });
     const t = await closure("walkTiming", name, frames, dt);
     if (args.includes("--trace-stats")) {
       const traceStats = await closure("traceStats");
@@ -118,7 +167,7 @@ try {
   // GPU frame time of the same stepped walks with GI off on the same page: the
   // real-time ratio below is capped by vsync once GI off reaches the refresh rate,
   // the GPU command span is not.
-  if (args.includes("--gi-off")) {
+  if (!offOnly && args.includes("--gi-off")) {
     summary.giOff = {};
     await gv("setGi", false);
     for (const name of walks) {
@@ -127,6 +176,14 @@ try {
       const t = await closure("walkTiming", name, frames, dt);
       summary.giOff[name] = { command: stats(t.commandMs), commandMs: t.commandMs };
       const on = summary.walks[name].command;
+      if (calibration) {
+        const matching = summary.walks[name].commandMs;
+        if (matching.length !== t.commandMs.length || matching.length !== frames ||
+            matching.some((value, index) => !Number.isFinite(value) || !Number.isFinite(t.commandMs[index]))) {
+          throw new Error(`Cannot pair baseline timing series for ${name}`);
+        }
+        summary.giOff[name].pairedDelta = stats(matching.map((value, index) => value - t.commandMs[index]));
+      }
       log("gi-off", { name, command: stats(t.commandMs),
         offOverOnP50: +(stats(t.commandMs).p50 / on.p50).toFixed(3), offOverOnP95: +(stats(t.commandMs).p95 / on.p95).toFixed(3) });
     }
@@ -152,8 +209,12 @@ try {
       log("realtime-ratio", { name, onOverOff: +ratio.toFixed(3) });
     }
   }
+  if (calibration && pageErrors.length) {
+    throw new Error(`B0 baseline page failed: ${pageErrors.slice(0, 3).join("; ")}`);
+  }
   await writeFile(resolve(out, "summary.json"), JSON.stringify(summary, null, 2));
   log("done", { out });
+  if (summary.onQualificationFailure) process.exitCode = 1;
 } finally {
   await lab?.close?.();
 }
