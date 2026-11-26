@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { triangleProductFixture, deepProductFixture } from "../helpers/geometry-product-fixture.mjs";
 import { GeometryGroupReadiness } from "../../.test-dist/gpu/GeometryGroupReadiness.js";
-import { geometryTraversalPlan } from "../../.test-dist/render/GeometryTraversalPlan.js";
+import { geometryTraversalPlan, geometryTraversalQueueBounds } from "../../.test-dist/render/GeometryTraversalPlan.js";
 import { GeometryTraversalPlanPages } from "../../.test-dist/render/GeometryTraversalPlanPages.js";
 
 function fixture(count = 65, factory = triangleProductFixture) {
@@ -25,7 +25,9 @@ function emitted(pages, nodeCapacity = 16) {
       const local = index * 4 - owner.offset;
       seeds.push(...owner.plan.seeds.subarray(local, local + 4));
     }
-    assert(batch.nodeBound <= nodeCapacity, "a batch's roots fit one node queue wave");
+    // A single asset wider than a queue keeps its own batch (the GPU still counts drops).
+    assert(batch.nodeBound <= nodeCapacity || batch.count === 1, "a batch's static node wave fits the queue");
+    assert(batch.groupBound <= nodeCapacity || batch.count === 1, "a batch's static group queue fits");
     assert(batch.count <= nodeCapacity);
     assert(batch.upperBound <= 128, "the reported static bound is clipped to the ref capacity");
   }
@@ -122,6 +124,30 @@ test("page growth relocates and reuploads later seeds, while holes never become 
   assert.equal(pages.pages[1].plan.seeds.length, 0);
   assert.deepEqual(Array.from(emitted(pages)).filter((_, index) => index % 4 === 0),
     [0, 1, 2, 3, 8, 9, 10, 11]);
+});
+
+test("static queue bounds cover first and recovery waves and split batches before any queue overflows", () => {
+  const { inputs } = fixture(9, () => deepProductFixture(20));
+  const bound = geometryTraversalQueueBounds(inputs[0].asset);
+  // The first pass is at most 2 wide here, but a recovery pass may re-enter every
+  // rejected node together: the 20 terminal leaves and the deepest node form an
+  // antichain of 21 entered at wave 0. Every group node is one group task.
+  assert.equal(bound.wave, 21);
+  assert.equal(bound.groups, 21);
+  const plan = geometryTraversalPlan(inputs, 128, 64);
+  assert.equal(plan.batches.reduce((sum, batch) => sum + batch.count, 0), 9);
+  for (const batch of plan.batches) {
+    assert(batch.nodeBound <= 64 && batch.groupBound <= 64 && batch.upperBound <= 128);
+  }
+  // Three instances (3 × 21 = 63) fill each 64-entry queue, so exactly 3 batches.
+  assert.equal(plan.batches.length, 3);
+  // Without the wave/group certificate the roots alone (9) would fit one batch.
+  assert.equal(plan.nodeBound, 9);
+  // Paged plans merge adjacent pages only while all three bounds fit.
+  const pages = new GeometryTraversalPlanPages(inputs, 128, 64, 2);
+  pages.update();
+  assert(pages.batches.every((batch) => batch.nodeBound <= 64 && batch.groupBound <= 64 && batch.upperBound <= 128));
+  assert.deepEqual(emitted(pages, 64), plan.seeds);
 });
 
 test("deep forests keep whole roots: every spatial leaf is reachable exactly once", () => {

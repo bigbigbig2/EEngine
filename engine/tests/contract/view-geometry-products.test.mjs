@@ -44,7 +44,7 @@ test("ABI5 retains full instance identity and resident identity independently of
   assert.throws(() => encodeVisibilityKey(0, 1, 128), RangeError);
 });
 
-test("effective capacity includes the candidate map, restores on abort and keeps every seed in one batch", () => {
+test("effective capacity includes the candidate map, restores on abort and splits batches before the ref queue overflows", () => {
   const { descriptor } = triangleProductFixture();
   const readiness = new GeometryGroupReadiness(descriptor);
   assert.equal(readiness.traversal.counts[0], 0);
@@ -61,11 +61,11 @@ test("effective capacity includes the candidate map, restores on abort and keeps
     128
   );
   assert.equal(plan.clusterBound, 130);
-  // The ref queue no longer splits batches: the GPU counts actual refs and a
-  // full queue drops and reports the tail instead of the CPU pre-splitting.
+  // G1: a batch closes before its static ref bound exceeds the ref queue, so no
+  // camera can make the GPU drop refs; seeds stay in order across batches.
   assert.deepEqual(
-    plan.batches.map((batch) => batch.upperBound),
-    [128]
+    plan.batches.map((batch) => [batch.count, batch.upperBound]),
+    [[128, 128], [2, 2]]
   );
   assert.deepEqual(
     Array.from({ length: 130 }, (_, i) => plan.seeds[i * 4]),

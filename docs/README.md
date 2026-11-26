@@ -26,6 +26,7 @@ verifies:
 - [植被执行计划](workstreams/vegetation.md) · [多尺度植被设计](design/eengine-vegetation-multiscale-2026-11.md) · [日志](workstreams/vegetation-log.md)
 - [材质 PSO 冷编译](workstreams/pso-cold-compile.md) · [日志](workstreams/pso-cold-compile-log.md)
 - [虚拟几何流送](workstreams/geometry-streaming-convergence.md) · [设计](design/eengine-geometry-streaming-convergence-2026-11.md)
+- [View Geometry 遍历容量](workstreams/view-geometry-capacity.md)
 
 ## 3. 历史与参考
 

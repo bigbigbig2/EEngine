@@ -20,6 +20,7 @@ verifies:
 | GI（含计时注意、画质定量） | [gi.md](gi.md) |
 | 材质 PSO 冷编译 | [pso.md](pso.md) |
 | 植被（Pine、OEGPACK 7） | [vegetation.md](vegetation.md) |
+| View Geometry 遍历容量 | [view-geometry.md](view-geometry.md) |
 | 体积云 | [clouds.md](clouds.md) |
 
 ## 3. 历史数据
