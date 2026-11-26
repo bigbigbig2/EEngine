@@ -89,6 +89,37 @@ verifies:
 
 结论：tile 聚合把访问节点从随源实例增长改为随 tile 增长（无截断区间斜率约为逐株的 1%），但冻结配方在可判档的覆盖形状误差约为 D25 负例的 2 倍，可重复失败；30k 起逐株参考自身截断，Q 不适用，`60k/120k` 的 tile 能量比 `1.56/4.70` 是参考缺几何，不作候选证据。画质已否决，正式计时记“不适用”。光视图本协议下投射工作为 0，不构成阴影成本对照。
 
+## V0b S1 判定器与阴影前置验证（2026-11-27）
+
+同机（RTX 2060 SUPER）、同 Chrome 与渲染档；原始证据与记录 `.local/validation/vegetation-v0b-s1-20261127/`（`s1a-lod-anchor.md`、`s1b-phase-dependence.md`、`s1c-vsm-invalidation.md`）。非合格计时。
+
+| 验证 | 观察 | 含义 |
+| --- | --- | --- |
+| S1a 生产 LOD 锚点：同一 A，SSE 1 对 SSE 4，前光，256 相位 | Pine 选中簇 735 → 428；现行门 `E/N` 4.2–12.0，6 档中 5 档失败（仅 224 px 过）。阔叶几何有差异的 4 档 `E/N` 3.1–8.2 全失败；80/48 px 两档 LOD 相同，E=0。Pine SSE4 能量 `112/80/48 px` 为 `0.953/0.928/0.825` | 现行形状门拒绝引擎自己的 LOD，判的是“可否区分”而非画质；小尺寸能量损失是现役 LOD 的覆盖缺陷线索 |
+| S1b 相位依赖：Pine C50 背光，64 对 256 相位参考 | C50 自身 E 几乎不变（48 px：0.0763 / 0.0780），N 从 0.0499 降到 0.0218，`E/N` 1.53 → 3.58 | 门槛随参考积分精度收紧 |
+| S1c VSM 失效：15k 逐株，`invalidateVsmPages()` | 稳态帧光视图选中簇 0、GPU 5.9–6.3 ms；失效后 4 帧光视图选中约 26.6 万簇、峰值波 65,257、无截断，GPU 246 / 55 / 48 / 264 ms | S 线光视图 0 工作是缓存命中；阴影重建成本此前未计入任何对照 |
+
+## V0b 判定器 v2 校准与 R 线重判（2026-11-27，CPU）
+
+入口 `validation/labs/pine-forest/v0-q-metric.mjs`（qMetricVersion 2）。能量/亮度 `0.95–1.05` 冻结不变；形状门 `E_σ ≤ max(3N_σ, E_lod,σ)`，σ ∈ {1, 2, 4} px 全部满足。`E_lod` 为同一 A 在 SSE 4 对 SSE 1 的误差（256 相位）。参考是与候选同条件（SSE 4、同相位数）的生产 A 种子对。负例为 B25（删除）与前光 T1（1 px 平移）/ R15（绕竖轴 15°）。锚点与负例在 `.local/validation/vegetation-v0b-anchor-20261127/`，重判在 `.local/validation/vegetation-v0b-rejudge-20261127/`（`rejudge-report.md`、`summary.json`）。
+
+| 判定器资格 | 适用档 | 不适用原因 |
+| --- | --- | --- |
+| Pine 前光 | 112–320 px | 48/80：生产 LOD 锚点能量 0.825/0.928 出带 |
+| Pine 背/顶光 | 160–320 px | ≤112：锚点出带（背光 112 另有 A/A 亮度出带） |
+| 阔叶三光向 | 48–320 px 全部 | — |
+
+前光 36 个（物种 × 尺寸 × σ）负例格里形状门抓到 35 个；漏掉的 Pine 48 px σ=4 R15 落在锚点不合格、本就不适用的档。适用档内全部负例判失败。
+
+| 候选 | Pine（适用档） | 阔叶 |
+| --- | --- | --- |
+| C50（原批准） | 三光向全部合格，最差 E/门限 0.91 | 全档失败（能量/亮度出带） |
+| C75（超集线索） | 320 px 在门限 1.0–1.1 附近，重复一致，属边界；其余合格 | 全档失败 |
+| B50 / C25 / CA50 / CA50g | 仅 112–160 px 部分合格，224/320 失败 | 全档失败 |
+| BA50 | 基本失败 | 全档失败 |
+
+结论：Pine R 线出口由“可证否决”改为**缩小范围**，C50 在前光 112–320 px、背/顶光 160–320 px 同画质；更小尺寸判定器不适用，根因是现役簇 LOD 自身丢覆盖（几何 owner 线索）。合成阔叶仍为**可证否决**，误差来自轮廓/能量，判定器在阔叶上满资格。口径偏严：多数候选为 64 相位。C50 只省约一半叶三角，打不破实例下限，定位为 V1 中景单株档。
+
 ## 2.7 Pine Forest 实例下限诊断（2026-11-22，本机 RTX 2060 级 Turing，1920×1080，Chrome Headless）
 
 条件：对照工作树 `65460e1c`（植被工作线开工前的代码），`PINE_FOREST_RELEASE_DIR` 指向现有发布包；脚本 `.local/wt-base-65460e1c/validation/labs/pine-forest/forest-diag-sse.mjs`（未提交）。口径：切到视角后等待（SSE 4 等 20 s，SSE 10 万等 8 s），再间隔 0.5 s 读 4 次 work header，取最后一次。用途见[植被工作线](../workstreams/vegetation.md)。
@@ -294,3 +325,18 @@ plantScale 隔离（2026-11-25）：同一 layout-v3 job，仅把 17 个装配�
 
 统计脚本 `.local/pine-vegetation/stage-a-m19/measure.mjs`（36 行）不入库：它只是对硬编码目录逐包跑 C++ `validate` 与 TS `openOegPackV7` 并打印字节/耗时，校验部分已由 OEGPACK 7 oracle（物种包 + cell 包与反例）常驻覆盖，字节统计可直接取 cooker `--pack` 摘要 JSON；入库只会多一份依赖 `.test-dist` 与本地路径的重复工具。
 
+
+## V0b 树冠远景判例：逐株 vs 冻结 tile（2026-11-27，RTX 2060 SUPER）
+
+只取树（大松、银冷杉、中苗；地被归 V3），林外固定机位 eye `(0, 14.76, -160)`，FOV 44°，1080 整帧 ROI，判定器 v2。夹具与 Release 在 `.local/validation/vegetation-v0b-canopy-20261127/`（`recipe.json`），采集与判定在 `.local/validation/vegetation-v0b-canopy-gpu-20261127/`。锚点规则是“无截断的最细 SSE 对生产 SSE 4”。
+
+| 档 | 裁剪 / 树距 | 锚点 | 锚点能量 / 亮度 | 判定器 | 冻结 tile 正式结论 | 诊断（细参考） |
+| --- | --- | --- | --- | --- | --- | --- |
+| near | A 26 m，28 株，73–97 m | SSE3→SSE4（SSE1/2 有 packet 截断） | 0.972 / 0.954 | 适用 | **failed**：能量 0.891、亮度 0.879 出带，E/门限 3.8/5.7/5.6 | — |
+| mid | B 48 m，77 株，107–153 m | SSE2→SSE4（SSE1 截断） | 0.880 / 0.814 | 不适用 | judge-not-applicable | tile 形状误差为逐株 SSE4 的 1.5–2.0 倍 |
+| far | B 48 m，66 株，152–200 m | SSE1→SSE4 | 0.747 / 0.646 | 不适用 | judge-not-applicable | tile 形状误差为逐株 SSE4 的 1.11–1.26 倍 |
+
+- **冻结 tile 配方在唯一适用档可证否决**。另外，它越远三角越多（near A 55 万 → far 335 万）：1 px 阈值在远处变宽，简化器返回失败，保留了每株 25% 一级。
+- **现役簇 LOD 在远景树冠上丢覆盖**：生产 SSE4 相对细端的能量/亮度，near 0.972/0.954、mid 0.880/0.814、far 0.747/0.646；三个 σ 的 E_lod 几乎相等，属于低频的大面积缺失，并且随距离加重。这是几何 owner 的缺陷，详见 `canopy-lod-coverage.md`。它使 mid/far 的同画质判定无法成立：生产基线本身就不合格。
+- **细 SSE 下主视图 packet 三角载荷截断**（遍历为 0）：near A SSE1 窗口 emittedTriangles 中位 2.44M、pdt 28,971；SSE3 2.31M、pdt 0；mid SSE1 3.74M、pdt 5,890；far 1.55M、pdt 0。推断阈值约 2.4M 三角/帧，记入 G1 开放项。
+- 宿主：5173 被本机代理占用，采集经 `--import port-shim.mjs` 改为 listen(0)，实验源码与 labSha256 不变。

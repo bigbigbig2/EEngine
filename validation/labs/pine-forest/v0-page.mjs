@@ -63,7 +63,7 @@ function traceWork(renderer) {
         const statuses = await poll(frame);
         for (const status of statuses) {
           const header = viewGeometryControlSnapshot(status.bytes);
-          if (records.length < 4096) records.push({ frameIndex: status.frameIndex, shadow: context.shadow,
+          if (records.length < 16384) records.push({ frameIndex: status.frameIndex, shadow: context.shadow,
             visitedNodes: header.visitedNodes, selectedClusters: header.selectedClusters,
             emittedTriangles: header.emittedTriangles, traversalPeakWave: header.traversalPeakWave,
             traversalDropped: header.traversalDropped, packetDroppedTriangles: header.packetDroppedTriangles,
@@ -74,7 +74,7 @@ function traceWork(renderer) {
     }
     return consume.call(this, context, completedFrame);
   };
-  return (first, last) => {
+  const summarizeWindow = (first, last) => {
     const rows = records.filter(({ frameIndex }) => frameIndex >= first && frameIndex <= last);
     const summarize = (shadow) => {
       const own = rows.filter((row) => row.shadow === shadow);
@@ -94,6 +94,9 @@ function traceWork(renderer) {
         shadow.peakWave < VIEW_GEOMETRY_NODE_CAPACITY && main.traversalDropped + shadow.traversalDropped === 0 &&
         main.packetDroppedTriangles + shadow.packetDroppedTriangles === 0 && main.failedStatus + shadow.failedStatus === 0 };
   };
+  // 逐帧原始行（S1c 失效帧前后对照用）。
+  summarizeWindow.rows = (first, last) => records.filter(({ frameIndex }) => frameIndex >= first && frameIndex <= last);
+  return summarizeWindow;
 }
 
 async function run({ protocol, shotId, releaseId, mode }) {
@@ -240,7 +243,7 @@ async function run({ protocol, shotId, releaseId, mode }) {
     }
     if (quality) {
       progress.phase = "quality-capture";
-      const images = [];
+      const images = [], workSizes = [];
       check(shot.capture && (mode === "composite") === Boolean(shot.capture.kind), "Capture mode must match the shot protocol");
       let independentCycle = 0;
       if (aligned || shifted || integrated || nativeReference) {
@@ -296,10 +299,15 @@ async function run({ protocol, shotId, releaseId, mode }) {
         }
         images.push({ ...image, diameterPixels: pose.diameterPixels, pose: pose.index,
           refinement: renderer.sceneRefinementEvidence(scene) });
+        // S1a：按尺寸记录该尺寸采样帧窗口，用于核对 LOD 是否切换。
+        if (workTrace) {
+          workSizes.push({ diameterPixels: pose.diameterPixels, first: image.frames[0].frameIndex, last: image.frames.at(-1).frameIndex });
+        }
       }
       // 参考是否完整：采集期间已回读的生产工作头（节点队列/packet 截断即参考不完整）。
       return { ...progress, status: "quality-captured", capture: shot.capture, factor, images,
-        work: workTrace?.(0, Number.MAX_SAFE_INTEGER) };
+        work: workTrace?.(0, Number.MAX_SAFE_INTEGER),
+        workBySize: workTrace ? workSizes.map((size) => ({ ...size, ...workTrace(size.first, size.last) })) : undefined };
     }
     check(progress.deviceFeatures.includes("timestamp-query"), "timestamp-query unavailable; GPU performance not measured");
     progress.phase = "warm-command-span";
@@ -318,8 +326,15 @@ async function run({ protocol, shotId, releaseId, mode }) {
     progress.phase = "fixed-frame-sampling";
     const samples = [];
     const deadline = performance.now() + 180_000;
+    // S1c：协议可指定在采样窗口中途经 Renderer 已有入口 invalidateVsmPages() 触发一次 VSM 全失效。
+    const invalidatePose = shot.diagnostic?.vsmInvalidatePose;
+    let vsmInvalidation;
     for (const pose of shot.frames) {
       if (shotId === "dense-cut" && pose.index === 36) renderer.invalidateTemporalHistory();
+      if (pose.index === invalidatePose) {
+        renderer.invalidateVsmPages();
+        vsmInvalidation = { pose: pose.index, frameIndex: renderer.frame_count, method: "renderer.invalidateVsmPages()" };
+      }
       const submitted = await submit(pose, deadline);
       const temporal = renderer.temporalHistoryEvidence();
       samples.push({ ...submitted, pose: pose.index, seconds: pose.seconds,
@@ -357,7 +372,8 @@ async function run({ protocol, shotId, releaseId, mode }) {
     const complete = gpuTimes.every((ms) => Number.isFinite(ms) && ms > 0);
     const sorted = complete ? gpuTimes.toSorted((left, right) => left - right) : [];
     return { ...progress, status: complete ? "timed-not-qualified" : "not-measured",
-      gpuP95Ms: complete ? sorted[Math.ceil(sorted.length * 0.95) - 1] : null, samples: timed, timestamps: rows };
+      gpuP95Ms: complete ? sorted[Math.ceil(sorted.length * 0.95) - 1] : null, samples: timed, timestamps: rows,
+      ...(vsmInvalidation ? { vsmInvalidation, workRows: workTrace.rows(first, last) } : {}) };
   } catch (error) {
     if (renderer && attachment) {
       progress.submission = renderer.frameSubmissionEvidence();
