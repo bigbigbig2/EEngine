@@ -335,3 +335,32 @@ motion-frames（不跑 GPU 采集）同口径：> 33 ms 帧 16 → 9，render() 
 4. 少拉字节：两档加载（先补到 2 倍误差）；常驻页约 15% 从未被使用。真实网络上有效。
 5. GPU 空窗口（设计 B）；冷启动重新归因；修 OPFS 区间缓存；`test-node.mjs` 文件级失败改用相对路径作键。
 6. 法线锥移到 cook 期（剩约 0.6 ms/页，优先级低）。
+
+## 第九轮：全量密林收敛（2026-11-27 开卡）
+
+授权：用户 2026-11-27 批准。目标是全量密林（约 207 万放置，`dense-forest`）固定机位到达 `view-settled`，pending 归零，稳定帧不新增回读和提交，Zorah 闭合流程不回退。时限目标暂定 ≤60 s，按归因结果定稿。
+
+### 归因（`.local/validation/stream-attr-20261127/`，600 s diagnose，未改生产源码）
+
+- **主因是 GPU 帧太慢，而且阴影几何占大头。** 全量每完成一帧要 5–10 s，120k 要 1.9–2.2 s。光视图每帧访问 1,250 万节点，选中 850 万–1,250 万簇、8.5 亿–13 亿顶点；120k 光视图选中 155 万簇，主视图只有 18 万。帧时间之比与光视图选中量之比基本一致。这一条是推断，因为没有开分 pass 时间戳。
+- **放大环节**：VSM 积压约 2,500 个脏页，每帧只处理 64 页，`vsmValid` 全程为 false。流送发布的成本调节用 `dirty/selected`，`costScale` 被压到下限 0.125（`GeometryPageStreamingRuntime.ts:1422–1435`），每次只发布 2–7 页。staging 满在 16 MiB，读取实际停摆。每次发布还会重置 refinement epoch，全量 112 帧里重置了 108 次。
+- **已排除**：场景发布（194/194 个模型、32 个 Cell 全部激活）、读取与 Worker（都空闲）、驻留预算（回收 0、分配失败 0）、纹理待加载（0，但 `texturesFull` 仍为 false，原因未查清）。
+- **源码线索（lead 核对）**：`ShadowGeometryWork.encode` 用所有 clip 级里最细的 texel 世界尺寸作为整个光视图的 `verticalWorldSize`（`ShadowGeometryWork.ts:140–143`），正交投影误差公式与位置无关（`hierarchy_lod.ts:93–95`）。所以只落在粗 clip 里的远处投射者，也按最细 clip 的精度选 LOD。这很可能是光视图选中量比主视图大约 8 倍的结构性原因。
+
+### 修复顺序
+
+1. **光视图 LOD 按覆盖它的 clip 级分别判误差**（View Geometry 光视图，`ShadowGeometryWork` 与选择 shader）：每个节点按其光空间包围体落入的最细 clip 级的 texel 计算投影误差，`shadowLodErrorTexels` 的语义不变。不改 VSM 页策略、VSM 公开设置或深度/键合同。
+2. 视 1 的效果再决定：流送成本调节改用实测帧时间而不是脏页比；收敛 epoch 不再因每次发布而重置。两者都涉及 VSM 成本契约或公开收敛语义，按停问规则处理。
+3. VSM 每帧脏页预算归 VSM owner，只记录。
+
+### 修复 1 结果：光视图按选中页判 LOD（2026-11-27）
+
+- **改动**：恢复 `hierarchyShadowLodWgsl()` 在 `view_geometry_selection.ts` 中的调用（提交 86350d9b 删掉了原有调用点）。阴影域（`orthographic.w`）节点按与包围体相交的、本批选中的最细页 texel 判误差；落在所有选中页外的回退到最粗 clip 的 coarse texel。`hierarchy_lod.ts` 的提前返回只在阴影域生效，主视图、透视和 capture 路径逐字节不变。删除 `ShadowGeometryWork.encode` 中已无读者的最细 texel `verticalWorldSize`。没有新增 ABI，clip 与页表沿用 `ShadowDirtyDomain`（`packVsmProjection`）。
+- **性能**（`.local/validation/shadow-lod-20261127/`）：15k 失效窗口 GPU 合计 613.6 → 137.4 ms，峰值帧 264 → 81.5 ms，持续 4 → 3 帧，稳态 GPU 中位 6.27 → 5.99 ms，主视图逐帧选中簇不变。120k 首帧到 `view-settled` 从 257 s 降到 **29 s**。全量密林光视图选中簇中位只降了 12%，每完成帧 5.84 → 5.42 s，600 s 内仍不收敛。
+- **阴影画质**：A/A 噪声底为 0。改前@0.25 对改后@0.25 在 pine-overlap、pine-offscreen、broadleaf-overlap 的全部 clip 级上差异为 0，排除漏页；改后结果对阈值不敏感（@1 与 @0.25 相同）。pine-overlap 改前@1 与其他各组都不同，改后@1 与改前@0.25 逐字节相同；pine-offscreen 改前@1 首次采集不可复现（重采 2.34%）。也就是说修复没有降低精度，偏离的是改前@1 这组基线本身，原因未查（可能是旧版选中量翻倍触及预算或队列），归入开放项。
+- **测试**：`tsc --noEmit`、`check:quick`、Node 11/11（新增 `hierarchy-shadow-lod` 单测）、registry 15 项中 14 项 PASS（含 `vsm-n3` 新增的按 clip 级误差断言、`geometry-shadow-view`、`vsm-resident-raster`）。`vsm-bias` 失败（`unresolved call target 'vsm_sample_page'`），HEAD 上同样失败，与本改动无关，记为既有缺陷。
+- **仍开放**：全量密林每帧仍访问约 1,230 万光视图节点（207 万实例各一个根种子），要靠光视图的实例级空间剔除；VSM 积压约 2,500 页、每帧只处理 64 页（VSM owner）；`costScale` 压在 0.125 下限、staging 背压，发布等待 p95 约 419 s。修复顺序第 2 条（成本调节与 epoch）按停问规则另行处理。
+
+### 第九轮现状（2026-11-27）
+
+修复 1 已提交（58826d58）；第九轮未闭合。全量密林仍不收敛，修复顺序第 2 条（VSM 自适应脏页预算、按帧时间的流送成本调节、发布不重置 epoch）已获用户授权但尚未实施，按用户决定暂停，作为 V1 的引擎前置单独排期，不阻塞植被 V0。

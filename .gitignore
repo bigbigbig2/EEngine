@@ -69,3 +69,5 @@ examples/integrated/sponza/assets/source/
 examples/integrated/sponza/assets/cooked/
 
 /tmp/
+
+__pycache__/

@@ -13,8 +13,61 @@ import { packNativeTemporalSeedView } from "../../.test-dist/gpu/FinalPixelAbi.j
 import { ShadowDirtyDomain } from "../../.test-dist/render/vsm/ShadowDirtyDomain.js";
 import { SHADOW_TILE_QUERY_WGSL } from "../../.test-dist/shaders/shadow_tile_domain.js";
 import { vsmWorldPageEntryIndex } from "../../.test-dist/render/vsm/VsmPageState.js";
+import { hierarchyShadowLodWgsl } from "../../.test-dist/shaders/hierarchy_lod.js";
+import { HIERARCHICAL_VIEW_OFFSETS } from "../../.test-dist/render/GeometryViewUniform.js";
 
 const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+
+/** Production light-view LOD kernel: the same node error is measured in the
+ * texel of the finest selected page it intersects, falls back to the coarsest
+ * page texel outside the domain, and a non-shadow orthographic view keeps the
+ * single verticalWorldSize divisor bit for bit. */
+async function shadowLodErrorByPage(device, dirty, allocation, clips, generation, commandFor, inspect, buffer) {
+  device.queue.writeBuffer(allocation, 4, new Uint32Array([4]));
+  const cases = [
+    { name: "fine clip 0 page", center: [-15.25, 3.75], texel: clips[0][3] },
+    { name: "clip 1 page", center: [1.5, 2.5], texel: clips[1][3] },
+    { name: "clip 2 coarse page", center: [-32, 96], texel: clips[2][3] * 32 },
+    { name: "outside selected domain", center: [5000, 5000], texel: clips.at(-1)[3] * 32 }
+  ];
+  const spheres = buffer(new Float32Array(cases.flatMap(({ center }) => [center[0], center[1], 0, 0])));
+  const results = buffer(cases.length * 8);
+  const viewBytes = new Float32Array(64);
+  viewBytes.set([1, 1, 0, 0], HIERARCHICAL_VIEW_OFFSETS.sse / 4);
+  const views = [1, 0].map((flag) => {
+    viewBytes.set([2, 1, 1, flag], HIERARCHICAL_VIEW_OFFSETS.orthographic / 4);
+    return buffer(viewBytes.slice(), GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+  });
+  const pipeline = await device.createComputePipelineAsync({ layout: "auto", compute: {
+    module: device.createShaderModule({ code: `${hierarchyShadowLodWgsl()}
+${SHADOW_TILE_QUERY_WGSL.replace("@group(2) @binding(15)", "@group(0) @binding(0)")}
+@group(0) @binding(1) var<storage, read> spheres: array<vec4f>;
+@group(0) @binding(2) var<storage, read_write> errors: array<f32>;
+@group(0) @binding(3) var<uniform> shadow_view: EEngineHierarchyView;
+@group(0) @binding(4) var<uniform> plain_view: EEngineHierarchyView;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+  let sphere = EEngineWorldSphere(spheres[id.x].xyz, spheres[id.x].w);
+  errors[id.x * 2u] = hierarchy_projected_error_pixels(1.0, sphere, 1.0, &shadow_view);
+  errors[id.x * 2u + 1u] = hierarchy_projected_error_pixels(1.0, sphere, 1.0, &plain_view);
+}` }), entryPoint: "main" } });
+  const group = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries:
+    [dirty.buffer, spheres, results, ...views].map((resource, binding) => ({ binding, resource: { buffer: resource } })) });
+  const encoder = device.createCommandEncoder();
+  dirty.encode(commandFor(encoder), { lightView: identity, clipOriginExtent: clips, cameraPosition: [0, 0, 0], generation, projectionEpoch: generation, namespace: 1 }, allocation);
+  const pass = encoder.beginComputePass();
+  pass.setPipeline(pipeline); pass.setBindGroup(0, group); pass.dispatchWorkgroups(cases.length); pass.end();
+  device.queue.submit([encoder.finish()]);
+  const errors = new Float32Array((await inspect(results)).buffer);
+  const plain = Math.fround(1 / 2);
+  cases.forEach(({ name, texel }, index) => {
+    const expected = Math.fround(1 / Math.fround(texel));
+    assert.ok(Math.abs(errors[index * 2] - expected) <= expected * 1e-6, `${name}: ${errors[index * 2]} != ${expected}`);
+    assert.equal(errors[index * 2 + 1], plain, `${name}: non-shadow orthographic error changed`);
+  });
+  assert.ok(errors[0] > errors[2] && errors[2] > errors[4] && errors[4] > errors[6], "error must fall with clip texel");
+  return { shadowLodByPage: cases.map(({ name }, index) => ({ name, shadowError: errors[index * 2], plainError: errors[index * 2 + 1] })) };
+}
 
 export async function runVsmN3GpuOracle(device) {
   const retained = [];
@@ -301,6 +354,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       });
       reports.push({ empty, queries: queries.length, exactIntersections: intersections, conservative: true });
     }
+    reports.push(await shadowLodErrorByPage(device, dirty, allocation, clips, generation, commandFor, inspect, buffer));
     return { verdict: "passed", reports };
   } finally {
     owners.reverse().forEach((owner) => owner.destroy());

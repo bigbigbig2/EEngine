@@ -23,7 +23,10 @@ export interface GeometryTraversalBatch {
   readonly first: number;
   readonly count: number;
   readonly upperBound: number;
+  /** Static bound of the widest node wave (first or recovery pass). */
   readonly nodeBound: number;
+  /** Static bound of the cumulative group queue. */
+  readonly groupBound: number;
   readonly maxDepth: number;
 }
 export interface GeometryTraversalPlan {
@@ -186,6 +189,74 @@ export function geometryTraversalTriangleUpperBound(input: GeometryTraversalAsse
     : all;
 }
 
+/** Static queue certificate of one asset's root forest; camera and residency
+ * independent. A first pass enters every root at wave 0, so wave k holds at most
+ * the forest's depth-k nodes. A recovery pass re-enters rejected nodes of mixed
+ * depth; per instance they form an antichain (a rejected node is never expanded,
+ * its ancestors always were), so wave k holds at most
+ * f(n,k) = max(|desc_k(n)|, sum over children f(c,k)), which also bounds the first
+ * pass. `groups` bounds the cumulative group queue: one task per group node. */
+export interface GeometryTraversalQueueBounds {
+  readonly wave: number;
+  readonly groups: number;
+}
+interface ForestQueues {
+  readonly groups: Float64Array;
+  readonly assets: Map<number, GeometryTraversalQueueBounds>;
+}
+const forestQueues = new WeakMap<GeometryProductDescriptorV1, ForestQueues>();
+
+export function geometryTraversalQueueBounds(input: GeometryTraversalAsset): GeometryTraversalQueueBounds {
+  const { descriptor, asset } = input;
+  const bounds = forestBounds(descriptor);
+  let queues = forestQueues.get(descriptor);
+  if (!queues) {
+    const count = bounds.hierarchy.byteLength / 48;
+    queues = { groups: new Float64Array(count), assets: new Map() };
+    forestQueues.set(descriptor, queues);
+  }
+  const cached = queues.assets.get(asset);
+  if (cached) return cached;
+  const { groups } = queues;
+  // Returns f(node, k) for k < depth(node); widths are rebuilt per call frame.
+  const visit = (node: number): { width: Float64Array; wave: Float64Array } => {
+    const depth = bounds.depths[node]!;
+    const width = new Float64Array(depth), wave = new Float64Array(depth);
+    width[0] = 1;
+    const packed = bounds.hierarchy.getUint32(node * 48 + 44, true);
+    let groupCount = 0;
+    if (hierarchyNodeIsGroupV4(packed)) {
+      groupCount = 1;
+    } else {
+      const first = hierarchyNodeChildStartV4(packed), children = hierarchyNodeChildCountV4(packed);
+      for (let child = first; child < first + children; child++) {
+        const below = visit(child);
+        groupCount += groups[child]!;
+        for (let k = 0; k < below.width.length; k++) {
+          width[k + 1] = width[k + 1]! + below.width[k]!;
+          wave[k] = wave[k]! + below.wave[k]!;
+        }
+      }
+    }
+    for (let k = 0; k < depth; k++) wave[k] = Math.max(wave[k]!, width[k]!);
+    groups[node] = groupCount;
+    return { width, wave };
+  };
+  const rootBegin = bounds.assets.getUint32(asset * 128 + 72, true),
+    rootCount = bounds.assets.getUint32(asset * 128 + 76, true);
+  const total: number[] = [];
+  let groupTotal = 0;
+  for (let root = 0; root < rootCount; root++) {
+    const node = descriptor.rootNodeIds[rootBegin + root]!;
+    const { wave } = visit(node);
+    for (let k = 0; k < wave.length; k++) total[k] = (total[k] ?? 0) + wave[k]!;
+    groupTotal += groups[node]!;
+  }
+  const result = Object.freeze({ wave: total.reduce((a, b) => Math.max(a, b), 0), groups: groupTotal });
+  queues.assets.set(asset, result);
+  return result;
+}
+
 export function geometryTraversalNodeUpperBound(input: GeometryTraversalAsset): number {
   const { descriptor, asset } = input;
   const assets = new DataView(descriptor.assetRecords.buffer,
@@ -227,11 +298,11 @@ export interface GeometryTraversalPlanInput {
   readonly roleExcluded?: boolean;
 }
 
-/** Root seeds of every admitted instance, in batches whose roots fit the node
- * queue. No camera certificate (review 10.20): the GPU knows the real queue and
- * ref counts, drops what a full queue cannot hold and reports it, and the
- * renderer widens SSE while drops continue. Static all-LOD bounds still report
- * a conservative cluster bound per batch for consumers that size scratch. */
+/** Root seeds of every admitted instance, in batches whose static node-wave,
+ * group-queue and ref bounds fit the GPU queues, so no camera can overflow
+ * them (G1). Still no camera certificate (review 10.20): batches depend only on
+ * which instances take part in the role. A single asset larger than a queue
+ * keeps a batch of its own; the GPU then still drops and reports the excess. */
 export function geometryTraversalPlan(
   instances: Iterable<GeometryTraversalPlanInput>,
   capacity: number,
@@ -248,6 +319,7 @@ export function geometryTraversalPlan(
     count = 0,
     upperBound = 0,
     nodeBound = 0,
+    groupBound = 0,
     maxDepth = 0,
     totalNodes = 0,
     totalVisits = 0,
@@ -256,11 +328,12 @@ export function geometryTraversalPlan(
     if (!count) {
       return;
     }
-    batches.push(Object.freeze({ first, count, upperBound: Math.min(upperBound, capacity), nodeBound, maxDepth }));
+    batches.push(Object.freeze({ first, count, upperBound: Math.min(upperBound, capacity), nodeBound, groupBound, maxDepth }));
     first += count;
     count = 0;
     upperBound = 0;
     nodeBound = 0;
+    groupBound = 0;
     maxDepth = 0;
   };
   for (const input of instances) {
@@ -274,7 +347,13 @@ export function geometryTraversalPlan(
     if (rootCount > nodeCapacity) {
       throw new RangeError("Root seeds exceed traversal queue capacity");
     }
-    if (count && nodeBound + rootCount > nodeCapacity) {
+    const queue = geometryTraversalQueueBounds(input.asset);
+    const assetBound = geometryTraversalClusterUpperBound(input.asset);
+    // A batch is closed before any of its node, group or ref queues could
+    // overflow on any camera; an asset that alone exceeds a queue keeps its
+    // own batch and the GPU still counts what that queue cannot hold.
+    if (count && (nodeBound + queue.wave > nodeCapacity || groupBound + queue.groups > nodeCapacity ||
+        upperBound + assetBound > capacity)) {
       finish();
     }
     for (let root = 0; root < rootCount; root++) {
@@ -285,10 +364,10 @@ export function geometryTraversalPlan(
       totalVisits += bounds.nodes[node]!;
     }
     // Immutable per asset: residency revisions change neither seeds nor this.
-    const assetBound = geometryTraversalClusterUpperBound(input.asset);
     upperBound += assetBound;
     totalClusters += assetBound;
-    nodeBound += rootCount;
+    nodeBound += queue.wave;
+    groupBound += queue.groups;
     totalNodes += rootCount;
   }
   finish();

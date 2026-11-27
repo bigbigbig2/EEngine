@@ -137,10 +137,9 @@ export class ShadowGeometryWork {
       sharedGeneration >= 1 && sharedGeneration < 0xffffffff ? sharedGeneration : ++this.generation;
     const frame = job.shadowFrame;
     prepared.dirty.encode(command, frame, allocation);
-    const texelWorld = Math.min(
-      ...frame.clipOriginExtent.map((clip) => clip[2] / (VSM_VIRTUAL_PAGES_PER_AXIS * VSM_PAGE_SIZE))
-    );
-    const view = { ...shadowGeometryView(frame), viewportHeight: 1, verticalWorldSize: texelWorld };
+    // LOD error is measured per selected VSM page (hierarchyShadowLodWgsl,
+    // keyed by the shadow-domain flag); the view's orthographic size is unused.
+    const view = shadowGeometryView(frame);
     prepared.execution.begin(command, {
       hierarchyView: view,
       shadowTiles: prepared.dirty.buffer,

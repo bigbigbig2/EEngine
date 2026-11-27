@@ -3,192 +3,282 @@ id: vegetation
 state: current
 verifies:
   files:
-    - docs/design/eengine-vegetation-2026-11.md
-    - docs/specs/oegpack-7.md
-    - docs/performance/vegetation.md
-    - engine/tools/asset-core/include/eengine_asset/OegPackFormat.h
-    - engine/tools/asset-core/src/package/OegPackWriterV7.cpp
-    - engine/tools/asset-core/src/geometry/GeometryCooker.cpp
-    - engine/src/assets/OegPackV7.ts
-    - engine/src/assets/geometry-product/VegetationSections.ts
+    - docs/design/eengine-vegetation-instance-hierarchy-2026-11.md
+    - engine/src/shaders/view_geometry_instances.ts
     - engine/src/shaders/view_geometry_selection.ts
+    - engine/src/gpu/GpuScene.ts
+    - engine/src/gpu/ScenePublication.ts
+    - engine/src/framegraph/FrameGraph.ts
     - engine/src/render/ViewGeometryExecution.ts
-    - engine/src/render/passes/PackedVisibilityPass.ts
-    - engine/tools/cook-offline-scene.mjs
-    - examples/integrated/pine-forest/main.ts
-    - tools/pine-forest-pipeline/assemble-forest-source.mjs
-    - tools/pine-forest-pipeline/derive-vegetation-manifest.mjs
-    - validation/labs/pine-forest/voxel-budget.mjs
+    - engine/src/render/GeometryTraversalPlan.ts
+    - engine/src/render/GeometryTraversalPlanPages.ts
+    - engine/src/render/ShadowGeometryWork.ts
+    - engine/src/render/features/VisibilityFeature.ts
+    - engine/src/render/program/FrameProgramLowering.ts
+    - engine/src/render/gi/GiCardCapture.ts
+    - engine/src/loaders/loadAssetRelease.ts
+    - engine/tools/compile-asset-release.mjs
+    - engine/tools/asset-core/src/geometry/GeometryCooker.cpp
+    - engine/src/render/vsm/VsmGeneration.ts
+    - engine/src/render/vsm/VsmDepthBoundsPass.ts
+    - engine/src/shaders/vsm/vsm_depth_bounds.ts
+    - validation/labs/pine-forest/v0-run.mjs
+    - tools/gpu-oracle/registry.mjs
 ---
 
-# 植被工作线（P1–P5）
+# 植被执行工作线
 
-## 状态（2026-11-25）
+[唯一设计](../design/eengine-vegetation-instance-hierarchy-2026-11.md) · [日志](vegetation-log.md) · [性能证据](../performance/vegetation.md) · [验证规则](../VALIDATION.md)
 
-- **进度**：P1 包格式收尾进行中，P2–P5 未开始。前置工作 M0、M1、M2-0 已完成；M2-1 已完成 V7 写包、Web cooker ABI 13、Web 与原生 OEGPACK 7 逐字节一致（`bfccd5a6`）。P1-1（2026-11-25，决定 (28)）：OEGPACK 7 补网格 SDF 段，非植被 V7 包（原生 `--pack-format 7` 与 Web V5 pack）写 SDF，与 V6 逐字节一致；C++ / TS 读包同规则校验；V5 golden 已刷新。P1-2（2026-11-25，决定 (29)）：domain list 两段 cook 支持 `--pack-format 7`（第一段同时写 V4 精确叶子域与 OELOD005 V5 域，第二段写带 SDF 与 MASK 覆盖的 OEGPACK 7），同一 domain list 的 V6 / V7 SDF 段与解码页 SHA 一致；默认仍为 6。剩余：运行时切换、重 cook Pine/Zorah、删除 V6/V4。引擎运行时渲染代码尚未改动。
-- **没跑的检查**：GPU 侧（VSM 共用实例、时域保护门控）未在开 VSM 的场景验证；Zorah 未重新 cook；契约测试锁隔离修复（`761fc12c`）只证明无新增失败，竞争未复现。
-- **test:node 基线**（2026-11-25 本地运行）：失败 117–118 条，全部在已知清单，新增 0；`offline-catalog`、`web-cook-worker-host` 两条偶发。
-- **分发测试**：`test:distribution` 通过（`667a8c39`），着色器目录用本地 spark `b9ea643a`，scope `local-evaluation`；公开分发需另行取得 Spark 着色器授权。
-- **下一步**：P1-3——运行时加载器切到 OEGPACK 7（离线 domain list 默认格式在该步改为 7），再重 cook Pine、删除 V6/V4。Zorah 暂不重 cook（用户决定）：Zorah 本地旧包为 V6，P1-5 删除后需重 cook 才能加载，用户授权延后。
-- **已知代价**：去掉体素层（决定 (27)）后，苔藓、蕨类、pine_cover 在中距离直接溶解进地面层，体积感变弱，由地面层（P4）与替身（P3）承接。
-- 设计 2026-11-25 合并为一份；旧的架构 / 实现设计移入 `docs/history/design/`。工作区遗留：根批次修复在 `stash@{0}`（决定 I18，不提交）。
-- 2026-11-25 提交信息统一改为中文，`54ba8c21` 起的提交号已变；重写前状态留在分支 `backup/pre-zh-msgs`。
+## 状态（2026-11-27）
 
-## 目标与验收
+- **路线（用户确认）**：瓶颈是作者实例数（207 万，其中树零件 119 万、地被 88 万），不是单棵树的三角数。路线：实例组层级剔除 → 树分档（展开零件 / 整株粗层 / impostor）→ 地被与地形交接 → VSM 缓存与整场景验收。
+- **设计状态**：模块 A 已按源码写透（设计第 4 节），并完成一轮源码复核：修正 3 处错误、补 4 处缺口（见下方[复核结论](#a-设计复核结论)）。**模块 B 已写透到可审批（设计第 5 节）**：选定路线 1（树根作为实例行 + 每帧树 pass + 档位谓词），否决 PART_REF；完成一轮源码复核，重读 76 处引用、修正 7 处（见[B 复核结论](#b-设计复核结论)）；**待批准 B-Q1 / B-Q2 / B-Q9**。C–E 写到源码依据与缺口清单（设计第 6–8 节），各自进入前补齐缺口。**只有设计，没有任何生产代码；未开工。**
+- **V0 / V0b 已闭合并归档**：单株减面、tile 合并、卡片簇均已有证据否决，结论在[性能页](../performance/vegetation.md)的“已否决路线”表，不再重开。
+- **卡外前置**：G1 遍历容量已闭合（`7ee9c518`）；第九轮修复 1 已提交（`58826d58`），修复 2 与 [G2](geometry-lod-coverage.md) 暂停，分别并入模块 E 与模块 B 的覆盖证书。
 
-目标与预算以[设计](../design/eengine-vegetation-2026-11.md)为准。测量条件：RTX 2060 SUPER 级、1920×1080、Pine 示例、TAA 开、同一次加载取全部指标。
+## 推进纪律
 
-| 指标 | 验收 |
-| --- | --- |
-| 顶层遍历种子（dense-forest / terrain-far） | ≤ 2 万（口径统一为切包产物的顶层单位数；14,872 与 18,459 两套口径在 M2-闭合前对齐） |
-| 远景苔藓、地被实例数 | 0（地面层接管） |
-| GPU：植被分类 + 遍历 | ≤ 1.0 ms |
-| GPU：三角形光栅 | ≤ 3.0 ms |
-| GPU：替身 | ≤ 1.5 ms |
-| 8 个视角整帧 GPU | ≤ 16.6 ms |
-| 替身 / 网格亮度比（正面光、背光、从上方） | 每项 0.95–1.05 |
-| 轮廓 IoU（替身对网格） | ≥ 0.92 |
-| 卡片几何化 | 世界容差 0.25 mm 为主判据；part 材质 IoU ≥ 0.95、MASK 域增长 ≤ 4 倍为 cook 硬门（不达即失败）；coarse-layer 材质 IoU 只报告。Pine 实测 part 最低 0.9519、MASK 3.45 倍（见 [性能 §2.11](../performance/vegetation.md)）；只覆盖 Pine |
-| 溶解带闪烁（时域方差） | ≤ 纯网格基线 1.2 倍 |
-| 运动路径 | 无洞、无可见跳变；帧时间 p95 ≤ 20 ms |
-| Zorah 回归 | 运动 FPS 和画面不低于 OEGPACK 6 |
-| 显存 | 替身完整级 ≤ 256 MiB，基础级全部驻留 |
-| 画质 oracle | 已定义（性能 §2.11）：3 视角线性 HDR Rec.709 luma 亮度比、覆盖掩码 IoU、静止 64 帧溶解带时域方差比；参考图为同机同会话纯网格。代码 M2 闭合实现 |
+1. **先算后做**：每个模块进入前，按当前源码给出工作量、流量、存储的上下界；收益上限不超过测量波动就不做。
+2. **大模块一次闭环**：一张卡覆盖 producer → product → 全部直接消费者、旧路径删除和集中验收；中途检查通过不停、不提交。
+3. **不靠实验找方向**：实验只验证推算。实测与推算偏差 > 15% 时，先查推算假设，再查实现，不换方案试。
+4. **设计结论必须能指到源码行**：每条“现役行为”的断言写 `文件:行`；复核时逐条重读，发现与源码不符立即改设计，不带错开工。
+5. **同一问题三种方法无解、或需要改卡外合同时停问**（[根协作规则](../../AGENTS.md)）。
 
-## 当前设计
+## 模块表
 
-[植被设计](../design/eengine-vegetation-2026-11.md)；字节布局见 [OEGPACK 7 规格](../specs/oegpack-7.md)。
-
-## 执行守则
-
-1. 不做简化版：不跳过替身、不用固定距离代替误差切换、远景不用 billboard。
-2. 运行时植被没有 MASK 材质；降不下来的材质只出现在部件 DAG 最细两级。
-3. CPU 不做逐植物、逐部件的每帧工作，只做 cell 级以上的事。
-4. 部件永远不是顶层实例，只经 `PART_REF` 在遍历里展开；下游（packet、光栅、表面、VSM）不感知部件。
-5. 格式改动先改设计与规格，并在决策记录写明理由；不保留 OEGPACK 6 读取。体素位是保留位，必须为 0。
-6. 切换互斥：网格与替身对同一像素只有一份表示回答（共享随机数 + PART_PROXY 不变量），有 oracle 守着。
-7. 烘焙走引擎自己的材质程序。
-8. 固定容量 + GPU 计数 + 溢出降级：溢出时提高植被 SSE，不出洞、不丢植物、不读回后再决定当帧工作量。
-9. 测试节奏按 [VALIDATION](../VALIDATION.md)；数字只进[性能基线](../performance/vegetation.md)。
-10. 移植 SmartImposter 先读本地副本（`.local/ref/SmartImposter`，fe2ac7cc）。
-
-
-## 步骤
-
-剩余工作按「能看到什么结果」分为 5 个阶段。汇报只按阶段说三件事：完成了什么、验收结果、还有什么风险。阶段内部怎么拆单由执行方自行管理，不写进本表；原细项编号（M0–M8）保留在[附录](#附录原细项编号对照)便于对照提交历史。
-
-已完成的前置工作：M0、M1、M2-0（评审修复 1–10 项）全部完成；M2-1 的中立模块、V7 写包、Web cooker ABI 13、Web 与原生逐字节一致已完成（`43844495`…`bfccd5a6`）。
-
-| 阶段 | 内容 | 验收 | 对应原细项 | 状态 |
+| 模块 | 目标与设计 | 验收口径 | 实测 | 提交 |
 | --- | --- | --- | --- | --- |
-| **P1 包格式收尾** | 用新源码重新 cook 夹具，删掉 V6/V4 读取 | 数据层只剩 OEGPACK 7；夹具重 cook 后现有 oracle 全部通过；test:node 无新增失败 | M2-1 剩余部分（原 M2-1d） | 进行中（P1-1 SDF 段、P1-2 domain list 完成；P1-3 运行时切换、P1-4 重 cook、P1-5 删除 V6/V4 待做） |
-| **P2 植被在运行时渲染出来** | 发布 VegetationScene 与植物侧表；派生帧实例；GPU 种子批；`PART_REF` 展开与溢出控制；计数器 | Pine 一次加载能渲染，种子、遍历达标，截图与全展开一致无洞；Zorah 回归改为用户使用 Zorah 时重 cook 后验证 | M2-2 … M2-6、M2-闭合 | 未开始 |
-| **P3 远景替身** | 替身烘焙、图集池、替身光栅、DAG/替身溶解状态机、VSM 替身阴影 | 目标表中替身 GPU 时间、亮度比、轮廓 IoU、溶解闪烁达标；Pine + Zorah | M4-1 … M4-5、M4-闭合 | 未开始 |
-| **P4 地面层** | 地面层烘焙与地面页；地形着色接地面层；散布物与粗层材质距离溶解 | 远景苔藓、地被实例为 0；过渡不可见（截图序列） | M5-1、M5-2、M5-闭合 | 未开始 |
-| **P5 整体收口** | 流式（完整级图集、地面层页、PartInstance 页）；Pine 默认 TAA 与降级档；风；全量回归；文档定稿 | 目标表全部指标在同一次加载下达标；显存、运动路径 p95、闪烁、骨骼更新达标；结论并入领域文档，本页移入历史 | M6-1、M6-2、M7-1、M8-1 | 未开始 |
+| **A · 实例组层级剔除** | 设计第 4 节（已复核） | [卡](#a实例组层级剔除) | 未测 | — |
+| **B · 树分档** | 设计第 5 节（已复核，路线 1；待批准 B-Q1 / B-Q2 / B-Q9） | [卡](#b树分档) | 未测 | — |
+| C · 远景 impostor | 设计第 6 节；优先发布为驻留簇 | 同上 | 未测 | — |
+| D · 地被与地形交接 | 设计第 7 节；接管半径约 30 m | 同上 | 未测 | — |
+| E · VSM 缓存与整场景验收 | 设计第 8 节；现役页缓存 + 脏页预算之上补批固定成本与失效期读量 | 同上 | 未测 | — |
 
-每个阶段完成：跑 `npm run check:quick`、`npm --prefix engine run build:test`、`node tools/test-node.mjs` 与本阶段 oracle，改本页「状态」，日志追加一条。收尾时结论并入 [Visibility](../domains/visibility.md)、[Virtual Assets](../domains/virtual-assets.md) 与性能基线，本页和日志移到 `docs/history/workstreams/`。
+## 模块卡
 
+### A：实例组层级剔除
+
+**整卡交付**（数据流按执行顺序）：
+
+1. **组索引（GpuScene 持有）**：按**物理槽**建空间组。键 = `(floor(世界中心.xz / 64 m), geometry_record_index)`，键内按 0.25 m 量化的 XZ Morton 排序，每 64 个一组。GPU 侧是组表（32 B/组：AABB + `memberBase` + `count | flagsUnion`）和固定步长 64 × u32 的组成员；CPU 侧是槽→组、键→组 id 列表、组 id 空闲表。组 AABB 由 GPU compute 按脏组计算。索引随 GpuScene 的 candidate 事务提交或恢复，与 `activeSlots` 同次可见。
+2. **每 View 剔除**（主视图、光视图、GI 捕获；透明 role 共享主视图）：组剔除 → 每个可见组一个 64 线程工作组做逐实例剔除 → 本 View 的槽位图 + 待写槽列表。判定函数与 `selection_bounds_visible` 同口径（`view_geometry_selection.ts:77-94`），光视图另加 `hierarchy_shadow_requested`，并要求 `flagsUnion` 含 `CastsShadow`。
+3. **间接快照**：快照内核语义不变，`settings.x` 改读待写槽计数，派发改为间接（单线程 pass 算二维网格）。光视图只为“光位图 = 1 且主位图 = 0”的槽补写，**绑定主视图 camera buffer、写主视图本帧 generation**，卡内断言两个 buffer 是同一个。
+4. **种子过滤**：在 `selectBatches` 内、每批 `selection[0]` 之前加过滤 pass，按本 View 槽位图过滤种子，写入所有批复用的过滤区；用**工作组内前缀和 + 原子基址**压缩，不逐线程原子追加。`begin_packet_selection` 改读过滤计数。六个调用者（主不透明、透明前向、透明接收者需求、透明局部光、光视图、GI 捕获）全部继承。
+5. **FrameGraph 改线**：光视图节点把 `frameInstances` 从读改为写，返回 v2。晚于光视图（传递依赖它）的读者全部改读 v2，早于它的读者留在 v1；lowering 用 `frameInstancesAfterShadow` 一个变量切换，VSM 关闭时等于 v1。
+6. **删除**：全实例 `ceil(N/64)` 快照派发、`begin_packet_selection` 对 `selection.batch.y` 的依赖、光视图节点对 `frameInstances` 的只读声明。不留开关，不留全量退路。
+
+现有选择、packet、VisibilityKey、NativeSurface、VSM 页策略、时域不变。
+
+**范围**：
+
+- **可改**：
+  - `GpuScene`：组索引的生产、增量维护、事务与设备丢失重建。
+  - `ViewGeometryExecution`：每 View 剔除产品、间接快照、`selectBatches` 内过滤 pass 与过滤区。
+  - `view_geometry_instances.ts`（GPU 计数）、`view_geometry_selection.ts`（读过滤计数）、新增组 AABB / 组剔除 / 逐实例剔除 / 种子过滤 shader。
+  - `ShadowGeometryWork`、`VisibilityFeature`：光视图剔除、补写、`frameInstances` 写句柄。
+  - `FrameProgramLowering`：`frameInstances` 读者逐个改线，必要时拆分 `transparentGeometryResources`。
+  - `GiCardCapture`：同一套剔除，平面取捕获包围盒 6 个面。
+  - 对应单测、FrameGraph 编译单测、oracle。
+- **只读**：Cook、Release 格式、Loader、`ScenePublication`、VisibilityKey、NativeSurface、VSM 页策略、时域、`VsmDepthBoundsPass`（仍按 `activeSlots` 读源记录，归 E）。
+- **非目标**：选档（B）、地被接管（D）、HZB 组遮挡、光视图 GPU 生成种子（A-Q3 决定是否另立）。
+
+#### A 设计复核结论
+
+第一版 A 设计经逐行复核源码，发现以下问题，均已改入设计；开工时以设计第 4 节为准。
+
+**错误（已修正）**
+
+| # | 原写法 | 源码事实 | 修正 | 设计位置 |
+| --- | --- | --- | --- | --- |
+| E1 | 光视图写 `frameInstances` 即可，其他读者不动 | 新版本写者必须依赖上一版本的全部读者（`FrameGraph.ts:1117-1125`）；NativeSurface 等读 v1 且晚于 VSM，会成环：光视图 → atlas → NativeSurface → 光视图 | 读者按“是否传递依赖光视图”分类：`:256`、`:442` 留 v1；`:604`、`:859`、`:1281` 改 v2；`:270`、`:918`、`:1337`、`:1716` 待 A-Q5 核对 | 2.6、4.6 |
+| E2 | VSM / 光视图会读 `object_to_clip`，补写需另算 | `object_to_clip` 的消费者只有 packet 微剔除、主光栅、重心系数、Surface 补全、恢复路径 HZB；光视图 `raster=false`（`ViewGeometryExecution.ts:1257-1258`）、`previousHzb=null`（`ShadowGeometryWork.ts:150`），VSM 只读 `current_object_to_world`（`vsm_geometry.ts:25`） | 结论仍成立，但理由改正：补写必须绑主相机，使记录与主视图写的逐字节一致；A-Q4 关闭 | 2.3、4.4 |
+| E3 | 组不跨种子页，可按组区间拷贝种子 | 页按计划输入下标切，每页 1,024（`GeometryTraversalPlanPages.ts:46-49`）；计划输入跳过 `GeometryPending` 行（`GpuScene.ts:1729-1746`），页边界与序号对不齐 | 放弃区间拷贝，改为在 `selectBatches` 内按槽位图逐种子过滤 | 2.2、4.5 |
+
+**缺口（已补）**
+
+| # | 缺口 | 补法 | 设计位置 |
+| --- | --- | --- | --- |
+| G1 | 正确性硬门写成“逐像素一致” | 现役 wave 追加用原子，本身不确定；改为“改前改后差异 ≤ 改前 A/A 差异”，截断与状态计数为 0 | 4.1、4.11 |
+| G2 | 种子压缩的确定性 | 工作组内前缀和 + 原子基址，不逐线程原子追加；剩余的跨工作组顺序不确定与现役同类，按 A/A 判 | 4.5 |
+| G3 | 实例包围体是否包住全部根节点包围体 | 等价不变量的前提；种子构建时 CPU 断言并跑全量 Release（A-Q6），不过就报错，不静默 | 4.1、4.8 |
+| G4 | 交换删除与发布行序 | `GpuScene.remove`（`:1466-1492`）与 `ScenePublication` 行（`:1466-1481`）都是交换删除、尾部追加，序号与块连续性在退役后不成立；物理槽号稳定（`GpuScene.ts:630-632`）。组改为按物理槽建、GpuScene 派生、随 candidate 事务；结构变更只重建受影响键的组 | 2.1、4.2、4.8 |
+
+由此连带的变更：
+
+- **不再改 Loader**：原“Loader 块内 Morton 排序”作废（排序会被交换删除打乱，且不是稳定身份），排序移到 GpuScene 组索引的键内。
+- **A-Q2 关闭**：序号不能当组。
+- 主视图快照相关流量推算改为约 **0.38 GB**（计入组表、逐实例测试和过滤流量）。
+
+**开工第一步（纯 CPU，不改生产代码）**：
+
+| 编号 | 内容 | 状态 | 不过怎么办 |
+| --- | --- | --- | --- |
+| A-Q1 | 对全量 Release 跑 `geometryTraversalPlan` + 分页合并，给出主/光/透明/捕获各 role 的批数、`maxDepth` 分布、种子总数 S，算批固定成本（每批 4 + 2·maxDepth 个派发 + 1 个过滤 pass；主视图另加 packet 与全屏 render pass） | 未算 | > 1 ms 且空批不能零成本 → 停问（需改批结构） |
+| A-Q2 | 序号能否当组 | **已关闭：不能** | — |
+| A-Q3 | 光视图稳态的过滤 pass（S × 16 B）与批派发能否归零 | 依 A-Q1 | 需要光视图 GPU 生成种子 → 停问 |
+| A-Q4 | 光视图是否读主相机量 | **已关闭：不读**；补写绑主相机 + 断言 | — |
+| A-Q5 | `FrameProgramLowering.ts:270 / :918 / :1337 / :1716` 是否传递依赖光视图；`transparentGeometryResources` 是否被早于和晚于光视图的节点同时使用 | 未核对 | 存在同时依赖 v1 与 VSM 的读者、无法拆分 → 回设计 |
+| A-Q6 | 实例包围体 ⊇ 所有根节点包围体 | 未核对 | 不包含且 Cook 侧无法修正 → 回设计 |
+| A-Q7 | CPU 对 207 万实例算键、排序、建组的耗时 | 未测 | 超启动预算 → 按 cell 分片，跟随 Loader 分批激活；分片后仍超 → 回设计 |
+
+**推算预期值（验收对照）**：
+
+| 项（dense-forest） | 现状 | A 之后 |
+| --- | --- | --- |
+| 主视图快照实例 | 2,068,190 | 546,767（逐实例） |
+| 主视图逐实例测试 | — | 696,791（组粒度） |
+| 主视图 wave 0 线程 | 2,068,190 × 根数 | 546,767 × 根数 |
+| 主视图快照相关流量 | 1.06 GB | 约 0.38 GB |
+| 光视图稳态根访问 | 207 万 | 0（过滤 ≥ 33 MB 与批派发仍在） |
+| 新增常驻显存 | — | 约 35 MB |
+| 新增 CPU 内存 | — | 槽→组 8.3 MB |
+
+其他机位快照实例（逐实例）：terrain-far 77.2 万、trunk-near 40.5 万、dense-pan 57.0 万、canopy-up 4,847。A 不减少视野内实例数，单靠 A 不能让全量达标（设计 4.10）。
+
+**集中验收**：
+
+| 项 | 口径 | 判定入口 / 证据 |
+| --- | --- | --- |
+| 开工前置 | A-Q1、A-Q5、A-Q6、A-Q7 全部有结论，不过的按上表处理 | CPU 脚本，数据在 `.local/validation/` |
+| 正确性（硬门） | 改前改后 VisibilityKey、深度、VSM 各 clip 的差异 ≤ 改前 A/A；覆盖 8 标准机位、`composite-pine-offscreen` / `overlap`、`dense-pan` 运动 | `v0-run.mjs` quality / composite + `compare-shadow-clip.mjs` 口径；同 Release、同协议；先跑改前 A/A 定基线 |
+| 补写与各 role（硬门） | 画外投射者判例（主相机转开、投射者全在画外，阴影不变）；透明前向、透明接收者需求 / 局部光、GI 捕获各一判例 | 同上 + 专用机位 |
+| 截断与完整性（硬门） | 全部采样 `traversalDropped`、`packetDroppedTriangles`、`failedStatus` 为 0；A-Q6 断言全量通过 | `traceWork` |
+| FrameGraph（硬门） | {VSM 开/关} × {透明 开/关} × {AO 档位} 全部编译通过，无环、无多写者；确认 FrameGraph 有环检测，没有则补图编译单测，漏改读者时直接报错 | 单测 |
+| 工作量 | 快照实例数、逐实例测试数、wave 0 线程数、主/光 `visitedNodes` 与推算偏差 ≤ 15% | `traceWork` + 新增计数 |
+| 性能 | 快照 scope 245 与光视图选择 scope 的降幅与可见比例一致；整帧 GPU 中位/p95，3 轮交错；裁剪林 15k/30k/60k/120k 不回归 | `v0-run.mjs timing` |
+| 生命周期 | append / remove（交换删除）/ reconcile / patch 后，增量维护的组索引与从零重建一致；mutation 中止后索引恢复；View 退出、设备丢失后资源退役且从 CPU 列重建；无陈旧槽被引用 | 单测 + 既有 oracle（`view-geometry-coverage`、`view-geometry-cluster-recovery`、`vsm-resident-raster`） |
+| 回归 | `tsc --noEmit`、`check:quick`、Node 单测、registry 受影响项 | [验证规则](../VALIDATION.md) |
+
+**退出**：
+
+- **通过**：硬门全过、性能不回归且工作量与推算一致 → 提交，进入 B 的缺口补齐。
+- **缩小范围**：正确性过但某个 role（如 capture）不能共享剔除 → 该 role 保留全量快照并写明原因，其余切换。
+- **否决**：可重复的漏投射者或时域错配且三种修法无效 → 停问。
+
+**停问**：A-Q1 / A-Q3 超预算；A-Q5 出现无法拆分的双版本读者；需要改 VisibilityKey、实例 ABI、Release 或 VSM 页策略；推算与实测偏差 > 15% 且查明是推算假设错误。
+
+### B：树分档
+
+依赖 A 已提交。凡是用到 A 产品的地方，设计里都标了"依赖 A 4.x"；B 对 A 只增加输入（N1–N5），不改 A 的数据流。
+
+**整卡交付**（数据流按执行顺序）：
+
+1. **整株粗层 Cook**：每原型、每材质，把代表树的零件第 k 级切面按零件变换合并成一个 `CanonicalGeometryAsset`，走 `CookGeometryAssetV5` 产出普通簇 DAG（覆盖保持简化）。Cook 内按三个视向算累计覆盖比，`< 0.95` 的级及更粗的级截断不发布；`E_sw` 写进树表；收据含证书、三角数、字节。装配路径（PART_PROXY / PART_REF）不用。
+2. **Release 树映射**：scene 级树表（每树 64 B：原型、树根 id 区间、期望零件数、真实网格 AABB、`E_sw`）+ `eengine-cell-product-v2` 每块一个零件游程段 `(firstRow u16, count u16, tree u32)`；树根是普通 EINS 行，挂树原点所在 cell，model = 粗层；`compose-asset-releases.mjs` 同步搬运并重映射。构建期断言：游程行数 = 期望数、每树有树根、树 AABB ⊇ 零件包围盒。
+3. **Loader → GpuScene**：树号随 `addMany` 传入；GpuScene 按**物理槽**写槽→树（`u32 × highWater`）和 CPU 侧树活跃计数，随 candidate 事务提交或恢复。计数达到期望数才置 `complete`；不完整且有树根时强制粗层，没有树根时按现役画零件。
+4. **树 pass**（主视图 `begin` 内、A 的组剔除之前，4,008 线程）：`err_px` 只用主相机距离、不用视锥；滞回系数 `h`；写树状态 v2（跨帧）和本帧切换树列表。
+5. **档位谓词**：A 的逐实例剔除（主 / 光 / GI 捕获）先读槽→树与树状态，零件槽要 `expand = 1`、树根槽要 `expand = 0`，判定在读 96 B 源记录之前。光视图补写仍绑主相机；透明 role 经主视图槽位图继承。
+6. **VSM 失效输入**：depth bounds 节点内按光视图把切换树 AABB 投影成 `CasterDamage` 追加；脏页 pass 每帧必跑；不 bump `casterRevision`。
+7. **删除**：旧装配 ABI（`OegPackV7.ts` 的 `VegetationSections` 导入与 PART_REF 校验、`packPartRefV5`、`VegetationSections.ts` 及 3 个合同测试、`tools/vegetation/cells.mjs`、asset-core 的 `Build/SerializeAssemblyDomainV5` 与 CLI 入口）。不留开关，不留"全部展开"退路。
+
+现有选择、packet、VisibilityKey、NativeSurface、VSM 页策略、时域 owner 不变；切档不加交叉淡入。
+
+**范围**：
+
+- **可改**：
+  - asset-core：新增整株粗层 Cook 入口（复用 `CookGeometryAssetV5` 与覆盖保持简化）、证书与收据；删除旧装配 ABI。
+  - Release 工具：`compile-asset-release.mjs`、`offline-instance-spool.mjs`、`compose-asset-releases.mjs`（树表、游程段、树根行）。
+  - cell 消费者：`loadAssetRelease.ts`、`offline-release-verifier.mjs`、`release-startup-index.mjs`、`verify-offline-scene.mjs`。
+  - `GpuScene`：槽→树、树活跃计数、树状态分配，进 candidate 事务与设备丢失重建。
+  - `ViewGeometryExecution` 与 A 新增的剔除 shader：树 pass、档位谓词。
+  - `VsmDepthBoundsPass`、`vsm_depth_bounds.ts`：切换树 damage、脏页 pass 每帧必跑（**需 B-Q2c 批准**）。
+  - `FrameProgramLowering`：树状态、切换树列表的读写声明。
+  - 对应单测、FrameGraph 编译单测、oracle。
+- **只读**：实例 ABI（`GpuInstanceAbi`、`GpuFrameInstanceAbi`）、VisibilityKey、NativeSurface、时域 owner（TAA、XeGTAO）、VSM 页策略与 `dirtyPageBudget`、A 已定的组索引与数据流（只加 N1–N5 输入）。
+- **非目标**：impostor（C；B 只预留 2 位档位与 `E_impostor = +∞`）、地被接管（D）、VSM 排空窗口（E）、交叉淡入、风与编辑。
+
+**开工前置**：
+
+| 编号 | 内容 | 状态 | 不过怎么办 |
+| --- | --- | --- | --- |
+| B-Q1 | 树表 + cell-product-v2 游程段（推荐，≤ 1.6 MB）或 EINS0002 加列（8.3 MB） | **需批准** | 不批 → B 不能开工 |
+| B-Q2 | (a) 不改实例 ABI / VisibilityKey，确认；(b) 对 A 的新增需求 N1–N5；(c) VSM 失效输入扩展 | **需批准** | (c) 不批 → 切档后阴影错配，B 不能开工 |
+| B-Q4 | A 落地后测每 10 万（快照 + wave 0）实例的毫秒斜率 | 依赖 A | 斜率 × 30.8 万 ≤ 0.9 ms → B 只保留树映射、并入 C，停问 |
+| B-Q5 | pine_01、silver_fir_01 跑真实整株粗层：三角数、字节、各级三向覆盖（并入 B-Q3 覆盖证书）、`E_sw` | 未核对（纯 CPU） | 多数大树原型证书不过且 B2 超预算 → 停问（路线 3 或放弃） |
+| B-Q6 | 沿 `dense-pan` 按 D 口径算每帧切换树数与脏页上界，冻结 `h` | 未核对（纯 CPU） | 超 E 预算 → 加大 `h`；仍超 → 停问 |
+| B-Q7 | `rg` 全量确认 PART_REF / `VegetationSections` 无生产消费者 | 未核对 | 有生产消费者 → 回设计 |
+| B-Q8 | GI 捕获宿主节点与帧序；新树根行 `MotionInvalid` 初值 | 未核对 | 宿主早于 visibility → GI 捕获读 v1 并写明 |
+| B-Q9 | 粗层存储预算 0.46–1.8 GB（现有几何页 208 MB） | **需批准** | 不批 → 降 k 或缩原型范围，仍超 → 停问 |
+
+**推算预期值（验收对照）**：
+
+| 项 | A 之后 | A + B1 |
+| --- | --- | --- |
+| dense-forest 主视图快照实例 | 546,767 | 239,363（−56.2%） |
+| terrain-far 主视图快照实例 | 771,725 | 303,635（−60.7%） |
+| dense-forest 每帧展开 | — | 39 棵树 / 44,018 零件 / 1,062 树根 |
+| dense-forest wave 0 实例 | 546,767 × 根数 | 239,393–246,827 |
+| 主视图快照相关流量 | 约 0.38 GB | 约 0.23 GB |
+| 新增常驻显存 | — | 约 8.6 MB |
+| 粗层盘上存储 | — | 0.46–1.8 GB（B-Q5 定） |
+| 脏页 pass | 只在 caster 变化时 | 每帧 49 个工作组 |
+
+B2（D ≥ 128 px 展开）：dense-forest 455,297（−16.7%），terrain-far 615,081（−20.3%）。B1 后快照的 81% 是地被（归 D）。按带宽下界 B1 只省 0.35–0.54 ms，**小于** p95 波动约 0.9 ms，所以 B-Q4 是开工门（设计 5.10）。
+
+**集中验收**：
+
+| 项 | 口径 | 判定入口 / 证据 |
+| --- | --- | --- |
+| 开工前置 | B-Q1 / B-Q2 / B-Q9 已批；B-Q4–B-Q8 有结论 | CPU 脚本，数据在 `.local/validation/` |
+| 互斥（硬门） | 每 View 统计"每树通过谓词的表示数"，`= 2` 与"树根已活跃但两种都不过"的树数为 0；8 机位 + `dense-pan` + 启动期部分激活 | 新增计数器 + `traceWork` |
+| 跨 View 一致（硬门） | 主视图与光视图按树的档位差异数为 0；画外投射者判例（转开相机，阴影树档不变） | 同上 + 专用机位 |
+| 正确性（硬门） | 展开树区域 Key、深度、VSM 各 clip 差异 ≤ 改前 A/A；粗层树判定器 v2 能量 / 亮度 0.95–1.05（near / mid）；截断为 0 | `v0-run.mjs` quality / composite + `compare-shadow-clip.mjs` |
+| VSM（硬门） | 沿 `dense-pan` 走过切换后，缓存页与全量失效重画逐 clip 差异 ≤ A/A；切换脏页数与推算偏差 ≤ 15% | 同上 + 脏页计数 |
+| FrameGraph（硬门） | {VSM} × {透明} × {AO 档位} × {GI} 全部编译，无环无多写者 | 单测 |
+| 工作量 | 快照实例、wave 0、切换树数与推算偏差 ≤ 15% | `traceWork` + 新增计数 |
+| 性能 | 整帧中位 / p95，3 轮交错；改前改后的差大于 A/A 波动才记收益 | `v0-run.mjs timing` |
+| Cook | 证书收据、存储收据、构建期断言全量通过 | Cook 收据 |
+| 生命周期 | append / remove / reconcile / 中止 / 设备丢失后槽→树与从零重建一致 | 单测 + 既有 oracle |
+| 回归 | `tsc --noEmit`、`check:quick`、Node 单测、registry 受影响项 | [验证规则](../VALIDATION.md) |
+
+**退出**：
+
+- **通过**：硬门全过、工作量偏差 ≤ 15%、性能差大于 A/A 波动 → 提交（1–3 个），进入 C 的缺口补齐。
+- **缩小范围**：个别原型证书不过 → 该原型不发布粗层、永远展开，收据列出；GI 捕获宿主成环 → 捕获读 v1 并写明。
+- **否决**：B-Q4 斜率不足 → 只保留树映射、并入 C，停问；B-Q5 多数大树不过且 B2 超预算 → 停问（路线 3）。
+
+**停问**：B-Q1 / B-Q2 / B-Q9 未批；需要改实例 ABI、VisibilityKey 或 Native Shading 合同；需要改 A 的设计（超出 N1–N5）；B-Q5 失败且 B2 超预算；同一问题三种方案不达标；推算与实测偏差 > 15% 且查明是推算假设错误。
+
+#### B 设计复核结论
+
+第一版 §5 写完后，逐条重读 §5 里全部 76 处 `文件:行` 引用（脚本 `.local/validation/vegetation-b-design-20261127/extract-cites.py`、`dump-cites.py`，原文摘录在 `section5-cite-dump.txt`）。
+
+**错误（已修正）**
+
+| # | 原写法 | 源码事实 | 修正 |
+| --- | --- | --- | --- |
+| E1 | 光视图按页 texel 的误差在 `hierarchy_lod.ts:136-140` | `:136` 是正交误差常量，替换光视图误差的函数在 `:143-152`，注释 `:138-142` | 改为 `:138-152`（2 处） |
+| E2 | 普通 cook 的 `dilate` "只在双面时开" | `dilate = twoSided && (borderDilation == TwoSided \|\| cutout)`（`GeometryCooker.cpp:788`） | 写全条件 |
+| E3 | PART_REF 在 engine/src 只有 `OegPackV7.ts:374` 一处校验 | 另有 `OegPackV7.ts:483-528` 一组校验、`VegetationSections.ts:656` 上限检查 | 补全行号；删除项同步 |
+| E4 | cell 产品直接消费者 7 个（子 agent 清单） | `rg cell-product-v1` 只有写者、`loadAssetRelease.ts`、`offline-release-verifier.mjs`；读 `blocks` 的是 `release-startup-index.mjs`、`verify-offline-scene.mjs`；`asset-package-planner.mjs` 未见直接读取 | 按角色分类；planner 标"未核对" |
+| E5 | `Build/SerializeAssemblyDomainV5` "只有离线 CLI 调用" | 还有 `tests/AssemblyDagTest.cpp` | 补上 |
+| E6 | `rebuildDepth` 在 `VsmGeneration.ts:160-166` | `rebuildDepth` 是 `:161`，`:162-165` 是 `rebuildDepthRange` | 改为 `:161` |
+| E7 | 共享资产循环 `GeometryCooker.cpp:1053-1054` | 函数签名在 `:1055` | 改为 `:1053-1055` |
+
+**子 agent 回报项（已重读确认）**：`AssemblyCook.h:112-128`（`AssemblyDomainInputV5`，实例结构 `:90-93`）；`cli/main.cpp:411`、`:429`。
+
+**仍标"未核对"**：默认 VSM 图集尺寸（3,136 槽 = 49 组只核对了公式 `VsmCapabilities.ts:87-88`）；新树根行 `MotionInvalid` 初值（B-Q8）；Pine 原型材质数（每树 1–8 根的上下界）；`asset-package-planner.mjs` 是否间接消费 cell。
+
+**连带改正的旧设计**：2.1"树身份不进 Release"改为"显式身份只在 Cook 侧，Release 只有隐式行序"；2.1"cell 会被流式激活和退役"改为"只有分批激活与 detach，没有流式退役"（`deactivateCellBlocks` 只有合同测试调用）；旧 B1"3.8 万 + 1,100"、B2"27.7 万"按零件原点估算，偏低，改为真实网格 AABB 的 44,018 + 1,062、260,248 + 766。
+
+## 后续模块
+
+进入前各自补齐设计中的缺口清单，不提前锁 ABI。
+
+| 模块 | 进入条件 | 预先确定的判据 |
+| --- | --- | --- |
+| **B · 树分档** | 见[卡 B](#b树分档) | 见卡 B |
+| **C · 远景 impostor** | B 已提交；C-Q1–C-Q3 补齐；若需 `frag_depth` 等合同扩展，获用户批准 | 图集 ≤ 80 MB；画质判据为对原树的覆盖能量与亮度比（`0.95–1.05`），不满足则该原型保留粗层 |
+| **D · 地被与地形交接** | A 已提交；D-Q1–D-Q4 补齐 | 接管半径约 30 m：近处实体 dense-forest 约 5.7 万（逐实例）；60 m 已近全量视锥地被（18.5 万），不作退路；接管区地被几何工作为 0、不露裸地 |
+| **E · VSM 缓存与整场景验收** | A–D 已提交 | 在现役页缓存与脏页预算上解决批固定派发与失效期全量读（E-Q1/E-Q2）；核对 GI 捕获自有快照的显存；全量 8 机位整帧 GPU `≤ 16.6 ms`、运动路径 `p95 ≤ 20 ms`，失效窗口有界 |
 
 ## 决策记录
 
-- 2026-11-22：根因是 cluster 下限被实例数钉死；一句理由：离线统计与 SSE 对照一致。
-- 2026-11-23：不参考 threejs-nanites；用户评价效果差。
-- 2026-11-23：否决兼容现有架构的简化第一版；用户要求性能和效果优先。
-- 2026-11-23（D1）：alpha 卡片在 cook 时几何化；运行时去掉 MASK。
-- 2026-11-23（D2）：植被场景默认开 TAA；溶解依赖时域。
-- 2026-11-23（D3）：格式只升级一次，位置量化并入；避免两次重 cook。
-- 2026-11-23（D4）：替身图集靠流式和帧网格档位控内存；基础级常驻。
-- 2026-11-23（I1–I2）：OEGPACK 7 / Product schema 6 / ABI V5；不保留 OEGPACK 6 读取，全部重 cook。
-- 2026-11-23（I3–I7）：cook 三段（C++ 几何 → GPU 烘焙 → C++ 编码）；几何化在 C++；植被只走离线 OEGPACK 7。
-- 2026-11-23（I8–I9）：植物 = 场景实例 + 侧表，部件 = GPU 派生帧实例；遍历记录不变。
-- 2026-11-23（I10–I15）：替身用保守深度网格两遍 + 16 桶；VSM 表示按 clipmap 级选；GI 只用查询割（体素相关部分被 (27) 取代）。
-- 2026-11-23（I16–I20）：位置量化每轴 16 bit；SmartImposter 忠实移植登记；根批次修复存 stash；风最后做；散布物斑块没有替身。
-- 2026-11-23（M0-2）：X1 不通过改保守深度网格；X3 通过；X2 不通过转 D5。
-- 2026-11-23（M0-4）：资产 flags 位 0–4、组 `PART_PROXY = 0x80`；V5 位置流 xy 前、z 后。
-- 2026-11-23（M1-1）：AtlasPage 自然对齐、子表 8 字节对齐、空表 (0,0)；规格已同步。
-- 2026-11-23（M1-2）：Pine 清单从冻结源推导（`derive-vegetation-manifest.mjs`）；重跑装配会改写冻结输入。
-- 2026-11-23（M1-3）：覆盖率用引擎外观程序逐 texel 求值；容差改为世界空间 0.25 mm；增长 ≤ 8 倍走 part，否则 coarse-layer；Clipper2 + earcut 登记来源。
-- 2026-11-23（M1-4）：部件 = 清单组件，只合并 < 1,024 三角形小组件；粗层移植 clod；E_proxy 取部件终端最大误差 × 最大缩放。
-- 2026-11-23（M1-5）：宽 meshlet 高位流；容差 0.125 mm ÷ 最大缩放；步长按源图元选；验收按压缩后字节。
-- 2026-11-23（M1-6）：散布判定加每实例 ≤ 4,096 三角形；斑块上限 262,144；斑块 / cell 划分在 JS；第 0 层不存拷贝（M1-4b 实施）。
-- 2026-11-24：头部 272 / 280 给 GI SDF 段；植被包不写 SDF。
-- 2026-11-24（M1-7 + M1-8）：合并为一个单元；bootstrap 规则按资产类别区分；写包实现决定 (1)–(10)，见[规格 §9](../specs/oegpack-7.md)。
-- 2026-11-24 至 11-25：(11)–(26) 切包为物种包 + cell 包、PartInstance 下沉页数据区、导入表与 oracle 加固、无组 cell 包放行空格式表；逐条见[规格 §11 切包](../specs/oegpack-7.md)。
-- 2026-11-25（M1-9）：(27) 去掉体素层；Pine 最差视角 6,395,886 砖远超 ≤ 50 万判据，M3 删除。
-- 2026-11-25：植被文档合并为一份设计 + 本工作线，旧设计移入 `docs/history/design/`；评审发现排为 M2-0 前置；两份设计并存且与 (27) 不一致。
-- 2026-11-25（P1-1，决定 (28)，用户授权）：OEGPACK 7 补网格 SDF 段，与 V6 内容逐字节一致。取舍 A 选 1：SDF 从量化前的精确叶子割（V4 等价 cook）生成，而不是从 V5 解码的量化位置生成（会在 r8 取整边界差 1，做不到逐字节）、也不从源三角形重做（另起一套生成路径）。取舍 B 选 (a)+(c)：段目录紧跟块目录、在植被段前；SDF 页在全部几何页之后，不占 64 MiB 首帧。理由：GI 结果与 V6 完全一致，GI 不回退；首帧预算不变。代价：V7 非植被 cook 每个资产多跑一次 V4 叶子 cook（cook 时间与峰值内存上升，未单独测量）。植被包（装配域、斑块域）仍不写 SDF：没有精确叶子。
-- 2026-11-25（P1-2，决定 (29)，按授权直接决定）：domain list 迁 OEGPACK 7。第一段 `--domain-output` 在 `--pack-format 7` 下同一次 cook 写 `domain.oelod`（V4 精确叶子，只供 SDF，与 V6 逐字节一致，测试核对）和 `domain-v5.oelod`（OELOD005，CookedAssetV5，写后与第二段读入都按 V5 组 / meshlet / 顶点格式完整校验）；量化步长按 §3.5 取 0.125 mm ÷ 该 mesh 最大放置缩放，`meshInstanceScales` 提前到第一段之前，缩放写进 LOD 动作描述符（V6 描述符不变，已有缓存不失效）。第二段列表在 V6 五列后插入 V5 偏移、长度、路径（共 8 列），V4 叶子 + 缩放 + MASK 覆盖交 `BuildMeshSdfSection`，V5 资产交 `WritePackV7`；去重按 V4 资产身份，缩放取最大、覆盖率冲突时排除 MASK，与 V6 相同；同一几何的重复域若步长不同取最细步长。装配动作阶段名 `geometry-prototype-assembly-v7`，输入为每域 V4、V5 两个 blob。备选：第二段从 V4 叶子现场 cook V5（否：第二段是装配，重跑 LOD 违背两段分工）；只存 V5 域并从中解码叶子出 SDF（否：量化后 SDF 不能与 V6 逐字节一致，见 (28)）。代价：LOD 域缓存约翻倍；不同缩放的同一几何得到不同 V5 域（步长不同，不能共享缓存）。默认格式暂留 6，P1-3 运行时切换时改为 7。用户决定：Zorah 暂不重 cook；P1-5 完整删除 V6/V4，不保留旧读取路径；Zorah 本地旧包为 V6，删除后需重 cook 才能加载，用户授权延后；P2 验收中的 Zorah 回归改为用户使用 Zorah 时重 cook 后验证。
-- 2026-11-25：用户授权今后格式 / 实现取舍按推荐方案直接决定，选项与理由写入本节与提交信息；只有会导致 GI 或现有功能回退、或必须放宽断言时才停下。
-- 2026-11-25（P1-3 前置，只新增不接入）：新增 `engine/src/shaders/geometry_source_decode_v5.ts`（V5 meshlet 头 56 B、位置含 widePosition、法线、切线含符号编码 1/2、uv0/uv1、颜色；常量全取自 `GeometryLayoutV5.generated.ts`），现有着色器与运行时未改。GPU oracle `geometry-source-decode-v5` 通过（5 个 meshlet / 239 顶点，位置、uv、切线符号 1912 通道逐位一致，法线 / 切线 xyz / 颜色与现有 CPU 解码最大误差 5.96e-8）；实测布局与给定 V5 布局一致。现有 CPU `decodeFloat16` 把 half -0 读成 +0，oracle 按原始位补回符号以保持逐位比较（未改该函数）。核实：OegPackV7 用 `decodeGroupHeaderV4` 解组头与 V5 组头逐字节一致（C++ `using GroupHeaderV5 = GroupHeaderV4`，64 B 每字节恰属一个字段，合同测试 `group-header-v5-v4-identity`）。P1-3 剩余：着色器解码接入（含 `world_ray_geometry.ts`）；CPU 页解码 7 个文件换 V7；约 25 个文件 V4→V5 ABI；离线默认格式改 7；V6 测试辅助迁 V7；GI GPU oracle。
-
-## 待验证问题
-
-1. 网格深度误差（0.12R 薄壳）对 SSR、AO、接触阴影的影响 —— 需 M4 闭合截图对比与误差统计。
-2. VSM 替身阴影只画深度网格时树冠多层透光的亮度损失 —— 需 M4-5 亮度比实测。
-3. 卡片几何化在本引擎的实际加速比 —— 需 M2 闭合光栅计时（几何化前后）。
-4. coarse-layer 材质（moss、fern、pine_cover）近处 alpha 测试成本与粗层过渡 —— 需 M2 闭合计时与截图。
-5. 量化位置在屏幕空间效果里是否可见 —— 需 M2 闭合截图对比。
-6. 部件合并阈值（`mergeTris`、直径比）对剔除效率的影响 —— 需 M2 闭合两档对照计数。
-7. 仰角低于 −10° 强制 DAG 的代价 —— 需山谷仰视视角 GPU 计时。
-8. 替身切换阈值 τ 的标定 —— 需 M4-4 亮度与轮廓对比。
-9. VSM clipmap 级切换时页损伤频率 —— 需 M4-5 运动路径计数。
-10. Zorah 重 cook 的时间与磁盘 —— 需 M2-闭合前实测。
-11. 斑块量化域坐标原点与 >2.42 km 误差界（F7） —— 需读 cook 端取值代码或加大坐标测试。
-12. `maxPartInstances` 默认值、`contentHash` 是否裸 SHA-256（derive 重算 gltfSha256 的前提） —— 需源码核实。
-13. `foliage-coverage` 失败是测试过时还是回归 —— 需 `git log -L` 找到 VSM stride 改动提交。
-14. `Fsr3UpscalerRuntime.ts` 收到 foliage 标记后的接线 —— 需读函数体确认。
-15. 三角形光栅 3 ms 预算（中景上界约 4.7M 三角形） —— 需 M2 闭合 GPU 计数。
-16. GI SDF 与体积雾和植被的交互 —— 需在设计里补方案后由 GI 工作线确认。
-
-## 附录：原细项编号对照
-
-只用于对照提交历史；进度以上方阶段表为准。提交号为 2026-11-25 中文化重写之后的新号。
-
-证据为 2026-11-25 只读评审的本地报告（未入库）；结论已写入[植被设计](../design/eengine-vegetation-2026-11.md)。
-
-| 步骤 | 内容 | 完成标准 / 检查 | 状态 |
-| --- | --- | --- | --- |
-| M0-1 | 根批次修复存 `stash@{0}` | 工作区干净 | ✅ |
-| M0-2 | 平台试验 X1–X3 | 结论进基线 | ✅ `62186b97` |
-| M0-3 / M0-4 | 来源账本；V5 布局文件与位号 | 账本齐全、生成文件可编译 | ✅ `8d016d2b` |
-| M1-1 / M1-2 | V5 结构；装配清单 | 契约往返；17 装配、1,824 株逐位还原 | ✅ `51d826ea` |
-| M1-3 | 覆盖率描述符 + 卡片几何化 | 6 个 MASK 材质可降（阈值见 M2-0-10） | ✅ `3185cf56` |
-| M1-4 | 部件合并 + 装配粗层 DAG + PART_PROXY | 单根、互斥不变量 oracle | ✅ `2fdc69bd` |
-| M1-5 | 位置量化 | 无裂缝；压缩后 −24.7% | ✅ `f4b91811` |
-| M1-6 | 散布物斑块 + Cell + Release 侧表 | 868,940 放置精确还原 | ✅ `1bf1b45d` |
-| M1-4b | 粗层第 0 层不存拷贝 | 不变量 oracle；基线 2.13 | ✅ `ee7e9d8e` |
-| M1-7 + M1-8 | OEGPACK 7 写包与双侧校验；切包 | 首帧 10.1 / 6.4 MiB ≤ 64 MiB；oracle 2 正 16 反 | ✅ `b75f54d8`…`255f830e`、`5619d1f5`…`22c0ff59` |
-| M1-9 | D5 判定 | 决定 (27) 去体素 | ✅ `76dc946c` |
-| **M2-0-1** | 校验器双向补齐：PART_REF 序号 < 域 `partInstanceCount`（F1）；序列化后复查 `maxParentError = G₀` 单调（F2，`GeometryCooker.cpp:1510`）；TS 的装配 / 域 / PartProxy 语义检查移植到 C++，C++ 逐页深度检查移植到 TS（F3） | 每条规则一个 oracle 反例，C++ 与 TS 拒绝信息命中同一规则 | ✅ 未提交：9 个新反例双边同文拒绝（`vegetation-pack-v7.test.mjs`） |
-| M2-0-2 | 体素保留位拒绝非 0（F8）：资产掩码 `0x17`、组掩码 `0xbf`、装配标志拒 bit2；写包、C++ 读包、TS 读包三处 | 三个反例双边拒绝 | ✅ 资产/组/装配位双边反例（装配 bit2 于 M2-0-3 用 cell 包补齐） |
-| M2-0-3 | V1：`VegetationSections.ts:637` 资产序号减导入偏移 | 带导入 + Assembly 的正例通过 | ✅ 域资产序号减导入资产数再查 AssetToAssembly（TS + C++ 读包）；cook 写 Assembly/AssetToAssembly，cell 包正例双边通过 |
-| M2-0-4 | F15：只含终端 PART_PROXY 域、无格式的包不误拒（同决定 (26) 一类） | 正例通过；有组却无格式仍拒 | ✅ `8e14a6e3` `8b2cd5ee`：仅 PART_PROXY 组可空格式表、PART_PROXY 组 format id 须为 0；正例 + 2 反例双边一致 |
-| M2-0-5 | stage-a 变换文本改为位精确（`%a` 或 u32 位模式，保住 −0） | 放置逐位还原测试（不只是数值相等） | ✅ `54ba8c21`：`c` 行写 f32 位模式，逐位测试 3/3；原生端到端 −0 读回测试待补 |
-| M2-0-6 | V4 cook golden 哈希清单入库 | test:node 门禁比对 4 场景 918 文件 | ✅ `f7f622a4`：逐字节比对，两次 cook 一致，test:node 新增失败 0；M2-0-5 端到端 −0 读回 `f594478f` |
-| M2-0-7 | scene-assembly-input：实例化节点不再静默丢几何（S1）；归一化整型 ROTATION/SCALE 按类型读（S2） | 两个合同测试反例 | ✅ `c3da908c`：S1/S2 合同测试 5/5，Pine 输入不变 |
-| M2-0-8 | 绑定数检查 `banks+9` → `banks+10`（`ViewGeometryExecution.ts:74`，实际 14 个存储缓冲） | 检查与布局一致的单测 | ✅ `dde1c229`：上限从绑定布局推导（`banks+10`），真机 GPU 未验 |
-| M2-0-9 | 设计修正（先改设计再动代码）：派生槽溢出不出洞（F14，第 0 层无 cluster 兜底）；VSM 分视图派生区或停在粗层（共用 `main.instances`）；时域保护门控改为「有 hashed 路由或存在 VegetationScene」，溶解与替身覆盖率也设覆盖率位；种子溢出改为提高 SSE，不计入 `plant_culled`；删除 §6.2 第二次 HZB 构建 | 设计对应章节已改；派生容量缩小的 GPU oracle 用例写好（M2-5 跑） | ✅ `6755cd45`：设计已改（F14 回退父粗层、种子溢出计 seed_overflow 提 SSE、VSM 停粗层、删第二次 HZB）；GPU oracle 骨架 7 条断言，M2-5 注册并跑 |
-| M2-0-10 | 卡片阈值重新标定 + 画质 oracle 定义；cook 达不到即失败，不再静默退回 0.5 | 目标表新口径；cardify-scene 阶梯 / 模式选择有测试 | ✅ `b1ccbd67`：part IoU ≥ 0.95、MASK ≤ 4 倍硬门，不达 cook 失败；卡片契约 6/6，V4 golden 通过 |
-| M2-1 | TS 加载 OEGPACK 7 / ABI V5，删 V6/V4 读取；Web cooker 升 V5 | 夹具重 cook 后现有 oracle 通过 | 部分完成：`43844495` `9d8e505f` `4be61896` `0684d4d8` `bfccd5a6`；剩余并入 P1 |
-| M2-2 | 发布 VegetationScene、植物侧表、`instanceToPlant` | 契约测试 | 未开始 |
-| M2-3 | 派生帧实例 + 派生 identity + `eengine_frame_instance_build` | `vegetation-part-ref` oracle | 未开始 |
-| M2-4 | V1/V2/V2b + GPU 种子批（DAG / OUT 两态） | 种子数达标 | 未开始 |
-| M2-5 | `PART_REF` 展开 + 溢出控制（作为一个原子单元切换） | 截图与全展开一致、无洞；派生容量缩小 oracle 通过 | 未开始 |
-| M2-6 | 计数器与 DevTools 范围 | 报告可见全部新计数 | 未开始 |
-| M2-闭合 | Pine 一次加载 + Zorah 回归（先重 cook） | 种子、遍历达标；Zorah 不回退 | 未开始 |
-| M3 | 已删除：D5 去体素层（决定 (27)） | — | — |
-| M4-1 | 阶段 B 替身帧 + 可见度网格 + 保守深度网格；阶段 C mip、BC、装页 | 同机逐字节可复现 | 未开始 |
-| M4-2 | ImpostorAtlasPool（基础级） | 绑定与页表契约 | 未开始 |
-| M4-3 | 替身光栅：保守深度网格两遍 + 16 桶间接绘制 | `vegetation-impostor` oracle；2000 株 ≤ 1.5 ms | 未开始 |
-| M4-4 | DAG/BOTH/IMPOSTOR 状态机 + 共享随机数溶解；τ 标定 | `vegetation-dissolve` oracle | 未开始 |
-| M4-5 | VSM 替身阴影 + clipmap 级切换与页损伤 | 亮度比达标、损伤频率有界 | 未开始 |
-| M4-闭合 | Pine + Zorah | 远景指标达标 | 未开始 |
-| M5-1 | 地面层烘焙与地面页（先在设计里定字节布局与烘焙规则） | 颜色与散布物平均色一致 | 未开始 |
-| M5-2 | 地形着色接地面层；散布物与粗层材质距离溶解 | 过渡不可见（截图序列） | 未开始 |
-| M5-闭合 | Pine | 远景苔藓、地被实例 0 | 未开始 |
-| M6-1 | 完整级图集按需上传 + 预算 + 每帧上传上限 | 运动路径无卡顿（单次上传不吃掉 p95 余量） | 未开始 |
-| M6-2 | 地面层页流式；PartInstance 页按 cell 流式；真实规模首帧超限测试 | 显存达标 | 未开始 |
-| M7-1 | Pine 默认 TAA + jitter；历史规则；降级档 | 闪烁指标达标 | 未开始 |
-| M8-1 | 风：骨架、方向模板、刚性绑定、包围盒扩张 | 骨骼更新 ≤ 0.2 ms | 未开始 |
-- 2026-11-25（P1-3 前置二，只改 CPU 辅助与 oracle，不切运行时）：修 CPU half 解码符号：`decodeStoredVertexComponent` 在 bias 为 0 时不再加 0（-0 + 0 = +0 曾把 0x8000 折成 +0），与 WGSL `unpack2x16float` 逐位一致；oracle `geometry-source-decode-v5` 删掉补符号的绕行，宽位置 y 高位测试值 0xff→0x7f，|origin+offset| 收回 2^24 契约内。验证：check:quick 通过；build:test 后 test:node 已知 118、无新增；GPU oracle geometry-source-decode-v5 PASS（5 meshlet / 239 顶点 / 1912 通道逐位，最大误差 5.96e-8，NVIDIA Turing）。P1-3 运行时切换未做（本次额度不足以在一个提交内完成着色器 + CPU 7 文件 + 约 25 个 V4→V5 消费方 + 默认格式 7 + V6 辅助迁移 + GI oracle，按规则不留半成品）。剩余清单不变：着色器接入（virtual_geometry_product.ts 组头 / meshlet 头改 V5 56 B、geometry_source_decode.ts 的 frame_vertex_* 改用 V5 片段并提供 geometry_v5_word、world_ray_geometry.ts），删除 V4 解码；CPU 页解码 7 文件换 OegPackV7；约 25 个 GeometryAbiV4 消费方迁 V5；cook-range-gltf-scene.mjs 与原生 cooker 默认 7；V6 测试辅助迁 V7；GI GPU oracle。卡点：仅额度，无技术阻塞。
+| 日期 | 决定与理由 | 证据 |
+| --- | --- | --- |
+| 2026-11-27 | V0 可证否决后重选路线：瓶颈是实例数；采用实例组层级 + 树分档 + impostor + 地被交接；地被保留作者摆放；远景 impostor 为主、体素备选 | [设计](../design/eengine-vegetation-instance-hierarchy-2026-11.md) · [日志](vegetation-log.md) |
+| 2026-11-27 | 推进纪律：每模块先按源码推算成本与上限，再实施；不再以实验探索方向 | 同上 |
+| 2026-11-27 | 设计按源码重写：光视图补写快照；种子处理放在 `selectBatches` 内；地被接管按实例计数（组粒度高估一倍） | 设计第 2–4、7 节 |
+| 2026-11-27 | 源码复核后修正 A：组改为按物理槽建、GpuScene 派生、随 candidate 事务（撤回“Release 块内序号区间 + Loader 排序”，交换删除使序号不稳定）；种子按槽位图过滤（撤回按组区间拷贝，页边界与序号对不齐）；光视图写 `frameInstances` v2 并逐个改线读者（避免 FrameGraph 环）；正确性判据改为 ≤ A/A | 设计 2.1–2.6、4.1–4.6；本页[复核结论](#a-设计复核结论) |
+| 2026-11-27 | B 写透到可审批：选定路线 1（树根作为实例行 + 主相机距离的每帧树 pass + A 逐实例剔除内的档位谓词，全部 View 读同一份树状态）；否决 PART_REF（快照不省、跨 View 档位不一致、恢复退休链）；路线 3（零件 ↔ impostor）留作 B-Q5 不过时的退路；树映射推荐 scene 级树表 + cell-product-v2 游程段；切档自带 VSM damage 输入。B1 带宽收益低于噪声，B-Q4 作开工门 | 设计第 5 节；本页[B 复核结论](#b-设计复核结论) |

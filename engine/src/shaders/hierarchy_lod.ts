@@ -133,11 +133,20 @@ fn hierarchy_projected_error_at_position(
 
 `;
 
+const ORTHOGRAPHIC_ERROR = "return world_error / (*view).orthographic.x * (*view).sse.y;";
+
 /** Directional shadow error is measured against the finest intersected dirty
- * page's actual texel. Traversal and Product coarse handoff share this kernel. */
+ * page's actual texel (SHADOW_TILE_QUERY_WGSL owns the clip/page table).
+ * The branch is keyed by the shadow-domain flag in orthographic.w, so one
+ * module serves main, capture and light views; only light views change.
+ * Traversal and group handoff share this kernel. */
 export function hierarchyShadowLodWgsl(): string {
+  if (!HIERARCHY_LOD_WGSL.includes(ORTHOGRAPHIC_ERROR)) {
+    throw new Error("Hierarchy LOD orthographic error kernel changed; update the shadow error splice");
+  }
   return HIERARCHY_LOD_WGSL.replace(
-    "return world_error / (*view).orthographic.x * (*view).sse.y;",
-    "return hierarchy_shadow_error(world_error, sphere);"
+    ORTHOGRAPHIC_ERROR,
+    `if (*view).orthographic.w != 0.0 { return hierarchy_shadow_error(world_error, sphere); }
+    ${ORTHOGRAPHIC_ERROR}`
   );
 }

@@ -107,14 +107,17 @@ export class GeometryTraversalPlanPages {
       for (const batch of plan.batches) {
         const first = page.offset / 4 + batch.first;
         const previous = batches.at(-1);
-        // Adjacent pages merge while their roots fit one node queue wave.
+        // Adjacent pages merge while all three static queue bounds still fit.
         if (previous && previous.first + previous.count === first &&
-            previous.nodeBound + batch.nodeBound <= this.nodeCapacity) {
+            previous.nodeBound + batch.nodeBound <= this.nodeCapacity &&
+            previous.groupBound + batch.groupBound <= this.nodeCapacity &&
+            previous.upperBound + batch.upperBound <= this.capacity) {
           batches[batches.length - 1] = {
             first: previous.first,
             count: previous.count + batch.count,
-            upperBound: Math.min(this.capacity, previous.upperBound + batch.upperBound),
+            upperBound: previous.upperBound + batch.upperBound,
             nodeBound: previous.nodeBound + batch.nodeBound,
+            groupBound: previous.groupBound + batch.groupBound,
             maxDepth: Math.max(previous.maxDepth, batch.maxDepth)
           };
         } else {

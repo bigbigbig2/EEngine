@@ -3,8 +3,8 @@ id: specs/oegpack-7
 state: current
 verifies:
   files:
-    - docs/design/eengine-vegetation-2026-11.md
-    - docs/workstreams/vegetation.md
+    - engine/src/assets/OegPackV7.ts
+    - engine/src/assets/geometry-product/VegetationSections.ts
     - engine/tools/asset-core/include/eengine_asset/OegPackFormat.h
     - engine/tools/asset-core/include/eengine_asset/MeshSdfFormat.h
     - engine/tools/asset-core/include/eengine_asset/GeometryCooker.h
@@ -45,7 +45,7 @@ verifies:
 
 # OEGPACK 7 格式
 
-从植被实现设计（现为 [历史文档](../history/design/eengine-vegetation-implementation-2026-11.md)）拆出；当前设计见 [植被设计](../design/eengine-vegetation-2026-11.md)；格式事实只记在本页。
+本页记录 V7 容器与页的字节合同。旧装配和植被段仍有读写和校验代码，但不是生产植被发布入口；相关准入和阶段叙述只解释历史格式设计，不是下一步施工计划。替换边界见[多尺度植被设计](../design/eengine-vegetation-instance-hierarchy-2026-11.md)。
 
 
 所有多字节字段都是小端。下表里的"偏移"是相对记录起点的字节偏移。
@@ -351,7 +351,7 @@ Release 的实例目录（现有 instance shards）里，植物的每个材质�
 - **终端 PART_PROXY 域无格式**（决定 (26) 补充，2026-11-25 M2-0-4 / F15，用户授权代为决定）：顶点格式表只在存在非 PART_PROXY 组时必需；组全为 PART_PROXY（或无组）的包允许格式表为空。PART_PROXY 组的 query 组记录 format id 必须为 0（不引用格式表），否则按 "Invalid OEGPACK 7 query group/cluster domain" 拒绝；缺格式时报错文本列出空表名（如 `required resident metadata table is empty (formats)`），C++ 与 TS 一致。理由：PART_PROXY 组无顶点数据，强求格式会对终端代理域假拒或迫使写无用记录。影响：格式字段不变，画质不变，规则只对无顶点数据的组放宽。
 - **D5 判定：去掉体素层**（决定 (27)，2026-11-25 M1-9，用户授权代为决定）：按 §9 规则在 Pine 切包产物（layout-v3 + stage-a-m19 装配报告，18,459 个顶层单位）上用 CPU 代理割测量（1080p、竖直 60°、眼高 1.7 m、8 个水平视角；三角形割取每单位三角形数 ≤ 0.5/覆盖像素的最细一级；体素区为投影半径 4–64 px 的单位，砖 ≈ 2 px、4³、占用 0.4、可见壳 2 层）。最差视角砖数 6,395,886（判据 ≤ 50 万，超 12.8 倍），8 个视角砖数 72–640 万；同一割下体素区被替换的三角形 53–98 万，三角形/砖比 0.15–0.74（判据 ≥ 4）。两条判据都不满足 → 去掉体素层：M3 删除，格式里 `kAssemblyHasVoxel` 与体素组标志保留为恒 0（V5 字段不变，不再升级格式），cook 不写体素数据；替身切换阈值 τ 往近推，由 M4 闭合测量标定；coarse-layer 材质（苔藓、蕨类、pine_cover）的中距离表示按 M1-4b 的备选：在部件根误差到 1 像素的距离溶解进地面层。理由：中距离植被三角形本就稀疏（每单位几百到几千个），体素在同一覆盖面积上要多一个数量级的图元，X2 已证 100 万砖 ≥ 1.4 ms。影响：性能——省掉 M3 的体素队列与光栅（按代理数字最差视角约 9 ms 以上），GPU 中距离全部走三角形 + 替身；画质——苔藓蕨类中距离靠地面层颜色承接，体积感弱于体素，由 M5 地面层与 M4 替身覆盖。局限：代理未做遮挡剔除与真实 SSE，砖数是上界估计；但即使砖数减到 1/12 也不满足比值判据。
 
-**运行时准入（M2）**：物种包启动时整包准入（首帧一次范围读）；cell 包按 cell 与相机的距离（CellRecord 包围盒 + `maxCullDistance`）做 cell 级准入 / 逐出，每个 cell 一次范围读 `[0, firstFrameEnd)`；PartInstance 页在 GPU 遍历报告某 cell 有部件需展开时按页请求（流式反馈，cell 级聚合）。CPU 只做 cell 级工作，不逐植物、不逐部件（执行守则 3）。
+**旧准入设想（未接生产）**：物种包与 cell 包曾拟按 `[0, firstFrameEnd)` 准入，再根据 GPU 部件需求请求 PartInstance 页。实际 `openOegPackV7` 会读整段 PartInstance 做校验，不能用 `firstFrameEnd` 推断植被包的实际打开字节。普通 V7 生产路径不依赖这套植被准入。
 
 **性能 / 画质影响**：首帧按包受 64 MiB 约束，冷启动只读物种包 + 近处 cell；总体积比单包多 61 份元数据头与目录（KB 级）；画质无损（几何、误差、切换不变）。
 

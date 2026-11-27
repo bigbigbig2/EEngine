@@ -23,9 +23,11 @@ verifies:
 ## 2. 工作线
 
 - [GI](workstreams/gi.md) · [世界辐照场设计](design/eengine-gi-world-gather-2026-11.md) · [日志](workstreams/gi-log.md)
-- [植被](workstreams/vegetation.md) · [设计](design/eengine-vegetation-2026-11.md) · [当前接力](workstreams/p1-3-handoff.md) · [日志](workstreams/vegetation-log.md)
+- [植被执行计划](workstreams/vegetation.md) · [实例层级植被设计](design/eengine-vegetation-instance-hierarchy-2026-11.md) · [日志](workstreams/vegetation-log.md)
 - [材质 PSO 冷编译](workstreams/pso-cold-compile.md) · [日志](workstreams/pso-cold-compile-log.md)
 - [虚拟几何流送](workstreams/geometry-streaming-convergence.md) · [设计](design/eengine-geometry-streaming-convergence-2026-11.md)
+- [View Geometry 遍历容量](workstreams/view-geometry-capacity.md)
+- [簇 LOD 远景覆盖保持](workstreams/geometry-lod-coverage.md)
 
 ## 3. 历史与参考
 
