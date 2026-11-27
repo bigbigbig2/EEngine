@@ -1,6 +1,6 @@
 ---
-id: design/eengine-vegetation-multiscale-2026-11
-state: current
+id: history/design/eengine-vegetation-multiscale-2026-11
+state: history
 verifies:
   files:
     - examples/integrated/pine-forest/main.ts
@@ -22,13 +22,15 @@ verifies:
     - validation/labs/vegetation-platform/x1c-depth-mesh.js
 ---
 
-# 多尺度植被设计：近景真实表面，中景树冠，远景林分
+# 多尺度植被设计：近景真实表面，中景树冠，远景林分（历史）
+
+> 已归档（2026-11-27），被[实例层级植被设计](../../design/eengine-vegetation-instance-hierarchy-2026-11.md)取代。
 
 ## 产品合同与决策
 
 **选定架构：把空间准入与表示选择分开，允许表示跨越实例边界，但保持一个生产可见性和着色路径。** 整株共享的有限级网格、树干和保覆盖树冠是首选实现方向；最佳树冠几何、交接尺度、远景聚合形式仍需证据。旧部件展开路线不再施工，不以完成旧表、包或阶段为目标。
 
-面向桌面 WebGPU、以静态场景为主的高密度植被。代表负载是 Pine 的林中近景、密林横移、贴地仰视、逆光天际线和远坡俯瞰；另加稀疏阔叶，约束方案不能只对针叶有效。相机移动、裁切、真实遮挡、开阴影和时域路径都属于正常负载。验收设备、阈值、未验证项和执行顺序只在[工作线](../workstreams/vegetation.md)维护。
+面向桌面 WebGPU、以静态场景为主的高密度植被。代表负载是 Pine 的林中近景、密林横移、贴地仰视、逆光天际线和远坡俯瞰；另加稀疏阔叶，约束方案不能只对针叶有效。相机移动、裁切、真实遮挡、开阴影和时域路径都属于正常负载。验收设备、阈值、未验证项和执行顺序只在[工作线](../workstreams/vegetation-v0.md)维护。
 
 - 近景保留真实表面、穿插、枝叶背光和可辨的运动。不同资产可选真实叶片、轮廓切割或 MASK，以同画质成本决定，不全局禁用 MASK。
 - 中景保住投影覆盖、内孔、枝干轮廓、前后层深度和透射。宁可保留可辨的大枝，也不为追求一个根簇而把疏松树冠压成实心壳。
@@ -38,7 +40,7 @@ verifies:
 
 ## 现役对照
 
-源码对照：`fc80ce20`。下表是当前执行路径，不是目标结构。已有数字见[植被性能记录](../performance/vegetation.md)；它们是各自版本和场景的证据，不是这份设计的验收结果。
+源码对照：`fc80ce20`。下表是当前执行路径，不是目标结构。已有数字见[植被性能记录](../../performance/vegetation.md)；它们是各自版本和场景的证据，不是这份设计的验收结果。
 
 | 边界 | 源码和当前行为 | 对新设计的影响 |
 | --- | --- | --- |
@@ -120,7 +122,7 @@ verifies:
 | 几何与发布产品 | 使用现有 Geometry Product／Scene Release；作者单位转换后以世界米解释变换，观测画质按同分辨率像素。输出普通可画几何和实际材质域，零覆盖是有效背景，缺产品／代际不匹配不冒充零覆盖。验证侧关联作者株 ID 和档位；不扩生产 ABI 或给旧植被段写新变体。 |
 | 主视图写域 | `loadAssetRelease` → `ScenePublication`／驻留 → `ViewGeometryExecution` → packet／`PackedVisibilityPass` → 最终 `Depth`、`VisibilityKey`。只有实际通过光栅覆盖的片元拥有键与深度；对照同时观察重叠遮挡、近地深度、HZB 开关与恢复，而非仅画孤立剪影。 |
 | 直接消费者 | 原生 bins／Surface 用同一材质与光照；已有深度派生与屏幕效果只消费最终深度，不能看到候选壳；TAA/FSR 读正常运动与历史身份；VSM 用自己的选页、几何工作和提交边界，至少有一个镜头外投射者；材质／VT、所选资产页失效通知照旧。跨档时域的正式合同留生产模块，不把独立 Release 切换当作同代 LOD 测过。 |
-| 解绑与退出 | 无新增生产常驻 owner、世界提交或帧产品。实验结果随验证记录，不随生产发布。只有有效基线、已认证的接管域及净收益支持正向选型；有反例可否决，缺证则继续或标记阻塞。所有分支的集中验收与退出条件只在[当前卡](../workstreams/vegetation.md#v0树冠表示端到端选型)维护。 |
+| 解绑与退出 | 无新增生产常驻 owner、世界提交或帧产品。实验结果随验证记录，不随生产发布。只有有效基线、已认证的接管域及净收益支持正向选型；有反例可否决，缺证则继续或标记阻塞。所有分支的集中验收与退出条件只在[当前卡](../workstreams/vegetation-v0.md#v0树冠表示端到端选型)维护。 |
 
 ### R 线：单株表示选型
 
@@ -248,8 +250,8 @@ V1 不是从 V0 的某一次对照自动开始。只有 V0 得到可接管的生
 
 ## 最小验证证据与来源
 
-V0 必须能证伪孤立树的方向/光照覆盖、树与树／墙／坡面交叠的最终深度、镜头外投射者、沿轨迹的空洞/跳变及普通 GPU 链的净收益。生产卡再增加容量差一、局部页缺失、代切换、abort 和 loss 的合同。[V0 执行卡](../workstreams/vegetation.md#v0树冠表示端到端选型)维护卡内和卡外前置、集中验收的证据资格、续跑入口与后续模块进入条件；本设计不重复维护进度或实测数字。
+V0 必须能证伪孤立树的方向/光照覆盖、树与树／墙／坡面交叠的最终深度、镜头外投射者、沿轨迹的空洞/跳变及普通 GPU 链的净收益。生产卡再增加容量差一、局部页缺失、代切换、abort 和 loss 的合同。[V0 执行卡](../workstreams/vegetation-v0.md#v0树冠表示端到端选型)维护卡内和卡外前置、集中验收的证据资格、续跑入口与后续模块进入条件；本设计不重复维护进度或实测数字。
 
-- **直接复用**：[meshoptimizer `9e1f07b1`](https://github.com/zeux/meshoptimizer/tree/9e1f07b159d3cb777f1c67ed31fc11fd117986f4)，MIT；几何侧用属性简化、meshlet、`clodBuild`/`clodBuildHierarchy`，本地 `GeometryCooker.cpp` → Geometry Product → 主/阴影消费。簇空间层级不是森林准入，不能给森林裁剪或代理画质背书。轮廓切割已直接依赖 Clipper2 / earcut，固定版本与合同见[几何来源账本](../porting/geometry.md)。
+- **直接复用**：[meshoptimizer `9e1f07b1`](https://github.com/zeux/meshoptimizer/tree/9e1f07b159d3cb777f1c67ed31fc11fd117986f4)，MIT；几何侧用属性简化、meshlet、`clodBuild`/`clodBuildHierarchy`，本地 `GeometryCooker.cpp` → Geometry Product → 主/阴影消费。簇空间层级不是森林准入，不能给森林裁剪或代理画质背书。轮廓切割已直接依赖 Clipper2 / earcut，固定版本与合同见[几何来源账本](../../porting/geometry.md)。
 - **候选来源，不宣称采用**：[SmartImposter `fe2ac7cc`](https://github.com/SamG-Coder/SmartImposter/tree/fe2ac7cca5a12531b0a6c3bfc36d68f5008fde3d)，MIT；选帧、覆盖率加权 mip、命中与方向材料语义可局部移植。其 Vulkan 光追写真实交点，不移植执行模型；WebGPU 最终深度与竞争须独立验证。若确需 BC3/BC5，优先考察 [`rgbcx` 固定版](https://github.com/richgel999/bc7enc_rdo/blob/b9438627eef73a1157e84201b6fa6eb2ffd6d9f0/rgbcx.h)（可选 MIT），不预加依赖。
 - **仅架构参考**：[Nanite Foliage](https://dev.epicgames.com/documentation/unreal-engine/nanite-foliage) 的多孔聚合体与覆盖保持；[Bruneton/Neyret](https://diglib.eg.org/items/9de7c594-877a-4d97-a2e0-bcab5acb10bf) 的远林冠交接。已查 [Proland 固定版](https://github.com/rubenanapu/proland/tree/e59a245f1f8901023c7cb726b4392b898113ec04/forest) 的树、地形与阴影 shader，GPLv3+／另行许可；只参考思路，不拷代码。不继承任何上游的帧时数字或质量档。
