@@ -7,10 +7,8 @@ import { Mesh } from "../../../.test-dist/scene/Mesh.js";
 import { StandardMaterial } from "../../../.test-dist/material/StandardMaterial.js";
 import { Color } from "../../../.test-dist/core/Color.js";
 import { TextureImage, Texture } from "../../../.test-dist/texture/Texture.js";
-import { GI_WORLD_STORE_ABI as STORE } from "../../../.test-dist/render/gi/GiWorldAbi.js";
-import { giRingCoord } from "../../../.test-dist/render/gi/GiClipmapWindowPlan.js";
-import { GI_SCREEN_RAY_CLASS } from "../../../.test-dist/shaders/gi/gi_screen.js";
-import { readWords } from "./gi-world-synthetic.mjs";
+// B1 readbacks (D, World evidence) live in gi-b1-evidence.mjs; re-exported for existing callers.
+export { readD, worldEvidence } from "./gi-b1-evidence.mjs";
 
 export const luminance = (c) => 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
 const rgb = (v) => (Array.isArray(v) ? v : [v, v, v]);
@@ -117,37 +115,6 @@ export function referenceAt(boxes, points, normal, light, samples = 32768, seed 
 }
 
 // ------------------------------------------------------------ GPU readbacks
-function decodeHalf(h) {
-  const s = h & 0x8000 ? -1 : 1, e = (h >> 10) & 31, m = h & 1023;
-  return e === 0 ? s * 2 ** -14 * (m / 1024) : e === 31 ? (m ? NaN : s * Infinity) : s * 2 ** (e - 15) * (1 + m / 1024);
-}
-
-/** D texture (rgba16float): rgb linear E/pi, a = view depth (0 = unsupported). */
-export async function readD(device, texture) {
-  const bytesPerRow = Math.ceil((texture.width * 8) / 256) * 256;
-  const buffer = device.createBuffer({ size: bytesPerRow * texture.height, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
-  const encoder = device.createCommandEncoder();
-  encoder.copyTextureToBuffer({ texture }, { buffer, bytesPerRow }, [texture.width, texture.height]);
-  device.queue.submit([encoder.finish()]);
-  await buffer.mapAsync(GPUMapMode.READ);
-  const halves = new Uint16Array(buffer.getMappedRange().slice(0));
-  buffer.unmap();
-  buffer.destroy();
-  const rowHalves = bytesPerRow / 2;
-  const n = texture.width * texture.height;
-  const color = new Float32Array(n * 3).fill(NaN);
-  const depth = new Float32Array(n);
-  for (let y = 0; y < texture.height; y++) {
-    for (let x = 0; x < texture.width; x++) {
-      const at = y * rowHalves + x * 4, k = y * texture.width + x;
-      const a = decodeHalf(halves[at + 3]);
-      depth[k] = a;
-      if (a > 0) for (let c = 0; c < 3; c++) color[k * 3 + c] = decodeHalf(halves[at + c]);
-    }
-  }
-  return { width: texture.width, height: texture.height, color, depth };
-}
-
 function multiply(a, b) {
   const out = new Float64Array(16);
   for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) {
@@ -209,54 +176,6 @@ export function texelPositions(d, camera, width, height) {
     }
   }
   return out;
-}
-
-/** B1 world readiness: the clipmap-domain scene lease is published and every probe of the
- * current epoch has been traced at least once (`pending` = untraced share, 0 when known). */
-export async function worldEvidence(renderer, scene) {
-  const cost = renderer.worldStates.get(scene)?.gi?.cost;
-  if (!cost || !cost.worldReady) return null;
-  const pending = cost.epochCycles >= 1 ? 0 : 1;
-  const lookup = { composed: pending === 0 ? 1 : 0, pending, unknown: pending };
-  return { lookup, prepare: { leaseGeneration: cost.leaseGeneration, leaseDomain: cost.leaseDomain,
-    epoch: cost.worldEpoch, cycles: cost.epochCycles }, sdf: null };
-}
-
-const RAY_NAMES = Object.fromEntries(Object.entries(GI_SCREEN_RAY_CLASS).map(([k, v]) => [v, k]));
-
-/** Screen-probe rays of the last frame grouped by source class. */
-export async function rayClasses(device, screen) {
-  // The World gather traces no screen-probe rays; report no classes instead of throwing.
-  const buffer = screen?.diagnosticResources?.rays;
-  if (!buffer) return { traced: 0, classes: {} };
-  const staging = device.createBuffer({ size: buffer.size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
-  const encoder = device.createCommandEncoder();
-  encoder.copyBufferToBuffer(buffer, 0, staging, 0, buffer.size);
-  device.queue.submit([encoder.finish()]);
-  await staging.mapAsync(GPUMapMode.READ);
-  const f = new Float32Array(staging.getMappedRange().slice(0));
-  staging.unmap();
-  staging.destroy();
-  const classes = {};
-  let traced = 0;
-  for (let i = 0; i < f.length / 4; i++) {
-    const w = Math.round(f[i * 4 + 3]);
-    if (w <= 0) continue;
-    traced++;
-    const name = RAY_NAMES[w] ?? `class${w}`;
-    const entry = (classes[name] ??= { count: 0, rgb: [0, 0, 0] });
-    entry.count++;
-    for (let c = 0; c < 3; c++) entry.rgb[c] += f[i * 4 + c];
-  }
-  let energy = 0;
-  for (const entry of Object.values(classes)) energy += luminance(entry.rgb);
-  for (const entry of Object.values(classes)) {
-    entry.fraction = entry.count / Math.max(1, traced);
-    entry.energyShare = luminance(entry.rgb) / Math.max(1e-12, energy);
-    entry.meanRgb = entry.rgb.map((v) => v / entry.count);
-    delete entry.rgb;
-  }
-  return { traced, classes };
 }
 
 // ------------------------------------------------------------ scene helpers

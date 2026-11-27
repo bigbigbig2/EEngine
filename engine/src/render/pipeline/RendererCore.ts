@@ -2682,7 +2682,9 @@ export class Renderer {
   }
 
   /** Atomic desired settings. Disabling retires every GI owner after its last
-   * frame fence; a profile change rebuilds the world at the next frame. */
+   * frame fence; a profile change rebuilds the World field at the next frame (the
+   * replaced field retires after the next submitted GI frame); contactOcclusion
+   * applies at the next frame. No setting recompiles the frame program. */
   setGlobalIlluminationSettings(patch: Partial<GlobalIlluminationSettings>): void {
     const next = globalIlluminationSettings(patch, this._globalIlluminationSettings);
     this._globalIlluminationSettings = next;
@@ -2691,7 +2693,7 @@ export class Renderer {
         world.gi?.retire(world.lastFence);
         world.gi = null;
       } else {
-        world.gi?.applySettings(next, world.lastFence);
+        world.gi?.applySettings(next);
       }
     }
   }
@@ -3789,7 +3791,15 @@ export class Renderer {
       view.update(command);
       const giSettings = this._globalIlluminationSettings;
       let giFrame: GiRendererFrame | null = null;
-      if (giSettings.enabled && runtime.nativeMaterials!.giConsumed) {
+      const giConsumed = giSettings.enabled && runtime.nativeMaterials!.giConsumed;
+      if (world.gi !== null && (!giConsumed || world.gi.retired)) {
+        // No material consumes GI any more, or the owner retired on device loss: release it after
+        // the last frame that used it and drop it, so a later frame rebuilds instead of binding a
+        // retired owner.
+        world.gi.retire(world.lastFence);
+        world.gi = null;
+      }
+      if (giConsumed) {
         // Never waits: the GI world is planned in the background and built by the
         // frames; the frame binds a neutral D until the GI owner is live.
         // B1: clipmap-domain geometry leases go through the shared streaming owner.
@@ -3814,7 +3824,9 @@ export class Renderer {
             : [0, 0, 0],
           lightEpoch: environment.lights.publicationRevision,
           environmentEpoch: environmentGeneration ?? 0,
-          resetHistory: cameraCut || cameraChanged
+          resetHistory: cameraCut || cameraChanged,
+          // Prepared transactions join this frame's submit and run their pre-finish work after GI.
+          trailingTransactions: this._frameCoordinator.hasPendingTransactions
         });
       }
       const nearestDepthConsumers = giFrame !== null || isSssrProfile(reflectionProfile);

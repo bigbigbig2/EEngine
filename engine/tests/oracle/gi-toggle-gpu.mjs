@@ -3,7 +3,8 @@ import { Scene } from "../../.test-dist/scene/Scene.js";
 import { BoxGeometry } from "../../.test-dist/geometry/BoxGeometry.js";
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
 import { evaluationImageKernels } from "./texture-fixture.mjs";
-import { boxMesh, matte, constantEnvironment, worldEvidence } from "./reference/gi-scene-reference.mjs";
+import { boxMesh, matte, constantEnvironment } from "./reference/gi-scene-reference.mjs";
+import { worldEvidence } from "./reference/gi-b1-evidence.mjs";
 import { ROOM_BOXES, ROOM_POSE, ROOM_SUN, ROOM_SKY } from "./fixtures/gi-screen-room.mjs";
 
 /*

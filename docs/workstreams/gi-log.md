@@ -184,3 +184,57 @@ verifies:
 - 范围：改动在 GI owner、GI shaders 与 Native 材质 publication 的 GI 专用路由，属卡内；不动 OEGPACK/WASM、材质语义、公开 GI API、通用驻留契约。越界做法（custom graph 精确上界、面积/三角形采样）不采用。
 - 待确认：预算表新增发光队列上限 E（budgeted 512、candidate 1,024），属预算口径变化，按根规则需用户确认一次。分析 `.local/validation/gi-b1/emissive-nee-plan.md`。
 - 2026-11-27 用户确认新增 E（budgeted 512、candidate 1,024），已写入 gi.md 预算表；按推荐方案实施。
+
+## 2026-11-27 · 发光源锥采样（已实现）与旧链退役
+
+- 锥采样：直射发光占 lit-wall 单反弹 87.5%、多反弹 81.4%，目标项正确。`gi-b1-bounce-reference` 13/13（lit-wall 88.2% → 98.0%，均值 0.12095 对参考 0.12099）；`gi-b1-bounce-emissive-seeds` 三组 95.3/99.2/97.6%；`gi-b1-leak` 28/28、`gi-b1-world-candidate` 通过。E 每批固定 probesPerUpdate × 16（budgeted 512 / candidate 1,024，创建时校验），Q 不变。改动：`GpuNativeMaterialScene` 的 GI 路由 `emissionBound`、`GiSceneMaterials`、`GiSceneQuery`（只读 instanceSource）、`GiWorldField`、`gi_world_field`。待补：锥 pdf/MIS/溢出单测，遮挡/MASK/VT/强制 Unknown/溢出 oracle；发光列表改为每 lease 建一次（现每次 World 更新重建）。
+- 退役：删除旧 owner（`GiWorld`、`GiScreen`、`GiCardCapture`、`GiWorldLighting` 类、`GiSurfaceCache*`、`GiSdf*`、`GiClipmap*`、`GiWorldSettings`、`gi_sdf_compose`、`gi_screen`、`native_card_capture`）、`ViewGeometryExecution` capture role、`NativePacketPipelines` capture 描述、FrameProgram `GI/radiance capture` 节点与 `GI/radiance history` 导入、`GiRenderer.encodeCapture`/`radiance`；删 6 个旧契约、6 个旧 oracle、`gi-world-synthetic`、`gi-screen-reference` 夹具、`p2-sdf-world-plan` lab 与 7 个 registry 条目。`gi-arcade` 断言意图记于 `progress-b1-retire.md`。
+- 迁移：B1 证据拆到 `reference/gi-b1-evidence.mjs`；`gi-toggle`、`gi-light-change` 改导入；`gi-quality` 用 `leaseGeneration`/`worldUpdates` 差值；`gi-screen-motion` 改 B1 断言（移动/snap 不换 epoch，cut 只 reset 一次，±15%/48 帧待首跑校准）；`gi-sun-bounce` 去旧诊断、断言不变；`gi-renderer-capacity` 改写为 3 例。
+- 延后退役：`gi_world_lighting.ts`（`giWorldEnvironmentWgsl` 被新 owner 引用）、`gi_trace.ts`、`GiWorldAbi.ts`，材质 publication 的 `captureRoutes`/`captureDirectory`。
+- 验证：typecheck、build:test 通过；GI 与 geometry-query 单测/契约 27/27（含改写后的 `gi-renderer-capacity`，原 2 项失败已消除）。全量 unit+contract 中 7 项失败、并在第 80 项后挂起，失败均在 asset-release-activation/products、asset-size-accounting、canonical-png（Worker 不可用、缺 OEGPACK7、缺预期拒绝），这些文件不导入任何改动模块，判断与 B1 无关，尚未在检查点前代码上对照确认。
+
+## 2026-11-27 · 退役后 GPU 回归首轮（7/15 通过）
+
+- 通过：`gi-b1-view-receiver`、`gi-b1-product-budget`、`gi-toggle`（切换只编译 1 个 GI 程序，`offEvidence` 仍为 null，关闭断言待补）、`gi-screen-motion`（移动/snap 不换 epoch，cut 仅第 0 帧 reset，恢复误差 0.0004）、`multi-view`（19 项）、`vsm-resident-raster`、`m2-surface-directional-vt`。记录 `.local/validation/gi-b1/progress-b1-regress.md`，日志 `regress/<id>.log`。
+- B1 缺陷：
+  - `gi-light-change`：恢复 149 帧（门 120）；第 4–16 帧误差 0.11–0.12 大于跳变量 0.093，疑重照过冲；`firstResponseFrames=1` 因首帧无有效块误差记 0，该门实际未生效。
+  - `gi-sun-bounce`：太阳一次反弹偏暗（贴墙地板 0.587×、阳光地板 0.405×参考），屋顶下天空偏亮（1.29×/1.58×，门 ±0.15），sun+sky R/B 0.63 对 0.96。World 已就绪，阈值未动。
+  - `gi-quality`：`GeometryQueryInstanceSnapshot.assertCurrent` 在 finish 时抛「GpuScene changed after query capture」，持有者 `GiSceneLease`，疑 motion 段瞬移后旧快照未重建。
+- 未确认：`sssr-production`、`sssr-phase12-production` 同在 mixed-native-base-coat-unlit 段 HDR 替换误差 0.2771（门 1.17e-4），需 GI 关闭复跑区分 B1 波及与退役改动（ViewGeometryExecution / FrameProgramLowering / NativePacketPipelines）。
+- 与 GI 无关：`native-temporal-identity`、`devtools-visibility` 夹具纹理格式落后于已提交引擎（rgba32float/r32uint 对 rg32uint）；`offline-material-alpha` 本地缺 `.local/extreme-web-asset/p0-2-linear-alpha/`。
+
+## 2026-11-27 · GiRenderer 生命周期修复（待 GPU 验证）
+
+- 修复（`GiRenderer`、`GiSceneLease`、`RendererCore`，记录 `.local/validation/gi-b1/progress-b1-lifecycle-fix.md`）：profile 变化时 fence 后重建 field（field/gather 创建尚不读 profile，数值不变）；旧 materials/gather 改入「下次提交后释放」队列，用实际使用帧的 fence；abort 回滚 World CPU 状态（epoch 不回退，开过新 epoch 时清空 epochKey 重开）；VT query 退役后不再 retain；World 改由本帧第一个 prepareFrame 的 View 驱动；`giConsumed` 变 false 时 retire 并置空；device.lost 后 `retired` 的 owner 置空重建。`gi-quality` 抛错根因：GI 编码时 lease 判过期并 begin 新快照，随后 submitFrame 的 publication trailer 在 finish 前 reconcile GpuScene；改为有挂起 trailer（`trailingTransactions`）时本帧不捕获、下一帧重建，快照断言不放宽。
+- 延后退役完成：`giWorldEnvironmentWgsl` 迁到 `gi_world_environment.ts`（去掉 B1 恒 false 的云分支）；删除 `gi_world_lighting.ts`、`gi_trace.ts`、`GiWorldAbi.ts`；删除材质 publication 的 capture 路由/目录与对应契约用例。GI 专用路由未动。
+- 验证：typecheck、build:test 通过；GI / geometry-query / native-material-publication 单测与契约 38/38。GPU 验证待跑。
+- SSSR 两项失败经 worktree 对照：退役前检查点 `64b908cd` 与 master 同值 0.27710，失败段 GI 默认关闭，与 B1 无关；疑由 2026-11-22 `24fa06bc`（SSSR 按命中置信度只替换基线反射）改了 composite 而 oracle 期望未同步，A/B 中。
+
+## 2026-11-27 · SSSR 回归定位与 sun-bounce 归因
+
+- SSSR：引入提交确认为 `24fa06bc`（去掩蔽 A/B：`e1049b17` + unlit-GI 编译修复通过，`24fa06bc` + 修复失败 0.277099609375，与 master/检查点/工作树逐位同）。`sssr_composite` 已改为 `color += s·(replacement − replaced·W)`，`sssr-production` 的 `inspectEnergy` 仍按旧式 `H + s·(replacement − W)`；另有 L842 scalar AO 检查自 `4cb6d33a` 起失败。均为 master 既有问题，不在 B1 范围，交 SSSR owner。记录 `.local/validation/gi-b1/progress-b1-sssr-sunbounce.md`，数据 `sssr/`。
+- `gi-sun-bounce`（新构建仍 10 项失败）：参考是 16 次反弹路径追踪，按 [single, multi] 区间（`sunbounce/bracket.json`）拆分：
+  - gallery 太阳偏暗（屋顶下地板 0.79×multi、阳光地板 0.40×）落在区间内，属参考口径与层级上限，B1 范围内允许。
+  - red-wall 太阳低于严格单反弹下界（贴墙地板 0.68×single、红墙 0.83×）：缺陷。墙脚在 level 0 外只能取 1 m 格距 level 1，而 level 1 的 y=0 行、x=0 列格点正落在地板/墙面上被同侧规则拒掉，同区域层级越粗越暗。
+  - gallery 屋顶下天空高于多反弹上界（1.29×/1.59×）：缺陷。区域 100% 取自 level 2，贴面格点被同侧拒掉后剩屋顶外缘 probe，朝外看到开阔天空（视差），不是穿透屋顶。
+  - 共因：贴面 probe 的同侧拒绝/重定位与粗级视差。未读回 placement，置信度中高。
+- 下一步（卡内正确性）：读回贴面 probe 的 placement，确认是否已离面重定位；若未重定位，按 DDGI 补离面偏移，或对贴面 probe 只偏移不拒绝；修后复跑 sun-bounce、bounce-reference、leak 扫描。lattice 范围/朝向调整与 sun-bounce 改区间判定属覆盖口径或门槛语义变化，需用户确认，暂不做。
+
+## 2026-11-27 · 生命周期修复后 GPU 回归（6/8 通过）
+
+- 通过：`gi-toggle`、`multi-view`、`gi-screen-motion`、`gi-b1-world-candidate`、`gi-b1-bounce-reference`、`gi-b1-leak`。
+- `gi-quality`：motion 段已不再抛错（leaseGenerations=1、worldUpdates=158、恢复 0 帧），快照修复生效；mask 段失败，屏外冠层不遮天（实测约 1.001，参考 0.35–0.84），疑为 World/View 对屏外 MASK 遮挡的实现缺口，与生命周期修复无关，待归因。
+- `gi-b1-lifecycle`（新 oracle）：L1/L2/L5/L7 通过；L10 失败系测试追踪器启动过晚（lastBoundFrame=null），实现侧 retire 1 次、在下一次提交后、字节不累积、无非 GI 编译；L3/L4/L6/L11/L12 本轮 skipped，待补。记录 `.local/validation/gi-b1/progress-b1-lifecycle-oracle.md`，日志 `lifecycle/`。
+- 补齐后复跑（`lifecycle/gi-b1-lifecycle-r3.log`）：L1/L2/L3/L5/L6/L7/L10/L11/L12 通过；L4 失败：换 `mesh.material` 后 GI materials owner 未替换、revision 停在 1，但墙前地面 b/r 色调 1.84 → 3.20、字节不变，疑测试假设错误（原生材质快照只在结构变化时 `nextRevision++`），交 `progress-b1-l4.md` 判定。
+- `gi-quality` mask 段归因（只读，`progress-b1-mask-canopy.md`）：失败分界是 `DrawSide.Double` 而非 alpha。单面不透明冠层 0.231 能遮天，双面不透明 1.0009、单帧 CV≈0.0002，World 完全看不到冠层；屏内 View 能遮挡，lease 域覆盖冠层。GI 查询与材质路径均不读双面标志，已排除。候选：双面在几何产物编成 `MESHLET_TWO_SIDED`，cooker 对 two-sided 开 border dilation，终端簇位置被搬动而 query 结构不一致；或双面 asset 未进 GI query index（命中为 unknown 后重新归一）。待一次 mask-only GPU 读回区分。测试不改单面绕开。
+- L4 判定为**实现缺陷**（`progress-b1-l4.md`）：换 `mesh.material` 为新对象时 `GpuRenderWorld` 新建 `GpuNativeMaterialScene`，其 `nextRevision` 从 1 重开，`GiRenderer` 只比 revision 故从不重建；`GiSceneMaterials` 常量是创建时私有拷贝，World 命中一直读旧 albedo，并持有旧 owner 的 query lease。r3 的色调变化来自非 World 路径，不能作证据。修复：`GiRenderer` 以 `(identity, revision)` 判定重建，旧 owner/lease 仍走提交后 fence 释放；`(identity, revision)` 并入 epoch 的 lightingKey，换材质开新 epoch、不沿用旧场。oracle L4 断言改为 `(identity, revision)` 必须变化，其余断言不变。复跑 `gi-b1-lifecycle` 10/10（L4：identity 1→2，b/r 1.844→2.582，字节不变，旧 materials 在最后绑定帧 1549 的 fence 后于 1550 帧释放 1 次）；`gi-b1-world-candidate`、`gi-toggle` 通过。
+- `gi-quality` mask 段复核（`progress-b1-mask-canopy.md` 步骤 3）：在 L4 修复后的构建上，双面不透明冠层 0.2304 与单面 0.231 一致，指向冠层的 primary 全部 identity.x=1、lighting 全部被挡，无 unknown；双面 asset 已进 lease cut 与 query index。dilation 与 asset 缺失两条假设均否决。旧日志约 1.0009、CV≈0.0002 是样本整体被丢弃后重新归一的特征，推断为 L4 同一缺陷（换场景后沿用旧 GiSceneMaterials，材质无效，`gi_resolve_lighting` 丢样本），旧构建已覆盖，未做对照。完整 `gi-quality` 复跑通过（`lifecycle/gi-quality-after-l4.log`）。待补：mask 段记录 World 命中材质 valid 比例，防止材质无效被静默归一成开天。
+
+## 2026-11-27 · 贴面 probe 重定位修复（sun-bounce 10 → 4 项失败）
+
+- placement 读回：贴面 probe 均已重定位（w=1），但被推到实体另一侧（red-wall level 1 地板格点 y −0.40、墙面格点 x −0.45，墙脚格点留在体内；gallery level 2 同型）。View 同侧判定用的是重定位后位置，wrongSide 判定本身正确，错在 placement。
+- 根因：格点落在厚实体正面上，最小距离跳过该面，朝内射线打到对侧背面，背面约 50% > 25%，`gi_relocate_probes` 按「在体内」沿最近背面推 closestBack + 0.1 格距，穿过整个实体。
+- 修复（仅 `gi_relocate_probes`，约 30 行）：统计外侧射线（已证实 miss 与正面命中）及其平均方向；背面 > 25% 且有外侧射线时判为贴面，沿外侧平均方向离面 0.2 格距（同原正面退让），仍受 ±0.45 格距限制；无外侧射线时行为与原逐位相同。只移向 probe 本就可见的自由侧，误判时下一周期仍判在体内并停发 support，不会把能量带过遮挡。
+- 否决：对贴面 probe 只偏移不拒绝——这些 probe 确在面背后，放行会漏光，且改同侧规则语义。
+- 结果：red-wall 太阳三项进入 [single, multi]（measured/ref 0.94/0.94/1.00）；red-wall 天空、gallery 天空（屋顶下 0.87×multi、后墙 0.90×multi）进入区间。剩余 4 项均为 gallery 太阳（屋顶下地板 0.29×ref、阳光地板 0.445×ref，在区间内；两项色比由其派生），屋顶下变暗是不再借屋顶外缘 probe 的屋外阳光，屋顶底面只能靠 ≥2 次反弹照亮、被层级上限截掉。转合格需改为区间判定，属门槛语义变更，待用户确认。
+- 回归：`gi-b1-leak` 28/28（最坏 0.017977，同修前）；bounce-reference、world-candidate、view-level-fallback、view-link-nearest、gi-quality、gi-b1-lifecycle 通过；typecheck、build:test、GI 单测与契约 12/12。记录 `.local/validation/gi-b1/progress-b1-surface-probe.md`，日志 `surface-probe/`。

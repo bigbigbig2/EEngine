@@ -9,7 +9,7 @@ import { Color } from "../../.test-dist/core/Color.js";
 import { TextureImage, Texture } from "../../.test-dist/texture/Texture.js";
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
 import { authoredTexture, evaluationImageKernels, releaseFixtureTexture } from "./texture-fixture.mjs";
-import { worldEvidence as clipmapEvidence } from "./reference/gi-scene-reference.mjs";
+import { worldEvidence as clipmapEvidence, worldTransactionCounters } from "./reference/gi-b1-evidence.mjs";
 
 /*
  * GI quality acceptance (design §7.9 item 3) through the production Renderer:
@@ -522,7 +522,8 @@ export async function runGiQualityGpu() {
       }
       return series;
     };
-    const transactionsBefore = renderer.globalIlluminationEvidence(scene).prepare?.composedRows ?? 0;
+    // B1: World transactions = committed World field updates (GiRenderer.updates) plus scene-lease generations.
+    const transactionsBefore = worldTransactionCounters(renderer, scene);
     // Reference values of both rings before and after the move.
     d = await sampleD(scene);
     positions = texelPositions(d, camera);
@@ -532,7 +533,7 @@ export async function runGiQualityGpu() {
     const before = { vacated: stats(select(d, positions, ring(-1)).values).mean / k, occupied: stats(select(d, positions, ring(1)).values).mean / k };
     cubeMesh.setLocalMatrix([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 1, 0.5, 0, 1]);
     const series = await regionSeries(150);
-    const transactionsAfter = renderer.globalIlluminationEvidence(scene).prepare?.composedRows ?? 0;
+    const transactionsAfter = worldTransactionCounters(renderer, scene);
     const analyse = (values, startValue, referenceAfterMove) => {
       const tail = values.slice(-24);
       const converged = tail.reduce((s, v) => s + v, 0) / tail.length;
@@ -555,7 +556,10 @@ export async function runGiQualityGpu() {
     result.motion = {
       move: "1 m cube at x = -1 moves to x = +1 in one frame; rings are floor within 0.6 m of each footprint",
       idleRefreshFrames: 30,
-      worldTransactions: transactionsAfter - transactionsBefore,
+      worldTransactions: (transactionsAfter.worldUpdates - transactionsBefore.worldUpdates)
+        + (transactionsAfter.leaseGeneration - transactionsBefore.leaseGeneration),
+      worldUpdates: transactionsAfter.worldUpdates - transactionsBefore.worldUpdates,
+      leaseGenerations: transactionsAfter.leaseGeneration - transactionsBefore.leaseGeneration,
       beforeMove: { vacated: round(before.vacated), vacatedReference: round(refBefore.vacated), occupied: round(before.occupied), occupiedReference: round(refBefore.occupied) },
       vacated: analyse(series.vacated, before.vacated, refAfter.vacated),
       occupied: analyse(series.occupied, before.occupied, refAfter.occupied)
@@ -573,10 +577,16 @@ export async function runGiQualityGpu() {
     }
     // A GI that silently falls back to the environment reports live but builds nothing.
     for (const [label, entry] of Object.entries(timings)) {
-      assert.ok(entry.world && entry.world.lookup.pending === 0 && (entry.world.sdf?.residentBricks ?? 0) > 0,
-        `${label}: GI world composed every brick from a resident SDF (${JSON.stringify(entry.world?.lookup)})`);
+      // B1: no SDF bricks; "built" = a published scene lease and committed World field updates.
+      assert.ok(entry.world && entry.world.lookup.pending === 0
+        && entry.world.prepare.leaseGeneration > 0 && entry.world.prepare.worldUpdates > 0,
+        `${label}: GI world traced from a published scene lease (${JSON.stringify(entry.world?.prepare)})`);
     }
-    if (result.motion) assert.ok(result.motion.worldTransactions > 0, "moving the instance recomposes the GI world");
+    // B1: a moved instance makes the scene lease stale (new generation, new epoch) and the World field re-traces.
+    if (result.motion) {
+      assert.ok(result.motion.leaseGenerations > 0 && result.motion.worldUpdates > 0,
+        `moving the instance recomposes the GI world (${result.motion.leaseGenerations} lease generations, ${result.motion.worldUpdates} World updates)`);
+    }
     for (const region of result.motion ? [result.motion.vacated, result.motion.occupied] : []) {
       assert.ok(region.recoveryFrames !== null && region.recoveryFrames < 120, `motion recovers within 120 frames (${region.recoveryFrames})`);
     }

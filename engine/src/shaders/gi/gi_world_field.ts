@@ -1,8 +1,9 @@
 import { GI_SCENE_RAY_WGSL } from "./gi_scene_query.js";
 import { GI_SCENE_MATERIAL_WGSL } from "./gi_scene_material.js";
 import { GI_PROBE_TRANSPORT_WGSL } from "./gi_probe_transport.js";
-import { giWorldEnvironmentWgsl } from "./gi_world_lighting.js";
-import { GPU_INSTANCE_FLAGS } from "../../gpu/GpuInstanceAbi.js";
+import { giWorldEnvironmentWgsl } from "./gi_world_environment.js";
+import { GPU_INSTANCE_FLAGS, GPU_INSTANCE_RECORD_WGSL } from "../../gpu/GpuInstanceAbi.js";
+import { GEOMETRY_QUERY_INSTANCE_WGSL } from "../../gpu/GeometryQueryInstanceAbi.js";
 
 /**
  * Camera-centred probe clipmap: GI_WORLD_LEVELS nested GI_WORLD_GRID³ lattices sharing one
@@ -163,13 +164,102 @@ fn gi_probe_origin(probe: u32, lattice: vec4f, placement: vec4f) -> vec3f {
 }
 `;
 
+/** Emitter sampling helpers, composed into giWorldFieldWgsl after its bindings. */
+const GI_WORLD_EMITTER_WGSL = /* wgsl */ `
+// Emitter sampling (GI B1, plan option 2). Probe-origin bounding-cone sampling of the bounded
+// emitter list, balance-MIS combined with the uniform probe rays on the emitted (Le) term only.
+// Selection weight of emitter e is bound_e * cone_e, cone_e the solid angle of its bounding sphere;
+// the direction is uniform in that cone, so the cone strategy density of e is
+// sel_e / cone_e = bound_e / total, constant over directions. A lane only counts when it hits its
+// selected instance's front face; any other outcome is a known zero for the Le term, whose
+// remaining directions the uniform rays estimate. Unknown lanes void the strategy for the probe's
+// update: uniform hits keep weight 1 (the unweighted estimate), never a written zero.
+const GI_EMITTER_CAPACITY: u32 = ${GI_WORLD_EMITTERS}u;
+const GI_EMITTER_RAYS: u32 = ${GI_WORLD_EMITTER_RAYS_PER_PROBE}u;
+const GI_EMITTER_ENABLED: u32 = ${GI_WORLD_EMITTER_ENABLED}u;
+const GI_EMITTER_FORCE_UNKNOWN: u32 = ${GI_WORLD_EMITTER_FORCE_UNKNOWN}u;
+
+// Solid angle of the cone bounding a sphere (xyz centre, w radius); the whole sphere of
+// directions when the origin is inside it.
+fn gi_emitter_solid_angle(origin: vec3f, sphere: vec4f) -> f32 {
+  let offset = sphere.xyz - origin;
+  let distanceSquared = dot(offset, offset);
+  let radiusSquared = sphere.w * sphere.w;
+  if distanceSquared <= radiusSquared {
+    return 12.56637061;
+  }
+  let cosMax = sqrt(max(0.0, 1.0 - radiusSquared / distanceSquared));
+  return 6.283185307 * (1.0 - cosMax);
+}
+
+// N * p_u: uniform rays per probe times the uniform sphere density 1 / 4pi.
+fn gi_emitter_uniform_density() -> f32 {
+  return f32(GI_FIELD_RAYS) / 12.56637061;
+}
+
+// Balance-heuristic weight of a uniform ray that hit an emitter with cone density coneDensity.
+fn gi_emitter_uniform_weight(coneDensity: f32) -> f32 {
+  let uniformDensity = gi_emitter_uniform_density();
+  return uniformDensity / (uniformDensity + f32(GI_EMITTER_RAYS) * coneDensity);
+}
+
+// Cone lane outcome is known: absent, miss, back face, another instance, or the selected
+// instance with an evaluated material. Unresolved hits and unevaluated materials are Unknown.
+fn gi_emitter_lane_known(lane: u32) -> bool {
+  if (field.update.y & GI_EMITTER_FORCE_UNKNOWN) != 0u {
+    return false;
+  }
+  if emitterLanes[lane * 2u].w == 0.0 {
+    return true;
+  }
+  let hit = emitterHits[lane];
+  if hit.identity.x == 0u {
+    return true;
+  }
+  if hit.identity.x != 1u {
+    return false;
+  }
+  if hit.surface.w == 0.0 || f32(hit.identity.y) != emitterLanes[lane * 2u + 1u].y {
+    return true;
+  }
+  return emitterMaterial[lane].diffuse.w == 1.0;
+}
+
+// Lane layout (GI_WORLD_EMITTER_LANE_BYTES): [2l] = (weighted Le estimate, traced),
+// [2l + 1] = (probe selection total, selected ordinal, selected bound, selected cone solid angle).
+// gi_resolve_emitters zeroes every [2l + 1] of a probe whose strategy is void, so after it the
+// first lane's total alone says whether the probe's cone strategy holds.
+fn gi_emitter_probe_active(localProbe: u32) -> bool {
+  return emitterLanes[localProbe * GI_EMITTER_RAYS * 2u + 1u].x > 0.0;
+}
+
+// Cone density of the listed instance ordinal for a batch probe; 0 when the instance is not
+// listed or the probe's strategy is void (the uniform weight is then 1).
+fn gi_emitter_cone_density(localProbe: u32, ordinal: u32) -> f32 {
+  let total = emitterLanes[localProbe * GI_EMITTER_RAYS * 2u + 1u].x;
+  if !(total > 0.0) {
+    return 0.0;
+  }
+  let count = min(u32(emitters[0].x), GI_EMITTER_CAPACITY);
+  for (var entry = 0u; entry < count; entry++) {
+    let record = emitters[2u + entry * 2u];
+    if u32(record.y) == ordinal {
+      return record.x / total;
+    }
+  }
+  return 0.0;
+}
+`;
+
 export function giWorldFieldWgsl(physical: boolean): string {
   return /* wgsl */ `
+${GPU_INSTANCE_RECORD_WGSL}
+${GEOMETRY_QUERY_INSTANCE_WGSL}
 ${GI_SCENE_RAY_WGSL}
 ${GI_SCENE_MATERIAL_WGSL}
 ${GI_PROBE_TRANSPORT_WGSL}
 ${GI_WORLD_FIELD_SETTINGS_WGSL}
-${giWorldEnvironmentWgsl(physical, false)}
+${giWorldEnvironmentWgsl(physical)}
 @group(0) @binding(0) var<uniform> field: GiFieldSettings;
 @group(0) @binding(1) var<storage, read_write> rays: array<GiSceneRay>;
 @group(0) @binding(2) var<storage, read> hits: array<GiSceneHit>;
@@ -185,6 +275,19 @@ ${giWorldEnvironmentWgsl(physical, false)}
 @group(0) @binding(11) var<storage, read> previousProbes: array<vec4f>;
 @group(0) @binding(12) var<storage, read> previousMoments: array<vec4f>;
 @group(0) @binding(13) var<storage, read> previousPlacement: array<vec4f>;
+// Emitter sampling (GI B1): bounded emitter list, cone lanes and their resolved samples.
+@group(0) @binding(14) var<storage, read_write> emitters: array<vec4f>;
+@group(0) @binding(15) var<storage, read_write> emitterRays: array<GiSceneRay>;
+@group(0) @binding(16) var<storage, read> emitterHits: array<GiSceneHit>;
+@group(0) @binding(17) var<storage, read> emitterMaterial: array<GiSceneMaterial>;
+@group(0) @binding(18) var<storage, read_write> emitterLanes: array<vec4f>;
+// Emitter list build input: the query generation's instances (gi_build_emitters only).
+@group(0) @binding(19) var<storage, read> instanceBounds: array<vec4f>;
+@group(0) @binding(20) var<storage, read> instanceSource: array<EEngineInstanceRecord>;
+@group(0) @binding(21) var<storage, read> instanceTransforms: array<GeometryQueryInstance>;
+@group(0) @binding(22) var<storage, read> emissionBounds: array<f32>;
+
+${GI_WORLD_EMITTER_WGSL}
 
 // Cross-generation seed (design §B1 production): a new lease generation recentres the clipmap
 // but keeps the field. Each probe whose world-stable key also exists in the previous lattice
@@ -236,22 +339,49 @@ fn gi_relocate_probes(@builtin(global_invocation_id) id: vec3u) {
   var backDirection = vec3f(0.0);
   var closestFront = 1.0e30;
   var frontDirection = vec3f(0.0);
+  // Proven misses and front-face hits: directions in which the origin is outside geometry.
+  var outsideRays = 0u;
+  var outsideSum = vec3f(0.0);
   for (var lane = 0u; lane < GI_FIELD_RAYS; lane++) {
     let index = id.x * GI_FIELD_RAYS + lane;
     let hit = hits[index];
-    if hit.identity.x != 1u { continue; }
     let direction = rays[index].directionFar.xyz;
+    if hit.identity.x == 0u {
+      outsideRays++;
+      outsideSum += direction;
+      continue;
+    }
+    if hit.identity.x != 1u {
+      continue;
+    }
     if hit.surface.w == 0.0 {
       backfaces++;
-      if hit.surface.x < closestBack { closestBack = hit.surface.x; backDirection = direction; }
-    } else if hit.surface.x < closestFront {
-      closestFront = hit.surface.x;
-      frontDirection = direction;
+      if hit.surface.x < closestBack {
+        closestBack = hit.surface.x;
+        backDirection = direction;
+      }
+    } else {
+      outsideRays++;
+      outsideSum += direction;
+      if hit.surface.x < closestFront {
+        closestFront = hit.surface.x;
+        frontDirection = direction;
+      }
     }
   }
   var moved = origin;
   if f32(backfaces) > 0.25 * f32(GI_FIELD_RAYS) {
-    moved = origin + backDirection * (closestBack + 0.1 * spacing);
+    if outsideRays > 0u && dot(outsideSum, outsideSum) > 0.0 {
+      // A lattice point on the face of a solid (floor slab, wall box) starts its rays on that
+      // face: the ray minimum skips the face itself, so rays into the solid report its far
+      // back faces and the probe reads as inside. An enclosed probe has no outside rays; this
+      // one leaves through the free side it already sees (front-face backoff distance)
+      // instead of crossing the solid to its far side. A wrong guess in open geometry still
+      // reads as inside on the next relocating cycle and then publishes no support.
+      moved = origin + normalize(outsideSum) * (0.2 * spacing);
+    } else {
+      moved = origin + backDirection * (closestBack + 0.1 * spacing);
+    }
   } else if closestFront < 0.2 * spacing {
     moved = origin - frontDirection * (0.2 * spacing - closestFront);
   }
@@ -280,6 +410,148 @@ fn gi_generate_primary(@builtin(global_invocation_id) id: vec3u) {
   let probe = field.sequence.w + id.x / GI_FIELD_RAYS;
   let phase = fract(f32(probe) * 0.754877666 + f32(field.sequence.x & 1023u) * 0.569840296);
   rays[id.x] = gi_field_ray(gi_probe_origin(probe, field.lattice, placement[probe]), gi_sphere(id.x % GI_FIELD_RAYS, phase), true);
+}
+
+// Bounded emitter list of this update's query generation, in ordinal order (deterministic).
+// Listed: active, opaque, static instances with a finite world box and a positive material
+// emission bound. Past GI_EMITTER_CAPACITY an instance is counted as overflow and keeps the
+// uniform estimate only. One invocation: at most GI_SCENE_INSTANCE_LIMIT records.
+@compute @workgroup_size(1)
+fn gi_build_emitters(@builtin(global_invocation_id) id: vec3u) {
+  if id.x != 0u {
+    return;
+  }
+  var count = 0u;
+  var overflow = 0u;
+  var candidates = 0u;
+  let instances = min(field.update.z, arrayLength(&instanceSource));
+  for (var ordinal = 0u; ordinal < instances; ordinal++) {
+    let source = instanceSource[ordinal];
+    if !eengine_instance_active(source) || source.dynamic_revision != 0u ||
+      (source.flags & ${GPU_INSTANCE_FLAGS.Transparent}u) != 0u {
+      continue;
+    }
+    let transform = instanceTransforms[ordinal];
+    if (transform.shardGenerationMaskFlags[3] & 0x80000000u) != 0u || transform.shardGenerationMaskFlags[2] == 0u {
+      continue;
+    }
+    if source.material_handle >= arrayLength(&emissionBounds) {
+      continue;
+    }
+    let bound = emissionBounds[source.material_handle];
+    if !(bound > 0.0) {
+      continue;
+    }
+    candidates++;
+    if count >= GI_EMITTER_CAPACITY {
+      overflow++;
+      continue;
+    }
+    let low = instanceBounds[ordinal * 2u].xyz;
+    let high = instanceBounds[ordinal * 2u + 1u].xyz;
+    emitters[1u + count * 2u] = vec4f((low + high) * 0.5, length(high - low) * 0.5);
+    emitters[2u + count * 2u] = vec4f(bound, f32(ordinal), 0.0, 0.0);
+    count++;
+  }
+  emitters[0] = vec4f(f32(count), f32(overflow), f32(candidates), f32(GI_EMITTER_CAPACITY));
+}
+
+// K cone lanes per batch probe: emitter chosen by stratified inversion of bound x cone solid
+// angle, direction uniform in its bounding cone. A probe with no listed emitter, or with the
+// strategy disabled, writes absent lanes and a zero total (uniform weight 1).
+@compute @workgroup_size(${GI_WORLD_FIELD_WORKGROUP})
+fn gi_generate_emitters(@builtin(global_invocation_id) id: vec3u) {
+  if id.x >= field.update.x {
+    return;
+  }
+  let probe = field.sequence.w + id.x;
+  let origin = gi_probe_origin(probe, field.lattice, placement[probe]);
+  let count = min(u32(emitters[0].x), GI_EMITTER_CAPACITY);
+  var total = 0.0;
+  if (field.update.y & GI_EMITTER_ENABLED) != 0u {
+    for (var entry = 0u; entry < count; entry++) {
+      total += emitters[2u + entry * 2u].x * gi_emitter_solid_angle(origin, emitters[1u + entry * 2u]);
+    }
+  }
+  let first = id.x * GI_EMITTER_RAYS;
+  var absent: GiSceneRay;
+  if !(total > 0.0) {
+    for (var lane = 0u; lane < GI_EMITTER_RAYS; lane++) {
+      emitterRays[first + lane] = absent;
+      emitterLanes[(first + lane) * 2u] = vec4f(0.0);
+      emitterLanes[(first + lane) * 2u + 1u] = vec4f(0.0);
+    }
+    return;
+  }
+  let phase = fract(f32(probe) * 0.754877666 + f32(field.sequence.x & 1023u) * 0.569840296);
+  for (var lane = 0u; lane < GI_EMITTER_RAYS; lane++) {
+    let threshold = (f32(lane) + phase) / f32(GI_EMITTER_RAYS) * total;
+    var selected = 0u;
+    var running = 0.0;
+    var weight = 0.0;
+    for (var entry = 0u; entry < count; entry++) {
+      let candidate = emitters[2u + entry * 2u].x * gi_emitter_solid_angle(origin, emitters[1u + entry * 2u]);
+      if candidate <= 0.0 {
+        continue;
+      }
+      selected = entry;
+      weight = candidate;
+      running += candidate;
+      if running >= threshold {
+        break;
+      }
+    }
+    let sphere = emitters[1u + selected * 2u];
+    let record = emitters[2u + selected * 2u];
+    let solidAngle = weight / record.x;
+    // Cone axis toward the sphere centre; cosMax from the solid angle (inside: whole sphere).
+    let cosMax = 1.0 - solidAngle / 6.283185307;
+    let axis = normalize(select(sphere.xyz - origin, vec3f(0.0, 0.0, 1.0), all(sphere.xyz == origin)));
+    let u = fract(f32(lane) * 0.7548776662 + phase * 0.5);
+    let v = fract(f32(lane) * 0.5698402910 + phase * 0.25);
+    let cosine = 1.0 - u * (1.0 - cosMax);
+    let sine = sqrt(max(0.0, 1.0 - cosine * cosine));
+    let angle = 6.283185307 * v;
+    let helper = select(vec3f(0.0, 0.0, 1.0), vec3f(0.0, 1.0, 0.0), abs(axis.z) > 0.9);
+    let tangent = normalize(cross(helper, axis));
+    let bitangent = cross(axis, tangent);
+    let direction = tangent * (sine * cos(angle)) + bitangent * (sine * sin(angle)) + axis * cosine;
+    emitterRays[first + lane] = gi_field_ray(origin, direction, true);
+    emitterLanes[(first + lane) * 2u] = vec4f(0.0, 0.0, 0.0, 1.0);
+    emitterLanes[(first + lane) * 2u + 1u] = vec4f(total, record.y, record.x, solidAngle);
+  }
+}
+
+// After the cone lanes are traced and their materials evaluated: a probe with any Unknown lane
+// voids its strategy (all lane records zeroed), else each lane keeps the Le of its selected
+// instance's front face and a known zero otherwise.
+@compute @workgroup_size(${GI_WORLD_FIELD_WORKGROUP})
+fn gi_resolve_emitters(@builtin(global_invocation_id) id: vec3u) {
+  if id.x >= field.update.x {
+    return;
+  }
+  let first = id.x * GI_EMITTER_RAYS;
+  var strategyValid = emitterLanes[first * 2u + 1u].x > 0.0;
+  for (var lane = 0u; lane < GI_EMITTER_RAYS; lane++) {
+    if !gi_emitter_lane_known(first + lane) {
+      strategyValid = false;
+    }
+  }
+  for (var lane = 0u; lane < GI_EMITTER_RAYS; lane++) {
+    let index = first + lane;
+    if !strategyValid {
+      emitterLanes[index * 2u] = vec4f(0.0);
+      emitterLanes[index * 2u + 1u] = vec4f(0.0);
+      continue;
+    }
+    let hit = emitterHits[index];
+    let selected = emitterLanes[index * 2u + 1u];
+    var emitted = vec3f(0.0);
+    if hit.identity.x == 1u && hit.surface.w != 0.0 && hit.identity.y == u32(selected.y) {
+      emitted = emitterMaterial[index].emission.rgb;
+    }
+    emitterLanes[index * 2u] = vec4f(emitted, 1.0);
+  }
 }
 
 fn gi_cosine_sample(normal: vec3f, index: u32) -> vec3f {
@@ -423,6 +695,11 @@ fn gi_resolve_lighting(@builtin(global_invocation_id) id: vec3u) {
   // bin) when supported, else this update's one-sample sky ray. Never both: the field already
   // contains the sky, so adding the ray would count it twice.
   let point = ray.originNear.xyz + ray.directionFar.xyz * hit.surface.x;
+  // Balance MIS on Le: a uniform ray that hit a listed emitter of an active cone strategy keeps
+  // w_u of its emission; unlisted instances and void strategies keep weight 1.
+  let coneDensity = gi_emitter_cone_density(id.x / GI_FIELD_RAYS, hit.identity.y);
+  let emissionWeight = select(1.0, gi_emitter_uniform_weight(coneDensity), coneDensity > 0.0);
+  let emission = materialValue.emission.rgb * emissionWeight;
   let bounce = gi_field_irradiance(point, materialValue.normal.xyz);
   var irradiance = vec3f(0.0);
   var skyValid = !skyUsed || skyStatus != GI_TRANSPORT_UNKNOWN;
@@ -432,7 +709,7 @@ fn gi_resolve_lighting(@builtin(global_invocation_id) id: vec3u) {
   } else if skyUsed && skyStatus == GI_TRANSPORT_CLEAR {
     irradiance = gi_environment(sky.originNear.xyz, sky.directionFar.xyz) * 3.141592654;
   }
-  let sample = gi_hit_radiance(materialValue.diffuse.rgb, materialValue.emission.rgb, materialValue.normal.xyz,
+  let sample = gi_hit_radiance(materialValue.diffuse.rgb, emission, materialValue.normal.xyz,
     hit.attributes.geometric.xyz, field.sun.xyz, field.energy.rgb,
     gi_shadow_status(shadow[id.x * 2u]), irradiance, skyValid);
   outgoing[id.x] = vec4f(sample.radiance, f32(sample.valid));
@@ -454,6 +731,20 @@ fn gi_integrate_world(@builtin(global_invocation_id) id: vec3u) {
     let value = outgoing[index];
     backfaces += u32(hits[index].identity.x == 1u && hits[index].surface.w == 0.0);
     integral = gi_probe_add(integral, GiTransportSample(value.xyz, value.w == 1.0), rays[index].directionFar.xyz, normal, 12.56637061);
+  }
+  // Cone lanes (balance MIS, Le only): each adds Le cos w_c / (pi K p_c) = Le cos / (pi (N p_u + K p_c))
+  // to the bin mean; the sum is kept on the same "/ N" scale as the uniform radiance. Lanes of a
+  // void strategy carry zero records and add nothing (their uniform hits kept weight 1).
+  if gi_emitter_probe_active(probe) {
+    for (var lane = 0u; lane < GI_EMITTER_RAYS; lane++) {
+      let laneIndex = probe * GI_EMITTER_RAYS + lane;
+      let emitted = emitterLanes[laneIndex * 2u];
+      let selected = emitterLanes[laneIndex * 2u + 1u];
+      let coneDensity = selected.z / selected.x;
+      let cosine = max(dot(emitterRays[laneIndex].directionFar.xyz, normal), 0.0);
+      let denominator = 3.141592654 * (gi_emitter_uniform_density() + f32(GI_EMITTER_RAYS) * coneDensity);
+      integral.radiance += emitted.rgb * cosine * (f32(GI_FIELD_RAYS) / denominator);
+    }
   }
   // A probe still inside geometry after relocation publishes no support.
   let inside = f32(backfaces) > 0.25 * f32(GI_FIELD_RAYS);

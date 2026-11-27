@@ -34,6 +34,9 @@ export interface GiRendererFrameInput {
   readonly lightEpoch: number;
   readonly environmentEpoch: number;
   readonly resetHistory: boolean;
+  /** A prepared frame transaction joins this command's submission; its pre-finish
+   * work may mutate GpuScene after GI encoded, so no query snapshot is captured. */
+  readonly trailingTransactions: boolean;
 }
 
 /** FrameProgram binding of the `indirect-diffuse` producer for one View. */
@@ -49,8 +52,6 @@ export interface GiRendererFrame {
   readonly visibility: GPUTexture;
   /** Winner key of each gathered tile (Native matches its own receiver). */
   readonly identity: GPUTexture | null;
-  /** Kept for the FrameGraph contract; B1 reads no camera HDR (neutral 1x1). */
-  readonly radiance: GPUTexture;
   readonly serial: number;
   readonly primary: boolean;
   readonly resetHistory: boolean;
@@ -109,6 +110,9 @@ export class GiRenderer {
   private lease: GiSceneLease | null = null;
   private materialsOwner: GiSceneMaterials | null = null;
   private materialsRevision = -1;
+  /** Native owner identity of `materialsOwner`. A replaced material owner restarts its
+   * revision at 1, so revision alone does not identify a snapshot across owners. */
+  private materialsIdentity = -1;
   private materialsPending: Promise<void> | null = null;
   private materialLease: { release(): void } | null = null;
   /** Query VT channel for VT-sampled GI materials: prepared once, demand held until retire. */
@@ -133,6 +137,15 @@ export class GiRenderer {
   private stopped = false;
   private failure: unknown;
   private lastFence: Promise<void> = Promise.resolve();
+  /** Replaced owners, released after the next submitted GI command: a replacement that
+   * resolves between a frame's encode and its submit must outlive that frame too. */
+  private readonly retireAfterSubmit: (() => Promise<void> | void)[] = [];
+  /** Bumped when the world owners are rebuilt (profile change); late creations of an
+   * older generation retire themselves instead of being installed. */
+  private ownerGeneration = 0;
+  /** The View whose frame drives the World this frame: the first to bind `primaryCommand`. */
+  private primaryCommand: GPUCommandContext | null = null;
+  private primaryView: GPUViewContext | null = null;
   private retirement: Promise<void> = Promise.resolve();
   private updates = 0;
   /** Field updates committed in the current epoch (one lattice cycle = probes / budget). */
@@ -181,8 +194,56 @@ export class GiRenderer {
     return this.field;
   }
 
-  applySettings(settings: GlobalIlluminationSettings, _fence: Promise<void>): void {
+  /** Whether this owner has retired (disable, device loss or world release). */
+  get retired(): boolean {
+    return this.stopped;
+  }
+
+  /**
+   * Shading weights (contactOcclusion) apply at the next frame. A profile change rebuilds
+   * the World field: the current field retires after the next submitted GI frame (or with
+   * the owner), the epoch restarts and the next frame creates the new field. Views bind a
+   * neutral D until it is live. Never recompiles the frame program.
+   */
+  applySettings(settings: GlobalIlluminationSettings): void {
+    if (this.stopped) {
+      return;
+    }
+    const profileChanged = settings.profile !== this.settings.profile;
     this.settings = settings;
+    if (!profileChanged) {
+      return;
+    }
+    this.ownerGeneration++;
+    const field = this.field;
+    this.field = null;
+    if (field !== null) {
+      this.retireAfterNextSubmit(() => field.retire());
+    }
+    this.epochKey = "";
+    this.epochLightingKey = "";
+    this.epochLattice = null;
+    this.lattice = null;
+    this.seedPending = false;
+    this.epochUpdates = 0;
+  }
+
+  /** Queues a replaced owner for release after the next submitted GI command's fence. */
+  private retireAfterNextSubmit(release: () => Promise<void> | void): void {
+    this.retireAfterSubmit.push(release);
+  }
+
+  /** Releases every queued replaced owner after `fence`. */
+  private drainRetireAfterSubmit(fence: Promise<void>): void {
+    if (this.retireAfterSubmit.length === 0) {
+      return;
+    }
+    const releases = this.retireAfterSubmit.splice(0);
+    void fence.catch(() => undefined).then(async () => {
+      for (const release of releases) {
+        await release();
+      }
+    });
   }
 
   /** Detects a lighting event once per frame; returns whether this frame responds to one. */
@@ -226,7 +287,13 @@ export class GiRenderer {
     }
     state.camera = position;
     state.forward = [-camera.worldMatrix[8]!, -camera.worldMatrix[9]!, -camera.worldMatrix[10]!];
-    const primary = this.views.keys().next().value === input.view;
+    // The first View bound to this frame's command drives the World (lease, clipmap centre,
+    // field update); a View that left or did not draw this frame no longer decides it.
+    if (this.primaryCommand !== input.command) {
+      this.primaryCommand = input.command;
+      this.primaryView = input.view;
+    }
+    const primary = this.primaryView === input.view;
     this.prepareOwners(input, state);
     const response = this.lightingResponse(input);
     const gather = state.gather;
@@ -239,7 +306,6 @@ export class GiRenderer {
       diffuse: active ? gather!.diffuse : this.neutral,
       visibility: active ? gather!.visibility : this.neutral,
       identity: active ? gather!.identity : null,
-      radiance: this.neutral,
       serial: input.frameIndex,
       primary,
       resetHistory: input.resetHistory,
@@ -254,14 +320,25 @@ export class GiRenderer {
     const accounting = this.graphics.resource_accounting;
     this.lease ??= new GiSceneLease(device, this.graphics.gpu_scene, accounting, this.streaming);
     if (this.field === null && this.fieldPending === null) {
+      const ownerGeneration = this.ownerGeneration;
       this.fieldPending = GiWorldField.create(device, input.physical !== null, accounting).then((field) => {
-        if (this.stopped) { void field.retire(); return; }
+        // A field created for an older profile (or a retired owner) was never bound by a frame.
+        if (this.stopped || ownerGeneration !== this.ownerGeneration) {
+          void field.retire();
+          return;
+        }
         this.field = field;
-      }, (error) => { this.failure = error; }).finally(() => { this.fieldPending = null; });
+      }, (error) => {
+        this.failure = error;
+      }).finally(() => {
+        this.fieldPending = null;
+      });
     }
     const native = input.runtime.nativeMaterials;
     const revision = native?.revision ?? 0;
-    if (native !== null && native !== undefined && revision !== 0 && revision !== this.materialsRevision &&
+    const identity = native?.identity ?? -1;
+    const materialsStale = revision !== this.materialsRevision || identity !== this.materialsIdentity;
+    if (native !== null && native !== undefined && revision !== 0 && materialsStale &&
       this.materialsPending === null) {
       // The material lease is admitted in the frame command that publishes it.
       const lease = native.retainGiResources(input.command);
@@ -273,8 +350,15 @@ export class GiRenderer {
         this.materialsOwner = materials;
         this.materialLease = lease;
         this.materialsRevision = revision;
-        const fence = this.lastFence;
-        void fence.catch(() => undefined).then(async () => { await previous?.retire(); previousLease?.release(); });
+        this.materialsIdentity = identity;
+        // A frame may have bound `previous` and still be unsubmitted: release it after the next
+        // submitted GI command, which is at or after every frame that could have bound it.
+        if (previous !== null || previousLease !== null) {
+          this.retireAfterNextSubmit(async () => {
+            await previous?.retire();
+            previousLease?.release();
+          });
+        }
       }, (error) => { lease.release(); this.failure = error; }).finally(() => { this.materialsPending = null; });
     }
     const materials = this.materialsOwner;
@@ -283,20 +367,35 @@ export class GiRenderer {
       if (virtualTextures === null) {
         throw new Error("GI VT materials require the VT residency owner");
       }
+      // enableQueryFeedback only prepares the shared query ring (kept by the VT owner for reuse);
+      // demand is the queryUsers count taken by retainQueryDemand. A retired owner never takes it,
+      // so a late completion holds nothing; retire releases the one count exactly once.
       this.queryDemandPending = virtualTextures.enableQueryFeedback().then(() => {
         if (this.stopped) {
           return;
         }
         this.releaseQueryDemand = virtualTextures.retainQueryDemand();
-      }, (error) => { this.failure = error; }).finally(() => { this.queryDemandPending = null; });
+      }, (error) => {
+        if (!this.stopped) {
+          this.failure = error;
+        }
+      }).finally(() => {
+        this.queryDemandPending = null;
+      });
     }
     if ((state.gather === null || state.gather.width !== Math.ceil(input.width / 2) ||
       state.gather.height !== Math.ceil(input.height / 2)) && state.pending === null) {
       const previous = state.gather;
       state.pending = GiViewGather.create(device, input.width, input.height, undefined, accounting).then((gather) => {
-        if (this.stopped) { void gather.retire(); return; }
+        if (this.stopped || this.views.get(input.view) !== state) {
+          void gather.retire();
+          return;
+        }
         state.gather = gather;
-        if (previous !== null) void this.lastFence.catch(() => undefined).then(() => previous.retire());
+        // The resized-away gather may be bound by an encoded, unsubmitted frame.
+        if (previous !== null) {
+          this.retireAfterNextSubmit(() => previous.retire());
+        }
       }, (error) => { this.failure = error; }).finally(() => { state.pending = null; });
     }
   }
@@ -314,14 +413,51 @@ export class GiRenderer {
     const lease = this.lease;
     const field = this.field;
     const materials = this.materialsOwner;
-    command.observeSubmission({ submitted: (fence) => { this.lastFence = fence; }, aborted: () => {}, failed: () => {} });
+    // World CPU state before this frame: restored when the command aborts, so epoch cycles,
+    // update counts and the pending seed only count frames that reached the queue.
+    const rollback = {
+      encodedSerial: this.encodedSerial,
+      epoch: this.epoch,
+      epochKey: this.epochKey,
+      epochLightingKey: this.epochLightingKey,
+      epochLattice: this.epochLattice,
+      lattice: this.lattice,
+      seedPending: this.seedPending,
+      updates: this.updates,
+      epochUpdates: this.epochUpdates
+    };
+    command.observeSubmission({
+      submitted: (fence) => {
+        this.lastFence = fence;
+        // Owners replaced before this submit were bound at most by frames up to this one.
+        this.drainRetireAfterSubmit(fence);
+      },
+      aborted: () => {
+        if (this.stopped) {
+          return;
+        }
+        this.encodedSerial = rollback.encodedSerial;
+        // Epoch numbers stay monotonic (probe publication rejects an older epoch). An epoch the
+        // aborted frame started is abandoned: the next frame starts a fresh one from the
+        // restored lighting key and lattice, so seed eligibility is decided again.
+        this.epochKey = this.epoch === rollback.epoch ? rollback.epochKey : "";
+        this.epochLightingKey = rollback.epochLightingKey;
+        this.epochLattice = rollback.epochLattice;
+        this.lattice = rollback.lattice;
+        this.seedPending = rollback.seedPending;
+        this.updates = rollback.updates;
+        this.epochUpdates = rollback.epochUpdates;
+      },
+      failed: () => {}
+    });
     if (lease === null || this.stopped) return;
     if (frame.primary && this.encodedSerial !== frame.serial) {
       this.encodedSerial = frame.serial;
       lease.frame(command, frame.serial, {
         world: input.runtime.instanceHandle,
         products: input.products,
-        window: { center: this.views.get(input.view)?.camera ?? [0, 0, 0], half: COARSE_HALF }
+        window: { center: this.views.get(input.view)?.camera ?? [0, 0, 0], half: COARSE_HALF },
+        trailingTransactions: input.trailingTransactions
       });
       const generation = lease.generation;
       if (generation !== null && field !== null && materials !== null) {
@@ -336,8 +472,11 @@ export class GiRenderer {
         // recentred only by the next epoch (lease generation when the camera leaves the lease's inner
         // region, lighting, environment). A walking camera keeps converging one field instead of
         // restarting it at every 0.5 m snap.
+        // The hit-material snapshot is a transport input as well: replaced albedo/emission makes
+        // the old radiance invalid history, so it restarts the epoch without a seed, like lighting.
         const lightingKey = JSON.stringify([input.sunDirection, input.sunIrradiance,
-          input.lightEpoch, input.environmentEpoch, input.physical !== null]);
+          input.lightEpoch, input.environmentEpoch, input.physical !== null,
+          this.materialsIdentity, this.materialsRevision]);
         const key = JSON.stringify([generation.serial, lightingKey]);
         if (key !== this.epochKey || this.epochLattice === null) {
           // A new lease generation alone keeps the field (seeded from the previous snapshot);
@@ -398,12 +537,14 @@ export class GiRenderer {
     return this.graphics.texture_residency.virtualTextures!.beginQueryFeedback(command);
   }
 
-  /** B1 reads no camera HDR: the former radiance capture is gone. */
-  encodeCapture(_frame: GiRendererFrame, _resources: unknown): void {}
-
   private retireView(view: GPUViewContext, fence: Promise<void>): void {
     const state = this.views.get(view);
     this.views.delete(view);
+    if (this.primaryView === view) {
+      // A View that left never drives the World again; the next frame's first View does.
+      this.primaryView = null;
+      this.primaryCommand = null;
+    }
     const gather = state?.gather;
     if (gather !== null && gather !== undefined) {
       void fence.catch(() => undefined).then(() => gather.retire());
@@ -463,7 +604,14 @@ export class GiRenderer {
     this.materialLease = null;
     const releaseQueryDemand = this.releaseQueryDemand;
     this.releaseQueryDemand = null;
+    // Owners replaced but not yet released go with the owner, after the same fence.
+    const replaced = this.retireAfterSubmit.splice(0);
+    this.primaryView = null;
+    this.primaryCommand = null;
     const destroy = async () => {
+      for (const release of replaced) {
+        await release();
+      }
       releaseQueryDemand?.();
       await field?.retire();
       await lease?.retire();

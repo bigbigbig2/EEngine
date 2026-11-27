@@ -91,6 +91,9 @@ export class GiSceneLease {
     readonly world: InstanceSetHandle;
     readonly products: readonly VirtualGeometryResidency[];
     readonly window: GiLeaseWindow;
+    /** A prepared transaction joins this command's submission and may mutate GpuScene in its
+     * pre-finish work, after this frame encoded: a capture here would be stale at finish. */
+    readonly trailingTransactions: boolean;
   }): void {
     if (this.stopped) return;
     if (this.failure !== undefined) {
@@ -103,7 +106,12 @@ export class GiSceneLease {
     const stale = this.current !== null && !this.current.source.isCurrent(command);
     const outside = this.current === null || !this.contains(input.window);
     if ((stale || outside) && this.pending === null && input.products.length > 0) {
-      this.begin(command, input);
+      // A trailing transaction may still mutate GpuScene before this command finishes; the
+      // capture would then fail its own currentness guard. Drop this frame's demand and
+      // capture on the next frame, after the transaction committed.
+      if (!input.trailingTransactions) {
+        this.begin(command, input);
+      }
       return;
     }
     const pending = this.pending;

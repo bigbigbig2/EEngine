@@ -1,13 +1,7 @@
 import {
-  nativeCapturePipelineDescriptor,
   nativePacketPipelineDescriptor,
   prepareNativePacketPipelines
 } from "../gpu/NativePacketPipelines.js";
-import type { NativeCaptureRoute } from "../gpu/GpuNativeMaterialPublication.js";
-import type { FoliageSettings } from "./foliage/FoliageSettings.js";
-import type { NativePacketVisibilityShader } from "../shaders/native/native_packet_visibility.js";
-import { nativeCardCaptureForward } from "../shaders/native/native_card_capture.js";
-import { GI_CARD_CAPTURE_MAX_CARDS } from "./gi/GiSurfaceCacheLayout.js";
 import type { GraphicsContext } from "../gpu/GraphicsContext.js";
 import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import type { GpuRenderWorldRuntime } from "../gpu/GpuRenderWorld.js";
@@ -272,22 +266,6 @@ export class ViewGeometryExecution {
   ): Promise<void> {
     return prepareNativePacketPipelines(graphics, publication);
   }
-  /** GI P3-S1: compiles every capture route x side pipeline of `publication`. */
-  static prepareCapturePipelines(
-    graphics: GraphicsContext,
-    publication: GpuNativeMaterialPublication
-  ): Promise<void> {
-    const provoking = !graphics.device.features.has("primitive-index" as GPUFeatureName);
-    const jobs: Promise<unknown>[] = [];
-    for (const route of publication.captureRoutes) {
-      const shader = ViewGeometryExecution.captureShader(route, 4, provoking, graphics.foliage.sampling);
-      for (const side of [0, 1] as const) {
-        if ((route.sides & (1 << side)) === 0) continue;
-        jobs.push(graphics.render_pipelines.prepare(nativeCapturePipelineDescriptor(shader, side ? "none" : "back")));
-      }
-    }
-    return Promise.all(jobs).then(() => undefined);
-  }
 
   readonly capacity: ViewGeometryCapacity;
   readonly plan: GeometryTraversalPlanPages;
@@ -381,9 +359,7 @@ export class ViewGeometryExecution {
     maxPacketBytes = DEFAULT_VIEW_GEOMETRY_MAX_BYTES,
     readonly raster = true,
     previous?: ViewGeometryExecution,
-    // "capture": GI P3-S1 surface-card capture. Opaque/MASK selection binned by the
-    // publication's capture routes; drawn per card through encodeCapture.
-    readonly role: "opaque" | "transparent" | "capture" = "opaque",
+    readonly role: "opaque" | "transparent" = "opaque",
     sharedInstances?: GPUBuffer
   ) {
     const device = graphics.device,
@@ -395,15 +371,10 @@ export class ViewGeometryExecution {
     this.#pack.selection.forEach((pipeline) => pipeline.requirePrepared());
     this.#pack.packet.forEach((pipeline) => pipeline.requirePrepared());
     const publication = runtime.nativeMaterials.publication;
-    if (role === "capture" && publication.captureDirectory === null) {
-      throw new Error("Card capture geometry requires a publication with capture routes");
-    }
     const bins =
       (role === "transparent"
         ? publication.transparentRoutes.length
-        : role === "capture"
-          ? publication.captureRoutes.length
-          : publication.rasterClasses.length) * 2;
+        : publication.rasterClasses.length) * 2;
     const members = graphics.gpu_scene.geometryTraversalMembers(runtime.instanceHandle);
     this.#planInputs = [];
     const traversalAssets = new Map<number, GeometryTraversalAsset>();
@@ -587,9 +558,7 @@ export class ViewGeometryExecution {
           this.instances,
           role === "transparent"
             ? publication.transparentDirectory
-            : role === "capture"
-              ? publication.captureDirectory!
-              : publication.rasterDirectory,
+            : publication.rasterDirectory,
           this.payload,
           this.packetControl,
           ...product.banks
@@ -601,7 +570,6 @@ export class ViewGeometryExecution {
           : { routes: [], bundles: null };
       this.#routes = builtRoutes.routes;
       this.#rasterBundles = builtRoutes.bundles;
-      if (role === "capture") this.createCaptureRoutes(publication, product.banks);
       this.transparent =
         role === "opaque" && publication.transparentRoutes.length > 0
           ? new ViewGeometryExecution(
@@ -970,147 +938,6 @@ export class ViewGeometryExecution {
     return { routes, bundles };
   }
 
-  /** GI P3-S1 card capture routes: one per capture route x side (role "capture" only). */
-  #captureRoutes: readonly { pipeline: GPURenderPipeline; groups: readonly GPUBindGroup[]; bin: number }[] = [];
-  #captureViews: GPUBuffer | null = null;
-
-  /** Bytes of one card view slot in the capture view buffer (dynamic uniform offset). */
-  static readonly CAPTURE_VIEW_STRIDE = 256;
-
-  /** Capture view buffer (COPY_DST | UNIFORM), one 256 B NativeVisibilityView slot per card. */
-  get captureViews(): GPUBuffer | null {
-    return this.#captureViews;
-  }
-
-  get captureRouteCount(): number {
-    return this.#captureRoutes.length;
-  }
-
-  /** Shader + pipeline descriptor of one capture route (shared with pipeline preparation). */
-  static captureShader(
-    route: NativeCaptureRoute,
-    banks: number,
-    provoking: boolean,
-    sampling: FoliageSettings["sampling"]
-  ): NativePacketVisibilityShader {
-    const shader = nativePacketVisibilityShader(
-      route.program,
-      route.layoutEntries,
-      banks,
-      provoking,
-      nativeCardCaptureForward(route.program, route.alphaMask),
-      false,
-      sampling,
-      "view"
-    );
-    // Card views are one 256 B slot per card, selected by a dynamic offset.
-    const groups = shader.groups.map((entries, group) =>
-      group === 0
-        ? entries.map((entry) =>
-            entry.binding === 4 ? { ...entry, buffer: { ...entry.buffer!, hasDynamicOffset: true } } : entry
-          )
-        : entries
-    );
-    return Object.freeze({ ...shader, groups: Object.freeze(groups) });
-  }
-
-  private createCaptureRoutes(publication: GpuNativeMaterialPublication, banks: readonly GPUBuffer[]): void {
-    const device = this.graphics.device;
-    const routes: { pipeline: GPURenderPipeline; groups: readonly GPUBindGroup[]; bin: number }[] = [];
-    let sides = 0;
-    for (const route of publication.captureRoutes) sides += (route.sides & 1) + ((route.sides >> 1) & 1);
-    if (sides === 0) return;
-    const stride = Math.max(256, Number(device.limits.minUniformBufferOffsetAlignment ?? 256));
-    const strideWords = stride / 4;
-    const routeConstants = this.allocate("Packet capture routes", sides * stride, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
-    const words = new Uint32Array(sides * strideWords);
-    this.#captureViews = this.allocate(
-      "GI card capture views",
-      GI_CARD_CAPTURE_MAX_CARDS * ViewGeometryExecution.CAPTURE_VIEW_STRIDE,
-      GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
-    );
-    // Feedback header word 0 = 0 disables every VT record (cards are not a screen demand).
-    let feedback: GPUBuffer | null = null;
-    let cursor = 0;
-    for (let index = 0; index < publication.captureRoutes.length; index++) {
-      const route = publication.captureRoutes[index]!;
-      const shader = ViewGeometryExecution.captureShader(route, banks.length, this.capacity.provoking, this.graphics.foliage.sampling);
-      const layouts = shader.groups.map((entries) => this.graphics.pipeline_layouts.obtainBindGroupLayout({ entries }));
-      const inputs = this.allocate(
-        "Packet capture frame inputs",
-        Math.max(16, route.program.inputCount * 16),
-        GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
-      );
-      device.queue.writeBuffer(inputs, 0, route.frameInputs);
-      if (route.program.virtualTextures && feedback === null) {
-        feedback = this.allocate("GI card capture disabled VT feedback", 64, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
-      }
-      const common = [
-        device.createBindGroup({ layout: layouts[1]!, entries: [] }),
-        device.createBindGroup({
-          layout: layouts[2]!,
-          entries: [
-            { binding: 5, resource: { buffer: publication.captureDirectory! } },
-            { binding: 0, resource: { buffer: publication.data } },
-            { binding: 4, resource: { buffer: inputs } },
-            ...(route.program.virtualTextures ? [{ binding: 1, resource: { buffer: feedback! } }] : [])
-          ]
-        }),
-        device.createBindGroup({ layout: layouts[3]!, entries: route.materialEntries })
-      ];
-      for (let side = 0; side < 2; side++) {
-        if ((route.sides & (1 << side)) === 0) continue;
-        const bin = index * 2 + side;
-        const offset = cursor * stride;
-        words.set([index, bin, 0, 0], cursor * strideWords);
-        cursor++;
-        const group = device.createBindGroup({
-          layout: layouts[0]!,
-          entries: [
-            { binding: 0, resource: { buffer: this.payload } },
-            { binding: 1, resource: { buffer: this.refs } },
-            { binding: 2, resource: { buffer: this.resident } },
-            { binding: 3, resource: { buffer: this.instances } },
-            { binding: 4, resource: { buffer: this.#captureViews, offset: 0, size: 160 } },
-            { binding: 5, resource: { buffer: routeConstants, offset, size: 16 } },
-            { binding: 6, resource: { buffer: this.packetControl } },
-            ...banks.map((value, bank) => ({ binding: 7 + bank, resource: { buffer: value } }))
-          ]
-        });
-        const pipeline = this.graphics.render_pipelines.requirePrepared(
-          nativeCapturePipelineDescriptor(shader, side ? "none" : "back")
-        );
-        routes.push({ pipeline, groups: [group, ...common], bin });
-      }
-    }
-    device.queue.writeBuffer(routeConstants, 0, words);
-    this.#captureRoutes = Object.freeze(routes);
-  }
-
-  /** Draws the selected packet into one card rect; `slot` selects the card's view. */
-  encodeCapture(pass: GPURenderPassEncoder, rect: readonly [number, number, number], slot: number): void {
-    if (this.role !== "capture") throw new Error("Card capture requires the capture geometry role");
-    const [x, y, size] = rect;
-    pass.setViewport(x, y, size, size, 0, 1);
-    pass.setScissorRect(x, y, size, size);
-    pass.setIndexBuffer(this.payload, "uint32", this.capacity.indexWord * 4, this.capacity.triangleCapacity * 12);
-    for (const route of this.#captureRoutes) {
-      pass.setPipeline(route.pipeline);
-      pass.setBindGroup(0, route.groups[0]!, [slot * ViewGeometryExecution.CAPTURE_VIEW_STRIDE]);
-      for (let index = 1; index < route.groups.length; index++) pass.setBindGroup(index, route.groups[index]!);
-      pass.drawIndexedIndirect(this.packetControl, (16 + route.bin * VIEW_GEOMETRY_BIN_WORDS + 6) * 4);
-    }
-  }
-
-  /** Selection + packet for the capture role; `consume` encodes the card passes of each batch. */
-  encodeCapturePackets(command: GPUCommandContext, consume: (first: boolean) => void): void {
-    if (this.role !== "capture") throw new Error("Card capture requires the capture geometry role");
-    this.selectBatches(command, (first) => {
-      this.encodePacket(command.gpu_encoder);
-      consume(first);
-    });
-  }
-
   begin(command: GPUCommandContext, frame: ViewGeometryFrame): void {
     if (this.#destroyed || frame.generation < 1 || frame.generation >= 0xffffffff)
       throw new Error("Invalid View geometry frame lifetime");
@@ -1180,9 +1007,7 @@ export class ViewGeometryExecution {
       this.#packetWords[3] = frame.generation;
       this.#packetWords[4] = this.capacity.indexWord;
       this.#packetWords[5] = this.capacity.primitiveWord;
-      // Capture disables the packet micro-cull: it projects with the main camera's
-      // object_to_clip, not the card views.
-      this.#packetWords[6] = this.role === "capture" ? 0 : packedViewport;
+      this.#packetWords[6] = packedViewport;
       this.#packetWords[7] = this.capacity.triangleCapacity;
       device.queue.writeBuffer(this.#packetSettings, 0, this.#packetWords);
       encoder.copyBufferToBuffer(this.camera, 384, this.#rasterView, 0, 64);

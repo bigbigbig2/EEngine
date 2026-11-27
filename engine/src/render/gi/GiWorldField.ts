@@ -6,7 +6,8 @@ import { GI_SCENE_HIT_BYTES, GI_SCENE_RAY_BYTES } from "../../shaders/gi/gi_scen
 import { GI_SCENE_MATERIAL_BYTES } from "../../shaders/gi/gi_scene_material.js";
 import { GI_MASK_CONTINUATION_WGSL, GI_WORLD_DIRECTIONS, GI_WORLD_FIELD_BYTES, GI_WORLD_FIELD_WORKGROUP, GI_WORLD_MOMENT_BYTES,
   GI_WORLD_HISTORY_CYCLES, GI_WORLD_LIGHTING_QUEUE, GI_WORLD_PLACEMENT_BYTES, GI_WORLD_PROBES, GI_WORLD_RAYS_PER_PROBE,
-  giWorldFieldWgsl } from "../../shaders/gi/gi_world_field.js";
+  GI_WORLD_EMITTER_ENABLED, GI_WORLD_EMITTER_FORCE_UNKNOWN, GI_WORLD_EMITTER_LANE_BYTES, GI_WORLD_EMITTER_LIST_BYTES,
+  GI_WORLD_EMITTER_QUEUE, GI_WORLD_EMITTER_RAYS_PER_PROBE, giWorldFieldWgsl } from "../../shaders/gi/gi_world_field.js";
 import { GiGpuOwner } from "./GiGpuOwner.js";
 import { GiProbePublication } from "./GiProbePublication.js";
 import type { GiSceneMaterials } from "./GiSceneMaterials.js";
@@ -21,7 +22,7 @@ const RELOCATION_CYCLES = 2;
 /** Probe updates owed to one epoch: the long-run accumulation cap of 4 lattice cycles. */
 const GI_WORLD_UPDATE_CAP = GI_WORLD_HISTORY_CYCLES * GI_WORLD_PROBES;
 const STAGES = ["gi_generate_primary", "gi_relocate_probes", "gi_generate_lighting", "gi_resolve_lighting", "gi_integrate_world",
-  "gi_continue_mask", "gi_resolve_mask", "gi_seed_world"] as const;
+  "gi_continue_mask", "gi_resolve_mask", "gi_seed_world", "gi_build_emitters", "gi_generate_emitters", "gi_resolve_emitters"] as const;
 type Stage = typeof STAGES[number];
 const cache = new WeakMap<GPUDevice, Map<boolean, Promise<ReadonlyMap<Stage, GPUComputePipeline>>>>();
 
@@ -55,6 +56,13 @@ export class GiWorldField extends GiGpuOwner {
   private readonly continuedHits: GPUBuffer;
   private readonly coverage: GPUBuffer;
   private readonly outgoing: GPUBuffer;
+  /** Emitter list of the current epoch (GI_WORLD_EMITTER_LIST_BYTES), rebuilt on its first update. */
+  private readonly emitters: GPUBuffer;
+  /** Emitter queue E: K cone lanes per batch probe (rays, hits, materials, lane records). */
+  private readonly emitterRays: GPUBuffer;
+  private readonly emitterHits: GPUBuffer;
+  private readonly emitterMaterial: GPUBuffer;
+  private readonly emitterLanes: GPUBuffer;
   private nextProbe = 0;
   private updateEpoch = -1;
   private updateKey: string | null = null;
@@ -78,6 +86,12 @@ export class GiWorldField extends GiGpuOwner {
       this.continuedHits = this.allocate("coverage continuation hits", this.traceCapacity * GI_SCENE_HIT_BYTES, storage);
       this.coverage = this.allocate("coverage", this.traceCapacity * GI_SCENE_MATERIAL_BYTES, storage | GPUBufferUsage.COPY_DST);
       this.outgoing = this.allocate("outgoing radiance", this.primaryCapacity * 16, storage);
+      this.emitters = this.allocate("emitter list", GI_WORLD_EMITTER_LIST_BYTES, storage | GPUBufferUsage.COPY_DST);
+      this.emitterRays = this.allocate("emitter cone rays", this.emitterCapacity * GI_SCENE_RAY_BYTES, storage);
+      this.emitterHits = this.allocate("emitter cone hits", this.emitterCapacity * GI_SCENE_HIT_BYTES, storage);
+      this.emitterMaterial = this.allocate("emitter cone material", this.emitterCapacity * GI_SCENE_MATERIAL_BYTES,
+        storage | GPUBufferUsage.COPY_DST);
+      this.emitterLanes = this.allocate("emitter cone lanes", this.emitterCapacity * GI_WORLD_EMITTER_LANE_BYTES, storage);
       this.publication = new GiProbePublication([0, 1, 2].map(() => ({
         field: this.allocate("snapshot", GI_WORLD_FIELD_BYTES, storage | GPUBufferUsage.COPY_DST),
         moments: this.allocate("snapshot distance moments", GI_WORLD_MOMENT_BYTES, storage | GPUBufferUsage.COPY_DST),
@@ -94,6 +108,14 @@ export class GiWorldField extends GiGpuOwner {
 
   get primaryCapacity(): number { return this.probesPerUpdate * GI_WORLD_RAYS_PER_PROBE; }
   get lightingCapacity(): number { return this.primaryCapacity * 2; }
+  /** Emitter cone lanes per update: K per batch probe, admitted against E at creation. */
+  get emitterCapacity(): number { return this.probesPerUpdate * GI_WORLD_EMITTER_RAYS_PER_PROBE; }
+  /** Validation switches of the emitter cone strategy (GI_WORLD_EMITTER_* flags). */
+  emitterFlags = GI_WORLD_EMITTER_ENABLED;
+  /** Last update's emitter list: header vec4f (count, overflow, candidates, capacity). */
+  get diagnosticEmitters(): GPUBuffer { return this.emitters; }
+  /** Last batch's cone lane records (GI_WORLD_EMITTER_LANE_BYTES each). */
+  get diagnosticEmitterLanes(): GPUBuffer { return this.emitterLanes; }
 
   get diagnosticPrimaryHits(): GPUBuffer { return this.hits; }
 
@@ -124,6 +146,10 @@ export class GiWorldField extends GiGpuOwner {
     // Each primary ray owns one sun and one sky slot, so the batch admits its own lighting rays.
     if (probesPerUpdate * GI_WORLD_RAYS_PER_PROBE * 2 > GI_WORLD_LIGHTING_QUEUE) {
       throw new RangeError("GI update batch exceeds the sun/sky lighting queue");
+    }
+    // K cone lanes per batch probe form the emitter queue E, admitted independently of Q.
+    if (probesPerUpdate * GI_WORLD_EMITTER_RAYS_PER_PROBE > GI_WORLD_EMITTER_QUEUE) {
+      throw new RangeError("GI update batch exceeds the emitter cone queue");
     }
     let profiles = cache.get(device);
     if (profiles === undefined) {
@@ -175,6 +201,8 @@ export class GiWorldField extends GiGpuOwner {
     new Float32Array(words.buffer).set([...input.lattice, ...input.sunDirection, input.range, ...input.sunIrradiance, 0]);
     words.set([((input.sampleSequence ?? input.serial) + cycle * 7919) >>> 0, input.epoch >>> 0, input.distanceSteps, firstProbe], 12);
     words[16] = this.probesPerUpdate;
+    words[17] = this.emitterFlags;
+    words[18] = query.instanceSource.count;
     command.uploadRegions([{ destination: product.settings, destinationOffset: 0, bytes: new Uint8Array(words.buffer) }]);
     if (previous !== null) {
       command.copyBufferToBuffer(previous.product.field, 0, product.field, 0, GI_WORLD_FIELD_BYTES);
@@ -217,15 +245,17 @@ export class GiWorldField extends GiGpuOwner {
     this.trace(command, query, materials, this.primary, this.hits, this.primaryCapacity, input.timings, "primary");
     command.clearBuffer(this.material);
     materials.encode(command, this.hits, this.material, false, input.feedback, this.primaryCapacity, input.timings?.("material"));
+    this.encodeEmitters(command, query, materials, product.settings, product.placement, input);
     this.encode(command, "gi_generate_lighting", this.primaryCapacity, [[0, product.settings], [1, this.primary],
       [2, this.hits], [3, this.material], [4, this.secondary], [7, product.field], [8, product.placement], [9, product.moments]],
       undefined, input.timings?.("gi_generate_lighting"));
     this.trace(command, query, materials, this.secondary, this.shadow, this.lightingCapacity, input.timings, "lighting");
     this.encode(command, "gi_resolve_lighting", this.primaryCapacity, [[0, product.settings], [1, this.primary], [2, this.hits],
       [3, this.material], [4, this.secondary], [5, this.shadow], [6, this.outgoing], [7, product.field], [8, product.placement],
-      [9, product.moments]], input, input.timings?.("gi_resolve_lighting"));
+      [9, product.moments], [14, this.emitters], [18, this.emitterLanes]], input, input.timings?.("gi_resolve_lighting"));
     this.encode(command, "gi_integrate_world", this.probesPerUpdate * GI_WORLD_DIRECTIONS,
-      [[0, product.settings], [1, this.primary], [2, this.hits], [6, this.outgoing], [7, product.field], [9, product.moments]],
+      [[0, product.settings], [1, this.primary], [2, this.hits], [6, this.outgoing], [7, product.field], [9, product.moments],
+        [15, this.emitterRays], [18, this.emitterLanes]],
       undefined, input.timings?.("gi_integrate_world"));
     // Placement and its empty-region certificate depend only on the probe's geometry, which is
     // fixed within an epoch (same query generation). Relocation converges in the first cycles;
@@ -243,6 +273,28 @@ export class GiWorldField extends GiGpuOwner {
         input.timings?.("certificate"));
     }
     return true;
+  }
+
+  /**
+   * Emitter cone strategy of one update (GI B1): rebuild the bounded emitter list from the query's
+   * instances and the material emission bounds, generate K cone lanes per batch probe, trace them
+   * through the same query, MASK continuation and material evaluation (VT feedback included), then
+   * resolve each lane to its selected instance's Le, voiding a probe's strategy on any Unknown.
+   */
+  private encodeEmitters(command: GPUCommandContext, query: GiSceneQuery, materials: GiSceneMaterials,
+    settings: GPUBuffer, placement: GPUBuffer, input: GiWorldFieldInput): void {
+    const source = query.instanceSource;
+    this.encode(command, "gi_build_emitters", 1, [[0, settings], [14, this.emitters], [19, source.bounds],
+      [20, source.sourceSnapshot], [21, source.records], [22, materials.emissionBounds]],
+      undefined, input.timings?.("gi_build_emitters"));
+    this.encode(command, "gi_generate_emitters", this.probesPerUpdate, [[0, settings], [8, placement], [14, this.emitters],
+      [15, this.emitterRays], [18, this.emitterLanes]], undefined, input.timings?.("gi_generate_emitters"));
+    this.trace(command, query, materials, this.emitterRays, this.emitterHits, this.emitterCapacity, input.timings, "emitter");
+    command.clearBuffer(this.emitterMaterial);
+    materials.encode(command, this.emitterHits, this.emitterMaterial, false, input.feedback, this.emitterCapacity,
+      input.timings?.("emitter material"));
+    this.encode(command, "gi_resolve_emitters", this.probesPerUpdate, [[0, settings], [16, this.emitterHits],
+      [17, this.emitterMaterial], [18, this.emitterLanes]], undefined, input.timings?.("gi_resolve_emitters"));
   }
 
   trace(command: GPUCommandContext, query: GiSceneQuery, materials: GiSceneMaterials, rays: GPUBuffer, hits: GPUBuffer, count: number,

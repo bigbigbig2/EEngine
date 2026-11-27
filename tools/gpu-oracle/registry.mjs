@@ -153,23 +153,6 @@ const entries = [
       "Validation-only GI B0 sparse brick traversal: exact first crossings, thin edges, scoped clear vs escape, missing pages, and bounded refinement against independent triangle reference."
   }),
   Object.freeze({
-    name: "gi-screen-shaders",
-    file: "engine/tests/oracle/gi-screen-gpu.mjs",
-    entry: "runGiScreenShaderGpu",
-    timeoutMs: 120000,
-    description:
-      "Every production GI screen-probe (physical/cloud variants), world cache resolve, clipmap composition, trace batch and shared nearest-depth shader compiles on the real adapter."
-  }),
-  Object.freeze({
-    name: "gi-screen",
-    file: "engine/tests/oracle/gi-screen-gpu.mjs",
-    entry: "runGiScreenGpu",
-    allowPrefixes: [".local/assets/sponza/", ".local/extreme-web-asset/", "engine/src/render/assets/"],
-    timeoutMs: 900000,
-    description:
-      "Production GI on the complete Sponza release (1080p performance): world becomes live without frame waits, D support/statistics, 180-degree turn first-frame support and convergence."
-  }),
-  Object.freeze({
     name: "gi-sun-bounce",
     file: "engine/tests/oracle/gi-sun-bounce-gpu.mjs",
     entry: "runGiSunBounceGpu",
@@ -178,26 +161,6 @@ const entries = [
     timeoutMs: 1_200_000,
     description:
       "GI effect layer 1: sun bounce energy and colour (red-wall bleeding, shadowed gallery under a blue sky) in sun-only / sky-only / both cases against an RGB CPU path tracer; fails on energy, chroma or additivity errors."
-  }),
-  Object.freeze({
-    name: "gi-arcade",
-    file: "engine/tests/oracle/gi-arcade-gpu.mjs",
-    entry: "runGiArcadeGpu",
-    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
-    allowPrefixes: ["engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/", ".local/extreme-web-asset/"],
-    timeoutMs: 1_200_000,
-    description:
-      "GI effect: Sponza-like arcade behind a colonnade facing a sunlit courtyard; static D energy in the shadowed arcade vs an RGB CPU path tracer (sun, sun + sky) and the D brightness on arrival after walking vs the same pose settled."
-  }),
-  Object.freeze({
-    name: "gi-screen-equivalence",
-    file: "engine/tests/oracle/gi-screen-equivalence-gpu.mjs",
-    entry: "runGiScreenEquivalenceGpu",
-    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
-    allowPrefixes: ["engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/", ".local/extreme-web-asset/"],
-    timeoutMs: 600_000,
-    description:
-      "Module check, no real scene: production screen-probe rays vs the frozen reference trace kernel (fixtures/gi-screen-reference-*.mjs) on a synthetic room, same frame inputs, ray by ray (class and radiance)."
   }),
   Object.freeze({
     name: "gi-screen-motion",
@@ -240,30 +203,14 @@ const entries = [
       "GI quality acceptance (design §7.9.3) through the production Renderer: thin-wall contact occlusion and sealed-room leakage, MASK canopy transmission and noise, rigid-body residue and recovery frames, against an independent CPU path-traced reference."
   }),
   Object.freeze({
-    name: "gi-world-trace",
-    file: "engine/tests/oracle/gi-world-trace-gpu.mjs",
-    entry: "runGiWorldTraceGpu",
-    timeoutMs: 120000,
+    name: "gi-b1-lifecycle",
+    file: "engine/tests/oracle/gi-b1-lifecycle-gpu.mjs",
+    entry: "runGiB1LifecycleGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: ["engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/", ".local/extreme-web-asset/"],
+    timeoutMs: 900_000,
     description:
-      "GI P2-3 world sphere trace on an analytic composed clipmap (spheres and a zero-thickness wall): ray-by-ray vs a double-precision emulation, conservative hits vs the analytic surfaces, pending-row fallback, window exits."
-  }),
-  Object.freeze({
-    name: "gi-sdf-world",
-    file: "engine/tests/oracle/gi-sdf-world-gpu.mjs",
-    entry: "runGiSdfWorldGpu",
-    allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/"],
-    timeoutMs: 180000,
-    description:
-      "GI P2-2 mesh SDF world on a real Web-cooked SDF: bounded multi-frame atlas upload (texels read back), asset/lookup/instance/grid tables equal to the CPU contract, window move eviction and slot reuse, capacity refusal, Model store SDF copy, retirement."
-  }),
-  Object.freeze({
-    name: "gi-world",
-    file: "engine/tests/oracle/gi-world-gpu.mjs",
-    entry: "runGiWorldGpu",
-    allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/"],
-    timeoutMs: 180000,
-    description:
-      "GI P2-3 world end to end on a real Web-cooked mesh SDF: bounded coarsest-first composition until ready, every voxel a lower bound of the analytic distance and near surfaces within a brixel, traces hit the cubes, instance and window moves recompose only affected rows, retirement accounting."
+      "GI B1 GiRenderer lifecycle on the synthetic room (correctness only): NPOT resize fenced gather release, profile switch, GI off/on, device.destroy recovery; independent segments, skipped segments are listed."
   }),
   Object.freeze({
     name: "m2-surface-directional-vt",

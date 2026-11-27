@@ -55,10 +55,11 @@ try {
   if (calibration) {
     const identityFiles = [
       ".local/assets/sponza/release.json",
-      "engine/src/shaders/gi/gi_screen.ts",
-      "engine/src/shaders/gi/gi_trace.ts",
+      // B1 production GI: World field, View gather and their owner.
+      "engine/src/shaders/gi/gi_world_field.ts",
+      "engine/src/shaders/gi/gi_view_gather.ts",
       "engine/src/shaders/native/native_surface.ts",
-      "engine/src/render/gi/GiCardCapture.ts",
+      "engine/src/render/gi/GiRenderer.ts",
       "validation/labs/host/lab-host.mjs",
       "validation/labs/gi-visual/walk-timing.mjs",
       "validation/labs/gi-visual/closure-page.mjs"
@@ -112,12 +113,11 @@ try {
   }
   await page.evaluate(() => window.giVisual.takeOver());
   await page.addStyleTag({ content: "body * { visibility: hidden !important; } #viewport { visibility: visible !important; }" });
+  // The retired voxel-store sky / reference audits are not loaded: walk timing only uses
+  // giVisual (settle, d, setGi, sourceAudit) and the closure walk.
   await page.evaluate(async (urls) => {
-    window.giSkyAudit = (await import(urls.sky)).installSkyAudit();
-    window.giRef = (await import(urls.ref)).installReference();
     (await import(urls.closure)).installClosure();
-  }, { sky: fs("validation/labs/gi-visual/sky-audit.mjs"), ref: fs("validation/labs/gi-visual/ref-page.mjs"),
-    closure: fs("validation/labs/gi-visual/closure-page.mjs") });
+  }, { closure: fs("validation/labs/gi-visual/closure-page.mjs") });
   const gv = (name, ...params) => page.evaluate(({ name, params }) => window.giVisual[name](...params), { name, params });
   const closure = (name, ...params) => page.evaluate(({ name, params }) => window.giClosure[name](...params), { name, params });
   log("ready", { ms: Date.now() - loadStarted, gi: installed.gi });

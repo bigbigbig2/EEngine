@@ -1128,11 +1128,7 @@ export class GpuNativeMaterialScene {
       variants.set(key, descriptor);
       complete.push({
         ...source,
-        ...descriptor,
-        capture: {
-          layoutEntries: bindings[index]!.layoutEntries,
-          materialEntries: bindings[index]!.entries
-        }
+        ...descriptor
       });
     }
     this.descriptors = descriptors;

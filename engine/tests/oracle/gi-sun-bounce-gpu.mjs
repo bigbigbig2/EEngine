@@ -6,10 +6,7 @@ import { evaluationImageKernels } from "./texture-fixture.mjs";
 import {
   luminance,
   referenceAt,
-  readD,
   texelPositions,
-  worldEvidence,
-  rayClasses,
   boxMesh,
   matte,
   constantEnvironment,
@@ -17,6 +14,7 @@ import {
   dPreview,
   framePreview
 } from "./reference/gi-scene-reference.mjs";
+import { worldEvidence, readD, giCost } from "./reference/gi-b1-evidence.mjs";
 
 /*
  * GI effect test, layer 1: sun bounce and colour in analytic scenes through the
@@ -100,8 +98,9 @@ export async function runGiSunBounceGpu() {
     const started = performance.now();
     for (;;) {
       await frame(scene);
-      const gi = renderer.globalIlluminationEvidence(scene);
-      if (gi?.worldReady && gi.screens > 0 && (await known(scene))) break;
+      // B1 GiRenderer cost: field + scene lease + materials live, a View gather bound, lease published.
+      const gi = giCost(renderer, scene);
+      if (gi?.worldReady && gi.screens > 0 && gi.leaseGeneration > 0 && (await known(scene))) break;
       if (performance.now() - started > 120000) throw new Error(`GI never became live and known ${JSON.stringify(gi)}`);
     }
     for (let i = 0; i < 128; i++) await frame(scene);
@@ -133,63 +132,6 @@ export async function runGiSunBounceGpu() {
       return { width: last.width, height: last.height, color, depth, attempts: attempt + 1 };
     }
     throw new Error("GI world never stayed fully known for a sampling window");
-  };
-
-  // TEMP diagnostic: per-corner gather weights at the gallery back wall, from the live snapshot.
-  const probeDiagnostic = async (scene, points = [[0.01, 1.2, 0], [0.01, 0.6, 0], [0.01, 1.9, 0]], n = [1, 0, 0]) => {
-    const gi = renderer.worldStates.get(scene).gi;
-    const field = gi.worldOwner;
-    const command = renderer.device.createCommandEncoder();
-    const committed = field.publication.committed;
-    const snap = committed ? { product: committed.product } : null;
-    if (!snap) return { error: "no snapshot" };
-    const names = ["field", "moments", "placement"];
-    const reads = names.map((n) => {
-      const b = renderer.device.createBuffer({ size: snap.product[n].size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
-      command.copyBufferToBuffer(snap.product[n], 0, b, 0, b.size);
-      return b;
-    });
-    renderer.device.queue.submit([command.finish()]);
-    const data = {};
-    for (let i = 0; i < names.length; i++) {
-      await reads[i].mapAsync(GPUMapMode.READ);
-      data[names[i]] = new Float32Array(reads[i].getMappedRange().slice(0));
-      reads[i].unmap(); reads[i].destroy();
-    }
-    const G = 8, L = 4, SIDE = 6, BINS = 36;
-    const lattice = [...gi.lattice];
-    const spacing = (l) => lattice[3] * 2 ** l;
-    const origin = (l) => lattice.slice(0, 3).map((v) => v + (G - 1) * 0.5 * lattice[3] - (G - 1) * 0.5 * spacing(l));
-    const encode = (d) => { const s = Math.abs(d[0]) + Math.abs(d[1]) + Math.abs(d[2]); let p = [d[0] / s, d[1] / s]; if (d[2] < 0) p = [(1 - Math.abs(p[1])) * Math.sign(p[0] || 1), (1 - Math.abs(p[0])) * Math.sign(p[1] || 1)]; return p; };
-    const bin = (d) => { const p = encode(d).map((v) => Math.min(Math.max((v * 0.5 + 0.5) * SIDE, 0), SIDE - 0.001) | 0); return p[1] * SIDE + p[0]; };
-    const out = [];
-    for (const point of points) {
-      let level = 0;
-      for (; level < L; level++) { const g = point.map((v, a) => (v - origin(level)[a]) / spacing(level)); if (g.every((x) => x >= 0 && x <= G - 1)) break; }
-      if (level >= L) { out.push({ point, lattice, miss: true }); continue; }
-      const grid = point.map((v, a) => (v - origin(level)[a]) / spacing(level));
-      const cell = grid.map((x) => Math.min(Math.max(Math.floor(x), 0), G - 2));
-      const corners = [];
-      for (let c = 0; c < 8; c++) {
-        const off = [c & 1, (c >> 1) & 1, (c >> 2) & 1];
-        const co = cell.map((v, a) => v + off[a]);
-        const probe = level * G ** 3 + (co[2] * G + co[1]) * G + co[0];
-        const pl = data.placement.slice(probe * 4, probe * 4 + 4);
-        const lat = co.map((v, a) => origin(level)[a] + v * spacing(level));
-        const po = pl[3] === 1 ? [...pl.slice(0, 3)] : lat;
-        const nb = bin(n);
-        const value = [...data.field.slice((probe * BINS + nb) * 4, (probe * BINS + nb) * 4 + 4)].map((v) => +v.toFixed(3));
-        const biased = point.map((v, a) => v + n[a] * 0.25 * spacing(level) - po[a]);
-        const len = Math.hypot(...biased);
-        const m = data.moments.slice((probe * BINS + bin(biased.map((v) => v / len))) * 4, (probe * BINS + bin(biased.map((v) => v / len))) * 4 + 4);
-        const variance = Math.max(m[1] - m[0] * m[0], 0.0001 * spacing(level));
-        const excess = len - m[0];
-        const vis = excess > 0 ? (variance / (variance + excess * excess)) ** 3 : 1;
-        corners.push({ probe, origin: po.map((v) => +v.toFixed(2)), side: +((point[0] - po[0])).toFixed(2), value, toPoint: +len.toFixed(2), mean: +(m[0] ?? NaN).toFixed(2), cycles: m[2], sd: +Math.sqrt(variance).toFixed(2), vis: +vis.toFixed(3) });
-      }
-      out.push({ point, level, spacing: spacing(level), corners });
-    }
-    return out;
   };
 
   const floorBox = { min: [-20, -0.2, -20], max: [20, 0, 20], albedo: 0.5 };
@@ -245,9 +187,7 @@ export async function runGiSunBounceGpu() {
         const meshes = spec.boxes.map((box) => boxMesh(geometry, matte(box.albedo), box.min, box.max));
         const { scene, settleMs } = await open(meshes, light, spec.pose);
         const d = await sampleD(scene);
-        if (spec.name === "gallery" && caseName === "sky") result.diagnostic = await probeDiagnostic(scene); // TEMP
         const positions = texelPositions(d, camera, WIDTH, HEIGHT);
-        const rays = await rayClasses(renderer.device, screenOf(scene));
         const regions = spec.regions.map((r, index) => {
           const measured = region(d, positions, r.test);
           const reference = referenceAt(spec.boxes, measured.points, r.normal, light, 24576, 17 + index);
@@ -257,7 +197,6 @@ export async function runGiSunBounceGpu() {
           settleMs,
           attempts: d.attempts,
           world: await worldEvidence(renderer, scene),
-          rays: Object.fromEntries(Object.entries(rays.classes).map(([k, v]) => [k, { fraction: round(v.fraction), energyShare: round(v.energyShare), meanRgb: roundRgb(v.meanRgb) }])),
           regions: regions.map((r) => {
             const lm = r.measured ? luminance(r.measured) : null, lr = r.reference ? luminance(r.reference) : null;
             return {
