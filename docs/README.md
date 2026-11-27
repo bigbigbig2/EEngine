@@ -27,6 +27,7 @@ verifies:
 - [材质 PSO 冷编译](workstreams/pso-cold-compile.md) · [日志](workstreams/pso-cold-compile-log.md)
 - [虚拟几何流送](workstreams/geometry-streaming-convergence.md) · [设计](design/eengine-geometry-streaming-convergence-2026-11.md)
 - [View Geometry 遍历容量](workstreams/view-geometry-capacity.md)
+- [簇 LOD 远景覆盖保持](workstreams/geometry-lod-coverage.md)
 
 ## 3. 历史与参考
 
