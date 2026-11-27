@@ -18,7 +18,8 @@ import { ROOM_BOXES, ROOM_POSE, ROOM_SUN, ROOM_SKY } from "./fixtures/gi-screen-
 
 const WIDTH = 1280;
 const HEIGHT = 720;
-const isGi = (label) => /^GI\b|GI\//.test(label);
+// B1: the clipmap-domain geometry lease (query working set / transforms) is compiled only for GI.
+const isGi = (label) => /^GI\b|GI\/|^Geometry\/(query|shared query)/.test(label);
 
 export async function runGiToggleGpu() {
   const renderer = new Renderer({

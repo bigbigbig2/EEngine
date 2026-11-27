@@ -65,6 +65,8 @@ export class GeometryQueryWorkingSet {
   private destroyed = false;
   private readonly pending = new Map<number, Map<number, ArrayBuffer>>();
   private lastFrame = -1;
+  /** Frames whose demand was encoded against a capture that went stale before submission. */
+  private readonly staleFrames = new Set<number>();
   private inFlight = 0;
   private failed = false;
   private failure: unknown;
@@ -209,15 +211,17 @@ fn reduce(@builtin(global_invocation_id) id: vec3u) {
         const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [layout] });
         const initialize = await PipelineCompilationQueue.forDevice(device).run(() =>
           device.createComputePipelineAsync({
+            label: "Geometry/query working-set initialize",
             layout: pipelineLayout,
             compute: { module, entryPoint: "initialize" }
-          })
+          }), "Geometry/query working-set initialize"
         );
         const reduce = await PipelineCompilationQueue.forDevice(device).run(() =>
           device.createComputePipelineAsync({
+            label: "Geometry/query working-set reduce",
             layout: pipelineLayout,
             compute: { module, entryPoint: "reduce" }
-          })
+          }), "Geometry/query working-set reduce"
         );
         return { layout, initialize, reduce };
       })();
@@ -309,10 +313,12 @@ fn reduce(@builtin(global_invocation_id) id: vec3u) {
     }
     this.source.assertCurrent(command);
     this.source.encode(command);
+    // A trailing publication transaction can mutate GpuScene inside this command after the
+    // demand was encoded. That frame's demand describes a stale capture: it is dropped, never
+    // turned into a cut, and the owner sees isCurrent() false and replaces this working set.
     command.onBeforeFinish.addOne(() => {
-      this.source.assertCurrent(command);
-      if (!this.product.publicationActive) {
-        throw new Error("Query demand Product changed before submission");
+      if (!this.source.isCurrent(command) || !this.product.publicationActive) {
+        this.staleFrames.add(frame);
       }
     });
     this.inFlight++;
@@ -388,7 +394,7 @@ fn reduce(@builtin(global_invocation_id) id: vec3u) {
           if (this.destroyed || this.retired || this.failed) {
             return undefined;
           }
-          if (result.frameIndex <= this.lastFrame) {
+          if (result.frameIndex <= this.lastFrame || this.staleFrames.has(result.frameIndex)) {
             continue;
           }
           let pieces = this.pending.get(result.frameIndex);
@@ -408,6 +414,11 @@ fn reduce(@builtin(global_invocation_id) id: vec3u) {
     for (const [frame, pieces] of this.pending) {
       if (pieces.size === this.windows.length) {
         newest = Math.max(newest, frame);
+      }
+    }
+    for (const frame of this.staleFrames) {
+      if (frame < completedFrame - 3) {
+        this.staleFrames.delete(frame);
       }
     }
     // Incomplete ring windows must not grow a permanent CPU history.

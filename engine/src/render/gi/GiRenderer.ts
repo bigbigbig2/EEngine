@@ -1,20 +1,21 @@
+import { nativeComputeScopeWrites } from "../../devtools/NativeScopes.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
-import { GI_SCREEN_STAGES } from "../../shaders/gi/gi_screen.js";
-import { GI_WORLD_LIGHTING_STAGES } from "../../shaders/gi/gi_world_lighting.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
 import type { GpuRenderWorldRuntime } from "../../gpu/GpuRenderWorld.js";
-import type { GpuNativeMaterialPublication } from "../../gpu/GpuNativeMaterialPublication.js";
 import type { GPULightCollection } from "../../gpu/LightDatabase.js";
-import type { VirtualGeometryResidency } from "../../gpu/VirtualGeometryResidency.js";
+import type { GeometryPageStreamingRuntimeV1 } from "../../gpu/GeometryPageStreamingRuntime.js";
 import type { ResourceHandle } from "../../gpu/ResourceAccounting.js";
+import type { VirtualGeometryResidency } from "../../gpu/VirtualGeometryResidency.js";
+import { GI_VIEW_QUERY_LIMIT } from "../../shaders/gi/gi_view_gather.js";
+import { GI_WORLD_GRID, GI_WORLD_LEVELS, GI_WORLD_PROBES, giWorldLattice } from "../../shaders/gi/gi_world_field.js";
 import type { PhysicalEnvironmentView } from "../environment/PhysicalEnvironmentRuntime.js";
+import type { NativeSurfaceGeometry } from "../surface/NativeSurface.js";
 import type { GPUViewContext } from "../ViewContext.js";
 import type { GlobalIlluminationSettings } from "./GlobalIlluminationSettings.js";
-import { GiWorld } from "./GiWorld.js";
-import { GiCardCapture } from "./GiCardCapture.js";
-import { giWorldSettings } from "./GiWorldSettings.js";
-import type { GiWorldLightingCapture } from "./GiWorldLighting.js";
-import { GI_SCREEN_POLICIES, GiScreen, type GiScreenCaptureInput, type ScreenPipelinesHandle } from "./GiScreen.js";
+import { GiSceneLease } from "./GiSceneLease.js";
+import { GiSceneMaterials } from "./GiSceneMaterials.js";
+import { GiViewGather } from "./GiViewGather.js";
+import { GiWorldField } from "./GiWorldField.js";
 
 export interface GiRendererFrameInput {
   readonly command: GPUCommandContext;
@@ -39,114 +40,129 @@ export interface GiRendererFrameInput {
 export interface GiRendererFrame {
   readonly owner: GiRenderer;
   readonly command: GPUCommandContext;
-  /** False until the world (coarsest level composed), lighting owner and screen
-   * pipelines are live; the frame then binds a neutral D (alpha 0: Native keeps diffuse IBL). */
+  /** False until the world field, scene query generation and materials are live; the
+   * frame then binds a neutral D (alpha 0: Native keeps diffuse IBL). */
   readonly active: boolean;
-  /** D consumed by Native Surface this frame. */
+  /** Half-resolution D (rgb, a = view depth) consumed by Native Surface. */
   readonly diffuse: GPUTexture;
-  /** Sky visibility (r) for specular occlusion; 1x1 neutral until live. */
+  /** r sky visibility, g reactivity, b high-risk flag, a gathered confidence. */
   readonly visibility: GPUTexture;
-  /** GI U1 radiance history (screen passes read, the capture after Native Surface
-   * writes); 1x1 neutral until live, when the capture pass does not encode. */
+  /** Winner key of each gathered tile (Native matches its own receiver). */
+  readonly identity: GPUTexture | null;
+  /** Kept for the FrameGraph contract; B1 reads no camera HDR (neutral 1x1). */
   readonly radiance: GPUTexture;
-  readonly screen: GiScreen | null;
-  readonly pipelines: ScreenPipelinesHandle | null;
-  readonly capture: GiWorldLightingCapture;
-  /** Native material publication the card capture evaluates; null without a Native scene. */
-  readonly materials: GpuNativeMaterialPublication | null;
-  /** Render world the card capture selects from. */
-  readonly runtime: GpuRenderWorldRuntime;
   readonly serial: number;
-  readonly camera: {
-    readonly position: readonly [number, number, number];
-    readonly forward: readonly [number, number, number];
-    readonly viewProjection: Float32Array;
-    readonly inverseViewProjection: Float32Array;
-  };
-  readonly resetHistory: boolean;
-  /** The View that drives the world clipmap; only its frame encodes the world update. */
   readonly primary: boolean;
-  /** Frames after a lighting event (sun jump, light/environment epoch): screen
-   * histories shorten so the indirect light follows within ~30 frames (W6 S6). */
+  readonly resetHistory: boolean;
   readonly lightingResponse: boolean;
+  readonly input: GiRendererFrameInput;
 }
 
 interface ViewState {
-  screen: GiScreen | null;
+  gather: GiViewGather | null;
+  pending: Promise<void> | null;
   camera: readonly [number, number, number];
+  forward: readonly [number, number, number];
 }
 
-/** Background plan cadence of a stable world (picks up new SDF sources, instance changes). */
-const IDLE_REFRESH_FRAMES = 30;
-/** Cadence while the world is not ready yet (lighting owner, screen pipelines). */
-const WARMUP_REFRESH_FRAMES = 4;
-/** Lighting event (W6 S6): sun direction more than this from the last event's ... */
+/** Level-0 probe spacing (approved B1 revision: 4-level 8³ clipmap from 0.5 m). */
+const SPACING = 0.5;
+/** Half extent of the coarsest clipmap level: the geometry lease window. */
+const COARSE_HALF = (GI_WORLD_GRID - 1) * 0.5 * SPACING * 2 ** (GI_WORLD_LEVELS - 1);
 const LIGHTING_EVENT_DEGREES = 5;
-/** ... or sun luminance changed by more than this fraction, or an epoch changed. */
 const LIGHTING_EVENT_LUMINANCE = 0.2;
-/** Frames with shortened screen histories after an event (8 traces of every interleave phase). */
 const LIGHTING_RESPONSE_FRAMES = 32;
+/** Devtools scope of each B1 GI stage (NativeScopeCatalog 316–331); MASK sub-steps share one scope. */
+const GI_STAGE_SCOPES: Readonly<Record<string, number>> = Object.freeze({
+  gi_generate_primary: 316, "primary query": 317, material: 319, gi_generate_lighting: 320, "lighting query": 321,
+  gi_resolve_lighting: 323, gi_integrate_world: 324, gi_relocate_probes: 325, certificate: 326,
+  "view gather": 327, "view choose links": 328, "view link query": 329, "view publish links": 331
+});
+const GI_MASK_SCOPES: Readonly<Record<string, number>> = Object.freeze({ primary: 318, lighting: 322, "view link": 330 });
+
+function giScopeWrites(command: GPUCommandContext, stage: string): GPUComputePassTimestampWrites | undefined {
+  const direct = GI_STAGE_SCOPES[stage];
+  if (direct !== undefined) return nativeComputeScopeWrites(command, direct);
+  const mask = /^(.*) (coverage|mask|continuation|second coverage)$/.exec(stage);
+  const scope = mask === null ? undefined : GI_MASK_SCOPES[mask[1]!];
+  return scope === undefined ? undefined : nativeComputeScopeWrites(command, scope);
+}
+const MATERIAL_ENTRIES = 16384;
+const MATERIAL_BYTES = 10 * 1024 * 1024;
 
 /**
- * Production GI owner (scheme S, world P2: mesh SDF) for one scene world and device
- * epoch: the only producer of FrameProgram `indirect-diffuse`.
+ * Production GI owner (B1: world-space probe field + low-rate View gather) for one scene
+ * world and device epoch: the only producer of FrameProgram `indirect-diffuse`.
  *
- * Frames never wait. The primary View's camera sets the desired clipmap windows on the
- * host; a background pump plans the mesh SDF world for them (instance capture, atlas
- * residency, brick reads) and creates the lighting owner and screen pipelines; it
- * encodes nothing. The primary View's frame command applies the plan, uploads a
- * bounded brick batch, composes a bounded number of clipmap bricks and resolves the
- * brick radiance cache, then every View encodes its screen passes. Frames bind a
- * neutral D until the coarsest level is composed and the owners are live.
+ * Frames never wait. The primary View's frame advances the clipmap-domain geometry lease
+ * (GiSceneLease), then encodes one budgeted World field update per serial; every View
+ * gathers the same published snapshot with probabilistic visibility and budgeted
+ * high-risk short segments. Until a scene generation, materials and the field are live,
+ * frames bind a neutral D. World never reads camera HDR.
  */
 export class GiRenderer {
-  private world: GiWorld | null = null;
   private readonly views = new Map<GPUViewContext, ViewState>();
-  private latest: GiRendererFrameInput | null = null;
-  private pumping: Promise<void> | null = null;
-  private idleFrames = 0;
+  private field: GiWorldField | null = null;
+  /** Lattice of the latest World update (diagnostics and oracles). */
+  lattice: readonly number[] | null = null;
+  private fieldPending: Promise<void> | null = null;
+  private lease: GiSceneLease | null = null;
+  private materialsOwner: GiSceneMaterials | null = null;
+  private materialsRevision = -1;
+  private materialsPending: Promise<void> | null = null;
+  private materialLease: { release(): void } | null = null;
+  /** Query VT channel for VT-sampled GI materials: prepared once, demand held until retire. */
+  private queryDemandPending: Promise<void> | null = null;
+  private releaseQueryDemand: (() => void) | null = null;
+  private environment: GPUTexture;
+  private environmentView: GPUTextureView;
+  private readonly neutral: GPUTexture;
+  private readonly handles: ResourceHandle[] = [];
+  private encodedSerial = -1;
+  private epoch = 0;
+  private epochKey = "";
+  /** Lighting/environment part of the epoch key: an epoch that changes only the lease generation seeds. */
+  private epochLightingKey = "";
+  /** The current epoch seeds its first committed update from the previous epoch's snapshot. */
+  private seedPending = false;
+  /** Probe lattice of the current epoch (fixed until the next epoch). */
+  private epochLattice: [number, number, number, number] | null = null;
+  /** Whether the latest View gather read a published World snapshot, and its serial. */
+  private viewSnapshot = false;
+  private viewSerial = -1;
   private stopped = false;
   private failure: unknown;
-  /** Last background plan rejected for capacity; GI binds the neutral D until the
-   * planned input (instance world or product list) changes. */
-  private capacityFailure: {
-    readonly message: string;
-    readonly world: GpuRenderWorldRuntime["instanceHandle"];
-    readonly products: readonly VirtualGeometryResidency[];
+  private lastFence: Promise<void> = Promise.resolve();
+  private retirement: Promise<void> = Promise.resolve();
+  private updates = 0;
+  /** Field updates committed in the current epoch (one lattice cycle = probes / budget). */
+  private epochUpdates = 0;
+  private lightingReference: {
+    readonly direction: readonly [number, number, number];
+    readonly luminance: number;
+    readonly lightEpoch: number;
+    readonly environmentEpoch: number;
   } | null = null;
-  private encodedSerial = -1;
-  private pipelines: ScreenPipelinesHandle | null = null;
-  private pipelinePreparation: Promise<void> | null = null;
-  private readonly neutralDiffuse: GPUTexture;
-  private readonly neutralEnvironment: GPUTexture;
-  private readonly neutralEnvironmentView: GPUTextureView;
-  private readonly neutralHandles: ResourceHandle[] = [];
-  private readonly retiringScreens = new Set<Promise<void>>();
+  private responseUntil = -1;
+  private responseFrame = -1;
 
   constructor(
     private readonly graphics: GraphicsContext,
     readonly deviceEpoch: number,
-    private settings: GlobalIlluminationSettings
+    private settings: GlobalIlluminationSettings,
+    private readonly streaming: () => GeometryPageStreamingRuntimeV1 | undefined = () => undefined
   ) {
     const device = graphics.device;
-    const neutral = (label: string): GPUTexture => {
-      const texture = device.createTexture({
-        label,
-        size: [1, 1],
-        format: "rgba16float",
-        usage: GPUTextureUsage.TEXTURE_BINDING
-      });
-      this.neutralHandles.push(
-        graphics.resource_accounting.created(
-          { kind: "texture", category: "resident", owner: "GI/neutral", label, bytes: 8 },
-          texture
-        )
-      );
-      return texture;
+    const texture = (label: string): GPUTexture => {
+      const value = device.createTexture({ label, size: [1, 1], format: "rgba16float",
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+      this.handles.push(graphics.resource_accounting.created(
+        { kind: "texture", category: "resident", owner: "GI/neutral", label, bytes: 8 }, value));
+      return value;
     };
-    this.neutralDiffuse = neutral("GI/neutral indirect diffuse");
-    this.neutralEnvironment = neutral("GI/neutral environment");
-    this.neutralEnvironmentView = this.neutralEnvironment.createView();
+    this.neutral = texture("GI/neutral indirect diffuse");
+    this.environment = texture("GI/neutral environment");
+    this.environmentView = this.environment.createView();
     const weak = new WeakRef(this);
     void device.lost.then(() => weak.deref()?.retire(Promise.resolve()));
   }
@@ -160,58 +176,16 @@ export class GiRenderer {
     return this.settings.contactOcclusion;
   }
 
-  /** The current GI world (diagnostics and oracles). */
-  get worldOwner(): GiWorld | null {
-    return this.world;
+  /** The current B1 world field (diagnostics and oracles). */
+  get worldOwner(): GiWorldField | null {
+    return this.field;
   }
 
-  /** A profile change rebuilds the world and View owners at the next frame. */
-  applySettings(settings: GlobalIlluminationSettings, fence: Promise<void>): void {
-    if (settings.profile === this.settings.profile) {
-      this.settings = settings;
-      return;
-    }
+  applySettings(settings: GlobalIlluminationSettings, _fence: Promise<void>): void {
     this.settings = settings;
-    this.resetWorld(fence);
   }
-
-  private resetWorld(fence: Promise<void>): void {
-    const world = this.world;
-    this.world = null;
-    this.encodedSerial = -1;
-    this.pipelines = null;
-    for (const view of [...this.views.keys()]) {
-      this.retireView(view, fence);
-    }
-    void world?.retire();
-  }
-
-  private lightingReference: {
-    readonly direction: readonly [number, number, number];
-    readonly luminance: number;
-    readonly lightEpoch: number;
-    readonly environmentEpoch: number;
-  } | null = null;
-  private responseUntil = -1;
-  private responseFrame = -1;
 
   /** Detects a lighting event once per frame; returns whether this frame responds to one. */
-  /** Native publication for the card capture. A new scene snapshot (revision) always
-   * builds a new publication; the revision, not object identity, drives card invalidation. */
-  private materials(input: GiRendererFrameInput): GpuNativeMaterialPublication | null {
-    const scene = input.runtime.nativeMaterials;
-    const revision = scene?.revision ?? 0;
-    if (revision !== this.materialRevision) {
-      this.materialRevision = revision;
-      this.world?.surfaceCache?.invalidateMaterials();
-    }
-    if (scene === null || revision === 0) return null;
-    return scene.publication;
-  }
-
-  private materialRevision = 0;
-  private cardCapture: GiCardCapture | null = null;
-
   private lightingResponse(input: GiRendererFrameInput): boolean {
     if (this.responseFrame !== input.frameIndex) {
       this.responseFrame = input.frameIndex;
@@ -230,26 +204,9 @@ export class GiRenderer {
         this.lightingReference = { direction: [...input.sunDirection] as [number, number, number], luminance,
           lightEpoch: input.lightEpoch, environmentEpoch: input.environmentEpoch };
       }
-      if (event) {
-        this.responseUntil = input.frameIndex + LIGHTING_RESPONSE_FRAMES;
-      }
+      if (event) this.responseUntil = input.frameIndex + LIGHTING_RESPONSE_FRAMES;
     }
     return input.frameIndex < this.responseUntil;
-  }
-
-  private capture(input: GiRendererFrameInput): GiWorldLightingCapture {
-    // Clouds are never captured: their per-tick selections would churn the owner.
-    const physical = input.physical === null ? undefined : { ...input.physical, clouds: null };
-    return {
-      lightEpoch: input.lightEpoch,
-      environmentEpoch: input.environmentEpoch,
-      lights: input.lights,
-      environment: input.authoredEnvironment ?? this.neutralEnvironmentView,
-      sunDirection: input.sunDirection,
-      sunIrradiance: input.sunIrradiance,
-      ...(physical === undefined ? {} : { physical }),
-      retain: () => ({ valid: true, release() {} })
-    };
   }
 
   /** Synchronous per-View frame binding; never waits for GI preparation. */
@@ -259,265 +216,197 @@ export class GiRenderer {
       this.failure = undefined;
       throw error;
     }
-    if (this.stopped) {
-      throw new Error("GI renderer has retired");
-    }
+    if (this.stopped) throw new Error("GI renderer has retired");
     const camera = input.view.camera.camera;
     const position = [camera.worldMatrix[12]!, camera.worldMatrix[13]!, camera.worldMatrix[14]!] as const;
-    // View axis from the uploaded (jittered) inverse view-projection: the screen
-    // centre on the reverse-Z near plane (z = 1) lies along the view forward.
-    const inverse = input.view.gpu_camera_state.view_projection_matrix_inverse;
-    const w = inverse[11]! + inverse[15]!;
-    const near = [
-      (inverse[8]! + inverse[12]!) / w - position[0],
-      (inverse[9]! + inverse[13]!) / w - position[1],
-      (inverse[10]! + inverse[14]!) / w - position[2]
-    ];
-    const forwardLength = Math.hypot(near[0]!, near[1]!, near[2]!) || 1;
-    const forward = [near[0]! / forwardLength, near[1]! / forwardLength, near[2]! / forwardLength] as const;
     let state = this.views.get(input.view);
     if (state === undefined) {
-      state = { screen: null, camera: position };
+      state = { gather: null, pending: null, camera: position, forward: [0, 0, -1] };
       this.views.set(input.view, state);
     }
     state.camera = position;
-    // One clipmap per world, following the first live View.
+    state.forward = [-camera.worldMatrix[8]!, -camera.worldMatrix[9]!, -camera.worldMatrix[10]!];
     const primary = this.views.keys().next().value === input.view;
-    if (primary) {
-      this.world?.setCamera(position);
-      this.world?.observe({
-        scene: this.graphics.gpu_scene,
-        world: input.runtime.instanceHandle,
-        products: input.products
-      });
-    }
-    this.latest = input;
-    const capture = this.capture(input);
-    const world = this.world;
-    const lighting = world?.worldLighting ?? null;
-    const policy = GI_SCREEN_POLICIES[this.settings.profile];
-    if (
-      state.screen !== null &&
-      (state.screen.width !== input.width || state.screen.height !== input.height || !state.screen.valid ||
-        state.screen.policy !== policy)
-    ) {
-      this.retireView(input.view, input.command.gpuDone);
-      state = { screen: null, camera: position };
-      this.views.set(input.view, state);
-    }
-    const active =
-      this.capacityFailure === null &&
-      world !== null &&
-      world.ready &&
-      lighting !== null &&
-      world.lightingMatches(capture) &&
-      this.pipelines !== null &&
-      this.pipelines.lighting === lighting;
-    if (active && state.screen === null) {
-      state.screen = new GiScreen(
-        this.graphics.device,
-        input.width,
-        input.height,
-        policy,
-        this.graphics.resource_accounting
-      );
-    }
-    this.schedule();
-    const materials = this.materials(input);
+    this.prepareOwners(input, state);
     const response = this.lightingResponse(input);
-    const screen = active ? state.screen : null;
+    const gather = state.gather;
+    const active = gather !== null && this.field !== null && this.materialsOwner !== null &&
+      this.lease?.generation !== null && this.lease?.generation !== undefined;
     return Object.freeze({
       owner: this,
       command: input.command,
       active,
-      diffuse: screen === null ? this.neutralDiffuse : screen.nextDiffuse,
-      visibility: screen === null ? this.neutralDiffuse : screen.visibility,
-      radiance: screen === null ? this.neutralDiffuse : screen.radiance,
-      screen,
-      pipelines: active ? this.pipelines : null,
-      capture,
-      materials,
-      runtime: input.runtime,
+      diffuse: active ? gather!.diffuse : this.neutral,
+      visibility: active ? gather!.visibility : this.neutral,
+      identity: active ? gather!.identity : null,
+      radiance: this.neutral,
       serial: input.frameIndex,
-      camera: {
-        position,
-        forward,
-        viewProjection: Float32Array.from(input.view.gpu_camera_state.viewProjectionMatrix),
-        inverseViewProjection: Float32Array.from(input.view.gpu_camera_state.view_projection_matrix_inverse)
-      },
-      resetHistory: input.resetHistory,
       primary,
-      lightingResponse: response
+      resetHistory: input.resetHistory,
+      lightingResponse: response,
+      input
     });
   }
 
-  /** Encoded inside the FrameGraph GI pass, before Native Surface. */
-  encode(frame: GiRendererFrame, resources: { readonly depth: GPUTexture; readonly nearest: GPUTexture }): void {
-    const world = this.world;
-    // World update (SDF plan, brick upload, clipmap composition) of the primary View,
-    // before the screen passes read it; also while GI is inactive.
-    if (world !== null && frame.primary && this.encodedSerial !== frame.serial && !this.stopped) {
-      this.encodedSerial = frame.serial;
-      world.encodeFrame(frame.command, { serial: frame.serial });
-      // GI P3-S1: budgeted card capture after the plan is applied (also while GI is inactive).
-      const cache = world.surfaceCache;
-      if (cache !== null && frame.materials !== null && frame.materials.captureDirectory !== null) {
-        if (this.cardCapture?.cache !== cache) {
-          const previous = this.cardCapture;
-          if (previous !== null) frame.command.destroyAfterGpuDone({ destroy: () => previous.destroy() });
-          this.cardCapture = new GiCardCapture(this.graphics, cache);
-        }
-        this.cardCapture.encode(frame.command, {
-          serial: frame.serial,
-          publication: frame.materials,
-          runtime: frame.runtime
-        });
+  /** Starts background creation of the field, materials and per-View gather. */
+  private prepareOwners(input: GiRendererFrameInput, state: ViewState): void {
+    const device = this.graphics.device;
+    const accounting = this.graphics.resource_accounting;
+    this.lease ??= new GiSceneLease(device, this.graphics.gpu_scene, accounting, this.streaming);
+    if (this.field === null && this.fieldPending === null) {
+      this.fieldPending = GiWorldField.create(device, input.physical !== null, accounting).then((field) => {
+        if (this.stopped) { void field.retire(); return; }
+        this.field = field;
+      }, (error) => { this.failure = error; }).finally(() => { this.fieldPending = null; });
+    }
+    const native = input.runtime.nativeMaterials;
+    const revision = native?.revision ?? 0;
+    if (native !== null && native !== undefined && revision !== 0 && revision !== this.materialsRevision &&
+      this.materialsPending === null) {
+      // The material lease is admitted in the frame command that publishes it.
+      const lease = native.retainGiResources(input.command);
+      this.materialsPending = GiSceneMaterials.create(device, lease, native.buildGiMaterialSources(lease),
+        MATERIAL_ENTRIES, MATERIAL_BYTES).then((materials) => {
+        if (this.stopped) { void materials.retire(); lease.release(); return; }
+        const previous = this.materialsOwner;
+        const previousLease = this.materialLease;
+        this.materialsOwner = materials;
+        this.materialLease = lease;
+        this.materialsRevision = revision;
+        const fence = this.lastFence;
+        void fence.catch(() => undefined).then(async () => { await previous?.retire(); previousLease?.release(); });
+      }, (error) => { lease.release(); this.failure = error; }).finally(() => { this.materialsPending = null; });
+    }
+    const materials = this.materialsOwner;
+    if (materials !== null && materials.virtual && this.releaseQueryDemand === null && this.queryDemandPending === null) {
+      const virtualTextures = this.graphics.texture_residency.virtualTextures;
+      if (virtualTextures === null) {
+        throw new Error("GI VT materials require the VT residency owner");
       }
-    }
-    if (!frame.active) {
-      return;
-    }
-    if (world === null || frame.screen === null || frame.pipelines === null) {
-      throw new Error("GI frame lost its world owner before encoding");
-    }
-    const lighting = world.encodeLighting(frame.command, frame.capture, {
-      serial: frame.serial,
-      response: frame.lightingResponse
-    });
-    frame.screen.encode(
-      frame.command,
-      {
-        serial: frame.serial,
-        camera: frame.camera,
-        depth: resources.depth,
-        nearest: resources.nearest,
-        lighting,
-        resetHistory: frame.resetHistory,
-        lightingResponse: frame.lightingResponse,
-        sunIrradiance: frame.capture.sunIrradiance
-      },
-      frame.pipelines
-    );
-  }
-
-  /** GI U1: Encoded in the FrameGraph radiance capture pass, after Native Surface of
-   * the same frame. No-op while the frame binds the neutral D (no screen passes ran). */
-  encodeCapture(frame: GiRendererFrame, resources: GiScreenCaptureInput): void {
-    if (!frame.active || frame.screen === null || frame.pipelines === null) {
-      return;
-    }
-    frame.screen.encodeCapture(frame.command, resources, frame.pipelines);
-  }
-
-  private schedule(): void {
-    if (this.pumping !== null || this.stopped) {
-      return;
-    }
-    const capacity = this.capacityFailure;
-    const latest = this.latest;
-    if (capacity !== null) {
-      if (latest !== null && latest.runtime.instanceHandle === capacity.world && latest.products === capacity.products) {
-        return;
-      }
-      this.capacityFailure = null;
-      this.idleFrames = IDLE_REFRESH_FRAMES;
-    }
-    this.idleFrames++;
-    const world = this.world;
-    const due =
-      world === null ||
-      world.needsSource ||
-      ((!world.ready || this.pipelines === null) && this.idleFrames >= WARMUP_REFRESH_FRAMES) ||
-      this.idleFrames >= IDLE_REFRESH_FRAMES;
-    if (!due) {
-      return;
-    }
-    this.idleFrames = 0;
-    const planned = this.latest;
-    const pump = Promise.resolve()
-      .then(() => this.pump())
-      .catch((error) => {
+      this.queryDemandPending = virtualTextures.enableQueryFeedback().then(() => {
         if (this.stopped) {
           return;
         }
-        if (error instanceof RangeError && planned !== null) {
-          // Capacity (e.g. SDF instances over maxInstances): GI stays inactive and
-          // observable through `cost.capacityFailure`; no replan until the input changes.
-          this.capacityFailure = {
-            message: error.message,
-            world: planned.runtime.instanceHandle,
-            products: planned.products
-          };
-          return;
-        }
-        this.failure = error;
-      });
-    this.pumping = pump;
-    void pump.finally(() => {
-      if (this.pumping === pump) {
-        this.pumping = null;
-      }
-    });
+        this.releaseQueryDemand = virtualTextures.retainQueryDemand();
+      }, (error) => { this.failure = error; }).finally(() => { this.queryDemandPending = null; });
+    }
+    if ((state.gather === null || state.gather.width !== Math.ceil(input.width / 2) ||
+      state.gather.height !== Math.ceil(input.height / 2)) && state.pending === null) {
+      const previous = state.gather;
+      state.pending = GiViewGather.create(device, input.width, input.height, undefined, accounting).then((gather) => {
+        if (this.stopped) { void gather.retire(); return; }
+        state.gather = gather;
+        if (previous !== null) void this.lastFence.catch(() => undefined).then(() => previous.retire());
+      }, (error) => { this.failure = error; }).finally(() => { state.pending = null; });
+    }
   }
 
-  /** One background step: world plan, lighting owner and screen pipelines. World
-   * building itself happens in the frames. */
-  private async pump(): Promise<void> {
-    const input = this.latest;
-    if (this.stopped || input === null) {
-      return;
-    }
-    const world = (this.world ??= new GiWorld(
-      this.graphics.device,
-      this.deviceEpoch,
-      this.graphics.resource_accounting,
-      giWorldSettings({ profile: this.settings.profile })
-    ));
-    const primary = this.views.values().next().value;
-    if (primary !== undefined) {
-      world.setCamera(primary.camera);
-    }
-    if (world.coarseOrigin === null) {
-      return;
-    }
-    const prepareInput = {
-      scene: this.graphics.gpu_scene,
-      world: input.runtime.instanceHandle,
-      products: input.products
-    };
-    world.observe(prepareInput);
-    await world.prepare(prepareInput);
-    if (this.stopped || this.world !== world) {
-      return;
-    }
-    const capture = this.capture(input);
-    if (!world.lightingMatches(capture)) {
-      await world.ensureLighting(capture);
-    }
-    const lighting = world.worldLighting;
-    if (lighting !== null && this.pipelines?.lighting !== lighting) {
-      this.pipelinePreparation ??= GiScreen.pipelines(lighting).then((pipelines) => {
-        if (!this.stopped && world.worldLighting === lighting) {
-          this.pipelines = pipelines;
-        }
-      }).finally(() => {
-        this.pipelinePreparation = null;
+  /** Encoded inside the FrameGraph GI pass, before Native Surface. */
+  encode(frame: GiRendererFrame, resources: {
+    readonly depth: GPUTexture;
+    readonly nearest?: GPUTexture;
+    readonly camera: GPUBuffer;
+    readonly geometry: NativeSurfaceGeometry;
+    readonly visibility: GPUTexture;
+  }): void {
+    const command = frame.command;
+    const input = frame.input;
+    const lease = this.lease;
+    const field = this.field;
+    const materials = this.materialsOwner;
+    command.observeSubmission({ submitted: (fence) => { this.lastFence = fence; }, aborted: () => {}, failed: () => {} });
+    if (lease === null || this.stopped) return;
+    if (frame.primary && this.encodedSerial !== frame.serial) {
+      this.encodedSerial = frame.serial;
+      lease.frame(command, frame.serial, {
+        world: input.runtime.instanceHandle,
+        products: input.products,
+        window: { center: this.views.get(input.view)?.camera ?? [0, 0, 0], half: COARSE_HALF }
       });
-      await this.pipelinePreparation;
+      const generation = lease.generation;
+      if (generation !== null && field !== null && materials !== null) {
+        lease.observe(command);
+        // Camera-centred clipmap: the fine levels surround the primary camera, snapped to the
+        // level-0 spacing so probes keep their lattice.
+        const view = this.views.get(input.view);
+        const center = [0, 1, 2].map((axis) => view === undefined
+          ? (generation.domain.low[axis]! + generation.domain.high[axis]!) / 2
+          : Math.round(view.camera[axis]! / SPACING) * SPACING) as [number, number, number];
+        // The lattice is a transport input fixed for the whole epoch: centred when the epoch starts,
+        // recentred only by the next epoch (lease generation when the camera leaves the lease's inner
+        // region, lighting, environment). A walking camera keeps converging one field instead of
+        // restarting it at every 0.5 m snap.
+        const lightingKey = JSON.stringify([input.sunDirection, input.sunIrradiance,
+          input.lightEpoch, input.environmentEpoch, input.physical !== null]);
+        const key = JSON.stringify([generation.serial, lightingKey]);
+        if (key !== this.epochKey || this.epochLattice === null) {
+          // A new lease generation alone keeps the field (seeded from the previous snapshot);
+          // lighting and environment events restart it, since old radiance is not valid history.
+          // The seed waits for the epoch's first committed update (VT feedback may defer it).
+          this.seedPending = this.epochLightingKey === lightingKey && this.epochLattice !== null;
+          this.epochKey = key;
+          this.epochLightingKey = lightingKey;
+          this.epoch++;
+          this.epochUpdates = 0;
+          this.epochLattice = giWorldLattice(center, SPACING);
+          if (this.seedPending) {
+            // Views keep reading the previous epoch's snapshot (it carries its own lattice) until
+            // the seeded epoch commits, instead of losing the field for the switch frame.
+            field.publication.inherit(this.epoch);
+          }
+        }
+        const lattice = this.epochLattice;
+        generation.transforms.encode(command);
+        // A converged static epoch has no dirty World work: no VT query feedback, no World pass.
+        const converged = field.converged(this.epoch);
+        // VT materials update only once the query channel holds demand; until then D keeps its last serial.
+        const feedback = converged ? null : this.queryFeedback(command, materials);
+        if (feedback !== null && field.update(command, generation.query, materials, {
+          serial: frame.serial, epoch: this.epoch, lattice: (this.lattice = lattice),
+          sunDirection: input.sunDirection, sunIrradiance: input.sunIrradiance,
+          environment: input.authoredEnvironment ?? this.environmentView, physical: input.physical,
+          range: COARSE_HALF * 3, distanceSteps: 0, seed: this.seedPending, feedback,
+          timings: (stage) => giScopeWrites(command, stage)
+        })) {
+          this.seedPending = false;
+          this.updates++;
+          this.epochUpdates++;
+        }
+      }
     }
+    if (!frame.active) return;
+    const gather = this.views.get(input.view)?.gather;
+    const generation = lease.generation;
+    if (gather === null || gather === undefined || generation === null || field === null || materials === null) {
+      throw new Error("GI frame lost its owners before encoding");
+    }
+    this.viewSnapshot = gather.encode(command, { camera: resources.camera, geometry: resources.geometry,
+      visibility: resources.visibility, depth: resources.depth }, field, generation.query, materials, frame.serial, this.epoch,
+      GI_VIEW_QUERY_LIMIT, frame.resetHistory || frame.lightingResponse, frame.serial, (stage) => giScopeWrites(command, stage));
+    this.viewSerial = frame.serial;
   }
+
+  /** Query VT feedback for this frame's field update: undefined when materials sample no VT,
+   * null while the query channel is still being prepared. */
+  private queryFeedback(command: GPUCommandContext, materials: GiSceneMaterials): GPUBuffer | undefined | null {
+    if (!materials.virtual) {
+      return undefined;
+    }
+    if (this.releaseQueryDemand === null) {
+      return null;
+    }
+    return this.graphics.texture_residency.virtualTextures!.beginQueryFeedback(command);
+  }
+
+  /** B1 reads no camera HDR: the former radiance capture is gone. */
+  encodeCapture(_frame: GiRendererFrame, _resources: unknown): void {}
 
   private retireView(view: GPUViewContext, fence: Promise<void>): void {
     const state = this.views.get(view);
     this.views.delete(view);
-    const screen = state?.screen;
-    if (screen !== null && screen !== undefined) {
-      const retirement = fence.then(
-        () => screen.retire(),
-        () => screen.retire()
-      );
-      this.retiringScreens.add(retirement);
-      void retirement.then(() => this.retiringScreens.delete(retirement));
+    const gather = state?.gather;
+    if (gather !== null && gather !== undefined) {
+      void fence.catch(() => undefined).then(() => gather.retire());
     }
   }
 
@@ -526,76 +415,64 @@ export class GiRenderer {
   }
 
   get cost() {
-    const world = this.world;
-    let screenBytes = 0;
-    let screens = 0;
+    let viewBytes = 0;
+    let views = 0;
     for (const state of this.views.values()) {
-      if (state.screen !== null) {
-        screenBytes += state.screen.residentBytes;
-        screens++;
+      if (state.gather !== null) {
+        viewBytes += state.gather.byteLength;
+        views++;
       }
     }
-    const evidence = world?.prepareEvidence ?? null;
+    const generation = this.lease?.generation ?? null;
     return Object.freeze({
       profile: this.settings.profile,
-      worldReady: world?.ready ?? false,
-      // Capacity rejection of the last plan (GI inactive until the input changes); null otherwise.
-      capacityFailure: this.capacityFailure?.message ?? null,
+      worldReady: this.field !== null && generation !== null && this.materialsOwner !== null,
+      capacityFailure: null,
       views: this.views.size,
-      screens,
-      worldBytes: world?.allocatedBytes ?? 0,
-      screenBytes,
-      // Clipmap bricks not composed yet for the current windows; 0 once complete.
-      buildBacklog: evidence === null || evidence.dirtyRows < 0 ? null : evidence.dirtyRows,
-      // P2-3: the composition and the cache resolve.
-      worldPasses: 1 + GI_WORLD_LIGHTING_STAGES.length,
-      screenPasses: GI_SCREEN_STAGES.length,
-      // GI U1: the radiance capture after Native Surface is one more fixed dispatch.
-      capturePasses: 1,
-      frameDispatches: 1 + GI_WORLD_LIGHTING_STAGES.length + GI_SCREEN_STAGES.length + 1,
-      prepare: evidence,
-      sdf: world?.sdfWorld?.evidence() ?? null,
-      // GI P3-S1: surface cache cards / coverage / bytes (no shading consumer yet).
-      surfaceCache: world?.surfaceCache?.evidence() ?? null,
-      cardCapture: this.cardCapture?.evidence() ?? null
+      screens: views,
+      worldBytes: (this.field?.byteLength ?? 0) + (generation?.query.byteLength ?? 0) + (this.materialsOwner?.byteLength ?? 0),
+      screenBytes: viewBytes,
+      buildBacklog: null,
+      leaseGeneration: generation?.serial ?? 0,
+      leaseDomain: generation?.domain ?? null,
+      worldEpoch: this.epoch,
+      worldUpdates: this.updates,
+      // Lattice cycles accumulated in the current epoch: ≥1 means every probe was traced.
+      epochCycles: this.field === null ? 0 : this.epochUpdates * this.field.probesPerUpdate / GI_WORLD_PROBES,
+      probesPerUpdate: this.field?.probesPerUpdate ?? 0,
+      viewSnapshot: this.viewSnapshot,
+      viewSerial: this.viewSerial
     });
   }
 
-  /** Resolves once screen owners and world resources are released after `fence`. */
+  /** Resolves once View and world resources are released after `fence`. */
   async releaseWorld(fence: Promise<void>): Promise<void> {
     this.retire(fence);
     await fence.catch(() => undefined);
-    await Promise.all(this.retiringScreens);
     await this.retirement;
   }
 
-  private retirement: Promise<void> = Promise.resolve();
-
   retire(fence: Promise<void>): void {
-    if (this.stopped) {
-      return;
-    }
+    if (this.stopped) return;
     this.stopped = true;
-    for (const view of [...this.views.keys()]) {
-      this.retireView(view, fence);
-    }
-    const world = this.world;
-    this.world = null;
-    const capture = this.cardCapture;
-    this.cardCapture = null;
-    const destroy = (): Promise<void> | undefined => {
-      capture?.destroy();
-      const retired = world?.retire();
-      this.neutralDiffuse.destroy();
-      this.neutralEnvironment.destroy();
-      for (const handle of this.neutralHandles) {
-        this.graphics.resource_accounting.destroyed(handle);
-      }
-      return retired;
+    for (const view of [...this.views.keys()]) this.retireView(view, fence);
+    const field = this.field, lease = this.lease, materials = this.materialsOwner, materialLease = this.materialLease;
+    this.field = null;
+    this.lease = null;
+    this.materialsOwner = null;
+    this.materialLease = null;
+    const releaseQueryDemand = this.releaseQueryDemand;
+    this.releaseQueryDemand = null;
+    const destroy = async () => {
+      releaseQueryDemand?.();
+      await field?.retire();
+      await lease?.retire();
+      await materials?.retire();
+      materialLease?.release();
+      this.neutral.destroy();
+      this.environment.destroy();
+      for (const handle of this.handles) this.graphics.resource_accounting.destroyed(handle);
     };
-    this.retirement = fence.then(destroy, destroy).then(
-      () => undefined,
-      () => undefined
-    );
+    this.retirement = fence.then(destroy, destroy).then(() => undefined, () => undefined);
   }
 }

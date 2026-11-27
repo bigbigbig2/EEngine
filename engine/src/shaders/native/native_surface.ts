@@ -214,6 +214,30 @@ fn native_gi_debug(ibl_incident: vec3f, gi: vec4f, gi_visibility: vec4f, gi_scal
 const NATIVE_GI_DIFFUSE_WGSL = /* wgsl */ `
 @group(1) @binding(17) var native_gi_diffuse: texture_2d<f32>;
 @group(1) @binding(18) var native_gi_visibility: texture_2d<f32>;
+@group(1) @binding(19) var native_gi_identity: texture_2d<u32>;
+var<private> native_gi_receiver_key: vec2u;
+
+fn native_gi_world_tile(pixel: vec2u, view_depth: f32) -> vec2i {
+  let size = vec2i(textureDimensions(native_gi_identity));
+  let base = min(vec2i(pixel >> vec2u(1u)), size - vec2i(1));
+  let delta = select(vec2i(-1), vec2i(1), (pixel & vec2u(1u)) != vec2u(0u));
+  let candidates = array<vec2i, 4>(base, base + vec2i(delta.x, 0), base + vec2i(0, delta.y), base + delta);
+  var selected = vec2i(-1);
+  var smallest = 0.05;
+  for (var index = 0u; index < 4u; index++) {
+    let point = candidates[index];
+    if any(point < vec2i(0)) || any(point >= size) || any(textureLoad(native_gi_identity, point, 0).xy != native_gi_receiver_key) {
+      continue;
+    }
+    let depth = textureLoad(native_gi_diffuse, point, 0).a;
+    let relative = abs(view_depth - depth) / max(0.001, view_depth);
+    if depth > 0.0 && relative < smallest {
+      smallest = relative;
+      selected = point;
+    }
+  }
+  return selected;
+}
 
 // Cosine-weighted sky visibility of the GI screen probes (W6 R2); 1 when GI has
 // no estimate (neutral texture, world fallback, sky pixels). A half-extent
@@ -223,6 +247,11 @@ const NATIVE_GI_DIFFUSE_WGSL = /* wgsl */ `
 // reactivity (g), cache share (b) and probe confidence (a) of a thin edge pixel
 // match the surface whose r it uses.
 fn native_gi_visibility_texel(pixel: vec2u, view_depth: f32) -> vec4f {
+  if (settings.source_payload.x & 2u) != 0u {
+    let tile = native_gi_world_tile(pixel, view_depth);
+    if tile.x >= 0 { return textureLoad(native_gi_visibility, tile, 0); }
+    return vec4f(1.0, 0.0, 0.0, 0.0);
+  }
   let size = vec2i(textureDimensions(native_gi_visibility));
   if (size.x <= 1) {
     return vec4f(1.0, 0.0, 0.0, 1.0);
@@ -276,6 +305,11 @@ fn native_gi_specular(environment: vec3f, gi: vec4f, visibility: f32, n_dot_v: f
 }
 
 fn native_gi_irradiance(pixel: vec2u, view_depth: f32) -> vec4f {
+  if (settings.source_payload.x & 2u) != 0u {
+    let tile = native_gi_world_tile(pixel, view_depth);
+    if tile.x >= 0 { return vec4f(textureLoad(native_gi_diffuse, tile, 0).rgb, 1.0); }
+    return vec4f(0.0);
+  }
   let size = vec2i(textureDimensions(native_gi_diffuse));
   if (size.x <= 1) {
     return vec4f(0.0);
@@ -532,7 +566,7 @@ export function nativeSurfaceBindingGroups(
         : [texture(11, profile.ambientOcclusion === "directional" ? "uint" : "float")])
     );
     if (profile.finalPixel && profile.globalIllumination) {
-      lighting.push(texture(17, "unfilterable-float"), texture(18, "unfilterable-float"));
+      lighting.push(texture(17, "unfilterable-float"), texture(18, "unfilterable-float"), texture(19, "uint"));
     }
   }
   if (profile.unlit && profile.finalPixel) {
@@ -805,7 +839,8 @@ fn native_environment(material: StandardMaterial, normal: vec3f, direction: vec3
         // disocclusion lean on the occluded sky light, settled ones are pure D)
         // instead of a hard switch; an unsupported texel keeps occluded diffuse IBL.
         `let gi_contact = mix(vec3f(1.0), native_diffuse_multi_bounce(occlusion.screen_visibility, material.diffuse), saturate(bitcast<f32>(settings.source_payload.y)));
-  let gi_weight = select(0.0, mix(NATIVE_GI_FRESH_WEIGHT, 1.0, saturate(gi_visibility.a)), gi.a > 0.0);
+  let gi_weight = select(0.0, select(mix(NATIVE_GI_FRESH_WEIGHT, 1.0, saturate(gi_visibility.a)), saturate(gi_visibility.a),
+    (settings.source_payload.x & 2u) != 0u), gi.a > 0.0);
   let diffuse = mix(irradiance * material.diffuse * RECIPROCAL_PI * diffuse_ao * gi_sky,
     gi.rgb * material.diffuse * occlusion.material_visibility * gi_contact, gi_weight);`
       : "let diffuse = irradiance * material.diffuse * RECIPROCAL_PI * diffuse_ao;"
@@ -1430,6 +1465,7 @@ ${
     return;
   }
   let resolved_position = native_resolved_position_weighted(resolved, pixel, interpolation.weights);
+  ${gi ? "native_gi_receiver_key = lane_key;" : ""}
   ${
     streamed && profile.finalPixel
       ? `{
@@ -1481,7 +1517,7 @@ ${vsmDebug}
   ${
     program.virtualTextures
       ? `if native_vt_debug_value >= 0.0 {
-    diagnostic_alpha = ${NATIVE_SURFACE_DEBUG_SIGNAL.bias}.0 + native_vt_debug_value + select(0.0, ${NATIVE_SURFACE_DEBUG_SIGNAL.border}.0, native_vt_debug_edge && settings.source_payload.x != 0u);
+    diagnostic_alpha = ${NATIVE_SURFACE_DEBUG_SIGNAL.bias}.0 + native_vt_debug_value + select(0.0, ${NATIVE_SURFACE_DEBUG_SIGNAL.border}.0, native_vt_debug_edge && (settings.source_payload.x & 1u) != 0u);
   }`
       : ""
   }

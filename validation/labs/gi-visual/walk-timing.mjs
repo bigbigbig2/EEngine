@@ -38,6 +38,7 @@ const summary = { frames, dt, walks: {} };
 const calibration = args.includes("--b0-calibration");
 const offOnly = args.includes("--b0-off-only");
 const noCards = args.includes("--b0-no-cards-diagnostic");
+const b1Pairs = args.includes("--b1-pairs");
 if (offOnly && (!calibration || args.includes("--realtime"))) {
   throw new Error("--b0-off-only requires --b0-calibration and cannot run a GI-on realtime walk");
 }
@@ -140,7 +141,7 @@ try {
   summary.source = await gv("sourceAudit");
   log("source", summary.source);
 
-  for (const name of walks) {
+  for (const name of b1Pairs ? [] : walks) {
     await closure("walkPose", name);
     await gv("settle", { frames: 90, needGi: !offOnly });
     const t = await closure("walkTiming", name, frames, dt);
@@ -167,7 +168,31 @@ try {
   // GPU frame time of the same stepped walks with GI off on the same page: the
   // real-time ratio below is capped by vsync once GI off reaches the refresh rate,
   // the GPU command span is not.
-  if (!offOnly && args.includes("--gi-off")) {
+  // --b1-pairs: B1 acceptance pairing. Serial off/on/on/off repeats of the same stepped walks on
+  // one page; every run keeps per-frame command span, per-scope times, renderer frame index and
+  // the GI state of each walk step (World snapshot read by the View, epoch, coverage samples).
+  // Frames are paired offline by walk step (same pose), never by percentile subtraction.
+  if (b1Pairs) {
+    summary.b1Sequence = [];
+    const order = option("order", "off,on,on,off").split(",");
+    const coverageEvery = Number(option("coverage-every", "8"));
+    for (const [run, mode] of order.entries()) {
+      const gi = mode === "on";
+      await gv("setGi", gi);
+      for (const name of walks) {
+        await closure("walkPose", name);
+        const settle = await gv("settle", { frames: 90, needGi: gi });
+        const t = await closure("walkTiming", name, frames, dt, 240000, { coverageEvery: gi ? coverageEvery : 0 });
+        summary.b1Sequence.push({ run, gi, walk: name, settle, steps: t.steps, frames: t.frames, commandMs: t.commandMs,
+          unionMs: t.unionMs, cpuMs: t.cpuMs, frameIndex: t.frameIndex, giSteps: t.giSteps,
+          perFrame: Object.fromEntries(Object.entries(t.perFrame).map(([id, v]) => [id, { name: scopeName[id] ?? id, ms: v }])) });
+        log("b1-run", { run, gi, name, settleKnown: settle?.known, command: stats(t.commandMs),
+          snapshotFrames: t.giSteps.filter((s) => s.snapshot).length, epochs: [...new Set(t.giSteps.map((s) => s.epoch))].length });
+      }
+    }
+    await gv("setGi", true);
+  }
+  if (!offOnly && !b1Pairs && args.includes("--gi-off")) {
     summary.giOff = {};
     await gv("setGi", false);
     for (const name of walks) {

@@ -19,10 +19,10 @@ import { ROOM_BOXES, ROOM_POSE, ROOM_SUN, ROOM_SKY } from "./fixtures/gi-screen-
  * rest of the window. (An absolute 10 % of the steady state would pass trivially
  * for a jump that changes D by only 12 %.)
  *
- * W6 target: <= 30 frames, reported as `targetMet`. The check fails only above
- * REGRESSION_FRAMES: repeated runs of the same build give 29-41 frames (the last
- * 1-1.5 % of D decays with a ~60 frame time constant), so the target itself would
- * fail at random. Before W6 S6 this was 108 frames.
+ * B1 graded gate (approved revision, 2026-11-26): the World field relights at a fixed
+ * probe budget, so recovery is graded instead of the W6 30-frame target: a first
+ * response (at least 10 % of the jump removed) within 0.5 s and recovery within 2 s,
+ * at 60 frames per second. The W6 target stays reported as `targetMet`.
  */
 
 const WIDTH = 1920;
@@ -31,7 +31,8 @@ const WINDOW = 232;
 const STEADY_FROM = 200;
 const TOLERANCE = 0.1;
 const TARGET_FRAMES = 30;
-const REGRESSION_FRAMES = 60;
+const FIRST_RESPONSE_FRAMES = 30;
+const REGRESSION_FRAMES = 120;
 const lum = (r, g, b) => 0.2126 * r + 0.7152 * g + 0.0722 * b;
 
 const rotateZ = (v, angle) => {
@@ -103,7 +104,7 @@ export async function runGiLightChangeGpu() {
       if (performance.now() - started > 120000) throw new Error(`GI never became live and known ${JSON.stringify(gi)}`);
     }
     for (let i = 0; i < 240; i++) await frame();
-    const screen = [...renderer.worldStates.get(scene).gi.views.values()][0].screen;
+    const screen = [...renderer.worldStates.get(scene).gi.views.values()][0].gather;
     const before = blocks(await readD(device, screen.diffuse));
 
     scene.physical_environment.setSun(rotateZ(ROOM_SUN.direction, -Math.PI / 6), ROOM_SUN.irradiance);
@@ -143,6 +144,7 @@ export async function runGiLightChangeGpu() {
       // Fraction of the jump still present at frame 30 (1 = no response, 0 = recovered).
       residualAt30: Number((curve[29] / Math.max(change, 1e-9)).toFixed(4)), tolerance: TOLERANCE, targetFrames: TARGET_FRAMES,
       changeBeforeJump: Number(change.toFixed(4)), recoveryFrames: recovery,
+      firstResponseFrames: curve.findIndex((e) => e <= 0.9 * change) + 1 || null,
       targetMet: recovery !== null && recovery <= TARGET_FRAMES, regressionFrames: REGRESSION_FRAMES,
       errorAt: Object.fromEntries([1, 4, 8, 16, 24, 30, 45, 60, 90, 120].map((f) => [f, Number(curve[f - 1].toFixed(4))])),
       steadyNoise: Number((curve.slice(STEADY_FROM).reduce((a, b) => a + b, 0) / (WINDOW - STEADY_FROM)).toFixed(4)),
@@ -150,7 +152,16 @@ export async function runGiLightChangeGpu() {
     };
     const failures = [];
     if (errors.length) failures.push(`GPU errors: ${errors.join("; ")}`);
-    if (!(change > 0.05)) failures.push(`the sun jump changes D by only ${change.toFixed(3)}: fixture does not test recovery`);
+    if (!(change > 0.05)) {
+      const covered = before.count.reduce((a, b) => a + b, 0);
+      failures.push(`the sun jump changes D by only ${change.toFixed(3)}: fixture does not test recovery ` +
+        `(steady blocks ${valid.reduce((a, b) => a + b, 0)}/${n}, covered tiles before ${covered}/${n * 64}, ` +
+        `last ${series.at(-1).count.reduce((a, b) => a + b, 0)}; evidence ${JSON.stringify(renderer.globalIlluminationEvidence(scene))})`);
+    }
+    const firstResponse = curve.findIndex((e) => e <= 0.9 * change);
+    if (!(firstResponse >= 0 && firstResponse < FIRST_RESPONSE_FRAMES)) {
+      failures.push(`D shows no first response within ${FIRST_RESPONSE_FRAMES} frames (0.5 s): ${firstResponse + 1}`);
+    }
     if (!(recovery !== null && recovery <= REGRESSION_FRAMES)) failures.push(`D recovers within ${REGRESSION_FRAMES} frames (${recovery}; target ${TARGET_FRAMES})`);
     if (failures.length) {
       const failure = new Error(`GI light change failed:\n- ${failures.join("\n- ")}`);

@@ -64,6 +64,7 @@ export interface NativeSurfaceFrame {
   readonly lightingDiagnostic?: PhysicalLightingDiagnostic;
   /** 0..1 screen-AO weight on GI diffuse (settings word 5); 0 or absent = none. */
   readonly giContactOcclusion?: number;
+  readonly giWorldCandidate?: boolean;
   readonly cameraPosition: readonly [number, number, number];
   /** GPU radiometry product; COPY_SRC enables a 4-byte GPU copy into frame uniforms. */
   readonly preExposure: GPUBuffer;
@@ -290,12 +291,20 @@ export class NativeSurface {
       format: "rgba8unorm",
       usage: GPUTextureUsage.TEXTURE_BINDING
     });
+    const identity = this.device.createTexture({
+      label: "NativeSurface/neutral GI identity",
+      size: [1, 1],
+      format: "rg32uint",
+      usage: GPUTextureUsage.TEXTURE_BINDING
+    });
     this.track(diffuse, "texture", 8);
     this.track(visibility, "texture", 4);
-    this.neutralGiTextures = [diffuse, visibility];
+    this.track(identity, "texture", 8);
+    this.neutralGiTextures = [diffuse, visibility, identity];
     this.neutralGi = [
       { binding: 17, resource: createNativeTextureView(diffuse) },
-      { binding: 18, resource: createNativeTextureView(visibility) }
+      { binding: 18, resource: createNativeTextureView(visibility) },
+      { binding: 19, resource: createNativeTextureView(identity) }
     ];
     return this.neutralGi;
   }
@@ -368,7 +377,7 @@ export class NativeSurface {
       (this.neutralSourceBuffers?.reduce((sum, buffer) => sum + buffer.size, 0) ?? 0) +
       (this.neutralEntries === null ? 0 : 4) +
       (this.neutralEnvironmentTexture === null ? 0 : 8) +
-      (this.neutralGiTextures === null ? 0 : 12);
+      (this.neutralGiTextures === null ? 0 : 20);
     for (const allocation of allocations) {
       total += allocation.width * allocation.height * Number(allocation.ownedHdr !== null) * 8;
       total += allocation.ownedDirectional ? allocation.width * allocation.height * 8 : 0;
@@ -547,7 +556,7 @@ export class NativeSurface {
       words[2] = Number(frame.background === undefined && state.bins.queue === null && state.routes.length > 0);
       words[3] = Number(frame.temporalActive ?? false);
       floats[0] = frame.mipBias ?? 0;
-      words[NATIVE_SURFACE_DEBUG_WORDS.borders] = Number(frame.diagnostic?.borders ?? false);
+      words[NATIVE_SURFACE_DEBUG_WORDS.borders] = Number(frame.diagnostic?.borders ?? false) | (Number(frame.giWorldCandidate === true) << 1);
       floats[5] = frame.giContactOcclusion ?? 0;
       words[NATIVE_SURFACE_DEBUG_WORDS.mode] = frame.diagnostic?.mode ?? 0;
       words[NATIVE_SURFACE_DEBUG_WORDS.source] = frame.diagnostic?.source ?? 0xffffffff;

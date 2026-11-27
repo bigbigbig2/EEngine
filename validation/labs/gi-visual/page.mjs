@@ -48,6 +48,97 @@ async function readD(device, texture) {
   return { width: texture.width, height: texture.height, color, depth };
 }
 
+// Cross-generation seed check (B1 gi_seed_world). JS twin of the world-stable level origin; the
+// placement test below is independent of it (a copied placement must sit within the 0.45-spacing
+// relocation bound of its new lattice point, so a wrong shift shows up as >= 1 spacing).
+const SEED_GRID = 8;
+const SEED_LEVELS = 4;
+const SEED_BINS = 36;
+const F32_ONE_BITS = 0x3f800000;
+
+function seedLevelOrigin(level, lattice) {
+  if (level === 0) {
+    return [lattice[0], lattice[1], lattice[2]];
+  }
+  const spacing = lattice[3] * 2 ** level;
+  return [0, 1, 2].map((axis) =>
+    (Math.floor((lattice[axis] + (SEED_GRID - 1) * 0.5 * lattice[3]) / spacing) - (SEED_GRID / 2 - 1)) * spacing);
+}
+
+// Per level, compares the first snapshot of a seeded epoch with the previous epoch's snapshot:
+// every inheritable probe (integer shift inside the old grid) must carry the old bins bit-exactly
+// (D as is, moments as (xyz, 1)) and the old placement; every other probe must be empty. Probes
+// already traced by the new epoch are skipped.
+function seedCompare(previous, next) {
+  const perLevel = SEED_GRID ** 3;
+  const view = (words) => new Float32Array(words.buffer);
+  const [pf, pm, nf, nm] = [previous.field, previous.moments, next.field, next.moments].map(view);
+  const levels = [];
+  for (let level = 0; level < SEED_LEVELS; level++) {
+    const spacing = next.lattice[3] * 2 ** level;
+    const a = seedLevelOrigin(level, next.lattice);
+    const b = seedLevelOrigin(level, previous.lattice);
+    const shift = [0, 1, 2].map((axis) => (a[axis] - b[axis]) / spacing);
+    const stats = { shift: shift.map((v) => +v.toFixed(4)), probes: perLevel, traced: 0, inheritable: 0,
+      previousSupported: 0, seededSupported: 0, edge: 0, binMismatch: 0, placementMismatch: 0,
+      edgeNonZero: 0, placed: 0, placementOutOfBound: 0 };
+    for (let local = 0; local < perLevel; local++) {
+      const probe = level * perLevel + local;
+      const oldSupport = (index) => {
+        for (let bin = 0; bin < SEED_BINS; bin++) {
+          if (pf[(index * SEED_BINS + bin) * 4 + 3] >= 0.5) return true;
+        }
+        return false;
+      };
+      if (oldSupport(probe)) stats.previousSupported++;
+      if (probe < next.traced) { stats.traced++; continue; }
+      const coord = [local % SEED_GRID, Math.floor(local / SEED_GRID) % SEED_GRID, Math.floor(local / SEED_GRID ** 2)];
+      const source = coord.map((value, axis) => value + Math.round(shift[axis]));
+      const inheritable = source.every((value) => value >= 0 && value < SEED_GRID);
+      if (!inheritable) {
+        stats.edge++;
+        let nonZero = false;
+        for (let k = probe * SEED_BINS * 4; k < (probe + 1) * SEED_BINS * 4; k++) {
+          if (next.field[k] !== 0 || next.moments[k] !== 0) { nonZero = true; break; }
+        }
+        for (let k = probe * 4; k < probe * 4 + 4; k++) {
+          if (next.placement[k] !== 0) nonZero = true;
+        }
+        if (nonZero) stats.edgeNonZero++;
+        continue;
+      }
+      stats.inheritable++;
+      const src = level * perLevel + (source[2] * SEED_GRID + source[1]) * SEED_GRID + source[0];
+      if (oldSupport(src)) stats.seededSupported++;
+      let mismatch = false;
+      for (let bin = 0; bin < SEED_BINS && !mismatch; bin++) {
+        const o = (src * SEED_BINS + bin) * 4;
+        const n = (probe * SEED_BINS + bin) * 4;
+        const seeded = pf[o + 3] > 0 || pm[o + 2] > 0;
+        for (let c = 0; c < 4; c++) {
+          const value = seeded ? previous.field[o + c] : 0;
+          const moment = seeded ? (c === 3 ? F32_ONE_BITS : previous.moments[o + c]) : 0;
+          if (next.field[n + c] !== value || next.moments[n + c] !== moment) { mismatch = true; }
+        }
+      }
+      if (mismatch) stats.binMismatch++;
+      const np = next.placement.subarray(probe * 4, probe * 4 + 4);
+      const op = previous.placement.subarray(src * 4, src * 4 + 4);
+      if (np.some((value, c) => value !== op[c])) stats.placementMismatch++;
+      // Raw words above (bit-exact copy); floats for the relocation bound.
+      const placed = new Float32Array(next.placement.buffer, probe * 16, 4);
+      if (placed[3] === 1) {
+        stats.placed++;
+        const point = [0, 1, 2].map((axis) => a[axis] + coord[axis] * spacing);
+        if ([0, 1, 2].some((axis) => Math.abs(placed[axis] - point[axis]) > 0.45 * spacing + 1e-4)) stats.placementOutOfBound++;
+      }
+    }
+    levels.push(stats);
+  }
+  return { previousEpoch: previous.epoch, epoch: next.epoch, generations: [previous.generation, next.generation],
+    traced: next.traced, lattices: { previous: previous.lattice, next: next.lattice }, levels };
+}
+
 function dStats(d) {
   let supported = 0;
   const sum = [0, 0, 0];
@@ -105,9 +196,12 @@ export function install() {
   };
   const scene = () => last[0];
   const gi = () => renderer.worldStates.get(scene())?.gi ?? null;
+  // B1 owner: each View holds a `gather` (half-resolution D, a = view depth). The retired
+  // screen-probe owner held `screen`; ray/world internals below only exist on that one.
   const screen = () => {
     const owner = gi();
-    return owner ? [...owner.views.values()][0]?.screen ?? null : null;
+    const view = owner ? [...owner.views.values()][0] : null;
+    return view?.gather ?? view?.screen ?? null;
   };
   let previous = null;
   let accumulator = null;
@@ -204,6 +298,10 @@ export function install() {
       // (dirty rows) and the atlas residency through GI evidence. `lookup` keeps the
       // closure's shape: pending = uncomposed clipmap rows, surface = resident bricks.
       const evidence = api.giEvidence();
+      // B1 world field: complete once every probe of the current epoch was traced once.
+      if (evidence?.worldReady && evidence.epochCycles !== undefined) {
+        return evidence.epochCycles >= 1 ? { lookup: { pending: 0, surface: 1 }, field: evidence } : { lookup: { pending: 1, surface: 1 }, field: evidence };
+      }
       if (!evidence?.worldReady || evidence.buildBacklog === null) return null;
       const sdf = evidence.sdf ?? null;
       return { lookup: { pending: evidence.buildBacklog, surface: Math.max(1, sdf?.residentBricks ?? sdf?.bricks ?? 1) }, sdf, prepare: evidence.prepare ?? null };
@@ -302,6 +400,245 @@ export function install() {
       return { traced, classes };
     },
     /** Current D statistics, optionally a tone-mapped PNG (base64). */
+    /**
+     * Diagnostics: attribute View tiles after a lease-only epoch switch. Receivers are rebuilt
+     * from the full-resolution depth at the tile centre (reverse-Z, camera view-projection), their
+     * finest level is evaluated in the new and previous lattice, and every unknownTransport tile
+     * is classified by its 8 corners: none inheritable by the integer shift (shift), inheritable
+     * but without support in the published field (unsupported), or supported only in other bins
+     * (bin). `fallback` counts unknown tiles a coarser level of the published field could serve.
+     */
+    async seedAttribution(previousLattice) {
+      const owner = gi();
+      const current = screen();
+      const lattice = owner?.lattice ?? null;
+      const snapshot = owner?.field?.publication?.frozen ?? owner?.field?.publication?.committed ?? null;
+      const depthTarget = renderer.texture_depth_current;
+      // RenderTargets hands out a GPUTextureContext; its GPUTexture is gpu_texture.
+      const depthTexture = depthTarget?.gpu_texture ?? depthTarget?.texture ?? depthTarget;
+      if (!current || !lattice || !snapshot || !previousLattice || !depthTexture) return null;
+      // Same guard as geometrySupport: an uncopyable depth target would raise a validation error.
+      if (!(depthTexture.usage & GPUTextureUsage.COPY_SRC) || depthTexture.format !== "depth32float") {
+        return { error: `depth not copyable (${depthTexture.format}, usage ${depthTexture.usage})` };
+      }
+      const camera = last[1];
+      const grid = 8, levels = 4, bins = 36;
+      const readTexture = async (texture, bytesPerTexel, aspect) => {
+        const bytesPerRow = Math.ceil((texture.width * bytesPerTexel) / 256) * 256;
+        const buffer = renderer.device.createBuffer({ size: bytesPerRow * texture.height, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+        const encoder = renderer.device.createCommandEncoder();
+        encoder.copyTextureToBuffer(aspect ? { texture, aspect } : { texture }, { buffer, bytesPerRow }, [texture.width, texture.height]);
+        renderer.device.queue.submit([encoder.finish()]);
+        await buffer.mapAsync(GPUMapMode.READ);
+        const copy = buffer.getMappedRange().slice(0);
+        buffer.unmap();
+        buffer.destroy();
+        return { copy, row: bytesPerRow };
+      };
+      const depth = await readTexture(depthTexture, 4, "depth-only");
+      const z = new Float32Array(depth.copy);
+      const identity = await readTexture(current.identity, 8);
+      const words = new Uint32Array(identity.copy);
+      const field = new Float32Array(await readBuffer(renderer.device, snapshot.product.field));
+      // Snapshot settings are UNIFORM | COPY_DST (not copyable): use the lattice of the snapshot's
+      // own epoch (the previous one while a seeded epoch still lends it).
+      const published = snapshot.epoch === owner.epoch ? [...lattice] : [...previousLattice];
+      const supported = new Uint8Array(levels * grid ** 3);
+      for (let probe = 0; probe < supported.length; probe++) {
+        for (let bin = 0; bin < bins; bin++) {
+          if (field[(probe * bins + bin) * 4 + 3] >= 0.5) { supported[probe] = 1; break; }
+        }
+      }
+      const origin = (level, l) => {
+        if (level === 0) return [l[0], l[1], l[2]];
+        const spacing = l[3] * 2 ** level;
+        return [0, 1, 2].map((axis) => (Math.floor((l[axis] + (grid - 1) * 0.5 * l[3]) / spacing) - (grid / 2 - 1)) * spacing);
+      };
+      const levelOf = (p, l) => {
+        for (let level = 0; level < levels; level++) {
+          const o = origin(level, l), s = l[3] * 2 ** level;
+          if ([0, 1, 2].every((axis) => (p[axis] - o[axis]) / s >= 0 && (p[axis] - o[axis]) / s <= grid - 1)) return level;
+        }
+        return levels;
+      };
+      const shift = [0, 1, 2, 3].map((level) => {
+        const a = origin(level, published), b = origin(level, previousLattice), s = published[3] * 2 ** level;
+        return [0, 1, 2].map((axis) => Math.round((a[axis] - b[axis]) / s));
+      });
+      const corners = (p, level, l) => {
+        const o = origin(level, l), s = l[3] * 2 ** level;
+        const cell = [0, 1, 2].map((axis) => Math.min(grid - 2, Math.max(0, Math.floor((p[axis] - o[axis]) / s))));
+        const list = [];
+        for (let corner = 0; corner < 8; corner++) {
+          const c = [cell[0] + (corner & 1), cell[1] + ((corner >> 1) & 1), cell[2] + ((corner >> 2) & 1)];
+          list.push({ probe: level * grid ** 3 + (c[2] * grid + c[1]) * grid + c[0],
+            inheritable: c.every((value, axis) => value + shift[level][axis] >= 0 && value + shift[level][axis] <= grid - 1) });
+        }
+        return list;
+      };
+      // Column-major view-projection inverse (reverse-Z infinite perspective).
+      const m = camera.viewProjectionMatrix;
+      const inv = new Float64Array(16);
+      {
+        const a = Array.from(m);
+        const r = new Float64Array(16);
+        r[0] = a[5] * a[10] * a[15] - a[5] * a[11] * a[14] - a[9] * a[6] * a[15] + a[9] * a[7] * a[14] + a[13] * a[6] * a[11] - a[13] * a[7] * a[10];
+        r[4] = -a[4] * a[10] * a[15] + a[4] * a[11] * a[14] + a[8] * a[6] * a[15] - a[8] * a[7] * a[14] - a[12] * a[6] * a[11] + a[12] * a[7] * a[10];
+        r[8] = a[4] * a[9] * a[15] - a[4] * a[11] * a[13] - a[8] * a[5] * a[15] + a[8] * a[7] * a[13] + a[12] * a[5] * a[11] - a[12] * a[7] * a[9];
+        r[12] = -a[4] * a[9] * a[14] + a[4] * a[10] * a[13] + a[8] * a[5] * a[14] - a[8] * a[6] * a[13] - a[12] * a[5] * a[10] + a[12] * a[6] * a[9];
+        r[1] = -a[1] * a[10] * a[15] + a[1] * a[11] * a[14] + a[9] * a[2] * a[15] - a[9] * a[3] * a[14] - a[13] * a[2] * a[11] + a[13] * a[3] * a[10];
+        r[5] = a[0] * a[10] * a[15] - a[0] * a[11] * a[14] - a[8] * a[2] * a[15] + a[8] * a[3] * a[14] + a[12] * a[2] * a[11] - a[12] * a[3] * a[10];
+        r[9] = -a[0] * a[9] * a[15] + a[0] * a[11] * a[13] + a[8] * a[1] * a[15] - a[8] * a[3] * a[13] - a[12] * a[1] * a[11] + a[12] * a[3] * a[9];
+        r[13] = a[0] * a[9] * a[14] - a[0] * a[10] * a[13] - a[8] * a[1] * a[14] + a[8] * a[2] * a[13] + a[12] * a[1] * a[10] - a[12] * a[2] * a[9];
+        r[2] = a[1] * a[6] * a[15] - a[1] * a[7] * a[14] - a[5] * a[2] * a[15] + a[5] * a[3] * a[14] + a[13] * a[2] * a[7] - a[13] * a[3] * a[6];
+        r[6] = -a[0] * a[6] * a[15] + a[0] * a[7] * a[14] + a[4] * a[2] * a[15] - a[4] * a[3] * a[14] - a[12] * a[2] * a[7] + a[12] * a[3] * a[6];
+        r[10] = a[0] * a[5] * a[15] - a[0] * a[7] * a[13] - a[4] * a[1] * a[15] + a[4] * a[3] * a[13] + a[12] * a[1] * a[7] - a[12] * a[3] * a[5];
+        r[14] = -a[0] * a[5] * a[14] + a[0] * a[6] * a[13] + a[4] * a[1] * a[14] - a[4] * a[2] * a[13] - a[12] * a[1] * a[6] + a[12] * a[2] * a[5];
+        r[3] = -a[1] * a[6] * a[11] + a[1] * a[7] * a[10] + a[5] * a[2] * a[11] - a[5] * a[3] * a[10] - a[9] * a[2] * a[7] + a[9] * a[3] * a[6];
+        r[7] = a[0] * a[6] * a[11] - a[0] * a[7] * a[10] - a[4] * a[2] * a[11] + a[4] * a[3] * a[10] + a[8] * a[2] * a[7] - a[8] * a[3] * a[6];
+        r[11] = -a[0] * a[5] * a[11] + a[0] * a[7] * a[9] + a[4] * a[1] * a[11] - a[4] * a[3] * a[9] - a[8] * a[1] * a[7] + a[8] * a[3] * a[5];
+        r[15] = a[0] * a[5] * a[10] - a[0] * a[6] * a[9] - a[4] * a[1] * a[10] + a[4] * a[2] * a[9] + a[8] * a[1] * a[6] - a[8] * a[2] * a[5];
+        const det = a[0] * r[0] + a[1] * r[4] + a[2] * r[8] + a[3] * r[12];
+        for (let k = 0; k < 16; k++) inv[k] = r[k] / det;
+      }
+      const out = { tiles: 0, geometry: 0, unknown: 0, shift: 0, unsupported: 0, bin: 0, fallback: 0,
+        unknownByLevel: [0, 0, 0, 0, 0], unknownByOldLevel: [0, 0, 0, 0, 0], geometryByLevel: [0, 0, 0, 0, 0],
+        cameraToCentre: null };
+      const centre = [0, 1, 2].map((axis) => published[axis] + (grid - 1) * 0.5 * published[3]);
+      const eye = camera.worldMatrix ? [camera.worldMatrix[12], camera.worldMatrix[13], camera.worldMatrix[14]] : null;
+      if (eye) out.cameraToCentre = +Math.hypot(...[0, 1, 2].map((axis) => eye[axis] - centre[axis])).toFixed(2);
+      const tw = current.identity.width, th = current.identity.height;
+      const sx = depthTexture.width / tw, sy = depthTexture.height / th;
+      for (let y = 0; y < th; y++) {
+        for (let x = 0; x < tw; x++) {
+          out.tiles++;
+          const px = Math.min(depthTexture.width - 1, Math.floor((x + 0.5) * sx));
+          const py = Math.min(depthTexture.height - 1, Math.floor((y + 0.5) * sy));
+          const d = z[py * (depth.row / 4) + px];
+          if (!(d > 0)) continue;
+          const nx = ((px + 0.5) / depthTexture.width) * 2 - 1, ny = 1 - ((py + 0.5) / depthTexture.height) * 2;
+          const h = [0, 1, 2, 3].map((row) => inv[row] * nx + inv[4 + row] * ny + inv[8 + row] * d + inv[12 + row]);
+          const p = [h[0] / h[3], h[1] / h[3], h[2] / h[3]];
+          const level = levelOf(p, published);
+          out.geometry++;
+          out.geometryByLevel[level]++;
+          const at = y * (identity.row / 4) + x * 2;
+          if (words[at] !== 0xffffffff || words[at + 1] !== 2) continue;
+          out.unknown++;
+          out.unknownByLevel[level]++;
+          out.unknownByOldLevel[levelOf(p, previousLattice)]++;
+          if (level === levels) continue;
+          const list = corners(p, level, published);
+          if (!list.some((c) => c.inheritable)) out.shift++;
+          else if (!list.some((c) => supported[c.probe])) out.unsupported++;
+          else out.bin++;
+          for (let coarse = level + 1; coarse < levels; coarse++) {
+            if (corners(p, coarse, published).some((c) => supported[c.probe])) { out.fallback++; break; }
+          }
+        }
+      }
+      out.publishedEpochLattice = published;
+      return out;
+    },
+    /**
+     * Diagnostics: call once per step. Caches the latest committed World snapshot (raw words and
+     * its epoch lattice); when the committed epoch changes, reads the new epoch's first snapshot
+     * and returns seedCompare(previous, next). Null otherwise.
+     */
+    async seedCheck() {
+      const owner = gi();
+      const committed = owner?.field?.publication?.committed ?? null;
+      if (!owner || !committed || !owner.lattice) return null;
+      const read = async (buffer) => new Uint32Array(await readBuffer(renderer.device, buffer));
+      const capture = async () => ({ epoch: committed.epoch, generation: committed.generation, lattice: [...owner.lattice],
+        traced: owner.epochUpdates * owner.field.probesPerUpdate,
+        field: await read(committed.product.field), moments: await read(committed.product.moments),
+        placement: await read(committed.product.placement) });
+      const cached = api.seedCache ?? null;
+      if (cached !== null && cached.generation === committed.generation) return null;
+      const next = await capture();
+      api.seedCache = next;
+      if (cached === null || cached.epoch === next.epoch) return null;
+      return seedCompare(cached, next);
+    },
+    /** Diagnostics: the current World epoch lattice (level-0 origin xyz, spacing), or null. */
+    worldLattice() {
+      const lattice = gi()?.lattice ?? null;
+      return lattice === null ? null : [...lattice];
+    },
+    /** Diagnostics: View tile outcome histogram from the identity target (x = winner or ~0,
+     * y = GI_VIEW_REJECTION reason). Tiles are half-resolution receivers. */
+    async viewReasons() {
+      const current = screen();
+      const texture = current?.identity;
+      if (!texture) return null;
+      const bytesPerRow = Math.ceil((texture.width * 8) / 256) * 256;
+      const buffer = renderer.device.createBuffer({ size: bytesPerRow * texture.height, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+      const encoder = renderer.device.createCommandEncoder();
+      encoder.copyTextureToBuffer({ texture }, { buffer, bytesPerRow }, [texture.width, texture.height]);
+      renderer.device.queue.submit([encoder.finish()]);
+      await buffer.mapAsync(GPUMapMode.READ);
+      const words = new Uint32Array(buffer.getMappedRange().slice(0));
+      buffer.unmap();
+      buffer.destroy();
+      const counts = { gathered: 0 };
+      const row = bytesPerRow / 4;
+      for (let y = 0; y < texture.height; y++) {
+        for (let x = 0; x < texture.width; x++) {
+          const at = y * row + x * 2;
+          const key = words[at] !== 0xffffffff ? "gathered" : `r${words[at + 1]}`;
+          counts[key] = (counts[key] ?? 0) + 1;
+        }
+      }
+      counts.tiles = texture.width * texture.height;
+      return counts;
+    },
+    /** Diagnostics: View coverage fallback split. Joins the identity target (gathered or
+     * reason) with the level target (bits 0-7 finest level, bits 8-15 verdict level, 4 =
+     * none): finest = gathered on the finest level, fallback[k] = gathered k levels coarser,
+     * unknown = unknownTransport, rejected = any other rejection of a geometry tile. */
+    async viewLevels() {
+      const current = screen();
+      const identity = current?.identity;
+      const levels = current?.levels;
+      if (!identity || !levels) return null;
+      const read = async (texture, bytesPerTexel) => {
+        const bytesPerRow = Math.ceil((texture.width * bytesPerTexel) / 256) * 256;
+        const buffer = renderer.device.createBuffer({ size: bytesPerRow * texture.height, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+        const encoder = renderer.device.createCommandEncoder();
+        encoder.copyTextureToBuffer({ texture }, { buffer, bytesPerRow }, [texture.width, texture.height]);
+        renderer.device.queue.submit([encoder.finish()]);
+        await buffer.mapAsync(GPUMapMode.READ);
+        const words = new Uint32Array(buffer.getMappedRange().slice(0));
+        buffer.unmap();
+        buffer.destroy();
+        return { words, row: bytesPerRow / 4 };
+      };
+      const ids = await read(identity, 8);
+      const lv = await read(levels, 4);
+      const out = { geometry: 0, finest: 0, fallback: [0, 0, 0, 0], unknown: 0, rejected: 0, unknownFinest: [0, 0, 0, 0] };
+      for (let y = 0; y < identity.height; y++) {
+        for (let x = 0; x < identity.width; x++) {
+          const winner = ids.words[y * ids.row + x * 2];
+          const reason = ids.words[y * ids.row + x * 2 + 1];
+          const packed = lv.words[y * lv.row + x];
+          const finest = packed & 0xff;
+          const verdict = (packed >>> 8) & 0xff;
+          if (winner === 0xffffffff && (reason === 0 || reason === 7)) continue;
+          out.geometry++;
+          if (winner !== 0xffffffff) {
+            if (verdict === finest) out.finest++;
+            else if (verdict < 4 && verdict > finest) out.fallback[verdict - finest]++;
+          } else if (reason === 2) {
+            out.unknown++;
+            if (finest < 4) out.unknownFinest[finest]++;
+          } else {
+            out.rejected++;
+          }
+        }
+      }
+      return out;
+    },
     async d({ png = false, scale = null } = {}) {
       const current = screen();
       if (!current) return null;

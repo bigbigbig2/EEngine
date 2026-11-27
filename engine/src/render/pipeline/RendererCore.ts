@@ -3792,7 +3792,8 @@ export class Renderer {
       if (giSettings.enabled && runtime.nativeMaterials!.giConsumed) {
         // Never waits: the GI world is planned in the background and built by the
         // frames; the frame binds a neutral D until the GI owner is live.
-        world.gi ??= new GiRenderer(this._graphics, this.deviceEpoch, giSettings);
+        // B1: clipmap-domain geometry leases go through the shared streaming owner.
+        world.gi ??= new GiRenderer(this._graphics, this.deviceEpoch, giSettings, () => this._modelResidency?.streaming ?? undefined);
         const sun = scene.physical_environment;
         const sunDirection = sun.sunDirectionWorld;
         const sunLength = Math.hypot(sunDirection[0]!, sunDirection[1]!, sunDirection[2]!) || 1;

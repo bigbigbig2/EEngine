@@ -11,6 +11,129 @@
 
 const entries = [
   Object.freeze({
+    name: "gi-b1-sponza-budgeted",
+    file: "engine/tests/oracle/gi-b1-world-candidate-gpu.mjs",
+    entry: "runGiB1SponzaBudgetedGpu",
+    timeoutMs: 120000,
+    allowPrefixes: [".local/assets/sponza/", ".local/extreme-web-asset/", "engine/src/assets/web-cook/wasm/vendor/", "engine/src/render/assets/"],
+    description: "Sponza 1080p GI diagnostic with bounded probe updates, snapshot carryover and certified View reuse."
+  }),
+  Object.freeze({
+    name: "gi-b1-sponza-candidate",
+    file: "engine/tests/oracle/gi-b1-world-candidate-gpu.mjs",
+    entry: "runGiB1SponzaCandidateGpu",
+    timeoutMs: 120000,
+    allowPrefixes: [".local/assets/sponza/", ".local/extreme-web-asset/", "engine/src/assets/web-cook/wasm/vendor/", "engine/src/render/assets/"],
+    description: "Diagnostic Sponza 1080p GI candidate: same Product pages and material routes, SDF skip on/off and actual winner coverage."
+  }),
+  Object.freeze({
+    name: "gi-b1-world-candidate",
+    file: "engine/tests/oracle/gi-b1-world-candidate-gpu.mjs",
+    entry: "runGiB1WorldCandidateGpu",
+    allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/", "engine/src/render/assets/"],
+    description: "GI scene query, native hit routes and World field through an actual renderer publication."
+  }),
+  Object.freeze({
+    name: "gi-b1-scene-query",
+    file: "engine/tests/oracle/gi-b1-scene-query-gpu.mjs",
+    entry: "runGiB1SceneQueryGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/"],
+    description: "Bounded cross-Product exact geometry query on retained cooked payload and shared affine transforms."
+  }),
+  Object.freeze({
+    name: "gi-b1-scene-query-wide",
+    file: "engine/tests/oracle/gi-b1-scene-query-gpu.mjs",
+    entry: "runGiB1SceneQueryWideGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/"],
+    description: "Same cross-Product exact query judgments with BVH4 mesh trees (wide-BVH comparison)."
+  }),
+  Object.freeze({
+    name: "gi-b1-view-link-nearest",
+    file: "engine/tests/oracle/gi-b1-view-link-nearest-gpu.mjs",
+    entry: "runGiB1ViewLinkNearestGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/"],
+    description: "View link verdict: an own-surface band hit found before a nearer opaque blocker must not read as clear."
+  }),
+  Object.freeze({
+    name: "gi-b1-view-level-fallback",
+    file: "engine/tests/oracle/gi-b1-view-level-fallback-gpu.mjs",
+    entry: "runGiB1ViewLevelFallbackGpu",
+    description: "View coverage fallback on a synthetic field: finest level without support gathers the coarser level's interpolation; supported-but-rejected finest levels do not fall back; no support is unknown."
+  }),
+  Object.freeze({
+    name: "gi-b1-leak",
+    file: "engine/tests/oracle/gi-b1-world-candidate-gpu.mjs",
+    entry: "runGiB1LeakGpu",
+    timeoutMs: 600000,
+    description: "B1 revision leak gate swept over 28 room/lattice alignments within two cells: every sealed interior D ≤ 2% of exterior with ≥ 95% valid tiles, and the window opening adds ≥ 1.5% of exterior."
+  }),
+  Object.freeze({
+    name: "gi-b1-leak-attribution",
+    file: "engine/tests/oracle/gi-b1-world-candidate-gpu.mjs",
+    entry: "runGiB1LeakAttributionGpu",
+    timeoutMs: 180000,
+    description: "Diagnostic only (no gate): sealed-room leak at the worst swept alignment and a reference one, split by gathered corner level, probe side against the walls, relocation and visibility path via a CPU replay of the View gather over the read-back World snapshot."
+  }),
+  Object.freeze({
+    name: "gi-b1-bounce-reference",
+    file: "engine/tests/oracle/gi-b1-bounce-reference-gpu.mjs",
+    entry: "runGiB1BounceReferenceGpu",
+    timeoutMs: 600000,
+    allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/", "engine/src/render/assets/"],
+    description: "B1 image gate against an independent CPU one-bounce reference: per-ROI tile colour error ≤ 10% of the registered bright range with ≥ 95% tiles passing (unknown = fail, by reason) on an off-screen sunlit/shadowed gallery, an off-screen emissive panel and a window room; window open-minus-closed increment within 20% (registered absolute range when very low)."
+  }),
+  Object.freeze({
+    name: "gi-b1-bounce-emissive-seeds",
+    file: "engine/tests/oracle/gi-b1-bounce-reference-gpu.mjs",
+    entry: "runGiB1BounceEmissiveSeedsGpu",
+    timeoutMs: 600000,
+    allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/", "engine/src/render/assets/"],
+    description: "Diagnostic only (no gate): gi-b1-bounce-reference emissive panel under three World sample sequences; splits lit-wall tile misses into field sampling noise and fixed spatial bias."
+  }),
+  Object.freeze({
+    name: "gi-b1-sponza-binary-cached",
+    file: "engine/tests/oracle/gi-b1-world-candidate-gpu.mjs",
+    entry: "runGiB1SponzaBinaryCachedGpu",
+    timeoutMs: 120000,
+    allowPrefixes: [".local/assets/sponza/", ".local/extreme-web-asset/", "engine/src/assets/web-cook/wasm/vendor/", "engine/src/render/assets/"],
+    description: "Single-variable control for gi-b1-sponza-wide: binary mesh trees with cached triangles."
+  }),
+  Object.freeze({
+    name: "gi-b1-sponza-wide",
+    file: "engine/tests/oracle/gi-b1-world-candidate-gpu.mjs",
+    entry: "runGiB1SponzaWideGpu",
+    timeoutMs: 120000,
+    allowPrefixes: [".local/assets/sponza/", ".local/extreme-web-asset/", "engine/src/assets/web-cook/wasm/vendor/", "engine/src/render/assets/"],
+    description: "Same Sponza candidate fixture with BVH4 mesh trees and cached triangles (wide-BVH comparison)."
+  }),
+  Object.freeze({
+    name: "gi-b1-view-receiver",
+    file: "engine/tests/oracle/gi-b1-view-receiver-gpu.mjs",
+    entry: "runGiB1ViewReceiverGpu",
+    allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/", "engine/src/render/assets/"],
+    description: "GI candidate 2×2 receiver recovery over actual renderer VisibilityKey, Depth, packed camera and resident geometry."
+  }),
+  Object.freeze({
+    name: "gi-b1-product-budget",
+    file: "engine/tests/oracle/gi-b1-product-budget-gpu.mjs",
+    entry: "runGiB1ProductBudgetGpu",
+    allowPrefixes: [".local/assets/sponza/", ".local/extreme-web-asset/", "engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs: 120000,
+    description: "Component-only GI cold Product accounting on the unchanged Sponza Release: exact demand, MASK compatibility and SDF page footprints."
+  }),
+  Object.freeze({
+    name: "gi-b1-exact-leaf",
+    file: "engine/tests/oracle/gi-b1-exact-leaf-gpu.mjs",
+    entry: "runGiB1ExactLeafGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    requiredFeatures: ["texture-compression-bc"],
+    allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/", ".local/extreme-web-asset/"],
+    description: "GI candidate over retained cooked Product banks: exact refinement, sparse skip, and native MASK/PBR/VT at the hit."
+  }),
+  Object.freeze({
     name: "gi-b0-world-field",
     file: "engine/tests/oracle/gi-b0-world-field-gpu.mjs",
     entry: "runGiB0WorldFieldGpu",

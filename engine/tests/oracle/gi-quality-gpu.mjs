@@ -268,7 +268,7 @@ export async function runGiQualityGpu() {
     assert.ok(renderer.frame_count > before, "frame was never submitted");
     await renderer.device.queue.onSubmittedWorkDone();
   };
-  const screenOf = (scene) => [...renderer.worldStates.get(scene).gi.views.values()][0].screen;
+  const screenOf = (scene) => [...renderer.worldStates.get(scene).gi.views.values()][0].gather;
   const place = (position, target) => {
     camera.aspect = WIDTH / HEIGHT;
     camera.fovDegrees = 60;

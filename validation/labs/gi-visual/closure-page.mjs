@@ -212,7 +212,7 @@ export function installClosure() {
      * path, stepped `dt` seconds of path time per frame (no warm-up: bricks entering the
      * clipmap are built inside the window). Per scope p50 / p95 / max, the per-frame
      * command span and CPU time of each step. */
-    async walkTiming(name, frames = 128, dt = 1 / 30, timeoutMs = 240000) {
+    async walkTiming(name, frames = 128, dt = 1 / 30, timeoutMs = 240000, { coverageEvery = 0 } = {}) {
       const path = WALKS[name];
       if (!path) throw new Error(`unknown walk ${name}`);
       const runtime = renderer.devtools;
@@ -230,14 +230,26 @@ export function installClosure() {
       // Private owner, read for diagnostics only.
       const residency = renderer.worldStates?.values?.().next?.().value?.gi?.world?.residencyOwner ?? null;
       let step = 0;
+      const giSteps = [];
       try {
         while (!["finalized", "partial"].includes(runtime.captureState)) {
           if (performance.now() - started > timeoutMs) throw new Error(`walk timing timeout (${runtime.captureState})`);
           const [position, target] = path(step * dt);
           gv.pose(position, target, false);
+          // Renderer frame index of the frame this step submits (the capture frame's rendererFrameIndex):
+          // pairs GI on/off frames by walk step, not by capture order.
+          const frameIndex = renderer.frame_count;
           const before = performance.now();
           await gv.step(1);
           cpu.push(performance.now() - before);
+          {
+            // GI state of the step (diagnostics, outside the timed GPU span).
+            const e = gv.giEvidence();
+            const coverage = coverageEvery > 0 && e && step % coverageEvery === 0 ? (await gv.d())?.supportedFraction ?? null : null;
+            giSteps.push({ step, frameIndex, active: e?.worldReady ?? false, snapshot: e?.viewSnapshot ?? null,
+              viewSerial: e?.viewSerial ?? null, epoch: e?.worldEpoch ?? null, epochCycles: e?.epochCycles ?? null,
+              updates: e?.worldUpdates ?? null, coverage });
+          }
           if (residency?.control) {
             // Diagnostics readback (outside the timed GPU span): this frame's batch.
             const staging = renderer.device.createBuffer({ size: 64, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
@@ -270,7 +282,10 @@ export function installClosure() {
         return { name, dt, steps: step, frames: document.frames.length, spikes, batches,
           unionMs: intervals.map((interval) => +interval.productionUnionMs.toFixed(3)),
           commandMs: intervals.map((interval) => +interval.commandMs.toFixed(3)),
-          cpuMs: cpu.map((value) => +value.toFixed(2)), scopes };
+          cpuMs: cpu.map((value) => +value.toFixed(2)), scopes,
+          frameIndex: document.frames.map((frame) => frame.context?.rendererFrameIndex ?? null),
+          perFrame: Object.fromEntries(ids.map((id) => [id, perFrame[id].map((value) => value === null ? null : +value.toFixed(4))])),
+          giSteps };
       } finally {
         if (!["finalized", "partial", null, undefined].includes(runtime.captureState)) runtime.stopCapture("walk-timing-failed");
       }

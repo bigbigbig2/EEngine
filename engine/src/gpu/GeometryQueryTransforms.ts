@@ -63,7 +63,7 @@ export class GeometryQueryTransforms {
         label: "Geometry/shared query transforms",
         layout: "auto",
         compute: { module, entryPoint: "main" }
-      })
+      }), "Geometry/shared query transforms"
     );
     const buffers: GPUBuffer[] = [];
     try {

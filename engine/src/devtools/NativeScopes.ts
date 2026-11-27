@@ -51,6 +51,11 @@ export function beginNativeComputePass(
   return encoder.beginComputePass(writes ? { ...descriptor, timestampWrites: writes } : descriptor);
 }
 
+/** Timestamp writes of one native compute scope for owners that open their own passes; undefined when Off. */
+export function nativeComputeScopeWrites(source: EncoderSource, scopeId: number): GPUComputePassTimestampWrites | undefined {
+  return scopeWrites("gpu_encoder" in source ? source.gpu_encoder : source, scopeId, "compute");
+}
+
 export function beginNativeRenderPass(
   source: EncoderSource,
   scopeId: number,

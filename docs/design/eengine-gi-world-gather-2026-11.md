@@ -193,6 +193,51 @@ Cooked Product / GpuScene / VT                   环境 owner
 | 实际绑定与峰值 | 用 `RendererCore` 现有 core WebGPU 档（因虚拟几何至少请求每阶段 16 个 storage buffers），逐 compute/layout 统计实际绑定可见性、使用字节、动态 offset、纹理格式/尺寸、indirect 范围与工作组。计算峰值含钉住的额外页、目录、候选与 retired 槽、主/追加 work scratch、PSO/binding 变体和 View；原生产开关 off 不留 GI 页或工作。特性超限拆剖面/改布局或拒绝，不做隐式跨 ABI 或截身份。 |
 | Donor 验据 | 固定 [账本](../porting/renderer.md#6-全局光照) revision；先建立上游同输入的核级对照，再将数据/语义适配到本地，最后以真实消费验收。Brixelizer 只择层级/跳空/局部 traversal 核，距离下界、缺页与真实 hit 自行闭合；`pmndrs/gi` 优先复用八面体编码/采样、积分和调度核，去掉给已证遮挡项的权重 floor；`pmndrs/bvh` 作为预算/身份触发的宽 BVH 验证候选，需保留 tinybvh attribution。B0 原型和公开 Lumen 材料不宣称源代码采用。 |
 
+## B1 修订（2026-11-26，已批准）：概率可见性 + 误差闸门
+
+**修订原因。** B1 隔离候选在 Sponza（GTX 1650 Ti、1080p、518,400 低率 tile）已闭合查询成本与场覆盖范围，但「逐连接证明可见」的合同在规模上不可满足，见 [B1 实景归因](../performance/gi.md#b1-候选部件证据)：
+
+| 已做 | 结果 | 结论 |
+| --- | --- | --- |
+| 叶三角形预解码缓存 | World 每 8,192 射线 83–146 → 13–22 ms；BVH4 再快约 10%，噪声内 | 瓶颈是现解码，不是树宽；BVH4 不采用 |
+| 4³ 单格 → 4 级 8³ clipmap（0.5 m 起） | `outsideField` 12.5 万 → 1.9 万 | 场范围不再是瓶颈 |
+| DDGI 式重定位 + 三角形精度空区证书 | 有效 tile 611（0.12%） | probe 质量改善有限 |
+| 跨轮累积 + 支持度加权 gather | 有效 tile 约 18.9 万（36%）；剩余约 31 万全部是 `needsLink` | 空区证书在接收面附近天然退化；短段 4,096/帧与 31 万待证差两个数量级 |
+
+根因：接收点贴在表面上，任何保守空区都会被接收面本身或相邻面裁小；有界短段无法覆盖整屏。成熟方案（DDGI、Lumen 的 probe/radiance cache 层）都不逐连接证明可见性，而以概率可见性加偏移、重定位与背面处理压漏光，并用画质门槛验收。
+
+**修订合同（替换上文「View 连接判定与合成」第 2–3 条与「场写域」中对距矩的限制）：**
+
+1. **概率可见性为默认。** 每 probe 每方向格存距离一/二阶矩（DDGI 八面体距矩，`pmndrs/gi` 编码/采样核，去掉对已证遮挡项的权重 floor）。View 对 8 角 probe 按 三线性 × 切比雪夫可见度 × 背面权重 × 支持度 归一化；接收点按法线与视线偏移（DDGI `normalBias/viewBias`，按格距缩放）。空区证书保留为**加速与确证**：证书覆盖的连接直接取满可见度。
+2. **短段只给高风险连接。** 标记条件：切比雪夫方差高、相邻角可见度分歧大、或接收点落在已知薄几何附近（证书裁剪距离 < 格距的 1/4）。预算 `V` 不变，按风险排序；未能查询的高风险连接只降权，不拒绝整 tile。
+3. **正确性由画质闸门验收，不由每连接证明。** 沿用工作线已登记门槛：封闭暗侧额外漏光 ≤ 明侧 2%，离屏 RGB 误差 ≤ 量程 10%，小窗开闭增量误差 ≤ 20%，稳定 ROI 有效覆盖 ≥ 95%。B0 的薄墙/小窗/窗外遮挡判例转为该合同的必过回归：距矩误收的那一例必须由偏移 + 高风险短段修正，否则本修订不成立。
+4. **部分支持。** 方向格按累积有效权重归一化，置信度 `min(w,1)` 传到 `NativeSurface` 与 IBL 混合；未知不当黑，未证部分退 IBL（已在候选实现）。
+
+**World 更新模型。** 4 级 × 8³ = 2,048 probe 的相机 clipmap，按世界稳定键滚动（相机移动只重定位边缘层）；每帧固定预算 `U` probe × 128 射线，优先级 = 新进入 > 需求且过期 > 年龄，长期累积上限 4 轮。现测每 64 probe 约 5 ms（含重定位与照明），因此：
+
+| 档 | 每帧 probe | 估 World ms | 全场一轮 | 冷启 2 s 内可达 |
+| --- | ---: | ---: | ---: | --- |
+| 起始 | 32 | ≈2.5 | 64 帧 ≈ 1.1 s | 一轮，支持度 ≈1 |
+| 上限 | 64 | ≈5 | 32 帧 ≈ 0.5 s | 约 2 轮 |
+
+冷启闸门（≤ 2 s 达到覆盖）在起始档可达；**换光 ≤ 0.5 s** 只在上限档或「换光时仅重算照明、复用几何命中」时可达——后者需缓存主命中（每 probe 128 × 192 B，全场约 48 MiB，超出 96 MiB 预算一半），故首版换光改为分级：0.5 s 内首个非中性结果、2 s 内回到误差带，按卡内「门槛变化一次确认」规则登记。
+
+**近场细节。** 0.5 m 格距不表达接触阴影。首版沿用现有屏幕 AO 对 GI diffuse 的调制（`giContactOcclusion`，已在 `NativeSurface`），不新增屏幕追踪；若漏光/接触 ROI 不过闸门再评估只做可见性、不读 HDR 的短屏幕追踪。
+
+**被否决或冻结：** BVH4 查询内核（收益在噪声内，留验证侧不入生产）；资产 SDF 跳空（BVH+缓存下只省 0–4 ms，多 5.9 MB，待新合同下 unknown 影响复测后决定删除）；逐连接证明 + 全屏短段（规模不可满足）。
+
+**仍未变：** World 不读相机 HDR；`Unknown` 不当 `Escape`；同 serial 一次 World、多 View 共享快照；单一生产 owner 一次切换、删旧链；不改外部 ABI/材质语义。
+
+### B1 生产接入（2026-11-26，用户选定方案 2：按 clipmap 域请求几何）
+
+**几何租约（唯一改动的通用驻留契约）。** 每个 Product 一个 `GeometryQueryWorkingSet`，域 = 最粗级 clipmap 外包盒 ×1.5（滞回），体素 = 该级格距，receiver = 相机。延迟回读 cut 交现有 streaming 拉页；cut 全驻留后在后台 `retainQueryGeometry` 新租约并建新 `GiSceneQuery`，帧边界整体换代，旧租约 fence 后释放。`GiSceneQuery` 增加租约域盒：射线离开已租约域报 `Unknown`（`GI_QUERY_MISSING`），未驻留几何不当通畅。只在相机离开内区时换代；换代换 epoch 但保留 placement 并以旧场为历史种子，避免每次回到冷启。
+
+**Owner 与调度。** `GiRenderer` 对外 API 不变（`RendererCore`/`FrameProgramLowering` 调用不变），内部以 `GiWorldField` + `GiViewGather` + `GiSceneQuery` + `GiSceneMaterials` 替换 `GiWorld`/`GiScreen`。每帧 32 probe 固定预算；同 serial 仅主 View 编码 World，其余 View 读同一快照 gather。太阳/环境事件换 epoch：0.5 s 首个非中性结果、2 s 回误差带。
+
+**FrameGraph / NativeSurface / 消费者。** 沿用 GI pass 节点：写 D、visibility，binding 19 改为真实 identity，`giWorldCandidate` 分支成为唯一 GI 分支。visibility 通道：r 天空可见度、g 时域 reactivity（TemporalSeed）、b 高风险标记、a 置信度。SSSR baseline 同源 D 不变，以现有 SSSR/Native 回归确认。删除 GI U1 前帧 HDR 捕获节点与 GI 独有 NearestDepth 依赖（保留 SSSR 的 `NearestDepthPyramid`）。
+
+**验收（完成后一次跑）。** tsc；B0/B1 全部判例 + `gi-b1-leak`；新增生产判例（`Renderer` 开 GI 渲 Sponza：稳定 ROI 覆盖 ≥95%、冷启 ≤2 s、换光分级、漏光 ROI）；同构建 on/off 整帧 P95 与 GI 增量；SSSR/Native/TemporalSeed 回归。通过后按下节清单删旧链，并更新工作线/日志/性能页/来源账本。
+
 ## 生产替换与遗留清单
 
 B0 不动生产默认路径。B1 允许构建和验证一条完整候选，但**接入真实材质/真实消费者并满足工作线闸门之前不切默认**。完成后在同一模块提交集内原子迁移、删旧 owner，不留下运行时双路或适配桥；失败回验证侧改设计，回退用 Git。B0 中卡片捕获的 `Native raster coverage requires a scalar alpha output` 是现役 GI-on 基线失败，不把隔离诊断当原样基线；B1 切换会删除那个未消费的独有 capture 分支，但必须回归仍共用 alpha helper 的主可见性与 VSM，而不是删共享能力或放松 alpha 合同。

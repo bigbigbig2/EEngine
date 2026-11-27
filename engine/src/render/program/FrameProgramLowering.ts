@@ -1062,10 +1062,15 @@ function compileSceneGraph(
         };
         frame.gi!.owner.encode(frame.gi!, {
           depth: texture(result.frame.depth),
-          nearest: texture(nearestDepth!)
+          nearest: texture(nearestDepth!),
+          // B1 View gather reads the frame's winner surfaces directly (no G-buffer).
+          camera: frame.view.gpu_camera_state.buffer,
+          geometry: nativeWinnerGeometry(frame.job.prepared.execution, frame.runtime),
+          visibility: texture(result.frame.visibilityKey)
         });
       })
     );
+    gi.read(result.frame.visibilityKey);
     for (const id of [result.frame.depth, nearestDepth]) {
       if (id !== undefined && id !== null) {
         gi.read(id);
@@ -1169,10 +1174,15 @@ function compileSceneGraph(
         return resource.gpu_texture ?? resource;
       };
       const entries = nativeLightingEntries(frame, resources);
+      const giIdentity = frame.gi?.active === true ? frame.gi.identity : null;
       if (giField !== undefined && giVisibility !== undefined) {
         entries.push(
           { binding: 17, resource: resolveTextureView(resources.get(giField)) },
-          { binding: 18, resource: resolveTextureView(resources.get(giVisibility)) }
+          { binding: 18, resource: resolveTextureView(resources.get(giVisibility)) },
+          // B1: the gathered tiles' winner keys; neutral until the GI owner is live.
+          giIdentity === null
+            ? owners.surface.neutralGiEntries.find((entry) => entry.binding === 19)!
+            : { binding: 19, resource: giIdentity.createView() }
         );
       } else if (material.giConsumed) {
         // No GI producer this frame (GI off, or not live yet): every Final Pixel
@@ -1193,6 +1203,7 @@ function compileSceneGraph(
         frameIndex: frame.frameIndex,
         lightingDiagnostic: frame.view.environment.scene.physical_environment.lightingDiagnostic,
         giContactOcclusion: giField !== undefined ? (frame.gi?.owner.contactOcclusion ?? 0) : 0,
+        giWorldCandidate: giIdentity !== null,
         cameraPosition: [
           frame.camera.worldMatrix[12]!,
           frame.camera.worldMatrix[13]!,

@@ -1,0 +1,30 @@
+MIT License
+
+Copyright (c) 2026 Dennis Smolek
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+gi_watertight.ts adapts the ray setup, edge function, and leaf triangle
+intersection from pmndrs/bvh src/trace/wgsl.ts at
+6163232053d200ab0655293e3144cec1d3eccc30. It does not include wide BVH traversal.
+
+gi_probe_transport.ts adapts the octahedral encode/decode from pmndrs/gi
+packages/ddgi-core/src/techniques/ddgi/wgsl/sample.ts at
+14d16556473324d6817da48d411a2dd5a2f85674. It does not include its visibility
+weighting, scheduling, or scene integration.

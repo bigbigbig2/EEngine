@@ -211,30 +211,24 @@ export function texelPositions(d, camera, width, height) {
   return out;
 }
 
-/** Composed clipmap rows (P2-3): rows holding the brick their window holds (`composed`)
- * or not yet (`pending`, also reported as `unknown`), read back from the GPU rows. */
+/** B1 world readiness: the clipmap-domain scene lease is published and every probe of the
+ * current epoch has been traced at least once (`pending` = untraced share, 0 when known). */
 export async function worldEvidence(renderer, scene) {
-  const world = renderer.worldStates.get(scene)?.gi?.worldOwner;
-  const clipmap = world?.world;
-  const origins = world?.origins;
-  if (!clipmap || !origins) return null;
-  const rows = new Int32Array((await readWords(renderer.device, clipmap.rows, 0, clipmap.rows.size)).buffer);
-  const lookup = { composed: 0, pending: 0, unknown: 0 };
-  for (let row = 0; row < clipmap.ringCount; row++) {
-    const { coord } = giRingCoord(row, origins, clipmap.settings.logicalBricksPerAxis);
-    const held = rows[row * 4 + 3] === STORE.rowState.composed &&
-      rows[row * 4] === coord[0] && rows[row * 4 + 1] === coord[1] && rows[row * 4 + 2] === coord[2];
-    lookup[held ? "composed" : "pending"]++;
-  }
-  lookup.unknown = lookup.pending;
-  return { lookup, prepare: world.prepareEvidence, sdf: world.sdfWorld?.evidence() ?? null };
+  const cost = renderer.worldStates.get(scene)?.gi?.cost;
+  if (!cost || !cost.worldReady) return null;
+  const pending = cost.epochCycles >= 1 ? 0 : 1;
+  const lookup = { composed: pending === 0 ? 1 : 0, pending, unknown: pending };
+  return { lookup, prepare: { leaseGeneration: cost.leaseGeneration, leaseDomain: cost.leaseDomain,
+    epoch: cost.worldEpoch, cycles: cost.epochCycles }, sdf: null };
 }
 
 const RAY_NAMES = Object.fromEntries(Object.entries(GI_SCREEN_RAY_CLASS).map(([k, v]) => [v, k]));
 
 /** Screen-probe rays of the last frame grouped by source class. */
 export async function rayClasses(device, screen) {
-  const buffer = screen.diagnosticResources.rays;
+  // The World gather traces no screen-probe rays; report no classes instead of throwing.
+  const buffer = screen?.diagnosticResources?.rays;
+  if (!buffer) return { traced: 0, classes: {} };
   const staging = device.createBuffer({ size: buffer.size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
   const encoder = device.createCommandEncoder();
   encoder.copyBufferToBuffer(buffer, 0, staging, 0, buffer.size);

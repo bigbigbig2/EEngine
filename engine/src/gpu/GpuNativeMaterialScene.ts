@@ -40,6 +40,7 @@ import {
   type NativeMaterialBindings
 } from "./NativeMaterialBindings.js";
 import { NativeMaterialProducts } from "./NativeMaterialProducts.js";
+import { giHitMaterialBindings } from "../render/gi/GiHitMaterial.js";
 import type { TextureBindingSet, TextureQueryLease } from "./TextureResidency.js";
 import type { TextureSurfacePublication } from "./TextureSurfacePublication.js";
 import {
@@ -333,14 +334,14 @@ export class GpuNativeMaterialScene {
     return (this.prepared ?? this.candidate ?? this.active)?.usesVirtualTextures ?? false;
   }
 
-  private retainResources(command?: GPUCommandContext): NativeSceneResourceLease {
+  retainGiResources(command?: GPUCommandContext): NativeSceneResourceLease {
     if (command !== undefined && (command.closed || command.device !== this.graphics.device)) {
       throw new Error("Query material snapshot requires its live device and command");
     }
     if (this.prepared !== null && command !== this.preparedCommand) {
       throw new Error("Query material candidate requires its native frame command");
     }
-    const snapshot = this.prepared ?? this.active;
+    const snapshot = this.prepared ?? this.active ?? this.candidate;
     if (snapshot === null || !snapshot.ready || this.stopped || this.queryPoisoned) {
       throw new Error("Query material snapshot requires a prepared or committed live scene");
     }
@@ -412,6 +413,67 @@ export class GpuNativeMaterialScene {
         }
         release();
       }
+    });
+  }
+
+  buildGiMaterialSources(lease: NativeSceneResourceLease) {
+    if (!lease.valid) {
+      throw new Error("GI material sources require a retained Native publication");
+    }
+    const sets = this.bindingSets();
+    return this.materialSources.flatMap((source, index) => {
+      const profile = this.materialProfiles[index]!;
+      const bindingSet = sets.find((candidate) => candidate.id === source.textureBindingSetId);
+      if (profile.transparent || bindingSet === undefined) {
+        return [];
+      }
+      const bound = giHitMaterialBindings({
+        graph: source.graph,
+        bindingSet,
+        textureRoutingRefs: source.textureRefs,
+        textureMipRanges: this.mipRanges,
+        texturePublications: this.texturePublications,
+        packedProducts: this.products ?? undefined,
+        obtainSampler: (descriptor) => this.graphics.samplers.obtain(descriptor),
+        group: 1,
+      }, profile.masked);
+      if (bound === null) {
+        return [];
+      }
+      const snapshot = lease.sources[index]!;
+      const constants = (bindings: NativeMaterialBindings, coverage: boolean) => {
+        const program = bindings.program;
+        const parameters = coverage ? snapshot.coverage?.parameters : snapshot.parameters;
+        const origin = coverage ? snapshot.coverage?.program : snapshot.program;
+        const inputs = coverage ? snapshot.coverage?.inputs : snapshot.inputs;
+        const edits = Object.fromEntries(Object.keys(program.parameterSlots).flatMap((name) =>
+          parameters?.[name] === undefined ? [] : [[name, parameters[name]]]));
+        const result = new Float32Array(program.constants.length + 2 + Math.max(1, program.inputCount) * 4);
+        result.set(nativeMaterialParameters(program, edits));
+        result[program.constants.length] = snapshot.raster?.alphaCutoff ?? 0.5;
+        if (origin !== undefined && inputs !== undefined) {
+          for (const [slot, input] of program.inputs.entries()) {
+            const original = origin.inputs.findIndex((entry) => entry.name === input.name && entry.domain === input.domain);
+            if (input.domain === "dynamic" && original < 0) {
+              throw new Error(`GI input '${input.name}' is absent from its Native publication`);
+            }
+            if (original >= 0) {
+              result.set(inputs.subarray(original * 4, original * 4 + 4), program.constants.length + 2 + slot * 4);
+            }
+          }
+        }
+        return result;
+      };
+      const materialConstants = constants(bound.material, false);
+      return [{
+        slot: source.materialSlot,
+        bindingSet: snapshot.bindingSet,
+        material: bound.material,
+        materialConstants,
+        coverage: bound.coverage,
+        coverageConstants: bound.coverage === null ? null : constants(bound.coverage, true),
+        emissionBound: giEmissionBound(source, bound.material.program, materialConstants),
+      }];
     });
   }
 
@@ -1376,4 +1438,38 @@ export function nativeCoverageChanged(
     oldInputs?.length !== newInputs?.length ||
     (oldInputs?.some((value, index) => !Object.is(value, newInputs![index])) ?? false)
   );
+}
+
+/**
+ * GI-only emission upper bound of one material slot (GI B1 emitter sampling weight).
+ * 0 proves the opaque program has no emissive output. A Standard graph scales an LDR
+ * emissive texture (<= 1) by the "emissive c" factors, so the bound is the largest live
+ * factor of this publication snapshot. A custom graph has no interval analysis: 1.
+ * The bound only weights emitter selection; it never enters radiance, so a loose bound
+ * costs variance, not bias.
+ */
+function giEmissionBound(
+  source: NativeSceneMaterialSource,
+  program: NativeMaterialBindings["program"],
+  constants: Float32Array
+): number {
+  if (program.outputs.emissive === undefined) {
+    return 0;
+  }
+  if (source.material.appearance_definition?.graph !== undefined) {
+    return 1;
+  }
+  let bound = 0;
+  let found = false;
+  for (let channel = 0; channel < 3; channel++) {
+    const slots = program.parameterSlots[`emissive ${channel}`];
+    if (slots === undefined) {
+      continue;
+    }
+    for (const slot of slots) {
+      found = true;
+      bound = Math.max(bound, Math.abs(constants[slot.slot] ?? 0));
+    }
+  }
+  return found ? bound : 1;
 }

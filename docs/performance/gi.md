@@ -38,6 +38,46 @@ verifies:
 
 - 原始 `summary.json` 位于 `.local/audit/gi-world-v4/2026-11-25T15-50-57.745Z-walk-timing/` 和 `2026-11-25T15-58-52.200Z-walk-timing/`；隔离复测含启动后稳定时刻、步号配对与实时时间。GI-on D 支持比例 96.9%（D texel 分母，不是几何覆盖率），稳定取样约 18 s（含 90 帧暖机，不是首个 D）。原样冷 GI-off 与诊断会话后段 GI-off 有状态差异，**不跨会话相减**。两次隔离 run 的 `world_resolve` 仍支配 GI 的热点；中庭原样 off 已超 16.667 ms，因此不给目前设备/表现档假设正的 60 FPS GI 余量。
 
+## B1 候选部件证据
+
+- GTX 1650 Ti（NVIDIA Turing），Chrome `158.0.8127.38`。`gi-b1-exact-leaf`：9 条手定 Cook 射线，验证世界 `t`、镜像面侧、原始 primitive、独立 UV 期望、代际/额度 unknown、较近 unknown 优先和 SDF 不改变精确命中。1 个已跳空非空前缀；测试的 query directory 160 B，SDF 候选索引及页 34,992 B。MASK 孔在精确取样后发起固定第二实例续查；原生图和现役 VT 查询反馈由蓝色尾 mip `(0,0,0.74414)` 变到细页 `(0.75,0,0.00023)`。夹具材质身份与最多二层的遮挡是固定的，不代表 Production 分桶或场景级续追。
+- `gi-b1-view-receiver`：接实际 Renderer 帧的 `VisibilityKey + Depth`，在 65×47 非整倍数尺寸的 792 个 tile 中恢复全部 289 个有 winner 的 tile，并核对源像素和面。32 lanes 做叶查询/材质运算，View 用 8×8；各结果按记录单写，查询 VT 的共享 feedback 仍使用现有稀疏原子追加。
+- `gi-b1-product-budget`：同 B0 Sponza Release，46 个 Product / 103 资产 / 262,267 三角形 / 2,303 叶簇；无 GI 的 `prepare` 后，完整 exact cut 需额外取得 100 页、4,820,240 B 解码字节，完整目录下界 1,317,872 B。89 个资产可用 opaque SDF；14 个 MASK/BLEND 标记资产不得由 SDF 证明跳空。以每资产独立页读范围计，mip 0/1/2 分别约 22.15/9.89/5.61 MiB（可能重复计共享页）；最大的单资产有 27,796 三角形，不能逐射线线性扫完整叶集。这些是存储与工作量观测，不是正式峰值或帧时。
+- 本地报告：`.local/validation/gi-b1/`。两个 B0 GPU oracle 与三个候选 GPU oracle 通过；独立 World 事务单元 3 项通过。共享 `sssr-production`（HDR replacement 数值）和 `native-temporal-identity`（Seed 格式绑定）未通过。未运行同构建 GI-on/off 整帧测量；上述无场景级覆盖、集成有效 D 或生产资格。
+
+### 跨 Product → World → 真 winner 消费
+
+- `gi-b1-scene-query` 以两份独立 Cook Product 检查 6 条射线；较近 Product 缺失为 unknown，较远缺失不吞掉已确认近命中。`gi-b1-world-candidate` 走实际 Renderer 的几何、Native 材质和 View：2,304 个场方向有效，65×47 中 289 个有 winner 的低率 tile 均产生 D，绑定到真实 NativeSurface。以上是隔离接线，不是默认生产发布；小场景的照明是可控环境，不代表 Sponza 的效果。
+- `gi-b1-sponza-candidate`：同 Release，GTX 1650 Ti、1080p/DPR 1、固定 arcade 起始位置、8,192 条主查询，固定采样序列与 View 批次；使用诊断太阳/环境、关闭部分其它效果。计时只包围候选 World / View 的各自 command span，**不是整帧增量、轨迹 P95 或正式候选资格**。原始结果分别见 `.local/validation/gi-b1/sponza-candidate.json`、`sponza-indexed.json`、`sponza-refit.json` 和 `gi-b1-sponza-candidate-fixed.json`。
+
+| 同输入诊断（排除首个冷样本） | World 更新 | 主查询 unknown | View 候选阶段 | 有效 D tile |
+| --- | ---: | ---: | ---: | ---: |
+| 双层紧界索引，SDF 关闭 | 105.52–111.95 ms | 1,119 / 8,192 | 6.91–7.19 ms | 0 |
+| 同索引，SDF 最多 8 步 | 81.38–81.71 ms | 375 / 8,192 | 8.66–8.84 ms | 6 |
+
+- SDF 在这里减少约三分之二的主查询未决，但增加 5,880,040 B 的候选资产距离索引及页，不能抵消约 81 ms 的整批 World 成本。SDF 开的有效方向格只有 626–632 / 2,304；平均样本权重支持约 94.5% 并不等于有效 View 覆盖。区间扫描、索引和紧界/any-hit 三轮均未取得可发布的成本与覆盖。条件触发的宽 BVH 尚未测；上表的紧界二叉索引不是宽 BVH，也不证明宽 BVH 可以解决 View 覆盖。未据此冻结后端、降低闸门或切换生产。
+
+### 工作树复测：概率可见性 + 32 probe 预算（2026-11-26）
+
+- `gi-b1-sponza-budgeted`，GTX 1650 Ti / Chrome 158 / 1080p / DPR 1，固定 arcade 机位，诊断太阳/环境，关闭 VSM、AO、SSR、FSR3、bloom；4 级 8³ clipmap（0.5 m 起），每批 32 probe × 128 射线，3 个 lattice 周期（192 批），统计去掉首批。只包围 World 批次与 View gather 的 command span，**不是整帧增量或轨迹 P95**，也没有漏光 ROI 画质判定。
+
+| 工作树 | World 批次 P50 / P95 / 最大 | 主查询（末批） | 有效 D tile | 原始报告 |
+| --- | ---: | ---: | ---: | --- |
+| 重定位前额外追踪一次（`aae1040d…`） | 28.59 / 53.78 / 67.51 ms | 3.68 ms + 重定位 3.67 ms | 498,962 / 518,400（96.3%） | `sponza-recheck-20261126.json` |
+| 单次追踪，积分后用同批命中重定位（`31b115d2…`） | 9.07 / 20.48 / 27.38 ms | 1.76 ms | 498,968 / 518,400（96.3%） | `sponza-single-trace-20261126.json` |
+| 同上 + 奇数步长跨层交错更新顺序（`a04fddb3…`，已回退） | 14.97 / 17.15 / 22.89 ms | — | 498,961 / 518,400（96.3%） | `sponza-strided-20261126.json` |
+| 单次追踪 + 重定位与空区证书只在每 epoch 前 2 个周期计算（`a13375d4…`） | 8.33 / 19.66 / 26.53 ms；第 3 周期 6.42 均值 / 11.23 P95 | — | 498,956 / 518,400（96.3%） | `sponza-cert-reuse-20261126.json` |
+| 同上 + 命中点场已有支持时不发天空射线（`07b3f321…`） | 7.34 / 19.05 / 26.43 ms；第 3 周期 5.58 均值 / 9.46 P95 | — | 498,956 / 518,400（96.3%） | `sponza-sky-skip-20261126.json` |
+| 同上 + 证书每 epoch 只在第 2 周期算一次（`a2bc16ec…`） | 7.00 / 15.28 / 26.10 ms；周期均值 6.29 / 8.87 / 5.57，P95 12.53 / 19.72 / 9.42 | — | 498,956 / 518,400（96.3%） | `sponza-cert-once-20261126.json` |
+| 同上 + 证书盒上限 1 级尺寸（`407e9ef5…`） | 6.74 / 14.01 / 16.96 ms；周期均值 6.14 / 7.66 / 5.55，P95 11.29 / 15.37 / 9.49 | — | 498,959 / 518,400（96.3%） | `sponza-cert-cap-20261126.json` |
+
+- 证书访问上限 1024 → 256 的对照（`sponza-cert-budget-20261126.json`）在噪声内，已回退。`gi-b1-leak` 在以上各版本数值逐位相同：封闭房间内部 0.27%（≤ 2% 通过）；小窗/封闭比约 12 倍，未达夹具自设的 20 倍断言（早于本轮，待按登记门槛的独立单反弹参考重判）。
+
+- 按批分阶段计时（`sponza-batch-stages-20261126.json`）：192 批均值 9.59 ms 中，主查询 3.74、空区证书 3.22、照明查询 1.64、MASK 续追 0.50 ms；最贵的 12 批（level 2/3）证书占 11–17 ms，主查询 4–7 ms。证书只依赖 placement 与查询代，同一 epoch 内收敛后不再变，所以只在前两个周期计算；之后的周期稳态均值 6.42 ms，仍高于 6 ms 上限，剩余为主查询与照明查询。
+
+- 两次的剩余拒绝都是 `outsideField` 19,371 与 `linkBlocked` 61–67；覆盖不受重定位时机影响。重定位改为作用于下一周期，同批样本仍从旧位置发出，所以首周期的 probe 若在几何内，要等第二周期才移出。
+- 批次耗时随 lattice 位置周期起伏（约 4–27 ms），说明成本集中在部分 probe（粗层长射线、几何内 probe）。仍高于 GI 增量 ≤ 6 ms 上限：P50 约 1.5 倍，P95 约 3.4 倍。
+
 ## 2. GI 方案 S（GTX 1650 Ti，1920×1080，DPR 1，静止机位，128 帧 GPU 时间戳窗口）
 
 ### 2.1 W6 基线（S1 门禁 `2026-11-20T10-51-02.469Z-s1-baseline`，提交 `982ef3e8` 的工作树）
