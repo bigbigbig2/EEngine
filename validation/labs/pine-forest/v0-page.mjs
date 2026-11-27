@@ -16,7 +16,28 @@ const progress = { phase: "idle", releaseId: null, errors: [], submitted: 0 };
 const check = (condition, message) => { if (!condition) throw new Error(message); };
 window.__pineV0 = { run, report: () => progress, cancel: () => abort.abort() };
 
-function traceRefinement(renderer, scene) {
+// 归因诊断：每 5 s 只读汇总已有 evidence（CPU 侧对象，不新增 GPU 回读或提交）。
+const pick = (value, keys) => value ? Object.fromEntries(keys.filter((key) => key in value).map((key) => [key, value[key]])) : null;
+function attributionSnapshot(renderer, source, evidence) {
+  const sourceEvidence = source?.evidence?.();
+  const prep = sourceEvidence?.sharedPreparation;
+  const textures = renderer._graphics?.texture_residency_if_created?.evidence?.();
+  const publication = renderer.sourcePublicationEvidence();
+  return {
+    frameCount: renderer.frame_count,
+    scenePublication: { contents: publication.contents, admissions: publication.admissions, leases: publication.leases,
+      worlds: publication.worlds.map((w) => pick(w, ["models", "coarseModels", "pendingModels", "preparing", "dirty", "preparation", "error"])) },
+    cells: pick(sourceEvidence, ["cells", "loading", "models", "instances", "retiringModels"]),
+    prep: prep ? { ...pick(prep, ["activeWorkers", "peakActiveWorkers", "queuedTasks", "inFlightEstimatedBytes", "encodedBytes",
+      "ioMs", "busyMs", "ranges", "geometryFetchedBytes", "geometryHttpRanges", "geometryStagedRanges", "geometryLogicalBytes",
+      "sessions", "taskCapacityBytes"]), credit: prep.credit, io: prep.io } : null,
+    scheduler: evidence.scheduler, residency: evidence.residency, geometryPublication: evidence.publication,
+    replacement: evidence.replacement, feedback: evidence.feedback,
+    textures: pick(textures, ["residentTextureCount", "pendingTextureCount", "retiringTextureCount", "committedUploadBytes"])
+  };
+}
+
+function traceRefinement(renderer, scene, source) {
   const refinement = renderer._sceneRefinement.get(scene);
   const streaming = renderer._modelResidency.streaming;
   const trace = { epochs: [], checkpoints: [], lastSample: null };
@@ -44,7 +65,8 @@ function traceRefinement(renderer, scene) {
     trace.checkpoints.push({ now, submission: renderer.frameSubmissionEvidence(),
       refinement: refinement.evidence(), readiness: streaming.refinementState(undefined, scene),
       poll: evidence.lastPoll, readback: evidence.readback, shadowReadback: evidence.shadowReadback,
-      workStatus: evidence.workStatus, packetOverflow: evidence.packetOverflow });
+      workStatus: evidence.workStatus, packetOverflow: evidence.packetOverflow,
+      attribution: attributionSnapshot(renderer, source, evidence) });
   };
 }
 
@@ -218,7 +240,7 @@ async function run({ protocol, shotId, releaseId, mode }) {
     progress.placements = attachment.placements;
     progress.phase = "prepare";
     await renderer.prepare(scene);
-    if (mode === "diagnose" || capacity) checkpoint = traceRefinement(renderer, scene);
+    if (mode === "diagnose" || capacity) checkpoint = traceRefinement(renderer, scene, source);
     const workTrace = mode === "timing" || integrated ? traceWork(renderer) : undefined;
     progress.phase = "first-completed-frame";
     await settle((refinement) => refinement?.firstCompletedAtMs != null && !renderer.sceneUsesBootstrapShading(scene), 180_000);
@@ -238,7 +260,9 @@ async function run({ protocol, shotId, releaseId, mode }) {
     if (mode === "smoke") return { ...progress, status: "loaded-not-measured" };
     if (mode === "settled" || mode === "diagnose" || capacity) {
       progress.phase = "wait-view-settled";
-      await settle((refinement) => refinement?.phase === "view-settled" && refinement.vsmValid, 180_000);
+      // 归因诊断可由协议 diagnoseSettleMs 延长等待（只用于归因，不作验收）。
+      const settleMs = mode === "diagnose" ? (protocol.diagnoseSettleMs ?? 180_000) : 180_000;
+      await settle((refinement) => refinement?.phase === "view-settled" && refinement.vsmValid, settleMs);
       return { ...progress, status: "settled-not-measured", temporal: renderer.temporalHistoryEvidence() };
     }
     if (quality) {

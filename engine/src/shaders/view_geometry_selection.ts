@@ -2,7 +2,7 @@ import { GPU_INSTANCE_RECORD_WGSL, GPU_INSTANCE_FLAGS } from "../gpu/GpuInstance
 import { GPU_FRAME_INSTANCE_WGSL } from "../gpu/GpuFrameInstanceAbi.js";
 import { VIEW_GEOMETRY_WGSL, viewGeometryWideCounterAdd } from "../gpu/ViewGeometryAbi.js";
 import { VIRTUAL_GEOMETRY_PRODUCT_WGSL } from "./virtual_geometry_product.js";
-import { HIERARCHY_LOD_WGSL } from "./hierarchy_lod.js";
+import { hierarchyShadowLodWgsl } from "./hierarchy_lod.js";
 import { HZB_FOOTPRINT_WGSL } from "./hzb_footprint.js";
 import { RESIDENT_GEOMETRY_WGSL, residentGeometryBanks } from "./resident_geometry.js";
 import { GEOMETRY_PAGE_DEMAND_WGSL } from "../gpu/GeometryPageDemandAbiV1.js";
@@ -21,7 +21,7 @@ ${GPU_INSTANCE_RECORD_WGSL}
 ${GPU_FRAME_INSTANCE_WGSL}
 ${VIEW_GEOMETRY_WGSL}
 ${VIRTUAL_GEOMETRY_PRODUCT_WGSL}
-${HIERARCHY_LOD_WGSL}
+${hierarchyShadowLodWgsl()}
 ${HZB_FOOTPRINT_WGSL}
 ${residentGeometryBanks(0, 8, banks)}
 ${RESIDENT_GEOMETRY_WGSL}

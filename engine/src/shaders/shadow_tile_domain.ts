@@ -80,8 +80,23 @@ fn hierarchy_shadow_requested(sphere: EEngineWorldSphere) -> bool {
 fn hierarchy_shadow_selected(sphere: EEngineWorldSphere) -> bool {
   return hierarchy_shadow_requested(sphere);
 }
+// Coarse guard pages (mip 5) of the coarsest active clip: the lowest
+// resolution any selected page can raster at.
+fn hierarchy_shadow_coarsest_texel() -> f32 {
+  var coarsest = 0.0;
+  for (var level = 0u; level < ${VSM_MAX_CLIP_LEVELS}u; level++) {
+    let clip = shadow_tiles.clips[level];
+    if clip.z > 0.0 { coarsest = max(coarsest, clip.w * 32.0); }
+  }
+  return coarsest;
+}
+// Error in texels of the finest selected page the bounds intersect. Bounds
+// outside every selected page fall back to the coarsest page texel, never to
+// a zero error that would freeze an arbitrarily coarse cut.
 fn hierarchy_shadow_error(world_error: f32, sphere: EEngineWorldSphere) -> f32 {
-  return world_error / max(hierarchy_shadow_texel(sphere), 1e-20);
+  var texel = hierarchy_shadow_texel(sphere);
+  if texel >= 3.402823466e38 { texel = hierarchy_shadow_coarsest_texel(); }
+  return world_error / max(texel, 1e-20);
 }
 `;
 

@@ -62,7 +62,7 @@ try {
   await page.waitForFunction(() => window.__pineV0, null, { timeout: 30_000 });
   const deadline = new Promise((_, reject) => {
     timer = setTimeout(() => reject(new Error("Timed out waiting for the V0 browser run")),
-      mode === "smoke" ? 360_000 : 720_000);
+      (mode === "smoke" ? 360_000 : 720_000) + (mode === "diagnose" ? Math.max(0, (protocol.diagnoseSettleMs ?? 180_000) - 180_000) : 0));
   });
   const measured = await Promise.race([deadline, page.evaluate((input) => window.__pineV0.run(input),
     { protocol, shotId, releaseId, mode })]);
