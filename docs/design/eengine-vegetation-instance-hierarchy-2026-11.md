@@ -22,7 +22,7 @@ verifies:
 
 # 植被设计：实例层级 + 树表示分档 + 地被交接
 
-[工作线](../workstreams/vegetation.md) · [日志](../workstreams/vegetation-log.md) · [性能证据](../performance/vegetation.md) · [旧多尺度设计（历史）](../history/design/eengine-vegetation-multiscale-2026-11.md)
+[工作线](../workstreams/vegetation.md) · [日志](../workstreams/vegetation-log.md) · [性能证据](../performance/vegetation.md)
 
 ## 产品合同与决策
 

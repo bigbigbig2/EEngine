@@ -17,12 +17,12 @@ verifies:
 
 # 植被执行工作线
 
-[唯一设计](../design/eengine-vegetation-instance-hierarchy-2026-11.md) · [日志](vegetation-log.md) · [性能证据](../performance/vegetation.md) · [验证规则](../VALIDATION.md) · [V0 工作线（历史）](../history/workstreams/vegetation-v0.md)
+[唯一设计](../design/eengine-vegetation-instance-hierarchy-2026-11.md) · [日志](vegetation-log.md) · [性能证据](../performance/vegetation.md) · [验证规则](../VALIDATION.md)
 
 ## 状态（2026-11-27）
 
 - **路线重选（用户确认）**：瓶颈是作者实例数（207 万，其中树零件 119 万、地被 88 万），不是单棵树的三角数。新路线：实例层级剔除 → 树分档（展开零件 / 整株粗层 / impostor）→ 地被与地形交接 → 阴影缓存与整场景验收。每个模块的收益上限和否决条件已在[设计](../design/eengine-vegetation-instance-hierarchy-2026-11.md#预先推算决定是否值得做不靠实验撞)里按源数据与源码算好。
-- **V0 / V0b 已闭合并归档**：单株减面、tile 合并、卡片簇均已有证据否决，结论保留在[历史工作线](../history/workstreams/vegetation-v0.md)和[性能页](../performance/vegetation.md)，不再重开。
+- **V0 / V0b 已闭合并归档**：单株减面、tile 合并、卡片簇均已有证据否决，关键结论保留在[性能页](../performance/vegetation.md)的“已否决路线”表，过程记录见 Git 历史，不再重开。
 - **当前卡**：[A · 实例层级剔除](#a实例层级剔除)，待用户批准开工。
 - **卡外前置**：G1 遍历容量已闭合（`7ee9c518`）；第九轮修复 1 已提交（`58826d58`），修复 2 与 [G2](geometry-lod-coverage.md) 暂停，分别并入模块 E 与模块 B 的覆盖证书。
 

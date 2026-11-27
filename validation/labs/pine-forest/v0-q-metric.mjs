@@ -8,7 +8,7 @@
 //     允许的偏离不超过生产 A 自身相对更细一档 LOD 的偏离（引擎自己接受的 LOD 误差）。
 // 判定器适用（每档）：A/A 能量/亮度在带内且无截断；锚点能量/亮度在带内（锚点本身不合格的档不签发）；
 //   每个 --negative 都被判失败（区分力）。不适用的档候选记 judge-not-applicable。
-// 二值 IoU 只作诊断（≥224 px）。样本布局与 v0-compare.mjs 相同：[coverage, coverage-weighted luma, depth] × ROI²。
+// 二值 IoU 只作诊断（≥224 px）。样本布局（v0-capture.mjs 积分采集）：[coverage, coverage-weighted luma, depth] × ROI²。
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
