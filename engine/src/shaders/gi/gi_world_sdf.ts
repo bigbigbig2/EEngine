@@ -60,7 +60,18 @@ export const GI_WORLD_SDF_TABLE_DIM = 23;
 export const GI_WORLD_SDF_TABLE_SLOTS = GI_WORLD_SDF_TABLE_DIM ** 3;
 export const GI_WORLD_SDF_K_COMPOSE = 16;
 export const GI_WORLD_SDF_B_COMPOSE = 256;
-export const GI_WORLD_SDF_WORKGROUP = GI_WORLD_SDF_TILE_BRIXELS; // 8x8x8 = 512 invocations / tile
+// G1 step 5 fix (real-hardware Sponza run): a full 8x8x8=512-invocation workgroup exceeds
+// WebGPU's DEFAULT `maxComputeInvocationsPerWorkgroup` (256) -- this adapter (1650 Ti)
+// supports up to 1024 via `requiredLimits`, but requesting that limit would be a
+// renderer-device-wide change outside this module's scope (every Renderer instance would
+// have to request it, GI-enabled or not). Previously this compile failure was silently
+// swallowed (`.then(fulfilled, () => undefined)`), so `GiWorldSdf`'s `pipeline` stayed
+// null forever with zero trace and `compose()` always no-op'd -- caught only by this
+// step's first real end-to-end GPU run. Fixed within budget instead: XY stays 8x8 (one
+// thread per brixel column), Z drops to 4 and each invocation processes two z-halves
+// (z and z+4) in a loop, at half the dispatch footprint (256 invocations/tile).
+export const GI_WORLD_SDF_WORKGROUP = GI_WORLD_SDF_TILE_BRIXELS; // 8 (X/Y only)
+export const GI_WORLD_SDF_WORKGROUP_Z = GI_WORLD_SDF_TILE_BRIXELS / 2; // 4 (halved Z)
 /** Page-table sentinels (anchor A3-style three-state semantics applied to pages: resident
  * slot index, proven empty, or not yet composed/over budget). */
 export const GI_WORLD_SDF_PAGE_UNKNOWN = 0xffffffff;
@@ -216,7 +227,16 @@ fn gi_world_sdf_gather_candidates(low: vec3f, high: vec3f) {
   }
   var stack: array<u32, 32>;
   var count = 1u;
-  stack[0] = 0u;
+  // G1 step 5 fix: the top-level BVH's internal-node build loop (gi_build_top,
+  // gi_scene_query.ts) only ever writes gi_top[first..2*first) for \`first\` down to 1 --
+  // so the root lives at index 1, and index 0 is never written (left as the storage
+  // buffer's zero-initialised content). The already-validated exact-query traversal
+  // (gi_query_top, same file) starts at index 1 for exactly this reason. This candidate
+  // gather previously started at index 0 -- the unused zero slot, not the real root --
+  // so every tile's gather walked garbage/zero node data from the first step onward.
+  // Caught only by this step's first real Sponza GPU run (a synthetic hand-filled field,
+  // as G1 steps 2-3 used, never exercises gi_top at all).
+  stack[0] = 1u;
   var visited = 0u;
   while count != 0u {
     count--;
@@ -238,6 +258,23 @@ fn gi_world_sdf_gather_candidates(low: vec3f, high: vec3f) {
       if instance.dynamic_revision != 0u {
         continue;
       }
+      // G1 step 5 fix (root cause of the Sponza false-positive-at-origin bug): gi_top_leaf
+      // (gi_scene_query.ts) gives an instance whose shard mask is invalid/empty a HUGE
+      // sentinel AABB ([-3e30, 3e30]) rather than its real bounds -- meaning "I don't trust
+      // this instance's real-world bounds, so make every query visit it rather than risk a
+      // false cull". The already-validated exact-query path (gi_query_instance, same file)
+      // reads that same flag and EXCLUDES such an instance (GI_QUERY_UNSUPPORTED) instead of
+      // resolving a hit from its untrustworthy transform. This candidate gather was missing
+      // that exclusion: the huge sentinel AABB overlaps every tile in the entire world, so
+      // every such instance got pulled in as a candidate for every compose dispatch, and its
+      // (untrustworthy/possibly degenerate) transform then decoded a bogus near-zero
+      // distance -- polluting the distance field with phantom "surface right here" readings
+      // even in completely empty space (reproduced at the Sponza camera origin, t=0 false
+      // Hit with nothing within 0.25m in any direction per the exact-query cross-check).
+      let transform = gi_world_sdf_transforms[node.instance];
+      if (transform.shardGenerationMaskFlags[3] & 0x80000000u) != 0u || transform.shardGenerationMaskFlags[2] == 0u {
+        continue;
+      }
       let at = atomicAdd(&gi_world_sdf_candidate_count, 1u);
       if at >= ${GI_WORLD_SDF_K_COMPOSE}u {
         atomicStore(&gi_world_sdf_overflow, 1u);
@@ -249,67 +286,82 @@ fn gi_world_sdf_gather_candidates(low: vec3f, high: vec3f) {
     if node.occupied == 0u || count + 2u > 32u {
       continue;
     }
-    stack[count] = index * 2u + 1u;
-    stack[count + 1u] = index * 2u + 2u;
+    // G1 step 5 fix: child indices must match the build loop's own convention
+    // (gi_build_top, gi_scene_query.ts: left = gi_top[index*2], right = gi_top[index*2+1]
+    // -- the same pattern gi_query_top's already-validated traversal uses). This was
+    // previously index*2+1 / index*2+2, off by one from every real child slot.
+    stack[count] = index * 2u;
+    stack[count + 1u] = index * 2u + 1u;
     count += 2u;
   }
 }
 
-@compute @workgroup_size(${GI_WORLD_SDF_WORKGROUP}, ${GI_WORLD_SDF_WORKGROUP}, ${GI_WORLD_SDF_WORKGROUP})
+@compute @workgroup_size(${GI_WORLD_SDF_WORKGROUP}, ${GI_WORLD_SDF_WORKGROUP}, ${GI_WORLD_SDF_WORKGROUP_Z})
 fn gi_world_sdf_compose(@builtin(workgroup_id) tile: vec3u, @builtin(local_invocation_id) local: vec3u,
   @builtin(local_invocation_index) flat: u32) {
   let request = gi_world_sdf_requests[tile.x];
   let fine = request.level == 0u;
   let voxelSize = select(0.4, 0.1, fine);
   let pageOrigin = vec3f(request.page) * f32(${MESH_SDF_BRICK_SPAN_V1}) * voxelSize;
-  let worldPosition = pageOrigin + vec3f(local) * voxelSize;
   let bandWorld = f32(${GI_WORLD_SDF_BAND_VOXELS}) * voxelSize;
 
   if flat == 0u {
     atomicStore(&gi_world_sdf_candidate_count, 0u);
     atomicStore(&gi_world_sdf_overflow, 0u);
     let expand = vec3f(bandWorld);
+    // Candidate gather covers the WHOLE tile (both z-halves) up front, independent of
+    // which z-half this invocation will later process below -- the expand bounds already
+    // span the full 8-brixel tile, so one gather correctly serves both passes.
     gi_world_sdf_gather_candidates(pageOrigin - expand, pageOrigin + f32(${MESH_SDF_BRICK_SPAN_V1}) * voxelSize + expand);
   }
   workgroupBarrier();
 
   let overflow = atomicLoad(&gi_world_sdf_overflow);
   let candidates = min(atomicLoad(&gi_world_sdf_candidate_count), ${GI_WORLD_SDF_K_COMPOSE}u);
-  var nearest = bandWorld;
-  if overflow == 0u {
-    for (var c = 0u; c < candidates; c++) {
-      let instanceIndex = gi_world_sdf_candidates[c];
-      let source = gi_world_sdf_instances[instanceIndex];
-      let transform = gi_world_sdf_transforms[instanceIndex];
-      let generation = eengine_instance_geometry_generation(source);
-      let row = gi_world_sdf_asset(vec3u(source.product_table_slot, generation, source.geometry_record_index));
-      let offsets = select(row.mip2, row.mip0, fine);
-      if offsets.x == 0xffffffffu {
-        continue;
-      }
-      let local3 = gi_world_sdf_affine(transform.worldToObject, worldPosition, 1.0);
-      let objectDistance = gi_world_sdf_asset_distance(local3, offsets.x, offsets.y);
-      if objectDistance < 0.0 {
-        continue;
-      }
-      let scale = gi_world_sdf_minimum_scale(transform.objectToWorld);
-      let worldDistance = objectDistance * select(1.0, scale, scale > 0.0);
-      nearest = min(nearest, worldDistance);
-    }
-  }
-
-  // Page-level write: invocation 0 updates the table entry once; voxel writes happen
-  // unconditionally so a mid-tile overflow still leaves a defined (conservative) atlas
-  // tile rather than uninitialised texels, matching anchor A3 (Unknown is never Escape).
-  let quantized = u32(round(clamp(nearest / bandWorld, 0.0, 1.0) * 255.0));
   let atlasOrigin = vec3u(request.slot % ${GI_WORLD_SDF_ATLAS_GRID}u,
     (request.slot / ${GI_WORLD_SDF_ATLAS_GRID}u) % ${GI_WORLD_SDF_ATLAS_GRID}u,
     request.slot / (${GI_WORLD_SDF_ATLAS_GRID}u * ${GI_WORLD_SDF_ATLAS_GRID}u)) * ${GI_WORLD_SDF_TILE_BRIXELS}u;
-  let texel = atlasOrigin + local;
-  if fine {
-    textureStore(gi_world_sdf_fine_atlas, texel, vec4u(quantized));
-  } else {
-    textureStore(gi_world_sdf_coarse_atlas, texel, vec4u(quantized));
+
+  // Workgroup Z is halved (256, not 512, invocations/tile -- see GI_WORLD_SDF_WORKGROUP_Z's
+  // doc comment): each invocation covers its own z AND z + WORKGROUP_Z, looping twice
+  // rather than spawning twice the threads.
+  for (var half = 0u; half < 2u; half++) {
+    let localZ = local.z + half * ${GI_WORLD_SDF_WORKGROUP_Z}u;
+    let localFull = vec3u(local.x, local.y, localZ);
+    let worldPosition = pageOrigin + vec3f(localFull) * voxelSize;
+    var nearest = bandWorld;
+    if overflow == 0u {
+      for (var c = 0u; c < candidates; c++) {
+        let instanceIndex = gi_world_sdf_candidates[c];
+        let source = gi_world_sdf_instances[instanceIndex];
+        let transform = gi_world_sdf_transforms[instanceIndex];
+        let generation = eengine_instance_geometry_generation(source);
+        let row = gi_world_sdf_asset(vec3u(source.product_table_slot, generation, source.geometry_record_index));
+        let offsets = select(row.mip2, row.mip0, fine);
+        if offsets.x == 0xffffffffu {
+          continue;
+        }
+        let local3 = gi_world_sdf_affine(transform.worldToObject, worldPosition, 1.0);
+        let objectDistance = gi_world_sdf_asset_distance(local3, offsets.x, offsets.y);
+        if objectDistance < 0.0 {
+          continue;
+        }
+        let scale = gi_world_sdf_minimum_scale(transform.objectToWorld);
+        let worldDistance = objectDistance * select(1.0, scale, scale > 0.0);
+        nearest = min(nearest, worldDistance);
+      }
+    }
+
+    // Page-level write: invocation 0 updates the table entry once; voxel writes happen
+    // unconditionally so a mid-tile overflow still leaves a defined (conservative) atlas
+    // tile rather than uninitialised texels, matching anchor A3 (Unknown is never Escape).
+    let quantized = u32(round(clamp(nearest / bandWorld, 0.0, 1.0) * 255.0));
+    let texel = atlasOrigin + localFull;
+    if fine {
+      textureStore(gi_world_sdf_fine_atlas, texel, vec4u(quantized));
+    } else {
+      textureStore(gi_world_sdf_coarse_atlas, texel, vec4u(quantized));
+    }
   }
 }
 `;

@@ -119,10 +119,14 @@ export class GiWorldSdf {
    * index (design §6.3 "G1 已知局限"). Composing resumes once the count drops back down. */
   instanceOverflowGenerations = 0;
   tilesComposed = 0;
+  compileError: string | null = null;
 
   private constructor(device: GPUDevice, accounting: ResourceAccounting | undefined) {
     this.device = device;
-    const usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
+    // COPY_SRC added for G1 step 5 diagnostics (the gi-sdf-trace-sponza oracle reads these
+    // back to compare against CPU-decoded expectations). No functional effect on the
+    // compose/trace kernels themselves.
+    const usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
     const texture = (label: string): GPUTexture => {
       const [width, height, depth] = atlasDimensions(GI_WORLD_SDF_TABLE_SLOTS);
       // r32uint, not r8uint (real-hardware gap found by G1 step 3's gi-sdf-trace oracle;
@@ -130,7 +134,7 @@ export class GiWorldSdf {
       // writable storage texture in core WebGPU. 4x memory vs. the design's 8 MiB/level
       // estimate; only the low byte of each texel is meaningful.
       const value = device.createTexture({ label, size: [width, height, depth], format: "r32uint", dimension: "3d",
-        usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING });
+        usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC });
       if (accounting !== undefined) {
         this.handles.push(accounting.created({ kind: "texture", category: "resident", owner: "GI/world SDF", label,
           bytes: width * height * depth * 4 }, value));
@@ -154,7 +158,14 @@ export class GiWorldSdf {
     owner.pipelinePending = compile(device).then((pipelines) => {
       if (owner.stopped) return;
       owner.pipeline = pipelines.compose;
-    }, () => undefined).finally(() => { owner.pipelinePending = null; });
+    }, (error) => {
+      // DIAGNOSTIC INSTRUMENT (G1 step 5): previously `() => undefined` silently swallowed
+      // a compose-pipeline compile failure, leaving `pipeline` null forever with zero trace
+      // -- `compose()` always early-returns, so the entire SDF composition subsystem goes
+      // silently inert while every CPU-side counter still looks "fine" (0, not an error
+      // state). Surface the real reason while G1 step 5 diagnoses the Sponza hard gate.
+      owner.compileError = String((error as { message?: string } | undefined)?.message ?? error);
+    }).finally(() => { owner.pipelinePending = null; });
     return owner;
   }
 
@@ -268,11 +279,23 @@ export class GiWorldSdf {
   }
 
   get diagnostics() {
+    // DIAGNOSTIC INSTRUMENT (G1 step 5): cpuMirrorComposed counts how many slots the CPU
+    // mirror arrays (fineTableLocal/coarseTableLocal) hold a non-UNKNOWN value right now --
+    // i.e., whether the `table[level][slot] = slot` write inside compose() actually takes
+    // effect on the CPU side, independent of whether that value then makes it to the GPU
+    // buffer via writeBuffer. Narrows a real-hardware anomaly (GPU readback showing an
+    // all-zero table) to either the CPU-side update or the GPU write/readback path.
+    let fineMirrorComposed = 0, coarseMirrorComposed = 0;
+    for (let i = 0; i < this.fineTableLocal.length; i++) if (this.fineTableLocal[i] !== GI_WORLD_SDF_PAGE_UNKNOWN) fineMirrorComposed++;
+    for (let i = 0; i < this.coarseTableLocal.length; i++) if (this.coarseTableLocal[i] !== GI_WORLD_SDF_PAGE_UNKNOWN) coarseMirrorComposed++;
     return Object.freeze({
       backlog: this.backlog.length,
       tilesComposed: this.tilesComposed,
       instanceOverflowGenerations: this.instanceOverflowGenerations,
       directoryRows: this.directory?.rows ?? 0,
+      compileError: this.compileError,
+      fineMirrorComposed,
+      coarseMirrorComposed,
     });
   }
 

@@ -2681,6 +2681,18 @@ export class Renderer {
     return world?.gi?.cost ?? null;
   }
 
+  /** Test-only hook (G1 step 5's `gi-sdf-trace` Sponza oracle): see
+   * `GiRenderer.oracleWorldState`'s doc comment. No production code path reads this. */
+  globalIlluminationOracleWorldState(scene?: Scene) {
+    const selected = scene ?? this.defaultView?.scene;
+    const world = selected
+      ? this.worldStates.get(selected)
+      : this.worldStates.size === 1
+        ? this.worldStates.values().next().value
+        : undefined;
+    return world?.gi?.oracleWorldState ?? null;
+  }
+
   /** Atomic desired settings. Disabling retires every GI owner after its last
    * frame fence; a profile change rebuilds the World field at the next frame (the
    * replaced field retires after the next submitted GI frame); contactOcclusion

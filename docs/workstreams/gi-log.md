@@ -61,3 +61,9 @@ verifies:
 - 新增单测`gi-surface-cache-key.test.mjs`（14个纯CPU用例：cell尺寸LOD分档公式、象限量化、6选1主轴法线、mix32哈希确定性、校验值非零保证、哈希分布无明显聚集、薄墙两侧键分离），`node tools/test-node.mjs --strict`全过。
 - 验证：`npx tsc --noEmit -p engine`确认两个新文件及`GiRenderer.ts`改动零新增错误类别（仓库基线196条历史错误不变）；`node tools/gpu-oracle.mjs gi-sdf-trace`重跑确认接线未影响既有追踪路径（仍`status: passed`，分类/法线正确率100%）。**未新增表面缓存自身的GPU oracle**——这是第5步`gi-surface-cache`oracle的范围，设计文档硬门3仍未触碰。
 - 施工过程中Claude Code工具连接一度中断（非用户主动关闭设备，设备本身保持在线），期间改用跨设备通用文件工具（非shell、非Claude Code专属）完成了一次`import`语句的插入；连接恢复后用`tsc`重新验证确认该改动未引入问题，后续改动恢复用Claude Code工具完成。
+
+## 2026-11-28 · G1 第5步（验证与校准）：硬门2进行中，发现并修复5个真实bug，根因未查明，硬门2未过
+
+- 新增`gi-sdf-trace-sponza`oracle（真实Renderer+Sponza资产+真实`GiSceneLease`租约+2个非均匀缩放/镜像实例），**第一次**让G1全链路在真实GPU上端到端跑通。过程中发现并修复5个此前从未被真机验证过的真实bug：①`gi_surface_cache.ts`存储变量与入口函数同名撞车（第4步遗留，`frame.active`恒false从未编译过）；②`GiSurfaceCache`的`layout:"auto"`per-entry-point推导与实际绑定不匹配，改显式共享布局；③合成kernel workgroup 8×8×8=512线程超设备默认限制256（第2步遗留，编译失败被`.catch(()=>undefined)`静默吞掉，`compose()`恒早退，CPU诊断全显示"正常"），拆成Z方向两次循环修复，**这是让合成管线首次真正产出数据的关键修复**；④候选收集顶层BVH遍历起点/子节点索引公式与已验证的`gi_query_top`不一致；⑤候选收集未排除shard-mask无效实例（已验证路径有排除）。
+- 同时发现并修复oracle自身的2个问题：全向无符号SDF被误用单向精确查询判定"假阳性"（分类率10.2%→23.7%）；`GiWorldHit`法线字段读取偏移错误，第3步对称场景掩盖了这个bug（法线47%→100%，修复后确认是测试代码问题非引擎问题）。
+- **当前卡点（硬门2仍`passed:false`，分类率23.7%/t精度12%，门槛95%）：** 数值交叉验证确认相机原点`(-9,5,3.5)`处`gi_world_trace`在t=0报告Hit，但6轴向精确查询探针在0.25m内完全找不到任何真实表面（60个mismatch样本100%复现）——合成kernel对某候选实例算出了虚假极小距离，污染了图集。已排除：mip0结构、BVH索引、shard mask、页表CPU/GPU读写回路径。未排除：候选→transform→距离解码这条从未被单独验证过的数值链路。下一步需给compose kernel加候选列表调试输出，逐个核对候选实例的解码距离。交接提示词已整理给用户另开agent排查。

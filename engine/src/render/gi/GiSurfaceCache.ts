@@ -30,14 +30,89 @@ const clampPipelines = new WeakMap<GPUDevice, Promise<GPUComputePipeline>>();
  * declares that binding (gi_world_environment.ts), so a valid view must be supplied even
  * when its sampled value is never read for this frame's chosen branch. */
 const dummyEnvironmentViews = new WeakMap<GPUDevice, GPUTextureView>();
+const sharedLayouts = new WeakMap<GPUDevice, { readonly group1: GPUBindGroupLayout; readonly group3: GPUBindGroupLayout;
+  readonly group0: GPUBindGroupLayout; readonly empty: GPUBindGroupLayout }>();
+
+/**
+ * G1 step 4/5 fix: `layout: "auto"` infers a DIFFERENT bind group layout per entry point
+ * (only the bindings that specific entry point's shader code statically reaches), but
+ * `step()` binds the SAME full group 1 (keys/life/geometry/material/indirect/sun/world)
+ * and group 3 (birth/update queues + control) resources to EVERY pipeline unconditionally.
+ * An entry point that does not reach every one of those bindings (e.g.
+ * `gi_surface_cache_reset_queues` touches none of group 1) then gets an auto layout with
+ * empty or partial slots, and `device.createBindGroup()` fails against it -- caught for the
+ * first time by this step's real-hardware Sponza run (frame.active never became true before,
+ * so `step()` never actually dispatched against a real device until now). Fixed by giving
+ * every entry point of this module the SAME explicit group 1 / group 3 layouts (buffer-only,
+ * so no type ambiguity) instead of per-entry-point auto inference. Group 0 (World SDF tracing
+ * resources, used only by `update_trace`) gets the same treatment for the same reason once
+ * any OTHER entry point in the module also declares it (none currently do, but explicit group
+ * 0 must still be supplied since WebGPU pipeline layouts are all-explicit-or-all-auto). Group
+ * 2 (environment) differs between the physical/non-physical module variants and keeps a
+ * per-variant explicit layout built where it is used. */
+function sharedBufferLayouts(device: GPUDevice) {
+  let layouts = sharedLayouts.get(device);
+  if (layouts === undefined) {
+    const storage = (binding: number): GPUBindGroupLayoutEntry =>
+      ({ binding, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } });
+    const storageRead = (binding: number): GPUBindGroupLayoutEntry =>
+      ({ binding, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } });
+    const uniform = (binding: number): GPUBindGroupLayoutEntry =>
+      ({ binding, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } });
+    const group1 = device.createBindGroupLayout({ label: "GI surface cache group 1 (shared)", entries:
+      [storage(0), storage(1), storage(2), storage(3), storage(4), storage(5), uniform(6)] });
+    const group3 = device.createBindGroupLayout({ label: "GI surface cache group 3 (shared)", entries:
+      [storage(0), storage(1), storage(2), uniform(3), storage(4), storageRead(6), storageRead(7), storage(8), uniform(9)] });
+    const group0 = device.createBindGroupLayout({ label: "GI surface cache group 0 (World SDF tracing, shared)", entries: [
+      storageRead(0), storageRead(1),
+      { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint", viewDimension: "3d" } },
+      { binding: 3, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint", viewDimension: "3d" } },
+    ] });
+    const empty = device.createBindGroupLayout({ label: "GI surface cache empty placeholder", entries: [] });
+    layouts = { group1, group3, group0, empty };
+    sharedLayouts.set(device, layouts);
+  }
+  return layouts;
+}
+
+/** Explicit group 2 (environment) layout matching `gi_world_environment.ts`'s WGSL exactly
+ * for one `physical` module variant, and matching exactly what `environmentGroup()` below
+ * actually binds for that variant (not necessarily everything the WGSL *declares*: when
+ * physical=true, `environment_map` at binding 2 is declared but dead -- the physical branch
+ * of `environment()` never reaches it -- so `environmentGroup()` never binds it either, and
+ * this layout must omit it too or bind-group creation would fail on a missing entry).
+ * Physical: atmosphere uniform + LUT textures + sampler (bindings 3-7) -- not exercised by
+ * any GPU run yet (G1 steps 1-5 only drive the authored/non-physical branch), so this half is
+ * built from the WGSL's own declared types (gi_world_environment.ts) rather than a
+ * proven-working reference; check it specifically the first time a physical-sky scene drives
+ * GI. */
+function environmentLayout(device: GPUDevice, physical: boolean): GPUBindGroupLayout {
+  const entries: GPUBindGroupLayoutEntry[] = physical ? [] : [
+    { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float", viewDimension: "2d" } },
+  ];
+  if (physical) {
+    entries.push(
+      { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+      { binding: 4, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float", viewDimension: "2d" } },
+      { binding: 5, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float", viewDimension: "3d" } },
+      { binding: 6, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float", viewDimension: "3d" } },
+      { binding: 7, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } },
+    );
+  }
+  return device.createBindGroupLayout({ label: `GI surface cache group 2 (physical=${physical})`, entries });
+}
 
 async function compileOwner(device: GPUDevice, physical: boolean): Promise<OwnerPipelines> {
   const module = device.createShaderModule({ label: `GI surface cache (physical=${physical})`, code: giSurfaceCacheOwnerWgsl(physical) });
   const compile = PipelineCompilationQueue.forDevice(device);
+  const { group0, group1, group3 } = sharedBufferLayouts(device);
+  const group2 = environmentLayout(device, physical);
+  const layout = device.createPipelineLayout({ label: `GI surface cache layout (physical=${physical})`,
+    bindGroupLayouts: [group0, group1, group2, group3] });
   const run = (entryPoint: string) => compile.run(() => device.createComputePipelineAsync({
-    label: `GI surface cache ${entryPoint}`, layout: "auto", compute: { module, entryPoint } }), `GI/surface cache ${entryPoint}`);
+    label: `GI surface cache ${entryPoint}`, layout, compute: { module, entryPoint } }), `GI/surface cache ${entryPoint}`);
   const [resetQueues, decay, birthRays, birthApply, updateTrace, apply] = await Promise.all([
-    run("gi_surface_cache_reset_queues"), run("gi_surface_cache_decay"), run("gi_surface_cache_birth_rays"),
+    run("gi_surface_cache_reset_queues"), run("gi_surface_cache_decay"), run("gi_surface_cache_birth_rays_pass"),
     run("gi_surface_cache_birth_apply"), run("gi_surface_cache_update_trace"), run("gi_surface_cache_apply"),
   ]);
   return { resetQueues, decay, birthRays, birthApply, updateTrace, apply };
@@ -62,7 +137,15 @@ async function compileClamp(device: GPUDevice): Promise<GPUComputePipeline> {
   let pending = clampPipelines.get(device);
   if (pending === undefined) {
     const compile = PipelineCompilationQueue.forDevice(device);
-    pending = compile.run(() => device.createComputePipelineAsync({ label: "GI surface cache clamp indirect", layout: "auto",
+    // Same "auto"-layout-per-entry-point bug as compileOwner above: this entry point only
+    // touches `gi_surface_cache_keys` and the indirect array (not life/geometry/material/
+    // sun/world), so an auto layout would omit those bindings and invalidateEnvironment()'s
+    // full-group-1 bind group would fail against it. Group 0 is unused by this module; an
+    // empty placeholder layout still has to occupy that slot (WebGPU pipeline layouts are
+    // positional, all-explicit-or-all-auto).
+    const { group1, empty } = sharedBufferLayouts(device);
+    const layout = device.createPipelineLayout({ label: "GI surface cache clamp layout", bindGroupLayouts: [empty, group1] });
+    pending = compile.run(() => device.createComputePipelineAsync({ label: "GI surface cache clamp indirect", layout,
       compute: { module: device.createShaderModule({ code: GI_SURFACE_CACHE_CLAMP_WGSL }), entryPoint: "gi_surface_cache_clamp_indirect" } }),
       "GI/surface cache clamp");
     clampPipelines.set(device, pending);
@@ -213,6 +296,10 @@ export class GiSurfaceCache extends GiGpuOwner {
         .map((buffer, binding) => ({ binding, resource: { buffer } })) });
     const pass = command.gpu_encoder.beginComputePass({ label: "GI surface cache clamp indirect" });
     pass.setPipeline(this.clampPipeline);
+    // Explicit pipeline layout declares an (empty) group 0 placeholder alongside group 1
+    // (see `compileClamp`'s doc comment): WebGPU still requires a bind group set at every
+    // declared index, so an empty one goes at 0.
+    pass.setBindGroup(0, this.device.createBindGroup({ layout: this.clampPipeline.getBindGroupLayout(0), entries: [] }));
     pass.setBindGroup(1, group);
     pass.dispatchWorkgroups(DECAY_GROUPS);
     pass.end();
@@ -267,6 +354,14 @@ export class GiSurfaceCache extends GiGpuOwner {
     this.device.queue.writeBuffer(this.frameControl, 0, new Uint32Array([input.frameIndex, 0, 0, 0]));
     this.cursor = (this.cursor + GI_SURFACE_CACHE_UPDATE_WINDOW) % GI_SURFACE_CACHE_CAPACITY;
 
+    const traceResources = input.worldSdf.tracingResources;
+    const worldTraceGroup = this.device.createBindGroup({ layout: pipelines.updateTrace.getBindGroupLayout(0), entries: [
+      { binding: 0, resource: { buffer: traceResources.fineTable } },
+      { binding: 1, resource: { buffer: traceResources.coarseTable } },
+      { binding: 2, resource: traceResources.fineAtlas.createView() },
+      { binding: 3, resource: traceResources.coarseAtlas.createView() },
+    ] });
+    const envGroup = this.environmentGroup(pipelines.updateTrace, input);
     const group3Scratch = (pipeline: GPUComputePipeline, extra: readonly (readonly [number, GPUBuffer])[]): GPUBindGroup => {
       const entries: (readonly [number, GPUBuffer])[] = [[0, this.birthQueue], [1, this.updateQueue], [2, this.counters],
         [3, this.decayControl], [4, this.birthRaysBuffer], [6, this.birthHits], [7, this.birthMaterials],
@@ -275,12 +370,19 @@ export class GiSurfaceCache extends GiGpuOwner {
         entries: entries.map(([binding, buffer]) => ({ binding, resource: { buffer } })) });
     };
 
-    const dispatch = (pipeline: GPUComputePipeline, label: string, groupCount: number, extraGroups: readonly [number, GPUBindGroup][] = []): void => {
+    // Every entry point in this module now shares one explicit 4-group pipeline layout
+    // (groups 0/1/2/3 all present -- see `compileOwner`'s doc comment), so WebGPU requires
+    // a bind group set at EVERY one of those indices before dispatch, even for an entry
+    // point whose own shader body never statically reaches group 0 (World SDF tracing) or
+    // group 2 (environment) -- `worldTraceGroup`/`envGroup` are therefore bound on every
+    // dispatch below, not only `update_trace`'s.
+    const dispatch = (pipeline: GPUComputePipeline, label: string, groupCount: number): void => {
       const pass = command.gpu_encoder.beginComputePass({ label });
       pass.setPipeline(pipeline);
+      pass.setBindGroup(0, worldTraceGroup);
       pass.setBindGroup(1, this.group1(pipeline));
+      pass.setBindGroup(2, envGroup);
       pass.setBindGroup(3, group3Scratch(pipeline, []));
-      for (const [index, group] of extraGroups) pass.setBindGroup(index, group);
       pass.dispatchWorkgroups(groupCount);
       pass.end();
     };
@@ -297,16 +399,7 @@ export class GiSurfaceCache extends GiGpuOwner {
     }
 
     dispatch(pipelines.birthApply, "GI surface cache birth apply", BIRTH_GROUPS);
-
-    const traceResources = input.worldSdf.tracingResources;
-    const worldTraceGroup = this.device.createBindGroup({ layout: pipelines.updateTrace.getBindGroupLayout(0), entries: [
-      { binding: 0, resource: { buffer: traceResources.fineTable } },
-      { binding: 1, resource: { buffer: traceResources.coarseTable } },
-      { binding: 2, resource: traceResources.fineAtlas.createView() },
-      { binding: 3, resource: traceResources.coarseAtlas.createView() },
-    ] });
-    dispatch(pipelines.updateTrace, "GI surface cache update trace", UPDATE_GROUPS,
-      [[0, worldTraceGroup], [2, this.environmentGroup(pipelines.updateTrace, input)]]);
+    dispatch(pipelines.updateTrace, "GI surface cache update trace", UPDATE_GROUPS);
     dispatch(pipelines.apply, "GI surface cache apply", UPDATE_GROUPS);
     void generation;
     this.steps++;

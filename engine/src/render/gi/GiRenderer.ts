@@ -10,7 +10,7 @@ import type { NativeSurfaceGeometry } from "../surface/NativeSurface.js";
 import type { GPUViewContext } from "../ViewContext.js";
 import type { GlobalIlluminationSettings } from "./GlobalIlluminationSettings.js";
 import { GiChangeSources, type GiChangeCounters } from "./GiChangeSources.js";
-import { GiSceneLease } from "./GiSceneLease.js";
+import { GiSceneLease, type GiSceneGeneration } from "./GiSceneLease.js";
 import { GiSceneMaterials } from "./GiSceneMaterials.js";
 import { GiSurfaceCache } from "./GiSurfaceCache.js";
 import { GiWorldSdf } from "./GiWorldSdf.js";
@@ -467,6 +467,16 @@ export class GiRenderer {
   releaseView(view: GPUViewContext, fence: Promise<void> = Promise.resolve()): void {
     void fence;
     this.retireView(view);
+  }
+
+  /** Test-only hook (G1 step 5's `gi-sdf-trace` Sponza oracle): the live lease generation
+   * (exact/coverage-error query, ground truth for a precise first-hit comparison) and the
+   * World SDF owner's tracing resources (fine/coarse page tables + atlases), once both
+   * exist. No production code path reads this getter. */
+  get oracleWorldState(): { readonly generation: GiSceneGeneration; readonly worldSdf: GiWorldSdf } | null {
+    const generation = this.lease?.generation ?? null;
+    if (generation === null || this.worldSdf === null) return null;
+    return { generation, worldSdf: this.worldSdf };
   }
 
   get cost() {

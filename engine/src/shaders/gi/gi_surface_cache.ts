@@ -503,7 +503,7 @@ fn gi_surface_cache_decay(@builtin(global_invocation_id) id: vec3u) {
 }
 
 @compute @workgroup_size(${GI_SURFACE_CACHE_WORKGROUP})
-fn gi_surface_cache_birth_rays(@builtin(global_invocation_id) id: vec3u) {
+fn gi_surface_cache_birth_rays_pass(@builtin(global_invocation_id) id: vec3u) {
   let i = id.x;
   if i >= GI_SURFACE_CACHE_N_BIRTH { return; }
   let cellIndex = gi_surface_cache_birth_queue[i];

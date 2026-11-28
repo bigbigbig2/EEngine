@@ -18,6 +18,14 @@ const entries = [
     description: "G1 step 3: gi_world_trace (shared World SDF tracer) vs. exact analytic ray/box intersection on a synthetic field."
   }),
   Object.freeze({
+    name: "gi-sdf-trace-sponza",
+    file: "engine/tests/oracle/gi-sdf-trace-sponza-gpu.mjs",
+    entry: "runGiSdfTraceSponzaGpu",
+    timeoutMs: 180000,
+    allowPrefixes: [".local/assets/sponza/", ".local/extreme-web-asset/", "engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/"],
+    description: "G1 step 5 hard gate 2 (Sponza half): gi_world_trace on real cooked-asset instances (incl. non-uniform scale and a mirrored transform) vs. the production exact-tier GiSceneQuery."
+  }),
+  Object.freeze({
     name: "gi-b1-scene-query",
     file: "engine/tests/oracle/gi-b1-scene-query-gpu.mjs",
     entry: "runGiB1SceneQueryGpu",
