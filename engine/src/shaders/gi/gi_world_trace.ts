@@ -1,6 +1,6 @@
 import { MESH_SDF_BAND_BRIXELS_V1 } from "../../assets/MeshSdfFormatV1.js";
-import { GI_WORLD_SDF_ATLAS_GRID, GI_WORLD_SDF_TABLE_DIM, GI_WORLD_SDF_TILE_BRIXELS, GI_WORLD_SDF_TILE_SPAN,
-  GI_WORLD_SDF_PAGE_UNKNOWN } from "./gi_world_sdf.js";
+import { GI_WORLD_SDF_ATLAS_GRID, GI_WORLD_SDF_TABLE_DIM, GI_WORLD_SDF_TILE_BRIXELS, GI_WORLD_SDF_TILE_PACKED_X,
+  GI_WORLD_SDF_TILE_SPAN, GI_WORLD_SDF_PAGE_UNKNOWN } from "./gi_world_sdf.js";
 
 /**
  * World sparse SDF tracing (G1 step 3, design §3.1 "追踪"). Shared WGSL entry point
@@ -59,6 +59,7 @@ const GI_WORLD_TRACE_S_MAX: u32 = ${GI_WORLD_TRACE_S_MAX}u;
 const GI_WORLD_TRACE_TABLE_DIM: i32 = ${GI_WORLD_SDF_TABLE_DIM};
 const GI_WORLD_TRACE_ATLAS_GRID: u32 = ${GI_WORLD_SDF_ATLAS_GRID}u;
 const GI_WORLD_TRACE_TILE_BRIXELS: u32 = ${GI_WORLD_SDF_TILE_BRIXELS}u;
+const GI_WORLD_TRACE_TILE_PACKED_X: u32 = ${GI_WORLD_SDF_TILE_PACKED_X}u;
 const GI_WORLD_TRACE_TILE_SPAN: f32 = ${GI_WORLD_SDF_TILE_SPAN}.0;
 const GI_WORLD_TRACE_BAND_VOXELS: f32 = ${MESH_SDF_BAND_BRIXELS_V1}.0;
 const GI_WORLD_TRACE_FINE_VOXEL: f32 = ${FINE_VOXEL};
@@ -102,7 +103,7 @@ fn gi_world_trace_atlas_origin(slot: u32) -> vec3u {
   let perLayer = GI_WORLD_TRACE_ATLAS_GRID * GI_WORLD_TRACE_ATLAS_GRID;
   let layer = slot / perLayer;
   let local = slot % perLayer;
-  return vec3u((local % GI_WORLD_TRACE_ATLAS_GRID) * GI_WORLD_TRACE_TILE_BRIXELS,
+  return vec3u((local % GI_WORLD_TRACE_ATLAS_GRID) * GI_WORLD_TRACE_TILE_PACKED_X,
     (local / GI_WORLD_TRACE_ATLAS_GRID) * GI_WORLD_TRACE_TILE_BRIXELS, layer * GI_WORLD_TRACE_TILE_BRIXELS);
 }
 
@@ -139,17 +140,28 @@ fn gi_world_trace_sample(worldPos: vec3f, fine: bool) -> f32 {
   let inTile = clamp((worldPos - pageOrigin) / voxel, vec3f(0.0), vec3f(GI_WORLD_TRACE_TILE_SPAN));
   let c0 = vec3i(min(floor(inTile), vec3f(GI_WORLD_TRACE_TILE_SPAN - 1.0)));
   let f = inTile - vec3f(c0);
-  let base = vec3i(gi_world_trace_atlas_origin(entry)) + c0;
+  let origin = vec3i(gi_world_trace_atlas_origin(entry));
+  let packX0 = c0.x >> 2;
+  let packX1 = (c0.x + 1) >> 2;
+  let shift0 = u32(c0.x & 3) * 8u;
+  let shift1 = u32((c0.x + 1) & 3) * 8u;
+  let sameWord = packX0 == packX1;
   var corners: array<f32, 8>;
   for (var dz = 0u; dz < 2u; dz++) {
+    let tz = origin.z + c0.z + i32(dz);
     for (var dy = 0u; dy < 2u; dy++) {
-      for (var dx = 0u; dx < 2u; dx++) {
-        let texel = base + vec3i(i32(dx), i32(dy), i32(dz));
-        let raw = select(
-          textureLoad(gi_world_coarse_atlas, texel, 0).x,
-          textureLoad(gi_world_fine_atlas, texel, 0).x, fine);
-        corners[(dz << 2u) | (dy << 1u) | dx] = f32(raw & 255u);
+      let ty = origin.y + c0.y + i32(dy);
+      let word0 = select(
+        textureLoad(gi_world_coarse_atlas, vec3i(origin.x + packX0, ty, tz), 0).x,
+        textureLoad(gi_world_fine_atlas, vec3i(origin.x + packX0, ty, tz), 0).x, fine);
+      var word1 = word0;
+      if !sameWord {
+        word1 = select(
+          textureLoad(gi_world_coarse_atlas, vec3i(origin.x + packX1, ty, tz), 0).x,
+          textureLoad(gi_world_fine_atlas, vec3i(origin.x + packX1, ty, tz), 0).x, fine);
       }
+      corners[(dz << 2u) | (dy << 1u)] = f32((word0 >> shift0) & 255u);
+      corners[(dz << 2u) | (dy << 1u) | 1u] = f32((word1 >> shift1) & 255u);
     }
   }
   let c00 = mix(corners[0], corners[1], f.x);
@@ -182,7 +194,7 @@ fn gi_world_trace_tile_empty(worldPos: vec3f, fine: bool) -> bool {
   let raw = select(
     textureLoad(gi_world_coarse_atlas, texel, 0).x,
     textureLoad(gi_world_fine_atlas, texel, 0).x, fine);
-  return (raw & 0x100u) != 0u;
+  return raw == 0xffffffffu;
 }
 
 /** Parametric step \`dt\` from \`worldPos\` along \`direction\` to exit the tile \`[pageOrigin, pageOrigin + span]\`. */

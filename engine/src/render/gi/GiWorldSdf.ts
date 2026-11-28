@@ -5,7 +5,7 @@ import type { VirtualGeometryResidency } from "../../gpu/VirtualGeometryResidenc
 import {
   giWorldSdfComposeWgsl, GI_WORLD_SDF_ATLAS_GRID, GI_WORLD_SDF_B_COMPOSE, GI_WORLD_SDF_K_COMPOSE,
   GI_WORLD_SDF_PAGE_UNKNOWN, GI_WORLD_SDF_REQUEST_WORDS, GI_WORLD_SDF_TABLE_DIM,
-  GI_WORLD_SDF_TABLE_SLOTS, GI_WORLD_SDF_TILE_BRIXELS, GI_WORLD_SDF_WORKGROUP,
+  GI_WORLD_SDF_TABLE_SLOTS, GI_WORLD_SDF_TILE_BRIXELS, GI_WORLD_SDF_TILE_PACKED_X, GI_WORLD_SDF_WORKGROUP,
 } from "../../shaders/gi/gi_world_sdf.js";
 import { giBuildWorldSdfAssetDirectory, type GiWorldSdfAssetDirectory } from "./GiAssetDistance.js";
 import { GI_SCENE_INSTANCE_LIMIT } from "../../shaders/gi/gi_scene_query.js";
@@ -61,7 +61,7 @@ export function giWorldSdfRingSlot(coord: GiWorldSdfPageCoord, dim: number): num
 function atlasDimensions(slots: number): readonly [number, number, number] {
   const layer = GI_WORLD_SDF_ATLAS_GRID * GI_WORLD_SDF_ATLAS_GRID;
   const depth = Math.ceil(slots / layer);
-  return [GI_WORLD_SDF_ATLAS_GRID * GI_WORLD_SDF_TILE_BRIXELS, GI_WORLD_SDF_ATLAS_GRID * GI_WORLD_SDF_TILE_BRIXELS,
+  return [GI_WORLD_SDF_ATLAS_GRID * GI_WORLD_SDF_TILE_PACKED_X, GI_WORLD_SDF_ATLAS_GRID * GI_WORLD_SDF_TILE_BRIXELS,
     depth * GI_WORLD_SDF_TILE_BRIXELS];
 }
 

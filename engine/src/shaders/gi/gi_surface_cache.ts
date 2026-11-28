@@ -341,13 +341,31 @@ struct GiSurfaceCacheSlot {
   created: bool,
 }
 
+/** Deterministic ±0.5 cell jitter strictly in the surface tangent plane (zero normal
+ * displacement) so planar surfaces break up grid seams without ever pushing a sample
+ * across a 10 cm thin wall onto the opposite face (design §3.2). */
+fn gi_surface_cache_tangent_jitter(p: vec3f, n: vec3f, s: f32) -> vec3f {
+  let nLen = length(n);
+  if nLen <= 1e-5 { return p; }
+  let nn = n / nLen;
+  let up = select(vec3f(0.0, 0.0, 1.0), vec3f(1.0, 0.0, 0.0), abs(nn.z) > 0.999);
+  let t = normalize(cross(up, nn));
+  let b = cross(nn, t);
+  let sub = vec3i(floor(p / max(s * 0.125, 1e-4)));
+  let h0 = gi_surface_cache_mix32(bitcast<u32>(sub.x) ^ (bitcast<u32>(sub.y) * 0x9e3779b1u) ^ (bitcast<u32>(sub.z) * 0x85ebca77u));
+  let h1 = gi_surface_cache_mix32(h0 ^ 0xc2b2ae3du);
+  let jx = (f32(h0 & 0xffffu) * (1.0 / 65535.0) - 0.5) * s;
+  let jy = (f32(h1 & 0xffffu) * (1.0 / 65535.0) - 0.5) * s;
+  return p + t * jx + b * jy;
+}
+
 fn gi_surface_cache_lookup_or_create(p: vec3f, n: vec3f) -> GiSurfaceCacheSlot {
   var result: GiSurfaceCacheSlot;
   let distance = length(p - gi_surface_cache_world.referenceCamera.xyz);
   let s = gi_surface_cache_cell_size(distance);
   let ratio = max(distance, GI_SURFACE_CACHE_D0) / GI_SURFACE_CACHE_D0;
   let lod = u32(clamp(floor(log2(ratio)), 0.0, 4.0));
-  let cell = vec3i(floor(p / s));
+  let cell = vec3i(floor(gi_surface_cache_tangent_jitter(p, n, s) / s));
   let axis = gi_surface_cache_axis(n);
   let seed = gi_surface_cache_seed(cell, axis, lod);
   let checksum = gi_surface_cache_checksum(seed);

@@ -45,12 +45,12 @@ export interface GiRendererFrame {
    * (G2) is wired in. The frame then binds a neutral D (alpha 0: Native keeps diffuse
    * IBL) — the approved transitional product (design doc §6.1 "先删后建"). */
   readonly active: boolean;
-  /** Half-resolution D (rgb, a = view depth) consumed by Native Surface. */
+  /** Probe grid SH-L1 first 8 f16 coefficients (rgba32uint, binding 17, design §3.4). */
   readonly diffuse: GPUTexture;
-  /** r sky visibility, g reactivity, b high-risk flag, a gathered confidence. */
+  /** Probe grid SH-L1 last 4 f16 coefficients + skyVis/confidence/reactivity (rgba32uint, binding 18). */
   readonly visibility: GPUTexture;
-  /** Winner key of each gathered tile (Native matches its own receiver). */
-  readonly identity: GPUTexture | null;
+  /** Probe grid metadata: oct normal (rg), linear view depth (b), valid bit (a) (rgba16float, binding 19). */
+  readonly identity: GPUTexture;
   readonly serial: number;
   readonly primary: boolean;
   readonly resetHistory: boolean;
@@ -143,19 +143,23 @@ export class GiRenderer {
     private readonly streaming: () => GeometryPageStreamingRuntimeV1 | undefined = () => undefined
   ) {
     const device = graphics.device;
-    const texture = (label: string): GPUTexture => {
-      const value = device.createTexture({ label, size: [1, 1], format: "rgba16float",
+    const texture = (label: string, format: GPUTextureFormat, bytes: number): GPUTexture => {
+      const value = device.createTexture({ label, size: [1, 1], format,
         usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
       this.handles.push(graphics.resource_accounting.created(
-        { kind: "texture", category: "resident", owner: "GI/neutral", label, bytes: 8 }, value));
+        { kind: "texture", category: "resident", owner: "GI/neutral", label, bytes }, value));
       return value;
     };
-    this.neutral = texture("GI/neutral indirect diffuse");
+    this.neutralSh0 = texture("GI/neutral probe SH0", "rgba32uint", 16);
+    this.neutralSh1 = texture("GI/neutral probe SH1", "rgba32uint", 16);
+    this.neutralMeta = texture("GI/neutral probe meta", "rgba16float", 8);
     const weak = new WeakRef(this);
     void device.lost.then(() => weak.deref()?.retire(Promise.resolve()));
   }
 
-  private readonly neutral: GPUTexture;
+  private readonly neutralSh0: GPUTexture;
+  private readonly neutralSh1: GPUTexture;
+  private readonly neutralMeta: GPUTexture;
 
   get profile(): GlobalIlluminationSettings["profile"] {
     return this.settings.profile;
@@ -258,9 +262,9 @@ export class GiRenderer {
       owner: this,
       command: input.command,
       active: false,
-      diffuse: this.neutral,
-      visibility: this.neutral,
-      identity: null,
+      diffuse: this.neutralSh0,
+      visibility: this.neutralSh1,
+      identity: this.neutralMeta,
       serial: input.frameIndex,
       primary,
       resetHistory: input.resetHistory,
@@ -543,7 +547,9 @@ export class GiRenderer {
       materialLease?.release();
       await worldSdf?.retire();
       await surfaceCache?.retire();
-      this.neutral.destroy();
+      this.neutralSh0.destroy();
+      this.neutralSh1.destroy();
+      this.neutralMeta.destroy();
       for (const handle of this.handles) this.graphics.resource_accounting.destroyed(handle);
     };
     this.retirement = fence.then(destroy, destroy).then(() => undefined, () => undefined);

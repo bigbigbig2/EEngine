@@ -127,7 +127,9 @@ export async function runGiSdfTraceSponzaGpu() {
     if (state === null) {
       result.failures.push("GI world state (lease generation + worldSdf) never became available");
       result.passed = false;
-      return result;
+      const failure = new Error(`gi-sdf-trace-sponza failed:\n- ${result.failures.join("\n- ")}`);
+      failure.oracleSummary = result;
+      throw failure;
     }
     const diagnostics = state.worldSdf.diagnostics;
     result.cpuMirrorScan = { fineMirrorComposed: diagnostics.fineMirrorComposed, coarseMirrorComposed: diagnostics.coarseMirrorComposed };
@@ -230,11 +232,12 @@ export async function runGiSdfTraceSponzaGpu() {
               const perLayer = atlasGrid * atlasGrid;
               const layer = Math.floor(entry / perLayer);
               const local = entry % perLayer;
-              const originX = (local % atlasGrid) * tileBrixels, originY = Math.floor(local / atlasGrid) * tileBrixels, originZ = layer * tileBrixels;
+              const packedTileX = tileBrixels / 4;
+              const originX = (local % atlasGrid) * packedTileX, originY = Math.floor(local / atlasGrid) * tileBrixels, originZ = layer * tileBrixels;
               const span = level.voxel * 7;
               const pageOrigin = page.map((v) => v * span);
               const nearest = [0, 1, 2].map((axis) => Math.min(7, Math.max(0, Math.round((point[axis] - pageOrigin[axis]) / level.voxel))));
-              const texel = [originX + nearest[0], originY + nearest[1], originZ + nearest[2]];
+              const texel = [originX + (nearest[0] >> 2), originY + nearest[1], originZ + nearest[2]];
               const readback = device.createBuffer({ label: "xval atlas readback", size: 256, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
               const encoder = device.createCommandEncoder();
               encoder.copyTextureToBuffer({ texture: level.atlas, origin: { x: texel[0], y: texel[1], z: texel[2] } },
@@ -242,7 +245,7 @@ export async function runGiSdfTraceSponzaGpu() {
               device.queue.submit([encoder.finish()]);
               await device.queue.onSubmittedWorkDone();
               await readback.mapAsync(GPUMapMode.READ);
-              const quantized = new Uint32Array(readback.getMappedRange())[0] & 255;
+              const quantized = (new Uint32Array(readback.getMappedRange())[0] >>> ((nearest[0] & 3) * 8)) & 255;
               readback.unmap(); readback.destroy();
               const samplePosition = [0, 1, 2].map((axis) => pageOrigin[axis] + nearest[axis] * level.voxel);
               const sampleDistance = Math.hypot(...point.map((v, axis) => v - samplePosition[axis]));

@@ -74,18 +74,11 @@ test("GI D is one bilateral read without provenance or repeated pi/AO; blends wi
     finalPixel: true,
     globalIllumination: true
   });
-  assert.match(descriptor.source, /let gi = native_gi_irradiance\(pixel, view_depth\);/);
-  // GI world V4: D and diffuse IBL x probe sky visibility blend by probe confidence
-  // (visibility a); an unsupported texel (gi.a = 0) keeps the occluded IBL only.
-  // R3 S3: every visibility channel comes from the one depth-matched texel that also
-  // gives the sky visibility (r), never from an unmatched pixel >> 1 texel.
-  assert.match(descriptor.source, /let gi_visibility = native_gi_visibility_texel\(pixel, view_depth\);\s+let gi_sky = gi_visibility.r;/);
-  assert.match(
-    descriptor.source,
-    /let gi_weight = select\(0.0, mix\(NATIVE_GI_FRESH_WEIGHT, 1.0, saturate\(gi_visibility.a\)\), gi.a > 0.0\);/
-  );
-  assert.match(descriptor.source, /return NATIVE_GI_REACTIVE \* native_gi_visibility_texel\(pixel, view_depth\).g;/);
-  assert.doesNotMatch(descriptor.source, /native_gi_visibility_channels|native_gi_sky_visibility/);
+  assert.match(descriptor.source, /let gi_probe = native_gi_sample\(pixel, view_depth, normal\);/);
+  assert.match(descriptor.source, /let gi_visibility = gi_probe.visibility;\s+let gi_sky = gi_visibility.r;/);
+  assert.match(descriptor.source, /return NATIVE_GI_REACTIVE \* native_gi_sample\(pixel, view_depth, guide_normal\).visibility.g;/);
+  assert.match(descriptor.source, /fn native_gi_eval_sh_l1_channel\(sh: vec4f, dir_n: vec3f\) -> f32/);
+  assert.doesNotMatch(descriptor.source, /native_gi_visibility_channels|native_gi_sky_visibility|native_gi_widened/);
   assert.match(
     descriptor.source,
     /mix\(irradiance \* material.diffuse \* RECIPROCAL_PI \* diffuse_ao \* gi_sky,\s+gi.rgb \* material.diffuse \* occlusion.material_visibility \* gi_contact, gi_weight\)/
@@ -95,11 +88,10 @@ test("GI D is one bilateral read without provenance or repeated pi/AO; blends wi
     descriptor.source,
     /let gi_contact = mix\(vec3f\(1.0\), native_diffuse_multi_bounce\(occlusion.screen_visibility, material.diffuse\), saturate\(bitcast<f32>\(settings.source_payload.y\)\)\);/
   );
-  // Last-resort widened search before the unoccluded IBL fallback.
-  assert.match(descriptor.source, /fn native_gi_widened\(base: vec2i, view_depth: f32, size: vec2i\) -> vec4f/);
-  assert.match(descriptor.source, /fn native_gi_irradiance\(pixel: vec2u, view_depth: f32\) -> vec4f/);
   assert.doesNotMatch(descriptor.source, /scgi_|SCGI_|gi \* material.diffuse \* RECIPROCAL_PI/);
-  assert.ok(descriptor.groups[1].some((entry) => entry.binding === 17 && entry.texture));
+  assert.ok(descriptor.groups[1].some((entry) => entry.binding === 17 && entry.texture?.sampleType === "uint"));
+  assert.ok(descriptor.groups[1].some((entry) => entry.binding === 18 && entry.texture?.sampleType === "uint"));
+  assert.ok(descriptor.groups[1].some((entry) => entry.binding === 19 && entry.texture?.sampleType === "unfilterable-float"));
 });
 
 test("native Surface consumes the graph compiler's base and coat Product direction validity outputs", () => {

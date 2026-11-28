@@ -191,8 +191,8 @@ World 不读 View 的产物；它只读 View 写入的 cell 需求（创建、�
 1. **放置。** 内部分辨率按 `P`（performance 32 px / quality 16 px）划分 tile。每个 tile 在有效 winner 像素中按每帧旋转的确定性序列选一个，用 `gi_view_read_winner`（`gi_view_receiver.ts:59`）得到世界位置和几何法线；没有 winner（天空）的 tile 记为无效 probe。1080p 下 performance 档 60×34 = 2,040 个 probe，quality 档 120×68 = 8,160 个。
 2. **射线。** 每 probe 每帧 `R_probe = 8` 条，半球均匀分层（2×4），按蓝噪声逐帧旋转。蓝噪声复用 SSSR 的 `blue-noise.bin`，起点沿法线偏移 1 个 fine 体素。
 3. **追踪链。**
-   - 先走屏幕 HiZ：使用共享的 `sssr_march`，加厚度判定。屏幕命中时，由命中像素的深度重建位置，由 4 邻域深度差分出法线，然后查 cell。
-   - 出屏，或厚度判定失败（射线从物体背后穿过）时，从离开点回退一小段，交给 SDF 继续追。
+   - 拆分为两阶段 Dispatch（避免单 kernel VGPR 溢出与 warp 分化）：Pass A 走专用 `gi_screen_trace`（基于共享 `NearestDepthPyramid`，显式处理 Reverse-Z 下 `direction.z > 0` 朝相机射线，避免前景背面假命中）+ subgroup compact 写出 miss 队列；Pass B 用 indirect dispatch 仅对 miss 射线执行 `gi_world_trace` + `gi_world_radiance`。
+   - 屏幕命中时，由命中像素的深度重建位置，由 4 邻域深度差分出法线，然后查 cell；出屏、背面或厚度判定失败时，从最后安全点（而非盲目 `t_hit - 0.1 m`）交给 SDF 继续追。
    - SDF 命中则查 cell；逃逸则取环境辐亮度，并计入天空可见度；Unknown 或 cell 未就绪则不计入这个样本。
    - 不读相机 HDR（见 §7 决策点）。
 4. **累积。**
@@ -210,9 +210,9 @@ World 不读 View 的产物；它只读 View 写入的 cell 需求（创建、�
 | 18 | `rgba32uint` | SH-L1 后 4 个系数，加天空可见度、置信度、reactivity（f16 打包） |
 | 19 | `rgba16float` | probe 法线（八面体）、视深、有效位 |
 
-- **漫反射。** 对像素所在 probe 网格位置取 2×2 个 probe 双线性插值，权重再乘平面距离（容差随视深缩放）和法线相似度。权重和太小时扩到 4×4 一次；仍不足则置信度为 0。用材质着色法线（含法线贴图）求 SH 辐照度，得到 `E`，`D = E/π`。
+- **漫反射与单次采样。** `NativeSurface` 通过单次 `native_gi_sample` 完成 2×2 probe 插值并按像素缓存供 `seed_surface` 与 `native_environment` 共享（零重复查询）：先读 binding 19（8 B）做深度/法线权重剪枝，被拒绝的 probe 跳过 binding 17/18（32 B）读取；边缘空洞填充前置到低分辨率 probe 空间滤波 Pass，不在 full-rate `NativeSurface` 内做 4×4 回退。SH-L1 采用 Geomerics/Sloan 非负能量守恒重构（消除强反弹负瓣振铃并保持法线贴图对比度），得到 `D = E/π`。
   `diffuse = mix(IBL · AO · sky, D · albedo · materialVisibility · contact, confidence)`：`sky` 是 probe 的真实天空可见度，`contact` 沿用 `contactOcclusion` 设置的屏幕 AO 调制。
-- **镜面与 SSSR。** `native_gi_specular` 改用真实的 `sky`。base/coat 的环境近似，与传给 SSSR 的 baseline 保持同源、同权重。
+- **镜面与 SSSR。** `native_gi_specular` 改用真实的 `sky`，并对被遮蔽部分沿反射方向 `R` 用同一组 SH-L1 求值；base/coat 的环境近似与传给 SSSR 的 baseline 保持同源、同权重。绑定 19 纳入 FrameGraph 显式读写依赖。
 - **TemporalSeed。** 每个表面读 probe 的 reactivity，不再用全局 reset 标志。
 - **中性与关闭。** 没有 GI 产品时绑定 1×1 中性纹理（`sky = 1`、`confidence = 0`）。运行时开关不重编译材质程序，沿用现有中性路径。
 
@@ -241,7 +241,7 @@ World 不读 View 的产物；它只读 View 写入的 cell 需求（创建、�
 | `U_cells` / `N_birth`（冷启动） | 4,096 / 1,024（2,048） | 8,192 / 2,048（4,096） |
 | `B_compose` / `K_compose` | 256 / **64**（G1 实测校准，原 16） | 512 / **64** |
 
-G1 首次实测校准（1650 Ti，2026-11-28，见[实测](../performance/gi.md)）：`K_compose` 由 16 校准为 64（避免 Sponza coarse 砖候选溢出）；世界 SDF 命中阈值校准为 `0.6 × voxel`（补偿资产→世界双网格无符号 SDF 三线性重采样的 Jensen 下限），表面缓存更新射线偏移校准为 `0.15 m`；因核心 WebGPU 不支持 `r8uint` 可写存储纹理，图集实作采用 `r32uint`（低 8 位存距离、bit 8 存空砖跳过标记），细/粗两级各自独立图集。其余 G2 相关初值留待 G2 首测校准。
+G1 首次实测校准（1650 Ti，2026-11-28，见[实测](../performance/gi.md)）：`K_compose` 由 16 校准为 64（避免 Sponza coarse 砖候选溢出）；世界 SDF 命中阈值校准为 `0.6 × voxel`（补偿资产→世界双网格无符号 SDF 三线性重采样的 Jensen 下限），表面缓存更新射线偏移校准为 `0.15 m`；因核心 WebGPU 不支持 `r8uint` 可写存储纹理，图集采用 X 维 4× 位打包的 `r32uint`（`64×256×96`，每 texel 存 4 个 8-bit 体素；非空砖钳位 `0..254`，全空砖写 `0xffffffffu` 作为整砖跳过标记），细/粗两级图集总计 `12.00 MiB`（较未打包 `48.00 MiB` 省 `36.00 MiB`，G1 全量显存回落至约 `60.75 MiB`）；Surface Cache 哈希查找在命中点切平面内施加 `±0.5 cell` 确定性抖动（法线方向 0 偏移）。其余 G2 相关初值留待 G2 首测校准。
 
 ## 4. 成本与能力
 
@@ -249,19 +249,19 @@ G1 首次实测校准（1650 Ti，2026-11-28，见[实测](../performance/gi.md)
 
 | 项 | performance（G1 实测校准） | quality（推算） |
 | --- | ---: | ---: |
-| SDF 图集 + 页表（core WebGPU `r32uint` 双级独立图集，原推算 `r8unorm` 8.1 MiB） | **48.00 MiB（实测）** | 96 MiB（若升 `r8unorm` 降回 16.2 MiB） |
+| SDF 图集 + 页表（core WebGPU `r32uint` X 维 4× 打包双级独立图集） | **12.00 MiB（实测，原未打包 48.00）** | 24 MiB（X 维 4× 打包） |
 | 资产 SDF 页池与目录（同源页去重，上限 48 MiB；Sponza 实测 `worldSdfDirectoryAndTablesMiB`） | **22.08 MiB（实测）** | ≤ 32 MiB |
 | 缓存 + 诞生/更新队列与暂存（`GI/surface cache` + `GI/exact trace`） | **13.21 MiB（实测）** | ≈ 26 MiB |
 | 精确查询租约（`GI/query candidate`，Sponza 实测） | **13.43 MiB（实测）** | ≈ 18 MiB |
 | 屏幕 probe（3 纹理 + history）× View（G2 待测） | ≈ 0.3 MiB | ≈ 1.2 MiB |
-| **合计（G1 实测不含 G2 probe）** | **96.75 MiB（实测）** | **≈ 93–173 MiB** |
+| **合计（G1+G2 前置优化实测不含 G2 probe）** | **60.75 MiB（实测）** | **≈ 101 MiB** |
 
 ### 4.2 每帧 GPU 工作（推算，1080p，Sponza 量级）
 
 单价依据：
 
 - 屏幕步进：旧链 146,880 条屏幕射线耗时 0.35–0.71 ms，约 2.5–5 ns/条（旧实测 2.2f / P2）。
-- SDF：旧实现约 245 ns/条；原假设 1650 Ti 约 150 ns/条，**G1 实测 1650 Ti 为 `19.57 ns/条`**（mean 8.38 步、p95 17 步、0 例超限；World 整层稳态 `0.37 ms` / 漫游 `0.41 ms`，`coarseRayShare = 1.33%`，见[实测](../performance/gi.md)）。
+- SDF：旧实现约 245 ns/条；原假设 1650 Ti 约 150 ns/条，**实测 1650 Ti 为 `19.24 ns/条`**（fine-only `18.21 ns/条`，mean 8.39 步、p95 17 步、0 例超限；World 整层稳态 `0.33 ms` / 漫游 `0.40 ms`，`coarseRayShare = 1.33%`，见[实测](../performance/gi.md)）。
 - 精确射线：约 0.5 µs/条。
 - 屏幕未命中率：按旧链直方图约 45%。
 

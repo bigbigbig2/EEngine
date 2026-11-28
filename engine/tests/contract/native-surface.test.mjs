@@ -554,7 +554,8 @@ test("Product native programs close only their geometry and enabled GI consumers
   assert.match(native, /fn native_recover_winner/);
   assert.doesNotMatch(native, /fn geometry_complete_attributes/);
   const gi = nativeSurfaceDescriptor(program, [], { ...profile, globalIllumination: true }).source;
-  assert.match(gi, /textureLoad\(native_gi_diffuse/);
+  assert.match(gi, /textureLoad\(native_gi_meta/);
+  assert.match(gi, /textureLoad\(native_gi_sh0/);
   assert.doesNotMatch(gi, /scgi_native_source/);
   const noLocal = nativeSurfaceDescriptor(program, [], { ...profile, localLights: false });
   assert.doesNotMatch(noLocal.source, /fn shade_standard_material_direct/);

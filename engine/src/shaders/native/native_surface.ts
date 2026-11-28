@@ -204,177 +204,156 @@ fn native_gi_debug(ibl_incident: vec3f, gi: vec4f, gi_visibility: vec4f, gi_scal
 `;
 
 /**
- * Consumer of FrameProgram `indirect-diffuse` (scheme S GI D, rgba16float:
- * rgb = diffuse irradiance / pi, a = linear view depth, a = 0 unsupported).
- * A half-extent D is bilaterally upsampled: bilinear weights x depth similarity
- * of the four nearest texels, falling back to the nearest-depth texel at depth
- * edges. Returns a = 0 when no texel is valid; a 1x1 neutral D (GI not yet
- * live) is always unsupported.
+ * Consumer of FrameProgram `indirect-diffuse` (design §3.4 / anchor A6):
+ *   binding 17 (`rgba32uint`): SH-L1 first 8 f16 coeffs (R: L0,L1x,L1y,L1z; G: L0,L1x,L1y,L1z)
+ *   binding 18 (`rgba32uint`): SH-L1 last 4 f16 coeffs (B: L0,L1x,L1y,L1z) + skyVis, confidence, reactivity, flags
+ *   binding 19 (`rgba16float`): probe octahedral normal (rg), linear view depth (b), valid bit (a)
+ * Single-pass 2x2 gather with binding-19 early pruning (skips 32 B SH reads on rejected
+ * probes), cached per-pixel across `seed_surface` and `native_environment`, and evaluated
+ * with Geomerics/Sloan non-negative energy-conserving SH-L1 reconstruction (no ringing).
  */
 const NATIVE_GI_DIFFUSE_WGSL = /* wgsl */ `
-@group(1) @binding(17) var native_gi_diffuse: texture_2d<f32>;
-@group(1) @binding(18) var native_gi_visibility: texture_2d<f32>;
-@group(1) @binding(19) var native_gi_identity: texture_2d<u32>;
-var<private> native_gi_receiver_key: vec2u;
+@group(1) @binding(17) var native_gi_sh0: texture_2d<u32>;
+@group(1) @binding(18) var native_gi_sh1: texture_2d<u32>;
+@group(1) @binding(19) var native_gi_meta: texture_2d<f32>;
 
-fn native_gi_world_tile(pixel: vec2u, view_depth: f32) -> vec2i {
-  let size = vec2i(textureDimensions(native_gi_identity));
-  let base = min(vec2i(pixel >> vec2u(1u)), size - vec2i(1));
-  let delta = select(vec2i(-1), vec2i(1), (pixel & vec2u(1u)) != vec2u(0u));
-  let candidates = array<vec2i, 4>(base, base + vec2i(delta.x, 0), base + vec2i(0, delta.y), base + delta);
-  var selected = vec2i(-1);
-  var smallest = 0.05;
-  for (var index = 0u; index < 4u; index++) {
-    let point = candidates[index];
-    if any(point < vec2i(0)) || any(point >= size) || any(textureLoad(native_gi_identity, point, 0).xy != native_gi_receiver_key) {
-      continue;
-    }
-    let depth = textureLoad(native_gi_diffuse, point, 0).a;
-    let relative = abs(view_depth - depth) / max(0.001, view_depth);
-    if depth > 0.0 && relative < smallest {
-      smallest = relative;
-      selected = point;
-    }
-  }
-  return selected;
+struct NativeGiProbe {
+  sh_r: vec4f,
+  sh_g: vec4f,
+  sh_b: vec4f,
+  visibility: vec4f,
+  valid: f32,
 }
 
-// Cosine-weighted sky visibility of the GI screen probes (W6 R2); 1 when GI has
-// no estimate (neutral texture, world fallback, sky pixels). A half-extent
-// texel is chosen by the same depth match as D (its a = view depth), so a thin
-// edge pixel never inherits a sky / background texel's unoccluded 1.
-// R3 S3: all four channels come from that one depth-matched texel, so the
-// reactivity (g), cache share (b) and probe confidence (a) of a thin edge pixel
-// match the surface whose r it uses.
-fn native_gi_visibility_texel(pixel: vec2u, view_depth: f32) -> vec4f {
-  if (settings.source_payload.x & 2u) != 0u {
-    let tile = native_gi_world_tile(pixel, view_depth);
-    if tile.x >= 0 { return textureLoad(native_gi_visibility, tile, 0); }
-    return vec4f(1.0, 0.0, 0.0, 0.0);
+var<private> native_gi_cached_probe: NativeGiProbe;
+var<private> native_gi_probe_ready: bool = false;
+
+// GI history rejection as TAA reactivity.
+const NATIVE_GI_REACTIVE: f32 = 0.25;
+// Weight of D at probe confidence 0 (the rest is occluded diffuse IBL).
+const NATIVE_GI_FRESH_WEIGHT: f32 = 0.5;
+
+fn native_gi_oct_decode(e: vec2f) -> vec3f {
+  var v = vec3f(e.xy, 1.0 - abs(e.x) - abs(e.y));
+  if v.z < 0.0 {
+    let s = select(vec2f(-1.0), vec2f(1.0), v.xy >= vec2f(0.0));
+    v = vec3f((1.0 - abs(v.yx)) * s, v.z);
   }
-  let size = vec2i(textureDimensions(native_gi_visibility));
-  if (size.x <= 1) {
-    return vec4f(1.0, 0.0, 0.0, 1.0);
+  return normalize(v);
+}
+
+// Geomerics/Sloan non-negative, energy-conserving SH-L1 irradiance reconstruction:
+// eliminates negative-lobe ringing under high-contrast bounce while sharpening normal-map response.
+fn native_gi_eval_sh_l1_channel(sh: vec4f, dir_n: vec3f) -> f32 {
+  let l0 = sh.x;
+  if l0 <= 1e-6 {
+    return 0.0;
   }
-  if (u32(size.x) >= settings.dimensions.x) {
-    return textureLoad(native_gi_visibility, min(vec2i(pixel), size - vec2i(1)), 0);
+  let l1 = sh.yzw;
+  let len = length(l1);
+  let r = min(len / l0, 1.0);
+  if r <= 1e-5 {
+    return l0;
   }
-  let base = vec2i(floor((vec2f(pixel) + 0.5) * 0.5 - 0.5));
-  var best_at = min(vec2i(pixel >> vec2u(1u)), size - vec2i(1));
-  var best_error = 3.0e38;
+  let dir = l1 / len;
+  let q = 0.5 * (1.0 + dot(dir, dir_n));
+  let p = 1.0 + 2.0 * r;
+  let a = (1.0 - r) / (1.0 + r);
+  return l0 * (a + (1.0 - a) * (p + 1.0) * pow(max(q, 0.0), p));
+}
+
+fn native_gi_eval_sh_l1(probe: NativeGiProbe, dir_n: vec3f) -> vec3f {
+  return vec3f(
+    native_gi_eval_sh_l1_channel(probe.sh_r, dir_n),
+    native_gi_eval_sh_l1_channel(probe.sh_g, dir_n),
+    native_gi_eval_sh_l1_channel(probe.sh_b, dir_n)
+  );
+}
+
+fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> NativeGiProbe {
+  if native_gi_probe_ready {
+    return native_gi_cached_probe;
+  }
+  var result: NativeGiProbe;
+  result.visibility = vec4f(1.0, 0.0, 0.0, 0.0);
+  result.valid = 0.0;
+  let size = vec2i(textureDimensions(native_gi_meta));
+  if size.x <= 1 {
+    native_gi_cached_probe = result;
+    native_gi_probe_ready = true;
+    return result;
+  }
+  let has_normal = dot(guide_normal, guide_normal) > 0.5;
+  let grid = (vec2f(pixel) + 0.5) * (vec2f(size) / max(vec2f(settings.dimensions.xy), vec2f(1.0))) - 0.5;
+  let base = vec2i(floor(grid));
+  let fraction = grid - floor(grid);
+  var sh_r = vec4f(0.0);
+  var sh_g = vec4f(0.0);
+  var sh_b = vec4f(0.0);
+  var vis = vec4f(0.0);
+  var total = 0.0;
   for (var y = 0; y <= 1; y++) {
     for (var x = 0; x <= 1; x++) {
       let at = clamp(base + vec2i(x, y), vec2i(0), size - vec2i(1));
-      let depth = textureLoad(native_gi_diffuse, at, 0).a;
-      if (depth <= 0.0) {
+      // Prune first using lightweight binding 19 (8 B); skip 32 B SH reads on rejected probes.
+      let probe_meta = textureLoad(native_gi_meta, at, 0);
+      if probe_meta.a <= 0.0 || probe_meta.b <= 0.0 {
         continue;
       }
-      let relative = abs(depth - view_depth) / max(view_depth, 1e-3);
-      if (relative < best_error) {
-        best_error = relative;
-        best_at = at;
-      }
-    }
-  }
-  return textureLoad(native_gi_visibility, best_at, 0);
-}
-
-// GI history rejection (W6 R3) as TAA reactivity: lets TAA follow D where GI
-// itself restarted, without dropping TAA history. W7 P1-3: 0.5 -> 0.25; at 0.5 the
-// TAA history stopped averaging exactly where the restarted D is noisiest.
-const NATIVE_GI_REACTIVE: f32 = 0.25;
-
-// GI world V4: weight of D at probe confidence 0 (the rest is occluded diffuse IBL).
-const NATIVE_GI_FRESH_WEIGHT: f32 = 0.5;
-// Visibility texel channels: r sky visibility, g GI reactivity, b packed
-// brick-cache ray share and pixel history length, a probe confidence.
-fn native_gi_reactive(pixel: vec2u, position: vec3f) -> f32 {
-  let view_depth = max(-(settings.view_matrix * vec4f(position, 1.0)).z, 1e-4);
-  return NATIVE_GI_REACTIVE * native_gi_visibility_texel(pixel, view_depth).g;
-}
-
-// Environment specular behind GI occlusion (W6 R2): Lagarde specular occlusion
-// with the probe sky visibility; the occluded part of the lobe sees the local
-// indirect radiance, approximated by D (E / pi, the mean incident radiance).
-fn native_gi_specular(environment: vec3f, gi: vec4f, visibility: f32, n_dot_v: f32, roughness: f32) -> vec3f {
-  if (gi.a <= 0.0) {
-    return environment;
-  }
-  let occlusion = saturate(pow(n_dot_v + visibility, exp2(-16.0 * roughness - 1.0)) - 1.0 + visibility);
-  return mix(gi.rgb, environment, occlusion);
-}
-
-fn native_gi_irradiance(pixel: vec2u, view_depth: f32) -> vec4f {
-  if (settings.source_payload.x & 2u) != 0u {
-    let tile = native_gi_world_tile(pixel, view_depth);
-    if tile.x >= 0 { return vec4f(textureLoad(native_gi_diffuse, tile, 0).rgb, 1.0); }
-    return vec4f(0.0);
-  }
-  let size = vec2i(textureDimensions(native_gi_diffuse));
-  if (size.x <= 1) {
-    return vec4f(0.0);
-  }
-  if (u32(size.x) >= settings.dimensions.x) {
-    let texel = textureLoad(native_gi_diffuse, min(vec2i(pixel), size - vec2i(1)), 0);
-    if (texel.a > 0.0) {
-      return vec4f(texel.rgb, 1.0);
-    }
-    return native_gi_widened(vec2i(pixel), view_depth, size);
-  }
-  let grid = (vec2f(pixel) + 0.5) * 0.5 - 0.5;
-  let base = vec2i(floor(grid));
-  let fraction = grid - floor(grid);
-  var sum = vec3f(0.0);
-  var total = 0.0;
-  var nearest = vec4f(0.0);
-  var nearest_error = 3.0e38;
-  for (var y = 0; y <= 1; y++) {
-    for (var x = 0; x <= 1; x++) {
-      let texel = textureLoad(native_gi_diffuse, clamp(base + vec2i(x, y), vec2i(0), size - vec2i(1)), 0);
-      if (texel.a <= 0.0) {
-        continue;
-      }
-      let relative = abs(texel.a - view_depth) / max(view_depth, 1e-3);
-      if (relative < nearest_error) {
-        nearest_error = relative;
-        nearest = vec4f(texel.rgb, 1.0);
+      let relative = abs(probe_meta.b - view_depth) / max(view_depth, 1e-3);
+      let depth_weight = exp(-relative * 20.0);
+      var normal_weight = 1.0;
+      if has_normal {
+        let probe_n = native_gi_oct_decode(probe_meta.xy);
+        normal_weight = pow(max(dot(probe_n, guide_normal), 0.0), 4.0);
       }
       let bilinear = select(1.0 - fraction.x, fraction.x, x == 1) * select(1.0 - fraction.y, fraction.y, y == 1);
-      let weight = max(bilinear, 0.01) * exp(-relative * 50.0);
-      sum += texel.rgb * weight;
+      let weight = max(bilinear, 0.01) * depth_weight * normal_weight;
+      if weight < 1e-4 {
+        continue;
+      }
+      let raw0 = textureLoad(native_gi_sh0, at, 0);
+      let raw1 = textureLoad(native_gi_sh1, at, 0);
+      let p_r = vec4f(unpack2x16float(raw0.x), unpack2x16float(raw0.y));
+      let p_g = vec4f(unpack2x16float(raw0.z), unpack2x16float(raw0.w));
+      let p_b = vec4f(unpack2x16float(raw1.x), unpack2x16float(raw1.y));
+      let sky_conf = unpack2x16float(raw1.z);
+      let react_flags = unpack2x16float(raw1.w);
+      sh_r += p_r * weight;
+      sh_g += p_g * weight;
+      sh_b += p_b * weight;
+      vis += vec4f(sky_conf.x, react_flags.x, react_flags.y, sky_conf.y) * weight;
       total += weight;
     }
   }
-  // Depth discontinuity: nearest-depth texel (a = 0 only when none is valid).
-  if (total < 1e-4) {
-    if (nearest.a > 0.0) {
-      return nearest;
-    }
-    // Last-resort widening before the unoccluded sky-IBL fallback: like the
-    // per-ray screen -> world -> sky hierarchy, a pixel keeps GI from a nearby
-    // same-depth texel (4x4) rather than dropping to unshadowed sky light.
-    return native_gi_widened(base, view_depth, size);
+  if total >= 1e-4 {
+    let inv = 1.0 / total;
+    result.sh_r = sh_r * inv;
+    result.sh_g = sh_g * inv;
+    result.sh_b = sh_b * inv;
+    result.visibility = vis * inv;
+    result.valid = 1.0;
   }
-  return vec4f(sum / total, 1.0);
+  native_gi_cached_probe = result;
+  native_gi_probe_ready = true;
+  return result;
 }
 
-fn native_gi_widened(base: vec2i, view_depth: f32, size: vec2i) -> vec4f {
-  var best = vec4f(0.0);
-  var best_error = 0.1;
-  for (var y = -1; y <= 2; y++) {
-    for (var x = -1; x <= 2; x++) {
-      let texel = textureLoad(native_gi_diffuse, clamp(base + vec2i(x, y), vec2i(0), size - vec2i(1)), 0);
-      if (texel.a <= 0.0) {
-        continue;
-      }
-      let relative = abs(texel.a - view_depth) / max(view_depth, 1e-3);
-      if (relative < best_error) {
-        best_error = relative;
-        best = vec4f(texel.rgb, 1.0);
-      }
-    }
+fn native_gi_reactive(pixel: vec2u, position: vec3f, guide_normal: vec3f) -> f32 {
+  let view_depth = max(-(settings.view_matrix * vec4f(position, 1.0)).z, 1e-4);
+  return NATIVE_GI_REACTIVE * native_gi_sample(pixel, view_depth, guide_normal).visibility.g;
+}
+
+// Environment specular behind GI occlusion: Lagarde specular occlusion with probe sky
+// visibility; the occluded lobe evaluates the probe SH-L1 along the reflection direction R.
+fn native_gi_specular(environment: vec3f, probe: NativeGiProbe, reflection_dir: vec3f, n_dot_v: f32, roughness: f32) -> vec3f {
+  if probe.valid <= 0.0 {
+    return environment;
   }
-  return best;
+  let visibility = probe.visibility.r;
+  let local_radiance = native_gi_eval_sh_l1(probe, reflection_dir);
+  let occlusion = saturate(pow(n_dot_v + visibility, exp2(-16.0 * roughness - 1.0)) - 1.0 + visibility);
+  return mix(local_radiance, environment, occlusion);
 }
 `;
 const SURFACE_GRAPHS = new WeakMap<CompiledAppearanceGraph, Map<string, CompiledAppearanceGraph>>();
@@ -566,7 +545,7 @@ export function nativeSurfaceBindingGroups(
         : [texture(11, profile.ambientOcclusion === "directional" ? "uint" : "float")])
     );
     if (profile.finalPixel && profile.globalIllumination) {
-      lighting.push(texture(17, "unfilterable-float"), texture(18, "unfilterable-float"), texture(19, "uint"));
+      lighting.push(texture(17, "uint"), texture(18, "uint"), texture(19, "unfilterable-float"));
     }
   }
   if (profile.unlit && profile.finalPixel) {
@@ -803,10 +782,10 @@ fn native_environment(material: StandardMaterial, normal: vec3f, direction: vec3
       : ""
   }
   let irradiance = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, diffuse_direction, 0u);
-  ${gi ? "let gi = native_gi_irradiance(pixel, view_depth);\n  let gi_visibility = native_gi_visibility_texel(pixel, view_depth);\n  let gi_sky = gi_visibility.r;" : ""}
+  ${gi ? "let gi_probe = native_gi_sample(pixel, view_depth, normal);\n  let gi = vec4f(select(vec3f(0.0), native_gi_eval_sh_l1(gi_probe, normal), gi_probe.valid > 0.0), gi_probe.valid);\n  let gi_visibility = gi_probe.visibility;\n  let gi_sky = gi_visibility.r;" : ""}
   let reflection = reflect(-direction, normal);
   let environment_radiance = sample_native_environment_atlas(environment_specular, environment_sampler, reflection, material.roughness);
-  let radiance = ${gi ? "native_gi_specular(environment_radiance, gi, gi_sky, saturate(dot(normal, direction)), material.roughness)" : "environment_radiance"};
+  let radiance = ${gi ? "native_gi_specular(environment_radiance, gi_probe, reflection, saturate(dot(normal, direction)), material.roughness)" : "environment_radiance"};
   let dfg = sample_environment_dfg(environment_dfg, environment_sampler, saturate(dot(normal, direction)), material.roughness);
   let ao = occlusion.effective_visibility;
   let diffuse_ao = native_diffuse_multi_bounce(ao, material.diffuse);
@@ -821,8 +800,9 @@ fn native_environment(material: StandardMaterial, normal: vec3f, direction: vec3
     let coat_fresnel = environment_clearcoat_fresnel(dot(material.coatNormal, direction), material.coatFactor);
     base_attenuation = 1.0 - coat_fresnel;
     coat_response = coat_fresnel;
+    let coat_reflection = reflect(-direction, material.coatNormal);
     coat_radiance = ${gi ? "native_gi_specular(" : ""}sample_native_environment_atlas(environment_specular, environment_sampler,
-      reflect(-direction, material.coatNormal), material.coatRoughness)${gi ? ", gi, gi_sky, saturate(dot(material.coatNormal, direction)), material.coatRoughness)" : ""} * coat_fresnel;
+      coat_reflection, material.coatRoughness)${gi ? ", gi_probe, coat_reflection, saturate(dot(material.coatNormal, direction)), material.coatRoughness)" : ""} * coat_fresnel;
     coat_specular_ao = ${profile.ambientOcclusion === "directional" ? "eengine_specular_ao_cones(reflect(-direction, material.coatNormal), occlusion.bent_normal, ao, material.coatRoughness)" : "eengine_specular_ao_lagarde(dot(material.coatNormal, direction), ao, material.coatRoughness)"};
   }`
       : `let base_attenuation = 1.0;
@@ -1283,7 +1263,7 @@ ${normalDecl}${tangentDecl}${material}
   const seedSurfaceBlock = profile.finalPixel
     ? /* wgsl */ `seed_surface(pixel, resolved_position, settings.view_matrix, instance_source,
     work, entry, select(select(0.0, 1.0, (raster_flags & 1u) != 0u), 0.5,
-      (raster_flags & ${NATIVE_MATERIAL_HASHED_ALPHA_FLAG}u) != 0u), ${gi ? "native_gi_reactive(pixel, resolved_position)" : "0.0"});`
+      (raster_flags & ${NATIVE_MATERIAL_HASHED_ALPHA_FLAG}u) != 0u), ${gi ? `native_gi_reactive(pixel, resolved_position, ${streamed ? "resolved.world_plane.xyz" : "vec3f(0.0)"})` : "0.0"});`
     : "";
   const fastSurfaceVt = !profile.diagnostic;
   const evaluatorSource = program.virtualTextures
@@ -1465,7 +1445,6 @@ ${
     return;
   }
   let resolved_position = native_resolved_position_weighted(resolved, pixel, interpolation.weights);
-  ${gi ? "native_gi_receiver_key = lane_key;" : ""}
   ${
     streamed && profile.finalPixel
       ? `{

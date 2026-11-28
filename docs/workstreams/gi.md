@@ -17,7 +17,7 @@ verifies:
 
 - **路线已换，2026-11-28 用户批准。** GI 从"体积辐照场（B1）"改为"屏幕 probe 最终收集 + 世界表面辐亮度缓存 + 稀疏 SDF 追踪"。B0/B1 的设计、工作线、日志和实测已归档到 `docs/history/`（见[决策记录](#决策记录)）。
 - **代码现状。** B1 旧链已退役；G1 World 层（`GiWorldSdf`、`GiSurfaceCache`、`GiChangeSources` 与双共享入口 `gi_world_trace` / `gi_world_radiance`）已全部落地并通过 1650 Ti 实机硬门 1–4。View 端在 G2 落地前仍输出中性产品（画面等同 IBL）。
-- **G1 · World 光照层：已结项（全部 7 步完成，硬门 1–4 通过）。** 实测：4 项 GI 单测 19/19、`gi-sdf-trace` 100%、`gi-sdf-trace-sponza` 95.97%/96.26%/100%、`gi-surface-cache` 8/9（封闭漏光 `3.28e-7`）、`gi-toggle` 过、`gi-b1-lifecycle` 10/10、`world-stats.mjs` 测得 SDF `19.57 ns/条`、World 稳态 `0.37 ms` / 漫游 `0.41 ms`、显存 `96.75 MiB`。设计 §3.6/§4.1/§4.2 已校准，G3a-Q1 已核实入志，植被文档过时条目已同步。下一步进入 **G2 · View 收集与生产接入**。详见[实测](../performance/gi.md)与[日志](gi-log.md)。
+- **G1 · World 光照层：已结项（全部 7 步完成，硬门 1–4 通过，G2 前置内存与消费者协议优化已落地）。** 实测：7 项零基线错单测/合同测试 50/50（另 2 项合同测试 0 新增失败）、`gi-sdf-trace` 100%、`gi-sdf-trace-sponza` 95.97%/96.26%/100%、`gi-surface-cache` 8/9（封闭漏光 `1.12e-4`）、`gi-toggle` 过、`gi-b1-lifecycle` 10/10、`world-stats.mjs` 测得 SDF `19.24 ns/条`（fine `18.21 ns/条`）、World 稳态 `0.33 ms` / 漫游 `0.40 ms`、**总显存 `60.75 MiB`**（4× 打包净省 `36.00 MiB`）。设计 §3.3/§3.4/§3.6/§4.1/§4.2 已同步，G3a-Q1 已核实入志，植被文档过时条目已同步。下一步进入 **G2 · View 收集与生产接入**。详见[实测](../performance/gi.md)与[日志](gi-log.md)。
 
 ## 模块表
 

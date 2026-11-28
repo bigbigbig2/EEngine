@@ -280,25 +280,25 @@ export class NativeSurface {
       return this.neutralGi;
     }
     const diffuse = this.device.createTexture({
-      label: "NativeSurface/neutral GI diffuse",
+      label: "NativeSurface/neutral GI SH0",
+      size: [1, 1],
+      format: "rgba32uint",
+      usage: GPUTextureUsage.TEXTURE_BINDING
+    });
+    const visibility = this.device.createTexture({
+      label: "NativeSurface/neutral GI SH1",
+      size: [1, 1],
+      format: "rgba32uint",
+      usage: GPUTextureUsage.TEXTURE_BINDING
+    });
+    const identity = this.device.createTexture({
+      label: "NativeSurface/neutral GI meta",
       size: [1, 1],
       format: "rgba16float",
       usage: GPUTextureUsage.TEXTURE_BINDING
     });
-    const visibility = this.device.createTexture({
-      label: "NativeSurface/neutral GI visibility",
-      size: [1, 1],
-      format: "rgba8unorm",
-      usage: GPUTextureUsage.TEXTURE_BINDING
-    });
-    const identity = this.device.createTexture({
-      label: "NativeSurface/neutral GI identity",
-      size: [1, 1],
-      format: "rg32uint",
-      usage: GPUTextureUsage.TEXTURE_BINDING
-    });
-    this.track(diffuse, "texture", 8);
-    this.track(visibility, "texture", 4);
+    this.track(diffuse, "texture", 16);
+    this.track(visibility, "texture", 16);
     this.track(identity, "texture", 8);
     this.neutralGiTextures = [diffuse, visibility, identity];
     this.neutralGi = [
@@ -377,7 +377,7 @@ export class NativeSurface {
       (this.neutralSourceBuffers?.reduce((sum, buffer) => sum + buffer.size, 0) ?? 0) +
       (this.neutralEntries === null ? 0 : 4) +
       (this.neutralEnvironmentTexture === null ? 0 : 8) +
-      (this.neutralGiTextures === null ? 0 : 20);
+      (this.neutralGiTextures === null ? 0 : 40);
     for (const allocation of allocations) {
       total += allocation.width * allocation.height * Number(allocation.ownedHdr !== null) * 8;
       total += allocation.ownedDirectional ? allocation.width * allocation.height * 8 : 0;

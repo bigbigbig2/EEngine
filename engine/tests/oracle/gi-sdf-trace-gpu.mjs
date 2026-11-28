@@ -70,18 +70,37 @@ function fillBoxField(device, table, atlas, dim, voxel, half, atlasSlots) {
         const slot = nextSlot++;
         tableWords[slotIndex] = slot;
         const pageOrigin = [px * span, py * span, pz * span];
-        const originX = (slot % GI_WORLD_SDF_ATLAS_GRID) * GI_WORLD_SDF_TILE_BRIXELS;
+        const packedTileX = GI_WORLD_SDF_TILE_BRIXELS / 4;
+        const originX = (slot % GI_WORLD_SDF_ATLAS_GRID) * packedTileX;
         const originY = (Math.floor(slot / GI_WORLD_SDF_ATLAS_GRID) % GI_WORLD_SDF_ATLAS_GRID) * GI_WORLD_SDF_TILE_BRIXELS;
         const originZ = Math.floor(slot / (GI_WORLD_SDF_ATLAS_GRID * GI_WORLD_SDF_ATLAS_GRID)) * GI_WORLD_SDF_TILE_BRIXELS;
+        const tileVoxels = new Uint8Array(GI_WORLD_SDF_TILE_BRIXELS ** 3);
+        let tileEmpty = true;
         for (let lz = 0; lz < GI_WORLD_SDF_TILE_BRIXELS; lz++) {
           for (let ly = 0; ly < GI_WORLD_SDF_TILE_BRIXELS; ly++) {
             for (let lx = 0; lx < GI_WORLD_SDF_TILE_BRIXELS; lx++) {
               const point = [pageOrigin[0] + lx * voxel, pageOrigin[1] + ly * voxel, pageOrigin[2] + lz * voxel];
               const distance = boxDistance(point, half);
               const quantized = Math.round(Math.min(1, Math.max(0, distance / bandWorld)) * 255);
-              const texel = [(originX + lx), (originY + ly), (originZ + lz)];
-              const at = (texel[2] * atlasSlots.height + texel[1]) * atlasSlots.width + texel[0];
-              atlasWords[at] = quantized;
+              tileVoxels[(lz * GI_WORLD_SDF_TILE_BRIXELS + ly) * GI_WORLD_SDF_TILE_BRIXELS + lx] = quantized;
+              if (quantized < 255) tileEmpty = false;
+            }
+          }
+        }
+        for (let lz = 0; lz < GI_WORLD_SDF_TILE_BRIXELS; lz++) {
+          for (let ly = 0; ly < GI_WORLD_SDF_TILE_BRIXELS; ly++) {
+            for (let px4 = 0; px4 < packedTileX; px4++) {
+              let packed = 0xffffffff;
+              if (!tileEmpty) {
+                const base = (lz * GI_WORLD_SDF_TILE_BRIXELS + ly) * GI_WORLD_SDF_TILE_BRIXELS + px4 * 4;
+                const v0 = Math.min(tileVoxels[base], 254);
+                const v1 = Math.min(tileVoxels[base + 1], 254);
+                const v2 = Math.min(tileVoxels[base + 2], 254);
+                const v3 = Math.min(tileVoxels[base + 3], 254);
+                packed = (v0 | (v1 << 8) | (v2 << 16) | (v3 << 24)) >>> 0;
+              }
+              const at = ((originZ + lz) * atlasSlots.height + (originY + ly)) * atlasSlots.width + (originX + px4);
+              atlasWords[at] = packed;
             }
           }
         }
@@ -98,7 +117,7 @@ function atlasDims(dim) {
   const slots = dim ** 3;
   const perLayer = GI_WORLD_SDF_ATLAS_GRID * GI_WORLD_SDF_ATLAS_GRID;
   const depth = Math.ceil(slots / perLayer) * GI_WORLD_SDF_TILE_BRIXELS;
-  return { width: GI_WORLD_SDF_ATLAS_GRID * GI_WORLD_SDF_TILE_BRIXELS, height: GI_WORLD_SDF_ATLAS_GRID * GI_WORLD_SDF_TILE_BRIXELS, depth };
+  return { width: GI_WORLD_SDF_ATLAS_GRID * (GI_WORLD_SDF_TILE_BRIXELS / 4), height: GI_WORLD_SDF_ATLAS_GRID * GI_WORLD_SDF_TILE_BRIXELS, depth };
 }
 
 export async function runGiSdfTraceGpu(device) {
@@ -258,8 +277,11 @@ export async function runGiSdfTraceGpu(device) {
   const budgetSlots = GI_WORLD_SDF_TABLE_DIM ** 3;
   const budgetTable = new Uint32Array(budgetSlots).fill(0);
   const perLayer = GI_WORLD_SDF_ATLAS_GRID * GI_WORLD_SDF_ATLAS_GRID;
-  const budgetAtlas = new Uint32Array(dims.width * dims.height * dims.depth).fill(Math.round((0.075 / (BAND_VOXELS * FINE_VOXEL)) * 255));
-  const coarseBudgetAtlas = new Uint32Array(dims.width * dims.height * dims.depth).fill(Math.round((0.3 / (BAND_VOXELS * COARSE_VOXEL)) * 255));
+  const fineQ = Math.min(254, Math.round((0.075 / (BAND_VOXELS * FINE_VOXEL)) * 255));
+  const coarseQ = Math.min(254, Math.round((0.3 / (BAND_VOXELS * COARSE_VOXEL)) * 255));
+  const pack4 = (q) => ((q | (q << 8) | (q << 16) | (q << 24)) >>> 0);
+  const budgetAtlas = new Uint32Array(dims.width * dims.height * dims.depth).fill(pack4(fineQ));
+  const coarseBudgetAtlas = new Uint32Array(dims.width * dims.height * dims.depth).fill(pack4(coarseQ));
   void perLayer;
   device.queue.writeBuffer(fineTable, 0, budgetTable);
   device.queue.writeBuffer(coarseTable, 0, budgetTable);

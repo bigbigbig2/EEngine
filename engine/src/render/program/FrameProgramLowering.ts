@@ -1048,6 +1048,7 @@ function compileSceneGraph(
   }
   let giField: ResourceId | undefined;
   let giVisibility: ResourceId | undefined;
+  let giMeta: ResourceId | undefined;
   if (request.globalIllumination !== undefined) {
     const gi = graph.withStage("global-illumination", "GI", () =>
       graph.add("GI/world compose and screen probes", nativeFrame, (data, resources, context) => {
@@ -1084,6 +1085,13 @@ function compileSceneGraph(
         "GI/sky visibility",
         { kind: "imported" },
         bind("gi-visibility", (bindings) => bindings.gi!.visibility)
+      )
+    );
+    giMeta = gi.write(
+      graph.import_resource(
+        "GI/probe metadata",
+        { kind: "imported" },
+        bind("gi-identity", (bindings) => bindings.gi!.identity)
       )
     );
   }
@@ -1164,19 +1172,16 @@ function compileSceneGraph(
         return resource.gpu_texture ?? resource;
       };
       const entries = nativeLightingEntries(frame, resources);
-      const giIdentity = frame.gi?.active === true ? frame.gi.identity : null;
-      if (giField !== undefined && giVisibility !== undefined) {
+      if (giField !== undefined && giVisibility !== undefined && giMeta !== undefined) {
         entries.push(
           { binding: 17, resource: resolveTextureView(resources.get(giField)) },
           { binding: 18, resource: resolveTextureView(resources.get(giVisibility)) },
-          // B1: the gathered tiles' winner keys; neutral until the GI owner is live.
-          giIdentity === null
-            ? owners.surface.neutralGiEntries.find((entry) => entry.binding === 19)!
-            : { binding: 19, resource: giIdentity.createView() }
+          { binding: 19, resource: resolveTextureView(resources.get(giMeta)) }
         );
       } else if (material.giConsumed) {
         // No GI producer this frame (GI off, or not live yet): every Final Pixel
-        // program consumes D (W6 S7); the neutral 1x1 D keeps diffuse IBL exactly.
+        // program consumes bindings 17/18/19 (design §3.4); the neutral 1x1 meta
+        // (a = 0) keeps diffuse/specular IBL exactly without shader recompilation.
         entries.push(...owners.surface.neutralGiEntries);
       }
       const surfaceFrame: NativeSurfaceFrame = {
@@ -1193,7 +1198,7 @@ function compileSceneGraph(
         frameIndex: frame.frameIndex,
         lightingDiagnostic: frame.view.environment.scene.physical_environment.lightingDiagnostic,
         giContactOcclusion: giField !== undefined ? (frame.gi?.owner.contactOcclusion ?? 0) : 0,
-        giWorldCandidate: giIdentity !== null,
+        giWorldCandidate: frame.gi?.active === true,
         cameraPosition: [
           frame.camera.worldMatrix[12]!,
           frame.camera.worldMatrix[13]!,
@@ -1354,6 +1359,7 @@ function compileSceneGraph(
     lightingRanges,
     giField,
     giVisibility,
+    giMeta,
     physicalEnvironmentSun,
     atmosphereEnvironment,
     virtualMetadata,

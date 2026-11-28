@@ -54,6 +54,9 @@ export const GI_WORLD_SDF_TILE_BRIXELS = MESH_SDF_BRICK_BRIXELS_V1; // 8 voxels 
 export const GI_WORLD_SDF_TILE_SPAN = MESH_SDF_BRICK_SPAN_V1; // 7 sample intervals / tile
 export const GI_WORLD_SDF_BAND_VOXELS = MESH_SDF_BAND_BRIXELS_V1; // encoded distance band, in voxels
 export const GI_WORLD_SDF_ATLAS_GRID = 32; // tiles / atlas axis (32x32xN layout, design §3.1)
+/** Four 8-bit quantized voxels packed along X into each core-writable r32uint texel (4x VRAM reduction: 48 MiB -> 12 MiB). */
+export const GI_WORLD_SDF_ATLAS_PACK_X = 4;
+export const GI_WORLD_SDF_TILE_PACKED_X = GI_WORLD_SDF_TILE_BRIXELS / GI_WORLD_SDF_ATLAS_PACK_X; // 2 r32uint texels / tile along X
 /** Performance-profile ring table dimension (pages / axis), both levels. Quality profile
  * (35^3 fine / 29^3 coarse) is not implemented this step. */
 export const GI_WORLD_SDF_TABLE_DIM = 23;
@@ -293,6 +296,7 @@ var<workgroup> gi_world_sdf_candidates: array<u32, ${GI_WORLD_SDF_K_COMPOSE}>;
 var<workgroup> gi_world_sdf_candidate_count: atomic<u32>;
 var<workgroup> gi_world_sdf_overflow: atomic<u32>;
 var<workgroup> gi_world_sdf_tile_occupied: atomic<u32>;
+var<workgroup> gi_world_sdf_tile_voxels: array<u32, 512>;
 
 /** Gathers up to K_COMPOSE non-deformable instances (anchor A8) whose world AABB overlaps
  * \`low\`..\`high\`, by walking the shared top-level BVH (design's "现有实例顶层索引"; the
@@ -396,15 +400,17 @@ fn gi_world_sdf_compose(@builtin(workgroup_id) tile: vec3u, @builtin(local_invoc
 
   let overflow = atomicLoad(&gi_world_sdf_overflow);
   let candidates = min(atomicLoad(&gi_world_sdf_candidate_count), ${GI_WORLD_SDF_K_COMPOSE}u);
-  let atlasOrigin = vec3u(request.slot % ${GI_WORLD_SDF_ATLAS_GRID}u,
-    (request.slot / ${GI_WORLD_SDF_ATLAS_GRID}u) % ${GI_WORLD_SDF_ATLAS_GRID}u,
-    request.slot / (${GI_WORLD_SDF_ATLAS_GRID}u * ${GI_WORLD_SDF_ATLAS_GRID}u)) * ${GI_WORLD_SDF_TILE_BRIXELS}u;
+  let packedOrigin = vec3u(
+    (request.slot % ${GI_WORLD_SDF_ATLAS_GRID}u) * ${GI_WORLD_SDF_TILE_PACKED_X}u,
+    ((request.slot / ${GI_WORLD_SDF_ATLAS_GRID}u) % ${GI_WORLD_SDF_ATLAS_GRID}u) * ${GI_WORLD_SDF_TILE_BRIXELS}u,
+    (request.slot / (${GI_WORLD_SDF_ATLAS_GRID}u * ${GI_WORLD_SDF_ATLAS_GRID}u)) * ${GI_WORLD_SDF_TILE_BRIXELS}u
+  );
 
   // Workgroup Z is halved (256, not 512, invocations/tile -- see GI_WORLD_SDF_WORKGROUP_Z's
-  // doc comment): each invocation computes both z-halves first so the workgroup can reduce
-  // whether the entire 8x8x8 tile is proven empty (all 512 texels == 255) and tag bit 8
-  // (0x100u) in the r32uint atlas for whole-tile DDA skipping (design §3.1).
-  var quantizedHalves: array<u32, 2>;
+  // doc comment): each invocation computes both z-halves into shared memory so the workgroup
+  // can reduce proven-empty status (all 512 voxels == 255 -> write 0xffffffffu) and pack 4
+  // consecutive X voxels per r32uint texel (non-empty tiles clamp to 254 so 0xffffffffu is
+  // exclusively the proven-empty sentinel, cutting 3D atlas VRAM 4x from 48 MiB to 12 MiB).
   for (var half = 0u; half < 2u; half++) {
     let localZ = local.z + half * ${GI_WORLD_SDF_WORKGROUP_Z}u;
     let localFull = vec3u(local.x, local.y, localZ);
@@ -434,21 +440,31 @@ fn gi_world_sdf_compose(@builtin(workgroup_id) tile: vec3u, @builtin(local_invoc
       }
     }
     let quantized = u32(round(clamp(nearest / bandWorld, 0.0, 1.0) * 255.0));
-    quantizedHalves[half] = quantized;
+    gi_world_sdf_tile_voxels[(localZ * ${GI_WORLD_SDF_TILE_BRIXELS}u + local.y) * ${GI_WORLD_SDF_TILE_BRIXELS}u + local.x] = quantized;
     if quantized < 255u {
       atomicStore(&gi_world_sdf_tile_occupied, 1u);
     }
   }
   workgroupBarrier();
-  let emptyTag = select(0u, 0x100u, overflow == 0u && atomicLoad(&gi_world_sdf_tile_occupied) == 0u);
-  for (var half = 0u; half < 2u; half++) {
-    let localZ = local.z + half * ${GI_WORLD_SDF_WORKGROUP_Z}u;
-    let texel = atlasOrigin + vec3u(local.x, local.y, localZ);
-    let stored = quantizedHalves[half] | emptyTag;
-    if fine {
-      textureStore(gi_world_sdf_fine_atlas, texel, vec4u(stored));
-    } else {
-      textureStore(gi_world_sdf_coarse_atlas, texel, vec4u(stored));
+  let tileEmpty = overflow == 0u && atomicLoad(&gi_world_sdf_tile_occupied) == 0u;
+  if (local.x & 3u) == 0u {
+    for (var half = 0u; half < 2u; half++) {
+      let localZ = local.z + half * ${GI_WORLD_SDF_WORKGROUP_Z}u;
+      let rowBase = (localZ * ${GI_WORLD_SDF_TILE_BRIXELS}u + local.y) * ${GI_WORLD_SDF_TILE_BRIXELS}u + local.x;
+      var packed = 0xffffffffu;
+      if !tileEmpty {
+        let v0 = min(gi_world_sdf_tile_voxels[rowBase], 254u);
+        let v1 = min(gi_world_sdf_tile_voxels[rowBase + 1u], 254u);
+        let v2 = min(gi_world_sdf_tile_voxels[rowBase + 2u], 254u);
+        let v3 = min(gi_world_sdf_tile_voxels[rowBase + 3u], 254u);
+        packed = v0 | (v1 << 8u) | (v2 << 16u) | (v3 << 24u);
+      }
+      let texel = packedOrigin + vec3u(local.x >> 2u, local.y, localZ);
+      if fine {
+        textureStore(gi_world_sdf_fine_atlas, texel, vec4u(packed));
+      } else {
+        textureStore(gi_world_sdf_coarse_atlas, texel, vec4u(packed));
+      }
     }
   }
 }
