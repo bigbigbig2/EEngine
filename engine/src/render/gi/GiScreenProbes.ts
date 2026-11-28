@@ -630,6 +630,7 @@ export class GiScreenProbes {
           cacheRes.indirect,
           cacheRes.sun,
           cacheRes.worldUniform,
+          cacheRes.local,
         ].map((buffer, binding) => ({ binding, resource: { buffer } })),
       });
       const g2 = physical
@@ -685,6 +686,7 @@ export class GiScreenProbes {
           cacheRes.indirect,
           cacheRes.sun,
           cacheRes.worldUniform,
+          cacheRes.local,
         ].map((buffer, binding) => ({ binding, resource: { buffer } })),
       });
       const pass = command.beginComputePass({ label: "GI/screen hit resolve" }, 243);

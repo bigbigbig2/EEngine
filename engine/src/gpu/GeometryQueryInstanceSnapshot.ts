@@ -12,7 +12,7 @@ export class GeometryQueryInstanceSnapshot {
   readonly count: number;
   readonly geometryKeys: Uint32Array;
   readonly contentRevision: number;
-  private readonly source: GpuSceneQueryBindings;
+  private source: GpuSceneQueryBindings;
   private readonly domain: ReturnType<GpuScene["domain"]>;
   private readonly handles: ResourceHandle[] = [];
   private encodedCommand: GPUCommandContext | null = null;
@@ -214,6 +214,76 @@ export class GeometryQueryInstanceSnapshot {
       );
       first = end;
     }
+  }
+
+  /** Whether an in-place snapshot copy can update this generation without rebuilding leases (GI G3a). */
+  canRefreshInPlace(command: GPUCommandContext): boolean {
+    if (
+      !this.valid ||
+      !this.copied ||
+      command.closed ||
+      command.device !== this.device ||
+      !this.scene.hasDomain(this.world) ||
+      !this.scene.queryBindingsReadable(command)
+    ) {
+      return false;
+    }
+    const current = this.scene.queryBindings(command);
+    const domain = this.scene.domain(this.world);
+    return (
+      current.instances === this.source.instances &&
+      current.identities === this.source.identities &&
+      domain.activeSlots === this.domain.activeSlots &&
+      domain.count === this.count
+    );
+  }
+
+  /** Re-copies instance records in place for non-structural patches (transform/material/visibility). */
+  refreshInPlace(command: GPUCommandContext): boolean {
+    if (!this.canRefreshInPlace(command)) return false;
+    const current = this.scene.queryBindings(command);
+    const prevSource = this.source;
+    const prevPublished = this.publishedRevision;
+    this.source = current;
+    this.publishedRevision = current.contentRevision;
+    this.encodedCommand = command;
+    command.onFinished.addOne(() => {
+      this.publishedRevision = this.scene.queryBindingsReadable()
+        ? this.scene.queryBindings().contentRevision
+        : current.contentRevision;
+      this.encodedCommand = null;
+    });
+    command.observeSubmission({
+      submitted: (fence) => {
+        void fence.catch(() => {
+          this.poisoned = true;
+        });
+      },
+      aborted: () => {
+        this.source = prevSource;
+        this.publishedRevision = prevPublished;
+        this.encodedCommand = null;
+      },
+      failed: () => {
+        this.poisoned = true;
+      }
+    });
+    for (let first = 0; first < this.count; ) {
+      let end = first + 1;
+      while (end < this.count && this.domain.physicalSlots[end] === this.domain.physicalSlots[end - 1]! + 1) {
+        end++;
+      }
+      const slot = this.domain.physicalSlots[first]!;
+      command.copyBufferToBuffer(
+        current.instances,
+        slot * GPU_INSTANCE_RECORD_STRIDE,
+        this.sourceSnapshot,
+        first * GPU_INSTANCE_RECORD_STRIDE,
+        (end - first) * GPU_INSTANCE_RECORD_STRIDE
+      );
+      first = end;
+    }
+    return true;
   }
 
   /** Final successful consumer fence, pre-submit cancellation, or device loss. */

@@ -228,6 +228,7 @@ export async function runGiWorldStatsGpu() {
         { binding: 4, resource: { buffer: cacheRes.indirect } },
         { binding: 5, resource: { buffer: cacheRes.sun } },
         { binding: 6, resource: { buffer: cacheRes.worldUniform } },
+        { binding: 7, resource: { buffer: cacheRes.local } },
       ],
     });
     const seedGroup0 = device.createBindGroup({

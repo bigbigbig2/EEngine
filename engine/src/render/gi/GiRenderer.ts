@@ -10,6 +10,8 @@ import type { NativeSurfaceGeometry } from "../surface/NativeSurface.js";
 import type { GPUViewContext } from "../ViewContext.js";
 import type { GlobalIlluminationSettings } from "./GlobalIlluminationSettings.js";
 import { GiChangeSources, type GiChangeCounters } from "./GiChangeSources.js";
+import { GiDynamicClassifier } from "./GiDynamicClassifier.js";
+import { GiLightGrid } from "./GiLightGrid.js";
 import { GiSceneLease, type GiSceneGeneration } from "./GiSceneLease.js";
 import { GiSceneMaterials } from "./GiSceneMaterials.js";
 import { GiScreenProbes } from "./GiScreenProbes.js";
@@ -67,7 +69,7 @@ interface ViewState {
 
 const LIGHTING_EVENT_DEGREES = 5;
 const LIGHTING_EVENT_LUMINANCE = 0.2;
-const LIGHTING_RESPONSE_FRAMES = 16;
+const LIGHTING_RESPONSE_FRAMES = 24;
 /** Coarse SDF clipmap half-radius per profile (design §3.6 docking table); also sizes the
  * GiSceneLease geometry window until G1's World SDF compose reads this itself. */
 const COARSE_HALF: Readonly<Record<GlobalIlluminationSettings["profile"], number>> =
@@ -116,6 +118,9 @@ export class GiRenderer {
   private surfaceCachePending: Promise<void> | null = null;
   private screenProbes: GiScreenProbes | null = null;
   private screenProbesPending: Promise<void> | null = null;
+  private lightGrid: GiLightGrid | null = null;
+  private readonly dynamicClassifier = new GiDynamicClassifier();
+  private lastSceneRevision = -1;
   private readonly handles: ResourceHandle[] = [];
   private encodedSerial = -1;
   /** Per-change-source keys (anchor A1); replaces the old single merged epoch key. */
@@ -355,6 +360,9 @@ export class GiRenderer {
         this.screenProbes = owner;
       }, (error) => { this.failure = error; }).finally(() => { this.screenProbesPending = null; });
     }
+    if (this.lightGrid === null) {
+      this.lightGrid = new GiLightGrid(device, accounting);
+    }
     const native = input.runtime.nativeMaterials;
     const revision = native?.revision ?? 0;
     const identity = native?.identity ?? -1;
@@ -442,19 +450,30 @@ export class GiRenderer {
     if (frame.primary && this.encodedSerial !== frame.serial) {
       this.encodedSerial = frame.serial;
       const view = this.views.get(input.view);
+      // G3a: read GpuScene's bounded CPU change log before lease.frame so non-structural
+      // patches refresh in-place without regenerating leases or clearing the entire cache.
+      const gpuScene = this.graphics.gpu_scene;
+      const sceneRevNow = gpuScene.queryBindingsReadable(command)
+        ? gpuScene.queryBindings(command).contentRevision
+        : this.lastSceneRevision;
+      const g3aChanges =
+        this.lastSceneRevision >= 0 && sceneRevNow > this.lastSceneRevision
+          ? gpuScene.changesSince(this.lastSceneRevision)
+          : { kind: "ok" as const, fromRevision: sceneRevNow, toRevision: sceneRevNow, entries: [] };
+      const g3aStep = this.dynamicClassifier.observe(frame.serial, g3aChanges);
+      this.lastSceneRevision = sceneRevNow;
+
       lease.frame(command, frame.serial, {
         world: input.runtime.instanceHandle,
         products: input.products,
         window: { center: view?.camera ?? [0, 0, 0], half: COARSE_HALF[this.settings.profile] },
-        trailingTransactions: input.trailingTransactions
+        trailingTransactions: input.trailingTransactions,
+        allowInPlaceRefresh: !g3aStep.requiresFullClear && g3aStep.needsInPlaceRefresh
       });
       const generation = lease.generation;
       if (generation !== null) {
         lease.observe(command);
         generation.transforms.encode(command);
-        // Anchor A1: each change source keeps its own key; nothing here restarts another.
-        // No consumer reads these events yet (G1's World SDF/cache is not built), but the
-        // per-source observation must start now so G1 inherits correct history on day one.
         const events = this.changeSources.observe({
           sunDirection: input.sunDirection,
           sunIrradiance: input.sunIrradiance,
@@ -464,25 +483,46 @@ export class GiRenderer {
           materialIdentity: this.materialsIdentity,
           materialRevision: this.materialsRevision,
           contentRevision: generation.source.contentRevision,
-          leaseSerial: generation.serial
+          leaseSerial: generation.serial,
+          localGeometryOnly: !g3aStep.requiresFullClear && g3aStep.needsInPlaceRefresh
         });
         this.lastChangeCounters = this.changeSources.counters;
-        // G1 step 2/3: compose world SDF tiles (gi_top build is forced inside compose()
-        // now — step 3 fixed the known gap where nothing called GiSceneQuery.encode()).
-        // Pure construction — no consumer reads the result yet, frame.active stays false.
-        this.worldSdf?.compose(command, generation, input.products, view?.camera ?? [0, 0, 0]);
-        // G1 step 4: advance the World surface radiance cache one serial. Anchor A1
-        // responses this owner is responsible for: materials/geometry revision change ->
-        // full cache clear (the matching SDF recompose is worldSdf's own directory rebuild,
-        // keyed off this same generation.serial); environment/sky change -> clamp E_ind <= 2.
-        const surfaceCache = this.surfaceCache;
+
+        const refCam = view?.camera ?? [0, 0, 0];
         const worldSdf = this.worldSdf;
+        const surfaceCache = this.surfaceCache;
         const materials = this.materialsOwner;
+
+        if (g3aStep.maskDirty) {
+          worldSdf?.setDynamicMask(this.dynamicClassifier.dynamicMask);
+          surfaceCache?.setDynamicMask(this.dynamicClassifier.dynamicMask);
+        }
+        if (!events.clear && g3aStep.dirtyBoxes.length > 0) {
+          worldSdf?.invalidateBoxes(g3aStep.dirtyBoxes);
+        }
+        worldSdf?.compose(command, generation, input.products, refCam);
+
+        const lightSync = this.lightGrid?.sync(input.lights, refCam) ?? { changed: false, fullReset: false, dirtyBoxes: [] };
+
         if (surfaceCache !== null && worldSdf !== null && materials !== null) {
           if (events.clear) {
             surfaceCache.invalidateFull(command);
-          } else if (events.environment || events.sunDirection || events.sunIntensity) {
-            surfaceCache.invalidateEnvironment(command);
+          } else {
+            if (events.environment || events.sunDirection || events.sunIntensity) {
+              surfaceCache.invalidateEnvironment(command);
+            }
+            if (lightSync.changed && lightSync.fullReset) {
+              surfaceCache.invalidateLocalLightsFull(command);
+            }
+            const combinedBoxes =
+              g3aStep.dirtyBoxes.length > 0 && lightSync.dirtyBoxes.length > 0
+                ? [...g3aStep.dirtyBoxes, ...lightSync.dirtyBoxes]
+                : g3aStep.dirtyBoxes.length > 0
+                  ? g3aStep.dirtyBoxes
+                  : lightSync.dirtyBoxes;
+            if (combinedBoxes.length > 0) {
+              surfaceCache.setDirtyBoxes(combinedBoxes);
+            }
           }
           let feedback: GPUBuffer | undefined;
           if (materials.virtual) {
@@ -500,13 +540,14 @@ export class GiRenderer {
             query: generation.query,
             materials,
             worldSdf,
-            referenceCamera: view?.camera ?? [0, 0, 0],
+            referenceCamera: refCam,
             sunDirection: input.sunDirection,
             sunIrradiance: input.sunIrradiance,
             sunEpoch: this.changeSources.sunEpoch,
             physical: input.physical,
             authoredEnvironment: input.authoredEnvironment,
             frameIndex: frame.serial,
+            lightGrid: this.lightGrid?.resources,
             feedback
           });
         }
@@ -635,7 +676,21 @@ export class GiRenderer {
       // G1 step 2 diagnostics (world SDF composition; see GiWorldSdf.diagnostics for detail).
       worldSdf: this.worldSdf?.diagnostics ?? null,
       // G1 step 4 diagnostics (surface cache birth/update/invalidate counters).
-      surfaceCache: this.surfaceCache?.diagnostics ?? null
+      surfaceCache: this.surfaceCache?.diagnostics ?? null,
+      // G3a / G3b diagnostics (dynamic classification & World local light grid).
+      dynamicClassifier: Object.freeze({
+        dynamicCount: this.dynamicClassifier.dynamicCount,
+        promotions: this.dynamicClassifier.promotions,
+        demotions: this.dynamicClassifier.demotions,
+        dirtyBoxMerges: this.dynamicClassifier.dirtyBoxMerges,
+      }),
+      lightGrid: this.lightGrid === null ? null : Object.freeze({
+        lightCount: this.lightGrid.lightCount,
+        globalCount: this.lightGrid.globalCount,
+        pageOverflows: this.lightGrid.pageOverflows,
+        globalOverflows: this.lightGrid.globalOverflows,
+        rebuilds: this.lightGrid.rebuilds,
+      })
     });
   }
 
@@ -651,13 +706,14 @@ export class GiRenderer {
     this.stopped = true;
     for (const view of [...this.views.keys()]) this.retireView(view);
     const lease = this.lease, materials = this.materialsOwner, materialLease = this.materialLease, worldSdf = this.worldSdf,
-      surfaceCache = this.surfaceCache, screenProbes = this.screenProbes;
+      surfaceCache = this.surfaceCache, screenProbes = this.screenProbes, lightGrid = this.lightGrid;
     this.lease = null;
     this.materialsOwner = null;
     this.materialLease = null;
     this.worldSdf = null;
     this.surfaceCache = null;
     this.screenProbes = null;
+    this.lightGrid = null;
     const releaseQueryDemand = this.releaseQueryDemand;
     this.releaseQueryDemand = null;
     // Owners replaced but not yet released go with the owner, after the same fence.
@@ -675,6 +731,7 @@ export class GiRenderer {
       await screenProbes?.retire();
       await worldSdf?.retire();
       await surfaceCache?.retire();
+      lightGrid?.destroy();
       this.neutralSh0.destroy();
       this.neutralSh1.destroy();
       this.neutralMeta.destroy();

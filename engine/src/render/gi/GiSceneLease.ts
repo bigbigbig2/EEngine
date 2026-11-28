@@ -33,6 +33,8 @@ interface Pending {
   building: boolean;
 }
 
+export const GI_LEASE_MAX_BYTES_PERFORMANCE = 64 * 1024 * 1024;
+export const GI_LEASE_MAX_BYTES_QUALITY = 128 * 1024 * 1024;
 const QUERY_BYTES = 48 * 1024 * 1024;
 /** Object-space coverage error admitted for assets outside the clipmap domain (far tier). */
 const FAR_ERROR = 0.25;
@@ -94,6 +96,8 @@ export class GiSceneLease {
     /** A prepared transaction joins this command's submission and may mutate GpuScene in its
      * pre-finish work, after this frame encoded: a capture here would be stale at finish. */
     readonly trailingTransactions: boolean;
+    /** When true (G3a non-structural patch), attempt in-place snapshot/transform refresh instead of lease rebuild. */
+    readonly allowInPlaceRefresh?: boolean;
   }): void {
     if (this.stopped) return;
     if (this.failure !== undefined) {
@@ -103,8 +107,20 @@ export class GiSceneLease {
     }
     // Another command's uncommitted GpuScene mutation: nothing can be captured this frame.
     if (!this.scene.queryBindingsReadable(command)) return;
-    const stale = this.current !== null && !this.current.source.isCurrent(command);
+    let stale = this.current !== null && !this.current.source.isCurrent(command);
     const outside = this.current === null || !this.contains(input.window);
+    if (
+      stale &&
+      !outside &&
+      input.allowInPlaceRefresh === true &&
+      !input.trailingTransactions &&
+      this.current !== null &&
+      this.current.source.refreshInPlace(command)
+    ) {
+      this.current.transforms.refresh(command);
+      this.current.query.invalidateTopLevel();
+      stale = false;
+    }
     if ((stale || outside) && this.pending === null && input.products.length > 0) {
       // A trailing transaction may still mutate GpuScene before this command finishes; the
       // capture would then fail its own currentness guard. Drop this frame's demand and

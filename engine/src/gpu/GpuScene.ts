@@ -146,6 +146,75 @@ export interface GpuSceneQueryBindings extends GpuSceneBindings {
   readonly mutationSerial: number;
 }
 
+export const GPU_SCENE_CHANGE_LOG_CAPACITY = 2048;
+
+export type GpuSceneChangeKind = "transform" | "material" | "visibility" | "structural";
+
+export interface GpuSceneChangeEntry {
+  readonly revision: number;
+  readonly physicalSlot: number;
+  readonly kind: GpuSceneChangeKind;
+  readonly oldWorldAabb: readonly [number, number, number, number, number, number] | null;
+  readonly newWorldAabb: readonly [number, number, number, number, number, number] | null;
+}
+
+export type GpuSceneChangesResult =
+  | {
+      readonly kind: "ok";
+      readonly fromRevision: number;
+      readonly toRevision: number;
+      readonly entries: readonly GpuSceneChangeEntry[];
+    }
+  | {
+      readonly kind: "overflow";
+      readonly fromRevision: number;
+      readonly toRevision: number;
+    };
+
+function recordWorldAabb(bytes: Uint8Array, byteOffset: number): readonly [number, number, number, number, number, number] | null {
+  if (byteOffset < 0 || byteOffset + GPU_INSTANCE_RECORD_STRIDE > bytes.byteLength) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset + byteOffset, GPU_INSTANCE_RECORD_STRIDE);
+  const minX = view.getFloat32(GPU_INSTANCE_RECORD_OFFSETS.bounds_min, true);
+  const minY = view.getFloat32(GPU_INSTANCE_RECORD_OFFSETS.bounds_min + 4, true);
+  const minZ = view.getFloat32(GPU_INSTANCE_RECORD_OFFSETS.bounds_min + 8, true);
+  const maxX = view.getFloat32(GPU_INSTANCE_RECORD_OFFSETS.bounds_max, true);
+  const maxY = view.getFloat32(GPU_INSTANCE_RECORD_OFFSETS.bounds_max + 4, true);
+  const maxZ = view.getFloat32(GPU_INSTANCE_RECORD_OFFSETS.bounds_max + 8, true);
+  if (
+    !Number.isFinite(minX) || !Number.isFinite(minY) || !Number.isFinite(minZ) ||
+    !Number.isFinite(maxX) || !Number.isFinite(maxY) || !Number.isFinite(maxZ) ||
+    maxX < minX || maxY < minY || maxZ < minZ
+  ) {
+    return null;
+  }
+  const a = GPU_INSTANCE_RECORD_OFFSETS.current_affine;
+  const c0x = view.getFloat32(a, true);
+  const c0y = view.getFloat32(a + 4, true);
+  const c0z = view.getFloat32(a + 8, true);
+  const tx = view.getFloat32(a + 12, true);
+  const c1x = view.getFloat32(a + 16, true);
+  const c1y = view.getFloat32(a + 20, true);
+  const c1z = view.getFloat32(a + 24, true);
+  const ty = view.getFloat32(a + 28, true);
+  const c2x = view.getFloat32(a + 32, true);
+  const c2y = view.getFloat32(a + 36, true);
+  const c2z = view.getFloat32(a + 40, true);
+  const tz = view.getFloat32(a + 44, true);
+  const cx = (minX + maxX) * 0.5;
+  const cy = (minY + maxY) * 0.5;
+  const cz = (minZ + maxZ) * 0.5;
+  const ex = (maxX - minX) * 0.5;
+  const ey = (maxY - minY) * 0.5;
+  const ez = (maxZ - minZ) * 0.5;
+  const wcx = c0x * cx + c1x * cy + c2x * cz + tx;
+  const wcy = c0y * cx + c1y * cy + c2y * cz + ty;
+  const wcz = c0z * cx + c1z * cy + c2z * cz + tz;
+  const wex = Math.abs(c0x) * ex + Math.abs(c1x) * ey + Math.abs(c2x) * ez;
+  const wey = Math.abs(c0y) * ex + Math.abs(c1y) * ey + Math.abs(c2y) * ez;
+  const wez = Math.abs(c0z) * ex + Math.abs(c1z) * ey + Math.abs(c2z) * ez;
+  return [wcx - wex, wcy - wey, wcz - wez, wcx + wex, wcy + wey, wcz + wez];
+}
+
 export interface InstancePatchResult {
   readonly staticCount: number;
   readonly transformCount: number;
@@ -296,6 +365,47 @@ export class GpuScene {
   private instanceSetCount = 0;
   private resourceEpoch = 1;
   private contentRevision = 1;
+  private readonly changeLog: GpuSceneChangeEntry[] = [];
+  private changeLogFloorRevision = 1;
+
+  private recordChanges(entries: readonly GpuSceneChangeEntry[]): void {
+    if (entries.length === 0) return;
+    if (entries.length > GPU_SCENE_CHANGE_LOG_CAPACITY) {
+      this.changeLog.length = 0;
+      this.changeLogFloorRevision = this.contentRevision;
+      return;
+    }
+    for (const entry of entries) {
+      this.changeLog.push(entry);
+    }
+    const excess = this.changeLog.length - GPU_SCENE_CHANGE_LOG_CAPACITY;
+    if (excess > 0) {
+      const evicted = this.changeLog.splice(0, excess);
+      const lastEvicted = evicted[evicted.length - 1];
+      if (lastEvicted !== undefined && lastEvicted.revision > this.changeLogFloorRevision) {
+        this.changeLogFloorRevision = lastEvicted.revision;
+      }
+    }
+  }
+
+  /** Read-only bounded change log over `(revision, contentRevision]` (GI G3a, anchor A5). */
+  changesSince(revision: number): GpuSceneChangesResult {
+    const toRevision = this.contentRevision;
+    if (revision >= toRevision) {
+      return { kind: "ok", fromRevision: revision, toRevision, entries: [] };
+    }
+    if (revision < this.changeLogFloorRevision) {
+      return { kind: "overflow", fromRevision: revision, toRevision };
+    }
+    const entries: GpuSceneChangeEntry[] = [];
+    for (let i = 0; i < this.changeLog.length; i++) {
+      const e = this.changeLog[i]!;
+      if (e.revision > revision) {
+        entries.push(e);
+      }
+    }
+    return { kind: "ok", fromRevision: revision, toRevision, entries };
+  }
   private destroyed = false;
   private poisoned = false;
   private deviceLost = false;
@@ -441,6 +551,7 @@ export class GpuScene {
             this.resourceEpoch++;
           }
           this.contentRevision++;
+          this.recordChanges([{ revision: this.contentRevision, physicalSlot: 0, kind: "structural", oldWorldAabb: null, newWorldAabb: null }]);
           this.publishedCursorCount = this.physical.evidence().highWater;
           this.pendingMutation = null;
           this.pendingReleaseEntry = null;
@@ -599,6 +710,7 @@ export class GpuScene {
             this.resourceEpoch++;
           }
           this.contentRevision++;
+          this.recordChanges([{ revision: this.contentRevision, physicalSlot: 0, kind: "structural", oldWorldAabb: null, newWorldAabb: null }]);
           this.publishedCursorCount = this.physical.evidence().highWater;
           this.pendingMutation = null;
         },
@@ -996,6 +1108,7 @@ export class GpuScene {
             this.resourceEpoch++;
           }
           this.contentRevision++;
+          this.recordChanges([{ revision: this.contentRevision, physicalSlot: 0, kind: "structural", oldWorldAabb: null, newWorldAabb: null }]);
           this.publishedCursorCount = this.physical.evidence().highWater;
           this.pendingMutation = null;
           this.commitUpload({ calls, sourceBytes: uploadedBytes, uploadedBytes });
@@ -1389,6 +1502,29 @@ export class GpuScene {
           this.lastPatch = result;
           this.commitUpload(upload);
           this.contentRevision++;
+          const nextRev = this.contentRevision;
+          const logEntries: GpuSceneChangeEntry[] = [];
+          const prevOffsetByLocal = new Map<number, number>();
+          for (let i = 0; i < dirtyIndices.length; i++) {
+            prevOffsetByLocal.set(dirtyIndices[i]!, i * GPU_INSTANCE_RECORD_STRIDE);
+          }
+          const emitKind = (indices: Uint32Array | undefined, orders: ArrayLike<number>, kind: GpuSceneChangeKind) => {
+            if (indices === undefined || orders.length === 0) return;
+            for (let k = 0; k < orders.length; k++) {
+              const order = orders[k]!;
+              const localIndex = indices[order]!;
+              const physicalSlot = entry.physicalSlots[localIndex]!;
+              const prevOff = prevOffsetByLocal.get(localIndex);
+              const oldWorldAabb = prevOff !== undefined ? recordWorldAabb(previousRecords, prevOff) : null;
+              const newWorldAabb = recordWorldAabb(entry.bytes, localIndex * GPU_INSTANCE_RECORD_STRIDE);
+              logEntries.push({ revision: nextRev, physicalSlot, kind, oldWorldAabb, newWorldAabb });
+            }
+          };
+          emitKind(batch.staticInstances?.indices, staticOrders, "transform");
+          emitKind(batch.transforms?.indices, transformOrders, "transform");
+          emitKind(batch.materials?.indices, materialOrders, "material");
+          emitKind(batch.visibility?.indices, visibilityOrders, "visibility");
+          this.recordChanges(logEntries);
           this.pendingMutation = null;
         },
         aborted: () => {
@@ -1525,6 +1661,7 @@ export class GpuScene {
             uploadedBytes: uploadBytes
           });
           this.contentRevision++;
+          this.recordChanges([{ revision: this.contentRevision, physicalSlot: 0, kind: "structural", oldWorldAabb: null, newWorldAabb: null }]);
           void this.physical.retire(removedSlots, removedGenerations, command.gpuDone).then(
             () => {
               this.publishedCursorCount = this.physical.evidence().highWater;
@@ -1586,6 +1723,7 @@ export class GpuScene {
           this.cpuShadowBytes -= entry.bytes.byteLength + metadataBytes(entry);
           this.releaseCount++;
           this.contentRevision++;
+          this.recordChanges([{ revision: this.contentRevision, physicalSlot: 0, kind: "structural", oldWorldAabb: null, newWorldAabb: null }]);
           this.pendingMutation = null;
           this.pendingReleaseEntry = null;
           void this.physical.retire(physicalSlots, physicalGenerations, command.gpuDone).then(

@@ -2,7 +2,9 @@ import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import type { ResourceAccounting } from "../../gpu/ResourceAccounting.js";
 import type { GeometryQueryGeometryLease } from "../../gpu/VirtualGeometryResidency.js";
-import { GI_BUILD_TRIANGLES_WGSL, GI_CACHED_TRIANGLE_BYTES, GI_SCENE_HIT_BYTES, GI_SCENE_INSTANCE_LIMIT,
+import { GI_BUILD_TRIANGLES_WGSL, GI_CACHED_TRIANGLE_BYTES, GI_LBVH_MORTON_WGSL, GI_LBVH_RADIX_HISTOGRAM_WGSL,
+  GI_LBVH_RADIX_PREFIX_WGSL, GI_LBVH_RADIX_SCATTER_WGSL, GI_LBVH_REFIT_LEVEL_WGSL, GI_LBVH_WRITE_LEAVES_WGSL,
+  GI_SCENE_FAST_TOP_LIMIT, GI_SCENE_HIT_BYTES, GI_SCENE_INSTANCE_LIMIT,
   GI_SCENE_QUERY_WORKGROUP, GI_SCENE_RAY_BYTES, giSceneRefitWgsl, GI_SCENE_TOP_LEVEL_WGSL,
   giSceneQueryWgsl } from "../../shaders/gi/gi_scene_query.js";
 import { GiGpuOwner } from "./GiGpuOwner.js";
@@ -27,7 +29,15 @@ export interface GiSceneQueryDomain {
   readonly high: readonly [number, number, number];
 }
 
-type QueryPipelines = readonly [GPUComputePipeline, GPUComputePipeline, GPUComputePipeline];
+interface LbvhPipelines {
+  readonly morton: GPUComputePipeline;
+  readonly histogram: GPUComputePipeline;
+  readonly prefix: GPUComputePipeline;
+  readonly scatter: GPUComputePipeline;
+  readonly writeLeaves: GPUComputePipeline;
+  readonly refitLevel: GPUComputePipeline;
+}
+type QueryPipelines = readonly [GPUComputePipeline, GPUComputePipeline, GPUComputePipeline, LbvhPipelines];
 type CachePipelines = readonly [GPUComputePipeline, GPUComputePipeline];
 /** Index 0: binary mesh trees; index 1: BVH4 mesh trees (validation-side wide-BVH comparison). */
 const pipelines = [new WeakMap<GPUDevice, Promise<QueryPipelines>>(), new WeakMap<GPUDevice, Promise<QueryPipelines>>()] as const;
@@ -46,14 +56,26 @@ export class GiSceneQuery extends GiGpuOwner {
   private readonly triangleBuild: readonly { group: GPUBindGroup; rows: number }[];
   private readonly index: ReturnType<typeof giSceneIndex>;
   private readonly domainBuffer: GPUBuffer;
+  private readonly leafCount: number;
+  private readonly lbvhScratch: {
+    readonly keysA: GPUBuffer;
+    readonly valsA: GPUBuffer;
+    readonly keysB: GPUBuffer;
+    readonly valsB: GPUBuffer;
+    readonly blockHist: GPUBuffer;
+    readonly passUniforms: readonly GPUBuffer[];
+    readonly levelUniforms: readonly { readonly first: number; readonly uniform: GPUBuffer }[];
+  } | null;
   private buildCommand: GPUCommandContext | null = null;
   private built = false;
+  private topDirty = true;
 
   private constructor(
     device: GPUDevice,
     private readonly pipeline: GPUComputePipeline,
     private readonly buildTop: GPUComputePipeline,
     private readonly refit: GPUComputePipeline,
+    private readonly lbvh: LbvhPipelines,
     private readonly source: GiSceneQuerySource,
     private readonly leases: readonly GeometryQueryGeometryLease[],
     maximumBytes: number,
@@ -88,7 +110,31 @@ export class GiSceneQuery extends GiGpuOwner {
         : Float32Array.of(...domain.low, 1, ...domain.high, 0));
       this.empty = this.allocate("no distance pages", 16, GPUBufferUsage.STORAGE);
       const leafCount = 2 ** Math.ceil(Math.log2(Math.max(1, Math.min(GI_SCENE_INSTANCE_LIMIT, source.count))));
+      this.leafCount = leafCount;
       this.top = this.allocate("instance index", leafCount * 64, GPUBufferUsage.STORAGE);
+      if (leafCount > GI_SCENE_FAST_TOP_LIMIT) {
+        const groupCount = Math.ceil(leafCount / 256);
+        const keysA = this.allocate("LBVH keys A", leafCount * 4, GPUBufferUsage.STORAGE);
+        const valsA = this.allocate("LBVH vals A", leafCount * 4, GPUBufferUsage.STORAGE);
+        const keysB = this.allocate("LBVH keys B", leafCount * 4, GPUBufferUsage.STORAGE);
+        const valsB = this.allocate("LBVH vals B", leafCount * 4, GPUBufferUsage.STORAGE);
+        const blockHist = this.allocate("LBVH radix hist", 256 * groupCount * 4, GPUBufferUsage.STORAGE);
+        const passUniforms: GPUBuffer[] = [];
+        for (let p = 0; p < 4; p++) {
+          const u = this.allocate(`LBVH pass ${p}`, 16, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+          device.queue.writeBuffer(u, 0, new Uint32Array([leafCount, groupCount, p * 8, 0]));
+          passUniforms.push(u);
+        }
+        const levelUniforms: { readonly first: number; readonly uniform: GPUBuffer }[] = [];
+        for (let first = leafCount >> 1; first > 0; first >>= 1) {
+          const u = this.allocate(`LBVH refit ${first}`, 16, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+          device.queue.writeBuffer(u, 0, new Uint32Array([leafCount, groupCount, 0, first]));
+          levelUniforms.push({ first, uniform: u });
+        }
+        this.lbvhScratch = { keysA, valsA, keysB, valsB, blockHist, passUniforms, levelUniforms };
+      } else {
+        this.lbvhScratch = null;
+      }
       this.topResources = device.createBindGroup({ layout: buildTop.getBindGroupLayout(0), entries:
         [source.bounds, source.sourceSnapshot, source.records, this.top, this.limits]
           .map((buffer, binding) => ({ binding, resource: { buffer } })) });
@@ -130,21 +176,35 @@ export class GiSceneQuery extends GiGpuOwner {
     if (pending === undefined) {
       const compile = PipelineCompilationQueue.forDevice(device);
       const run = (descriptor: GPUComputePipelineDescriptor) => compile.run(() => device.createComputePipelineAsync(descriptor), descriptor.label);
-      pending = Promise.all([run({
-        label: "GI scene query",
-        layout: "auto",
-        compute: { module: device.createShaderModule({ label: "GI scene query", code: giSceneQueryWgsl(false, wide) }), entryPoint: "gi_scene_trace" },
-      }), run({
-        label: "GI instance index", layout: "auto",
-        compute: { module: device.createShaderModule({ code: GI_SCENE_TOP_LEVEL_WGSL }), entryPoint: "gi_build_top" },
-      }), run({
-        label: "GI leaf index refit", layout: "auto",
-        compute: { module: device.createShaderModule({ code: giSceneRefitWgsl(wide) }), entryPoint: "gi_refit_leaves" },
-      })]);
+      pending = Promise.all([
+        run({
+          label: "GI scene query",
+          layout: "auto",
+          compute: { module: device.createShaderModule({ label: "GI scene query", code: giSceneQueryWgsl(false, wide) }), entryPoint: "gi_scene_trace" },
+        }),
+        run({
+          label: "GI instance index", layout: "auto",
+          compute: { module: device.createShaderModule({ code: GI_SCENE_TOP_LEVEL_WGSL }), entryPoint: "gi_build_top" },
+        }),
+        run({
+          label: "GI leaf index refit", layout: "auto",
+          compute: { module: device.createShaderModule({ code: giSceneRefitWgsl(wide) }), entryPoint: "gi_refit_leaves" },
+        }),
+        Promise.all([
+          run({ label: "GI LBVH morton", layout: "auto", compute: { module: device.createShaderModule({ code: GI_LBVH_MORTON_WGSL }), entryPoint: "gi_lbvh_morton" } }),
+          run({ label: "GI LBVH hist", layout: "auto", compute: { module: device.createShaderModule({ code: GI_LBVH_RADIX_HISTOGRAM_WGSL }), entryPoint: "gi_lbvh_radix_histogram" } }),
+          run({ label: "GI LBVH prefix", layout: "auto", compute: { module: device.createShaderModule({ code: GI_LBVH_RADIX_PREFIX_WGSL }), entryPoint: "gi_lbvh_radix_prefix" } }),
+          run({ label: "GI LBVH scatter", layout: "auto", compute: { module: device.createShaderModule({ code: GI_LBVH_RADIX_SCATTER_WGSL }), entryPoint: "gi_lbvh_radix_scatter" } }),
+          run({ label: "GI LBVH leaves", layout: "auto", compute: { module: device.createShaderModule({ code: GI_LBVH_WRITE_LEAVES_WGSL }), entryPoint: "gi_lbvh_write_leaves" } }),
+          run({ label: "GI LBVH refit", layout: "auto", compute: { module: device.createShaderModule({ code: GI_LBVH_REFIT_LEVEL_WGSL }), entryPoint: "gi_lbvh_refit_level" } }),
+        ]).then(([morton, histogram, prefix, scatter, writeLeaves, refitLevel]): LbvhPipelines => ({
+          morton, histogram, prefix, scatter, writeLeaves, refitLevel
+        })),
+      ]);
       pipelines[variant].set(device, pending);
       void pending.catch(() => { pipelines[variant].delete(device); });
     }
-    const [trace, top, refit] = await pending;
+    const [trace, top, refit, lbvh] = await pending;
     let cached = cacheTriangles ? cachePipelines[variant].get(device) : undefined;
     if (cacheTriangles && device.limits.maxStorageBuffersPerShaderStage < 15) {
       throw new RangeError("GI exact triangle cache requires 15 storage bindings");
@@ -162,7 +222,7 @@ export class GiSceneQuery extends GiGpuOwner {
       cachePipelines[variant].set(device, cached);
       void cached.catch(() => { cachePipelines[variant].delete(device); });
     }
-    return new GiSceneQuery(device, trace, top, refit, source, leases, maximumBytes, distance, accounting, await cached, wide, domain);
+    return new GiSceneQuery(device, trace, top, refit, lbvh, source, leases, maximumBytes, distance, accounting, await cached, wide, domain);
   }
 
   /** Instance records, transforms and world bounds this query traces (read-only; the World SDF
@@ -184,8 +244,81 @@ export class GiSceneQuery extends GiGpuOwner {
    * `encode()` call per instance; a consumer that never calls `encode()` (e.g. the World
    * SDF compose candidate gather, G1 step 2/3) needs the top-level BVH without issuing any
    * ray batch, so this is now its own idempotent entry point. `encode()` calls it too. */
+  /** Marks the top-level instance BVH dirty after an in-place transform patch (GI G3a). */
+  invalidateTopLevel(): void {
+    this.topDirty = true;
+  }
+
+  private encodeTopLevelBuild(command: GPUCommandContext): void {
+    if (this.lbvhScratch === null) {
+      const pass = command.gpu_encoder.beginComputePass({ label: "GI build instance index" });
+      pass.setPipeline(this.buildTop);
+      pass.setBindGroup(0, this.topResources);
+      pass.dispatchWorkgroups(1);
+      pass.end();
+      return;
+    }
+    // G3c: multi-dispatch 32-bit Morton + 4-pass 8-bit Radix Sort + Leaf Write + Level Refit
+    const s = this.lbvhScratch;
+    const groups = Math.ceil(this.leafCount / 256);
+    const pass = command.gpu_encoder.beginComputePass({ label: "GI LBVH top-level build" });
+    pass.setPipeline(this.lbvh.morton);
+    pass.setBindGroup(0, this.device.createBindGroup({
+      layout: this.lbvh.morton.getBindGroupLayout(0),
+      entries: [this.source.bounds, this.source.sourceSnapshot, this.source.records, s.keysA, s.valsA, this.limits]
+        .map((buffer, binding) => ({ binding, resource: { buffer } })),
+    }));
+    pass.dispatchWorkgroups(groups);
+
+    let inK = s.keysA, inV = s.valsA, outK = s.keysB, outV = s.valsB;
+    for (let p = 0; p < 4; p++) {
+      const u = s.passUniforms[p]!;
+      pass.setPipeline(this.lbvh.histogram);
+      pass.setBindGroup(0, this.device.createBindGroup({
+        layout: this.lbvh.histogram.getBindGroupLayout(0),
+        entries: [inK, s.blockHist, u].map((buffer, binding) => ({ binding, resource: { buffer } })),
+      }));
+      pass.dispatchWorkgroups(groups);
+
+      pass.setPipeline(this.lbvh.prefix);
+      pass.setBindGroup(0, this.device.createBindGroup({
+        layout: this.lbvh.prefix.getBindGroupLayout(0),
+        entries: [s.blockHist, u].map((buffer, binding) => ({ binding, resource: { buffer } })),
+      }));
+      pass.dispatchWorkgroups(1);
+
+      pass.setPipeline(this.lbvh.scatter);
+      pass.setBindGroup(0, this.device.createBindGroup({
+        layout: this.lbvh.scatter.getBindGroupLayout(0),
+        entries: [inK, inV, s.blockHist, outK, outV, u].map((buffer, binding) => ({ binding, resource: { buffer } })),
+      }));
+      pass.dispatchWorkgroups(groups);
+
+      [inK, outK] = [outK, inK];
+      [inV, outV] = [outV, inV];
+    }
+
+    pass.setPipeline(this.lbvh.writeLeaves);
+    pass.setBindGroup(0, this.device.createBindGroup({
+      layout: this.lbvh.writeLeaves.getBindGroupLayout(0),
+      entries: [this.source.bounds, this.source.sourceSnapshot, this.source.records, inV, this.top, this.limits]
+        .map((buffer, binding) => ({ binding, resource: { buffer } })),
+    }));
+    pass.dispatchWorkgroups(groups);
+
+    pass.setPipeline(this.lbvh.refitLevel);
+    for (const lvl of s.levelUniforms) {
+      pass.setBindGroup(0, this.device.createBindGroup({
+        layout: this.lbvh.refitLevel.getBindGroupLayout(0),
+        entries: [this.top, lvl.uniform].map((buffer, binding) => ({ binding, resource: { buffer } })),
+      }));
+      pass.dispatchWorkgroups(Math.ceil(lvl.first / 256));
+    }
+    pass.end();
+  }
+
   ensureTopLevelBuilt(command: GPUCommandContext): void {
-    if (this.built) {
+    if (this.built && !this.topDirty) {
       return;
     }
     if (this.buildCommand !== null && this.buildCommand !== command) {
@@ -195,28 +328,31 @@ export class GiSceneQuery extends GiGpuOwner {
       return;
     }
     this.buildCommand = command;
-    for (const copy of this.index.copies) {
-      command.copyBufferToBuffer(copy.buffer, 0, this.directories, copy.offset, copy.buffer.size);
-    }
-    const pass = command.gpu_encoder.beginComputePass({ label: "GI build instance index" });
-    pass.setPipeline(this.buildTop);
-    pass.setBindGroup(0, this.topResources);
-    pass.dispatchWorkgroups(1);
-    pass.setPipeline(this.refit);
-    pass.setBindGroup(0, this.refitResources);
-    pass.dispatchWorkgroups(1);
-    pass.end();
-    if (this.cached !== undefined) {
-      const build = command.gpu_encoder.beginComputePass({ label: "GI decode retained leaf positions" });
-      build.setPipeline(this.cached[0]);
-      for (const segment of this.triangleBuild) {
-        build.setBindGroup(0, segment.group);
-        build.dispatchWorkgroups(segment.rows);
+    const initialBuild = !this.built;
+    if (initialBuild) {
+      for (const copy of this.index.copies) {
+        command.copyBufferToBuffer(copy.buffer, 0, this.directories, copy.offset, copy.buffer.size);
       }
-      build.end();
+    }
+    this.encodeTopLevelBuild(command);
+    if (initialBuild) {
+      const pass = command.gpu_encoder.beginComputePass({ label: "GI leaf index refit" });
+      pass.setPipeline(this.refit);
+      pass.setBindGroup(0, this.refitResources);
+      pass.dispatchWorkgroups(1);
+      pass.end();
+      if (this.cached !== undefined) {
+        const build = command.gpu_encoder.beginComputePass({ label: "GI decode retained leaf positions" });
+        build.setPipeline(this.cached[0]);
+        for (const segment of this.triangleBuild) {
+          build.setBindGroup(0, segment.group);
+          build.dispatchWorkgroups(segment.rows);
+        }
+        build.end();
+      }
     }
     command.observeSubmission({
-      submitted: () => { this.buildCommand = null; this.built = true; },
+      submitted: () => { this.buildCommand = null; this.built = true; this.topDirty = false; },
       aborted: () => { this.buildCommand = null; },
       failed: () => { this.buildCommand = null; },
     });

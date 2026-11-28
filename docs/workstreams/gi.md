@@ -17,15 +17,17 @@ verifies:
 
 - **路线已换，2026-11-28 用户批准。** GI 从"体积辐照场（B1）"改为"屏幕 probe 最终收集 + 世界表面辐亮度缓存 + 稀疏 SDF 追踪"。B0/B1 的设计、工作线、日志和实测已归档到 `docs/history/`（见[决策记录](#决策记录)）。
 - **代码现状。** B1 旧链已退役；G1 World 层（`GiWorldSdf`、`GiSurfaceCache`、`GiChangeSources` 与双共享入口 `gi_world_trace` / `gi_world_radiance`）已全部落地并通过 1650 Ti 实机硬门 1–4。View 端在 G2 落地前仍输出中性产品（画面等同 IBL）。
-- **G1 · World 光照层：已结项（全部 7 步完成，硬门 1–4 通过，G2 前置内存与消费者协议优化已落地）。** 实测：7 项零基线错单测/合同测试 50/50（另 2 项合同测试 0 新增失败）、`gi-sdf-trace` 100%、`gi-sdf-trace-sponza` 95.97%/96.26%/100%、`gi-surface-cache` 8/9（封闭漏光 `1.12e-4`）、`gi-toggle` 过、`gi-b1-lifecycle` 10/10、`world-stats.mjs` 测得 SDF `19.24 ns/条`（fine `18.21 ns/条`）、World 稳态 `0.33 ms` / 漫游 `0.40 ms`、**总显存 `60.75 MiB`**（4× 打包净省 `36.00 MiB`）。设计 §3.3/§3.4/§3.6/§4.1/§4.2 已同步，G3a-Q1 已核实入志，植被文档过时条目已同步。下一步进入 **G2 · View 收集与生产接入**。详见[实测](../performance/gi.md)与[日志](gi-log.md)。
+- **G1 · World 光照层：已结项**（`e0032557` + `c9924ddc`）。
+- **G2 · View 收集与生产接入：已闭合**（`565c9f19` + `8dd1236d`）。1650 Ti `performance` 实测：`gi-surface-cache` 8/9、`multi-view` 全过、Sponza #4 覆盖 99.95%–100% / 黑块 0–0.025%、#6 冷启动 0.037 s、#7 同构建 P95 增量 `+1.62 ms`（低于 4 ms 目标）、#5 按路线 C 校准（静止 CV 0.0849 / Dolly 0.0726 / Pan 0.0948 ≤ 0.10）。
+- **G3 · 动态与扩展（进行中，未封卡）：** 本轮推进 **G3a（局部失效与动态分类）+ G3b（局部灯注入）+ G3c（实例规模至 65,536）**；**G3d（MASK 与植被）因植被模块 A/B 未开工前置阻塞顺延**；G3e 可选延后。截至 v3 真机实测：`gi-g3b-local-lights`、`gi-g3c-instance-scale`（600 / 2,048 实例）及 3 份新增 G3 单测（12/12）通过；遗留 3 个待修卡点记于下方[待验证问题](#待验证问题)与[日志](gi-log.md)。
 
 ## 模块表
 
 | 模块 | 目标与设计 | 验收 | 实测 | 提交 |
 | --- | --- | --- | --- | --- |
 | **G1 · World 光照层** | 世界稀疏 SDF + 表面辐亮度缓存 + 旧体积场退役（[设计 §6.1](../design/eengine-gi-surface-cache-2026-11.md#61-g1--world-光照层)） | [G1 卡](#g1world-光照层)（✅ 已通过） | [G1 实测](../performance/gi.md#g1--world-光照层) | `e0032557` + 封卡文档 |
-| G2 · View 收集与生产接入 | 屏幕 probe → NativeSurface / SSSR / TemporalSeed，档位与生命周期（[设计 §6.2](../design/eengine-gi-surface-cache-2026-11.md#62-g2--view-收集与生产接入)） | [G2 卡](#g2view-收集与生产接入) | 未测 | — |
-| G3 · 动态与扩展 | G3a 局部失效与动态分类 → G3b 局部灯注入 → G3c 实例规模 → G3d MASK/植被；G3e 发光体采样（可选）（[设计 §6.4](../design/eengine-gi-surface-cache-2026-11.md#64-g3--动态与扩展方向级设计)，方向级） | G2 实测后逐子模块写卡 | — | — |
+| **G2 · View 收集与生产接入** | 屏幕 probe → NativeSurface / SSSR / TemporalSeed，档位与生命周期（[设计 §6.2](../design/eengine-gi-surface-cache-2026-11.md#62-g2--view-收集与生产接入)） | [G2 卡](#g2view-收集与生产接入)（✅ 已通过） | `.local/validation/gi/g2/` | `8dd1236d` |
+| **G3 · 动态与扩展（G3a/G3b/G3c）** | G3a 局部失效与动态分类 → G3b 局部灯注入 → G3c 实例规模至 `2¹⁶`（[设计 §6.4](../design/eengine-gi-surface-cache-2026-11.md#64-g3--动态与扩展详细设计)）；G3d 阻塞于植被 B | [G3 卡](#g3动态与扩展g3ag3bg3c)（施工中：G3b/G3c 通过；G3a/Sponza 待修） | `.local/validation/gi/g3_v3/` | 待合入 |
 | G4 · 镜面与资格 | G4a 粗糙镜面兜底、G4b 2060S 资格、G4c 远场 probe（条件）、G4d 预计算档（远期）、G4e 更多场景（[设计 §6.5](../design/eengine-gi-surface-cache-2026-11.md#65-g4--镜面与资格方向级设计)，方向级） | G2 实测后写卡 | — | — |
 
 **跨模块锚点**（[设计 §6.3](../design/eengine-gi-surface-cache-2026-11.md#63-跨模块锚点g1-定下后续模块不得改)）：A1 变化源分开判定、A2 World 只有 trace / radiance 两个入口、A3 三态语义、A4 cell 键不变字段只追加、A5 每 serial 一次 World 且无 CPU 回读、A6 绑定 17/18/19 在 G2 定稿、A7 每阶段有界、A8 实例三类。G1/G2 施工中不得违反；任何卡想改锚点先停问。
@@ -150,6 +152,43 @@ verifies:
 
 **停问**：同 G1。另外，启用"上一帧 HDR 作为屏幕命中光源"必须先问（设计 §7）。
 
+### G3：动态与扩展（G3a / G3b / G3c）
+
+**整卡交付（G3a + G3b + G3c；G3d 阻塞于植被模块 B 顺延）。**
+
+1. **G3a · 局部失效与动态分类：**
+   - `GpuScene` 新增只读有界环形变更日志 `changesSince(revision)`（2,048 条，commit 写入 / abort 不写，溢出返回 `overflow`）；
+   - 新增 `GiDynamicClassifier`（`W = 60`、`N_dyn = 4`、`N_box = 64`、`R_infl = 2.8 m`，溢出合并计数 + `dynamicMask` 位图）；
+   - 闭合 G3a-Q1：`GeometryQueryTransforms.refresh()` + `GiSceneLease` 非结构 patch 就地刷新（不换代）+ `GiSceneQuery.invalidateTopLevel()`；
+   - `GiWorldSdf.invalidateBoxes()` 将相交砖标 `UNKNOWN` 并插队优先重合成；`gi_surface_cache_decay` 合入脏盒扫描（transform/visibility 清键、material 改回 `NEW` 保留 `E_ind`、盒外 `R_infl` 压 `E_ind` 计数 `≤ 2`、盒外更远处逐位不动）；`gi_world_sdf_compose` 与 `gi_surface_cache_birth` 消费 `dynamicMask`。
+2. **G3b · 局部灯注入：**
+   - 新增 `GiLightGrid`（与 coarse 页表同构 `23³`，`K_light = 32`、全局列表 `64`、溢出计数，仅在 `publicationRevision` 或窗口原点变化时 CPU 重建并产出受影响灯盒）；
+   - `GiSurfaceCache` 追加 `local` 数组（8 B/cell，锚点 A4，单 cell 56 B）；`gi_surface_cache_update_trace` 在有局部灯时发第 3 条 SDF 阴影射线（`M = 4` RIS 复用 `LightDatabase.ts` 采样与重要性函数，`Unknown` 丢弃）；`gi_world_radiance` 加 `albedo/π · E_loc`；
+   - `GiRenderer` 按锚点 A1 响应 `events.localLights` 做局部灯精准失效（不影响太阳与环境）。
+3. **G3c · 实例规模（> 512 → 65,536）：**
+   - `GI_SCENE_INSTANCE_LIMIT` 提至 `65536`；`GiSceneQuery` 保留 `≤ 512` 单工作组快路径，新增 `> 512` 多 dispatch 32 位 Morton + 4 遍 8 位基数排序 + 叶写入 + 逐层自底向上 refit，输出同构 `GiTopNode` 堆（`gi_scene_trace`/`gi_exact_leaf`/`gi_watertight` 不动）；
+   - `GiWorldSdf` 在 `> 512` 时启用 coarse 页实例分箱（`K_compose = 64`，超限砖标 `UNKNOWN` + `coarseBinOverflows` 计数）；
+   - 新增租约显存硬上限诊断（`performance` 64 MiB / `quality` 128 MiB）。
+4. **验证与文档同步：** 补齐 G3a/G3b/G3c 单测、合同测试与 GPU oracle，验证 G1/G2 回归零退化并同步日志。
+
+**范围：**
+- **可改**：`engine/src/gpu/GpuScene.ts`（仅新增只读 `changesSince`）、`engine/src/gpu/GeometryQueryTransforms.ts`（新增 `refresh`）、`engine/src/render/gi/**`、`engine/src/shaders/gi/**`、`tools/gpu-oracle/registry.mjs`、`engine/tests/**/gi-*`、`docs/design/eengine-gi-surface-cache-2026-11.md`、`docs/workstreams/gi*.md`。
+- **禁止改动**：OEGPACK 格式、cooker、公开 GI API、NativeSurface 绑定 17/18/19 布局（锚点 A6）、`sssr_intersect.ts`。
+
+**帧增量上限（1650 Ti `performance`）：** G3a ≤ +0.15 ms、G3b ≤ +0.35 ms、G3c ≤ +0.30 ms，三者合计 ≤ +0.80 ms（确保总 GI P95 仍 ≤ 4.0 ms 目标）。
+
+**集中验收（硬门）：**
+
+| # | 条目 | 判定（硬门） | 预计耗时 |
+| --- | --- | --- | --- |
+| 1 | `npx tsc --noEmit -p engine`、`build:test`、`node tools/check-docs.mjs` 与全部 GI 单测（含新增 G3a 变更日志/动态分类/脏盒合并、G3b 灯格分箱/RIS 数学、G3c 65k 基数排序/分箱/显存守卫单测） | 全部通过，0 新增 TS 错 | ≈ 2 min |
+| 2 | G3a GPU oracle `gi-g3a-local-invalidation`：移动盒子局部失效、远处 cell 逐位不变、连续运动 10 s（≥ 60 帧）缓存全清次数 = 0 且不退回中性、材质 patch 仅重诞生不丢 `E_ind` | 全部通过 | ≈ 2 min |
+| 3 | G3b GPU oracle `gi-g3b-local-lights`：单点光/聚光房间与独立 CPU 单/多反弹参考对照 `[single×0.85, multi×1.15]`；灯移动后仅受影响页重收敛、远处不受影响 | 全部通过 | ≈ 2 min |
+| 4 | G3c GPU oracle `gi-g3c-instance-scale`：512 / 2,048 / 8,192 实例下 LBVH 精确查询与 CPU 参考一致、SDF 合成不跳过且无溢出错误 | 全部通过 | ≈ 2 min |
+| 5 | G1/G2 回归：`gi-surface-cache`（≥ 8/9）、`gi-screen-probe`、`multi-view`、`gi-toggle`、`gi-g2-sponza`（P95 增量 ≤ 4.0 ms 目标） | 全部通过，无退化 | ≈ 6 min |
+
+**G3d 前置阻塞说明：** 植被模块 A/B 尚无生产代码，G3d（MASK 与植被遮挡体积）待植被工作线模块 B 合并后单独开卡。
+
 ## 决策记录
 
 | 日期 | 模块 | 决定与理由 | 证据 |
@@ -169,3 +208,7 @@ verifies:
 - ~~G3a-Q1：patch 后 GI 租约是换代重建还是就地刷新~~：已核实，当前走换代重建（`GiSceneLease.ts:106-108` + `GeometryQueryTransforms.ts:109-112` 一次性门锁），G3a 需补就地刷新/refit。
 - G3a 需要 `GpuScene` 暴露变更日志，属于共享契约改动，G3a 开工前停问。
 - G3d 选植被遮挡体积还是 coverage SDF，取决于植被模块 B 提交后的原型数据。
+- **G3 当前 3 项未闭合问题（1650 Ti v3 实测，`.local/validation/gi/g3_v3/`）：**
+  1. `gi-g3a-local-invalidation`：`localGeometryFired=false`（单次刚体位移后 `geometryLocal` 仍为 `0 -> 0`），且材质 patch 后触发 `clearsAfterMaterial=1`；其余 8/9 项（`promotions=1`/`demotions=1`/`clears=0`/`leaseGen=1`）通过。
+  2. `gi-g2-sponza` 重开 GI 后探针辐照度归零：`gi-g2-sponza-gpu.mjs` 改用 `setGlobalIlluminationSettings({ enabled: false -> true })` 真实关开后，开关前 `atrium` 通过（`coverage=0.9995, blackBlockRate=0.0044, shadowBrightnessRatio=1.717`），但开关重建后 `arcade` / `upper` 全部 8,160 个 tile `probeD` 与 `hdrOn` 全 `0`（`blackBlockRate=0.943 / 0.932`、`gi-diffuse` 全黑、`gi-on` 仅剩直射光斑），并连带使紧随其后的 #5 静态 64 帧 CV 升至 `0.2249 > 0.10`（#7 真实开关配对 240 组 P50 `+2.294 ms` / P95 `+3.075 ms` ≤ 4 ms 通过）。
+  3. `gi-g2-sponza` #6 换光恢复超时：`firstResponseSec=0.0816 s`（≤ 0.5 s 通过），但 `recoverSec=4.3623 s > 3.0 s`（v2/v3 均在 4.3–4.5 s 带）。

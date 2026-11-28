@@ -611,12 +611,17 @@ export async function runGiG2SponzaGpu() {
         await captureProbeVisualPngs(p.name, await readProbeGridD(device, poseScreenRes));
       }
 
-      renderer.globalIllumination = { enabled: false, profile: "performance" };
-      for (let i = 0; i < 6; i++) await frame();
+      renderer.setGlobalIlluminationSettings({ enabled: false, profile: "performance" });
+      for (let i = 0; i < 8; i++) await frame();
       const tilesOff = await captureTiles();
       await captureHdrPng(`${p.name}-gi-off`, previewExposure);
 
-      renderer.globalIllumination = { enabled: true, profile: "performance" };
+      renderer.setGlobalIlluminationSettings({ enabled: true, profile: "performance" });
+      for (let i = 0; i < 600; i++) {
+        await frame();
+        const g = renderer.globalIlluminationEvidence(scene);
+        if (g?.worldReady && g.screens >= 1) break;
+      }
       for (let i = 0; i < 32; i++) await frame();
 
       const geomOn = tilesOn.filter((t) => t.hasGeom);
@@ -850,7 +855,7 @@ export async function runGiG2SponzaGpu() {
     // Gate #7 Same-build on/off paired benchmark (arcade walk)
     // =========================================================
     const measureWalkBlock = async (giConfig) => {
-      renderer.globalIllumination = giConfig;
+      renderer.setGlobalIlluminationSettings(giConfig);
       place(DOLLY.from, DOLLY.look);
       if (giConfig.enabled) {
         for (let i = 0; i < 600; i++) {
@@ -918,22 +923,28 @@ export async function runGiG2SponzaGpu() {
     // =========================================================
     // G3/G4 Side Observations (non-gating)
     // =========================================================
-    renderer.globalIllumination = { enabled: true, profile: "performance" };
+    renderer.setGlobalIlluminationSettings({ enabled: true, profile: "performance" });
     place(POSES[1].position, POSES[1].target);
+    for (let i = 0; i < 600; i++) {
+      await frame();
+      const g = renderer.globalIlluminationEvidence(scene);
+      if (g?.worldReady && g.screens >= 1) break;
+    }
     for (let i = 0; i < 24; i++) await frame();
+    const obsScreenRes = renderer.globalIlluminationOracleWorldState(scene).screenProbes.oracleViewResources();
     // G3b: screen-trace breakdown + SDF ns/ray
     const g3bMiss = { offscreen: 0, thicknessFail: 0, towardCamera: 0 };
     let g3bHits = 0, g3bMisses = 0;
     const f0 = renderer.frame_count + 1;
     for (let i = 0; i < 16; i++) {
       await frame();
-      const cnt = await readBufferTyped(device, screenRes.counters, Uint32Array, 16);
-      const mc = Math.min(cnt[0], screenRes.maxRays);
-      const hc = Math.min(cnt[1], screenRes.maxRays);
+      const cnt = await readBufferTyped(device, obsScreenRes.counters, Uint32Array, 16);
+      const mc = Math.min(cnt[0], obsScreenRes.maxRays);
+      const hc = Math.min(cnt[1], obsScreenRes.maxRays);
       g3bMisses += mc;
       g3bHits += hc;
       if (mc > 0) {
-        const mq = await readBufferTyped(device, screenRes.missQueue, Uint32Array, mc * 32);
+        const mq = await readBufferTyped(device, obsScreenRes.missQueue, Uint32Array, mc * 32);
         for (let m = 0; m < mc; m++) {
           const fl = mq[m * 8 + 7];
           if (fl === 1) g3bMiss.offscreen++;

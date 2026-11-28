@@ -366,7 +366,7 @@ export async function runGiScreenProbeGpu() {
     const hdrOn = new Float32Array(hdrAcc.length);
     for (let j = 0; j < hdrAcc.length; j++) hdrOn[j] = hdrAcc[j] / 8;
 
-    renderer.globalIllumination = { enabled: false, profile: "performance", contactOcclusion: 0 };
+    renderer.setGlobalIlluminationSettings({ enabled: false, profile: "performance", contactOcclusion: 0 });
     for (let i = 0; i < 6; i++) await frame();
     const hdrOff = await captureHdrLinear();
 
@@ -469,7 +469,7 @@ export async function runGiScreenProbeGpu() {
     assert.ok(floorReport.darkerThanGiOff, `shaded-floor must be darker than GI-off IBL: ${JSON.stringify(floorReport)}`);
 
     // 3. Re-enable GI cleanly to verify toggle recovery + zero leak.
-    renderer.globalIllumination = { enabled: true, profile: "performance", contactOcclusion: 0 };
+    renderer.setGlobalIlluminationSettings({ enabled: true, profile: "performance", contactOcclusion: 0 });
     for (let i = 0; i < 120; i++) {
       await frame();
       const g = renderer.globalIlluminationEvidence(scene);

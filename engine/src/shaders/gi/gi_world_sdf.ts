@@ -158,6 +158,7 @@ struct GiWorldSdfTopNode {
 @group(0) @binding(7) var<storage, read> gi_world_sdf_transforms: array<GeometryQueryInstance>;
 @group(0) @binding(8) var gi_world_sdf_fine_atlas: texture_storage_3d<r32uint, write>;
 @group(0) @binding(9) var gi_world_sdf_coarse_atlas: texture_storage_3d<r32uint, write>;
+@group(0) @binding(10) var<storage, read> gi_world_sdf_dynamic_mask: array<u32>;
 
 fn gi_world_sdf_affine(matrix: array<f32, 12>, point: vec3f, weight: f32) -> vec3f {
   return vec3f(matrix[0], matrix[1], matrix[2]) * point.x +
@@ -333,6 +334,11 @@ fn gi_world_sdf_gather_candidates(low: vec3f, high: vec3f) {
     }
     if index >= gi_world_sdf_limits.w {
       if node.occupied == 0u {
+        continue;
+      }
+      let dynWord = node.instance >> 5u;
+      if dynWord < arrayLength(&gi_world_sdf_dynamic_mask) &&
+        (gi_world_sdf_dynamic_mask[dynWord] & (1u << (node.instance & 31u))) != 0u {
         continue;
       }
       let instance = gi_world_sdf_instances[node.instance];

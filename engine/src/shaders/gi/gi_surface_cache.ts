@@ -82,6 +82,8 @@ export const GI_SURFACE_CACHE_QUERIED_BIT = 1 << 18;
 export const GI_SURFACE_CACHE_GEOMETRY_WORDS = 4;
 export const GI_SURFACE_CACHE_MATERIAL_WORDS = 3;
 export const GI_SURFACE_CACHE_INDIRECT_WORDS = 2;
+/** G3b (anchor A4): 8 B/cell (2 u32: pack2x16float(E_loc.rg), pack2x16float(E_loc.b, count)). */
+export const GI_SURFACE_CACHE_LOCAL_WORDS = 2;
 
 /** Pure CPU mirror of the WGSL `gi_surface_cache_mix32` hash below (Chris Wellons' public
  * domain "lowbias32" triple-xorshift-multiply mix). Exported for unit tests; the GPU is the
@@ -174,6 +176,7 @@ const GI_SURFACE_CACHE_PI: f32 = 3.14159265358979;
 const GI_SURFACE_CACHE_SUN_VALID: u32 = 1u;
 const GI_SURFACE_CACHE_SUN_VISIBLE: u32 = 2u;
 const GI_SURFACE_CACHE_BOUNCE_VALID: u32 = 4u;
+const GI_SURFACE_CACHE_LOCAL_VALID: u32 = 8u;
 `;
 
 /** Cell storage (group 1, bindings 0-6): the only group `gi_world_radiance` touches, so a
@@ -193,6 +196,7 @@ struct GiSurfaceCacheWorldUniform {
 @group(1) @binding(4) var<storage, read_write> gi_surface_cache_indirect: array<u32>;
 @group(1) @binding(5) var<storage, read_write> gi_surface_cache_sun: array<u32>;
 @group(1) @binding(6) var<uniform> gi_surface_cache_world: GiSurfaceCacheWorldUniform;
+@group(1) @binding(7) var<storage, read_write> gi_surface_cache_local: array<u32>;
 
 fn gi_surface_cache_mix32(input: u32) -> u32 {
   var x = input;
@@ -310,6 +314,19 @@ fn gi_surface_cache_write_indirect(slot: u32, eInd: vec3f, count: f32) {
   gi_surface_cache_indirect[base + 1u] = pack2x16float(vec2f(eInd.z, count));
 }
 
+fn gi_surface_cache_read_local(slot: u32) -> vec4f {
+  let base = slot * ${GI_SURFACE_CACHE_LOCAL_WORDS}u;
+  let rg = unpack2x16float(gi_surface_cache_local[base]);
+  let bc = unpack2x16float(gi_surface_cache_local[base + 1u]);
+  return vec4f(rg.x, rg.y, bc.x, bc.y);
+}
+
+fn gi_surface_cache_write_local(slot: u32, eLoc: vec3f, count: f32) {
+  let base = slot * ${GI_SURFACE_CACHE_LOCAL_WORDS}u;
+  gi_surface_cache_local[base] = pack2x16float(eLoc.xy);
+  gi_surface_cache_local[base + 1u] = pack2x16float(vec2f(eLoc.z, count));
+}
+
 fn gi_surface_cache_pack_sun(vSun: f32, epoch: u32) -> u32 {
   return (pack2x16float(vec2f(vSun, 0.0)) & 0xffffu) | (epoch << 16u);
 }
@@ -382,6 +399,7 @@ fn gi_surface_cache_lookup_or_create(p: vec3f, n: vec3f) -> GiSurfaceCacheSlot {
       if cas.exchanged {
         atomicStore(&gi_surface_cache_life[slot], GI_SURFACE_CACHE_LIFE | (GI_SURFACE_CACHE_STATE_NEW << 16u));
         gi_surface_cache_write_geometry(slot, p, n);
+        gi_surface_cache_write_local(slot, vec3f(0.0), 0.0);
         result.slot = slot; result.found = true; result.created = true;
         return result;
       }
@@ -430,10 +448,11 @@ fn gi_world_radiance(p: vec3f, n: vec3f) -> GiWorldRadianceResult {
   let material = gi_surface_cache_read_material(located.slot);
   let geometry = gi_surface_cache_read_geometry(located.slot);
   let indirect = gi_surface_cache_read_indirect(located.slot);
+  let localIrr = gi_surface_cache_read_local(located.slot);
   let sun = gi_surface_cache_unpack_sun(gi_surface_cache_sun[located.slot]);
   let ndotl = max(dot(geometry.normal, gi_surface_cache_world.sunDirection.xyz), 0.0);
   result.Lo = material.emission + (material.albedo / GI_SURFACE_CACHE_PI) *
-    (gi_surface_cache_world.sunIrradiance.xyz * sun.x * ndotl + indirect.xyz);
+    (gi_surface_cache_world.sunIrradiance.xyz * sun.x * ndotl + localIrr.xyz + indirect.xyz);
   result.ready = true;
   return result;
 }
@@ -460,6 +479,21 @@ struct GiSurfaceCacheDecayControl { cursor: u32, windowSize: u32, pad0: u32, pad
 @group(3) @binding(8) var<storage, read_write> gi_surface_cache_staging: array<vec4f>;
 struct GiSurfaceCacheFrameControl { frameIndex: u32, pad0: u32, pad1: u32, pad2: u32 }
 @group(3) @binding(9) var<uniform> gi_surface_cache_frame_control: GiSurfaceCacheFrameControl;
+@group(3) @binding(10) var<storage, read> gi_surface_cache_dirty_boxes: array<vec4f>;
+@group(3) @binding(11) var<storage, read> gi_surface_cache_dynamic_mask: array<u32>;
+struct GiLightGridUniform {
+  origin: vec4i,
+  counts: vec4u,
+}
+struct GiLightRecord {
+  posOrDirType: vec4f,
+  colorRange: vec4f,
+  spotDirCone: vec4f,
+  penumbraRadius: vec4f,
+}
+@group(3) @binding(12) var<uniform> gi_light_grid_uniform: GiLightGridUniform;
+@group(3) @binding(13) var<storage, read> gi_light_records: array<GiLightRecord>;
+@group(3) @binding(14) var<storage, read> gi_light_grid_data: array<u32>;
 `;
 
 export const GI_SURFACE_CACHE_RESET_WORKGROUP = GI_SURFACE_CACHE_WORKGROUP;
@@ -496,6 +530,52 @@ fn gi_surface_cache_decay(@builtin(global_invocation_id) id: vec3u) {
   if i >= GI_SURFACE_CACHE_CAPACITY { return; }
   let key = atomicLoad(&gi_surface_cache_keys[i]);
   if key == 0u { return; }
+
+  let dirtyCount = gi_surface_cache_decay_control.pad0;
+  var forceRebirth = false;
+  if dirtyCount > 0u {
+    let cellPos = gi_surface_cache_read_geometry(i).position;
+    var clampIndirect = false;
+    var resetLocal = false;
+    for (var b = 0u; b < dirtyCount; b++) {
+      let b0 = gi_surface_cache_dirty_boxes[b * 2u];
+      let b1 = gi_surface_cache_dirty_boxes[b * 2u + 1u];
+      let bMin = b0.xyz;
+      let bMax = b1.xyz;
+      let kind = u32(b0.w + 0.5);
+      let rInfl = b1.w;
+      let inside = all(cellPos >= bMin) && all(cellPos <= bMax);
+      if inside {
+        if kind == 0u {
+          atomicStore(&gi_surface_cache_keys[i], 0u);
+          atomicStore(&gi_surface_cache_life[i], 0u);
+          gi_surface_cache_write_local(i, vec3f(0.0), 0.0);
+          return;
+        } else if kind == 1u {
+          forceRebirth = true;
+        } else if kind == 2u {
+          resetLocal = true;
+          clampIndirect = true;
+        }
+      } else if rInfl > 0.0 {
+        let clamped = clamp(cellPos, bMin, bMax);
+        let d = cellPos - clamped;
+        if dot(d, d) <= rInfl * rInfl {
+          clampIndirect = true;
+        }
+      }
+    }
+    if resetLocal {
+      gi_surface_cache_write_local(i, vec3f(0.0), 0.0);
+    }
+    if clampIndirect {
+      let ind = gi_surface_cache_read_indirect(i);
+      if ind.w > 2.0 {
+        gi_surface_cache_write_indirect(i, ind.xyz, 2.0);
+      }
+    }
+  }
+
   for (var attempt = 0u; attempt < 4u; attempt++) {
     let old = atomicLoad(&gi_surface_cache_life[i]);
     let lifeVal = old & 0xffffu;
@@ -506,13 +586,14 @@ fn gi_surface_cache_decay(@builtin(global_invocation_id) id: vec3u) {
       atomicStore(&gi_surface_cache_life[i], 0u);
       return;
     }
-    let nextLife = select(lifeVal - 1u, GI_SURFACE_CACHE_LIFE, queried);
-    let newWord = nextLife | (state << 16u);
+    let nextState = select(state, GI_SURFACE_CACHE_STATE_NEW, forceRebirth && state != GI_SURFACE_CACHE_STATE_VOID);
+    let nextLife = select(lifeVal - 1u, GI_SURFACE_CACHE_LIFE, queried || forceRebirth);
+    let newWord = nextLife | (nextState << 16u);
     if !atomicCompareExchangeWeak(&gi_surface_cache_life[i], old, newWord).exchanged { continue; }
-    if state == GI_SURFACE_CACHE_STATE_NEW {
+    if nextState == GI_SURFACE_CACHE_STATE_NEW {
       let slot = atomicAdd(&gi_surface_cache_counters[0], 1u);
       if slot < GI_SURFACE_CACHE_N_BIRTH { gi_surface_cache_birth_queue[slot] = i; }
-    } else if state == GI_SURFACE_CACHE_STATE_PENDING || state == GI_SURFACE_CACHE_STATE_READY {
+    } else if nextState == GI_SURFACE_CACHE_STATE_PENDING || nextState == GI_SURFACE_CACHE_STATE_READY {
       let distanceFromCursor = (i + GI_SURFACE_CACHE_CAPACITY - gi_surface_cache_decay_control.cursor) % GI_SURFACE_CACHE_CAPACITY;
       let windowed = distanceFromCursor < gi_surface_cache_decay_control.windowSize;
       if queried || windowed {
@@ -557,9 +638,17 @@ fn gi_surface_cache_birth_apply(@builtin(global_invocation_id) id: vec3u) {
   // GI_LEAF_UNKNOWN, or a MASK-rejected ray GiExactTrace could not resolve) must become
   // void, never a silently-wrong albedo (design §3.2 "身份 Unknown，cell 都转为 void").
   if hit.identity.x == 1u {
-    let material = gi_surface_cache_birth_materials[i];
-    gi_surface_cache_write_material(cellIndex, material.diffuse.rgb, material.emission.rgb);
-    gi_surface_cache_set_state(cellIndex, GI_SURFACE_CACHE_STATE_PENDING, true);
+    let instIdx = hit.identity.y;
+    let dynWord = instIdx >> 5u;
+    let isDynamic = dynWord < arrayLength(&gi_surface_cache_dynamic_mask) &&
+      (gi_surface_cache_dynamic_mask[dynWord] & (1u << (instIdx & 31u))) != 0u;
+    if isDynamic {
+      gi_surface_cache_set_state(cellIndex, GI_SURFACE_CACHE_STATE_VOID, false);
+    } else {
+      let material = gi_surface_cache_birth_materials[i];
+      gi_surface_cache_write_material(cellIndex, material.diffuse.rgb, material.emission.rgb);
+      gi_surface_cache_set_state(cellIndex, GI_SURFACE_CACHE_STATE_PENDING, true);
+    }
   } else {
     gi_surface_cache_set_state(cellIndex, GI_SURFACE_CACHE_STATE_VOID, false);
   }
@@ -581,13 +670,49 @@ fn gi_surface_cache_cosine_sample(normal: vec3f, xi: vec2f) -> vec3f {
   return normalize(r * cos(phi) * tangent + r * sin(phi) * bitangent + localZ * normal);
 }
 
+fn gi_eval_local_light_irradiance(rec: GiLightRecord, pos: vec3f, normal: vec3f) -> vec4f {
+  let ltype = u32(rec.posOrDirType.w + 0.5);
+  if ltype == 2u {
+    let toLight = normalize(rec.posOrDirType.xyz);
+    let ndl = max(dot(normal, toLight), 0.0);
+    if ndl <= 0.0 { return vec4f(0.0); }
+    return vec4f(rec.colorRange.xyz * ndl, GI_SURFACE_CACHE_RAY_T_MAX);
+  }
+  let delta = rec.posOrDirType.xyz - pos;
+  let dist2 = dot(delta, delta);
+  if dist2 <= 1e-6 { return vec4f(0.0); }
+  let dist = sqrt(dist2);
+  let range = rec.colorRange.w;
+  if range > 0.0 && dist >= range { return vec4f(0.0); }
+  let toLight = delta / dist;
+  let ndl = max(dot(normal, toLight), 0.0);
+  if ndl <= 0.0 { return vec4f(0.0); }
+  var atten = 1.0 / max(dist2, 0.01);
+  if range > 0.0 {
+    let ratio = dist / range;
+    let r2 = ratio * ratio;
+    let win = max(1.0 - r2 * r2, 0.0);
+    atten *= win * win;
+  }
+  if ltype == 1u {
+    let spotCos = dot(-toLight, rec.spotDirCone.xyz);
+    let coneCos = rec.spotDirCone.w;
+    let penCos = rec.penumbraRadius.x;
+    if spotCos <= coneCos { return vec4f(0.0); }
+    let t = clamp((spotCos - coneCos) / max(penCos - coneCos, 1e-4), 0.0, 1.0);
+    atten *= t * t * (3.0 - 2.0 * t);
+  }
+  return vec4f(rec.colorRange.xyz * (atten * ndl), dist);
+}
+
 @compute @workgroup_size(${GI_SURFACE_CACHE_WORKGROUP})
 fn gi_surface_cache_update_trace(@builtin(global_invocation_id) id: vec3u) {
   let i = id.x;
   if i >= GI_SURFACE_CACHE_U_CELLS { return; }
   let cellIndex = gi_surface_cache_update_queue[i];
   if cellIndex == GI_SURFACE_CACHE_SENTINEL {
-    gi_surface_cache_staging[i] = vec4f(0.0);
+    gi_surface_cache_staging[i * 2u] = vec4f(0.0);
+    gi_surface_cache_staging[i * 2u + 1u] = vec4f(0.0);
     return;
   }
   let geometry = gi_surface_cache_read_geometry(cellIndex);
@@ -595,6 +720,7 @@ fn gi_surface_cache_update_trace(@builtin(global_invocation_id) id: vec3u) {
   let origin = geometry.position + geometry.normal * GI_SURFACE_CACHE_RAY_BIAS;
   var flags = 0u;
   var bounceRadiance = vec3f(0.0);
+  var localIrradiance = vec3f(0.0);
 
   let ndotl = dot(geometry.normal, gi_surface_cache_world.sunDirection.xyz);
   let albedoLuminance = dot(material.albedo, vec3f(0.2126, 0.7152, 0.0722));
@@ -605,7 +731,6 @@ fn gi_surface_cache_update_trace(@builtin(global_invocation_id) id: vec3u) {
     } else if sunHit.kind == ${1}u {
       flags |= GI_SURFACE_CACHE_SUN_VALID | GI_SURFACE_CACHE_SUN_VISIBLE;
     }
-    // kind == Unknown (2u): leave invalid, skip this sample this serial.
   }
 
   let seed = cellIndex * 9781u + gi_surface_cache_frame_control.frameIndex * 6271u;
@@ -621,9 +746,80 @@ fn gi_surface_cache_update_trace(@builtin(global_invocation_id) id: vec3u) {
     flags |= GI_SURFACE_CACHE_BOUNCE_VALID;
     bounceRadiance = gi_environment(origin, bounceDirection);
   }
-  // kind == Unknown (2u): bounce sample skipped (not accumulated, not treated as 0).
 
-  gi_surface_cache_staging[i] = vec4f(bitcast<f32>(flags), bounceRadiance);
+  let totalLights = gi_light_grid_uniform.counts.x;
+  if totalLights > 0u && albedoLuminance > 0.0 {
+    let dim = gi_light_grid_uniform.counts.w;
+    let kLight = gi_light_grid_uniform.counts.z;
+    let globalCount = gi_light_grid_uniform.counts.y;
+    let halfDim = i32(dim / 2u);
+    let cCoord = vec3i(floor(geometry.position / 2.8));
+    let deltaC = cCoord - gi_light_grid_uniform.origin.xyz;
+    var pageCount = 0u;
+    var pageSlot = 0u;
+    if all(deltaC >= vec3i(-halfDim)) && all(deltaC <= vec3i(i32(dim) - 1 - halfDim)) {
+      let wx = u32(((cCoord.x % i32(dim)) + i32(dim)) % i32(dim));
+      let wy = u32(((cCoord.y % i32(dim)) + i32(dim)) % i32(dim));
+      let wz = u32(((cCoord.z % i32(dim)) + i32(dim)) % i32(dim));
+      pageSlot = (wz * dim + wy) * dim + wx;
+      pageCount = gi_light_grid_data[64u + pageSlot];
+    }
+    let candTotal = pageCount + globalCount;
+    if candTotal > 0u {
+      let draws = min(candTotal, 4u);
+      var wSum = 0.0;
+      var chosenIdx = 0u;
+      var chosenIrr = vec3f(0.0);
+      var chosenDist = 0.0;
+      var chosenW = 0.0;
+      var rng = seed ^ 0x517cc1b7u;
+      for (var m = 0u; m < draws; m++) {
+        rng = gi_surface_cache_mix32(rng + m * 1013u);
+        let pick = select(rng % candTotal, m, candTotal <= 4u);
+        var lightIdx = 0u;
+        if pick < pageCount {
+          lightIdx = gi_light_grid_data[64u + dim * dim * dim + pageSlot * kLight + pick];
+        } else {
+          lightIdx = gi_light_grid_data[pick - pageCount];
+        }
+        let rec = gi_light_records[lightIdx];
+        let eval4 = gi_eval_local_light_irradiance(rec, geometry.position, geometry.normal);
+        let targetPdf = dot(eval4.xyz, vec3f(0.2126, 0.7152, 0.0722));
+        let weight = targetPdf * f32(candTotal);
+        wSum += weight;
+        let u = f32(gi_surface_cache_mix32(rng ^ 0x2c1b3c6du)) * (1.0 / 4294967295.0);
+        if weight > 0.0 && u * wSum < weight {
+          chosenIdx = lightIdx;
+          chosenIrr = eval4.xyz;
+          chosenDist = eval4.w;
+          chosenW = targetPdf;
+        }
+      }
+      if wSum > 0.0 && chosenW > 0.0 {
+        let rec = gi_light_records[chosenIdx];
+        let ltype = u32(rec.posOrDirType.w + 0.5);
+        let toLight = select(normalize(rec.posOrDirType.xyz - geometry.position), normalize(rec.posOrDirType.xyz), ltype == 2u);
+        let tMax = max(chosenDist - GI_SURFACE_CACHE_RAY_BIAS, 0.02);
+        let lHit = gi_world_trace(origin, toLight, tMax);
+        if lHit.kind == ${1}u {
+          flags |= GI_SURFACE_CACHE_LOCAL_VALID;
+          localIrradiance = chosenIrr * ((wSum / f32(draws)) / max(chosenW, 1e-7));
+        } else if lHit.kind == ${0}u {
+          flags |= GI_SURFACE_CACHE_LOCAL_VALID;
+          localIrradiance = vec3f(0.0);
+        }
+      } else {
+        flags |= GI_SURFACE_CACHE_LOCAL_VALID;
+        localIrradiance = vec3f(0.0);
+      }
+    } else {
+      flags |= GI_SURFACE_CACHE_LOCAL_VALID;
+      localIrradiance = vec3f(0.0);
+    }
+  }
+
+  gi_surface_cache_staging[i * 2u] = vec4f(bitcast<f32>(flags), bounceRadiance);
+  gi_surface_cache_staging[i * 2u + 1u] = vec4f(localIrradiance, 0.0);
 }
 
 @compute @workgroup_size(${GI_SURFACE_CACHE_WORKGROUP})
@@ -632,7 +828,8 @@ fn gi_surface_cache_apply(@builtin(global_invocation_id) id: vec3u) {
   if i >= GI_SURFACE_CACHE_U_CELLS { return; }
   let cellIndex = gi_surface_cache_update_queue[i];
   if cellIndex == GI_SURFACE_CACHE_SENTINEL { return; }
-  let staging = gi_surface_cache_staging[i];
+  let staging = gi_surface_cache_staging[i * 2u];
+  let stagingLocal = gi_surface_cache_staging[i * 2u + 1u];
   let flags = bitcast<u32>(staging.x);
   let bounceRadiance = staging.yzw;
   let currentEpoch = bitcast<u32>(gi_surface_cache_world.referenceCamera.w);
@@ -652,6 +849,13 @@ fn gi_surface_cache_apply(@builtin(global_invocation_id) id: vec3u) {
     let sample = GI_SURFACE_CACHE_PI * bounceRadiance;
     let newIndirect = indirect.xyz + (sample - indirect.xyz) / newCount;
     gi_surface_cache_write_indirect(cellIndex, newIndirect, newCount);
+  }
+
+  if (flags & GI_SURFACE_CACHE_LOCAL_VALID) != 0u {
+    let localPrev = gi_surface_cache_read_local(cellIndex);
+    let newCount = min(localPrev.w + 1.0, GI_SURFACE_CACHE_N_MAX);
+    let newLocal = localPrev.xyz + (stagingLocal.xyz - localPrev.xyz) / newCount;
+    gi_surface_cache_write_local(cellIndex, newLocal, newCount);
   }
 
   let lifeWord = atomicLoad(&gi_surface_cache_life[cellIndex]);
@@ -676,6 +880,22 @@ fn gi_surface_cache_clamp_indirect(@builtin(global_invocation_id) id: vec3u) {
   let i = id.x;
   if i >= GI_SURFACE_CACHE_CAPACITY { return; }
   if atomicLoad(&gi_surface_cache_keys[i]) == 0u { return; }
+  let indirect = gi_surface_cache_read_indirect(i);
+  if indirect.w > 1.0 {
+    gi_surface_cache_write_indirect(i, indirect.xyz, 1.0);
+  }
+}
+`;
+
+export const GI_SURFACE_CACHE_RESET_LOCAL_WGSL = /* wgsl */ `
+${CELL_BYTES_WGSL}
+${CELL_STORAGE_WGSL}
+@compute @workgroup_size(${GI_SURFACE_CACHE_WORKGROUP})
+fn gi_surface_cache_reset_local(@builtin(global_invocation_id) id: vec3u) {
+  let i = id.x;
+  if i >= GI_SURFACE_CACHE_CAPACITY { return; }
+  if atomicLoad(&gi_surface_cache_keys[i]) == 0u { return; }
+  gi_surface_cache_write_local(i, vec3f(0.0), 0.0);
   let indirect = gi_surface_cache_read_indirect(i);
   if indirect.w > 2.0 {
     gi_surface_cache_write_indirect(i, indirect.xyz, 2.0);

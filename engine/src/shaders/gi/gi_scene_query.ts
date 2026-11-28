@@ -10,7 +10,22 @@ import { GI_HIT_FOOTPRINT_WGSL } from "./gi_hit_material.js";
 export const GI_SCENE_QUERY_WORKGROUP = 32;
 export const GI_SCENE_RAY_BYTES = 48;
 export const GI_SCENE_HIT_BYTES = 192;
-export const GI_SCENE_INSTANCE_LIMIT = 512;
+/** Fast single-workgroup bitonic top-level threshold; > 512 dispatches multi-pass LBVH (G3c). */
+export const GI_SCENE_FAST_TOP_LIMIT = 512;
+/** G3c top-level instance limit (2^16 = 65,536 instances). */
+export const GI_SCENE_INSTANCE_LIMIT = 65536;
+
+/** Pure CPU 30-bit Morton code matching `gi_spread` in WGSL (exported for unit tests). */
+export function giMortonCode30(x: number, y: number, z: number): number {
+  const spread = (v: number): number => {
+    let bits = (v >>> 0) & 1023;
+    bits = (bits | (bits << 16)) & 0x030000ff;
+    bits = (bits | (bits << 8)) & 0x0300f00f;
+    bits = (bits | (bits << 4)) & 0x030c30c3;
+    return ((bits | (bits << 2)) & 0x09249249) >>> 0;
+  };
+  return (spread(x) | (spread(y) << 1) | (spread(z) << 2)) >>> 0;
+}
 export const GI_CACHED_TRIANGLE_BYTES = 48;
 
 export const GI_BUILD_TRIANGLES_WGSL = /* wgsl */ `
@@ -114,7 +129,7 @@ struct GiTopNode {
 @group(0) @binding(2) var<storage, read> gi_transform: array<GeometryQueryInstance>;
 @group(0) @binding(3) var<storage, read_write> gi_top: array<GiTopNode>;
 @group(0) @binding(4) var<uniform> gi_limits: vec4u;
-var<workgroup> gi_order: array<vec2u, ${GI_SCENE_INSTANCE_LIMIT}>;
+var<workgroup> gi_order: array<vec2u, ${GI_SCENE_FAST_TOP_LIMIT}>;
 
 fn gi_spread(input: u32) -> u32 {
   var bits = input & 1023u;
@@ -181,6 +196,236 @@ fn gi_build_top(@builtin(local_invocation_id) id: vec3u) {
     }
     storageBarrier();
   }
+}
+`;
+
+/** G3c Multi-Dispatch LBVH Top-Level Builder (supports 513 .. 65,536 instances).
+ * Outputs the exact same `GiTopNode` complete binary heap (`1 .. 2*leafCount-1`) as
+ * `gi_build_top`, so `gi_scene_trace`, `gi_exact_leaf`, and `gi_watertight` need 0 changes. */
+export const GI_SCENE_LBVH_WGSL = /* wgsl */ `
+${GPU_INSTANCE_RECORD_WGSL}
+${GEOMETRY_QUERY_INSTANCE_WGSL}
+struct GiTopNode {
+  low: vec3f,
+  instance: u32,
+  high: vec3f,
+  occupied: u32,
+}
+struct GiLbvhPass {
+  leafCount: u32,
+  groupCount: u32,
+  shift: u32,
+  levelFirst: u32,
+}
+
+fn gi_spread30(input: u32) -> u32 {
+  var bits = input & 1023u;
+  bits = (bits | (bits << 16u)) & 0x030000ffu;
+  bits = (bits | (bits << 8u)) & 0x0300f00fu;
+  bits = (bits | (bits << 4u)) & 0x030c30c3u;
+  return (bits | (bits << 2u)) & 0x09249249u;
+}
+`;
+
+export const GI_LBVH_MORTON_WGSL = /* wgsl */ `
+${GI_SCENE_LBVH_WGSL}
+@group(0) @binding(0) var<storage, read> gi_bounds: array<vec4f>;
+@group(0) @binding(1) var<storage, read> gi_source: array<EEngineInstanceRecord>;
+@group(0) @binding(2) var<storage, read> gi_transform: array<GeometryQueryInstance>;
+@group(0) @binding(3) var<storage, read_write> gi_keys: array<u32>;
+@group(0) @binding(4) var<storage, read_write> gi_vals: array<u32>;
+@group(0) @binding(5) var<uniform> gi_limits: vec4u;
+
+@compute @workgroup_size(256)
+fn gi_lbvh_morton(@builtin(global_invocation_id) id: vec3u) {
+  let index = id.x;
+  let leafCount = gi_limits.w;
+  if index >= leafCount { return; }
+  var key = 0xffffffffu;
+  if index < gi_limits.x && (gi_source[index].flags & ${GPU_INSTANCE_FLAGS.Active}u) != 0u {
+    var low = vec3f(-3.0e30);
+    var high = vec3f(3.0e30);
+    if (gi_transform[index].shardGenerationMaskFlags[3] & 0x80000000u) == 0u &&
+      gi_transform[index].shardGenerationMaskFlags[2] != 0u {
+      low = gi_bounds[index * 2u].xyz;
+      high = gi_bounds[index * 2u + 1u].xyz;
+    }
+    let center = clamp((low * 0.5 + high * 0.5 + 64.0) * (1023.0 / 128.0), vec3f(0.0), vec3f(1023.0));
+    let coord = vec3u(center);
+    key = gi_spread30(coord.x) | (gi_spread30(coord.y) << 1u) | (gi_spread30(coord.z) << 2u);
+  }
+  gi_keys[index] = key;
+  gi_vals[index] = index;
+}
+`;
+
+export const GI_LBVH_RADIX_HISTOGRAM_WGSL = /* wgsl */ `
+struct GiLbvhPass {
+  leafCount: u32,
+  groupCount: u32,
+  shift: u32,
+  levelFirst: u32,
+}
+@group(0) @binding(0) var<storage, read> in_keys: array<u32>;
+@group(0) @binding(1) var<storage, read_write> block_hist: array<u32>;
+@group(0) @binding(2) var<uniform> pass_info: GiLbvhPass;
+var<workgroup> local_hist: array<atomic<u32>, 256>;
+
+@compute @workgroup_size(256)
+fn gi_lbvh_radix_histogram(
+  @builtin(workgroup_id) wg: vec3u,
+  @builtin(local_invocation_id) lid: vec3u,
+  @builtin(global_invocation_id) gid: vec3u
+) {
+  atomicStore(&local_hist[lid.x], 0u);
+  workgroupBarrier();
+  if gid.x < pass_info.leafCount {
+    let bucket = (in_keys[gid.x] >> pass_info.shift) & 255u;
+    atomicAdd(&local_hist[bucket], 1u);
+  }
+  workgroupBarrier();
+  block_hist[lid.x * pass_info.groupCount + wg.x] = atomicLoad(&local_hist[lid.x]);
+}
+`;
+
+export const GI_LBVH_RADIX_PREFIX_WGSL = /* wgsl */ `
+struct GiLbvhPass {
+  leafCount: u32,
+  groupCount: u32,
+  shift: u32,
+  levelFirst: u32,
+}
+@group(0) @binding(0) var<storage, read_write> block_hist: array<u32>;
+@group(0) @binding(1) var<uniform> pass_info: GiLbvhPass;
+var<workgroup> bucket_totals: array<u32, 256>;
+var<workgroup> bucket_offsets: array<u32, 256>;
+
+@compute @workgroup_size(256)
+fn gi_lbvh_radix_prefix(@builtin(local_invocation_id) lid: vec3u) {
+  let b = lid.x;
+  let gCount = pass_info.groupCount;
+  var sum = 0u;
+  for (var g = 0u; g < gCount; g++) {
+    let idx = b * gCount + g;
+    let c = block_hist[idx];
+    block_hist[idx] = sum;
+    sum += c;
+  }
+  bucket_totals[b] = sum;
+  workgroupBarrier();
+  // Exclusive prefix sum over 256 buckets in thread 0 (256 iterations, deterministic).
+  if b == 0u {
+    var base = 0u;
+    for (var i = 0u; i < 256u; i++) {
+      bucket_offsets[i] = base;
+      base += bucket_totals[i];
+    }
+  }
+  workgroupBarrier();
+  let bOff = bucket_offsets[b];
+  for (var g = 0u; g < gCount; g++) {
+    let idx = b * gCount + g;
+    block_hist[idx] += bOff;
+  }
+}
+`;
+
+export const GI_LBVH_RADIX_SCATTER_WGSL = /* wgsl */ `
+struct GiLbvhPass {
+  leafCount: u32,
+  groupCount: u32,
+  shift: u32,
+  levelFirst: u32,
+}
+@group(0) @binding(0) var<storage, read> in_keys: array<u32>;
+@group(0) @binding(1) var<storage, read> in_vals: array<u32>;
+@group(0) @binding(2) var<storage, read> block_hist: array<u32>;
+@group(0) @binding(3) var<storage, read_write> out_keys: array<u32>;
+@group(0) @binding(4) var<storage, read_write> out_vals: array<u32>;
+@group(0) @binding(5) var<uniform> pass_info: GiLbvhPass;
+var<workgroup> wg_buckets: array<u32, 256>;
+
+@compute @workgroup_size(256)
+fn gi_lbvh_radix_scatter(
+  @builtin(workgroup_id) wg: vec3u,
+  @builtin(local_invocation_id) lid: vec3u,
+  @builtin(global_invocation_id) gid: vec3u
+) {
+  let valid = gid.x < pass_info.leafCount;
+  let k = select(0u, in_keys[gid.x], valid);
+  let v = select(0u, in_vals[gid.x], valid);
+  let bucket = select(256u, (k >> pass_info.shift) & 255u, valid);
+  wg_buckets[lid.x] = bucket;
+  workgroupBarrier();
+  if valid {
+    // Exact stable intra-workgroup rank (<= 255 comparisons in shared memory).
+    var rank = 0u;
+    for (var i = 0u; i < lid.x; i++) {
+      if wg_buckets[i] == bucket {
+        rank += 1u;
+      }
+    }
+    let dst = block_hist[bucket * pass_info.groupCount + wg.x] + rank;
+    out_keys[dst] = k;
+    out_vals[dst] = v;
+  }
+}
+`;
+
+export const GI_LBVH_WRITE_LEAVES_WGSL = /* wgsl */ `
+${GI_SCENE_LBVH_WGSL}
+@group(0) @binding(0) var<storage, read> gi_bounds: array<vec4f>;
+@group(0) @binding(1) var<storage, read> gi_source: array<EEngineInstanceRecord>;
+@group(0) @binding(2) var<storage, read> gi_transform: array<GeometryQueryInstance>;
+@group(0) @binding(3) var<storage, read> gi_vals: array<u32>;
+@group(0) @binding(4) var<storage, read_write> gi_top: array<GiTopNode>;
+@group(0) @binding(5) var<uniform> gi_limits: vec4u;
+
+@compute @workgroup_size(256)
+fn gi_lbvh_write_leaves(@builtin(global_invocation_id) gid: vec3u) {
+  let leafCount = gi_limits.w;
+  if gid.x >= leafCount { return; }
+  let index = gi_vals[gid.x];
+  var leaf = GiTopNode(vec3f(1.0e30), index, vec3f(-1.0e30), 0u);
+  if index < gi_limits.x && (gi_source[index].flags & ${GPU_INSTANCE_FLAGS.Active}u) != 0u {
+    leaf.occupied = 1u;
+    if (gi_transform[index].shardGenerationMaskFlags[3] & 0x80000000u) != 0u ||
+      gi_transform[index].shardGenerationMaskFlags[2] == 0u {
+      leaf.low = vec3f(-3.0e30);
+      leaf.high = vec3f(3.0e30);
+    } else {
+      leaf.low = gi_bounds[index * 2u].xyz;
+      leaf.high = gi_bounds[index * 2u + 1u].xyz;
+    }
+  }
+  gi_top[leafCount + gid.x] = leaf;
+}
+`;
+
+export const GI_LBVH_REFIT_LEVEL_WGSL = /* wgsl */ `
+struct GiTopNode {
+  low: vec3f,
+  instance: u32,
+  high: vec3f,
+  occupied: u32,
+}
+struct GiLbvhPass {
+  leafCount: u32,
+  groupCount: u32,
+  shift: u32,
+  levelFirst: u32,
+}
+@group(0) @binding(0) var<storage, read_write> gi_top: array<GiTopNode>;
+@group(0) @binding(1) var<uniform> pass_info: GiLbvhPass;
+
+@compute @workgroup_size(256)
+fn gi_lbvh_refit_level(@builtin(global_invocation_id) gid: vec3u) {
+  let first = pass_info.levelFirst;
+  if gid.x >= first { return; }
+  let index = first + gid.x;
+  let left = gi_top[index * 2u];
+  let right = gi_top[index * 2u + 1u];
+  gi_top[index] = GiTopNode(min(left.low, right.low), 0u, max(left.high, right.high), left.occupied | right.occupied);
 }
 `;
 

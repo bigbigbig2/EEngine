@@ -817,7 +817,7 @@ fn gi_screen_probe_project_temporal(@builtin(global_invocation_id) id: vec3u) {
   var reactivity = 0.0;
 
   if hasCur && hasPrev {
-    let effPrevHist = select(prevHist, min(prevHist, 3.0), lightingResponse);
+    let effPrevHist = select(prevHist, min(prevHist, 1.5), lightingResponse);
     outHist = min(effPrevHist + 1.0, maxHistory);
     let alpha = 1.0 / max(outHist, 1.0);
     out_r = mix(prev_r, cur_r, alpha);

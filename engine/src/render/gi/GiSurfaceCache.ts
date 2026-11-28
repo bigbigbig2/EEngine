@@ -4,9 +4,11 @@ import type { ResourceAccounting } from "../../gpu/ResourceAccounting.js";
 import type { PhysicalEnvironmentView } from "../environment/PhysicalEnvironmentRuntime.js";
 import {
   giSurfaceCacheOwnerWgsl, GI_SURFACE_CACHE_CAPACITY, GI_SURFACE_CACHE_CLAMP_WGSL, GI_SURFACE_CACHE_GEOMETRY_WORDS,
-  GI_SURFACE_CACHE_INDIRECT_WORDS, GI_SURFACE_CACHE_MATERIAL_WORDS, GI_SURFACE_CACHE_N_BIRTH, GI_SURFACE_CACHE_U_CELLS,
-  GI_SURFACE_CACHE_UPDATE_WINDOW, GI_SURFACE_CACHE_WORKGROUP,
+  GI_SURFACE_CACHE_INDIRECT_WORDS, GI_SURFACE_CACHE_LOCAL_WORDS, GI_SURFACE_CACHE_MATERIAL_WORDS, GI_SURFACE_CACHE_N_BIRTH,
+  GI_SURFACE_CACHE_RESET_LOCAL_WGSL, GI_SURFACE_CACHE_U_CELLS, GI_SURFACE_CACHE_UPDATE_WINDOW, GI_SURFACE_CACHE_WORKGROUP,
 } from "../../shaders/gi/gi_surface_cache.js";
+import { GI_DIRTY_BOX_LIMIT, GI_DYNAMIC_MASK_WORDS, giPackDirtyBoxes, type GiDirtyBox } from "./GiDynamicClassifier.js";
+import type { GiLightGridResources } from "./GiLightGrid.js";
 import { GI_SCENE_HIT_BYTES, GI_SCENE_RAY_BYTES } from "../../shaders/gi/gi_scene_query.js";
 import { GI_SCENE_MATERIAL_BYTES } from "../../shaders/gi/gi_scene_material.js";
 import { GiExactTrace } from "./GiExactTrace.js";
@@ -24,14 +26,20 @@ interface OwnerPipelines {
   readonly apply: GPUComputePipeline;
 }
 const ownerPipelines = new WeakMap<GPUDevice, Map<boolean, Promise<OwnerPipelines>>>();
-const clampPipelines = new WeakMap<GPUDevice, Promise<GPUComputePipeline>>();
+const clampPipelines = new WeakMap<GPUDevice, Promise<readonly [GPUComputePipeline, GPUComputePipeline]>>();
 /** Dummy 1x1 environment texture bound at group 2 binding 2 whenever there is no authored
  * environment to sample (physical sky active, or no environment at all): the WGSL always
  * declares that binding (gi_world_environment.ts), so a valid view must be supplied even
  * when its sampled value is never read for this frame's chosen branch. */
 const dummyEnvironmentViews = new WeakMap<GPUDevice, GPUTextureView>();
-const sharedLayouts = new WeakMap<GPUDevice, { readonly group1: GPUBindGroupLayout; readonly group3: GPUBindGroupLayout;
-  readonly group0: GPUBindGroupLayout; readonly empty: GPUBindGroupLayout }>();
+const sharedLayouts = new WeakMap<GPUDevice, {
+  readonly group1: GPUBindGroupLayout;
+  readonly group3Decay: GPUBindGroupLayout;
+  readonly group3Birth: GPUBindGroupLayout;
+  readonly group3Update: GPUBindGroupLayout;
+  readonly group0: GPUBindGroupLayout;
+  readonly empty: GPUBindGroupLayout;
+}>();
 
 /**
  * G1 step 4/5 fix: `layout: "auto"` infers a DIFFERENT bind group layout per entry point
@@ -60,9 +68,13 @@ function sharedBufferLayouts(device: GPUDevice) {
     const uniform = (binding: number): GPUBindGroupLayoutEntry =>
       ({ binding, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } });
     const group1 = device.createBindGroupLayout({ label: "GI surface cache group 1 (shared)", entries:
-      [storage(0), storage(1), storage(2), storage(3), storage(4), storage(5), uniform(6)] });
-    const group3 = device.createBindGroupLayout({ label: "GI surface cache group 3 (shared)", entries:
-      [storage(0), storage(1), storage(2), uniform(3), storage(4), storageRead(6), storageRead(7), storage(8), uniform(9)] });
+      [storage(0), storage(1), storage(2), storage(3), storage(4), storage(5), uniform(6), storage(7)] });
+    const group3Decay = device.createBindGroupLayout({ label: "GI surface cache group 3 (decay)", entries:
+      [storage(0), storage(1), storage(2), uniform(3), storageRead(10)] });
+    const group3Birth = device.createBindGroupLayout({ label: "GI surface cache group 3 (birth)", entries:
+      [storage(0), storage(4), storageRead(6), storageRead(7), storageRead(11)] });
+    const group3Update = device.createBindGroupLayout({ label: "GI surface cache group 3 (update)", entries:
+      [storage(1), storage(8), uniform(9), uniform(12), storageRead(13), storageRead(14)] });
     const group0 = device.createBindGroupLayout({ label: "GI surface cache group 0 (World SDF tracing, shared)", entries: [
       storageRead(0), storageRead(1),
       { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint", viewDimension: "3d" } },
@@ -70,7 +82,7 @@ function sharedBufferLayouts(device: GPUDevice) {
       uniform(4),
     ] });
     const empty = device.createBindGroupLayout({ label: "GI surface cache empty placeholder", entries: [] });
-    layouts = { group1, group3, group0, empty };
+    layouts = { group1, group3Decay, group3Birth, group3Update, group0, empty };
     sharedLayouts.set(device, layouts);
   }
   return layouts;
@@ -106,15 +118,23 @@ function environmentLayout(device: GPUDevice, physical: boolean): GPUBindGroupLa
 async function compileOwner(device: GPUDevice, physical: boolean): Promise<OwnerPipelines> {
   const module = device.createShaderModule({ label: `GI surface cache (physical=${physical})`, code: giSurfaceCacheOwnerWgsl(physical) });
   const compile = PipelineCompilationQueue.forDevice(device);
-  const { group0, group1, group3 } = sharedBufferLayouts(device);
+  const { group0, group1, group3Decay, group3Birth, group3Update, empty } = sharedBufferLayouts(device);
   const group2 = environmentLayout(device, physical);
-  const layout = device.createPipelineLayout({ label: `GI surface cache layout (physical=${physical})`,
-    bindGroupLayouts: [group0, group1, group2, group3] });
-  const run = (entryPoint: string) => compile.run(() => device.createComputePipelineAsync({
+  const decayLayout = device.createPipelineLayout({ label: `GI surface cache decay layout`,
+    bindGroupLayouts: [empty, group1, empty, group3Decay] });
+  const birthLayout = device.createPipelineLayout({ label: `GI surface cache birth layout`,
+    bindGroupLayouts: [empty, group1, empty, group3Birth] });
+  const updateLayout = device.createPipelineLayout({ label: `GI surface cache update layout (physical=${physical})`,
+    bindGroupLayouts: [group0, group1, group2, group3Update] });
+  const run = (entryPoint: string, layout: GPUPipelineLayout) => compile.run(() => device.createComputePipelineAsync({
     label: `GI surface cache ${entryPoint}`, layout, compute: { module, entryPoint } }), `GI/surface cache ${entryPoint}`);
   const [resetQueues, decay, birthRays, birthApply, updateTrace, apply] = await Promise.all([
-    run("gi_surface_cache_reset_queues"), run("gi_surface_cache_decay"), run("gi_surface_cache_birth_rays_pass"),
-    run("gi_surface_cache_birth_apply"), run("gi_surface_cache_update_trace"), run("gi_surface_cache_apply"),
+    run("gi_surface_cache_reset_queues", decayLayout),
+    run("gi_surface_cache_decay", decayLayout),
+    run("gi_surface_cache_birth_rays_pass", birthLayout),
+    run("gi_surface_cache_birth_apply", birthLayout),
+    run("gi_surface_cache_update_trace", updateLayout),
+    run("gi_surface_cache_apply", updateLayout),
   ]);
   return { resetQueues, decay, birthRays, birthApply, updateTrace, apply };
 }
@@ -134,21 +154,20 @@ async function compile(device: GPUDevice, physical: boolean): Promise<OwnerPipel
   return pending;
 }
 
-async function compileClamp(device: GPUDevice): Promise<GPUComputePipeline> {
+async function compileClamp(device: GPUDevice): Promise<readonly [GPUComputePipeline, GPUComputePipeline]> {
   let pending = clampPipelines.get(device);
   if (pending === undefined) {
     const compile = PipelineCompilationQueue.forDevice(device);
-    // Same "auto"-layout-per-entry-point bug as compileOwner above: this entry point only
-    // touches `gi_surface_cache_keys` and the indirect array (not life/geometry/material/
-    // sun/world), so an auto layout would omit those bindings and invalidateEnvironment()'s
-    // full-group-1 bind group would fail against it. Group 0 is unused by this module; an
-    // empty placeholder layout still has to occupy that slot (WebGPU pipeline layouts are
-    // positional, all-explicit-or-all-auto).
     const { group1, empty } = sharedBufferLayouts(device);
     const layout = device.createPipelineLayout({ label: "GI surface cache clamp layout", bindGroupLayouts: [empty, group1] });
-    pending = compile.run(() => device.createComputePipelineAsync({ label: "GI surface cache clamp indirect", layout,
-      compute: { module: device.createShaderModule({ code: GI_SURFACE_CACHE_CLAMP_WGSL }), entryPoint: "gi_surface_cache_clamp_indirect" } }),
-      "GI/surface cache clamp");
+    pending = Promise.all([
+      compile.run(() => device.createComputePipelineAsync({ label: "GI surface cache clamp indirect", layout,
+        compute: { module: device.createShaderModule({ code: GI_SURFACE_CACHE_CLAMP_WGSL }), entryPoint: "gi_surface_cache_clamp_indirect" } }),
+        "GI/surface cache clamp"),
+      compile.run(() => device.createComputePipelineAsync({ label: "GI surface cache reset local", layout,
+        compute: { module: device.createShaderModule({ code: GI_SURFACE_CACHE_RESET_LOCAL_WGSL }), entryPoint: "gi_surface_cache_reset_local" } }),
+        "GI/surface cache reset local"),
+    ]);
     clampPipelines.set(device, pending);
     void pending.catch(() => { clampPipelines.delete(device); });
   }
@@ -185,6 +204,8 @@ export interface GiSurfaceCacheStepInput {
   readonly physical: PhysicalEnvironmentView | null;
   readonly authoredEnvironment: GPUTextureView | null;
   readonly frameIndex: number;
+  /** Optional G3b World light grid resources; falls back to an internal empty grid when omitted. */
+  readonly lightGrid?: GiLightGridResources;
   /** Supplied only when `materials.virtual` is true (VT-routed Native materials): the VT
    * residency owner's per-command query feedback ring (see `VirtualTextureResidency
    * .beginQueryFeedback`). NOT exercised by any GPU run yet (G1 steps 1-3 never reached a
@@ -210,8 +231,15 @@ export class GiSurfaceCache extends GiGpuOwner {
   private readonly geometry: GPUBuffer;
   private readonly material: GPUBuffer;
   private readonly indirect: GPUBuffer;
+  private readonly local: GPUBuffer;
   private readonly sun: GPUBuffer;
   private readonly worldUniform: GPUBuffer;
+  private readonly dirtyBoxesBuffer: GPUBuffer;
+  private readonly dynamicMaskBuffer: GPUBuffer;
+  private readonly emptyLightUniform: GPUBuffer;
+  private readonly emptyLightRecords: GPUBuffer;
+  private readonly emptyLightGridData: GPUBuffer;
+  private pendingDirtyBoxCount = 0;
   private readonly birthQueue: GPUBuffer;
   private readonly updateQueue: GPUBuffer;
   private readonly counters: GPUBuffer;
@@ -224,15 +252,18 @@ export class GiSurfaceCache extends GiGpuOwner {
   private readonly exactTrace: GiExactTrace;
   private pipelinesByPhysical: Map<boolean, OwnerPipelines> | null = null;
   private clampPipeline: GPUComputePipeline | null = null;
+  private resetLocalPipeline: GPUComputePipeline | null = null;
   private pipelinesPending: Promise<void> | null = null;
   private cursor = 0;
   private stopped = false;
   tilesCleared = 0;
   environmentClamps = 0;
+  localLightResets = 0;
+  localBoxInvalidations = 0;
   steps = 0;
 
   private constructor(device: GPUDevice, accounting: ResourceAccounting | undefined, exactTrace: GiExactTrace) {
-    super(device, "GI/surface cache", GI_SURFACE_CACHE_CAPACITY * 48 + 4 * 1024 * 1024, accounting);
+    super(device, "GI/surface cache", GI_SURFACE_CACHE_CAPACITY * 56 + 6 * 1024 * 1024, accounting);
     this.exactTrace = exactTrace;
     try {
       const storage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC;
@@ -243,8 +274,16 @@ export class GiSurfaceCache extends GiGpuOwner {
       this.geometry = this.allocate("geometry", GI_SURFACE_CACHE_CAPACITY * GI_SURFACE_CACHE_GEOMETRY_WORDS * 4, storage);
       this.material = this.allocate("material", GI_SURFACE_CACHE_CAPACITY * GI_SURFACE_CACHE_MATERIAL_WORDS * 4, storage);
       this.indirect = this.allocate("indirect", GI_SURFACE_CACHE_CAPACITY * GI_SURFACE_CACHE_INDIRECT_WORDS * 4, storage);
+      this.local = this.allocate("local", GI_SURFACE_CACHE_CAPACITY * GI_SURFACE_CACHE_LOCAL_WORDS * 4, storageWrite);
       this.sun = this.allocate("sun", GI_SURFACE_CACHE_CAPACITY * 4, storage);
       this.worldUniform = this.allocate("world uniform", 48, uniform);
+      this.dirtyBoxesBuffer = this.allocate("dirty boxes", GI_DIRTY_BOX_LIMIT * 32, storageWrite);
+      this.dynamicMaskBuffer = this.allocate("dynamic mask", GI_DYNAMIC_MASK_WORDS * 4, storageWrite);
+      device.queue.writeBuffer(this.dynamicMaskBuffer, 0, new Uint32Array(GI_DYNAMIC_MASK_WORDS));
+      this.emptyLightUniform = this.allocate("empty light uniform", 32, uniform);
+      device.queue.writeBuffer(this.emptyLightUniform, 0, new Uint32Array(8));
+      this.emptyLightRecords = this.allocate("empty light records", 64, storageWrite);
+      this.emptyLightGridData = this.allocate("empty light grid", 128 * 4, storageWrite);
       this.birthQueue = this.allocate("birth queue", GI_SURFACE_CACHE_N_BIRTH * 4, storage);
       this.updateQueue = this.allocate("update queue", GI_SURFACE_CACHE_U_CELLS * 4, storage);
       this.counters = this.allocate("decay counters", 16, storage);
@@ -253,7 +292,7 @@ export class GiSurfaceCache extends GiGpuOwner {
       this.birthRaysBuffer = this.allocate("birth rays", GI_SURFACE_CACHE_N_BIRTH * GI_SCENE_RAY_BYTES, storage);
       this.birthHits = this.allocate("birth hits", GI_SURFACE_CACHE_N_BIRTH * GI_SCENE_HIT_BYTES, storage);
       this.birthMaterials = this.allocate("birth materials", GI_SURFACE_CACHE_N_BIRTH * GI_SCENE_MATERIAL_BYTES, storage);
-      this.staging = this.allocate("update staging", GI_SURFACE_CACHE_U_CELLS * 16, storage);
+      this.staging = this.allocate("update staging", GI_SURFACE_CACHE_U_CELLS * 32, storage);
     } catch (error) {
       this.destroy();
       throw error;
@@ -264,26 +303,45 @@ export class GiSurfaceCache extends GiGpuOwner {
     const exactTrace = await GiExactTrace.create(device, GI_SURFACE_CACHE_N_BIRTH, accounting);
     const owner = new GiSurfaceCache(device, accounting, exactTrace);
     owner.pipelinesPending = Promise.all([compile(device, false), compile(device, true), compileClamp(device)]).then(
-      ([nonPhysical, physical, clamp]) => {
+      ([nonPhysical, physical, [clamp, resetLocal]]) => {
         if (owner.stopped) return;
         owner.pipelinesByPhysical = new Map([[false, nonPhysical], [true, physical]]);
         owner.clampPipeline = clamp;
+        owner.resetLocalPipeline = resetLocal;
       }, () => undefined).finally(() => { owner.pipelinesPending = null; });
     return owner;
   }
 
   get diagnostics() {
     return Object.freeze({ cursor: this.cursor, tilesCleared: this.tilesCleared,
-      environmentClamps: this.environmentClamps, steps: this.steps });
+      environmentClamps: this.environmentClamps, localLightResets: this.localLightResets,
+      localBoxInvalidations: this.localBoxInvalidations, steps: this.steps });
+  }
+
+  /** Uploads G3a dynamic-instance bitset (consumed in birth_apply -> dynamic hits become void). */
+  setDynamicMask(mask: Uint32Array): void {
+    if (this.stopped) return;
+    const words = Math.min(mask.length, GI_DYNAMIC_MASK_WORDS);
+    this.device.queue.writeBuffer(this.dynamicMaskBuffer, 0, mask.buffer as ArrayBuffer, mask.byteOffset, words * 4);
+  }
+
+  /** Queues bounded dirty world AABBs (<= 64) for the next serial's decay pass (G3a/G3b). */
+  setDirtyBoxes(boxes: readonly GiDirtyBox[]): void {
+    if (this.stopped || boxes.length === 0) return;
+    const packed = giPackDirtyBoxes(boxes);
+    if (packed.count === 0) return;
+    this.device.queue.writeBuffer(this.dirtyBoxesBuffer, 0, packed.data.buffer as ArrayBuffer, packed.data.byteOffset, packed.count * 32);
+    this.pendingDirtyBoxCount = packed.count;
+    this.localBoxInvalidations += packed.count;
   }
 
   /** Read-only cell storage and counters for validation oracles and World stats labs
    * (`GI_SURFACE_CACHE_LOOKUP_WGSL`, group 1). */
   get lookupResources(): { readonly keys: GPUBuffer; readonly life: GPUBuffer; readonly geometry: GPUBuffer;
     readonly material: GPUBuffer; readonly indirect: GPUBuffer; readonly sun: GPUBuffer;
-    readonly worldUniform: GPUBuffer; readonly counters: GPUBuffer } {
+    readonly worldUniform: GPUBuffer; readonly local: GPUBuffer; readonly counters: GPUBuffer } {
     return { keys: this.keys, life: this.life, geometry: this.geometry, material: this.material,
-      indirect: this.indirect, sun: this.sun, worldUniform: this.worldUniform, counters: this.counters };
+      indirect: this.indirect, sun: this.sun, worldUniform: this.worldUniform, local: this.local, counters: this.counters };
   }
 
   /** Clears the key array (design §3.2 "失效": material/geometry revision change ->
@@ -302,7 +360,7 @@ export class GiSurfaceCache extends GiGpuOwner {
     if (this.clampPipeline === null) return; // not compiled yet; next environment change retries
     this.observe(command);
     const group = this.device.createBindGroup({ layout: this.clampPipeline.getBindGroupLayout(1), entries:
-      [this.keys, this.life, this.geometry, this.material, this.indirect, this.sun, this.worldUniform]
+      [this.keys, this.life, this.geometry, this.material, this.indirect, this.sun, this.worldUniform, this.local]
         .map((buffer, binding) => ({ binding, resource: { buffer } })) });
     const pass = command.gpu_encoder.beginComputePass({ label: "GI surface cache clamp indirect" });
     pass.setPipeline(this.clampPipeline);
@@ -316,9 +374,25 @@ export class GiSurfaceCache extends GiGpuOwner {
     this.environmentClamps++;
   }
 
+  /** G3b (anchor A1): resets all cells' E_loc and clamps E_ind <= 2 when infinite/directional local lights change. */
+  invalidateLocalLightsFull(command: GPUCommandContext): void {
+    if (this.resetLocalPipeline === null) return;
+    this.observe(command);
+    const group = this.device.createBindGroup({ layout: this.resetLocalPipeline.getBindGroupLayout(1), entries:
+      [this.keys, this.life, this.geometry, this.material, this.indirect, this.sun, this.worldUniform, this.local]
+        .map((buffer, binding) => ({ binding, resource: { buffer } })) });
+    const pass = command.gpu_encoder.beginComputePass({ label: "GI surface cache reset local lights" });
+    pass.setPipeline(this.resetLocalPipeline);
+    pass.setBindGroup(0, this.device.createBindGroup({ layout: this.resetLocalPipeline.getBindGroupLayout(0), entries: [] }));
+    pass.setBindGroup(1, group);
+    pass.dispatchWorkgroups(DECAY_GROUPS);
+    pass.end();
+    this.localLightResets++;
+  }
+
   private group1(pipeline: GPUComputePipeline): GPUBindGroup {
     return this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(1), entries:
-      [this.keys, this.life, this.geometry, this.material, this.indirect, this.sun, this.worldUniform]
+      [this.keys, this.life, this.geometry, this.material, this.indirect, this.sun, this.worldUniform, this.local]
         .map((buffer, binding) => ({ binding, resource: { buffer } })) });
   }
 
@@ -360,10 +434,13 @@ export class GiSurfaceCache extends GiGpuOwner {
     // referenceCamera.w carries bitcast(sunEpoch) as a u32; write it as a separate u32 view
     // over the same bytes rather than as a float (a plain float write would round/misencode it).
     this.device.queue.writeBuffer(this.worldUniform, 44, new Uint32Array([input.sunEpoch]));
-    this.device.queue.writeBuffer(this.decayControl, 0, new Uint32Array([this.cursor, GI_SURFACE_CACHE_UPDATE_WINDOW, 0, 0]));
+    const dirtyCount = this.pendingDirtyBoxCount;
+    this.pendingDirtyBoxCount = 0;
+    this.device.queue.writeBuffer(this.decayControl, 0, new Uint32Array([this.cursor, GI_SURFACE_CACHE_UPDATE_WINDOW, dirtyCount, 0]));
     this.device.queue.writeBuffer(this.frameControl, 0, new Uint32Array([input.frameIndex, 0, 0, 0]));
     this.cursor = (this.cursor + GI_SURFACE_CACHE_UPDATE_WINDOW) % GI_SURFACE_CACHE_CAPACITY;
 
+    const emptyGroup = this.device.createBindGroup({ layout: pipelines.decay.getBindGroupLayout(0), entries: [] });
     const traceResources = input.worldSdf.tracingResources;
     const worldTraceGroup = this.device.createBindGroup({ layout: pipelines.updateTrace.getBindGroupLayout(0), entries: [
       { binding: 0, resource: { buffer: traceResources.fineTable } },
@@ -373,34 +450,76 @@ export class GiSurfaceCache extends GiGpuOwner {
       { binding: 4, resource: { buffer: traceResources.window } },
     ] });
     const envGroup = this.environmentGroup(pipelines.updateTrace, input);
-    const group3Scratch = (pipeline: GPUComputePipeline, extra: readonly (readonly [number, GPUBuffer])[]): GPUBindGroup => {
-      const entries: (readonly [number, GPUBuffer])[] = [[0, this.birthQueue], [1, this.updateQueue], [2, this.counters],
-        [3, this.decayControl], [4, this.birthRaysBuffer], [6, this.birthHits], [7, this.birthMaterials],
-        [8, this.staging], [9, this.frameControl], ...extra];
-      return this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(3),
-        entries: entries.map(([binding, buffer]) => ({ binding, resource: { buffer } })) });
-    };
+    const lightUniform = input.lightGrid?.uniform ?? this.emptyLightUniform;
+    const lightRecords = input.lightGrid?.records ?? this.emptyLightRecords;
+    const lightGridData = input.lightGrid?.gridData ?? this.emptyLightGridData;
 
-    // Every entry point in this module now shares one explicit 4-group pipeline layout
-    // (groups 0/1/2/3 all present -- see `compileOwner`'s doc comment), so WebGPU requires
-    // a bind group set at EVERY one of those indices before dispatch, even for an entry
-    // point whose own shader body never statically reaches group 0 (World SDF tracing) or
-    // group 2 (environment) -- `worldTraceGroup`/`envGroup` are therefore bound on every
-    // dispatch below, not only `update_trace`'s.
-    const dispatch = (pipeline: GPUComputePipeline, label: string, groupCount: number, scopeId: number): void => {
+    const g3Decay = this.device.createBindGroup({
+      layout: pipelines.decay.getBindGroupLayout(3),
+      entries: [
+        { binding: 0, resource: { buffer: this.birthQueue } },
+        { binding: 1, resource: { buffer: this.updateQueue } },
+        { binding: 2, resource: { buffer: this.counters } },
+        { binding: 3, resource: { buffer: this.decayControl } },
+        { binding: 10, resource: { buffer: this.dirtyBoxesBuffer } },
+      ],
+    });
+    const g3Birth = this.device.createBindGroup({
+      layout: pipelines.birthApply.getBindGroupLayout(3),
+      entries: [
+        { binding: 0, resource: { buffer: this.birthQueue } },
+        { binding: 4, resource: { buffer: this.birthRaysBuffer } },
+        { binding: 6, resource: { buffer: this.birthHits } },
+        { binding: 7, resource: { buffer: this.birthMaterials } },
+        { binding: 11, resource: { buffer: this.dynamicMaskBuffer } },
+      ],
+    });
+    const g3Update = this.device.createBindGroup({
+      layout: pipelines.updateTrace.getBindGroupLayout(3),
+      entries: [
+        { binding: 1, resource: { buffer: this.updateQueue } },
+        { binding: 8, resource: { buffer: this.staging } },
+        { binding: 9, resource: { buffer: this.frameControl } },
+        { binding: 12, resource: { buffer: lightUniform } },
+        { binding: 13, resource: { buffer: lightRecords } },
+        { binding: 14, resource: { buffer: lightGridData } },
+      ],
+    });
+
+    const dispatchDecay = (pipeline: GPUComputePipeline, label: string, groupCount: number, scopeId: number): void => {
+      const pass = command.beginComputePass({ label }, scopeId);
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(0, emptyGroup);
+      pass.setBindGroup(1, this.group1(pipeline));
+      pass.setBindGroup(2, emptyGroup);
+      pass.setBindGroup(3, g3Decay);
+      pass.dispatchWorkgroups(groupCount);
+      pass.end();
+    };
+    const dispatchBirth = (pipeline: GPUComputePipeline, label: string, groupCount: number, scopeId: number): void => {
+      const pass = command.beginComputePass({ label }, scopeId);
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(0, emptyGroup);
+      pass.setBindGroup(1, this.group1(pipeline));
+      pass.setBindGroup(2, emptyGroup);
+      pass.setBindGroup(3, g3Birth);
+      pass.dispatchWorkgroups(groupCount);
+      pass.end();
+    };
+    const dispatchUpdate = (pipeline: GPUComputePipeline, label: string, groupCount: number, scopeId: number): void => {
       const pass = command.beginComputePass({ label }, scopeId);
       pass.setPipeline(pipeline);
       pass.setBindGroup(0, worldTraceGroup);
       pass.setBindGroup(1, this.group1(pipeline));
       pass.setBindGroup(2, envGroup);
-      pass.setBindGroup(3, group3Scratch(pipeline, []));
+      pass.setBindGroup(3, g3Update);
       pass.dispatchWorkgroups(groupCount);
       pass.end();
     };
 
-    dispatch(pipelines.resetQueues, "GI surface cache reset queues", RESET_GROUPS, 318);
-    dispatch(pipelines.decay, "GI surface cache decay", DECAY_GROUPS, 319);
-    dispatch(pipelines.birthRays, "GI surface cache birth rays", BIRTH_GROUPS, 321);
+    dispatchDecay(pipelines.resetQueues, "GI surface cache reset queues", RESET_GROUPS, 318);
+    dispatchDecay(pipelines.decay, "GI surface cache decay", DECAY_GROUPS, 319);
+    dispatchBirth(pipelines.birthRays, "GI surface cache birth rays", BIRTH_GROUPS, 321);
 
     this.exactTrace.trace(command, input.query, input.materials, this.birthRaysBuffer, this.birthHits, GI_SURFACE_CACHE_N_BIRTH);
     if (input.materials.virtual && input.feedback !== undefined) {
@@ -409,9 +528,9 @@ export class GiSurfaceCache extends GiGpuOwner {
       input.materials.encode(command, this.birthHits, this.birthMaterials, false, undefined, GI_SURFACE_CACHE_N_BIRTH);
     }
 
-    dispatch(pipelines.birthApply, "GI surface cache birth apply", BIRTH_GROUPS, 325);
-    dispatch(pipelines.updateTrace, "GI surface cache update trace", UPDATE_GROUPS, 326);
-    dispatch(pipelines.apply, "GI surface cache apply", UPDATE_GROUPS, 327);
+    dispatchBirth(pipelines.birthApply, "GI surface cache birth apply", BIRTH_GROUPS, 325);
+    dispatchUpdate(pipelines.updateTrace, "GI surface cache update trace", UPDATE_GROUPS, 326);
+    dispatchUpdate(pipelines.apply, "GI surface cache apply", UPDATE_GROUPS, 327);
     void generation;
     this.steps++;
   }

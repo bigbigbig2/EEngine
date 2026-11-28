@@ -468,7 +468,7 @@ export async function runGiG2PrepOracleGpu() {
       p.setBindGroup(0, device.createBindGroup({ layout: vtSeedPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: vtSeedBuf } }] }));
       p.setBindGroup(1, device.createBindGroup({
         layout: vtSeedPipe.getBindGroupLayout(1),
-        entries: [cacheRes.keys, cacheRes.life, cacheRes.geometry, cacheRes.material, cacheRes.indirect, cacheRes.sun, cacheRes.worldUniform]
+        entries: [cacheRes.keys, cacheRes.life, cacheRes.geometry, cacheRes.material, cacheRes.indirect, cacheRes.sun, cacheRes.worldUniform, cacheRes.local]
           .map((buffer, binding) => ({ binding, resource: { buffer } })),
       }));
       p.dispatchWorkgroups(Math.ceil(vtSeeds.length / 64));

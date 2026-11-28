@@ -9,6 +9,7 @@ import {
 } from "../../shaders/gi/gi_world_sdf.js";
 import { giBuildWorldSdfAssetDirectory, type GiWorldSdfAssetDirectory } from "./GiAssetDistance.js";
 import { GI_SCENE_INSTANCE_LIMIT } from "../../shaders/gi/gi_scene_query.js";
+import { GI_DYNAMIC_MASK_WORDS, GI_DIRTY_BOX_KIND_TRANSFORM, type GiDirtyBox } from "./GiDynamicClassifier.js";
 import type { GiSceneGeneration } from "./GiSceneLease.js";
 
 /** Page span (world metres spanned by one tile) per level: 7 sample intervals (the mesh
@@ -105,6 +106,7 @@ export class GiWorldSdf {
   private readonly coarseAtlas: GPUTexture;
   private readonly windowUniform: GPUBuffer;
   private readonly requests: GPUBuffer;
+  private readonly dynamicMaskBuffer: GPUBuffer;
   private readonly fineTableLocal: Uint32Array<ArrayBuffer>;
   private readonly coarseTableLocal: Uint32Array<ArrayBuffer>;
   private directory: GiWorldSdfAssetDirectory | null = null;
@@ -121,6 +123,7 @@ export class GiWorldSdf {
    * index (design §6.3 "G1 已知局限"). Composing resumes once the count drops back down. */
   instanceOverflowGenerations = 0;
   tilesComposed = 0;
+  localTilesInvalidated = 0;
   compileError: string | null = null;
 
   private constructor(device: GPUDevice, accounting: ResourceAccounting | undefined) {
@@ -153,8 +156,11 @@ export class GiWorldSdf {
     device.queue.writeBuffer(this.windowUniform, 0, new Int32Array(8));
     this.requests = device.createBuffer({ label: "GI world SDF requests",
       size: GI_WORLD_SDF_B_COMPOSE * GI_WORLD_SDF_REQUEST_WORDS * 4, usage });
+    this.dynamicMaskBuffer = device.createBuffer({ label: "GI world SDF dynamic mask",
+      size: GI_DYNAMIC_MASK_WORDS * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    device.queue.writeBuffer(this.dynamicMaskBuffer, 0, new Uint32Array(GI_DYNAMIC_MASK_WORDS));
     if (accounting !== undefined) {
-      for (const buffer of [this.fineTable, this.coarseTable, this.windowUniform, this.requests]) {
+      for (const buffer of [this.fineTable, this.coarseTable, this.windowUniform, this.requests, this.dynamicMaskBuffer]) {
         this.handles.push(accounting.created({ kind: "buffer", category: "resident", owner: "GI/world SDF",
           label: buffer.label, bytes: buffer.size }, buffer));
       }
@@ -203,6 +209,63 @@ export class GiWorldSdf {
    * compiling, or when the generation's real instance count exceeds the shared top-level
    * index's admitted capacity.
    */
+  /** Uploads the G3a dynamic-instance bitset (2048 u32 = 8 KiB) to skip dynamic instances during compose. */
+  setDynamicMask(mask: Uint32Array): void {
+    if (this.stopped) return;
+    const words = Math.min(mask.length, GI_DYNAMIC_MASK_WORDS);
+    this.device.queue.writeBuffer(this.dynamicMaskBuffer, 0, mask.buffer as ArrayBuffer, mask.byteOffset, words * 4);
+  }
+
+  /**
+   * G3a local SDF invalidation: marks every fine/coarse page overlapping any transform/visibility
+   * dirty box (expanded by 1 brick band width) as UNKNOWN (anchor A3) and prepends them to the
+   * front of `backlog` for priority re-composition without clearing unaffected tiles.
+   */
+  invalidateBoxes(boxes: readonly GiDirtyBox[]): number {
+    if (this.stopped || boxes.length === 0) return 0;
+    const half = Math.floor(GI_WORLD_SDF_TABLE_DIM / 2);
+    const priority: { readonly coord: GiWorldSdfPageCoord; readonly level: 0 | 1 }[] = [];
+    const seen = new Set<string>();
+    const tables = [this.fineTableLocal, this.coarseTableLocal] as const;
+    let invalidated = 0;
+
+    for (const box of boxes) {
+      if (box.kind !== GI_DIRTY_BOX_KIND_TRANSFORM) continue;
+      for (const level of [0, 1] as const) {
+        const origin = this.previousOrigin[level];
+        if (origin === null) continue;
+        const span = PAGE_SPAN[level];
+        const band = VOXEL_SIZE[level] * 4;
+        const p0x = Math.max(origin[0] - half, Math.floor((box.min[0] - band) / span));
+        const p1x = Math.min(origin[0] + (GI_WORLD_SDF_TABLE_DIM - 1 - half), Math.floor((box.max[0] + band) / span));
+        const p0y = Math.max(origin[1] - half, Math.floor((box.min[1] - band) / span));
+        const p1y = Math.min(origin[1] + (GI_WORLD_SDF_TABLE_DIM - 1 - half), Math.floor((box.max[1] + band) / span));
+        const p0z = Math.max(origin[2] - half, Math.floor((box.min[2] - band) / span));
+        const p1z = Math.min(origin[2] + (GI_WORLD_SDF_TABLE_DIM - 1 - half), Math.floor((box.max[2] + band) / span));
+        for (let pz = p0z; pz <= p1z; pz++) {
+          for (let py = p0y; py <= p1y; py++) {
+            for (let px = p0x; px <= p1x; px++) {
+              const key = `${level}:${px},${py},${pz}`;
+              if (seen.has(key)) continue;
+              seen.add(key);
+              const slot = giWorldSdfRingSlot([px, py, pz], GI_WORLD_SDF_TABLE_DIM);
+              tables[level][slot] = GI_WORLD_SDF_PAGE_UNKNOWN;
+              priority.push({ coord: [px, py, pz], level });
+              invalidated++;
+            }
+          }
+        }
+      }
+    }
+    if (invalidated > 0) {
+      this.device.queue.writeBuffer(this.fineTable, 0, this.fineTableLocal);
+      this.device.queue.writeBuffer(this.coarseTable, 0, this.coarseTableLocal);
+      this.backlog.unshift(...priority);
+      this.localTilesInvalidated += invalidated;
+    }
+    return invalidated;
+  }
+
   compose(command: GPUCommandContext, generation: GiSceneGeneration,
     products: readonly VirtualGeometryResidency[],
     cameraWorld: readonly [number, number, number]): void {
@@ -297,6 +360,7 @@ export class GiWorldSdf {
         { binding: 7, resource: { buffer: candidates.transforms } },
         { binding: 8, resource: this.fineAtlas.createView() },
         { binding: 9, resource: this.coarseAtlas.createView() },
+        { binding: 10, resource: { buffer: this.dynamicMaskBuffer } },
       ],
     });
     const pass = command.beginComputePass({ label: "GI world SDF compose" }, 317);
@@ -320,6 +384,7 @@ export class GiWorldSdf {
     return Object.freeze({
       backlog: this.backlog.length,
       tilesComposed: this.tilesComposed,
+      localTilesInvalidated: this.localTilesInvalidated,
       instanceOverflowGenerations: this.instanceOverflowGenerations,
       directoryRows: this.directory?.rows ?? 0,
       mip0FallbackRows: this.directory?.mip0FallbackRows ?? 0,
@@ -339,6 +404,7 @@ export class GiWorldSdf {
     this.coarseTable.destroy();
     this.windowUniform.destroy();
     this.requests.destroy();
+    this.dynamicMaskBuffer.destroy();
     this.fineAtlas.destroy();
     this.coarseAtlas.destroy();
     for (const handle of this.handles) {

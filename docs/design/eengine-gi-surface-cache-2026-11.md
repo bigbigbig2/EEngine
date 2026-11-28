@@ -253,10 +253,11 @@ G1 首次实测校准（1650 Ti，2026-11-28，见[实测](../performance/gi.md)
 | --- | ---: | ---: |
 | SDF 图集 + 页表（core WebGPU `r32uint` X 维 4× 打包双级独立图集） | **12.00 MiB（实测，原未打包 48.00）** | 24 MiB（X 维 4× 打包） |
 | 资产 SDF 页池与目录（同源页去重，上限 48 MiB；Sponza 实测 `worldSdfDirectoryAndTablesMiB`） | **22.08 MiB（实测）** | ≤ 32 MiB |
-| 缓存 + 诞生/更新队列与暂存（`GI/surface cache` + `GI/exact trace`） | **13.21 MiB（实测）** | ≈ 26 MiB |
-| 精确查询租约（`GI/query candidate`，Sponza 实测） | **13.43 MiB（实测）** | ≈ 18 MiB |
-| 屏幕 probe（`120×68` 双缓冲 3 纹理 + Miss Queue）× View（G2 推算） | ≈ 2.2 MiB | ≈ 2.7 MiB |
-| **合计（G1 实测 + G2 估算）** | **≈ 63.0 MiB（G1 实测 60.75）** | **≈ 103 MiB** |
+| 缓存 + 诞生/更新队列与暂存（`GI/surface cache` + `GI/exact trace`；G3b 追加 `local` 8 B/cell = +2.00 MiB，单 cell 56 B） | **15.21 MiB**（G1 实测 13.21 + G3b 2.00） | ≈ 30 MiB |
+| 精确查询租约（`GI/query candidate`，Sponza 实测；G3c 上限 64 / 128 MiB） | **13.43 MiB（实测）** | ≈ 18 MiB |
+| G3a/G3b/G3c 辅助缓冲（脏盒 2 KiB + 动态掩码 8 KiB + World 灯格 1.5 MiB + LBVH 临时排序 ≤ 1 MiB） | **≈ 2.5 MiB** | ≈ 3.0 MiB |
+| 屏幕 probe（`120×68` 双缓冲 3 纹理 + Miss Queue）× View（G2 实测） | **5.17 MiB（实测）** | ≈ 5.5 MiB |
+| **合计（G1/G2 实测 + G3a/b/c 推算）** | **≈ 70.4 MiB** | **≈ 112 MiB** |
 
 ### 4.2 每帧 GPU 工作（推算，1080p，Sponza 量级）
 
@@ -361,105 +362,78 @@ G1 首次实测校准（1650 Ti，2026-11-28，见[实测](../performance/gi.md)
 - **实例上限 512 的行为要显式化。** 顶层索引在工作组内存里排序（`gi_order: array<vec2u, 512>`，`gi_scene_query.ts:118`）；分配处只做截断（`GiSceneQuery.ts:93` 的 `Math.min(GI_SCENE_INSTANCE_LIMIT, source.count)`）。G1 要把"超过 512"改成显式诊断：GI 输出中性并报告原因，**不允许静默丢掉多出的实例**。
 - **形变体（skin / morph / Product 形变）不参与。** 判据是实例的 `deformationRevisions`（`GpuScene.ts:58-61`；记录字段见 `GpuInstanceAbi.ts:95`），具体位在 G1 核对。形变体不参与 SDF 合成；它们表面的 cell 诞生时记 `void`。形变体照常接收 GI（屏幕 probe 放在它们的可见像素上），屏内遮挡由屏幕追踪负责；屏外的遮挡与反弹缺失属于产品非目标（§1.1）。
 
-### 6.4 G3 · 动态与扩展（方向级设计）
+### 6.4 G3 · 动态与扩展（详细设计）
 
-**前提：** G2 闭合。**详细设计时机：** G2 实测完成后，逐个子模块写到可审批。本节只锁定方向、接口、数据结构和待测问题。依赖 G1/G2 实测的数字一律标"待定"，不在这里猜。
+**前提与范围：** G2 已在 `8dd1236d` 闭合（1650 Ti `performance` P95 增量 `+1.62 ms`，距 4 ms 目标余量 `2.38 ms`）。G3 子模块依赖顺序为 **G3a → G3b → G3c → G3d**（G3e 可选）。经核实[植被工作线](../workstreams/vegetation.md)，植被模块 A/B 尚无生产代码，**G3d 客观前置未就绪（顺延）**；本轮完整细化并交付 **G3a + G3b + G3c**，总增量预算控制在 **≤ 0.8 ms @1650 Ti**（不突破 §6.6 的 4 ms 目标线）。
 
-子模块顺序（只表示依赖关系）：**G3a → G3b → G3c → G3d**；G3e 在 G3b 之后，可选。
+| 子模块 | 解决什么 | 帧增量上限（1650 Ti） | 依赖 | 状态 / 契约说明 |
+| --- | --- | --- | --- | --- |
+| **G3a 局部失效与动态分类** | patch 不再全清；频繁运动的实例退出 World | ≤ +0.15 ms | G2 | 本轮交付；`GpuScene` 新增只读有界变更日志 `changesSince(revision)`（纯增不破旧接口） |
+| **G3b 局部灯注入** | 点光 / 聚光 / 非太阳平行光的间接光与多次反弹 | ≤ +0.35 ms | G3a | 本轮交付；只读 `GPULightCollection`，cell 追加 `local` 8 B（锚点 A4） |
+| **G3c 实例规模** | 解除 512 实例上限至 `2¹⁶`（65,536） | ≤ +0.30 ms（构建/分箱均摊） | G2 | 本轮交付；GI 内部索引升级，保持 `GiTopNode` 遍历 ABI 不变 |
+| **G3d MASK 与植被** | 植被 / MASK 的遮挡与天空可见度 | 待植被 B 提交后定 | G3c + 植被模块 B | **前置阻塞**：植被模块 A/B 未开工无生产代码 |
+| **G3e 发光体采样** | 小面积强自发光面重要性采样 | 可选 | G3b | 延后，视 G3b 后实际场景决定 |
 
-| 子模块 | 解决什么 | 依赖 | 是否改共享契约 |
-| --- | --- | --- | --- |
-| G3a 局部失效与动态分类 | patch 不再全清；频繁运动的实例退出 World | G2 | **是**：`GpuScene` 需要暴露变更日志 → 开工前停问 |
-| G3b 局部灯注入 | 点光 / 聚光的间接光 | G3a（局部失效语义） | 否（只读 `GPULightCollection`） |
-| G3c 实例规模 | 实例 > 512 | G2；G3d 的前置 | 否（GI 内部索引） |
-| G3d MASK 与植被 | 植被 / MASK 的遮挡与天空可见度 | G3c；植被工作线的实例层级与树分档已提交 | 可能：若选 cooker 方案需改 OEGPACK → 停问 |
-| G3e 发光体采样 | 小而亮的自发光面不再靠余弦射线碰运气 | G3b | 否 |
+#### 6.4.1 G3a · 局部失效与动态分类（详细设计）
 
-#### 6.4.1 G3c · 实例规模（先写，因为它最确定）
+1. **`GpuScene` 只读有界变更日志（`engine/src/gpu/GpuScene.ts`）**：
+   - 在 `patch()`（`GpuScene.ts:1037`）与结构变更路径（`:1484`）上，复用已有的 `dirtyIndices` / `previousRecords` / `changedIndices`，于命令提交成功时（与 `contentRevision++` 同原子回调，abort 时不写入）向环形日志（容量 `GPU_SCENE_CHANGE_LOG_CAPACITY = 2048` 条）追加 `GpuSceneChangeEntry`：
+     - `{ revision, physicalSlot, kind: "transform" | "material" | "visibility" | "structural", oldWorldAabb, newWorldAabb }`。
+     - `oldWorldAabb` / `newWorldAabb` 由记录内置 `bounds_min` / `bounds_max` 经 4×4 `world_matrix` 变换求得（6 元 `[minX, minY, minZ, maxX, maxY, maxZ]`，结构删除时 `newWorldAabb = null`，新建时 `oldWorldAabb = null`）。
+   - 暴露 `changesSince(revision: number): GpuSceneChangesResult`：若请求区间 `(revision, contentRevision]` 完整留在环形日志内，返回 `{ kind: "ok", entries }`；若溢出则返回 `{ kind: "overflow" }`，GI 退回 G1 全清。严格 CPU 侧维护，零 GPU 回读（锚点 A5）。
+2. **动态分类器与脏盒合并（`engine/src/render/gi/GiDynamicClassifier.ts`，锚点 A7/A8）**：
+   - 常数定稿：`GI_DYNAMIC_WINDOW_SERIALS = 60`（`W`）、`GI_DYNAMIC_PATCH_THRESHOLD = 4`（`N_dyn`）、`GI_DIRTY_BOX_LIMIT = 64`（`N_box`）、`GI_CACHE_INFLUENCE_RADIUS_M = 2.8`（`R_infl`，1 个 coarse 砖跨度）。
+   - 对每个 `physicalSlot` 维护最近 `W` 个 serial 的 `transform` patch 时间戳窗口：
+     - 窗口内次数 `≥ N_dyn` 时升级为 **dynamic**，仅在状态翻转当帧发出 1 次 `transform` 脏盒（将其从 SDF 剔除并清表面缓存），后续持续运动不再产出脏盒、**缓存全清次数恒为 0**；
+     - 连续 `W` 个 serial 无 `transform` patch 后自动恢复为 **static**，发出 1 次 `transform` 脏盒重新进入 SDF。
+   - `visibility` patch 按 `transform` 盒处理（隐藏/显示直接改变遮挡拓扑）；`material` patch 仅发 `material` 脏盒。
+   - 单 serial 脏盒超过 `N_box = 64` 时，贪心合并中心距离最近且同类的盒对直至 `≤ 64`，递增 `dirtyBoxMerges` 溢出计数器（锚点 A7）。
+   - 维护位图 `dynamicMask: Uint32Array`（2048 u32 = 8 KiB，覆盖 65,536 实例）上传至 GPU：`gi_world_sdf_compose` 跳过 `dynamic` 实例，`gi_surface_cache_birth` 命中 `dynamic` 实例时记 `void`。
+3. **租约就地刷新与顶层索引重建（闭合 G3a-Q1）**：
+   - `GeometryQueryTransforms` 新增 `refresh(command)` 解除一次性 `encoded` 门锁，在非结构 patch（同 `resourceEpoch`、`activeCount` 不变）时于当前代就地重编码变换与世界包围盒；
+   - `GiSceneLease` 区分结构变更（换代重建）与非结构 patch（保留现役 `generation`，仅调用 `transforms.refresh(command)` 与 `query.invalidateTopLevel()` 重建顶层索引）；
+   - `GiChangeSources` 新增 `geometryLocal` 事件（`clear` 仅在结构变更、材质体系切换或日志溢出时置位）。
+4. **SDF 与缓存局部失效**：
+   - **`GiWorldSdf.invalidateBoxes(boxes)`**：计算与每个 `old ∪ new` 盒（外扩 1 个体素带宽）相交的 fine（0.7 m）与 coarse（2.8 m）页坐标，将其页表槽立即写为 `GI_WORLD_SDF_PAGE_UNKNOWN`（`0xffffffffu`，锚点 A3），并插到合成队列最前端优先重合成。
+   - **`GiSurfaceCache`（零新增 pass，合并入 `gi_surface_cache_decay`）**：上传脏盒表（`≤ 64` 项，每项 32 B = `min.xyz + kind`、`max.xyz + rInfl`）。扫描占用 cell 时：
+     - 落入 `transform` / `visibility` 盒内 → 清键（`atomicStore(&keys[i], 0u)`）；
+     - 落入 `material` 盒内 → 仅将状态改回 `NEW` 重新诞生取材，保留既有 `E_ind`；
+     - 盒外 `R_infl`（2.8 m）内 → 将 `E_ind` 样本计数压到 `≤ 2`（与环境变化同处理）；
+     - 盒外 `> R_infl` → **完全不触碰（逐位保持）**。
 
-**现状。** 顶层索引在单个工作组里排序，上限 512（`gi_scene_query.ts:14`、`:118`）；SDF 合成又复用它找候选实例（§3.1 合成第 2 步）。
+#### 6.4.2 G3b · 局部灯注入（详细设计）
 
-**方向。**
+1. **World 粗页灯格（`engine/src/render/gi/GiLightGrid.ts`，锚点 A1/A7）**：
+   - 仅当 `lights.publicationRevision` 变化或 coarse 窗口原点移动时在 CPU 重建（静态灯场景 0 帧开销）。
+   - 与 `GiWorldSdf` coarse 环形页表同构（`23³ = 12,167` 页，跨度 `2.8 m`），每页最多 `GI_LIGHT_GRID_K_LIGHT = 32` 个候选灯索引（编码为 `(type << 24) | lightIndex`），超限时按 `luminance(color) * intensity * max(range, 1)` 保留前 32 并递增 `lightGridOverflows` 计数器；`distance <= 0` 的无限范围点/聚光与非太阳平行光放入有界全局列表（上限 `GI_LIGHT_GRID_GLOBAL_MAX = 64`）。
+   - CPU 对比前后灯快照，计算受影响灯的 `old ∪ new` 影响包围盒（上限 `N_box = 64`），用于局部灯精准失效；无法增量比对时退回全表重置 `E_loc`（不影响太阳与环境，锚点 A1）。
+2. **表面缓存 `local` 数组与 RIS 第 3 射线（`gi_surface_cache.ts` / `GiSurfaceCache.ts`，锚点 A3/A4）**：
+   - 追加只增不改的 storage buffer `gi_surface_cache_local: array<vec2u>`（`2¹⁸ × 8 B = 2.00 MiB`：`x = pack2x16float(E_loc.rg)`，`y = pack2x16float(E_loc.b, count)`；单 cell 总计 56 B，既有数组布局 0 改动）。
+   - `gi_surface_cache_update_trace` 当存在局部灯时，为每个更新 cell 增加第 3 条 SDF 阴影射线（无局部灯时短路跳过，0 开销）：
+     - 从当前 cell 所在 coarse 页候选列表 + 全局列表中均匀抽取 `M = 4` 个候选，复用 `LightDatabase.ts:444-514` 的 `path_light_importance_point` / `spot` / `directional` 做单样本 RIS；
+     - 复用 `LightDatabase.ts:377-432` 的 `sample_point_light_record` / `sample_spot_light_record` 求入射辐照度与方向，调用 `gi_world_trace(origin, toLight, dist)`；
+     - 仅在 `Escape`（无遮挡到达光源）时计入 `E_loc`，`Hit` 计 0，**`Unknown` 整样本丢弃（锚点 A3）**。
+   - `gi_world_radiance(p, n)` 读取公式追加 `(albedo / PI) * E_loc`，多次反弹通过既有余弦反弹射线读对方 cell 的 `L_o` 自动完成。
+   - 局部灯失效：灯变更盒内重置 `E_loc` 计数并把 `E_ind` 计数压至 `≤ 2`（复用 `gi_surface_cache_decay` 的局部失效通道或专用 `invalidateLocalLights` 扫描）。
 
-- **精确查询（cell 诞生用）：** 改为多 dispatch 的 LBVH，只用 32 位：
-  1. 实例 AABB 中心算 30 位 Morton 码；
-  2. 多 pass 基数排序（每 pass 8 位，reduce-then-scan，`atomicAdd` 只用于全局计数）；
-  3. Karras 式内部节点构建；
-  4. 自底向上 refit，用原子计数器判断两个子节点都已完成。
-  叶仍是现在的每实例记录，`gi_exact_leaf` 和 `gi_watertight` 都不动。
-- **SDF 合成：** 不再遍历顶层索引，改为按 coarse 页（2.8 m）做实例分箱：计数 → 前缀和 → 散射，得到每页候选列表；合成一块砖只读它所在页的列表。每页上限 `K_compose`，超出则整块砖记 `UNKNOWN`（锚点 A3）。
-- **可选的两级方案：** 植被实例层级落地后，会有"组 / 树"一级（[植被实例层级](eengine-vegetation-instance-hierarchy-2026-11.md)）。GI 顶层可以改为索引"组"，组内再展开实例，把 LBVH 的规模降一个数量级。是否采用由 G3c 开工时的实例数决定。
-- **容量：** performance 档的实例上限暂定 2¹⁶。租约内存会随实例数增长（Sponza 约 18 MiB，§4.1），G3c 要给出 GI 租约的显存上限，并在超限时显式诊断。
+#### 6.4.3 G3c · 实例规模（详细设计，支持至 2¹⁶ = 65,536）
 
-**证据：** 现有 `gi-b1-scene-query` 类夹具在 512 / 4k / 64k 实例下与 CPU 参考逐位一致；LBVH 构建耗时、分箱耗时入 lab。
+1. **多 Dispatch 32 位 LBVH 顶层索引（`gi_scene_query.ts` / `GiSceneQuery.ts`）**：
+   - 将 `GI_SCENE_INSTANCE_LIMIT` 从 `512` 提升至 **`65536`（`2¹⁶`）**，仍输出完全兼容的 `GiTopNode` 完全二叉树堆布局（节点 `1` 为根，叶节点在 `[leafCount, 2*leafCount)`），`gi_scene_trace`、`gi_exact_leaf` 与 `gi_watertight` 零改动。
+   - 当 `leafCount ≤ 512` 时走既有单工作组 `gi_build_top` 快路径（Sponza 103 实例 0 额外开销）；当 `512 < leafCount ≤ 65536` 时走 4 阶段多 dispatch LBVH 构建：
+     1. `gi_top_morton`：每实例算 30 位 Morton 码（无效/动态外实例标 `0xffffffffu`）写入 `keysA / valsA`；
+     2. 4 遍 8 位基数排序（`gi_radix_histogram` → `gi_radix_prefix` → `gi_radix_scatter`，每遍 256 桶，reduce-then-scan，乒乓 `keysA/valsA ↔ keysB/valsB`）；
+     3. `gi_top_write_leaves`：将排序后实例写入 `gi_top[leafCount .. 2*leafCount-1]`；
+     4. `gi_top_refit_level`：自底向上逐层（最多 16 层）归并 `gi_top[i] = merge(gi_top[2i], gi_top[2i+1])`。
+   - 租约显存硬上限：`performance` 档 `GI_LEASE_MAX_BYTES_PERFORMANCE = 64 MiB`，`quality` 档 `128 MiB`；超过实例上限（> 65,536）或显存上限时显式诊断并退回中性，不静默截断（锚点 A7）。
+2. **World SDF 粗页实例分箱（`GiWorldSdf.ts` / `gi_world_sdf.ts`）**：
+   - 解除 `GiWorldSdf.compose()` 的 512 限制：保留 `≤ 512` 时的直接顶层遍历快路径，并在 `> 512` 时启用按 coarse 页（`23³`）分箱（计数 → 前缀和 → 散射，每页上限 `K_compose = 64`）；若某页候选数超限，该页对应的砖全部标 `UNKNOWN`（锚点 A3）并递增 `coarseBinOverflows` 计数器（锚点 A7）。
 
-**待定：** 构建频率（只在租约换代时建，还是 G3a 之后支持就地 refit）；2¹⁶ 是否够植被场景用。
+#### 6.4.4 G3d · MASK 与植被（前置阻塞）
 
-#### 6.4.2 G3a · 局部失效与动态分类
+**客观前置未就绪：** 经核对[植被工作线](../workstreams/vegetation.md)（状态：模块 A/B 仅完成设计，尚未开工无生产代码），方案甲（植被遮挡体积）依赖的树冠包络与原型密度数据尚不存在；方案乙（coverage SDF）涉及修改 cooker / OEGPACK（触发停问条件）。本轮不强行伪造占位数据，G3d 在植被模块 B 提交后另行开卡推进。
 
-**数据来源（已在代码里）。** `GpuScene` 的 patch 路径本来就在 CPU 上算出了脏实例集合和旧记录（`dirtyIndices` / `previousRecords`，`GpuScene.ts:1105-1117`）；结构变更路径算出了 `changedIndices`（`:1484`）。批次接口按 transform / material / visibility / static 分开（`InstancePatchBatch`，`:100-106`）。所以"哪些实例变了、旧变换是什么"不需要从 GPU 回读。
-
-**契约改动（开工前停问）。** `GpuScene` 新增只读的有界变更日志：`changesSince(revision)` 返回 `{slot, kind, oldWorldAabb, newWorldAabb}` 列表，覆盖区间 `(revision, contentRevision]`；`kind ∈ {transform, material, visibility, structural}`。日志是环形缓冲，溢出时返回 `overflow`，GI 退回 G1 的全清。
-
-**GI 侧处理（每 serial，在衰减扫描里完成，基本不增加 pass）：**
-
-1. CPU 把本 serial 的变更合并成 ≤ `N_box` 个世界 AABB（暂定 64；超出就合并相邻盒），上传到一个小 uniform/storage buffer。
-2. **SDF：** 与 `old ∪ new` 盒（按带宽外扩）相交的砖，标成 `UNKNOWN` 并插到合成队列最前面；重合成后恢复。选 `UNKNOWN` 而不是保留旧内容：宁可短时间少几个样本，也不要旧位置的幽灵遮挡（锚点 A3）。
-3. **缓存：**
-   - 盒内的 cell：transform 变化时清键（下次查询重新创建）；material 变化时状态改回 `new`，重新诞生取材，但保留 E_ind。
-   - 盒外 `R_infl` 范围内的 cell（暂定 1 个 coarse 砖跨度）：E_ind 的计数压到 ≤ 2，旧值只作起点，与"环境变化"同一种处理。
-4. **租约：** 目标是 transform / material patch 不换租约代，只做就地刷新。依赖问题 G3a-Q1 的结论：已经就地刷新就直接用；没有，就在 G3a 内补上 refit（`gi_refit_leaves` 已存在）。
-
-**动态分类（锚点 A8）。** CPU 按变更日志统计每个实例在最近 `W` 个 serial 里的 transform patch 次数，超过 `N_dyn` 的标记为"动态"（暂定 W = 60，N_dyn = 4）：
-
-- 动态实例退出 SDF 合成，它所在的砖重合成一次；它表面的 cell 记 `void`。
-- 它仍然接收 GI，屏内遮挡由屏幕追踪负责。
-- 连续 `W` 个 serial 没有 patch，就恢复为静态，重新进入 SDF。
-- 这样运动物体不会让缓存反复失效。代价是屏外看不到它们的遮挡和反弹，这本来就在产品非目标里。
-
-**证据：** 移动一个盒子：盒子附近的 cell 重收敛，远处 cell 的 E_ind 不变（逐位一致）；一个实例持续运动 10 s：缓存全清次数为 0，GI 不回到中性；材质 patch 只让该实例的 cell 重新诞生。
-
-**待定：** `N_box`、`R_infl` 的数值（取决于 G1/G2 的收敛速度实测）；visibility patch（隐藏 / 显示）按 transform 处理还是单独处理。
-
-#### 6.4.3 G3b · 局部灯注入
-
-**现状（已核对代码）：**
-
-- `GiRenderer` 已经拿到 `lights: GPULightCollection` 和 `lightEpoch`（`GiRenderer.ts:28`、`:34`），但只用来拼 epoch 键。
-- `LightDatabase` 有 point / spot / directional 三张表，非太阳的平行光最多 32 个（`LightCapacity.ts:1`）。
-- 已有可直接复用的 WGSL：灯采样 `sample_point_light_record` / `sample_spot_light_record`（`LightDatabase.ts:377-432`）和重要性函数 `path_light_importance_*`（`:444-514`）。
-- 局部灯在生产里没有阴影图：当前的阴影 provider 只负责物理太阳（`LightDatabase.ts:698-704`）。所以 GI 用 SDF 阴影射线求局部灯可见度，不会和主管线的阴影语义冲突。
-
-**方向：**
-
-1. **World 灯格**：`publicationRevision`（`LightDatabase.ts:634`）变化时，按 coarse 页给点光 / 聚光建候选列表，以灯的影响半径（`distance`）与页相交为准；`distance = 0`（无限范围）的灯和非太阳平行光放进全局列表。每页上限 `K_light`（暂定 32），超出时按"亮度 × 范围"保留，并计数溢出。
-2. **cell 更新**多发第 3 条射线：从页列表加全局列表里随机取 `M` 个候选（暂定 4），用 `path_light_importance_*` 做 RIS 选出 1 个；用 `sample_*_light_record` 采样，再用 `gi_world_trace` 发阴影射线，射线长度取到灯的距离。Unknown 时丢弃样本（锚点 A3）。
-3. **新数组 `local`**：E_loc f16×3 + 计数 f16，共 8 B（锚点 A4），cell 变成约 56 B。读取公式加上 `ρ/π · E_loc`。局部灯的反弹随余弦射线读到对方 cell 的 `L_o`，自然得到多次反弹。
-4. **失效（锚点 A1）：** 灯表 revision 变化时，能算出变化灯集合的，只重置受影响页内 cell 的 E_loc 计数，并把这些页里 E_ind 的计数压到 ≤ 2；算不出的就全表重置 E_loc。太阳和环境的状态不受影响。
-5. **分工：** 局部灯对可见表面的直接光照仍由 NativeSurface 现有的局部灯路径负责（`LocalLightWorkGenerator`），GI 只负责间接部分，不重复计算。
-
-**成本（基于 G1 实测推算）：** `U_cells`（4,096）× 1 条 SDF 射线。按 `c9924ddc` 实测 `19.24 ns/条` 仅约 **+0.08–0.12 ms**（performance）。灯格构建只在灯变化时执行。
-
-**证据：** 单点光房间的单 / 多反弹参考区间（复用 `gi-surface-cache` 夹具，加一盏点光）；灯移动后，只有受影响页内的 cell 重收敛。
-
-**待定：** `M`、`K_light`；是否允许按档位关闭（performance 只取最近 N 盏）。这两项都看 G2 之后的帧预算余量。
-
-#### 6.4.4 G3d · MASK 与植被（粗）
-
-**现状：** MASK / BLEND 资产被排除在 SDF 外，射线直接穿过（§3.1，Sponza 有 14 个）。植被的叶片是 MASK。植被文档里的"GI 捕获"条目指向 B1 已删除的 `GiCardCapture`，已经过时，随 G1 同步删除（见工作线 G1 卡）。
-
-**候选方向（G3d 开工时二选一）：**
-
-| 方案 | 做法 | 优点 | 代价 |
-| --- | --- | --- | --- |
-| **甲（推荐，默认）：植被遮挡体积** | coarse 级（0.4 m）再加一张 `r8unorm` 不透明度砖图集，由植被实例的代理形状（树冠包络 × 原型密度）合成；SDF 追踪穿过时累乘透射率。只衰减，不产生命中；透射率低于阈值时记 Hit，取原型平均反照率 | 不改 cooker；与树分档（远处树本来就是代理）天然一致 | 原型的密度和包络数据从哪来，要等植被模块 B 提交后才能确定 |
-| 乙：coverage SDF | cooker 给 MASK 资产按 alpha cutoff 生成 SDF（`maskCoverage` 已有这个语义，`MeshSdfFormatV1.ts:23-30`），进入常规 SDF | 与普通几何统一 | 改 OEGPACK / cooker → 停问；叶片薄，0.1 m 体素下误差大 |
-
-- **地被：** 只做屏幕追踪，不进 World，与植被"地被交接"的定位一致。
-- **树干：** 树干是不透明网格，有 SDF 就走常规路径。
-- **待定：** 方案选择、体积数据来源、植被区天空可见度的验收口径。这三项都依赖植被模块 B 和 G2 的实测。
-
-#### 6.4.5 G3e · 发光体采样（可选，粗）
+#### 6.4.5 G3e · 发光体采样（可选，延后）
 
 问题：小而亮的自发光面只能靠余弦反弹射线碰到，噪声大。方向：衰减扫描时，把 `luminance(Le) × cell 面积` 超过阈值的 cell 压进一个有界的发光 cell 列表（`atomicAdd`）；G3b 的 RIS 候选里混入 `M_e` 个发光 cell，与局部灯统一采样。G1 删除的 `emissionBounds` GPU 表，在这里作为诞生阶段的预筛选恢复。**是否做，取决于 G2 / G3b 之后的画面**：自发光面积大的场景，余弦射线已经足够。
 

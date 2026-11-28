@@ -122,6 +122,12 @@ export class GeometryQueryTransforms {
     pass.end();
   }
 
+  /** Re-encodes world bounds and inverse transforms in place after a non-structural patch (GI G3a). */
+  refresh(command: GPUCommandContext): void {
+    this.encoded = false;
+    this.encode(command);
+  }
+
   destroy(): void {
     if (this.destroyed) {
       return;

@@ -650,7 +650,7 @@ export async function runGiG2PrepBenchGpu() {
     sp.setBindGroup(0, device.createBindGroup({ layout: seedPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: seedBuf } }] }));
     sp.setBindGroup(1, device.createBindGroup({
       layout: seedPipe.getBindGroupLayout(1),
-      entries: [cacheRes.keys, cacheRes.life, cacheRes.geometry, cacheRes.material, cacheRes.indirect, cacheRes.sun, cacheRes.worldUniform]
+      entries: [cacheRes.keys, cacheRes.life, cacheRes.geometry, cacheRes.material, cacheRes.indirect, cacheRes.sun, cacheRes.worldUniform, cacheRes.local]
         .map((buffer, binding) => ({ binding, resource: { buffer } })),
     }));
     sp.dispatchWorkgroups(Math.ceil(seedPoints.length / 64));
@@ -717,7 +717,7 @@ export async function runGiG2PrepBenchGpu() {
       const c = state.surfaceCache.lookupResources;
       return device.createBindGroup({
         layout: pipe.getBindGroupLayout(1),
-        entries: [c.keys, c.life, c.geometry, c.material, c.indirect, c.sun, c.worldUniform]
+        entries: [c.keys, c.life, c.geometry, c.material, c.indirect, c.sun, c.worldUniform, c.local]
           .map((buffer, binding) => ({ binding, resource: { buffer } })),
       });
     };
