@@ -177,7 +177,15 @@ fn gi_world_sdf_minimum_scale(matrix: array<f32, 12>) -> f32 {
  * \`gi_distance_lower_bound\` (gi_asset_distance.ts) exactly: nearest-brixel lookup with a
  * conservative safety margin, not a true trilinear interpolation (flagged simplification,
  * see file header). Returns a negative value when \`local\` falls outside the asset's band. */
-fn gi_world_sdf_asset_distance(local: vec3f, indexBase: u32, pageBase: u32) -> f32 {
+/** World-space distance from \`local\` to one asset's SDF mip (\`indexBase\`/\`pageBase\`),
+ * accounting for anisotropic/non-uniform instance scale via the local SDF gradient:
+ *   d_world = d_obj / ||(worldToObject)^T * normalize(grad_obj)||
+ * Returns -1.0 when \`local\` is outside the asset's grid, in an empty brick, or saturated at
+ * the mip's band ceiling (>= 254.5 / 255), so callers can fall back to mip 2 or treat the
+ * point as outside this asset's band without shrinking a saturated 4*h ceiling by minScale
+ * into a phantom solid wall. */
+fn gi_world_sdf_asset_world_distance(local: vec3f, indexBase: u32, pageBase: u32,
+  transform: GeometryQueryInstance, boundsMin: vec3f, boundsMax: vec3f) -> f32 {
   let word = indexBase;
   let center = bitcast<vec3f>(vec3u(gi_world_sdf_index[word], gi_world_sdf_index[word + 1u], gi_world_sdf_index[word + 2u]));
   let h = bitcast<f32>(gi_world_sdf_index[word + 3u]);
@@ -200,7 +208,7 @@ fn gi_world_sdf_asset_distance(local: vec3f, indexBase: u32, pageBase: u32) -> f
     }
   }
   if !(begin < gi_world_sdf_index[word + 7u] && gi_world_sdf_index[word + 8u + 2u * begin] == key) {
-    return f32(${MESH_SDF_BAND_BRIXELS_V1}) * h;
+    return -1.0;
   }
   let side = ${MESH_SDF_BRICK_BRIXELS_V1}u;
   let baseByte = gi_world_sdf_index[word + 9u + 2u * begin];
@@ -228,7 +236,57 @@ fn gi_world_sdf_asset_distance(local: vec3f, indexBase: u32, pageBase: u32) -> f
   let c01 = mix(corners[4], corners[5], f.x);
   let c11 = mix(corners[6], corners[7], f.x);
   let interpolated = mix(mix(c00, c10, f.y), mix(c01, c11, f.y), f.z);
-  return interpolated * (${MESH_SDF_BAND_BRIXELS_V1}.0 / 255.0) * h;
+  if interpolated >= 254.5 {
+    return -1.0;
+  }
+  let objectDistance = interpolated * (${MESH_SDF_BAND_BRIXELS_V1}.0 / 255.0) * h;
+  let gx = mix(mix(corners[1] - corners[0], corners[3] - corners[2], f.y),
+               mix(corners[5] - corners[4], corners[7] - corners[6], f.y), f.z);
+  let gy = mix(mix(corners[2] - corners[0], corners[3] - corners[1], f.x),
+               mix(corners[6] - corners[4], corners[7] - corners[5], f.x), f.z);
+  let gz = mix(mix(corners[4] - corners[0], corners[5] - corners[1], f.x),
+               mix(corners[6] - corners[2], corners[7] - corners[3], f.x), f.y);
+  let gObj = vec3f(gx, gy, gz);
+  let gLen2 = dot(gObj, gObj);
+  let minScale = gi_world_sdf_minimum_scale(transform.objectToWorld);
+  var scale = select(1.0, minScale, minScale > 0.0);
+  if gLen2 > 1.0e-8 {
+    let nObj = gObj * inverseSqrt(gLen2);
+    let inv = transform.worldToObject;
+    let nWorld = vec3f(
+      dot(vec3f(inv[0], inv[1], inv[2]), nObj),
+      dot(vec3f(inv[4], inv[5], inv[6]), nObj),
+      dot(vec3f(inv[8], inv[9], inv[10]), nObj)
+    );
+    let nWorldLen = length(nWorld);
+    if nWorldLen > 1.0e-12 {
+      scale = 1.0 / nWorldLen;
+    }
+  }
+  var worldDistance = objectDistance * scale;
+  // Exact conservative OBB lower bound for points outside [boundsMin, boundsMax]: when the
+  // instance's linear columns are orthogonal (any rigid + non-uniform/mirrored scale without
+  // shear), the mesh lies strictly inside M([boundsMin, boundsMax]), so ||M * (local - clamp)||
+  // is a guaranteed lower bound that eliminates invT's corner shrinkage (e.g. window frames)
+  // while remaining 0 inside the box (zero leakage on thin sealed walls).
+  let c0col = vec3f(transform.objectToWorld[0], transform.objectToWorld[1], transform.objectToWorld[2]);
+  let c1col = vec3f(transform.objectToWorld[4], transform.objectToWorld[5], transform.objectToWorld[6]);
+  let c2col = vec3f(transform.objectToWorld[8], transform.objectToWorld[9], transform.objectToWorld[10]);
+  let l0 = max(length(c0col), 1.0e-12);
+  let l1 = max(length(c1col), 1.0e-12);
+  let l2 = max(length(c2col), 1.0e-12);
+  let orthogonal = abs(dot(c0col, c1col)) <= 1.0e-3 * l0 * l1 &&
+                   abs(dot(c0col, c2col)) <= 1.0e-3 * l0 * l2 &&
+                   abs(dot(c1col, c2col)) <= 1.0e-3 * l1 * l2;
+  if orthogonal {
+    let clamped = clamp(local, boundsMin, boundsMax);
+    let outsideObj = local - clamped;
+    if dot(outsideObj, outsideObj) > 0.0 {
+      let obbWorldDist = length(gi_world_sdf_affine(transform.objectToWorld, outsideObj, 0.0));
+      worldDistance = max(worldDistance, obbWorldDist);
+    }
+  }
+  return worldDistance;
 }
 
 var<workgroup> gi_world_sdf_candidates: array<u32, ${GI_WORLD_SDF_K_COMPOSE}>;
@@ -359,20 +417,19 @@ fn gi_world_sdf_compose(@builtin(workgroup_id) tile: vec3u, @builtin(local_invoc
         let transform = gi_world_sdf_transforms[instanceIndex];
         let generation = eengine_instance_geometry_generation(source);
         let row = gi_world_sdf_asset(vec3u(source.product_table_slot, generation, source.geometry_record_index));
-        // Design §3.1: when an asset's mip 0 exceeds the pool budget, its fine level falls
-        // back to mip 2 rather than silently dropping the asset from fine composition.
-        let fineOffsets = select(row.mip0, row.mip2, row.mip0.x == 0xffffffffu);
-        let offsets = select(row.mip2, fineOffsets, fine);
-        if offsets.x == 0xffffffffu {
-          continue;
-        }
         let local3 = gi_world_sdf_affine(transform.worldToObject, worldPosition, 1.0);
-        let objectDistance = gi_world_sdf_asset_distance(local3, offsets.x, offsets.y);
-        if objectDistance < 0.0 {
+        var worldDistance = -1.0;
+        if fine && row.mip0.x != 0xffffffffu {
+          worldDistance = gi_world_sdf_asset_world_distance(local3, row.mip0.x, row.mip0.y, transform, source.bounds_min.xyz, source.bounds_max.xyz);
+        }
+        // Design §3.1: when mip 0 is absent (over budget) OR saturated outside mip 0's band
+        // (e.g. short axis of a non-uniformly scaled instance), fall back to mip 2 (4x band).
+        if worldDistance < 0.0 && row.mip2.x != 0xffffffffu {
+          worldDistance = gi_world_sdf_asset_world_distance(local3, row.mip2.x, row.mip2.y, transform, source.bounds_min.xyz, source.bounds_max.xyz);
+        }
+        if worldDistance < 0.0 {
           continue;
         }
-        let scale = gi_world_sdf_minimum_scale(transform.objectToWorld);
-        let worldDistance = objectDistance * select(1.0, scale, scale > 0.0);
         nearest = min(nearest, worldDistance);
       }
     }

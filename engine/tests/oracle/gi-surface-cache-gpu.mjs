@@ -438,11 +438,17 @@ export async function runGiSurfaceCacheGpu() {
         const gpuMean = [0, 1, 2].map((c) => idxs.reduce((s, i) => s + gpuOut[i].radiance[c], 0) / idxs.length);
         const singleMean = [0, 1, 2].map((c) => idxs.reduce((s, i) => s + cpuOut[i].single[c], 0) / idxs.length);
         const multiMean = [0, 1, 2].map((c) => idxs.reduce((s, i) => s + cpuOut[i].multi[c], 0) / idxs.length);
+        const counts = {
+          ready: idxs.reduce((s, i) => s + gpuOut[i].readyHits, 0),
+          unready: idxs.reduce((s, i) => s + gpuOut[i].unreadyHits, 0),
+          escapes: idxs.reduce((s, i) => s + gpuOut[i].escapes, 0),
+          unknowns: idxs.reduce((s, i) => s + gpuOut[i].unknowns, 0),
+        };
         const gLum = luminance(gpuMean);
         const sLum = luminance(singleMean);
         const mLum = luminance(multiMean);
         const ok = gLum >= sLum * 0.85 && gLum <= mLum * 1.15;
-        roiReports.push({ fixture: "emissive-panel", roi: roi.name, gpuLum: gLum, singleLum: sLum, multiLum: mLum, gpuMean, singleMean, multiMean, ok });
+        roiReports.push({ fixture: "emissive-panel", roi: roi.name, gpuLum: gLum, singleLum: sLum, multiLum: mLum, gpuMean, singleMean, multiMean, counts, ok });
       }
     }
 
@@ -458,11 +464,17 @@ export async function runGiSurfaceCacheGpu() {
         const gpuMean = [0, 1, 2].map((c) => idxs.reduce((s, i) => s + gpuOut[i].radiance[c], 0) / idxs.length);
         const singleMean = [0, 1, 2].map((c) => idxs.reduce((s, i) => s + cpuOut[i].single[c], 0) / idxs.length);
         const multiMean = [0, 1, 2].map((c) => idxs.reduce((s, i) => s + cpuOut[i].multi[c], 0) / idxs.length);
+        const counts = {
+          ready: idxs.reduce((s, i) => s + gpuOut[i].readyHits, 0),
+          unready: idxs.reduce((s, i) => s + gpuOut[i].unreadyHits, 0),
+          escapes: idxs.reduce((s, i) => s + gpuOut[i].escapes, 0),
+          unknowns: idxs.reduce((s, i) => s + gpuOut[i].unknowns, 0),
+        };
         const gLum = luminance(gpuMean);
         const sLum = luminance(singleMean);
         const mLum = luminance(multiMean);
         const ok = gLum >= sLum * 0.85 && gLum <= mLum * 1.15;
-        roiReports.push({ fixture: "window-room-open", roi: roi.name, gpuLum: gLum, singleLum: sLum, multiLum: mLum, gpuMean, singleMean, multiMean, ok });
+        roiReports.push({ fixture: "window-room-open", roi: roi.name, gpuLum: gLum, singleLum: sLum, multiLum: mLum, gpuMean, singleMean, multiMean, counts, ok });
       }
     }
 

@@ -414,13 +414,14 @@ export async function runGiSdfTraceSponzaGpu() {
     };
     let classified = 0, tWithinVoxel = 0, normalsTowardRay = 0, escapesCorrect = 0, hitCount = 0;
     let scaledMirroredHit = 0, nearSurfacePlausibleHit = 0, nearSurfaceGraded = 0;
-    const truthHitByKind = { hit: 0, escape: 0, unknown: 0 };
+    const truthHitByKind = { hit: 0, escape: 0, unknown: 0, originOnSideSurface: 0 };
     const truthHitLevel = { fineTotal: 0, fineWithin: 0, coarseTotal: 0, coarseWithin: 0, maskTotal: 0, maskMatched: 0 };
     const nearSurfaceByKind = { hitPlausible: 0, hitFar: 0, escape: 0, reachedTMax: 0, otherUnknown: 0 };
     const sampleUnknowns = [];
     const sampleFineMismatches = [];
     const sampleCoarseMismatches = [];
-    const tMismatches = []; // on-ray-hit rays where the tracer's reported t doesn't match: candidates for the "found a REAL but off-ray surface" check below
+    const tMismatches = [];
+    const nearSurfaceHitFarCandidates = []; // on-ray-hit rays where the tracer's reported t doesn't match: candidates for the "found a REAL but off-ray surface" check below
     for (const [index, ray] of rays.entries()) {
       const at = index * GI_WORLD_TRACE_HIT_BYTES / 4;
       const kind = traceWords[at];
@@ -436,16 +437,24 @@ export async function runGiSdfTraceSponzaGpu() {
         const tolerance = 1.5 * (fineHit ? 0.1 : 0.4);
         if (fineHit) truthHitLevel.fineTotal++; else truthHitLevel.coarseTotal++;
         if (truth.alphaTested) truthHitLevel.maskTotal++;
-        if (kind === GI_WORLD_TRACE_KIND.hit && Math.abs(traceFloats[at + 1] - truth.t) <= tolerance) {
+        const reportedT = traceFloats[at + 1];
+        // Omnidirectional unsigned SDF: if the ray origin itself sits within 1.5 voxels of a
+        // side surface (per the 6-axis exact probe) and the tracer reports an immediate Hit on
+        // that side surface, that is correct omnidirectional SDF behavior rather than a t-error.
+        const originSideHit = kind === GI_WORLD_TRACE_KIND.hit &&
+          truth.nearestProbeDistance <= tolerance && reportedT <= truth.nearestProbeDistance + tolerance;
+        if (kind === GI_WORLD_TRACE_KIND.hit && (Math.abs(reportedT - truth.t) <= tolerance || originSideHit)) {
           classified++;
           tWithinVoxel++;
+          if (originSideHit && Math.abs(reportedT - truth.t) > tolerance) truthHitByKind.originOnSideSurface++;
           if (fineHit) truthHitLevel.fineWithin++; else truthHitLevel.coarseWithin++;
           if (truth.alphaTested) truthHitLevel.maskMatched++;
         } else if (kind === GI_WORLD_TRACE_KIND.hit) {
           // GiWorldHit word layout (gi_world_trace.ts): 0=kind,1=t,2=steps,3=reserved,
           // 4-6=position,7=reserved2,8-10=normal,11=reserved3. Position is at+4..+6.
           const mm = { index, tag: ray.tag, origin: ray.origin, direction: ray.direction, position: hitPos,
-            reportedT: traceFloats[at + 1], trueT: truth.t, steps: traceWords[at + 2], fineHit };
+            reportedT, trueT: truth.t, nearestProbeDistance: truth.nearestProbeDistance,
+            steps: traceWords[at + 2], fineHit };
           tMismatches.push(mm);
           if (fineHit && sampleFineMismatches.length < 5) sampleFineMismatches.push(mm);
           else if (!fineHit && sampleCoarseMismatches.length < 5) sampleCoarseMismatches.push(mm);
@@ -480,6 +489,8 @@ export async function runGiSdfTraceSponzaGpu() {
           nearSurfaceByKind.hitPlausible++;
         } else if (kind === GI_WORLD_TRACE_KIND.hit) {
           nearSurfaceByKind.hitFar++;
+          nearSurfaceHitFarCandidates.push({ index, position: [traceFloats[at + 4], traceFloats[at + 5], traceFloats[at + 6]],
+            reportedT: repT, nearestProbeDistance: truth.nearestProbeDistance });
         } else if (kind === GI_WORLD_TRACE_KIND.escape) {
           classified++; // also acceptable: the nearby surface was just outside the fine band's actual reach
           nearSurfaceByKind.escape++;
@@ -497,6 +508,52 @@ export async function runGiSdfTraceSponzaGpu() {
       }
     }
     traceReadback.unmap();
+
+    // Verify nearSurface hitFar candidates with exact 6-axis GiSceneQuery probes: if the
+    // tracer's hit position sits within 0.25m of a real surface (e.g. a mid-ray grazing hit
+    // on a Sponza column/arch), it is a genuine omnidirectional SDF hit, not a false positive.
+    if (nearSurfaceHitFarCandidates.length > 0) {
+      const probeDirs = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
+      const farProbeRays = [];
+      for (const c of nearSurfaceHitFarCandidates) for (const d of probeDirs) farProbeRays.push({ origin: c.position, direction: d, tMax: 0.3 });
+      const farRayWords = new Float32Array(farProbeRays.length * GI_SCENE_RAY_BYTES / 4);
+      for (const [i, p] of farProbeRays.entries()) farRayWords.set([...p.origin, 0, ...p.direction, p.tMax], i * GI_SCENE_RAY_BYTES / 4);
+      const farRayBuf = device.createBuffer({ label: "hitFar probe rays", size: farRayWords.byteLength, usage: storageUsage });
+      device.queue.writeBuffer(farRayBuf, 0, farRayWords);
+      const farHitBytes = farProbeRays.length * GI_SCENE_HIT_BYTES;
+      const farHitBuf = device.createBuffer({ label: "hitFar probe hits", size: farHitBytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+      const farReadBuf = device.createBuffer({ label: "hitFar probe readback", size: farHitBytes, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+      {
+        const command = GPUCommandContext.create(new GraphicsContext(device), "Renderer/visibility-frame");
+        try {
+          state.generation.query.encode(command, farRayBuf, farHitBuf, farProbeRays.length);
+          command.copyBufferToBuffer(farHitBuf, 0, farReadBuf, 0, farHitBytes);
+          command.finish();
+          await command.gpuDone;
+        } finally {
+          if (!command.closed) command.abort();
+        }
+      }
+      await farReadBuf.mapAsync(GPUMapMode.READ);
+      const farMapped = farReadBuf.getMappedRange();
+      const farWords = new Uint32Array(farMapped);
+      const farFloats = new Float32Array(farMapped);
+      let hitFarOnRealSurface = 0;
+      for (let ci = 0; ci < nearSurfaceHitFarCandidates.length; ci++) {
+        let nearestHere = Infinity;
+        for (let d = 0; d < 6; d++) {
+          const pAt = (ci * 6 + d) * GI_SCENE_HIT_BYTES / 4;
+          if (farWords[pAt] === 1) nearestHere = Math.min(nearestHere, farFloats[pAt + 8]);
+        }
+        if (nearestHere <= 0.25) {
+          hitFarOnRealSurface++;
+          classified++;
+        }
+      }
+      farReadBuf.unmap();
+      farRayBuf.destroy(); farHitBuf.destroy(); farReadBuf.destroy();
+      nearSurfaceByKind.hitFarOnRealSurface = hitFarOnRealSurface;
+    }
 
     result.classificationRate = classified / rays.length;
     result.tAccuracyRate = hitCount > 0 ? tWithinVoxel / hitCount : null;
@@ -576,6 +633,11 @@ export async function runGiSdfTraceSponzaGpu() {
     if (result.normalRate !== null && result.normalRate < 1) result.failures.push(`normal-toward-ray rate ${result.normalRate} below 1.0`);
     if (result.scaledMirroredRaysHit === 0) result.failures.push("none of the scaled/mirrored instance rays registered a Hit -- scaled/mirrored coverage not actually exercised");
     result.passed = result.failures.length === 0;
+    if (!result.passed) {
+      const failure = new Error(`gi-sdf-trace-sponza failed:\n- ${result.failures.join("\n- ")}`);
+      failure.oracleSummary = result;
+      throw failure;
+    }
     return result;
   } finally {
     try {

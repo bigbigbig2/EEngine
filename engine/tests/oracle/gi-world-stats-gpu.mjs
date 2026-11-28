@@ -487,7 +487,9 @@ export async function runGiWorldStatsGpu() {
         accountedOwners: giLedger,
         accountedMiB: Number((totalGiBytes / (1024 * 1024)).toFixed(2)),
         worldSdfDirectoryAndTablesMiB: Number((unlinkedSdfBytes / (1024 * 1024)).toFixed(2)),
-        totalEstimatedMiB: Number(((totalGiBytes + unlinkedSdfBytes) / (1024 * 1024)).toFixed(2)),
+        // GiWorldSdf & GiAssetDistance buffers are now registered in ResourceAccounting, so
+        // accountedMiB already includes worldSdfDirectoryAndTablesMiB (no double-counting).
+        totalEstimatedMiB: Number((totalGiBytes / (1024 * 1024)).toFixed(2)),
       },
       errors,
       passed: errors.length === 0,

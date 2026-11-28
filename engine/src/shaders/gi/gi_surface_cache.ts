@@ -69,7 +69,7 @@ export const GI_SURFACE_CACHE_N_MAX = 32;
 /** Fixed sliding-average weight for V_sun while its epoch matches (design does not give an
  * exact value; chosen consistent with the screen probe's own history alpha, design §3.3). */
 export const GI_SURFACE_CACHE_V_SUN_ALPHA = 1 / 8;
-export const GI_SURFACE_CACHE_RAY_BIAS = 0.05;
+export const GI_SURFACE_CACHE_RAY_BIAS = 0.15;
 export const GI_SURFACE_CACHE_RAY_T_MAX = 10000.0;
 
 export const GI_SURFACE_CACHE_STATE = Object.freeze({ new: 0, pending: 1, ready: 2, void: 3 });
@@ -402,6 +402,9 @@ fn gi_world_radiance(p: vec3f, n: vec3f) -> GiWorldRadianceResult {
   let lifeWord = atomicLoad(&gi_surface_cache_life[located.slot]);
   let state = (lifeWord >> 16u) & 3u;
   if state != GI_SURFACE_CACHE_STATE_READY {
+    if state == GI_SURFACE_CACHE_STATE_PENDING {
+      atomicOr(&gi_surface_cache_life[located.slot], GI_SURFACE_CACHE_QUERIED_BIT);
+    }
     result.ready = false;
     return result;
   }
@@ -537,7 +540,7 @@ fn gi_surface_cache_birth_apply(@builtin(global_invocation_id) id: vec3u) {
   if hit.identity.x == 1u {
     let material = gi_surface_cache_birth_materials[i];
     gi_surface_cache_write_material(cellIndex, material.diffuse.rgb, material.emission.rgb);
-    gi_surface_cache_set_state(cellIndex, GI_SURFACE_CACHE_STATE_PENDING, false);
+    gi_surface_cache_set_state(cellIndex, GI_SURFACE_CACHE_STATE_PENDING, true);
   } else {
     gi_surface_cache_set_state(cellIndex, GI_SURFACE_CACHE_STATE_VOID, false);
   }

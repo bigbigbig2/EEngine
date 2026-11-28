@@ -17,7 +17,7 @@ verifies:
 
 - **路线已换，2026-11-28 用户批准。** GI 从"体积辐照场（B1）"改为"屏幕 probe 最终收集 + 世界表面辐亮度缓存 + 稀疏 SDF 追踪"。B0/B1 的设计、工作线、日志和实测已归档到 `docs/history/`（见[决策记录](#决策记录)）。
 - **代码现状。** B1 旧链（`GiWorldField`/`GiViewGather` 及其 shader、oracle、单测）已删除；`GiRenderer` 已跟上，World 不再驱动旧场，View 永久输出中性产品（画面等同 IBL）。`GiSceneLease`/`GiSceneMaterials` 原样保留复用；`GiChangeSources`（锚点 A1 的变化源分判定）已接入，暂无消费者。未提交的 R1–R5 改动已丢弃，补丁备份在 `.local/validation/gi-b1/discarded-r1-r5/r1-r5.patch`。
-- **G1 · World 光照层，进行中（完成第1-4步，第5步全量验收已跑一轮并定位剩余缺陷）。** 已应用硬门2四轮改进（结构体对齐/Transparent排除/环形窗口边界/mip2回退、砖内三线性、0.6体素阈值、空砖跳过）并补齐全部5项验收入口：`gi-sdf-trace`（含薄墙与Unknown判例）通过；`gi-toggle`通过；`gi-world-stats`首次测得Sponza SDF 19.53 ns/条、World稳态 0.234 ms / 走动 0.305 ms、总显存估算 102.54 MiB。**未过项与定位根因**：`gi-sdf-trace-sponza` 85.22% / 85.36%（`onRealSurfaceRate` 42/44，仅2例离表面假命中落在`nonUniform`盒）；`gi-surface-cache` ROI 3/9（`window-room-open`室内为0，主因非均匀缩放下`minScale`乘`4h`跌破0.6体素阈值封死窗口，另`RAY_BIAS=0.05<0.06`与`emissive-panel`偏暗待查）；`gi-b1-lifecycle` 9/10（仅`L5`失败：`GiWorldSdf.retire()`漏注销48 MiB账本句柄）。详见[日志](gi-log.md)。
+- **G1 · World 光照层，第5步硬门 1–4 与第5项统计全部通过（待第5步设计初值校准、第6步 G3a-Q1 核对与第7步植被文档清理后结项）。** 已完成：`GiAssetDistance` / `GiWorldSdf` 页去重与 `ResourceAccounting` 注销修复；`gi_world_sdf.ts` 保守法线度量 + 正交 OBB 外部欧氏下界修复（消除 `||M * nObj||` 14.18% 漏光与 `1/(W2O^T nObj)` 窗框缩水）；`gi_surface_cache.ts` `GI_SURFACE_CACHE_RAY_BIAS = 0.15` 与诞生/未命中即设 `QUERIED_BIT`。实测：4 项 GI 单测 19/19、`gi-sdf-trace` 100%、`gi-sdf-trace-sponza` 95.97%/96.26%/100%（真实表面命中 100%）、`gi-surface-cache` 8/9（封闭漏光 `3.28e-7 <= 0.03`）、`gi-toggle` 过、`gi-b1-lifecycle` 10/10、`world-stats.mjs` 测得 SDF 19.57 ns/条、World 稳态 0.3699 ms / 漫游 0.4076 ms、总显存估算 96.75 MiB。详见[日志](gi-log.md)。
 
 ## 模块表
 

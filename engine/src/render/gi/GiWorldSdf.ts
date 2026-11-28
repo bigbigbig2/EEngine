@@ -97,6 +97,7 @@ async function compile(device: GPUDevice): Promise<Pipelines> {
  */
 export class GiWorldSdf {
   private readonly device: GPUDevice;
+  private readonly accounting: ResourceAccounting | undefined;
   private readonly handles: ResourceHandle[] = [];
   private readonly fineTable: GPUBuffer;
   private readonly coarseTable: GPUBuffer;
@@ -124,6 +125,7 @@ export class GiWorldSdf {
 
   private constructor(device: GPUDevice, accounting: ResourceAccounting | undefined) {
     this.device = device;
+    this.accounting = accounting;
     // COPY_SRC added for G1 step 5 diagnostics (the gi-sdf-trace-sponza oracle reads these
     // back to compare against CPU-decoded expectations). No functional effect on the
     // compose/trace kernels themselves.
@@ -151,6 +153,12 @@ export class GiWorldSdf {
     device.queue.writeBuffer(this.windowUniform, 0, new Int32Array(8));
     this.requests = device.createBuffer({ label: "GI world SDF requests",
       size: GI_WORLD_SDF_B_COMPOSE * GI_WORLD_SDF_REQUEST_WORDS * 4, usage });
+    if (accounting !== undefined) {
+      for (const buffer of [this.fineTable, this.coarseTable, this.windowUniform, this.requests]) {
+        this.handles.push(accounting.created({ kind: "buffer", category: "resident", owner: "GI/world SDF",
+          label: buffer.label, bytes: buffer.size }, buffer));
+      }
+    }
     this.fineTableLocal = new Uint32Array(GI_WORLD_SDF_TABLE_SLOTS).fill(GI_WORLD_SDF_PAGE_UNKNOWN);
     this.coarseTableLocal = new Uint32Array(GI_WORLD_SDF_TABLE_SLOTS).fill(GI_WORLD_SDF_PAGE_UNKNOWN);
     device.queue.writeBuffer(this.fineTable, 0, this.fineTableLocal);
@@ -220,7 +228,7 @@ export class GiWorldSdf {
       // products list changed shape since) skips the rebuild this frame rather than guess.
       if (products.length === generation.leases.length) {
         const paired = products.map((product, index) => ({ product, lease: generation.leases[index]! }));
-        this.directoryPending = giBuildWorldSdfAssetDirectory(this.device, paired, 48 * 1024 * 1024).then((directory) => {
+        this.directoryPending = giBuildWorldSdfAssetDirectory(this.device, paired, 48 * 1024 * 1024, undefined, this.accounting).then((directory) => {
           if (this.stopped) { directory.destroy(); return; }
           this.directory?.destroy();
           this.directory = directory;
@@ -333,6 +341,10 @@ export class GiWorldSdf {
     this.requests.destroy();
     this.fineAtlas.destroy();
     this.coarseAtlas.destroy();
+    for (const handle of this.handles) {
+      this.accounting?.destroyed(handle);
+    }
+    this.handles.length = 0;
   }
 }
 
