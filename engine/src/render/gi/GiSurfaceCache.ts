@@ -67,6 +67,7 @@ function sharedBufferLayouts(device: GPUDevice) {
       storageRead(0), storageRead(1),
       { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint", viewDimension: "3d" } },
       { binding: 3, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint", viewDimension: "3d" } },
+      uniform(4),
     ] });
     const empty = device.createBindGroupLayout({ label: "GI surface cache empty placeholder", entries: [] });
     layouts = { group1, group3, group0, empty };
@@ -234,8 +235,8 @@ export class GiSurfaceCache extends GiGpuOwner {
     super(device, "GI/surface cache", GI_SURFACE_CACHE_CAPACITY * 48 + 4 * 1024 * 1024, accounting);
     this.exactTrace = exactTrace;
     try {
-      const storage = GPUBufferUsage.STORAGE;
-      const storageWrite = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
+      const storage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC;
+      const storageWrite = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
       const uniform = GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST;
       this.keys = this.allocate("keys", GI_SURFACE_CACHE_CAPACITY * 4, storageWrite);
       this.life = this.allocate("life", GI_SURFACE_CACHE_CAPACITY * 4, storageWrite);
@@ -274,6 +275,15 @@ export class GiSurfaceCache extends GiGpuOwner {
   get diagnostics() {
     return Object.freeze({ cursor: this.cursor, tilesCleared: this.tilesCleared,
       environmentClamps: this.environmentClamps, steps: this.steps });
+  }
+
+  /** Read-only cell storage and counters for validation oracles and World stats labs
+   * (`GI_SURFACE_CACHE_LOOKUP_WGSL`, group 1). */
+  get lookupResources(): { readonly keys: GPUBuffer; readonly life: GPUBuffer; readonly geometry: GPUBuffer;
+    readonly material: GPUBuffer; readonly indirect: GPUBuffer; readonly sun: GPUBuffer;
+    readonly worldUniform: GPUBuffer; readonly counters: GPUBuffer } {
+    return { keys: this.keys, life: this.life, geometry: this.geometry, material: this.material,
+      indirect: this.indirect, sun: this.sun, worldUniform: this.worldUniform, counters: this.counters };
   }
 
   /** Clears the key array (design §3.2 "失效": material/geometry revision change ->
@@ -360,6 +370,7 @@ export class GiSurfaceCache extends GiGpuOwner {
       { binding: 1, resource: { buffer: traceResources.coarseTable } },
       { binding: 2, resource: traceResources.fineAtlas.createView() },
       { binding: 3, resource: traceResources.coarseAtlas.createView() },
+      { binding: 4, resource: { buffer: traceResources.window } },
     ] });
     const envGroup = this.environmentGroup(pipelines.updateTrace, input);
     const group3Scratch = (pipeline: GPUComputePipeline, extra: readonly (readonly [number, GPUBuffer])[]): GPUBindGroup => {
@@ -376,8 +387,8 @@ export class GiSurfaceCache extends GiGpuOwner {
     // point whose own shader body never statically reaches group 0 (World SDF tracing) or
     // group 2 (environment) -- `worldTraceGroup`/`envGroup` are therefore bound on every
     // dispatch below, not only `update_trace`'s.
-    const dispatch = (pipeline: GPUComputePipeline, label: string, groupCount: number): void => {
-      const pass = command.gpu_encoder.beginComputePass({ label });
+    const dispatch = (pipeline: GPUComputePipeline, label: string, groupCount: number, scopeId: number): void => {
+      const pass = command.beginComputePass({ label }, scopeId);
       pass.setPipeline(pipeline);
       pass.setBindGroup(0, worldTraceGroup);
       pass.setBindGroup(1, this.group1(pipeline));
@@ -387,9 +398,9 @@ export class GiSurfaceCache extends GiGpuOwner {
       pass.end();
     };
 
-    dispatch(pipelines.resetQueues, "GI surface cache reset queues", RESET_GROUPS);
-    dispatch(pipelines.decay, "GI surface cache decay", DECAY_GROUPS);
-    dispatch(pipelines.birthRays, "GI surface cache birth rays", BIRTH_GROUPS);
+    dispatch(pipelines.resetQueues, "GI surface cache reset queues", RESET_GROUPS, 318);
+    dispatch(pipelines.decay, "GI surface cache decay", DECAY_GROUPS, 319);
+    dispatch(pipelines.birthRays, "GI surface cache birth rays", BIRTH_GROUPS, 321);
 
     this.exactTrace.trace(command, input.query, input.materials, this.birthRaysBuffer, this.birthHits, GI_SURFACE_CACHE_N_BIRTH);
     if (input.materials.virtual && input.feedback !== undefined) {
@@ -398,9 +409,9 @@ export class GiSurfaceCache extends GiGpuOwner {
       input.materials.encode(command, this.birthHits, this.birthMaterials, false, undefined, GI_SURFACE_CACHE_N_BIRTH);
     }
 
-    dispatch(pipelines.birthApply, "GI surface cache birth apply", BIRTH_GROUPS);
-    dispatch(pipelines.updateTrace, "GI surface cache update trace", UPDATE_GROUPS);
-    dispatch(pipelines.apply, "GI surface cache apply", UPDATE_GROUPS);
+    dispatch(pipelines.birthApply, "GI surface cache birth apply", BIRTH_GROUPS, 325);
+    dispatch(pipelines.updateTrace, "GI surface cache update trace", UPDATE_GROUPS, 326);
+    dispatch(pipelines.apply, "GI surface cache apply", UPDATE_GROUPS, 327);
     void generation;
     this.steps++;
   }

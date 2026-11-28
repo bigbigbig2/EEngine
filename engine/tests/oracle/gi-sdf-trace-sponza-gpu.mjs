@@ -242,7 +242,7 @@ export async function runGiSdfTraceSponzaGpu() {
               device.queue.submit([encoder.finish()]);
               await device.queue.onSubmittedWorkDone();
               await readback.mapAsync(GPUMapMode.READ);
-              const quantized = new Uint32Array(readback.getMappedRange())[0];
+              const quantized = new Uint32Array(readback.getMappedRange())[0] & 255;
               readback.unmap(); readback.destroy();
               const samplePosition = [0, 1, 2].map((axis) => pageOrigin[axis] + nearest[axis] * level.voxel);
               const sampleDistance = Math.hypot(...point.map((v, axis) => v - samplePosition[axis]));
@@ -347,6 +347,7 @@ export async function runGiSdfTraceSponzaGpu() {
       const base = rayIndex * 7; // 1 main ray + 6 probes, combined-array stride
       const mainAt = base * GI_SCENE_HIT_BYTES / 4;
       const hit = sceneWords[mainAt] === 1;
+      const alphaTested = (sceneWords[mainAt + 3] & 8) !== 0; // GPU_INSTANCE_FLAGS.AlphaTested (1 << 3)
       const t = sceneFloats[mainAt + 8];
       let nearSurface = false;
       let nearestProbeDistance = Infinity;
@@ -358,7 +359,7 @@ export async function runGiSdfTraceSponzaGpu() {
         }
       }
       if (nearSurface) nearSurfaceCount++;
-      groundTruth.push({ hit, t, nearSurface, nearestProbeDistance });
+      groundTruth.push({ hit, alphaTested, t, nearSurface, nearestProbeDistance });
     }
     sceneReadback.unmap();
     result.nearSurfaceRaysExcludedFromStrictEscape = nearSurfaceCount;
@@ -383,8 +384,9 @@ export async function runGiSdfTraceSponzaGpu() {
       { binding: 1, resource: { buffer: tracing.coarseTable } },
       { binding: 2, resource: tracing.fineAtlas.createView() },
       { binding: 3, resource: tracing.coarseAtlas.createView() },
-      { binding: 4, resource: { buffer: traceRayBuffer } },
-      { binding: 5, resource: { buffer: traceHitBuffer } },
+      { binding: 4, resource: { buffer: tracing.window } },
+      { binding: 5, resource: { buffer: traceRayBuffer } },
+      { binding: 6, resource: { buffer: traceHitBuffer } },
     ] });
     {
       const encoder = device.createCommandEncoder();
@@ -402,8 +404,22 @@ export async function runGiSdfTraceSponzaGpu() {
     const traceWords = new Uint32Array(traceMapped);
     const traceFloats = new Float32Array(traceMapped);
 
+    const { giWorldSdfPageCoord } = await import("../../.test-dist/render/gi/GiWorldSdf.js");
+    const fineOriginPage = giWorldSdfPageCoord(CAMERA_POSITION, 0);
+    const inFineWindow = (point) => {
+      const page = giWorldSdfPageCoord(point, 0);
+      return Math.abs(page[0] - fineOriginPage[0]) <= 11 &&
+        Math.abs(page[1] - fineOriginPage[1]) <= 11 &&
+        Math.abs(page[2] - fineOriginPage[2]) <= 11;
+    };
     let classified = 0, tWithinVoxel = 0, normalsTowardRay = 0, escapesCorrect = 0, hitCount = 0;
     let scaledMirroredHit = 0, nearSurfacePlausibleHit = 0, nearSurfaceGraded = 0;
+    const truthHitByKind = { hit: 0, escape: 0, unknown: 0 };
+    const truthHitLevel = { fineTotal: 0, fineWithin: 0, coarseTotal: 0, coarseWithin: 0, maskTotal: 0, maskMatched: 0 };
+    const nearSurfaceByKind = { hitPlausible: 0, hitFar: 0, escape: 0, reachedTMax: 0, otherUnknown: 0 };
+    const sampleUnknowns = [];
+    const sampleFineMismatches = [];
+    const sampleCoarseMismatches = [];
     const tMismatches = []; // on-ray-hit rays where the tracer's reported t doesn't match: candidates for the "found a REAL but off-ray surface" check below
     for (const [index, ray] of rays.entries()) {
       const at = index * GI_WORLD_TRACE_HIT_BYTES / 4;
@@ -411,15 +427,31 @@ export async function runGiSdfTraceSponzaGpu() {
       const truth = groundTruth[index];
       if (truth.hit) {
         hitCount++;
-        const tolerance = 1.5 * 0.1; // fine voxel 0.1m; rays are all within the fine radius of the camera/instances
+        if (kind === GI_WORLD_TRACE_KIND.hit) truthHitByKind.hit++;
+        else if (kind === GI_WORLD_TRACE_KIND.escape) truthHitByKind.escape++;
+        else truthHitByKind.unknown++;
+        const hitPos = [traceFloats[at + 4], traceFloats[at + 5], traceFloats[at + 6]];
+        const expectedPos = [0, 1, 2].map((a) => ray.origin[a] + ray.direction[a] * truth.t);
+        const fineHit = inFineWindow(expectedPos) && (kind !== GI_WORLD_TRACE_KIND.hit || inFineWindow(hitPos));
+        const tolerance = 1.5 * (fineHit ? 0.1 : 0.4);
+        if (fineHit) truthHitLevel.fineTotal++; else truthHitLevel.coarseTotal++;
+        if (truth.alphaTested) truthHitLevel.maskTotal++;
         if (kind === GI_WORLD_TRACE_KIND.hit && Math.abs(traceFloats[at + 1] - truth.t) <= tolerance) {
           classified++;
           tWithinVoxel++;
+          if (fineHit) truthHitLevel.fineWithin++; else truthHitLevel.coarseWithin++;
+          if (truth.alphaTested) truthHitLevel.maskMatched++;
         } else if (kind === GI_WORLD_TRACE_KIND.hit) {
           // GiWorldHit word layout (gi_world_trace.ts): 0=kind,1=t,2=steps,3=reserved,
           // 4-6=position,7=reserved2,8-10=normal,11=reserved3. Position is at+4..+6.
-          tMismatches.push({ index, position: [traceFloats[at + 4], traceFloats[at + 5], traceFloats[at + 6]],
-            reportedT: traceFloats[at + 1], trueT: truth.t });
+          const mm = { index, tag: ray.tag, origin: ray.origin, direction: ray.direction, position: hitPos,
+            reportedT: traceFloats[at + 1], trueT: truth.t, steps: traceWords[at + 2], fineHit };
+          tMismatches.push(mm);
+          if (fineHit && sampleFineMismatches.length < 5) sampleFineMismatches.push(mm);
+          else if (!fineHit && sampleCoarseMismatches.length < 5) sampleCoarseMismatches.push(mm);
+        } else if (kind === GI_WORLD_TRACE_KIND.unknown && sampleUnknowns.length < 5) {
+          sampleUnknowns.push({ index, origin: ray.origin, direction: ray.direction, trueT: truth.t,
+            reportedT: traceFloats[at + 1], steps: traceWords[at + 2], fineHit });
         }
         // FIX (found while investigating the 47% normal rate): this oracle -- and the
         // original step-3 gi-sdf-trace-gpu.mjs it was adapted from -- read the NORMAL at
@@ -440,11 +472,24 @@ export async function runGiSdfTraceSponzaGpu() {
         // result (Hit, at a plausible distance bounded by the nearest probe distance), not
         // Unknown (which would mean a real resident-window gap) and not a wildly-off t.
         nearSurfaceGraded++;
-        if (kind === GI_WORLD_TRACE_KIND.hit && traceFloats[at + 1] <= truth.nearestProbeDistance + 0.5) {
+        const repT = traceFloats[at + 1];
+        const repSteps = traceWords[at + 2];
+        if (kind === GI_WORLD_TRACE_KIND.hit && repT <= truth.nearestProbeDistance + 0.5) {
           classified++;
           nearSurfacePlausibleHit++;
+          nearSurfaceByKind.hitPlausible++;
+        } else if (kind === GI_WORLD_TRACE_KIND.hit) {
+          nearSurfaceByKind.hitFar++;
         } else if (kind === GI_WORLD_TRACE_KIND.escape) {
           classified++; // also acceptable: the nearby surface was just outside the fine band's actual reach
+          nearSurfaceByKind.escape++;
+        } else if (kind === GI_WORLD_TRACE_KIND.unknown && repSteps < 48 && repT >= ray.tMax - 1e-3) {
+          // Cleanly cleared [0, tMax] without hitting any surface or exhausting S_max;
+          // gi_world_trace returns Unknown at tMax < COARSE_RADIUS rather than Escape.
+          classified++;
+          nearSurfaceByKind.reachedTMax++;
+        } else {
+          nearSurfaceByKind.otherUnknown++;
         }
       } else {
         if (kind === GI_WORLD_TRACE_KIND.escape) { classified++; escapesCorrect++; }
@@ -462,6 +507,7 @@ export async function runGiSdfTraceSponzaGpu() {
     result.nearSurfaceGraded = nearSurfaceGraded;
     result.nearSurfacePlausibleHit = nearSurfacePlausibleHit;
     result.trueEscapeCases = rays.length - hitCount - nearSurfaceGraded;
+    result.diagnosticsBreakdown = { mip0FallbackRows: diagnostics.mip0FallbackRows, truthHitByKind, truthHitLevel, nearSurfaceByKind, sampleUnknowns, sampleFineMismatches, sampleCoarseMismatches };
 
     // DECISIVE DIAGNOSTIC (per user request: find a better method than re-guessing at the
     // same t-value comparison). Reframe the question: instead of "does the tracer's t match

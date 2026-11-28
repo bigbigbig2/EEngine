@@ -13,9 +13,9 @@ import type { GiSceneGeneration } from "./GiSceneLease.js";
 
 /** Page span (world metres spanned by one tile) per level: 7 sample intervals (the mesh
  * SDF brick span) times that level's voxel size. */
-const VOXEL_SIZE: readonly [number, number] = [0.1, 0.4];
+const VOXEL_SIZE: readonly [number, number] = [Math.fround(0.1), Math.fround(0.4)];
 const TILE_SPAN = 7;
-const PAGE_SPAN: readonly [number, number] = [VOXEL_SIZE[0] * TILE_SPAN, VOXEL_SIZE[1] * TILE_SPAN];
+const PAGE_SPAN: readonly [number, number] = [Math.fround(VOXEL_SIZE[0] * TILE_SPAN), Math.fround(VOXEL_SIZE[1] * TILE_SPAN)];
 
 export type GiWorldSdfPageCoord = readonly [number, number, number];
 
@@ -102,6 +102,7 @@ export class GiWorldSdf {
   private readonly coarseTable: GPUBuffer;
   private readonly fineAtlas: GPUTexture;
   private readonly coarseAtlas: GPUTexture;
+  private readonly windowUniform: GPUBuffer;
   private readonly requests: GPUBuffer;
   private readonly fineTableLocal: Uint32Array<ArrayBuffer>;
   private readonly coarseTableLocal: Uint32Array<ArrayBuffer>;
@@ -145,6 +146,9 @@ export class GiWorldSdf {
     this.coarseTable = device.createBuffer({ label: "GI world SDF coarse page table", size: GI_WORLD_SDF_TABLE_SLOTS * 4, usage });
     this.fineAtlas = texture("GI/world SDF fine atlas");
     this.coarseAtlas = texture("GI/world SDF coarse atlas");
+    this.windowUniform = device.createBuffer({ label: "GI world SDF ring window", size: 32,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    device.queue.writeBuffer(this.windowUniform, 0, new Int32Array(8));
     this.requests = device.createBuffer({ label: "GI world SDF requests",
       size: GI_WORLD_SDF_B_COMPOSE * GI_WORLD_SDF_REQUEST_WORDS * 4, usage });
     this.fineTableLocal = new Uint32Array(GI_WORLD_SDF_TABLE_SLOTS).fill(GI_WORLD_SDF_PAGE_UNKNOWN);
@@ -170,15 +174,16 @@ export class GiWorldSdf {
   }
 
   get byteLength(): number {
-    return this.fineTable.size + this.coarseTable.size + this.requests.size +
+    return this.fineTable.size + this.coarseTable.size + this.windowUniform.size + this.requests.size +
       (this.directory?.bytes ?? 0);
   }
 
-  /** Read-only page tables + atlases for an external tracer (G1 step 3's GiWorldTrace;
-   * the `gi-sdf-trace` oracle). The tracer never writes these — only compose() does. */
+  /** Read-only page tables + atlases + active ring-window origins for an external tracer
+   * (G1 step 3's GiWorldTrace; GiSurfaceCache; the `gi-sdf-trace` oracle). */
   get tracingResources(): { readonly fineTable: GPUBuffer; readonly coarseTable: GPUBuffer;
-    readonly fineAtlas: GPUTexture; readonly coarseAtlas: GPUTexture } {
-    return { fineTable: this.fineTable, coarseTable: this.coarseTable, fineAtlas: this.fineAtlas, coarseAtlas: this.coarseAtlas };
+    readonly fineAtlas: GPUTexture; readonly coarseAtlas: GPUTexture; readonly window: GPUBuffer } {
+    return { fineTable: this.fineTable, coarseTable: this.coarseTable, fineAtlas: this.fineAtlas,
+      coarseAtlas: this.coarseAtlas, window: this.windowUniform };
   }
 
   /**
@@ -221,14 +226,21 @@ export class GiWorldSdf {
           this.directory = directory;
           this.directoryGeneration = generation.serial;
           // A new generation's geometry may differ from what the ring tables already hold:
-          // force a full re-request of both windows next frame (conservative, matches G1's
-          // "G1 已知局限": any content change clears, this directory rebuild is one of them).
+          // clear stale backlog/tables and force a full re-request of both windows next frame
+          // (conservative, matches G1's "G1 已知局限": any content change clears).
+          this.backlog.length = 0;
+          this.fineTableLocal.fill(GI_WORLD_SDF_PAGE_UNKNOWN);
+          this.coarseTableLocal.fill(GI_WORLD_SDF_PAGE_UNKNOWN);
+          this.device.queue.writeBuffer(this.fineTable, 0, this.fineTableLocal);
+          this.device.queue.writeBuffer(this.coarseTable, 0, this.coarseTableLocal);
+          this.device.queue.writeBuffer(this.windowUniform, 0, new Int32Array(8));
           this.previousOrigin = [null, null];
         }, () => undefined).finally(() => { this.directoryPending = null; });
       }
     }
     if (this.directory === null || this.pipeline === null) return;
 
+    let originChanged = false;
     for (let level = 0 as 0 | 1; level < 2; level++) {
       const origin = giWorldSdfPageCoord(cameraWorld, level);
       const previous = this.previousOrigin[level];
@@ -237,7 +249,16 @@ export class GiWorldSdf {
           this.backlog.push({ coord, level });
         }
         this.previousOrigin = level === 0 ? [origin, this.previousOrigin[1]] : [this.previousOrigin[0], origin];
+        originChanged = true;
       }
+    }
+    if (originChanged) {
+      const fineOrigin = this.previousOrigin[0];
+      const coarseOrigin = this.previousOrigin[1];
+      this.device.queue.writeBuffer(this.windowUniform, 0, new Int32Array([
+        fineOrigin?.[0] ?? 0, fineOrigin?.[1] ?? 0, fineOrigin?.[2] ?? 0, fineOrigin !== null ? 1 : 0,
+        coarseOrigin?.[0] ?? 0, coarseOrigin?.[1] ?? 0, coarseOrigin?.[2] ?? 0, coarseOrigin !== null ? 1 : 0,
+      ]));
     }
     if (this.backlog.length === 0) return;
 
@@ -270,7 +291,7 @@ export class GiWorldSdf {
         { binding: 9, resource: this.coarseAtlas.createView() },
       ],
     });
-    const pass = command.gpu_encoder.beginComputePass({ label: "GI world SDF compose" });
+    const pass = command.beginComputePass({ label: "GI world SDF compose" }, 317);
     pass.setPipeline(this.pipeline);
     pass.setBindGroup(0, group);
     pass.dispatchWorkgroups(batch.length);
@@ -293,6 +314,7 @@ export class GiWorldSdf {
       tilesComposed: this.tilesComposed,
       instanceOverflowGenerations: this.instanceOverflowGenerations,
       directoryRows: this.directory?.rows ?? 0,
+      mip0FallbackRows: this.directory?.mip0FallbackRows ?? 0,
       compileError: this.compileError,
       fineMirrorComposed,
       coarseMirrorComposed,
@@ -307,6 +329,7 @@ export class GiWorldSdf {
     this.directory?.destroy();
     this.fineTable.destroy();
     this.coarseTable.destroy();
+    this.windowUniform.destroy();
     this.requests.destroy();
     this.fineAtlas.destroy();
     this.coarseAtlas.destroy();

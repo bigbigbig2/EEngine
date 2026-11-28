@@ -1,5 +1,5 @@
 import { MESH_SDF_BAND_BRIXELS_V1, MESH_SDF_BRICK_BRIXELS_V1, MESH_SDF_BRICK_SPAN_V1 } from "../../assets/MeshSdfFormatV1.js";
-import { GPU_INSTANCE_RECORD_WGSL } from "../../gpu/GpuInstanceAbi.js";
+import { GPU_INSTANCE_FLAGS, GPU_INSTANCE_RECORD_WGSL } from "../../gpu/GpuInstanceAbi.js";
 import { GEOMETRY_QUERY_INSTANCE_WGSL } from "../../gpu/GeometryQueryInstanceAbi.js";
 
 /**
@@ -58,7 +58,7 @@ export const GI_WORLD_SDF_ATLAS_GRID = 32; // tiles / atlas axis (32x32xN layout
  * (35^3 fine / 29^3 coarse) is not implemented this step. */
 export const GI_WORLD_SDF_TABLE_DIM = 23;
 export const GI_WORLD_SDF_TABLE_SLOTS = GI_WORLD_SDF_TABLE_DIM ** 3;
-export const GI_WORLD_SDF_K_COMPOSE = 16;
+export const GI_WORLD_SDF_K_COMPOSE = 64;
 export const GI_WORLD_SDF_B_COMPOSE = 256;
 // G1 step 5 fix (real-hardware Sponza run): a full 8x8x8=512-invocation workgroup exceeds
 // WebGPU's DEFAULT `maxComputeInvocationsPerWorkgroup` (256) -- this adapter (1650 Ti)
@@ -133,7 +133,11 @@ struct GiWorldSdfRequest {
   page: vec3i,
   level: u32,
   slot: u32,
-  reserved: vec3u,
+  // Three scalar u32 pads (not vec3u, whose 16-byte WGSL alignment would inflate the struct
+  // from 32 B / 8 words to 48 B / 12 words and misalign 2/3 of every compose batch).
+  pad0: u32,
+  pad1: u32,
+  pad2: u32,
 }
 @group(0) @binding(0) var<storage, read> gi_world_sdf_requests: array<GiWorldSdfRequest>;
 @group(0) @binding(2) var<storage, read> gi_world_sdf_index: array<u32>;
@@ -195,27 +199,42 @@ fn gi_world_sdf_asset_distance(local: vec3f, indexBase: u32, pageBase: u32) -> f
       end = middle;
     }
   }
-  let inBrick = coordinate - grid * ${MESH_SDF_BRICK_SPAN_V1}.0;
-  let nearest = clamp(round(inBrick), vec3f(0.0), vec3f(${MESH_SDF_BRICK_SPAN_V1}.0));
-  let sampleIndex = vec3u(nearest);
-  var quantized = 255u;
-  if begin < gi_world_sdf_index[word + 7u] && gi_world_sdf_index[word + 8u + 2u * begin] == key {
-    let side = ${MESH_SDF_BRICK_BRIXELS_V1}u;
-    let byte = gi_world_sdf_index[word + 9u + 2u * begin] + (sampleIndex.z * side + sampleIndex.y) * side + sampleIndex.x;
-    let at = pageBase + (byte >> 2u);
-    if at >= arrayLength(&gi_world_sdf_pages) {
-      return -1.0;
-    }
-    quantized = (gi_world_sdf_pages[at] >> ((byte & 3u) * 8u)) & 255u;
+  if !(begin < gi_world_sdf_index[word + 7u] && gi_world_sdf_index[word + 8u + 2u * begin] == key) {
+    return f32(${MESH_SDF_BAND_BRIXELS_V1}) * h;
   }
-  let samplePosition = center + (grid * ${MESH_SDF_BRICK_SPAN_V1}.0 + nearest) * h;
-  let numericMargin = 1.0e-6 * (length(local) + length(center) + length(samplePosition) + h);
-  return max(0.0, f32(quantized) * (${MESH_SDF_BAND_BRIXELS_V1}.0 / 255.0) * h - length(local - samplePosition) - numericMargin);
+  let side = ${MESH_SDF_BRICK_BRIXELS_V1}u;
+  let baseByte = gi_world_sdf_index[word + 9u + 2u * begin];
+  if pageBase + ((baseByte + side * side * side - 1u) >> 2u) >= arrayLength(&gi_world_sdf_pages) {
+    return -1.0;
+  }
+  // In-brick trilinear interpolation: brick has 8 brixels/axis spanning 7 intervals, so
+  // c0 in [0..6] and c0 + 1 in [1..7] always live inside the same brick (no cross-brick read).
+  let inBrick = clamp(coordinate - grid * ${MESH_SDF_BRICK_SPAN_V1}.0, vec3f(0.0), vec3f(${MESH_SDF_BRICK_SPAN_V1}.0));
+  let c0 = vec3u(min(floor(inBrick), vec3f(${MESH_SDF_BRICK_SPAN_V1 - 1}.0)));
+  let f = inBrick - vec3f(c0);
+  var corners: array<f32, 8>;
+  for (var dz = 0u; dz < 2u; dz++) {
+    for (var dy = 0u; dy < 2u; dy++) {
+      for (var dx = 0u; dx < 2u; dx++) {
+        let p = c0 + vec3u(dx, dy, dz);
+        let byte = baseByte + (p.z * side + p.y) * side + p.x;
+        let q = (gi_world_sdf_pages[pageBase + (byte >> 2u)] >> ((byte & 3u) * 8u)) & 255u;
+        corners[(dz << 2u) | (dy << 1u) | dx] = f32(q);
+      }
+    }
+  }
+  let c00 = mix(corners[0], corners[1], f.x);
+  let c10 = mix(corners[2], corners[3], f.x);
+  let c01 = mix(corners[4], corners[5], f.x);
+  let c11 = mix(corners[6], corners[7], f.x);
+  let interpolated = mix(mix(c00, c10, f.y), mix(c01, c11, f.y), f.z);
+  return interpolated * (${MESH_SDF_BAND_BRIXELS_V1}.0 / 255.0) * h;
 }
 
 var<workgroup> gi_world_sdf_candidates: array<u32, ${GI_WORLD_SDF_K_COMPOSE}>;
 var<workgroup> gi_world_sdf_candidate_count: atomic<u32>;
 var<workgroup> gi_world_sdf_overflow: atomic<u32>;
+var<workgroup> gi_world_sdf_tile_occupied: atomic<u32>;
 
 /** Gathers up to K_COMPOSE non-deformable instances (anchor A8) whose world AABB overlaps
  * \`low\`..\`high\`, by walking the shared top-level BVH (design's "现有实例顶层索引"; the
@@ -255,7 +274,7 @@ fn gi_world_sdf_gather_candidates(low: vec3f, high: vec3f) {
         continue;
       }
       let instance = gi_world_sdf_instances[node.instance];
-      if instance.dynamic_revision != 0u {
+      if instance.dynamic_revision != 0u || (instance.flags & ${GPU_INSTANCE_FLAGS.Transparent}u) != 0u {
         continue;
       }
       // G1 step 5 fix (root cause of the Sponza false-positive-at-origin bug): gi_top_leaf
@@ -308,6 +327,7 @@ fn gi_world_sdf_compose(@builtin(workgroup_id) tile: vec3u, @builtin(local_invoc
   if flat == 0u {
     atomicStore(&gi_world_sdf_candidate_count, 0u);
     atomicStore(&gi_world_sdf_overflow, 0u);
+    atomicStore(&gi_world_sdf_tile_occupied, 0u);
     let expand = vec3f(bandWorld);
     // Candidate gather covers the WHOLE tile (both z-halves) up front, independent of
     // which z-half this invocation will later process below -- the expand bounds already
@@ -323,8 +343,10 @@ fn gi_world_sdf_compose(@builtin(workgroup_id) tile: vec3u, @builtin(local_invoc
     request.slot / (${GI_WORLD_SDF_ATLAS_GRID}u * ${GI_WORLD_SDF_ATLAS_GRID}u)) * ${GI_WORLD_SDF_TILE_BRIXELS}u;
 
   // Workgroup Z is halved (256, not 512, invocations/tile -- see GI_WORLD_SDF_WORKGROUP_Z's
-  // doc comment): each invocation covers its own z AND z + WORKGROUP_Z, looping twice
-  // rather than spawning twice the threads.
+  // doc comment): each invocation computes both z-halves first so the workgroup can reduce
+  // whether the entire 8x8x8 tile is proven empty (all 512 texels == 255) and tag bit 8
+  // (0x100u) in the r32uint atlas for whole-tile DDA skipping (design §3.1).
+  var quantizedHalves: array<u32, 2>;
   for (var half = 0u; half < 2u; half++) {
     let localZ = local.z + half * ${GI_WORLD_SDF_WORKGROUP_Z}u;
     let localFull = vec3u(local.x, local.y, localZ);
@@ -337,7 +359,10 @@ fn gi_world_sdf_compose(@builtin(workgroup_id) tile: vec3u, @builtin(local_invoc
         let transform = gi_world_sdf_transforms[instanceIndex];
         let generation = eengine_instance_geometry_generation(source);
         let row = gi_world_sdf_asset(vec3u(source.product_table_slot, generation, source.geometry_record_index));
-        let offsets = select(row.mip2, row.mip0, fine);
+        // Design §3.1: when an asset's mip 0 exceeds the pool budget, its fine level falls
+        // back to mip 2 rather than silently dropping the asset from fine composition.
+        let fineOffsets = select(row.mip0, row.mip2, row.mip0.x == 0xffffffffu);
+        let offsets = select(row.mip2, fineOffsets, fine);
         if offsets.x == 0xffffffffu {
           continue;
         }
@@ -351,16 +376,22 @@ fn gi_world_sdf_compose(@builtin(workgroup_id) tile: vec3u, @builtin(local_invoc
         nearest = min(nearest, worldDistance);
       }
     }
-
-    // Page-level write: invocation 0 updates the table entry once; voxel writes happen
-    // unconditionally so a mid-tile overflow still leaves a defined (conservative) atlas
-    // tile rather than uninitialised texels, matching anchor A3 (Unknown is never Escape).
     let quantized = u32(round(clamp(nearest / bandWorld, 0.0, 1.0) * 255.0));
-    let texel = atlasOrigin + localFull;
+    quantizedHalves[half] = quantized;
+    if quantized < 255u {
+      atomicStore(&gi_world_sdf_tile_occupied, 1u);
+    }
+  }
+  workgroupBarrier();
+  let emptyTag = select(0u, 0x100u, overflow == 0u && atomicLoad(&gi_world_sdf_tile_occupied) == 0u);
+  for (var half = 0u; half < 2u; half++) {
+    let localZ = local.z + half * ${GI_WORLD_SDF_WORKGROUP_Z}u;
+    let texel = atlasOrigin + vec3u(local.x, local.y, localZ);
+    let stored = quantizedHalves[half] | emptyTag;
     if fine {
-      textureStore(gi_world_sdf_fine_atlas, texel, vec4u(quantized));
+      textureStore(gi_world_sdf_fine_atlas, texel, vec4u(stored));
     } else {
-      textureStore(gi_world_sdf_coarse_atlas, texel, vec4u(quantized));
+      textureStore(gi_world_sdf_coarse_atlas, texel, vec4u(stored));
     }
   }
 }

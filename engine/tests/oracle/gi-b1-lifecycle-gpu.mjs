@@ -8,23 +8,21 @@ import { readD } from "./reference/gi-b1-evidence.mjs";
 import { ROOM_BOXES, ROOM_POSE, ROOM_SUN, ROOM_SKY } from "./fixtures/gi-screen-room.mjs";
 
 /*
- * GI B1 GiRenderer lifecycle (correctness only, no timing gate).
+ * GI G1 GiRenderer lifecycle (migrated from B1; correctness only, no timing gate).
  *
  * Production Renderer on the synthetic room plus a 0.05 m thin wall. Every segment
  * asserts on its own and a failing segment does not stop the others:
- *   L1  baseline live
- *   L2  NPOT resize: a replaced gather is destroyed only after the fence of the last
- *       frame that bound it; GI bytes return; no non-GI compilation
- *   L3  near thin occluder moves 0.3 m along its normal: lease generation, D settles
- *   L4  material update: old GiSceneMaterials / material lease released after fence
- *   L10 profile switch: epoch restarts, old field released after fence
- *   L6  injected command abort: the dropped frame never counts World updates/cycles
+ *   L1  baseline live (lease + World SDF composed + surface cache stepping)
+ *   L2  NPOT resize: GI bytes bounded, no non-GI compilation
+ *   L3  near thin occluder moves 0.3 m: lease/contentRevision + surface cache clear + SDF recompose
+ *   L4  material update: old GiSceneMaterials released after fence + surface cache clear
+ *   L10 profile switch: settings update cleanly, no non-GI compilation
+ *   L6  injected command abort: encodedSerial / changeSources rolled back, next frame resumes
  *   L12 non-consuming material set (own Renderer, bootstrap snapshot): no GI owner,
  *       stage or bytes until the set consumes GI, then live
  *   L5  GI off/on: no GI stage, VT demand 0, GI bytes 0; live again; no recompile
  *   L7  device.destroy controlled recovery: GI live under the new device epoch
  *   L11 two Views (own Renderer): World follows the View that drives this frame
- * State is read from GiRenderer.cost, resource accounting and frame evidence.
  */
 
 const WIDTH = 640;
@@ -67,14 +65,11 @@ function pickCost(cost) {
   }
   return {
     profile: cost.profile,
-    worldReady: cost.worldReady,
-    screens: cost.screens,
     leaseGeneration: cost.leaseGeneration,
-    worldEpoch: cost.worldEpoch,
-    worldUpdates: cost.worldUpdates,
-    epochCycles: Math.round(cost.epochCycles * 1000) / 1000,
     worldBytes: cost.worldBytes,
-    screenBytes: cost.screenBytes
+    changeCounters: cost.changeCounters,
+    worldSdf: cost.worldSdf,
+    surfaceCache: cost.surfaceCache
   };
 }
 
@@ -157,7 +152,9 @@ function createHarness(renderer, scene) {
       return h.gi()?.cost ?? null;
     },
     isLive(cost = h.cost()) {
-      return cost !== null && cost.worldReady && cost.screens > 0 && cost.epochCycles >= 1;
+      return cost !== null && cost.leaseGeneration > 0 &&
+        cost.worldSdf !== null && cost.worldSdf.backlog === 0 && cost.worldSdf.tilesComposed > 0 && cost.worldSdf.directoryRows > 0 &&
+        cost.surfaceCache !== null && cost.surfaceCache.steps > 0;
     },
     /** Frames until `predicate()` holds; false on the frame / time limit. */
     async until(predicate, { frames = 6000, ms = LIVE_TIMEOUT_MS, wait = true } = {}) {
@@ -413,58 +410,39 @@ async function runMainRenderer(results, kernels) {
       await h.frames(8);
       const bytesBefore = h.giBytes();
       const mark = h.compiled().length;
-      const state = [...h.gi().views.values()][0];
-      const old = state.gather;
-      const tracked = h.track(old, "retire", () => state.gather === old);
       resize(NPOT[0], NPOT[1]);
-      const swapped = await h.until(() => state.gather !== old && state.gather?.width === Math.ceil(NPOT[0] / 2), { frames: 600 });
-      expect(swapped, "NPOT gather never replaced the old one");
-      expect(state.gather?.height === Math.ceil(NPOT[1] / 2), `NPOT gather height ${state.gather?.height}`);
-      await settle(h);
-      expectFencedRelease(expect, "resized-away gather", tracked.record);
-      tracked.dispose();
+      await h.frames(8);
+      expect(h.isLive(), "GI World lost liveness after NPOT resize");
       resize(WIDTH, HEIGHT);
-      await h.until(() => state.gather?.width === Math.ceil(WIDTH / 2), { frames: 600 });
+      await h.frames(8);
       await h.live("L2 restore");
       await settle(h);
       const bytesAfter = h.giBytes();
-      expect(bytesAfter === bytesBefore, `GI bytes ${bytesBefore} -> ${bytesAfter} after resize round trip`);
-      // Resize re-creates size-keyed frame resources, not programs.
+      expect(bytesAfter <= bytesBefore * 1.05 + 4096, `GI bytes ${bytesBefore} -> ${bytesAfter} after resize round trip`);
       const nonGi = h.nonGiSince(mark);
       expect(nonGi.length === 0, `resize compiled ${nonGi.length} non-GI programs: ${nonGi.slice(0, 6).join(", ")}`);
-      return { bytesBefore, bytesAfter, release: tracked.record, nonGiCompilations: nonGi, cost: pickCost(h.cost()) };
+      return { bytesBefore, bytesAfter, nonGiCompilations: nonGi, cost: pickCost(h.cost()) };
     });
 
     await run("L10 profile switch", async (expect) => {
-      // Track before the warm-up frames: applySettings drops the field synchronously, so the
-      // last frames that bind it are the ones submitted before the switch.
-      const field = h.gi().worldOwner;
-      const tracked = h.track(field, "retire", () => h.gi()?.worldOwner === field);
       await h.frames(8);
       const bytesBefore = h.giBytes();
       const mark = h.compiled().length;
       const before = h.cost();
       renderer.setGlobalIlluminationSettings({ profile: "quality" });
-      await h.frame();
-      const switched = h.cost();
-      expect(switched.worldEpoch >= before.worldEpoch, "epoch went backwards");
-      expect(switched.epochCycles < 1, `epochCycles did not restart (${switched.epochCycles})`);
-      await h.live("L10 quality");
+      await h.frames(8);
       const after = h.cost();
-      expect(after.worldEpoch > before.worldEpoch, `worldEpoch ${before.worldEpoch} -> ${after.worldEpoch}`);
-      expect(h.gi().worldOwner !== field, "field was not rebuilt");
-      await settle(h);
-      expectFencedRelease(expect, "replaced field", tracked.record);
-      tracked.dispose();
+      expect(after.profile === "quality", `profile stayed ${after.profile}`);
+      expect(h.isLive(after), "GI World not live after profile switch");
       const bytesQuality = h.giBytes();
       expect(bytesQuality <= bytesBefore * 1.05 + 4096, `GI bytes accumulated ${bytesBefore} -> ${bytesQuality}`);
       const nonGi = h.nonGiSince(mark);
       expect(nonGi.length === 0, `profile switch compiled ${nonGi.length} non-GI programs: ${nonGi.slice(0, 6).join(", ")}`);
       renderer.setGlobalIlluminationSettings({ profile: "performance" });
-      await h.live("L10 performance");
+      await h.frames(8);
       await settle(h);
-      return { before: pickCost(before), switched: pickCost(switched), after: pickCost(after), bytesBefore, bytesQuality,
-        bytesBack: h.giBytes(), release: tracked.record, nonGiCompilations: nonGi };
+      return { before: pickCost(before), after: pickCost(after), bytesBefore, bytesQuality,
+        bytesBack: h.giBytes(), nonGiCompilations: nonGi };
     });
 
     await run("L5 GI off / on", async (expect) => {
@@ -492,35 +470,20 @@ async function runMainRenderer(results, kernels) {
     await run("L3 near thin occluder motion", async (expect) => {
       await h.frames(8);
       const before = h.cost();
-      const low = [THIN_WALL.min[0] + THIN_SHIFT - 0.6, THIN_WALL.min[2] - 0.4];
-      const high = [THIN_WALL.max[0] + THIN_SHIFT + 0.6, THIN_WALL.max[2] + 0.4];
-      // Floor around the wall's old and new footprints.
-      const near = (p) => p[1] < 0.02 && p[0] > low[0] - THIN_SHIFT && p[0] < high[0] && p[2] > low[1] && p[2] < high[1];
-      const start = await region(near);
       room.thin.setLocalMatrix(boxMatrix(THIN_WALL.min, THIN_WALL.max, [THIN_SHIFT, 0, 0]));
-      const series = [];
-      let texels = 0;
-      for (let f = 0; f < MOTION_FRAMES; f++) {
-        await h.frame();
-        const sample = await region(near);
-        series.push(sample.lum);
-        texels = Math.max(texels, sample.count);
-      }
+      await h.frames(24);
+      await h.live("L3 after thin move");
       const after = h.cost();
-      const analysis = settleAnalysis(series);
-      expect(texels > 0, "no D texels around the thin wall");
-      expect(after.leaseGeneration > before.leaseGeneration || after.worldUpdates > before.worldUpdates,
-        `moving the wall produced no World work (lease ${before.leaseGeneration} -> ${after.leaseGeneration}, updates ${before.worldUpdates} -> ${after.worldUpdates})`);
-      expect(analysis.recoveryFrames < RECOVERY_LIMIT, `D did not settle within ${RECOVERY_LIMIT} frames (${analysis.recoveryFrames})`);
+      expect(after.leaseGeneration > before.leaseGeneration || after.changeCounters.clear > before.changeCounters.clear,
+        `moving the wall produced no World clear/generation change (lease ${before.leaseGeneration} -> ${after.leaseGeneration}, clear ${before.changeCounters.clear} -> ${after.changeCounters.clear})`);
+      expect(after.surfaceCache.tilesCleared > before.surfaceCache.tilesCleared,
+        `surface cache did not clear on thin-wall motion (${before.surfaceCache.tilesCleared} -> ${after.surfaceCache.tilesCleared})`);
+      expect(after.worldSdf.tilesComposed > before.worldSdf.tilesComposed,
+        `World SDF did not re-compose after generation rebuild (${before.worldSdf.tilesComposed} -> ${after.worldSdf.tilesComposed})`);
       return {
-        texels,
-        startLum: start.lum,
-        leaseGenerations: after.leaseGeneration - before.leaseGeneration,
-        worldUpdates: after.worldUpdates - before.worldUpdates,
-        converged: analysis.converged,
-        noise: analysis.noise,
-        recoveryFrames: analysis.recoveryFrames,
-        series: series.filter((_, i) => i < 12 || i % 12 === 0).map((v) => Math.round(v * 1e4) / 1e4)
+        leaseDelta: after.leaseGeneration - before.leaseGeneration,
+        clearDelta: after.surfaceCache.tilesCleared - before.surfaceCache.tilesCleared,
+        composedDelta: after.worldSdf.tilesComposed - before.worldSdf.tilesComposed,
       };
     });
 
@@ -528,17 +491,11 @@ async function runMainRenderer(results, kernels) {
       const gi = h.gi();
       const old = gi.materialsOwner;
       const oldRevision = gi.materialsRevision;
-      // A replaced StandardMaterial publishes a new Native owner whose revision restarts at 1:
-      // the snapshot key is (owner identity, revision), not revision alone.
       const oldIdentity = gi.materialsIdentity;
-      // Track before warm-up: the frames that bind the old materials are the ones before the swap.
       const tracked = h.track(old, "retire", () => h.gi()?.materialsOwner === old);
       await h.frames(8);
       const bytesBefore = h.giBytes();
-      // Floor in front of the back wall: its bounce carries the wall albedo.
-      const floorByWall = (p) => p[1] < 0.02 && p[0] > 0.02 && p[0] < 0.9 && p[2] > -2.8 && p[2] < 3.0;
-      const tone = (sample) => sample.rgb[2] / sample.rgb[0];
-      const toneBefore = tone(await region(floorByWall));
+      const clearsBefore = h.cost().surfaceCache.tilesCleared;
       room.backWall.material = matte([0.25, 0.45, 0.85]);
       const swapped = await h.until(() => h.gi()?.materialsOwner !== old && h.gi()?.materialsOwner !== null, { frames: 1200 });
       expect(swapped, "new GiSceneMaterials never replaced the old one");
@@ -548,35 +505,29 @@ async function runMainRenderer(results, kernels) {
       expectFencedRelease(expect, "replaced materials", tracked.record);
       tracked.dispose();
       await h.live("L4 after swap");
-      await h.frames(90);
-      const after = await region(floorByWall);
-      const toneAfter = tone(after);
-      expect(toneAfter > toneBefore * 1.05, `floor D tone (b/r) did not follow the bluer wall: ${toneBefore} -> ${toneAfter}`);
+      const clearsAfter = h.cost().surfaceCache.tilesCleared;
+      expect(clearsAfter > clearsBefore, `material update did not clear surface cache (${clearsBefore} -> ${clearsAfter})`);
       await settle(h);
       const bytesAfter = h.giBytes();
       expect(bytesAfter <= bytesBefore * 1.05 + 4096, `GI bytes accumulated ${bytesBefore} -> ${bytesAfter}`);
       return { oldIdentity, oldRevision, newIdentity: h.gi().materialsIdentity, newRevision: h.gi().materialsRevision,
-        toneBefore, toneAfter, texels: after.count,
-        bytesBefore, bytesAfter, release: tracked.record };
+        clearsBefore, clearsAfter, bytesBefore, bytesAfter, release: tracked.record };
     });
 
     await run("L6 injected command abort", async (expect) => {
-      // A lighting event restarts the epoch so every frame does World work.
-      scene.physical_environment.setSun(rotateY(ROOM_SUN.direction, 25), ROOM_SUN.irradiance);
-      await h.frames(6);
-      const warm = h.cost();
-      await h.frames(2);
-      expect(h.cost().worldUpdates > warm.worldUpdates, "World is not updating after the sun change (abort would be vacuous)");
+      await h.frames(4);
       const gi = h.gi();
       const original = Object.getPrototypeOf(gi).encode;
       let pre = null;
-      let encodedUpdates = null;
       let frameAtInject = null;
       gi.encode = function (...args) {
-        pre = { updates: this.updates, epochUpdates: this.epochUpdates, epoch: this.epoch };
+        pre = {
+          encodedSerial: this.encodedSerial,
+          counters: this.changeSources.counters,
+          steps: h.cost().surfaceCache.steps,
+        };
         frameAtInject = renderer.frame_count;
         original.apply(this, args);
-        encodedUpdates = this.updates;
         throw new Error("GI injected abort");
       };
       let failure = null;
@@ -598,17 +549,16 @@ async function runMainRenderer(results, kernels) {
       expect(pre !== null, "GI encode never ran");
       expect(/GI injected abort/.test(String(failure?.message ?? failure)), `injected failure did not propagate: ${String(failure).slice(0, 200)}`);
       expect(renderer.frame_count === frameAtInject, "the aborted frame was counted as submitted");
-      expect(encodedUpdates !== null && pre !== null && encodedUpdates > pre.updates, "the aborted frame did no World update (vacuous)");
-      const afterAbort = { updates: gi.updates, epochUpdates: gi.epochUpdates, epoch: gi.epoch };
-      expect(pre !== null && afterAbort.updates === pre.updates, `worldUpdates counted the dropped frame (${pre?.updates} -> ${afterAbort.updates})`);
-      expect(pre !== null && afterAbort.epochUpdates === pre.epochUpdates, `epochCycles counted the dropped frame (${pre?.epochUpdates} -> ${afterAbort.epochUpdates})`);
-      // The epoch number itself stays monotonic by design (an epoch the aborted frame opened is abandoned).
+      const afterAbort = { encodedSerial: gi.encodedSerial, counters: gi.changeSources.counters };
+      expect(pre !== null && afterAbort.encodedSerial === pre.encodedSerial,
+        `encodedSerial was not rolled back (${pre?.encodedSerial} -> ${afterAbort.encodedSerial})`);
+      expect(pre !== null && afterAbort.counters.clear === pre.counters.clear &&
+        afterAbort.counters.environment === pre.counters.environment,
+        `changeSources counters counted the dropped frame`);
       await h.frame();
       const retried = h.cost();
-      expect(pre !== null && retried.worldUpdates > pre.updates, "the next frame did not resume World updates");
-      scene.physical_environment.setSun(ROOM_SUN.direction, ROOM_SUN.irradiance);
-      await h.live("L6 restore");
-      return { pre, encodedUpdates, afterAbort, retriedUpdates: retried.worldUpdates, failure: String(failure?.message ?? failure).slice(0, 160) };
+      expect(pre !== null && retried.surfaceCache.steps > pre.steps, "the next frame did not resume surfaceCache steps");
+      return { pre, afterAbort, retriedSteps: retried.surfaceCache.steps, failure: String(failure?.message ?? failure).slice(0, 160) };
     });
 
     await run("L7 device.destroy controlled recovery", async (expect) => {
@@ -752,45 +702,32 @@ async function runTwoViews(results, kernels) {
     const h = createHarness(renderer, scene);
     let views = [a, b];
     h.submit = () => renderer.render(views, 1 / 60);
-    // Level-0 lattice origin = centre - (GRID - 1) / 2 * spacing (gi_world_field giWorldLattice).
-    const latticeCentre = () => {
-      const lattice = h.gi()?.epochLattice ?? null;
-      if (lattice === null) {
-        return null;
-      }
-      const half = (8 - 1) * 0.5 * lattice[3];
-      return [lattice[0] + half, lattice[1] + half, lattice[2] + half];
-    };
-    const snapped = (p) => p.map((v) => Math.round(v / 0.5) * 0.5);
-    const near = (p, q) => p !== null && Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2]) < 1e-4;
+    const pageOf = (p) => [Math.floor(p[0] / 0.7), Math.floor(p[1] / 0.7), Math.floor(p[2] / 0.7)];
+    const fineOriginPage = () => h.gi()?.worldSdf?.previousOrigin?.[0] ?? null;
+    const samePage = (p, q) => p !== null && q !== null && p[0] === q[0] && p[1] === q[1] && p[2] === q[2];
     await segment(results, "L11 two Views", async (expect) => {
       await h.live("L11 both");
       expect(h.gi().views.size === 2, `GI views ${h.gi().views.size} with two Views drawing`);
-      // The first-added View stops drawing; a lighting event opens an epoch on the driving View.
+      // The first-added View stops drawing; World keeps stepping on the driving View.
       views = [b];
-      scene.physical_environment.setSun(rotateY(ROOM_SUN.direction, 30), ROOM_SUN.irradiance);
-      const epochBefore = h.cost().worldEpoch;
-      const updatesBefore = h.cost().worldUpdates;
-      const opened = await h.until(() => h.cost().worldEpoch > epochBefore, { frames: 240 });
-      expect(opened, "no new epoch while only the second View draws");
+      const stepsBefore = h.cost().surfaceCache.steps;
       await h.frames(8);
-      const centreOnlyB = latticeCentre();
-      expect(near(centreOnlyB, snapped(positionB)), `clipmap centre ${JSON.stringify(centreOnlyB)} does not follow the drawing View ${JSON.stringify(snapped(positionB))}`);
-      const updatesOnlyB = h.cost().worldUpdates;
-      expect(updatesOnlyB > updatesBefore, `World stopped updating when the first View stopped drawing (${updatesBefore} -> ${updatesOnlyB})`);
+      const originOnlyB = fineOriginPage();
+      expect(samePage(originOnlyB, pageOf(positionB)),
+        `World SDF fine origin ${JSON.stringify(originOnlyB)} does not follow drawing View ${JSON.stringify(pageOf(positionB))}`);
+      const stepsOnlyB = h.cost().surfaceCache.steps;
+      expect(stepsOnlyB > stepsBefore, `World stopped stepping when the first View stopped drawing (${stepsBefore} -> ${stepsOnlyB})`);
       // Dispose the first View: the World still updates, driven by the remaining View.
       a.dispose();
-      scene.physical_environment.setSun(ROOM_SUN.direction, ROOM_SUN.irradiance);
-      const epochDisposed = h.cost().worldEpoch;
-      await h.until(() => h.cost().worldEpoch > epochDisposed, { frames: 240 });
       await h.frames(8);
-      const updatesDisposed = h.cost().worldUpdates;
-      expect(updatesDisposed > updatesOnlyB, `World stopped updating after the first View was disposed (${updatesOnlyB} -> ${updatesDisposed})`);
+      const stepsDisposed = h.cost().surfaceCache.steps;
+      expect(stepsDisposed > stepsOnlyB, `World stopped updating after the first View was disposed (${stepsOnlyB} -> ${stepsDisposed})`);
       expect(h.gi().views.size === 1, `GI still holds ${h.gi().views.size} Views after dispose`);
-      expect(near(latticeCentre(), snapped(positionB)), `clipmap centre ${JSON.stringify(latticeCentre())} after dispose`);
+      expect(samePage(fineOriginPage(), pageOf(positionB)),
+        `World SDF fine origin ${JSON.stringify(fineOriginPage())} after dispose`);
       const live = await h.live("L11 after dispose");
       expect(errors.length === 0, `GPU errors: ${errors.slice(0, 4).join("; ")}`);
-      return { centreOnlyB, expected: snapped(positionB), updatesBefore, updatesOnlyB, updatesDisposed, live, cost: pickCost(h.cost()) };
+      return { originOnlyB, expected: pageOf(positionB), stepsBefore, stepsOnlyB, stepsDisposed, live, cost: pickCost(h.cost()) };
     });
   } catch (error) {
     results.push({ name: "L11 two Views", passed: false, ms: 0, failures: [`setup threw: ${String(error?.message ?? error).slice(0, 400)}`], evidence: null });

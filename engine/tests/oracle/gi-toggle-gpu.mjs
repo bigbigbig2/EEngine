@@ -4,23 +4,27 @@ import { BoxGeometry } from "../../.test-dist/geometry/BoxGeometry.js";
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
 import { evaluationImageKernels } from "./texture-fixture.mjs";
 import { boxMesh, matte, constantEnvironment } from "./reference/gi-scene-reference.mjs";
-import { worldEvidence } from "./reference/gi-b1-evidence.mjs";
 import { ROOM_BOXES, ROOM_POSE, ROOM_SUN, ROOM_SKY } from "./fixtures/gi-screen-room.mjs";
 
 /*
- * Runtime GI toggle (module check, no real scene; W6 S7).
+ * Runtime GI toggle (G1 migrated lifecycle gate, no real scene).
  *
- * The synthetic room renders with GI live; GI is switched off for 90 frames and on
- * again until the world is live and fully known. Every frame must submit without
- * GPU errors, and the toggle must not compile any Native Surface / material program:
- * Final Pixel programs always consume D and a neutral D replaces it while GI is off.
- * Pipelines the GI owner itself creates are reported but not counted.
+ * The synthetic room renders with G1 GI World live (lease + World SDF composed +
+ * surfaceCache stepping); GI is switched off for 90 frames and on again until the
+ * G1 World is live again. Every frame must submit without GPU errors, disabling GI
+ * must leave zero GI owner/evidence/bytes, and toggling must not compile any
+ * Native Surface / material program.
  */
 
 const WIDTH = 1280;
 const HEIGHT = 720;
-// B1: the clipmap-domain geometry lease (query working set / transforms) is compiled only for GI.
 const isGi = (label) => /^GI\b|GI\/|^Geometry\/(query|shared query)/.test(label);
+
+function isG1WorldLive(gi) {
+  return gi !== null && gi.leaseGeneration > 0 &&
+    gi.worldSdf !== null && gi.worldSdf.backlog === 0 && gi.worldSdf.tilesComposed > 0 && gi.worldSdf.directoryRows > 0 &&
+    gi.surfaceCache !== null && gi.surfaceCache.steps > 0;
+}
 
 export async function runGiToggleGpu() {
   const renderer = new Renderer({
@@ -68,10 +72,10 @@ export async function runGiToggleGpu() {
       for (;;) {
         await frame();
         const gi = renderer.globalIlluminationEvidence(scene);
-        if (gi?.worldReady && gi.screens > 0 && (await worldEvidence(renderer, scene))?.lookup.pending === 0) {
+        if (isG1WorldLive(gi)) {
           return Math.round(performance.now() - started);
         }
-        if (performance.now() - started > timeoutMs) throw new Error(`GI never became live and known ${JSON.stringify(gi)}`);
+        if (performance.now() - started > timeoutMs) throw new Error(`G1 GI World never became live ${JSON.stringify(gi)}`);
       }
     };
     const firstLiveMs = await live(120000);
@@ -82,16 +86,19 @@ export async function runGiToggleGpu() {
     renderer.setGlobalIlluminationSettings({ enabled: false });
     for (let i = 0; i < 90; i++) await frame();
     const offEvidence = renderer.globalIlluminationEvidence(scene);
+    const offStage = renderer.mainFrameGraphEvidence()?.program?.stages?.includes("global-illumination") ?? false;
     renderer.setGlobalIlluminationSettings({ enabled: true });
     const relitMs = await live(120000);
     for (let i = 0; i < 30; i++) await frame();
 
     const added = compiled().slice(before);
     const material = added.filter((label) => !isGi(label));
-    const summary = { firstLiveMs, relitMs, offEvidence, compiledDuringToggle: added.length,
+    const summary = { firstLiveMs, relitMs, offEvidence, offStage, compiledDuringToggle: added.length,
       materialCompilations: material, giCompilations: added.filter(isGi), errors };
     const failures = [];
     if (errors.length) failures.push(`GPU errors: ${errors.join("; ")}`);
+    if (offEvidence !== null) failures.push(`GI evidence non-null while off: ${JSON.stringify(offEvidence)}`);
+    if (offStage) failures.push("GI stage still present in frame program while off");
     if (material.length) failures.push(`toggling GI compiled ${material.length} non-GI programs: ${material.slice(0, 6).join(", ")}`);
     if (failures.length) {
       const failure = new Error(`GI toggle failed:\n- ${failures.join("\n- ")}`);

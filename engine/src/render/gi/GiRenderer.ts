@@ -473,10 +473,11 @@ export class GiRenderer {
    * (exact/coverage-error query, ground truth for a precise first-hit comparison) and the
    * World SDF owner's tracing resources (fine/coarse page tables + atlases), once both
    * exist. No production code path reads this getter. */
-  get oracleWorldState(): { readonly generation: GiSceneGeneration; readonly worldSdf: GiWorldSdf } | null {
+  get oracleWorldState(): { readonly generation: GiSceneGeneration; readonly worldSdf: GiWorldSdf;
+    readonly surfaceCache: GiSurfaceCache | null; readonly materials: GiSceneMaterials | null } | null {
     const generation = this.lease?.generation ?? null;
     if (generation === null || this.worldSdf === null) return null;
-    return { generation, worldSdf: this.worldSdf };
+    return { generation, worldSdf: this.worldSdf, surfaceCache: this.surfaceCache, materials: this.materialsOwner };
   }
 
   get cost() {

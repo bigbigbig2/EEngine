@@ -26,6 +26,24 @@ const entries = [
     description: "G1 step 5 hard gate 2 (Sponza half): gi_world_trace on real cooked-asset instances (incl. non-uniform scale and a mirrored transform) vs. the production exact-tier GiSceneQuery."
   }),
   Object.freeze({
+    name: "gi-surface-cache",
+    file: "engine/tests/oracle/gi-surface-cache-gpu.mjs",
+    entry: "runGiSurfaceCacheGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: ["engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/", ".local/extreme-web-asset/"],
+    timeoutMs: 300000,
+    description: "G1 step 5 hard gate 3: World surface radiance cache vs. CPU 1-bounce/multi-bounce reference, sealed-room leakage, unready exclusion, sun resampling, and material clear."
+  }),
+  Object.freeze({
+    name: "gi-world-stats",
+    file: "engine/tests/oracle/gi-world-stats-gpu.mjs",
+    entry: "runGiWorldStatsGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: [".local/assets/sponza/", ".local/extreme-web-asset/", "engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs: 300000,
+    description: "G1 step 5 item 5: Sponza World statistics lab (record-only, non-gating)."
+  }),
+  Object.freeze({
     name: "gi-b1-scene-query",
     file: "engine/tests/oracle/gi-b1-scene-query-gpu.mjs",
     entry: "runGiB1SceneQueryGpu",

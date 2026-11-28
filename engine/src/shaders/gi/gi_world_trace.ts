@@ -63,8 +63,8 @@ const GI_WORLD_TRACE_TILE_SPAN: f32 = ${GI_WORLD_SDF_TILE_SPAN}.0;
 const GI_WORLD_TRACE_BAND_VOXELS: f32 = ${MESH_SDF_BAND_BRIXELS_V1}.0;
 const GI_WORLD_TRACE_FINE_VOXEL: f32 = ${FINE_VOXEL};
 const GI_WORLD_TRACE_COARSE_VOXEL: f32 = ${COARSE_VOXEL};
-const GI_WORLD_TRACE_FINE_SPAN: f32 = ${FINE_PAGE_SPAN};
-const GI_WORLD_TRACE_COARSE_SPAN: f32 = ${COARSE_PAGE_SPAN};
+const GI_WORLD_TRACE_FINE_SPAN: f32 = GI_WORLD_TRACE_TILE_SPAN * GI_WORLD_TRACE_FINE_VOXEL;
+const GI_WORLD_TRACE_COARSE_SPAN: f32 = GI_WORLD_TRACE_TILE_SPAN * GI_WORLD_TRACE_COARSE_VOXEL;
 const GI_WORLD_TRACE_FINE_RADIUS: f32 = ${FINE_RADIUS};
 const GI_WORLD_TRACE_COARSE_RADIUS: f32 = ${COARSE_RADIUS};
 const GI_WORLD_TRACE_PAGE_UNKNOWN: u32 = ${GI_WORLD_SDF_PAGE_UNKNOWN}u;
@@ -84,6 +84,8 @@ struct GiWorldHit {
 @group(0) @binding(1) var<storage, read> gi_world_coarse_table: array<u32>;
 @group(0) @binding(2) var gi_world_fine_atlas: texture_3d<u32>;
 @group(0) @binding(3) var gi_world_coarse_atlas: texture_3d<u32>;
+// Active ring-window page origins: [0] = (fineOrigin.xyz, fineValid), [1] = (coarseOrigin.xyz, coarseValid).
+@group(0) @binding(4) var<uniform> gi_world_window: array<vec4i, 2>;
 
 fn gi_world_trace_wrap(v: i32, dim: i32) -> i32 {
   return ((v % dim) + dim) % dim;
@@ -119,25 +121,89 @@ fn gi_world_trace_sample(worldPos: vec3f, fine: bool) -> f32 {
   let voxel = select(GI_WORLD_TRACE_COARSE_VOXEL, GI_WORLD_TRACE_FINE_VOXEL, fine);
   let span = select(GI_WORLD_TRACE_COARSE_SPAN, GI_WORLD_TRACE_FINE_SPAN, fine);
   let page = vec3i(floor(worldPos / span));
+  // Bounds check against the active toroidal window: prevents wraparound aliasing onto
+  // unrelated pages dim*span metres away when a ray leaves the fine/coarse window.
+  let win = select(gi_world_window[1], gi_world_window[0], fine);
+  let half = GI_WORLD_TRACE_TABLE_DIM / 2;
+  let delta = page - win.xyz;
+  if win.w == 0 || any(delta < vec3i(-half)) || any(delta > vec3i(GI_WORLD_TRACE_TABLE_DIM - 1 - half)) {
+    return -1.0;
+  }
   let slotIndex = gi_world_trace_ring_slot(page, GI_WORLD_TRACE_TABLE_DIM);
   let entry = select(gi_world_coarse_table[slotIndex], gi_world_fine_table[slotIndex], fine);
   if entry == GI_WORLD_TRACE_PAGE_UNKNOWN { return -1.0; }
   let pageOrigin = vec3f(page) * span;
-  let nearest = clamp(round((worldPos - pageOrigin) / voxel), vec3f(0.0), vec3f(f32(GI_WORLD_TRACE_TILE_BRIXELS) - 1.0));
-  let texel = vec3i(gi_world_trace_atlas_origin(entry)) + vec3i(nearest);
-  let quantized = select(
-    textureLoad(gi_world_coarse_atlas, texel, 0).x,
-    textureLoad(gi_world_fine_atlas, texel, 0).x, fine);
-  let samplePosition = pageOrigin + nearest * voxel;
-  let numericMargin = 1.0e-6 * (length(worldPos) + length(pageOrigin) + length(samplePosition) + voxel);
-  let distance = f32(quantized) * (GI_WORLD_TRACE_BAND_VOXELS / 255.0) * voxel;
-  return max(0.0, distance - length(worldPos - samplePosition) - numericMargin);
+  // In-tile trilinear interpolation (8 brixels/axis spanning 7 intervals -> c0 in [0..6],
+  // c0+1 in [1..7], all 8 corners live in the same tile). Avoids the nearest-voxel
+  // conservative subtraction bias (~1.73 voxels across compose+trace).
+  let inTile = clamp((worldPos - pageOrigin) / voxel, vec3f(0.0), vec3f(GI_WORLD_TRACE_TILE_SPAN));
+  let c0 = vec3i(min(floor(inTile), vec3f(GI_WORLD_TRACE_TILE_SPAN - 1.0)));
+  let f = inTile - vec3f(c0);
+  let base = vec3i(gi_world_trace_atlas_origin(entry)) + c0;
+  var corners: array<f32, 8>;
+  for (var dz = 0u; dz < 2u; dz++) {
+    for (var dy = 0u; dy < 2u; dy++) {
+      for (var dx = 0u; dx < 2u; dx++) {
+        let texel = base + vec3i(i32(dx), i32(dy), i32(dz));
+        let raw = select(
+          textureLoad(gi_world_coarse_atlas, texel, 0).x,
+          textureLoad(gi_world_fine_atlas, texel, 0).x, fine);
+        corners[(dz << 2u) | (dy << 1u) | dx] = f32(raw & 255u);
+      }
+    }
+  }
+  let c00 = mix(corners[0], corners[1], f.x);
+  let c10 = mix(corners[2], corners[3], f.x);
+  let c01 = mix(corners[4], corners[5], f.x);
+  let c11 = mix(corners[6], corners[7], f.x);
+  let interpolated = mix(mix(c00, c10, f.y), mix(c01, c11, f.y), f.z);
+  return interpolated * (GI_WORLD_TRACE_BAND_VOXELS / 255.0) * voxel;
 }
 
 /** Central-difference gradient of the sampled field at 'worldPos', as the hit normal.
  * Always re-oriented to face the ray's origin side (unsigned SDF: the only side a sphere
  * trace can approach from), per design §3.1 "命中法线取命中点向射线起点方向偏移后的
  * 距离梯度，所以法线总是朝向射线一侧". */
+/** Returns whether the resident tile containing \`worldPos\` is tagged proven-empty (bit 8 in
+ * the r32uint atlas, set by gi_world_sdf_compose when all 512 texels are 255). */
+fn gi_world_trace_tile_empty(worldPos: vec3f, fine: bool) -> bool {
+  let span = select(GI_WORLD_TRACE_COARSE_SPAN, GI_WORLD_TRACE_FINE_SPAN, fine);
+  let page = vec3i(floor(worldPos / span));
+  let win = select(gi_world_window[1], gi_world_window[0], fine);
+  let half = GI_WORLD_TRACE_TABLE_DIM / 2;
+  let delta = page - win.xyz;
+  if win.w == 0 || any(delta < vec3i(-half)) || any(delta > vec3i(GI_WORLD_TRACE_TABLE_DIM - 1 - half)) {
+    return false;
+  }
+  let slotIndex = gi_world_trace_ring_slot(page, GI_WORLD_TRACE_TABLE_DIM);
+  let entry = select(gi_world_coarse_table[slotIndex], gi_world_fine_table[slotIndex], fine);
+  if entry == GI_WORLD_TRACE_PAGE_UNKNOWN { return false; }
+  let texel = vec3i(gi_world_trace_atlas_origin(entry));
+  let raw = select(
+    textureLoad(gi_world_coarse_atlas, texel, 0).x,
+    textureLoad(gi_world_fine_atlas, texel, 0).x, fine);
+  return (raw & 0x100u) != 0u;
+}
+
+/** Parametric step \`dt\` from \`worldPos\` along \`direction\` to exit the tile \`[pageOrigin, pageOrigin + span]\`. */
+fn gi_world_trace_tile_exit(worldPos: vec3f, direction: vec3f, pageOrigin: vec3f, span: f32) -> f32 {
+  let pageMax = pageOrigin + vec3f(span);
+  var exitDt = 1.0e30;
+  if abs(direction.x) > 1.0e-12 {
+    let axisTarget = select(pageOrigin.x, pageMax.x, direction.x > 0.0);
+    exitDt = min(exitDt, (axisTarget - worldPos.x) / direction.x);
+  }
+  if abs(direction.y) > 1.0e-12 {
+    let axisTarget = select(pageOrigin.y, pageMax.y, direction.y > 0.0);
+    exitDt = min(exitDt, (axisTarget - worldPos.y) / direction.y);
+  }
+  if abs(direction.z) > 1.0e-12 {
+    let axisTarget = select(pageOrigin.z, pageMax.z, direction.z > 0.0);
+    exitDt = min(exitDt, (axisTarget - worldPos.z) / direction.z);
+  }
+  return max(exitDt, 0.0);
+}
+
 fn gi_world_trace_normal(worldPos: vec3f, direction: vec3f, fine: bool) -> vec3f {
   let voxel = select(GI_WORLD_TRACE_COARSE_VOXEL, GI_WORLD_TRACE_FINE_VOXEL, fine);
   let e = voxel * 0.5;
@@ -200,6 +266,14 @@ fn gi_world_trace(origin: vec3f, direction: vec3f, tMax: f32) -> GiWorldHit {
     }
     let worldPos = origin + direction * t;
     let voxel = select(GI_WORLD_TRACE_COARSE_VOXEL, GI_WORLD_TRACE_FINE_VOXEL, fine);
+    let span = select(GI_WORLD_TRACE_COARSE_SPAN, GI_WORLD_TRACE_FINE_SPAN, fine);
+    if gi_world_trace_tile_empty(worldPos, fine) {
+      let pageOrigin = vec3f(vec3i(floor(worldPos / span))) * span;
+      let exitDt = gi_world_trace_tile_exit(worldPos, direction, pageOrigin, span);
+      steps++;
+      t += exitDt + (1.0e-3 * voxel) / speed;
+      continue;
+    }
     let distance = gi_world_trace_sample(worldPos, fine);
     steps++;
     if distance < 0.0 {
@@ -219,7 +293,10 @@ fn gi_world_trace(origin: vec3f, direction: vec3f, tMax: f32) -> GiWorldHit {
       hit.steps = steps;
       return hit;
     }
-    if distance < 0.5 * voxel {
+    // Unsigned SDF under asset->world double-grid trilinear resampling has a Jensen floor
+    // of ~0.50-0.58 voxel on thin walls near cell midpoints; 0.6*voxel prevents tunneling
+    // while keeping head-on |dt| well within the 1.5-voxel gate (design §3.1, §5 risk table).
+    if distance < 0.6 * voxel {
       hit.kind = ${GI_WORLD_TRACE_KIND.hit}u;
       hit.t = t;
       hit.steps = steps;
@@ -241,8 +318,8 @@ struct GiWorldTraceRay {
   direction: vec3f,
   reserved: f32,
 }
-@group(0) @binding(4) var<storage, read> gi_world_trace_rays: array<GiWorldTraceRay>;
-@group(0) @binding(5) var<storage, read_write> gi_world_trace_hits: array<GiWorldHit>;
+@group(0) @binding(5) var<storage, read> gi_world_trace_rays: array<GiWorldTraceRay>;
+@group(0) @binding(6) var<storage, read_write> gi_world_trace_hits: array<GiWorldHit>;
 
 @compute @workgroup_size(${GI_WORLD_TRACE_WORKGROUP})
 fn gi_world_trace_batch(@builtin(global_invocation_id) id: vec3u) {

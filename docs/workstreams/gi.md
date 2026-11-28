@@ -17,7 +17,7 @@ verifies:
 
 - **路线已换，2026-11-28 用户批准。** GI 从"体积辐照场（B1）"改为"屏幕 probe 最终收集 + 世界表面辐亮度缓存 + 稀疏 SDF 追踪"。B0/B1 的设计、工作线、日志和实测已归档到 `docs/history/`（见[决策记录](#决策记录)）。
 - **代码现状。** B1 旧链（`GiWorldField`/`GiViewGather` 及其 shader、oracle、单测）已删除；`GiRenderer` 已跟上，World 不再驱动旧场，View 永久输出中性产品（画面等同 IBL）。`GiSceneLease`/`GiSceneMaterials` 原样保留复用；`GiChangeSources`（锚点 A1 的变化源分判定）已接入，暂无消费者。未提交的 R1–R5 改动已丢弃，补丁备份在 `.local/validation/gi-b1/discarded-r1-r5/r1-r5.patch`。
-- **G1 · World 光照层，进行中（完成第1-4步，第5步硬门2进行中未过）。** 新oracle`gi-sdf-trace-sponza`首次让G1全链路在真实Sponza场景+真实GPU上端到端跑通，过程中发现并修复5个此前从未被真机验证过的真实bug（WGSL命名撞车、bind group布局、合成kernel workgroup超设备限制、顶层BVH遍历索引错位、候选收集shard-mask排除缺失），其中workgroup超限是关键修复——此前合成kernel编译失败被静默吞掉，`compose()`从未真正产出过数据。同时发现并修复oracle自身2个问题（全向SDF误判单向逃逸；法线字段读取偏移错误）。**当前卡点**：分类正确率23.7%/t精度12%（门槛95%），数值交叉验证确认合成kernel在空旷区域（相机原点）产出了虚假的极小距离值，根因尚未查明，硬门2未通过。详见[日志](gi-log.md) 2026-11-28 "G1 第5步"条目。
+- **G1 · World 光照层，进行中（完成第1-4步，第5步全量验收已跑一轮并定位剩余缺陷）。** 已应用硬门2四轮改进（结构体对齐/Transparent排除/环形窗口边界/mip2回退、砖内三线性、0.6体素阈值、空砖跳过）并补齐全部5项验收入口：`gi-sdf-trace`（含薄墙与Unknown判例）通过；`gi-toggle`通过；`gi-world-stats`首次测得Sponza SDF 19.53 ns/条、World稳态 0.234 ms / 走动 0.305 ms、总显存估算 102.54 MiB。**未过项与定位根因**：`gi-sdf-trace-sponza` 85.22% / 85.36%（`onRealSurfaceRate` 42/44，仅2例离表面假命中落在`nonUniform`盒）；`gi-surface-cache` ROI 3/9（`window-room-open`室内为0，主因非均匀缩放下`minScale`乘`4h`跌破0.6体素阈值封死窗口，另`RAY_BIAS=0.05<0.06`与`emissive-panel`偏暗待查）；`gi-b1-lifecycle` 9/10（仅`L5`失败：`GiWorldSdf.retire()`漏注销48 MiB账本句柄）。详见[日志](gi-log.md)。
 
 ## 模块表
 

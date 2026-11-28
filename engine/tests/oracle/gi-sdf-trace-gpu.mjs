@@ -114,6 +114,8 @@ export async function runGiSdfTraceGpu(device) {
     dimension: "3d", usage: textureUsage });
   fillBoxField(device, fineTable, fineAtlas, GI_WORLD_SDF_TABLE_DIM, FINE_VOXEL, half, dims);
   fillBoxField(device, coarseTable, coarseAtlas, GI_WORLD_SDF_TABLE_DIM, COARSE_VOXEL, half, dims);
+  const windowBuffer = device.createBuffer({ label: "ring window", size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  device.queue.writeBuffer(windowBuffer, 0, new Int32Array([0, 0, 0, 1, 0, 0, 0, 1]));
 
   // Rays: solid hits from several directions/offsets (within the fine radius, so the
   // quantisation band matches FINE_VOXEL exactly for a tight tolerance), a ray that starts
@@ -125,69 +127,73 @@ export async function runGiSdfTraceGpu(device) {
   // already-resident cell) — so it is placed inside the fully-resident test field, at
   // y=5,z=5 (always outside the 1x1x1 box regardless of x) and given enough tMax to clear
   // both the fine and coarse radii while never approaching the box.
-  const bandWorld = BAND_VOXELS * FINE_VOXEL;
   const rays = [
-    { origin: [-3, 0, 0], direction: [1, 0, 0], tMax: 10, kind: "hit", voxel: FINE_VOXEL },
-    { origin: [0, -3, 0.3], direction: [0, 1, 0], tMax: 10, kind: "hit", voxel: FINE_VOXEL },
-    { origin: [0, 0.2, -3], direction: [0, 0, 1], tMax: 10, kind: "hit", voxel: FINE_VOXEL },
-    { origin: [-2.5, 0.5, 0.5], direction: [1, 0, 0], tMax: 10, kind: "hit", voxel: FINE_VOXEL },
-    { origin: [0, 0, 0], direction: [1, 0, 0], tMax: 10, kind: "hit", voxel: FINE_VOXEL }, // starts inside
+    { origin: [-3, 0, 0], direction: [1, 0, 0], tMax: 10, kind: "hit", voxel: FINE_VOXEL, boxHalf: half },
+    { origin: [0, -3, 0.3], direction: [0, 1, 0], tMax: 10, kind: "hit", voxel: FINE_VOXEL, boxHalf: half },
+    { origin: [0, 0.2, -3], direction: [0, 0, 1], tMax: 10, kind: "hit", voxel: FINE_VOXEL, boxHalf: half },
+    { origin: [-2.5, 0.5, 0.5], direction: [1, 0, 0], tMax: 10, kind: "hit", voxel: FINE_VOXEL, boxHalf: half },
+    { origin: [0, 0, 0], direction: [1, 0, 0], tMax: 10, kind: "hit", voxel: FINE_VOXEL, boxHalf: half }, // starts inside
     { origin: [0, 5, 5], direction: [1, 0, 0], tMax: 50, kind: "escape" },
   ];
-  const rayWords = new Float32Array(rays.length * GI_WORLD_TRACE_RAY_BYTES / 4);
-  for (const [index, ray] of rays.entries()) {
-    rayWords.set([...ray.origin, ray.tMax, ...ray.direction, 0], index * GI_WORLD_TRACE_RAY_BYTES / 4);
-  }
-  const rayBuffer = device.createBuffer({ label: "rays", size: rayWords.byteLength, usage });
-  device.queue.writeBuffer(rayBuffer, 0, rayWords);
-  const hitBytes = rays.length * GI_WORLD_TRACE_HIT_BYTES;
-  const hitBuffer = device.createBuffer({ label: "hits", size: hitBytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
-  const readback = device.createBuffer({ label: "hits readback", size: hitBytes, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+  const traceBatch = async (batchRays, fineTbl = fineTable, coarseTbl = coarseTable,
+    fineAtl = fineAtlas, coarseAtl = coarseAtlas) => {
+    const rayWords = new Float32Array(batchRays.length * GI_WORLD_TRACE_RAY_BYTES / 4);
+    for (const [index, ray] of batchRays.entries()) {
+      rayWords.set([...ray.origin, ray.tMax, ...ray.direction, 0], index * GI_WORLD_TRACE_RAY_BYTES / 4);
+    }
+    const rayBuffer = device.createBuffer({ label: "rays", size: rayWords.byteLength, usage });
+    device.queue.writeBuffer(rayBuffer, 0, rayWords);
+    const hitBytes = batchRays.length * GI_WORLD_TRACE_HIT_BYTES;
+    const hitBuffer = device.createBuffer({ label: "hits", size: hitBytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+    const readback = device.createBuffer({ label: "hits readback", size: hitBytes, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
 
-  const module = device.createShaderModule({ label: "gi world trace", code: GI_WORLD_TRACE_WGSL });
-  const pipeline = await device.createComputePipelineAsync({ label: "gi world trace batch", layout: "auto",
-    compute: { module, entryPoint: "gi_world_trace_batch" } });
-  const group = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [
-    { binding: 0, resource: { buffer: fineTable } },
-    { binding: 1, resource: { buffer: coarseTable } },
-    { binding: 2, resource: fineAtlas.createView() },
-    { binding: 3, resource: coarseAtlas.createView() },
-    { binding: 4, resource: { buffer: rayBuffer } },
-    { binding: 5, resource: { buffer: hitBuffer } },
-  ] });
-  const encoder = device.createCommandEncoder();
-  const pass = encoder.beginComputePass();
-  pass.setPipeline(pipeline);
-  pass.setBindGroup(0, group);
-  pass.dispatchWorkgroups(Math.ceil(rays.length / GI_WORLD_TRACE_WORKGROUP));
-  pass.end();
-  encoder.copyBufferToBuffer(hitBuffer, 0, readback, 0, hitBytes);
-  device.queue.submit([encoder.finish()]);
-  await device.queue.onSubmittedWorkDone();
-  await readback.mapAsync(GPUMapMode.READ);
-  const mapped = readback.getMappedRange();
-  const words = new Uint32Array(mapped);
-  const floats = new Float32Array(mapped);
+    const module = device.createShaderModule({ label: "gi world trace", code: GI_WORLD_TRACE_WGSL });
+    const pipeline = await device.createComputePipelineAsync({ label: "gi world trace batch", layout: "auto",
+      compute: { module, entryPoint: "gi_world_trace_batch" } });
+    const group = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [
+      { binding: 0, resource: { buffer: fineTbl } },
+      { binding: 1, resource: { buffer: coarseTbl } },
+      { binding: 2, resource: fineAtl.createView() },
+      { binding: 3, resource: coarseAtl.createView() },
+      { binding: 4, resource: { buffer: windowBuffer } },
+      { binding: 5, resource: { buffer: rayBuffer } },
+      { binding: 6, resource: { buffer: hitBuffer } },
+    ] });
+    const encoder = device.createCommandEncoder();
+    const pass = encoder.beginComputePass();
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, group);
+    pass.dispatchWorkgroups(Math.ceil(batchRays.length / GI_WORLD_TRACE_WORKGROUP));
+    pass.end();
+    encoder.copyBufferToBuffer(hitBuffer, 0, readback, 0, hitBytes);
+    device.queue.submit([encoder.finish()]);
+    await device.queue.onSubmittedWorkDone();
+    await readback.mapAsync(GPUMapMode.READ);
+    const mapped = readback.getMappedRange();
+    const words = new Uint32Array(mapped).slice();
+    const floats = new Float32Array(words.buffer);
+    readback.unmap();
+    rayBuffer.destroy(); hitBuffer.destroy(); readback.destroy();
+    return { words, floats };
+  };
 
+  const mainOut = await traceBatch(rays);
   let classified = 0;
   let tWithinVoxel = 0;
   let normalsTowardRay = 0;
   let escapesCorrect = 0;
   for (const [index, ray] of rays.entries()) {
     const at = index * GI_WORLD_TRACE_HIT_BYTES / 4;
-    const kind = words[at];
+    const kind = mainOut.words[at];
     if (ray.kind === "hit") {
-      const exactT = exactBoxHit(ray.origin, ray.direction, ray.tMax, half);
+      const exactT = exactBoxHit(ray.origin, ray.direction, ray.tMax, ray.boxHalf);
       assert.notEqual(exactT, null, `ray ${index} must have an exact analytic hit`);
-      // Band-tolerant: the quantised SDF's own resolution is 1/255 of the band width
-      // (bandWorld), so the tracer's reported t can be off from the exact analytic t by
-      // up to roughly one voxel's worth of quantisation error, not the raw float32 ULP.
       const tolerance = 1.5 * ray.voxel;
-      if (kind === GI_WORLD_TRACE_KIND.hit && Math.abs(floats[at + 1] - exactT) <= tolerance) {
+      if (kind === GI_WORLD_TRACE_KIND.hit && Math.abs(mainOut.floats[at + 1] - exactT) <= tolerance) {
         classified++;
         tWithinVoxel++;
       }
-      const normal = [floats[at + 4], floats[at + 5], floats[at + 6]];
+      const normal = [mainOut.floats[at + 8], mainOut.floats[at + 9], mainOut.floats[at + 10]];
       const dot = normal[0] * (-ray.direction[0]) + normal[1] * (-ray.direction[1]) + normal[2] * (-ray.direction[2]);
       if (dot >= -1e-3) normalsTowardRay++;
     } else {
@@ -195,15 +201,106 @@ export async function runGiSdfTraceGpu(device) {
       assert.notEqual(kind, GI_WORLD_TRACE_KIND.unknown, `ray ${index} (escape case) must never misclassify as Unknown`);
     }
   }
-  readback.unmap();
-  fineTable.destroy(); coarseTable.destroy(); fineAtlas.destroy(); coarseAtlas.destroy();
-  rayBuffer.destroy(); hitBuffer.destroy(); readback.destroy();
 
-  const classificationRate = classified / rays.length;
-  const tAccuracyRate = tWithinVoxel / rays.filter((r) => r.kind === "hit").length;
-  const normalRate = normalsTowardRay / rays.filter((r) => r.kind === "hit").length;
+  // Thin walls (0.1m and 0.2m thick slabs, G1 gate #2)
+  const thinResults = [];
+  for (const thickness of [0.1, 0.2]) {
+    const thinHalf = [thickness / 2, 1.5, 1.5];
+    fillBoxField(device, fineTable, fineAtlas, GI_WORLD_SDF_TABLE_DIM, FINE_VOXEL, thinHalf, dims);
+    fillBoxField(device, coarseTable, coarseAtlas, GI_WORLD_SDF_TABLE_DIM, COARSE_VOXEL, thinHalf, dims);
+    const thinRays = [
+      { origin: [-2.0, 0, 0], direction: [1, 0, 0], tMax: 10 },
+      { origin: [2.0, 0.25, -0.25], direction: [-1, 0, 0], tMax: 10 },
+      { origin: [-1.5, 0.5, 0.5], direction: [1, 0, 0], tMax: 10 },
+      { origin: [1.5, -0.4, 0.4], direction: [-1, 0, 0], tMax: 10 },
+    ];
+    const out = await traceBatch(thinRays);
+    let thinHits = 0;
+    for (const [i, ray] of thinRays.entries()) {
+      const at = i * GI_WORLD_TRACE_HIT_BYTES / 4;
+      const kind = out.words[at];
+      const exactT = exactBoxHit(ray.origin, ray.direction, ray.tMax, thinHalf);
+      const dtOk = kind === GI_WORLD_TRACE_KIND.hit && Math.abs(out.floats[at + 1] - exactT) <= 1.5 * FINE_VOXEL;
+      const normal = [out.floats[at + 8], out.floats[at + 9], out.floats[at + 10]];
+      const dot = normal[0] * (-ray.direction[0]) + normal[1] * (-ray.direction[1]) + normal[2] * (-ray.direction[2]);
+      if (dtOk && dot >= -1e-3) {
+        classified++;
+        tWithinVoxel++;
+        normalsTowardRay++;
+        thinHits++;
+      }
+    }
+    thinResults.push({ thickness, hits: thinHits, total: thinRays.length });
+  }
+
+  // Artificial missing-brick (PAGE_UNKNOWN) and step-budget exhaustion (S_max):
+  // both MUST report Unknown and 0 Escape (anchor A3).
+  const unknownTable = device.createBuffer({ label: "unknown coarse table", size: GI_WORLD_SDF_TABLE_DIM ** 3 * 4, usage });
+  unknownTable.size;
+  device.queue.writeBuffer(unknownTable, 0, new Uint32Array(GI_WORLD_SDF_TABLE_DIM ** 3).fill(GI_WORLD_SDF_PAGE_UNKNOWN));
+  const missingRays = [
+    { origin: [0, 5, 5], direction: [1, 0, 0], tMax: 50 },
+    { origin: [0, -5, -5], direction: [0, 1, 0], tMax: 50 },
+  ];
+  const missingOut = await traceBatch(missingRays, unknownTable, unknownTable);
+  let unknownMisses = 0;
+  let unknownMisclassifiedEscape = 0;
+  for (let i = 0; i < missingRays.length; i++) {
+    const kind = missingOut.words[i * GI_WORLD_TRACE_HIT_BYTES / 4];
+    if (kind === GI_WORLD_TRACE_KIND.unknown) unknownMisses++;
+    if (kind === GI_WORLD_TRACE_KIND.escape) unknownMisclassifiedEscape++;
+  }
+  assert.equal(unknownMisclassifiedEscape, 0, "missing bricks must never misclassify as Escape");
+  assert.equal(unknownMisses, missingRays.length, "missing bricks must classify as Unknown");
+
+  // Step-budget exhaustion: fill atlas with constant small non-zero distance (~0.075m = 0.75 * FINE_VOXEL,
+  // just above the 0.6 * voxel hit threshold) so 48 steps advance ~3.6m < COARSE_RADIUS and stop as Unknown.
+  const budgetSlots = GI_WORLD_SDF_TABLE_DIM ** 3;
+  const budgetTable = new Uint32Array(budgetSlots).fill(0);
+  const perLayer = GI_WORLD_SDF_ATLAS_GRID * GI_WORLD_SDF_ATLAS_GRID;
+  const budgetAtlas = new Uint32Array(dims.width * dims.height * dims.depth).fill(Math.round((0.075 / (BAND_VOXELS * FINE_VOXEL)) * 255));
+  const coarseBudgetAtlas = new Uint32Array(dims.width * dims.height * dims.depth).fill(Math.round((0.3 / (BAND_VOXELS * COARSE_VOXEL)) * 255));
+  void perLayer;
+  device.queue.writeBuffer(fineTable, 0, budgetTable);
+  device.queue.writeBuffer(coarseTable, 0, budgetTable);
+  device.queue.writeTexture({ texture: fineAtlas }, budgetAtlas,
+    { bytesPerRow: dims.width * 4, rowsPerImage: dims.height }, { width: dims.width, height: dims.height, depthOrArrayLayers: dims.depth });
+  device.queue.writeTexture({ texture: coarseAtlas }, coarseBudgetAtlas,
+    { bytesPerRow: dims.width * 4, rowsPerImage: dims.height }, { width: dims.width, height: dims.height, depthOrArrayLayers: dims.depth });
+  const budgetRays = [
+    { origin: [0, 0, 0], direction: [1, 0, 0], tMax: 50 },
+    { origin: [0, 0, 0], direction: [0, 1, 0], tMax: 50 },
+  ];
+  const budgetOut = await traceBatch(budgetRays);
+  let budgetUnknown = 0;
+  let budgetEscape = 0;
+  for (let i = 0; i < budgetRays.length; i++) {
+    const kind = budgetOut.words[i * GI_WORLD_TRACE_HIT_BYTES / 4];
+    if (kind === GI_WORLD_TRACE_KIND.unknown) budgetUnknown++;
+    if (kind === GI_WORLD_TRACE_KIND.escape) budgetEscape++;
+  }
+  assert.equal(budgetEscape, 0, "step-budget exhaustion must never misclassify as Escape");
+  assert.equal(budgetUnknown, budgetRays.length, "step-budget exhaustion must classify as Unknown");
+
+  unknownTable.destroy();
+  fineTable.destroy(); coarseTable.destroy(); fineAtlas.destroy(); coarseAtlas.destroy();
+  windowBuffer.destroy();
+
+  const totalMainAndThin = rays.length + thinResults.reduce((s, r) => s + r.total, 0);
+  const totalHitChecks = rays.filter((r) => r.kind === "hit").length + thinResults.reduce((s, r) => s + r.total, 0);
+  const classificationRate = classified / totalMainAndThin;
+  const tAccuracyRate = tWithinVoxel / totalHitChecks;
+  const normalRate = normalsTowardRay / totalHitChecks;
   assert.ok(classificationRate >= 0.95, `classification rate ${classificationRate} below 0.95 threshold`);
   assert.ok(tAccuracyRate >= 0.95, `hit |dt| within 1.5 voxels rate ${tAccuracyRate} below 0.95 threshold`);
   assert.equal(normalRate, 1, "every hit normal must face the ray origin side");
-  return { rays: rays.length, classificationRate, tAccuracyRate, normalRate, escapesCorrect };
+  return {
+    rays: totalMainAndThin,
+    classificationRate,
+    tAccuracyRate,
+    normalRate,
+    escapesCorrect,
+    thinResults,
+    unknownChecks: { missingBricksUnknown: unknownMisses, budgetExhaustedUnknown: budgetUnknown, misclassifiedEscape: unknownMisclassifiedEscape + budgetEscape },
+  };
 }
