@@ -690,6 +690,7 @@ entry: "runPineMaterialGpu",
     entry: "runMultiViewGpu",
     allowPrefixes: ["engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/"],
     requiredFeatures: ["texture-formats-tier1"],
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     timeoutMs: 180000,
     description:
       "Production explicit View camera/target/history ownership, same-frame transaction and retirement."

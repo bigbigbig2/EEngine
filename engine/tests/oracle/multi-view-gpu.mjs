@@ -186,13 +186,14 @@ export async function runMultiViewGpu() {
     }
     renderer.setGlobalIlluminationSettings({ enabled: true });
     let gi = null;
-    for (let frame = 0; frame < 240; frame++) {
+    for (const giDeadline = performance.now() + 60000; performance.now() < giDeadline; ) {
       await draw([a, b]);
       gi = renderer.globalIlluminationEvidence(scene);
-      if (gi?.screens === 2) break;
+      if (gi?.worldReady && gi.screens === 2) break;
+      await new Promise((resolve) => setTimeout(resolve, 8));
     }
     check(gi !== null && gi.views === 2 && gi.screens === 2,
-      "one Scene GI world serves both Views with independent screen probe owners");
+      `one Scene GI world serves both Views with independent screen probe owners: ${JSON.stringify(gi)}`);
     const giOwner = renderer.worldStates.get(scene).gi;
     for (const views of [[b, a], [a, b]]) {
       await draw(views);

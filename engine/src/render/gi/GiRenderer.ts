@@ -67,7 +67,7 @@ interface ViewState {
 
 const LIGHTING_EVENT_DEGREES = 5;
 const LIGHTING_EVENT_LUMINANCE = 0.2;
-const LIGHTING_RESPONSE_FRAMES = 32;
+const LIGHTING_RESPONSE_FRAMES = 16;
 /** Coarse SDF clipmap half-radius per profile (design §3.6 docking table); also sizes the
  * GiSceneLease geometry window until G1's World SDF compose reads this itself. */
 const COARSE_HALF: Readonly<Record<GlobalIlluminationSettings["profile"], number>> =
@@ -481,7 +481,7 @@ export class GiRenderer {
         if (surfaceCache !== null && worldSdf !== null && materials !== null) {
           if (events.clear) {
             surfaceCache.invalidateFull(command);
-          } else if (events.environment) {
+          } else if (events.environment || events.sunDirection || events.sunIntensity) {
             surfaceCache.invalidateEnvironment(command);
           }
           let feedback: GPUBuffer | undefined;

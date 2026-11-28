@@ -6,8 +6,10 @@ import {
   giScreenProbeOctDecode,
   giScreenProbeOctEncode,
   giScreenProbePlaceWgsl,
+  giScreenProbePrefilterWgsl,
   giScreenProbePrepareWgsl,
   giScreenProbeProjectTemporalWgsl,
+  giScreenProbeProjectWgsl,
   giScreenProbeRayBudget,
   giScreenProbeRaysPerProbe,
   giScreenProbeScreenResolveWgsl,
@@ -83,8 +85,16 @@ test("G2 screen probe WGSL passes preserve 3-stage Compact Indirect isolation an
   assert.match(hitResolve, /gi_world_radiance\(/);
   assert.doesNotMatch(hitResolve, /gi_world_trace\(/);
 
+  const project = giScreenProbeProjectWgsl();
+  assert.match(project, /fn gi_screen_probe_project\(/);
+  assert.match(project, /gi_probe_pack_sh0/);
+
+  const prefilter = giScreenProbePrefilterWgsl();
+  assert.match(prefilter, /fn gi_screen_probe_prefilter\(/);
+
   const temporal = giScreenProbeProjectTemporalWgsl();
   assert.match(temporal, /fn gi_screen_probe_project_temporal\(/);
+  assert.match(temporal, /prevExpectedDepth = prevClip\.w/);
   assert.match(temporal, /gi_probe_pack_sh0/);
   assert.match(temporal, /gi_probe_pack_sh1/);
 

@@ -354,8 +354,8 @@ fn gi_surface_cache_tangent_jitter(p: vec3f, n: vec3f, s: f32) -> vec3f {
   let sub = vec3i(floor(p / max(s * 0.125, 1e-4)));
   let h0 = gi_surface_cache_mix32(bitcast<u32>(sub.x) ^ (bitcast<u32>(sub.y) * 0x9e3779b1u) ^ (bitcast<u32>(sub.z) * 0x85ebca77u));
   let h1 = gi_surface_cache_mix32(h0 ^ 0xc2b2ae3du);
-  let jx = (f32(h0 & 0xffffu) * (1.0 / 65535.0) - 0.5) * s;
-  let jy = (f32(h1 & 0xffffu) * (1.0 / 65535.0) - 0.5) * s;
+  let jx = (f32(h0 & 0xffffu) * (1.0 / 65535.0) - 0.5) * (s * 0.25);
+  let jy = (f32(h1 & 0xffffu) * (1.0 / 65535.0) - 0.5) * (s * 0.25);
   return p + t * jx + b * jy;
 }
 
@@ -501,12 +501,13 @@ fn gi_surface_cache_decay(@builtin(global_invocation_id) id: vec3u) {
     let lifeVal = old & 0xffffu;
     let state = (old >> 16u) & 3u;
     let queried = (old & GI_SURFACE_CACHE_QUERIED_BIT) != 0u;
-    if lifeVal <= 1u {
+    if !queried && lifeVal <= 1u {
       atomicStore(&gi_surface_cache_keys[i], 0u);
       atomicStore(&gi_surface_cache_life[i], 0u);
       return;
     }
-    let newWord = (lifeVal - 1u) | (state << 16u);
+    let nextLife = select(lifeVal - 1u, GI_SURFACE_CACHE_LIFE, queried);
+    let newWord = nextLife | (state << 16u);
     if !atomicCompareExchangeWeak(&gi_surface_cache_life[i], old, newWord).exchanged { continue; }
     if state == GI_SURFACE_CACHE_STATE_NEW {
       let slot = atomicAdd(&gi_surface_cache_counters[0], 1u);

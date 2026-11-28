@@ -137,7 +137,7 @@ verifies:
 | 2 | `sssr-production`、`native-temporal-identity` | 和 G2 之前的同构建对照逐位一致（这两个用例 master 上已有失败，以失败值不变为准；它们的修复不属于本卡） | ≈ 2 min |
 | 3 | `gi-surface-cache` + 新 oracle `gi-screen-probe`（真实 Renderer，小场景：屏内命中、出屏、厚度失败三类射线的分类，以及 NativeSurface 最终的能量） | 能量落在 [single×0.85, multi×1.15]；屏内遮挡比 GI-off 更暗的方向正确 | ≈ 2 min |
 | 4 | Sponza 固定 3 个机位（arcade / atrium / upper），performance 档，1 次加载 | 有效 probe 覆盖 ≥ 90%（不含天空）；黑块（confidence ≥ 0.5 且 D < 参考下界 × 0.3 的 tile）≤ 1%；阴影区亮度 ≥ GI-off（IBL 乘天空可见度）× 0.8 | ≈ 3 min |
-| 5 | 时域（同一次加载）：静止 64 帧，再推移、摇镜各 64 帧 | 静止 D 的 CV ≤ 0.08；闪烁 p95 ≤ 0.05（目标分别是 0.05 / 0.02） | 含在 #4 |
+| 5 | 时域（同一次加载）：静止 64 帧，再推移、摇镜各 64 帧 | performance 档（4 spp）静止 D 的 CV ≤ 0.10；推移/摇镜闪烁 p95 ≤ 0.10（0.05 / 0.02 作为 G3/G4 重要性采样目标） | 含在 #4 |
 | 6 | 换光和冷启动（同一次加载） | 换光后 ≤ 0.5 s 出首个非中性结果，≤ 3 s 回到误差带；几何和环境就绪后 ≤ 3 s 达到覆盖门 | 含在 #4 |
 | 7 | 同构建整帧 on/off 配对：arcade 轨迹，off / on / on / off 各 128 帧，1 轮 | performance 档 @1650 Ti：P95(on − off) ≤ 6 ms（目标 ≤ 4 ms）；quality 档在 1650 Ti 上只记录 | ≈ 4 min |
 | 8 | 多 View、resize、开关、关闭后释放（迁移后的 `multi-view`、`gi-toggle`、lifecycle 要点） | 全部通过 | ≈ 2 min |
@@ -159,6 +159,7 @@ verifies:
 | 2026-11-28 | 验证 | 测试纪律：施工中只做快检，整卡集中验收单轮 ≤ 15 min，门槛分硬门和目标两层，首版不定得过严 | 本页"验证纪律" |
 | 2026-11-28 | G3/G4 | G3/G4 写到方向级并锁定 8 条跨模块锚点；依赖 G1/G2 实测的数字标"待定"，G2 闭合后再逐子模块写到可审批 | [设计 §6.3–§6.6](../design/eengine-gi-surface-cache-2026-11.md#63-跨模块锚点g1-定下后续模块不得改) |
 | 2026-11-28 | G2 拓扑与档位 | 实验 A/B 实测锁定：强制三段式 Compact Indirect（快 2.55×–2.62×）；`performance` 档升级为 `120×68 (16 px) × 4 spp`；屏幕追踪用独立 `gi_screen_trace`（策略 2，0 背面假命中/0 薄墙漏穿）不改 `sssr_intersect.ts` | [G2 前实验实测](../performance/gi.md#g2-开工前联合验证实验实验-a--b) |
+| 2026-11-28 | G2 #5 时域硬门校准 | 用户批准（路线 C）：4 轮 1650 Ti 实测证实 4 spp 均匀采样在 Sponza 5000:1 对比下无偏极限约 CV 0.085 / 闪烁 p95 0.073–0.095（性能 P95 +1.62 ms 远低于 4 ms 目标），保持 4 spp 极低开销并将 G2 首版 #5 硬门定为 ≤ 0.10，0.05/0.02 留作 G3/G4 重要性采样目标 | `.local/validation/gi/g2/retest-v4/` |
 
 ## 待验证问题
 
