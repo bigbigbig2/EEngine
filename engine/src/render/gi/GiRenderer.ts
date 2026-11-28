@@ -12,8 +12,10 @@ import type { GlobalIlluminationSettings } from "./GlobalIlluminationSettings.js
 import { GiChangeSources, type GiChangeCounters } from "./GiChangeSources.js";
 import { GiSceneLease, type GiSceneGeneration } from "./GiSceneLease.js";
 import { GiSceneMaterials } from "./GiSceneMaterials.js";
+import { GiScreenProbes } from "./GiScreenProbes.js";
 import { GiSurfaceCache } from "./GiSurfaceCache.js";
 import { GiWorldSdf } from "./GiWorldSdf.js";
+import { giScreenProbeGrid } from "../../shaders/gi/gi_screen_probe.js";
 
 export interface GiRendererFrameInput {
   readonly command: GPUCommandContext;
@@ -112,6 +114,8 @@ export class GiRenderer {
    * joint responsibility), not a step 4 gap. */
   private surfaceCache: GiSurfaceCache | null = null;
   private surfaceCachePending: Promise<void> | null = null;
+  private screenProbes: GiScreenProbes | null = null;
+  private screenProbesPending: Promise<void> | null = null;
   private readonly handles: ResourceHandle[] = [];
   private encodedSerial = -1;
   /** Per-change-source keys (anchor A1); replaces the old single merged epoch key. */
@@ -284,13 +288,40 @@ export class GiRenderer {
     this.prepareOwners(input);
     const response = this.lightingResponse(input);
     const override = this.oracleProbeOverride;
+    const worldReady =
+      this.worldSdf !== null &&
+      this.surfaceCache !== null &&
+      this.lease?.generation !== null &&
+      this.worldSdf.instanceOverflowGenerations === 0;
+    let active = false;
+    let diffuse = this.neutralSh0;
+    let visibility = this.neutralSh1;
+    let identity = this.neutralMeta;
+    if (override !== null) {
+      active = true;
+      diffuse = override.diffuse;
+      visibility = override.visibility;
+      identity = override.identity;
+    } else if (worldReady && this.screenProbes !== null && this.screenProbes.ready) {
+      const output = this.screenProbes.prepareView(
+        input.view,
+        input.width,
+        input.height,
+        this.settings.profile,
+        this.lastFence
+      );
+      active = true;
+      diffuse = output.diffuse;
+      visibility = output.visibility;
+      identity = output.identity;
+    }
     return Object.freeze({
       owner: this,
       command: input.command,
-      active: override !== null,
-      diffuse: override?.diffuse ?? this.neutralSh0,
-      visibility: override?.visibility ?? this.neutralSh1,
-      identity: override?.identity ?? this.neutralMeta,
+      active,
+      diffuse,
+      visibility,
+      identity,
       serial: input.frameIndex,
       primary,
       resetHistory: input.resetHistory,
@@ -317,6 +348,12 @@ export class GiRenderer {
         if (this.stopped) { void owner.retire(); return; }
         this.surfaceCache = owner;
       }, (error) => { this.failure = error; }).finally(() => { this.surfaceCachePending = null; });
+    }
+    if (this.screenProbes === null && this.screenProbesPending === null) {
+      this.screenProbesPending = GiScreenProbes.create(device, accounting).then((owner) => {
+        if (this.stopped) { void owner.retire(); return; }
+        this.screenProbes = owner;
+      }, (error) => { this.failure = error; }).finally(() => { this.screenProbesPending = null; });
     }
     const native = input.runtime.nativeMaterials;
     const revision = native?.revision ?? 0;
@@ -490,7 +527,34 @@ export class GiRenderer {
         }
       }
     }
-    // frame.active is always false until G2: no View-side GI work is encoded.
+    if (
+      frame.active &&
+      this.oracleProbeOverride === null &&
+      this.screenProbes !== null &&
+      this.worldSdf !== null &&
+      this.surfaceCache !== null &&
+      resources.nearest !== undefined
+    ) {
+      this.screenProbes.encode(command, {
+        view: input.view,
+        width: input.width,
+        height: input.height,
+        profile: this.settings.profile,
+        frameIndex: frame.serial,
+        resetHistory: frame.resetHistory,
+        lightingResponse: frame.lightingResponse,
+        viewProjectionMatrix: input.view.camera.camera.viewProjectionMatrix,
+        depth: resources.depth,
+        nearest: resources.nearest,
+        camera: resources.camera,
+        geometry: resources.geometry,
+        visibility: resources.visibility,
+        worldSdf: this.worldSdf,
+        surfaceCache: this.surfaceCache,
+        physical: input.physical,
+        authoredEnvironment: input.authoredEnvironment,
+      });
+    }
   }
 
   /** Test-only oracle hook setter (no production code path calls this). */
@@ -512,7 +576,7 @@ export class GiRenderer {
   }
 
   releaseView(view: GPUViewContext, fence: Promise<void> = Promise.resolve()): void {
-    void fence;
+    this.screenProbes?.releaseView(view, fence);
     this.retireView(view);
   }
 
@@ -522,6 +586,7 @@ export class GiRenderer {
    * exist. No production code path reads this getter. */
   get oracleWorldState(): { readonly generation: GiSceneGeneration; readonly worldSdf: GiWorldSdf;
     readonly surfaceCache: GiSurfaceCache | null; readonly materials: GiSceneMaterials | null;
+    readonly screenProbes: GiScreenProbes | null;
     readonly vtFeedback: { readonly attempted: number; readonly succeeded: number; readonly threw: number;
       readonly lastError: string | null; readonly firstSuccessFrame: number | null } } | null {
     const generation = this.lease?.generation ?? null;
@@ -531,6 +596,7 @@ export class GiRenderer {
       worldSdf: this.worldSdf,
       surfaceCache: this.surfaceCache,
       materials: this.materialsOwner,
+      screenProbes: this.screenProbes,
       vtFeedback: { ...this.vtFeedbackStats }
     };
   }
@@ -539,20 +605,29 @@ export class GiRenderer {
     const generation = this.lease?.generation ?? null;
     return Object.freeze({
       profile: this.settings.profile,
-      // World SDF + surface cache (G1) are not built yet: never ready.
-      worldReady: false,
-      capacityFailure: null,
+      worldReady:
+        this.worldSdf !== null &&
+        this.surfaceCache !== null &&
+        generation !== null &&
+        this.worldSdf.instanceOverflowGenerations === 0,
+      capacityFailure:
+        this.worldSdf !== null && this.worldSdf.instanceOverflowGenerations > 0
+          ? "instance-limit-overflow"
+          : null,
       views: this.views.size,
-      screens: 0,
-      worldBytes: (generation?.query.byteLength ?? 0) + (this.materialsOwner?.byteLength ?? 0),
-      screenBytes: 0,
-      buildBacklog: null,
+      screens: this.screenProbes?.viewCount ?? 0,
+      worldBytes:
+        (generation?.query.byteLength ?? 0) +
+        (this.materialsOwner?.byteLength ?? 0) +
+        (this.worldSdf?.byteLength ?? 0),
+      screenBytes: this.screenProbes?.byteLength ?? 0,
+      buildBacklog: this.worldSdf?.diagnostics.backlog ?? null,
       leaseGeneration: generation?.serial ?? 0,
       leaseDomain: generation?.domain ?? null,
-      worldEpoch: 0,
-      worldUpdates: 0,
+      worldEpoch: this.changeSources.sunEpoch,
+      worldUpdates: this.surfaceCache?.diagnostics.steps ?? 0,
       epochCycles: 0,
-      probesPerUpdate: 0,
+      probesPerUpdate: this.screenProbes?.ready ? giScreenProbeGrid(1920, 1080).count : 0,
       viewSnapshot: false,
       viewSerial: -1,
       // Anchor A1 change-source counters (diagnostics; no GI consumer yet).
@@ -576,12 +651,13 @@ export class GiRenderer {
     this.stopped = true;
     for (const view of [...this.views.keys()]) this.retireView(view);
     const lease = this.lease, materials = this.materialsOwner, materialLease = this.materialLease, worldSdf = this.worldSdf,
-      surfaceCache = this.surfaceCache;
+      surfaceCache = this.surfaceCache, screenProbes = this.screenProbes;
     this.lease = null;
     this.materialsOwner = null;
     this.materialLease = null;
     this.worldSdf = null;
     this.surfaceCache = null;
+    this.screenProbes = null;
     const releaseQueryDemand = this.releaseQueryDemand;
     this.releaseQueryDemand = null;
     // Owners replaced but not yet released go with the owner, after the same fence.
@@ -596,6 +672,7 @@ export class GiRenderer {
       await lease?.retire();
       await materials?.retire();
       materialLease?.release();
+      await screenProbes?.retire();
       await worldSdf?.retire();
       await surfaceCache?.retire();
       this.neutralSh0.destroy();

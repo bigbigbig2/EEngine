@@ -1,0 +1,415 @@
+import assert from "node:assert/strict";
+import { Renderer } from "../../.test-dist/render/pipeline/RendererCore.js";
+import { Scene } from "../../.test-dist/scene/Scene.js";
+import { BoxGeometry } from "../../.test-dist/geometry/BoxGeometry.js";
+import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
+import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
+import { Color } from "../../.test-dist/core/Color.js";
+import { decodeFloat16 } from "../../.test-dist/core/Float16.js";
+import { evaluationImageKernels } from "./texture-fixture.mjs";
+import { boxMesh, constantEnvironment } from "./reference/gi-scene-reference.mjs";
+import { giB1BounceReference, giB1Box, luminance } from "./reference/gi-b1-bounce-reference.mjs";
+
+/**
+ * G2 Hard Gate #3 (`gi-screen-probe`):
+ * Full-renderer validation on an analytic roofed gallery with sunlit floor, occluded back wall/floor,
+ * off-screen red wall, and thin foreground pillar (`0.08 m`):
+ *   1. Verifies three screen-trace classes (`screenHit`, `offscreen/escape -> SDF`,
+ *      `thicknessFail / towardCameraReject -> SDF`) all fire with valid ray samples;
+ *   2. Captures `NativeSurface/HDR` (linear `rgba16float`, de-exposed by `preExposure`) on settled
+ *      occluded matte ROIs (`specular_factor = 0`) and compares recovered indirect diffuse `D = HDR / albedo`
+ *      against independent single/multi-bounce CPU path-traced references in `[single*0.85, multi*1.15]`;
+ *   3. Verifies occluded interior surfaces are strictly darker with GI ON than GI OFF (unoccluded IBL);
+ *   4. Verifies runtime GI toggle off -> on and clean disposal with zero GPU validation errors.
+ */
+
+const WIDTH = 640;
+const HEIGHT = 360;
+
+const GREY = [0.45, 0.45, 0.45];
+const RED = [0.8, 0.12, 0.12];
+const SKY = [0.22, 0.30, 0.45];
+const SUN_DIR = (() => {
+  const v = [-0.6, 0.8, 0.0];
+  const l = Math.hypot(...v);
+  return v.map((x) => x / l);
+})();
+const SUN_IRRADIANCE = [3.2, 3.0, 2.7];
+
+// Analytic gallery + thin foreground pillar [size, center, albedo]
+const GALLERY_BOXES = Object.freeze([
+  [[14, 0.2, 12], [0, -0.1, 0], GREY],         // floor (top y = 0)
+  [[0.2, 2.8, 8], [-2.1, 1.4, 0], GREY],      // back wall (front x = -2.0)
+  [[2.8, 0.2, 8], [-0.9, 2.9, 0], GREY],      // overhanging roof (bottom y = 2.8, x in [-2.3, 0.5])
+  [[0.2, 2.8, 6], [3.2, 1.4, 0], RED],        // sunlit off-screen red bounce wall (front x = 3.1)
+  [[0.08, 1.8, 0.28], [0.0, 0.9, 0.55], GREY], // thin foreground pillar for thickness-fail / toward-camera rays
+]);
+
+function matteNoSpec(albedo) {
+  const mat = new StandardMaterial();
+  mat.roughness_factor = 1;
+  mat.metallic_factor = 0;
+  mat.specular_factor = 0;
+  mat.diffuse_color = new Color(albedo[0], albedo[1], albedo[2], 1);
+  return mat;
+}
+
+function unproject(invVP, u, v, z) {
+  const c = [u * 2 - 1, (1 - v) * 2 - 1, z, 1];
+  const w = [0, 1, 2, 3].map(
+    (r) => invVP[r] * c[0] + invVP[4 + r] * c[1] + invVP[8 + r] * c[2] + invVP[12 + r] * c[3]
+  );
+  return [w[0] / w[3], w[1] / w[3], w[2] / w[3]];
+}
+
+function invertMat4(m) {
+  const a = Array.from(m);
+  const inv = new Float64Array(16);
+  inv[0] = a[5]*a[10]*a[15] - a[5]*a[11]*a[14] - a[9]*a[6]*a[15] + a[9]*a[7]*a[14] + a[13]*a[6]*a[11] - a[13]*a[7]*a[10];
+  inv[4] = -a[4]*a[10]*a[15] + a[4]*a[11]*a[14] + a[8]*a[6]*a[15] - a[8]*a[7]*a[14] - a[12]*a[6]*a[11] + a[12]*a[7]*a[10];
+  inv[8] = a[4]*a[9]*a[15] - a[4]*a[11]*a[13] - a[8]*a[5]*a[15] + a[8]*a[7]*a[13] + a[12]*a[5]*a[11] - a[12]*a[7]*a[9];
+  inv[12] = -a[4]*a[9]*a[14] + a[4]*a[10]*a[13] + a[8]*a[5]*a[14] - a[8]*a[6]*a[13] - a[12]*a[5]*a[10] + a[12]*a[6]*a[9];
+  inv[1] = -a[1]*a[10]*a[15] + a[1]*a[11]*a[14] + a[9]*a[2]*a[15] - a[9]*a[3]*a[14] - a[13]*a[2]*a[11] + a[13]*a[3]*a[10];
+  inv[5] = a[0]*a[10]*a[15] - a[0]*a[11]*a[14] - a[8]*a[2]*a[15] + a[8]*a[3]*a[14] + a[12]*a[2]*a[11] - a[12]*a[3]*a[10];
+  inv[9] = -a[0]*a[9]*a[15] + a[0]*a[11]*a[13] + a[8]*a[1]*a[15] - a[8]*a[3]*a[13] - a[12]*a[1]*a[11] + a[12]*a[3]*a[9];
+  inv[13] = a[0]*a[9]*a[14] - a[0]*a[10]*a[13] - a[8]*a[1]*a[14] + a[8]*a[2]*a[13] + a[12]*a[1]*a[10] - a[12]*a[2]*a[9];
+  inv[2] = a[1]*a[6]*a[15] - a[1]*a[7]*a[14] - a[5]*a[2]*a[15] + a[5]*a[3]*a[14] + a[13]*a[2]*a[7] - a[13]*a[3]*a[6];
+  inv[6] = -a[0]*a[6]*a[15] + a[0]*a[7]*a[14] + a[4]*a[2]*a[15] - a[4]*a[3]*a[14] - a[12]*a[2]*a[7] + a[12]*a[3]*a[6];
+  inv[10] = a[0]*a[5]*a[15] - a[0]*a[7]*a[13] - a[4]*a[1]*a[15] + a[4]*a[3]*a[13] + a[12]*a[1]*a[7] - a[12]*a[3]*a[5];
+  inv[14] = -a[0]*a[5]*a[14] + a[0]*a[6]*a[13] + a[4]*a[1]*a[14] - a[4]*a[2]*a[13] - a[12]*a[1]*a[6] + a[12]*a[2]*a[5];
+  inv[3] = -a[1]*a[6]*a[11] + a[1]*a[7]*a[10] + a[5]*a[2]*a[11] - a[5]*a[3]*a[10] - a[9]*a[2]*a[7] + a[9]*a[3]*a[6];
+  inv[7] = a[0]*a[6]*a[11] - a[0]*a[7]*a[10] - a[4]*a[2]*a[11] + a[4]*a[3]*a[10] + a[8]*a[2]*a[7] - a[8]*a[3]*a[6];
+  inv[11] = -a[0]*a[5]*a[11] + a[0]*a[7]*a[9] + a[4]*a[1]*a[11] - a[4]*a[3]*a[9] - a[8]*a[1]*a[7] + a[8]*a[3]*a[5];
+  inv[15] = a[0]*a[5]*a[10] - a[0]*a[6]*a[9] - a[4]*a[1]*a[10] + a[4]*a[2]*a[9] + a[8]*a[1]*a[6] - a[8]*a[2]*a[5];
+  const det = a[0]*inv[0] + a[1]*inv[4] + a[2]*inv[8] + a[3]*inv[12];
+  for (let i = 0; i < 16; i++) inv[i] /= det;
+  return inv;
+}
+
+function intersectBox(box, o, d) {
+  let near = -Infinity, far = Infinity, axis = -1;
+  for (let a = 0; a < 3; a++) {
+    if (Math.abs(d[a]) < 1e-12) {
+      if (o[a] < box.min[a] || o[a] > box.max[a]) return null;
+      continue;
+    }
+    const t0 = (box.min[a] - o[a]) / d[a];
+    const t1 = (box.max[a] - o[a]) / d[a];
+    const lo = Math.min(t0, t1);
+    if (lo > near) { near = lo; axis = a; }
+    far = Math.min(far, Math.max(t0, t1));
+  }
+  if (axis < 0 || near > far || near <= 1e-5) return null;
+  const n = [0, 0, 0];
+  n[axis] = d[axis] > 0 ? -1 : 1;
+  return { t: near, n };
+}
+
+async function readBufferU32(device, src, byteLength) {
+  const buf = device.createBuffer({
+    size: byteLength,
+    usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+  });
+  const enc = device.createCommandEncoder();
+  enc.copyBufferToBuffer(src, 0, buf, 0, byteLength);
+  device.queue.submit([enc.finish()]);
+  await buf.mapAsync(GPUMapMode.READ);
+  const copy = new Uint32Array(buf.getMappedRange().slice(0));
+  buf.unmap();
+  buf.destroy();
+  return copy;
+}
+
+export async function runGiScreenProbeGpu() {
+  const canvas = new OffscreenCanvas(WIDTH, HEIGHT);
+  const context = canvas.getContext("webgpu");
+  const geometry = new BoxGeometry();
+  const renderer = new Renderer({
+    autoExposure: false,
+    fixedExposure: 1,
+    imageTextureKernels: await evaluationImageKernels(),
+    globalIllumination: { enabled: true, profile: "performance", contactOcclusion: 0 },
+  });
+  const errors = [];
+  const scene = new Scene();
+  try {
+    await renderer.initialize({ context });
+    renderer.resize(WIDTH, HEIGHT);
+    renderer.devtools.setMode("off");
+    const device = renderer.device;
+    device.addEventListener("uncapturederror", (event) => errors.push(event.error.message));
+
+    scene.lights.environment = constantEnvironment(SKY);
+    scene.physical_environment.setSource("authored");
+    scene.physical_environment.setSolarEnabled(true);
+    scene.physical_environment.setSun(SUN_DIR, SUN_IRRADIANCE);
+
+    for (const [size, center, albedo] of GALLERY_BOXES) {
+      const min = [0, 1, 2].map((a) => center[a] - size[a] / 2);
+      const max = [0, 1, 2].map((a) => center[a] + size[a] / 2);
+      scene.add(boxMesh(geometry, matteNoSpec(albedo), min, max));
+    }
+
+    const camera = new PerspectiveCamera();
+    camera.aspect = WIDTH / HEIGHT;
+    camera.fovDegrees = 60;
+    camera.near = 0.03;
+    camera.far = 200;
+    camera.position.set(1.2, 1.35, 0.25);
+    camera.lookAt({ x: -2.0, y: 1.15, z: 0.0 });
+    camera.update();
+
+    const frame = async () => {
+      const before = renderer.frame_count;
+      for (let i = 0; i < 4000 && renderer.frame_count === before; i++) {
+        if (renderer.deviceLost || errors.length) {
+          throw new Error(`frame failed: ${errors.join("\n")}`);
+        }
+        renderer.render(scene, camera, 1 / 60);
+        if (renderer.frame_count === before) {
+          await new Promise((resolve) => setTimeout(resolve, 2));
+        }
+      }
+      assert.ok(renderer.frame_count > before, "frame failed to advance");
+    };
+
+    const started = performance.now();
+    let giState = null;
+    for (;;) {
+      await frame();
+      giState = renderer.globalIlluminationEvidence(scene);
+      if (giState?.worldReady && giState.screens >= 1 && giState.screenBytes > 0) {
+        break;
+      }
+      if (performance.now() - started > 120_000) {
+        throw new Error(`GI screen probes never became live: ${JSON.stringify(giState)}`);
+      }
+    }
+    // Settle surface cache + temporal probe history.
+    for (let i = 0; i < 120; i++) {
+      await frame();
+    }
+    await device.queue.onSubmittedWorkDone();
+
+    giState = renderer.globalIlluminationEvidence(scene);
+    assert.ok(giState !== null && giState.worldReady && giState.screens >= 1 && giState.screenBytes > 0);
+
+    // Capture NativeSurface/HDR via test-side surface.encode tap.
+    const viewState = [...renderer.viewStates.values()][0];
+    const surface = viewState.surface;
+    const origEncode = surface.encode.bind(surface);
+    const bytesPerRow = Math.ceil((WIDTH * 8) / 256) * 256;
+    let capturePending = null;
+    surface.encode = (encoder) => {
+      const state = surface.preparedState;
+      origEncode(encoder);
+      if (capturePending !== null && state?.hdr) {
+        const hdrStaging = device.createBuffer({
+          size: bytesPerRow * HEIGHT,
+          usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+        });
+        const expStaging = device.createBuffer({
+          size: 16,
+          usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+        });
+        encoder.copyTextureToBuffer({ texture: state.hdr }, { buffer: hdrStaging, bytesPerRow }, [WIDTH, HEIGHT]);
+        encoder.copyBufferToBuffer(state.preExposure, 0, expStaging, 0, 16);
+        capturePending({ hdrStaging, expStaging });
+        capturePending = null;
+      }
+    };
+
+    const captureHdrLinear = async () => {
+      let captured = null;
+      capturePending = (v) => { captured = v; };
+      await frame();
+      await device.queue.onSubmittedWorkDone();
+      assert.ok(captured !== null, "failed to capture NativeSurface/HDR");
+      await captured.hdrStaging.mapAsync(GPUMapMode.READ);
+      await captured.expStaging.mapAsync(GPUMapMode.READ);
+      const preExposure = Math.max(1e-6, new Float32Array(captured.expStaging.getMappedRange().slice(0))[0] || 1);
+      const halves = new Uint16Array(captured.hdrStaging.getMappedRange().slice(0));
+      captured.hdrStaging.unmap();
+      captured.expStaging.unmap();
+      captured.hdrStaging.destroy();
+      captured.expStaging.destroy();
+      const rowHalves = bytesPerRow / 2;
+      const out = new Float32Array(WIDTH * HEIGHT * 3);
+      for (let y = 0; y < HEIGHT; y++) {
+        for (let x = 0; x < WIDTH; x++) {
+          const at = y * rowHalves + x * 4;
+          const k = (y * WIDTH + x) * 3;
+          out[k] = decodeFloat16(halves[at]) / preExposure;
+          out[k + 1] = decodeFloat16(halves[at + 1]) / preExposure;
+          out[k + 2] = decodeFloat16(halves[at + 2]) / preExposure;
+        }
+      }
+      return out;
+    };
+
+    // 1. Check ray classification breakdown (screen hits, offscreen/escape, thicknessFail/towardCameraReject).
+    const missReasons = { offscreen: 0, thicknessFail: 0, towardCamera: 0 };
+    let totalScreenHits = 0;
+    let totalMisses = 0;
+    let readyHits = 0;
+    let skyHits = 0;
+    const screenRes = renderer.globalIlluminationOracleWorldState(scene).screenProbes.oracleViewResources();
+    assert.ok(screenRes !== null, "screenProbes oracle resources must exist");
+    for (let i = 0; i < 8; i++) {
+      await frame();
+      await device.queue.onSubmittedWorkDone();
+      const cnt = await readBufferU32(device, screenRes.counters, 16);
+      const missCount = Math.min(cnt[0], screenRes.maxRays);
+      const hitCount = Math.min(cnt[1], screenRes.maxRays);
+      totalMisses += missCount;
+      totalScreenHits += hitCount;
+      if (missCount > 0) {
+        const missData = await readBufferU32(device, screenRes.missQueue, missCount * 32);
+        for (let m = 0; m < missCount; m++) {
+          const flag = missData[m * 8 + 7];
+          if (flag === 1) missReasons.offscreen++;
+          else if (flag === 2) missReasons.thicknessFail++;
+          else if (flag === 3) missReasons.towardCamera++;
+        }
+      }
+      const samples = await readBufferU32(device, screenRes.raySamples, screenRes.maxRays * 16);
+      const f32 = new Float32Array(samples.buffer);
+      for (let r = 0; r < screenRes.maxRays; r++) {
+        const status = f32[r * 4 + 3];
+        if (status > 1.5) skyHits++;
+        else if (status > 0.5) readyHits++;
+      }
+    }
+    assert.ok(totalScreenHits > 0, `expected screen hits > 0, got ${totalScreenHits}`);
+    assert.ok(missReasons.offscreen > 0, `expected offscreen/escape SDF misses > 0, got ${JSON.stringify(missReasons)}`);
+    assert.ok(
+      missReasons.thicknessFail + missReasons.towardCamera > 0,
+      `expected thickness-fail / toward-camera SDF handoffs > 0, got ${JSON.stringify(missReasons)}`
+    );
+    assert.ok(readyHits > 0 && skyHits > 0, `expected resolved surface (${readyHits}) & sky (${skyHits}) samples`);
+
+    // 2. Capture settled GI-on NativeSurface/HDR across 8 frames, then GI-off NativeSurface/HDR.
+    const hdrAcc = new Float64Array(WIDTH * HEIGHT * 3);
+    for (let i = 0; i < 8; i++) {
+      const hdr = await captureHdrLinear();
+      for (let j = 0; j < hdr.length; j++) hdrAcc[j] += hdr[j];
+    }
+    const hdrOn = new Float32Array(hdrAcc.length);
+    for (let j = 0; j < hdrAcc.length; j++) hdrOn[j] = hdrAcc[j] / 8;
+
+    renderer.globalIllumination = { enabled: false, profile: "performance", contactOcclusion: 0 };
+    for (let i = 0; i < 6; i++) await frame();
+    const hdrOff = await captureHdrLinear();
+
+    // Recover analytic hit ROIs (shadowed back wall & shaded floor under roof).
+    const cpuBoxes = GALLERY_BOXES.map(([size, center, albedo]) => giB1Box(size, center, albedo));
+    const invVP = invertMat4(viewState.camera.viewProjectionMatrix);
+    const eye = [camera.position.x, camera.position.y, camera.position.z];
+
+    const backWallPts = [];
+    const backWallOn = [];
+    const backWallOff = [];
+    const shadedFloorPts = [];
+    const shadedFloorOn = [];
+    const shadedFloorOff = [];
+
+    for (let y = 10; y < HEIGHT - 10; y += 4) {
+      for (let x = 10; x < WIDTH - 10; x += 4) {
+        const farP = unproject(invVP, (x + 0.5) / WIDTH, (y + 0.5) / HEIGHT, 0.001);
+        const rawDir = [farP[0] - eye[0], farP[1] - eye[1], farP[2] - eye[2]];
+        const len = Math.hypot(...rawDir);
+        const dir = rawDir.map((v) => v / len);
+        let best = null;
+        for (let b = 0; b < cpuBoxes.length; b++) {
+          const hit = intersectBox(cpuBoxes[b], eye, dir);
+          if (hit && (!best || hit.t < best.hit.t)) best = { idx: b, hit };
+        }
+        if (!best) continue;
+        const p = [0, 1, 2].map((a) => eye[a] + dir[a] * best.hit.t);
+        const k = (y * WIDTH + x) * 3;
+        const onRgb = [hdrOn[k], hdrOn[k + 1], hdrOn[k + 2]];
+        const offRgb = [hdrOff[k], hdrOff[k + 1], hdrOff[k + 2]];
+        // Check sun occlusion cleanly for shadowed interior ROIs:
+        const inShadow = cpuBoxes.some((b) => intersectBox(b, p.map((v, a) => v + best.hit.n[a] * 1e-3), SUN_DIR) !== null);
+        if (!inShadow) continue;
+        if (best.idx === 1 && p[1] > 0.35 && p[1] < 2.2 && Math.abs(p[2]) < 1.8) {
+          backWallPts.push({ position: p, normal: best.hit.n });
+          backWallOn.push(onRgb);
+          backWallOff.push(offRgb);
+        } else if (best.idx === 0 && p[0] > -1.7 && p[0] < -0.3 && Math.abs(p[2]) < 1.8) {
+          shadedFloorPts.push({ position: p, normal: best.hit.n });
+          shadedFloorOn.push(onRgb);
+          shadedFloorOff.push(offRgb);
+        }
+      }
+    }
+
+    assert.ok(backWallPts.length >= 25 && shadedFloorPts.length >= 25,
+      `insufficient shadowed ROI samples: wall=${backWallPts.length}, floor=${shadedFloorPts.length}`);
+
+    const meanRgb = (arr) => [0, 1, 2].map((c) => arr.reduce((s, r) => s + r[c], 0) / arr.length);
+    const evaluateRoi = (name, pts, onVals, offVals, seed) => {
+      // Sample up to 64 evenly spaced points for CPU path tracer
+      const step = Math.max(1, Math.floor(pts.length / 64));
+      const sampled = pts.filter((_, i) => i % step === 0);
+      const cpu = giB1BounceReference(cpuBoxes, sampled, { sky: SKY, sun: { direction: SUN_DIR, irradiance: SUN_IRRADIANCE } }, 256, seed);
+      const singleD = meanRgb(cpu.map((r) => r.single));
+      const multiD = meanRgb(cpu.map((r) => r.multi));
+      // Recovered D = HDR / albedo (since specular_factor = 0 and ROI is shadowed from direct sun)
+      const recoveredD = meanRgb(onVals).map((v, c) => v / GREY[c]);
+      const giOffLum = luminance(meanRgb(offVals));
+      const giOnLum = luminance(meanRgb(onVals));
+      const dLum = luminance(recoveredD);
+      const sLum = luminance(singleD);
+      const mLum = luminance(multiD);
+      const inBracket = dLum >= sLum * 0.85 && dLum <= mLum * 1.15;
+      const darkerThanGiOff = giOnLum < giOffLum;
+      return {
+        name,
+        samples: pts.length,
+        gpuDLum: Number(dLum.toFixed(4)),
+        singleDLum: Number(sLum.toFixed(4)),
+        multiDLum: Number(mLum.toFixed(4)),
+        giOnHdrLum: Number(giOnLum.toFixed(4)),
+        giOffHdrLum: Number(giOffLum.toFixed(4)),
+        inBracket,
+        darkerThanGiOff,
+      };
+    };
+
+    const wallReport = evaluateRoi("back-wall", backWallPts, backWallOn, backWallOff, 17);
+    const floorReport = evaluateRoi("shaded-floor", shadedFloorPts, shadedFloorOn, shadedFloorOff, 31);
+    assert.ok(wallReport.inBracket, `back-wall HDR D out of bracket: ${JSON.stringify(wallReport)}`);
+    assert.ok(floorReport.inBracket, `shaded-floor HDR D out of bracket: ${JSON.stringify(floorReport)}`);
+    assert.ok(wallReport.darkerThanGiOff, `back-wall must be darker than GI-off IBL: ${JSON.stringify(wallReport)}`);
+    assert.ok(floorReport.darkerThanGiOff, `shaded-floor must be darker than GI-off IBL: ${JSON.stringify(floorReport)}`);
+
+    // 3. Re-enable GI cleanly to verify toggle recovery + zero leak.
+    renderer.globalIllumination = { enabled: true, profile: "performance", contactOcclusion: 0 };
+    for (let i = 0; i < 120; i++) {
+      await frame();
+      const g = renderer.globalIlluminationEvidence(scene);
+      if (g?.worldReady && g.screens >= 1) break;
+    }
+    const afterToggle = renderer.globalIlluminationEvidence(scene);
+    assert.ok(afterToggle !== null && afterToggle.screens >= 1, "GI screen probes must recover after toggle");
+    assert.equal(errors.length, 0, `unexpected GPU errors: ${errors.join("\n")}`);
+
+    return {
+      passed: true,
+      worldReady: giState.worldReady,
+      screens: giState.screens,
+      screenBytes: giState.screenBytes,
+      rayClassification: {
+        screenHits: totalScreenHits,
+        totalMisses,
+        missReasons,
+        resolvedSurfaceSamples: readyHits,
+        skySamples: skyHits,
+      },
+      rois: [wallReport, floorReport],
+    };
+  } finally {
+    renderer.destroy();
+  }
+}

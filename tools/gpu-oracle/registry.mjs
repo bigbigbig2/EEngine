@@ -53,6 +53,24 @@ const entries = [
     description: "G2 pre-work experiment A: Inline vs Compact screen->SDF trace & 1080p NativeSurface GI delta on Sponza."
   }),
   Object.freeze({
+    name: "gi-screen-probe",
+    file: "engine/tests/oracle/gi-screen-probe-gpu.mjs",
+    entry: "runGiScreenProbeGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: ["engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/", ".local/extreme-web-asset/"],
+    timeoutMs: 300000,
+    description: "G2 hard gate #3: full-renderer screen probe pipeline (placement, 3-stage Compact Indirect screen->SDF trace, SH-L1 temporal/spatial) vs GI-off & single/multi-bounce energy bounds.",
+  }),
+  Object.freeze({
+    name: "gi-g2-sponza",
+    file: "engine/tests/oracle/gi-g2-sponza-gpu.mjs",
+    entry: "runGiG2SponzaGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: [".local/assets/sponza/", ".local/extreme-web-asset/", "engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs: 600000,
+    description: "G2 hard gates #4-#7 & G3/G4 observations: 1080p Sponza single-load spatial coverage, temporal CV/flicker, light-change recovery, and off/on/on/off full-frame timestamp pairing.",
+  }),
+  Object.freeze({
     name: "gi-g2-prep-oracle",
     file: "engine/tests/oracle/gi-g2-prep-oracle-gpu.mjs",
     entry: "runGiG2PrepOracleGpu",
