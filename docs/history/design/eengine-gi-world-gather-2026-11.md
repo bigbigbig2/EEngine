@@ -1,6 +1,6 @@
 ---
-id: design/eengine-gi-world-gather-2026-11
-state: current
+id: history/design/eengine-gi-world-gather-2026-11
+state: history
 verifies:
   symbols:
     - engine/src/render/gi/GiRenderer.ts#GiRenderer

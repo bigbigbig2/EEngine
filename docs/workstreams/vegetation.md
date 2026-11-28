@@ -15,7 +15,6 @@ verifies:
     - engine/src/render/ShadowGeometryWork.ts
     - engine/src/render/features/VisibilityFeature.ts
     - engine/src/render/program/FrameProgramLowering.ts
-    - engine/src/render/gi/GiCardCapture.ts
     - engine/src/loaders/loadAssetRelease.ts
     - engine/tools/compile-asset-release.mjs
     - engine/tools/asset-core/src/geometry/GeometryCooker.cpp

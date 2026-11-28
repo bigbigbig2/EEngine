@@ -28,7 +28,7 @@ verifies:
 | 文档和本仓库自有 skill 的链接/证据路径 | `npm run check:docs` | 不做 TypeScript 或浏览器验证 |
 | 三处 TypeScript、文档、已发布 WASM 收据 | `npm run check:quick` | 增量编译；不构建 `.test-dist`，不跑测试 |
 | 本模块 Node 单元/合同 | 先 `npm --prefix engine run build:test`，再 `node tools/test-node.mjs --strict "<测试路径或 glob>"` | 定向不按台账豁免；`npm run check:unit` 是全部 `engine/tests/unit` 的台账对照，可显式加 `-- --strict` |
-| 全库 Node 欠账对照 | `npm run test:node` | 建新鲜测试产物，再比较已知失败；零退出不代表全绿 |
+| 全库 Node 欠账对照 | `npm run test:node` | **仅在用户明确下令时运行**（AGENTS.md 规则 6），不是模块验收步骤；建新鲜测试产物，再比较已知失败；零退出不代表全绿 |
 | runner、registry、构建指纹或 artifact 协议 | `npm run test:infra`；只触及单一工具可用 `node --test tools/tests/<name>.test.mjs` | 使用已安装的 Node/TypeScript 依赖，不调用原生编译器、不构建发行包、不启动 GPU |
 | 真实 GPU 的数值、绑定或寿命 | `npm run gpu-oracle -- --list` / `npm run gpu-oracle -- <id>` | 依据 registry 选用例。先 `npm --prefix engine run build:test`，需要 `.test-dist` 的 oracle 会校验输入与输出指纹 |
 | 一个正式浏览器 Case | `node validation/src/runner/run-case.mjs <case-id> [--progress]` | Case YAML 是源；[协议](specs/validation-case.md)定义结果、新鲜度和 dispose，registry 合法不表示 Case 跑过 |

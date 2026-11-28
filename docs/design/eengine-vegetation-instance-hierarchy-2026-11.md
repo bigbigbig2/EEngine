@@ -27,7 +27,6 @@ verifies:
     - engine/src/render/vsm/VsmReceiverDemandPass.ts
     - engine/src/render/vsm/VsmDepthBoundsPass.ts
     - engine/src/render/lighting/LocalLightWorkGenerator.ts
-    - engine/src/render/gi/GiCardCapture.ts
     - engine/tools/asset-core/include/eengine_asset/AssemblyCook.h
     - engine/tools/asset-core/src/geometry/GeometryCooker.cpp
     - engine/tools/asset-core/src/vegetation/AssemblyDag.cpp

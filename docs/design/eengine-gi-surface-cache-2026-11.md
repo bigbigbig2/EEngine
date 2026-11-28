@@ -1,0 +1,514 @@
+---
+id: design/eengine-gi-surface-cache-2026-11
+state: current
+verifies:
+  files:
+    - docs/PRODUCT.md
+    - engine/src/render/gi/GiRenderer.ts
+    - engine/src/render/gi/GiSceneQuery.ts
+    - engine/src/render/gi/GiSceneLease.ts
+    - engine/src/render/gi/GiSceneMaterials.ts
+    - engine/src/render/gi/GiAssetDistance.ts
+    - engine/src/assets/MeshSdfFormatV1.ts
+    - engine/src/shaders/gi/gi_view_receiver.ts
+    - engine/src/shaders/sssr/sssr_intersect.ts
+    - engine/src/render/depth/NearestDepthPyramid.ts
+    - engine/src/shaders/native/native_surface.ts
+    - engine/src/render/program/FrameProgramLowering.ts
+---
+
+# GI 设计：屏幕 probe 最终收集 + 世界表面辐亮度缓存 + 稀疏 SDF 追踪
+
+[工作线](../workstreams/gi.md) · [日志](../workstreams/gi-log.md) · [实测](../performance/gi.md) · [现役链路](../domains/shading.md) · [来源账本](../porting/renderer.md)
+
+本文是 GI 的唯一现行设计。B0/B1 的体积辐照场设计已归档，见[旧设计](../history/design/eengine-gi-world-gather-2026-11.md)和[旧工作线](../history/workstreams/gi-b0-b1.md)，只作追溯与反例来源。本文所有毫秒、字节数字，凡未标"实测"的都是源码推算，由工作线的验收实测校准；门槛只在工作线维护。
+
+## 1. 产品合同与决策
+
+### 1.1 合同
+
+| 约束 | 来源 | 对 GI 的含义 |
+| --- | --- | --- |
+| 桌面 WebGPU 2026 core，无硬件 RT；不默认依赖 64 位原子、bindless、mesh shader | [PRODUCT](../PRODUCT.md)、[WEBGPU](../WEBGPU.md) | 所有求交都是 compute 软件实现；只用 32 位原子 |
+| 高几何密度、大量实例、以静态为主 | PRODUCT | 世界侧成本不能随三角形数或实例数增长；静态内容稳态应几乎零更新 |
+| 1080p / DPR 1 / 60 FPS；开发机 GTX 1650 Ti，目标卡 RTX 2060 SUPER（暂无整机数据） | PRODUCT | 1650 Ti 只承诺 `performance` 档；`quality` 档以 2060S 为目标，1650 Ti 上只记录 |
+| full-rate fused NativeSurface，不建通用 G-buffer，NativeSurface 是唯一 opaque HDR 写者 | [Native Shading 不变量](../architecture/native-shading.md) §1、§3 | GI 只产出低分辨率产品，由 NativeSurface 用自己的材质法线求值；GI 与 diffuse IBL 是替换/混合关系，不叠加 |
+| 自由相机、实时太阳与天空、少量 transform/material patch | 原 GI 合同（沿用） | 相机移动不能让已收敛的光照失效；换光有快路径；patch 有明确失效语义 |
+
+**画质目标（不是硬门）：** 多次反弹的漫反射 GI；屏幕内接触级细节（来自屏幕追踪）；离屏颜色正确（来自真实材质）；≥ 10 cm 的墙体不漏光；粗糙镜面使用 GI 的天空可见度做遮蔽。**非目标：** 镜面级离屏精确反射、厚度 < 10 cm 的严格不漏光、蒙皮/全动态内容的高质量 GI、任意数量局部灯（列入后续模块）。
+
+### 1.2 决策：选 "屏幕 probe + 世界表面缓存" 流派
+
+GI 方案按四个问题分类：最终收集在哪做、射线与什么几何求交、命中点亮度从哪来、实时算还是预计算。本设计的回答是：
+
+| 层 | 选择 | 主要参照 |
+| --- | --- | --- |
+| 最终收集 | 屏幕 probe：每 16/32 px 一个，放在真实可见表面上，按 probe 发射线 | Lumen Screen Probe Gather；AMD GI-1.0 |
+| 求交 | 先屏幕 HiZ（复用 NearestDepth），未命中再走世界稀疏 SDF（由已 cook 的资产 SDF 合成） | Lumen 软件路径；FidelityFX Brixelizer |
+| 命中点亮度 | 世界空间哈希表面辐亮度缓存（cell 贴在表面，按位置 + 法线分格） | AMD GI-1.0 Hash Grid Cache；Bevy Solari World Cache |
+| cell 的材质 | cell 诞生时发一次 EEngine 现有的精确三角形查询，用 Native 材质（含 VT）求 albedo / 自发光 | EEngine 本地（B1 资产复用） |
+
+**为什么不用其他流派：**
+
+- **体积 probe 场（DDGI，即 B1 现状）：** 光存在空气格点上，接收点靠 8 角插值，跨墙漏光是这种结构固有的。B1 日志已归因：封闭房间漏光 100% 来自粗级 probe 的反弹（[旧日志](../history/workstreams/gi-b0-b1-log.md)"漏光归因"一节）。高频细节被格距锁死；View 端 8 角插值约 5 ms 却换不来高频。它的画质天花板等于 Lumen 的低档。
+- **Lumen 原版（卡片 Surface Cache）：** 卡片需要逐网格布卡和捕获光栅化；复杂整网格有覆盖空洞；实例或 kitbash 一多成本就高（[Lumen 技术说明](https://dev.epicgames.com/documentation/en-us/unreal-engine/lumen-technical-details-in-unreal-engine)）。EEngine 的 `GiCardCapture` 只做到写入，从没有读取者，已在 B1 删除。
+- **ReSTIR GI / Solari / GIBS 等逐像素路径采样：** 依赖硬件 RT。1080p 逐像素约 200 万条射线；按 EEngine 精确软件射线 0.43–0.9 µs/条（[旧实测](../history/implementation/eengine-gi-performance-legacy-2026-11.md)"工作树复测"一节，4,096 条主查询 1.76–3.68 ms）算，不可行。
+- **体素锥追踪：** 每帧体素化，分辨率低、漏光重，相比 SDF + 表面缓存没有优势。
+- **预计算传输（Enlighten 式）：** 静态性能最好，但需要场景级 cook 管线，摆放一变就要重烘。列为远期可选档，可复用本设计的 cell 作为传输节点。
+- **Radiance Cascades 3D（[Split RC](https://arxiv.org/abs/2607.20384)）：** 研究阶段，只跟踪。
+
+**会推翻本决策的证据：** 世界 SDF 的单条射线成本降不到精确查询的约 1/3（即 1650 Ti 上 ≥ 300 ns/条），而且限制追踪距离和缩减射线数后，`performance` 档 GI 增量仍远超工作线目标。出现这种情况时只替换追踪后端（见 §5），缓存和屏幕 probe 两层不变。
+
+## 2. 现役与目标边界
+
+### 2.1 现役（过渡，G1 删除）
+
+- `GiRenderer`（`GiRenderer.ts:274` `prepareFrame`）由本帧第一个 View 驱动 World（`:292-296`）。每个 serial 只编码一次 World（`:454`），过程是：租约 → `GiWorldField.update`（`:503`）；每个 View 各自执行 `GiViewGather.encode`（`:522`）。
+- 体积场：4 级 × 8³ probe，L0 格距 0.5 m（`GiRenderer.ts:70`，`gi_world_field.ts:14-17`）；每 probe 128 条射线，6×6 方向 bin（`:23`、`:48-49`）；每帧 32 个 probe（`GiWorldField.ts:19`）。View 端是半宽高 tile，产出 `rgba16float` D / 可见性 + `rg32uint` identity（`GiViewGather.ts:56-58`）。
+- 消费：FrameProgram 节点 `GI/world compose and screen probes`（`FrameProgramLowering.ts:1051-1089`）→ NativeSurface 绑定 17/18/19（`FrameProgramLowering.ts:1170-1175`、`NativeSurface.ts:305-307`、`native_surface.ts:215-217`）。漫反射混合在 `native_surface.ts:841-845`，镜面遮蔽在 `:299-305`，TemporalSeed reactivity 在 `:285-294`。
+
+### 2.2 B1 之前两条路线的教训与本设计的对策
+
+| 历史事实（证据） | 本设计的对策 |
+| --- | --- |
+| 旧屏幕 probe 链的世界段 `world_resolve`：每帧约 7.6 万条世界射线，平均 10.87 步、P95 38 步，单项 13–32 ms，约 245 ns/条；主因是每步 8 角存储读取，加上 warp 长尾（[旧实测](../history/implementation/eengine-gi-performance-legacy-2026-11.md) c5a / c5d-1 / c6） | 世界 SDF 存进 `r8unorm` 3D 纹理图集，每步一次硬件三线性采样；砖级空区 DDA 跳跃；步数和距离都有预算，超限记 Unknown |
+| 同一条链里 `worldUnlit` 占 37%：SDF 命中了，却拿不到光（命中点光照来自读上一帧 HDR，重投影失败就是 0） | 命中点光照一律查表面缓存，不读相机 HDR |
+| 稠密 SDF clipmap 每次窗口移动按行重合成，走动中反复重建、出现长帧 | 世界 SDF 改为稀疏砖 + 环形页表，相机滚动只合成新进入的砖，每帧有合成预算 |
+| B1 体积场：漏光、L0 近 0、support 语义混乱（[旧工作线](../history/workstreams/gi-b0-b1.md)） | 光存在表面 cell 上；法线进入 cell 键，墙两侧天然分开；有效 / 未知 / 未就绪分别编码 |
+| B1 精确射线 0.43–0.9 µs/条，每帧只负担得起约 8k 条 | 精确查询只在 cell 诞生时用一次，用来取材；静态场景稳态下接近 0 条 |
+| 卡片写入链从没有读取者 | 不做卡片，用哈希 cell 按需生成 |
+
+### 2.3 保留、改造与删除
+
+| 部件 | 处理 | 新用途 |
+| --- | --- | --- |
+| `GiSceneLease`、`GiSceneQuery`（精确叶查询、多 Product、MASK 续追、Unknown 语义），`gi_scene_query`、`gi_exact_leaf`、`gi_watertight`、`GiSceneIndex` | **保留** | cell 诞生取材；SDF 合成的实例索引（`gi_query_top`） |
+| `GiSceneMaterials`、`gi_scene_material`、`GiHitMaterial`、`gi_hit_material`（足迹 / LOD），VT 查询反馈（`GiRenderer.ts:530-538`） | **保留**；其中 GPU 表 `emissionBounds` **删除（G1）**：它唯一的读者是 `gi_world_field` 的发光体列表（`GiSceneMaterials.ts:26-28`），留着就是只写不读。CPU 侧的发光上界校验（`:99-102`）保留，G3e 需要时再恢复成 GPU 表 | cell 的 albedo / 自发光 / 覆盖 |
+| `gi_world_environment`、`gi_probe_transport` 的八面体编码与 `gi_hit_radiance` | **保留** | cell 更新时的环境光；probe 方向编码 |
+| `GiAssetDistance`、`gi_asset_distance`、OEGPACK 7 SDF 段 | **改造** | 资产 SDF 页池加世界 SDF 合成的输入；从只读 mip 2 扩展到 mip 0 + mip 2 |
+| `gi_view_receiver`（winner → 位置与几何法线） | **保留** | 放置屏幕 probe |
+| `NearestDepthPyramid`；SSSR 的层级步进 `sssr_march`（`sssr_intersect.ts:142-197`） | **复用** | 屏幕追踪；`sssr_march` 抽成共享 WGSL，SSSR 与 GI 共用一份 |
+| `GiGpuOwner`（`releaseUnsubmitted` / `retire`）、`GiRenderer` 的生命周期（abort 回滚、device lost、按 fence 释放） | **保留** | 所有新 owner |
+| `GiWorldField`、`gi_world_field`、`gi_clearance`、`GiProbePublication`、`GiViewGather`、`gi_view_gather`，以及 `GiSceneQuery` 中的空区证书（`certifyProbeSpace`、`gi_certify_probe_space`；`GiSceneQuery.create` 里的两条 certify 管线 `GiSceneQuery.ts:146-150`、`:168-171`，和它们引入的 `GI_WORLD_FIELD_SETTINGS_WGSL`） | **删除（G1）** | — |
+| NativeSurface 的旧 GI 分支（屏幕纹理宽化、`source_payload.x & 2u` 的 World 候选分支、identity 匹配） | **替换（G2）** | probe 插值与 SH 求值 |
+
+## 3. 目标架构
+
+```text
+┌ World（每 World、每 serial 一次；由本帧第一个 View 的命令编码）──────────────────────┐
+│ A 世界 SDF：资产 SDF 页池 ──合成──▶ 2 级环形页表 + r8unorm 3D 砖图集                    │
+│ B 表面辐亮度缓存（哈希表，world-stable 键）                                              │
+│    衰减/选队 → 诞生：精确查询 + Native 材质 → 更新：SDF 太阳射线 + SDF 反弹射线 → 应用   │
+└───────────────────────────────────────────────────────────────────────────────────────┘
+          ▲ cell 查询 / 创建 / 续命（View 写入，World 下一帧消费）
+┌ View（每个 View）──────────────────────────────────────────────────────────────────────┐
+│ C 屏幕 probe：VisibilityKey + Depth → 每 tile 一个真实表面 probe                        │
+│ D 追踪：屏幕 HiZ → SDF（≤ R_max）→ 命中查 cell；逃逸取环境；其余记 Unknown              │
+│ E 时域 + 空间滤波 → 每 probe SH-L1 辐照度 + 天空可见度 + 置信度 + 响应                  │
+└───────────────────────────────────────────────────────────────────────────────────────┘
+          ▼ 绑定 17/18/19（低分辨率 probe 纹理）
+NativeSurface：2×2 probe 平面加权插值 → 用材质法线求 SH → 替换 diffuse IBL；
+               天空可见度同时用于 IBL 兜底、镜面遮蔽和 SSSR baseline；reactivity → TemporalSeed
+```
+
+| 阶段 | 频率 | 有界工作 | 读 | 写 |
+| --- | --- | --- | --- | --- |
+| A 合成 | 租约换代或相机跨砖时；稳态为 0 | ≤ `B_compose` 砖/帧 | 资产页池、实例变换 | 页表、图集 |
+| B 衰减/选队 | 每 serial | 全表一次线性扫描 | cell 状态 | 诞生队列、更新队列 |
+| B 诞生 | 每 serial | ≤ `N_birth` 条精确射线 | 精确查询、材质 | cell 材质 |
+| B 更新 + 应用 | 每 serial | ≤ `U_cells` 个 cell，每个 ≤ 2 条 SDF 射线 | SDF、cell 光照（上一应用值） | 暂存槽 → cell 光照 |
+| C–E | 每 View 每帧 | `probes × R_probe` 条射线 | Depth、VisibilityKey、NearestDepth、SDF、cell | probe 产品；cell 创建与续命 |
+
+World 不读 View 的产物；它只读 View 写入的 cell 需求（创建、续命），并延迟一帧消费。这在 GPU 上闭环，没有 CPU 回读，符合 Native Shading §1 "GPU 反馈可以延迟消费"。
+
+### 3.1 世界 SDF
+
+**输入。** 资产空间的无符号距离：每个资产 3 个 mip，砖为 8³ 样本、跨 7 个体素，每砖 512 B；量化到 4 个体素宽的带内；mip 0 体素 0.1 m（`MeshSdfFormatV1.ts:10-20`）。`maskExcluded` / `blendExcluded` 的资产不参与；`maskCoverage` 的资产只在 alpha 达到 cutoff 的位置参与（`MeshSdfFormatV1.ts:23-30`，`GiAssetDistance.ts:28-31`）。现有读取只取 mip 2（`GiAssetDistance.ts:73`），G1 扩展为 mip 0 + mip 2。Sponza 实测：mip 0/1/2 约 22.15 / 9.89 / 5.61 MiB；89 个资产可用 opaque SDF，14 个 MASK/BLEND 资产被排除（旧实测 `gi-b1-product-budget` 一节）。
+
+**结构。** 两级、以相机为中心、坐标与世界对齐的环形 clipmap：
+
+| 级 | 体素 | 资产源 mip | 砖跨度 | 半径（performance / quality） | 页表 |
+| --- | --- | --- | --- | --- | --- |
+| fine | 0.1 m | 0 | 0.7 m | 8 m / 12 m | 23³ / 35³ 个条目 |
+| coarse | 0.4 m | 2 | 2.8 m | 32 m / 40 m | 23³ / 29³ 个条目 |
+
+- **页表条目**（u32，存在同一个 storage buffer 中）：图集砖槽，或者 `EMPTY`（已证明在带外，无表面）、`UNKNOWN`（未合成、溢出或缺页）。
+- **图集**：`r8unorm` 3D 纹理，砖槽排成 32×32×N；performance 档 16k 砖（8 MiB），quality 档 32k 砖（16 MiB）。
+- **采样**：只在砖内 `[0.5, 7.5]` 纹素范围采样，硬件三线性不会跨砖。
+
+**合成（compose）。**
+1. 相机跨过砖边界时，把新进入的砖坐标写进请求列表；租约换代时整级重排。每帧最多合成 `B_compose` 块砖。
+2. 每块世界砖：用现有实例顶层索引（`gi_query_top`，上限 `GI_SCENE_INSTANCE_LIMIT = 512`，`gi_scene_query.ts:14`）找出包围盒（按带宽外扩）与砖相交的实例，每砖上限 `K_compose` 个；超过上限则整块砖记 `UNKNOWN`。
+3. 每个体素：变换到各候选实例的资产空间，对资产砖做三线性采样，按保守最小缩放换算成世界距离，取所有候选的最小值。全部体素都在带外的砖记 `EMPTY`，不占槽。
+4. 资产 SDF 页池在租约范围内常驻，按资产和 mip 分配，有总字节上限。超出上限的资产，其 fine 级退回 coarse，原因可在诊断中看到。
+
+**追踪。** 参照 Brixelizer 的 `FfxBrixelizerTraverseRaw` 思路做本地实现：
+
+- 先在 fine 级沿砖格做 DDA。`EMPTY` 砖整砖跳过；有槽的砖在砖内 sphere tracing（距离 = 采样值 × 带宽）。距离小于 0.5 体素判为命中；命中法线取命中点向射线起点方向偏移后的距离梯度，所以法线总是朝向射线一侧，适配无符号场。
+- 离开 fine 范围，或遇到 `UNKNOWN` 的 fine 砖时，从当前 t 切到 coarse 级继续追。
+- 离开 coarse 范围都没命中，记 `Escape`。语义是"GI 场景范围以外视为没有几何"，与 Lumen 的场景距离上限同类。
+- 总步数（页步 + 样本步）上限 `S_max`。超限、遇到 coarse `UNKNOWN`、遇到非有限值，都记 `Unknown`，**不当 Escape**。
+- 输出：`t`、世界位置、朝向射线的法线、结果类型。不输出实例或材质身份；身份只在 cell 诞生时由精确查询提供。
+
+### 3.2 表面辐亮度缓存
+
+**键。** cell 尺寸 `s = s0 × 2^clamp(floor(log2(max(d, d0) / d0)), 0, 4)`，其中 d 是到 World 参考相机（本 serial 的驱动 View）的距离；`s0` 在 performance 档为 0.25 m、quality 档为 0.125 m，`d0 = 4 m`。键 = hash(量化位置, 主轴法线 6 选 1, LOD)，另用一个独立 hash 作校验值；冲突时线性再探测 ≤ 8 次。墙两侧法线相反，键必然不同，所以薄墙不会通过 cell 混光。查询位置加 ±0.5 cell 的确定性抖动，减轻块状感。
+
+**cell 布局。** 结构数组，每 cell 约 48 B。
+
+| 数组 | 内容 | 字节 |
+| --- | --- | --- |
+| `keys` | 校验值，`atomic<u32>` | 4 |
+| `life` | 剩余寿命（u16）\| 状态（`new` / `pending` / `ready` / `void`）\| 最近被查询，`atomic<u32>` | 4 |
+| `geometry` | 诞生位置 f32×3 + 法线八面体 snorm16×2 | 16 |
+| `material` | albedo rgba8unorm（a = 有效位）+ 自发光 f16×3 + 1 位预留 | 12 |
+| `indirect` | 间接辐照度 E_ind f16×3 + 样本计数 f16 | 8 |
+| `sun` | 太阳可见度 V_sun f16 + 太阳方向 epoch u16 | 4 |
+
+容量：performance 档 2¹⁸ 个 cell（约 12 MiB），quality 档 2¹⁹ 个（约 24 MiB）。
+
+**读取。** 查询方得到 `L_o = Le + ρ/π · (E_sun · V_sun · max(n·l, 0) + E_ind)`，单位是场景线性 Rec.709、不含曝光。太阳强度和颜色在读取时代入，所以只改强度和颜色不需要重新收敛。`new`、`pending`、`void` 状态返回"未就绪"，查询方把该样本记为 Unknown，不当 0。
+
+**生命周期。**
+1. **创建**：View 或 World 的查询未命中时，用 CAS 插入 cell，状态 `new`，写入几何，寿命设为满值。
+2. **衰减**：每 serial 扫描全表；寿命减 1；寿命归 0 则清键。寿命满值 `L_life`（约 120 帧）。
+3. **诞生**：`new` 状态的 cell 进入有界诞生队列，每帧 ≤ `N_birth` 个。为每个 cell 构造一条精确射线：起点 `p + n·2s`，方向 `−n`，区间 `[0, 4s]`。交给 `GiSceneQuery.encode` 求交，再由 `GiSceneMaterials.encode` 求材质；纹理足迹半径取 cell 尺寸，相当于对 cell 区域取平均颜色。精确查询未命中、MASK 覆盖被拒、身份 Unknown，cell 都转为 `void`，不再参与。溢出部分下一帧重试。
+4. **更新**：衰减扫描同时选出更新队列，每帧 ≤ `U_cells` 个。优先级依次为：刚就绪的 cell、本帧被查询过的 cell、轮转。每个 cell 最多发 2 条 SDF 射线：
+   - 太阳射线：仅当 `n·l > 0` 且 albedo > 0 时发，对 V_sun 做滑动平均。
+   - 余弦反弹射线：命中时取对方 cell 上一次应用后的 `L_o`；逃逸时取 `gi_environment`，不含解析太阳盘；Unknown 或对方未就绪时丢弃这个样本，不当 0。估计 `E_ind = π · L_in`，按 `1 / min(n+1, N_max)` 累积。
+   - 由此得到无限次反弹，每过一帧多积累一次反弹。
+5. **应用**：更新结果先写进按队列序号排列的暂存槽，再由一个小 pass 写回 cell。同一 dispatch 内没有读写竞争，View 读到的是应用后的值。
+
+**失效。**
+- 相机移动、租约**窗口**换代：**不失效**，键是世界稳定的；已合成的砖也不重合成（窗口换代只换实例顶层索引，几何内容没变）。
+- 太阳方向变化：V_sun 的 epoch 失配，计数压到很小值后快速重采样。
+- 环境或天空变化：E_ind 计数压到 ≤ 2，旧值只作起点。
+- 材质 identity 或 revision 变化（沿用 `GiRenderer.ts:477-479` 的判定）、几何内容 revision 变化：清空整个缓存（`clearBuffer` 清键数组），同时让对应 SDF 重合成。G1 只做全清这一种保守语义，细粒度失效属于 G3a。
+- **变化源必须分开判定**（锚点 A1，§6.3）。今天 `GiRenderer.ts:477-479` 把光、环境、物理开关、材质放进同一个 epoch 键，任何一项变化都重启整个 epoch（`:476` 注释）；新 owner 按上面各条分别处理，不再共用一个键。几何内容以快照的 `contentRevision`（`GeometryQueryInstanceSnapshot.ts:14`）为准，而不是租约 generation 的 serial：任何 `GpuScene` 补丁或结构变更都会让 `contentRevision++`（`GpuScene.ts:1391`，以及 `:443`、`:601`、`:998`、`:1527`、`:1588`），而 generation 还会因为相机离开窗口内框而更换（`GiSceneLease.ts:106-115`），后者不能清缓存。
+
+### 3.3 屏幕 probe
+
+1. **放置。** 内部分辨率按 `P`（performance 32 px / quality 16 px）划分 tile。每个 tile 在有效 winner 像素中按每帧旋转的确定性序列选一个，用 `gi_view_read_winner`（`gi_view_receiver.ts:59`）得到世界位置和几何法线；没有 winner（天空）的 tile 记为无效 probe。1080p 下 performance 档 60×34 = 2,040 个 probe，quality 档 120×68 = 8,160 个。
+2. **射线。** 每 probe 每帧 `R_probe = 8` 条，半球均匀分层（2×4），按蓝噪声逐帧旋转。蓝噪声复用 SSSR 的 `blue-noise.bin`，起点沿法线偏移 1 个 fine 体素。
+3. **追踪链。**
+   - 先走屏幕 HiZ：使用共享的 `sssr_march`，加厚度判定。屏幕命中时，由命中像素的深度重建位置，由 4 邻域深度差分出法线，然后查 cell。
+   - 出屏，或厚度判定失败（射线从物体背后穿过）时，从离开点回退一小段，交给 SDF 继续追。
+   - SDF 命中则查 cell；逃逸则取环境辐亮度，并计入天空可见度；Unknown 或 cell 未就绪则不计入这个样本。
+   - 不读相机 HDR（见 §7 决策点）。
+4. **累积。**
+   - 8 个样本按 SH-L1（RGB，12 个系数）投影，有效样本数单独记录。
+   - 时域：在上一帧 probe 网格中按世界位置重投影，用双线性加平面权重取 history，`α = 1/8`；history 失配时重置，reactivity 置 1。
+   - 空间：取 3×3 邻居 probe，以平面距离和法线夹角加权。
+   - 置信度 = 有效样本占比 × history 充分度。它表示"估计充分"，不同于 B1 的"有效样本占比"。
+5. **输出。** 产品分辨率为 probe 网格（performance 60×34，quality 120×68），格式见 §3.4。
+
+### 3.4 NativeSurface 与其他直接消费者
+
+| 绑定 | 格式 | 内容 |
+| --- | --- | --- |
+| 17 | `rgba32uint` | SH-L1 前 8 个系数（f16 打包） |
+| 18 | `rgba32uint` | SH-L1 后 4 个系数，加天空可见度、置信度、reactivity（f16 打包） |
+| 19 | `rgba16float` | probe 法线（八面体）、视深、有效位 |
+
+- **漫反射。** 对像素所在 probe 网格位置取 2×2 个 probe 双线性插值，权重再乘平面距离（容差随视深缩放）和法线相似度。权重和太小时扩到 4×4 一次；仍不足则置信度为 0。用材质着色法线（含法线贴图）求 SH 辐照度，得到 `E`，`D = E/π`。
+  `diffuse = mix(IBL · AO · sky, D · albedo · materialVisibility · contact, confidence)`：`sky` 是 probe 的真实天空可见度，`contact` 沿用 `contactOcclusion` 设置的屏幕 AO 调制。
+- **镜面与 SSSR。** `native_gi_specular` 改用真实的 `sky`。base/coat 的环境近似，与传给 SSSR 的 baseline 保持同源、同权重。
+- **TemporalSeed。** 每个表面读 probe 的 reactivity，不再用全局 reset 标志。
+- **中性与关闭。** 没有 GI 产品时绑定 1×1 中性纹理（`sky = 1`、`confidence = 0`）。运行时开关不重编译材质程序，沿用现有中性路径。
+
+### 3.5 生命周期、失效与多 View
+
+| 事件 | 行为 |
+| --- | --- |
+| 冷启动 | 租约和 SDF 合成就绪之前，GI 输出中性，View 不做 GI 工作。合成按预算推进，先 coarse 后 fine。cell 创建后要等诞生、更新完成才有值；期间置信度低，按比例退回 IBL |
+| 相机滚动、租约换代 | SDF 只补新砖；缓存保留；屏幕 probe 正常重投影 |
+| cut、resize | 只重置 View 的 probe history，World 不受影响 |
+| 第二个 View | 每 serial 只有一次 World 工作；多个 View 共享缓存和 SDF，各自承担自己的 probe 成本；LOD 统一以驱动 View 的相机为准 |
+| 换光、材质、几何变化 | 见 §3.2 失效 |
+| 超限 | 合成、诞生、更新、哈希插入的溢出都推迟到后续帧，并分别计数；从不把溢出写成 0 或 Escape |
+| abort、device lost、关闭 | 沿用 `GiGpuOwner` 与 `GiRenderer` 现有的 abort 回滚、按 fence 释放和 device lost 重建。关闭后不编码任何 GI 工作，不保留 pin 请求，资源在 fence 之后释放 |
+
+### 3.6 档位
+
+公开设置不变：`globalIllumination: { enabled, profile: "performance" | "quality", contactOcclusion }`（`GlobalIlluminationSettings.ts`）。两档是同一个 owner 的参数集，不复制管线。
+
+| 参数 | performance（1650 Ti） | quality（2060S 目标） |
+| --- | --- | --- |
+| probe 间距 `P` / 每帧射线 `R_probe` | 32 px / 8 | 16 px / 8 |
+| SDF 半径 fine / coarse；`S_max` | 8 m / 32 m；48 | 12 m / 40 m；64 |
+| 图集砖数 / 资产页池上限 | 16k / 24 MiB | 32k / 32 MiB |
+| cell 容量 / `s0` | 2¹⁸ / 0.25 m | 2¹⁹ / 0.125 m |
+| `U_cells` / `N_birth`（冷启动） | 4,096 / 1,024（2,048） | 8,192 / 2,048（4,096） |
+| `B_compose` / `K_compose` | 256 / 16 | 512 / 16 |
+
+全部是初值，由各模块的首次实测校准一次，并记入日志。
+
+## 4. 成本与能力
+
+### 4.1 内存（推算）
+
+| 项 | performance | quality |
+| --- | ---: | ---: |
+| SDF 图集 + 页表 | 8.1 MiB | 16.2 MiB |
+| 资产 SDF 页池（上限） | ≤ 24 MiB | ≤ 32 MiB |
+| 缓存 | 12 MiB | 24 MiB |
+| 诞生 / 更新队列与暂存 | ≈ 1 MiB | ≈ 2 MiB |
+| 精确查询租约：Sponza 精确 cut 4.8 MB + 目录 1.3 MB + 三角形缓存 262,267 × 48 B ≈ 12.6 MB（`GiSceneQuery.ts:100-104`） | ≈ 18 MiB | ≈ 18 MiB |
+| 屏幕 probe（3 纹理 + history）× View | ≈ 0.3 MiB | ≈ 1.2 MiB |
+| **合计** | **≈ 63 MiB** | **≈ 93 MiB** |
+
+### 4.2 每帧 GPU 工作（推算，1080p，Sponza 量级）
+
+单价依据：
+
+- 屏幕步进：旧链 146,880 条屏幕射线耗时 0.35–0.71 ms，约 2.5–5 ns/条（旧实测 2.2f / P2）。
+- SDF：旧实现约 245 ns/条；本设计按每步一次三线性采样加砖级跳跃，**假设** 1650 Ti 约 150 ns/条、2060S 约 80 ns/条。这是首要待测量。
+- 精确射线：约 0.5 µs/条。
+- 屏幕未命中率：按旧链直方图约 45%。
+
+| 项 | performance @1650 Ti | quality @2060S |
+| --- | ---: | ---: |
+| 屏幕 probe 追踪：2,040 × 8 / 8,160 × 8 条 → 其中约 45% 继续走 SDF | 0.1 + 1.1 ms | 0.3 + 2.3 ms |
+| cell 更新：4,096 / 8,192 个 cell × 约 1.5 条 SDF 射线 | 0.9 ms | 1.0 ms |
+| 衰减 / 选队：扫描 2¹⁸ / 2¹⁹ 个 cell | 0.05 ms | 0.08 ms |
+| 诞生：稳态约 0；冷启动 1,024 / 2,048 条精确射线 | 0–0.5 ms | 0–0.6 ms |
+| 合成：稳态 0；滚动时 ≤ 256 / 512 砖 | 0–0.4 ms | 0–0.5 ms |
+| probe 滤波 / SH + NativeSurface 相对现状的增量 | 0.3 ms | 0.4 ms |
+| **稳态 / 移动 / 冷启动** | **≈ 2.5 / 2.9 / 3.4 ms** | **≈ 4.1 / 4.6 / 4.7 ms** |
+
+**调节杠杆，按收益排序：**
+1. `R_probe` 从 8 降到 4，配合更长的时域累积：View 侧 SDF 成本减半。
+2. 缩小 fine 半径和 `S_max`。
+3. 降低 `U_cells`：收敛变慢，但稳态画质基本不变。
+4. 加大 probe 间距。
+
+**条件优化：远场辐亮度 probe**（Lumen 的 World Radiance Cache 类）——SDF 射线在 `R_near` 处终止，远段改读方向辐亮度 probe。只有实测显示 coarse 段占 SDF 成本的一半以上时才做：它新增一套 probe 更新成本，如果 coarse 段的耗时省不下来就不赚钱。
+
+### 4.3 能力与绑定
+
+- **原子：** 哈希插入和续命只用 32 位 `atomicCompareExchangeWeak` / `atomicStore`，队列用 `atomicAdd`，不需要 64 位原子。
+- **纹理：** 图集为 `texture_3d<f32>`（`r8unorm`，可过滤）加线性 sampler，3D 尺寸 ≤ 256，远小于 core 上限 2048；页表放在 storage buffer。
+- **storage buffer 数量：**
+  - 现有精确查询需要每阶段 14 个，三角形缓存再加 1 个，共 15 个（`GiSceneQuery.ts:128-131`、`:156-157`）。
+  - 追踪 kernel 估计：页表 1、cell 5（keys / life / geometry / material / 光照）、队列与输出 2–3，共 ≤ 10 个。
+  - 两者都低于 RendererCore 协商的数量；按实际 layout 逐 pass 核对，超限就拆 pass，不截断身份。
+- **可选能力：** subgroups 和 shader-f16 只是优化项，不是正确性前提；f16 只用于打包存储（`pack2x16float`），不参与身份、计数或深度比较。
+
+## 5. 风险与层内退路
+
+| 风险 | 早期信号 | 处理（只动出问题的那一层） |
+| --- | --- | --- |
+| SDF 单价不达预期 | G1 首测平均 > 300 ns/条（1650 Ti） | 先查长尾：步数直方图、空砖跳跃率。再收紧 `S_max` 和半径。仍不达标时，cell 更新改用精确查询（降低 `U_cells`），View 侧只在 fine 半径内走 SDF |
+| 合成成本或资产页池内存过大 | 滚动时帧尖峰；页池超限 | 降低 `B_compose`；fine 级改用 mip 1（0.2 m）；资产页按砖需求流式加载 |
+| 无符号 SDF 的误命中或薄物漏光 | SDF 与精确首交的一致率低；薄墙夹具漏光 | 调整命中阈值和起点偏移；内容规范：墙 ≥ 10 cm（与 Lumen 同） |
+| MASK / 植被被排除在 SDF 外，射线直接穿过 | 植被区天空可见度偏高 | 屏幕追踪能覆盖屏内植被；屏外植被在 G3 处理（覆盖 SDF 或精确 any-hit） |
+| 屏幕 probe 时域不稳 | 静止 CV、摇镜闪烁超出目标 | 提高空间滤波强度；放置改为按 tile 稳定选点；调整 history α。缓存本身稳定，不受影响 |
+| 哈希冲突或容量不足 | 插入失败率 > 1% | 提高容量，或调大 `s0` / LOD |
+| 实例数 > 512 | `GI_SCENE_INSTANCE_LIMIT` 报错 | G3c：实例分箱取代单工作组顶层索引（§6.4.1） |
+| 每帧都有 patch 的场景（运动物体） | 缓存反复全清，GI 长时间中性 | G1 只记录；G3a 局部失效解决（§6.3 "G1 已知局限"、§6.4.2） |
+
+## 6. 模块闭环
+
+执行范围、门槛和状态在[工作线](../workstreams/gi.md)维护，这里只写每个模块的端到端闭环。
+
+### 6.1 G1 · World 光照层
+
+**闭环：** 资产 SDF 页 → 世界 SDF（合成 + 追踪）→ 表面缓存（创建 → 诞生取材 → 更新 → 应用）→ 验证消费者。
+
+验证消费者有两个：
+- 新 GPU oracle：SDF 与精确首交对照；缓存能量与 `[single, multi]` 参考区间对照，夹具复用现有的单反弹 / 多反弹 CPU 参考；漏光夹具。
+- Sponza World 统计 lab：各阶段耗时，cell 占用 / 就绪 / 冲突率，合成进度。
+
+同卡先删除旧体积场和 View gather（§2.3）。删除后到 G2 接通之前，GI 打开时输出中性产品，NativeSurface 走 IBL；公开 API、开关和中性绑定都不变。不留旧路线的运行时残留。
+
+**能证明合同的证据：**
+1. SDF 判例：命中 / 逃逸 / Unknown 分类正确，t 误差在体素级，命中点法线朝向射线一侧；超限与缺砖必须是 Unknown，不能是 Escape。
+2. 缓存判例：太阳单反弹能量正确，天空项正确，多反弹落在参考区间内；墙两侧 cell 分离，所以封闭房间漏光极低；未就绪的样本不当 0。
+3. 失效判例：换太阳方向时 V_sun 重采样；换材质时缓存全清。
+4. 成本：Sponza 固定机位下，SDF ns/条、步数分布，以及缓存每个阶段的耗时，用于校准 §4.2 的假设。
+
+### 6.2 G2 · View 收集与生产接入
+
+**闭环：** 屏幕 probe（放置 → 追踪 → 滤波 → SH）→ NativeSurface（绑定 17/18/19 换语义）→ 镜面遮蔽、SSSR baseline、TemporalSeed → FrameProgram 节点与 DevTools scope → 档位、开关、多 View、resize、生命周期 → 示例。
+
+同卡：把 `sssr_march` 抽成共享 WGSL（SSSR 输出逐位不变），删除 NativeSurface 的旧 GI 分支，迁移或删除旧 GI oracle 与 lab，同步 domain、性能页和来源账本。
+
+**能证明合同的证据：**
+1. 真实 Renderer 的 Sponza 固定机位：有效覆盖、没有黑块、阴影区不比 GI-off 更暗。这里的"更暗"按 IBL 已乘天空可见度的口径判断。
+2. 时域：静止与摇镜。
+3. 换光、冷启动。
+4. 同一构建的 on/off 整帧配对。
+5. SSSR 与 TemporalSeed 回归。
+
+### 6.3 跨模块锚点（G1 定下，后续模块不得改）
+
+后续模块写得再粗，只要遵守下面这些锚点，就不会让架构漂移。任何模块想改锚点，先停问，并在本节记一行。
+
+| # | 锚点 | 定于 | 后续模块的义务 |
+| --- | --- | --- | --- |
+| A1 | **变化源分开判定**：太阳方向、太阳强度/颜色、环境、局部灯、材质、几何内容、相机/租约窗口各有自己的键和处理（§3.2"失效"）；不再共用一个 epoch 键 | G1 | 新增变化源（局部灯 G3b、发光体 G3e、植被 G3d）必须带自己的键和局部处理，不能挂到别的键上 |
+| A2 | **World 只有两个对外入口**（共享 WGSL）：`gi_world_trace(o, d, t_max) → {kind, t, p, n}` 与 `gi_world_radiance(p, n) → {L_o, ready}` | G1 | View（G2）、SSSR 兜底（G4a）只经这两个入口读 World；不得直接读页表、图集或 cell 数组 |
+| A3 | **三态语义**：Hit / Escape / Unknown，ready / 未就绪。Unknown 与未就绪不计入样本，从不当 0，也从不当 Escape | G1 | 所有新追踪后端、新数据源（植被体积、远场 probe）都必须能产出 Unknown |
+| A4 | **cell 键不变，字段只追加**：键 = hash(量化位置, 主轴法线, LOD)。新数据（局部灯、发光体标记）只能作为新数组追加，不改已有数组的布局 | G1 | G3b 追加 `local` 数组；G3e 追加标记位；cell 字节数随之更新进 §4.1 |
+| A5 | **每 serial 一次 World 工作**；View 只写"创建 / 续命"请求，World 延迟一帧消费；稳态没有 CPU 回读 | G1 | G3a 的变更日志从 CPU 上传，不从 GPU 回读 |
+| A6 | **NativeSurface 绑定 17/18/19 的布局**（§3.4）在 G2 定稿 | G2 | 后续模块只改写入内容，不加绑定、不改格式；镜面兜底（G4a）走 SSSR 自己的路径 |
+| A7 | **每个阶段有界**：每帧工作量有上限，溢出推迟并计数（§3.5"超限"） | G1 | 每个新阶段都要给出上限常量、溢出计数器和诊断名 |
+| A8 | **实例三类**：静态刚体 / 被 patch 的刚体 / 形变体。类别决定该实例是否参与 SDF 合成和 cell 诞生 | G1 定义，G3a 启用分类 | G1 把形变体排除（见下）；"频繁 patch → 视为动态"的判定只在 G3a 加 |
+
+**G1 已知局限（明确接受，不在 G1 修）：**
+
+- **任何 patch 都全清缓存。** `GpuScene` 的任何 transform / 材质 / 可见性 patch 或结构变更都会 `contentRevision++`（§3.2），G1 的保守语义是全清缓存并重合成 SDF。每帧都有 patch 的场景，GI 会一直停在冷启动状态。G1 的 lab 必须记录"全清次数 / 分钟"，作为 G3a 的输入。
+- **租约可能随 patch 换代。** `GiSceneLease.frame` 在快照不再 current 时开新一代（`GiSceneLease.ts:106-115`），而 current 按 `contentRevision` 判定（`GeometryQueryInstanceSnapshot.ts:135`、`:161`）。所以 patch 很可能还会触发一次精确查询重建。另一方面，`GiRenderer.ts:498` 每帧都执行 `generation.transforms.encode`。两者如何配合，G1 施工时核对并写进日志（问题 G3a-Q1）。
+- **实例上限 512 的行为要显式化。** 顶层索引在工作组内存里排序（`gi_order: array<vec2u, 512>`，`gi_scene_query.ts:118`）；分配处只做截断（`GiSceneQuery.ts:93` 的 `Math.min(GI_SCENE_INSTANCE_LIMIT, source.count)`）。G1 要把"超过 512"改成显式诊断：GI 输出中性并报告原因，**不允许静默丢掉多出的实例**。
+- **形变体（skin / morph / Product 形变）不参与。** 判据是实例的 `deformationRevisions`（`GpuScene.ts:58-61`；记录字段见 `GpuInstanceAbi.ts:95`），具体位在 G1 核对。形变体不参与 SDF 合成；它们表面的 cell 诞生时记 `void`。形变体照常接收 GI（屏幕 probe 放在它们的可见像素上），屏内遮挡由屏幕追踪负责；屏外的遮挡与反弹缺失属于产品非目标（§1.1）。
+
+### 6.4 G3 · 动态与扩展（方向级设计）
+
+**前提：** G2 闭合。**详细设计时机：** G2 实测完成后，逐个子模块写到可审批。本节只锁定方向、接口、数据结构和待测问题。依赖 G1/G2 实测的数字一律标"待定"，不在这里猜。
+
+子模块顺序（只表示依赖关系）：**G3a → G3b → G3c → G3d**；G3e 在 G3b 之后，可选。
+
+| 子模块 | 解决什么 | 依赖 | 是否改共享契约 |
+| --- | --- | --- | --- |
+| G3a 局部失效与动态分类 | patch 不再全清；频繁运动的实例退出 World | G2 | **是**：`GpuScene` 需要暴露变更日志 → 开工前停问 |
+| G3b 局部灯注入 | 点光 / 聚光的间接光 | G3a（局部失效语义） | 否（只读 `GPULightCollection`） |
+| G3c 实例规模 | 实例 > 512 | G2；G3d 的前置 | 否（GI 内部索引） |
+| G3d MASK 与植被 | 植被 / MASK 的遮挡与天空可见度 | G3c；植被工作线的实例层级与树分档已提交 | 可能：若选 cooker 方案需改 OEGPACK → 停问 |
+| G3e 发光体采样 | 小而亮的自发光面不再靠余弦射线碰运气 | G3b | 否 |
+
+#### 6.4.1 G3c · 实例规模（先写，因为它最确定）
+
+**现状。** 顶层索引在单个工作组里排序，上限 512（`gi_scene_query.ts:14`、`:118`）；SDF 合成又复用它找候选实例（§3.1 合成第 2 步）。
+
+**方向。**
+
+- **精确查询（cell 诞生用）：** 改为多 dispatch 的 LBVH，只用 32 位：
+  1. 实例 AABB 中心算 30 位 Morton 码；
+  2. 多 pass 基数排序（每 pass 8 位，reduce-then-scan，`atomicAdd` 只用于全局计数）；
+  3. Karras 式内部节点构建；
+  4. 自底向上 refit，用原子计数器判断两个子节点都已完成。
+  叶仍是现在的每实例记录，`gi_exact_leaf` 和 `gi_watertight` 都不动。
+- **SDF 合成：** 不再遍历顶层索引，改为按 coarse 页（2.8 m）做实例分箱：计数 → 前缀和 → 散射，得到每页候选列表；合成一块砖只读它所在页的列表。每页上限 `K_compose`，超出则整块砖记 `UNKNOWN`（锚点 A3）。
+- **可选的两级方案：** 植被实例层级落地后，会有"组 / 树"一级（[植被实例层级](eengine-vegetation-instance-hierarchy-2026-11.md)）。GI 顶层可以改为索引"组"，组内再展开实例，把 LBVH 的规模降一个数量级。是否采用由 G3c 开工时的实例数决定。
+- **容量：** performance 档的实例上限暂定 2¹⁶。租约内存会随实例数增长（Sponza 约 18 MiB，§4.1），G3c 要给出 GI 租约的显存上限，并在超限时显式诊断。
+
+**证据：** 现有 `gi-b1-scene-query` 类夹具在 512 / 4k / 64k 实例下与 CPU 参考逐位一致；LBVH 构建耗时、分箱耗时入 lab。
+
+**待定：** 构建频率（只在租约换代时建，还是 G3a 之后支持就地 refit）；2¹⁶ 是否够植被场景用。
+
+#### 6.4.2 G3a · 局部失效与动态分类
+
+**数据来源（已在代码里）。** `GpuScene` 的 patch 路径本来就在 CPU 上算出了脏实例集合和旧记录（`dirtyIndices` / `previousRecords`，`GpuScene.ts:1105-1117`）；结构变更路径算出了 `changedIndices`（`:1484`）。批次接口按 transform / material / visibility / static 分开（`InstancePatchBatch`，`:100-106`）。所以"哪些实例变了、旧变换是什么"不需要从 GPU 回读。
+
+**契约改动（开工前停问）。** `GpuScene` 新增只读的有界变更日志：`changesSince(revision)` 返回 `{slot, kind, oldWorldAabb, newWorldAabb}` 列表，覆盖区间 `(revision, contentRevision]`；`kind ∈ {transform, material, visibility, structural}`。日志是环形缓冲，溢出时返回 `overflow`，GI 退回 G1 的全清。
+
+**GI 侧处理（每 serial，在衰减扫描里完成，基本不增加 pass）：**
+
+1. CPU 把本 serial 的变更合并成 ≤ `N_box` 个世界 AABB（暂定 64；超出就合并相邻盒），上传到一个小 uniform/storage buffer。
+2. **SDF：** 与 `old ∪ new` 盒（按带宽外扩）相交的砖，标成 `UNKNOWN` 并插到合成队列最前面；重合成后恢复。选 `UNKNOWN` 而不是保留旧内容：宁可短时间少几个样本，也不要旧位置的幽灵遮挡（锚点 A3）。
+3. **缓存：**
+   - 盒内的 cell：transform 变化时清键（下次查询重新创建）；material 变化时状态改回 `new`，重新诞生取材，但保留 E_ind。
+   - 盒外 `R_infl` 范围内的 cell（暂定 1 个 coarse 砖跨度）：E_ind 的计数压到 ≤ 2，旧值只作起点，与"环境变化"同一种处理。
+4. **租约：** 目标是 transform / material patch 不换租约代，只做就地刷新。依赖问题 G3a-Q1 的结论：已经就地刷新就直接用；没有，就在 G3a 内补上 refit（`gi_refit_leaves` 已存在）。
+
+**动态分类（锚点 A8）。** CPU 按变更日志统计每个实例在最近 `W` 个 serial 里的 transform patch 次数，超过 `N_dyn` 的标记为"动态"（暂定 W = 60，N_dyn = 4）：
+
+- 动态实例退出 SDF 合成，它所在的砖重合成一次；它表面的 cell 记 `void`。
+- 它仍然接收 GI，屏内遮挡由屏幕追踪负责。
+- 连续 `W` 个 serial 没有 patch，就恢复为静态，重新进入 SDF。
+- 这样运动物体不会让缓存反复失效。代价是屏外看不到它们的遮挡和反弹，这本来就在产品非目标里。
+
+**证据：** 移动一个盒子：盒子附近的 cell 重收敛，远处 cell 的 E_ind 不变（逐位一致）；一个实例持续运动 10 s：缓存全清次数为 0，GI 不回到中性；材质 patch 只让该实例的 cell 重新诞生。
+
+**待定：** `N_box`、`R_infl` 的数值（取决于 G1/G2 的收敛速度实测）；visibility patch（隐藏 / 显示）按 transform 处理还是单独处理。
+
+#### 6.4.3 G3b · 局部灯注入
+
+**现状（已核对代码）：**
+
+- `GiRenderer` 已经拿到 `lights: GPULightCollection` 和 `lightEpoch`（`GiRenderer.ts:28`、`:34`），但只用来拼 epoch 键。
+- `LightDatabase` 有 point / spot / directional 三张表，非太阳的平行光最多 32 个（`LightCapacity.ts:1`）。
+- 已有可直接复用的 WGSL：灯采样 `sample_point_light_record` / `sample_spot_light_record`（`LightDatabase.ts:377-432`）和重要性函数 `path_light_importance_*`（`:444-514`）。
+- 局部灯在生产里没有阴影图：当前的阴影 provider 只负责物理太阳（`LightDatabase.ts:698-704`）。所以 GI 用 SDF 阴影射线求局部灯可见度，不会和主管线的阴影语义冲突。
+
+**方向：**
+
+1. **World 灯格**：`publicationRevision`（`LightDatabase.ts:634`）变化时，按 coarse 页给点光 / 聚光建候选列表，以灯的影响半径（`distance`）与页相交为准；`distance = 0`（无限范围）的灯和非太阳平行光放进全局列表。每页上限 `K_light`（暂定 32），超出时按"亮度 × 范围"保留，并计数溢出。
+2. **cell 更新**多发第 3 条射线：从页列表加全局列表里随机取 `M` 个候选（暂定 4），用 `path_light_importance_*` 做 RIS 选出 1 个；用 `sample_*_light_record` 采样，再用 `gi_world_trace` 发阴影射线，射线长度取到灯的距离。Unknown 时丢弃样本（锚点 A3）。
+3. **新数组 `local`**：E_loc f16×3 + 计数 f16，共 8 B（锚点 A4），cell 变成约 56 B。读取公式加上 `ρ/π · E_loc`。局部灯的反弹随余弦射线读到对方 cell 的 `L_o`，自然得到多次反弹。
+4. **失效（锚点 A1）：** 灯表 revision 变化时，能算出变化灯集合的，只重置受影响页内 cell 的 E_loc 计数，并把这些页里 E_ind 的计数压到 ≤ 2；算不出的就全表重置 E_loc。太阳和环境的状态不受影响。
+5. **分工：** 局部灯对可见表面的直接光照仍由 NativeSurface 现有的局部灯路径负责（`LocalLightWorkGenerator`），GI 只负责间接部分，不重复计算。
+
+**成本（推算）：** `U_cells` × 1 条 SDF 射线。按 §4.2 的假设单价约 +0.6 ms（performance）。灯格构建只在灯变化时执行。
+
+**证据：** 单点光房间的单 / 多反弹参考区间（复用 `gi-surface-cache` 夹具，加一盏点光）；灯移动后，只有受影响页内的 cell 重收敛。
+
+**待定：** `M`、`K_light`；是否允许按档位关闭（performance 只取最近 N 盏）。这两项都看 G2 之后的帧预算余量。
+
+#### 6.4.4 G3d · MASK 与植被（粗）
+
+**现状：** MASK / BLEND 资产被排除在 SDF 外，射线直接穿过（§3.1，Sponza 有 14 个）。植被的叶片是 MASK。植被文档里的"GI 捕获"条目指向 B1 已删除的 `GiCardCapture`，已经过时，随 G1 同步删除（见工作线 G1 卡）。
+
+**候选方向（G3d 开工时二选一）：**
+
+| 方案 | 做法 | 优点 | 代价 |
+| --- | --- | --- | --- |
+| **甲（推荐，默认）：植被遮挡体积** | coarse 级（0.4 m）再加一张 `r8unorm` 不透明度砖图集，由植被实例的代理形状（树冠包络 × 原型密度）合成；SDF 追踪穿过时累乘透射率。只衰减，不产生命中；透射率低于阈值时记 Hit，取原型平均反照率 | 不改 cooker；与树分档（远处树本来就是代理）天然一致 | 原型的密度和包络数据从哪来，要等植被模块 B 提交后才能确定 |
+| 乙：coverage SDF | cooker 给 MASK 资产按 alpha cutoff 生成 SDF（`maskCoverage` 已有这个语义，`MeshSdfFormatV1.ts:23-30`），进入常规 SDF | 与普通几何统一 | 改 OEGPACK / cooker → 停问；叶片薄，0.1 m 体素下误差大 |
+
+- **地被：** 只做屏幕追踪，不进 World，与植被"地被交接"的定位一致。
+- **树干：** 树干是不透明网格，有 SDF 就走常规路径。
+- **待定：** 方案选择、体积数据来源、植被区天空可见度的验收口径。这三项都依赖植被模块 B 和 G2 的实测。
+
+#### 6.4.5 G3e · 发光体采样（可选，粗）
+
+问题：小而亮的自发光面只能靠余弦反弹射线碰到，噪声大。方向：衰减扫描时，把 `luminance(Le) × cell 面积` 超过阈值的 cell 压进一个有界的发光 cell 列表（`atomicAdd`）；G3b 的 RIS 候选里混入 `M_e` 个发光 cell，与局部灯统一采样。G1 删除的 `emissionBounds` GPU 表，在这里作为诞生阶段的预筛选恢复。**是否做，取决于 G2 / G3b 之后的画面**：自发光面积大的场景，余弦射线已经足够。
+
+### 6.5 G4 · 镜面与资格（方向级设计）
+
+**前提：** G2 闭合；G4a 还需要 G3a（否则动态物体会出现在镜面兜底里却不在 World 中，口径不一）。
+
+| 子模块 | 方向 | 确定的部分 | 待定 |
+| --- | --- | --- | --- |
+| **G4a 粗糙镜面兜底** | SSSR 未命中时按粗糙度分三段：`r < r_lo` 维持现状（环境 × 天空可见度）；`r_lo ≤ r < r_hi` 走 `gi_world_trace` + `gi_world_radiance`，每 tile 有射线预算；`r ≥ r_hi` 不发射线，用屏幕 probe 的 SH 在反射方向求值 | 只经锚点 A2 读 World；SSSR owner 不换，只在 miss 分支调用共享函数；未就绪或 Unknown 时退回现状 | `r_lo` / `r_hi`（暂定 0.25 / 0.6）、射线预算。G2 lab 要先记录 SSSR miss 的数量和粗糙度分布 |
+| **G4b 2060S 资格** | `quality` 档整机实测：静止、移动、冷启动、换光；同构建 on/off 配对 | 门槛结构沿用 G2 #4–#7 | 门槛数值要等拿到 2060S 整机 |
+| **G4c 远场辐亮度 probe（条件）** | SDF 射线在 `R_near` 处截断，远段改读世界空间方向辐亮度 probe（§4.2） | 进入条件：实测 coarse 段超过 SDF 成本的一半 | 是否需要做 |
+| **G4d 场景级预计算档（远期）** | 把 cell 当传输节点做离线传输（Enlighten 式），作为静态场景的可选档 | 复用 cell 键（锚点 A4） | 是否立项 |
+| **G4e 更多场景** | Bistro 资产重新获取；植被场景 | 每个场景跑同一套 G2 验收 | 资产来源 |
+
+### 6.6 能力与分档总览（目标态）
+
+用户的目标是"极致高性能 + 高效果"。按 EEngine 的定位，这个目标分两档兑现，而不是一套参数通吃：
+
+| 能力 | performance（1650 Ti 承诺） | quality（2060S 目标） | 引入模块 |
+| --- | --- | --- | --- |
+| 太阳 + 天空多次反弹、离屏颜色 | ✓ | ✓ | G1 + G2 |
+| 屏内接触细节 | 32 px probe | 16 px probe | G2 |
+| 不漏光（≥ 10 cm 墙） | ✓ | ✓ | G1 |
+| 局部灯间接光 | 只取最近的若干盏（待定） | ✓ | G3b |
+| 运动物体不打断 GI | ✓（运动物体只作为接收者） | ✓ | G3a |
+| 大实例数 / 植被遮挡 | ✓（体积近似） | ✓ | G3c / G3d |
+| 粗糙镜面兜底 | probe SH 段 | 加射线段 | G4a |
+| 帧预算（GI 增量 P95） | ≤ 6 ms 硬门 / ≤ 4 ms 目标（G2）；每个 G3 子模块另给增量上限 | 2060S 实测后定 | — |
+
+每个 G3 / G4 子模块开工时，都要在工作线写明自己的帧增量上限，所有子模块之和不能突破上表的预算。超出就先用本层的调节杠杆，不挤占其他层的预算。
+
+## 7. 待决与已定的设计取舍
+
+- **屏幕命中点的光照来源：** 首版只查缓存，与"World 不读相机 HDR"一致。如果 G2 的实测显示屏内高频不足（例如小窗光斑不明显），再评估加入"上一帧 HDR 去曝光"作为屏幕命中点的光源（Lumen 和 GI-1.0 都这样做）。启用前需要用户确认。
+- **先删后建：** G1 起旧 GI 输出中性，直到 G2 接通。旧路线本来就没过闸门；按 ADR-0020 也不保留 A/B 桥。
+- **墙厚规范 ≥ 10 cm：** 作为内容约束写入 domain，不作为算法保证。
+
+## 8. 来源
+
+| 来源 | 许可 | 采用方式 | 本地映射 |
+| --- | --- | --- | --- |
+| [FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/c6efa6bf7f2027b3ec94f28578bb5965eabb9e55) v1.1.4 `c6efa6bf…`：Brixelizer `ffx_brixelizer_trace_ops.h::FfxBrixelizerTraverseRaw`、cascade 更新；[GDC 2023 稀疏距离场](https://gpuopen.com/download/GDC-2023-Sparse-Distance-Fields-For-Games.pdf) | MIT | 择核移植：砖格 DDA + 砖内 sphere tracing、增量更新组织 | 世界 SDF 追踪与合成 |
+| FidelityFX SDK 同 revision：`ffx_sssr_intersect.h::FFX_SSSR_HierarchicalRaymarch` | MIT | 已采用（SSSR）；G2 抽成共享 WGSL | 屏幕追踪 |
+| [Capsaicin](https://github.com/GPUOpen-LibrariesAndSDKs/Capsaicin) GI-1.0：`gi1/hash_grid_cache.hlsl`、`screen_probes.hlsl` | MIT | 择核移植：哈希格键与衰减、屏幕 probe 放置、滤波与插值；G1/G2 开工时固定 commit | 缓存、屏幕 probe |
+| [Bevy Solari](https://jms55.github.io/posts/2025-09-20-solari-bevy-0-17/) `bevy_solari` world cache WGSL | MIT OR Apache-2.0 | 择核移植：CAS 插入、寿命衰减、压缩更新（同为 WGSL）；开工时固定 commit | 缓存 |
+| UE5 Lumen：[技术说明](https://dev.epicgames.com/documentation/en-us/unreal-engine/lumen-technical-details-in-unreal-engine)、[SIGGRAPH 2022](https://advances.realtimerendering.com/s2022/SIGGRAPH2022-Advances-Lumen-Wright%20et%20al.pdf) | 公开资料 | 架构参考，不移植源码 | 追踪链顺序、屏幕 probe、内容规范 |
+| [pmndrs/gi](https://github.com/pmndrs/gi/tree/14d16556473324d6817da48d411a2dd5a2f85674) `14d16556…` | MIT | 只保留八面体编码（`gi_probe_transport`）；距离矩随 G1 删除 | — |
+| [pmndrs/bvh](https://github.com/pmndrs/bvh/tree/6163232053d200ab0655293e3144cec1d3eccc30) `61632320…` | MIT | 已移植 watertight 三角形求交（`gi_watertight`），随精确查询在用 | 精确查询 |
+
+实际采用的 revision、文件与本地映射，在移植发生时写入[来源账本](../porting/renderer.md)；账本里写"拟择核"的条目，在完成独立验证和生产消费之前不算已采用。
