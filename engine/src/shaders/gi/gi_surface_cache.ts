@@ -1,0 +1,662 @@
+import { GI_WORLD_TRACE_WGSL } from "./gi_world_trace.js";
+import { giWorldEnvironmentWgsl } from "./gi_world_environment.js";
+import { GI_SCENE_RAY_WGSL } from "./gi_scene_query.js";
+import { GI_SCENE_MATERIAL_WGSL } from "./gi_scene_material.js";
+
+/**
+ * World surface radiance cache (G1 step 4, design doc section 3.2 "表面辐亮度缓存").
+ * World-stable hash table of cells: creation (CAS insert), decay/select, birth (exact
+ * query + Native material), update (SDF sun ray + SDF cosine bounce ray), apply, and the
+ * shared WGSL entry point `gi_world_radiance(p, n) -> {L_o, ready}` (anchor A2: this and
+ * `gi_world_trace` are World's only two outward-facing entries; a future consumer never
+ * reads the key/life/geometry/material/indirect/sun arrays directly).
+ *
+ * DELIBERATE SIMPLIFICATIONS (flagged, consistent with gi_world_sdf.ts / gi_world_trace.ts's
+ * own convention of calling these out explicitly rather than silently deviating):
+ *
+ * 1. Performance profile only (cell capacity 2^18, s0 = 0.25 m, d0 = 4 m, L_life = 120
+ *    frames). Quality profile constants are not implemented, matching the precedent already
+ *    set by gi_world_sdf.ts / gi_world_trace.ts for G1 steps 2-3.
+ *
+ * 2. Update priority (design: "刚就绪的 cell、本帧被查询过的 cell、轮转") is approximated as
+ *    two tiers, not three: "recently queried OR inside this frame's round-robin window" is
+ *    tier 1 (selected first, bounded by U_CELLS), with no separate third tier. "刚就绪的
+ *    cell" is folded into "recently queried": `gi_surface_cache_apply` sets the queried bit
+ *    on every cell that transitions pending -> ready, so it is picked up with the same
+ *    priority a real query would have given it. The round-robin window advances by U_CELLS
+ *    cells every serial (a full sweep of the table takes CAPACITY / U_CELLS serials).
+ *
+ * 3. No indirect/dynamic dispatch sizing. `gi_surface_cache_decay` fills two bounded
+ *    queues (birth, update) via atomic counters, but those counts are only known on the
+ *    GPU; the CPU-side orchestration (GiSurfaceCache.ts) cannot read them back without a
+ *    synchronous stall, which anchor A5 ("每 serial 一次 World 且无 CPU 回读") forbids. So
+ *    every serial unconditionally dispatches the FULL N_BIRTH / U_CELLS lane budget; a
+ *    `gi_surface_cache_reset_queues` pass first fills both queues with the sentinel
+ *    0xffffffff, and every downstream kernel treats a sentinel queue entry as "inactive this
+ *    frame" and returns immediately (the same degenerate-ray fast path GiSceneQuery and
+ *    gi_world_trace already have for a zero-length ray). Steady state should still be cheap
+ *    because the inactive lanes resolve in a few instructions, but this has not been
+ *    measured; G1 step 5 should check whether it shows up in the SDF ns/ray numbers.
+ *
+ * 4. Bounce-ray direction sampling uses a plain hash-based pseudo-random cosine-weighted
+ *    sample (seeded by cell index and frame index), not the blue-noise sequence the screen
+ *    probe (design §3.3) uses. World's own cache update has no "previous frame's pixel"
+ *    correlation to preserve, so decorrelation quality matters less here; blue noise is kept
+ *    for G2's screen probe only.
+ *
+ * 5. Cell byte layout packs every field into plain u32 word arrays (not a WGSL struct
+ *    array) specifically to avoid vec3's mandatory 16-byte storage alignment inflating the
+ *    48 B/cell budget from the design (`geometry` would become 16 -> at least 16 anyway, but
+ *    `material`'s 3 words and `indirect`'s 2 words would each round up to a 16 B stride under
+ *    vec3u/vec2u array alignment rules). Flat `array<u32>` indexed by `cellIndex * WORDS +
+ *    component` sidesteps this and keeps the exact 12-word (48 B) budget design §3.2 states.
+ */
+
+export const GI_SURFACE_CACHE_CAPACITY_LOG2 = 18;
+export const GI_SURFACE_CACHE_CAPACITY = 1 << GI_SURFACE_CACHE_CAPACITY_LOG2; // 262144, ~12 MiB of cells
+export const GI_SURFACE_CACHE_S0 = 0.25;
+export const GI_SURFACE_CACHE_D0 = 4.0;
+export const GI_SURFACE_CACHE_LIFE = 120;
+/** Always the cold-start value (design table's parenthesized number): see simplification 3
+ * above (no separate steady-state cap; every serial dispatches this many birth lanes). */
+export const GI_SURFACE_CACHE_N_BIRTH = 2048;
+export const GI_SURFACE_CACHE_U_CELLS = 4096;
+export const GI_SURFACE_CACHE_UPDATE_WINDOW = GI_SURFACE_CACHE_U_CELLS;
+export const GI_SURFACE_CACHE_WORKGROUP = 64;
+export const GI_SURFACE_CACHE_SENTINEL = 0xffffffff;
+/** 1/N_max running-average cap for E_ind accumulation (design §3.2 "更新", "1 / min(n+1, N_max)"). */
+export const GI_SURFACE_CACHE_N_MAX = 32;
+/** Fixed sliding-average weight for V_sun while its epoch matches (design does not give an
+ * exact value; chosen consistent with the screen probe's own history alpha, design §3.3). */
+export const GI_SURFACE_CACHE_V_SUN_ALPHA = 1 / 8;
+export const GI_SURFACE_CACHE_RAY_BIAS = 0.05;
+export const GI_SURFACE_CACHE_RAY_T_MAX = 10000.0;
+
+export const GI_SURFACE_CACHE_STATE = Object.freeze({ new: 0, pending: 1, ready: 2, void: 3 });
+/** Word layout: bits[0:16) life, bits[16:18) state, bit 18 recently-queried. */
+export const GI_SURFACE_CACHE_QUERIED_BIT = 1 << 18;
+
+/** Geometry (4 words/cell), material (3 words/cell), indirect (2 words/cell), sun (1
+ * word/cell): keys + life are separate atomic<u32> arrays (1 word/cell each). Total 12
+ * words = 48 B/cell, matching design §3.2's table exactly. */
+export const GI_SURFACE_CACHE_GEOMETRY_WORDS = 4;
+export const GI_SURFACE_CACHE_MATERIAL_WORDS = 3;
+export const GI_SURFACE_CACHE_INDIRECT_WORDS = 2;
+
+/** Pure CPU mirror of the WGSL `gi_surface_cache_mix32` hash below (Chris Wellons' public
+ * domain "lowbias32" triple-xorshift-multiply mix). Exported for unit tests; the GPU is the
+ * only runtime user. */
+export function giSurfaceCacheMix32(input: number): number {
+  let x = input >>> 0;
+  x = (x ^ (x >>> 16)) >>> 0;
+  x = Math.imul(x, 0x7feb352d) >>> 0;
+  x = (x ^ (x >>> 15)) >>> 0;
+  x = Math.imul(x, 0x846ca68b) >>> 0;
+  x = (x ^ (x >>> 16)) >>> 0;
+  return x >>> 0;
+}
+
+/** Cell size `s` for a point at `distance` from the World reference camera (design §3.2
+ * "键" formula): s0 * 2^clamp(floor(log2(max(d,d0)/d0)), 0, 4). */
+export function giSurfaceCacheCellSize(distance: number): number {
+  const ratio = Math.max(distance, GI_SURFACE_CACHE_D0) / GI_SURFACE_CACHE_D0;
+  const level = Math.min(4, Math.max(0, Math.floor(Math.log2(ratio))));
+  return GI_SURFACE_CACHE_S0 * 2 ** level;
+}
+
+/** Same clamp as `giSurfaceCacheCellSize`, returned as the integer LOD (0-4) alone, for the
+ * hash key. */
+export function giSurfaceCacheLod(distance: number): number {
+  const ratio = Math.max(distance, GI_SURFACE_CACHE_D0) / GI_SURFACE_CACHE_D0;
+  return Math.min(4, Math.max(0, Math.floor(Math.log2(ratio))));
+}
+
+/** Integer cell coordinate containing `position` at cell size `s`. */
+export function giSurfaceCacheQuantize(position: readonly [number, number, number], s: number):
+  readonly [number, number, number] {
+  return [Math.floor(position[0] / s), Math.floor(position[1] / s), Math.floor(position[2] / s)];
+}
+
+/** Dominant axis of `normal`, 6-way (+-X/+-Y/+-Z), matching the WGSL
+ * `gi_surface_cache_axis` below exactly (design §3.2 "主轴法线 6 选 1"). */
+export function giSurfaceCacheAxis(normal: readonly [number, number, number]): number {
+  const [x, y, z] = normal;
+  const ax = Math.abs(x), ay = Math.abs(y), az = Math.abs(z);
+  if (ax >= ay && ax >= az) return x >= 0 ? 0 : 1;
+  if (ay >= az) return y >= 0 ? 2 : 3;
+  return z >= 0 ? 4 : 5;
+}
+
+function combine(seed: number, value: number): number {
+  return giSurfaceCacheMix32(seed ^ giSurfaceCacheMix32(value));
+}
+
+/** Combined seed for a key's (quantized position, axis, lod); shared by the primary hash
+ * (table slot) and the checksum (stored key) below. Pure mirror of the WGSL combine chain. */
+export function giSurfaceCacheSeed(cell: readonly [number, number, number], axis: number, lod: number): number {
+  let seed = giSurfaceCacheMix32(cell[0]);
+  seed = combine(seed, cell[1]);
+  seed = combine(seed, cell[2]);
+  seed = combine(seed, axis * 2654435761);
+  seed = combine(seed, lod * 2246822519);
+  return seed;
+}
+
+/** Primary hash: table slot before linear reprobe (design §3.2 "冲突时线性再探测 <= 8 次"). */
+export function giSurfaceCacheHash(seed: number): number {
+  return seed % GI_SURFACE_CACHE_CAPACITY;
+}
+
+/** Checksum: the value actually stored in `keys[slot]`. Forced non-zero (0 is the empty
+ * sentinel) by OR-ing in bit 0: any non-zero mix stays non-zero, and a zero mix becomes 1. */
+export function giSurfaceCacheChecksum(seed: number): number {
+  return (giSurfaceCacheMix32(seed ^ 0x9e3779b9) | 1) >>> 0;
+}
+
+const CELL_BYTES_WGSL = /* wgsl */ `
+const GI_SURFACE_CACHE_CAPACITY: u32 = ${GI_SURFACE_CACHE_CAPACITY}u;
+const GI_SURFACE_CACHE_S0: f32 = ${GI_SURFACE_CACHE_S0};
+const GI_SURFACE_CACHE_D0: f32 = ${GI_SURFACE_CACHE_D0};
+const GI_SURFACE_CACHE_LIFE: u32 = ${GI_SURFACE_CACHE_LIFE}u;
+const GI_SURFACE_CACHE_N_BIRTH: u32 = ${GI_SURFACE_CACHE_N_BIRTH}u;
+const GI_SURFACE_CACHE_U_CELLS: u32 = ${GI_SURFACE_CACHE_U_CELLS}u;
+const GI_SURFACE_CACHE_N_MAX: f32 = ${GI_SURFACE_CACHE_N_MAX}.0;
+const GI_SURFACE_CACHE_V_SUN_ALPHA: f32 = ${GI_SURFACE_CACHE_V_SUN_ALPHA};
+const GI_SURFACE_CACHE_RAY_BIAS: f32 = ${GI_SURFACE_CACHE_RAY_BIAS};
+const GI_SURFACE_CACHE_RAY_T_MAX: f32 = ${GI_SURFACE_CACHE_RAY_T_MAX};
+const GI_SURFACE_CACHE_SENTINEL: u32 = ${GI_SURFACE_CACHE_SENTINEL}u;
+const GI_SURFACE_CACHE_STATE_NEW: u32 = ${GI_SURFACE_CACHE_STATE.new}u;
+const GI_SURFACE_CACHE_STATE_PENDING: u32 = ${GI_SURFACE_CACHE_STATE.pending}u;
+const GI_SURFACE_CACHE_STATE_READY: u32 = ${GI_SURFACE_CACHE_STATE.ready}u;
+const GI_SURFACE_CACHE_STATE_VOID: u32 = ${GI_SURFACE_CACHE_STATE.void}u;
+const GI_SURFACE_CACHE_QUERIED_BIT: u32 = ${GI_SURFACE_CACHE_QUERIED_BIT}u;
+const GI_SURFACE_CACHE_PI: f32 = 3.14159265358979;
+const GI_SURFACE_CACHE_SUN_VALID: u32 = 1u;
+const GI_SURFACE_CACHE_SUN_VISIBLE: u32 = 2u;
+const GI_SURFACE_CACHE_BOUNCE_VALID: u32 = 4u;
+`;
+
+/** Cell storage (group 1, bindings 0-6): the only group `gi_world_radiance` touches, so a
+ * future consumer that imports just that function (not the owner kernels below) only ever
+ * needs to bind this group. Declared once; every entry point below uses the subset it needs. */
+const CELL_STORAGE_WGSL = /* wgsl */ `
+struct GiSurfaceCacheWorldUniform {
+  sunDirection: vec4f,
+  sunIrradiance: vec4f,
+  // xyz = World reference camera (this serial's driving View); w = bitcast(sunEpoch), u32.
+  referenceCamera: vec4f,
+}
+@group(1) @binding(0) var<storage, read_write> gi_surface_cache_keys: array<atomic<u32>>;
+@group(1) @binding(1) var<storage, read_write> gi_surface_cache_life: array<atomic<u32>>;
+@group(1) @binding(2) var<storage, read_write> gi_surface_cache_geometry: array<u32>;
+@group(1) @binding(3) var<storage, read_write> gi_surface_cache_material: array<u32>;
+@group(1) @binding(4) var<storage, read_write> gi_surface_cache_indirect: array<u32>;
+@group(1) @binding(5) var<storage, read_write> gi_surface_cache_sun: array<u32>;
+@group(1) @binding(6) var<uniform> gi_surface_cache_world: GiSurfaceCacheWorldUniform;
+
+fn gi_surface_cache_mix32(input: u32) -> u32 {
+  var x = input;
+  x = x ^ (x >> 16u);
+  x = x * 0x7feb352du;
+  x = x ^ (x >> 15u);
+  x = x * 0x846ca68bu;
+  x = x ^ (x >> 16u);
+  return x;
+}
+
+fn gi_surface_cache_combine(seed: u32, value: u32) -> u32 {
+  return gi_surface_cache_mix32(seed ^ gi_surface_cache_mix32(value));
+}
+
+fn gi_surface_cache_axis(n: vec3f) -> u32 {
+  let a = abs(n);
+  if a.x >= a.y && a.x >= a.z { return select(1u, 0u, n.x >= 0.0); }
+  if a.y >= a.z { return select(3u, 2u, n.y >= 0.0); }
+  return select(5u, 4u, n.z >= 0.0);
+}
+
+fn gi_surface_cache_cell_size(distance: f32) -> f32 {
+  let ratio = max(distance, GI_SURFACE_CACHE_D0) / GI_SURFACE_CACHE_D0;
+  let level = clamp(floor(log2(ratio)), 0.0, 4.0);
+  return GI_SURFACE_CACHE_S0 * exp2(level);
+}
+
+fn gi_surface_cache_seed(cell: vec3i, axis: u32, lod: u32) -> u32 {
+  var seed = gi_surface_cache_mix32(bitcast<u32>(cell.x));
+  seed = gi_surface_cache_combine(seed, bitcast<u32>(cell.y));
+  seed = gi_surface_cache_combine(seed, bitcast<u32>(cell.z));
+  seed = gi_surface_cache_combine(seed, axis * 2654435761u);
+  seed = gi_surface_cache_combine(seed, lod * 2246822519u);
+  return seed;
+}
+
+fn gi_surface_cache_checksum(seed: u32) -> u32 {
+  return (gi_surface_cache_mix32(seed ^ 0x9e3779b9u) | 1u);
+}
+
+fn gi_surface_cache_oct_encode(n: vec3f) -> vec2f {
+  let l1 = abs(n.x) + abs(n.y) + abs(n.z);
+  var p = n.xy / max(l1, 1.0e-20);
+  if n.z < 0.0 {
+    let signs = select(vec2f(-1.0), vec2f(1.0), p >= vec2f(0.0));
+    p = (vec2f(1.0) - abs(p.yx)) * signs;
+  }
+  return clamp(p, vec2f(-1.0), vec2f(1.0));
+}
+
+fn gi_surface_cache_oct_decode(e: vec2f) -> vec3f {
+  var n = vec3f(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+  let t = max(-n.z, 0.0);
+  n.x += select(t, -t, n.x >= 0.0);
+  n.y += select(t, -t, n.y >= 0.0);
+  let length2 = dot(n, n);
+  return select(vec3f(0.0, 0.0, 1.0), n * inverseSqrt(max(length2, 1.0e-20)), length2 > 1.0e-20);
+}
+
+/** Decodes cell 'slot''s birth-time position and normal (geometry array, 4 words/cell). */
+fn gi_surface_cache_read_geometry(slot: u32) -> GiSurfaceCacheGeometry {
+  let base = slot * ${GI_SURFACE_CACHE_GEOMETRY_WORDS}u;
+  var result: GiSurfaceCacheGeometry;
+  result.position = vec3f(bitcast<f32>(gi_surface_cache_geometry[base]), bitcast<f32>(gi_surface_cache_geometry[base + 1u]),
+    bitcast<f32>(gi_surface_cache_geometry[base + 2u]));
+  result.normal = gi_surface_cache_oct_decode(unpack2x16snorm(gi_surface_cache_geometry[base + 3u]));
+  return result;
+}
+
+fn gi_surface_cache_write_geometry(slot: u32, position: vec3f, normal: vec3f) {
+  let base = slot * ${GI_SURFACE_CACHE_GEOMETRY_WORDS}u;
+  gi_surface_cache_geometry[base] = bitcast<u32>(position.x);
+  gi_surface_cache_geometry[base + 1u] = bitcast<u32>(position.y);
+  gi_surface_cache_geometry[base + 2u] = bitcast<u32>(position.z);
+  gi_surface_cache_geometry[base + 3u] = pack2x16snorm(gi_surface_cache_oct_encode(normal));
+}
+
+struct GiSurfaceCacheGeometry {
+  position: vec3f,
+  normal: vec3f,
+}
+
+fn gi_surface_cache_write_material(slot: u32, albedo: vec3f, emission: vec3f) {
+  let base = slot * ${GI_SURFACE_CACHE_MATERIAL_WORDS}u;
+  gi_surface_cache_material[base] = pack4x8unorm(vec4f(albedo, 1.0));
+  gi_surface_cache_material[base + 1u] = pack2x16float(emission.xy);
+  gi_surface_cache_material[base + 2u] = pack2x16float(vec2f(emission.z, 0.0));
+}
+
+struct GiSurfaceCacheMaterialValue {
+  albedo: vec3f,
+  emission: vec3f,
+}
+
+fn gi_surface_cache_read_material(slot: u32) -> GiSurfaceCacheMaterialValue {
+  let base = slot * ${GI_SURFACE_CACHE_MATERIAL_WORDS}u;
+  var result: GiSurfaceCacheMaterialValue;
+  result.albedo = unpack4x8unorm(gi_surface_cache_material[base]).rgb;
+  result.emission = vec3f(unpack2x16float(gi_surface_cache_material[base + 1u]),
+    unpack2x16float(gi_surface_cache_material[base + 2u]).x);
+  return result;
+}
+
+fn gi_surface_cache_read_indirect(slot: u32) -> vec4f {
+  let base = slot * ${GI_SURFACE_CACHE_INDIRECT_WORDS}u;
+  let xy = unpack2x16float(gi_surface_cache_indirect[base]);
+  let zc = unpack2x16float(gi_surface_cache_indirect[base + 1u]);
+  return vec4f(xy, zc.x, zc.y);
+}
+
+fn gi_surface_cache_write_indirect(slot: u32, eInd: vec3f, count: f32) {
+  let base = slot * ${GI_SURFACE_CACHE_INDIRECT_WORDS}u;
+  gi_surface_cache_indirect[base] = pack2x16float(eInd.xy);
+  gi_surface_cache_indirect[base + 1u] = pack2x16float(vec2f(eInd.z, count));
+}
+
+fn gi_surface_cache_pack_sun(vSun: f32, epoch: u32) -> u32 {
+  return (pack2x16float(vec2f(vSun, 0.0)) & 0xffffu) | (epoch << 16u);
+}
+
+/** Returns (V_sun, epoch) as (x, bitcast-as-f32(epoch)): callers that need the epoch as an
+ * integer read bitcast<u32>(result.y). */
+fn gi_surface_cache_unpack_sun(word: u32) -> vec2f {
+  let vSun = unpack2x16float(word & 0xffffu).x;
+  return vec2f(vSun, bitcast<f32>(word >> 16u));
+}
+
+/** CAS loop updating only the state field (bits 16:18) of cell 'slot''s life word, leaving
+ * life and the queried bit untouched except when 'setQueried' also asks to set bit 18. */
+fn gi_surface_cache_set_state(slot: u32, newState: u32, setQueried: bool) {
+  for (var attempt = 0u; attempt < 8u; attempt++) {
+    let old = atomicLoad(&gi_surface_cache_life[slot]);
+    var word = (old & ~0x30000u) | (newState << 16u);
+    if setQueried { word |= GI_SURFACE_CACHE_QUERIED_BIT; }
+    if atomicCompareExchangeWeak(&gi_surface_cache_life[slot], old, word).exchanged { return; }
+  }
+}
+
+/** Looked-up or newly-created cell slot for (p, n); 'found' is false only when all 8
+ * reprobes along this key's chain are occupied by other keys (table pressure; design §3.2
+ * "冲突时线性再探测 <= 8 次" — a chain that long and still full is left for next scan). */
+struct GiSurfaceCacheSlot {
+  slot: u32,
+  found: bool,
+  created: bool,
+}
+
+fn gi_surface_cache_lookup_or_create(p: vec3f, n: vec3f) -> GiSurfaceCacheSlot {
+  var result: GiSurfaceCacheSlot;
+  let distance = length(p - gi_surface_cache_world.referenceCamera.xyz);
+  let s = gi_surface_cache_cell_size(distance);
+  let ratio = max(distance, GI_SURFACE_CACHE_D0) / GI_SURFACE_CACHE_D0;
+  let lod = u32(clamp(floor(log2(ratio)), 0.0, 4.0));
+  let cell = vec3i(floor(p / s));
+  let axis = gi_surface_cache_axis(n);
+  let seed = gi_surface_cache_seed(cell, axis, lod);
+  let checksum = gi_surface_cache_checksum(seed);
+  let primary = seed % GI_SURFACE_CACHE_CAPACITY;
+  for (var probe = 0u; probe < 8u; probe++) {
+    let slot = (primary + probe) % GI_SURFACE_CACHE_CAPACITY;
+    let existing = atomicLoad(&gi_surface_cache_keys[slot]);
+    if existing == checksum {
+      result.slot = slot; result.found = true; result.created = false;
+      return result;
+    }
+    if existing == 0u {
+      let cas = atomicCompareExchangeWeak(&gi_surface_cache_keys[slot], 0u, checksum);
+      if cas.exchanged {
+        atomicStore(&gi_surface_cache_life[slot], GI_SURFACE_CACHE_LIFE | (GI_SURFACE_CACHE_STATE_NEW << 16u));
+        gi_surface_cache_write_geometry(slot, p, n);
+        result.slot = slot; result.found = true; result.created = true;
+        return result;
+      }
+      if cas.old_value == checksum {
+        result.slot = slot; result.found = true; result.created = false;
+        return result;
+      }
+      // cas.old_value is a different key that raced into this slot: keep probing.
+    }
+  }
+  result.found = false;
+  return result;
+}
+
+struct GiWorldRadianceResult {
+  Lo: vec3f,
+  ready: bool,
+}
+
+/** Anchor A2's second World entry: looks up (creating on miss) the cell at (p, n) and, if
+ * it is ready, shades it with the current frame's sun direction/irradiance (so a change in
+ * sun colour or intensity needs no recompute — design §3.2 "读取"). Never reads the page
+ * tables or atlas; a consumer that only needs radiance (not a fresh SDF hit) never needs
+ * group 0 at all. */
+fn gi_world_radiance(p: vec3f, n: vec3f) -> GiWorldRadianceResult {
+  var result: GiWorldRadianceResult;
+  let located = gi_surface_cache_lookup_or_create(p, n);
+  if !located.found {
+    result.ready = false;
+    return result;
+  }
+  if located.created {
+    result.ready = false;
+    return result;
+  }
+  let lifeWord = atomicLoad(&gi_surface_cache_life[located.slot]);
+  let state = (lifeWord >> 16u) & 3u;
+  if state != GI_SURFACE_CACHE_STATE_READY {
+    result.ready = false;
+    return result;
+  }
+  atomicOr(&gi_surface_cache_life[located.slot], GI_SURFACE_CACHE_QUERIED_BIT);
+  let material = gi_surface_cache_read_material(located.slot);
+  let geometry = gi_surface_cache_read_geometry(located.slot);
+  let indirect = gi_surface_cache_read_indirect(located.slot);
+  let sun = gi_surface_cache_unpack_sun(gi_surface_cache_sun[located.slot]);
+  let ndotl = max(dot(geometry.normal, gi_surface_cache_world.sunDirection.xyz), 0.0);
+  result.Lo = material.emission + (material.albedo / GI_SURFACE_CACHE_PI) *
+    (gi_surface_cache_world.sunIrradiance.xyz * sun.x * ndotl + indirect.xyz);
+  result.ready = true;
+  return result;
+}
+`;
+
+export const GI_SURFACE_CACHE_LOOKUP_WGSL = /* wgsl */ `
+${CELL_BYTES_WGSL}
+${CELL_STORAGE_WGSL}
+`;
+
+/** Scratch resources for the owner kernels below (group 3); declared once, each entry
+ * point below only statically reaches the subset it needs. */
+const SCRATCH_WGSL = /* wgsl */ `
+${GI_SCENE_RAY_WGSL}
+${GI_SCENE_MATERIAL_WGSL}
+@group(3) @binding(0) var<storage, read_write> gi_surface_cache_birth_queue: array<u32>;
+@group(3) @binding(1) var<storage, read_write> gi_surface_cache_update_queue: array<u32>;
+@group(3) @binding(2) var<storage, read_write> gi_surface_cache_counters: array<atomic<u32>>;
+struct GiSurfaceCacheDecayControl { cursor: u32, windowSize: u32, pad0: u32, pad1: u32 }
+@group(3) @binding(3) var<uniform> gi_surface_cache_decay_control: GiSurfaceCacheDecayControl;
+@group(3) @binding(4) var<storage, read_write> gi_surface_cache_birth_rays: array<GiSceneRay>;
+@group(3) @binding(6) var<storage, read> gi_surface_cache_birth_hits: array<GiSceneHit>;
+@group(3) @binding(7) var<storage, read> gi_surface_cache_birth_materials: array<GiSceneMaterial>;
+@group(3) @binding(8) var<storage, read_write> gi_surface_cache_staging: array<vec4f>;
+struct GiSurfaceCacheFrameControl { frameIndex: u32, pad0: u32, pad1: u32, pad2: u32 }
+@group(3) @binding(9) var<uniform> gi_surface_cache_frame_control: GiSurfaceCacheFrameControl;
+`;
+
+export const GI_SURFACE_CACHE_RESET_WORKGROUP = GI_SURFACE_CACHE_WORKGROUP;
+
+/**
+ * Builds the full owner module (reset queues, decay/select, birth ray build + apply, update
+ * trace + apply). Includes its own copies of the `GiSceneRay` / `GiSceneHit` /
+ * `GiSceneMaterial` struct definitions (via gi_scene_query.ts / gi_scene_material.ts) — this
+ * module is compiled standalone, never concatenated with GiExactTrace's own shader module,
+ * so redeclaration is not a concern.
+ */
+export function giSurfaceCacheOwnerWgsl(physical: boolean): string {
+  return /* wgsl */ `
+${CELL_BYTES_WGSL}
+${CELL_STORAGE_WGSL}
+${SCRATCH_WGSL}
+${GI_WORLD_TRACE_WGSL}
+${giWorldEnvironmentWgsl(physical)}
+
+@compute @workgroup_size(${GI_SURFACE_CACHE_RESET_WORKGROUP})
+fn gi_surface_cache_reset_queues(@builtin(global_invocation_id) id: vec3u) {
+  let i = id.x;
+  if i < GI_SURFACE_CACHE_N_BIRTH { gi_surface_cache_birth_queue[i] = GI_SURFACE_CACHE_SENTINEL; }
+  if i < GI_SURFACE_CACHE_U_CELLS { gi_surface_cache_update_queue[i] = GI_SURFACE_CACHE_SENTINEL; }
+  if i == 0u {
+    atomicStore(&gi_surface_cache_counters[0], 0u);
+    atomicStore(&gi_surface_cache_counters[1], 0u);
+  }
+}
+
+@compute @workgroup_size(${GI_SURFACE_CACHE_WORKGROUP})
+fn gi_surface_cache_decay(@builtin(global_invocation_id) id: vec3u) {
+  let i = id.x;
+  if i >= GI_SURFACE_CACHE_CAPACITY { return; }
+  let key = atomicLoad(&gi_surface_cache_keys[i]);
+  if key == 0u { return; }
+  for (var attempt = 0u; attempt < 4u; attempt++) {
+    let old = atomicLoad(&gi_surface_cache_life[i]);
+    let lifeVal = old & 0xffffu;
+    let state = (old >> 16u) & 3u;
+    let queried = (old & GI_SURFACE_CACHE_QUERIED_BIT) != 0u;
+    if lifeVal <= 1u {
+      atomicStore(&gi_surface_cache_keys[i], 0u);
+      atomicStore(&gi_surface_cache_life[i], 0u);
+      return;
+    }
+    let newWord = (lifeVal - 1u) | (state << 16u);
+    if !atomicCompareExchangeWeak(&gi_surface_cache_life[i], old, newWord).exchanged { continue; }
+    if state == GI_SURFACE_CACHE_STATE_NEW {
+      let slot = atomicAdd(&gi_surface_cache_counters[0], 1u);
+      if slot < GI_SURFACE_CACHE_N_BIRTH { gi_surface_cache_birth_queue[slot] = i; }
+    } else if state == GI_SURFACE_CACHE_STATE_PENDING || state == GI_SURFACE_CACHE_STATE_READY {
+      let distanceFromCursor = (i + GI_SURFACE_CACHE_CAPACITY - gi_surface_cache_decay_control.cursor) % GI_SURFACE_CACHE_CAPACITY;
+      let windowed = distanceFromCursor < gi_surface_cache_decay_control.windowSize;
+      if queried || windowed {
+        let slot = atomicAdd(&gi_surface_cache_counters[1], 1u);
+        if slot < GI_SURFACE_CACHE_U_CELLS { gi_surface_cache_update_queue[slot] = i; }
+      }
+    }
+    return;
+  }
+}
+
+@compute @workgroup_size(${GI_SURFACE_CACHE_WORKGROUP})
+fn gi_surface_cache_birth_rays(@builtin(global_invocation_id) id: vec3u) {
+  let i = id.x;
+  if i >= GI_SURFACE_CACHE_N_BIRTH { return; }
+  let cellIndex = gi_surface_cache_birth_queue[i];
+  var ray: GiSceneRay;
+  if cellIndex != GI_SURFACE_CACHE_SENTINEL {
+    let geometry = gi_surface_cache_read_geometry(cellIndex);
+    let distance = length(geometry.position - gi_surface_cache_world.referenceCamera.xyz);
+    let s = gi_surface_cache_cell_size(distance);
+    ray.originNear = vec4f(geometry.position + geometry.normal * (2.0 * s), 0.0);
+    ray.directionFar = vec4f(-geometry.normal, 4.0 * s);
+    // rules.y bit 0: compute footprint attributes (needed for VT/UV-sampled materials).
+    // rules.z: footprint radius factor (clamped [1e-4, 0.25] by gi_query_attributes itself;
+    // picked near its own upper bound so birth averages over roughly the cell's own area,
+    // design §3.2 "相当于对 cell 区域取平均颜色"). rules.x = 0: no SDF empty-space skip
+    // (birth volume is small and bounded; the skip is a pure perf optimization, design §4.2).
+    ray.rules = vec4u(0u, 1u, bitcast<u32>(0.25), 0u);
+  }
+  gi_surface_cache_birth_rays[i] = ray;
+}
+
+@compute @workgroup_size(${GI_SURFACE_CACHE_WORKGROUP})
+fn gi_surface_cache_birth_apply(@builtin(global_invocation_id) id: vec3u) {
+  let i = id.x;
+  if i >= GI_SURFACE_CACHE_N_BIRTH { return; }
+  let cellIndex = gi_surface_cache_birth_queue[i];
+  if cellIndex == GI_SURFACE_CACHE_SENTINEL { return; }
+  let hit = gi_surface_cache_birth_hits[i];
+  // identity.x == 1u is GI_LEAF_HIT (gi_exact_leaf.ts); anything else (0 = miss, 2 =
+  // GI_LEAF_UNKNOWN, or a MASK-rejected ray GiExactTrace could not resolve) must become
+  // void, never a silently-wrong albedo (design §3.2 "身份 Unknown，cell 都转为 void").
+  if hit.identity.x == 1u {
+    let material = gi_surface_cache_birth_materials[i];
+    gi_surface_cache_write_material(cellIndex, material.diffuse.rgb, material.emission.rgb);
+    gi_surface_cache_set_state(cellIndex, GI_SURFACE_CACHE_STATE_PENDING, false);
+  } else {
+    gi_surface_cache_set_state(cellIndex, GI_SURFACE_CACHE_STATE_VOID, false);
+  }
+}
+
+fn gi_surface_cache_hash2(seed: u32) -> vec2f {
+  let a = gi_surface_cache_mix32(seed);
+  let b = gi_surface_cache_mix32(seed ^ 0x9e3779b9u);
+  return vec2f(f32(a) * (1.0 / 4294967295.0), f32(b) * (1.0 / 4294967295.0));
+}
+
+fn gi_surface_cache_cosine_sample(normal: vec3f, xi: vec2f) -> vec3f {
+  let r = sqrt(xi.x);
+  let phi = 2.0 * GI_SURFACE_CACHE_PI * xi.y;
+  let localZ = sqrt(max(0.0, 1.0 - xi.x));
+  let up = select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 0.0, 1.0), abs(normal.z) < 0.999);
+  let tangent = normalize(cross(up, normal));
+  let bitangent = cross(normal, tangent);
+  return normalize(r * cos(phi) * tangent + r * sin(phi) * bitangent + localZ * normal);
+}
+
+@compute @workgroup_size(${GI_SURFACE_CACHE_WORKGROUP})
+fn gi_surface_cache_update_trace(@builtin(global_invocation_id) id: vec3u) {
+  let i = id.x;
+  if i >= GI_SURFACE_CACHE_U_CELLS { return; }
+  let cellIndex = gi_surface_cache_update_queue[i];
+  if cellIndex == GI_SURFACE_CACHE_SENTINEL {
+    gi_surface_cache_staging[i] = vec4f(0.0);
+    return;
+  }
+  let geometry = gi_surface_cache_read_geometry(cellIndex);
+  let material = gi_surface_cache_read_material(cellIndex);
+  let origin = geometry.position + geometry.normal * GI_SURFACE_CACHE_RAY_BIAS;
+  var flags = 0u;
+  var bounceRadiance = vec3f(0.0);
+
+  let ndotl = dot(geometry.normal, gi_surface_cache_world.sunDirection.xyz);
+  let albedoLuminance = dot(material.albedo, vec3f(0.2126, 0.7152, 0.0722));
+  if ndotl > 0.0 && albedoLuminance > 0.0 {
+    let sunHit = gi_world_trace(origin, gi_surface_cache_world.sunDirection.xyz, GI_SURFACE_CACHE_RAY_T_MAX);
+    if sunHit.kind == ${0}u {
+      flags |= GI_SURFACE_CACHE_SUN_VALID;
+    } else if sunHit.kind == ${1}u {
+      flags |= GI_SURFACE_CACHE_SUN_VALID | GI_SURFACE_CACHE_SUN_VISIBLE;
+    }
+    // kind == Unknown (2u): leave invalid, skip this sample this serial.
+  }
+
+  let seed = cellIndex * 9781u + gi_surface_cache_frame_control.frameIndex * 6271u;
+  let bounceDirection = gi_surface_cache_cosine_sample(geometry.normal, gi_surface_cache_hash2(seed));
+  let bounceHit = gi_world_trace(origin, bounceDirection, GI_SURFACE_CACHE_RAY_T_MAX);
+  if bounceHit.kind == ${0}u {
+    let radiance = gi_world_radiance(bounceHit.position, bounceHit.normal);
+    if radiance.ready {
+      flags |= GI_SURFACE_CACHE_BOUNCE_VALID;
+      bounceRadiance = radiance.Lo;
+    }
+  } else if bounceHit.kind == ${1}u {
+    flags |= GI_SURFACE_CACHE_BOUNCE_VALID;
+    bounceRadiance = gi_environment(origin, bounceDirection);
+  }
+  // kind == Unknown (2u): bounce sample skipped (not accumulated, not treated as 0).
+
+  gi_surface_cache_staging[i] = vec4f(bitcast<f32>(flags), bounceRadiance);
+}
+
+@compute @workgroup_size(${GI_SURFACE_CACHE_WORKGROUP})
+fn gi_surface_cache_apply(@builtin(global_invocation_id) id: vec3u) {
+  let i = id.x;
+  if i >= GI_SURFACE_CACHE_U_CELLS { return; }
+  let cellIndex = gi_surface_cache_update_queue[i];
+  if cellIndex == GI_SURFACE_CACHE_SENTINEL { return; }
+  let staging = gi_surface_cache_staging[i];
+  let flags = bitcast<u32>(staging.x);
+  let bounceRadiance = staging.yzw;
+  let currentEpoch = bitcast<u32>(gi_surface_cache_world.referenceCamera.w);
+
+  if (flags & GI_SURFACE_CACHE_SUN_VALID) != 0u {
+    let sunWord = gi_surface_cache_sun[cellIndex];
+    let unpacked = gi_surface_cache_unpack_sun(sunWord);
+    let storedEpoch = bitcast<u32>(unpacked.y);
+    let visible = select(0.0, 1.0, (flags & GI_SURFACE_CACHE_SUN_VISIBLE) != 0u);
+    let newVsun = select(mix(unpacked.x, visible, GI_SURFACE_CACHE_V_SUN_ALPHA), visible, storedEpoch != currentEpoch);
+    gi_surface_cache_sun[cellIndex] = gi_surface_cache_pack_sun(newVsun, currentEpoch);
+  }
+
+  if (flags & GI_SURFACE_CACHE_BOUNCE_VALID) != 0u {
+    let indirect = gi_surface_cache_read_indirect(cellIndex);
+    let newCount = min(indirect.w + 1.0, GI_SURFACE_CACHE_N_MAX);
+    let sample = GI_SURFACE_CACHE_PI * bounceRadiance;
+    let newIndirect = indirect.xyz + (sample - indirect.xyz) / newCount;
+    gi_surface_cache_write_indirect(cellIndex, newIndirect, newCount);
+  }
+
+  let lifeWord = atomicLoad(&gi_surface_cache_life[cellIndex]);
+  let state = (lifeWord >> 16u) & 3u;
+  if state == GI_SURFACE_CACHE_STATE_PENDING {
+    // First successful update: ready, and queried so next serial's decay reselects it with
+    // priority (design's "刚就绪的 cell" tier; simplification 2, file header).
+    gi_surface_cache_set_state(cellIndex, GI_SURFACE_CACHE_STATE_READY, true);
+  }
+}
+`;
+}
+
+/** Clamps every occupied cell's indirect sample count to <= 2 (design §3.2 "失效":
+ * environment/sky change, "E_ind 计数压到 <= 2，旧值只作起点"). Separate tiny kernel so the
+ * (rare) environment-change event doesn't need to touch the much larger decay/update path. */
+export const GI_SURFACE_CACHE_CLAMP_WGSL = /* wgsl */ `
+${CELL_BYTES_WGSL}
+${CELL_STORAGE_WGSL}
+@compute @workgroup_size(${GI_SURFACE_CACHE_WORKGROUP})
+fn gi_surface_cache_clamp_indirect(@builtin(global_invocation_id) id: vec3u) {
+  let i = id.x;
+  if i >= GI_SURFACE_CACHE_CAPACITY { return; }
+  if atomicLoad(&gi_surface_cache_keys[i]) == 0u { return; }
+  let indirect = gi_surface_cache_read_indirect(i);
+  if indirect.w > 2.0 {
+    gi_surface_cache_write_indirect(i, indirect.xyz, 2.0);
+  }
+}
+`;

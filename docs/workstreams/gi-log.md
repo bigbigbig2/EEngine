@@ -51,3 +51,13 @@ verifies:
 - **发现并记录了一条调用方前提（非bug，已写入kernel注释）：** `gi_world_trace` 的 fine/coarse 范围判定是"沿射线方向走过的 t"，不是"到驻留窗口中心的3D距离"——这在调用方（屏幕probe、cell诞生/更新射线）总是从窗口中心附近出发时是有效近似，但对起点已经远离窗口的射线会提前误判。已在函数注释里写明这是对调用方的前提要求。
 - 新增 GPU oracle `gi-sdf-trace`（`engine/tests/oracle/gi-sdf-trace-gpu.mjs`，已注册进 `tools/gpu-oracle/registry.mjs`）：直接把已知解析盒SDF写进页表/图集（绕开合成管线，只验证追踪kernel本身的数值正确性），6条射线（4命中+1起点在内命中+1逃逸）与精确解析解对照。**实机运行结果：分类正确率100%，Hit的|Δt|≤1.5体素占比100%，法线朝向射线一侧100%，耗时≈0.48s。** 这不等同于设计文档§6.1集中验收表第2条要求的"约500条射线+Sponza cooked资产实例"那一版，第5步仍需补齐真实资产场景（薄墙0.1/0.2m、非均匀缩放与镜像实例）才能闭合硬门2。
 - 验证：`npx tsc --noEmit -p engine` 确认 `render/gi`/`shaders/gi` 零新增错误类别；`node tools/test-node.mjs --strict` 对 `gi-world-sdf-scroll.test.mjs` 6例全过；`node tools/gpu-oracle.mjs gi-sdf-trace` 真实GPU运行通过（见上）。
+
+## 2026-11-28 · G1 第4步（表面缓存）：构建完成，无实机验证，有一个重要的module边界说明
+
+- 代码：新增 `shaders/gi/gi_surface_cache.ts`（约650行WGSL）与 `render/gi/GiSurfaceCache.ts`（TS owner类）。实现设计§3.2全部生命周期：CAS哈希插入创建、衰减/选队、诞生（复用`GiExactTrace`+`GiSceneMaterials`构造精确射线并取材）、更新（SDF太阳射线+SDF余弦反弹射线）、应用、失效（接入`GiChangeSources`的`clear`/`environment`事件）。对外只暴露共享WGSL入口`gi_world_radiance(p,n)->{L_o,ready}`（锚点A2第二入口），也单独导出为`GI_SURFACE_CACHE_LOOKUP_WGSL`供未来G2/G4消费者内联。已接入`GiRenderer.ts`：每primary-View serial调用一次`GiSurfaceCache.step()`（锚点A5）。
+- 五条已标注的刻意简化（详见`gi_surface_cache.ts`文件头）：①仅实现performance档参数（容量2¹⁸、s0=0.25m、L_life=120帧），quality档未实现，与第2-3步已有先例一致；②更新优先级近似为两层而非文档描述的三层（"刚就绪"与"本帧被查询"合并为同一优先级）；③因锚点A5禁止CPU回读，诞生/更新队列不做间接dispatch sizing，每serial固定按N_birth/U_cells满额度dispatch，用哨兵值让空闲lane快速返回，未实测这对SDF ns/射线数字的影响；④反弹射线采样用简单hash伪随机，非屏幕probe用的蓝噪声序列；⑤cell字节布局用扁平u32数组而非WGSL结构体数组，规避vec3的16字节对齐膨胀48B/cell预算。
+- **重要module边界说明（非bug）：** cell的"创建"按设计是View或World查询未命中时触发；G1单独跑时没有G2的屏幕probe，也没有任何其他消费者主动调用`gi_world_radiance`去首次创建cell，所以表面缓存的衰减/诞生/更新/应用这套管线虽然每帧都正确运行，但在空表上空转——缓存不会自己长出内容。这是G1/G2模块边界内的预期行为（设计§3.2"创建"条文本身就是两模块共同职责），不是第4步的缺口，已记入`GiRenderer.ts`里`surfaceCache`字段的注释。
+- VT材质查询反馈路径（`materials.virtual`为真时诞生射线命中VT路由材质）**未经任何GPU运行验证**：`beginQueryFeedback`要求"本command内已编码过普通VT帧"这个前提在G1当前接线顺序下是否成立未知，已用try/catch兜底（命中失败时该serial的VT材质诞生射线直接记`void`，下一帧重试），第5步用Sponza真实材质测试时需要专门核对这条路径。
+- 新增单测`gi-surface-cache-key.test.mjs`（14个纯CPU用例：cell尺寸LOD分档公式、象限量化、6选1主轴法线、mix32哈希确定性、校验值非零保证、哈希分布无明显聚集、薄墙两侧键分离），`node tools/test-node.mjs --strict`全过。
+- 验证：`npx tsc --noEmit -p engine`确认两个新文件及`GiRenderer.ts`改动零新增错误类别（仓库基线196条历史错误不变）；`node tools/gpu-oracle.mjs gi-sdf-trace`重跑确认接线未影响既有追踪路径（仍`status: passed`，分类/法线正确率100%）。**未新增表面缓存自身的GPU oracle**——这是第5步`gi-surface-cache`oracle的范围，设计文档硬门3仍未触碰。
+- 施工过程中Claude Code工具连接一度中断（非用户主动关闭设备，设备本身保持在线），期间改用跨设备通用文件工具（非shell、非Claude Code专属）完成了一次`import`语句的插入；连接恢复后用`tsc`重新验证确认该改动未引入问题，后续改动恢复用Claude Code工具完成。

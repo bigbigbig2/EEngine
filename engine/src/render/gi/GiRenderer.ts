@@ -12,6 +12,7 @@ import type { GlobalIlluminationSettings } from "./GlobalIlluminationSettings.js
 import { GiChangeSources, type GiChangeCounters } from "./GiChangeSources.js";
 import { GiSceneLease } from "./GiSceneLease.js";
 import { GiSceneMaterials } from "./GiSceneMaterials.js";
+import { GiSurfaceCache } from "./GiSurfaceCache.js";
 import { GiWorldSdf } from "./GiWorldSdf.js";
 
 export interface GiRendererFrameInput {
@@ -100,6 +101,17 @@ export class GiRenderer {
    * known; composes tiles but is never read by anything (G1 steps 3-4 are not built). */
   private worldSdf: GiWorldSdf | null = null;
   private worldSdfPending: Promise<void> | null = null;
+  /** G1 step 4: World surface radiance cache owner. Created lazily on the same pattern as
+   * `worldSdf`. Once created, `encode()` calls `step()` every primary-View serial: cells
+   * can now actually be born, updated and read ready via the shared `gi_world_radiance`
+   * entry (anchor A2). `frame.active` still stays false (G2's screen probe, the only thing
+   * that would feed the cache fresh queries from a View, is not built) — so until G2 lands,
+   * nothing ever calls `gi_world_radiance` to create a cell's first entry, and the cache
+   * stays empty in practice even though every pass below runs correctly on an empty table.
+   * This is the expected G1/G2 module boundary (design §3.2's "创建" is a View-or-World
+   * joint responsibility), not a step 4 gap. */
+  private surfaceCache: GiSurfaceCache | null = null;
+  private surfaceCachePending: Promise<void> | null = null;
   private readonly handles: ResourceHandle[] = [];
   private encodedSerial = -1;
   /** Per-change-source keys (anchor A1); replaces the old single merged epoch key. */
@@ -270,6 +282,12 @@ export class GiRenderer {
         this.worldSdf = owner;
       }, (error) => { this.failure = error; }).finally(() => { this.worldSdfPending = null; });
     }
+    if (this.surfaceCache === null && this.surfaceCachePending === null) {
+      this.surfaceCachePending = GiSurfaceCache.create(device, accounting).then((owner) => {
+        if (this.stopped) { void owner.retire(); return; }
+        this.surfaceCache = owner;
+      }, (error) => { this.failure = error; }).finally(() => { this.surfaceCachePending = null; });
+    }
     const native = input.runtime.nativeMaterials;
     const revision = native?.revision ?? 0;
     const identity = native?.identity ?? -1;
@@ -381,12 +399,57 @@ export class GiRenderer {
           contentRevision: generation.source.contentRevision,
           leaseSerial: generation.serial
         });
-        void events;
         this.lastChangeCounters = this.changeSources.counters;
         // G1 step 2/3: compose world SDF tiles (gi_top build is forced inside compose()
         // now — step 3 fixed the known gap where nothing called GiSceneQuery.encode()).
         // Pure construction — no consumer reads the result yet, frame.active stays false.
         this.worldSdf?.compose(command, generation, input.products, view?.camera ?? [0, 0, 0]);
+        // G1 step 4: advance the World surface radiance cache one serial. Anchor A1
+        // responses this owner is responsible for: materials/geometry revision change ->
+        // full cache clear (the matching SDF recompose is worldSdf's own directory rebuild,
+        // keyed off this same generation.serial); environment/sky change -> clamp E_ind <= 2.
+        const surfaceCache = this.surfaceCache;
+        const worldSdf = this.worldSdf;
+        const materials = this.materialsOwner;
+        if (surfaceCache !== null && worldSdf !== null && materials !== null) {
+          if (events.clear) {
+            surfaceCache.invalidateFull(command);
+          } else if (events.environment) {
+            surfaceCache.invalidateEnvironment(command);
+          }
+          let feedback: GPUBuffer | undefined;
+          if (materials.virtual) {
+            const virtualTextures = this.graphics.texture_residency.virtualTextures;
+            if (virtualTextures !== null) {
+              try {
+                feedback = virtualTextures.beginQueryFeedback(command);
+              } catch {
+                // Not yet exercised by any GPU run (this is G1 step 4's first wiring of a
+                // birth query that could hit a VT-routed material): beginQueryFeedback
+                // requires the ordinary VT frame to already be encoded into this same
+                // command, which may not hold at this point in the frame graph yet. Skip
+                // this serial's VT-routed birth materials rather than throw; a birth ray
+                // that lands on one just stays `void` this frame and retries next serial.
+                // G1 step 5 should check this against Sponza's real materials and fix the
+                // ordering if it trips here.
+                feedback = undefined;
+              }
+            }
+          }
+          surfaceCache.step(command, generation, {
+            query: generation.query,
+            materials,
+            worldSdf,
+            referenceCamera: view?.camera ?? [0, 0, 0],
+            sunDirection: input.sunDirection,
+            sunIrradiance: input.sunIrradiance,
+            sunEpoch: this.changeSources.sunEpoch,
+            physical: input.physical,
+            authoredEnvironment: input.authoredEnvironment,
+            frameIndex: frame.serial,
+            feedback
+          });
+        }
       }
     }
     // frame.active is always false until G2: no View-side GI work is encoded.
@@ -429,7 +492,9 @@ export class GiRenderer {
       // Anchor A1 change-source counters (diagnostics; no GI consumer yet).
       changeCounters: this.lastChangeCounters,
       // G1 step 2 diagnostics (world SDF composition; see GiWorldSdf.diagnostics for detail).
-      worldSdf: this.worldSdf?.diagnostics ?? null
+      worldSdf: this.worldSdf?.diagnostics ?? null,
+      // G1 step 4 diagnostics (surface cache birth/update/invalidate counters).
+      surfaceCache: this.surfaceCache?.diagnostics ?? null
     });
   }
 
@@ -444,11 +509,13 @@ export class GiRenderer {
     if (this.stopped) return;
     this.stopped = true;
     for (const view of [...this.views.keys()]) this.retireView(view);
-    const lease = this.lease, materials = this.materialsOwner, materialLease = this.materialLease, worldSdf = this.worldSdf;
+    const lease = this.lease, materials = this.materialsOwner, materialLease = this.materialLease, worldSdf = this.worldSdf,
+      surfaceCache = this.surfaceCache;
     this.lease = null;
     this.materialsOwner = null;
     this.materialLease = null;
     this.worldSdf = null;
+    this.surfaceCache = null;
     const releaseQueryDemand = this.releaseQueryDemand;
     this.releaseQueryDemand = null;
     // Owners replaced but not yet released go with the owner, after the same fence.
@@ -464,6 +531,7 @@ export class GiRenderer {
       await materials?.retire();
       materialLease?.release();
       await worldSdf?.retire();
+      await surfaceCache?.retire();
       this.neutral.destroy();
       for (const handle of this.handles) this.graphics.resource_accounting.destroyed(handle);
     };
