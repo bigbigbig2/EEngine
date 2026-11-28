@@ -42,3 +42,12 @@ verifies:
 - 资产目录的 product/lease 配对：按当前帧 `products` 数组与 `generation.leases` 按下标配对（`GiSceneGeneration` 未暴露显式配对），长度不符时跳过本帧重建而不是猜测——已标注风险，未验证乱序场景。
 - 新增单测 `gi-world-sdf-scroll.test.mjs`（6 个纯 CPU 逻辑用例：页坐标换算、环形取模、滚动请求的 shell 差集），`node tools/test-node.mjs --strict` 全过；`npx tsc --noEmit -p engine` 确认 `render/gi`/`shaders/gi` 零新增错误类别（新增的 2 条属于已有的 lib.dom 版本已知差异，与既有 6 条同类）。
 - 未跑：任何 GPU oracle（本步不涉及正确性验收，设计文档原文）。
+
+## 2026-11-28 · G1 第3步（追踪）：合成场景实机验证通过，有一个重要的设计外发现
+
+- 代码：新增 `shaders/gi/gi_world_trace.ts`（共享 WGSL 入口 `gi_world_trace(origin, direction, tMax) -> {kind, t, p, n}`，锚点A2；砖级环形页表查找 + sphere tracing + fine→coarse切换 + S_max=48；三态语义 Hit/Escape/Unknown，锚点A3：超限/UNKNOWN页/非有限值一律Unknown，绝不误判Escape）与 `render/gi/GiWorldTrace.ts`（验证专用调度类，仅供 oracle 使用，生产消费者应直接内联调用共享WGSL函数）。
+- **修复了第2步遗留的已知缺口：** `GiSceneQuery` 把顶层BVH构建逻辑拆出为独立的 `ensureTopLevelBuilt()`，`GiWorldSdf.compose()` 现在主动调用它，不再依赖"有人发过一次射线批次"这个隐含前提。
+- **实机验证发现并修复了一个真实的跨平台兼容性问题（非OEGPACK/契约改动，内部实现细节）：** 在真实 1650 Ti 级 NVIDIA Turing 适配器上，`r8uint` 格式**不能**绑定为可写存储纹理（`StorageBinding`）——核心 WebGPU 规范的常驻存储纹理格式列表不含单通道8位格式。已将世界SDF图集格式从 `r8uint` 改为 `r32uint`（只用低字节，其余3字节是padding），影响 `gi_world_sdf.ts` 合成kernel的纹理声明与 `GiWorldSdf.ts` 的纹理创建；**显存代价从设计预算的约8MiB/级变为约32MiB/级（4倍）**，已在 `gi_world_sdf.ts` 文件头和 `GiWorldSdf.ts` 注释中记录，设计文档 §4.1 的内存推算需要在 G1 收尾时一并更新。
+- **发现并记录了一条调用方前提（非bug，已写入kernel注释）：** `gi_world_trace` 的 fine/coarse 范围判定是"沿射线方向走过的 t"，不是"到驻留窗口中心的3D距离"——这在调用方（屏幕probe、cell诞生/更新射线）总是从窗口中心附近出发时是有效近似，但对起点已经远离窗口的射线会提前误判。已在函数注释里写明这是对调用方的前提要求。
+- 新增 GPU oracle `gi-sdf-trace`（`engine/tests/oracle/gi-sdf-trace-gpu.mjs`，已注册进 `tools/gpu-oracle/registry.mjs`）：直接把已知解析盒SDF写进页表/图集（绕开合成管线，只验证追踪kernel本身的数值正确性），6条射线（4命中+1起点在内命中+1逃逸）与精确解析解对照。**实机运行结果：分类正确率100%，Hit的|Δt|≤1.5体素占比100%，法线朝向射线一侧100%，耗时≈0.48s。** 这不等同于设计文档§6.1集中验收表第2条要求的"约500条射线+Sponza cooked资产实例"那一版，第5步仍需补齐真实资产场景（薄墙0.1/0.2m、非均匀缩放与镜像实例）才能闭合硬门2。
+- 验证：`npx tsc --noEmit -p engine` 确认 `render/gi`/`shaders/gi` 零新增错误类别；`node tools/test-node.mjs --strict` 对 `gi-world-sdf-scroll.test.mjs` 6例全过；`node tools/gpu-oracle.mjs gi-sdf-trace` 真实GPU运行通过（见上）。

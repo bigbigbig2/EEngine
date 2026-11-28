@@ -23,11 +23,19 @@ import { GEOMETRY_QUERY_INSTANCE_WGSL } from "../../gpu/GeometryQueryInstanceAbi
  * correctness one (the result is always a valid conservative lower bound), deferred to
  * calibration (G1 step 5) once there is a GPU session to verify a trilinear rewrite against.
  *
- * Third deliberate simplification: the atlas is `r8uint` (core-writable from a compute
- * shader via `textureStore`), not `r8unorm` (not a writable storage format in core
- * WebGPU without a buffer->texture copy this file does not attempt). Step 3's tracer must
- * either `textureLoad` + manual interpolation, or a later pass must blit to an `r8unorm`
- * sampled copy — left open, flagged for step 3/5.
+ * Third deliberate simplification, REVISED after G1 step 3's real-hardware run: the atlas
+ * is `r32uint` (always a core-writable storage-texture format per the WebGPU spec), not
+ * `r8unorm` and not the originally-planned `r8uint` either. On real hardware (a 1650
+ * Ti-class NVIDIA Turing adapter, G1 step 3's gi-sdf-trace oracle) `r8uint` is rejected at
+ * texture creation with `StorageBinding` usage — single-channel 8-bit formats are not in
+ * core WebGPU's always-supported storage-texture format list, and requiring the
+ * `texture-formats-tier1` feature for a format this fundamental to the design is not
+ * worth gating device creation on. Only the low byte of each texel is ever meaningful (the
+ * same 0-255 quantised band value the design always intended); the remaining 3 bytes are
+ * padding. This is a 4x memory cost over the design's 8 MiB/level estimate — see G1 step
+ * 5's memory account for the real total, and docs/workstreams/gi-log.md's step 3 entry for
+ * the hardware evidence. Step 3's tracer reads with plain `textureLoad` (unfiltered,
+ * nearest-voxel: simplification 2 above), never a filtered sampler.
  *
  * KNOWN GAP (not a simplification — fix before step 3): the candidate gather below reads
  * `gi_top`/`gi_query_limits` from `GiSceneQuery.topLevelCandidates`, but that top-level BVH
@@ -130,8 +138,8 @@ struct GiWorldSdfTopNode {
 @group(0) @binding(5) var<uniform> gi_world_sdf_limits: vec4u;
 @group(0) @binding(6) var<storage, read> gi_world_sdf_instances: array<EEngineInstanceRecord>;
 @group(0) @binding(7) var<storage, read> gi_world_sdf_transforms: array<GeometryQueryInstance>;
-@group(0) @binding(8) var gi_world_sdf_fine_atlas: texture_storage_3d<r8uint, write>;
-@group(0) @binding(9) var gi_world_sdf_coarse_atlas: texture_storage_3d<r8uint, write>;
+@group(0) @binding(8) var gi_world_sdf_fine_atlas: texture_storage_3d<r32uint, write>;
+@group(0) @binding(9) var gi_world_sdf_coarse_atlas: texture_storage_3d<r32uint, write>;
 
 fn gi_world_sdf_affine(matrix: array<f32, 12>, point: vec3f, weight: f32) -> vec3f {
   return vec3f(matrix[0], matrix[1], matrix[2]) * point.x +

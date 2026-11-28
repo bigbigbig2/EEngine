@@ -1,0 +1,78 @@
+import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
+import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
+import { GI_WORLD_TRACE_HIT_BYTES, GI_WORLD_TRACE_RAY_BYTES, GI_WORLD_TRACE_WGSL,
+  GI_WORLD_TRACE_WORKGROUP } from "../../shaders/gi/gi_world_trace.js";
+import type { GiWorldSdf } from "./GiWorldSdf.js";
+
+interface Pipelines {
+  readonly batch: GPUComputePipeline;
+}
+const pipelines = new WeakMap<GPUDevice, Promise<Pipelines>>();
+
+async function compile(device: GPUDevice): Promise<Pipelines> {
+  let pending = pipelines.get(device);
+  if (pending === undefined) {
+    const module = device.createShaderModule({ label: "GI world trace", code: GI_WORLD_TRACE_WGSL });
+    const compileQueue = PipelineCompilationQueue.forDevice(device);
+    pending = compileQueue.run(() => device.createComputePipelineAsync({ label: "GI world trace batch", layout: "auto",
+      compute: { module, entryPoint: "gi_world_trace_batch" } }), "GI/world trace batch").then((batch) => ({ batch }));
+    pipelines.set(device, pending);
+    void pending.catch(() => { pipelines.delete(device); });
+  }
+  return pending;
+}
+
+/**
+ * G1 step 3 validation-only owner: dispatches `gi_world_trace_batch` (gi_world_trace.ts)
+ * against a `GiWorldSdf`'s page tables and atlases. NOT a production consumer — the
+ * shared `gi_world_trace` WGSL function (anchor A2) is meant to be called directly,
+ * inline, by a real consumer (G2's screen probe, G4a's SSSR fallback); this class exists
+ * only so the `gi-sdf-trace` oracle has something to dispatch and read back.
+ */
+export class GiWorldTrace {
+  private pipeline: GPUComputePipeline | null = null;
+  private pipelinePending: Promise<void> | null = null;
+  private stopped = false;
+
+  private constructor(private readonly device: GPUDevice) {}
+
+  static async create(device: GPUDevice): Promise<GiWorldTrace> {
+    const owner = new GiWorldTrace(device);
+    owner.pipelinePending = compile(device).then((pipelines) => {
+      if (owner.stopped) return;
+      owner.pipeline = pipelines.batch;
+    }, () => undefined).finally(() => { owner.pipelinePending = null; });
+    await owner.pipelinePending;
+    return owner;
+  }
+
+  /** Traces `count` rays (packed `GI_WORLD_TRACE_RAY_BYTES` each: origin.xyz, tMax,
+   * direction.xyz, pad) against `world`'s current page tables/atlases, writing `count`
+   * hits (`GI_WORLD_TRACE_HIT_BYTES` each) to `hits`. */
+  trace(command: GPUCommandContext, world: GiWorldSdf, rays: GPUBuffer, hits: GPUBuffer, count: number): void {
+    if (this.pipeline === null) {
+      throw new Error("GiWorldTrace pipeline is not ready");
+    }
+    if (!Number.isSafeInteger(count) || count < 1 || rays.size < count * GI_WORLD_TRACE_RAY_BYTES ||
+      hits.size < count * GI_WORLD_TRACE_HIT_BYTES) {
+      throw new RangeError("GI world trace batch exceeds its buffer range");
+    }
+    const resources = world.tracingResources;
+    const group = this.device.createBindGroup({
+      layout: this.pipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: resources.fineTable } },
+        { binding: 1, resource: { buffer: resources.coarseTable } },
+        { binding: 2, resource: resources.fineAtlas.createView() },
+        { binding: 3, resource: resources.coarseAtlas.createView() },
+        { binding: 4, resource: { buffer: rays, size: count * GI_WORLD_TRACE_RAY_BYTES } },
+        { binding: 5, resource: { buffer: hits, size: count * GI_WORLD_TRACE_HIT_BYTES } },
+      ],
+    });
+    const pass = command.gpu_encoder.beginComputePass({ label: "GI world trace batch" });
+    pass.setPipeline(this.pipeline);
+    pass.setBindGroup(0, group);
+    pass.dispatchWorkgroups(Math.ceil(count / GI_WORLD_TRACE_WORKGROUP));
+    pass.end();
+  }
+}

@@ -179,6 +179,49 @@ export class GiSceneQuery extends GiGpuOwner {
     return { top: this.top, limits: this.limits, instances: this.source.sourceSnapshot, transforms: this.source.records };
   }
 
+  /** Builds the retained directory heap, leaf index and top-level BVH (`gi_top`) exactly
+   * once, if not already built. Previously only ever ran as a side effect of the first
+   * `encode()` call per instance; a consumer that never calls `encode()` (e.g. the World
+   * SDF compose candidate gather, G1 step 2/3) needs the top-level BVH without issuing any
+   * ray batch, so this is now its own idempotent entry point. `encode()` calls it too. */
+  ensureTopLevelBuilt(command: GPUCommandContext): void {
+    if (this.built) {
+      return;
+    }
+    if (this.buildCommand !== null && this.buildCommand !== command) {
+      throw new Error("GI query directories have an unsubmitted producer");
+    }
+    if (this.buildCommand !== null) {
+      return;
+    }
+    this.buildCommand = command;
+    for (const copy of this.index.copies) {
+      command.copyBufferToBuffer(copy.buffer, 0, this.directories, copy.offset, copy.buffer.size);
+    }
+    const pass = command.gpu_encoder.beginComputePass({ label: "GI build instance index" });
+    pass.setPipeline(this.buildTop);
+    pass.setBindGroup(0, this.topResources);
+    pass.dispatchWorkgroups(1);
+    pass.setPipeline(this.refit);
+    pass.setBindGroup(0, this.refitResources);
+    pass.dispatchWorkgroups(1);
+    pass.end();
+    if (this.cached !== undefined) {
+      const build = command.gpu_encoder.beginComputePass({ label: "GI decode retained leaf positions" });
+      build.setPipeline(this.cached[0]);
+      for (const segment of this.triangleBuild) {
+        build.setBindGroup(0, segment.group);
+        build.dispatchWorkgroups(segment.rows);
+      }
+      build.end();
+    }
+    command.observeSubmission({
+      submitted: () => { this.buildCommand = null; this.built = true; },
+      aborted: () => { this.buildCommand = null; },
+      failed: () => { this.buildCommand = null; },
+    });
+  }
+
   encode(command: GPUCommandContext, rays: GPUBuffer, hits: GPUBuffer, count: number, rayOffset = 0, hitOffset = 0,
     timestampWrites?: GPUComputePassTimestampWrites): void {
     if (count === 0) {
@@ -192,39 +235,7 @@ export class GiSceneQuery extends GiGpuOwner {
       throw new RangeError("GI scene query batch exceeds its active publication or buffer range");
     }
     this.observe(command);
-    if (!this.built) {
-      if (this.buildCommand !== null && this.buildCommand !== command) {
-        throw new Error("GI query directories have an unsubmitted producer");
-      }
-      if (this.buildCommand === null) {
-        this.buildCommand = command;
-        for (const copy of this.index.copies) {
-          command.copyBufferToBuffer(copy.buffer, 0, this.directories, copy.offset, copy.buffer.size);
-        }
-        const pass = command.gpu_encoder.beginComputePass({ label: "GI build instance index" });
-        pass.setPipeline(this.buildTop);
-        pass.setBindGroup(0, this.topResources);
-        pass.dispatchWorkgroups(1);
-        pass.setPipeline(this.refit);
-        pass.setBindGroup(0, this.refitResources);
-        pass.dispatchWorkgroups(1);
-        pass.end();
-        if (this.cached !== undefined) {
-          const build = command.gpu_encoder.beginComputePass({ label: "GI decode retained leaf positions" });
-          build.setPipeline(this.cached[0]);
-          for (const segment of this.triangleBuild) {
-            build.setBindGroup(0, segment.group);
-            build.dispatchWorkgroups(segment.rows);
-          }
-          build.end();
-        }
-        command.observeSubmission({
-          submitted: () => { this.buildCommand = null; this.built = true; },
-          aborted: () => { this.buildCommand = null; },
-          failed: () => { this.buildCommand = null; },
-        });
-      }
-    }
+    this.ensureTopLevelBuilt(command);
     const buffers = [...this.leases[0]!.banks, this.directories, this.nodes, this.assets,
       this.source.sourceSnapshot, this.source.records, this.top];
     const pipeline = this.cached?.[1] ?? this.pipeline;

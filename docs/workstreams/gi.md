@@ -17,7 +17,7 @@ verifies:
 
 - **路线已换，2026-11-28 用户批准。** GI 从"体积辐照场（B1）"改为"屏幕 probe 最终收集 + 世界表面辐亮度缓存 + 稀疏 SDF 追踪"。B0/B1 的设计、工作线、日志和实测已归档到 `docs/history/`（见[决策记录](#决策记录)）。
 - **代码现状。** B1 旧链（`GiWorldField`/`GiViewGather` 及其 shader、oracle、单测）已删除；`GiRenderer` 已跟上，World 不再驱动旧场，View 永久输出中性产品（画面等同 IBL）。`GiSceneLease`/`GiSceneMaterials` 原样保留复用；`GiChangeSources`（锚点 A1 的变化源分判定）已接入，暂无消费者。未提交的 R1–R5 改动已丢弃，补丁备份在 `.local/validation/gi-b1/discarded-r1-r5/r1-r5.patch`。
-- **G1 · World 光照层，进行中（完成第1-2步）。** 第3–5步（世界SDF追踪、表面缓存、新 oracle+lab+首测校准）未动工。**已知缺口**：`gi_top` 顶层BVH尚未被任何消费者触发构建，世界SDF合成目前读到全零索引，合成结果恒为"无邻近表面"——第3步接追踪前必须解决。详见[日志](gi-log.md) 2026-11-28 "G1 第2步"条目。
+- **G1 · World 光照层，进行中（完成第1-3步，合成场景实机已验证）。** 第4-5步（表面缓存、gi-surface-cache oracle、Sponza World统计lab、首测校准）未动工。追踪kernel `gi_world_trace` 已在真实GPU上用合成解析盒场景验证通过（分类正确率/|Δt|精度/法线正确率均100%），但**不等同于**设计§6.1集中验收表第2条要求的"约500条射线+Sponza cooked资产实例"那一版，第5步仍需补齐。**实机验证中发现世界SDF图集格式从设计的 `r8unorm`/实现的 `r8uint` 改为 `r32uint`（核心WebGPU不支持单通道8位存储纹理），显存代价4倍于设计预算**，设计§4.1待G1收尾时更新。详见[日志](gi-log.md) 2026-11-28 "G1 第3步"条目。
 
 ## 模块表
 

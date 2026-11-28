@@ -125,11 +125,15 @@ export class GiWorldSdf {
     const usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
     const texture = (label: string): GPUTexture => {
       const [width, height, depth] = atlasDimensions(GI_WORLD_SDF_TABLE_SLOTS);
-      const value = device.createTexture({ label, size: [width, height, depth], format: "r8uint",
+      // r32uint, not r8uint (real-hardware gap found by G1 step 3's gi-sdf-trace oracle;
+      // see gi_world_sdf.ts's file header, simplification 3): r8uint cannot bind as a
+      // writable storage texture in core WebGPU. 4x memory vs. the design's 8 MiB/level
+      // estimate; only the low byte of each texel is meaningful.
+      const value = device.createTexture({ label, size: [width, height, depth], format: "r32uint", dimension: "3d",
         usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING });
       if (accounting !== undefined) {
         this.handles.push(accounting.created({ kind: "texture", category: "resident", owner: "GI/world SDF", label,
-          bytes: width * height * depth }, value));
+          bytes: width * height * depth * 4 }, value));
       }
       return value;
     };
@@ -159,6 +163,13 @@ export class GiWorldSdf {
       (this.directory?.bytes ?? 0);
   }
 
+  /** Read-only page tables + atlases for an external tracer (G1 step 3's GiWorldTrace;
+   * the `gi-sdf-trace` oracle). The tracer never writes these — only compose() does. */
+  get tracingResources(): { readonly fineTable: GPUBuffer; readonly coarseTable: GPUBuffer;
+    readonly fineAtlas: GPUTexture; readonly coarseAtlas: GPUTexture } {
+    return { fineTable: this.fineTable, coarseTable: this.coarseTable, fineAtlas: this.fineAtlas, coarseAtlas: this.coarseAtlas };
+  }
+
   /**
    * Advances the per-generation asset directory (rebuilt only when the lease generation's
    * serial changes — the directory is immutable for a generation, matching anchor A5's
@@ -170,8 +181,7 @@ export class GiWorldSdf {
    */
   compose(command: GPUCommandContext, generation: GiSceneGeneration,
     products: readonly VirtualGeometryResidency[],
-    cameraWorld: readonly [number, number, number],
-    candidates: { readonly top: GPUBuffer; readonly limits: GPUBuffer; readonly instances: GPUBuffer; readonly transforms: GPUBuffer }): void {
+    cameraWorld: readonly [number, number, number]): void {
     if (this.stopped) return;
     if (generation.source.count > GI_SCENE_INSTANCE_LIMIT) {
       // The shared top-level index (GiSceneQuery.ts) silently caps its leaf count at
@@ -180,6 +190,11 @@ export class GiWorldSdf {
       this.instanceOverflowGenerations++;
       return;
     }
+    // Fixes the G1 step 2 known gap: gi_top is only actually built as a side effect of a
+    // ray batch through GiSceneQuery.encode(). Nothing calls encode() yet (G2/G3 are not
+    // wired), so without this the compose kernel's candidate gather always read a
+    // zero-initialised gi_top and found no candidates. Idempotent — a no-op once built.
+    generation.query.ensureTopLevelBuilt(command);
     if (this.directoryGeneration !== generation.serial && this.directoryPending === null) {
       // Pairing simplification (flagged, not verified against reordering): GiSceneGeneration
       // does not expose which VirtualGeometryResidency each retained lease came from, so this
@@ -228,6 +243,7 @@ export class GiWorldSdf {
     this.device.queue.writeBuffer(this.fineTable, 0, this.fineTableLocal);
     this.device.queue.writeBuffer(this.coarseTable, 0, this.coarseTableLocal);
 
+    const candidates = generation.query.topLevelCandidates;
     const group = this.device.createBindGroup({
       layout: this.pipeline.getBindGroupLayout(0),
       entries: [

@@ -383,10 +383,10 @@ export class GiRenderer {
         });
         void events;
         this.lastChangeCounters = this.changeSources.counters;
-        // G1 step 2: compose world SDF tiles. Pure construction — no consumer reads the
-        // result yet (G1 steps 3-4), and `frame.active` stays false regardless.
-        this.worldSdf?.compose(command, generation, input.products, view?.camera ?? [0, 0, 0],
-          generation.query.topLevelCandidates);
+        // G1 step 2/3: compose world SDF tiles (gi_top build is forced inside compose()
+        // now — step 3 fixed the known gap where nothing called GiSceneQuery.encode()).
+        // Pure construction — no consumer reads the result yet, frame.active stays false.
+        this.worldSdf?.compose(command, generation, input.products, view?.camera ?? [0, 0, 0]);
       }
     }
     // frame.active is always false until G2: no View-side GI work is encoded.

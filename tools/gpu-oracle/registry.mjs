@@ -11,6 +11,13 @@
 
 const entries = [
   Object.freeze({
+    name: "gi-sdf-trace",
+    file: "engine/tests/oracle/gi-sdf-trace-gpu.mjs",
+    entry: "runGiSdfTraceGpu",
+    timeoutMs: 60000,
+    description: "G1 step 3: gi_world_trace (shared World SDF tracer) vs. exact analytic ray/box intersection on a synthetic field."
+  }),
+  Object.freeze({
     name: "gi-b1-scene-query",
     file: "engine/tests/oracle/gi-b1-scene-query-gpu.mjs",
     entry: "runGiB1SceneQueryGpu",
