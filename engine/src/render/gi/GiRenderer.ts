@@ -12,6 +12,7 @@ import type { GlobalIlluminationSettings } from "./GlobalIlluminationSettings.js
 import { GiChangeSources, type GiChangeCounters } from "./GiChangeSources.js";
 import { GiSceneLease } from "./GiSceneLease.js";
 import { GiSceneMaterials } from "./GiSceneMaterials.js";
+import { GiWorldSdf } from "./GiWorldSdf.js";
 
 export interface GiRendererFrameInput {
   readonly command: GPUCommandContext;
@@ -95,6 +96,10 @@ export class GiRenderer {
   /** Query VT channel for VT-sampled GI materials: prepared once, demand held until retire. */
   private queryDemandPending: Promise<void> | null = null;
   private releaseQueryDemand: (() => void) | null = null;
+  /** G1 step 2: world sparse SDF composition owner. Created lazily once the device is
+   * known; composes tiles but is never read by anything (G1 steps 3-4 are not built). */
+  private worldSdf: GiWorldSdf | null = null;
+  private worldSdfPending: Promise<void> | null = null;
   private readonly handles: ResourceHandle[] = [];
   private encodedSerial = -1;
   /** Per-change-source keys (anchor A1); replaces the old single merged epoch key. */
@@ -259,6 +264,12 @@ export class GiRenderer {
     const device = this.graphics.device;
     const accounting = this.graphics.resource_accounting;
     this.lease ??= new GiSceneLease(device, this.graphics.gpu_scene, accounting, this.streaming);
+    if (this.worldSdf === null && this.worldSdfPending === null) {
+      this.worldSdfPending = GiWorldSdf.create(device, accounting).then((owner) => {
+        if (this.stopped) { void owner.retire(); return; }
+        this.worldSdf = owner;
+      }, (error) => { this.failure = error; }).finally(() => { this.worldSdfPending = null; });
+    }
     const native = input.runtime.nativeMaterials;
     const revision = native?.revision ?? 0;
     const identity = native?.identity ?? -1;
@@ -372,6 +383,10 @@ export class GiRenderer {
         });
         void events;
         this.lastChangeCounters = this.changeSources.counters;
+        // G1 step 2: compose world SDF tiles. Pure construction — no consumer reads the
+        // result yet (G1 steps 3-4), and `frame.active` stays false regardless.
+        this.worldSdf?.compose(command, generation, input.products, view?.camera ?? [0, 0, 0],
+          generation.query.topLevelCandidates);
       }
     }
     // frame.active is always false until G2: no View-side GI work is encoded.
@@ -412,7 +427,9 @@ export class GiRenderer {
       viewSnapshot: false,
       viewSerial: -1,
       // Anchor A1 change-source counters (diagnostics; no GI consumer yet).
-      changeCounters: this.lastChangeCounters
+      changeCounters: this.lastChangeCounters,
+      // G1 step 2 diagnostics (world SDF composition; see GiWorldSdf.diagnostics for detail).
+      worldSdf: this.worldSdf?.diagnostics ?? null
     });
   }
 
@@ -427,10 +444,11 @@ export class GiRenderer {
     if (this.stopped) return;
     this.stopped = true;
     for (const view of [...this.views.keys()]) this.retireView(view);
-    const lease = this.lease, materials = this.materialsOwner, materialLease = this.materialLease;
+    const lease = this.lease, materials = this.materialsOwner, materialLease = this.materialLease, worldSdf = this.worldSdf;
     this.lease = null;
     this.materialsOwner = null;
     this.materialLease = null;
+    this.worldSdf = null;
     const releaseQueryDemand = this.releaseQueryDemand;
     this.releaseQueryDemand = null;
     // Owners replaced but not yet released go with the owner, after the same fence.
@@ -445,6 +463,7 @@ export class GiRenderer {
       await lease?.retire();
       await materials?.retire();
       materialLease?.release();
+      await worldSdf?.retire();
       this.neutral.destroy();
       for (const handle of this.handles) this.graphics.resource_accounting.destroyed(handle);
     };

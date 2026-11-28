@@ -1,0 +1,54 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { giWorldSdfPageCoord, giWorldSdfRingSlot, giWorldSdfScrollRequests } from "../../.test-dist/render/gi/GiWorldSdf.js";
+
+// G1 step 2 (world SDF composition): pure CPU ring/page-coordinate logic, no GPU involved.
+
+test("giWorldSdfPageCoord: fine (0.1 m voxel, 0.7 m page span) and coarse (0.4 m voxel, 2.8 m page span)", () => {
+  assert.deepEqual(giWorldSdfPageCoord([0, 0, 0], 0), [0, 0, 0]);
+  assert.deepEqual(giWorldSdfPageCoord([0.69, 0, 0], 0), [0, 0, 0]);
+  assert.deepEqual(giWorldSdfPageCoord([0.71, 0, 0], 0), [1, 0, 0]);
+  assert.deepEqual(giWorldSdfPageCoord([-0.01, 0, 0], 0), [-1, 0, 0], "floor division toward negative infinity");
+  assert.deepEqual(giWorldSdfPageCoord([2.79, 0, 0], 1), [0, 0, 0]);
+  assert.deepEqual(giWorldSdfPageCoord([2.81, 0, 0], 1), [1, 0, 0]);
+});
+
+test("giWorldSdfRingSlot: wraps toroidally and is always within [0, dim^3)", () => {
+  const dim = 23;
+  assert.equal(giWorldSdfRingSlot([0, 0, 0], dim), 0);
+  const wrapped = giWorldSdfRingSlot([dim, 0, 0], dim);
+  assert.equal(wrapped, giWorldSdfRingSlot([0, 0, 0], dim), "a full period returns to the same slot");
+  const negative = giWorldSdfRingSlot([-1, -1, -1], dim);
+  assert.ok(negative >= 0 && negative < dim ** 3, "negative coordinates still land in range");
+  assert.equal(negative, giWorldSdfRingSlot([dim - 1, dim - 1, dim - 1], dim));
+});
+
+test("giWorldSdfScrollRequests: cold start requests the full dim^3 window", () => {
+  const dim = 5;
+  const requests = giWorldSdfScrollRequests(null, [0, 0, 0], dim);
+  assert.equal(requests.length, dim ** 3);
+  // Every coordinate in [-2, 2]^3 (half = 2 for dim 5) must be present exactly once.
+  const seen = new Set(requests.map((r) => r.join(",")));
+  assert.equal(seen.size, dim ** 3, "no duplicate requests");
+  assert.ok(seen.has("-2,-2,-2") && seen.has("2,2,2"));
+});
+
+test("giWorldSdfScrollRequests: a one-axis shift by one page requests exactly one new shell", () => {
+  const dim = 5; // half = 2, window covers [-2, 2] per axis
+  const requests = giWorldSdfScrollRequests([0, 0, 0], [1, 0, 0], dim);
+  // New window is x in [-1, 3]; old window was x in [-2, 2]. Only x == 3 is new (one 5x5 shell).
+  assert.equal(requests.length, dim * dim);
+  assert.ok(requests.every((r) => r[0] === 3));
+});
+
+test("giWorldSdfScrollRequests: no movement requests nothing", () => {
+  const dim = 7;
+  assert.equal(giWorldSdfScrollRequests([4, -3, 2], [4, -3, 2], dim).length, 0);
+});
+
+test("giWorldSdfScrollRequests: a full-size jump (lease regeneration) requests the whole window again", () => {
+  const dim = 3;
+  const previous = [0, 0, 0];
+  const next = [100, 100, 100]; // far enough that no overlap remains
+  assert.equal(giWorldSdfScrollRequests(previous, next, dim).length, dim ** 3);
+});

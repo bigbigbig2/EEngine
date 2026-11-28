@@ -171,6 +171,14 @@ export class GiSceneQuery extends GiGpuOwner {
     return this.source;
   }
 
+  /** Read-only top-level BVH and instance records for an external box-overlap candidate
+   * gather (World SDF composition, G1 step 2). Same buffers the retired empty-space
+   * certify kernel once read; this is the only consumer today. */
+  get topLevelCandidates(): { readonly top: GPUBuffer; readonly limits: GPUBuffer; readonly instances: GPUBuffer;
+    readonly transforms: GPUBuffer } {
+    return { top: this.top, limits: this.limits, instances: this.source.sourceSnapshot, transforms: this.source.records };
+  }
+
   encode(command: GPUCommandContext, rays: GPUBuffer, hits: GPUBuffer, count: number, rayOffset = 0, hitOffset = 0,
     timestampWrites?: GPUComputePassTimestampWrites): void {
     if (count === 0) {

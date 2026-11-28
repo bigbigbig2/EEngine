@@ -32,3 +32,13 @@ verifies:
 - 删除 `engine/tests/contract/gi-renderer-capacity.test.mjs`：整份断言基于 B1 后台编译 field/gather pipeline 失败的语义，G1 退役后不再适用；"后台 owner 创建失败只从下一帧 prepareFrame 抛一次"这条断言值得在 `GiSceneMaterials` 创建失败场景下重建，留给后续。
 - 512 实例上限显式诊断：**未做**——它属于 SDF 合成（第2步）对 `gi_query_top` 的消费方式，合成代码不存在，暂不能落地；`GiSceneQuery.ts:90` 目前仍是静默截断。
 - 验证：`npx tsc --noEmit -p engine` 确认 `render/gi`、`shaders/gi` 零新增错误（仓库基线原有 ~203 条 lib.dom 版本错误，与本次无关，未处理）。未跑 GPU oracle（`gi-b1-lifecycle`/`gi-sun-bounce`/`gi-screen-motion`/`gi-quality` 等仍引用旧 `GiRenderer` 行为，预期失败，留给 G1 第5步随新 oracle 迁移处理）。
+
+## 2026-11-28 · G1 第2步（资产页池与合成）：构建完成，有一个待修的已知缺口
+
+- 代码：新增 `GiAssetDistance.giBuildWorldSdfAssetDirectory`（mip0+mip2 资产 SDF 索引/页缓冲，独立于共享 `gi_assets` 表的自有有序目录，按 `gi_query_asset` 同一键空间排序，二分查找同构）；新增 `shaders/gi/gi_world_sdf.ts`（合成 kernel `gi_world_sdf_compose`，8×8×8 工作组=1 瓦片=1 mesh SDF 砖）与 `render/gi/GiWorldSdf.ts`（两级环形页表 fine/coarse，各 23³、独立图集区域、每帧 ≤256 瓦片合成预算、512 实例上限显式诊断，锚点 A8 形变体排除）。`GiSceneQuery` 新增只读 `topLevelCandidates` 访问器复用顶层 BVH。`GiRenderer` 接入 `GiWorldSdf` 的创建与每帧 `compose()` 调用；`frame.active` 仍恒为 false，无可见产出。
+- 三条已标注的刻意简化（详见 `gi_world_sdf.ts` 文件头）：①图集按 level 独立分配（非共享 16k 瓦片池，无需跨级 LRU）；②资产局部采样复用现有 `gi_distance_lower_bound` 保守最近邻查找，未实现真正三线性；③图集格式为 `r8uint`（WebGPU 核心可写存储纹理格式）而非设计文字的 `r8unorm`，追踪阶段（第3步）需手动插值或另加 blit。
+- **已知缺口（非简化，第3步前必须修）：** `gi_top` 顶层 BVH 只在 `GiSceneQuery.encode()` 首次调用时才真正构建；目前没有任何消费者调用它，候选收集永远读到全零索引、永远找不到候选实例，合成结果恒为"无邻近表面"。今天无影响（没有消费者读图集），但第3步接追踪前必须解决（强制一次 1 射线 `encode()`，或让 `GiSceneLease`/`GiSceneQuery` 独立触发构建）。
+- 512 实例上限：已在 `GiWorldSdf.compose()` 落地为显式诊断（`instanceOverflowGenerations` 计数，超限时整代跳过合成，不消费被截断的顶层索引）。
+- 资产目录的 product/lease 配对：按当前帧 `products` 数组与 `generation.leases` 按下标配对（`GiSceneGeneration` 未暴露显式配对），长度不符时跳过本帧重建而不是猜测——已标注风险，未验证乱序场景。
+- 新增单测 `gi-world-sdf-scroll.test.mjs`（6 个纯 CPU 逻辑用例：页坐标换算、环形取模、滚动请求的 shell 差集），`node tools/test-node.mjs --strict` 全过；`npx tsc --noEmit -p engine` 确认 `render/gi`/`shaders/gi` 零新增错误类别（新增的 2 条属于已有的 lib.dom 版本已知差异，与既有 6 条同类）。
+- 未跑：任何 GPU oracle（本步不涉及正确性验收，设计文档原文）。

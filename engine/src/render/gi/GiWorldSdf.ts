@@ -1,0 +1,277 @@
+import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
+import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
+import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
+import type { VirtualGeometryResidency } from "../../gpu/VirtualGeometryResidency.js";
+import {
+  giWorldSdfComposeWgsl, GI_WORLD_SDF_ATLAS_GRID, GI_WORLD_SDF_B_COMPOSE, GI_WORLD_SDF_K_COMPOSE,
+  GI_WORLD_SDF_PAGE_UNKNOWN, GI_WORLD_SDF_REQUEST_WORDS, GI_WORLD_SDF_TABLE_DIM,
+  GI_WORLD_SDF_TABLE_SLOTS, GI_WORLD_SDF_TILE_BRIXELS, GI_WORLD_SDF_WORKGROUP,
+} from "../../shaders/gi/gi_world_sdf.js";
+import { giBuildWorldSdfAssetDirectory, type GiWorldSdfAssetDirectory } from "./GiAssetDistance.js";
+import { GI_SCENE_INSTANCE_LIMIT } from "../../shaders/gi/gi_scene_query.js";
+import type { GiSceneGeneration } from "./GiSceneLease.js";
+
+/** Page span (world metres spanned by one tile) per level: 7 sample intervals (the mesh
+ * SDF brick span) times that level's voxel size. */
+const VOXEL_SIZE: readonly [number, number] = [0.1, 0.4];
+const TILE_SPAN = 7;
+const PAGE_SPAN: readonly [number, number] = [VOXEL_SIZE[0] * TILE_SPAN, VOXEL_SIZE[1] * TILE_SPAN];
+
+export type GiWorldSdfPageCoord = readonly [number, number, number];
+
+/** Integer page coordinate containing `worldPosition` for `level`'s page span. Exported
+ * for the scroll-request unit tests. */
+export function giWorldSdfPageCoord(worldPosition: readonly [number, number, number], level: 0 | 1): GiWorldSdfPageCoord {
+  const span = PAGE_SPAN[level];
+  return [Math.floor(worldPosition[0] / span), Math.floor(worldPosition[1] / span), Math.floor(worldPosition[2] / span)];
+}
+
+/**
+ * Pure ring-scroll logic (no GPU, no allocation): the page coordinates that are inside the
+ * `dim`^3 window centred at `next` but were NOT inside the window centred at `previous`
+ * (same `dim`). `previous === null` (cold start / lease regeneration) means "everything in
+ * `next`'s window is new". Exported standalone so it can be unit-tested without a device.
+ */
+export function giWorldSdfScrollRequests(previous: GiWorldSdfPageCoord | null, next: GiWorldSdfPageCoord,
+  dim: number): GiWorldSdfPageCoord[] {
+  const half = Math.floor(dim / 2);
+  const requests: GiWorldSdfPageCoord[] = [];
+  for (let dz = -half; dz <= dim - 1 - half; dz++) {
+    for (let dy = -half; dy <= dim - 1 - half; dy++) {
+      for (let dx = -half; dx <= dim - 1 - half; dx++) {
+        const coord: GiWorldSdfPageCoord = [next[0] + dx, next[1] + dy, next[2] + dz];
+        const inPrevious = previous !== null &&
+          Math.abs(coord[0] - previous[0]) <= half && Math.abs(coord[1] - previous[1]) <= half &&
+          Math.abs(coord[2] - previous[2]) <= half;
+        if (!inPrevious) {
+          requests.push(coord);
+        }
+      }
+    }
+  }
+  return requests;
+}
+
+/** Toroidal ring-table slot for a page coordinate (Euclidean mod, always in [0, dim)). */
+export function giWorldSdfRingSlot(coord: GiWorldSdfPageCoord, dim: number): number {
+  const wrap = (v: number) => ((v % dim) + dim) % dim;
+  return (wrap(coord[2]) * dim + wrap(coord[1])) * dim + wrap(coord[0]);
+}
+
+function atlasDimensions(slots: number): readonly [number, number, number] {
+  const layer = GI_WORLD_SDF_ATLAS_GRID * GI_WORLD_SDF_ATLAS_GRID;
+  const depth = Math.ceil(slots / layer);
+  return [GI_WORLD_SDF_ATLAS_GRID * GI_WORLD_SDF_TILE_BRIXELS, GI_WORLD_SDF_ATLAS_GRID * GI_WORLD_SDF_TILE_BRIXELS,
+    depth * GI_WORLD_SDF_TILE_BRIXELS];
+}
+
+interface Pipelines {
+  readonly compose: GPUComputePipeline;
+}
+const pipelines = new WeakMap<GPUDevice, Promise<Pipelines>>();
+
+async function compile(device: GPUDevice): Promise<Pipelines> {
+  let pending = pipelines.get(device);
+  if (pending === undefined) {
+    const module = device.createShaderModule({ label: "GI world SDF compose", code: giWorldSdfComposeWgsl() });
+    const compileQueue = PipelineCompilationQueue.forDevice(device);
+    pending = compileQueue.run(() => device.createComputePipelineAsync({ label: "GI world SDF compose", layout: "auto",
+      compute: { module, entryPoint: "gi_world_sdf_compose" } }), "GI/world SDF compose").then((compose) => ({ compose }));
+    pipelines.set(device, pending);
+    void pending.catch(() => { pipelines.delete(device); });
+  }
+  return pending;
+}
+
+/**
+ * G1 step 2 owner: world sparse SDF composition. Builds the per-generation asset
+ * directory (mip 0 + mip 2), maintains two independent ring page tables (fine/coarse) and
+ * their dedicated atlas regions, and composes up to `GI_WORLD_SDF_B_COMPOSE` tiles per
+ * frame from newly-scrolled-in page requests. Not wired to any tracer or visible output
+ * yet (G1 steps 3-4): `GiRenderer.encode` calls `compose()` purely to build and exercise
+ * this subsystem; `frame.active` stays false regardless.
+ *
+ * See `gi_world_sdf.ts`'s file header for the three deliberate, explicitly flagged
+ * simplifications (dedicated non-shared atlas per level; conservative-nearest instead of
+ * trilinear asset sampling; `r8uint` instead of `r8unorm` atlas format).
+ */
+export class GiWorldSdf {
+  private readonly device: GPUDevice;
+  private readonly handles: ResourceHandle[] = [];
+  private readonly fineTable: GPUBuffer;
+  private readonly coarseTable: GPUBuffer;
+  private readonly fineAtlas: GPUTexture;
+  private readonly coarseAtlas: GPUTexture;
+  private readonly requests: GPUBuffer;
+  private readonly fineTableLocal: Uint32Array<ArrayBuffer>;
+  private readonly coarseTableLocal: Uint32Array<ArrayBuffer>;
+  private directory: GiWorldSdfAssetDirectory | null = null;
+  private directoryGeneration = -1;
+  private directoryPending: Promise<void> | null = null;
+  private previousOrigin: readonly [GiWorldSdfPageCoord | null, GiWorldSdfPageCoord | null] = [null, null];
+  private backlog: { readonly coord: GiWorldSdfPageCoord; readonly level: 0 | 1 }[] = [];
+  private pipeline: GPUComputePipeline | null = null;
+  private pipelinePending: Promise<void> | null = null;
+  private stopped = false;
+  /** Set when a generation's true instance count exceeds `GI_SCENE_INSTANCE_LIMIT`: the
+   * shared top-level index silently truncates past that point (GiSceneQuery.ts), so
+   * composition refuses to trust it rather than silently building from a truncated
+   * index (design §6.3 "G1 已知局限"). Composing resumes once the count drops back down. */
+  instanceOverflowGenerations = 0;
+  tilesComposed = 0;
+
+  private constructor(device: GPUDevice, accounting: ResourceAccounting | undefined) {
+    this.device = device;
+    const usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
+    const texture = (label: string): GPUTexture => {
+      const [width, height, depth] = atlasDimensions(GI_WORLD_SDF_TABLE_SLOTS);
+      const value = device.createTexture({ label, size: [width, height, depth], format: "r8uint",
+        usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING });
+      if (accounting !== undefined) {
+        this.handles.push(accounting.created({ kind: "texture", category: "resident", owner: "GI/world SDF", label,
+          bytes: width * height * depth }, value));
+      }
+      return value;
+    };
+    this.fineTable = device.createBuffer({ label: "GI world SDF fine page table", size: GI_WORLD_SDF_TABLE_SLOTS * 4, usage });
+    this.coarseTable = device.createBuffer({ label: "GI world SDF coarse page table", size: GI_WORLD_SDF_TABLE_SLOTS * 4, usage });
+    this.fineAtlas = texture("GI/world SDF fine atlas");
+    this.coarseAtlas = texture("GI/world SDF coarse atlas");
+    this.requests = device.createBuffer({ label: "GI world SDF requests",
+      size: GI_WORLD_SDF_B_COMPOSE * GI_WORLD_SDF_REQUEST_WORDS * 4, usage });
+    this.fineTableLocal = new Uint32Array(GI_WORLD_SDF_TABLE_SLOTS).fill(GI_WORLD_SDF_PAGE_UNKNOWN);
+    this.coarseTableLocal = new Uint32Array(GI_WORLD_SDF_TABLE_SLOTS).fill(GI_WORLD_SDF_PAGE_UNKNOWN);
+    device.queue.writeBuffer(this.fineTable, 0, this.fineTableLocal);
+    device.queue.writeBuffer(this.coarseTable, 0, this.coarseTableLocal);
+  }
+
+  static async create(device: GPUDevice, accounting?: ResourceAccounting): Promise<GiWorldSdf> {
+    const owner = new GiWorldSdf(device, accounting);
+    owner.pipelinePending = compile(device).then((pipelines) => {
+      if (owner.stopped) return;
+      owner.pipeline = pipelines.compose;
+    }, () => undefined).finally(() => { owner.pipelinePending = null; });
+    return owner;
+  }
+
+  get byteLength(): number {
+    return this.fineTable.size + this.coarseTable.size + this.requests.size +
+      (this.directory?.bytes ?? 0);
+  }
+
+  /**
+   * Advances the per-generation asset directory (rebuilt only when the lease generation's
+   * serial changes — the directory is immutable for a generation, matching anchor A5's
+   * "每 serial 一次 World"), refreshes the ring windows from `cameraWorld`, drains up to
+   * `GI_WORLD_SDF_B_COMPOSE` backlog requests this frame, and dispatches the compose
+   * kernel for them. No-op while the asset directory or compose pipeline is still
+   * compiling, or when the generation's real instance count exceeds the shared top-level
+   * index's admitted capacity.
+   */
+  compose(command: GPUCommandContext, generation: GiSceneGeneration,
+    products: readonly VirtualGeometryResidency[],
+    cameraWorld: readonly [number, number, number],
+    candidates: { readonly top: GPUBuffer; readonly limits: GPUBuffer; readonly instances: GPUBuffer; readonly transforms: GPUBuffer }): void {
+    if (this.stopped) return;
+    if (generation.source.count > GI_SCENE_INSTANCE_LIMIT) {
+      // The shared top-level index (GiSceneQuery.ts) silently caps its leaf count at
+      // GI_SCENE_INSTANCE_LIMIT; composing from it here would silently drop instances
+      // from the world SDF. Refuse loudly instead (design §6.3 "G1 已知局限").
+      this.instanceOverflowGenerations++;
+      return;
+    }
+    if (this.directoryGeneration !== generation.serial && this.directoryPending === null) {
+      // Pairing simplification (flagged, not verified against reordering): GiSceneGeneration
+      // does not expose which VirtualGeometryResidency each retained lease came from, so this
+      // zips the current frame's `products` with `generation.leases` by index — the same
+      // order GiSceneLease.tryBuild() itself built `leases` in, from whatever `products` list
+      // was current when that generation's window was opened. A length mismatch (the
+      // products list changed shape since) skips the rebuild this frame rather than guess.
+      if (products.length === generation.leases.length) {
+        const paired = products.map((product, index) => ({ product, lease: generation.leases[index]! }));
+        this.directoryPending = giBuildWorldSdfAssetDirectory(this.device, paired, 48 * 1024 * 1024).then((directory) => {
+          if (this.stopped) { directory.destroy(); return; }
+          this.directory?.destroy();
+          this.directory = directory;
+          this.directoryGeneration = generation.serial;
+          // A new generation's geometry may differ from what the ring tables already hold:
+          // force a full re-request of both windows next frame (conservative, matches G1's
+          // "G1 已知局限": any content change clears, this directory rebuild is one of them).
+          this.previousOrigin = [null, null];
+        }, () => undefined).finally(() => { this.directoryPending = null; });
+      }
+    }
+    if (this.directory === null || this.pipeline === null) return;
+
+    for (let level = 0 as 0 | 1; level < 2; level++) {
+      const origin = giWorldSdfPageCoord(cameraWorld, level);
+      const previous = this.previousOrigin[level];
+      if (previous === null || previous[0] !== origin[0] || previous[1] !== origin[1] || previous[2] !== origin[2]) {
+        for (const coord of giWorldSdfScrollRequests(previous, origin, GI_WORLD_SDF_TABLE_DIM)) {
+          this.backlog.push({ coord, level });
+        }
+        this.previousOrigin = level === 0 ? [origin, this.previousOrigin[1]] : [this.previousOrigin[0], origin];
+      }
+    }
+    if (this.backlog.length === 0) return;
+
+    const batch = this.backlog.splice(0, GI_WORLD_SDF_B_COMPOSE);
+    const words = new Uint32Array(batch.length * GI_WORLD_SDF_REQUEST_WORDS);
+    const table = [this.fineTableLocal, this.coarseTableLocal] as const;
+    for (const [at, request] of batch.entries()) {
+      const slot = giWorldSdfRingSlot(request.coord, GI_WORLD_SDF_TABLE_DIM);
+      table[request.level][slot] = slot; // 1:1 page-table-slot <-> atlas-tile-slot (file header, simplification 1)
+      words.set([request.coord[0], request.coord[1], request.coord[2], request.level, slot, 0, 0, 0],
+        at * GI_WORLD_SDF_REQUEST_WORDS);
+    }
+    this.device.queue.writeBuffer(this.requests, 0, words);
+    this.device.queue.writeBuffer(this.fineTable, 0, this.fineTableLocal);
+    this.device.queue.writeBuffer(this.coarseTable, 0, this.coarseTableLocal);
+
+    const group = this.device.createBindGroup({
+      layout: this.pipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: this.requests, size: Math.max(16, words.byteLength) } },
+        { binding: 1, resource: { buffer: this.directory.directory } },
+        { binding: 2, resource: { buffer: this.directory.index } },
+        { binding: 3, resource: { buffer: this.directory.pages } },
+        { binding: 4, resource: { buffer: candidates.top } },
+        { binding: 5, resource: { buffer: candidates.limits } },
+        { binding: 6, resource: { buffer: candidates.instances } },
+        { binding: 7, resource: { buffer: candidates.transforms } },
+        { binding: 8, resource: this.fineAtlas.createView() },
+        { binding: 9, resource: this.coarseAtlas.createView() },
+      ],
+    });
+    const pass = command.gpu_encoder.beginComputePass({ label: "GI world SDF compose" });
+    pass.setPipeline(this.pipeline);
+    pass.setBindGroup(0, group);
+    pass.dispatchWorkgroups(batch.length);
+    pass.end();
+    this.tilesComposed += batch.length;
+  }
+
+  get diagnostics() {
+    return Object.freeze({
+      backlog: this.backlog.length,
+      tilesComposed: this.tilesComposed,
+      instanceOverflowGenerations: this.instanceOverflowGenerations,
+      directoryRows: this.directory?.rows ?? 0,
+    });
+  }
+
+  async retire(): Promise<void> {
+    if (this.stopped) return;
+    this.stopped = true;
+    if (this.pipelinePending !== null) await this.pipelinePending.catch(() => undefined);
+    if (this.directoryPending !== null) await this.directoryPending.catch(() => undefined);
+    this.directory?.destroy();
+    this.fineTable.destroy();
+    this.coarseTable.destroy();
+    this.requests.destroy();
+    this.fineAtlas.destroy();
+    this.coarseAtlas.destroy();
+  }
+}
+
+export { GI_WORLD_SDF_K_COMPOSE, GI_WORLD_SDF_WORKGROUP };

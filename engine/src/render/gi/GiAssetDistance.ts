@@ -11,6 +11,110 @@ import {
 import type { GeometryQueryGeometryLease, VirtualGeometryResidency } from "../../gpu/VirtualGeometryResidency.js";
 import type { GiSceneQueryDistance } from "./GiSceneQuery.js";
 
+/** World SDF asset directory entry (G1 §3.1 "合成"): one row per (lease, local asset),
+ * sorted by the same (product, generation, reference) key `gi_query_asset` already uses,
+ * so the compose kernel's binary search mirrors it exactly without touching the shared
+ * `GiSceneIndex`/`gi_assets` table or its byte layout (kept independent on purpose: that
+ * table is also read by the exact/empty-skip trace kernel and is out of scope here).
+ * Each row carries BOTH mip 0 (fine) and mip 2 (coarse) index/page offsets into one shared
+ * index/page buffer pair; a mip with no usable SDF (masked/blend-excluded, or over the
+ * admitted byte budget) stores `GI_WORLD_SDF_NO_INDEX` in both its words. */
+export const GI_WORLD_SDF_ASSET_ENTRY_WORDS = 8;
+export const GI_WORLD_SDF_NO_INDEX = 0xffffffff;
+
+export interface GiWorldSdfAssetDirectory {
+  /** Sorted rows, `GI_WORLD_SDF_ASSET_ENTRY_WORDS` u32 each: key.xyz (product, generation,
+   * reference), pad, mip0 (indexWords, pageWords), mip2 (indexWords, pageWords). */
+  readonly directory: GPUBuffer;
+  readonly index: GPUBuffer;
+  readonly pages: GPUBuffer;
+  readonly rows: number;
+  readonly bytes: number;
+  destroy(): void;
+}
+
+/** Builds the World SDF asset directory for the leases a GiSceneLease generation retains
+ * (G1 step 2; read-only reuse of `giAssetDistanceMip`/`MeshSdfFormatV1` — never modifies
+ * the asset SDF format or the cooker). Deformable instances are excluded at compose time
+ * per candidate (`dynamic_revision != 0`, anchor A8), not here: this directory is keyed by
+ * asset, not by instance, and the same asset may be referenced by both rigid and deformed
+ * instances. */
+export async function giBuildWorldSdfAssetDirectory(device: GPUDevice,
+  products: readonly { product: VirtualGeometryResidency; lease: GeometryQueryGeometryLease }[], maximumBytes: number,
+  signal?: AbortSignal): Promise<GiWorldSdfAssetDirectory> {
+  const rows: { key: readonly [number, number, number]; mip0: readonly [number, number]; mip2: readonly [number, number] }[] = [];
+  const indices: Uint32Array<ArrayBuffer>[] = [];
+  const pagePlans: { source: Parameters<typeof giAssetDistanceMip>[0]; pages: readonly number[]; at: number }[] = [];
+  // Mip 0 (fine) and mip 2 (coarse) data share one index/page buffer pair but are budgeted
+  // and tracked separately so one mip's assets never starve the other.
+  let indexBytes = 0;
+  let pageBytes = 0;
+  const used: Readonly<Record<0 | 2, { index: number; page: number }>> = { 0: { index: 0, page: 0 }, 2: { index: 0, page: 0 } };
+  const perMipBudget = Math.floor(maximumBytes / 2);
+  for (const { product, lease } of products) {
+    signal?.throwIfAborted();
+    const source = await product.openMeshSdf(signal);
+    if (source === null) {
+      continue;
+    }
+    for (const [local, demand] of lease.cut.assets.entries()) {
+      if (!demand.active || demand.domain !== null) {
+        continue;
+      }
+      const take = (mip: 0 | 2): readonly [number, number] => {
+        const bucket = used[mip];
+        const built = giAssetDistanceMip(source, local, mip, perMipBudget - bucket.index - bucket.page);
+        if (built === null) {
+          return [GI_WORLD_SDF_NO_INDEX, GI_WORLD_SDF_NO_INDEX];
+        }
+        const at: readonly [number, number] = [indexBytes / 4, pageBytes / 4];
+        indices.push(built.index);
+        pagePlans.push({ source, pages: built.pages, at: pageBytes });
+        indexBytes += built.index.byteLength;
+        pageBytes += built.pageBytes;
+        bucket.index += built.index.byteLength;
+        bucket.page += built.pageBytes;
+        return at;
+      };
+      rows.push({ key: [lease.productTableSlot, lease.productGeneration, lease.assetReferenceBegin + local],
+        mip0: take(0), mip2: take(2) });
+    }
+  }
+  rows.sort((left, right) => left.key[0]! - right.key[0]! || left.key[1]! - right.key[1]! || left.key[2]! - right.key[2]!);
+  const directoryWords = new Uint32Array(Math.max(1, rows.length) * GI_WORLD_SDF_ASSET_ENTRY_WORDS);
+  for (const [at, row] of rows.entries()) {
+    directoryWords.set([...row.key, 0, ...row.mip0, ...row.mip2], at * GI_WORLD_SDF_ASSET_ENTRY_WORDS);
+  }
+  const usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
+  const directory = device.createBuffer({ label: "GI world SDF asset directory", size: Math.max(16, directoryWords.byteLength), usage });
+  const index = device.createBuffer({ label: "GI world SDF asset index", size: Math.max(16, indexBytes), usage });
+  const pages = device.createBuffer({ label: "GI world SDF asset pages", size: Math.max(16, pageBytes), usage });
+  try {
+    device.queue.writeBuffer(directory, 0, directoryWords);
+    let at = 0;
+    for (const values of indices) {
+      device.queue.writeBuffer(index, at, values);
+      at += values.byteLength;
+    }
+    for (const plan of pagePlans) {
+      let cursor = plan.at;
+      for (const page of plan.pages) {
+        signal?.throwIfAborted();
+        const payload = await plan.source.readPage(page, signal);
+        device.queue.writeBuffer(pages, cursor, payload.slice());
+        cursor += payload.byteLength;
+      }
+    }
+    return { directory, index, pages, rows: rows.length, bytes: directory.size + index.size + pages.size,
+      destroy() { directory.destroy(); index.destroy(); pages.destroy(); } };
+  } catch (error) {
+    directory.destroy();
+    index.destroy();
+    pages.destroy();
+    throw error;
+  }
+}
+
 export function giAssetDistanceMip(
   source: GeometryMeshSdfSourceV1,
   assetIndex: number,
