@@ -15,8 +15,8 @@ verifies:
     - engine/src/render/passes/EnvironmentResolvePass.ts
     - engine/src/render/environment/WeatherEndpoints.ts
     - engine/src/render/gi/GiRenderer.ts
-    - engine/src/render/gi/GiWorldField.ts
-    - engine/src/render/gi/GiViewGather.ts
+    - engine/src/render/gi/GiWorldSdf.ts
+    - engine/src/render/gi/GiSurfaceCache.ts
     - engine/src/render/depth/NearestDepthPyramid.ts
     - engine/src/render/gi/GlobalIlluminationSettings.ts
 ---
@@ -30,7 +30,7 @@ verifies:
 | **Opaque Directional（V6 M2）** | `OpaqueDirectionalLightPass.ts`、`opaque_directional_light.ts` | 全率单写 `rgba16float`（RGB 太阳+云辐照，A VSM 可见度）；`8×8` 平面广播、`Unlit` 零绑定早退、近景 5→9 / 远景 4-tap VSM 快路径。 |
 | **Local Lights** | `LocalLightWorkGenerator.ts`、`native_local_lighting.ts` | 消费 Scene `LightDatabase` 与最终 Visibility/Depth，生产稀疏 cluster 索引（溢出回退完整同数学求值）。 |
 | **XeGTAO（V6 M5）** | `engine/src/render/ao/*`、`xegtao_*.ts` | 固定率管线（`Performance` 8-tap / `Fast` 12-tap / `Directional` 18-tap Bent / `Reference`），独立低率时域稳定 + 表面感知全率 Resolve。 |
-| **生产 GI** | `engine/src/render/gi/GiRenderer.ts`、`GiWorldField`、`GiViewGather`、`shaders/gi/gi_{world_field,view_gather}.ts` | **过渡状态。** 现役是 B1 体积辐照场（4 级 × 8³ probe）加 View 端 8 角插值，已冻结，G1 将删除。现行路线是屏幕 probe + 世界表面辐亮度缓存 + 稀疏 SDF，见[设计](../design/eengine-gi-surface-cache-2026-11.md)与[工作线](../workstreams/gi.md)。 |
+| **生产 GI** | `engine/src/render/gi/GiRenderer.ts`、`GiWorldSdf`、`GiSurfaceCache`、`shaders/gi/gi_{world_sdf,world_trace,surface_cache}.ts` | **G1 已结项，待 G2 上屏。** B1 旧体积场已删除；World 稀疏 SDF 与表面辐亮度缓存已通过 1650 Ti 全套硬门，View 端在 G2 落地前输出中性产品（等同 IBL）。见[设计](../design/eengine-gi-surface-cache-2026-11.md)、[工作线](../workstreams/gi.md)与[实测](../performance/gi.md)。 |
 | **NativeSurface（V6 M2）** | `NativeSurface.ts`、`NativeExecutionTiles.ts`、`shaders/native/native_surface.ts` | 按 `(Program, BindingSet)` 分桶间接执行；支持编译期切线/清漆 DCE、`wg_cache_cluster` LDS 缓存广播、VT 分层单 Mip IGN 采样；输出预曝光 Rec.2020 HDR、`rg32uint` TemporalSeed 与稀疏 SSSR 接收面。 |
 | **SSSR（V6 M5）** | `SssrRuntime.ts`、`sssr_*.ts` | Base/Coat 独立历史与能量替换；V6 M5 新增空工作闸门与 `quarter-rate` 档。 |
 | **透明与天气合成（V6 M5）** | `NativeTransparency.ts`、`WeatherEndpoints.ts`、`EnvironmentResolvePass.ts` | 四近层 + 加权尾 WBOIT；Weather 合并为单一 `rgba32uint` 端点（`31.64 MiB @ 1080p`）；`EnvironmentResolvePass` 统一输出 FinalHDR 与时域遮罩。 |
@@ -39,8 +39,8 @@ verifies:
 ## 现役 GI（过渡）
 
 - **公开设置**：`globalIllumination: { enabled, profile: "performance" | "quality", contactOcclusion }`（`GlobalIlluminationSettings.ts`，默认关闭）。新路线沿用这组设置不变。
-- **Owner 链**：`RendererCore` → `GiRenderer`（每个 World 一个；本帧第一个 View 驱动 World，`GiRenderer.ts:292-296`）→ `GiSceneLease`（几何租约）+ `GiWorldField`（体积场，每 serial 一次）+ 每个 View 一个 `GiViewGather` → FrameProgram 节点 `GI/world compose and screen probes` → `NativeSurface` 绑定 17/18/19。
-- **会随 G1 删除**：`GiWorldField`、`gi_world_field`、`gi_clearance`、`GiProbePublication`、`GiViewGather`、`gi_view_gather`、空区证书。**会保留**：`GiSceneLease`、`GiSceneQuery`、`GiSceneMaterials`、资产 SDF 读取、`gi_view_receiver`、`GiGpuOwner`、生命周期逻辑。逐项清单见设计 §2.3。
+- **Owner 链**：`RendererCore` → `GiRenderer`（每个 World 一个；本帧第一个 View 驱动 World）→ `GiSceneLease`（几何租约）+ `GiWorldSdf`（两级环形稀疏 SDF）+ `GiSurfaceCache`（世界表面辐亮度缓存，每 serial 一次）→ View 端暂输出中性产品（G2 将接入屏幕 probe 并替换 `NativeSurface` 绑定 17/18/19）。
+- **已随 G1 删除**：`GiWorldField`、`gi_world_field`、`gi_clearance`、`GiProbePublication`、`GiViewGather`、`gi_view_gather`、空区证书与 `emissionBounds` GPU 表。**已保留复用**：`GiSceneLease`、`GiSceneQuery`、`GiSceneMaterials`、资产 SDF 读取、`gi_view_receiver`、`GiGpuOwner`、生命周期逻辑。逐项清单见设计 §2.3。
 - **已知缺陷（不再修复，由新路线解决）**：漏光、近级场接近 0、置信度语义混乱、天空可见度恒为 1、性能超预算。归因见[旧工作线](../history/workstreams/gi-b0-b1.md)。
 - **内容约束（新路线）**：会挡光的墙体厚度 ≥ 10 cm，见设计 §7。
 

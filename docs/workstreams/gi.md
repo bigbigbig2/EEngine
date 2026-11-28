@@ -16,14 +16,14 @@ verifies:
 ## 状态（2026-11-28）
 
 - **路线已换，2026-11-28 用户批准。** GI 从"体积辐照场（B1）"改为"屏幕 probe 最终收集 + 世界表面辐亮度缓存 + 稀疏 SDF 追踪"。B0/B1 的设计、工作线、日志和实测已归档到 `docs/history/`（见[决策记录](#决策记录)）。
-- **代码现状。** B1 旧链（`GiWorldField`/`GiViewGather` 及其 shader、oracle、单测）已删除；`GiRenderer` 已跟上，World 不再驱动旧场，View 永久输出中性产品（画面等同 IBL）。`GiSceneLease`/`GiSceneMaterials` 原样保留复用；`GiChangeSources`（锚点 A1 的变化源分判定）已接入，暂无消费者。未提交的 R1–R5 改动已丢弃，补丁备份在 `.local/validation/gi-b1/discarded-r1-r5/r1-r5.patch`。
-- **G1 · World 光照层，第5步硬门 1–4 与第5项统计全部通过（待第5步设计初值校准、第6步 G3a-Q1 核对与第7步植被文档清理后结项）。** 已完成：`GiAssetDistance` / `GiWorldSdf` 页去重与 `ResourceAccounting` 注销修复；`gi_world_sdf.ts` 保守法线度量 + 正交 OBB 外部欧氏下界修复（消除 `||M * nObj||` 14.18% 漏光与 `1/(W2O^T nObj)` 窗框缩水）；`gi_surface_cache.ts` `GI_SURFACE_CACHE_RAY_BIAS = 0.15` 与诞生/未命中即设 `QUERIED_BIT`。实测：4 项 GI 单测 19/19、`gi-sdf-trace` 100%、`gi-sdf-trace-sponza` 95.97%/96.26%/100%（真实表面命中 100%）、`gi-surface-cache` 8/9（封闭漏光 `3.28e-7 <= 0.03`）、`gi-toggle` 过、`gi-b1-lifecycle` 10/10、`world-stats.mjs` 测得 SDF 19.57 ns/条、World 稳态 0.3699 ms / 漫游 0.4076 ms、总显存估算 96.75 MiB。详见[日志](gi-log.md)。
+- **代码现状。** B1 旧链已退役；G1 World 层（`GiWorldSdf`、`GiSurfaceCache`、`GiChangeSources` 与双共享入口 `gi_world_trace` / `gi_world_radiance`）已全部落地并通过 1650 Ti 实机硬门 1–4。View 端在 G2 落地前仍输出中性产品（画面等同 IBL）。
+- **G1 · World 光照层：已结项（全部 7 步完成，硬门 1–4 通过）。** 实测：4 项 GI 单测 19/19、`gi-sdf-trace` 100%、`gi-sdf-trace-sponza` 95.97%/96.26%/100%、`gi-surface-cache` 8/9（封闭漏光 `3.28e-7`）、`gi-toggle` 过、`gi-b1-lifecycle` 10/10、`world-stats.mjs` 测得 SDF `19.57 ns/条`、World 稳态 `0.37 ms` / 漫游 `0.41 ms`、显存 `96.75 MiB`。设计 §3.6/§4.1/§4.2 已校准，G3a-Q1 已核实入志，植被文档过时条目已同步。下一步进入 **G2 · View 收集与生产接入**。详见[实测](../performance/gi.md)与[日志](gi-log.md)。
 
 ## 模块表
 
 | 模块 | 目标与设计 | 验收 | 实测 | 提交 |
 | --- | --- | --- | --- | --- |
-| **G1 · World 光照层** | 世界稀疏 SDF + 表面辐亮度缓存 + 旧体积场退役（[设计 §6.1](../design/eengine-gi-surface-cache-2026-11.md#61-g1--world-光照层)） | [G1 卡](#g1world-光照层) | 未测 | — |
+| **G1 · World 光照层** | 世界稀疏 SDF + 表面辐亮度缓存 + 旧体积场退役（[设计 §6.1](../design/eengine-gi-surface-cache-2026-11.md#61-g1--world-光照层)） | [G1 卡](#g1world-光照层)（✅ 已通过） | [G1 实测](../performance/gi.md#g1--world-光照层) | `e0032557` + 封卡文档 |
 | G2 · View 收集与生产接入 | 屏幕 probe → NativeSurface / SSSR / TemporalSeed，档位与生命周期（[设计 §6.2](../design/eengine-gi-surface-cache-2026-11.md#62-g2--view-收集与生产接入)） | [G2 卡](#g2view-收集与生产接入) | 未测 | — |
 | G3 · 动态与扩展 | G3a 局部失效与动态分类 → G3b 局部灯注入 → G3c 实例规模 → G3d MASK/植被；G3e 发光体采样（可选）（[设计 §6.4](../design/eengine-gi-surface-cache-2026-11.md#64-g3--动态与扩展方向级设计)，方向级） | G2 实测后逐子模块写卡 | — | — |
 | G4 · 镜面与资格 | G4a 粗糙镜面兜底、G4b 2060S 资格、G4c 远场 probe（条件）、G4d 预计算档（远期）、G4e 更多场景（[设计 §6.5](../design/eengine-gi-surface-cache-2026-11.md#65-g4--镜面与资格方向级设计)，方向级） | G2 实测后写卡 | — | — |
@@ -161,9 +161,9 @@ verifies:
 
 ## 待验证问题
 
-- 世界 SDF 在 1650 Ti 上的实际单价和步数长尾（G1 #5）。这是整个路线的首要未知数。
-- 无符号 SDF 对 Sponza 薄构件（栏杆、窗框）的误命中率（G1 #2），以及墙厚内容规范是否足够。
+- ~~世界 SDF 在 1650 Ti 上的实际单价和步数长尾（G1 #5）~~：已闭合，实测 `19.57 ns/条`、p95 17 步、0 例超限（`coarseRayShare = 1.33%`，暂无需 G4c）。
+- ~~无符号 SDF 对 Sponza 薄构件的误命中率（G1 #2）~~：已闭合，Sponza 分类 `95.97%` / `|Δt|` `96.26%`，0.1/0.2 m 薄墙 100%，封闭房漏光 `3.28e-7`。
 - 屏幕命中点只用缓存时，屏内高频（小窗光斑）够不够（G2 #4）。不够时再评估设计 §7 的 HDR 选项。
-- G3a-Q1：patch 后 GI 租约是换代重建还是就地刷新（G1 施工第 6 步核对）。
+- ~~G3a-Q1：patch 后 GI 租约是换代重建还是就地刷新~~：已核实，当前走换代重建（`GiSceneLease.ts:106-108` + `GeometryQueryTransforms.ts:109-112` 一次性门锁），G3a 需补就地刷新/refit。
 - G3a 需要 `GpuScene` 暴露变更日志，属于共享契约改动，G3a 开工前停问。
 - G3d 选植被遮挡体积还是 coverage SDF，取决于植被模块 B 提交后的原型数据。

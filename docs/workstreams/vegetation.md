@@ -61,9 +61,9 @@ verifies:
 **整卡交付**（数据流按执行顺序）：
 
 1. **组索引（GpuScene 持有）**：按**物理槽**建空间组。键 = `(floor(世界中心.xz / 64 m), geometry_record_index)`，键内按 0.25 m 量化的 XZ Morton 排序，每 64 个一组。GPU 侧是组表（32 B/组：AABB + `memberBase` + `count | flagsUnion`）和固定步长 64 × u32 的组成员；CPU 侧是槽→组、键→组 id 列表、组 id 空闲表。组 AABB 由 GPU compute 按脏组计算。索引随 GpuScene 的 candidate 事务提交或恢复，与 `activeSlots` 同次可见。
-2. **每 View 剔除**（主视图、光视图、GI 捕获；透明 role 共享主视图）：组剔除 → 每个可见组一个 64 线程工作组做逐实例剔除 → 本 View 的槽位图 + 待写槽列表。判定函数与 `selection_bounds_visible` 同口径（`view_geometry_selection.ts:77-94`），光视图另加 `hierarchy_shadow_requested`，并要求 `flagsUnion` 含 `CastsShadow`。
+2. **每 View 剔除**（主视图、光视图；原 GI 捕获 `GiCardCapture` 已随 GI 重构删除，无此调用者；透明 role 共享主视图）：组剔除 → 每个可见组一个 64 线程工作组做逐实例剔除 → 本 View 的槽位图 + 待写槽列表。判定函数与 `selection_bounds_visible` 同口径（`view_geometry_selection.ts:77-94`），光视图另加 `hierarchy_shadow_requested`，并要求 `flagsUnion` 含 `CastsShadow`。
 3. **间接快照**：快照内核语义不变，`settings.x` 改读待写槽计数，派发改为间接（单线程 pass 算二维网格）。光视图只为“光位图 = 1 且主位图 = 0”的槽补写，**绑定主视图 camera buffer、写主视图本帧 generation**，卡内断言两个 buffer 是同一个。
-4. **种子过滤**：在 `selectBatches` 内、每批 `selection[0]` 之前加过滤 pass，按本 View 槽位图过滤种子，写入所有批复用的过滤区；用**工作组内前缀和 + 原子基址**压缩，不逐线程原子追加。`begin_packet_selection` 改读过滤计数。六个调用者（主不透明、透明前向、透明接收者需求、透明局部光、光视图、GI 捕获）全部继承。
+4. **种子过滤**：在 `selectBatches` 内、每批 `selection[0]` 之前加过滤 pass，按本 View 槽位图过滤种子，写入所有批复用的过滤区；用**工作组内前缀和 + 原子基址**压缩，不逐线程原子追加。`begin_packet_selection` 改读过滤计数。五个现役调用者（主不透明、透明前向、透明接收者需求、透明局部光、光视图；原 GI 捕获已删除，无此调用者）全部继承。
 5. **FrameGraph 改线**：光视图节点把 `frameInstances` 从读改为写，返回 v2。晚于光视图（传递依赖它）的读者全部改读 v2，早于它的读者留在 v1；lowering 用 `frameInstancesAfterShadow` 一个变量切换，VSM 关闭时等于 v1。
 6. **删除**：全实例 `ceil(N/64)` 快照派发、`begin_packet_selection` 对 `selection.batch.y` 的依赖、光视图节点对 `frameInstances` 的只读声明。不留开关，不留全量退路。
 
@@ -77,7 +77,7 @@ verifies:
   - `view_geometry_instances.ts`（GPU 计数）、`view_geometry_selection.ts`（读过滤计数）、新增组 AABB / 组剔除 / 逐实例剔除 / 种子过滤 shader。
   - `ShadowGeometryWork`、`VisibilityFeature`：光视图剔除、补写、`frameInstances` 写句柄。
   - `FrameProgramLowering`：`frameInstances` 读者逐个改线，必要时拆分 `transparentGeometryResources`。
-  - `GiCardCapture`：同一套剔除，平面取捕获包围盒 6 个面。
+  - ~~`GiCardCapture`~~：已随 GI 重构删除，无此调用者。
   - 对应单测、FrameGraph 编译单测、oracle。
 - **只读**：Cook、Release 格式、Loader、`ScenePublication`、VisibilityKey、NativeSurface、VSM 页策略、时域、`VsmDepthBoundsPass`（仍按 `activeSlots` 读源记录，归 E）。
 - **非目标**：选档（B）、地被接管（D）、HZB 组遮挡、光视图 GPU 生成种子（A-Q3 决定是否另立）。
@@ -141,7 +141,7 @@ verifies:
 | --- | --- | --- |
 | 开工前置 | A-Q1、A-Q5、A-Q6、A-Q7 全部有结论，不过的按上表处理 | CPU 脚本，数据在 `.local/validation/` |
 | 正确性（硬门） | 改前改后 VisibilityKey、深度、VSM 各 clip 的差异 ≤ 改前 A/A；覆盖 8 标准机位、`composite-pine-offscreen` / `overlap`、`dense-pan` 运动 | `v0-run.mjs` quality / composite + `compare-shadow-clip.mjs` 口径；同 Release、同协议；先跑改前 A/A 定基线 |
-| 补写与各 role（硬门） | 画外投射者判例（主相机转开、投射者全在画外，阴影不变）；透明前向、透明接收者需求 / 局部光、GI 捕获各一判例 | 同上 + 专用机位 |
+| 补写与各 role（硬门） | 画外投射者判例（主相机转开、投射者全在画外，阴影不变）；透明前向、透明接收者需求 / 局部光各一判例（原 GI 捕获已删除，无此调用者） | 同上 + 专用机位 |
 | 截断与完整性（硬门） | 全部采样 `traversalDropped`、`packetDroppedTriangles`、`failedStatus` 为 0；A-Q6 断言全量通过 | `traceWork` |
 | FrameGraph（硬门） | {VSM 开/关} × {透明 开/关} × {AO 档位} 全部编译通过，无环、无多写者；确认 FrameGraph 有环检测，没有则补图编译单测，漏改读者时直接报错 | 单测 |
 | 工作量 | 快照实例数、逐实例测试数、wave 0 线程数、主/光 `visitedNodes` 与推算偏差 ≤ 15% | `traceWork` + 新增计数 |
@@ -167,7 +167,7 @@ verifies:
 2. **Release 树映射**：scene 级树表（每树 64 B：原型、树根 id 区间、期望零件数、真实网格 AABB、`E_sw`）+ `eengine-cell-product-v2` 每块一个零件游程段 `(firstRow u16, count u16, tree u32)`；树根是普通 EINS 行，挂树原点所在 cell，model = 粗层；`compose-asset-releases.mjs` 同步搬运并重映射。构建期断言：游程行数 = 期望数、每树有树根、树 AABB ⊇ 零件包围盒。
 3. **Loader → GpuScene**：树号随 `addMany` 传入；GpuScene 按**物理槽**写槽→树（`u32 × highWater`）和 CPU 侧树活跃计数，随 candidate 事务提交或恢复。计数达到期望数才置 `complete`；不完整且有树根时强制粗层，没有树根时按现役画零件。
 4. **树 pass**（主视图 `begin` 内、A 的组剔除之前，4,008 线程）：`err_px` 只用主相机距离、不用视锥；滞回系数 `h`；写树状态 v2（跨帧）和本帧切换树列表。
-5. **档位谓词**：A 的逐实例剔除（主 / 光 / GI 捕获）先读槽→树与树状态，零件槽要 `expand = 1`、树根槽要 `expand = 0`，判定在读 96 B 源记录之前。光视图补写仍绑主相机；透明 role 经主视图槽位图继承。
+5. **档位谓词**：A 的逐实例剔除（主 / 光；原 GI 捕获已删除，无此调用者）先读槽→树与树状态，零件槽要 `expand = 1`、树根槽要 `expand = 0`，判定在读 96 B 源记录之前。光视图补写仍绑主相机；透明 role 经主视图槽位图继承。
 6. **VSM 失效输入**：depth bounds 节点内按光视图把切换树 AABB 投影成 `CasterDamage` 追加；脏页 pass 每帧必跑；不 bump `casterRevision`。
 7. **删除**：旧装配 ABI（`OegPackV7.ts` 的 `VegetationSections` 导入与 PART_REF 校验、`packPartRefV5`、`VegetationSections.ts` 及 3 个合同测试、`tools/vegetation/cells.mjs`、asset-core 的 `Build/SerializeAssemblyDomainV5` 与 CLI 入口）。不留开关，不留"全部展开"退路。
 
@@ -197,7 +197,7 @@ verifies:
 | B-Q5 | pine_01、silver_fir_01 跑真实整株粗层：三角数、字节、各级三向覆盖（并入 B-Q3 覆盖证书）、`E_sw` | 未核对（纯 CPU） | 多数大树原型证书不过且 B2 超预算 → 停问（路线 3 或放弃） |
 | B-Q6 | 沿 `dense-pan` 按 D 口径算每帧切换树数与脏页上界，冻结 `h` | 未核对（纯 CPU） | 超 E 预算 → 加大 `h`；仍超 → 停问 |
 | B-Q7 | `rg` 全量确认 PART_REF / `VegetationSections` 无生产消费者 | 未核对 | 有生产消费者 → 回设计 |
-| B-Q8 | GI 捕获宿主节点与帧序；新树根行 `MotionInvalid` 初值 | 未核对 | 宿主早于 visibility → GI 捕获读 v1 并写明 |
+| B-Q8 | 新树根行 `MotionInvalid` 初值（原 GI 捕获已删除，无此调用者） | 未核对 | — |
 | B-Q9 | 粗层存储预算 0.46–1.8 GB（现有几何页 208 MB） | **需批准** | 不批 → 降 k 或缩原型范围，仍超 → 停问 |
 
 **推算预期值（验收对照）**：
@@ -234,7 +234,7 @@ B2（D ≥ 128 px 展开）：dense-forest 455,297（−16.7%），terrain-far 6
 **退出**：
 
 - **通过**：硬门全过、工作量偏差 ≤ 15%、性能差大于 A/A 波动 → 提交（1–3 个），进入 C 的缺口补齐。
-- **缩小范围**：个别原型证书不过 → 该原型不发布粗层、永远展开，收据列出；GI 捕获宿主成环 → 捕获读 v1 并写明。
+- **缩小范围**：个别原型证书不过 → 该原型不发布粗层、永远展开，收据列出（原 GI 捕获已删除，无此调用者）。
 - **否决**：B-Q4 斜率不足 → 只保留树映射、并入 C，停问；B-Q5 多数大树不过且 B2 超预算 → 停问（路线 3）。
 
 **停问**：B-Q1 / B-Q2 / B-Q9 未批；需要改实例 ABI、VisibilityKey 或 Native Shading 合同；需要改 A 的设计（超出 N1–N5）；B-Q5 失败且 B2 超预算；同一问题三种方案不达标；推算与实测偏差 > 15% 且查明是推算假设错误。
@@ -270,7 +270,7 @@ B2（D ≥ 128 px 展开）：dense-forest 455,297（−16.7%），terrain-far 6
 | **B · 树分档** | 见[卡 B](#b树分档) | 见卡 B |
 | **C · 远景 impostor** | B 已提交；C-Q1–C-Q3 补齐；若需 `frag_depth` 等合同扩展，获用户批准 | 图集 ≤ 80 MB；画质判据为对原树的覆盖能量与亮度比（`0.95–1.05`），不满足则该原型保留粗层 |
 | **D · 地被与地形交接** | A 已提交；D-Q1–D-Q4 补齐 | 接管半径约 30 m：近处实体 dense-forest 约 5.7 万（逐实例）；60 m 已近全量视锥地被（18.5 万），不作退路；接管区地被几何工作为 0、不露裸地 |
-| **E · VSM 缓存与整场景验收** | A–D 已提交 | 在现役页缓存与脏页预算上解决批固定派发与失效期全量读（E-Q1/E-Q2）；核对 GI 捕获自有快照的显存；全量 8 机位整帧 GPU `≤ 16.6 ms`、运动路径 `p95 ≤ 20 ms`，失效窗口有界 |
+| **E · VSM 缓存与整场景验收** | A–D 已提交 | 在现役页缓存与脏页预算上解决批固定派发与失效期全量读（E-Q1/E-Q2；原 GI 捕获已删除，无此调用者）；全量 8 机位整帧 GPU `≤ 16.6 ms`、运动路径 `p95 ≤ 20 ms`，失效窗口有界 |
 
 ## 决策记录
 

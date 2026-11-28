@@ -180,7 +180,7 @@ verifies:
 | `VsmReceiverDemandPass.ts:593` | 透明接收者的阴影需求 | 共享主视图 |
 | `LocalLightWorkGenerator.ts:699` | 透明接收者的局部光 | 共享主视图 |
 | `VsmAtlasRasterPass.ts:272` | 光视图 | 共享主视图（`ShadowGeometryWork.ts:94-104`） |
-| `encodeCapturePackets`（`:1106-1112`） | GI 卡片捕获 | **自有**（`GiCardCapture.ts:278-287`，role 为 `capture`） |
+| ~~`encodeCapturePackets`~~ | 原 GI 卡片捕获（已删除，无此调用者） | — |
 
 透明 execution 一帧内可能被调用三次。它的同帧缓存只在 `#directRefs` 时命中（`:1336-1345`）。
 
@@ -334,7 +334,7 @@ A 不改 LOD、批划分和 G1 证书，也不改 Release 格式和 Loader。
 2. **逐实例剔除**：用同一函数，通过的槽写入**光视图的槽位图**。
 3. **补写列表**：只把"光视图位图为 1 且主视图位图为 0"的槽追加进去。判断读的是主视图位图，不读帧记录的 generation，因为位图更便宜，也确定。
 
-**GI 捕获**：role `capture`，自有快照。用同一套剔除，平面取捕获包围盒的 6 个面（`GiCardCapture.ts:192-202`）。不留全量退路。
+**GI 捕获**：原 `GiCardCapture` 已随 GI 重构删除，无此调用者。
 
 ### 4.4 快照：间接派发与光视图补写
 
@@ -464,7 +464,7 @@ A 不改 LOD、批划分和 G1 证书，也不改 Release 格式和 Loader。
 | A-Q6 | 实例包围体 ⊇ 根节点包围体 | 未核对。在种子构建时加 CPU 断言并跑全量 |
 | A-Q7 | CPU 建索引的耗时 | 未测。Node 对全量 Release 测一次 |
 
-**顺带发现（不属于 A）**：GI 捕获 execution 自有快照（`GiCardCapture.ts:278-287`）。按 `ViewGeometryExecution.ts:477-482` 的分配规则，它也可能分配 `highWater × 336 B`，要核对是否按需分配。归 E 的显存账。
+**顺带发现（已失效）**：原 GI 捕获 `GiCardCapture` 已随 GI 重构删除，无此调用者，无需计入 E 的显存账。
 
 ## 5. 模块 B：树分档（写到可审批；开工需先过 5.12 的停问项）
 
@@ -632,8 +632,7 @@ B 选定路线 1 以后，PART_REF 就永久不会接进 `select_nodes`，这些
    - 被拒的槽不进本 View 的槽位图，于是 A 4.5 的种子过滤自然把它的种子过掉。
 3. **光视图**（A 4.3 光视图剔除 + 4.4 补写）：同一个谓词，读**同一份本帧树状态**。补写仍绑主相机（A 4.4），所以画外树的零件或树根以主相机的记录补写，和主视图逐字节一致。
 4. **透明 role**：共享主视图槽位图（A 4.3），自动继承。
-5. **GI 捕获**：用自己的平面做剔除（A 4.3），但档位谓词读主视图的树状态，不按捕获尺度另算。
-   - GI 捕获与主视图同帧（`GiRenderer.ts:359-362`）。
+5. **GI 捕获**：原 `GiCardCapture` 已随 GI 重构删除，无此调用者。
    - 卡片只在待捕获时重捕，所以缓存的卡片会保留捕获那一刻的档位。这是低频间接光，可以接受；C 落地后若一档是 impostor，这一项要重新判定（交给 C）。
 
 **光视图尺度**：光视图**不**用页 texel 选档，只在已选定的表示内部按页 texel 选 LOD（`hierarchy_lod.ts:138-152`、`ShadowGeometryWork.ts:147`）。理由是不变量 2：如果按 texel 选档，主视图展开的近树可能在阴影里是粗层，自阴影就对不上。代价是画外远树在阴影里的档位由主相机距离决定，这与现役主视图 SSE 驱动几何精度的口径一致。
@@ -689,7 +688,7 @@ B 选定路线 1 以后，PART_REF 就永久不会接进 `select_nodes`，这些
 | 树状态 | 导入、跨帧；v1 → v2 | 主 visibility 节点（`FrameProgramLowering.ts:2088-2090` 调入） | 光视图（`VisibilityFeature.ts:136-153` 的节点，新增 read）、GI 捕获宿主（新增 read） | v1 只有写者自己读，v2 写者不新增依赖；光视图本来就在 visibility 下游 → 无环 |
 | 切换树列表 | 帧内 transient | 主 visibility | VSM depth bounds 节点（`VsmDepthBoundsPass.ts:543-545` 附近新增 read） | depth bounds 本来就晚于 visibility（2.5 帧序） → 无环 |
 
-- **GI 捕获的宿主节点与帧序未核对**（B-Q8）。如果宿主早于 visibility、又被 visibility 传递依赖，那么读 v2 会成环；这种情况下 GI 捕获改读 v1（上一帧档位）并写明原因，否则不允许。
+- 原 B-Q8 中的 GI 捕获条目已失效（`GiCardCapture` 已删除，无此调用者）。
 - 透明 role 不读树状态（经 A 的槽位图继承），无新边。
 
 ### 5.6 跨模块接口
@@ -854,7 +853,7 @@ B 选定路线 1 以后，PART_REF 就永久不会接进 `select_nodes`，这些
 | B-Q5 | 真实整株粗层 | **未核对（纯 CPU）**：对 pine_01 与 silver_fir_01 用现有 cooker 跑"零件 lod1 切面合并 → 覆盖保持简化"，产出三角数、字节、各级三向覆盖（关闭 B-Q3）、`E_sw`；多数大树原型证书不过且 B2 超预算 → 停问（选路线 3 或放弃） |
 | B-Q6 | 滞回系数 `h` 与切换频率 | **未核对（纯 CPU）**：沿 `dense-pan` 路径按 D 口径算每帧切换树数与脏页上界；冻结 `h` |
 | B-Q7 | 旧装配 ABI 删除 | **未核对**：`rg` 全量确认 PART_REF / `VegetationSections` 没有生产消费者 |
-| B-Q8 | GI 捕获宿主节点与帧序；新树根行 `MotionInvalid` 初值 | **未核对**：读 `GiRenderer.ts` 所在节点与 `GpuScene.ts:395-398` |
+| B-Q8 | 新树根行 `MotionInvalid` 初值（原 GI 捕获已删除，无此调用者） | **未核对**：读 `GpuScene.ts:395-398` |
 | B-Q9 | 粗层存储预算 | **需批准**：0.46–1.8 GB（推算），现有几何页 208 MB |
 
 ## 6. 模块 C：远景 impostor（全局写清）

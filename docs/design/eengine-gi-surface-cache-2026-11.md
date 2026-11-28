@@ -239,30 +239,29 @@ World 不读 View 的产物；它只读 View 写入的 cell 需求（创建、�
 | 图集砖数 / 资产页池上限 | 16k / 24 MiB | 32k / 32 MiB |
 | cell 容量 / `s0` | 2¹⁸ / 0.25 m | 2¹⁹ / 0.125 m |
 | `U_cells` / `N_birth`（冷启动） | 4,096 / 1,024（2,048） | 8,192 / 2,048（4,096） |
-| `B_compose` / `K_compose` | 256 / 16 | 512 / 16 |
+| `B_compose` / `K_compose` | 256 / **64**（G1 实测校准，原 16） | 512 / **64** |
 
-全部是初值，由各模块的首次实测校准一次，并记入日志。
+G1 首次实测校准（1650 Ti，2026-11-28，见[实测](../performance/gi.md)）：`K_compose` 由 16 校准为 64（避免 Sponza coarse 砖候选溢出）；世界 SDF 命中阈值校准为 `0.6 × voxel`（补偿资产→世界双网格无符号 SDF 三线性重采样的 Jensen 下限），表面缓存更新射线偏移校准为 `0.15 m`；因核心 WebGPU 不支持 `r8uint` 可写存储纹理，图集实作采用 `r32uint`（低 8 位存距离、bit 8 存空砖跳过标记），细/粗两级各自独立图集。其余 G2 相关初值留待 G2 首测校准。
 
 ## 4. 成本与能力
 
 ### 4.1 内存（推算）
 
-| 项 | performance | quality |
+| 项 | performance（G1 实测校准） | quality（推算） |
 | --- | ---: | ---: |
-| SDF 图集 + 页表 | 8.1 MiB | 16.2 MiB |
-| 资产 SDF 页池（上限） | ≤ 24 MiB | ≤ 32 MiB |
-| 缓存 | 12 MiB | 24 MiB |
-| 诞生 / 更新队列与暂存 | ≈ 1 MiB | ≈ 2 MiB |
-| 精确查询租约：Sponza 精确 cut 4.8 MB + 目录 1.3 MB + 三角形缓存 262,267 × 48 B ≈ 12.6 MB（`GiSceneQuery.ts:100-104`） | ≈ 18 MiB | ≈ 18 MiB |
-| 屏幕 probe（3 纹理 + history）× View | ≈ 0.3 MiB | ≈ 1.2 MiB |
-| **合计** | **≈ 63 MiB** | **≈ 93 MiB** |
+| SDF 图集 + 页表（core WebGPU `r32uint` 双级独立图集，原推算 `r8unorm` 8.1 MiB） | **48.00 MiB（实测）** | 96 MiB（若升 `r8unorm` 降回 16.2 MiB） |
+| 资产 SDF 页池与目录（同源页去重，上限 48 MiB；Sponza 实测 `worldSdfDirectoryAndTablesMiB`） | **22.08 MiB（实测）** | ≤ 32 MiB |
+| 缓存 + 诞生/更新队列与暂存（`GI/surface cache` + `GI/exact trace`） | **13.21 MiB（实测）** | ≈ 26 MiB |
+| 精确查询租约（`GI/query candidate`，Sponza 实测） | **13.43 MiB（实测）** | ≈ 18 MiB |
+| 屏幕 probe（3 纹理 + history）× View（G2 待测） | ≈ 0.3 MiB | ≈ 1.2 MiB |
+| **合计（G1 实测不含 G2 probe）** | **96.75 MiB（实测）** | **≈ 93–173 MiB** |
 
 ### 4.2 每帧 GPU 工作（推算，1080p，Sponza 量级）
 
 单价依据：
 
 - 屏幕步进：旧链 146,880 条屏幕射线耗时 0.35–0.71 ms，约 2.5–5 ns/条（旧实测 2.2f / P2）。
-- SDF：旧实现约 245 ns/条；本设计按每步一次三线性采样加砖级跳跃，**假设** 1650 Ti 约 150 ns/条、2060S 约 80 ns/条。这是首要待测量。
+- SDF：旧实现约 245 ns/条；原假设 1650 Ti 约 150 ns/条，**G1 实测 1650 Ti 为 `19.57 ns/条`**（mean 8.38 步、p95 17 步、0 例超限；World 整层稳态 `0.37 ms` / 漫游 `0.41 ms`，`coarseRayShare = 1.33%`，见[实测](../performance/gi.md)）。
 - 精确射线：约 0.5 µs/条。
 - 屏幕未命中率：按旧链直方图约 45%。
 
@@ -358,7 +357,7 @@ World 不读 View 的产物；它只读 View 写入的 cell 需求（创建、�
 **G1 已知局限（明确接受，不在 G1 修）：**
 
 - **任何 patch 都全清缓存。** `GpuScene` 的任何 transform / 材质 / 可见性 patch 或结构变更都会 `contentRevision++`（§3.2），G1 的保守语义是全清缓存并重合成 SDF。每帧都有 patch 的场景，GI 会一直停在冷启动状态。G1 的 lab 必须记录"全清次数 / 分钟"，作为 G3a 的输入。
-- **租约可能随 patch 换代。** `GiSceneLease.frame` 在快照不再 current 时开新一代（`GiSceneLease.ts:106-115`），而 current 按 `contentRevision` 判定（`GeometryQueryInstanceSnapshot.ts:135`、`:161`）。所以 patch 很可能还会触发一次精确查询重建。另一方面，`GiRenderer.ts:498` 每帧都执行 `generation.transforms.encode`。两者如何配合，G1 施工时核对并写进日志（问题 G3a-Q1）。
+- **租约随 patch 换代（G3a-Q1 已核实）。** `GiSceneLease.ts:106-108` 检测到 `!this.current.source.isCurrent(command)`（`stale = true`）即触发 `this.begin()` 重建新一代租约；且 `GeometryQueryTransforms.ts:109-112` 存在一次性 `if (this.encoded) return;` 门锁，每代只编码一次变换、不做就地刷新。G3a 实施局部失效时需在 G3a 内补齐就地刷新与 refit。
 - **实例上限 512 的行为要显式化。** 顶层索引在工作组内存里排序（`gi_order: array<vec2u, 512>`，`gi_scene_query.ts:118`）；分配处只做截断（`GiSceneQuery.ts:93` 的 `Math.min(GI_SCENE_INSTANCE_LIMIT, source.count)`）。G1 要把"超过 512"改成显式诊断：GI 输出中性并报告原因，**不允许静默丢掉多出的实例**。
 - **形变体（skin / morph / Product 形变）不参与。** 判据是实例的 `deformationRevisions`（`GpuScene.ts:58-61`；记录字段见 `GpuInstanceAbi.ts:95`），具体位在 G1 核对。形变体不参与 SDF 合成；它们表面的 cell 诞生时记 `void`。形变体照常接收 GI（屏幕 probe 放在它们的可见像素上），屏内遮挡由屏幕追踪负责；屏外的遮挡与反弹缺失属于产品非目标（§1.1）。
 
