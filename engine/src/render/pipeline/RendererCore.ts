@@ -2693,6 +2693,20 @@ export class Renderer {
     return world?.gi?.oracleWorldState ?? null;
   }
 
+  /** Test-only oracle hook forwarder for G2 pre-work benchmarks/validation. */
+  setGlobalIlluminationOracleHooks(
+    scene: Scene | undefined,
+    hooks: Parameters<GiRenderer["setOracleHooks"]>[0]
+  ): void {
+    const selected = scene ?? this.defaultView?.scene;
+    const world = selected
+      ? this.worldStates.get(selected)
+      : this.worldStates.size === 1
+        ? this.worldStates.values().next().value
+        : undefined;
+    world?.gi?.setOracleHooks(hooks);
+  }
+
   /** Atomic desired settings. Disabling retires every GI owner after its last
    * frame fence; a profile change rebuilds the World field at the next frame (the
    * replaced field retires after the next submitted GI frame); contactOcclusion

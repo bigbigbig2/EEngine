@@ -44,6 +44,24 @@ const entries = [
     description: "G1 step 5 item 5: Sponza World statistics lab (record-only, non-gating)."
   }),
   Object.freeze({
+    name: "gi-g2-prep-bench",
+    file: "engine/tests/oracle/gi-g2-prep-bench-gpu.mjs",
+    entry: "runGiG2PrepBenchGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: [".local/assets/sponza/", ".local/extreme-web-asset/", "engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs: 360000,
+    description: "G2 pre-work experiment A: Inline vs Compact screen->SDF trace & 1080p NativeSurface GI delta on Sponza."
+  }),
+  Object.freeze({
+    name: "gi-g2-prep-oracle",
+    file: "engine/tests/oracle/gi-g2-prep-oracle-gpu.mjs",
+    entry: "runGiG2PrepOracleGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: [".local/assets/sponza/", ".local/extreme-web-asset/", "engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/"],
+    timeoutMs: 240000,
+    description: "G2 pre-work experiment B: direction.z>0 screen->SDF handoff vs GiExactTrace & Sponza VT queryFeedback verification."
+  }),
+  Object.freeze({
     name: "gi-b1-scene-query",
     file: "engine/tests/oracle/gi-b1-scene-query-gpu.mjs",
     entry: "runGiB1SceneQueryGpu",

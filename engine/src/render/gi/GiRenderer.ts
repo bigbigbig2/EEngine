@@ -160,6 +160,31 @@ export class GiRenderer {
   private readonly neutralSh0: GPUTexture;
   private readonly neutralSh1: GPUTexture;
   private readonly neutralMeta: GPUTexture;
+  private oracleProbeOverride: {
+    readonly diffuse: GPUTexture;
+    readonly visibility: GPUTexture;
+    readonly identity: GPUTexture;
+  } | null = null;
+  private oracleEncodeHook: ((command: GPUCommandContext, resources: {
+    readonly depth: GPUTexture;
+    readonly nearest?: GPUTexture;
+    readonly camera: GPUBuffer;
+    readonly geometry: NativeSurfaceGeometry;
+    readonly visibility: GPUTexture;
+    readonly worldSdf: GiWorldSdf;
+    readonly surfaceCache: GiSurfaceCache;
+    readonly generation: GiSceneGeneration;
+    readonly width: number;
+    readonly height: number;
+    readonly frameIndex: number;
+  }) => void) | null = null;
+  private readonly vtFeedbackStats = {
+    attempted: 0,
+    succeeded: 0,
+    threw: 0,
+    lastError: null as string | null,
+    firstSuccessFrame: null as number | null
+  };
 
   get profile(): GlobalIlluminationSettings["profile"] {
     return this.settings.profile;
@@ -258,13 +283,14 @@ export class GiRenderer {
     const primary = this.primaryView === input.view;
     this.prepareOwners(input);
     const response = this.lightingResponse(input);
+    const override = this.oracleProbeOverride;
     return Object.freeze({
       owner: this,
       command: input.command,
-      active: false,
-      diffuse: this.neutralSh0,
-      visibility: this.neutralSh1,
-      identity: this.neutralMeta,
+      active: override !== null,
+      diffuse: override?.diffuse ?? this.neutralSh0,
+      visibility: override?.visibility ?? this.neutralSh1,
+      identity: override?.identity ?? this.neutralMeta,
       serial: input.frameIndex,
       primary,
       resetHistory: input.resetHistory,
@@ -425,17 +451,16 @@ export class GiRenderer {
           if (materials.virtual) {
             const virtualTextures = this.graphics.texture_residency.virtualTextures;
             if (virtualTextures !== null) {
+              this.vtFeedbackStats.attempted++;
               try {
                 feedback = virtualTextures.beginQueryFeedback(command);
-              } catch {
-                // Not yet exercised by any GPU run (this is G1 step 4's first wiring of a
-                // birth query that could hit a VT-routed material): beginQueryFeedback
-                // requires the ordinary VT frame to already be encoded into this same
-                // command, which may not hold at this point in the frame graph yet. Skip
-                // this serial's VT-routed birth materials rather than throw; a birth ray
-                // that lands on one just stays `void` this frame and retries next serial.
-                // G1 step 5 should check this against Sponza's real materials and fix the
-                // ordering if it trips here.
+                this.vtFeedbackStats.succeeded++;
+                if (this.vtFeedbackStats.firstSuccessFrame === null) {
+                  this.vtFeedbackStats.firstSuccessFrame = frame.serial;
+                }
+              } catch (error) {
+                this.vtFeedbackStats.threw++;
+                this.vtFeedbackStats.lastError = String((error as Error)?.stack ?? error);
                 feedback = undefined;
               }
             }
@@ -454,9 +479,33 @@ export class GiRenderer {
             feedback
           });
         }
+        if (this.oracleEncodeHook !== null && worldSdf !== null && surfaceCache !== null) {
+          this.oracleEncodeHook(command, {
+            depth: resources.depth,
+            nearest: resources.nearest,
+            camera: resources.camera,
+            geometry: resources.geometry,
+            visibility: resources.visibility,
+            worldSdf,
+            surfaceCache,
+            generation,
+            width: input.width,
+            height: input.height,
+            frameIndex: frame.serial
+          });
+        }
       }
     }
     // frame.active is always false until G2: no View-side GI work is encoded.
+  }
+
+  /** Test-only oracle hook setter (no production code path calls this). */
+  setOracleHooks(hooks: {
+    readonly probeOverride?: { readonly diffuse: GPUTexture; readonly visibility: GPUTexture; readonly identity: GPUTexture } | null;
+    readonly encodeHook?: GiRenderer["oracleEncodeHook"];
+  }): void {
+    if ("probeOverride" in hooks) this.oracleProbeOverride = hooks.probeOverride ?? null;
+    if ("encodeHook" in hooks) this.oracleEncodeHook = hooks.encodeHook ?? null;
   }
 
   private retireView(view: GPUViewContext): void {
@@ -478,10 +527,18 @@ export class GiRenderer {
    * World SDF owner's tracing resources (fine/coarse page tables + atlases), once both
    * exist. No production code path reads this getter. */
   get oracleWorldState(): { readonly generation: GiSceneGeneration; readonly worldSdf: GiWorldSdf;
-    readonly surfaceCache: GiSurfaceCache | null; readonly materials: GiSceneMaterials | null } | null {
+    readonly surfaceCache: GiSurfaceCache | null; readonly materials: GiSceneMaterials | null;
+    readonly vtFeedback: { readonly attempted: number; readonly succeeded: number; readonly threw: number;
+      readonly lastError: string | null; readonly firstSuccessFrame: number | null } } | null {
     const generation = this.lease?.generation ?? null;
     if (generation === null || this.worldSdf === null) return null;
-    return { generation, worldSdf: this.worldSdf, surfaceCache: this.surfaceCache, materials: this.materialsOwner };
+    return {
+      generation,
+      worldSdf: this.worldSdf,
+      surfaceCache: this.surfaceCache,
+      materials: this.materialsOwner,
+      vtFeedback: { ...this.vtFeedbackStats }
+    };
   }
 
   get cost() {
