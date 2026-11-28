@@ -188,19 +188,21 @@ World 不读 View 的产物；它只读 View 写入的 cell 需求（创建、�
 
 ### 3.3 屏幕 probe
 
-1. **放置。** 内部分辨率按 `P`（performance 32 px / quality 16 px）划分 tile。每个 tile 在有效 winner 像素中按每帧旋转的确定性序列选一个，用 `gi_view_read_winner`（`gi_view_receiver.ts:59`）得到世界位置和几何法线；没有 winner（天空）的 tile 记为无效 probe。1080p 下 performance 档 60×34 = 2,040 个 probe，quality 档 120×68 = 8,160 个。
-2. **射线。** 每 probe 每帧 `R_probe = 8` 条，半球均匀分层（2×4），按蓝噪声逐帧旋转。蓝噪声复用 SSSR 的 `blue-noise.bin`，起点沿法线偏移 1 个 fine 体素。
-3. **追踪链。**
-   - 拆分为两阶段 Dispatch（避免单 kernel VGPR 溢出与 warp 分化）：Pass A 走专用 `gi_screen_trace`（基于共享 `NearestDepthPyramid`，显式处理 Reverse-Z 下 `direction.z > 0` 朝相机射线，避免前景背面假命中）+ subgroup compact 写出 miss 队列；Pass B 用 indirect dispatch 仅对 miss 射线执行 `gi_world_trace` + `gi_world_radiance`。
-   - 屏幕命中时，由命中像素的深度重建位置，由 4 邻域深度差分出法线，然后查 cell；出屏、背面或厚度判定失败时，从最后安全点（而非盲目 `t_hit - 0.1 m`）交给 SDF 继续追。
+1. **放置。** 内部分辨率按 `P = 16 px`（performance / quality 统一 16 px；G2 前实验 A 实测证实 `120×68` 在消费端比 `60×34` 还略快且总帧时稳压 `≤ 3 ms`）划分 tile。每个 tile 在有效 winner 像素中按每帧旋转的确定性序列选一个，用 `gi_view_read_winner`（`gi_view_receiver.ts:59`）得到世界位置和几何法线；没有 winner（天空）的 tile 记为无效 probe。1080p 下两档均为 `120×68 = 8,160` 个 probe。
+2. **射线。** 每 probe 每帧 `R_probe` 条（performance `4` 条，2×2 半球分层，共 `32,640` 条；quality `8` 条，2×4 半球分层，共 `65,280` 条），按蓝噪声逐帧旋转。蓝噪声复用 SSSR 的 `blue-noise.bin`，起点沿法线偏移 1 个 fine 体素。
+3. **追踪链（三段式 Compact Indirect，实验 A/B 已验证快 2.55×–2.62× 且 0 背面假命中）。**
+   - **Pass A（Screen Trace + Compact）**：独立专用 `gi_screen_trace`（基于共享 `NearestDepthPyramid`，不改 `sssr_intersect.ts`），显式处理 Reverse-Z 下 `direction.z > 0` 朝相机射线；对未命中射线用 `subgroupExclusiveAdd` 紧缩写入 Miss Queue。
+   - **Prepare（1 workgroup，实测 0.003 ms）**：将 Miss 计数转为 `dispatchWorkgroupsIndirect` 参数。
+   - **Pass B（Indirect SDF + Cache）**：仅对 Miss 射线执行 `gi_world_trace` + `gi_world_radiance`，与 Pass A 隔离寄存器压力。
+   - 屏幕命中时，由命中像素的深度重建位置，由 4 邻域深度差分出法线，然后查 cell；出屏、命中前景背面或厚度判定失败时，从最后安全点 `t_last_clear`（而非盲目 `t_hit - 0.1 m`）交给 SDF 继续追（实验 B1 实测前景背面假命中 `0`、0.10–0.15 m 薄墙漏穿 `0`）。
    - SDF 命中则查 cell；逃逸则取环境辐亮度，并计入天空可见度；Unknown 或 cell 未就绪则不计入这个样本。
    - 不读相机 HDR（见 §7 决策点）。
 4. **累积。**
-   - 8 个样本按 SH-L1（RGB，12 个系数）投影，有效样本数单独记录。
-   - 时域：在上一帧 probe 网格中按世界位置重投影，用双线性加平面权重取 history，`α = 1/8`；history 失配时重置，reactivity 置 1。
-   - 空间：取 3×3 邻居 probe，以平面距离和法线夹角加权。
+   - `R_probe` 个样本按 SH-L1（RGB，12 个系数）投影，有效样本数单独记录。
+   - 时域：在上一帧 probe 网格中按世界位置重投影，用双线性加平面权重取 history，`α = 1/8`（4 spp 档可配更长 history 窗口）；history 失配时重置，reactivity 置 1。
+   - 空间：取 3×3 邻居 probe，以平面距离和法线夹角加权，并在此 Pass 对无效/边缘 probe 做空洞填充（避免 full-rate `NativeSurface` 内做 4×4 回退）。
    - 置信度 = 有效样本占比 × history 充分度。它表示"估计充分"，不同于 B1 的"有效样本占比"。
-5. **输出。** 产品分辨率为 probe 网格（performance 60×34，quality 120×68），格式见 §3.4。
+5. **输出。** 产品分辨率为 probe 网格（1080p 下 `120×68`），格式见 §3.4。
 
 ### 3.4 NativeSurface 与其他直接消费者
 
@@ -212,7 +214,7 @@ World 不读 View 的产物；它只读 View 写入的 cell 需求（创建、�
 
 - **漫反射与单次采样。** `NativeSurface` 通过单次 `native_gi_sample` 完成 2×2 probe 插值并按像素缓存供 `seed_surface` 与 `native_environment` 共享（零重复查询）：先读 binding 19（8 B）做深度/法线权重剪枝，被拒绝的 probe 跳过 binding 17/18（32 B）读取；边缘空洞填充前置到低分辨率 probe 空间滤波 Pass，不在 full-rate `NativeSurface` 内做 4×4 回退。SH-L1 采用 Geomerics/Sloan 非负能量守恒重构（消除强反弹负瓣振铃并保持法线贴图对比度），得到 `D = E/π`。
   `diffuse = mix(IBL · AO · sky, D · albedo · materialVisibility · contact, confidence)`：`sky` 是 probe 的真实天空可见度，`contact` 沿用 `contactOcclusion` 设置的屏幕 AO 调制。
-- **镜面与 SSSR。** `native_gi_specular` 改用真实的 `sky`，并对被遮蔽部分沿反射方向 `R` 用同一组 SH-L1 求值；base/coat 的环境近似与传给 SSSR 的 baseline 保持同源、同权重。绑定 19 纳入 FrameGraph 显式读写依赖。
+- **镜面与 SSSR。** `native_gi_specular` 改用真实的 `sky`，仅在被遮蔽（`occlusion < 0.999`）时沿反射方向 `R` 用同一组 SH-L1 求值（开阔区直接跳过 3 通道 SH 求值）；SH-L1 幂次项用 `exp2(p * log2(max(q, 1e-6)))` 降低 Turing SFU 压力。base/coat 的环境近似与传给 SSSR 的 baseline 保持同源、同权重。绑定 19 与 VT `vtResources` / `vtFeedback` 均纳入 FrameGraph 显式读写依赖。
 - **TemporalSeed。** 每个表面读 probe 的 reactivity，不再用全局 reset 标志。
 - **中性与关闭。** 没有 GI 产品时绑定 1×1 中性纹理（`sky = 1`、`confidence = 0`）。运行时开关不重编译材质程序，沿用现有中性路径。
 
@@ -234,14 +236,14 @@ World 不读 View 的产物；它只读 View 写入的 cell 需求（创建、�
 
 | 参数 | performance（1650 Ti） | quality（2060S 目标） |
 | --- | --- | --- |
-| probe 间距 `P` / 每帧射线 `R_probe` | 32 px / 8 | 16 px / 8 |
+| probe 间距 `P` / 每帧射线 `R_probe` | **16 px / 4**（G2 前实验 A 校准，原 32 px / 8） | 16 px / 8 |
 | SDF 半径 fine / coarse；`S_max` | 8 m / 32 m；48 | 12 m / 40 m；64 |
 | 图集砖数 / 资产页池上限 | 16k / 24 MiB | 32k / 32 MiB |
 | cell 容量 / `s0` | 2¹⁸ / 0.25 m | 2¹⁹ / 0.125 m |
 | `U_cells` / `N_birth`（冷启动） | 4,096 / 1,024（2,048） | 8,192 / 2,048（4,096） |
 | `B_compose` / `K_compose` | 256 / **64**（G1 实测校准，原 16） | 512 / **64** |
 
-G1 首次实测校准（1650 Ti，2026-11-28，见[实测](../performance/gi.md)）：`K_compose` 由 16 校准为 64（避免 Sponza coarse 砖候选溢出）；世界 SDF 命中阈值校准为 `0.6 × voxel`（补偿资产→世界双网格无符号 SDF 三线性重采样的 Jensen 下限），表面缓存更新射线偏移校准为 `0.15 m`；因核心 WebGPU 不支持 `r8uint` 可写存储纹理，图集采用 X 维 4× 位打包的 `r32uint`（`64×256×96`，每 texel 存 4 个 8-bit 体素；非空砖钳位 `0..254`，全空砖写 `0xffffffffu` 作为整砖跳过标记），细/粗两级图集总计 `12.00 MiB`（较未打包 `48.00 MiB` 省 `36.00 MiB`，G1 全量显存回落至约 `60.75 MiB`）；Surface Cache 哈希查找在命中点切平面内施加 `±0.5 cell` 确定性抖动（法线方向 0 偏移）。其余 G2 相关初值留待 G2 首测校准。
+G1 首次实测校准（1650 Ti，2026-11-28，见[实测](../performance/gi.md)）：`K_compose` 由 16 校准为 64（避免 Sponza coarse 砖候选溢出）；世界 SDF 命中阈值校准为 `0.6 × voxel`（补偿资产→世界双网格无符号 SDF 三线性重采样的 Jensen 下限），表面缓存更新射线偏移校准为 `0.15 m`；因核心 WebGPU 不支持 `r8uint` 可写存储纹理，图集采用 X 维 4× 位打包的 `r32uint`（`64×256×96`，每 texel 存 4 个 8-bit 体素；非空砖钳位 `0..254`，全空砖写 `0xffffffffu` 作为整砖跳过标记），细/粗两级图集总计 `12.00 MiB`（较未打包 `48.00 MiB` 省 `36.00 MiB`，G1 全量显存回落至约 `60.75 MiB`）；Surface Cache 哈希查找在命中点切平面内施加 `±0.5 cell` 确定性抖动（法线方向 0 偏移）。G2 开工前联合实验校准（1650 Ti 1080p Sponza，2026-11-28，见[实测](../performance/gi.md)）：三段式 Compact Indirect 在三档上均比单 Dispatch Inline 快 **2.54×–2.64×**；`performance` 档探针由 `32 px / 8 spp` 校准为 **`16 px / 4 spp`（`120×68`，32,640 射线）**，Compact 追踪实测 `0.82 ms`（P95 `1.02 ms`），消费端（含 `exp2/log2` 与开阔区跳过）`120×68` 增量 `+1.28 ms`（`60×34` 为 `+1.25 ms`），叠加 World `0.33 ms` 与放置/滤波估算 `~0.25 ms` 后中位约 **`2.68 ms`**（相对 `4 ms` 目标保留 `> 1.3 ms` 余量）；`gi_screen_trace` 策略 2（`direction.z > 0` + `t_last_clear`）将前景背面假命中与薄墙漏穿均清零；VT `beginQueryFeedback` 203/203 零抛错并补齐 FrameGraph 显式读写边。
 
 ## 4. 成本与能力
 
@@ -253,8 +255,8 @@ G1 首次实测校准（1650 Ti，2026-11-28，见[实测](../performance/gi.md)
 | 资产 SDF 页池与目录（同源页去重，上限 48 MiB；Sponza 实测 `worldSdfDirectoryAndTablesMiB`） | **22.08 MiB（实测）** | ≤ 32 MiB |
 | 缓存 + 诞生/更新队列与暂存（`GI/surface cache` + `GI/exact trace`） | **13.21 MiB（实测）** | ≈ 26 MiB |
 | 精确查询租约（`GI/query candidate`，Sponza 实测） | **13.43 MiB（实测）** | ≈ 18 MiB |
-| 屏幕 probe（3 纹理 + history）× View（G2 待测） | ≈ 0.3 MiB | ≈ 1.2 MiB |
-| **合计（G1+G2 前置优化实测不含 G2 probe）** | **60.75 MiB（实测）** | **≈ 101 MiB** |
+| 屏幕 probe（`120×68` 双缓冲 3 纹理 + Miss Queue）× View（G2 推算） | ≈ 2.2 MiB | ≈ 2.7 MiB |
+| **合计（G1 实测 + G2 估算）** | **≈ 63.0 MiB（G1 实测 60.75）** | **≈ 103 MiB** |
 
 ### 4.2 每帧 GPU 工作（推算，1080p，Sponza 量级）
 
@@ -263,17 +265,15 @@ G1 首次实测校准（1650 Ti，2026-11-28，见[实测](../performance/gi.md)
 - 屏幕步进：旧链 146,880 条屏幕射线耗时 0.35–0.71 ms，约 2.5–5 ns/条（旧实测 2.2f / P2）。
 - SDF：旧实现约 245 ns/条；原假设 1650 Ti 约 150 ns/条，**实测 1650 Ti 为 `19.24 ns/条`**（fine-only `18.21 ns/条`，mean 8.39 步、p95 17 步、0 例超限；World 整层稳态 `0.33 ms` / 漫游 `0.40 ms`，`coarseRayShare = 1.33%`，见[实测](../performance/gi.md)）。
 - 精确射线：约 0.5 µs/条。
-- 屏幕未命中率：按旧链直方图约 45%。
+- 屏幕未命中率：实验 A Sponza 实测约 **81.5%**（`screenHitRate ≈ 18.5%`）；采用 Compact Indirect 后 Pass B（SDF + Surface Cache 读）实测约 `26.1 ns/条`。
 
-| 项 | performance @1650 Ti | quality @2060S |
+| 项 | performance @1650 Ti（实测校准） | quality @1650 Ti 参照 / 2060S 目标 |
 | --- | ---: | ---: |
-| 屏幕 probe 追踪：2,040 × 8 / 8,160 × 8 条 → 其中约 45% 继续走 SDF | 0.1 + 1.1 ms | 0.3 + 2.3 ms |
-| cell 更新：4,096 / 8,192 个 cell × 约 1.5 条 SDF 射线 | 0.9 ms | 1.0 ms |
-| 衰减 / 选队：扫描 2¹⁸ / 2¹⁹ 个 cell | 0.05 ms | 0.08 ms |
-| 诞生：稳态约 0；冷启动 1,024 / 2,048 条精确射线 | 0–0.5 ms | 0–0.6 ms |
-| 合成：稳态 0；滚动时 ≤ 256 / 512 砖 | 0–0.4 ms | 0–0.5 ms |
-| probe 滤波 / SH + NativeSurface 相对现状的增量 | 0.3 ms | 0.4 ms |
-| **稳态 / 移动 / 冷启动** | **≈ 2.5 / 2.9 / 3.4 ms** | **≈ 4.1 / 4.6 / 4.7 ms** |
+| 屏幕 probe 追踪（Compact 三段式）：`120×68×4`（32,640 条） / `120×68×8`（65,280 条） | **0.82 ms**（P95 1.07 ms，实测） | **1.53 ms**（1650 Ti 实测）/ ≈ 0.9 ms @2060S |
+| World 层合计（cell 更新 4,096 / 衰减 / 诞生 / 合成，稳态 / 漫游） | **0.33 / 0.40 ms**（实测） | ≈ 0.5–0.8 ms @2060S |
+| probe 放置 + 3×3 空间滤波与空洞填充 + 时域重投影（`120×68`） | ≈ 0.25 ms（推算，待 G2 实测） | ≈ 0.25 ms |
+| NativeSurface 1080p 消费端增量（`120×68` SH-L1，含 `exp2/log2` 与开阔区镜面跳过） | **+1.28 ms**（P95 +1.41 ms，含优化实测） | ≈ 0.7 ms @2060S |
+| **稳态 / 移动合计** | **≈ 2.68 / 2.75 ms**（目标 ≤ 4 ms，硬门 ≤ 6 ms） | **≈ 2.4 / 2.7 ms @2060S** |
 
 **调节杠杆，按收益排序：**
 1. `R_probe` 从 8 降到 4，配合更长的时域累积：View 侧 SDF 成本减半。
@@ -286,7 +286,7 @@ G1 首次实测校准（1650 Ti，2026-11-28，见[实测](../performance/gi.md)
 ### 4.3 能力与绑定
 
 - **原子：** 哈希插入和续命只用 32 位 `atomicCompareExchangeWeak` / `atomicStore`，队列用 `atomicAdd`，不需要 64 位原子。
-- **纹理：** 图集为 `texture_3d<f32>`（`r8unorm`，可过滤）加线性 sampler，3D 尺寸 ≤ 256，远小于 core 上限 2048；页表放在 storage buffer。
+- **纹理：** 图集为 `texture_3d<u32>`（core 可写 `r32uint` X 维 4× 位打包，`64×256×96`，`textureLoad` 砖内手动三线性，85.7% 命中同字仅 4 次加载），3D 尺寸 ≤ 256，远小于 core 上限 2048；页表放在 storage buffer。
 - **storage buffer 数量：**
   - 现有精确查询需要每阶段 14 个，三角形缓存再加 1 个，共 15 个（`GiSceneQuery.ts:128-131`、`:156-157`）。
   - 追踪 kernel 估计：页表 1、cell 5（keys / life / geometry / material / 光照）、队列与输出 2–3，共 ≤ 10 个。
@@ -438,7 +438,7 @@ G1 首次实测校准（1650 Ti，2026-11-28，见[实测](../performance/gi.md)
 4. **失效（锚点 A1）：** 灯表 revision 变化时，能算出变化灯集合的，只重置受影响页内 cell 的 E_loc 计数，并把这些页里 E_ind 的计数压到 ≤ 2；算不出的就全表重置 E_loc。太阳和环境的状态不受影响。
 5. **分工：** 局部灯对可见表面的直接光照仍由 NativeSurface 现有的局部灯路径负责（`LocalLightWorkGenerator`），GI 只负责间接部分，不重复计算。
 
-**成本（推算）：** `U_cells` × 1 条 SDF 射线。按 §4.2 的假设单价约 +0.6 ms（performance）。灯格构建只在灯变化时执行。
+**成本（基于 G1 实测推算）：** `U_cells`（4,096）× 1 条 SDF 射线。按 `c9924ddc` 实测 `19.24 ns/条` 仅约 **+0.08–0.12 ms**（performance）。灯格构建只在灯变化时执行。
 
 **证据：** 单点光房间的单 / 多反弹参考区间（复用 `gi-surface-cache` 夹具，加一盏点光）；灯移动后，只有受影响页内的 cell 重收敛。
 
@@ -469,7 +469,7 @@ G1 首次实测校准（1650 Ti，2026-11-28，见[实测](../performance/gi.md)
 
 | 子模块 | 方向 | 确定的部分 | 待定 |
 | --- | --- | --- | --- |
-| **G4a 粗糙镜面兜底** | SSSR 未命中时按粗糙度分三段：`r < r_lo` 维持现状（环境 × 天空可见度）；`r_lo ≤ r < r_hi` 走 `gi_world_trace` + `gi_world_radiance`，每 tile 有射线预算；`r ≥ r_hi` 不发射线，用屏幕 probe 的 SH 在反射方向求值 | 只经锚点 A2 读 World；SSSR owner 不换，只在 miss 分支调用共享函数；未就绪或 Unknown 时退回现状 | `r_lo` / `r_hi`（暂定 0.25 / 0.6）、射线预算。G2 lab 要先记录 SSSR miss 的数量和粗糙度分布 |
+| **G4a 粗糙镜面兜底** | SSSR 未命中时按粗糙度分三段：`r < r_lo` 维持现状（环境 × 天空可见度）；`r_lo ≤ r < r_hi` 走 Compact Indirect `gi_world_trace` + `gi_world_radiance`（复用实验 A 验证的 2.6× VGPR 收益，不在 `sssr_intersect` 内联），每 tile 有射线预算；`r ≥ r_hi` 不发射线，用屏幕 probe 的 SH 在反射方向求值 | 只经锚点 A2 读 World；SSSR owner 与现有时空方差滤波链不换，仅接力 miss 分支；未就绪或 Unknown 时退回现状 | `r_lo` / `r_hi`（暂定 0.25 / 0.6）、射线预算。G2 lab 要先记录 SSSR miss 的数量和粗糙度分布 |
 | **G4b 2060S 资格** | `quality` 档整机实测：静止、移动、冷启动、换光；同构建 on/off 配对 | 门槛结构沿用 G2 #4–#7 | 门槛数值要等拿到 2060S 整机 |
 | **G4c 远场辐亮度 probe（条件）** | SDF 射线在 `R_near` 处截断，远段改读世界空间方向辐亮度 probe（§4.2） | 进入条件：实测 coarse 段超过 SDF 成本的一半 | 是否需要做 |
 | **G4d 场景级预计算档（远期）** | 把 cell 当传输节点做离线传输（Enlighten 式），作为静态场景的可选档 | 复用 cell 键（锚点 A4） | 是否立项 |
@@ -482,7 +482,7 @@ G1 首次实测校准（1650 Ti，2026-11-28，见[实测](../performance/gi.md)
 | 能力 | performance（1650 Ti 承诺） | quality（2060S 目标） | 引入模块 |
 | --- | --- | --- | --- |
 | 太阳 + 天空多次反弹、离屏颜色 | ✓ | ✓ | G1 + G2 |
-| 屏内接触细节 | 32 px probe | 16 px probe | G2 |
+| 屏内接触细节 | 16 px probe（4 spp） | 16 px probe（8 spp） | G2 |
 | 不漏光（≥ 10 cm 墙） | ✓ | ✓ | G1 |
 | 局部灯间接光 | 只取最近的若干盏（待定） | ✓ | G3b |
 | 运动物体不打断 GI | ✓（运动物体只作为接收者） | ✓ | G3a |

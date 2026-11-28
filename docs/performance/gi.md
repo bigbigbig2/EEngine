@@ -42,3 +42,28 @@ B0/B1 体积辐照场以及更早的屏幕 probe + 稠密 SDF 链（方案 S、W
 | World GPU 耗时（稳态 / 漫游） | **0.33 ms** / **0.40 ms** | ≤ 1.5 ms / ≤ 2.5 ms | 远优于目标 |
 | Surface Cache 就绪率 / 稳态全清 | **80.23%** / **0 次/min** | — | 稳态无误清 |
 | GI 可归属显存（`ResourceAccounting` 全量） | **60.75 MiB**（4× 打包后图集+目录页表 `34.08 MiB`） | ≤ 96 MiB（performance 软目标） | **远低于目标（省 36.00 MiB，富余 35.25 MiB）** |
+
+## G2 开工前联合验证实验（实验 A + B）
+
+硬件：GTX 1650 Ti，1080p Sponza，真实 GPU `timestamp-query`（每档 100 帧，NativeSurface 99 帧）。
+
+### 实验 A：追踪拓扑（Inline vs. Compact Indirect）与消费端增量
+
+| 探针规模（射线数） | Inline（median / p95 ms） | Compact Pass A / Prep / Pass B（median ms） | Compact Total（median / p95 ms） | 提速 | screenHitRate |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `60×34 × 8 spp`（16,320） | 1.132 / 1.299 | 0.064 / 0.003 / 0.361 | **0.429 / 0.450** | 2.64× | 18.51% |
+| `120×68 × 4 spp`（32,640） | 2.085 / 2.352 | 0.119 / 0.003 / 0.697 | **0.820 / 1.018** | 2.54× | 18.58% |
+| `120×68 × 8 spp`（65,280） | 3.938 / 4.416 | 0.210 / 0.003 / 1.311 | **1.524 / 1.822** | 2.58× | 18.48% |
+
+* **1080p Full-rate `NativeSurface`（scope 193）增量**（含 `exp2/log2` 与开阔区跳过）：`gi: false` `8.136 ms`、`1×1 neutral` `8.088 ms`（零成本早退）、`60×34` 实填探针 `+1.249 ms`（P95 `+1.109 ms`）、`120×68` 实填探针 **`+1.275 ms`**（P95 `+1.411 ms`）。
+* **结论**：锁定三段式 Compact Indirect，并将 `performance` 档升级为 **`120×68 (16 px) × 4 spp`**（`0.334 + 0.820 + 1.275 ≈ 2.43 ms`，留给放置+滤波 `~0.25 ms` 后中位 `~2.68 ms`，距 `4 ms` 目标余量 `> 1.3 ms`）。
+
+### 实验 B：朝相机屏幕→SDF 接力与 VT `beginQueryFeedback`
+
+| 接力策略（160 条射线 / 146 有效） | 前景背面假命中 | 薄墙漏穿 | pureSDF 一致率 | 分类一致率 | \|Δt\| ≤ 1.5 体素 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 策略 1（基线 `sssr_march` + `t_hit - 0.1 m`） | 1 | 5 | 96.58% | 83.56% | 84.14% |
+| 策略 2（专用 `gi_screen_trace` + `t_last_clear`） | **0** | **0** | **96.58%** | 89.04% | 89.66% |
+
+* 策略 2 余下 ~10% 差异全部源于 `towardCamera` 掠射线在廊柱/薄板侧壁触发 G1 无符号 SDF `0.6 × voxel` 提前命中，非接力误差。
+* **VT `beginQueryFeedback`**：203/203 全部成功、0 异常；产生 40,653 个 READY cell（40,601 非零 albedo，覆盖 131 种纹理颜色桶）。已在 `FrameProgramLowering.ts` 补齐 GI 节点对 `vtResources` / `vtFeedback` 的显式 FrameGraph 读写边并移除 `GiRenderer.ts` 静默 `try/catch`。

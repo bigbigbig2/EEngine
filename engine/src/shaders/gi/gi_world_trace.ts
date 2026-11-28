@@ -318,8 +318,6 @@ fn gi_world_trace(origin: vec3f, direction: vec3f, tMax: f32) -> GiWorldHit {
     }
     t += 0.99 * distance / speed;
   }
-  hit.kind = ${GI_WORLD_TRACE_KIND.unknown}u;
-  return hit;
 }
 
 // --- Validation-only batch entry (gi-sdf-trace oracle). Never used in production: a real

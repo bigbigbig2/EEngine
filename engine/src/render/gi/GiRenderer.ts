@@ -452,16 +452,10 @@ export class GiRenderer {
             const virtualTextures = this.graphics.texture_residency.virtualTextures;
             if (virtualTextures !== null) {
               this.vtFeedbackStats.attempted++;
-              try {
-                feedback = virtualTextures.beginQueryFeedback(command);
-                this.vtFeedbackStats.succeeded++;
-                if (this.vtFeedbackStats.firstSuccessFrame === null) {
-                  this.vtFeedbackStats.firstSuccessFrame = frame.serial;
-                }
-              } catch (error) {
-                this.vtFeedbackStats.threw++;
-                this.vtFeedbackStats.lastError = String((error as Error)?.stack ?? error);
-                feedback = undefined;
+              feedback = virtualTextures.beginQueryFeedback(command);
+              this.vtFeedbackStats.succeeded++;
+              if (this.vtFeedbackStats.firstSuccessFrame === null) {
+                this.vtFeedbackStats.firstSuccessFrame = frame.serial;
               }
             }
           }

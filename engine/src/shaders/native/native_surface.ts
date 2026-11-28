@@ -256,10 +256,11 @@ fn native_gi_eval_sh_l1_channel(sh: vec4f, dir_n: vec3f) -> f32 {
     return l0;
   }
   let dir = l1 / len;
-  let q = 0.5 * (1.0 + dot(dir, dir_n));
+  let q = max(0.5 * (1.0 + dot(dir, dir_n)), 0.0);
   let p = 1.0 + 2.0 * r;
   let a = (1.0 - r) / (1.0 + r);
-  return l0 * (a + (1.0 - a) * (p + 1.0) * pow(max(q, 0.0), p));
+  let lobe = select(0.0, exp2(p * log2(q)), q > 1e-6);
+  return l0 * (a + (1.0 - a) * (p + 1.0) * lobe);
 }
 
 fn native_gi_eval_sh_l1(probe: NativeGiProbe, dir_n: vec3f) -> vec3f {
@@ -351,8 +352,11 @@ fn native_gi_specular(environment: vec3f, probe: NativeGiProbe, reflection_dir: 
     return environment;
   }
   let visibility = probe.visibility.r;
-  let local_radiance = native_gi_eval_sh_l1(probe, reflection_dir);
   let occlusion = saturate(pow(n_dot_v + visibility, exp2(-16.0 * roughness - 1.0)) - 1.0 + visibility);
+  if occlusion >= 0.999 {
+    return environment;
+  }
+  let local_radiance = native_gi_eval_sh_l1(probe, reflection_dir);
   return mix(local_radiance, environment, occlusion);
 }
 `;

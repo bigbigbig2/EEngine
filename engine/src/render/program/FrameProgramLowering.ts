@@ -1068,10 +1068,13 @@ function compileSceneGraph(
       })
     );
     gi.read(result.frame.visibilityKey);
-    for (const id of [result.frame.depth, nearestDepth]) {
+    for (const id of [result.frame.depth, nearestDepth, ...vtResources]) {
       if (id !== undefined && id !== null) {
         gi.read(id);
       }
+    }
+    if (vtFeedback !== undefined) {
+      vtFeedback = gi.write(vtFeedback);
     }
     giField = gi.write(
       graph.import_resource(

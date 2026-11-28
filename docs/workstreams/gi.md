@@ -114,11 +114,11 @@ verifies:
 
 **整卡交付。**
 
-1. 屏幕 probe：放置、追踪、滤波、SH；
-2. 把 `sssr_march` 抽成共享 WGSL；
-3. NativeSurface 的绑定 17/18/19 按新语义接入：漫反射、镜面遮蔽、SSSR baseline、TemporalSeed；
+1. 屏幕 probe（`120×68`，performance `4 spp` / quality `8 spp`）：放置、三段式 Compact Indirect 追踪（Pass A 专用 `gi_screen_trace` + `subgroupExclusiveAdd` → Prepare 1 wg → Pass B Indirect `gi_world_trace` + `gi_world_radiance`）、3×3 空间滤波含空洞填充、时域重投影、SH-L1 打包输出；
+2. 独立实现专用 `gi_screen_trace`（策略 2：Reverse-Z `direction.z > 0` 朝相机处理 + `t_last_clear` 交接，不改 `sssr_intersect.ts` 以保护 SSSR 逐位一致门 #2）；
+3. NativeSurface 绑定 17/18/19 与单次 `native_gi_sample` / 非负 SH-L1 已在 `c9924ddc` 前置切换并完成消费端与旧分支清理；G2 接通真实探针输出并补齐 FrameGraph 的 VT 显式边（已前置合入）；
 4. FrameProgram 节点、DevTools scope、档位、开关、多 View、resize、生命周期；
-5. 删除 NativeSurface 的旧 GI 分支和剩余的旧 oracle / lab；
+5. 删除剩余旧 oracle / lab；
 6. 同步 domain、性能页和来源账本。
 
 **给后续模块的输出（不卡门，在 #4 的同一次加载里记录）：** SSSR miss 的像素数和粗糙度直方图（G4a 的输入）；屏幕追踪三类射线占比和 SDF 段 ns/条（G3b 预算的输入）；cell 就绪时间分布（G3a 的 `N_box` / `R_infl` 输入）。绑定 17/18/19 的布局在本卡定稿（锚点 A6），之后不得再改。
@@ -127,7 +127,7 @@ verifies:
 
 **前置**：G1 已闭合。
 
-**范围**：在 G1 的基础上加上 `native_surface.ts` 和 `NativeSurface.ts` 的 GI 接口、`sssr_intersect.ts`（只做共享函数抽取）、`NativeTemporalSeed` 的 GI 读取、示例的 GI 开关。SSSR、TAA、AO 的 owner 都不替换。
+**范围**：在 G1 的基础上加上 `native_surface.ts` 和 `NativeSurface.ts` 的 GI 接口、`NativeTemporalSeed` 的 GI 读取、示例的 GI 开关（不动 `sssr_intersect.ts`）。SSSR、TAA、AO 的 owner 都不替换。
 
 **集中验收。** 只跑这一批，单轮，合计约 15 分钟。
 
@@ -158,6 +158,7 @@ verifies:
 | 2026-11-28 | 文档 | 旧设计、工作线、日志、性能页归档到 `docs/history/`；新建设计、工作线、日志、性能页 | 本页 |
 | 2026-11-28 | 验证 | 测试纪律：施工中只做快检，整卡集中验收单轮 ≤ 15 min，门槛分硬门和目标两层，首版不定得过严 | 本页"验证纪律" |
 | 2026-11-28 | G3/G4 | G3/G4 写到方向级并锁定 8 条跨模块锚点；依赖 G1/G2 实测的数字标"待定"，G2 闭合后再逐子模块写到可审批 | [设计 §6.3–§6.6](../design/eengine-gi-surface-cache-2026-11.md#63-跨模块锚点g1-定下后续模块不得改) |
+| 2026-11-28 | G2 拓扑与档位 | 实验 A/B 实测锁定：强制三段式 Compact Indirect（快 2.55×–2.62×）；`performance` 档升级为 `120×68 (16 px) × 4 spp`；屏幕追踪用独立 `gi_screen_trace`（策略 2，0 背面假命中/0 薄墙漏穿）不改 `sssr_intersect.ts` | [G2 前实验实测](../performance/gi.md#g2-开工前联合验证实验实验-a--b) |
 
 ## 待验证问题
 
