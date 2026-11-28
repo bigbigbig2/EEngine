@@ -6,7 +6,6 @@ import { GPU_INSTANCE_FLAGS, GPU_INSTANCE_RECORD_WGSL } from "../../gpu/GpuInsta
 import { giAssetDistanceWgsl } from "./gi_asset_distance.js";
 import { giExactLeafWgsl } from "./gi_exact_leaf.js";
 import { GI_HIT_FOOTPRINT_WGSL } from "./gi_hit_material.js";
-import { GI_PROBE_CLEARANCE_OCTANTS } from "./gi_clearance.js";
 
 export const GI_SCENE_QUERY_WORKGROUP = 32;
 export const GI_SCENE_RAY_BYTES = 48;
@@ -217,7 +216,7 @@ struct GiSceneAttributes {
  * empty child `first == 0xffffffff`); a pending entry is a group index, or a leaf child's
  * node index with bit 31. Same Hit/Unknown contract as the binary walk.
  */
-export function giSceneQueryWgsl(clearanceSettings = "", cachedTriangles = false, wide = false): string {
+export function giSceneQueryWgsl(cachedTriangles = false, wide = false): string {
   return /* wgsl */ `
 ${GPU_INSTANCE_RECORD_WGSL}
 ${GEOMETRY_QUERY_INSTANCE_WGSL}
@@ -636,134 +635,6 @@ fn gi_scene_trace(@builtin(global_invocation_id) id: vec3u) {
   gi_hits[id.x] = hit;
 }
 
-${clearanceSettings === "" ? "" : /* wgsl */ `
-${clearanceSettings}
-@group(0) @binding(15) var<uniform> gi_certificate_field: GiFieldSettings;
-@group(0) @binding(16) var<storage, read_write> gi_certificate: array<vec4f>;
-@group(0) @binding(18) var<storage, read> gi_certificate_placement: array<vec4f>;
-
-fn gi_certificate_blocker(low: vec3f, high: vec3f, center: vec3f, side: vec3f, extent: vec3f) -> vec3f {
-  let first = (low - center) * side;
-  let second = (high - center) * side;
-  let padding = max(vec3f(0.000002), (max(abs(low), abs(high)) + abs(center)) * 0.000002);
-  let entry = min(first, second) - padding;
-  let exit = max(first, second) + padding;
-  if any(exit < vec3f(0.0)) || any(entry >= extent) {
-    return extent;
-  }
-  let fraction = entry / extent;
-  let index = select(select(2u, 1u, fraction.y >= fraction.z), 0u, fraction.x >= max(fraction.y, fraction.z));
-  if entry[index] <= 0.0 {
-    return vec3f(0.0);
-  }
-  var clipped = extent;
-  clipped[index] = entry[index];
-  return clipped;
-}
-
-fn gi_certificate_overlaps(low: vec3f, high: vec3f, center: vec3f, side: vec3f, extent: vec3f) -> bool {
-  let first = (low - center) * side;
-  let second = (high - center) * side;
-  let padding = max(vec3f(0.000002), (max(abs(low), abs(high)) + abs(center)) * 0.000002);
-  return all(max(first, second) + padding >= vec3f(0.0)) && all(min(first, second) - padding < extent);
-}
-
-fn gi_certificate_world_box(node: GiSceneNode, matrix: array<f32, 12>) -> mat2x3f {
-  let mid = node.low * 0.5 + node.high * 0.5;
-  let halfExtent = node.high * 0.5 - node.low * 0.5;
-  let world = gi_leaf_affine(matrix, mid, 1.0);
-  let col0 = abs(vec3f(matrix[0], matrix[1], matrix[2]));
-  let col1 = abs(vec3f(matrix[4], matrix[5], matrix[6]));
-  let col2 = abs(vec3f(matrix[8], matrix[9], matrix[10]));
-  let magnitude = max(abs(node.low), abs(node.high));
-  let errorScale = col0 * magnitude.x + col1 * magnitude.y + col2 * magnitude.z + abs(vec3f(matrix[3], matrix[7], matrix[11]));
-  let extent = col0 * halfExtent.x + col1 * halfExtent.y + col2 * halfExtent.z + max(vec3f(1.0), errorScale) * 0.000002;
-  return mat2x3f(world - extent, world + extent);
-}
-
-${cachedTriangles ? /* wgsl */ `
-// Triangle-precision clipping inside a leaf: a cluster box usually contains the receiver's
-// own surface, so clipping by it alone certifies nothing near walls. Each triangle's world
-// box clips instead (exact for the axis-aligned planes that dominate architecture).
-fn gi_certificate_triangles(node: GiSceneNode, matrix: array<f32, 12>, center: vec3f, side: vec3f, initial: vec3f) -> vec3f {
-  var extent = initial;
-  gi_leaf_directory_base = node.first & 0x7fffffffu;
-  let at = ${GEOMETRY_QUERY_DIRECTORY_HEADER_BYTES / 4}u + node.second * ${GEOMETRY_QUERY_DIRECTORY_CLUSTER_BYTES / 4}u;
-  let triangles = min(gi_leaf_word(at + 3u), 128u);
-  let first = gi_leaf_word(at + 19u);
-  for (var candidate = 0u; candidate < triangles && all(extent > vec3f(0.0)); candidate++) {
-    let address = (first + candidate) * 3u;
-    let a = gi_leaf_affine(matrix, gi_triangle_cache[address].xyz, 1.0);
-    let b = gi_leaf_affine(matrix, gi_triangle_cache[address + 1u].xyz, 1.0);
-    let c = gi_leaf_affine(matrix, gi_triangle_cache[address + 2u].xyz, 1.0);
-    let low = min(a, min(b, c));
-    let high = max(a, max(b, c));
-    if gi_certificate_overlaps(low, high, center, side, extent) {
-      extent = gi_certificate_blocker(low, high, center, side, extent);
-    }
-  }
-  return extent;
-}
-` : ""}
-@compute @workgroup_size(${GI_SCENE_QUERY_WORKGROUP})
-fn gi_certify_probe_space(@builtin(global_invocation_id) id: vec3u) {
-  ${cachedTriangles ? "gi_use_triangle_cache = true;" : ""}
-  let local = id.x / ${GI_PROBE_CLEARANCE_OCTANTS}u;
-  let probe = gi_certificate_field.sequence.w + local;
-  if local >= gi_certificate_field.update.x || probe * ${GI_PROBE_CLEARANCE_OCTANTS}u >= arrayLength(&gi_certificate) { return; }
-  let octant = id.x % ${GI_PROBE_CLEARANCE_OCTANTS}u;
-  let center = gi_probe_origin(probe, gi_certificate_field.lattice, gi_certificate_placement[probe]);
-  let side = select(vec3f(1.0), vec3f(-1.0), (vec3u(octant, octant >> 1u, octant >> 2u) & vec3u(1u)) != vec3u(0u));
-  // Certified box capped at the level-1 size: coarse probes would otherwise clip every triangle of
-  // a 7 m box. A smaller box certifies less (conservative); the rest uses Chebyshev visibility.
-  var extent = vec3f(min(gi_level_spacing(gi_probe_level(probe), gi_certificate_field.lattice), 2.0 * gi_certificate_field.lattice.w) * 1.75);
-  var visits = 0u;
-  if gi_query_limits.x > gi_query_limits.w { extent = vec3f(0.0); }
-  for (var index = gi_query_limits.w; index < gi_query_limits.w * 2u && all(extent > vec3f(0.0)); index++) {
-    let instance = gi_top[index];
-    if instance.occupied == 0u || !gi_certificate_overlaps(instance.low, instance.high, center, side, extent) { continue; }
-    let source = gi_instances[instance.instance];
-    let transform = gi_transforms[instance.instance];
-    let asset = gi_query_asset(vec3u(source.product_table_slot, eengine_instance_geometry_generation(source), source.geometry_record_index));
-    if asset.ranges.x == 0xffffffffu || !eengine_instance_virtual_geometry(source) || source.dynamic_revision != 0u ||
-      (transform.shardGenerationMaskFlags[3] & 0x80000000u) != 0u || transform.shardGenerationMaskFlags[2] == 0u {
-      extent = gi_certificate_blocker(instance.low, instance.high, center, side, extent);
-      continue;
-    }
-    var stack: array<u32, 32>;
-    ${wide ? `var count = 4u;
-    for (var slot = 0u; slot < 4u; slot++) { stack[slot] = asset.ranges.x * 4u + slot; }` : `var count = 1u;
-    stack[0] = asset.ranges.x;`}
-    while count != 0u && all(extent > vec3f(0.0)) {
-      count--;
-      let node = gi_nodes[stack[count]];
-      ${wide ? "if node.first == 0xffffffffu { continue; }" : ""}
-      let box = gi_certificate_world_box(node, transform.objectToWorld);
-      visits++;
-      if visits > 1024u || !all(abs(box[0]) < vec3f(1.0e30)) || !all(abs(box[1]) < vec3f(1.0e30)) {
-        extent = vec3f(0.0);
-        break;
-      }
-      if !gi_certificate_overlaps(box[0], box[1], center, side, extent) { continue; }
-      if (node.first & 0x80000000u) != 0u {
-        ${cachedTriangles ? `if gi_use_triangle_cache {
-          extent = gi_certificate_triangles(node, transform.objectToWorld, center, side, extent);
-        } else ` : ""}{
-          extent = gi_certificate_blocker(box[0], box[1], center, side, extent);
-        }
-      } else if count + ${wide ? 4 : 2}u <= 32u {
-        ${wide ? `for (var slot = 0u; slot < 4u; slot++) { stack[count + slot] = node.first * 4u + slot; }
-        count += 4u;` : `stack[count] = node.first;
-        stack[count + 1u] = node.second;
-        count += 2u;`}
-      } else {
-        extent = vec3f(0.0);
-      }
-    }
-  }
-  gi_certificate[probe * ${GI_PROBE_CLEARANCE_OCTANTS}u + octant] = vec4f(extent, f32(all(extent > vec3f(0.0))));
-}
-`}
 
 `;
 }

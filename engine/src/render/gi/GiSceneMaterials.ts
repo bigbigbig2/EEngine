@@ -23,15 +23,12 @@ export class GiSceneMaterials extends GiGpuOwner {
   private readonly indirect: GPUBuffer;
   private readonly settings: readonly [GPUBuffer, GPUBuffer];
   private readonly passes: readonly [readonly Pass[], readonly Pass[]];
-  /** GI-only emission upper bound per Native material slot (f32; 0 = proven non-emissive).
-   * Read by the World emitter list build (gi_world_field.ts); weights selection only. */
-  readonly emissionBounds: GPUBuffer;
   readonly virtual: boolean;
   get hasCoverage(): boolean { return this.passes[1].length !== 0; }
 
   private constructor(device: GPUDevice, readonly lease: Lease, private readonly classify: GPUComputePipeline, private readonly finalize: GPUComputePipeline,
     routes: readonly [readonly Route[], readonly Route[]], pipelines: readonly [readonly GPUComputePipeline[], readonly GPUComputePipeline[]],
-    constants: Float32Array<ArrayBuffer>, directory: Uint32Array<ArrayBuffer>, bounds: Float32Array<ArrayBuffer>,
+    constants: Float32Array<ArrayBuffer>, directory: Uint32Array<ArrayBuffer>,
     private readonly capacity: number,
     maximumBytes: number, accounting?: ResourceAccounting) {
     super(device, "GI/native hit", maximumBytes, accounting);
@@ -41,7 +38,6 @@ export class GiSceneMaterials extends GiGpuOwner {
       const maxRoutes = Math.max(1, routes[0].length, routes[1].length);
       this.constants = this.allocate("constants", constants.byteLength, storage);
       this.directory = this.allocate("route directory", directory.byteLength, storage);
-      this.emissionBounds = this.allocate("emission bounds", bounds.byteLength, storage);
       this.queue = this.allocate("bounded hit IDs", maxRoutes * capacity * 4, GPUBufferUsage.STORAGE);
       this.counters = this.allocate("route counters", maxRoutes * 16, storage);
       this.indirect = this.allocate("indirect arguments", maxRoutes * 16, GPUBufferUsage.INDIRECT | GPUBufferUsage.STORAGE);
@@ -64,7 +60,6 @@ export class GiSceneMaterials extends GiGpuOwner {
       this.virtual = routes[0].some((route) => route.bindings.program.virtualTextures === true);
       device.queue.writeBuffer(this.constants, 0, constants);
       device.queue.writeBuffer(this.directory, 0, directory);
-      device.queue.writeBuffer(this.emissionBounds, 0, bounds);
     } catch (error) {
       this.destroy();
       throw error;
@@ -88,7 +83,6 @@ export class GiSceneMaterials extends GiGpuOwner {
     }
     const count = lease.publication.materialSlotCount;
     const directory = new Uint32Array(Math.max(1, count) * 2);
-    const bounds = new Float32Array(Math.max(1, count));
     const routes: [Route[], Route[]] = [[], []];
     const values: Float32Array<ArrayBuffer>[] = [];
     let words = 0;
@@ -96,10 +90,10 @@ export class GiSceneMaterials extends GiGpuOwner {
       if (source.slot >= count) {
         throw new RangeError("GI material has no Native directory slot");
       }
+      // CPU admission only (G1 retired the GPU emission table with its sole reader; G3e may restore it).
       if (!(source.emissionBound >= 0) || !Number.isFinite(source.emissionBound)) {
         throw new RangeError("GI material emission bound must be finite and non-negative");
       }
-      bounds[source.slot] = source.emissionBound;
       for (const phase of [0, 1] as const) {
         const bindings = phase === 0 ? source.material : source.coverage;
         const constants = phase === 0 ? source.materialConstants : source.coverageConstants;
@@ -157,7 +151,7 @@ export class GiSceneMaterials extends GiGpuOwner {
       return pipeline;
     })));
     const [[classify, finalize], shading, coverage] = await Promise.all([classifier, pending[0]!, pending[1]!]);
-    return new GiSceneMaterials(device, lease, classify, finalize, routes, [shading, coverage], constants, directory, bounds, capacity,
+    return new GiSceneMaterials(device, lease, classify, finalize, routes, [shading, coverage], constants, directory, capacity,
       maximumBytes, accounting);
   }
 

@@ -7,8 +7,6 @@ import { GI_BUILD_TRIANGLES_WGSL, GI_CACHED_TRIANGLE_BYTES, GI_SCENE_HIT_BYTES, 
   giSceneQueryWgsl } from "../../shaders/gi/gi_scene_query.js";
 import { GiGpuOwner } from "./GiGpuOwner.js";
 import { giSceneIndex } from "./GiSceneIndex.js";
-import { GI_WORLD_FIELD_SETTINGS_WGSL } from "../../shaders/gi/gi_world_field.js";
-import { GI_PROBE_CLEARANCE_OCTANTS } from "../../shaders/gi/gi_clearance.js";
 
 export interface GiSceneQuerySource {
   readonly sourceSnapshot: GPUBuffer;
@@ -29,8 +27,8 @@ export interface GiSceneQueryDomain {
   readonly high: readonly [number, number, number];
 }
 
-type QueryPipelines = readonly [GPUComputePipeline, GPUComputePipeline, GPUComputePipeline, GPUComputePipeline];
-type CachePipelines = readonly [GPUComputePipeline, GPUComputePipeline, GPUComputePipeline];
+type QueryPipelines = readonly [GPUComputePipeline, GPUComputePipeline, GPUComputePipeline];
+type CachePipelines = readonly [GPUComputePipeline, GPUComputePipeline];
 /** Index 0: binary mesh trees; index 1: BVH4 mesh trees (validation-side wide-BVH comparison). */
 const pipelines = [new WeakMap<GPUDevice, Promise<QueryPipelines>>(), new WeakMap<GPUDevice, Promise<QueryPipelines>>()] as const;
 const cachePipelines = [new WeakMap<GPUDevice, Promise<CachePipelines>>(), new WeakMap<GPUDevice, Promise<CachePipelines>>()] as const;
@@ -56,7 +54,6 @@ export class GiSceneQuery extends GiGpuOwner {
     private readonly pipeline: GPUComputePipeline,
     private readonly buildTop: GPUComputePipeline,
     private readonly refit: GPUComputePipeline,
-    private readonly certify: GPUComputePipeline,
     private readonly source: GiSceneQuerySource,
     private readonly leases: readonly GeometryQueryGeometryLease[],
     maximumBytes: number,
@@ -136,22 +133,18 @@ export class GiSceneQuery extends GiGpuOwner {
       pending = Promise.all([run({
         label: "GI scene query",
         layout: "auto",
-        compute: { module: device.createShaderModule({ label: "GI scene query", code: giSceneQueryWgsl("", false, wide) }), entryPoint: "gi_scene_trace" },
+        compute: { module: device.createShaderModule({ label: "GI scene query", code: giSceneQueryWgsl(false, wide) }), entryPoint: "gi_scene_trace" },
       }), run({
         label: "GI instance index", layout: "auto",
         compute: { module: device.createShaderModule({ code: GI_SCENE_TOP_LEVEL_WGSL }), entryPoint: "gi_build_top" },
       }), run({
         label: "GI leaf index refit", layout: "auto",
         compute: { module: device.createShaderModule({ code: giSceneRefitWgsl(wide) }), entryPoint: "gi_refit_leaves" },
-      }), run({
-        label: "GI certify local empty space", layout: "auto", compute: {
-          module: device.createShaderModule({ code: giSceneQueryWgsl(GI_WORLD_FIELD_SETTINGS_WGSL, false, wide) }), entryPoint: "gi_certify_probe_space",
-        },
       })]);
       pipelines[variant].set(device, pending);
       void pending.catch(() => { pipelines[variant].delete(device); });
     }
-    const [trace, top, refit, certify] = await pending;
+    const [trace, top, refit] = await pending;
     let cached = cacheTriangles ? cachePipelines[variant].get(device) : undefined;
     if (cacheTriangles && device.limits.maxStorageBuffersPerShaderStage < 15) {
       throw new RangeError("GI exact triangle cache requires 15 storage bindings");
@@ -164,43 +157,18 @@ export class GiSceneQuery extends GiGpuOwner {
         compute: { module: device.createShaderModule({ code: GI_BUILD_TRIANGLES_WGSL }), entryPoint: "gi_build_triangles" },
       }), run({
         label: "GI cached triangle query", layout: "auto",
-        compute: { module: device.createShaderModule({ code: giSceneQueryWgsl("", true, wide) }), entryPoint: "gi_scene_trace" },
-      }), run({
-        label: "GI certify local empty space (triangles)", layout: "auto", compute: {
-          module: device.createShaderModule({ code: giSceneQueryWgsl(GI_WORLD_FIELD_SETTINGS_WGSL, true, wide) }), entryPoint: "gi_certify_probe_space",
-        },
+        compute: { module: device.createShaderModule({ code: giSceneQueryWgsl(true, wide) }), entryPoint: "gi_scene_trace" },
       })]);
       cachePipelines[variant].set(device, cached);
       void cached.catch(() => { cachePipelines[variant].delete(device); });
     }
-    return new GiSceneQuery(device, trace, top, refit, certify, source, leases, maximumBytes, distance, accounting, await cached, wide, domain);
+    return new GiSceneQuery(device, trace, top, refit, source, leases, maximumBytes, distance, accounting, await cached, wide, domain);
   }
 
-  /** Instance records, transforms and world bounds this query traces (read-only; the World
-   * emitter list is built from them for the same generation). */
+  /** Instance records, transforms and world bounds this query traces (read-only; the World SDF
+   * compose culls the same generation's instances from them). */
   get instanceSource(): GiSceneQuerySource {
     return this.source;
-  }
-
-  certifyProbeSpace(command: GPUCommandContext, settings: GPUBuffer, placement: GPUBuffer, output: GPUBuffer, count: number,
-    timestampWrites?: GPUComputePassTimestampWrites): void {
-    if (!this.built && this.buildCommand !== command) {
-      throw new Error("GI clearance certificates require the same retained scene index as transport");
-    }
-    this.observe(command);
-    const certify = this.cached?.[2] ?? this.certify;
-    const buffers: readonly (readonly [number, GPUBuffer])[] = [[5, this.nodes], [6, this.assets],
-      [7, this.source.sourceSnapshot], [8, this.source.records], [9, this.top], [14, this.limits], [15, settings], [16, output],
-      [18, placement], ...(this.triangleCache === null ? [] : [[4, this.directories] as const, [17, this.triangleCache] as const])];
-    const group = this.device.createBindGroup({
-      layout: certify.getBindGroupLayout(0),
-      entries: buffers.map(([binding, buffer]) => ({ binding, resource: { buffer } })),
-    });
-    const pass = command.gpu_encoder.beginComputePass({ label: "GI certify local empty space", timestampWrites });
-    pass.setPipeline(certify);
-    pass.setBindGroup(0, group);
-    pass.dispatchWorkgroups(Math.ceil(count * GI_PROBE_CLEARANCE_OCTANTS / GI_SCENE_QUERY_WORKGROUP));
-    pass.end();
   }
 
   encode(command: GPUCommandContext, rays: GPUBuffer, hits: GPUBuffer, count: number, rayOffset = 0, hitOffset = 0,
