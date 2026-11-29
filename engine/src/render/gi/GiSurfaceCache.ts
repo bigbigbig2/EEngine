@@ -312,6 +312,11 @@ export class GiSurfaceCache extends GiGpuOwner {
     return owner;
   }
 
+  /** True once compute pipelines are compiled and ready to execute. */
+  get ready(): boolean {
+    return !this.stopped && this.pipelinesByPhysical !== null;
+  }
+
   get diagnostics() {
     return Object.freeze({ cursor: this.cursor, tilesCleared: this.tilesCleared,
       environmentClamps: this.environmentClamps, localLightResets: this.localLightResets,

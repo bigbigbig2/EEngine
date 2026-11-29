@@ -18,6 +18,11 @@ export class GeometryQueryInstanceSnapshot {
   private encodedCommand: GPUCommandContext | null = null;
   private copied = false;
   private publishedRevision: number | null = null;
+
+  /** Latest committed GpuScene content revision reflected in this snapshot (updates on refreshInPlace). */
+  get currentContentRevision(): number {
+    return this.publishedRevision ?? this.contentRevision;
+  }
   private destroyed = false;
   private references = 1;
   retain(): this {

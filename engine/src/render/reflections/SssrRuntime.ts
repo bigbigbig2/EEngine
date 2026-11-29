@@ -91,6 +91,23 @@ export interface SssrFrameInput {
     readonly lobe: 0 | 1;
     readonly texture: GPUTexture;
   };
+  /** Optional G4a GI rough-specular fallback invoked between SSSR intersect and temporal. */
+  readonly giFallback?: (
+    encoder: GPUCommandEncoder,
+    args: {
+      readonly fullWidth: number;
+      readonly fullHeight: number;
+      readonly workWidth: number;
+      readonly workHeight: number;
+      readonly lobe: number;
+      readonly invViewProjection: ArrayLike<number>;
+      readonly invView: ArrayLike<number>;
+      readonly rawTexture: GPUTexture;
+      readonly rayLengthTexture: GPUTexture;
+      readonly workSurface: GPUBuffer;
+      readonly currentExposure: GPUBuffer;
+    }
+  ) => void;
 }
 
 type Stage =
@@ -992,6 +1009,21 @@ export class SssrRuntime {
         0,
         set.args
       );
+      if (input.giFallback !== undefined) {
+        input.giFallback(encoder, {
+          fullWidth: set.capacity.width,
+          fullHeight: set.capacity.height,
+          workWidth: set.capacity.workWidth,
+          workHeight: set.capacity.workHeight,
+          lobe,
+          invViewProjection: input.camera.inverseViewProjection,
+          invView: input.camera.inverseView,
+          rawTexture: set.raw,
+          rayLengthTexture: set.rayLength,
+          workSurface: set.surfaces[write],
+          currentExposure: input.currentExposure,
+        });
+      }
       if (input.capture?.lobe === lobe && input.capture.mode === "raw") {
         encoder.copyTextureToTexture({ texture: set.raw }, { texture: input.capture.texture }, [
           set.capacity.workWidth,

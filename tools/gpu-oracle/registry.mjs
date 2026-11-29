@@ -98,6 +98,16 @@ const entries = [
     description: "G3c hard gate #4: >512 instance multi-dispatch LBVH (30-bit Morton + 4-pass 8-bit Radix Sort + bottom-up refit) and SDF composition at 600 & 2,048 instances.",
   }),
   Object.freeze({
+    name: "gi-g4a-rough-specular",
+    file: "engine/tests/oracle/gi-g4a-rough-specular-gpu.mjs",
+    entry: "runGiG4aRoughSpecularGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    requiredFeatures: ["texture-formats-tier1"],
+    allowPrefixes: ["engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/", ".local/extreme-web-asset/"],
+    timeoutMs: 240000,
+    description: "G4a hard gate: SSSR miss 3-tier rough-specular fallback (Tier 1 baseline / Tier 2 Compact Indirect World SDF / Tier 3 Probe SH) + GI off->on recovery.",
+  }),
+  Object.freeze({
     name: "gi-g2-prep-oracle",
     file: "engine/tests/oracle/gi-g2-prep-oracle-gpu.mjs",
     entry: "runGiG2PrepOracleGpu",

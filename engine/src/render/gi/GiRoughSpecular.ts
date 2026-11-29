@@ -1,0 +1,359 @@
+import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
+import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
+import type { PhysicalEnvironmentView } from "../environment/PhysicalEnvironmentRuntime.js";
+import type { GlobalIlluminationProfile } from "./GlobalIlluminationSettings.js";
+import type { GiSurfaceCache } from "./GiSurfaceCache.js";
+import type { GiWorldSdf } from "./GiWorldSdf.js";
+import {
+  GI_ROUGH_SPEC_MAX_RAYS_PERF,
+  GI_ROUGH_SPEC_MAX_RAYS_QUALITY,
+  GI_ROUGH_SPEC_MAX_SH_ITEMS,
+  GI_ROUGH_SPEC_R_HI,
+  GI_ROUGH_SPEC_R_LO,
+  GI_ROUGH_SPEC_TRACE_T_MAX,
+  giRoughSpecularApplyShWgsl,
+  giRoughSpecularClassifyWgsl,
+  giRoughSpecularPrepareWgsl,
+  giRoughSpecularTraceWgsl,
+} from "../../shaders/gi/gi_rough_specular.js";
+
+interface RoughSpecPipelines {
+  readonly classify: GPUComputePipeline;
+  readonly prepare: GPUComputePipeline;
+  readonly traceNonPhysical: GPUComputePipeline;
+  readonly tracePhysical: GPUComputePipeline;
+  readonly applySh: GPUComputePipeline;
+}
+
+const pipelineCache = new WeakMap<GPUDevice, Promise<RoughSpecPipelines>>();
+const dummyEnvCache = new WeakMap<GPUDevice, GPUTextureView>();
+
+function dummyEnv(device: GPUDevice): GPUTextureView {
+  let view = dummyEnvCache.get(device);
+  if (view === undefined) {
+    const tex = device.createTexture({
+      label: "GI/rough specular dummy env",
+      size: [1, 1],
+      format: "rgba16float",
+      usage: GPUTextureUsage.TEXTURE_BINDING,
+    });
+    view = tex.createView();
+    dummyEnvCache.set(device, view);
+  }
+  return view;
+}
+
+async function compilePipelines(device: GPUDevice): Promise<RoughSpecPipelines> {
+  let pending = pipelineCache.get(device);
+  if (pending === undefined) {
+    const queue = PipelineCompilationQueue.forDevice(device);
+    const make = (label: string, code: string, entryPoint: string) =>
+      queue.run(
+        () =>
+          device.createComputePipelineAsync({
+            label,
+            layout: "auto",
+            compute: { module: device.createShaderModule({ label, code }), entryPoint },
+          }),
+        label
+      );
+    pending = Promise.all([
+      make("GI/rough specular classify", giRoughSpecularClassifyWgsl(), "gi_rough_spec_classify"),
+      make("GI/rough specular prepare", giRoughSpecularPrepareWgsl(), "gi_rough_spec_prepare"),
+      make("GI/rough specular trace (authored)", giRoughSpecularTraceWgsl(false), "gi_rough_spec_trace"),
+      make("GI/rough specular trace (physical)", giRoughSpecularTraceWgsl(true), "gi_rough_spec_trace"),
+      make("GI/rough specular apply SH", giRoughSpecularApplyShWgsl(), "gi_rough_spec_apply_sh"),
+    ]).then(([classify, prepare, traceNonPhysical, tracePhysical, applySh]) => ({
+      classify,
+      prepare,
+      traceNonPhysical,
+      tracePhysical,
+      applySh,
+    }));
+    pipelineCache.set(device, pending);
+    void pending.catch(() => {
+      pipelineCache.delete(device);
+    });
+  }
+  return pending;
+}
+
+export interface GiRoughSpecularEncodeInput {
+  readonly fullWidth: number;
+  readonly fullHeight: number;
+  readonly workWidth: number;
+  readonly workHeight: number;
+  readonly lobe: number;
+  readonly frameIndex: number;
+  readonly profile: GlobalIlluminationProfile;
+  readonly invViewProjection: ArrayLike<number>;
+  readonly invView: ArrayLike<number>;
+  readonly rawTexture: GPUTexture;
+  readonly rayLengthTexture: GPUTexture;
+  readonly workSurface: GPUBuffer;
+  readonly currentExposure: GPUBuffer;
+  readonly probeSh0: GPUTexture;
+  readonly probeSh1: GPUTexture;
+  readonly probeMeta: GPUTexture;
+  readonly worldSdf: GiWorldSdf;
+  readonly surfaceCache: GiSurfaceCache;
+  readonly physical: PhysicalEnvironmentView | null;
+  readonly authoredEnvironment: GPUTextureView | null;
+}
+
+/**
+ * G4a GPU owner: SSSR miss 3-tier rough specular fallback (design §6.5).
+ * Bounded scratch (~0.8 MiB), zero per-frame allocations, zero changes to `sssr_intersect.ts`.
+ */
+export class GiRoughSpecular {
+  private readonly handles: ResourceHandle[] = [];
+  private readonly paramsUniform: GPUBuffer;
+  private readonly limitsUniform: GPUBuffer;
+  private readonly traceQueue: GPUBuffer;
+  private readonly shQueue: GPUBuffer;
+  private readonly counters: GPUBuffer;
+  private readonly indirectArgs: GPUBuffer;
+  private pipelines: RoughSpecPipelines | null = null;
+  private pipelinesPending: Promise<void> | null = null;
+  private stopped = false;
+  dispatches = 0;
+
+  private constructor(
+    private readonly device: GPUDevice,
+    private readonly accounting?: ResourceAccounting
+  ) {
+    const makeBuf = (label: string, size: number, usage: GPUBufferUsageFlags): GPUBuffer => {
+      const b = device.createBuffer({ label, size, usage });
+      if (accounting !== undefined) {
+        this.handles.push(
+          accounting.created({ kind: "buffer", category: "resident", owner: "GI/rough specular", label, bytes: size }, b)
+        );
+      }
+      return b;
+    };
+    const st = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
+    // GiRoughSpecParams: 3*16 + 2*64 = 176 B -> 192 B aligned
+    this.paramsUniform = makeBuf("GI rough spec params", 192, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+    this.limitsUniform = makeBuf("GI rough spec limits", 16, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+    // Trace item = 32 B * 8192 = 256 KiB; SH item = 32 B * 16384 = 512 KiB
+    this.traceQueue = makeBuf("GI rough spec trace queue", GI_ROUGH_SPEC_MAX_RAYS_QUALITY * 32, st);
+    this.shQueue = makeBuf("GI rough spec SH queue", GI_ROUGH_SPEC_MAX_SH_ITEMS * 32, st);
+    this.counters = makeBuf("GI rough spec counters", 16, st | GPUBufferUsage.COPY_SRC);
+    this.indirectArgs = makeBuf(
+      "GI rough spec indirect args",
+      32,
+      GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST
+    );
+  }
+
+  static async create(device: GPUDevice, accounting?: ResourceAccounting): Promise<GiRoughSpecular> {
+    const owner = new GiRoughSpecular(device, accounting);
+    owner.pipelinesPending = compilePipelines(device)
+      .then(
+        (compiled) => {
+          if (owner.stopped) return;
+          owner.pipelines = compiled;
+        },
+        () => undefined
+      )
+      .finally(() => {
+        owner.pipelinesPending = null;
+      });
+    return owner;
+  }
+
+  get ready(): boolean {
+    return !this.stopped && this.pipelines !== null;
+  }
+
+  get byteLength(): number {
+    return (
+      this.paramsUniform.size +
+      this.limitsUniform.size +
+      this.traceQueue.size +
+      this.shQueue.size +
+      this.counters.size +
+      this.indirectArgs.size
+    );
+  }
+
+  encode(encoder: GPUCommandEncoder, input: GiRoughSpecularEncodeInput): void {
+    const pipes = this.pipelines;
+    if (this.stopped || pipes === null) return;
+    if (!input.worldSdf.ready || !input.surfaceCache.ready) return;
+
+    const maxRays =
+      input.profile === "quality" ? GI_ROUGH_SPEC_MAX_RAYS_QUALITY : GI_ROUGH_SPEC_MAX_RAYS_PERF;
+    const maxSh = GI_ROUGH_SPEC_MAX_SH_ITEMS;
+
+    const pBuf = new ArrayBuffer(192);
+    const u32 = new Uint32Array(pBuf);
+    const f32 = new Float32Array(pBuf);
+    u32[0] = input.fullWidth;
+    u32[1] = input.fullHeight;
+    u32[2] = input.workWidth;
+    u32[3] = input.workHeight;
+    u32[4] = maxRays;
+    u32[5] = maxSh;
+    u32[6] = input.lobe;
+    u32[7] = input.frameIndex >>> 0;
+    f32[8] = GI_ROUGH_SPEC_R_LO;
+    f32[9] = GI_ROUGH_SPEC_R_HI;
+    f32[10] = GI_ROUGH_SPEC_TRACE_T_MAX;
+    f32[11] = 0.12;
+    for (let i = 0; i < 16; i++) f32[12 + i] = Number(input.invViewProjection[i] ?? 0);
+    for (let i = 0; i < 16; i++) f32[28 + i] = Number(input.invView[i] ?? 0);
+
+    this.device.queue.writeBuffer(this.paramsUniform, 0, pBuf);
+    this.device.queue.writeBuffer(this.limitsUniform, 0, new Uint32Array([maxRays, maxSh, 0, 0]));
+    encoder.clearBuffer(this.counters, 0, 16);
+
+    // Pass 1: Classify SSSR misses (Tier 1 skip / Tier 2 trace queue / Tier 3 SH queue)
+    {
+      const g0 = this.device.createBindGroup({
+        layout: pipes.classify.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: this.paramsUniform } },
+          { binding: 1, resource: input.rawTexture.createView() },
+          { binding: 2, resource: { buffer: input.workSurface } },
+          { binding: 3, resource: { buffer: input.currentExposure } },
+          { binding: 4, resource: input.probeSh0.createView() },
+          { binding: 5, resource: input.probeSh1.createView() },
+          { binding: 6, resource: input.probeMeta.createView() },
+        ],
+      });
+      const g1 = this.device.createBindGroup({
+        layout: pipes.classify.getBindGroupLayout(1),
+        entries: [
+          { binding: 0, resource: { buffer: this.traceQueue } },
+          { binding: 1, resource: { buffer: this.shQueue } },
+          { binding: 2, resource: { buffer: this.counters } },
+        ],
+      });
+      const pass = encoder.beginComputePass({ label: "GI/rough specular classify" });
+      pass.setPipeline(pipes.classify);
+      pass.setBindGroup(0, g0);
+      pass.setBindGroup(1, g1);
+      pass.dispatchWorkgroups(Math.ceil(input.workWidth / 8), Math.ceil(input.workHeight / 8));
+      pass.end();
+    }
+
+    // Pass 2: Prepare Indirect Dispatch Args
+    {
+      const g0 = this.device.createBindGroup({
+        layout: pipes.prepare.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: this.counters } },
+          { binding: 1, resource: { buffer: this.indirectArgs } },
+          { binding: 2, resource: { buffer: this.limitsUniform } },
+        ],
+      });
+      const pass = encoder.beginComputePass({ label: "GI/rough specular prepare" });
+      pass.setPipeline(pipes.prepare);
+      pass.setBindGroup(0, g0);
+      pass.dispatchWorkgroups(1);
+      pass.end();
+    }
+
+    // Pass 3: Tier 2 Compact Indirect World SDF Trace + Surface Cache Lookup
+    {
+      const physical = input.physical !== null;
+      const tracePipe = physical ? pipes.tracePhysical : pipes.traceNonPhysical;
+      const sdfRes = input.worldSdf.tracingResources;
+      const cacheRes = input.surfaceCache.lookupResources;
+      const g0 = this.device.createBindGroup({
+        layout: tracePipe.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: sdfRes.fineTable } },
+          { binding: 1, resource: { buffer: sdfRes.coarseTable } },
+          { binding: 2, resource: sdfRes.fineAtlas.createView() },
+          { binding: 3, resource: sdfRes.coarseAtlas.createView() },
+          { binding: 4, resource: { buffer: sdfRes.window } },
+        ],
+      });
+      const g1 = this.device.createBindGroup({
+        layout: tracePipe.getBindGroupLayout(1),
+        entries: [
+          cacheRes.keys,
+          cacheRes.life,
+          cacheRes.geometry,
+          cacheRes.material,
+          cacheRes.indirect,
+          cacheRes.sun,
+          cacheRes.worldUniform,
+          cacheRes.local,
+        ].map((buffer, binding) => ({ binding, resource: { buffer } })),
+      });
+      const g2 = physical
+        ? this.device.createBindGroup({
+            layout: tracePipe.getBindGroupLayout(2),
+            entries: [
+              { binding: 2, resource: dummyEnv(this.device) },
+              { binding: 3, resource: { buffer: input.physical!.parameters } },
+              { binding: 4, resource: input.physical!.luts.views.transmittance },
+              { binding: 5, resource: input.physical!.luts.views.scattering },
+              { binding: 6, resource: input.physical!.luts.views.higherOrderScattering },
+              { binding: 7, resource: input.physical!.luts.sampler },
+            ],
+          })
+        : this.device.createBindGroup({
+            layout: tracePipe.getBindGroupLayout(2),
+            entries: [{ binding: 2, resource: input.authoredEnvironment ?? dummyEnv(this.device) }],
+          });
+      const g3 = this.device.createBindGroup({
+        layout: tracePipe.getBindGroupLayout(3),
+        entries: [
+          { binding: 0, resource: { buffer: this.paramsUniform } },
+          { binding: 1, resource: { buffer: this.traceQueue } },
+          { binding: 2, resource: { buffer: this.indirectArgs } },
+          { binding: 3, resource: { buffer: input.currentExposure } },
+          { binding: 4, resource: input.rawTexture.createView() },
+          { binding: 5, resource: input.rayLengthTexture.createView() },
+        ],
+      });
+      const pass = encoder.beginComputePass({ label: "GI/rough specular trace" });
+      pass.setPipeline(tracePipe);
+      pass.setBindGroup(0, g0);
+      pass.setBindGroup(1, g1);
+      pass.setBindGroup(2, g2);
+      pass.setBindGroup(3, g3);
+      pass.dispatchWorkgroupsIndirect(this.indirectArgs, 0);
+      pass.end();
+    }
+
+    // Pass 4: Tier 3 Compact Indirect Probe-SH Writeback
+    {
+      const g0 = this.device.createBindGroup({
+        layout: pipes.applySh.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: this.shQueue } },
+          { binding: 1, resource: { buffer: this.indirectArgs } },
+          { binding: 2, resource: input.rawTexture.createView() },
+        ],
+      });
+      const pass = encoder.beginComputePass({ label: "GI/rough specular apply SH" });
+      pass.setPipeline(pipes.applySh);
+      pass.setBindGroup(0, g0);
+      pass.dispatchWorkgroupsIndirect(this.indirectArgs, 16);
+      pass.end();
+    }
+
+    this.dispatches++;
+  }
+
+  async retire(): Promise<void> {
+    if (this.stopped) return;
+    this.stopped = true;
+    if (this.pipelinesPending !== null) await this.pipelinesPending.catch(() => undefined);
+    this.paramsUniform.destroy();
+    this.limitsUniform.destroy();
+    this.traceQueue.destroy();
+    this.shQueue.destroy();
+    this.counters.destroy();
+    this.indirectArgs.destroy();
+    if (this.accounting !== undefined) {
+      for (const h of this.handles) this.accounting.destroyed(h);
+    }
+    this.handles.length = 0;
+  }
+}

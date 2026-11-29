@@ -14,6 +14,7 @@ import { GiDynamicClassifier } from "./GiDynamicClassifier.js";
 import { GiLightGrid } from "./GiLightGrid.js";
 import { GiSceneLease, type GiSceneGeneration } from "./GiSceneLease.js";
 import { GiSceneMaterials } from "./GiSceneMaterials.js";
+import { GiRoughSpecular } from "./GiRoughSpecular.js";
 import { GiScreenProbes } from "./GiScreenProbes.js";
 import { GiSurfaceCache } from "./GiSurfaceCache.js";
 import { GiWorldSdf } from "./GiWorldSdf.js";
@@ -118,6 +119,8 @@ export class GiRenderer {
   private surfaceCachePending: Promise<void> | null = null;
   private screenProbes: GiScreenProbes | null = null;
   private screenProbesPending: Promise<void> | null = null;
+  private roughSpecular: GiRoughSpecular | null = null;
+  private roughSpecularPending: Promise<void> | null = null;
   private lightGrid: GiLightGrid | null = null;
   private readonly dynamicClassifier = new GiDynamicClassifier();
   private lastSceneRevision = -1;
@@ -295,7 +298,10 @@ export class GiRenderer {
     const override = this.oracleProbeOverride;
     const worldReady =
       this.worldSdf !== null &&
+      this.worldSdf.ready &&
       this.surfaceCache !== null &&
+      this.surfaceCache.ready &&
+      this.materialsOwner !== null &&
       this.lease?.generation !== null &&
       this.worldSdf.instanceOverflowGenerations === 0;
     let active = false;
@@ -359,6 +365,12 @@ export class GiRenderer {
         if (this.stopped) { void owner.retire(); return; }
         this.screenProbes = owner;
       }, (error) => { this.failure = error; }).finally(() => { this.screenProbesPending = null; });
+    }
+    if (this.roughSpecular === null && this.roughSpecularPending === null) {
+      this.roughSpecularPending = GiRoughSpecular.create(device, accounting).then((owner) => {
+        if (this.stopped) { void owner.retire(); return; }
+        this.roughSpecular = owner;
+      }, (error) => { this.failure = error; }).finally(() => { this.roughSpecularPending = null; });
     }
     if (this.lightGrid === null) {
       this.lightGrid = new GiLightGrid(device, accounting);
@@ -430,7 +442,7 @@ export class GiRenderer {
     const lease = this.lease;
     // World CPU state before this frame: restored when the command aborts, so change-source
     // counters only count frames that reached the queue.
-    const rollback = { encodedSerial: this.encodedSerial, changeSources: this.changeSources.save() };
+    const rollback = { encodedSerial: this.encodedSerial, lastSceneRevision: this.lastSceneRevision, changeSources: this.changeSources.save() };
     command.observeSubmission({
       submitted: (fence) => {
         this.lastFence = fence;
@@ -442,6 +454,7 @@ export class GiRenderer {
           return;
         }
         this.encodedSerial = rollback.encodedSerial;
+        this.lastSceneRevision = rollback.lastSceneRevision;
         this.changeSources.restore(rollback.changeSources);
       },
       failed: () => {}
@@ -482,7 +495,7 @@ export class GiRenderer {
           lightEpoch: input.lightEpoch,
           materialIdentity: this.materialsIdentity,
           materialRevision: this.materialsRevision,
-          contentRevision: generation.source.contentRevision,
+          contentRevision: generation.source.currentContentRevision,
           leaseSerial: generation.serial,
           localGeometryOnly: !g3aStep.requiresFullClear && g3aStep.needsInPlaceRefresh
         });
@@ -598,6 +611,52 @@ export class GiRenderer {
     }
   }
 
+  /** True when G4a rough-specular fallback pipelines and World GI owners are live. */
+  get roughSpecularReady(): boolean {
+    return (
+      !this.stopped &&
+      this.roughSpecular !== null &&
+      this.roughSpecular.ready &&
+      this.worldSdf !== null &&
+      this.worldSdf.ready &&
+      this.surfaceCache !== null &&
+      this.surfaceCache.ready
+    );
+  }
+
+  /** G4a: encodes SSSR-miss rough-specular fallback between SSSR intersect and temporal. */
+  encodeRoughSpecularFallback(
+    encoder: GPUCommandEncoder,
+    frame: GiRendererFrame,
+    params: {
+      readonly fullWidth: number;
+      readonly fullHeight: number;
+      readonly workWidth: number;
+      readonly workHeight: number;
+      readonly lobe: number;
+      readonly invViewProjection: ArrayLike<number>;
+      readonly invView: ArrayLike<number>;
+      readonly rawTexture: GPUTexture;
+      readonly rayLengthTexture: GPUTexture;
+      readonly workSurface: GPUBuffer;
+      readonly currentExposure: GPUBuffer;
+    }
+  ): void {
+    if (!this.roughSpecularReady || !frame.active) return;
+    this.roughSpecular!.encode(encoder, {
+      ...params,
+      frameIndex: frame.serial,
+      profile: this.settings.profile,
+      probeSh0: frame.diffuse,
+      probeSh1: frame.visibility,
+      probeMeta: frame.identity,
+      worldSdf: this.worldSdf!,
+      surfaceCache: this.surfaceCache!,
+      physical: frame.input.physical,
+      authoredEnvironment: frame.input.authoredEnvironment,
+    });
+  }
+
   /** Test-only oracle hook setter (no production code path calls this). */
   setOracleHooks(hooks: {
     readonly probeOverride?: { readonly diffuse: GPUTexture; readonly visibility: GPUTexture; readonly identity: GPUTexture } | null;
@@ -648,7 +707,10 @@ export class GiRenderer {
       profile: this.settings.profile,
       worldReady:
         this.worldSdf !== null &&
+        this.worldSdf.ready &&
         this.surfaceCache !== null &&
+        this.surfaceCache.ready &&
+        this.materialsOwner !== null &&
         generation !== null &&
         this.worldSdf.instanceOverflowGenerations === 0,
       capacityFailure:
@@ -690,6 +752,11 @@ export class GiRenderer {
         pageOverflows: this.lightGrid.pageOverflows,
         globalOverflows: this.lightGrid.globalOverflows,
         rebuilds: this.lightGrid.rebuilds,
+      }),
+      roughSpecular: this.roughSpecular === null ? null : Object.freeze({
+        ready: this.roughSpecular.ready,
+        dispatches: this.roughSpecular.dispatches,
+        bytes: this.roughSpecular.byteLength,
       })
     });
   }
@@ -706,7 +773,7 @@ export class GiRenderer {
     this.stopped = true;
     for (const view of [...this.views.keys()]) this.retireView(view);
     const lease = this.lease, materials = this.materialsOwner, materialLease = this.materialLease, worldSdf = this.worldSdf,
-      surfaceCache = this.surfaceCache, screenProbes = this.screenProbes, lightGrid = this.lightGrid;
+      surfaceCache = this.surfaceCache, screenProbes = this.screenProbes, lightGrid = this.lightGrid, roughSpecular = this.roughSpecular;
     this.lease = null;
     this.materialsOwner = null;
     this.materialLease = null;
@@ -714,6 +781,7 @@ export class GiRenderer {
     this.surfaceCache = null;
     this.screenProbes = null;
     this.lightGrid = null;
+    this.roughSpecular = null;
     const releaseQueryDemand = this.releaseQueryDemand;
     this.releaseQueryDemand = null;
     // Owners replaced but not yet released go with the owner, after the same fence.
@@ -728,6 +796,7 @@ export class GiRenderer {
       await lease?.retire();
       await materials?.retire();
       materialLease?.release();
+      await roughSpecular?.retire();
       await screenProbes?.retire();
       await worldSdf?.retire();
       await surfaceCache?.retire();

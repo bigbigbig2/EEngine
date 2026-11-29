@@ -1510,7 +1510,11 @@ function compileSceneGraph(
                       texture: texture(reflectionCapture),
                       mode: sssrSignalCaptureMode(request.debugView)!,
                       lobe: frame.reflectionDebugLobe
-                    }
+                    },
+              giFallback:
+                frame.gi !== null && frame.gi !== undefined && frame.gi.active && frame.gi.owner.roughSpecularReady
+                  ? (enc, args) => frame.gi!.owner.encodeRoughSpecularFallback(enc, frame.gi!, args)
+                  : undefined
             })
           ) {
             throw new Error("SSSR extent admission changed after frame preflight");

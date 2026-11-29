@@ -443,7 +443,7 @@ G1 首次实测校准（1650 Ti，2026-11-28，见[实测](../performance/gi.md)
 
 | 子模块 | 方向 | 确定的部分 | 待定 |
 | --- | --- | --- | --- |
-| **G4a 粗糙镜面兜底** | SSSR 未命中时按粗糙度分三段：`r < r_lo` 维持现状（环境 × 天空可见度）；`r_lo ≤ r < r_hi` 走 Compact Indirect `gi_world_trace` + `gi_world_radiance`（复用实验 A 验证的 2.6× VGPR 收益，不在 `sssr_intersect` 内联），每 tile 有射线预算；`r ≥ r_hi` 不发射线，用屏幕 probe 的 SH 在反射方向求值 | 只经锚点 A2 读 World；SSSR owner 与现有时空方差滤波链不换，仅接力 miss 分支；未就绪或 Unknown 时退回现状 | `r_lo` / `r_hi`（暂定 0.25 / 0.6）、射线预算。G2 lab 要先记录 SSSR miss 的数量和粗糙度分布 |
+| **G4a 粗糙镜面兜底** | **已定稿实现**：在 `SssrRuntime.encode()` 的 `intersect` 与 `temporal` 之间插入可选 `giFallback`（不改 `sssr_intersect.ts` 与 NativeSurface 绑定 17/18/19），按 `r_lo = 0.25` / `r_hi = 0.60` 分三段：`r < 0.25` 保留 Native baseline；`0.25 ≤ r < 0.60` 走 Compact Indirect（`4096` perf / `8192` quality，~0.75 MiB 队列，12 存储缓冲 ≤ 16）调用 `gi_world_trace` + `gi_world_radiance`；`r ≥ 0.60` 直接在反射方向求值 Screen Probe SH-L1 写回 `set.raw`，复用 SSSR 时空降噪与 `sssr_composite` | 锚点 A2/A3/A6/A7 全守恒；`Unknown` / 未就绪保留 `raw.a = 0`（无黑洞）；未启用 GI 或未就绪时零开销 | 真机 1650 Ti 帧耗时与画质验收 |
 | **G4b 2060S 资格** | `quality` 档整机实测：静止、移动、冷启动、换光；同构建 on/off 配对 | 门槛结构沿用 G2 #4–#7 | 门槛数值要等拿到 2060S 整机 |
 | **G4c 远场辐亮度 probe（条件）** | SDF 射线在 `R_near` 处截断，远段改读世界空间方向辐亮度 probe（§4.2） | 进入条件：实测 coarse 段超过 SDF 成本的一半 | 是否需要做 |
 | **G4d 场景级预计算档（远期）** | 把 cell 当传输节点做离线传输（Enlighten 式），作为静态场景的可选档 | 复用 cell 键（锚点 A4） | 是否立项 |

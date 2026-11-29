@@ -50,6 +50,13 @@ export function giWorldSdfScrollRequests(previous: GiWorldSdfPageCoord | null, n
       }
     }
   }
+  // Center-out priority: compose pages closest to the camera first so cold start and
+  // GI false->true rebuilds become live around the camera in 1-2 frames instead of 24-72.
+  requests.sort((a, b) => {
+    const da = (a[0] - next[0]) ** 2 + (a[1] - next[1]) ** 2 + (a[2] - next[2]) ** 2;
+    const db = (b[0] - next[0]) ** 2 + (b[1] - next[1]) ** 2 + (b[2] - next[2]) ** 2;
+    return da - db;
+  });
   return requests;
 }
 
@@ -312,16 +319,28 @@ export class GiWorldSdf {
     if (this.directory === null || this.pipeline === null) return;
 
     let originChanged = false;
+    const fineNew: { readonly coord: GiWorldSdfPageCoord; readonly level: 0 | 1 }[] = [];
+    const coarseNew: { readonly coord: GiWorldSdfPageCoord; readonly level: 0 | 1 }[] = [];
     for (let level = 0 as 0 | 1; level < 2; level++) {
       const origin = giWorldSdfPageCoord(cameraWorld, level);
       const previous = this.previousOrigin[level];
       if (previous === null || previous[0] !== origin[0] || previous[1] !== origin[1] || previous[2] !== origin[2]) {
+        const target = level === 0 ? fineNew : coarseNew;
         for (const coord of giWorldSdfScrollRequests(previous, origin, GI_WORLD_SDF_TABLE_DIM)) {
-          this.backlog.push({ coord, level });
+          target.push({ coord, level });
         }
         this.previousOrigin = level === 0 ? [origin, this.previousOrigin[1]] : [this.previousOrigin[0], origin];
         originChanged = true;
       }
+    }
+    if (fineNew.length > 0 || coarseNew.length > 0) {
+      const interleaved: { readonly coord: GiWorldSdfPageCoord; readonly level: 0 | 1 }[] = [];
+      const maxLen = Math.max(fineNew.length, coarseNew.length);
+      for (let i = 0; i < maxLen; i++) {
+        if (i < fineNew.length) interleaved.push(fineNew[i]!);
+        if (i < coarseNew.length) interleaved.push(coarseNew[i]!);
+      }
+      this.backlog.unshift(...interleaved);
     }
     if (originChanged) {
       const fineOrigin = this.previousOrigin[0];
@@ -369,6 +388,11 @@ export class GiWorldSdf {
     pass.dispatchWorkgroups(batch.length);
     pass.end();
     this.tilesComposed += batch.length;
+  }
+
+  /** True once pipeline, asset directory, and initial center-out SDF pages are live. */
+  get ready(): boolean {
+    return !this.stopped && this.pipeline !== null && this.directory !== null && this.tilesComposed > 0;
   }
 
   get diagnostics() {
