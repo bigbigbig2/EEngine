@@ -56,7 +56,7 @@ export const GI_SURFACE_CACHE_CAPACITY_LOG2 = 18;
 export const GI_SURFACE_CACHE_CAPACITY = 1 << GI_SURFACE_CACHE_CAPACITY_LOG2; // 262144, ~12 MiB of cells
 export const GI_SURFACE_CACHE_S0 = 0.25;
 export const GI_SURFACE_CACHE_D0 = 4.0;
-export const GI_SURFACE_CACHE_LIFE = 120;
+export const GI_SURFACE_CACHE_LIFE = 240;
 /** Always the cold-start value (design table's parenthesized number): see simplification 3
  * above (no separate steady-state cap; every serial dispatches this many birth lanes). */
 export const GI_SURFACE_CACHE_N_BIRTH = 2048;
@@ -382,9 +382,31 @@ fn gi_surface_cache_lookup_or_create(p: vec3f, n: vec3f) -> GiSurfaceCacheSlot {
   let s = gi_surface_cache_cell_size(distance);
   let ratio = max(distance, GI_SURFACE_CACHE_D0) / GI_SURFACE_CACHE_D0;
   let lod = u32(clamp(floor(log2(ratio)), 0.0, 4.0));
-  let cell = vec3i(floor(gi_surface_cache_tangent_jitter(p, n, s) / s));
   let axis = gi_surface_cache_axis(n);
-  let seed = gi_surface_cache_seed(cell, axis, lod);
+  let baseCell = vec3i(floor(p / s));
+  let jitCell = vec3i(floor(gi_surface_cache_tangent_jitter(p, n, s) / s));
+  // Seam-breaking tangent jitter is read-only when it crosses into a neighbor cell:
+  // a cell is only ever born from a surface hit inside its own bounds so bright
+  // emissive panels cannot hijack adjacent matte cells or spawn VOID edge cells.
+  if any(jitCell != baseCell) {
+    let jSeed = gi_surface_cache_seed(jitCell, axis, lod);
+    let jChecksum = gi_surface_cache_checksum(jSeed);
+    let jPrimary = jSeed % GI_SURFACE_CACHE_CAPACITY;
+    for (var probe = 0u; probe < 8u; probe++) {
+      let slot = (jPrimary + probe) % GI_SURFACE_CACHE_CAPACITY;
+      let existing = atomicLoad(&gi_surface_cache_keys[slot]);
+      if existing == jChecksum {
+        let state = (atomicLoad(&gi_surface_cache_life[slot]) >> 16u) & 3u;
+        if state == GI_SURFACE_CACHE_STATE_READY {
+          result.slot = slot; result.found = true; result.created = false;
+          return result;
+        }
+        break;
+      }
+      if existing == 0u { break; }
+    }
+  }
+  let seed = gi_surface_cache_seed(baseCell, axis, lod);
   let checksum = gi_surface_cache_checksum(seed);
   let primary = seed % GI_SURFACE_CACHE_CAPACITY;
   for (var probe = 0u; probe < 8u; probe++) {
@@ -526,10 +548,35 @@ fn gi_surface_cache_reset_queues(@builtin(global_invocation_id) id: vec3u) {
 
 @compute @workgroup_size(${GI_SURFACE_CACHE_WORKGROUP})
 fn gi_surface_cache_decay(@builtin(global_invocation_id) id: vec3u) {
-  let i = id.x;
-  if i >= GI_SURFACE_CACHE_CAPACITY { return; }
+  if id.x >= GI_SURFACE_CACHE_CAPACITY { return; }
+  // Rotate scan origin across the hash table each frame (coprime stride 17 * 4096 mod 2^18)
+  // so > U_CELLS simultaneously queried cells get fair round-robin updates instead of
+  // starving higher-index hash slots during light-change recovery.
+  let scanOffset = (gi_surface_cache_decay_control.cursor * 17u) & (GI_SURFACE_CACHE_CAPACITY - 1u);
+  let i = (id.x + scanOffset) & (GI_SURFACE_CACHE_CAPACITY - 1u);
   let key = atomicLoad(&gi_surface_cache_keys[i]);
   if key == 0u { return; }
+
+  let skipDecay = gi_surface_cache_decay_control.pad1 != 0u;
+  if skipDecay {
+    let old = atomicLoad(&gi_surface_cache_life[i]);
+    let state = (old >> 16u) & 3u;
+    if state == GI_SURFACE_CACHE_STATE_PENDING || state == GI_SURFACE_CACHE_STATE_READY {
+      let currentEpoch = bitcast<u32>(gi_surface_cache_world.referenceCamera.w);
+      let storedEpoch = bitcast<u32>(gi_surface_cache_unpack_sun(gi_surface_cache_sun[i]).y);
+      var staleSun = state == GI_SURFACE_CACHE_STATE_READY && storedEpoch != currentEpoch;
+      if staleSun {
+        let g = gi_surface_cache_read_geometry(i);
+        if dot(g.normal, gi_surface_cache_world.sunDirection.xyz) <= 0.0 {
+          gi_surface_cache_sun[i] = gi_surface_cache_pack_sun(0.0, currentEpoch);
+          staleSun = false;
+        }
+      }
+      let slot = atomicAdd(&gi_surface_cache_counters[1], 1u);
+      if slot < GI_SURFACE_CACHE_U_CELLS { gi_surface_cache_update_queue[slot] = i; }
+    }
+    return;
+  }
 
   let dirtyCount = gi_surface_cache_decay_control.pad0;
   var forceRebirth = false;
@@ -594,9 +641,23 @@ fn gi_surface_cache_decay(@builtin(global_invocation_id) id: vec3u) {
       let slot = atomicAdd(&gi_surface_cache_counters[0], 1u);
       if slot < GI_SURFACE_CACHE_N_BIRTH { gi_surface_cache_birth_queue[slot] = i; }
     } else if nextState == GI_SURFACE_CACHE_STATE_PENDING || nextState == GI_SURFACE_CACHE_STATE_READY {
+      let isPending = nextState == GI_SURFACE_CACHE_STATE_PENDING;
       let distanceFromCursor = (i + GI_SURFACE_CACHE_CAPACITY - gi_surface_cache_decay_control.cursor) % GI_SURFACE_CACHE_CAPACITY;
       let windowed = distanceFromCursor < gi_surface_cache_decay_control.windowSize;
-      if queried || windowed {
+      let currentEpoch = bitcast<u32>(gi_surface_cache_world.referenceCamera.w);
+      let storedEpoch = bitcast<u32>(gi_surface_cache_unpack_sun(gi_surface_cache_sun[i]).y);
+      let hasSun = any(gi_surface_cache_world.sunIrradiance.xyz > vec3f(0.0));
+      var staleSun = hasSun && nextState == GI_SURFACE_CACHE_STATE_READY && storedEpoch != currentEpoch;
+      if staleSun {
+        let g = gi_surface_cache_read_geometry(i);
+        if dot(g.normal, gi_surface_cache_world.sunDirection.xyz) <= 0.0 {
+          // Back-facing the new sun direction: visibility is deterministically 0;
+          // stamp currentEpoch in place so only front-facing cells consume update queue slots.
+          gi_surface_cache_sun[i] = gi_surface_cache_pack_sun(0.0, currentEpoch);
+          staleSun = false;
+        }
+      }
+      if isPending || queried || windowed || staleSun {
         let slot = atomicAdd(&gi_surface_cache_counters[1], 1u);
         if slot < GI_SURFACE_CACHE_U_CELLS { gi_surface_cache_update_queue[slot] = i; }
       }
@@ -731,6 +792,10 @@ fn gi_surface_cache_update_trace(@builtin(global_invocation_id) id: vec3u) {
     } else if sunHit.kind == ${1}u {
       flags |= GI_SURFACE_CACHE_SUN_VALID | GI_SURFACE_CACHE_SUN_VISIBLE;
     }
+  } else {
+    // Facing away from sun or zero albedo: sun visibility is deterministically 0;
+    // stamp currentEpoch in apply so staleSun clears immediately with zero rays.
+    flags |= GI_SURFACE_CACHE_SUN_VALID;
   }
 
   let seed = cellIndex * 9781u + gi_surface_cache_frame_control.frameIndex * 6271u;
@@ -845,7 +910,9 @@ fn gi_surface_cache_apply(@builtin(global_invocation_id) id: vec3u) {
 
   if (flags & GI_SURFACE_CACHE_BOUNCE_VALID) != 0u {
     let indirect = gi_surface_cache_read_indirect(cellIndex);
-    let newCount = min(indirect.w + 1.0, GI_SURFACE_CACHE_N_MAX);
+    let respStage = gi_surface_cache_frame_control.pad0;
+    let maxCount = select(select(GI_SURFACE_CACHE_N_MAX, 6.0, respStage >= 2u), 2.0, respStage == 1u);
+    let newCount = min(indirect.w + 1.0, maxCount);
     let sample = GI_SURFACE_CACHE_PI * bounceRadiance;
     let newIndirect = indirect.xyz + (sample - indirect.xyz) / newCount;
     gi_surface_cache_write_indirect(cellIndex, newIndirect, newCount);
@@ -881,8 +948,8 @@ fn gi_surface_cache_clamp_indirect(@builtin(global_invocation_id) id: vec3u) {
   if i >= GI_SURFACE_CACHE_CAPACITY { return; }
   if atomicLoad(&gi_surface_cache_keys[i]) == 0u { return; }
   let indirect = gi_surface_cache_read_indirect(i);
-  if indirect.w > 1.0 {
-    gi_surface_cache_write_indirect(i, indirect.xyz, 1.0);
+  if indirect.w > 0.5 {
+    gi_surface_cache_write_indirect(i, indirect.xyz, 0.5);
   }
 }
 `;

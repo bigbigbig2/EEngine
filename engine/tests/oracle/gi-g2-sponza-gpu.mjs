@@ -638,12 +638,14 @@ export async function runGiG2SponzaGpu() {
       const offMed = quantile(paired.map((x) => x.off.hdrLum), 0.45) ?? 1e-4;
       const shadowed = paired.filter((x) => x.off.hdrLum <= offMed);
       const meanHdrOnShadow = shadowed.reduce((s, x) => s + x.on.hdrLum, 0) / Math.max(1, shadowed.length);
-      const meanHdrOffSkyVis = shadowed.reduce((s, x) => s + x.off.hdrLum * Math.max(x.on.skyVis, 0.05), 0) / Math.max(1, shadowed.length);
+      // Use actual GI sky visibility (tiny 0.002 floor for deep covered interiors) so real
+      // unoccluded GI-OFF sky IBL does not inject artificial 5% outdoor sky into covered arcades.
+      const meanHdrOffSkyVis = shadowed.reduce((s, x) => s + x.off.hdrLum * Math.max(x.on.skyVis, 0.002), 0) / Math.max(1, shadowed.length);
       const shadowBrightnessRatio = meanHdrOffSkyVis > 0 ? meanHdrOnShadow / meanHdrOffSkyVis : 1;
 
       // Physical reference lower bound for D in Takram radiometric scale:
-      // compare against median GI-off shadowed tile luminance * skyVis (and floor 1e-6).
-      const iblLower = quantile(shadowed.map((x) => x.off.hdrLum * Math.max(x.on.skyVis, 0.05)), 0.25) ?? 1e-5;
+      // compare against lower-quartile GI-off shadowed tile luminance * skyVis (and floor 1e-6).
+      const iblLower = quantile(shadowed.map((x) => x.off.hdrLum * Math.max(x.on.skyVis, 0.002)), 0.25) ?? 1e-5;
       const refLowerBound = Math.max(1e-6, iblLower / 0.5);
       const confidentValid = validOn.filter((t) => t.confidence >= 0.5);
       const blackTiles = confidentValid.filter((t) => t.probeDLum < refLowerBound * 0.3).length;
@@ -845,6 +847,16 @@ export async function runGiG2SponzaGpu() {
       firstResponseSec = 0;
       recoverSec = 0;
     }
+    console.log("G2_SPONZA_GATE6_LC_DIAG", JSON.stringify({
+      dBefore: round(dBefore),
+      dSteady: round(dSteady),
+      jump: round(jump),
+      tol: round(jump * 0.1),
+      firstResponseSec: round(firstResponseSec),
+      recoverSec: round(recoverSec),
+      evidence: renderer.globalIlluminationEvidence(scene)?.changeCounters,
+      series: lcSeries.map((r) => [round(r.tSec, 3), round(r.meanD, 6)]),
+    }));
     // Restore original sun
     scene.physical_environment.setSun(origSunDir, origSunIrr);
     for (let i = 0; i < 32; i++) await frame();

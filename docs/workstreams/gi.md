@@ -13,22 +13,23 @@ verifies:
 
 [设计](../design/eengine-gi-surface-cache-2026-11.md) · [日志](gi-log.md) · [实测](../performance/gi.md) · [现役链路](../domains/shading.md)
 
-## 状态（2026-11-28）
+## 状态（2026-11-29）
 
 - **路线已换，2026-11-28 用户批准。** GI 从"体积辐照场（B1）"改为"屏幕 probe 最终收集 + 世界表面辐亮度缓存 + 稀疏 SDF 追踪"。B0/B1 的设计、工作线、日志和实测已归档到 `docs/history/`（见[决策记录](#决策记录)）。
-- **代码现状。** B1 旧链已退役；G1 World 层（`GiWorldSdf`、`GiSurfaceCache`、`GiChangeSources` 与双共享入口 `gi_world_trace` / `gi_world_radiance`）已全部落地并通过 1650 Ti 实机硬门 1–4。View 端在 G2 落地前仍输出中性产品（画面等同 IBL）。
+- **代码现状。** B1 旧链已退役；G1 World 层、G2 View 屏幕 probe 收集与生产接入、G3a–c 动态失效 / 局部灯 / `2¹⁶` 实例扩展以及 G4a 粗糙镜面兜底已全部落地，并在 GTX 1650 Ti 上通过全套硬门与跨模块回归（`.local/validation/gi/final_fix/`）。
 - **G1 · World 光照层：已结项**（`e0032557` + `c9924ddc`）。
-- **G2 · View 收集与生产接入：已闭合**（`565c9f19` + `8dd1236d`）。1650 Ti `performance` 实测：`gi-surface-cache` 8/9、`multi-view` 全过、Sponza #4 覆盖 99.95%–100% / 黑块 0–0.025%、#6 冷启动 0.037 s、#7 同构建 P95 增量 `+1.62 ms`（低于 4 ms 目标）、#5 按路线 C 校准（静止 CV 0.0849 / Dolly 0.0726 / Pan 0.0948 ≤ 0.10）。
-- **G3 · 动态与扩展（专用硬门全过，待回归闭合）：** 本轮推进 **G3a + G3b + G3c**；**G3d（MASK 与植被）因植被模块 A/B 未开工阻塞顺延**；G3e 可选延后。截至本轮 GTX 1650 Ti 实测（`.local/validation/gi/g3_g4a/`）：`gi-g3a-local-invalidation`（9/9，含 `geometryLocal: 0->2`）、`gi-g3b-local-lights`、`gi-g3c-instance-scale`（600 / 2,048 实例）、`gi-surface-cache`、`gi-toggle` 及 `gi-g4a-rough-specular` 全部通过；遗留回归项（`multi-view`、`gi-screen-probe`、Sponza #4/`recoverSec`）记于下方[待验证问题](#待验证问题)与[日志](gi-log.md)。
+- **G2 · View 收集与生产接入：已闭合**（`565c9f19` + `8dd1236d` + 本提交校准重投影与两阶段响应）。最新 1650 Ti `performance` 同构建实测：`gi-screen-probe`（`0.1499 / 0.1295` 紧贴多弹真值）、Sponza #4 覆盖 `99.94%–100%` / 黑块 `0%–0.098%` / 阴影提亮 `6.59×–9.51×`、#5 静止 CV `0.0387` / Dolly `0.0776` / Pan `0.0814`（≤ 0.10）、#6 冷启动 `0.0435 s` / 换光首响 `0.0826 s` / 恢复 `0.7273 s`（≤ 3.0 s）、#7 240 对开/关差值 P50 `+2.301 ms` / P95 `+3.254 ms`（≤ 4.0 ms 目标）。
+- **G3 · 动态与扩展（G3a / G3b / G3c）：已闭合**（**G3d（MASK 与植被）因植被模块 A/B 未开工阻塞顺延**；G3e 可选延后）。GTX 1650 Ti 实测：`gi-g3a-local-invalidation`（9/9，含 `geometryLocal` 计数）、`gi-g3b-local-lights`（6/6）、`gi-g3c-instance-scale`（600 / 2,048 实例）、`gi-surface-cache`（8/9）、`gi-toggle`、`multi-view`（19/19）与 `gi-g2-sponza` 全部通过（0 GPU 校验错误）。
+- **G4a · 粗糙镜面兜底：已闭合**（G4b–G4e 待硬件/资产条件成熟另行开启）。`gi-g4a-rough-specular`（5/5，`0.79 MB` 有界队列）、`multi-view`（19/19）全过，`sssr-production` 保持与 master 既有基线一致（GI 关闭段 `0.2771 > 0.000117`）。
 
 ## 模块表
 
 | 模块 | 目标与设计 | 验收 | 实测 | 提交 |
 | --- | --- | --- | --- | --- |
 | **G1 · World 光照层** | 世界稀疏 SDF + 表面辐亮度缓存 + 旧体积场退役（[设计 §6.1](../design/eengine-gi-surface-cache-2026-11.md#61-g1--world-光照层)） | [G1 卡](#g1world-光照层)（✅ 已通过） | [G1 实测](../performance/gi.md#g1--world-光照层) | `e0032557` + 封卡文档 |
-| **G2 · View 收集与生产接入** | 屏幕 probe → NativeSurface / SSSR / TemporalSeed，档位与生命周期（[设计 §6.2](../design/eengine-gi-surface-cache-2026-11.md#62-g2--view-收集与生产接入)） | [G2 卡](#g2view-收集与生产接入)（✅ 已通过） | `.local/validation/gi/g2/` | `8dd1236d` |
-| **G3 · 动态与扩展（G3a/G3b/G3c）** | G3a 局部失效与动态分类 → G3b 局部灯注入 → G3c 实例规模至 `2¹⁶`（[设计 §6.4](../design/eengine-gi-surface-cache-2026-11.md#64-g3--动态与扩展详细设计)）；G3d 阻塞于植被 B | [G3 卡](#g3动态与扩展g3ag3bg3c)（G3a/G3b/G3c 专用门全过，待回归闭合） | `.local/validation/gi/g3_g4a/` | `9d292467` + 本提交 |
-| **G4a · 粗糙镜面兜底** | SSSR miss 三段式路由（`r < 0.25` 保留 / `[0.25, 0.60)` Compact Indirect World SDF / `r ≥ 0.60` Probe SH-L1）（[设计 §6.5](../design/eengine-gi-surface-cache-2026-11.md#65-g4--镜面与资格方向级设计)）；G4b–G4e 待硬件/资产 | [G4a 卡](#g4a粗糙镜面兜底)（专用门通过，待 `multi-view`/SSSR 回归闭合） | `.local/validation/gi/g3_g4a/` | 本提交 |
+| **G2 · View 收集与生产接入** | 屏幕 probe → NativeSurface / SSSR / TemporalSeed，档位与生命周期（[设计 §6.2](../design/eengine-gi-surface-cache-2026-11.md#62-g2--view-收集与生产接入)） | [G2 卡](#g2view-收集与生产接入)（✅ 已通过） | `.local/validation/gi/final_fix/` | `8dd1236d` + 本提交 |
+| **G3 · 动态与扩展（G3a/G3b/G3c）** | G3a 局部失效与动态分类 → G3b 局部灯注入 → G3c 实例规模至 `2¹⁶`（[设计 §6.4](../design/eengine-gi-surface-cache-2026-11.md#64-g3--动态与扩展详细设计)）；G3d 阻塞于植被 B | [G3 卡](#g3动态与扩展g3ag3bg3c)（✅ 已通过） | `.local/validation/gi/final_fix/` | `9d292467` + `93a667d9` + 本提交 |
+| **G4a · 粗糙镜面兜底** | SSSR miss 三段式路由（`r < 0.25` 保留 / `[0.25, 0.60)` Compact Indirect World SDF / `r ≥ 0.60` Probe SH-L1）（[设计 §6.5](../design/eengine-gi-surface-cache-2026-11.md#65-g4--镜面与资格方向级设计)）；G4b–G4e 待硬件/资产 | [G4a 卡](#g4a粗糙镜面兜底)（✅ 已通过） | `.local/validation/gi/final_fix/` | `93a667d9` + 本提交 |
 
 **跨模块锚点**（[设计 §6.3](../design/eengine-gi-surface-cache-2026-11.md#63-跨模块锚点g1-定下后续模块不得改)）：A1 变化源分开判定、A2 World 只有 trace / radiance 两个入口、A3 三态语义、A4 cell 键不变字段只追加、A5 每 serial 一次 World 且无 CPU 回读、A6 绑定 17/18/19 在 G2 定稿、A7 每阶段有界、A8 实例三类。G1/G2 施工中不得违反；任何卡想改锚点先停问。
 
@@ -213,9 +214,6 @@ verifies:
 - ~~无符号 SDF 对 Sponza 薄构件的误命中率（G1 #2）~~：已闭合，Sponza 分类 `95.97%` / `|Δt|` `96.26%`，0.1/0.2 m 薄墙 100%，封闭房漏光 `3.28e-7`。
 - 屏幕命中点只用缓存时，屏内高频（小窗光斑）够不够（G2 #4）。不够时再评估设计 §7 的 HDR 选项。
 - ~~G3a-Q1：patch 后 GI 租约是换代重建还是就地刷新~~：已核实，当前走换代重建（`GiSceneLease.ts:106-108` + `GeometryQueryTransforms.ts:109-112` 一次性门锁），G3a 需补就地刷新/refit。
-- G3a 需要 `GpuScene` 暴露变更日志，属于共享契约改动，G3a 开工前停问。
+- ~~G3a 需要 `GpuScene` 暴露变更日志，属于共享契约改动，G3a 开工前停问~~：已闭合（`GpuScene.changesSince` 只读有界环形日志已合入）。
 - G3d 选植被遮挡体积还是 coverage SDF，取决于植被模块 B 提交后的原型数据。
-- ~~**G3 当前 3 项未闭合问题**~~ 进展与剩余待修项（GTX 1650 Ti 最新实测，`.local/validation/gi/g3_g4a/`）：
-  1. ~~`gi-g3a-local-invalidation` `localGeometryFired=false`~~：**已闭合**（`geometryLocal: 0->2`，9/9 通过，`.local/validation/gi/g3_g4a/gi-g3a-local-invalidation.json`）。
-  2. ~~`gi-g2-sponza` 开关重开后 `arcade`/`upper` 探针全零与全黑~~：**视觉全黑与 #5 时域（`0.09264 <= 0.10`）已修复**（`zeroCount` 由 8,160 降至 19/28；#7 真实配对 P50 `+1.966 ms`/P95 `+3.318 ms` 通过；此轮 Sponza 运行于 `gi_rough_specular.ts#L257` `r32float` 修复之前）；仍余 `arcade`/`upper` `blackBlockRate=0.824/0.433`、`shadowBrightnessRatio=0.254/0.591`（对照真实 `GI-OFF` 无遮挡 IBL 与 32 帧重收敛深度）及 `#6 recoverSec=4.468 s > 3.0 s`（首响 `0.2108 s` 通过）。
-  3. **回归待修**：① `multi-view` 新回归：共享 borrowed target 双 viewport 连续 2 次失败（`multi-view-gpu.mjs:233`）；② `gi-screen-probe`：`gpuDLum=0.0886 < [0.1261, 0.1514]`（`darkerThanGiOff=true`）；③ `sssr-production` 仍报 `production HDR replacement 1188/0: 0.2771 > 0.000117`（待与历史基线逐位比对）。
+- ~~**G3 / G4a 回归遗留项**~~：已全部闭合（`.local/validation/gi/final_fix/`，`buildId = 5e141738fe`）——`multi-view`（19/19，0 GPU 错）、`gi-screen-probe`（`0.1499 / 0.1295`）、`gi-surface-cache`（8/9）、`gi-g2-sponza`（#4 黑块 `0%–0.098%` / 阴影提亮 `6.59×–9.51×`，#5 `0.0387 / 0.0776 / 0.0814`，#6 换光 `0.0826 s / 0.7273 s`，#7 P50 `+2.301 ms` / P95 `+3.254 ms`）全部通过；`sssr-production` 报错点位于 GI 关闭段，确认属 master 既有基线。

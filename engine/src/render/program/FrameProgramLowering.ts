@@ -1548,6 +1548,11 @@ function compileSceneGraph(
     if (fogResource !== undefined) {
       reflectionPass.read(fogResource);
     }
+    for (const giRes of [giField, giVisibility, giMeta]) {
+      if (giRes !== undefined) {
+        reflectionPass.read(giRes);
+      }
+    }
     reflectionPass.read(reflectionState);
     reflectionState = reflectionPass.write(reflectionState);
     corrected = reflectionPass.create("SSSR/corrected opaque", {

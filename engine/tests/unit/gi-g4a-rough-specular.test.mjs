@@ -9,6 +9,8 @@ import {
   GI_ROUGH_SPEC_TIER_BASELINE,
   GI_ROUGH_SPEC_TIER_PROBE_SH,
   GI_ROUGH_SPEC_TIER_WORLD_TRACE,
+  GI_ROUGH_SPEC_UNIFORM_SLOTS,
+  GI_ROUGH_SPEC_UNIFORM_STRIDE,
   giRoughSpecularApplyShWgsl,
   giRoughSpecularClassifyTier,
   giRoughSpecularClassifyWgsl,
@@ -74,4 +76,19 @@ test("G4a WGSL contract: 4 entry points, anchor A2/A3/A7 bounds, zero sssr_inter
   assert.equal(GI_ROUGH_SPEC_MAX_RAYS_PERF, 4096);
   assert.equal(GI_ROUGH_SPEC_MAX_RAYS_QUALITY, 8192);
   assert.equal(GI_ROUGH_SPEC_MAX_SH_ITEMS, 16384);
+});
+
+test("G4a multi-View safety: NaN guards, r32float rayLength binding, and 16-slot uniform ring", () => {
+  const classify = giRoughSpecularClassifyWgsl();
+  const traceAuth = giRoughSpecularTraceWgsl(false);
+  const applySh = giRoughSpecularApplyShWgsl();
+
+  assert.match(classify, /if !\(nLen2 > 1e-8\) \{ return; \}/, "must guard zero-length normal against NaN");
+  assert.match(classify, /if !\(vLen2 > 1e-8\) \{ return; \}/, "must guard zero-length view vector against NaN");
+  assert.match(classify, /if !\(dot\(reflDir, normal\) > 0\.01\) \{ return; \}/, "must reject NaN reflection dot");
+  assert.match(traceAuth, /texture_storage_2d<r32float, write>/, "rayLength binding must match SSSR r32float");
+  assert.match(traceAuth, /vec3f\(65504\.0\)/, "trace store must clamp f16 radiance");
+  assert.match(applySh, /vec3f\(65504\.0\)/, "SH store must clamp f16 radiance");
+  assert.equal(GI_ROUGH_SPEC_UNIFORM_SLOTS, 16);
+  assert.equal(GI_ROUGH_SPEC_UNIFORM_STRIDE, 256);
 });

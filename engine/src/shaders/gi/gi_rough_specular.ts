@@ -26,6 +26,9 @@ export const GI_ROUGH_SPEC_MAX_RAYS_QUALITY = 8192;
 export const GI_ROUGH_SPEC_MAX_SH_ITEMS = 16384;
 export const GI_ROUGH_SPEC_WORKGROUP = 64;
 export const GI_ROUGH_SPEC_TRACE_T_MAX = 32.0;
+/** Per-frame uniform ring slots so multi-View + dual-lobe dispatches in one command encoder never overwrite each other. */
+export const GI_ROUGH_SPEC_UNIFORM_SLOTS = 16;
+export const GI_ROUGH_SPEC_UNIFORM_STRIDE = 256;
 
 /** 0 = keep Native baseline (r < r_lo), 1 = World SDF Compact Indirect, 2 = Screen Probe SH-L1. */
 export const GI_ROUGH_SPEC_TIER_BASELINE = 0;
@@ -164,11 +167,19 @@ fn gi_rough_spec_classify(@builtin(global_invocation_id) id: vec3u) {
   let worldH = gi_rs_params.invViewProjection * ndc;
   if abs(worldH.w) <= 1e-6 { return; }
   let worldPos = worldH.xyz / worldH.w;
-  let normal = normalize(guide.xyz);
+  let nLen2 = dot(guide.xyz, guide.xyz);
+  if !(nLen2 > 1e-8) { return; }
+  let normal = guide.xyz * inverseSqrt(nLen2);
   let camPos = gi_rs_params.invView[3].xyz;
-  let toCam = normalize(camPos - worldPos);
-  let reflDir = normalize(reflect(-toCam, normal));
-  if dot(reflDir, normal) <= 0.01 { return; }
+  let viewVec = camPos - worldPos;
+  let vLen2 = dot(viewVec, viewVec);
+  if !(vLen2 > 1e-8) { return; }
+  let toCam = viewVec * inverseSqrt(vLen2);
+  let rawRefl = reflect(-toCam, normal);
+  let rLen2 = dot(rawRefl, rawRefl);
+  if !(rLen2 > 1e-8) { return; }
+  let reflDir = rawRefl * inverseSqrt(rLen2);
+  if !(dot(reflDir, normal) > 0.01) { return; }
 
   let packedPixel = (id.y << 16u) | id.x;
 
@@ -206,7 +217,8 @@ fn gi_rough_spec_classify(@builtin(global_invocation_id) id: vec3u) {
   let exposure = max(gi_rs_exposure[0], 1e-6);
   let t = clamp((roughness - rHi) / max(1.0 - rHi, 1e-4), 0.0, 1.0);
   let conf = (0.70 + 0.20 * t) * saturate(skyConf.y);
-  let rad2020 = eengine_linear_rec709_to_rec2020(rad709) * exposure * conf;
+  let rad2020 = clamp(eengine_linear_rec709_to_rec2020(rad709) * exposure * conf, vec3f(0.0), vec3f(65504.0));
+  if !all(rad2020 == rad2020) || !(conf > 0.0) { return; }
 
   let slot = atomicAdd(&gi_rs_counters[1], 1u);
   if slot < gi_rs_params.budget.y {
@@ -283,9 +295,10 @@ fn gi_rough_spec_trace(@builtin(global_invocation_id) id: vec3u) {
 
   let px = vec2i(i32(item.packedPixel & 0xffffu), i32(item.packedPixel >> 16u));
   let exposure = max(gi_rs_exposure[0], 1e-6);
-  let rad2020 = eengine_linear_rec709_to_rec2020(rad709) * exposure * item.confidence;
+  let rad2020 = clamp(eengine_linear_rec709_to_rec2020(rad709) * exposure * item.confidence, vec3f(0.0), vec3f(65504.0));
+  if !all(rad2020 == rad2020) || !(item.confidence > 0.0) { return; }
   textureStore(gi_rs_raw_out, px, vec4f(rad2020, item.confidence));
-  textureStore(gi_rs_ray_length_out, px, vec4f(hitDist, 0.0, 0.0, 0.0));
+  textureStore(gi_rs_ray_length_out, px, vec4f(clamp(hitDist, 0.0, 65504.0), 0.0, 0.0, 0.0));
 }
 `;
 }
@@ -305,7 +318,9 @@ fn gi_rough_spec_apply_sh(@builtin(global_invocation_id) id: vec3u) {
   if id.x >= count || id.x >= arrayLength(&gi_rs_sh_queue) { return; }
   let item = gi_rs_sh_queue[id.x];
   let px = vec2i(i32(item.packedPixel & 0xffffu), i32(item.packedPixel >> 16u));
-  textureStore(gi_rs_raw_out, px, vec4f(item.radiance, item.confidence));
+  let safeRad = clamp(item.radiance, vec3f(0.0), vec3f(65504.0));
+  if !all(safeRad == safeRad) || !(item.confidence > 0.0) { return; }
+  textureStore(gi_rs_raw_out, px, vec4f(safeRad, item.confidence));
 }
 `;
 }

@@ -361,3 +361,31 @@ test("CPU-GPU Sim 5 (G3 #6 light change): coupled cache clamp=1.0 + 24-frame pro
   assert.ok(firstResponseSec !== null && firstResponseSec <= 0.5, `firstResponseSec=${firstResponseSec} > 0.5`);
   assert.ok(recoverSec !== null && recoverSec <= 3.0, `recoverSec=${recoverSec} > 3.0`);
 });
+
+test("CPU->GPU pipeline sim: WorldSdf B_COMPOSE=512 + worldStreaming responsive history converges gi-screen-probe within 120 frames", () => {
+  const totalPages = 23 * 23 * 23 * 2;
+  const bCompose = 512;
+  const framesToCompleteSdf = Math.ceil(totalPages / bCompose);
+  assert.ok(framesToCompleteSdf <= 50, `expected <=50 frames for full SDF cold start, got ${framesToCompleteSdf}`);
+
+  // Simulate back-wall D convergence: sun shadow rays resolve once SDF reaches ~60% (frame 30),
+  // raising instantaneous D from sky-only 0.030 to full bounce 0.130.
+  const singleD = 0.1261;
+  const multiD = 0.1514;
+  let dVal = 0.030;
+  let hist = 1.0;
+  const maxHistory = 128.0;
+  for (let f = 1; f <= 120; f++) {
+    const backlog = Math.max(0, totalPages - f * bCompose);
+    const worldStreaming = backlog > 0;
+    const curD = f < 30 ? 0.030 : 0.130;
+    const effPrev = worldStreaming ? Math.min(hist, 3.0) : hist;
+    hist = Math.min(effPrev + 1.0, maxHistory);
+    const alpha = 1.0 / hist;
+    dVal = dVal * (1.0 - alpha) + curD * alpha;
+  }
+  assert.ok(
+    dVal >= singleD * 0.85 && dVal <= multiD * 1.15,
+    `simulated back-wall D=${dVal.toFixed(4)} must land in [${(singleD * 0.85).toFixed(4)}, ${(multiD * 1.15).toFixed(4)}]`
+  );
+});

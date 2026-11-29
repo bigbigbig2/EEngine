@@ -11,6 +11,8 @@ import {
   GI_ROUGH_SPEC_R_HI,
   GI_ROUGH_SPEC_R_LO,
   GI_ROUGH_SPEC_TRACE_T_MAX,
+  GI_ROUGH_SPEC_UNIFORM_SLOTS,
+  GI_ROUGH_SPEC_UNIFORM_STRIDE,
   giRoughSpecularApplyShWgsl,
   giRoughSpecularClassifyWgsl,
   giRoughSpecularPrepareWgsl,
@@ -116,6 +118,7 @@ export class GiRoughSpecular {
   private pipelines: RoughSpecPipelines | null = null;
   private pipelinesPending: Promise<void> | null = null;
   private stopped = false;
+  private uniformSlot = 0;
   dispatches = 0;
 
   private constructor(
@@ -132,9 +135,11 @@ export class GiRoughSpecular {
       return b;
     };
     const st = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
-    // GiRoughSpecParams: 3*16 + 2*64 = 176 B -> 192 B aligned
-    this.paramsUniform = makeBuf("GI rough spec params", 192, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
-    this.limitsUniform = makeBuf("GI rough spec limits", 16, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+    // GiRoughSpecParams: 176 B -> 256 B aligned per slot x 16 slots so multi-View / dual-lobe
+    // dispatches in the same GPUCommandEncoder never overwrite each other's uniform bindings.
+    const ringBytes = GI_ROUGH_SPEC_UNIFORM_SLOTS * GI_ROUGH_SPEC_UNIFORM_STRIDE;
+    this.paramsUniform = makeBuf("GI rough spec params", ringBytes, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+    this.limitsUniform = makeBuf("GI rough spec limits", ringBytes, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
     // Trace item = 32 B * 8192 = 256 KiB; SH item = 32 B * 16384 = 512 KiB
     this.traceQueue = makeBuf("GI rough spec trace queue", GI_ROUGH_SPEC_MAX_RAYS_QUALITY * 32, st);
     this.shQueue = makeBuf("GI rough spec SH queue", GI_ROUGH_SPEC_MAX_SH_ITEMS * 32, st);
@@ -204,8 +209,11 @@ export class GiRoughSpecular {
     for (let i = 0; i < 16; i++) f32[12 + i] = Number(input.invViewProjection[i] ?? 0);
     for (let i = 0; i < 16; i++) f32[28 + i] = Number(input.invView[i] ?? 0);
 
-    this.device.queue.writeBuffer(this.paramsUniform, 0, pBuf);
-    this.device.queue.writeBuffer(this.limitsUniform, 0, new Uint32Array([maxRays, maxSh, 0, 0]));
+    const slot = this.uniformSlot;
+    this.uniformSlot = (this.uniformSlot + 1) % GI_ROUGH_SPEC_UNIFORM_SLOTS;
+    const uniformOffset = slot * GI_ROUGH_SPEC_UNIFORM_STRIDE;
+    this.device.queue.writeBuffer(this.paramsUniform, uniformOffset, pBuf);
+    this.device.queue.writeBuffer(this.limitsUniform, uniformOffset, new Uint32Array([maxRays, maxSh, 0, 0]));
     encoder.clearBuffer(this.counters, 0, 16);
 
     // Pass 1: Classify SSSR misses (Tier 1 skip / Tier 2 trace queue / Tier 3 SH queue)
@@ -213,7 +221,7 @@ export class GiRoughSpecular {
       const g0 = this.device.createBindGroup({
         layout: pipes.classify.getBindGroupLayout(0),
         entries: [
-          { binding: 0, resource: { buffer: this.paramsUniform } },
+          { binding: 0, resource: { buffer: this.paramsUniform, offset: uniformOffset, size: 192 } },
           { binding: 1, resource: input.rawTexture.createView() },
           { binding: 2, resource: { buffer: input.workSurface } },
           { binding: 3, resource: { buffer: input.currentExposure } },
@@ -245,7 +253,7 @@ export class GiRoughSpecular {
         entries: [
           { binding: 0, resource: { buffer: this.counters } },
           { binding: 1, resource: { buffer: this.indirectArgs } },
-          { binding: 2, resource: { buffer: this.limitsUniform } },
+          { binding: 2, resource: { buffer: this.limitsUniform, offset: uniformOffset, size: 16 } },
         ],
       });
       const pass = encoder.beginComputePass({ label: "GI/rough specular prepare" });
@@ -288,7 +296,6 @@ export class GiRoughSpecular {
         ? this.device.createBindGroup({
             layout: tracePipe.getBindGroupLayout(2),
             entries: [
-              { binding: 2, resource: dummyEnv(this.device) },
               { binding: 3, resource: { buffer: input.physical!.parameters } },
               { binding: 4, resource: input.physical!.luts.views.transmittance },
               { binding: 5, resource: input.physical!.luts.views.scattering },
@@ -303,7 +310,7 @@ export class GiRoughSpecular {
       const g3 = this.device.createBindGroup({
         layout: tracePipe.getBindGroupLayout(3),
         entries: [
-          { binding: 0, resource: { buffer: this.paramsUniform } },
+          { binding: 0, resource: { buffer: this.paramsUniform, offset: uniformOffset, size: 192 } },
           { binding: 1, resource: { buffer: this.traceQueue } },
           { binding: 2, resource: { buffer: this.indirectArgs } },
           { binding: 3, resource: { buffer: input.currentExposure } },

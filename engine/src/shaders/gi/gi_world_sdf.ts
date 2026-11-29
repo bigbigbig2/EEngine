@@ -62,7 +62,7 @@ export const GI_WORLD_SDF_TILE_PACKED_X = GI_WORLD_SDF_TILE_BRIXELS / GI_WORLD_S
 export const GI_WORLD_SDF_TABLE_DIM = 23;
 export const GI_WORLD_SDF_TABLE_SLOTS = GI_WORLD_SDF_TABLE_DIM ** 3;
 export const GI_WORLD_SDF_K_COMPOSE = 64;
-export const GI_WORLD_SDF_B_COMPOSE = 256;
+export const GI_WORLD_SDF_B_COMPOSE = 512;
 // G1 step 5 fix (real-hardware Sponza run): a full 8x8x8=512-invocation workgroup exceeds
 // WebGPU's DEFAULT `maxComputeInvocationsPerWorkgroup` (256) -- this adapter (1650 Ti)
 // supports up to 1024 via `requiredLimits`, but requesting that limit would be a

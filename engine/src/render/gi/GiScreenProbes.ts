@@ -41,7 +41,7 @@ export interface GiScreenProbeEncodeInput {
   readonly profile: GlobalIlluminationProfile;
   readonly frameIndex: number;
   readonly resetHistory: boolean;
-  readonly lightingResponse: boolean;
+  readonly lightingResponse: 0 | 1 | 2 | boolean;
   readonly viewProjectionMatrix: ArrayLike<number>;
   readonly depth: GPUTexture;
   readonly nearest: GPUTexture;
@@ -494,7 +494,7 @@ export class GiScreenProbes {
     const prev: 0 | 1 = cur === 0 ? 1 : 0;
     const resetHistory = input.resetHistory || !state.hasHistory;
     const maxMip = Math.max(0, input.nearest.mipLevelCount);
-    const maxHistory = state.spp <= 4 ? 128 : 64;
+    const maxHistory = 64;
 
     const paramsData = new ArrayBuffer(GI_SCREEN_PROBE_PARAMS_BYTES);
     const u32 = new Uint32Array(paramsData);
@@ -508,7 +508,7 @@ export class GiScreenProbes {
     u32[6] = input.frameIndex >>> 0;
     u32[7] = maxMip;
     u32[8] = resetHistory ? 1 : 0;
-    u32[9] = input.lightingResponse ? 1 : 0;
+    u32[9] = typeof input.lightingResponse === "number" ? input.lightingResponse : (input.lightingResponse ? 1 : 0);
     u32[10] = this.noiseBuffer !== null ? 1 : 0;
     u32[11] = maxHistory;
     u32[12] = state.gridW;

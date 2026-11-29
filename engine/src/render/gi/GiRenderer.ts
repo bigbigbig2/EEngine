@@ -59,7 +59,8 @@ export interface GiRendererFrame {
   readonly serial: number;
   readonly primary: boolean;
   readonly resetHistory: boolean;
-  readonly lightingResponse: boolean;
+  /** 0 = steady, 1 = fast initial lighting/cold-start response, 2 = multi-bounce settle response. */
+  readonly lightingResponse: 0 | 1 | 2;
   readonly input: GiRendererFrameInput;
 }
 
@@ -70,6 +71,9 @@ interface ViewState {
 
 const LIGHTING_EVENT_DEGREES = 5;
 const LIGHTING_EVENT_LUMINANCE = 0.2;
+/** Two-stage lighting response window: frames 0..7 fast track (stage 1), frames 8..23 settle
+ * multi-bounce cache updates with lower variance before handing off to steady EMA (stage 2). */
+const LIGHTING_RESPONSE_FAST_FRAMES = 8;
 const LIGHTING_RESPONSE_FRAMES = 24;
 /** Coarse SDF clipmap half-radius per profile (design §3.6 docking table); also sizes the
  * GiSceneLease geometry window until G1's World SDF compose reads this itself. */
@@ -245,8 +249,8 @@ export class GiRenderer {
     });
   }
 
-  /** Detects a lighting event once per frame; returns whether this frame responds to one. */
-  private lightingResponse(input: GiRendererFrameInput): boolean {
+  /** Detects a lighting event once per frame; returns 0 (steady), 1 (fast), or 2 (settle). */
+  private lightingResponse(input: GiRendererFrameInput): 0 | 1 | 2 {
     if (this.responseFrame !== input.frameIndex) {
       this.responseFrame = input.frameIndex;
       const [r, g, b] = input.sunIrradiance;
@@ -266,7 +270,9 @@ export class GiRenderer {
       }
       if (event) this.responseUntil = input.frameIndex + LIGHTING_RESPONSE_FRAMES;
     }
-    return input.frameIndex < this.responseUntil;
+    const remaining = this.responseUntil - input.frameIndex;
+    if (remaining <= 0) return 0;
+    return remaining > LIGHTING_RESPONSE_FRAMES - LIGHTING_RESPONSE_FAST_FRAMES ? 1 : 2;
   }
 
   /** Synchronous per-View frame binding; never waits for GI preparation. */
@@ -294,7 +300,9 @@ export class GiRenderer {
     }
     const primary = this.primaryView === input.view;
     this.prepareOwners(input);
-    const response = this.lightingResponse(input);
+    const worldStreaming = this.worldSdf !== null && this.worldSdf.initialStreaming;
+    const lightStage = this.lightingResponse(input);
+    const response: 0 | 1 | 2 = lightStage !== 0 ? lightStage : worldStreaming ? 1 : 0;
     const override = this.oracleProbeOverride;
     const worldReady =
       this.worldSdf !== null &&
@@ -560,6 +568,9 @@ export class GiRenderer {
             physical: input.physical,
             authoredEnvironment: input.authoredEnvironment,
             frameIndex: frame.serial,
+            lightingResponse: input.frameIndex < this.responseUntil
+              ? (this.responseUntil - input.frameIndex > LIGHTING_RESPONSE_FRAMES - LIGHTING_RESPONSE_FAST_FRAMES ? 1 : 2)
+              : 0,
             lightGrid: this.lightGrid?.resources,
             feedback
           });

@@ -123,6 +123,7 @@ export class GiWorldSdf {
   private backlog: { readonly coord: GiWorldSdfPageCoord; readonly level: 0 | 1 }[] = [];
   private pipeline: GPUComputePipeline | null = null;
   private pipelinePending: Promise<void> | null = null;
+  private initialComposeDone = false;
   private stopped = false;
   /** Set when a generation's true instance count exceeds `GI_SCENE_INSTANCE_LIMIT`: the
    * shared top-level index silently truncates past that point (GiSceneQuery.ts), so
@@ -307,6 +308,7 @@ export class GiWorldSdf {
           // clear stale backlog/tables and force a full re-request of both windows next frame
           // (conservative, matches G1's "G1 已知局限": any content change clears).
           this.backlog.length = 0;
+          this.initialComposeDone = false;
           this.fineTableLocal.fill(GI_WORLD_SDF_PAGE_UNKNOWN);
           this.coarseTableLocal.fill(GI_WORLD_SDF_PAGE_UNKNOWN);
           this.device.queue.writeBuffer(this.fineTable, 0, this.fineTableLocal);
@@ -350,7 +352,10 @@ export class GiWorldSdf {
         coarseOrigin?.[0] ?? 0, coarseOrigin?.[1] ?? 0, coarseOrigin?.[2] ?? 0, coarseOrigin !== null ? 1 : 0,
       ]));
     }
-    if (this.backlog.length === 0) return;
+    if (this.backlog.length === 0) {
+      if (this.tilesComposed > 0) this.initialComposeDone = true;
+      return;
+    }
 
     const batch = this.backlog.splice(0, GI_WORLD_SDF_B_COMPOSE);
     const words = new Uint32Array(batch.length * GI_WORLD_SDF_REQUEST_WORDS);
@@ -388,11 +393,23 @@ export class GiWorldSdf {
     pass.dispatchWorkgroups(batch.length);
     pass.end();
     this.tilesComposed += batch.length;
+    if (this.backlog.length === 0) this.initialComposeDone = true;
   }
 
   /** True once pipeline, asset directory, and initial center-out SDF pages are live. */
   get ready(): boolean {
     return !this.stopped && this.pipeline !== null && this.directory !== null && this.tilesComposed > 0;
+  }
+
+  /** True only while initial cold-start (or full rebuild) SDF composition is still draining;
+   * steady-state camera scroll edge bricks do not trigger global temporal history resets. */
+  get initialStreaming(): boolean {
+    return this.ready && !this.initialComposeDone && this.backlog.length > 0;
+  }
+
+  /** O(1) pending compose backlog count (used by GiRenderer without scanning page tables). */
+  get backlogLength(): number {
+    return this.backlog.length;
   }
 
   get diagnostics() {

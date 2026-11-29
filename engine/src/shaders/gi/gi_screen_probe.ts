@@ -674,7 +674,8 @@ fn gi_screen_probe_project_temporal(@builtin(global_invocation_id) id: vec3u) {
   var prevWeightSum = 0.0;
 
   let resetHistory = gi_probe_params.flags.x != 0u;
-  let lightingResponse = gi_probe_params.flags.y != 0u;
+  let lightingResponseStage = gi_probe_params.flags.y;
+  let lightingResponse = lightingResponseStage != 0u;
   let maxHistory = f32(max(gi_probe_params.flags.w, 1u));
   let prevGrid = gi_probe_params.prevDims.xy;
 
@@ -683,8 +684,13 @@ fn gi_screen_probe_project_temporal(@builtin(global_invocation_id) id: vec3u) {
     if prevClip.w > 0.0 {
       let prevNdc = prevClip.xyz / prevClip.w;
       let prevUv = vec2f(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
+      // Probe tile (gx, gy) is placed at pixel center (gx * tileSize + tileSize/2 + 0.5).
+      // Inverting that exact anchor avoids a +0.5/tileSize static-camera advection drift.
+      let tileF = f32(gi_probe_params.cfg.x);
+      let anchorOff = f32(gi_probe_params.cfg.x / 2u) + 0.5;
+      let prevPx = prevUv * vec2f(gi_probe_params.dims.xy);
       if all(prevUv >= vec2f(0.0)) && all(prevUv <= vec2f(1.0)) {
-        let pGridF = prevUv * vec2f(prevGrid) - vec2f(0.5);
+        let pGridF = (prevPx - vec2f(anchorOff)) / tileF;
         let pBase = vec2i(floor(pGridF));
         let frac = pGridF - floor(pGridF);
         let curN = geom.normalValid.xyz;
@@ -711,7 +717,10 @@ fn gi_screen_probe_project_temporal(@builtin(global_invocation_id) id: vec3u) {
               continue;
             }
             let bilin = select(1.0 - frac.x, frac.x, dx == 1) * select(1.0 - frac.y, frac.y, dy == 1);
-            let w = max(bilin, 0.01) * exp(-relDepth * 20.0) * pow(nDot, 4.0);
+            if bilin <= 1e-4 {
+              continue;
+            }
+            let w = bilin * exp(-relDepth * 20.0) * pow(nDot, 4.0);
             let raw0 = textureLoad(gi_prev_sh0, at, 0);
             let raw1 = textureLoad(gi_prev_sh1, at, 0);
             let p_r = vec4f(unpack2x16float(raw0.x), unpack2x16float(raw0.y));
@@ -745,7 +754,7 @@ fn gi_screen_probe_project_temporal(@builtin(global_invocation_id) id: vec3u) {
       // fast pan, borrow settled coplanar radiance from a 5x5 stride-2 previous-frame
       // neighbourhood so newly disoccluded surfaces don't oscillate with 1-frame noise.
       if prevWeightSum <= 1e-4 && !lightingResponse && all(prevUv >= vec2f(-0.06)) && all(prevUv <= vec2f(1.06)) {
-        let pGridF = prevUv * vec2f(prevGrid) - vec2f(0.5);
+        let pGridF = (prevPx - vec2f(anchorOff)) / tileF;
         let pCenter = clamp(vec2i(round(pGridF)), vec2i(0), vec2i(prevGrid) - vec2i(1));
         let curN = geom.normalValid.xyz;
         let prevExpectedDepth = prevClip.w;
@@ -817,7 +826,8 @@ fn gi_screen_probe_project_temporal(@builtin(global_invocation_id) id: vec3u) {
   var reactivity = 0.0;
 
   if hasCur && hasPrev {
-    let effPrevHist = select(prevHist, min(prevHist, 1.5), lightingResponse);
+    let responseCap = select(1.5, 8.0, lightingResponseStage >= 2u);
+    let effPrevHist = select(prevHist, min(prevHist, responseCap), lightingResponse);
     outHist = min(effPrevHist + 1.0, maxHistory);
     let alpha = 1.0 / max(outHist, 1.0);
     out_r = mix(prev_r, cur_r, alpha);
