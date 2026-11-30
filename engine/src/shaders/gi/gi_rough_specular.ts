@@ -183,40 +183,103 @@ fn gi_rough_spec_classify(@builtin(global_invocation_id) id: vec3u) {
 
   let packedPixel = (id.y << 16u) | id.x;
 
-  if roughness < rHi {
-    // Tier 2: mid-roughness miss -> bounded Compact Indirect World SDF trace.
-    let slot = atomicAdd(&gi_rs_counters[0], 1u);
-    if slot < gi_rs_params.budget.x {
-      let t = clamp((roughness - rLo) / max(rHi - rLo, 1e-4), 0.0, 1.0);
-      let conf = 0.55 + 0.30 * t;
-      let origin = worldPos + normal * gi_rs_params.thresholds.w;
-      gi_rs_trace_queue[slot] = GiRoughSpecTraceItem(origin, packedPixel, reflDir, conf);
+  // Bilateral 2x2 screen-probe gather (aligned to 16-px tile center anchor) so rough
+  // reflections never bleed sunlit background probes onto foreground pillar/arch edges,
+  // and Tier 2 knows whether the pixel sits in an occluded indoor corridor.
+  let probeSize = vec2i(textureDimensions(gi_rs_probe_meta));
+  let viewDepth = max(dot(worldPos - camPos, -gi_rs_params.invView[2].xyz), 1e-3);
+  var probeValid = false;
+  var bShR = vec4f(0.0);
+  var bShG = vec4f(0.0);
+  var bShB = vec4f(0.0);
+  var bSkyVis = 1.0;
+  var bConf = 0.0;
+  if probeSize.x > 1 {
+    let fDimsI = vec2i(fullDims);
+    let isTile16 = (probeSize.x * 16 >= fDimsI.x) && ((probeSize.x - 1) * 16 < fDimsI.x) &&
+                   (probeSize.y * 16 >= fDimsI.y) && ((probeSize.y - 1) * 16 < fDimsI.y);
+    let pGrid = select(
+      (vec2f(fullPx) + 0.5) * (vec2f(probeSize) / max(vec2f(fullDims), vec2f(1.0))) - 0.5,
+      (vec2f(fullPx) - vec2f(8.0)) * (1.0 / 16.0),
+      isTile16
+    );
+    let pBase = vec2i(floor(pGrid));
+    let pFrac = pGrid - floor(pGrid);
+    var accR = vec4f(0.0);
+    var accG = vec4f(0.0);
+    var accB = vec4f(0.0);
+    var accSky = 0.0;
+    var accConf = 0.0;
+    var accW = 0.0;
+    for (var py = 0; py <= 1; py++) {
+      for (var px = 0; px <= 1; px++) {
+        let at = clamp(pBase + vec2i(px, py), vec2i(0), probeSize - vec2i(1));
+        let pm = textureLoad(gi_rs_probe_meta, at, 0);
+        if pm.a <= 0.0 || pm.b <= 0.0 { continue; }
+        let rel = abs(pm.b - viewDepth) / max(viewDepth, 1e-3);
+        if rel > 0.15 { continue; }
+        let pN = gi_rough_oct_decode(pm.xy);
+        let nDot = dot(pN, normal);
+        if nDot < 0.65 { continue; }
+        let bilin = select(1.0 - pFrac.x, pFrac.x, px == 1) * select(1.0 - pFrac.y, pFrac.y, py == 1);
+        let w = max(bilin, 0.01) * exp(-rel * 20.0) * pow(nDot, 4.0);
+        if w < 1e-4 { continue; }
+        let r0 = textureLoad(gi_rs_probe_sh0, at, 0);
+        let r1 = textureLoad(gi_rs_probe_sh1, at, 0);
+        let sc = unpack2x16float(r1.z);
+        if sc.y <= 1e-3 { continue; }
+        accR += vec4f(unpack2x16float(r0.x), unpack2x16float(r0.y)) * w;
+        accG += vec4f(unpack2x16float(r0.z), unpack2x16float(r0.w)) * w;
+        accB += vec4f(unpack2x16float(r1.x), unpack2x16float(r1.y)) * w;
+        accSky += sc.x * w;
+        accConf += sc.y * w;
+        accW += w;
+      }
     }
-    return;
+    if accW >= 1e-4 {
+      let invW = 1.0 / accW;
+      bShR = accR * invW;
+      bShG = accG * invW;
+      bShB = accB * invW;
+      bSkyVis = accSky * invW;
+      bConf = accConf * invW;
+      probeValid = true;
+    }
   }
 
-  // Tier 3: rough miss (r >= rHi) -> evaluate Screen Probe SH-L1 along reflection direction R.
-  let probeSize = vec2i(textureDimensions(gi_rs_probe_meta));
-  if probeSize.x <= 1 { return; }
-  let pCoord = clamp(vec2i(uv * vec2f(probeSize)), vec2i(0), probeSize - vec2i(1));
-  let pMeta = textureLoad(gi_rs_probe_meta, pCoord, 0);
-  if pMeta.a <= 0.0 || pMeta.b <= 0.0 { return; }
-  let pRaw0 = textureLoad(gi_rs_probe_sh0, pCoord, 0);
-  let pRaw1 = textureLoad(gi_rs_probe_sh1, pCoord, 0);
-  let shR = vec4f(unpack2x16float(pRaw0.x), unpack2x16float(pRaw0.y));
-  let shG = vec4f(unpack2x16float(pRaw0.z), unpack2x16float(pRaw0.w));
-  let shB = vec4f(unpack2x16float(pRaw1.x), unpack2x16float(pRaw1.y));
-  let skyConf = unpack2x16float(pRaw1.z);
-  if skyConf.y <= 1e-3 { return; }
+  if roughness < rHi {
+    // Tier 2: mid-roughness miss -> temporally-interleaved checkerboard World SDF trace
+    // (avoids top-left atomic-race waves on 4096/8192 budgets). Unselected or over-budget
+    // pixels fall through to bilateral SH-L1 so brick walls & floors never pop/sparkle.
+    let checker = ((id.x + id.y + gi_rs_params.budget.w) & 1u) == 0u;
+    if checker {
+      let slot = atomicAdd(&gi_rs_counters[0], 1u);
+      if slot < gi_rs_params.budget.x {
+        let t = clamp((roughness - rLo) / max(rHi - rLo, 1e-4), 0.0, 1.0);
+        let conf = 0.55 + 0.30 * t;
+        // Encode indoor occlusion in confidence sign bit (zero ABI change) so Tier 2
+        // coarse-SDF escapes cannot blast unoccluded blue sky onto dark corridor walls.
+        let indoorOccluded = probeValid && bSkyVis < 0.06;
+        let signedConf = select(conf, -conf, indoorOccluded);
+        let origin = worldPos + normal * gi_rs_params.thresholds.w;
+        gi_rs_trace_queue[slot] = GiRoughSpecTraceItem(origin, packedPixel, reflDir, signedConf);
+        return;
+      }
+    }
+  }
+
+  // Tier 3 (and Tier 2 fallback): bilateral Screen Probe SH-L1 along reflection direction R.
+  if !probeValid || bConf <= 1e-3 { return; }
 
   let rad709 = max(vec3f(
-    gi_rough_eval_sh_channel(shR, reflDir),
-    gi_rough_eval_sh_channel(shG, reflDir),
-    gi_rough_eval_sh_channel(shB, reflDir)
+    gi_rough_eval_sh_channel(bShR, reflDir),
+    gi_rough_eval_sh_channel(bShG, reflDir),
+    gi_rough_eval_sh_channel(bShB, reflDir)
   ), vec3f(0.0));
   let exposure = max(gi_rs_exposure[0], 1e-6);
   let t = clamp((roughness - rHi) / max(1.0 - rHi, 1e-4), 0.0, 1.0);
-  let conf = (0.70 + 0.20 * t) * saturate(skyConf.y);
+  let baseConf = select(0.50, 0.70 + 0.20 * t, roughness >= rHi);
+  let conf = baseConf * saturate(bConf);
   let rad2020 = clamp(eengine_linear_rec709_to_rec2020(rad709) * exposure * conf, vec3f(0.0), vec3f(65504.0));
   if !all(rad2020 == rad2020) || !(conf > 0.0) { return; }
 
@@ -274,6 +337,8 @@ fn gi_rough_spec_trace(@builtin(global_invocation_id) id: vec3u) {
   if id.x >= count || id.x >= arrayLength(&gi_rs_trace_queue) { return; }
 
   let item = gi_rs_trace_queue[id.x];
+  let indoorOccluded = item.confidence < 0.0;
+  let itemConf = abs(item.confidence);
   let hit = gi_world_trace(item.origin, item.direction, gi_rs_params.thresholds.z);
   var rad709 = vec3f(0.0);
   var hitDist = gi_rs_params.thresholds.z;
@@ -286,18 +351,18 @@ fn gi_rough_spec_trace(@builtin(global_invocation_id) id: vec3u) {
       hitDist = hit.t;
       ok = true;
     }
-  } else if hit.kind == ${GI_WORLD_TRACE_KIND.escape}u {
+  } else if hit.kind == ${GI_WORLD_TRACE_KIND.escape}u && !indoorOccluded {
     rad709 = max(gi_environment(item.origin, item.direction), vec3f(0.0));
     ok = true;
   }
-  // Anchor A3: UNKNOWN or unready surface leaves raw untouched (a=0 -> Native baseline).
+  // Anchor A3: UNKNOWN, unready surface, or indoor-occluded coarse sky escape leaves raw untouched (a=0).
   if !ok { return; }
 
   let px = vec2i(i32(item.packedPixel & 0xffffu), i32(item.packedPixel >> 16u));
   let exposure = max(gi_rs_exposure[0], 1e-6);
-  let rad2020 = clamp(eengine_linear_rec709_to_rec2020(rad709) * exposure * item.confidence, vec3f(0.0), vec3f(65504.0));
-  if !all(rad2020 == rad2020) || !(item.confidence > 0.0) { return; }
-  textureStore(gi_rs_raw_out, px, vec4f(rad2020, item.confidence));
+  let rad2020 = clamp(eengine_linear_rec709_to_rec2020(rad709) * exposure * itemConf, vec3f(0.0), vec3f(65504.0));
+  if !all(rad2020 == rad2020) || !(itemConf > 0.0) { return; }
+  textureStore(gi_rs_raw_out, px, vec4f(rad2020, itemConf));
   textureStore(gi_rs_ray_length_out, px, vec4f(clamp(hitDist, 0.0, 65504.0), 0.0, 0.0, 0.0));
 }
 `;

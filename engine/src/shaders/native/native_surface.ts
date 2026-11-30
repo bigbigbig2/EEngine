@@ -301,7 +301,7 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
     native_gi_probe_ready = true;
     return result;
   }
-  result.visibility = vec4f(NATIVE_GI_UNRESOLVED_SKY, 1.0, 0.0, 0.0);
+  result.visibility = vec4f(NATIVE_GI_UNRESOLVED_SKY, 0.25, 0.0, 0.0);
   let size = vec2i(textureDimensions(native_gi_meta));
   let has_normal = dot(guide_normal, guide_normal) > 0.5;
   let dim = vec2f(settings.dimensions.xy);
@@ -358,6 +358,8 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
     let nearest = clamp(vec2i(round(grid)), vec2i(0), size - vec2i(1));
     var best_weight = 0.0;
     var best_at = vec2i(0);
+    var best_crease_w = 0.0;
+    var best_crease_at = vec2i(0);
     let ring8 = array<vec2i, 8>(
       vec2i(-1, 0), vec2i(1, 0), vec2i(0, -1), vec2i(0, 1),
       vec2i(-1, -1), vec2i(1, -1), vec2i(-1, 1), vec2i(1, 1)
@@ -373,6 +375,48 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
         best_weight = weight;
         best_at = at;
       }
+      // Same-depth crease fallback (rel <= 0.25, nDot >= 0.05): prevents 90-degree pillar
+      // capitals & carved reliefs from popping to pitch-black (valid=0) during camera motion
+      // while still strictly rejecting far background probes across depth silhouettes.
+      if best_weight <= 0.0 {
+        let pm = textureLoad(native_gi_meta, at, 0);
+        if pm.a > 0.0 && pm.b > 0.0 {
+        let rel = abs(pm.b - view_depth) / max(view_depth, 1e-3);
+        if rel <= 0.25 {
+          var nd = 1.0;
+          if has_normal {
+            nd = max(dot(native_gi_oct_decode(pm.xy), guide_normal), 0.0);
+          }
+          let cw = ring_w * exp(-rel * 12.0) * (0.05 + 0.95 * nd);
+          if cw > best_crease_w {
+            best_crease_w = cw;
+            best_crease_at = at;
+          }
+        }
+        }
+      }
+    }
+    // 2-tile outer-ring bridge (runs only on the ~0.1% of pixels where both 2x2 and inner
+    // 8-ring are completely occluded by a thin foreground pillar/flagpole): jumps 2 tiles to
+    // recover a coplanar same-depth probe and eliminate popping valid=0 vertical black bars.
+    if best_weight <= 0.0 {
+      for (var k = 0u; k < 8u; k++) {
+        let at2 = nearest + ring8[k] * 2;
+        if any(at2 < vec2i(0)) || any(at2 >= size) {
+          continue;
+        }
+        let pm2 = textureLoad(native_gi_meta, at2, 0);
+        let ring2_w = select(0.20, 0.30, k < 4u);
+        let w2 = ring2_w * native_gi_geometry_weight(pm2, view_depth, guide_normal, has_normal);
+        if w2 > best_weight {
+          best_weight = w2;
+          best_at = at2;
+        }
+      }
+    }
+    if best_weight <= 0.0 && best_crease_w > 0.0 {
+      best_weight = best_crease_w;
+      best_at = best_crease_at;
     }
     if best_weight > 0.0 {
       let raw0 = textureLoad(native_gi_sh0, best_at, 0);

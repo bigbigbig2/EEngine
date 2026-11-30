@@ -208,7 +208,11 @@ fn vsm_receiver_plane_gradient(normal_ws: vec3f, depth_per_texel: f32) -> vec2f 
   if (!(abs(light_normal.z) >= 1e-4)) {
     return vec2f(0.0);
   }
-  return light_normal.xy / light_normal.z * depth_per_texel;
+  // Clamp receiver-plane slope to [-8, 8] (preserves [8, 4] oracle slope while preventing
+  // grazing bevels/curtain folds with |light_normal.z|~1e-3 from exploding reference depth
+  // and leaking unshadowed sun through shadowed corridors or backlit cloth).
+  let slope = clamp(light_normal.xy / light_normal.z, vec2f(-8.0), vec2f(8.0));
+  return slope * depth_per_texel;
 }
 
 fn vsm_depth_visibility(stored: f32, reference: f32) -> f32 {

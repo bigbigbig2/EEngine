@@ -218,10 +218,11 @@ fn gi_screen_probe_place(@builtin(global_invocation_id) id: vec3u) {
   if receiver.positionDepth.w > 0.0 && !gi_probe_surface_smooth(primary, ext, receiver) && tileSize >= 8u {
     let q1 = tileSize / 4u;
     let q3 = tileSize - q1;
+    // Cardinal samples (4 px from center) first, diagonal corners (5.66 px) second so
+    // tie-breaking keeps edge probes as close to the tile-center anchor as possible.
     let samples = array<vec2u, 8>(
-      vec2u(q1, q1), vec2u(centerOff, q1), vec2u(q3, q1),
-      vec2u(q1, centerOff), vec2u(q3, centerOff),
-      vec2u(q1, q3), vec2u(centerOff, q3), vec2u(q3, q3)
+      vec2u(centerOff, q1), vec2u(q1, centerOff), vec2u(q3, centerOff), vec2u(centerOff, q3),
+      vec2u(q1, q1), vec2u(q3, q1), vec2u(q1, q3), vec2u(q3, q3)
     );
     var cands: array<GiViewReceiver, 8>;
     var norms: array<vec3f, 8>;
@@ -235,22 +236,15 @@ fn gi_screen_probe_place(@builtin(global_invocation_id) id: vec3u) {
         validCnt += 1u;
       }
     }
-    var minDepth = 1e30;
-    for (var k = 0u; k < validCnt; k++) {
-      minDepth = min(minDepth, cands[k].positionDepth.w);
-    }
-    // Foreground-first cluster: never let a thin foreground pillar/arch be overwritten by a
-    // wider far background surface; among co-depth foreground candidates (e.g. a 90-degree
-    // corner at the same depth), pick the dominant coplanar normal deterministically.
-    let fgDepthLimit = minDepth * 1.12;
+    // Dominant coplanar majority vote (never let 1-2 foreground pillar edge samples hijack a
+    // 16x16 background wall tile into a probe-vacuum vertical bar). Break exact ties in favor
+    // of the foreground surface (di < bestDepth), and keep the exact center receiver if it
+    // already belongs to the winning majority cluster (zero anchor shift).
     var bestIdx = 0u;
     var bestSupport = 0u;
     var bestDepth = 1e30;
     for (var i = 0u; i < validCnt; i++) {
       let di = cands[i].positionDepth.w;
-      if di > fgDepthLimit {
-        continue;
-      }
       var support = 0u;
       let ni = norms[i];
       for (var j = 0u; j < validCnt; j++) {
@@ -266,7 +260,14 @@ fn gi_screen_probe_place(@builtin(global_invocation_id) id: vec3u) {
       }
     }
     if bestSupport >= 1u {
-      receiver = cands[bestIdx];
+      let cD = receiver.positionDepth.w;
+      let cN = normalize(receiver.normalPlane.xyz);
+      let winD = cands[bestIdx].positionDepth.w;
+      let winN = norms[bestIdx];
+      let centerMatchesWinner = abs(cD - winD) / max(winD, 0.1) <= 0.10 && dot(cN, winN) >= 0.85;
+      if !centerMatchesWinner {
+        receiver = cands[bestIdx];
+      }
     }
   }
 
@@ -613,11 +614,15 @@ fn gi_screen_probe_project(@builtin(global_invocation_id) id: vec3u) {
 
   if validCount > 0.0 {
     let scale = 0.5 / validCount;
-    cur_r *= scale;
-    cur_g *= scale;
-    cur_b *= scale;
+    let rawValidFrac = validCount / f32(max(spp, 1u));
+    // Attenuate L1 directionality on partial-ray probes (validCount < spp) so a single
+    // surviving ray does not project an extreme directional lobe, and square validFrac so
+    // prefilter strongly prefers full-ray neighbors over incomplete probes.
+    cur_r = vec4f(cur_r.x * scale, cur_r.yzw * (scale * rawValidFrac));
+    cur_g = vec4f(cur_g.x * scale, cur_g.yzw * (scale * rawValidFrac));
+    cur_b = vec4f(cur_b.x * scale, cur_b.yzw * (scale * rawValidFrac));
     let curSky = skyCount / validCount;
-    let validFrac = validCount / f32(max(spp, 1u));
+    let validFrac = rawValidFrac * rawValidFrac;
     textureStore(gi_raw_sh0, vec2i(id.xy), gi_probe_pack_sh0(cur_r * GI_PROBE_INTERNAL_SCALE, cur_g * GI_PROBE_INTERNAL_SCALE));
     textureStore(gi_raw_sh1, vec2i(id.xy), gi_probe_pack_sh1(cur_b * GI_PROBE_INTERNAL_SCALE, curSky, validFrac, 0.0, 0.0));
   } else {
@@ -665,6 +670,8 @@ fn gi_screen_probe_prefilter(@builtin(global_invocation_id) id: vec3u) {
   // while still suppressing isolated skyVis leaks in closed interiors.
   var lumSum = 0.0;
   var skySum = 0.0;
+  var maxLum = 0.0;
+  var maxSky = 0.0;
   var statCnt = 0u;
   for (var sy = -2; sy <= 2; sy++) {
     for (var sx = -2; sx <= 2; sx++) {
@@ -694,13 +701,17 @@ fn gi_screen_probe_prefilter(@builtin(global_invocation_id) id: vec3u) {
       let lum = dot(max(l0, vec3f(0.0)), vec3f(0.2126, 0.7152, 0.0722));
       lumSum += lum;
       skySum += sv.x;
+      maxLum = max(maxLum, lum);
+      maxSky = max(maxSky, sv.x);
       statCnt += 1u;
     }
   }
+  // Trimmed mean (excluding single brightest outlier) prevents a 1-ray 20x firefly from
+  // inflating its own baseline threshold in dark 4-spp corridors.
   let useClamp = statCnt >= 4u;
-  let invStat = 1.0 / f32(max(statCnt, 1u));
-  let meanLum = lumSum * invStat;
-  let meanSky = skySum * invStat;
+  let invTrim = 1.0 / f32(max(statCnt - 1u, 1u));
+  let meanLum = (lumSum - maxLum) * invTrim;
+  let meanSky = (skySum - maxSky) * invTrim;
   let lumCap = max(meanLum * 4.5, 1e-3);
   let clampSky = useClamp && meanSky < 0.08;
   let skyCap = meanSky + 0.08;
@@ -871,12 +882,12 @@ fn gi_screen_probe_project_temporal(@builtin(global_invocation_id) id: vec3u) {
               continue;
             }
             let relDepth = abs(prevMeta.b - prevExpectedDepth) / max(prevExpectedDepth, 0.1);
-            if relDepth > 0.15 {
-              continue;
-            }
             let prevN = gi_probe_oct_decode(prevMeta.xy);
             let nDot = dot(prevN, curN);
-            if nDot < 0.65 {
+            // Allow wider relative depth on coplanar grazing corridor walls (nDot >= 0.85)
+            // while keeping strict rejection on curved/silhouette boundaries.
+            let maxRel = select(0.15, 0.22, nDot >= 0.85);
+            if relDepth > maxRel || nDot < 0.65 {
               continue;
             }
             let bilin = select(1.0 - frac.x, frac.x, dx == 1) * select(1.0 - frac.y, frac.y, dy == 1);
@@ -975,7 +986,7 @@ fn gi_screen_probe_project_temporal(@builtin(global_invocation_id) id: vec3u) {
             prev_g = bG * inv;
             prev_b = bB * inv;
             prevSky = bSky * inv;
-            prevHist = min(bMaxHist, 32.0);
+            prevHist = min(bMaxHist, 4.0);
             prevWeightSum = bW;
           }
         }

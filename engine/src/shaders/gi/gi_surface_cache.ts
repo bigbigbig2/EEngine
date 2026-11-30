@@ -446,32 +446,72 @@ struct GiWorldRadianceResult {
  * sun colour or intensity needs no recompute — design §3.2 "读取"). Never reads the page
  * tables or atlas; a consumer that only needs radiance (not a fresh SDF hit) never needs
  * group 0 at all. */
+/** Read-only lookup of an already-READY cell at an explicit LOD level (used when camera
+ * motion crosses a 4/8/16 m LOD sphere so newly-born cells seamlessly borrow converged
+ * radiance from the adjacent LOD instead of dropping 4-spp rays to ready=false). */
+fn gi_surface_cache_find_ready_at_lod(p: vec3f, axis: u32, lod: u32) -> i32 {
+  let s = GI_SURFACE_CACHE_S0 * exp2(f32(lod));
+  let cell = vec3i(floor(p / s));
+  let seed = gi_surface_cache_seed(cell, axis, lod);
+  let checksum = gi_surface_cache_checksum(seed);
+  let primary = seed % GI_SURFACE_CACHE_CAPACITY;
+  for (var probe = 0u; probe < 8u; probe++) {
+    let slot = (primary + probe) % GI_SURFACE_CACHE_CAPACITY;
+    let existing = atomicLoad(&gi_surface_cache_keys[slot]);
+    if existing == checksum {
+      let state = (atomicLoad(&gi_surface_cache_life[slot]) >> 16u) & 3u;
+      if state == GI_SURFACE_CACHE_STATE_READY {
+        atomicOr(&gi_surface_cache_life[slot], GI_SURFACE_CACHE_QUERIED_BIT);
+        return i32(slot);
+      }
+      return -1;
+    }
+    if existing == 0u {
+      return -1;
+    }
+  }
+  return -1;
+}
+
 fn gi_world_radiance(p: vec3f, n: vec3f) -> GiWorldRadianceResult {
   var result: GiWorldRadianceResult;
   let located = gi_surface_cache_lookup_or_create(p, n);
-  if !located.found {
-    result.ready = false;
-    return result;
-  }
-  if located.created {
-    result.ready = false;
-    return result;
-  }
-  let lifeWord = atomicLoad(&gi_surface_cache_life[located.slot]);
-  let state = (lifeWord >> 16u) & 3u;
-  if state != GI_SURFACE_CACHE_STATE_READY {
-    if state == GI_SURFACE_CACHE_STATE_PENDING {
+  var readySlot: i32 = -1;
+  if located.found && !located.created {
+    let lifeWord = atomicLoad(&gi_surface_cache_life[located.slot]);
+    let state = (lifeWord >> 16u) & 3u;
+    if state == GI_SURFACE_CACHE_STATE_READY {
+      atomicOr(&gi_surface_cache_life[located.slot], GI_SURFACE_CACHE_QUERIED_BIT);
+      readySlot = i32(located.slot);
+    } else if state == GI_SURFACE_CACHE_STATE_PENDING {
       atomicOr(&gi_surface_cache_life[located.slot], GI_SURFACE_CACHE_QUERIED_BIT);
     }
+  }
+  if readySlot < 0 {
+    // Camera moved across a 4/8/16 m LOD boundary: target cell was just created or is still
+    // pending birth/update. Borrow converged radiance from adjacent LOD (coarser first, then
+    // finer) without creating extra cells so 4-spp probes never suffer ray-dropout blotches.
+    let distance = length(p - gi_surface_cache_world.referenceCamera.xyz);
+    let ratio = max(distance, GI_SURFACE_CACHE_D0) / GI_SURFACE_CACHE_D0;
+    let lod = u32(clamp(floor(log2(ratio)), 0.0, 4.0));
+    let axis = gi_surface_cache_axis(n);
+    if lod < 4u {
+      readySlot = gi_surface_cache_find_ready_at_lod(p, axis, lod + 1u);
+    }
+    if readySlot < 0 && lod > 0u {
+      readySlot = gi_surface_cache_find_ready_at_lod(p, axis, lod - 1u);
+    }
+  }
+  if readySlot < 0 {
     result.ready = false;
     return result;
   }
-  atomicOr(&gi_surface_cache_life[located.slot], GI_SURFACE_CACHE_QUERIED_BIT);
-  let material = gi_surface_cache_read_material(located.slot);
-  let geometry = gi_surface_cache_read_geometry(located.slot);
-  let indirect = gi_surface_cache_read_indirect(located.slot);
-  let localIrr = gi_surface_cache_read_local(located.slot);
-  let sun = gi_surface_cache_unpack_sun(gi_surface_cache_sun[located.slot]);
+  let slot = u32(readySlot);
+  let material = gi_surface_cache_read_material(slot);
+  let geometry = gi_surface_cache_read_geometry(slot);
+  let indirect = gi_surface_cache_read_indirect(slot);
+  let localIrr = gi_surface_cache_read_local(slot);
+  let sun = gi_surface_cache_unpack_sun(gi_surface_cache_sun[slot]);
   let ndotl = max(dot(geometry.normal, gi_surface_cache_world.sunDirection.xyz), 0.0);
   result.Lo = material.emission + (material.albedo / GI_SURFACE_CACHE_PI) *
     (gi_surface_cache_world.sunIrradiance.xyz * sun.x * ndotl + localIrr.xyz + indirect.xyz);

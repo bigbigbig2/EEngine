@@ -178,23 +178,27 @@ fn gi_world_trace_sample(worldPos: vec3f, fine: bool) -> f32 {
  * 距离梯度，所以法线总是朝向射线一侧". */
 /** Returns whether the resident tile containing \`worldPos\` is tagged proven-empty (bit 8 in
  * the r32uint atlas, set by gi_world_sdf_compose when all 512 texels are 255). */
-fn gi_world_trace_tile_empty(worldPos: vec3f, fine: bool) -> bool {
+/** Returns resident tile status at texel (0,0,0): 0 = normal, 1 = proven-empty (0xffffffffu),
+ * 2 = compose-overflow UNKNOWN (0xfffffffeu, anchor A3). Zero extra texture loads per step. */
+fn gi_world_trace_tile_status(worldPos: vec3f, fine: bool) -> u32 {
   let span = select(GI_WORLD_TRACE_COARSE_SPAN, GI_WORLD_TRACE_FINE_SPAN, fine);
   let page = vec3i(floor(worldPos / span));
   let win = select(gi_world_window[1], gi_world_window[0], fine);
   let half = GI_WORLD_TRACE_TABLE_DIM / 2;
   let delta = page - win.xyz;
   if win.w == 0 || any(delta < vec3i(-half)) || any(delta > vec3i(GI_WORLD_TRACE_TABLE_DIM - 1 - half)) {
-    return false;
+    return 0u;
   }
   let slotIndex = gi_world_trace_ring_slot(page, GI_WORLD_TRACE_TABLE_DIM);
   let entry = select(gi_world_coarse_table[slotIndex], gi_world_fine_table[slotIndex], fine);
-  if entry == GI_WORLD_TRACE_PAGE_UNKNOWN { return false; }
+  if entry == GI_WORLD_TRACE_PAGE_UNKNOWN { return 0u; }
   let texel = vec3i(gi_world_trace_atlas_origin(entry));
   let raw = select(
     textureLoad(gi_world_coarse_atlas, texel, 0).x,
     textureLoad(gi_world_fine_atlas, texel, 0).x, fine);
-  return raw == 0xffffffffu;
+  if raw == 0xffffffffu { return 1u; }
+  if raw == 0xfffffffeu { return 2u; }
+  return 0u;
 }
 
 /** Parametric step \`dt\` from \`worldPos\` along \`direction\` to exit the tile \`[pageOrigin, pageOrigin + span]\`. */
@@ -279,12 +283,24 @@ fn gi_world_trace(origin: vec3f, direction: vec3f, tMax: f32) -> GiWorldHit {
     let worldPos = origin + direction * t;
     let voxel = select(GI_WORLD_TRACE_COARSE_VOXEL, GI_WORLD_TRACE_FINE_VOXEL, fine);
     let span = select(GI_WORLD_TRACE_COARSE_SPAN, GI_WORLD_TRACE_FINE_SPAN, fine);
-    if gi_world_trace_tile_empty(worldPos, fine) {
+    let tileStatus = gi_world_trace_tile_status(worldPos, fine);
+    if tileStatus == 1u {
       let pageOrigin = vec3f(vec3i(floor(worldPos / span))) * span;
       let exitDt = gi_world_trace_tile_exit(worldPos, direction, pageOrigin, span);
       steps++;
       t += exitDt + (1.0e-3 * voxel) / speed;
       continue;
+    }
+    if tileStatus == 2u {
+      steps++;
+      if fine {
+        fine = false;
+        continue;
+      }
+      hit.kind = ${GI_WORLD_TRACE_KIND.unknown}u;
+      hit.t = t;
+      hit.steps = steps;
+      return hit;
     }
     let distance = gi_world_trace_sample(worldPos, fine);
     steps++;

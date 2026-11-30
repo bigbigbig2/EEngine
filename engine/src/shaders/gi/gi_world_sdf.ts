@@ -61,7 +61,7 @@ export const GI_WORLD_SDF_TILE_PACKED_X = GI_WORLD_SDF_TILE_BRIXELS / GI_WORLD_S
  * (35^3 fine / 29^3 coarse) is not implemented this step. */
 export const GI_WORLD_SDF_TABLE_DIM = 23;
 export const GI_WORLD_SDF_TABLE_SLOTS = GI_WORLD_SDF_TABLE_DIM ** 3;
-export const GI_WORLD_SDF_K_COMPOSE = 64;
+export const GI_WORLD_SDF_K_COMPOSE = 128;
 export const GI_WORLD_SDF_B_COMPOSE = 512;
 // G1 step 5 fix (real-hardware Sponza run): a full 8x8x8=512-invocation workgroup exceeds
 // WebGPU's DEFAULT `maxComputeInvocationsPerWorkgroup` (256) -- this adapter (1650 Ti)
@@ -458,7 +458,11 @@ fn gi_world_sdf_compose(@builtin(workgroup_id) tile: vec3u, @builtin(local_invoc
       let localZ = local.z + half * ${GI_WORLD_SDF_WORKGROUP_Z}u;
       let rowBase = (localZ * ${GI_WORLD_SDF_TILE_BRIXELS}u + local.y) * ${GI_WORLD_SDF_TILE_BRIXELS}u + local.x;
       var packed = 0xffffffffu;
-      if !tileEmpty {
+      if overflow != 0u {
+        // Anchor A3: overflowed tiles (>K_COMPOSE) must NEVER become hollow 254 air;
+        // tag 0xfffffffeu so gi_world_trace reports UNKNOWN instead of false sky Escape.
+        packed = 0xfffffffeu;
+      } else if !tileEmpty {
         let v0 = min(gi_world_sdf_tile_voxels[rowBase], 254u);
         let v1 = min(gi_world_sdf_tile_voxels[rowBase + 1u], 254u);
         let v2 = min(gi_world_sdf_tile_voxels[rowBase + 2u], 254u);
