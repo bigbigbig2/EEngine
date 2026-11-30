@@ -119,3 +119,8 @@ verifies:
 - 拒绝“未解析即黑”以及“同面不匹配时取最接近的亮探针”。活跃 GI 无可用探针时保留少量漫反射 IBL 并标记时域反应，未激活时保留正常 IBL。`2%` 天空兜底在暗走廊预览产生远端白边，否决；改为 `0.2%`，且未解析镜面使用现役天空可见度死区。该保守兜底不是离屏遮挡真值。
 - RTX 2060 SUPER：`build:test`、三份定向单测/合同 `14/14`，`gi-screen-probe`、`gi-g4a-rough-specular`、`multi-view` 与 `gi-g2-sponza` 通过、0 GPU 错。真机判例确认连续缺样的旧光退出、已解析的黑色仍有效、远背景与反向面不能抬亮前景、正确对角探针可补光；Sponza 覆盖与换光判据不再把无数据计作成功。原始报告及预览在 `.local/validation/gi/quality-pass/`（基线 `0f1d33d2`）。未运行全库测试、未宣称覆盖所有材质或运动轨迹。
 - Sponza：回廊黑块率首轮 `0.944%` 接近 `1%` 门槛，按规定复测一次为 `0.404%`（基线 `0.404%`）；有效探针最低覆盖 `99.94%`。两轮 GI 开关差值 P95 `+3.78–3.89 ms`（基线 `+3.30 ms`，目标 ≤ `4 ms`）；推移 `0.0602–0.0616` / 摇镜 `0.0669–0.0720`，与基线 `0.0612 / 0.0704` 接近。保留两轮数据，不把定向失效修复解释为全场减噪或提速。
+
+## 2026-11-30 · G5 架构设计落盘：C-WebGPU 动态稳态升级（8×8 抖动棋盘格 + Ray Guiding + 世界缓存接收兜底 + 像素级时空降噪）
+
+- 归因与选型：结合 RTX 2060 SUPER 归因包（`gi-diffuse` 开关 FSR3/TAA 为 `0.198%` vs `0.095%`）、连续帧走动录屏以及与 [AMD GI-1.0 / Capsaicin](https://github.com/GPUOpen-LibrariesAndSDKs/Capsaicin/)、[FidelityFX Brixelizer GI](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK) 和 [UE5 Lumen](https://advances.realtimerendering.com/s2022/SIGGRAPH2022-Advances-Lumen-Wright%20et%20al.pdf) 的源码级架构对表，确认 16×16 单层探针直出给 TAA 已触及动态稳态天花板。
+- 设计同步：按仓库 `writing-technical-design` 规范，在[设计 §6.7](../design/eengine-gi-surface-cache-2026-11.md#67-g5--c-webgpu-动态稳态架构升级详细设计)与[工作线 G5 卡](gi.md#g5c-webgpu-动态稳态架构升级)定稿三层分工架构——① `gi_surface_cache.ts` 新增零额外显存的只读接收辐照度入口 `gi_world_irradiance(p, n)`；② `gi_screen_probe.ts` 升级为 `8×8` 帧间抖动网格 + 1/2 棋盘格分帧更新 + 上一帧 SH-L1 MIS 引导采样；③ 新增独立像素级时空降噪（Pass 5A Resolve/Temporal/3×3 方差钳位/世界缓存去遮挡兜底 + Pass 5B 紧凑双边滤波，`performance` `div=4` / `quality` `div=2`），100% 守恒锚点 A1–A8 与绑定 17/18/19 ABI。

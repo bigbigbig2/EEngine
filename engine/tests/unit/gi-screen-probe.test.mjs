@@ -19,14 +19,14 @@ import {
 } from "../../.test-dist/shaders/gi/gi_screen_probe.js";
 import { GI_SCREEN_TRACE_WGSL } from "../../.test-dist/shaders/gi/gi_screen_trace.js";
 
-test("giScreenProbeGrid and ray budgets match calibrated 16 px G2 profiles", () => {
-  assert.equal(GI_SCREEN_PROBE_TILE, 16);
+test("giScreenProbeGrid and ray budgets match G5 8 px 1/2 checkerboard profiles", () => {
+  assert.equal(GI_SCREEN_PROBE_TILE, 8);
   const g1080 = giScreenProbeGrid(1920, 1080);
-  assert.deepEqual(g1080, { width: 120, height: 68, count: 8160 });
+  assert.deepEqual(g1080, { width: 240, height: 135, count: 32400 });
   assert.equal(giScreenProbeRaysPerProbe("performance"), 4);
   assert.equal(giScreenProbeRaysPerProbe("quality"), 8);
-  assert.equal(giScreenProbeRayBudget(1920, 1080, "performance"), 32640);
-  assert.equal(giScreenProbeRayBudget(1920, 1080, "quality"), 65280);
+  assert.equal(giScreenProbeRayBudget(1920, 1080, "performance"), 64800);
+  assert.equal(giScreenProbeRayBudget(1920, 1080, "quality"), 129600);
   assert.deepEqual(giScreenProbeGrid(1, 1), { width: 1, height: 1, count: 1 });
 });
 

@@ -64,8 +64,8 @@ test("gi_screen_probe shaders include jitter-stable placement, scale-invariant f
   assert.match(place, /!gi_probe_surface_smooth\(primary, ext, receiver\)/);
 
   const prefilter = giScreenProbePrefilterWgsl();
-  assert.match(prefilter, /for \(var dy = -2; dy <= 2; dy\+\+\)/);
-  assert.match(prefilter, /let lumCap = max\(meanLum \* 4\.5, 1e-3\);/);
+  assert.match(prefilter, /for \(var dy = -1; dy <= 1; dy\+\+\)/);
+  assert.match(prefilter, /let lumCap = max\(meanLum \* 6\.0, 1e-3\);/);
   assert.match(prefilter, /let clampSky = useClamp && meanSky < 0\.08;/);
 
   const temporal = giScreenProbeProjectTemporalWgsl();
@@ -133,5 +133,5 @@ test("GI vacuum-bar fix: Pass 1 uses majority coplanar vote (no 1-sample foregro
   assert.match(spSrc, /centerMatchesWinner/, "Pass 1 should preserve exact tile-center anchor when center already matches majority cluster");
 
   const nsSrc = readFileSync(new URL("../../src/shaders/native/native_surface.ts", import.meta.url), "utf8");
-  assert.match(nsSrc, /let at2 = nearest \+ ring8\[k\] \* 2;/, "NativeSurface must bridge 2-tile thin pillar/flagpole occluders before returning valid=0");
+  assert.doesNotMatch(nsSrc, /let at2 = nearest \+ ring8\[k\] \* 2;/, "G5 pixel-level denoiser + gi_world_irradiance supersedes legacy 2-tile outer-ring hack");
 });

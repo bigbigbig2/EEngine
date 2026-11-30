@@ -31,6 +31,7 @@ verifies:
 | **G1 · World 光照层** | 世界稀疏 SDF + 表面辐亮度缓存 + 旧体积场退役（[设计 §6.1](../design/eengine-gi-surface-cache-2026-11.md#61-g1--world-光照层)） | [G1 卡](#g1world-光照层)（✅ 已通过） | [G1 实测](../performance/gi.md#g1--world-光照层) | `e0032557` + 封卡文档 |
 | **G2 · View 收集与生产接入** | 屏幕 probe → NativeSurface / SSSR / TemporalSeed，档位与生命周期（[设计 §6.2](../design/eengine-gi-surface-cache-2026-11.md#62-g2--view-收集与生产接入)） | [G2 卡](#g2view-收集与生产接入)（✅ 已通过） | `.local/validation/gi/final_fix/` | `8dd1236d` + 本提交 |
 | **G3 · 动态与扩展（G3a/G3b/G3c）** | G3a 局部失效与动态分类 → G3b 局部灯注入 → G3c 实例规模至 `2¹⁶`（[设计 §6.4](../design/eengine-gi-surface-cache-2026-11.md#64-g3--动态与扩展详细设计)）；G3d 阻塞于植被 B | [G3 卡](#g3动态与扩展g3ag3bg3c)（✅ 已通过） | `.local/validation/gi/final_fix/` | `9d292467` + `93a667d9` + 本提交 |
+| **G5 · C-WebGPU 动态稳态架构升级** | `8×8` 抖动探针（1/2 棋盘格）+ SH-L1 Ray Guiding + `gi_world_irradiance` 去遮挡兜底 + 独立像素级时空降噪（[设计 §6.7](../design/eengine-gi-surface-cache-2026-11.md#67-g5--c-webgpu-动态稳态架构升级详细设计)） | [G5 卡](#g5c-webgpu-动态稳态架构升级)（🚧 施工中） | 待实测 | 本轮重构 |
 | **G4a · 粗糙镜面兜底** | SSSR miss 三段式路由（`r < 0.25` 保留 / `[0.25, 0.60)` Compact Indirect World SDF / `r ≥ 0.60` Probe SH-L1）（[设计 §6.5](../design/eengine-gi-surface-cache-2026-11.md#65-g4--镜面与资格方向级设计)）；G4b–G4e 待硬件/资产 | [G4a 卡](#g4a粗糙镜面兜底)（✅ 已通过） | `.local/validation/gi/final_fix/` | `93a667d9` + 本提交 |
 
 **跨模块锚点**（[设计 §6.3](../design/eengine-gi-surface-cache-2026-11.md#63-跨模块锚点g1-定下后续模块不得改)）：A1 变化源分开判定、A2 World 只有 trace / radiance 两个入口、A3 三态语义、A4 cell 键不变字段只追加、A5 每 serial 一次 World 且无 CPU 回读、A6 绑定 17/18/19 在 G2 定稿、A7 每阶段有界、A8 实例三类。G1/G2 施工中不得违反；任何卡想改锚点先停问。
@@ -199,6 +200,32 @@ verifies:
 - 在 `SssrRuntime.encode()` 的 `intersect` 与 `temporal` 之间增加可选 `giFallback` 钩子，由 `FrameProgramLowering` 在 `frame.gi.active && frame.gi.owner.roughSpecularReady` 时注入，完全复用 SSSR 时空降噪与 `sssr_composite`。
 - **集中验收（硬门）：** `tsc --noEmit`、`build:test`、`check-docs`、`gi-g4a-rough-specular.test.mjs`、`gi-cpu-gpu-pipeline-sim.test.mjs` 与 GPU oracle `gi-g4a-rough-specular` 全部通过，SSSR 原有回归零退化。
 
+### G5：C-WebGPU 动态稳态架构升级
+
+**整卡交付（用户授权架构重构，一次交付完整三层闭环，不留 16×16 旧路径）：**
+
+1. **World 侧只读接收辐照度入口（`gi_surface_cache.ts`）：** 新增 `gi_world_irradiance(p, n) -> { diffuse, ready }`（复用 `indirect`/`local` 与 `±1` 跨 LOD 只读回退，零新增显存、零原子写入、遵守锚点 A2/A3/A4）。
+2. **8×8 抖动屏幕探针 + 1/2 棋盘格分帧更新 + SH-L1 Ray Guiding（`gi_screen_probe.ts` / `GiScreenProbes.ts`）：**
+   - `GI_SCREEN_PROBE_TILE = 8`，帧间 R2 抖动选点 + 同面多数投票；
+   - 1/2 棋盘格分帧追踪（保持总射线预算与 G2 同量级：`performance` 活跃 `4 spp × 半数探针`，`quality` 活跃 `8 spp × 半数探针`）；
+   - Pass 2A 读取上一帧重投影探针 SH-L1 提取主入射方向 `L_dom` 与集中度 `kappa`，50/50 混合 MIS 采样并写入 `rayDirs.w` 供 Pass 3A 无偏加权投影；
+   - Pass 3B 为非活跃棋盘格探针从 4 个活跃正交邻居做双边重建。
+3. **独立像素级时空降噪 Pass（`gi_screen_probe.ts` / `GiScreenProbes.ts`）：**
+   - 新增 Pass 5A（Pixel Resolve + Temporal Reprojection + 3×3 方差钳位 + `gi_world_irradiance` 去遮挡兜底）与 Pass 5B（1-Pass 3×3 紧凑保边空域滤波），按档位输出 `div=4`（`performance`，≤ 96 MiB 总显存预算）或 `div=2`（`quality`）到绑定 17/18/19；
+   - 保持 `NativeSurface` 绑定 17/18/19 布局与 `GiRoughSpecular` 零重编译兼容（锚点 A6），精简 `native_surface.ts` 冗余的 2-tile 外环补丁。
+4. **全面离线与模拟测试：** 更新并新增覆盖 8×8 网格、1/2 棋盘格射线预算、SH-L1 Ray Guiding MIS 数学、`gi_world_irradiance` 只读兜底、像素级时空降噪与方差钳位、以及全管线 WGSL 绑定契约的单测与合同测试。
+
+**范围：**
+- **可改**：`engine/src/shaders/gi/gi_surface_cache.ts`、`engine/src/shaders/gi/gi_screen_probe.ts`、`engine/src/render/gi/GiScreenProbes.ts`、`engine/src/render/gi/GiRenderer.ts`、`engine/src/shaders/native/native_surface.ts`、`engine/tests/unit/gi-*.test.mjs`、`docs/design/eengine-gi-surface-cache-2026-11.md`、`docs/workstreams/gi*.md`。
+- **禁止改动**：OEGPACK 格式、cooker、公开 GI API、NativeSurface 绑定 17/18/19 格式与槽位（锚点 A6）、`sssr_intersect.ts`。
+
+**集中验收（硬门）：**
+
+| # | 条目 | 判定（硬门） | 预计耗时 |
+| --- | --- | --- | --- |
+| 1 | `npx tsc --noEmit -p engine`、`node tools/check-docs.mjs` 与全部 GI / NativeSurface / SSSR 定向单测与合同测试 | 全部通过，0 新增 TS 错、0 文档错 | ≈ 2 min |
+| 2 | 真机 RTX 2060 SUPER / GTX 1650 Ti 回归：`gi-screen-probe`、`gi-surface-cache`、`gi-g4a-rough-specular`、`multi-view`、`gi-g2-sponza` | 全过、0 GPU 校验错；Sponza 漫游 `gi-diffuse` 边缘翻转较 `eb9bb216` 显著下降且 P95 增量 ≤ 4.0 ms 目标（1650 Ti 硬门 ≤ 6.0 ms） | ≈ 10 min |
+
 ## 决策记录
 
 | 日期 | 模块 | 决定与理由 | 证据 |
@@ -209,6 +236,8 @@ verifies:
 | 2026-11-28 | G3/G4 | G3/G4 写到方向级并锁定 8 条跨模块锚点；依赖 G1/G2 实测的数字标"待定"，G2 闭合后再逐子模块写到可审批 | [设计 §6.3–§6.6](../design/eengine-gi-surface-cache-2026-11.md#63-跨模块锚点g1-定下后续模块不得改) |
 | 2026-11-28 | G2 拓扑与档位 | 实验 A/B 实测锁定：强制三段式 Compact Indirect（快 2.55×–2.62×）；`performance` 档升级为 `120×68 (16 px) × 4 spp`；屏幕追踪用独立 `gi_screen_trace`（策略 2，0 背面假命中/0 薄墙漏穿）不改 `sssr_intersect.ts` | [G2 前实验实测](../performance/gi.md#g2-开工前联合验证实验实验-a--b) |
 | 2026-11-28 | G2 #5 时域硬门校准 | 用户批准（路线 C）：4 轮 1650 Ti 实测证实 4 spp 均匀采样在 Sponza 5000:1 对比下无偏极限约 CV 0.085 / 闪烁 p95 0.073–0.095（性能 P95 +1.62 ms 远低于 4 ms 目标），保持 4 spp 极低开销并将 G2 首版 #5 硬门定为 ≤ 0.10，0.05/0.02 留作 G3/G4 重要性采样目标 | `.local/validation/gi/g2/retest-v4/` |
+
+| 2026-11-30 | G5 | 用户批准架构升级（C-WebGPU 版）：16×16 粗探针单层架构已触动态稳态天花板，一次升级为 8×8 抖动棋盘格探针 + SH-L1 Ray Guiding + `gi_world_irradiance` 接收兜底 + 独立像素级时空降噪（`div=4/2`），保持绑定 17/18/19 与世界缓存 56 B 布局不变 | [设计 §6.7](../design/eengine-gi-surface-cache-2026-11.md#67-g5--c-webgpu-动态稳态架构升级详细设计) |
 
 ## 待验证问题
 

@@ -518,6 +518,68 @@ fn gi_world_radiance(p: vec3f, n: vec3f) -> GiWorldRadianceResult {
   result.ready = true;
   return result;
 }
+
+struct GiWorldIrradianceResult {
+  diffuse: vec3f,
+  ready: bool,
+}
+
+/** Pure read-only lookup of a READY cell at an explicit LOD (zero atomic writes, safe for
+ * high-rate pixel-level disocclusion resolve without contending on cache life words). */
+fn gi_surface_cache_find_ready_readonly_at_lod(p: vec3f, axis: u32, lod: u32) -> i32 {
+  let s = GI_SURFACE_CACHE_S0 * exp2(f32(lod));
+  let cell = vec3i(floor(p / s));
+  let seed = gi_surface_cache_seed(cell, axis, lod);
+  let checksum = gi_surface_cache_checksum(seed);
+  let primary = seed % GI_SURFACE_CACHE_CAPACITY;
+  for (var probe = 0u; probe < 8u; probe++) {
+    let slot = (primary + probe) % GI_SURFACE_CACHE_CAPACITY;
+    let existing = atomicLoad(&gi_surface_cache_keys[slot]);
+    if existing == checksum {
+      let state = (atomicLoad(&gi_surface_cache_life[slot]) >> 16u) & 3u;
+      if state == GI_SURFACE_CACHE_STATE_READY {
+        return i32(slot);
+      }
+      return -1;
+    }
+    if existing == 0u {
+      return -1;
+    }
+  }
+  return -1;
+}
+
+/** G5 Anchor A2 read-only receiver irradiance entry: queries converged world-space indirect
+ * + local diffuse irradiance (D = (E_ind + E_loc) / PI) for primary disoccluded pixels and
+ * thin-geometry edges where screen probes have no valid history, with +-1 LOD fallback. */
+fn gi_world_irradiance(p: vec3f, n: vec3f) -> GiWorldIrradianceResult {
+  var result: GiWorldIrradianceResult;
+  result.diffuse = vec3f(0.0);
+  result.ready = false;
+  let distance = length(p - gi_surface_cache_world.referenceCamera.xyz);
+  let ratio = max(distance, GI_SURFACE_CACHE_D0) / GI_SURFACE_CACHE_D0;
+  let lod = u32(clamp(floor(log2(ratio)), 0.0, 4.0));
+  let axis = gi_surface_cache_axis(n);
+  var readySlot = gi_surface_cache_find_ready_readonly_at_lod(p, axis, lod);
+  if readySlot < 0 && lod < 4u {
+    readySlot = gi_surface_cache_find_ready_readonly_at_lod(p, axis, lod + 1u);
+  }
+  if readySlot < 0 && lod > 0u {
+    readySlot = gi_surface_cache_find_ready_readonly_at_lod(p, axis, lod - 1u);
+  }
+  if readySlot < 0 {
+    return result;
+  }
+  let slot = u32(readySlot);
+  let indirect = gi_surface_cache_read_indirect(slot);
+  let localIrr = gi_surface_cache_read_local(slot);
+  if indirect.w < 1.0 && localIrr.w < 1.0 {
+    return result;
+  }
+  result.diffuse = max(indirect.xyz + localIrr.xyz, vec3f(0.0)) * (1.0 / GI_SURFACE_CACHE_PI);
+  result.ready = true;
+  return result;
+}
 `;
 
 export const GI_SURFACE_CACHE_LOOKUP_WGSL = /* wgsl */ `

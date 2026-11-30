@@ -466,6 +466,80 @@ G1 首次实测校准（1650 Ti，2026-11-28，见[实测](../performance/gi.md)
 
 每个 G3 / G4 子模块开工时，都要在工作线写明自己的帧增量上限，所有子模块之和不能突破上表的预算。超出就先用本层的调节杠杆，不挤占其他层的预算。
 
+### 6.7 G5 · C-WebGPU 动态稳态架构升级（详细设计）
+
+**动因与架构诊断：** G2–G4a 闭合后，在 RTX 2060 SUPER 上对 `integrated/sponza` 做连续帧动态归因（`gi-diffuse` 开关 FSR3/TAA 对比：`0.198%` vs `0.095%`）并与 [AMD GI-1.0 / Capsaicin](https://github.com/GPUOpen-LibrariesAndSDKs/Capsaicin/)、[FidelityFX Brixelizer GI](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK) 及 [UE5 Lumen](https://advances.realtimerendering.com/s2022/SIGGRAPH2022-Advances-Lumen-Wright%20et%20al.pdf) 横向对表后，确认剩余动态边缘微闪与低频爬行源于 4 项架构天花板，而非局部调参可解：
+1. **无像素级 GI 时域降噪 Pass**：16×16 粗探针单帧双边插值直出给 `NativeSurface`，运动时 16 px 格网边界逐像素跳变，被迫由后置 FSR3/TAA 硬扛；
+2. **固定 16×16 网格无加密与抖动**：细柱子、栏杆与拱门折角频繁跨前后景深度，单 tile 代表权逐帧切换引发边缘爬行；
+3. **`4 spp` 无引导均匀半球采样**：原始信噪比偏低，迫使粗探针端叠超大半径滤波，移动时形成低频蠕动；
+4. **`GiSurfaceCache` 已有世界空间 `E_ind / E_loc` 却未用于主表面去遮挡兜底**：快速绕柱露出新墙面时只能跨 tile 借邻居或等历史重聚。
+
+**目标架构（C-WebGPU 版：三层分工，完全遵守锚点 A1–A8）：**
+
+```text
+World（GiWorldSdf + GiSurfaceCache，零新增显存，零改 cell 键）
+  ├─ gi_world_trace(o, d, t_max)
+  ├─ gi_world_radiance(p, n)         -> 二次射线命中点出射光 L_o
+  └─ gi_world_irradiance(p, n) [新增] -> 只读查询已收敛 E_ind/E_loc，供主表面去遮挡 O(1) 兜底
+        ▼
+View · 探针层（GiScreenProbes，8×8 帧间抖动网格 + 1/2 棋盘格分帧更新 + SH-L1 Ray Guiding）
+  ├─ Pass 1   Place (8×8 抖动放置 + 同面多数投票)
+  ├─ Pass 2A  Screen Trace + Compact（仅活跃棋盘格探针发射 4/8 spp，SH-L1 MIS 引导采样）
+  ├─ Pass 2B  Indirect World SDF Trace + Screen-Hit Resolve（沿用三段式 Compact Indirect）
+  ├─ Pass 3A  SH-L1 投影（含 MIS 1/pdf 权重与 firefly 钳位）
+  ├─ Pass 3B  3×3 预滤波（同时为本帧未追踪的半数棋盘格探针从 4 个活跃正交邻居重建首帧信号）
+  └─ Pass 3C  8×8 探针级时域重投影（轻历史融合，供下一帧 Ray Guiding 与像素层输入）
+        ▼
+View · 像素级时空降噪层（GiScreenProbes Pass 5A / 5B，输出分辨率 div=4 perf / div=2 quality）
+  ├─ Pass 5A  Pixel Resolve + Temporal Reprojection + 3×3 方差钳位 + gi_world_irradiance 去遮挡兜底
+  └─ Pass 5B  1-Pass 紧凑保边空域滤波（radius=1，直接写入 outSh0 / outSh1 / outMeta）
+        ▼ 绑定 17/18/19（格式与位打包 100% 不变，锚点 A6 守恒）
+NativeSurface + GiRoughSpecular（自动按 textureDimensions 自适应 div=4 / div=2，零重编译）
+```
+
+#### 6.7.1 关键算法与开源移植映射
+
+1. **8×8 帧间抖动屏幕探针 + 1/2 棋盘格分帧更新（参照 [AMD GI-1.0](https://gpuopen.com/download/GPUOpen2022_GI1_0.pdf) `screen_probes.hlsl`）**：
+   - 将 `GI_SCREEN_PROBE_TILE` 由 `16` 升级为 **`8`**（1080p 下 `240×135 = 32,400` 探针，空间密度 4×；720p 下 `160×90 = 14,400` 探针）。
+   - 每帧按 R2 准随机序列在 `8×8` tile 内抖动选点，若命中 1 px 深度离群点再触发同面多数投票回退。
+   - 采用 `((probeCoord.x + probeCoord.y + frameIndex) & 1u) == 0u` 的 **1/2 棋盘格分帧更新**：活跃半数探针每帧发射 `4 spp`（`performance`）或 `8 spp`（`quality`），**每帧总射线数与 G2 几乎完全持平**（1080p `performance` `64,800` 槽位中活跃 `32,400` 条，`quality` 活跃 `64,800` 条；Compact Indirect 队列仅承载活跃射线）。非活跃探针的 4 个正交邻居保证全部为本帧活跃探针，经 Pass 3B 与时域累积无缝衔接。
+2. **SH-L1 辐亮度引导重要采样（Ray Guiding + MIS）**：
+   - Pass 2A 读取上一帧 `tempSh0[prev] / tempSh1[prev]`（按 `prevViewProjection` 重投影后的探针坐标），提取 Rec.709 亮度加权的主入射方向 `L_dom` 与方向集中度 `kappa = clamp(|L_vec| / max(L_dc, 1e-6), 0, 0.85)`。
+   - 当 `kappa > 0.15` 且 `dot(L_dom, n) > 0.1` 时，采用 **50% 均匀半球 + 50% 围绕 `L_dom` 的余弦幂瓣（Phong/vMF 近似）混合分布**，并在 `rayDirs[idx].w` 写入 MIS 权重 `w = clamp(1 / (2π · pdf_mix), 0.25, 4.0)`（单样本 firefly 硬钳位）。Pass 3A 按权重归一化投影至 SH-L1，无偏压低高对比走廊方差。
+3. **世界空间接收辐照度兜底 `gi_world_irradiance(p, n)`（锚点 A2 / A4 零新增显存）**：
+   - 在 `gi_surface_cache.ts` 新增只读入口 `gi_world_irradiance(p, n) -> GiWorldIrradiance { diffuse: vec3f, ready: bool }`，复用既有 `keys/life/indirect/local`（含 `±1` 跨 LOD 只读回退，零原子写入），当 `state == READY && indirect.w >= 1.0` 时直接返回世界稳定的 `D_world = (E_ind + E_loc) / π`。
+   - Pass 5A 在像素遭遇**无匹配屏幕探针**或**快速去遮挡（`prevHist < 1.5 && probeConf < 0.35`）**时 O(1) 查表并以各向同性 SH-L1 注入，彻底消除柱缘黑条与转镜去遮挡暗闪。
+4. **独立像素级时空降噪（Pass 5A + 5B，参照 SVGF / ReBLUR 与 [Brixelizer GI](https://gpuopen.com/manuals/fidelityfx_sdk/techniques/brixelizer-gi/)）**：
+   - 分辨率按档位自动缩放：`GI_PIXEL_DENOISE_DIV = 4`（`performance`，1080p `480×270`，空间精度已是 G2 的 16×）与 `2`（`quality`，1080p `960×540` / 720p `640×360`，空间精度为 G2 的 64×）。
+   - **Pass 5A（Pixel Resolve + Temporal）**：从 `depth` + `visibility` 精确重建当前像素的世界位置与几何法线；从 `8×8` 探针网格做 2×2 双边插值（失败或去遮挡时混合 `gi_world_irradiance`）；按 `prevViewProjection` 重投影读取上一帧 `pixelSh0[prev]/pixelSh1[prev]/pixelMeta[prev]`，执行严格平面距离 + 法线门控与 **3×3 邻域亮度方差钳位（clip-to-AABB）**，写回 `pixelSh0[cur]/pixelSh1[cur]/pixelMeta[cur]`。
+   - **Pass 5B（1-Pass 紧凑保边空域滤波）**：3×3 双边保边滤波（depth + normal + luminance stopping），直接写入输出 `outSh0 / outSh1 / outMeta`（绑定 17/18/19）。同步移除 `NativeSurface` 中为 16×16 粗网格打补丁的 2-tile 外环跳跃代码，恢复轻快干净的 2×2 + 内 8 邻域采样。
+
+#### 6.7.2 Cost Card（G5 显存与帧耗时预算，1080p Sponza）
+
+| 资源 / 阶段 | performance（`8×8` 1/2 棋盘格 + `div=4` `480×270`） | quality（`8×8` 1/2 棋盘格 + `div=2` `960×540`） |
+| --- | ---: | ---: |
+| 8×8 探针纹理与缓冲（较 G2 增幅） | +2.8 MiB（探针纹理 4×，射线队列因 1/2 棋盘格不变） | +3.2 MiB |
+| 像素级降噪双缓冲 + 输出（`pixelSh0/1/Meta[2]` + `outSh0/1/Meta`） | **+14.8 MiB**（`480×270 × 120 B`） | **+59.3 MiB**（1080p）/ **+26.4 MiB**（720p） |
+| `gi_world_irradiance` 世界缓存新增显存 | **0 MiB**（复用 `GiSurfaceCache`） | **0 MiB** |
+| **GI 总显存估算（1080p）** | **≈ 93.4 MiB**（`GiScreenProbes` 实算 `28.21 MiB`，满足 `≤ 96 MiB` 目标） | ≈ 174 MiB（720p ≈ 141 MiB） |
+| 探针追踪（活跃射线数与 G2 持平） | ≈ 0.85 ms @1650 Ti | ≈ 0.95 ms @2060S |
+| 像素级 Resolve + 时空降噪（Pass 5A + 5B） | ≈ 0.45–0.65 ms @1650 Ti | ≈ 0.80–1.10 ms @2060S |
+| 省下的粗探针 3-pass à-trous 与 NativeSurface 2-ring 回退 | −0.25 ms | −0.25 ms |
+| **GI 总增量目标** | **≤ 4.0 ms @1650 Ti**（硬门 ≤ 6.0 ms） | **≤ 3.8 ms @2060S** |
+
+#### 6.7.3 跨模块锚点守恒核对
+
+| 锚点 | G5 遵守情况 |
+| --- | --- |
+| A1 变化源分开判定 | 保持不变，`lightingResponse` 同步驱动探针层与像素层历史上限 |
+| A2 World 入口 | 仅在 `gi_surface_cache.ts` 新增同源只读入口 `gi_world_irradiance(p, n)`，不暴露内部数组给 View 业务 |
+| A3 三态语义 | `gi_world_irradiance` 严格返回 `ready: bool`，未就绪绝不当 0 |
+| A4 cell 键与字段 | 零改键、零新增字节（56 B/cell 不变） |
+| A5 每 serial 一次 World | 保持不变，无 CPU 回读 |
+| A6 绑定 17/18/19 | 格式与打包布局 100% 不变，仅分辨率升级为 `div=4 / div=2` |
+| A7 每阶段有界 | 8×8 网格、1/2 棋盘格射线池、像素降噪网格全部静态有界 |
+| A8 实例三类 | 保持不变 |
+
 ## 7. 待决与已定的设计取舍
 
 - **屏幕命中点的光照来源：** 首版只查缓存，与"World 不读相机 HDR"一致。如果 G2 的实测显示屏内高频不足（例如小窗光斑不明显），再评估加入"上一帧 HDR 去曝光"作为屏幕命中点的光源（Lumen 和 GI-1.0 都这样做）。启用前需要用户确认。

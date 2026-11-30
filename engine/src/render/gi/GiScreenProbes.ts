@@ -6,12 +6,17 @@ import { loadSssrNoiseTables } from "../reflections/SssrNoiseData.js";
 import type { NativeSurfaceGeometry } from "../surface/NativeSurface.js";
 import type { GPUViewContext } from "../ViewContext.js";
 import {
+  GI_PIXEL_DENOISE_PARAMS_BYTES,
   GI_SCREEN_PROBE_GEOMETRY_BYTES,
   GI_SCREEN_PROBE_PARAMS_BYTES,
   GI_SCREEN_PROBE_QUEUE_ITEM_BYTES,
   GI_SCREEN_PROBE_RAY_DIR_BYTES,
   GI_SCREEN_PROBE_RAY_SAMPLE_BYTES,
   GI_SCREEN_PROBE_TILE,
+  giPixelDenoiseDiv,
+  giPixelDenoiseGrid,
+  giPixelSpatialFilterWgsl,
+  giPixelTemporalResolveWgsl,
   giScreenProbeGrid,
   giScreenProbeRaysPerProbe,
   giScreenProbePlaceWgsl,
@@ -64,9 +69,11 @@ interface ScreenProbePipelines {
   readonly project: GPUComputePipeline;
   readonly prefilter: GPUComputePipeline;
   readonly projectTemporal: GPUComputePipeline;
-  readonly spatialFilter1: GPUComputePipeline;
-  readonly spatialFilter2: GPUComputePipeline;
-  readonly spatialFilter4: GPUComputePipeline;
+  readonly probeAtrous1: GPUComputePipeline;
+  readonly probeAtrous2: GPUComputePipeline;
+  readonly probeAtrous4: GPUComputePipeline;
+  readonly pixelTemporal: GPUComputePipeline;
+  readonly pixelSpatial: GPUComputePipeline;
 }
 
 const pipelineCache = new WeakMap<GPUDevice, Promise<ScreenProbePipelines>>();
@@ -114,9 +121,11 @@ async function compilePipelines(device: GPUDevice): Promise<ScreenProbePipelines
       make("GI/screen probe project", giScreenProbeProjectWgsl(), "gi_screen_probe_project"),
       make("GI/screen probe prefilter", giScreenProbePrefilterWgsl(), "gi_screen_probe_prefilter"),
       make("GI/screen probe project temporal", giScreenProbeProjectTemporalWgsl(), "gi_screen_probe_project_temporal"),
-      make("GI/screen probe spatial filter (step 1)", giScreenProbeSpatialFilterWgsl(1, false), "gi_screen_probe_spatial_filter"),
-      make("GI/screen probe spatial filter (step 2)", giScreenProbeSpatialFilterWgsl(2, false), "gi_screen_probe_spatial_filter"),
-      make("GI/screen probe spatial filter (step 4)", giScreenProbeSpatialFilterWgsl(4, true), "gi_screen_probe_spatial_filter"),
+      make("GI/screen probe atrous step1", giScreenProbeSpatialFilterWgsl(1, false), "gi_screen_probe_spatial_filter"),
+      make("GI/screen probe atrous step2", giScreenProbeSpatialFilterWgsl(2, false), "gi_screen_probe_spatial_filter"),
+      make("GI/screen probe atrous step4", giScreenProbeSpatialFilterWgsl(4, false), "gi_screen_probe_spatial_filter"),
+      make("GI/pixel temporal resolve", giPixelTemporalResolveWgsl(), "gi_pixel_temporal_resolve"),
+      make("GI/pixel spatial filter", giPixelSpatialFilterWgsl(), "gi_pixel_spatial_filter"),
     ]).then(
       ([
         place,
@@ -128,9 +137,11 @@ async function compilePipelines(device: GPUDevice): Promise<ScreenProbePipelines
         project,
         prefilter,
         projectTemporal,
-        spatialFilter1,
-        spatialFilter2,
-        spatialFilter4,
+        probeAtrous1,
+        probeAtrous2,
+        probeAtrous4,
+        pixelTemporal,
+        pixelSpatial,
       ]) => ({
         place,
         screenTrace,
@@ -141,9 +152,11 @@ async function compilePipelines(device: GPUDevice): Promise<ScreenProbePipelines
         project,
         prefilter,
         projectTemporal,
-        spatialFilter1,
-        spatialFilter2,
-        spatialFilter4,
+        probeAtrous1,
+        probeAtrous2,
+        probeAtrous4,
+        pixelTemporal,
+        pixelSpatial,
       })
     );
     pipelineCache.set(device, pending);
@@ -160,6 +173,9 @@ interface ScreenProbeViewResources {
   readonly profile: GlobalIlluminationProfile;
   readonly gridW: number;
   readonly gridH: number;
+  readonly pxGridW: number;
+  readonly pxGridH: number;
+  readonly pxDiv: number;
   readonly spp: number;
   readonly maxRays: number;
   readonly bytes: number;
@@ -169,6 +185,12 @@ interface ScreenProbeViewResources {
   readonly tempMeta: readonly [GPUTexture, GPUTexture];
   readonly rawSh0: GPUTexture;
   readonly rawSh1: GPUTexture;
+  readonly prefiltSh0: GPUTexture;
+  readonly prefiltSh1: GPUTexture;
+  readonly probeFiltMeta: GPUTexture;
+  readonly pixelSh0: readonly [GPUTexture, GPUTexture];
+  readonly pixelSh1: readonly [GPUTexture, GPUTexture];
+  readonly pixelMeta: readonly [GPUTexture, GPUTexture];
   readonly outSh0: GPUTexture;
   readonly outSh1: GPUTexture;
   readonly outMeta: GPUTexture;
@@ -180,6 +202,7 @@ interface ScreenProbeViewResources {
   readonly counters: GPUBuffer;
   readonly indirectArgs: GPUBuffer;
   readonly paramsUniform: GPUBuffer;
+  readonly pixelParamsUniform: GPUBuffer;
   ping: 0 | 1;
   hasHistory: boolean;
   prevViewProjection: Float32Array;
@@ -350,19 +373,22 @@ export class GiScreenProbes {
     const device = this.device;
     const accounting = this.accounting;
     const grid = giScreenProbeGrid(width, height);
+    const pxDiv = giPixelDenoiseDiv(profile);
+    const pxGrid = giPixelDenoiseGrid(width, height, profile);
     const spp = giScreenProbeRaysPerProbe(profile);
     const maxRays = grid.count * spp;
+    const maxQueueRays = Math.ceil(grid.count / 2 + grid.height) * spp;
     const handles: ResourceHandle[] = [];
     let bytes = 0;
 
-    const makeTex = (label: string, format: GPUTextureFormat, bpp: number): GPUTexture => {
+    const makeTexSized = (label: string, tw: number, th: number, format: GPUTextureFormat, bpp: number): GPUTexture => {
       const tex = device.createTexture({
         label,
-        size: [grid.width, grid.height],
+        size: [tw, th],
         format,
         usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
       });
-      const size = grid.width * grid.height * bpp;
+      const size = tw * th * bpp;
       bytes += size;
       if (accounting !== undefined) {
         handles.push(
@@ -371,6 +397,10 @@ export class GiScreenProbes {
       }
       return tex;
     };
+    const makeTex = (label: string, format: GPUTextureFormat, bpp: number): GPUTexture =>
+      makeTexSized(label, grid.width, grid.height, format, bpp);
+    const makePxTex = (label: string, format: GPUTextureFormat, bpp: number): GPUTexture =>
+      makeTexSized(label, pxGrid.width, pxGrid.height, format, bpp);
 
     const makeBuf = (label: string, size: number, usage: GPUBufferUsageFlags): GPUBuffer => {
       const aligned = Math.max(16, Math.ceil(size / 16) * 16);
@@ -398,16 +428,31 @@ export class GiScreenProbes {
     ];
     const rawSh0 = makeTex("GI/screen probe raw SH0", "rgba32uint", 16);
     const rawSh1 = makeTex("GI/screen probe raw SH1", "rgba32uint", 16);
-    const outSh0 = makeTex("GI/screen probe out SH0", "rgba32uint", 16);
-    const outSh1 = makeTex("GI/screen probe out SH1", "rgba32uint", 16);
-    const outMeta = makeTex("GI/screen probe out meta", "rgba16float", 8);
+    const prefiltSh0 = makeTex("GI/screen probe prefilt SH0", "rgba32uint", 16);
+    const prefiltSh1 = makeTex("GI/screen probe prefilt SH1", "rgba32uint", 16);
+    const probeFiltMeta = makeTex("GI/screen probe filt meta", "rgba16float", 8);
+    const pixelSh0: readonly [GPUTexture, GPUTexture] = [
+      makePxTex("GI/pixel denoise SH0 A", "rgba32uint", 16),
+      makePxTex("GI/pixel denoise SH0 B", "rgba32uint", 16),
+    ];
+    const pixelSh1: readonly [GPUTexture, GPUTexture] = [
+      makePxTex("GI/pixel denoise SH1 A", "rgba32uint", 16),
+      makePxTex("GI/pixel denoise SH1 B", "rgba32uint", 16),
+    ];
+    const pixelMeta: readonly [GPUTexture, GPUTexture] = [
+      makePxTex("GI/pixel denoise meta A", "rgba16float", 8),
+      makePxTex("GI/pixel denoise meta B", "rgba16float", 8),
+    ];
+    const outSh0 = makePxTex("GI/screen probe out SH0", "rgba32uint", 16);
+    const outSh1 = makePxTex("GI/screen probe out SH1", "rgba32uint", 16);
+    const outMeta = makePxTex("GI/screen probe out meta", "rgba16float", 8);
 
     const rw = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
     const probeGeometry = makeBuf("GI/screen probe geometry", grid.count * GI_SCREEN_PROBE_GEOMETRY_BYTES, rw);
     const raySamples = makeBuf("GI/screen probe ray samples", maxRays * GI_SCREEN_PROBE_RAY_SAMPLE_BYTES, rw);
     const rayDirs = makeBuf("GI/screen probe ray dirs", maxRays * GI_SCREEN_PROBE_RAY_DIR_BYTES, rw);
-    const missQueue = makeBuf("GI/screen probe miss queue", maxRays * GI_SCREEN_PROBE_QUEUE_ITEM_BYTES, rw);
-    const hitQueue = makeBuf("GI/screen probe hit queue", maxRays * GI_SCREEN_PROBE_QUEUE_ITEM_BYTES, rw);
+    const missQueue = makeBuf("GI/screen probe miss queue", maxQueueRays * GI_SCREEN_PROBE_QUEUE_ITEM_BYTES, rw);
+    const hitQueue = makeBuf("GI/screen probe hit queue", maxQueueRays * GI_SCREEN_PROBE_QUEUE_ITEM_BYTES, rw);
     const counters = makeBuf("GI/screen probe counters", 16, rw);
     const indirectArgs = makeBuf(
       "GI/screen probe indirect args",
@@ -419,6 +464,11 @@ export class GiScreenProbes {
       GI_SCREEN_PROBE_PARAMS_BYTES,
       GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
     );
+    const pixelParamsUniform = makeBuf(
+      "GI/pixel denoise params",
+      GI_PIXEL_DENOISE_PARAMS_BYTES,
+      GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+    );
 
     return {
       width,
@@ -426,6 +476,9 @@ export class GiScreenProbes {
       profile,
       gridW: grid.width,
       gridH: grid.height,
+      pxGridW: pxGrid.width,
+      pxGridH: pxGrid.height,
+      pxDiv,
       spp,
       maxRays,
       bytes,
@@ -435,6 +488,12 @@ export class GiScreenProbes {
       tempMeta,
       rawSh0,
       rawSh1,
+      prefiltSh0,
+      prefiltSh1,
+      probeFiltMeta,
+      pixelSh0,
+      pixelSh1,
+      pixelMeta,
       outSh0,
       outSh1,
       outMeta,
@@ -446,6 +505,7 @@ export class GiScreenProbes {
       counters,
       indirectArgs,
       paramsUniform,
+      pixelParamsUniform,
       ping: 0,
       hasHistory: false,
       prevViewProjection: new Float32Array(16),
@@ -461,6 +521,15 @@ export class GiScreenProbes {
     state.tempMeta[1].destroy();
     state.rawSh0.destroy();
     state.rawSh1.destroy();
+    state.prefiltSh0.destroy();
+    state.prefiltSh1.destroy();
+    state.probeFiltMeta.destroy();
+    state.pixelSh0[0].destroy();
+    state.pixelSh0[1].destroy();
+    state.pixelSh1[0].destroy();
+    state.pixelSh1[1].destroy();
+    state.pixelMeta[0].destroy();
+    state.pixelMeta[1].destroy();
     state.outSh0.destroy();
     state.outSh1.destroy();
     state.outMeta.destroy();
@@ -472,6 +541,7 @@ export class GiScreenProbes {
     state.counters.destroy();
     state.indirectArgs.destroy();
     state.paramsUniform.destroy();
+    state.pixelParamsUniform.destroy();
     for (const handle of state.handles) {
       this.accounting?.destroyed(handle);
     }
@@ -494,7 +564,7 @@ export class GiScreenProbes {
     const prev: 0 | 1 = cur === 0 ? 1 : 0;
     const resetHistory = input.resetHistory || !state.hasHistory;
     const maxMip = Math.max(0, input.nearest.mipLevelCount);
-    const maxHistory = 64;
+    const maxHistory = 16;
 
     const paramsData = new ArrayBuffer(GI_SCREEN_PROBE_PARAMS_BYTES);
     const u32 = new Uint32Array(paramsData);
@@ -567,6 +637,9 @@ export class GiScreenProbes {
           { binding: 3, resource: input.nearest.createView() },
           { binding: 4, resource: { buffer: state.probeGeometry } },
           { binding: 5, resource: { buffer: this.noiseBuffer ?? this.dummyNoise } },
+          { binding: 6, resource: state.tempSh0[prev].createView() },
+          { binding: 7, resource: state.tempSh1[prev].createView() },
+          { binding: 8, resource: state.tempMeta[prev].createView() },
         ],
       });
       const g1 = this.device.createBindGroup({
@@ -717,7 +790,7 @@ export class GiScreenProbes {
       pass.end();
     }
 
-    // Pass 3B: Pre-Temporal 3x3 Bilateral Spatial Reuse (reuses outSh0/outSh1 as scratch before Pass 4)
+    // Pass 3B: Pre-Temporal 3x3 Bilateral Spatial Reuse (also reconstructs inactive checkerboard probes)
     {
       const g0 = this.device.createBindGroup({
         layout: pipes.prefilter.getBindGroupLayout(0),
@@ -726,8 +799,8 @@ export class GiScreenProbes {
           { binding: 1, resource: state.rawSh0.createView() },
           { binding: 2, resource: state.rawSh1.createView() },
           { binding: 3, resource: state.tempMeta[cur].createView() },
-          { binding: 4, resource: state.outSh0.createView() },
-          { binding: 5, resource: state.outSh1.createView() },
+          { binding: 4, resource: state.prefiltSh0.createView() },
+          { binding: 5, resource: state.prefiltSh1.createView() },
         ],
       });
       const pass = command.beginComputePass({ label: "GI/screen prefilter" }, 234);
@@ -737,15 +810,15 @@ export class GiScreenProbes {
       pass.end();
     }
 
-    // Pass 3C: Temporal Reprojection & Accumulation (scope 237)
+    // Pass 3C: 8x8 Probe-Level Temporal Reprojection & Accumulation (feeds Ray Guiding + Pass 5A)
     {
       const g0 = this.device.createBindGroup({
         layout: pipes.projectTemporal.getBindGroupLayout(0),
         entries: [
           { binding: 0, resource: { buffer: state.paramsUniform } },
           { binding: 1, resource: { buffer: state.probeGeometry } },
-          { binding: 2, resource: state.outSh0.createView() },
-          { binding: 3, resource: state.outSh1.createView() },
+          { binding: 2, resource: state.prefiltSh0.createView() },
+          { binding: 3, resource: state.prefiltSh1.createView() },
           { binding: 4, resource: state.tempSh0[prev].createView() },
           { binding: 5, resource: state.tempSh1[prev].createView() },
           { binding: 6, resource: state.tempMeta[prev].createView() },
@@ -760,62 +833,161 @@ export class GiScreenProbes {
       pass.end();
     }
 
-    // Pass 4A/4B/4C: 3-Pass À-Trous Bilateral Spatial Filter (steps 1, 2, 4; zero extra VRAM
-    // by ping-ponging through outSh/rawSh at 1024x internal f16 scale, unscaling on Pass 4C).
+    // G5 Pass 4A + 4B: 2-Pass À-Trous Bilateral Filter on 8x8 probe grid (steps 1 & 2, ~64 px
+    // coplanar reach) to melt away 4-spp floor/wall Monte Carlo splotches before Pass 5A while
+    // keeping tempSh[cur] crisp for next-frame Ray Guiding and probe temporal history.
     {
-      const g0a = this.device.createBindGroup({
-        layout: pipes.spatialFilter1.getBindGroupLayout(0),
+      const g4a = this.device.createBindGroup({
+        layout: pipes.probeAtrous1.getBindGroupLayout(0),
         entries: [
           { binding: 0, resource: { buffer: state.paramsUniform } },
           { binding: 1, resource: state.tempSh0[cur].createView() },
           { binding: 2, resource: state.tempSh1[cur].createView() },
           { binding: 3, resource: state.tempMeta[cur].createView() },
-          { binding: 4, resource: state.outSh0.createView() },
-          { binding: 5, resource: state.outSh1.createView() },
-          { binding: 6, resource: state.outMeta.createView() },
+          { binding: 4, resource: state.prefiltSh0.createView() },
+          { binding: 5, resource: state.prefiltSh1.createView() },
+          { binding: 6, resource: state.probeFiltMeta.createView() },
         ],
       });
-      const passA = command.beginComputePass({ label: "GI/screen filter step1" }, 234);
-      passA.setPipeline(pipes.spatialFilter1);
-      passA.setBindGroup(0, g0a);
-      passA.dispatchWorkgroups(gx, gy);
-      passA.end();
+      const pass4a = command.beginComputePass({ label: "GI/screen filter step1" }, 234);
+      pass4a.setPipeline(pipes.probeAtrous1);
+      pass4a.setBindGroup(0, g4a);
+      pass4a.dispatchWorkgroups(gx, gy);
+      pass4a.end();
 
-      const g0b = this.device.createBindGroup({
-        layout: pipes.spatialFilter2.getBindGroupLayout(0),
+      const g4b = this.device.createBindGroup({
+        layout: pipes.probeAtrous2.getBindGroupLayout(0),
         entries: [
           { binding: 0, resource: { buffer: state.paramsUniform } },
-          { binding: 1, resource: state.outSh0.createView() },
-          { binding: 2, resource: state.outSh1.createView() },
-          { binding: 3, resource: state.tempMeta[cur].createView() },
+          { binding: 1, resource: state.prefiltSh0.createView() },
+          { binding: 2, resource: state.prefiltSh1.createView() },
+          { binding: 3, resource: state.probeFiltMeta.createView() },
           { binding: 4, resource: state.rawSh0.createView() },
           { binding: 5, resource: state.rawSh1.createView() },
-          { binding: 6, resource: state.outMeta.createView() },
+          { binding: 6, resource: state.tempMeta[cur].createView() },
         ],
       });
-      const passB = command.beginComputePass({ label: "GI/screen filter step2" }, 234);
-      passB.setPipeline(pipes.spatialFilter2);
-      passB.setBindGroup(0, g0b);
-      passB.dispatchWorkgroups(gx, gy);
-      passB.end();
+      const pass4b = command.beginComputePass({ label: "GI/screen filter step2" }, 234);
+      pass4b.setPipeline(pipes.probeAtrous2);
+      pass4b.setBindGroup(0, g4b);
+      pass4b.dispatchWorkgroups(gx, gy);
+      pass4b.end();
 
-      const g0c = this.device.createBindGroup({
-        layout: pipes.spatialFilter4.getBindGroupLayout(0),
+      const g4c = this.device.createBindGroup({
+        layout: pipes.probeAtrous4.getBindGroupLayout(0),
         entries: [
           { binding: 0, resource: { buffer: state.paramsUniform } },
           { binding: 1, resource: state.rawSh0.createView() },
           { binding: 2, resource: state.rawSh1.createView() },
           { binding: 3, resource: state.tempMeta[cur].createView() },
+          { binding: 4, resource: state.prefiltSh0.createView() },
+          { binding: 5, resource: state.prefiltSh1.createView() },
+          { binding: 6, resource: state.probeFiltMeta.createView() },
+        ],
+      });
+      const pass4c = command.beginComputePass({ label: "GI/screen filter step4" }, 234);
+      pass4c.setPipeline(pipes.probeAtrous4);
+      pass4c.setBindGroup(0, g4c);
+      pass4c.dispatchWorkgroups(gx, gy);
+      pass4c.end();
+    }
+
+    // G5 Pass 5A + 5B: Pixel-Level Spatiotemporal Denoiser (quarter-res perf / half-res quality)
+    // with World-Space gi_world_irradiance disocclusion fallback and 3x3 variance clamping.
+    {
+      const pxData = new ArrayBuffer(GI_PIXEL_DENOISE_PARAMS_BYTES);
+      const pu32 = new Uint32Array(pxData);
+      const pf32 = new Float32Array(pxData);
+      pu32[0] = input.width;
+      pu32[1] = input.height;
+      pu32[2] = state.gridW;
+      pu32[3] = state.gridH;
+      pu32[4] = state.pxGridW;
+      pu32[5] = state.pxGridH;
+      pu32[6] = state.pxDiv;
+      pu32[7] = GI_SCREEN_PROBE_TILE;
+      pu32[8] = resetHistory ? 1 : 0;
+      pu32[9] = typeof input.lightingResponse === "number" ? input.lightingResponse : (input.lightingResponse ? 1 : 0);
+      pu32[10] = 24;
+      pu32[11] = input.frameIndex >>> 0;
+      pu32[12] = state.pxGridW;
+      pu32[13] = state.pxGridH;
+      pu32[14] = 0;
+      pu32[15] = 0;
+      for (let i = 0; i < 16; i++) {
+        pf32[16 + i] = state.prevViewProjection[i]!;
+      }
+      this.device.queue.writeBuffer(state.pixelParamsUniform, 0, pxData);
+
+      const pxGx = Math.ceil(state.pxGridW / 8);
+      const pxGy = Math.ceil(state.pxGridH / 8);
+
+      const g0 = this.device.createBindGroup({
+        layout: pipes.pixelTemporal.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: input.camera } },
+          { binding: 1, resource: { buffer: input.geometry.instances } },
+          { binding: 2, resource: { buffer: input.geometry.residentClusters } },
+          { binding: 3, resource: { buffer: input.geometry.banks[0] } },
+          { binding: 4, resource: { buffer: input.geometry.banks[1] } },
+          { binding: 5, resource: { buffer: input.geometry.banks[2] } },
+          { binding: 6, resource: { buffer: input.geometry.banks[3] } },
+          { binding: 7, resource: input.visibility.createView() },
+          { binding: 8, resource: input.depth.createView() },
+        ],
+      });
+      // Group 1 binds ONLY the exact read-only Surface Cache subset statically referenced by
+      // gi_world_irradiance (keys, life, indirect, worldUniform, local) under layout: "auto".
+      const g1 = this.device.createBindGroup({
+        layout: pipes.pixelTemporal.getBindGroupLayout(1),
+        entries: [
+          { binding: 0, resource: { buffer: cacheRes.keys } },
+          { binding: 1, resource: { buffer: cacheRes.life } },
+          { binding: 4, resource: { buffer: cacheRes.indirect } },
+          { binding: 6, resource: { buffer: cacheRes.worldUniform } },
+          { binding: 7, resource: { buffer: cacheRes.local } },
+        ],
+      });
+      const g2 = this.device.createBindGroup({
+        layout: pipes.pixelTemporal.getBindGroupLayout(2),
+        entries: [
+          { binding: 0, resource: { buffer: state.pixelParamsUniform } },
+          { binding: 1, resource: state.prefiltSh0.createView() },
+          { binding: 2, resource: state.prefiltSh1.createView() },
+          { binding: 3, resource: state.probeFiltMeta.createView() },
+          { binding: 4, resource: state.pixelSh0[prev].createView() },
+          { binding: 5, resource: state.pixelSh1[prev].createView() },
+          { binding: 6, resource: state.pixelMeta[prev].createView() },
+          { binding: 7, resource: state.pixelSh0[cur].createView() },
+          { binding: 8, resource: state.pixelSh1[cur].createView() },
+          { binding: 9, resource: state.pixelMeta[cur].createView() },
+        ],
+      });
+      const passT = command.beginComputePass({ label: "GI/pixel temporal resolve" }, 237);
+      passT.setPipeline(pipes.pixelTemporal);
+      passT.setBindGroup(0, g0);
+      passT.setBindGroup(1, g1);
+      passT.setBindGroup(2, g2);
+      passT.dispatchWorkgroups(pxGx, pxGy);
+      passT.end();
+
+      const g0s = this.device.createBindGroup({
+        layout: pipes.pixelSpatial.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: state.pixelParamsUniform } },
+          { binding: 1, resource: state.pixelSh0[cur].createView() },
+          { binding: 2, resource: state.pixelSh1[cur].createView() },
+          { binding: 3, resource: state.pixelMeta[cur].createView() },
           { binding: 4, resource: state.outSh0.createView() },
           { binding: 5, resource: state.outSh1.createView() },
           { binding: 6, resource: state.outMeta.createView() },
         ],
       });
-      const passC = command.beginComputePass({ label: "GI/screen filter near" }, 234);
-      passC.setPipeline(pipes.spatialFilter4);
-      passC.setBindGroup(0, g0c);
-      passC.dispatchWorkgroups(gx, gy);
-      passC.end();
+      const passS = command.beginComputePass({ label: "GI/pixel spatial filter" }, 234);
+      passS.setPipeline(pipes.pixelSpatial);
+      passS.setBindGroup(0, g0s);
+      passS.dispatchWorkgroups(pxGx, pxGy);
+      passS.end();
     }
 
     // Advance temporal history state, with exact rollback if this command aborts.

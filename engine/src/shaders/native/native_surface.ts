@@ -396,24 +396,6 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
         }
       }
     }
-    // 2-tile outer-ring bridge (runs only on the ~0.1% of pixels where both 2x2 and inner
-    // 8-ring are completely occluded by a thin foreground pillar/flagpole): jumps 2 tiles to
-    // recover a coplanar same-depth probe and eliminate popping valid=0 vertical black bars.
-    if best_weight <= 0.0 {
-      for (var k = 0u; k < 8u; k++) {
-        let at2 = nearest + ring8[k] * 2;
-        if any(at2 < vec2i(0)) || any(at2 >= size) {
-          continue;
-        }
-        let pm2 = textureLoad(native_gi_meta, at2, 0);
-        let ring2_w = select(0.20, 0.30, k < 4u);
-        let w2 = ring2_w * native_gi_geometry_weight(pm2, view_depth, guide_normal, has_normal);
-        if w2 > best_weight {
-          best_weight = w2;
-          best_at = at2;
-        }
-      }
-    }
     if best_weight <= 0.0 && best_crease_w > 0.0 {
       best_weight = best_crease_w;
       best_at = best_crease_at;
