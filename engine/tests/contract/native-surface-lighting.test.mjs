@@ -74,7 +74,7 @@ test("GI D is one bilateral read without provenance or repeated pi/AO; blends wi
     finalPixel: true,
     globalIllumination: true
   });
-  assert.match(descriptor.source, /let gi_probe = native_gi_sample\(pixel, view_depth, normal\);/);
+  assert.match(descriptor.source, /let gi_probe = native_gi_sample\(pixel, view_depth, geometry_normal\);/);
   assert.match(descriptor.source, /let gi_visibility = gi_probe.visibility;\s+let gi_sky = gi_visibility.r;/);
   assert.match(descriptor.source, /return NATIVE_GI_REACTIVE \* native_gi_sample\(pixel, view_depth, guide_normal\).visibility.g;/);
   assert.match(descriptor.source, /fn native_gi_eval_sh_l1_channel\(sh: vec4f, dir_n: vec3f\) -> f32/);

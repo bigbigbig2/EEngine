@@ -119,6 +119,7 @@ import {
   type PhysicalEnvironmentView,
   validateClearSkyProbeSpacingMeters
 } from "../environment/PhysicalEnvironmentRuntime.js";
+import { physicalGroundSunIrradiance } from "../environment/PhysicalEnvironmentState.js";
 import { type PreExposureContract } from "../RadiometryContract.js";
 import { negotiateVsmCapabilities, type VsmResourceBudget } from "../vsm/VsmCapabilities.js";
 import { VsmResources, type VsmDiagnostics } from "../vsm/VsmResources.js";
@@ -3833,6 +3834,16 @@ export class Renderer {
         const sun = scene.physical_environment;
         const sunDirection = sun.sunDirectionWorld;
         const sunLength = Math.hypot(sunDirection[0]!, sunDirection[1]!, sunDirection[2]!) || 1;
+        const sunDirNorm: [number, number, number] = [
+          sunDirection[0]! / sunLength,
+          sunDirection[1]! / sunLength,
+          sunDirection[2]! / sunLength
+        ];
+        const giSunIrradiance: [number, number, number] = !sun.solarEnabled
+          ? [0, 0, 0]
+          : environmentSource === "physical"
+            ? physicalGroundSunIrradiance(sun.sunIrradiance, sunDirNorm[1])
+            : [sun.sunIrradiance[0]!, sun.sunIrradiance[1]!, sun.sunIrradiance[2]!];
         giFrame = world.gi.prepareFrame({
           command,
           view,
@@ -3844,10 +3855,8 @@ export class Renderer {
           lights: environment.lights,
           authoredEnvironment: environmentSource === "authored" ? environment.lights.authoredIbl.views.radiance : null,
           physical: environmentSource === "physical" ? environmentView : null,
-          sunDirection: [sunDirection[0]! / sunLength, sunDirection[1]! / sunLength, sunDirection[2]! / sunLength],
-          sunIrradiance: sun.solarEnabled
-            ? [sun.sunIrradiance[0]!, sun.sunIrradiance[1]!, sun.sunIrradiance[2]!]
-            : [0, 0, 0],
+          sunDirection: sunDirNorm,
+          sunIrradiance: giSunIrradiance,
           lightEpoch: environment.lights.publicationRevision,
           environmentEpoch: environmentGeneration ?? 0,
           resetHistory: cameraCut || cameraChanged,

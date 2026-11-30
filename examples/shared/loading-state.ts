@@ -88,7 +88,12 @@ export class LoadingState {
 
   fail(error: unknown): void {
     if (this.cancelled || this.error) return;
-    this.error = error instanceof Error ? error.message : String(error);
+    this.error =
+      error instanceof Error
+        ? error.message
+        : error && typeof error === "object" && "message" in error && typeof error.message === "string"
+          ? error.message
+          : String(error);
     this.detail = this.error;
     this.count = "";
   }

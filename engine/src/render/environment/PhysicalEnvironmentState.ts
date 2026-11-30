@@ -271,3 +271,60 @@ function validateSnapshot(snapshot: Omit<PhysicalEnvironmentSnapshot, "generatio
     throw new RangeError("Nonzero atmosphere shadow length requires the Phase 4 VSM producer");
   }
 }
+
+const ATMOSPHERE_BOTTOM_RADIUS = 6360.0;
+const ATMOSPHERE_TOP_RADIUS = 6420.0;
+const ATMOSPHERE_SUN_ANGULAR_RADIUS = 0.004675;
+const ATMOSPHERE_RAYLEIGH_EXTINCTION = [0.005802, 0.013558, 0.0331] as const;
+const ATMOSPHERE_MIE_EXTINCTION = 0.00444;
+const ATMOSPHERE_OZONE_EXTINCTION = [0.00065, 0.001881, 0.000085] as const;
+const ATMOSPHERE_SUN_RADIANCE_TO_LUMINANCE = [98242.786222, 69954.398112, 66475.012354] as const;
+const ATMOSPHERE_LUMINANCE_SCALE = 0.000013207021769386792;
+
+/**
+ * Converts top-of-atmosphere spectral `sunIrradiance` into ground-level linear RGB
+ * irradiance matching `atmosphere_sun_irradiance` (`shaders/atmosphere/runtime.ts`),
+ * so GI Surface Cache sun bounces share the exact same color & energy as NativeSurface.
+ */
+export function physicalGroundSunIrradiance(
+  sunIrradiance: readonly [number, number, number],
+  sunCosine: number
+): [number, number, number] {
+  const mu = Math.max(-1, Math.min(1, sunCosine));
+  const t = Math.max(0, Math.min(1, (mu + ATMOSPHERE_SUN_ANGULAR_RADIUS) / (2 * ATMOSPHERE_SUN_ANGULAR_RADIUS)));
+  const horizon = t * t * (3 - 2 * t);
+  if (horizon <= 0) return [0, 0, 0];
+
+  const r = ATMOSPHERE_BOTTOM_RADIUS;
+  const disc = Math.max(0, r * r * (mu * mu - 1) + ATMOSPHERE_TOP_RADIUS * ATMOSPHERE_TOP_RADIUS);
+  const dist = Math.max(0, -r * mu + Math.sqrt(disc));
+  const steps = 32;
+  const dx = dist / steps;
+  let odRayleigh = 0;
+  let odMie = 0;
+  let odOzone = 0;
+  for (let i = 0; i <= steps; i++) {
+    const s = i * dx;
+    const ri = Math.sqrt(s * s + 2 * r * mu * s + r * r);
+    const h = Math.max(0, ri - ATMOSPHERE_BOTTOM_RADIUS);
+    const w = i === 0 || i === steps ? 0.5 * dx : dx;
+    odRayleigh += Math.exp(-h * 0.125) * w;
+    odMie += Math.exp(-h * 0.8333333333333334) * w;
+    const ozone = h < 25 ? Math.max(0, Math.min(1, h / 15 - 2 / 3)) : Math.max(0, Math.min(1, -h / 15 + 8 / 3));
+    odOzone += ozone * w;
+  }
+
+  return [0, 1, 2].map((c) => {
+    const tau =
+      ATMOSPHERE_RAYLEIGH_EXTINCTION[c]! * odRayleigh +
+      ATMOSPHERE_MIE_EXTINCTION * odMie +
+      ATMOSPHERE_OZONE_EXTINCTION[c]! * odOzone;
+    return (
+      sunIrradiance[c]! *
+      Math.exp(-tau) *
+      horizon *
+      ATMOSPHERE_SUN_RADIANCE_TO_LUMINANCE[c]! *
+      ATMOSPHERE_LUMINANCE_SCALE
+    );
+  }) as [number, number, number];
+}
