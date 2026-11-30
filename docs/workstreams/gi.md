@@ -13,7 +13,9 @@ verifies:
 
 [设计](../design/eengine-gi-surface-cache-2026-11.md) · [日志](gi-log.md) · [实测](../performance/gi.md) · [现役链路](../domains/shading.md)
 
-## 状态（2026-11-29）
+## 状态（2026-11-30）
+
+- **G2 · 画质回归修复：** 已区分几何存在与探针辐亮度就绪；NativeSurface 双线性和八邻域兜底共用深度/法线门，连续缺样的历史会退出。RTX 2060 SUPER 定向画质、Sponza、多 View 与 G4a 回归证据见 `.local/validation/gi/quality-pass/`。本轮不改采样率、公开配置或绑定 17/18/19。
 
 - **路线已换，2026-11-28 用户批准。** GI 从"体积辐照场（B1）"改为"屏幕 probe 最终收集 + 世界表面辐亮度缓存 + 稀疏 SDF 追踪"。B0/B1 的设计、工作线、日志和实测已归档到 `docs/history/`（见[决策记录](#决策记录)）。
 - **代码现状。** B1 旧链已退役；G1 World 层、G2 View 屏幕 probe 收集与生产接入、G3a–c 动态失效 / 局部灯 / `2¹⁶` 实例扩展以及 G4a 粗糙镜面兜底已全部落地，并在 GTX 1650 Ti 上通过全套硬门与跨模块回归（`.local/validation/gi/final_fix/`）。

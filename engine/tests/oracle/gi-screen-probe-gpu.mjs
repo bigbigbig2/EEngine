@@ -5,7 +5,11 @@ import { BoxGeometry } from "../../.test-dist/geometry/BoxGeometry.js";
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
 import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
 import { Color } from "../../.test-dist/core/Color.js";
-import { decodeFloat16 } from "../../.test-dist/core/Float16.js";
+import { decodeFloat16, encodeFloat16 } from "../../.test-dist/core/Float16.js";
+import {
+  GI_SCREEN_PROBE_GEOMETRY_BYTES, GI_SCREEN_PROBE_PARAMS_BYTES, GI_SCREEN_PROBE_TILE,
+  giScreenProbeOctEncode, giScreenProbeProjectTemporalWgsl, giScreenProbeSpatialFilterWgsl
+} from "../../.test-dist/shaders/gi/gi_screen_probe.js";
 import { evaluationImageKernels } from "./texture-fixture.mjs";
 import { boxMesh, constantEnvironment } from "./reference/gi-scene-reference.mjs";
 import { giB1BounceReference, giB1Box, luminance } from "./reference/gi-b1-bounce-reference.mjs";
@@ -132,6 +136,161 @@ async function readTexture2D(device, tex, format) {
   buf.unmap();
   buf.destroy();
   return { raw, bytesPerRow, width: tex.width, height: tex.height };
+}
+
+async function checkProbeHistoryRetirement(device) {
+  const resources = [];
+  const makeTexture = (format) => {
+    const texture = device.createTexture({
+      label: `GI history fixture ${format}`,
+      size: [1, 1],
+      format,
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING |
+        GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC
+    });
+    resources.push(texture);
+    return texture;
+  };
+  const makeBuffer = (size, usage) => {
+    const buffer = device.createBuffer({ label: "GI history fixture input", size, usage: usage | GPUBufferUsage.COPY_DST });
+    resources.push(buffer);
+    return buffer;
+  };
+  const write = (texture, data) => device.queue.writeTexture({ texture }, data, { bytesPerRow: data.byteLength }, [1, 1]);
+  const makePipeline = (entryPoint, code) => device.createComputePipeline({
+    label: entryPoint, layout: "auto", compute: { entryPoint, module: device.createShaderModule({ label: entryPoint, code }) }
+  });
+  const channel = (value, upper = 0) => (encodeFloat16(value) | (encodeFloat16(upper) << 16)) >>> 0;
+  try {
+    const params = makeBuffer(GI_SCREEN_PROBE_PARAMS_BYTES, GPUBufferUsage.UNIFORM);
+    const geometry = makeBuffer(GI_SCREEN_PROBE_GEOMETRY_BYTES, GPUBufferUsage.STORAGE);
+    const current = [makeTexture("rgba32uint"), makeTexture("rgba32uint")];
+    const history = Array.from({ length: 2 }, () => [makeTexture("rgba32uint"), makeTexture("rgba32uint")]);
+    const meta = makeTexture("rgba16float");
+    const output = [makeTexture("rgba32uint"), makeTexture("rgba32uint"), makeTexture("rgba16float")];
+    const paramsData = new ArrayBuffer(GI_SCREEN_PROBE_PARAMS_BYTES);
+    new Uint32Array(paramsData).set([16, 16, 1, 1, 16, 4, 0, 1, 0, 0, 0, 64, 1, 1, 0, 0]);
+    new Float32Array(paramsData, 64).set([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+    device.queue.writeBuffer(params, 0, paramsData);
+    device.queue.writeBuffer(geometry, 0, new Float32Array([0.0625, -0.0625, 0, 1, 0, 0, 1, 1]));
+    write(meta, new Uint16Array([0, 0, encodeFloat16(1), encodeFloat16(1)]));
+    write(history[0][0], new Uint32Array([channel(1024), 0, channel(1024), 0]));
+    write(history[0][1], new Uint32Array([channel(1024), 0, channel(0, 1), channel(0, 1)]));
+
+    const temporal = makePipeline("gi_screen_probe_project_temporal", giScreenProbeProjectTemporalWgsl());
+    const spatial = makePipeline("gi_screen_probe_spatial_filter", giScreenProbeSpatialFilterWgsl());
+    const runPass = (commands, pipeline, bindings) => {
+      const bindGroup = device.createBindGroup({
+        layout: pipeline.getBindGroupLayout(0),
+        entries: bindings.map((resource, binding) => ({ binding, resource }))
+      });
+      const pass = commands.beginComputePass();
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(0, bindGroup);
+      pass.dispatchWorkgroups(1);
+      pass.end();
+    };
+    const step = (prev, count) => {
+      const commands = device.createCommandEncoder();
+      for (let frame = 0; frame < count; frame++) {
+        const next = 1 - prev;
+        runPass(commands, temporal, [
+          { buffer: params }, { buffer: geometry }, ...current.map((texture) => texture.createView()),
+          ...history[prev].map((texture) => texture.createView()), meta.createView(),
+          ...history[next].map((texture) => texture.createView())
+        ]);
+        prev = next;
+      }
+      runPass(commands, spatial, [
+        { buffer: params }, ...history[prev].map((texture) => texture.createView()), meta.createView(),
+        ...output.map((texture) => texture.createView())
+      ]);
+      device.queue.submit([commands.finish()]);
+      return prev;
+    };
+    const read = async () => {
+      const sh = new Uint32Array((await readTexture2D(device, output[0], "rgba32uint")).raw);
+      const guide = new Uint16Array((await readTexture2D(device, output[2], "rgba16float")).raw);
+      return { radiance: decodeFloat16(sh[0] & 0xffff), depth: decodeFloat16(guide[2]), valid: decodeFloat16(guide[3]) };
+    };
+    const heldIndex = step(0, 1);
+    const held = await read();
+    const expiredIndex = step(heldIndex, 11);
+    const expired = await read();
+    write(current[1], new Uint32Array([0, 0, channel(0, 1), 0]));
+    step(expiredIndex, 1);
+    const resolvedDark = await read();
+    assert.deepEqual(held, { radiance: 1, depth: 1, valid: 1 });
+    assert.deepEqual(expired, { radiance: 0, depth: 1, valid: 0 });
+    assert.deepEqual(resolvedDark, { radiance: 0, depth: 1, valid: 1 });
+    return { held, expired, resolvedDark };
+  } finally {
+    for (const resource of resources) resource.destroy();
+  }
+}
+
+async function checkProbeEdgeSampling(device, renderer, scene, grid, point, viewMatrix, captureHdrLinear) {
+  const extent = [grid.width, grid.height];
+  const makeTexture = (format) => device.createTexture({
+    label: `GI NativeSurface edge fixture ${format}`, size: extent, format,
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
+  });
+  const diffuse = makeTexture("rgba32uint");
+  const visibility = makeTexture("rgba32uint");
+  const identity = makeTexture("rgba16float");
+  const sh0 = new Uint32Array(grid.width * grid.height * 4);
+  const sh1 = new Uint32Array(sh0.length);
+  const meta = new Uint16Array(sh0.length);
+  const write = (texture, data) => device.queue.writeTexture({ texture }, data, {
+    bytesPerRow: grid.width * 4 * data.BYTES_PER_ELEMENT
+  }, extent);
+  const depth = -(point.position[0] * viewMatrix[2] + point.position[1] * viewMatrix[6] +
+    point.position[2] * viewMatrix[10] + viewMatrix[14]);
+  const guide = (normal, guideDepth, ready) => [...giScreenProbeOctEncode(normal), guideDepth, ready].map(encodeFloat16);
+  const fillMeta = (sample) => {
+    for (let offset = 0; offset < meta.length; offset += 4) {
+      meta.set(sample, offset);
+    }
+  };
+  const pixelOffset = (point.py * WIDTH + point.px) * 3;
+  const sampleHdr = async () => {
+    write(identity, meta);
+    const hdr = await captureHdrLinear();
+    return luminance(hdr.subarray(pixelOffset, pixelOffset + 3));
+  };
+  try {
+    for (let offset = 0; offset < sh0.length; offset += 4) {
+      sh0[offset] = sh0[offset + 2] = sh1[offset] = encodeFloat16(4);
+      sh1[offset + 2] = encodeFloat16(1) << 16;
+    }
+    write(diffuse, sh0);
+    write(visibility, sh1);
+    renderer.setGlobalIlluminationOracleHooks(scene, { probeOverride: { diffuse, visibility, identity } });
+    fillMeta(guide(point.normal, depth, 0));
+    const unresolved = await sampleHdr();
+    fillMeta(guide(point.normal, depth * 2, 1));
+    const wrongDepth = await sampleHdr();
+    fillMeta(guide(point.normal.map((value) => -value), depth, 1));
+    const wrongNormal = await sampleHdr();
+    const [diagonalX, diagonalY] = [point.px, point.py].map((pixel) => {
+      const probe = pixel / GI_SCREEN_PROBE_TILE - 0.5;
+      const nearest = Math.round(probe);
+      return nearest === Math.floor(probe) ? nearest - 1 : nearest + 1;
+    });
+    assert.ok(diagonalX >= 0 && diagonalX < grid.width && diagonalY >= 0 && diagonalY < grid.height);
+    meta.set(guide(point.normal, depth, 1), (diagonalY * grid.width + diagonalX) * 4);
+    const sameSurfaceDiagonal = await sampleHdr();
+    assert.ok(unresolved > 0, `unresolved foreground lost its bounded IBL fallback: ${unresolved}`);
+    assert.ok(Math.abs(wrongDepth - unresolved) < 1e-4, `far background contaminated foreground: ${wrongDepth} vs ${unresolved}`);
+    assert.ok(Math.abs(wrongNormal - unresolved) < 1e-4, `opposite face contaminated foreground: ${wrongNormal} vs ${unresolved}`);
+    assert.ok(sameSurfaceDiagonal > unresolved * 2, `valid diagonal did not reach NativeSurface: ${sameSurfaceDiagonal} vs ${unresolved}`);
+    return { unresolved, wrongDepth, wrongNormal, sameSurfaceDiagonal };
+  } finally {
+    renderer.setGlobalIlluminationOracleHooks(scene, { probeOverride: null });
+    diffuse.destroy();
+    visibility.destroy();
+    identity.destroy();
+  }
 }
 
 async function readProbeGridSh(device, screenRes) {
@@ -415,7 +574,7 @@ export async function runGiScreenProbeGpu() {
         if (pCnt === 0) continue;
         const probeDRgb = [pAcc[0] / pCnt, pAcc[1] / pCnt, pAcc[2] / pCnt];
         if (best.idx === 1 && p[1] > 0.35 && p[1] < 2.2 && Math.abs(p[2]) < 1.8) {
-          backWallPts.push({ position: p, normal: best.hit.n });
+          backWallPts.push({ position: p, normal: best.hit.n, px: x, py: y });
           backWallD.push(probeDRgb);
           backWallOn.push(onRgb);
           backWallOff.push(offRgb);
@@ -477,6 +636,10 @@ export async function runGiScreenProbeGpu() {
     }
     const afterToggle = renderer.globalIlluminationEvidence(scene);
     assert.ok(afterToggle !== null && afterToggle.screens >= 1, "GI screen probes must recover after toggle");
+    const historyRetirement = await checkProbeHistoryRetirement(device);
+    const edgeSampling = await checkProbeEdgeSampling(device, renderer, scene,
+      { width: screenRes.gridW, height: screenRes.gridH }, backWallPts[Math.floor(backWallPts.length / 2)],
+      camera.viewMatrix, captureHdrLinear);
     assert.equal(errors.length, 0, `unexpected GPU errors: ${errors.join("\n")}`);
 
     return {
@@ -492,6 +655,8 @@ export async function runGiScreenProbeGpu() {
         skySamples: skyHits,
       },
       rois: [wallReport, floorReport],
+      historyRetirement,
+      edgeSampling,
     };
   } finally {
     renderer.destroy();

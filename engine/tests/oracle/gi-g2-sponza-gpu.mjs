@@ -120,16 +120,16 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   st.hdrLum = select(0.0, hdrAcc / f32(geomPx), geomPx > 0u);
 
   let m = textureLoad(gi_meta, vec2i(id.xy), 0);
-  let valid = m.a > 0.0 && m.b > 0.0;
+  let raw1 = textureLoad(gi_sh1, vec2i(id.xy), 0);
+  let skyConf = unpack2x16float(raw1.z);
+  let valid = m.a > 0.0 && m.b > 0.0 && skyConf.y > 0.0;
   st.validProbe = select(0u, 1u, valid);
   st.depth = m.b;
   if valid {
     let raw0 = textureLoad(gi_sh0, vec2i(id.xy), 0);
-    let raw1 = textureLoad(gi_sh1, vec2i(id.xy), 0);
     let sh_r = vec4f(unpack2x16float(raw0.x), unpack2x16float(raw0.y));
     let sh_g = vec4f(unpack2x16float(raw0.z), unpack2x16float(raw0.w));
     let sh_b = vec4f(unpack2x16float(raw1.x), unpack2x16float(raw1.y));
-    let skyConf = unpack2x16float(raw1.z);
     let n = oct_decode(m.xy);
     let dRgb = vec3f(
       eval_sh_channel(sh_r, n),
@@ -843,9 +843,6 @@ export async function runGiG2SponzaGpu() {
           break;
         }
       }
-    } else {
-      firstResponseSec = 0;
-      recoverSec = 0;
     }
     console.log("G2_SPONZA_GATE6_LC_DIAG", JSON.stringify({
       dBefore: round(dBefore),
@@ -1038,6 +1035,7 @@ export async function runGiG2SponzaGpu() {
       gate6LightChange: {
         dBefore: round(dBefore),
         dSteady: round(dSteady),
+        brightnessChange: round(jump),
         firstResponseSec: round(firstResponseSec),
         recoverSec: round(recoverSec),
       },

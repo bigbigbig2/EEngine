@@ -177,7 +177,7 @@ fn native_gi_debug(ibl_incident: vec3f, gi: vec4f, gi_visibility: vec4f, gi_scal
       native_surface_debug_rgb = vec3f(saturate(gi_sky));
     }
     case ${NATIVE_SURFACE_DEBUG_MODE.giIndirectUsed}u: {
-      native_surface_debug_rgb = native_gi_debug_display(select(ibl_incident, gi.rgb * gi_scale, valid));
+      native_surface_debug_rgb = native_gi_debug_display(select(ibl_incident * gi_sky, gi.rgb * gi_scale, valid));
     }
     case ${NATIVE_SURFACE_DEBUG_MODE.giSkyIblDiffuse}u: {
       native_surface_debug_rgb = native_gi_debug_display(ibl_incident);
@@ -230,10 +230,7 @@ var<private> native_gi_probe_ready: bool = false;
 
 // GI history rejection as TAA reactivity.
 const NATIVE_GI_REACTIVE: f32 = 0.25;
-// Weight of D at probe confidence 0 (the rest is occluded diffuse IBL).
-// Keep 1.0 so freshly disoccluded indoor probes never flash 10-50% unoccluded outdoor sky IBL
-// (the confidence-blend diagnostic bit in source_payload.x & 2u remains intact).
-const NATIVE_GI_FRESH_WEIGHT: f32 = 1.0;
+const NATIVE_GI_UNRESOLVED_SKY: f32 = 0.002;
 
 fn native_gi_oct_decode(e: vec2f) -> vec3f {
   var v = vec3f(e.xy, 1.0 - abs(e.x) - abs(e.y));
@@ -273,6 +270,25 @@ fn native_gi_eval_sh_l1(probe: NativeGiProbe, dir_n: vec3f) -> vec3f {
   );
 }
 
+fn native_gi_geometry_weight(probe_meta: vec4f, view_depth: f32, guide_normal: vec3f, has_normal: bool) -> f32 {
+  if !(probe_meta.a > 0.0 && probe_meta.b > 0.0) {
+    return 0.0;
+  }
+  let relative = abs(probe_meta.b - view_depth) / max(view_depth, 1e-3);
+  if relative > 0.15 {
+    return 0.0;
+  }
+  var normal_weight = 1.0;
+  if has_normal {
+    let normal_dot = dot(native_gi_oct_decode(probe_meta.xy), guide_normal);
+    if normal_dot < 0.65 {
+      return 0.0;
+    }
+    normal_weight = pow(normal_dot, 4.0);
+  }
+  return exp(-relative * 20.0) * normal_weight;
+}
+
 fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> NativeGiProbe {
   if native_gi_probe_ready {
     return native_gi_cached_probe;
@@ -280,12 +296,13 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
   var result: NativeGiProbe;
   result.visibility = vec4f(1.0, 0.0, 0.0, 0.0);
   result.valid = 0.0;
-  let size = vec2i(textureDimensions(native_gi_meta));
-  if size.x <= 1 {
+  if (settings.source_payload.x & 2u) == 0u {
     native_gi_cached_probe = result;
     native_gi_probe_ready = true;
     return result;
   }
+  result.visibility = vec4f(NATIVE_GI_UNRESOLVED_SKY, 1.0, 0.0, 0.0);
+  let size = vec2i(textureDimensions(native_gi_meta));
   let has_normal = dot(guide_normal, guide_normal) > 0.5;
   let dim = vec2f(settings.dimensions.xy);
   // Screen probes sit at pixel center (gx * 16 + 8, gy * 16 + 8); invert exact tile-16 anchor
@@ -303,32 +320,12 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
   var sh_b = vec4f(0.0);
   var vis = vec4f(0.0);
   var total = 0.0;
-  var best_relax = -1.0;
-  var best_at = vec2i(0);
   for (var y = 0; y <= 1; y++) {
     for (var x = 0; x <= 1; x++) {
       let at = clamp(base + vec2i(x, y), vec2i(0), size - vec2i(1));
       // Prune first using lightweight binding 19 (8 B); skip 32 B SH reads on rejected probes.
-      let probe_meta = textureLoad(native_gi_meta, at, 0);
-      if probe_meta.a <= 0.0 || probe_meta.b <= 0.0 {
-        continue;
-      }
-      let relative = abs(probe_meta.b - view_depth) / max(view_depth, 1e-3);
-      let depth_weight = exp(-relative * 20.0);
-      var normal_dot = 1.0;
-      var normal_weight = 1.0;
-      if has_normal {
-        let probe_n = native_gi_oct_decode(probe_meta.xy);
-        normal_dot = max(dot(probe_n, guide_normal), 0.0);
-        normal_weight = pow(normal_dot, 4.0);
-      }
       let bilinear = select(1.0 - fraction.x, fraction.x, x == 1) * select(1.0 - fraction.y, fraction.y, y == 1);
-      let relax_score = exp(-relative * 16.0) * (0.20 + 0.80 * normal_dot) * max(bilinear, 0.01);
-      if relax_score > best_relax {
-        best_relax = relax_score;
-        best_at = at;
-      }
-      let weight = max(bilinear, 0.01) * depth_weight * normal_weight;
+      let weight = max(bilinear, 0.01) * native_gi_geometry_weight(textureLoad(native_gi_meta, at, 0), view_depth, guide_normal, has_normal);
       if weight < 1e-4 {
         continue;
       }
@@ -359,29 +356,25 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
     // pillars/arches/doorframes, then issue a single SH read so edges never flash sky IBL or
     // grab far sunlit background probes across diagonal silhouettes.
     let nearest = clamp(vec2i(round(grid)), vec2i(0), size - vec2i(1));
+    var best_weight = 0.0;
+    var best_at = vec2i(0);
     let ring8 = array<vec2i, 8>(
       vec2i(-1, 0), vec2i(1, 0), vec2i(0, -1), vec2i(0, 1),
       vec2i(-1, -1), vec2i(1, -1), vec2i(-1, 1), vec2i(1, 1)
     );
     for (var k = 0u; k < 8u; k++) {
-      let at = clamp(nearest + ring8[k], vec2i(0), size - vec2i(1));
-      let probe_meta = textureLoad(native_gi_meta, at, 0);
-      if probe_meta.a <= 0.0 || probe_meta.b <= 0.0 {
+      let at = nearest + ring8[k];
+      if any(at < vec2i(0)) || any(at >= size) {
         continue;
       }
-      let relative = abs(probe_meta.b - view_depth) / max(view_depth, 1e-3);
-      var normal_dot = 1.0;
-      if has_normal {
-        normal_dot = max(dot(native_gi_oct_decode(probe_meta.xy), guide_normal), 0.0);
-      }
       let ring_w = select(0.35, 0.5, k < 4u);
-      let relax_score = exp(-relative * 16.0) * (0.20 + 0.80 * normal_dot) * ring_w;
-      if relax_score > best_relax {
-        best_relax = relax_score;
+      let weight = ring_w * native_gi_geometry_weight(textureLoad(native_gi_meta, at, 0), view_depth, guide_normal, has_normal);
+      if weight > best_weight {
+        best_weight = weight;
         best_at = at;
       }
     }
-    if best_relax >= 0.0 {
+    if best_weight > 0.0 {
       let raw0 = textureLoad(native_gi_sh0, best_at, 0);
       let raw1 = textureLoad(native_gi_sh1, best_at, 0);
       result.sh_r = vec4f(unpack2x16float(raw0.x), unpack2x16float(raw0.y));
@@ -407,11 +400,11 @@ fn native_gi_reactive(pixel: vec2u, position: vec3f, guide_normal: vec3f) -> f32
 // visibility; the occluded lobe evaluates the probe SH-L1 along the reflection direction R.
 // Smooth indoor deadzone suppresses isolated 4-spp sky leaks from sparkling on dark walls.
 fn native_gi_specular(environment: vec3f, probe: NativeGiProbe, reflection_dir: vec3f, n_dot_v: f32, roughness: f32) -> vec3f {
-  if probe.valid <= 0.0 {
-    return environment;
-  }
   let raw_vis = saturate(probe.visibility.r);
   let visibility = smoothstep(0.06, 0.30, raw_vis) * raw_vis;
+  if probe.valid <= 0.0 {
+    return environment * visibility;
+  }
   let occlusion = saturate(pow(n_dot_v + visibility, exp2(-16.0 * roughness - 1.0)) - 1.0 + visibility);
   if occlusion >= 0.999 {
     return environment;
@@ -876,15 +869,8 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
   }
   ${
     gi
-      ? // D x albedo x material visibility x weighted screen contact AO (short-
-        // range occlusion below the GI voxel scale). Screen AO only: material
-        // visibility is already applied. GI world V4: D and diffuse IBL x the probe
-        // sky visibility blend by probe confidence (fresh probes after motion or
-        // disocclusion lean on the occluded sky light, settled ones are pure D)
-        // instead of a hard switch; an unsupported texel keeps occluded diffuse IBL.
-        `let gi_contact = mix(vec3f(1.0), native_diffuse_multi_bounce(occlusion.screen_visibility, material.diffuse), saturate(bitcast<f32>(settings.source_payload.y)));
-  let gi_weight = select(0.0, select(mix(NATIVE_GI_FRESH_WEIGHT, 1.0, saturate(gi_visibility.a)), saturate(gi_visibility.a),
-    (settings.source_payload.x & 2u) != 0u), gi.a > 0.0);
+      ? `let gi_contact = mix(vec3f(1.0), native_diffuse_multi_bounce(occlusion.screen_visibility, material.diffuse), saturate(bitcast<f32>(settings.source_payload.y)));
+  let gi_weight = gi.a;
   let diffuse = mix(irradiance * material.diffuse * RECIPROCAL_PI * diffuse_ao * gi_sky,
     gi.rgb * material.diffuse * occlusion.material_visibility * gi_contact, gi_weight);`
       : "let diffuse = irradiance * material.diffuse * RECIPROCAL_PI * diffuse_ao;"

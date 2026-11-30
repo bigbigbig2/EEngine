@@ -28,7 +28,7 @@ test("physicalGroundSunIrradiance converts TOA spectral sun irradiance to warm g
   assert.deepEqual(night, [0, 0, 0]);
 });
 
-test("native_gi_sample uses exact tile-16 anchor, front-facing geometric normal, lightweight 4-cardinal fallback, and specular deadzone", () => {
+test("native_gi_sample requires resolved probes and one geometry gate for bilinear and eight-neighbour sampling", () => {
   const graph = new AppearanceGraphBuilder();
   graph.output("baseColor", graph.constant([0.5, 0.5, 0.5]));
   const program = lowerNativeMaterial(compileAppearanceGraph(graph.build()));
@@ -41,7 +41,13 @@ test("native_gi_sample uses exact tile-16 anchor, front-facing geometric normal,
     globalIllumination: true
   }).source;
 
-  assert.match(shader, /const NATIVE_GI_FRESH_WEIGHT: f32 = 1\.0;/);
+  assert.match(shader, /let gi_weight = gi\.a;/);
+  assert.match(shader, /result\.visibility = vec4f\(NATIVE_GI_UNRESOLVED_SKY, 1\.0, 0\.0, 0\.0\);/);
+  assert.match(shader, /if !\(probe_meta\.a > 0\.0 && probe_meta\.b > 0\.0\)/);
+  assert.match(shader, /if relative > 0\.15/);
+  assert.match(shader, /if normal_dot < 0\.65/);
+  assert.equal((shader.match(/native_gi_geometry_weight\(textureLoad\(native_gi_meta/g) ?? []).length, 2);
+  assert.doesNotMatch(shader, /relax_score/);
   assert.match(shader, /let is_tile16 = abs\(f32\(size\.x\) \* 16\.0 - dim\.x\) <= 16\.0/);
   assert.match(shader, /\(vec2f\(pixel\) - vec2f\(8\.0\)\) \* \(1\.0 \/ 16\.0\)/);
   assert.match(shader, /let ring8 = array<vec2i, 8>/);
@@ -65,8 +71,11 @@ test("gi_screen_probe shaders include jitter-stable placement, scale-invariant f
   assert.match(temporal, /if all\(abs\(pGridF - vec2f\(id\.xy\)\) < vec2f\(0\.04\)\)/);
   assert.match(temporal, /let stride = select\(2, 1, passIdx == 0\);/);
   assert.match(temporal, /if prevLum > 1e-4 && curLum > prevLum \* 4\.0/);
+  assert.match(temporal, /else if hasPrev && lightingResponseStage != 1u/);
+  assert.match(temporal, /let remainingHistory = prevHist \* 0\.75 - 1\.0;/);
 
   const spatial = giScreenProbeSpatialFilterWgsl(2, false);
   assert.match(spatial, /if isNeighbor && GI_ATROUS_STEP >= 2/);
   assert.match(spatial, /midMeta\.b < min\(cDepth, m\.b\) \* 0\.90/);
+  assert.match(spatial, /textureStore\(gi_out_meta, center, vec4f\(cMeta\.xyz, 0\.0\)\);/);
 });

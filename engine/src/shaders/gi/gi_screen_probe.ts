@@ -990,6 +990,7 @@ fn gi_screen_probe_project_temporal(@builtin(global_invocation_id) id: vec3u) {
   var outSky = curSky;
   var outHist = 0.0;
   var reactivity = 0.0;
+  var holdsHistory = false;
 
   if hasCur && hasPrev {
     var blend_r = cur_r;
@@ -1021,16 +1022,20 @@ fn gi_screen_probe_project_temporal(@builtin(global_invocation_id) id: vec3u) {
   } else if hasCur {
     outHist = 1.0;
     reactivity = 1.0;
-  } else if hasPrev {
-    out_r = prev_r;
-    out_g = prev_g;
-    out_b = prev_b;
-    outSky = prevSky;
-    outHist = max(prevHist * 0.9, 0.5);
-    reactivity = 0.25;
+  } else if hasPrev && lightingResponseStage != 1u {
+    let remainingHistory = prevHist * 0.75 - 1.0;
+    if remainingHistory >= 1.0 {
+      out_r = prev_r;
+      out_g = prev_g;
+      out_b = prev_b;
+      outSky = prevSky;
+      outHist = remainingHistory;
+      reactivity = 0.25;
+      holdsHistory = true;
+    }
   }
 
-  let validFrac = select(select(0.0, 0.5, hasPrev), curValidFrac, hasCur);
+  let validFrac = select(select(0.0, 0.5, holdsHistory), curValidFrac, hasCur);
   let histFullness = saturate(outHist / 4.0);
   let confidence = saturate(validFrac * histFullness);
   let historyNorm = saturate(outHist / maxHistory);
@@ -1142,24 +1147,11 @@ fn gi_screen_probe_spatial_filter(@builtin(global_invocation_id) id: vec3u) {
       textureStore(gi_out_meta, center, cMeta);
       return;
     }
-    let fRaw0 = textureLoad(gi_in_sh0, center, 0);
-    let fRaw1 = textureLoad(gi_in_sh1, center, 0);
-    let fR = vec4f(unpack2x16float(fRaw0.x), unpack2x16float(fRaw0.y)) * GI_OUT_SCALE;
-    let fG = vec4f(unpack2x16float(fRaw0.z), unpack2x16float(fRaw0.w)) * GI_OUT_SCALE;
-    let fB = vec4f(unpack2x16float(fRaw1.x), unpack2x16float(fRaw1.y)) * GI_OUT_SCALE;
-    let fSC = unpack2x16float(fRaw1.z);
-    let fRH = unpack2x16float(fRaw1.w);
-    textureStore(gi_out_sh0, center, gi_probe_pack_sh0(fR, fG));
-    textureStore(gi_out_sh1, center, gi_probe_pack_sh1(fB, fSC.x, fSC.y, fRH.x, fRH.y));
-    textureStore(gi_out_meta, center, cMeta);
-    return;
   }
 
-  // Invalid / sky tile: leave meta.a = 0 so NativeSurface rejects it cleanly (sky pixels
-  // don't shade via opaque GI; geometry edges next to sky match their own valid neighbour).
   textureStore(gi_out_sh0, center, vec4u(0u));
   textureStore(gi_out_sh1, center, vec4u(0u));
-  textureStore(gi_out_meta, center, vec4f(0.0));
+  textureStore(gi_out_meta, center, vec4f(cMeta.xyz, 0.0));
 }
 `;
 }
