@@ -22,6 +22,7 @@ verifies:
 
 ## 2. 工作线
 
+- [动态天空、体积云雾与天气](workstreams/dynamic-sky-weather.md) · [设计](design/eengine-dynamic-sky-weather-2026-12.md) · [日志](workstreams/dynamic-sky-weather-log.md)
 - [GI](workstreams/gi.md) · [屏幕 probe + 表面缓存设计](design/eengine-gi-surface-cache-2026-11.md) · [日志](workstreams/gi-log.md)
 - [植被执行计划](workstreams/vegetation.md) · [实例层级植被设计](design/eengine-vegetation-instance-hierarchy-2026-11.md) · [日志](workstreams/vegetation-log.md)
 - [材质 PSO 冷编译](workstreams/pso-cold-compile.md) · [日志](workstreams/pso-cold-compile-log.md)
