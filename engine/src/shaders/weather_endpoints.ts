@@ -20,8 +20,8 @@ struct EndpointQueue { count: atomic<u32>, reserved: array<u32, 3>, pixels: arra
 @group(0) @binding(6) var<storage, read_write> queue: EndpointQueue;
 @group(0) @binding(7) var<storage, read_write> indirect: array<u32>;
 @group(0) @binding(15) var air_t: texture_2d<f32>;
-@group(0) @binding(16) var air_s: texture_3d<f32>;
-@group(0) @binding(17) var air_h: texture_3d<f32>;
+@group(0) @binding(16) var air_s: texture_2d<f32>;
+@group(0) @binding(17) var air_h: texture_2d<f32>;
 @group(0) @binding(18) var air_sampler: sampler;
 fn endpoint_world(pixel: vec2u, size: vec2u, z: f32) -> vec3f {
   let ndc = (vec2f(pixel) + .5) / vec2f(size) * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0);

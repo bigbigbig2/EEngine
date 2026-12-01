@@ -121,7 +121,7 @@ export function nativeTransparencyDescriptor(
           visibility: 2,
           texture: {
             sampleType: "float" as const,
-            viewDimension: binding === 14 ? ("2d" as const) : ("3d" as const)
+            viewDimension: "2d" as const
           }
         })),
         { binding: 20, visibility: 2, sampler: { type: "filtering" } },
@@ -171,8 +171,8 @@ ${
     ? `
 ${profile.unlit ? ATMOSPHERE_RUNTIME_WGSL + "@group(1) @binding(12) var<uniform> native_physical_sun: PhysicalEnvironmentParameters;" : ""}
 ${profile.unlit ? "@group(1) @binding(14) var air_transmittance: texture_2d<f32>;" : ""}
-@group(1) @binding(18) var air_scattering: texture_3d<f32>;
-@group(1) @binding(19) var air_higher: texture_3d<f32>;
+${profile.clouds ? "@group(1) @binding(18) var air_sky_view: texture_2d<f32>;" : ""}
+@group(1) @binding(19) var air_multi_scat: texture_2d<f32>;
 ${profile.unlit ? "@group(1) @binding(20) var air_sampler: sampler;" : ""}
 `
     : ""
@@ -288,15 +288,19 @@ ${shared.material}
       ? `${
           profile.clouds
             ? `{
-    let optics=cloud_to_depth(pixel,view.camera_position.xyz,position,air_transmittance,air_scattering,air_higher,air_sampler);
-    radiance=eengine_apply_optical_transport(radiance,optics.luminance*forward_parameters.x,optics.transmittance);
+    let optics = cloud_to_depth(pixel, view.camera_position.xyz, position, air_transmittance, air_sky_view, air_multi_scat, air_sampler);
+    radiance = eengine_apply_optical_transport(radiance, optics.luminance * forward_parameters.x, optics.transmittance);
   }`
-            : `if native_physical_sun.aerial_disabled == 0u &&
-      (native_physical_sun.diagnostic_mode == 0u || native_physical_sun.diagnostic_mode == 5u) {
-    let transport = atmosphere_aerial_to_point(
-      atmosphere_world_to_planet(view.camera_position.xyz, native_physical_sun.world_to_unit),
-      atmosphere_world_to_planet(position, native_physical_sun.world_to_unit),
-      normalize(native_physical_sun.sun_direction_world), air_transmittance, air_scattering, air_higher, air_sampler);
+            : `if (native_physical_sun.aerial_disabled == 0u &&
+      (native_physical_sun.diagnostic_mode == 0u || native_physical_sun.diagnostic_mode == 5u)) {
+    let transport = atmosphere_segment_transport(
+      atmosphere_world_to_planet_radius(view.camera_position.xyz, native_physical_sun.world_to_unit, native_physical_sun.bottom_radius),
+      atmosphere_world_to_planet_radius(position, native_physical_sun.world_to_unit, native_physical_sun.bottom_radius),
+      native_physical_sun,
+      air_transmittance,
+      air_multi_scat,
+      air_sampler
+    );
     radiance = eengine_apply_optical_transport(radiance,
       transport.inscattering * native_physical_sun.sky_luminance_scale * forward_parameters.x, transport.transmittance);
   }`

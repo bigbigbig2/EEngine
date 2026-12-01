@@ -679,18 +679,29 @@ function compileSceneGraph(
           (bindings) => bindings.environment!.luts.views.transmittance
         )
       );
-  const opticalScattering = request.physicalEnvironment
+  const opticalSkyView = request.physicalEnvironment
     ? graph.import_resource(
-        "environment-scattering",
+        "environment-sky-view",
         { kind: "imported" },
-        bind("environment-scattering", (bindings) => bindings.environment!.luts.views.scattering)
+        bind(
+          "environment-sky-view",
+          (bindings) =>
+            bindings.environment!.atmosphereView?.skyView ?? bindings.environment!.luts.views.worldSkyView
+        )
       )
     : undefined;
-  const opticalHigher = request.physicalEnvironment
+  const opticalAerial = request.physicalEnvironment
     ? graph.import_resource(
-        "environment-higher-order",
+        "environment-aerial",
         { kind: "imported" },
-        bind("environment-higher-order", (bindings) => bindings.environment!.luts.views.higherOrderScattering)
+        bind("environment-aerial", (bindings) => bindings.environment!.atmosphereView!.aerialPerspective)
+      )
+    : undefined;
+  const opticalMultiScat = request.physicalEnvironment
+    ? graph.import_resource(
+        "environment-multi-scattering",
+        { kind: "imported" },
+        bind("environment-multi-scattering", (bindings) => bindings.environment!.luts.views.multiScattering)
       )
     : undefined;
   const localTransparentFrame = bind("transparent-local-frame", (bindings) => ({ bindings }));
@@ -812,8 +823,8 @@ function compileSceneGraph(
           depth.gpu_texture ?? depth,
           [
             f.environment!.luts.views.transmittance,
-            f.environment!.luts.views.scattering,
-            f.environment!.luts.views.higherOrderScattering
+            f.environment!.atmosphereView?.skyView ?? f.environment!.luts.views.worldSkyView,
+            f.environment!.luts.views.multiScattering
           ],
           f.environment!.luts.sampler,
           (table) => {
@@ -1561,7 +1572,7 @@ function compileSceneGraph(
     ]) {
       reflectionPass.read(id);
     }
-    for (const optical of [physicalEnvironmentSun, atmosphereEnvironment, opticalScattering, opticalHigher]) {
+    for (const optical of [physicalEnvironmentSun, atmosphereEnvironment, opticalSkyView, opticalMultiScat]) {
       if (optical !== undefined) {
         reflectionPass.read(optical);
       }
@@ -1647,8 +1658,12 @@ function compileSceneGraph(
           const sampler = owners.transparency.airSampler;
           entries.push(
             { binding: 14, resource: frame.environment.luts.views.transmittance },
-            { binding: 18, resource: frame.environment.luts.views.scattering },
-            { binding: 19, resource: frame.environment.luts.views.higherOrderScattering },
+            {
+              binding: 18,
+              resource:
+                frame.environment.atmosphereView?.skyView ?? frame.environment.luts.views.worldSkyView
+            },
+            { binding: 19, resource: frame.environment.luts.views.multiScattering },
             { binding: 20, resource: sampler }
           );
           if (!request.hasLit) {
@@ -1741,8 +1756,8 @@ function compileSceneGraph(
       vsmContentVersion,
       physicalEnvironmentSun,
       atmosphereEnvironment,
-      opticalScattering,
-      opticalHigher,
+      opticalSkyView,
+      opticalMultiScat,
       virtualMetadata,
       ...(virtualBanks ?? []),
       ...vtResources,
@@ -1803,8 +1818,9 @@ function compileSceneGraph(
           source,
           environment: physicalEnvironmentSun,
           transmittance: atmosphereEnvironment,
-          scattering: opticalScattering,
-          higherOrder: opticalHigher,
+          skyView: opticalSkyView,
+          aerialPerspective: opticalAerial,
+          multiScattering: opticalMultiScat,
           width: request.internalWidth,
           height: request.internalHeight,
           oit,

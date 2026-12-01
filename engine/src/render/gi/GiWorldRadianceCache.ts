@@ -411,8 +411,7 @@ export class GiWorldRadianceCache {
             entries: [
               { binding: 3, resource: { buffer: input.physical!.parameters } },
               { binding: 4, resource: input.physical!.luts.views.transmittance },
-              { binding: 5, resource: input.physical!.luts.views.scattering },
-              { binding: 6, resource: input.physical!.luts.views.higherOrderScattering },
+              { binding: 5, resource: input.physical!.luts.views.worldSkyView },
               { binding: 7, resource: input.physical!.luts.sampler },
             ],
           })

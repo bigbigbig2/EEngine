@@ -432,7 +432,7 @@ export class Renderer {
         );
       }
       if (world.physical) {
-        jobs.push(world.physical.preparePipelines(!bootstrap));
+        jobs.push(world.physical.preparePipelines(!bootstrap), state.atmosphereView.preparePipelines());
       }
       if (scene.physical_environment.source === "authored" && scene.lights.environment) {
         jobs.push(prepareAuthoredEnvironmentPipelines(this._graphics));
@@ -3386,7 +3386,7 @@ export class Renderer {
           );
         }
         if (world.physical) {
-          jobs.push(world.physical.preparePipelines());
+          jobs.push(world.physical.preparePipelines(), state.atmosphereView.preparePipelines());
         }
         if (source === "authored") {
           jobs.push(prepareAuthoredEnvironmentPipelines(this._graphics));
@@ -3751,7 +3751,9 @@ export class Renderer {
       }
       if (firstWorldView) {
         const snapshot = batch.environmentSnapshots.get(scene)!;
-        environmentGeneration = world.physical?.record(command.gpu_encoder, snapshot);
+        environmentGeneration = world.physical?.record(command.gpu_encoder, snapshot, (buffer, data) =>
+          command.writeBuffer(buffer, 0, data, 0, data.byteLength)
+        );
         batch.worldEnvironment.set(scene, environmentGeneration);
         batch.aborts.push(() => world.physical?.abortViews());
         batch.commits.push((fence) => world.physical?.commitViews(fence));
@@ -3765,13 +3767,9 @@ export class Renderer {
           [camera.worldMatrix[12]!, camera.worldMatrix[13]!, camera.worldMatrix[14]!],
           !bootstrapShading && environmentSource === "physical" && runtime.nativeMaterials!.hasLit,
           state,
-          cameraCut || cameraChanged || state.resetPending
+          cameraCut || cameraChanged || state.resetPending,
+          state.atmosphereView
         ) ?? null;
-      if (firstWorldView && environmentGeneration !== undefined && environmentGeneration !== null) {
-        world.physical!.writeParameters((buffer, data) =>
-          command.writeBuffer(buffer, 0, data, 0, data.byteLength)
-        );
-      }
       const environment = this._environments.obtain(scene);
       const { activeSets, textureBankMask } = this.obtainShadingFacts(runtime);
       const hasLit = runtime.nativeMaterials!.hasLit;
@@ -3816,6 +3814,18 @@ export class Renderer {
         view.invalidateHistory();
       }
       view.update(command);
+      if (world.physical !== null) {
+        state.atmosphereView.encode(command, {
+          parameters: world.physical.parameters,
+          luts: world.physical.luts,
+          snapshot: batch.environmentSnapshots.get(scene)!,
+          cameraPosition: [camera.worldMatrix[12]!, camera.worldMatrix[13]!, camera.worldMatrix[14]!],
+          inverseViewProjection: view.gpu_camera_state.view_projection_matrix_inverse,
+          environmentGeneration: world.physical.queryGeneration,
+        });
+        batch.aborts.push(() => state.atmosphereView.abort());
+        batch.commits.push(() => state.atmosphereView.commit());
+      }
       const giSettings = this._globalIlluminationSettings;
       let giFrame: GiRendererFrame | null = null;
       const giConsumed = giSettings.enabled && runtime.nativeMaterials!.giConsumed;

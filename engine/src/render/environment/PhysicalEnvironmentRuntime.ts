@@ -1,17 +1,21 @@
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { AtmosphereLutResources } from "./AtmosphereLutResources.js";
+import type { AtmosphereView } from "./AtmosphereView.js";
 import { CloudResources, type CloudSelection } from "./CloudResources.js";
 import {
-  PHYSICAL_LIGHTING_DIAGNOSTICS,
+  packPhysicalAtmosphereUniform,
+  PHYSICAL_ATMOSPHERE_UNIFORM_BYTES,
   PhysicalEnvironmentState,
+  resolveAtmosphereOpticalProfile,
   type EnvironmentPublication,
-  type PhysicalEnvironmentSnapshot
+  type PhysicalEnvironmentSnapshot,
 } from "./PhysicalEnvironmentState.js";
 import { PhysicalSkyIblResources, type PhysicalSkyIblSelection } from "./PhysicalSkyIblResources.js";
 
 export type PhysicalEnvironmentView = Readonly<{
   parameters: GPUBuffer;
   luts: AtmosphereLutResources;
+  atmosphereView: AtmosphereView | null;
   ibl: PhysicalSkyIblSelection | null;
   clouds: CloudSelection | null;
 }>;
@@ -70,11 +74,11 @@ export function stableClearSkyProbeAnchor(
   return [
     quantize(cameraPosition[0], horizontalStep, hasPrevious ? previousAnchor[0] : undefined),
     quantize(cameraPosition[1], verticalStep, hasPrevious ? previousAnchor[1] : undefined),
-    quantize(cameraPosition[2], horizontalStep, hasPrevious ? previousAnchor[2] : undefined)
+    quantize(cameraPosition[2], horizontalStep, hasPrevious ? previousAnchor[2] : undefined),
   ];
 }
 
-/** Production owner for the pinned Takram Earth profile. It never submits. */
+/** Production World owner for the dynamic Hillaire 2020 atmosphere profile. Never submits. */
 export class PhysicalEnvironmentRuntime {
   readonly clouds: CloudResources;
   readonly state = new PhysicalEnvironmentState();
@@ -84,6 +88,7 @@ export class PhysicalEnvironmentRuntime {
   private ticket: number | null = null;
   private pendingGeneration: number | null = null;
   private pendingParameters: ArrayBuffer | null = null;
+  private parametersUploadedInRecord = false;
   private destroyed = false;
   private _clearSkyProbeHorizontalStepMeters = DEFAULT_CLEAR_SKY_PROBE_HORIZONTAL_STEP_METERS;
   private _clearSkyProbeVerticalStepMeters = DEFAULT_CLEAR_SKY_PROBE_VERTICAL_STEP_METERS;
@@ -96,15 +101,15 @@ export class PhysicalEnvironmentRuntime {
     this.ibl = new PhysicalSkyIblResources(device);
     this.parameters = device.createBuffer({
       label: "PhysicalEnvironment/parameters",
-      size: 64,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
+      size: PHYSICAL_ATMOSPHERE_UNIFORM_BYTES,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
     });
   }
 
   async preparePipelines(includeIbl = true): Promise<void> {
     await Promise.all([
       this.luts.preparePipelines(),
-      ...(includeIbl ? [this.ibl.preparePipelines()] : [])
+      ...(includeIbl ? [this.ibl.preparePipelines()] : []),
     ]);
   }
 
@@ -135,7 +140,8 @@ export class PhysicalEnvironmentRuntime {
 
   record(
     encoder: GPUCommandEncoder,
-    snapshot: Omit<PhysicalEnvironmentSnapshot, "generation">
+    snapshot: Omit<PhysicalEnvironmentSnapshot, "generation">,
+    writeBuffer?: (buffer: GPUBuffer, data: ArrayBuffer) => void
   ): number | null {
     if (this.destroyed) {
       throw new Error("Physical environment runtime is destroyed");
@@ -148,40 +154,49 @@ export class PhysicalEnvironmentRuntime {
       return null;
     }
     const generation = this.state.stage(snapshot, true);
-    // The Earth LUT depends on the pinned atmospheric profile, not the sun,
-    // scene scale or shadow inputs. Rebuild it only when that profile changes.
+    const packed = packPhysicalAtmosphereUniform(snapshot, generation);
+    this.pendingParameters = packed;
+    this.parametersUploadedInRecord = false;
+
+    const replace = active !== undefined && active.lutGeneration !== snapshot.lutGeneration;
+    const opticalChanged =
+      active === undefined ||
+      replace ||
+      (active.opticalRevision ?? 0) !== (snapshot.opticalRevision ?? 0) ||
+      !sameOpticalProfile(active, snapshot);
+    const skyViewChanged =
+      opticalChanged ||
+      active.solarEnabled !== snapshot.solarEnabled ||
+      (active.celestialRevision ?? 0) !== (snapshot.celestialRevision ?? 0) ||
+      !sameVec3(active.sunDirectionWorld, snapshot.sunDirectionWorld) ||
+      !sameVec3(active.sunIrradiance, snapshot.sunIrradiance);
+
+    // Upload the 176 B uniform BEFORE dispatching LUT compute passes.
+    if (writeBuffer !== undefined) {
+      writeBuffer(this.parameters, packed);
+      this.parametersUploadedInRecord = true;
+    } else if (typeof this.device.queue?.writeBuffer === "function") {
+      this.device.queue.writeBuffer(this.parameters, 0, packed);
+    }
+
+    const optical = resolveAtmosphereOpticalProfile(snapshot);
     try {
       this.ticket =
-        this.luts.record(
-          encoder,
-          active !== undefined && active.lutGeneration !== snapshot.lutGeneration
-        ) ?? 0;
+        this.luts.record(encoder, {
+          replace,
+          rebuildOptical: opticalChanged,
+          rebuildSkyView: skyViewChanged,
+          parameters: this.parameters,
+          bottomRadiusKm: optical.bottomRadiusKm,
+          sunZenithCos: snapshot.sunDirectionWorld[1],
+          writeBuffer,
+        }) ?? 0;
     } catch (error) {
+      this.pendingParameters = null;
+      this.parametersUploadedInRecord = false;
       this.state.abort(generation);
       throw error;
     }
-    this.pendingParameters = new Float32Array([
-      snapshot.sunDirectionWorld[0],
-      snapshot.sunDirectionWorld[1],
-      snapshot.sunDirectionWorld[2],
-      snapshot.worldToUnit,
-      snapshot.sunIrradiance[0],
-      snapshot.sunIrradiance[1],
-      snapshot.sunIrradiance[2],
-      generation,
-      snapshot.skyLuminanceScale,
-      0,
-      0,
-      0,
-      snapshot.skyIblScale ?? 1,
-      0,
-      0,
-      0
-    ]).buffer;
-    const flags = new Uint32Array(this.pendingParameters);
-    flags[9] = PHYSICAL_LIGHTING_DIAGNOSTICS[snapshot.lightingDiagnostic];
-    flags[10] = Number(!snapshot.aerialPerspectiveEnabled);
-    flags[11] = Number(!snapshot.solarEnabled);
     this.pendingGeneration = generation;
     return generation;
   }
@@ -189,21 +204,36 @@ export class PhysicalEnvironmentRuntime {
   /** Immutable per-View selection. Cloud lighting captures its own actual
    * anchor once per 10Hz tick; clear sky uses Schmitt-trigger deadband anchors. */
   selectView(
-    command: GPUCommandContext,
+    command: GPUCommandContext | GPUCommandEncoder,
     snapshot: Omit<PhysicalEnvironmentSnapshot, "generation">,
     cameraPosition: readonly [number, number, number],
     physicalSky: boolean,
     scope?: object,
-    resetLighting = false
+    resetLighting = false,
+    atmosphereView: AtmosphereView | null = null,
+    inverseViewProjection?: ArrayLike<number>
   ): PhysicalEnvironmentView {
-    const encoder = command.gpu_encoder;
-    const clouds = this.clouds.select(
-      command,
-      snapshot,
-      cameraPosition,
-      snapshot.timeSeconds,
-      this.luts.views.irradiance
-    );
+    const isCommandContext = "gpu_encoder" in command;
+    const encoder = isCommandContext ? command.gpu_encoder : command;
+    if (atmosphereView !== null && inverseViewProjection !== undefined && isCommandContext) {
+      atmosphereView.encode(command, {
+        parameters: this.parameters,
+        luts: this.luts,
+        snapshot,
+        cameraPosition,
+        inverseViewProjection,
+        environmentGeneration: this.queryGeneration,
+      });
+    }
+    const clouds = isCommandContext
+      ? this.clouds.select(
+          command,
+          snapshot,
+          cameraPosition,
+          snapshot.timeSeconds,
+          this.luts.views.irradiance
+        )
+      : null;
     const previousClearAnchor =
       clouds === null && scope !== undefined && !resetLighting
         ? (this.committedClearAnchors.get(scope) ?? null)
@@ -224,6 +254,7 @@ export class PhysicalEnvironmentRuntime {
     const ibl = physicalSky
       ? this.ibl.record(
           encoder,
+          this.parameters,
           this.luts.views,
           this.luts.sampler,
           snapshot,
@@ -234,7 +265,13 @@ export class PhysicalEnvironmentRuntime {
           resetLighting
         )
       : null;
-    return Object.freeze({ parameters: this.parameters, luts: this.luts, ibl, clouds });
+    return Object.freeze({
+      parameters: this.parameters,
+      luts: this.luts,
+      atmosphereView,
+      ibl,
+      clouds,
+    });
   }
 
   commitViews(gpuDone: Promise<unknown>): void {
@@ -256,12 +293,15 @@ export class PhysicalEnvironmentRuntime {
     this.clouds.abort();
   }
 
-  /** Uploads staged environment parameters through the owning frame encoder. */
+  /** Uploads staged environment parameters through the owning frame encoder if not already uploaded in record(). */
   writeParameters(writeBuffer: (buffer: GPUBuffer, data: ArrayBuffer) => void): void {
     if (this.pendingParameters === null) {
       throw new Error("Physical environment parameters are not staged");
     }
-    writeBuffer(this.parameters, this.pendingParameters);
+    if (!this.parametersUploadedInRecord) {
+      writeBuffer(this.parameters, this.pendingParameters);
+      this.parametersUploadedInRecord = true;
+    }
   }
 
   commit(generation: number, gpuDone: Promise<unknown>): EnvironmentPublication {
@@ -277,6 +317,7 @@ export class PhysicalEnvironmentRuntime {
     this.ticket = null;
     this.pendingGeneration = null;
     this.pendingParameters = null;
+    this.parametersUploadedInRecord = false;
     return this.state.commit(generation);
   }
 
@@ -290,9 +331,17 @@ export class PhysicalEnvironmentRuntime {
     this.stagedClearAnchors.clear();
     this.ibl.abortIfPending();
     this.clouds.abort();
+    if (!this.parametersUploadedInRecord && this.state.active && typeof this.device.queue?.writeBuffer === "function") {
+      this.device.queue.writeBuffer(
+        this.parameters,
+        0,
+        packPhysicalAtmosphereUniform(this.state.active.snapshot, this.state.active.generation)
+      );
+    }
     this.ticket = null;
     this.pendingGeneration = null;
     this.pendingParameters = null;
+    this.parametersUploadedInRecord = false;
     this.state.abort(generation);
   }
 
@@ -306,11 +355,38 @@ export class PhysicalEnvironmentRuntime {
     }
     this.stagedClearAnchors.clear();
     this.pendingParameters = null;
+    this.parametersUploadedInRecord = false;
     this.ibl.destroy();
     this.clouds.destroy();
     this.luts.destroy();
     this.parameters.destroy();
   }
+}
+
+function sameVec3(a: readonly [number, number, number], b: readonly [number, number, number]): boolean {
+  return a[0] === b[0] && a[1] === b[1] && a[2] === b[2];
+}
+
+function sameOpticalProfile(
+  active: PhysicalEnvironmentSnapshot,
+  next: Omit<PhysicalEnvironmentSnapshot, "generation">
+): boolean {
+  const a = resolveAtmosphereOpticalProfile(active);
+  const b = resolveAtmosphereOpticalProfile(next);
+  return (
+    a.bottomRadiusKm === b.bottomRadiusKm &&
+    a.topRadiusKm === b.topRadiusKm &&
+    a.rayleighScaleHeightKm === b.rayleighScaleHeightKm &&
+    a.mieScaleHeightKm === b.mieScaleHeightKm &&
+    a.miePhaseG === b.miePhaseG &&
+    a.aerialStartDistanceKm === b.aerialStartDistanceKm &&
+    a.aerialMaxDistanceKm === b.aerialMaxDistanceKm &&
+    sameVec3(a.rayleighScattering, b.rayleighScattering) &&
+    sameVec3(a.mieScattering, b.mieScattering) &&
+    sameVec3(a.mieExtinction, b.mieExtinction) &&
+    sameVec3(a.ozoneAbsorption, b.ozoneAbsorption) &&
+    sameVec3(a.groundAlbedo, b.groundAlbedo)
+  );
 }
 
 function sameEnvironment(
@@ -323,13 +399,17 @@ function sameEnvironment(
     active.timeSeconds === next.timeSeconds &&
     active.solarEnabled === next.solarEnabled &&
     active.lutGeneration === next.lutGeneration &&
+    (active.opticalRevision ?? 0) === (next.opticalRevision ?? 0) &&
+    (active.celestialRevision ?? 0) === (next.celestialRevision ?? 0) &&
+    (active.windRevision ?? 0) === (next.windRevision ?? 0) &&
     active.worldToUnit === next.worldToUnit &&
     active.skyLuminanceScale === next.skyLuminanceScale &&
     (active.skyIblScale ?? 1) === (next.skyIblScale ?? 1) &&
     active.lightingDiagnostic === next.lightingDiagnostic &&
     active.aerialPerspectiveEnabled === next.aerialPerspectiveEnabled &&
-    active.sunDirectionWorld.every((value, index) => value === next.sunDirectionWorld[index]) &&
-    active.sunIrradiance.every((value, index) => value === next.sunIrradiance[index]) &&
-    active.shadowLength.every((value, index) => value === next.shadowLength[index])
+    sameVec3(active.sunDirectionWorld, next.sunDirectionWorld) &&
+    sameVec3(active.sunIrradiance, next.sunIrradiance) &&
+    active.shadowLength.every((value, index) => value === next.shadowLength[index]) &&
+    sameOpticalProfile(active, next)
   );
 }

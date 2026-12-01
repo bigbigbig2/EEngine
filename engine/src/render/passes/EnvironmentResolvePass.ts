@@ -10,7 +10,7 @@ import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import { resolveTextureView } from "../RenderTargetViews.js";
 import { PACKED_CAMERA_TYPE } from "../../shaders/packed_camera.js";
 import { ATMOSPHERE_RUNTIME_WGSL } from "../../shaders/atmosphere/runtime.js";
-import { atmosphereSunWgsl } from "../../shaders/atmosphere/sun.js";
+import { atmosphereCelestialWgsl } from "../../shaders/atmosphere/celestial.js";
 import { OPTICAL_TRANSPORT_WGSL } from "../../shaders/working_color.js";
 import { NATIVE_ENVIRONMENT_SAMPLE_WGSL } from "../../shaders/native/native_environment_sample.js";
 import type { EnvironmentSource } from "../environment/PhysicalEnvironmentState.js";
@@ -31,7 +31,7 @@ export function environmentResolveWgsl(
 ${PACKED_CAMERA_TYPE.wgsl_declaration}
 ${OPTICAL_TRANSPORT_WGSL}
 ${NATIVE_ENVIRONMENT_SAMPLE_WGSL}
-${physical ? ATMOSPHERE_RUNTIME_WGSL + atmosphereSunWgsl(true) : ""}
+${physical ? ATMOSPHERE_RUNTIME_WGSL + atmosphereCelestialWgsl(true) : ""}
 @group(0) @binding(0) var scene_color: texture_2d<f32>;
 @group(0) @binding(1) var depth: texture_depth_2d;
 @group(0) @binding(2) var<uniform> camera: CommandEncoder;
@@ -55,8 +55,8 @@ ${
     ? `
 @group(0) @binding(7) var<uniform> environment: PhysicalEnvironmentParameters;
 @group(0) @binding(8) var transmittance: texture_2d<f32>;
-@group(0) @binding(9) var scattering: texture_3d<f32>;
-@group(0) @binding(10) var higher_order: texture_3d<f32>;
+@group(0) @binding(9) var sky_view: texture_2d<f32>;
+@group(0) @binding(10) var aerial_perspective: texture_3d<f32>;
 @group(0) @binding(11) var lut_sampler: sampler;
 `
     : "@group(0) @binding(11) var lut_sampler: sampler;"
@@ -117,26 +117,50 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       physical && !clouds
         ? `else if (settings.x == 1.0 &&
       (environment.diagnostic_mode == 0u || environment.diagnostic_mode == 1u)) {
-      let position = atmosphere_world_to_planet(origin, environment.world_to_unit);
+      let position = atmosphere_world_to_planet_radius(origin, environment.world_to_unit, environment.bottom_radius);
       let sun = normalize(environment.sun_direction_world);
-      let sky = atmosphere_sky_transport(position, direction, sun,
-        transmittance, scattering, higher_order, lut_sampler);
+      let moon = normalize(environment.moon_direction_world);
+      let sky = atmosphere_sky_transport_lut(
+        position,
+        direction,
+        environment,
+        transmittance,
+        sky_view,
+        lut_sampler
+      );
       var disk = 0.0;
-      let chord = direction - sun;
-      if (dot(chord, chord) < ATMOSPHERE_SUN_CHORD_THRESHOLD && environment.solar_disabled == 0u) {
-      let quad = id.xy & vec2u(0xfffffffeu);
-      let q00 = resolve_direction(vec2f(quad), vec2f(size));
-      let q10 = resolve_direction(vec2f(quad + vec2u(1u, 0u)), vec2f(size));
-      let q01 = resolve_direction(vec2f(quad + vec2u(0u, 1u)), vec2f(size));
-      let q11 = resolve_direction(vec2f(quad + vec2u(1u, 1u)), vec2f(size));
-      let neighbor_x = select(select(q10, q00, (id.x & 1u) != 0u),
-        select(q11, q01, (id.x & 1u) != 0u), (id.y & 1u) != 0u);
-      let neighbor_y = select(select(q01, q11, (id.x & 1u) != 0u),
-        select(q00, q10, (id.x & 1u) != 0u), (id.y & 1u) != 0u);
-      disk = atmosphere_sun_coverage(direction, sun, neighbor_x, neighbor_y);
+      var moon_disk = vec3f(0.0);
+      let sun_chord = direction - sun;
+      let moon_chord = direction - moon;
+      let need_quad =
+        (dot(sun_chord, sun_chord) < ATMOSPHERE_SUN_CHORD_THRESHOLD && environment.solar_disabled == 0u) ||
+        (dot(moon_chord, moon_chord) < ATMOSPHERE_MOON_CHORD_THRESHOLD && environment.moon_intensity > 0.0);
+      if (need_quad) {
+        let quad = id.xy & vec2u(0xfffffffeu);
+        let q00 = resolve_direction(vec2f(quad), vec2f(size));
+        let q10 = resolve_direction(vec2f(quad + vec2u(1u, 0u)), vec2f(size));
+        let q01 = resolve_direction(vec2f(quad + vec2u(0u, 1u)), vec2f(size));
+        let q11 = resolve_direction(vec2f(quad + vec2u(1u, 1u)), vec2f(size));
+        let neighbor_x = select(select(q10, q00, (id.x & 1u) != 0u),
+          select(q11, q01, (id.x & 1u) != 0u), (id.y & 1u) != 0u);
+        let neighbor_y = select(select(q01, q11, (id.x & 1u) != 0u),
+          select(q00, q10, (id.x & 1u) != 0u), (id.y & 1u) != 0u);
+        if (environment.solar_disabled == 0u) {
+          disk = atmosphere_sun_coverage(direction, sun, neighbor_x, neighbor_y);
+        }
+        moon_disk = atmosphere_moon_disk_radiance(
+          direction,
+          moon,
+          sun,
+          environment.moon_intensity,
+          neighbor_x,
+          neighbor_y
+        );
       }
+      let stars = atmosphere_starfield_radiance(direction, environment.star_intensity, sky.transmittance);
       let radiance = sky.luminance * environment.sky_luminance_scale +
-        atmosphere_solar_luminance(environment.sun_irradiance) * disk * sky.transmittance;
+        (atmosphere_solar_luminance(environment.sun_irradiance) * disk + moon_disk) * sky.transmittance +
+        stars;
       result = eengine_linear_rec709_to_rec2020(radiance * exposure);
     }`
         : ""
@@ -146,10 +170,15 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       ? `else if (environment.aerial_disabled == 0u &&
     (environment.diagnostic_mode == 0u || environment.diagnostic_mode == 5u)) {
     let point = camera.view_projection_matrix_inverse * vec4f(ndc, z, 1.0);
-    let transport = atmosphere_aerial_to_point(
-      atmosphere_world_to_planet(origin, environment.world_to_unit),
-      atmosphere_world_to_planet(point.xyz / point.w, environment.world_to_unit),
-      normalize(environment.sun_direction_world), transmittance, scattering, higher_order, lut_sampler);
+    let transport = atmosphere_aerial_lookup(
+      uv,
+      atmosphere_world_to_planet_radius(origin, environment.world_to_unit, environment.bottom_radius),
+      atmosphere_world_to_planet_radius(point.xyz / point.w, environment.world_to_unit, environment.bottom_radius),
+      environment,
+      transmittance,
+      aerial_perspective,
+      lut_sampler
+    );
     result = eengine_apply_optical_transport(color.rgb,
       transport.inscattering * environment.sky_luminance_scale * exposure, transport.transmittance);
   }`
@@ -227,22 +256,26 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     result = eengine_apply_optical_transport(color.rgb,
       weather_endpoint_luminance(endpoint) * exposure, optical_t);
   } else if settings.x==1.0 {
-    let start=cloud_planet(origin,cloud_parameters);
-
-    var disk=0.0;
-    if environment.solar_disabled==0u {
-      let sun=normalize(environment.sun_direction_world);
-      let quad=id.xy&vec2u(0xfffffffeu);
-      let q00=resolve_direction(vec2f(quad),vec2f(size));
-      let q10=resolve_direction(vec2f(quad+vec2u(1u,0u)),vec2f(size));
-      let q01=resolve_direction(vec2f(quad+vec2u(0u,1u)),vec2f(size));
-      let q11=resolve_direction(vec2f(quad+vec2u(1u,1u)),vec2f(size));
-      let nx=select(select(q10,q00,(id.x&1u)!=0u),select(q11,q01,(id.x&1u)!=0u),(id.y&1u)!=0u);
-      let ny=select(select(q01,q11,(id.x&1u)!=0u),select(q00,q10,(id.x&1u)!=0u),(id.y&1u)!=0u);
-      disk=atmosphere_sun_coverage(direction,sun,nx,ny);
+    var disk = 0.0;
+    var moon_disk = vec3f(0.0);
+    let sun = normalize(environment.sun_direction_world);
+    let moon = normalize(environment.moon_direction_world);
+    if (environment.solar_disabled == 0u || environment.moon_intensity > 0.0) {
+      let quad = id.xy & vec2u(0xfffffffeu);
+      let q00 = resolve_direction(vec2f(quad), vec2f(size));
+      let q10 = resolve_direction(vec2f(quad + vec2u(1u, 0u)), vec2f(size));
+      let q01 = resolve_direction(vec2f(quad + vec2u(0u, 1u)), vec2f(size));
+      let q11 = resolve_direction(vec2f(quad + vec2u(1u, 1u)), vec2f(size));
+      let nx = select(select(q10, q00, (id.x & 1u) != 0u), select(q11, q01, (id.x & 1u) != 0u), (id.y & 1u) != 0u);
+      let ny = select(select(q01, q11, (id.x & 1u) != 0u), select(q00, q10, (id.x & 1u) != 0u), (id.y & 1u) != 0u);
+      if (environment.solar_disabled == 0u) {
+        disk = atmosphere_sun_coverage(direction, sun, nx, ny);
+      }
+      moon_disk = atmosphere_moon_disk_radiance(direction, moon, sun, environment.moon_intensity, nx, ny);
     }
-    let far_sun=atmosphere_solar_luminance(environment.sun_irradiance)*disk;
-    result=eengine_linear_rec709_to_rec2020((optical_l.rgb*environment.sky_luminance_scale+optical_t*far_sun)*exposure);
+    let far_celestial = atmosphere_solar_luminance(environment.sun_irradiance) * disk + moon_disk;
+    let stars = atmosphere_starfield_radiance(direction, environment.star_intensity, optical_t);
+    result = eengine_linear_rec709_to_rec2020((optical_l.rgb * environment.sky_luminance_scale + optical_t * far_celestial + stars) * exposure);
   } else {
     result=eengine_apply_optical_transport(result,optical_l.rgb*exposure,optical_t);
   }
@@ -384,7 +417,7 @@ export class EnvironmentResolvePass {
       entries.push(
         buffer(7, "uniform"),
         texture(8, "float"),
-        texture(9, "float", "3d"),
+        texture(9, "float", "2d"),
         texture(10, "float", "3d"),
         { binding: 11, visibility: 4, sampler: { type: "filtering" } }
       );
@@ -475,8 +508,9 @@ export class EnvironmentResolvePass {
       source?: ResourceId;
       environment?: ResourceId;
       transmittance?: ResourceId;
-      scattering?: ResourceId;
-      higherOrder?: ResourceId;
+      skyView?: ResourceId;
+      aerialPerspective?: ResourceId;
+      multiScattering?: ResourceId;
       width: number;
       height: number;
       settings: { source: EnvironmentSource; exposure: number; blur: number };
@@ -516,7 +550,7 @@ export class EnvironmentResolvePass {
           parameters: resources.get(data.clouds!.parameters) as GPUBuffer,
           table: resources.get(data.clouds!.table) as GPUBuffer,
           prefix: resources.get(data.clouds!.prefix) as GPUBuffer,
-          air: [data.transmittance!, data.scattering!, data.higherOrder!].map((id) =>
+          air: [data.transmittance!, data.skyView!, data.multiScattering!].map((id) =>
             resolveTextureView(resources.get(id))
           ),
           sampler: this.sampler
@@ -540,8 +574,8 @@ export class EnvironmentResolvePass {
         input.clouds.table,
         input.clouds.prefix,
         input.transmittance!,
-        input.scattering!,
-        input.higherOrder!
+        input.skyView!,
+        input.multiScattering!
       ]) {
         endpoint.read(id);
       }
@@ -577,8 +611,8 @@ export class EnvironmentResolvePass {
         entries.push(
           { binding: 7, resource: { buffer: resources.get(data.environment!) as GPUBuffer } },
           { binding: 8, resource: resolveTextureView(resources.get(data.transmittance!)) },
-          { binding: 9, resource: resolveTextureView(resources.get(data.scattering!)) },
-          { binding: 10, resource: resolveTextureView(resources.get(data.higherOrder!)) },
+          { binding: 9, resource: resolveTextureView(resources.get(data.skyView!)) },
+          { binding: 10, resource: resolveTextureView(resources.get(data.aerialPerspective!)) },
           { binding: 11, resource: this.sampler }
         );
       } else {
@@ -643,8 +677,8 @@ export class EnvironmentResolvePass {
       input.source,
       input.environment,
       input.transmittance,
-      input.scattering,
-      input.higherOrder,
+      input.skyView,
+      input.aerialPerspective,
       input.clouds?.table,
       input.clouds?.prefix,
       input.clouds?.parameters,

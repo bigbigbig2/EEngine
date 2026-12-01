@@ -149,6 +149,7 @@ export function lowerZeroGeometryEnvironment(
             {
               parameters: data.physical!.parameters,
               luts: data.physical!.luts,
+              atmosphereView: state.atmosphereView,
               ibl: null,
               clouds: data.cloudSelection
             },
@@ -163,8 +164,8 @@ export function lowerZeroGeometryEnvironment(
           d.gpu_texture ?? d,
           [
             data.physical!.luts.views.transmittance,
-            data.physical!.luts.views.scattering,
-            data.physical!.luts.views.higherOrderScattering
+            state.atmosphereView.skyView,
+            data.physical!.luts.views.multiScattering
           ],
           data.physical!.luts.sampler,
           () => {},
@@ -209,11 +210,12 @@ export function lowerZeroGeometryEnvironment(
     transmittance: physical
       ? imported("air T", (bindings) => bindings.physical!.luts.views.transmittance)
       : undefined,
-    scattering: physical
-      ? imported("air S", (bindings) => bindings.physical!.luts.views.scattering)
+    skyView: physical ? imported("air SkyView", () => state.atmosphereView.skyView) : undefined,
+    aerialPerspective: physical
+      ? imported("air Aerial", () => state.atmosphereView.aerialPerspective)
       : undefined,
-    higherOrder: physical
-      ? imported("air H", (bindings) => bindings.physical!.luts.views.higherOrderScattering)
+    multiScattering: physical
+      ? imported("air MS", (bindings) => bindings.physical!.luts.views.multiScattering)
       : undefined,
     width: state.width,
     height: state.height,

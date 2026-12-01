@@ -338,11 +338,11 @@ export function assertFrameProgramBindings(plan: FrameProgram, bindings: FramePr
     throw new Error("Frame Program VSM generation facts are stale");
   }
   if (bindings.environment !== null) {
-    if (bindings.environment.parameters.size < 64) {
+    if (bindings.environment.parameters.size < 176) {
       throw new Error("Frame Program environment parameter descriptor changed");
     }
     const views = bindings.environment.luts.views;
-    if (!views.transmittance || !views.scattering || !views.higherOrderScattering || !views.irradiance) {
+    if (!views.transmittance || !views.multiScattering || !views.worldSkyView || !views.irradiance) {
       throw new Error("Frame Program environment LUT publication is incomplete");
     }
   }

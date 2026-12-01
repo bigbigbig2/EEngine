@@ -31,7 +31,7 @@ fn cloud_prefix_value(page:u32,node:u32)->CloudOptics {
   return CloudOptics(vec3f(a,b.x),vec3f(b.y,c));
 }
 fn cloud_to_depth(pixel:vec2u,origin:vec3f,endpoint:vec3f,
-  trans:texture_2d<f32>,scattering:texture_3d<f32>,higher:texture_3d<f32>,s:sampler)->CloudOptics {
+  trans:texture_2d<f32>,scattering:texture_2d<f32>,higher:texture_2d<f32>,s:sampler)->CloudOptics {
   let scale=cloud_parameters.control.w*1000.0;
   let start=cloud_planet(origin,cloud_parameters);
   let delta=(endpoint-origin)*scale;let maximum=length(delta);
@@ -158,8 +158,8 @@ export class CloudView {
     const source = `${ATMOSPHERE_RUNTIME_WGSL}\n${cloudBindingsWgsl(0, 0).replace("@binding(6) var cloud_irradiance", "@binding(17) var cloud_irradiance")}\n${CLOUD_TRANSPORT_WGSL}\n${PACKED_CAMERA_TYPE.wgsl_declaration}
 @group(0) @binding(6) var<uniform> camera:CommandEncoder;
 @group(0) @binding(7) var air_t:texture_2d<f32>;
-@group(0) @binding(8) var air_s:texture_3d<f32>;
-@group(0) @binding(9) var air_h:texture_3d<f32>;
+@group(0) @binding(8) var air_s:texture_2d<f32>;
+@group(0) @binding(9) var air_h:texture_2d<f32>;
 @group(0) @binding(10) var air_sampler:sampler;
 @group(0) @binding(11) var depth:texture_depth_2d;
 @group(0) @binding(12) var output_l:texture_storage_2d<rgba16float,write>;
@@ -326,7 +326,7 @@ fn integrate_pixel(pixel: vec2u) {
     // Sampling a sky tail from the rounded surface point can also select the
     // opposite LUT horizon branch and create a bright tangent ring.
     if z == 0.0 && cloud_parameters.reserved.x > 0.0 && !(ground.x > 0.0 && ground.x <= 200000.0) {
-      let tail = atmosphere_sky_transport((origin + direction * previous_distance) * .001, direction, cloud_parameters.sun_scattering.xyz, air_t, air_s, air_h, air_sampler);
+      let tail = atmosphere_sky_transport_cloud((origin + direction * previous_distance) * .001, direction, cloud_parameters.sun_scattering.xyz, air_t, air_s, air_sampler);
       result = cloud_compose(result, CloudOptics(tail.luminance, tail.transmittance));
     } else if previous_distance < maximum {
       result = cloud_compose(result, cloud_air(origin + direction * previous_distance, origin + direction * maximum, air_t, air_s, air_h, air_sampler));
@@ -693,8 +693,10 @@ var<private> parallax_work: vec4u;
       "  let distance = max(high - low, 1e-5);",
       "  ray_work.y++;\n  let distance = max(high - low, 1e-5);"
     );
-    instrument("  let b = atmosphere_sample", "  ray_extra[1].z++;\n  let b = atmosphere_sample");
-    instrument("    a = atmosphere_sample", "    ray_extra[1].z++;\n    a = atmosphere_sample");
+    instrument(
+      "    let sun_trans = textureSampleLevel(trans, s, t_uv, 0.0).rgb;",
+      "    ray_extra[1].z++;\n    let sun_trans = textureSampleLevel(trans, s, t_uv, 0.0).rgb;"
+    );
     instrument(
       "      // Diagnostic anchor: one density cell, independent of optical splits.",
       "      ray_work.x++;"

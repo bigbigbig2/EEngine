@@ -213,8 +213,8 @@ ${cloudBindingsWgsl(1, 0)}
 ${CLOUD_TRANSPORT_WGSL}
 @group(0) @binding(0) var<storage, read_write> prefix_words: array<vec4f>;
 @group(1) @binding(7) var air_t: texture_2d<f32>;
-@group(1) @binding(8) var air_s: texture_3d<f32>;
-@group(1) @binding(9) var air_h: texture_3d<f32>;
+@group(1) @binding(8) var air_s: texture_2d<f32>;
+@group(1) @binding(9) var air_h: texture_2d<f32>;
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) id: vec3u) {
   let h = fog_header();
@@ -587,8 +587,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         entries: [
           ...cloudEntries(selection, 0).filter((entry) => [0, 1, 2, 3, 4, 5, 6, 31].includes(entry.binding)),
           { binding: 7, resource: environment.luts.views.transmittance },
-          { binding: 8, resource: environment.luts.views.scattering },
-          { binding: 9, resource: environment.luts.views.higherOrderScattering }
+          { binding: 8, resource: environment.atmosphereView?.skyView ?? environment.luts.views.worldSkyView },
+          { binding: 9, resource: environment.luts.views.multiScattering }
         ]
       })
     );

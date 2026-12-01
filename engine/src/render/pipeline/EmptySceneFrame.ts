@@ -58,7 +58,9 @@ export function renderEmptySceneFrame(
   batch.worlds.add(scene);
   const snapshot = batch.environmentSnapshots.get(scene)!;
   if (first) {
-    const generation = world.physical?.record(command.gpu_encoder, snapshot);
+    const generation = world.physical?.record(command.gpu_encoder, snapshot, (buffer, data) =>
+      command.writeBuffer(buffer, 0, data, 0, data.byteLength)
+    );
     batch.worldEnvironment.set(scene, generation);
     batch.aborts.push(() => {
       world.physical?.abortViews();
@@ -72,11 +74,6 @@ export function renderEmptySceneFrame(
         world.physical?.commit(generation, fence);
       }
     });
-    if (generation != null) {
-      world.physical!.writeParameters((buffer, data) =>
-        command.writeBuffer(buffer, 0, data, 0, data.byteLength)
-      );
-    }
   }
   const environment = ctx.environments.obtain(scene);
   if (first && (source === "authored" || scene.volumetrics.enabled)) {
@@ -101,6 +98,7 @@ export function renderEmptySceneFrame(
   gpuView.update(command);
   const camera = gpuView.gpu_camera_state;
   batch.aborts.push(() => {
+    state.atmosphereView.abort();
     state.nativeTaa.abort();
     state.fsr3.abort();
     state.seed.abort();
@@ -191,7 +189,11 @@ export function renderEmptySceneFrame(
       command,
       snapshot,
       [state.camera.worldMatrix[12]!, state.camera.worldMatrix[13]!, state.camera.worldMatrix[14]!],
-      false
+      false,
+      undefined,
+      false,
+      state.atmosphereView,
+      camera.view_projection_matrix_inverse
     ).clouds ?? null;
   const zeroBindings = {
     fog: zeroFog,
@@ -230,6 +232,7 @@ export function renderEmptySceneFrame(
   );
   command.encodeCompiledGraph(compiled, zeroBindings);
   batch.commits.push((fence) => {
+    state.atmosphereView.commit();
     if (policy === "native") {
       state.nativeTaa.commit(fence);
       state.fsr3.releaseHistory();

@@ -122,7 +122,7 @@ fn fog_sunlight(point: vec3f) -> vec3f {
 fn fog_skylight(point: vec3f) -> vec3f {
   let radius = clamp(length(point)*.001, ATMOSPHERE_BOTTOM_RADIUS, ATMOSPHERE_TOP_RADIUS);
   let cosine = dot(normalize(point), cloud_parameters.sun_scattering.xyz);
-  let uv = vec2f(atmosphere_unit_coord(cosine*.5+.5,64.0), atmosphere_unit_coord((radius-6360.0)/60.0,16.0));
+  let uv = vec2f(atmosphere_unit_coord(cosine*.5+.5,64.0), atmosphere_unit_coord((radius-ATMOSPHERE_BOTTOM_RADIUS)/(ATMOSPHERE_TOP_RADIUS-ATMOSPHERE_BOTTOM_RADIUS),16.0));
   return textureSampleLevel(cloud_irradiance, ${sampler}, uv, 0.0).rgb * ATMOSPHERE_SKY_RADIANCE_TO_LUMINANCE * ATMOSPHERE_LUMINANCE_SCALE * .5;
 }
 `;
@@ -511,7 +511,7 @@ fn fog_update_incident(point: vec3f, trans: texture_2d<f32>, s: sampler) {
   let sine = ATMOSPHERE_BOTTOM_RADIUS/radius;
   fog_incident_sun = cloud_parameters.irradiance_absorption.rgb * textureSampleLevel(trans,s,atmosphere_transmittance_uv(radius,cosine),0.0).rgb *
     smoothstep(-sine*.004675,sine*.004675,cosine+sqrt(max(1.0-sine*sine,0.0))) * vec3f(98242.786222,69954.398112,66475.012354)*ATMOSPHERE_LUMINANCE_SCALE;
-  let uv = vec2f(atmosphere_unit_coord(cosine*.5+.5,64.0),atmosphere_unit_coord((radius-6360.0)/60.0,16.0));
+  let uv = vec2f(atmosphere_unit_coord(cosine*.5+.5,64.0),atmosphere_unit_coord((radius-ATMOSPHERE_BOTTOM_RADIUS)/(ATMOSPHERE_TOP_RADIUS-ATMOSPHERE_BOTTOM_RADIUS),16.0));
   fog_incident_sky = textureSampleLevel(cloud_irradiance,s,uv,0.0).rgb*ATMOSPHERE_SKY_RADIANCE_TO_LUMINANCE*ATMOSPHERE_LUMINANCE_SCALE*.5;
 }
 
@@ -559,18 +559,18 @@ fn cloud_transport_intervals(origin: vec3f, direction: vec3f, maximum: f32) -> C
   }
   return result;
 }
-fn cloud_clear_air(start: vec3f, end: vec3f, trans: texture_2d<f32>, scattering: texture_3d<f32>,
-  higher: texture_3d<f32>, s: sampler) -> CloudOptics {
+fn cloud_clear_air(start: vec3f, end: vec3f, trans: texture_2d<f32>, sky_view: texture_2d<f32>,
+  multi_scat: texture_2d<f32>, s: sampler) -> CloudOptics {
   let p = cloud_parameters;
-  let result = atmosphere_to_point(start * .001, end * .001, p.sun_scattering.xyz, trans, scattering, higher, s);
+  let result = atmosphere_cloud_segment(start * .001, end * .001, p.sun_scattering.xyz, p.irradiance_absorption.rgb, trans, multi_scat, s);
   return CloudOptics(max(result.inscattering, vec3f(0.0)), clamp(result.transmittance, vec3f(0.0), vec3f(1.0)));
 }
 // All fog supports enter cloud_transport_intervals. Gaps and tails therefore
 // contain only clear atmosphere; never nest a second fog march inside the joint
 // integrator (this also prevents exponential driver inlining).
-fn cloud_air(start: vec3f, end: vec3f, trans: texture_2d<f32>, scattering: texture_3d<f32>,
-  higher: texture_3d<f32>, s: sampler) -> CloudOptics {
-  return cloud_clear_air(start,end,trans,scattering,higher,s);
+fn cloud_air(start: vec3f, end: vec3f, trans: texture_2d<f32>, sky_view: texture_2d<f32>,
+  multi_scat: texture_2d<f32>, s: sampler) -> CloudOptics {
+  return cloud_clear_air(start, end, trans, sky_view, multi_scat, s);
 }
 struct CloudRayState {
   optics: CloudOptics,
@@ -582,11 +582,6 @@ struct CloudRayState {
   skylight: vec3f,
   weighted_depth: f32,
   depth_weight: f32,
-  air_valid: bool,
-  air_distance: f32,
-  air_endpoint: AtmosphereScatteringSample,
-  air_transmission: vec3f,
-  air_ground: bool,
   cell_end: f32,
   cell_boundary: f32,
   cell_middle: f32,
@@ -611,48 +606,16 @@ fn cloud_ray_state(direction: vec3f) -> CloudRayState {
   return state;
 }
 fn cloud_update_air(state: ptr<function, CloudRayState>, origin: vec3f, direction: vec3f,
-  low: f32, high: f32, trans: texture_2d<f32>, scattering: texture_3d<f32>, higher: texture_3d<f32>, s: sampler) {
+  low: f32, high: f32, trans: texture_2d<f32>, sky_view: texture_2d<f32>, multi_scat: texture_2d<f32>, s: sampler) {
   let distance = max(high - low, 1e-5);
-  let start = (origin + direction * low) * .001;
-  let end = (origin + direction * high) * .001;
-  let r = length(start);
-  let re = atmosphere_clamp_radius(length(end));
-  let mu = dot(start, direction) / max(r, 1e-5);
-  let mus = dot(start, cloud_parameters.sun_scattering.xyz) / max(r, 1e-5);
-  let mue = dot(end, direction) / max(re, 1e-5);
-  let muse = dot(end, cloud_parameters.sun_scattering.xyz) / max(re, 1e-5);
-  let nu = dot(direction, cloud_parameters.sun_scattering.xyz);
-  // Ground intersection belongs to the complete ray. Reclassifying rounded
-  // macro endpoints near a tangent can alternate the two LUT hemispheres.
-  let ray_start = origin * .001;
-  let ground = atmosphere_ground(length(ray_start), dot(ray_start, direction) / length(ray_start));
-  var a: AtmosphereScatteringSample;
-  var transmission_start: vec3f;
-  if (*state).air_valid && abs((*state).air_distance - low) < .001 && (*state).air_ground == ground {
-    a = (*state).air_endpoint;
-    transmission_start = (*state).air_transmission;
-  } else {
-    a = atmosphere_sample(scattering, higher, s, r, mu, mus, nu, ground);
-    transmission_start = textureSampleLevel(trans, s, atmosphere_transmittance_uv(r, select(mu, -mu, ground)), 0.0).rgb;
-  }
-  let b = atmosphere_sample(scattering, higher, s, re, mue, muse, nu, ground);
-  let transmission_end = textureSampleLevel(trans, s, atmosphere_transmittance_uv(re, select(mue, -mue, ground)), 0.0).rgb;
-  let t = atmosphere_transmittance_ratio(transmission_start, transmission_end, r, mu, distance * .001, ground);
-  let mie = (a.mie - t * b.mie) * smoothstep(0.0, .01, mus);
-  let radiance = ((a.rayleigh - t * b.rayleigh) * atmosphere_rayleigh_phase(nu) + mie * atmosphere_mie_phase(.8, nu) + a.higher_order - t * b.higher_order) * ATMOSPHERE_SKY_RADIANCE_TO_LUMINANCE * ATMOSPHERE_LUMINANCE_SCALE;
-  let air = CloudOptics(max(radiance, vec3f(0.0)), clamp(t, vec3f(0.0), vec3f(1.0)));
-  (*state).air_valid = true;
-  (*state).air_distance = high;
-  (*state).air_endpoint = b;
-  (*state).air_transmission = transmission_end;
-  (*state).air_ground = ground;
+  let p = cloud_parameters;
+  let air = cloud_clear_air(origin + direction * low, origin + direction * high, trans, sky_view, multi_scat, s);
 
   (*state).sigma_air = -log(max(air.transmittance, vec3f(1e-20))) / distance;
   (*state).air_source = select(air.luminance / distance,
     air.luminance * (*state).sigma_air / max(1.0 - air.transmittance, vec3f(1e-20)), (*state).sigma_air > vec3f(1e-7));
   (*state).air_end = high;
   let point = origin + direction * (.5 * (low + high));
-  let p = cloud_parameters;
   let radius = clamp(length(point) * .001, ATMOSPHERE_BOTTOM_RADIUS, ATMOSPHERE_TOP_RADIUS);
   let cosine = dot(normalize(point), p.sun_scattering.xyz);
   let horizon_sin = ATMOSPHERE_BOTTOM_RADIUS / radius;
@@ -660,7 +623,7 @@ fn cloud_update_air(state: ptr<function, CloudRayState>, origin: vec3f, directio
   (*state).sunlight = p.irradiance_absorption.rgb * textureSampleLevel(trans, s, atmosphere_transmittance_uv(radius, cosine), 0.0).rgb *
     smoothstep(-horizon_sin * .004675, horizon_sin * .004675, cosine - horizon_cos) *
     vec3f(98242.786222, 69954.398112, 66475.012354) * ATMOSPHERE_LUMINANCE_SCALE;
-  let uv = vec2f(atmosphere_unit_coord(cosine * .5 + .5, 64.0), atmosphere_unit_coord((radius - 6360.0) / 60.0, 16.0));
+  let uv = vec2f(atmosphere_unit_coord(cosine * .5 + .5, 64.0), atmosphere_unit_coord((radius - ATMOSPHERE_BOTTOM_RADIUS) / (ATMOSPHERE_TOP_RADIUS - ATMOSPHERE_BOTTOM_RADIUS), 16.0));
   (*state).skylight = textureSampleLevel(cloud_irradiance, s, uv, 0.0).rgb *
     ATMOSPHERE_SKY_RADIANCE_TO_LUMINANCE * ATMOSPHERE_LUMINANCE_SCALE * 6.283185307179586;
 }
@@ -668,13 +631,13 @@ fn cloud_update_air(state: ptr<function, CloudRayState>, origin: vec3f, directio
 // Density/source cells are independent; this intentionally trades sub-macro
 // atmospheric variation for bounded LUT work. No adaptive trial tree.
 fn cloud_select_air(state: ptr<function, CloudRayState>, origin: vec3f, direction: vec3f,
-  low: f32, limit: f32, trans: texture_2d<f32>, scattering: texture_3d<f32>, higher: texture_3d<f32>, s: sampler) {
+  low: f32, limit: f32, trans: texture_2d<f32>, sky_view: texture_2d<f32>, multi_scat: texture_2d<f32>, s: sampler) {
   let radial = abs(dot(normalize(origin + direction * low), direction));
   let width = min(1600.0, max(200.0, 200.0 / max(radial, .125)));
   let high = min(limit, low + width);
   let needs_refinement = false;
   // Diagnostic anchor: every attempted candidate includes both endpoints.
-  cloud_update_air(state, origin, direction, low, high, trans, scattering, higher, s);
+  cloud_update_air(state, origin, direction, low, high, trans, sky_view, multi_scat, s);
   // Diagnostic anchor: accepted macro; unconverged leaves remain explicit.
 }
 // View-ray march controls. Other integrators (IBL, fog, shadows, endpoints)
@@ -707,7 +670,7 @@ fn cloud_next_boundary(origin: vec3f, direction: vec3f, low: f32, high: f32) -> 
 }
 fn cloud_advance_limit(state: ptr<function, CloudRayState>, origin: vec3f, direction: vec3f,
   low: f32, high: f32, domain_end: f32, minimum_step: f32, footprint: f32,
-  trans: texture_2d<f32>, scattering: texture_3d<f32>, higher: texture_3d<f32>, s: sampler) {
+  trans: texture_2d<f32>, scattering: texture_2d<f32>, higher: texture_2d<f32>, s: sampler) {
   var distance = low;
   var clear_start = low;
   var clear_pending = false;
@@ -823,17 +786,17 @@ fn cloud_advance_limit(state: ptr<function, CloudRayState>, origin: vec3f, direc
   }
 }
 fn cloud_advance(state: ptr<function, CloudRayState>, origin: vec3f, direction: vec3f, low: f32, high: f32,
-  minimum_step: f32, footprint: f32, trans: texture_2d<f32>, scattering: texture_3d<f32>, higher: texture_3d<f32>, s: sampler) {
+  minimum_step: f32, footprint: f32, trans: texture_2d<f32>, scattering: texture_2d<f32>, higher: texture_2d<f32>, s: sampler) {
   cloud_advance_limit(state, origin, direction, low, high, high, minimum_step, footprint, trans, scattering, higher, s);
 }
 fn cloud_integrate_span(origin: vec3f, direction: vec3f, low: f32, high: f32, steps: u32,
-  trans: texture_2d<f32>, scattering: texture_3d<f32>, higher: texture_3d<f32>, s: sampler) -> CloudOptics {
+  trans: texture_2d<f32>, scattering: texture_2d<f32>, higher: texture_2d<f32>, s: sampler) -> CloudOptics {
   var state = cloud_ray_state(direction);
   cloud_advance(&state, origin, direction, low, high, (high - low) / f32(max(steps, 1u)), 0.0, trans, scattering, higher, s);
   return state.optics;
 }
 fn cloud_segment_footprint(origin: vec3f, direction: vec3f, maximum: f32, footprint: f32,
-  trans: texture_2d<f32>, scattering: texture_3d<f32>, higher: texture_3d<f32>, s: sampler) -> CloudOptics {
+  trans: texture_2d<f32>, scattering: texture_2d<f32>, higher: texture_2d<f32>, s: sampler) -> CloudOptics {
   let intervals = cloud_transport_intervals(origin, direction, min(maximum, 200000.0));
   var state = cloud_ray_state(direction);
   var last = 0.0;
@@ -848,7 +811,7 @@ fn cloud_segment_footprint(origin: vec3f, direction: vec3f, maximum: f32, footpr
   return cloud_compose(state.optics, cloud_air(origin + direction * last, origin + direction * maximum, trans, scattering, higher, s));
 }
 fn cloud_segment(origin: vec3f, direction: vec3f, maximum: f32,
-  trans: texture_2d<f32>, scattering: texture_3d<f32>, higher: texture_3d<f32>, s: sampler) -> CloudOptics {
+  trans: texture_2d<f32>, scattering: texture_2d<f32>, higher: texture_2d<f32>, s: sampler) -> CloudOptics {
   return cloud_segment_footprint(origin, direction, maximum, 0.0, trans, scattering, higher, s);
 }
 fn cloud_checkpoint_distance(intervals: CloudIntervals, index: u32) -> f32 {

@@ -378,8 +378,8 @@ export class SssrRuntime {
           { binding: 20, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } },
           uniform(8),
           sampled(9),
-          sampled(10, "float", "3d"),
-          sampled(11, "float", "3d"),
+          sampled(10, "float", "2d"),
+          sampled(11, "float", "2d"),
           { binding: 12, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } }
         ],
         true
@@ -399,8 +399,8 @@ export class SssrRuntime {
           { binding: 20, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } },
           uniform(8),
           sampled(9),
-          sampled(10, "float", "3d"),
-          sampled(11, "float", "3d"),
+          sampled(10, "float", "2d"),
+          sampled(11, "float", "2d"),
           { binding: 12, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } },
           ...cloudLayoutEntries(13, 4, true),
           storage(34, false),
@@ -999,8 +999,8 @@ export class SssrRuntime {
             ? ([
                 [8, { buffer: input.atmosphere.parameters }],
                 [9, input.atmosphere.luts.views.transmittance],
-                [10, input.atmosphere.luts.views.scattering],
-                [11, input.atmosphere.luts.views.higherOrderScattering],
+                [10, input.atmosphere.atmosphereView?.skyView ?? input.atmosphere.luts.views.worldSkyView],
+                [11, input.atmosphere.luts.views.multiScattering],
                 [12, input.atmosphere.luts.sampler]
               ] as const)
             : [])

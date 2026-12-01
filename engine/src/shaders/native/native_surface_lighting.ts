@@ -1,15 +1,20 @@
 import { GPU_INSTANCE_FLAGS } from "../../gpu/GpuInstanceAbi.js";
+import { PHYSICAL_ATMOSPHERE_UNIFORM_BYTES } from "../../render/environment/PhysicalEnvironmentState.js";
 import { atmosphereRuntimeWgsl } from "../atmosphere/runtime.js";
 import { cloudBindingsWgsl } from "../clouds.js";
 
 export interface NativeSurfacePhysicalSunProvider {
-  /** PhysicalEnvironmentRuntime.parameters; the existing 64-byte uniform. */
+  /** PhysicalEnvironmentRuntime.parameters; the shared 176-byte uniform. */
   readonly parameters: GPUBuffer;
 }
 
 export function nativeSurfacePhysicalSunLayoutEntries(): GPUBindGroupLayoutEntry[] {
   return [
-    { binding: 12, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform", minBindingSize: 64 } },
+    {
+      binding: 12,
+      visibility: GPUShaderStage.COMPUTE,
+      buffer: { type: "uniform", minBindingSize: PHYSICAL_ATMOSPHERE_UNIFORM_BYTES },
+    },
   ];
 }
 

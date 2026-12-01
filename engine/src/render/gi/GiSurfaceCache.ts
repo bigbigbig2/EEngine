@@ -107,8 +107,7 @@ function environmentLayout(device: GPUDevice, physical: boolean): GPUBindGroupLa
     entries.push(
       { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
       { binding: 4, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float", viewDimension: "2d" } },
-      { binding: 5, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float", viewDimension: "3d" } },
-      { binding: 6, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float", viewDimension: "3d" } },
+      { binding: 5, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float", viewDimension: "2d" } },
       { binding: 7, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } },
     );
   }
@@ -443,8 +442,7 @@ export class GiSurfaceCache extends GiGpuOwner {
       return device.createBindGroup({ layout: pipeline.getBindGroupLayout(2), entries: [
         { binding: 3, resource: { buffer: p.parameters } },
         { binding: 4, resource: p.luts.views.transmittance },
-        { binding: 5, resource: p.luts.views.scattering },
-        { binding: 6, resource: p.luts.views.higherOrderScattering },
+        { binding: 5, resource: p.luts.views.worldSkyView },
         { binding: 7, resource: p.luts.sampler },
       ] });
     }

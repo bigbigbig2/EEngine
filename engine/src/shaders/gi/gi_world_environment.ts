@@ -1,21 +1,21 @@
 import { NATIVE_ENVIRONMENT_SAMPLE_WGSL } from "../native/native_environment_sample.js";
 import { atmosphereRuntimeWgsl } from "../atmosphere/runtime.js";
 
-/** Environment group of the B1 World field passes (GiWorldField binds group 2). */
+/** Environment group of the GI world/screen passes (binds group 2).
+ * W1 Hillaire 4-LUT replaces 2x 3D textures (scattering + higherOrder) with a single 2D skyView. */
 export const GI_WORLD_ENVIRONMENT_BINDINGS = Object.freeze({
   group: 2,
   environment: 2,
   atmosphere: 3,
   transmittance: 4,
-  scattering: 5,
-  higherOrder: 6,
-  atmosphereSampler: 7
+  skyView: 5,
+  atmosphereSampler: 7,
 });
 
 const B = GI_WORLD_ENVIRONMENT_BINDINGS;
 
-/** Environment radiance for World field rays that Miss (leave the leased scene): the
- * physical sky through the shared atmosphere LUTs, or the raw octahedral map. */
+/** Environment radiance for GI rays that Miss (leave the leased scene): the
+ * physical sky through Hillaire 2D Transmittance + SkyView LUTs, or the raw octahedral map. */
 export function giWorldEnvironmentWgsl(physical: boolean): string {
   const atmosphereBindings = physical
     ? /* wgsl */ `
@@ -25,11 +25,8 @@ var<uniform> atmosphere: PhysicalEnvironmentParameters;
 @group(${B.group}) @binding(${B.transmittance})
 var transmittance: texture_2d<f32>;
 
-@group(${B.group}) @binding(${B.scattering})
-var scattering: texture_3d<f32>;
-
-@group(${B.group}) @binding(${B.higherOrder})
-var higher_order: texture_3d<f32>;
+@group(${B.group}) @binding(${B.skyView})
+var sky_view: texture_2d<f32>;
 
 @group(${B.group}) @binding(${B.atmosphereSampler})
 var atmosphere_sampler: sampler;
@@ -37,9 +34,15 @@ var atmosphere_sampler: sampler;
     : "";
   const environment = physical
     ? /* wgsl */ `
-  let planet = atmosphere_world_to_planet(position, atmosphere.world_to_unit);
-  let value = atmosphere_sky(planet, direction, normalize(atmosphere.sun_direction_world),
-    transmittance, scattering, higher_order, atmosphere_sampler) * atmosphere.sky_luminance_scale;
+  let planet = atmosphere_world_to_planet_radius(position, atmosphere.world_to_unit, atmosphere.bottom_radius);
+  let value = atmosphere_sky_radiance_lut(
+    planet,
+    direction,
+    atmosphere,
+    transmittance,
+    sky_view,
+    atmosphere_sampler
+  ) * atmosphere.sky_luminance_scale;
   // Surface sky-light scale, shared with the baked sky IBL so GI sky rays and the
   // IBL fallback see the same sky energy (the visible sky is unscaled).
   return value * atmosphere.sky_ibl_scale;`
