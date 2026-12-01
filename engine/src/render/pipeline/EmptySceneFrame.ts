@@ -87,7 +87,9 @@ export function renderEmptySceneFrame(
     outputHeight: state.outputHeight,
     fsr3Enabled: ctx.fsr3Enabled && descriptor.options.temporal !== false
   });
-  const sourceKey = `${scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled}/${source}/${scene.lights.version}/${scene.physical_environment.solarEnabled}/${scene.physical_environment.aerialPerspectiveEnabled}`;
+  const cloudsEnabled = scene.physical_environment.weather.snapshot().enabled;
+  const fogEnabled = scene.volumetrics.enabled;
+  const sourceKey = `${cloudsEnabled}/${fogEnabled}/${source}/${scene.lights.version}/${scene.physical_environment.solarEnabled}/${scene.physical_environment.aerialPerspectiveEnabled}`;
   if (state.historyRuntime !== null || state.environmentSourceKey !== sourceKey) {
     state.invalidate();
   }
@@ -99,13 +101,13 @@ export function renderEmptySceneFrame(
   const camera = gpuView.gpu_camera_state;
   batch.aborts.push(() => {
     state.atmosphereView.abort();
+    state.fog.abort();
     state.nativeTaa.abort();
     state.fsr3.abort();
     state.seed.abort();
     state.exposure.abort();
   });
-  const zeroClouds =
-    scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled;
+  const zeroClouds = cloudsEnabled;
   const zeroInlineClassify = policy === "native" && !zeroClouds;
   state.seed.prepare(
     state.width,
@@ -179,10 +181,14 @@ export function renderEmptySceneFrame(
     command,
     scene,
     state.camera,
-    state.width,
-    state.height,
     zeroLocal,
-    batch.mediaSnapshots.get(scene)!
+    batch.mediaSnapshots.get(scene)!,
+    {
+      viewProjection: camera.viewProjectionMatrix,
+      inverseViewProjection: camera.view_projection_matrix_inverse,
+      frameIndex: ctx.frameCount,
+      resetHistory: state.resetPending
+    }
   );
   const zeroSelection =
     world.physical?.selectView(
@@ -202,13 +208,12 @@ export function renderEmptySceneFrame(
     camera: camera.buffer,
     physical: world.physical,
     cloudView: state.clouds,
-    cloudSelection:
-      zeroSelection && zeroFog ? { ...zeroSelection, fogBuffer: zeroFog.buffer } : zeroSelection,
+    cloudSelection: cloudsEnabled ? zeroSelection : null,
     authored: source === "authored" ? environment.lights.authoredIbl.backgroundTexture : null,
     output: ctx.observationOutput(observation, batch).createView(),
     settings: { source, exposure: ctx.authoredBackgroundExposure, blur: ctx.authoredBackgroundBlur }
   };
-  const graphKey = `zero/${scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled}/${descriptor.id}/${state.identity}/${world.identity}/${state.width}/${state.height}/${state.outputWidth}/${state.outputHeight}/${state.format}/${source}/${policy}/${ctx.bloomEnabled}`;
+  const graphKey = `zero/${cloudsEnabled}/${fogEnabled}/${descriptor.id}/${state.identity}/${world.identity}/${state.width}/${state.height}/${state.outputWidth}/${state.outputHeight}/${state.format}/${source}/${policy}/${ctx.bloomEnabled}`;
   const compiled = ctx.graphCache.getOrCreate(
     graphKey,
     () => {
@@ -254,11 +259,14 @@ export function renderEmptySceneFrame(
     state.ao.releaseHistory();
     state.surface.releaseFrameResources();
     state.transparency.releaseFrameResources(fence);
-    if (!(scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled))
+    if (!cloudsEnabled)
       state.clouds.release(fence);
-    if (!scene.volumetrics.enabled) {
+    if (fogEnabled) {
+      state.fog.commit(fence);
+    } else {
       state.fog.release(fence);
     }
+    state.lightShafts.releaseTextures();
     state.localLights.releaseFrameResources();
     state.lighting.releaseFrameResources();
     ctx.retireReflections(fence, state);

@@ -1,4 +1,3 @@
-import { cloudLayoutEntries, cloudEntries } from "../environment/CloudResources.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
@@ -68,6 +67,7 @@ export interface SssrFrameInput {
   readonly opaqueRadiance: GPUTexture;
   readonly environment: GPUTexture;
   readonly atmosphere?: import("../environment/PhysicalEnvironmentRuntime.js").PhysicalEnvironmentView | null;
+  readonly fog?: import("../environment/FogView.js").FogFrame | null;
   readonly seed: GPUTexture;
   readonly response: GPUTexture;
   readonly identity: GPUTexture;
@@ -402,9 +402,8 @@ export class SssrRuntime {
           sampled(10, "float", "2d"),
           sampled(11, "float", "2d"),
           { binding: 12, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } },
-          ...cloudLayoutEntries(13, 4, true),
-          storage(34, false),
-          sampled(19)
+          uniform(13),
+          sampled(14, "float", "2d")
         ],
         true
       ],
@@ -974,9 +973,10 @@ export class SssrRuntime {
         );
         // The nearest pyramid is the shared FrameProgram `nearest-depth` product.
       }
+      const useFogIntersect = Boolean(input.atmosphere && input.fog?.enabled);
       this.dispatchCommon(
         encoder,
-        input.atmosphere?.clouds ? "intersectCloud" : input.atmosphere ? "intersectAir" : "intersect",
+        useFogIntersect ? "intersectCloud" : input.atmosphere ? "intersectAir" : "intersect",
         common,
         [
           [0, { buffer: set.rays }],
@@ -988,12 +988,11 @@ export class SssrRuntime {
           [6, this.view(set.rayLength)],
           [7, debug],
           [20, this.environmentSampler],
-          ...(input.atmosphere?.clouds
-            ? [
-                ...cloudEntries(input.atmosphere.clouds, 13, true),
-                { binding: 34, resource: { buffer: input.atmosphere.clouds.fogBuffer } },
-                { binding: 19, resource: input.atmosphere.clouds.irradiance }
-              ].map((entry) => [entry.binding, entry.resource] as const)
+          ...(useFogIntersect && input.atmosphere && input.fog
+            ? ([
+                [13, { buffer: input.fog.parametersBuffer }],
+                [14, input.atmosphere.luts.views.irradiance]
+              ] as const)
             : []),
           ...(input.atmosphere
             ? ([

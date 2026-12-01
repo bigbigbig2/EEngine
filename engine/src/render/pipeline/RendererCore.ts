@@ -1,4 +1,5 @@
 import { CLOUD_VIEW_DIVISOR_DEFAULT } from "../environment/PhysicalWeather.js";
+import { resolveAtmosphereOpticalProfile } from "../environment/PhysicalEnvironmentState.js";
 import { lowerZeroGeometryEnvironment } from "../program/ZeroGeometryEnvironment.js";
 import { AO_PROFILES, ambientOcclusionConsumer } from "../ao/AmbientOcclusionSettings.js";
 import { RendererDevToolsPort } from "../../devtools/RendererDevToolsPort.js";
@@ -305,7 +306,10 @@ export class Renderer {
     // actual publication dependency because it prepares caster classes here.
     const revision = fullUpgrade ? native.fullUpgradeRevision ?? native.revision : native.revision;
     const nativeProfile = `${shadow ? `${native.identity}/${revision}` : String(publication.bins.length === 0)}/${publication.opaqueDirectionalProfiles.map((profile) => `${profile.filter}/${profile.clouds}`).join(",")}`;
-    const key = `cloudgrid-${scene.physical_environment.weather.snapshot().viewDivisor ?? CLOUD_VIEW_DIVISOR_DEFAULT}/${scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled}/${scene.physical_environment.source}/${native.hasTransparency}/${scene.volumetrics.enabled}/${this.weatherDiagnosticsEnabled()}/${world.identity}/${nativeProfile}/${state.format}/${state.width}x${state.height}/${lit}/${shadow}/${this._vsmSettings.dirtyPageBudget}/${aoEnabled ? `${ao.mode}` : "off"}/${policy}/${this.bloom_enabled}/${debug}/${reflectionEnabled}/gi-${globalIllumination}/${compact}/${this.packed_visibility_hzb_enabled}/${this.packed_visibility_current_hzb_late_recheck_enabled}/${Boolean(scene.lights.environment)}/native/${lightRecords}/${localLightRecords}/visibility-${visibilityDiagnostics}`;
+    const cloudsEnabled = scene.physical_environment.weather.snapshot().enabled;
+    const fogEnabled = scene.volumetrics.enabled;
+    const lightShaftsEnabled = world.physical !== null && scene.volumetrics.lightShaftsEnabled;
+    const key = `cloudgrid-${scene.physical_environment.weather.snapshot().viewDivisor ?? CLOUD_VIEW_DIVISOR_DEFAULT}/${cloudsEnabled}/${fogEnabled}/${lightShaftsEnabled}/${scene.volumetrics.heightFog.shadows}/${scene.volumetrics.heightFog.localLighting}/${scene.physical_environment.source}/${native.hasTransparency}/${this.weatherDiagnosticsEnabled()}/${world.identity}/${nativeProfile}/${state.format}/${state.width}x${state.height}/${lit}/${shadow}/${this._vsmSettings.dirtyPageBudget}/${aoEnabled ? `${ao.mode}` : "off"}/${policy}/${this.bloom_enabled}/${debug}/${reflectionEnabled}/gi-${globalIllumination}/${compact}/${this.packed_visibility_hzb_enabled}/${this.packed_visibility_current_hzb_late_recheck_enabled}/${Boolean(scene.lights.environment)}/native/${lightRecords}/${localLightRecords}/visibility-${visibilityDiagnostics}`;
     const profileKey = `${bootstrap}/${runtime.hierarchyMaxDepth}/${key}`;
     let readiness = this.scenePipelineReadiness.get(state);
     if (!readiness) {
@@ -363,8 +367,7 @@ export class Renderer {
       if (reflectionEnabled && state.reflection) {
         jobs.push(
           state.reflection.prepareOpticalProfile(
-            world.physical &&
-              (scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled)
+            world.physical && fogEnabled
               ? "cloud"
               : world.physical
                 ? "air"
@@ -398,12 +401,10 @@ export class Renderer {
         this._environmentResolve.preparePipelines({
           physical: world.physical !== null,
           oit: native.hasTransparency,
-          masks:
-            policy !== "bypass" &&
-            (native.hasTransparency ||
-              scene.physical_environment.weather.snapshot().enabled ||
-              scene.volumetrics.enabled),
-          clouds: scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled,
+          masks: policy !== "bypass" && (native.hasTransparency || cloudsEnabled),
+          clouds: cloudsEnabled,
+          fog: world.physical !== null && fogEnabled,
+          lightShafts: lightShaftsEnabled,
           diagnostic: this.weatherDiagnosticsEnabled()
         })
       );
@@ -419,17 +420,23 @@ export class Renderer {
         }
         jobs.push(state.transparency.preparePipelines());
       }
-      if (
-        world.physical &&
-        (scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled)
-      ) {
+      if (world.physical && cloudsEnabled) {
         jobs.push(
           world.physical.clouds.prepare(),
           world.physical.ibl.prepareCloudPipelines(),
-          state.clouds.prepare(this.weatherDiagnosticsEnabled()),
-          state.cloudDemand.prepare(),
-          ...(scene.volumetrics.enabled ? [state.fog.prepare()] : [])
+          state.clouds.prepare(this.weatherDiagnosticsEnabled())
         );
+      }
+      if (world.physical && fogEnabled) {
+        jobs.push(
+          state.fog.prepare({
+            shadows: shadow && scene.volumetrics.heightFog.shadows,
+            localLights: scene.volumetrics.heightFog.localLighting
+          })
+        );
+      }
+      if (lightShaftsEnabled) {
+        jobs.push(state.lightShafts.preparePipelines());
       }
       if (world.physical) {
         jobs.push(world.physical.preparePipelines(!bootstrap), state.atmosphereView.preparePipelines());
@@ -1030,10 +1037,11 @@ export class Renderer {
         const nativeReady = this.prepareNativeScenePipelines(
           handle,
           command,
-          owner.scene.physical_environment.weather.snapshot().enabled || owner.scene.volumetrics.enabled,
+          owner.scene.physical_environment.weather.snapshot().enabled,
           candidate.source.materials.some((material) => !material.is_unlit) &&
             this.sceneHasDirectLights(owner.scene),
-          bootstrapFirstFrame
+          bootstrapFirstFrame,
+          owner.scene.volumetrics.enabled
         );
         void nativeReady.catch(() => undefined);
         const contentReady = this.waitForPublicationContent(owner, epoch, frameOwned);
@@ -2059,7 +2067,7 @@ export class Renderer {
       this._graphics.resource_accounting,
       physical &&
         scene &&
-        (scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled)
+        scene.volumetrics.enabled
         ? "cloud"
         : physical && scene && scene.physical_environment.source === "physical"
           ? "air"
@@ -2091,7 +2099,8 @@ export class Renderer {
     command: GPUCommandContext,
     clouds: boolean,
     localLights: boolean,
-    bootstrapFirstFrame: boolean
+    bootstrapFirstFrame: boolean,
+    fog = false
   ): Promise<void> {
     const world = this._graphics.render_world;
     const runtime = world.previewStagedRuntime(handle);
@@ -2109,7 +2118,8 @@ export class Renderer {
         this._vsmSettings.filterMode,
         ambientOcclusionConsumer(this._ambientOcclusionSettings),
         clouds,
-        bootstrapFirstFrame
+        bootstrapFirstFrame,
+        fog
       );
       await this.imagePreparationTail;
       await this.drainImagePreparation();
@@ -3347,7 +3357,9 @@ export class Renderer {
     const runtime = this._graphics.render_world_if_created?.runtime(scene);
     if (!runtime) {
       const source = scene.physical_environment.source;
-      const key = `empty/cloudgrid-${scene.physical_environment.weather.snapshot().viewDivisor ?? CLOUD_VIEW_DIVISOR_DEFAULT}/${scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled}/${world.identity}/${state.format}/${state.width}/${state.height}/${state.outputWidth}/${state.outputHeight}/${source}/${this.fsr3_enabled}/${this.bloom_enabled}/fog-${scene.volumetrics.enabled}/${scene.volumetrics.heightFog.localLighting}/weatherDiagnostics-${this.weatherDiagnosticsEnabled()}`;
+      const clouds = scene.physical_environment.weather.snapshot().enabled;
+      const fog = scene.volumetrics.enabled;
+      const key = `empty/cloudgrid-${scene.physical_environment.weather.snapshot().viewDivisor ?? CLOUD_VIEW_DIVISOR_DEFAULT}/${clouds}/${world.identity}/${state.format}/${state.width}/${state.height}/${state.outputWidth}/${state.outputHeight}/${source}/${this.fsr3_enabled}/${this.bloom_enabled}/fog-${fog}/${scene.volumetrics.heightFog.localLighting}/weatherDiagnostics-${this.weatherDiagnosticsEnabled()}`;
       let entry = this.pipelineReadiness.get(state);
       if (entry?.key !== key) {
         entry = { key, ready: false, error: undefined as unknown };
@@ -3360,29 +3372,33 @@ export class Renderer {
           state.exposure.preparePipelines(),
           this.presentFor(state.format).preparePipelines(false)
         ];
-        if (scene.volumetrics.enabled && scene.volumetrics.heightFog.localLighting) {
+        if (fog && scene.volumetrics.heightFog.localLighting) {
           jobs.push(state.localLights.ready);
         }
-        const clouds = scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled;
         jobs.push(
           this._environmentResolve.preparePipelines({
             physical: world.physical !== null,
             oit: false,
             masks: this.fsr3_enabled && observation.view.options.temporal !== false && clouds,
             clouds,
+            fog: world.physical !== null && fog,
+            lightShafts: false,
             diagnostic: this.weatherDiagnosticsEnabled()
           })
         );
-        if (
-          world.physical &&
-          (scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled)
-        ) {
+        if (world.physical && clouds) {
           jobs.push(
             world.physical.clouds.prepare(),
             world.physical.ibl.prepareCloudPipelines(),
-            state.clouds.prepare(this.weatherDiagnosticsEnabled()),
-            state.cloudDemand.prepare(),
-            ...(scene.volumetrics.enabled ? [state.fog.prepare()] : [])
+            state.clouds.prepare(this.weatherDiagnosticsEnabled())
+          );
+        }
+        if (world.physical && fog) {
+          jobs.push(
+            state.fog.prepare({
+              shadows: false,
+              localLights: scene.volumetrics.heightFog.localLighting
+            })
           );
         }
         if (world.physical) {
@@ -3417,9 +3433,8 @@ export class Renderer {
     }
     // Resolve all requested profiles before allowing a material snapshot to prepare.
     runtime.nativeMaterials!.setSurfaceDiagnostic(nativeSurfaceDebugMode(this._render_debug_view) !== 0);
-    runtime.nativeMaterials!.setCloudProfile(
-      scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled
-    );
+    runtime.nativeMaterials!.setCloudProfile(scene.physical_environment.weather.snapshot().enabled);
+    runtime.nativeMaterials!.setFogProfile(scene.volumetrics.enabled);
     runtime.nativeMaterials!.setLocalLights(
       runtime.nativeMaterials!.hasLit && this.sceneHasDirectLights(scene)
     );
@@ -3683,7 +3698,10 @@ export class Renderer {
         batch.devicePrepared.add(streaming);
       }
       command.diagnostics?.add(RendererMetric.PublishedGeometryPages, publishedGeometryPages);
-      const environmentSourceKey = `${scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled}/${scene.physical_environment.source}/${scene.physical_environment.solarEnabled}/${scene.physical_environment.aerialPerspectiveEnabled}`;
+      const cloudsEnabled = scene.physical_environment.weather.snapshot().enabled;
+      const fogEnabled = scene.volumetrics.enabled;
+      const lightShaftsEnabled = world.physical !== null && scene.volumetrics.lightShaftsEnabled;
+      const environmentSourceKey = `${cloudsEnabled}/${fogEnabled}/${lightShaftsEnabled}/${scene.physical_environment.source}/${scene.physical_environment.solarEnabled}/${scene.physical_environment.aerialPerspectiveEnabled}`;
       if (state.environmentSourceKey !== environmentSourceKey) {
         state.invalidate();
         state.reflection?.invalidate();
@@ -4047,8 +4065,7 @@ export class Renderer {
         !identityHistory.readValid || cameraCut || cameraChanged
       );
       const hasTransparency = runtime.nativeMaterials?.hasTransparency ?? false;
-      const hasClouds =
-        scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled;
+      const hasClouds = cloudsEnabled;
       const inlineTemporalClassify = frameUsesInlineTemporalClassification({
         internalWidth: width,
         internalHeight: height,
@@ -4215,23 +4232,17 @@ export class Renderer {
         command,
         scene,
         camera,
-        width,
-        height,
         localLightWork,
         batch.mediaSnapshots.get(scene)!,
-        finalPixelLighting?.plan.descriptorCount ?? 1
+        {
+          viewProjection: view.gpu_camera_state.viewProjectionMatrix,
+          inverseViewProjection: view.gpu_camera_state.view_projection_matrix_inverse,
+          frameIndex,
+          resetHistory: cameraCut || cameraChanged || state.resetPending
+        }
       );
-      const frameEnvironment =
-        environmentView && fogFrame && environmentView.clouds
-          ? {
-              ...environmentView,
-              clouds: {
-                ...environmentView.clouds,
-                fogBuffer: fogFrame.buffer,
-                fogShadow: vsmEnabled ? world.vsm!.atlasDepthView! : environmentView.clouds.fogShadow
-              }
-            }
-          : environmentView;
+      batch.aborts.push(() => state.fog.abort());
+      const frameEnvironment = environmentView;
       const graphBindings: SceneFrameBindings = {
         kind: "scene",
         diagnosticsCounterBuffer: this._instrumentation.counterBuffer ?? runtime.counterSink,
@@ -4284,8 +4295,10 @@ export class Renderer {
         environment: frameEnvironment,
         fog: fogFrame,
         fogOwner: state.fog,
+        lightShaftsOwner: state.lightShafts,
+        lightShaftsSettings: scene.volumetrics.lightShafts,
+        environmentSnapshot: batch.environmentSnapshots.get(scene)!,
         clouds: state.clouds,
-        cloudDemand: state.cloudDemand,
         vsm: world.vsm,
         vsmFrame:
           vsmPreview === null
@@ -4341,8 +4354,9 @@ export class Renderer {
             : "off",
         shadowProfile: vsmEnabled ? world.vsm!.profile : hasLit ? "shadow-disabled" : "off",
         physicalEnvironment: world.physical !== null,
-        clouds: scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled,
-        fog: scene.volumetrics.enabled,
+        clouds: cloudsEnabled,
+        fog: fogEnabled,
+        lightShafts: lightShaftsEnabled,
         environmentSource,
         fsr3Enabled: this.fsr3_enabled && descriptor.options.temporal !== false,
         bloomEnabled: this.bloom_enabled,
@@ -4499,10 +4513,15 @@ export class Renderer {
           state.lighting.releaseFrameResources();
         }
         state.environmentSourceKey = environmentSourceKey;
-        if (!(scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled))
+        if (!cloudsEnabled)
           state.clouds.release(command.gpuDone);
-        if (!scene.volumetrics.enabled) {
+        if (fogEnabled) {
+          state.fog.commit(command.gpuDone);
+        } else {
           state.fog.release(command.gpuDone);
+        }
+        if (!lightShaftsEnabled) {
+          state.lightShafts.releaseTextures();
         }
         state.exposure.commit(command.gpuDone);
         state.temporal.commit(sampleIndex);
@@ -4703,10 +4722,29 @@ export class Renderer {
       // Admission precedes any LUT/IBL candidate creation or scene encoding.
       for (const scene of new Set(observations.map((observation) => observation.scene))) {
         batch.mediaSnapshots.set(scene, scene.volumetrics.snapshot());
-        batch.environmentSnapshots.set(scene, {
-          ...scene.physical_environment.snapshot(),
-          mediaEnabled: scene.volumetrics.enabled
-        });
+        const baseEnvSnapshot = scene.physical_environment.snapshot();
+        const fogFroxelActive =
+          scene.volumetrics.enabled && scene.volumetrics.heightFog.froxelEnabled;
+        const desiredAerialStartKm = fogFroxelActive
+          ? scene.volumetrics.heightFog.froxelMaxDistance * 0.001
+          : 0.0;
+        const baseOptical = resolveAtmosphereOpticalProfile(baseEnvSnapshot);
+        batch.environmentSnapshots.set(
+          scene,
+          baseOptical.aerialStartDistanceKm === desiredAerialStartKm
+            ? {
+                ...baseEnvSnapshot,
+                mediaEnabled: scene.volumetrics.enabled
+              }
+            : {
+                ...baseEnvSnapshot,
+                mediaEnabled: scene.volumetrics.enabled,
+                optical: {
+                  ...baseOptical,
+                  aerialStartDistanceKm: desiredAerialStartKm
+                }
+              }
+        );
         const probes = new Set<string>();
         for (const observation of observations) {
           if (

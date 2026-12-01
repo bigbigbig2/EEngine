@@ -76,8 +76,10 @@ export type SceneFrameBindings = Readonly<{
   environment: PhysicalEnvironmentView | null;
   fog?: import("../environment/FogView.js").FogFrame | null;
   fogOwner?: import("../environment/FogView.js").FogView;
+  lightShaftsOwner?: import("../environment/LightShaftsPass.js").LightShaftsPass;
+  lightShaftsSettings?: Readonly<import("../../scene/Scene.js").LightShaftSettings>;
+  environmentSnapshot?: Omit<import("../environment/PhysicalEnvironmentState.js").PhysicalEnvironmentSnapshot, "generation">;
   clouds?: import("../environment/CloudView.js").CloudView;
-  cloudDemand?: import("../environment/CloudDemand.js").CloudDemand;
   /** Persistent VSM owner; null is valid for the explicit shadow-disabled profile. */
   vsm: VsmResources | null;
   /** Frame-local directional light/clipmap constants published by the environment owner. */

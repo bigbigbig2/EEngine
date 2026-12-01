@@ -129,6 +129,7 @@ export type FrameProgramRequest = FrameProgramBase &
         physicalEnvironment: boolean;
         clouds?: boolean;
         fog?: boolean;
+        lightShafts?: boolean;
         environmentSource: EnvironmentSource;
         /** Perf-host diagnostic: keep the semantic reconstruction edge but bypass FSR3 passes. */
         fsr3Enabled?: boolean;
@@ -884,6 +885,7 @@ function structuralKey(request: FrameProgramRequest): string {
     request.physicalEnvironment,
     !!request.clouds,
     !!request.fog,
+    !!request.lightShafts,
     request.environmentSource,
     request.fsr3Enabled !== false,
     request.bloomEnabled !== false,

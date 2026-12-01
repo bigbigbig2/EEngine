@@ -62,6 +62,7 @@ interface Snapshot {
   readonly bootstrap: boolean;
   readonly surfaceDiagnostic: boolean;
   readonly clouds: boolean;
+  readonly fog: boolean;
   readonly localLights: boolean;
   readonly reflections: SssrProfile;
   readonly vsmFilter: VsmFilterMode;
@@ -129,9 +130,16 @@ export class GpuNativeMaterialScene {
   readonly ready: Promise<void>;
   readonly products: NativeMaterialProducts | null;
   private clouds = false;
+  private fog = false;
   setCloudProfile(enabled: boolean): void {
     if (enabled !== this.clouds) {
       this.clouds = enabled;
+      this.dirty = true;
+    }
+  }
+  setFogProfile(enabled: boolean): void {
+    if (enabled !== this.fog) {
+      this.fog = enabled;
       this.dirty = true;
     }
   }
@@ -210,7 +218,8 @@ export class GpuNativeMaterialScene {
     initialAmbientOcclusion: AmbientOcclusionConsumer = "scalar",
     initialClouds = false,
     previous?: GpuNativeMaterialScene,
-    bootstrapFirstFrame = false
+    bootstrapFirstFrame = false,
+    initialFog = false
   ) {
     this.budgetedPreparation = bootstrapFirstFrame || previous?.budgetedPreparation === true;
     if (command.closed || command.device !== graphics.device) {
@@ -226,6 +235,7 @@ export class GpuNativeMaterialScene {
       })
     );
     this.clouds = initialClouds;
+    this.fog = initialFog;
     const graphs = materialSources.map((source) => source.graph);
     this.products = graphs.some((graph) =>
       graph.productReads?.some((read) => read.field.constant === undefined)
@@ -822,7 +832,7 @@ export class GpuNativeMaterialScene {
           this.graphics.device.limits.maxSampledTexturesPerShaderStage -
             providers -
             (this.materialProfiles[sourceIndex]!.transparent && this.physicalSun ? 3 : 0) -
-            (this.clouds && this.materialProfiles[sourceIndex]!.transparent ? 4 : 0) -
+            (this.fog && this.materialProfiles[sourceIndex]!.transparent ? 2 : 0) -
             productTextures -
             nativeMaterialVirtualTextures(graph, this.texturePublications).length
         )
@@ -1002,6 +1012,7 @@ export class GpuNativeMaterialScene {
       previous.bootstrap === bootstrap &&
       previous.surfaceDiagnostic === this.surfaceDiagnostic &&
       previous.clouds === this.clouds &&
+      previous.fog === this.fog &&
       previous.localLights === this.localLights &&
       previous.reflections === reflections &&
       previous.vsmFilter === this.vsmFilter &&
@@ -1072,7 +1083,8 @@ export class GpuNativeMaterialScene {
               physical: this.physicalSun,
               vsmFilter: this.vsmFilter,
               layers: "shade",
-              clouds: this.clouds
+              clouds: this.clouds,
+              fog: this.fog
             }),
             insertion: nativeTransparencyDescriptor(source.program, bindings[index]!.layoutEntries, {
               provoking: !this.graphics.device.features.has("primitive-index" as GPUFeatureName),
@@ -1162,6 +1174,7 @@ export class GpuNativeMaterialScene {
       giContentRevision: this.giContentVersion * 2 + (bootstrap ? 0 : 1),
       surfaceDiagnostic: this.surfaceDiagnostic,
       clouds: this.clouds,
+      fog: this.fog,
       localLights: this.localLights,
       reflections,
       vsmFilter: this.vsmFilter,

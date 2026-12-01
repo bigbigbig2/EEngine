@@ -741,10 +741,7 @@ export class PhysicalSkyIblResources {
       const layout = this.getGroupLayout(prepared);
       const extraEntries =
         clouds && pipeline === this.cloudRadiancePipeline
-          ? [
-              { binding: 31, resource: clouds.totalTau },
-              { binding: 34, resource: { buffer: clouds.fogBuffer } }
-            ]
+          ? [{ binding: 31, resource: clouds.totalTau }]
           : [];
       const entries = [
         ...resources.map((resource, binding) => ({ binding, resource })),

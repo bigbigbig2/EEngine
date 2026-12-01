@@ -1,5 +1,4 @@
 import type { ViewGeometryExecution } from "../ViewGeometryExecution.js";
-import { FOG_GRID_PIXEL_SIZE, FOG_DEPTH_SLICES } from "../../shaders/fog.js";
 import type { NativeSurfaceGeometry } from "../surface/NativeSurface.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
@@ -570,7 +569,10 @@ export class LocalLightWorkGenerator {
     inputs?: {
       visibility: GPUTextureView;
       depth: GPUTextureView;
-      media?: GPUBuffer;
+      media?: {
+        readonly parameters: GPUBuffer;
+        readonly volumes: GPUBuffer;
+      };
       transparent?: { geometry: NativeSurfaceGeometry; capacity: number; execution: ViewGeometryExecution };
     }
   ): void {
@@ -683,15 +685,12 @@ export class LocalLightWorkGenerator {
             { binding: 0, resource: { buffer: allocation.parameters } },
             { binding: 1, resource: { buffer: allocation.settings } },
             { binding: 2, resource: { buffer: allocation.scratch } },
-            { binding: 34, resource: { buffer: inputs.media } }
+            { binding: 34, resource: { buffer: inputs.media.parameters } },
+            { binding: 35, resource: { buffer: inputs.media.volumes } }
           ]
         })
       );
-      pass.dispatchWorkgroups(
-        Math.ceil(frame.request.view.width / FOG_GRID_PIXEL_SIZE / 8),
-        Math.ceil(frame.request.view.height / FOG_GRID_PIXEL_SIZE / 8),
-        FOG_DEPTH_SLICES
-      );
+      pass.dispatchWorkgroups(5, 3, 16);
       pass.end();
     }
     if (inputs?.transparent) {
@@ -776,7 +775,10 @@ export class LocalLightWorkGenerator {
       depth: ResourceId;
       database: ResourceId;
       lookup?: ResourceId;
-      media?: ResourceId;
+      media?: {
+        readonly parameters: ResourceId;
+        readonly volumes: ResourceId;
+      };
       transparent?: {
         work: ResourceId;
         instances: ResourceId;
@@ -801,7 +803,13 @@ export class LocalLightWorkGenerator {
       this.encode(context.encoder as GPUCommandContext, current.frame, {
         visibility: resolveTextureView(resources.get(inputs.visibility)),
         depth: resolveTextureView(resources.get(inputs.depth)),
-        media: inputs.media === undefined ? undefined : (resources.get(inputs.media) as GPUBuffer),
+        media:
+          inputs.media === undefined
+            ? undefined
+            : {
+                parameters: resources.get(inputs.media.parameters) as GPUBuffer,
+                volumes: resources.get(inputs.media.volumes) as GPUBuffer,
+              },
         transparent: inputs.transparent
           ? {
               geometry: inputs.transparent.geometry(),
@@ -815,7 +823,7 @@ export class LocalLightWorkGenerator {
       inputs.visibility,
       inputs.depth,
       inputs.database,
-      ...(inputs.media === undefined ? [] : [inputs.media]),
+      ...(inputs.media === undefined ? [] : [inputs.media.parameters, inputs.media.volumes]),
       ...(inputs.transparent
         ? [
             inputs.transparent.work,

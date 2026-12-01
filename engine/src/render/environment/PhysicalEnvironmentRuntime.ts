@@ -2,7 +2,9 @@ import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { AtmosphereLutResources } from "./AtmosphereLutResources.js";
 import type { AtmosphereView } from "./AtmosphereView.js";
 import { CloudResources, type CloudSelection } from "./CloudResources.js";
+import { GlobalWindField } from "./GlobalWindField.js";
 import {
+  DEFAULT_GLOBAL_WIND,
   packPhysicalAtmosphereUniform,
   PHYSICAL_ATMOSPHERE_UNIFORM_BYTES,
   PhysicalEnvironmentState,
@@ -15,6 +17,7 @@ import { PhysicalSkyIblResources, type PhysicalSkyIblSelection } from "./Physica
 export type PhysicalEnvironmentView = Readonly<{
   parameters: GPUBuffer;
   luts: AtmosphereLutResources;
+  wind: GlobalWindField;
   atmosphereView: AtmosphereView | null;
   ibl: PhysicalSkyIblSelection | null;
   clouds: CloudSelection | null;
@@ -83,6 +86,7 @@ export class PhysicalEnvironmentRuntime {
   readonly clouds: CloudResources;
   readonly state = new PhysicalEnvironmentState();
   readonly luts: AtmosphereLutResources;
+  readonly wind: GlobalWindField;
   readonly ibl: PhysicalSkyIblResources;
   readonly parameters: GPUBuffer;
   private ticket: number | null = null;
@@ -98,6 +102,7 @@ export class PhysicalEnvironmentRuntime {
   constructor(private readonly device: GPUDevice) {
     this.clouds = new CloudResources(device);
     this.luts = new AtmosphereLutResources(device);
+    this.wind = new GlobalWindField(device);
     this.ibl = new PhysicalSkyIblResources(device);
     this.parameters = device.createBuffer({
       label: "PhysicalEnvironment/parameters",
@@ -109,6 +114,7 @@ export class PhysicalEnvironmentRuntime {
   async preparePipelines(includeIbl = true): Promise<void> {
     await Promise.all([
       this.luts.preparePipelines(),
+      this.wind.preparePipelines(),
       ...(includeIbl ? [this.ibl.preparePipelines()] : []),
     ]);
   }
@@ -150,6 +156,7 @@ export class PhysicalEnvironmentRuntime {
       throw new Error("Physical environment submission is already recorded");
     }
     const active = this.state.active?.snapshot;
+    this.wind.record(encoder, snapshot.wind ?? DEFAULT_GLOBAL_WIND, snapshot.timeSeconds, writeBuffer);
     if (active !== undefined && this.luts.ready && sameEnvironment(active, snapshot)) {
       return null;
     }
@@ -268,6 +275,7 @@ export class PhysicalEnvironmentRuntime {
     return Object.freeze({
       parameters: this.parameters,
       luts: this.luts,
+      wind: this.wind,
       atmosphereView,
       ibl,
       clouds,
@@ -275,6 +283,7 @@ export class PhysicalEnvironmentRuntime {
   }
 
   commitViews(gpuDone: Promise<unknown>): void {
+    this.wind.commit();
     for (const [scope, anchor] of this.stagedClearAnchors) {
       this.committedClearAnchors.set(scope, anchor);
     }
@@ -288,6 +297,7 @@ export class PhysicalEnvironmentRuntime {
   }
 
   abortViews(): void {
+    this.wind.abort();
     this.stagedClearAnchors.clear();
     this.ibl.abortIfPending();
     this.clouds.abort();
@@ -314,6 +324,7 @@ export class PhysicalEnvironmentRuntime {
         this.luts.retireCompleted(gpuDone);
       }
     }
+    this.wind.commit();
     this.ticket = null;
     this.pendingGeneration = null;
     this.pendingParameters = null;
@@ -328,6 +339,7 @@ export class PhysicalEnvironmentRuntime {
     if (this.ticket !== 0) {
       this.luts.abort(this.ticket);
     }
+    this.wind.abort();
     this.stagedClearAnchors.clear();
     this.ibl.abortIfPending();
     this.clouds.abort();
@@ -358,6 +370,7 @@ export class PhysicalEnvironmentRuntime {
     this.parametersUploadedInRecord = false;
     this.ibl.destroy();
     this.clouds.destroy();
+    this.wind.destroy();
     this.luts.destroy();
     this.parameters.destroy();
   }
@@ -367,6 +380,8 @@ function sameVec3(a: readonly [number, number, number], b: readonly [number, num
   return a[0] === b[0] && a[1] === b[1] && a[2] === b[2];
 }
 
+// Note: aerialStartDistanceKm / aerialMaxDistanceKm only affect per-View AerialPerspective,
+// NOT World Transmittance/MultiScattering/SkyView LUTs, so toggling Froxel fog triggers 0 World LUT dispatches.
 function sameOpticalProfile(
   active: PhysicalEnvironmentSnapshot,
   next: Omit<PhysicalEnvironmentSnapshot, "generation">
@@ -379,13 +394,23 @@ function sameOpticalProfile(
     a.rayleighScaleHeightKm === b.rayleighScaleHeightKm &&
     a.mieScaleHeightKm === b.mieScaleHeightKm &&
     a.miePhaseG === b.miePhaseG &&
-    a.aerialStartDistanceKm === b.aerialStartDistanceKm &&
-    a.aerialMaxDistanceKm === b.aerialMaxDistanceKm &&
     sameVec3(a.rayleighScattering, b.rayleighScattering) &&
     sameVec3(a.mieScattering, b.mieScattering) &&
     sameVec3(a.mieExtinction, b.mieExtinction) &&
     sameVec3(a.ozoneAbsorption, b.ozoneAbsorption) &&
     sameVec3(a.groundAlbedo, b.groundAlbedo)
+  );
+}
+
+function sameAerialRange(
+  active: PhysicalEnvironmentSnapshot,
+  next: Omit<PhysicalEnvironmentSnapshot, "generation">
+): boolean {
+  const a = resolveAtmosphereOpticalProfile(active);
+  const b = resolveAtmosphereOpticalProfile(next);
+  return (
+    a.aerialStartDistanceKm === b.aerialStartDistanceKm &&
+    a.aerialMaxDistanceKm === b.aerialMaxDistanceKm
   );
 }
 
@@ -410,6 +435,7 @@ function sameEnvironment(
     sameVec3(active.sunDirectionWorld, next.sunDirectionWorld) &&
     sameVec3(active.sunIrradiance, next.sunIrradiance) &&
     active.shadowLength.every((value, index) => value === next.shadowLength[index]) &&
-    sameOpticalProfile(active, next)
+    sameOpticalProfile(active, next) &&
+    sameAerialRange(active, next)
   );
 }

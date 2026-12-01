@@ -37,11 +37,6 @@ fn cloud_to_depth(pixel:vec2u,origin:vec3f,endpoint:vec3f,
   let delta=(endpoint-origin)*scale;let maximum=length(delta);
   if maximum<=1e-5 { return cloud_identity(); }
   let direction=delta/maximum;
-  if fog_camera_prefix_available(maximum) {
-    let uv = fog_project(start + delta).xy;
-    let optics = fog_camera_prefix(uv, maximum);
-    return CloudOptics(optics[0], optics[1]);
-  }
   let ray=min(pixel / cloud_view.size.w,cloud_view.size.xy-1u);
   let page=cloud_page_table[ray.y*cloud_view.size.x+ray.x];
   var stored_direction = direction;
@@ -77,7 +72,7 @@ fn cloud_to_depth(pixel:vec2u,origin:vec3f,endpoint:vec3f,
     let h=length(start+stored_direction*midpoint)-6360000.0;
     var in_cloud=false;
     for(var layer=0u;layer<3u;layer++){in_cloud=in_cloud||(h>=cloud_parameters.layers[layer].x&&h<=cloud_parameters.layers[layer].y);}
-    if !in_cloud && !fog_enabled() {return cloud_compose(previous,cloud_air(start+stored_direction*previous_depth,start+stored_direction*maximum,trans,scattering,higher,s));}
+    if !in_cloud {return cloud_compose(previous,cloud_air(start+stored_direction*previous_depth,start+stored_direction*maximum,trans,scattering,higher,s));}
     return cloud_partial(previous,value,clamp((maximum-previous_depth)/max(distance-previous_depth,1e-5),0.0,1.0));
   }
   return cloud_compose(previous,cloud_air(start+stored_direction*previous_depth,start+stored_direction*maximum,trans,scattering,higher,s));
@@ -265,20 +260,6 @@ fn integrate_pixel(pixel: vec2u) {
   }
   var result = cloud_identity();
   var previous_distance = 0.0;
-  if page == 0xffffffffu && fog_enabled() {
-    let h = fog_header();
-    let prefix_end = min(maximum, h.domain.y);
-    let cloud_support = cloud_intervals(origin, direction, prefix_end, cloud_parameters);
-    if cloud_support.count == 0u && fog_camera_prefix_available(prefix_end) {
-      let optical = fog_camera_prefix(cloud_pixel_center(id.xy) / vec2f(textureDimensions(depth)), prefix_end);
-      result = CloudOptics(optical[0], optical[1]);
-      previous_distance = prefix_end;
-      state.optics = result;
-      let representative = fog_camera_prefix_depth(cloud_pixel_center(id.xy) / vec2f(textureDimensions(depth)), prefix_end);
-      state.weighted_depth = representative.x;
-      state.depth_weight = representative.y;
-    }
-  }
   let checkpoint_count = select(1u, 32u, page < view.size.z);
   // Prefix consumers only request the farthest transparent endpoint. Do not
   // force full-detail prefix work through distant clouds to shade a near pane.

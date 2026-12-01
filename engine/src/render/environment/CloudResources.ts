@@ -13,8 +13,6 @@ import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 export interface CloudSelection {
   readonly parameters: GPUBuffer;
   readonly sunlight: readonly number[];
-  readonly fogBuffer: GPUBuffer;
-  readonly fogShadow: GPUTextureView;
   readonly shadow: GPUTextureView;
   readonly weather: GPUTextureView;
   readonly shape: GPUTextureView;
@@ -53,9 +51,6 @@ export function cloudLayoutEntries(
     ...(solarOnly
       ? []
       : [
-          { binding: 34, visibility: stage, buffer: { type: "read-only-storage" as const } },
-          { binding: 35, visibility: stage, texture: { sampleType: "depth" as const } },
-          { binding: 36, visibility: stage, sampler: { type: "filtering" as const } },
           {
             binding: first + 2,
             visibility: stage,
@@ -88,9 +83,6 @@ export function cloudEntries(
     ...(solarOnly
       ? []
       : [
-          { binding: 34, resource: { buffer: selection.fogBuffer } },
-          { binding: 35, resource: selection.fogShadow },
-          { binding: 36, resource: selection.sampler },
           { binding: first + 2, resource: selection.weather },
           { binding: first + 3, resource: selection.shape },
           { binding: first + 4, resource: selection.detail },
@@ -111,8 +103,6 @@ interface SolarSet {
 /** World-scoped immutable weather/BSM publication. Up to four current scopes
  * plus four IBL snapshots; committed outputs retire only after queue completion. */
 export class CloudResources {
-  readonly neutralFog: GPUBuffer;
-  private readonly neutralFogShadow: GPUTexture;
   private assets: readonly GPUTexture[] | null = null;
   private loading: Promise<void> | null = null;
   private active: SolarSet[] = [];
@@ -150,17 +140,6 @@ export class CloudResources {
   readonly sampler: GPUSampler;
   private readonly pipeline: PreparedComputePipeline;
   constructor(private readonly device: GPUDevice) {
-    this.neutralFogShadow = device.createTexture({
-      label: "Fog/disabled shadow",
-      size: [1, 1],
-      format: "depth32float",
-      usage: GPUTextureUsage.TEXTURE_BINDING
-    });
-    this.neutralFog = device.createBuffer({
-      label: "Fog/disabled binding",
-      size: 336,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
-    });
     if (
       device.limits.maxTextureDimension3D < 128 ||
       device.limits.maxTextureDimension2D < 512 ||
@@ -333,7 +312,7 @@ ${CLOUD_STRUCTURED_SAMPLING_WGSL}
     irradiance?: GPUTextureView
   ): CloudSelection | null {
     const weather = snapshot.weather;
-    if (!weather || (!weather.enabled && !snapshot.mediaEnabled)) return null;
+    if (!weather || !weather.enabled) return null;
     if (this.destroyed || !this.assets) throw new Error("Cloud selection requires prepared live resources");
     if (!irradiance) throw new Error("Cloud solar selection requires atmosphere irradiance");
     const meters = anchor.map((v) => v * snapshot.worldToUnit * 1000);
@@ -453,8 +432,6 @@ ${CLOUD_STRUCTURED_SAMPLING_WGSL}
       sunlight: snapshot.sunIrradiance.map(
         (value, i) => value * [98242.786222, 69954.398112, 66475.012354][i]! * 0.000013207021769386792
       ),
-      fogBuffer: this.neutralFog,
-      fogShadow: this.neutralFogShadow.createView(),
       shadow: shadow.createView({ dimension: "2d-array" }),
       weather: field.createView(),
       shape: this.assets[0]!.createView(),
@@ -547,8 +524,6 @@ ${CLOUD_STRUCTURED_SAMPLING_WGSL}
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
-    this.neutralFog.destroy();
-    this.neutralFogShadow.destroy();
     this.abort();
     const active = this.active.splice(0);
     for (const set of active) this.recycle(set, this.lastUse.get(set) ?? Promise.resolve());

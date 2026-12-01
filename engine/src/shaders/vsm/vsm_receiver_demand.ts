@@ -1,4 +1,4 @@
-import { FOG_DENSITY_QUERY_WGSL } from "../fog.js";
+import { FOG_MEDIA_OCCUPANCY_WGSL } from "../fog.js";
 import { transparentReceiverBoundsWgsl } from "../transparent_receiver_bounds.js";
 import { VSM_MAX_CLIP_LEVELS, VSM_SPATIAL_HEADER_WORDS } from "../../gpu/GpuVsmProjectionAbi.js";
 import { VSM_FILTER_SUPPORT_WGSL } from "./vsm_filter_support.js";
@@ -222,18 +222,22 @@ fn main(@builtin(global_invocation_id) id: vec3u,
 
   publish_receiver_pages(pair, lane);
 }
-${FOG_DENSITY_QUERY_WGSL}
-@compute @workgroup_size(8,8)
-fn media_receivers(@builtin(global_invocation_id) id:vec3u,@builtin(local_invocation_index) lane:u32){
- let h=fog_header();var pair=vec2u(VSM_INVALID_SLOT);
- if h.control.w>0u && h.domain.w>0.0 && all(id<h.grid.xyz){
-   let at=h.offsets.z+(id.x+(id.y+id.z*h.grid.y)*h.grid.x)*FOG_CELL_VECTORS;
-   if any(fog_words[at].rgb>vec3f(0.0)){
-     let point=(fog_cell_point(id)-vec3f(0.0,6360000.0,0.0))/h.domain.z;
-     pair=project_world_to_pages(point);record_receiver_footprint(id,pair);
-   }
- }
- publish_receiver_pages(pair,lane);
+${FOG_MEDIA_OCCUPANCY_WGSL}
+@compute @workgroup_size(8, 8)
+fn media_receivers(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_index) lane: u32) {
+  var pair = vec2u(VSM_INVALID_SLOT);
+  let coarse_dims = vec3u(40u, 24u, 16u);
+  if (fog_is_froxel_enabled(fog_params) && (fog_params.control_and_counts.x & FOG_FLAG_SHADOWS_BIT) != 0u && all(id < coarse_dims)) {
+    let uv = (vec2f(id.xy) + 0.5) / vec2f(coarse_dims.xy);
+    let slice = (f32(id.z) + 0.5) / f32(coarse_dims.z);
+    let depth = fog_froxel_slice_to_depth(slice, fog_params.camera_world_and_near.w, fog_params.grid_dims_and_far.w);
+    let point = fog_world_pos_from_uv_depth(uv, depth, fog_params.inv_view_proj, fog_params.camera_world_and_near.xyz);
+    if (fog_point_has_media(point, fog_params, &fog_volumes)) {
+      pair = project_world_to_pages(point);
+      record_receiver_footprint(id, pair);
+    }
+  }
+  publish_receiver_pages(pair, lane);
 }
 // Conservative receiver bounds union before allocation. Every live transparent
 // meshlet reads its source AABB; the distance interval includes both clip

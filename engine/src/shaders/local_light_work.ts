@@ -1,4 +1,4 @@
-import { FOG_DENSITY_QUERY_WGSL } from "./fog.js";
+import { FOG_MEDIA_OCCUPANCY_WGSL } from "./fog.js";
 import { transparentReceiverBoundsWgsl } from "./transparent_receiver_bounds.js";
 import { GPU_INSTANCE_RECORD_WGSL } from "../gpu/GpuInstanceAbi.js";
 import { GPU_FRAME_INSTANCE_WGSL } from "../gpu/GpuFrameInstanceAbi.js";
@@ -435,20 +435,29 @@ fn add(@builtin(global_invocation_id) id: vec3u, @builtin(workgroup_id) group: v
 `;
 
 /** Light-independent current fog cells extend the same occupancy bitfield. */
-export const LOCAL_LIGHT_MEDIA_OCCUPANCY_WGSL = `
+export const LOCAL_LIGHT_MEDIA_OCCUPANCY_WGSL = /* wgsl */ `
 ${LOCAL_LIGHT_TYPES_WGSL}
-${FOG_DENSITY_QUERY_WGSL}
-@group(0) @binding(0) var<uniform> parameters:LocalLightParameters;
-@group(0) @binding(1) var<uniform> settings:array<vec4u,2>;
-@group(0) @binding(2) var<storage,read_write> scratch:array<atomic<u32>>;
-@compute @workgroup_size(8,8) fn main(@builtin(global_invocation_id) id:vec3u){
- let h=fog_header();if h.control.w==0u || any(id>=h.grid.xyz){return;}
- let at=h.offsets.z+(id.x+(id.y+id.z*h.grid.y)*h.grid.x)*FOG_CELL_VECTORS;
- if all(fog_words[at].rgb==vec3f(0.0)){return;}
- let point=(fog_cell_point(id)-vec3f(0.0,6360000.0,0.0))/h.domain.z;
- let depth=-(parameters.view*vec4f(point,1.0)).z;
- let pixel=min(vec2u((vec2f(id.xy)+.5)/vec2f(h.grid.xy)*vec2f(parameters.grid.xy)),parameters.grid.xy-1u);
- let tile=pixel/32u;let slice=local_light_slice(depth,parameters);
- atomicOr(&scratch[settings[1].y+tile.x+tile.y*parameters.grid.z],1u<<slice);
+${FOG_MEDIA_OCCUPANCY_WGSL}
+@group(0) @binding(0) var<uniform> parameters: LocalLightParameters;
+@group(0) @binding(1) var<uniform> settings: array<vec4u, 2>;
+@group(0) @binding(2) var<storage, read_write> scratch: array<atomic<u32>>;
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+  let coarse_dims = vec3u(40u, 24u, 16u);
+  if (!fog_is_froxel_enabled(fog_params) || (fog_params.control_and_counts.x & FOG_FLAG_LOCAL_LIGHTS_BIT) == 0u || any(id >= coarse_dims)) {
+    return;
+  }
+  let uv = (vec2f(id.xy) + 0.5) / vec2f(coarse_dims.xy);
+  let slice_n = (f32(id.z) + 0.5) / f32(coarse_dims.z);
+  let depth_m = fog_froxel_slice_to_depth(slice_n, fog_params.camera_world_and_near.w, fog_params.grid_dims_and_far.w);
+  let point = fog_world_pos_from_uv_depth(uv, depth_m, fog_params.inv_view_proj, fog_params.camera_world_and_near.xyz);
+  if (!fog_point_has_media(point, fog_params, &fog_volumes)) {
+    return;
+  }
+  let depth = -(parameters.view * vec4f(point, 1.0)).z;
+  let pixel = min(vec2u(uv * vec2f(parameters.grid.xy)), parameters.grid.xy - 1u);
+  let tile = pixel / 32u;
+  let slice = local_light_slice(depth, parameters);
+  atomicOr(&scratch[settings[1].y + tile.x + tile.y * parameters.grid.z], 1u << slice);
 }
 `;

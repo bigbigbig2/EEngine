@@ -606,6 +606,7 @@ export class GpuRenderWorld {
     ambientOcclusion: AmbientOcclusionConsumer = "scalar",
     clouds = false,
     bootstrapFirstFrame = false,
+    fog = false,
   ): Promise<void> {
     const preparation = this.nativePreparation.get(handle);
     if (preparation === undefined || preparation.command !== command || command.closed) {
@@ -619,6 +620,7 @@ export class GpuRenderWorld {
       vsmFilter,
       ambientOcclusion,
       clouds,
+      fog,
     ]);
     if (preparation.profile === profile && preparation.ready !== null) {
       await preparation.ready;
@@ -646,6 +648,7 @@ export class GpuRenderWorld {
         clouds,
         previous,
         bootstrapFirstFrame && previous === undefined,
+        fog,
       );
       const publication = preparation.publication;
       this.nativeMaterialOwners.add(publication);

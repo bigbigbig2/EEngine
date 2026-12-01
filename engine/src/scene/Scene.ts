@@ -964,10 +964,13 @@ export interface ParticipatingMediaVolume {
   density: number;
 }
 
+export type FroxelFogQuality = "performance" | "balanced" | "quality";
+
 export interface HeightFogSettings {
   enabled: boolean;
-  /** RGB coefficients per metre at baseHeight. */
+  /** RGB scattering coefficients per metre at baseHeight. */
   scattering: readonly [number, number, number];
+  /** RGB extinction coefficients per metre at baseHeight (>= scattering). */
   extinction: readonly [number, number, number];
   baseHeight: number;
   heightFalloff: number;
@@ -976,7 +979,41 @@ export interface HeightFogSettings {
   solarLighting: boolean;
   localLighting: boolean;
   shadows: boolean;
+  /** Optional second low-valley/ground fog layer multiplier (0 disables second layer). */
+  secondDensity?: number;
+  secondBaseHeight?: number;
+  secondHeightFalloff?: number;
+  /** Enables 0.5-300 m temporal 3D Froxel volumetric fog; false runs analytic height fog at 0 VRAM. */
+  froxelEnabled?: boolean;
+  /** Explicit quality tier: performance (128x72x64), balanced (160x90x64), quality (160x90x96). */
+  froxelQuality?: FroxelFogQuality;
+  froxelNear?: number;
+  froxelMaxDistance?: number;
+  temporalBlend?: number;
+  noiseStrength?: number;
+  noiseScale?: number;
+  skyContribution?: number;
 }
+
+export interface LightShaftSettings {
+  enabled: boolean;
+  intensity: number;
+  decay: number;
+  density: number;
+  weight: number;
+  maxDistance: number;
+  tint: readonly [number, number, number];
+}
+
+export const DEFAULT_LIGHT_SHAFTS_SETTINGS: Readonly<LightShaftSettings> = Object.freeze({
+  enabled: false,
+  intensity: 0.65,
+  decay: 0.94,
+  density: 0.9,
+  weight: 0.35,
+  maxDistance: 2000,
+  tint: Object.freeze([1.0, 0.95, 0.85] as const),
+});
 
 /** CPU inputs only. Mutators validate before publication; snapshot() also
  * observes direct edits to legacy volume fields, including matrix contents. */
@@ -984,53 +1021,177 @@ export class SceneVolumetrics {
   private readonly values: ParticipatingMediaVolume[] = [];
   private revision = 0;
   private signature = "";
-  private heightValue: Readonly<HeightFogSettings> = Object.freeze({
-    enabled: false, scattering: [0.00015, 0.00015, 0.00015] as const,
-    extinction: [0.0002, 0.0002, 0.0002] as const, baseHeight: 0,
-    heightFalloff: .001, g: .2, maxDistance: 10000,
-    solarLighting: true, localLighting: false, shadows: false,
+  private heightValue: Readonly<Required<HeightFogSettings>> = Object.freeze({
+    enabled: false,
+    scattering: Object.freeze([0.00015, 0.00015, 0.00015] as const),
+    extinction: Object.freeze([0.0002, 0.0002, 0.0002] as const),
+    baseHeight: 0,
+    heightFalloff: 0.001,
+    g: 0.2,
+    maxDistance: 10000,
+    solarLighting: true,
+    localLighting: false,
+    shadows: false,
+    secondDensity: 0,
+    secondBaseHeight: 0,
+    secondHeightFalloff: 0.05,
+    froxelEnabled: true,
+    froxelQuality: "balanced",
+    froxelNear: 0.5,
+    froxelMaxDistance: 300,
+    temporalBlend: 0.9,
+    noiseStrength: 0.25,
+    noiseScale: 0.015,
+    skyContribution: 1.0,
   });
-  get volumes(): readonly ParticipatingMediaVolume[] { return this.values; }
-  get version(): number { this.snapshot(); return this.revision; }
-  get enabled(): boolean { return this.heightValue.enabled || this.values.length > 0; }
-  get heightFog(): Readonly<HeightFogSettings> { return this.heightValue; }
+  private lightShaftsValue: Readonly<LightShaftSettings> = DEFAULT_LIGHT_SHAFTS_SETTINGS;
+
+  get volumes(): readonly ParticipatingMediaVolume[] {
+    return this.values;
+  }
+  get version(): number {
+    this.snapshot();
+    return this.revision;
+  }
+  get enabled(): boolean {
+    return this.heightValue.enabled || this.values.length > 0;
+  }
+  get lightShaftsEnabled(): boolean {
+    return this.lightShaftsValue.enabled;
+  }
+  get heightFog(): Readonly<Required<HeightFogSettings>> {
+    return this.heightValue;
+  }
+  get lightShafts(): Readonly<LightShaftSettings> {
+    return this.lightShaftsValue;
+  }
   configureHeight(input: Partial<HeightFogSettings>): void {
-    const next = {...this.heightValue, ...input};
+    const next: Required<HeightFogSettings> = { ...this.heightValue, ...input };
     validateMediaCoefficients(next.scattering, next.extinction, next.g);
-    if (![next.baseHeight, next.heightFalloff, next.maxDistance].every(Number.isFinite) ||
-        next.heightFalloff < 0 || next.maxDistance <= 0 || next.maxDistance > 200000 ||
-        [next.enabled,next.solarLighting,next.localLighting,next.shadows].some(v=>typeof v !== "boolean")) {
+    if (
+      ![
+        next.baseHeight,
+        next.heightFalloff,
+        next.maxDistance,
+        next.secondDensity,
+        next.secondBaseHeight,
+        next.secondHeightFalloff,
+        next.froxelNear,
+        next.froxelMaxDistance,
+        next.temporalBlend,
+        next.noiseStrength,
+        next.noiseScale,
+        next.skyContribution,
+      ].every(Number.isFinite) ||
+      next.heightFalloff < 0 ||
+      next.maxDistance <= 0 ||
+      next.maxDistance > 200000 ||
+      next.secondDensity < 0 ||
+      next.secondHeightFalloff < 0 ||
+      next.froxelNear <= 0.05 ||
+      next.froxelMaxDistance <= next.froxelNear ||
+      next.froxelMaxDistance > 2000 ||
+      next.temporalBlend < 0 ||
+      next.temporalBlend > 0.95 ||
+      next.noiseStrength < 0 ||
+      next.noiseStrength > 1 ||
+      next.noiseScale <= 0 ||
+      next.skyContribution < 0 ||
+      !["performance", "balanced", "quality"].includes(next.froxelQuality) ||
+      [next.enabled, next.solarLighting, next.localLighting, next.shadows, next.froxelEnabled].some(
+        (v) => typeof v !== "boolean"
+      )
+    ) {
       throw new RangeError("Invalid height fog profile");
     }
-    this.heightValue = Object.freeze({...next, scattering: Object.freeze([...next.scattering]) as typeof next.scattering,
-      extinction: Object.freeze([...next.extinction]) as typeof next.extinction});
+    this.heightValue = Object.freeze({
+      ...next,
+      scattering: Object.freeze([...next.scattering]) as typeof next.scattering,
+      extinction: Object.freeze([...next.extinction]) as typeof next.extinction,
+    });
+    this.revision++;
+  }
+  configureLightShafts(input: Partial<LightShaftSettings>): void {
+    const next: LightShaftSettings = { ...this.lightShaftsValue, ...input };
+    if (
+      typeof next.enabled !== "boolean" ||
+      ![next.intensity, next.decay, next.density, next.weight, next.maxDistance].every(Number.isFinite) ||
+      next.intensity < 0 ||
+      next.decay < 0.5 ||
+      next.decay >= 1 ||
+      next.density <= 0 ||
+      next.weight < 0 ||
+      next.maxDistance <= 0 ||
+      next.tint.length !== 3 ||
+      next.tint.some((v) => !Number.isFinite(v) || v < 0)
+    ) {
+      throw new RangeError("Invalid light shafts profile");
+    }
+    this.lightShaftsValue = Object.freeze({
+      ...next,
+      tint: Object.freeze([...next.tint]) as readonly [number, number, number],
+    });
     this.revision++;
   }
   add(volume: ParticipatingMediaVolume): void {
     validateMediaVolume(volume);
-    if (this.values.includes(volume)) { return; }
-    if (this.values.length >= 256) { throw new RangeError("Local media exceeds 256 admitted volumes"); }
-    this.values.push(volume); this.revision++;
+    if (this.values.includes(volume)) {
+      return;
+    }
+    if (this.values.length >= 256) {
+      throw new RangeError("Local media exceeds 256 admitted volumes");
+    }
+    this.values.push(volume);
+    this.revision++;
   }
   remove(volume: ParticipatingMediaVolume): boolean {
     const removed = arrayRemoveFirst(this.values, volume);
-    if (removed) { this.revision++; }
+    if (removed) {
+      this.revision++;
+    }
     return removed;
   }
   update(volume: ParticipatingMediaVolume, update: Partial<ParticipatingMediaVolume>): void {
-    if (!this.values.includes(volume)) { throw new Error("Media volume is not registered"); }
-    validateMediaVolume({...volume,...update}); Object.assign(volume, update); this.revision++;
+    if (!this.values.includes(volume)) {
+      throw new Error("Media volume is not registered");
+    }
+    validateMediaVolume({ ...volume, ...update });
+    Object.assign(volume, update);
+    this.revision++;
   }
-  snapshot(): Readonly<{ revision: number; height: Readonly<HeightFogSettings>; volumes: readonly ParticipatingMediaVolume[] }> {
-    const volumes = this.values.map(v=>{
+  snapshot(): Readonly<{
+    revision: number;
+    height: Readonly<Required<HeightFogSettings>>;
+    lightShafts: Readonly<LightShaftSettings>;
+    volumes: readonly ParticipatingMediaVolume[];
+  }> {
+    const volumes = this.values.map((v) => {
       validateMediaVolume(v);
-      return Object.freeze({...v, particle_spec:Object.freeze({...v.particle_spec,
-        scattering: Array.from(v.particle_spec.scattering), extinction:Array.from(v.particle_spec.extinction)}),
-        transform:Object.freeze({matrix:new Float32Array(v.transform.matrix)})});
+      return Object.freeze({
+        ...v,
+        particle_spec: Object.freeze({
+          ...v.particle_spec,
+          scattering: Array.from(v.particle_spec.scattering),
+          extinction: Array.from(v.particle_spec.extinction),
+        }),
+        transform: Object.freeze({ matrix: new Float32Array(v.transform.matrix) }),
+      });
     });
-    const signature = JSON.stringify([this.heightValue,volumes.map(v=>[v.density,v.fade_distance,v.particle_spec,Array.from(v.transform.matrix)])]);
-    if (signature !== this.signature) { this.signature=signature; this.revision++; }
-    return Object.freeze({revision:this.revision,height:this.heightValue,volumes:Object.freeze(volumes)});
+    const signature = JSON.stringify([
+      this.heightValue,
+      this.lightShaftsValue,
+      volumes.map((v) => [v.density, v.fade_distance, v.particle_spec, Array.from(v.transform.matrix)]),
+    ]);
+    if (signature !== this.signature) {
+      this.signature = signature;
+      this.revision++;
+    }
+    return Object.freeze({
+      revision: this.revision,
+      height: this.heightValue,
+      lightShafts: this.lightShaftsValue,
+      volumes: Object.freeze(volumes),
+    });
   }
 }
 function validateMediaCoefficients(scattering: ArrayLike<number>, extinction: ArrayLike<number>, g: number): void {
