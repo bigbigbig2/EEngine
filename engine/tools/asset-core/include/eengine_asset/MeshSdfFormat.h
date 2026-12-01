@@ -18,7 +18,8 @@
 //
 // brixelSize = brixelMetres / (largest linear scale of any instance of the asset), so mip 0 is at
 // most brixelMetres in world space for every instance (an asset authored in centimetres under a
-// 0.01 node scale gets brixelSize = 10 asset units).
+// 0.01 node scale gets brixelSize = 10 asset units). Oversized assets (large terrain, horizon
+// planes) double their per-asset brixelSize until they fit kMeshSdfTargetAssetBricksV1.
 
 #include <cstddef>
 #include <cstdint>
@@ -43,6 +44,10 @@ inline constexpr float kMeshSdfBrixelMetresV1 = 0.1f;
 inline constexpr std::uint32_t kMeshSdfMaxAssetBricksV1 = 1u << 20u;
 /** Bound on triangle-brick candidate pairs of one asset and mip (1 GiB of scratch). */
 inline constexpr std::uint64_t kMeshSdfMaxBrickPairsV1 = 1ull << 26u;
+/** Per-asset auto-coarsening budget: oversized assets double brixelSize until they fit (16 MiB decoded). */
+inline constexpr std::uint32_t kMeshSdfTargetAssetBricksV1 = 32768u;
+/** Scratch pair budget for auto-coarsening (64 MiB) before doubling brixelSize. */
+inline constexpr std::uint64_t kMeshSdfTargetBrickPairsV1 = 1ull << 22u;
 
 /** Asset block kind of a mesh SDF page (0 = geometry, 1 = query). */
 inline constexpr std::uint32_t kAssetBlockKindMeshSdf = 2u;

@@ -242,6 +242,48 @@ int main(int argc, char** argv) {
         Check(probeAbove >= 126u && probeAbove <= 127u, "probe 0.2 m above the top face");
         Check(probeCentre == 255u, "cube centre is outside the band");
 
+        // Oversized asset (30 km x 30 km ground plane, like sky-atmosphere): must auto-coarsen
+        // its per-asset brixelSize by a power of two so bricks fit kMeshSdfTargetAssetBricksV1,
+        // stay deterministic across thread counts, and keep valid distances/section layout.
+        {
+            MeshSdfTriangleSoupV1 horizon;
+            const float extent = 15000.0f;
+            horizon.positions = {-extent, 0.0f, -extent, extent, 0.0f, -extent, extent, 0.0f, extent, -extent, 0.0f, extent};
+            horizon.indices = {0u, 2u, 1u, 0u, 3u, 2u};
+            const MeshSdfAssetV1 horizon1 = BuildMeshSdfAssetV1(horizon, unit, 1u);
+            const MeshSdfAssetV1 horizon3 = BuildMeshSdfAssetV1(horizon, unit, 3u);
+            Check(horizon1.record.brixelSize > unit, "oversized asset coarsens brixelSize");
+            const double ratio = double(horizon1.record.brixelSize) / double(unit);
+            const double exponent = std::log2(ratio);
+            Check(std::fabs(exponent - std::round(exponent)) < 1e-6, "coarsened brixelSize is a power-of-two multiple");
+            Check(!horizon1.bricks.empty() && horizon1.bricks.size() <= kMeshSdfTargetAssetBricksV1,
+                  "oversized asset fits target brick budget");
+            for (std::uint32_t mip = 0u; mip < kMeshSdfMipCountV1; ++mip) {
+                const std::uint64_t volume = std::uint64_t(horizon1.record.gridBricks[mip][0]) *
+                    horizon1.record.gridBricks[mip][1] * horizon1.record.gridBricks[mip][2];
+                Check(volume <= 0xffffffffull, "oversized asset mip grid volume fits u32");
+            }
+            Check(std::memcmp(&horizon1.record, &horizon3.record, sizeof(horizon1.record)) == 0 &&
+                      horizon1.bricks.size() == horizon3.bricks.size() &&
+                      std::memcmp(horizon1.bricks.data(), horizon3.bricks.data(), horizon1.bricks.size() * sizeof(MeshSdfBrickV1)) == 0 &&
+                      horizon1.brickData == horizon3.brickData,
+                  "oversized asset auto-coarsening is deterministic across thread counts");
+            // Verify a sample right above the centre of the plane decodes to its true height within band/255.
+            const double h0 = double(horizon1.record.brixelSize);
+            const double band0 = h0 * kMeshSdfBandBrixelsV1;
+            const std::uint32_t nx = std::uint32_t(std::llround((0.0 - double(horizon1.record.origin[0])) / h0));
+            const std::uint32_t ny = std::uint32_t(std::llround((2.0 * h0 - double(horizon1.record.origin[1])) / h0));
+            const std::uint32_t nz = std::uint32_t(std::llround((0.0 - double(horizon1.record.origin[2])) / h0));
+            const double py = double(horizon1.record.origin[1]) + double(ny) * h0;
+            const double decoded = DecodeMeshSdfDistanceV1(Probe(horizon1, 0u, nx, ny, nz), band0);
+            Check(decoded <= std::fabs(py) + 1e-6 && std::fabs(py) - decoded <= band0 / 255.0 + 1e-6,
+                  "oversized asset probe decodes accurate distance");
+            std::vector<MeshSdfAssetV1> one{horizon1};
+            MeshSdfSectionV1 sec = SerializeMeshSdfSectionV1(one);
+            const MeshSdfSectionViewV1 secView = ValidateMeshSdfSectionV1(sec.section.data(), sec.section.size(), 1u);
+            Check(secView.brickCount == horizon1.bricks.size(), "oversized asset section validates");
+        }
+
         std::vector<MeshSdfAssetV1> assets;
         assets.push_back(cubeSdf);
         assets.push_back(emptySdf);
