@@ -12,6 +12,7 @@ verifies:
     - engine/src/render/environment/PhysicalEnvironmentState.ts
     - engine/src/render/environment/PhysicalEnvironmentRuntime.ts
     - engine/src/render/environment/AtmosphereLutResources.ts
+    - engine/src/render/environment/AtmosphereView.ts
     - engine/src/render/environment/PhysicalSkyIblResources.ts
     - engine/src/render/environment/PhysicalWeather.ts
     - engine/src/render/environment/CloudResources.ts
@@ -28,7 +29,8 @@ verifies:
     - engine/src/render/program/ZeroGeometryEnvironment.ts
     - engine/src/render/ViewRenderState.ts
     - engine/src/shaders/atmosphere/runtime.ts
-    - engine/src/shaders/atmosphere/lut.ts
+    - engine/src/shaders/atmosphere/hillaire_lut.ts
+    - engine/src/shaders/atmosphere/celestial.ts
     - engine/src/shaders/clouds.ts
     - engine/src/shaders/fog.ts
     - engine/src/shaders/physical_sky_ibl.ts
@@ -92,7 +94,7 @@ verifies:
 
 以下均为当前工作树源码实证事实，作为迁移与退役的精确对照：
 
-1. **大气（World 拥有，静态写死）**：`AtmosphereLutResources`（[AtmosphereLutResources.ts:5-13](../../engine/src/render/environment/AtmosphereLutResources.ts#L5-L13)）分配 5 张 `rgba16float` LUT（`transmittance 256×64`、`multipleScattering 64×64`、`scattering 256×128×32`、`higherOrderScattering 256×128×32`、`irradiance 64×16`，合计 **16.05 MiB**），由 [lut.ts](../../engine/src/shaders/atmosphere/lut.ts) 的 Three.js TSL 编译产物一次性生成，物理常量硬编码于 [runtime.ts:7-13](../../engine/src/shaders/atmosphere/runtime.ts#L7-L13)。
+1. **大气（World 拥有，静态写死）**：`AtmosphereLutResources`（[AtmosphereLutResources.ts:5-13](../../engine/src/render/environment/AtmosphereLutResources.ts#L5-L13)）原分配 5 张 `rgba16float` LUT（`transmittance 256×64`、`multipleScattering 64×64`、`scattering 256×128×32`、`higherOrderScattering 256×128×32`、`irradiance 64×16`，合计 **16.05 MiB**），由已退役的 `engine/src/shaders/atmosphere/lut.ts`（Three.js TSL 编译产物）一次性生成，物理常量硬编码于旧 `runtime.ts`。
 2. **大气全部现役直接消费者（共 10 处）**：
    - 仅读 `transmittance`（2D）：[opaque_directional_light.ts:42](../../engine/src/shaders/opaque_directional_light.ts#L42)、[native_surface.ts](../../engine/src/shaders/native/native_surface.ts)（经 `native_surface_lighting.ts`）。
    - 读 `transmittance + scattering + higher_order`（2D + 2×3D）：

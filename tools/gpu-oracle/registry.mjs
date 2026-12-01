@@ -1471,6 +1471,16 @@ entry: "runPineMaterialGpu",
       "Real feedback to shared-pool outbid replacement, pending retirement, publication abort and fenced reuse."
   }),
   Object.freeze({
+    name: "atmosphere-hillaire",
+    file: "engine/tests/oracle/atmosphere-hillaire-gpu.mjs",
+    entry: "runAtmosphereHillaireGpuOracle",
+    requiredFeatures: ["timestamp-query"],
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    timeoutMs: 180000,
+    description:
+      "W1 hard gate: Hillaire EGSR 2020 4-LUT vs CPU double-precision reference (4 optical cases), negative controls, day-night continuity, multi-View altitude isolation, and GPU timestamps."
+  }),
+  Object.freeze({
     name: "self-test-wrong-kernel",
     file: "tools/gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",
     url: "/__gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",

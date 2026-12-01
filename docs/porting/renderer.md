@@ -76,13 +76,14 @@ verifies:
 
 ## 5. 屏幕空间效果（XeGTAO、SSSR）与大气/云雾/透明（V6 M5）
 
-随包许可：`engine/src/render/ao/{LICENSE-XeGTAO.txt, LICENSE-PBRT.txt}`、`engine/src/render/assets/{sssr, clouds, fog, takram}/*`。
+随包许可：`engine/src/render/ao/{LICENSE-XeGTAO.txt, LICENSE-PBRT.txt}`、`engine/src/render/assets/{atmosphere, sssr, clouds, fog}/*`。
 
 | 上游来源 / Revision / License | 源参考文件与函数 | 本地 Owner → 产品 → 消费者 | 保留语义与 WebGPU 适配 |
 | :--- | :--- | :--- | :--- |
 | Intel XeGTAO `a5b1686c7ea37788eeb3576b5be47f7c03db532c` · `MIT` | `XeGTAO.hlsli::{XeGTAO_MainPass, XeGTAO_DepthMIPFilter, XeGTAO_PrefilterDepths16x16}` | `XeGtaoPreparation`/`Main`/`Filter`/`Temporal` → `NativeSurface` | 加权深度、视野空间法线与方向积分；提供 `Performance`/`Fast`/`Directional`/`Reference` 固定档与独立时域稳定 |
 | FidelityFX SDK `c6efa6bf7f2027b3ec94f28578bb5965eabb9e55` · `MIT` | `ffx_sssr_intersect.h::{SampleGGXVNDF, FFX_SSSR_HierarchicalRaymarch, FFX_SSSR_ValidateHit}`、`ClassifyTiles` | `SssrRuntime` (`sssr_*`) → corrected HDR | Base/Coat 独立历史与能量替换；M5 新增空工作闸门与 `quarter-rate` 档 |
-| Takram `b012ad06d858fc035d88aacfd73f092f93c994e4` · `MIT` & Godot `876b290332ec6f2e6d173d08162a02aa7e6ca46d` · `MIT` | Takram `atmosphere`/`clouds.frag::marchClouds`；Godot `volumetric_fog_process.glsl` | `PhysicalEnvironmentRuntime`、`CloudView`、`FogView`、`WeatherEndpoints` → `EnvironmentResolvePass` | M1 新增晴空 6 阶段分帧与 75m 滞回；M5 合并为单一 `rgba32uint` Opaque Endpoint；透明采用有界四近层 + 加权尾 WBOIT（`NativeTransparency`） |
+| [sebh/UnrealEngineSkyAtmosphere](https://github.com/sebh/UnrealEngineSkyAtmosphere/tree/183ead5bdacc701b3b626347a680a2f3cd3d4fbd) `183ead5bdacc701b3b626347a680a2f3cd3d4fbd` · `MIT` | `RenderSkyCommon.hlsl`、`RenderSkyRayMarching.hlsl::{RenderTransmittanceLutPS, NewMultiScattCS, SkyViewLutPS, RenderCameraVolumePS}`、`SkyAtmosphereCommon.cpp` | `AtmosphereLutResources`（World 4-LUT）+ `AtmosphereView`（View SkyView + 32³ Aerial）→ 全 10 个直接消费者 | W1 忠实核移植 Hillaire EGSR 2020 实时动态 4-LUT 并退役 16 MiB 静态 Takram LUT；适配 EEngine Y-up 坐标、Compute `rgba16float`、64 线程共享内存规约、World/View 隔离、线性 Rec.709 辐亮度口径与平滑昼夜月光过渡 |
+| Takram `b012ad06d858fc035d88aacfd73f092f93c994e4` · `MIT` & Godot `876b290332ec6f2e6d173d08162a02aa7e6ca46d` · `MIT` | Takram `clouds.frag::marchClouds`；Godot `volumetric_fog_process.glsl` | `CloudView`、`FogView`、`WeatherEndpoints`（待 W2/W3 退役）→ `EnvironmentResolvePass` | M1 晴空 6 阶段分帧与 75m 滞回保留；Takram 静态大气 LUT 已于 W1 退役；云与雾计划于 W2/W3 替换 |
 
 ---
 

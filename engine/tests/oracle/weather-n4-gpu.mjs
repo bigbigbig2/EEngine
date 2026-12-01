@@ -100,8 +100,8 @@ export async function runWeatherN4Gpu(device) {
       luts: {
         views: {
           transmittance: trans.createView(),
-          scattering: scatter.createView(),
-          higherOrderScattering: scatter.createView()
+          worldSkyView: trans.createView(),
+          multiScattering: trans.createView()
         },
         sampler
       }

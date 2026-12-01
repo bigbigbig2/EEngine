@@ -83,8 +83,8 @@ export async function runWeatherM3Gpu(device) {
     const module = device.createShaderModule({
       code: `${ATMOSPHERE_RUNTIME_WGSL}\n${cloudBindingsWgsl(0, 0)}\n${CLOUD_TRANSPORT_WGSL}
 @group(0) @binding(8) var check_t:texture_2d<f32>;
-@group(0) @binding(9) var check_s:texture_3d<f32>;
-@group(0) @binding(10) var check_h:texture_3d<f32>;
+@group(0) @binding(9) var check_s:texture_2d<f32>;
+@group(0) @binding(10) var check_h:texture_2d<f32>;
 @group(0) @binding(11) var check_sampler:sampler;
 @group(0) @binding(7) var<storage,read_write> output:array<vec4f>;
 @compute @workgroup_size(1) fn main(){
@@ -137,8 +137,8 @@ export async function runWeatherM3Gpu(device) {
     entries.push(
       { binding: 7, resource: { buffer: output } },
       { binding: 8, resource: environment.luts.views.transmittance },
-      { binding: 9, resource: environment.luts.views.scattering },
-      { binding: 10, resource: environment.luts.views.higherOrderScattering },
+      { binding: 9, resource: environment.luts.views.worldSkyView },
+      { binding: 10, resource: environment.luts.views.multiScattering },
       { binding: 11, resource: environment.luts.sampler },
       { binding: 6, resource: selection.irradiance }
     );
@@ -290,8 +290,8 @@ export async function runWeatherM3Gpu(device) {
       depth,
       [
         environment.luts.views.transmittance,
-        environment.luts.views.scattering,
-        environment.luts.views.higherOrderScattering
+        environment.luts.views.worldSkyView,
+        environment.luts.views.multiScattering
       ],
       environment.luts.sampler,
       (table) => {
@@ -326,8 +326,8 @@ export async function runWeatherM3Gpu(device) {
     const queryModule = device.createShaderModule({
       code: `${ATMOSPHERE_RUNTIME_WGSL}\n${cloudBindingsWgsl(0, 0)}\n${CLOUD_TRANSPORT_WGSL}\n${CLOUD_PREFIX_QUERY_WGSL.replaceAll("@group(1)", "@group(0)")}
 @group(0) @binding(7) var air_t:texture_2d<f32>;
-@group(0) @binding(8) var air_s:texture_3d<f32>;
-@group(0) @binding(9) var air_h:texture_3d<f32>;
+@group(0) @binding(8) var air_s:texture_2d<f32>;
+@group(0) @binding(9) var air_h:texture_2d<f32>;
 @group(0) @binding(10) var air_sampler:sampler;
 @group(0) @binding(11) var<storage,read_write> result:array<vec4f>;
 fn reference_span(origin:vec3f,direction:vec3f,low:f32,high:f32)->CloudOptics {
@@ -388,8 +388,8 @@ fn reference_span(origin:vec3f,direction:vec3f,low:f32,high:f32)->CloudOptics {
         entries: [
           ...cloudEntries(cloud, 0).filter(entry=>entry.binding!==35 && entry.binding!==36),
           { binding: 7, resource: environment.luts.views.transmittance },
-          { binding: 8, resource: environment.luts.views.scattering },
-          { binding: 9, resource: environment.luts.views.higherOrderScattering },
+          { binding: 8, resource: environment.luts.views.worldSkyView },
+          { binding: 9, resource: environment.luts.views.multiScattering },
           { binding: 10, resource: environment.luts.sampler },
           { binding: 11, resource: { buffer: result } },
           { binding: 28, resource: { buffer: p.parameters } },
@@ -495,8 +495,8 @@ async function verifyHorizon(device, environment, graphics, input) {
   command.finish();await command.gpuDone;if(generation!==null)environment.commit(generation,command.gpuDone);environment.commitViews(command.gpuDone);
   const module=device.createShaderModule({code:`${ATMOSPHERE_RUNTIME_WGSL}\n${cloudBindingsWgsl(0,0)}\n${CLOUD_TRANSPORT_WGSL}
 @group(0) @binding(7) var t:texture_2d<f32>;
-@group(0) @binding(8) var s:texture_3d<f32>;
-@group(0) @binding(9) var h:texture_3d<f32>;
+@group(0) @binding(8) var s:texture_2d<f32>;
+@group(0) @binding(9) var h:texture_2d<f32>;
 @group(0) @binding(10) var sm:sampler;
 @group(0) @binding(11) var<storage,read_write> output:array<vec4f>;
 @compute @workgroup_size(1) fn main(@builtin(global_invocation_id) id:vec3u){
@@ -524,8 +524,8 @@ async function verifyHorizon(device, environment, graphics, input) {
   const read=device.createBuffer({size:output.size,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
   const encoder=device.createCommandEncoder(),pass=encoder.beginComputePass();pass.setPipeline(pipeline);
   pass.setBindGroup(0,device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:[...cloudEntries(selection,0).filter(e=>e.binding!==35&&e.binding!==36),
-    {binding:7,resource:environment.luts.views.transmittance},{binding:8,resource:environment.luts.views.scattering},
-    {binding:9,resource:environment.luts.views.higherOrderScattering},{binding:10,resource:environment.luts.sampler},{binding:11,resource:{buffer:output}}]}));
+    {binding:7,resource:environment.luts.views.transmittance},{binding:8,resource:environment.luts.views.worldSkyView},
+    {binding:9,resource:environment.luts.views.multiScattering},{binding:10,resource:environment.luts.sampler},{binding:11,resource:{buffer:output}}]}));
   pass.dispatchWorkgroups(100);pass.end();encoder.copyBufferToBuffer(output,0,read,0,output.size);device.queue.submit([encoder.finish()]);
   await read.mapAsync(GPUMapMode.READ);const values=[...new Float32Array(read.getMappedRange())];read.unmap();output.destroy();read.destroy();
   assert.ok(values.every(Number.isFinite));
@@ -638,8 +638,8 @@ async function verifySparseClosure(device, environment, graphics, input, width =
         .end();
       const luts = [
         environment.luts.views.transmittance,
-        environment.luts.views.scattering,
-        environment.luts.views.higherOrderScattering
+        environment.luts.views.worldSkyView,
+        environment.luts.views.multiScattering
       ];
       const forced = frame === 14;
       const demand = (table) => {

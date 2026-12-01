@@ -7,11 +7,13 @@ verifies:
     - docs/workstreams/dynamic-sky-weather-log.md
     - engine/src/render/environment/PhysicalEnvironmentRuntime.ts
     - engine/src/render/environment/AtmosphereLutResources.ts
+    - engine/src/render/environment/AtmosphereView.ts
     - engine/src/render/passes/EnvironmentResolvePass.ts
     - engine/src/render/temporal/GpuRadiometryPass.ts
     - engine/tests/contract/atmosphere-lut.test.mjs
     - engine/tests/contract/physical-environment.test.mjs
     - engine/tests/contract/physical-sky-cache.test.mjs
+    - engine/tests/oracle/atmosphere-hillaire-gpu.mjs
     - engine/tests/oracle/environment-optical-gpu.mjs
     - engine/tests/oracle/sky-radiometry-gpu.mjs
     - tools/gpu-oracle/registry.mjs
@@ -23,20 +25,23 @@ verifies:
 
 ## 状态（2026-12-01）
 
-- **当前阶段：完整三阶段（W1–W7）架构设计与执行文档待评审（分支 `feat/dynamic-sky-weather`，尚未修改任何生产代码）。**
+- **当前阶段：W1（动态物理大气底座与昼夜天体）已全部实现、集中验收通过并闭合（分支 `feat/dynamic-sky-weather`）；停在 W1 退出边界，等待用户确认后展开并开工 W2。**
+- **W1 关键实测闭环**：
+  - 上游固定：`sebh/UnrealEngineSkyAtmosphere`（MIT，commit `183ead5bdacc701b3b626347a680a2f3cd3d4fbd`）已入账 [来源账本](../porting/renderer.md) 及 `engine/src/render/assets/atmosphere/{source.json, LICENSE-UnrealEngineSkyAtmosphere.txt}`；旧 `shaders/atmosphere/lut.ts` 与 `assets/takram/`（16.05 MiB）已彻底删除。
+  - 光学精度（NVIDIA Turing 真实 GPU vs CPU 双精度数值积分，4 组工况 × 5 方向）：`Transmittance` 最大相对误差 **0.84%**（≤ 1.5%），`SkyView` 最大相对误差 **2.34%**（≤ 5.0%），`AerialPerspective` 透射单调递减且散射随距离正增长，负对照（`solarEnabled=false` 严格归零、高雾霾直射衰减 `0.971` vs 理论 `0.969`）、昼夜连续扫描（`+5° → 0° → -6° → -15°` 无跳变、无 22° 人工光晕）、多 View 海拔隔离（2 m vs 4000 m 无串扰）全部通过。
+  - 性能与显存（NVIDIA Turing GPU Timestamp）：稳态帧（0 次 World LUT / 0 次 SkyView）**0.062 ms**，动态太阳更新（仅 `WorldSkyView` + `SkyIrradiance` + View）**0.349 ms**，全量 4-LUT + View 首次重建 **0.651 ms**；显存由 `16.05 MiB` 降至 World `0.30 MiB` + View `0.41 MiB` = **`0.71 MiB`**（净降 **15.34 MiB / -95.6%**）。
 - **已定全气象范围与执行拓扑（2026-12-01 用户确认）**：
   - 路线：**方案 A（RDR2 + MSFS/UE5 屏幕空间轻量化物理闭环）**，支持高于云底的雪山/高楼遮挡与海拔变化，放弃穿云；
-  - **依赖拓扑**：`W1 → W2 → W3 → W4`，之后 **`W5（降水+遮挡图）` 与 `W6（闪电+曝光保护）` 并列解锁**，`W7（地表潮湿/积雪）` 依赖 `W5`；
-  - **纳入**：动态物理大气、昼夜天体与 `wind` 数据契约（W1）、三段统一雾与双保险太阳光束 + `GlobalWindField` GPU 落地 + 退役 `WeatherEndpoints`/`CloudDemand`（W2）、轻量化 4 通道体积云与 2D 卷云（W3）、统一高层 `WeatherController` 状态机并一次性升级 `sky-clouds` 综合展示场景（W4）、独立于 GI 的 `512²` 俯视防室内遮挡图与 GPU 环绕雨/雪粒子及雨幕雪帘（W5）、四位一体雷暴闪电与 `GpuRadiometryPass` `exposureHold` 防黑屏保护（W6）、零新增 PSO 变体的 `NativeSurface` 潮湿积水涟漪与坡度积雪（W7）；
+  - **依赖拓扑**：`W1（已完成） → W2 → W3 → W4`，之后 **`W5（降水+遮挡图）` 与 `W6（闪电+曝光保护）` 并列解锁**，`W7（地表潮湿/积雪）` 依赖 `W5`；
   - **明确不做**：人工太阳/月亮光晕（22° 冰晶晕、附加镜头眩光）与彩虹（仅保留物理大气与 HG-Draine 自然 Mie 散射）；所有 Phase 2/3 特性关闭时保证 0 Pass / 0 显存 / 0 税。
-- **下一可授权模块**：**W1 · 动态物理大气底座与昼夜天体（Hillaire 2020 4-LUT）**，待用户终审架构文档并授权开工。
-- **阻塞项**：无技术阻塞；等待最终审阅与 W1 开工授权。
+- **下一可授权模块**：**W2 · 三段统一雾、太阳光束、`GlobalWindField` + 退役 `WeatherEndpoints`/`CloudDemand`**（待用户确认开工前展开 W2 详细实施卡）。
+- **阻塞项**：无技术阻塞；按协作纪律停在 W1 出口等待下一模块授权。
 
 ## 模块表
 
 | 阶段 / 模块 | 依赖 | 目标与设计 | 验收口径 | 实测链接 / 未测 | 提交 |
 | --- | --- | --- | --- | --- | --- |
-| **Phase 1 · W1**<br>动态物理大气与昼夜天体 | — | Hillaire 2020 4-LUT（World/View 隔离）+ 太阳/月亮/星空 + 176 B 扩展 ABI + `wind` 数据契约，切换全 10 个直接消费者并删除 16 MiB 静态 Takram LUT（[设计 §4](../design/eengine-dynamic-sky-weather-2026-12.md#4-模块-w1-端到端闭环详细设计下一可开工模块)） | [W1 卡](#w1动态物理大气底座与昼夜天体)（待开工） | 未测 | — |
+| **Phase 1 · W1**<br>动态物理大气与昼夜天体 | — | Hillaire 2020 4-LUT（World/View 隔离）+ 太阳/月亮/星空 + 176 B 扩展 ABI + `wind` 数据契约，切换全 10 个直接消费者并删除 16 MiB 静态 Takram LUT（[设计 §4](../design/eengine-dynamic-sky-weather-2026-12.md#4-模块-w1-端到端闭环详细设计下一可开工模块)） | [W1 卡](#w1动态物理大气底座与昼夜天体)（**已闭合**） | 6 组点名合同/单测 55/55；8 个真实 GPU oracle 全绿（0 GPU 错）；`sky-atmosphere` / `sky-clouds` 实景 0 错（数据见 `.local/validation/dynamic-sky-weather/w1/`）；旧 `weather-m3` 稀疏闭包帧 1 单像素波动属 W3 遗留旧云范畴 | `b85dc0ba` |
 | **Phase 1 · W2**<br>三段统一雾、太阳光束、`GlobalWindField` + 退役 Endpoints/Demand | W1 | `GlobalWindField` GPU 落地；`160×90×64`（`0.5–300 m`）时域 Froxel（预留 `lightning_flash`）+ 全程解析双层指数高度雾（>300 m 接管）+ 可选 `1/4` Res 远景太阳光束；切换 Resolve/OIT/SSSR、删 `WeatherEndpoints`/`CloudDemand` 并从旧 `CloudView` 剥离 `fog_header()`；Sponza 验证光柱（[设计 §5](../design/eengine-dynamic-sky-weather-2026-12.md#5-后续模块依赖进入条件与待决点w2--w7)） | 待 W1 闭合后细化卡面 | 未测 | — |
 | **Phase 1 · W3**<br>RDR2/MSFS 轻量化体积云与 2D 卷云 | W2 | `128³ RGBA` + `32³ RGBA` + `2D Curl` + `512² WeatherMap`、`1/4` Res `2×2` Bayer + HZB 截断 + 粗到细空跳 + HG-Draine + 3 阶多散射 + 云底冷蓝/暖地反光 + 预留云内闪槽 + 2D 卷云 + 2 级联 BSM，直接消费 W2 `GlobalWindField`（[设计 §3.3](../design/eengine-dynamic-sky-weather-2026-12.md#33-rdr2--msfs-屏幕空间轻量化体积云与-2d-卷云w3)） | 待 W2 闭合后细化卡面 | 未测 | — |
 | **Phase 1 · W4**<br>统一天气状态机与综合展示验收 | W3 | `WeatherController`（0–24h / 预设融合 / 惯性演进 / 核心滑杆 + 物理覆盖），清理旧 50+ 底层旋钮；一次性升级 `sky-clouds` 为带建筑屋檐+远山+石板地面的综合场景（W4–W7 复用）并完成 Phase 1 1080p 性能收口（[设计 §3.4](../design/eengine-dynamic-sky-weather-2026-12.md#34-统一天气状态机与全局风场w1-契约--w2-风场落地--w4-状态机收口)） | 待 W3 闭合后细化卡面 | 未测 | — |
@@ -85,8 +90,8 @@ verifies:
 | 前置 | 归属 | 状态 | 解除证据 / 阻塞处理 |
 | --- | --- | --- | --- |
 | `core-features-and-limits` 下 `rgba16float` storage+sampled 与 `workgroupSizeZ ≥ 64` | 卡外（设备基线） | 就绪 | 已在 [WEBGPU.md](../WEBGPU.md) 与现役 `AtmosphereLutResources.ts:43-50` 验证 |
-| 固定 `sebh/UnrealEngineSkyAtmosphere`（MIT）commit SHA 并核对算法常数 | 卡内 | 待执行 | W1 开工第 1 步拉取核对并登记 [来源账本](../porting/renderer.md) |
-| 全气象架构设计与 W1 卡面获用户批准 | 卡外（用户评审） | **待评审** | 用户确认后即可开工 |
+| 固定 `sebh/UnrealEngineSkyAtmosphere`（MIT）commit SHA 并核对算法常数 | 卡内 | **已完成** | 已固定 commit `183ead5bdacc701b3b626347a680a2f3cd3d4fbd`，登记 [来源账本](../porting/renderer.md) 及 `engine/src/render/assets/atmosphere/source.json` |
+| 全气象架构设计与 W1 卡面获用户批准 | 卡外（用户评审） | **已批准并闭合** | 用户已授权开工并完成全量 W1 验收 |
 
 - **卡内施工顺序（仅表达依赖，不产生中途停问或分段提交）**：
   1. 核对并固定 `sebh/UnrealEngineSkyAtmosphere`（MIT）算法细节与许可文件，建立 CPU 离线数值积分参考函数供光学单测/oracle 自对照；
