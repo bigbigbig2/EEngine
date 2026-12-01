@@ -1481,6 +1481,16 @@ entry: "runPineMaterialGpu",
       "W1 hard gate: Hillaire EGSR 2020 4-LUT vs CPU double-precision reference (4 optical cases), negative controls, day-night continuity, multi-View altitude isolation, and GPU timestamps."
   }),
   Object.freeze({
+    name: "volumetric-fog-w2",
+    file: "engine/tests/oracle/volumetric-fog-w2-gpu.mjs",
+    entry: "runVolumetricFogW2GpuOracle",
+    requiredFeatures: ["timestamp-query"],
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    timeoutMs: 180000,
+    description:
+      "W2 hard gate: Three-segment unified fog (Froxel Beer-Lambert <2%, 300m seam zero double-counting, VSM light shafts, dual-layer analytic + dy=0 stability, local volumes + local lights, GlobalWindField gust/advection, LightShafts + 0-VRAM idle, dual-View isolation, GPU timestamps)."
+  }),
+  Object.freeze({
     name: "self-test-wrong-kernel",
     file: "tools/gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",
     url: "/__gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",

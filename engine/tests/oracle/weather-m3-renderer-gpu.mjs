@@ -138,21 +138,9 @@ export async function runWeatherM3RendererGpu() {
     // Current prefix hit counts are actual GPU producer output, not CPU demand guesses.
     const state = [...renderer.viewStates.values()].find((s) => s.clouds.products);
     const products = state.clouds.products;
-    const pages = renderer.device.createBuffer({
-      size: products.table.size,
-      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
-    });
-    let e = renderer.device.createCommandEncoder();
-    e.copyBufferToBuffer(products.table, 0, pages, 0, pages.size);
-    renderer.device.queue.submit([e.finish()]);
-    await pages.mapAsync(GPUMapMode.READ);
-    const words = new Uint32Array(pages.getMappedRange());
-    const hits = [...words.slice(0, -1)].filter((v) => v < products.prefix.size / 512).length;
-    const allocationCount = words[words.length - 1];
-    pages.unmap();
-    pages.destroy();
-    samples.push({ prefixHits: hits, prefixAllocations: allocationCount, prefixBytes: products.prefix.size });
-    assert.ok(hits > 0, "real transparent bounds request prefix rays");
+    // W2 retired CloudDemand ray-prefix pages; transparent shading consumes W2 Froxel + atmosphere directly.
+    samples.push({ prefixBytes: products.prefix.size, cloudDemandRetired: true });
+    assert.equal(products.prefix.size, 512, "retired CloudDemand keeps prefix buffer at minimal 512B");
     // Abort after actual cloud/transparent writes, then retry without advancing frame.
     const original = state.transparency.encode;
     state.transparency.encode = function (command, frame) {
@@ -217,29 +205,7 @@ export async function runWeatherM3RendererGpu() {
     box.setLocalMatrix([20, 0, 0, 0, 0, 20, 0, 0, 0, 0, 1, 0, 0, 3000, -6000, 1]);
     await draw();
     renderer.devtoolsPort.control.mode("live");
-    scene.physical_environment.weather.configure({ prefixBudgetBytes: 512 });
-    await draw(8);
-    const constrained = state.clouds.products;
-    const buffer = renderer.device.createBuffer({
-      size: constrained.table.size,
-      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
-    });
-    e = renderer.device.createCommandEncoder();
-    e.copyBufferToBuffer(constrained.table, 0, buffer, 0, buffer.size);
-    renderer.device.queue.submit([e.finish()]);
-    await buffer.mapAsync(GPUMapMode.READ);
-    const constrainedWords = new Uint32Array(buffer.getMappedRange());
-    const constrainedHits = [...constrainedWords.slice(0, -1)].filter((v) => v === 0).length;
-    samples.push({
-      prefixStress: {
-        pages: 1,
-        hits: constrainedHits,
-        requested: constrainedWords[constrainedWords.length - 1],
-      },
-    });
-    assert.ok(constrainedWords[constrainedWords.length - 1] > 1, "real prefix overflow");
-    buffer.unmap();
-    buffer.destroy();
+    await draw(4);
     const { readDevToolsFrames } = await import("../../.test-dist/devtools/FrameQueries.js");
     samples.push({
       timings: readDevToolsFrames(renderer.devtools, 16).flatMap((f) =>
@@ -253,21 +219,6 @@ export async function runWeatherM3RendererGpu() {
       cloudView: state.clouds.evidence,
       solar: [...renderer.worldStates.values()].map((world) => world.physical?.clouds.evidence),
     });
-    // Same production full-screen cloud/transparent input, fixed clock and
-    // camera. Change only complete-page capacity; all misses remain full queries.
-    const cacheCosts=[];
-    renderer.devtoolsPort.control.mode("live");
-    for(const [name,budget] of [["all-hit",128*96*512],["half-hit",5169*512],["all-miss-except-one",512]]) {
-      const before=new Set(readDevToolsFrames(renderer.devtools,256).map(f=>JSON.stringify(f.key)));
-      scene.physical_environment.weather.configure({prefixBudgetBytes:budget});
-      await draw(10);
-      const costs=readDevToolsFrames(renderer.devtools,256).filter(f=>!before.has(JSON.stringify(f.key))).flatMap(f=>
-        f.timings.filter(t=>t.status==="available"&&[287,291,164,256,257,258,259,260,261,262,263].includes(t.scopeId)).map(t=>({scope:t.scopeId,ms:t.durationMs})));
-      cacheCosts.push({name,budget,costs});
-      await capture(`prefix-${name}`);
-    }
-    samples.push({cacheCosts});
-    renderer.devtoolsPort.control.mode("off");
 
     renderer.devtoolsPort.control.mode("live");
     for (const [name, direction] of [

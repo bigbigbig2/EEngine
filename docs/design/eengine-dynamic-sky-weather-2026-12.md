@@ -18,8 +18,8 @@ verifies:
     - engine/src/render/environment/CloudResources.ts
     - engine/src/render/environment/CloudView.ts
     - engine/src/render/environment/CloudTemporal.ts
-    - engine/src/render/environment/CloudDemand.ts
-    - engine/src/render/environment/WeatherEndpoints.ts
+    - engine/src/render/environment/GlobalWindField.ts
+    - engine/src/render/environment/LightShaftsPass.ts
     - engine/src/render/environment/FogView.ts
     - engine/src/render/passes/EnvironmentResolvePass.ts
     - engine/src/render/temporal/GpuRadiometryPass.ts
@@ -99,7 +99,7 @@ verifies:
    - 仅读 `transmittance`（2D）：[opaque_directional_light.ts:42](../../engine/src/shaders/opaque_directional_light.ts#L42)、[native_surface.ts](../../engine/src/shaders/native/native_surface.ts)（经 `native_surface_lighting.ts`）。
    - 读 `transmittance + scattering + higher_order`（2D + 2×3D）：
      - World 级：[PhysicalSkyIblResources.ts:395](../../engine/src/render/environment/PhysicalSkyIblResources.ts#L395)（[physical_sky_ibl.ts:38](../../engine/src/shaders/physical_sky_ibl.ts#L38)）、[gi_world_environment.ts:25-33](../../engine/src/shaders/gi/gi_world_environment.ts#L25-L33)（同时被 `GiSurfaceCache.ts:447`、`GiWorldRadianceCache.ts:415`、`GiScreenProbes.ts:1093`、`GiRoughSpecular.ts:302` 共享绑定）。
-     - View 级：[EnvironmentResolvePass.ts:57-59](../../engine/src/render/passes/EnvironmentResolvePass.ts#L57-L59)、[SssrRuntime.ts:1003](../../engine/src/render/reflections/SssrRuntime.ts#L1003)（[sssr_intersect.ts:67](../../engine/src/shaders/sssr/sssr_intersect.ts#L67)）、[FogView.ts:591](../../engine/src/render/environment/FogView.ts#L591)、[CloudView.ts](../../engine/src/render/environment/CloudView.ts)、[WeatherEndpoints.ts](../../engine/src/render/environment/WeatherEndpoints.ts)、[native_transparency.ts:15](../../engine/src/shaders/native/native_transparency.ts#L15)。
+     - View 级：[EnvironmentResolvePass.ts:57-59](../../engine/src/render/passes/EnvironmentResolvePass.ts#L57-L59)、[SssrRuntime.ts:1003](../../engine/src/render/reflections/SssrRuntime.ts#L1003)（[sssr_intersect.ts:67](../../engine/src/shaders/sssr/sssr_intersect.ts#L67)）、[FogView.ts](../../engine/src/render/environment/FogView.ts)、[CloudView.ts](../../engine/src/render/environment/CloudView.ts)、`WeatherEndpoints.ts`（W2 已退役删除）、[native_transparency.ts:15](../../engine/src/shaders/native/native_transparency.ts#L15)。
    - 编排与绑定校验：[FrameProgramLowering.ts:693,816,1651](../../engine/src/render/program/FrameProgramLowering.ts#L693)、[FrameProgramBindings.ts:345](../../engine/src/render/program/FrameProgramBindings.ts#L345)、[ZeroGeometryEnvironment.ts:167,216](../../engine/src/render/program/ZeroGeometryEnvironment.ts#L167)。
 3. **云、雾与端点重税**：
    - `WeatherEndpoints` 为不透明像素分配全分辨率 `rgba32uint`（1080p = **31.64 MiB**）并运行多 Pass 填充；

@@ -59,3 +59,23 @@ verifies:
 - **未跑项及原因**：
   - 按 `AGENTS.md` 第 6 条未运行全库测试（`npm test` / `test:node` / `check:unit`）；
   - `weather-m3` 独立旧云 oracle 中大气解析/前缀/地平线全部通过，但旧 `CloudView` 时序稀疏闭包在 frame=1 有 1 像素 `maxT=0.128`（`p99T=0.00146`）波动，属 W3 待整体替换的遗留云时序逻辑，非 W1 回归（且 `weather-m3-renderer` 端到端全绿）。
+
+## 2026-12-02 · 模块 W2 完成：三段统一雾、太阳光束、`GlobalWindField` + 退役 `WeatherEndpoints`/`CloudDemand`
+
+- **改动**（提交 `130572f1` + 本验证与文档提交）：
+  - 新增 World 级 `GlobalWindField`（`64 B` 单调积分平流 Uniform + 一次性烘焙 `256×256 rgba16float = 0.50 MiB` 阵风贴图）及 WGSL（`wind_sample_world` / `wind_advect_xz`），接入 `PhysicalEnvironmentRuntime` 生命周期；
+  - 重写 `FogView` 与 `shaders/atmosphere/{height_fog, volumetric_fog}.ts`：融合 2-Pass 时域 3D Froxel（`performance 128×72×64 = 13.50 MiB`、`balanced 160×90×64 = 21.09 MiB`、`quality 160×90×96 = 31.64 MiB`，关闭严格 **0 B**），集成 HG-Draine（SIGGRAPH 2023）物理相函数、VSM 体积光束阴影、Hillaire `SkyIrradiance`、局部点/聚光灯与 `ParticipatingMediaVolume`、风驱动 3D 雾噪、90% 时域重投影与 W6 `lightning_flash` 槽位；`> 300 m`（或 Froxel 关闭时全程）由双层闭式解析指数高度雾接管，并在 `RendererCore` 按 A3 自动同步 `aerialStartDistanceKm = 0.3`（0 次 World LUT 重建）；
+  - 新增 View 级可选 `1/4` Res 远景太阳光束 `LightShaftsPass`（`Occlusion` + 24-tap IGN 径向衰减，背光平滑归零，无人工太阳光晕/彩虹，关闭严格 **0 Pass / 0 B**）；
+  - 解耦 `fog` / `clouds` / `lightShafts` 开关与管线准备，原子切换 `EnvironmentResolvePass`、`NativeTransparency`、`SssrRuntime`、`VsmReceiverDemandPass`、`LocalLightWorkGenerator`、`FrameProgramLowering`、`EmptySceneFrame`、`RendererCore`，剥离旧 `CloudView`/`clouds.ts` 中的全部 `fog_header()` 与透明前缀耦合，并**彻底删除** `WeatherEndpoints.ts`、`weather_endpoints.ts`、`weather_endpoint_abi.ts`、`CloudDemand.ts`。
+- **关键决策与捕获缺陷（已修复）**：
+  - **2-Pass 融合 Froxel + 粗探针占用替代 3-Pass**：否决单独分配第四张 3D 密度贴图，改为融合 `InjectAndScatter` + `Integrate`（3 张 `rgba16float` 贴图精确对齐 21.09 MiB 预算），而 VSM/LocalLight 媒体占用改用轻量 `40×24×16` 解析密度探针直读 `FogParameters + FogLocalVolume[]`，额外省下 7 MiB 显存与 60× 派发开销。
+  - **半纹素 Froxel 切片修正与核心 WGSL 拆分**：`fog_sample_froxel` 补偿半纹素中心偏移将 Beer-Lambert 误差压至 **0.776% / 0.094%**；将 `FOG_CORE_TYPES_WGSL` 从 `FOG_TYPES_AND_SAMPLING_WGSL` 拆出，避免不引入 `PhysicalEnvironmentParameters` 的 `Integrate` 与媒体占用 shader 报未解析类型。
+  - **解耦与生产边界缺陷修复**：真实 GPU oracle 依次捕获并修复 4 处生产缺陷——① `CloudResources.select` 残留 `|| snapshot.mediaEnabled` 导致仅开雾未开云时触发未准备的云选择；② `FogView` VSM `layout: "auto"` 剔除未使用采样器绑定 3；③ `volumetric_fog.ts` 在 `withShadows && withLocalLights` 同时开启时重复声明 `GpuPrimitiveTypeTable`；④ `GpuNativeMaterialScene` 补齐 `Snapshot.fog` 并在 `FrameProgramLowering` 始终为透明通道提供 `fogOwner` 安全绑定，避免异步切换雾开关帧缺 binding 23。
+- **已跑验证与数据（`.local/validation/dynamic-sky-weather/w2/`）**：
+  - TypeScript & 代码规范：`tsc --noEmit -p engine`、`examples` `typecheck:sky` & `typecheck:sky-clouds` 0 错误；8 个新建/重写文件 `style-guard` **0 finding**；
+  - 点名合同测试（5 文件，41/41 通过）：`fog-w2.test.mjs`、`atmosphere-lut.test.mjs`、`weather-m3.test.mjs`、`frame-program.test.mjs`、`transparency-m2.test.mjs`；
+  - 串行真实 GPU Oracle（8/8 通过，0 GPU 错，NVIDIA Turing + Chrome 158）：`volumetric-fog-w2`（9/9 硬门禁全绿：Beer-Lambert 0.776%/0.094%、300 m 接缝跳变 0.00011、295 m Aerial `[0,0,0,1]`、`FogView` Balanced **0.591 ms**、`LightShafts` `1080p→1/4` **0.127 ms**）、`fog-m4-renderer`（含迁移后的生产 Froxel VSM 遮挡/透光双态 `0.452 / 1.000` 与关闭 0 B 回收）、`weather-m3-renderer`（含退役 `CloudDemand` 断言）、`atmosphere-hillaire`、`environment-optical`、`environment-m1-renderer`、`multi-view`、`gi-surface-cache`；
+  - Headless Chrome 实景验收（`browser-acceptance.json` + 3 张截图目视通过）：`/modules/sky-atmosphere/index.html?devtools=0` 与 `/modules/sky-clouds/index.html?devtools=0&preset=day` 0 错，实测显存严格 `0 B → 21.09 MiB + 0.43 MiB → 0 B`。
+- **未跑项及原因**：
+  - 按 `AGENTS.md` 第 6 条未运行全库测试（`npm test` / `test:node` / `check:unit`）；
+  - 停在 W2 出口，等待用户授权开工 W3。
