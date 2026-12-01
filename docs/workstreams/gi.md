@@ -15,6 +15,8 @@ verifies:
 
 ## 状态（2026-11-30）
 
+- **G7 · 运行时纠错，画质未闭合（2026-12-01）：** SDF 合成队列按当前环窗逐级去除过期、重复页；屏幕照明历史改用同三角形覆盖与深度面，并按实际采集帧的投影重投影。固定曝光的 Sponza 对照确认暗区突亮减少，关闭 GI 的运动误差仍显著更低，折返整体误差未改善。保留已验证的正确性修复；不重 Cook，不再凭总图调阈值。见日志及 `.local/validation/gi/g7-runtime-fix/`。
+
 - **G2 · 画质回归修复：** 已区分几何存在与探针辐亮度就绪；NativeSurface 双线性和八邻域兜底共用深度/法线门，连续缺样的历史会退出。RTX 2060 SUPER 定向画质、Sponza、多 View 与 G4a 回归证据见 `.local/validation/gi/quality-pass/`。本轮不改采样率、公开配置或绑定 17/18/19。
 
 - **路线已换，2026-11-28 用户批准。** GI 从"体积辐照场（B1）"改为"屏幕 probe 最终收集 + 世界表面辐亮度缓存 + 稀疏 SDF 追踪"。B0/B1 的设计、工作线、日志和实测已归档到 `docs/history/`（见[决策记录](#决策记录)）。
@@ -34,6 +36,7 @@ verifies:
 | **G5 · C-WebGPU 动态稳态架构升级** | `8×8` 抖动探针（1/2 棋盘格）+ SH-L1 Ray Guiding + `gi_world_irradiance` 去遮挡兜底 + 独立像素级时空降噪（[设计 §6.7](../design/eengine-gi-surface-cache-2026-11.md#67-g5--c-webgpu-动态稳态架构升级详细设计)） | [G5 卡](#g5c-webgpu-动态稳态架构升级)（已演进为 G6 路线 A） | `8cd9e53f` | `8cd9e53f` |
 | **G6-P · 8×8 八面体方向域屏幕探针与表面缓存降噪** | `16×16` 探针 + `8×8` 半球八面体方向缓存 + 零萤火虫优先刷新 + 共享内存视差方向域复用直接积分 SH-L1（删 64 px À-Trous）+ `GiSurfaceCache` 多反弹降噪（[设计 §6.8.1](../design/eengine-gi-surface-cache-2026-11.md#681-g6-p阶段-1--88-八面体方向域屏幕探针与表面缓存降噪)） | [G6-P 卡](#g6-p88-八面体方向域屏幕探针与表面缓存降噪)（✅ 已通过，由 `G6-W` 完成 6 ms 性能收口） | [日志 2026-12-01](gi-log.md#2026-12-01--g6-p-阶段-1-落地与真机标定88-八面体方向域屏幕探针--表面缓存方差治本) | 本提交 |
 | **G6-W · 稀疏世界辐亮度缓存（WRC）+ 短程截断** | 2 级 `12×6×12` 环形世界方向探针（`0.972 MiB`）+ Pass 2B1 `R_near = 8.5 m` 远场 O(1) WRC 查表 + `8 spp` / Pass 3C/3D 共面探针空域滤波 / R2 QMC / SDF 稳态限幅 + 3-tap 重心上采样（[设计 §6.8.2](../design/eengine-gi-surface-cache-2026-11.md#682-g6-w阶段-2--稀疏世界辐亮度缓存-wrc-与-1080p-6-ms-性能收口2026-12-01-实机闭合)） | [G6-W 卡](#g6-w稀疏世界辐亮度缓存wrc与短程截断)（✅ 全门通过，1080p Sponza P50 `4.77 ms` / P95 `5.48 ms ≤ 6.0 ms`，CV `0.0376`，换光 `0.642 s`） | [日志 2026-12-01](gi-log.md#2026-12-01--g6-w-阶段-2-落地与-1080p-6-ms-全门闭合稀疏世界辐亮度缓存-wrc--全链路收口) | `c87b3862` + 本提交 |
+| **G7 · 细长折角孤岛与移动态漏光根治** | 6 轴分面世界砖 `GiBrickSh6`（`24×12×24×6`）+ 孤立折角防脉冲 + 双阶段安全射线起点 / Fine SDF 视锥优先滚动 / WRC `8.5 m` 紧门控 + 镜面天空泄漏封堵（[设计 §6.9](../design/eengine-gi-surface-cache-2026-11.md#69-g7--细长折角孤岛与移动态漏光根治架构重构详细设计)） | [G7 卡](#g7细长折角孤岛与移动态漏光根治架构重构)（运行时纠错已验证，画质未闭合） | `.local/validation/gi/g7-runtime-fix/` | 未提交 |
 | **G4a · 粗糙镜面兜底** | SSSR miss 三段式路由（`r < 0.25` 保留 / `[0.25, 0.60)` Compact Indirect World SDF / `r ≥ 0.60` Probe SH-L1）（[设计 §6.5](../design/eengine-gi-surface-cache-2026-11.md#65-g4--镜面与资格方向级设计)）；G4b–G4e 待硬件/资产 | [G4a 卡](#g4a粗糙镜面兜底)（✅ 已通过） | `.local/validation/gi/final_fix/` | `93a667d9` + 本提交 |
 
 **跨模块锚点**（[设计 §6.3](../design/eengine-gi-surface-cache-2026-11.md#63-跨模块锚点g1-定下后续模块不得改)）：A1 变化源分开判定、A2 World 只有 trace / radiance 两个入口、A3 三态语义、A4 cell 键不变字段只追加、A5 每 serial 一次 World 且无 CPU 回读、A6 绑定 17/18/19 在 G2 定稿、A7 每阶段有界、A8 实例三类。G1/G2 施工中不得违反；任何卡想改锚点先停问。
@@ -239,6 +242,48 @@ verifies:
 
 - **整卡交付（路线 A 阶段 2，✅ 已实机闭合）：** 新增 `GiWorldRadianceCache` + `gi_world_radiance_cache.ts`（2 级 `12×6×12` 环形 Clipmap，`0.972 MiB`、scope `228`），接入 `GiRenderer`、`Pass 1` 按需标记与 `Pass 2B1` `R_near = 8.5 m` 远场查表，配合 `performance` `8 spp`、`GiSurfaceCache` `U_CELLS=4096` + R2 QMC 单反弹射线、Pass 3B `3×3` 切空间预载与 `GiWorldSdf` 稳态合成限幅 `128` 砖，在 1080p Sponza 上实现 `P50 = 5.03 ms / P95 = 5.78 ms ≤ 6.0 ms`、静态 CV `0.0532`、换光 `0.179 s / 1.429 s` 与全套 5 个硬件 oracle + 6 份 GI 单测 100% 通过。
 
+### G7：细长折角孤岛与移动态漏光根治架构重构
+
+**整卡交付（基于 `c3cc350e` 一次交付三层闭环，授权后连续推进至集中验收，不在卡内退回单法线砖或 `3.0 m` WRC 截断）：**
+
+1. **层 1 · 6 轴分面世界砖缓存（`GiBrickSh6`）与孤立探针防脉冲（`gi_screen_probe.ts` / `GiScreenProbes.ts`）：**
+   - 将 `GiBrickSh` 从 `32×16×32` 单法线砖重构为 `24×12×24 × 6` 轴分面环形砖（`0.75 m` 格距、`41,472` 面槽、`GI_BRICK_SH_ACCUM_WORDS = 14`、`4.11 MiB`），按主轴 `gi_brick_axis(n) ∈ [0..5]` 独立原子注入（收敛加权最高 `16:1`，`scale = 4.0 * wF` 防 `i32` 溢出）与独立 EMA 解析，彻底杜绝平墙法线覆盖牛腿/门框/拱肋；
+   - Pass 5A 升级为 Ambient-Cube 6 面基三线性查询（按 `geoN²` 权重最多采 3 个同号面，轴对齐墙仅查 1 面），叠加砖基亮度钳位（`≤ max(2.2×brickLum, 1e-4×1024)`）、低历史 `skyVis` 钳位（`≤ brickSky + 0.08`）与 `85% -> 10%` 主基底交接；
+   - Pass 3A/3B 对共面邻居 `< 2` 且低历史的孤立探针收紧方向离群截尾并施加 `0.55×` 低支撑置信度标记。
+2. **层 2 · 物理漏光源头封堵（`gi_screen_probe.ts` / `GiScreenProbes.ts` / `GiWorldSdf.ts` / `GiRenderer.ts` / `gi_world_radiance_cache.ts`）：**
+   - 双阶段安全射线起点：屏幕 HiZ 追踪改为视距自适应微偏 `0.02..0.045 m`，近距 miss 交接 SDF 用 `0.072 m` 法线偏移 + `0.015 m` 射线前移（严格避开 `0.06 m` Fine SDF 自交且缩紧穿壁）；
+   - `GiWorldSdf.ts` 引入相机朝向视锥前方优先滚动排序（前方权重 `0.25×`）与 Fine 滚动稳态预算 `256` 砖/帧；
+   - `GiScreenProbes.ts` 改用非抖动 `cameraPosition / cameraForward` 判定 `cameraStatic`，修复 FSR3/TAA 下静止态无法锁瓦片中心；
+   - `gi_world_radiance_cache.ts` 锁定 `GI_WRC_NEAR_RADIUS = 8.5` 并收紧 `gi_wrc_try_corner` 跨墙深度剔除（`-0.35 / -0.20`）。
+3. **层 3 · 镜面反射天空泄漏封堵（`gi_rough_specular.ts` / `native_surface.ts`）：**
+   - `gi_rough_specular.ts:262` 将 `indoorOccluded` 改为 `!probeValid || bSkyVis < 0.08`（默认保守遮蔽，禁薄缝处粗 SDF 逃逸写天空）；
+   - `native_surface.ts:444-456` 在 `native_gi_specular` 中对 `raw_vis` 叠加置信度门控 `smoothstep(0.25, 0.70, probe.visibility.a)`。
+4. **单测、合同测试与 WGSL 静态审计补齐：**
+   - 新增/更新单测覆盖：6 轴分面索引与正交墙-牛腿零互盖数学、`i32` 原子累加防溢出上界、Ambient-Cube 轴权重守恒（`∑n_i² = 1`）、Fine SDF 视锥前方排序、`GI_WRC_NEAR_RADIUS === 8.5` 锁定、以及 `Pass 5A <= 16` 存储缓冲 / `<= 4` 存储纹理 / 0 `rg16float` 合同测试。
+
+**范围：**
+- **可改：** `engine/src/shaders/gi/gi_screen_probe.ts`、`engine/src/render/gi/GiScreenProbes.ts`、`engine/src/render/gi/GiWorldSdf.ts`、`engine/src/render/gi/GiRenderer.ts`、`engine/src/shaders/gi/gi_world_radiance_cache.ts`、`engine/src/shaders/gi/gi_rough_specular.ts`、`engine/src/shaders/native/native_surface.ts`、`engine/tests/unit/gi-*.test.mjs`、`docs/design/eengine-gi-surface-cache-2026-11.md`、`docs/workstreams/gi*.md`。
+- **禁止改动：** OEGPACK 格式、cooker、公开 GI API、NativeSurface 绑定 17/18/19 格式与槽位（锚点 A6）、`sssr_intersect.ts`、`vsm_sampling.ts`（GI-off 对照已排除 VSM 根因）。
+
+**卡内施工顺序（仅表依赖关系，不停点）：**
+1. 实施层 2（`GiWorldSdf.ts` 视锥滚动、`GiRenderer.ts` / `GiScreenProbes.ts` 非抖动静态判定、双阶段射线起点、`gi_world_radiance_cache.ts` 跨墙紧门控）；
+2. 实施层 1（`GiBrickSh6` 6 轴分面重构 + Pass 3A/3B 孤立探针防脉冲 + Pass 5A Ambient-Cube 查询与砖基钳位）；
+3. 实施层 3（`gi_rough_specular.ts` 保守遮蔽 + `native_surface.ts` 镜面置信度门控）；
+4. 补齐全部离线单测与 WebGPU 绑定/屏障/均匀控制流静态审查（`webgpu-review` 清单），跑 `tsc`、`build:test`、`check:docs` 与全部 GI 点名单测；
+5. 交付干净补丁（基于 `c3cc350e`）供真机运行 Sponza 走廊漫游实拍与硬件 GPU oracle 验收。
+
+**集中验收（硬门）：**
+
+| # | 条目 | 判定（硬门） | 预计耗时 |
+| --- | --- | --- | --- |
+| 1 | `npx tsc --noEmit -p engine`、`npm --prefix engine run build:test`、`node tools/check-docs.mjs` 与全部 GI 点名单测（含新增 G7 6 轴分面砖/防溢出/视锥滚动/孤立探针/镜面门控合同单测） | 全部通过，0 新增 TS 错、0 文档错、0 绑定超限 | ≈ 2 min |
+| 2 | 真机硬件回归：`gi-screen-probe`、`gi-surface-cache`（≥ 8/9）、`gi-g4a-rough-specular`、`gi-toggle`、`multi-view`（19/19） | 全部通过、0 GPU 校验错 | ≈ 5 min |
+| 3 | 真机 `gi-g2-sponza` + `examples/integrated/sponza` 暗走廊（含牛腿/门框/拱肋）连续漫游实测 | 3 机位 0 黑块、Static CV ≤ 0.05、Dolly/Pan 闪烁 ≤ 0.06、换光恢复 ≤ 1.5 s、240 ABBA P95 ≤ 6.0 ms、全量 GI 显存 ≤ 96 MiB；**暗走廊漫游牛腿/门框/拱肋不再出现突发性局部爆亮斑** | ≈ 6 min |
+
+**退出与停问条件：**
+- **通过：** 硬门 1–3 全过，且真机 Sponza 走廊漫游录屏确认牛腿/门框/拱肋亮斑根除；同步 `gi-log.md` 与性能页。
+- **停问：** 若 3 层封堵后走廊漫游仍残留可复现亮斑，停止继续调参，先在 Sponza 内开启 `gi-diffuse` / `gi-specular` / `skyVis` 调试视图逐通道抓帧隔离，再决定是否需要进一步引入自适应细分探针（Lumen Adaptive Placement）或有符号资产 SDF。
+
 ## 决策记录
 
 | 日期 | 模块 | 决定与理由 | 证据 |
@@ -262,3 +307,4 @@ verifies:
 - ~~G3a 需要 `GpuScene` 暴露变更日志，属于共享契约改动，G3a 开工前停问~~：已闭合（`GpuScene.changesSince` 只读有界环形日志已合入）。
 - G3d 选植被遮挡体积还是 coverage SDF，取决于植被模块 B 提交后的原型数据。
 - ~~**G3 / G4a 回归遗留项**~~：已全部闭合（`.local/validation/gi/final_fix/`，`buildId = 5e141738fe`）——`multi-view`（19/19，0 GPU 错）、`gi-screen-probe`（`0.1499 / 0.1295`）、`gi-surface-cache`（8/9）、`gi-g2-sponza`（#4 黑块 `0%–0.098%` / 阴影提亮 `6.59×–9.51×`，#5 `0.0387 / 0.0776 / 0.0814`，#6 换光 `0.0826 s / 0.7273 s`，#7 P50 `+2.301 ms` / P95 `+3.254 ms`）全部通过；`sssr-production` 报错点位于 GI 关闭段，确认属 master 既有基线。
+| 2026-12-01 | G7 | 用户实机 GI-off 对照证实 Sponza 走廊牛腿/门框/拱肋闪烁亮斑 100% 源于 GI 链路；否决单法线 `GiBrickSh` 与 `3.0 m` WRC 截断，定稿 G7 三层架构重构（6 轴分面世界砖 `GiBrickSh6` + 双阶段安全起点/Fine 视锥优先滚动/WRC `8.5 m` 紧门控 + 镜面天空泄漏封堵），先落设计与工作线卡再开工 | [设计 §6.9](../design/eengine-gi-surface-cache-2026-11.md#69-g7--细长折角孤岛与移动态漏光根治架构重构详细设计)；[G7 卡](#g7细长折角孤岛与移动态漏光根治架构重构) |

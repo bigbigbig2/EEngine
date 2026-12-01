@@ -442,7 +442,10 @@ fn native_gi_reactive(pixel: vec2u, position: vec3f, guide_normal: vec3f) -> f32
 // visibility; the occluded lobe evaluates the probe SH-L1 along the reflection direction R.
 // Smooth indoor deadzone suppresses isolated 4-spp sky leaks from sparkling on dark walls.
 fn native_gi_specular(environment: vec3f, probe: NativeGiProbe, reflection_dir: vec3f, n_dot_v: f32, roughness: f32) -> vec3f {
-  let raw_vis = saturate(probe.visibility.r);
+  // G7 Layer 3: gate sky specular visibility by probe confidence (visibility.a = sky_conf.y)
+  // so low-confidence / newly disoccluded isolated edge pixels never flash unoccluded sky IBL.
+  let conf_gate = smoothstep(0.25, 0.70, saturate(probe.visibility.a));
+  let raw_vis = saturate(probe.visibility.r) * select(1.0, conf_gate, probe.valid > 0.0);
   let visibility = smoothstep(0.06, 0.30, raw_vis) * raw_vis;
   if probe.valid <= 0.0 {
     return environment * visibility;

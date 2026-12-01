@@ -119,7 +119,7 @@ test("G6-W WRC WGSL contracts: Anchor A2/A3, 10x10 gutter bilinear, 8-corner tri
     assert.ok(!/rg16float/.test(src), "WRC must stay within WebGPU core storage texture formats");
   }
   assert.ok(sample.includes("fn gi_wrc_sample(worldPos: vec3f, dir: vec3f) -> GiWrcSample"));
-  assert.ok(sample.includes("vMin < distPQ - 0.55") && sample.includes("visWeight = smoothstep(distPQ - 0.35, distPQ - 0.05, visDist)"), "2x2 soft wall visibility guard required");
+  assert.ok(sample.includes("vMin < distPQ - 0.35") && sample.includes("visWeight = smoothstep(distPQ - 0.20, distPQ - 0.03, visDist)"), "2x2 soft wall visibility guard required");
   assert.ok(sample.includes("for (var dy = 0; dy <= 1; dy++)"), "2x2 valid-masked octahedral bilinear required");
   assert.ok(sample.includes("for (var c = 0u; c < 8u; c++)"), "complete 8-corner trilinear loop required");
   assert.ok(mark.includes("fn gi_wrc_mark_point(worldPos: vec3f)"));

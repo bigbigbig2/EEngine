@@ -14,6 +14,7 @@ import {
   giBrickShInjectWgsl,
   giBrickShResolveWgsl,
   GI_SCREEN_PROBE_GEOMETRY_BYTES,
+  GI_SCREEN_PROBE_LIT_MAX_FOOTPRINT,
   GI_SCREEN_PROBE_OCT_SIZE,
   GI_SCREEN_PROBE_PARAMS_BYTES,
   GI_SCREEN_PROBE_QUEUE_ITEM_BYTES,
@@ -59,6 +60,7 @@ export interface GiScreenProbeEncodeInput {
   readonly lightingResponse: 0 | 1 | 2 | boolean;
   readonly viewProjectionMatrix: ArrayLike<number>;
   readonly cameraPosition?: readonly [number, number, number];
+  readonly cameraForward?: readonly [number, number, number];
   readonly depth: GPUTexture;
   readonly nearest: GPUTexture;
   readonly camera: GPUBuffer;
@@ -259,8 +261,11 @@ interface ScreenProbeViewResources {
   pixelSpatial2G0: readonly [GPUBindGroup, GPUBindGroup] | null;
   ping: 0 | 1;
   hasHistory: boolean;
-  hasPrevLit: boolean;
+  prevLitViewFrame: number;
+  hasPrevCamPose: boolean;
   prevViewProjection: Float32Array;
+  prevCamPos: Float32Array;
+  prevCamFwd: Float32Array;
 }
 
 /**
@@ -580,9 +585,10 @@ export class GiScreenProbes {
     const outSh0 = makePxTex("GI/screen probe out SH0", "rgba32uint", 16);
     const outSh1 = makePxTex("GI/screen probe out SH1", "rgba32uint", 16);
     const outMeta = makePxTex("GI/screen probe out meta", "rgba16float", 8);
-    const prevLitW = Math.max(1, Math.ceil(width / 2));
-    const prevLitH = Math.max(1, Math.ceil(height / 2));
-    const prevLitColor = makeTexSized("GI/screen probe prev lit HDR", prevLitW, prevLitH, "rgba16float", 8);
+    const prevLitDiv = profile === "quality" ? 2 : GI_SCREEN_PROBE_LIT_MAX_FOOTPRINT;
+    const prevLitW = Math.max(1, Math.ceil(width / prevLitDiv));
+    const prevLitH = Math.max(1, Math.ceil(height / prevLitDiv));
+    const prevLitColor = makeTexSized("GI/screen probe prev lit surface", prevLitW, prevLitH, "rgba32uint", 16);
 
     const rw = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
     const probeGeometry = makeBuf("GI/screen probe geometry", grid.count * GI_SCREEN_PROBE_GEOMETRY_BYTES, rw);
@@ -693,8 +699,11 @@ export class GiScreenProbes {
       pixelSpatial2G0: null,
       ping: 0,
       hasHistory: false,
-      hasPrevLit: false,
+      prevLitViewFrame: -2,
+      hasPrevCamPose: false,
       prevViewProjection: new Float32Array(16),
+      prevCamPos: new Float32Array(3),
+      prevCamFwd: new Float32Array(3),
     };
   }
 
@@ -939,7 +948,10 @@ export class GiScreenProbes {
 
     const rollbackPing = state.ping;
     const rollbackHasHistory = state.hasHistory;
+    const rollbackHasPrevCamPose = state.hasPrevCamPose;
     const rollbackPrevVp = new Float32Array(state.prevViewProjection);
+    const rollbackPrevCamPos = new Float32Array(state.prevCamPos);
+    const rollbackPrevCamFwd = new Float32Array(state.prevCamFwd);
 
     const cur = state.ping;
     const prev: 0 | 1 = cur === 0 ? 1 : 0;
@@ -961,22 +973,40 @@ export class GiScreenProbes {
     u32[9] = typeof input.lightingResponse === "number" ? input.lightingResponse : (input.lightingResponse ? 1 : 0);
     u32[10] = this.noiseBuffer !== null ? 1 : 0;
     u32[11] = maxHistory;
+    // G7 Layer 2: detect static camera from unjittered world pose (position + forward) so
+    // FSR3/TAA sub-pixel projection jitter never defeats Pass 1 static tile-center lock.
     let cameraStatic = state.hasHistory && !resetHistory;
     if (cameraStatic) {
-      for (let i = 0; i < 16; i++) {
-        if (Math.abs((input.viewProjectionMatrix[i] ?? 0) - state.prevViewProjection[i]!) > 1e-5) {
+      if (input.cameraPosition !== undefined && state.hasPrevCamPose) {
+        const posMoved =
+          Math.abs(input.cameraPosition[0] - state.prevCamPos[0]!) > 1e-4 ||
+          Math.abs(input.cameraPosition[1] - state.prevCamPos[1]!) > 1e-4 ||
+          Math.abs(input.cameraPosition[2] - state.prevCamPos[2]!) > 1e-4;
+        const fwdMoved =
+          input.cameraForward !== undefined &&
+          (Math.abs(input.cameraForward[0] - state.prevCamFwd[0]!) > 1e-4 ||
+            Math.abs(input.cameraForward[1] - state.prevCamFwd[1]!) > 1e-4 ||
+            Math.abs(input.cameraForward[2] - state.prevCamFwd[2]!) > 1e-4);
+        if (posMoved || fwdMoved) {
           cameraStatic = false;
-          break;
+        }
+      } else {
+        for (let i = 0; i < 16; i++) {
+          if (Math.abs((input.viewProjectionMatrix[i] ?? 0) - state.prevViewProjection[i]!) > 1e-5) {
+            cameraStatic = false;
+            break;
+          }
         }
       }
     }
     u32[12] = state.gridW;
     u32[13] = state.gridH;
-    u32[14] = state.hasPrevLit && !resetHistory ? 1 : 0;
+    u32[14] = state.prevLitViewFrame === input.view.frame_index - 1 && !resetHistory ? 1 : 0;
     u32[15] = cameraStatic ? 1 : 0;
     for (let i = 0; i < 16; i++) {
       f32[16 + i] = state.prevViewProjection[i]!;
     }
+    f32.set(input.view.gpu_previous_camera_state.viewProjectionMatrix, 32);
     this.device.queue.writeBuffer(state.paramsUniform, 0, this.paramsData);
     command.clearBuffer(state.counters, 0, 16);
 
@@ -1286,28 +1316,43 @@ export class GiScreenProbes {
     for (let i = 0; i < 16; i++) {
       state.prevViewProjection[i] = input.viewProjectionMatrix[i]!;
     }
+    if (input.cameraPosition !== undefined) {
+      state.prevCamPos[0] = input.cameraPosition[0];
+      state.prevCamPos[1] = input.cameraPosition[1];
+      state.prevCamPos[2] = input.cameraPosition[2];
+      if (input.cameraForward !== undefined) {
+        state.prevCamFwd[0] = input.cameraForward[0];
+        state.prevCamFwd[1] = input.cameraForward[1];
+        state.prevCamFwd[2] = input.cameraForward[2];
+      }
+      state.hasPrevCamPose = true;
+    }
     command.observeSubmission({
       submitted: () => {},
       aborted: () => {
         if (this.stopped || this.views.get(input.view) !== state) return;
         state.ping = rollbackPing;
         state.hasHistory = rollbackHasHistory;
+        state.hasPrevCamPose = rollbackHasPrevCamPose;
         state.prevViewProjection.set(rollbackPrevVp);
+        state.prevCamPos.set(rollbackPrevCamPos);
+        state.prevCamFwd.set(rollbackPrevCamFwd);
       },
       failed: () => {},
     });
   }
 
-  /** Captures the current frame's HDR lit color (un-pre-exposed) + linear view depth into
-   * the per-View half-res `prevLitColor` texture for next frame's Pass 2B2 screen-hit shading. */
+  /** Captures regular NativeSurface lighting for the next frame, or invalidates debug frames. */
   encodeCaptureLit(
     command: GPUCommandContext,
     input: {
       readonly view: GPUViewContext;
-      readonly litColor: GPUTexture;
-      readonly depth: GPUTexture;
-      readonly preExposure: GPUBuffer;
-      readonly camera: GPUBuffer;
+      readonly source: {
+        readonly litColor: GPUTexture;
+        readonly depth: GPUTexture;
+        readonly visibility: GPUTexture;
+        readonly preExposure: GPUBuffer;
+      } | null;
     }
   ): void {
     const pipes = this.pipelines;
@@ -1315,29 +1360,32 @@ export class GiScreenProbes {
     if (this.stopped || pipes === null || state === undefined) {
       return;
     }
-    const rollbackHasPrevLit = state.hasPrevLit;
-    const g0 = this.device.createBindGroup({
-      label: "GI/screen capture prev lit g0",
-      layout: pipes.captureLit.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: input.camera } },
-        { binding: 1, resource: input.litColor.createView() },
-        { binding: 2, resource: input.depth.createView() },
-        { binding: 3, resource: { buffer: input.preExposure, size: 4 } },
-        { binding: 4, resource: state.prevLitColorView },
-      ],
-    });
-    const pass = command.beginComputePass({ label: "GI/capture previous lit color" }, 243);
-    pass.setPipeline(pipes.captureLit);
-    pass.setBindGroup(0, g0);
-    pass.dispatchWorkgroups(Math.ceil(state.prevLitW / 8), Math.ceil(state.prevLitH / 8));
-    pass.end();
-    state.hasPrevLit = true;
+    const rollbackLitViewFrame = state.prevLitViewFrame;
+    const source = input.source;
+    if (source !== null) {
+      const group = this.device.createBindGroup({
+        label: "GI/screen capture prev lit g0",
+        layout: pipes.captureLit.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: source.visibility.createView() },
+          { binding: 1, resource: source.litColor.createView() },
+          { binding: 2, resource: source.depth.createView() },
+          { binding: 3, resource: { buffer: source.preExposure, size: 4 } },
+          { binding: 4, resource: state.prevLitColorView },
+        ],
+      });
+      const pass = command.beginComputePass({ label: "GI/capture previous lit color" }, 243);
+      pass.setPipeline(pipes.captureLit);
+      pass.setBindGroup(0, group);
+      pass.dispatchWorkgroups(Math.ceil(state.prevLitW / 8), Math.ceil(state.prevLitH / 8));
+      pass.end();
+    }
+    state.prevLitViewFrame = source !== null ? input.view.frame_index : -2;
     command.observeSubmission({
       submitted: () => {},
       aborted: () => {
         if (this.stopped || this.views.get(input.view) !== state) return;
-        state.hasPrevLit = rollbackHasPrevLit;
+        state.prevLitViewFrame = rollbackLitViewFrame;
       },
       failed: () => {},
     });

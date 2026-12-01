@@ -10,7 +10,7 @@ import {
   GI_OCT_DIST_SKY_THRESHOLD,
   GI_SCREEN_PROBE_GEOMETRY_BYTES, GI_SCREEN_PROBE_OCT_SIZE, GI_SCREEN_PROBE_PARAMS_BYTES,
   GI_SCREEN_PROBE_RAY_DIR_BYTES, GI_SCREEN_PROBE_RAY_SAMPLE_BYTES, GI_SCREEN_PROBE_TILE,
-  giScreenProbeOctEncode, giScreenProbeOctSpatialShWgsl, giScreenProbeOctTemporalWgsl
+  giScreenProbeCaptureLitWgsl, giScreenProbeOctEncode, giScreenProbeOctSpatialShWgsl, giScreenProbeOctTemporalWgsl
 } from "../../.test-dist/shaders/gi/gi_screen_probe.js";
 import { evaluationImageKernels } from "./texture-fixture.mjs";
 import { boxMesh, constantEnvironment } from "./reference/gi-scene-reference.mjs";
@@ -138,6 +138,92 @@ async function readTexture2D(device, tex, format) {
   buf.unmap();
   buf.destroy();
   return { raw, bytesPerRow, width: tex.width, height: tex.height };
+}
+
+async function checkLitHistoryFootprint(device) {
+  const extent = [7, 5];
+  const resources = [];
+  const texture = (format, size, usage) => {
+    const output = device.createTexture({ label: `GI lit history fixture ${format}`, format, size, usage });
+    resources.push(output);
+    return output;
+  };
+  const textureInput = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST;
+  const visibility = texture("rg32uint", extent, textureInput);
+  const hdr = texture("rgba16float", extent, textureInput);
+  const depth = texture("depth32float", extent, GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT);
+  const history = texture("rgba32uint", [2, 2], GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC);
+  const verdict = texture("rgba32uint", [1, 1], GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC);
+  const exposure = device.createBuffer({ label: "GI lit history fixture exposure", size: 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+  resources.push(exposure);
+  try {
+    const keys = new Uint32Array(extent[0] * extent[1] * 2);
+    const radiance = new Uint16Array(extent[0] * extent[1] * 4);
+    for (let pixel = 0; pixel < extent[0] * extent[1]; pixel++) {
+      const shaded = pixel % extent[0] >= 5;
+      keys.set([0, shaded ? 1 : 0x01000001], pixel * 2);
+      radiance.fill(encodeFloat16(shaded ? 0.25 : 8), pixel * 4, pixel * 4 + 4);
+    }
+    device.queue.writeTexture({ texture: visibility }, keys, { bytesPerRow: extent[0] * 8 }, extent);
+    device.queue.writeTexture({ texture: hdr }, radiance, { bytesPerRow: extent[0] * 8 }, extent);
+    device.queue.writeBuffer(exposure, 0, new Float32Array([1]));
+    const depthShader = device.createShaderModule({ label: "GI lit history fixture depth", code: `
+      @vertex fn vertex(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
+        let points = array(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+        return vec4f(points[index], 0.0, 1.0);
+      }
+      @fragment fn fragment(@builtin(position) pixel: vec4f) -> @builtin(frag_depth) f32 {
+        return 0.21 + (pixel.x - 5.5) * 0.002 + (pixel.y - 3.5) * 0.003;
+      }
+    ` });
+    const drawDepth = device.createRenderPipeline({
+      label: "GI lit history fixture depth", layout: "auto", vertex: { module: depthShader },
+      fragment: { module: depthShader, targets: [] },
+      depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "always" },
+    });
+    const module = device.createShaderModule({ label: "GI lit history capture and fixture resolve", code: `${giScreenProbeCaptureLitWgsl()}
+      @group(0) @binding(5) var captured: texture_2d<u32>;
+      @group(0) @binding(6) var verdict: texture_storage_2d<rgba32uint, write>;
+      @compute @workgroup_size(1) fn fixture_resolve() {
+        let record = textureLoad(captured, vec2i(1), 0);
+        let tilted = gi_lit_history_matches(record, gi_lit_footprint_bit(vec2u(3, 2)), vec2f(1.0), 5.0, 0.215);
+        let otherTriangle = gi_lit_history_matches(record, gi_lit_footprint_bit(vec2u(1, 1)), vec2f(-1.0, 0.0), 5.0, 0.208);
+        let disoccluded = gi_lit_history_matches(record, gi_lit_footprint_bit(vec2u(2, 1)), vec2f(0.0), 5.0, 0.175);
+        textureStore(verdict, vec2i(0), vec4u(u32(tilted), u32(otherTriangle), u32(disoccluded), record.y >> 16u));
+      }
+    ` });
+    const commands = device.createCommandEncoder({ label: "GI lit history fixture" });
+    const raster = commands.beginRenderPass({
+      colorAttachments: [], depthStencilAttachment: { view: depth.createView(), depthClearValue: 0, depthLoadOp: "clear", depthStoreOp: "store" },
+    });
+    raster.setPipeline(drawDepth);
+    raster.draw(3);
+    raster.end();
+    const run = (entryPoint, bindings) => {
+      const pipeline = device.createComputePipeline({ label: entryPoint, layout: "auto", compute: { module, entryPoint } });
+      const group = device.createBindGroup({
+        layout: pipeline.getBindGroupLayout(0), entries: bindings.map(([binding, resource]) => ({ binding, resource })),
+      });
+      const pass = commands.beginComputePass({ label: entryPoint });
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(0, group);
+      pass.dispatchWorkgroups(1);
+      pass.end();
+    };
+    run("gi_screen_probe_capture_lit", [[0, visibility.createView()], [1, hdr.createView()], [2, depth.createView()],
+      [3, { buffer: exposure }], [4, history.createView()]]);
+    run("fixture_resolve", [[5, history.createView()], [6, verdict.createView()]]);
+    device.queue.submit([commands.finish()]);
+    const result = new Uint32Array((await readTexture2D(device, verdict, "rgba32uint")).raw);
+    const captured = await readTexture2D(device, history, "rgba32uint");
+    const words = new Uint32Array(captured.raw, captured.bytesPerRow + 16, 4);
+    assert.deepEqual([...result.slice(0, 4)], [1, 0, 0, 0xccc]);
+    const capturedRed = decodeFloat16(words[0] & 0xffff);
+    assert.ok(Math.abs(capturedRed - 0.25) <= 0.00025, `bright neighboring triangle must not contribute: ${capturedRed}`);
+    return { tilted: true, otherTriangleRejected: true, disocclusionRejected: true, radiance: capturedRed };
+  } finally {
+    for (const resource of resources) resource.destroy();
+  }
 }
 
 async function checkProbeHistoryRetirement(device) {
@@ -402,6 +488,7 @@ export async function runGiScreenProbeGpu() {
     renderer.devtools.setMode("off");
     const device = renderer.device;
     device.addEventListener("uncapturederror", (event) => errors.push(event.error.message));
+    const litHistoryFootprint = await checkLitHistoryFootprint(device);
 
     scene.lights.environment = constantEnvironment(SKY);
     scene.physical_environment.setSource("authored");
@@ -693,6 +780,7 @@ export async function runGiScreenProbeGpu() {
         skySamples: skyHits,
       },
       rois: [wallReport, floorReport],
+      litHistoryFootprint,
       historyRetirement,
       edgeSampling,
     };

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { giWorldSdfPageCoord, giWorldSdfRingSlot, giWorldSdfScrollRequests } from "../../.test-dist/render/gi/GiWorldSdf.js";
+import { giWorldSdfCompactRequests, giWorldSdfPageCoord, giWorldSdfRingSlot, giWorldSdfScrollRequests } from "../../.test-dist/render/gi/GiWorldSdf.js";
 
 // G1 step 2 (world SDF composition): pure CPU ring/page-coordinate logic, no GPU involved.
 
@@ -51,4 +51,18 @@ test("giWorldSdfScrollRequests: a full-size jump (lease regeneration) requests t
   const previous = [0, 0, 0];
   const next = [100, 100, 100]; // far enough that no overlap remains
   assert.equal(giWorldSdfScrollRequests(previous, next, dim).length, dim ** 3);
+});
+
+test("a reversal drops stale fine pages rather than overwriting the same slots after live requests", () => {
+  const dim = 23;
+  const origin = [0, 0, 0];
+  const neighbor = [1, 0, 0];
+  const outbound = giWorldSdfScrollRequests(origin, neighbor, dim).slice(256).map((coord) => ({ coord, level: 0 }));
+  const returning = giWorldSdfScrollRequests(neighbor, origin, dim).map((coord) => ({ coord, level: 0 }));
+  const current = returning.find(({ coord }) => coord[1] === outbound[0].coord[1] && coord[2] === outbound[0].coord[2]);
+  assert.equal(giWorldSdfRingSlot(current.coord, dim), giWorldSdfRingSlot(outbound[0].coord, dim));
+  const coarse = { coord: current.coord, level: 1 };
+  const pending = [current, ...returning, coarse, ...outbound];
+  giWorldSdfCompactRequests(pending, [origin, origin], dim, new Uint8Array(2 * dim ** 3));
+  assert.deepEqual(pending, [current, ...returning.filter((request) => request !== current), coarse]);
 });

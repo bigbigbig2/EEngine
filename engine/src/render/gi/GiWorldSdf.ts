@@ -19,6 +19,15 @@ const TILE_SPAN = 7;
 const PAGE_SPAN: readonly [number, number] = [Math.fround(VOXEL_SIZE[0] * TILE_SPAN), Math.fround(VOXEL_SIZE[1] * TILE_SPAN)];
 
 export type GiWorldSdfPageCoord = readonly [number, number, number];
+type GiWorldSdfRequest = { readonly coord: GiWorldSdfPageCoord; readonly level: 0 | 1 };
+
+function giWorldSdfContains(coord: GiWorldSdfPageCoord, origin: GiWorldSdfPageCoord, dim: number): boolean {
+  const half = Math.floor(dim / 2);
+  const offsetX = coord[0] - origin[0] + half;
+  const offsetY = coord[1] - origin[1] + half;
+  const offsetZ = coord[2] - origin[2] + half;
+  return offsetX >= 0 && offsetX < dim && offsetY >= 0 && offsetY < dim && offsetZ >= 0 && offsetZ < dim;
+}
 
 /** Integer page coordinate containing `worldPosition` for `level`'s page span. Exported
  * for the scroll-request unit tests. */
@@ -34,29 +43,36 @@ export function giWorldSdfPageCoord(worldPosition: readonly [number, number, num
  * `next`'s window is new". Exported standalone so it can be unit-tested without a device.
  */
 export function giWorldSdfScrollRequests(previous: GiWorldSdfPageCoord | null, next: GiWorldSdfPageCoord,
-  dim: number): GiWorldSdfPageCoord[] {
+  dim: number, forward?: readonly [number, number, number]): GiWorldSdfPageCoord[] {
   const half = Math.floor(dim / 2);
   const requests: GiWorldSdfPageCoord[] = [];
   for (let dz = -half; dz <= dim - 1 - half; dz++) {
     for (let dy = -half; dy <= dim - 1 - half; dy++) {
       for (let dx = -half; dx <= dim - 1 - half; dx++) {
         const coord: GiWorldSdfPageCoord = [next[0] + dx, next[1] + dy, next[2] + dz];
-        const inPrevious = previous !== null &&
-          Math.abs(coord[0] - previous[0]) <= half && Math.abs(coord[1] - previous[1]) <= half &&
-          Math.abs(coord[2] - previous[2]) <= half;
+        const inPrevious = previous !== null && giWorldSdfContains(coord, previous, dim);
         if (!inPrevious) {
           requests.push(coord);
         }
       }
     }
   }
-  // Center-out priority: compose pages closest to the camera first so cold start and
-  // GI false->true rebuilds become live around the camera in 1-2 frames instead of 24-72.
-  requests.sort((a, b) => {
-    const da = (a[0] - next[0]) ** 2 + (a[1] - next[1]) ** 2 + (a[2] - next[2]) ** 2;
-    const db = (b[0] - next[0]) ** 2 + (b[1] - next[1]) ** 2 + (b[2] - next[2]) ** 2;
-    return da - db;
-  });
+  // Frustum-forward + center-out priority (G7 Layer 2): compose forward-facing pages closest
+  // to the camera first (0.25x effective dist^2) so walking down corridors never leaves
+  // forward fine SDF pages UNKNOWN and falling back to 0.4 m coarse voxels.
+  const fx = forward?.[0] ?? 0;
+  const fy = forward?.[1] ?? 0;
+  const fz = forward?.[2] ?? 0;
+  const hasForward = fx * fx + fy * fy + fz * fz > 1e-6;
+  const score = (c: GiWorldSdfPageCoord): number => {
+    const dx = c[0] - next[0];
+    const dy = c[1] - next[1];
+    const dz = c[2] - next[2];
+    const d2 = dx * dx + dy * dy + dz * dz;
+    if (!hasForward) return d2;
+    return dx * fx + dy * fy + dz * fz > 0 ? d2 * 0.25 : d2;
+  };
+  requests.sort((a, b) => score(a) - score(b));
   return requests;
 }
 
@@ -64,6 +80,30 @@ export function giWorldSdfScrollRequests(previous: GiWorldSdfPageCoord | null, n
 export function giWorldSdfRingSlot(coord: GiWorldSdfPageCoord, dim: number): number {
   const wrap = (v: number) => ((v % dim) + dim) % dim;
   return (wrap(coord[2]) * dim + wrap(coord[1])) * dim + wrap(coord[0]);
+}
+
+/** Retain the highest-priority request per live slot, separately for each level. */
+export function giWorldSdfCompactRequests(
+  pending: GiWorldSdfRequest[],
+  origins: readonly [GiWorldSdfPageCoord | null, GiWorldSdfPageCoord | null],
+  dim: number,
+  seen: Uint8Array
+): void {
+  seen.fill(0);
+  const slots = dim ** 3;
+  let count = 0;
+  for (const request of pending) {
+    const origin = origins[request.level];
+    if (origin === null || !giWorldSdfContains(request.coord, origin, dim)) {
+      continue;
+    }
+    const key = request.level * slots + giWorldSdfRingSlot(request.coord, dim);
+    if (seen[key] === 0) {
+      seen[key] = 1;
+      pending[count++] = request;
+    }
+  }
+  pending.length = count;
 }
 
 function atlasDimensions(slots: number): readonly [number, number, number] {
@@ -120,7 +160,9 @@ export class GiWorldSdf {
   private directoryGeneration = -1;
   private directoryPending: Promise<void> | null = null;
   private previousOrigin: readonly [GiWorldSdfPageCoord | null, GiWorldSdfPageCoord | null] = [null, null];
-  private backlog: { readonly coord: GiWorldSdfPageCoord; readonly level: 0 | 1 }[] = [];
+  private readonly backlog: GiWorldSdfRequest[] = [];
+  private readonly backlogSlots = new Uint8Array(2 * GI_WORLD_SDF_TABLE_SLOTS);
+  private backlogNeedsCompaction = false;
   private pipeline: GPUComputePipeline | null = null;
   private pipelinePending: Promise<void> | null = null;
   private initialComposeDone = false;
@@ -232,7 +274,7 @@ export class GiWorldSdf {
   invalidateBoxes(boxes: readonly GiDirtyBox[]): number {
     if (this.stopped || boxes.length === 0) return 0;
     const half = Math.floor(GI_WORLD_SDF_TABLE_DIM / 2);
-    const priority: { readonly coord: GiWorldSdfPageCoord; readonly level: 0 | 1 }[] = [];
+    const priority: GiWorldSdfRequest[] = [];
     const seen = new Set<string>();
     const tables = [this.fineTableLocal, this.coarseTableLocal] as const;
     let invalidated = 0;
@@ -269,6 +311,7 @@ export class GiWorldSdf {
       this.device.queue.writeBuffer(this.fineTable, 0, this.fineTableLocal);
       this.device.queue.writeBuffer(this.coarseTable, 0, this.coarseTableLocal);
       this.backlog.unshift(...priority);
+      this.backlogNeedsCompaction = true;
       this.localTilesInvalidated += invalidated;
     }
     return invalidated;
@@ -276,7 +319,8 @@ export class GiWorldSdf {
 
   compose(command: GPUCommandContext, generation: GiSceneGeneration,
     products: readonly VirtualGeometryResidency[],
-    cameraWorld: readonly [number, number, number]): void {
+    cameraWorld: readonly [number, number, number],
+    cameraForward?: readonly [number, number, number]): void {
     if (this.stopped) return;
     if (generation.source.count > GI_SCENE_INSTANCE_LIMIT) {
       // The shared top-level index (GiSceneQuery.ts) silently caps its leaf count at
@@ -321,15 +365,15 @@ export class GiWorldSdf {
     if (this.directory === null || this.pipeline === null) return;
 
     let originChanged = false;
-    const fineNew: { readonly coord: GiWorldSdfPageCoord; readonly level: 0 | 1 }[] = [];
-    const coarseNew: { readonly coord: GiWorldSdfPageCoord; readonly level: 0 | 1 }[] = [];
+    const fineNew: GiWorldSdfRequest[] = [];
+    const coarseNew: GiWorldSdfRequest[] = [];
     for (let level = 0 as 0 | 1; level < 2; level++) {
       const origin = giWorldSdfPageCoord(cameraWorld, level);
       const previous = this.previousOrigin[level];
       if (previous === null || previous[0] !== origin[0] || previous[1] !== origin[1] || previous[2] !== origin[2]) {
         const target = level === 0 ? fineNew : coarseNew;
         const localTable = level === 0 ? this.fineTableLocal : this.coarseTableLocal;
-        for (const coord of giWorldSdfScrollRequests(previous, origin, GI_WORLD_SDF_TABLE_DIM)) {
+        for (const coord of giWorldSdfScrollRequests(previous, origin, GI_WORLD_SDF_TABLE_DIM, cameraForward)) {
           // Immediately clear wrapped ring slots to UNKNOWN so newly scrolled-in pages still
           // queued in backlog never alias onto stale SDF geometry on the opposite window edge.
           localTable[giWorldSdfRingSlot(coord, GI_WORLD_SDF_TABLE_DIM)] = GI_WORLD_SDF_PAGE_UNKNOWN;
@@ -340,7 +384,7 @@ export class GiWorldSdf {
       }
     }
     if (fineNew.length > 0 || coarseNew.length > 0) {
-      const interleaved: { readonly coord: GiWorldSdfPageCoord; readonly level: 0 | 1 }[] = [];
+      const interleaved: GiWorldSdfRequest[] = [];
       const maxLen = Math.max(fineNew.length, coarseNew.length);
       for (let i = 0; i < maxLen; i++) {
         if (i < fineNew.length) interleaved.push(fineNew[i]!);
@@ -356,14 +400,21 @@ export class GiWorldSdf {
         coarseOrigin?.[0] ?? 0, coarseOrigin?.[1] ?? 0, coarseOrigin?.[2] ?? 0, coarseOrigin !== null ? 1 : 0,
       ]));
     }
+    if (originChanged || this.backlogNeedsCompaction) {
+      giWorldSdfCompactRequests(this.backlog, this.previousOrigin, GI_WORLD_SDF_TABLE_DIM, this.backlogSlots);
+      this.backlogNeedsCompaction = false;
+    }
     if (this.backlog.length === 0) {
       if (this.tilesComposed > 0) this.initialComposeDone = true;
       return;
     }
 
     // Full B_COMPOSE (512) during initial cold-start streaming for fast startup (~0.14 s);
-    // pace steady-state walking scroll to 128 tiles/frame to eliminate P95 compose spikes.
-    const composeBudget = this.initialComposeDone ? Math.min(GI_WORLD_SDF_B_COMPOSE, 128) : GI_WORLD_SDF_B_COMPOSE;
+    // during steady-state walking scroll, grant 256 tiles/frame while fine pages are pending
+    // (halving forward fine-UNKNOWN lag to <= 1-2 frames) and 128 tiles/frame for coarse-only.
+    const hasFinePending = this.backlog.some((item) => item.level === 0);
+    const steadyCap = hasFinePending ? 256 : 128;
+    const composeBudget = this.initialComposeDone ? Math.min(GI_WORLD_SDF_B_COMPOSE, steadyCap) : GI_WORLD_SDF_B_COMPOSE;
     const batch = this.backlog.splice(0, composeBudget);
     const words = new Uint32Array(batch.length * GI_WORLD_SDF_REQUEST_WORDS);
     const table = [this.fineTableLocal, this.coarseTableLocal] as const;
@@ -399,8 +450,27 @@ export class GiWorldSdf {
     pass.setBindGroup(0, group);
     pass.dispatchWorkgroups(batch.length);
     pass.end();
+    const previousInitialComposeDone = this.initialComposeDone;
     this.tilesComposed += batch.length;
     if (this.backlog.length === 0) this.initialComposeDone = true;
+    command.observeSubmission({
+      submitted: () => {},
+      aborted: () => {
+        if (this.stopped) {
+          return;
+        }
+        for (const request of batch) {
+          table[request.level][giWorldSdfRingSlot(request.coord, GI_WORLD_SDF_TABLE_DIM)] = GI_WORLD_SDF_PAGE_UNKNOWN;
+        }
+        this.device.queue.writeBuffer(this.fineTable, 0, this.fineTableLocal);
+        this.device.queue.writeBuffer(this.coarseTable, 0, this.coarseTableLocal);
+        this.backlog.unshift(...batch);
+        this.backlogNeedsCompaction = true;
+        this.tilesComposed -= batch.length;
+        this.initialComposeDone = previousInitialComposeDone;
+      },
+      failed: () => {},
+    });
   }
 
   /** True once pipeline, asset directory, and initial center-out SDF pages are live. */

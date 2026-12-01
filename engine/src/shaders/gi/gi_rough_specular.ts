@@ -257,9 +257,9 @@ fn gi_rough_spec_classify(@builtin(global_invocation_id) id: vec3u) {
       if slot < gi_rs_params.budget.x {
         let t = clamp((roughness - rLo) / max(rHi - rLo, 1e-4), 0.0, 1.0);
         let conf = 0.55 + 0.30 * t;
-        // Encode indoor occlusion in confidence sign bit (zero ABI change) so Tier 2
-        // coarse-SDF escapes cannot blast unoccluded blue sky onto dark corridor walls.
-        let indoorOccluded = probeValid && bSkyVis < 0.06;
+        // G7 Layer 3: default-occluded when bilateral probe gather misses (e.g. thin corbel/doorframe
+        // seams) so Tier 2 coarse-SDF escapes only emit sky when probes prove open sky visibility.
+        let indoorOccluded = !probeValid || bSkyVis < 0.08;
         let signedConf = select(conf, -conf, indoorOccluded);
         let origin = worldPos + normal * gi_rs_params.thresholds.w;
         gi_rs_trace_queue[slot] = GiRoughSpecTraceItem(origin, packedPixel, reflDir, signedConf);

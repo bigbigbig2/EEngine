@@ -1430,6 +1430,7 @@ function compileSceneGraph(
         )
       : null;
   if (request.globalIllumination !== undefined && !request.bootstrapShading) {
+    const captureLighting = request.debugView === undefined || request.debugView === RenderDebugViewValue.None;
     const giCap = graph.withStage("global-illumination", "GI/captureLit", () =>
       graph.add("GI/capture previous lit color", nativeFrame, (data, resources) => {
         const frame = data.bindings;
@@ -1437,18 +1438,23 @@ function compileSceneGraph(
           const value = resources.get(id) as GPUTexture & { gpu_texture?: GPUTexture };
           return value.gpu_texture ?? value;
         };
-        frame.gi!.owner.encodeCaptureLit(frame.gi!, {
-          litColor: texture(nativeHdr),
-          depth: texture(result.frame.depth),
-          preExposure: resources.get(gpuPreviousExposure) as GPUBuffer,
-          camera: frame.view.gpu_camera_state.buffer,
-        });
+        const lighting = captureLighting
+          ? {
+              litColor: texture(nativeHdr),
+              depth: texture(result.frame.depth),
+              visibility: texture(result.frame.visibilityKey),
+              preExposure: resources.get(gpuPreviousExposure) as GPUBuffer,
+            }
+          : null;
+        frame.gi!.owner.encodeCaptureLit(frame.gi!, lighting);
       })
     );
     giCap.read(nativeHdr);
-    giCap.read(result.frame.depth);
-    giCap.read(gpuPreviousExposure);
-    giCap.read(cameraBuffer);
+    if (captureLighting) {
+      giCap.read(result.frame.depth);
+      giCap.read(result.frame.visibilityKey);
+      giCap.read(gpuPreviousExposure);
+    }
   }
   let reflectedHdr = nativeHdr;
   let reflectionDiagnostic = -1;

@@ -93,7 +93,7 @@ test("G4a bilateral rough specular, SDF overflow UNKNOWN, relaxed same-depth cre
   const rsSrc = readFileSync(new URL("../../src/shaders/gi/gi_rough_specular.ts", import.meta.url), "utf8");
   assert.match(rsSrc, /let isTile16 =/, "G4a Tier 3 must use 16-px bilateral probe gather");
   assert.match(rsSrc, /let checker = \(\(id\.x \+ id\.y \+ gi_rs_params\.budget\.w\) & 1u\) == 0u;/);
-  assert.match(rsSrc, /let indoorOccluded = probeValid && bSkyVis < 0\.06;/);
+  assert.match(rsSrc, /let indoorOccluded = !probeValid \|\| bSkyVis < 0\.08;/);
 
   const wsSrc = readFileSync(new URL("../../src/shaders/gi/gi_world_sdf.ts", import.meta.url), "utf8");
   const wtSrc = readFileSync(new URL("../../src/shaders/gi/gi_world_trace.ts", import.meta.url), "utf8");

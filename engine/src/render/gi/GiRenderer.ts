@@ -533,7 +533,7 @@ export class GiRenderer {
         if (!events.clear && g3aStep.dirtyBoxes.length > 0) {
           worldSdf?.invalidateBoxes(g3aStep.dirtyBoxes);
         }
-        worldSdf?.compose(command, generation, input.products, refCam);
+        worldSdf?.compose(command, generation, input.products, refCam, view?.forward);
 
         const lightSync = this.lightGrid?.sync(input.lights, refCam) ?? { changed: false, fullReset: false, dirtyBoxes: [] };
 
@@ -639,6 +639,7 @@ export class GiRenderer {
         lightingResponse: frame.lightingResponse,
         viewProjectionMatrix: input.view.camera.camera.viewProjectionMatrix,
         cameraPosition: [input.view.camera.camera.worldMatrix[12]!, input.view.camera.camera.worldMatrix[13]!, input.view.camera.camera.worldMatrix[14]!],
+        cameraForward: [-input.view.camera.camera.worldMatrix[8]!, -input.view.camera.camera.worldMatrix[9]!, -input.view.camera.camera.worldMatrix[10]!],
         depth: resources.depth,
         nearest: resources.nearest,
         camera: resources.camera,
@@ -659,19 +660,16 @@ export class GiRenderer {
     resources: {
       readonly litColor: GPUTexture;
       readonly depth: GPUTexture;
+      readonly visibility: GPUTexture;
       readonly preExposure: GPUBuffer;
-      readonly camera: GPUBuffer;
-    }
+    } | null
   ): void {
     if (!frame.active || this.oracleProbeOverride !== null || this.screenProbes === null) {
       return;
     }
     this.screenProbes.encodeCaptureLit(frame.command, {
       view: frame.input.view,
-      litColor: resources.litColor,
-      depth: resources.depth,
-      preExposure: resources.preExposure,
-      camera: resources.camera,
+      source: resources,
     });
   }
 

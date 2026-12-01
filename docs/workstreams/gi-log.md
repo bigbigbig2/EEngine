@@ -143,3 +143,14 @@ verifies:
 - 否决方案：将 `GI_SURFACE_CACHE_N_MAX` 提至 `64` 或 Pass 3A `minAlpha` 压至 `0.05–0.09`——虽压低静态 CV 至 `0.030`，但长尾把换光恢复拖至 `4.98–5.51 s > 3.0 s` 且 `gi-surface-cache` `lit-floor` 越界 `0.08%`；保持 Pass 3A `maxHistory=96 / minAlpha=0.15` + `N_MAX=32` 搭配 Pass 3C/3D 即可兼得丝滑画质与 `< 0.7 s` 换光。
 - 真机验证（NVIDIA Turing，0 GPU 错）：`typecheck`、`build:test`、`build:gi`、`check:docs`、6 份 GI 单测（`33/33`）全过；`gi-lab` 暗墙 `gi-diffuse relCloud` 由 `0.244 → 0.111`（−55%）、绿墙 `0.210 → 0.042`（−80%）、前景立方体与薄墙室内彩斑彻底消失且 `skyVis = 0`；1080p Sponza `gi-g2-sponza` 全门通过（3 机位 `0` 黑块、覆盖 `99.90%–100.00%`、**Static CV `0.0376`** / **Dolly `0.0315`** / **Pan `0.0447`**、**换光 `0.174 s / 0.642 s`**、240 ABBA **`P50 = 4.77 ms / P95 = 5.48 ms ≤ 6.0 ms`**），`gi-screen-probe`、`gi-surface-cache`（8/9，漏光 `0.115%`）、`multi-view` 全过。全库测试按规则未跑。
 - 33 张全场景压测截图复查与收口：修复 Pass 3C/3D 大掠射角天花板/地面淡横纹（`relD` 门限由 `0.12` 放宽至 `0.32` 并辅以世界距离上限，保持精确 3D `planeDist` 与中点防穿墙）及 Pass 5A 同深度曲面/细边黑点（`0.15 <= nDot < 0.65` 同深度防背向兜底）；复测 `gi-g2-sponza` 达 **`P50 = 4.74 ms / P95 = 5.34 ms`**、3 机位 `zeroCount = 0 / 0 / 0`、`lowConfEvents` 减半（`297 → 157`）、换光 `0.176 s / 0.647 s`，`gi-screen-probe` / `gi-surface-cache` / `multi-view` 全绿。
+
+## 2026-12-01 · G7 架构设计落盘：细长折角孤岛与移动态漏光三层根治方案（待开工）
+
+- 归因与对照：用户实机关闭 GI 后，Sponza 暗走廊牛腿、门框立边与拱肋在移动时的突发亮斑 **100% 消失**，彻底排除 VSM 与几何裂缝。逐行审计 `c3cc350e` 定位三段根因：① 细长折角在 `16×16` 探针网格与单平均法线 `GiBrickSh` 中沦为全链路孤岛（平墙 `+X` 法线覆盖牛腿 `-Z` 导致 `hasBrick=false`，共面邻数 `< 4` 导致离群裁剪不触发）；② `262×` 走廊曝光下，固定 `0.1 m` 射线偏移、移动时 `128` 砖无向滚动致前方 Fine SDF 滞后 4+ 帧掉入 `0.4 m` 粗级、FSR3/TAA 抖动击穿 `cameraStatic` 与 WRC `8×8` 跨墙深度偏松共同引入天空/阳光漏射；③ `gi_rough_specular.ts:262` 在 `probeValid == false` 时默认放行粗 SDF 天空逃逸，且 `native_gi_specular` 未按探针置信度门控 `skyVis`。
+- 设计定稿：按仓库 `writing-technical-design` 规范，在[设计 §6.9](../design/eengine-gi-surface-cache-2026-11.md#69-g7--细长折角孤岛与移动态漏光根治架构重构详细设计)与[工作线 G7 卡](gi.md#g7细长折角孤岛与移动态漏光根治架构重构)定稿三层架构重构（`24×12×24×6` 轴分面世界砖 `GiBrickSh6` + Ambient-Cube 查询 + 孤立探针防脉冲；双阶段安全起点 + Fine 视锥优先 `256` 砖滚动 + 非抖动静态判定 + 锁定 `R_near = 8.5 m` 紧门控；`gi_rough_specular` 保守遮蔽 + `native_gi_specular` 置信度门控），100% 守恒锚点 A1–A8 与 `Pass 5A <= 16` 存储缓冲上限，显存净增 `+2.30 MiB`。
+- 否决与状态：明确否决仅调采样/滤波权重、单法线世界砖与将 `R_near` 降至 `3.0–3.5 m`；本次仅落盘设计与执行文档，未改生产代码，已运行 `check:docs` 验证文档链接与锚点。
+
+## 2026-12-01 · G7 Sponza 运行时纠错与消融（画质未闭合）
+
+- 修复旧环窗页请求覆盖当前环槽，以及降采样照明历史把不同三角面的颜色和平均深度一并混入探针。捕获使用同帧 VisibilityKey 做覆盖筛选，缓存线性 Rec.709 颜色与反向深度面，使用相邻采集帧的真实抖动投影；探针时域仍用原投影，调试画面不进入照明历史。沿用当前资产发布，不重 Cook。
+- RTX 2060 SUPER、960×540、固定曝光 64、同一 Sponza 资产：等 GI live 且 SDF 初始队列清空后，采集原地转镜和跨页折返，再与相同姿态收敛画面比较。修复版的暗区突亮减少，但折返的全图运动误差未改善；关 GI 时运动误差大幅下降，关 SSSR 未解决。只修 SDF、禁用屏幕照明历史、固定探针中心均未同时消除两段残留，不采纳为画质方案。证据在 `.local/validation/gi/g7-runtime-fix/`，不把此次运动差异指标等同于 G7 的 CV、1080p 性能或全门验收。

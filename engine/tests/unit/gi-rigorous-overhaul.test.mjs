@@ -22,19 +22,23 @@ import {
 import { giWorldRadianceCacheSampleWgsl } from "../../.test-dist/shaders/gi/gi_world_radiance_cache.js";
 import { GI_WORLD_TRACE_WGSL } from "../../.test-dist/shaders/gi/gi_world_trace.js";
 
-test("Step 1: Pass 2B2 samples previous lit HDR color with depth validation + Surface Cache fallback; Pass 1 locks tile center when static", () => {
+test("Pass 2B2 validates the prior triangle footprint against the reprojected hit before using lit history", () => {
   const place = giScreenProbePlaceWgsl();
   assert.ok(place.includes("let jitterOff = select(r2Off, vec2u(tileSize / 2u), gi_probe_params.prevDims.w != 0u);"));
 
   const resolve = giScreenProbeScreenResolveWgsl();
-  assert.ok(resolve.includes("gi_prev_lit: texture_2d<f32>"));
+  assert.ok(resolve.includes("gi_prev_lit: texture_2d<u32>"));
   assert.ok(resolve.includes("let hasPrevLit = gi_probe_params.prevDims.z != 0u && gi_probe_params.flags.x == 0u;"));
-  assert.ok(resolve.includes("if relD <= 0.14 {"));
+  assert.ok(resolve.includes("gi_probe_params.prevLitViewProjection * vec4f(item.point, 1.0)"));
+  assert.ok(resolve.includes("if gi_lit_history_matches(record, bit, offset, prevClip.w, prevNdc.z)"));
   assert.ok(resolve.includes("let rad = gi_world_radiance(item.point, item.vector);"), "must keep Surface Cache fallback");
 
   const capture = giScreenProbeCaptureLitWgsl();
   assert.ok(capture.includes("fn gi_screen_probe_capture_lit("));
   assert.ok(capture.includes("let invPreExp = 1.0 / preExp;"), "must un-pre-expose HDR to linear radiance");
+  assert.ok(capture.includes("eengine_linear_rec2020_to_rec709(textureLoad(gi_cap_hdr"));
+  assert.ok(capture.includes("any(textureLoad(gi_cap_visibility, pixel, 0).xy != anchorKey)"));
+  assert.ok(capture.includes("coverage << 16u"));
 });
 
 test("Step 2: Profile-adaptive 4x4 (perf) / 8x8 (quality) octahedral probes preserve exact 2*pi solid angle and 2-frame refresh", () => {
@@ -63,19 +67,19 @@ test("Step 2: Profile-adaptive 4x4 (perf) / 8x8 (quality) octahedral probes pres
   assert.ok(spat4.includes("for (var stride = 8u; stride > 0u; stride >>= 1u)"));
 });
 
-test("Step 3: Near-field world-space toroidal Brick SH-L1 Cache (inject, resolve, Pass 5A trilinear stabilizer)", () => {
-  assert.equal(GI_BRICK_SH_SLOTS, GI_BRICK_SH_DIM_X * GI_BRICK_SH_DIM_Y * GI_BRICK_SH_DIM_Z);
-  assert.equal(GI_BRICK_SH_SLOTS, 16384);
+test("Step 3 (G7 upgraded): Near-field 6-face oriented toroidal Brick SH-L1 Cache (inject, resolve, Pass 5A Ambient-Cube)", () => {
+  assert.equal(GI_BRICK_SH_SLOTS, GI_BRICK_SH_DIM_X * GI_BRICK_SH_DIM_Y * GI_BRICK_SH_DIM_Z * 6);
+  assert.equal(GI_BRICK_SH_SLOTS, 41472);
   assert.equal(GI_BRICK_SH_SPACING, 0.75);
 
   const inj = giBrickShInjectWgsl();
   const res = giBrickShResolveWgsl();
   const p5a = giPixelTemporalResolveWgsl();
-  assert.ok(inj.includes("fn gi_brick_sh_inject(") && inj.includes("array<atomic<i32>>"));
+  assert.ok(inj.includes("fn gi_brick_sh_inject(") && inj.includes("array<atomic<i32>>") && inj.includes("gi_brick_face_slot(bCoord, axis)"));
   assert.ok(res.includes("fn gi_brick_sh_resolve(") && res.includes("let sameBrick = prevMeta.w > 0 && all(prevMeta.xyz == bCoord)"));
   assert.ok(p5a.includes("gi_brick_meta: array<vec4i>") && p5a.includes("gi_brick_sh0: array<vec4u>"));
-  assert.ok(p5a.includes("let spikeCap = max(brickLum * 2.8, 1e-4 * GI_PROBE_INTERNAL_SCALE);"));
-  assert.ok(p5a.includes("if nCompat < 0.35 {"), "normal-gated brick SH anti-leakage required");
+  assert.ok(p5a.includes("let spikeCap = max(brickLum * 2.2, 1e-4 * GI_PROBE_INTERNAL_SCALE);"));
+  assert.ok(p5a.includes("let axisW = geoN * geoN;"), "Ambient-Cube 6-face basis query required");
 });
 
 test("Pass 2A uses deterministic 5-tap cross, full 4-cell mean, and cosine-weighted structured importance sampling", () => {
@@ -101,7 +105,7 @@ test("Pass 3A uses 2x2 bilinear probe blend, 2x2 octahedral bilinear interpolati
   assert.ok(src.includes("for (var k = 0u; k < wg_prev_count; k++)"), "multi-probe bilinear blend required");
   assert.ok(src.includes("let fCoord = pOctUv * f32(GI_OCT_SIZE) - vec2f(0.5);"), "2x2 octahedral bilinear required");
   assert.ok(src.includes("var<workgroup> wg_prev_rad: array<vec3f, 64>;"), "shared-memory neighborhood buffer required");
-  assert.ok(src.includes("let softCap = max(meanL + 2.5 * stdL, meanL * 3.0 + 1e-4 * GI_PROBE_INTERNAL_SCALE);"));
+  assert.ok(src.includes("let softCap = max(meanL + sigmaMult * stdL, meanL * meanMult + 1e-4 * GI_PROBE_INTERNAL_SCALE);"));
   assert.ok(!/rg16float/.test(src), "must remain WebGPU core storage format compliant");
 });
 
@@ -115,8 +119,8 @@ test("Pass 3B uses 2x2 bilinear octahedral neighbor lookup and tightened indoor 
 test("WRC uses 2x2 soft bilinear visibility guard over 10x10 guttered atlas", () => {
   const src = giWorldRadianceCacheSampleWgsl(3, 3);
   assert.ok(src.includes("visWeight: f32,"));
-  assert.ok(src.includes("if vW <= 1e-5 || vMin < distPQ - 0.55 {"));
-  assert.ok(src.includes("visWeight = smoothstep(distPQ - 0.35, distPQ - 0.05, visDist);"));
+  assert.ok(src.includes("if vW <= 1e-5 || vMin < distPQ - 0.35 {"));
+  assert.ok(src.includes("visWeight = smoothstep(distPQ - 0.20, distPQ - 0.03, visDist);"));
   assert.ok(src.includes("res.visWeight;"));
 });
 

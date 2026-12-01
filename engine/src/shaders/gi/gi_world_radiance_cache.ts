@@ -295,14 +295,16 @@ fn gi_wrc_try_corner(
         vMin = min(vMin, vd);
       }
     }
-    if vW <= 1e-5 || vMin < distPQ - 0.55 {
+    // G7 Layer 2: tightened cross-wall depth guard prevents 2 m WRC corners across arches/thin walls
+    // from leaking sunlit courtyard or sky radiance into shaded corridors.
+    if vW <= 1e-5 || vMin < distPQ - 0.35 {
       return out;
     }
     let visDist = vMean / vW;
-    if visDist < distPQ - 0.35 {
+    if visDist < distPQ - 0.20 {
       return out;
     }
-    visWeight = smoothstep(distPQ - 0.35, distPQ - 0.05, visDist);
+    visWeight = smoothstep(distPQ - 0.20, distPQ - 0.03, visDist);
     if visWeight <= 1e-4 {
       return out;
     }

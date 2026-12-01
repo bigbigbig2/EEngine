@@ -570,6 +570,147 @@ NativeSurface + GiRoughSpecular（自动按 textureDimensions 自适应 div=4 / 
    - `GiSurfaceCache` 采用 `U_CELLS = 4096` + 单条由 `frameIndex` 驱动的 **R2 准随机低差异（QMC）**余弦半球反弹射线（`N_MAX = 32`，避免 `unready/UNKNOWN` 命中锁死方向），零额外开销压低暗墙偏色方差并消除热传导式写时扩散拖尾；`GiWorldSdf` 在冷启动首轮合成完成后将稳态漫游每帧合成预算限幅至 `128` 砖（`scope 317` P95 由 `0.787 ms` 降至 `0.356 ms`）；`GiWorldRadianceCache` / `GiScreenProbes` / `GiSurfaceCache` 全面缓存静态 `GPUBindGroup`、`GPUTextureView` 与 `ArrayBuffer` 复用缓冲，并将 dummy 环境纹理改为实例级所有权随 `retire()` 销毁；
    - **实机终测（NVIDIA Turing，1920×1080 Sponza，0 GPU 错）**：9/9 GI+MultiView 硬件 oracle 全绿——`gi-g2-sponza` 全门通过（3 机位均 **`0` 黑块**、覆盖 `99.90%–100.00%`、静态 64 帧 CV **`0.0376`**（中位数 `0.0208`）、Dolly **`0.0315`** / Pan **`0.0447`**、冷启动 `0.139 s`、换光 **`0.174 s / 0.642 s`**、240 对 ABBA 性能 **`P50 = 4.77 ms / P95 = 5.48 ms ≤ 6.0 ms`**、`scope 242 = 1.09 ms`、全量 GI 显存 `63.99 MiB ≤ 96 MiB`），`gi-screen-probe`、`gi-surface-cache`（8/9，漏光 `0.115%`）、`gi-g3a/g3b/g3c`、`gi-g4a-rough-specular`、`gi-toggle`、`multi-view` 全过。
 
+### 6.9 G7 · 细长折角孤岛与移动态漏光根治架构重构（详细设计）
+
+#### 6.9.1 根因证伪与 GI-off 对照结论（基于基线 `c3cc350e`）
+
+在 `examples/integrated/sponza/index.html`（`performance` 档，1920×945，60 FPS）实机漫游录屏中，走廊暗部的石墙牛腿（corbel）、门框立边与拱肋立面在相机移动时反复出现局部刺眼亮斑（例如连续帧 `41.3s -> 41.5s -> 41.7s` 同一前景牛腿先爆亮再熄灭、随后上方拱肋突然暖黄爆亮，帧间局部跳变 `max_diff = 255`）。**同场景关闭 GI 后实测录屏确认：上述全部亮斑 100% 消失**，彻底排除 VSM 缺页、模型几何裂缝与纯 SSSR 导致的假阳干扰，证实问题 100% 位于 GI 及其消费链路内部。
+
+逐行审计 `c3cc350e` 全链路（World SDF → Surface Cache → WRC → Screen Probes → Rough Specular → NativeSurface）后，确认此前仅调采样率/滤波权重无效的根本原因在于 **三条相互放大的结构性缺陷**：
+
+1. **结构性孤岛（细长折角绕过全部稳压层）**：
+   - **Pass 1 (`gi_screen_probe.ts:338-401`)**：固定 `16×16` 屏幕网格滑过宽仅 `10~30 px`、法线与身侧平墙正交（`dot ≈ 0`）的牛腿与门框时，Pass 3A 时域重投影每 1~2 帧因 `nd < 0.72` 失效（`hist = 1` 零历史）；
+   - **Pass 3B / 3C / 3D (`gi_screen_probe.ts:1589, 1737, 1837, 1963`)**：共面复用与离群火焰点裁剪均要求 `nDot >= 0.78~0.90` 且 `tapCount >= 4`，牛腿/门框宽度仅 1~2 探针导致 `tapCount = 1`，离群裁剪从未触发；
+   - **Pass 3E `GiBrickSh` (`gi_screen_probe.ts:27-30, 2024-2194, 2412`)**：现役 `32×16×32` 单法线世界砖每砖仅存 1 个平均法线 `outN`。同一 `0.75 m` 砖内平墙（`+X`）探针数量远多于牛腿（`-Z`），平墙法线彻底覆盖砖法线；Pass 5A 查询牛腿像素时 `dot(brickN, geoN) = 0 < 0.35` 直接拒绝（`hasBrick = false`），导致世界空间稳压层在所有折角上 **100% 失效**；
+   - **Pass 5B SVGF À-Trous (`gi_screen_probe.ts:2796`)**：要求 `relD <= 0.10 && nDot >= 0.80`，在细折角上同样零滤波。
+2. **物理漏光源头 × 走廊 `262×` 自动曝光放大**：
+   - `examples/integrated/sponza/preset.ts` 在暗走廊的实测自动曝光为 `131×` 叠加 `+1 EV`（总增益 `~262×`）。暗走廊真实间接光仅 `~0.001–0.003` linear，室外天空与阳光墙面达 `2.0–10.0` linear（高 `1000–3000×`），只要 1 根射线逃逸或穿墙即直接爆白；
+   - **漏口 A（固定 `0.1 m` 法线外推）**：`gi_screen_probe.ts:819` 写死 `origin = pos + n * 0.1`，在牛腿拐角与门框内侧会把起点推出薄石块/接缝；而 `gi_world_sdf.ts` 为无符号 SDF，射线穿出后直接命中室外天空或中庭阳光墙；
+   - **漏口 B（移动时 Fine SDF 滚动断供）**：`GiWorldSdf.ts:366` 稳态合成预算仅 `128` 砖/帧且按无方向距离排序，相机每前进 `0.7 m` 需清空 `23×23 = 529` 块 Fine 砖（滞后 4+ 帧），`gi_world_trace.ts:359` 遇到 Fine `UNKNOWN` 直接降级到 `0.4 m` Coarse SDF，无法遮挡薄拱肋/牛腿；
+   - **漏口 C（静态锁被 FSR3/TAA 抖动击穿 + WRC 跨墙边界）**：`GiScreenProbes.ts:964-976` 用含子像素抖动的 `viewProjectionMatrix` 判定 `cameraStatic`，导致开启 FSR3/TAA 时静止态也长期误判为移动态；`gi_world_radiance_cache.ts` 的 `8×8` 深度可见性门控（`45°/格`）在 `2 m` 间距下跨薄墙偏松。
+3. **镜面反射天空放大器**：
+   - **`gi_rough_specular.ts:262`**：`let indoorOccluded = probeValid && bSkyVis < 0.06`——当薄边/牛腿缝隙处 `probeValid == false` 时，竟然被判为**非室内遮蔽**，允许 Tier 2 粗 SDF 逃逸射线把全亮天空直接写入 SSSR；
+   - **`native_surface.ts:444-456` (`native_gi_specular`)**：未按探针置信度 `probe.visibility.a` 门控 `raw_vis`，孤立低历史探针只要 `skyVis > 0.06` 即向牛腿/门框混入未遮蔽天空 IBL。
+
+**明确否决的死胡同（施工中禁止复辟）：**
+- ❌ 仅靠提高 `spp`、改 `4×4`/`8×8` 或调 Pass 3A/5A/5B 滤波权重（无法解决单法线砖失效与物理漏光）；
+- ❌ 将 `GI_WRC_NEAR_RADIUS` 从 `8.5 m` 回调至 `3.0–3.5 m`（`G6-W` 实机日志已证伪：4 m 拱廊内提前截断会加重柱洞视差与跨墙漏光）；
+- ❌ 保留每砖单平均法线的 `GiBrickSh`（必然在墙-牛腿/门框正交接缝处被平墙法线覆盖失效）。
+
+---
+
+#### 6.9.2 目标架构总览（三层防线与完整数据流）
+
+本重构参照 [AMD FidelityFX Brixelizer GI](https://gpuopen.com/manuals/fidelityfx_sdk/techniques/brixelizer-gi/) 的方向分面世界砖缓存（6-Face Oriented Irradiance Cache）与 [UE5 Lumen (SIGGRAPH 2022)](https://advances.realtimerendering.com/s2022/SIGGRAPH2022-Advances-Lumen-Wright%20et%20al.pdf) 的近远场边界隔离思路，**100% 遵守跨模块锚点 A1–A8 与绑定 17/18/19 ABI**，形成三层闭环防线：
+
+```text
+[层 2 · 物理漏光封堵]
+  ├─ GiWorldSdf.ts: 视锥前方加权滚动排序 + Fine 滚动稳态预算 256 砖/帧（消除前方 Fine UNKNOWN 掉粗级）
+  ├─ gi_screen_probe.ts (Pass 1 / 2A):
+  │    ├─ 非抖动相机位姿判静态（修复 FSR3/TAA 击穿 Pass 1 静止锁定）
+  │    └─ 双阶段安全起点：屏幕 HiZ 用近距微偏 0.025..0.04 m；SDF 交接用 0.075 m 法线偏移（> 0.06 m 命中阈且防穿薄壁）
+  └─ gi_world_radiance_cache.ts: 锁定 R_near = 8.5 m + 收紧跨墙可见性门控（vMin < distPQ - 0.35 / visDist < distPQ - 0.20）
+        ▼
+[层 1 · 6 轴分面世界砖缓存 GiBrickSh6 + 孤立折角探针治理]
+  ├─ Pass 3B (gi_screen_probe_oct_spatial_sh):
+  │    └─ 对共面邻居不足的孤立探针（tapCount < 3u）施加保守亮度/skyVis 门控并标记低支撑置信度
+  ├─ Pass 3E1 (gi_brick_sh_inject):
+  │    └─ 24×12×24 × 6 轴分面环形砖（0.75 m 格距，18×9×18 m，41,472 面槽）；
+  │       按主轴 gi_brick_axis(n) ∈ [0..5] 独立原子注入（14×i32/槽，安全定标 scale=4*wF，零溢出），高历史探针权重最高 16:1
+  ├─ Pass 3E2 (gi_brick_sh_resolve):
+  │    └─ 每面槽独立 EMA 稳压（steady α=0.16 / lightingResponse α=0.70），±X/±Y/±Z 永不互相覆盖
+  └─ Pass 5A (gi_pixel_temporal_resolve):
+       └─ Ambient-Cube 6 面基查询（按 geoN.x²/y²/z² 最多采 3 个同号朝向面，轴对齐墙仅 1 面，45° 牛腿斜面平滑混合）；
+          对新露/孤立探针执行砖基亮度钳位（≤ max(2.2×brickLum, 1e-4×1024)）与 skyVis 钳位 + Brixelizer 主基底交接（85% → 10%）
+        ▼ 绑定 17/18/19（ABI 零改动，锚点 A6）
+[层 3 · 镜面反射天空泄漏封堵]
+  ├─ gi_rough_specular.ts: probeValid == false 时默认保守遮蔽（indoorOccluded = !probeValid || bSkyVis < 0.08），禁粗 SDF 天空逃逸
+  └─ native_surface.ts (native_gi_specular): 按探针置信度 probe.visibility.a 门控 skyVis（smoothstep(0.25, 0.70, conf)）
+```
+
+---
+
+#### 6.9.3 第一层详细规格：6 轴分面世界砖（`GiBrickSh6`）与孤立探针防脉冲
+
+1. **网格与寻址（`engine/src/shaders/gi/gi_screen_probe.ts`、`engine/src/render/gi/GiScreenProbes.ts`）**：
+   - 常量定稿：`GI_BRICK_SH_DIM_X = 24`、`GI_BRICK_SH_DIM_Y = 12`、`GI_BRICK_SH_DIM_Z = 24`、`GI_BRICK_SH_FACES = 6`、`GI_BRICK_SH_SPACING = 0.75`（覆盖 `18 × 9 × 18 m`，相机前方 `9 m`，与 `R_near = 8.5 m` 精准对齐）；
+   - 总面槽数：`GI_BRICK_SH_CELLS = 24 × 12 × 24 = 6,912` 砖，`GI_BRICK_SH_SLOTS = 6,912 × 6 = 41,472` 面槽；
+   - 主轴映射 `gi_brick_axis(n: vec3f) -> u32` 与 `gi_surface_cache_axis(n)` 保持 100% 同构（`0=+X, 1=-X, 2=+Y, 3=-Y, 4=+Z, 5=-Z`）；
+   - 环形槽索引：`gi_brick_face_slot(c: vec3i, axis: u32) -> u32 = ((rz * DIM_Y + ry) * DIM_X + rx) * 6u + axis`。
+2. **缓冲布局与定点数防溢出证明（零新增存储缓冲槽位）**：
+   - `brickMeta`：`array<vec4i>`，`41,472 × 16 B = 0.633 MiB`（`.xyz = bCoord`，`.w = age ∈ [0..64]`）；
+   - `brickSh0`：`array<vec4u>`，`41,472 × 16 B = 0.633 MiB`（`pack2x16float` 存 `sh_r`、`sh_g`，1024× 内部尺度）；
+   - `brickSh1`：`array<vec4u>`，`41,472 × 16 B = 0.633 MiB`（`.xy` 存 `sh_b`，`.z` 存 `pack2x16float(skyVis, 1.0)`，`.w` 预留 `0u`）；
+   - `brickAccum`：`array<atomic<i32>>`，因每槽已绑定唯一主轴，**省去原 3 个法线累加字**，从 `17` 字缩至 **`GI_BRICK_SH_ACCUM_WORDS = 14`**（12 个 SH-L1 + 1 个 `skyVis` + 1 个 `weightSum`）：`41,472 × 14 × 4 B = 2.215 MiB`；
+   - **合计显存**：`4.11 MiB`（较 `c3cc350e` 单法线砖 `1.81 MiB` 仅增 **`+2.30 MiB`**）；
+   - **防 `i32` 溢出证明**：注入前将 `sh_r/g/b` 钳至 `[-16000.0, 16000.0]`，权重 `wInt = clamp(i32(round(sc.y * saturate(rh.y * 16.0) * 16.0)), 1, 16)`，定标 `scale = 4.0 * f32(wInt)`；单探针最大原子增量 `16000 × 64 = 1,024,000`，单面槽可安全容纳 `> 2,000` 个满权探针并发累加而永不溢出 `2,147,483,647`。
+3. **Pass 3E1 注入过滤（防脏探针污染世界砖）**：
+   - 仅当 `sc.y >= 0.45 && rh.y >= 0.03`（至少具备多帧历史与有效覆盖）时才允许高权注入；若为新露低历史探针（`rh.y < 0.03`），仅在目标面槽尚未建立历史时以最小权重 `wInt = 1` 参与初始化，绝不让单帧漏光孤岛探针污染已收敛砖面；
+   - 注入位置 `worldPos = geom.positionDepth.xyz + geom.normalValid.xyz * 0.12`，写入 `gi_brick_face_slot(bCoord, gi_brick_axis(gn))`。
+4. **Pass 3E2 稳压解析（`gi_brick_sh_resolve`）**：
+   - `dispatchWorkgroups(ceil(41472 / 64))`（`648` WG，耗时 `< 0.03 ms`）；
+   - 直接按 `slot / 6u` 还原环形砖坐标 `bCoord`；当 `prevMeta.w > 0 && all(prevMeta.xyz == bCoord) && resetHistory == 0u` 时直接做同面 EMA（`alpha = select(0.16, 0.70, lightingResponse != 0u)`，`outAge = min(prevMeta.w + 1, 64)`），无需再做法线点积覆盖判定。
+5. **Pass 5A Ambient-Cube 6 面基三线性查询 + 孤立探针钳位**：
+   - 查询权重 `axisW = geoN * geoN`（满足 `axisW.x + axisW.y + axisW.z == 1.0`），对应 3 个同号面 `ax = select(1u, 0u, geoN.x >= 0.0)`、`ay = select(3u, 2u, geoN.y >= 0.0)`、`az = select(5u, 4u, geoN.z >= 0.0)`；
+   - 仅遍历 `axisW[k] >= 0.02` 的有效轴（轴对齐墙面/天花板/地面与直立牛腿面只查 **1 个轴 = 8 角**，45° 雕花/倒角平滑混合 2 个轴，彻底消除法线越过 45° 的跳变与平墙法线覆盖）；
+   - 位置偏移与注入对齐：`bPosF = (worldPos + geoN * 0.12) / GI_BRICK_SPACING - vec3f(0.5)`；
+   - **孤立/新露探针脉冲钳位与主基底交接**（当 `hasBrick && hasCur` 且 `lightingResponse == 0u`）：
+     - 亮度上限：`spikeCap = max(brickLum * 2.2, 1e-4 * GI_PROBE_INTERNAL_SCALE)`，超出时按 `spikeCap / curLum` 缩放 `cur_r/g/b`；
+     - 天空可见度上限：当 `curHistNorm < 0.15` 或 `curConf < 0.55` 时，`curSky = min(curSky, brickSky + 0.08)`，彻底封死单帧逃逸射线把孤立牛腿 `skyVis` 抬高；
+     - 交接权重：`probeConv = saturate(curHistNorm * 10.0) * saturate((curConf - 0.20) / 0.65)`，`brickW = mix(0.85, 0.10, probeConv)`（换光期降为 `0.15` 保持 `< 0.7 s` 响应）。
+6. **Pass 3B 孤立探针防脉冲（`gi_screen_probe.ts:1638-1796`）**：
+   - 统计有效共面邻探针数 `coplanarCnt`（不含中心自身）；
+   - 当 `coplanarCnt < 2u`（典型牛腿/门框/拱肋孤岛）且当前探针历史较短（`wg_center_hist < 4.0`）时：
+     - 降低输出 `confidence` 乘以 `0.55`（明确向 Pass 5A 发出“该探针缺乏共面支撑，优先信任 `GiBrickSh6`”的信号）；
+     - 在 `gi_screen_probe_oct_temporal` 的 3×3 方向邻域方差钳位中，对 `wg_out_hist < 4.0` 且无历史的孤立探针启用更紧的方向离群阈值 `max(meanL + 1.8 * stdL, meanL * 2.2 + 1e-4 * 1024)`，防止单根漏光射线主导整个 `4×4` 半球积分。
+
+---
+
+#### 6.9.4 第二层详细规格：物理漏光源头封堵
+
+1. **双阶段安全射线起点（`engine/src/shaders/gi/gi_screen_probe.ts:819-860`）**：
+   - **关键数值约束**：`gi_world_trace.ts:377` 的 Fine SDF 命中阈值为 `0.6 * voxel = 0.06 m`。若直接把 SDF 起点压到 `0.025 m`，会在 `t = 0` 立即自相交发黑；而若把屏幕追踪与 SDF 都死推 `0.10 m`，又会推出薄牛腿/门框外侧。
+   - **精确解法**：
+     - 屏幕 HiZ 追踪起点（深度缓冲几何精确）：`screenOrigin = geom.positionDepth.xyz + n * clamp(0.02 + 0.005 * geom.positionDepth.w, 0.02, 0.045)`；
+     - 未命中交接 SDF 起点：若 `gi_screen_trace` 的 `lastClearScreenT > 0.0`，沿用其已验证空旷的 `hit.safeWorldOrigin`；若 `lastClearScreenT == 0.0`（近距即 miss / 厚度失败），则将 `sdfOrigin = geom.positionDepth.xyz + n * 0.072 + rayDir * 0.015`（严格大于 `0.06 m` Fine 命中阈避免自交，同时比原 `0.10 m` 缩紧 28% 且配合射线前移避免在薄角背侧穿出）。
+2. **Fine SDF 视锥前方优先滚动排序 + 稳态预算（`engine/src/render/gi/GiWorldSdf.ts:36-61, 326-375`、`GiRenderer.ts:536`）**：
+   - `GiWorldSdf.compose(...)` 增加可选参数 `cameraForward?: readonly [number, number, number]`（由 `GiRenderer.ts:536` 传入 `view?.forward`）；
+   - `giWorldSdfScrollRequests(previous, next, dim, forward?)` 排序权重改为视锥前方优先：对页中心偏移 `d = coord - next`，若 `dot(d, forward) > 0` 则有效距离平方乘以 `0.25`，保证相机前进方向的新增 Fine 页在第 0~1 帧最先合成；
+   - 稳态预算区分级内待合成队列：当 `backlog` 含 Fine 级页时，单帧预算由 `128` 提升至 **`256` 砖/帧**（冷启动仍保持 `512`，无 Fine 页滚动时仍为 `0`），将步行穿过 `0.7 m` 页边界时的前方 Fine `UNKNOWN` 窗口从 `4+` 帧压至 **`≤ 1~2` 帧**，避免前方牛腿/拱肋大片落入 `0.4 m` Coarse SDF。
+3. **非抖动相机位姿判静态（`engine/src/render/gi/GiRenderer.ts:640`、`GiScreenProbes.ts:60, 964-976`）**：
+   - `GiScreenProbeEncodeInput` 已传入 `cameraPosition`，补充 `cameraForward?: readonly [number, number, number]`；
+   - `cameraStatic` 改为比较 `cameraPosition`（阈值 `1e-4 m`）与 `cameraForward`（阈值 `1e-4`），不再直接比较受 FSR3/TAA 子像素抖动影响的 `viewProjectionMatrix`——确保开启 FSR3/TAA 时静止相机真正锁定 Pass 1 瓦片中心。
+4. **WRC 远场边界锁定与跨墙深度门控收紧（`engine/src/shaders/gi/gi_world_radiance_cache.ts:34, 276-309`）**：
+   - 永久锁定 `GI_WRC_NEAR_RADIUS = 8.5`（单测硬锁，禁止回归 `3.0 / 3.5 m`）；
+   - 收紧 `gi_wrc_try_corner` 跨墙剔除：`vMin < distPQ - 0.35`（原 `-0.55`）且 `visDist < distPQ - 0.20`（原 `-0.35`），平滑过渡带 `smoothstep(distPQ - 0.20, distPQ - 0.03, visDist)`，显著削减 `2 m` 粗网格 WRC 探针跨 Sponza 拱柱/薄墙向走廊泄光。
+
+---
+
+#### 6.9.5 第三层详细规格：镜面反射天空泄漏封堵
+
+1. **`engine/src/shaders/gi/gi_rough_specular.ts:262`**：
+   - 将 `let indoorOccluded = probeValid && bSkyVis < 0.06;` 改为 **`let indoorOccluded = !probeValid || bSkyVis < 0.08;`**；
+   - 语义：仅当 2×2 双边屏幕探针**明确有效且证明天空可见度 `>= 0.08`**（即室外/中庭开放区域）时，才允许 Tier 2 粗 SDF 逃逸射线写入天空环境光；在门框/牛腿薄缝 `probeValid == false` 时默认保守遮蔽，避免粗 SDF 逃逸向 SSSR 注入纯蓝白天空噪斑。
+2. **`engine/src/shaders/native/native_surface.ts:444-456` (`native_gi_specular`)**：
+   - 现役绑定 18（`native_gi_sh1`）已在 `result.visibility.a` 携带 `sky_conf.y`（探针置信度，见 `native_surface.ts:356, 427`），**零 ABI 改动**；
+   - 将 `native_gi_specular` 中的 `raw_vis` 乘以置信度门控：`let conf_gate = smoothstep(0.25, 0.70, saturate(probe.visibility.a)); let raw_vis = saturate(probe.visibility.r) * conf_gate;`；
+   - 效果：在已收敛的室外/中庭（`conf >= 0.70`）`conf_gate == 1.0` 完全无损；在刚重投影或孤立折角低置信度像素上压制天空 IBL 镜面闪爆，平滑回落到局部 `local_radiance`。
+
+---
+
+#### 6.9.6 WebGPU 绑定预算、Cost Card 与跨模块锚点核对
+
+| 检查项 | 现状（`c3cc350e`） | G7 重构后 | 约束上限 / 状态 |
+| --- | --- | --- | --- |
+| Pass 5A 存储缓冲 / 存储纹理数 | 16 / 4 | **16 / 4**（复用 `@group(2) @binding(13..15)`） | ≤ 16 / ≤ 4（WebGPU 2026 core 合规） |
+| Pass 3E1 / 3E2 存储缓冲数 | 2 / 4 | **2 / 4** | ≤ 16 |
+| `GiRoughSpecular` trace 存储缓冲数 | 12 | **12** | ≤ 16 |
+| 禁用存储纹理格式（如 `rg16float`） | 0 处 | **0 处** | 严禁 |
+| `GiBrickSh6` 显存占用 | 1.81 MiB（单法线 `32×16×32`） | **4.11 MiB**（6 轴 `24×12×24×6`） | 净增 `+2.30 MiB`，全量 GI `~66.3 MiB ≤ 96 MiB` |
+| Pass 3E1/3E2 + 5A 额外耗时（1650 Ti 推算） | `~0.12 ms` | `~0.20 ms`（轴对齐墙仍只读 1 面） | 净增 `≤ +0.10 ms` |
+| `GiWorldSdf` 稳态移动滚动耗时（1650 Ti 推算） | `0.356 ms`（128 砖） | `~0.55 ms`（仅 Fine 滚动帧 256 砖；静止 `0 ms`） | 总 GI P95 仍守 `≤ 6.0 ms` 硬门 |
+| 跨模块锚点 A1–A8 | 全守 | **全守**（绑定 17/18/19 格式、槽位与公开 API 零变动） | 100% 守恒 |
+
 ## 7. 待决与已定的设计取舍
 
 - **屏幕命中点的光照来源：** 首版只查缓存，与"World 不读相机 HDR"一致。如果 G2 的实测显示屏内高频不足（例如小窗光斑不明显），再评估加入"上一帧 HDR 去曝光"作为屏幕命中点的光源（Lumen 和 GI-1.0 都这样做）。启用前需要用户确认。
