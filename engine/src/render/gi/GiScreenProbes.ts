@@ -26,6 +26,7 @@ import {
   giScreenProbeRaysPerProbe,
   giScreenProbeScreenResolveWgsl,
   giScreenProbeScreenTraceWgsl,
+  giScreenProbeShSpatialWgsl,
   giScreenProbeWorldTraceWgsl,
 } from "../../shaders/gi/gi_screen_probe.js";
 import type { GiSurfaceCache } from "./GiSurfaceCache.js";
@@ -70,6 +71,8 @@ interface ScreenProbePipelines {
   readonly screenResolve: GPUComputePipeline;
   readonly octTemporal: GPUComputePipeline;
   readonly octSpatialSh: GPUComputePipeline;
+  readonly probeShSpatial2: GPUComputePipeline;
+  readonly probeShSpatial3: GPUComputePipeline;
   readonly pixelTemporal: GPUComputePipeline;
   readonly pixelSpatial: GPUComputePipeline;
 }
@@ -102,6 +105,8 @@ async function compilePipelines(device: GPUDevice): Promise<ScreenProbePipelines
       make("GI/screen probe hit resolve", giScreenProbeScreenResolveWgsl(), "gi_screen_probe_screen_resolve"),
       make("GI/screen probe oct temporal", giScreenProbeOctTemporalWgsl(), "gi_screen_probe_oct_temporal"),
       make("GI/screen probe oct spatial sh", giScreenProbeOctSpatialShWgsl(), "gi_screen_probe_oct_spatial_sh"),
+      make("GI/screen probe sh spatial s2", giScreenProbeShSpatialWgsl(2), "gi_screen_probe_sh_spatial"),
+      make("GI/screen probe sh spatial s3", giScreenProbeShSpatialWgsl(3), "gi_screen_probe_sh_spatial"),
       make("GI/pixel temporal resolve", giPixelTemporalResolveWgsl(), "gi_pixel_temporal_resolve"),
       make("GI/pixel spatial filter", giPixelSpatialFilterWgsl(), "gi_pixel_spatial_filter"),
     ]).then(
@@ -114,6 +119,8 @@ async function compilePipelines(device: GPUDevice): Promise<ScreenProbePipelines
         screenResolve,
         octTemporal,
         octSpatialSh,
+        probeShSpatial2,
+        probeShSpatial3,
         pixelTemporal,
         pixelSpatial,
       ]) => ({
@@ -125,6 +132,8 @@ async function compilePipelines(device: GPUDevice): Promise<ScreenProbePipelines
         screenResolve,
         octTemporal,
         octSpatialSh,
+        probeShSpatial2,
+        probeShSpatial3,
         pixelTemporal,
         pixelSpatial,
       })
@@ -160,6 +169,10 @@ interface ScreenProbeViewResources {
   readonly probeSh0View: GPUTextureView;
   readonly probeSh1: GPUTexture;
   readonly probeSh1View: GPUTextureView;
+  readonly probeShTmp0: GPUTexture;
+  readonly probeShTmp0View: GPUTextureView;
+  readonly probeShTmp1: GPUTexture;
+  readonly probeShTmp1View: GPUTextureView;
   readonly probeFiltMeta: GPUTexture;
   readonly probeFiltMetaView: GPUTextureView;
   readonly pixelSh0: readonly [GPUTexture, GPUTexture];
@@ -188,6 +201,8 @@ interface ScreenProbeViewResources {
   screenResolveG0: GPUBindGroup | null;
   octTemporalG0: readonly [GPUBindGroup, GPUBindGroup] | null;
   octSpatialShG0: readonly [GPUBindGroup, GPUBindGroup] | null;
+  probeShSpatial2G0: GPUBindGroup | null;
+  probeShSpatial3G0: GPUBindGroup | null;
   pixelTemporalG2: readonly [GPUBindGroup, GPUBindGroup] | null;
   pixelSpatialG0: readonly [GPUBindGroup, GPUBindGroup] | null;
   ping: 0 | 1;
@@ -486,6 +501,8 @@ export class GiScreenProbes {
     ];
     const probeSh0 = makeTex("GI/screen probe SH0", "rgba32uint", 16);
     const probeSh1 = makeTex("GI/screen probe SH1", "rgba32uint", 16);
+    const probeShTmp0 = makeTex("GI/screen probe SH0 tmp", "rgba32uint", 16);
+    const probeShTmp1 = makeTex("GI/screen probe SH1 tmp", "rgba32uint", 16);
     const probeFiltMeta = makeTex("GI/screen probe filt meta", "rgba16float", 8);
     const pixelSh0: readonly [GPUTexture, GPUTexture] = [
       makePxTex("GI/pixel denoise SH0 A", "rgba32uint", 16),
@@ -548,6 +565,10 @@ export class GiScreenProbes {
       probeSh0View: probeSh0.createView(),
       probeSh1,
       probeSh1View: probeSh1.createView(),
+      probeShTmp0,
+      probeShTmp0View: probeShTmp0.createView(),
+      probeShTmp1,
+      probeShTmp1View: probeShTmp1.createView(),
       probeFiltMeta,
       probeFiltMetaView: probeFiltMeta.createView(),
       pixelSh0,
@@ -576,6 +597,8 @@ export class GiScreenProbes {
       screenResolveG0: null,
       octTemporalG0: null,
       octSpatialShG0: null,
+      probeShSpatial2G0: null,
+      probeShSpatial3G0: null,
       pixelTemporalG2: null,
       pixelSpatialG0: null,
       ping: 0,
@@ -651,6 +674,32 @@ export class GiScreenProbes {
         ],
       });
     state.octSpatialShG0 = [makeOctSpatialSh(0), makeOctSpatialSh(1)];
+    state.probeShSpatial2G0 = device.createBindGroup({
+      label: "GI/screen probe sh spatial s2 g0",
+      layout: pipes.probeShSpatial2.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: state.paramsUniform } },
+        { binding: 1, resource: { buffer: state.probeGeometry } },
+        { binding: 2, resource: state.probeSh0View },
+        { binding: 3, resource: state.probeSh1View },
+        { binding: 4, resource: state.probeFiltMetaView },
+        { binding: 5, resource: state.probeShTmp0View },
+        { binding: 6, resource: state.probeShTmp1View },
+      ],
+    });
+    state.probeShSpatial3G0 = device.createBindGroup({
+      label: "GI/screen probe sh spatial s3 g0",
+      layout: pipes.probeShSpatial3.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: state.paramsUniform } },
+        { binding: 1, resource: { buffer: state.probeGeometry } },
+        { binding: 2, resource: state.probeShTmp0View },
+        { binding: 3, resource: state.probeShTmp1View },
+        { binding: 4, resource: state.probeFiltMetaView },
+        { binding: 5, resource: state.probeSh0View },
+        { binding: 6, resource: state.probeSh1View },
+      ],
+    });
     const makePixelTemporalG2 = (cur: 0 | 1): GPUBindGroup => {
       const prev: 0 | 1 = cur === 0 ? 1 : 0;
       return device.createBindGroup({
@@ -698,6 +747,8 @@ export class GiScreenProbes {
     state.probeAge[1].destroy();
     state.probeSh0.destroy();
     state.probeSh1.destroy();
+    state.probeShTmp0.destroy();
+    state.probeShTmp1.destroy();
     state.probeFiltMeta.destroy();
     state.pixelSh0[0].destroy();
     state.pixelSh0[1].destroy();
@@ -946,6 +997,21 @@ export class GiScreenProbes {
       pass.setBindGroup(0, state.octSpatialShG0![cur]);
       pass.dispatchWorkgroups(state.gridW, state.gridH);
       pass.end();
+    }
+
+    // Pass 3C + 3D: Coplanar Probe-Space SH-L1 Spatial Filter (step=2, step=3 with 3D plane & midpoint wall guard, scope 234)
+    {
+      const pass2 = command.beginComputePass({ label: "GI/screen probe sh spatial s2" }, 234);
+      pass2.setPipeline(pipes.probeShSpatial2);
+      pass2.setBindGroup(0, state.probeShSpatial2G0!);
+      pass2.dispatchWorkgroups(gx, gy);
+      pass2.end();
+
+      const pass3 = command.beginComputePass({ label: "GI/screen probe sh spatial s3" }, 234);
+      pass3.setPipeline(pipes.probeShSpatial3);
+      pass3.setBindGroup(0, state.probeShSpatial3G0!);
+      pass3.dispatchWorkgroups(gx, gy);
+      pass3.end();
     }
 
     // Pass 5A + 5B: Lightweight Pixel Edge Resolve + Short Temporal Stabilization -> Anchor A6 (bindings 17/18/19)

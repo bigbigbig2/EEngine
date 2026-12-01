@@ -1449,6 +1449,141 @@ fn gi_screen_probe_oct_spatial_sh(
 `;
 }
 
+/** Pass 3C / 3D: Coplanar Probe-Space SH-L1 Spatial Filter (120x68 probes, ~0.04 ms/pass).
+ * Widens coplanar flat-surface sample sharing past Pass 3B's 3x3 directional footprint without
+ * bleeding across corners, thin walls, or doorways via exact 3D plane distance + normal gate +
+ * midpoint coplanarity barrier along every step >= 2 offset. */
+export function giScreenProbeShSpatialWgsl(step: number): string {
+  const stepI = Math.max(1, Math.floor(step));
+  return /* wgsl */ `
+${SHARED_STRUCTS_WGSL}
+
+@group(0) @binding(0) var<uniform> gi_probe_params: GiScreenProbeParams;
+@group(0) @binding(1) var<storage, read> gi_probe_geometry: array<GiScreenProbeGeometry>;
+@group(0) @binding(2) var gi_in_sh0: texture_2d<u32>;
+@group(0) @binding(3) var gi_in_sh1: texture_2d<u32>;
+@group(0) @binding(4) var gi_in_meta: texture_2d<f32>;
+@group(0) @binding(5) var gi_out_sh0: texture_storage_2d<rgba32uint, write>;
+@group(0) @binding(6) var gi_out_sh1: texture_storage_2d<rgba32uint, write>;
+
+fn gi_probe_coplanar_ok(coord: vec2i, grid: vec2i, cPos: vec3f, cN: vec3f, cDepth: f32, maxPlane: f32) -> f32 {
+  if any(coord < vec2i(0)) || any(coord >= grid) {
+    return 0.0;
+  }
+  let m = textureLoad(gi_in_meta, coord, 0);
+  if m.a <= 0.0 || m.b <= 0.0 {
+    return 0.0;
+  }
+  let idx = u32(coord.y) * u32(grid.x) + u32(coord.x);
+  let g = gi_probe_geometry[idx];
+  if g.normalValid.w <= 0.5 {
+    return 0.0;
+  }
+  let nDot = dot(g.normalValid.xyz, cN);
+  if nDot < 0.90 {
+    return 0.0;
+  }
+  let relD = abs(m.b - cDepth) / max(cDepth, 0.1);
+  if relD > 0.12 {
+    return 0.0;
+  }
+  let planeDist = abs(dot(g.positionDepth.xyz - cPos, cN));
+  if planeDist > maxPlane {
+    return 0.0;
+  }
+  return exp(-planeDist / max(maxPlane * 0.5, 1e-3)) * pow(nDot, 8.0);
+}
+
+@compute @workgroup_size(8, 8)
+fn gi_screen_probe_sh_spatial(@builtin(global_invocation_id) id: vec3u) {
+  let gridU = gi_probe_params.dims.zw;
+  if any(id.xy >= gridU) {
+    return;
+  }
+  let grid = vec2i(gridU);
+  let center = vec2i(id.xy);
+  let cMeta = textureLoad(gi_in_meta, center, 0);
+  let cRaw0 = textureLoad(gi_in_sh0, center, 0);
+  let cRaw1 = textureLoad(gi_in_sh1, center, 0);
+  if !(cMeta.a > 0.0 && cMeta.b > 0.0) {
+    textureStore(gi_out_sh0, center, cRaw0);
+    textureStore(gi_out_sh1, center, cRaw1);
+    return;
+  }
+  let cIdx = id.y * gridU.x + id.x;
+  let cGeom = gi_probe_geometry[cIdx];
+  if cGeom.normalValid.w <= 0.5 {
+    textureStore(gi_out_sh0, center, cRaw0);
+    textureStore(gi_out_sh1, center, cRaw1);
+    return;
+  }
+  let cSc = unpack2x16float(cRaw1.z);
+  if cSc.y <= 1e-4 {
+    textureStore(gi_out_sh0, center, cRaw0);
+    textureStore(gi_out_sh1, center, cRaw1);
+    return;
+  }
+
+  let cPos = cGeom.positionDepth.xyz;
+  let cN = cGeom.normalValid.xyz;
+  let cDepth = cMeta.b;
+  let maxPlane = max(0.05, cDepth * 0.025);
+  let cRh = unpack2x16float(cRaw1.w);
+
+  var sh_r = vec4f(unpack2x16float(cRaw0.x), unpack2x16float(cRaw0.y));
+  var sh_g = vec4f(unpack2x16float(cRaw0.z), unpack2x16float(cRaw0.w));
+  var sh_b = vec4f(unpack2x16float(cRaw1.x), unpack2x16float(cRaw1.y));
+  var skyAcc = cSc.x;
+  var confAcc = cSc.y;
+  var totalW = 1.0;
+
+  let stepI = ${stepI};
+  for (var dy = -1; dy <= 1; dy++) {
+    for (var dx = -1; dx <= 1; dx++) {
+      if dx == 0 && dy == 0 {
+        continue;
+      }
+      // Midpoint coplanarity barrier: rejects jumping over thin walls, pillars, or doorways.
+      var pathClear = true;
+      for (var m = 1; m < stepI; m++) {
+        let midCoord = center + vec2i(dx * m, dy * m);
+        if gi_probe_coplanar_ok(midCoord, grid, cPos, cN, cDepth, maxPlane) <= 1e-4 {
+          pathClear = false;
+          break;
+        }
+      }
+      if !pathClear {
+        continue;
+      }
+      let nCoord = center + vec2i(dx * stepI, dy * stepI);
+      let geoW = gi_probe_coplanar_ok(nCoord, grid, cPos, cN, cDepth, maxPlane);
+      if geoW <= 1e-4 {
+        continue;
+      }
+      let r1 = textureLoad(gi_in_sh1, nCoord, 0);
+      let sc = unpack2x16float(r1.z);
+      if sc.y <= 1e-4 {
+        continue;
+      }
+      let r0 = textureLoad(gi_in_sh0, nCoord, 0);
+      let spatialW = select(0.55, 0.80, dx == 0 || dy == 0);
+      let w = spatialW * geoW * max(sc.y, 0.05);
+      sh_r += vec4f(unpack2x16float(r0.x), unpack2x16float(r0.y)) * w;
+      sh_g += vec4f(unpack2x16float(r0.z), unpack2x16float(r0.w)) * w;
+      sh_b += vec4f(unpack2x16float(r1.x), unpack2x16float(r1.y)) * w;
+      skyAcc += sc.x * w;
+      confAcc += sc.y * w;
+      totalW += w;
+    }
+  }
+
+  let inv = 1.0 / totalW;
+  textureStore(gi_out_sh0, center, gi_probe_pack_sh0(sh_r * inv, sh_g * inv));
+  textureStore(gi_out_sh1, center, gi_probe_pack_sh1(sh_b * inv, skyAcc * inv, confAcc * inv, cRh.x, cRh.y));
+}
+`;
+}
+
 /** Pass 5A: Lightweight Pixel-Level Edge Resolve + Short Temporal Stabilization + World Cache Fallback.
  * Consumes Pass 3B's clean directional-reused 16x16 SH-L1 probes directly (no 64 px À-Trous blur),
  * preserves sub-16px thin pillars/creases via exact receiver depth/normal bilateral upsampling,

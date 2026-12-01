@@ -13,6 +13,7 @@ import {
   giScreenProbePlaceWgsl,
   giScreenProbeRayBudget,
   giScreenProbeScreenTraceWgsl,
+  giScreenProbeShSpatialWgsl,
 } from "../../.test-dist/shaders/gi/gi_screen_probe.js";
 import { GI_SURFACE_CACHE_LOOKUP_WGSL } from "../../.test-dist/shaders/gi/gi_surface_cache.js";
 import { GiScreenProbes } from "../../.test-dist/render/gi/GiScreenProbes.js";
@@ -92,6 +93,11 @@ test("G6-P Pass 1/2A/3A/3B/5A/5B WGSL contracts & layout:auto Group 1 exact stat
   assert.match(pxSpat, /let nbrSlots = array<u32, 4>/);
   assert.match(pxSpat, /GI_PROBE_INTERNAL_INV_SCALE/);
   assert.doesNotMatch(pxSpat, /let lumW =/);
+
+  const probeShS2 = giScreenProbeShSpatialWgsl(2);
+  assert.match(probeShS2, /fn gi_screen_probe_sh_spatial\(/);
+  assert.match(probeShS2, /let planeDist = abs\(dot\(g\.positionDepth\.xyz - cPos, cN\)\);/);
+  assert.match(probeShS2, /for \(var m = 1; m < stepI; m\+\+\)/);
 });
 
 if (typeof globalThis.GPUBufferUsage === "undefined") {
@@ -213,6 +219,8 @@ test("G6-P GiScreenProbes mock-GPU lifecycle: 9 passes (no À-Trous), div=4/2 ou
     "GI/screen hit resolve",
     "GI/screen oct temporal",
     "GI/screen oct spatial sh",
+    "GI/screen probe sh spatial s2",
+    "GI/screen probe sh spatial s3",
     "GI/pixel temporal resolve",
     "GI/pixel spatial filter",
   ]);
