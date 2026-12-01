@@ -98,7 +98,13 @@ export function giSceneIndex(
       for (let row = 0; row < rows; row++) {
         const cluster = lease.cut.clusters[begin + row]!;
         const group = index.groups + geometryQueryClusterGroup(index, cluster) * GEOMETRY_QUERY_GROUP_BYTES;
-        if (index.view.getUint32(index.clusters + cluster * GEOMETRY_QUERY_CLUSTER_BYTES, true) !== GI_SCENE_NO_INDEX) {
+        const assetLocal = index.view.getUint32(group + 4, true);
+        // A coverage-error cut may legitimately select a coarse (non-leaf) cluster for an
+        // asset whose demand tolerates it (e.g. GiSceneLease's far/occlusion tier); only
+        // assets still demanding an exact cut (maximumError 0) must bottom out at leaves.
+        const toleratesCoarse = (lease.cut.assets[assetLocal]?.maximumError ?? 0) > 0;
+        if (!toleratesCoarse &&
+          index.view.getUint32(index.clusters + cluster * GEOMETRY_QUERY_CLUSTER_BYTES, true) !== GI_SCENE_NO_INDEX) {
           throw new Error("GI query index requires exact Product leaves");
         }
         primitives += index.view.getUint32(index.clusters + cluster * GEOMETRY_QUERY_CLUSTER_BYTES + 4, true) & 65535;
@@ -106,7 +112,7 @@ export function giSceneIndex(
           index.view.getFloat32(group + 32, true), index.view.getFloat32(group + 36, true), index.view.getFloat32(group + 40, true),
           index.view.getFloat32(group + 44, true), index.view.getFloat32(group + 48, true), index.view.getFloat32(group + 52, true),
         ];
-        byAsset[index.view.getUint32(group + 4, true)]!.push({ bounds, directory: word, row, cluster });
+        byAsset[assetLocal]!.push({ bounds, directory: word, row, cluster });
       }
       begin += rows;
     }
