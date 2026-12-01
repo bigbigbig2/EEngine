@@ -1,219 +1,211 @@
-import { Texture, TextureImage } from "../../../engine/src/index.ts";
 import { Sampler2D } from "../../../engine/src/texture/Sampler2D.ts";
+import { Texture } from "../../../engine/src/texture/Texture.ts";
+import { TextureFilterType } from "../../../engine/src/texture/TextureFilterType.ts";
+import { TextureImage } from "../../../engine/src/texture/TextureImage.ts";
 
-export interface ProceduralPbrSet {
+export interface MaterialTextureSet {
   readonly albedo: Texture;
   readonly normal: Texture;
   readonly orm: Texture;
 }
 
 export interface ShowcaseTextureLibrary {
-  readonly flagstone: ProceduralPbrSet;
-  readonly carvedStone: ProceduralPbrSet;
-  readonly terrainDetail: ProceduralPbrSet;
+  readonly basaltDeck: MaterialTextureSet;
+  readonly graniteRock: MaterialTextureSet;
+  readonly darkTimber: MaterialTextureSet;
 }
 
 const clamp01 = (v: number): number => (v < 0 ? 0 : v > 1 ? 1 : v);
-const toByte = (v: number): number => Math.round(clamp01(v) * 255);
 
-function hash2(ix: number, iy: number, period: number, seed: number): number {
-  const x = ((ix % period) + period) % period;
-  const y = ((iy % period) + period) % period;
-  let h = Math.imul(x + seed * 37, 374761393) ^ Math.imul(y + seed * 91, 668265263);
+function hash2(ix: number, iy: number, seed: number): number {
+  let h = Math.imul(ix + seed * 37, 374761393) ^ Math.imul(iy - seed * 19, 668265263);
   h = Math.imul(h ^ (h >>> 13), 1274126177);
   return ((h ^ (h >>> 16)) >>> 0) / 4294967295;
 }
 
-function tileValueNoise(u: number, v: number, period: number, seed: number): number {
-  const x = u * period;
-  const y = v * period;
-  const ix = Math.floor(x);
-  const iy = Math.floor(y);
-  const fx = x - ix;
-  const fy = y - iy;
-  const sx = fx * fx * (3 - 2 * fx);
-  const sy = fy * fy * (3 - 2 * fy);
-  const a = hash2(ix, iy, period, seed);
-  const b = hash2(ix + 1, iy, period, seed);
-  const c = hash2(ix, iy + 1, period, seed);
-  const d = hash2(ix + 1, iy + 1, period, seed);
-  return (a * (1 - sx) + b * sx) * (1 - sy) + (c * (1 - sx) + d * sx) * sy;
+function tileNoise(x: number, y: number, period: number, seed: number): number {
+  const gx = x * period;
+  const gy = y * period;
+  const ix = Math.floor(gx);
+  const iy = Math.floor(gy);
+  const fx = gx - ix;
+  const fy = gy - iy;
+  const ux = fx * fx * (3 - 2 * fx);
+  const uy = fy * fy * (3 - 2 * fy);
+  const mod = (n: number) => ((n % period) + period) % period;
+  const x0 = mod(ix);
+  const x1 = mod(ix + 1);
+  const y0 = mod(iy);
+  const y1 = mod(iy + 1);
+  const a = hash2(x0, y0, seed);
+  const b = hash2(x1, y0, seed);
+  const c = hash2(x0, y1, seed);
+  const d = hash2(x1, y1, seed);
+  return (a * (1 - ux) + b * ux) * (1 - uy) + (c * (1 - ux) + d * ux) * uy;
 }
 
-function tileFbm(u: number, v: number, basePeriod: number, octaves: number, seed: number): number {
+function fbmTile(u: number, v: number, basePeriod: number, octaves: number, seed: number): number {
   let sum = 0;
   let amp = 0.5;
+  let period = basePeriod;
   let norm = 0;
-  let freq = basePeriod;
   for (let i = 0; i < octaves; i++) {
-    sum += tileValueNoise(u, v, freq, seed + i * 17) * amp;
+    sum += tileNoise(u, v, period, seed + i * 17) * amp;
     norm += amp;
+    period *= 2;
     amp *= 0.5;
-    freq *= 2;
   }
   return sum / norm;
 }
 
-function makeTexture(data: Uint8Array, size: number, srgb: boolean): Texture {
+function linearToSrgbByte(c: number): number {
+  const v = clamp01(c);
+  const s = v <= 0.0031308 ? 12.92 * v : 1.055 * Math.pow(v, 1 / 2.4) - 0.055;
+  return Math.round(clamp01(s) * 255);
+}
+
+function createGpuTexture(
+  data: Uint8Array,
+  size: number,
+  colorSpace: number,
+  label: string
+): Texture {
   const sampler = Sampler2D.uint8(4, size, size);
   (sampler.data as Uint8Array).set(data);
   const image = TextureImage.fromSampler2D(sampler);
-  image.color_space = srgb ? 1 : 2;
-  return Texture.from(image);
+  image.color_space = colorSpace;
+  const tex = Texture.from(image);
+  tex.label = label;
+  tex.wrapS = 1;
+  tex.wrapT = 1;
+  tex.minFilter = TextureFilterType.Linear;
+  tex.magFilter = TextureFilterType.Linear;
+  tex.mipmapFilter = TextureFilterType.Linear;
+  return tex;
 }
 
-function bakeNormalFromHeight(height: Float32Array, size: number, strength: number): Uint8Array {
+function buildNormalFromHeight(height: Float32Array, size: number, strength: number): Uint8Array {
   const out = new Uint8Array(size * size * 4);
-  const mask = size - 1;
   for (let y = 0; y < size; y++) {
-    const ym = (y - 1) & mask;
-    const yp = (y + 1) & mask;
+    const ym = (y - 1 + size) % size;
+    const yp = (y + 1) % size;
     for (let x = 0; x < size; x++) {
-      const xm = (x - 1) & mask;
-      const xp = (x + 1) & mask;
-      const hL = height[y * size + xm]!;
-      const hR = height[y * size + xp]!;
-      const hU = height[ym * size + x]!;
-      const hD = height[yp * size + x]!;
-      const dx = (hL - hR) * strength;
-      const dy = (hU - hD) * strength;
-      const len = Math.hypot(dx, dy, 1);
+      const xm = (x - 1 + size) % size;
+      const xp = (x + 1) % size;
+      const dx = (height[y * size + xp]! - height[y * size + xm]!) * strength;
+      const dy = (height[yp * size + x]! - height[ym * size + x]!) * strength;
+      const invLen = 1 / Math.hypot(dx, dy, 1);
+      const nx = -dx * invLen;
+      const ny = -dy * invLen;
+      const nz = invLen;
       const idx = (y * size + x) * 4;
-      out[idx + 0] = toByte((dx / len) * 0.5 + 0.5);
-      out[idx + 1] = toByte((dy / len) * 0.5 + 0.5);
-      out[idx + 2] = toByte((1 / len) * 0.5 + 0.5);
+      out[idx + 0] = Math.round((nx * 0.5 + 0.5) * 255);
+      out[idx + 1] = Math.round((ny * 0.5 + 0.5) * 255);
+      out[idx + 2] = Math.round((nz * 0.5 + 0.5) * 255);
       out[idx + 3] = 255;
     }
   }
   return out;
 }
 
-/** Weathered dark basalt ashlar flagstones with recessed mortar, bevels, and sheen variation. */
-function buildFlagstoneSet(size = 512): ProceduralPbrSet {
+/** Smooth honed architectural basalt slate slabs (subtle hairline joints, natural mineral speckle). */
+function buildBasaltDeckSet(size = 512): MaterialTextureSet {
   const albedo = new Uint8Array(size * size * 4);
   const orm = new Uint8Array(size * size * 4);
   const height = new Float32Array(size * size);
-  const rows = 6;
-  const cols = 4;
 
   for (let y = 0; y < size; y++) {
     const v = y / size;
-    const rowF = v * rows;
-    const row = Math.floor(rowF);
-    const rv = rowF - row;
-    const stagger = (row & 1) * 0.5;
     for (let x = 0; x < size; x++) {
       const u = x / size;
-      const colF = (u + stagger / cols) * cols;
-      const col = Math.floor(colF);
-      const cu = colF - col;
+      const rows = 4;
+      const cols = 2;
+      const row = Math.floor(v * rows);
+      const uStagger = (u + (row & 1) * 0.5) % 1;
+      const col = Math.floor(uStagger * cols);
+      const fu = (uStagger * cols) % 1;
+      const fv = (v * rows) % 1;
 
-      const micro = tileFbm(u, v, 16, 4, 11);
-      const macro = tileFbm(u, v, 4, 3, 29);
-      const edgeWarp = (micro - 0.5) * 0.035;
-      const du = Math.min(cu, 1 - cu) + edgeWarp;
-      const dv = Math.min(rv, 1 - rv) + edgeWarp;
-      const distEdge = Math.min(du * (rows / cols), dv);
+      const edge = Math.min(Math.min(fu, 1 - fu), Math.min(fv, 1 - fv));
+      const joint = clamp01((edge - 0.004) / 0.012);
+      const slabVar = hash2(col, row, 19);
+      const grain = fbmTile(u, v, 8, 4, 29);
+      const micro = fbmTile(u, v, 32, 3, 47);
 
-      const groove = clamp01((distEdge - 0.025) / 0.045);
-      const bevel = groove * groove * (3 - 2 * groove);
-      const cellId = hash2(col, row, cols * rows, 53);
-      const cellWarm = hash2(col + 7, row + 3, cols * rows, 71);
-
-      const h = bevel * (0.68 + 0.14 * cellId + 0.18 * micro);
+      const h = (0.45 + 0.25 * grain + 0.1 * micro) * (0.25 + 0.75 * joint);
       height[y * size + x] = h;
 
-      // Dark alpine slate/basalt tones with mossy dark mortar.
-      const stoneBase = 0.22 + cellId * 0.11 + (macro - 0.5) * 0.08 + (micro - 0.5) * 0.06;
-      const warmTint = (cellWarm - 0.5) * 0.03;
-      const mortarR = 0.08 + micro * 0.04;
-      const mortarG = 0.095 + micro * 0.045;
-      const mortarB = 0.08 + micro * 0.03;
-
-      const r = mortarR * (1 - bevel) + (stoneBase + warmTint) * bevel;
-      const g = mortarG * (1 - bevel) + (stoneBase + 0.004) * bevel;
-      const b = mortarB * (1 - bevel) + (stoneBase + 0.015 - warmTint * 0.5) * bevel;
+      const base = (0.062 + 0.022 * slabVar + 0.026 * grain) * (0.45 + 0.55 * joint);
+      const rough = clamp01(0.46 + 0.22 * (1 - grain) + (1 - joint) * 0.35);
+      const ao = clamp01(0.65 + 0.35 * joint);
 
       const idx = (y * size + x) * 4;
-      albedo[idx + 0] = toByte(r);
-      albedo[idx + 1] = toByte(g);
-      albedo[idx + 2] = toByte(b);
+      albedo[idx + 0] = linearToSrgbByte(base * 0.96);
+      albedo[idx + 1] = linearToSrgbByte(base * 0.99);
+      albedo[idx + 2] = linearToSrgbByte(base * 1.06);
       albedo[idx + 3] = 255;
 
-      // Wet-sheen-ready roughness: smoother polished stone patches (0.34) vs rougher worn stone (0.78) + matte mortar (0.94).
-      const ao = 0.35 + 0.65 * bevel * (0.85 + 0.15 * micro);
-      const stoneRough = clamp01(0.36 + (1 - cellId) * 0.22 + (1 - micro) * 0.24);
-      const rough = 0.94 * (1 - bevel) + stoneRough * bevel;
-      orm[idx + 0] = toByte(ao);
-      orm[idx + 1] = toByte(rough);
+      orm[idx + 0] = Math.round(ao * 255);
+      orm[idx + 1] = Math.round(rough * 255);
       orm[idx + 2] = 0;
       orm[idx + 3] = 255;
     }
   }
-  const normal = bakeNormalFromHeight(height, size, 4.2);
+
   return {
-    albedo: makeTexture(albedo, size, true),
-    normal: makeTexture(normal, size, false),
-    orm: makeTexture(orm, size, false)
+    albedo: createGpuTexture(albedo, size, 1, "Basalt Deck Albedo"),
+    normal: createGpuTexture(buildNormalFromHeight(height, size, 1.4), size, 2, "Basalt Deck Normal"),
+    orm: createGpuTexture(orm, size, 2, "Basalt Deck ORM")
   };
 }
 
-/** Carved weathered limestone/granite for pillars, lintels, retaining walls, and obelisks. */
-function buildCarvedStoneSet(size = 512): ProceduralPbrSet {
+/** Natural fractured alpine granite rock texture for sculpted foreground boulders & cliff outcrops. */
+function buildGraniteRockSet(size = 512): MaterialTextureSet {
   const albedo = new Uint8Array(size * size * 4);
   const orm = new Uint8Array(size * size * 4);
   const height = new Float32Array(size * size);
 
   for (let y = 0; y < size; y++) {
     const v = y / size;
-    const courseF = v * 8;
-    const course = Math.floor(courseF);
-    const cv = courseF - course;
     for (let x = 0; x < size; x++) {
       const u = x / size;
-      const strata = tileFbm(u * 0.5, v * 2.0, 8, 4, 101);
-      const grain = tileFbm(u, v, 24, 4, 137);
-      const streak = tileValueNoise(u, v * 0.25, 16, 173);
+      const macro = fbmTile(u, v, 6, 4, 71);
+      const ridge = 1 - Math.abs(fbmTile(u + 0.2, v - 0.1, 12, 3, 83) * 2 - 1);
+      const fine = fbmTile(u, v, 32, 3, 97);
+      const lichen = clamp01((macro - 0.58) * 3.5);
 
-      const seamDist = Math.min(cv, 1 - cv) + (grain - 0.5) * 0.025;
-      const courseMask = clamp01((seamDist - 0.015) / 0.035);
-      const smoothMask = courseMask * courseMask * (3 - 2 * courseMask);
-      const courseTone = hash2(course, 1, 16, 191);
-
-      const h = smoothMask * (0.55 + 0.25 * strata + 0.2 * grain);
+      const h = macro * 0.5 + ridge * ridge * 0.35 + fine * 0.15;
       height[y * size + x] = h;
 
-      // Warm weathered travertine / granite so golden sunlight glows richly on the pillars.
-      const base = 0.48 + (courseTone - 0.5) * 0.09 + (strata - 0.5) * 0.14 + (grain - 0.5) * 0.08;
-      const weatherDarken = 0.88 + 0.12 * streak;
-      const r = base * 1.03 * weatherDarken * (0.45 + 0.55 * smoothMask);
-      const g = base * 0.99 * weatherDarken * (0.45 + 0.55 * smoothMask);
-      const b = base * 0.91 * weatherDarken * (0.45 + 0.55 * smoothMask);
+      const base = 0.065 + macro * 0.048 + fine * 0.02;
+      const r = base * (1 - lichen * 0.25) + 0.055 * lichen;
+      const g = base * 1.02 * (1 - lichen * 0.15) + 0.072 * lichen;
+      const b = base * 1.08 * (1 - lichen * 0.35) + 0.036 * lichen;
+      const rough = clamp01(0.76 + (1 - ridge) * 0.18);
+      const ao = clamp01(0.55 + 0.45 * h);
 
       const idx = (y * size + x) * 4;
-      albedo[idx + 0] = toByte(r);
-      albedo[idx + 1] = toByte(g);
-      albedo[idx + 2] = toByte(b);
+      albedo[idx + 0] = linearToSrgbByte(r);
+      albedo[idx + 1] = linearToSrgbByte(g);
+      albedo[idx + 2] = linearToSrgbByte(b);
       albedo[idx + 3] = 255;
 
-      const ao = 0.45 + 0.55 * smoothMask * (0.82 + 0.18 * strata);
-      const rough = clamp01(0.62 + (1 - grain) * 0.26 + (1 - smoothMask) * 0.12);
-      orm[idx + 0] = toByte(ao);
-      orm[idx + 1] = toByte(rough);
+      orm[idx + 0] = Math.round(ao * 255);
+      orm[idx + 1] = Math.round(rough * 255);
       orm[idx + 2] = 0;
       orm[idx + 3] = 255;
     }
   }
-  const normal = bakeNormalFromHeight(height, size, 3.6);
+
   return {
-    albedo: makeTexture(albedo, size, true),
-    normal: makeTexture(normal, size, false),
-    orm: makeTexture(orm, size, false)
+    albedo: createGpuTexture(albedo, size, 1, "Granite Rock Albedo"),
+    normal: createGpuTexture(buildNormalFromHeight(height, size, 2.8), size, 2, "Granite Rock Normal"),
+    orm: createGpuTexture(orm, size, 2, "Granite Rock ORM")
   };
 }
 
-/** High-frequency rock/strata detail map layered over multi-biome alpine vertex colors. */
-function buildTerrainDetailSet(size = 512): ProceduralPbrSet {
+/** Weathered alpine charred cedar timber for the minimalist lookout pergola slats. */
+function buildDarkTimberSet(size = 512): MaterialTextureSet {
   const albedo = new Uint8Array(size * size * 4);
   const orm = new Uint8Array(size * size * 4);
   const height = new Float32Array(size * size);
@@ -222,40 +214,37 @@ function buildTerrainDetailSet(size = 512): ProceduralPbrSet {
     const v = y / size;
     for (let x = 0; x < size; x++) {
       const u = x / size;
-      const coarse = tileFbm(u, v, 8, 4, 211);
-      const ridge = 1 - Math.abs(tileFbm(u + coarse * 0.15, v - coarse * 0.15, 16, 4, 241) * 2 - 1);
-      const fine = tileFbm(u, v, 32, 3, 277);
-      const h = coarse * 0.45 + ridge * ridge * 0.35 + fine * 0.2;
+      const grain = fbmTile(u * 0.25, v * 2.0, 16, 4, 131);
+      const streak = Math.sin((u * 34 + grain * 5.2) * Math.PI) * 0.5 + 0.5;
+      const h = 0.4 + 0.35 * grain + 0.25 * streak;
       height[y * size + x] = h;
 
-      // Subtle multiplicative modulation around ~0.88 so biome vertex colors stay vibrant & natural.
-      const mod = clamp01(0.74 + h * 0.34);
+      const base = 0.055 + 0.035 * grain + 0.015 * streak;
+      const rough = clamp01(0.62 + 0.24 * (1 - streak));
       const idx = (y * size + x) * 4;
-      albedo[idx + 0] = toByte(mod);
-      albedo[idx + 1] = toByte(mod);
-      albedo[idx + 2] = toByte(mod);
+      albedo[idx + 0] = linearToSrgbByte(base * 1.18);
+      albedo[idx + 1] = linearToSrgbByte(base * 0.92);
+      albedo[idx + 2] = linearToSrgbByte(base * 0.72);
       albedo[idx + 3] = 255;
 
-      const ao = clamp01(0.65 + h * 0.35);
-      const rough = clamp01(0.74 + (1 - ridge) * 0.22);
-      orm[idx + 0] = toByte(ao);
-      orm[idx + 1] = toByte(rough);
+      orm[idx + 0] = Math.round((0.7 + 0.3 * h) * 255);
+      orm[idx + 1] = Math.round(rough * 255);
       orm[idx + 2] = 0;
       orm[idx + 3] = 255;
     }
   }
-  const normal = bakeNormalFromHeight(height, size, 5.0);
+
   return {
-    albedo: makeTexture(albedo, size, true),
-    normal: makeTexture(normal, size, false),
-    orm: makeTexture(orm, size, false)
+    albedo: createGpuTexture(albedo, size, 1, "Alpine Timber Albedo"),
+    normal: createGpuTexture(buildNormalFromHeight(height, size, 1.3), size, 2, "Alpine Timber Normal"),
+    orm: createGpuTexture(orm, size, 2, "Alpine Timber ORM")
   };
 }
 
 export function createShowcaseTextures(): ShowcaseTextureLibrary {
   return {
-    flagstone: buildFlagstoneSet(512),
-    carvedStone: buildCarvedStoneSet(512),
-    terrainDetail: buildTerrainDetailSet(512)
+    basaltDeck: buildBasaltDeckSet(256),
+    graniteRock: buildGraniteRockSet(256),
+    darkTimber: buildDarkTimberSet(256)
   };
 }

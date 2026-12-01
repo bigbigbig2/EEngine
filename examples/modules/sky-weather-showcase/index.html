@@ -1,174 +1,146 @@
 <!doctype html>
 <html lang="zh-CN">
   <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <title>Highland Sanctuary · 云岭石廊 · EEngine</title>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
     <link rel="icon" href="data:," />
-    <link rel="stylesheet" href="../../shared/loading-screen.css" />
+    <title>云岭观景台 · W1+W2 动态物理大气与统一雾效旗舰示例 — EEngine</title>
+    <link rel="stylesheet" href="./style.css" />
   </head>
   <body>
-    <section id="engine-boot-splash" class="engine-loading-screen" aria-label="EEngine 启动中">
-      <main class="els-center">
-        <div class="els-heading"><strong class="els-title">云岭石廊 · Highland Sanctuary</strong></div>
-        <div class="els-track"><span class="els-fill"></span></div>
-        <p class="els-detail" role="status">正在构建高山峡谷地形、PBR 石廊与物理大气…</p>
-      </main>
-    </section>
+    <canvas id="canvas"></canvas>
 
-    <canvas id="viewport" tabindex="0" aria-label="Highland Sanctuary WebGPU Showcase"></canvas>
-
-    <header class="masthead">
+    <!-- Full-bleed cinema HUD -->
+    <header class="masthead" id="hud-masthead">
       <div class="brand">
-        <a href="/" class="wordmark">E<span> / </span>ENGINE</a>
-        <span class="badge">W1+W2 SHOWCASE</span>
+        <span class="brand-mark">E<span>/</span>ENGINE</span>
+        <span class="brand-pill">W1+W2 SHOWCASE</span>
       </div>
-      <div class="telemetry-bar" id="telemetry" aria-live="off">
-        <span>FPS <strong id="hud-fps">--</strong></span>
-        <span class="sep">|</span>
-        <span>Froxel <strong id="hud-fog-vram">0.00 MiB</strong></span>
-        <span class="sep">|</span>
-        <span>Shafts <strong id="hud-shafts-vram">0.00 MiB</strong></span>
-        <span class="sep">|</span>
-        <span id="hud-tier">balanced</span>
+
+      <div class="telemetry" id="telemetry-bar" title="实时渲染帧率与 W2 精确显存占用（关闭雾/光束严格归零）">
+        <span class="tel-item">FPS <strong id="tel-fps">--</strong></span>
+        <span class="tel-sep"></span>
+        <span class="tel-item">Froxel <strong id="tel-fog-vram">0.0 MiB</strong></span>
+        <span class="tel-sep"></span>
+        <span class="tel-item">Shafts <strong id="tel-shafts-vram">0.0 MiB</strong></span>
+        <span class="tel-sep"></span>
+        <span class="tel-item"><strong id="tel-quality">balanced</strong></span>
       </div>
-      <nav class="actions">
-        <button id="btn-cycle" aria-pressed="false" title="动态昼夜循环">昼夜循环</button>
-        <button id="btn-drawer" aria-expanded="false">W1/W2 参数</button>
-        <button id="btn-capture">截图</button>
-        <button id="btn-clean">纯净画面 <kbd>H</kbd></button>
-      </nav>
+
+      <div class="actions">
+        <button class="btn active" id="btn-fog-toggle" type="button" title="一键开关 W2 体积雾与太阳光束，实测 A5 严格 0.00 MiB">W2 雾效: 开</button>
+        <button class="btn" id="btn-cycle" type="button" title="切换平滑昼夜循环">昼夜循环</button>
+        <button class="btn" id="btn-inspector" type="button" aria-expanded="false">W1/W2 参数</button>
+        <button class="btn" id="btn-shot" type="button" title="导出当前画面 PNG">截图</button>
+        <button class="btn" id="btn-cinema" type="button" title="快捷键 H 隐藏/显示界面">纯净 <kbd>H</kbd></button>
+      </div>
     </header>
 
-    <section class="caption">
-      <span class="eyebrow">HIGHLAND SANCTUARY · W1 ATMOSPHERE + W2 UNIFIED FOG</span>
-      <h1 id="mood-title">黄金晨光</h1>
-      <p id="mood-subtitle"></p>
-    </section>
+    <!-- Collapsible Inspector Drawer -->
+    <aside class="inspector" id="inspector" hidden>
+      <div class="inspector-head">
+        <h2>W1 大气 · W2 统一雾效</h2>
+        <button class="icon-close" id="btn-close-inspector" type="button" aria-label="关闭">&times;</button>
+      </div>
+      <div class="inspector-body">
+        <section class="group">
+          <h3>W1 物理大气与昼夜星月</h3>
+          <label class="field">
+            <span>太阳仰角 <output id="out-sun-el">13.5°</output></span>
+            <input id="in-sun-el" type="range" min="-20" max="75" step="0.5" value="13.5" />
+          </label>
+          <label class="field">
+            <span>太阳方位 <output id="out-sun-az">132°</output></span>
+            <input id="in-sun-az" type="range" min="0" max="360" step="1" value="132" />
+          </label>
+          <label class="field">
+            <span>大气气溶胶 / 霾 (Mie) <output id="out-haze">1.00×</output></span>
+            <input id="in-haze" type="range" min="0.3" max="3.0" step="0.05" value="1.0" />
+          </label>
+          <label class="field">
+            <span>臭氧吸收 (晨昏紫红) <output id="out-ozone">1.20×</output></span>
+            <input id="in-ozone" type="range" min="0.2" max="3.0" step="0.05" value="1.2" />
+          </label>
+          <label class="field">
+            <span>曝光 (Exposure) <output id="out-exposure">4.00</output></span>
+            <input id="in-exposure" type="range" min="1.2" max="12.0" step="0.1" value="4.0" />
+          </label>
+          <label class="field">
+            <span>月光强度 <output id="out-moon">0.00</output></span>
+            <input id="in-moon" type="range" min="0" max="1.0" step="0.02" value="0" />
+          </label>
+        </section>
 
-    <aside class="drawer hidden" id="drawer" aria-label="W1/W2 实时参数面板">
-      <section>
-        <h2>W1 · 物理大气与昼夜天体</h2>
-        <div class="ctrl-row">
-          <label for="sl-sun-el">太阳仰角 (°)</label>
-          <output id="out-sun-el">9.0°</output>
-          <input id="sl-sun-el" type="range" min="-20" max="75" step="0.5" value="9" />
-        </div>
-        <div class="ctrl-row">
-          <label for="sl-sun-az">太阳方位角 (°)</label>
-          <output id="out-sun-az">171°</output>
-          <input id="sl-sun-az" type="range" min="0" max="360" step="1" value="171" />
-        </div>
-        <div class="ctrl-row">
-          <label for="sl-haze">大气霾度 (Mie)</label>
-          <output id="out-haze">1.25×</output>
-          <input id="sl-haze" type="range" min="0.2" max="4.0" step="0.05" value="1.25" />
-        </div>
-        <div class="ctrl-row">
-          <label for="sl-ozone">臭氧吸收 (Twilight)</label>
-          <output id="out-ozone">1.00×</output>
-          <input id="sl-ozone" type="range" min="0.2" max="3.0" step="0.05" value="1.0" />
-        </div>
-        <div class="ctrl-row">
-          <label for="sl-moon">月光强度</label>
-          <output id="out-moon">0.00</output>
-          <input id="sl-moon" type="range" min="0" max="0.5" step="0.01" value="0" />
-        </div>
-        <div class="ctrl-row">
-          <label for="sl-stars">星空亮度</label>
-          <output id="out-stars">0.00</output>
-          <input id="sl-stars" type="range" min="0" max="2.5" step="0.05" value="0" />
-        </div>
-        <div class="ctrl-row">
-          <label for="sl-exposure">曝光倍率</label>
-          <output id="out-exposure">13.5</output>
-          <input id="sl-exposure" type="range" min="2" max="40" step="0.5" value="13.5" />
-        </div>
-      </section>
+        <section class="group">
+          <h3>W2 三段统一雾 (Froxel + 双层解析)</h3>
+          <div class="toggle-row">
+            <label class="chk"><input id="chk-fog" type="checkbox" checked /> 启用雾效 (A5 零显存开关)</label>
+            <label class="chk"><input id="chk-froxel" type="checkbox" checked /> 3D Froxel 近景体积雾</label>
+          </div>
+          <label class="field">
+            <span>Froxel 质量档位</span>
+            <select id="sel-quality">
+              <option value="performance">performance (128×72×64 · 13.5 MiB)</option>
+              <option value="balanced" selected>balanced (160×90×64 · 21.1 MiB)</option>
+              <option value="quality">quality (160×90×96 · 31.6 MiB)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>能见度 (Koschmieder) <output id="out-vis">4.2 km</output></span>
+            <input id="in-vis" type="range" min="0.35" max="25" step="0.1" value="4.2" />
+          </label>
+          <label class="field">
+            <span>贴地谷雾倍率 (第2层) <output id="out-d2">3.8×</output></span>
+            <input id="in-d2" type="range" min="0" max="8" step="0.1" value="3.8" />
+          </label>
+          <label class="field">
+            <span>前向散射各向异性 g <output id="out-g">0.72</output></span>
+            <input id="in-g" type="range" min="0.0" max="0.9" step="0.02" value="0.72" />
+          </label>
+          <label class="field">
+            <span>风驱 3D 雾噪强度 <output id="out-noise">0.45</output></span>
+            <input id="in-noise" type="range" min="0" max="0.9" step="0.02" value="0.45" />
+          </label>
+          <div class="toggle-row">
+            <label class="chk"><input id="chk-fog-shadows" type="checkbox" checked /> VSM 体积光柱阴影</label>
+            <label class="chk"><input id="chk-fog-lights" type="checkbox" checked /> 局部灯火雾辉</label>
+            <label class="chk"><input id="chk-local-vols" type="checkbox" checked /> 局部雾团</label>
+          </div>
+        </section>
 
-      <section>
-        <h2>W2 · 三段统一雾 (0.5–300m + 解析高度雾)</h2>
-        <label class="toggle-row">
-          <span>启用统一雾 (关闭 = 0 B)</span>
-          <input id="chk-fog" type="checkbox" checked />
-        </label>
-        <label class="toggle-row">
-          <span>启用近景 3D Froxel</span>
-          <input id="chk-froxel" type="checkbox" checked />
-        </label>
-        <div class="ctrl-row">
-          <label for="sel-quality">Froxel 质量档</label>
-          <select id="sel-quality">
-            <option value="performance">Performance (128×72×64 · 13.5 MiB)</option>
-            <option value="balanced" selected>Balanced (160×90×64 · 21.1 MiB)</option>
-            <option value="quality">Quality (160×90×96 · 31.6 MiB)</option>
-          </select>
-        </div>
-        <div class="ctrl-row">
-          <label for="sl-vis">主雾能见度 (km)</label>
-          <output id="out-vis">3.2 km</output>
-          <input id="sl-vis" type="range" min="0.4" max="25" step="0.1" value="3.2" />
-        </div>
-        <div class="ctrl-row">
-          <label for="sl-valley">谷地第二层浓度</label>
-          <output id="out-valley">3.4×</output>
-          <input id="sl-valley" type="range" min="0" max="10" step="0.2" value="3.4" />
-        </div>
-        <div class="ctrl-row">
-          <label for="sl-noise">3D 风噪扰动强度</label>
-          <output id="out-noise">0.35</output>
-          <input id="sl-noise" type="range" min="0" max="1.0" step="0.02" value="0.35" />
-        </div>
-        <div class="ctrl-row">
-          <label for="sl-g">HG-Draine 前向各向异性 g</label>
-          <output id="out-g">0.74</output>
-          <input id="sl-g" type="range" min="0.0" max="0.92" step="0.02" value="0.74" />
-        </div>
-        <label class="toggle-row">
-          <span>VSM 体积光柱阴影</span>
-          <input id="chk-fog-shadows" type="checkbox" checked />
-        </label>
-        <label class="toggle-row">
-          <span>局部灯火散射 + 谷底雾团</span>
-          <input id="chk-fog-local" type="checkbox" checked />
-        </label>
-      </section>
-
-      <section>
-        <h2>W2 · 远景太阳光束 & GlobalWindField</h2>
-        <label class="toggle-row">
-          <span>1/4 Res 远景太阳光束 (关闭 = 0 B)</span>
-          <input id="chk-shafts" type="checkbox" checked />
-        </label>
-        <div class="ctrl-row">
-          <label for="sl-shafts">光束强度</label>
-          <output id="out-shafts">0.52</output>
-          <input id="sl-shafts" type="range" min="0" max="1.5" step="0.02" value="0.52" />
-        </div>
-        <div class="ctrl-row">
-          <label for="sl-wind">全局风速 (m/s)</label>
-          <output id="out-wind">7.5 m/s</output>
-          <input id="sl-wind" type="range" min="0" max="30" step="0.5" value="7.5" />
-        </div>
-        <div class="ctrl-row">
-          <label for="sl-lantern">石廊火盆亮度</label>
-          <output id="out-lantern">4.5</output>
-          <input id="sl-lantern" type="range" min="0" max="60" step="0.5" value="4.5" />
-        </div>
-      </section>
+        <section class="group">
+          <h3>W2 远景太阳光束 &amp; 全局风场</h3>
+          <div class="toggle-row">
+            <label class="chk"><input id="chk-shafts" type="checkbox" checked /> 1/4 Res 远景太阳光束</label>
+          </div>
+          <label class="field">
+            <span>光束强度 <output id="out-shafts">0.52</output></span>
+            <input id="in-shafts" type="range" min="0" max="1.2" step="0.02" value="0.52" />
+          </label>
+          <label class="field">
+            <span>风速 (GlobalWindField) <output id="out-wind">7.0 m/s</output></span>
+            <input id="in-wind" type="range" min="0" max="24" step="0.5" value="7.0" />
+          </label>
+        </section>
+      </div>
     </aside>
 
-    <footer class="dock">
-      <nav class="dock-group" id="mood-dock" aria-label="氛围预设"></nav>
-      <nav class="dock-group" id="camera-dock" aria-label="电影机位"></nav>
-    </footer>
+    <!-- Bottom Caption & Docks -->
+    <div class="bottom-overlay" id="hud-bottom">
+      <div class="scene-caption">
+        <div class="caption-eyebrow">ALPINE LOOKOUT · W1 ATMOSPHERE + W2 UNIFIED FOG</div>
+        <h1 id="caption-title">清晨谷雾 · 体积光</h1>
+        <p id="caption-sub">低太阳斜穿东侧松林与木格栅长廊：VSM 体积光柱 + 冰川湖谷双层流雾 + 远山金色空气透视</p>
+      </div>
 
-    <section id="loading" role="status">
-      <strong id="phase">正在初始化 WebGPU 与云岭石廊…</strong>
-      <span id="elapsed">0.0 s</span>
-    </section>
+      <div class="dock-row">
+        <div class="dock" id="mood-dock" role="group" aria-label="核心氛围状态"></div>
+        <div class="dock" id="camera-dock" role="group" aria-label="机位视角"></div>
+      </div>
+    </div>
 
-    <span class="clean-hint">按 H 恢复界面 · 数字键 1–6 切换机位</span>
+    <div class="cinema-hint" id="cinema-hint" hidden>按 H 恢复界面 · 数字键 1-3 切换机位</div>
+
     <script type="module" src="./main.ts"></script>
   </body>
 </html>
