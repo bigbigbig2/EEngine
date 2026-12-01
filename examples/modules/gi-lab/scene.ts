@@ -234,36 +234,37 @@ export function createGiLabScene() {
 
   // =========================================================================
   // ZONE A: Classic Cornell Sun Hall (x in [-5.2, 5.2], y in [0, 5.4], z in [-5.2, 8.6])
+  // All architectural slabs meet flush back-to-back with zero coplanar overlap
+  // so VisibilityKey / Halton jitter never produces Z-fighting or temporal flicker.
   // =========================================================================
-  box("Main hall floor", [10.8, 0.3, 14.2], [0, -0.15, 1.7], floorStone);
-  // South wall behind camera (enclosed interior)
-  box("South back wall", [10.8, 5.7, 0.36], [0, 2.7, 8.75], plaster);
-  // Ceiling around a 3.8 x 3.8 m central skylight opening (x in [-1.9, 1.9], z in [-1.9, 1.9])
-  box("Ceiling north strip", [10.8, 0.32, 3.5], [0, 5.56, -3.65], plaster);
-  box("Ceiling south strip", [10.8, 0.32, 7.0], [0, 5.56, 5.4], plaster);
-  box("Ceiling west strip", [3.5, 0.32, 3.8], [-3.65, 5.56, 0.0], plaster);
-  box("Ceiling east strip", [3.5, 0.32, 3.8], [3.65, 5.56, 0.0], plaster);
-  // Skylight frame parapet (gives clean shadow edges & prevents grazing leaks)
-  box("Skylight curb north", [4.2, 0.45, 0.18], [0, 5.85, -1.99], darkSlate);
-  box("Skylight curb south", [4.2, 0.45, 0.18], [0, 5.85, 1.99], darkSlate);
-  box("Skylight curb west", [0.18, 0.45, 3.8], [-1.99, 5.85, 0.0], darkSlate);
-  box("Skylight curb east", [0.18, 0.45, 3.8], [1.99, 5.85, 0.0], darkSlate);
+  box("Main hall floor", [10.4, 0.3, 13.77], [0, -0.15, 1.685], floorStone);
+  // South wall behind camera (enclosed interior, spans outer width x in [-5.38, 5.38])
+  box("South back wall", [10.76, 6.02, 0.36], [0, 2.71, 8.75], plaster);
+  // Ceiling around a 3.8 x 3.8 m central skylight opening (x in [-1.9, 1.9], z in [-1.9, 1.9], y in [5.40, 5.72])
+  box("Ceiling north strip", [10.76, 0.32, 3.56], [0, 5.56, -3.68], plaster);
+  box("Ceiling south strip", [10.76, 0.32, 6.67], [0, 5.56, 5.235], plaster);
+  box("Ceiling west strip", [3.48, 0.32, 3.8], [-3.64, 5.56, 0.0], plaster);
+  box("Ceiling east strip", [3.48, 0.32, 3.8], [3.64, 5.56, 0.0], plaster);
+  // Skylight frame parapet seated cleanly on top of the ceiling slab (y in [5.72, 6.14])
+  box("Skylight curb north", [4.16, 0.42, 0.18], [0, 5.93, -1.99], darkSlate);
+  box("Skylight curb south", [4.16, 0.42, 0.18], [0, 5.93, 1.99], darkSlate);
+  box("Skylight curb west", [0.18, 0.42, 3.8], [-1.99, 5.93, 0.0], darkSlate);
+  box("Skylight curb east", [0.18, 0.42, 3.8], [1.99, 5.93, 0.0], darkSlate);
 
-  // Left red wall (x = -5.2) with 2.6 x 3.2 m portal at z in [-1.3, 1.3] into Zone D (Specular Wing)
-  // Overlap +0.2 m into floor/ceiling slabs so VSM depth bias never leaks 1-px light slivers at joints.
-  box("Red wall north", [0.36, 5.8, 4.3], [-5.2, 2.75, -3.35], cornellRed);
-  box("Red wall south", [0.36, 5.8, 7.7], [-5.2, 2.75, 5.05], cornellRed);
-  box("Red wall lintel", [0.36, 2.5, 2.8], [-5.2, 4.45, 0.0], cornellRed);
+  // Left red wall (x in [-5.38, -5.02]) with 2.6 x 3.2 m portal at z in [-1.3, 1.3] into Zone D (Specular Wing)
+  box("Red wall north", [0.36, 5.4, 3.64], [-5.2, 2.7, -3.12], cornellRed);
+  box("Red wall south", [0.36, 5.4, 7.27], [-5.2, 2.7, 4.935], cornellRed);
+  box("Red wall lintel", [0.36, 2.2, 2.6], [-5.2, 4.3, 0.0], cornellRed);
 
-  // Right green wall (x = +5.2) with 2.6 x 3.2 m portal at z in [-1.3, 1.3] into Zone C (Dark Alcove)
-  box("Green wall north", [0.36, 5.8, 4.3], [5.2, 2.75, -3.35], cornellGreen);
-  box("Green wall south", [0.36, 5.8, 7.7], [5.2, 2.75, 5.05], cornellGreen);
-  box("Green wall lintel", [0.36, 2.5, 2.8], [5.2, 4.45, 0.0], cornellGreen);
+  // Right green wall (x in [5.02, 5.38]) with 2.6 x 3.2 m portal at z in [-1.3, 1.3] into Zone C (Dark Alcove)
+  box("Green wall north", [0.36, 5.4, 3.64], [5.2, 2.7, -3.12], cornellGreen);
+  box("Green wall south", [0.36, 5.4, 7.27], [5.2, 2.7, 4.935], cornellGreen);
+  box("Green wall lintel", [0.36, 2.2, 2.6], [5.2, 4.3, 0.0], cornellGreen);
 
-  // North colonnade header beam & side piers separating Zone A from sunlit Zone E (z = -5.2)
-  box("North colonnade lintel", [11.0, 1.7, 0.52], [0, 4.85, -5.2], plaster);
-  box("North pier west", [1.4, 4.2, 0.52], [-4.55, 2.0, -5.2], plaster);
-  box("North pier east", [1.4, 4.2, 0.52], [4.55, 2.0, -5.2], plaster);
+  // North colonnade header beam & side piers separating Zone A from sunlit Zone E (z in [-5.46, -4.94])
+  box("North colonnade lintel", [10.76, 1.4, 0.52], [0, 4.7, -5.2], plaster);
+  box("North pier west", [1.53, 4.0, 0.52], [-4.615, 2.0, -5.2], plaster);
+  box("North pier east", [1.53, 4.0, 0.52], [4.615, 2.0, -5.2], plaster);
 
   // Classic Cornell interior blocks + central color-bleed reference sphere
   box("Cornell tall box", [1.5, 2.85, 1.5], [-1.55, 1.425, -1.15], whiteMatte, 19);
@@ -274,21 +275,21 @@ export function createGiLabScene() {
   // =========================================================================
   // ZONE B: Dynamic Shutter + Moving Colored Bounce Block (G3a Local Invalidation)
   // =========================================================================
-  const shutterMesh = box("Dynamic skylight shutter", [4.1, 0.18, 4.1], [-4.2, 6.18, 0.0], darkSlate);
+  const shutterMesh = box("Dynamic skylight shutter", [4.16, 0.18, 4.16], [-4.2, 6.23, 0.0], darkSlate);
   const movingBoxMesh = box("Dynamic bounce block", [1.05, 1.65, 1.05], [-3.4, 0.825, 3.1], cobaltBoxMat);
 
   // =========================================================================
-  // ZONE C: Dark Alcove & Local Lights (x in [5.2, 11.4], y in [0, 4.4], z in [-4.4, 4.4])
+  // ZONE C: Dark Alcove & Local Lights (x in [5.38, 11.44], y in [0, 4.4], z in [-4.24, 4.24])
   // =========================================================================
-  box("Alcove floor", [6.8, 0.36, 9.8], [8.65, -0.18, 0.0], floorStone);
-  box("Alcove ceiling", [6.8, 0.36, 9.8], [8.65, 4.58, 0.0], darkRoomMat);
-  box("Alcove east wall", [0.36, 4.9, 9.6], [11.62, 2.3, 0.0], darkRoomMat);
-  box("Alcove south wall", [7.0, 4.9, 0.36], [8.5, 2.3, 4.42], darkRoomMat);
+  box("Alcove floor", [6.6, 0.36, 9.2], [8.5, -0.18, 0.0], floorStone);
+  box("Alcove ceiling", [6.42, 0.36, 9.2], [8.59, 4.58, 0.0], darkRoomMat);
+  box("Alcove east wall", [0.36, 4.4, 8.48], [11.62, 2.2, 0.0], darkRoomMat);
+  box("Alcove south wall", [6.42, 4.4, 0.36], [8.59, 2.2, 4.42], darkRoomMat);
   // North wall has a narrow 0.35 m vertical slit (stress-tests dark-room firefly & skyVis containment)
-  box("Alcove north wall west", [2.7, 4.9, 0.36], [6.55, 2.3, -4.42], darkRoomMat);
-  box("Alcove north wall east", [3.6, 4.9, 0.36], [10.05, 2.3, -4.42], darkRoomMat);
-  box("Alcove north slit lintel", [0.65, 2.2, 0.36], [8.07, 3.6, -4.42], darkRoomMat);
-  box("Alcove north slit sill", [0.65, 1.3, 0.36], [8.07, 0.55, -4.42], darkRoomMat);
+  box("Alcove north wall west", [2.52, 4.4, 0.36], [6.64, 2.2, -4.42], darkRoomMat);
+  box("Alcove north wall east", [3.55, 4.4, 0.36], [10.025, 2.2, -4.42], darkRoomMat);
+  box("Alcove north slit lintel", [0.35, 1.9, 0.36], [8.075, 3.45, -4.42], darkRoomMat);
+  box("Alcove north slit sill", [0.35, 1.2, 0.36], [8.075, 0.6, -4.42], darkRoomMat);
   // Interior bounce baffle & reference blocks inside dark alcove
   box("Alcove divider baffle", [0.3, 3.2, 2.4], [8.1, 1.6, 1.85], plaster);
   box("Alcove corner crate", [1.1, 1.1, 1.1], [10.4, 0.55, -2.8], whiteMatte, 14);
@@ -308,13 +309,13 @@ export function createGiLabScene() {
   bulbMesh.castShadow = false;
 
   // =========================================================================
-  // ZONE D: Rough Specular Ramp Wing (x in [-11.4, -5.2], y in [0, 4.4], z in [-4.4, 4.4])
+  // ZONE D: Rough Specular Ramp Wing (x in [-11.44, -5.38], y in [0, 4.4], z in [-4.24, 4.24])
   // =========================================================================
-  box("Specular floor base", [6.8, 0.36, 9.8], [-8.65, -0.18, 0.0], darkSlate);
-  box("Specular ceiling", [6.8, 0.36, 9.8], [-8.65, 4.58, 0.0], darkRoomMat);
-  box("Specular west wall", [0.36, 4.9, 9.6], [-11.62, 2.3, 0.0], darkRoomMat);
-  box("Specular north wall", [7.0, 4.9, 0.36], [-8.5, 2.3, -4.42], plaster);
-  box("Specular south wall", [7.0, 4.9, 0.36], [-8.5, 2.3, 4.42], darkRoomMat);
+  box("Specular floor base", [6.6, 0.36, 9.2], [-8.5, -0.18, 0.0], darkSlate);
+  box("Specular ceiling", [6.42, 0.36, 9.2], [-8.59, 4.58, 0.0], darkRoomMat);
+  box("Specular west wall", [0.36, 4.4, 8.48], [-11.62, 2.2, 0.0], darkRoomMat);
+  box("Specular north wall", [6.42, 4.4, 0.36], [-8.59, 2.2, -4.42], plaster);
+  box("Specular south wall", [6.42, 4.4, 0.36], [-8.59, 2.2, 4.42], darkRoomMat);
   const specStrip = box("Specular overhead ribbon", [4.4, 0.08, 0.18], [-8.5, 4.34, -0.8], specOverheadMat);
   specStrip.castShadow = false;
 
@@ -327,19 +328,19 @@ export function createGiLabScene() {
 
     const metalMat = makeMaterial(`Metal sphere r=${r}`, [0.85, 0.82, 0.76], r, 1.0);
     const dielectricMat = makeMaterial(`Dielectric sphere r=${r}`, [0.7, 0.68, 0.65], r, 0.0);
-    box(`Metal plinth ${i}`, [0.76, 0.34, 0.76], [x, 0.17, -2.5], darkSlate);
+    box(`Metal plinth ${i}`, [0.76, 0.28, 0.76], [x, 0.2, -2.5], darkSlate);
     ball(`Metal sphere ${i}`, 0.38, [x, 0.72, -2.5], metalMat);
-    box(`Dielectric plinth ${i}`, [0.76, 0.34, 0.76], [x, 0.17, -0.9], darkSlate);
+    box(`Dielectric plinth ${i}`, [0.76, 0.28, 0.76], [x, 0.2, -0.9], darkSlate);
     ball(`Dielectric sphere ${i}`, 0.38, [x, 0.72, -0.9], dielectricMat);
   }
 
   // =========================================================================
   // ZONE E: Sunlit Courtyard, Thin Pillars, 90° Plinths, Double-Sided Banners & Thin-Wall Room
   // =========================================================================
-  box("Courtyard ground", [13.2, 0.3, 7.2], [0, -0.15, -8.8], sandstone);
-  box("Courtyard north bounce wall", [13.2, 6.2, 0.42], [0, 3.1, -12.2], sandstone);
-  box("Courtyard west wall", [0.42, 6.2, 7.2], [-6.4, 3.1, -8.8], sandstone);
-  box("Courtyard east wall", [0.42, 6.2, 7.2], [6.4, 3.1, -8.8], sandstone);
+  box("Courtyard ground", [13.22, 0.3, 7.21], [0, -0.15, -8.805], sandstone);
+  box("Courtyard north bounce wall", [13.22, 6.2, 0.42], [0, 3.1, -12.2], sandstone);
+  box("Courtyard west wall", [0.42, 6.2, 6.79], [-6.4, 3.1, -8.595], sandstone);
+  box("Courtyard east wall", [0.42, 6.2, 6.79], [6.4, 3.1, -8.595], sandstone);
 
   // Row of 5 foreground pillars at z = -5.2 (thin cylindrical + square with 90° plinths/capitals)
   const pillarXs = [-3.0, -1.5, 0.0, 1.5, 3.0] as const;
@@ -363,18 +364,18 @@ export function createGiLabScene() {
   box("Disocclusion monolith", [1.05, 4.4, 1.05], [2.1, 2.2, -3.1], sandstone);
 
   // Thin-Wall Light-Leak Test Box inside the sunlit courtyard (0.22 m walls & roof, south doorway)
-  // Walls overlap +-0.12 m into roof/floor/corner joints while keeping exact 0.22 m wall thickness.
+  // Walls and roof butt flush with exact 0.22 m thickness and zero coplanar overlap.
   const twX = -3.2;
   const twZ = -9.9;
   const wallT = 0.22;
-  box("Thin-wall room roof", [3.24, wallT, 3.24], [twX, 2.8 + wallT * 0.5, twZ], plaster);
-  box("Thin-wall room north", [3.24, 3.04, wallT], [twX, 1.42, twZ - 1.5 + wallT * 0.5], plaster);
-  box("Thin-wall room west", [wallT, 3.04, 3.24], [twX - 1.5 + wallT * 0.5, 1.42, twZ], plaster);
-  box("Thin-wall room east", [wallT, 3.04, 3.24], [twX + 1.5 - wallT * 0.5, 1.42, twZ], plaster);
-  // South wall with 1.2 m viewing entrance
-  box("Thin-wall room south L", [1.02, 3.04, wallT], [twX - 1.11, 1.42, twZ + 1.5 - wallT * 0.5], plaster);
-  box("Thin-wall room south R", [1.02, 3.04, wallT], [twX + 1.11, 1.42, twZ + 1.5 - wallT * 0.5], plaster);
-  box("Thin-wall room lintel", [1.3, 0.82, wallT], [twX, 2.51, twZ + 1.5 - wallT * 0.5], plaster);
+  box("Thin-wall room roof", [3.0, wallT, 3.0], [twX, 2.8 + wallT * 0.5, twZ], plaster);
+  box("Thin-wall room north", [3.0, 2.8, wallT], [twX, 1.4, twZ - 1.5 + wallT * 0.5], plaster);
+  box("Thin-wall room west", [wallT, 2.8, 2.56], [twX - 1.5 + wallT * 0.5, 1.4, twZ], plaster);
+  box("Thin-wall room east", [wallT, 2.8, 2.56], [twX + 1.5 - wallT * 0.5, 1.4, twZ], plaster);
+  // South wall with 1.2 m viewing entrance (x in [twX - 0.6, twX + 0.6], y in [0, 2.1])
+  box("Thin-wall room south L", [0.9, 2.8, wallT], [twX - 1.05, 1.4, twZ + 1.5 - wallT * 0.5], plaster);
+  box("Thin-wall room south R", [0.9, 2.8, wallT], [twX + 1.05, 1.4, twZ + 1.5 - wallT * 0.5], plaster);
+  box("Thin-wall room lintel", [1.2, 0.7, wallT], [twX, 2.45, twZ + 1.5 - wallT * 0.5], plaster);
   box("Thin-wall interior target", [0.9, 0.9, 0.9], [twX, 0.45, twZ - 0.3], whiteMatte, 25);
 
   const LIGHT_COLORS: Record<GiLabLightColor, Triple> = {
@@ -389,7 +390,7 @@ export function createGiLabScene() {
   function updateDynamic(seconds: number, state: GiLabDynamicState): void {
     // 1) Skylight shutter: open=1 slides completely aside (x=-4.2), open=0 seals skylight (x=0.0)
     const open = state.shutterAuto ? 0.5 + 0.5 * Math.sin(seconds * 0.65) : state.shutterOpen;
-    shutterMesh.position.set(-4.2 * Math.max(0, Math.min(1, open)), 6.18, 0.0);
+    shutterMesh.position.set(-4.2 * Math.max(0, Math.min(1, open)), 6.23, 0.0);
     shutterMesh.updateMatrices();
 
     // 2) Moving colored bounce block (G3a dynamic classifier + local SDF invalidation)

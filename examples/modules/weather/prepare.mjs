@@ -97,8 +97,9 @@ if (prior?.identity === identity && (await stat(join(directory, "release.json"))
     input,
     output: cook,
     catalog,
-    memoryLimit: 768 * 1024 ** 2,
-    assemblyMemoryBudget: 768 * 1024 ** 2,
+    memoryLimit: 4096 * 1024 ** 2,
+    assemblyMemoryBudget: 4096 * 1024 ** 2,
+    assemblyBaseBytes: 3072 * 1024 ** 2,
     assemblyConcurrency: 1,
     systemReserveBytes: 512 * 1024 ** 2,
     onProgress: (event) => console.log(JSON.stringify(event))

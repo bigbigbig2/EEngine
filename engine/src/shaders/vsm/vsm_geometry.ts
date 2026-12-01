@@ -16,7 +16,12 @@ fn vsm_triangle_ids(meshlet: u32, triangle: u32) -> vec3u {
   let header = prepared[meshlet];
   let cluster = resident_cluster_read(&source_heap, header.descriptor_slot);
   var ids = resident_triangle(cluster, triangle);
-  if (frame_instances[header.instance_slot].normal_x.w >= 0.0) { ids = ids.xzy; }
+  // Light view has +Z = travel = -sunDir (right x up = +Z), so sun-facing CCW
+  // triangles already have area < 0 in light XY and flip to CCW in NDC under
+  // vsm_atlas_position's Y inversion. Only negative-determinant mirrors flip.
+  if (frame_instances[header.instance_slot].normal_x.w < 0.0) {
+    ids = ids.xzy;
+  }
   return ids;
 }
 fn vsm_light_vertex(meshlet: u32, vertex: u32) -> vec3f {
@@ -217,7 +222,9 @@ fn prepare_source(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation
   }
   if lane < counts.y {
     var ids = vec3u(surface_source_triangle_corner(lane, 0u), surface_source_triangle_corner(lane, 1u), surface_source_triangle_corner(lane, 2u));
-    if determinant >= 0.0 { ids = ids.xzy; }
+    if (determinant < 0.0) {
+      ids = ids.xzy;
+    }
     if any(ids >= vec3u(counts.x)) { atomicOr(&status.failure, 16u); }
   }
 }

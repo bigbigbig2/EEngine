@@ -264,7 +264,7 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
         residentWords[RESIDENT_CLUSTER_WORDS + 23] = positionStep >>> 0;
       };
       writePositionsV5(0);
-      payloadBytes.set([0, 1, 2, 3, 4, 5], 120);
+      payloadBytes.set([0, 2, 1, 3, 5, 4], 120);
       const bank = make(payloadWords.byteLength, storage, payloadWords);
       const banks = [bank, bank, bank, bank];
       const frameInstance = new Float32Array(6 * GPU_FRAME_INSTANCE_STRIDE / 4),
@@ -355,7 +355,9 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
         workWords.set([sourceCount, invalid ? 1 : 0, 7], 0);
         allocWords[0] = allocWords[1] = noDirty ? 0 : sparsePages ? sparsePageCount : 2;
         device.queue.writeBuffer(allocation, 0, allocWords);
-        payloadBytes.set(backface ? [0, 2, 1, 3, 5, 4] : [0, 1, 2, 3, 4, 5], 120);
+        // Light view is identity (+Z = travel = -sunDir), so sun-facing CCW
+        // triangles have normal -Z ([0, 2, 1]) while +Z ([0, 1, 2]) is backfacing.
+        payloadBytes.set(backface ? [0, 1, 2, 3, 4, 5] : [0, 2, 1, 3, 5, 4], 120);
         writePositionsV5(disjoint ? 100 : 0);
         residentWords[RESIDENT_CLUSTER_WORDS + 3] = 6 | (triangles << 8);
         residentFloats[RESIDENT_CLUSTER_WORDS + 15] = disjoint ? 105.27 : 5.27;

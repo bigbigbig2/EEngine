@@ -610,7 +610,7 @@ export async function compileOfflineGeometry(options) {
     const assembly = new OfflineDependencyAssembly(
       assemblyConcurrency,
       async ({ group, key }) => {
-        const commit = offlineAssemblyCommit(group, memoryLimit, compressionConcurrency);
+        const commit = offlineAssemblyCommit(group, memoryLimit, compressionConcurrency, options.assemblyBaseBytes);
         const action = await buildPrototype(group, key, options.signal, commit);
         actionByGroup.set(group, action);
       },

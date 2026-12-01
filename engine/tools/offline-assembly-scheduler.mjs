@@ -151,7 +151,7 @@ export async function scheduleOfflineAssembly(items, options, build) {
   }
 }
 
-export function offlineAssemblyCommit(group, limit, compressionConcurrency = 1) {
+export function offlineAssemblyCommit(group, limit, compressionConcurrency = 1, baseBytes = 512 * 1024 ** 2) {
   const MiB = 1024 ** 2;
   // Assembly never runs canonical import, source locks or clod scratch. Its
   // live domain arrays, Query builder, encoded pages and codec scratch derive
@@ -162,7 +162,7 @@ export function offlineAssemblyCommit(group, limit, compressionConcurrency = 1) 
     0
   );
   const required =
-    Math.ceil((512 * MiB + bytes * 4 + meshlets * 128 + compressionConcurrency * 16 * MiB) / (256 * MiB)) *
+    Math.ceil((baseBytes + bytes * 4 + meshlets * 128 + compressionConcurrency * 16 * MiB) / (256 * MiB)) *
     256 *
     MiB;
   if (!Number.isSafeInteger(required) || required > limit)

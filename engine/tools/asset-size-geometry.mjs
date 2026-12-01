@@ -219,9 +219,19 @@ export async function inspectGeometryPack(path, { signal, blob, remark, readRang
     result.directoryBytes += blockBytes + controlBytes + sdfBytes + vegetationBytes;
     result.packagingBytes +=
       prefix - queryOffset - queryBytes - controlBytes - blockBytes - sdfBytes - vegetationBytes;
+    const readSection = async (at, bytes) => {
+      if (bytes <= 524288) return read(at, bytes);
+      if (bytes > 64 * 1024 ** 2) throw new Error("Pack accounting section exceeds 64 MiB");
+      const out = Buffer.allocUnsafe(bytes);
+      for (let done = 0; done < bytes; done += 524288) {
+        const chunk = Math.min(524288, bytes - done);
+        (await read(at + done, chunk)).copy(out, done);
+      }
+      return out;
+    };
     const sdfSection = sdfBytes
       ? decodeMeshSdfSectionV1(
-          (({ buffer, byteOffset, byteLength }) => new DataView(buffer, byteOffset, byteLength))(await read(sdfOffset, sdfBytes)),
+          (({ buffer, byteOffset, byteLength }) => new DataView(buffer, byteOffset, byteLength))(await readSection(sdfOffset, sdfBytes)),
           result.assetCount
         )
       : null;
