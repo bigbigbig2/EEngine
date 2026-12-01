@@ -557,6 +557,9 @@ export class GiRenderer {
                   : lightSync.dirtyBoxes;
             if (combinedBoxes.length > 0) {
               surfaceCache.setDirtyBoxes(combinedBoxes);
+              wrc?.setDirtyBoxes(combinedBoxes);
+            } else {
+              wrc?.setDirtyBoxes([]);
             }
           }
           let feedback: GPUBuffer | undefined;
@@ -635,6 +638,7 @@ export class GiRenderer {
         resetHistory: frame.resetHistory,
         lightingResponse: frame.lightingResponse,
         viewProjectionMatrix: input.view.camera.camera.viewProjectionMatrix,
+        cameraPosition: [input.view.camera.camera.worldMatrix[12]!, input.view.camera.camera.worldMatrix[13]!, input.view.camera.camera.worldMatrix[14]!],
         depth: resources.depth,
         nearest: resources.nearest,
         camera: resources.camera,
@@ -647,6 +651,28 @@ export class GiRenderer {
         authoredEnvironment: input.authoredEnvironment,
       });
     }
+  }
+
+  /** Captures post-NativeSurface HDR lit color for next frame's Pass 2B2 screen-hit shading. */
+  encodeCaptureLit(
+    frame: GiRendererFrame,
+    resources: {
+      readonly litColor: GPUTexture;
+      readonly depth: GPUTexture;
+      readonly preExposure: GPUBuffer;
+      readonly camera: GPUBuffer;
+    }
+  ): void {
+    if (!frame.active || this.oracleProbeOverride !== null || this.screenProbes === null) {
+      return;
+    }
+    this.screenProbes.encodeCaptureLit(frame.command, {
+      view: frame.input.view,
+      litColor: resources.litColor,
+      depth: resources.depth,
+      preExposure: resources.preExposure,
+      camera: resources.camera,
+    });
   }
 
   /** True when G4a rough-specular fallback pipelines and World GI owners are live. */

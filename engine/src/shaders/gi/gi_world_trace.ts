@@ -17,26 +17,17 @@ import { GI_WORLD_SDF_ATLAS_GRID, GI_WORLD_SDF_TABLE_DIM, GI_WORLD_SDF_TILE_BRIX
  * surface" (design's own framing: "超限、遇到 coarse UNKNOWN、遇到非有限值，都记 Unknown，
  * 不当 Escape").
  *
- * DELIBERATE SIMPLIFICATIONS (flagged, consistent with gi_world_sdf.ts's own three):
+ * IMPLEMENTATION NOTES:
  *
- * 1. No separate per-tile DDA skip phase. The design calls for "fine 级沿砖格做 DDA，EMPTY
- *    砖整砖跳过；有槎的砖在砖内 sphere tracing" — a two-phase walk where empty tiles are
- *    skipped as whole units before sphere tracing begins inside occupied ones. This
- *    implementation does NOT distinguish EMPTY from resident tiles in the page table (G1
- *    step 2 never writes an EMPTY sentinel back from the compose kernel — see that file's
- *    own gap note) and instead runs one uniform sphere trace everywhere: a tile with no
- *    real geometry simply reports its maximum band distance at every texel, so the sphere
- *    trace advances by the full band width through it, which is CORRECT (produces the same
- *    Hit/Escape/Unknown classification and intersection point) but less *step-efficient*
- *    than a true per-tile DDA skip. This is a performance simplification only, deferred to
- *    calibration once G1 step 5 has real ns/ray numbers to judge whether it matters.
+ * 1. Two-phase per-tile 3D Amanatides-Woo DDA + in-brick sphere tracing: proven-empty bricks
+ *    (0xffffffffu sentinel written by gi_world_sdf_compose) are traversed in a tight integer
+ *    page-coordinate 3D DDA inner loop without per-brick floor/division or SDF sampling; as
+ *    soon as the DDA enters a resident occupied brick, trilinear sphere tracing resumes at
+ *    the exact brick entry t. Compose-overflow (0xfffffffeu) and unallocated pages preserve
+ *    strict Hit / Escape / Unknown three-state semantics (anchor A3).
  *
- * 2. Nearest-voxel (not trilinear) atlas sampling, for the same reason flagged in
- *    gi_world_sdf.ts's own second simplification: consistent, conservative, cheaper.
- *
- * 3. The atlas is `r8uint`: sampling uses `textureLoad` (integer, unfiltered) with a
- *    manual central-difference gradient for the hit normal, not a filtered texture
- *    sampler.
+ * 2. The packed r32uint atlas (4×r8uint per u32) is sampled via manual 8-corner trilinear
+ *    interpolation (`gi_world_trace_sample`) and central-difference gradient normals.
  */
 
 const FINE_VOXEL = 0.1;
@@ -178,20 +169,19 @@ fn gi_world_trace_sample(worldPos: vec3f, fine: bool) -> f32 {
  * 距离梯度，所以法线总是朝向射线一侧". */
 /** Returns whether the resident tile containing \`worldPos\` is tagged proven-empty (bit 8 in
  * the r32uint atlas, set by gi_world_sdf_compose when all 512 texels are 255). */
-/** Returns resident tile status at texel (0,0,0): 0 = normal, 1 = proven-empty (0xffffffffu),
- * 2 = compose-overflow UNKNOWN (0xfffffffeu, anchor A3). Zero extra texture loads per step. */
-fn gi_world_trace_tile_status(worldPos: vec3f, fine: bool) -> u32 {
-  let span = select(GI_WORLD_TRACE_COARSE_SPAN, GI_WORLD_TRACE_FINE_SPAN, fine);
-  let page = vec3i(floor(worldPos / span));
+/** Returns tile status for integer page coordinate \`page\`:
+ * 0 = occupied resident brick, 1 = proven-empty (0xffffffffu), 2 = compose-overflow UNKNOWN
+ * (0xfffffffeu, anchor A3), 3 = out-of-window or unallocated UNKNOWN page. */
+fn gi_world_trace_tile_status_page(page: vec3i, fine: bool) -> u32 {
   let win = select(gi_world_window[1], gi_world_window[0], fine);
   let half = GI_WORLD_TRACE_TABLE_DIM / 2;
   let delta = page - win.xyz;
   if win.w == 0 || any(delta < vec3i(-half)) || any(delta > vec3i(GI_WORLD_TRACE_TABLE_DIM - 1 - half)) {
-    return 0u;
+    return 3u;
   }
   let slotIndex = gi_world_trace_ring_slot(page, GI_WORLD_TRACE_TABLE_DIM);
   let entry = select(gi_world_coarse_table[slotIndex], gi_world_fine_table[slotIndex], fine);
-  if entry == GI_WORLD_TRACE_PAGE_UNKNOWN { return 0u; }
+  if entry == GI_WORLD_TRACE_PAGE_UNKNOWN { return 3u; }
   let texel = vec3i(gi_world_trace_atlas_origin(entry));
   let raw = select(
     textureLoad(gi_world_coarse_atlas, texel, 0).x,
@@ -199,6 +189,14 @@ fn gi_world_trace_tile_status(worldPos: vec3f, fine: bool) -> u32 {
   if raw == 0xffffffffu { return 1u; }
   if raw == 0xfffffffeu { return 2u; }
   return 0u;
+}
+
+/** Returns resident tile status at \`worldPos\`: 0 = normal/unallocated, 1 = proven-empty
+ * (0xffffffffu), 2 = compose-overflow UNKNOWN (0xfffffffeu, anchor A3). */
+fn gi_world_trace_tile_status(worldPos: vec3f, fine: bool) -> u32 {
+  let span = select(GI_WORLD_TRACE_COARSE_SPAN, GI_WORLD_TRACE_FINE_SPAN, fine);
+  let st = gi_world_trace_tile_status_page(vec3i(floor(worldPos / span)), fine);
+  return select(st, 0u, st == 3u);
 }
 
 /** Parametric step \`dt\` from \`worldPos\` along \`direction\` to exit the tile \`[pageOrigin, pageOrigin + span]\`. */
@@ -283,12 +281,64 @@ fn gi_world_trace(origin: vec3f, direction: vec3f, tMax: f32) -> GiWorldHit {
     let worldPos = origin + direction * t;
     let voxel = select(GI_WORLD_TRACE_COARSE_VOXEL, GI_WORLD_TRACE_FINE_VOXEL, fine);
     let span = select(GI_WORLD_TRACE_COARSE_SPAN, GI_WORLD_TRACE_FINE_SPAN, fine);
-    let tileStatus = gi_world_trace_tile_status(worldPos, fine);
+    var page = vec3i(floor(worldPos / span));
+    let tileStatus = gi_world_trace_tile_status_page(page, fine);
     if tileStatus == 1u {
-      let pageOrigin = vec3f(vec3i(floor(worldPos / span))) * span;
-      let exitDt = gi_world_trace_tile_exit(worldPos, direction, pageOrigin, span);
-      steps++;
-      t += exitDt + (1.0e-3 * voxel) / speed;
+      // Amanatides-Woo 3D per-tile DDA empty-brick march: skips consecutive EMPTY bricks
+      // in integer page coordinates without per-brick floor/div or SDF resampling.
+      let tLimit = min(tMax, radius);
+      let stepDir = vec3i(
+        select(-1, 1, direction.x >= 0.0),
+        select(-1, 1, direction.y >= 0.0),
+        select(-1, 1, direction.z >= 0.0)
+      );
+      let hasX = abs(direction.x) > 1.0e-12;
+      let hasY = abs(direction.y) > 1.0e-12;
+      let hasZ = abs(direction.z) > 1.0e-12;
+      let invDir = vec3f(
+        select(0.0, 1.0 / direction.x, hasX),
+        select(0.0, 1.0 / direction.y, hasY),
+        select(0.0, 1.0 / direction.z, hasZ)
+      );
+      let tDelta = vec3f(
+        select(1.0e30, abs(span * invDir.x), hasX),
+        select(1.0e30, abs(span * invDir.y), hasY),
+        select(1.0e30, abs(span * invDir.z), hasZ)
+      );
+      let nextBound = (vec3f(page) + vec3f(
+        select(0.0, 1.0, direction.x >= 0.0),
+        select(0.0, 1.0, direction.y >= 0.0),
+        select(0.0, 1.0, direction.z >= 0.0)
+      )) * span;
+      var tMaxAxis = vec3f(
+        select(1.0e30, t + max((nextBound.x - worldPos.x) * invDir.x, 0.0), hasX),
+        select(1.0e30, t + max((nextBound.y - worldPos.y) * invDir.y, 0.0), hasY),
+        select(1.0e30, t + max((nextBound.z - worldPos.z) * invDir.z, 0.0), hasZ)
+      );
+      var tExit = t;
+      loop {
+        if tMaxAxis.x <= tMaxAxis.y && tMaxAxis.x <= tMaxAxis.z {
+          tExit = tMaxAxis.x;
+          tMaxAxis.x += tDelta.x;
+          page.x += stepDir.x;
+        } else if tMaxAxis.y <= tMaxAxis.z {
+          tExit = tMaxAxis.y;
+          tMaxAxis.y += tDelta.y;
+          page.y += stepDir.y;
+        } else {
+          tExit = tMaxAxis.z;
+          tMaxAxis.z += tDelta.z;
+          page.z += stepDir.z;
+        }
+        steps++;
+        if tExit >= tLimit || steps >= GI_WORLD_TRACE_S_MAX {
+          break;
+        }
+        if gi_world_trace_tile_status_page(page, fine) != 1u {
+          break;
+        }
+      }
+      t = max(t, tExit) + (1.0e-3 * voxel) / speed;
       continue;
     }
     if tileStatus == 2u {

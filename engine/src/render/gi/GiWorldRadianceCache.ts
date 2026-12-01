@@ -23,6 +23,7 @@ import {
 } from "../../shaders/gi/gi_world_radiance_cache.js";
 import type { GiSurfaceCache } from "./GiSurfaceCache.js";
 import type { GiWorldSdf } from "./GiWorldSdf.js";
+import { GI_DIRTY_BOX_LIMIT, giPackDirtyBoxes, type GiDirtyBox } from "./GiDynamicClassifier.js";
 
 export interface GiWrcLookupResources {
   readonly params: GPUBuffer;
@@ -108,6 +109,7 @@ export class GiWorldRadianceCache {
   private readonly staging: GPUBuffer;
   private readonly stagingMeta: GPUBuffer;
   private readonly indirectArgs: GPUBuffer;
+  private readonly dirtyBoxesBuffer: GPUBuffer;
   private readonly atlas: GPUTexture;
   private readonly atlasView: GPUTextureView;
   private readonly paramsBuf = new ArrayBuffer(GI_WRC_PARAMS_BYTES);
@@ -128,6 +130,8 @@ export class GiWorldRadianceCache {
   private steps = 0;
   private invalidations = 0;
   private rrCursor = 0;
+  private pendingDirtyBoxCount = 0;
+  private dirtyBoxesZeroed = true;
 
   private constructor(device: GPUDevice, accounting: ResourceAccounting | undefined) {
     this.device = device;
@@ -169,6 +173,11 @@ export class GiWorldRadianceCache {
       16,
       GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST
     );
+    this.dirtyBoxesBuffer = makeBuf(
+      "GI/WRC dirty boxes",
+      (1 + GI_DIRTY_BOX_LIMIT * 2) * 16,
+      GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+    );
 
     const atlasBytes = GI_WRC_ATLAS_WIDTH * GI_WRC_ATLAS_HEIGHT * 8;
     this.atlas = device.createTexture({
@@ -198,6 +207,7 @@ export class GiWorldRadianceCache {
     device.queue.writeBuffer(this.paramsUniform, 0, new Uint32Array(GI_WRC_PARAMS_BYTES / 4));
     device.queue.writeBuffer(this.meta, 0, new Uint32Array((GI_WRC_TOTAL_SLOTS * GI_WRC_META_BYTES) / 4));
     device.queue.writeBuffer(this.marks, 0, new Uint32Array(GI_WRC_TOTAL_SLOTS));
+    device.queue.writeBuffer(this.dirtyBoxesBuffer, 0, new Uint32Array(4));
     this.totalBytes = bytes;
   }
 
@@ -256,6 +266,7 @@ export class GiWorldRadianceCache {
           { binding: 2, resource: { buffer: this.marks } },
           { binding: 3, resource: { buffer: this.queue } },
           { binding: 4, resource: { buffer: this.indirectArgs } },
+          { binding: 5, resource: { buffer: this.dirtyBoxesBuffer } },
         ],
       });
     }
@@ -291,6 +302,23 @@ export class GiWorldRadianceCache {
     });
   }
 
+  /** Uploads G3a/G3b local dirty boxes so overlapping WRC probes refresh immediately in Tier 0. */
+  setDirtyBoxes(boxes: readonly GiDirtyBox[]): void {
+    if (this.stopped) return;
+    if (boxes.length === 0) {
+      if (!this.dirtyBoxesZeroed) {
+        this.device.queue.writeBuffer(this.dirtyBoxesBuffer, 0, new Uint32Array(4));
+        this.dirtyBoxesZeroed = true;
+      }
+      this.pendingDirtyBoxCount = 0;
+      return;
+    }
+    const packed = giPackDirtyBoxes(boxes);
+    this.device.queue.writeBuffer(this.dirtyBoxesBuffer, 0, packed.data.buffer, packed.data.byteOffset, packed.data.byteLength);
+    this.pendingDirtyBoxCount = packed.count;
+    this.dirtyBoxesZeroed = false;
+  }
+
   /** Invalidates every WRC probe slot (scene clear / structural lease change, Anchor A3). */
   invalidateFull(command: GPUCommandContext): void {
     if (this.stopped) return;
@@ -310,7 +338,8 @@ export class GiWorldRadianceCache {
 
     const origin0 = giWrcOrigin(input.referenceCamera, 0);
     const origin1 = giWrcOrigin(input.referenceCamera, 1);
-    const fastBudget = this.resetPending || this.steps < 8 || input.lightingResponse !== 0;
+    const hasDirtyBoxes = this.pendingDirtyBoxCount > 0;
+    const fastBudget = this.resetPending || this.steps < 8 || input.lightingResponse !== 0 || hasDirtyBoxes;
     const maxFreshUpdates = fastBudget ? GI_WRC_MAX_UPDATES : 24;
     const maxSteadyUpdates = fastBudget ? GI_WRC_MAX_UPDATES : GI_WRC_STEADY_UPDATES;
     const nearRadius = input.nearRadius ?? GI_WRC_NEAR_RADIUS;
@@ -430,7 +459,9 @@ export class GiWorldRadianceCache {
       pass.end();
     }
 
+    const rollbackDirty = this.pendingDirtyBoxCount;
     this.resetPending = false;
+    this.pendingDirtyBoxCount = 0;
     this.steps++;
     const rrStride = maxSteadyUpdates >= GI_WRC_MAX_UPDATES ? 127 : 17;
     this.rrCursor = (this.rrCursor + rrStride) % GI_WRC_TOTAL_SLOTS;
@@ -440,6 +471,7 @@ export class GiWorldRadianceCache {
       aborted: () => {
         if (this.stopped) return;
         this.resetPending = rollbackReset;
+        this.pendingDirtyBoxCount = rollbackDirty;
         this.steps = rollbackSteps;
         this.rrCursor = rollbackRr;
       },
@@ -460,6 +492,7 @@ export class GiWorldRadianceCache {
     this.staging.destroy();
     this.stagingMeta.destroy();
     this.indirectArgs.destroy();
+    this.dirtyBoxesBuffer.destroy();
     this.atlas.destroy();
     if (this.dummyEnvTex !== null) {
       this.dummyEnvTex.destroy();

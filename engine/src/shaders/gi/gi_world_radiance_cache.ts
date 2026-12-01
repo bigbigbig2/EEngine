@@ -20,11 +20,14 @@ export const GI_WRC_LEVELS = 2;
 export const GI_WRC_TOTAL_SLOTS = GI_WRC_SLOTS_PER_LEVEL * GI_WRC_LEVELS; // 1,728
 
 export const GI_WRC_OCT_SIZE = 8;
+/** 1-texel octahedral mirror gutter on each side (8x8 -> 10x10) for seam-free bilinear sampling. */
+export const GI_WRC_OCT_BORDER = 1;
+export const GI_WRC_OCT_STRIDE = GI_WRC_OCT_SIZE + 2 * GI_WRC_OCT_BORDER; // 10
 export const GI_WRC_OCT_CELLS = GI_WRC_OCT_SIZE * GI_WRC_OCT_SIZE; // 64
 export const GI_WRC_ATLAS_COLS = 72; // 72 * 24 = 1,728
 export const GI_WRC_ATLAS_ROWS = 24;
-export const GI_WRC_ATLAS_WIDTH = GI_WRC_ATLAS_COLS * GI_WRC_OCT_SIZE; // 576
-export const GI_WRC_ATLAS_HEIGHT = GI_WRC_ATLAS_ROWS * GI_WRC_OCT_SIZE; // 192
+export const GI_WRC_ATLAS_WIDTH = GI_WRC_ATLAS_COLS * GI_WRC_OCT_STRIDE; // 720
+export const GI_WRC_ATLAS_HEIGHT = GI_WRC_ATLAS_ROWS * GI_WRC_OCT_STRIDE; // 240
 
 export const GI_WRC_SPACING_L0 = 2.0; // 24 x 12 x 24 m
 export const GI_WRC_SPACING_L1 = 4.0; // 48 x 24 x 48 m
@@ -64,11 +67,32 @@ export function giWrcRingSlot(coord: readonly [number, number, number], level: 0
   return level * GI_WRC_SLOTS_PER_LEVEL + (wz * GI_WRC_DIM_Y + wy) * GI_WRC_DIM_X + wx;
 }
 
-/** Pure CPU mirror of atlas pixel origin (x, y) for `slot`. */
+/** Pure CPU mirror of atlas pixel origin (x, y) of the 10x10 bordered tile for `slot`. */
 export function giWrcAtlasOrigin(slot: number): readonly [number, number] {
   const col = slot % GI_WRC_ATLAS_COLS;
   const row = Math.floor(slot / GI_WRC_ATLAS_COLS);
-  return [col * GI_WRC_OCT_SIZE, row * GI_WRC_OCT_SIZE];
+  return [col * GI_WRC_OCT_STRIDE, row * GI_WRC_OCT_STRIDE];
+}
+
+/** Exact octahedral mirror border mapping for a 10x10 tile (1 px gutter around 8x8 interior):
+ *  - Interior [1..8]x[1..8] -> (tx-1, ty-1)
+ *  - Top/bottom edges -> mirror X across center, clamp Y to edge
+ *  - Left/right edges -> mirror Y across center, clamp X to edge
+ *  - 4 corners -> opposite diagonal inner corner */
+export function giWrcOctBorderSource(tx: number, ty: number): readonly [number, number] {
+  const n = GI_WRC_OCT_SIZE;
+  const outX = tx === 0 || tx === n + 1;
+  const outY = ty === 0 || ty === n + 1;
+  if (outX && outY) {
+    return [tx === 0 ? n - 1 : 0, ty === 0 ? n - 1 : 0];
+  }
+  if (outX) {
+    return [tx === 0 ? 0 : n - 1, (n - 1) - (ty - 1)];
+  }
+  if (outY) {
+    return [(n - 1) - (tx - 1), ty === 0 ? 0 : n - 1];
+  }
+  return [tx - 1, ty - 1];
 }
 
 const WRC_COMMON_WGSL = /* wgsl */ `
@@ -78,6 +102,8 @@ const GI_WRC_DIM_Z: i32 = ${GI_WRC_DIM_Z};
 const GI_WRC_SLOTS_PER_LEVEL: u32 = ${GI_WRC_SLOTS_PER_LEVEL}u;
 const GI_WRC_TOTAL_SLOTS: u32 = ${GI_WRC_TOTAL_SLOTS}u;
 const GI_WRC_OCT_SIZE: u32 = ${GI_WRC_OCT_SIZE}u;
+const GI_WRC_OCT_BORDER: i32 = ${GI_WRC_OCT_BORDER};
+const GI_WRC_OCT_STRIDE: i32 = ${GI_WRC_OCT_STRIDE};
 const GI_WRC_ATLAS_COLS: u32 = ${GI_WRC_ATLAS_COLS}u;
 const GI_WRC_INTERNAL_SCALE: f32 = ${GI_WRC_INTERNAL_SCALE};
 const GI_WRC_INTERNAL_INV_SCALE: f32 = ${1.0 / GI_WRC_INTERNAL_SCALE};
@@ -130,7 +156,7 @@ fn gi_wrc_in_window(coord: vec3i, origin: vec3i) -> bool {
 fn gi_wrc_atlas_origin(slot: u32) -> vec2i {
   let col = i32(slot % GI_WRC_ATLAS_COLS);
   let row = i32(slot / GI_WRC_ATLAS_COLS);
-  return vec2i(col * i32(GI_WRC_OCT_SIZE), row * i32(GI_WRC_OCT_SIZE));
+  return vec2i(col * GI_WRC_OCT_STRIDE, row * GI_WRC_OCT_STRIDE);
 }
 
 fn gi_wrc_oct_encode(n: vec3f) -> vec2f {
@@ -155,7 +181,23 @@ fn gi_wrc_oct_decode(e: vec2f) -> vec3f {
 
 fn gi_wrc_oct_cell(dir: vec3f) -> vec2i {
   let uv = gi_wrc_oct_encode(dir) * 0.5 + vec2f(0.5);
-  return clamp(vec2i(floor(uv * f32(GI_WRC_OCT_SIZE))), vec2i(0), vec2i(i32(GI_WRC_OCT_SIZE) - 1));
+  return clamp(vec2i(floor(uv * f32(GI_WRC_OCT_SIZE))), vec2i(0), vec2i(i32(GI_WRC_OCT_SIZE) - 1)) + vec2i(GI_WRC_OCT_BORDER);
+}
+
+fn gi_wrc_oct_border_src(tx: i32, ty: i32) -> vec2i {
+  let n = i32(GI_WRC_OCT_SIZE);
+  let outX = tx == 0 || tx == n + 1;
+  let outY = ty == 0 || ty == n + 1;
+  if outX && outY {
+    return vec2i(select(0, n - 1, tx == 0), select(0, n - 1, ty == 0));
+  }
+  if outX {
+    return vec2i(select(n - 1, 0, tx == 0), (n - 1) - (ty - 1));
+  }
+  if outY {
+    return vec2i((n - 1) - (tx - 1), select(n - 1, 0, ty == 0));
+  }
+  return vec2i(tx - 1, ty - 1);
 }
 
 fn gi_wrc_mix32(v: u32) -> u32 {
@@ -187,6 +229,7 @@ struct GiWrcSample {
   radiance: vec3f,
   hitDist: f32,
   skyFrac: f32,
+  visWeight: f32,
   ready: bool,
 }
 
@@ -203,6 +246,7 @@ fn gi_wrc_try_corner(
   out.radiance = vec3f(0.0);
   out.hitDist = 0.0;
   out.skyFrac = 0.0;
+  out.visWeight = 0.0;
   out.ready = false;
 
   if !gi_wrc_in_window(coord, winOrigin) {
@@ -228,22 +272,80 @@ fn gi_wrc_try_corner(
   if distPQ > spacing * 1.45 {
     return out;
   }
+  var visWeight = 1.0;
   if distPQ > 0.12 {
-    let visCell = gi_wrc_oct_cell(toQuery / distPQ);
-    let visDist = textureLoad(gi_wrc_atlas, atlasOrigin + visCell, 0).a;
-    if visDist < 0.0 || visDist < distPQ - 0.18 {
+    // 2x2 bilinear + conservative min-depth visibility guard over the 10x10 guttered atlas:
+    // eliminates binary popping near wall edges while strictly blocking cross-wall leaks.
+    let visUv = gi_wrc_oct_encode(toQuery / distPQ) * 0.5 + vec2f(0.5);
+    let vg = clamp(visUv * f32(GI_WRC_OCT_SIZE) + vec2f(0.5), vec2f(0.5), vec2f(f32(GI_WRC_OCT_SIZE) + 0.5));
+    let vb = vec2i(floor(vg));
+    let vf = vg - vec2f(vb);
+    var vMean = 0.0;
+    var vW = 0.0;
+    var vMin = 1e9;
+    for (var vy = 0; vy <= 1; vy++) {
+      for (var vx = 0; vx <= 1; vx++) {
+        let vd = textureLoad(gi_wrc_atlas, atlasOrigin + vb + vec2i(vx, vy), 0).a;
+        if vd < 0.0 {
+          continue;
+        }
+        let bw = select(1.0 - vf.x, vf.x, vx == 1) * select(1.0 - vf.y, vf.y, vy == 1);
+        vMean += vd * bw;
+        vW += bw;
+        vMin = min(vMin, vd);
+      }
+    }
+    if vW <= 1e-5 || vMin < distPQ - 0.55 {
+      return out;
+    }
+    let visDist = vMean / vW;
+    if visDist < distPQ - 0.35 {
+      return out;
+    }
+    visWeight = smoothstep(distPQ - 0.35, distPQ - 0.05, visDist);
+    if visWeight <= 1e-4 {
       return out;
     }
   }
 
-  let radCell = gi_wrc_oct_cell(dir);
-  let v = textureLoad(gi_wrc_atlas, atlasOrigin + radCell, 0);
-  if v.a < 0.0 {
+  // Seam-free valid-masked 2x2 bilinear octahedral sampling over the 10x10 guttered tile
+  // (Anchor A3: UNKNOWN texels with a < 0 are excluded rather than leaking 0 into radiance).
+  let uv = gi_wrc_oct_encode(dir) * 0.5 + vec2f(0.5);
+  let g = clamp(uv * f32(GI_WRC_OCT_SIZE) + vec2f(0.5), vec2f(0.5), vec2f(f32(GI_WRC_OCT_SIZE) + 0.5));
+  let b = vec2i(floor(g));
+  let f = g - vec2f(b);
+  var rSum = vec3f(0.0);
+  var dSum = 0.0;
+  var dW = 0.0;
+  var sSum = 0.0;
+  var wSum = 0.0;
+  for (var dy = 0; dy <= 1; dy++) {
+    for (var dx = 0; dx <= 1; dx++) {
+      let tap = textureLoad(gi_wrc_atlas, atlasOrigin + b + vec2i(dx, dy), 0);
+      if tap.a < 0.0 {
+        continue;
+      }
+      let bw = select(1.0 - f.x, f.x, dx == 1) * select(1.0 - f.y, f.y, dy == 1);
+      if bw <= 1e-5 {
+        continue;
+      }
+      rSum += max(tap.rgb, vec3f(0.0)) * bw;
+      if tap.a >= GI_WRC_DIST_SKY_THRESHOLD {
+        sSum += bw;
+      } else {
+        dSum += tap.a * bw;
+        dW += bw;
+      }
+      wSum += bw;
+    }
+  }
+  if wSum <= 1e-5 {
     return out;
   }
-  out.radiance = max(v.rgb, vec3f(0.0)) * GI_WRC_INTERNAL_INV_SCALE;
-  out.skyFrac = select(0.0, 1.0, v.a >= GI_WRC_DIST_SKY_THRESHOLD);
-  out.hitDist = select(64.0, v.a, v.a < GI_WRC_DIST_SKY_THRESHOLD);
+  out.radiance = (rSum / wSum) * GI_WRC_INTERNAL_INV_SCALE;
+  out.skyFrac = sSum / wSum;
+  out.hitDist = select(64.0, dSum / dW, dW > 1e-5);
+  out.visWeight = visWeight;
   out.ready = true;
   return out;
 }
@@ -253,6 +355,7 @@ fn gi_wrc_sample_level(worldPos: vec3f, dir: vec3f, level: u32) -> GiWrcSample {
   out.radiance = vec3f(0.0);
   out.hitDist = 0.0;
   out.skyFrac = 0.0;
+  out.visWeight = 0.0;
   out.ready = false;
 
   if gi_wrc_params.origin0.w == 0 {
@@ -271,18 +374,14 @@ fn gi_wrc_sample_level(worldPos: vec3f, dir: vec3f, level: u32) -> GiWrcSample {
   }
 
   let metaLen = arrayLength(&gi_wrc_meta);
-  // Deterministic 4-corner weighted trilinear blend (nearest corner + its 3 axis-adjacent corners):
-  // smooth spatial continuity + zero temporal corner jitter (preserves low static CV <= 0.06).
-  let cNear = select(0u, 1u, frac.x >= 0.5) | select(0u, 2u, frac.y >= 0.5) | select(0u, 4u, frac.z >= 0.5);
-  let corners = array<u32, 4>(cNear, cNear ^ 1u, cNear ^ 2u, cNear ^ 4u);
+  // Complete 8-corner trilinear interpolation (eliminates discrete corner switching across frac=0.5).
   var radAcc = vec3f(0.0);
   var finiteDistAcc = 0.0;
   var finiteW = 0.0;
   var skyW = 0.0;
   var wAcc = 0.0;
 
-  for (var i = 0u; i < 4u; i++) {
-    let c = corners[i];
+  for (var c = 0u; c < 8u; c++) {
     let dx = i32(c & 1u);
     let dy = i32((c >> 1u) & 1u);
     let dz = i32((c >> 2u) & 1u);
@@ -294,7 +393,8 @@ fn gi_wrc_sample_level(worldPos: vec3f, dir: vec3f, level: u32) -> GiWrcSample {
     let triW =
       select(1.0 - frac.x, frac.x, dx == 1) *
       select(1.0 - frac.y, frac.y, dy == 1) *
-      select(1.0 - frac.z, frac.z, dz == 1);
+      select(1.0 - frac.z, frac.z, dz == 1) *
+      res.visWeight;
     let w = max(triW, 0.01);
     radAcc += res.radiance * w;
     if res.skyFrac >= 0.5 {
@@ -402,6 +502,23 @@ ${WRC_COMMON_WGSL}
 @group(0) @binding(2) var<storage, read> gi_wrc_marks: array<u32>;
 @group(0) @binding(3) var<storage, read_write> gi_wrc_queue: array<GiWrcQueueItem>;
 @group(0) @binding(4) var<storage, read_write> gi_wrc_indirect: array<u32>;
+@group(0) @binding(5) var<storage, read> gi_wrc_dirty_boxes: array<vec4f>;
+
+fn gi_wrc_hits_dirty_box(pos: vec3f, pad: f32) -> bool {
+  let count = bitcast<u32>(gi_wrc_dirty_boxes[0].x);
+  if count == 0u {
+    return false;
+  }
+  let limit = min(count, 64u);
+  for (var i = 0u; i < limit; i++) {
+    let bMin = gi_wrc_dirty_boxes[1u + i * 2u].xyz - vec3f(pad);
+    let bMax = gi_wrc_dirty_boxes[2u + i * 2u].xyz + vec3f(pad);
+    if all(pos >= bMin) && all(pos <= bMax) {
+      return true;
+    }
+  }
+  return false;
+}
 
 var<workgroup> wg_count: atomic<u32>;
 
@@ -470,7 +587,10 @@ fn gi_wrc_select(@builtin(local_invocation_index) lid: u32) {
         // so out-of-SDF-window probes do not starve active probes every frame.
         let cooldown = select(16u, 64u, isSolid);
         let inCooldown = coordMatches && !isValid && (metaFlags != 0u) && ageFrames < cooldown;
-        let isFresh = resetAll || !coordMatches || (!isValid && !inCooldown);
+        let spacing = select(gi_wrc_params.cfg.y, gi_wrc_params.cfg.x, level == 0u);
+        let nominalPos = (vec3f(targetCoord) + vec3f(0.5)) * spacing;
+        let inDirtyBox = gi_wrc_hits_dirty_box(nominalPos, spacing * 1.5);
+        let isFresh = resetAll || inDirtyBox || !coordMatches || (!isValid && !inCooldown);
 
         let markTag = gi_wrc_marks[slot];
         let isMarkedRecent = markTag != 0u && frameTag >= markTag && (frameTag - markTag) <= 5u;
@@ -478,8 +598,8 @@ fn gi_wrc_select(@builtin(local_invocation_index) lid: u32) {
 
         var take = false;
         if tier == 0u {
-          // Tier 0: freshly marked by visible screen probes -> trace immediately!
-          take = isFresh && isMarkedRecent;
+          // Tier 0: dirty-box invalidated probes or freshly marked visible probes -> trace immediately!
+          take = inDirtyBox || (isFresh && isMarkedRecent);
         } else if tier == 1u {
           // Tier 1: proactive 360-degree inner L0 sphere pre-warm (within ~7 m of camera).
           take = isFresh && !isMarkedRecent && level == 0u && dist2 <= 12;
@@ -655,7 +775,7 @@ fn gi_wrc_update(
     var prevDist = GI_WRC_DIST_UNKNOWN;
     if !isFresh {
       let atlasOrigin = gi_wrc_atlas_origin(slot);
-      let pv = textureLoad(gi_wrc_atlas_read, atlasOrigin + vec2i(i32(ox), i32(oy)), 0);
+      let pv = textureLoad(gi_wrc_atlas_read, atlasOrigin + vec2i(i32(ox) + GI_WRC_OCT_BORDER, i32(oy) + GI_WRC_OCT_BORDER), 0);
       if pv.a >= 0.0 {
         prevRad = max(pv.rgb, vec3f(0.0));
         prevDist = pv.a;
@@ -756,9 +876,10 @@ ${WRC_COMMON_WGSL}
 @group(0) @binding(3) var<storage, read_write> gi_wrc_meta: array<GiWrcMeta>;
 @group(0) @binding(4) var gi_wrc_atlas_write: texture_storage_2d<rgba16float, write>;
 
-@compute @workgroup_size(64)
+@compute @workgroup_size(10, 10)
 fn gi_wrc_commit(
   @builtin(workgroup_id) wgId: vec3u,
+  @builtin(local_invocation_id) localId: vec3u,
   @builtin(local_invocation_index) lid: u32
 ) {
   let qIdx = wgId.x;
@@ -770,13 +891,15 @@ fn gi_wrc_commit(
   if slot >= arrayLength(&gi_wrc_meta) {
     return;
   }
-  let ox = i32(lid & 7u);
-  let oy = i32(lid >> 3u);
-  let packed = gi_wrc_staging[qIdx * 64u + lid];
+  let tx = i32(localId.x);
+  let ty = i32(localId.y);
+  let srcCell = gi_wrc_oct_border_src(tx, ty);
+  let cellIdx = u32(srcCell.y) * GI_WRC_OCT_SIZE + u32(srcCell.x);
+  let packed = gi_wrc_staging[qIdx * 64u + cellIdx];
   let rg = unpack2x16float(packed.x);
   let bd = unpack2x16float(packed.y);
   let atlasOrigin = gi_wrc_atlas_origin(slot);
-  textureStore(gi_wrc_atlas_write, atlasOrigin + vec2i(ox, oy), vec4f(rg.x, rg.y, bd.x, bd.y));
+  textureStore(gi_wrc_atlas_write, atlasOrigin + vec2i(tx, ty), vec4f(rg.x, rg.y, bd.x, bd.y));
   if lid == 0u {
     gi_wrc_meta[slot] = gi_wrc_staging_meta[qIdx];
   }

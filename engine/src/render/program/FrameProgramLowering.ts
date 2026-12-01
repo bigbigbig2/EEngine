@@ -1429,6 +1429,27 @@ function compileSceneGraph(
           )
         )
       : null;
+  if (request.globalIllumination !== undefined && !request.bootstrapShading) {
+    const giCap = graph.withStage("global-illumination", "GI/captureLit", () =>
+      graph.add("GI/capture previous lit color", nativeFrame, (data, resources) => {
+        const frame = data.bindings;
+        const texture = (id: ResourceId): GPUTexture => {
+          const value = resources.get(id) as GPUTexture & { gpu_texture?: GPUTexture };
+          return value.gpu_texture ?? value;
+        };
+        frame.gi!.owner.encodeCaptureLit(frame.gi!, {
+          litColor: texture(nativeHdr),
+          depth: texture(result.frame.depth),
+          preExposure: resources.get(gpuPreviousExposure) as GPUBuffer,
+          camera: frame.view.gpu_camera_state.buffer,
+        });
+      })
+    );
+    giCap.read(nativeHdr);
+    giCap.read(result.frame.depth);
+    giCap.read(gpuPreviousExposure);
+    giCap.read(cameraBuffer);
+  }
   let reflectedHdr = nativeHdr;
   let reflectionDiagnostic = -1;
   let reflectionState = -1;

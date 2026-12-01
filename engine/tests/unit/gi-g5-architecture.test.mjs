@@ -87,12 +87,16 @@ test("G6-P Pass 1/2A/3A/3B/5A/5B WGSL contracts & layout:auto Group 1 exact stat
   assert.doesNotMatch(pxEntry, /gi_world_radiance\(/);
   assert.doesNotMatch(pxEntry, /gi_surface_cache_read_material|gi_surface_cache_read_geometry|gi_surface_cache_sun/);
 
-  const pxSpat = giPixelSpatialFilterWgsl();
-  assert.match(pxSpat, /fn gi_pixel_spatial_filter\(/);
-  assert.match(pxSpat, /var<workgroup> wg_px_meta: array<vec4f, 100>;/);
-  assert.match(pxSpat, /let nbrSlots = array<u32, 4>/);
-  assert.match(pxSpat, /GI_PROBE_INTERNAL_INV_SCALE/);
-  assert.doesNotMatch(pxSpat, /let lumW =/);
+  const pxSpat1 = giPixelSpatialFilterWgsl(1, false);
+  const pxSpat2 = giPixelSpatialFilterWgsl(2, true);
+  assert.match(pxSpat1, /fn gi_pixel_spatial_filter\(/);
+  assert.match(pxSpat1, /let stepI = 1;/);
+  assert.match(pxSpat1, /gi_out_moments/);
+  assert.match(pxSpat1, /let phiLum = max\(4\.0 \* sigmaLum, cLum \* 0\.35\) \+ 1e-4;/);
+  assert.match(pxSpat1, /let lumW =/);
+  assert.match(pxSpat2, /let stepI = 2;/);
+  assert.match(pxSpat2, /gi_out_meta/);
+  assert.match(pxSpat2, /GI_PROBE_INTERNAL_INV_SCALE/);
 
   const probeShS2 = giScreenProbeShSpatialWgsl(2);
   assert.match(probeShS2, /fn gi_screen_probe_sh_spatial\(/);
@@ -221,8 +225,11 @@ test("G6-P GiScreenProbes mock-GPU lifecycle: 9 passes (no À-Trous), div=4/2 ou
     "GI/screen oct spatial sh",
     "GI/screen probe sh spatial s2",
     "GI/screen probe sh spatial s3",
+    "GI/world brick sh inject",
+    "GI/world brick sh resolve",
     "GI/pixel temporal resolve",
-    "GI/pixel spatial filter",
+    "GI/pixel spatial atrous s1",
+    "GI/pixel spatial atrous s2",
   ]);
   assert.deepEqual(g1BindingSets, [[0, 1, 4, 6]]);
 
