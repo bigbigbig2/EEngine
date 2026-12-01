@@ -1484,10 +1484,15 @@ fn gi_probe_coplanar_ok(coord: vec2i, grid: vec2i, cPos: vec3f, cN: vec3f, cDept
     return 0.0;
   }
   let relD = abs(m.b - cDepth) / max(cDepth, 0.1);
-  if relD > 0.12 {
+  if relD > 0.32 {
     return 0.0;
   }
-  let planeDist = abs(dot(g.positionDepth.xyz - cPos, cN));
+  let deltaP = g.positionDepth.xyz - cPos;
+  let worldDist = length(deltaP);
+  if worldDist > max(1.2, cDepth * 0.40) {
+    return 0.0;
+  }
+  let planeDist = abs(dot(deltaP, cN));
   if planeDist > maxPlane {
     return 0.0;
   }
@@ -1693,9 +1698,15 @@ fn gi_pixel_temporal_resolve(@builtin(global_invocation_id) id: vec3u) {
     }
   }
 
-  // Nearest 3x3 ring fallback if 2x2 missed (e.g. thin pillar / doorframe).
+  // Nearest 3x3 ring fallback if 2x2 missed (e.g. thin pillar / doorframe / curved molding).
   if curW <= 1e-4 {
     let pCenter = clamp(vec2i(round(pGridF)), vec2i(0), probeGrid - vec2i(1));
+    var curve_r = vec4f(0.0);
+    var curve_g = vec4f(0.0);
+    var curve_b = vec4f(0.0);
+    var curveSky = 0.0;
+    var curveConf = 0.0;
+    var curveW = 0.0;
     for (var dy = -1; dy <= 1; dy++) {
       for (var dx = -1; dx <= 1; dx++) {
         let at = pCenter + vec2i(dx, dy);
@@ -1711,7 +1722,7 @@ fn gi_pixel_temporal_resolve(@builtin(global_invocation_id) id: vec3u) {
           continue;
         }
         let nDot = dot(gi_probe_oct_decode(pm.xy), geoN);
-        if nDot < 0.65 {
+        if nDot < 0.15 {
           continue;
         }
         let raw1 = textureLoad(gi_probe_sh1, at, 0);
@@ -1719,15 +1730,39 @@ fn gi_pixel_temporal_resolve(@builtin(global_invocation_id) id: vec3u) {
         if skyConf.y <= 1e-4 {
           continue;
         }
-        let w = exp(-relD * 18.0) * pow(nDot, 4.0) * max(skyConf.y, 0.05);
         let raw0 = textureLoad(gi_probe_sh0, at, 0);
-        cur_r += vec4f(unpack2x16float(raw0.x), unpack2x16float(raw0.y)) * w;
-        cur_g += vec4f(unpack2x16float(raw0.z), unpack2x16float(raw0.w)) * w;
-        cur_b += vec4f(unpack2x16float(raw1.x), unpack2x16float(raw1.y)) * w;
-        curSky += skyConf.x * w;
-        curConf += skyConf.y * w;
-        curW += w;
+        let pr = vec4f(unpack2x16float(raw0.x), unpack2x16float(raw0.y));
+        let pg = vec4f(unpack2x16float(raw0.z), unpack2x16float(raw0.w));
+        let pb = vec4f(unpack2x16float(raw1.x), unpack2x16float(raw1.y));
+        if nDot >= 0.65 {
+          let w = exp(-relD * 18.0) * pow(nDot, 4.0) * max(skyConf.y, 0.05);
+          cur_r += pr * w;
+          cur_g += pg * w;
+          cur_b += pb * w;
+          curSky += skyConf.x * w;
+          curConf += skyConf.y * w;
+          curW += w;
+        } else {
+          // Same-depth curved-molding fallback (0.15 <= nDot < 0.65): rejects perpendicular walls
+          // (0.0), opposite faces (-1.0), and far silhouettes (relD > 0.14) while preventing black
+          // specks on curved column capitals & carved stone reliefs.
+          let cw = exp(-relD * 22.0) * pow(nDot, 2.0) * max(skyConf.y, 0.05);
+          curve_r += pr * cw;
+          curve_g += pg * cw;
+          curve_b += pb * cw;
+          curveSky += skyConf.x * cw;
+          curveConf += skyConf.y * cw;
+          curveW += cw;
+        }
       }
+    }
+    if curW <= 1e-4 && curveW > 1e-4 {
+      cur_r = curve_r;
+      cur_g = curve_g;
+      cur_b = curve_b;
+      curSky = curveSky;
+      curConf = curveConf * 0.65;
+      curW = curveW;
     }
   }
 

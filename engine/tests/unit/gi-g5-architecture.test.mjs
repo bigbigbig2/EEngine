@@ -96,7 +96,7 @@ test("G6-P Pass 1/2A/3A/3B/5A/5B WGSL contracts & layout:auto Group 1 exact stat
 
   const probeShS2 = giScreenProbeShSpatialWgsl(2);
   assert.match(probeShS2, /fn gi_screen_probe_sh_spatial\(/);
-  assert.match(probeShS2, /let planeDist = abs\(dot\(g\.positionDepth\.xyz - cPos, cN\)\);/);
+  assert.match(probeShS2, /let planeDist = abs\(dot\(deltaP, cN\)\);/);
   assert.match(probeShS2, /for \(var m = 1; m < stepI; m\+\+\)/);
 });
 
