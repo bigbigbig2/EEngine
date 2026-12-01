@@ -64,7 +64,7 @@ export const GI_SURFACE_CACHE_U_CELLS = 4096;
 export const GI_SURFACE_CACHE_UPDATE_WINDOW = GI_SURFACE_CACHE_U_CELLS;
 export const GI_SURFACE_CACHE_WORKGROUP = 64;
 export const GI_SURFACE_CACHE_SENTINEL = 0xffffffff;
-/** 1/N_max running-average cap for E_ind accumulation (design §3.2 "更新", "1 / min(n+1, N_max)"). */
+/** 1/N_max running-average cap for E_ind accumulation (R2 QMC bounce ray per update -> up to 32 rays). */
 export const GI_SURFACE_CACHE_N_MAX = 32;
 /** Fixed sliding-average weight for V_sun while its epoch matches (design does not give an
  * exact value; chosen consistent with the screen probe's own history alpha, design §3.3). */
@@ -487,19 +487,19 @@ fn gi_world_radiance(p: vec3f, n: vec3f) -> GiWorldRadianceResult {
       atomicOr(&gi_surface_cache_life[located.slot], GI_SURFACE_CACHE_QUERIED_BIT);
     }
   }
+  let distance = length(p - gi_surface_cache_world.referenceCamera.xyz);
+  let ratio = max(distance, GI_SURFACE_CACHE_D0) / GI_SURFACE_CACHE_D0;
+  let baseLod = u32(clamp(floor(log2(ratio)), 0.0, 4.0));
+  let baseAxis = gi_surface_cache_axis(n);
   if readySlot < 0 {
     // Camera moved across a 4/8/16 m LOD boundary: target cell was just created or is still
     // pending birth/update. Borrow converged radiance from adjacent LOD (coarser first, then
-    // finer) without creating extra cells so 4-spp probes never suffer ray-dropout blotches.
-    let distance = length(p - gi_surface_cache_world.referenceCamera.xyz);
-    let ratio = max(distance, GI_SURFACE_CACHE_D0) / GI_SURFACE_CACHE_D0;
-    let lod = u32(clamp(floor(log2(ratio)), 0.0, 4.0));
-    let axis = gi_surface_cache_axis(n);
-    if lod < 4u {
-      readySlot = gi_surface_cache_find_ready_at_lod(p, axis, lod + 1u);
+    // finer) without creating extra cells so probes never suffer ray-dropout blotches.
+    if baseLod < 4u {
+      readySlot = gi_surface_cache_find_ready_at_lod(p, baseAxis, baseLod + 1u);
     }
-    if readySlot < 0 && lod > 0u {
-      readySlot = gi_surface_cache_find_ready_at_lod(p, axis, lod - 1u);
+    if readySlot < 0 && baseLod > 0u {
+      readySlot = gi_surface_cache_find_ready_at_lod(p, baseAxis, baseLod - 1u);
     }
   }
   if readySlot < 0 {
@@ -524,11 +524,8 @@ struct GiWorldIrradianceResult {
   ready: bool,
 }
 
-/** Pure read-only lookup of a READY cell at an explicit LOD (zero atomic writes, safe for
- * high-rate pixel-level disocclusion resolve without contending on cache life words). */
-fn gi_surface_cache_find_ready_readonly_at_lod(p: vec3f, axis: u32, lod: u32) -> i32 {
-  let s = GI_SURFACE_CACHE_S0 * exp2(f32(lod));
-  let cell = vec3i(floor(p / s));
+/** Pure read-only lookup of a READY cell by integer cell coordinates (zero atomic writes). */
+fn gi_surface_cache_find_ready_readonly_cell(cell: vec3i, axis: u32, lod: u32) -> i32 {
   let seed = gi_surface_cache_seed(cell, axis, lod);
   let checksum = gi_surface_cache_checksum(seed);
   let primary = seed % GI_SURFACE_CACHE_CAPACITY;
@@ -549,9 +546,70 @@ fn gi_surface_cache_find_ready_readonly_at_lod(p: vec3f, axis: u32, lod: u32) ->
   return -1;
 }
 
-/** G5 Anchor A2 read-only receiver irradiance entry: queries converged world-space indirect
- * + local diffuse irradiance (D = (E_ind + E_loc) / PI) for primary disoccluded pixels and
- * thin-geometry edges where screen probes have no valid history, with +-1 LOD fallback. */
+/** Pure read-only lookup of a READY cell at an explicit LOD (zero atomic writes, safe for
+ * high-rate pixel-level disocclusion resolve without contending on cache life words). */
+fn gi_surface_cache_find_ready_readonly_at_lod(p: vec3f, axis: u32, lod: u32) -> i32 {
+  let s = GI_SURFACE_CACHE_S0 * exp2(f32(lod));
+  let cell = vec3i(floor(p / s));
+  return gi_surface_cache_find_ready_readonly_cell(cell, axis, lod);
+}
+
+/** Read-only 2x2 tangent-plane bilinear interpolation of converged indirect irradiance
+ * (E_ind, excluding direct E_loc which NativeSurface shades directly) at an explicit LOD. */
+fn gi_surface_cache_sample_indirect_readonly_at_lod(p: vec3f, axis: u32, lod: u32) -> vec4f {
+  let s = GI_SURFACE_CACHE_S0 * exp2(f32(lod));
+  let posCell = p / s;
+  let baseCell = vec3i(floor(posCell));
+  let nAxis = axis >> 1u;
+  var uAxis = 0u;
+  var vAxis = 2u;
+  if nAxis == 0u {
+    uAxis = 1u;
+    vAxis = 2u;
+  } else if nAxis == 1u {
+    uAxis = 0u;
+    vAxis = 2u;
+  } else {
+    uAxis = 0u;
+    vAxis = 1u;
+  }
+  let uF = posCell[uAxis] - 0.5;
+  let vF = posCell[vAxis] - 0.5;
+  let u0 = i32(floor(uF));
+  let v0 = i32(floor(vF));
+  let fu = uF - f32(u0);
+  let fv = vF - f32(v0);
+
+  var acc = vec3f(0.0);
+  var wSum = 0.0;
+  for (var dv = 0; dv <= 1; dv++) {
+    for (var du = 0; du <= 1; du++) {
+      var c = baseCell;
+      c[uAxis] = u0 + du;
+      c[vAxis] = v0 + dv;
+      let slot = gi_surface_cache_find_ready_readonly_cell(c, axis, lod);
+      if slot < 0 {
+        continue;
+      }
+      let ind = gi_surface_cache_read_indirect(u32(slot));
+      if ind.w < 1.0 {
+        continue;
+      }
+      let bw = select(1.0 - fu, fu, du == 1) * select(1.0 - fv, fv, dv == 1);
+      let w = max(bw, 0.02);
+      acc += max(ind.xyz, vec3f(0.0)) * w;
+      wSum += w;
+    }
+  }
+  if wSum > 1e-4 {
+    return vec4f(acc / wSum, 1.0);
+  }
+  return vec4f(0.0);
+}
+
+/** G5 Anchor A2 read-only receiver irradiance entry: queries bilinearly-filtered world-space
+ * indirect diffuse irradiance (D = E_ind / PI) for primary disoccluded pixels and thin edges
+ * where screen probes lack valid coverage, with +-1 LOD fallback and zero direct-light double-count. */
 fn gi_world_irradiance(p: vec3f, n: vec3f) -> GiWorldIrradianceResult {
   var result: GiWorldIrradianceResult;
   result.diffuse = vec3f(0.0);
@@ -560,23 +618,17 @@ fn gi_world_irradiance(p: vec3f, n: vec3f) -> GiWorldIrradianceResult {
   let ratio = max(distance, GI_SURFACE_CACHE_D0) / GI_SURFACE_CACHE_D0;
   let lod = u32(clamp(floor(log2(ratio)), 0.0, 4.0));
   let axis = gi_surface_cache_axis(n);
-  var readySlot = gi_surface_cache_find_ready_readonly_at_lod(p, axis, lod);
-  if readySlot < 0 && lod < 4u {
-    readySlot = gi_surface_cache_find_ready_readonly_at_lod(p, axis, lod + 1u);
+  var sampled = gi_surface_cache_sample_indirect_readonly_at_lod(p, axis, lod);
+  if sampled.w < 0.5 && lod < 4u {
+    sampled = gi_surface_cache_sample_indirect_readonly_at_lod(p, axis, lod + 1u);
   }
-  if readySlot < 0 && lod > 0u {
-    readySlot = gi_surface_cache_find_ready_readonly_at_lod(p, axis, lod - 1u);
+  if sampled.w < 0.5 && lod > 0u {
+    sampled = gi_surface_cache_sample_indirect_readonly_at_lod(p, axis, lod - 1u);
   }
-  if readySlot < 0 {
+  if sampled.w < 0.5 {
     return result;
   }
-  let slot = u32(readySlot);
-  let indirect = gi_surface_cache_read_indirect(slot);
-  let localIrr = gi_surface_cache_read_local(slot);
-  if indirect.w < 1.0 && localIrr.w < 1.0 {
-    return result;
-  }
-  result.diffuse = max(indirect.xyz + localIrr.xyz, vec3f(0.0)) * (1.0 / GI_SURFACE_CACHE_PI);
+  result.diffuse = sampled.xyz * (1.0 / GI_SURFACE_CACHE_PI);
   result.ready = true;
   return result;
 }
@@ -759,7 +811,8 @@ fn gi_surface_cache_decay(@builtin(global_invocation_id) id: vec3u) {
           staleSun = false;
         }
       }
-      if isPending || queried || windowed || staleSun {
+      let needsWarmup = nextState == GI_SURFACE_CACHE_STATE_READY && gi_surface_cache_read_indirect(i).w < 6.0;
+      if isPending || queried || needsWarmup || windowed || staleSun {
         let slot = atomicAdd(&gi_surface_cache_counters[1], 1u);
         if slot < GI_SURFACE_CACHE_U_CELLS { gi_surface_cache_update_queue[slot] = i; }
       }
@@ -810,6 +863,26 @@ fn gi_surface_cache_birth_apply(@builtin(global_invocation_id) id: vec3u) {
     } else {
       let material = gi_surface_cache_birth_materials[i];
       gi_surface_cache_write_material(cellIndex, material.diffuse.rgb, material.emission.rgb);
+      // Seed newborn cell E_ind from an adjacent converged LOD (+1 coarser first, then -1 finer)
+      // so walking across 4 m / 8 m LOD boundaries does not cold-start fresh cells at black.
+      let existingInd = gi_surface_cache_read_indirect(cellIndex);
+      if existingInd.w < 1.0 {
+        let geometry = gi_surface_cache_read_geometry(cellIndex);
+        let distance = length(geometry.position - gi_surface_cache_world.referenceCamera.xyz);
+        let ratio = max(distance, GI_SURFACE_CACHE_D0) / GI_SURFACE_CACHE_D0;
+        let lod = u32(clamp(floor(log2(ratio)), 0.0, 4.0));
+        let axis = gi_surface_cache_axis(geometry.normal);
+        var seedInd = vec4f(0.0);
+        if lod < 4u {
+          seedInd = gi_surface_cache_sample_indirect_readonly_at_lod(geometry.position, axis, lod + 1u);
+        }
+        if seedInd.w < 0.5 && lod > 0u {
+          seedInd = gi_surface_cache_sample_indirect_readonly_at_lod(geometry.position, axis, lod - 1u);
+        }
+        if seedInd.w >= 0.5 {
+          gi_surface_cache_write_indirect(cellIndex, seedInd.xyz, 2.0);
+        }
+      }
       gi_surface_cache_set_state(cellIndex, GI_SURFACE_CACHE_STATE_PENDING, true);
     }
   } else {
@@ -901,7 +974,13 @@ fn gi_surface_cache_update_trace(@builtin(global_invocation_id) id: vec3u) {
   }
 
   let seed = cellIndex * 9781u + gi_surface_cache_frame_control.frameIndex * 6271u;
-  let bounceDirection = gi_surface_cache_cosine_sample(geometry.normal, gi_surface_cache_hash2(seed));
+  // R2 quasi-Monte-Carlo low-discrepancy cosine-hemisphere bounce ray per cell update:
+  // driven strictly by frameIndex so unready/UNKNOWN hits never stall a cell on one direction,
+  // uniformly stratifying the hemisphere at single-ray cost (eliminating dark-wall blotches).
+  let cellBase = gi_surface_cache_hash2((cellIndex * 2654435761u) ^ 0x9e3779b9u);
+  let seqIdx = f32(gi_surface_cache_frame_control.frameIndex & 0x3fffffu);
+  let xi0 = fract(cellBase + seqIdx * vec2f(0.7548776662, 0.5698402910));
+  let bounceDirection = gi_surface_cache_cosine_sample(geometry.normal, xi0);
   let bounceHit = gi_world_trace(origin, bounceDirection, GI_SURFACE_CACHE_RAY_T_MAX);
   if bounceHit.kind == ${0}u {
     let radiance = gi_world_radiance(bounceHit.position, bounceHit.normal);

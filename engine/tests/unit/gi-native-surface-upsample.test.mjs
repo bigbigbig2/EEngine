@@ -7,10 +7,9 @@ import { compileAppearanceGraph } from "../../.test-dist/material/AppearanceGrap
 import { lowerNativeMaterial } from "../../.test-dist/shaders/native/native_material.js";
 import { nativeSurfaceDescriptor } from "../../.test-dist/shaders/native/native_surface.js";
 import {
-  giScreenProbePlaceWgsl,
-  giScreenProbePrefilterWgsl,
-  giScreenProbeProjectTemporalWgsl,
-  giScreenProbeSpatialFilterWgsl
+  giScreenProbeOctSpatialShWgsl,
+  giScreenProbeOctTemporalWgsl,
+  giScreenProbePlaceWgsl
 } from "../../.test-dist/shaders/gi/gi_screen_probe.js";
 import { physicalGroundSunIrradiance } from "../../.test-dist/render/environment/PhysicalEnvironmentState.js";
 
@@ -58,27 +57,21 @@ test("native_gi_sample requires resolved probes and one geometry gate for biline
   assert.match(shader, /let visibility = smoothstep\(0\.06, 0\.30, raw_vis\) \* raw_vis;/);
 });
 
-test("gi_screen_probe shaders include jitter-stable placement, scale-invariant firefly clamping, stride-1 bootstrap, and à-trous occluder check", () => {
+test("gi_screen_probe shaders include jitter-stable placement, octahedral history retirement, and parallax back-projection leak guard", () => {
   const place = giScreenProbePlaceWgsl();
   assert.match(place, /fn gi_probe_surface_smooth\(/);
   assert.match(place, /!gi_probe_surface_smooth\(primary, ext, receiver\)/);
 
-  const prefilter = giScreenProbePrefilterWgsl();
-  assert.match(prefilter, /for \(var dy = -1; dy <= 1; dy\+\+\)/);
-  assert.match(prefilter, /let lumCap = max\(meanLum \* 6\.0, 1e-3\);/);
-  assert.match(prefilter, /let clampSky = useClamp && meanSky < 0\.08;/);
+  const octTemp = giScreenProbeOctTemporalWgsl();
+  assert.match(octTemp, /let isStatic = all\(abs\(prevPx - curPxF\) < vec2f\(0\.75\)\);/);
+  assert.match(octTemp, /else if hasPrev && lightingResponseStage != 1u/);
+  assert.match(octTemp, /let rem = wg_prev_hist \* 0\.75 - 1\.0;/);
+  assert.match(octTemp, /let maxLum = 24\.0 \* GI_PROBE_INTERNAL_SCALE;/);
 
-  const temporal = giScreenProbeProjectTemporalWgsl();
-  assert.match(temporal, /if all\(abs\(pGridF - vec2f\(id\.xy\)\) < vec2f\(0\.04\)\)/);
-  assert.match(temporal, /let stride = select\(2, 1, passIdx == 0\);/);
-  assert.match(temporal, /if prevLum > 1e-4 && curLum > prevLum \* 4\.0/);
-  assert.match(temporal, /else if hasPrev && lightingResponseStage != 1u/);
-  assert.match(temporal, /let remainingHistory = prevHist \* 0\.75 - 1\.0;/);
-
-  const spatial = giScreenProbeSpatialFilterWgsl(2, false);
-  assert.match(spatial, /if isNeighbor && GI_ATROUS_STEP >= 2/);
-  assert.match(spatial, /midMeta\.b < min\(cDepth, m\.b\) \* 0\.90/);
-  assert.match(spatial, /textureStore\(gi_out_meta, center, vec4f\(cMeta\.xyz, 0\.0\)\);/);
+  const octSpatial = giScreenProbeOctSpatialShWgsl();
+  assert.match(octSpatial, /let planeDist = abs\(dot\(nPos - cPos, cN\)\);/);
+  assert.match(octSpatial, /if fcLen <= 0\.03 \|\| dot\(fromCenter, cN\) <= 0\.0/);
+  assert.match(octSpatial, /textureStore\(gi_out_meta, probeCoord, vec4f\(wg_center_meta\.xyz, 0\.0\)\);/);
 });
 
 test("VSM receiver plane gradient clamps grazing slopes to [-8, 8] while preserving [8, 4] oracle and edge-on=0", () => {
@@ -112,19 +105,17 @@ test("G4a bilateral rough specular, SDF overflow UNKNOWN, relaxed same-depth cre
   assert.match(nsSrc, /var best_crease_w = 0\.0;/, "8-ring must keep depth-guarded crease fallback");
 
   const spSrc = readFileSync(new URL("../../src/shaders/gi/gi_screen_probe.ts", import.meta.url), "utf8");
-  assert.match(spSrc, /\(lumSum - maxLum\)/, "prefilter must exclude single brightest outlier");
-  assert.match(spSrc, /let maxRel = select\(0\.15, 0\.22, nDot >= 0\.85\);/, "temporal reprojection must preserve grazing coplanar walls");
+  assert.match(spSrc, /let maxRel = select\(0\.14, 0\.22, nd >= 0\.85\);/, "oct temporal reprojection must preserve grazing coplanar walls");
 });
 
-test("GI pipeline motion fixes: Surface Cache cross-LOD fallback, Pass 3C bootstrap cap=4, Pass 3A partial-ray attenuation", () => {
+test("GI pipeline motion fixes: Surface Cache cross-LOD fallback and G6-P octahedral coverage confidence", () => {
   const scSrc = readFileSync(new URL("../../src/shaders/gi/gi_surface_cache.ts", import.meta.url), "utf8");
   assert.match(scSrc, /fn gi_surface_cache_find_ready_at_lod\(/, "Surface Cache must support read-only adjacent LOD fallback");
-  assert.match(scSrc, /gi_surface_cache_find_ready_at_lod\(p, axis, lod \+ 1u\)/);
-  assert.match(scSrc, /gi_surface_cache_find_ready_at_lod\(p, axis, lod - 1u\)/);
+  assert.match(scSrc, /gi_surface_cache_find_ready_at_lod\(p, baseAxis, baseLod \+ 1u\)/);
+  assert.match(scSrc, /gi_surface_cache_find_ready_at_lod\(p, baseAxis, baseLod - 1u\)/);
 
   const spSrc = readFileSync(new URL("../../src/shaders/gi/gi_screen_probe.ts", import.meta.url), "utf8");
-  assert.match(spSrc, /prevHist = min\(bMaxHist, 4\.0\);/, "disocclusion bootstrap must cap history to 4 frames to avoid pillar smearing");
-  assert.match(spSrc, /let validFrac = rawValidFrac \* rawValidFrac;/, "partial-ray probes must downweight confidence in prefilter");
+  assert.match(spSrc, /let coverage = saturate\(omegaSum \/ 6\.28318530718\);/, "oct spatial SH must weight confidence by hemisphere solid-angle coverage");
 });
 
 test("GI vacuum-bar fix: Pass 1 uses majority coplanar vote (no 1-sample foreground hijack) and NativeSurface bridges 2-tile thin occluders", () => {

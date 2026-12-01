@@ -67,6 +67,7 @@ interface Snapshot {
   readonly vsmFilter: VsmFilterMode;
   readonly ambientOcclusion: AmbientOcclusionConsumer;
   readonly revision: number;
+  readonly giContentRevision: number;
   readonly publication: GpuNativeMaterialPublication;
   readonly sources: readonly NativeMaterialPublicationSource[];
   readonly bindings: readonly NativeMaterialBindings[];
@@ -178,6 +179,7 @@ export class GpuNativeMaterialScene {
     };
   }
   private nextRevision = 1;
+  private giContentVersion = 1;
   private dirty = true;
   private reflections: SssrProfile = "off";
   private vsmFilter: VsmFilterMode = "stable-pcf";
@@ -253,6 +255,7 @@ export class GpuNativeMaterialScene {
     }
     try {
       const changed = () => {
+        this.giContentVersion++;
         this.dirty = true;
       };
       for (const source of materialSources)
@@ -541,6 +544,12 @@ export class GpuNativeMaterialScene {
   get giConsumed(): boolean {
     const snapshot = this.prepared ?? this.candidate ?? this.active;
     return snapshot !== null && !snapshot.bootstrap;
+  }
+
+  /** Revision that advances only on authored material content changes or bootstrap->full
+   * upgrade, ignoring consumer-only toggles (debug view, AO, VSM, SSSR, clouds). */
+  get giContentRevision(): number {
+    return this.active?.giContentRevision ?? 0;
   }
 
   get reflectionProfile(): SssrProfile {
@@ -1150,6 +1159,7 @@ export class GpuNativeMaterialScene {
     return {
       bootstrap,
       revision: this.nextRevision++,
+      giContentRevision: this.giContentVersion * 2 + (bootstrap ? 0 : 1),
       surfaceDiagnostic: this.surfaceDiagnostic,
       clouds: this.clouds,
       localLights: this.localLights,

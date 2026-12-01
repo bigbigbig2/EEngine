@@ -252,6 +252,15 @@ export class GiSurfaceCache extends GiGpuOwner {
   private readonly birthMaterials: GPUBuffer;
   private readonly staging: GPUBuffer;
   private readonly exactTrace: GiExactTrace;
+  private readonly emptyGroup: GPUBindGroup;
+  private readonly cacheGroup1: GPUBindGroup;
+  private readonly g3DecaySlots: readonly GPUBindGroup[];
+  private readonly g3Birth: GPUBindGroup;
+  private readonly worldUniformBuf = new ArrayBuffer(48);
+  private readonly worldUniformF32 = new Float32Array(this.worldUniformBuf);
+  private readonly worldUniformU32 = new Uint32Array(this.worldUniformBuf);
+  private readonly decayControlScratch = new Uint32Array(4);
+  private readonly frameControlScratch = new Uint32Array(4);
   private pipelinesByPhysical: Map<boolean, OwnerPipelines> | null = null;
   private clampPipeline: GPUComputePipeline | null = null;
   private resetLocalPipeline: GPUComputePipeline | null = null;
@@ -289,14 +298,51 @@ export class GiSurfaceCache extends GiGpuOwner {
       this.birthQueue = this.allocate("birth queue", GI_SURFACE_CACHE_N_BIRTH * 4, storage);
       this.updateQueue = this.allocate("update queue", GI_SURFACE_CACHE_U_CELLS * 4, storage);
       this.counters = this.allocate("decay counters", 16, storage);
-      // 8 x 256 B aligned slots so transient lighting-response sub-steps inside one command
+      // 12 x 256 B aligned slots so transient lighting-response sub-steps inside one command
       // encoder never overwrite each other's uniform bindings (zero steady-state overhead).
-      this.decayControl = this.allocate("decay control", 8 * 256, uniform);
-      this.frameControl = this.allocate("frame control", 8 * 256, uniform);
+      this.decayControl = this.allocate("decay control", 12 * 256, uniform);
+      this.frameControl = this.allocate("frame control", 12 * 256, uniform);
       this.birthRaysBuffer = this.allocate("birth rays", GI_SURFACE_CACHE_N_BIRTH * GI_SCENE_RAY_BYTES, storage);
       this.birthHits = this.allocate("birth hits", GI_SURFACE_CACHE_N_BIRTH * GI_SCENE_HIT_BYTES, storage);
       this.birthMaterials = this.allocate("birth materials", GI_SURFACE_CACHE_N_BIRTH * GI_SCENE_MATERIAL_BYTES, storage);
       this.staging = this.allocate("update staging", GI_SURFACE_CACHE_U_CELLS * 32, storage);
+
+      const layouts = sharedBufferLayouts(device);
+      this.emptyGroup = device.createBindGroup({ label: "GI surface cache empty", layout: layouts.empty, entries: [] });
+      this.cacheGroup1 = device.createBindGroup({
+        label: "GI surface cache group 1",
+        layout: layouts.group1,
+        entries: [this.keys, this.life, this.geometry, this.material, this.indirect, this.sun, this.worldUniform, this.local]
+          .map((buffer, binding) => ({ binding, resource: { buffer } })),
+      });
+      const decaySlots: GPUBindGroup[] = [];
+      for (let sub = 0; sub < 12; sub++) {
+        decaySlots.push(
+          device.createBindGroup({
+            label: `GI surface cache decay g3 (${sub})`,
+            layout: layouts.group3Decay,
+            entries: [
+              { binding: 0, resource: { buffer: this.birthQueue } },
+              { binding: 1, resource: { buffer: this.updateQueue } },
+              { binding: 2, resource: { buffer: this.counters } },
+              { binding: 3, resource: { buffer: this.decayControl, offset: sub * 256, size: 16 } },
+              { binding: 10, resource: { buffer: this.dirtyBoxesBuffer } },
+            ],
+          })
+        );
+      }
+      this.g3DecaySlots = decaySlots;
+      this.g3Birth = device.createBindGroup({
+        label: "GI surface cache birth g3",
+        layout: layouts.group3Birth,
+        entries: [
+          { binding: 0, resource: { buffer: this.birthQueue } },
+          { binding: 4, resource: { buffer: this.birthRaysBuffer } },
+          { binding: 6, resource: { buffer: this.birthHits } },
+          { binding: 7, resource: { buffer: this.birthMaterials } },
+          { binding: 11, resource: { buffer: this.dynamicMaskBuffer } },
+        ],
+      });
     } catch (error) {
       this.destroy();
       throw error;
@@ -368,16 +414,10 @@ export class GiSurfaceCache extends GiGpuOwner {
   invalidateEnvironment(command: GPUCommandContext): void {
     if (this.clampPipeline === null) return; // not compiled yet; next environment change retries
     this.observe(command);
-    const group = this.device.createBindGroup({ layout: this.clampPipeline.getBindGroupLayout(1), entries:
-      [this.keys, this.life, this.geometry, this.material, this.indirect, this.sun, this.worldUniform, this.local]
-        .map((buffer, binding) => ({ binding, resource: { buffer } })) });
     const pass = command.gpu_encoder.beginComputePass({ label: "GI surface cache clamp indirect" });
     pass.setPipeline(this.clampPipeline);
-    // Explicit pipeline layout declares an (empty) group 0 placeholder alongside group 1
-    // (see `compileClamp`'s doc comment): WebGPU still requires a bind group set at every
-    // declared index, so an empty one goes at 0.
-    pass.setBindGroup(0, this.device.createBindGroup({ layout: this.clampPipeline.getBindGroupLayout(0), entries: [] }));
-    pass.setBindGroup(1, group);
+    pass.setBindGroup(0, this.emptyGroup);
+    pass.setBindGroup(1, this.cacheGroup1);
     pass.dispatchWorkgroups(DECAY_GROUPS);
     pass.end();
     this.environmentClamps++;
@@ -387,22 +427,13 @@ export class GiSurfaceCache extends GiGpuOwner {
   invalidateLocalLightsFull(command: GPUCommandContext): void {
     if (this.resetLocalPipeline === null) return;
     this.observe(command);
-    const group = this.device.createBindGroup({ layout: this.resetLocalPipeline.getBindGroupLayout(1), entries:
-      [this.keys, this.life, this.geometry, this.material, this.indirect, this.sun, this.worldUniform, this.local]
-        .map((buffer, binding) => ({ binding, resource: { buffer } })) });
     const pass = command.gpu_encoder.beginComputePass({ label: "GI surface cache reset local lights" });
     pass.setPipeline(this.resetLocalPipeline);
-    pass.setBindGroup(0, this.device.createBindGroup({ layout: this.resetLocalPipeline.getBindGroupLayout(0), entries: [] }));
-    pass.setBindGroup(1, group);
+    pass.setBindGroup(0, this.emptyGroup);
+    pass.setBindGroup(1, this.cacheGroup1);
     pass.dispatchWorkgroups(DECAY_GROUPS);
     pass.end();
     this.localLightResets++;
-  }
-
-  private group1(pipeline: GPUComputePipeline): GPUBindGroup {
-    return this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(1), entries:
-      [this.keys, this.life, this.geometry, this.material, this.indirect, this.sun, this.worldUniform, this.local]
-        .map((buffer, binding) => ({ binding, resource: { buffer } })) });
   }
 
   private environmentGroup(pipeline: GPUComputePipeline, input: GiSurfaceCacheStepInput): GPUBindGroup {
@@ -435,34 +466,40 @@ export class GiSurfaceCache extends GiGpuOwner {
       return;
     }
     this.observe(command);
-    this.device.queue.writeBuffer(this.worldUniform, 0, new Float32Array([
-      input.sunDirection[0], input.sunDirection[1], input.sunDirection[2], 0,
-      input.sunIrradiance[0], input.sunIrradiance[1], input.sunIrradiance[2], 0,
-      input.referenceCamera[0], input.referenceCamera[1], input.referenceCamera[2],
-    ]));
-    // referenceCamera.w carries bitcast(sunEpoch) as a u32; write it as a separate u32 view
-    // over the same bytes rather than as a float (a plain float write would round/misencode it).
-    this.device.queue.writeBuffer(this.worldUniform, 44, new Uint32Array([input.sunEpoch]));
+    const wf = this.worldUniformF32;
+    wf[0] = input.sunDirection[0];
+    wf[1] = input.sunDirection[1];
+    wf[2] = input.sunDirection[2];
+    wf[3] = 0;
+    wf[4] = input.sunIrradiance[0];
+    wf[5] = input.sunIrradiance[1];
+    wf[6] = input.sunIrradiance[2];
+    wf[7] = 0;
+    wf[8] = input.referenceCamera[0];
+    wf[9] = input.referenceCamera[1];
+    wf[10] = input.referenceCamera[2];
+    // referenceCamera.w carries bitcast(sunEpoch) as a u32.
+    this.worldUniformU32[11] = input.sunEpoch >>> 0;
+    this.device.queue.writeBuffer(this.worldUniform, 0, this.worldUniformBuf);
     const dirtyCount = this.pendingDirtyBoxCount;
     this.pendingDirtyBoxCount = 0;
     const respCode = typeof input.lightingResponse === "number" ? input.lightingResponse : (input.lightingResponse ? 1 : 0);
-    const totalSubSteps = respCode === 1 ? 8 : respCode === 2 ? 4 : 1;
+    const totalSubSteps = respCode === 1 ? 12 : respCode === 2 ? 6 : 1;
     for (let sub = 0; sub < totalSubSteps; sub++) {
       const windowSize = sub === 0 ? GI_SURFACE_CACHE_UPDATE_WINDOW : GI_SURFACE_CACHE_CAPACITY;
-      this.device.queue.writeBuffer(
-        this.decayControl,
-        sub * 256,
-        new Uint32Array([this.cursor, windowSize, sub === 0 ? dirtyCount : 0, sub === 0 ? 0 : 1])
-      );
-      this.device.queue.writeBuffer(
-        this.frameControl,
-        sub * 256,
-        new Uint32Array([((input.frameIndex + sub * 10007) >>> 0), respCode, 0, 0])
-      );
+      this.decayControlScratch[0] = this.cursor;
+      this.decayControlScratch[1] = windowSize;
+      this.decayControlScratch[2] = sub === 0 ? dirtyCount : 0;
+      this.decayControlScratch[3] = sub === 0 ? 0 : 1;
+      this.device.queue.writeBuffer(this.decayControl, sub * 256, this.decayControlScratch);
+      this.frameControlScratch[0] = (input.frameIndex + sub * 10007) >>> 0;
+      this.frameControlScratch[1] = respCode;
+      this.frameControlScratch[2] = 0;
+      this.frameControlScratch[3] = 0;
+      this.device.queue.writeBuffer(this.frameControl, sub * 256, this.frameControlScratch);
       this.cursor = (this.cursor + GI_SURFACE_CACHE_UPDATE_WINDOW) % GI_SURFACE_CACHE_CAPACITY;
     }
 
-    const emptyGroup = this.device.createBindGroup({ layout: pipelines.decay.getBindGroupLayout(0), entries: [] });
     const traceResources = input.worldSdf.tracingResources;
     const worldTraceGroup = this.device.createBindGroup({ layout: pipelines.updateTrace.getBindGroupLayout(0), entries: [
       { binding: 0, resource: { buffer: traceResources.fineTable } },
@@ -476,28 +513,7 @@ export class GiSurfaceCache extends GiGpuOwner {
     const lightRecords = input.lightGrid?.records ?? this.emptyLightRecords;
     const lightGridData = input.lightGrid?.gridData ?? this.emptyLightGridData;
 
-    const makeG3Decay = (sub: number) =>
-      this.device.createBindGroup({
-        layout: pipelines.decay.getBindGroupLayout(3),
-        entries: [
-          { binding: 0, resource: { buffer: this.birthQueue } },
-          { binding: 1, resource: { buffer: this.updateQueue } },
-          { binding: 2, resource: { buffer: this.counters } },
-          { binding: 3, resource: { buffer: this.decayControl, offset: sub * 256, size: 16 } },
-          { binding: 10, resource: { buffer: this.dirtyBoxesBuffer } },
-        ],
-      });
-    const g3Decay0 = makeG3Decay(0);
-    const g3Birth = this.device.createBindGroup({
-      layout: pipelines.birthApply.getBindGroupLayout(3),
-      entries: [
-        { binding: 0, resource: { buffer: this.birthQueue } },
-        { binding: 4, resource: { buffer: this.birthRaysBuffer } },
-        { binding: 6, resource: { buffer: this.birthHits } },
-        { binding: 7, resource: { buffer: this.birthMaterials } },
-        { binding: 11, resource: { buffer: this.dynamicMaskBuffer } },
-      ],
-    });
+    const g3Decay0 = this.g3DecaySlots[0]!;
     const makeG3Update = (sub: number) =>
       this.device.createBindGroup({
         layout: pipelines.updateTrace.getBindGroupLayout(3),
@@ -515,9 +531,9 @@ export class GiSurfaceCache extends GiGpuOwner {
     const dispatchDecay = (pipeline: GPUComputePipeline, label: string, groupCount: number, scopeId: number, g3 = g3Decay0): void => {
       const pass = command.beginComputePass({ label }, scopeId);
       pass.setPipeline(pipeline);
-      pass.setBindGroup(0, emptyGroup);
-      pass.setBindGroup(1, this.group1(pipeline));
-      pass.setBindGroup(2, emptyGroup);
+      pass.setBindGroup(0, this.emptyGroup);
+      pass.setBindGroup(1, this.cacheGroup1);
+      pass.setBindGroup(2, this.emptyGroup);
       pass.setBindGroup(3, g3);
       pass.dispatchWorkgroups(groupCount);
       pass.end();
@@ -525,10 +541,10 @@ export class GiSurfaceCache extends GiGpuOwner {
     const dispatchBirth = (pipeline: GPUComputePipeline, label: string, groupCount: number, scopeId: number): void => {
       const pass = command.beginComputePass({ label }, scopeId);
       pass.setPipeline(pipeline);
-      pass.setBindGroup(0, emptyGroup);
-      pass.setBindGroup(1, this.group1(pipeline));
-      pass.setBindGroup(2, emptyGroup);
-      pass.setBindGroup(3, g3Birth);
+      pass.setBindGroup(0, this.emptyGroup);
+      pass.setBindGroup(1, this.cacheGroup1);
+      pass.setBindGroup(2, this.emptyGroup);
+      pass.setBindGroup(3, this.g3Birth);
       pass.dispatchWorkgroups(groupCount);
       pass.end();
     };
@@ -536,7 +552,7 @@ export class GiSurfaceCache extends GiGpuOwner {
       const pass = command.beginComputePass({ label }, scopeId);
       pass.setPipeline(pipeline);
       pass.setBindGroup(0, worldTraceGroup);
-      pass.setBindGroup(1, this.group1(pipeline));
+      pass.setBindGroup(1, this.cacheGroup1);
       pass.setBindGroup(2, envGroup);
       pass.setBindGroup(3, g3);
       pass.dispatchWorkgroups(groupCount);
@@ -561,7 +577,7 @@ export class GiSurfaceCache extends GiGpuOwner {
     // Extra transient update sub-steps only during a lighting event response window so
     // multi-bounce cells across the whole scene converge well within 3.0 s (zero steady cost).
     for (let sub = 1; sub < totalSubSteps; sub++) {
-      const g3d = makeG3Decay(sub);
+      const g3d = this.g3DecaySlots[sub]!;
       const g3u = makeG3Update(sub);
       dispatchDecay(pipelines.resetQueues, "GI surface cache reset queues (response)", RESET_GROUPS, 318, g3d);
       dispatchDecay(pipelines.decay, "GI surface cache select (response)", DECAY_GROUPS, 319, g3d);

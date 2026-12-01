@@ -328,7 +328,11 @@ export class GiWorldSdf {
       const previous = this.previousOrigin[level];
       if (previous === null || previous[0] !== origin[0] || previous[1] !== origin[1] || previous[2] !== origin[2]) {
         const target = level === 0 ? fineNew : coarseNew;
+        const localTable = level === 0 ? this.fineTableLocal : this.coarseTableLocal;
         for (const coord of giWorldSdfScrollRequests(previous, origin, GI_WORLD_SDF_TABLE_DIM)) {
+          // Immediately clear wrapped ring slots to UNKNOWN so newly scrolled-in pages still
+          // queued in backlog never alias onto stale SDF geometry on the opposite window edge.
+          localTable[giWorldSdfRingSlot(coord, GI_WORLD_SDF_TABLE_DIM)] = GI_WORLD_SDF_PAGE_UNKNOWN;
           target.push({ coord, level });
         }
         this.previousOrigin = level === 0 ? [origin, this.previousOrigin[1]] : [this.previousOrigin[0], origin];
@@ -357,7 +361,10 @@ export class GiWorldSdf {
       return;
     }
 
-    const batch = this.backlog.splice(0, GI_WORLD_SDF_B_COMPOSE);
+    // Full B_COMPOSE (512) during initial cold-start streaming for fast startup (~0.14 s);
+    // pace steady-state walking scroll to 128 tiles/frame to eliminate P95 compose spikes.
+    const composeBudget = this.initialComposeDone ? Math.min(GI_WORLD_SDF_B_COMPOSE, 128) : GI_WORLD_SDF_B_COMPOSE;
+    const batch = this.backlog.splice(0, composeBudget);
     const words = new Uint32Array(batch.length * GI_WORLD_SDF_REQUEST_WORDS);
     const table = [this.fineTableLocal, this.coarseTableLocal] as const;
     for (const [at, request] of batch.entries()) {

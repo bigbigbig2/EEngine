@@ -315,33 +315,46 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
   );
   let base = vec2i(floor(grid));
   let fraction = grid - floor(grid);
+  // Nearest-corner 3-tap barycentric triangle: exact C0 linear interpolation on flat surfaces
+  // (weights 0.50 / 0.25 / 0.25 for half-res output) with 25% less SH bandwidth than 2x2.
+  let nx = select(0, 1, fraction.x >= 0.5);
+  let ny = select(0, 1, fraction.y >= 0.5);
+  let dx = abs(fraction.x - f32(nx));
+  let dy = abs(fraction.y - f32(ny));
+  let corners = array<vec2i, 3>(
+    vec2i(nx, ny),
+    vec2i(1 - nx, ny),
+    vec2i(nx, 1 - ny)
+  );
+  let tri_weights = array<f32, 3>(
+    max(1.0 - dx - dy, 0.01),
+    max(dx, 0.01),
+    max(dy, 0.01)
+  );
   var sh_r = vec4f(0.0);
   var sh_g = vec4f(0.0);
   var sh_b = vec4f(0.0);
   var vis = vec4f(0.0);
   var total = 0.0;
-  for (var y = 0; y <= 1; y++) {
-    for (var x = 0; x <= 1; x++) {
-      let at = clamp(base + vec2i(x, y), vec2i(0), size - vec2i(1));
-      // Prune first using lightweight binding 19 (8 B); skip 32 B SH reads on rejected probes.
-      let bilinear = select(1.0 - fraction.x, fraction.x, x == 1) * select(1.0 - fraction.y, fraction.y, y == 1);
-      let weight = max(bilinear, 0.01) * native_gi_geometry_weight(textureLoad(native_gi_meta, at, 0), view_depth, guide_normal, has_normal);
-      if weight < 1e-4 {
-        continue;
-      }
-      let raw0 = textureLoad(native_gi_sh0, at, 0);
-      let raw1 = textureLoad(native_gi_sh1, at, 0);
-      let p_r = vec4f(unpack2x16float(raw0.x), unpack2x16float(raw0.y));
-      let p_g = vec4f(unpack2x16float(raw0.z), unpack2x16float(raw0.w));
-      let p_b = vec4f(unpack2x16float(raw1.x), unpack2x16float(raw1.y));
-      let sky_conf = unpack2x16float(raw1.z);
-      let react_flags = unpack2x16float(raw1.w);
-      sh_r += p_r * weight;
-      sh_g += p_g * weight;
-      sh_b += p_b * weight;
-      vis += vec4f(sky_conf.x, react_flags.x, react_flags.y, sky_conf.y) * weight;
-      total += weight;
+  for (var c = 0u; c < 3u; c++) {
+    let at = clamp(base + corners[c], vec2i(0), size - vec2i(1));
+    // Prune first using lightweight binding 19 (8 B); skip 32 B SH reads on rejected probes.
+    let weight = tri_weights[c] * native_gi_geometry_weight(textureLoad(native_gi_meta, at, 0), view_depth, guide_normal, has_normal);
+    if weight < 1e-4 {
+      continue;
     }
+    let raw0 = textureLoad(native_gi_sh0, at, 0);
+    let raw1 = textureLoad(native_gi_sh1, at, 0);
+    let p_r = vec4f(unpack2x16float(raw0.x), unpack2x16float(raw0.y));
+    let p_g = vec4f(unpack2x16float(raw0.z), unpack2x16float(raw0.w));
+    let p_b = vec4f(unpack2x16float(raw1.x), unpack2x16float(raw1.y));
+    let sky_conf = unpack2x16float(raw1.z);
+    let react_flags = unpack2x16float(raw1.w);
+    sh_r += p_r * weight;
+    sh_g += p_g * weight;
+    sh_b += p_b * weight;
+    vis += vec4f(sky_conf.x, react_flags.x, react_flags.y, sky_conf.y) * weight;
+    total += weight;
   }
   if total >= 1e-4 {
     let inv = 1.0 / total;
@@ -375,24 +388,27 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
         best_weight = weight;
         best_at = at;
       }
-      // Same-depth crease fallback (rel <= 0.25, nDot >= 0.05): prevents 90-degree pillar
+      // Same-depth crease fallback (rel <= 0.25, rawDot >= -0.05): prevents 90-degree pillar
       // capitals & carved reliefs from popping to pitch-black (valid=0) during camera motion
-      // while still strictly rejecting far background probes across depth silhouettes.
+      // while strictly rejecting opposite faces (dot = -1) and far background silhouettes.
       if best_weight <= 0.0 {
         let pm = textureLoad(native_gi_meta, at, 0);
         if pm.a > 0.0 && pm.b > 0.0 {
-        let rel = abs(pm.b - view_depth) / max(view_depth, 1e-3);
-        if rel <= 0.25 {
-          var nd = 1.0;
-          if has_normal {
-            nd = max(dot(native_gi_oct_decode(pm.xy), guide_normal), 0.0);
+          let rel = abs(pm.b - view_depth) / max(view_depth, 1e-3);
+          if rel <= 0.25 {
+            var raw_nd = 1.0;
+            if has_normal {
+              raw_nd = dot(native_gi_oct_decode(pm.xy), guide_normal);
+            }
+            if raw_nd >= -0.05 {
+              let nd = max(raw_nd, 0.0);
+              let cw = ring_w * exp(-rel * 12.0) * (0.05 + 0.95 * nd);
+              if cw > best_crease_w {
+                best_crease_w = cw;
+                best_crease_at = at;
+              }
+            }
           }
-          let cw = ring_w * exp(-rel * 12.0) * (0.05 + 0.95 * nd);
-          if cw > best_crease_w {
-            best_crease_w = cw;
-            best_crease_at = at;
-          }
-        }
         }
       }
     }

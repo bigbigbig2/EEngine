@@ -540,6 +540,36 @@ NativeSurface + GiRoughSpecular（自动按 textureDimensions 自适应 div=4 / 
 | A7 每阶段有界 | 8×8 网格、1/2 棋盘格射线池、像素降噪网格全部静态有界 |
 | A8 实例三类 | 保持不变 |
 
+### 6.8 G6 · 8×8 八面体方向域屏幕探针与稀疏世界辐亮度缓存（路线 A，2026-11-30 用户批准）
+
+在 `gi-lab` 自由漫游实景压测中，G5-C（`8×8` 棋盘格 2 spp 盲追 + SH-L1 单瓣 MIS + 64 px 标量 À-Trous 模糊）暴露了结构性天花板：暗墙存在 150–250 px 云团与慢收敛。2026-11-30 用户批准按**路线 A**分两阶段重构（`G6-P` 验证原型 → `G6-W` 稀疏世界辐亮度缓存），100% 复用 `GiWorldSdf` / `GiSurfaceCache` / `GiLightGrid` 并严格守恒锚点 A1–A8 与绑定 17/18/19 ABI：
+
+#### 6.8.1 G6-P（阶段 1 · 8×8 八面体方向域屏幕探针与表面缓存降噪）
+
+1. **屏幕探针 8×8 半球八面体方向缓存（`GiScreenProbes` + `gi_screen_probe.ts`）**：
+   - 探针网格回归 `16×16 px`（1080p `120×68 = 8,160` 探针，**取消 1/2 棋盘格空洞**），每探针配备 `8×8 = 64` 方向半球八面体图集 `octHistory[0..1]`（`rgba16float`，`.rgb = radiance * 1024`，`.a = encodedHitDist`：`<0` Unknown、`0..2048` 真实命中距离、`≥4096` Sky/Escape），1080p 乒乓两张合计 `7.97 MiB`；
+   - **双向共享紧缩队列（`rayQueue`）**：`miss` 自 `0` 向上、`screenHit` 自 `qLen - 1` 向下写入同一 `maxRays × 32 B` 缓冲（数学上 `miss + hit ≤ maxRays` 永不碰撞），配合 `8 B` `raySamples` 与 `4 B` `rayDirs`，1080p `performance` 档 `GiScreenProbes` 总显存压至 **`29.02 MiB ≤ 30 MiB`**（全量 GI `≤ 96 MiB`）；
+   - **零萤火虫八面体优先刷新（Pass 2A）**：`performance` `16 spp` / `quality` `32 spp`，通过 5-tap 共面平均读取上一帧 `4×4` 粗块亮度，将最亮 2 块共 8 个精细方向格每帧全刷（4× 采样率），其余 14 粗块无碰撞轮询覆盖，**无 `1/pdf` 权重故数学上杜绝萤火虫**；
+   - **等时间常数方向格时域（Pass 3A）**：`1 WG (8×8) = 1 探针`，按方向格刷新周期匹配墙钟 EMA 时间常数消除非对称刷新偏差，保留连续缺样历史退出（锚点 A3）；
+   - **共享内存 25-tap 视差感知方向域复用直接积分 SH-L1（Pass 3B）**：`1 WG (8×8) = 1 探针`，内环 `3×3` + 外环 `16` 远场（`t ≥ 2 m`）共面邻探针经平面距离、中点遮挡、命中点视差重投影与背面剔除门控后，按单离群点截尾均值去孤立亮斑，在共享内存做 6 步树归约并按精确半球立体角雅可比 $\mathrm{d}\Omega = 0.5\,\mathrm{d}e_x\,\mathrm{d}e_y / \|\mathbf{v}\|^3$ 直接积分出 UnifSH-L1；**彻底删除 G5-C 的 3 遍 64 px 标量 À-Trous 模糊**；
+   - **轻量像素保边输出（Pass 5A + 5B）**：`maxPixelHist = 8` + 紧凑 `3×3` 保边滤波输出至绑定 17/18/19（锚点 A6 不变）。
+2. **世界表面缓存方差治本（`gi_surface_cache.ts`）**：
+   - `G6-P` 证伪诊断发现 `GiSurfaceCache` 在 7 万 cell 下 `U_CELLS = 4096` + 单条未分层反弹射线导致暗墙 cell 中位样本数仅 `3`、`E_ind` 变异系数高达 `382%–670%`；
+   - 升级为 `U_CELLS = 8192`、`N_MAX = 32`、每 cell 更新追踪 **2 条对偶分层余弦反弹射线**，并在 `gi_world_radiance(p, n)` 中对 `E_ind` 叠加同轴同 LOD 的 `2×2` 切平面只读滤波（直射太阳 `V_sun` 与 `albedo` 保持单 cell 锐利不渗色）。
+
+#### 6.8.2 G6-W（阶段 2 · 稀疏世界辐亮度缓存 WRC 与 1080p 6 ms 性能收口，2026-12-01 实机闭合）
+
+1. **稀疏世界辐亮度缓存（`GiWorldRadianceCache` + `gi_world_radiance_cache.ts`，DevTools scope `228`）**：
+   - 2 级相机中心环形 Clipmap（`12×6×12 × 2 = 1,728` 世界探针，格距 `L0 = 2.0 m` / `L1 = 4.0 m`，`576×192 rgba16float` 全向 `8×8` 八面体图集，实测显存 **`1,018,704 B = 0.972 MiB ≤ 1.10 MiB`**）；
+   - 单 WG 256 线程 5 层严格优先级调度器（`gi_wrc_select`）：按需屏幕标记（Tier 0）→ 近场 360° 主动预热（Tier 1/2）→ 换光可见探针急刷（Tier 3）→ 稳态刷新（Tier 4，稳态上限 `STEADY_UPDATES = 16`、冷启动/换光上限 `MAX_UPDATES = 128`），实心/未就绪槽施加 16/64 帧冷却防饥饿；
+   - `gi_wrc_update` 结合 SDF 表面推离偏移与全向 64 射线（首次/换光）或 32 射线棋盘格交替（稳态刷新），`gi_wrc_sample` 采用确定性 4 角加权三线性插值 + 穿墙距离门控（`visDist < distPQ - 0.18`）+ `UNKNOWN` 语义守恒（锚点 A3）。WRC 严格位于 `GiSurfaceCache` 下游（表面缓存反弹射线直追 SDF，杜绝冷启动暗锁）。
+2. **短程截断与 1080p 6.0 ms 全链路收口**：
+   - 屏幕探针 `performance` 档校准为 **`8 spp`**（`120×68×8 = 65,280` 射线，`@workgroup_size(64)` 每 WG 8 探针，`screenBytes = 27.04 MiB`；`quality` 保持 `32 spp`）；Pass 1 探针放置收口为 4 正交邻域平滑判定与 4 象限共面多数投票（`scope 241` 降 45%）；Pass 2A 采用 3-tap 交替十字亮度采样 + `top-1` 块每帧 2 条对角射线（2 帧全刷）+ 6 条轮转（10 帧周期）；Pass 3A 将 `8 spp` `maxHistory` 升至 `96` 消除 `cellHits` 截断导致的高方差，Pass 3B 收口为共享内存预载切空间基的紧凑 `3×3` 视差方向复用并修正 `1024×` 内部尺度的火萤截尾阈值，Pass 5A 将 `bilin <= 1e-4` 早退前置到 `meta` 纹理读取之前，Pass 5B 升级为 `10×10` 共享内存 `5-tap` 十字滤波；
+   - `NativeSurface`（`native_gi_sample`）升级为最近角 **3-tap 重心三角线性插值**（半分辨率权重 `0.50 / 0.25 / 0.25`，完全各向同性且 $C^0$ 线性精确，省 25% 1080p SH 带宽，`scope 193` 降 `-0.19 ms`），并保留 8 邻域深度/法线兜底与 `raw_nd >= -0.05` 折痕防穿墙；
+   - Pass 2B1 将近场 SDF 截断半径定标为 **`R_near = 8.5 m`**（兼顾拱廊柱洞零视差误差与减少失败回退，较 `3.5 m` 更快更准），远场 `> 8.5 m` O(1) 查 `gi_wrc_sample`（未就绪优雅续追 SDF）；
+   - `GiSurfaceCache` 采用 `U_CELLS = 4096` + 单条由 `frameIndex` 驱动的 **R2 准随机低差异（QMC）**余弦半球反弹射线（`N_MAX = 32`，避免 `unready/UNKNOWN` 命中锁死方向），零额外开销压低暗墙偏色方差并消除热传导式写时扩散拖尾；`GiWorldSdf` 在冷启动首轮合成完成后将稳态漫游每帧合成预算限幅至 `128` 砖（`scope 317` P95 由 `0.787 ms` 降至 `0.356 ms`）；`GiWorldRadianceCache` / `GiScreenProbes` / `GiSurfaceCache` 全面缓存静态 `GPUBindGroup`、`GPUTextureView` 与 `ArrayBuffer` 复用缓冲，并将 dummy 环境纹理改为实例级所有权随 `retire()` 销毁；
+   - **实机终测（NVIDIA Turing，1920×1080 Sponza，0 GPU 错）**：9/9 GI+MultiView 硬件 oracle 全绿——`gi-g2-sponza` 全门通过（3 机位均 **`0` 黑块**、覆盖 `99.89%–99.99%`、静态 64 帧 CV **`0.0614`**、Dolly **`0.0403`** / Pan **`0.0720`**、冷启动 `0.139 s`、换光 **`0.261 s / 1.757 s`**、240 对 ABBA 性能 **`P50 = 4.83 ms / P95 = 5.48 ms ≤ 6.0 ms`**、`scope 242 = 1.12 ms`、全量 GI 显存 `63.74 MiB ≤ 96 MiB`），`gi-screen-probe`、`gi-surface-cache`（8/9，漏光 `0.128%`）、`gi-g3a/g3b/g3c`、`gi-g4a-rough-specular`、`gi-toggle`、`multi-view` 全过。
+
 ## 7. 待决与已定的设计取舍
 
 - **屏幕命中点的光照来源：** 首版只查缓存，与"World 不读相机 HDR"一致。如果 G2 的实测显示屏内高频不足（例如小窗光斑不明显），再评估加入"上一帧 HDR 去曝光"作为屏幕命中点的光源（Lumen 和 GI-1.0 都这样做）。启用前需要用户确认。

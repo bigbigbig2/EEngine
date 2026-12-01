@@ -7,8 +7,10 @@ import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js"
 import { Color } from "../../.test-dist/core/Color.js";
 import { decodeFloat16, encodeFloat16 } from "../../.test-dist/core/Float16.js";
 import {
-  GI_SCREEN_PROBE_GEOMETRY_BYTES, GI_SCREEN_PROBE_PARAMS_BYTES, GI_SCREEN_PROBE_TILE,
-  giScreenProbeOctEncode, giScreenProbeProjectTemporalWgsl, giScreenProbeSpatialFilterWgsl
+  GI_OCT_DIST_SKY_THRESHOLD,
+  GI_SCREEN_PROBE_GEOMETRY_BYTES, GI_SCREEN_PROBE_OCT_SIZE, GI_SCREEN_PROBE_PARAMS_BYTES,
+  GI_SCREEN_PROBE_RAY_DIR_BYTES, GI_SCREEN_PROBE_RAY_SAMPLE_BYTES, GI_SCREEN_PROBE_TILE,
+  giScreenProbeOctEncode, giScreenProbeOctSpatialShWgsl, giScreenProbeOctTemporalWgsl
 } from "../../.test-dist/shaders/gi/gi_screen_probe.js";
 import { evaluationImageKernels } from "./texture-fixture.mjs";
 import { boxMesh, constantEnvironment } from "./reference/gi-scene-reference.mjs";
@@ -140,10 +142,10 @@ async function readTexture2D(device, tex, format) {
 
 async function checkProbeHistoryRetirement(device) {
   const resources = [];
-  const makeTexture = (format) => {
+  const makeTexture = (format, size = [1, 1]) => {
     const texture = device.createTexture({
       label: `GI history fixture ${format}`,
-      size: [1, 1],
+      size,
       format,
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING |
         GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC
@@ -156,29 +158,59 @@ async function checkProbeHistoryRetirement(device) {
     resources.push(buffer);
     return buffer;
   };
-  const write = (texture, data) => device.queue.writeTexture({ texture }, data, { bytesPerRow: data.byteLength }, [1, 1]);
+  const write = (texture, data, size = [1, 1]) => device.queue.writeTexture(
+    { texture },
+    data,
+    { bytesPerRow: size[0] * (data.byteLength / (size[0] * size[1])) },
+    size
+  );
   const makePipeline = (entryPoint, code) => device.createComputePipeline({
     label: entryPoint, layout: "auto", compute: { entryPoint, module: device.createShaderModule({ label: entryPoint, code }) }
   });
-  const channel = (value, upper = 0) => (encodeFloat16(value) | (encodeFloat16(upper) << 16)) >>> 0;
+  const pack2 = (lo, hi) => (encodeFloat16(lo) | (encodeFloat16(hi) << 16)) >>> 0;
   try {
+    const spp = 16;
+    const octSize = GI_SCREEN_PROBE_OCT_SIZE;
     const params = makeBuffer(GI_SCREEN_PROBE_PARAMS_BYTES, GPUBufferUsage.UNIFORM);
     const geometry = makeBuffer(GI_SCREEN_PROBE_GEOMETRY_BYTES, GPUBufferUsage.STORAGE);
-    const current = [makeTexture("rgba32uint"), makeTexture("rgba32uint")];
-    const history = Array.from({ length: 2 }, () => [makeTexture("rgba32uint"), makeTexture("rgba32uint")]);
+    const raySamples = makeBuffer(spp * GI_SCREEN_PROBE_RAY_SAMPLE_BYTES, GPUBufferUsage.STORAGE);
+    const rayDirs = makeBuffer(spp * GI_SCREEN_PROBE_RAY_DIR_BYTES, GPUBufferUsage.STORAGE);
+    const octHistory = [makeTexture("rgba16float", [octSize, octSize]), makeTexture("rgba16float", [octSize, octSize])];
+    const ageHistory = [makeTexture("r32uint"), makeTexture("r32uint")];
     const meta = makeTexture("rgba16float");
     const output = [makeTexture("rgba32uint"), makeTexture("rgba32uint"), makeTexture("rgba16float")];
+
     const paramsData = new ArrayBuffer(GI_SCREEN_PROBE_PARAMS_BYTES);
-    new Uint32Array(paramsData).set([16, 16, 1, 1, 16, 4, 0, 1, 0, 0, 0, 64, 1, 1, 0, 0]);
+    new Uint32Array(paramsData).set([16, 16, 1, 1, 16, spp, 0, 1, 0, 0, 0, 24, 1, 1, 0, 0]);
     new Float32Array(paramsData, 64).set([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
     device.queue.writeBuffer(params, 0, paramsData);
     device.queue.writeBuffer(geometry, 0, new Float32Array([0.0625, -0.0625, 0, 1, 0, 0, 1, 1]));
     write(meta, new Uint16Array([0, 0, encodeFloat16(1), encodeFloat16(1)]));
-    write(history[0][0], new Uint32Array([channel(1024), 0, channel(1024), 0]));
-    write(history[0][1], new Uint32Array([channel(1024), 0, channel(0, 1), channel(0, 1)]));
 
-    const temporal = makePipeline("gi_screen_probe_project_temporal", giScreenProbeProjectTemporalWgsl());
-    const spatial = makePipeline("gi_screen_probe_spatial_filter", giScreenProbeSpatialFilterWgsl());
+    // Seed octHistory[0] with constant radiance 2.0 (internal 2048.0 -> UnifSH L0 = 1024.0) at hitDist = 2.0 m
+    const initOct = new Uint16Array(octSize * octSize * 4);
+    for (let i = 0; i < octSize * octSize; i++) {
+      initOct[i * 4] = encodeFloat16(2048);
+      initOct[i * 4 + 1] = encodeFloat16(2048);
+      initOct[i * 4 + 2] = encodeFloat16(2048);
+      initOct[i * 4 + 3] = encodeFloat16(2);
+    }
+    write(octHistory[0], initOct, [octSize, octSize]);
+    write(ageHistory[0], new Uint32Array([pack2(24, 0)]));
+
+    // Unresolved rays (valid flag set, sample = unknown -1.0)
+    const dirs = new Uint32Array(spp);
+    const unknownSamples = new Uint32Array(spp * 2);
+    for (let r = 0; r < spp; r++) {
+      dirs[r] = r | 64;
+      unknownSamples[r * 2] = 0;
+      unknownSamples[r * 2 + 1] = pack2(0, -1);
+    }
+    device.queue.writeBuffer(rayDirs, 0, dirs);
+    device.queue.writeBuffer(raySamples, 0, unknownSamples);
+
+    const octTemporal = makePipeline("gi_screen_probe_oct_temporal", giScreenProbeOctTemporalWgsl());
+    const octSpatialSh = makePipeline("gi_screen_probe_oct_spatial_sh", giScreenProbeOctSpatialShWgsl());
     const runPass = (commands, pipeline, bindings) => {
       const bindGroup = device.createBindGroup({
         layout: pipeline.getBindGroupLayout(0),
@@ -187,22 +219,23 @@ async function checkProbeHistoryRetirement(device) {
       const pass = commands.beginComputePass();
       pass.setPipeline(pipeline);
       pass.setBindGroup(0, bindGroup);
-      pass.dispatchWorkgroups(1);
+      pass.dispatchWorkgroups(1, 1);
       pass.end();
     };
     const step = (prev, count) => {
       const commands = device.createCommandEncoder();
       for (let frame = 0; frame < count; frame++) {
         const next = 1 - prev;
-        runPass(commands, temporal, [
-          { buffer: params }, { buffer: geometry }, ...current.map((texture) => texture.createView()),
-          ...history[prev].map((texture) => texture.createView()), meta.createView(),
-          ...history[next].map((texture) => texture.createView())
+        runPass(commands, octTemporal, [
+          { buffer: params }, { buffer: geometry }, { buffer: raySamples }, { buffer: rayDirs },
+          octHistory[prev].createView(), meta.createView(), ageHistory[prev].createView(),
+          octHistory[next].createView(), ageHistory[next].createView()
         ]);
         prev = next;
       }
-      runPass(commands, spatial, [
-        { buffer: params }, ...history[prev].map((texture) => texture.createView()), meta.createView(),
+      runPass(commands, octSpatialSh, [
+        { buffer: params }, { buffer: geometry },
+        octHistory[prev].createView(), meta.createView(), ageHistory[prev].createView(),
         ...output.map((texture) => texture.createView())
       ]);
       device.queue.submit([commands.finish()]);
@@ -211,13 +244,19 @@ async function checkProbeHistoryRetirement(device) {
     const read = async () => {
       const sh = new Uint32Array((await readTexture2D(device, output[0], "rgba32uint")).raw);
       const guide = new Uint16Array((await readTexture2D(device, output[2], "rgba16float")).raw);
-      return { radiance: decodeFloat16(sh[0] & 0xffff), depth: decodeFloat16(guide[2]), valid: decodeFloat16(guide[3]) };
+      return { radiance: decodeFloat16(sh[0] & 0xffff) / 1024, depth: decodeFloat16(guide[2]), valid: decodeFloat16(guide[3]) };
     };
     const heldIndex = step(0, 1);
     const held = await read();
-    const expiredIndex = step(heldIndex, 11);
+    const expiredIndex = step(heldIndex, 10);
     const expired = await read();
-    write(current[1], new Uint32Array([0, 0, channel(0, 1), 0]));
+    // Now supply valid zero-radiance (dark surface hit at dist=2m) rays
+    const darkSamples = new Uint32Array(spp * 2);
+    for (let r = 0; r < spp; r++) {
+      darkSamples[r * 2] = 0;
+      darkSamples[r * 2 + 1] = pack2(0, 2);
+    }
+    device.queue.writeBuffer(raySamples, 0, darkSamples);
     step(expiredIndex, 1);
     const resolvedDark = await read();
     assert.deepEqual(held, { radiance: 1, depth: 1, valid: 1 });
@@ -498,12 +537,11 @@ export async function runGiScreenProbeGpu() {
           else if (flag === 3) missReasons.towardCamera++;
         }
       }
-      const samples = await readBufferU32(device, screenRes.raySamples, screenRes.maxRays * 16);
-      const f32 = new Float32Array(samples.buffer);
+      const samples = await readBufferU32(device, screenRes.raySamples, screenRes.maxRays * GI_SCREEN_PROBE_RAY_SAMPLE_BYTES);
       for (let r = 0; r < screenRes.maxRays; r++) {
-        const status = f32[r * 4 + 3];
-        if (status > 1.5) skyHits++;
-        else if (status > 0.5) readyHits++;
+        const dist = decodeFloat16((samples[r * 2 + 1] >>> 16) & 0xffff);
+        if (dist >= GI_OCT_DIST_SKY_THRESHOLD) skyHits++;
+        else if (dist >= 0) readyHits++;
       }
     }
     assert.ok(totalScreenHits > 0, `expected screen hits > 0, got ${totalScreenHits}`);
