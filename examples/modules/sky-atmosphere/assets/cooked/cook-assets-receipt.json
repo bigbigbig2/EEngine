@@ -1,6 +1,6 @@
 {
   "identity": "60b43cd81bfb9afc68babaa0c2e0d23ea188599bbb9ceffcb5a363c1d834b81e",
-  "releaseId": "0d9c572d1c285a851fc0126e07fe898bd576c36fbe3ba1794ecbc14282a6f2a1",
+  "releaseId": "22b7af8b037b0fd9274fc4c7c45aa6199b8823149abf27c45cb2849be9646777",
   "sourceSha256": "0e1aa2d7e6ba05a2ad883de9a570fe2d63ce8026241b9df2978539d91bab14fd",
   "sourceTriangles": 18522,
   "sourceMeshes": 21,
@@ -10,8 +10,8 @@
   "cookMode": "fixed",
   "runtimeTextureEncoding": "Spark BC7/BC5/BC4, exact R8",
   "publication": {
-    "products": 69,
-    "files": 77,
-    "bytes": 105138
+    "products": 141,
+    "files": 128,
+    "bytes": 327670
   }
 }
