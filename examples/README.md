@@ -112,7 +112,7 @@ yarn build:sky      # 单个模块示例构建
 - Cook 产物按模型集中在 `.local/assets/<模型名>/`，不按 cook/cooked/metadata 拆分顶层目录，也不再写进示例源码目录。
 - 每个模型目录直接包含 `release.json`、`releases/`、`locators/`、`shards/` 等发布依赖；需要的 `scene-info.json` 放在同一目录。中间文件、进度和缓存收在该模型目录的 `.cook/` 中，不向浏览器开放。
 - 示例保留既有浏览器 URL，由 `lib/local-assets-plugin.mjs` 只读挂载对应模型目录；dev 支持 GET/HEAD 与字节 Range，静态构建核验并复制同一个 release 的完整闭包。不会开放整个 `.local`。
-- 当前模型目录包括 `dungeon`、`dungeon-playground`、`hello-hdr-gltf`、`sponza`、`xegtao-living-room`、`scgi-cornell-box`。AO 与 Dungeon 共享 `dungeon`，不重复 cook；Bistro 不属于本轮必需资产。
+- 当前模型目录包括 `dungeon`、`dungeon-playground`、`hello-hdr-gltf`、`sponza`、`xegtao-living-room`。AO 与 Dungeon 共享 `dungeon`，不重复 cook；GI Lab（`modules/gi-lab`，`npm run demo:gi`）为纯程序化示例无需 cook；Bistro 不属于本轮必需资产。
 - 完整 Zorah 使用 `zorah` 模型目录，独占 CAS 与运行记录位于 `.cook/`，不复制源模型；参见 [Zorah 示例](integrated/zorah-virtual-geometry/README.md)。历史 3.58 亿面测试包继续保留为独立基线，不作为完整示例输入。
 - 在 `examples/` 运行 `npm run assets:check` 检查本机发布包；缺失或旧格式时，恢复已验证的完整当前格式包，或用对应 `cook:*` / `prepare:*` 命令生成，不回退到旧 ABI。`cook:bistro` 和 `cook:bistro-smoke` 分别生成 Bistro 与小型 fixture 发布包。
 - 原始模型、HDR 与许可证仍放在已有源资产目录（包括 `.local/models/`）；纯程序化示例不需要额外 cook。Hello HDR GLTF 使用当前 `loadAssetRelease` 离线包；源 GLB 仅用于来源追溯和重新 cook，静态部署不复制源 GLB。

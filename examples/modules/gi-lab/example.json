@@ -1,0 +1,6 @@
+{
+  "id": "gi-lab",
+  "title": "GI Lab · Cornell & 动态全局光照",
+  "description": "程序化 Cornell 展厅与 GI 压测实验台：覆盖多反弹溢色、动态天窗与运动体局部失效（G3a）、暗室局部光与自发光（G3b）、粗糙镜面衔接（G4a）、细柱折角与薄墙漏光验证。",
+  "tags": ["module", "gi", "cornell", "lighting", "procedural", "diagnostics", "webgpu"]
+}

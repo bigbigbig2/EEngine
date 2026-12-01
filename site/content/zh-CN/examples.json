@@ -27,9 +27,9 @@
     "title": "Dungeon / 离线资产产品",
     "description": "完整离线地牢与程序化场地，包含几何流送、图片产品及各项渲染控制。"
   },
-  "scgi-cornell-box": {
-    "title": "SCGI / Cornell Box",
-    "description": "固定来源的 Cornell 场景，用于检查实验性的世界空间间接漫反射与最终合成。"
+  "gi-lab": {
+    "title": "GI Lab / Cornell & 动态全局光照",
+    "description": "程序化 Cornell 展厅与 GI 压测实验台，涵盖多反弹色溢、动态天窗与局部失效（G3a）、暗室局部光（G3b）、粗糙镜面衔接（G4a）及细柱薄墙检查。"
   },
   "hello-cube": {
     "title": "Hello Cube / 立方体",

@@ -47,6 +47,38 @@
     "source": "examples/modules/forest"
   },
   {
+    "id": "gi-cut-repro",
+    "title": "GI Camera-Cut Repro",
+    "description": "Procedural courtyard + arcade reproducing the Sponza atrium-to-arcade GI corruption after a camera cut. Features are toggled from the URL.",
+    "tags": [
+      "module",
+      "gi",
+      "repro",
+      "debug",
+      "webgpu"
+    ],
+    "kind": "module",
+    "route": "/modules/gi-cut-repro/index.html",
+    "source": "examples/modules/gi-cut-repro"
+  },
+  {
+    "id": "gi-lab",
+    "title": "GI Lab · Cornell & 动态全局光照",
+    "description": "程序化 Cornell 展厅与 GI 压测实验台：覆盖多反弹溢色、动态天窗与运动体局部失效（G3a）、暗室局部光与自发光（G3b）、粗糙镜面衔接（G4a）、细柱折角与薄墙漏光验证。",
+    "tags": [
+      "module",
+      "gi",
+      "cornell",
+      "lighting",
+      "procedural",
+      "diagnostics",
+      "webgpu"
+    ],
+    "kind": "module",
+    "route": "/modules/gi-lab/index.html",
+    "source": "examples/modules/gi-lab"
+  },
+  {
     "id": "hello-cube",
     "title": "Hello Cube",
     "description": "A minimal Product-backed scene with a ground slab, one cube, one authored directional light and orbit controls.",
@@ -76,6 +108,24 @@
     "kind": "module",
     "route": "/modules/hello-hdr-gltf/index.html",
     "source": "examples/modules/hello-hdr-gltf"
+  },
+  {
+    "id": "pine-forest",
+    "title": "Pine Forest · 松林植被场景",
+    "description": "Poly Haven 完整无水松林，共享枝叶原型、VT 与物理日光；默认关闭阴影和高级效果。",
+    "tags": [
+      "integrated",
+      "forest",
+      "foliage",
+      "instancing",
+      "offline-cook",
+      "virtual-geometry",
+      "vt",
+      "weather"
+    ],
+    "kind": "integrated",
+    "route": "/integrated/pine-forest/index.html",
+    "source": "examples/integrated/pine-forest"
   },
   {
     "id": "sea-island",
@@ -176,6 +226,54 @@
     "source": "examples/modules/transparency"
   },
   {
+    "id": "virtual-texture",
+    "title": "Virtual Texture · Island Tree",
+    "description": "An offline-cooked 8K virtual-textured tree with continuous alpha, Physical Sky, VSM and a grid ground.",
+    "tags": [
+      "module",
+      "virtual-texture",
+      "transparency",
+      "sky",
+      "offline-assets",
+      "spark",
+      "webgpu"
+    ],
+    "kind": "module",
+    "route": "/modules/virtual-texture/index.html",
+    "source": "examples/modules/virtual-texture"
+  },
+  {
+    "id": "virtual-texture-terrain",
+    "title": "Virtual Texture · Aerial Rocks Terrain",
+    "description": "A 50 × 50 m offline-cooked terrain with non-repeating 8K virtual textures, Physical Sky, VSM and the original grid ground.",
+    "tags": [
+      "module",
+      "virtual-texture",
+      "terrain",
+      "sky",
+      "offline-assets",
+      "webgpu"
+    ],
+    "kind": "module",
+    "route": "/modules/virtual-texture-terrain/index.html",
+    "source": "examples/modules/virtual-texture-terrain"
+  },
+  {
+    "id": "vsm-lab",
+    "title": "VSM Lab · 效果与性能",
+    "description": "与 Mesa Commons 共用天空、太阳和地面配置，提供确定性阴影几何、页预算和 GPU 采集。",
+    "tags": [
+      "module",
+      "vsm",
+      "sky",
+      "diagnostics",
+      "webgpu"
+    ],
+    "kind": "module",
+    "route": "/modules/vsm-lab/index.html",
+    "source": "examples/modules/vsm-lab"
+  },
+  {
     "id": "weather",
     "title": "Atmospheric Valley",
     "description": "电影感物理大气山谷，离线地形、云影、空间雾与太阳体积散射。",
@@ -219,5 +317,19 @@
     "kind": "module",
     "route": "/modules/xegtao-living-room/index.html",
     "source": "examples/modules/xegtao-living-room"
+  },
+  {
+    "id": "zorah-virtual-geometry",
+    "title": "Zorah · Complete Scene",
+    "description": "完整公开 Zorah v2：16.27 亿唯一源面、16988 个原始节点，含山体。原生虚拟几何、按需流式、基础双方向光与 WASD 自由漫游。",
+    "tags": [
+      "integrated",
+      "zorah",
+      "virtual-geometry",
+      "streaming"
+    ],
+    "kind": "integrated",
+    "route": "/integrated/zorah-virtual-geometry/index.html",
+    "source": "examples/integrated/zorah-virtual-geometry"
   }
 ]

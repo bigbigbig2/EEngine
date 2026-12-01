@@ -27,9 +27,9 @@
     "title": "Dungeon / Asset Products",
     "description": "A complete cooked dungeon and procedural playground with geometry streaming, image products and rendering controls."
   },
-  "scgi-cornell-box": {
-    "title": "SCGI / Cornell Box",
-    "description": "A pinned Cornell scene for inspecting experimental world-space indirect diffuse and composition."
+  "gi-lab": {
+    "title": "GI Lab / Cornell & Dynamic GI",
+    "description": "Procedural Cornell hall and Scheme S GI verification lab covering multi-bounce color bleeding, dynamic shutter/object local invalidation (G3a), dark alcove local lights (G3b), rough specular handoff (G4a), and pillar/thin-wall stress geometry."
   },
   "hello-cube": {
     "title": "Hello Cube",

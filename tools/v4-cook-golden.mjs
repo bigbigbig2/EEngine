@@ -13,7 +13,7 @@ import { NATIVE_TOOL_OUTPUTS, nativeToolPath } from "../engine/tools/native-tool
 export const root = fileURLToPath(new URL("../", import.meta.url));
 export const manifestPath = join(root, "engine/tests/fixtures/v4-cook-golden/manifest.txt");
 export const SCENES = {
-  cornell: "examples/modules/scgi-cornell-box/assets/source/three-ssgi-cornell.glb",
+  cornell: ".local/assets/v4-cook-golden/three-ssgi-cornell.glb",
   dungeon: "examples/integrated/dungeon-warkarma-texture-compression/assets/dungeon_warkarma.glb",
   venicemask: "examples/modules/hello-hdr-gltf/assets/venice_mask.glb",
   sponza: "examples/integrated/sponza/assets/source/Sponza.source.glb",

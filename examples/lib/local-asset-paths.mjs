@@ -39,10 +39,5 @@ export const localAssetScenes = {
     route: "modules/xegtao-living-room/assets/cooked/",
     metadataRoute: "modules/xegtao-living-room/assets/scene-info.json",
     command: "cook:ao-room"
-  },
-  "scgi-cornell-box": {
-    route: "modules/scgi-cornell-box/assets/cooked/",
-    metadataRoute: "modules/scgi-cornell-box/assets/scene-info.json",
-    command: "cook:scgi-cornell"
   }
 };

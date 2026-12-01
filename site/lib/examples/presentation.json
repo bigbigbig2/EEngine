@@ -15,10 +15,9 @@
     "sky-clouds",
     "hello-hdr-gltf",
     "dungeon-warkarma-texture-compression",
-    "scgi-cornell-box",
+    "gi-lab",
     "hello-cube",
-    "xegtao-lab",
-    "surface-cache-gi-lab"
+    "xegtao-lab"
   ],
   "categories": {
     "integrated": [
@@ -32,14 +31,13 @@
     ],
     "lighting": [
       "sky-atmosphere",
-      "scgi-cornell-box",
+      "gi-lab",
       "xegtao-living-room",
       "sky-clouds"
     ],
     "gi": [
       "sponza",
-      "scgi-cornell-box",
-      "surface-cache-gi-lab"
+      "gi-lab"
     ],
     "reflections": [
       "sssr-kitchen",
