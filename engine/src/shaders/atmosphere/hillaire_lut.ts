@@ -494,6 +494,12 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     vec3f(0.0),
     environment.solar_disabled != 0u
   );
+  let moon_dir = normalize(environment.moon_direction_world);
+  let moon_cos_theta = dot(dir, moon_dir);
+  let moon_ray_phase = atmosphere_rayleigh_phase(moon_cos_theta);
+  let moon_mie_phase = atmosphere_mie_phase(environment.mie_phase_g, moon_cos_theta);
+  let lunar_l = vec3f(0.28, 0.42, 0.72) * environment.moon_intensity *
+    ATMOSPHERE_SKY_RADIANCE_TO_LUMINANCE * ATMOSPHERE_LUMINANCE_SCALE;
 
   let steps = max(2u, min(16u, (id.z + 1u) * 2u));
   let ds = t_max / f32(steps);
@@ -520,7 +526,17 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     let ms = textureSampleLevel(multi_scat_lut, lut_sampler, ms_uv, 0.0).rgb;
 
     let phase_scat = medium.scattering_mie * mie_phase + medium.scattering_ray * ray_phase;
-    let source = global_l * (earth_shadow * trans_to_sun * phase_scat + ms * medium.scattering);
+    var source = global_l * (earth_shadow * trans_to_sun * phase_scat + ms * medium.scattering);
+    if (environment.moon_intensity > 0.0) {
+      let local_moon_cos = clamp(dot(moon_dir, up), -1.0, 1.0);
+      let moon_elev = smoothstep(-0.08, 0.12, local_moon_cos);
+      if (moon_elev > 0.0) {
+        let m_uv = atmosphere_transmittance_uv_radii(r, max(local_moon_cos, -0.1), bottom, top);
+        let trans_to_moon = textureSampleLevel(transmittance_lut, lut_sampler, m_uv, 0.0).rgb;
+        let moon_scat = medium.scattering_mie * moon_mie_phase + medium.scattering_ray * moon_ray_phase;
+        source += lunar_l * (moon_elev * trans_to_moon * moon_scat);
+      }
+    }
     let s_int = (source - source * sample_trans) / medium.extinction;
     luminance += throughput * s_int;
     throughput *= sample_trans;

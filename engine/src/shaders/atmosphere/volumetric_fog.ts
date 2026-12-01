@@ -253,8 +253,11 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     let advected_xz = wind_advect_xz(sample_world.xz, wind, 0.65);
     let wind_vec = wind_sample_world(sample_world, wind, gust_tex, repeat_sampler);
     let noise_p = vec3f(advected_xz.x, sample_world.y * 1.4 - wind_vec.y * 0.2, advected_xz.y) * noise_scale;
-    let n = fog_noise_3d(noise_p) * 0.65 + fog_noise_3d(noise_p * 2.13 + vec3f(7.3, 2.1, 4.9)) * 0.35;
-    height_density *= max(0.0, 1.0 + (n - 0.5) * 2.0 * noise_strength);
+    let n =
+      fog_noise_3d(noise_p) * 0.56 +
+      fog_noise_3d(noise_p * 2.13 + vec3f(7.3, 2.1, 4.9)) * 0.29 +
+      fog_noise_3d(noise_p * 4.37 + vec3f(13.1, 5.7, 2.3)) * 0.15;
+    height_density *= max(0.0, 1.0 + (n - 0.5) * 2.4 * noise_strength);
   }
 
   var scattering = fog.primary_scattering_g.rgb * height_density;

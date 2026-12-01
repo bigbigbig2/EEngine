@@ -287,19 +287,19 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       ? `else if (environment.diagnostic_mode == 0u || environment.diagnostic_mode == 5u) {
     let point = camera.view_projection_matrix_inverse * vec4f(ndc, z, 1.0);
     let end_world = point.xyz / point.w;
+    let opaque_ray_dist = length(end_world - origin);
     var seg_inscatter = vec3f(0.0);
     var seg_trans = vec3f(1.0);
     ${
       useFog
         ? `if (fog_is_enabled(fog_params)) {
       let linear_depth = max(-(camera.view_matrix * vec4f(end_world, 1.0)).z, 0.0);
-      let ray_dist = length(end_world - origin);
       let fog_opt = fog_evaluate_unified(
         uv,
         origin,
         direction,
         linear_depth,
-        ray_dist,
+        opaque_ray_dist,
         false,
         fog_params,
         environment,
@@ -336,7 +336,14 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   ${
     lightShafts
       ? `{
-    let shaft_rgb = textureSampleLevel(light_shafts_tex, lut_sampler, uv, 0.0).rgb;
+    var shaft_weight = 1.0;
+    if (z > 0.0) {
+      let sp = camera.view_projection_matrix_inverse * vec4f(ndc, z, 1.0);
+      let s_dist = length(sp.xyz / sp.w - origin);
+      // Screen-space distant crepuscular rays apply to sky & far mountains without bleeding over near foreground occluders.
+      shaft_weight = smoothstep(10.0, 95.0, s_dist);
+    }
+    let shaft_rgb = textureSampleLevel(light_shafts_tex, lut_sampler, uv, 0.0).rgb * shaft_weight;
     result += eengine_linear_rec709_to_rec2020(max(shaft_rgb, vec3f(0.0)) * exposure);
   }`
       : ""

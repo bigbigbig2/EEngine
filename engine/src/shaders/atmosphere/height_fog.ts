@@ -240,7 +240,14 @@ fn fog_eval_analytic_height(
   var in_light = vec3f(0.0);
   if ((fog.control_and_counts.x & FOG_FLAG_SOLAR_BIT) != 0u && env.solar_disabled == 0u) {
     let sun_irr = atmosphere_sun_irradiance(sample_world, env, trans_lut, lut_sampler);
-    let phase = fog_hg_draine_phase(dot(dir_world, sun_dir), fog.primary_scattering_g.w);
+    let cos_theta = dot(dir_world, sun_dir);
+    // Multi-scattering broadens unshadowed distant height fog so looking toward the sun produces
+    // natural atmospheric warmth rather than a flat single-scatter whiteout wall.
+    let phase = mix(
+      fog_hg_phase(min(fog.primary_scattering_g.w, 0.35), cos_theta),
+      fog_hg_draine_phase(cos_theta, fog.primary_scattering_g.w),
+      0.35
+    );
     in_light += sun_irr * phase;
   }
 

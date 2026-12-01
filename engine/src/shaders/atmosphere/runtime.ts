@@ -320,7 +320,7 @@ fn atmosphere_sun_irradiance(
         environment.top_radius
       );
       let moon_trans = textureSampleLevel(trans, s, moon_uv, 0.0).rgb * moon_horizon;
-      let lunar_irradiance = vec3f(0.0042, 0.0054, 0.0078) * environment.moon_intensity;
+      let lunar_irradiance = vec3f(0.022, 0.030, 0.048) * environment.moon_intensity;
       direct += lunar_irradiance * moon_trans;
     }
   }
@@ -363,9 +363,11 @@ fn atmosphere_lunar_sky_radiance(
   );
   let moon_trans = textureSampleLevel(trans, s, moon_uv, 0.0).rgb;
   let optical_len = clamp(1.0 / max(view_cos + 0.15, 0.12), 0.5, 8.0);
-  let ray_scatter = environment.rayleigh_scattering * 8.0 * ray_phase * optical_len;
-  let mie_scatter = environment.mie_scattering * 1.2 * mie_phase * min(optical_len, 4.0);
-  let lunar_color = vec3f(0.0032, 0.0046, 0.0074) * (environment.moon_intensity * moon_elev);
+  let ray_scatter = environment.rayleigh_scattering * 10.0 * ray_phase * optical_len;
+  let mie_scatter = environment.mie_scattering * 1.4 * mie_phase * min(optical_len, 4.0);
+  // Scaled into the same linear Rec.709 physical luminance space as daytime SkyView LUT.
+  let lunar_color = vec3f(0.28, 0.42, 0.72) * (environment.moon_intensity * moon_elev) *
+    ATMOSPHERE_SKY_RADIANCE_TO_LUMINANCE * ATMOSPHERE_LUMINANCE_SCALE;
   return max((ray_scatter + mie_scatter) * moon_trans * lunar_color, vec3f(0.0));
 }
 

@@ -50,8 +50,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let aspect = f32(out_dims.x) / max(f32(out_dims.y), 1.0);
   let delta = (uv - shafts.sun_uv_fade_intensity.xy) * vec2f(aspect, 1.0);
   let dist = length(delta);
-  // Smooth monotonic falloff from the sun center (strictly no ring/halo bump!).
-  let radial_falloff = exp(-dist * dist * 5.5);
+  // Tight monotonic solar-corona falloff (no ring/halo bump) so silhouettes carve crisp rays
+  // instead of illuminating a huge flat circle across the sky.
+  let radial_falloff = exp(-dist * dist * 32.0) * 0.78 + exp(-dist * dist * 7.5) * 0.22;
   let energy = shafts.solar_color_enabled.rgb * (sky_hits * radial_falloff * shafts.sun_uv_fade_intensity.z);
   textureStore(output_occlusion, id.xy, vec4f(clamp(energy, vec3f(0.0), vec3f(65000.0)), sky_hits));
 }

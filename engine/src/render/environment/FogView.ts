@@ -207,18 +207,26 @@ export class FogView {
     return this.integratePipeline;
   }
 
-  async prepare(options?: { shadows?: boolean; localLights?: boolean }): Promise<void> {
+  async prepare(_options?: { shadows?: boolean; localLights?: boolean }): Promise<void> {
     if (this.destroyed) {
       return;
     }
-    const shadows = Boolean(options?.shadows);
-    const localLights = Boolean(options?.localLights);
-    const key = `${shadows ? 1 : 0}/${localLights ? 1 : 0}`;
+    // Prepare all 4 (shadows x localLights) Froxel inject permutations alongside Integrate
+    // whenever fog is active, so runtime toggles or 0<->N local light transitions never
+    // silently miss a pipeline key and drop Froxel fog.
+    const combos: readonly (readonly [boolean, boolean, string])[] = [
+      [false, false, "0/0"],
+      [false, true, "0/1"],
+      [true, false, "1/0"],
+      [true, true, "1/1"],
+    ];
     await Promise.all([
-      this.getInjectPipeline(shadows, localLights).prepare(),
+      ...combos.map(([s, l]) => this.getInjectPipeline(s, l).prepare()),
       this.getIntegratePipeline().prepare(),
     ]);
-    this.preparedInjectKeys.add(key);
+    for (const [, , key] of combos) {
+      this.preparedInjectKeys.add(key);
+    }
     this.integratePrepared = true;
   }
 

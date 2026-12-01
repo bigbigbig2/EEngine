@@ -69,7 +69,7 @@ export const DEFAULT_ATMOSPHERE_OPTICAL_PROFILE: AtmosphereOpticalProfile = Obje
 export const DEFAULT_ATMOSPHERE_CELESTIAL_STATE: AtmosphereCelestialState = Object.freeze({
   moonDirectionWorld: Object.freeze([-0.39036003, -0.8922514, -0.22306285] as const),
   moonIntensity: 0.0,
-  nightAirglow: Object.freeze([0.000025, 0.00004, 0.000075] as const),
+  nightAirglow: Object.freeze([0.00018, 0.00028, 0.00052] as const),
   starIntensity: 0.0,
   lightningSkyFlash: 0.0,
 });
