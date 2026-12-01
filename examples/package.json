@@ -87,6 +87,9 @@
     "demo:vt-terrain": "vite --config modules/virtual-texture-terrain/vite.config.ts --host 127.0.0.1 --strictPort --open /modules/virtual-texture-terrain/index.html",
     "typecheck:vt-terrain": "tsc --noEmit -p modules/virtual-texture-terrain/tsconfig.json",
     "build:vt-terrain": "vite build --config modules/virtual-texture-terrain/vite.config.ts",
+    "demo:sky-weather": "vite --config modules/sky-weather-showcase/vite.config.ts --host 127.0.0.1 --strictPort --open /modules/sky-weather-showcase/index.html",
+    "typecheck:sky-weather": "tsc --noEmit -p modules/sky-weather-showcase/tsconfig.json",
+    "build:sky-weather": "npm run typecheck:sky-weather && vite build --config modules/sky-weather-showcase/vite.config.ts",
     "test:vt-terrain-browser": "node tests/virtual-texture-terrain-browser.mjs"
   },
   "dependencies": {
