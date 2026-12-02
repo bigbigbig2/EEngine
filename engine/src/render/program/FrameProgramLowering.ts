@@ -264,6 +264,7 @@ function compileSceneGraph(
     { kind: "imported", label: "published instance records" },
     bind("scene-instances", (bindings) => bindings.job.scene.instances)
   );
+  let frameInstancesAfterShadow = result.frame.frameInstances;
   const transparentGeometryResources = request.hasTransparency
     ? ["completion", "instances", "residentClusters", "bank0", "bank1", "bank2", "bank3"].map((name, index) =>
         index === 1
@@ -577,6 +578,7 @@ function compileSceneGraph(
         }
       )
     );
+    frameInstancesAfterShadow = shadow.frameInstances;
     const atlas = graph.withStage("vsm", "vsmAtlasRaster", () =>
       owners.vsmAtlasRaster.addToGraph(
         graph,
@@ -655,6 +657,11 @@ function compileSceneGraph(
       throw new Error("VSM sampling constants have no producer");
     }
   }
+  const transparentGeometryResourcesAfterShadow = request.hasTransparency
+    ? transparentGeometryResources.map((resource, index) =>
+        index === 1 ? frameInstancesAfterShadow : resource
+      )
+    : [];
   const lightRecords = needsDirectLight
     ? graph.import_resource(
         "light-records",
@@ -714,9 +721,9 @@ function compileSceneGraph(
               media: fogResource,
               transparent: request.hasTransparency
                 ? {
-                    work: transparentGeometryResources[0]!,
-                    instances: transparentGeometryResources[1]!,
-                    metadata: transparentGeometryResources[2]!,
+                    work: transparentGeometryResourcesAfterShadow[0]!,
+                    instances: transparentGeometryResourcesAfterShadow[1]!,
+                    metadata: transparentGeometryResourcesAfterShadow[2]!,
                     product: virtualMetadata,
                     banks: virtualBanks,
                     execution: () => localTransparentFrame.bindings.job.prepared.execution.transparent!,
@@ -856,9 +863,9 @@ function compileSceneGraph(
     node.read(cameraBuffer);
     node.read(result.frame.depth);
     node.read(result.frame.meshletWork.records);
-    node.read(result.frame.frameInstances);
+    node.read(frameInstancesAfterShadow);
     node.read(result.frame.frameGeometry);
-    for (const resource of transparentGeometryResources) {
+    for (const resource of transparentGeometryResourcesAfterShadow) {
       node.read(resource);
     }
     node.read(cloudProducts.parameters);
@@ -915,7 +922,7 @@ function compileSceneGraph(
                     bind: (name, resolve) =>
                       bind(`ao-history/${name}`, (bindings) => resolve(bindings.aoTemporal)),
                     visibility: result.frame.visibilityKey,
-                    instances: result.frame.frameInstances,
+                    instances: frameInstancesAfterShadow,
                     work: result.frame.meshletWork.records,
                     seedView
                   }
@@ -1287,7 +1294,7 @@ function compileSceneGraph(
     );
     for (const resource of [
       cameraBuffer, result.frame.visibilityKey, result.frame.meshletWork.records,
-      result.frame.frameInstances, result.frame.frameGeometry, vertexPayload,
+      frameInstancesAfterShadow, result.frame.frameGeometry, vertexPayload,
       vsmSamplingConstants, vsmAtlasDepth, vsmContentVersion, physicalEnvironmentSun,
       atmosphereEnvironment, finalLighting, lightingRanges,
       cloudProducts?.parameters, lightRecords, clusters?.parameters, clusters?.lookup,
@@ -1343,7 +1350,7 @@ function compileSceneGraph(
     result.frame.visibilityKey,
     result.frame.depth,
     result.frame.meshletWork.records,
-    result.frame.frameInstances,
+    frameInstancesAfterShadow,
     result.frame.frameGeometry,
     vertexPayload,
     gpuPreviousExposure,
@@ -1730,7 +1737,7 @@ function compileSceneGraph(
       cameraBuffer,
       result.frame.depth,
       result.frame.meshletWork.records,
-      result.frame.frameInstances,
+      frameInstancesAfterShadow,
       result.frame.frameGeometry,
       vertexPayload,
       gpuPreviousExposure,
@@ -1753,7 +1760,7 @@ function compileSceneGraph(
       ...(virtualBanks ?? []),
       ...vtResources,
       ...(cloudProducts ? Object.values(cloudProducts) : []),
-      ...transparentGeometryResources,
+      ...transparentGeometryResourcesAfterShadow,
       ...(fogResource === undefined ? [] : [fogResource])
     ]) {
       if (id !== undefined && id !== null) {

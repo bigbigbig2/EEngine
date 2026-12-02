@@ -1471,6 +1471,21 @@ entry: "runPineMaterialGpu",
       "Real feedback to shared-pool outbid replacement, pending retirement, publication abort and fenced reuse."
   }),
   Object.freeze({
+    name: "view-geometry-precull",
+    file: "engine/tests/oracle/view-geometry-precull-gpu.mjs",
+    entry: "runViewGeometryPrecullGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: [
+      "engine/src/assets/web-cook/wasm/vendor/",
+      "engine/src/assets/codec/vendor/",
+      "engine/src/render/assets/",
+      ".local/extreme-web-asset/"
+    ],
+    timeoutMs: 180000,
+    description:
+      "Phase 1 pre-cull proof: off-screen VSM caster patch snapshot, 0-dirty-page O(0) shadow bypass, 16,384-instance >97% spatial pre-cull, and incremental GpuScene.patch() group updates."
+  }),
+  Object.freeze({
     name: "self-test-wrong-kernel",
     file: "tools/gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",
     url: "/__gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",

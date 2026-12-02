@@ -38,17 +38,34 @@ import {
 import { viewGeometrySelectionWgsl } from "../shaders/view_geometry_selection.js";
 import { viewGeometryPacketWgsl } from "../shaders/view_geometry_packet.js";
 import { VIEW_GEOMETRY_INSTANCES_WGSL } from "../shaders/view_geometry_instances.js";
+import {
+  VIEW_GEOMETRY_CULL_GROUPS_WGSL,
+  VIEW_GEOMETRY_CULL_PREPARE_WGSL,
+  VIEW_GEOMETRY_CULL_INSTANCES_WGSL,
+  VIEW_GEOMETRY_EMIT_SEEDS_WGSL
+} from "../shaders/view_geometry_cull.js";
 import { nativePacketVisibilityShader } from "../shaders/native/native_packet_visibility.js";
 import { GEOMETRY_PAGE_DEMAND_MAX_RECORD_CAPACITY_V1 } from "../gpu/GeometryPageDemandAbiV1.js";
 import { beginNativeComputePass, beginNativeRenderPass } from "../devtools/NativeScopes.js";
 import { SHADOW_TILE_DOMAIN_BYTES } from "../shaders/shadow_tile_domain.js";
+import type { GpuInstanceGroupBindings } from "../gpu/GpuInstanceGroups.js";
 
 interface PipelinePack {
+  readonly cullGroupsLayout: GPUBindGroupLayout;
+  readonly cullPrepareLayout: GPUBindGroupLayout;
+  readonly cullInstancesLayout: GPUBindGroupLayout;
+  readonly emitSeedsLayout: GPUBindGroupLayout;
   readonly instanceLayout: GPUBindGroupLayout;
   readonly selectionLayout: GPUBindGroupLayout;
   readonly hzbLayout: GPUBindGroupLayout;
   readonly dispatchLayout: GPUBindGroupLayout;
   readonly packetLayout: GPUBindGroupLayout;
+  readonly cullGroups: PreparedComputePipeline;
+  readonly prepareCullInstances: PreparedComputePipeline;
+  readonly prepareSnapshot: PreparedComputePipeline;
+  readonly cullInstances: PreparedComputePipeline;
+  readonly prepareEmitSeeds: PreparedComputePipeline;
+  readonly emitSeeds: PreparedComputePipeline;
   readonly instance: PreparedComputePipeline;
   readonly selection: readonly PreparedComputePipeline[];
   readonly packet: readonly PreparedComputePipeline[];
@@ -78,6 +95,21 @@ export function viewGeometryLayoutEntries(banks: number) {
     visibility: 4,
     buffer: { type: "uniform", minBindingSize }
   });
+  const cullGroups = [uniform(0, 256), uniform(1, 32), read(2), read(3), write(4)];
+  const cullPrepare = [uniform(0, 32), read(1), read(2), read(3), write(4)];
+  const cullInstances = [
+    uniform(0, 256),
+    uniform(1, 32),
+    read(2),
+    read(3),
+    read(4),
+    read(5),
+    read(6),
+    write(7),
+    write(8),
+    write(9)
+  ];
+  const emitSeeds = [uniform(0, 128), read(1), read(2), read(3), read(4), write(5)];
   const instance = [uniform(0, 624), uniform(1, 16), read(2), read(3), write(4)];
   const selection = [
     uniform(0, 256),
@@ -99,13 +131,34 @@ export function viewGeometryLayoutEntries(banks: number) {
   const dispatch = [write(0)];
   const packet = [uniform(0, 32), write(1), read(2), read(3), read(4), write(5), write(6)];
   for (let i = 0; i < banks; i++) packet.push(read(7 + i));
-  return { instance, selection, hzb, dispatch, packet };
+  return {
+    cullGroups,
+    cullPrepare,
+    cullInstances,
+    emitSeeds,
+    instance,
+    selection,
+    hzb,
+    dispatch,
+    packet
+  };
 }
 
 /** Bind group layout sets used by the view geometry compute pipelines. */
 export function viewGeometryPipelineLayoutSets(banks: number) {
   const e = viewGeometryLayoutEntries(banks);
-  return [[e.instance], [e.selection, e.hzb], [e.selection, e.hzb, e.dispatch], [e.packet, e.dispatch], [e.packet]];
+  return [
+    [e.cullGroups],
+    [e.cullPrepare],
+    [e.cullInstances],
+    [e.emitSeeds],
+    [e.emitSeeds, e.dispatch],
+    [e.instance],
+    [e.selection, e.hzb],
+    [e.selection, e.hzb, e.dispatch],
+    [e.packet, e.dispatch],
+    [e.packet]
+  ];
 }
 
 const isStorage = (entry: GPUBindGroupLayoutEntry) =>
@@ -138,11 +191,31 @@ function pipelinePack(graphics: GraphicsContext): PipelinePack {
     throw new RangeError("View geometry execution exceeds the negotiated device capability profile");
   }
   const entries = viewGeometryLayoutEntries(banks);
+  const cullGroupsLayout = device.createBindGroupLayout({ entries: entries.cullGroups });
+  const cullPrepareLayout = device.createBindGroupLayout({ entries: entries.cullPrepare });
+  const cullInstancesLayout = device.createBindGroupLayout({ entries: entries.cullInstances });
+  const emitSeedsLayout = device.createBindGroupLayout({ entries: entries.emitSeeds });
   const instanceLayout = device.createBindGroupLayout({ entries: entries.instance });
   const selectionLayout = device.createBindGroupLayout({ entries: entries.selection });
   const hzbLayout = device.createBindGroupLayout({ entries: entries.hzb });
   const dispatchLayout = device.createBindGroupLayout({ entries: entries.dispatch });
   const packetLayout = device.createBindGroupLayout({ entries: entries.packet });
+  const cullGroupsModule = device.createShaderModule({
+    code: VIEW_GEOMETRY_CULL_GROUPS_WGSL,
+    label: "Geometry/spatial group pre-cull"
+  });
+  const cullPrepareModule = device.createShaderModule({
+    code: VIEW_GEOMETRY_CULL_PREPARE_WGSL,
+    label: "Geometry/pre-cull indirect dispatch"
+  });
+  const cullInstancesModule = device.createShaderModule({
+    code: VIEW_GEOMETRY_CULL_INSTANCES_WGSL,
+    label: "Geometry/instance pre-cull"
+  });
+  const emitSeedsModule = device.createShaderModule({
+    code: VIEW_GEOMETRY_EMIT_SEEDS_WGSL,
+    label: "Geometry/visible root seed emission"
+  });
   const instanceModule = device.createShaderModule({
     code: VIEW_GEOMETRY_INSTANCES_WGSL,
     label: "Geometry/frozen instance snapshot"
@@ -166,6 +239,37 @@ function pipelinePack(graphics: GraphicsContext): PipelinePack {
       layout: device.createPipelineLayout({ bindGroupLayouts: layouts }),
       compute: { module, entryPoint }
     });
+  const cullGroups = compute("Geometry/cull_groups", cullGroupsModule, "cull_groups", [cullGroupsLayout]);
+  const prepareCullInstances = compute(
+    "Geometry/prepare_cull_instances_dispatch",
+    cullPrepareModule,
+    "prepare_cull_instances_dispatch",
+    [cullPrepareLayout]
+  );
+  const prepareSnapshot = compute(
+    "Geometry/prepare_snapshot_dispatch",
+    cullPrepareModule,
+    "prepare_snapshot_dispatch",
+    [cullPrepareLayout]
+  );
+  const cullInstances = compute(
+    "Geometry/cull_instances",
+    cullInstancesModule,
+    "cull_instances",
+    [cullInstancesLayout]
+  );
+  const prepareEmitSeeds = compute(
+    "Geometry/prepare_emit_seeds_dispatch",
+    emitSeedsModule,
+    "prepare_emit_seeds_dispatch",
+    [emitSeedsLayout, dispatchLayout]
+  );
+  const emitSeeds = compute(
+    "Geometry/emit_visible_seeds",
+    emitSeedsModule,
+    "emit_visible_seeds",
+    [emitSeedsLayout]
+  );
   const instance = compute("Geometry/instance snapshot", instanceModule, "main", [instanceLayout]);
   const selection = [
     "begin_packet_selection",
@@ -192,17 +296,33 @@ function pipelinePack(graphics: GraphicsContext): PipelinePack {
       index === 0 ? [packetLayout, dispatchLayout] : [packetLayout])
   );
   const ready = Promise.all([
+    cullGroups.prepare(),
+    prepareCullInstances.prepare(),
+    prepareSnapshot.prepare(),
+    cullInstances.prepare(),
+    prepareEmitSeeds.prepare(),
+    emitSeeds.prepare(),
     instance.prepare(),
     ...selection.map((pipeline) => pipeline.prepare()),
     ...packet.map((pipeline) => pipeline.prepare()),
     prepareGeometryDemandSnapshot(device)
   ]).then(() => undefined);
   const result = {
+    cullGroupsLayout,
+    cullPrepareLayout,
+    cullInstancesLayout,
+    emitSeedsLayout,
     instanceLayout,
     selectionLayout,
     hzbLayout,
     dispatchLayout,
     packetLayout,
+    cullGroups,
+    prepareCullInstances,
+    prepareSnapshot,
+    cullInstances,
+    prepareEmitSeeds,
+    emitSeeds,
     instance,
     selection,
     packet,
@@ -227,6 +347,7 @@ interface Batch {
   readonly countWord: number;
   readonly firstGroup: GPUBindGroup;
   readonly recoveryGroup: GPUBindGroup;
+  readonly emitGroup: GPUBindGroup;
 }
 
 export interface ViewGeometryFrame {
@@ -283,7 +404,7 @@ export class ViewGeometryExecution {
   #rolesExcludedFlags = -1;
   readonly #nodeCapacity: number;
   readonly #directRefs: boolean;
-  readonly #ownsInstances: boolean;
+  readonly #mainForPatch?: ViewGeometryExecution;
   readonly #boundsRevisions = new Map<GeometryTraversalAsset["bounds"], number>();
   #frontierWord = 0;
   #frontierBits = new Uint32Array(0);
@@ -299,6 +420,9 @@ export class ViewGeometryExecution {
   readonly feedback: GPUBuffer;
   get currentGeneration(): number {
     return this.#currentGeneration;
+  }
+  get visibleBitmap(): GPUBuffer {
+    return this.#visibleBitmap;
   }
   get allocatedBytes(): number {
     return this.#destroyed
@@ -320,20 +444,41 @@ export class ViewGeometryExecution {
   readonly #pack: PipelinePack;
   readonly #view: GPUBuffer;
   readonly #rasterView: GPUBuffer;
+  readonly #cullSettings: GPUBuffer;
+  readonly #cullDispatch: GPUBuffer;
+  readonly #emptyBitmap: GPUBuffer;
+  #visibleGroups!: GPUBuffer;
+  #visibleGroupsCapacity = 0;
+  #visibleSlots!: GPUBuffer;
+  #visibleSlotsCapacity = 0;
+  #patchSlots!: GPUBuffer;
+  #patchSlotsCapacity = 0;
+  #visibleBitmap!: GPUBuffer;
+  #visibleBitmapWords = 0;
+  #cullGroupBindGroup?: GPUBindGroup;
+  #cullPrepareBindGroup?: GPUBindGroup;
+  #cullInstanceBindGroup?: GPUBindGroup;
+  #boundGroupsBuffer?: GPUBuffer;
+  #boundMembersBuffer?: GPUBuffer;
+  #boundCullShadowTiles?: GPUBuffer;
+  #boundMainBitmap?: GPUBuffer;
   #settings!: GPUBuffer;
   #settingsBytes!: Uint8Array<ArrayBuffer>;
-  readonly #instanceSettings?: GPUBuffer;
+  readonly #instanceSettings: GPUBuffer;
   readonly #packetSettings: GPUBuffer;
   #seeds!: GPUBuffer;
+  #slotBatch!: GPUBuffer;
+  #slotBatchWords = new Uint32Array(0);
   #rejects!: GPUBuffer;
   readonly #demandActive: GPUBuffer;
   readonly #demandMask: GPUBuffer;
-  readonly #instanceGroup?: GPUBindGroup;
+  #instanceGroup!: GPUBindGroup;
   readonly #packetGroup: GPUBindGroup;
   readonly #routes: readonly Route[];
   readonly #rasterBundles: readonly GPURenderBundle[] | null;
   readonly #controlWords = new Uint32Array(VIEW_GEOMETRY_CONTROL_BYTES / 4);
   readonly #shadowFlag = new Float32Array(1);
+  readonly #cullWords = new Uint32Array(8);
   readonly #instanceWords = new Uint32Array(4);
   readonly #packetWords = new Uint32Array(8);
   readonly #rasterPayloadWords = new Uint32Array(4);
@@ -360,13 +505,29 @@ export class ViewGeometryExecution {
     readonly raster = true,
     previous?: ViewGeometryExecution,
     readonly role: "opaque" | "transparent" = "opaque",
-    sharedInstances?: GPUBuffer
+    sharedInstances?: GPUBuffer,
+    mainForPatch?: ViewGeometryExecution
   ) {
     const device = graphics.device,
       product = runtime.virtualGeometry;
     if (!product || !runtime.nativeMaterials)
       throw new Error("View geometry requires admitted G5 and native material owners");
+    if (mainForPatch !== undefined) {
+      if (mainForPatch.camera !== camera) {
+        throw new Error("Shadow patch snapshot requires sharing the main view camera buffer");
+      }
+      if (sharedInstances !== mainForPatch.instances) {
+        throw new Error("Shadow patch snapshot requires sharing the main view frame instances buffer");
+      }
+    }
+    this.#mainForPatch = mainForPatch;
     this.#pack = pipelinePack(graphics);
+    this.#pack.cullGroups.requirePrepared();
+    this.#pack.prepareCullInstances.requirePrepared();
+    this.#pack.prepareSnapshot.requirePrepared();
+    this.#pack.cullInstances.requirePrepared();
+    this.#pack.prepareEmitSeeds.requirePrepared();
+    this.#pack.emitSeeds.requirePrepared();
     this.#pack.instance.requirePrepared();
     this.#pack.selection.forEach((pipeline) => pipeline.requirePrepared());
     this.#pack.packet.forEach((pipeline) => pipeline.requirePrepared());
@@ -427,7 +588,6 @@ export class ViewGeometryExecution {
       Math.min(budgetTriangles, this.#planInputs.length > 0 ? potentialTriangles : Infinity)
     );
     this.#directRefs = potentialRefs <= this.capacity.refs && potentialNodes <= this.#nodeCapacity;
-    this.#ownsInstances = sharedInstances === undefined;
     // Small pages keep a view-envelope rebuild proportional to the instances
     // whose result changed, instead of rebuilding and re-uploading every seed.
     this.plan = new GeometryTraversalPlanPages(
@@ -506,18 +666,54 @@ export class ViewGeometryExecution {
         160,
         GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
       );
-      if (this.#ownsInstances) {
-        this.#instanceSettings = buffer(
-          "View instance settings",
-          16,
-          GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
-        );
-      }
+      this.#cullSettings = buffer(
+        "View pre-cull settings",
+        32,
+        GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+      );
+      this.#cullDispatch = buffer(
+        "View pre-cull indirect dispatch arguments",
+        32,
+        GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.INDIRECT
+      );
+      this.#emptyBitmap = buffer("View empty visibility bitmap", 4, GPUBufferUsage.STORAGE);
+      this.#emptyShadowTiles = this.allocate(
+        "Geometry/no shadow domain",
+        SHADOW_TILE_DOMAIN_BYTES,
+        GPUBufferUsage.STORAGE
+      );
+      this.#instanceSettings = buffer(
+        "View instance settings",
+        16,
+        GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+      );
       this.#packetSettings = buffer(
         "View packet settings",
         32,
         GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
       );
+      const initialGroups = graphics.gpu_scene.instanceGroups(runtime.instanceHandle);
+      this.#visibleGroupsCapacity = Math.max(1, initialGroups.groupCount);
+      this.#visibleGroups = buffer(
+        "View visible spatial groups",
+        4 + this.#visibleGroupsCapacity * 4
+      );
+      this.#visibleSlotsCapacity = Math.max(1, runtime.instanceCount);
+      this.#visibleSlots = buffer(
+        "View visible physical instance slots",
+        4 + this.#visibleSlotsCapacity * 4
+      );
+      this.#patchSlotsCapacity = mainForPatch !== undefined ? this.#visibleSlotsCapacity : 1;
+      this.#patchSlots = buffer(
+        "View offscreen shadow patch slots",
+        4 + this.#patchSlotsCapacity * 4
+      );
+      this.#visibleBitmapWords = Math.max(1, Math.ceil(Math.max(scene.highWaterCount, initialGroups.highWater) / 32));
+      this.#visibleBitmap = buffer(
+        "View visible physical slot bitmap",
+        this.#visibleBitmapWords * 4
+      );
+      this.rebuildInstanceBindGroup();
       this.configureTraversal();
       const pageCount = Math.max(1, product.pageCount);
       this.#demandActive = buffer("View bounded page demand accumulation", 32 + pageCount * 32);
@@ -540,15 +736,6 @@ export class ViewGeometryExecution {
       });
       device.queue.writeTexture({ texture: this.#emptyHzb }, new Float32Array([0]), {}, [1, 1]);
       this.#emptyHzbView = this.#emptyHzb.createView();
-      this.#emptyShadowTiles = this.allocate("Geometry/no shadow domain", SHADOW_TILE_DOMAIN_BYTES, GPUBufferUsage.STORAGE);
-      if (this.#ownsInstances) {
-        this.#instanceGroup = device.createBindGroup({
-          layout: this.#pack.instanceLayout,
-          entries: [camera, this.#instanceSettings!, scene.instances, runtime.activeSlots, this.instances].map(
-            (value, binding) => ({ binding, resource: { buffer: value } })
-          )
-        });
-      }
       this.#packetGroup = device.createBindGroup({
         layout: this.#pack.packetLayout,
         entries: [
@@ -642,7 +829,8 @@ export class ViewGeometryExecution {
         break;
       }
     }
-    if (!this.plan.update() && this.#settings && !frontierStale) {
+    const planUpdated = this.plan.update();
+    if (!planUpdated && this.#settings && !frontierStale) {
       return;
     }
     const replace = (
@@ -660,6 +848,7 @@ export class ViewGeometryExecution {
       return next;
     };
     const previousSeeds = this.#seeds;
+    const previousSlotBatch = this.#slotBatch;
     const previousSettings = this.#settings;
     const previousRejects = this.#rejects;
     const previousFrontierWord = this.#frontierWord;
@@ -697,25 +886,58 @@ export class ViewGeometryExecution {
         }
       }
     }
-    this.#frontierWord = this.#nodeCapacity * 12 + this.plan.seedWords;
+    // GPU emits Wave 0 root seeds directly from compacted visible_slots[] in
+    // O(N_visible), so the task buffer stores only the 3 queues + frontier bits.
+    this.#frontierWord = this.#nodeCapacity * 12;
     this.#seeds = replace(
       this.#seeds,
-      "View certified spatial seeds",
+      "View traversal queues and frontier",
       64 + this.#frontierWord * 4 + Math.max(16, frontier.byteLength),
       storage
     );
-    const seedPages = previousSeeds !== this.#seeds ? this.plan.pages : this.plan.uploads;
-    for (const page of seedPages) {
-      if (page.plan!.seeds.byteLength) {
-        device.queue.writeBuffer(this.#seeds,
-          64 + this.#nodeCapacity * 3 * 16 + page.offset * 4, page.plan!.seeds);
-      }
-    }
     if (
       frontier.length &&
       (frontierChanged || previousSeeds !== this.#seeds || previousFrontierWord !== this.#frontierWord)
     ) {
       device.queue.writeBuffer(this.#seeds, 64 + this.#frontierWord * 4, frontier);
+    }
+    if (this.plan.batches.length > 1) {
+      const slotCount = Math.max(1, this.scene.highWaterCount);
+      this.#slotBatch = replace(this.#slotBatch, "View multi-batch slot map", slotCount * 4, storage);
+      if (planUpdated || previousSlotBatch !== this.#slotBatch) {
+        if (this.#slotBatchWords.length < slotCount) {
+          this.#slotBatchWords = new Uint32Array(slotCount);
+        }
+        this.#slotBatchWords.fill(0xffffffff, 0, slotCount);
+        const pages = this.plan.pages;
+        let pageCursor = 0;
+        for (let batchIndex = 0; batchIndex < this.plan.batches.length; batchIndex++) {
+          const batch = this.plan.batches[batchIndex]!;
+          const batchEnd = batch.first + batch.count;
+          for (let seedIndex = batch.first; seedIndex < batchEnd; seedIndex++) {
+            while (pageCursor < pages.length) {
+              const page = pages[pageCursor]!;
+              const pageEnd = (page.offset + (page.plan?.seeds.length ?? 0)) / 4;
+              if (seedIndex < pageEnd) {
+                break;
+              }
+              pageCursor++;
+            }
+            if (pageCursor >= pages.length) {
+              break;
+            }
+            const page = pages[pageCursor]!;
+            const localSeed = seedIndex - page.offset / 4;
+            const physicalSlot = page.plan!.seeds[localSeed * 4]!;
+            if (physicalSlot < slotCount) {
+              this.#slotBatchWords[physicalSlot] = batchIndex;
+            }
+          }
+        }
+        device.queue.writeBuffer(this.#slotBatch, 0, this.#slotBatchWords.buffer, 0, slotCount * 4);
+      }
+    } else {
+      this.#slotBatch = replace(this.#slotBatch, "View single-batch slot placeholder", 4, storage);
     }
     const batchCount = Math.max(1, this.plan.batches.length);
     if (this.#settingsBytes?.length !== batchCount * 512) {
@@ -767,8 +989,21 @@ export class ViewGeometryExecution {
           ].map((buffer, index) => ({ binding: index + 2, resource: { buffer } }))
         ]
       });
+    const emitGroup = (offset: number) =>
+      device.createBindGroup({
+        layout: this.#pack.emitSeedsLayout,
+        entries: [
+          { binding: 0, resource: { buffer: this.#settings, offset, size: 128 } },
+          { binding: 1, resource: { buffer: product.metadata } },
+          { binding: 2, resource: { buffer: this.scene.instances } },
+          { binding: 3, resource: { buffer: this.#visibleSlots } },
+          { binding: 4, resource: { buffer: this.#slotBatch } },
+          { binding: 5, resource: { buffer: this.#seeds } }
+        ]
+      });
     const stableBindings =
       previousSeeds === this.#seeds &&
+      previousSlotBatch === this.#slotBatch &&
       previousSettings === this.#settings &&
       previousRejects === this.#rejects;
     this.#batches = rejects.map((batch, index) => ({
@@ -780,11 +1015,191 @@ export class ViewGeometryExecution {
       recoveryGroup:
         stableBindings && this.#batches[index]
           ? this.#batches[index]!.recoveryGroup
-          : selectionGroup(index * 512 + 256)
+          : selectionGroup(index * 512 + 256),
+      emitGroup:
+        stableBindings && this.#batches[index]
+          ? this.#batches[index]!.emitGroup
+          : emitGroup(index * 512)
     }));
     for (const asset of this.plan.bounds) {
       this.#boundsRevisions.set(asset.bounds, asset.bounds.revision);
     }
+  }
+
+  private rebuildInstanceBindGroup(): void {
+    const slotSource = this.#mainForPatch !== undefined ? this.#patchSlots : this.#visibleSlots;
+    this.#instanceGroup = this.graphics.device.createBindGroup({
+      layout: this.#pack.instanceLayout,
+      entries: [this.camera, this.#instanceSettings, this.scene.instances, slotSource, this.instances].map(
+        (value, binding) => ({ binding, resource: { buffer: value } })
+      )
+    });
+  }
+
+  private rebuildBatchEmitGroups(): void {
+    const device = this.graphics.device;
+    const product = this.runtime.virtualGeometry!;
+    this.#batches = this.#batches.map((batch, index) => ({
+      ...batch,
+      emitGroup: device.createBindGroup({
+        layout: this.#pack.emitSeedsLayout,
+        entries: [
+          { binding: 0, resource: { buffer: this.#settings, offset: index * 512, size: 128 } },
+          { binding: 1, resource: { buffer: product.metadata } },
+          { binding: 2, resource: { buffer: this.scene.instances } },
+          { binding: 3, resource: { buffer: this.#visibleSlots } },
+          { binding: 4, resource: { buffer: this.#slotBatch } },
+          { binding: 5, resource: { buffer: this.#seeds } }
+        ]
+      })
+    }));
+  }
+
+  private ensureCullResources(command: GPUCommandContext, frame: ViewGeometryFrame): GpuInstanceGroupBindings {
+    const device = this.graphics.device;
+    const storage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
+    const groups = this.graphics.gpu_scene.instanceGroups(this.runtime.instanceHandle, command);
+    const shadowTiles = frame.shadowTiles ?? this.#emptyShadowTiles;
+    const canReuseMain =
+      this.#mainForPatch !== undefined &&
+      this.#mainForPatch.currentGeneration === frame.generation &&
+      frame.generation !== 0;
+    const mainBitmap = canReuseMain ? this.#mainForPatch!.visibleBitmap : this.#emptyBitmap;
+
+    const retireLater = (previous: GPUBuffer) => {
+      command.destroyAfterGpuDone({ destroy: () => this.releaseBuffer(previous) });
+    };
+
+    let visibleGroupsChanged = false;
+    let visibleSlotsChanged = false;
+    let patchSlotsChanged = false;
+    let visibleBitmapChanged = false;
+
+    if (groups.groupCount > this.#visibleGroupsCapacity) {
+      const previous = this.#visibleGroups;
+      this.#visibleGroupsCapacity = Math.max(groups.groupCount, this.#visibleGroupsCapacity * 2);
+      this.#visibleGroups = this.allocate(
+        "View visible spatial groups",
+        4 + this.#visibleGroupsCapacity * 4,
+        storage
+      );
+      retireLater(previous);
+      visibleGroupsChanged = true;
+    }
+
+    const neededSlots = Math.max(1, this.runtime.instanceCount);
+    if (neededSlots > this.#visibleSlotsCapacity) {
+      const previous = this.#visibleSlots;
+      this.#visibleSlotsCapacity = Math.max(neededSlots, this.#visibleSlotsCapacity * 2);
+      this.#visibleSlots = this.allocate(
+        "View visible physical instance slots",
+        4 + this.#visibleSlotsCapacity * 4,
+        storage
+      );
+      retireLater(previous);
+      visibleSlotsChanged = true;
+    }
+
+    if (this.#mainForPatch !== undefined && neededSlots > this.#patchSlotsCapacity) {
+      const previous = this.#patchSlots;
+      this.#patchSlotsCapacity = Math.max(neededSlots, this.#patchSlotsCapacity * 2);
+      this.#patchSlots = this.allocate(
+        "View offscreen shadow patch slots",
+        4 + this.#patchSlotsCapacity * 4,
+        storage
+      );
+      retireLater(previous);
+      patchSlotsChanged = true;
+    }
+
+    const neededBitmapWords = Math.max(1, Math.ceil(Math.max(this.scene.highWaterCount, groups.highWater) / 32));
+    if (neededBitmapWords > this.#visibleBitmapWords) {
+      const previous = this.#visibleBitmap;
+      this.#visibleBitmapWords = Math.max(neededBitmapWords, this.#visibleBitmapWords * 2);
+      this.#visibleBitmap = this.allocate(
+        "View visible physical slot bitmap",
+        this.#visibleBitmapWords * 4,
+        storage
+      );
+      retireLater(previous);
+      visibleBitmapChanged = true;
+    }
+
+    if (visibleSlotsChanged || patchSlotsChanged) {
+      this.rebuildInstanceBindGroup();
+    }
+    if (visibleSlotsChanged) {
+      this.rebuildBatchEmitGroups();
+    }
+
+    if (
+      this.#cullGroupBindGroup === undefined ||
+      groups.groups !== this.#boundGroupsBuffer ||
+      shadowTiles !== this.#boundCullShadowTiles ||
+      visibleGroupsChanged
+    ) {
+      this.#cullGroupBindGroup = device.createBindGroup({
+        layout: this.#pack.cullGroupsLayout,
+        entries: [
+          { binding: 0, resource: { buffer: this.#view } },
+          { binding: 1, resource: { buffer: this.#cullSettings } },
+          { binding: 2, resource: { buffer: groups.groups } },
+          { binding: 3, resource: { buffer: shadowTiles } },
+          { binding: 4, resource: { buffer: this.#visibleGroups } }
+        ]
+      });
+    }
+
+    if (
+      this.#cullPrepareBindGroup === undefined ||
+      visibleGroupsChanged ||
+      visibleSlotsChanged ||
+      patchSlotsChanged
+    ) {
+      this.#cullPrepareBindGroup = device.createBindGroup({
+        layout: this.#pack.cullPrepareLayout,
+        entries: [
+          { binding: 0, resource: { buffer: this.#cullSettings } },
+          { binding: 1, resource: { buffer: this.#visibleGroups } },
+          { binding: 2, resource: { buffer: this.#visibleSlots } },
+          { binding: 3, resource: { buffer: this.#patchSlots } },
+          { binding: 4, resource: { buffer: this.#cullDispatch } }
+        ]
+      });
+    }
+
+    if (
+      this.#cullInstanceBindGroup === undefined ||
+      groups.members !== this.#boundMembersBuffer ||
+      shadowTiles !== this.#boundCullShadowTiles ||
+      mainBitmap !== this.#boundMainBitmap ||
+      visibleGroupsChanged ||
+      visibleSlotsChanged ||
+      patchSlotsChanged ||
+      visibleBitmapChanged
+    ) {
+      this.#cullInstanceBindGroup = device.createBindGroup({
+        layout: this.#pack.cullInstancesLayout,
+        entries: [
+          { binding: 0, resource: { buffer: this.#view } },
+          { binding: 1, resource: { buffer: this.#cullSettings } },
+          { binding: 2, resource: { buffer: groups.members } },
+          { binding: 3, resource: { buffer: this.scene.instances } },
+          { binding: 4, resource: { buffer: shadowTiles } },
+          { binding: 5, resource: { buffer: this.#visibleGroups } },
+          { binding: 6, resource: { buffer: mainBitmap } },
+          { binding: 7, resource: { buffer: this.#visibleSlots } },
+          { binding: 8, resource: { buffer: this.#patchSlots } },
+          { binding: 9, resource: { buffer: this.#visibleBitmap } }
+        ]
+      });
+    }
+
+    this.#boundGroupsBuffer = groups.groups;
+    this.#boundMembersBuffer = groups.members;
+    this.#boundCullShadowTiles = shadowTiles;
+    this.#boundMainBitmap = mainBitmap;
+    return groups;
   }
 
   private releaseBuffer(buffer: GPUBuffer): void {
@@ -952,6 +1367,7 @@ export class ViewGeometryExecution {
       excludedFlags: 0
     });
     this.configureTraversal(command, frame);
+    const instanceGroups = this.ensureCullResources(command, frame);
     this.#frame = frame;
     this.#currentGeneration = frame.generation;
     this.#selectedEncoder = undefined;
@@ -960,6 +1376,7 @@ export class ViewGeometryExecution {
     this.#packetGeneration = 0;
     const encoder = command.gpu_encoder,
       device = this.graphics.device;
+    const maxGroupsPerDim = Number(device.limits.maxComputeWorkgroupsPerDimension);
     const words = this.#controlWords;
     words.fill(0);
     words[2] = frame.generation;
@@ -976,7 +1393,7 @@ export class ViewGeometryExecution {
       Math.max(1, this.runtime.instanceCount),
       1,
       true,
-      Number(device.limits.maxComputeWorkgroupsPerDimension),
+      maxGroupsPerDim,
       {
         viewportWidth: frame.viewportWidth,
         coneEnabled,
@@ -990,13 +1407,27 @@ export class ViewGeometryExecution {
     // SSE must use this frame's projective transform. Prediction has its own
     // frozen previous transform in SelectionSettings; it cannot supply LOD.
     encoder.copyBufferToBuffer(this.camera, 384, this.#view, HIERARCHICAL_VIEW_OFFSETS.worldToClip, 64);
-    if (this.#ownsInstances) {
-      this.#instanceWords[0] = this.runtime.instanceCount;
-      this.#instanceWords[1] = frame.generation;
-      this.#instanceWords[2] = 0;
-      this.#instanceWords[3] = 0;
-      device.queue.writeBuffer(this.#instanceSettings!, 0, this.#instanceWords);
-    }
+
+    const patchMode = this.#mainForPatch !== undefined;
+    const shadowMode = frame.shadowTiles !== undefined;
+    const requiredFlags = (frame.requiredFlags ?? 0) >>> 0;
+    const excludedFlags = (frame.excludedFlags ?? GPU_INSTANCE_FLAGS.Transparent) >>> 0;
+    const slotCapacity = patchMode ? this.#patchSlotsCapacity : this.#visibleSlotsCapacity;
+    this.#cullWords[0] = instanceGroups.groupCount;
+    this.#cullWords[1] = Math.max(this.scene.highWaterCount, instanceGroups.highWater);
+    this.#cullWords[2] = maxGroupsPerDim;
+    this.#cullWords[3] = (patchMode ? 1 : 0) | (shadowMode ? 2 : 0);
+    this.#cullWords[4] = requiredFlags;
+    this.#cullWords[5] = excludedFlags;
+    this.#cullWords[6] = this.#visibleGroupsCapacity;
+    this.#cullWords[7] = slotCapacity;
+    device.queue.writeBuffer(this.#cullSettings, 0, this.#cullWords);
+
+    this.#instanceWords[0] = slotCapacity;
+    this.#instanceWords[1] = frame.generation;
+    this.#instanceWords[2] = 0;
+    this.#instanceWords[3] = 0;
+    device.queue.writeBuffer(this.#instanceSettings, 0, this.#instanceWords);
     if (this.raster) {
       const vpW = Math.min(65535, Math.max(1, Math.round(frame.viewportWidth)));
       const vpH = Math.min(65535, Math.max(1, Math.round(frame.hierarchyView.viewportHeight)));
@@ -1020,12 +1451,14 @@ export class ViewGeometryExecution {
       device.queue.writeBuffer(this.#rasterView, 144, this.#rasterPayloadWords);
     }
     const settings = new DataView(this.#settingsBytes.buffer);
+    const singleBatch = this.#batches.length === 1;
     for (let index = 0; index < this.#batches.length; index++) {
       const batch = this.#batches[index]!;
+      const batchFilter = singleBatch ? 0xffffffff : index;
       for (let mode = 0; mode < 2; mode++) {
         const at = index * 512 + mode * 256;
-        settings.setUint32(at, batch.first, true);
-        settings.setUint32(at + 4, batch.count, true);
+        settings.setUint32(at, batchFilter, true);
+        settings.setUint32(at + 4, this.#visibleSlotsCapacity, true);
         settings.setUint32(at + 8, this.capacity.refs, true);
         settings.setUint32(at + 12, mode, true);
         settings.setUint32(at + 16, batch.rejectionWords, true);
@@ -1040,20 +1473,50 @@ export class ViewGeometryExecution {
         for (let lane = 0; lane < 16; lane++)
           settings.setFloat32(at + 48 + lane * 4, previous?.[lane] ?? Number(lane % 5 === 0), true);
         settings.setUint32(at + 112, this.#nodeCapacity, true);
-        settings.setUint32(at + 116, this.#nodeCapacity * 3, true);
+        settings.setUint32(at + 116, 0, true);
         settings.setUint32(at + 120, this.#frontierWord, true);
+        settings.setUint32(at + 124, maxGroupsPerDim, true);
       }
     }
     device.queue.writeBuffer(this.#settings, 0, this.#settingsBytes);
     this.demand.watchAbort(command);
     this.demand.begin(encoder);
-    if (this.#ownsInstances) {
-      const pass = beginNativeComputePass(encoder, 245, { label: "Geometry/frozen instance transforms" });
+
+    encoder.clearBuffer(this.#visibleGroups, 0, 4);
+    encoder.clearBuffer(this.#visibleSlots, 0, 4);
+    if (patchMode) {
+      encoder.clearBuffer(this.#patchSlots, 0, 4);
+    }
+    encoder.clearBuffer(this.#visibleBitmap, 0, this.#visibleBitmapWords * 4);
+
+    if (instanceGroups.groupCount > 0) {
+      const passLabel = patchMode
+        ? "Geometry/shadow pre-cull and patch transforms"
+        : this.role === "transparent"
+          ? "Geometry/transparent pre-cull and transforms"
+          : "Geometry/frozen instance transforms";
+      const pass = beginNativeComputePass(encoder, 245, {
+        label: passLabel
+      });
+      const groupWorkgroups = Math.ceil(instanceGroups.groupCount / 64);
+      pass.setPipeline(this.#pack.cullGroups.requirePrepared());
+      pass.setBindGroup(0, this.#cullGroupBindGroup!);
+      pass.dispatchWorkgroups(
+        Math.min(groupWorkgroups, maxGroupsPerDim),
+        Math.ceil(groupWorkgroups / maxGroupsPerDim)
+      );
+      pass.setPipeline(this.#pack.prepareCullInstances.requirePrepared());
+      pass.setBindGroup(0, this.#cullPrepareBindGroup!);
+      pass.dispatchWorkgroups(1);
+      pass.setPipeline(this.#pack.cullInstances.requirePrepared());
+      pass.setBindGroup(0, this.#cullInstanceBindGroup!);
+      pass.dispatchWorkgroupsIndirect(this.#cullDispatch, 0);
+      pass.setPipeline(this.#pack.prepareSnapshot.requirePrepared());
+      pass.setBindGroup(0, this.#cullPrepareBindGroup!);
+      pass.dispatchWorkgroups(1);
       pass.setPipeline(this.#pack.instance.requirePrepared());
-      pass.setBindGroup(0, this.#instanceGroup!);
-      const groups = Math.ceil(this.runtime.instanceCount / 64),
-        max = Number(device.limits.maxComputeWorkgroupsPerDimension);
-      pass.dispatchWorkgroups(Math.min(groups, max), Math.ceil(groups / max));
+      pass.setBindGroup(0, this.#instanceGroup);
+      pass.dispatchWorkgroupsIndirect(this.#cullDispatch, 16);
       pass.end();
     }
     command.observeSubmission({
@@ -1177,6 +1640,14 @@ export class ViewGeometryExecution {
       let pass = beginNativeComputePass(encoder, recovery ? 248 : 247, {
         label: recovery ? "Geometry/ordered recovery traversal" : "Geometry/ordered first traversal"
       });
+      if (!recovery) {
+        pass.setBindGroup(0, batch.emitGroup);
+        pass.setBindGroup(1, this.#dispatchGroup);
+        pass.setPipeline(this.#pack.prepareEmitSeeds.requirePrepared());
+        pass.dispatchWorkgroups(1);
+        pass.setPipeline(this.#pack.emitSeeds.requirePrepared());
+        pass.dispatchWorkgroupsIndirect(this.#dispatchArguments, 0);
+      }
       pass.setBindGroup(0, selectionGroup);
       pass.setBindGroup(1, hzbGroup);
       pass.setBindGroup(2, this.#dispatchGroup);

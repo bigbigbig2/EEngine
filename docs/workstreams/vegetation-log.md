@@ -57,3 +57,34 @@ verifies:
 - **未核对**：默认 VSM atlas 尺寸、`MotionInvalid` 初值、Pine 材质数、`asset-package-planner.mjs` 是否间接消费 cell。
 - **二轮复核**（提交前）：抽读 `FrameGraph.ts:1117-1126`、`GpuScene.ts:630-632`、`VsmDepthBoundsPass.ts:379-385`、`:520-539`、`NativeTaaRuntime.ts:407-410`、`RendererCore.ts:3772-3785`、`xegtao_temporal.ts:113-116`，均与正文一致；修正 7 处文内不一致：5.12 B-Q2(b) 写成 N1–N4（应为 N1–N5）；5.11 开工前置漏 B-Q7/B-Q8、误把依赖 A 的 B-Q4 归为纯 CPU；B-Q5 停问条件与卡 B 不一致；材质数“约 2–4”无依据，改为未核对的 1–8 假设区间；树根数标明按每树 1 根计；EINS 加列的 8.3 MB 写明是盘上差别（GPU 侧两种放法相同）；TAA 软 disocclusion 条件补上“邻域无实例匹配”。
 - 未改引擎源码，未跑 GPU。
+
+## 2026-12-02 至 2026-12-03：模块 A——引擎底层实例组前置剔除 + GPU 直接 $O(N_{\text{visible}})$ 种子发射 + VSM 加固（含开源对标复核）
+
+- **范围明确**：本轮仅落地引擎通用的底层核心升级（不预埋植被业务代码或 Phase 2–4 路线，植被系统另行单独设计）。
+- **核心实现**：
+  - `engine/src/gpu/GpuInstanceGroups.ts` + `GpuScene.ts`：新增物理槽 64-slot 空间组索引（32 B/组：`aabb_min`、`packed_meta` 含 `count / flags_and / unbounded`、`aabb_max`、`flags_union`），按 `(transparent, geometry_record_index, floor(worldXZ / 64m))` 分桶、0.25 m XZ Morton 排序；采用按需懒建 + `patch()` 脏组增量刷新，支持 `candidateDomain` 事务提交/回滚与 fence 退役，不干扰既有 `GpuScene` patch 写入字节合同。
+  - `engine/src/shaders/view_geometry_cull.ts` + `shadow_tile_domain.ts` + `view_geometry_instances.ts` + `view_geometry_selection.ts` + `ViewGeometryExecution.ts` + `ShadowGeometryWork.ts`：
+    - 完整移除全实例 `ceil(N/64)` 静态快照路径与 `O(S)` 全种子扫描（不留开关与退路），改为 `cull_groups → prepare_cull_instances_dispatch → cull_instances → prepare_snapshot_dispatch → indirect_snapshot`；
+    - 对标 NVIDIA `vk_lod_clusters/traversal_init` 与 UE5 `Nanite/InstanceCull`，将 Wave 0 改为 **`emit_visible_seeds`**：仅按 `ceil(visible_slots.count / 64)` 间接派发，直接从 `metadata` 解析每个可见实例已重定位的根节点并写入 `tasks.records[0..nodeCapacity-1]`（单批 `batch.x = 0xffffffff` 零额外查询；多批查 `slot_batch[slot]` 仍为 $O(N_{\text{visible}})$），完全移除 GPU 侧 CPU 种子表存储与上传（`#frontierWord = #nodeCapacity * 12`），`viewGeometryStorageBuffersPerStage(banks)` 仍保持 `banks + 10`；
+    - 光视图通过 `cull_groups` 单 lane 工作组统一检查 `shadow_domain_any_selected()` 在 0 脏页时直接退出（0 可见组 / 0 快照 / 0 种子发射 / 0 Wave 0），非 0 脏页时对比 `main.visibleBitmap` 仅对画外阴影 caster 补写共享 `main.instances`（断言 `main.camera === shadow.camera`）；
+    - `begin_packet_selection` 对 Wave 0 根节点超容量计入 `output.control.traversal_dropped`，不再静默截断；`view_geometry_instances.ts` 与 `view_geometry_cull.ts` 补齐数组越界防御检查。
+  - `VisibilityFeature.ts` + `FrameProgramLowering.ts`：光视图节点将 `frameInstances` 改为 `write` 产出 v2；拆分 `transparentGeometryResourcesAfterShadow` 并把所有 VSM 之后/传递依赖光视图的消费者（`localLightWork`、`clouds`、`xeGtaoFilter`、`OpaqueDirectionalLightPass`、`NativeSurface`、`NativeTransparency`）改读 v2，FrameGraph 0 环。
+  - `engine/src/shaders/vsm/vsm_caster_invalidation.ts`：将过时的 `maximum_slope = 10002.0` 收紧为 `64.0`（与 `vsm_sampling.ts` `clamp(slope, -8, 8)` 的 L1 ≤ 16 保持 4× 保守余量，将 `reference_limit` 收缩 156×）。
+- **开源对标复核发现并当场修复的缺陷**：
+  1. **修复 `GpuInstanceGroups.ts` 仿射矩阵转置 bug（高危）**：`readWorldCenterXZ` 与 `recomputeInstanceGroupRecord` 初版按行读取了列主序 `current_affine`（`GpuInstanceAbi.ts:336-349`），旋转/切变/非均匀缩放物体会产生错误组 AABB；已改为与 `GpuScene.ts:197-208` 严格一致的列主序读取，并补充 `1e19 / f32` 上限 fail-open 与旋转切变单测。
+  2. **彻底消除 `filter_batch_seeds` $O(S)$ 尾巴**：用 GPU 直接 `emit_visible_seeds` 替代按位图扫描全量 CPU 种子表，单批/多批统一 $O(N_{\text{visible}})$，同步省去 GPU 种子表显存与上传。
+  3. **修复 `cull_groups` 跨实现 WGSL uniformity 与冗余读**：将 `shadow_domain_any_selected()` 移至 `lane == 0` + `workgroupUniformLoad`，单工作组减少 64× 存储读。
+  4. **补齐 Wave 0 根种子溢出记账**：`begin_packet_selection` 超过 `selection.tasks.x` 时累加 `traversal_dropped`。
+- **否决方案**：
+  - 否决在 `GpuScene.patch/remove` 中立即向 `command` 追加组索引 `writeBuffer`（会污染既有实例表写跨度合同并在无渲染消费者时做无用功）→ 改为按需懒建 + `instanceGroups(handle, command)` 增量提交 + abort 备份回滚。
+  - 否决在 `cull_instances` 中前置 PrevHZB 剔除（会跳过被上一帧遮挡实例的 `frameInstances` 快照，迫使同帧 `currentHzb` 恢复额外做二次快照；保持视锥/阴影域前置剔除 + 既有两阶段 HZB 在 `select_nodes`/`select_groups` 中执行，兼顾零额外快照与完整遮挡恢复）。
+  - 否决在 `filter_batch_seeds` 中继续保留旧 CPU 种子表 GPU 拷贝 → 一次性切换为 `emit_visible_seeds` 并删除旧过滤路径。
+- **验证证据（RTX 2060 SUPER，Headless Chrome 158，严格串行，2026-12-03 审计升级后全量复跑）**：
+  - 编译与文档：`tsc --noEmit` + `npm --prefix engine run build:test` + `node tools/check-docs.mjs` 0 错误。
+  - 点名 Node 单测（8 个文件）：`gpu-instance-groups`（含列主序旋转/切变 AABB 8 角点真值对照与 `1e19` fail-open 回归测试）、`instance-slot-domain`、`runtime-geometry-instance-residency-v2`、`view-geometry-storage-limit`、`view-geometry-products`、`geometry-traversal-plan-pages`、`frame-program`、`vsm-settings` **70/70 PASS**。
+  - 真实 GPU Oracle（8 项严格串行全绿）：
+    - `view-geometry-precull`（单批直发 `emit_visible_seeds`）：`mainVisitedNodes=1`、`shadowSteadyStateVisitedNodes=0`、`shadowSteadyStateSelectedClusters=0`、画外阴影 `litToShadowRatio=26.04×`、16,384 实例角视 pre-cull **99.75%**（`41/16384`）、增量 `patch()` `41→42`；
+    - `view-geometry-coverage`（130 实例 / 128 refs 多批 `slot_batch` 路径）、`view-geometry-cluster-recovery`、`view-geometry-reject-pressure`：全部 `missing=0, extra=0, maximumDepthError=0`；
+    - `m3-virtual-geometry-culling`、`vsm-local-invalidation`（4,580 断言含 `receiverDepthDebt`）、`vsm-resident-raster`（`clipDistances` 开/关）、`vsm-n3`：全部 PASS。
+  - Bistro 1080p 基线参考（首轮采集 `.local/validation/phase1-bistro-precull/summary.json`、`bistro-1080p.png`）：VSM 开、GI 关，0 console/page/GPU 错误，`nativeScopeSumMs` P50 **12.06 ms** / P95 **12.58 ms**，scope 245 P50 **0.131 ms**。
+  - 未运行项：按协作规则未运行全库 `npm test`；旧 oracle `vsm-bias` 因既有的 `vsm_sample_page` 符号移除失败，与本次改动无关。

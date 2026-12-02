@@ -61,7 +61,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       let receiver = vsm_decode_ordered_depth(spatial_coverage[1]);
       let depth_margin = (abs(cache_depth[0].x) + abs(cache_depth[0].y) + abs(receiver) + 1.0) * 0.00006;
       let offset = select(6.0, 1.0, constants.control.w == 1u);
-      let maximum_slope = 10002.0;
+      // vsm_sampling.ts clamps receiver-plane slope per axis to [-8, 8] (L1 <= 16 texels/texel);
+      // 64.0 keeps a 4x conservative guard while avoiding the stale 10002.0 slope blow-up.
+      let maximum_slope = 64.0;
       reference_limit = receiver + offset * maximum_slope * texel + depth_margin;
       if debt != 0u && !(vsm_decode_ordered_depth(debt) > reference_limit) {
         dirty = true;

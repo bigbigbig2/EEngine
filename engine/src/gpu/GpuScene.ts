@@ -19,6 +19,12 @@ import {
   GPU_INSTANCE_RECORD_STRIDE,
   GPU_INSTANCE_STATIC_RECORD_STRIDE
 } from "./GpuInstanceAbi.js";
+import {
+  buildInstanceGroupIndexCpu,
+  recomputeInstanceGroupRecord,
+  GPU_INSTANCE_GROUP_RECORD_STRIDE,
+  type GpuInstanceGroupBindings
+} from "./GpuInstanceGroups.js";
 import { recordGpuQueueUpload } from "./GpuQueueEvidence.js";
 import type { ResourceAccounting, ResourceHandle as AccountingResourceHandle } from "./ResourceAccounting.js";
 
@@ -297,6 +303,21 @@ type EntryState =
   | "released"
   | "aborted";
 
+interface InstanceGroupIndexBackup {
+  readonly groupIds: readonly number[];
+  readonly previousBytes: Uint8Array<ArrayBuffer>;
+}
+
+interface InstanceGroupIndexEntry {
+  readonly groups: GPUBuffer;
+  readonly members: GPUBuffer;
+  readonly groupCount: number;
+  readonly groupBytes: Uint8Array<ArrayBuffer>;
+  readonly memberLocalOrdinals: Uint32Array;
+  readonly localToGroup: Int32Array;
+  revision: number;
+}
+
 interface InstanceSetEntry {
   readonly handle: InstanceSetHandle;
   readonly slot: number;
@@ -304,6 +325,10 @@ interface InstanceSetEntry {
   readonly physicalSlots: Uint32Array;
   readonly physicalGenerations: Uint32Array;
   readonly activeSlots: GPUBuffer;
+  groupIndex: InstanceGroupIndexEntry | null;
+  readonly dirtyGroupLocals: Set<number>;
+  pendingPatchDirtyLocals: number[] | null;
+  pendingPatchGroupBackup: InstanceGroupIndexBackup | null;
   readonly count: number;
   readonly bytes: Uint8Array<ArrayBuffer>;
   readonly lastTransformFrame: Uint32Array;
@@ -358,9 +383,11 @@ export class GpuScene {
   private candidateDomain: {
     handle: InstanceSetHandle;
     activeSlots: GPUBuffer;
+    groupIndex: InstanceGroupIndexEntry | null;
     physicalSlots: Uint32Array;
     bytes: Uint8Array<ArrayBuffer>;
   } | null = null;
+  private groupIndexRevision = 0;
   private activeInstanceCount = 0;
   private instanceSetCount = 0;
   private resourceEpoch = 1;
@@ -501,6 +528,10 @@ export class GpuScene {
         physicalSlots: reservation.slots,
         physicalGenerations: reservation.generations,
         activeSlots,
+        groupIndex: null,
+        dirtyGroupLocals: new Set(),
+        pendingPatchDirtyLocals: null,
+        pendingPatchGroupBackup: null,
         count: source.count,
         bytes: records,
         nextLocalId: source.count,
@@ -561,6 +592,8 @@ export class GpuScene {
           entry.state = "aborted";
           reserved.abort();
           this.destroyBuffer(entry.activeSlots);
+          this.destroyGroupIndex(entry.groupIndex);
+          entry.groupIndex = null;
           this.slots[slot]!.entry = undefined;
           if (generation < U32_MAX) this.freeSlots.push(slot);
           if (growth !== null) this.rollbackReplacement(growth);
@@ -659,7 +692,8 @@ export class GpuScene {
       physicalGenerations.set(entry.physicalGenerations.subarray(0, entry.count));
       physicalGenerations.set(reservation.generations, entry.count);
       activeSlots = this.createActiveSlots(physicalSlots, command);
-      this.candidateDomain = { handle, activeSlots, physicalSlots, bytes };
+      const candidate = { handle, activeSlots, groupIndex: null as InstanceGroupIndexEntry | null, physicalSlots, bytes };
+      this.candidateDomain = candidate;
       const lastTransformFrame = new Uint32Array(physicalSlots.length).fill(NEVER_PATCHED_FRAME);
       lastTransformFrame.set(entry.lastTransformFrame.subarray(0, entry.count));
       const nextEntry: InstanceSetEntry = {
@@ -669,6 +703,10 @@ export class GpuScene {
         physicalSlots,
         physicalGenerations,
         activeSlots,
+        groupIndex: null,
+        dirtyGroupLocals: new Set(),
+        pendingPatchDirtyLocals: null,
+        pendingPatchGroupBackup: null,
         lastTransformFrame,
         nextLocalId,
         state: "resident"
@@ -685,6 +723,7 @@ export class GpuScene {
           if (previous.state !== "pending-append") return;
           reserved.commit();
           previous.state = "released";
+          nextEntry.groupIndex = candidate.groupIndex;
           this.slots[previous.slot]!.entry = nextEntry;
           this.candidateDomain = null;
           this.activeInstanceCount += source.count;
@@ -705,6 +744,8 @@ export class GpuScene {
             previous.bytes.byteLength -
             metadataBytes(previous);
           this.retireBuffer(previous.activeSlots, command.gpuDone);
+          this.retireGroupIndex(previous.groupIndex, command.gpuDone);
+          previous.groupIndex = null;
           if (growth !== null) {
             this.commitReplacement(growth);
             this.resourceEpoch++;
@@ -720,6 +761,8 @@ export class GpuScene {
           reserved.abort();
           this.candidateDomain = null;
           this.destroyBuffer(nextEntry.activeSlots);
+          this.destroyGroupIndex(candidate.groupIndex);
+          candidate.groupIndex = null;
           if (growth !== null) this.rollbackReplacement(growth);
           this.abortedMutationCount++;
           this.pendingMutation = null;
@@ -730,6 +773,9 @@ export class GpuScene {
       });
     } catch (error) {
       reservation?.abort();
+      if (this.candidateDomain?.handle === handle) {
+        this.destroyGroupIndex(this.candidateDomain.groupIndex);
+      }
       this.candidateDomain = null;
       if (activeSlots) this.destroyBuffer(activeSlots);
       if (entry?.state === "pending-append") entry.state = "resident";
@@ -1019,7 +1065,8 @@ export class GpuScene {
           uploadedBytes += size;
         }
       }
-      this.candidateDomain = { handle, activeSlots, physicalSlots, bytes };
+      const candidate = { handle, activeSlots, groupIndex: null as InstanceGroupIndexEntry | null, physicalSlots, bytes };
+      this.candidateDomain = candidate;
       const target = replacement?.next ?? this.buffer;
       const changedRecords: number[] = [];
       for (const index of touched) {
@@ -1078,6 +1125,10 @@ export class GpuScene {
         physicalSlots,
         physicalGenerations,
         activeSlots,
+        groupIndex: null,
+        dirtyGroupLocals: new Set(),
+        pendingPatchDirtyLocals: null,
+        pendingPatchGroupBackup: null,
         lastTransformFrame,
         count: source.count,
         nextLocalId,
@@ -1094,6 +1145,7 @@ export class GpuScene {
           });
           reserved.commit();
           old.state = "released";
+          next.groupIndex = candidate.groupIndex;
           this.slots[old.slot]!.entry = next;
           this.candidateDomain = null;
           this.activeInstanceCount += next.count - old.count;
@@ -1103,6 +1155,8 @@ export class GpuScene {
           if (next.activeSlots !== old.activeSlots) {
             this.retireBuffer(old.activeSlots, fence);
           }
+          this.retireGroupIndex(old.groupIndex, fence);
+          old.groupIndex = null;
           if (growth) {
             this.commitReplacement(growth);
             this.resourceEpoch++;
@@ -1127,6 +1181,8 @@ export class GpuScene {
           if (next.activeSlots !== old.activeSlots) {
             this.destroyBuffer(next.activeSlots);
           }
+          this.destroyGroupIndex(candidate.groupIndex);
+          candidate.groupIndex = null;
           if (growth) this.rollbackReplacement(growth);
           this.pendingMutation = null;
           this.abortedMutationCount++;
@@ -1139,6 +1195,9 @@ export class GpuScene {
       restoreCpu?.();
       reservation?.abort();
       if (activeSlots && activeSlots !== previous?.activeSlots) this.destroyBuffer(activeSlots);
+      if (this.candidateDomain?.handle === handle) {
+        this.destroyGroupIndex(this.candidateDomain.groupIndex);
+      }
       if (replacement) this.rollbackReplacement(replacement);
       if (previous?.state === "pending-reconcile") previous.state = "resident";
       this.candidateDomain = null;
@@ -1465,6 +1524,37 @@ export class GpuScene {
         uploadedBytes += 4;
         uploadCalls++;
       }
+
+      // Record touched local indices for lazy spatial-group refresh on demand;
+      // keeps patch() write spans strictly scoped to the instance table.
+      const affectsGroups =
+        (staticOrders.length > 0 &&
+          (staticPatch!.boundsMin !== undefined || staticPatch!.boundsMax !== undefined)) ||
+        transformOrders.length > 0 ||
+        (materialOrders.length > 0 && materialFlags !== undefined) ||
+        visibilityOrders.length > 0;
+      const pendingDirtyLocals: number[] = [];
+      if (affectsGroups) {
+        if (staticPatch !== undefined && (staticPatch.boundsMin !== undefined || staticPatch.boundsMax !== undefined)) {
+          for (const order of staticOrders) {
+            pendingDirtyLocals.push(staticPatch.indices[order]!);
+          }
+        }
+        for (const order of transformOrders) {
+          pendingDirtyLocals.push(transformIndices![order]!);
+        }
+        if (materialFlags !== undefined) {
+          for (const order of materialOrders) {
+            pendingDirtyLocals.push(materialIndices![order]!);
+          }
+        }
+        for (const order of visibilityOrders) {
+          pendingDirtyLocals.push(visibilityPatch!.indices[order]!);
+        }
+      }
+      entry.pendingPatchDirtyLocals = pendingDirtyLocals.length > 0 ? pendingDirtyLocals : null;
+      entry.pendingPatchGroupBackup = null;
+
       const sourceBytes =
         staticUploadedBytes +
         transformOrders.length * 16 * 4 +
@@ -1489,6 +1579,13 @@ export class GpuScene {
           });
           if (entry.state !== "pending-patch") return;
           entry.state = "resident";
+          if (entry.pendingPatchDirtyLocals !== null && entry.groupIndex !== null) {
+            for (let i = 0; i < entry.pendingPatchDirtyLocals.length; i++) {
+              entry.dirtyGroupLocals.add(entry.pendingPatchDirtyLocals[i]!);
+            }
+          }
+          entry.pendingPatchDirtyLocals = null;
+          entry.pendingPatchGroupBackup = null;
           this.patchBatchCount++;
           this.patchedTransformCount += result.transformCount;
           this.patchedMaterialCount += result.materialCount;
@@ -1530,6 +1627,7 @@ export class GpuScene {
         aborted: () => {
           if (entry.state !== "pending-patch") return;
           restoreRecords(entry.bytes, dirtyIndices, previousRecords);
+          this.rollbackPendingPatchGroups(entry);
           for (let cursor = 0; cursor < transformOrders.length; cursor++) {
             const order = transformOrders[cursor]!;
             entry.lastTransformFrame[transformIndices![order]!] = previousFrames[cursor]!;
@@ -1545,6 +1643,7 @@ export class GpuScene {
       return result;
     } catch (error) {
       restoreRecords(entry.bytes, dirtyIndices, previousRecords);
+      this.rollbackPendingPatchGroups(entry);
       for (let cursor = 0; cursor < transformOrders.length; cursor++) {
         const order = transformOrders[cursor]!;
         entry.lastTransformFrame[transformIndices![order]!] = previousFrames[cursor]!;
@@ -1634,12 +1733,15 @@ export class GpuScene {
         removedSlots.slice().sort(),
         GPU_INSTANCE_RECORD_STRIDE
       );
-      this.candidateDomain = {
+      const remainingSlots = entry.physicalSlots.subarray(0, count);
+      const candidate = {
         handle,
         activeSlots: entry.activeSlots,
-        physicalSlots: entry.physicalSlots.subarray(0, count),
+        groupIndex: null as InstanceGroupIndexEntry | null,
+        physicalSlots: remainingSlots,
         bytes: entry.bytes
       };
+      this.candidateDomain = candidate;
       command.observeSubmission({
         submitted: (fence) => {
           void fence.catch(() => {
@@ -1649,7 +1751,15 @@ export class GpuScene {
             return;
           }
           entry.state = "released";
-          this.slots[entry.slot]!.entry = { ...entry, count, state: "resident" };
+          this.slots[entry.slot]!.entry = {
+            ...entry,
+            count,
+            groupIndex: candidate.groupIndex,
+            dirtyGroupLocals: new Set(),
+            pendingPatchDirtyLocals: null,
+            pendingPatchGroupBackup: null,
+            state: "resident"
+          };
           this.candidateDomain = null;
           this.pendingMutation = null;
           this.activeInstanceCount -= selected.length;
@@ -1660,6 +1770,8 @@ export class GpuScene {
             sourceBytes: uploadBytes,
             uploadedBytes: uploadBytes
           });
+          this.retireGroupIndex(entry.groupIndex, command.gpuDone);
+          entry.groupIndex = null;
           this.contentRevision++;
           this.recordChanges([{ revision: this.contentRevision, physicalSlot: 0, kind: "structural", oldWorldAabb: null, newWorldAabb: null }]);
           void this.physical.retire(removedSlots, removedGenerations, command.gpuDone).then(
@@ -1671,6 +1783,8 @@ export class GpuScene {
         },
         aborted: () => {
           if (entry.state === "pending-remove") {
+            this.destroyGroupIndex(candidate.groupIndex);
+            candidate.groupIndex = null;
             restore();
             this.abortedMutationCount++;
           }
@@ -1680,6 +1794,9 @@ export class GpuScene {
         }
       });
     } catch (error) {
+      if (this.candidateDomain?.handle === handle) {
+        this.destroyGroupIndex(this.candidateDomain.groupIndex);
+      }
       restore();
       throw error;
     }
@@ -1733,6 +1850,8 @@ export class GpuScene {
             () => undefined
           );
           this.retireBuffer(entry.activeSlots, command.gpuDone);
+          this.retireGroupIndex(entry.groupIndex, command.gpuDone);
+          entry.groupIndex = null;
         },
         aborted: () => {
           if (entry.state !== "pending-release") return;
@@ -1819,6 +1938,55 @@ export class GpuScene {
       activeSlots: domain.activeSlots,
       physicalSlots: domain.physicalSlots.subarray(0, count),
       count
+    });
+  }
+
+  /** Spatial 64-instance group index for coarse GPU frustum/shadow culling.
+   * Built lazily on demand and updated incrementally from committed or in-flight patches. */
+  instanceGroups(
+    handle: InstanceSetHandle,
+    command?: GPUCommandContext | GpuSceneCommand
+  ): GpuInstanceGroupBindings {
+    const entry = this.requireEntry(
+      handle,
+      "pending",
+      "resident",
+      "pending-patch",
+      "pending-append",
+      "pending-remove",
+      "pending-reconcile"
+    );
+    if (this.candidateDomain?.handle === handle) {
+      if (this.candidateDomain.groupIndex === null) {
+        this.candidateDomain.groupIndex = this.createGroupIndex(
+          this.candidateDomain.physicalSlots,
+          this.candidateDomain.bytes,
+          this.candidateDomain.physicalSlots.length
+        );
+      }
+      const groupIndex = this.candidateDomain.groupIndex;
+      return Object.freeze({
+        groups: groupIndex.groups,
+        members: groupIndex.members,
+        groupCount: groupIndex.groupCount,
+        highWater: this.physical.evidence().highWater,
+        revision: groupIndex.revision
+      });
+    }
+    if (entry.groupIndex === null) {
+      entry.groupIndex = this.createGroupIndex(entry.physicalSlots, entry.bytes, entry.count);
+      entry.dirtyGroupLocals.clear();
+      entry.pendingPatchGroupBackup = null;
+    } else if (entry.dirtyGroupLocals.size > 0 || entry.pendingPatchDirtyLocals !== null) {
+      this.flushDirtyGroups(entry, command);
+    }
+    const groupIndex = entry.groupIndex;
+    return Object.freeze({
+      groups: groupIndex.groups,
+      members: groupIndex.members,
+      groupCount: groupIndex.groupCount,
+      highWater: this.physical.evidence().highWater,
+      revision: groupIndex.revision
     });
   }
 
@@ -2047,6 +2215,8 @@ export class GpuScene {
       if (slot.entry !== undefined) {
         slot.entry.state = "released";
         this.destroyBuffer(slot.entry.activeSlots);
+        this.destroyGroupIndex(slot.entry.groupIndex);
+        slot.entry.groupIndex = null;
       }
       slot.entry = undefined;
     }
@@ -2244,6 +2414,167 @@ export class GpuScene {
       this.destroyBuffer(buffer);
       throw error;
     }
+  }
+
+  private createGroupIndex(
+    physicalSlots: Uint32Array,
+    bytes: Uint8Array,
+    count: number
+  ): InstanceGroupIndexEntry {
+    const cpu = buildInstanceGroupIndexCpu(physicalSlots, bytes, count);
+    const groups = this.createBuffer({
+      label: "GpuScene/spatial instance groups",
+      size: cpu.groupBytes.byteLength,
+      usage: STORAGE_USAGE,
+      mappedAtCreation: true
+    });
+    let members: GPUBuffer | undefined;
+    try {
+      new Uint8Array(groups.getMappedRange()).set(cpu.groupBytes);
+      groups.unmap();
+      members = this.createBuffer({
+        label: "GpuScene/spatial instance group members",
+        size: cpu.memberPhysicalSlots.byteLength,
+        usage: STORAGE_USAGE,
+        mappedAtCreation: true
+      });
+      new Uint32Array(members.getMappedRange()).set(cpu.memberPhysicalSlots);
+      members.unmap();
+      return {
+        groups,
+        members,
+        groupCount: cpu.groupCount,
+        groupBytes: cpu.groupBytes,
+        memberLocalOrdinals: cpu.memberLocalOrdinals,
+        localToGroup: cpu.localToGroup,
+        revision: ++this.groupIndexRevision
+      };
+    } catch (error) {
+      this.destroyBuffer(groups);
+      if (members !== undefined) {
+        this.destroyBuffer(members);
+      }
+      throw error;
+    }
+  }
+
+  private flushDirtyGroups(
+    entry: InstanceSetEntry,
+    command?: GPUCommandContext | GpuSceneCommand
+  ): void {
+    const groupIndex = entry.groupIndex;
+    if (groupIndex === null || groupIndex.groupCount === 0) {
+      entry.dirtyGroupLocals.clear();
+      return;
+    }
+    const pendingLocals = entry.pendingPatchDirtyLocals;
+    const seen = new Set<number>();
+    const dirtyGroupIds: number[] = [];
+    const addLocal = (localIndex: number) => {
+      if (localIndex >= groupIndex.localToGroup.length) {
+        return;
+      }
+      const groupId = groupIndex.localToGroup[localIndex]!;
+      if (groupId >= 0 && !seen.has(groupId)) {
+        seen.add(groupId);
+        dirtyGroupIds.push(groupId);
+      }
+    };
+    for (const localIndex of entry.dirtyGroupLocals) {
+      addLocal(localIndex);
+    }
+    if (pendingLocals !== null) {
+      for (let i = 0; i < pendingLocals.length; i++) {
+        addLocal(pendingLocals[i]!);
+      }
+    }
+    if (dirtyGroupIds.length === 0) {
+      entry.dirtyGroupLocals.clear();
+      return;
+    }
+    dirtyGroupIds.sort((left, right) => left - right);
+
+    // Save pre-patch CPU group records if an in-flight patch is being flushed,
+    // so an abort restores the exact prior CPU state cleanly.
+    if (pendingLocals !== null && entry.pendingPatchGroupBackup === null) {
+      const previousBytes = new Uint8Array(dirtyGroupIds.length * GPU_INSTANCE_GROUP_RECORD_STRIDE);
+      for (let i = 0; i < dirtyGroupIds.length; i++) {
+        const srcOffset = dirtyGroupIds[i]! * GPU_INSTANCE_GROUP_RECORD_STRIDE;
+        previousBytes.set(
+          groupIndex.groupBytes.subarray(srcOffset, srcOffset + GPU_INSTANCE_GROUP_RECORD_STRIDE),
+          i * GPU_INSTANCE_GROUP_RECORD_STRIDE
+        );
+      }
+      entry.pendingPatchGroupBackup = { groupIds: dirtyGroupIds.slice(), previousBytes };
+    }
+
+    const groupView = new DataView(groupIndex.groupBytes.buffer);
+    const recordView = new DataView(entry.bytes.buffer, entry.bytes.byteOffset, entry.bytes.byteLength);
+    for (let i = 0; i < dirtyGroupIds.length; i++) {
+      recomputeInstanceGroupRecord(groupView, dirtyGroupIds[i]!, groupIndex.memberLocalOrdinals, recordView);
+    }
+
+    let uploadedBytes = 0;
+    for (let first = 0; first < dirtyGroupIds.length; ) {
+      const firstGroup = dirtyGroupIds[first]!;
+      let end = first + 1;
+      while (end < dirtyGroupIds.length && dirtyGroupIds[end] === firstGroup + (end - first)) {
+        end++;
+      }
+      const byteOffset = firstGroup * GPU_INSTANCE_GROUP_RECORD_STRIDE;
+      const byteLength = (end - first) * GPU_INSTANCE_GROUP_RECORD_STRIDE;
+      if (command !== undefined) {
+        command.writeBuffer(groupIndex.groups, byteOffset, groupIndex.groupBytes.buffer, byteOffset, byteLength);
+      } else {
+        this.device.queue.writeBuffer(
+          groupIndex.groups,
+          byteOffset,
+          groupIndex.groupBytes.buffer,
+          byteOffset,
+          byteLength
+        );
+      }
+      uploadedBytes += byteLength;
+      first = end;
+    }
+    recordGpuQueueUpload(this.device.queue, "GpuScene/instance-groups", uploadedBytes);
+    groupIndex.revision = ++this.groupIndexRevision;
+    entry.dirtyGroupLocals.clear();
+    entry.pendingPatchDirtyLocals = null;
+  }
+
+  private rollbackPendingPatchGroups(entry: InstanceSetEntry): void {
+    const backup = entry.pendingPatchGroupBackup;
+    if (backup !== null && entry.groupIndex !== null) {
+      for (let i = 0; i < backup.groupIds.length; i++) {
+        const dstOffset = backup.groupIds[i]! * GPU_INSTANCE_GROUP_RECORD_STRIDE;
+        entry.groupIndex.groupBytes.set(
+          backup.previousBytes.subarray(
+            i * GPU_INSTANCE_GROUP_RECORD_STRIDE,
+            (i + 1) * GPU_INSTANCE_GROUP_RECORD_STRIDE
+          ),
+          dstOffset
+        );
+      }
+    }
+    entry.pendingPatchDirtyLocals = null;
+    entry.pendingPatchGroupBackup = null;
+  }
+
+  private destroyGroupIndex(index: InstanceGroupIndexEntry | null): void {
+    if (index === null) {
+      return;
+    }
+    this.destroyBuffer(index.groups);
+    this.destroyBuffer(index.members);
+  }
+
+  private retireGroupIndex(index: InstanceGroupIndexEntry | null, fence: Promise<void>): void {
+    if (index === null) {
+      return;
+    }
+    this.retireBuffer(index.groups, fence);
+    this.retireBuffer(index.members, fence);
   }
 
   private stampPhysicalGenerations(

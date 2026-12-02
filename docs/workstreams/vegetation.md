@@ -4,8 +4,12 @@ state: current
 verifies:
   files:
     - docs/design/eengine-vegetation-instance-hierarchy-2026-11.md
+    - engine/src/gpu/GpuInstanceGroups.ts
+    - engine/src/shaders/view_geometry_cull.ts
     - engine/src/shaders/view_geometry_instances.ts
     - engine/src/shaders/view_geometry_selection.ts
+    - engine/src/shaders/shadow_tile_domain.ts
+    - engine/src/shaders/vsm/vsm_caster_invalidation.ts
     - engine/src/gpu/GpuScene.ts
     - engine/src/gpu/ScenePublication.ts
     - engine/src/framegraph/FrameGraph.ts
@@ -21,6 +25,8 @@ verifies:
     - engine/src/render/vsm/VsmGeneration.ts
     - engine/src/render/vsm/VsmDepthBoundsPass.ts
     - engine/src/shaders/vsm/vsm_depth_bounds.ts
+    - engine/tests/unit/gpu-instance-groups.test.mjs
+    - engine/tests/oracle/view-geometry-precull-gpu.mjs
     - validation/labs/pine-forest/v0-run.mjs
     - tools/gpu-oracle/registry.mjs
 ---
@@ -29,12 +35,15 @@ verifies:
 
 [唯一设计](../design/eengine-vegetation-instance-hierarchy-2026-11.md) · [日志](vegetation-log.md) · [性能证据](../performance/vegetation.md) · [验证规则](../VALIDATION.md)
 
-## 状态（2026-11-27）
+## 状态（2026-12-03）
 
-- **路线（用户确认）**：瓶颈是作者实例数（207 万，其中树零件 119 万、地被 88 万），不是单棵树的三角数。路线：实例组层级剔除 → 树分档（展开零件 / 整株粗层 / impostor）→ 地被与地形交接 → VSM 缓存与整场景验收。
-- **设计状态**：模块 A 已按源码写透（设计第 4 节），并完成一轮源码复核：修正 3 处错误、补 4 处缺口（见下方[复核结论](#a-设计复核结论)）。**模块 B 已写透到可审批（设计第 5 节）**：选定路线 1（树根作为实例行 + 每帧树 pass + 档位谓词），否决 PART_REF；完成一轮源码复核，重读 76 处引用、修正 7 处（见[B 复核结论](#b-设计复核结论)）；**待批准 B-Q1 / B-Q2 / B-Q9**。C–E 写到源码依据与缺口清单（设计第 6–8 节），各自进入前补齐缺口。**只有设计，没有任何生产代码；未开工。**
+- **模块 A（引擎底层实例组前置剔除 + GPU 直接 $O(N_{\text{visible}})$ 种子发射 + VSM 0 脏页短路与失效加固）——已完成并经开源引擎对标复核**：
+  - 在 `GpuScene` 引入 64-slot 空间组索引（含列主序仿射旋转/切变保守世界 AABB 与 1e19/f32 fail-open）；
+  - 在 `ViewGeometryExecution` 把剔除前置到快照与 Wave 0 之前，并以 GPU 直接 `emit_visible_seeds`（从 `visible_slots[]` 直接解析 `metadata` 根节点，对标 NVIDIA `vk_lod_clusters/traversal_init` 与 UE5 `Nanite/InstanceCull`）取代 `O(S)` 全种子扫描与 GPU 种子表上传；
+  - 光视图支持 0 脏页工作组统一短路与画外 caster 补写（`FrameGraph` `frameInstances` v2 改线），并收紧 VSM `vsm_caster_invalidation` 的 `maximum_slope`（`10002.0 → 64.0`）。
+- **后续植被专项方案（地被 / 树木 / 风场）**：待模块 A 落地后另行单独讨论定案，不在本卡中预先绑定。
 - **V0 / V0b 已闭合并归档**：单株减面、tile 合并、卡片簇均已有证据否决，结论在[性能页](../performance/vegetation.md)的“已否决路线”表，不再重开。
-- **卡外前置**：G1 遍历容量已闭合（`7ee9c518`）；第九轮修复 1 已提交（`58826d58`），修复 2 与 [G2](geometry-lod-coverage.md) 暂停，分别并入模块 E 与模块 B 的覆盖证书。
+- **卡外前置**：G1 遍历容量已闭合（`7ee9c518`）；第九轮修复 1 已提交（`58826d58`）。
 
 ## 推进纪律
 
@@ -48,11 +57,8 @@ verifies:
 
 | 模块 | 目标与设计 | 验收口径 | 实测 | 提交 |
 | --- | --- | --- | --- | --- |
-| **A · 实例组层级剔除** | 设计第 4 节（已复核） | [卡](#a实例组层级剔除) | 未测 | — |
-| **B · 树分档** | 设计第 5 节（已复核，路线 1；待批准 B-Q1 / B-Q2 / B-Q9） | [卡](#b树分档) | 未测 | — |
-| C · 远景 impostor | 设计第 6 节；优先发布为驻留簇 | 同上 | 未测 | — |
-| D · 地被与地形交接 | 设计第 7 节；接管半径约 30 m | 同上 | 未测 | — |
-| E · VSM 缓存与整场景验收 | 设计第 8 节；现役页缓存 + 脏页预算之上补批固定成本与失效期读量 | 同上 | 未测 | — |
+| **A · 引擎核心升级（实例组前置剔除 + GPU 直接 $O(N_{\text{visible}})$ 种子发射 + VSM 0 脏页短路与失效加固）** | `GpuInstanceGroups` + `view_geometry_cull` + 间接快照 + GPU 直接 `emit_visible_seeds`（无 GPU 种子表）+ `FrameGraph` `frameInstances` v2 + VSM `maximum_slope=64` | [卡](#a实例组层级剔除) | 70/70 点名 Node 单测 + 8 项复核 GPU oracle 全绿（`missing=0, extra=0, maxDepthErr=0`；16,384 实例角视 pre-cull 99.75% `41/16384`，0 脏页阴影 `visitedNodes=0`，画外阴影比 26.04×） | 待提交 |
+| **后续植被系统（树木 / 地被 / 风场）** | 待模块 A 落地后单独讨论架构设计 | — | 未定案 | — |
 
 ## 模块卡
 

@@ -80,6 +80,32 @@ fn hierarchy_shadow_requested(sphere: EEngineWorldSphere) -> bool {
 fn hierarchy_shadow_selected(sphere: EEngineWorldSphere) -> bool {
   return hierarchy_shadow_requested(sphere);
 }
+fn shadow_domain_any_selected() -> bool {
+  for (var level = 0u; level < ${VSM_MAX_CLIP_LEVELS}u; level++) {
+    if shadow_tiles.clips[level].z <= 0.0 { continue; }
+    let base = level * ${SHADOW_TILE_WORDS_PER_CLIP}u;
+    if ((shadow_tiles.rows[base + 170u] | shadow_tiles.rows[base + 172u]) & (1u << 20u)) != 0u {
+      return true;
+    }
+  }
+  return false;
+}
+fn hierarchy_shadow_aabb_requested(world_min: vec3f, world_max: vec3f) -> bool {
+  let center = (world_min + world_max) * 0.5;
+  let extent = (world_max - world_min) * 0.5;
+  let light = (shadow_tiles.light_view * vec4f(center, 1.0)).xy;
+  let radius =
+    abs(shadow_tiles.light_view[0].xy) * extent.x +
+    abs(shadow_tiles.light_view[1].xy) * extent.y +
+    abs(shadow_tiles.light_view[2].xy) * extent.z;
+  for (var level = 0u; level < ${VSM_MAX_CLIP_LEVELS}u; level++) {
+    if shadow_tiles.clips[level].z <= 0.0 { continue; }
+    if shadow_domain_hit(light, radius, level, false) || shadow_domain_hit(light, radius, level, true) {
+      return true;
+    }
+  }
+  return false;
+}
 // Coarse guard pages (mip 5) of the coarsest active clip: the lowest
 // resolution any selected page can raster at.
 fn hierarchy_shadow_coarsest_texel() -> f32 {

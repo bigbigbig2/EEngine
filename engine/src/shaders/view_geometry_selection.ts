@@ -177,8 +177,16 @@ fn selection_dispatch(at: u32, count: u32, width: u32) {
 @compute @workgroup_size(1)
 fn begin_packet_selection() {
   atomicStore(&output.control.count, 0u);
-  var count = selection.batch.y;
-  if selection.batch.w != 0u { count = min(atomicLoad(&rejected[selection.reject.z]), selection.reject.y); }
+  var count = 0u;
+  if (selection.batch.w == 0u) {
+    let raw_count = atomicLoad(&tasks.header[0]);
+    if (raw_count > selection.tasks.x) {
+      atomicAdd(&output.control.traversal_dropped, raw_count - selection.tasks.x);
+    }
+    count = min(raw_count, selection.tasks.x);
+  } else {
+    count = min(atomicLoad(&rejected[selection.reject.z]), selection.reject.y);
+  }
   atomicStore(&tasks.header[0], count);
   atomicStore(&tasks.header[1], 0u);
   atomicStore(&tasks.header[2], 0u);
@@ -208,15 +216,10 @@ fn select_nodes(@builtin(workgroup_id) workgroup: vec3u, @builtin(num_workgroups
   var child_begin = 0u;
   var group_task = 0u;
   if task < min(atomicLoad(&tasks.header[phase]), selection.tasks.x) {
-    if wave == 0u {
-      if selection.batch.w == 0u {
-        seed = tasks.records[selection.tasks.y + selection.batch.x + task];
-        seed.w = 0u;
-      } else {
-        let at = selection.reject.x + task * 8u;
-        seed = vec4u(atomicLoad(&rejected[at]), atomicLoad(&rejected[at + 1u]), atomicLoad(&rejected[at + 2u]),
-          select(0u, at, atomicLoad(&rejected[at + 7u]) == 1u));
-      }
+    if wave == 0u && selection.batch.w != 0u {
+      let at = selection.reject.x + task * 8u;
+      seed = vec4u(atomicLoad(&rejected[at]), atomicLoad(&rejected[at + 1u]), atomicLoad(&rejected[at + 2u]),
+        select(0u, at, atomicLoad(&rejected[at + 7u]) == 1u));
     } else {
       seed = tasks.records[phase * selection.tasks.x + task];
     }
