@@ -12,7 +12,6 @@
     "sssr-kitchen",
     "xegtao-living-room",
     "sky-atmosphere",
-    "sky-clouds",
     "hello-hdr-gltf",
     "dungeon-warkarma-texture-compression",
     "gi-lab",
@@ -32,8 +31,7 @@
     "lighting": [
       "sky-atmosphere",
       "gi-lab",
-      "xegtao-living-room",
-      "sky-clouds"
+      "xegtao-living-room"
     ],
     "gi": [
       "sponza",
@@ -44,8 +42,7 @@
       "sponza"
     ],
     "atmosphere": [
-      "sky-atmosphere",
-      "sky-clouds"
+      "sky-atmosphere"
     ],
     "temporal": [
       "sky-atmosphere",

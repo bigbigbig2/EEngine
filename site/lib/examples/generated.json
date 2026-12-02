@@ -163,23 +163,6 @@
     "source": "examples/modules/sky-atmosphere"
   },
   {
-    "id": "sky-clouds",
-    "title": "Sky & Clouds · 天空与体积云",
-    "description": "复用 Mesa Commons 地面的天空调参示例：物理大气、三层体积云、高度雾与晴空 / 粉霞 / 日落 / 月夜预设。",
-    "tags": [
-      "module",
-      "sky",
-      "atmosphere",
-      "clouds",
-      "weather",
-      "vsm",
-      "webgpu"
-    ],
-    "kind": "module",
-    "route": "/modules/sky-clouds/index.html",
-    "source": "examples/modules/sky-clouds"
-  },
-  {
     "id": "sponza",
     "title": "Sponza Integrated",
     "description": "Pinned offline Sponza with native materials, VT, VSM, XeGTAO, SSSR, production GI and FSR3 Native AA.",

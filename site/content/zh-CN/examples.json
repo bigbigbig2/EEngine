@@ -50,9 +50,5 @@
   "sea-island": {
     "title": "Sea Island / 海岛",
     "description": "程序化海岛空示例：物理天空、三层体积云、高度雾与 VSM；岛屿、竹林、水面与月夜按阶段接入。"
-  },
-  "sky-clouds": {
-    "title": "Sky & Clouds / 天空与体积云",
-    "description": "复用 Mesa Commons 地面，调节物理大气、三层体积云与高度雾；晴空、粉霞黄昏、橙色日落与月夜预设。"
   }
 }

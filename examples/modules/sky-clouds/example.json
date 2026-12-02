@@ -1,6 +1,0 @@
-{
-  "id": "sky-clouds",
-  "title": "Sky & Clouds · 天空与体积云",
-  "description": "复用 Mesa Commons 地面的天空调参示例：物理大气、三层体积云、高度雾与晴空 / 粉霞 / 日落 / 月夜预设。",
-  "tags": ["module", "sky", "atmosphere", "clouds", "weather", "vsm", "webgpu"]
-}

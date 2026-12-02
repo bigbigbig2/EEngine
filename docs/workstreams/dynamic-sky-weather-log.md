@@ -99,3 +99,15 @@ verifies:
 - **未跑项及原因**：
   - 按 `AGENTS.md` 第 6 条未运行全库测试（`npm test` / `test:node` / `check:unit`）；
   - 停在 W3 出口，等待用户授权开工 W4。
+
+## 2026-12-02 · 触发 W1–W3 忠实移植返工并完成 4 项前置准备（`W1-R → W2-R → W3-R`）
+
+- **返工动因（源码审计与基线复检）**：
+  - 逐文件审计确认初版 W2（Froxel/高度雾/光束）与初版 W3（噪声/云渲染/BSM/重投影/上采样）均未忠实移植开源成熟实现，属手写极简版本（违反锚点 A9），且初版 W1 遗留 `AerialPerspective` 近景 `0–500 m` 切片失效、月光单步硬编码近似与简化月球/星空；
+  - 采集返工前 1920×1080 实景基线（`.local/validation/dynamic-sky-weather/baseline-before-rework/`，Chrome 158，4 镜头 + `baseline-report.json`），肉眼复检确认严重缺陷：白昼云体呈暗灰塑料团块、缺多倍频雕刻与清晰云隙光柱、边缘存在棋盘涂抹、`balanced` 与 `quality` 均误分配 `37.08 MiB`、白昼曝光明显偏暗、夜间缺少物理月晕与星空防裁切。
+- **本次准备改动**：
+  1. **拉取并锁定 5 个 MIT 上游参考源码**至 `.local/porting-refs/`（git-ignored，不入库）：`sebh/UnrealEngineSkyAtmosphere`（`183ead5b`）、`sebh/TileableVolumeNoise`（`1f879a26`）、`godotengine/godot`（`40be60ed`）、`turanszkij/WickedEngine`（`accaa68f`）、`takram-design-engineering/three-geospatial`（`b012ad06`）；否决 UE/Unity 闭源抄写与 GPLv3 源码移植，遵循「MIT/Apache 许可纯净 + 架构同源 + WebGPU 适配性」三原则；
+  2. **彻底删除废弃示例 `examples/modules/sky-clouds`**（16 个文件）并同步清理 `examples/{package.json, README.md, index.html}` 与 `site/` 中的全部引用；
+  3. **留档返工前基线**至 `.local/validation/dynamic-sky-weather/baseline-before-rework/`（通过 `EENGINE_IMAGE_KERNELS_DIR` 挂载主仓库 Spark 本地评估内核，0 控制台/GPU 错误）；
+  4. **重构设计与执行文档**：更新 [eengine-dynamic-sky-weather-2026-12.md](../design/eengine-dynamic-sky-weather-2026-12.md)（§2.2/§3.1–3.3/§5/§6.1/§7.5/§8）与 [dynamic-sky-weather.md](dynamic-sky-weather.md)，展开三张带逐函数 1:1 映射与反缩水硬门的返工卡（`W1-R`、`W2-R`、`W3-R`）；`docs/porting/renderer.md` 留待各返工卡落地验收通过后逐项入账。
+- **未跑项及下一步**：当前仅完成返工准备与文档/旧示例清理，尚未改动任何 `engine/src/` 生产代码；停在评审点等待用户确认三张返工卡并授权进入 `W1-R`。

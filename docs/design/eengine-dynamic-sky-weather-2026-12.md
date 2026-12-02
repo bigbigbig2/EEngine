@@ -118,9 +118,9 @@ verifies:
 | `GlobalWindField` | World（`PhysicalEnvironmentRuntime`） | W1 数据契约 / W2 GPU 落地 | 统一基础风向/风速、阵风脉冲（Gust）与共享 2D 湍流纹理；作为云、雾、雨雪及未来植被的唯一风源，避免 W2/W3 写临时风参数后返工。 | `WindUniform (64 B)` + `windNoise (256² rg8)` | 不做局地流体 CFD 求解。 |
 | `AtmosphereLutResources` | World（`PhysicalEnvironmentRuntime`） | W1 | 实时计算物理大气 World 级产品；按光学生成键脏标重建，支持 active/pending/retired 代际与 fence 回收；响应地表积雪对 `groundAlbedo` 的动态抬升。 | `transmittance (256×64)`、`multiScattering (32×32)`、`worldSkyView (192×108)`、`skyIrradiance (16×16)` | 不持有特定 View 视锥的 3D Aerial LUT；不绘制人工光晕/彩虹；不直接 submit。 |
 | `AtmosphereView` | View（`ViewRenderState`） | W1 | 为当前 View 相机海拔与视锥生成 View 级大气查找表。 | `skyView (192×108)`、`aerialPerspective (32×32×32)` | 不被 World 级 GI/IBL 依赖；不负责云雾阴影。 |
-| `CloudResources` | World（`PhysicalEnvironmentRuntime`） | W3 | 启动一次性烘焙 `128³ RGBA` 基础噪声、`32³ RGBA` 侵蚀噪声、`128² RG` 2D Curl；维护 `512² RGBA` 动态/作者 `WeatherMap` 与 2 级联云影 BSM（`2×256² rg16float`）。 | 噪声纹理集、`WeatherMap`、级联 BSM | 不做屏幕空间射线步进与时域历史。 |
-| `CloudView` + `CloudTemporal` | View（`ViewRenderState`） | W3（W6 接闪电） | 屏幕空间 `1/4` Res（高档 `1/2`）`2×2`（或 `4×4`）Bayer 交错体积云 + 2D 解析高空卷云 + HZB 深度截断 + 粗到细空跳 + HG-Draine + 3 阶多散射 + 接收 1 枚瞬时云内闪电点光 + `t_mean` 重投影。 | `cloudRadiance (rgba16float)`、`cloudTransmittanceDepth (rg16float)` | 不写 `WeatherEndpoints`，不服务 `NativeTransparency` 前缀，不负责近地雾。 |
-| `FogView` | View（`ViewRenderState`） | W2（W6 接闪光） | **三段统一雾与太阳光束**：① `160×90×64`（`0.5–300 m`）时域 Froxel（晨雾噪声 + 双层高度雾近段 + 局地雾体 + VSM + BSM + Local Lights + HG-Draine + 闪电瞬时闪光）；② 全程解析双层指数高度雾参数打包（供 300 m 外无缝接管）；③ 可选 `1/4` Res 远景太阳光束（Far Sun Shafts）。 | `integratedFog (160×90×64 rgba16float)`、`HeightFogUniform`、可选 `farSunShafts` | 不负责 300 m 以外的纯物理大气（交给 `AerialPerspective`）；不画云体。 |
+| `CloudResources` | World（`PhysicalEnvironmentRuntime`） | W3 / W3-R | 启动一次性烘焙 `128³ RGBA` 基础噪声（WickedEngine 7-oct Perlin + 3-oct Worley `DilatePerlinWorley`，对照 `sebh/TileableVolumeNoise` 频谱校验）、`32³ RGBA` 侵蚀噪声、`128² RGBA` 2D Curl；维护 `512²/1024² RGBA` 宏观锋面 `WeatherMap` 与 2 级联 3 通道过滤云影 BSM（`2×256² rgba16float`: `frontDepth`, `meanExtinction`, `maxOpticalDepth`，分帧交替更新）。 | 噪声纹理集、`WeatherMap`、过滤级联 BSM | 不做屏幕空间射线步进与时域历史。 |
+| `CloudView` + `CloudTemporal` | View（`ViewRenderState`） | W3 / W3-R（W6 接闪电） | 屏幕空间显式分档（`performance`: `1/4` Res `2×2`；`balanced`: `1/2` Res `2×2`；`quality`: `1/2` Res 全帧）双层体积云 + 2D 解析高空卷云 + 真 HZB 深度截断 + 粗到细空跳 + 多阶能量守恒 `ParticipatingMedia`（HG-Draine 第 0 阶 + 高阶多散射）+ 真地面反光光学厚度步进（`VolumetricGroundContribution`）+ 近距非均匀太阳自阴影衔接远距 BSM + 接收 1 枚瞬时云内闪电点光 + 5-tap Catmull-Rom / Playdead `clipAABB` 重投影。 | `cloudRadiance (rgba16float)`、`cloudDepthMeta (rgba16float)` | 不写 `WeatherEndpoints`，不服务 `NativeTransparency` 前缀，不负责近地雾。 |
+| `FogView` | View（`ViewRenderState`） | W2 / W2-R（W6 接闪光） | **三段统一雾与太阳光束**：① `160×90×64`（`0.5–300 m`）时域 Froxel（忠实移植 Godot `volumetric_fog_process.glsl` 条件抖动、3D 滤波/方差防鬼影与 NaN 防护，融合晨雾噪声 + 双层高度雾近段 + 局地雾体 + VSM + BSM + 空间裁剪局部灯 + HG-Draine + 闪电瞬时闪光）；② 全程解析双层指数高度雾（对齐 UE5/WickedEngine `startDistance`/`maxOpacity`/太阳前向染色 + BSM 云影，沿斜射线按 `froxel_far / cos_view` 严格接管）；③ 可选 `1/4` Res 远景太阳光束（深度 + 云透射率双遮挡 + 深度双边上采样）。 | `integratedFog (160×90×64 rgba16float)`、`HeightFogUniform`、可选 `farSunShafts` | 不负责 300 m 以外的纯物理大气（交给 `AerialPerspective`）；不画云体。 |
 | `PhysicalSkyIblResources` | World（`PhysicalEnvironmentRuntime`） | W1/W3 | 沿用 6 阶段分帧八面体 IBL 与 75 m 滞回锚点；改读 `worldSkyView` + 轻量云投影，为 Opaque / SSSR / GI 提供能量一致的 Diffuse + Specular IBL。 | 八面体 `radiance / specular / diffuse / dfg` | 不做可见天空背景合成。 |
 | `PrecipitationOcclusionMap` | World/View 增量缓存 | W5 | 相机跟随的低分辨率俯视正交深度图（`512×512 depth32float`），采用复用 `ResidentClusterHeap` 契约的独立低频正交深度 Pass（**不依赖 GI**），仅在相机水平平移超阈值或场景变动时增量重栅格，一图防雨/雪/湿地/积雪室内穿帮。 | `occlusionDepth (512×512)` + 正交投影矩阵 | 不做高频每帧全场景光栅；不依赖 GI 开启。 |
 | `PrecipitationSystem` | View（`ViewRenderState`） | W5 | GPU Compute 驱动相机环绕环形体积降水（32k–64k 雨丝/雪花实例，查 `OcclusionMap` + `GlobalWindField` + 主光/局部灯照明）+ 远景雨幕/雪帘/雨幡。 | GPU 粒子渲染输出（直接合成或软深度混合） | 关闭或 `intensity == 0` 时 0 Pass、0 显存。 |
@@ -269,35 +269,35 @@ flowchart LR
 
 ## 3. 全局子系统架构设计（Phase 1 – Phase 3 全貌）
 
-### 3.1 动态物理大气与昼夜天体（W1 · Hillaire 2020 4-LUT）
+### 3.1 动态物理大气与昼夜天体（W1 / W1-R · Hillaire 2020 4-LUT）
 
 1. **4-LUT 规格与刷新频率**：
-   - `Transmittance (256×64 rgba16float, 128 KiB)`：40 步积分，仅在光学配置（含雪地抬升 `groundAlbedo`）变化时重算。
+   - `Transmittance (256×64 rgba16float, 128 KiB)`：64 步中点积分，仅在光学配置（含雪地抬升 `groundAlbedo`）变化时重算。
    - `MultiScattering (32×32 rgba16float, 8 KiB)`：64 方向球面共享内存规约（workgroup `1×1×64`），仅在光学配置变化时重算。
-   - `SkyView (192×108 rgba16float, 162 KiB)`：World 与各 View 各自按需更新，采用 Hillaire 非线性纬度映射 $v = 0.5 + 0.5 \cdot \mathrm{sign}(l)\sqrt{|l|/(\pi/2)}$ 将一半像素集中在地平线附近，消除日落色带。
-   - `AerialPerspective (32×32×32 rgba16float, 256 KiB)`：每 View 视锥体素化积分（默认 32 km，启用 Froxel 雾时从 `fogFar = 300 m` 起算，slice 0 为精确零增量）。
+   - `SkyView (192×108 rgba16float, 162 KiB)`：World 与各 View 各自按需更新，采用 Hillaire 非线性纬度映射消除日落色带；月夜期（`moon_intensity > 0`）在同源积分器中执行真实月光物理射线积分（`Transmittance` × `EarthShadow` × Rayleigh/Mie + `MultiScattering`），废除单步解析估算。
+   - `AerialPerspective (32×32×32 rgba16float, 256 KiB)`：每 View 视锥体素化积分（默认 32 km，启用 Froxel 雾时从 `fogFar = 300 m` 起算），采用精确对齐 texel center 的平方切片映射并在 `[0, slice0]` 平滑淡出至零增量。
 2. **太阳、月亮与夜空**：
    - 太阳高度角 $\theta_s \in [-6^\circ, 90^\circ]$ 期间为主方向光并驱动大气 LUT；$\theta_s < -6^\circ$ 平滑切至月光方向光（柔和冷银色辐照度，同样走 `Transmittance`）。
-   - 天空背景在 `EnvironmentResolvePass` 叠加解析太阳盘 / 月亮圆盘（保留现有 2×2 quad 抗锯齿覆盖率）+ 物理夜空辉光（Airglow）+ 程序化星空（带色温与微弱闪烁，乘以云透射率 `T_cloud` 与大气透射率自然遮挡）。**不叠加人工太阳光晕/22° 冰晶晕/镜头眩光，不绘制彩虹**，太阳周围的明亮泛白过渡完全由 Hillaire 大气 Mie 散射与云层 HG-Draine 物理产生。
+   - 天空背景在 `EnvironmentResolvePass` 叠加解析太阳盘 / 多八度 FBM 环形山月海与物理月相圆盘（保留现有 2×2 quad 抗锯齿覆盖率）+ 物理夜空辉光（Airglow）+ 3×3 邻格无裁切多星等程序化闪烁星空（带色温与时间闪烁，乘以云透射率 `T_cloud` 与大气透射率自然遮挡）。**不叠加人工太阳光晕/22° 冰晶晕/镜头眩光，不绘制彩虹**，太阳周围的明亮泛白过渡完全由 Hillaire 大气 Mie 散射与云层 HG-Draine 物理产生。
 
-### 3.2 三段统一雾与双保险太阳光束（W2）
+### 3.2 三段统一雾与双保险太阳光束（W2 / W2-R）
 
-1. **近中景时域 Froxel 体积雾（`0.5 m – 300 m`，`160×90×64`）**：
-   - `FogInject`：注入双层指数高度雾（主高度层 + 低空谷地/河面第二层）+ 受 W2 同步落地的 `GlobalWindField` 驱动的 3D 低空晨雾噪声 + 局地雾体；采样 **VSM 阴影图集**（1-tap 抖动）+ **级联云影 BSM** + **现役 `LocalLightWorkFrame` 局部灯** + `FogUniform` 预留的 `lightning_flash` 瞬时闪光槽（W6 直接激活，不改 W2 绑定布局）；方向光用 **HG-Draine** 相函数，在建筑、树林、山谷和云缝处原生拉出**真 3D 丁达尔光束（哪怕太阳在屏幕外依然存在）**。
-   - `FogTemporal`：Ping-Pong 3D `rgba16float` 历史，蓝噪声亚体素 Z 抖动 + 上帧视投影重投影 + 越界/切变钳位，消除 VSM 单采样闪烁。
-   - `FogIntegrate`：沿 Z 轴单 Pass 前缀积分输出 `integratedFog (rgba16float)`，供 `EnvironmentResolvePass`、`NativeTransparency` 与 `SssrRuntime` **单次硬件三线性查表**。
-2. **全程解析双层指数高度雾（`0 – ∞` 补全中远景与低配兜底）**：
-   - 参数模型对标 UE5 `ExponentialHeightFog`：主雾层 `(density0, height0, falloff0)` + 次低空谷地薄雾层 `(density1, height1, falloff1)` + `startDistance` + `maxOpacity` + 太阳方向前向染色 `(inscatterColor, exponent)`。
-   - 当 Froxel 开启时，解析高度雾在 `EnvironmentResolvePass` 中**只对 `t > 300 m` 的远景段做精确闭式积分**（300 m 内已并入 Froxel 遵循 A3 锚点），保证几公里外的山谷/远山脚下依然无缝浸润在晨雾或暮霭中；当 Froxel 关闭时，它独自覆盖 `0 – ∞` 提供零显存、~0.02 ms 的高颜值保底雾。
-3. **可选远景太阳光束（Far Sun Shafts，针对 `> 300 m` 远山与高空云缝）**：
-   - 仅当太阳位于视野前方锥角内且启用该选项时，在 `1/4` 分辨率跑一次极轻的深度/云透射率径向步进（12–16 tap 蓝噪声抖动 + 轻量双边模糊，~0.10 ms），补足 300 m 外远山剪影与高空厚云缝的宏观“耶稣光”，与近景 3D Froxel 光柱自然衔接；关闭或背光时 0 Pass。
+1. **近中景时域 Froxel 体积雾（`0.5 m – 300 m`，`160×90×64`，忠实移植 `godotengine/godot` `volumetric_fog_process.glsl`）**：
+   - `FogInject & Temporal`：注入双层指数高度雾（主高度层 + 低空谷地/河面第二层）+ 受 `GlobalWindField` 驱动的 3D 低空晨雾噪声 + 局地雾体；采样 **VSM 阴影图集** + **级联云影 BSM** + **经 `LocalLightWorkFrame` 空间裁剪的局部灯** + `FogUniform` 预留的 `lightning_flash` 瞬时闪光槽（W6 直接激活）；方向光用 **HG-Draine** 相函数，在建筑、树林、山谷和云缝处原生拉出**真 3D 丁达尔光束**。
+   - **条件抖动与时域稳态（Godot 实战核）**：Ping-Pong 3D `rgba16float` 历史，使用真实 STBN 蓝噪声 / Halton-16 亚体素抖动且**仅在历史可重投影时启用抖动（新暴露/越界体素禁抖动）**；增加速度/切变自适应权与 3D 邻域方差钳位、严格 `isnan/isinf` 清洗及可选 3D 分离空间滤波，彻底消除 VSM 闪烁与旋转拖尾。
+   - `FogIntegrate`：沿 Z 轴单 Pass 能量守恒前缀积分输出 `integratedFog (rgba16float)`，供 `EnvironmentResolvePass`、`NativeTransparency` 与 `SssrRuntime` **单次硬件三线性查表**。
+2. **全程解析双层指数高度雾（`0 – ∞`，对齐 UE5 / `WickedEngine/fogHF.hlsli`）**：
+   - 完整参数模型：主雾层 `(density0, height0, falloff0)` + 次低空谷地薄雾层 `(density1, height1, falloff1)` + `startDistance` + `maxOpacity` + 太阳方向前向染色 `(inscatterColor, exponent)` + **BSM 云影调制**。
+   - **A3 斜射线零重算边界**：当 Froxel 开启时，解析高度雾在 `EnvironmentResolvePass` 中严格从斜射线与 Froxel 远平面的精确交点 **`t_start = froxelMaxDistance / cos_view`** 起做闭式积分（与 Froxel 线性 Z 深度积分的真实欧氏终点完全重合），确保全屏中心到四角 0% 重复算雾；当 Froxel 关闭时，它独自覆盖 `0 – ∞` 提供零显存、~0.02 ms 的高颜值保底雾。
+3. **可选远景太阳光束（Far Sun Shafts，针对 `> 300 m` 远山与高空云缝，移植 `WickedEngine/lightShaftsCS.hlsl` + 深度双边）**：
+   - 仅当太阳位于视野前方锥角内且启用该选项时，在 `1/4` 分辨率同时采样 **场景深度 `scene_depth` 与 W3 云透射率 `cloud_radiance.a`** 提取遮罩，跑 24-tap 蓝噪声径向步进并通过 **深度双边上采样** 合成，让远山剪影与高空厚云缝都能拉出干净锐利的宏观“耶稣光”；关闭或背光时 0 Pass / 0 显存。
 
-### 3.3 RDR2 + MSFS 屏幕空间轻量化体积云与 2D 卷云（W3）
+### 3.3 RDR2 + MSFS 屏幕空间轻量化体积云与 2D 卷云（W3 / W3-R）
 
-- **噪声与天气场**：`BaseShape (128³ rgba8, 8 MiB: Perlin-Worley + 3×Worley)`、`DetailErosion (32³ rgba8, 128 KiB)`、`CurlNoise (128² rg8, 32 KiB)`、`WeatherMap (512² rgba8, 1 MiB: 覆盖率 / 云型曲线 / 云顶厚度 / 卷云)`；启动时 Compute 一次烘焙。
-- **步进与加速**：默认 `1/4` Res + `2×2` Bayer 交错（4 帧收敛 ≈ 66 ms；高档 `1/2` Res + `4×4`）；读 HZB `1/4` mip 深度做雪山/高楼截断；粗到细空跳（空域 `2.5×` 步长仅采 `WeatherMap + BaseShape`）；步进循环内零大气 3D 采样，结束后在 `t_mean` 处查 1 次 `AerialPerspective`。
-- **光照模型**：Jendersie & d'Eon (SIGGRAPH 2023) **HG-Draine** 相函数（还原 MSFS 亮银边）+ 3 阶能量守恒多散射 + 4–6 步无侵蚀太阳自阴影 + 1 步远距大尺度自阴影 + 云底冷蓝天光与暖色地面反光（彻底治灰）+ **预留 1 枚瞬时云内闪电点光槽（W6 激活，平时 `intensity == 0` 零分支成本）**。
-- **2D 高空卷云 & BSM & 双边合成**：`9–11 km` 球面解析 2D 卷云（~0.02 ms）；2 级联 `256² rg16float` BSM 喂给地表、Froxel 云隙光与 GI；`EnvironmentResolvePass` 用 4-tap 深度双边上采样替代 16-tap 双三次滤波。
+- **噪声与天气场（忠实移植 `WickedEngine` + `sebh/TileableVolumeNoise` 频谱校验）**：`BaseShape (128³ rgba8 + mips: 7-octave 周期 Perlin + 3-octave Worley DilatePerlinWorley)`、`DetailErosion (32³ rgba8 + mips: 3-octave 高频 Worley)`、`CurlNoise (128² rgba8: 2D 无散度 Curl)`、`WeatherMap (512²/1024² rgba8: 多尺相减宏观锋面覆盖率 / 云型 / 降水与云顶调制 / 2D 卷云丝缕)`；启动时 Compute 一次烘焙。
+- **步进与加速（忠实移植 `WickedEngine/volumetricCloud_renderCS.hlsl`）**：显式三档分档——`performance`（`1/4` Res `2×2`）、`balanced`（默认 `1/2` Res `2×2`，4 帧收敛 ≈ 66 ms）、`quality`（`1/2` Res 全帧）；**直接读取现役 HZB mip 深度做雪山/高楼截断**（零全分辨率循环读取）；支持双层体积云 + 粗到细空跳；步进循环内零大气 3D 采样，结束后在透射加权深度 `tDepth` 处查 1 次 `AerialPerspective`。
+- **光照模型（真多阶能量守恒 + 真地面反光 + HG-Draine）**：忠实移植 WickedEngine `ParticipatingMedia` **4 阶能量守恒多散射数组**（第 0 阶采用 Jendersie & d'Eon SIGGRAPH 2023 **HG-Draine** 相函数还原 MSFS 亮银边，高阶按能量守恒衰减偏心率与消光），**严禁靠硬乘环境光系数洗平云底立体感**；太阳自阴影采用 4–6 步二次非均匀近距步进（`VolumetricShadow`）**并衔接远距 2-Cascade BSM 实现大片云团间互相投射大阴影**；云底采用 **多步 `VolumetricGroundContribution` 地面反光光学厚度积分** + 物理天空辐照度；预留 1 枚瞬时云内闪电点光槽（W6 激活，平时 `intensity == 0` 零分支成本）。
+- **2D 高空卷云 & 3 通道过滤 BSM & 抗糊时域重建**：`9–11 km` 球面解析 2D 丝缕卷云；2 级联 `256² rgba16float` **3 通道过滤 BSM**（`frontDepth`, `meanExtinction`, `maxOpticalDepth`，分帧交替更新）同时喂给地表、Froxel 云隙光、远景高度雾、云间自阴影与 GI；时域重投影融合 **`WickedEngine/volumetricCloud_reprojectCS.hlsl` + `Takram/catmullRomSampling.glsl` + `varianceClipping.glsl`**（5-tap Catmull-Rom + Playdead `clipAABB` 精确线段裁剪 + 像素自有稳定深度 + 深度跳变最近邻回退）；`EnvironmentResolvePass` 忠实移植 **`WickedEngine/volumetricCloud_upsamplePS.hlsl` 自适应边缘高斯深度双边上采样**（平坦天空 1-tap、山峰/建筑边缘自动切换高斯空间×深度双边核）。
 
 ### 3.4 统一天气状态机与全局风场（W1 契约 / W2 风场落地 / W4 状态机收口）
 
@@ -426,7 +426,7 @@ Phase 1 (核心底座):
   W1 (Hillaire 4-LUT 大气 + 昼夜 + Wind 数据契约)
     └─► W2 (三段雾: Froxel + 双层指数高度雾 + 远景太阳光束 + GlobalWindField + 删 Endpoints/Demand)
           └─► W3 (4 通道体积云 + 2D 卷云 + HG-Draine + 2 级联 BSM + 预留云内闪)
-                └─► W4 (WeatherController 状态机 + 清理旧 50+ 旋钮 + 升级 sky-clouds 综合场景 + Phase 1 性能收口)
+                └─► W4 (WeatherController 状态机 + 清理旧 50+ 旋钮 + 综合场景校准 + Phase 1 性能收口)
 
 Phase 2 & 3 (极端天气与地表响应，按需独立展开):
   W4 ─┬─► W5 (512² 俯视防室内遮挡图 + GPU 环绕雨雪粒子 + 雨幕雪帘) ──► W7 (NativeSurface 零 PSO 膨胀潮湿涟漪 + 坡度积雪)
@@ -435,12 +435,12 @@ Phase 2 & 3 (极端天气与地表响应，按需独立展开):
 
 | 阶段 / 模块 | 进入条件 | 闭环交付边界与验收场景 | 需在对应模块开工前确认的待决点 |
 | --- | --- | --- | --- |
-| **Phase 1 · W2**<br>三段统一雾与太阳光束 + `GlobalWindField` + 退役 Endpoints/Demand | W1 闭合（`AerialPerspective`、`Transmittance` 与 `wind` 数据契约就绪）。 | `GlobalWindField` GPU 落地（`64 B` uniform + `256²` 阵风纹理）；`FogView` 升级为 `160×90×64`（`0.5–300 m`）时域 3D Froxel（VSM + BSM + Local Lights + HG-Draine + 晨雾噪声，**并在 `FogUniform` 预留 `lightning_flash` 槽**）+ **全程解析双层指数高度雾**（>300 m 接管，关闭 Froxel 时独自保底）+ **可选 `1/4` Res 远景太阳光束**；`EnvironmentResolvePass`、`NativeTransparency`、`SSSR` 一次切换；**彻底删除 `WeatherEndpoints`、`CloudDemand` 及 `NativeTransparency` 云前缀**，并从过渡期的旧 `CloudView`（[CloudView.ts](../../engine/src/render/environment/CloudView.ts) / [clouds.ts](../../engine/src/shaders/clouds.ts)）剥离旧 `fog_header()` 绑定，为 W3 清零包袱。**工程验收场景**：复用 Sponza 验证拱廊/建筑 VSM 丁达尔光柱。 | 1）低端档是否提供 `128×72×64` Froxel 档；2）`t = 300 m` 处 Froxel 与解析高度雾/`AerialPerspective` 交接误差校验口径；3）远景太阳光束在背光/侧光下的平滑淡出角度曲线。 |
-| **Phase 1 · W3**<br>RDR2/MSFS 轻量化体积云与 2D 卷云 | W2 闭合（`WeatherEndpoints`/`CloudDemand` 已退役，`GlobalWindField` 就绪）。 | `CloudResources`（`128³ RGBA` + `32³ RGBA` + `128² RG` + `512² WeatherMap` + `2×256²` BSM）+ `CloudView`/`CloudTemporal`（`1/4` Res `2×2` Bayer + HZB 深度截断 + 粗到细空跳 + HG-Draine + 3 阶多散射 + 云底冷蓝/暖地反光 + 预留云内闪电光槽 + 2D 卷云 + 4-tap 深度双边上采样）；直接消费 W2 `GlobalWindField`；接通 `PhysicalSkyIBL` 与 `FogView` 云隙光。 | 1）`1/4` Res + 2×2 与 `1/2` Res + 4×4 在高对比云边缘的实机闪烁与帧时对比；2）启动 Compute 烘焙 3D 噪声冷启动耗时（目标 < 15 ms）。 |
-| **Phase 1 · W4**<br>统一天气状态机与综合展示验收 | W3 闭合。 | `WeatherController`（时间/预设融合/湿润与积雪惯性演进/核心滑杆 + 物理覆盖），一次确立 W5–W7 消费的快照字段并清理旧 `PhysicalWeatherInput` 50+ 旋钮；**一次性升级 `examples/modules/sky-clouds` 为带建筑屋檐剪影 + 远山高差 + 石板地面的综合展示场景**（供 W4–W7 全程复用）；完成 Phase 1 1080p 整套 GPU Timestamp 性能收口。 | 预设组在真实 PBR 场景下的曝光与对比度校准。 |
-| **Phase 2 · W5**<br>防室内遮挡与 GPU 环绕降水（雨/雪/雨幕） | W4 闭合（与 W6 并列解锁）。 | `PrecipitationOcclusionMap`（`512×512` 独立低频俯视正交 VG 深度 Pass，复用 `ResidentClusterHeap`，**不依赖 GI**）+ GPU 环绕式 32k–64k 雨丝/飘雪粒子（查 `OcclusionMap` 屋檐裁剪 + `GlobalWindField` + 主光/局部灯照明）+ 远景雨幕/雪帘/雨幡；关闭时 0 Pass、0 显存。**工程验收场景**：Sponza 拱廊/屋檐室内防穿帮 + 升级版 `sky-clouds`。 | 1）`OcclusionMap` 增量重栅格复用 `VsmGeometryRaster` 入口的最小封装边界；2）暴风雪粒子与 `NativeTAA` 的 Reactive Mask 权重（防止雪花拖出长黑尾）。 |
+| **Phase 1 · W2 / W2-R**<br>三段统一雾与太阳光束 + `GlobalWindField` + 退役 Endpoints/Demand | W1 / W1-R 闭合（`AerialPerspective`、`Transmittance` 与 `wind` 数据契约就绪）。 | `GlobalWindField` GPU 落地；`FogView` 忠实移植 `godotengine/godot` `volumetric_fog_process.glsl`（`0.5–300 m` 条件抖动、3D 滤波/方差防鬼影、NaN 防护、空间裁剪局部灯、VSM + BSM + HG-Draine + `lightning_flash` 槽）+ 对标 UE5/`WickedEngine/fogHF.hlsli` 全程解析双层指数高度雾（按 `froxel_far / cos_view` 严格 A3 接力 + BSM 云影）+ 云/深度双遮挡 `1/4` Res 远景太阳光束（深度双边上采样）；`WeatherEndpoints`/`CloudDemand` 已彻底删除。**工程验收场景**：Sponza（拱廊/建筑 VSM 光柱）+ `sky-weather-showcase`。 | 1）3D 分离空间滤波是否按质量档开启；2）`t = 300/cos_view` 全屏边缘斜射线零双算误差门禁；3）远景光束在云缝与背光下的平滑淡出曲线。 |
+| **Phase 1 · W3 / W3-R**<br>WickedEngine + Frostbite/Takram 物理体积云与 2D 卷云 | W2 / W2-R 闭合（`WeatherEndpoints`/`CloudDemand` 已退役，`GlobalWindField` 就绪）。 | 忠实移植 `turanszkij/WickedEngine` 11 个云 Compute/Resolve 阶段 + `sebh/TileableVolumeNoise` 频谱校验 + `Takram` Catmull-Rom/`clipAABB` 抗糊核 + HG-Draine：双云层 + 4 阶能量守恒 `ParticipatingMedia` + 真地面反光步进 + 近距非均匀太阳自阴影衔接 3 通道过滤 2-Cascade BSM + 真 HZB 深度截断 + 自适应边缘高斯深度双边上采样 + 2D 卷云；统一物理亮度与自动/固定曝光口径。**工程验收场景**：`sky-weather-showcase` + Sponza。 | 1）`balanced`（`1/2 Res 2×2`）vs `performance`（`1/4 Res 2×2`）vs `quality`（`1/2 Res 全帧`）的真实 GPU Timestamp 与闪烁/锐度盈亏；2）启动 Compute 烘焙 3D 噪声冷启动耗时（目标 < 15 ms）。 |
+| **Phase 1 · W4**<br>统一天气状态机与综合展示验收 | W3-R 闭合。 | `WeatherController`（时间/预设融合/湿润与积雪惯性演进/核心滑杆 + 物理覆盖），一次确立 W5–W7 消费的快照字段并彻底清理旧 `PhysicalWeatherInput` 冗余旋钮；基于已移除旧 `sky-clouds` 后的 **`sky-weather-showcase` + Sponza** 完成 Phase 1 1080p 整套 GPU Timestamp 性能收口。 | 预设组在真实 PBR 场景下的曝光与对比度校准。 |
+| **Phase 2 · W5**<br>防室内遮挡与 GPU 环绕降水（雨/雪/雨幕） | W4 闭合（与 W6 并列解锁）。 | `PrecipitationOcclusionMap`（`512×512` 独立低频俯视正交 VG 深度 Pass，复用 `ResidentClusterHeap`，**不依赖 GI**）+ GPU 环绕式 32k–64k 雨丝/飘雪粒子（查 `OcclusionMap` 屋檐裁剪 + `GlobalWindField` + 主光/局部灯照明）+ 远景雨幕/雪帘/雨幡；关闭时 0 Pass、0 显存。**工程验收场景**：Sponza 拱廊/屋檐室内防穿帮 + `sky-weather-showcase`。 | 1）`OcclusionMap` 增量重栅格复用 `VsmGeometryRaster` 入口的最小封装边界；2）暴风雪粒子与 `NativeTAA` 的 Reactive Mask 权重（防止雪花拖出长黑尾）。 |
 | **Phase 2 · W6**<br>四位一体雷暴闪电与自动曝光保护 | W4 闭合（与 W5 并列解锁，**不强依赖 W5**）。 | `LightningDirector` + 激活 W1（天空）/W2（Froxel）/W3（云内闪）预留闪电槽（0 布局返工）+ 云地分叉闪电电弧 Pass + **`GpuRadiometryPass` `exposureHold` 防自动曝光拉黑（A7）** + `LightningEvent` 雷声延迟事件；非雷暴期 0 常驻开销。 | 闪电曝光保护采用完全冻结直方图还是限幅上升斜率，以及多连击回击时的恢复时间常数。 |
-| **Phase 3 · W7**<br>地表物理天气响应（潮湿积水涟漪与积雪） | W5 闭合（`PrecipitationOcclusionMap` 就绪）。 | 严格遵守 **A8 锚点（0 新增 `NativeSurface` PSO 变体、0 额外 G-Buffer）**：复用 `@group(1) @binding(12)` + 1 个 `OcclusionMap` 槽（关闭时绑 `1×1` 占位），动态门控融合雨水潮湿（压暗 + 降粗糙度自动激活现役 `SSSR` 倒影）+ 水平面积水坑与程序化雨滴涟漪法线 + 朝上坡度积雪与冰晶闪点；雪量动态抬升大气 `groundAlbedo`。**工程验收场景**：Sponza 湿石板倒影/屋顶积雪 + 升级版 `sky-clouds`。 | 实测 `NativeSurface` 新增动态门控片段对稳态帧时（目标 ≤ 0.15 ms）与 Bistro 50 材质冷编译时间（目标零显著回归）的影响。 |
+| **Phase 3 · W7**<br>地表物理天气响应（潮湿积水涟漪与积雪） | W5 闭合（`PrecipitationOcclusionMap` 就绪）。 | 严格遵守 **A8 锚点（0 新增 `NativeSurface` PSO 变体、0 额外 G-Buffer）**：复用 `@group(1) @binding(12)` + 1 个 `OcclusionMap` 槽（关闭时绑 `1×1` 占位），动态门控融合雨水潮湿（压暗 + 降粗糙度自动激活现役 `SSSR` 倒影）+ 水平面积水坑与程序化雨滴涟漪法线 + 朝上坡度积雪与冰晶闪点；雪量动态抬升大气 `groundAlbedo`。**工程验收场景**：Sponza 湿石板倒影/屋顶积雪 + `sky-weather-showcase`。 | 实测 `NativeSurface` 新增动态门控片段对稳态帧时（目标 ≤ 0.15 ms）与 Bistro 50 材质冷编译时间（目标零显著回归）的影响。 |
 
 ---
 
@@ -455,10 +455,10 @@ Phase 2 & 3 (极端天气与地表响应，按需独立展开):
 | **Phase 1 · 大气 LUT（World + 1 View）** | `16.05 MiB`（5 张静态） | `0.71 MiB`（World `0.30` + View `0.41`） | **-15.34 MiB**（常驻） |
 | **Phase 1 · `WeatherEndpoints`** | `31.64 MiB`（全屏 `rgba32u`） | **`0 MiB`**（W2 彻底删除） | **-31.64 MiB** |
 | **Phase 1 · `CloudDemand` 透明前缀页** | `16.00 MiB`（默认预算） | **`0 MiB`**（W2 彻底删除） | **-16.00 MiB** |
-| **Phase 1 · 体积云噪声 + WeatherMap + BSM** | `~4.5 MiB` | `9.66 MiB`（`128³ RGBA`+`32³ RGBA`+`128² Curl`+`512² WM`+`2×256² BSM`） | +5.16 MiB（开云时驻留） |
-| **Phase 1 · 体积云视图缓冲 + 时域历史** | `~8–16 MiB` | `~3.0–4.5 MiB`（`480×270` 当前+历史） | -5~11 MiB |
-| **Phase 1 · 三段雾（Froxel `160×90×64` ×3 + 高度雾 + 可选远景光束）** | `~4.0 MiB`（非时域缓冲） | `~21.1 MiB`（低雾档 `128×72×64` 为 `13.5 MiB`；高度雾 0 显存；可选 `1/4` 光束 `+1.0 MiB`） | +17.1 MiB（或 +9.5 MiB） |
-| **Phase 1 · 核心总工作集（晴/多云稳态）** | **~80–88 MiB** | **~34.5–36.0 MiB**（低雾档 `~27 MiB`） | **净省 ~45–53 MiB** |
+| **Phase 1 · 体积云噪声 + WeatherMap + 过滤 BSM** | `~4.5 MiB` | `~12.0 MiB`（`128³ RGBA+mips` + `32³ RGBA+mips` + `128² Curl` + `512² WM` + `2×256²` BSM 与过滤中间纹理） | +7.5 MiB（开云时惰性驻留，关闭 0 B） |
+| **Phase 1 · 体积云视图缓冲 + 时域历史** | `~8–16 MiB` | `~7.0 MiB`（`performance 480×270`） / `~24.8 MiB`（`balanced/quality 960×540`，含当前+双缓冲历史+STBN） | 按档分配，关闭 0 B |
+| **Phase 1 · 三段雾（Froxel `160×90×64` ×3 + 高度雾 + 可选远景光束）** | `~4.0 MiB`（非时域缓冲） | `~21.1 MiB`（`performance 128×72×64` 为 `13.5 MiB`；高度雾 0 显存；可选 `1/4` 光束 `+1.0 MiB`） | +17.1 MiB（或 +9.5 MiB），关闭 0 B |
+| **Phase 1 · 核心总工作集（晴/多云稳态）** | **~80–88 MiB** | **~41–59 MiB**（`performance` 档 `~34 MiB`，`balanced` 档 `~58 MiB`） | **净省 ~29–54 MiB** |
 | **Phase 2 · 降水遮挡图 + GPU 雨雪粒子（W5）** | 无 | `~2.5–3.5 MiB`（`512² depth32f` 1 MiB + 64k 粒子缓冲 ~2 MiB） | **按需分配，降水=0 时 0 MiB** |
 | **Phase 2 · 闪电系统（W6）** | 无 | `< 0.25 MiB`（瞬态分叉条带缓冲） | **按需激活，非雷暴期 0 开销** |
 | **Phase 3 · 地表潮湿/积雪响应（W7）** | 无 | `~0.25 MiB`（复用 W5 `OcclusionMap` + 轻量涟漪/噪声贴图） | **零额外 G-Buffer** |
@@ -492,21 +492,23 @@ Phase 2 & 3 (极端天气与地表响应，按需独立展开):
 4. **生命周期与异常恢复**：
    - 连续修改大气参数触发 LUT 重建、`abort` 回滚不污染 `active`、fence 回收 `retired` 资源、以及 `device.lost` 安全退出均无 WebGPU 校验错误。
 5. **生产接线与性能基线**：
-   - `sky-atmosphere` 与 `sky-clouds` 真实渲染 0 报错，实测记录 W1 4-LUT 各 Pass 的 GPU Timestamp（稳态 0 World dispatch vs 动态更新耗时）与显存净变化。
+   - `sky-atmosphere` 与 `sky-weather-showcase` 真实渲染 0 报错，实测记录 W1 4-LUT 各 Pass 的 GPU Timestamp（稳态 0 World dispatch vs 动态更新耗时）与显存净变化。
 
 ---
 
 ## 8. 来源、忠实移植策略与许可映射
 
-所有正式采用或纳入架构设计的来源同步维护至 [来源账本](../porting/renderer.md)。严格落实 **锚点 A9**：复杂算法、架构与调度**优先从许可兼容的成熟开源一手实现跨语言忠实移植（HLSL/GLSL/C++ → WebGPU 2026 WGSL/TS）**，商业引擎/AAA 论文则按公开原理全阶段等价复现且绝不缩水，所有关键数值必须过独立对照 oracle：
+所有正式采用或纳入架构设计的来源同步维护至 [来源账本](../porting/renderer.md)。严格落实 **锚点 A9**：W1–W3 核心骨架**全部固定许可兼容的 MIT 一手开源仓库与 commit SHA，逐阶段忠实移植到 WebGPU 2026 WGSL/TS**；商业引擎/AAA 论文仅用于公开物理方程补强（绝不拷贝商业代码），所有关键数值与观感必须过独立参考对照 oracle：
 
-| 上游来源 / Revision / License | 关键参考内容 | 本地映射 Owner | 采用性质与合规边界 |
+| 上游来源 / 固定 Revision / License | 源参考文件与关键核 | 本地映射 Owner | 采用性质与合规边界 |
 | --- | --- | --- | --- |
-| [sebh/UnrealEngineSkyAtmosphere](https://github.com/sebh/UnrealEngineSkyAtmosphere)<br>`MIT`（W1 开工时固定 commit SHA） | Hillaire EGSR 2020 4-LUT 完整数学与着色实现（Transmittance / MultiScattering / SkyView / AerialPerspective） | W1 `AtmosphereLutResources`、`AtmosphereView`、`shaders/atmosphere/*` | **W1 拟忠实移植数学核**（源码待 W1 开工固定 SHA 并留存随包 LICENSE）。适配 EEngine 坐标系、Rec.2020 工作色域与 World/View 双层隔离。 |
-| [ebruneton/precomputed_atmospheric_scattering](https://github.com/ebruneton/precomputed_atmospheric_scattering)<br>`BSD-3-Clause` | 物理大气高精度参考方程 | W1 离线参考校色基准 | **参考对照基准**（仅用于验证 W1 实时 4-LUT 精度，不进入运行时生产链）。 |
-| NVIDIA Jendersie & d'Eon (SIGGRAPH 2023)<br>*An Approximate Mie Scattering Function for Fog and Cloud Rendering*（公开论文） | HG-Draine 解析混合 Mie 相函数（5 参数解析近似，~95% 匹配水滴 Mie） | W2 `FogView`、W3 `CloudView` | **公开论文公式独立实现**，零第三方代码依赖。 |
-| Rockstar North Fabian Bauer (SIGGRAPH 2019)<br>*Creating the Atmospheric World of Red Dead Redemption 2*（公开演讲） | 地面视角大气/云/雾/丁达尔光/雷暴与环境光一体化分层组织 | W2–W6 全局组织 | **架构参考**（仅公开演讲原理）。 |
-| Guerrilla Games Andrew Schneider (SIGGRAPH 2015–2023)<br>*Nubis / Nubis² / Nubis³*（公开演讲） | `128³ RGBA` Perlin-Worley+Worley 噪声、云型高度曲线、空跳与云底防发灰光照思路 | W3 `CloudResources`、`CloudView` | **架构参考**（仅公开演讲原理）。 |
-| Bart Wronski (SIGGRAPH 2014) & Sébastien Hillaire (SIGGRAPH 2016) | 时域 Froxel 体积雾注入 / 重投影 / Z 前缀积分 + 解析指数高度雾闭式积分 | W2 `FogView` | **公开论文架构参考**。 |
-| Lagarde (2012–2013) *Water Drop / Wet Surface* & AAA GPU Precipitation 公开技术演讲（Forza / Ghost of Tsushima / RDR2） | 相机环绕 GPU 降水池、顶视正交遮挡图防室内淋雨、多孔吸水潮湿与涟漪法线模型 | W5 `PrecipitationSystem`、W7 `SurfaceWeather` | **公开原理与架构参考**，本地原生 WGSL 独立实现。 |
+| [sebh/UnrealEngineSkyAtmosphere](https://github.com/sebh/UnrealEngineSkyAtmosphere/tree/183ead5bdacc701b3b626347a680a2f3cd3d4fbd)<br>`183ead5bdacc701b3b626347a680a2f3cd3d4fbd` · `MIT` | `Resources/{SkyAtmosphereCommon, RenderSkyCommon, RenderSkyRayMarching}.hlsl`（Hillaire EGSR 2020 4-LUT 完整数学核） | W1 / W1-R `AtmosphereLutResources`、`AtmosphereView`、`shaders/atmosphere/*` | **已固定并忠实移植**（随包 LICENSE 与 `source.json` 在 `engine/src/render/assets/atmosphere/`）。W1-R 补齐真物理双光源月夜 LUT 积分与精确平方 Aerial 切片映射。 |
+| [godotengine/godot](https://github.com/godotengine/godot/tree/40be60ed71f431c4907e4e3f82607fd2d62f4387)<br>`40be60ed71f431c4907e4e3f82607fd2d62f4387` · `MIT` | `servers/rendering/renderer_rd/shaders/environment/{volumetric_fog, volumetric_fog_process}.glsl`（Froxel 注入、条件抖动、3D 分离滤波、防 NaN 重投影与 Z 积分） | W2-R `FogView`、`shaders/atmosphere/volumetric_fog.ts` | **W2-R 拟忠实移植主核**（验收闭合后随包落盘 `LICENSE` / `source.json` 并入账 `porting/renderer.md`）。同步结合现役 VSM、BSM、空间裁剪局部灯与 HG-Draine 相函数。 |
+| [turanszkij/WickedEngine](https://github.com/turanszkij/WickedEngine/tree/accaa68f838f95ec4b381f877cc86fcee9f4b60b)<br>`accaa68f838f95ec4b381f877cc86fcee9f4b60b` · `MIT` | `WickedEngine/shaders/{volumetricCloudsHF.hlsli, volumetricCloud_{shapenoise,detailnoise,curlnoise,weathermap,render,reproject,shadow_render}CS.hlsl, volumetricCloud_upsamplePS.hlsl, fogHF.hlsli, lightShaftsCS.hlsl, skyHF.hlsli}` | W1-R 天空衔接、W2-R 解析高度雾与远景太阳光束、W3-R 全套体积云管线（`CloudResources`/`CloudView`/`clouds.ts`/`cloud_noise.ts`） | **W2-R / W3-R 拟忠实移植主核**（验收闭合后随包落盘 `LICENSE` / `source.json` 并入账 `porting/renderer.md`）。在忠实保留双云层、多阶 `ParticipatingMedia`、真地面反光步进、3 通道 BSM 与自适应双边上采样的基础上，接入 HG-Draine、HZB 截断与 Takram 抗糊重建。 |
+| [sebh/TileableVolumeNoise](https://github.com/sebh/TileableVolumeNoise/tree/1f879a26b89aaa4b5a7f112f14ec149d08057661)<br>`1f879a26b89aaa4b5a7f112f14ec149d08057661` · `MIT` | `TileableVolumeNoise.{h,cpp}`、`main.cpp`（Frostbite SIGGRAPH 2016 周期 3D Perlin-Worley 与 3×Worley 噪声通道定义） | W3-R `shaders/atmosphere/cloud_noise.ts` 与噪声频谱对照 Oracle | **W3-R 噪声标准与离线数值校验源**（随 W3-R 落盘许可与 `source.json`）。 |
+| [takram-design-engineering/three-geospatial](https://github.com/takram-design-engineering/three-geospatial/tree/b012ad06d858fc035d88aacfd73f092f93c994e4)<br>`b012ad06d858fc035d88aacfd73f092f93c994e4` · `MIT` | `packages/clouds/src/shaders/{cloudsResolve.frag, varianceClipping.glsl, catmullRomSampling.glsl}`（5-tap Catmull-Rom 历史采样 + Playdead `clipAABB` 精确方差线段裁剪） | W3-R `CloudView.ts`（`Cloud/TemporalResolve`） | **W3-R 时域抗糊核忠实移植**（仅移植时域重建与裁剪数学核，不恢复已退役的旧静态二进制资产与 `WeatherEndpoints`/`CloudDemand`）。 |
+| [ebruneton/precomputed_atmospheric_scattering](https://github.com/ebruneton/precomputed_atmospheric_scattering)<br>`BSD-3-Clause` | 物理大气高精度参考方程 | W1 / W1-R 离线参考校色基准 | **参考对照基准**（仅用于验证实时 4-LUT 精度，不进入运行时生产链）。 |
+| NVIDIA Jendersie & d'Eon (SIGGRAPH 2023)<br>*An Approximate Mie Scattering Function for Fog and Cloud Rendering*（公开论文） | HG-Draine 解析混合 Mie 相函数（5 参数解析近似，~95% 匹配水滴 Mie） | W2-R `FogView`、W3-R `CloudView` | **公开论文公式独立实现**，零第三方代码依赖。 |
+| Rockstar North Fabian Bauer (SIGGRAPH 2019) & Guerrilla Games Andrew Schneider (SIGGRAPH 2015–2023) | 地面视角大气/云/雾/雷暴一体化分层与 Nubis 云型构图原理 | W2–W6 全局组织 | **公开演讲架构参考**。 |
+| Lagarde (2012–2013) *Water Drop / Wet Surface* & AAA GPU Precipitation 公开技术演讲 | 相机环绕 GPU 降水池、顶视正交遮挡图防室内淋雨、多孔吸水潮湿与涟漪法线模型 | W5 `PrecipitationSystem`、W7 `SurfaceWeather` | **公开原理与架构参考**，本地原生 WGSL 独立实现。 |
 | Unity HDRP (`Unity-Technologies/Graphics`, Unity Companion License) & Unreal Engine 5 (`SkyAtmosphere` / `VolumetricCloud` / `VolumetricFog` / `ExponentialHeightFog`, UE License) | 工程级边界处理参考（双层指数高度雾衔接、空跳状态机、双边深度重建、级联云影、闪电曝光保护） | W1–W7 | **严格仅作公开架构与工程避坑研读，绝不拷贝任何代码或 shader 片段**。 |

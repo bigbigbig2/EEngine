@@ -37,145 +37,181 @@ verifies:
 
 ## 状态（2026-12-02）
 
-- **当前阶段：W1（`b85dc0ba`、`702947c9`）、W2（`130572f1`、`6ce1d938`、`c92f612b`）与 W3（本轮闭合）均已完成；停在 W3 出口等待用户授权开工 W4（统一天气状态机与 Phase 1 综合收口）。**
-- **W1 关键实测闭环**：
-  - 上游固定：`sebh/UnrealEngineSkyAtmosphere`（MIT，commit `183ead5bdacc701b3b626347a680a2f3cd3d4fbd`）已入账 [来源账本](../porting/renderer.md) 及 `engine/src/render/assets/atmosphere/{source.json, LICENSE-UnrealEngineSkyAtmosphere.txt}`；旧 `shaders/atmosphere/lut.ts` 与 `assets/takram/`（16.05 MiB）已彻底删除。
-  - 光学精度（NVIDIA Turing 真实 GPU vs CPU 双精度数值积分，4 组工况 × 5 方向）：`Transmittance` 最大相对误差 **0.84%**（≤ 1.5%），`SkyView` 最大相对误差 **2.34%**（≤ 5.0%），`AerialPerspective` 透射单调递减且散射随距离正增长，负对照、昼夜连续扫描与多 View 海拔隔离全部通过。
-  - 性能与显存（NVIDIA Turing GPU Timestamp）：稳态帧 **0.062 ms**，动态太阳更新 **0.349 ms**，全量 4-LUT + View 首次重建 **0.651 ms**；显存由 `16.05 MiB` 降至 **`0.71 MiB`**（净降 **15.34 MiB / -95.6%**）。
-- **W2 关键实测闭环**：
-  - 生产架构：`GlobalWindField`（`64 B` 单调积分平流 Uniform + `256² rgba16float = 0.50 MiB` 阵风场）、融合 2-Pass 时域 3D Froxel（`performance 13.50 MiB` / `balanced 21.09 MiB` / `quality 31.64 MiB`，关闭 **0 B**）+ HG-Draine（SIGGRAPH 2023）相函数 + 远景双层解析指数高度雾（>300 m 自动接管且 `aerialStartDistanceKm = 0.3` 零 World LUT 重建）+ 可选 `1/4` Res 远景太阳光束（关闭 **0 Pass / 0 B**）；`WeatherEndpoints` 与 `CloudDemand` 已彻底删除，全消费者原子切换完成。
-  - 精度与物理门禁（`volumetric-fog-w2` 9/9 硬门禁 + `fog-m4-renderer` 全渲染器，NVIDIA Turing）：均匀介质 Froxel Beer-Lambert 透射最大误差 **0.776%** / 内散射 **0.094%**（≤ 2%）；`300 m` 接缝跳变 **0.00011**（`0.074%`）且 `295 m` Aerial 严格 `[0,0,0,1]` 零重算；VSM 体积阴影、双层高度雾 `dy=0`（误差 `0.0000%`）、局部雾体 + 点光源、`GlobalWindField` 阵风与精确 `+24 m` 平流、双 View 隔离与生产全渲染器 VSM 遮挡/透光双态（`0.452 / 1.000`）全部通过。
-  - 性能与实景（NVIDIA Turing GPU Timestamp + Headless Chrome）：`FogView` Balanced `160×90×64` 中位 **0.591 ms**（预算 ≤ 1.0 ms），`LightShafts` `1080p→480×270` 中位 **0.127 ms**（预算 ≤ 0.25 ms）。
-- **W3 关键实测闭环**：
-  - 生产架构：彻底删除旧 Takram 静态云二进制资产（`engine/src/render/assets/clouds/`），改为启动惰性 GPU Compute 噪声烘焙（`128³ RGBA8` BaseShape+mips、`32³ RGBA8` DetailErosion+mips、`128² RGBA8` Curl、`512² RGBA8` WeatherMap，编码耗时 **0.4–1.1 ms**）；2-Cascade `2×256² rgba16float` Beer Shadow Map（**`1.00 MiB`**，较旧 `9.75 MiB` 降 **89.7%**）直连 `OpaqueDirectionalLight`、`NativeSurface`、`PhysicalSkyIBL` 与 **W2 `FogView` 3D 云隙体积光**；精简 2-Pass View 侧 `CloudView` + `CloudTemporal`（粗到细空跳、Nubis 正向 Worley 雕刻 + 前 2 步细节自阴影、HG-Draine + 3 阶多散射、冷蓝天光 + 暖地反光、月夜无缝过渡、W6 云内闪槽位、解析 2D 高空卷云、单次 `t_mean` `AerialPerspective` 与 4-tap 深度双边上采样，彻底清除旧 prefix/table/queue/indirect 缓冲；关闭严格 **0 Pass / 0 B**）。
-  - 真 GPU 门禁与实景（NVIDIA Turing + Chrome 158）：`volumetric-clouds-w3` 全绿——BSM 云隙体积光对比 **57.86×**、近太阳银边亮度 **1.70×** 于 90° 侧向、W6 云内闪增强 **67.44×**、显式分档 `performance`/`balanced`（`1/4 Res 2×2`，`19.28 MiB` @ 1080p）与 `quality`（`1/2 Res 2×2`，`37.08 MiB` @ 1080p）、关闭严格 `0 B`；旗舰实景 `sky-weather-showcase`（清晨/晴空 balanced & quality/月夜/A5 全关对照）全 6 镜头 **72 FPS 满帧**、`0 GPU 错`、`0.00 MiB` 严格归零，肉眼复检确认菜花积云立体感、金色银边、雪峰锐利遮挡、月夜云隙繁星均达标。
-- **已定全气象范围与执行拓扑（2026-12-01 用户确认）**：
+- **当前阶段：W1–W3 忠实移植返工期（全部 4 项准备工作已完成，停在开工前评审点，等待用户评审 `W1-R` / `W2-R` / `W3-R` 卡面并授权启动 `W1-R`）。**
+- **为什么触发 W1–W3 返工（源码审计 + 返工前基线实景复检实证）**：
+  - 源码审计确认：初版 W1 的核心 4-LUT 虽来自 `sebh/UnrealEngineSkyAtmosphere`，但 `AerialPerspective` 近景切片错套 128 km `slice < 0.5` 启发式浪费 `0–500 m` 切片、月光天空为硬编码蓝紫单步解析近似、月球/星空为简化手写；初版 W2（Froxel/高度雾/光束）与初版 W3（噪声/云光照/BSM/时域重投影/上采样）**未忠实移植开源成熟实现**，均为手写极简版本，违反锚点 A9；
+  - 返工前基线实景留档（`.local/validation/dynamic-sky-weather/baseline-before-rework/`，Chrome 158，1920×1080，4 镜头 + `baseline-report.json`）肉眼复检确认严重画质缺陷：① 正午晴空云体呈暗灰塑料团块、缺多倍频菜花雕刻、边缘残留棋盘噪点；② 清晨几乎看不到云隙体积光束、云块发黑仅剩薄亮边；③ 晴空 `balanced` 与 `quality` 均分配 `37.08 MiB`（分档未生效）且默认曝光明显偏暗（白昼天空发深蓝）；④ 夜间月亮无物理月晕与地影衰减、星空无闪烁与 3×3 防裁切；⑤ 旧 `examples/modules/sky-clouds` 示例及全部引用已彻底删除。
+- **4 项返工准备工作完成状态**：
+  1. **固定 5 个 MIT 开源上游参考源码**：已拉取至 git-ignored `.local/porting-refs/`（不入库）——`sebh/UnrealEngineSkyAtmosphere`（`183ead5bdacc701b3b626347a680a2f3cd3d4fbd`）、`sebh/TileableVolumeNoise`（`1f879a26b89aaa4b5a7f112f14ec149d08057661`）、`godotengine/godot`（`40be60ed71f431c4907e4e3f82607fd2d62f4387`）、`turanszkij/WickedEngine`（`accaa68f838f95ec4b381f877cc86fcee9f4b60b`）、`takram-design-engineering/three-geospatial`（`b012ad06d858fc035d88aacfd73f092f93c994e4`）；
+  2. **清理旧示例**：`examples/modules/sky-clouds` 已通过 `git rm -r` 彻底删除，并同步清理 `examples/{package.json, README.md, index.html}` 与 `site/` 中的全部引用；
+  3. **基线留档**：`.local/validation/dynamic-sky-weather/baseline-before-rework/{01-dawn-pergola, 02-clear-vista, 03-clear-vista-quality, 04-night-deck}.png` 与 `baseline-report.json` 已采集完成；
+  4. **文档重构**：[架构设计](../design/eengine-dynamic-sky-weather-2026-12.md)、本工作线三张返工卡（`W1-R`、`W2-R`、`W3-R`）与[日志](dynamic-sky-weather-log.md)已更新完毕（`docs/porting/renderer.md` 按仓库规则仅在各返工卡真 GPU 验收通过落地后逐项入账）。
+- **已定全气象范围与执行拓扑（2026-12-02 修订）**：
   - 路线：**方案 A（RDR2 + MSFS/UE5 屏幕空间轻量化物理闭环）**，支持高于云底的雪山/高楼遮挡与海拔变化，放弃穿云；
-  - **依赖拓扑**：`W1（已完成） → W2（已完成） → W3（已完成） → W4`，之后 **`W5（降水+遮挡图）` 与 `W6（闪电+曝光保护）` 并列解锁**，`W7（地表潮湿/积雪）` 依赖 `W5`；
+  - **严格串行返工 + 后续拓扑**：`W1-R（待授权） → W2-R → W3-R → W4`，之后 **`W5（降水+遮挡图）` 与 `W6（闪电+曝光保护）` 并列解锁**，`W7（地表潮湿/积雪）` 依赖 `W5`；每张返工卡出口均须提供真 GPU Timestamp、上游/数值对照及前后对比图由用户肉眼复检后再进下一卡；
   - **明确不做**：人工太阳/月亮光晕（22° 冰晶晕、附加镜头眩光）与彩虹（仅保留物理大气与 HG-Draine 自然 Mie 散射）；所有 Phase 2/3 特性关闭时保证 0 Pass / 0 显存 / 0 税。
-- **下一可授权模块**：**W4 · 统一天气状态机与 Phase 1 综合收口**（待用户确认开工前展开 W4 详细实施卡）。
-- **阻塞项**：无技术阻塞；按协作纪律停在 W3 出口等待下一模块授权。
+- **worktree 环境备注**：本 worktree（`d:\shu\engine-dynamic-sky-weather`）无独立 `.local/assets/sponza` 与本地 Spark 内核副本；主仓库 `d:\shu\engine\.local\extreme-web-asset\sources\spark\src\shaders`（通过 `EENGINE_IMAGE_KERNELS_DIR` + `EENGINE_IMAGE_KERNELS_SCOPE=local-evaluation` 挂载）与 `d:\shu\engine\.local\assets\sponza` 均存在，W2-R/W3-R 的 Sponza 实景验收前需通过 `npm --prefix examples run cook:sponza` 或挂载主仓库资产就位。
+- **下一可授权模块**：**W1-R · 大气与昼夜天体忠实修补（sebh + WickedEngine）**（待用户评审卡面后授权开工）。
+- **阻塞项**：无技术阻塞；等待用户审批返工计划与 `W1-R` 开工授权。
 
 ## 模块表
 
 | 阶段 / 模块 | 依赖 | 目标与设计 | 验收口径 | 实测链接 / 未测 | 提交 |
 | --- | --- | --- | --- | --- | --- |
-| **Phase 1 · W1**<br>动态物理大气与昼夜天体 | — | Hillaire 2020 4-LUT（World/View 隔离）+ 太阳/月亮/星空 + 176 B 扩展 ABI + `wind` 数据契约，切换全 10 个直接消费者并删除 16 MiB 静态 Takram LUT（[设计 §4](../design/eengine-dynamic-sky-weather-2026-12.md#4-模块-w1-端到端闭环详细设计下一可开工模块)） | [W1 卡](#w1动态物理大气底座与昼夜天体)（**已闭合**） | 6 组点名合同/单测 55/55；8 个真实 GPU oracle 全绿（0 GPU 错）；`sky-atmosphere` / `sky-clouds` 实景 0 错（数据见 `.local/validation/dynamic-sky-weather/w1/`）；旧 `weather-m3` 稀疏闭包帧 1 单像素波动属 W3 遗留旧云范畴 | `b85dc0ba` |
-| **Phase 1 · W2**<br>三段统一雾、太阳光束、`GlobalWindField` + 退役 Endpoints/Demand | W1 | `GlobalWindField` GPU 落地；`160×90×64`（`0.5–300 m`）时域 Froxel（预留 `lightning_flash`）+ 全程解析双层指数高度雾（>300 m 接管）+ 可选 `1/4` Res 远景太阳光束；切换 Resolve/OIT/SSSR、删 `WeatherEndpoints`/`CloudDemand` 并从旧 `CloudView` 剥离 `fog_header()`（[设计 §5](../design/eengine-dynamic-sky-weather-2026-12.md#5-后续模块依赖进入条件与待决点w2--w7)） | [W2 卡](#w2三段统一雾太阳光束globalwindfield-与退役-endpointsdemand)（**已闭合**） | 5 组合同测试 41/41；`style-guard` 0 finding；8 项真实 GPU oracle 串行全绿（`volumetric-fog-w2` 9/9：Froxel 误差 0.78%/0.09%、Balanced `0.591 ms`、LightShafts `0.127 ms`）；`sky-atmosphere`/`sky-clouds` 实景 0 错且 `0→21.09MiB→0`（数据见 `.local/validation/dynamic-sky-weather/w2/`） | `130572f1` |
-| **Phase 1 · W3**<br>RDR2/MSFS 轻量化体积云与 2D 卷云 | W2 | 启动 GPU Compute 噪声烘焙（`128³`+`32³`+`128²`+`512²`，退役旧静态资产）+ 2-Cascade BSM（`1.00 MiB`）喂给光照与 W2 Froxel 云隙光 + 2-Pass `CloudView`（`performance`/`balanced`/`quality`，粗到细空跳、Nubis 雕刻、HG-Draine 3 阶多散射、冷蓝天光/暖地反光、月夜平滑过渡、W6 闪电槽、解析 2D 卷云、4-tap 深度双边上采样与 A5 零显存）（[设计 §3.3](../design/eengine-dynamic-sky-weather-2026-12.md#33-rdr2--msfs-屏幕空间轻量化体积云与-2d-卷云w3)） | **已闭合** | 5 组合同单测 20/20；4 项真 GPU Oracle 串行全绿（`volumetric-clouds-w3`、`volumetric-fog-w2`、`atmosphere-hillaire`、`environment-m1-renderer`）；`sky-weather-showcase` 6 镜头 72 FPS、0 GPU 错、A5 `0.00 MiB` 实测通过（数据见 `.local/validation/dynamic-sky-weather/{w3,showcase-w3}/`） | `acc0efcf` |
-| **Phase 1 · W4**<br>统一天气状态机与综合展示验收 | W3 | `WeatherController`（0–24h / 预设融合 / 惯性演进 / 核心滑杆 + 物理覆盖），清理旧 50+ 底层旋钮；一次性升级 `sky-clouds` 为带建筑屋檐+远山+石板地面的综合场景（W4–W7 复用）并完成 Phase 1 1080p 性能收口（[设计 §3.4](../design/eengine-dynamic-sky-weather-2026-12.md#34-统一天气状态机与全局风场w1-契约--w2-风场落地--w4-状态机收口)） | 待 W3 闭合后细化卡面 | 未测 | — |
+| **Phase 1 · W1（初版）**<br>动态物理大气与昼夜天体 | — | 初版 Hillaire 4-LUT 骨架与退役 16 MiB Takram LUT，存在近景 Aerial 切片、月光单步硬编码与天体简陋缺陷 | 已被 **[W1-R 卡](#w1-r大气与昼夜天体忠实修补sebh--wickedengine)** 返工取代 | `.local/validation/dynamic-sky-weather/w1/` | `b85dc0ba` |
+| **Phase 1 · W2（初版）**<br>三段统一雾、光束、`GlobalWindField` | W1 | 完成了 `GlobalWindField` 落地与退役 `WeatherEndpoints`/`CloudDemand`，但雾/光束着色器为手写极简版 | 已被 **[W2-R 卡](#w2-r三段统一雾与太阳光束忠实移植godot-4--wickedengine)** 返工取代 | `.local/validation/dynamic-sky-weather/w2/` | `130572f1` |
+| **Phase 1 · W3（初版）**<br>体积云与 2D 卷云 | W2 | 完成了退役静态云资产与 A5 开关框架，但噪声/光照/BSM/重投影/上采样均为手写简版，实景效果差 | 已被 **[W3-R 卡](#w3-r体积云忠实移植与重写wickedengine-11-shader--sebh-noise--takram-resolve)** 返工取代 | 基线留档 `.local/validation/dynamic-sky-weather/baseline-before-rework/` | `acc0efcf` |
+| **Phase 1 · W1-R**<br>大气与昼夜天体忠实修补 | — | 忠实对照 `sebh/UnrealEngineSkyAtmosphere` + `WickedEngine/skyHF.hlsli` 修复 `0–500 m` Aerial 切片、真实物理月光散射与地影、程序化月球/3×3 防裁切闪烁星空、清除废弃 Earth 辅助函数并校准白昼曝光基准（[设计 §3.1](../design/eengine-dynamic-sky-weather-2026-12.md#31-动态物理大气与昼夜天体w1--w1-r--hillaire-2020-4-lut)） | [W1-R 卡](#w1-r大气与昼夜天体忠实修补sebh--wickedengine)（**待授权开工**） | 未测 | — |
+| **Phase 1 · W2-R**<br>三段统一雾与光束忠实移植 | W1-R | 忠实移植 `Godot 4` Froxel（失配关抖动、cluster 光源剔除、STBN/Halton 抖动、时域稳定与 NaN 防护）+ `WickedEngine/fogHF.hlsli`（`startDistance`/`maxOpacity`/太阳内散射/BSM 阴影 + 修复 A3 画面四角双倍计雾）+ `WickedEngine/lightShaftsCS.hlsl`（接入云透射形成真云隙光柱 + 双边上采样）（[设计 §3.2](../design/eengine-dynamic-sky-weather-2026-12.md#32-三段统一雾与双保险太阳光束w2--w2-r)） | [W2-R 卡](#w2-r三段统一雾与太阳光束忠实移植godot-4--wickedengine)（**待 W1-R 闭合后开启**） | 未测 | — |
+| **Phase 1 · W3-R**<br>体积云忠实移植与重写 | W2-R | 忠实移植 `WickedEngine` 11 个体积云着色器 + `sebh/TileableVolumeNoise`（7-oct Perlin-Worley/3×Worley/Curl/双层天气图）+ 4 阶能量守恒多散射 + `VolumetricGroundContribution` + HZB 深度早退 + 真 3 通道 BSM 宏阴影 + `Takram` Catmull-Rom 历史与 3×3 方差裁剪 + `WickedEngine` 高斯双边上采样；修正分档显存并补齐真 GPU Timestamp 与 Sponza/Showcase 对比验收（[设计 §3.3](../design/eengine-dynamic-sky-weather-2026-12.md#33-rdr2--msfs-屏幕空间轻量化体积云与-2d-卷云w3--w3-r)） | [W3-R 卡](#w3-r体积云忠实移植与重写wickedengine-11-shader--sebh-noise--takram-resolve)（**待 W2-R 闭合后开启**） | 未测 | — |
+| **Phase 1 · W4**<br>统一天气状态机与综合展示验收 | W3-R | `WeatherController`（0–24h / 预设融合 / 惯性演进 / 核心滑杆 + 物理覆盖），清理残留底层旋钮；在 `sky-weather-showcase` 与 `sponza` 上完成 Phase 1 1080p 性能与观感总收口（[设计 §3.4](../design/eengine-dynamic-sky-weather-2026-12.md#34-统一天气状态机与全局风场w1-契约--w2-风场落地--w4-状态机收口)） | 待 W3-R 闭合后细化卡面 | 未测 | — |
 | **Phase 2 · W5**<br>防室内遮挡与 GPU 环绕降水（雨/雪/雨幕） | W4（与 W6 并列） | `PrecipitationOcclusionMap`（`512²` 独立低频正交 VG 深度，不依赖 GI）+ 32k–64k GPU 环绕雨丝/飘雪粒子 + 远景雨幕/雪帘/雨幡；Sponza 屋檐防穿帮验证；关闭时 0 Pass / 0 显存（[设计 §3.5](../design/eengine-dynamic-sky-weather-2026-12.md#35-防室内遮挡与-gpu-降水系统w5--phase-2)） | 待 W4 闭合后细化卡面 | 未测 | — |
 | **Phase 2 · W6**<br>四位一体雷暴闪电与自动曝光保护 | W4（与 W5 并列） | `LightningDirector` + 激活 W1/W2/W3 预留闪电槽（0 布局返工）+ 云地分叉闪电弧 + `GpuRadiometryPass` `exposureHold` 防黑屏（A7）+ 雷声事件（[设计 §3.6](../design/eengine-dynamic-sky-weather-2026-12.md#36-四位一体雷暴闪电与自动曝光保护w6--phase-2)） | 待 W4 闭合后细化卡面 | 未测 | — |
 | **Phase 3 · W7**<br>地表物理天气响应（潮湿积水涟漪与积雪） | W5 | 遵守 A8（0 新增 PSO 变体、0 额外 G-Buffer）：复用 `@group(1) @binding(12)` + 1 个 `OcclusionMap` 槽，融合雨水潮湿/积水/程序化涟漪（联动 SSSR）与坡度积雪/冰晶闪点 + `groundAlbedo` 反哺；Sponza 验证（[设计 §3.7](../design/eengine-dynamic-sky-weather-2026-12.md#37-地表物理天气响应w7--phase-3)） | 待 W5 闭合后细化卡面 | 未测 | — |
 
 **跨模块锚点**（[设计 §2.3](../design/eengine-dynamic-sky-weather-2026-12.md#23-跨模块架构锚点w1w7-全程不得破坏)）：A1 分项变化键、A2 World/View 严格隔离、A3 距离域三段零重算边界（`0.5–300 m` Froxel / `>300 m` 解析双层高度雾 + Aerial）、A4 Rec.709 积分 → Rec.2020 预曝光输出、A5 单帧提交零回读与关闭零开销、A6 一次切换无双轨桥、A7 闪电曝光隔离、A8 W7 零 PSO 膨胀与 W5 不依赖 GI、**A9 忠实移植、WebGPU 等价替代与「高画质 × 高性能」四层权衡纪律**。任何模块欲改锚点必须先停问。
 
-## 实施红线：忠实移植与「高画质 × 高性能」权衡纪律（W1–W7 全部强制适用）
+## 实施红线：忠实移植与「高画质 × 高性能」权衡纪律（W1-R–W7 全部强制适用）
 
-- **复杂骨架必须移植/全阶段等价复现**：每张模块卡开工第 1 步先核读成熟上游一手实现（不限 HLSL/GLSL/C++，许可兼容源固定 commit SHA 并入账 [来源账本](../porting/renderer.md)），做逐阶段映射与对照 oracle，再落到 WebGPU 2026 WGSL/TS；WebGPU 缺失的底层特性用语义与画质等价方案替代，**严禁拍脑袋手写简陋土法**。
-- **鼓励「视觉近无损 / 高性价比」的 AAA 性能换取**：高画质与高性能同等重要。在不掉出客观对照与观感底线的前提下，**卡内可自主实施经验证的高性能近似**（空跳、远景足迹 LOD 退场高频、光步进免高频侵蚀、低频/增量更新、解析替代积分、经精度审计的 `shader-f16`、LDS/带宽优化），用实测帧时证明收益。
-- **有感知代价的取舍必须「显式分档 + 数据盈亏」，禁止暗中阉割**：若某项加速会带来肉眼可感知的画质妥协，**不得静默砍效果凑预算**，应量化「省下的 ms/MiB vs 画质变化」并沉淀为显式质量档位（`performance` / `balanced` / `quality`），让默认档稳守「1080p 高帧率 + AAA 观感甜点区」；凡导致脏灰、闪烁、鬼影或光柱断裂的劣化方案直接否决；唯有默认档穷尽上述手段仍无法同时达标时，才停问附对比图与 GPU 耗时由用户拍板。
+- **复杂骨架必须 1:1 映射上游成熟实现，严禁拍脑袋手写简版**：每张返工卡均在卡面锁定上游 MIT 仓库、commit SHA 与逐函数映射表；本地参考源码已在 `.local/porting-refs/` 就位，施工时必须逐函数对照数学式、常量、采样空间与边界保护移植到 WebGPU 2026 WGSL/TS。
+- **反缩水硬门（拒绝假绿测试）**：
+  1. 性能计时必须采用真 WebGPU `GPUQuerySet("timestamp")`，禁止以 JS `performance.now()` 编码耗时充当 GPU 帧时；
+  2. 数值与画质 oracle 必须包含上游公式/双精度 CPU 参考对照、能量守恒断言、相机运动/画面四角边界压力测试，禁止仅靠自吹自擂的宽松比值通过；
+  3. 每张返工卡出口均须导出与 `.local/validation/dynamic-sky-weather/baseline-before-rework/` 同机位同参数的 1080p 前后对比截图，经肉眼逐帧复检达标后再提交。
+- **鼓励「视觉近无损 / 高性价比」的 AAA 性能换取；有感知代价的取舍必须显式分档**：凡导致脏灰塑料云、闪烁、鬼影或光柱断裂的劣化方案直接否决；唯有默认档穷尽 A9 第三层近无损优化仍无法兼顾帧时预算与 AAA 观感底线时，才停问附对比图与真 GPU 耗时由用户拍板。
 
 ## 验证纪律（所有卡通用）
 
 - **施工中只做快检**：`npx tsc --noEmit -p engine`；`npm --prefix engine run build:test`；与改动直接相关的单测/合同测试逐个点名运行 `node tools/test-node.mjs --strict <文件>`；必要时跑 1 个定向 GPU oracle。每次快检预计 ≤ 2 分钟并设超时。
 - **集中验收在整卡完成后执行一次**，仅运行本卡验收表所列条目；GPU 任务严格串行；严禁擅自运行 `npm test`、`npm run test:node`、`check:unit` 或通配测试（根 `AGENTS.md` 第 6 条）。
-- 原始验证数据写入 `.local/validation/dynamic-sky-weather/<模块>/`；实测汇总写入 `docs/performance/`；日志仅追加结论与链接。
+- 原始验证数据写入 `.local/validation/dynamic-sky-weather/<模块>/`；实测汇总写入 `docs/performance/`；每完成一张返工卡在 [来源账本](../porting/renderer.md) 中登记该卡真正落地的上游文件与随包许可，并在本页模块表与[日志](dynamic-sky-weather-log.md)追加结论与链接。
 
 ## 模块卡
 
-### W1：动态物理大气底座与昼夜天体
+### W1-R：大气与昼夜天体忠实修补（sebh + WickedEngine）
 
-- **整卡交付**：用户批准本卡开工后连续完成以下全部闭环，中途不停问、不分段交付，整卡 1–3 个提交：
-  1. 固定 `sebh/UnrealEngineSkyAtmosphere`（MIT）上游 revision 并补充随包许可与 [来源账本](../porting/renderer.md) 条目；
-  2. 实现 World 级 `AtmosphereLutResources`（`Transmittance 256×64`、`MultiScattering 32×32`、`WorldSkyView 192×108`、`SkyIrradiance 16×16`）与 View 级 `AtmosphereView`（`SkyView 192×108`、`AerialPerspective 32×32×32`），升级 `PhysicalAtmosphereUniform (176 B)` 支持动态光学参数（含动态 `groundAlbedo`）、昼夜月光/星空，预留 `aerial_start_distance_km`（W2 衔接）与 `lightning_sky_flash`（W6 衔接），并在 `PhysicalEnvironmentState` 中确立 `wind` 数据契约与 `windRevision`（供 W2 `GlobalWindField` 直接消费）；
-  3. 一次性切换全部 10 个直接消费者（`opaque_directional_light`、`native_surface`、`PhysicalSkyIblResources`、`gi_world_environment` 及其 4 个 GI 消费点、`EnvironmentResolvePass`、`SssrRuntime`、`FogView`、`CloudView`/`WeatherEndpoints`/`native_transparency` 过渡适配、`FrameProgramLowering`/`FrameProgramBindings`/`ZeroGeometryEnvironment`）；
-  4. 彻底删除旧 `shaders/atmosphere/lut.ts`（TSL 生成物）与 `engine/src/render/assets/takram/` 静态 16 MiB LUT 资产；
-  5. 迁移并补齐单测、光学参考 oracle、昼夜连续性、多 View 隔离与生命周期检查，实测 W1 GPU Timestamp 与显存净变化。
-- **目标**：建立全动态、低显存（`~0.71 MiB`）、World/View 隔离的物理大气与昼夜天体底座，让光照、IBL、GI、反射、云雾与后续雨雪闪电共享一套可实时动画的物理大气产品。
+- **目标**：在不破坏 W1 已验证的 4-LUT World/View 架构（`0.71 MiB`）与 176 B ABI 的前提下，根治初版 W1 遗留的 4 项简化缺陷（`AerialPerspective` 0–500 m 切片失效、月光单步硬编码近似、简化月球/星空、废弃 Earth 辅助残留），并对标 `sebh` 与 `WickedEngine` 校准物理天空亮度与昼夜过渡。
+- **固定 MIT 上游来源与逐函数 1:1 映射表**（参考源码位于 `.local/porting-refs/{sebh-atmosphere, wicked-engine}/`）：
+
+| 上游仓库 / Commit / License | 上游文件与核心函数 | 本地目标文件与函数 | 必须忠实保留的语义与修复点 |
+| --- | --- | --- | --- |
+| `sebh/UnrealEngineSkyAtmosphere`<br>`183ead5bdacc701b3b626347a680a2f3cd3d4fbd` · MIT | `RenderSkyRayMarching.hlsl::{RenderCameraVolumePS, IntegrateScatteredLuminance}`、`RenderSkyCommon.hlsl::AerialPerspectiveLut` | `engine/src/shaders/atmosphere/{hillaire_lut, runtime}.ts`（`atmosphere_aerial_lookup`） | **根治 `0–500 m` 切片失效**：按我们 `32 km` 平方分布（`slice = sqrt(dist / 32) * 32`）精确映射 `w`，彻底删除误照搬 128 km 的 `if (slice < 0.5) slice = 0.5` 硬跳转；严格保留 `aerialStartDistanceKm`（W2-R `300 m` 起点）近场线性淡入与 0 双倍计算 |
+| `sebh/UnrealEngineSkyAtmosphere` (`183ead5b`) + `turanszkij/WickedEngine`<br>`accaa68f838f95ec4b381f877cc86fcee9f4b60b` · MIT | `RenderSkyRayMarching.hlsl::IntegrateScatteredLuminance`、`skyHF.hlsli::{AccurateAtmosphericScattering, GetDynamicSkyColor}` | `engine/src/shaders/atmosphere/runtime.ts`（`atmosphere_lunar_sky_radiance`） | **彻底替换单步硬编码蓝紫月光**：改用共享 `Transmittance LUT` + `MultiScattering LUT` 的物理多步（8–12 步）Rayleigh+Mie+地影积分计算月光大气散射与真实月晕，消除 `1/(view_cos+0.15)` 与 `[0.28, 0.42, 0.72]` 硬编码；实现太阳 $+5^\circ \to -15^\circ$ 与任意独立月亮方位角的无跳变物理黄昏/月夜衔接 |
+| 本地物理天体模型（对标真实光学口径） | — | `engine/src/shaders/atmosphere/celestial.ts` | ① 月面升级为 3D 球面多倍频 fBm/Worley 月海与陨石坑反照率 + 物理相位晨昏线（Lommel-Seeliger/Oren-Nayar 临边亮度特征），替换 `sin*cos`；② 星空升级为 **3×3 邻域格点搜索**（根治晶格边界裁切）、物理黑体色温（O/B/A/F/G/K/M 恒星分布）、近地平线 `Transmittance LUT` 消光与时间驱动大气闪烁（scintillation） |
+| 代码净身（Anchor A6） | — | `engine/src/shaders/atmosphere/runtime.ts` | 彻底删除未使用的过渡硬编码地球常量辅助函数 `atmosphere_cloud_segment`、`atmosphere_sky_transport_cloud` |
+
 - **范围**：
-  - **可改**：
-    - `engine/src/render/environment/{AtmosphereLutResources, AtmosphereView, PhysicalEnvironmentState, PhysicalEnvironmentRuntime, PhysicalSkyIblResources}.ts`；
-    - `engine/src/shaders/atmosphere/*`（新建 `hillaire_lut.ts` / `celestial.ts`，重写 `runtime.ts`，删除旧 `lut.ts`）；
-    - 直接消费者的绑定与采样调用：`engine/src/shaders/{physical_sky_ibl, opaque_directional_light, clouds}.ts`、`engine/src/shaders/native/{native_surface, native_surface_lighting, native_transparency}.ts`、`engine/src/shaders/gi/gi_world_environment.ts`、`engine/src/shaders/sssr/sssr_intersect.ts`；
-    - `engine/src/render/passes/EnvironmentResolvePass.ts`、`engine/src/render/reflections/SssrRuntime.ts`、`engine/src/render/gi/{GiSurfaceCache, GiWorldRadianceCache, GiScreenProbes, GiRoughSpecular}.ts`、`engine/src/render/environment/{FogView, CloudView, WeatherEndpoints}.ts`；
-    - `engine/src/render/ViewRenderState.ts`、`engine/src/render/program/{FrameProgramLowering, FrameProgramBindings, ZeroGeometryEnvironment}.ts`、`engine/src/render/pipeline/RendererCore.ts`、`engine/src/devtools/NativeScopeCatalog.ts`；
-    - `engine/src/render/assets/takram/`（退役删除）、`docs/porting/renderer.md`、`engine/tests/**` 与 `tools/gpu-oracle/registry.mjs` 中对应大气/天空条目。
-  - **只读复用**：`FrameGraph`、`PreparedComputePipeline`、`GpuBindGroupCache`、`NativeScopes`、`working_color.ts`（Rec.709→Rec.2020 与预曝光转换）。
-  - **明确非目标**：不实现人工太阳光晕与彩虹；不重写 Froxel 雾/双层指数高度雾（W2）、不删 `WeatherEndpoints`/`CloudDemand`（W2）、不重写体积云（W3）、不做风场/雨雪/闪电/地表湿滑实现（W4–W7）。
-  - **禁止改动**：OEGPACK / cooker、VG / VSM / NativeSurface 核心材质 ABI；如确需改动先停问。
+  - **可改**：`engine/src/shaders/atmosphere/{hillaire_lut, runtime, celestial}.ts`、`engine/src/render/environment/{AtmosphereLutResources, AtmosphereView, PhysicalEnvironmentState, PhysicalEnvironmentRuntime}.ts`、`engine/src/render/assets/atmosphere/`（补充随包 `WickedEngine` 许可记录）、`engine/tests/contract/atmosphere-lut.test.mjs`、`engine/tests/oracle/{atmosphere-hillaire-gpu, environment-optical-gpu, sky-radiometry-gpu}.mjs`、`examples/modules/sky-weather-showcase/{presets, main}.ts`（仅校准曝光基准以便验证晴空与月夜天空真实亮度，不改云/雾逻辑）、`docs/porting/renderer.md`（卡出口登记）。
+  - **只读复用**：`FrameGraph`、`working_color.ts`、`PhysicalSkyIblResources` 与其余 10 个大气消费者的现有绑定布局（保持 176 B `PhysicalAtmosphereUniform` 兼容）。
+  - **禁止改动**：OEGPACK / cooker、VG / VSM / NativeSurface 外部 ABI；不越界改 W2-R 雾或 W3-R 云着色器；不实现人工 22° 冰晶晕或彩虹。
 - **前置**：
 
 | 前置 | 归属 | 状态 | 解除证据 / 阻塞处理 |
 | --- | --- | --- | --- |
-| `core-features-and-limits` 下 `rgba16float` storage+sampled 与 `workgroupSizeZ ≥ 64` | 卡外（设备基线） | 就绪 | 已在 [WEBGPU.md](../WEBGPU.md) 与现役 `AtmosphereLutResources.ts:43-50` 验证 |
-| 固定 `sebh/UnrealEngineSkyAtmosphere`（MIT）commit SHA 并核对算法常数 | 卡内 | **已完成** | 已固定 commit `183ead5bdacc701b3b626347a680a2f3cd3d4fbd`，登记 [来源账本](../porting/renderer.md) 及 `engine/src/render/assets/atmosphere/source.json` |
-| 全气象架构设计与 W1 卡面获用户批准 | 卡外（用户评审） | **已批准并闭合** | 用户已授权开工并完成全量 W1 验收 |
+| `.local/porting-refs/{sebh-atmosphere, wicked-engine}/` 参考源码就位 | 准备工作 | **已就绪** | 已核对 commit SHA 与 MIT 许可 |
+| 返工前视觉基线留档（`.local/validation/dynamic-sky-weather/baseline-before-rework/`） | 准备工作 | **已就绪** | 4 张 1080p PNG + `baseline-report.json` 已落盘 |
+| `W1-R` 卡面获用户批准开工 | 用户评审 | **待批准** | 停在开工前评审点 |
 
-- **卡内施工顺序（仅表达依赖，不产生中途停问或分段提交）**：
-  1. 核对并固定 `sebh/UnrealEngineSkyAtmosphere`（MIT）算法细节与许可文件，建立 CPU 离线数值积分参考函数供光学单测/oracle 自对照；
-  2. 扩展 `PhysicalEnvironmentState`（分项 `opticalRevision` / `celestialRevision`、动态光学与月亮/星空参数、176 B uniform 打包）并新建 `AtmosphereView`；
-  3. 重写 `AtmosphereLutResources` 与 `shaders/atmosphere/{hillaire_lut, runtime, celestial}.ts`；
-  4. 一次性切换全部 10 个直接消费者及 `FrameProgramLowering` / `FrameProgramBindings` / `ZeroGeometryEnvironment` / `RendererCore`，并删除旧 `shaders/atmosphere/lut.ts` 与 `assets/takram/`；
-  5. 迁移并补齐合同测试、光学精度/昼夜连续性/多 View/生命周期 GPU oracle，跑 `sky-atmosphere` 与 `sky-clouds` 实机验收与 GPU Timestamp 记录。
-- **集中验收**（整卡完成后单轮串行执行，预计总耗时 ≤ 10 分钟）：
+- **集中验收（整卡完成后单轮串行执行，禁止跑全库测试）**：
 
 | # | 验收条目 | 测量对象与硬门 | 判定入口与原始证据 | 预计耗时 |
 | --- | --- | --- | --- | --- |
-| 1 | 类型与合同单测：`npx tsc --noEmit -p engine`、`npm --prefix engine run build:test`、点名跑 `atmosphere-lut.test.mjs`、`physical-environment.test.mjs`、`physical-sky-cache.test.mjs` | 0 编译错误；全部断言通过（含 176 B ABI 布局、分项 revision、abort/retire 状态机） | `node tools/test-node.mjs --strict <逐个文件>` | ≈ 2 min |
-| 2 | 光学精度与昼夜连续性 GPU oracle（更新/扩展 `environment-optical-gpu.mjs`、`sky-radiometry-gpu.mjs`） | 与离线参考对照：正午/日落（$3^\circ$）/高雾霾/高臭氧 4 组关键方向相对误差在允许带内（W1 第 1 步以离线参考校准冻结，目标 ≤ 5%）；0 NaN/Inf；太阳 $+5^\circ \to -15^\circ$ 昼夜月光/星空平滑无跳变；负控制（关闭多散射 / `solar_disabled=1`）按预期响应 | GPU oracle + 原始 JSON 落盘 `.local/validation/dynamic-sky-weather/w1/` | ≈ 2 min |
-| 3 | 跨模块一致性与多 View 回归：`environment-m1-renderer-gpu.mjs`、`physical-sky-motion-gpu.mjs`、GI `gi-g2-sponza`（或 `gi-surface-cache`）与 `multi-view` | 0 WebGPU 校验错误；`PhysicalSkyIBL` 与 GI 天空 miss 能量对齐（同 `sky_ibl_scale`）；双 View 独立相机海拔与朝向 0 串扰；abort / device-lost / fence 释放无泄漏 | 定向 GPU oracle 串行执行 | ≈ 3 min |
-| 4 | 实机示例与性能基线记录：Headless Chrome 加载 `/modules/sky-atmosphere/index.html` 与 `/modules/sky-clouds/index.html` | 0 控制台/WebGPU 错误、0 deviceLost；记录动态全更新与稳态（0 World LUT dispatch）GPU Timestamp 与大气显存净降（目标动态更新 ≤ 0.20 ms，稳态 View 更新 ≤ 0.08 ms，显存净降 ≥ 15 MiB） | 浏览器验收脚本 + 原始指标落盘 `.local/validation/dynamic-sky-weather/w1/` | ≈ 3 min |
+| 1 | 类型与点名合同测试 | `tsc --noEmit -p engine`、`npm --prefix engine run build:test` 0 错；点名跑 `atmosphere-lut.test.mjs`、`physical-environment.test.mjs`、`physical-sky-cache.test.mjs` 全部通过；确认 `atmosphere_cloud_segment` 等废弃函数已彻底删除 | `node tools/test-node.mjs --strict <逐个文件>` | ≈ 2 min |
+| 2 | `atmosphere-hillaire` 真 GPU Oracle（升级版） | ① `Transmittance` ≤ 1.0%、`SkyView` ≤ 2.5%（4 工况 × 5 方向 vs 双精度 CPU 参考）；② **`AerialPerspective` 近景 `50 m / 150 m / 300 m / 500 m / 2 km` 严格单调且与 CPU 积分误差 ≤ 3%**（证明 `0–500 m` 切片修复）；③ **物理月光天空 4 仰角（含地平线附近地影）vs 双精度 CPU 参考误差 ≤ 5%**、太阳 $+5^\circ \to -15^\circ$ 连续无跳变；④ **真 GPU Timestamp**：稳态 ≤ **0.08 ms**、动态太阳 ≤ **0.35 ms**、显存仍 ≤ **0.75 MiB**；0 NaN/Inf | `node tools/gpu-oracle.mjs atmosphere-hillaire --json` + `.local/validation/dynamic-sky-weather/w1-r/` | ≈ 2 min |
+| 3 | 跨模块回归 GPU Oracles | 串行跑 `environment-optical`、`sky-radiometry`、`physical-sky-motion`、`environment-m1-renderer`、`multi-view` 全部 PASSED 且 0 WebGPU 错误 | `node tools/gpu-oracle.mjs <name> --json` | ≈ 3 min |
+| 4 | 前后视觉对比验收（Headless Chrome 1920×1080） | 采集 `sky-atmosphere` 与 `sky-weather-showcase`（清晨/正午/月夜）截图，与 `baseline-before-rework/` 并排核验：正午天色自然清亮、月夜可见物理月晕/立体月相/无裁切闪烁繁星、0 GPU/控制台错误 | 验收脚本 + 对比图落盘 `.local/validation/dynamic-sky-weather/w1-r/` | ≈ 2 min |
 
-- **退出**：
-  - **通过**：验收 1–4 全部达标，旧 Takram LUT 与 `lut.ts` 已完全删除，[来源账本](../porting/renderer.md)、本工作线状态与[日志](dynamic-sky-weather-log.md)已更新。
-  - **层内调优**：若日落地平线附近出现色带或 `AerialPerspective` 近处采样偏粗，卡内调整非线性映射指数或 slice 分布并复测条目 2、4，不另开卡。
-  - **下一卡进入条件**：W1 提交闭合后，细化 W2 模块卡并获授权后进入 W2。
-- **停问条件（遵循根 `AGENTS.md` 与锚点 A9）**：需要修改 OEGPACK/cooker 或材质/GI 核心外部 ABI；遇到 WebGPU 能力缺失且无画质等价替代；默认档在穷尽 A9 第三层近无损优化与合理分档后，仍无法兼顾帧时预算与 AAA 观感底线（需动核心阶段或下调硬门）；同一光学精度或性能问题尝试 3 种方案仍不达标（附对比图与实测数据）。
+- **退出**：验收 1–4 全部达标并经视觉复检确认；更新 `docs/porting/renderer.md`、本页状态与日志后提交（1–2 个中文提交），停在 `W1-R` 出口请用户复检并确认进入 `W2-R`。
+- **停问条件**：需改 176 B `PhysicalAtmosphereUniform` 外部 ABI 或消费者绑定槽位；物理月光多步积分在默认档超出 0.08 ms 稳态预算且穷尽 3 种近无损优化仍不达标。
 
-### W2：三段统一雾、太阳光束、`GlobalWindField` 与退役 Endpoints/Demand
+---
 
-- **整卡交付**：连续完成以下全部闭环，整卡 1–3 个提交：
-  1. **`GlobalWindField` GPU 落地**（World 级）：`64 B` 风场 Uniform（方向、风速、阵风、稳定积分偏移 `advect_offset_xz`）+ `256×256 rgba16float` 预计算可平铺阵风涡旋场纹理（0.50 MiB，首帧一次性烘焙）+ 共享 WGSL `shaders/atmosphere/wind.ts`（`wind_sample_world` / `wind_advect_xz`，供 W2 雾 / W3 云 / W5 降水 / W7 涟漪共用）；
-  2. **三段统一雾与双保险太阳光束**（View 级，遵循 A3 距离域零重算与 A9 显式质量分档）：
-     - **Segment 1（`0.5–300 m` 时域 3D Froxel）**：重铸 `FogView` 为 Hillaire SIGGRAPH 2015 / Wronski 2014 3-Pass 时域 Froxel（`InjectMedia` → `LightScattering + 90% 时域重投影` → `Integrate` 能量守恒解析前缀积分），显式 3 档质量（`performance 128×72×64` / `balanced 160×90×64` / `quality 160×90×96`），集成 **HG-Draine（SIGGRAPH 2023）物理相函数**、VSM 太阳丁达尔光柱、Hillaire `SkyIrradiance` 天空散射、局部点/聚光源、局部体积雾体、`GlobalWindField` 3D 低频晨雾噪声，并在 `FogUniform` 预留 `lightning_flash`（W6 零返工激活）；
-     - **Segment 2（`> 300 m` 及 Froxel 关闭时的全程解析双层指数高度雾）**：`shaders/atmosphere/height_fog.ts` 实现主雾层 + 第二低谷/地雾层的精确闭式沿射线积分（含 $|d_y b| < 10^{-4}$ 泰勒展开无奇点保护）；Froxel 启用时自动以 `t_start = froxelMaxDistance (300 m)` 接力，同时 `PhysicalEnvironmentRuntime` 自动将 `aerialStartDistanceKm` 同步为 `0.3 km`（关闭 Froxel 时回 `0.0 km`），从架构层锁死零双倍计算（Anchor A3）；
-     - **Segment 3（可选 `1/4` Res 远景太阳光束）**：`LightShaftsPass` + `shaders/atmosphere/light_shafts.ts`（深度遮罩提取 + 24-tap 抖动径向衰减模糊 + 背光/侧光平滑淡出），仅在开启且太阳位于视野前方时执行，关闭时 **0 Pass / 0 显存**；绝不合成人工日晕与彩虹；
-  3. **全消费者一次切换与彻底退役旧链（Anchor A6）**：
-     - 彻底解耦 `fog` 与 `clouds`（`RendererCore` 不再因开雾强启体积云）；
-     - `EnvironmentResolvePass`、`NativeTransparency`、`SssrRuntime` 一次切换至新三段统一雾；
-     - 升级 `VsmReceiverDemandPass.media_receivers` 与 `LocalLightWorkGenerator` 媒体占空为直接消费新 `FogView` 3D 介质纹理与统一头（零旧 `fog_words` / `fog_header()` 残留）；
-     - **彻底删除** `WeatherEndpoints.ts`、`shaders/weather_endpoints.ts`、`CloudDemand.ts`，剥离旧 `CloudView.ts` / `clouds.ts` 中的所有 `fog_header()` / `fog_*` / 透明前缀耦合（净省 **47.64 MiB**！）；
-  4. **集中验收**：合同测试 + 新增 `volumetric-fog-w2` 真实 GPU oracle + 回归 GPU oracles + Headless Chrome 实景验收（`sky-atmosphere` / `sky-clouds`）与 GPU Timestamp 实测。
-- **范围**：
-  - **可改 / 新建**：
-    - 新建：`engine/src/render/environment/GlobalWindField.ts`、`engine/src/shaders/atmosphere/{wind, height_fog, volumetric_fog, light_shafts}.ts`、`engine/src/render/environment/LightShaftsPass.ts`、`engine/tests/oracle/volumetric-fog-w2-gpu.mjs`；
-    - 重写 / 升级：`engine/src/scene/Scene.ts`（`SceneVolumetrics` 扩展双层高度雾 / Froxel 质量档 / 光束配置）、`engine/src/render/environment/FogView.ts`、`engine/src/shaders/fog.ts`（简化为新三段雾共享导出或直接整合）、`engine/src/render/environment/PhysicalEnvironmentRuntime.ts`、`engine/src/render/passes/EnvironmentResolvePass.ts`、`engine/src/shaders/native/native_transparency.ts`、`engine/src/render/surface/NativeTransparency.ts`、`engine/src/shaders/sssr/sssr_intersect.ts`、`engine/src/render/reflections/SssrRuntime.ts`、`engine/src/render/environment/CloudView.ts`、`engine/src/shaders/clouds.ts`、`engine/src/shaders/vsm/vsm_receiver_demand.ts`、`engine/src/render/vsm/VsmReceiverDemandPass.ts`、`engine/src/shaders/local_light_work.ts`、`engine/src/render/lighting/LocalLightWorkGenerator.ts`、`engine/src/render/ViewRenderState.ts`、`engine/src/render/pipeline/{RendererCore, EmptySceneFrame}.ts`、`engine/src/render/program/{FrameProgramLowering, FrameProgramBindings, ZeroGeometryEnvironment}.ts`、`engine/src/devtools/{WorkFacts, WeatherMetrics}.ts`；
-    - **退役删除**：`engine/src/render/environment/WeatherEndpoints.ts`、`engine/src/shaders/weather_endpoints.ts`、`engine/src/render/environment/CloudDemand.ts`；
-    - 测试与注册表：`engine/tests/contract/*`、`engine/tests/oracle/{volumetric-fog-w2-gpu, fog-m4-gpu, weather-n4-gpu, weather-m3-gpu}.mjs`、`tools/gpu-oracle/registry.mjs`。
-  - **明确非目标**：不重写体积云主体（W3）；不实现 `WeatherController` 状态机（W4）；不实现雨雪粒子/闪电发射器/地表湿滑（W5–W7）。
-- **集中验收**（整卡完成后单轮串行执行）：
+### W2-R：三段统一雾与太阳光束忠实移植（Godot 4 + WickedEngine）
 
-| # | 验收条目 | 测量对象与硬门 | 判定入口 |
+- **目标**：彻底替换初版 W2 的手写极简 Froxel/高度雾/光束着色器，忠实移植 **Godot 4 `volumetric_fog_process.glsl`**（时域重投影失配关抖动、cluster 光源剔除、稳定过滤与 NaN 防护）、**WickedEngine `fogHF.hlsli`**（完整双层高度雾 + 修复画面四角 A3 双倍计雾）与 **WickedEngine `lightShaftsCS.hlsl`**（接入云透射形成真云隙光柱 + 深度双边上采样），在 1080p 下同时达成清晰立体的近景丁达尔光柱、丝滑无接缝的远景大气雾以及严格预算内的真实 GPU 耗时。
+- **固定 MIT 上游来源与逐函数 1:1 映射表**（参考源码位于 `.local/porting-refs/{godot-fog, wicked-engine}/`）：
+
+| 上游仓库 / Commit / License | 上游文件与核心函数 | 本地目标文件与函数 | 必须忠实保留的语义与修复点 |
 | --- | --- | --- | --- |
-| 1 | 类型、风格与点名合同测试 | `tsc --noEmit -p engine`、`examples` `typecheck:sky`/`typecheck:sky-clouds` 0 错；新文件 `style-guard` 0 告警；点名合同测试全部通过（含 `GlobalWindField`、`SceneVolumetrics`、Froxel 分档/关闭零分配、退役旧文件断言） | `node tools/test-node.mjs --strict <点名文件>` |
-| 2 | `volumetric-fog-w2` 真实 GPU Oracle | ① 均匀介质下 Froxel 3D 积分 vs 精确解析 Beer-Lambert 误差 **< 2%**；② `t = 295 / 300 / 305 m` 分界零双倍计算且透射/散射连续；③ VSM 阴影遮挡体前后形成清晰明暗体积光柱；④ 双层指数高度雾正/负对照（含 $d_y=0$ 无除零）；⑤ 局部体积雾体 + 局部点光源有效照明；⑥ `GlobalWindField` 阵风与积分偏移连续无跳变；⑦ 关闭雾与光束时 **0 Pass / 0 显存**；⑧ 双 View 严格隔离；⑨ 实测各 Pass GPU Timestamp | `node tools/gpu-oracle.mjs volumetric-fog-w2 --json` |
-| 3 | 串行集成回归 GPU Oracles | `atmosphere-hillaire`、`environment-optical`、`environment-m1-renderer`、`multi-view`、`gi-surface-cache`、`weather-m3-renderer` 全部 PASSED 且 0 WebGPU 错误 | `node tools/gpu-oracle.mjs <name> --json` |
-| 4 | 实景浏览器验收 | Headless Chrome 加载 `/modules/sky-atmosphere/index.html?devtools=0` 与 `/modules/sky-clouds/index.html?devtools=0`（含开启三段雾 + 远景太阳光束实景截图目视核验），0 控制台/WebGPU 错误、0 `deviceLost` | 浏览器脚本 + `.local/validation/dynamic-sky-weather/w2/` |
+| `godotengine/godot`<br>`40be60ed71f431c4907e4e3f82607fd2d62f4387` · MIT | `volumetric_fog_process.glsl::{get_depth_at_pos, hash3f, cluster_get_item_range, cluster_get_range_clip_mask, main}`、`volumetric_fog.glsl::main` | `engine/src/shaders/atmosphere/volumetric_fog.ts`、`engine/src/render/environment/FogView.ts` | ① **时域重投影防闪烁/防鬼影**：完整移植 Godot 在重投影越界或历史无效时**主动关闭采样抖动**（`reproject` 失效 → `jitter = 0`）、深度感知历史权重自适应与 `NaN/Inf` 清洗 + 可选轻量 3D 空间去噪，替换 `sin(dot)*43758` 白噪声为 Halton/STBN 低差异序列；② **剔除 64 光源暴力循环**：移植 Godot `cluster_get_item_range` 思路，对接 EEngine 现有 `LocalLightWorkGenerator` / Tile-Cluster 光源列表，按 froxel 所属分块只遍历相交的局部点/聚光源；③ 保留并精确衔接 SIGGRAPH 2023 HG-Draine 相函数、VSM 阴影光柱、W3 BSM 云隙阴影、`GlobalWindField` 3D 晨雾与 W6 `lightning_flash` 槽 |
+| `turanszkij/WickedEngine`<br>`accaa68f838f95ec4b381f877cc86fcee9f4b60b` · MIT | `fogHF.hlsli::{GetFogAmount, GetFog}` | `engine/src/shaders/atmosphere/height_fog.ts` | ① 完整移植 `startDistance`、`maxOpacity`、方向光太阳 `inscatterColor`/`inscatterExponent`（HG-Draine 物理统一）及双层闭式指数高度雾 + BSM 远景云影衰减；② **根治 Anchor A3 画面四角双倍计雾**：将 Froxel 截断距离与远景解析高度雾、`AerialPerspective` 起点统一到**同一射线几何度量**（线性 view-Z `z_view = froxelMaxDistance` 换算为射线距离 `t_start = froxelMaxDistance / max(cos_view, 1e-4)`），彻底消除广角四角 `[300, 300/cos_view]` 重复积分 |
+| `turanszkij/WickedEngine`<br>`accaa68f838f95ec4b381f877cc86fcee9f4b60b` · MIT | `lightShaftsCS.hlsl::main` | `engine/src/shaders/atmosphere/light_shafts.ts`、`engine/src/render/environment/LightShaftsPass.ts` | ① **接入云透射遮罩**：遮罩提取不再只读 `scene_depth`，同步绑定云层透射率（与太阳可见度），让清晨穿云阳光真正拉出自然云隙光柱；② 移植 WickedEngine 的屏幕空间径向衰减采样 + **深度感知双边上采样** + 背光/离屏平滑淡出；绝不合成 22° 人工日晕或彩虹 |
 
-- **退出**：验收 1–4 全部达标，`WeatherEndpoints`/`CloudDemand` 已彻底删除，更新本工作线状态/模块表与日志后提交（1–3 个提交），停在 W2 出口。
+- **范围**：
+  - **可改**：`engine/src/shaders/atmosphere/{volumetric_fog, height_fog, light_shafts}.ts`、`engine/src/shaders/fog.ts`、`engine/src/render/environment/{FogView, LightShaftsPass, PhysicalEnvironmentRuntime}.ts`、`engine/src/render/passes/EnvironmentResolvePass.ts`（接入双边光束合成与统一 `t_start`）、`engine/src/shaders/native/native_transparency.ts`、`engine/src/shaders/sssr/sssr_intersect.ts`、`engine/src/scene/Scene.ts`（补齐 `startDistance`/`maxOpacity`/`inscatterExponent` 等 `SceneVolumetrics` 字段）、`engine/src/render/assets/fog/`（补齐 Godot + WickedEngine 随包许可与 `source.json`）、`engine/tests/contract/fog-w2.test.mjs`、`engine/tests/oracle/{volumetric-fog-w2-gpu, fog-m4-gpu}.mjs`、`docs/porting/renderer.md`（卡出口登记）。
+  - **只读复用**：`GlobalWindField`、`AtmosphereLutResources`、`AtmosphereView`、`LocalLightWorkGenerator` 现有光源分块数据、`VsmReceiverDemandPass`。
+  - **禁止改动**：不恢复 `WeatherEndpoints`/`CloudDemand`；不越界重构 W3-R 体积云主着色器（仅消费其已有输出/透射绑定接口）；不改 OEGPACK/cooker 与 `NativeSurface` 核心材质 ABI。
+- **前置**：
+
+| 前置 | 归属 | 状态 | 解除证据 / 阻塞处理 |
+| --- | --- | --- | --- |
+| `W1-R` 已通过全量验收并合并 | 前序卡 | **待完成** | 必须待 `W1-R` 闭合后启动 |
+| `.local/porting-refs/{godot-fog, wicked-engine}/` 参考源码就位 | 准备工作 | **已就绪** | 已核对 commit SHA 与 MIT 许可 |
+| Sponza 已 cook 资产就位（用于室内廊柱丁达尔光柱实景验证） | 场景前置 | **待就位** | 主仓库 `d:\shu\engine\.local\assets\sponza` 存在；W2-R 实景验收前通过 `npm --prefix examples run cook:sponza` 或配置资产路径就位 |
+
+- **集中验收（整卡完成后单轮串行执行，禁止跑全库测试）**：
+
+| # | 验收条目 | 测量对象与硬门 | 判定入口与原始证据 | 预计耗时 |
+| --- | --- | --- | --- | --- |
+| 1 | 类型、规范与点名合同测试 | `tsc --noEmit -p engine`、`npm --prefix engine run build:test` 0 错；改动文件 `style-guard` 0 告警；点名跑 `fog-w2.test.mjs`、`fog-m4.test.mjs`、`atmosphere-lut.test.mjs`、`transparency-m2.test.mjs` 全绿 | `node tools/test-node.mjs --strict <逐个文件>` | ≈ 2 min |
+| 2 | `volumetric-fog-w2` 真 GPU Oracle（反缩水升级版） | ① 均匀介质 Froxel vs 解析 Beer-Lambert 误差 **< 2%**；② **画面中心 + 4 个广角边角（FOV 边缘）** `300 m` 交界连续性误差 **< 0.5%** 且零双倍计雾（验证 A3 修复）；③ 相机快速平移/旋转 8 帧：重投影失配区自动关抖动、0 NaN、无剧烈闪烁/鬼影；④ 64 局部光源下 Cluster 剔除实测耗时明显优于暴力遍历且照明准确；⑤ VSM 廊柱光柱 + 云透射 `LightShafts` 正/负对照均明显可见且关闭严格 **0 Pass / 0 B**；⑥ **真 GPU Timestamp**：`FogView` Balanced `160×90×64` ≤ **1.0 ms**、`LightShafts` `1/4` Res ≤ **0.25 ms** | `node tools/gpu-oracle.mjs volumetric-fog-w2 --json` + `.local/validation/dynamic-sky-weather/w2-r/` | ≈ 3 min |
+| 3 | 串行集成回归 GPU Oracles | `fog-m4-renderer`、`atmosphere-hillaire`、`environment-m1-renderer`、`multi-view`、`gi-surface-cache` 全部 PASSED 且 0 WebGPU 错误 | `node tools/gpu-oracle.mjs <name> --json` | ≈ 3 min |
+| 4 | 双场景实景对比验收（Headless Chrome 1920×1080） | `sky-weather-showcase`（清晨光束 + 晴空远雾，与 `baseline-before-rework/` 同机位对比）+ `sponza`（清晨侧光入廊丁达尔光柱）均 0 错、0 `deviceLost`，目视确认光柱立体清晰、画面四角无接缝突变 | 验收脚本 + 对比图落盘 `.local/validation/dynamic-sky-weather/w2-r/` | ≈ 3 min |
+
+- **退出**：验收 1–4 全部达标并经视觉复检确认；更新 `docs/porting/renderer.md`（登记 Godot 4 与 WickedEngine 雾/光束源码）、本页状态与日志后提交（1–3 个中文提交），停在 `W2-R` 出口请用户复检并确认进入 `W3-R`。
+- **停问条件**：Cluster 光源剔除对接 `LocalLightWorkGenerator` 需改动现有光照外部缓冲布局；或在默认档（`160×90×64`）穷尽 3 种近无损优化后仍超 1.0 ms。
+
+---
+
+### W3-R：体积云忠实移植与重写（WickedEngine 11 Shader + sebh Noise + Takram Resolve）
+
+- **目标**：彻底重写初版 W3 的手写极简体积云管线，忠实移植 **WickedEngine 完整体积云管线**（4 张程序化噪声烘焙 + 双层密度/砧状/Curl 雕刻 + 4 阶能量守恒多散射 + 地表反光 + 2-Cascade 3 通道 BSM + 重投影 + 高斯深度双边上采样）、**`sebh/TileableVolumeNoise`** 3D 可平铺噪声算法以及 **Takram `cloudsResolve`**（Catmull-Rom 历史采样 + 3×3 方差裁剪 + `getClosestFragment`），引入 HZB 深度早退、修复质量分档显存 bug、补齐真 GPU Timestamp 评测，并把 `sky-weather-showcase` 校准为真正达到 AAA 观感的白昼蓬松积云、清晨金色云隙光与月夜流云繁星场景。
+- **固定 MIT 上游来源与逐函数 1:1 映射表**（参考源码位于 `.local/porting-refs/{wicked-engine, sebh-noise, takram-clouds}/`）：
+
+| 上游仓库 / Commit / License | 上游文件与核心函数 | 本地目标文件与函数 | 必须忠实保留的语义与修复点 |
+| --- | --- | --- | --- |
+| `turanszkij/WickedEngine` (`accaa68f`, MIT) + `sebh/TileableVolumeNoise` (`1f879a26b89aaa4b5a7f112f14ec149d08057661`, MIT) | `volumetricCloudsHF.hlsli::{Perlin, GetPerlin_7_Octaves, GetWorley_3_Octaves, DilatePerlinWorley, CurlNoise}`、`volumetricCloud_{shapenoiseCS, detailnoiseCS, curlnoiseCS, weathermapCS}.hlsl`、`TileableVolumeNoise.cpp::{PerlinNoise, WorleyNoise}` | `engine/src/shaders/atmosphere/cloud_noise.ts`、`engine/src/render/environment/CloudResources.ts` | ① `128³ RGBA8` ShapeNoise：**忠实移植 7-octave Perlin-Worley (`DilatePerlinWorley`) + 3 档多倍频 Worley + 完整 3D Mip 链**，彻底删除截断半数动态范围的 `remap(pw, 0.50, 0.96)`；② `32³ RGBA8` DetailNoise：忠实 3 频段 Worley FBM 细节侵蚀 + 3D Mip；③ `128² RGBA8` CurlNoise：忠实 3D 旋度偏移；④ `512² RGBA8` WeatherMap：忠实 WickedEngine 多尺度天气图（覆盖/类型/密度 + 第二层高空卷云/高层云分布），保留外部天气贴图覆盖接口 |
+| `turanszkij/WickedEngine`<br>`accaa68f838f95ec4b381f877cc86fcee9f4b60b` · MIT | `volumetricCloudsHF.hlsli::{LayerParameters, SampleWeather, SampleHeightGradient, SampleAnvilDeformation, SampleCloudDensity, SampleAlbedo, SampleExtinction}`、`volumetricCloud_renderCS.hlsl::{ParticipatingMedia, ParticipatingMediaPhase, VolumetricShadow, VolumetricGroundContribution, SampleAmbientLight, VolumetricCloudLighting, RenderClouds}` | `engine/src/shaders/clouds.ts`、`engine/src/render/environment/CloudView.ts` | ① **双层云架构**：Layer 1（积云/层积云/积雨云，完整高度梯度、砧状外扩、Curl 切变、细节侵蚀）+ Layer 2（高空卷云/高层云，真实参与大气透射与逆光散射）；② **4 阶能量守恒多散射（`MS_COUNT = 4`）**：严格按逐阶衰减消光/散射/相函数偏心率（主阶接 SIGGRAPH 2023 HG-Draine），**彻底删除非守恒 `silver_boost` 及 `sky_irr * 2.8` / `top_sky * 1.45` 暴力提亮环境光**，根治暗灰塑料云块；③ 忠实移植 `VolumetricGroundContribution`（地表反射经底部云光学深度衰减）、`SampleAmbientLight`（物理 `SkyIrradiance` 高度渐变）与 `VolumetricShadow`（多步短光步进 + 长步进 + **BSM 宏阴影查询**）；④ **接入屏幕 HZB 金字塔深度早退**（彻底删除 `CloudView.ts` 对全分辨率 `scene_depth` 的嵌套暴力循环）；⑤ 重写真正轻量的 `CLOUD_IBL_WGSL`（粗步进、免细节侵蚀与多散射轻量近似，不再套壳调满载 `cloud_march_ray`）；⑥ 保留 W1 同刻度月夜光照与 W6 云内闪槽位 |
+| `turanszkij/WickedEngine`<br>`accaa68f838f95ec4b381f877cc86fcee9f4b60b` · MIT | `volumetricCloud_shadow_renderCS.hlsl::{VolumetricShadowMap, main}` | `engine/src/render/environment/CloudResources.ts`、`engine/src/shaders/clouds.ts` | 2-Cascade `2×256² rgba16float`（`1.00 MiB`）升级为 24–32 步 + 级联交替时域更新，**完整写入并实际消费全部 3 个 Beer 通道 `(frontDepth, meanExtinction, transmittance)`**（直连 `OpaqueDirectionalLight`、`NativeSurface`、`FogView` 云隙体积光、`LightShafts` 与云自身宏阴影） |
+| `takram-design-engineering/three-geospatial` (`b012ad06d858fc035d88aacfd73f092f93c994e4`, MIT) + `turanszkij/WickedEngine` (`accaa68f`, MIT) | `cloudsResolve.frag::{getClosestFragment, temporalUpscale, temporalAntialiasing}`、`varianceClipping.glsl::{clipAABB, varianceClipping}`、`catmullRomSampling.glsl::textureCatmullRom`、`volumetricCloud_reprojectCS.hlsl`、`volumetricCloud_upsamplePS.hlsl::{Gaussian, main}` | `engine/src/render/environment/{CloudTemporal, CloudView}.ts`、`engine/src/render/passes/EnvironmentResolvePass.ts` | ① **根治棋盘糊边与鬼影**：历史采样改用 **5-tap Catmull-Rom 双三次采样**（停止 `linear_sampler` 逐帧模糊累积），结合 **3×3 邻域均值/方差裁剪（`clipAABB`）**、`getClosestFragment` 深度防串扰与独立云深度缓冲（`frontDepth`/`weightedMeanDepth`）驱动去遮挡判定与 `AerialPerspective`；② **修复分档显存 bug 并落实三档显式规格**：`performance`（`1/4 Res 2×2`）、`balanced`（默认 `1/2 Res 2×2`）、`quality`（`1/2 Res full-rate`），关闭严格 **0 Pass / 0 B**；③ 在 `EnvironmentResolvePass` 移植 WickedEngine 高斯深度加权双边上采样，消除山峰/建筑边缘云晕渗色 |
+| 实景展示校准 | — | `examples/modules/sky-weather-showcase/{presets, scene, main}.ts` | 校准白昼/清晨/月夜物理曝光（与 W1-R 天空刻度一致）、为水面补充微浪程序法线与合理粗糙度（根治糊镜面反光）、优化建筑凉亭/山峰/云隙光构图，使其成为高质量长期视觉验收基准 |
+
+- **范围**：
+  - **可改**：`engine/src/shaders/atmosphere/cloud_noise.ts`、`engine/src/shaders/clouds.ts`、`engine/src/render/environment/{CloudResources, CloudTemporal, CloudView, PhysicalWeather}.ts`、`engine/src/render/passes/EnvironmentResolvePass.ts`、`engine/src/render/environment/{FogView, LightShaftsPass, PhysicalSkyIblResources}.ts`（消费完整 3 通道 BSM 与云透射）、`engine/src/shaders/{opaque_directional_light, physical_sky_ibl}.ts`、`engine/src/shaders/native/native_surface_lighting.ts`（消费完整 3 通道 BSM）、`engine/src/render/pipeline/RendererCore.ts`、`engine/src/render/assets/clouds/`（新建仅存放随包 `LICENSE*` + `source.json` 文本清单，**绝不恢复二进制资产**）、`examples/modules/sky-weather-showcase/*`、`engine/tests/contract/weather-m3.test.mjs`、`engine/tests/oracle/{volumetric-clouds-w3-gpu, weather-m3-gpu}.mjs`、`docs/porting/renderer.md`（卡出口登记）。
+  - **只读复用**：`GlobalWindField`、`AtmosphereLutResources`、`AtmosphereView`、现有 HZB 金字塔产物、`FrameGraph`。
+  - **禁止改动**：不恢复旧 Takram 二进制云资产、`WeatherEndpoints`、`CloudDemand` 或 prefix/table/queue/indirect 缓冲；不改 OEGPACK/cooker 与 `NativeSurface` 材质 ABI；不提前实现 W4 `WeatherController` 状态机或 W5/W6/W7。
+- **前置**：
+
+| 前置 | 归属 | 状态 | 解除证据 / 阻塞处理 |
+| --- | --- | --- | --- |
+| `W1-R` 与 `W2-R` 均已通过全量验收并合并 | 前序卡 | **待完成** | 必须待 `W2-R` 闭合后启动 |
+| `.local/porting-refs/{wicked-engine, sebh-noise, takram-clouds}/` 参考源码就位 | 准备工作 | **已就绪** | 全部 MIT 源码已下载核对 |
+| Sponza 已 cook 资产就位 | 场景前置 | **待就位** | 同 W2-R，用于建筑天际线云遮挡与 BSM 投射验收 |
+
+- **集中验收（整卡完成后单轮串行执行，禁止跑全库测试）**：
+
+| # | 验收条目 | 测量对象与硬门 | 判定入口与原始证据 | 预计耗时 |
+| --- | --- | --- | --- | --- |
+| 1 | 类型、规范与点名合同测试 | `tsc --noEmit -p engine`、`npm --prefix engine run build:test`、`npm --prefix examples run typecheck:sky-weather` 0 错；改动文件 `style-guard` 0 告警；点名跑 `weather-m3.test.mjs`、`atmosphere-lut.test.mjs`、`fog-w2.test.mjs`、`fog-m4.test.mjs` 全绿 | `node tools/test-node.mjs --strict <逐个文件>` | ≈ 2 min |
+| 2 | `volumetric-clouds-w3` 真 GPU Oracle（反缩水重构版） | ① **真 WebGPU `GPUQuerySet("timestamp")` 分 Pass 实测**（Bake / BSM / Raymarch / Reproject / Upsample）：1080p 下 `balanced`（`1/2 Res 2×2`）云总耗时 ≤ **1.8 ms**、`performance`（`1/4 Res 2×2`）≤ **1.0 ms**、`quality`（`1/2 Res full-rate`）≤ **3.2 ms**；② **三档显存严格区分**（彻底修复 `balanced == quality == 37.08 MiB` bug）且关闭严格 **0 Pass / 0 B**；③ **物理与反缩水硬门**：4 阶多散射能量守恒（反照率 ≤ 1，无非守恒 `silver_boost`/环境光暴力乘系数）、白昼积云向阳面明亮洁白与背光面自然灰度层次、2-Cascade 3 通道 BSM 实测云隙体积光对比与云间宏阴影有效、HZB 遮挡区早退加速可测、相机快速旋转 12 帧下 Catmull-Rom + 3×3 方差裁剪无明显拖尾鬼影与棋盘伪影、W6 云内闪槽有效、0 NaN/Inf | `node tools/gpu-oracle.mjs volumetric-clouds-w3 --json` + `.local/validation/dynamic-sky-weather/w3-r/` | ≈ 4 min |
+| 3 | 串行集成回归 GPU Oracles | `volumetric-fog-w2`、`atmosphere-hillaire`、`environment-m1-renderer`、`weather-m3-renderer`、`multi-view` 全部 PASSED 且 0 WebGPU 错误 | `node tools/gpu-oracle.mjs <name> --json` | ≈ 4 min |
+| 4 | 双场景前后对比验收（Headless Chrome 1920×1080） | `sky-weather-showcase`（4 镜头与 `baseline-before-rework/` 同机位并排对比 + A5 全关 `0.00 MiB`）+ `sponza`（庭院上空立体积云、建筑屋檐锐利防渗色遮挡与地面流动云影）；0 控制台/GPU 错误、0 `deviceLost`，目视复检必须彻底消除塑料灰云、棋盘噪点、死黑云块与缺失光柱 | 验收脚本 + 对比图落盘 `.local/validation/dynamic-sky-weather/w3-r/` | ≈ 4 min |
+
+- **退出**：验收 1–4 全部达标并经用户肉眼复检前后对比图；更新 `docs/porting/renderer.md`（登记 WickedEngine 云、sebh TileableVolumeNoise 与 Takram Resolve 源码与许可）、`docs/performance/clouds.md`、本页状态与日志后提交（1–3 个中文提交），停在 `W3-R` 出口等待用户授权进入 `W4`。
+- **停问条件**：默认档 `balanced`（`1/2 Res 2×2`）在穷尽 A9 第三层近无损优化（空跳、HZB 早退、光步进免细节、BSM 交错更新、f16 审计）后，真 GPU Timestamp 仍超过 1.8 ms（需与用户拍板调整默认档至 `1/4 Res 2×2` 或放宽预算）；或同一视觉/时域缺陷尝试 3 种方案仍不达标。
 
 ## 决策记录
 
 - `2026-12-01` / `全局选型` / 选定方案 A（RDR2 + MSFS/UE5 屏幕空间轻量化物理闭环）、放弃穿云、Froxel 体积雾默认 `0.5–300 m` 并清理旧 `PhysicalWeatherInput` 底层旋钮 / [架构设计](../design/eengine-dynamic-sky-weather-2026-12.md)
 - `2026-12-01` / `全气象顶层架构补齐` / 一次性纳入三阶段 7 模块（W1–W7）：补齐全程解析双层指数高度雾、双保险太阳光束、统一全局风场、俯视防室内遮挡图、GPU 环绕雨/雪与雨幕雪帘、四位一体闪电与 `GpuRadiometryPass` 曝光保护、以及 `NativeSurface` 零 G-Buffer 潮湿积水涟漪与坡度积雪；明确排除人工太阳光晕与彩虹 / [架构设计](../design/eengine-dynamic-sky-weather-2026-12.md)
-- `2026-12-01` / `W1–W7 执行依赖与红线重构` / `GlobalWindField` 提前至 W1 契约+W2 落地、W2 预留 `lightning_flash` 并显式剥离旧 `CloudView` 对 `fog_header()` 耦合、W5 与 W6 解耦为均依赖 W4 并列解锁、锁死锚点 A8（W7 零 `NativeSurface` PSO 变体膨胀 & W5 不依赖 GI）、明确 Sponza 工程验收夹具与 W4 一次性升级综合展示场景 / [架构设计](../design/eengine-dynamic-sky-weather-2026-12.md)
+- `2026-12-01` / `W1–W7 执行依赖与红线重构` / `GlobalWindField` 提前至 W1 契约+W2 落地、W2 预留 `lightning_flash` 并显式剥离旧 `CloudView` 对 `fog_header()` 耦合、W5 与 W6 解耦为均依赖 W4 并列解锁、锁死锚点 A8（W7 零 `NativeSurface` PSO 变体膨胀 & W5 不依赖 GI）、明确 Sponza 工程验收夹具与综合展示场景 / [架构设计](../design/eengine-dynamic-sky-weather-2026-12.md)
 - `2026-12-01` / `实施红线 A9` / 确立全工作线强制约束 A9（四层权衡）：核心骨架必须跨语言忠实移植/全阶段等价复现 + WebGPU 2026 等价替代，同时鼓励视觉近无损的高性价比 AAA 性能优化；有感知代价的取舍以实测数据沉淀为显式质量档位（`performance`/`balanced`/`quality`），禁止暗中阉割 / [架构设计 §2.3](../design/eengine-dynamic-sky-weather-2026-12.md#23-跨模块架构锚点w1w7-全程不得破坏)
+- `2026-12-02` / `W1–W3 忠实移植返工方案定稿` / 针对初版 W2/W3 手写极简实现及 W1 简化缺陷，锁定 5 个 MIT 开源上游（`sebh/UnrealEngineSkyAtmosphere`、`sebh/TileableVolumeNoise`、`godotengine/godot`、`turanszkij/WickedEngine`、`takram-design-engineering/three-geospatial`），彻底删除旧 `examples/modules/sky-clouds`，按 `W1-R → W2-R → W3-R` 串行返工重构并在每卡出口用真 GPU Timestamp + 同机位对比图验收 / [架构设计 §8](../design/eengine-dynamic-sky-weather-2026-12.md#8-来源忠实移植策略与许可映射)
 
 ## 待验证问题
 
-1. **Hillaire 4-LUT 与离线参考的日落色带/误差带**：归属 W1，在 W1 第 1 步通过 CPU 离线数值积分校准误差带并写入条目 2。
-2. **`t = 300 m` 处 Froxel、解析双层指数高度雾与 `AerialPerspective` 三段交接连续性**：归属 W2，W2 开工细化卡面时设计分界线连续性判例。
-3. **`1/4` Res `2×2` Bayer 与 `1/2` Res `4×4` Bayer 在目标独显上的实机画质/帧时对比**：归属 W3，以本机 GPU Timestamp 与运动闪烁指标定默认档。
-4. **`PrecipitationOcclusionMap` 栅格路径与暴风雪 TAA Reactive Mask 权重**：归属 W5，W5 开工前确定是复用 `VsmGeometryRaster` 还是独立极简深度 Pass。
-5. **`NativeSurface` 地表潮湿/积雪动态分支对 PSO 冷编译与稳态帧时的影响**：归属 W7，实测确认采用动态 uniform 门控（0 额外 PSO）是否满足 ≤ 0.15 ms 目标。
+1. **W1-R 物理月光多步积分（8–12 步）与 `0–500 m` Aerial 切片在 1080p 下的真 GPU 稳态开销**：归属 `W1-R`，实测确认稳态仍 ≤ 0.08 ms 且无地平线色带。
+2. **W2-R `300 m` 处按射线距离 `froxelMaxDistance / cos_view` 统一切换在广角 FOV 四角的连续性与 64 光源 Cluster 剔除收益**：归属 `W2-R`，由升级版 `volumetric-fog-w2` GPU oracle 量化验证。
+3. **W3-R 默认档 `balanced`（`1/2 Res 2×2`）在 NVIDIA Turing 1080p 下移植完整 WickedEngine 4 阶多散射 + HZB 早退 + Takram Catmull-Rom Resolve 后的真 GPU Timestamp**：归属 `W3-R`，以真 `GPUQuerySet("timestamp")` 校准 `1/2 Res 2×2`（目标 ≤ 1.8 ms）与 `1/4 Res 2×2` 盈亏线。
+4. **`PrecipitationOcclusionMap` 栅格路径与暴风雪 TAA Reactive Mask 权重**：归属 `W5`，W5 开工前确定是复用 `VsmGeometryRaster` 还是独立极简深度 Pass。
+5. **`NativeSurface` 地表潮湿/积雪动态分支对 PSO 冷编译与稳态帧时的影响**：归属 `W7`，实测确认采用动态 uniform 门控（0 额外 PSO）是否满足 ≤ 0.15 ms 目标。
