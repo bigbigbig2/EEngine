@@ -139,8 +139,9 @@ fn main(@builtin(global_invocation_id) tid: vec3u) {
     let end_km = atmosphere_world_to_planet_radius(end_world, environment.world_to_unit, environment.bottom_radius);
     let ap = atmosphere_aerial_lookup(uv, start_km, end_km, environment, trans_lut, aerial_lut, lut_sampler);
     // Attenuate cloud radiance by aerial transmittance and add atmospheric in-scattering weighted by cloud opacity.
+    // Keep final_lum in unscaled physical Rec.709 luminance; EnvironmentResolvePass applies sky_luminance_scale once.
     let cloud_alpha = 1.0 - final_t;
-    final_lum = final_lum * ap.transmittance + ap.inscattering * (cloud_alpha * environment.sky_luminance_scale);
+    final_lum = final_lum * ap.transmittance + ap.inscattering * cloud_alpha;
   }
 
   let mean_depth_km = min(result.mean_depth_m * 0.001, 200.0);

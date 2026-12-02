@@ -67,7 +67,7 @@ test("W3 cloud admission, quality specs, and 288 B ABI packing (incl. W6 lightni
     sunLightSteps: 4,
   });
   assert.deepEqual(CLOUD_QUALITY_SPECS.balanced, {
-    viewDivisor: 4,
+    viewDivisor: 2,
     viewPhaseStride: 2,
     maxSteps: 48,
     sunLightSteps: 5,

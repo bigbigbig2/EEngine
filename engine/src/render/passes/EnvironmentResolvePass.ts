@@ -327,17 +327,36 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     ${
       clouds
         ? `{
-      // Depth-aware opaque cloud composite: distant mountains/peaks behind a low cloud bank
-      // receive in-front cloud attenuation while foreground peaks in front of clouds stay 100% clean.
+      // 4-tap depth-aware bilateral opaque cloud composite: distant mountains/peaks behind a low cloud bank
+      // receive smooth anti-aliased cloud attenuation while foreground peaks stay 100% clean.
       let dist_km = opaque_ray_dist * environment.world_to_unit;
+      let jitter_px = camera.projection_matrix[2].xy * vec2f(0.5, -0.5) * vec2f(size);
       let c_dims = vec2i(textureDimensions(cloud_l));
-      let cp = clamp(pixel / i32(cloud_view.size.w), vec2i(0), c_dims - vec2i(1));
-      let cd = textureLoad(cloud_t, cp, 0);
-      if (cd.z > 0.5 && cd.x > 0.05 && dist_km > cd.x + 0.15) {
-        let cl = textureLoad(cloud_l, cp, 0);
-        let depth_blend = smoothstep(cd.x + 0.15, cd.x + 0.85, dist_km);
-        let ct = mix(1.0, clamp(cl.a, 0.0, 1.0), depth_blend);
-        let c_rad = eengine_linear_rec709_to_rec2020(cl.rgb * environment.sky_luminance_scale * exposure) * depth_blend;
+      let cpos = (vec2f(id.xy) + 0.5 + jitter_px) / f32(cloud_view.size.w) - 0.5;
+      let cbase = vec2i(floor(cpos));
+      let cfrac = fract(cpos);
+      var c_sum_rad = vec3f(0.0);
+      var c_sum_t = 0.0;
+      var c_sum_blend = 0.0;
+      var c_sum_w = 0.0;
+      for (var tap = 0u; tap < 4u; tap++) {
+        let off = vec2i(i32(tap & 1u), i32(tap >> 1u));
+        let coord = clamp(cbase + off, vec2i(0), c_dims - vec2i(1));
+        let cd = textureLoad(cloud_t, coord, 0);
+        let bw = select(1.0 - cfrac.x, cfrac.x, (tap & 1u) != 0u) *
+          select(1.0 - cfrac.y, cfrac.y, (tap >> 1u) != 0u);
+        if (cd.z > 0.5 && cd.x > 0.05 && dist_km > cd.x + 0.15) {
+          let cl = textureLoad(cloud_l, coord, 0);
+          let db = smoothstep(cd.x + 0.15, cd.x + 0.85, dist_km);
+          c_sum_rad += cl.rgb * (bw * db);
+          c_sum_t += mix(1.0, clamp(cl.a, 0.0, 1.0), db) * bw;
+          c_sum_blend += db * bw;
+          c_sum_w += bw;
+        }
+      }
+      if (c_sum_w > 1e-4 && c_sum_blend > 1e-4) {
+        let ct = clamp(c_sum_t / c_sum_w, 0.0, 1.0);
+        let c_rad = eengine_linear_rec709_to_rec2020((c_sum_rad / c_sum_w) * environment.sky_luminance_scale * exposure);
         result = result * ct + c_rad;
         optical_t *= vec3f(ct);
       }

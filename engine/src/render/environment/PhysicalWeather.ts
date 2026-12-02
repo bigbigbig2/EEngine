@@ -19,7 +19,7 @@ export interface CloudQualitySpec {
 
 export const CLOUD_QUALITY_SPECS: Readonly<Record<CloudQuality, CloudQualitySpec>> = Object.freeze({
   performance: Object.freeze({ viewDivisor: 4, viewPhaseStride: 2, maxSteps: 32, sunLightSteps: 4 }),
-  balanced: Object.freeze({ viewDivisor: 4, viewPhaseStride: 2, maxSteps: 48, sunLightSteps: 5 }),
+  balanced: Object.freeze({ viewDivisor: 2, viewPhaseStride: 2, maxSteps: 48, sunLightSteps: 5 }),
   quality: Object.freeze({ viewDivisor: 2, viewPhaseStride: 2, maxSteps: 64, sunLightSteps: 6 }),
 });
 
@@ -122,7 +122,7 @@ const layer = (altitude: number, thickness: number, density: number, detail = 1)
 
 export const CLOUD_SHAPE_SCALE_DEFAULT = 18000;
 export const CLOUD_DETAIL_SCALE_DEFAULT = 2200;
-export const CLOUD_VIEW_DIVISOR_DEFAULT = 4;
+export const CLOUD_VIEW_DIVISOR_DEFAULT = 2;
 export const CLOUD_VIEW_PHASE_STRIDE_DEFAULT = 2;
 
 export function resolveCloudGridSpec(weather: Pick<PhysicalWeatherSnapshot, "quality" | "viewDivisor" | "viewPhaseStride" | "selfShadowSteps">): CloudQualitySpec {

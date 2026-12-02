@@ -216,9 +216,10 @@ fn cloud_height_gradient(h: f32, cloud_type: f32, top_mod: f32) -> f32 {
     return 0.0;
   }
   let hn = h / max_h;
-  let stratus = smoothstep(0.0, 0.08, hn) * smoothstep(0.45, 0.22, hn);
-  let stratocumulus = smoothstep(0.0, 0.11, hn) * smoothstep(0.82, 0.45, hn);
-  let cumulus = smoothstep(0.0, 0.09, hn) * smoothstep(1.0, 0.62, hn);
+  // Crisp flat condensation level at cloud base with billowing rounded upper turrets
+  let stratus = smoothstep(0.0, 0.045, hn) * smoothstep(0.45, 0.22, hn);
+  let stratocumulus = smoothstep(0.0, 0.055, hn) * smoothstep(0.84, 0.46, hn);
+  let cumulus = smoothstep(0.0, 0.045, hn) * smoothstep(1.0, 0.64, hn);
   let low_blend = mix(stratus, stratocumulus, clamp(cloud_type * 2.0, 0.0, 1.0));
   return mix(low_blend, cumulus, clamp(cloud_type * 2.0 - 1.0, 0.0, 1.0));
 }
@@ -302,9 +303,9 @@ fn cloud_sample_density(
     base_cloud = cloud_remap(base_cloud, erode, 1.0);
   }
 
-  // Height-dependent physical liquid-water content taper (crisp dense cumulus cores, softly wispy bases)
-  let density_profile = smoothstep(0.0, 0.14, h) * mix(0.85, 1.25, h);
-  out.density = pow(clamp(base_cloud * density_profile, 0.0, 1.0), 1.1) * p.sun_scattering.w;
+  // Height-dependent liquid-water content: crisp flat condensation base + dense sculpted upper billows
+  let density_profile = smoothstep(0.0, 0.07, h) * mix(0.92, 1.22, h);
+  out.density = pow(clamp(base_cloud * density_profile, 0.0, 1.0), 1.05) * p.sun_scattering.w;
   return out;
 }
 `;
@@ -327,8 +328,8 @@ fn cloud_eval_multi_scatter(tau_sun: f32, cos_theta: f32, g: f32, ms_boost: f32,
   // Subtle forward silver-lining boost tightly aligned around sun direction
   let silver = p0 * (1.0 + silver_boost * smoothstep(0.65, 0.995, cos_theta));
   let oct0 = exp(-tau_sun) * silver;
-  let oct1 = 0.56 * exp(-tau_sun * 0.38) * p1 * ms_boost;
-  let oct2 = 0.38 * exp(-tau_sun * 0.14) * p2 * ms_boost;
+  let oct1 = 0.65 * exp(-tau_sun * 0.34) * p1 * ms_boost;
+  let oct2 = 0.45 * exp(-tau_sun * 0.12) * p2 * ms_boost;
   return oct0 + oct1 + oct2;
 }
 
@@ -378,17 +379,16 @@ fn cloud_eval_lighting(
     max(p.lighting.w, 0.0)
   );
 
-  // Beer-Powder sculpted puff micro-shadowing (carves dark sculptural crevices between sunlit turrets,
-  // softened in forward scattering to preserve radiant silver linings)
-  let powder = mix(1.0 - 0.62 * exp(-tau_sun * 1.9 - sample.density * 160.0), 1.0, smoothstep(0.15, 0.85, cos_theta));
+  // Balanced Beer-Powder micro-shadowing: sculpts crevices without collapsing shadow sides to muddy charcoal
+  let powder = mix(1.0 - 0.38 * exp(-tau_sun * 1.8 - sample.density * 140.0), 1.0, smoothstep(0.10, 0.80, cos_theta));
   var radiance = sun_irr * (scatter * powder);
 
-  // Upward sky visibility & cool-blue sky fill (eliminates muddy grey cloud undersides!)
+  // Upward sky visibility & luminous cool-blue sky fill on cloud bases (RDR2 / MSFS anti-muddy-grey fill)
   let h = sample.height_frac;
-  let up_factor = mix(0.24, 1.0, pow(clamp(h, 0.0, 1.0), 0.65));
-  let sky_occ = exp(-sample.density * 140.0 * (1.0 - h) * p.light_z.w);
-  let top_sky = sky_irr * (CLOUD_INV_4PI * 1.4 * up_factor * sky_occ);
-  let cool_base_fill = sky_irr * vec3f(0.72, 0.88, 1.22) * (CLOUD_INV_4PI * 0.36 * (1.0 - h * 0.55));
+  let up_factor = mix(0.32, 1.0, pow(clamp(h, 0.0, 1.0), 0.62));
+  let sky_occ = exp(-sample.density * 110.0 * (1.0 - h) * p.light_z.w);
+  let top_sky = sky_irr * (CLOUD_INV_4PI * 1.45 * up_factor * sky_occ);
+  let cool_base_fill = sky_irr * vec3f(0.76, 0.90, 1.26) * (CLOUD_INV_4PI * 0.50 * (1.0 - h * 0.50));
   radiance += top_sky + cool_base_fill;
 
   // Warm sunlit ground bounce illuminating cloud undersides
@@ -489,36 +489,50 @@ fn cloud_march_ray(
   let use_moon = sun_dir.y < -0.05 && p.ambient_and_moon.w > 0.0;
   let light_dir = select(sun_dir, normalize(p.ambient_and_moon.xyz), use_moon);
 
-  // Pre-evaluate solar/lunar irradiance & hemispherical SkyIrradiance once at cloud mid-altitude.
-  let mid_alt_km = (p.shell_and_cirrus.x + p.shell_and_cirrus.y) * 0.0005;
-  let mid_r = clamp(ATMOSPHERE_BOTTOM_RADIUS + mid_alt_km, ATMOSPHERE_BOTTOM_RADIUS + 0.01, ATMOSPHERE_TOP_RADIUS);
+  // Pre-evaluate solar/lunar irradiance at cloud base & top altitudes (2x 2D LUT fetches outside loop)
+  // so low-sun golden-hour clouds get warm sunlit tops and deeper twilight bases.
+  let base_alt_km = p.shell_and_cirrus.x * 0.001;
+  let top_alt_km = p.shell_and_cirrus.y * 0.001;
+  let mid_alt_km = 0.5 * (base_alt_km + top_alt_km);
+  let base_r = clamp(ATMOSPHERE_BOTTOM_RADIUS + base_alt_km, ATMOSPHERE_BOTTOM_RADIUS + 0.01, ATMOSPHERE_TOP_RADIUS);
+  let top_r = clamp(ATMOSPHERE_BOTTOM_RADIUS + top_alt_km, ATMOSPHERE_BOTTOM_RADIUS + 0.01, ATMOSPHERE_TOP_RADIUS);
+  let mid_r = 0.5 * (base_r + top_r);
   let sun_cos = clamp(sun_dir.y, -1.0, 1.0);
-  let horizon_sin = ATMOSPHERE_BOTTOM_RADIUS / mid_r;
-  let horizon_cos = -sqrt(max(1.0 - horizon_sin * horizon_sin, 0.0));
-  let sun_horizon = smoothstep(-horizon_sin * 0.004675, horizon_sin * 0.004675, sun_cos - horizon_cos);
-  let t_sun_uv = atmosphere_transmittance_uv(mid_r, sun_cos);
-  let sun_trans = textureSampleLevel(trans_lut, lut_sampler, t_sun_uv, 0.0).rgb * sun_horizon;
-  var light_irr = p.irradiance_absorption.rgb * sun_trans *
-    ATMOSPHERE_SUN_RADIANCE_TO_LUMINANCE * ATMOSPHERE_LUMINANCE_SCALE;
+  let base_h_sin = ATMOSPHERE_BOTTOM_RADIUS / base_r;
+  let base_h_cos = -sqrt(max(1.0 - base_h_sin * base_h_sin, 0.0));
+  let base_sun_hor = smoothstep(-base_h_sin * 0.004675, base_h_sin * 0.004675, sun_cos - base_h_cos);
+  let top_h_sin = ATMOSPHERE_BOTTOM_RADIUS / top_r;
+  let top_h_cos = -sqrt(max(1.0 - top_h_sin * top_h_sin, 0.0));
+  let top_sun_hor = smoothstep(-top_h_sin * 0.004675, top_h_sin * 0.004675, sun_cos - top_h_cos);
+  let sun_trans_base = textureSampleLevel(trans_lut, lut_sampler, atmosphere_transmittance_uv(base_r, sun_cos), 0.0).rgb * base_sun_hor;
+  let sun_trans_top = textureSampleLevel(trans_lut, lut_sampler, atmosphere_transmittance_uv(top_r, sun_cos), 0.0).rgb * top_sun_hor;
+  let sun_scale = p.irradiance_absorption.rgb * ATMOSPHERE_SUN_RADIANCE_TO_LUMINANCE * ATMOSPHERE_LUMINANCE_SCALE;
+  var light_irr_base = sun_scale * sun_trans_base;
+  var light_irr_top = sun_scale * sun_trans_top;
 
   if (p.ambient_and_moon.w > 0.0) {
+    let horizon_sin = ATMOSPHERE_BOTTOM_RADIUS / mid_r;
+    let horizon_cos = -sqrt(max(1.0 - horizon_sin * horizon_sin, 0.0));
     let moon_cos = clamp(p.ambient_and_moon.y, -1.0, 1.0);
     let moon_hor = smoothstep(-horizon_sin * 0.00455, horizon_sin * 0.00455, moon_cos - horizon_cos);
     if (moon_hor > 0.0) {
       let m_uv = atmosphere_transmittance_uv(mid_r, moon_cos);
       let m_trans = textureSampleLevel(trans_lut, lut_sampler, m_uv, 0.0).rgb * moon_hor;
       // Match W1 Hillaire lunar scattering luminance scale so moonlit clouds stay in physical equilibrium with night sky.
-      light_irr += vec3f(0.26, 0.38, 0.64) * p.ambient_and_moon.w * m_trans *
+      let lunar_irr = vec3f(0.26, 0.38, 0.64) * p.ambient_and_moon.w * m_trans *
         ATMOSPHERE_SKY_RADIANCE_TO_LUMINANCE * ATMOSPHERE_LUMINANCE_SCALE;
+      light_irr_base += lunar_irr;
+      light_irr_top += lunar_irr;
     }
   }
+  let light_irr = 0.5 * (light_irr_base + light_irr_top);
 
   let irr_uv = vec2f(
     atmosphere_unit_coord(sun_cos * 0.5 + 0.5, 64.0),
     atmosphere_unit_coord(mid_alt_km / max(ATMOSPHERE_TOP_RADIUS - ATMOSPHERE_BOTTOM_RADIUS, 1.0), 16.0)
   );
   var sky_irr = textureSampleLevel(cloud_irradiance, lut_sampler, irr_uv, 0.0).rgb *
-    ATMOSPHERE_SKY_RADIANCE_TO_LUMINANCE * ATMOSPHERE_LUMINANCE_SCALE * 3.8;
+    ATMOSPHERE_SKY_RADIANCE_TO_LUMINANCE * ATMOSPHERE_LUMINANCE_SCALE * 2.8;
   // Subtle moonlit ambient sky light at night
   if (p.ambient_and_moon.w > 0.0) {
     let m_elev = smoothstep(-0.08, 0.15, p.ambient_and_moon.y);
@@ -570,16 +584,19 @@ fn cloud_march_ray(
   if (t_end > t_start + 1.0 && p.control.y > 1e-4) {
     let span = t_end - t_start;
     let max_steps = u32(clamp(p.march.x, 16.0, 96.0));
-    let fine_step = max(span / f32(max_steps), 45.0);
+    // Distance-adaptive step sizing: 2x finer steps on near/mid clouds at grazing horizon angles
+    // while normalized by log(1 + k*span) so max_steps still traverses the full shell cleanly.
+    let step_k = 0.00004;
+    let fine_step_base = max(log(1.0 + step_k * span) / (step_k * f32(max_steps)), 40.0);
     let coarse_mult = clamp(p.march.y, 1.5, 4.0);
     let shape_tile = max(p.shaping.w, 1000.0);
     let detail_tile = max(p.detail_and_wind.x, 200.0);
 
-    var t = t_start + fine_step * jitter_01;
+    var t = t_start + fine_step_base * jitter_01;
     var coarse = true;
     var zero_streak = 0u;
     var iter = 0u;
-    let max_iters = max_steps + 20u;
+    let max_iters = max_steps + 24u;
 
     loop {
       if (t >= t_end || accum_t <= 0.005 || iter >= max_iters) {
@@ -587,6 +604,7 @@ fn cloud_march_ray(
       }
       iter++;
 
+      let fine_step = fine_step_base * (1.0 + step_k * max(t - t_start, 0.0));
       let ds = select(fine_step, fine_step * coarse_mult, coarse);
       let step_len = min(ds, t_end - t);
       let sample_t = t + step_len * 0.5;
@@ -614,11 +632,12 @@ fn cloud_march_ray(
           res.cloud_hit = true;
           let sigma_t = fine_s.density;
           let step_trans = exp(-min(sigma_t * step_len, 40.0));
+          let local_light_irr = mix(light_irr_base, light_irr_top, clamp(fine_s.height_frac, 0.0, 1.0));
           let in_light = cloud_eval_lighting(
             pos_planet,
             view_dir,
             fine_s,
-            light_irr,
+            local_light_irr,
             sky_irr,
             light_dir,
             shape_mip
