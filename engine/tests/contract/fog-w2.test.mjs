@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { access } from "node:fs/promises";
+import { access, readFile } from "node:fs/promises";
 import "../webgpu-test-globals.mjs";
 import { Scene, DEFAULT_LIGHT_SHAFTS_SETTINGS } from "../../.test-dist/scene/Scene.js";
 import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js";
@@ -17,7 +17,15 @@ import {
 } from "../../.test-dist/render/environment/GlobalWindField.js";
 import { GLOBAL_WIND_UNIFORM_BYTES } from "../../.test-dist/shaders/atmosphere/wind.js";
 import { FOG_UNIFORM_BYTES } from "../../.test-dist/shaders/atmosphere/height_fog.js";
-import { LIGHT_SHAFTS_UNIFORM_BYTES } from "../../.test-dist/shaders/atmosphere/light_shafts.js";
+import {
+  VOLUMETRIC_FOG_INTEGRATE_WGSL,
+  volumetricFogInjectScatterWgsl,
+} from "../../.test-dist/shaders/atmosphere/volumetric_fog.js";
+import {
+  LIGHT_SHAFTS_OCCLUSION_WGSL,
+  LIGHT_SHAFTS_RADIAL_BLUR_WGSL,
+  LIGHT_SHAFTS_UNIFORM_BYTES,
+} from "../../.test-dist/shaders/atmosphere/light_shafts.js";
 import { LightShaftsPass } from "../../.test-dist/render/environment/LightShaftsPass.js";
 import { PhysicalEnvironmentRuntime } from "../../.test-dist/render/environment/PhysicalEnvironmentRuntime.js";
 import {
@@ -206,10 +214,29 @@ test("SceneVolumetrics validates dual-layer height fog, Froxel tiers, and indepe
     { temporalBlend: 1.5 },
     { secondDensity: -0.1 },
     { skyContribution: NaN },
+    { startDistance: -5 },
+    { maxOpacity: 1.2 },
+    { maxOpacity: -0.1 },
+    { inscatterExponent: -1 },
+    { inscatterColor: [-0.5, 1, 1] },
   ]) {
     assert.throws(() => scene.volumetrics.configureHeight(bad), RangeError);
   }
   assert.deepEqual(scene.volumetrics.heightFog, prevFog);
+
+  // Accept valid WickedEngine/UE5 height fog controls and Godot spatialFilter toggle.
+  scene.volumetrics.configureHeight({
+    startDistance: 25,
+    maxOpacity: 0.75,
+    inscatterColor: [1.0, 0.85, 0.6],
+    inscatterExponent: 6,
+    spatialFilter: false,
+  });
+  assert.equal(scene.volumetrics.heightFog.startDistance, 25);
+  assert.equal(scene.volumetrics.heightFog.maxOpacity, 0.75);
+  assert.deepEqual(scene.volumetrics.heightFog.inscatterColor, [1.0, 0.85, 0.6]);
+  assert.equal(scene.volumetrics.heightFog.inscatterExponent, 6);
+  assert.equal(scene.volumetrics.heightFog.spatialFilter, false);
 
   const prevShafts = scene.volumetrics.lightShafts;
   for (const bad of [
@@ -224,7 +251,7 @@ test("SceneVolumetrics validates dual-layer height fog, Froxel tiers, and indepe
 });
 
 test("FogView respects exact 3-tier VRAM footprints and guarantees 0 VRAM when disabled", async () => {
-  assert.equal(FOG_UNIFORM_BYTES, 256);
+  assert.equal(FOG_UNIFORM_BYTES, 304);
   assert.equal(LIGHT_SHAFTS_UNIFORM_BYTES, 48);
 
   // Exact VRAM footprints for 3 × rgba16float 3D volumes (scatterA, scatterB, integrated):
@@ -282,6 +309,8 @@ test("FogView respects exact 3-tier VRAM footprints and guarantees 0 VRAM when d
     invViewProj: new Float32Array(16),
     prevViewProj: new Float32Array(16),
     cameraWorld: [1, 2, 3],
+    cameraForward: [0, 0, -1],
+    startDistance: 12.5,
     froxelNear: 0.5,
     froxelFar: 300,
     grid: [160, 90, 64],
@@ -298,13 +327,24 @@ test("FogView respects exact 3-tier VRAM footprints and guarantees 0 VRAM when d
     temporalBlend: 0.9,
     maxDistance: 50000,
     flags: 1,
-    localVolumeCount: 0,
+    volumeCount: 0,
     frameIndex: 7,
     localLightCount: 0,
     lightningFlash: [0, 0, 0],
     skyContribution: 1.0,
+    inscatterColor: [1.0, 0.8, 0.5],
+    maxOpacity: 0.65,
+    inscatterExponent: 4.0,
+    spatialFilterStrength: 1.0,
   });
-  assert.equal(packed.byteLength, 256);
+  assert.equal(packed.byteLength, 304);
+  const f32 = new Float32Array(packed);
+  assert.equal(f32[66], -1);
+  assert.equal(f32[67], 12.5);
+  assert.ok(Math.abs(f32[69] - 0.8) < 1e-6);
+  assert.ok(Math.abs(f32[71] - 0.65) < 1e-6);
+  assert.equal(f32[72], 4.0);
+  assert.equal(f32[73], 1.0);
 
   fogView.destroy();
   shafts.destroy();
@@ -354,4 +394,33 @@ test("Retired W2 legacy files (WeatherEndpoints, CloudDemand) are deleted from d
       `Retired file must not exist: ${rel}`
     );
   }
+});
+
+test("W2-R faithful Godot 4 + WickedEngine shader provenance and anti-shortcut markers hold", async () => {
+  const injectWgsl = volumetricFogInjectScatterWgsl(false, true);
+  assert.match(injectWgsl, /FOG_HALTON_MAP/, "Must use Godot 4 16-frame Halton table");
+  assert.match(injectWgsl, /0x45d9f3bu/, "Must use Godot 4 integer hash3f");
+  assert.match(injectWgsl, /reproject_amount/, "Must use reprojection-first conditional jitter");
+  assert.match(injectWgsl, /local_light_cluster\(/, "Must use 3D clustered LocalLightWork lookup");
+  assert.match(injectWgsl, /local_light_lookup/, "Must read LocalLightLookup cluster table");
+  assert.doesNotMatch(injectWgsl, /43758\.5453/, "Must not use legacy sin-dot pseudo-random jitter");
+  assert.doesNotMatch(injectWgsl, /min\(fog\.control_and_counts\.w,\s*64u\)/, "Must not cap local lights at 64");
+
+  assert.match(VOLUMETRIC_FOG_INTEGRATE_WGSL, /FOG_FLAG_SPATIAL_FILTER_BIT/, "Integrate must support spatial cross filter");
+  assert.match(VOLUMETRIC_FOG_INTEGRATE_WGSL, /fog_sanitize_vec4/, "Integrate must sanitize NaN/Inf");
+  assert.match(LIGHT_SHAFTS_OCCLUSION_WGSL, /cloud_luminance/, "LightShafts occlusion must couple cloud transmittance");
+  assert.match(LIGHT_SHAFTS_RADIAL_BLUR_WGSL, /sample_count:\s*u32\s*=\s*48u/, "LightShafts blur must use 48 taps");
+
+  for (const rel of [
+    "../../src/render/assets/fog/LICENSE",
+    "../../src/render/assets/fog/LICENSE-WickedEngine.txt",
+    "../../src/render/assets/fog/source.json",
+  ]) {
+    await access(new URL(rel, import.meta.url));
+  }
+  const sourceJson = JSON.parse(
+    await readFile(new URL("../../src/render/assets/fog/source.json", import.meta.url), "utf8")
+  );
+  assert.equal(sourceJson.commit, "40be60ed71f431c4907e4e3f82607fd2d62f4387");
+  assert.equal(sourceJson.secondaryReferences[0].commit, "accaa68f838f95ec4b381f877cc86fcee9f4b60b");
 });

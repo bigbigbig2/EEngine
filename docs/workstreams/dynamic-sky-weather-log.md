@@ -130,3 +130,24 @@ verifies:
 - **未跑项及原因**：
   - 按 `AGENTS.md` 第 6 条未运行全库测试；
   - 停在 `W1-R` 出口等待用户复检对比图并授权开工 `W2-R`。
+
+### 2026-12-02 · W2-R 完成：三段统一雾与太阳光束忠实移植（Godot 4 + WickedEngine）
+
+- **范围与实现**：
+  - **Godot 4 Froxel 忠实移植与 3D Cluster 局部光源剔除**（`volumetric_fog.ts`、`FogView.ts`、`local_light_work.ts`、`LocalLightWorkGenerator.ts`）：完整移植 Godot 4（`40be60ed`）16 帧 3D `FOG_HALTON_MAP` + 整数 `fog_hash3f`（`0x45d9f3bu`）、**重投影先行失配关抖动**（历史越界或无效时强制 `jitter = 0`，根治相机平移/旋转边缘闪烁）、`fog_sanitize_vec4` NaN/Inf 清洗及 `Integrate` 0 额外显存 5-tap XY 空间去噪与精确子切片 `startDistance` 掩码；彻底移除 64 光源暴力上限，对接 `LocalLightWorkGenerator` 3D Cluster `SPARSE`（`mode == 2`）+ `DIRECT`（`mode == 1`）回退，并修复 `LOCAL_LIGHT_MEDIA_OCCUPANCY_WGSL` 从固定 `40×24×16` 升级为精确 `(tilesX × tilesY × 24)` 全群落覆盖；
+  - **WickedEngine 高度雾扩展与 Anchor A3 广角四角精确统一**（`Scene.ts`、`height_fog.ts`、`hillaire_lut.ts`、`runtime.ts`、`native_transparency.ts`、`EnvironmentResolvePass.ts`）：`FogParameters` 扩展至 `304 B`，支持 `startDistance` / `maxOpacity` / `inscatterColor` / 能量守恒 `inscatterExponent` / `spatialFilter`；将 Froxel 截断、解析双层高度雾起点、`AerialPerspective` 3D LUT 构建与查询（`atmosphere_aerial_lookup_offset`）及 `native_transparency` 四处交界全部统一至精确射线距离 **`froxel_far / cos_view`**，根治广角四角 `[300, 300/cos_view]` 双倍计雾；新增 3-tap 远景云 BSM 阴影调制与 `engine/src/render/assets/fog/{LICENSE, LICENSE-WickedEngine.txt, source.json}` 许可清单；
+  - **WickedEngine 云透射耦合光束与双边上采样**（`light_shafts.ts`、`LightShaftsPass.ts`、`FrameProgramLowering.ts`、`EnvironmentResolvePass.ts`）：`FrameProgramLowering` 将 `LightShafts` 节点调至 `Cloud` 之后并读取 `cloud_luminance.a` 云透射率形成真云隙光柱；径向模糊升级至 48-tap IGN 步进（保持原 `decay/weight` 艺术语义），`EnvironmentResolvePass` 升级为 4-tap 天空掩码双边上采样消除前景柱体光晕；
+  - **VSM 体积雾深度遮挡修复**（`vsm_receiver_demand.ts`、`VsmReceiverDemandPass.ts`）：为 `VSM/media_receivers` 补充 Reverse-Z `receiver_depth` 深度剔除（跳过墙体后被遮挡的空域雾体素）并移除对不透明 PCSS `receiver_minimum_depth` 的误写。
+- **关键决策与实景捕获缺陷（已修复）**：
+  - **远景地平线黑带根治**：首轮 `sky-weather-showcase` 1080p 目视发现单点 `cloud_solar_world(sky_mid)` 在低仰角日出云影下会熄灭整条 16 km 远景雾直射散射，且旧间接天光误用 `1/4π` 并漏乘 `sky_luminance_scale` 导致比天空暗 3×；改为 3-tap 远段平均 + 物理多散射底噪 `mix(0.55, 1.0, avg)` 及精确上半球 `1/2π * sky_luminance_scale` 后，地平线恢复金暖通透、零黑带；
+  - **Sponza `vsmValid = false` 根治**：首轮 Sponza 实景二分定位到未做深度剔除的 `media_receivers` 对 90 m 墙后雾体素疯狂请求 VSM 页导致页池过载；补充 Reverse-Z `point_z >= scene_z` 遮挡剔除后，Sponza 在开启全量体积雾 + VSM 阴影 + 光束下稳态达成 `view-settled` 且 `vsmValid: true`。
+- **已跑验证与数据（`.local/validation/dynamic-sky-weather/w2-r/`）**：
+  - 编译与规范：`node tools/test-build.mjs`、`npm --prefix examples run typecheck:sky-weather`、`node tools/check-docs.mjs` 均 0 错；W2-R 新增/修改核心代码 `style-guard` **0 新告警**；
+  - 点名合同单测（5 文件，32/32 通过）：`fog-w2.test.mjs`、`fog-m4.test.mjs`、`atmosphere-lut.test.mjs`、`local-light-work.test.mjs`、`transparency-m2.test.mjs`；
+  - 串行真 GPU Oracle（8/8 通过，0 GPU 错，NVIDIA Turing + Chrome 158）：
+    - `volumetric-fog-w2`（13/13 反缩水门禁全绿）：Uniform Beer-Lambert `< 2%`；**中心 + 4 个 60°/91° 广角边角** `300 m` 交界跳变 `maxJumpT = 0.00011`、`maxPostSeamBeerErr = 0.257%`、`zeroAerial295 = true`；相机连续平移旋转 8 帧 + 20° 急转 `edgeTDiff = 0`、`edgeLRelDiff = 0.05%`；**64 局部光源 Clustered SPARSE vs DIRECT 提速 `8.39×`（`0.1537 ms` vs `1.2898 ms`，误差 `0.000%`）**；云透射光束对比度 `227,447×`；WickedEngine `startDistance`/`maxOpacity`/`inscatterExponent` 全准；真 GPU Timestamp：Balanced Froxel **`0.3447 ms`**（≤ 1.0 ms）、`1080p→480×270` 48-tap LightShafts **`0.0773 ms`**（≤ 0.25 ms）；
+    - 跨模块集成回归：`fog-m4-renderer`、`gi-surface-cache`、`transparency-m2-renderer`、`atmosphere-hillaire`、`environment-m1-renderer`、`local-light-work`、`multi-view` 全绿（注：旧版 `fog-m4` 仍引用已退役 `CLOUD_TRANSPORT_WGSL`/`fogBindingsWgsl` 属历史废弃用例；`volumetric-clouds-w3` 的 FogView BSM 云隙光门禁已过，其余云覆盖率门禁归属下一卡 `W3-R`）；
+  - 双场景 1080p 前后目视对比（0 控制台/GPU 错）：`sky-weather-showcase`（137–145 FPS，`01`–`04`）与 `sponza`（`view-settled` + `vsmValid: true`，`05-sponza-upper-fog-off.png` vs `06-sponza-upper-w2r-shafts.png`）。
+- **未跑项及原因**：
+  - 按 `AGENTS.md` 第 6 条未运行全库测试；
+  - 停在 `W2-R` 出口等待用户目视复检对比图并授权开工 `W3-R`。

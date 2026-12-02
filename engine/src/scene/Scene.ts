@@ -993,6 +993,16 @@ export interface HeightFogSettings {
   noiseStrength?: number;
   noiseScale?: number;
   skyContribution?: number;
+  /** Fog start distance in metres (WickedEngine fogStart; default 0). */
+  startDistance?: number;
+  /** Maximum fog opacity in [0, 1] (default 1.0 = full Beer-Lambert). */
+  maxOpacity?: number;
+  /** Directional solar inscattering color tint (default [1, 1, 1]). */
+  inscatterColor?: readonly [number, number, number];
+  /** Directional solar cone exponent (0 = pure HG-Draine; >0 blends solar cone). */
+  inscatterExponent?: number;
+  /** Enables Godot-style 5-tap XY spatial filter during Froxel integration (default true). */
+  spatialFilter?: boolean;
 }
 
 export interface LightShaftSettings {
@@ -1043,6 +1053,11 @@ export class SceneVolumetrics {
     noiseStrength: 0.25,
     noiseScale: 0.015,
     skyContribution: 1.0,
+    startDistance: 0,
+    maxOpacity: 1.0,
+    inscatterColor: Object.freeze([1.0, 1.0, 1.0] as const),
+    inscatterExponent: 0,
+    spatialFilter: true,
   });
   private lightShaftsValue: Readonly<LightShaftSettings> = DEFAULT_LIGHT_SHAFTS_SETTINGS;
 
@@ -1082,6 +1097,9 @@ export class SceneVolumetrics {
         next.noiseStrength,
         next.noiseScale,
         next.skyContribution,
+        next.startDistance,
+        next.maxOpacity,
+        next.inscatterExponent,
       ].every(Number.isFinite) ||
       next.heightFalloff < 0 ||
       next.maxDistance <= 0 ||
@@ -1097,10 +1115,22 @@ export class SceneVolumetrics {
       next.noiseStrength > 1 ||
       next.noiseScale <= 0 ||
       next.skyContribution < 0 ||
+      next.startDistance < 0 ||
+      next.maxOpacity < 0 ||
+      next.maxOpacity > 1 ||
+      next.inscatterExponent < 0 ||
+      next.inscatterExponent > 64 ||
+      next.inscatterColor.length !== 3 ||
+      next.inscatterColor.some((v) => !Number.isFinite(v) || v < 0) ||
       !["performance", "balanced", "quality"].includes(next.froxelQuality) ||
-      [next.enabled, next.solarLighting, next.localLighting, next.shadows, next.froxelEnabled].some(
-        (v) => typeof v !== "boolean"
-      )
+      [
+        next.enabled,
+        next.solarLighting,
+        next.localLighting,
+        next.shadows,
+        next.froxelEnabled,
+        next.spatialFilter,
+      ].some((v) => typeof v !== "boolean")
     ) {
       throw new RangeError("Invalid height fog profile");
     }
@@ -1108,6 +1138,7 @@ export class SceneVolumetrics {
       ...next,
       scattering: Object.freeze([...next.scattering]) as typeof next.scattering,
       extinction: Object.freeze([...next.extinction]) as typeof next.extinction,
+      inscatterColor: Object.freeze([...next.inscatterColor]) as typeof next.inscatterColor,
     });
     this.revision++;
   }

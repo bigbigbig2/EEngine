@@ -645,11 +645,12 @@ export class VsmReceiverDemandPass {
           this.bindGroups.create(this.device, {
             layout: media.getBindGroupLayout(0),
             entries: [
+              { binding: 0, resource: { buffer: resources.get(input.camera) as GPUBuffer } },
+              { binding: 1, resource: resolveTextureView(resources.get(input.depth)) },
               { binding: 3, resource: { buffer: resources.get(currentConstants) as GPUBuffer } },
               { binding: 4, resource: { buffer: demandBuffer } },
               { binding: 8, resource: { buffer: priorityBuffer } },
               { binding: 9, resource: { buffer: resources.get(activeWords) as GPUBuffer } },
-              { binding: 11, resource: { buffer: resources.get(minimumDepth) as GPUBuffer } },
               { binding: 13, resource: { buffer: resources.get(spatialCoverage) as GPUBuffer } },
               { binding: 34, resource: { buffer: resources.get(input.media.parameters) as GPUBuffer } },
               { binding: 35, resource: { buffer: resources.get(input.media.volumes) as GPUBuffer } }

@@ -13,6 +13,7 @@ import {
   FOG_FLAG_LOCAL_LIGHTING,
   FOG_FLAG_SHADOWS,
   FOG_FLAG_SOLAR_LIGHTING,
+  FOG_FLAG_SPATIAL_FILTER,
   FOG_UNIFORM_BYTES,
 } from "../../shaders/atmosphere/height_fog.js";
 import { CLOUD_PARAMETERS_BYTES } from "../../shaders/clouds.js";
@@ -396,8 +397,10 @@ export class FogView {
 
     const localLightCount =
       enabled && height.localLighting && localLightWork !== null
-        ? Math.min(localLightWork.request.publication.ids.length, 64)
+        ? localLightWork.request.publication.ids.length
         : 0;
+    const spatialFilterEnabled = height.spatialFilter && height.temporalBlend > 0.01;
+    const cameraForward = deriveCameraForward(invViewProj, cameraWorld, camera.worldMatrix);
 
     let flags = 0;
     if (enabled) {
@@ -421,11 +424,16 @@ export class FogView {
     if (scene.physical_environment?.weather?.snapshot().enabled) {
       flags |= FOG_FLAG_CLOUDS_BSM;
     }
+    if (spatialFilterEnabled) {
+      flags |= FOG_FLAG_SPATIAL_FILTER;
+    }
 
     const uniformData = packFogParameters({
       invViewProj,
       prevViewProj: this.historyValid ? this.prevViewProj : viewProj,
       cameraWorld,
+      cameraForward,
+      startDistance: height.startDistance,
       froxelNear: height.froxelNear,
       froxelFar: height.froxelMaxDistance,
       grid,
@@ -447,6 +455,10 @@ export class FogView {
       localLightCount,
       lightningFlash,
       skyContribution: height.skyContribution,
+      inscatterColor: height.inscatterColor,
+      maxOpacity: height.maxOpacity,
+      inscatterExponent: height.inscatterExponent,
+      spatialFilterStrength: spatialFilterEnabled ? 1.0 : 0.0,
     });
     command.writeBuffer(this.parametersBuffer, 0, uniformData, 0, uniformData.byteLength);
 
@@ -558,7 +570,9 @@ export class FogView {
       if (withLocalLights && localLightWork !== null) {
         group1Entries.push(
           { binding: 4, resource: { buffer: localLightWork.request.publication.buffer } },
-          { binding: 5, resource: { buffer: localLightWork.data } }
+          { binding: 5, resource: { buffer: localLightWork.data } },
+          { binding: 6, resource: { buffer: localLightWork.parameters } },
+          { binding: 7, resource: localLightWork.lookupBinding }
         );
       }
       const group1 = this.device.createBindGroup({
@@ -672,6 +686,8 @@ interface PackFogUniformInput {
   readonly invViewProj: Float32Array;
   readonly prevViewProj: Float32Array;
   readonly cameraWorld: readonly [number, number, number];
+  readonly cameraForward?: readonly [number, number, number];
+  readonly startDistance?: number;
   readonly froxelNear: number;
   readonly froxelFar: number;
   readonly grid: readonly [number, number, number];
@@ -693,6 +709,10 @@ interface PackFogUniformInput {
   readonly localLightCount: number;
   readonly lightningFlash: readonly [number, number, number];
   readonly skyContribution: number;
+  readonly inscatterColor?: readonly [number, number, number];
+  readonly maxOpacity?: number;
+  readonly inscatterExponent?: number;
+  readonly spatialFilterStrength?: number;
 }
 
 export function packFogParameters(input: PackFogUniformInput): ArrayBuffer {
@@ -753,8 +773,50 @@ export function packFogParameters(input: PackFogUniformInput): ArrayBuffer {
   f32[62] = input.lightningFlash[2];
   f32[63] = input.skyContribution;
 
-  // 256..287: reserved padding (zeroed)
+  // 256..271: camera_forward_and_start
+  const fwd = input.cameraForward ?? [0, 0, -1];
+  f32[64] = fwd[0];
+  f32[65] = fwd[1];
+  f32[66] = fwd[2];
+  f32[67] = input.startDistance ?? 0;
+
+  // 272..287: inscatter_color_and_max_opacity
+  const tint = input.inscatterColor ?? [1, 1, 1];
+  f32[68] = tint[0];
+  f32[69] = tint[1];
+  f32[70] = tint[2];
+  f32[71] = input.maxOpacity ?? 1.0;
+
+  // 288..303: inscatter_exp_and_filter
+  f32[72] = input.inscatterExponent ?? 0;
+  f32[73] = input.spatialFilterStrength ?? 0;
+  f32[74] = 0;
+  f32[75] = 0;
   return buffer;
+}
+
+function deriveCameraForward(
+  invViewProj: Float32Array,
+  cameraWorld: readonly [number, number, number],
+  worldMatrix: ArrayLike<number>
+): readonly [number, number, number] {
+  // Derive unit forward direction directly from Reverse-Z NDC (0, 0, 1, 1) so custom
+  // viewProjection overrides always match Froxel/AerialPerspective cos_view exactly.
+  const nw = invViewProj[11]! + invViewProj[15]!;
+  if (Math.abs(nw) > 1e-6) {
+    const dx = (invViewProj[8]! + invViewProj[12]!) / nw - cameraWorld[0];
+    const dy = (invViewProj[9]! + invViewProj[13]!) / nw - cameraWorld[1];
+    const dz = (invViewProj[10]! + invViewProj[14]!) / nw - cameraWorld[2];
+    const len = Math.hypot(dx, dy, dz);
+    if (len > 1e-6) {
+      return [dx / len, dy / len, dz / len];
+    }
+  }
+  const fx = -(worldMatrix[8] ?? 0);
+  const fy = -(worldMatrix[9] ?? 0);
+  const fz = -(worldMatrix[10] ?? 1);
+  const flen = Math.hypot(fx, fy, fz);
+  return flen > 1e-6 ? [fx / flen, fy / flen, fz / flen] : [0, 0, -1];
 }
 
 function packLocalMediaVolumes(

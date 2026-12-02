@@ -537,13 +537,14 @@ fn atmosphere_transmittance_between(
   return clamp(ratio, vec3f(0.0), vec3f(1.0));
 }
 
-// View-frustum Aerial Perspective 3D LUT lookup (1x hardware trilinear + colored transmittance).
+// View-frustum Aerial Perspective 3D LUT lookup with explicit Euclidean start offset (km).
 // Uses exact distance-linear intra-slice blending for the squared slice distribution
 // ((id.z + 0.5) / (N - 0.5))^2 so slices 0..3 (0..500 m) stay accurate without convexity bias.
-fn atmosphere_aerial_lookup(
+fn atmosphere_aerial_lookup_offset(
   screen_uv: vec2f,
   start_km: vec3f,
   end_km: vec3f,
+  start_offset: f32,
   environment: PhysicalEnvironmentParameters,
   trans: texture_2d<f32>,
   aerial_lut: texture_3d<f32>,
@@ -551,7 +552,6 @@ fn atmosphere_aerial_lookup(
 ) -> AtmosphereTransport {
   let delta = end_km - start_km;
   let dist_km = length(delta);
-  let start_offset = environment.aerial_start_distance_km;
   if (dist_km <= start_offset + 1e-5) {
     return AtmosphereTransport(vec3f(1.0), vec3f(0.0));
   }
@@ -582,6 +582,27 @@ fn atmosphere_aerial_lookup(
   let seg_start = select(start_km, start_km + (delta / dist_km) * start_offset, start_offset > 0.0);
   let transmittance = atmosphere_transmittance_between(seg_start, end_km, environment, trans, s);
   return AtmosphereTransport(transmittance, max(ap.rgb, vec3f(0.0)));
+}
+
+fn atmosphere_aerial_lookup(
+  screen_uv: vec2f,
+  start_km: vec3f,
+  end_km: vec3f,
+  environment: PhysicalEnvironmentParameters,
+  trans: texture_2d<f32>,
+  aerial_lut: texture_3d<f32>,
+  s: sampler
+) -> AtmosphereTransport {
+  return atmosphere_aerial_lookup_offset(
+    screen_uv,
+    start_km,
+    end_km,
+    environment.aerial_start_distance_km,
+    environment,
+    trans,
+    aerial_lut,
+    s
+  );
 }
 
 // Arbitrary world-space segment atmospheric transport using Transmittance + MultiScattering (2D LUTs).

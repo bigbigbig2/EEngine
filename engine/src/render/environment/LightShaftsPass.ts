@@ -21,6 +21,8 @@ export interface LightShaftsEncodeInput {
   readonly cameraPosition: readonly [number, number, number];
   readonly cameraForward: readonly [number, number, number];
   readonly sceneDepth: GPUTextureView;
+  /** Optional cloud luminance texture whose `.a` channel holds cloud transmittance (1 = open sky, 0 = opaque cloud). */
+  readonly cloudLuminance?: GPUTextureView;
   readonly internalWidth: number;
   readonly internalHeight: number;
   readonly frameIndex: number;
@@ -35,6 +37,8 @@ export class LightShaftsPass {
   private blurPipeline: PreparedComputePipeline | null = null;
   private uniformBuffer: GPUBuffer | null = null;
   private linearSampler: GPUSampler | null = null;
+  private dummyWhiteTex: GPUTexture | null = null;
+  private dummyWhiteView: GPUTextureView | null = null;
   private occlusionTex: GPUTexture | null = null;
   private occlusionView: GPUTextureView | null = null;
   private shaftsTex: GPUTexture | null = null;
@@ -114,6 +118,22 @@ export class LightShaftsPass {
       size: LIGHT_SHAFTS_UNIFORM_BYTES,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
+    this.dummyWhiteTex = this.device.createTexture({
+      label: "LightShafts/default open sky transmittance",
+      size: [1, 1, 1],
+      dimension: "2d",
+      format: "rgba16float",
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    });
+    // Float16 (1.0, 1.0, 1.0, 1.0) so cloud_trans = 1.0 when volumetric clouds are inactive.
+    const whiteHalf = new Uint16Array([0x3c00, 0x3c00, 0x3c00, 0x3c00]);
+    this.device.queue.writeTexture(
+      { texture: this.dummyWhiteTex },
+      whiteHalf,
+      { bytesPerRow: 8, rowsPerImage: 1 },
+      [1, 1, 1]
+    );
+    this.dummyWhiteView = this.dummyWhiteTex.createView({ dimension: "2d" });
   }
 
   private ensureTextures(quarterWidth: number, quarterHeight: number): void {
@@ -232,9 +252,9 @@ export class LightShaftsPass {
     uniformData[5] = input.settings.density;
     uniformData[6] = input.settings.weight;
     uniformData[7] = input.frameIndex & 1023;
-    uniformData[8] = groundSun[0] * tint[0] * 0.028;
-    uniformData[9] = groundSun[1] * tint[1] * 0.028;
-    uniformData[10] = groundSun[2] * tint[2] * 0.028;
+    uniformData[8] = groundSun[0] * tint[0] * 0.045;
+    uniformData[9] = groundSun[1] * tint[1] * 0.045;
+    uniformData[10] = groundSun[2] * tint[2] * 0.045;
     uniformData[11] = 1.0;
 
     command.writeBuffer(this.uniformBuffer!, 0, uniformData.buffer, 0, uniformData.byteLength);
@@ -244,7 +264,9 @@ export class LightShaftsPass {
       entries: [
         { binding: 0, resource: { buffer: this.uniformBuffer! } },
         { binding: 1, resource: input.sceneDepth },
-        { binding: 2, resource: this.occlusionView! },
+        { binding: 2, resource: input.cloudLuminance ?? this.dummyWhiteView! },
+        { binding: 3, resource: this.linearSampler! },
+        { binding: 4, resource: this.occlusionView! },
       ],
     });
     const occPass = beginNativeComputePass(command.gpu_encoder, 136, { label: "LightShafts/Occlusion" });
@@ -294,6 +316,9 @@ export class LightShaftsPass {
     }
     this.destroyed = true;
     this.releaseTextures();
+    this.dummyWhiteTex?.destroy();
+    this.dummyWhiteTex = null;
+    this.dummyWhiteView = null;
     this.uniformBuffer?.destroy();
     this.uniformBuffer = null;
   }

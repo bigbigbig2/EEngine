@@ -690,7 +690,9 @@ export class LocalLightWorkGenerator {
           ]
         })
       );
-      pass.dispatchWorkgroups(5, 3, 16);
+      const tilesX = Math.ceil(frame.request.view.width / 32);
+      const tilesY = Math.ceil(frame.request.view.height / 32);
+      pass.dispatchWorkgroups(Math.ceil(tilesX / 8), Math.ceil(tilesY / 8), 24);
       pass.end();
     }
     if (inputs?.transparent) {

@@ -253,13 +253,28 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       ${
         useFog
           ? `if (fog_is_enabled(fog_params)) {
-        let fog_sky = fog_evaluate_unified(
+        var sky_fog_cloud_vis = 1.0;
+        ${
+          clouds
+            ? `if ((fog_params.control_and_counts.x & FOG_FLAG_CLOUDS_BSM_BIT) != 0u) {
+          let sky_far_start = select(0.0, fog_froxel_far_ray_distance(direction, fog_params), fog_is_froxel_enabled(fog_params));
+          let sky_far_end = min(fog_params.height_range_and_flags.y, sky_far_start + 5000.0);
+          let v0 = cloud_solar_world(origin + direction * mix(sky_far_start, sky_far_end, 0.15));
+          let v1 = cloud_solar_world(origin + direction * mix(sky_far_start, sky_far_end, 0.48));
+          let v2 = cloud_solar_world(origin + direction * mix(sky_far_start, sky_far_end, 0.82));
+          // Multi-point segment average + physical multi-scattering floor so distant horizon haze stays luminous.
+          sky_fog_cloud_vis = mix(0.55, 1.0, (v0 + v1 + v2) * 0.33333334);
+        }`
+            : ""
+        }
+        let fog_sky = fog_evaluate_unified_lit(
           uv,
           origin,
           direction,
           0.0,
           fog_params.height_range_and_flags.y,
           true,
+          sky_fog_cloud_vis,
           fog_params,
           environment,
           fog_integrated,
@@ -282,19 +297,36 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     let point = camera.view_projection_matrix_inverse * vec4f(ndc, z, 1.0);
     let end_world = point.xyz / point.w;
     let opaque_ray_dist = length(end_world - origin);
+    let linear_depth = max(-(camera.view_matrix * vec4f(end_world, 1.0)).z, 0.0);
     var seg_inscatter = vec3f(0.0);
     var seg_trans = vec3f(1.0);
     ${
       useFog
         ? `if (fog_is_enabled(fog_params)) {
-      let linear_depth = max(-(camera.view_matrix * vec4f(end_world, 1.0)).z, 0.0);
-      let fog_opt = fog_evaluate_unified(
+      var op_fog_cloud_vis = 1.0;
+      ${
+        clouds
+          ? `if ((fog_params.control_and_counts.x & FOG_FLAG_CLOUDS_BSM_BIT) != 0u) {
+        let op_far_start = select(0.0, fog_froxel_far_ray_distance(direction, fog_params), fog_is_froxel_enabled(fog_params));
+        let op_far_end = min(opaque_ray_dist, fog_params.height_range_and_flags.y);
+        if (op_far_end > op_far_start + 1e-3) {
+          let seg_end = min(op_far_end, op_far_start + 5000.0);
+          let v0 = cloud_solar_world(origin + direction * mix(op_far_start, seg_end, 0.15));
+          let v1 = cloud_solar_world(origin + direction * mix(op_far_start, seg_end, 0.48));
+          let v2 = cloud_solar_world(origin + direction * mix(op_far_start, seg_end, 0.82));
+          op_fog_cloud_vis = mix(0.55, 1.0, (v0 + v1 + v2) * 0.33333334);
+        }
+      }`
+          : ""
+      }
+      let fog_opt = fog_evaluate_unified_lit(
         uv,
         origin,
         direction,
         linear_depth,
         opaque_ray_dist,
         false,
+        op_fog_cloud_vis,
         fog_params,
         environment,
         fog_integrated,
@@ -308,17 +340,20 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         : ""
     }
     if (environment.aerial_disabled == 0u) {
-      let transport = atmosphere_aerial_lookup(
+      let cos_view_ap = max(linear_depth / max(opaque_ray_dist, 1e-4), 0.1);
+      let aerial_start_km = environment.aerial_start_distance_km / cos_view_ap;
+      let transport = atmosphere_aerial_lookup_offset(
         uv,
         atmosphere_world_to_planet_radius(origin, environment.world_to_unit, environment.bottom_radius),
         atmosphere_world_to_planet_radius(end_world, environment.world_to_unit, environment.bottom_radius),
+        aerial_start_km,
         environment,
         transmittance,
         aerial_perspective,
         lut_sampler
       );
-      // AerialPerspective starts at aerial_start_distance_km (= froxel_far when Froxel active),
-      // so fog_opt ([0, froxel_far] + analytic >froxel_far) and aerial never double-count.
+      // AerialPerspective starts at aerial_start_distance_km / cos_view (= froxel_far / cos_view),
+      // so Froxel, Analytic Height Fog, and AerialPerspective never double-count even at FOV corners.
       seg_inscatter += seg_trans * transport.inscattering * environment.sky_luminance_scale;
       seg_trans *= transport.transmittance;
     }
@@ -369,14 +404,36 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   ${
     lightShafts
       ? `{
+    let is_sky_px = z <= 1e-6;
     var shaft_weight = 1.0;
-    if (z > 0.0) {
+    if (!is_sky_px) {
       let sp = camera.view_projection_matrix_inverse * vec4f(ndc, z, 1.0);
       let s_dist = length(sp.xyz / sp.w - origin);
-      // Screen-space distant crepuscular rays apply to sky & far mountains without bleeding over near foreground occluders.
-      shaft_weight = smoothstep(10.0, 95.0, s_dist);
+      // Screen-space crepuscular rays apply across sky, distant silhouettes, and midground colonnades
+      // without bleeding halos onto near foreground occluders.
+      shaft_weight = smoothstep(4.0, 48.0, s_dist);
     }
-    let shaft_rgb = textureSampleLevel(light_shafts_tex, lut_sampler, uv, 0.0).rgb * shaft_weight;
+    // 4-tap sky-mask bilateral upsample from 1/4-res light shafts to prevent silhouette halos.
+    let s_dims = vec2i(textureDimensions(light_shafts_tex));
+    let spos = (vec2f(id.xy) + 0.5) * 0.25 - 0.5;
+    let sbase = vec2i(floor(spos));
+    let sfrac = fract(spos);
+    let target_sky = select(0.0, 1.0, is_sky_px);
+    var s_sum = vec3f(0.0);
+    var s_w = 0.0;
+    for (var tap = 0u; tap < 4u; tap++) {
+      let off = vec2i(i32(tap & 1u), i32(tap >> 1u));
+      let coord = clamp(sbase + off, vec2i(0), s_dims - vec2i(1));
+      let st = textureLoad(light_shafts_tex, coord, 0);
+      let bw = select(1.0 - sfrac.x, sfrac.x, (tap & 1u) != 0u) *
+        select(1.0 - sfrac.y, sfrac.y, (tap >> 1u) != 0u);
+      let bilateral_w = exp(-abs(st.a - target_sky) * 4.5);
+      let w = bw * bilateral_w;
+      s_sum += st.rgb * w;
+      s_w += w;
+    }
+    let fallback_s = textureSampleLevel(light_shafts_tex, lut_sampler, uv, 0.0).rgb;
+    let shaft_rgb = select(fallback_s, s_sum / s_w, s_w > 1e-5) * shaft_weight;
     result += eengine_linear_rec709_to_rec2020(max(shaft_rgb, vec3f(0.0)) * exposure);
   }`
       : ""

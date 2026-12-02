@@ -1,0 +1,46 @@
+{
+  "name": "godot",
+  "repository": "https://github.com/godotengine/godot",
+  "commit": "40be60ed71f431c4907e4e3f82607fd2d62f4387",
+  "license": "MIT",
+  "licenseFile": "LICENSE",
+  "paper": "Sébastien Hillaire (SIGGRAPH 2015) / Bart Wronski (SIGGRAPH 2014) Temporal Froxel Volumetric Fog; Jendersie & d'Eon (SIGGRAPH 2023) HG-Draine Phase Function",
+  "portedFiles": [
+    "servers/rendering/renderer_rd/shaders/environment/volumetric_fog.glsl",
+    "servers/rendering/renderer_rd/shaders/environment/volumetric_fog_process.glsl"
+  ],
+  "secondaryReferences": [
+    {
+      "name": "WickedEngine",
+      "repository": "https://github.com/turanszkij/WickedEngine",
+      "commit": "accaa68f838f95ec4b381f877cc86fcee9f4b60b",
+      "license": "MIT",
+      "licenseFile": "LICENSE-WickedEngine.txt",
+      "portedFiles": [
+        "WickedEngine/shaders/fogHF.hlsli",
+        "WickedEngine/shaders/lightShaftsCS.hlsl"
+      ]
+    }
+  ],
+  "localMapping": {
+    "shaders": [
+      "engine/src/shaders/atmosphere/height_fog.ts",
+      "engine/src/shaders/atmosphere/volumetric_fog.ts",
+      "engine/src/shaders/atmosphere/light_shafts.ts",
+      "engine/src/shaders/local_light_work.ts"
+    ],
+    "owners": [
+      "engine/src/render/environment/FogView.ts",
+      "engine/src/render/environment/LightShaftsPass.ts",
+      "engine/src/render/passes/EnvironmentResolvePass.ts"
+    ]
+  },
+  "adaptations": [
+    "Ported Godot 4 16-frame 3D Halton map + integer hash3f (0x45d9f3b) and reprojection-first conditional jitter (jitter disabled on disoccluded frustum edges and cuts).",
+    "Added NaN/Inf sanitization (fog_sanitize_vec4) in both InjectAndScatter and Integrate plus 0-extra-VRAM 5-tap XY spatial cross filter inside Integrate.",
+    "Replaced O(N) brute-force 64-light cap with EEngine 3D clustered LocalLightWork SPARSE traversal (local_light_cluster + local_light_lookup + global_count) and full (tilesX x tilesY x 24) media cluster occupancy.",
+    "Ported WickedEngine fogHF.hlsli startDistance / maxOpacity / directional solar inscatter tint & energy-conserving cone phase into both Froxel and dual-layer analytic height fog, with far Cloud BSM shadow coupling.",
+    "Aligned Anchor A3 segment boundary to exact Euclidean ray distance froxel_far / cos_view across Froxel, Analytic Height Fog, AerialPerspective 3D LUT build & lookup, and transparent OIT to eliminate screen-corner double-counting.",
+    "Ported WickedEngine lightShaftsCS.hlsl 48-tap IGN radial blur coupled with live volumetric cloud transmittance (cloud_luminance.a) and 4-tap sky-mask bilateral upsampling in EnvironmentResolvePass."
+  ]
+}

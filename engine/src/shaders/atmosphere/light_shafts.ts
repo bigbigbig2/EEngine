@@ -1,6 +1,7 @@
 /**
- * Optional 1/4-resolution screen-space distant sun light shafts (crepuscular rays).
- * Complements near-field VSM Froxel shafts for distant mountain/skyline silhouettes.
+ * WickedEngine lightShaftsCS.hlsl (MIT, rev accaa68f) faithful port:
+ * Optional 1/4-resolution screen-space distant sun light shafts (crepuscular rays) coupled with
+ * volumetric cloud transmittance (`cloud_luminance.a`) and depth-aware bilateral upsampling.
  * - Strictly 0 Pass / 0 VRAM when disabled; smoothly fades to 0 when facing away from sun.
  * - Produces radial occlusion crepuscular rays ONLY (no artificial 22-deg solar halo or rainbow).
  */
@@ -19,7 +20,9 @@ struct LightShaftsParameters {
 
 @group(0) @binding(0) var<uniform> shafts: LightShaftsParameters;
 @group(0) @binding(1) var scene_depth: texture_depth_2d;
-@group(0) @binding(2) var output_occlusion: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(2) var cloud_luminance: texture_2d<f32>;
+@group(0) @binding(3) var linear_sampler: sampler;
+@group(0) @binding(4) var output_occlusion: texture_storage_2d<rgba16float, write>;
 
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) id: vec3u) {
@@ -47,13 +50,18 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   }
 
   let uv = (vec2f(id.xy) + 0.5) / vec2f(out_dims);
+  // Couple with live volumetric cloud transmittance (cloud_l.a = 1.0 open sky, 0.0 opaque cloud deck)
+  // so genuine gaps between cloud banks carve sunlit crepuscular shafts.
+  let cloud_trans = clamp(textureSampleLevel(cloud_luminance, linear_sampler, uv, 0.0).a, 0.0, 1.0);
+  let open_sky = sky_hits * pow(cloud_trans, 1.25);
+
   let aspect = f32(out_dims.x) / max(f32(out_dims.y), 1.0);
   let delta = (uv - shafts.sun_uv_fade_intensity.xy) * vec2f(aspect, 1.0);
-  let dist = length(delta);
-  // Tight monotonic solar-corona falloff (no ring/halo bump) so silhouettes carve crisp rays
-  // instead of illuminating a huge flat circle across the sky.
-  let radial_falloff = exp(-dist * dist * 32.0) * 0.78 + exp(-dist * dist * 7.5) * 0.22;
-  let energy = shafts.solar_color_enabled.rgb * (sky_hits * radial_falloff * shafts.sun_uv_fade_intensity.z);
+  let dist2 = dot(delta, delta);
+  // Strictly monotonic solar-corona Mie falloff (no ring/halo bump) so silhouettes and cloud breaks
+  // carve crisp crepuscular rays across the horizon without illuminating a flat disc.
+  let radial_falloff = exp(-dist2 * 12.0) * 0.72 + exp(-dist2 * 2.8) * 0.28;
+  let energy = shafts.solar_color_enabled.rgb * (open_sky * radial_falloff * shafts.sun_uv_fade_intensity.z);
   textureStore(output_occlusion, id.xy, vec4f(clamp(energy, vec3f(0.0), vec3f(65000.0)), sky_hits));
 }
 `;
@@ -93,7 +101,12 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let sample_weight = shafts.radial_params.z;
   let intensity = shafts.sun_uv_fade_intensity.w;
 
-  const sample_count: u32 = 24u;
+  // 48-tap IGN-jittered radial decay march (WickedEngine lightShaftsCS.hlsl architecture).
+  // Step decay and weight are normalized to the 24-step artist parameterization so configured
+  // decay/weight preserve consistent physical luminance while eliminating stepping on thin pillars/clouds.
+  const sample_count: u32 = 48u;
+  let step_decay = sqrt(decay);
+  let step_weight = sample_weight * 0.5;
   let delta_uv = (uv - sun_uv) * (density / f32(sample_count));
   let jitter = shafts_ign(vec2f(id.xy), shafts.radial_params.w);
 
@@ -105,12 +118,14 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     sample_uv -= delta_uv;
     if (sample_uv.x >= 0.0 && sample_uv.x <= 1.0 && sample_uv.y >= 0.0 && sample_uv.y <= 1.0) {
       let tap = textureSampleLevel(occlusion_tex, linear_sampler, sample_uv, 0.0).rgb;
-      accum += tap * (illumination_decay * sample_weight);
+      accum += tap * (illumination_decay * step_weight);
     }
-    illumination_decay *= decay;
+    illumination_decay *= step_decay;
   }
 
+  // Preserve quarter-res sky fraction in alpha for 4-tap depth/sky-aware bilateral upsampling.
+  let sky_mask = clamp(textureLoad(occlusion_tex, vec2i(id.xy), 0).a, 0.0, 1.0);
   let result = clamp(accum * intensity, vec3f(0.0), vec3f(65000.0));
-  textureStore(output_shafts, id.xy, vec4f(result, 1.0));
+  textureStore(output_shafts, id.xy, vec4f(result, sky_mask));
 }
 `;

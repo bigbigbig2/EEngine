@@ -298,7 +298,7 @@ ${shared.material}
       seg_inscatter = fog_opt.inscattering;
       seg_trans = fog_opt.transmittance;
       if (fog_is_froxel_enabled(fog_params)) {
-        air_start_m = fog_params.grid_dims_and_far.w;
+        air_start_m = fog_froxel_far_ray_distance(ray_dir, fog_params);
       }
     }`
         : ""

@@ -232,9 +232,15 @@ fn media_receivers(@builtin(global_invocation_id) id: vec3u, @builtin(local_invo
     let slice = (f32(id.z) + 0.5) / f32(coarse_dims.z);
     let depth = fog_froxel_slice_to_depth(slice, fog_params.camera_world_and_near.w, fog_params.grid_dims_and_far.w);
     let point = fog_world_pos_from_uv_depth(uv, depth, fog_params.inv_view_proj, fog_params.camera_world_and_near.xyz);
-    if (fog_point_has_media(point, fog_params, &fog_volumes)) {
+    // Depth-cull mid-air fog probes behind opaque walls (Reverse-Z: closer >= scene_z; sky == 0.0)
+    // so occluded froxels never flood VSM page demand or starve visible surfaces.
+    let depth_dims = textureDimensions(receiver_depth);
+    let px = clamp(vec2i(uv * vec2f(depth_dims)), vec2i(0), vec2i(depth_dims) - vec2i(1));
+    let scene_z = textureLoad(receiver_depth, px, 0);
+    let clip = camera.view_projection_matrix * vec4f(point, 1.0);
+    let point_z = select(-1.0, clip.z / clip.w, clip.w > 1e-4);
+    if (point_z >= scene_z && fog_point_has_media(point, fog_params, &fog_volumes)) {
       pair = project_world_to_pages(point);
-      record_receiver_footprint(id, pair);
     }
   }
   publish_receiver_pages(pair, lane);

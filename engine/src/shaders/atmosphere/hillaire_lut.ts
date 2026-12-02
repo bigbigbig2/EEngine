@@ -475,11 +475,16 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let near_point = aerial_view.inverse_view_projection * vec4f(ndc, 1.0, 1.0);
   let origin_world = aerial_view.camera_world.xyz;
   let dir = normalize(near_point.xyz / near_point.w - origin_world);
+  let center_point = aerial_view.inverse_view_projection * vec4f(0.0, 0.0, 1.0, 1.0);
+  let forward_dir = normalize(center_point.xyz / center_point.w - origin_world);
+  let cos_view = max(dot(dir, forward_dir), 0.1);
 
   let bottom = environment.bottom_radius;
   let top = environment.top_radius;
   let cam_planet = atmosphere_world_to_planet_radius(origin_world, environment.world_to_unit, bottom);
-  let start_offset = environment.aerial_start_distance_km;
+  // Align AerialPerspective start offset along slanted rays with Froxel linear view-Z far plane
+  // (froxel_far / cos_view), preventing screen-corner double-counting (Anchor A3).
+  let start_offset = environment.aerial_start_distance_km / cos_view;
   let range_km = max(environment.aerial_max_distance_km - start_offset, 1e-3);
   let ray_origin = cam_planet + dir * start_offset;
 

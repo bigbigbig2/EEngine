@@ -61,7 +61,7 @@ function setSunAngle(scene, elevDeg, azimDeg = 0) {
 }
 
 function makeCamera(pos, yawDeg = 0, pitchDeg = 0) {
-  const cam = new PerspectiveCamera({ fov: 60, aspect: 16 / 9, near: 0.5, far: 5000 });
+  const cam = new PerspectiveCamera({ fovDegrees: 60, aspect: 16 / 9, near: 0.5, far: 5000 });
   cam.position.set(pos[0], pos[1], pos[2]);
   const yaw = (yawDeg * PI) / 180;
   const pitch = (pitchDeg * PI) / 180;
@@ -117,16 +117,20 @@ function median(arr) {
 }
 
 /**
- * W2 Hard-Gate Real-GPU Oracle:
+ * W2-R Hard-Gate Anti-Shortcut Real-GPU Oracle (13 Gates):
  * 1) Uniform-medium Froxel 3D integration vs exact analytic Beer-Lambert (< 2% rel error)
- * 2) Distance seam 295 m / 300 m / 305 m zero double-counting & smooth continuity (Anchor A3)
+ * 2) 4-Corner Full-FOV Anchor A3 Distance Seam zero double-counting & smooth continuity (< 0.5% jump)
  * 3) VSM shadow occluder light-shaft contrast (lit vs shadowed behind occluder)
  * 4) Dual-layer analytic exponential height fog positive/negative controls + dy = 0 zero-singularity check
  * 5) Local ParticipatingMediaVolume + local PointLight scattering
  * 6) GlobalWindField GPU gust sampling & smooth monotonic advection
  * 7) Fog + LightShafts OFF -> 0 Pass / 0 VRAM + LightShafts radial crepuscular ray check
  * 8) Dual-View isolation (performance 13.5 MiB vs balanced 21.1 MiB, independent outputs)
- * 9) Real GPU timestamps (GlobalWind/GustBake, FogView/InjectAndScatter, FogView/Integrate, LightShafts)
+ * 9) Tight Real GPU timestamps (FogView Balanced 160x90x64 <= 1.0 ms, LightShafts 1080p->480x270 <= 0.25 ms)
+ * 10) Godot 4 reprojection-first camera pan/rotation temporal stability (0 NaN/Inf, jitter disabled on edge)
+ * 11) 64-Light Clustered SPARSE (mode: 2) LocalLightWork culling vs DIRECT accuracy + media occupancy
+ * 12) WickedEngine cloud-transmittance-coupled LightShafts gap vs opaque cloud contrast
+ * 13) WickedEngine height fog startDistance, maxOpacity, and directional inscatterColor/Exponent controls
  */
 export async function runVolumetricFogW2GpuOracle(device) {
   const graphics = new GraphicsContext(device);
@@ -164,11 +168,11 @@ ${GLOBAL_WIND_TYPES_WGSL}
 ${FOG_TYPES_AND_SAMPLING_WGSL}
 
 struct ProbeQuery {
-  // xyz: ray_dir, w: distance_m
+  // xyz: ray_dir, w: distance_m (Euclidean ray distance)
   dir_dist: vec4f,
   // xyz: origin_world, w: mode (0=froxel, 1=unified, 2=analytic, 3=aerial, 4=wind)
   origin_mode: vec4f,
-  // xy: screen_uv, zw: reserved
+  // xy: screen_uv, z: linear_depth_override (>0 uses z as linear_depth, <=0 uses dir_dist.w), w: reserved
   uv_pad: vec4f,
 };
 
@@ -197,13 +201,14 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let origin = q.origin_mode.xyz;
   let mode = u32(q.origin_mode.w + 0.5);
   let uv = q.uv_pad.xy;
+  let lin_depth = select(dist_m, q.uv_pad.z, q.uv_pad.z > 0.0);
 
   if (mode == 0u) {
-    let f = fog_sample_froxel(uv, dist_m, fog, fog_integrated, linear_sampler);
+    let f = fog_sample_froxel(uv, lin_depth, fog, fog_integrated, linear_sampler);
     results[idx * 2u] = vec4f(f.inscattering, f.transmittance.x);
     results[idx * 2u + 1u] = vec4f(f.transmittance, dist_m);
   } else if (mode == 1u) {
-    let f = fog_evaluate_unified(uv, origin, ray_dir, dist_m, dist_m, false, fog, environment, fog_integrated, trans_lut, sky_irr_lut, linear_sampler);
+    let f = fog_evaluate_unified(uv, origin, ray_dir, lin_depth, dist_m, false, fog, environment, fog_integrated, trans_lut, sky_irr_lut, linear_sampler);
     results[idx * 2u] = vec4f(f.inscattering, f.transmittance.x);
     results[idx * 2u + 1u] = vec4f(f.transmittance, dist_m);
   } else if (mode == 2u) {
@@ -214,7 +219,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     let sun_irr = atmosphere_sun_irradiance(origin, environment, trans_lut, linear_sampler);
     let start_km = atmosphere_world_to_planet_radius(origin, environment.world_to_unit, environment.bottom_radius);
     let end_km = atmosphere_world_to_planet_radius(origin + ray_dir * dist_m, environment.world_to_unit, environment.bottom_radius);
-    let aerial = atmosphere_aerial_lookup(uv, start_km, end_km, environment, trans_lut, aerial_lut, linear_sampler);
+    let cos_view = max(dot(ray_dir, fog.camera_forward_and_start.xyz), 0.1);
+    let aerial_start = environment.aerial_start_distance_km / cos_view;
+    let aerial = atmosphere_aerial_lookup_offset(uv, start_km, end_km, aerial_start, environment, trans_lut, aerial_lut, linear_sampler);
     results[idx * 2u] = vec4f(sun_irr, aerial.transmittance.x);
     results[idx * 2u + 1u] = vec4f(aerial.inscattering, aerial.transmittance.x);
   } else {
@@ -243,6 +250,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         qData[i * 12 + 7] = q.mode;
         qData[i * 12 + 8] = q.uv[0];
         qData[i * 12 + 9] = q.uv[1];
+        qData[i * 12 + 10] = q.linearDepth ?? 0;
+        qData[i * 12 + 11] = 0;
       }
       const qBuf = device.createBuffer({
         size: qData.byteLength,
@@ -415,39 +424,119 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       );
 
       // =========================================================================
-      // GATE 2: 300 m Distance Seam Zero Double-Counting & Smooth Continuity (Anchor A3)
+      // GATE 2: 4-Corner Full-FOV 300 m Distance Seam & Zero Double-Counting (Anchor A3)
       // =========================================================================
-      const seamDists = [295, 299.9, 300.0, 300.1, 305, 500];
-      const seamQueries = [
-        ...seamDists.map((d) => ({ origin: [0, 10, 0], dir: [0, 0, -1], dist: d, mode: 1, uv: [0.5, 0.5] })),
-        { origin: [0, 10, 0], dir: [0, 0, -1], dist: 295, mode: 3, uv: [0.5, 0.5] }, // aerial at 295m must be 0
-        { origin: [0, 10, 0], dir: [0, 0, -1], dist: 3000, mode: 3, uv: [0.5, 0.5] }, // aerial at 3000m must be > 0
+      const tanHalfY = Math.tan((30 * PI) / 180);
+      const tanHalfX = tanHalfY * (16 / 9);
+      const uvPoints = [
+        { label: "center", uv: [0.5, 0.5] },
+        { label: "topLeft", uv: [0.05, 0.05] },
+        { label: "topRight", uv: [0.95, 0.05] },
+        { label: "bottomLeft", uv: [0.05, 0.95] },
+        { label: "bottomRight", uv: [0.95, 0.95] },
       ];
+      const seamLinDepths = [295, 299.9, 300.0, 300.1, 305, 500];
+      const seamQueries = [];
+      const pointMeta = [];
+      for (const pt of uvPoints) {
+        const ndcX = pt.uv[0] * 2 - 1;
+        const ndcY = 1 - pt.uv[1] * 2;
+        const rx = ndcX * tanHalfX;
+        const ry = ndcY * tanHalfY;
+        const rz = -1;
+        const len = Math.hypot(rx, ry, rz);
+        const dir = [rx / len, ry / len, rz / len];
+        const cosView = -dir[2];
+        pointMeta.push({ ...pt, dir, cosView });
+        for (const linZ of seamLinDepths) {
+          seamQueries.push({
+            origin: [0, 10, 0],
+            dir,
+            dist: linZ / cosView,
+            linearDepth: linZ,
+            mode: 1,
+            uv: pt.uv,
+          });
+        }
+        // AerialPerspective at linearZ = 295 m (rayDist ~430 m at corners!) must still be strictly 0!
+        seamQueries.push({
+          origin: [0, 10, 0],
+          dir,
+          dist: 295 / cosView,
+          linearDepth: 295,
+          mode: 3,
+          uv: pt.uv,
+        });
+        // AerialPerspective at 3000 m must be active (> 0)
+        seamQueries.push({
+          origin: [0, 10, 0],
+          dir,
+          dist: 3000,
+          linearDepth: 3000 * cosView,
+          mode: 3,
+          uv: pt.uv,
+        });
+      }
       const seamRes = await runProbes(fogView, view, seamQueries);
-      const tVals = seamDists.map((_, i) => seamRes[i].b[0]);
-      const lVals = seamDists.map((_, i) => seamRes[i].a[0]);
-      const monotonicT = tVals[0] > tVals[1] && tVals[1] >= tVals[2] - 1e-4 && tVals[2] >= tVals[3] - 1e-4 && tVals[3] > tVals[4] && tVals[4] > tVals[5];
-      const seamJumpT = Math.abs(tVals[3] - tVals[1]);
-      const seamJumpL = Math.abs(lVals[3] - lVals[1]) / Math.max(lVals[1], 1e-4);
-      const aerialAt295 = seamRes[seamDists.length].b; // rgba: rgb=inscat, a=transmittance
-      const aerialAt3000 = seamRes[seamDists.length + 1].b;
-      const zeroDoubleCountAerial295 =
-        aerialAt295[0] + aerialAt295[1] + aerialAt295[2] < 1e-5 && Math.abs(aerialAt295[3] - 1.0) < 1e-4;
-      const aerialActiveAt3000 = aerialAt3000[0] + aerialAt3000[1] + aerialAt3000[2] > 1e-4;
+      const stride = seamLinDepths.length + 2;
+      let allCornersOk = true;
+      let maxJumpT = 0;
+      let maxJumpL = 0;
+      let maxPostSeamBeerErr = 0;
+      const cornerReports = [];
+      for (let p = 0; p < pointMeta.length; p++) {
+        const meta = pointMeta[p];
+        const base = p * stride;
+        const tVals = seamLinDepths.map((_, i) => seamRes[base + i].b[0]);
+        const lVals = seamLinDepths.map((_, i) => seamRes[base + i].a[0]);
+        const monotonicT =
+          tVals[0] > tVals[1] &&
+          tVals[1] >= tVals[2] - 1e-4 &&
+          tVals[2] >= tVals[3] - 1e-4 &&
+          tVals[3] > tVals[4] &&
+          tVals[4] > tVals[5];
+        const jumpT = Math.abs(tVals[3] - tVals[1]);
+        const jumpL = Math.abs(lVals[3] - lVals[1]) / Math.max(lVals[1], 1e-4);
+        // Exact analytical Beer-Lambert transmittance at linZ=305 (rayDist = 305 / cosView):
+        // without the W2-R / cos_view fix, corner double-counting error exceeds 60%!
+        const rayDist305 = 305 / meta.cosView;
+        const exactT305 = Math.exp(-0.01 * rayDist305);
+        const postSeamBeerErr = Math.abs(tVals[4] - exactT305) / Math.max(exactT305, 1e-4);
+        const aerial295 = seamRes[base + seamLinDepths.length].b;
+        const aerial3000 = seamRes[base + seamLinDepths.length + 1].b;
+        const zeroAerial295 =
+          aerial295[0] + aerial295[1] + aerial295[2] < 1e-5 && Math.abs(aerial295[3] - 1.0) < 1e-4;
+        const activeAerial3000 = aerial3000[0] + aerial3000[1] + aerial3000[2] > 1e-4;
+        maxJumpT = Math.max(maxJumpT, jumpT);
+        maxJumpL = Math.max(maxJumpL, jumpL);
+        maxPostSeamBeerErr = Math.max(maxPostSeamBeerErr, postSeamBeerErr);
+        const okPt =
+          monotonicT &&
+          jumpT < 0.005 &&
+          jumpL < 0.02 &&
+          postSeamBeerErr < 0.025 &&
+          zeroAerial295 &&
+          activeAerial3000;
+        allCornersOk = allCornersOk && okPt;
+        cornerReports.push({
+          label: meta.label,
+          cosView: +meta.cosView.toFixed(4),
+          froxelFarRayM: +(300 / meta.cosView).toFixed(1),
+          jumpT: +jumpT.toFixed(5),
+          jumpLRel: +jumpL.toFixed(5),
+          postSeamBeerErrPct: +(postSeamBeerErr * 100).toFixed(3),
+          zeroAerial295,
+          activeAerial3000,
+          ok: okPt,
+        });
+      }
       metrics.seam300m = {
-        distances: seamDists,
-        transmittance: tVals.map((v) => +v.toFixed(5)),
-        inScatteringR: lVals.map((v) => +v.toFixed(5)),
-        seamJumpT: +seamJumpT.toFixed(5),
-        seamJumpLRel: +seamJumpL.toFixed(5),
-        aerial295: aerialAt295.map((v) => +v.toFixed(5)),
-        aerial3000: aerialAt3000.map((v) => +v.toFixed(5)),
+        maxJumpT: +maxJumpT.toFixed(5),
+        maxJumpLRel: +maxJumpL.toFixed(5),
+        maxPostSeamBeerErrPct: +(maxPostSeamBeerErr * 100).toFixed(3),
+        corners: cornerReports,
       };
-      record(
-        "gate2_300m_seam_continuity_and_zero_double_count",
-        monotonicT && seamJumpT < 0.02 && seamJumpL < 0.03 && zeroDoubleCountAerial295 && aerialActiveAt3000,
-        metrics.seam300m
-      );
+      record("gate2_300m_4corner_seam_and_zero_double_count", allCornersOk, metrics.seam300m);
     }
 
     // =========================================================================
@@ -1097,6 +1186,10 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 
         // Warmup 1 frame
         encodeEnvAndFog(scene, cam, fogView, { frameIndex: 0, resetHistory: true });
+        const markerPipe = await device.createComputePipelineAsync({
+          layout: "auto",
+          compute: { module: device.createShaderModule({ code: "@compute @workgroup_size(1) fn main() {}" }), entryPoint: "main" },
+        });
 
         for (let iter = 0; iter < 5; iter++) {
           const enc = device.createCommandEncoder();
@@ -1112,11 +1205,6 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
             resetHistory: false,
           });
 
-          // Bracket FogView 2 passes with timestamp writes via minimal compute markers
-          const markerPipe = await device.createComputePipelineAsync({
-            layout: "auto",
-            compute: { module: device.createShaderModule({ code: "@compute @workgroup_size(1) fn main() {}" }), entryPoint: "main" },
-          });
           const stamp = (idx) => {
             const p = enc.beginComputePass({
               timestampWrites: { querySet: qs, beginningOfPassWriteIndex: idx },
@@ -1172,11 +1260,502 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       };
       record(
         "gate9_gpu_timestamps_within_budget",
-        !hasTimestamp || (froxelMedianMs > 0 && froxelMedianMs < 4.0 && shaftsMedianMs < 2.0),
+        !hasTimestamp || (froxelMedianMs > 0 && froxelMedianMs <= 1.0 && shaftsMedianMs <= 0.25),
         metrics.gpuTimestampsMs
       );
       depth1080.destroy();
       gpuCam.destroy();
+    }
+
+    // =========================================================================
+    // GATE 10: Godot 4 Reprojection-First Pan/Rotation Temporal Stability
+    // =========================================================================
+    {
+      const scenePan = new Scene();
+      setSunAngle(scenePan, 28, 30);
+      scenePan.volumetrics.configureHeight({
+        enabled: true,
+        froxelEnabled: true,
+        froxelQuality: "balanced",
+        scattering: [0.008, 0.008, 0.008],
+        extinction: [0.01, 0.01, 0.01],
+        heightFalloff: 0.0,
+        noiseStrength: 0.0,
+        temporalBlend: 0.9,
+        spatialFilter: true,
+        skyContribution: 0.0,
+      });
+      const panView = new FogView(device);
+      await panView.prepare();
+      let allFinite = true;
+      let lastView = null;
+      for (let f = 0; f < 8; f++) {
+        // Pan smoothly 3 deg/frame to expose newly disoccluded frustum edge every frame
+        const camPan = makeCamera([0, 10, 0], f * 3.0, 0);
+        const { view } = encodeEnvAndFog(scenePan, camPan, panView, {
+          frameIndex: f,
+          resetHistory: f === 0,
+        });
+        lastView = view;
+      }
+      const panRes = await runProbes(panView, lastView, [
+        { origin: [0, 10, 0], dir: [0, 0, -1], dist: 120, linearDepth: 120, mode: 0, uv: [0.5, 0.5] },
+        { origin: [0, 10, 0], dir: [0, 0, -1], dist: 120, linearDepth: 120, mode: 0, uv: [0.97, 0.5] },
+        { origin: [0, 10, 0], dir: [0, 0, -1], dist: 120, linearDepth: 120, mode: 0, uv: [0.03, 0.5] },
+      ]);
+      for (const r of panRes) {
+        for (const v of [...r.a, ...r.b]) {
+          if (!Number.isFinite(v) || v < 0) {
+            allFinite = false;
+          }
+        }
+      }
+      // Compare newly exposed frustum edge after rapid 20-deg jump against deterministic unjittered reference.
+      const camJump = makeCamera([0, 10, 0], 45.0, 0);
+      const { view: jumpView } = encodeEnvAndFog(scenePan, camJump, panView, {
+        frameIndex: 8,
+        resetHistory: false,
+      });
+      const edgeTemporal = await runProbes(panView, jumpView, [
+        { origin: [0, 10, 0], dir: [0, 0, -1], dist: 120, linearDepth: 120, mode: 0, uv: [0.04, 0.5] },
+      ]);
+      scenePan.volumetrics.configureHeight({ temporalBlend: 0.0, spatialFilter: false });
+      const refView = new FogView(device);
+      await refView.prepare();
+      const { view: detView } = encodeEnvAndFog(scenePan, camJump, refView, {
+        frameIndex: 8,
+        resetHistory: true,
+      });
+      const edgeDet = await runProbes(refView, detView, [
+        { origin: [0, 10, 0], dir: [0, 0, -1], dist: 120, linearDepth: 120, mode: 0, uv: [0.04, 0.5] },
+      ]);
+      const edgeTDiff = Math.abs(edgeTemporal[0].b[0] - edgeDet[0].b[0]);
+      const edgeLDiff =
+        Math.abs(edgeTemporal[0].a[0] - edgeDet[0].a[0]) / Math.max(edgeDet[0].a[0], 1e-4);
+      metrics.temporalPanStability = {
+        allFinite,
+        edgeTDiff: +edgeTDiff.toFixed(5),
+        edgeLRelDiff: +edgeLDiff.toFixed(5),
+        interiorT: +panRes[0].b[0].toFixed(5),
+        disoccludedEdgeT: +edgeTemporal[0].b[0].toFixed(5),
+      };
+      record(
+        "gate10_godot_reprojection_first_pan_stability",
+        allFinite && edgeTDiff < 0.01 && edgeLDiff < 0.02,
+        metrics.temporalPanStability
+      );
+      panView.destroy();
+      refView.destroy();
+    }
+
+    // =========================================================================
+    // GATE 11: 64-Light Clustered SPARSE (mode: 2) LocalLightWork Culling & Accuracy
+    // =========================================================================
+    {
+      const sceneCluster = new Scene();
+      sceneCluster.physical_environment.solarEnabled = false;
+      sceneCluster.volumetrics.configureHeight({
+        enabled: true,
+        froxelEnabled: true,
+        froxelQuality: "balanced",
+        froxelNear: 0.5,
+        froxelMaxDistance: 300.0,
+        scattering: [0.012, 0.012, 0.012],
+        extinction: [0.015, 0.015, 0.015],
+        heightFalloff: 0.0,
+        solarLighting: false,
+        shadows: false,
+        localLighting: true,
+        skyContribution: 0.0,
+        temporalBlend: 0.0,
+        spatialFilter: false,
+        noiseStrength: 0.0,
+      });
+
+      // Marker light centered right ahead at (0, 5, -35); 63 additional lights spread across frustum.
+      const marker = new PointLight();
+      marker.position.set(0, 5, -35);
+      marker.color.set(1.0, 0.65, 0.25);
+      marker.intensity = 6000.0;
+      marker.distance = 22.0;
+      sceneCluster.add(marker);
+
+      for (let i = 0; i < 63; i++) {
+        const l = new PointLight();
+        const side = i % 2 === 0 ? -1 : 1;
+        l.position.set(side * (35 + (i % 7) * 14), 5 + ((i % 3) - 1) * 8, -20 - (i % 15) * 16);
+        l.color.set(0.3, 0.6, 1.0);
+        l.intensity = 1500.0;
+        l.distance = 18.0;
+        sceneCluster.add(l);
+      }
+      sceneCluster.updateMatrices();
+
+      const camCluster = makeCamera([0, 5, 0], 0, 0);
+      await GPUDatabase.preparePipelines(graphics);
+      const lightCol = new GPULightCollection(graphics, sceneCluster.lights);
+      const localWorkGen = new LocalLightWorkGenerator(device, 1, graphics);
+      await localWorkGen.ready;
+      const gpuCam = new GPUCameraState(device, camCluster);
+
+      // Empty winner/depth (all sky) so ONLY LOCAL_LIGHT_MEDIA_OCCUPANCY_WGSL populates fog clusters!
+      const dummyWinner = device.createTexture({
+        size: [1280, 720, 1],
+        format: "r32uint",
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+      });
+      const dummyDepth = device.createTexture({
+        size: [1280, 720, 1],
+        format: "depth32float",
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT,
+      });
+      {
+        const enc = device.createCommandEncoder();
+        const rp = enc.beginRenderPass({
+          colorAttachments: [],
+          depthStencilAttachment: {
+            view: dummyDepth.createView(),
+            depthClearValue: 0.0,
+            depthLoadOp: "clear",
+            depthStoreOp: "store",
+          },
+        });
+        rp.end();
+        device.queue.submit([enc.finish()]);
+      }
+
+      const sparseFog = new FogView(device);
+      const directFog = new FogView(device);
+      await Promise.all([sparseFog.prepare(), directFog.prepare()]);
+
+      const markerPipeCluster = hasTimestamp
+        ? await device.createComputePipelineAsync({
+            layout: "auto",
+            compute: { module: device.createShaderModule({ code: "@compute @workgroup_size(1) fn main() {}" }), entryPoint: "main" },
+          })
+        : null;
+      const qsCluster = hasTimestamp ? device.createQuerySet({ type: "timestamp", count: 2 }) : null;
+      const qResolveCluster = hasTimestamp
+        ? device.createBuffer({ size: 16, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC })
+        : null;
+      const qReadCluster = hasTimestamp
+        ? device.createBuffer({ size: 16, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ })
+        : null;
+
+      let clusterFrameCounter = 10;
+      const runWithMode = async (mode, targetFog) => {
+        const cmd = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
+        gpuCam.update(cmd);
+        lightCol.update(cmd, false, false);
+        const pub = localLightPublication(lightCol);
+        const work = localWorkGen.prepare({
+          publication: pub,
+          view: {
+            width: 1280,
+            height: 720,
+            near: camCluster.near,
+            far: camCluster.far,
+            depthConversion: [0, camCluster.near],
+            projection: [gpuCam.projectionMatrix[0], gpuCam.projectionMatrix[5], 0, 0],
+            view: camCluster.viewMatrix,
+          },
+          frameIndex: clusterFrameCounter++,
+          deviceEpoch: 1,
+          mode,
+          media: mode === 2,
+        });
+        // Stage fog parameters FIRST so LOCAL_LIGHT_MEDIA_OCCUPANCY_WGSL sees live fog_params!
+        const fogFrame = targetFog.stage(cmd, sceneCluster, camCluster, work, undefined, {
+          viewProjection: gpuCam.viewProjectionMatrix,
+          inverseViewProjection: gpuCam.view_projection_matrix_inverse,
+          frameIndex: 0,
+          resetHistory: true,
+        });
+        localWorkGen.encode(cmd, work, {
+          visibility: dummyWinner.createView(),
+          depth: dummyDepth.createView(),
+          media: mode === 2 ? { parameters: targetFog.parameters, volumes: targetFog.volumes } : undefined,
+        });
+        const snap = sceneCluster.physical_environment.snapshot();
+        const gen = envRuntime.record(cmd.gpu_encoder, snap, (b, d) => device.queue.writeBuffer(b, 0, d));
+        const envView = envRuntime.selectView(
+          cmd,
+          snap,
+          [0, 5, 0],
+          false,
+          undefined,
+          false,
+          atmosView,
+          gpuCam.view_projection_matrix_inverse
+        );
+        const stampCluster = (idx) => {
+          const p = cmd.gpu_encoder.beginComputePass({
+            timestampWrites: { querySet: qsCluster, beginningOfPassWriteIndex: idx },
+          });
+          p.setPipeline(markerPipeCluster);
+          p.dispatchWorkgroups(1);
+          p.end();
+        };
+        if (hasTimestamp) {
+          stampCluster(0);
+        }
+        targetFog.encode(cmd, fogFrame, envView, work, undefined);
+        if (hasTimestamp) {
+          stampCluster(1);
+          cmd.gpu_encoder.resolveQuerySet(qsCluster, 0, 2, qResolveCluster, 0);
+          cmd.gpu_encoder.copyBufferToBuffer(qResolveCluster, 0, qReadCluster, 0, 16);
+        }
+        cmd.finish();
+        await cmd.gpuDone;
+        if (gen !== null) {
+          envRuntime.commit(gen, Promise.resolve());
+        }
+        envRuntime.commitViews(Promise.resolve());
+        targetFog.commit(Promise.resolve());
+        let elapsedMs = 0;
+        if (hasTimestamp) {
+          await qReadCluster.mapAsync(GPUMapMode.READ);
+          const ts = new BigUint64Array(qReadCluster.getMappedRange().slice(0));
+          qReadCluster.unmap();
+          elapsedMs = Number(ts[1] - ts[0]) / 1e6;
+        }
+        return { envView, elapsedMs };
+      };
+
+      // Warmup + 3 timed runs for SPARSE vs DIRECT on 64 local lights
+      const sparseTimesMs = [];
+      const directTimesMs = [];
+      let envSparse = null;
+      let envDirect = null;
+      for (let r = 0; r < 4; r++) {
+        const sOut = await runWithMode(2, sparseFog);
+        const dOut = await runWithMode(1, directFog);
+        envSparse = sOut.envView;
+        envDirect = dOut.envView;
+        if (r > 0) {
+          sparseTimesMs.push(sOut.elapsedMs);
+          directTimesMs.push(dOut.elapsedMs);
+        }
+      }
+      const sparseMedianMs = median(sparseTimesMs);
+      const directMedianMs = median(directTimesMs);
+      qsCluster?.destroy();
+      qResolveCluster?.destroy();
+      qReadCluster?.destroy();
+
+      const probeQ = [
+        { origin: [0, 5, 0], dir: [0, 0, -1], dist: 65, linearDepth: 65, mode: 0, uv: [0.5, 0.5] },
+        { origin: [0, 5, 0], dir: [0, 0.4, -0.916], dist: 65, linearDepth: 65, mode: 0, uv: [0.5, 0.1] },
+      ];
+      const sparseRes = await runProbes(sparseFog, envSparse, probeQ);
+      const directRes = await runProbes(directFog, envDirect, probeQ);
+      const sparseCenterLum = sparseRes[0].a[0] + sparseRes[0].a[1] + sparseRes[0].a[2];
+      const directCenterLum = directRes[0].a[0] + directRes[0].a[1] + directRes[0].a[2];
+      const relDiff =
+        Math.abs(sparseCenterLum - directCenterLum) / Math.max(directCenterLum, 1e-4);
+      metrics.clustered64Lights = {
+        admittedLights: 64,
+        sparseCenterLum: +sparseCenterLum.toFixed(5),
+        directCenterLum: +directCenterLum.toFixed(5),
+        relDiffPct: +(relDiff * 100).toFixed(3),
+        sparseUpperUnlitLum: +(sparseRes[1].a[0] + sparseRes[1].a[1] + sparseRes[1].a[2]).toFixed(5),
+        sparseMedianMs: +sparseMedianMs.toFixed(4),
+        directMedianMs: +directMedianMs.toFixed(4),
+        speedupRatio: +(directMedianMs / Math.max(sparseMedianMs, 1e-4)).toFixed(2),
+      };
+      record(
+        "gate11_64_lights_clustered_sparse_vs_direct",
+        sparseCenterLum > 0.05 &&
+          relDiff < 0.05 &&
+          (!hasTimestamp || sparseMedianMs < directMedianMs * 0.85),
+        metrics.clustered64Lights
+      );
+      sparseFog.destroy();
+      directFog.destroy();
+      dummyWinner.destroy();
+      dummyDepth.destroy();
+      gpuCam.destroy();
+      localWorkGen.destroy();
+      lightCol.destroy();
+    }
+
+    // =========================================================================
+    // GATE 12: WickedEngine Cloud-Transmittance-Coupled LightShafts
+    // =========================================================================
+    {
+      const w = 320;
+      const h = 180;
+      const openDepth = device.createTexture({
+        size: [w, h, 1],
+        format: "depth32float",
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT,
+      });
+      {
+        const enc = device.createCommandEncoder();
+        const rp = enc.beginRenderPass({
+          colorAttachments: [],
+          depthStencilAttachment: {
+            view: openDepth.createView(),
+            depthClearValue: 0.0, // Open sky everywhere; ONLY cloud transmittance carves shafts!
+            depthLoadOp: "clear",
+            depthStoreOp: "store",
+          },
+        });
+        rp.end();
+        device.queue.submit([enc.finish()]);
+      }
+      // Synthetic 160x90 cloudLuminance: left half opaque cloud (a = 0.0), right half open cloud gap (a = 1.0).
+      const cw = 160;
+      const ch = 90;
+      const cloudTex = device.createTexture({
+        size: [cw, ch, 1],
+        format: "rgba16float",
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+      });
+      const halfBuf = new Uint16Array(cw * ch * 4);
+      for (let y = 0; y < ch; y++) {
+        for (let x = 0; x < cw; x++) {
+          const idx = (y * cw + x) * 4;
+          const open = x >= cw / 2;
+          halfBuf[idx + 3] = open ? 0x3c00 : 0x0000; // float16 1.0 vs 0.0
+        }
+      }
+      device.queue.writeTexture(
+        { texture: cloudTex },
+        halfBuf,
+        { bytesPerRow: cw * 8, rowsPerImage: ch },
+        [cw, ch, 1]
+      );
+
+      const sceneCloudShaft = new Scene();
+      setSunAngle(sceneCloudShaft, 15, 180);
+      sceneCloudShaft.volumetrics.configureLightShafts({
+        enabled: true,
+        intensity: 1.0,
+        decay: 0.94,
+        density: 0.85,
+        weight: 0.35,
+      });
+      const camCloud = makeCamera([0, 5, 0], 0, 0);
+      const gpuCamCloud = new GPUCameraState(device, camCloud);
+      const enc = device.createCommandEncoder();
+      const cmd = makeFakeCommand(device, enc);
+      gpuCamCloud.update(cmd);
+      const outView = lightShafts.encode(cmd, {
+        settings: sceneCloudShaft.volumetrics.lightShafts,
+        environment: sceneCloudShaft.physical_environment.snapshot(),
+        viewProjection: gpuCamCloud.viewProjectionMatrix,
+        cameraPosition: [0, 5, 0],
+        cameraForward: [0, 0, -1],
+        sceneDepth: openDepth.createView(),
+        cloudLuminance: cloudTex.createView(),
+        internalWidth: w,
+        internalHeight: h,
+        frameIndex: 0,
+      });
+      const cloudReadPipe = await device.createComputePipelineAsync({
+        layout: "auto",
+        compute: {
+          module: device.createShaderModule({
+            code: /* wgsl */ `
+@group(0) @binding(0) var tex: texture_2d<f32>;
+@group(0) @binding(1) var<storage, read_write> out: array<vec4f>;
+@compute @workgroup_size(1) fn main() {
+  let d = textureDimensions(tex);
+  out[0] = textureLoad(tex, vec2i(i32(d.x * 2u / 10u), i32(d.y / 3u)), 0); // left: opaque cloud bank
+  out[1] = textureLoad(tex, vec2i(i32(d.x * 8u / 10u), i32(d.y / 3u)), 0); // right: open cloud gap
+}`,
+          }),
+          entryPoint: "main",
+        },
+      });
+      const rBuf = device.createBuffer({ size: 32, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+      const rBg = device.createBindGroup({
+        layout: cloudReadPipe.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: outView },
+          { binding: 1, resource: { buffer: rBuf } },
+        ],
+      });
+      const pass = enc.beginComputePass();
+      pass.setPipeline(cloudReadPipe);
+      pass.setBindGroup(0, rBg);
+      pass.dispatchWorkgroups(1);
+      pass.end();
+      device.queue.submit([enc.finish()]);
+      const vals = await readFloatBuffer(device, rBuf, 8);
+      const blockedLum = vals[0] + vals[1] + vals[2];
+      const gapLum = vals[4] + vals[5] + vals[6];
+      const contrast = gapLum / Math.max(blockedLum, 1e-6);
+      metrics.cloudCoupledLightShafts = {
+        blockedCloudLum: +blockedLum.toFixed(5),
+        openGapLum: +gapLum.toFixed(5),
+        contrastRatio: +contrast.toFixed(2),
+      };
+      record(
+        "gate12_wicked_cloud_transmittance_coupled_shafts",
+        gapLum > 0.01 && contrast > 3.0,
+        metrics.cloudCoupledLightShafts
+      );
+      rBuf.destroy();
+      cloudTex.destroy();
+      openDepth.destroy();
+      gpuCamCloud.destroy();
+    }
+
+    // =========================================================================
+    // GATE 13: WickedEngine Height Fog startDistance, maxOpacity, & inscatterExponent
+    // =========================================================================
+    {
+      const sceneWicked = new Scene();
+      setSunAngle(sceneWicked, 12, 180); // Sun straight ahead along -Z
+      sceneWicked.volumetrics.configureHeight({
+        enabled: true,
+        froxelEnabled: true,
+        froxelQuality: "balanced",
+        scattering: [0.012, 0.012, 0.012],
+        extinction: [0.015, 0.015, 0.015],
+        heightFalloff: 0.0,
+        noiseStrength: 0.0,
+        temporalBlend: 0.0,
+        spatialFilter: false,
+        skyContribution: 0.1,
+        startDistance: 40.0,
+        maxOpacity: 0.45,
+        inscatterColor: [1.0, 0.7, 0.3],
+        inscatterExponent: 8.0,
+      });
+      const camWicked = makeCamera([0, 5, 0], 0, 0);
+      const { view: viewWicked } = encodeEnvAndFog(sceneWicked, camWicked, fogView, { resetHistory: true });
+      const resWicked = await runProbes(fogView, viewWicked, [
+        { origin: [0, 5, 0], dir: [0, 0, -1], dist: 25, linearDepth: 25, mode: 1, uv: [0.5, 0.5] }, // < 40m startDistance
+        { origin: [0, 5, 0], dir: [0, 0, -1], dist: 5000, linearDepth: 5000, mode: 1, uv: [0.5, 0.5] }, // toward sun, thick -> maxOpacity clamp
+        { origin: [0, 5, 0], dir: [0, 0, 1], dist: 5000, linearDepth: 5000, mode: 2, uv: [0.5, 0.5] }, // away from sun
+      ]);
+      const nearT = resWicked[0].b[0];
+      const nearLum = resWicked[0].a[0] + resWicked[0].a[1] + resWicked[0].a[2];
+      const farSunT = resWicked[1].b[0];
+      const farSunRgb = resWicked[1].a.slice(0, 3);
+      const farSunLum = farSunRgb[0] + farSunRgb[1] + farSunRgb[2];
+      const farAntiLum = resWicked[2].a[0] + resWicked[2].a[1] + resWicked[2].a[2];
+      metrics.wickedHeightFogControls = {
+        near25mT: +nearT.toFixed(5),
+        near25mLum: +nearLum.toFixed(6),
+        far5kmT: +farSunT.toFixed(5),
+        expectedMinT: 0.55,
+        farSunRgb: farSunRgb.map((v) => +v.toFixed(4)),
+        sunVsAntiSunRatio: +(farSunLum / Math.max(farAntiLum, 1e-6)).toFixed(2),
+      };
+      record(
+        "gate13_wicked_start_distance_max_opacity_inscatter",
+        nearT > 0.999 &&
+          nearLum < 1e-5 &&
+          farSunT >= 0.54 &&
+          farSunT <= 0.56 &&
+          farSunRgb[0] > farSunRgb[2] * 1.4 &&
+          farSunLum > farAntiLum * 3.0,
+        metrics.wickedHeightFogControls
+      );
     }
 
     return {

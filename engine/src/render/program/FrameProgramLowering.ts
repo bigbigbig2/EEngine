@@ -797,6 +797,7 @@ function compileSceneGraph(
       }
     );
     if (clusters) {
+      fogNode.read(clusters.parameters);
       fogNode.read(clusters.data);
       fogNode.read(clusters.lookup);
     }
@@ -818,42 +819,6 @@ function compileSceneGraph(
       fogNode.read(opticalSkyIrradiance);
     }
     fogIntegratedResource = fogNode.write(fogIntegratedResource);
-  }
-  if (request.lightShafts && request.physicalEnvironment) {
-    const shaftsImported = graph.import_resource(
-      "LightShafts/output",
-      { kind: "imported" },
-      bind("light-shafts-output", (bindings) =>
-        bindings.lightShaftsOwner!.ensureOutput(request.internalWidth, request.internalHeight)
-      )
-    );
-    const shaftsNode = graph.add(
-      "LightShafts/distant crepuscular rays",
-      bind("light-shafts-frame", (bindings) => ({ bindings })),
-      (data, resources, context) => {
-        const f = data.bindings;
-        if (!f.lightShaftsOwner || !f.lightShaftsSettings || !f.environmentSnapshot) {
-          return;
-        }
-        const command = context.encoder as GPUCommandContext;
-        const depth = resources.get(result.frame.depth) as GPUTexture & { gpu_texture?: GPUTexture };
-        const wm = f.camera.worldMatrix;
-        f.lightShaftsOwner.encode(command, {
-          settings: f.lightShaftsSettings,
-          environment: f.environmentSnapshot,
-          viewProjection: f.view.gpu_camera_state.viewProjectionMatrix,
-          cameraPosition: [wm[12]!, wm[13]!, wm[14]!],
-          cameraForward: [-wm[8]!, -wm[9]!, -wm[10]!],
-          sceneDepth: resolveTextureView(depth.gpu_texture ?? depth),
-          internalWidth: request.internalWidth,
-          internalHeight: request.internalHeight,
-          frameIndex: f.frameIndex
-        });
-      }
-    );
-    shaftsNode.read(cameraBuffer);
-    shaftsNode.read(result.frame.depth);
-    lightShaftsResource = shaftsNode.write(shaftsImported);
   }
   if (request.clouds) {
     const owner = initial.clouds!;
@@ -916,6 +881,49 @@ function compileSceneGraph(
     node.read(cloudProducts.parameters);
     cloudProducts.luminance = node.write(cloudProducts.luminance);
     cloudProducts.transmission = node.write(cloudProducts.transmission);
+  }
+  if (request.lightShafts && request.physicalEnvironment) {
+    const shaftsImported = graph.import_resource(
+      "LightShafts/output",
+      { kind: "imported" },
+      bind("light-shafts-output", (bindings) =>
+        bindings.lightShaftsOwner!.ensureOutput(request.internalWidth, request.internalHeight)
+      )
+    );
+    const shaftsCloudLum = cloudProducts?.luminance;
+    const shaftsNode = graph.add(
+      "LightShafts/distant crepuscular rays",
+      bind("light-shafts-frame", (bindings) => ({ bindings })),
+      (data, resources, context) => {
+        const f = data.bindings;
+        if (!f.lightShaftsOwner || !f.lightShaftsSettings || !f.environmentSnapshot) {
+          return;
+        }
+        const command = context.encoder as GPUCommandContext;
+        const depth = resources.get(result.frame.depth) as GPUTexture & { gpu_texture?: GPUTexture };
+        const wm = f.camera.worldMatrix;
+        const cloudLuminance =
+          shaftsCloudLum !== undefined ? resolveTextureView(resources.get(shaftsCloudLum)) : undefined;
+        f.lightShaftsOwner.encode(command, {
+          settings: f.lightShaftsSettings,
+          environment: f.environmentSnapshot,
+          viewProjection: f.view.gpu_camera_state.viewProjectionMatrix,
+          cameraPosition: [wm[12]!, wm[13]!, wm[14]!],
+          cameraForward: [-wm[8]!, -wm[9]!, -wm[10]!],
+          sceneDepth: resolveTextureView(depth.gpu_texture ?? depth),
+          cloudLuminance,
+          internalWidth: request.internalWidth,
+          internalHeight: request.internalHeight,
+          frameIndex: f.frameIndex
+        });
+      }
+    );
+    shaftsNode.read(cameraBuffer);
+    shaftsNode.read(result.frame.depth);
+    if (shaftsCloudLum !== undefined) {
+      shaftsNode.read(shaftsCloudLum);
+    }
+    lightShaftsResource = shaftsNode.write(shaftsImported);
   }
   const temporalAoConsumer =
     temporalFilterEnabled &&
