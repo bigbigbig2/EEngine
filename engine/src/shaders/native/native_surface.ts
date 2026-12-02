@@ -162,7 +162,7 @@ fn native_gi_debug_display(radiance: vec3f) -> vec3f {
   let exposed = max(radiance * settings.camera_position_exposure.w, vec3f(0.0));
   return pow(exposed / (vec3f(1.0) + exposed), vec3f(1.0 / 2.2));
 }
-fn native_gi_debug(ibl_incident: vec3f, gi: vec4f, gi_visibility: vec4f, gi_scale: vec3f, pixel: vec2u, n_dot_v: f32) {
+fn native_gi_debug(ibl_incident: vec3f, gi: vec4f, gi_visibility: vec4f, gi_scale: vec3f, pixel: vec2u, n_dot_v: f32, far_fade: f32) {
   let gi_sky = gi_visibility.r;
   let valid = gi.a > 0.0;
   let shade = 0.35 + 0.65 * n_dot_v;
@@ -174,10 +174,12 @@ fn native_gi_debug(ibl_incident: vec3f, gi: vec4f, gi_visibility: vec4f, gi_scal
       native_surface_debug_rgb = select(vec3f(0.95, 0.15, 0.1), vec3f(0.15, 0.85, 0.3), valid) * shade;
     }
     case ${NATIVE_SURFACE_DEBUG_MODE.giSkyVisibility}u: {
-      native_surface_debug_rgb = vec3f(saturate(gi_sky));
+      native_surface_debug_rgb = vec3f(saturate(mix(gi_sky, 1.0, far_fade)));
     }
     case ${NATIVE_SURFACE_DEBUG_MODE.giIndirectUsed}u: {
-      native_surface_debug_rgb = native_gi_debug_display(select(ibl_incident * gi_sky, gi.rgb * gi_scale, valid));
+      let fb_sky = mix(gi_sky, 1.0, far_fade);
+      let gi_w = gi.a * (1.0 - far_fade);
+      native_surface_debug_rgb = native_gi_debug_display(mix(ibl_incident * fb_sky, gi.rgb * gi_scale, gi_w));
     }
     case ${NATIVE_SURFACE_DEBUG_MODE.giSkyIblDiffuse}u: {
       native_surface_debug_rgb = native_gi_debug_display(ibl_incident);
@@ -948,10 +950,10 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
       : ""
   }
   let irradiance = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, diffuse_direction, 0u);
-  ${gi ? "let gi_probe = native_gi_sample(pixel, view_depth, geometry_normal);\n  let gi = vec4f(select(vec3f(0.0), native_gi_eval_sh_l1(gi_probe, normal), gi_probe.valid > 0.0), gi_probe.valid);\n  let gi_visibility = gi_probe.visibility;\n  let gi_sky = gi_visibility.r;" : ""}
+  ${gi ? "let gi_probe = native_gi_sample(pixel, view_depth, geometry_normal);\n  let gi = vec4f(select(vec3f(0.0), native_gi_eval_sh_l1(gi_probe, normal), gi_probe.valid > 0.0), gi_probe.valid);\n  let gi_visibility = gi_probe.visibility;\n  let gi_sky = gi_visibility.r;\n  // Smoothly hand off distant outdoor surfaces beyond the coarse World SDF clipmap (~30.8 m)\n  // back to unobstructed Sky IBL x XeGTAO, while keeping <= 26 m indoor rooms 100% protected\n  // by NATIVE_GI_UNRESOLVED_SKY (0.002) with zero corridor sky leakage.\n  let gi_far_fade = smoothstep(26.0, 31.0, view_depth);" : ""}
   let reflection = reflect(-direction, normal);
   let environment_radiance = sample_native_environment_atlas(environment_specular, environment_sampler, reflection, material.roughness);
-  let radiance = ${gi ? "native_gi_specular(environment_radiance, gi_probe, reflection, saturate(dot(normal, direction)), material.roughness)" : "environment_radiance"};
+  let radiance = ${gi ? "mix(native_gi_specular(environment_radiance, gi_probe, reflection, saturate(dot(normal, direction)), material.roughness), environment_radiance, gi_far_fade)" : "environment_radiance"};
   let dfg = sample_environment_dfg(environment_dfg, environment_sampler, saturate(dot(normal, direction)), material.roughness);
   let ao = occlusion.effective_visibility;
   let diffuse_ao = native_diffuse_multi_bounce(ao, material.diffuse);
@@ -966,9 +968,9 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
     let coat_fresnel = environment_clearcoat_fresnel(dot(material.coatNormal, direction), material.coatFactor);
     base_attenuation = 1.0 - coat_fresnel;
     coat_response = coat_fresnel;
-    let coat_reflection = reflect(-direction, material.coatNormal);
-    coat_radiance = ${gi ? "native_gi_specular(" : ""}sample_native_environment_atlas(environment_specular, environment_sampler,
-      coat_reflection, material.coatRoughness)${gi ? ", gi_probe, coat_reflection, saturate(dot(material.coatNormal, direction)), material.coatRoughness)" : ""} * coat_fresnel;
+    let coat_env = sample_native_environment_atlas(environment_specular, environment_sampler,
+      reflect(-direction, material.coatNormal), material.coatRoughness);
+    coat_radiance = ${gi ? "mix(native_gi_specular(coat_env, gi_probe, reflect(-direction, material.coatNormal), saturate(dot(material.coatNormal, direction)), material.coatRoughness), coat_env, gi_far_fade)" : "coat_env"} * coat_fresnel;
     coat_specular_ao = ${profile.ambientOcclusion === "directional" ? "eengine_specular_ao_cones(reflect(-direction, material.coatNormal), occlusion.bent_normal, ao, material.coatRoughness)" : "eengine_specular_ao_lagarde(dot(material.coatNormal, direction), ao, material.coatRoughness)"};
   }`
       : `let base_attenuation = 1.0;
@@ -979,8 +981,9 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
   ${
     gi
       ? `let gi_contact = mix(vec3f(1.0), native_diffuse_multi_bounce(occlusion.screen_visibility, material.diffuse), saturate(bitcast<f32>(settings.source_payload.y)));
-  let gi_weight = gi.a;
-  let diffuse = mix(irradiance * material.diffuse * RECIPROCAL_PI * diffuse_ao * gi_sky,
+  let gi_weight = gi.a * (1.0 - gi_far_fade);
+  let gi_fallback_sky = mix(gi_sky, 1.0, gi_far_fade);
+  let diffuse = mix(irradiance * material.diffuse * RECIPROCAL_PI * diffuse_ao * gi_fallback_sky,
     gi.rgb * material.diffuse * occlusion.material_visibility * gi_contact, gi_weight);`
       : "let diffuse = irradiance * material.diffuse * RECIPROCAL_PI * diffuse_ao;"
   }
@@ -1007,7 +1010,7 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
   }
   ${
     gi && profile.diagnostic
-      ? "native_gi_debug(irradiance * RECIPROCAL_PI * diffuse_ao, gi, gi_visibility, occlusion.material_visibility * gi_contact, pixel, saturate(dot(normal, direction)));"
+      ? "native_gi_debug(irradiance * RECIPROCAL_PI * diffuse_ao, gi, gi_visibility, occlusion.material_visibility * gi_contact, pixel, saturate(dot(normal, direction)), gi_far_fade);"
       : ""
   }
   if (lighting_mode == 2u) {

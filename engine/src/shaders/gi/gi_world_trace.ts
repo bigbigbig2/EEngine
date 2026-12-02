@@ -171,13 +171,17 @@ fn gi_world_trace_sample(worldPos: vec3f, fine: bool) -> f32 {
  * the r32uint atlas, set by gi_world_sdf_compose when all 512 texels are 255). */
 /** Returns tile status for integer page coordinate \`page\`:
  * 0 = occupied resident brick, 1 = proven-empty (0xffffffffu), 2 = compose-overflow UNKNOWN
- * (0xfffffffeu, anchor A3), 3 = out-of-window or unallocated UNKNOWN page. */
+ * (0xfffffffeu, anchor A3), 3 = unallocated UNKNOWN page inside the active window (or window
+ * invalid), 4 = outside the active toroidal ring window (valid window). */
 fn gi_world_trace_tile_status_page(page: vec3i, fine: bool) -> u32 {
   let win = select(gi_world_window[1], gi_world_window[0], fine);
+  if win.w == 0 {
+    return 3u;
+  }
   let half = GI_WORLD_TRACE_TABLE_DIM / 2;
   let delta = page - win.xyz;
-  if win.w == 0 || any(delta < vec3i(-half)) || any(delta > vec3i(GI_WORLD_TRACE_TABLE_DIM - 1 - half)) {
-    return 3u;
+  if any(delta < vec3i(-half)) || any(delta > vec3i(GI_WORLD_TRACE_TABLE_DIM - 1 - half)) {
+    return 4u;
   }
   let slotIndex = gi_world_trace_ring_slot(page, GI_WORLD_TRACE_TABLE_DIM);
   let entry = select(gi_world_coarse_table[slotIndex], gi_world_fine_table[slotIndex], fine);
@@ -196,7 +200,7 @@ fn gi_world_trace_tile_status_page(page: vec3i, fine: bool) -> u32 {
 fn gi_world_trace_tile_status(worldPos: vec3f, fine: bool) -> u32 {
   let span = select(GI_WORLD_TRACE_COARSE_SPAN, GI_WORLD_TRACE_FINE_SPAN, fine);
   let st = gi_world_trace_tile_status_page(vec3i(floor(worldPos / span)), fine);
-  return select(st, 0u, st == 3u);
+  return select(st, 0u, st >= 3u);
 }
 
 /** Parametric step \`dt\` from \`worldPos\` along \`direction\` to exit the tile \`[pageOrigin, pageOrigin + span]\`. */
@@ -341,7 +345,21 @@ fn gi_world_trace(origin: vec3f, direction: vec3f, tMax: f32) -> GiWorldHit {
       t = max(t, tExit) + (1.0e-3 * voxel) / speed;
       continue;
     }
-    if tileStatus == 2u {
+    if tileStatus == 4u {
+      if fine {
+        // Left the fine clipmap window: continue from the same t at coarse (never restart).
+        fine = false;
+        continue;
+      }
+      // Left the coarse clipmap boundary after marching through valid resident space:
+      // classify as sky Escape (consistent with t >= COARSE_RADIUS for off-center rays).
+      // If steps == 0 (ray origin itself sits outside the coarse clipmap), keep Anchor A3 Unknown.
+      hit.kind = select(${GI_WORLD_TRACE_KIND.unknown}u, ${GI_WORLD_TRACE_KIND.escape}u, steps > 0u);
+      hit.t = t;
+      hit.steps = steps;
+      return hit;
+    }
+    if tileStatus == 2u || tileStatus == 3u {
       steps++;
       if fine {
         fine = false;
