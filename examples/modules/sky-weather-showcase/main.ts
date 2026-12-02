@@ -1,4 +1,5 @@
 import {
+  DEFAULT_LENS_FLARE_SETTINGS,
   OrbitControls,
   PerspectiveCamera,
   Renderer,
@@ -6,6 +7,7 @@ import {
   WEATHER_PRESETS,
   type CloudQuality,
   type HeightFogSettings,
+  type LensFlareSettings,
   type PhysicalWeatherSnapshot,
   type WeatherCoreControls,
   type WeatherPhysicalOverrides,
@@ -35,10 +37,19 @@ interface ShowcaseHandle {
   setTimeOfDay: (hours: number) => void;
   setMood: (id: string) => void;
   setCamera: (id: CameraPoseId | string, instant?: boolean) => void;
+  setCameraPoseCustom: (
+    position: readonly [number, number, number],
+    target: readonly [number, number, number],
+    fov?: number
+  ) => void;
   setGroundGridSpacing: (spacingMeters: GroundGridSpacingMeters) => void;
   setFogActive: (active: boolean) => void;
+  setFogOverrides: (overrides: Partial<HeightFogSettings> & { visibilityKm?: number }) => void;
+  setLightShaftsOverrides: (overrides: ShowcaseLightShaftOverrides) => void;
+  setLensFlare: (overrides: Partial<LensFlareSettings>) => Readonly<LensFlareSettings>;
   setCloudsActive: (active: boolean) => void;
   setCloudQuality: (quality: CloudQuality) => void;
+  setCloudCoverage: (coverage: number) => void;
   disableAllWeather: () => void;
   setCinemaMode: (on: boolean) => void;
   setDayCycle: (on: boolean) => void;
@@ -71,6 +82,12 @@ interface ShowcaseHandle {
     lightShaftsEnabled: boolean;
     fsr3Enabled: boolean;
     bloomEnabled: boolean;
+    lensFlareEnabled: boolean;
+    renderScale: number;
+    sseThreshold: number;
+    internalResolution: readonly [number, number];
+    outputResolution: readonly [number, number];
+    fogMaxDistance: number;
     opticalRevision: number;
     gpuErrors: number;
   };
@@ -248,6 +265,16 @@ async function main(): Promise<void> {
     ui.edit("shaftsDensity", Number(shaftsSnap.density.toFixed(2)));
     ui.edit("shaftsWeight", Number(shaftsSnap.weight.toFixed(2)));
 
+    // Optical Lens Flare (Takram Halo & Glare)
+    const lf = renderer?.lensFlare ?? DEFAULT_LENS_FLARE_SETTINGS;
+    ui.edit("lensFlareEnabled", lf.enabled);
+    ui.edit("lensHaloIntensity", Number(lf.haloIntensity.toFixed(2)));
+    ui.edit("lensGlareIntensity", Number(lf.glareIntensity.toFixed(2)));
+    ui.edit("lensGhostIntensity", Number(lf.ghostIntensity.toFixed(2)));
+    ui.edit("lensHaloRadius", Number(lf.haloRadius.toFixed(2)));
+    ui.edit("lensHaloThickness", Number(lf.haloThickness.toFixed(2)));
+    ui.edit("lensChromaticAberration", Number(lf.chromaticAberration.toFixed(3)));
+
     // Volumetric Clouds & Cirrus
     const cs = cloudSnap ?? def.clouds;
     ui.edit("cloudsEnabled", snap.controls.cloudsEnabled);
@@ -365,6 +392,7 @@ async function main(): Promise<void> {
     const vram = readVramTelemetry();
     const snap = scene.weather.snapshot();
     const envSnap = scene.physical_environment.snapshot();
+    const resEv = renderer?.resolutionEvidence();
     return {
       fps: Math.round(smoothedFps),
       fogBytes: vram.fogBytes,
@@ -387,6 +415,12 @@ async function main(): Promise<void> {
       lightShaftsEnabled: snap.controls.lightShaftsEnabled,
       fsr3Enabled: renderer?.fsr3_enabled ?? true,
       bloomEnabled: renderer?.bloom_enabled ?? true,
+      lensFlareEnabled: renderer?.lens_flare_enabled ?? false,
+      renderScale: renderer?.internal_resolution_scale ?? 0.7,
+      sseThreshold: renderer?.packed_visibility_sse_threshold ?? 0.1,
+      internalResolution: (resEv?.internal ?? [0, 0]) as readonly [number, number],
+      outputResolution: (resEv?.output ?? [0, 0]) as readonly [number, number],
+      fogMaxDistance: scene.volumetrics.heightFog.maxDistance,
       opticalRevision: envSnap.opticalRevision ?? 0,
       gpuErrors: gpuErrorCount
     };
@@ -548,6 +582,25 @@ async function main(): Promise<void> {
   bindShaftNum("shaftsDensity", "density");
   bindShaftNum("shaftsWeight", "weight");
 
+  // --- Optical Lens Flare bindings ---
+  ui.onChange("lensFlareEnabled", guard(() => {
+    renderer?.setLensFlare({ enabled: ui.flag("lensFlareEnabled") });
+  }));
+  const bindLensNum = <K extends Exclude<keyof LensFlareSettings, "enabled">>(
+    uiKey: string,
+    lfKey: K
+  ) => {
+    ui.onChange(uiKey, guard(() => {
+      renderer?.setLensFlare({ [lfKey]: ui.number(uiKey) });
+    }));
+  };
+  bindLensNum("lensHaloIntensity", "haloIntensity");
+  bindLensNum("lensGlareIntensity", "glareIntensity");
+  bindLensNum("lensGhostIntensity", "ghostIntensity");
+  bindLensNum("lensHaloRadius", "haloRadius");
+  bindLensNum("lensHaloThickness", "haloThickness");
+  bindLensNum("lensChromaticAberration", "chromaticAberration");
+
   // --- Volumetric Clouds & Cirrus bindings ---
   ui.onChange("cloudsEnabled", guard(() => {
     scene.weather.configure({ cloudsEnabled: ui.flag("cloudsEnabled") });
@@ -658,6 +711,15 @@ async function main(): Promise<void> {
       applyShowcasePreset(mapped, true, true);
     },
     setCamera: (id) => applyCameraPose(id),
+    setCameraPoseCustom: (position, target, fov) => {
+      if (fov !== undefined) {
+        camera.fovDegrees = fov;
+      }
+      camera.position.set(position[0], position[1], position[2]);
+      orbit.target.set(target[0], target[1], target[2]);
+      camera.update();
+      orbit.update();
+    },
     setGroundGridSpacing: (spacingMeters) => {
       setGroundGridSpacing(spacingMeters);
       syncUiFromWeather();
@@ -667,12 +729,42 @@ async function main(): Promise<void> {
       publishAllOverrides();
       syncUiFromWeather();
     },
+    setFogOverrides: (overrides) => {
+      const { visibilityKm, ...rest } = overrides;
+      if (visibilityKm !== undefined) {
+        const visKm = Math.max(0.2, visibilityKm);
+        const sigmaT = 3.912 / (visKm * 1000.0);
+        const sigmaS = sigmaT * 0.96;
+        userOverrides.fog.scattering = [sigmaS * 0.94, sigmaS * 0.97, sigmaS * 1.03];
+        userOverrides.fog.extinction = [sigmaT, sigmaT, sigmaT];
+      }
+      if (rest.localLighting !== undefined) {
+        userFogLocalLightingOverride = rest.localLighting;
+      }
+      Object.assign(userOverrides.fog, rest);
+      publishAllOverrides();
+      syncUiFromWeather();
+    },
+    setLightShaftsOverrides: (overrides) => {
+      userOverrides.lightShafts = { ...userOverrides.lightShafts, ...overrides };
+      publishAllOverrides();
+      syncUiFromWeather();
+    },
+    setLensFlare: (overrides) => {
+      const updated = renderer?.setLensFlare(overrides) ?? DEFAULT_LENS_FLARE_SETTINGS;
+      syncUiFromWeather();
+      return updated;
+    },
     setCloudsActive: (active) => {
       scene.weather.configure({ cloudsEnabled: active });
       syncUiFromWeather();
     },
     setCloudQuality: (quality) => {
       scene.weather.configure({ cloudQuality: quality });
+      syncUiFromWeather();
+    },
+    setCloudCoverage: (coverage) => {
+      scene.weather.configure({ cloudCoverage: coverage });
       syncUiFromWeather();
     },
     disableAllWeather: () => {
@@ -759,6 +851,9 @@ async function main(): Promise<void> {
     renderer.bloom_enabled = true;
     renderer.fsr3_enabled = true;
     renderer.temporal_jitter_enabled = true;
+    renderer.setResolutionScale(0.7);
+    renderer.packed_visibility_sse_threshold = 0.1;
+    renderer.setLensFlare({ enabled: true });
     resize();
 
     const params = new URLSearchParams(window.location.search);

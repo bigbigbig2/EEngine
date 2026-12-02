@@ -82,7 +82,7 @@ export const PANEL: { title: string; sections: ControlSection[] } = {
         { key: "fogSecondBaseHeight", label: "次层基准高度 (m)", kind: "number", value: 5.0, min: -20.0, max: 100.0, step: 1.0 },
         { key: "fogSecondHeightFalloff", label: "次层高度衰减", kind: "number", value: 0.05, min: 0.005, max: 0.4, step: 0.005 },
         { key: "fogStartDistance", label: "起雾距离 (m)", kind: "number", value: 0.0, min: 0.0, max: 500.0, step: 5.0 },
-        { key: "fogMaxDistance", label: "最远积分距离 (m)", kind: "number", value: 12000.0, min: 500.0, max: 30000.0, step: 500.0 },
+        { key: "fogMaxDistance", label: "最远积分距离 (m)", kind: "number", value: 100000.0, min: 0.0, max: 100000.0, step: 1000.0 },
         { key: "fogMaxOpacity", label: "最大不透明度", kind: "number", value: 1.0, min: 0.0, max: 1.0, step: 0.02 },
         { key: "fogPhaseG", label: "散射相函数 g", kind: "number", value: 0.68, min: -0.5, max: 0.92, step: 0.02 },
         { key: "fogInscatterExponent", label: "太阳前向锥指数", kind: "number", value: 6.0, min: 0.0, max: 24.0, step: 0.5 },
@@ -124,6 +124,19 @@ export const PANEL: { title: string; sections: ControlSection[] } = {
         { key: "shaftsDecay", label: "径向衰减 (decay)", kind: "number", value: 0.94, min: 0.75, max: 0.99, step: 0.005 },
         { key: "shaftsDensity", label: "步进密度 (density)", kind: "number", value: 0.82, min: 0.2, max: 1.4, step: 0.04 },
         { key: "shaftsWeight", label: "采样权重 (weight)", kind: "number", value: 0.35, min: 0.05, max: 1.0, step: 0.02 }
+      ]
+    },
+    {
+      title: "光照与环境 / 镜头光晕 (Takram)",
+      expanded: false,
+      controls: [
+        { key: "lensFlareEnabled", label: "启用镜头光晕 (Halo & Glare)", kind: "boolean", value: true },
+        { key: "lensHaloIntensity", label: "光环强度 (Halo)", kind: "number", value: 0.36, min: 0.0, max: 2.0, step: 0.02 },
+        { key: "lensGlareIntensity", label: "六芒星芒 (Glare)", kind: "number", value: 0.48, min: 0.0, max: 2.0, step: 0.02 },
+        { key: "lensGhostIntensity", label: "镜片鬼影 (Ghosts)", kind: "number", value: 0.14, min: 0.0, max: 2.0, step: 0.02 },
+        { key: "lensHaloRadius", label: "光环半径", kind: "number", value: 0.38, min: 0.15, max: 0.75, step: 0.01 },
+        { key: "lensHaloThickness", label: "光环厚度", kind: "number", value: 0.08, min: 0.04, max: 0.4, step: 0.01 },
+        { key: "lensChromaticAberration", label: "色散强度", kind: "number", value: 0.0045, min: 0.0, max: 0.03, step: 0.001 }
       ]
     },
     {
