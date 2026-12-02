@@ -11,6 +11,7 @@ import {
   StandardMaterial,
   type ParticipatingMediaVolume
 } from "../../../engine/src/index.ts";
+import type { CloudQuality } from "../../../engine/src/index.ts";
 import type { FroxelFogQuality } from "../../../engine/src/scene/Scene.ts";
 import {
   LAKE_ELEVATION,
@@ -62,6 +63,15 @@ export interface ShowcaseRuntimeState {
   windDirectionDeg: number;
   windSpeed: number;
   windGust: number;
+  // W3 Volumetric Clouds + 2D Cirrus
+  cloudsEnabled: boolean;
+  cloudQuality: CloudQuality;
+  cloudCoverage: number;
+  cloudType: number;
+  cirrusCoverage: number;
+  cloudBaseAltitude: number;
+  cloudThickness: number;
+  cloudDensityScale: number;
   // Scene Lanterns
   lanternIntensity: number;
 }
@@ -642,6 +652,14 @@ export function createHighlandSanctuaryWorld(): ShowcaseWorld {
     windDirectionDeg: 35,
     windSpeed: 7.0,
     windGust: 0.35,
+    cloudsEnabled: true,
+    cloudQuality: "balanced",
+    cloudCoverage: 0.44,
+    cloudType: 0.48,
+    cirrusCoverage: 0.28,
+    cloudBaseAltitude: 1350,
+    cloudThickness: 2200,
+    cloudDensityScale: 0.042,
     lanternIntensity: 6.0
   };
 
@@ -653,7 +671,24 @@ export function createHighlandSanctuaryWorld(): ShowcaseWorld {
     env.setSolarEnabled(true);
     env.setSkyLuminanceScale(state.skyLuminanceScale);
     env.aerialPerspectiveEnabled = true;
-    env.weather.configure({ enabled: false });
+    env.weather.configure({
+      enabled: state.cloudsEnabled,
+      quality: state.cloudQuality,
+      coverage: state.cloudCoverage,
+      cloudType: state.cloudType,
+      cirrusCoverage: state.cirrusCoverage,
+      cloudBaseAltitude: state.cloudBaseAltitude,
+      cloudThickness: state.cloudThickness,
+      densityScale: state.cloudDensityScale,
+      shapeScale: 2400,
+      detailScale: 380,
+      erosionStrength: 0.58,
+      curlStrength: 0.32,
+      silverLiningBoost: 0.85,
+      multiScatterBoost: 1.12,
+      groundBounceScale: 0.30,
+      weatherTileMeters: 16000
+    });
 
     const sAz = (state.sunAzimuthDeg * Math.PI) / 180;
     const sEl = (state.sunElevationDeg * Math.PI) / 180;

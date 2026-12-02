@@ -1,7 +1,8 @@
 import {
   OrbitControls,
   PerspectiveCamera,
-  Renderer
+  Renderer,
+  type CloudQuality
 } from "../../../engine/src/index.ts";
 import type { FroxelFogQuality } from "../../../engine/src/scene/Scene.ts";
 import { mountDemoDevTools } from "../../shared/devtools-host.ts";
@@ -15,6 +16,8 @@ interface ShowcaseHandle {
   setMood: (id: MoodPresetId) => void;
   setCamera: (id: CameraPoseId, instant?: boolean) => void;
   setFogActive: (active: boolean) => void;
+  setCloudsActive: (active: boolean) => void;
+  setCloudQuality: (quality: CloudQuality) => void;
   setCinemaMode: (on: boolean) => void;
   setDayCycle: (on: boolean) => void;
   getTelemetry: () => {
@@ -23,10 +26,17 @@ interface ShowcaseHandle {
     fogMiB: number;
     shaftsBytes: number;
     shaftsMiB: number;
+    cloudBytes: number;
+    cloudMiB: number;
+    cloudWorldBytes: number;
+    cloudViewBytes: number;
+    cloudBakeMs: number;
     quality: string;
+    cloudQuality: CloudQuality;
     mood: MoodPresetId;
     camera: CameraPoseId;
     fogEnabled: boolean;
+    cloudsEnabled: boolean;
     lightShaftsEnabled: boolean;
     gpuErrors: number;
   };
@@ -141,6 +151,16 @@ async function main(): Promise<void> {
     applyStateToRenderer();
   }
 
+  function setCloudsActive(active: boolean): void {
+    state.cloudsEnabled = active;
+    applyStateToRenderer();
+  }
+
+  function setCloudQuality(quality: CloudQuality): void {
+    state.cloudQuality = quality;
+    applyStateToRenderer();
+  }
+
   function applyMood(id: MoodPresetId, moveCamera = true): void {
     const preset = MOOD_PRESETS.find((m) => m.id === id) ?? MOOD_PRESETS[0]!;
     activeMood = preset.id;
@@ -197,6 +217,7 @@ async function main(): Promise<void> {
     }
   }
 
+  const btnCloudToggle = document.getElementById("btn-cloud-toggle") as HTMLButtonElement;
   const btnFogToggle = document.getElementById("btn-fog-toggle") as HTMLButtonElement;
   const btnCycle = document.getElementById("btn-cycle") as HTMLButtonElement;
   const btnInspector = document.getElementById("btn-inspector") as HTMLButtonElement;
@@ -216,7 +237,12 @@ async function main(): Promise<void> {
   function updateFogToggleButton(): void {
     const on = state.fogEnabled || state.lightShaftsEnabled;
     btnFogToggle.classList.toggle("active", on);
-    btnFogToggle.textContent = on ? "W2 雾效: 开" : "W2 雾效: 关 (0 MiB)";
+    btnFogToggle.textContent = on ? "雾: 开" : "雾: 关";
+  }
+
+  function updateCloudToggleButton(): void {
+    btnCloudToggle.classList.toggle("active", state.cloudsEnabled);
+    btnCloudToggle.textContent = state.cloudsEnabled ? "云: 开" : "云: 关";
   }
 
   function setCinemaMode(on: boolean): void {
@@ -230,6 +256,9 @@ async function main(): Promise<void> {
     cinemaHint.hidden = !on;
   }
 
+  btnCloudToggle.addEventListener("click", () => {
+    setCloudsActive(!state.cloudsEnabled);
+  });
   btnFogToggle.addEventListener("click", () => {
     setFogActive(!(state.fogEnabled || state.lightShaftsEnabled));
   });
@@ -267,6 +296,13 @@ async function main(): Promise<void> {
       setCameraPose(pose.id, false);
     }
   });
+
+  const chkClouds = document.getElementById("chk-clouds") as HTMLInputElement;
+  const selCloudQuality = document.getElementById("sel-cloud-quality") as HTMLSelectElement;
+  const elCloudCov = document.getElementById("in-cloud-cov") as HTMLInputElement;
+  const elCloudType = document.getElementById("in-cloud-type") as HTMLInputElement;
+  const elCirrus = document.getElementById("in-cirrus") as HTMLInputElement;
+  const elCloudBase = document.getElementById("in-cloud-base") as HTMLInputElement;
 
   const elSunEl = document.getElementById("in-sun-el") as HTMLInputElement;
   const elSunAz = document.getElementById("in-sun-az") as HTMLInputElement;
@@ -327,7 +363,20 @@ async function main(): Promise<void> {
     setOut("out-shafts", state.lightShaftsIntensity.toFixed(2));
     elWind.value = String(state.windSpeed);
     setOut("out-wind", `${state.windSpeed.toFixed(1)} m/s`);
+
+    chkClouds.checked = state.cloudsEnabled;
+    selCloudQuality.value = state.cloudQuality;
+    elCloudCov.value = String(state.cloudCoverage);
+    setOut("out-cloud-cov", state.cloudCoverage.toFixed(2));
+    elCloudType.value = String(state.cloudType);
+    setOut("out-cloud-type", state.cloudType.toFixed(2));
+    elCirrus.value = String(state.cirrusCoverage);
+    setOut("out-cirrus", state.cirrusCoverage.toFixed(2));
+    elCloudBase.value = String(state.cloudBaseAltitude);
+    setOut("out-cloud-base", `${Math.round(state.cloudBaseAltitude)} m`);
+
     updateFogToggleButton();
+    updateCloudToggleButton();
   }
 
   const bindRange = (input: HTMLInputElement, fn: (v: number) => void): void => {
@@ -351,6 +400,19 @@ async function main(): Promise<void> {
   bindRange(elNoise, (v) => (state.noiseStrength = v));
   bindRange(elShafts, (v) => (state.lightShaftsIntensity = v));
   bindRange(elWind, (v) => (state.windSpeed = v));
+  bindRange(elCloudCov, (v) => (state.cloudCoverage = v));
+  bindRange(elCloudType, (v) => (state.cloudType = v));
+  bindRange(elCirrus, (v) => (state.cirrusCoverage = v));
+  bindRange(elCloudBase, (v) => (state.cloudBaseAltitude = v));
+
+  chkClouds.addEventListener("change", () => {
+    state.cloudsEnabled = chkClouds.checked;
+    applyStateToRenderer();
+  });
+  selCloudQuality.addEventListener("change", () => {
+    state.cloudQuality = selCloudQuality.value as CloudQuality;
+    applyStateToRenderer();
+  });
 
   chkFog.addEventListener("change", () => {
     state.fogEnabled = chkFog.checked;
@@ -441,26 +503,56 @@ async function main(): Promise<void> {
   }
 
   const telFps = document.getElementById("tel-fps")!;
+  const telCloudVram = document.getElementById("tel-cloud-vram")!;
   const telFogVram = document.getElementById("tel-fog-vram")!;
   const telShaftsVram = document.getElementById("tel-shafts-vram")!;
-  const telQuality = document.getElementById("tel-quality")!;
 
-  function readVramTelemetry(): { fogBytes: number; shaftsBytes: number; quality: string } {
-    const viewState = (
-      renderer as unknown as {
-        viewStates?: Map<
-          unknown,
-          {
-            fog?: { allocatedFroxelBytes?: number; evidence?: { quality?: string | null } };
-            lightShafts?: { allocatedBytes?: number };
-          }
-        >;
-      }
-    )?.viewStates?.values().next().value;
+  function readVramTelemetry(): {
+    fogBytes: number;
+    shaftsBytes: number;
+    cloudWorldBytes: number;
+    cloudViewBytes: number;
+    cloudBytes: number;
+    cloudBakeMs: number;
+    quality: string;
+  } {
+    const internal = renderer as unknown as {
+      viewStates?: Map<
+        unknown,
+        {
+          fog?: { allocatedFroxelBytes?: number; evidence?: { quality?: string | null } };
+          lightShafts?: { allocatedBytes?: number };
+          clouds?: { allocatedBytes?: number };
+        }
+      >;
+      worldStates?: Map<
+        unknown,
+        {
+          physical?: {
+            clouds?: {
+              evidence?: { bytes?: number; bakeMs?: number };
+            };
+          };
+        }
+      >;
+    };
+    const viewState = internal?.viewStates?.values().next().value;
+    const worldState = internal?.worldStates?.values().next().value;
     const fogBytes = viewState?.fog?.allocatedFroxelBytes ?? 0;
     const shaftsBytes = viewState?.lightShafts?.allocatedBytes ?? 0;
+    const cloudViewBytes = viewState?.clouds?.allocatedBytes ?? 0;
+    const cloudWorldBytes = worldState?.physical?.clouds?.evidence?.bytes ?? 0;
+    const cloudBakeMs = worldState?.physical?.clouds?.evidence?.bakeMs ?? 0;
     const quality = viewState?.fog?.evidence?.quality ?? (state.fogEnabled ? "analytic" : "off");
-    return { fogBytes, shaftsBytes, quality };
+    return {
+      fogBytes,
+      shaftsBytes,
+      cloudWorldBytes,
+      cloudViewBytes,
+      cloudBytes: cloudWorldBytes + cloudViewBytes,
+      cloudBakeMs,
+      quality
+    };
   }
 
   const frameWaiters: Array<{ target: number; resolve: () => void }> = [];
@@ -473,23 +565,40 @@ async function main(): Promise<void> {
     },
     setCamera: (id, instant = true) => setCameraPose(id, instant),
     setFogActive,
+    setCloudsActive,
+    setCloudQuality,
     setCinemaMode,
     setDayCycle: (on) => {
       dayCycle = on;
       updateCycleButton();
     },
     getTelemetry: () => {
-      const { fogBytes, shaftsBytes, quality } = readVramTelemetry();
+      const {
+        fogBytes,
+        shaftsBytes,
+        cloudWorldBytes,
+        cloudViewBytes,
+        cloudBytes,
+        cloudBakeMs,
+        quality
+      } = readVramTelemetry();
       return {
         fps: Math.round(smoothedFps),
         fogBytes,
         fogMiB: Number((fogBytes / (1024 * 1024)).toFixed(2)),
         shaftsBytes,
         shaftsMiB: Number((shaftsBytes / (1024 * 1024)).toFixed(2)),
+        cloudBytes,
+        cloudMiB: Number((cloudBytes / (1024 * 1024)).toFixed(2)),
+        cloudWorldBytes,
+        cloudViewBytes,
+        cloudBakeMs,
         quality,
+        cloudQuality: state.cloudQuality,
         mood: activeMood,
         camera: activeCamera,
         fogEnabled: state.fogEnabled,
+        cloudsEnabled: state.cloudsEnabled,
         lightShaftsEnabled: state.lightShaftsEnabled,
         gpuErrors: gpuErrorCount
       };
@@ -560,11 +669,11 @@ async function main(): Promise<void> {
 
     if (nowMs - lastTelemetryUpdateMs > 250) {
       lastTelemetryUpdateMs = nowMs;
-      const { fogBytes, shaftsBytes, quality } = readVramTelemetry();
+      const { fogBytes, shaftsBytes, cloudBytes } = readVramTelemetry();
       telFps.textContent = String(Math.round(smoothedFps));
+      telCloudVram.textContent = `${(cloudBytes / (1024 * 1024)).toFixed(2)} MiB`;
       telFogVram.textContent = `${(fogBytes / (1024 * 1024)).toFixed(2)} MiB`;
       telShaftsVram.textContent = `${(shaftsBytes / (1024 * 1024)).toFixed(2)} MiB`;
-      telQuality.textContent = quality;
     }
 
     requestAnimationFrame(tick);

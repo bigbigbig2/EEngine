@@ -1491,6 +1491,17 @@ entry: "runPineMaterialGpu",
       "W2 hard gate: Three-segment unified fog (Froxel Beer-Lambert <2%, 300m seam zero double-counting, VSM light shafts, dual-layer analytic + dy=0 stability, local volumes + local lights, GlobalWindField gust/advection, LightShafts + 0-VRAM idle, dual-View isolation, GPU timestamps)."
   }),
   Object.freeze({
+    name: "volumetric-clouds-w3",
+    file: "engine/tests/oracle/volumetric-clouds-w3-gpu.mjs",
+    entry: "runVolumetricCloudsW3GpuOracle",
+    requiredFeatures: ["timestamp-query"],
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: ["engine/src/render/assets/textures/", "engine/.test-dist/render/assets/textures/"],
+    timeoutMs: 180000,
+    description:
+      "W3 hard gate: GPU compute noise bake (<15ms), 2-Cascade BSM (1.00 MiB) + FogView cloud-gap God Rays, 2-pass coarse-to-fine HG-Draine volumetric clouds, 2D Cirrus, moonlit night, W6 lightning flash slot, quality tier benchmark, and A5 0-VRAM release."
+  }),
+  Object.freeze({
     name: "self-test-wrong-kernel",
     file: "tools/gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",
     url: "/__gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",

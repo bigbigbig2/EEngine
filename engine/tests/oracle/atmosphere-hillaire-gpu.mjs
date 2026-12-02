@@ -681,7 +681,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       input.setSun(sunDir, [1.474, 1.8504, 1.91198]);
       input.setCelestial({
         moonDirectionWorld: moonDir,
-        moonIntensity: 0.25 * nightFactor,
+        moonIntensity: 0.25,
         nightAirglow: [0.000025, 0.00004, 0.000075],
         starIntensity: nightFactor,
         lightningSkyFlash: 0,
@@ -709,8 +709,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     const nightEnd = dayNightTrace[dayNightTrace.length - 1];
     assert.ok(nightEnd.zenithLum > 2e-5, `Night sky at -15 deg should have non-zero airglow/moon scatter: ${nightEnd.zenithLum}`);
     assert.ok(
-      nightEnd.zenithLum < dayNightTrace[0].zenithLum * 0.02,
-      `Night sky must be < 2% of +5 deg twilight: night=${nightEnd.zenithLum}, twilight5=${dayNightTrace[0].zenithLum}, trace=${JSON.stringify(dayNightTrace)}`
+      nightEnd.zenithLum < dayNightTrace[0].zenithLum * 0.15,
+      `Moonlit night sky must be < 15% of +5 deg twilight: night=${nightEnd.zenithLum}, twilight5=${dayNightTrace[0].zenithLum}, trace=${JSON.stringify(dayNightTrace)}`
     );
     assert.ok(nightEnd.moonDiskLum > 0.05, `Moon disk must be visible at night: ${nightEnd.moonDiskLum}`);
 

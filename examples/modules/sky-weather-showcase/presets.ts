@@ -20,24 +20,24 @@ export const CAMERA_POSES: readonly CameraPose[] = [
     key: "1",
     label: "1 · 观景长廊",
     position: [-5.6, Y + 1.85, 5.4],
-    target: [2.4, Y + 5.6, -42.0],
-    fov: 50
+    target: [2.4, Y + 9.4, -42.0],
+    fov: 52
   },
   {
     id: "vista",
     key: "2",
     label: "2 · 湖谷远峰",
     position: [-0.8, Y + 2.1, -5.6],
-    target: [0.0, Y + 22.0, -180.0],
-    fov: 52
+    target: [0.0, Y + 48.0, -180.0],
+    fov: 54
   },
   {
     id: "nightDeck",
     key: "3",
     label: "3 · 守夜灯火",
     position: [-7.2, Y + 1.85, 6.2],
-    target: [0.6, Y + 6.4, -38.0],
-    fov: 54
+    target: [0.6, Y + 7.0, -38.0],
+    fov: 56
   }
 ];
 
@@ -54,8 +54,8 @@ export interface MoodPreset {
 export const MOOD_PRESETS: readonly MoodPreset[] = [
   {
     id: "dawn",
-    title: "清晨谷雾 · 体积光",
-    subtitle: "低太阳斜穿东侧松林与木格栅长廊：VSM 体积光柱 + 冰川湖谷双层流雾 + 远山金色空气透视",
+    title: "清晨谷雾 · 云隙体积光",
+    subtitle: "低太阳斜穿东侧格栅长廊与积云隙：W3 物理体积云银边 + BSM 云隙光 + W2 冰川湖谷双层流雾",
     recommendedCamera: "pergola",
     patch: {
       sunAzimuthDeg: 122,
@@ -67,7 +67,7 @@ export const MOOD_PRESETS: readonly MoodPreset[] = [
       moonIntensity: 0.0,
       starIntensity: 0.0,
       skyLuminanceScale: 2.0,
-      exposure: 4.4,
+      exposure: 4.3,
       bloom: true,
       fogEnabled: true,
       froxelEnabled: true,
@@ -87,19 +87,27 @@ export const MOOD_PRESETS: readonly MoodPreset[] = [
       localVolumesEnabled: true,
       skyContribution: 0.85,
       lightShaftsEnabled: true,
-      lightShaftsIntensity: 0.45,
+      lightShaftsIntensity: 0.42,
       lightShaftsDecay: 0.94,
       lightShaftsDensity: 0.86,
       windDirectionDeg: 35,
       windSpeed: 7.0,
       windGust: 0.35,
+      cloudsEnabled: true,
+      cloudQuality: "balanced",
+      cloudCoverage: 0.56,
+      cloudType: 0.62,
+      cirrusCoverage: 0.36,
+      cloudBaseAltitude: 1150,
+      cloudThickness: 2300,
+      cloudDensityScale: 0.072,
       lanternIntensity: 3.5
     }
   },
   {
     id: "clear",
-    title: "晴空远山 · 大气透视",
-    subtitle: "高太阳 38° 清透大气：检验 Hillaire 瑞利蓝天、水力侵蚀雪峰与远景空气透视渐变",
+    title: "晴空积云 · 远山云影",
+    subtitle: "高太阳 38° 阿尔卑斯晴空积云 + 高空 2D 卷云 + 2-Cascade BSM 山谷流云阴影与湖面反射",
     recommendedCamera: "vista",
     patch: {
       sunAzimuthDeg: 112,
@@ -132,15 +140,23 @@ export const MOOD_PRESETS: readonly MoodPreset[] = [
       skyContribution: 1.0,
       lightShaftsEnabled: false,
       windDirectionDeg: 45,
-      windSpeed: 4.5,
-      windGust: 0.2,
+      windSpeed: 5.5,
+      windGust: 0.22,
+      cloudsEnabled: true,
+      cloudQuality: "balanced",
+      cloudCoverage: 0.54,
+      cloudType: 0.68,
+      cirrusCoverage: 0.34,
+      cloudBaseAltitude: 1300,
+      cloudThickness: 2400,
+      cloudDensityScale: 0.078,
       lanternIntensity: 0
     }
   },
   {
     id: "night",
-    title: "月夜雾灯 · 局部光晕",
-    subtitle: "太阳 -15° 物理月夜：深蓝月光瑞利夜空 + 繁星 + 银月雪峰 + 观景台暖灯 3D Froxel 雾晕",
+    title: "月夜流云 · 繁星灯火",
+    subtitle: "太阳 -15° 物理月夜：月光照亮银蓝流云与高空卷云 + 清晰云隙繁星 + 观景台暖灯雾辉",
     recommendedCamera: "nightDeck",
     patch: {
       sunAzimuthDeg: 250,
@@ -175,8 +191,16 @@ export const MOOD_PRESETS: readonly MoodPreset[] = [
       skyContribution: 0.9,
       lightShaftsEnabled: false,
       windDirectionDeg: 210,
-      windSpeed: 4.5,
+      windSpeed: 5.0,
       windGust: 0.2,
+      cloudsEnabled: true,
+      cloudQuality: "balanced",
+      cloudCoverage: 0.46,
+      cloudType: 0.45,
+      cirrusCoverage: 0.34,
+      cloudBaseAltitude: 1350,
+      cloudThickness: 1900,
+      cloudDensityScale: 0.062,
       lanternIntensity: 18.0
     }
   }

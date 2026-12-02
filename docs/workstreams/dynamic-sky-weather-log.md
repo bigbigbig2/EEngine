@@ -79,3 +79,23 @@ verifies:
 - **未跑项及原因**：
   - 按 `AGENTS.md` 第 6 条未运行全库测试（`npm test` / `test:node` / `check:unit`）；
   - 停在 W2 出口，等待用户授权开工 W3。
+
+## 2026-12-02 · 模块 W3 完成：RDR2/MSFS 轻量化物理体积云、2D 高空卷云与 2-Cascade BSM 云隙光
+
+- **改动**：
+  - 新建 `engine/src/shaders/atmosphere/cloud_noise.ts`（核心 WebGPU `rgba8unorm` 启动惰性 GPU Compute 烘焙：`128³` Perlin-Worley+3×Worley + GPU 3D Mip 链、`32³` 3×Worley 细节侵蚀 + Mip、`128²` 2D Curl、`512²` 多尺度天气与高空卷云图），并**彻底删除**旧 Takram 静态二进制云资产目录 `engine/src/render/assets/clouds/` 及 `tools/test-build.mjs` 旧资产复制；
+  - 重写 `engine/src/shaders/clouds.ts`（`288 B` 精简 `CloudParameters` ABI 含 W6 云内闪槽位；2-Binding `cloud_solar_world` 手动 4-tap 双线性采样淘汰旧 `binding 31`；Nubis 正向 Worley 雕刻 + 前 2 步细节自阴影 + 粗到细空跳 + HG-Draine 3 阶多散射 + 冷蓝天光/暖地反光 + W1 同刻度月夜光照 + 解析 2D 高空卷云 + `CLOUD_IBL_WGSL`）、`PhysicalWeather.ts`（显式 `performance`/`balanced`/`quality` 分档与物理控件）、`CloudResources.ts`（惰性噪声烘焙、`2×256² rgba16float = 1.00 MiB` 2-Cascade BSM、直连 `GlobalWindField.stagedAdvectOffsetMeters` 与 `releaseIdle()` 严格 0 B 回收）、`CloudTemporal.ts` 与 `CloudView.ts`（精简 2-Pass `Cloud/Raymarch` + `Cloud/TemporalResolve`，彻底删除旧 prefix/table/queue/indirect 缓冲）；
+  - 一次切换全部直接消费者：`EnvironmentResolvePass`（4-tap 深度双边上采样 + 山峰深度门控防渗色）、`FogView` + `volumetric_fog.ts`（接入 `FOG_FLAG_CLOUDS_BSM` 实现真实 3D 云隙体积光）、`PhysicalSkyIblResources`、`OpaqueDirectionalLightPass`（移除旧 `binding 31` 计数）、`FrameProgramLowering`、`ZeroGeometryEnvironment`、`EmptySceneFrame`、`RendererCore`；
+  - 升级旗舰实景 `examples/modules/sky-weather-showcase/` 集成 W3 体积云/2D 卷云、实时 `Clouds MiB` 显存读数、一键 A5 零显存开关与三核心预设（清晨云隙光、晴空积云、月夜流云繁星）。
+- **关键决策与捕获缺陷（已修复）**：
+  - **严格遵循核心 WebGPU 存储纹理规范**：`rg8unorm`/`rg16float` 不属于核心 `STORAGE_BINDING`，因此 Curl 使用 `rgba8unorm`（64 KiB）、BSM 与 `CloudView` 输出统一使用 `rgba16float`（BSM 严格 `1.00 MiB`，较旧 `9.75 MiB` 净降 89.7%）；
+  - **移除 `solarOnly=false` 冗余 BSM 绑定并拆分 `CLOUD_DENSITY_WGSL`**：实机 WebGPU 校验捕获到 `layout: "auto"` 会剔除光线步进中未采样的 `cloud_bsm` 绑定、`CLOUD_BSM_COMPUTE_WGSL` 不应依赖大气常量以及 `OpaqueDirectionalLightPass` 仍断言旧 11 槽位（含旧 `binding 31`），三处均已根治；
+  - **月夜刻度与真实截图画质修复**：真 GPU Oracle 捕获 W3 初始月光辐照度偏低 10 倍，对齐到 W1 `ATMOSPHERE_SKY_RADIANCE_TO_LUMINANCE` 物理刻度；实景截图目视复检捕获初版 Nubis `cloud_remap` 负下界把 Worley 菜花凹凸洗平成圆滑光斑，修复为正向 Worley 雕刻下界 + 前 2 步含细节自阴影 + 多尺度多簇天气图 + 增强逆光多散射通透度，复检截图立体菜花云、金色银边、锐利雪峰遮挡与月夜繁星均显著提升。
+- **已跑验证与数据（`.local/validation/dynamic-sky-weather/{w3,showcase-w3}/`）**：
+  - TypeScript & 生产构建：`npm --prefix engine run typecheck`、`npm --prefix examples run build:sky-weather` 均 0 错误；
+  - 点名合同单测（5 文件，20/20 通过）：`weather-m3.test.mjs`、`atmosphere-lut.test.mjs`、`fog-w2.test.mjs`、`fog-m4.test.mjs`、`tools/tests/test-build.test.mjs`；
+  - 串行真实 GPU Oracle（4/4 通过，0 GPU 错，NVIDIA Turing + Chrome 158）：`volumetric-clouds-w3`（烘焙编码 **0.4 ms**、BSM **1.00 MiB**、Froxel 云隙光对比 **57.86×**、近太阳银边亮度 `0.126` vs 侧向 `0.074`、W6 闪电槽 **67.44×**、A5 关闭严格 `0 B`）、`volumetric-fog-w2`（9/9）、`atmosphere-hillaire`、`environment-m1-renderer`；
+  - 旗舰实景 Headless Chrome 验收（`showcase-w3-report.json` + 6 张全量截图目视复检）：清晨/晴空 `balanced`（`15.99 MiB`）与 `quality`（`23.90 MiB`）/月夜/A5 全关（`0.00 MiB`）全 6 镜稳锁 **72 FPS**、0 GPU/控制台/网络错误。
+- **未跑项及原因**：
+  - 按 `AGENTS.md` 第 6 条未运行全库测试（`npm test` / `test:node` / `check:unit`）；
+  - 停在 W3 出口，等待用户授权开工 W4。

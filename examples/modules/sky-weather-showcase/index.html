@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <link rel="icon" href="data:," />
-    <title>云岭观景台 · W1+W2 动态物理大气与统一雾效旗舰示例 — EEngine</title>
+    <title>云岭观景台 · W1+W2+W3 动态物理大气、统一雾效与体积云旗舰示例 — EEngine</title>
     <link rel="stylesheet" href="./style.css" />
   </head>
   <body>
@@ -14,23 +14,24 @@
     <header class="masthead" id="hud-masthead">
       <div class="brand">
         <span class="brand-mark">E<span>/</span>ENGINE</span>
-        <span class="brand-pill">W1+W2 SHOWCASE</span>
+        <span class="brand-pill">W1+W2+W3 SHOWCASE</span>
       </div>
 
-      <div class="telemetry" id="telemetry-bar" title="实时渲染帧率与 W2 精确显存占用（关闭雾/光束严格归零）">
+      <div class="telemetry" id="telemetry-bar" title="实时渲染帧率与 W2/W3 精确显存占用（关闭功能严格归零）">
         <span class="tel-item">FPS <strong id="tel-fps">--</strong></span>
+        <span class="tel-sep"></span>
+        <span class="tel-item">Clouds <strong id="tel-cloud-vram">0.0 MiB</strong></span>
         <span class="tel-sep"></span>
         <span class="tel-item">Froxel <strong id="tel-fog-vram">0.0 MiB</strong></span>
         <span class="tel-sep"></span>
         <span class="tel-item">Shafts <strong id="tel-shafts-vram">0.0 MiB</strong></span>
-        <span class="tel-sep"></span>
-        <span class="tel-item"><strong id="tel-quality">balanced</strong></span>
       </div>
 
       <div class="actions">
-        <button class="btn active" id="btn-fog-toggle" type="button" title="一键开关 W2 体积雾与太阳光束，实测 A5 严格 0.00 MiB">W2 雾效: 开</button>
+        <button class="btn active" id="btn-cloud-toggle" type="button" title="一键开关 W3 物理体积云与高空卷云，实测 A5 严格 0.00 MiB">云: 开</button>
+        <button class="btn active" id="btn-fog-toggle" type="button" title="一键开关 W2 体积雾与太阳光束，实测 A5 严格 0.00 MiB">雾: 开</button>
         <button class="btn" id="btn-cycle" type="button" title="切换平滑昼夜循环">昼夜循环</button>
-        <button class="btn" id="btn-inspector" type="button" aria-expanded="false">W1/W2 参数</button>
+        <button class="btn" id="btn-inspector" type="button" aria-expanded="false">参数</button>
         <button class="btn" id="btn-shot" type="button" title="导出当前画面 PNG">截图</button>
         <button class="btn" id="btn-cinema" type="button" title="快捷键 H 隐藏/显示界面">纯净 <kbd>H</kbd></button>
       </div>
@@ -39,10 +40,40 @@
     <!-- Collapsible Inspector Drawer -->
     <aside class="inspector" id="inspector" hidden>
       <div class="inspector-head">
-        <h2>W1 大气 · W2 统一雾效</h2>
+        <h2>W1 大气 · W2 雾效 · W3 体积云</h2>
         <button class="icon-close" id="btn-close-inspector" type="button" aria-label="关闭">&times;</button>
       </div>
       <div class="inspector-body">
+        <section class="group">
+          <h3>W3 轻量级物理体积云 &amp; 2D 高空卷云</h3>
+          <div class="toggle-row">
+            <label class="chk"><input id="chk-clouds" type="checkbox" checked /> 启用体积云 (A5 零显存开关)</label>
+          </div>
+          <label class="field">
+            <span>体积云质量档位</span>
+            <select id="sel-cloud-quality">
+              <option value="performance">performance (1/4 Res · 2×2 Bayer · 32步)</option>
+              <option value="balanced" selected>balanced (1/4 Res · 2×2 Bayer · 48步)</option>
+              <option value="quality">quality (1/2 Res · 2×2 Bayer · 64步)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>积云覆盖率 Coverage <output id="out-cloud-cov">0.44</output></span>
+            <input id="in-cloud-cov" type="range" min="0" max="1" step="0.02" value="0.44" />
+          </label>
+          <label class="field">
+            <span>云型 Cloud Type (层云↔积云) <output id="out-cloud-type">0.48</output></span>
+            <input id="in-cloud-type" type="range" min="0" max="1" step="0.02" value="0.48" />
+          </label>
+          <label class="field">
+            <span>高空卷云 Cirrus <output id="out-cirrus">0.28</output></span>
+            <input id="in-cirrus" type="range" min="0" max="1" step="0.02" value="0.28" />
+          </label>
+          <label class="field">
+            <span>云底高度 <output id="out-cloud-base">1350 m</output></span>
+            <input id="in-cloud-base" type="range" min="600" max="3000" step="50" value="1350" />
+          </label>
+        </section>
         <section class="group">
           <h3>W1 物理大气与昼夜星月</h3>
           <label class="field">
@@ -128,9 +159,9 @@
     <!-- Bottom Caption & Docks -->
     <div class="bottom-overlay" id="hud-bottom">
       <div class="scene-caption">
-        <div class="caption-eyebrow">ALPINE LOOKOUT · W1 ATMOSPHERE + W2 UNIFIED FOG</div>
-        <h1 id="caption-title">清晨谷雾 · 体积光</h1>
-        <p id="caption-sub">低太阳斜穿东侧松林与木格栅长廊：VSM 体积光柱 + 冰川湖谷双层流雾 + 远山金色空气透视</p>
+        <div class="caption-eyebrow">ALPINE LOOKOUT · W1 ATMOSPHERE + W2 UNIFIED FOG + W3 VOLUMETRIC CLOUDS</div>
+        <h1 id="caption-title">清晨谷雾 · 云隙体积光</h1>
+        <p id="caption-sub">低太阳斜穿东侧格栅长廊与积云隙：W3 物理体积云银边 + BSM 云隙光 + W2 冰川湖谷双层流雾</p>
       </div>
 
       <div class="dock-row">
