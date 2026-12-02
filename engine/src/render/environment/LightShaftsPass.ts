@@ -252,9 +252,9 @@ export class LightShaftsPass {
     uniformData[5] = input.settings.density;
     uniformData[6] = input.settings.weight;
     uniformData[7] = input.frameIndex & 1023;
-    uniformData[8] = groundSun[0] * tint[0] * 0.045;
-    uniformData[9] = groundSun[1] * tint[1] * 0.045;
-    uniformData[10] = groundSun[2] * tint[2] * 0.045;
+    uniformData[8] = groundSun[0] * tint[0] * 0.04;
+    uniformData[9] = groundSun[1] * tint[1] * 0.04;
+    uniformData[10] = groundSun[2] * tint[2] * 0.04;
     uniformData[11] = 1.0;
 
     command.writeBuffer(this.uniformBuffer!, 0, uniformData.buffer, 0, uniformData.byteLength);

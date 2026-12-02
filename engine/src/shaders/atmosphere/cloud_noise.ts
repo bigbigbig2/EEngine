@@ -291,31 +291,33 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   if (any(id.xy >= dims)) {
     return;
   }
-  let pos = (vec2f(id.xy) + 0.5) / vec2f(dims);
+  let pos = fract((vec2f(id.xy) + 0.5) / vec2f(dims) + vec2f(0.16, -0.14));
 
-  // WickedEngine volumetricCloud_weathermapCS.hlsl (totalSize = 3.0 -> 9-cell synoptic cloud banks & clear gaps)
-  let p1 = cloud_remap_01(cloud_get_perlin_7_octaves(vec3f(pos, 0.07), 9.0, true), 0.92, 1.30);
-  let w1 = cloud_remap_01(cloud_get_worley_2_octaves(vec3f(pos, 0.07), 9.0, 1.0), 0.50, 0.90);
-  let p2 = cloud_remap_01(cloud_get_perlin_7_octaves(vec3f(pos, 0.31), 9.0, true), 0.80, 1.65);
-  let p3 = cloud_remap_01(cloud_get_perlin_7_octaves(vec3f(pos, 0.57), 6.0, true), 0.65, 1.35);
-  let p4 = cloud_remap_01(cloud_get_perlin_7_octaves(vec3f(pos, 0.83), 9.0, true), 0.96, 1.38);
+  // Multi-scale WickedEngine synoptic WeatherMap:
+  // Broad low-frequency synoptic decks (freq 4) + crisp mid-scale cumulus banks (freq 7)
+  // carved by blue-sky corridors so overhanging decks and horizon cloud islands coexist.
+  let p_macro = cloud_remap_01(cloud_get_perlin_7_octaves(vec3f(pos, 0.07), 4.0, true), 0.76, 1.24);
+  let w_mid = cloud_remap_01(cloud_get_worley_2_octaves(vec3f(pos, 0.07), 7.0, 1.0), 0.38, 0.88);
+  let p_type = cloud_remap_01(cloud_get_perlin_7_octaves(vec3f(pos, 0.31), 5.0, true), 0.78, 1.56);
+  let p_rain = cloud_remap_01(cloud_get_perlin_7_octaves(vec3f(pos, 0.57), 4.0, true), 0.66, 1.36);
+  let p_clear = cloud_remap_01(cloud_get_perlin_7_octaves(vec3f(pos, 0.83), 4.0, true), 0.98, 1.36);
 
-  // Layer 1 coverage: Worley-dominant DilatePerlinWorley cumulus clusters carved by synoptic clear-sky channels
-  let raw_cov = cloud_dilate_perlin_worley(p1, w1, 0.82);
-  let coverage = clamp(raw_cov - p4 * 0.56, 0.0, 1.0);
+  // Layer 1 coverage: broad Perlin decks modulated by Worley cumulus lobes and synoptic clearings
+  let raw_cov = cloud_dilate_perlin_worley(p_macro, w_mid, 0.60);
+  let coverage = clamp(raw_cov - p_clear * 0.48, 0.0, 1.0);
 
-  // Layer 1 cloud type (0 = flat humilis, 0.5 = mediocris, 1 = towering congestus / anvil)
-  let cloud_type = p2;
+  // Layer 1 cloud type (0 = flat humilis/stratocumulus, 0.5 = billowing mediocris, 1 = towering congestus)
+  let cloud_type = p_type;
 
   // Layer 1 rain / density modulation
-  let rain_density = p3;
+  let rain_density = p_rain;
 
-  // Layer 2 high-altitude sheared cirrus / altostratus wisps (anisotropic domain-warped streaks)
-  let c_warp = cloud_curl_noise(vec3f(pos, 0.41), 4.0).xy * 0.045;
+  // Layer 2 high-altitude straight-sheared silky cirrus streaks (minimal curl to avoid wormy swirls)
+  let c_warp = cloud_curl_noise(vec3f(pos, 0.41), 3.0).xy * 0.014;
   let c_pos = vec3f(pos + c_warp, 0.69);
-  let cirrus_streak = cloud_remap_01(cloud_get_perlin_7_octaves(vec3f(c_pos.x, c_pos.y * 2.0, c_pos.z), 4.0, true), 0.78, 1.32);
-  let cirrus_fiber = cloud_remap_01(cloud_get_perlin_5_octaves(vec3f(c_pos.x * 2.0, c_pos.y * 4.0, 0.19), 4.0, true), 0.72, 1.28);
-  let cirrus = clamp(cirrus_streak * 0.68 + cirrus_fiber * 0.32, 0.0, 1.0);
+  let cirrus_streak = cloud_remap_01(cloud_get_perlin_7_octaves(vec3f(c_pos.x, c_pos.y * 4.5, c_pos.z), 3.0, true), 0.82, 1.38);
+  let cirrus_fiber = cloud_remap_01(cloud_get_perlin_5_octaves(vec3f(c_pos.x * 2.0, c_pos.y * 7.0, 0.19), 3.0, true), 0.78, 1.34);
+  let cirrus = clamp(cirrus_streak * 0.72 + cirrus_fiber * 0.28, 0.0, 1.0);
 
   textureStore(out_tex, vec2i(id.xy), vec4f(coverage, cloud_type, rain_density, cirrus));
 }

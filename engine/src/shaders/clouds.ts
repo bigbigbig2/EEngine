@@ -305,10 +305,12 @@ fn cloud_weather_type_mask(cloud_type: f32) -> vec3f {
 
 fn cloud_height_gradient_params(type_mask: vec3f) -> vec4f {
   // WickedEngine 3-type cloud gradients tuned for [base_m, top_m] layer span:
-  // small = fair-weather cumulus humilis, medium = rounded billowing mediocris, large = towering congestus/anvil
-  const GRAD_SMALL = vec4f(0.02, 0.12, 0.20, 0.44);
-  const GRAD_MEDIUM = vec4f(0.02, 0.14, 0.30, 0.78);
-  const GRAD_LARGE = vec4f(0.02, 0.10, 0.56, 0.98);
+  // small = crisp flat-bottomed humilis/stratocumulus bands,
+  // medium = broad sculpted flat-bottomed cumulus mediocris,
+  // large = towering congestus/cumulonimbus
+  const GRAD_SMALL = vec4f(0.01, 0.09, 0.16, 0.34);
+  const GRAD_MEDIUM = vec4f(0.01, 0.10, 0.32, 0.62);
+  const GRAD_LARGE = vec4f(0.01, 0.08, 0.62, 0.96);
   return GRAD_SMALL * type_mask.x + GRAD_MEDIUM * type_mask.y + GRAD_LARGE * type_mask.z;
 }
 
@@ -404,11 +406,14 @@ fn cloud_sample_density(
   let shape_tex = textureSampleLevel(cloud_shape, cloud_sampler, low_pos / shape_tile, max(shape_mip, 0.0));
 
   // WickedEngine volumetricCloudsHF.hlsli:498-516: dilate Perlin-Worley with 3-octave Worley FBM
+  // Plus soft-bottom / feathered-edge density shaping so cumulus stays airy and translucent at rims
+  // instead of cutting into heavy clay-like opaque blocks.
   let low_freq_fbm = clamp(shape_tex.g * 0.625 + shape_tex.b * 0.25 + shape_tex.a * 0.125, 0.0, 1.0);
   var cloud_sample = cloud_remap_unclamped(shape_tex.r, -(1.0 - low_freq_fbm), 1.0, 0.0, 1.0);
   cloud_sample *= height_grad;
   cloud_sample = cloud_remap_unclamped(cloud_sample, 1.0 - eff_cov, 1.0, 0.0, 1.0);
-  cloud_sample *= eff_cov * anvil;
+  let soft_bottom = mix(0.32, 1.0, smoothstep(0.0, 0.24, h));
+  cloud_sample *= pow(eff_cov, 1.12) * anvil * soft_bottom;
 
   if (cloud_sample <= 1e-4) {
     return out;
@@ -636,28 +641,53 @@ fn cloud_eval_cirrus(
   let hit_local = hit_planet - vec3f(0.0, CLOUD_PLANET_RADIUS_M, 0.0);
   // High-altitude jet stream advects cirrus ~1.4x faster than lower cumulus
   let wind_advect = p.detail_and_wind.zw * 1.4;
-  let weather_tile = max(p.detail_and_wind.y, 1000.0) * 1.35;
-  let uv0 = (hit_local.xz - wind_advect) / weather_tile;
-  let curl = cloud_decode_curl(textureSampleLevel(cloud_curl, cloud_sampler, uv0 * 2.0, 0.0).rgb).xy;
-  let uv1 = uv0 + curl * 0.04;
-  let c0 = textureSampleLevel(cloud_weather, cloud_sampler, uv1, 0.0).a;
-  let c1 = textureSampleLevel(cloud_weather, cloud_sampler, uv1 * 2.4 + vec2f(0.37, 0.19), 0.0).a;
-  let raw_cirrus = c0 * 0.68 + c1 * 0.32;
-  let thr = 1.0 - cirrus_cov;
-  let density = cloud_remap(raw_cirrus, thr * 0.80, clamp(thr * 0.80 + 0.42, 0.15, 1.0)) * cirrus_cov;
+  let weather_tile = max(p.detail_and_wind.y, 1000.0) * 1.15;
+  let local_rel = hit_local.xz - wind_advect;
+  let uv_macro = local_rel / weather_tile;
+  let macro_mask = textureSampleLevel(cloud_weather, cloud_sampler, uv_macro, 0.0).a;
+  if (macro_mask <= 0.10) {
+    return cloud_identity();
+  }
+
+  // Anisotropically sheared high-frequency fibrous ice-crystal filaments sampled from 128^3 shape & 32^3 detail
+  // (eliminates blurry 512px smudge streaks while adding 0 VRAM and staying cache-friendly).
+  let w_len = length(p.wind_shear.xy);
+  let w_dir = select(vec2f(0.866, 0.5), p.wind_shear.xy / max(w_len, 1e-4), w_len > 1e-4);
+  let w_perp = vec2f(-w_dir.y, w_dir.x);
+  let along = dot(local_rel, w_dir);
+  let across = dot(local_rel, w_perp);
+  let curl_c = cloud_decode_curl(
+    textureSampleLevel(cloud_curl, cloud_sampler, vec2f(along * 0.00004, across * 0.00011), 0.0).rgb
+  ).xy;
+  let fiber_p1 = vec3f(along * 0.000048 + curl_c.x * 0.06, 0.27, across * 0.00024 + curl_c.y * 0.06);
+  let f1 = textureSampleLevel(cloud_shape, cloud_sampler, fiber_p1, 0.5);
+  let streak = cloud_remap(f1.r * 0.55 + f1.g * 0.45, 0.34, 0.84);
+  if (streak <= 0.04) {
+    return cloud_identity();
+  }
+  let fiber_p2 = vec3f(along * 0.00013 - curl_c.y * 0.04, 0.63, across * 0.00056 + curl_c.x * 0.04);
+  let f2 = textureSampleLevel(cloud_detail, cloud_sampler, fiber_p2, 0.5).rgb;
+  let wisp = cloud_remap(f2.r * 0.62 + f2.g * 0.38, 0.28, 0.86);
+  let raw_cirrus = clamp(macro_mask * (streak * 0.68 + streak * wisp * 0.55), 0.0, 1.0);
+
+  let thr = (1.0 - cirrus_cov) * 0.58;
+  let density = cloud_remap(raw_cirrus, thr, clamp(thr + 0.46, 0.22, 1.0)) * cirrus_cov;
   if (density <= 1e-4) {
     return cloud_identity();
   }
-  let horizon_fade = smoothstep(0.015, 0.14, view_dir.y) * smoothstep(175000.0, 55000.0, t);
-  let tau = density * 0.48 * horizon_fade;
+  let horizon_fade = smoothstep(0.015, 0.14, view_dir.y) * smoothstep(175000.0, 52000.0, t);
+  let tau = density * 0.24 * horizon_fade;
   let trans = exp(-tau);
   let cos_theta = dot(view_dir, light_dir);
-  let phases = cloud_sample_participating_media_phase(cos_theta, 0.72);
-  let albedo = clamp(1.0 - p.irradiance_absorption.w, 0.5, 0.99);
-  // Thin optically-shallow ice layer: single + 2nd-order energy-conserving scatter + physical sky ambient
-  let direct = sun_irr_cirrus * (phases.phase[0] * exp(-tau * 0.5) + 0.45 * phases.phase[1] * exp(-tau * 0.2));
-  let ambient = sky_irr_hemi * CLOUD_INV_2PI;
-  let in_light = albedo * (direct + ambient);
+  let phases = cloud_sample_participating_media_phase(cos_theta, 0.68);
+  // High-albedo ice crystals: combine forward phase + hexagonal-prism isotropic scatter so sunlit cirrus
+  // glows softly luminous white/gold against blue sky instead of darkening into dull grey smudges.
+  let direct = sun_irr_cirrus * (
+    phases.phase[0] * 0.65 * exp(-tau * 0.4) +
+    (phases.phase[1] * 0.55 + CLOUD_INV_4PI * 0.85)
+  );
+  let ambient = sky_irr_hemi * CLOUD_INV_2PI * 1.15;
+  let in_light = 0.98 * (direct + ambient);
   return CloudOptics(max(in_light * (1.0 - trans), vec3f(0.0)), vec3f(trans));
 }
 

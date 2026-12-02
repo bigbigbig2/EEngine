@@ -306,11 +306,20 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
           let v1 = cloud_solar_world(origin + direction * mix(sky_far_start, sky_far_end, 0.48));
           let v2 = cloud_solar_world(origin + direction * mix(sky_far_start, sky_far_end, 0.82));
           // Multi-point segment average + physical multi-scattering floor so distant horizon haze stays luminous.
-          sky_fog_cloud_vis = mix(0.55, 1.0, (v0 + v1 + v2) * 0.33333334);
+          sky_fog_cloud_vis = mix(0.72, 1.0, (v0 + v1 + v2) * 0.33333334);
         }`
             : ""
         }
-        let fog_sky = fog_evaluate_unified_lit(
+        let sky_h_dir = normalize(vec3f(direction.x, max(direction.y, 0.004), direction.z));
+        let sky_h_rad = atmosphere_sky_radiance_lut(
+          position,
+          sky_h_dir,
+          environment,
+          transmittance,
+          sky_view,
+          lut_sampler
+        ) * environment.sky_luminance_scale;
+        let fog_sky = fog_evaluate_unified_horizon_lit(
           uv,
           origin,
           direction,
@@ -318,6 +327,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
           fog_params.height_range_and_flags.y,
           true,
           sky_fog_cloud_vis,
+          sky_h_rad,
           fog_params,
           environment,
           fog_integrated,
@@ -357,12 +367,22 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
           let v0 = cloud_solar_world(origin + direction * mix(op_far_start, seg_end, 0.15));
           let v1 = cloud_solar_world(origin + direction * mix(op_far_start, seg_end, 0.48));
           let v2 = cloud_solar_world(origin + direction * mix(op_far_start, seg_end, 0.82));
-          op_fog_cloud_vis = mix(0.55, 1.0, (v0 + v1 + v2) * 0.33333334);
+          op_fog_cloud_vis = mix(0.72, 1.0, (v0 + v1 + v2) * 0.33333334);
         }
       }`
           : ""
       }
-      let fog_opt = fog_evaluate_unified_lit(
+      let op_cam_pos = atmosphere_world_to_planet_radius(origin, environment.world_to_unit, environment.bottom_radius);
+      let op_h_dir = normalize(vec3f(direction.x, max(direction.y, 0.004), direction.z));
+      let op_h_rad = atmosphere_sky_radiance_lut(
+        op_cam_pos,
+        op_h_dir,
+        environment,
+        transmittance,
+        sky_view,
+        lut_sampler
+      ) * environment.sky_luminance_scale;
+      let fog_opt = fog_evaluate_unified_horizon_lit(
         uv,
         origin,
         direction,
@@ -370,6 +390,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         opaque_ray_dist,
         false,
         op_fog_cloud_vis,
+        op_h_rad,
         fog_params,
         environment,
         fog_integrated,
@@ -453,9 +474,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     if (!is_sky_px) {
       let sp = camera.view_projection_matrix_inverse * vec4f(ndc, z, 1.0);
       let s_dist = length(sp.xyz / sp.w - origin);
-      // Screen-space crepuscular rays apply across sky, distant silhouettes, and midground colonnades
-      // without bleeding halos onto near foreground occluders.
-      shaft_weight = smoothstep(4.0, 48.0, s_dist);
+      // Screen-space crepuscular rays apply across sky, distant silhouettes, and architectural colonnades
+      // without bleeding halos onto near camera foreground occluders.
+      shaft_weight = smoothstep(2.0, 14.0, s_dist);
     }
     // 4-tap sky-mask bilateral upsample from 1/4-res light shafts to prevent silhouette halos.
     let s_dims = vec2i(textureDimensions(light_shafts_tex));

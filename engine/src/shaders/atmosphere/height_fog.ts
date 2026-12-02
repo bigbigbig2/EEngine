@@ -240,13 +240,15 @@ fn fog_apply_max_opacity(res: FogOpticalResult, fog: FogParameters) -> FogOptica
 }
 
 // Internal analytic dual-layer exponential height fog over [max(t_start, startDistance), t_end]
-// with optional cloud BSM solar visibility modulation (no maxOpacity clamp; caller applies once).
+// with optional cloud BSM solar visibility modulation and directional SkyView horizon radiance
+// (pass horizon_sky_radiance.x < 0.0 to use pure isotropic SkyIrradiance only).
 fn fog_eval_analytic_height_raw(
   origin_world: vec3f,
   dir_world: vec3f,
   t_start: f32,
   t_end: f32,
   sun_cloud_vis: f32,
+  horizon_sky_radiance: vec3f,
   fog: FogParameters,
   env: PhysicalEnvironmentParameters,
   trans_lut: texture_2d<f32>,
@@ -302,15 +304,16 @@ fn fog_eval_analytic_height_raw(
   let sample_world = origin_world + dir_world * t_mid;
   let sun_dir = normalize(env.sun_direction_world);
 
-  var in_light = vec3f(0.0);
+  var direct_light = vec3f(0.0);
   if ((fog.control_and_counts.x & FOG_FLAG_SOLAR_BIT) != 0u && env.solar_disabled == 0u && sun_cloud_vis > 1e-5) {
     let sun_irr = atmosphere_sun_irradiance(sample_world, env, trans_lut, lut_sampler);
     let cos_theta = dot(dir_world, sun_dir);
     let phase = fog_solar_phase(cos_theta, fog.primary_scattering_g.w, fog.inscatter_exp_and_filter.x, true);
-    in_light += sun_irr * fog.inscatter_color_and_max_opacity.rgb * (phase * sun_cloud_vis);
+    direct_light = sun_irr * fog.inscatter_color_and_max_opacity.rgb * (phase * sun_cloud_vis);
   }
 
   // Indirect hemisphere sky light via Hillaire SkyIrradiance LUT (64x16).
+  var ambient_light = vec3f(0.0);
   let sky_weight = fog.lightning_flash_and_sky.w;
   if (sky_weight > 0.0) {
     let planet = atmosphere_world_to_planet_radius(sample_world, env.world_to_unit, env.bottom_radius);
@@ -324,7 +327,22 @@ fn fog_eval_analytic_height_raw(
     let sky_irr = textureSampleLevel(sky_irr_lut, lut_sampler, irr_uv, 0.0).rgb *
       ATMOSPHERE_SKY_RADIANCE_TO_LUMINANCE * ATMOSPHERE_LUMINANCE_SCALE;
     // Exact upper-hemisphere isotropic sky in-scattering: integral_{2pi} (L_sky / 4pi) dw = L_sky / 2 = E_sky / (2pi).
-    in_light += (sky_irr * FOG_INV_2PI + env.night_airglow) * env.sky_luminance_scale * sky_weight;
+    ambient_light = (sky_irr * FOG_INV_2PI + env.night_airglow) * env.sky_luminance_scale * sky_weight;
+  }
+
+  var in_light = direct_light + ambient_light;
+
+  // Far-distance directional SkyView horizon fusion (matching UE5 ExponentialHeightFog & WickedEngine fogHF):
+  // anchored cleanly at eff_start (strictly 0 at the Froxel boundary so 0 seam exists at any froxelMaxDistance),
+  // ramping smoothly by both distance and optical thickness so opaque ground mist and distant horizon haze
+  // melt seamlessly into the directional SkyView horizon glow with zero dark band at sunrise/dusk.
+  if (horizon_sky_radiance.x >= 0.0 && sky_weight > 0.0) {
+    let far_opacity = clamp(1.0 - dot(transmittance, vec3f(0.33333334)), 0.0, 1.0);
+    let dist_ramp = smoothstep(eff_start, eff_start + 1600.0, t_end);
+    let optical_ramp = smoothstep(0.15, 0.78, far_opacity) * smoothstep(eff_start, eff_start + 450.0, t_end);
+    let horizon_blend = max(dist_ramp, optical_ramp) * clamp(sky_weight, 0.0, 1.0);
+    let target_horizon = horizon_sky_radiance / max(albedo, vec3f(0.25)) + direct_light * 0.15;
+    in_light = mix(in_light, target_horizon, horizon_blend);
   }
 
   // W6 lightning flash slot (0 when inactive).
@@ -353,6 +371,7 @@ fn fog_eval_analytic_height(
     t_start,
     t_end,
     1.0,
+    vec3f(-1.0),
     fog,
     env,
     trans_lut,
@@ -393,11 +412,9 @@ fn fog_sample_froxel(
   return FogOpticalResult(inscattering, vec3f(t_scalar));
 }
 
-// Unified three-segment fog composition with optional far cloud BSM shadow modulation,
-// enforcing exact Anchor A3 (zero double-counting across screen center AND FOV corners):
-// - [0, froxel_far / cos_view]: 1x hardware trilinear Froxel lookup (when Froxel enabled)
-// - [froxel_far / cos_view, dist]: closed-form dual-layer exponential height fog (or [0, dist] when Froxel off)
-fn fog_evaluate_unified_lit(
+// Unified three-segment fog composition with optional far cloud BSM shadow modulation
+// and directional SkyView horizon radiance fusion (pass horizon_sky_radiance.x < 0.0 to disable).
+fn fog_evaluate_unified_horizon_lit(
   screen_uv: vec2f,
   origin_world: vec3f,
   dir_world: vec3f,
@@ -405,6 +422,7 @@ fn fog_evaluate_unified_lit(
   ray_distance: f32,
   is_sky: bool,
   sun_cloud_vis: f32,
+  horizon_sky_radiance: vec3f,
   fog: FogParameters,
   env: PhysicalEnvironmentParameters,
   integrated_tex: texture_3d<f32>,
@@ -437,6 +455,7 @@ fn fog_evaluate_unified_lit(
       far_start,
       far_end,
       sun_cloud_vis,
+      horizon_sky_radiance,
       fog,
       env,
       trans_lut,
@@ -451,6 +470,39 @@ fn fog_evaluate_unified_lit(
     near_opt.transmittance * far_opt.transmittance
   );
   return fog_apply_max_opacity(composed, fog);
+}
+
+fn fog_evaluate_unified_lit(
+  screen_uv: vec2f,
+  origin_world: vec3f,
+  dir_world: vec3f,
+  linear_depth: f32,
+  ray_distance: f32,
+  is_sky: bool,
+  sun_cloud_vis: f32,
+  fog: FogParameters,
+  env: PhysicalEnvironmentParameters,
+  integrated_tex: texture_3d<f32>,
+  trans_lut: texture_2d<f32>,
+  sky_irr_lut: texture_2d<f32>,
+  lut_sampler: sampler
+) -> FogOpticalResult {
+  return fog_evaluate_unified_horizon_lit(
+    screen_uv,
+    origin_world,
+    dir_world,
+    linear_depth,
+    ray_distance,
+    is_sky,
+    sun_cloud_vis,
+    vec3f(-1.0),
+    fog,
+    env,
+    integrated_tex,
+    trans_lut,
+    sky_irr_lut,
+    lut_sampler
+  );
 }
 
 fn fog_evaluate_unified(

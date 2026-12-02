@@ -140,10 +140,14 @@ fn main(@builtin(global_invocation_id) tid: vec3u) {
     endpoint_km = dist_m * 0.001;
   }
 
-  // Spatio-temporal blue noise march jitter removes volumetric slice banding.
+  // Cycle-locked spatio-temporal blue noise march jitter:
+  // Keeps all Bayer sub-pixels within the same 2x2 cycle on the same spatial STBN slice
+  // (eliminating inter-phase checkerboard boiling), advancing smoothly across 8 slices per full cycle.
   var jitter_01 = 0.5;
   if (cloud_parameters.march.z > 0.5) {
-    let slice = select(i32(u32(temporal.phase.w) % 64u), 0, cloud_parameters.march.z > 1.5);
+    let cycle_period = max(stride * stride, 1u);
+    let cycle_slice = i32((u32(temporal.phase.w) / cycle_period) % 8u);
+    let slice = select(cycle_slice, 0, cloud_parameters.march.z > 1.5);
     jitter_01 = textureLoad(cloud_stbn, vec2i(resolved_pixel % vec2u(128u)), slice, 0).r;
   }
 
@@ -354,6 +358,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   var reproj_valid = false;
   var hist_r = spatial_fallback;
   var hist_d = cur_d;
+  var motion_px = 100.0;
 
   if (prev_clip.w > 1e-4) {
     let prev_jitter = prev_camera.projection_matrix[2].xy;
@@ -362,6 +367,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       // 5-tap Catmull-Rom bicubic history sampling (zero bilinear blur accumulation!)
       hist_r = cloud_sample_catmull_rom(prev_radiance, linear_sampler, prev_uv);
       hist_d = textureSampleLevel(prev_depth, linear_sampler, prev_uv, 0.0);
+      motion_px = length((prev_uv - uv) * vec2f(dims));
 
       // 1-tap HZB endpoint check for mountain/building disocclusion rejection
       let min_z = cloud_sample_farthest_reverse_z(
@@ -383,15 +389,21 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     }
   }
 
-  let gamma = select(select(1.45, 1.25, is_active), 1.05, stride <= 1u);
-  let min_c = max(hard_min, mean - sigma * gamma);
-  let max_c = min(hard_max, mean + sigma * gamma);
+  // Motion-adaptive variance clipping & temporal blending:
+  // - Stationary / slow camera: wide AABB pad + gentle 10-14% blend eliminates 2x2 Bayer boiling & STBN shimmer.
+  // - Fast camera pan/rotation: tight Playdead clipAABB (gamma -> 1.15) + responsive blend prevents ghosting.
+  let motion_t = smoothstep(0.35, 3.0, motion_px);
+  let gamma = select(mix(3.2, 1.25, motion_t), mix(2.2, 1.1, motion_t), stride <= 1u);
+  let pad = sigma * mix(0.65, 0.0, motion_t);
+  let min_c = max(hard_min - pad, mean - sigma * gamma);
+  let max_c = min(hard_max + pad, mean + sigma * gamma);
   let clipped_hist = cloud_clip_aabb(clamp(mean, min_c, max_c), hist_r, min_c, max_c);
 
   if (stride <= 1u) {
     // Quality full-rate mode (Takram temporalAntialiasing)
     if (reproj_valid) {
-      let blended = mix(clipped_hist, cur_r, 0.18);
+      let alpha = mix(0.10, 0.28, motion_t);
+      let blended = mix(clipped_hist, cur_r, alpha);
       textureStore(out_radiance, pixel, vec4f(max(blended.rgb, vec3f(0.0)), clamp(blended.a, 0.0, 1.0)));
       textureStore(out_depth, pixel, cur_d);
     } else {
@@ -399,9 +411,10 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       textureStore(out_depth, pixel, cur_d);
     }
   } else if (is_active) {
-    // Active Bayer sub-pixel: freshly raymarched sample anchors detail while stabilizing STBN jitter
+    // Active Bayer sub-pixel: freshly raymarched sample blended smoothly to kill STBN boil
     if (reproj_valid) {
-      let blended = mix(clipped_hist, cur_r, 0.35);
+      let alpha = mix(0.14, 0.40, motion_t);
+      let blended = mix(clipped_hist, cur_r, alpha);
       textureStore(out_radiance, pixel, vec4f(max(blended.rgb, vec3f(0.0)), clamp(blended.a, 0.0, 1.0)));
       textureStore(out_depth, pixel, cur_d);
     } else {
@@ -409,9 +422,10 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       textureStore(out_depth, pixel, cur_d);
     }
   } else {
-    // Inactive Bayer sub-pixel: Catmull-Rom + 3x3 variance-clipped history or clean spatial fallback
+    // Inactive Bayer sub-pixel: preserve steady pixel history cleanly, tighten clip only under motion
     if (reproj_valid) {
-      textureStore(out_radiance, pixel, vec4f(max(clipped_hist.rgb, vec3f(0.0)), clamp(clipped_hist.a, 0.0, 1.0)));
+      let out_r = mix(hist_r, clipped_hist, mix(0.20, 1.0, motion_t));
+      textureStore(out_radiance, pixel, vec4f(max(out_r.rgb, vec3f(0.0)), clamp(out_r.a, 0.0, 1.0)));
       textureStore(out_depth, pixel, hist_d);
     } else {
       textureStore(out_radiance, pixel, vec4f(max(spatial_fallback.rgb, vec3f(0.0)), clamp(spatial_fallback.a, 0.0, 1.0)));

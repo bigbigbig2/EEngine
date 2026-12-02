@@ -660,9 +660,10 @@ export class CloudResources {
           return l > 1e-4 ? [weather.wind[0] / l, weather.wind[1] / l] : [1, 0];
         })();
 
-    // Quantize wind advection for BSM cache reuse (~20 m) so steady scenes avoid redundant BSM dispatches.
-    const qAdvX = Math.round(windAdvectXZ[0] / 20);
-    const qAdvZ = Math.round(windAdvectXZ[1] / 20);
+    // Fine 4 m wind advection quantization prevents visible 20 m shadow step jumps while
+    // keeping steady windless frames at zero redundant BSM dispatches.
+    const qAdvX = Math.round(windAdvectXZ[0] / 4);
+    const qAdvZ = Math.round(windAdvectXZ[1] / 4);
     const optical = resolveAtmosphereOpticalProfile(snapshot);
     const celestial = snapshot.celestial;
 
@@ -770,13 +771,14 @@ export class CloudResources {
 
     const spec = resolveCloudGridSpec(weather);
     const bsmView = bsmTexture.createView({ dimension: "2d-array" });
+    // Only invalidate temporal history on structural grid/projection switches (quality/divisor/stride/field),
+    // NEVER on smooth sun motion, time-of-day cycling, or slider edits (eliminates strobe jitter!).
     const historyKey = JSON.stringify([
-      weather.revision,
       weather.quality,
-      snapshot.sunDirectionWorld,
-      snapshot.solarEnabled,
-      celestial?.moonIntensity ?? 0,
+      spec.viewDivisor,
+      spec.viewPhaseStride,
       snapshot.worldToUnit,
+      weather.field !== null,
     ]);
 
     const selection: CloudSelection = {

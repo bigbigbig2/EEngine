@@ -392,7 +392,14 @@ export function packCloudParameters(
   // 11: light_z (w = WickedEngine ambientGroundMultiplier)
   data.set([lz[0], lz[1], lz[2], ambientGroundMult], 44);
   // 12: cascade0_anchor (w = BSM extinction scale)
-  data.set([c0[0], c0[1], c0[2], 1.0], 48);
+  // At extreme grazing solar elevation (< 14 deg), a sun ray traverses 20-30 km horizontally
+  // through the cloud shell; smoothly soften BSM extinction so distant horizon clouds do not
+  // pitch sunrise/sunset into total blackout while preserving 100% full BSM contrast above 14 deg.
+  const sunElevSin = sun[1] ?? 1;
+  const bsmGrazingT = Math.max(0, Math.min(1, (sunElevSin - 0.03) / (0.24 - 0.03)));
+  const bsmGrazingSmooth = bsmGrazingT * bsmGrazingT * (3 - 2 * bsmGrazingT);
+  const bsmExtinctionScale = 0.1 + 0.9 * bsmGrazingSmooth;
+  data.set([c0[0], c0[1], c0[2], bsmExtinctionScale], 48);
   // 13: cascade1_anchor (w = groundBounceScale)
   data.set([c1[0], c1[1], c1[2], weather.groundBounceScale], 52);
   // 14: ambient_and_moon

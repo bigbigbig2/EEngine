@@ -51,16 +51,16 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 
   let uv = (vec2f(id.xy) + 0.5) / vec2f(out_dims);
   // Couple with live volumetric cloud transmittance (cloud_l.a = 1.0 open sky, 0.0 opaque cloud deck)
-  // so genuine gaps between cloud banks carve sunlit crepuscular shafts.
+  // using a crisp gap mask so distinct breaks between clouds and architecture carve crepuscular beams.
   let cloud_trans = clamp(textureSampleLevel(cloud_luminance, linear_sampler, uv, 0.0).a, 0.0, 1.0);
-  let open_sky = sky_hits * pow(cloud_trans, 1.25);
+  let open_sky = sky_hits * smoothstep(0.04, 0.65, cloud_trans);
 
   let aspect = f32(out_dims.x) / max(f32(out_dims.y), 1.0);
   let delta = (uv - shafts.sun_uv_fade_intensity.xy) * vec2f(aspect, 1.0);
   let dist2 = dot(delta, delta);
-  // Strictly monotonic solar-corona Mie falloff (no ring/halo bump) so silhouettes and cloud breaks
-  // carve crisp crepuscular rays across the horizon without illuminating a flat disc.
-  let radial_falloff = exp(-dist2 * 12.0) * 0.72 + exp(-dist2 * 2.8) * 0.28;
+  // Broad, gentle solar-cone falloff (no tight hot circular blob stamped on the solar disk)
+  // so radial marching produces elongated crepuscular rays instead of a fuzzy orb around the sun.
+  let radial_falloff = exp(-dist2 * 2.4) * 0.55 + exp(-dist2 * 0.9) * 0.45;
   let energy = shafts.solar_color_enabled.rgb * (open_sky * radial_falloff * shafts.sun_uv_fade_intensity.z);
   textureStore(output_occlusion, id.xy, vec4f(clamp(energy, vec3f(0.0), vec3f(65000.0)), sky_hits));
 }

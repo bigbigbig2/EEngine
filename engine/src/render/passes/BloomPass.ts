@@ -27,10 +27,25 @@ fn load_clamped(tex: texture_2d<f32>, p: vec2i) -> vec3f {
   return textureLoad(tex, clamp(p, vec2i(0), d - vec2i(1)), 0).rgb;
 }
 
-fn bright(c: vec3f) -> vec3f {
-  // Filament bloomDownsample2x: threshold after filtering, in scene units.
-  let p = max(pre_exposure[0], 1e-6);
-  return max(c / p - vec3f(1.0), vec3f(0.0)) * p;
+fn bright_sample(c: vec3f, p: f32) -> vec3f {
+  // Smooth luma-preserving firefly compression in scene units before downsampling:
+  // preserves exact linear threshold for normal emissives (<= 3x white) while preventing
+  // 50,000-radiance physical solar disk pixels from exploding across all 9 bloom mips.
+  let s = max(c / p, vec3f(0.0));
+  let l = dot(s, vec3f(0.2126, 0.7152, 0.0722));
+  if (l <= 1.0) {
+    return vec3f(0.0);
+  }
+  const KNEE: f32 = 2.5;
+  const CAP: f32 = 5.2;
+  var mapped = s;
+  if (l > KNEE) {
+    let over = l - KNEE;
+    let span = CAP - KNEE;
+    let soft_l = KNEE + (over * span) / (over + span);
+    mapped = s * (soft_l / max(l, 1e-6));
+  }
+  return max(mapped - vec3f(1.0), vec3f(0.0)) * p;
 }
 
 @compute @workgroup_size(8, 8)
@@ -39,15 +54,17 @@ fn extract(@builtin(global_invocation_id) id: vec3u) {
     return;
   }
   let p = vec2i(id.xy) * 2;
+  let pre = max(pre_exposure[0], 1e-6);
   var c = vec3f(0.0);
-  // Four bilinear Gaussian samples expand to this separable 4x4 kernel.
+  // Four bilinear Gaussian samples expand to this separable 4x4 kernel;
+  // per-tap firefly compression prevents single sun pixels from flooding the 4x4 footprint.
   let weights = array<f32, 4>(1.0, 3.0, 3.0, 1.0);
   for (var y = 0; y < 4; y++) {
     for (var x = 0; x < 4; x++) {
-      c += weights[x] * weights[y] * load_clamped(source, p + vec2i(x - 1, y - 1));
+      c += weights[x] * weights[y] * bright_sample(load_clamped(source, p + vec2i(x - 1, y - 1)), pre);
     }
   }
-  textureStore(output, vec2i(id.xy), vec4f(bright(c / 64.0), 1.0));
+  textureStore(output, vec2i(id.xy), vec4f(c / 64.0, 1.0));
 }
 
 @compute @workgroup_size(8, 8)
