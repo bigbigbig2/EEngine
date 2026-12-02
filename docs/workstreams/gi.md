@@ -13,9 +13,11 @@ verifies:
 
 [设计](../design/eengine-gi-surface-cache-2026-11.md) · [日志](gi-log.md) · [实测](../performance/gi.md) · [现役链路](../domains/shading.md)
 
-## 状态（2026-11-30）
+## 状态（2026-12-02）
 
-- **G7 · 运行时纠错，画质未闭合（2026-12-01）：** SDF 合成队列按当前环窗逐级去除过期、重复页；屏幕照明历史改用同三角形覆盖与深度面，并按实际采集帧的投影重投影。固定曝光的 Sponza 对照确认暗区突亮减少，关闭 GI 的运动误差仍显著更低，折返整体误差未改善。保留已验证的正确性修复；不重 Cook，不再凭总图调阈值。见日志及 `.local/validation/gi/g7-runtime-fix/`。
+- **G7 · 画质与硬门闭合（2026-12-02）：** 在 RTX 2060 SUPER 上完成四项根因治本——① 移除 Pass 3A 跨方向 3×3 方差截断、提升 Pass 2A SDF 交接净空与 Pass 3E `GiBrickSh6` 暗廊 64× 定点精度、Pass 2B2 换光首段跳过旧 `prevLit`；② [gi_surface_cache.ts](../../engine/src/shaders/gi/gi_surface_cache.ts) `gi_surface_cache_decay` 升级为三级优先级分区队列（消除全场景 `needsWarmup` 饿死 `isPending / queried`，`+64` 帧 `pending` 由 `3,753 → 252`）；③ 修复 [native_surface.ts](../../engine/src/shaders/native/native_surface.ts) `ring9` 越界与 Pass 5A/NativeSurface 掠射垂帘兜底（中庭垂帘/柱头 `gi-diffuse` 品红降至 `0.00011%`）；④ [sssr_temporal.ts](../../engine/src/shaders/sssr/sssr_temporal.ts) 粗糙面 1-spp 火萤抑制与 [gi_rough_specular.ts](../../engine/src/shaders/gi/gi_rough_specular.ts) 紧深度门控。1080p `gi-g2-sponza` 全门通过（3 机位 **`0` 黑块**、阴影比 `4.17× / 1.81× / 1.08×`、Static CV **`0.0459`** / Dolly **`0.0191`** / Pan **`0.0264`**、换光 `0.065 s / 2.66 s`、240 ABBA `P50 +4.26 ms / P95 +5.12 ms ≤ 6.0 ms`），实景二层走廊移动亮斑下降 `75%–80%`。证据见 `.local/validation/gi/rootcause-fix/final/`。
+
+- **G7 · 运行时纠错（2026-12-01）：** SDF 合成队列按当前环窗逐级去除过期、重复页；屏幕照明历史改用同三角形覆盖与深度面，并按实际采集帧的投影重投影（`2febf440`）。
 
 - **G2 · 画质回归修复：** 已区分几何存在与探针辐亮度就绪；NativeSurface 双线性和八邻域兜底共用深度/法线门，连续缺样的历史会退出。RTX 2060 SUPER 定向画质、Sponza、多 View 与 G4a 回归证据见 `.local/validation/gi/quality-pass/`。本轮不改采样率、公开配置或绑定 17/18/19。
 
@@ -36,7 +38,7 @@ verifies:
 | **G5 · C-WebGPU 动态稳态架构升级** | `8×8` 抖动探针（1/2 棋盘格）+ SH-L1 Ray Guiding + `gi_world_irradiance` 去遮挡兜底 + 独立像素级时空降噪（[设计 §6.7](../design/eengine-gi-surface-cache-2026-11.md#67-g5--c-webgpu-动态稳态架构升级详细设计)） | [G5 卡](#g5c-webgpu-动态稳态架构升级)（已演进为 G6 路线 A） | `8cd9e53f` | `8cd9e53f` |
 | **G6-P · 8×8 八面体方向域屏幕探针与表面缓存降噪** | `16×16` 探针 + `8×8` 半球八面体方向缓存 + 零萤火虫优先刷新 + 共享内存视差方向域复用直接积分 SH-L1（删 64 px À-Trous）+ `GiSurfaceCache` 多反弹降噪（[设计 §6.8.1](../design/eengine-gi-surface-cache-2026-11.md#681-g6-p阶段-1--88-八面体方向域屏幕探针与表面缓存降噪)） | [G6-P 卡](#g6-p88-八面体方向域屏幕探针与表面缓存降噪)（✅ 已通过，由 `G6-W` 完成 6 ms 性能收口） | [日志 2026-12-01](gi-log.md#2026-12-01--g6-p-阶段-1-落地与真机标定88-八面体方向域屏幕探针--表面缓存方差治本) | 本提交 |
 | **G6-W · 稀疏世界辐亮度缓存（WRC）+ 短程截断** | 2 级 `12×6×12` 环形世界方向探针（`0.972 MiB`）+ Pass 2B1 `R_near = 8.5 m` 远场 O(1) WRC 查表 + `8 spp` / Pass 3C/3D 共面探针空域滤波 / R2 QMC / SDF 稳态限幅 + 3-tap 重心上采样（[设计 §6.8.2](../design/eengine-gi-surface-cache-2026-11.md#682-g6-w阶段-2--稀疏世界辐亮度缓存-wrc-与-1080p-6-ms-性能收口2026-12-01-实机闭合)） | [G6-W 卡](#g6-w稀疏世界辐亮度缓存wrc与短程截断)（✅ 全门通过，1080p Sponza P50 `4.77 ms` / P95 `5.48 ms ≤ 6.0 ms`，CV `0.0376`，换光 `0.642 s`） | [日志 2026-12-01](gi-log.md#2026-12-01--g6-w-阶段-2-落地与-1080p-6-ms-全门闭合稀疏世界辐亮度缓存-wrc--全链路收口) | `c87b3862` + 本提交 |
-| **G7 · 细长折角孤岛与移动态漏光根治** | 6 轴分面世界砖 `GiBrickSh6`（`24×12×24×6`）+ 孤立折角防脉冲 + 双阶段安全射线起点 / Fine SDF 视锥优先滚动 / WRC `8.5 m` 紧门控 + 镜面天空泄漏封堵（[设计 §6.9](../design/eengine-gi-surface-cache-2026-11.md#69-g7--细长折角孤岛与移动态漏光根治架构重构详细设计)） | [G7 卡](#g7细长折角孤岛与移动态漏光根治架构重构)（运行时纠错已验证，画质未闭合） | `.local/validation/gi/g7-runtime-fix/` | 未提交 |
+| **G7 · 细长折角孤岛与移动态漏光根治** | 6 轴分面世界砖 `GiBrickSh6`（`24×12×24×6`）+ 孤立折角防脉冲 + 双阶段安全射线起点 / Fine SDF 视锥优先滚动 / WRC `8.5 m` 紧门控 + 镜面天空泄漏封堵 + 表面缓存三级优先队列与掠射/火萤治本（[设计 §6.9](../design/eengine-gi-surface-cache-2026-11.md#69-g7--细长折角孤岛与移动态漏光根治架构重构详细设计)） | [G7 卡](#g7细长折角孤岛与移动态漏光根治架构重构)（✅ 全门通过，3 机位 0 黑块、CV `0.0459`、Dolly `0.0191` / Pan `0.0264`、P95 `5.12 ms ≤ 6.0 ms`） | `.local/validation/gi/rootcause-fix/final/` | `2febf440` + 本提交 |
 | **G4a · 粗糙镜面兜底** | SSSR miss 三段式路由（`r < 0.25` 保留 / `[0.25, 0.60)` Compact Indirect World SDF / `r ≥ 0.60` Probe SH-L1）（[设计 §6.5](../design/eengine-gi-surface-cache-2026-11.md#65-g4--镜面与资格方向级设计)）；G4b–G4e 待硬件/资产 | [G4a 卡](#g4a粗糙镜面兜底)（✅ 已通过） | `.local/validation/gi/final_fix/` | `93a667d9` + 本提交 |
 
 **跨模块锚点**（[设计 §6.3](../design/eengine-gi-surface-cache-2026-11.md#63-跨模块锚点g1-定下后续模块不得改)）：A1 变化源分开判定、A2 World 只有 trace / radiance 两个入口、A3 三态语义、A4 cell 键不变字段只追加、A5 每 serial 一次 World 且无 CPU 回读、A6 绑定 17/18/19 在 G2 定稿、A7 每阶段有界、A8 实例三类。G1/G2 施工中不得违反；任何卡想改锚点先停问。

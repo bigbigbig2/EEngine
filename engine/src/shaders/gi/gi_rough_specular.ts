@@ -217,12 +217,12 @@ fn gi_rough_spec_classify(@builtin(global_invocation_id) id: vec3u) {
         let pm = textureLoad(gi_rs_probe_meta, at, 0);
         if pm.a <= 0.0 || pm.b <= 0.0 { continue; }
         let rel = abs(pm.b - viewDepth) / max(viewDepth, 1e-3);
-        if rel > 0.15 { continue; }
+        if rel >= 0.06 { continue; }
         let pN = gi_rough_oct_decode(pm.xy);
         let nDot = dot(pN, normal);
         if nDot < 0.65 { continue; }
         let bilin = select(1.0 - pFrac.x, pFrac.x, px == 1) * select(1.0 - pFrac.y, pFrac.y, py == 1);
-        let w = max(bilin, 0.01) * exp(-rel * 20.0) * pow(nDot, 4.0);
+        let w = max(bilin, 0.01) * smoothstep(0.06, 0.01, rel) * exp(-rel * 28.0) * pow(nDot, 4.0);
         if w < 1e-4 { continue; }
         let r0 = textureLoad(gi_rs_probe_sh0, at, 0);
         let r1 = textureLoad(gi_rs_probe_sh1, at, 0);
@@ -359,6 +359,10 @@ fn gi_rough_spec_trace(@builtin(global_invocation_id) id: vec3u) {
   if !ok { return; }
 
   let px = vec2i(i32(item.packedPixel & 0xffffu), i32(item.packedPixel >> 16u));
+  let rayLum = dot(rad709, vec3f(0.2126, 0.7152, 0.0722));
+  if rayLum > 24.0 {
+    rad709 *= 24.0 / rayLum;
+  }
   let exposure = max(gi_rs_exposure[0], 1e-6);
   let rad2020 = clamp(eengine_linear_rec709_to_rec2020(rad709) * exposure * itemConf, vec3f(0.0), vec3f(65504.0));
   if !all(rad2020 == rad2020) || !(itemConf > 0.0) { return; }

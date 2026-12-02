@@ -95,32 +95,53 @@ fn main(@builtin(global_invocation_id) id: vec3u,
   var accepted = false;
   var reason = 1u;
   if (guide.w >= 0.0) {
-    var mean = vec3f(0.0);
-    var second = vec3f(0.0);
-    var total = 0.0;
+    var other_mean = vec3f(0.0);
+    var other_second = vec3f(0.0);
+    var other_total = 0.0;
     // Fixed 3x3 moments; incompatible surfaces never enlarge the color box.
     for (var y = 0u; y < 3u; y++) {
       for (var x = 0u; x < 3u; x++) {
+        if (x == 1u && y == 1u) {
+          continue;
+        }
         let other_pixel = sssr_work_clamp(pixel + vec2i(i32(x), i32(y)) - vec2i(1));
         let other = work_surface[sssr_work_index(vec2u(other_pixel))];
         let other_guide = sssr_work_guide(other);
         if (all(sssr_work_identity(other) == sssr_work_identity(surface)) && other_guide.w >= 0.0 &&
             dot(sssr_normalize(guide.xyz), sssr_normalize(other_guide.xyz)) > 0.9) {
           let value = halo[(id.y % 8u + y) * 10u + id.x % 8u + x].rgb;
-          mean += value;
-          second += value * value;
-          total += 1.0;
+          other_mean += value;
+          other_second += value * value;
+          other_total += 1.0;
         }
       }
     }
-    mean /= max(total, 1.0);
-    let deviation = sqrt(max(second / max(total, 1.0) - mean * mean, vec3f(0.0)));
+    // Suppress isolated 1-spp GGX / G4a fireflies on rough surfaces (r >= 0.25, guide.w >= 0.0625)
+    // before both temporal blending and disocclusion passthrough, leaving smooth mirrors untouched.
+    var cur_rgb = current.rgb;
+    let rough_clamp = smoothstep(0.0625, 0.16, guide.w);
+    if (rough_clamp > 0.0 && other_total >= 3.0) {
+      let nbr_mean = other_mean / other_total;
+      let nbr_dev = sqrt(max(other_second / other_total - nbr_mean * nbr_mean, vec3f(0.0)));
+      let cur_luma = sssr_luma(cur_rgb);
+      let nbr_luma = sssr_luma(nbr_mean);
+      let nbr_dev_luma = sssr_luma(nbr_dev);
+      let firefly_cap = max(nbr_luma + 3.0 * nbr_dev_luma, nbr_luma * 4.0) + 0.0002 * current_exposure[0];
+      if (cur_luma > firefly_cap) {
+        cur_rgb *= mix(1.0, firefly_cap / max(cur_luma, 1e-10), rough_clamp);
+      }
+    }
+    result = cur_rgb;
+    let total = other_total + 1.0;
+    let mean = (other_mean + cur_rgb) / total;
+    let second = other_second + cur_rgb * cur_rgb;
+    let deviation = sqrt(max(second / total - mean * mean, vec3f(0.0)));
     let full_pixel = vec2i(sssr_work_pixel(surface));
     let uv = sssr_uv(full_pixel);
     let response = textureLoad(temporal_response, full_pixel, 0);
     let disoccluded = response.y < 0.5;
     let reset = (u32(round(response.w * 255.0)) & 16u) != 0u;
-    let luminance = sssr_luma(current.rgb);
+    let luminance = sssr_luma(cur_rgb);
     let moment = luminance / (1.0 + luminance);
     stats = vec4f(1.0, 1.0, moment, moment * moment);
     reason = select(2u, 3u, reset);
@@ -152,7 +173,7 @@ fn main(@builtin(global_invocation_id) id: vec3u,
         let history_weight = min(1.0 - 1.0 / count, 0.8 + 0.18 * frame.settings.z);
         let extent = 2.0 * deviation + abs(mean) * 0.02 + vec3f(0.0001 * current_exposure[0]);
         let clipped = clamp(selected.color, mean - extent, mean + extent);
-        result = mix(current.rgb, clipped, history_weight);
+        result = mix(cur_rgb, clipped, history_weight);
         // Premultiplied color and its confidence share one history weight.
         confidence = mix(confidence, selected.confidence, history_weight);
         let moments = mix(vec2f(moment, moment * moment), selected.statistics.zw, history_weight);
