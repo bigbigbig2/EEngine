@@ -23,7 +23,7 @@ verifies:
 ## 2. 工作线
 
 - [GI](workstreams/gi.md) · [屏幕 probe + 表面缓存设计](design/eengine-gi-surface-cache-2026-11.md) · [日志](workstreams/gi-log.md)
-- [植被执行计划](workstreams/vegetation.md) · [实例层级植被设计](design/eengine-vegetation-instance-hierarchy-2026-11.md) · [日志](workstreams/vegetation-log.md)
+- [植被执行计划](workstreams/vegetation.md) · [通用实时植被系统设计](design/eengine-vegetation-system-2026-12.md) · [日志](workstreams/vegetation-log.md)
 - [材质 PSO 冷编译](workstreams/pso-cold-compile.md) · [日志](workstreams/pso-cold-compile-log.md)
 - [虚拟几何流送](workstreams/geometry-streaming-convergence.md) · [设计](design/eengine-geometry-streaming-convergence-2026-11.md)
 - [View Geometry 遍历容量](workstreams/view-geometry-capacity.md)

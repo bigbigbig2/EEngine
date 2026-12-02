@@ -18,7 +18,7 @@ verifies:
 
 ## 2026-11-27：路线重选——实例层级 + 树分档 + 地被交接
 
-- **决定**（用户确认）：瓶颈是作者实例数（树零件 1,190,538 + 地被 877,652），不是单株三角数。新设计 [实例层级植被设计](../design/eengine-vegetation-instance-hierarchy-2026-11.md)，工作线重写为 A–E 五个大模块。
+- **决定**（用户确认）：瓶颈是作者实例数（树零件 1,190,538 + 地被 877,652），不是单株三角数。新设计 [归档实例层级植被设计](../history/design/eengine-vegetation-instance-hierarchy-2026-11.md)，工作线重写为 A–E 五个大模块。
 - **否决依据（均为推算，未新跑 GPU）**：每原型整网格合并存储约 24 倍（6,134 万 vs 259 万三角）；单株减面、tile 合并、卡片簇沿用 V0/V0b 证据；体素作 impostor 的后备。
 - **推算**：组 256 视锥剔除后 dense-forest 快照实例约 70.6 万（逐个视锥内 54.7 万，组粒度保守）；树分档 B1 每帧零件根约 4.2 万、退路 B2 约 34 万；地被 30 m 接管后近处约 4.6 万。脚本在 `.local/validation/vegetation-redesign-20261127/`（只读）。
 - **推进纪律**：每模块先按源码出成本卡与上限，实测偏差 > 15% 先查推算；不以实验探索方向。
@@ -27,7 +27,7 @@ verifies:
 
 ## 2026-11-27：模块 A 设计源码复核（只改设计，未开工）
 
-- **起因**：用户要求核对 A 是否“已完成、是否核对过源码”。结论：A 只有设计、没有代码；逐行复核后修正 3 处错误、补 4 处缺口，已写入[设计](../design/eengine-vegetation-instance-hierarchy-2026-11.md) 2.1–2.6、4.1–4.12 和[工作线卡 A](vegetation.md#a-设计复核结论)。
+- **起因**：用户要求核对 A 是否“已完成、是否核对过源码”。结论：A 只有设计、没有代码；逐行复核后修正 3 处错误、补 4 处缺口，已写入[归档设计](../history/design/eengine-vegetation-instance-hierarchy-2026-11.md) 2.1–2.6、4.1–4.12。
 - **错误 1（FrameGraph 环）**：新版本写者依赖上一版本全部读者（`FrameGraph.ts:1117-1125`）。光视图若写 `frameInstances` 而 NativeSurface 等仍读 v1，会形成 光视图 → atlas → NativeSurface → 光视图 的环。改为按“是否传递依赖光视图”逐个分类读者：`FrameProgramLowering.ts:256`、`:442` 留 v1；`:604`、`:859`、`:1281` 改 v2；`:270`、`:918`、`:1337`、`:1716` 待 A-Q5。
 - **错误 2（`object_to_clip` 消费者写错）**：实际消费者是 packet 微剔除、主光栅、重心系数、Surface 补全、恢复路径 HZB；光视图不光栅、无 HZB，VSM 只读 `current_object_to_world`。结论（补写安全）不变，理由改正；补写绑主相机以保证记录逐字节一致；A-Q4 关闭。
 - **错误 3（组不跨页）**：种子页按计划输入下标切（`GeometryTraversalPlanPages.ts:46-49`），计划输入跳过 `GeometryPending` 行，页边界与序号对不齐。**否决“按组区间拷贝种子”**，改为 `selectBatches` 内按槽位图逐种子过滤。
@@ -39,7 +39,7 @@ verifies:
 
 ## 2026-11-27：模块 B 设计（写透到可审批，未开工）
 
-- **选定路线 1（待审批）**：树根成为实例行；每帧树 pass 只用主相机距离算 `err_px = E_sw·H/(2·tan(fov/2)·max(d−r,near))`，带迟滞 h；在 A 的逐实例剔除中、读 96 B 源记录前，按槽位→树查档位谓词；所有 View 读同一份档位状态；切档的树产出 VSM `CasterDamage`，脏页 pass 每帧运行。写入[设计](../design/eengine-vegetation-instance-hierarchy-2026-11.md) §5（5.1–5.12），同步 §3、§9、§10 和[工作线卡 B](vegetation.md#b树分档)。
+- **选定路线 1（待审批）**：树根成为实例行；每帧树 pass 只用主相机距离算 `err_px = E_sw·H/(2·tan(fov/2)·max(d−r,near))`，带迟滞 h；在 A 的逐实例剔除中、读 96 B 源记录前，按槽位→树查档位谓词；所有 View 读同一份档位状态；切档的树产出 VSM `CasterDamage`，脏页 pass 每帧运行。写入[归档设计](../history/design/eengine-vegetation-instance-hierarchy-2026-11.md) §5（5.1–5.12），同步 §3、§9、§10。
 - **否决路线 2（PART_REF）**：快照不省；阴影按页 texel 判档，多 View 档位不一致；会复活退休链。
 - **路线 3（零件↔impostor）**：不选，保留为 B-Q5 不通过时的后备。
 - **否决 EINS0002 加列**：8.3 MB，且涉及 5 处读写方。推荐场景树表 + cell-product-v2 run 段（≤ 1.6 MB），作为 B-Q1 提交审批。
@@ -88,3 +88,11 @@ verifies:
     - `m3-virtual-geometry-culling`、`vsm-local-invalidation`（4,580 断言含 `receiverDepthDebt`）、`vsm-resident-raster`（`clipDistances` 开/关）、`vsm-n3`：全部 PASS。
   - Bistro 1080p 基线参考（首轮采集 `.local/validation/phase1-bistro-precull/summary.json`、`bistro-1080p.png`）：VSM 开、GI 关，0 console/page/GPU 错误，`nativeScopeSumMs` P50 **12.06 ms** / P95 **12.58 ms**，scope 245 P50 **0.131 ms**。
   - 未运行项：按协作规则未运行全库 `npm test`；旧 oracle `vsm-bias` 因既有的 `vsm_sample_page` 符号移除失败，与本次改动无关。
+  - **提交**：`ad7efeb3`（16 个文件）。
+
+## 2026-12-03：按 `writing-technical-design` 规范重构通用植被设计与执行工作线
+
+- **改动与取舍**：退役旧百万零件 `AssemblyDag` 设计（归档至 [历史设计](../history/design/eengine-vegetation-instance-hierarchy-2026-11.md)），新建严格对齐仓库设计/工作线模板的 [植被系统设计](../design/eengine-vegetation-system-2026-12.md) 与 [植被工作线](vegetation.md)（共享底座 M1/M4 + 通道 A 非程序化宏观树 M2 + 通道 B 程序化地被 M3 + M5 原版松林标杆验收），引擎与场景彻底解耦；否决 UE 5.7 风格软件体素光栅（WebGPU 缺 64-bit 原子与 Mesh Shader）。
+- **源码级审计补齐的 M1 关键缝合**：逐行核读 Filament `41f996de8f` + WickedEngine `0c97cfcd` 及本仓全 5 处几何消费者，在设计与 M1 卡锁死：① `gi_view_receiver.ts:84`（`0.0001` 深度校验）与 `opaque_directional_light.ts` 同步风位移；② 每实例 `(windStrength, windFlutter)` 打包进全仓闲置 `bounds_max.w`（零新增 buffer）；③ `apply_direct_physical_visible` 独立传 `visibility` 还原着色半影且深影归零；④ `(format.mask & 32u) == 0u` 无顶点色高度退化保根钉地；⑤ `GpuNativeMaterialScene:806` 自动扣槽守住 16 纹理下限 + `view_geometry_packet:248`/`select_groups:353` 保守防闪烁。
+- **来源账本同步**：[docs/porting/renderer.md](../porting/renderer.md) 与 [docs/porting/shading.md](../porting/shading.md) 明确区分「M1 源码已核 · 拟忠实移植」与「M2–M4 候选 · 待核读」。
+- **检查与未跑项**：`node tools/check-docs.mjs` 通过；本轮仅文档重构，未改 `engine/src/`，未跑 Node/GPU 测试（待用户审批后进入 M1 施工）。

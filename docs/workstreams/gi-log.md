@@ -82,7 +82,7 @@ verifies:
 
 - 第 5 步校准：实测汇总写入[性能页](../performance/gi.md#g1--world-光照层)；同步校准[设计](../design/eengine-gi-surface-cache-2026-11.md) §3.6（`K_compose` 16→64、命中阈值 `0.6 × voxel`、射线偏移 `0.15 m`）、§4.1（`r32uint` 图集 48 MiB，总显存实测 `96.75 MiB`）与 §4.2（SDF 单价 `19.57 ns/条`，World 稳态 `0.37 ms` / 漫游 `0.41 ms`，`coarseRayShare = 1.33%` 暂无需 G4c）。
 - 第 6 步（G3a-Q1 核对，未改代码）：`GiSceneLease.ts:106-108` 在 `!this.current.source.isCurrent(command)` 时触发 `begin()` 换代重建，且 `GeometryQueryTransforms.ts:109-112` 有一次性 `encoded` 门锁、每代只编码一次变换——结论为**换代重建而非就地刷新**，供 G3a 补 refit 使用。
-- 第 7 步与文档检查：同步清理[植被工作线](vegetation.md)与[实例层级设计](../design/eengine-vegetation-instance-hierarchy-2026-11.md)中指向已删 `GiCardCapture` 的过时“GI 捕获”条目；同步更新[现役着色域](../domains/shading.md)的 `verifies.files` 与 GI 现状；`npm run check:docs` 零问题通过。G1 正式封卡，具备进入 G2 条件。
+- 第 7 步与文档检查：同步清理[植被工作线](vegetation.md)与[归档实例层级设计](../history/design/eengine-vegetation-instance-hierarchy-2026-11.md)中指向已删 `GiCardCapture` 的过时“GI 捕获”条目；同步更新[现役着色域](../domains/shading.md)的 `verifies.files` 与 GI 现状；`npm run check:docs` 零问题通过。G1 正式封卡，具备进入 G2 条件。
 
 ## 2026-11-29 · G2 前置优化与协议落地：SDF 4× 打包（总显存降至 60.75 MiB）、切平面抖动与 SH-L1 消费者切换
 

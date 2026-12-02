@@ -98,7 +98,7 @@ verifies:
 4. **缓存。** 实现哈希表（CAS 插入、校验）、衰减和选队、诞生（复用 `GiSceneQuery.encode` + `GiSceneMaterials.encode`）、更新（SDF 太阳 + 反弹）、应用、失效。World 每个 serial 编码一次。对外只暴露共享 WGSL 入口 `gi_world_radiance`（锚点 A2）。
 5. **验证与校准。** 补齐下面的 oracle 和 lab，跑首次实测，把校准结果写进设计 §3.6 的初值。
 6. **核对并记录（不改代码）：** G3a-Q1——patch 后租约是换代重建，还是 `generation.transforms.encode`（`GiRenderer.ts:498`）就地刷新；结论写进日志，供 G3a 详细设计使用。
-7. **文档同步：** 植被设计与工作线里指向已删除 `GiCardCapture` 的"GI 捕获"条目（[实例层级设计](../design/eengine-vegetation-instance-hierarchy-2026-11.md) A 4.3 / B-Q8 等，[植被工作线](vegetation.md)第 64、66、144、170、200、237、273 行）改成"无此调用者"或删除。这一步只改文档；如果植被工作线当时正在施工，先和它的 owner 对齐再改。
+7. **文档同步：** 植被设计与工作线里指向已删除 `GiCardCapture` 的"GI 捕获"条目（[归档实例层级设计](../history/design/eengine-vegetation-instance-hierarchy-2026-11.md) A 4.3 / B-Q8 等，[植被工作线](vegetation.md)）改成"无此调用者"或删除。这一步只改文档；如果植被工作线当时正在施工，先和它的 owner 对齐再改。
 
 **集中验收。** 只跑这一批，单轮，合计约 10 分钟。
 

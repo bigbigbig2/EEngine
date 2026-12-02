@@ -1,6 +1,6 @@
 ---
-id: design/eengine-vegetation-instance-hierarchy-2026-11
-state: current
+id: history/eengine-vegetation-instance-hierarchy-2026-11
+state: history
 verifies:
   files:
     - engine/tools/compile-asset-release.mjs
@@ -52,9 +52,11 @@ verifies:
     - tools/pine-forest-pipeline/derive-vegetation-manifest.mjs
 ---
 
-# 植被设计：实例组层级 + 树分档 + 地被交接
+# 植被设计：实例组层级 + 树分档 + 地被交接（已归档）
 
-[工作线](../workstreams/vegetation.md) · [日志](../workstreams/vegetation-log.md) · [性能证据](../performance/vegetation.md)
+> **历史状态**：本设计中的**模块 A（实例组前置剔除）**已作为通用引擎底座独立升级落地（`ad7efeb3`）。其余围绕 Pine 207 万平铺零件实例的模块 B–E 路线已退役，不再指导施工；现役通用引擎植被系统架构见[通用实时植被系统设计](../../design/eengine-vegetation-system-2026-12.md)。
+
+[工作线](../../workstreams/vegetation.md) · [日志](../../workstreams/vegetation-log.md) · [性能证据](../../performance/vegetation.md)
 
 数字分三类标注：
 
@@ -80,7 +82,7 @@ verifies:
 | 画质 | 与作者几何同画质；远景不变稀疏（判定器 v2，能量/亮度在 `0.95–1.05`） |
 | 硬约束 | 只有一条生产路径；VisibilityKey / NativeSurface / VSM / 时域的 owner 不替换；不做本帧读回；不留 A/B 桥 |
 | 非目标 | 风、生长、编辑、流式世界重建 |
-| 参照 | 12k 裁剪林整帧中位 7.77 ms，p95 8.1–9.0 ms（[性能页](../performance/vegetation.md)） |
+| 参照 | 12k 裁剪林整帧中位 7.77 ms，p95 8.1–9.0 ms（[性能页](../../performance/vegetation.md)） |
 
 ## 2. 现役每帧实例链路（逐行核对过源码）
 
@@ -818,7 +820,7 @@ B 选定路线 1 以后，PART_REF 就永久不会接进 `select_nodes`，这些
 
 - **快照带宽**：dense-forest 省 157 MB/帧，按 448 GB/s 的下界约 **0.35 ms**；terrain-far 省 240 MB，约 0.54 ms。
 - **wave 0**：dense-forest 少约 30.8 万个线程。每线程的毫秒成本**没有实测**，现有数据不能把它从整帧里分出来。
-- **测量波动**：12k 基线 p95 在 8.1–9.0 ms 之间（[性能页](../performance/vegetation.md)），跨度约 0.9 ms。
+- **测量波动**：12k 基线 p95 在 8.1–9.0 ms 之间（[性能页](../../performance/vegetation.md)），跨度约 0.9 ms。
 - **直说**：只按快照带宽下界算，B1 的收益（0.35–0.54 ms）**小于测量波动**，不能证明值得做。B 是否值得做取决于每实例的选择成本，而它要等 A 落地才能测（B-Q4）。近景机位（grass-near、road-rock、canopy-up、needle-backlight）收益 ≤ 7%，B 对它们没有意义。
 
 ### 5.11 最小充分证据
@@ -946,6 +948,6 @@ B1 之后剩下的快照实例约 81% 是地被，所以 D 的权重高于 B2。
 
 ## 11. 来源
 
-- [meshoptimizer `9e1f07b1`](https://github.com/zeux/meshoptimizer/tree/9e1f07b159d3cb777f1c67ed31fc11fd117986f4)（MIT），见[几何来源](../porting/geometry.md)。
-- [SmartImposter `fe2ac7cc`](https://github.com/SamG-Coder/SmartImposter/tree/fe2ac7cca5a12531b0a6c3bfc36d68f5008fde3d)（MIT），见[渲染来源](../porting/renderer.md)。
+- [meshoptimizer `9e1f07b1`](https://github.com/zeux/meshoptimizer/tree/9e1f07b159d3cb777f1c67ed31fc11fd117986f4)（MIT），见[几何来源](../../porting/geometry.md)。
+- [SmartImposter `fe2ac7cc`](https://github.com/SamG-Coder/SmartImposter/tree/fe2ac7cca5a12531b0a6c3bfc36d68f5008fde3d)（MIT），见[渲染来源](../../porting/renderer.md)。
 - 架构参考（不拷代码）：[Nanite Foliage](https://dev.epicgames.com/documentation/unreal-engine/nanite-foliage)；[Bruneton/Neyret](https://diglib.eg.org/items/9de7c594-877a-4d97-a2e0-bcab5acb10bf)。
