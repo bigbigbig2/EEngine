@@ -1,6 +1,6 @@
 {
   "id": "sky-weather-showcase",
-  "title": "Highland Sanctuary · 云岭石廊",
-  "description": "W1–W7 旗舰动态天空与气象综合展厅：Hillaire 2020 昼夜物理大气、VSM 石廊丁达尔光柱、三段统一雾（Froxel + 双层谷地雾）、远景太阳光束与全局风场。",
-  "tags": ["module", "webgpu", "atmosphere", "volumetric-fog", "light-shafts", "vsm", "showcase"]
+  "title": "Dynamic Sky & Weather · 云海网格展厅",
+  "description": "动态天空与气象综合展厅：30 km Mesa 网格地面、中心建筑与 PBR 校准几何、Hillaire 2020 昼夜物理大气、WickedEngine 体积云与云影、三段统一雾及 24h 自动曝光。",
+  "tags": ["module", "webgpu", "atmosphere", "clouds", "volumetric-fog", "light-shafts", "vsm", "showcase"]
 }

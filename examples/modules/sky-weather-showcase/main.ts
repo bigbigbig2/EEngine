@@ -5,27 +5,37 @@ import {
   WEATHER_AUTO_EXPOSURE_SETTINGS,
   WEATHER_PRESETS,
   type CloudQuality,
+  type HeightFogSettings,
+  type PhysicalWeatherSnapshot,
+  type WeatherCoreControls,
+  type WeatherPhysicalOverrides,
   type WeatherPresetId
 } from "../../../engine/src/index.ts";
 import { mountDemoDevTools } from "../../shared/devtools-host.ts";
 import { ExampleControls } from "../../shared/example-controls.ts";
 import { exampleImageKernels } from "../../shared/image-kernels.ts";
 import { ExampleLoadingScreen } from "../../shared/loading-screen.ts";
+import type { GroundGridSpacingMeters } from "../../shared/mesa-scene.ts";
+import { allowPanelFrame } from "../../shared/panel-frame-control.ts";
+import { mountLibraryPanel } from "../../shared/panel-runtime.ts";
+import { observeRendererControls } from "../../shared/renderer-control-observation.ts";
 import { PANEL } from "./panel.ts";
 import {
   CAMERA_POSES,
+  LEGACY_CAMERA_MAP,
   LEGACY_MOOD_MAP,
   SHOWCASE_PRESETS,
   type CameraPoseId
 } from "./presets.ts";
-import { createHighlandSanctuaryWorld } from "./scene.ts";
+import { createWeatherShowcaseWorld } from "./scene.ts";
 
 interface ShowcaseHandle {
   setPreset: (id: WeatherPresetId, syncTime?: boolean) => void;
   transitionTo: (id: WeatherPresetId, durationSeconds?: number) => void;
   setTimeOfDay: (hours: number) => void;
   setMood: (id: string) => void;
-  setCamera: (id: CameraPoseId, instant?: boolean) => void;
+  setCamera: (id: CameraPoseId | string, instant?: boolean) => void;
+  setGroundGridSpacing: (spacingMeters: GroundGridSpacingMeters) => void;
   setFogActive: (active: boolean) => void;
   setCloudsActive: (active: boolean) => void;
   setCloudQuality: (quality: CloudQuality) => void;
@@ -59,6 +69,8 @@ interface ShowcaseHandle {
     fogEnabled: boolean;
     cloudsEnabled: boolean;
     lightShaftsEnabled: boolean;
+    fsr3Enabled: boolean;
+    bloomEnabled: boolean;
     opticalRevision: number;
     gpuErrors: number;
   };
@@ -71,11 +83,28 @@ declare global {
   }
 }
 
+type ShowcaseFogQuality = WeatherCoreControls["fogQuality"];
+type ShowcaseLightShaftOverrides = NonNullable<WeatherPhysicalOverrides["lightShafts"]>;
+
+interface MutableOverrides {
+  atmosphere: NonNullable<WeatherPhysicalOverrides["atmosphere"]>;
+  clouds: Partial<Omit<PhysicalWeatherSnapshot, "revision" | "field">>;
+  fog: Partial<HeightFogSettings>;
+  lightShafts: ShowcaseLightShaftOverrides;
+  wind: NonNullable<WeatherPhysicalOverrides["wind"]>;
+  sunStrength?: number;
+  skyLuminanceScale?: number;
+}
+
+function emptyOverrides(): MutableOverrides {
+  return { atmosphere: {}, clouds: {}, fog: {}, lightShafts: {}, wind: {} };
+}
+
 async function main(): Promise<void> {
   const canvas = document.getElementById("viewport") as HTMLCanvasElement;
   const ui = new ExampleControls(PANEL);
-  const world = createHighlandSanctuaryWorld();
-  const { scene, syncLocalEffects } = world;
+  const world = createWeatherShowcaseWorld();
+  const { scene, syncLocalEffects, setGroundGridSpacing, getGroundGridSpacing } = world;
 
   const loader = new ExampleLoadingScreen({
     name: document.title,
@@ -85,17 +114,16 @@ async function main(): Promise<void> {
 
   const camera = new PerspectiveCamera({
     aspect: Math.max(1, window.innerWidth) / Math.max(1, window.innerHeight),
-    near: 0.3,
-    far: 25000
+    near: 0.25,
+    far: 35000
   });
-  camera.fovDegrees = 54;
+  camera.fovDegrees = 55;
 
   const orbit = new OrbitControls(camera, canvas);
   orbit.enableDamping = true;
   orbit.dampingFactor = 0.08;
   orbit.minDistance = 2.0;
-  orbit.maxDistance = 1200;
-  // Allow looking upward from terrace level into the sky & clouds (polarAngle > PI/2 when camera.y < target.y)
+  orbit.maxDistance = 5000;
   orbit.maxPolarAngle = Math.PI * 0.92;
   orbit.stopListenToKeyEvents();
 
@@ -104,8 +132,13 @@ async function main(): Promise<void> {
   let ready = false;
   let disposed = false;
 
-  let activeCamera: CameraPoseId = "pergola";
-  let localMistEnabled = true;
+  let activeCamera: CameraPoseId = "plaza";
+  let localMistEnabled = false;
+  let localMistDensity = 0.75;
+  let userFogLocalLightingOverride: boolean | undefined;
+  let userRayleighScale: number | undefined;
+  let userOzoneScale: number | undefined;
+  let userOverrides: MutableOverrides = emptyOverrides();
   let dayCycle = false;
   let renderedFrames = 0;
   let gpuErrorCount = 0;
@@ -114,12 +147,33 @@ async function main(): Promise<void> {
   let syncingUi = false;
   const frameWaiters: Array<{ target: number; resolve: () => void }> = [];
 
-  function applyCameraPose(id: CameraPoseId): void {
-    const pose = CAMERA_POSES.find((p) => p.id === id);
+  function publishAllOverrides(): void {
+    const lanternsActive = syncLocalEffects(localMistEnabled, localMistDensity);
+    const fogOv: Partial<HeightFogSettings> = {
+      ...userOverrides.fog,
+      localLighting: userFogLocalLightingOverride ?? lanternsActive
+    };
+    const next: WeatherPhysicalOverrides = {
+      ...(Object.keys(userOverrides.atmosphere).length > 0 ? { atmosphere: userOverrides.atmosphere } : {}),
+      ...(Object.keys(userOverrides.clouds).length > 0 ? { clouds: userOverrides.clouds } : {}),
+      fog: fogOv,
+      ...(Object.keys(userOverrides.lightShafts).length > 0 ? { lightShafts: userOverrides.lightShafts } : {}),
+      ...(Object.keys(userOverrides.wind).length > 0 ? { wind: userOverrides.wind } : {}),
+      ...(userOverrides.sunStrength !== undefined ? { sunStrength: userOverrides.sunStrength } : {}),
+      ...(userOverrides.skyLuminanceScale !== undefined
+        ? { skyLuminanceScale: userOverrides.skyLuminanceScale }
+        : {})
+    };
+    scene.weather.setOverrides(next);
+  }
+
+  function applyCameraPose(idOrAlias: CameraPoseId | string): void {
+    const resolved = LEGACY_CAMERA_MAP[idOrAlias] ?? (idOrAlias as CameraPoseId);
+    const pose = CAMERA_POSES.find((p) => p.id === resolved);
     if (!pose) {
       return;
     }
-    activeCamera = id;
+    activeCamera = pose.id;
     camera.fovDegrees = pose.fov;
     camera.position.set(pose.position[0], pose.position[1], pose.position[2]);
     orbit.target.set(pose.target[0], pose.target[1], pose.target[2]);
@@ -127,7 +181,7 @@ async function main(): Promise<void> {
     orbit.update();
     if (!syncingUi) {
       syncingUi = true;
-      ui.edit("camera", id);
+      ui.edit("camera", pose.id);
       syncingUi = false;
     }
   }
@@ -135,27 +189,106 @@ async function main(): Promise<void> {
   function syncUiFromWeather(): void {
     const snap = scene.weather.snapshot();
     const def = WEATHER_PRESETS[snap.preset];
+    const envSnap = scene.physical_environment.snapshot();
+    const cloudSnap = envSnap.weather;
+    const fogSnap = scene.volumetrics.heightFog;
+    const shaftsSnap = scene.volumetrics.lightShafts;
+    const visKm = fogSnap.extinction[0] > 1e-7 ? Number((3.912 / (fogSnap.extinction[0] * 1000)).toFixed(2)) : 60;
+
     syncingUi = true;
-    ui.edit("preset", snap.preset);
+    // Scene & camera
     ui.edit("camera", activeCamera);
+    ui.edit("groundGridSpacing", String(getGroundGridSpacing()));
+    ui.edit("localMistEnabled", localMistEnabled);
+    ui.edit("localMistDensity", Number(localMistDensity.toFixed(2)));
+
+    // Weather state machine
+    ui.edit("preset", snap.preset);
     ui.edit("timeOfDay", Number(snap.astronomy.timeOfDay.toFixed(2)));
     ui.edit("dayCycle", dayCycle);
+
+    // Atmosphere optics
+    ui.edit("rayleighScale", userRayleighScale ?? def.atmosphere.rayleighScale);
+    ui.edit("hazeTurbidity", snap.controls.hazeTurbidity ?? def.atmosphere.hazeTurbidity);
+    ui.edit("ozoneScale", userOzoneScale ?? def.atmosphere.ozoneScale);
+    ui.edit("sunStrength", userOverrides.sunStrength ?? def.sunStrength);
+    ui.edit("skyLuminanceScale", userOverrides.skyLuminanceScale ?? def.skyLuminanceScale);
+
+    // Exponential Height Fog
+    ui.edit("fogEnabled", snap.controls.fogEnabled);
+    ui.edit("fogVisibilityKm", visKm);
+    ui.edit("fogBaseHeight", Number(fogSnap.baseHeight.toFixed(1)));
+    ui.edit("fogHeightFalloff", Number(fogSnap.heightFalloff.toFixed(4)));
+    ui.edit("fogSecondDensity", Number(fogSnap.secondDensity.toFixed(2)));
+    ui.edit("fogSecondBaseHeight", Number(fogSnap.secondBaseHeight.toFixed(1)));
+    ui.edit("fogSecondHeightFalloff", Number(fogSnap.secondHeightFalloff.toFixed(4)));
+    ui.edit("fogStartDistance", Number(fogSnap.startDistance.toFixed(1)));
+    ui.edit("fogMaxDistance", Math.round(fogSnap.maxDistance));
+    ui.edit("fogMaxOpacity", Number(fogSnap.maxOpacity.toFixed(2)));
+    ui.edit("fogPhaseG", Number(fogSnap.g.toFixed(2)));
+    ui.edit("fogInscatterExponent", Number(fogSnap.inscatterExponent.toFixed(1)));
+    ui.edit("fogSkyContribution", Number(fogSnap.skyContribution.toFixed(2)));
+
+    // 3D Froxel Volumetric Fog
+    ui.edit("froxelEnabled", snap.controls.froxelEnabled);
+    ui.edit("fogQuality", snap.controls.fogQuality);
+    ui.edit("froxelNear", Number(fogSnap.froxelNear.toFixed(2)));
+    ui.edit("froxelMaxDistance", Math.round(fogSnap.froxelMaxDistance));
+    ui.edit("fogTemporalBlend", Number(fogSnap.temporalBlend.toFixed(2)));
+    ui.edit("fogNoiseStrength", Number(fogSnap.noiseStrength.toFixed(2)));
+    ui.edit("fogNoiseScale", Number(fogSnap.noiseScale.toFixed(4)));
+    ui.edit("fogSpatialFilter", fogSnap.spatialFilter);
+    ui.edit("fogShadows", fogSnap.shadows);
+    ui.edit("fogLocalLighting", fogSnap.localLighting);
+
+    // Light Shafts
+    ui.edit("lightShaftsEnabled", snap.controls.lightShaftsEnabled);
+    ui.edit("shaftsIntensity", Number(shaftsSnap.intensity.toFixed(2)));
+    ui.edit("shaftsDecay", Number(shaftsSnap.decay.toFixed(3)));
+    ui.edit("shaftsDensity", Number(shaftsSnap.density.toFixed(2)));
+    ui.edit("shaftsWeight", Number(shaftsSnap.weight.toFixed(2)));
+
+    // Volumetric Clouds & Cirrus
+    const cs = cloudSnap ?? def.clouds;
     ui.edit("cloudsEnabled", snap.controls.cloudsEnabled);
     ui.edit("cloudQuality", snap.controls.cloudQuality);
-    ui.edit("cloudCoverage", snap.controls.cloudCoverage ?? def.clouds.coverage);
-    ui.edit("cloudType", snap.controls.cloudType ?? def.clouds.cloudType);
-    ui.edit("cirrusCoverage", snap.controls.cirrusCoverage ?? def.clouds.cirrusCoverage);
-    ui.edit("hazeTurbidity", snap.controls.hazeTurbidity ?? def.atmosphere.hazeTurbidity);
-    ui.edit("fogEnabled", snap.controls.fogEnabled);
-    ui.edit("froxelEnabled", snap.controls.froxelEnabled);
-    ui.edit("fogDensity", snap.controls.fogDensity ?? 1.0);
-    ui.edit("lightShaftsEnabled", snap.controls.lightShaftsEnabled);
+    ui.edit("cloudCoverage", Number(cs.coverage.toFixed(2)));
+    ui.edit("cloudType", Number(cs.cloudType.toFixed(2)));
+    ui.edit("cloudBaseAltitude", Math.round(cs.cloudBaseAltitude));
+    ui.edit("cloudThickness", Math.round(cs.cloudThickness));
+    ui.edit("cloudDensityScale", Number(cs.densityScale.toFixed(3)));
+    ui.edit("cloudShapeScale", Math.round(cs.shapeScale));
+    ui.edit("cloudDetailScale", Math.round(cs.detailScale));
+    ui.edit("cloudErosion", Number(cs.erosionStrength.toFixed(2)));
+    ui.edit("cloudCurl", Number(cs.curlStrength.toFixed(2)));
+    ui.edit("cloudPhaseG", Number(cs.phaseG.toFixed(2)));
+    ui.edit("cloudMsBoost", Number(cs.multiScatterBoost.toFixed(2)));
+    ui.edit("cloudMsExtinction", Number(cs.multiScatterExtinction.toFixed(2)));
+    ui.edit("cloudAmbientGround", Number(cs.ambientGroundMultiplier.toFixed(2)));
+    ui.edit("cloudGroundBounce", Number(cs.groundBounceScale.toFixed(2)));
+    ui.edit("cloudSelfShadowDist", Math.round(cs.selfShadowDistance ?? def.clouds.selfShadowDistance));
+    ui.edit("cloudWeatherTile", Math.round(cs.weatherTileMeters));
+    ui.edit("cirrusCoverage", Number(cs.cirrusCoverage.toFixed(2)));
+    ui.edit("cirrusAltitude", Math.round(cloudSnap?.cirrusAltitude ?? 9500));
+
+    // Global Wind
     ui.edit("windSpeed", snap.controls.windSpeed ?? def.wind.speedMetersPerSecond);
+    ui.edit("windDirectionDeg", snap.controls.windDirectionDeg ?? def.wind.directionDeg);
+    ui.edit("windGustStrength", (userOverrides.wind.gustStrength as number | undefined) ?? def.wind.gustStrength);
+    ui.edit("windGustFreq", (userOverrides.wind.gustFrequencyHz as number | undefined) ?? def.wind.gustFrequencyHz);
     syncingUi = false;
   }
 
   function applyShowcasePreset(presetId: WeatherPresetId, moveCamera = true, syncTime = true): void {
     const mapping = SHOWCASE_PRESETS.find((m) => m.preset === presetId);
+    userOverrides = emptyOverrides();
+    userFogLocalLightingOverride = undefined;
+    userRayleighScale = undefined;
+    userOzoneScale = undefined;
+    if (mapping) {
+      userOverrides.fog.froxelMaxDistance = mapping.froxelMaxDistance;
+    }
+    scene.weather.setAstronomy({ override: null });
     scene.weather.clearSliderOverrides();
     scene.weather.configure({
       cloudsEnabled: true,
@@ -168,7 +301,8 @@ async function main(): Promise<void> {
       scene.weather.setTimeOfDay(mapping.timeOfDay);
     }
     localMistEnabled = mapping?.localMist ?? false;
-    syncLocalEffects(localMistEnabled);
+    localMistDensity = mapping?.localMistDensity ?? 0.75;
+    publishAllOverrides();
     if (moveCamera && mapping) {
       applyCameraPose(mapping.recommendedCamera);
     }
@@ -251,89 +385,225 @@ async function main(): Promise<void> {
       fogEnabled: snap.controls.fogEnabled,
       cloudsEnabled: snap.controls.cloudsEnabled,
       lightShaftsEnabled: snap.controls.lightShaftsEnabled,
+      fsr3Enabled: renderer?.fsr3_enabled ?? true,
+      bloomEnabled: renderer?.bloom_enabled ?? true,
       opticalRevision: envSnap.opticalRevision ?? 0,
       gpuErrors: gpuErrorCount
     };
   }
 
-  // Bind Scene.weather UI controls
-  ui.onChange("preset", () => {
+  const guard = (fn: () => void) => () => {
     if (syncingUi) {
       return;
     }
+    fn();
+  };
+
+  // --- Scene & camera bindings ---
+  ui.onChange("camera", guard(() => applyCameraPose(ui.value("camera") as CameraPoseId)));
+  ui.onChange("groundGridSpacing", guard(() => {
+    setGroundGridSpacing(ui.value("groundGridSpacing") === "10" ? 10 : 1);
+  }));
+  ui.onChange("localMistEnabled", guard(() => {
+    localMistEnabled = ui.flag("localMistEnabled");
+    publishAllOverrides();
+  }));
+  ui.onChange("localMistDensity", guard(() => {
+    localMistDensity = ui.number("localMistDensity");
+    publishAllOverrides();
+  }));
+
+  // --- Weather State Machine bindings ---
+  ui.onChange("preset", guard(() => {
     dayCycle = false;
     scene.weather.configure({ timeSpeed: 0 });
     applyShowcasePreset(ui.value("preset") as WeatherPresetId, true, true);
-  });
-  ui.onChange("camera", () => {
-    if (syncingUi) {
-      return;
-    }
-    applyCameraPose(ui.value("camera") as CameraPoseId);
-  });
-  ui.onChange("timeOfDay", () => {
-    if (syncingUi) {
-      return;
-    }
+  }));
+  ui.onChange("timeOfDay", guard(() => {
+    scene.weather.setAstronomy({ override: null });
     scene.weather.setTimeOfDay(ui.number("timeOfDay"));
-    syncLocalEffects(localMistEnabled);
-  });
-  ui.onChange("dayCycle", () => {
-    if (syncingUi) {
-      return;
-    }
+    publishAllOverrides();
+  }));
+  ui.onChange("dayCycle", guard(() => {
     dayCycle = ui.flag("dayCycle");
-    // 1 real second = 24 minutes of simulation time when dayCycle is enabled
     scene.weather.configure({ timeSpeed: dayCycle ? 1440 : 0 });
+  }));
+  ui.onAction("resetPresetOverrides", () => {
+    applyShowcasePreset(scene.weather.preset, false, false);
   });
-
-  const bindNum = (key: "cloudCoverage" | "cloudType" | "cirrusCoverage" | "hazeTurbidity" | "fogDensity" | "windSpeed") => {
-    ui.onChange(key, () => {
-      if (syncingUi) {
-        return;
-      }
-      scene.weather.configure({ [key]: ui.number(key) });
-    });
-  };
-  const bindBool = (key: "cloudsEnabled" | "fogEnabled" | "froxelEnabled" | "lightShaftsEnabled") => {
-    ui.onChange(key, () => {
-      if (syncingUi) {
-        return;
-      }
-      scene.weather.configure({ [key]: ui.flag(key) });
-      syncLocalEffects(localMistEnabled);
-    });
-  };
-
-  bindBool("cloudsEnabled");
-  ui.onChange("cloudQuality", () => {
-    if (syncingUi) {
-      return;
-    }
-    scene.weather.configure({ cloudQuality: ui.value("cloudQuality") as CloudQuality });
-  });
-  bindNum("cloudCoverage");
-  bindNum("cloudType");
-  bindNum("cirrusCoverage");
-  bindNum("hazeTurbidity");
-  bindBool("fogEnabled");
-  bindBool("froxelEnabled");
-  bindNum("fogDensity");
-  bindBool("lightShaftsEnabled");
-  bindNum("windSpeed");
-
   ui.onAction("disableAllWeather", () => {
+    localMistEnabled = false;
+    userOverrides = emptyOverrides();
     scene.weather.disableWeatherEffects();
-    syncLocalEffects(false);
+    syncLocalEffects(false, 0);
     syncUiFromWeather();
   });
 
-  ui.onAction("exportScreenshot", () => {
-    const link = document.createElement("a");
-    link.download = `eengine-sky-${scene.weather.preset}.png`;
-    link.href = canvas.toDataURL("image/png");
-    link.click();
-  });
+  // --- Atmosphere Optics bindings ---
+  ui.onChange("rayleighScale", guard(() => {
+    const s = ui.number("rayleighScale");
+    userRayleighScale = s;
+    userOverrides.atmosphere = {
+      ...userOverrides.atmosphere,
+      rayleighScattering: [0.005802 * s, 0.013558 * s, 0.0331 * s]
+    };
+    publishAllOverrides();
+  }));
+  ui.onChange("hazeTurbidity", guard(() => {
+    scene.weather.configure({ hazeTurbidity: ui.number("hazeTurbidity") });
+  }));
+  ui.onChange("ozoneScale", guard(() => {
+    const s = ui.number("ozoneScale");
+    userOzoneScale = s;
+    userOverrides.atmosphere = {
+      ...userOverrides.atmosphere,
+      ozoneAbsorption: [0.00065 * s, 0.001881 * s, 0.000085 * s]
+    };
+    publishAllOverrides();
+  }));
+  ui.onChange("sunStrength", guard(() => {
+    userOverrides.sunStrength = ui.number("sunStrength");
+    publishAllOverrides();
+  }));
+  ui.onChange("skyLuminanceScale", guard(() => {
+    userOverrides.skyLuminanceScale = ui.number("skyLuminanceScale");
+    publishAllOverrides();
+  }));
+
+  // --- Exponential Height Fog bindings ---
+  ui.onChange("fogEnabled", guard(() => {
+    scene.weather.configure({ fogEnabled: ui.flag("fogEnabled") });
+    publishAllOverrides();
+  }));
+  ui.onChange("fogVisibilityKm", guard(() => {
+    const visKm = Math.max(0.2, ui.number("fogVisibilityKm"));
+    const sigmaT = 3.912 / (visKm * 1000.0);
+    const sigmaS = sigmaT * 0.96;
+    userOverrides.fog.scattering = [sigmaS * 0.94, sigmaS * 0.97, sigmaS * 1.03];
+    userOverrides.fog.extinction = [sigmaT, sigmaT, sigmaT];
+    publishAllOverrides();
+  }));
+  const bindFogNum = <K extends keyof HeightFogSettings>(uiKey: string, fogKey: K) => {
+    ui.onChange(uiKey, guard(() => {
+      userOverrides.fog[fogKey] = ui.number(uiKey) as HeightFogSettings[K];
+      publishAllOverrides();
+    }));
+  };
+  bindFogNum("fogBaseHeight", "baseHeight");
+  bindFogNum("fogHeightFalloff", "heightFalloff");
+  bindFogNum("fogSecondDensity", "secondDensity");
+  bindFogNum("fogSecondBaseHeight", "secondBaseHeight");
+  bindFogNum("fogSecondHeightFalloff", "secondHeightFalloff");
+  bindFogNum("fogStartDistance", "startDistance");
+  bindFogNum("fogMaxDistance", "maxDistance");
+  bindFogNum("fogMaxOpacity", "maxOpacity");
+  bindFogNum("fogPhaseG", "g");
+  bindFogNum("fogInscatterExponent", "inscatterExponent");
+  bindFogNum("fogSkyContribution", "skyContribution");
+
+  // --- 3D Froxel Volumetric Fog bindings ---
+  ui.onChange("froxelEnabled", guard(() => {
+    scene.weather.configure({ froxelEnabled: ui.flag("froxelEnabled") });
+    publishAllOverrides();
+  }));
+  ui.onChange("fogQuality", guard(() => {
+    scene.weather.configure({ fogQuality: ui.value("fogQuality") as ShowcaseFogQuality });
+  }));
+  bindFogNum("froxelNear", "froxelNear");
+  bindFogNum("froxelMaxDistance", "froxelMaxDistance");
+  bindFogNum("fogTemporalBlend", "temporalBlend");
+  bindFogNum("fogNoiseStrength", "noiseStrength");
+  bindFogNum("fogNoiseScale", "noiseScale");
+  ui.onChange("fogSpatialFilter", guard(() => {
+    userOverrides.fog.spatialFilter = ui.flag("fogSpatialFilter");
+    publishAllOverrides();
+  }));
+  ui.onChange("fogShadows", guard(() => {
+    userOverrides.fog.shadows = ui.flag("fogShadows");
+    publishAllOverrides();
+  }));
+  ui.onChange("fogLocalLighting", guard(() => {
+    userFogLocalLightingOverride = ui.flag("fogLocalLighting");
+    publishAllOverrides();
+  }));
+
+  // --- Light Shafts bindings ---
+  ui.onChange("lightShaftsEnabled", guard(() => {
+    const enabled = ui.flag("lightShaftsEnabled");
+    scene.weather.configure({ lightShaftsEnabled: enabled });
+    userOverrides.lightShafts = { ...userOverrides.lightShafts, enabled };
+    publishAllOverrides();
+  }));
+  const bindShaftNum = <K extends keyof ShowcaseLightShaftOverrides>(uiKey: string, shaftKey: K) => {
+    ui.onChange(uiKey, guard(() => {
+      userOverrides.lightShafts = {
+        ...userOverrides.lightShafts,
+        [shaftKey]: ui.number(uiKey) as ShowcaseLightShaftOverrides[K]
+      };
+      publishAllOverrides();
+    }));
+  };
+  bindShaftNum("shaftsIntensity", "intensity");
+  bindShaftNum("shaftsDecay", "decay");
+  bindShaftNum("shaftsDensity", "density");
+  bindShaftNum("shaftsWeight", "weight");
+
+  // --- Volumetric Clouds & Cirrus bindings ---
+  ui.onChange("cloudsEnabled", guard(() => {
+    scene.weather.configure({ cloudsEnabled: ui.flag("cloudsEnabled") });
+  }));
+  ui.onChange("cloudQuality", guard(() => {
+    scene.weather.configure({ cloudQuality: ui.value("cloudQuality") as CloudQuality });
+  }));
+  ui.onChange("cloudCoverage", guard(() => {
+    scene.weather.configure({ cloudCoverage: ui.number("cloudCoverage") });
+  }));
+  ui.onChange("cloudType", guard(() => {
+    scene.weather.configure({ cloudType: ui.number("cloudType") });
+  }));
+  ui.onChange("cirrusCoverage", guard(() => {
+    scene.weather.configure({ cirrusCoverage: ui.number("cirrusCoverage") });
+  }));
+  const bindCloudNum = <K extends keyof Omit<PhysicalWeatherSnapshot, "revision" | "field">>(
+    uiKey: string,
+    cloudKey: K
+  ) => {
+    ui.onChange(uiKey, guard(() => {
+      userOverrides.clouds[cloudKey] = ui.number(uiKey) as Omit<PhysicalWeatherSnapshot, "revision" | "field">[K];
+      publishAllOverrides();
+    }));
+  };
+  bindCloudNum("cloudBaseAltitude", "cloudBaseAltitude");
+  bindCloudNum("cloudThickness", "cloudThickness");
+  bindCloudNum("cloudDensityScale", "densityScale");
+  bindCloudNum("cloudShapeScale", "shapeScale");
+  bindCloudNum("cloudDetailScale", "detailScale");
+  bindCloudNum("cloudErosion", "erosionStrength");
+  bindCloudNum("cloudCurl", "curlStrength");
+  bindCloudNum("cloudPhaseG", "phaseG");
+  bindCloudNum("cloudMsBoost", "multiScatterBoost");
+  bindCloudNum("cloudMsExtinction", "multiScatterExtinction");
+  bindCloudNum("cloudAmbientGround", "ambientGroundMultiplier");
+  bindCloudNum("cloudGroundBounce", "groundBounceScale");
+  bindCloudNum("cloudSelfShadowDist", "selfShadowDistance");
+  bindCloudNum("cloudWeatherTile", "weatherTileMeters");
+  bindCloudNum("cirrusAltitude", "cirrusAltitude");
+
+  // --- Global Wind bindings ---
+  ui.onChange("windSpeed", guard(() => {
+    scene.weather.configure({ windSpeed: ui.number("windSpeed") });
+  }));
+  ui.onChange("windDirectionDeg", guard(() => {
+    scene.weather.configure({ windDirectionDeg: ui.number("windDirectionDeg") });
+  }));
+  ui.onChange("windGustStrength", guard(() => {
+    userOverrides.wind = { ...userOverrides.wind, gustStrength: ui.number("windGustStrength") };
+    publishAllOverrides();
+  }));
+  ui.onChange("windGustFreq", guard(() => {
+    userOverrides.wind = { ...userOverrides.wind, gustFrequencyHz: ui.number("windGustFreq") };
+    publishAllOverrides();
+  }));
 
   ui.metric("fps", "FPS", () => `${readTelemetry().fps}`);
   ui.metric("time", "Time", () => `${readTelemetry().timeOfDay.toFixed(2)}h`);
@@ -372,12 +642,13 @@ async function main(): Promise<void> {
     },
     transitionTo: (id, durationSeconds = 3.0) => {
       scene.weather.transitionTo(id, durationSeconds);
-      syncLocalEffects(localMistEnabled);
+      publishAllOverrides();
       syncUiFromWeather();
     },
     setTimeOfDay: (hours) => {
+      scene.weather.setAstronomy({ override: null });
       scene.weather.setTimeOfDay(hours);
-      syncLocalEffects(localMistEnabled);
+      publishAllOverrides();
       syncUiFromWeather();
     },
     setMood: (id) => {
@@ -387,9 +658,13 @@ async function main(): Promise<void> {
       applyShowcasePreset(mapped, true, true);
     },
     setCamera: (id) => applyCameraPose(id),
+    setGroundGridSpacing: (spacingMeters) => {
+      setGroundGridSpacing(spacingMeters);
+      syncUiFromWeather();
+    },
     setFogActive: (active) => {
       scene.weather.configure({ fogEnabled: active, lightShaftsEnabled: active });
-      syncLocalEffects(localMistEnabled && active);
+      publishAllOverrides();
       syncUiFromWeather();
     },
     setCloudsActive: (active) => {
@@ -401,15 +676,15 @@ async function main(): Promise<void> {
       syncUiFromWeather();
     },
     disableAllWeather: () => {
+      localMistEnabled = false;
+      userOverrides = emptyOverrides();
       scene.weather.disableWeatherEffects();
-      syncLocalEffects(false);
+      syncLocalEffects(false, 0);
       syncUiFromWeather();
     },
     setCinemaMode: (on) => {
-      const rootEl = document.querySelector<HTMLElement>(".example-debug-panel");
-      if (rootEl) {
-        rootEl.style.display = on ? "none" : "";
-      }
+      ui.panel.setVisible(!on);
+      ui.panel.element.style.display = on ? "none" : "";
     },
     setDayCycle: (on) => {
       dayCycle = on;
@@ -418,8 +693,8 @@ async function main(): Promise<void> {
     },
     resetExposure: () => {
       if (ready) {
-      renderer?.resetExposure();
-    }
+        renderer?.resetExposure();
+      }
     },
     getExposureDiagnostics: async () => {
       if (!renderer) {
@@ -445,7 +720,7 @@ async function main(): Promise<void> {
     exampleImageKernels()
   );
 
-  // W4: Enable real GpuRadiometryPass 24h auto-exposure with calibrated 4-point compensation curve!
+  // Full production stack: FSR3 + Temporal Jitter + Firefly-clamped Bloom + VSM + SSSR + 24h Auto-Exposure
   renderer = new Renderer({
     enableVsm: true,
     enablePhysicalEnvironment: true,
@@ -463,13 +738,27 @@ async function main(): Promise<void> {
     throw new Error("当前浏览器不支持 WebGPU");
   }
 
+  function dispose(): void {
+    if (disposed) {
+      return;
+    }
+    disposed = true;
+    loader.cancel();
+    orbit.dispose();
+    ui.dispose();
+    disposeDevTools?.();
+    renderer?.destroy();
+    scene.dispose();
+  }
+
   try {
     await loader.initialize(renderer, { context });
     renderer.device.addEventListener("uncapturederror", () => {
       gpuErrorCount++;
     });
     renderer.bloom_enabled = true;
-    renderer.fsr3_enabled = false;
+    renderer.fsr3_enabled = true;
+    renderer.temporal_jitter_enabled = true;
     resize();
 
     const params = new URLSearchParams(window.location.search);
@@ -478,8 +767,35 @@ async function main(): Promise<void> {
       ui.panel.onDispose(disposeDevTools);
     }
 
-    applyShowcasePreset("goldenDusk", true, true);
+    applyShowcasePreset("partlyCloudy", true, true);
     await loader.prepare(renderer, scene);
+    observeRendererControls(ui, () => renderer);
+    mountLibraryPanel({
+      id: "sky-weather-showcase",
+      panel: ui.panel,
+      ui,
+      renderer: () => renderer,
+      scene: () => scene,
+      camera,
+      controls: () => orbit,
+      canvas,
+      modules: ["vsm", "sssr"],
+      physicalSky: true,
+      nativeBaseline: false,
+      resetCamera: () => applyCameraPose(activeCamera),
+      release: dispose,
+      report: readTelemetry,
+      sky: {
+        azimuth: () => scene.weather.snapshot().astronomy.sunAzimuthDeg,
+        elevation: () => scene.weather.snapshot().astronomy.sunElevationDeg,
+        direction: (azimuth, elevation) => {
+          scene.weather.setAstronomy({ override: { sunAzimuthDeg: azimuth, sunElevationDeg: elevation } });
+          publishAllOverrides();
+        }
+      },
+      framing: () => ({ center: [0, 2.0, 0], radius: 14.0 })
+    });
+    ui.panel.setEnabled(true);
     ready = true;
   } catch (err) {
     loader.fail(err);
@@ -499,17 +815,19 @@ async function main(): Promise<void> {
     lastFrameMs = now;
     smoothedFps = smoothedFps * 0.9 + (1 / dt) * 0.1;
 
-    scene.weather.update(dt);
-    if (dayCycle) {
-      syncLocalEffects(localMistEnabled);
-    }
-    orbit.update();
+    if (allowPanelFrame(renderer)) {
+      scene.weather.update(dt);
+      if (dayCycle) {
+        publishAllOverrides();
+      }
+      orbit.update();
 
-    try {
-      renderer.render(scene, camera, dt);
-      renderedFrames++;
-    } catch {
-      gpuErrorCount++;
+      try {
+        renderer.render(scene, camera, dt);
+        renderedFrames++;
+      } catch {
+        gpuErrorCount++;
+      }
     }
 
     const submitted = renderer.frame_count ?? renderedFrames;
@@ -522,13 +840,7 @@ async function main(): Promise<void> {
   };
   requestAnimationFrame(loop);
 
-  window.addEventListener("beforeunload", () => {
-    disposed = true;
-    ui.dispose();
-    disposeDevTools?.();
-    renderer?.destroy();
-    scene.dispose();
-  });
+  window.addEventListener("beforeunload", dispose);
 }
 
 void main();

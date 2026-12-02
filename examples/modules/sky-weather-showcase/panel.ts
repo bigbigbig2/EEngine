@@ -1,47 +1,134 @@
 import type { ControlSection } from "../../shared/example-controls.ts";
 
 export const PANEL: { title: string; sections: ControlSection[] } = {
-  title: "Dynamic Sky & Weather (W4)",
+  title: "Dynamic Sky & Weather",
   sections: [
     {
-      title: "天气状态机 (Scene.weather)",
+      title: "场景 / 网格与机位",
+      expanded: true,
+      controls: [
+        {
+          key: "camera",
+          label: "机位",
+          kind: "select",
+          value: "plaza",
+          choices: [
+            { value: "plaza", label: "1 · 几何广场" },
+            { value: "horizon", label: "2 · 地平线云海" },
+            { value: "sunriseMist", label: "3 · 清晨柱廊逆光" },
+            { value: "colonnade", label: "4 · 黄昏柱廊体积光" },
+            { value: "nightPlaza", label: "5 · 月夜广场" }
+          ]
+        },
+        {
+          key: "groundGridSpacing",
+          label: "地面网格间距",
+          kind: "select",
+          value: "1",
+          choices: [
+            { value: "1", label: "1 m 网格" },
+            { value: "10", label: "10 m 网格" }
+          ]
+        },
+        { key: "localMistEnabled", label: "柱廊局地体积雾", kind: "boolean", value: false },
+        { key: "localMistDensity", label: "局地雾体密度", kind: "number", value: 0.75, min: 0.0, max: 3.0, step: 0.05 }
+      ]
+    },
+    {
+      title: "光照与环境 / 天气状态机",
       expanded: true,
       controls: [
         {
           key: "preset",
           label: "天气预设",
           kind: "select",
-          value: "goldenDusk",
+          value: "partlyCloudy",
           choices: [
-            { value: "goldenDusk", label: "黄昏 · 柱廊云隙光" },
-            { value: "morningMist", label: "清晨 · 薄雾海天" },
-            { value: "fairCumulus", label: "晴空 · 海天积云" },
-            { value: "partlyCloudy", label: "多云间晴" },
+            { value: "partlyCloudy", label: "银边云海 · 晴间多云" },
+            { value: "fairCumulus", label: "午后 · 蓬松积云" },
+            { value: "morningMist", label: "清晨 · 晨雾体积光" },
+            { value: "goldenDusk", label: "黄昏 · 柱廊体积光" },
             { value: "overcast", label: "厚云阴天" },
             { value: "moonlitNight", label: "月夜 · 繁星流云" },
             { value: "clear", label: "晴空万里" }
           ]
         },
-        {
-          key: "camera",
-          label: "机位",
-          kind: "select",
-          value: "pergola",
-          choices: [
-            { value: "pergola", label: "1 · 观景柱廊" },
-            { value: "vista", label: "2 · 开阔海天" },
-            { value: "nightDeck", label: "3 · 夜色露台" }
-          ]
-        },
-        { key: "timeOfDay", label: "时间 (0–24h)", kind: "number", value: 16.75, min: 0, max: 23.95, step: 0.05 },
+        { key: "timeOfDay", label: "时间 (0–24h)", kind: "number", value: 9.05, min: 0, max: 23.95, step: 0.05 },
         { key: "dayCycle", label: "24h 自动昼夜循环", kind: "boolean", value: false },
-        { key: "disableAllWeather", label: "A5 关闭全部云雾 (0 MiB)", kind: "action" },
-        { key: "exportScreenshot", label: "导出截图", kind: "action" }
+        { key: "resetPresetOverrides", label: "恢复当前预设默认", kind: "action" },
+        { key: "disableAllWeather", label: "A5 关闭全部云雾 (0 MiB)", kind: "action" }
       ]
     },
     {
-      title: "核心气象滑杆",
-      expanded: true,
+      title: "光照与环境 / 大气光学",
+      expanded: false,
+      controls: [
+        { key: "rayleighScale", label: "Rayleigh 瑞利散射", kind: "number", value: 1.0, min: 0.2, max: 2.5, step: 0.05 },
+        { key: "hazeTurbidity", label: "Mie 浑浊度", kind: "number", value: 1.1, min: 0.2, max: 4.0, step: 0.05 },
+        { key: "ozoneScale", label: "Ozone 臭氧吸收", kind: "number", value: 1.08, min: 0.0, max: 3.0, step: 0.05 },
+        { key: "sunStrength", label: "太阳辐照强度", kind: "number", value: 1.8, min: 0.2, max: 4.0, step: 0.05 },
+        { key: "skyLuminanceScale", label: "天空亮度倍率", kind: "number", value: 1.5, min: 0.2, max: 4.0, step: 0.05 }
+      ]
+    },
+    {
+      title: "光照与环境 / 指数高度雾",
+      expanded: false,
+      controls: [
+        { key: "fogEnabled", label: "启用指数高度雾", kind: "boolean", value: true },
+        { key: "fogVisibilityKm", label: "主雾能见度 (km)", kind: "number", value: 16.0, min: 0.3, max: 60.0, step: 0.2 },
+        { key: "fogBaseHeight", label: "主层基准高度 (m)", kind: "number", value: 30.0, min: -50.0, max: 300.0, step: 2.0 },
+        { key: "fogHeightFalloff", label: "主层高度衰减", kind: "number", value: 0.015, min: 0.001, max: 0.2, step: 0.002 },
+        { key: "fogSecondDensity", label: "次层低空雾倍率", kind: "number", value: 0.75, min: 0.0, max: 8.0, step: 0.1 },
+        { key: "fogSecondBaseHeight", label: "次层基准高度 (m)", kind: "number", value: 5.0, min: -20.0, max: 100.0, step: 1.0 },
+        { key: "fogSecondHeightFalloff", label: "次层高度衰减", kind: "number", value: 0.05, min: 0.005, max: 0.4, step: 0.005 },
+        { key: "fogStartDistance", label: "起雾距离 (m)", kind: "number", value: 0.0, min: 0.0, max: 500.0, step: 5.0 },
+        { key: "fogMaxDistance", label: "最远积分距离 (m)", kind: "number", value: 12000.0, min: 500.0, max: 30000.0, step: 500.0 },
+        { key: "fogMaxOpacity", label: "最大不透明度", kind: "number", value: 1.0, min: 0.0, max: 1.0, step: 0.02 },
+        { key: "fogPhaseG", label: "散射相函数 g", kind: "number", value: 0.68, min: -0.5, max: 0.92, step: 0.02 },
+        { key: "fogInscatterExponent", label: "太阳前向锥指数", kind: "number", value: 6.0, min: 0.0, max: 24.0, step: 0.5 },
+        { key: "fogSkyContribution", label: "天空环境光贡献", kind: "number", value: 1.0, min: 0.0, max: 2.0, step: 0.05 }
+      ]
+    },
+    {
+      title: "光照与环境 / 3D Froxel 体积雾",
+      expanded: false,
+      controls: [
+        { key: "froxelEnabled", label: "启用 3D Froxel 体积雾", kind: "boolean", value: true },
+        {
+          key: "fogQuality",
+          label: "Froxel 分辨率档位",
+          kind: "select",
+          value: "balanced",
+          choices: [
+            { value: "performance", label: "Performance (128×72×64)" },
+            { value: "balanced", label: "Balanced (160×90×64)" },
+            { value: "quality", label: "Quality (160×90×96)" }
+          ]
+        },
+        { key: "froxelNear", label: "Froxel 近距 (m)", kind: "number", value: 0.5, min: 0.2, max: 10.0, step: 0.1 },
+        { key: "froxelMaxDistance", label: "Froxel 最大距离 (m)", kind: "number", value: 240.0, min: 30.0, max: 400.0, step: 10.0 },
+        { key: "fogTemporalBlend", label: "时域混合权", kind: "number", value: 0.9, min: 0.0, max: 0.95, step: 0.02 },
+        { key: "fogNoiseStrength", label: "3D 晨雾噪声强度", kind: "number", value: 0.18, min: 0.0, max: 1.0, step: 0.02 },
+        { key: "fogNoiseScale", label: "3D 晨雾噪声尺度", kind: "number", value: 0.018, min: 0.002, max: 0.1, step: 0.002 },
+        { key: "fogSpatialFilter", label: "XY 空间滤波", kind: "boolean", value: true },
+        { key: "fogShadows", label: "VSM 体积光阴影", kind: "boolean", value: true },
+        { key: "fogLocalLighting", label: "局部灯体积散射", kind: "boolean", value: false }
+      ]
+    },
+    {
+      title: "光照与环境 / 太阳光束",
+      expanded: false,
+      controls: [
+        { key: "lightShaftsEnabled", label: "启用屏幕太阳光束", kind: "boolean", value: true },
+        { key: "shaftsIntensity", label: "光束强度", kind: "number", value: 0.22, min: 0.0, max: 2.0, step: 0.02 },
+        { key: "shaftsDecay", label: "径向衰减 (decay)", kind: "number", value: 0.94, min: 0.75, max: 0.99, step: 0.005 },
+        { key: "shaftsDensity", label: "步进密度 (density)", kind: "number", value: 0.82, min: 0.2, max: 1.4, step: 0.04 },
+        { key: "shaftsWeight", label: "采样权重 (weight)", kind: "number", value: 0.35, min: 0.05, max: 1.0, step: 0.02 }
+      ]
+    },
+    {
+      title: "光照与环境 / 体积云与高层薄云",
+      expanded: false,
       controls: [
         { key: "cloudsEnabled", label: "启用体积云", kind: "boolean", value: true },
         {
@@ -55,21 +142,34 @@ export const PANEL: { title: string; sections: ControlSection[] } = {
             { value: "quality", label: "Quality (1/2 全速)" }
           ]
         },
-        { key: "cloudCoverage", label: "云覆盖率", kind: "number", value: 0.54, min: 0.0, max: 1.0, step: 0.02 },
-        { key: "cloudType", label: "云型 (层云→积云)", kind: "number", value: 0.68, min: 0.0, max: 1.0, step: 0.02 },
-        { key: "cirrusCoverage", label: "高空卷云", kind: "number", value: 0.46, min: 0.0, max: 1.0, step: 0.02 },
-        { key: "hazeTurbidity", label: "大气浑浊度", kind: "number", value: 1.35, min: 0.2, max: 3.0, step: 0.05 }
+        { key: "cloudCoverage", label: "云覆盖率", kind: "number", value: 0.58, min: 0.0, max: 1.0, step: 0.02 },
+        { key: "cloudType", label: "云型 (层云→积云)", kind: "number", value: 0.46, min: 0.0, max: 1.0, step: 0.02 },
+        { key: "cloudBaseAltitude", label: "云底高度 (m)", kind: "number", value: 1480, min: 400, max: 4500, step: 50 },
+        { key: "cloudThickness", label: "云层厚度 (m)", kind: "number", value: 3100, min: 600, max: 8000, step: 100 },
+        { key: "cloudDensityScale", label: "云密度倍率", kind: "number", value: 0.038, min: 0.005, max: 0.14, step: 0.002 },
+        { key: "cloudShapeScale", label: "基础形状平铺 (m)", kind: "number", value: 2650, min: 1000, max: 8000, step: 100 },
+        { key: "cloudDetailScale", label: "细节侵蚀平铺 (m)", kind: "number", value: 620, min: 250, max: 2000, step: 20 },
+        { key: "cloudErosion", label: "边缘侵蚀强度", kind: "number", value: 0.48, min: 0.0, max: 1.2, step: 0.02 },
+        { key: "cloudCurl", label: "Curl 涡旋强度", kind: "number", value: 0.34, min: 0.0, max: 1.5, step: 0.02 },
+        { key: "cloudPhaseG", label: "银边相函数 g", kind: "number", value: 0.78, min: 0.3, max: 0.92, step: 0.02 },
+        { key: "cloudMsBoost", label: "多散射强度 a", kind: "number", value: 0.74, min: 0.1, max: 0.82, step: 0.02 },
+        { key: "cloudMsExtinction", label: "多散射消光 b", kind: "number", value: 0.37, min: 0.15, max: 0.85, step: 0.02 },
+        { key: "cloudAmbientGround", label: "云底环境光系数", kind: "number", value: 0.32, min: 0.0, max: 0.85, step: 0.02 },
+        { key: "cloudGroundBounce", label: "地面反光系数", kind: "number", value: 0.85, min: 0.0, max: 2.0, step: 0.05 },
+        { key: "cloudSelfShadowDist", label: "自阴影步进距 (m)", kind: "number", value: 3200, min: 800, max: 8000, step: 100 },
+        { key: "cloudWeatherTile", label: "天气图平铺 (m)", kind: "number", value: 48000, min: 15000, max: 100000, step: 1000 },
+        { key: "cirrusCoverage", label: "高层薄云覆盖率", kind: "number", value: 0.42, min: 0.0, max: 1.0, step: 0.02 },
+        { key: "cirrusAltitude", label: "高层薄云高度 (m)", kind: "number", value: 10200, min: 6000, max: 18000, step: 200 }
       ]
     },
     {
-      title: "统一雾、光束与风场",
+      title: "光照与环境 / 全局风场",
       expanded: false,
       controls: [
-        { key: "fogEnabled", label: "启用统一雾", kind: "boolean", value: true },
-        { key: "froxelEnabled", label: "3D Froxel 体积雾", kind: "boolean", value: true },
-        { key: "fogDensity", label: "雾浓度倍率", kind: "number", value: 1.0, min: 0.0, max: 3.0, step: 0.05 },
-        { key: "lightShaftsEnabled", label: "远景云隙光束", kind: "boolean", value: true },
-        { key: "windSpeed", label: "全局风速 (m/s)", kind: "number", value: 5.2, min: 0.0, max: 25.0, step: 0.5 }
+        { key: "windSpeed", label: "风速 (m/s)", kind: "number", value: 7.2, min: 0.0, max: 30.0, step: 0.5 },
+        { key: "windDirectionDeg", label: "风向 (°)", kind: "number", value: 52, min: 0, max: 360, step: 5 },
+        { key: "windGustStrength", label: "阵风强度", kind: "number", value: 0.3, min: 0.0, max: 1.0, step: 0.02 },
+        { key: "windGustFreq", label: "阵风频率 (Hz)", kind: "number", value: 0.15, min: 0.02, max: 1.0, step: 0.02 }
       ]
     },
     {

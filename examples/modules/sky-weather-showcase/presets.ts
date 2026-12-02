@@ -1,7 +1,6 @@
 import type { WeatherPresetId } from "../../../engine/src/index.ts";
-import { LOOKOUT_ELEVATION } from "./terrain.ts";
 
-export type CameraPoseId = "pergola" | "vista" | "nightDeck";
+export type CameraPoseId = "horizon" | "plaza" | "sunriseMist" | "colonnade" | "nightPlaza";
 
 export interface CameraPose {
   readonly id: CameraPoseId;
@@ -12,34 +11,55 @@ export interface CameraPose {
   readonly fov: number;
 }
 
-const Y = LOOKOUT_ELEVATION;
-
 export const CAMERA_POSES: readonly CameraPose[] = [
   {
-    id: "pergola",
+    id: "plaza",
     key: "1",
-    label: "观景柱廊",
-    position: [-7.5, Y + 2.2, 8.0],
-    target: [5.5, Y + 5.5, -24.0],
+    label: "1 · 几何广场",
+    position: [-12.5, 2.8, 14.8],
+    target: [0.8, 3.8, -5.0],
+    fov: 55
+  },
+  {
+    id: "horizon",
+    key: "2",
+    label: "2 · 地平线云海",
+    position: [-30.0, 42.0, 160.0],
+    target: [-680.0, 320.0, -2400.0],
+    fov: 58
+  },
+  {
+    id: "sunriseMist",
+    key: "3",
+    label: "3 · 清晨柱廊逆光",
+    position: [11.2, 2.1, 9.4],
+    target: [-2.0, 2.8, -5.2],
     fov: 54
   },
   {
-    id: "vista",
-    key: "2",
-    label: "开阔海天",
-    position: [0.0, Y + 3.2, -9.5],
-    target: [0.0, Y + 22.0, -240.0],
-    fov: 56
+    id: "colonnade",
+    key: "4",
+    label: "4 · 黄昏柱廊体积光",
+    position: [-7.2, 2.0, 2.3],
+    target: [5.6, 2.8, -0.5],
+    fov: 54
   },
   {
-    id: "nightDeck",
-    key: "3",
-    label: "夜色露台",
-    position: [-7.5, Y + 2.2, 8.2],
-    target: [2.5, Y + 7.5, -30.0],
+    id: "nightPlaza",
+    key: "5",
+    label: "5 · 月夜广场",
+    position: [-10.5, 2.6, 11.8],
+    target: [1.2, 4.4, -8.0],
     fov: 54
   }
 ];
+
+/** Backward-compatible camera aliases for automated verification scripts. */
+export const LEGACY_CAMERA_MAP: Readonly<Record<string, CameraPoseId>> = {
+  vista: "horizon",
+  pergola: "colonnade",
+  nightDeck: "nightPlaza"
+};
 
 export interface ShowcaseMoodMapping {
   readonly preset: WeatherPresetId;
@@ -47,16 +67,18 @@ export interface ShowcaseMoodMapping {
   readonly recommendedCamera: CameraPoseId;
   readonly timeOfDay: number;
   readonly localMist: boolean;
+  readonly localMistDensity: number;
+  readonly froxelMaxDistance: number;
 }
 
 export const SHOWCASE_PRESETS: readonly ShowcaseMoodMapping[] = [
-  { preset: "goldenDusk", label: "黄昏 · 柱廊云隙光", recommendedCamera: "pergola", timeOfDay: 16.75, localMist: true },
-  { preset: "morningMist", label: "清晨 · 薄雾海天", recommendedCamera: "vista", timeOfDay: 6.95, localMist: true },
-  { preset: "fairCumulus", label: "晴空 · 海天积云", recommendedCamera: "vista", timeOfDay: 12.8, localMist: false },
-  { preset: "partlyCloudy", label: "多云间晴", recommendedCamera: "vista", timeOfDay: 10.6, localMist: false },
-  { preset: "overcast", label: "厚云阴天", recommendedCamera: "vista", timeOfDay: 14.0, localMist: true },
-  { preset: "moonlitNight", label: "月夜 · 繁星流云", recommendedCamera: "nightDeck", timeOfDay: 23.3, localMist: true },
-  { preset: "clear", label: "晴空万里", recommendedCamera: "vista", timeOfDay: 13.0, localMist: false }
+  { preset: "partlyCloudy", label: "银边云海 · 晴间多云", recommendedCamera: "plaza", timeOfDay: 9.05, localMist: false, localMistDensity: 0.0, froxelMaxDistance: 240 },
+  { preset: "fairCumulus", label: "午后 · 蓬松积云", recommendedCamera: "horizon", timeOfDay: 12.8, localMist: false, localMistDensity: 0.0, froxelMaxDistance: 300 },
+  { preset: "morningMist", label: "清晨 · 晨雾体积光", recommendedCamera: "sunriseMist", timeOfDay: 7.45, localMist: true, localMistDensity: 1.1, froxelMaxDistance: 95 },
+  { preset: "goldenDusk", label: "黄昏 · 柱廊体积光", recommendedCamera: "colonnade", timeOfDay: 16.55, localMist: true, localMistDensity: 1.05, froxelMaxDistance: 95 },
+  { preset: "overcast", label: "厚云阴天", recommendedCamera: "horizon", timeOfDay: 14.0, localMist: true, localMistDensity: 0.45, froxelMaxDistance: 220 },
+  { preset: "moonlitNight", label: "月夜 · 繁星流云", recommendedCamera: "nightPlaza", timeOfDay: 23.3, localMist: true, localMistDensity: 0.38, froxelMaxDistance: 160 },
+  { preset: "clear", label: "晴空万里", recommendedCamera: "plaza", timeOfDay: 13.0, localMist: false, localMistDensity: 0.0, froxelMaxDistance: 300 }
 ];
 
 /** Backward-compatible mood alias map for automated verification scripts. */
