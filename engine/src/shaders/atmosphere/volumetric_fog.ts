@@ -305,6 +305,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   // Disoccluded frustum edges / cuts disable jitter cleanly (reproject_amount = 0) so edges never shimmer.
   var reproject_amount = 0.0;
   var history = vec4f(0.0);
+  var motion_froxels = 0.0;
   if (history_valid && temporal_blend > 0.001) {
     let prev_clip = fog.prev_view_proj * vec4f(center_world, 1.0);
     if (prev_clip.w > 1e-4) {
@@ -326,6 +327,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         let sampled_history = textureSampleLevel(history_volume, linear_sampler, prev_uvw, 0.0);
         if (all(sampled_history >= vec4f(0.0)) && all(sampled_history <= vec4f(65504.0))) {
           history = sampled_history;
+          let uv_delta = length((prev_uv - center_uv) * dims_f.xy);
+          let slice_delta = abs(prev_slice - center_slice) * dims_f.z;
+          motion_froxels = uv_delta * 0.55 + slice_delta * 0.85;
           reproject_amount = clamp(temporal_blend, 0.0, 0.95);
         }
       }
@@ -401,30 +405,54 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     let sun_dir = normalize(environment.sun_direction_world);
 
     // 2a. Direct sunlight + VSM volumetric shadows + Cloud BSM + HG-Draine / solar cone phase.
+    // Strictly decouples solar irradiance (along sun_dir, 0 below horizon) from lunar irradiance
+    // (along moon_dir) so nighttime moonlight can never focus into a fake underground sun!
+    let sky_weight = fog.lightning_flash_and_sky.w;
     if ((fog.control_and_counts.x & FOG_FLAG_SOLAR_BIT) != 0u && environment.solar_disabled == 0u) {
-      var sun_vis = 1.0;
-      ${
-        withShadows
-          ? `if ((fog.control_and_counts.x & FOG_FLAG_SHADOWS_BIT) != 0u) {
-        var incident: GpuPrimitiveTypeTable;
-        incident.direction = sun_dir;
-        incident.color = vec3f(1.0);
-        sun_vis = vsm_sample_directional(sample_world, sun_dir, incident, vec2f(id.xy));
-      }`
-          : ""
+      let sun_irr = atmosphere_sun_direct_irradiance(sample_world, environment, trans_lut, linear_sampler);
+      if (any(sun_irr > vec3f(1e-7))) {
+        var sun_vis = 1.0;
+        ${
+          withShadows
+            ? `if ((fog.control_and_counts.x & FOG_FLAG_SHADOWS_BIT) != 0u) {
+          var incident: GpuPrimitiveTypeTable;
+          incident.direction = sun_dir;
+          incident.color = vec3f(1.0);
+          sun_vis = vsm_sample_directional(sample_world, sun_dir, incident, vec2f(id.xy));
+        }`
+            : ""
+        }
+        if ((fog.control_and_counts.x & FOG_FLAG_CLOUDS_BSM_BIT) != 0u) {
+          sun_vis *= cloud_solar_world(sample_world);
+        }
+        if (sun_vis > 1e-5) {
+          var eff_g_sun = effective_g;
+          var eff_exp_sun = fog.inscatter_exp_and_filter.x;
+          var self_atten = 1.0;
+          // Apply physical fog self-extinction when sky-lit scene fog is active (preserves exact
+          // sky_weight == 0 single-scattering Beer-Lambert oracle parity).
+          if (sky_weight > 0.0) {
+            let sun_self_t = fog_sun_self_transmittance(sample_world.y, sun_dir.y, fog);
+            eff_g_sun = mix(0.24, eff_g_sun, sun_self_t);
+            eff_exp_sun = eff_exp_sun * sun_self_t;
+            self_atten = mix(0.25, 1.0, sun_self_t);
+          }
+          let phase = fog_solar_phase(dot(view_dir, sun_dir), eff_g_sun, eff_exp_sun, false);
+          in_scattering += scattering * sun_irr * fog.inscatter_color_and_max_opacity.rgb *
+            (sun_vis * phase * self_atten);
+        }
       }
-      if ((fog.control_and_counts.x & FOG_FLAG_CLOUDS_BSM_BIT) != 0u) {
-        sun_vis *= cloud_solar_world(sample_world);
-      }
-      if (sun_vis > 1e-5) {
-        let sun_irr = atmosphere_sun_irradiance(sample_world, environment, trans_lut, linear_sampler);
-        let phase = fog_solar_phase(dot(view_dir, sun_dir), effective_g, fog.inscatter_exp_and_filter.x, false);
-        in_scattering += scattering * sun_irr * fog.inscatter_color_and_max_opacity.rgb * (sun_vis * phase);
+      if (environment.moon_intensity > 0.0) {
+        let moon_irr = atmosphere_moon_direct_irradiance(sample_world, environment, trans_lut, linear_sampler);
+        if (any(moon_irr > vec3f(1e-7))) {
+          let moon_dir = normalize(environment.moon_direction_world);
+          let moon_phase = fog_hg_phase(min(effective_g, 0.45), dot(view_dir, moon_dir));
+          in_scattering += scattering * moon_irr * moon_phase;
+        }
       }
     }
 
     // 2b. Sky ambient in-scattering via Hillaire SkyIrradiance LUT + night airglow.
-    let sky_weight = fog.lightning_flash_and_sky.w;
     if (sky_weight > 0.0) {
       let planet = atmosphere_world_to_planet_radius(sample_world, environment.world_to_unit, environment.bottom_radius);
       let r = atmosphere_clamp_radius(length(planet), environment.bottom_radius, environment.top_radius);
@@ -479,7 +507,27 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 
   var current = fog_sanitize_vec4(vec4f(in_scattering, mean_extinction));
   if (reproject_amount > 0.001) {
-    current = fog_sanitize_vec4(mix(current, history, reproject_amount));
+    // Motion-adaptive temporal decay + energy clamp (Frostbite/UE5 anti-comet-tail guard):
+    // when orbiting/panning rapidly, view-dependent solar Mie cones and point-light cores shift across
+    // coarse 160x90x64 Froxels; decaying blend weight and clamping stale bright peaks eliminates comet tails
+    // while keeping stationary volumetric god rays noise-free at full temporalBlend.
+    let motion_t = smoothstep(0.08, 1.4, motion_froxels);
+    let vel_decay = exp(-min(motion_froxels, 5.0) * 0.72);
+    let curr_luma = max(current.r, max(current.g, current.b));
+    let hist_luma = max(history.r, max(history.g, history.b));
+    let max_ratio = mix(4.0, 1.35, motion_t);
+    let min_ratio = mix(0.25, 0.72, motion_t);
+    var clamped_hist = history;
+    if (hist_luma > 1e-6) {
+      let upper = curr_luma * max_ratio + mix(0.015, 0.002, motion_t);
+      let lower = curr_luma * min_ratio;
+      let target_luma = clamp(hist_luma, lower, upper);
+      clamped_hist = vec4f(history.rgb * (target_luma / hist_luma), history.a);
+    }
+    let luma_gap = abs(hist_luma - curr_luma) / max(max(hist_luma, curr_luma), 1e-4);
+    let mismatch_decay = mix(1.0, 1.0 - luma_gap * 0.75, motion_t);
+    let effective_blend = clamp(reproject_amount * vel_decay * mismatch_decay, 0.0, 0.95);
+    current = fog_sanitize_vec4(mix(current, clamped_hist, effective_blend));
   }
 
   textureStore(output_scatter, id, current);

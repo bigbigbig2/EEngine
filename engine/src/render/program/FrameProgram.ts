@@ -135,6 +135,8 @@ export type FrameProgramRequest = FrameProgramBase &
         fsr3Enabled?: boolean;
         /** Perf-host diagnostic: keep the semantic bloom edge but bypass Bloom passes. */
         bloomEnabled?: boolean;
+        /** Optional Takram-style optical lens flare (halo, glare, ghosts) chained onto Bloom/up0. */
+        lensFlareEnabled?: boolean;
         /** Optional final debug resolve. `none` keeps the production presentation. */
         debugView?: RenderDebugView;
       }>
@@ -844,6 +846,7 @@ function normalizeRequest(request: FrameProgramRequest): FrameProgramRequest {
     shadowProfile,
     fsr3Enabled: request.fsr3Enabled !== false,
     bloomEnabled: request.bloomEnabled !== false,
+    lensFlareEnabled: request.lensFlareEnabled === true,
     debugView,
   });
 }
@@ -889,6 +892,7 @@ function structuralKey(request: FrameProgramRequest): string {
     request.environmentSource,
     request.fsr3Enabled !== false,
     request.bloomEnabled !== false,
+    request.lensFlareEnabled === true,
     request.debugView ?? RenderDebugViewValue.None,
   ]);
 }

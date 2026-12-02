@@ -24,6 +24,7 @@ export interface EmptySceneFrameContext {
   readonly bloom: BloomPass;
   readonly fsr3Enabled: boolean;
   readonly bloomEnabled: boolean;
+  readonly lensFlareEnabled: boolean;
   readonly frameCount: number;
   readonly deviceEpoch: number;
   readonly authoredBackgroundExposure: number;
@@ -218,7 +219,7 @@ export function renderEmptySceneFrame(
       timeSeconds: snapshot.timeSeconds
     }
   };
-  const graphKey = `zero/${cloudsEnabled}/${fogEnabled}/${descriptor.id}/${state.identity}/${world.identity}/${state.width}/${state.height}/${state.outputWidth}/${state.outputHeight}/${state.format}/${source}/${policy}/${ctx.bloomEnabled}`;
+  const graphKey = `zero/${cloudsEnabled}/${fogEnabled}/${descriptor.id}/${state.identity}/${world.identity}/${state.width}/${state.height}/${state.outputWidth}/${state.outputHeight}/${state.format}/${source}/${policy}/${ctx.bloomEnabled}/${ctx.lensFlareEnabled}`;
   const compiled = ctx.graphCache.getOrCreate(
     graphKey,
     () => {
@@ -229,6 +230,7 @@ export function renderEmptySceneFrame(
           policy,
           physical: world.physical,
           bloom: ctx.bloomEnabled,
+          lensFlare: ctx.lensFlareEnabled,
           toneMapping: ctx.displayToneMapping
         },
         {

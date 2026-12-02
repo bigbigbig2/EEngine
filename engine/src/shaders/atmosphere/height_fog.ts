@@ -202,6 +202,28 @@ fn fog_exponential_layer_integral(
   }
   return clamped_part + max(exp_part, 0.0);
 }
+
+// Closed-form O(1) solar self-extinction through the dual-layer height fog along the sun ray:
+// prevents thick low-visibility fog (e.g. 0.4 km soup fog) from focusing unattenuated sunlight
+// into an artificial sharp hotspot while preserving crisp morning/dusk mist shafts.
+fn fog_sun_self_transmittance(sample_y: f32, sun_y: f32, fog: FogParameters) -> f32 {
+  let sigma_t = dot(fog.primary_extinction_falloff.rgb, vec3f(0.33333334));
+  if (sigma_t <= 1e-8) {
+    return 1.0;
+  }
+  let dy = max(sun_y, 0.035);
+  let base_h1 = fog.height_range_and_flags.x;
+  let falloff1 = fog.primary_extinction_falloff.w;
+  let base_h2 = fog.height_range_and_flags.z;
+  let falloff2 = fog.height_range_and_flags.w;
+  let density2 = fog.second_layer_and_noise.x;
+  let p1 = fog_exponential_layer_integral(sample_y, dy, 0.0, 12000.0, base_h1, falloff1);
+  var p2 = 0.0;
+  if (density2 > 1e-6) {
+    p2 = density2 * fog_exponential_layer_integral(sample_y, dy, 0.0, 12000.0, base_h2, falloff2);
+  }
+  return exp(-min(sigma_t * (p1 + p2), 20.0));
+}
 `;
 
 export const FOG_TYPES_AND_SAMPLING_WGSL = /* wgsl */ `
@@ -306,10 +328,33 @@ fn fog_eval_analytic_height_raw(
 
   var direct_light = vec3f(0.0);
   if ((fog.control_and_counts.x & FOG_FLAG_SOLAR_BIT) != 0u && env.solar_disabled == 0u && sun_cloud_vis > 1e-5) {
-    let sun_irr = atmosphere_sun_irradiance(sample_world, env, trans_lut, lut_sampler);
-    let cos_theta = dot(dir_world, sun_dir);
-    let phase = fog_solar_phase(cos_theta, fog.primary_scattering_g.w, fog.inscatter_exp_and_filter.x, true);
-    direct_light = sun_irr * fog.inscatter_color_and_max_opacity.rgb * (phase * sun_cloud_vis);
+    // Strictly evaluate solar direct irradiance along sun_dir (never moonlight along an underground sun!).
+    let sun_irr = atmosphere_sun_direct_irradiance(sample_world, env, trans_lut, lut_sampler);
+    if (any(sun_irr > vec3f(1e-7))) {
+      let cos_theta = dot(dir_world, sun_dir);
+      var eff_g = fog.primary_scattering_g.w;
+      var eff_exp = fog.inscatter_exp_and_filter.x;
+      var self_atten = 1.0;
+      // In full-scene horizon-lit mode, apply physical fog solar self-extinction & multiple-scattering
+      // isotropization so thick 0.4 km soup fog diffuses sunlight instead of burning a sharp sun hotspot.
+      if (horizon_sky_radiance.x >= 0.0) {
+        let sun_self_t = fog_sun_self_transmittance(sample_world.y, sun_dir.y, fog);
+        eff_g = mix(0.22, eff_g, sun_self_t);
+        eff_exp = eff_exp * sun_self_t;
+        self_atten = mix(0.28, 1.0, sun_self_t);
+      }
+      let phase = fog_solar_phase(cos_theta, eff_g, eff_exp, true);
+      direct_light = sun_irr * fog.inscatter_color_and_max_opacity.rgb * (phase * sun_cloud_vis * self_atten);
+    }
+    // Separate physically aligned lunar fog scattering along moon_dir (cool neutral, never underground sun!).
+    if (env.moon_intensity > 0.0) {
+      let moon_irr = atmosphere_moon_direct_irradiance(sample_world, env, trans_lut, lut_sampler);
+      if (any(moon_irr > vec3f(1e-7))) {
+        let moon_dir = normalize(env.moon_direction_world);
+        let moon_phase = fog_hg_phase(min(fog.primary_scattering_g.w, 0.45), dot(dir_world, moon_dir));
+        direct_light += moon_irr * (moon_phase * sun_cloud_vis);
+      }
+    }
   }
 
   // Indirect hemisphere sky light via Hillaire SkyIrradiance LUT (64x16).
@@ -433,7 +478,8 @@ fn fog_evaluate_unified_horizon_lit(
   if (!fog_is_enabled(fog)) {
     return FogOpticalResult(vec3f(0.0), vec3f(1.0));
   }
-  let max_dist = fog.height_range_and_flags.y;
+  let raw_max_dist = fog.height_range_and_flags.y;
+  let max_dist = select(raw_max_dist, 100000.0, raw_max_dist <= 0.0);
   let froxel_on = fog_is_froxel_enabled(fog);
   let froxel_far = fog.grid_dims_and_far.w;
 
@@ -446,7 +492,9 @@ fn fog_evaluate_unified_horizon_lit(
   // Far analytic height fog starts strictly at exact Euclidean ray distance where Froxel ends
   // (froxel_far / cos_view), guaranteeing zero gap and zero overlap even at 60-90 deg FOV corners.
   let far_start = select(0.0, fog_froxel_far_ray_distance(dir_world, fog), froxel_on);
-  let far_end = select(min(ray_distance, max_dist), max_dist, is_sky);
+  let sky_limit = min(max_dist, 100000.0);
+  let opaque_limit = select(min(ray_distance, max_dist), ray_distance, raw_max_dist <= 0.0);
+  let far_end = select(opaque_limit, sky_limit, is_sky);
   var far_opt = FogOpticalResult(vec3f(0.0), vec3f(1.0));
   if (far_end > far_start + 1e-3) {
     far_opt = fog_eval_analytic_height_raw(

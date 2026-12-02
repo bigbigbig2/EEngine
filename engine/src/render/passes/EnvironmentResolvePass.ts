@@ -112,6 +112,25 @@ fn cloud_upsample_bilateral(
     return sum_col / sum_w;
   }
   return textureLoad(cloud_l, center_coord, 0);
+}
+
+// Conservative 4-tap minimum cloud transmittance for ultra-bright 50,000-radiance celestial disks:
+// prevents half-res bilinear filtering at cloud edges from leaking T=1 clear sky across the sun,
+// and ensures 95%+ opaque clouds smoothly extinguish direct sun disk burn-through.
+fn cloud_celestial_visibility(pixel_id: vec2u, jitter_px: vec2f) -> f32 {
+  let cloud_dims = vec2i(textureDimensions(cloud_l));
+  let cpos = (vec2f(pixel_id) + 0.5 + jitter_px) / f32(cloud_view.size.w);
+  let cbase = vec2i(floor(cpos - 0.5));
+  let c00 = clamp(cbase, vec2i(0), cloud_dims - vec2i(1));
+  let c10 = clamp(cbase + vec2i(1, 0), vec2i(0), cloud_dims - vec2i(1));
+  let c01 = clamp(cbase + vec2i(0, 1), vec2i(0), cloud_dims - vec2i(1));
+  let c11 = clamp(cbase + vec2i(1, 1), vec2i(0), cloud_dims - vec2i(1));
+  let t00 = clamp(textureLoad(cloud_l, c00, 0).a, 0.0, 1.0);
+  let t10 = clamp(textureLoad(cloud_l, c10, 0).a, 0.0, 1.0);
+  let t01 = clamp(textureLoad(cloud_l, c01, 0).a, 0.0, 1.0);
+  let t11 = clamp(textureLoad(cloud_l, c11, 0).a, 0.0, 1.0);
+  let min_t = min(min(t00, t10), min(t01, t11));
+  return pow(smoothstep(0.05, 0.90, min_t), 1.8);
 }`
     : ""
 }
@@ -241,9 +260,22 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         moon_disk = atmosphere_moon_disk_radiance(direction, moon, sun, environment.moon_intensity, nx, ny);
       }
       let far_celestial = (atmosphere_solar_luminance(environment.sun_irradiance) * disk + moon_disk) * sky.transmittance;
+      let celestial_vis = select(cloud_trans, cloud_celestial_visibility(id.xy, jitter_px), need_quad);
+      var solar_aureole = vec3f(0.0);
+      if (environment.solar_disabled == 0u && dot(direction, sun) > 0.80) {
+        let sun_dir_irr = atmosphere_sun_direct_irradiance(origin, environment, transmittance, lut_sampler);
+        solar_aureole = atmosphere_solar_aureole_radiance(
+          direction,
+          sun,
+          sun_dir_irr,
+          sky.transmittance,
+          environment.mie_scattering.x
+        );
+      }
       let stars = atmosphere_starfield_radiance(direction, environment.star_intensity, sky.transmittance * cloud_trans, settings.w);
       sky_radiance = cloud_rgb * environment.sky_luminance_scale +
-        cloud_trans * (sky.luminance * environment.sky_luminance_scale + far_celestial) +
+        cloud_trans * ((sky.luminance + solar_aureole) * environment.sky_luminance_scale) +
+        celestial_vis * far_celestial +
         stars;
           `
           : `
@@ -287,8 +319,19 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
           neighbor_y
         );
       }
+      var solar_aureole = vec3f(0.0);
+      if (environment.solar_disabled == 0u && dot(direction, sun) > 0.80) {
+        let sun_dir_irr = atmosphere_sun_direct_irradiance(origin, environment, transmittance, lut_sampler);
+        solar_aureole = atmosphere_solar_aureole_radiance(
+          direction,
+          sun,
+          sun_dir_irr,
+          sky.transmittance,
+          environment.mie_scattering.x
+        );
+      }
       let stars = atmosphere_starfield_radiance(direction, environment.star_intensity, sky.transmittance, settings.w);
-      sky_radiance = sky.luminance * environment.sky_luminance_scale +
+      sky_radiance = (sky.luminance + solar_aureole) * environment.sky_luminance_scale +
         (atmosphere_solar_luminance(environment.sun_irradiance) * disk + moon_disk) * sky.transmittance +
         stars;
           `

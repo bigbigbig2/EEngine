@@ -201,16 +201,21 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let divergence = motion_divergence(uv, motion, depth);
   let transparency_uv = clamp_uv(uv, constants.render_size, textureDimensions(transparency_mask));
   let transparency = textureSampleLevel(transparency_mask, linear_clamp, transparency_uv, 0.0).x;
-  let reactiveness = max(divergence, transparency);
+  let pixel_luma = textureLoad(current_luma, pixel, 0).x * exposure();
+  // Prevent FSR3 history lock/accumulation smearing on extreme-HDR sky solar disks during fast camera pans.
+  let sky_sun_reactive = select(0.0, smoothstep(8.0, 40.0, pixel_luma) * 0.85, depth <= 1e-6);
+  let reactiveness = max(max(divergence, transparency), sky_sun_reactive);
   let accumulation = update_accumulation(pixel, uv, motion, disocclusion, change);
   textureStore(dilated_reactive, pixel,
     vec4f(reactiveness, disocclusion, change, accumulation));
-  let lock_strength = thin_feature_confidence(pixel);
-  if (lock_strength > 0.01) {
-    let high_pixel = vec2i(floor((vec2f(pixel) + vec2f(0.5) - constants.jitter_offset) /
-      vec2f(constants.render_size) * vec2f(constants.upscale_size)));
-    if (all(high_pixel >= vec2i(0)) && all(high_pixel < constants.upscale_size)) {
-      textureStore(new_locks, high_pixel, vec4f(lock_strength, 0.0, 0.0, 0.0));
+  if (depth > 1e-6) {
+    let lock_strength = thin_feature_confidence(pixel);
+    if (lock_strength > 0.01) {
+      let high_pixel = vec2i(floor((vec2f(pixel) + vec2f(0.5) - constants.jitter_offset) /
+        vec2f(constants.render_size) * vec2f(constants.upscale_size)));
+      if (all(high_pixel >= vec2i(0)) && all(high_pixel < constants.upscale_size)) {
+        textureStore(new_locks, high_pixel, vec4f(lock_strength, 0.0, 0.0, 0.0));
+      }
     }
   }
 }

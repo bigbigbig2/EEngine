@@ -795,6 +795,7 @@ export class WeatherController {
       noiseScale: resolved.fog.noiseScale,
       skyContribution: resolved.fog.skyContribution,
       startDistance: resolved.fog.startDistance,
+      maxDistance: resolved.fog.maxDistance,
       maxOpacity: resolved.fog.maxOpacity,
       inscatterColor: [...resolved.fog.inscatterColor],
       inscatterExponent: resolved.fog.inscatterExponent,

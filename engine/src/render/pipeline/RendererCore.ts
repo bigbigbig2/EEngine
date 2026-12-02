@@ -73,7 +73,12 @@ import {
   frameTemporalPolicy,
   frameUsesInlineTemporalClassification
 } from "../program/FrameProgram.js";
-import { BloomPass } from "../passes/BloomPass.js";
+import {
+  BloomPass,
+  DEFAULT_LENS_FLARE_SETTINGS,
+  normalizeLensFlareSettings,
+  type LensFlareSettings
+} from "../passes/BloomPass.js";
 import { RenderDebugViewPass } from "../passes/RenderDebugViewPass.js";
 import { nativeSurfaceDebugMode, isNativeSurfaceOverlay } from "../../debug/NativeSurfaceDebug.js";
 import {
@@ -1588,6 +1593,21 @@ export class Renderer {
     }
   }
   bloom_enabled = true;
+  private _lensFlareSettings: Readonly<LensFlareSettings> = DEFAULT_LENS_FLARE_SETTINGS;
+  get lens_flare_enabled(): boolean {
+    return this._lensFlareSettings.enabled;
+  }
+  set lens_flare_enabled(enabled: boolean) {
+    this.setLensFlare({ enabled });
+  }
+  get lensFlare(): Readonly<LensFlareSettings> {
+    return this._lensFlareSettings;
+  }
+  setLensFlare(update: Partial<LensFlareSettings>): Readonly<LensFlareSettings> {
+    this._lensFlareSettings = normalizeLensFlareSettings(this._lensFlareSettings, update);
+    this._bloom?.setLensFlare(this._lensFlareSettings);
+    return this._lensFlareSettings;
+  }
   /** Diagnostic counter sampling; the normal production frame keeps shader atomics off. */
   packed_visibility_current_hzb_late_recheck_enabled = true;
   /** Actual submitted Renderer frame count.
@@ -2473,6 +2493,7 @@ export class Renderer {
     this.viewOutput = new ViewOutputPass(device);
     this._sssrDebug = new SssrDebug(device);
     this._bloom = new BloomPass(device);
+    this._bloom.setLensFlare(this._lensFlareSettings);
     this._renderDebugViewPass = new RenderDebugViewPass(this._graphics);
 
     // The pinned Takram LUT profile is device-local and recorded into the
@@ -4363,6 +4384,7 @@ export class Renderer {
         environmentSource,
         fsr3Enabled: this.fsr3_enabled && descriptor.options.temporal !== false,
         bloomEnabled: this.bloom_enabled,
+        lensFlareEnabled: this.bloom_enabled && this.lens_flare_enabled,
         debugView: this._render_debug_view
       });
       assertFrameProgramBindings(program, graphBindings);
@@ -4655,6 +4677,7 @@ export class Renderer {
         bloom: this._bloom,
         fsr3Enabled: this.fsr3_enabled,
         bloomEnabled: this.bloom_enabled,
+        lensFlareEnabled: this.bloom_enabled && this.lens_flare_enabled,
         frameCount: this.frame_count,
         deviceEpoch: this.deviceEpoch,
         authoredBackgroundExposure: this._authoredBackgroundExposure,

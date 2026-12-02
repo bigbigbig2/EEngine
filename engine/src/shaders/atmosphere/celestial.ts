@@ -48,6 +48,31 @@ fn atmosphere_solar_luminance(irradiance: vec3f) -> vec3f {
     vec3f(98242.786222, 69954.398112, 66475.012354) * ATMOSPHERE_LUMINANCE_SCALE;
 }
 
+// Full-resolution physical Mie solar aureole (restores the sharp 0.3-18 deg forward aerosol corona
+// under-sampled by the coarse 192x108 SkyView LUT, matching Bruneton/Takram atmospheric solar glow).
+// Driven strictly by physical ground sun transmittance & Mie turbidity and composited behind clouds/fog.
+fn atmosphere_solar_aureole_radiance(
+  ray: vec3f,
+  sun: vec3f,
+  sun_direct_irr: vec3f,
+  sky_transmittance: vec3f,
+  mie_scattering_r: f32
+) -> vec3f {
+  let cos_theta = dot(ray, sun);
+  if (cos_theta <= 0.80 || all(sun_direct_irr <= vec3f(1e-7))) {
+    return vec3f(0.0);
+  }
+  let theta = acos(clamp(cos_theta, -1.0, 1.0));
+  let turb = clamp(mie_scattering_r / 0.003996, 0.25, 3.5);
+  // C2 smooth cutoff window guarantees exact zero value and zero slope before cos_theta = 0.80.
+  let window = smoothstep(0.80, 0.94, cos_theta);
+  // Tight crisp corona hugging the 0.27-deg solar disk + delicate forward Mie atmospheric veil.
+  let inner_corona = exp(-pow(theta / 0.011, 1.25)) * 0.36;
+  let mid_aureole = pow(max(cos_theta, 0.0), 64.0) * 0.14 + pow(max(cos_theta, 0.0), 18.0) * 0.032;
+  let horizon_boost = 0.55 + 0.45 * turb;
+  return sun_direct_irr * sky_transmittance * ((inner_corona + mid_aureole) * window * horizon_boost);
+}
+
 fn atmosphere_moon_coverage(
   ray: vec3f,
   moon: vec3f${compute ? ",\n  ray_x: vec3f,\n  ray_y: vec3f" : ""}

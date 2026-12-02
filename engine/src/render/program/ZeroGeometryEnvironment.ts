@@ -33,6 +33,7 @@ export function lowerZeroGeometryEnvironment(
     policy: "native" | "upscale" | "bypass";
     physical: PhysicalEnvironmentRuntime | null;
     bloom: boolean;
+    lensFlare?: boolean;
     toneMapping: "engine" | "neutral" | "aces" | "reinhard";
   },
   owners: { environmentResolve: EnvironmentResolvePass; bloom: BloomPass; present: SurfacePresentPass }
@@ -311,7 +312,8 @@ export function lowerZeroGeometryEnvironment(
     preExposure: exposure,
     width: state.outputWidth,
     height: state.outputHeight,
-    enabled: options.bloom
+    enabled: options.bloom,
+    lensFlareEnabled: options.lensFlare === true
   });
   owners.present.addToGraph(
     graph,

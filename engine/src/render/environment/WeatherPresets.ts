@@ -71,6 +71,7 @@ export interface WeatherFogPreset {
   readonly noiseScale: number;
   readonly skyContribution: number;
   readonly startDistance: number;
+  readonly maxDistance: number;
   readonly maxOpacity: number;
   readonly inscatterColor: Vec3Tuple;
   readonly inscatterExponent: number;
@@ -179,6 +180,7 @@ const BASE_FOG: WeatherFogPreset = Object.freeze({
   noiseScale: 0.018,
   skyContribution: 1.0,
   startDistance: 0,
+  maxDistance: 100000,
   maxOpacity: 1.0,
   inscatterColor: Object.freeze([1.0, 0.96, 0.88] as const),
   inscatterExponent: 6.0,
@@ -582,6 +584,7 @@ export function blendWeatherPresets(
       noiseScale: lerp(from.fog.noiseScale, to.fog.noiseScale, t),
       skyContribution: lerp(from.fog.skyContribution, to.fog.skyContribution, t),
       startDistance: lerp(from.fog.startDistance, to.fog.startDistance, t),
+      maxDistance: lerp(from.fog.maxDistance, to.fog.maxDistance, t),
       maxOpacity: lerp(from.fog.maxOpacity, to.fog.maxOpacity, t),
       inscatterColor: lerpVec3(from.fog.inscatterColor, to.fog.inscatterColor, t),
       inscatterExponent: lerp(from.fog.inscatterExponent, to.fog.inscatterExponent, t),

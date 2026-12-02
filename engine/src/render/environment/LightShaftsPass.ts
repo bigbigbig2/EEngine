@@ -2,7 +2,7 @@ import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
-import type { LightShaftSettings } from "../../scene/Scene.js";
+import type { HeightFogSettings, LightShaftSettings } from "../../scene/Scene.js";
 import {
   LIGHT_SHAFTS_OCCLUSION_WGSL,
   LIGHT_SHAFTS_RADIAL_BLUR_WGSL,
@@ -26,6 +26,8 @@ export interface LightShaftsEncodeInput {
   readonly internalWidth: number;
   readonly internalHeight: number;
   readonly frameIndex: number;
+  /** Optional active scene height fog profile used to attenuate distant sun shafts through thick fog. */
+  readonly fogSettings?: Readonly<HeightFogSettings>;
 }
 
 /**
@@ -242,11 +244,18 @@ export class LightShaftsPass {
     const optical = resolveAtmosphereOpticalProfile(input.environment);
     const groundSun = physicalGroundSunIrradiance(input.environment.sunIrradiance, sunDir[1], optical);
     const tint = input.settings.tint;
+    // Physically extinguish distant crepuscular shafts through thick height fog so 0.4 km pea-soup fog
+    // blocks the solar shaft source instead of stamping a bright white sun orb over opaque fog.
+    const sunFogTrans = computeSunFogTransmittance(
+      input.cameraPosition[1],
+      sunDir[1],
+      input.fogSettings
+    );
 
     const uniformData = new Float32Array(12);
     uniformData[0] = sunUvX;
     uniformData[1] = sunUvY;
-    uniformData[2] = totalFade;
+    uniformData[2] = totalFade * sunFogTrans;
     uniformData[3] = input.settings.intensity;
     uniformData[4] = input.settings.decay;
     uniformData[5] = input.settings.density;
@@ -325,6 +334,82 @@ export class LightShaftsPass {
 }
 
 function smoothstep(edge0: number, edge1: number, x: number): number {
-  const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
+  const t = Math.max(0, Math.min(1, (x - edge0) / Math.max(edge1 - edge0, 1e-6)));
   return t * t * (3 - 2 * t);
+}
+
+function evalLayerIntegralCpu(
+  y0: number,
+  dy: number,
+  tEnd: number,
+  baseH: number,
+  falloff: number
+): number {
+  if (tEnd <= 1e-4) {
+    return 0;
+  }
+  if (falloff <= 1e-6) {
+    return tEnd;
+  }
+  const h0 = y0 - baseH;
+  const h1 = y0 + dy * tEnd - baseH;
+  if (h0 <= 0 && h1 <= 0) {
+    return tEnd;
+  }
+  let a = 0;
+  let clampedPart = 0;
+  if (h0 < 0 && h1 > 0) {
+    const tCross = (baseH - y0) / Math.max(dy, 1e-6);
+    clampedPart = Math.max(0, Math.min(tCross, tEnd));
+    a = clampedPart;
+  }
+  const expLen = Math.max(0, tEnd - a);
+  if (expLen <= 1e-4) {
+    return clampedPart;
+  }
+  const ha = Math.max(y0 + dy * a - baseH, 0);
+  const k = falloff * dy;
+  const baseExp = Math.exp(-Math.min(falloff * ha, 80));
+  let expPart = 0;
+  if (Math.abs(k * expLen) < 1e-3) {
+    const x = k * expLen;
+    expPart = baseExp * expLen * (1 - 0.5 * x + (x * x) / 6);
+  } else {
+    const decay = Math.exp(-Math.max(-80, Math.min(80, k * expLen)));
+    expPart = (baseExp * (1 - decay)) / k;
+  }
+  return clampedPart + Math.max(expPart, 0);
+}
+
+function computeSunFogTransmittance(
+  cameraY: number,
+  sunY: number,
+  fog?: Readonly<HeightFogSettings>
+): number {
+  if (!fog || !fog.enabled) {
+    return 1;
+  }
+  const sigmaT =
+    ((fog.extinction?.[0] ?? 0) + (fog.extinction?.[1] ?? 0) + (fog.extinction?.[2] ?? 0)) / 3;
+  if (sigmaT <= 1e-8) {
+    return 1;
+  }
+  const dy = Math.max(sunY, 0.02);
+  const maxDist = (fog.maxDistance ?? 0) > 0 ? Math.min(fog.maxDistance, 30000) : 30000;
+  const p1 = evalLayerIntegralCpu(cameraY, dy, maxDist, fog.baseHeight, fog.heightFalloff);
+  const secondDensity = fog.secondDensity ?? 0;
+  const p2 =
+    secondDensity > 1e-6
+      ? secondDensity *
+        evalLayerIntegralCpu(
+          cameraY,
+          dy,
+          maxDist,
+          fog.secondBaseHeight ?? 0,
+          fog.secondHeightFalloff ?? 0.05
+        )
+      : 0;
+  const rawTrans = Math.exp(-Math.min(sigmaT * (p1 + p2), 40));
+  const maxOp = Math.max(0, Math.min(1, fog.maxOpacity ?? 1));
+  return Math.max(0, Math.min(1, 1 - Math.min(1 - rawTrans, maxOp)));
 }

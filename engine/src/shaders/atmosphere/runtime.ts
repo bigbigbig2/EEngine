@@ -292,7 +292,7 @@ fn atmosphere_sky_view_direction_uv(
   );
 }
 
-fn atmosphere_sun_irradiance(
+fn atmosphere_sun_direct_irradiance(
   world: vec3f,
   environment: PhysicalEnvironmentParameters,
   trans: texture_2d<f32>,
@@ -317,6 +317,9 @@ fn atmosphere_sun_irradiance(
   let sin_horizon = environment.bottom_radius / radius;
   let cos_horizon = -sqrt(max(1.0 - sin_horizon * sin_horizon, 0.0));
   let horizon = smoothstep(-sin_horizon * 0.004675, sin_horizon * 0.004675, cosine - cos_horizon);
+  if (horizon <= 0.0) {
+    return vec3f(0.0);
+  }
   let uv = atmosphere_transmittance_uv_radii(
     radius,
     cosine,
@@ -324,30 +327,60 @@ fn atmosphere_sun_irradiance(
     environment.top_radius
   );
   let transmission = textureSampleLevel(trans, s, uv, 0.0).rgb * horizon;
-  var direct = environment.sun_irradiance * transmission *
+  return environment.sun_irradiance * transmission *
     ATMOSPHERE_SUN_RADIANCE_TO_LUMINANCE * ATMOSPHERE_LUMINANCE_SCALE;
+}
 
-  // Energy-consistent direct moonlight handoff sharing the physical TOA lunar spectrum.
-  if (environment.moon_intensity > 0.0) {
-    let moon_dir = normalize(environment.moon_direction_world);
-    let moon_cos = clamp(dot(up, moon_dir), -1.0, 1.0);
-    let moon_horizon = smoothstep(
-      -sin_horizon * 0.00455,
-      sin_horizon * 0.00455,
-      moon_cos - cos_horizon
-    );
-    if (moon_horizon > 0.0) {
-      let moon_uv = atmosphere_transmittance_uv_radii(
-        radius,
-        moon_cos,
-        environment.bottom_radius,
-        environment.top_radius
-      );
-      let moon_trans = textureSampleLevel(trans, s, moon_uv, 0.0).rgb * moon_horizon;
-      direct += atmosphere_lunar_irradiance_scale(environment) * moon_trans;
-    }
+fn atmosphere_moon_direct_irradiance(
+  world: vec3f,
+  environment: PhysicalEnvironmentParameters,
+  trans: texture_2d<f32>,
+  s: sampler
+) -> vec3f {
+  if (environment.moon_intensity <= 0.0) {
+    return vec3f(0.0);
   }
-  return direct;
+  let point = atmosphere_world_to_planet_radius(
+    world,
+    environment.world_to_unit,
+    environment.bottom_radius
+  );
+  let radius = atmosphere_clamp_radius(
+    length(point),
+    environment.bottom_radius,
+    environment.top_radius
+  );
+  let up = point / max(length(point), 1e-6);
+  let moon_dir = normalize(environment.moon_direction_world);
+  let moon_cos = clamp(dot(up, moon_dir), -1.0, 1.0);
+  let sin_horizon = environment.bottom_radius / radius;
+  let cos_horizon = -sqrt(max(1.0 - sin_horizon * sin_horizon, 0.0));
+  let moon_horizon = smoothstep(
+    -sin_horizon * 0.00455,
+    sin_horizon * 0.00455,
+    moon_cos - cos_horizon
+  );
+  if (moon_horizon <= 0.0) {
+    return vec3f(0.0);
+  }
+  let moon_uv = atmosphere_transmittance_uv_radii(
+    radius,
+    moon_cos,
+    environment.bottom_radius,
+    environment.top_radius
+  );
+  let moon_trans = textureSampleLevel(trans, s, moon_uv, 0.0).rgb * moon_horizon;
+  return atmosphere_lunar_irradiance_scale(environment) * moon_trans;
+}
+
+fn atmosphere_sun_irradiance(
+  world: vec3f,
+  environment: PhysicalEnvironmentParameters,
+  trans: texture_2d<f32>,
+  s: sampler
+) -> vec3f {
+  return atmosphere_sun_direct_irradiance(world, environment, trans, s) +
+    atmosphere_moon_direct_irradiance(world, environment, trans, s);
 }
 
 // Physical multi-step lunar single-scattering integral ported from

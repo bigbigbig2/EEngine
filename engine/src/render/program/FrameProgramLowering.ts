@@ -920,7 +920,8 @@ function compileSceneGraph(
           cloudLuminance,
           internalWidth: request.internalWidth,
           internalHeight: request.internalHeight,
-          frameIndex: f.frameIndex
+          frameIndex: f.frameIndex,
+          fogSettings: f.fog?.snapshot.height
         });
       }
     );
@@ -2023,7 +2024,8 @@ function compileSceneGraph(
           preExposure: gpuPreviousExposure,
           width: request.outputWidth,
           height: request.outputHeight,
-          enabled: true
+          enabled: true,
+          lensFlareEnabled: request.lensFlareEnabled === true
         })
       )
     : null;

@@ -47,6 +47,8 @@ export {
 } from "./render/ao/AmbientOcclusionSettings.js";
 export { DEFAULT_EXPOSURE_SETTINGS } from "./render/temporal/ExposureSettings.js";
 export type { ExposureSettings, ExposureDiagnostics } from "./render/temporal/ExposureSettings.js";
+export { DEFAULT_LENS_FLARE_SETTINGS } from "./render/passes/BloomPass.js";
+export type { LensFlareSettings } from "./render/passes/BloomPass.js";
 export { Scene, SceneVolumetrics } from "./scene/Scene.js";
 export type { HeightFogSettings, ParticipatingMediaVolume, ParticipatingMediaParticleSpec } from "./scene/Scene.js";
 export { PhysicalWeatherInput, CLOUD_QUALITY_SPECS } from "./render/environment/PhysicalWeather.js";
