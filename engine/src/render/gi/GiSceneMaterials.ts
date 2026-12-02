@@ -156,7 +156,8 @@ export class GiSceneMaterials extends GiGpuOwner {
   }
 
   encode(command: GPUCommandContext, hits: GPUBuffer, output: GPUBuffer, coverage: boolean, feedback?: GPUBuffer,
-    count = hits.size / GI_SCENE_HIT_BYTES, timestampWrites?: GPUComputePassTimestampWrites): void {
+    count = hits.size / GI_SCENE_HIT_BYTES, timestampWrites?: GPUComputePassTimestampWrites,
+    indirectDispatch?: GPUBuffer, indirectOffset = 0): void {
     this.observe(command);
     const phase = Number(coverage) as 0 | 1;
     if (count === 0 || this.passes[phase].length === 0) {
@@ -176,7 +177,11 @@ export class GiSceneMaterials extends GiGpuOwner {
       : command.gpu_encoder.beginComputePass({ label: "GI classify hit routes" });
     classify.setPipeline(this.classify);
     classify.setBindGroup(0, classifyGroup);
-    classify.dispatchWorkgroups(Math.ceil(count / GI_SCENE_MATERIAL_WORKGROUP));
+    if (indirectDispatch !== undefined) {
+      classify.dispatchWorkgroupsIndirect(indirectDispatch, indirectOffset);
+    } else {
+      classify.dispatchWorkgroups(Math.ceil(count / GI_SCENE_MATERIAL_WORKGROUP));
+    }
     classify.setPipeline(this.finalize);
     classify.setBindGroup(0, this.device.createBindGroup({ layout: this.finalize.getBindGroupLayout(0), entries: [
       { binding: 3, resource: { buffer: this.counters } },

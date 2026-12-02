@@ -31,6 +31,67 @@ fn geometry_v5_word(word: u32) -> u32 {
 ${GEOMETRY_SOURCE_DECODE_V5_WGSL}
 ${GI_WATERTIGHT_WGSL}
 
+fn gi_leaf_bank_u16(bank: u32, byte: u32) -> u32 {
+  let w = byte >> 2u;
+  let rem = byte & 3u;
+  let v0 = resident_bank_word(bank, w);
+  if rem <= 2u {
+    return (v0 >> (rem * 8u)) & 0xffffu;
+  }
+  let v1 = resident_bank_word(bank, w + 1u);
+  return (v0 >> 24u) | ((v1 & 0xffu) << 8u);
+}
+
+fn gi_leaf_bank_u32(bank: u32, byte: u32) -> u32 {
+  let w = byte >> 2u;
+  let rem = byte & 3u;
+  let v0 = resident_bank_word(bank, w);
+  if rem == 0u {
+    return v0;
+  }
+  let s = rem * 8u;
+  let v1 = resident_bank_word(bank, w + 1u);
+  return (v0 >> s) | (v1 << (32u - s));
+}
+
+fn gi_leaf_tri_indices(bank: u32, byte: u32) -> vec3u {
+  let w = byte >> 2u;
+  let rem = byte & 3u;
+  let v0 = resident_bank_word(bank, w);
+  if rem == 0u {
+    return vec3u(v0 & 0xffu, (v0 >> 8u) & 0xffu, (v0 >> 16u) & 0xffu);
+  }
+  if rem == 1u {
+    return vec3u((v0 >> 8u) & 0xffu, (v0 >> 16u) & 0xffu, v0 >> 24u);
+  }
+  let v1 = resident_bank_word(bank, w + 1u);
+  if rem == 2u {
+    return vec3u((v0 >> 16u) & 0xffu, v0 >> 24u, v1 & 0xffu);
+  }
+  return vec3u(v0 >> 24u, v1 & 0xffu, (v1 >> 8u) & 0xffu);
+}
+
+fn gi_leaf_position_v5(
+  bank: u32,
+  xyBase: u32,
+  zBase: u32,
+  isWide: bool,
+  highBase: u32,
+  posOrigin: vec3i,
+  posScale: f32,
+  vertex: u32,
+) -> vec3f {
+  let xy = gi_leaf_bank_u32(bank, xyBase + vertex * 4u);
+  var offset = vec3u(xy & 0xffffu, xy >> 16u, gi_leaf_bank_u16(bank, zBase + vertex * 2u));
+  if isWide {
+    let high = highBase + vertex * ${GEOMETRY_LAYOUT_V5.vertex.positionHighWidth}u;
+    let hiXY = gi_leaf_bank_u32(bank, high);
+    let hiZ = gi_leaf_bank_u16(bank, high + 4u);
+    offset |= vec3u(hiXY & 0xffffu, hiXY >> 16u, hiZ) << vec3u(16u);
+  }
+  return vec3f(posOrigin + bitcast<vec3i>(offset)) * posScale;
+}
+
 const GI_LEAF_CLEAR: u32 = 0u;
 const GI_LEAF_HIT: u32 = 1u;
 const GI_LEAF_UNKNOWN: u32 = 2u;
@@ -185,6 +246,14 @@ fn gi_exact_leaf_excluding(row: u32, asset: u32, generation: u32, origin: vec3f,
   if !gi_leaf_finite(setup.shearZ.x) || !gi_leaf_finite(setup.shearZ.y) || !gi_leaf_finite(setup.shearZ.z) {
     return result;
   }
+  let leafBank = gi_leaf_bank;
+  let triBase = base + meshlet.triangle_byte_offset;
+  let vertexByte = base + meshlet.vertex_byte_offset;
+  let xyBase = vertexByte + ${GEOMETRY_LAYOUT_V5.vertex.positionXyOffset}u * meshlet.vertex_count;
+  let zBase = vertexByte + format.position_z_offset * meshlet.vertex_count;
+  let isWide = (meshlet.flags & ${GEOMETRY_LAYOUT_V5.meshletFlags.widePosition}u) != 0u;
+  let highBase = vertexByte + geometry_v5_high_offset(meshlet.vertex_count, format);
+  let posScale = exp2(f32(format.position_step_log2));
   var closest = interval.y;
   var sourcePrimitive = 0xffffffffu;
   var barycentrics = vec2f(0.0);
@@ -202,12 +271,10 @@ fn gi_exact_leaf_excluding(row: u32, asset: u32, generation: u32, origin: vec3f,
       second = gi_triangle_cache[address + 1u].xyz;
       third = gi_triangle_cache[address + 2u].xyz;
     } else` : ""} {
-      let indexByte = base + meshlet.triangle_byte_offset + candidate * 3u;
-      let indices = vec3u(geometry_v5_u8(indexByte), geometry_v5_u8(indexByte + 1u), geometry_v5_u8(indexByte + 2u));
-      let vertexByte = base + meshlet.vertex_byte_offset;
-      first = frame_vertex_position_v5(vertexByte, meshlet, format, indices.x);
-      second = frame_vertex_position_v5(vertexByte, meshlet, format, indices.y);
-      third = frame_vertex_position_v5(vertexByte, meshlet, format, indices.z);
+      let indices = gi_leaf_tri_indices(leafBank, triBase + candidate * 3u);
+      first = gi_leaf_position_v5(leafBank, xyBase, zBase, isWide, highBase, meshlet.position_origin, posScale, indices.x);
+      second = gi_leaf_position_v5(leafBank, xyBase, zBase, isWide, highBase, meshlet.position_origin, posScale, indices.y);
+      third = gi_leaf_position_v5(leafBank, xyBase, zBase, isWide, highBase, meshlet.position_origin, posScale, indices.z);
     }
     let hit = gi_watertight_intersect(first, second, third, setup, interval.x, closest);
     result.tests++;
@@ -237,9 +304,7 @@ fn gi_exact_leaf_excluding(row: u32, asset: u32, generation: u32, origin: vec3f,
     result.status = GI_LEAF_HIT;
     return result;
   }
-  let indexByte = base + meshlet.triangle_byte_offset + primitive * 3u;
-  corners = vec3u(geometry_v5_u8(indexByte), geometry_v5_u8(indexByte + 1u), geometry_v5_u8(indexByte + 2u));
-  let vertexByte = base + meshlet.vertex_byte_offset;
+  corners = gi_leaf_tri_indices(leafBank, triBase + primitive * 3u);
   let uv0 = frame_vertex_uv_v5(vertexByte, meshlet, format, corners.x, 0u);
   let uv1 = frame_vertex_uv_v5(vertexByte, meshlet, format, corners.y, 0u);
   let uv2 = frame_vertex_uv_v5(vertexByte, meshlet, format, corners.z, 0u);

@@ -8,6 +8,8 @@ import { giExactLeafWgsl } from "./gi_exact_leaf.js";
 import { GI_HIT_FOOTPRINT_WGSL } from "./gi_hit_material.js";
 
 export const GI_SCENE_QUERY_WORKGROUP = 32;
+/** Uncached bank-decode queries trace small divergent birth batches; wg=1 avoids 32-lane warp serialization across SMs. */
+export const GI_SCENE_QUERY_UNCACHED_WORKGROUP = 1;
 export const GI_SCENE_RAY_BYTES = 48;
 export const GI_SCENE_HIT_BYTES = 192;
 /** Fast single-workgroup bitonic top-level threshold; > 512 dispatches multi-pass LBVH (G3c). */
@@ -840,7 +842,7 @@ fn gi_query_top(initial: GiSceneHit, ray: GiSceneRay) -> GiSceneHit {
   return hit;
 }
 
-@compute @workgroup_size(${GI_SCENE_QUERY_WORKGROUP})
+@compute @workgroup_size(${cachedTriangles ? GI_SCENE_QUERY_WORKGROUP : GI_SCENE_QUERY_UNCACHED_WORKGROUP})
 fn gi_scene_trace(@builtin(global_invocation_id) id: vec3u) {
   if id.x >= arrayLength(&gi_rays) || id.x >= arrayLength(&gi_hits) {
     return;

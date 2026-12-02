@@ -483,7 +483,7 @@ fn gi_world_radiance(p: vec3f, n: vec3f) -> GiWorldRadianceResult {
     if state == GI_SURFACE_CACHE_STATE_READY {
       atomicOr(&gi_surface_cache_life[located.slot], GI_SURFACE_CACHE_QUERIED_BIT);
       readySlot = i32(located.slot);
-    } else if state == GI_SURFACE_CACHE_STATE_PENDING {
+    } else if state == GI_SURFACE_CACHE_STATE_PENDING || state == GI_SURFACE_CACHE_STATE_VOID {
       atomicOr(&gi_surface_cache_life[located.slot], GI_SURFACE_CACHE_QUERIED_BIT);
     }
   }
@@ -699,6 +699,16 @@ fn gi_surface_cache_reset_queues(@builtin(global_invocation_id) id: vec3u) {
     atomicStore(&gi_surface_cache_counters[1], 0u);
     atomicStore(&gi_surface_cache_counters[2], 0u);
     atomicStore(&gi_surface_cache_counters[3], 0u);
+    // [4..6] = indirect dispatch args (workgroupsX, 1, 1) for wg=32 birth passes (offset 16 B).
+    atomicStore(&gi_surface_cache_counters[4], 0u);
+    atomicStore(&gi_surface_cache_counters[5], 1u);
+    atomicStore(&gi_surface_cache_counters[6], 1u);
+    atomicStore(&gi_surface_cache_counters[7], 0u);
+    // [8..10] = indirect dispatch args (activeBirth, 1, 1) for wg=1 uncached query (offset 32 B).
+    atomicStore(&gi_surface_cache_counters[8], 0u);
+    atomicStore(&gi_surface_cache_counters[9], 1u);
+    atomicStore(&gi_surface_cache_counters[10], 1u);
+    atomicStore(&gi_surface_cache_counters[11], 0u);
   }
 }
 
@@ -795,7 +805,11 @@ fn gi_surface_cache_decay(@builtin(global_invocation_id) id: vec3u) {
     if !atomicCompareExchangeWeak(&gi_surface_cache_life[i], old, newWord).exchanged { continue; }
     if nextState == GI_SURFACE_CACHE_STATE_NEW {
       let slot = atomicAdd(&gi_surface_cache_counters[0], 1u);
-      if slot < GI_SURFACE_CACHE_N_BIRTH { gi_surface_cache_birth_queue[slot] = i; }
+      if slot < GI_SURFACE_CACHE_N_BIRTH {
+        gi_surface_cache_birth_queue[slot] = i;
+        atomicMax(&gi_surface_cache_counters[4], (slot + 32u) / 32u);
+        atomicMax(&gi_surface_cache_counters[8], slot + 1u);
+      }
     } else if nextState == GI_SURFACE_CACHE_STATE_PENDING || nextState == GI_SURFACE_CACHE_STATE_READY {
       let isPending = nextState == GI_SURFACE_CACHE_STATE_PENDING;
       let distanceFromCursor = (i + GI_SURFACE_CACHE_CAPACITY - gi_surface_cache_decay_control.cursor) % GI_SURFACE_CACHE_CAPACITY;

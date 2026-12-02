@@ -5,8 +5,8 @@ import type { GeometryQueryGeometryLease } from "../../gpu/VirtualGeometryReside
 import { GI_BUILD_TRIANGLES_WGSL, GI_CACHED_TRIANGLE_BYTES, GI_LBVH_MORTON_WGSL, GI_LBVH_RADIX_HISTOGRAM_WGSL,
   GI_LBVH_RADIX_PREFIX_WGSL, GI_LBVH_RADIX_SCATTER_WGSL, GI_LBVH_REFIT_LEVEL_WGSL, GI_LBVH_WRITE_LEAVES_WGSL,
   GI_SCENE_FAST_TOP_LIMIT, GI_SCENE_HIT_BYTES, GI_SCENE_INSTANCE_LIMIT,
-  GI_SCENE_QUERY_WORKGROUP, GI_SCENE_RAY_BYTES, giSceneRefitWgsl, GI_SCENE_TOP_LEVEL_WGSL,
-  giSceneQueryWgsl } from "../../shaders/gi/gi_scene_query.js";
+  GI_SCENE_QUERY_UNCACHED_WORKGROUP, GI_SCENE_QUERY_WORKGROUP, GI_SCENE_RAY_BYTES, giSceneRefitWgsl,
+  GI_SCENE_TOP_LEVEL_WGSL, giSceneQueryWgsl } from "../../shaders/gi/gi_scene_query.js";
 import { GiGpuOwner } from "./GiGpuOwner.js";
 import { giSceneIndex } from "./GiSceneIndex.js";
 
@@ -365,13 +365,15 @@ export class GiSceneQuery extends GiGpuOwner {
   }
 
   encode(command: GPUCommandContext, rays: GPUBuffer, hits: GPUBuffer, count: number, rayOffset = 0, hitOffset = 0,
-    timestampWrites?: GPUComputePassTimestampWrites): void {
+    timestampWrites?: GPUComputePassTimestampWrites, indirectDispatch?: GPUBuffer, indirectOffset = 0,
+    uncachedIndirectOffset = indirectOffset): void {
     if (count === 0) {
       return;
     }
     const raySize = count * GI_SCENE_RAY_BYTES;
     const hitSize = count * GI_SCENE_HIT_BYTES;
-    const groups = Math.ceil(count / GI_SCENE_QUERY_WORKGROUP);
+    const useCache = this.triangleCache !== null && this.cached !== undefined;
+    const groups = Math.ceil(count / (useCache ? GI_SCENE_QUERY_WORKGROUP : GI_SCENE_QUERY_UNCACHED_WORKGROUP));
     if (!Number.isSafeInteger(count) || count < 0 || rayOffset + raySize > rays.size || hitOffset + hitSize > hits.size ||
       groups > this.device.limits.maxComputeWorkgroupsPerDimension || this.leases.some((lease) => !lease.valid)) {
       throw new RangeError("GI scene query batch exceeds its active publication or buffer range");
@@ -380,7 +382,7 @@ export class GiSceneQuery extends GiGpuOwner {
     this.ensureTopLevelBuilt(command);
     const buffers = [...this.leases[0]!.banks, this.directories, this.nodes, this.assets,
       this.source.sourceSnapshot, this.source.records, this.top];
-    const pipeline = this.triangleCache !== null && this.cached !== undefined ? this.cached[1] : this.pipeline;
+    const pipeline = useCache ? this.cached![1] : this.pipeline;
     const group = this.device.createBindGroup({
       layout: pipeline.getBindGroupLayout(0),
       entries: [
@@ -399,7 +401,11 @@ export class GiSceneQuery extends GiGpuOwner {
       : command.gpu_encoder.beginComputePass({ label: "GI bounded scene query", timestampWrites });
     pass.setPipeline(pipeline);
     pass.setBindGroup(0, group);
-    pass.dispatchWorkgroups(groups);
+    if (indirectDispatch !== undefined) {
+      pass.dispatchWorkgroupsIndirect(indirectDispatch, useCache ? indirectOffset : uncachedIndirectOffset);
+    } else {
+      pass.dispatchWorkgroups(groups);
+    }
     pass.end();
   }
 }

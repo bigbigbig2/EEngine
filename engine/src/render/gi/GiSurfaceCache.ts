@@ -297,7 +297,7 @@ export class GiSurfaceCache extends GiGpuOwner {
       this.emptyLightGridData = this.allocate("empty light grid", 128 * 4, storageWrite);
       this.birthQueue = this.allocate("birth queue", GI_SURFACE_CACHE_N_BIRTH * 4, storage);
       this.updateQueue = this.allocate("update queue", GI_SURFACE_CACHE_U_CELLS * 4, storage);
-      this.counters = this.allocate("decay counters", 16, storage);
+      this.counters = this.allocate("decay counters", 48, storage | GPUBufferUsage.INDIRECT);
       // 12 x 256 B aligned slots so transient lighting-response sub-steps inside one command
       // encoder never overwrite each other's uniform bindings (zero steady-state overhead).
       this.decayControl = this.allocate("decay control", 12 * 256, uniform);
@@ -358,7 +358,7 @@ export class GiSurfaceCache extends GiGpuOwner {
         owner.pipelinesByPhysical = new Map([[false, nonPhysical], [true, physical]]);
         owner.clampPipeline = clamp;
         owner.resetLocalPipeline = resetLocal;
-      }, () => undefined).finally(() => { owner.pipelinesPending = null; });
+      }, (error) => { console.error("GI/surface cache pipeline compile failed:", error); }).finally(() => { owner.pipelinesPending = null; });
     return owner;
   }
 
@@ -563,11 +563,14 @@ export class GiSurfaceCache extends GiGpuOwner {
     dispatchDecay(pipelines.decay, "GI surface cache decay", DECAY_GROUPS, 319);
     dispatchBirth(pipelines.birthRays, "GI surface cache birth rays", BIRTH_GROUPS, 321);
 
-    this.exactTrace.trace(command, input.query, input.materials, this.birthRaysBuffer, this.birthHits, GI_SURFACE_CACHE_N_BIRTH);
+    this.exactTrace.trace(command, input.query, input.materials, this.birthRaysBuffer, this.birthHits, GI_SURFACE_CACHE_N_BIRTH,
+      undefined, "exact", this.counters, 16, 32);
     if (input.materials.virtual && input.feedback !== undefined) {
-      input.materials.encode(command, this.birthHits, this.birthMaterials, false, input.feedback, GI_SURFACE_CACHE_N_BIRTH);
+      input.materials.encode(command, this.birthHits, this.birthMaterials, false, input.feedback, GI_SURFACE_CACHE_N_BIRTH,
+        undefined, this.counters, 16);
     } else {
-      input.materials.encode(command, this.birthHits, this.birthMaterials, false, undefined, GI_SURFACE_CACHE_N_BIRTH);
+      input.materials.encode(command, this.birthHits, this.birthMaterials, false, undefined, GI_SURFACE_CACHE_N_BIRTH,
+        undefined, this.counters, 16);
     }
 
     dispatchBirth(pipelines.birthApply, "GI surface cache birth apply", BIRTH_GROUPS, 325);

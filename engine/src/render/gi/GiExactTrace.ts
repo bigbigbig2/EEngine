@@ -56,7 +56,8 @@ export class GiExactTrace extends GiGpuOwner {
 
   /** Traces `count` rays of `rays` into `hits` (both indexed from 0). */
   trace(command: GPUCommandContext, query: GiSceneQuery, materials: GiSceneMaterials, rays: GPUBuffer, hits: GPUBuffer,
-    count: number, timings?: (stage: string) => GPUComputePassTimestampWrites | undefined, stage = "exact"): void {
+    count: number, timings?: (stage: string) => GPUComputePassTimestampWrites | undefined, stage = "exact",
+    indirectDispatch?: GPUBuffer, indirectOffset = 0, uncachedQueryIndirectOffset = indirectOffset): void {
     if (!Number.isSafeInteger(count) || count < 0 || count > this.capacity ||
       rays.size < count * GI_SCENE_RAY_BYTES || hits.size < count * GI_SCENE_HIT_BYTES) {
       throw new RangeError("GI exact batch exceeds its admitted ray and continuation capacity");
@@ -65,7 +66,7 @@ export class GiExactTrace extends GiGpuOwner {
       return;
     }
     this.observe(command);
-    query.encode(command, rays, hits, count, 0, 0, timings?.(`${stage} query`));
+    query.encode(command, rays, hits, count, 0, 0, timings?.(`${stage} query`), indirectDispatch, indirectOffset, uncachedQueryIndirectOffset);
     if (!materials.hasCoverage) {
       return;
     }
@@ -73,18 +74,20 @@ export class GiExactTrace extends GiGpuOwner {
     const rayBytes = count * GI_SCENE_RAY_BYTES;
     const hitBytes = count * GI_SCENE_HIT_BYTES;
     command.clearBuffer(this.coverage, 0, coverageBytes);
-    materials.encode(command, hits, this.coverage, true, undefined, count, timings?.(`${stage} coverage`));
+    materials.encode(command, hits, this.coverage, true, undefined, count, timings?.(`${stage} coverage`), indirectDispatch, indirectOffset);
     this.pass(command, 0, count, [[0, rays, rayBytes], [1, hits, hitBytes], [2, this.coverage, coverageBytes],
-      [3, this.continuation, rayBytes]], timings?.(`${stage} mask`));
-    query.encode(command, this.continuation, this.continuedHits, count, 0, 0, timings?.(`${stage} continuation`));
+      [3, this.continuation, rayBytes]], timings?.(`${stage} mask`), indirectDispatch, indirectOffset);
+    query.encode(command, this.continuation, this.continuedHits, count, 0, 0, timings?.(`${stage} continuation`),
+      indirectDispatch, indirectOffset, uncachedQueryIndirectOffset);
     command.clearBuffer(this.coverage, 0, coverageBytes);
-    materials.encode(command, this.continuedHits, this.coverage, true, undefined, count, timings?.(`${stage} second coverage`));
+    materials.encode(command, this.continuedHits, this.coverage, true, undefined, count, timings?.(`${stage} second coverage`), indirectDispatch, indirectOffset);
     this.pass(command, 1, count, [[1, hits, hitBytes], [2, this.coverage, coverageBytes], [3, this.continuation, rayBytes],
-      [4, this.continuedHits, hitBytes]], timings?.(`${stage} mask`));
+      [4, this.continuedHits, hitBytes]], timings?.(`${stage} mask`), indirectDispatch, indirectOffset);
   }
 
   private pass(command: GPUCommandContext, stage: 0 | 1, count: number,
-    buffers: readonly (readonly [number, GPUBuffer, number])[], timestampWrites?: GPUComputePassTimestampWrites): void {
+    buffers: readonly (readonly [number, GPUBuffer, number])[], timestampWrites?: GPUComputePassTimestampWrites,
+    indirectDispatch?: GPUBuffer, indirectOffset = 0): void {
     const pipeline = this.pipelines[stage];
     const label = stage === 0 ? "GI continue MASK" : "GI resolve MASK";
     const pass = timestampWrites === undefined
@@ -93,7 +96,11 @@ export class GiExactTrace extends GiGpuOwner {
     pass.setPipeline(pipeline);
     pass.setBindGroup(0, this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries:
       buffers.map(([binding, buffer, size]) => ({ binding, resource: { buffer, size } })) }));
-    pass.dispatchWorkgroups(Math.ceil(count / GI_MASK_CONTINUATION_WORKGROUP));
+    if (indirectDispatch !== undefined) {
+      pass.dispatchWorkgroupsIndirect(indirectDispatch, indirectOffset);
+    } else {
+      pass.dispatchWorkgroups(Math.ceil(count / GI_MASK_CONTINUATION_WORKGROUP));
+    }
     pass.end();
   }
 }
