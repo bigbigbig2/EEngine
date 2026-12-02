@@ -739,18 +739,10 @@ export class PhysicalSkyIblResources {
     ): void => {
       const prepared = pipeline.requirePrepared();
       const layout = this.getGroupLayout(prepared);
-      const extraEntries =
-        clouds && pipeline === this.cloudRadiancePipeline
-          ? [{ binding: 31, resource: clouds.totalTau }]
-          : [];
-      const entries = [
-        ...resources.map((resource, binding) => ({ binding, resource })),
-        ...extraEntries
-      ];
-      const group =
-        cacheable && extraEntries.length === 0
-          ? set.bindGroups.create(this.device, { label, layout, entries })
-          : this.device.createBindGroup({ label, layout, entries });
+      const entries = resources.map((resource, binding) => ({ binding, resource }));
+      const group = cacheable
+        ? set.bindGroups.create(this.device, { label, layout, entries })
+        : this.device.createBindGroup({ label, layout, entries });
       const id =
         pipeline === this.cloudRadiancePipeline || pipeline === this.radiancePipeline
           ? 292
@@ -796,18 +788,7 @@ export class PhysicalSkyIblResources {
           lutSampler,
           set.sourceMipViews[0]!,
           ...(clouds
-            ? [
-                luts.multiScattering,
-                ...cloudEntries(clouds, 7)
-                  .filter(
-                    (entry) =>
-                      entry.binding !== 31 &&
-                      entry.binding !== 34 &&
-                      entry.binding !== 35 &&
-                      entry.binding !== 36
-                  )
-                  .map((entry) => entry.resource),
-              ]
+            ? cloudEntries(clouds, 6, false).map((entry) => entry.resource)
             : [])
         ],
         SKY_RESOLUTION,

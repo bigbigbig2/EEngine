@@ -137,62 +137,54 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       ${
         clouds
           ? `
-      let cloud_pixel = clamp(pixel / i32(cloud_view.size.w), vec2i(0), vec2i(textureDimensions(cloud_l)) - 1);
-      var optical_l = textureLoad(cloud_l, cloud_pixel, 0);
-      optical_t = textureLoad(cloud_t, cloud_pixel, 0).rgb;
-      let jitter_px = camera.projection_matrix[2].xy * vec2f(.5, -.5) * vec2f(size);
-      let position = (vec2f(id.xy) + .5 + jitter_px) / f32(cloud_view.size.w) - .5;
-      let base = vec2i(floor(position));
-      let fraction = fract(position);
-      var sum_l = vec3f(0.0);
-      var sum_t = vec3f(0.0);
-      var weights = 0.0;
-      let f = fraction; let f2 = f * f; let f3 = f2 * f;
-      var bw = array<vec2f, 4>((1.0 - f) * (1.0 - f) * (1.0 - f) / 6.0,
-        (3.0 * f3 - 6.0 * f2 + 4.0) / 6.0,
-        (-3.0 * f3 + 3.0 * f2 + 3.0 * f + 1.0) / 6.0,
-        f3 / 6.0);
-      let sharp = cloud_parameters.reserved.w > 0.0;
-      var cw = array<vec2f, 4>(f * (-.5 + f * (1.0 - .5 * f)), 1.0 + f2 * (-2.5 + 1.5 * f),
-        f * (.5 + f * (2.0 - 1.5 * f)), f2 * (-.5 + .5 * f));
-      if cloud_parameters.reserved.w > 1.5 {
-        let k = clamp(cloud_parameters.temporal.w, 0.0, 1.0);
-        for (var i = 0u; i < 4u; i++) { cw[i] = mix(bw[i], cw[i], k); }
-      }
-      var cr_l = vec3f(0.0); var cr_t = vec3f(0.0); var cr_w = 0.0;
-      var cr_low_l = vec3f(1e30); var cr_high_l = vec3f(-1e30);
-      var cr_low_t = vec3f(1e30); var cr_high_t = vec3f(-1e30);
-      for (var tap = 0u; tap < 16u; tap++) {
-        let offset = vec2i(i32(tap & 3u) - 1, i32(tap >> 2u) - 1);
-        let coord = clamp(base + offset, vec2i(0), vec2i(textureDimensions(cloud_l)) - 1);
-        let l = textureLoad(cloud_l, coord, 0);
-        let t = textureLoad(cloud_t, coord, 0);
-        if t.a > 0.0 { continue; }
-        let weight = bw[tap & 3u].x * bw[tap >> 2u].y;
-        sum_l += l.rgb * weight;
-        sum_t += t.rgb * weight;
-        weights += weight;
-        if sharp {
-          let cweight = cw[tap & 3u].x * cw[tap >> 2u].y;
-          cr_l += l.rgb * cweight; cr_t += t.rgb * cweight; cr_w += cweight;
-          if all(offset >= vec2i(0)) && all(offset <= vec2i(1)) {
-            cr_low_l = min(cr_low_l, l.rgb); cr_high_l = max(cr_high_l, l.rgb);
-            cr_low_t = min(cr_low_t, t.rgb); cr_high_t = max(cr_high_t, t.rgb);
-          }
-        }
-      }
-      if sharp && cr_w > .5 && all(cr_high_l >= cr_low_l) {
-        optical_l = vec4f(clamp(cr_l / cr_w, cr_low_l, cr_high_l), optical_l.a);
-        optical_t = clamp(cr_t / cr_w, cr_low_t, cr_high_t);
-      } else if weights > 0.0 {
-        optical_l = vec4f(sum_l / weights, optical_l.a);
-        optical_t = sum_t / weights;
-      }
-      var disk = 0.0;
-      var moon_disk = vec3f(0.0);
+      let position = atmosphere_world_to_planet_radius(origin, environment.world_to_unit, environment.bottom_radius);
       let sun = normalize(environment.sun_direction_world);
       let moon = normalize(environment.moon_direction_world);
-      if (environment.solar_disabled == 0u || environment.moon_intensity > 0.0) {
+      let sky = atmosphere_sky_transport_lut(
+        position,
+        direction,
+        environment,
+        transmittance,
+        sky_view,
+        lut_sampler
+      );
+      // 4-tap depth-aware bilateral upsample on sky pixels (replaces 16-tap bicubic).
+      let jitter_px = camera.projection_matrix[2].xy * vec2f(0.5, -0.5) * vec2f(size);
+      let cloud_dims = vec2i(textureDimensions(cloud_l));
+      let cpos = (vec2f(id.xy) + 0.5 + jitter_px) / f32(cloud_view.size.w) - 0.5;
+      let cbase = vec2i(floor(cpos));
+      let cfrac = fract(cpos);
+      var sum_rad = vec3f(0.0);
+      var sum_t = 0.0;
+      var sum_w = 0.0;
+      for (var tap = 0u; tap < 4u; tap++) {
+        let off = vec2i(i32(tap & 1u), i32(tap >> 1u));
+        let coord = clamp(cbase + off, vec2i(0), cloud_dims - vec2i(1));
+        let cl = textureLoad(cloud_l, coord, 0);
+        let cd = textureLoad(cloud_t, coord, 0);
+        let bw = select(1.0 - cfrac.x, cfrac.x, (tap & 1u) != 0u) *
+          select(1.0 - cfrac.y, cfrac.y, (tap >> 1u) != 0u);
+        // Prefer sky-endpoint cloud texels (cd.y == 0) over mountain-truncated edge texels.
+        let depth_w = select(0.15, 1.0, cd.y <= 1e-4);
+        let w = bw * depth_w;
+        sum_rad += cl.rgb * w;
+        sum_t += cl.a * w;
+        sum_w += w;
+      }
+      let cloud_pixel = clamp(pixel / i32(cloud_view.size.w), vec2i(0), cloud_dims - vec2i(1));
+      let fallback_cl = textureLoad(cloud_l, cloud_pixel, 0);
+      let cloud_rgb = select(fallback_cl.rgb, sum_rad / sum_w, sum_w > 1e-5);
+      let cloud_trans = clamp(select(fallback_cl.a, sum_t / sum_w, sum_w > 1e-5), 0.0, 1.0);
+      optical_t = vec3f(cloud_trans);
+
+      var disk = 0.0;
+      var moon_disk = vec3f(0.0);
+      let sun_chord = direction - sun;
+      let moon_chord = direction - moon;
+      let need_quad =
+        (dot(sun_chord, sun_chord) < ATMOSPHERE_SUN_CHORD_THRESHOLD && environment.solar_disabled == 0u) ||
+        (dot(moon_chord, moon_chord) < ATMOSPHERE_MOON_CHORD_THRESHOLD && environment.moon_intensity > 0.0);
+      if (need_quad) {
         let quad = id.xy & vec2u(0xfffffffeu);
         let q00 = resolve_direction(vec2f(quad), vec2f(size));
         let q10 = resolve_direction(vec2f(quad + vec2u(1u, 0u)), vec2f(size));
@@ -205,9 +197,11 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         }
         moon_disk = atmosphere_moon_disk_radiance(direction, moon, sun, environment.moon_intensity, nx, ny);
       }
-      let far_celestial = atmosphere_solar_luminance(environment.sun_irradiance) * disk + moon_disk;
-      let stars = atmosphere_starfield_radiance(direction, environment.star_intensity, optical_t);
-      sky_radiance = optical_l.rgb * environment.sky_luminance_scale + optical_t * far_celestial + stars;
+      let far_celestial = (atmosphere_solar_luminance(environment.sun_irradiance) * disk + moon_disk) * sky.transmittance;
+      let stars = atmosphere_starfield_radiance(direction, environment.star_intensity, sky.transmittance * cloud_trans);
+      sky_radiance = cloud_rgb * environment.sky_luminance_scale +
+        cloud_trans * (sky.luminance * environment.sky_luminance_scale + far_celestial) +
+        stars;
           `
           : `
       let position = atmosphere_world_to_planet_radius(origin, environment.world_to_unit, environment.bottom_radius);
@@ -330,6 +324,26 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     }
     optical_t = seg_trans;
     result = eengine_apply_optical_transport(color.rgb, seg_inscatter * exposure, seg_trans);
+    ${
+      clouds
+        ? `{
+      // Depth-aware opaque cloud composite: distant mountains/peaks behind a low cloud bank
+      // receive in-front cloud attenuation while foreground peaks in front of clouds stay 100% clean.
+      let dist_km = opaque_ray_dist * environment.world_to_unit;
+      let c_dims = vec2i(textureDimensions(cloud_l));
+      let cp = clamp(pixel / i32(cloud_view.size.w), vec2i(0), c_dims - vec2i(1));
+      let cd = textureLoad(cloud_t, cp, 0);
+      if (cd.z > 0.5 && cd.x > 0.05 && dist_km > cd.x + 0.15) {
+        let cl = textureLoad(cloud_l, cp, 0);
+        let depth_blend = smoothstep(cd.x + 0.15, cd.x + 0.85, dist_km);
+        let ct = mix(1.0, clamp(cl.a, 0.0, 1.0), depth_blend);
+        let c_rad = eengine_linear_rec709_to_rec2020(cl.rgb * environment.sky_luminance_scale * exposure) * depth_blend;
+        result = result * ct + c_rad;
+        optical_t *= vec3f(ct);
+      }
+    }`
+        : ""
+    }
   }`
       : ""
   }
@@ -373,8 +387,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       ? `
   let prior = textureLoad(opaque_mask, pixel, 0);
   let mixed_coverage = coverage * (1.0 - coverage);
-  textureStore(final_mask, pixel, vec4f(${clouds ? "max(prior.r,max(mixed_coverage,clamp(1.0-dot(optical_t,vec3f(.333333)),0.0,1.0)*cloud_parameters.composite.x))" : "max(prior.r,mixed_coverage)"}, prior.g, prior.ba));
-  textureStore(final_transparency, pixel, vec4f(${clouds ? "max(mixed_coverage,clamp(1.0-dot(optical_t,vec3f(.333333)),0.0,1.0)*cloud_parameters.composite.x)" : "mixed_coverage"}));
+  textureStore(final_mask, pixel, vec4f(${clouds ? "max(prior.r,max(mixed_coverage,clamp(1.0-dot(optical_t,vec3f(.333333)),0.0,1.0)*cloud_parameters.march.w))" : "max(prior.r,mixed_coverage)"}, prior.g, prior.ba));
+  textureStore(final_transparency, pixel, vec4f(${clouds ? "max(mixed_coverage,clamp(1.0-dot(optical_t,vec3f(.333333)),0.0,1.0)*cloud_parameters.march.w)" : "mixed_coverage"}));
   `
       : ""
   }
@@ -385,7 +399,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     clouds && masks && !oit
       ? `
   let prior = textureLoad(opaque_mask, pixel, 0);
-  let coverage = clamp(1.0 - dot(optical_t, vec3f(.333333)), 0.0, 1.0) * cloud_parameters.composite.x;
+  let coverage = clamp(1.0 - dot(optical_t, vec3f(.333333)), 0.0, 1.0) * cloud_parameters.march.w;
   textureStore(final_mask, pixel, vec4f(max(prior.r, coverage), prior.g, prior.ba));
   textureStore(final_transparency, pixel, vec4f(coverage));
 `

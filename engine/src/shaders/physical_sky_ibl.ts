@@ -1,14 +1,12 @@
 import { ATMOSPHERE_RUNTIME_WGSL } from "./atmosphere/runtime.js";
-import { cloudBindingsWgsl, CLOUD_TRANSPORT_WGSL } from "./clouds.js";
+import { cloudBindingsWgsl, CLOUD_IBL_WGSL } from "./clouds.js";
 
 export function physicalSkyRadianceWgsl(clouds = false): string {
   return PHYSICAL_SKY_RADIANCE_WGSL.replace(
     "@compute @workgroup_size(8,8,1)",
     `${
       clouds
-        ? "@group(0) @binding(6) var multi_scat: texture_2d<f32>;\n" +
-          cloudBindingsWgsl(0, 7) +
-          CLOUD_TRANSPORT_WGSL
+        ? cloudBindingsWgsl(0, 6, false) + "\n" + CLOUD_IBL_WGSL
         : ""
     }\n@compute @workgroup_size(8,8,1)`,
   )
@@ -17,21 +15,8 @@ export function physicalSkyRadianceWgsl(clouds = false): string {
       "  textureStore(output_radiance",
       clouds
         ? `
-  let start = cloud_planet(probe.camera_world, cloud_parameters);
-  let intervals = cloud_intervals(start, direction, 200000.0, cloud_parameters);
-  if (intervals.count > 0u) {
-    let end = intervals.ranges[intervals.count - 1u].y;
-    let optics = cloud_segment_footprint(start, direction, end, 2.0 / 128.0, transmittance, sky_view, multi_scat, lut_sampler);
-    let remaining = atmosphere_sky_radiance_lut(
-      (start + direction * end) * 0.001,
-      direction,
-      environment,
-      transmittance,
-      sky_view,
-      lut_sampler
-    );
-    value = (optics.luminance + optics.transmittance * remaining) * probe.sky_scale;
-  }
+  let cloud_opt = cloud_eval_ibl(probe.camera_world, direction, transmittance, lut_sampler);
+  value = (cloud_opt.luminance * probe.sky_scale) + value * cloud_opt.transmittance;
   textureStore(output_radiance`
         : "  textureStore(output_radiance",
     );

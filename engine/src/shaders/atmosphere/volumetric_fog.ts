@@ -17,6 +17,7 @@ import {
   SPOT_LIGHT_DESCRIPTOR,
 } from "../../gpu/LightDatabase.js";
 import { vsmSamplingWgsl } from "../vsm/vsm_sampling.js";
+import { cloudBindingsWgsl } from "../clouds.js";
 import { ATMOSPHERE_RUNTIME_WGSL } from "./runtime.js";
 import { FOG_CORE_TYPES_WGSL, FOG_TYPES_AND_SAMPLING_WGSL } from "./height_fog.js";
 import { GLOBAL_WIND_TYPES_WGSL } from "./wind.js";
@@ -178,8 +179,11 @@ ${ATMOSPHERE_RUNTIME_WGSL}
 ${GLOBAL_WIND_TYPES_WGSL}
 ${FOG_TYPES_AND_SAMPLING_WGSL}
 ${FOG_LOCAL_VOLUME_WGSL}
+${cloudBindingsWgsl(0, 11, true)}
 ${lightDbRead}
 ${vsmBlock}
+
+const FOG_FLAG_CLOUDS_BSM_BIT: u32 = 64u;
 
 @group(0) @binding(0) var<uniform> fog: FogParameters;
 @group(0) @binding(1) var<uniform> environment: PhysicalEnvironmentParameters;
@@ -301,6 +305,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         sun_vis = vsm_sample_directional(sample_world, sun_dir, incident, vec2f(id.xy));
       }`
           : ""
+      }
+      if ((fog.control_and_counts.x & FOG_FLAG_CLOUDS_BSM_BIT) != 0u) {
+        sun_vis *= cloud_solar_world(sample_world);
       }
       if (sun_vis > 1e-5) {
         let sun_irr = atmosphere_sun_irradiance(sample_world, environment, trans_lut, linear_sampler);

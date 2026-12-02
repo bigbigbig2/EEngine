@@ -49,8 +49,10 @@ export { DEFAULT_EXPOSURE_SETTINGS } from "./render/temporal/ExposureSettings.js
 export type { ExposureSettings, ExposureDiagnostics } from "./render/temporal/ExposureSettings.js";
 export { Scene, SceneVolumetrics } from "./scene/Scene.js";
 export type { HeightFogSettings, ParticipatingMediaVolume, ParticipatingMediaParticleSpec } from "./scene/Scene.js";
-export { PhysicalWeatherInput } from "./render/environment/PhysicalWeather.js";
+export { PhysicalWeatherInput, CLOUD_QUALITY_SPECS } from "./render/environment/PhysicalWeather.js";
 export type {
+  CloudQuality,
+  CloudQualitySpec,
   CloudLayerInput,
   AuthoredWeatherField,
   PhysicalWeatherSnapshot,

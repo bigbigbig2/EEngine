@@ -94,7 +94,6 @@ export async function buildTests(root = REPO_ROOT, { force = false } = {}) {
     resolve(output, "assets/web-cook/wasm/vendor"),
     { recursive: true }
   );
-  await cp(resolve(engine,"src/render/assets/clouds"),resolve(output,"render/assets/clouds"),{recursive:true});
   const filterAssets = resolve(output, "render/assets/textures");
   await cp(resolve(engine, "src/render/assets/vsm"), resolve(output, "render/assets/vsm"), {
     recursive: true

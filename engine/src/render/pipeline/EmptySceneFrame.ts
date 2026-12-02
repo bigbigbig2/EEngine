@@ -259,8 +259,10 @@ export function renderEmptySceneFrame(
     state.ao.releaseHistory();
     state.surface.releaseFrameResources();
     state.transparency.releaseFrameResources(fence);
-    if (!cloudsEnabled)
+    if (!cloudsEnabled) {
       state.clouds.release(fence);
+      world.physical?.clouds.releaseIdle(fence);
+    }
     if (fogEnabled) {
       state.fog.commit(fence);
     } else {

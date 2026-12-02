@@ -6,6 +6,7 @@ import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import type { FroxelFogQuality, Scene } from "../../scene/Scene.js";
 import {
+  FOG_FLAG_CLOUDS_BSM,
   FOG_FLAG_ENABLED,
   FOG_FLAG_FROXEL_ENABLED,
   FOG_FLAG_HISTORY_VALID,
@@ -14,6 +15,7 @@ import {
   FOG_FLAG_SOLAR_LIGHTING,
   FOG_UNIFORM_BYTES,
 } from "../../shaders/atmosphere/height_fog.js";
+import { CLOUD_PARAMETERS_BYTES } from "../../shaders/clouds.js";
 import {
   FOG_LOCAL_VOLUME_BYTES,
   VOLUMETRIC_FOG_INTEGRATE_WGSL,
@@ -101,6 +103,9 @@ export class FogView {
   private readonly linearSampler: GPUSampler;
   private readonly dummyVolumeTex: GPUTexture;
   private readonly dummyVolumeView: GPUTextureView;
+  private readonly dummyCloudParams: GPUBuffer;
+  private readonly dummyCloudBsmTex: GPUTexture;
+  private readonly dummyCloudBsmView: GPUTextureView;
 
   private volumeSet: FroxelTextureSet | null = null;
   private retiredSets: FroxelTextureSet[] = [];
@@ -143,6 +148,18 @@ export class FogView {
       usage: GPUTextureUsage.TEXTURE_BINDING,
     });
     this.dummyVolumeView = this.dummyVolumeTex.createView({ dimension: "3d" });
+    this.dummyCloudParams = device.createBuffer({
+      label: "FogView/dummy cloud params",
+      size: CLOUD_PARAMETERS_BYTES,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    this.dummyCloudBsmTex = device.createTexture({
+      label: "FogView/dummy cloud BSM",
+      size: [1, 1, 2],
+      format: "rgba16float",
+      usage: GPUTextureUsage.TEXTURE_BINDING,
+    });
+    this.dummyCloudBsmView = this.dummyCloudBsmTex.createView({ dimension: "2d-array" });
   }
 
   get parameters(): GPUBuffer {
@@ -401,6 +418,9 @@ export class FogView {
     if (this.historyValid && froxelEnabled) {
       flags |= FOG_FLAG_HISTORY_VALID;
     }
+    if (scene.physical_environment?.weather?.snapshot().enabled) {
+      flags |= FOG_FLAG_CLOUDS_BSM;
+    }
 
     const uniformData = packFogParameters({
       invViewProj,
@@ -508,6 +528,8 @@ export class FogView {
         { binding: 8, resource: environment.luts.sampler },
         { binding: 9, resource: environment.wind.sampler },
         { binding: 10, resource: writeCurrentView },
+        { binding: 11, resource: { buffer: environment.clouds?.parameters ?? this.dummyCloudParams } },
+        { binding: 12, resource: environment.clouds?.bsm ?? this.dummyCloudBsmView },
       ],
     });
 
@@ -641,6 +663,8 @@ export class FogView {
     this.parametersBuffer.destroy();
     this.volumesBuffer.destroy();
     this.dummyVolumeTex.destroy();
+    this.dummyCloudParams.destroy();
+    this.dummyCloudBsmTex.destroy();
   }
 }
 

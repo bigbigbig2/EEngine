@@ -84,6 +84,13 @@ export class GlobalWindField {
     return [this.committedOffsetX, this.committedOffsetZ];
   }
 
+  /** Current frame's integrated horizontal advection offset in meters (staged if recording, else committed). */
+  get stagedAdvectOffsetMeters(): readonly [number, number] {
+    return this.stagedTime !== null
+      ? [this.stagedOffsetX, this.stagedOffsetZ]
+      : [this.committedOffsetX, this.committedOffsetZ];
+  }
+
   /**
    * Encodes the one-time gust texture bake (if not yet baked) and uploads the
    * 64 B wind uniform in encoder order.

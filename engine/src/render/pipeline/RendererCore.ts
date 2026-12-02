@@ -306,10 +306,11 @@ export class Renderer {
     // actual publication dependency because it prepares caster classes here.
     const revision = fullUpgrade ? native.fullUpgradeRevision ?? native.revision : native.revision;
     const nativeProfile = `${shadow ? `${native.identity}/${revision}` : String(publication.bins.length === 0)}/${publication.opaqueDirectionalProfiles.map((profile) => `${profile.filter}/${profile.clouds}`).join(",")}`;
-    const cloudsEnabled = scene.physical_environment.weather.snapshot().enabled;
+    const cloudsSnapshot = scene.physical_environment.weather.snapshot();
+    const cloudsEnabled = cloudsSnapshot.enabled;
     const fogEnabled = scene.volumetrics.enabled;
     const lightShaftsEnabled = world.physical !== null && scene.volumetrics.lightShaftsEnabled;
-    const key = `cloudgrid-${scene.physical_environment.weather.snapshot().viewDivisor ?? CLOUD_VIEW_DIVISOR_DEFAULT}/${cloudsEnabled}/${fogEnabled}/${lightShaftsEnabled}/${scene.volumetrics.heightFog.shadows}/${scene.volumetrics.heightFog.localLighting}/${scene.physical_environment.source}/${native.hasTransparency}/${this.weatherDiagnosticsEnabled()}/${world.identity}/${nativeProfile}/${state.format}/${state.width}x${state.height}/${lit}/${shadow}/${this._vsmSettings.dirtyPageBudget}/${aoEnabled ? `${ao.mode}` : "off"}/${policy}/${this.bloom_enabled}/${debug}/${reflectionEnabled}/gi-${globalIllumination}/${compact}/${this.packed_visibility_hzb_enabled}/${this.packed_visibility_current_hzb_late_recheck_enabled}/${Boolean(scene.lights.environment)}/native/${lightRecords}/${localLightRecords}/visibility-${visibilityDiagnostics}`;
+    const key = `cloudgrid-${cloudsSnapshot.quality}/${cloudsSnapshot.viewDivisor ?? CLOUD_VIEW_DIVISOR_DEFAULT}/${cloudsEnabled}/${fogEnabled}/${lightShaftsEnabled}/${scene.volumetrics.heightFog.shadows}/${scene.volumetrics.heightFog.localLighting}/${scene.physical_environment.source}/${native.hasTransparency}/${this.weatherDiagnosticsEnabled()}/${world.identity}/${nativeProfile}/${state.format}/${state.width}x${state.height}/${lit}/${shadow}/${this._vsmSettings.dirtyPageBudget}/${aoEnabled ? `${ao.mode}` : "off"}/${policy}/${this.bloom_enabled}/${debug}/${reflectionEnabled}/gi-${globalIllumination}/${compact}/${this.packed_visibility_hzb_enabled}/${this.packed_visibility_current_hzb_late_recheck_enabled}/${Boolean(scene.lights.environment)}/native/${lightRecords}/${localLightRecords}/visibility-${visibilityDiagnostics}`;
     const profileKey = `${bootstrap}/${runtime.hierarchyMaxDepth}/${key}`;
     let readiness = this.scenePipelineReadiness.get(state);
     if (!readiness) {
@@ -4513,8 +4514,10 @@ export class Renderer {
           state.lighting.releaseFrameResources();
         }
         state.environmentSourceKey = environmentSourceKey;
-        if (!cloudsEnabled)
+        if (!cloudsEnabled) {
           state.clouds.release(command.gpuDone);
+          world.physical?.clouds.releaseIdle(command.gpuDone);
+        }
         if (fogEnabled) {
           state.fog.commit(command.gpuDone);
         } else {

@@ -900,14 +900,11 @@ function compileSceneGraph(
           command,
           f.environment!.clouds!,
           resources.get(cameraBuffer) as GPUBuffer,
+          f.environment!.parameters,
           depth.gpu_texture ?? depth,
-          [
-            f.environment!.luts.views.transmittance,
-            f.environment!.atmosphereView?.skyView ?? f.environment!.luts.views.worldSkyView,
-            f.environment!.luts.views.multiScattering
-          ],
+          f.environment!.luts.views.transmittance,
+          f.environment!.atmosphereView!.aerialPerspective,
           f.environment!.luts.sampler,
-          () => {},
           f.environment!.clouds!.sampledTime,
           `${f.environment!.clouds!.revision}`,
           f.reflectionReset

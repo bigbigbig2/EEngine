@@ -182,14 +182,11 @@ export function lowerZeroGeometryEnvironment(
           c.encoder as GPUCommandContext,
           data.cloudSelection!,
           r.get(cameraId) as GPUBuffer,
+          data.physical!.parameters,
           d.gpu_texture ?? d,
-          [
-            data.physical!.luts.views.transmittance,
-            state.atmosphereView.skyView,
-            data.physical!.luts.views.multiScattering
-          ],
+          data.physical!.luts.views.transmittance,
+          state.atmosphereView.aerialPerspective,
           data.physical!.luts.sampler,
-          () => {},
           data.cloudSelection!.sampledTime,
           `${data.cloudSelection!.revision}`,
           state.resetPending
