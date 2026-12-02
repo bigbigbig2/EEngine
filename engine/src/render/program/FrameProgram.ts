@@ -121,6 +121,10 @@ export type FrameProgramRequest = FrameProgramBase &
         hasTransparency?: boolean;
         /** True when distant macro-tree Octahedral Impostors are active for this scene. */
         hasImpostors?: boolean;
+        /** True when Channel B procedural GPU ground-cover layers are active for this scene. */
+        hasGroundCover?: boolean;
+        /** True when Bend Studio wavefront screen-space contact shadows are active. */
+        hasBendSss?: boolean;
         /** Scheme S GI profile; absent means no `indirect-diffuse` producer. */
         globalIllumination?: GlobalIlluminationProfile;
         reflectionProfile?: SssrProfile;
@@ -878,6 +882,8 @@ function structuralKey(request: FrameProgramRequest): string {
     request.hasOpaqueLit ?? request.hasLit,
     !!request.hasTransparency,
     !!request.hasImpostors,
+    !!request.hasGroundCover,
+    !!request.hasBendSss,
     request.globalIllumination ?? "off",
     request.reflectionProfile ?? "off",
     request.reflectionResolution ?? "low-rate",

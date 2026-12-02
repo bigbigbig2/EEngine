@@ -1514,6 +1514,34 @@ entry: "runPineMaterialGpu",
       "M2 Octahedral Impostor proof: 360-deg + 45-deg + 80-deg top-down continuity, dynamic sun normal response, reverse-Z parallax frag_depth occlusion, VG <-> Impostor dual-track split & 0-oscillation hysteresis, TemporalSeed motion precision <= 0.25 px, identity sentinel 0xfffffffe, and Takram aerial perspective attenuation."
   }),
   Object.freeze({
+    name: "foliage-ground-scatter",
+    file: "engine/tests/oracle/foliage-ground-scatter-gpu.mjs",
+    entry: "runFoliageGroundScatterGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: [
+      "engine/src/assets/web-cook/wasm/vendor/",
+      "engine/src/assets/codec/vendor/",
+      "engine/src/render/assets/"
+    ],
+    timeoutMs: 180000,
+    description:
+      "M3 Channel B procedural GPU ground-cover proof: V1 GpuScene isolation, world-grid zero-swimming scatter, density mask & steep-slope culling, Voronoi clumping, Filament backlit SSS gain, TemporalSeed dual-frame wind motion precision, and unified VG + Grass + Impostor depth occlusion."
+  }),
+  Object.freeze({
+    name: "bend-sss-contact",
+    file: "engine/tests/oracle/bend-sss-contact-gpu.mjs",
+    entry: "runBendSssContactGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: [
+      "engine/src/assets/web-cook/wasm/vendor/",
+      "engine/src/assets/codec/vendor/",
+      "engine/src/render/assets/"
+    ],
+    timeoutMs: 180000,
+    description:
+      "M3 Bend Studio wavefront screen-space contact shadows proof: sub-VSM-texel crisp contact shadows on ground & grass, zero false striations on open sunlit surfaces, zero screen-border artifacts, and off-screen + on-screen sun stability."
+  }),
+  Object.freeze({
     name: "self-test-wrong-kernel",
     file: "tools/gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",
     url: "/__gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",

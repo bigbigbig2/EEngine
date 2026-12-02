@@ -16,6 +16,17 @@ import { SceneChangeSet, type SceneChangeSnapshot } from "./SceneChangeSet.js";
 import type { RenderSource } from "./RenderSource.js";
 import { PhysicalEnvironmentInput } from "../render/environment/PhysicalEnvironmentState.js";
 import { FoliageWindInput } from "../render/foliage/WindState.js";
+import {
+  DEFAULT_GROUND_COVER_MAX_INSTANCES,
+  MAX_GROUND_COVER_INSTANCES,
+  MAX_GROUND_COVER_LAYERS,
+  type GroundCoverLayer,
+  type GroundCoverSurface
+} from "../render/foliage/GroundCover.js";
+import {
+  createDefaultBendContactShadowSettings,
+  type BendContactShadowSettings
+} from "../render/foliage/BendScreenSpaceShadowsPass.js";
 
 function max2(e: number, t: number): number {
   return fmax(e, t);
@@ -1100,6 +1111,53 @@ export class Scene {
       throw new RangeError("Scene.impostorHysteresis must be finite and in [0, 0.45]");
     }
     this._impostorHysteresis = value;
+  }
+  /** Bend Studio wavefront screen-space contact shadow configuration. */
+  readonly contactShadows: BendContactShadowSettings = createDefaultBendContactShadowSettings();
+  private _groundCoverSurface: GroundCoverSurface | null = null;
+  private readonly _groundCoverLayers: GroundCoverLayer[] = [];
+  private _groundCoverMaxInstances = DEFAULT_GROUND_COVER_MAX_INSTANCES;
+  /** Generic terrain/floor surface provider for Channel B procedural ground cover. */
+  get groundCoverSurface(): GroundCoverSurface | null {
+    return this._groundCoverSurface;
+  }
+  set groundCoverSurface(surface: GroundCoverSurface | null) {
+    this._groundCoverSurface = surface;
+  }
+  setGroundCoverSurface(surface: GroundCoverSurface | null): void {
+    this._groundCoverSurface = surface;
+  }
+  /** Active procedural ground-cover species layers (strictly isolated from GpuScene, V1). */
+  get groundCoverLayers(): readonly GroundCoverLayer[] {
+    return this._groundCoverLayers;
+  }
+  addGroundCoverLayer(layer: GroundCoverLayer): void {
+    if (this._groundCoverLayers.includes(layer)) return;
+    if (this._groundCoverLayers.length >= MAX_GROUND_COVER_LAYERS) {
+      throw new RangeError(`Scene supports at most ${MAX_GROUND_COVER_LAYERS} GroundCoverLayers`);
+    }
+    this._groundCoverLayers.push(layer);
+  }
+  removeGroundCoverLayer(layer: GroundCoverLayer): boolean {
+    const idx = this._groundCoverLayers.indexOf(layer);
+    if (idx < 0) return false;
+    this._groundCoverLayers.splice(idx, 1);
+    return true;
+  }
+  clearGroundCoverLayers(): void {
+    this._groundCoverLayers.length = 0;
+  }
+  /** Bounded GPU instance pool capacity for Channel B ground cover (24 B/instance, max 524,286). */
+  get groundCoverMaxInstances(): number {
+    return this._groundCoverMaxInstances;
+  }
+  set groundCoverMaxInstances(value: number) {
+    if (!Number.isFinite(value) || value < 1024 || value > MAX_GROUND_COVER_INSTANCES) {
+      throw new RangeError(
+        `Scene.groundCoverMaxInstances must be in [1024, ${MAX_GROUND_COVER_INSTANCES}]`
+      );
+    }
+    this._groundCoverMaxInstances = Math.floor(value);
   }
   private readonly changeSet = new SceneChangeSet();
   private modelInstanceCount = 0;

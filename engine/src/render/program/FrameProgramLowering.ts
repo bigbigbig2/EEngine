@@ -1,5 +1,8 @@
 import type { NativeTransparency } from "../surface/NativeTransparency.js";
 import type { OctahedralImpostorPass } from "../foliage/OctahedralImpostorPass.js";
+import type { GroundCoverPass } from "../foliage/GroundCoverPass.js";
+import type { BendScreenSpaceShadowsPass } from "../foliage/BendScreenSpaceShadowsPass.js";
+import type { DirectionalLight } from "../../light/DirectionalLight.js";
 import { nativeSurfaceDebugMode, isNativeSurfaceOverlay } from "../../debug/NativeSurfaceDebug.js";
 import { cloudEntries } from "../environment/CloudResources.js";
 import { PHYSICAL_LIGHTING_DIAGNOSTICS } from "../environment/PhysicalEnvironmentState.js";
@@ -61,6 +64,8 @@ export type FrameProgramOwners = Readonly<{
   temporalSeed: NativeTemporalSeed;
   surface: NativeSurface;
   impostors?: OctahedralImpostorPass;
+  groundCover?: GroundCoverPass;
+  bendSss?: BendScreenSpaceShadowsPass;
   transparency: NativeTransparency;
   radiometry: GpuRadiometryPass;
   bloom: BloomPass;
@@ -1251,6 +1256,138 @@ function compileSceneGraph(
       owners.surface.prepareFrameNow(surfaceFrame);
       return surfaceFrame;
   };
+  let groundCoverVis: ResourceId | undefined;
+  let groundCoverDepth: ResourceId | undefined;
+  let bendSssMask: ResourceId | undefined;
+  if (request.hasGroundCover && owners.groundCover !== undefined) {
+    const gcOwner = owners.groundCover;
+    const gcVisNode = graph.withStage("surface", "GroundCoverVisibility", () =>
+      graph.add("Foliage/ground cover scatter and visibility", nativeFrame, (data, resources, context) => {
+        const frame = data.bindings;
+        const command = context.encoder as GPUCommandContext;
+        const scene = frame.view.environment.scene;
+        const surface = scene.groundCoverSurface;
+        if (!surface) return;
+        const texture = (id: ResourceId): GPUTexture => {
+          const value = resources.get(id) as GPUTexture & { gpu_texture?: GPUTexture };
+          return value.gpu_texture ?? value;
+        };
+        const gpuCam = frame.view.camera;
+        const camWorld = frame.camera.worldMatrix;
+        const prevCam = frame.temporalSeed.previousCamera;
+        const windSnap = scene.wind.snapshot();
+        gcOwner.encodeScatter(command.gpu_encoder, {
+          viewProjection: gpuCam.viewProjectionMatrix,
+          cameraPosition: [camWorld[12]!, camWorld[13]!, camWorld[14]!],
+          surface,
+          layers: scene.groundCoverLayers,
+          maxInstances: scene.groundCoverMaxInstances,
+          windMaxDisplacement:
+            windSnap.speed > 0 || windSnap.gust > 0 ? windSnap.maxDisplacement : 0
+        });
+        gcOwner.encodeVisibility(command.gpu_encoder, {
+          width: request.internalWidth,
+          height: request.internalHeight,
+          viewMatrix: frame.camera.viewMatrix,
+          projectionMatrix: gpuCam.projectionMatrix,
+          viewProjection: gpuCam.viewProjectionMatrix,
+          inverseViewProjection: gpuCam.view_projection_matrix_inverse,
+          previousView: prevCam.view,
+          previousProjection: prevCam.projection,
+          cameraPosition: [camWorld[12]!, camWorld[13]!, camWorld[14]!],
+          hasPreviousCamera: frame.temporalSeed.frame.previousValid,
+          surface,
+          preExposure: resources.get(gpuPreviousExposure) as GPUBuffer,
+          wind: frame.view.globalWind.bindings,
+          sourceDepth: texture(result.frame.depth),
+          depthTarget: texture(groundCoverDepth!),
+          visibilityTarget: texture(groundCoverVis!)
+        });
+      })
+    );
+    gcVisNode.read(cameraBuffer);
+    gcVisNode.read(windField);
+    gcVisNode.read(result.frame.depth);
+    gcVisNode.read(gpuPreviousExposure);
+    groundCoverDepth = gcVisNode.create("Foliage/ground cover depth", {
+      kind: "transient_texture",
+      width: request.internalWidth,
+      height: request.internalHeight,
+      format: "depth32float",
+      domain: "internal-full",
+      usage:
+        GPUTextureUsage.RENDER_ATTACHMENT |
+        GPUTextureUsage.TEXTURE_BINDING |
+        GPUTextureUsage.COPY_DST |
+        GPUTextureUsage.COPY_SRC
+    });
+    groundCoverVis = gcVisNode.create("Foliage/ground cover visibility", {
+      kind: "transient_texture",
+      width: request.internalWidth,
+      height: request.internalHeight,
+      format: "r32uint",
+      domain: "internal-full",
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING
+    });
+  }
+  if (request.hasBendSss && owners.bendSss !== undefined) {
+    const bendOwner = owners.bendSss;
+    const bendInputDepth = groundCoverDepth ?? result.frame.depth;
+    const bendNode = graph.withStage("surface", "BendScreenSpaceShadows", () =>
+      graph.add("Foliage/bend screen-space shadows", nativeFrame, (data, resources, context) => {
+        const frame = data.bindings;
+        const command = context.encoder as GPUCommandContext;
+        const scene = frame.view.environment.scene;
+        const texture = (id: ResourceId): GPUTexture => {
+          const value = resources.get(id) as GPUTexture & { gpu_texture?: GPUTexture };
+          return value.gpu_texture ?? value;
+        };
+        let sunDir: [number, number, number] = [0.39036, 0.89225, 0.22306];
+        if (frame.environment !== null) {
+          const s = scene.physical_environment.sunDirectionWorld;
+          sunDir = [s[0], s[1], s[2]];
+        } else {
+          for (const light of scene.lights.elements) {
+            if ((light as DirectionalLight).isDirectionalLight === true) {
+              const fwd = light.forward;
+              const len = Math.hypot(fwd.x, fwd.y, fwd.z);
+              if (len > 1e-6) {
+                sunDir = [-fwd.x / len, -fwd.y / len, -fwd.z / len];
+              }
+              break;
+            }
+          }
+        }
+        const cs = scene.contactShadows;
+        bendOwner.encode(command.gpu_encoder, {
+          width: request.internalWidth,
+          height: request.internalHeight,
+          viewProjection: frame.view.camera.viewProjectionMatrix,
+          sunDirectionToLight: sunDir,
+          depthTexture: texture(bendInputDepth),
+          outputTexture: texture(bendSssMask!),
+          settings: {
+            surfaceThickness: cs.surfaceThickness,
+            bilinearThreshold: cs.bilinearThreshold,
+            shadowContrast: cs.shadowContrast,
+            ignoreEdgePixels: cs.ignoreEdgePixels,
+            useEarlyOut: cs.useEarlyOut,
+            debugMode: cs.debugMode
+          }
+        });
+      })
+    );
+    bendNode.read(bendInputDepth);
+    bendNode.read(cameraBuffer);
+    bendSssMask = bendNode.create("Foliage/bend screen-space shadows", {
+      kind: "transient_texture",
+      width: request.internalWidth,
+      height: request.internalHeight,
+      format: bendOwner.outputFormat,
+      domain: "internal-full",
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC
+    });
+  }
   if (plan.products.includes("opaque-directional")) {
     let directionalSettings = -1;
     const directionalValues = new ArrayBuffer(OPAQUE_DIRECTIONAL_VIEW_BYTES);
@@ -1285,6 +1422,13 @@ function compileSceneGraph(
         if (!profile) {
           throw new Error("Opaque directional demand requires a complete native publication profile");
         }
+        const bendTex =
+          bendSssMask !== undefined
+            ? (() => {
+                const value = resources.get(bendSssMask) as GPUTexture & { gpu_texture?: GPUTexture };
+                return value.gpu_texture ?? value;
+              })()
+            : undefined;
         owners.surface.directional.encode(command.gpu_encoder, {
           filter: profile.filter,
           clouds: !!request.clouds,
@@ -1294,7 +1438,8 @@ function compileSceneGraph(
           visibility: visibility.gpu_texture ?? visibility,
           output: output.gpu_texture ?? output,
           lighting: nativeLightingEntries(frame, resources),
-          wind: frame.view.globalWind.bindings
+          wind: frame.view.globalWind.bindings,
+          bendSss: bendTex
         });
       })
     );
@@ -1305,7 +1450,7 @@ function compileSceneGraph(
       atmosphereEnvironment, finalLighting, lightingRanges,
       cloudProducts?.parameters, lightRecords, clusters?.parameters, clusters?.lookup,
       clusters?.data, surfaceEnvironment?.diffuse, surfaceEnvironment?.specular,
-      surfaceEnvironment?.dfg, directionalAo
+      surfaceEnvironment?.dfg, directionalAo, bendSssMask
     ]) {
       if (resource !== undefined && resource !== null) {
         producer.read(resource);
@@ -1336,7 +1481,11 @@ function compileSceneGraph(
       prepareNative(data, resources);
       const command = context.encoder as GPUCommandContext;
       owners.surface.encode(command.gpu_encoder);
-      if (frameTemporalPolicy(request) === "bypass" && !(request.hasImpostors && owners.impostors !== undefined)) {
+      if (
+        frameTemporalPolicy(request) === "bypass" &&
+        !(request.hasGroundCover && owners.groundCover !== undefined) &&
+        !(request.hasImpostors && owners.impostors !== undefined)
+      ) {
         frame.temporalSeed.acceptSurfaceWrite(command, {
           seed: texture(seed),
           response: texture(reactive),
@@ -1417,6 +1566,95 @@ function compileSceneGraph(
   seed = native.write(tileSeed);
   identity = native.write(tileIdentity);
   let sceneDepth = result.frame.depth;
+  if (
+    request.hasGroundCover &&
+    owners.groundCover !== undefined &&
+    groundCoverVis !== undefined &&
+    groundCoverDepth !== undefined
+  ) {
+    const gcOwner = owners.groundCover;
+    const gcVisId = groundCoverVis;
+    const gcDepthId = groundCoverDepth;
+    const gcBendId = bendSssMask;
+    const gcShadeNode = graph.withStage("surface", "GroundCoverShade", () =>
+      graph.add("Foliage/ground cover deferred shade", nativeFrame, (data, resources, context) => {
+        const frame = data.bindings;
+        const command = context.encoder as GPUCommandContext;
+        const texture = (id: ResourceId): GPUTexture => {
+          const value = resources.get(id) as GPUTexture & { gpu_texture?: GPUTexture };
+          return value.gpu_texture ?? value;
+        };
+        const lightingEntries = request.hasLit
+          ? nativeLightingEntries(frame, resources, { includeAo: false })
+          : owners.surface.absentEnvironmentEntries;
+        const physicalSun = frame.environment !== null;
+        const vsmFilter =
+          physicalSun && vsmSamplingConstants !== null && vsmAtlasDepth !== null ? "point" : null;
+        gcOwner.encodeShade(command.gpu_encoder, {
+          width: request.internalWidth,
+          height: request.internalHeight,
+          visibilityTarget: texture(gcVisId),
+          depthTarget: texture(gcDepthId),
+          colorTarget: texture(nativeHdr),
+          lightingEntries,
+          hasLights: request.hasLit,
+          physicalSun,
+          vsmFilter,
+          wind: frame.view.globalWind.bindings,
+          bendSssTexture: gcBendId !== undefined ? texture(gcBendId) : undefined,
+          temporal: {
+            seedTarget: texture(seed),
+            responseTarget: texture(reactive),
+            identityTarget: texture(identity)
+          }
+        });
+        if (
+          frameTemporalPolicy(request) === "bypass" &&
+          !(request.hasImpostors && owners.impostors !== undefined)
+        ) {
+          frame.temporalSeed.acceptSurfaceWrite(command, {
+            seed: texture(seed),
+            response: texture(reactive),
+            identity: texture(identity)
+          });
+        }
+      })
+    );
+    for (const id of [
+      nativeHdr,
+      seed,
+      reactive,
+      identity,
+      gcVisId,
+      gcDepthId,
+      gcBendId,
+      windField,
+      gpuPreviousExposure,
+      lightRecords,
+      clusters?.parameters,
+      clusters?.lookup,
+      clusters?.data,
+      finalLighting,
+      surfaceEnvironment?.diffuse,
+      surfaceEnvironment?.specular,
+      surfaceEnvironment?.dfg,
+      vsmSamplingConstants,
+      vsmAtlasDepth,
+      vsmContentVersion,
+      lightingRanges,
+      physicalEnvironmentSun,
+      atmosphereEnvironment
+    ]) {
+      if (id !== undefined && id !== null) {
+        gcShadeNode.read(id);
+      }
+    }
+    nativeHdr = gcShadeNode.write(nativeHdr);
+    seed = gcShadeNode.write(seed);
+    reactive = gcShadeNode.write(reactive);
+    identity = gcShadeNode.write(identity);
+    sceneDepth = gcDepthId;
+  }
   if (request.hasImpostors && owners.impostors !== undefined) {
     const impostorPassOwner = owners.impostors;
     let impostorVis = -1;

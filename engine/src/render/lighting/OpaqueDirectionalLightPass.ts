@@ -48,8 +48,8 @@ export class OpaqueDirectionalLightPass {
     return this.sampler;
   }
 
-  prepare(filter: VsmFilterMode, clouds: boolean, wind = false): Promise<void> {
-    const key = `${filter}/${clouds}/${wind}`;
+  prepare(filter: VsmFilterMode, clouds: boolean, wind = false, bendSss = false): Promise<void> {
+    const key = `${filter}/${clouds}/${wind}/${bendSss}`;
     const previous = this.pipelines.get(key);
     if (previous) {
       return previous.ready;
@@ -58,6 +58,29 @@ export class OpaqueDirectionalLightPass {
       throw new Error("Opaque directional owner is destroyed");
     }
     void this.solarSampler;
+    const { layouts, source } = this.createPipelineResources(filter, clouds, wind, bendSss);
+    const candidate: DirectionalPipeline = {
+      layouts,
+      ready: this.device
+        .createComputePipelineAsync({
+          label: `Opaque directional/${key}`,
+          layout: this.device.createPipelineLayout({ bindGroupLayouts: layouts }),
+          compute: { module: this.device.createShaderModule({ code: source }), entryPoint: "main" }
+        })
+        .then((pipeline) => {
+          candidate.pipeline = pipeline;
+        })
+    };
+    this.pipelines.set(key, candidate);
+    return candidate.ready;
+  }
+
+  private createPipelineResources(
+    filter: VsmFilterMode,
+    clouds: boolean,
+    wind: boolean,
+    bendSss: boolean
+  ): { readonly layouts: GPUBindGroupLayout[]; readonly source: string } {
     const read = (binding: number): GPUBindGroupLayoutEntry => ({
       binding,
       visibility: 4,
@@ -90,7 +113,8 @@ export class OpaqueDirectionalLightPass {
         { binding: 14, visibility: 4, texture: { sampleType: "float" } },
         { binding: 16, visibility: 4, sampler: { type: "non-filtering" } },
         { binding: 20, visibility: 4, sampler: { type: "filtering" } },
-        ...(clouds ? cloudLayoutEntries(21, 4, true) : [])
+        ...(clouds ? cloudLayoutEntries(21, 4, true) : []),
+        ...(bendSss ? [{ binding: 23, visibility: 4, texture: { sampleType: "unfilterable-float" as const } }] : [])
       ],
       ...(wind ? [foliageWindConsumerLayoutEntries(0, 1, 2, 4)] : [])
     ];
@@ -105,21 +129,30 @@ export class OpaqueDirectionalLightPass {
       throw new RangeError("Opaque directional footprint exceeds negotiated device limits");
     }
     const layouts = groups.map((entries) => this.device.createBindGroupLayout({ entries }));
-    const source = opaqueDirectionalLightWgsl(filter, clouds, wind);
-    const candidate: DirectionalPipeline = {
+    const source = opaqueDirectionalLightWgsl(filter, clouds, wind, bendSss);
+    return { layouts, source };
+  }
+
+  private ensurePipelineSync(filter: VsmFilterMode, clouds: boolean, wind: boolean, bendSss: boolean): DirectionalPipeline {
+    const key = `${filter}/${clouds}/${wind}/${bendSss}`;
+    const existing = this.pipelines.get(key);
+    if (existing?.pipeline) {
+      return existing;
+    }
+    void this.solarSampler;
+    const { layouts, source } = this.createPipelineResources(filter, clouds, wind, bendSss);
+    const pipeline = this.device.createComputePipeline({
+      label: `Opaque directional/${key}`,
+      layout: this.device.createPipelineLayout({ bindGroupLayouts: layouts }),
+      compute: { module: this.device.createShaderModule({ code: source }), entryPoint: "main" }
+    });
+    const entry: DirectionalPipeline = {
       layouts,
-      ready: this.device
-        .createComputePipelineAsync({
-          label: `Opaque directional/${key}`,
-          layout: this.device.createPipelineLayout({ bindGroupLayouts: layouts }),
-          compute: { module: this.device.createShaderModule({ code: source }), entryPoint: "main" }
-        })
-        .then((pipeline) => {
-          candidate.pipeline = pipeline;
-        })
+      ready: Promise.resolve(),
+      pipeline
     };
-    this.pipelines.set(key, candidate);
-    return candidate.ready;
+    this.pipelines.set(key, entry);
+    return entry;
   }
 
   encode(
@@ -135,10 +168,16 @@ export class OpaqueDirectionalLightPass {
       readonly output: GPUTexture;
       readonly lighting: readonly GPUBindGroupEntry[];
       readonly wind?: GlobalWindBindings;
+      readonly bendSss?: GPUTexture;
     }
   ): void {
     const windEnabled = frame.windEnabled === true;
-    const program = this.pipelines.get(`${frame.filter}/${frame.clouds}/${windEnabled}`);
+    const bendSssEnabled = frame.bendSss !== undefined;
+    const key = `${frame.filter}/${frame.clouds}/${windEnabled}/${bendSssEnabled}`;
+    let program = this.pipelines.get(key);
+    if (!program?.pipeline && bendSssEnabled && !this.destroyed) {
+      program = this.ensurePipelineSync(frame.filter, frame.clouds, windEnabled, true);
+    }
     if (!program?.pipeline || this.destroyed) {
       throw new Error("Opaque directional pipeline must be admitted before frame encoding");
     }
@@ -196,7 +235,10 @@ export class OpaqueDirectionalLightPass {
       }
     }
     lighting.push({ binding: 20, resource: this.sampler! });
-    if (lighting.length !== expectedCount) {
+    if (bendSssEnabled) {
+      lighting.push({ binding: 23, resource: createNativeTextureView(frame.bendSss!) });
+    }
+    if (lighting.length !== expectedCount + (bendSssEnabled ? 1 : 0)) {
       throw new Error("Opaque directional bindings must exactly cover the original sampling inputs");
     }
     const pass = beginNativeComputePass(encoder, 299, {

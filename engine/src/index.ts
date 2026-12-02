@@ -132,3 +132,17 @@ export {
   type GlobalIlluminationProfile,
   type GlobalIlluminationSettings,
 } from "./render/gi/GlobalIlluminationSettings.js";
+export {
+  GroundCoverSurface,
+  GroundCoverLayer,
+  MAX_GROUND_COVER_LAYERS,
+  GROUND_COVER_INSTANCE_BYTES,
+  DEFAULT_GROUND_COVER_MAX_INSTANCES,
+  MAX_GROUND_COVER_INSTANCES,
+  type GroundCoverSurfaceOptions,
+  type GroundCoverLayerOptions,
+} from "./render/foliage/GroundCover.js";
+export {
+  createDefaultBendContactShadowSettings,
+  type BendContactShadowSettings,
+} from "./render/foliage/BendScreenSpaceShadowsPass.js";

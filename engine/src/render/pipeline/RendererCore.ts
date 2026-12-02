@@ -62,6 +62,9 @@ import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js"
 import { localLightPublication, type LocalLightWorkFrame } from "../lighting/LocalLightWorkGenerator.js";
 import { EnvironmentResolvePass } from "../passes/EnvironmentResolvePass.js";
 import { OctahedralImpostorPass } from "../foliage/OctahedralImpostorPass.js";
+import { GroundCoverPass } from "../foliage/GroundCoverPass.js";
+import { BendScreenSpaceShadowsPass } from "../foliage/BendScreenSpaceShadowsPass.js";
+import type { DirectionalLight } from "../../light/DirectionalLight.js";
 import {
   bakeOctahedralImpostor,
   type BakeOctahedralImpostorOptions,
@@ -574,6 +577,8 @@ export class Renderer {
   private _xeGtaoFilter!: XeGtaoFilterPass;
   private _environmentResolve!: EnvironmentResolvePass;
   private _impostorPass!: OctahedralImpostorPass;
+  private _groundCoverPass!: GroundCoverPass;
+  private _bendSssPass!: BendScreenSpaceShadowsPass;
   private _authoredBackgroundExposure = 1;
   private _authoredBackgroundBlur = 0;
   private presentationExposure = 1;
@@ -2463,6 +2468,8 @@ export class Renderer {
     this.presents.set(this._format, this._present);
     this._environmentResolve = new EnvironmentResolvePass(device);
     this._impostorPass = new OctahedralImpostorPass(device, this._graphics.resource_accounting);
+    this._groundCoverPass = new GroundCoverPass(device, this._graphics.resource_accounting);
+    this._bendSssPass = new BendScreenSpaceShadowsPass(device, this._graphics.resource_accounting);
     this._defaultViewState = new ViewRenderState(
       this._graphics,
       config,
@@ -2619,6 +2626,8 @@ export class Renderer {
       temporalSeed: state.seed,
       surface: state.surface,
       impostors: this._impostorPass,
+      groundCover: this._groundCoverPass,
+      bendSss: this._bendSssPass,
       transparency: state.transparency,
       sssrDebug: this._sssrDebug,
       radiometry: state.exposure,
@@ -4346,6 +4355,20 @@ export class Renderer {
           this._graphics.impostorAtlas.hasLayers &&
           scene.impostorSwitchPixels > 0 &&
           !bootstrapShading,
+        hasGroundCover:
+          scene.groundCoverSurface !== null &&
+          scene.groundCoverLayers.some((l) => l.enabled) &&
+          !bootstrapShading,
+        hasBendSss: (() => {
+          if (!hasLit || bootstrapShading) return false;
+          const gcActive =
+            scene.groundCoverSurface !== null && scene.groundCoverLayers.some((l) => l.enabled);
+          const cs = scene.contactShadows;
+          const wanted = cs.enabled === true || (cs.enabled === "auto" && gcActive);
+          if (!wanted) return false;
+          if (world.physical !== null) return true;
+          return scene.lights.elements.some((l) => (l as DirectionalLight).isDirectionalLight === true);
+        })(),
         ...(giFrame === null ? {} : { globalIllumination: giFrame.owner.profile }),
         reflectionProfile,
         reflectionResolution: reflectionSettings.reflectionResolution,
@@ -4883,6 +4906,8 @@ export class Renderer {
     this._xeGtaoPreparation?.destroy();
     this._environmentResolve?.destroy();
     this._impostorPass?.destroy();
+    this._groundCoverPass?.destroy();
+    this._bendSssPass?.destroy();
     this._sssrDebug?.releaseBindings();
     this._bloom?.destroy();
     this._renderDebugViewPass?.destroy();

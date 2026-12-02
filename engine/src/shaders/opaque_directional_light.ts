@@ -14,7 +14,8 @@ export const OPAQUE_DIRECTIONAL_VIEW_BYTES = 160;
 export function opaqueDirectionalLightWgsl(
   filter: VsmFilterMode,
   clouds: boolean,
-  wind = false
+  wind = false,
+  bendSss = false
 ): string {
   return /* wgsl */ `
 ${wind ? foliageWindConsumerWgsl(2, 0, 1, 2) : ""}
@@ -50,6 +51,7 @@ ${Array.from({ length: 4 }, (_, index) => `@group(0) @binding(${11 + index}) var
 @group(1) @binding(12) var<uniform> native_physical_sun: PhysicalEnvironmentParameters;
 @group(1) @binding(14) var solar_transmittance: texture_2d<f32>;
 @group(1) @binding(20) var solar_sampler: sampler;
+${bendSss ? `@group(1) @binding(23) var bend_sss_mask: texture_2d<f32>;` : ""}
 
 struct DirectionalPlaneSetup {
   world_plane: vec4f,
@@ -230,6 +232,7 @@ fn main(
     incident.direction = normalize(native_physical_sun.sun_direction_world);
     incident.color = vec3f(1.0);
     shadow = vsm_sample_directional(position, face, incident, pixel);
+    ${bendSss ? `if (vsm_constants.identity.z == 0u) { shadow = min(shadow, textureLoad(bend_sss_mask, vec2i(pixel), 0).r); }` : ""}
   }
   if (vsm_constants.identity.z != 0u) {
     textureStore(output, vec2i(pixel), vec4f(vsm_debug_color(position, receives, shadow), -1.0));

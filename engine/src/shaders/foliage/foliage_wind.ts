@@ -187,6 +187,19 @@ fn foliage_wind_is_active() -> bool {
   return (bitcast<u32>(foliage_wind_uniform.domain_params.z) & (${WIND_FIELD_FLAG_ACTIVE}u | ${WIND_FIELD_FLAG_CLEAR_TO_REST}u)) != 0u;
 }
 
+fn foliage_wind_sample_2d(world_xz: vec2f, use_prev: bool) -> vec2f {
+  if (!foliage_wind_is_active()) {
+    return vec2f(0.0);
+  }
+  let sample_uv = world_xz * foliage_wind_uniform.domain_params.x;
+  let wind_sample = textureSampleLevel(foliage_wind_field, foliage_wind_sampler, sample_uv, 0.0);
+  return select(wind_sample.rg, wind_sample.ba, use_prev);
+}
+
+fn foliage_wind_phase_time(use_prev: bool) -> f32 {
+  return select(foliage_wind_uniform.time_params.x, foliage_wind_uniform.time_params.y, use_prev);
+}
+
 fn foliage_wind_displace(
   local_pos: vec3f,
   local_normal: vec3f,

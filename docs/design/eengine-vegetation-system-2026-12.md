@@ -438,23 +438,84 @@ flowchart LR
 
 ---
 
-## 7. 后续模块边界（M3–M5）与待决问题
+## 7. M3 详细设计：通道 B 程序化 GPU 地被散射 + Bend SSS 屏幕接触阴影
 
-> 按设计纪律，本节只明确尚未开卡模块的职责边界、进入前置与待核读上游，不预先锁死 M3–M5 的内部细节。
+### 7.1 模块职责与边界（守住 V1–V6）
 
-| 模块 | 边界与职责 | 进入前置 | 待核读上游候选（开工前逐行核读） |
-| :--- | :--- | :--- | :--- |
-| **M3 · 通道 B 程序化 GPU 地被散射 + Bend SSS** | 独立 `GpuFoliageScatter`（相机周围 16 m 滑窗 Compute 散射、24 B/实例有界缓冲不进 `GpuScene`、Voronoi 丛聚 + 远距稀释增宽 + 地形颜色/法线融合、双阶段 HZB 剔除、接入 M1 风场与次表面）+ Bend Studio 屏幕空间接触阴影 | M1 闭合（共享风场与次表面底座）；M2 闭合后开卡 | `WickedEngine` (`0c97cfcd`, MIT `hairparticle_simulateCS.hlsl`)、`NicoZweifel/bevy_feronia` (`f3ab133f`, Apache-2.0)、`simondevyoutube/Quick_Grass` (`6b561642`, MIT)、Bend Studio `bend_sss_gpu.h` (MIT) |
-| **M4 · VSM 静动分离缓存 + WPO Disable Distance** | 为 VSM 引入 Static/Dynamic 双层页缓存或风动距离截断（`WPO Disable Distance`），实现近景真风动投影与远景刚体静态页零重绘，杜绝整林吹风导致的 VSM 爆页 | M1–M2 闭合 | `Sunset-Flock/Timberdoodle` (`4ab9446c`, Apache-2.0)、UE 5.3+ Rigid VSM / WPO Disable Distance 公开设计思路 |
-| **M5 · 原版森林综合标杆验收与死链清理** | 使用未修改原版 `polyhaven_pine_fir_forest.blend`（常规树实例 + 程序化地被）验证 1080p 60 FPS 全链路 AAA 画质与 `v0-q-metric`；彻底删除退役的 OEGPACK 7 装配死代码与旧 119 万零件拆件脚本 | M1–M4 全部闭合 | 无新增上游 |
+M3 完整落地「通道 B 程序化地被」与「Bend Studio 波前屏幕空间接触阴影」端到端闭环，彻底解决「大规模森林地被草/苔藓/矮蕨草海与细碎接触阴影」问题，且**严格遵守 V1（通道 B 独立 24 B/实例有界缓冲，严禁进 `GpuScene` / VG）与 V5（无地被且未显式开启接触阴影的场景 0 B / 0 ms 零税）**：
+
+1. **通用地形表面查询契约 `GroundCoverSurface`**（关闭开放问题 #1）：
+   - 完全场景无关的通用地表描述：`originX/Z`、`sizeX/Z`、`minHeight/maxHeight`、可选 `heightMap`（`r32float` 或 `Float32Array` 高度场）、可选 `densityMap`（`rgba8unorm`，4 通道支持 4 个地被层共用一张密度/排除掩码图）、可选 `albedoMap`（`rgba8unorm`，供根部与地形融色）及 `flatGroundColor`；
+   - 提供 `GroundCoverSurface.flat(...)` 与 `GroundCoverSurface.fromHeightfield(...)` 两种零依赖通用构造（未提供贴图时自动绑定 1×1 中性默认纹理，Shader 零分支）；
+   - GPU 计算地面高度（双线性采样）与中心差分地形法线，同时支持任意倾斜/起伏地形、道路/水体排除掩码及陡坡自动剔除（`groundNormal.y < minSlopeCos`）。
+2. **相机滑窗 GPU 地被散射 `GroundCoverScatterPass`（Scope `332`）**：
+   - 借鉴 `WickedEngine hairparticle_simulateCS.hlsl`（`0c97cfcd` L118–144 workgroup 原子压缩间接参数）、`Quick_Grass`（`6b561642` L55–95 确定性世界格哈希与远距衰减）及 Ghost of Tsushima GDC 2021 / `bevy_feronia`（`f3ab133f`）Voronoi 丛聚：
+   - 散射网格按 `floor(cameraPos.xz / cellSize)` 对齐世界晶格，**所有随机抖动、朝向、高度、弯曲、Voronoi 丛聚与稀释阈值完全由世界整数格坐标 `(cellX, cellZ, layerIdx, subIdx)` 派生**，相机平移/旋转 **0 游泳（zero swimming）**；
+   - **固定显存有界缓冲（V1）**：单实例紧凑 **24 B**（`pos: vec3f` 12 B + `pack2x16float(height, width)` 4 B + `pack4x8unorm(yaw, lean, clumpTint, seed)` 4 B + `octGroundNormal16 | fade8 | layer4 | flags4` 4 B），默认上限 `262,144` 实例（`6.0 MiB`），最大 `524,286`（`12.0 MiB`），严禁写入 `GpuScene`；
+   - **双 LOD 单缓冲原子压缩**：高模区 `[0 .. highCap)`（5 段锥形贝塞尔叶片，9 三角形/叶，`< lodDistance`）与低模区 `[highCap .. maxInstances)`（2 段弯曲叶片，3 三角形/叶，`>= lodDistance`），一次 Compute 产出两组 `drawIndexedIndirect` 参数（40 B），含视锥 6 平面剔除、距离剔除、坡度/密度剔除与 **远距稀释增宽**（保持覆盖率同时消除亚像素闪烁）。
+3. **硬件 Early-Z 几何 Visibility 光栅（Scope `333`）+ 1× 零过绘延迟 Compute 着色（Scope `335`）**：
+   - 沿用 M2 实测验证 5.2× 提速的 **Visibility-Buffer + 1× Deferred Shade** 范式：
+   - **Scope `333`（`GroundCoverVisibility`）**：复制 `vgDepth -> groundCoverDepth`（`copyTextureToTexture`，约 `0.04 ms`，**完全不污染 `result.frame.depth`** 供 `XeGTAO`/`GI`/`finalHzb` 读），以硬件 Early-Z（`depthCompare: "greater-equal"`、无 `discard`、无 `frag_depth`）2 次 `drawIndexedIndirect` 绘制全场景高/低 LOD 贝塞尔叶片（含 `Quick_Grass` 弧长保长弯曲、掠射视角加厚 `viewSpaceThicken`、M1 `GlobalWindField` 当前帧位移），写入 `groundCoverVis`（`r32uint` 4 B/px：`instanceIdx:19 | heightT:7 | widthU:5 | frontFace:1`，空值 `0xffffffffu`）与 `groundCoverDepth`；
+   - **Scope `335`（`GroundCoverDeferredShade`）**：仅对 `groundCoverVis != 0xffffffffu` 像素做 **1× 零过绘**完整物理着色——按精确 `(instance, t, u, front)` 重建当前帧与上一帧风动贝塞尔位置（精确双帧 `TemporalSeed` 运动向量）、`bevy_feronia` 跨叶曲面法线（`CURVE_NORMALS`）+ Tsushima 根部地形法线/颜色融合与根部 AO、**Filament 直光 + IBL 次表面散射**、**13-tap VSM × Bend SSS 接触阴影**、Takram 太阳与大气透视，直写 `HDR` / `seed` / `response` / `identity = vec4u(0xfffffffdu, instanceIdx, ...)`（4/4 Storage Textures）。
+4. **Bend Studio 波前屏幕空间接触阴影 `BendScreenSpaceShadowsPass`（Scope `334`）**：
+   - 逐行忠实移植 Sony Interactive Entertainment / Bend Studio `bend_sss_cpu.h`（`BuildDispatchList` 4 象限 1–8 组动态偏移动态派发）与 `bend_sss_gpu.h`（`ComputeWavefrontExtents` + `WriteScreenSpaceShadow`，`WAVE_SIZE = 64`、`SAMPLE_COUNT = 60`、`HARD_SHADOW_SAMPLES = 4`、`FADE_OUT_SAMPLES = 8`、`READ_COUNT = 2` 512 B LDS，原生 reverse-Z `Near=1, Far=0, z_sign=-1`）；
+   - **WebGPU 忠实适配**：WebGPU 无 `Clamp-To-Border` 采样器，改为 `textureLoad` + 显式整数边界检查返回 `FarDepthValue (0.0)`；`UseEarlyOut` 用 `atomicOr` + `workgroupUniformLoad` 严守 WGSL 一致控制流；输出格式在创建前协商能力——支持 `texture-formats-tier1` 时用 `r8unorm`（1080p 仅 `2.07 MiB`），否则退化 `r32float`；
+   - **统一消费（草↔草 + 草→地 + 宏树→地/草）**：输入深度为 `groundCoverDepth`（若激活通道 B，含 **VG 宏观世界 + 全部程序化草叶**）或 `vgDepth`（单独开启接触阴影的宏观场景）；产物 `bendSssMask` 同时被 `OpaqueDirectionalLightPass`（Scope `299`，仅在 `bendSss = true` 特化变体中增绑 1 张采样纹理并执行 `shadow = min(shadow, bendSss)`，未开启时 **0 绑定 0 指令 V5 零税**）与 `GroundCoverDeferredShade`（Scope `335`）共同消费。
+
+### 7.2 M3 FrameGraph 数据流
+
+```mermaid
+flowchart LR
+  Vis["PackedVisibility\n写 visibilityKey + vgDepth"] -->|"vgDepth 只读"| Keep["VSM Mark / XeGTAO / GI / finalHzb\n零草叶污染"]
+  Vis -->|"copyTextureToTexture (~0.04ms)"| GCVis["Scope 333 GroundCoverVisibility\nEarly-Z 2×drawIndexedIndirect\n写 groundCoverVis(r32uint) + groundCoverDepth"]
+  Wind["Scope 328 GlobalWindField"] --> GCVis
+  Scatter["Scope 332 GroundCoverScatter\n世界晶格滑窗 + Voronoi 丛聚\n写 24B/inst 有界缓冲 + 40B indirect"] --> GCVis
+  GCVis -->|"VG + 草统一深度"| Bend["Scope 334 BendScreenSpaceShadows\n1–8 动态偏移波前 Compute\n写 bendSssMask (r8unorm/r32float)"]
+  Bend -->|"bendSss=true 特化"| Dir["Scope 299 OpaqueDirectionalLight\nshadow = min(VSM, BendSSS)"]
+  Dir --> NS["NativeSurface\n写 HDR / seed / response / identity"]
+  NS --> GCShade["Scope 335 GroundCoverDeferredShade\n1× 零过绘 PBR + Filament SSS + VSM×BendSSS\n写 HDR / seed / response / identity=0xfffffffdu"]
+  Bend --> GCShade
+  Wind --> GCShade
+  GCShade -->|"sceneDepth = groundCoverDepth"| Imp["Scope 330/329/331 OctahedralImpostorPass"]
+  Imp --> Post["Temporal / SSSR / EnvironmentResolve / TAA"]
+```
+
+### 7.3 M3 Cost Card 与 WebGPU 绑定预算
+
+| 成本项 | 规格与预算 | 显存 (`active`) | 1080p GPU 耗时目标（RTX 2060 SUPER） | 非地被/非接触阴影场景（`p = 0%`） |
+| :--- | :--- | :--- | :--- | :--- |
+| **通道 B 有界实例缓冲（V1）** | `24 B × maxInstances`（默认 `262,144`）+ `40 B` indirect + `16×128 B` 层参数 | **`6.0 MiB`**（512k 上限 `12.0 MiB`） | — | **0 B**（惰性分配） |
+| **`GroundCoverScatter`（Scope `332`）** | 相机滑窗 Compute（e.g. `R = 45 m`、`cellSize = 0.20 m` ≈ `200k` 候选单元） | `0 B` 瞬态 | `≤ 0.35 ms` | **0 dispatch / 0 ms** |
+| **`GroundCoverVisibility`（Scope `333`）** | `copyTextureToTexture` + 2× `drawIndexedIndirect`（高模 5 段 / 低模 2 段，硬件 Early-Z） | `groundCoverVis` `r32uint`（8 MiB）+ `groundCoverDepth`（8 MiB），FrameGraph 池复用 | `≤ 0.55 ms`（200k–300k 叶片） | **0 pass / 0 ms** |
+| **`BendScreenSpaceShadows`（Scope `334`）** | `64`-lane 波前 Compute，60 步 + 512 B LDS，1–8 动态偏移派发 | `bendSssMask` `r8unorm`（**`2.07 MiB`**，无 tier1 时 `r32float`） | **`≤ 0.35 ms`**（目标 `≤ 0.25 ms`） | **0 pass / 0 ms**（`enabled="auto"` 默认关） |
+| **`GroundCoverDeferredShade`（Scope `335`）** | 1× 全屏零过绘 Compute（Filament PBR/SSS + VSM×BendSSS + 双帧运动向量） | `0 B` 瞬态 | `≤ 0.45 ms` | **0 pass / 0 ms** |
+| **通道 B 合计（332+333+335）** | 200k–300k 程序化弯曲草叶 + 物理光照/风/次表面/TAA | `6 MiB` 常驻 + FrameGraph 瞬态复用 | **`≤ 1.4 ms`**（目标 `≤ 1.0 ms`） | **0 B / 0 ms（V5 零税）** |
+
+**WebGPU 绑定上限逐 Pass 核对**：
+- `GroundCoverScatter`（Scope `332`）：2 Bind Groups（`≤ 4`），**3 Storage Buffers**（`layers` read、`instances` rw、`indirect` rw `≤ 8`），3 Sampled Textures + 1 Sampler；
+- `GroundCoverVisibility`（Scope `333`）：2 Bind Groups（`≤ 4`），VS **2 Storage Buffers**（`instances`, `layers` `≤ 8`），1 Sampled Texture（`wind_field`），MRT **4 B/sample**（`r32uint ≤ 32 B`）；
+- `BendScreenSpaceShadows`（Scope `334`）：1 Bind Group（`≤ 4`），**0 Storage Buffers**，1 Uniform（动态偏移），1 Sampled Depth Texture，**1 Storage Texture**（`r8unorm`/`r32float` `≤ 4`）；
+- `OpaqueDirectionalLight`（Scope `299`, `bendSss = true`）：保持 **8 / 8** Storage Buffers（+0），Group 1 仅增 1 张 Sampled Texture（binding 23）；`bendSss = false` 与 M1/M2 完全同字节码；
+- `GroundCoverDeferredShade`（Scope `335`）：3 Bind Groups（`≤ 4`），**5 Storage Buffers**（`≤ 8`），**4 Storage Textures**（`HDR`/`seed`/`response`/`identity` `≤ 4`），**11 Sampled Textures**（`≤ 16`）。
 
 ---
 
-## 8. 来源
+## 8. 后续模块边界（M4–M5）与待决问题
+
+> 按设计纪律，本节只明确尚未开卡模块的职责边界、进入前置与待核读上游。M3 开放问题 #1 已通过通用 `GroundCoverSurface` 契约关闭。
+
+| 模块 | 边界与职责 | 进入前置 | 待核读上游候选（开工前逐行核读） |
+| :--- | :--- | :--- | :--- |
+| **M4 · VSM 静动分离缓存 + WPO Disable Distance** | 为 VSM 引入风动距离截断（`WPO Disable Distance`）与静动页缓存策略：近景 `< D_wpo` 真风动投影、远景 `≥ D_wpo` 刚体静态页零重绘，杜绝整林吹风导致 VSM 爆页 | M1–M3 闭合 | `Sunset-Flock/Timberdoodle` (`4ab9446c`, Apache-2.0)、UE 5.3+ Rigid VSM / WPO Disable Distance 公开设计思路 |
+| **M5 · 原版森林综合标杆验收与死链清理** | 使用未修改原版 `polyhaven_pine_fir_forest.blend`（通道 A 常规树实例 + M2 Impostor + 通道 B 程序化地被 + M3 Bend SSS + M4 VSM）验证 1080p 全链路 AAA 画质与 `v0-q-metric`；彻底删除退役的 OEGPACK 7 装配死代码与旧 119 万零件拆件脚本 | M1–M4 全部闭合 | 无新增上游 |
+
+---
+
+## 9. 来源
 
 按 [来源研究规范](../../.agents/skills/writing-technical-design/references/source-research.md) 与 [来源账本](../porting/README.md)，严格区分 **已采用 / 已核源码** 与 **待核读候选**。
 
-### 8.1 已采用（M1）
+### 9.1 已采用（M1 & M2）
 
 1. **Google Filament — 双面次表面散射（直光 + IBL）**
    - **身份与许可**：`google/filament` commit `41f996de8fcc2d6b60b73159aa1bc44a05a40700` · `Apache-2.0`（随包许可 `engine/src/render/assets/foliage/Filament-LICENSE.txt`）
@@ -464,24 +525,32 @@ flowchart LR
    - **身份与许可**：`turanszkij/WickedEngine` commit `0c97cfcdc2a146e12e31ef9464a7aece71706264` · `MIT`（随包许可 `engine/src/render/assets/foliage/WickedEngine-LICENSE.txt`）
    - **核读源码与落地**：`windCS.hlsl`（L1–33）+ `globals.hlsli`（L2237–2260）→ `GlobalWindField.ts`、`foliage_wind.ts`（M1 已验收采用）。
 
-### 8.2 已核源码（M2 拟忠实移植）
+3. **Godot-Octahedral-Impostors + SmartImposter + WickedEngine — 半八面体 Impostor 烘焙、3 帧视差与 GPU 合批**
+   - **身份与许可**：`wojtekpil/Godot-Octahedral-Impostors@706e9a55` (`MIT`)、`SamG-Coder/SmartImposter@fe2ac7cc` (`MIT`)、`turanszkij/WickedEngine@0c97cfcd` (`MIT`)（随包许可 `GodotOctahedralImpostors-LICENSE.txt`、`SmartImposter-LICENSE.txt`）
+   - **核读源码与落地**：`octahedral_impostor.ts`、`OctahedralImpostorAtlas.ts`、`OctahedralImpostorBaker.ts`、`OctahedralImpostorPass.ts`（M2 已验收采用，提交 `e73bdb65`）。
 
-3. **Godot-Octahedral-Impostors — 半八面体映射、3 帧视差与边沿膨胀烘焙**
-   - **身份与许可**：`wojtekpil/Godot-Octahedral-Impostors` commit `706e9a5550e77844815c8608879514e702d77e84` · `MIT`（随包写入 `engine/src/render/assets/foliage/GodotOctahedralImpostors-LICENSE.txt`）
-   - **核读源码**：`octahedral_utils.gd`（L4–29 `octa_hemisphere_enc`）、`ImpostorShader.shader`（L52–65 `VecToHemiSphereOct`、L96–105 `OctaHemiSphereEnc`、L157–234 `quadBlendWeights`/`virtualPlaneUV`/`calcuateXYbasis`、L345–375 `recalculateUV` 视差混合）与 `dilatate_pipeline.gd` 透明边沿膨胀。
-   - **本地适配**：完整移植半八面体 3 帧重心视差数学至 WGSL（`octahedral_impostor.ts`），并将 Godot 离线烘焙工具适配为 WebGPU GPU Compute+Render 一体化烘焙器（`OctahedralImpostorBaker.ts`），补充 cell 内保覆 AlphaCoverage Mipmap 生成与 reverse-Z `frag_depth` 写出。
+### 9.2 已核源码（M3 拟忠实移植）
 
-4. **SamG-Coder/SmartImposter — Cell 半纹素 Mip 边界保护与深度视差校正**
-   - **身份与许可**：`SamG-Coder/SmartImposter` commit `fe2ac7cca5a12531b0a6c3bfc36d68f5008fde3d` · `MIT`（随包写入 `engine/src/render/assets/foliage/SmartImposter-LICENSE.txt`）
-   - **核读源码**：`shaders/impostor.rint`（L38–41 `atlasUV` 半纹素 mip padding 防串格、L148–165 半八面体三角划分、L180–225 屏幕足迹 mip 估算与 LOD 过渡）。
-   - **本地适配**：不移植其 Vulkan Hardware Ray Tracing（`VK_KHR_ray_tracing_pipeline`）执行模型；仅忠实吸收其 `atlasUV` 逐 mip 半纹素内缩防串格与屏幕足迹 mip 选取。
+4. **Sony Interactive Entertainment / Bend Studio — 波前屏幕空间接触阴影（Bend SSS）**
+   - **身份与许可**：`bend_sss_cpu.h` + `bend_sss_gpu.h`（原版归档于 `WatchDogStudios/WDScreenSpaceShadows` commit `81d04dcd755b98b26e280f166384a8b72ba174c1` `External/BendSSS/`）· **`Apache-2.0`**（随包写入 `engine/src/render/assets/foliage/BendSSS-LICENSE.txt`）
+   - **核读源码**：`bend_sss_cpu.h`（L73–210 `BuildDispatchList` 4 象限矩形剖分与动态偏移）、`bend_sss_gpu.h`（L183–232 `ComputeWavefrontExtents`、L246–483 `WriteScreenSpaceShadow`：`WAVE_SIZE=64`、`SAMPLE_COUNT=60`、`HARD_SHADOW_SAMPLES=4`、`FADE_OUT_SAMPLES=8`、512 B LDS 透视校正深度缓存与边缘检测）。
+   - **本地适配**：完整移植 CPU 派发剖分与 GPU 64-lane 波前步进；WebGPU 无 `Clamp-To-Border` 采样器改为 `textureLoad` + 边界返回 `FarDepthValue (0.0)`；`UseEarlyOut` 改用 `atomicOr` + `workgroupUniformLoad` 满足 WGSL 一致控制流；按 `texture-formats-tier1` 能力协商 `r8unorm` / `r32float`。
 
-5. **WickedEngine — GPU 间接广告牌合批与原型索引寻址**
+5. **WickedEngine — GPU Compute 植被实例压缩与间接绘制**
    - **身份与许可**：`turanszkij/WickedEngine` commit `0c97cfcdc2a146e12e31ef9464a7aece71706264` · `MIT`
-   - **核读源码**：`impostor_prepareCS.hlsl`（L33–110 经 `geometry.impostorSliceOffset` 寻址 + workgroup 前缀原子追加 `drawIndexedIndirect`）、`impostorVS.hlsl`（L14–29）、`impostorPS.hlsl`（L10–72 接入统一光照/雾）。
-   - **本地适配**：将 WickedEngine 单轴 8 视角柱面切换升级为半八面体全视角（含俯视树冠），直接复用本仓 `cull_instances` 双通道前缀和实现单次 `drawIndexedIndirect`。
+   - **核读源码**：`hairparticle_simulateCS.hlsl`（L105–145 视距/视锥剔除 + workgroup 级单次原子追加 `drawIndexedIndirect`）。
+   - **本地适配**：不采用其按静态发射三角形预分配每段顶点缓冲的做法（内存与地形面积线性增长）；改为相机滑窗世界晶格 Compute 散射 + 固定有界 24 B/实例缓冲（4 km² 与 200 m² 同耗时）+ 双 LOD `drawIndexedIndirect`。
 
-### 8.3 候选来源（M3–M4，待对应模块开工前核读源码）
+6. **simondevyoutube/Quick_Grass — 锥形弯曲草叶几何、掠射加厚与远距衰减**
+   - **身份与许可**：`simondevyoutube/Quick_Grass` commit `6b56164272f213e353a4045d1439d071d5a968cd` · `MIT`（随包写入 `engine/src/render/assets/foliage/QuickGrass-LICENSE.txt`）
+   - **核读源码**：`grass-lighting-model-vsh.glsl`（L55–95 确定性世界格哈希 + 高/低 LOD 锥形宽度、L113–146 弧长弯曲与顶点法线、L173–206 掠射视角 `viewSpaceThickenFactor` 防刃口消失）、`grass-lighting-model-fsh.glsl`（L87–103 中脉折痕与根部 AO）。
+   - **本地适配**：将 Three.js 前向 Phong + CPU 逐块 `Mesh` 升级为纯 GPU Compute 散射 + Visibility-Buffer 1× Deferred Shade + Filament PBR/SSS + M1 双帧 `GlobalWindField`。
 
-- **M3 候选**：`WickedEngine`（`0c97cfcd`，`MIT`，`hairparticle_simulateCS.hlsl`）、`NicoZweifel/bevy_feronia`（`f3ab133f683791e5f52b8ed57e88cb40b3c9b4b3`，`Apache-2.0`）、`simondevyoutube/Quick_Grass`（`6b56164272f213e353a4045d1439d071d5a968cd`，`MIT`）、Bend Studio `bend_sss_gpu.h`（`MIT`）。
+7. **NicoZweifel/bevy_feronia — 跨叶曲面法线、垂直色阶与高度场散射契约**
+   - **身份与许可**：`NicoZweifel/bevy_feronia` commit `f3ab133f683791e5f52b8ed57e88cb40b3c9b4b3` · `MIT OR Apache-2.0`（随包写入 `engine/src/render/assets/foliage/BevyFeronia-LICENSE.txt`）
+   - **核读源码**：`src/instancing/instanced.wgsl`（L175–197 根/梢垂直渐变与 AO、L220–229 `CURVE_NORMALS` 切线方向正弦弯曲法线消除纸片扁平感）、`src/height_map/height_map.wgsl`（归一化高度场契约）。
+   - **本地适配**：结合 Ghost of Tsushima GDC 2021 公开资料补全 Voronoi 丛聚与根部地形法线/颜色融合，统一接入 EEngine 延迟管线与 `TemporalSeed`。
+
+### 9.3 候选来源（M4，待开卡前核读源码）
+
 - **M4 候选**：`Sunset-Flock/Timberdoodle`（`4ab9446c07ccaa97a03e6f719275fe98d362be25`，`Apache-2.0`）。

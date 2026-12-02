@@ -31,8 +31,9 @@ verifies:
 - **已完成整卡**：
   - **模块 A**（`ad7efeb3`）：通用底层几何前置剔除 + GPU 直接 $O(N_{\text{visible}})$ 种子发射 + VSM 0 脏页短路。
   - **M1**（`60fc3918`，G1–G7 全绿）：Filament `41f996de8f` 直光/IBL 次表面散射 + WickedEngine `0c97cfcd` 双帧全局风场 + 保守剔除 + 全 4 几何消费者同步 + 双帧精确运动向量 + 非植被 V5 零税。
-  - **M2（已完成 · M2-G1–G7 全绿）**：通道 A 宏观树远景 Octahedral Impostor（Godot `706e9a55` + SmartImposter `fe2ac7cc` + WickedEngine `0c97cfcd` 忠实移植），Visibility-Buffer `r32uint`（Scope `329`）+ 1× Deferred Compute Shade（Scope `331`）消除 15–25× 过绘，10,000 棵树 1080p 混合总 Impostor P50 **`0.590 ms`**，双轨 1-bit 滞回 0 振荡，TAA 运动向量 P95 `0.0010 px`，Bistro 1080p `+0.000 ms` 零税。
-- **当前推进**：按用户 `/goal` 授权进入 **M3（通道 B 程序化 GPU 地被散射 + Bend SSS 屏幕接触阴影）**：先逐行核读 `WickedEngine hairparticle_simulateCS.hlsl`（`0c97cfcd`）、`bevy_feronia`（`f3ab133f`）、`Quick_Grass`（`6b561642`）与 `Bend Studio bend_sss_gpu.h` 上游源码并落盘详细设计与 M3 模块卡，检查无误后再开工。
+  - **M2**（`e73bdb65`，M2-G1–G7 全绿）：通道 A 宏观树远景 Octahedral Impostor（Visibility-Buffer `r32uint` + 1× Deferred Shade），万棵树 1080p 混合 P50 **`0.590 ms`**，Bistro `+0.000 ms`。
+  - **M3（已完成 · M3-G1–G7 全绿）**：通道 B 程序化 GPU 地被散射（独立 24 B/实例有界缓冲不进 `GpuScene`，Scope `332/333/335` 硬件 Early-Z Visibility + 1× Deferred Shade）+ Sony/Bend Studio 波前屏幕空间接触阴影（Scope `334`，1080p P50 **`0.197 ms`**），215k 草叶起伏丘陵 `1.376 ms` / 4 km² 滑窗 **`0.721 ms`**（~146 FPS），运动向量 P95 `0.0014 px`，Bistro `+0.000 ms` 零税。
+- **当前推进**：按用户 `/goal` 授权进入 **M4（VSM 静动分离缓存 + WPO Disable Distance）**：先逐行核读 `Sunset-Flock/Timberdoodle`（`4ab9446c`）与本仓 `engine/src/render/vsm/`、`engine/src/shaders/vsm/` 源码并定稿 M4 详细设计与验收卡，无误后开工。
 - **已退役路线**：原百万零件平铺与 OEGPACK 7 `AssemblyDag` 设计已归档至 [历史设计](../history/design/eengine-vegetation-instance-hierarchy-2026-11.md)，不再施工；原版松林仅作 M5 外部通用标杆素材。
 
 ---
@@ -45,10 +46,10 @@ verifies:
 | :--- | :--- | :--- | :--- | :--- |
 | **A（已完成）** | 引擎通用几何前置剔除 + GPU 直接种子发射 + VSM 0 脏页短路与斜率收紧 | 70/70 点名 Node + 8/8 实机 GPU Oracle | [日志](vegetation-log.md) · Bistro 1080p 基线 `12.06 ms` | `ad7efeb3` |
 | **M1（已完成）** | 共享底座：Filament `41f996de8f` 双面次表面散射 + WickedEngine `0c97cfcd` 双帧风场 + 全 6 消费者同步 · [设计 §3](../design/eengine-vegetation-system-2026-12.md#3-下一模块m1的端到端闭环植被物理着色与全局双帧风场) | 见 [M1 集中验收](#集中验收)（G1–G7 全 PASS） | [性能页](../performance/vegetation.md) · 58/58 Node + 5/5 GPU Oracle + Bistro `+0.13 ms` | `60fc3918` |
-| **M2（已完成）** | 通道 A 宏观树远景 Octahedral Impostor 烘焙与 `cull_instances` 双轨分流（Visibility-Buffer + 1× Deferred Shade） · [设计 §6](../design/eengine-vegetation-system-2026-12.md#6-m2-详细设计通道-a-宏观树远景-octahedral-impostor) | 见 [M2 集中验收](#m2-集中验收)（M2-G1–G7 全 PASS） | [性能页](../performance/vegetation.md) · 39/39 Node + 4/4 GPU Oracle + 万棵树 `0.590 ms` + Bistro `+0.000 ms` | 待填 |
-| **M3（当前卡）** | 通道 B 程序化 GPU 地被散射（独立 24 B/实例有界缓冲）+ Bend SSS 屏幕接触阴影 · [设计 §7](../design/eengine-vegetation-system-2026-12.md#7-后续模块边界m3m5与待决问题) | 核读上游源码定稿 M3 详细设计与验收卡 | 核读上游中 | — |
-| **M4（后续边界）** | VSM 静动分离缓存 + WPO Disable Distance（防风吹爆页） · [设计 §7](../design/eengine-vegetation-system-2026-12.md#7-后续模块边界m3m5与待决问题) | M3 闭合后核读上游源码开卡 | 未开工 | — |
-| **M5（后续边界）** | 原版 `polyhaven_pine_fir_forest.blend` 1080p 60 FPS 综合标杆验收 + 退役死链清理 · [设计 §7](../design/eengine-vegetation-system-2026-12.md#7-后续模块边界m3m5与待决问题) | M1–M4 闭合后开卡 | 未开工 | — |
+| **M2（已完成）** | 通道 A 宏观树远景 Octahedral Impostor 烘焙与 `cull_instances` 双轨分流（Visibility-Buffer + 1× Deferred Shade） · [设计 §6](../design/eengine-vegetation-system-2026-12.md#6-m2-详细设计通道-a-宏观树远景-octahedral-impostor) | 见 [M2 集中验收](#m2-集中验收)（M2-G1–G7 全 PASS） | [性能页](../performance/vegetation.md) · 39/39 Node + 4/4 GPU Oracle + 万棵树 `0.590 ms` + Bistro `+0.000 ms` | `e73bdb65` |
+| **M3（已完成）** | 通道 B 程序化 GPU 地被散射（独立 24 B/实例有界缓冲 + Visibility-Buffer 1× Deferred Shade）+ Bend SSS 波前屏幕接触阴影 · [设计 §7](../design/eengine-vegetation-system-2026-12.md#7-m3-详细设计通道-b-程序化-gpu-地被散射--bend-sss-屏幕接触阴影) | 见 [M3 集中验收](#m3-集中验收)（M3-G1–G7 全 PASS） | [性能页](../performance/vegetation.md) · 48/48 Node + 5/5 GPU Oracle + 215k 草叶 0.72–1.38 ms + Bend SSS 0.197 ms + Bistro +0.000 ms | 待填 |
+| **M4（当前卡）** | VSM 静动分离缓存 + WPO Disable Distance（防风吹爆页） · [设计 §8](../design/eengine-vegetation-system-2026-12.md#8-后续模块边界m4m5与待决问题) | 核读上游 `Timberdoodle` 与本地 VSM 源码开卡 | 核读上游中 | — |
+| **M5（后续边界）** | 原版 `polyhaven_pine_fir_forest.blend` 1080p 综合标杆验收 + 退役死链清理 · [设计 §8](../design/eengine-vegetation-system-2026-12.md#8-后续模块边界m4m5与待决问题) | M1–M4 闭合后开卡 | 未开工 | — |
 
 ---
 
@@ -171,6 +172,28 @@ verifies:
 
 ---
 
+### M3：通道 B 程序化 GPU 地被散射 + Bend SSS 屏幕接触阴影
+
+- **整卡交付**：自上游源码核读与本卡定稿起连续完成：① `GroundCoverSurface` / `GroundCoverLayer` 通用公共 API 与 24 B/实例有界 GPU ABI（不进 `GpuScene`）；② `GroundCoverScatterPass`（Scope `332`：相机滑窗世界晶格散射、Voronoi 丛聚、坡度/密度/视锥剔除、远距稀释增宽、高/低双 LOD workgroup 原子压缩）；③ `GroundCoverVisibility`（Scope `333`：复制 `vgDepth -> groundCoverDepth`、硬件 Early-Z 2× `drawIndexedIndirect` 锥形贝塞尔叶片 + `Quick_Grass` 掠射加厚 + M1 风场，写 `r32uint` 4 B/px）与 `GroundCoverDeferredShade`（Scope `335`：1× 零过绘 Filament PBR/SSS + VSM×BendSSS + `bevy_feronia` 跨叶曲面法线 + 根部地形融色/法线/AO + 双帧精确 `TemporalSeed` 运动向量 + `identity = 0xfffffffdu`）；④ `BendScreenSpaceShadowsPass`（Scope `334`：Sony/Bend Studio `bend_sss_cpu.h` + `bend_sss_gpu.h` Apache-2.0 忠实移植，能力协商 `r8unorm`/`r32float`，接入 `OpaqueDirectionalLightPass` `bendSss` 特化变体与通道 B）；⑤ 随包许可 `BendSSS-LICENSE.txt` / `QuickGrass-LICENSE.txt` / `BevyFeronia-LICENSE.txt`；⑥ 点名 Node 单测 + 实机 GPU Oracle（`foliage-ground-scatter`、`bend-sss-contact`）+ 1080p 250k–350k 草叶计时 + 截图目视核查 + Bistro 零税回归与文档收口。
+
+- **范围**：
+  - **新增**：`engine/src/shaders/foliage/ground_cover.ts`、`engine/src/shaders/foliage/bend_sss.ts`、`engine/src/render/foliage/GroundCover.ts`、`engine/src/render/foliage/GroundCoverPass.ts`、`engine/src/render/foliage/BendScreenSpaceShadowsPass.ts`、`engine/src/render/assets/foliage/{BendSSS-LICENSE.txt, QuickGrass-LICENSE.txt, BevyFeronia-LICENSE.txt}`、`engine/tests/unit/foliage-ground-cover-abi.test.mjs`、`engine/tests/unit/bend-sss-dispatch.test.mjs`、`engine/tests/oracle/foliage-ground-scatter-gpu.mjs`、`engine/tests/oracle/bend-sss-contact-gpu.mjs`。
+  - **修改**：`engine/src/devtools/NativeScopeCatalog.ts`（注册 Scope `332`、`333`、`334`、`335`）、`engine/src/scene/Scene.ts`（`groundCoverSurface`、`groundCoverLayers`、`contactShadows` 配置）、`engine/src/shaders/opaque_directional_light.ts` & `engine/src/render/lighting/OpaqueDirectionalLightPass.ts`（`bendSss` 特化变体）、`engine/src/render/program/FrameProgram.ts`、`engine/src/render/program/FrameProgramLowering.ts`、`engine/src/render/pipeline/RendererCore.ts`、`engine/src/index.ts`、`tools/gpu-oracle/registry.mjs`。
+
+#### M3 集中验收
+
+| 硬门槛 | 测量对象与汇总口径 | 判定入口 | 原始证据路径 |
+| :--- | :--- | :--- | :--- |
+| **M3-G1 · 编译与文档** | `tsc --noEmit`、`build:test`、`check-docs.mjs` 全部 0 错误 | 命令行 | 终端退出码 `0` |
+| **M3-G2 · 点名 Node 单测** | `foliage-ground-cover-abi`（24 B 布局、打包解包、双 LOD 分区、世界晶格确定性哈希、越界校验）+ `bend-sss-dispatch`（`BuildDispatchList` 屏内/屏外/背光/极掠射 4 象限剖分与越界覆盖检查）+ 既有相关单测 100% PASS | `node tools/test-node.mjs --strict <点名清单>` | 终端逐项计数 |
+| **M3-G3 · V1 隔离、零游泳、丛聚与地形规则** | ① 激活 200k+ 程序化草叶时 `GpuScene` 实例数增量为 **`0`**（V1）；② 相机平移后相同世界区域叶片位置/形态保持锁定（**0 游泳**）；③ 密度=0 掩码区与陡坡（`normal.y < minSlopeCos`）**0 叶片**；④ 有/无高度场起伏贴合地面无悬空，Voronoi 丛聚高度方差显著；⑤ 远距稀释增宽并平滑淡出无硬切线 | `foliage-ground-scatter` GPU Oracle | `.local/validation/m3-ground-scatter-oracle/summary.json` + 截图 |
+| **M3-G4 · 物理着色、次表面、双帧风运动向量与遮挡** | ① 逆光草海相对侧光呈现清晰 Filament 次表面暖绿透射增益（`≥ 1.35×`）；② 强风摆动下 `temporal_seed` 运动向量 P95 误差 `≤ 0.25 px`，`identity.x == 0xfffffffdu`；③ 近处 VG 实体与远景 Impostor 同屏时深度遮挡严格正确（无穿透） | `foliage-ground-scatter` GPU Oracle | `.local/validation/m3-ground-scatter-oracle/summary.json` + 截图 |
+| **M3-G5 · Bend SSS 波前接触阴影正确性** | ① 细杆/草叶在迎光地面投下锐利接触阴影（`bendSss=on` 相对 `off` 影区亮度显著压低，对比度明确）；② 空旷受光面零条纹/零伪自阴影（unoccluded 均值 `≥ 0.97`）；③ 屏幕边界无 offscreen 伪影；④ 草叶与宏观 VG 地形互相接收接触阴影；⑤ 屏内/屏外太阳均正确 | `bend-sss-contact` GPU Oracle | `.local/validation/m3-bend-sss-oracle/summary.json` + 截图 |
+| **M3-G6 · 1080p 250k+ 草叶 + Bend SSS 性能预算** | 1080p 实机大面积草海（≥ 200,000 散射可见草叶，VSM 开）：通道 B（Scopes `332+333+335`）P50 **`≤ 1.4 ms`**，Bend SSS（Scope `334`）P50 **`≤ 0.35 ms`**，0 GPU 错误，截图目视画质自然连贯 | `scratch/m3_ground_cover_perf.mjs` | `.local/validation/m3-ground-cover-perf/summary.json` + 截图 |
+| **M3-G7 · 非地被零税回归（V5）** | `foliage-impostor`、`foliage-shading-wind`、`view-geometry-precull` 全绿；Bistro 1080p `nativeScopeSumMs` P50 增量 `≤ +0.15 ms`，Scopes `332–335` 全部 `null`（0 执行），0 错误 | 串行 GPU 回归 + `bistro_verify.mjs` | `.local/validation/m3-bistro-regression/summary.json` |
+
+---
+
 ## 决策记录
 
 | 日期 | 模块 | 决定与理由 | 证据链接 |
@@ -185,7 +208,6 @@ verifies:
 
 ## 待验证问题
 
-> 仅保留仍会影响 M3–M4 架构选型的真实开放问题；M2 开放问题 #1 已关闭。
+> 仅保留仍会影响 M4 架构选型的真实开放问题；M2 开放问题 #1 与 M3 开放问题 #1（`GroundCoverSurface` 通用地表契约 + `groundCoverDepth` 不污染 VG HZB/XeGTAO）均已关闭。
 
-1. **M3（程序化地被与 GI / 地形输入契约）**：地被散射所需的地形高度/法线/材质坡度掩码由通用 `SurfaceProvider` 纹理图集提供还是直接采样场景深度/高度场？——M3 开工前核读 `bevy_feronia` + `WickedEngine hairparticle_simulateCS.hlsl` 后定案。
-2. **M4（VSM 静动双层页策略）**：对宏观风动树是采用「静态缓存页 + 动态稀疏页合并」还是「近景 `< D_wpo` 强制动态页 + 远景 `≥ D_wpo` 关闭 VSM 风位移」？——需结合 M1 风动页失效率在 M4 核读 `Timberdoodle` 后决策。
+1. **M4（VSM 静动双层页策略）**：对宏观风动树是采用「静态缓存页 + 动态稀疏页合并」还是「近景 `< D_wpo` 强制动态页 + 远景 `≥ D_wpo` 关闭 VSM 风位移」？——需结合 M1 风动页失效率在 M4 核读 `Timberdoodle` 后决策。
