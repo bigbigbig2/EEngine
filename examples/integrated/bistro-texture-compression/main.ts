@@ -1305,6 +1305,18 @@ ui.onChange("gi-profile", () => {
   renderer.setGlobalIlluminationSettings({ profile: ui.value("gi-profile") as typeof initialGi.profile });
   resetFrameSamples();
 });
+function compareGi(mode: "all" | "direct-only"): void {
+  ui.set("gi", true);
+  ui.set("debug-view", "none");
+  if (renderer) {
+    renderer.setGlobalIlluminationSettings({ enabled: true });
+    renderer.render_debug_view = "none";
+  }
+  ui.set("lighting-contribution", mode);
+  applyLightingDiagnostic();
+}
+ui.onAction("gi-compare-final", () => compareGi("all"));
+ui.onAction("gi-compare-direct", () => compareGi("direct-only"));
 if (RENDER_SCALE < 1) {
   ui.set("fsr3", true);
   ui.set("jitter", true);

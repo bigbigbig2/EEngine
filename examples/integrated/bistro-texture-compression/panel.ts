@@ -118,7 +118,9 @@ export const PANEL = {
             { value: "quality", label: "Quality (comparison only)" }
           ],
           value: "performance"
-        }
+        },
+        { key: "gi-compare-direct", label: "仅直射光", kind: "action" },
+        { key: "gi-compare-final", label: "完整光照", kind: "action" }
       ]
     },
     {

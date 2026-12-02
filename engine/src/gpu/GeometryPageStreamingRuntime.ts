@@ -924,6 +924,20 @@ export class GeometryPageStreamingRuntimeV1 {
     if (this.#dirtyResidencies.size === 0) {
       return 0;
     }
+    // Direct activation (retainAssets -> activatePages -> releaseStagedPages) can reclaim a
+    // staged page asynchronously between scheduler drain and frame publication. Reconcile any
+    // scheduler-submitted page whose staged slot residency already released before hinting.
+    for (const [generation, residency] of this.#residencies) {
+      const committed: number[] = [];
+      const released: number[] = [];
+      for (const page of this.#scheduler.stagedPageIds(generation)) {
+        if (residency.stagedAtMs(page) !== undefined) continue;
+        if (residency.pageLocation(page) !== undefined) committed.push(page);
+        else released.push(page);
+      }
+      if (committed.length > 0) this.#scheduler.commitPublication(generation, committed);
+      if (released.length > 0) this.#scheduler.releaseStaged(generation, released);
+    }
     const encodeStarted = performance.now();
     let directExpired = false;
     for (const residency of this.#dirtyResidencies) {
