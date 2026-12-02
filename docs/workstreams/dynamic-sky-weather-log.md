@@ -151,3 +151,24 @@ verifies:
 - **未跑项及原因**：
   - 按 `AGENTS.md` 第 6 条未运行全库测试；
   - 停在 `W2-R` 出口等待用户目视复检对比图并授权开工 `W3-R`。
+
+### 2026-12-02 · W3-R 完成：体积云忠实移植与重写（WickedEngine 11 Shader + sebh Noise + Takram Resolve）
+
+- **范围与实现**：
+  - **随包许可与 4 噪声 GPU 烘焙忠实移植**（`engine/src/render/assets/clouds/{LICENSE-WickedEngine.txt, LICENSE-TileableVolumeNoise.txt, LICENSE-Takram.txt, source.json}`、`engine/src/shaders/atmosphere/cloud_noise.ts`）：以纯文本方式固定 `WickedEngine`（`accaa68f`）、`sebh/TileableVolumeNoise`（`1f879a26`）与 `Takram`（`b012ad06`）三项 MIT 许可（绝不恢复旧二进制云资产）；移植 `sebh` 正模 3D 平铺（`cloud_pos_mod3`）与 WickedEngine `128³` BaseShape（7-oct Perlin-Worley `DilatePerlinWorley` + 3 档 Worley + 8 级 3D Mip，彻底删除 `[0.50, 0.96]` 截断）、`32³` DetailErosion（全动态范围 `[-0.35, 0.88]→[0, 1]` 3 频段 Worley + 6 级 Mip）、`128²` 零偏 3 通道 Curl 与 `512²` 双层 `WeatherMap`（`totalSize=3` 9 格天气团簇 + 高空卷云），真 GPU 冷烘焙 **`10.771 ms`**；
+  - **WickedEngine 双层体积云、4 阶能量守恒多散射、3 通道 BSM 与独立轻量 IBL**（`engine/src/shaders/clouds.ts`、`PhysicalWeather.ts`、`CloudResources.ts`、`PhysicalSkyIblResources.ts`）：完整移植 3 类型高度梯度、`SampleAnvilDeformation`（小/中积云保持圆润穹顶、仅高耸积雨云应用砧状外扩）、正向凸包 Worley 菜花侵蚀、4 阶能量守恒多散射（`msScattering ≤ 0.82`、`msExtinction = 0.22`、主阶 SIGGRAPH 2023 HG-Draine，彻底清除非守恒 `silver_boost` 及 `*2.8/*1.45` 暴力提亮）、`VolumetricShadow`（可见表层首步保留 1-tap DetailErosion 自阴影 + 远段 3 通道 BSM 宏阴影）、`VolumetricGroundContribution`、`SkyIrradiance/(2π)`、Layer 2 高空卷云、W1 同刻度月光与 W6 云内闪槽；升级 2-Cascade `2×256²` BSM 至角度自适应 18–28 步并完整写入/消费全部 3 个 Beer 通道 `(frontDepthKm, meanExtinction, maxOpticalDepth)` + 风漂移交替单级联刷新（`0.374 ms` 全量 / `0.225 ms` 交替）；重写真正轻量的 12 步粗步进 + 1-tap BSM `CLOUD_IBL_WGSL`（不再套壳调用完整 `cloud_march_ray`），并为 `PhysicalSkyIblResources` 改用显式布局避免 auto-layout 剔除；
+  - **Reverse-Z HZB 单次深度早退、Takram 时域解析、三档显存修复与 WickedEngine 高斯双边上采样**（`CloudTemporal.ts`、`CloudView.ts`、`FrameProgramLowering.ts`、`ZeroGeometryEnvironment.ts`、`RendererCore.ts`、`EnvironmentResolvePass.ts`）：彻底删除 `CloudView` 对全分辨率 `scene_depth` 的嵌套暴力循环，改为对 `HierarchicalZBuffer` 执行单次保守远深度采样（`cloud_sample_farthest_reverse_z`，75% 遮挡实测加速 **`2.23×`**）；按实际 `ceil(w/stride) × ceil(h/stride)` 紧凑分配渲染缓冲，根治旧版 `balanced == quality == 37.08 MiB` bug（三档显存严格区分 `17.80 / 31.15 / 37.08 MiB`，A5 关闭严格 `0 B`）；完整移植 Takram 5-tap Catmull-Rom 历史采样、3×3 矩方差 `clipAABB`、`getClosestFragment` 与 4 通道云深度；在 `EnvironmentResolvePass` 移植 WickedEngine 高斯空间×深度范围双边上采样；
+  - **实景基准升级**（`examples/modules/sky-weather-showcase/{textures, scene, presets, main}.ts`）：为海面与倒影池编写多倍频风浪与微涟漪法线/ORM 贴图根治糊镜面反光；修复 `OrbitControls.maxPolarAngle = 0.495π` 导致视角无法仰望天空并把相机弹至凉亭顶上空 15 m 的历史 bug，以及 `Cliff Plinth` 与 `Main Terrace Deck` 在 `y = Y` 共面 Z-fighting。
+- **关键决策与否决方案（已捕获修复）**：
+  - **否决 `ms_ext = 0.42` 与过细双步阴影带 Curl**：`ms_ext = 0.42` 会过度熄灭厚云底部直射穿透使近阳/侧向亮度趋同，回归物理减消光系数 `0.22` 后恢复 `1.87×` 自然前向银边；在阴影前 2 步同时采 Curl+Detail 导致 `quality` 飙升至 `4.46 ms` 超 `3.2 ms` 红线，收敛为仅在可见表层首步（`s == 0 && accum_t > 0.14`）执行 1-tap 无 Curl Detail 自阴影后，保持清晰菜花凹凸阴影同时将 `balanced / quality` 稳压至 **`0.658 ms / 1.680 ms`**；
+  - **首轮目视复检捕获并根治 4 项结构缺陷**：① `ANVIL_MEDIUM` 对中层积云收腰并叠加 `shapeScale = 12000 m` 产生平顶蘑菇剪影 → 回归 WickedEngine 物理尺度（`shapeScale = 3400–3600 m`、`detailScale = 620–640 m`、`WeatherMap` `9.0` 格频）且仅对高耸积雨云保留砧状外扩；② `detail_mod = mix(1 - fbm, fbm, h*5)` 上下符号颠倒导致把凸包 Worley 球挖成中空圆洞 → 翻转为 `mix(fbm, 1 - fbm, h*4.5)` 立即恢复蓬松凸包菜花积云；③ 粗转细回退时在抵达 `coarse_hit_t` 前误累加 `zero_streak` 导致提前跳出 → 限定 `sample_t >= coarse_hit_t` 后才计空步；④ `maxPolarAngle = 0.495π` 与 `Cliff Plinth` 共面 Z-fighting → 一并根治。
+- **已跑验证与数据（`.local/validation/dynamic-sky-weather/w3-r/`）**：
+  - 编译与规范：`node tools/test-build.mjs`、`tsc --noEmit -p engine/tsconfig.json`、`npm --prefix examples run typecheck:sky-weather`、`node tools/check-docs.mjs` 均 0 错；7 个核心改动文件 `style-guard` **0 finding**；
+  - 点名合同单测（4 文件，21/21 通过）：`weather-m3.test.mjs`、`atmosphere-lut.test.mjs`、`fog-w2.test.mjs`、`fog-m4.test.mjs`；
+  - 串行真 GPU Oracle（6/6 通过，0 WebGPU 错误，NVIDIA Turing + Chrome 158）：
+    - `volumetric-clouds-w3`（反缩水真 `GPUQuerySet("timestamp")` 全绿）：冷烘焙 **`10.771 ms`**，BSM 全量 **`0.3744 ms`** / 交替 **`0.2253 ms`**，BSM 云隙体积光对比 **`29.12×`**，近太阳/侧向自然银边 `0.466` vs `0.249`（`1.87×`），W6 闪电槽 **`132.41×`**，12 帧急转棋盘比 **`0.0722`**，HZB 75% 遮挡早退提速 **`2.23×`**（`0.543 ms → 0.244 ms`），三档 1080p 真 GPU 与显存严格达标（`performance` **`0.2582 ms` / `17.80 MiB`**、`balanced` **`0.6578 ms` / `31.15 MiB`**、`quality` **`1.6797 ms` / `37.08 MiB`**、A5 关闭严格 **`0 B`**）；
+    - 跨模块集成回归：`volumetric-fog-w2`、`atmosphere-hillaire`、`environment-m1-renderer`、`weather-m3-renderer`、`multi-view` 全部 PASSED（0 WebGPU 错误）；
+  - 双场景 1080p 视觉验收（0 控制台/GPU 错）：`sky-weather-showcase`（133–145 FPS，`01-dawn-pergola.png`、`02-clear-vista.png`、`03-dawn-vista.png`、`04-night-deck.png` + A5 全关 `0 B`）与 `sponza`（`view-settled` + `vsmValid: true`，`05-sponza-clouds-skyline.png`、`06-sponza-clouds-courtyard.png`，建筑屋檐与细长铁矛对高亮云层锐利遮挡零渗色）。
+- **未跑项及原因**：
+  - 按 `AGENTS.md` 第 6 条未运行全库测试（`npm test` / `test:node` / `check:unit`）；
+  - 停在 `W3-R` 出口等待用户目视复检双场景前后对比图并授权进入 `W4`。

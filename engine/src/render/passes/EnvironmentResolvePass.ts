@@ -44,10 +44,75 @@ ${useFog ? FOG_TYPES_AND_SAMPLING_WGSL : ""}
 ${
   clouds
     ? `${cloudBindingsWgsl(0, 21, true)}
-struct CloudViewParameters { size: vec4u, origin: vec4f, }
+struct CloudViewParameters { size: vec4u, extra: vec4u, }
 @group(0) @binding(28) var<uniform> cloud_view: CloudViewParameters;
 @group(0) @binding(19) var cloud_l: texture_2d<f32>;
-@group(0) @binding(20) var cloud_t: texture_2d<f32>;`
+@group(0) @binding(20) var cloud_t: texture_2d<f32>;
+
+// WickedEngine volumetricCloud_upsamplePS.hlsl::Gaussian
+fn cloud_upsample_gaussian(x: f32, sigma: f32) -> f32 {
+  return exp(-(x * x) / (2.0 * sigma * sigma));
+}
+
+// WickedEngine volumetricCloud_upsamplePS.hlsl: fast bilinear interior + 3x3 Gaussian bilateral edge filter.
+fn cloud_upsample_bilateral(
+  pixel_id: vec2u,
+  full_size: vec2u,
+  t_scene_km: f32,
+  jitter_px: vec2f,
+  samp: sampler
+) -> vec4f {
+  let cloud_dims = vec2i(textureDimensions(cloud_l));
+  let cloud_dims_f = vec2f(cloud_dims);
+  let inv_dims = vec2f(1.0) / cloud_dims_f;
+  let cpos = (vec2f(pixel_id) + 0.5 + jitter_px) / f32(cloud_view.size.w);
+  let cloud_uv = clamp(cpos * inv_dims, vec2f(0.0), vec2f(1.0));
+
+  let cbase = vec2i(floor(cpos - 0.5));
+  let c00 = clamp(cbase, vec2i(0), cloud_dims - vec2i(1));
+  let c10 = clamp(cbase + vec2i(1, 0), vec2i(0), cloud_dims - vec2i(1));
+  let c01 = clamp(cbase + vec2i(0, 1), vec2i(0), cloud_dims - vec2i(1));
+  let c11 = clamp(cbase + vec2i(1, 1), vec2i(0), cloud_dims - vec2i(1));
+
+  let ep00 = textureLoad(cloud_t, c00, 0).z;
+  let ep10 = textureLoad(cloud_t, c10, 0).z;
+  let ep01 = textureLoad(cloud_t, c01, 0).z;
+  let ep11 = textureLoad(cloud_t, c11, 0).z;
+  let d00 = select(ep00, 200.0, ep00 <= 1e-4);
+  let d10 = select(ep10, 200.0, ep10 <= 1e-4);
+  let d01 = select(ep01, 200.0, ep01 <= 1e-4);
+  let d11 = select(ep11, 200.0, ep11 <= 1e-4);
+
+  let diff_max = max(
+    max(abs(t_scene_km - d00), abs(t_scene_km - d10)),
+    max(abs(t_scene_km - d01), abs(t_scene_km - d11))
+  );
+  if (diff_max < t_scene_km * 0.2) {
+    return textureSampleLevel(cloud_l, samp, cloud_uv, 0.0);
+  }
+
+  // Depth discontinuity silhouette: WickedEngine 3x3 Gaussian spatial * range bilateral filter
+  let center_coord = clamp(vec2i(pixel_id / cloud_view.size.w), vec2i(0), cloud_dims - vec2i(1));
+  var sum_col = vec4f(0.0);
+  var sum_w = 0.0;
+  for (var oy = -1; oy <= 1; oy++) {
+    for (var ox = -1; ox <= 1; ox++) {
+      let nc = clamp(center_coord + vec2i(ox, oy), vec2i(0), cloud_dims - vec2i(1));
+      let nd = textureLoad(cloud_t, nc, 0);
+      let n_ep = select(nd.z, 200.0, nd.z <= 1e-4);
+      let spatial_w = cloud_upsample_gaussian(length(vec2f(f32(ox), f32(oy))), 0.5);
+      let range_w = cloud_upsample_gaussian(abs(t_scene_km - n_ep), 1.0);
+      let w = spatial_w * range_w;
+      let nc_uv = (vec2f(nc) + 0.5) * inv_dims;
+      sum_col += textureSampleLevel(cloud_l, samp, nc_uv, 0.0) * w;
+      sum_w += w;
+    }
+  }
+  if (sum_w > 1e-5) {
+    return sum_col / sum_w;
+  }
+  return textureLoad(cloud_l, center_coord, 0);
+}`
     : ""
 }
 @group(0) @binding(6) var output: texture_storage_2d<rgba16float, write>;
@@ -148,33 +213,11 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         sky_view,
         lut_sampler
       );
-      // 4-tap depth-aware bilateral upsample on sky pixels (replaces 16-tap bicubic).
+      // WickedEngine Gaussian depth-weighted bilateral cloud upsample on sky pixels
       let jitter_px = camera.projection_matrix[2].xy * vec2f(0.5, -0.5) * vec2f(size);
-      let cloud_dims = vec2i(textureDimensions(cloud_l));
-      let cpos = (vec2f(id.xy) + 0.5 + jitter_px) / f32(cloud_view.size.w) - 0.5;
-      let cbase = vec2i(floor(cpos));
-      let cfrac = fract(cpos);
-      var sum_rad = vec3f(0.0);
-      var sum_t = 0.0;
-      var sum_w = 0.0;
-      for (var tap = 0u; tap < 4u; tap++) {
-        let off = vec2i(i32(tap & 1u), i32(tap >> 1u));
-        let coord = clamp(cbase + off, vec2i(0), cloud_dims - vec2i(1));
-        let cl = textureLoad(cloud_l, coord, 0);
-        let cd = textureLoad(cloud_t, coord, 0);
-        let bw = select(1.0 - cfrac.x, cfrac.x, (tap & 1u) != 0u) *
-          select(1.0 - cfrac.y, cfrac.y, (tap >> 1u) != 0u);
-        // Prefer sky-endpoint cloud texels (cd.y == 0) over mountain-truncated edge texels.
-        let depth_w = select(0.15, 1.0, cd.y <= 1e-4);
-        let w = bw * depth_w;
-        sum_rad += cl.rgb * w;
-        sum_t += cl.a * w;
-        sum_w += w;
-      }
-      let cloud_pixel = clamp(pixel / i32(cloud_view.size.w), vec2i(0), cloud_dims - vec2i(1));
-      let fallback_cl = textureLoad(cloud_l, cloud_pixel, 0);
-      let cloud_rgb = select(fallback_cl.rgb, sum_rad / sum_w, sum_w > 1e-5);
-      let cloud_trans = clamp(select(fallback_cl.a, sum_t / sum_w, sum_w > 1e-5), 0.0, 1.0);
+      let cloud_sample = cloud_upsample_bilateral(id.xy, size, 200.0, jitter_px, lut_sampler);
+      let cloud_rgb = max(cloud_sample.rgb, vec3f(0.0));
+      let cloud_trans = clamp(cloud_sample.a, 0.0, 1.0);
       optical_t = vec3f(cloud_trans);
 
       var disk = 0.0;
@@ -362,31 +405,32 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     ${
       clouds
         ? `{
-      // 4-tap depth-aware bilateral opaque cloud composite: distant mountains/peaks behind a low cloud bank
-      // receive smooth anti-aliased cloud attenuation while foreground peaks stay 100% clean.
+      // WickedEngine Gaussian bilateral opaque cloud composite using independent frontDepthKm (cd.y)
+      // and hit mask (cd.w): distant peaks behind low cloud banks composite smoothly while foreground
+      // buildings/silhouettes remain razor-sharp with zero cloud bleed.
       let dist_km = opaque_ray_dist * environment.world_to_unit;
-      let jitter_px = camera.projection_matrix[2].xy * vec2f(0.5, -0.5) * vec2f(size);
       let c_dims = vec2i(textureDimensions(cloud_l));
-      let cpos = (vec2f(id.xy) + 0.5 + jitter_px) / f32(cloud_view.size.w) - 0.5;
-      let cbase = vec2i(floor(cpos));
-      let cfrac = fract(cpos);
+      let center_c = clamp(vec2i(id.xy / cloud_view.size.w), vec2i(0), c_dims - vec2i(1));
       var c_sum_rad = vec3f(0.0);
       var c_sum_t = 0.0;
       var c_sum_blend = 0.0;
       var c_sum_w = 0.0;
-      for (var tap = 0u; tap < 4u; tap++) {
-        let off = vec2i(i32(tap & 1u), i32(tap >> 1u));
-        let coord = clamp(cbase + off, vec2i(0), c_dims - vec2i(1));
-        let cd = textureLoad(cloud_t, coord, 0);
-        let bw = select(1.0 - cfrac.x, cfrac.x, (tap & 1u) != 0u) *
-          select(1.0 - cfrac.y, cfrac.y, (tap >> 1u) != 0u);
-        if (cd.z > 0.5 && cd.x > 0.05 && dist_km > cd.x + 0.15) {
-          let cl = textureLoad(cloud_l, coord, 0);
-          let db = smoothstep(cd.x + 0.15, cd.x + 0.85, dist_km);
-          c_sum_rad += cl.rgb * (bw * db);
-          c_sum_t += mix(1.0, clamp(cl.a, 0.0, 1.0), db) * bw;
-          c_sum_blend += db * bw;
-          c_sum_w += bw;
+      for (var oy = -1; oy <= 1; oy++) {
+        for (var ox = -1; ox <= 1; ox++) {
+          let coord = clamp(center_c + vec2i(ox, oy), vec2i(0), c_dims - vec2i(1));
+          let cd = textureLoad(cloud_t, coord, 0);
+          let n_ep = select(cd.z, 200.0, cd.z <= 1e-4);
+          let sw = cloud_upsample_gaussian(length(vec2f(f32(ox), f32(oy))), 0.5);
+          let rw = cloud_upsample_gaussian(abs(dist_km - n_ep), 1.0);
+          let w = sw * rw;
+          if (cd.w > 0.5 && cd.y > 0.05 && dist_km > cd.y + 0.15) {
+            let cl = textureLoad(cloud_l, coord, 0);
+            let db = smoothstep(cd.y + 0.15, cd.y + 0.85, dist_km);
+            c_sum_rad += max(cl.rgb, vec3f(0.0)) * (w * db);
+            c_sum_t += mix(1.0, clamp(cl.a, 0.0, 1.0), db) * w;
+            c_sum_blend += db * w;
+            c_sum_w += w;
+          }
         }
       }
       if (c_sum_w > 1e-4 && c_sum_blend > 1e-4) {

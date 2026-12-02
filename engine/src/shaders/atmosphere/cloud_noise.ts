@@ -1,301 +1,327 @@
 /**
- * W3 RDR2 / MSFS / Nubis-style GPU Compute 3D & 2D Cloud Noise Bakers.
+ * W3-R GPU Compute Volumetric Cloud Noise Baking WGSL.
  *
- * Startup one-time compute baking (< 15 ms on desktop GPU, 0 static binary asset fetch):
- * - BaseShape (128^3 rgba8unorm + mip chain): R = Perlin-Worley billow, G/B/A = 3-octave tileable inverted Worley
- * - DetailErosion (32^3 rgba8unorm + mip chain): R/G/B = 3-octave high-freq tileable inverted Worley
- * - CurlNoise (128^2 rgba8unorm): RG = tileable 2D divergence-free curl displacement
- * - WeatherMap (512^2 rgba8unorm): R = macro coverage, G = cloud type, B = height modulation, A = 2D cirrus streaks
+ * Faithfully ported from:
+ * - turanszkij/WickedEngine (commit accaa68f838f95ec4b381f877cc86fcee9f4b60b, MIT):
+ *   volumetricCloudsHF.hlsli, volumetricCloud_{shapenoise,detailnoise,curlnoise,weathermap}CS.hlsl
+ * - sebh/TileableVolumeNoise (commit 1f879a26b89aaa4b5a7f112f14ec149d08057661, MIT):
+ *   TileableVolumeNoise.cpp (exact positive-modulo 3D cell tiling)
  *
- * Uses strictly core WebGPU storage formats (`rgba8unorm`) with zero non-core feature requirements.
+ * Licenses: engine/src/render/assets/clouds/{LICENSE-WickedEngine, LICENSE-TileableVolumeNoise}.txt.
+ *
+ * One-time lazy GPU compute bake (0 static binary cloud assets):
+ * 1. BaseShape 128^3 RGBA8 + 8-level 3D mip chain:
+ *    R = DilatePerlinWorley(GetPerlin_7_Octaves(4), GetWorley_3_Octaves(6), 0.3)
+ *    G = Worley3(6), B = Worley3(12), A = Worley3(24)
+ * 2. DetailErosion 32^3 RGBA8 + 6-level 3D mip chain:
+ *    RGB = 3-frequency tileable Worley3 (5, 8, 10), remapped [-1, 1] -> [0, 1]
+ * 3. CurlNoise 128^2 RGBA8:
+ *    RGB = 3-channel tileable CurlNoise encoded to [0, 1] (zero DC bias)
+ * 4. WeatherMap 512^2 RGBA8:
+ *    R = Layer 1 synoptic cumulus coverage (DilatePerlinWorley - clearing Perlin)
+ *    G = Layer 1 cloud type (small humilis -> medium mediocris -> large congestus/anvil)
+ *    B = Layer 1 rain / density modulation
+ *    A = Layer 2 high-altitude cirrus / altostratus wispy distribution
  */
 
-const TILEABLE_NOISE_COMMON_WGSL = /* wgsl */ `
-fn cloud_hash33(p: vec3i) -> vec3f {
-  var q = vec3u(bitcast<u32>(p.x), bitcast<u32>(p.y), bitcast<u32>(p.z));
-  q = q * vec3u(1597334677u, 3812015801u, 2798796415u);
-  q = (q.x ^ q.y ^ q.z) * vec3u(1597334677u, 3812015801u, 2798796415u);
-  return vec3f(q) * (1.0 / 4294967295.0);
+const CLOUD_NOISE_CORE_WGSL = /* wgsl */ `
+fn cloud_pos_mod3(v: vec3f, s: f32) -> vec3f {
+  return v - floor(v / s) * s;
 }
 
-fn cloud_hash22(p: vec2i) -> vec2f {
-  var q = vec2u(bitcast<u32>(p.x), bitcast<u32>(p.y));
-  q = q * vec2u(1597334677u, 3812015801u);
-  q = (q.x ^ q.y) * vec2u(1597334677u, 3812015801u);
-  return vec2f(q) * (1.0 / 4294967295.0);
+fn cloud_remap_01(v: f32, low: f32, high: f32) -> f32 {
+  return clamp((v - low) / max(high - low, 1e-6), 0.0, 1.0);
 }
 
-fn cloud_mod3(v: vec3i, period: i32) -> vec3i {
-  return ((v % period) + vec3i(period)) % period;
+fn cloud_interpolation_c2(x: vec3f) -> vec3f {
+  return x * x * x * (x * (x * 6.0 - 15.0) + 10.0);
 }
 
-fn cloud_mod2(v: vec2i, period: i32) -> vec2i {
-  return ((v % period) + vec2i(period)) % period;
+struct CloudPerlinHashes {
+  lowz_0: vec4f,
+  lowz_1: vec4f,
+  lowz_2: vec4f,
+  highz_0: vec4f,
+  highz_1: vec4f,
+  highz_2: vec4f,
+};
+
+// Brian Sharpe GPU-Noise-Lib / WickedEngine PerlinHash with exact positive-modulo 3D tiling.
+fn cloud_perlin_hash(gridcell_in: vec3f, s: f32, tile: bool) -> CloudPerlinHashes {
+  const OFFSET = vec2f(50.0, 161.0);
+  const DOMAIN = 69.0;
+  const SOMELARGEFLOATS = vec3f(635.298681, 682.357502, 668.926525);
+  const ZINC = vec3f(48.500388, 65.294118, 63.934599);
+
+  var gc = select(gridcell_in, cloud_pos_mod3(gridcell_in, s), tile);
+  var gc1 = select(gridcell_in + 1.0, cloud_pos_mod3(gridcell_in + 1.0, s), tile);
+
+  gc = gc - floor(gc * (1.0 / DOMAIN)) * DOMAIN;
+  gc1 = gc1 - floor(gc1 * (1.0 / DOMAIN)) * DOMAIN;
+
+  var p = vec4f(gc.xy, gc1.xy) + OFFSET.xyxy;
+  p *= p;
+  p = p.xzxz * p.yyww;
+  let lowz_mod = vec3f(1.0) / (SOMELARGEFLOATS + gc.zzz * ZINC);
+  let highz_mod = vec3f(1.0) / (SOMELARGEFLOATS + gc1.zzz * ZINC);
+
+  return CloudPerlinHashes(
+    fract(p * lowz_mod.xxxx),
+    fract(p * lowz_mod.yyyy),
+    fract(p * lowz_mod.zzzz),
+    fract(p * highz_mod.xxxx),
+    fract(p * highz_mod.yyyy),
+    fract(p * highz_mod.zzzz)
+  );
 }
 
-fn cloud_quintic3(t: vec3f) -> vec3f {
-  return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+// WickedEngine volumetricCloudsHF.hlsli::Perlin
+fn cloud_perlin(p_in: vec3f, s: f32, tile: bool) -> f32 {
+  let p = p_in * s;
+  let pi = floor(p);
+  let pf = p - pi;
+  let pf_min1 = pf - 1.0;
+
+  let h = cloud_perlin_hash(pi, s, tile);
+  let grad_x0 = h.lowz_0 - 0.49999;
+  let grad_y0 = h.lowz_1 - 0.49999;
+  let grad_z0 = h.lowz_2 - 0.49999;
+  let grad_x1 = h.highz_0 - 0.49999;
+  let grad_y1 = h.highz_1 - 0.49999;
+  let grad_z1 = h.highz_2 - 0.49999;
+
+  let px = vec2f(pf.x, pf_min1.x).xyxy;
+  let py = vec2f(pf.y, pf_min1.y).xxyy;
+  let grad_res0 = inverseSqrt(max(grad_x0 * grad_x0 + grad_y0 * grad_y0 + grad_z0 * grad_z0, vec4f(1e-8))) *
+    (px * grad_x0 + py * grad_y0 + pf.zzzz * grad_z0);
+  let grad_res1 = inverseSqrt(max(grad_x1 * grad_x1 + grad_y1 * grad_y1 + grad_z1 * grad_z1, vec4f(1e-8))) *
+    (px * grad_x1 + py * grad_y1 + pf_min1.zzzz * grad_z1);
+
+  let blend = cloud_interpolation_c2(pf);
+  let res0 = mix(grad_res0, grad_res1, blend.z);
+  let blend2 = vec4f(blend.xy, vec2f(1.0) - blend.xy);
+  let raw = dot(res0, blend2.zxzx * blend2.wwyy) * (1.0 / sqrt(0.75));
+  return ((raw * 1.5) + 1.0) * 0.5;
 }
 
-fn cloud_quintic2(t: vec2f) -> vec2f {
-  return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+// WickedEngine volumetricCloudsHF.hlsli::GetPerlin_5_Octaves
+fn cloud_get_perlin_5_octaves(p: vec3f, s: f32, tile: bool) -> f32 {
+  var f = 1.0;
+  var a = 1.0;
+  var val = 0.0;
+  for (var i = 0u; i < 5u; i++) {
+    val += a * cloud_perlin(p, s * f, tile);
+    a *= 0.5;
+    f *= 2.0;
+  }
+  return val;
 }
 
-// Periodic 3D gradient Perlin noise in [0, 1] with exact tile period.
-fn cloud_perlin3d_tile(uvw: vec3f, period: i32) -> f32 {
-  let p = uvw * f32(period);
-  let i0 = vec3i(floor(p));
-  let f = fract(p);
-  let u = cloud_quintic3(f);
+// WickedEngine volumetricCloudsHF.hlsli::GetPerlin_7_Octaves
+fn cloud_get_perlin_7_octaves(p: vec3f, s: f32, tile: bool) -> f32 {
+  var f = 1.0;
+  var a = 1.0;
+  var val = 0.0;
+  for (var i = 0u; i < 7u; i++) {
+    val += a * cloud_perlin(p, s * f, tile);
+    a *= 0.5;
+    f *= 2.0;
+  }
+  return val;
+}
 
-  var corners: array<f32, 8>;
-  for (var dz = 0; dz < 2; dz++) {
-    for (var dy = 0; dy < 2; dy++) {
-      for (var dx = 0; dx < 2; dx++) {
-        let off = vec3i(dx, dy, dz);
-        let cell = cloud_mod3(i0 + off, period);
-        let grad = normalize(cloud_hash33(cell) * 2.0 - 1.0 + vec3f(1e-4));
-        let delta = f - vec3f(f32(dx), f32(dy), f32(dz));
-        corners[dz * 4 + dy * 2 + dx] = dot(grad, delta);
+// WickedEngine VoronoiHash + sebh/TileableVolumeNoise positive modulo cell wrapping.
+fn cloud_voronoi_hash(x_in: vec3f, s: f32) -> vec3f {
+  let x = cloud_pos_mod3(x_in, s);
+  let h = vec3f(
+    dot(x, vec3f(127.1, 311.7, 74.7)),
+    dot(x, vec3f(269.5, 183.3, 246.1)),
+    dot(x, vec3f(113.5, 271.9, 124.6))
+  );
+  return fract(sin(h) * 43758.5453123);
+}
+
+// WickedEngine volumetricCloudsHF.hlsli::Voronoi
+fn cloud_voronoi(x_in: vec3f, s: f32, seed: f32, inverted: bool) -> f32 {
+  let x = x_in * s + 0.5;
+  let p = floor(x);
+  let f = fract(x);
+  var min_d2 = 1.0;
+  for (var k = -1; k <= 1; k++) {
+    for (var j = -1; j <= 1; j++) {
+      for (var i = -1; i <= 1; i++) {
+        let b = vec3f(f32(i), f32(j), f32(k));
+        let r = b - f + cloud_voronoi_hash(p + b + vec3f(seed * 10.0), s);
+        min_d2 = min(min_d2, dot(r, r));
       }
     }
   }
-  let x00 = mix(corners[0], corners[1], u.x);
-  let x10 = mix(corners[2], corners[3], u.x);
-  let x01 = mix(corners[4], corners[5], u.x);
-  let x11 = mix(corners[6], corners[7], u.x);
-  let y0 = mix(x00, x10, u.y);
-  let y1 = mix(x01, x11, u.y);
-  return clamp(mix(y0, y1, u.z) * 0.55 + 0.5, 0.0, 1.0);
+  return select(min_d2, 1.0 - min_d2, inverted);
 }
 
-// Periodic 3D inverted Worley cellular noise in [0, 1] (1 = billow center, 0 = cell cusp).
-fn cloud_worley3d_tile(uvw: vec3f, period: i32) -> f32 {
-  let p = uvw * f32(period);
-  let cell0 = vec3i(floor(p));
-  let frac = fract(p);
-  var min_dist2 = 10.0;
-  for (var dz = -1; dz <= 1; dz++) {
-    for (var dy = -1; dy <= 1; dy++) {
-      for (var dx = -1; dx <= 1; dx++) {
-        let off = vec3i(dx, dy, dz);
-        let neighbor = cloud_mod3(cell0 + off, period);
-        let jitter = cloud_hash33(neighbor);
-        let diff = vec3f(f32(dx), f32(dy), f32(dz)) + jitter - frac;
-        min_dist2 = min(min_dist2, dot(diff, diff));
-      }
-    }
+// WickedEngine volumetricCloudsHF.hlsli::GetWorley_2_Octaves
+fn cloud_get_worley_2_octaves(p: vec3f, s: f32, seed: f32) -> f32 {
+  let w1 = clamp(cloud_voronoi(p, 1.0 * s, seed, true), 0.0, 1.0);
+  let w2 = clamp(cloud_voronoi(p, 2.0 * s, seed, false), 0.0, 1.0);
+  return w1 - w2 * 0.25;
+}
+
+// WickedEngine volumetricCloudsHF.hlsli::GetWorley_3_Octaves
+fn cloud_get_worley_3_octaves(p: vec3f, s: f32, seed: f32) -> f32 {
+  let w1 = clamp(cloud_voronoi(p, 1.0 * s, seed, true), 0.0, 1.0);
+  let w2 = clamp(cloud_voronoi(p, 2.0 * s, seed, false), 0.0, 1.0);
+  let w3 = clamp(cloud_voronoi(p, 4.0 * s, seed, false), 0.0, 1.0);
+  return w1 - w2 * 0.3 - w3 * 0.3;
+}
+
+// WickedEngine volumetricCloudsHF.hlsli::DilatePerlinWorley
+fn cloud_dilate_perlin_worley(p: f32, w: f32, x_in: f32) -> f32 {
+  const CURVE = 0.75;
+  if (x_in < 0.5) {
+    let x = x_in / 0.5;
+    let n = p + w * x;
+    return n * mix(1.0, 0.5, pow(max(x, 1e-6), CURVE));
   }
-  return clamp(1.0 - sqrt(min_dist2), 0.0, 1.0);
+  let x = (x_in - 0.5) / 0.5;
+  let n = w + p * (1.0 - x);
+  return n * mix(0.5, 1.0, pow(max(x, 1e-6), 1.0 / CURVE));
 }
 
-fn cloud_perlin2d_tile(uv: vec2f, period: i32) -> f32 {
-  let p = uv * f32(period);
-  let i0 = vec2i(floor(p));
-  let f = fract(p);
-  let u = cloud_quintic2(f);
-  var c: array<f32, 4>;
-  for (var dy = 0; dy < 2; dy++) {
-    for (var dx = 0; dx < 2; dx++) {
-      let cell = cloud_mod2(i0 + vec2i(dx, dy), period);
-      let grad = normalize(cloud_hash22(cell) * 2.0 - 1.0 + vec2f(1e-4));
-      let delta = f - vec2f(f32(dx), f32(dy));
-      c[dy * 2 + dx] = dot(grad, delta);
-    }
-  }
-  let x0 = mix(c[0], c[1], u.x);
-  let x1 = mix(c[2], c[3], u.x);
-  return clamp(mix(x0, x1, u.y) * 0.65 + 0.5, 0.0, 1.0);
-}
+// WickedEngine volumetricCloudsHF.hlsli::CurlNoise (exact tileable 3D curl of 5-octave Perlin)
+fn cloud_curl_noise(pos: vec3f, freq: f32) -> vec3f {
+  let e_cell = 0.05;
+  let e = e_cell / freq;
+  let inv_2e = 1.0 / (2.0 * e_cell);
 
-fn cloud_worley2d_tile(uv: vec2f, period: i32) -> f32 {
-  let p = uv * f32(period);
-  let cell0 = vec2i(floor(p));
-  let frac = fract(p);
-  var min_dist2 = 10.0;
-  for (var dy = -1; dy <= 1; dy++) {
-    for (var dx = -1; dx <= 1; dx++) {
-      let off = vec2i(dx, dy);
-      let neighbor = cloud_mod2(cell0 + off, period);
-      let diff = vec2f(f32(dx), f32(dy)) + cloud_hash22(neighbor) - frac;
-      min_dist2 = min(min_dist2, dot(diff, diff));
-    }
-  }
-  return clamp(1.0 - sqrt(min_dist2), 0.0, 1.0);
-}
+  let py1 = cloud_get_perlin_5_octaves(pos + vec3f(0.0, e, 0.0), freq, true);
+  let py2 = cloud_get_perlin_5_octaves(pos - vec3f(0.0, e, 0.0), freq, true);
+  let pz1 = cloud_get_perlin_5_octaves(pos + vec3f(0.0, 0.0, e), freq, true);
+  let pz2 = cloud_get_perlin_5_octaves(pos - vec3f(0.0, 0.0, e), freq, true);
+  let px1 = cloud_get_perlin_5_octaves(pos + vec3f(e, 0.0, 0.0), freq, true);
+  let px2 = cloud_get_perlin_5_octaves(pos - vec3f(e, 0.0, 0.0), freq, true);
 
-fn cloud_remap_01(v: f32, old_lo: f32, old_hi: f32, new_lo: f32, new_hi: f32) -> f32 {
-  let t = clamp((v - old_lo) / max(old_hi - old_lo, 1e-6), 0.0, 1.0);
-  return new_lo + t * (new_hi - new_lo);
+  let dx = (px1 - px2) * inv_2e;
+  let dy = (py1 - py2) * inv_2e;
+  let dz = (pz1 - pz2) * inv_2e;
+
+  return vec3f(dy - dz, dz - dx, dx - dy);
 }
 `;
 
-/**
- * Pass 1: Bakes 128^3 RGBA8 Base Shape volume (Schneider / Nubis Perlin-Worley + 3x Worley).
- * R: Perlin-Worley macro cumulus billow
- * G: Worley octave 1 (freq 4)
- * B: Worley octave 2 (freq 8)
- * A: Worley octave 3 (freq 16)
- */
+// 1. BaseShape 128^3 RGBA8 (WickedEngine volumetricCloud_shapenoiseCS.hlsl)
 export const CLOUD_BAKE_BASE_SHAPE_WGSL = /* wgsl */ `
-${TILEABLE_NOISE_COMMON_WGSL}
+${CLOUD_NOISE_CORE_WGSL}
 
-@group(0) @binding(0) var output_shape: texture_storage_3d<rgba8unorm, write>;
+@group(0) @binding(0) var out_tex: texture_storage_3d<rgba8unorm, write>;
 
 @compute @workgroup_size(4, 4, 4)
 fn main(@builtin(global_invocation_id) id: vec3u) {
-  let dims = textureDimensions(output_shape);
+  let dims = textureDimensions(out_tex);
   if (any(id >= dims)) {
     return;
   }
-  let uvw = (vec3f(id) + 0.5) / vec3f(dims);
+  let pos = (vec3f(id) + 0.5) / vec3f(dims);
 
-  // 4-octave periodic Perlin FBM
-  var p_fbm = 0.0;
-  var amp = 0.5;
-  var norm = 0.0;
-  var freq = 4;
-  for (var i = 0; i < 4; i++) {
-    p_fbm += cloud_perlin3d_tile(uvw, freq) * amp;
-    norm += amp;
-    freq *= 2;
-    amp *= 0.5;
-  }
-  p_fbm /= norm;
+  let perlin_dilate = cloud_remap_01(cloud_get_perlin_7_octaves(pos, 4.0, true), 0.3, 1.4);
+  let worley_base = cloud_get_worley_3_octaves(pos, 6.0, 0.0);
+  let worley_dilate = cloud_remap_01(worley_base, -0.3, 1.3);
 
-  // 3-octave tileable inverted Worley billows (Nubis SIGGRAPH 2015/2017)
-  let w0 = pow(clamp(cloud_worley3d_tile(uvw, 4), 0.0, 1.0), 0.88);
-  let w1 = pow(clamp(cloud_worley3d_tile(uvw, 8), 0.0, 1.0), 0.88);
-  let w2 = pow(clamp(cloud_worley3d_tile(uvw, 16), 0.0, 1.0), 0.88);
-  let w_fbm = w0 * 0.625 + w1 * 0.25 + w2 * 0.125;
+  let perlin_worley = clamp(cloud_dilate_perlin_worley(perlin_dilate, worley_dilate, 0.3), 0.0, 1.0);
+  let worley_large = cloud_remap_01(worley_base, -0.4, 1.0);
+  let worley_medium = cloud_remap_01(cloud_get_worley_3_octaves(pos, 12.0, 0.0), -0.4, 1.0);
+  let worley_small = cloud_remap_01(cloud_get_worley_3_octaves(pos, 24.0, 0.0), -0.4, 1.0);
 
-  // Authentic Schneider/Nubis Perlin-Worley remap (remap(perlin, 0, 1, worley, 1)) centered to preserve
-  // mean ~0.52 while delivering +35% sharper cauliflower billow contrast than linear mixing.
-  let pw_nubis = cloud_remap_01(p_fbm, 0.0, 1.0, w_fbm, 1.0);
-  let r = clamp(cloud_remap_01(pw_nubis, 0.50, 0.96, 0.0, 1.0), 0.0, 1.0);
-
-  textureStore(output_shape, vec3i(id), vec4f(r, w0, w1, w2));
+  textureStore(out_tex, vec3i(id), vec4f(perlin_worley, worley_large, worley_medium, worley_small));
 }
 `;
 
-/**
- * Pass 2: Bakes 32^3 RGBA8 Detail Erosion volume (3-octave high-frequency Worley).
- */
+// 2. DetailErosion 32^3 RGBA8 (WickedEngine volumetricCloud_detailnoiseCS.hlsl)
 export const CLOUD_BAKE_DETAIL_EROSION_WGSL = /* wgsl */ `
-${TILEABLE_NOISE_COMMON_WGSL}
+${CLOUD_NOISE_CORE_WGSL}
 
-@group(0) @binding(0) var output_detail: texture_storage_3d<rgba8unorm, write>;
+@group(0) @binding(0) var out_tex: texture_storage_3d<rgba8unorm, write>;
 
 @compute @workgroup_size(4, 4, 4)
 fn main(@builtin(global_invocation_id) id: vec3u) {
-  let dims = textureDimensions(output_detail);
+  let dims = textureDimensions(out_tex);
   if (any(id >= dims)) {
     return;
   }
-  let uvw = (vec3f(id) + 0.5) / vec3f(dims);
-  let w0 = cloud_worley3d_tile(uvw, 4);
-  let w1 = cloud_worley3d_tile(uvw, 8);
-  let w2 = cloud_worley3d_tile(uvw, 16);
-  textureStore(output_detail, vec3i(id), vec4f(w0, w1, w2, 1.0));
+  let pos = (vec3f(id) + 0.5) / vec3f(dims);
+
+  // Integer periodic cell counts (5, 8, 10) matching WickedEngine detailnoiseCS with zero seam wrapping.
+  // Remap [-0.35, 0.88] -> [0, 1] preserves full 8-bit dynamic range for crisp Worley cauliflower erosion.
+  let worley_large = cloud_remap_01(cloud_get_worley_3_octaves(pos, 5.0, 0.0), -0.35, 0.88);
+  let worley_medium = cloud_remap_01(cloud_get_worley_3_octaves(pos, 8.0, 0.0), -0.35, 0.88);
+  let worley_small = cloud_remap_01(cloud_get_worley_3_octaves(pos, 10.0, 0.0), -0.35, 0.88);
+
+  textureStore(out_tex, vec3i(id), vec4f(worley_large, worley_medium, worley_small, 1.0));
 }
 `;
 
-/**
- * Pass 3: Bakes 128^2 RGBA8 2D Divergence-Free Curl Noise (RG = curl * 0.5 + 0.5).
- */
+// 3. CurlNoise 128^2 RGBA8 (WickedEngine volumetricCloud_curlnoiseCS.hlsl)
 export const CLOUD_BAKE_CURL_WGSL = /* wgsl */ `
-${TILEABLE_NOISE_COMMON_WGSL}
+${CLOUD_NOISE_CORE_WGSL}
 
-@group(0) @binding(0) var output_curl: texture_storage_2d<rgba8unorm, write>;
-
-fn curl_potential(uv: vec2f) -> f32 {
-  return cloud_perlin2d_tile(uv, 4) * 0.65 + cloud_perlin2d_tile(uv, 8) * 0.35;
-}
+@group(0) @binding(0) var out_tex: texture_storage_2d<rgba8unorm, write>;
 
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) id: vec3u) {
-  let dims = textureDimensions(output_curl);
+  let dims = textureDimensions(out_tex);
   if (any(id.xy >= dims)) {
     return;
   }
-  let uv = (vec2f(id.xy) + 0.5) / vec2f(dims);
-  let eps = 1.0 / f32(dims.x);
-  let d_dy = (curl_potential(uv + vec2f(0.0, eps)) - curl_potential(uv - vec2f(0.0, eps))) / (2.0 * eps);
-  let d_dx = (curl_potential(uv + vec2f(eps, 0.0)) - curl_potential(uv - vec2f(eps, 0.0))) / (2.0 * eps);
-  let curl = clamp(vec2f(d_dy, -d_dx) * 0.12, vec2f(-1.0), vec2f(1.0));
-  textureStore(output_curl, vec2i(id.xy), vec4f(curl * 0.5 + 0.5, 0.5, 1.0));
+  let pos = vec3f((vec2f(id.xy) + 0.5) / vec2f(dims), 0.13);
+  let curl = cloud_curl_noise(pos, 4.0);
+  // Symmetric zero-bias EncodeCurlNoise into [0, 1]; DecodeCurlNoise = (c - 0.5) * 2.0.
+  let encoded = clamp(curl * 0.35, vec3f(-1.0), vec3f(1.0)) * 0.5 + 0.5;
+  textureStore(out_tex, vec2i(id.xy), vec4f(encoded, 1.0));
 }
 `;
 
-/**
- * Pass 4: Bakes 512^2 RGBA8 Procedural Synoptic WeatherMap.
- * R: Macro cumulus/stratocumulus coverage (multi-scale Perlin + Worley cellular fronts)
- * G: Cloud type (0 = stratus, 0.5 = stratocumulus, 1 = towering cumulus)
- * B: Cloud top height / thickness variation
- * A: High-altitude 2D cirrus wispy streaks (9-11 km ice clouds)
- */
+// 4. WeatherMap 512^2 RGBA8 (WickedEngine volumetricCloud_weathermapCS.hlsl + Layer 2 Cirrus)
 export const CLOUD_BAKE_WEATHER_MAP_WGSL = /* wgsl */ `
-${TILEABLE_NOISE_COMMON_WGSL}
+${CLOUD_NOISE_CORE_WGSL}
 
-@group(0) @binding(0) var output_weather: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(0) var out_tex: texture_storage_2d<rgba8unorm, write>;
 
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) id: vec3u) {
-  let dims = textureDimensions(output_weather);
+  let dims = textureDimensions(out_tex);
   if (any(id.xy >= dims)) {
     return;
   }
-  let uv = (vec2f(id.xy) + 0.5) / vec2f(dims);
+  let pos = (vec2f(id.xy) + 0.5) / vec2f(dims);
 
-  // Multi-scale synoptic cumulus banks + detached fair-weather clusters + clear blue sky lanes
-  let warp = vec2f(
-    cloud_perlin2d_tile(uv + vec2f(0.17, 0.41), 4) - 0.5,
-    cloud_perlin2d_tile(uv + vec2f(0.63, 0.19), 4) - 0.5
-  ) * 0.09;
-  let wuv = fract(uv + warp);
+  // WickedEngine volumetricCloud_weathermapCS.hlsl (totalSize = 3.0 -> 9-cell synoptic cloud banks & clear gaps)
+  let p1 = cloud_remap_01(cloud_get_perlin_7_octaves(vec3f(pos, 0.07), 9.0, true), 0.92, 1.30);
+  let w1 = cloud_remap_01(cloud_get_worley_2_octaves(vec3f(pos, 0.07), 9.0, 1.0), 0.50, 0.90);
+  let p2 = cloud_remap_01(cloud_get_perlin_7_octaves(vec3f(pos, 0.31), 9.0, true), 0.80, 1.65);
+  let p3 = cloud_remap_01(cloud_get_perlin_7_octaves(vec3f(pos, 0.57), 6.0, true), 0.65, 1.35);
+  let p4 = cloud_remap_01(cloud_get_perlin_7_octaves(vec3f(pos, 0.83), 9.0, true), 0.96, 1.38);
 
-  // Coherent macro synoptic fronts + broad cumulus decks (avoids tiny isolated cotton-ball specks)
-  let cov_front = cloud_perlin2d_tile(wuv, 2);
-  let cov_low = cloud_perlin2d_tile(wuv, 4);
-  let cov_bank = cloud_worley2d_tile(wuv, 5);
-  let cov_raw = cov_front * 0.32 + cov_low * 0.30 + cov_bank * 0.38;
-  let coverage = clamp(cloud_remap_01(cov_raw, 0.22, 0.78, 0.0, 1.0), 0.0, 1.0);
+  // Layer 1 coverage: Worley-dominant DilatePerlinWorley cumulus clusters carved by synoptic clear-sky channels
+  let raw_cov = cloud_dilate_perlin_worley(p1, w1, 0.82);
+  let coverage = clamp(raw_cov - p4 * 0.56, 0.0, 1.0);
 
-  // Cloud type: smooth regional transition between stratocumulus and towering cumulus
-  let cloud_type = clamp(
-    cloud_perlin2d_tile(fract(uv + vec2f(0.31, 0.72)), 3) * 0.6 +
-    cloud_perlin2d_tile(fract(uv + vec2f(0.11, 0.53)), 7) * 0.4,
-    0.0,
-    1.0
-  );
+  // Layer 1 cloud type (0 = flat humilis, 0.5 = mediocris, 1 = towering congestus / anvil)
+  let cloud_type = p2;
 
-  // Cloud top height modulation so adjacent cumulus turrets vary naturally in stature
-  let height_mod = clamp(
-    0.26 + 0.74 * (cloud_perlin2d_tile(fract(wuv + vec2f(0.57, 0.23)), 5) * 0.52 +
-    cloud_worley2d_tile(fract(wuv + vec2f(0.29, 0.61)), 9) * 0.48),
-    0.22,
-    1.0
-  );
+  // Layer 1 rain / density modulation
+  let rain_density = p3;
 
-  // High-altitude 2D Cirrus streaks (feathery wind-sheared ice crystal wisps)
-  let c_warp = vec2f(
-    cloud_perlin2d_tile(uv, 4) - 0.5,
-    cloud_perlin2d_tile(uv + vec2f(0.47, 0.29), 4) - 0.5
-  ) * 0.18;
-  let c_uv = fract(vec2f(uv.x * 1.0 + uv.y * 0.45, uv.y * 4.0) + c_warp);
-  let c_band = cloud_perlin2d_tile(c_uv, 4) * 0.45 +
-    cloud_perlin2d_tile(c_uv, 8) * 0.33 +
-    cloud_perlin2d_tile(c_uv, 16) * 0.22;
-  let c_mask = cloud_perlin2d_tile(fract(uv + vec2f(0.71, 0.13)), 3);
-  let cirrus = clamp(cloud_remap_01(c_band * (0.42 + 0.72 * c_mask), 0.30, 0.70, 0.0, 1.0), 0.0, 1.0);
+  // Layer 2 high-altitude sheared cirrus / altostratus wisps (anisotropic domain-warped streaks)
+  let c_warp = cloud_curl_noise(vec3f(pos, 0.41), 4.0).xy * 0.045;
+  let c_pos = vec3f(pos + c_warp, 0.69);
+  let cirrus_streak = cloud_remap_01(cloud_get_perlin_7_octaves(vec3f(c_pos.x, c_pos.y * 2.0, c_pos.z), 4.0, true), 0.78, 1.32);
+  let cirrus_fiber = cloud_remap_01(cloud_get_perlin_5_octaves(vec3f(c_pos.x * 2.0, c_pos.y * 4.0, 0.19), 4.0, true), 0.72, 1.28);
+  let cirrus = clamp(cirrus_streak * 0.68 + cirrus_fiber * 0.32, 0.0, 1.0);
 
-  textureStore(output_weather, vec2i(id.xy), vec4f(coverage, cloud_type, height_mod, cirrus));
+  textureStore(out_tex, vec2i(id.xy), vec4f(coverage, cloud_type, rain_density, cirrus));
 }
 `;
 
-/**
- * Pass 5: GPU 3D 2x2x2 box-filter mip downsample for 128^3 and 32^3 RGBA8 noise volumes.
- */
+// 5. 3D Box-Filter Mip Generator for 128^3 BaseShape & 32^3 DetailErosion
 export const CLOUD_MIP_3D_WGSL = /* wgsl */ `
 @group(0) @binding(0) var src_tex: texture_3d<f32>;
 @group(0) @binding(1) var dst_tex: texture_storage_3d<rgba8unorm, write>;
@@ -308,15 +334,15 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   }
   let src_dims = vec3i(textureDimensions(src_tex));
   let base = vec3i(id) * 2;
-  var sum = vec4f(0.0);
+  var acc = vec4f(0.0);
   for (var dz = 0; dz < 2; dz++) {
     for (var dy = 0; dy < 2; dy++) {
       for (var dx = 0; dx < 2; dx++) {
-        let p = min(base + vec3i(dx, dy, dz), src_dims - vec3i(1));
-        sum += textureLoad(src_tex, p, 0);
+        let coord = min(base + vec3i(dx, dy, dz), src_dims - vec3i(1));
+        acc += textureLoad(src_tex, coord, 0);
       }
     }
   }
-  textureStore(dst_tex, vec3i(id), sum * 0.125);
+  textureStore(dst_tex, vec3i(id), acc * 0.125);
 }
 `;

@@ -1,5 +1,5 @@
 /**
- * Immutable CPU weather / volumetric cloud input (W3 RDR2/MSFS lightweight physical clouds).
+ * Immutable CPU weather / volumetric cloud input (W3-R WickedEngine + sebh + Takram physical clouds).
  * Distances and velocities are metres and metres per second, independent of Scene worldToUnit.
  * Changes publish atomically at the next frame boundary; invalid inputs throw immediately.
  * Enabling clouds lazily allocates World noise/BSM and View cloud buffers; disabling releases to 0 B.
@@ -12,15 +12,21 @@ export type CloudQuality = "performance" | "balanced" | "quality";
 
 export interface CloudQualitySpec {
   readonly viewDivisor: 2 | 4;
-  readonly viewPhaseStride: 2 | 4;
+  readonly viewPhaseStride: 1 | 2 | 4;
   readonly maxSteps: number;
   readonly sunLightSteps: number;
 }
 
+/**
+ * Explicit W3-R 3-tier quality specifications with strictly distinct VRAM & ray budgets:
+ * - performance: 1/4 Res 2x2 temporal checkerboard (target <= 1.0 ms @ 1080p)
+ * - balanced:    1/2 Res 2x2 temporal checkerboard (default, target <= 1.8 ms @ 1080p)
+ * - quality:     1/2 Res full-rate (1x1 per frame, target <= 3.2 ms @ 1080p)
+ */
 export const CLOUD_QUALITY_SPECS: Readonly<Record<CloudQuality, CloudQualitySpec>> = Object.freeze({
-  performance: Object.freeze({ viewDivisor: 4, viewPhaseStride: 2, maxSteps: 32, sunLightSteps: 4 }),
-  balanced: Object.freeze({ viewDivisor: 2, viewPhaseStride: 2, maxSteps: 48, sunLightSteps: 5 }),
-  quality: Object.freeze({ viewDivisor: 2, viewPhaseStride: 2, maxSteps: 64, sunLightSteps: 6 }),
+  performance: Object.freeze({ viewDivisor: 4, viewPhaseStride: 2, maxSteps: 36, sunLightSteps: 4 }),
+  balanced: Object.freeze({ viewDivisor: 2, viewPhaseStride: 2, maxSteps: 50, sunLightSteps: 4 }),
+  quality: Object.freeze({ viewDivisor: 2, viewPhaseStride: 1, maxSteps: 54, sunLightSteps: 4 }),
 });
 
 export interface CloudLayerNoise {
@@ -52,7 +58,7 @@ export interface CloudLayerInput {
 export interface AuthoredWeatherField {
   readonly width: number;
   readonly height: number;
-  /** Linear RGBA8 weather field: R = coverage, G = cloud type, B = height mod, A = 2D cirrus. */
+  /** Linear RGBA8 weather field: R = coverage, G = cloud type, B = rain/density, A = 2D cirrus. */
   readonly rgba: Uint8Array<ArrayBuffer>;
 }
 
@@ -70,8 +76,14 @@ export interface PhysicalWeatherSnapshot {
   readonly erosionStrength: number;
   readonly curlStrength: number;
   readonly phaseG: number;
+  /** Retained in snapshot type for transitional callers; ignored by W3-R energy-conserving MS. */
   readonly silverLiningBoost: number;
+  /** Multi-scattering per-octave scattering decay factor a in [0, 0.85] (W3-R energy-conserving). */
   readonly multiScatterBoost: number;
+  /** Multi-scattering per-octave extinction decay factor b in [0.2, 0.85]. */
+  readonly multiScatterExtinction?: number;
+  /** WickedEngine ambientGroundMultiplier in [0, 0.85] for height-weighted sky irradiance. */
+  readonly ambientGroundMultiplier?: number;
   readonly groundBounceScale: number;
   readonly weatherTileMeters: number;
   readonly wind: readonly [number, number];
@@ -90,7 +102,7 @@ export interface PhysicalWeatherSnapshot {
   readonly shapeShear?: number;
   readonly warpAmount?: number;
   readonly warpScale?: number;
-  readonly viewPhaseStride?: 2 | 4 | 8;
+  readonly viewPhaseStride?: 1 | 2 | 4 | 8;
   readonly cloudUpsample?: "smooth" | "sharp" | "cubic";
   readonly selfShadowSteps?: number;
   readonly selfShadowDistance?: number;
@@ -120,18 +132,29 @@ const layer = (altitude: number, thickness: number, density: number, detail = 1)
     profile: Object.freeze([0, 0, 0.75, 0.25] as const),
   });
 
-export const CLOUD_SHAPE_SCALE_DEFAULT = 18000;
-export const CLOUD_DETAIL_SCALE_DEFAULT = 2200;
+export const CLOUD_SHAPE_SCALE_DEFAULT = 3600;
+export const CLOUD_DETAIL_SCALE_DEFAULT = 640;
 export const CLOUD_VIEW_DIVISOR_DEFAULT = 2;
 export const CLOUD_VIEW_PHASE_STRIDE_DEFAULT = 2;
 
-export function resolveCloudGridSpec(weather: Pick<PhysicalWeatherSnapshot, "quality" | "viewDivisor" | "viewPhaseStride" | "selfShadowSteps">): CloudQualitySpec {
+export function resolveCloudGridSpec(
+  weather: Pick<PhysicalWeatherSnapshot, "quality" | "viewDivisor" | "viewPhaseStride" | "selfShadowSteps">
+): CloudQualitySpec {
   const base = CLOUD_QUALITY_SPECS[weather.quality ?? "balanced"];
-  const divisor = weather.viewDivisor === 2 ? 2 : weather.viewDivisor === 4 ? 4 : base.viewDivisor;
-  const stride = weather.viewPhaseStride === 4 ? 4 : weather.viewPhaseStride === 2 ? 2 : base.viewPhaseStride;
-  const sunSteps = weather.selfShadowSteps !== undefined
-    ? Math.max(3, Math.min(6, Math.round(weather.selfShadowSteps)))
-    : base.sunLightSteps;
+  const divisor: 2 | 4 =
+    weather.viewDivisor === 2 ? 2 : weather.viewDivisor === 4 ? 4 : base.viewDivisor;
+  const stride: 1 | 2 | 4 =
+    weather.viewPhaseStride === 1
+      ? 1
+      : weather.viewPhaseStride === 4
+        ? 4
+        : weather.viewPhaseStride === 2
+          ? 2
+          : base.viewPhaseStride;
+  const sunSteps =
+    weather.selfShadowSteps !== undefined
+      ? Math.max(3, Math.min(6, Math.round(weather.selfShadowSteps)))
+      : base.sunLightSteps;
   return {
     viewDivisor: divisor,
     viewPhaseStride: stride,
@@ -140,10 +163,15 @@ export function resolveCloudGridSpec(weather: Pick<PhysicalWeatherSnapshot, "qua
   };
 }
 
-export function cloudUpsampleMode(weather: { readonly cloudUpsample?: "smooth" | "sharp" | "cubic"; readonly viewDivisor?: number }): number {
+export function cloudUpsampleMode(weather: {
+  readonly cloudUpsample?: "smooth" | "sharp" | "cubic";
+  readonly viewDivisor?: number;
+}): number {
   const divisor = weather.viewDivisor ?? CLOUD_VIEW_DIVISOR_DEFAULT;
   const mode = weather.cloudUpsample ?? (divisor >= 4 ? "smooth" : "sharp");
-  if (mode === "sharp") return divisor >= 4 ? 0 : 1;
+  if (mode === "sharp") {
+    return divisor >= 4 ? 0 : 1;
+  }
   return mode === "cubic" ? 2 : 0;
 }
 
@@ -155,24 +183,26 @@ export class PhysicalWeatherInput {
     enabled: false,
     revision: 0,
     quality: "balanced",
-    coverage: 0.48,
-    cloudType: 0.62,
-    cirrusCoverage: 0.32,
-    cloudBaseAltitude: 1600,
-    cloudThickness: 2600,
+    coverage: 0.52,
+    cloudType: 0.58,
+    cirrusCoverage: 0.30,
+    cloudBaseAltitude: 1500,
+    cloudThickness: 3200,
     cirrusAltitude: 10200,
-    densityScale: 0.045,
-    erosionStrength: 0.78,
-    curlStrength: 0.45,
-    phaseG: 0.78,
-    silverLiningBoost: 0.35,
-    multiScatterBoost: 1.0,
-    groundBounceScale: 0.42,
-    weatherTileMeters: 52000,
+    densityScale: 0.056,
+    erosionStrength: 0.68,
+    curlStrength: 0.48,
+    phaseG: 0.76,
+    silverLiningBoost: 0.0,
+    multiScatterBoost: 0.78,
+    multiScatterExtinction: 0.22,
+    ambientGroundMultiplier: 0.38,
+    groundBounceScale: 1.0,
+    weatherTileMeters: 42000,
     wind: Object.freeze([10, 0] as const),
-    layers: Object.freeze([layer(1600, 2600, 0.2), layer(5000, 2000, 0.12), layer(10200, 500, 0.03, 0.2)]),
+    layers: Object.freeze([layer(1500, 3200, 0.2), layer(5000, 2000, 0.12), layer(10200, 500, 0.03, 0.2)]),
     scattering: 1,
-    absorption: 0,
+    absorption: 0.01,
     field: null,
     prefixBudgetBytes: 16 * 1024 * 1024,
     shapeScale: CLOUD_SHAPE_SCALE_DEFAULT,
@@ -230,6 +260,8 @@ export class PhysicalWeatherInput {
       !Number.isFinite(next.multiScatterBoost) ||
       next.multiScatterBoost < 0 ||
       next.multiScatterBoost > 3 ||
+      !validScale(next.multiScatterExtinction, 0.1, 0.95) ||
+      !validScale(next.ambientGroundMultiplier, 0.0, 0.95) ||
       !Number.isFinite(next.groundBounceScale) ||
       next.groundBounceScale < 0 ||
       next.groundBounceScale > 2 ||
@@ -251,21 +283,44 @@ export class PhysicalWeatherInput {
       !validScale(next.detailScale, 50, 50000) ||
       !validScale(next.marchStepScale, 0.1, 4) ||
       !validScale(next.marchLightScale, 0.1, 4) ||
-      !(next.viewDivisor === undefined || next.viewDivisor === 1 || next.viewDivisor === 2 || next.viewDivisor === 3 || next.viewDivisor === 4) ||
+      !(
+        next.viewDivisor === undefined ||
+        next.viewDivisor === 1 ||
+        next.viewDivisor === 2 ||
+        next.viewDivisor === 3 ||
+        next.viewDivisor === 4
+      ) ||
       !validScale(next.shapeStretch, 1, 16) ||
       !validScale(next.shapeShear, -5000, 5000) ||
       !validScale(next.warpAmount, 0, 20000) ||
       !validScale(next.warpScale, 100, 200000) ||
-      !(next.viewPhaseStride === undefined || next.viewPhaseStride === 2 || next.viewPhaseStride === 4 || next.viewPhaseStride === 8) ||
-      !(next.cloudUpsample === undefined || next.cloudUpsample === "smooth" || next.cloudUpsample === "sharp" || next.cloudUpsample === "cubic") ||
-      !(next.selfShadowSteps === undefined || (Number.isInteger(next.selfShadowSteps) && next.selfShadowSteps >= 2 && next.selfShadowSteps <= 8)) ||
+      !(
+        next.viewPhaseStride === undefined ||
+        next.viewPhaseStride === 1 ||
+        next.viewPhaseStride === 2 ||
+        next.viewPhaseStride === 4 ||
+        next.viewPhaseStride === 8
+      ) ||
+      !(
+        next.cloudUpsample === undefined ||
+        next.cloudUpsample === "smooth" ||
+        next.cloudUpsample === "sharp" ||
+        next.cloudUpsample === "cubic"
+      ) ||
+      !(
+        next.selfShadowSteps === undefined ||
+        (Number.isInteger(next.selfShadowSteps) && next.selfShadowSteps >= 2 && next.selfShadowSteps <= 8)
+      ) ||
       !validScale(next.selfShadowDistance, 100, 10000) ||
       !validScale(next.skyOcclusion, 0, 20) ||
       !validScale(next.noiseFilter, 0, 8) ||
       !(next.marchJitter === undefined || typeof next.marchJitter === "boolean" || next.marchJitter === "spatial") ||
       !validScale(next.cloudSharpness, 0, 1) ||
       !validScale(next.cloudReactive, 0, 1) ||
-      !(next.historySamples === undefined || (Number.isInteger(next.historySamples) && next.historySamples >= 1 && next.historySamples <= 63)) ||
+      !(
+        next.historySamples === undefined ||
+        (Number.isInteger(next.historySamples) && next.historySamples >= 1 && next.historySamples <= 63)
+      ) ||
       !validScale(next.lightningRadius, 0, 50000) ||
       !validScale(next.lightningIntensity, 0, 1000)
     ) {
@@ -373,7 +428,7 @@ export interface PackCloudParametersOptions {
 }
 
 /**
- * Packs the 288-byte (18 vec4f) W3 CloudParameters uniform matching CLOUD_TYPES_WGSL.
+ * Packs the 288-byte (18 vec4f) W3-R CloudParameters uniform matching CLOUD_TYPES_WGSL.
  */
 export function packCloudParameters(
   weather: PhysicalWeatherSnapshot,
@@ -387,9 +442,10 @@ export function packCloudParameters(
   const data = new Float32Array(CLOUD_PARAMETERS_BYTES / 4);
   const spec = resolveCloudGridSpec(weather);
   const densityScale = weather.densityScale * Math.max(weather.scattering, 0);
-  const absRatio = weather.scattering + weather.absorption > 1e-6
-    ? Math.min(0.35, weather.absorption / (weather.scattering + weather.absorption))
-    : 0;
+  const absRatio =
+    weather.scattering + weather.absorption > 1e-6
+      ? Math.min(0.45, Math.max(0.01, weather.absorption / (weather.scattering + weather.absorption)))
+      : 0.01;
 
   const advect = options?.windAdvectXZ ?? [weather.wind[0] * time, weather.wind[1] * time];
   const wLen = Math.hypot(weather.wind[0], weather.wind[1]);
@@ -406,6 +462,11 @@ export function packCloudParameters(
   const c1 = options?.cascade1Anchor ?? c0;
   const ext0 = options?.cascade0Extent ?? 14000;
   const ext1 = options?.cascade1Extent ?? 65000;
+
+  // Strictly energy-conserving multi-scattering decay factors (a <= 0.82, b in [0.15, 0.85])
+  const msScattering = Math.max(0.0, Math.min(0.82, weather.multiScatterBoost > 0.9 ? 0.78 : weather.multiScatterBoost));
+  const msExtinction = Math.max(0.15, Math.min(0.85, weather.multiScatterExtinction ?? 0.22));
+  const ambientGroundMult = Math.max(0.0, Math.min(0.85, weather.ambientGroundMultiplier ?? 0.38));
 
   const jitterMode = weather.marchJitter === false ? 0 : weather.marchJitter === "spatial" ? 2 : 1;
   const lPos = weather.lightningPosition ?? [0, 0, 0];
@@ -447,15 +508,15 @@ export function packCloudParameters(
     ],
     20
   );
-  // 6: wind_shear
-  data.set([wDir[0], wDir[1], weather.shapeShear ?? 420, weather.multiScatterBoost], 24);
-  // 7: lighting
+  // 6: wind_shear (w = energy-conserving MS scattering decay factor a)
+  data.set([wDir[0], wDir[1], weather.shapeShear ?? 520, msScattering], 24);
+  // 7: lighting (w = energy-conserving MS extinction decay factor b)
   data.set(
     [
       spec.sunLightSteps,
-      weather.selfShadowDistance ?? 1400,
+      weather.selfShadowDistance ?? 2600,
       weather.phaseG,
-      weather.silverLiningBoost,
+      msExtinction,
     ],
     28
   );
@@ -465,11 +526,11 @@ export function packCloudParameters(
   data.set([lx[0], lx[1], lx[2], ext0], 36);
   // 10: light_y
   data.set([ly[0], ly[1], ly[2], ext1], 40);
-  // 11: light_z
-  data.set([lz[0], lz[1], lz[2], weather.skyOcclusion ?? 0.85], 44);
-  // 12: cascade0_anchor
+  // 11: light_z (w = WickedEngine ambientGroundMultiplier)
+  data.set([lz[0], lz[1], lz[2], ambientGroundMult], 44);
+  // 12: cascade0_anchor (w = BSM extinction scale)
   data.set([c0[0], c0[1], c0[2], 1.0], 48);
-  // 13: cascade1_anchor
+  // 13: cascade1_anchor (w = groundBounceScale)
   data.set([c1[0], c1[1], c1[2], weather.groundBounceScale], 52);
   // 14: ambient_and_moon
   data.set([moonDir[0], moonDir[1], moonDir[2], moonInt], 56);

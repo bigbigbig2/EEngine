@@ -19,24 +19,24 @@ export const CAMERA_POSES: readonly CameraPose[] = [
     id: "pergola",
     key: "1",
     label: "观景柱廊",
-    position: [-8.5, Y + 2.4, 8.2],
-    target: [4.0, Y + 14.0, -90.0],
-    fov: 52
+    position: [-7.5, Y + 2.2, 8.0],
+    target: [5.5, Y + 5.5, -24.0],
+    fov: 54
   },
   {
     id: "vista",
     key: "2",
     label: "开阔海天",
-    position: [0.0, Y + 3.0, -9.2],
-    target: [0.0, Y + 32.0, -240.0],
+    position: [0.0, Y + 3.2, -9.5],
+    target: [0.0, Y + 22.0, -240.0],
     fov: 56
   },
   {
     id: "nightDeck",
     key: "3",
     label: "夜色露台",
-    position: [-9.2, Y + 2.3, 9.0],
-    target: [2.0, Y + 12.0, -80.0],
+    position: [-7.5, Y + 2.2, 8.2],
+    target: [2.5, Y + 7.5, -30.0],
     fov: 54
   }
 ];
@@ -93,12 +93,12 @@ export const MOOD_PRESETS: readonly MoodPreset[] = [
       windGust: 0.3,
       cloudsEnabled: true,
       cloudQuality: "balanced",
-      cloudCoverage: 0.55,
+      cloudCoverage: 0.56,
       cloudType: 0.62,
-      cirrusCoverage: 0.35,
-      cloudBaseAltitude: 1200,
-      cloudThickness: 2400,
-      cloudDensityScale: 0.068,
+      cirrusCoverage: 0.36,
+      cloudBaseAltitude: 1300,
+      cloudThickness: 2800,
+      cloudDensityScale: 0.060,
       lanternIntensity: 3.0
     }
   },
@@ -141,12 +141,12 @@ export const MOOD_PRESETS: readonly MoodPreset[] = [
       windGust: 0.22,
       cloudsEnabled: true,
       cloudQuality: "balanced",
-      cloudCoverage: 0.54,
-      cloudType: 0.65,
+      cloudCoverage: 0.52,
+      cloudType: 0.64,
       cirrusCoverage: 0.32,
-      cloudBaseAltitude: 1250,
-      cloudThickness: 2500,
-      cloudDensityScale: 0.072,
+      cloudBaseAltitude: 1400,
+      cloudThickness: 3000,
+      cloudDensityScale: 0.058,
       lanternIntensity: 0
     }
   },
@@ -191,12 +191,12 @@ export const MOOD_PRESETS: readonly MoodPreset[] = [
       windGust: 0.2,
       cloudsEnabled: true,
       cloudQuality: "balanced",
-      cloudCoverage: 0.48,
-      cloudType: 0.45,
-      cirrusCoverage: 0.34,
-      cloudBaseAltitude: 1350,
-      cloudThickness: 2000,
-      cloudDensityScale: 0.06,
+      cloudCoverage: 0.46,
+      cloudType: 0.48,
+      cirrusCoverage: 0.32,
+      cloudBaseAltitude: 1400,
+      cloudThickness: 2200,
+      cloudDensityScale: 0.050,
       lanternIntensity: 14.0
     }
   }

@@ -157,18 +157,18 @@ export function createHighlandSanctuaryWorld(): ShowcaseWorld {
   terrainMesh.updateMatrices();
   scene.add(terrainMesh);
 
-  // 2. Expansive Calm Reflective Horizon Ocean (16 km x 16 km)
-  const oceanMat = makeSolidMaterial("Horizon Ocean", [0.012, 0.026, 0.042], 0.045, 0.02);
+  // 2. Expansive Coastal Horizon Ocean (16 km x 16 km) with multi-octave wind swells & capillary ripples
+  const oceanMat = makePbrMaterial("Horizon Ocean", tex.oceanWater, [1.0, 1.0, 1.0], [260, 260], 1.0, 0.0);
   addBox(scene, unitBox, oceanMat, "Horizon Ocean", 0, LAKE_ELEVATION - 0.5, -5500, 16000, 1.0, 16000, false);
 
   // 3. Minimalist Architectural Cliffside Observatory (Tadao Ando style basalt + architectural concrete)
   const basaltMat = makePbrMaterial("Honed Basalt Deck", tex.basaltDeck, [0.82, 0.83, 0.85], [4, 4], 0.78, 0.0);
   const stoneMat = makePbrMaterial("Architectural Concrete", tex.graniteRock, [0.58, 0.59, 0.61], [2, 2], 0.86, 0.0);
   const bronzeMat = makeSolidMaterial("Anodized Dark Bronze", [0.06, 0.056, 0.052], 0.34, 0.88);
-  const poolMat = makeSolidMaterial("Infinity Reflecting Pool", [0.018, 0.024, 0.032], 0.04, 0.04);
+  const poolMat = makePbrMaterial("Infinity Reflecting Pool", tex.poolWater, [1.0, 1.0, 1.0], [4, 2], 1.0, 0.0);
 
-  // Cliff plinth & main terrace deck
-  addBox(scene, unitBox, stoneMat, "Cliff Plinth", 0, Y - 6.0, 0, 26, 12.0, 22, true);
+  // Cliff plinth & main terrace deck (plinth top sits cleanly beneath deck at Y - 0.25 to avoid coplanar z-fighting)
+  addBox(scene, unitBox, stoneMat, "Cliff Plinth", 0, Y - 6.25, 0, 26, 12.0, 22, true);
   addBox(scene, unitBox, basaltMat, "Main Terrace Deck", 0, Y - 0.25, 0, 24, 0.5, 20, true);
 
   // Shallow infinity reflecting pool on the forward edge (catches sky & cloud reflection up close)
@@ -288,7 +288,7 @@ export function createHighlandSanctuaryWorld(): ShowcaseWorld {
     env.setSkyLuminanceScale(state.skyLuminanceScale);
     env.aerialPerspectiveEnabled = true;
 
-    // Realistic atmospheric cloud scales (broad coherent cumulus decks instead of tiny cotton balls)
+    // W3-R WickedEngine + sebh energy-conserving dual-layer volumetric clouds
     env.weather.configure({
       enabled: state.cloudsEnabled,
       quality: state.cloudQuality,
@@ -298,13 +298,17 @@ export function createHighlandSanctuaryWorld(): ShowcaseWorld {
       cloudBaseAltitude: state.cloudBaseAltitude,
       cloudThickness: state.cloudThickness,
       densityScale: state.cloudDensityScale,
-      shapeScale: 9000,
-      detailScale: 1400,
-      erosionStrength: 0.52,
-      curlStrength: 0.28,
-      silverLiningBoost: 0.85,
-      multiScatterBoost: 1.18,
-      groundBounceScale: 0.26,
+      shapeScale: 3400,
+      detailScale: 620,
+      erosionStrength: 0.68,
+      curlStrength: 0.48,
+      phaseG: 0.76,
+      silverLiningBoost: 0.0,
+      multiScatterBoost: 0.78,
+      multiScatterExtinction: 0.22,
+      ambientGroundMultiplier: 0.38,
+      groundBounceScale: 1.0,
+      selfShadowDistance: 2800,
       weatherTileMeters: 38000
     });
 
@@ -340,7 +344,7 @@ export function createHighlandSanctuaryWorld(): ShowcaseWorld {
         BASE_OZONE[1] * state.ozoneScale,
         BASE_OZONE[2] * state.ozoneScale
       ],
-      groundAlbedo: [0.06, 0.08, 0.11]
+      groundAlbedo: [0.09, 0.11, 0.13]
     });
 
     const mAz = (state.moonAzimuthDeg * Math.PI) / 180;

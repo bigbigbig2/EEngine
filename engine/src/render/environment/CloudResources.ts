@@ -1,8 +1,11 @@
 /**
- * World-scoped W3 CloudResources owner:
- * - Lazy GPU Compute noise baking (< 15 ms cold start, 0 static binary fetches):
- *   128^3 RGBA8 BaseShape + mips, 32^3 RGBA8 DetailErosion + mips, 128^2 RGBA8 Curl, 512^2 RGBA8 WeatherMap
- * - 2-Cascade rgba16float Beer Shadow Map (2 x 256^2 = 1.00 MiB) with light-plane texel snapping
+ * World-scoped W3-R CloudResources owner:
+ * - Lazy GPU Compute noise baking (WickedEngine + sebh/TileableVolumeNoise, 0 static binary fetches):
+ *   128^3 RGBA8 BaseShape + 8 mips, 32^3 RGBA8 DetailErosion + 6 mips,
+ *   128^2 RGBA8 3-channel Curl, 512^2 RGBA8 dual-layer WeatherMap
+ * - 2-Cascade rgba16float 3-Channel Beer Shadow Map (2 x 256^2 = 1.00 MiB) ported from
+ *   WickedEngine volumetricCloud_shadow_renderCS.hlsl (angle-adaptive 18-28 steps,
+ *   frontDepthKm / meanExtinction / maxOpticalDepth, alternating cascade refresh on wind drift)
  * - Strictly 0 VRAM allocated when clouds are disabled (Anchor A5)
  */
 import { beginNativeComputePass, recordNativeFact } from "../../devtools/NativeScopes.js";
@@ -27,6 +30,8 @@ import {
 } from "./PhysicalEnvironmentState.js";
 import { packCloudParameters, resolveCloudGridSpec } from "./PhysicalWeather.js";
 
+const STAGE_COMPUTE = 4;
+
 export interface CloudSelection {
   readonly parameters: GPUBuffer;
   readonly sunlight: readonly number[];
@@ -44,7 +49,7 @@ export interface CloudSelection {
   readonly historyKey: string;
   readonly revision: number;
   readonly viewDivisor: 2 | 4;
-  readonly viewPhaseStride: 2 | 4;
+  readonly viewPhaseStride: 1 | 2 | 4;
   readonly irradiance: GPUTextureView;
   readonly windAdvectXZ: readonly [number, number];
 }
@@ -72,6 +77,11 @@ export function cloudLayoutEntries(
     { binding: first + 4, visibility: stage, texture: { sampleType: "float", viewDimension: "2d" } },
     { binding: first + 5, visibility: stage, sampler: { type: "filtering" } },
     { binding: first + 6, visibility: stage, texture: { sampleType: "float", viewDimension: "2d" } },
+    {
+      binding: first + 7,
+      visibility: stage,
+      texture: { sampleType: "float", viewDimension: "2d-array" },
+    },
   ];
 }
 
@@ -94,6 +104,7 @@ export function cloudEntries(
     { binding: first + 4, resource: selection.curl },
     { binding: first + 5, resource: selection.sampler },
     { binding: first + 6, resource: selection.irradiance },
+    { binding: first + 7, resource: selection.bsm },
   ];
 }
 
@@ -111,6 +122,7 @@ interface CloudNoiseSet {
 
 interface BsmSet {
   key: string;
+  staticKey: string;
   selection: CloudSelection;
   parameters: GPUBuffer;
   bsmTexture: GPUTexture;
@@ -123,8 +135,14 @@ const BSM_RES = 256;
 const BSM_CASCADES = 2;
 const BSM_EXTENTS: readonly [number, number] = [14000, 65000];
 
+// WickedEngine volumetricCloud_shadow_renderCS.hlsl port:
+// Angle-adaptive 18-28 step Beer Shadow Map outputting (frontDepthKm, meanExtinction, maxOpticalDepth, coverage).
 const CLOUD_BSM_COMPUTE_WGSL = /* wgsl */ `
 ${CLOUD_TYPES_WGSL}
+struct BsmDispatchInfo {
+  // x: base_cascade (0 or 1), y: cascade_count (1 or 2), z..w: reserved
+  info: vec4u,
+};
 @group(0) @binding(0) var<uniform> cloud_parameters: CloudParameters;
 @group(0) @binding(1) var cloud_weather: texture_2d<f32>;
 @group(0) @binding(2) var cloud_shape: texture_3d<f32>;
@@ -132,27 +150,33 @@ ${CLOUD_TYPES_WGSL}
 @group(0) @binding(4) var cloud_curl: texture_2d<f32>;
 @group(0) @binding(5) var cloud_sampler: sampler;
 @group(0) @binding(6) var output_bsm: texture_storage_2d_array<rgba16float, write>;
+@group(0) @binding(7) var<uniform> bsm_dispatch: BsmDispatchInfo;
 ${CLOUD_DENSITY_WGSL}
 
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) id: vec3u) {
   let dims = textureDimensions(output_bsm);
-  if (any(id.xy >= dims) || id.z >= 2u) {
+  if (any(id.xy >= dims) || id.z >= bsm_dispatch.info.y) {
     return;
   }
-  let p = cloud_parameters;
-  if (p.control.x <= 0.0 || p.control.y <= 1e-4) {
-    textureStore(output_bsm, vec2i(id.xy), i32(id.z), vec4f(0.0));
+  let cascade = bsm_dispatch.info.x + id.z;
+  if (cascade >= 2u) {
     return;
   }
 
-  let anchor = select(p.cascade0_anchor.xyz, p.cascade1_anchor.xyz, id.z > 0u);
-  let extent = select(p.light_x.w, p.light_y.w, id.z > 0u);
+  let p = cloud_parameters;
+  if (p.control.x <= 0.0 || p.control.y <= 1e-4) {
+    textureStore(output_bsm, vec2i(id.xy), i32(cascade), vec4f(0.0));
+    return;
+  }
+
+  let anchor = select(p.cascade0_anchor.xyz, p.cascade1_anchor.xyz, cascade > 0u);
+  let extent = select(p.light_x.w, p.light_y.w, cascade > 0u);
   let uv = (vec2f(id.xy) + 0.5) / vec2f(dims) * 2.0 - 1.0;
   let world_m = anchor + (p.light_x.xyz * uv.x + p.light_y.xyz * uv.y) * extent;
   let sun_dir = normalize(p.sun_scattering.xyz);
 
-  // Project point along sun ray to top of cloud shell and march down to cloud base (12 detail-free steps).
+  // Project point along sun ray to cloud-top sphere and march downward along -sun_dir.
   let planet_pt = world_m + vec3f(0.0, CLOUD_PLANET_RADIUS_M, 0.0);
   let r_top = CLOUD_PLANET_RADIUS_M + p.shell_and_cirrus.y;
   let r_base = CLOUD_PLANET_RADIUS_M + p.shell_and_cirrus.x;
@@ -160,39 +184,47 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let origin = planet_pt + sun_dir * max(0.0, to_top);
   let march_dir = -sun_dir;
   let hit_base = cloud_sphere(origin, march_dir, r_base).x;
-  let span = clamp(hit_base, 0.0, 22000.0);
+  let span = clamp(hit_base, 0.0, 26000.0);
   if (span <= 1.0) {
-    textureStore(output_bsm, vec2i(id.xy), i32(id.z), vec4f(0.0));
+    textureStore(output_bsm, vec2i(id.xy), i32(cascade), vec4f(0.0));
     return;
   }
 
-  const steps: u32 = 12u;
-  let ds = span / f32(steps);
-  let shape_mip = select(0.5, 1.5, id.z > 0u);
-  var tau = 0.0;
-  var entry_km = span * 0.001;
+  // WickedEngine volumetricCloud_shadow_renderCS.hlsl: angle-adaptive sample count (28 grazing -> 18 zenith)
+  let ndotl = clamp(sun_dir.y, 0.0, 1.0);
+  let sample_count = u32(round(mix(28.0, 18.0, ndotl)));
+  let ds = span / f32(sample_count);
+  let shape_mip = select(0.5, 1.5, cascade > 0u);
+
+  var front_depth_m = span;
   var hit = false;
+  var ext_accum = 0.0;
+  var ext_hit_count = 0.0;
+  var max_optical_depth = 0.0;
   var cov_max = 0.0;
 
-  for (var i = 0u; i < steps; i++) {
+  for (var i = 0u; i < sample_count; i++) {
     let t = (f32(i) + 0.5) * ds;
     let s = cloud_sample_density(origin + march_dir * t, shape_mip, 4.0, false);
     if (s.density > 1e-5) {
       if (!hit) {
-        entry_km = t * 0.001;
+        front_depth_m = t;
         hit = true;
       }
-      tau += s.density * ds;
+      ext_accum += s.density;
+      ext_hit_count += 1.0;
+      max_optical_depth += s.density * ds;
       cov_max = max(cov_max, s.coverage);
     }
   }
 
-  let mean_ext = select(0.0, tau / max(span, 1.0), hit);
+  let front_depth_km = select(span * 0.001, front_depth_m * 0.001, hit);
+  let mean_extinction = select(0.0, ext_accum / max(ext_hit_count, 1.0), hit);
   textureStore(
     output_bsm,
     vec2i(id.xy),
-    i32(id.z),
-    vec4f(min(tau, 64.0), entry_km, mean_ext, cov_max)
+    i32(cascade),
+    vec4f(front_depth_km, mean_extinction, min(max_optical_depth, 64.0), cov_max)
   );
 }
 `;
@@ -204,7 +236,9 @@ function mip3dBytes(w: number, h: number, d: number, bpp: number): number {
   let cd = d;
   while (true) {
     total += cw * ch * cd * bpp;
-    if (cw === 1 && ch === 1 && cd === 1) break;
+    if (cw === 1 && ch === 1 && cd === 1) {
+      break;
+    }
     cw = Math.max(1, cw >> 1);
     ch = Math.max(1, ch >> 1);
     cd = Math.max(1, cd >> 1);
@@ -229,6 +263,8 @@ export class CloudResources {
   private bakeWeatherPipe: PreparedComputePipeline | null = null;
   private mip3dPipe: PreparedComputePipeline | null = null;
   private bsmPipe: PreparedComputePipeline | null = null;
+  private bsmBindGroupLayout: GPUBindGroupLayout | null = null;
+  private bsmAlternateParity = 0;
 
   private active: BsmSet[] = [];
   private pending: BsmSet[] = [];
@@ -308,7 +344,9 @@ export class CloudResources {
   }
 
   private ensurePipelines(): void {
-    if (this.bsmPipe !== null) return;
+    if (this.bsmPipe !== null) {
+      return;
+    }
     this.bakeBasePipe = new PreparedComputePipeline(this.device, {
       label: "Cloud/BakeBaseShape128",
       layout: "auto",
@@ -349,9 +387,26 @@ export class CloudResources {
         entryPoint: "main",
       },
     });
+    this.bsmBindGroupLayout = this.device.createBindGroupLayout({
+      label: "Cloud/BSM2Cascade Layout",
+      entries: [
+        { binding: 0, visibility: STAGE_COMPUTE, buffer: { type: "uniform" } },
+        { binding: 1, visibility: STAGE_COMPUTE, texture: { sampleType: "float", viewDimension: "2d" } },
+        { binding: 2, visibility: STAGE_COMPUTE, texture: { sampleType: "float", viewDimension: "3d" } },
+        { binding: 3, visibility: STAGE_COMPUTE, texture: { sampleType: "float", viewDimension: "3d" } },
+        { binding: 4, visibility: STAGE_COMPUTE, texture: { sampleType: "float", viewDimension: "2d" } },
+        { binding: 5, visibility: STAGE_COMPUTE, sampler: { type: "filtering" } },
+        {
+          binding: 6,
+          visibility: STAGE_COMPUTE,
+          storageTexture: { access: "write-only", format: "rgba16float", viewDimension: "2d-array" },
+        },
+        { binding: 7, visibility: STAGE_COMPUTE, buffer: { type: "uniform" } },
+      ],
+    });
     this.bsmPipe = new PreparedComputePipeline(this.device, {
       label: "Cloud/BSM2Cascade",
-      layout: "auto",
+      layout: this.device.createPipelineLayout({ bindGroupLayouts: [this.bsmBindGroupLayout] }),
       compute: {
         module: this.device.createShaderModule({ code: CLOUD_BSM_COMPUTE_WGSL }),
         entryPoint: "main",
@@ -360,7 +415,9 @@ export class CloudResources {
   }
 
   async prepare(): Promise<void> {
-    if (this.destroyed) return;
+    if (this.destroyed) {
+      return;
+    }
     this.ensurePipelines();
     await Promise.all([
       this.bakeBasePipe!.prepare(),
@@ -379,7 +436,9 @@ export class CloudResources {
   }
 
   private async bakeNoiseTextures(): Promise<void> {
-    if (this.destroyed || this.noiseBaked) return;
+    if (this.destroyed || this.noiseBaked) {
+      return;
+    }
     const t0 = performance.now();
 
     const baseMips = 8; // 128 -> 1
@@ -547,7 +606,9 @@ export class CloudResources {
     windField?: GlobalWindField
   ): CloudSelection | null {
     const weather = snapshot.weather;
-    if (!weather || !weather.enabled) return null;
+    if (!weather || !weather.enabled) {
+      return null;
+    }
     if (this.destroyed || !this.noiseSet) {
       throw new Error("Cloud selection requires prepared live CloudResources");
     }
@@ -605,10 +666,8 @@ export class CloudResources {
     const optical = resolveAtmosphereOpticalProfile(snapshot);
     const celestial = snapshot.celestial;
 
-    const key = JSON.stringify([
+    const staticKey = JSON.stringify([
       weather.revision,
-      qAdvX,
-      qAdvZ,
       c0Anchor,
       c1Anchor,
       snapshot.sunDirectionWorld,
@@ -620,17 +679,25 @@ export class CloudResources {
       snapshot.skyLuminanceScale,
       snapshot.worldToUnit,
     ]);
+    const key = `${staticKey}|${qAdvX},${qAdvZ}`;
 
     const existing = [...this.pending, ...this.active].find((s) => s.key === key);
     if (existing) {
       recordNativeFact(command.gpu_encoder, "weather.solarUpdated", 0);
-      if (!this.pending.includes(existing)) this.pending.push(existing);
+      if (!this.pending.includes(existing)) {
+        this.pending.push(existing);
+      }
       return existing.selection;
     }
 
     if (this.pending.length >= 8) {
       throw new RangeError("Cloud batch exceeds bounded active scopes");
     }
+
+    // Check if an active set has identical static parameters (only wind drifted) -> alternate cascade update!
+    const prevSameStatic = !weather.field
+      ? this.active.find((s) => s.staticKey === staticKey && s.authoredWeatherTex === null)
+      : undefined;
 
     const data = packCloudParameters(
       weather,
@@ -675,7 +742,11 @@ export class CloudResources {
         label: "Cloud/BSM 2x256^2 RGBA16F",
         size: [BSM_RES, BSM_RES, BSM_CASCADES],
         format: "rgba16float",
-        usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
+        usage:
+          GPUTextureUsage.STORAGE_BINDING |
+          GPUTextureUsage.TEXTURE_BINDING |
+          GPUTextureUsage.COPY_SRC |
+          GPUTextureUsage.COPY_DST,
       });
     }
     command.writeBuffer(parameters, 0, data.buffer, 0, data.byteLength);
@@ -731,6 +802,7 @@ export class CloudResources {
 
     const set: BsmSet = {
       key,
+      staticKey,
       selection,
       parameters,
       bsmTexture,
@@ -741,13 +813,33 @@ export class CloudResources {
     this.bySelection.set(selection, set);
     this.pending.push(set);
 
+    // Alternating single-cascade refresh on wind-only drift; full 2-cascade update on sun/weather/cut changes.
+    let baseCascade = 0;
+    let cascadeCount = BSM_CASCADES;
+    if (prevSameStatic && prevSameStatic.bsmTexture !== bsmTexture) {
+      baseCascade = this.bsmAlternateParity & 1;
+      this.bsmAlternateParity ^= 1;
+      cascadeCount = 1;
+      const keepCascade = 1 - baseCascade;
+      command.gpu_encoder.copyTextureToTexture(
+        { texture: prevSameStatic.bsmTexture, origin: [0, 0, keepCascade] },
+        { texture: bsmTexture, origin: [0, 0, keepCascade] },
+        [BSM_RES, BSM_RES, 1]
+      );
+    }
+
+    const dispatchInfo = command.allocateTransientBufferAndLoad(
+      new Uint32Array([baseCascade, cascadeCount, 0, 0]).buffer,
+      GPUBufferUsage.UNIFORM
+    );
+
     const bsmPipe = this.bsmPipe!.requirePrepared();
     const pass = beginNativeComputePass(command, 255, { label: "Cloud/BSM 2-Cascade" });
     pass.setPipeline(bsmPipe);
     pass.setBindGroup(
       0,
       this.device.createBindGroup({
-        layout: bsmPipe.getBindGroupLayout(0),
+        layout: this.bsmBindGroupLayout!,
         entries: [
           { binding: 0, resource: { buffer: parameters } },
           { binding: 1, resource: weatherView },
@@ -756,10 +848,11 @@ export class CloudResources {
           { binding: 4, resource: this.noiseSet.curlNoiseView },
           { binding: 5, resource: this.sampler },
           { binding: 6, resource: bsmView },
+          { binding: 7, resource: { buffer: dispatchInfo } },
         ],
       })
     );
-    pass.dispatchWorkgroups(BSM_RES / 8, BSM_RES / 8, BSM_CASCADES);
+    pass.dispatchWorkgroups(BSM_RES / 8, BSM_RES / 8, cascadeCount);
     pass.end();
     recordNativeFact(command.gpu_encoder, "weather.solarUpdated", 1);
 
@@ -768,24 +861,34 @@ export class CloudResources {
 
   retain(selection: CloudSelection): void {
     const set = this.bySelection.get(selection);
-    if (!set || this.destroyed) throw new Error("Cannot retain unknown cloud selection");
+    if (!set || this.destroyed) {
+      throw new Error("Cannot retain unknown cloud selection");
+    }
     set.holds++;
   }
 
   releaseSelection(selection: CloudSelection, done: Promise<unknown> = Promise.resolve()): void {
     const set = this.bySelection.get(selection);
-    if (!set || set.holds === 0) return;
+    if (!set || set.holds === 0) {
+      return;
+    }
     set.holds--;
     this.lastUse.set(set, done);
-    if (!this.active.includes(set) && !this.pending.includes(set)) this.retire(set, done);
+    if (!this.active.includes(set) && !this.pending.includes(set)) {
+      this.retire(set, done);
+    }
   }
 
   commit(done: Promise<unknown> = Promise.resolve()): void {
     const next = this.pending;
     this.pending = [];
-    for (const set of next) this.lastUse.set(set, done);
+    for (const set of next) {
+      this.lastUse.set(set, done);
+    }
     for (const set of this.active) {
-      if (!next.includes(set)) this.retire(set, done);
+      if (!next.includes(set)) {
+        this.retire(set, done);
+      }
     }
     this.active = next;
   }
@@ -794,16 +897,22 @@ export class CloudResources {
     const stale = this.pending;
     this.pending = [];
     for (const set of stale) {
-      if (!this.active.includes(set)) this.retire(set, Promise.resolve());
+      if (!this.active.includes(set)) {
+        this.retire(set, Promise.resolve());
+      }
     }
   }
 
   private retire(set: BsmSet, done: Promise<unknown>): void {
-    if (set.holds > 0 || this.retired.has(set)) return;
+    if (set.holds > 0 || this.retired.has(set)) {
+      return;
+    }
     this.retired.add(set);
     const finish = () => {
       this.retired.delete(set);
-      if (set.holds > 0) return;
+      if (set.holds > 0) {
+        return;
+      }
       if (!this.destroyed && set.reusable && this.pool.length < 4) {
         this.pool.push(set);
       } else {
@@ -870,7 +979,9 @@ export class CloudResources {
     this.pending = [];
     this.retired.clear();
     this.pool.length = 0;
-    for (const set of all) this.disposeSet(set);
+    for (const set of all) {
+      this.disposeSet(set);
+    }
     if (this.noiseSet) {
       this.noiseSet.baseShape.destroy();
       this.noiseSet.detailErosion.destroy();

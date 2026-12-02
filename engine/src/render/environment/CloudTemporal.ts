@@ -1,5 +1,6 @@
 /**
- * View-local W3 temporal cloud history owner (ping-pong radiance+T and depth metadata).
+ * View-local W3-R temporal cloud history owner (ping-pong radiance+T and depth metadata).
+ * Supports full-rate (stride=1 for quality) and 2x2 / 4x4 Bayer interleaving (balanced / performance).
  * Strictly advances roles only on submitted command buffers; releases to 0 B when disabled.
  */
 import { recordNativeFact } from "../../devtools/NativeScopes.js";
@@ -18,7 +19,7 @@ export interface CloudTemporalFrame {
   readonly previousCamera: GPUBuffer;
   readonly settings: GPUBuffer;
   readonly phase: number;
-  readonly stride: 2 | 4;
+  readonly stride: 1 | 2 | 4;
   readonly valid: boolean;
 }
 
@@ -39,14 +40,20 @@ export class CloudTemporal {
   constructor(private readonly device: GPUDevice) {}
 
   get allocatedBytes(): number {
-    if (this.radianceRoles.length === 0) return 0;
+    if (this.radianceRoles.length === 0) {
+      return 0;
+    }
     // 2x radiance rgba16float + 2x depth rgba16float + camera uniform
     return this.width * this.height * 8 * 4 + (this.camera?.size ?? 0);
   }
 
   allocate(width: number, height: number, cameraBytes: number): void {
-    if (this.radianceRoles.length > 0 && this.width === width && this.height === height) return;
-    if (this.radianceRoles.length > 0) this.release(Promise.resolve());
+    if (this.radianceRoles.length > 0 && this.width === width && this.height === height) {
+      return;
+    }
+    if (this.radianceRoles.length > 0) {
+      this.release(Promise.resolve());
+    }
     const usage =
       GPUTextureUsage.TEXTURE_BINDING |
       GPUTextureUsage.STORAGE_BINDING |
@@ -91,15 +98,21 @@ export class CloudTemporal {
     time: number,
     key: string,
     reset: boolean,
-    stride: 2 | 4 = 2,
-    windAdvectXZ: readonly [number, number] = [0, 0]
+    stride: 1 | 2 | 4 = 2,
+    windAdvectXZ: readonly [number, number] = [0, 0],
+    hzbMip = -1
   ): CloudTemporalFrame {
-    if (this.pending) throw new Error("CloudTemporal already staged");
+    if (this.pending) {
+      throw new Error("CloudTemporal already staged");
+    }
     const phase =
-      stride === 4
-        ? BAYER_4X4_ORDER[this.step % 16]!
-        : BAYER_2X2_ORDER[this.step % 4]!;
-    const valid = this.valid && !reset && key === this.key && time >= this.time && time - this.time <= 1.0;
+      stride === 1
+        ? 0
+        : stride === 4
+          ? BAYER_4X4_ORDER[this.step % 16]!
+          : BAYER_2X2_ORDER[this.step % 4]!;
+    const valid =
+      this.valid && !reset && key === this.key && time >= this.time && time - this.time <= 1.0;
     const deltaWindX = valid ? windAdvectXZ[0] - this.prevWindAdvect[0] : 0;
     const deltaWindZ = valid ? windAdvectXZ[1] - this.prevWindAdvect[1] : 0;
 
@@ -108,7 +121,7 @@ export class CloudTemporal {
 
     // 32-byte uniform (2 vec4f):
     // [0]: x = valid ? (1 + cycle) : 0, y = phase, z = stride, w = step % 64
-    // [1]: x = deltaWindX, y = deltaWindZ, z = time - prevTime, w = 0
+    // [1]: x = deltaWindX, y = deltaWindZ, z = dt, w = hzbMip (< 0 disables HZB path)
     const cycle = valid ? 1 + (Math.floor(this.step / (stride * stride)) % 4096) : 0;
     const settingsData = new Float32Array([
       cycle,
@@ -118,7 +131,7 @@ export class CloudTemporal {
       deltaWindX,
       deltaWindZ,
       valid ? time - this.time : 0,
-      0,
+      hzbMip,
     ]);
     const settings = command.allocateTransientBufferAndLoad(
       settingsData.buffer,

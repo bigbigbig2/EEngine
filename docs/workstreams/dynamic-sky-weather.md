@@ -37,22 +37,23 @@ verifies:
 
 ## 状态（2026-12-02）
 
-- **当前阶段：W1–W3 忠实移植返工期——`W1-R` 与 `W2-R` 均已全量闭合验收通过；停在 `W2-R` 出口等待用户目视复检双场景对比图并授权开工 `W3-R`（体积云忠实移植与重写）。**
-- **`W2-R` 关键实测闭环（NVIDIA Turing + Chrome 158，数据与双场景 1080p 对比图见 `.local/validation/dynamic-sky-weather/w2-r/`）**：
-  - 上游固定与入账：`godotengine/godot`（`40be60ed`, MIT，`volumetric_fog_process.glsl` / `volumetric_fog.glsl`）+ `turanszkij/WickedEngine`（`accaa68f`, MIT，`fogHF.hlsli` / `lightShaftsCS.hlsl`）已落盘 `engine/src/render/assets/fog/{LICENSE, LICENSE-WickedEngine.txt, source.json}` 并登记至 [来源账本](../porting/renderer.md)；
-  - 核心忠实移植与架构修复：① 移植 Godot 4 16 帧 3D Halton + 整数 `hash3f`（`0x45d9f3bu`）、**重投影先行失配关抖动**（平移/旋转新露边界自动 `jitter = 0`，0 边缘闪烁）、`NaN/Inf` 清洗与 `Integrate` 内置 0 额外显存 5-tap XY 空间去噪；② 移除 64 光源暴力上限，直接对接 `LocalLightWorkGenerator` 3D Cluster `SPARSE` 分块（`mode == 2`）并修复 `LOCAL_LIGHT_MEDIA_OCCUPANCY_WGSL` 全 `(tilesX × tilesY × 24)` 覆盖，64 局部光源实测 **`0.1537 ms` vs `1.2898 ms`（提速 `8.39×`，照明相对误差 `0.000%`）**；③ 移植 WickedEngine `startDistance` / `maxOpacity` / `inscatterColor` / 能量守恒 `inscatterExponent` 与远景 3-tap BSM 阴影（含多散射底噪与精确上半球 `1/2π * sky_luminance_scale` 间接天光），并将 Froxel / 解析高度雾 / `AerialPerspective` / `native_transparency` 四处交界统一到精确射线距离 **`froxel_far / cos_view`**，根治 60°/91° 画面四角 A3 双倍计雾（中心与四角交界跳变 `≤ 0.00011`、305 m 误差 **`≤ 0.257%`**、295 m Aerial 严格归零）；④ `FrameProgramLowering` 将 `LightShafts` 调至 `Cloud` 之后并接入 `cloud_luminance.a` 透射率、升级为 48-tap IGN 径向模糊 + `EnvironmentResolvePass` 4-tap 天空掩码双边上采样；⑤ 修复 `VSM/media_receivers` 对墙体后方被遮挡雾体素的 Reverse-Z 深度剔除，根治 Sponza 开启体积雾阴影时 VSM 页池过载导致的 `vsmValid = false`；
-  - 精度、回归与真 GPU Timestamp：5 个点名合同单测 **32/32** 全绿，修改文件 `style-guard` **0 新告警**；`volumetric-fog-w2` 反缩水 **13/13 门禁**全绿（Balanced `160×90×64` Froxel 真 GPU **`0.3447 ms`** ≤ `1.0 ms`，`1080p→480×270` 48-tap `LightShafts` **`0.0773 ms`** ≤ `0.25 ms`）；7 项串行回归真 GPU Oracle（`fog-m4-renderer`、`gi-surface-cache`、`transparency-m2-renderer`、`atmosphere-hillaire`、`environment-m1-renderer`、`local-light-work`、`multi-view`）全绿，0 WebGPU 错误；
-  - 1080p 双场景前后目视对比（`.local/validation/dynamic-sky-weather/w2-r/`，0 控制台/GPU 错）：① `sky-weather-showcase`（137–145 FPS，清晨/晴空/月夜，远景雾带丝滑金暖无黑带与四角接缝）；② `sponza`（`view-settled` + `vsmValid: true`，二层廊柱同镜头关闭 vs 开启对比清晰呈现穿拱金色 VSM 体积光柱与冷暗阴影廊顶分离，柱体边缘无光晕渗色）。
+- **当前阶段：Phase 1 忠实移植返工期全部完成——`W1-R`、`W2-R` 与 `W3-R` 均已全量闭合验收通过；停在 `W3-R` 出口等待用户目视复检双场景前后对比图并授权开工 `W4`（统一天气状态机与综合展示验收）。**
+- **`W3-R` 关键实测闭环（NVIDIA Turing + Chrome 158，数据与 1080p 双场景对比图见 `.local/validation/dynamic-sky-weather/w3-r/`）**：
+  - 上游固定与入账：`turanszkij/WickedEngine`（`accaa68f`, MIT）+ `sebh/TileableVolumeNoise`（`1f879a26`, MIT）+ `takram-design-engineering/three-geospatial`（`b012ad06`, MIT）纯文本许可与清单已落盘 `engine/src/render/assets/clouds/{LICENSE-WickedEngine.txt, LICENSE-TileableVolumeNoise.txt, LICENSE-Takram.txt, source.json}`（绝不恢复旧二进制云资产）并登记至 [来源账本](../porting/renderer.md)；
+  - 核心忠实移植与重写：① `cloud_noise.ts` 完整移植 `sebh` 正模 3D 平铺 + WickedEngine 7-oct Perlin-Worley / 3×Worley / 零偏 3 通道 Curl / `totalSize=3` 双层天气图（删除 `[0.50, 0.96]` 截断，3D 边界接缝 `0.0181/0.0714` 与内部一致，冷烘焙真 GPU **`10.77 ms`**）；② `clouds.ts` + `CloudResources.ts` 完整移植 WickedEngine 双层云（积云 + 高空卷云）、正向凸包 Worley 菜花侵蚀、4 阶能量守恒多散射（`msScattering ≤ 0.82`、主阶 HG-Draine、删除非守恒 `silver_boost` 与 `*2.8/*1.45` 暴力提亮）、近表首步细节自阴影 + 2-Cascade 3 通道 BSM 宏阴影（`0.374 ms` 全量 / `0.225 ms` 交替，驱动 Froxel 云隙光对比 **`29.12×`**）、`VolumetricGroundContribution`、`SkyIrradiance/(2π)` 与独立轻量 `CLOUD_IBL_WGSL`；③ `CloudView.ts` + `CloudTemporal.ts` + `EnvironmentResolvePass.ts` 接入 Reverse-Z 单次 HZB 深度早退（删除嵌套全分辨率循环，75% 遮挡实测提速 **`2.23×`**）、移植 Takram 5-tap Catmull-Rom + 3×3 方差 `clipAABB` + `getClosestFragment` + 4 通道云深度、紧凑分配渲染缓冲彻底修复 `balanced == quality` 显存 bug、移植 WickedEngine 高斯深度双边上采样；④ `sky-weather-showcase` 升级多倍频真实波纹海洋/水池、修复 `OrbitControls.maxPolarAngle` 视角仰望截断与 `Cliff Plinth` 平台共面 Z-fighting；
+  - 真 GPU Timestamp、显存与回归：4 个点名合同单测 **21/21** 全绿，`style-guard` **0 finding**；`volumetric-clouds-w3` 反缩水 GPU Oracle 全绿（1080p 真 GPU Timestamp：`performance` **`0.2582 ms` / `17.80 MiB`**、`balanced` **`0.6578 ms` / `31.15 MiB`**、`quality` **`1.6797 ms` / `37.08 MiB`**、A5 全关严格 **`0 B`**，12 帧急转棋盘比 `0.0722`）；5 项串行集成回归 GPU Oracle（`volumetric-fog-w2`、`atmosphere-hillaire`、`environment-m1-renderer`、`weather-m3-renderer`、`multi-view`）全绿，0 WebGPU 错误；
+  - 1080p 双场景目视对比（`.local/validation/dynamic-sky-weather/w3-r/`，0 控制台/GPU 错）：① `sky-weather-showcase`（133–145 FPS，`01-dawn-pergola`、`02-clear-vista`、`03-dawn-vista`、`04-night-deck`：晴空蓬松立体白昼菜花积云、清晨柱廊与玄武岩地板金色光影、月夜繁星流云与真实波纹海面）；② `sponza`（`view-settled` + `vsmValid: true`，`05-sponza-clouds-skyline` 与 `06-sponza-clouds-courtyard`：建筑屋檐与细长铁矛对高亮积云与卷云遮挡锐利无渗色）。
+- **`W2-R` 已闭合留档**（提交 `2e60520c`，数据见 `.local/validation/dynamic-sky-weather/w2-r/`）：Godot 4 Froxel（Balanced **`0.3447 ms`**、64 光源 SPARSE 提速 **`8.39×`**、4 角 A3 误差 ≤ `0.257%`）+ WickedEngine 高度雾与 48-tap 云透射光束（**`0.0773 ms`**）+ Sponza VSM 廊柱光柱实景通过。
 - **`W1-R` 已闭合留档**（提交 `8e04347b`，数据见 `.local/validation/dynamic-sky-weather/w1-r/`）：Transmittance ≤ `0.84%`、SkyView ≤ `2.34%`、近景 Aerial `50 m–2 km` ≤ `0.32%`、物理月光 ≤ `4.73%`、稳态 **`0.0369 ms`**。
 - **返工准备与环境基线**：
   - 5 个 MIT 上游参考源码就位于 `.local/porting-refs/`（不入库）；旧 `examples/modules/sky-clouds` 已于准备提交 `27ef0430` 彻底删除；返工前基线留档于 `.local/validation/dynamic-sky-weather/baseline-before-rework/`；
   - 本 worktree（`d:\shu\engine-dynamic-sky-weather`）已在 `.local/` 挂接主仓库的 `extreme-web-asset`（Spark 评估内核）与已 cook 的 `assets/sponza` 供真 GPU 回归与双场景实景验收。
 - **已定全气象范围与执行拓扑（2026-12-02 修订）**：
   - 路线：**方案 A（RDR2 + MSFS/UE5 屏幕空间轻量化物理闭环）**，支持高于云底的雪山/高楼遮挡与海拔变化，放弃穿云；
-  - **严格串行返工 + 后续拓扑**：`W1-R（已闭合） → W2-R（已闭合） → W3-R（下一可授权） → W4`，之后 **`W5（降水+遮挡图）` 与 `W6（闪电+曝光保护）` 并列解锁**，`W7（地表潮湿/积雪）` 依赖 `W5`；每张返工卡出口均须提供真 GPU Timestamp、上游/数值对照及前后对比图由用户肉眼复检后再进下一卡；
+  - **严格串行返工 + 后续拓扑**：`W1-R（已闭合） → W2-R（已闭合） → W3-R（已闭合） → W4（下一可授权）`，之后 **`W5（降水+遮挡图）` 与 `W6（闪电+曝光保护）` 并列解锁**，`W7（地表潮湿/积雪）` 依赖 `W5`；
   - **明确不做**：人工太阳/月亮光晕（22° 冰晶晕、附加镜头眩光）与彩虹（仅保留物理大气与 HG-Draine 自然 Mie 散射）；所有 Phase 2/3 特性关闭时保证 0 Pass / 0 显存 / 0 税。
-- **下一可授权模块**：**W3-R · 体积云忠实移植与重写（WickedEngine 11 Shader + sebh Noise + Takram Resolve）**（待用户复检 `W2-R` 结果后授权开工）。
-- **阻塞项**：无技术阻塞；按协作纪律停在 `W2-R` 出口等待下一模块授权。
+- **下一可授权模块**：**W4 · 统一天气状态机与综合展示验收（`WeatherController`）**（待用户复检 `W3-R` 双场景对比图后授权开工）。
+- **阻塞项**：无技术阻塞；按协作纪律停在 `W3-R` 出口等待下一模块授权。
 
 ## 模块表
 
@@ -62,9 +63,9 @@ verifies:
 | **Phase 1 · W2（初版）**<br>三段统一雾、光束、`GlobalWindField` | W1 | 完成了 `GlobalWindField` 落地与退役 `WeatherEndpoints`/`CloudDemand`，但雾/光束着色器为手写极简版 | 已被 **[W2-R 卡](#w2-r三段统一雾与太阳光束忠实移植godot-4--wickedengine)** 返工取代 | `.local/validation/dynamic-sky-weather/w2/` | `130572f1` |
 | **Phase 1 · W3（初版）**<br>体积云与 2D 卷云 | W2 | 完成了退役静态云资产与 A5 开关框架，但噪声/光照/BSM/重投影/上采样均为手写简版，实景效果差 | 已被 **[W3-R 卡](#w3-r体积云忠实移植与重写wickedengine-11-shader--sebh-noise--takram-resolve)** 返工取代 | 基线留档 `.local/validation/dynamic-sky-weather/baseline-before-rework/` | `acc0efcf` |
 | **Phase 1 · W1-R**<br>大气与昼夜天体忠实修补 | — | 忠实对照 `sebh/UnrealEngineSkyAtmosphere` + `WickedEngine/skyHF.hlsli` 修复 `0–500 m` Aerial 切片（64 步前缀积分+距离线性插值）、真实物理 10 步月光单散射+SkyView 多散射与地影、3D fBm/陨石坑月球与等角 3×3 闪烁星空、清除废弃 Earth 辅助函数并校准白昼曝光基准（[设计 §3.1](../design/eengine-dynamic-sky-weather-2026-12.md#31-动态物理大气与昼夜天体w1--w1-r--hillaire-2020-4-lut)） | [W1-R 卡](#w1-r大气与昼夜天体忠实修补sebh--wickedengine)（**已闭合**） | 3 合同单测 25/25、`style-guard` 0 告警；7 项串行真 GPU Oracle 全绿（Transmittance ≤ 0.84%、SkyView ≤ 2.34%、近景 Aerial `50 m–2 km` ≤ 0.32%、物理月光 ≤ 4.73%、稳态 **0.0369 ms** / 动态太阳 **0.270 ms**）；5 张 1080p 对比图目视达标（`.local/validation/dynamic-sky-weather/w1-r/`） | `8e04347b` |
-| **Phase 1 · W2-R**<br>三段统一雾与光束忠实移植 | W1-R | 忠实移植 `Godot 4` Froxel（16 帧 Halton+`hash3f`、重投影先行失配关抖动、3D Cluster `LocalLightWork` SPARSE、NaN 防护与 5-tap XY 去噪）+ `WickedEngine/fogHF.hlsli`（`startDistance`/`maxOpacity`/太阳内散射/3-tap 远景 BSM 阴影 + `froxel_far/cos_view` 根治画面四角 A3 双倍计雾）+ `WickedEngine/lightShaftsCS.hlsl`（接入 `cloud_luminance.a` 48-tap 径向光束 + 4-tap 双边上采样）及 `VSM/media_receivers` 深度遮挡剔除（[设计 §3.2](../design/eengine-dynamic-sky-weather-2026-12.md#32-三段统一雾与双保险太阳光束w2--w2-r)） | [W2-R 卡](#w2-r三段统一雾与太阳光束忠实移植godot-4--wickedengine)（**已闭合**） | 5 合同单测 32/32；`volumetric-fog-w2` 13/13 门禁全绿（4 角 A3 误差 ≤ 0.257%、64 光源 SPARSE 提速 **8.39×** 误差 0%、Balanced Froxel **0.3447 ms**、48-tap LightShafts **0.0773 ms**）；7 项串行回归真 GPU Oracle 全绿；`sky-weather-showcase` + `sponza` 1080p 双场景目视达标（`.local/validation/dynamic-sky-weather/w2-r/`） | 本轮提交 |
-| **Phase 1 · W3-R**<br>体积云忠实移植与重写 | W2-R | 忠实移植 `WickedEngine` 11 个体积云着色器 + `sebh/TileableVolumeNoise`（7-oct Perlin-Worley/3×Worley/Curl/双层天气图）+ 4 阶能量守恒多散射 + `VolumetricGroundContribution` + HZB 深度早退 + 真 3 通道 BSM 宏阴影 + `Takram` Catmull-Rom 历史与 3×3 方差裁剪 + `WickedEngine` 高斯双边上采样；修正分档显存并补齐真 GPU Timestamp 与 Sponza/Showcase 对比验收（[设计 §3.3](../design/eengine-dynamic-sky-weather-2026-12.md#33-rdr2--msfs-屏幕空间轻量化体积云与-2d-卷云w3--w3-r)） | [W3-R 卡](#w3-r体积云忠实移植与重写wickedengine-11-shader--sebh-noise--takram-resolve)（**待授权开工**） | 未测 | — |
-| **Phase 1 · W4**<br>统一天气状态机与综合展示验收 | W3-R | `WeatherController`（0–24h / 预设融合 / 惯性演进 / 核心滑杆 + 物理覆盖），清理残留底层旋钮；在 `sky-weather-showcase` 与 `sponza` 上完成 Phase 1 1080p 性能与观感总收口（[设计 §3.4](../design/eengine-dynamic-sky-weather-2026-12.md#34-统一天气状态机与全局风场w1-契约--w2-风场落地--w4-状态机收口)） | 待 W3-R 闭合后细化卡面 | 未测 | — |
+| **Phase 1 · W2-R**<br>三段统一雾与光束忠实移植 | W1-R | 忠实移植 `Godot 4` Froxel（16 帧 Halton+`hash3f`、重投影先行失配关抖动、3D Cluster `LocalLightWork` SPARSE、NaN 防护与 5-tap XY 去噪）+ `WickedEngine/fogHF.hlsli`（`startDistance`/`maxOpacity`/太阳内散射/3-tap 远景 BSM 阴影 + `froxel_far/cos_view` 根治画面四角 A3 双倍计雾）+ `WickedEngine/lightShaftsCS.hlsl`（接入 `cloud_luminance.a` 48-tap 径向光束 + 4-tap 双边上采样）及 `VSM/media_receivers` 深度遮挡剔除（[设计 §3.2](../design/eengine-dynamic-sky-weather-2026-12.md#32-三段统一雾与双保险太阳光束w2--w2-r)） | [W2-R 卡](#w2-r三段统一雾与太阳光束忠实移植godot-4--wickedengine)（**已闭合**） | 5 合同单测 32/32；`volumetric-fog-w2` 13/13 门禁全绿（4 角 A3 误差 ≤ 0.257%、64 光源 SPARSE 提速 **8.39×** 误差 0%、Balanced Froxel **0.3447 ms**、48-tap LightShafts **0.0773 ms**）；7 项串行回归真 GPU Oracle 全绿；`sky-weather-showcase` + `sponza` 1080p 双场景目视达标（`.local/validation/dynamic-sky-weather/w2-r/`） | `2e60520c` |
+| **Phase 1 · W3-R**<br>体积云忠实移植与重写 | W2-R | 忠实移植 `WickedEngine` 11 个体积云着色器 + `sebh/TileableVolumeNoise`（7-oct Perlin-Worley/3×Worley/Curl/双层天气图）+ 4 阶能量守恒多散射 + `VolumetricGroundContribution` + HZB 深度早退 + 真 3 通道 BSM 宏阴影 + `Takram` Catmull-Rom 历史与 3×3 方差裁剪 + `WickedEngine` 高斯双边上采样；修正分档显存并补齐真 GPU Timestamp 与 Sponza/Showcase 对比验收（[设计 §3.3](../design/eengine-dynamic-sky-weather-2026-12.md#33-rdr2--msfs-屏幕空间轻量化体积云与-2d-卷云w3--w3-r)） | [W3-R 卡](#w3-r体积云忠实移植与重写wickedengine-11-shader--sebh-noise--takram-resolve)（**已闭合**） | 4 合同单测 21/21、`style-guard` 0 告警；`volumetric-clouds-w3` 真 GPU Timestamp 全绿（`performance` **0.258 ms / 17.80 MiB**、`balanced` **0.658 ms / 31.15 MiB**、`quality` **1.680 ms / 37.08 MiB**、HZB 提速 **2.23×**、BSM 雾云隙对比 **29.12×**、A5 全关 **0 B**）；5 项串行回归 GPU Oracle 全绿；`sky-weather-showcase` + `sponza` 1080p 双场景目视达标（`.local/validation/dynamic-sky-weather/w3-r/`） | 本轮提交 |
+| **Phase 1 · W4**<br>统一天气状态机与综合展示验收 | W3-R | `WeatherController`（0–24h / 预设融合 / 惯性演进 / 核心滑杆 + 物理覆盖），清理残留底层旋钮；在 `sky-weather-showcase` 与 `sponza` 上完成 Phase 1 1080p 性能与观感总收口（[设计 §3.4](../design/eengine-dynamic-sky-weather-2026-12.md#34-统一天气状态机与全局风场w1-契约--w2-风场落地--w4-状态机收口)） | **下一可授权**（待用户复检 W3-R 后细化开工） | 未测 | — |
 | **Phase 2 · W5**<br>防室内遮挡与 GPU 环绕降水（雨/雪/雨幕） | W4（与 W6 并列） | `PrecipitationOcclusionMap`（`512²` 独立低频正交 VG 深度，不依赖 GI）+ 32k–64k GPU 环绕雨丝/飘雪粒子 + 远景雨幕/雪帘/雨幡；Sponza 屋檐防穿帮验证；关闭时 0 Pass / 0 显存（[设计 §3.5](../design/eengine-dynamic-sky-weather-2026-12.md#35-防室内遮挡与-gpu-降水系统w5--phase-2)） | 待 W4 闭合后细化卡面 | 未测 | — |
 | **Phase 2 · W6**<br>四位一体雷暴闪电与自动曝光保护 | W4（与 W5 并列） | `LightningDirector` + 激活 W1/W2/W3 预留闪电槽（0 布局返工）+ 云地分叉闪电弧 + `GpuRadiometryPass` `exposureHold` 防黑屏（A7）+ 雷声事件（[设计 §3.6](../design/eengine-dynamic-sky-weather-2026-12.md#36-四位一体雷暴闪电与自动曝光保护w6--phase-2)） | 待 W4 闭合后细化卡面 | 未测 | — |
 | **Phase 3 · W7**<br>地表物理天气响应（潮湿积水涟漪与积雪） | W5 | 遵守 A8（0 新增 PSO 变体、0 额外 G-Buffer）：复用 `@group(1) @binding(12)` + 1 个 `OcclusionMap` 槽，融合雨水潮湿/积水/程序化涟漪（联动 SSSR）与坡度积雪/冰晶闪点 + `groundAlbedo` 反哺；Sponza 验证（[设计 §3.7](../design/eengine-dynamic-sky-weather-2026-12.md#37-地表物理天气响应w7--phase-3)） | 待 W5 闭合后细化卡面 | 未测 | — |
@@ -184,9 +185,9 @@ verifies:
 
 | 前置 | 归属 | 状态 | 解除证据 / 阻塞处理 |
 | --- | --- | --- | --- |
-| `W1-R` 与 `W2-R` 均已通过全量验收并合并 | 前序卡 | **待完成** | 必须待 `W2-R` 闭合后启动 |
-| `.local/porting-refs/{wicked-engine, sebh-noise, takram-clouds}/` 参考源码就位 | 准备工作 | **已就绪** | 全部 MIT 源码已下载核对 |
-| Sponza 已 cook 资产就位 | 场景前置 | **待就位** | 同 W2-R，用于建筑天际线云遮挡与 BSM 投射验收 |
+| `W1-R` 与 `W2-R` 均已通过全量验收并合并 | 前序卡 | **已就绪** | `W1-R`（`8e04347b`）与 `W2-R`（`2e60520c`）均已闭合 |
+| `.local/porting-refs/{wicked-engine, sebh-noise, takram-clouds}/` 参考源码就位 | 准备工作 | **已就绪** | 全部 MIT 源码已下载核对并落盘随包许可清单 |
+| Sponza 已 cook 资产就位 | 场景前置 | **已就绪** | 已完成 `view-settled` + `vsmValid: true` 双机位 1080p 天际线云遮挡验证 |
 
 - **集中验收（整卡完成后单轮串行执行，禁止跑全库测试）**：
 
@@ -210,8 +211,8 @@ verifies:
 
 ## 待验证问题
 
-1. **W1-R 物理月光多步积分（8–12 步）与 `0–500 m` Aerial 切片在 1080p 下的真 GPU 稳态开销**：归属 `W1-R`，实测确认稳态仍 ≤ 0.08 ms 且无地平线色带。
-2. **W2-R `300 m` 处按射线距离 `froxelMaxDistance / cos_view` 统一切换在广角 FOV 四角的连续性与 64 光源 Cluster 剔除收益**：归属 `W2-R`，由升级版 `volumetric-fog-w2` GPU oracle 量化验证。
-3. **W3-R 默认档 `balanced`（`1/2 Res 2×2`）在 NVIDIA Turing 1080p 下移植完整 WickedEngine 4 阶多散射 + HZB 早退 + Takram Catmull-Rom Resolve 后的真 GPU Timestamp**：归属 `W3-R`，以真 `GPUQuerySet("timestamp")` 校准 `1/2 Res 2×2`（目标 ≤ 1.8 ms）与 `1/4 Res 2×2` 盈亏线。
+1. ~~**W1-R 物理月光与 `0–500 m` Aerial 切片稳态开销**~~：已于 `W1-R` 验证闭环（稳态 `0.0369 ms` ≤ `0.08 ms`，近景误差 ≤ `0.32%`）。
+2. ~~**W2-R `300 m` 广角四角 A3 统一与 64 光源 Cluster 剔除收益**~~：已于 `W2-R` 验证闭环（四角误差 ≤ `0.257%`，64 光源 SPARSE 提速 `8.39×` 误差 `0%`）。
+3. ~~**W3-R 默认档 `balanced`（`1/2 Res 2×2`）真 GPU Timestamp 与三档显存**~~：已于 `W3-R` 验证闭环（`performance 0.258 ms / 17.80 MiB`、`balanced 0.658 ms / 31.15 MiB` ≤ `1.8 ms`、`quality 1.680 ms / 37.08 MiB` ≤ `3.2 ms`，HZB 早退提速 `2.23×`）。
 4. **`PrecipitationOcclusionMap` 栅格路径与暴风雪 TAA Reactive Mask 权重**：归属 `W5`，W5 开工前确定是复用 `VsmGeometryRaster` 还是独立极简深度 Pass。
 5. **`NativeSurface` 地表潮湿/积雪动态分支对 PSO 冷编译与稳态帧时的影响**：归属 `W7`，实测确认采用动态 uniform 门控（0 额外 PSO）是否满足 ≤ 0.15 ms 目标。

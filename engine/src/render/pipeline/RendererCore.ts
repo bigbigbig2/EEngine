@@ -310,7 +310,7 @@ export class Renderer {
     const cloudsEnabled = cloudsSnapshot.enabled;
     const fogEnabled = scene.volumetrics.enabled;
     const lightShaftsEnabled = world.physical !== null && scene.volumetrics.lightShaftsEnabled;
-    const key = `cloudgrid-${cloudsSnapshot.quality}/${cloudsSnapshot.viewDivisor ?? CLOUD_VIEW_DIVISOR_DEFAULT}/${cloudsEnabled}/${fogEnabled}/${lightShaftsEnabled}/${scene.volumetrics.heightFog.shadows}/${scene.volumetrics.heightFog.localLighting}/${scene.physical_environment.source}/${native.hasTransparency}/${this.weatherDiagnosticsEnabled()}/${world.identity}/${nativeProfile}/${state.format}/${state.width}x${state.height}/${lit}/${shadow}/${this._vsmSettings.dirtyPageBudget}/${aoEnabled ? `${ao.mode}` : "off"}/${policy}/${this.bloom_enabled}/${debug}/${reflectionEnabled}/gi-${globalIllumination}/${compact}/${this.packed_visibility_hzb_enabled}/${this.packed_visibility_current_hzb_late_recheck_enabled}/${Boolean(scene.lights.environment)}/native/${lightRecords}/${localLightRecords}/visibility-${visibilityDiagnostics}`;
+    const key = `cloudgrid-${cloudsSnapshot.quality}/${cloudsSnapshot.viewDivisor ?? CLOUD_VIEW_DIVISOR_DEFAULT}/${cloudsSnapshot.viewPhaseStride ?? "auto"}/${cloudsEnabled}/${fogEnabled}/${lightShaftsEnabled}/${scene.volumetrics.heightFog.shadows}/${scene.volumetrics.heightFog.localLighting}/${scene.physical_environment.source}/${native.hasTransparency}/${this.weatherDiagnosticsEnabled()}/${world.identity}/${nativeProfile}/${state.format}/${state.width}x${state.height}/${lit}/${shadow}/${this._vsmSettings.dirtyPageBudget}/${aoEnabled ? `${ao.mode}` : "off"}/${policy}/${this.bloom_enabled}/${debug}/${reflectionEnabled}/gi-${globalIllumination}/${compact}/${this.packed_visibility_hzb_enabled}/${this.packed_visibility_current_hzb_late_recheck_enabled}/${Boolean(scene.lights.environment)}/native/${lightRecords}/${localLightRecords}/visibility-${visibilityDiagnostics}`;
     const profileKey = `${bootstrap}/${runtime.hierarchyMaxDepth}/${key}`;
     let readiness = this.scenePipelineReadiness.get(state);
     if (!readiness) {
@@ -3358,9 +3358,10 @@ export class Renderer {
     const runtime = this._graphics.render_world_if_created?.runtime(scene);
     if (!runtime) {
       const source = scene.physical_environment.source;
-      const clouds = scene.physical_environment.weather.snapshot().enabled;
+      const cloudSnap = scene.physical_environment.weather.snapshot();
+      const clouds = cloudSnap.enabled;
       const fog = scene.volumetrics.enabled;
-      const key = `empty/cloudgrid-${scene.physical_environment.weather.snapshot().viewDivisor ?? CLOUD_VIEW_DIVISOR_DEFAULT}/${clouds}/${world.identity}/${state.format}/${state.width}/${state.height}/${state.outputWidth}/${state.outputHeight}/${source}/${this.fsr3_enabled}/${this.bloom_enabled}/fog-${fog}/${scene.volumetrics.heightFog.localLighting}/weatherDiagnostics-${this.weatherDiagnosticsEnabled()}`;
+      const key = `empty/cloudgrid-${cloudSnap.quality}/${cloudSnap.viewDivisor ?? CLOUD_VIEW_DIVISOR_DEFAULT}/${cloudSnap.viewPhaseStride ?? "auto"}/${clouds}/${world.identity}/${state.format}/${state.width}/${state.height}/${state.outputWidth}/${state.outputHeight}/${source}/${this.fsr3_enabled}/${this.bloom_enabled}/fog-${fog}/${scene.volumetrics.heightFog.localLighting}/weatherDiagnostics-${this.weatherDiagnosticsEnabled()}`;
       let entry = this.pipelineReadiness.get(state);
       if (entry?.key !== key) {
         entry = { key, ready: false, error: undefined as unknown };

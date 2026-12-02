@@ -13,6 +13,8 @@ export interface ShowcaseTextureLibrary {
   readonly basaltDeck: MaterialTextureSet;
   readonly graniteRock: MaterialTextureSet;
   readonly darkTimber: MaterialTextureSet;
+  readonly oceanWater: MaterialTextureSet;
+  readonly poolWater: MaterialTextureSet;
 }
 
 const clamp01 = (v: number): number => (v < 0 ? 0 : v > 1 ? 1 : v);
@@ -132,7 +134,7 @@ function buildBasaltDeckSet(size = 512): MaterialTextureSet {
       const grain = fbmTile(u, v, 8, 4, 29);
       const micro = fbmTile(u, v, 32, 3, 47);
 
-      const h = (0.45 + 0.25 * grain + 0.1 * micro) * (0.25 + 0.75 * joint);
+      const h = (0.88 + 0.04 * grain + 0.03 * micro) * (0.72 + 0.28 * joint);
       height[y * size + x] = h;
 
       const base = (0.062 + 0.022 * slabVar + 0.026 * grain) * (0.45 + 0.55 * joint);
@@ -154,7 +156,7 @@ function buildBasaltDeckSet(size = 512): MaterialTextureSet {
 
   return {
     albedo: createGpuTexture(albedo, size, 1, "Basalt Deck Albedo"),
-    normal: createGpuTexture(buildNormalFromHeight(height, size, 1.4), size, 2, "Basalt Deck Normal"),
+    normal: createGpuTexture(buildNormalFromHeight(height, size, 0.65), size, 2, "Basalt Deck Normal"),
     orm: createGpuTexture(orm, size, 2, "Basalt Deck ORM")
   };
 }
@@ -241,10 +243,81 @@ function buildDarkTimberSet(size = 512): MaterialTextureSet {
   };
 }
 
+/** Multi-octave directional ocean swells + capillary wind ripples (eliminates flat mirror slab). */
+function buildOceanWaterSet(size = 512, gentle = false): MaterialTextureSet {
+  const albedo = new Uint8Array(size * size * 4);
+  const orm = new Uint8Array(size * size * 4);
+  const height = new Float32Array(size * size);
+
+  const waves: ReadonlyArray<readonly [number, number, number, number]> = gentle
+    ? [
+        [2, 1, 0.22, 0.3],
+        [3, -2, 0.16, 1.7],
+        [6, 4, 0.10, 2.9],
+        [-8, 5, 0.06, 4.1]
+      ]
+    : [
+        [2, 1, 0.34, 0.2],
+        [3, -2, 0.26, 1.4],
+        [5, 3, 0.20, 2.7],
+        [-7, 4, 0.14, 0.9],
+        [11, -6, 0.10, 3.8],
+        [-13, -9, 0.07, 5.1],
+        [19, 12, 0.045, 2.2]
+      ];
+
+  for (let y = 0; y < size; y++) {
+    const v = y / size;
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      let h = 0;
+      for (const [fx, fy, amp, phase] of waves) {
+        const arg = (u * fx + v * fy) * Math.PI * 2 + phase;
+        // Slightly peaked trochoidal wave crests (cos + 0.25*cos(2x))
+        h += amp * (Math.sin(arg) + 0.22 * Math.cos(arg * 2.0));
+      }
+      const chop = fbmTile(u, v, gentle ? 8 : 16, 4, gentle ? 211 : 193) * (gentle ? 0.18 : 0.48);
+      const micro = fbmTile(u, v, gentle ? 24 : 48, 3, gentle ? 241 : 229) * (gentle ? 0.08 : 0.22);
+      const totalH = h * 0.35 + chop + micro;
+      height[y * size + x] = totalH;
+
+      const idx = (y * size + x) * 4;
+      const depthTint = clamp01(0.5 + h * 0.22);
+      const r = gentle ? 0.015 + depthTint * 0.006 : 0.008 + depthTint * 0.006;
+      const g = gentle ? 0.022 + depthTint * 0.008 : 0.020 + depthTint * 0.012;
+      const b = gentle ? 0.030 + depthTint * 0.010 : 0.036 + depthTint * 0.018;
+      albedo[idx + 0] = linearToSrgbByte(r);
+      albedo[idx + 1] = linearToSrgbByte(g);
+      albedo[idx + 2] = linearToSrgbByte(b);
+      albedo[idx + 3] = 255;
+
+      // Physically plausible micro-wave roughness (eliminates blurry mirror artifacts while keeping sunlit sparkle)
+      const rough = clamp01(gentle ? 0.075 + micro * 0.14 : 0.13 + chop * 0.12 + micro * 0.18);
+      orm[idx + 0] = 255;
+      orm[idx + 1] = Math.round(rough * 255);
+      orm[idx + 2] = 0;
+      orm[idx + 3] = 255;
+    }
+  }
+
+  return {
+    albedo: createGpuTexture(albedo, size, 1, gentle ? "Pool Water Albedo" : "Ocean Water Albedo"),
+    normal: createGpuTexture(
+      buildNormalFromHeight(height, size, gentle ? 0.65 : 2.6),
+      size,
+      2,
+      gentle ? "Pool Water Normal" : "Ocean Water Normal"
+    ),
+    orm: createGpuTexture(orm, size, 2, gentle ? "Pool Water ORM" : "Ocean Water ORM")
+  };
+}
+
 export function createShowcaseTextures(): ShowcaseTextureLibrary {
   return {
     basaltDeck: buildBasaltDeckSet(256),
     graniteRock: buildGraniteRockSet(256),
-    darkTimber: buildDarkTimberSet(256)
+    darkTimber: buildDarkTimberSet(256),
+    oceanWater: buildOceanWaterSet(512, false),
+    poolWater: buildOceanWaterSet(256, true)
   };
 }

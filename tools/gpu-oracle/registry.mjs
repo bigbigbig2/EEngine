@@ -1494,12 +1494,12 @@ entry: "runPineMaterialGpu",
     name: "volumetric-clouds-w3",
     file: "engine/tests/oracle/volumetric-clouds-w3-gpu.mjs",
     entry: "runVolumetricCloudsW3GpuOracle",
-    requiredFeatures: ["timestamp-query"],
+    requiredFeatures: ["timestamp-query", "texture-formats-tier1"],
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     allowPrefixes: ["engine/src/render/assets/textures/", "engine/.test-dist/render/assets/textures/"],
     timeoutMs: 180000,
     description:
-      "W3 hard gate: GPU compute noise bake (<15ms), 2-Cascade BSM (1.00 MiB) + FogView cloud-gap God Rays, 2-pass coarse-to-fine HG-Draine volumetric clouds, 2D Cirrus, moonlit night, W6 lightning flash slot, quality tier benchmark, and A5 0-VRAM release."
+      "W3-R hard gate: real GPUQuerySet(timestamp) per-pass timing (Bake/BSM/Raymarch/TemporalResolve), 3-tier distinct VRAM + A5 0-B idle, WickedEngine+sebh noise tiling, 4-octave energy-conserving MS, 2-Cascade 3-channel BSM + FogView cloud-gap contrast, HZB early-out speedup, 12-frame rapid camera rotation Catmull-Rom + 3x3 variance clipping, Cirrus, moonlight, and W6 lightning slot."
   }),
   Object.freeze({
     name: "self-test-wrong-kernel",

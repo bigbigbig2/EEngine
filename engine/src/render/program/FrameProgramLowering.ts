@@ -827,7 +827,8 @@ function compileSceneGraph(
       request.internalHeight,
       false,
       undefined,
-      initial.environment!.clouds!.viewDivisor
+      initial.environment!.clouds!.viewDivisor,
+      initial.environment!.clouds!.viewPhaseStride
     );
     const imported = (
       name: string,
@@ -843,7 +844,8 @@ function compileSceneGraph(
               request.internalHeight,
               false,
               undefined,
-              bindings.environment!.clouds!.viewDivisor
+              bindings.environment!.clouds!.viewDivisor,
+              bindings.environment!.clouds!.viewPhaseStride
             ),
             bindings.clouds
           )
@@ -861,6 +863,10 @@ function compileSceneGraph(
         const f = data.bindings;
         const command = context.encoder as GPUCommandContext;
         const depth = resources.get(result.frame.depth) as GPUTexture & { gpu_texture?: GPUTexture };
+        const hzbRes =
+          builtHzb !== undefined
+            ? (resources.get(builtHzb) as GPUTexture & { gpu_texture?: GPUTexture })
+            : null;
         f.clouds!.encode(
           command,
           f.environment!.clouds!,
@@ -872,12 +878,16 @@ function compileSceneGraph(
           f.environment!.luts.sampler,
           f.environment!.clouds!.sampledTime,
           `${f.environment!.clouds!.revision}`,
-          f.reflectionReset
+          f.reflectionReset,
+          hzbRes ? (hzbRes.gpu_texture ?? hzbRes) : null
         );
       }
     );
     node.read(cameraBuffer);
     node.read(result.frame.depth);
+    if (builtHzb !== undefined) {
+      node.read(builtHzb);
+    }
     node.read(cloudProducts.parameters);
     cloudProducts.luminance = node.write(cloudProducts.luminance);
     cloudProducts.transmission = node.write(cloudProducts.transmission);

@@ -73,7 +73,8 @@ async function main(): Promise<void> {
   orbit.dampingFactor = 0.08;
   orbit.minDistance = 2.0;
   orbit.maxDistance = 1200;
-  orbit.maxPolarAngle = Math.PI * 0.495;
+  // Allow looking upward from terrace level into the sky & clouds (polarAngle > PI/2 when camera.y < target.y)
+  orbit.maxPolarAngle = Math.PI * 0.92;
   orbit.stopListenToKeyEvents();
 
   let renderer: Renderer | undefined;

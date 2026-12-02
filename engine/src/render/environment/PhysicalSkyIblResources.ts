@@ -9,7 +9,7 @@ import {
   physicalSkyRadianceWgsl
 } from "../../shaders/physical_sky_ibl.js";
 import type { AtmosphereLutName } from "./AtmosphereLutResources.js";
-import { cloudEntries, type CloudResources, type CloudSelection } from "./CloudResources.js";
+import { cloudEntries, cloudLayoutEntries, type CloudResources, type CloudSelection } from "./CloudResources.js";
 import {
   octahedralAtlasDiffuseWgsl,
   octahedralAtlasExtent,
@@ -173,11 +173,33 @@ export class PhysicalSkyIblResources {
         }
       });
     this.radiancePipeline = pipeline("PhysicalSkyIBL/radiance", PHYSICAL_SKY_RADIANCE_WGSL, "radiance");
-    this.cloudRadiancePipeline = pipeline(
-      "PhysicalSkyIBL/cloud radiance",
-      physicalSkyRadianceWgsl(true),
-      "radiance"
-    );
+    const cloudRadianceLayout = device.createBindGroupLayout({
+      label: "PhysicalSkyIBL/cloud radiance layout",
+      entries: [
+        { binding: 0, visibility: 4, buffer: { type: "uniform" } },
+        { binding: 1, visibility: 4, buffer: { type: "uniform" } },
+        { binding: 2, visibility: 4, texture: { sampleType: "float", viewDimension: "2d" } },
+        { binding: 3, visibility: 4, texture: { sampleType: "float", viewDimension: "2d" } },
+        { binding: 4, visibility: 4, sampler: { type: "filtering" } },
+        {
+          binding: 5,
+          visibility: 4,
+          storageTexture: { access: "write-only", format: "rgba16float", viewDimension: "2d" }
+        },
+        ...cloudLayoutEntries(6, 4, false)
+      ]
+    });
+    this.cloudRadiancePipeline = new PreparedComputePipeline(device, {
+      label: "PhysicalSkyIBL/cloud radiance",
+      layout: device.createPipelineLayout({ bindGroupLayouts: [cloudRadianceLayout] }),
+      compute: {
+        module: device.createShaderModule({
+          label: "PhysicalSkyIBL/cloud radiance",
+          code: physicalSkyRadianceWgsl(true)
+        }),
+        entryPoint: "radiance"
+      }
+    });
     this.mipPipeline = pipeline("PhysicalSkyIBL/source mips", PHYSICAL_SKY_MIP_WGSL, "downsample");
     this.prefilterPipeline = pipeline(
       "PhysicalSkyIBL/GGX prefilter",

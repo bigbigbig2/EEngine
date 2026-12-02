@@ -135,12 +135,16 @@ export async function runWeatherM3RendererGpu() {
     await renderer.prepare(scene);
     await draw(3);
     await capture("cloud-sssr");
-    // Current prefix hit counts are actual GPU producer output, not CPU demand guesses.
+    // W2/W3 retired CloudDemand ray-prefix pages; CloudView owns only packed luminance/depth & temporal history.
     const state = [...renderer.viewStates.values()].find((s) => s.clouds.products);
     const products = state.clouds.products;
-    // W2 retired CloudDemand ray-prefix pages; transparent shading consumes W2 Froxel + atmosphere directly.
-    samples.push({ prefixBytes: products.prefix.size, cloudDemandRetired: true });
-    assert.equal(products.prefix.size, 512, "retired CloudDemand keeps prefix buffer at minimal 512B");
+    samples.push({
+      cloudViewBytes: state.clouds.allocatedBytes,
+      cloudDemandRetired: true,
+      hasPrefix: "prefix" in products,
+    });
+    assert.equal("prefix" in products, false, "retired CloudDemand must not allocate prefix buffers");
+    assert.ok(state.clouds.allocatedBytes > 0, "active CloudView must track non-zero allocatedBytes");
     // Abort after actual cloud/transparent writes, then retry without advancing frame.
     const original = state.transparency.encode;
     state.transparency.encode = function (command, frame) {

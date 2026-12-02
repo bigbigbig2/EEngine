@@ -15,6 +15,9 @@ verifies:
     - engine/src/render/environment/FogView.ts
     - engine/src/render/environment/LightShaftsPass.ts
     - engine/src/render/assets/fog/source.json
+    - engine/src/render/environment/CloudResources.ts
+    - engine/src/render/environment/CloudView.ts
+    - engine/src/render/assets/clouds/source.json
     - engine/src/render/gi/GiSceneQuery.ts
     - engine/src/shaders/gi/gi_watertight.ts
     - engine/src/shaders/gi/gi_probe_transport.ts
@@ -79,7 +82,7 @@ verifies:
 
 ## 5. 屏幕空间效果（XeGTAO、SSSR）与大气/云雾/透明（V6 M5）
 
-随包许可：`engine/src/render/ao/{LICENSE-XeGTAO.txt, LICENSE-PBRT.txt}`、`engine/src/render/assets/{atmosphere, sssr, fog}/*`。
+随包许可：`engine/src/render/ao/{LICENSE-XeGTAO.txt, LICENSE-PBRT.txt}`、`engine/src/render/assets/{atmosphere, sssr, fog, clouds}/*`。
 
 | 上游来源 / Revision / License | 源参考文件与函数 | 本地 Owner → 产品 → 消费者 | 保留语义与 WebGPU 适配 |
 | :--- | :--- | :--- | :--- |
@@ -87,7 +90,7 @@ verifies:
 | FidelityFX SDK `c6efa6bf7f2027b3ec94f28578bb5965eabb9e55` · `MIT` | `ffx_sssr_intersect.h::{SampleGGXVNDF, FFX_SSSR_HierarchicalRaymarch, FFX_SSSR_ValidateHit}`、`ClassifyTiles` | `SssrRuntime` (`sssr_*`) → corrected HDR | Base/Coat 独立历史与能量替换；M5 新增空工作闸门与 `quarter-rate` 档 |
 | [sebh/UnrealEngineSkyAtmosphere](https://github.com/sebh/UnrealEngineSkyAtmosphere/tree/183ead5bdacc701b3b626347a680a2f3cd3d4fbd) `183ead5bdacc701b3b626347a680a2f3cd3d4fbd` · `MIT` + [turanszkij/WickedEngine](https://github.com/turanszkij/WickedEngine/tree/accaa68f838f95ec4b381f877cc86fcee9f4b60b) `accaa68f838f95ec4b381f877cc86fcee9f4b60b` · `MIT` | `RenderSkyCommon.hlsl`、`RenderSkyRayMarching.hlsl::{RenderTransmittanceLutPS, NewMultiScattCS, SkyViewLutPS, RenderCameraVolumePS, IntegrateScatteredLuminance}`、`SkyAtmosphereCommon.cpp`、`skyHF.hlsli::AccurateAtmosphericScattering`、`skyAtmosphere_cameraVolumeLutCS.hlsl` | `AtmosphereLutResources`（World 4-LUT）+ `AtmosphereView`（View SkyView + 32³ Aerial）→ 全 10 个直接消费者 | W1/W1-R 忠实核移植 Hillaire EGSR 2020 动态 4-LUT 并退役 16 MiB 静态 Takram LUT（随包 `engine/src/render/assets/atmosphere/{source.json, LICENSE-UnrealEngineSkyAtmosphere.txt, LICENSE-WickedEngine.txt}`）；W1-R 修复 32 km `AerialPerspective` 为 64 步前向累加前缀积分 + 距离线性切片插值（`0–2 km` 误差 ≤ 0.32%、稳态 0.037 ms），移植物理 10 步平方分布月光单散射 + SkyView 月光多散射（全方向 ≤ 4.73% + 地球球影），并升级 3D fBm/陨石坑月面与等角 3×3 闪烁星空 |
 | [godotengine/godot](https://github.com/godotengine/godot/tree/40be60ed71f431c4907e4e3f82607fd2d62f4387) `40be60ed71f431c4907e4e3f82607fd2d62f4387` · `MIT` + [turanszkij/WickedEngine](https://github.com/turanszkij/WickedEngine/tree/accaa68f838f95ec4b381f877cc86fcee9f4b60b) `accaa68f838f95ec4b381f877cc86fcee9f4b60b` · `MIT` | `volumetric_fog_process.glsl::{halton_map, hash3f, cluster_get_item_range, main}`、`volumetric_fog.glsl`、`fogHF.hlsli::{GetFogAmount, GetFog}`、`lightShaftsCS.hlsl::main` | `FogView`（Balanced `160×90×64` Froxel + 解析双层高度雾）+ `LightShaftsPass`（`1/4` Res 云透射光束）→ `EnvironmentResolvePass` / `native_transparency` / `sssr_intersect` | W2-R 忠实移植（随包 `engine/src/render/assets/fog/{LICENSE, LICENSE-WickedEngine.txt, source.json}`）：① Godot 4 16 帧 3D Halton + 整数 `hash3f`、重投影先行失配关抖动、NaN/Inf 清洗与 0 额外显存 5-tap XY 空间去噪；② 对接 EEngine 3D Cluster `LocalLightWork` SPARSE（补齐全 `(tilesX×tilesY×24)` 雾群落占位，64 光源实测提速 **8.39×** 且误差 0%）；③ WickedEngine `startDistance`/`maxOpacity`/能量守恒太阳内散射锥 + 3-tap 远景 BSM 阴影，统一 `froxel_far / cos_view` 根治 60°/91° 画面四角 A3 双倍计雾（误差 ≤ 0.26%）；④ 48-tap 云透射耦合光束 + 4-tap 天空掩码双边上采样，以及 `VSM/media_receivers` Reverse-Z 深度剔除 |
-| Nubis (SIGGRAPH 2015/2017) & Jendersie/d'Eon (SIGGRAPH 2023) 公开算法参考 | Perlin-Worley + 3×Worley 雕刻、HG-Draine 相函数、2-Cascade Beer Shadow Map | `CloudResources` + `CloudView` + `FogView` → `EnvironmentResolvePass` / `OpaqueDirectionalLight` / `NativeSurface` / `PhysicalSkyIBL` | 原 Takram 静态云二进制资产（`assets/clouds/`）与旧 `WeatherEndpoints`/`CloudDemand` 已于 W2/W3 彻底退役删除；改为启动 GPU Compute 噪声烘焙 + 2-Pass 轻量化体积云与 2D 卷云 |
+| [turanszkij/WickedEngine](https://github.com/turanszkij/WickedEngine/tree/accaa68f838f95ec4b381f877cc86fcee9f4b60b) `accaa68f838f95ec4b381f877cc86fcee9f4b60b` · `MIT` + [sebh/TileableVolumeNoise](https://github.com/sebh/TileableVolumeNoise/tree/1f879a26b89aaa4b5a7f112f14ec149d08057661) `1f879a26b89aaa4b5a7f112f14ec149d08057661` · `MIT` + [takram-design-engineering/three-geospatial](https://github.com/takram-design-engineering/three-geospatial/tree/b012ad06d858fc035d88aacfd73f092f93c994e4) `b012ad06d858fc035d88aacfd73f092f93c994e4` · `MIT` | `volumetricCloudsHF.hlsli`、`volumetricCloud_{shapenoise,detailnoise,curlnoise,weathermap,render,shadow_render,reproject}CS.hlsl`、`volumetricCloud_upsamplePS.hlsl`、`TileableVolumeNoise.cpp`、`cloudsResolve.frag`、`catmullRomSampling.glsl`、`varianceClipping.glsl` | `CloudResources`（4 噪声烘焙 + 2-Cascade 3 通道 BSM）+ `CloudView`/`CloudTemporal`（HZB 早退光线步进 + Takram 时域解析）+ `EnvironmentResolvePass`（高斯双边上采样）→ `FogView` / `LightShaftsPass` / `OpaqueDirectionalLight` / `NativeSurface` / `PhysicalSkyIBL` | W3-R 忠实移植（随包仅文本许可与清单 `engine/src/render/assets/clouds/{LICENSE-WickedEngine.txt, LICENSE-TileableVolumeNoise.txt, LICENSE-Takram.txt, source.json}`，原 Takram 二进制云资产与旧 `WeatherEndpoints`/`CloudDemand`/prefix 队列永不恢复）：① `sebh` 正模 3D 无缝平铺 + WickedEngine `128³` BaseShape/`32³` DetailErosion/`128²` Curl/`512²` 双层 WeatherMap 惰性 GPU 烘焙；② WickedEngine 双层云（积云+高空卷云）、4 阶能量守恒多散射（主阶 HG-Draine）、近表细节自阴影 + 3 通道 BSM 宏阴影、`VolumetricGroundContribution`、`SkyIrradiance/(2π)` 与独立轻量 `CLOUD_IBL_WGSL`；③ Reverse-Z 单次 HZB 深度早退 + Takram 5-tap Catmull-Rom / 3×3 方差 `clipAABB` / `getClosestFragment` + WickedEngine 高斯深度双边上采样；三档显存严格区分（`17.80 / 31.15 / 37.08 MiB`，关闭严格 `0 B`） |
 
 ---
 

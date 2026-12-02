@@ -5,13 +5,34 @@ verifies:
   files:
     - docs/VALIDATION.md
     - validation/labs/architecture-reconstruction/run.mjs
+    - engine/src/render/environment/CloudView.ts
+    - engine/tests/oracle/volumetric-clouds-w3-gpu.mjs
 ---
 
 # 体积云实测
 
 口径规则见 [性能基线入口](README.md)。
 
-## 2.16 体积云视图网格与时域（2026-11-24，RTX 2060 级 Turing，Chrome Headless，输出 1920×1080 / 内部 1344×756，sky-clouds「晴空积云」，`cloud-quality.mjs --fov 0`，取样框 768×432 落在云上，云像素约 0.39）
+## 3.1 W3-R 忠实移植体积云真 GPU Timestamp 实测（2026-12-02，NVIDIA Turing RTX 2060 级，Chrome 158 Headless，1920×1080，`GPUQuerySet("timestamp")`）
+
+数据来自 `node tools/gpu-oracle.mjs volumetric-clouds-w3 --json`（完整 JSON 落盘 `.local/validation/dynamic-sky-weather/w3-r/volumetric-clouds-w3.json`）。覆盖 WickedEngine 4 噪声烘焙 + 2-Cascade 3 通道 BSM + 4 阶能量守恒多散射（主阶 HG-Draine）+ 近表 1 步细节自阴影 + Reverse-Z HZB 单次早退 + Takram 5-tap Catmull-Rom / 3×3 方差 `clipAABB` 时域解析 + WickedEngine 高斯双边上采样。
+
+| 项目 / 质量档位 | 视图网格（Raymarch 渲染网格） | Raymarch 真 GPU | Temporal Resolve 真 GPU | 云总真 GPU | 预算红线 | View 显存 | 总显存（含 World 12.35 MiB） |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`performance`（1/4 2×2）** | `480×270`（`240×135`） | `0.2172 ms` | `0.0410 ms` | **`0.2582 ms`** | `≤ 1.0 ms` | `5.45 MiB` | **`17.80 MiB`** |
+| **`balanced`（默认 1/2 2×2）** | `960×540`（`480×270`） | `0.5431 ms` | `0.1147 ms` | **`0.6578 ms`** | `≤ 1.8 ms` | `18.80 MiB` | **`31.15 MiB`** |
+| **`quality`（1/2 全速 1×1）** | `960×540`（`960×540`） | `1.5631 ms` | `0.1166 ms` | **`1.6797 ms`** | `≤ 3.2 ms` | `24.73 MiB` | **`37.08 MiB`** |
+| **关闭状态（Anchor A5）** | — | `0 ms`（0 Pass） | `0 ms`（0 Pass） | **`0 ms`** | `0` | **`0 B`** | **`0 B`** |
+
+- **一次性惰性 GPU 噪声烘焙**（`128³` BaseShape + 8 mip、`32³` DetailErosion + 6 mip、`128²` Curl、`512²` 双层 WeatherMap）：真 GPU **`10.771 ms`**，3D 边界接缝误差 `baseSeamDiff = 0.0181` vs 内部 `0.0165`、`detailSeamDiff = 0.0714` vs 内部 `0.0841`。
+- **2-Cascade 3 通道 Beer Shadow Map**（`2×256² rgba16float = 1.00 MiB`）：全量双级联 **`0.3744 ms`**，稳态风漂移交替单级联更新 **`0.2253 ms`**；驱动 Froxel 云隙体积光实测对比度 **`29.12×`**。
+- **Reverse-Z HZB 单次深度早退**（75% 屏幕被近景建筑/山峰遮挡）：Raymarch 由 `0.5431 ms` 降至 **`0.2440 ms`**（实测加速 **`2.23×`**）。
+- **相机 12 帧急转棋盘抑制**：`rapidRotationCheckerRatio = 0.0722`（门限 `≤ 0.14`），0 NaN/Inf，0 WebGPU 错误。
+- **实景 1080p 帧率**（`sky-weather-showcase` 1920×1080）：`performance` 139 FPS / `balanced` 133–145 FPS / `quality` 144 FPS。
+
+---
+
+## 2.16 历史归档：旧版体积云视图网格与时域（2026-11-24，W3 返工前）
 
 1px 细节 = 首帧亮度减 1 px box 模糊的 RMS（云掩码内）；条纹 = 每行垂直二阶差分均值的绝对值（随机噪声抵消，只留整行条纹）。GPU 为 `Cloud/initial integration` + `Cloud/reconstruction` 均值。代码为工作树（`4eb771d7` 之上 + 本次云默认改动，未提交）。
 
