@@ -51,7 +51,8 @@ export const GPU_INSTANCE_VISIBILITY_FLAGS_MASK =
   GPU_INSTANCE_FLAGS.Active |
   GPU_INSTANCE_FLAGS.CastsShadow |
   GPU_INSTANCE_FLAGS.ReceivesShadow |
-  GPU_INSTANCE_FLAGS.GeometryPending;
+  GPU_INSTANCE_FLAGS.GeometryPending |
+  GPU_INSTANCE_FLAGS.HasImpostor;
 
 export const GPU_INSTANCE_RECORD_OFFSETS = Object.freeze({
   geometry_record_index: 0,

@@ -102,6 +102,11 @@ export class NativeTemporalSeed {
     return this.active?.seed ?? null;
   }
 
+  /** Read-only GPU handle to the last committed identity texture for validation oracles. */
+  oracleIdentityTexture(): GPUTexture | null {
+    return this.active?.identities[this.readIndex] ?? null;
+  }
+
   constructor(
     private readonly device: GPUDevice,
     private readonly accounting?: ResourceAccounting,

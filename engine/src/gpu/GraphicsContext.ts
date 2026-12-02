@@ -38,6 +38,7 @@ import { GPU_MATERIAL_VISIBILITY_RECORD_STRIDE } from "./GpuMaterialVisibilityAb
 import { ResourceAccounting, type ResourceAccountingSnapshot } from "./ResourceAccounting.js";
 import { FoliageNoise } from "../render/foliage/FoliageNoise.js";
 import { GlobalWindField } from "../render/foliage/GlobalWindField.js";
+import { OctahedralImpostorAtlas } from "../render/foliage/OctahedralImpostorAtlas.js";
 import { foliageSettings, type FoliageSettings } from "../render/foliage/FoliageSettings.js";
 
 export interface GraphicsMemoryEvidence {
@@ -87,6 +88,7 @@ export class GraphicsContext {
   readonly foliage: Readonly<FoliageSettings>;
   readonly foliageNoise: FoliageNoise;
   readonly globalWind: GlobalWindField;
+  readonly impostorAtlas: OctahedralImpostorAtlas;
   private assetStoreValue: GpuAssetStore | undefined;
   private gpuSceneValue: GpuScene | undefined;
   private renderWorldValue: GpuRenderWorld | undefined;
@@ -114,6 +116,7 @@ export class GraphicsContext {
     this.foliage = foliageSettings(foliage);
     this.foliageNoise = new FoliageNoise(device, this.resource_accounting);
     this.globalWind = new GlobalWindField(device, this.resource_accounting);
+    this.impostorAtlas = new OctahedralImpostorAtlas(device, this.resource_accounting);
     this.instrumentation = instrumentation;
     this.assetStoreOptions = assetStoreOptions;
     instrumentation.attach(device, this.resource_accounting);
@@ -524,6 +527,7 @@ export class GraphicsContext {
     this.destroyed = true;
     this.foliageNoise.destroy();
     this.globalWind.destroy();
+    this.impostorAtlas.destroy();
     this.instrumentation.destroy();
     this.renderWorldValue?.destroy();
     this.renderWorldValue = undefined;

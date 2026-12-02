@@ -1079,6 +1079,28 @@ export class Scene {
   physical_environment = new PhysicalEnvironmentInput();
   /** Authoritative global wind field state for foliage and cloth consumers. */
   wind = new FoliageWindInput();
+  private _impostorSwitchPixels = 48;
+  private _impostorHysteresis = 0.15;
+  /** Projected bounding-sphere height (pixels) below which impostor-enabled trees switch from VG to Octahedral Impostor. Set 0 to disable. */
+  get impostorSwitchPixels(): number {
+    return this._impostorSwitchPixels;
+  }
+  set impostorSwitchPixels(value: number) {
+    if (!Number.isFinite(value) || value < 0) {
+      throw new RangeError("Scene.impostorSwitchPixels must be finite and >= 0");
+    }
+    this._impostorSwitchPixels = value;
+  }
+  /** Stateful hysteresis fraction in [0, 0.45] around impostorSwitchPixels preventing boundary oscillation. */
+  get impostorHysteresis(): number {
+    return this._impostorHysteresis;
+  }
+  set impostorHysteresis(value: number) {
+    if (!Number.isFinite(value) || value < 0 || value > 0.45) {
+      throw new RangeError("Scene.impostorHysteresis must be finite and in [0, 0.45]");
+    }
+    this._impostorHysteresis = value;
+  }
   private readonly changeSet = new SceneChangeSet();
   private modelInstanceCount = 0;
   readonly onRenderSourceChanged = new ChangeSignal();

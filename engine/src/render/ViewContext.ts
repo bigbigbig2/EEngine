@@ -52,6 +52,10 @@ export class GPUViewContext {
     return this.graphics.globalWind;
   }
 
+  get impostorAtlas() {
+    return this.graphics.impostorAtlas;
+  }
+
   private readonly graphics: GraphicsContext;
   private readonly device: GPUDevice;
   private readonly uniformData = new ArrayBuffer(GPU_VIEW_TYPE.size);

@@ -13,7 +13,8 @@ struct ViewCullSettings {
   counts: vec4u,
   // x: required_flags, y: excluded_flags, z: visible_groups_capacity, w: visible_slots_capacity
   flags: vec4u,
-  // x: conservative world-space wind displacement pad (meters), yzw: reserved
+  // x: conservative world-space wind displacement pad (meters),
+  // y: reserved, z: impostor_switch_pixels (0 disables), w: impostor_hysteresis [0, 0.45]
   wind: vec4f,
 }
 
@@ -273,16 +274,39 @@ fn cull_instances(
       let transform = eengine_instance_current_object_to_world(instance);
       let wind_pad = select(0.0, max(cull.wind.x, 0.0), (instance.flags & ${GPU_INSTANCE_FLAGS.WindAnimated}u) != 0u);
       if (cull_instance_bounds_visible(instance.bounds_min.xyz, instance.bounds_max.xyz, transform, wind_pad)) {
-        keep = 1u;
         let word = slot >> 5u;
         let bit = 1u << (slot & 31u);
-        if (word < arrayLength(&visible_bitmap)) {
-          atomicOr(&visible_bitmap[word], bit);
-        }
-        if ((cull.counts.w & 1u) != 0u) {
-          let already_main =
+        let is_main_perspective =
+          (cull.counts.w & 3u) == 0u && view.orthographic.y == 0.0 && view.orthographic.w == 0.0;
+        var route_impostor = false;
+        if (
+          is_main_perspective &&
+          cull.wind.z > 0.0 &&
+          (instance.flags & ${GPU_INSTANCE_FLAGS.HasImpostor}u) != 0u
+        ) {
+          let world_sphere = hierarchy_transform_sphere(instance.bounds_sphere, transform);
+          let dist = length(world_sphere.center - view.camera_position.xyz);
+          let proj_scale = view.sse.y * abs(view.sse.z) * 0.5;
+          let proj_px = (world_sphere.radius * 2.0 * proj_scale) / max(dist, 0.01);
+          let was_impostor =
             word < arrayLength(&main_visible_bitmap) && (main_visible_bitmap[word] & bit) != 0u;
-          needs_patch = select(1u, 0u, already_main);
+          let h = clamp(cull.wind.w, 0.0, 0.45);
+          let low = cull.wind.z * (1.0 - h);
+          let high = cull.wind.z * (1.0 + h);
+          route_impostor = select(proj_px < low, proj_px <= high, was_impostor);
+        }
+        if (route_impostor) {
+          needs_patch = 1u;
+        } else {
+          keep = 1u;
+          if (word < arrayLength(&visible_bitmap)) {
+            atomicOr(&visible_bitmap[word], bit);
+          }
+          if ((cull.counts.w & 1u) != 0u) {
+            let already_main =
+              word < arrayLength(&main_visible_bitmap) && (main_visible_bitmap[word] & bit) != 0u;
+            needs_patch = select(1u, 0u, already_main);
+          }
         }
       }
     }

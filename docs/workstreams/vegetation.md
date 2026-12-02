@@ -30,8 +30,9 @@ verifies:
 
 - **已完成整卡**：
   - **模块 A**（`ad7efeb3`）：通用底层几何前置剔除 + GPU 直接 $O(N_{\text{visible}})$ 种子发射 + VSM 0 脏页短路。
-  - **M1（已完成 · 集中验收 G1–G7 全绿）**：Filament `41f996de8f` 直光/IBL 次表面散射 + WickedEngine `0c97cfcd` 双帧全局风场 + 保守剔除 + 全 4 几何消费者同步 + 双帧精确运动向量 + 非植被 V5 零税（Bistro 1080p `+0.13 ms`、`OpaqueDirectionalLight` 零风分支零增绑）。
-- **当前推进**：按用户 `/goal` 授权进入 **M2（通道 A 宏观树远景 Octahedral Impostor）**：先逐行核读 `SmartImposter` / `Godot-Octahedral-Impostors` / `WickedEngine` 源码并落盘详细设计与 M2 模块卡，检查无误后再开工。
+  - **M1**（`60fc3918`，G1–G7 全绿）：Filament `41f996de8f` 直光/IBL 次表面散射 + WickedEngine `0c97cfcd` 双帧全局风场 + 保守剔除 + 全 4 几何消费者同步 + 双帧精确运动向量 + 非植被 V5 零税。
+  - **M2（已完成 · M2-G1–G7 全绿）**：通道 A 宏观树远景 Octahedral Impostor（Godot `706e9a55` + SmartImposter `fe2ac7cc` + WickedEngine `0c97cfcd` 忠实移植），Visibility-Buffer `r32uint`（Scope `329`）+ 1× Deferred Compute Shade（Scope `331`）消除 15–25× 过绘，10,000 棵树 1080p 混合总 Impostor P50 **`0.590 ms`**，双轨 1-bit 滞回 0 振荡，TAA 运动向量 P95 `0.0010 px`，Bistro 1080p `+0.000 ms` 零税。
+- **当前推进**：按用户 `/goal` 授权进入 **M3（通道 B 程序化 GPU 地被散射 + Bend SSS 屏幕接触阴影）**：先逐行核读 `WickedEngine hairparticle_simulateCS.hlsl`（`0c97cfcd`）、`bevy_feronia`（`f3ab133f`）、`Quick_Grass`（`6b561642`）与 `Bend Studio bend_sss_gpu.h` 上游源码并落盘详细设计与 M3 模块卡，检查无误后再开工。
 - **已退役路线**：原百万零件平铺与 OEGPACK 7 `AssemblyDag` 设计已归档至 [历史设计](../history/design/eengine-vegetation-instance-hierarchy-2026-11.md)，不再施工；原版松林仅作 M5 外部通用标杆素材。
 
 ---
@@ -43,11 +44,11 @@ verifies:
 | 模块 | 目标与设计链接 | 验收口径 | 实测链接 / 未测 | 提交 |
 | :--- | :--- | :--- | :--- | :--- |
 | **A（已完成）** | 引擎通用几何前置剔除 + GPU 直接种子发射 + VSM 0 脏页短路与斜率收紧 | 70/70 点名 Node + 8/8 实机 GPU Oracle | [日志](vegetation-log.md) · Bistro 1080p 基线 `12.06 ms` | `ad7efeb3` |
-| **M1（已完成）** | 共享底座：Filament `41f996de8f` 双面次表面散射 + WickedEngine `0c97cfcd` 双帧风场 + 全 6 消费者同步 · [设计 §3](../design/eengine-vegetation-system-2026-12.md#3-下一模块m1的端到端闭环植被物理着色与全局双帧风场) | 见 [M1 集中验收](#集中验收)（G1–G7 全 PASS） | [性能页](../performance/vegetation.md) · 58/58 Node + 5/5 GPU Oracle + Bistro `+0.13 ms` | 本轮提交 |
-| **M2（下一步）** | 通道 A 宏观树远景 Octahedral Impostor 烘焙与 `cull_instances` 双轨分流 · [设计 §6](../design/eengine-vegetation-system-2026-12.md#6-后续模块边界m2m5与待决问题) | 核读上游源码后开卡定阈值 | 待设计 | — |
-| **M3（后续边界）** | 通道 B 程序化 GPU 地被散射（独立 24 B/实例有界缓冲）+ Bend SSS 屏幕接触阴影 · [设计 §6](../design/eengine-vegetation-system-2026-12.md#6-后续模块边界m2m5与待决问题) | M2 闭合后核读上游源码开卡 | 未开工 | — |
-| **M4（后续边界）** | VSM 静动分离缓存 + WPO Disable Distance（防风吹爆页） · [设计 §6](../design/eengine-vegetation-system-2026-12.md#6-后续模块边界m2m5与待决问题) | M3 闭合后核读上游源码开卡 | 未开工 | — |
-| **M5（后续边界）** | 原版 `polyhaven_pine_fir_forest.blend` 1080p 60 FPS 综合标杆验收 + 退役死链清理 · [设计 §6](../design/eengine-vegetation-system-2026-12.md#6-后续模块边界m2m5与待决问题) | M1–M4 闭合后开卡 | 未开工 | — |
+| **M1（已完成）** | 共享底座：Filament `41f996de8f` 双面次表面散射 + WickedEngine `0c97cfcd` 双帧风场 + 全 6 消费者同步 · [设计 §3](../design/eengine-vegetation-system-2026-12.md#3-下一模块m1的端到端闭环植被物理着色与全局双帧风场) | 见 [M1 集中验收](#集中验收)（G1–G7 全 PASS） | [性能页](../performance/vegetation.md) · 58/58 Node + 5/5 GPU Oracle + Bistro `+0.13 ms` | `60fc3918` |
+| **M2（已完成）** | 通道 A 宏观树远景 Octahedral Impostor 烘焙与 `cull_instances` 双轨分流（Visibility-Buffer + 1× Deferred Shade） · [设计 §6](../design/eengine-vegetation-system-2026-12.md#6-m2-详细设计通道-a-宏观树远景-octahedral-impostor) | 见 [M2 集中验收](#m2-集中验收)（M2-G1–G7 全 PASS） | [性能页](../performance/vegetation.md) · 39/39 Node + 4/4 GPU Oracle + 万棵树 `0.590 ms` + Bistro `+0.000 ms` | 待填 |
+| **M3（当前卡）** | 通道 B 程序化 GPU 地被散射（独立 24 B/实例有界缓冲）+ Bend SSS 屏幕接触阴影 · [设计 §7](../design/eengine-vegetation-system-2026-12.md#7-后续模块边界m3m5与待决问题) | 核读上游源码定稿 M3 详细设计与验收卡 | 核读上游中 | — |
+| **M4（后续边界）** | VSM 静动分离缓存 + WPO Disable Distance（防风吹爆页） · [设计 §7](../design/eengine-vegetation-system-2026-12.md#7-后续模块边界m3m5与待决问题) | M3 闭合后核读上游源码开卡 | 未开工 | — |
+| **M5（后续边界）** | 原版 `polyhaven_pine_fir_forest.blend` 1080p 60 FPS 综合标杆验收 + 退役死链清理 · [设计 §7](../design/eengine-vegetation-system-2026-12.md#7-后续模块边界m3m5与待决问题) | M1–M4 闭合后开卡 | 未开工 | — |
 
 ---
 
@@ -148,6 +149,28 @@ verifies:
 
 ---
 
+### M2：通道 A 宏观树远景 Octahedral Impostor
+
+- **整卡交付**：自核读上游源码与本卡定稿起连续完成：① `OctahedralImpostorMath` + `OctahedralImpostorAtlas` + GPU `OctahedralImpostorBaker`（半八面体 GBuffer 烘焙 + 格内边沿膨胀 + 格内保覆 AlphaCoverage Mip 链）；② `view_geometry_cull` 复用既有 8 Storage Buffer 与双通道 prefix sum 实现主视图 `HasImpostor` 投影尺寸 + 1-bit 滞回双轨分流 + `prepare_impostor_indirect`；③ `OctahedralImpostorPass`（Scope `329`，1× `drawIndexedIndirect`，3 帧重心视差 + 精确 reverse-Z `frag_depth` + Filament PBR/SSS + VSM + IBL + 20 B/sample MRT 写 `nativeHdr`/`seed`/`response` + `impostor_stamp_identity`）及 FrameGraph / `RendererCore` 接线；④ 随包许可 `GodotOctahedralImpostors-LICENSE.txt` / `SmartImposter-LICENSE.txt`；⑤ 点名 Node 单测 + 实机 GPU Oracle `foliage-impostor` + 10,000 棵树 1080p 计时 + Bistro 零回归验证与文档收口。
+
+- **范围**：
+  - **新增**：`engine/src/shaders/foliage/octahedral_impostor.ts`、`engine/src/render/foliage/OctahedralImpostorAtlas.ts`、`engine/src/render/foliage/OctahedralImpostorBaker.ts`、`engine/src/render/foliage/OctahedralImpostorPass.ts`、`engine/src/render/assets/foliage/{GodotOctahedralImpostors-LICENSE.txt, SmartImposter-LICENSE.txt}`、`engine/tests/unit/foliage-impostor-math.test.mjs`、`engine/tests/oracle/foliage-impostor-gpu.mjs`。
+  - **修改**：`engine/src/devtools/NativeScopeCatalog.ts`（注册 Scope `329`）、`engine/src/gpu/GpuInstanceAbi.ts` / `GpuScene.ts` / `ScenePublication.ts` / `Scene.ts` / `Mesh.ts` / `Geometry.ts`（原型 Impostor 挂载与 `HasImpostor` 位同步）、`engine/src/shaders/view_geometry_cull.ts` / `engine/src/render/ViewGeometryExecution.ts`（主视图双轨分流与 `impostor_prev_bitmap`）、`engine/src/render/temporal/NativeTemporalSeed.ts`（补充 `RENDER_ATTACHMENT` usage，0 额外字节）、`engine/src/render/program/FrameProgramLowering.ts` / `RendererCore.ts` / `GraphicsContext.ts` / `engine/src/index.ts`。
+
+#### M2 集中验收
+
+| 硬门槛 | 测量对象与汇总口径 | 判定入口 | 原始证据路径 |
+| :--- | :--- | :--- | :--- |
+| **M2-G1 · 编译与文档** | `tsc --noEmit`、`build:test`、`check-docs.mjs` 全部 0 错误 | 命令行 | 终端退出码 `0` |
+| **M2-G2 · 点名 Node 单测** | `foliage-impostor-math`（半八面体 encode/decode 互逆误差 `≤ 1e-5`、3 帧重心权重恒等于 `1.0`、滞回分流纯逻辑、atlas 越界与容量边界拒绝）+ 既有相关单测 100% PASS | `node tools/test-node.mjs --strict <点名清单>` | 终端逐项计数 |
+| **M2-G3 · 360° 与俯视连续性 + 视差深度遮挡** | 实机 GPU 烘焙真实多子网格树原型；水平 360°（每 45°）+ 45° 俯视 + 80° 顶视全部视角无破洞、无黑边、法线光照随太阳方向正确响应；前后两棵树及近处 VG 盒体按真实 `frag_depth` 精确互相遮挡（交错遮挡误差 `== 0` 反转） | `foliage-impostor` GPU Oracle | `.local/validation/m2-impostor-oracle/summary.json` + 截图 |
+| **M2-G4 · GPU 双轨分流与 1-bit 滞回无抖动** | 近景（`> 1.15·T`）100% 走 VG、`impostorVisible == 0`；远景（`< 0.85·T`）100% 走 Impostor、`vgVisible == 0`（0 VG 遍历）；相机在阈值 `T` 附近 ±5% 往返振荡 10 帧发生 **0 次**轨道抖动 | `foliage-impostor` GPU Oracle | `.local/validation/m2-impostor-oracle/summary.json` |
+| **M2-G5 · TAA 运动向量与大气雾融合** | 远景 Impostor 像素 `temporal_seed` 运动向量在相机旋转平移下与精确相机重投影误差 P95 `≤ 0.25 px`，`identity.x == 0xfffffffeu`（非天空），远距雾化随距离单调衰减 | `foliage-impostor` GPU Oracle | `.local/validation/m2-impostor-oracle/summary.json` |
+| **M2-G6 · 10,000 棵树 1080p 性能预算** | 10,000 棵带 Impostor 的树场景（1920×1080，VSM 开）：远树 `1× drawIndexedIndirect` Scope `329` GPU 耗时 **`≤ 1.2 ms`**（目标 `≤ 0.8 ms`），相比全 VG 显著降低主视遍历与光栅耗时，0 GPU 错误 | `scratch/m2_impostor_perf.mjs` | `.local/validation/m2-impostor-perf/summary.json` |
+| **M2-G7 · 非 Impostor 零税回归（V5）** | `foliage-shading-wind`、`view-geometry-precull`、`view-geometry-coverage` 全绿；Bistro 1080p `nativeScopeSumMs` P50 增量 `≤ +0.15 ms`，Scope `329` 0 次执行，0 错误 | 串行 GPU 回归 + `bistro_verify.mjs` | `.local/validation/m2-bistro-regression/summary.json` |
+
+---
+
 ## 决策记录
 
 | 日期 | 模块 | 决定与理由 | 证据链接 |
@@ -156,12 +179,13 @@ verifies:
 | 2026-12-03 | 全局架构 | 正式退役百万静态零件平铺与 OEGPACK 7 `AssemblyDag` 路线，确立通用双通道 AAA 植被架构（共享底座 M1/M4 + 通道 A 宏观树 M2 + 通道 B 程序化地被 M3），引擎能力与场景内容彻底解耦 | [设计 §1.2](../design/eengine-vegetation-system-2026-12.md#12-候选比较与选型决策) · [历史归档](../history/design/eengine-vegetation-instance-hierarchy-2026-11.md) |
 | 2026-12-03 | M1 设计审计 | 逐行核读全部 5 处几何消费者源码与 `writing-technical-design` 模板，锁定 5 项关键架构决策：① 风参 `(windStrength, windFlutter)` 打包进全仓闲置的 `bounds_max.w`（零新增存储缓冲）；② 同步接入 `gi_view_receiver.ts`（守住 `0.0001` 深度校验）与 `opaque_directional_light.ts`；③ `apply_direct_physical_visible` 独立传 `visibility` 完整还原 Filament 着色半影；④ `(format.mask & 32u) == 0u` 无顶点色高度退化保根钉地；⑤ `GpuNativeMaterialScene` 自动扣除 `wind` 纹理槽守住 16 下限 | [设计 §2–§4](../design/eengine-vegetation-system-2026-12.md#2-现役与目标边界) |
 
+| 2026-12-03 | M2 实测升级 | 10,000 棵树 1080p 实测发现单遍前向 MRT 因 `frag_depth`+`discard` 禁用 Early-Z 产生 15–25× 过绘（`3.08 ms > 1.2 ms`），当场切换为 Visibility-Buffer `r32uint`（4 B/px，Scope `329`）+ 1× Deferred Compute Shade（Scope `331`），同时移除 `identity`/`response` 双 scratch 拷贝与 `RENDER_ATTACHMENT` 标志，总耗时降至 **`0.590 ms`**（5.2× 提速），关闭待决问题 #1 | [设计 §6](../design/eengine-vegetation-system-2026-12.md#6-m2-详细设计通道-a-宏观树远景-octahedral-impostor) · [性能页](../performance/vegetation.md) |
+
 ---
 
 ## 待验证问题
 
-> 仅保留仍会影响 M2–M4 架构选型的真实开放问题；不预写远期施工卡细节。
+> 仅保留仍会影响 M3–M4 架构选型的真实开放问题；M2 开放问题 #1 已关闭。
 
-1. **M2（Impostor 与 VisBuffer/GI 接入边界）**：远景 Octahedral Impostor 是作为带 `frag_depth` 的独立 GBuffer/Forward 合成 pass 直接接入 `OpaqueDirectionalLight` / `NativeSurface`，还是写入保留位 VisBuffer key 走统一延迟着色？——在 M2 开工前核读 `SmartImposter` + `WickedEngine impostorPS.hlsl` 后基于绑定预算与 1080p 实测决定。
-2. **M3（程序化地被与 GI / 地形输入契约）**：地被散射所需的地形高度/法线/材质坡度掩码由通用 `SurfaceProvider` 纹理图集提供还是直接采样场景深度/高度场？——M3 开工前核读 `bevy_feronia` + `WickedEngine hairparticle_simulateCS.hlsl` 后定案。
-3. **M4（VSM 静动双层页策略）**：对宏观风动树是采用「静态缓存页 + 动态稀疏页合并」还是「近景 `< D_wpo` 强制动态页 + 远景 `≥ D_wpo` 关闭 VSM 风位移」？——需在 M1 实机测出真实风动页失效率后在 M4 决策。
+1. **M3（程序化地被与 GI / 地形输入契约）**：地被散射所需的地形高度/法线/材质坡度掩码由通用 `SurfaceProvider` 纹理图集提供还是直接采样场景深度/高度场？——M3 开工前核读 `bevy_feronia` + `WickedEngine hairparticle_simulateCS.hlsl` 后定案。
+2. **M4（VSM 静动双层页策略）**：对宏观风动树是采用「静态缓存页 + 动态稀疏页合并」还是「近景 `< D_wpo` 强制动态页 + 远景 `≥ D_wpo` 关闭 VSM 风位移」？——需结合 M1 风动页失效率在 M4 核读 `Timberdoodle` 后决策。

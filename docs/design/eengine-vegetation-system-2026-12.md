@@ -352,43 +352,136 @@ flowchart TB
 
 ---
 
-## 6. 后续模块边界（M2–M5）与待决问题
+## 6. M2 详细设计：通道 A 宏观树远景 Octahedral Impostor
 
-> 按设计纪律，本节只明确后续模块职责边界、进入前置、待核读上游与开放问题，不预先锁死 M2–M5 的内部字节布局与 shader 代码细节。
+> **进入前提**：M1（`60fc3918`）已闭合全部 G1–G7 门；已逐行核读 `Godot-Octahedral-Impostors`（`706e9a55` MIT）、`SmartImposter`（`fe2ac7cc` MIT）与 `WickedEngine`（`0c97cfcd` MIT）三套上游源码，并结合本仓 `view_geometry_cull.ts`（8 storage buffer 硬限）与 `NativeTemporalSeed.ts`（32 B/sample MRT 硬限）完成全链路闭环定案。
+
+### 6.1 架构决策：独立 Forward MRT + 精确 `frag_depth` 合成（关闭待决问题 #1）
+
+| 候选路线 | 做法 | 与本仓契合度与优劣 | 结论 |
+| :--- | :--- | :--- | :--- |
+| **选定路线 · Visibility-Buffer `drawIndexedIndirect`（Scope `329`）+ 1× Deferred Compute Shade（Scope `331`）** | 紧接 `NativeSurface/native opaque` 之后、`EnvironmentResolvePass` 之前执行：Pass 1（Scope `329`）以 1× `drawIndexedIndirect` 光栅化极轻 `r32uint`（`slot + 1u`，仅 **4 B/sample ≤ 32 B**）+ 精确 reverse-Z `frag_depth`（按 Mip 阶梯采用 1/3 帧 alpha-first 剔除）；Pass 2（Scope `331`）以 1× 全屏 Compute 仅对胜出像素零过绘执行完整 3 帧重心视差 + Filament PBR/SSS + 13-tap VSM + 4-tap IBL + `TemporalSeed`，直接写入 `nativeHdr` / `seed` / `response` / `identity`（**4/4 storage textures，5/8 storage buffers**） | ① 彻底消除 10,000 棵树林 15–25× 过绘（实测总耗时由前向 MRT `3.08 ms` 骤降至 `0.590 ms`）；② 0 修改既有 VG VisBuffer key ABI、0 额外 `RENDER_ATTACHMENT`/scratch 拷贝；③ 自动享有 `EnvironmentResolvePass` 物理大气透视/体积雾与 `NativeTaa` 精确运动向量；④ 非 Impostor 场景（Bistro）0 Pass、0 绑定、0 税（V5） | **采用** |
+| **否决路线 · 单遍前向 20 B/sample MRT（Scope `329` + `impostor_stamp_identity`）** | 单遍前向直接写 `HDR`+`seed`+`response`+`frag_depth`，再以 Compute 补写 `identity` | 实机 10,000 棵树 1080p 验证表明 `frag_depth` + `discard` 禁用 Early-Z，导致每像素 15–25× 重叠执行 13-tap VSM 与 IBL（P50 `3.08 ms > 1.2 ms` 门槛），且遮挡后方 VG 需额外 `response.w` 标记位与双 scratch 拷贝；改为 Visibility-Buffer + 1× Deferred Compute 后性能提升 **5.2×** 且结构更简 | 否决 |
+| 否决路线 · 写入 VisBuffer 保留位走统一 `NativeSurface` | 在 `PackedVisibility` 光栅广告牌并把八面体 UV/帧索引编码入 VisBuffer | `NativeSurface` 已有 4 Group / 13–14 Storage Buffers，无法再塞入 3 张 2D Array 图集且每像素仍需重新做 3 帧视差与深度写回；收益为负 | 否决 |
+
+### 6.2 端到端数据流（Producer → Product → Consumer）
+
+```mermaid
+flowchart LR
+  subgraph Bake["1. GPU 半八面体离线/加载期烘焙（OctahedralImpostorBaker）"]
+    Proto["任意树原型（Mesh/Geometry + StandardMaterial）"] -->|"N×N 正交半八面体视图"| Baker["GBuffer Bake Pass\n(Albedo+Alpha / ObjNormal+Depth / ORM+SSS)"]
+    Baker --> Dilate["Cell 内边沿膨胀 Compute\n(消除透明边缘黑边)"]
+    Dilate --> Mip["Cell 内 AlphaCoverage 保覆 Mip Compute\n(防止远景变稀消失)"]
+    Mip --> Atlas["OctahedralImpostorAtlas\n3× texture_2d_array (rgba8unorm) + Metadata UBO/SSBO"]
+  end
+  subgraph Cull["2. GPU 双轨无分支分流（cull_instances 复用 8 Storage Buffers）"]
+    IG["GpuInstanceGroups\n(64-slot 粗剔除)"] --> CI["cull_instances\n主视图 HasImpostor 按投影像素高 + 1-bit 滞回分流"]
+    CI -->|"高 > T·(1+h) → 近景 VG"| VG["visible_slots → VG Traversal / VisBuffer"]
+    CI -->|"高 < T·(1-h) → 远景 Impostor"| ImpList["impostor_visible_slots (复用 binding 8)\n0 VG 遍历 / 0 frameInstances 快照"]
+    ImpList --> Prep["prepare_impostor_indirect\n写 drawIndexedIndirect(6, N) + 刷新 prev_bitmap"]
+  end
+  subgraph Shade["3. Visibility-Buffer 光栅（Scope 329）+ 1× 延迟 Compute 着色（Scope 331）"]
+    Prep --> Draw["1× drawIndexedIndirect (Scope 329)\n仅写 r32uint (4 B/px) + reverse-Z frag_depth"]
+    Atlas --> Draw
+    Draw -->|"r32uint (slot+1) + Depth"| ShadeCS["Foliage/impostor deferred shade (Scope 331)\n1× 零过绘 Compute：3 帧视差 + Filament PBR/SSS + VSM + IBL\n直写 HDR / Seed / Response / Identity=0xfffffffeu"]
+    ShadeCS --> Env["EnvironmentResolvePass\n(大气透视 + 雾 + 透明) → NativeTaa/FSR3"]
+  end
+```
+
+### 6.3 关键算法与数学合同
+
+1. **半八面体映射（忠实移植 `Godot-Octahedral-Impostors 706e9a55` `octahedral_utils.gd` + `ImpostorShader.shader`）**：
+   - CPU 烘焙与 WGSL 运行时共享同一对互逆公式（`octahedral_impostor_math.ts` 单源真值）：
+     - `octa_hemi_encode(dir)`：`d = normalize(vec3f(dir.x, max(dir.y, 1e-4), dir.z))`, `o = d / (|d.x| + |d.y| + |d.z|)`, `grid01 = vec2f(o.x + o.z, o.z - o.x) * 0.5 + 0.5`；
+     - `octa_hemi_decode(grid01)`：`p = vec3f(u - v, 0, -1 + u + v)`, `p.y = 1 - |p.x| - |p.z|`, `normalize(p)`。
+   - **3 帧重心视差混合**：
+     - 对 `grid = clamp(grid01, 0, 1) * (N - 1)` 取 `base = min(floor(grid), N - 2)` 与 `fr = grid - base`；
+     - 按对角线 `fr.x > fr.y`（与 `Godot` `quadBlendWeights` 同构）划分三角形得到 3 个相邻格 `(f0, f1, f2)` 及其严格归一化重心权重 `(w0, w1, w2)`（`w0 + w1 + w2 == 1`）；
+     - 每个格做 `SmartImposter fe2ac7cc` 式半纹素边界 clamp `atlasUV(cell, clamp(uv, pad, 1 - pad))` 与深度图视差偏移（1 次深度采样校正 UV 偏移并沿视线方向偏移世界位置写出精确 reverse-Z `frag_depth`）；
+     - 对 3 帧的 Albedo/Alpha、ObjectNormal（经实例旋转矩阵转世界法线并重归一化）、线性深度、ORM/SSS 按权重混合（若某帧 `alpha < 0.02` 则用有效覆盖权重归一化防透明背景污染法线/深度）。
+2. **`cull_instances` 零额外 Storage Buffer 双轨分流（严守 `maxStorageBuffersPerShaderStage = 8`）**：
+   - 核查现役 `view_geometry_cull.ts:198-206`：`cull_instances` 已有恰好 8 个 Storage Buffer（bindings `2,3,4,5,6,7,8,9`）。
+   - 主视图（`patch_mode == 0` 且 `view.orthographic.w == 0.0`）原本完全未消费 binding 6（`main_visible_bitmap`）与 binding 8（`patch_slots`）。M2 在主视图复用于：
+     - `cull.wind.y` = `impostor_proj_scale = viewportHeight * proj[1][1] * 0.5`；
+     - `cull.wind.z` = `impostor_threshold_px`（`0` 时完全关闭，Bistro 等非 Impostor 场景走 0 开销原路）；
+     - `cull.wind.w` = `impostor_hysteresis`（默认 `0.15`，对应迟滞带 `[0.85·T, 1.15·T]`）；
+     - binding 6 读上一帧 1-bit `impostor_prev_bitmap`（有状态迟滞防镜头抖动来回跳变）；
+     - binding 8 写本帧 `impostor_visible_slots`（直接复用已有双通道 64-lane workgroup prefix sum `instance_prefix: array<vec2u, 64>`！）；
+   - 落入 Impostor 轨的远树 `keep = 0u`（**完全跳过 VG `visible_slots`、`indirect_snapshot`、`emit_visible_seeds`、簇遍历与 VisBuffer 光栅**）。
+3. **原型表映射（不扩容 176 B `EEngineInstanceRecord`）**：
+   - 借鉴 `WickedEngine impostor_prepareCS.hlsl:34`：由 `OctahedralImpostorAtlas` 维护每原型记录表（`OctahedralImpostorEntry`，64 B/原型，最大支持 256 个树种层）与 `geometryToImpostorLayer: i32[]`（4 B/资产，默认 `-1`）；
+   - 资产挂载 Impostor 后，`ScenePublication` / `GpuScene` 自动置位 `GPU_INSTANCE_FLAGS.HasImpostor = 1 << 15`。
+
+### 6.4 M2 Cost Card 与 WebGPU 绑定预算
+
+| 成本项 | 规格与预算 | 显存 (`active`) | 1080p GPU 耗时（10,000 棵远树推算） | 非 Impostor 场景（`p = 0%`） |
+| :--- | :--- | :--- | :--- | :--- |
+| **`OctahedralImpostorAtlas`** | 默认 `12×12` 网格 × `128×128`/格 = `1536×1536`（或 `8×8×128 = 1024×1024`），3× `texture_2d_array<rgba8unorm>` 含完整 mip 链 | 每原型 `1024²` 约 **16 MiB**（含 mip），`1536²` 约 **36 MiB**；8 树种 `1024²` = **128 MiB** | 一次性加载期 GPU 烘焙（`~15–35 ms`/树种）；稳态 `0 ms` | **0 B / 0 ms**（惰性创建） |
+| **`cull_instances` 双轨分流** | 复用既有 8 Storage Buffer + 双通道 prefix sum | `+16 KiB`（`impostor_prev_bitmap`）+ `4 B/可见远树` | `≤ 0.04 ms`（10k 树 ≈ 156 groups） | **0 B / 0 ms**（`wind.z == 0` 短路） |
+| **`prepare_impostor_indirect`（Scope `330`）** | 1× Compute（写 `20 B` indirect args + 刷 `prev_bitmap`） | `20 B` | 实测 P50 **`0.000 ms`** / P95 **`0.066 ms`** | **0 dispatch** |
+| **`OctahedralImpostorPass` Vis + 1× Deferred Shade（Scope `329` + `331`）** | 1× `drawIndexedIndirect(6, N)` 写 `r32uint`（4 B/px）+ 1× Compute 零过绘直写 `HDR/seed/response/identity` | 1× 瞬态 `r32uint`（FrameGraph 池复用） | 10,000 棵树 1080p 实测混合 P50 **`0.590 ms`**（329 `0.262 ms` + 331 `0.328 ms` ≤ `0.8 ms` 目标） | **0 pass / 0 ms**（无 Impostor 实例时不编排入图） |
+
+**WebGPU 绑定上限逐 Pass 核对**：
+- `cull_instances`：1 Bind Group，**8 / 8** Storage Buffers（+0，通过 `view-geometry-storage-limit`），2 Uniforms；
+- `OctahedralImpostorPass` Vis Raster（Scope `329`）：2 Bind Groups（`≤ 4`），VS 4 Storage Buffers（`≤ 8`），FS 2 Sampled Textures + 1 Sampler，MRT **4 B/sample**（`r32uint ≤ 32 B`）；
+- `OctahedralImpostorPass` Deferred Shade（Scope `331`）：3 Bind Groups（`≤ 4`），**5 Storage Buffers**（`≤ 8`），**4 Storage Textures**（`out_hdr`/`out_seed`/`out_response`/`out_identity` `≤ 4`），**9 Sampled Textures**（`≤ 16`）。
+
+### 6.5 生命周期矩阵（M2）
+
+| 事件 | 契约行为 |
+| :--- | :--- |
+| **Bake / 注册原型** | GPU 同步编码（Bake → Dilate → AlphaCoverage Mip → CopyToLayer），烘焙临时靶立即销毁并退还 `ResourceAccounting`，图集层立即可消费 |
+| **动态新增 / 删除树实例** | `GpuScene.patch()` 自动维护 `HasImpostor` 位与 `GpuInstanceGroups`；下一帧 `cull_instances` 自动分流 |
+| **Viewport Resize** | 仅重新绑定 FrameGraph 瞬态 `nativeHdr`/`depth`/`seed`/`response` 视图，Impostor 图集与 PSO **不重建** |
+| **FrameGraph Abort** | `impostor_prev_bitmap` 仅在提交成功后更新；Abort 不污染滞回状态 |
+| **DeviceLost / Destroy** | `OctahedralImpostorAtlas.destroy()` 与 `OctahedralImpostorPass.destroy()` 释放全部纹理/缓冲/计账句柄；0 泄漏 |
+
+---
+
+## 7. 后续模块边界（M3–M5）与待决问题
+
+> 按设计纪律，本节只明确尚未开卡模块的职责边界、进入前置与待核读上游，不预先锁死 M3–M5 的内部细节。
 
 | 模块 | 边界与职责 | 进入前置 | 待核读上游候选（开工前逐行核读） |
 | :--- | :--- | :--- | :--- |
-| **M2 · 通道 A 宏观树远景 Octahedral Impostor** | 离线多视角半八面体烘焙（Albedo/Alpha、WorldNormal、Depth、Roughness/AO，接入现役 NVTT `AlphaCoverage`）+ `cull_instances` 按屏幕投影尺寸分流至 VG 轨或 Impostor 轨 + 单次 `drawIndexedIndirect` 写精确 `frag_depth` 汇入统一光照/VSM/GI | M1 闭合；`GPU_INSTANCE_FLAGS.HasImpostor = 1 << 15` 就位 | `SamG-Coder/SmartImposter` (`fe2ac7cc`, MIT)、`wojtekpil/Godot-Octahedral-Impostors` (`706e9a55`, MIT)、`WickedEngine` (`0c97cfcd`, MIT `impostor_prepareCS / impostorPS`) |
-| **M3 · 通道 B 程序化 GPU 地被散射 + Bend SSS** | 独立 `GpuFoliageScatter`（相机周围 16 m 滑窗 Compute 散射、24 B/实例有界缓冲不进 `GpuScene`、Voronoi 丛聚 + 远距稀释增宽 + 地形颜色/法线融合、双阶段 HZB 剔除、接入 M1 风场与次表面）+ Bend Studio 屏幕空间接触阴影 | M1 闭合（共享风场与次表面底座）；M2 可独立并行或串行 | `WickedEngine` (`0c97cfcd`, MIT `hairparticle_simulateCS.hlsl`)、`NicoZweifel/bevy_feronia` (`f3ab133f`, Apache-2.0)、`simondevyoutube/Quick_Grass` (`6b561642`, MIT)、Bend Studio `bend_sss_gpu.h` (MIT) |
-| **M4 · VSM 静动分离缓存 + WPO Disable Distance** | 为 VSM 引入 Static/Dynamic 双层页缓存或风动距离截断（`WPO Disable Distance`），实现近景真风动投影与远景刚体静态页零重绘，杜绝整林吹风导致的 VSM 爆页 | M1 闭合（风位移已存在）；建议在 M2 之后同时覆盖树与 Impostor 投影 | `Sunset-Flock/Timberdoodle` (`4ab9446c`, Apache-2.0)、UE 5.3+ Rigid VSM / WPO Disable Distance 公开设计文档（仅参考思路不搬代码） |
+| **M3 · 通道 B 程序化 GPU 地被散射 + Bend SSS** | 独立 `GpuFoliageScatter`（相机周围 16 m 滑窗 Compute 散射、24 B/实例有界缓冲不进 `GpuScene`、Voronoi 丛聚 + 远距稀释增宽 + 地形颜色/法线融合、双阶段 HZB 剔除、接入 M1 风场与次表面）+ Bend Studio 屏幕空间接触阴影 | M1 闭合（共享风场与次表面底座）；M2 闭合后开卡 | `WickedEngine` (`0c97cfcd`, MIT `hairparticle_simulateCS.hlsl`)、`NicoZweifel/bevy_feronia` (`f3ab133f`, Apache-2.0)、`simondevyoutube/Quick_Grass` (`6b561642`, MIT)、Bend Studio `bend_sss_gpu.h` (MIT) |
+| **M4 · VSM 静动分离缓存 + WPO Disable Distance** | 为 VSM 引入 Static/Dynamic 双层页缓存或风动距离截断（`WPO Disable Distance`），实现近景真风动投影与远景刚体静态页零重绘，杜绝整林吹风导致的 VSM 爆页 | M1–M2 闭合 | `Sunset-Flock/Timberdoodle` (`4ab9446c`, Apache-2.0)、UE 5.3+ Rigid VSM / WPO Disable Distance 公开设计思路 |
 | **M5 · 原版森林综合标杆验收与死链清理** | 使用未修改原版 `polyhaven_pine_fir_forest.blend`（常规树实例 + 程序化地被）验证 1080p 60 FPS 全链路 AAA 画质与 `v0-q-metric`；彻底删除退役的 OEGPACK 7 装配死代码与旧 119 万零件拆件脚本 | M1–M4 全部闭合 | 无新增上游 |
 
 ---
 
-## 7. 来源
+## 8. 来源
 
-按 [来源研究规范](../../.agents/skills/writing-technical-design/references/source-research.md) 与 [来源账本](../porting/README.md)，严格区分 **M1 已核源码** 与 **M2–M4 待核读候选**。
+按 [来源研究规范](../../.agents/skills/writing-technical-design/references/source-research.md) 与 [来源账本](../porting/README.md)，严格区分 **已采用 / 已核源码** 与 **待核读候选**。
 
-### 7.1 已核源码（M1 拟忠实移植）
+### 8.1 已采用（M1）
 
 1. **Google Filament — 双面次表面散射（直光 + IBL）**
-   - **身份与许可**：`google/filament` commit `41f996de8fcc2d6b60b73159aa1bc44a05a40700` · `Apache-2.0`
-   - **核读源码与原始闭环**：
-     - `shaders/src/surface_shading_model_subsurface.fs`（L1–46，`surfaceShading`）：基于 `subsurfaceColor`、`subsurfacePower`、`thickness`，用 `pow4(occlusion)` 做漫反射着色半影，用 `exp2(scatterVoH * power - power)` 球面高斯做前向透射并与 `backScatter = saturate(NoL * thickness + (1 - thickness)) * 0.5` 混合，再乘 `(1 - thickness)`。
-     - `shaders/src/surface_light_indirect.fs`（L437–447，`evaluateSubsurfaceIBL`）：用 `pow(saturate(dot(v, -n)), 2.0)` 与背面环境辐照度做间接光次表面穿透。
-   - **本地缝合点与差异**：落点 `lighting_brdf.ts`、`native_surface_lighting.ts`、`native_surface.ts::native_environment`。保留全部数学形式；差异仅在于：① EEngine 采用 `opaque_directional`（`rgba16float`）传递 `(unshadowed_irradiance, shadow)`，改由 `apply_direct_physical_visible` 传入 `visibility` 实现着色半影并在 `shadow == 0` 处严格归零防深影漏光；② 间接次表面在近景 GI 有效域直接复用已取样的 `gi_probe` 反向 SH 求值，省去额外纹理采样。
-   - **结论**：许可兼容、源码已逐行核读、闭环完全匹配，**M1 忠实移植**（采用状态在 M1 闭合验收后由「拟择核移植」更新为「已采用」）。
+   - **身份与许可**：`google/filament` commit `41f996de8fcc2d6b60b73159aa1bc44a05a40700` · `Apache-2.0`（随包许可 `engine/src/render/assets/foliage/Filament-LICENSE.txt`）
+   - **核读源码与落地**：`surface_shading_model_subsurface.fs`（L1–46）+ `surface_light_indirect.fs`（L437–447）→ `lighting_brdf.ts`、`native_surface_lighting.ts`、`native_surface.ts::native_environment`（M1 已验收采用）。
 
 2. **WickedEngine — 全局双帧向量风场**
+   - **身份与许可**：`turanszkij/WickedEngine` commit `0c97cfcdc2a146e12e31ef9464a7aece71706264` · `MIT`（随包许可 `engine/src/render/assets/foliage/WickedEngine-LICENSE.txt`）
+   - **核读源码与落地**：`windCS.hlsl`（L1–33）+ `globals.hlsli`（L2237–2260）→ `GlobalWindField.ts`、`foliage_wind.ts`（M1 已验收采用）。
+
+### 8.2 已核源码（M2 拟忠实移植）
+
+3. **Godot-Octahedral-Impostors — 半八面体映射、3 帧视差与边沿膨胀烘焙**
+   - **身份与许可**：`wojtekpil/Godot-Octahedral-Impostors` commit `706e9a5550e77844815c8608879514e702d77e84` · `MIT`（随包写入 `engine/src/render/assets/foliage/GodotOctahedralImpostors-LICENSE.txt`）
+   - **核读源码**：`octahedral_utils.gd`（L4–29 `octa_hemisphere_enc`）、`ImpostorShader.shader`（L52–65 `VecToHemiSphereOct`、L96–105 `OctaHemiSphereEnc`、L157–234 `quadBlendWeights`/`virtualPlaneUV`/`calcuateXYbasis`、L345–375 `recalculateUV` 视差混合）与 `dilatate_pipeline.gd` 透明边沿膨胀。
+   - **本地适配**：完整移植半八面体 3 帧重心视差数学至 WGSL（`octahedral_impostor.ts`），并将 Godot 离线烘焙工具适配为 WebGPU GPU Compute+Render 一体化烘焙器（`OctahedralImpostorBaker.ts`），补充 cell 内保覆 AlphaCoverage Mipmap 生成与 reverse-Z `frag_depth` 写出。
+
+4. **SamG-Coder/SmartImposter — Cell 半纹素 Mip 边界保护与深度视差校正**
+   - **身份与许可**：`SamG-Coder/SmartImposter` commit `fe2ac7cca5a12531b0a6c3bfc36d68f5008fde3d` · `MIT`（随包写入 `engine/src/render/assets/foliage/SmartImposter-LICENSE.txt`）
+   - **核读源码**：`shaders/impostor.rint`（L38–41 `atlasUV` 半纹素 mip padding 防串格、L148–165 半八面体三角划分、L180–225 屏幕足迹 mip 估算与 LOD 过渡）。
+   - **本地适配**：不移植其 Vulkan Hardware Ray Tracing（`VK_KHR_ray_tracing_pipeline`）执行模型；仅忠实吸收其 `atlasUV` 逐 mip 半纹素内缩防串格与屏幕足迹 mip 选取。
+
+5. **WickedEngine — GPU 间接广告牌合批与原型索引寻址**
    - **身份与许可**：`turanszkij/WickedEngine` commit `0c97cfcdc2a146e12e31ef9464a7aece71706264` · `MIT`
-   - **核读源码与原始闭环**：
-     - `WickedEngine/shaders/windCS.hlsl`（L1–33，`compute_wind` / `main`）与 `globals.hlsli`（L2237–2260，`sample_wind` / `sample_wind_prev`）：全局 Compute 每帧更新风场，显式区分当前帧与上一帧风向量，所有几何和粒子消费者通过统一的 `sample_wind` / `sample_wind_prev` 获取位移与运动向量。
-   - **本地缝合点与差异**：落点 `GlobalWindField.ts`、`foliage_wind.ts` 及 4 个几何消费者。WebGPU 适配：WickedEngine 上游为 3D 风纹理（结合其场景风力体），EEngine M1 适配为 `256×256 rgba16float` 2D 世界 XZ 环绕双帧纹理（`.rg=curr` / `.ba=prev`，双纹 ping-pong 规避读写同纹），在仅 `1.00 MiB` 显存下保留完整的双帧动态变风精确运动向量语义；顶点变形叠加 CryEngine/O3DE 经典主干弧长保长弯曲与枝叶三级权重。
-   - **结论**：许可兼容、源码已核读，**M1 适配移植**。
+   - **核读源码**：`impostor_prepareCS.hlsl`（L33–110 经 `geometry.impostorSliceOffset` 寻址 + workgroup 前缀原子追加 `drawIndexedIndirect`）、`impostorVS.hlsl`（L14–29）、`impostorPS.hlsl`（L10–72 接入统一光照/雾）。
+   - **本地适配**：将 WickedEngine 单轴 8 视角柱面切换升级为半八面体全视角（含俯视树冠），直接复用本仓 `cull_instances` 双通道前缀和实现单次 `drawIndexedIndirect`。
 
-### 7.2 候选来源（M2–M4，待对应模块开工前核读源码）
+### 8.3 候选来源（M3–M4，待对应模块开工前核读源码）
 
-> 以下条目仅锁定候选仓库、当前主干 commit 与许可类型，**尚未完成源码级核读与采用裁决**，不为未核代码背书：
-- **M2 候选**：`SamG-Coder/SmartImposter`（`fe2ac7cca5a12531b0a6c3bfc36d68f5008fde3d`，`MIT`）、`wojtekpil/Godot-Octahedral-Impostors`（`706e9a5550e77844815c8608879514e702d77e84`，`MIT`）、`WickedEngine`（`0c97cfcd`，`MIT`，`impostor_prepareCS.hlsl` / `impostorPS.hlsl`）。
 - **M3 候选**：`WickedEngine`（`0c97cfcd`，`MIT`，`hairparticle_simulateCS.hlsl`）、`NicoZweifel/bevy_feronia`（`f3ab133f683791e5f52b8ed57e88cb40b3c9b4b3`，`Apache-2.0`）、`simondevyoutube/Quick_Grass`（`6b56164272f213e353a4045d1439d071d5a968cd`，`MIT`）、Bend Studio `bend_sss_gpu.h`（`MIT`）。
 - **M4 候选**：`Sunset-Flock/Timberdoodle`（`4ab9446c07ccaa97a03e6f719275fe98d362be25`，`Apache-2.0`）。

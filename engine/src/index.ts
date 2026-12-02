@@ -45,6 +45,24 @@ export {
   type FoliageWindSnapshot,
 } from "./render/foliage/WindState.js";
 export {
+  OctahedralImpostorAtlas,
+  type OctahedralImpostorAtlasBindings,
+  type OctahedralImpostorAtlasConfig,
+  type OctahedralImpostorHandle,
+} from "./render/foliage/OctahedralImpostorAtlas.js";
+export {
+  bakeOctahedralImpostor,
+  type BakeOctahedralImpostorOptions,
+  type ImpostorBakeSubmesh,
+} from "./render/foliage/OctahedralImpostorBaker.js";
+export {
+  octaHemiEncodeCpu,
+  octaHemiDecodeCpu,
+  computeImpostorFrameBasisCpu,
+  computeImpostorTriangleCpu,
+  decideImpostorTrackCpu,
+} from "./shaders/foliage/octahedral_impostor.js";
+export {
   AMBIENT_OCCLUSION_DEFAULT_SETTINGS,
   resolveAmbientOcclusionSettings,
   type AmbientOcclusionSettings,

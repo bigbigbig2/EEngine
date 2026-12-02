@@ -100,6 +100,8 @@ export interface VirtualGeometrySceneSource {
   readonly boundsMax?: Float32Array;
   readonly flags?: Uint32Array;
   readonly debugIds?: Uint32Array;
+  /** Optional geometry_record_index -> OctahedralImpostorAtlas layer mapping. */
+  readonly impostorLayers?: ReadonlyMap<number, number>;
 }
 
 export interface PackedSceneMaterialPatch {
@@ -165,6 +167,8 @@ export interface GpuRenderWorldRuntime {
   readonly instanceCount: number;
   /** Number of resident instances whose current material class is BLEND. */
   readonly transparentInstanceCount: number;
+  /** True when at least one published instance maps to a baked Octahedral Impostor layer. */
+  readonly hasImpostors: boolean;
   /** Incremental possible-bin truth; it never contains per-view visible counts. */
   readonly activeShadingSummary: Readonly<ActiveShadingSummary>;
   /** Atomic CPU scene publication used to derive one immutable GPU revision. */
@@ -291,6 +295,9 @@ export class GpuRenderWorld {
     const trustedDelta = prior && delta?.previous === this.publicationSources.get(prior) ? delta : undefined;
     const validateRows = trustedDelta?.edits.map((edit) => edit.index);
     validateVirtualSource(source, undefined, validateRows);
+    if (source.impostorLayers !== undefined && source.impostorLayers.size > 0) {
+      this.graphics.impostorAtlas.syncGeometryLayerMapping(source.assetCount, source.impostorLayers);
+    }
     const maximumBinding = Math.min(
       this.graphics.device.limits.maxStorageBufferBindingSize,
       this.graphics.device.limits.maxBufferSize,
@@ -543,6 +550,7 @@ export class GpuRenderWorld {
       get transparentInstanceCount() {
         return classification.transparentInstanceCount;
       },
+      hasImpostors: (source.impostorLayers?.size ?? 0) > 0,
       get activeShadingSummary() {
         return requireShadingPublication(classification).summary;
       },

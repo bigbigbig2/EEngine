@@ -119,6 +119,8 @@ export type FrameProgramRequest = FrameProgramBase &
         bootstrapShading?: boolean;
         hasOpaqueLit?: boolean;
         hasTransparency?: boolean;
+        /** True when distant macro-tree Octahedral Impostors are active for this scene. */
+        hasImpostors?: boolean;
         /** Scheme S GI profile; absent means no `indirect-diffuse` producer. */
         globalIllumination?: GlobalIlluminationProfile;
         reflectionProfile?: SssrProfile;
@@ -875,6 +877,7 @@ function structuralKey(request: FrameProgramRequest): string {
     request.bootstrapShading === true,
     request.hasOpaqueLit ?? request.hasLit,
     !!request.hasTransparency,
+    !!request.hasImpostors,
     request.globalIllumination ?? "off",
     request.reflectionProfile ?? "off",
     request.reflectionResolution ?? "low-rate",

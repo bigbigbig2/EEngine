@@ -1,4 +1,5 @@
 import type { NativeTransparency } from "../surface/NativeTransparency.js";
+import type { OctahedralImpostorPass } from "../foliage/OctahedralImpostorPass.js";
 import { nativeSurfaceDebugMode, isNativeSurfaceOverlay } from "../../debug/NativeSurfaceDebug.js";
 import { cloudEntries } from "../environment/CloudResources.js";
 import { PHYSICAL_LIGHTING_DIAGNOSTICS } from "../environment/PhysicalEnvironmentState.js";
@@ -59,6 +60,7 @@ export type FrameProgramOwners = Readonly<{
   visibility: VisibilityFeature;
   temporalSeed: NativeTemporalSeed;
   surface: NativeSurface;
+  impostors?: OctahedralImpostorPass;
   transparency: NativeTransparency;
   radiometry: GpuRadiometryPass;
   bloom: BloomPass;
@@ -1334,7 +1336,7 @@ function compileSceneGraph(
       prepareNative(data, resources);
       const command = context.encoder as GPUCommandContext;
       owners.surface.encode(command.gpu_encoder);
-      if (frameTemporalPolicy(request) === "bypass") {
+      if (frameTemporalPolicy(request) === "bypass" && !(request.hasImpostors && owners.impostors !== undefined)) {
         frame.temporalSeed.acceptSurfaceWrite(command, {
           seed: texture(seed),
           response: texture(reactive),
@@ -1414,6 +1416,111 @@ function compileSceneGraph(
   reactive = native.write(tileResponse);
   seed = native.write(tileSeed);
   identity = native.write(tileIdentity);
+  let sceneDepth = result.frame.depth;
+  if (request.hasImpostors && owners.impostors !== undefined) {
+    const impostorPassOwner = owners.impostors;
+    let impostorVis = -1;
+    const impostorRender = graph.withStage("surface", "OctahedralImpostors", () =>
+      graph.add("Foliage/octahedral impostors", nativeFrame, (data, resources, context) => {
+        const frame = data.bindings;
+        const command = context.encoder as GPUCommandContext;
+        const texture = (id: ResourceId): GPUTexture => {
+          const value = resources.get(id) as GPUTexture & { gpu_texture?: GPUTexture };
+          return value.gpu_texture ?? value;
+        };
+        const impBindings = frame.job.prepared.execution.impostorBindings;
+        const atlasBindings = frame.view.impostorAtlas.bindings;
+        if (impBindings && atlasBindings) {
+          const gpuCam = frame.view.camera;
+          const camWorld = frame.camera.worldMatrix;
+          const prevCam = frame.temporalSeed.previousCamera;
+          const lightingEntries = request.hasLit
+            ? nativeLightingEntries(frame, resources, { includeAo: false })
+            : owners.surface.absentEnvironmentEntries;
+          const physicalSun = frame.environment !== null;
+          const vsmFilter =
+            physicalSun && vsmSamplingConstants !== null && vsmAtlasDepth !== null ? "stable-pcf" : null;
+          impostorPassOwner.encodeRender(command.gpu_encoder, {
+            width: request.internalWidth,
+            height: request.internalHeight,
+            viewMatrix: frame.camera.viewMatrix,
+            projectionMatrix: gpuCam.projectionMatrix,
+            viewProjection: gpuCam.viewProjectionMatrix,
+            inverseViewProjection: gpuCam.view_projection_matrix_inverse,
+            previousView: prevCam.view,
+            previousProjection: prevCam.projection,
+            cameraPosition: [camWorld[12]!, camWorld[13]!, camWorld[14]!],
+            hasPreviousCamera: frame.temporalSeed.frame.previousValid,
+            frameIndex: frame.frameIndex,
+            worldToUnit: frame.view.environment.scene.physical_environment.worldToUnit,
+            preExposure: resources.get(gpuPreviousExposure) as GPUBuffer,
+            sourceInstances: impBindings.sourceInstances,
+            visibleImpostors: impBindings.visibleSlots,
+            indirectArgs: impBindings.drawArgs,
+            atlas: atlasBindings,
+            lightingEntries,
+            hasLights: request.hasLit,
+            physicalSun,
+            vsmFilter,
+            visibilityTarget: texture(impostorVis),
+            depthTarget: texture(sceneDepth),
+            colorTarget: texture(nativeHdr),
+            temporal: {
+              seedTarget: texture(seed),
+              responseTarget: texture(reactive),
+              identityTarget: texture(identity)
+            }
+          });
+        }
+        if (frameTemporalPolicy(request) === "bypass") {
+          frame.temporalSeed.acceptSurfaceWrite(command, {
+            seed: texture(seed),
+            response: texture(reactive),
+            identity: texture(identity)
+          });
+        }
+      })
+    );
+    for (const id of [
+      nativeHdr,
+      sceneDepth,
+      seed,
+      reactive,
+      identity,
+      frameInstancesAfterShadow,
+      gpuPreviousExposure,
+      lightRecords,
+      clusters?.parameters,
+      clusters?.lookup,
+      clusters?.data,
+      surfaceEnvironment?.diffuse,
+      surfaceEnvironment?.specular,
+      surfaceEnvironment?.dfg,
+      vsmSamplingConstants,
+      vsmAtlasDepth,
+      vsmContentVersion,
+      lightingRanges,
+      physicalEnvironmentSun,
+      atmosphereEnvironment
+    ]) {
+      if (id !== undefined && id !== null) {
+        impostorRender.read(id);
+      }
+    }
+    impostorVis = impostorRender.create("Foliage/impostor visibility", {
+      kind: "transient_texture",
+      width: request.internalWidth,
+      height: request.internalHeight,
+      format: "r32uint",
+      domain: "internal-full",
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING
+    });
+    nativeHdr = impostorRender.write(nativeHdr);
+    sceneDepth = impostorRender.write(sceneDepth);
+    seed = impostorRender.write(seed);
+    reactive = impostorRender.write(reactive);
+    identity = impostorRender.write(identity);
+  }
   const temporalPolicy = frameTemporalPolicy(request);
   const inlineTemporalClassify = frameUsesInlineTemporalClassification(request);
   const temporalDebug =
@@ -1453,7 +1560,7 @@ function compileSceneGraph(
         const lighting = captureLighting
           ? {
               litColor: texture(nativeHdr),
-              depth: texture(result.frame.depth),
+              depth: texture(sceneDepth),
               visibility: texture(result.frame.visibilityKey),
               preExposure: resources.get(gpuPreviousExposure) as GPUBuffer,
             }
@@ -1463,7 +1570,7 @@ function compileSceneGraph(
     );
     giCap.read(nativeHdr);
     if (captureLighting) {
-      giCap.read(result.frame.depth);
+      giCap.read(sceneDepth);
       giCap.read(result.frame.visibilityKey);
       giCap.read(gpuPreviousExposure);
     }
@@ -1520,7 +1627,7 @@ function compileSceneGraph(
               height: frame.view.height,
               output: texture(corrected),
               receivers: resources.get(reflectionSurface) as GPUBuffer,
-              depth: texture(result.frame.depth),
+              depth: texture(sceneDepth),
               nearestDepth: texture(nearestDepth!),
               opaqueRadiance: texture(nativeHdr),
               environment: texture(reflectionEnvironment),
@@ -1567,7 +1674,7 @@ function compileSceneGraph(
     for (const id of [
       reflectionSurface,
       nativeHdr,
-      result.frame.depth,
+      sceneDepth,
       nearestDepth!,
       seed,
       reactive,
@@ -1689,7 +1796,7 @@ function compileSceneGraph(
               frame.view.environment.scene.physical_environment.lightingDiagnostic
             ],
           worldToUnit: frame.view.environment.scene.physical_environment.worldToUnit,
-          depth: texture(result.frame.depth),
+          depth: texture(sceneDepth),
           accumulation: texture(oit!.accumulation),
           reveal: texture(oit!.reveal),
           nearColor: texture(oit!.nearColor),
@@ -1740,7 +1847,7 @@ function compileSceneGraph(
     for (const id of [
       ...(temporalPolicy === "bypass" ? [] : [seedView]),
       cameraBuffer,
-      result.frame.depth,
+      sceneDepth,
       result.frame.meshletWork.records,
       frameInstancesAfterShadow,
       result.frame.frameGeometry,
@@ -1815,7 +1922,7 @@ function compileSceneGraph(
             : undefined;
         return owners.environmentResolve.addToGraph(graph, {
           scene: reflectedHdr,
-          depth: result.frame.depth,
+          depth: sceneDepth,
           camera: cameraBuffer,
           preExposure: gpuPreviousExposure,
           source,
@@ -1847,7 +1954,7 @@ function compileSceneGraph(
         {
           visibilityKey: result.frame.visibilityKey,
           packedVisibility: null,
-          depth: result.frame.depth,
+          depth: sceneDepth,
           ambientOcclusion: directionalAo ?? null,
           aoConsumer:
             request.aoProfile === "off"
@@ -1895,7 +2002,7 @@ function compileSceneGraph(
         graph,
         {
           color: reconstructionInput,
-          depth: result.frame.depth,
+          depth: sceneDepth,
           seed,
           response: inlineTemporalClassify ? reactive : undefined,
           identity: inlineTemporalClassify ? identity : undefined,
@@ -1920,7 +2027,7 @@ function compileSceneGraph(
         graph,
         {
           color: reconstructionInput,
-          depth: result.frame.depth,
+          depth: sceneDepth,
           motion: seed,
           reactiveMask: finalTemporal?.output ?? temporalMask!,
           validityMask: finalTemporal?.output ?? temporalMask!,
@@ -2012,7 +2119,7 @@ function compileSceneGraph(
               visibilityKey: result.frame.visibilityKey,
               nativeSurface: nativeHdr,
               packedVisibility: result.debugResolve,
-              depth: result.frame.depth,
+              depth: sceneDepth,
               ambientOcclusion: directionalAo ?? null,
               aoConsumer:
                 request.aoProfile === "off"

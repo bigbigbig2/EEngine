@@ -61,6 +61,15 @@ import { prepareAuthoredEnvironmentPipelines } from "../../gpu/GpuAuthoredEnviro
 import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import { localLightPublication, type LocalLightWorkFrame } from "../lighting/LocalLightWorkGenerator.js";
 import { EnvironmentResolvePass } from "../passes/EnvironmentResolvePass.js";
+import { OctahedralImpostorPass } from "../foliage/OctahedralImpostorPass.js";
+import {
+  bakeOctahedralImpostor,
+  type BakeOctahedralImpostorOptions,
+  type ImpostorBakeSubmesh
+} from "../foliage/OctahedralImpostorBaker.js";
+import type { OctahedralImpostorHandle } from "../foliage/OctahedralImpostorAtlas.js";
+import type { Geometry } from "../../geometry/Geometry.js";
+import type { Mesh } from "../../scene/Mesh.js";
 import { FrameProgramCache, type FrameProgram } from "../program/FrameProgram.js";
 import { assertFrameProgramBindings, type SceneFrameBindings } from "../program/FrameProgramBindings.js";
 import { lowerFrameProgram, type FrameProgramOwners } from "../program/FrameProgramLowering.js";
@@ -564,6 +573,7 @@ export class Renderer {
   private _xeGtaoMain!: XeGtaoMainPass;
   private _xeGtaoFilter!: XeGtaoFilterPass;
   private _environmentResolve!: EnvironmentResolvePass;
+  private _impostorPass!: OctahedralImpostorPass;
   private _authoredBackgroundExposure = 1;
   private _authoredBackgroundBlur = 0;
   private presentationExposure = 1;
@@ -2452,6 +2462,7 @@ export class Renderer {
     this._present = new SurfacePresentPass(device, this._format, this._displayProfile);
     this.presents.set(this._format, this._present);
     this._environmentResolve = new EnvironmentResolvePass(device);
+    this._impostorPass = new OctahedralImpostorPass(device, this._graphics.resource_accounting);
     this._defaultViewState = new ViewRenderState(
       this._graphics,
       config,
@@ -2607,6 +2618,7 @@ export class Renderer {
       visibility: this._visibilityFeature,
       temporalSeed: state.seed,
       surface: state.surface,
+      impostors: this._impostorPass,
       transparency: state.transparency,
       sssrDebug: this._sssrDebug,
       radiometry: state.exposure,
@@ -4147,7 +4159,16 @@ export class Renderer {
                 mipLevelCount: hzb.mipLevelCount
               }
             : null,
-        windMaxDisplacement: isWindSnapshotActive(scene.wind.snapshot()) ? scene.wind.maxDisplacement : 0
+        windMaxDisplacement: isWindSnapshotActive(scene.wind.snapshot()) ? scene.wind.maxDisplacement : 0,
+        impostorSwitchPixels:
+          runtime.hasImpostors && this._graphics.impostorAtlas.hasLayers && !bootstrapShading
+            ? scene.impostorSwitchPixels
+            : 0,
+        impostorHysteresis: scene.impostorHysteresis,
+        impostorPass:
+          runtime.hasImpostors && this._graphics.impostorAtlas.hasLayers && scene.impostorSwitchPixels > 0 && !bootstrapShading
+            ? this._impostorPass
+            : undefined
       };
       const job: PackedVisibilityJob = {
         ...prepareJob,
@@ -4320,6 +4341,11 @@ export class Renderer {
         bootstrapShading,
         hasOpaqueLit: runtime.nativeMaterials!.hasOpaqueLit,
         hasTransparency: runtime.nativeMaterials?.hasTransparency ?? false,
+        hasImpostors:
+          runtime.hasImpostors &&
+          this._graphics.impostorAtlas.hasLayers &&
+          scene.impostorSwitchPixels > 0 &&
+          !bootstrapShading,
         ...(giFrame === null ? {} : { globalIllumination: giFrame.owner.profile }),
         reflectionProfile,
         reflectionResolution: reflectionSettings.reflectionResolution,
@@ -4607,6 +4633,21 @@ export class Renderer {
     }
   }
 
+  /**
+   * Bakes a macro-tree prototype (Mesh, Geometry, or multi-submesh list) into this
+   * renderer's device-owned OctahedralImpostorAtlas and returns an immutable handle
+   * attachable to `Geometry.impostor` / `Mesh.impostor`.
+   */
+  bakeOctahedralImpostor(
+    input: Mesh | Geometry | readonly ImpostorBakeSubmesh[],
+    options?: BakeOctahedralImpostorOptions
+  ): OctahedralImpostorHandle {
+    if (!this._graphics) {
+      throw new Error("Renderer must be initialized before baking octahedral impostors");
+    }
+    return bakeOctahedralImpostor(this._graphics, input, options);
+  }
+
   private renderEmptyScene(
     observation: ViewObservation,
     batch: ViewFrameBatch,
@@ -4841,6 +4882,7 @@ export class Renderer {
     this._xeGtaoMain?.destroy();
     this._xeGtaoPreparation?.destroy();
     this._environmentResolve?.destroy();
+    this._impostorPass?.destroy();
     this._sssrDebug?.releaseBindings();
     this._bloom?.destroy();
     this._renderDebugViewPass?.destroy();

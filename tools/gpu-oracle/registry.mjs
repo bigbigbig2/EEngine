@@ -1500,6 +1500,20 @@ entry: "runPineMaterialGpu",
       "M1 foliage shared foundation proof: Filament 41f996de8f direct/IBL subsurface & zero cave glow, WickedEngine 0c97cfcd dual-frame wind field, 4-consumer displacement sync (including GI 0.0001 depth check), dynamic reversal motion vectors, uncolored root pinning, edge conservative culling, and live material patch."
   }),
   Object.freeze({
+    name: "foliage-impostor",
+    file: "engine/tests/oracle/foliage-impostor-gpu.mjs",
+    entry: "runFoliageImpostorGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: [
+      "engine/src/assets/web-cook/wasm/vendor/",
+      "engine/src/assets/codec/vendor/",
+      "engine/src/render/assets/"
+    ],
+    timeoutMs: 180000,
+    description:
+      "M2 Octahedral Impostor proof: 360-deg + 45-deg + 80-deg top-down continuity, dynamic sun normal response, reverse-Z parallax frag_depth occlusion, VG <-> Impostor dual-track split & 0-oscillation hysteresis, TemporalSeed motion precision <= 0.25 px, identity sentinel 0xfffffffe, and Takram aerial perspective attenuation."
+  }),
+  Object.freeze({
     name: "self-test-wrong-kernel",
     file: "tools/gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",
     url: "/__gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",

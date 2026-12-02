@@ -69,6 +69,7 @@ interface Primitive {
   readonly flags: number;
   readonly content?: ModelInstanceContent;
   readonly boundsSphere?: readonly [number, number, number, number];
+  readonly impostorLayer?: number;
 }
 interface SourceCursor {
   generation: number;
@@ -451,13 +452,22 @@ export class ScenePublication {
         if (old.material !== node.material) {
           return false;
         }
+        const impostorLayer = (node.impostor ?? node.geometry.impostor)?.layerIndex;
+        if (old.primitives[0]!.impostorLayer !== impostorLayer) {
+          return false;
+        }
         next = {
           ...old,
           primitives: [
             {
               ...old.primitives[0]!,
               transform: Float32Array.from(node.worldMatrix),
-              flags: 1 | (node.castShadow ? 2 : 0) | (node.receiveShadow ? 4 : 0),
+              flags:
+                1 |
+                (node.castShadow ? 2 : 0) |
+                (node.receiveShadow ? 4 : 0) |
+                (impostorLayer !== undefined ? GPU_INSTANCE_FLAGS.HasImpostor : 0),
+              ...(impostorLayer !== undefined ? { impostorLayer } : {}),
             },
           ],
         };
@@ -901,6 +911,7 @@ export class ScenePublication {
           procedural.set(contentKey, asset);
           const content = asset._renderContent;
           retain(content);
+          const impostorLayer = (node.impostor ?? node.geometry.impostor)?.layerIndex;
           nodes.set(node, {
             key,
             content,
@@ -911,8 +922,13 @@ export class ScenePublication {
                 geometry: 0,
                 material: 0,
                 transform: Float32Array.from(node.worldMatrix),
-                flags: 1 | (node.castShadow ? 2 : 0) | (node.receiveShadow ? 4 : 0),
+                flags:
+                  1 |
+                  (node.castShadow ? 2 : 0) |
+                  (node.receiveShadow ? 4 : 0) |
+                  (impostorLayer !== undefined ? GPU_INSTANCE_FLAGS.HasImpostor : 0),
                 boundsSphere: [...node.geometry.bounds.sphere] as [number, number, number, number],
+                ...(impostorLayer !== undefined ? { impostorLayer } : {}),
               },
             ],
           });
@@ -1740,6 +1756,15 @@ export class ScenePublication {
         }
       }
     }
+    let impostorLayers: Map<number, number> | undefined;
+    for (let i = 0; i < count; i++) {
+      const row = rows[i]!;
+      const layer = row.primitive.impostorLayer;
+      if (layer !== undefined && row.part !== undefined) {
+        impostorLayers ??= new Map<number, number>();
+        impostorLayers.set(geometryIndices[i]!, layer);
+      }
+    }
     const source: VirtualGeometrySceneSource = {
       count,
       materials,
@@ -1766,6 +1791,7 @@ export class ScenePublication {
       boundsSpheres,
       boundsMin,
       boundsMax,
+      ...(impostorLayers !== undefined ? { impostorLayers } : {}),
     };
     if (previousSource)
       publishGeometrySceneDelta(source, {

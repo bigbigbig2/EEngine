@@ -49,6 +49,7 @@ import {
 import { nativePacketVisibilityShader } from "../shaders/native/native_packet_visibility.js";
 import { GEOMETRY_PAGE_DEMAND_MAX_RECORD_CAPACITY_V1 } from "../gpu/GeometryPageDemandAbiV1.js";
 import { beginNativeComputePass, beginNativeRenderPass } from "../devtools/NativeScopes.js";
+import type { OctahedralImpostorPass } from "./foliage/OctahedralImpostorPass.js";
 import { SHADOW_TILE_DOMAIN_BYTES } from "../shaders/shadow_tile_domain.js";
 import type { GpuInstanceGroupBindings } from "../gpu/GpuInstanceGroups.js";
 
@@ -375,6 +376,18 @@ export interface ViewGeometryFrame {
   readonly coneEnabled?: boolean;
   /** Conservative world-space wind displacement pad (meters) for WindAnimated culling. */
   readonly windMaxDisplacement?: number;
+  /** Projected height threshold (px) below which HasImpostor trees route to impostor track (0 disables). */
+  readonly impostorSwitchPixels?: number;
+  /** Stateful hysteresis fraction [0, 0.45] preventing VG <-> Impostor oscillation. */
+  readonly impostorHysteresis?: number;
+  /** Lazy pass owner encoding Scope 330 indirect args + hysteresis bitmap stamp when impostors are active. */
+  readonly impostorPass?: OctahedralImpostorPass;
+}
+
+export interface ViewGeometryImpostorBindings {
+  readonly visibleSlots: GPUBuffer;
+  readonly drawArgs: GPUBuffer;
+  readonly sourceInstances: GPUBuffer;
 }
 
 /** Single View execution owner. Packet resources live only through ordered draw
@@ -459,6 +472,11 @@ export class ViewGeometryExecution {
   #patchSlotsCapacity = 0;
   #visibleBitmap!: GPUBuffer;
   #visibleBitmapWords = 0;
+  #impostorDrawArgs?: GPUBuffer;
+  #impostorBitmaps?: [GPUBuffer, GPUBuffer];
+  #impostorBitmapWords = 0;
+  #impostorReadIndex = 0;
+  #impostorActiveThisFrame = false;
   #cullGroupBindGroup?: GPUBindGroup;
   #cullPrepareBindGroup?: GPUBindGroup;
   #cullInstanceBindGroup?: GPUBindGroup;
@@ -1060,7 +1078,22 @@ export class ViewGeometryExecution {
     }));
   }
 
-  private ensureCullResources(command: GPUCommandContext, frame: ViewGeometryFrame): GpuInstanceGroupBindings {
+  get impostorBindings(): ViewGeometryImpostorBindings | null {
+    if (!this.#impostorActiveThisFrame || this.#impostorDrawArgs === undefined) {
+      return null;
+    }
+    return {
+      visibleSlots: this.#patchSlots,
+      drawArgs: this.#impostorDrawArgs,
+      sourceInstances: this.scene.instances
+    };
+  }
+
+  private ensureCullResources(
+    command: GPUCommandContext,
+    frame: ViewGeometryFrame,
+    impostorActive: boolean
+  ): GpuInstanceGroupBindings {
     const device = this.graphics.device;
     const storage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
     const groups = this.graphics.gpu_scene.instanceGroups(this.runtime.instanceHandle, command);
@@ -1069,7 +1102,6 @@ export class ViewGeometryExecution {
       this.#mainForPatch !== undefined &&
       this.#mainForPatch.currentGeneration === frame.generation &&
       frame.generation !== 0;
-    const mainBitmap = canReuseMain ? this.#mainForPatch!.visibleBitmap : this.#emptyBitmap;
 
     const retireLater = (previous: GPUBuffer) => {
       command.destroyAfterGpuDone({ destroy: () => this.releaseBuffer(previous) });
@@ -1105,11 +1137,11 @@ export class ViewGeometryExecution {
       visibleSlotsChanged = true;
     }
 
-    if (this.#mainForPatch !== undefined && neededSlots > this.#patchSlotsCapacity) {
+    if ((this.#mainForPatch !== undefined || impostorActive) && neededSlots > this.#patchSlotsCapacity) {
       const previous = this.#patchSlots;
       this.#patchSlotsCapacity = Math.max(neededSlots, this.#patchSlotsCapacity * 2);
       this.#patchSlots = this.allocate(
-        "View offscreen shadow patch slots",
+        impostorActive ? "View visible impostor slots" : "View offscreen shadow patch slots",
         4 + this.#patchSlotsCapacity * 4,
         storage
       );
@@ -1129,6 +1161,34 @@ export class ViewGeometryExecution {
       retireLater(previous);
       visibleBitmapChanged = true;
     }
+
+    if (impostorActive) {
+      if (this.#impostorDrawArgs === undefined) {
+        this.#impostorDrawArgs = this.allocate(
+          "View impostor drawIndexedIndirect args",
+          20,
+          GPUBufferUsage.INDIRECT | GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+        );
+      }
+      if (this.#impostorBitmaps === undefined || neededBitmapWords > this.#impostorBitmapWords) {
+        const previous = this.#impostorBitmaps;
+        this.#impostorBitmapWords = Math.max(neededBitmapWords, this.#impostorBitmapWords * 2);
+        this.#impostorBitmaps = [
+          this.allocate("View impostor hysteresis bitmap 0", this.#impostorBitmapWords * 4, storage),
+          this.allocate("View impostor hysteresis bitmap 1", this.#impostorBitmapWords * 4, storage)
+        ];
+        if (previous !== undefined) {
+          retireLater(previous[0]);
+          retireLater(previous[1]);
+        }
+      }
+    }
+
+    const mainBitmap = impostorActive
+      ? this.#impostorBitmaps![this.#impostorReadIndex]!
+      : canReuseMain
+        ? this.#mainForPatch!.visibleBitmap
+        : this.#emptyBitmap;
 
     if (visibleSlotsChanged || patchSlotsChanged) {
       this.rebuildInstanceBindGroup();
@@ -1384,7 +1444,18 @@ export class ViewGeometryExecution {
       excludedFlags: 0
     });
     this.configureTraversal(command, frame);
-    const instanceGroups = this.ensureCullResources(command, frame);
+    const patchMode = this.#mainForPatch !== undefined;
+    const shadowMode = frame.shadowTiles !== undefined;
+    const impostorActive =
+      !patchMode &&
+      !shadowMode &&
+      this.role === "opaque" &&
+      frame.hierarchyView.kind === "perspective" &&
+      (frame.impostorSwitchPixels ?? 0) > 0 &&
+      frame.impostorPass !== undefined &&
+      this.graphics.impostorAtlas.hasLayers;
+    this.#impostorActiveThisFrame = impostorActive;
+    const instanceGroups = this.ensureCullResources(command, frame, impostorActive);
     this.#frame = frame;
     this.#currentGeneration = frame.generation;
     this.#selectedEncoder = undefined;
@@ -1425,8 +1496,6 @@ export class ViewGeometryExecution {
     // frozen previous transform in SelectionSettings; it cannot supply LOD.
     encoder.copyBufferToBuffer(this.camera, 384, this.#view, HIERARCHICAL_VIEW_OFFSETS.worldToClip, 64);
 
-    const patchMode = this.#mainForPatch !== undefined;
-    const shadowMode = frame.shadowTiles !== undefined;
     const requiredFlags = (frame.requiredFlags ?? 0) >>> 0;
     const excludedFlags = (frame.excludedFlags ?? GPU_INSTANCE_FLAGS.Transparent) >>> 0;
     const slotCapacity = patchMode ? this.#patchSlotsCapacity : this.#visibleSlotsCapacity;
@@ -1441,8 +1510,8 @@ export class ViewGeometryExecution {
     this.#cullWords[7] = slotCapacity;
     this.#cullFloats[8] = windPad;
     this.#cullFloats[9] = 0;
-    this.#cullFloats[10] = 0;
-    this.#cullFloats[11] = 0;
+    this.#cullFloats[10] = impostorActive ? frame.impostorSwitchPixels! : 0;
+    this.#cullFloats[11] = impostorActive ? (frame.impostorHysteresis ?? 0.15) : 0;
     device.queue.writeBuffer(this.#cullSettings, 0, this.#cullWords);
 
     this.#instanceWords[0] = slotCapacity;
@@ -1506,7 +1575,7 @@ export class ViewGeometryExecution {
 
     encoder.clearBuffer(this.#visibleGroups, 0, 4);
     encoder.clearBuffer(this.#visibleSlots, 0, 4);
-    if (patchMode) {
+    if (patchMode || impostorActive) {
       encoder.clearBuffer(this.#patchSlots, 0, 4);
     }
     encoder.clearBuffer(this.#visibleBitmap, 0, this.#visibleBitmapWords * 4);
@@ -1540,10 +1609,30 @@ export class ViewGeometryExecution {
       pass.setBindGroup(0, this.#instanceGroup);
       pass.dispatchWorkgroupsIndirect(this.#cullDispatch, 16);
       pass.end();
+
+      if (impostorActive) {
+        frame.impostorPass!.encodePrepareIndirect(encoder, {
+          visibleImpostors: this.#patchSlots,
+          indirectArgs: this.#impostorDrawArgs!,
+          nextBitmap: this.#impostorBitmaps![this.#impostorReadIndex ^ 1]!,
+          maxInstances: this.#patchSlotsCapacity,
+          bitmapWords: this.#impostorBitmapWords
+        });
+      }
+    } else if (impostorActive) {
+      encoder.clearBuffer(this.#impostorDrawArgs!, 0, 20);
+      encoder.clearBuffer(
+        this.#impostorBitmaps![this.#impostorReadIndex ^ 1]!,
+        0,
+        this.#impostorBitmapWords * 4
+      );
     }
     command.observeSubmission({
       submitted: (completion) => {
         this.#lastCompletion = completion;
+        if (impostorActive) {
+          this.#impostorReadIndex ^= 1;
+        }
       },
       aborted: () => {
         this.#frame = undefined;
@@ -1552,6 +1641,7 @@ export class ViewGeometryExecution {
         this.#selectedGeneration = 0;
         this.#packetEncoder = undefined;
         this.#packetGeneration = 0;
+        this.#impostorActiveThisFrame = false;
       },
       failed: () => {}
     });

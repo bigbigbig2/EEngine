@@ -4,6 +4,7 @@ import {
   type SourceGeometryInput
 } from "../assets/SourceGeometry.js";
 import { ReadonlyNumericView } from "../core/math/ReadonlyNumericView.js";
+import type { OctahedralImpostorHandle } from "../render/foliage/OctahedralImpostorAtlas.js";
 
 let nextGeometryId = 0;
 
@@ -14,6 +15,8 @@ let nextGeometryId = 0;
 export class Geometry {
   readonly id = nextGeometryId++;
   name = "";
+  /** Optional baked distant octahedral impostor shared by all meshes using this prototype. */
+  impostor: OctahedralImpostorHandle | undefined;
   readonly #source: SourceGeometry;
   readonly #bounds: { readonly box: ReadonlyNumericView; readonly sphere: ReadonlyNumericView };
 

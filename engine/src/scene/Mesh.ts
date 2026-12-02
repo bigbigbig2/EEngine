@@ -8,14 +8,27 @@ import type { Material } from "../material/Material.js";
 import { mat4TransformAABB, mat4TransformPoint } from "../core/math/Mat4.js";
 import { deepOrRefEquals } from "../core/math/mathUtils.js";
 import { ChangeSignal } from "../core/Signal.js";
+import type { OctahedralImpostorHandle } from "../render/foliage/OctahedralImpostorAtlas.js";
 
 export class Mesh extends Node3D {
   declare isMesh: boolean;
   private _geometry: Geometry | undefined;
   private _material: Material | undefined;
+  private _impostor: OctahedralImpostorHandle | undefined;
   private _castShadow = true;
   private _receiveShadow = true;
   readonly onShadowSemanticsChanged = new ChangeSignal<Mesh>();
+  get impostor(): OctahedralImpostorHandle | undefined {
+    return this._impostor;
+  }
+  set impostor(value: OctahedralImpostorHandle | undefined) {
+    if (this._impostor === value) {
+      return;
+    }
+    this._impostor = value;
+    this.#version++;
+    this.onShadowSemanticsChanged.send1(this);
+  }
   get castShadow(): boolean {
     return this._castShadow;
   }
@@ -124,6 +137,7 @@ export class Mesh extends Node3D {
     super.copy(other);
     this.geometry = other.geometry;
     this.material = other.material;
+    this.impostor = other.impostor;
     this.castShadow = other.castShadow;
     this.receiveShadow = other.receiveShadow;
     this.name = other.name;

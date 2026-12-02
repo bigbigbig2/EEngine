@@ -1,0 +1,927 @@
+import type { SourceGeometry, SourceVertexStream } from "../../assets/SourceGeometry.js";
+import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
+import type { Geometry } from "../../geometry/Geometry.js";
+import { DrawSide, TransparencyMode, type Material } from "../../material/Material.js";
+import { StandardMaterial } from "../../material/StandardMaterial.js";
+import { Mesh } from "../../scene/Mesh.js";
+import type { Texture } from "../../texture/Texture.js";
+import {
+  computeImpostorFrameBasisCpu,
+  IMPOSTOR_BAKE_WGSL,
+  IMPOSTOR_DILATE_WGSL,
+  IMPOSTOR_MIP_WGSL,
+  octaHemiDecodeCpu
+} from "../../shaders/foliage/octahedral_impostor.js";
+import type { OctahedralImpostorHandle } from "./OctahedralImpostorAtlas.js";
+
+export interface ImpostorBakeSubmesh {
+  readonly geometry: Geometry;
+  readonly material?: Material;
+  /** Optional 4x4 column-major transform from submesh space into prototype space. */
+  readonly localMatrix?: ArrayLike<number>;
+}
+
+export interface BakeOctahedralImpostorOptions {
+  /** Number of hemi-octahedral cells per axis (N x N). Default 8. */
+  readonly gridSize?: number;
+  /** Resolution in texels per octahedral cell. Default 128 (atlas = 1024x1024). */
+  readonly cellSize?: number;
+  /** Number of cell-clamped edge dilation iterations. Default 6. */
+  readonly dilateIterations?: number;
+  /** Override alpha cutoff stored in prototype metadata. Default inferred from material (or 0.45). */
+  readonly alphaCutoff?: number;
+  /** Depth parallax scale multiplier stored in prototype metadata. Default 1.0. */
+  readonly depthScale?: number;
+}
+
+const BAKE_UNIFORM_BYTES = 176;
+const IDENTITY_MAT4 = new Float32Array([
+  1, 0, 0, 0,
+  0, 1, 0, 0,
+  0, 0, 1, 0,
+  0, 0, 0, 1
+]);
+
+interface PreparedSubmesh {
+  readonly vertexBuffer: GPUBuffer;
+  readonly indexBuffer: GPUBuffer;
+  readonly indexCount: number;
+  readonly cullMode: GPUCullMode;
+  readonly baseColor: readonly [number, number, number, number];
+  readonly ormSss: readonly [number, number, number, number];
+  readonly flags: readonly [number, number, number, number];
+  readonly model: Float32Array;
+  readonly albedoTexture: GPUTexture;
+  readonly ownsTexture: boolean;
+  readonly subsurfaceColor: readonly [number, number, number];
+  readonly subsurfaceWeight: number;
+  readonly subsurfacePower: number;
+  readonly subsurfaceThickness: number;
+  readonly alphaCutoff: number;
+}
+
+function alignUp(value: number, alignment: number): number {
+  return Math.ceil(value / alignment) * alignment;
+}
+
+function readStreamComponent(stream: SourceVertexStream, index: number): number {
+  const raw = Number(stream.data[index] ?? 0);
+  if (!stream.normalized) return raw;
+  switch (stream.dataType) {
+    case "uint8":
+      return raw / 255;
+    case "int8":
+      return Math.max(-1, raw / 127);
+    case "uint16":
+      return raw / 65535;
+    case "int16":
+      return Math.max(-1, raw / 32767);
+    default:
+      return raw;
+  }
+}
+
+function buildInterleavedVertices(source: SourceGeometry): Float32Array {
+  const pos = source.attributes.get("position");
+  if (!pos || pos.componentCount < 3) {
+    throw new Error("OctahedralImpostorBaker requires a 3-component position attribute");
+  }
+  const norm = source.attributes.get("normal");
+  const uv =
+    source.attributes.get("uv0") ??
+    source.attributes.get("uv") ??
+    source.attributes.get("texcoord0");
+
+  const count = source.vertexCount;
+  const interleaved = new Float32Array(count * 8);
+
+  // If normals are missing, accumulate smooth triangle normals.
+  let computedNormals: Float32Array | undefined;
+  if (!norm) {
+    computedNormals = new Float32Array(count * 3);
+    const idx = source.indices;
+    for (let i = 0; i < idx.length; i += 3) {
+      const i0 = idx[i]! * pos.componentCount;
+      const i1 = idx[i + 1]! * pos.componentCount;
+      const i2 = idx[i + 2]! * pos.componentCount;
+      const ax = readStreamComponent(pos, i0);
+      const ay = readStreamComponent(pos, i0 + 1);
+      const az = readStreamComponent(pos, i0 + 2);
+      const bx = readStreamComponent(pos, i1);
+      const by = readStreamComponent(pos, i1 + 1);
+      const bz = readStreamComponent(pos, i1 + 2);
+      const cx = readStreamComponent(pos, i2);
+      const cy = readStreamComponent(pos, i2 + 1);
+      const cz = readStreamComponent(pos, i2 + 2);
+      const e1x = bx - ax;
+      const e1y = by - ay;
+      const e1z = bz - az;
+      const e2x = cx - ax;
+      const e2y = cy - ay;
+      const e2z = cz - az;
+      const nx = e1y * e2z - e1z * e2y;
+      const ny = e1z * e2x - e1x * e2z;
+      const nz = e1x * e2y - e1y * e2x;
+      for (let k = 0; k < 3; k++) {
+        const vi = idx[i + k]! * 3;
+        computedNormals[vi]! += nx;
+        computedNormals[vi + 1]! += ny;
+        computedNormals[vi + 2]! += nz;
+      }
+    }
+  }
+
+  for (let v = 0; v < count; v++) {
+    const out = v * 8;
+    const po = v * pos.componentCount;
+    interleaved[out] = readStreamComponent(pos, po);
+    interleaved[out + 1] = readStreamComponent(pos, po + 1);
+    interleaved[out + 2] = readStreamComponent(pos, po + 2);
+
+    let nx = 0;
+    let ny = 1;
+    let nz = 0;
+    if (norm && norm.componentCount >= 3) {
+      const no = v * norm.componentCount;
+      nx = readStreamComponent(norm, no);
+      ny = readStreamComponent(norm, no + 1);
+      nz = readStreamComponent(norm, no + 2);
+    } else if (computedNormals) {
+      nx = computedNormals[v * 3]!;
+      ny = computedNormals[v * 3 + 1]!;
+      nz = computedNormals[v * 3 + 2]!;
+    }
+    const nLen = Math.hypot(nx, ny, nz);
+    if (nLen > 1e-6) {
+      interleaved[out + 3] = nx / nLen;
+      interleaved[out + 4] = ny / nLen;
+      interleaved[out + 5] = nz / nLen;
+    } else {
+      interleaved[out + 3] = 0;
+      interleaved[out + 4] = 1;
+      interleaved[out + 5] = 0;
+    }
+
+    if (uv && uv.componentCount >= 2) {
+      const uo = v * uv.componentCount;
+      interleaved[out + 6] = readStreamComponent(uv, uo);
+      interleaved[out + 7] = readStreamComponent(uv, uo + 1);
+    } else {
+      interleaved[out + 6] = 0;
+      interleaved[out + 7] = 0;
+    }
+  }
+
+  return interleaved;
+}
+
+function expandToRgba8(
+  raw: ArrayBufferView | ArrayBuffer | ArrayLike<number>,
+  width: number,
+  height: number,
+  channels: number
+): Uint8Array | null {
+  const pixelCount = width * height;
+  let src: Uint8Array;
+  if (raw instanceof Uint8Array || raw instanceof Uint8ClampedArray) {
+    src = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+  } else if (raw instanceof ArrayBuffer) {
+    src = new Uint8Array(raw);
+  } else if (ArrayBuffer.isView(raw)) {
+    src = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+  } else {
+    src = Uint8Array.from(raw);
+  }
+
+  if (channels === 4 && src.byteLength >= pixelCount * 4) {
+    return src.subarray(0, pixelCount * 4);
+  }
+  if (channels === 3 && src.byteLength >= pixelCount * 3) {
+    const out = new Uint8Array(pixelCount * 4);
+    for (let i = 0; i < pixelCount; i++) {
+      out[i * 4] = src[i * 3]!;
+      out[i * 4 + 1] = src[i * 3 + 1]!;
+      out[i * 4 + 2] = src[i * 3 + 2]!;
+      out[i * 4 + 3] = 255;
+    }
+    return out;
+  }
+  if (channels === 1 && src.byteLength >= pixelCount) {
+    const out = new Uint8Array(pixelCount * 4);
+    for (let i = 0; i < pixelCount; i++) {
+      const v = src[i]!;
+      out[i * 4] = v;
+      out[i * 4 + 1] = v;
+      out[i * 4 + 2] = v;
+      out[i * 4 + 3] = 255;
+    }
+    return out;
+  }
+  return null;
+}
+
+function tryUploadAlbedoTexture(
+  device: GPUDevice,
+  texture: Texture | undefined
+): { readonly gpuTexture: GPUTexture; readonly hasTexture: boolean } | null {
+  const image = texture?.image;
+  if (!image || image.width <= 0 || image.height <= 0 || image.source == null) {
+    return null;
+  }
+  const width = image.width;
+  const height = image.height;
+  const format: GPUTextureFormat = image.color_space === 1 ? "rgba8unorm" : "rgba8unorm-srgb";
+  const src = image.source as Record<string, unknown>;
+
+  // Browser external image sources (ImageBitmap / HTMLCanvasElement / OffscreenCanvas)
+  if (
+    (typeof ImageBitmap !== "undefined" && src instanceof ImageBitmap) ||
+    (typeof HTMLCanvasElement !== "undefined" && src instanceof HTMLCanvasElement) ||
+    (typeof OffscreenCanvas !== "undefined" && src instanceof OffscreenCanvas)
+  ) {
+    const gpuTex = device.createTexture({
+      label: "OctahedralImpostorBaker/albedoExternal",
+      size: [width, height, 1],
+      format,
+      usage:
+        GPUTextureUsage.TEXTURE_BINDING |
+        GPUTextureUsage.COPY_DST |
+        GPUTextureUsage.RENDER_ATTACHMENT
+    });
+    device.queue.copyExternalImageToTexture(
+      { source: src as GPUCopyExternalImageSource },
+      { texture: gpuTex },
+      [width, height]
+    );
+    return { gpuTexture: gpuTex, hasTexture: true };
+  }
+
+  // Sampler2DLike or raw byte array / ImageData
+  let rgba: Uint8Array | null = null;
+  if (typeof src === "object" && "data" in src && "itemSize" in src) {
+    rgba = expandToRgba8(
+      src.data as ArrayBufferView | ArrayLike<number>,
+      width,
+      height,
+      Number(src.itemSize) || 4
+    );
+  } else if (typeof src === "object" && "data" in src && src.data instanceof Uint8ClampedArray) {
+    rgba = expandToRgba8(src.data, width, height, 4);
+  } else if (ArrayBuffer.isView(src) || src instanceof ArrayBuffer) {
+    rgba = expandToRgba8(src, width, height, image.channel_count || 4);
+  }
+  if (!rgba) {
+    return null;
+  }
+
+  const gpuTex = device.createTexture({
+    label: "OctahedralImpostorBaker/albedoRaw",
+    size: [width, height, 1],
+    format,
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
+  });
+  device.queue.writeTexture(
+    { texture: gpuTex },
+    rgba.buffer as ArrayBuffer,
+    { offset: rgba.byteOffset, bytesPerRow: width * 4, rowsPerImage: height },
+    [width, height, 1]
+  );
+  return { gpuTexture: gpuTex, hasTexture: true };
+}
+
+function normalizeSources(
+  input: Mesh | Geometry | readonly ImpostorBakeSubmesh[]
+): readonly ImpostorBakeSubmesh[] {
+  if (Array.isArray(input)) {
+    if (input.length === 0) {
+      throw new RangeError("bakeOctahedralImpostor requires at least one submesh");
+    }
+    return input;
+  }
+  if (input instanceof Mesh) {
+    return [{ geometry: input.geometry, material: input.material }];
+  }
+  return [{ geometry: input as Geometry }];
+}
+
+function computeUnionSphere(
+  entries: readonly { readonly source: SourceGeometry; readonly model: Float32Array }[]
+): { readonly center: [number, number, number]; readonly radius: number } {
+  let minX = Infinity;
+  let minY = Infinity;
+  let minZ = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  let maxZ = -Infinity;
+
+  for (const { source, model } of entries) {
+    const pos = source.attributes.get("position")!;
+    const stride = pos.componentCount;
+    for (let v = 0; v < source.vertexCount; v++) {
+      const lx = readStreamComponent(pos, v * stride);
+      const ly = readStreamComponent(pos, v * stride + 1);
+      const lz = readStreamComponent(pos, v * stride + 2);
+      const wx = model[0]! * lx + model[4]! * ly + model[8]! * lz + model[12]!;
+      const wy = model[1]! * lx + model[5]! * ly + model[9]! * lz + model[13]!;
+      const wz = model[2]! * lx + model[6]! * ly + model[10]! * lz + model[14]!;
+      if (wx < minX) minX = wx;
+      if (wy < minY) minY = wy;
+      if (wz < minZ) minZ = wz;
+      if (wx > maxX) maxX = wx;
+      if (wy > maxY) maxY = wy;
+      if (wz > maxZ) maxZ = wz;
+    }
+  }
+
+  const cx = (minX + maxX) * 0.5;
+  const cy = (minY + maxY) * 0.5;
+  const cz = (minZ + maxZ) * 0.5;
+  let maxR2 = 0;
+  for (const { source, model } of entries) {
+    const pos = source.attributes.get("position")!;
+    const stride = pos.componentCount;
+    for (let v = 0; v < source.vertexCount; v++) {
+      const lx = readStreamComponent(pos, v * stride);
+      const ly = readStreamComponent(pos, v * stride + 1);
+      const lz = readStreamComponent(pos, v * stride + 2);
+      const wx = model[0]! * lx + model[4]! * ly + model[8]! * lz + model[12]!;
+      const wy = model[1]! * lx + model[5]! * ly + model[9]! * lz + model[13]!;
+      const wz = model[2]! * lx + model[6]! * ly + model[10]! * lz + model[14]!;
+      const dx = wx - cx;
+      const dy = wy - cy;
+      const dz = wz - cz;
+      const r2 = dx * dx + dy * dy + dz * dz;
+      if (r2 > maxR2) maxR2 = r2;
+    }
+  }
+  // Small 1% margin so outermost tips never touch the exact cell border.
+  const radius = Math.max(Math.sqrt(maxR2) * 1.01, 1e-3);
+  return { center: [cx, cy, cz], radius };
+}
+
+/**
+ * Bakes a mesh, geometry, or multi-submesh tree prototype into a new layer of
+ * `graphics.impostorAtlas` using orthographic hemi-octahedral 3-MRT rendering,
+ * cell-clamped edge dilation, and AlphaCoverage-preserving mipmaps.
+ *
+ * All temporary GPU resources are automatically retired once the GPU finishes
+ * executing the bake submission; the returned `OctahedralImpostorHandle` holds
+ * no GPU ownership and can be assigned directly to `Geometry.impostor` / `Mesh.impostor`.
+ */
+export function bakeOctahedralImpostor(
+  graphics: GraphicsContext,
+  input: Mesh | Geometry | readonly ImpostorBakeSubmesh[],
+  options: BakeOctahedralImpostorOptions = {}
+): OctahedralImpostorHandle {
+  const device = graphics.device;
+  const atlas = graphics.impostorAtlas;
+  const gridSize = options.gridSize ?? atlas.currentGridSize;
+  const cellSize = options.cellSize ?? atlas.currentCellSize;
+  const dilateIterations = Math.max(0, Math.min(16, Math.trunc(options.dilateIterations ?? 10)));
+  const depthScale = Math.max(0.0, Math.min(2.0, options.depthScale ?? 0.9));
+
+  const rawSubmeshes = normalizeSources(input);
+  const snapshots = rawSubmeshes.map((sub) => ({
+    sub,
+    source: sub.geometry.snapshot(),
+    model: sub.localMatrix ? Float32Array.from(sub.localMatrix) : IDENTITY_MAT4
+  }));
+  const sphere = computeUnionSphere(snapshots);
+
+  const tempBuffers: GPUBuffer[] = [];
+  const tempTextures: GPUTexture[] = [];
+
+  // Fallback 1x1 white texture for untextured submeshes.
+  const fallbackWhiteTex = device.createTexture({
+    label: "OctahedralImpostorBaker/white1x1",
+    size: [1, 1, 1],
+    format: "rgba8unorm",
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
+  });
+  device.queue.writeTexture(
+    { texture: fallbackWhiteTex },
+    new Uint8Array([255, 255, 255, 255]),
+    { bytesPerRow: 4 },
+    [1, 1, 1]
+  );
+  tempTextures.push(fallbackWhiteTex);
+
+  const baseSampler = device.createSampler({
+    label: "OctahedralImpostorBaker/albedoSampler",
+    addressModeU: "repeat",
+    addressModeV: "repeat",
+    minFilter: "linear",
+    magFilter: "linear"
+  });
+
+  // Prepare per-submesh vertex/index buffers and material constants.
+  const prepared: PreparedSubmesh[] = [];
+  let aggSssR = 0;
+  let aggSssG = 0;
+  let aggSssB = 0;
+  let aggSssWeight = 0;
+  let aggSssPower = 12;
+  let aggSssThickness = 0.35;
+  let aggAlphaCutoff = 0.45;
+  let foundAlphaTest = false;
+  let foundSss = false;
+
+  for (const { sub, source, model } of snapshots) {
+    const interleaved = buildInterleavedVertices(source);
+    const vBuf = device.createBuffer({
+      label: "OctahedralImpostorBaker/vertices",
+      size: alignUp(interleaved.byteLength, 4),
+      usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST
+    });
+    device.queue.writeBuffer(vBuf, 0, interleaved.buffer, interleaved.byteOffset, interleaved.byteLength);
+    tempBuffers.push(vBuf);
+
+    const iBuf = device.createBuffer({
+      label: "OctahedralImpostorBaker/indices",
+      size: alignUp(source.indices.byteLength, 4),
+      usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST
+    });
+    device.queue.writeBuffer(
+      iBuf,
+      0,
+      source.indices.buffer,
+      source.indices.byteOffset,
+      source.indices.byteLength
+    );
+    tempBuffers.push(iBuf);
+
+    const mat = sub.material instanceof StandardMaterial ? sub.material : undefined;
+    const uploaded = mat ? tryUploadAlbedoTexture(device, mat.texture_albedo) : null;
+    if (uploaded) {
+      tempTextures.push(uploaded.gpuTexture);
+    }
+
+    const cullMode: GPUCullMode =
+      sub.material?.draw_side === DrawSide.Double
+        ? "none"
+        : sub.material?.draw_side === DrawSide.Back
+          ? "front"
+          : "back";
+    const isAlphaTest = sub.material?.transparency_mode === TransparencyMode.AlphaTested;
+    const alphaCutoff = mat ? mat.alpha_cutoff : 0.45;
+    if (isAlphaTest && !foundAlphaTest) {
+      aggAlphaCutoff = alphaCutoff;
+      foundAlphaTest = true;
+    }
+
+    const sssW = mat ? Math.max(0, Math.min(1, mat.translucency_weight)) : 0;
+    const sssColor: [number, number, number] = mat
+      ? [mat.translucency_color.r, mat.translucency_color.g, mat.translucency_color.b]
+      : [0, 0, 0];
+    if (sssW > 0 && (!foundSss || sssW > aggSssWeight)) {
+      aggSssR = sssColor[0];
+      aggSssG = sssColor[1];
+      aggSssB = sssColor[2];
+      aggSssWeight = sssW;
+      aggSssPower = mat!.subsurface_power;
+      aggSssThickness = mat!.subsurface_thickness;
+      foundSss = true;
+    }
+
+    prepared.push({
+      vertexBuffer: vBuf,
+      indexBuffer: iBuf,
+      indexCount: source.indices.length,
+      cullMode,
+      baseColor: mat
+        ? [mat.diffuse_color.r, mat.diffuse_color.g, mat.diffuse_color.b, mat.diffuse_color.a]
+        : [0.65, 0.7, 0.55, 1.0],
+      ormSss: mat
+        ? [mat.roughness_factor, mat.metallic_factor, 1.0, sssW]
+        : [0.8, 0.0, 1.0, 0.0],
+      flags: [alphaCutoff, uploaded ? 1.0 : 0.0, isAlphaTest ? 1.0 : 0.0, 0.0],
+      model,
+      albedoTexture: uploaded ? uploaded.gpuTexture : fallbackWhiteTex,
+      ownsTexture: uploaded !== null,
+      subsurfaceColor: sssColor,
+      subsurfaceWeight: sssW,
+      subsurfacePower: mat ? mat.subsurface_power : 12,
+      subsurfaceThickness: mat ? mat.subsurface_thickness : 0.35,
+      alphaCutoff
+    });
+  }
+
+  // Reserve layer and ensure atlas capacity.
+  const handle = atlas.registerLayer({
+    gridSize,
+    cellSize,
+    mipCount: 1, // Placeholder updated below once ensureLayerCapacity finalizes mipCount
+    center: sphere.center,
+    radius: sphere.radius,
+    alphaCutoff: options.alphaCutoff ?? aggAlphaCutoff,
+    subsurfaceColor: foundSss ? [aggSssR, aggSssG, aggSssB] : [1, 1, 1],
+    subsurfaceWeight: foundSss ? 1.0 : 0.0,
+    subsurfacePower: aggSssPower,
+    subsurfaceThickness: aggSssThickness,
+    depthScale
+  });
+  const targetAtlas = atlas.ensureLayerCapacity(handle.layerIndex + 1, gridSize, cellSize);
+  const atlasSize = targetAtlas.atlasSize;
+  const mipCount = targetAtlas.mipCount;
+  // Refresh handle's mipCount in GPU metadata (ensureLayerCapacity sets authoritative mipCount).
+  const finalHandle: OctahedralImpostorHandle = Object.freeze({
+    ...handle,
+    mipCount
+  });
+  // Update metadata entry with exact mipCount if different from initial placeholder.
+  if (mipCount !== handle.mipCount) {
+    atlas.updateLayerMeta(finalHandle);
+  }
+
+  // Create bake MRT textures (also used as dilation ping-pong A) and ping-pong B.
+  const mrtUsage =
+    GPUTextureUsage.RENDER_ATTACHMENT |
+    GPUTextureUsage.TEXTURE_BINDING |
+    GPUTextureUsage.STORAGE_BINDING |
+    GPUTextureUsage.COPY_SRC;
+  const makeTemp2d = (label: string, size: number, usage: GPUTextureUsageFlags): GPUTexture => {
+    const tex = device.createTexture({
+      label,
+      size: [size, size, 1],
+      format: "rgba8unorm",
+      usage
+    });
+    tempTextures.push(tex);
+    return tex;
+  };
+  const albA = makeTemp2d("OctahedralImpostorBaker/albA", atlasSize, mrtUsage);
+  const ndA = makeTemp2d("OctahedralImpostorBaker/ndA", atlasSize, mrtUsage);
+  const ormA = makeTemp2d("OctahedralImpostorBaker/ormA", atlasSize, mrtUsage);
+
+  const depthTex = device.createTexture({
+    label: "OctahedralImpostorBaker/depth",
+    size: [atlasSize, atlasSize, 1],
+    format: "depth32float",
+    usage: GPUTextureUsage.RENDER_ATTACHMENT
+  });
+  tempTextures.push(depthTex);
+
+  // Create bake shader, layout, and pipelines (cached on GPUDevice via GraphicsContext).
+  const bakeModule = device.createShaderModule({
+    label: "OctahedralImpostorBaker/bakeShader",
+    code: IMPOSTOR_BAKE_WGSL
+  });
+  const bakeBgl = device.createBindGroupLayout({
+    label: "OctahedralImpostorBaker/bakeBgl",
+    entries: [
+      {
+        binding: 0,
+        visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+        buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: BAKE_UNIFORM_BYTES }
+      },
+      { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
+      { binding: 2, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } }
+    ]
+  });
+  const bakeLayout = device.createPipelineLayout({
+    label: "OctahedralImpostorBaker/bakeLayout",
+    bindGroupLayouts: [bakeBgl]
+  });
+  const pipelinesByCull = new Map<GPUCullMode, GPURenderPipeline>();
+  const getBakePipeline = (cullMode: GPUCullMode): GPURenderPipeline => {
+    let pipe = pipelinesByCull.get(cullMode);
+    if (pipe) return pipe;
+    pipe = device.createRenderPipeline({
+      label: `OctahedralImpostorBaker/pipe-${cullMode}`,
+      layout: bakeLayout,
+      vertex: {
+        module: bakeModule,
+        entryPoint: "vs_bake",
+        buffers: [
+          {
+            arrayStride: 32,
+            attributes: [
+              { shaderLocation: 0, offset: 0, format: "float32x3" },
+              { shaderLocation: 1, offset: 12, format: "float32x3" },
+              { shaderLocation: 2, offset: 24, format: "float32x2" }
+            ]
+          }
+        ]
+      },
+      fragment: {
+        module: bakeModule,
+        entryPoint: "fs_bake",
+        targets: [
+          { format: "rgba8unorm" },
+          { format: "rgba8unorm" },
+          { format: "rgba8unorm" }
+        ]
+      },
+      primitive: { topology: "triangle-list", cullMode, frontFace: "ccw" },
+      depthStencil: {
+        format: "depth32float",
+        depthWriteEnabled: true,
+        depthCompare: "less"
+      }
+    });
+    pipelinesByCull.set(cullMode, pipe);
+    return pipe;
+  };
+
+  // Fill one contiguous dynamic-offset uniform buffer for all (cell, submesh) draws.
+  const uboAlign = device.limits.minUniformBufferOffsetAlignment;
+  const uboStride = alignUp(BAKE_UNIFORM_BYTES, uboAlign);
+  const totalDraws = gridSize * gridSize * prepared.length;
+  const uboData = new Uint8Array(totalDraws * uboStride);
+  const uboFloats = new Float32Array(uboData.buffer);
+  const strideFloats = uboStride / 4;
+  const maxIdx = gridSize - 1;
+
+  let drawIdx = 0;
+  for (let gy = 0; gy < gridSize; gy++) {
+    for (let gx = 0; gx < gridSize; gx++) {
+      const [dx, dy, dz] = octaHemiDecodeCpu(gx / maxIdx, gy / maxIdx);
+      const basis = computeImpostorFrameBasisCpu(dx, dy, dz);
+      for (let s = 0; s < prepared.length; s++) {
+        const sub = prepared[s]!;
+        const o = drawIdx * strideFloats;
+        uboFloats[o + 0] = basis.right[0];
+        uboFloats[o + 1] = basis.right[1];
+        uboFloats[o + 2] = basis.right[2];
+        uboFloats[o + 3] = 0;
+        uboFloats[o + 4] = basis.up[0];
+        uboFloats[o + 5] = basis.up[1];
+        uboFloats[o + 6] = basis.up[2];
+        uboFloats[o + 7] = 0;
+        uboFloats[o + 8] = basis.dir[0];
+        uboFloats[o + 9] = basis.dir[1];
+        uboFloats[o + 10] = basis.dir[2];
+        uboFloats[o + 11] = 0;
+        uboFloats[o + 12] = sphere.center[0];
+        uboFloats[o + 13] = sphere.center[1];
+        uboFloats[o + 14] = sphere.center[2];
+        uboFloats[o + 15] = sphere.radius;
+        uboFloats[o + 16] = sub.baseColor[0];
+        uboFloats[o + 17] = sub.baseColor[1];
+        uboFloats[o + 18] = sub.baseColor[2];
+        uboFloats[o + 19] = sub.baseColor[3];
+        uboFloats[o + 20] = sub.ormSss[0];
+        uboFloats[o + 21] = sub.ormSss[1];
+        uboFloats[o + 22] = sub.ormSss[2];
+        uboFloats[o + 23] = sub.ormSss[3];
+        uboFloats[o + 24] = sub.flags[0];
+        uboFloats[o + 25] = sub.flags[1];
+        uboFloats[o + 26] = sub.flags[2];
+        uboFloats[o + 27] = sub.flags[3];
+        uboFloats.set(sub.model, o + 28);
+        drawIdx++;
+      }
+    }
+  }
+
+  const bakeUbo = device.createBuffer({
+    label: "OctahedralImpostorBaker/uniforms",
+    size: uboData.byteLength,
+    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+  });
+  device.queue.writeBuffer(bakeUbo, 0, uboData.buffer, uboData.byteOffset, uboData.byteLength);
+  tempBuffers.push(bakeUbo);
+
+  const submeshBindGroups = prepared.map((sub, i) =>
+    device.createBindGroup({
+      label: `OctahedralImpostorBaker/bg-${i}`,
+      layout: bakeBgl,
+      entries: [
+        { binding: 0, resource: { buffer: bakeUbo, offset: 0, size: BAKE_UNIFORM_BYTES } },
+        { binding: 1, resource: sub.albedoTexture.createView() },
+        { binding: 2, resource: baseSampler }
+      ]
+    })
+  );
+
+  // Encode all 64 cell views + dilation + mip generation in a single command buffer.
+  const encoder = device.createCommandEncoder({
+    label: `OctahedralImpostorBaker/layer-${finalHandle.layerIndex}`
+  });
+
+  const pass = encoder.beginRenderPass({
+    label: "OctahedralImpostorBaker/renderCells",
+    colorAttachments: [
+      {
+        view: albA.createView(),
+        loadOp: "clear",
+        storeOp: "store",
+        clearValue: { r: 0, g: 0, b: 0, a: 0 }
+      },
+      {
+        view: ndA.createView(),
+        loadOp: "clear",
+        storeOp: "store",
+        clearValue: { r: 0.5, g: 1.0, b: 0.5, a: 1.0 }
+      },
+      {
+        view: ormA.createView(),
+        loadOp: "clear",
+        storeOp: "store",
+        clearValue: { r: 1.0, g: 0.7, b: 0.0, a: 0.0 }
+      }
+    ],
+    depthStencilAttachment: {
+      view: depthTex.createView(),
+      depthLoadOp: "clear",
+      depthStoreOp: "discard",
+      depthClearValue: 1.0
+    }
+  });
+
+  drawIdx = 0;
+  for (let gy = 0; gy < gridSize; gy++) {
+    for (let gx = 0; gx < gridSize; gx++) {
+      const vx = gx * cellSize;
+      const vy = gy * cellSize;
+      pass.setViewport(vx, vy, cellSize, cellSize, 0, 1);
+      pass.setScissorRect(vx, vy, cellSize, cellSize);
+      for (let s = 0; s < prepared.length; s++) {
+        const sub = prepared[s]!;
+        pass.setPipeline(getBakePipeline(sub.cullMode));
+        pass.setBindGroup(0, submeshBindGroups[s]!, [drawIdx * uboStride]);
+        pass.setVertexBuffer(0, sub.vertexBuffer);
+        pass.setIndexBuffer(sub.indexBuffer, "uint32");
+        pass.drawIndexed(sub.indexCount);
+        drawIdx++;
+      }
+    }
+  }
+  pass.end();
+
+  // Cell-clamped edge dilation (ping-pong A <-> B).
+  let curAlb = albA;
+  let curNd = ndA;
+  let curOrm = ormA;
+  if (dilateIterations > 0) {
+    const computeUsage =
+      GPUTextureUsage.TEXTURE_BINDING |
+      GPUTextureUsage.STORAGE_BINDING |
+      GPUTextureUsage.COPY_SRC;
+    const albB = makeTemp2d("OctahedralImpostorBaker/albB", atlasSize, computeUsage);
+    const ndB = makeTemp2d("OctahedralImpostorBaker/ndB", atlasSize, computeUsage);
+    const ormB = makeTemp2d("OctahedralImpostorBaker/ormB", atlasSize, computeUsage);
+
+    const dilateUbo = device.createBuffer({
+      label: "OctahedralImpostorBaker/dilateUbo",
+      size: 16,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+    });
+    device.queue.writeBuffer(dilateUbo, 0, new Uint32Array([atlasSize, cellSize, 0, 0]));
+    tempBuffers.push(dilateUbo);
+
+    const dilateModule = device.createShaderModule({
+      label: "OctahedralImpostorBaker/dilateShader",
+      code: IMPOSTOR_DILATE_WGSL
+    });
+    const dilatePipeline = device.createComputePipeline({
+      label: "OctahedralImpostorBaker/dilatePipe",
+      layout: "auto",
+      compute: { module: dilateModule, entryPoint: "main" }
+    });
+    const dilateLayout = dilatePipeline.getBindGroupLayout(0);
+    const bgAtoB = device.createBindGroup({
+      layout: dilateLayout,
+      entries: [
+        { binding: 0, resource: { buffer: dilateUbo } },
+        { binding: 1, resource: albA.createView() },
+        { binding: 2, resource: ndA.createView() },
+        { binding: 3, resource: ormA.createView() },
+        { binding: 4, resource: albB.createView() },
+        { binding: 5, resource: ndB.createView() },
+        { binding: 6, resource: ormB.createView() }
+      ]
+    });
+    const bgBtoA = device.createBindGroup({
+      layout: dilateLayout,
+      entries: [
+        { binding: 0, resource: { buffer: dilateUbo } },
+        { binding: 1, resource: albB.createView() },
+        { binding: 2, resource: ndB.createView() },
+        { binding: 3, resource: ormB.createView() },
+        { binding: 4, resource: albA.createView() },
+        { binding: 5, resource: ndA.createView() },
+        { binding: 6, resource: ormA.createView() }
+      ]
+    });
+    const wg = Math.ceil(atlasSize / 8);
+    for (let it = 0; it < dilateIterations; it++) {
+      const cp = encoder.beginComputePass({ label: `OctahedralImpostorBaker/dilate-${it}` });
+      cp.setPipeline(dilatePipeline);
+      cp.setBindGroup(0, (it & 1) === 0 ? bgAtoB : bgBtoA);
+      cp.dispatchWorkgroups(wg, wg, 1);
+      cp.end();
+    }
+    if ((dilateIterations & 1) === 1) {
+      curAlb = albB;
+      curNd = ndB;
+      curOrm = ormB;
+    }
+  }
+
+  // Copy mip 0 into target atlas layer.
+  const copyLayerMip = (
+    srcAlb: GPUTexture,
+    srcNd: GPUTexture,
+    srcOrm: GPUTexture,
+    mipLevel: number,
+    dim: number
+  ) => {
+    const dstOrigin = [0, 0, finalHandle.layerIndex] as const;
+    encoder.copyTextureToTexture(
+      { texture: srcAlb },
+      { texture: targetAtlas.albedoAlpha, mipLevel, origin: dstOrigin },
+      [dim, dim, 1]
+    );
+    encoder.copyTextureToTexture(
+      { texture: srcNd },
+      { texture: targetAtlas.normalDepth, mipLevel, origin: dstOrigin },
+      [dim, dim, 1]
+    );
+    encoder.copyTextureToTexture(
+      { texture: srcOrm },
+      { texture: targetAtlas.ormSss, mipLevel, origin: dstOrigin },
+      [dim, dim, 1]
+    );
+  };
+  copyLayerMip(curAlb, curNd, curOrm, 0, atlasSize);
+
+  // Generate AlphaCoverage-preserving mip levels 1..mipCount-1 strictly within cells.
+  if (mipCount > 1) {
+    const mipModule = device.createShaderModule({
+      label: "OctahedralImpostorBaker/mipShader",
+      code: IMPOSTOR_MIP_WGSL
+    });
+    const mipPipeline = device.createComputePipeline({
+      label: "OctahedralImpostorBaker/mipPipe",
+      layout: "auto",
+      compute: { module: mipModule, entryPoint: "main" }
+    });
+    const mipLayout = mipPipeline.getBindGroupLayout(0);
+    const computeUsage =
+      GPUTextureUsage.TEXTURE_BINDING |
+      GPUTextureUsage.STORAGE_BINDING |
+      GPUTextureUsage.COPY_SRC;
+
+    let srcAlb = curAlb;
+    let srcNd = curNd;
+    let srcOrm = curOrm;
+    let srcDim = atlasSize;
+    let dstCell = cellSize;
+
+    for (let mip = 1; mip < mipCount; mip++) {
+      const dstDim = srcDim >> 1;
+      dstCell = dstCell >> 1;
+      const dstAlb = makeTemp2d(`OctahedralImpostorBaker/mipAlb-${mip}`, dstDim, computeUsage);
+      const dstNd = makeTemp2d(`OctahedralImpostorBaker/mipNd-${mip}`, dstDim, computeUsage);
+      const dstOrm = makeTemp2d(`OctahedralImpostorBaker/mipOrm-${mip}`, dstDim, computeUsage);
+
+      const mipUbo = device.createBuffer({
+        label: `OctahedralImpostorBaker/mipUbo-${mip}`,
+        size: 16,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+      });
+      device.queue.writeBuffer(mipUbo, 0, new Uint32Array([dstDim, dstCell, srcDim, 0]));
+      tempBuffers.push(mipUbo);
+
+      const mipBg = device.createBindGroup({
+        layout: mipLayout,
+        entries: [
+          { binding: 0, resource: { buffer: mipUbo } },
+          { binding: 1, resource: srcAlb.createView() },
+          { binding: 2, resource: srcNd.createView() },
+          { binding: 3, resource: srcOrm.createView() },
+          { binding: 4, resource: dstAlb.createView() },
+          { binding: 5, resource: dstNd.createView() },
+          { binding: 6, resource: dstOrm.createView() }
+        ]
+      });
+      const cp = encoder.beginComputePass({ label: `OctahedralImpostorBaker/mip-${mip}` });
+      cp.setPipeline(mipPipeline);
+      cp.setBindGroup(0, mipBg);
+      const wg = Math.max(1, Math.ceil(dstDim / 8));
+      cp.dispatchWorkgroups(wg, wg, 1);
+      cp.end();
+
+      copyLayerMip(dstAlb, dstNd, dstOrm, mip, dstDim);
+      srcAlb = dstAlb;
+      srcNd = dstNd;
+      srcOrm = dstOrm;
+      srcDim = dstDim;
+    }
+  }
+
+  device.queue.submit([encoder.finish()]);
+
+  const cleanup = () => {
+    for (const buf of tempBuffers) buf.destroy();
+    for (const tex of tempTextures) tex.destroy();
+  };
+  if (typeof device.queue.onSubmittedWorkDone === "function") {
+    void device.queue.onSubmittedWorkDone().finally(cleanup);
+  } else {
+    cleanup();
+  }
+
+  return finalHandle;
+}

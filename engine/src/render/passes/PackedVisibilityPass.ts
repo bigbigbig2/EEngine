@@ -10,6 +10,7 @@ import type { GpuRenderWorldRuntime } from "../../gpu/GpuRenderWorld.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
 import type { GeometryProductGpuBindingsV1 } from "../../gpu/VirtualGeometryResidency.js";
 import type { GeometryPageStreamingRuntimeV1 } from "../../gpu/GeometryPageStreamingRuntime.js";
+import type { OctahedralImpostorPass } from "../foliage/OctahedralImpostorPass.js";
 import type { ViewGeometryBudget } from "../../gpu/ViewGeometryAbi.js";
 import { ViewGeometryExecution } from "../ViewGeometryExecution.js";
 import { viewGeometryCapacity } from "../../gpu/ViewGeometryAbi.js";
@@ -51,6 +52,12 @@ export interface PackedVisibilityPrepareJob {
   readonly currentHzbLateRecheck?: Readonly<{ width: number; height: number; mipLevelCount: number }> | null;
   /** Conservative world-space wind displacement pad (meters) from GlobalWindField. */
   readonly windMaxDisplacement?: number;
+  /** Projected bounding-sphere height threshold (px) for distant octahedral impostor routing. */
+  readonly impostorSwitchPixels?: number;
+  /** Stateful hysteresis fraction [0, 0.45] around impostorSwitchPixels. */
+  readonly impostorHysteresis?: number;
+  /** Lazy pass owner encoding Scope 330 indirect preparation when impostors are active. */
+  readonly impostorPass?: OctahedralImpostorPass;
 }
 export interface PackedVisibilityJob extends PackedVisibilityPrepareJob {
   readonly prepared: PreparedPackedVisibility;
@@ -266,7 +273,10 @@ export class PackedVisibilityPass {
         coverageTemporal: data.coverageTemporal,
         coverageFrameIndex: data.coverageFrameIndex,
         previousHzb: data.prepared.currentHzbLateRecheck ? data.previousHzb : null,
-        windMaxDisplacement: data.windMaxDisplacement
+        windMaxDisplacement: data.windMaxDisplacement,
+        impostorSwitchPixels: data.impostorSwitchPixels,
+        impostorHysteresis: data.impostorHysteresis,
+        impostorPass: data.impostorPass
       });
       execution.encode(
         command,
