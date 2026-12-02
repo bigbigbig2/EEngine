@@ -141,11 +141,17 @@ export class GiSceneQuery extends GiGpuOwner {
       this.refitResources = device.createBindGroup({ layout: refit.getBindGroupLayout(0), entries:
         [this.directories, this.nodes, order, segments].map((buffer, binding) => ({ binding, resource: { buffer } })) });
       const cacheBytes = this.index.primitives * GI_CACHED_TRIANGLE_BYTES;
-      if (cached !== undefined && cacheBytes > maximumBinding) {
-        throw new RangeError("GI cached triangles exceed their admitted storage binding limit");
-      }
-      this.triangleCache = cached === undefined ? null : this.allocate("exact leaf positions", cacheBytes, GPUBufferUsage.STORAGE);
-      this.triangleBuild = cached === undefined ? [] : this.index.copies.filter((copy) => copy.rows > 0).map((copy) => {
+      const activeCopies = this.index.copies.filter((copy) => copy.rows > 0);
+      const buildUniformBytes = activeCopies.length * 16;
+      // Optional decoded triangle cache: keep it when it fits inside the admitted owner budget
+      // and storage binding limit; otherwise fall back cleanly to the direct bank-decode query
+      // pipeline so large scenes (e.g. Bistro) stay within the fixed GI/query byte budget.
+      const canCache =
+        cached !== undefined &&
+        cacheBytes <= maximumBinding &&
+        this.byteLength + cacheBytes + buildUniformBytes <= maximumBytes;
+      this.triangleCache = canCache ? this.allocate("exact leaf positions", cacheBytes, GPUBufferUsage.STORAGE) : null;
+      this.triangleBuild = !canCache ? [] : activeCopies.map((copy) => {
         const uniform = this.allocate("triangle build segment", 16, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
         device.queue.writeBuffer(uniform, 0, Uint32Array.of(copy.offset / 4, 0, 0, 0));
         const group = device.createBindGroup({ layout: cached[0].getBindGroupLayout(0), entries:
@@ -341,7 +347,7 @@ export class GiSceneQuery extends GiGpuOwner {
       pass.setBindGroup(0, this.refitResources);
       pass.dispatchWorkgroups(1);
       pass.end();
-      if (this.cached !== undefined) {
+      if (this.triangleCache !== null && this.cached !== undefined) {
         const build = command.gpu_encoder.beginComputePass({ label: "GI decode retained leaf positions" });
         build.setPipeline(this.cached[0]);
         for (const segment of this.triangleBuild) {
@@ -374,7 +380,7 @@ export class GiSceneQuery extends GiGpuOwner {
     this.ensureTopLevelBuilt(command);
     const buffers = [...this.leases[0]!.banks, this.directories, this.nodes, this.assets,
       this.source.sourceSnapshot, this.source.records, this.top];
-    const pipeline = this.cached?.[1] ?? this.pipeline;
+    const pipeline = this.triangleCache !== null && this.cached !== undefined ? this.cached[1] : this.pipeline;
     const group = this.device.createBindGroup({
       layout: pipeline.getBindGroupLayout(0),
       entries: [
@@ -388,7 +394,9 @@ export class GiSceneQuery extends GiGpuOwner {
         { binding: 19, resource: { buffer: this.domainBuffer } },
       ],
     });
-    const pass = command.gpu_encoder.beginComputePass({ label: "GI bounded scene query", timestampWrites });
+    const pass = timestampWrites === undefined
+      ? command.beginComputePass({ label: "GI bounded scene query" }, 322)
+      : command.gpu_encoder.beginComputePass({ label: "GI bounded scene query", timestampWrites });
     pass.setPipeline(pipeline);
     pass.setBindGroup(0, group);
     pass.dispatchWorkgroups(groups);

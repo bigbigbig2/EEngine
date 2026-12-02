@@ -86,8 +86,10 @@ export class GiExactTrace extends GiGpuOwner {
   private pass(command: GPUCommandContext, stage: 0 | 1, count: number,
     buffers: readonly (readonly [number, GPUBuffer, number])[], timestampWrites?: GPUComputePassTimestampWrites): void {
     const pipeline = this.pipelines[stage];
-    const pass = command.gpu_encoder.beginComputePass({ label: stage === 0 ? "GI continue MASK" : "GI resolve MASK",
-      ...(timestampWrites === undefined ? {} : { timestampWrites }) });
+    const label = stage === 0 ? "GI continue MASK" : "GI resolve MASK";
+    const pass = timestampWrites === undefined
+      ? command.beginComputePass({ label }, 323)
+      : command.gpu_encoder.beginComputePass({ label, timestampWrites });
     pass.setPipeline(pipeline);
     pass.setBindGroup(0, this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries:
       buffers.map(([binding, buffer, size]) => ({ binding, resource: { buffer, size } })) }));

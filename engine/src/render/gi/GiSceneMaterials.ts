@@ -171,7 +171,9 @@ export class GiSceneMaterials extends GiGpuOwner {
     const classifyGroup = this.device.createBindGroup({ layout: this.classify.getBindGroupLayout(0), entries:
       [hitRange, { buffer: this.directory }, { buffer: this.queue }, { buffer: this.counters }, { buffer: this.settings[phase] }]
         .map((resource, binding) => ({ binding, resource })) });
-    const classify = command.gpu_encoder.beginComputePass({ label: "GI classify hit routes" });
+    const classify = timestampWrites === undefined
+      ? command.beginComputePass({ label: "GI classify hit routes" }, 324)
+      : command.gpu_encoder.beginComputePass({ label: "GI classify hit routes" });
     classify.setPipeline(this.classify);
     classify.setBindGroup(0, classifyGroup);
     classify.dispatchWorkgroups(Math.ceil(count / GI_SCENE_MATERIAL_WORKGROUP));
@@ -183,7 +185,9 @@ export class GiSceneMaterials extends GiGpuOwner {
     ] }));
     classify.dispatchWorkgroups(Math.ceil(this.passes[phase].length / GI_SCENE_MATERIAL_WORKGROUP));
     classify.end();
-    const evaluate = command.gpu_encoder.beginComputePass({ label: "GI native hit evaluation", timestampWrites });
+    const evaluate = timestampWrites === undefined
+      ? command.beginComputePass({ label: "GI native hit evaluation" }, 324)
+      : command.gpu_encoder.beginComputePass({ label: "GI native hit evaluation", timestampWrites });
     for (const [index, route] of this.passes[phase].entries()) {
       evaluate.setPipeline(route.pipeline);
       evaluate.setBindGroup(0, this.device.createBindGroup({ layout: route.pipeline.getBindGroupLayout(0), entries:
