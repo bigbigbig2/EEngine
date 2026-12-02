@@ -15,6 +15,8 @@ import { atmosphereCelestialWgsl } from "../../.test-dist/shaders/atmosphere/cel
 const PI = Math.PI;
 const SKY_RADIANCE_TO_LUMINANCE = [114974.916437, 71305.954816, 65310.548555];
 const ATMOSPHERE_LUMINANCE_SCALE = 0.000013207021769386792;
+const LUNAR_BASE_SCALE = 0.05;
+const LUNAR_SPECTRUM_TINT = [0.88, 0.95, 1.08];
 
 function raySphereNearest(r, mu, sphereRadius) {
   const b = r * mu;
@@ -218,6 +220,46 @@ function cpuSkyRadiance(altitudeKm, viewDir, sunDir, sunIrradiance, opt, getMs, 
   );
 }
 
+/** Independent double-precision CPU segment integral for AerialPerspective validation (0..32 km). */
+function cpuAerialSegment(altitudeKm, viewDir, distKm, sunDir, sunIrradiance, opt, getMs, steps = 96) {
+  const r0 = opt.bottomRadiusKm + Math.max(0.001, altitudeKm);
+  const cosTheta = viewDir[0] * sunDir[0] + viewDir[1] * sunDir[1] + viewDir[2] * sunDir[2];
+  const rPhase = rayleighPhase(cosTheta);
+  const mPhase = cornetteShanksMiePhase(opt.miePhaseG, cosTheta);
+  const throughput = [1, 1, 1];
+  const L = [0, 0, 0];
+  const dt = distKm / steps;
+  for (let i = 0; i < steps; i++) {
+    const t = (i + 0.5) * dt;
+    const px = viewDir[0] * t;
+    const py = r0 + viewDir[1] * t;
+    const pz = viewDir[2] * t;
+    const ri = Math.hypot(px, py, pz);
+    const alt = Math.max(0, ri - opt.bottomRadiusKm);
+    const med = sampleMedium(alt, opt);
+    const muSun = (px * sunDir[0] + py * sunDir[1] + pz * sunDir[2]) / ri;
+    const occluded = raySphereNearest(ri, muSun, opt.bottomRadiusKm) >= 0;
+    const transSun = occluded ? [0, 0, 0] : cpuTransmittanceToTop(ri, muSun, opt, 48);
+    const ms = getMs(alt, muSun);
+    const sampleT = med.extinction.map((e) => Math.exp(-e * dt));
+    for (let c = 0; c < 3; c++) {
+      const s =
+        (med.rayS[c] * rPhase + med.mieS[c] * mPhase) * transSun[c] +
+        (med.rayS[c] + med.mieS[c]) * ms[c];
+      const e = Math.max(med.extinction[c], 1e-7);
+      const sInt = (s - s * sampleT[c]) / e;
+      L[c] += throughput[c] * sInt;
+      throughput[c] *= sampleT[c];
+    }
+  }
+  return {
+    inscattering: [0, 1, 2].map(
+      (c) => L[c] * sunIrradiance[c] * SKY_RADIANCE_TO_LUMINANCE[c] * ATMOSPHERE_LUMINANCE_SCALE
+    ),
+    meanTransmittance: (throughput[0] + throughput[1] + throughput[2]) / 3,
+  };
+}
+
 function norm3(v) {
   const len = Math.hypot(v[0], v[1], v[2]);
   return [v[0] / len, v[1] / len, v[2] / len];
@@ -328,16 +370,20 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     );
     let mean_t = (aerial.transmittance.r + aerial.transmittance.g + aerial.transmittance.b) / 3.0;
     results[idx] = vec4f(aerial.inscattering, mean_t);
-  } else {
-    // Celestial disk + stars check
+  } else if (mode == 4u) {
+    // Celestial disk + stars check (p.uv_and_depth.w carries time_seconds)
     let eps = 0.0005;
     let tangent = normalize(cross(select(vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.0, 0.0), abs(dir.y) > 0.9), dir));
     let bitangent = cross(dir, tangent);
     let rx = normalize(dir + tangent * eps);
     let ry = normalize(dir + bitangent * eps);
     let moon = atmosphere_moon_disk_radiance(dir, normalize(environment.moon_direction_world), normalize(environment.sun_direction_world), environment.moon_intensity, rx, ry);
-    let stars = atmosphere_starfield_radiance(dir, environment.star_intensity, vec3f(1.0));
+    let stars = atmosphere_starfield_radiance(dir, environment.star_intensity, vec3f(1.0), p.uv_and_depth.w);
     results[idx] = vec4f(moon + stars, 1.0);
+  } else {
+    // Pure starfield probe at time = p.uv_and_depth.w
+    let stars = atmosphere_starfield_radiance(dir, environment.star_intensity, vec3f(1.0), p.uv_and_depth.w);
+    results[idx] = vec4f(stars, 1.0);
   }
 }`,
   });
@@ -380,7 +426,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       packed[i * 12 + 7] = p.mode;
       packed.set(p.uv ?? [0.5, 0.5], i * 12 + 8);
       packed[i * 12 + 10] = p.distKm ?? 5.0;
-      packed[i * 12 + 11] = 0;
+      packed[i * 12 + 11] = p.timeSec ?? 0.0;
     }
     device.queue.writeBuffer(inBuf, 0, packed);
     const enc = device.createCommandEncoder();
@@ -532,16 +578,29 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       const timing = await submitFrame(input, [{ view: viewGround, cameraPos: [0, 50, 0] }], cIdx === 0);
       if (cIdx === 0) {
         timingFullBuild = timing;
-        // Measure steady-state frame (0 World LUT dispatches, 0 SkyView dispatches, only AerialPerspective).
-        timingSteadyState = await submitFrame(input, [{ view: viewGround, cameraPos: [0, 50, 0] }], true);
+        // Warm up GPU clocks for 3 steady frames, then take median of 5 steady-state GPU timestamp runs.
+        for (let w = 0; w < 3; w++) {
+          await submitFrame(input, [{ view: viewGround, cameraPos: [0, 50, 0] }], false);
+        }
+        const steadyRuns = [];
+        for (let s = 0; s < 5; s++) {
+          steadyRuns.push(await submitFrame(input, [{ view: viewGround, cameraPos: [0, 50, 0] }], true));
+        }
+        steadyRuns.sort((a, b) => a.totalMs - b.totalMs);
+        timingSteadyState = steadyRuns[2];
         assert.equal(
           timingSteadyState.labels.filter((l) => l.startsWith("Atmosphere/")).length,
           0,
           "Steady-state frame must dispatch 0 World LUT passes"
         );
-        // Measure sun-only dynamic update (2 World LUT passes: WorldSkyView + SkyIrradiance).
-        input.setSun(sunFromElevationDeg(64.5, 15), [1.474, 1.8504, 1.91198]);
-        timingSunOnly = await submitFrame(input, [{ view: viewGround, cameraPos: [0, 50, 0] }], true);
+        // Measure sun-only dynamic update (median of 5 runs: WorldSkyView + SkyIrradiance + View passes).
+        const sunRuns = [];
+        for (let s = 0; s < 5; s++) {
+          input.setSun(sunFromElevationDeg(64.5 - s * 0.25, 15), [1.474, 1.8504, 1.91198]);
+          sunRuns.push(await submitFrame(input, [{ view: viewGround, cameraPos: [0, 50, 0] }], true));
+        }
+        sunRuns.sort((a, b) => a.totalMs - b.totalMs);
+        timingSunOnly = sunRuns[2];
         assert.deepEqual(
           timingSunOnly.labels.filter((l) => l.startsWith("Atmosphere/")),
           ["Atmosphere/WorldSkyView", "Atmosphere/SkyIrradiance"]
@@ -618,8 +677,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         luminance(aerial15.slice(0, 3)) > luminance(aerial5.slice(0, 3)) * 1.4,
         `${cfg.name}: aerial 15km in-scattering must grow over 5km: 15km=${aerial15} vs 5km=${aerial5}`
       );
-      assert.ok(maxTransRelErr < 0.015, `${cfg.name}: Transmittance LUT max rel error too high: ${maxTransRelErr}`);
-      assert.ok(maxSkyRelErr < 0.05, `${cfg.name}: SkyView LUT max rel error too high: ${maxSkyRelErr}`);
+      assert.ok(maxTransRelErr < 0.01, `${cfg.name}: Transmittance LUT max rel error too high: ${maxTransRelErr}`);
+      assert.ok(maxSkyRelErr < 0.025, `${cfg.name}: SkyView LUT max rel error too high: ${maxSkyRelErr}`);
 
       caseReports.push({
         name: cfg.name,
@@ -752,8 +811,222 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       `4000m mountain zenith sky must be darker than sea level: mountain=${luminance(mountainSky)} vs ground=${luminance(groundSky)}`
     );
 
+    // 5. W1-R Hard Gate A: Near-field AerialPerspective (50 m / 150 m / 300 m / 500 m / 2 km)
+    // vs double-precision CPU segment integral (<= 3% error, strict monotonicity).
+    const nearSunDir = sunFromElevationDeg(65, 15);
+    const nearSunIrr = [1.474, 1.8504, 1.91198];
+    input.setOpticalProfile(DEFAULT_ATMOSPHERE_OPTICAL_PROFILE);
+    input.setSolarEnabled(true);
+    input.setSun(nearSunDir, nearSunIrr);
+    input.setCelestial({ moonIntensity: 0, nightAirglow: [0, 0, 0], starIntensity: 0, lightningSkyFlash: 0 });
+    await submitFrame(input, [{ view: viewGround, cameraPos: [0, 50, 0] }], false);
+    const nearDistancesKm = [0.05, 0.15, 0.3, 0.5, 2.0];
+    const nearGpu = await evaluateProbes(
+      viewGround,
+      nearDistancesKm.map((distKm) => ({
+        mode: 3,
+        worldPos: [0, 50, 0],
+        dir: [0, 0, -1],
+        uv: [0.5, 0.5],
+        distKm,
+      }))
+    );
+    const defaultMs = buildCpuMultiScatterTable(DEFAULT_ATMOSPHERE_OPTICAL_PROFILE);
+    const nearAerialReport = [];
+    let maxNearAerialRelErr = 0;
+    for (let i = 0; i < nearDistancesKm.length; i++) {
+      const distKm = nearDistancesKm[i];
+      const gpuRow = nearGpu[i];
+      const cpuSeg = cpuAerialSegment(
+        0.05,
+        [0, 0, -1],
+        distKm,
+        nearSunDir,
+        nearSunIrr,
+        DEFAULT_ATMOSPHERE_OPTICAL_PROFILE,
+        defaultMs,
+        96
+      );
+      const gpuLum = luminance(gpuRow.slice(0, 3));
+      const cpuLum = luminance(cpuSeg.inscattering);
+      const relErr = Math.abs(gpuLum - cpuLum) / Math.max(cpuLum, 1e-6);
+      maxNearAerialRelErr = Math.max(maxNearAerialRelErr, relErr);
+      nearAerialReport.push({
+        distMeters: Math.round(distKm * 1000),
+        gpuLum: Number(gpuLum.toFixed(6)),
+        cpuLum: Number(cpuLum.toFixed(6)),
+        relErr: Number(relErr.toFixed(4)),
+        gpuTrans: Number(gpuRow[3].toFixed(5)),
+        cpuTrans: Number(cpuSeg.meanTransmittance.toFixed(5)),
+      });
+      assert.ok(
+        relErr <= 0.03,
+        `Near-field AerialPerspective ${distKm * 1000}m relErr=${relErr} > 3% (gpu=${gpuLum}, cpu=${cpuLum})`
+      );
+      if (i > 0) {
+        assert.ok(
+          gpuLum > nearAerialReport[i - 1].gpuLum,
+          `Near-field AerialPerspective inscattering must grow monotonically at ${distKm * 1000}m`
+        );
+        assert.ok(
+          gpuRow[3] < nearGpu[i - 1][3],
+          `Near-field AerialPerspective transmittance must decrease monotonically at ${distKm * 1000}m`
+        );
+      }
+    }
+
+    // 6. W1-R Hard Gate B: Physical Lunar Sky Scattering vs double-precision CPU Hillaire reference (<= 5%),
+    // including independent azimuth, Mie aureole around moon, and Earth-shadow horizon cutoff.
+    const lunarIrradiance = nearSunIrr.map((v, c) => v * LUNAR_SPECTRUM_TINT[c] * LUNAR_BASE_SCALE);
+    const moonHighDir = sunFromElevationDeg(35, 195);
+    const moonLowDir = sunFromElevationDeg(4, 210);
+    const moonBelowDir = sunFromElevationDeg(-15, 200);
+    input.setSolarEnabled(false);
+    input.setSun(sunFromElevationDeg(-30, 0), nearSunIrr);
+    const lunarCases = [
+      { name: "moon-35deg", moonDir: moonHighDir },
+      { name: "moon-4deg-horizon", moonDir: moonLowDir },
+    ];
+    const lunarReports = [];
+    let maxLunarRelErr = 0;
+    for (const lc of lunarCases) {
+      input.setCelestial({
+        moonDirectionWorld: lc.moonDir,
+        moonIntensity: 1.0,
+        nightAirglow: [0, 0, 0],
+        starIntensity: 0,
+        lightningSkyFlash: 0,
+      });
+      await submitFrame(input, [{ view: viewGround, cameraPos: [0, 50, 0] }], false);
+      const dirs = [
+        { label: "zenith", dir: [0, 1, 0] },
+        {
+          label: "near-moon-aureole",
+          dir: norm3([lc.moonDir[0] + 0.08, Math.max(lc.moonDir[1] + 0.08, 0.12), lc.moonDir[2]]),
+        },
+        { label: "mid-side", dir: norm3([0.65, 0.55, 0.52]) },
+        {
+          label: "anti-lunar-horizon",
+          dir: norm3([-lc.moonDir[0], 0.18, -lc.moonDir[2]]),
+        },
+      ];
+      const gpuLunar = await evaluateProbes(
+        viewGround,
+        dirs.map((d) => ({ mode: 1, worldPos: [0, 50, 0], dir: d.dir }))
+      );
+      const dirReports = [];
+      for (let i = 0; i < dirs.length; i++) {
+        const gpuRgb = gpuLunar[i].slice(0, 3);
+        const cpuRgb = cpuSkyRadiance(
+          0.05,
+          dirs[i].dir,
+          lc.moonDir,
+          lunarIrradiance,
+          DEFAULT_ATMOSPHERE_OPTICAL_PROFILE,
+          defaultMs,
+          96
+        );
+        const gpuLum = luminance(gpuRgb);
+        const cpuLum = luminance(cpuRgb);
+        const err = Math.abs(gpuLum - cpuLum) / Math.max(cpuLum, 1e-6);
+        maxLunarRelErr = Math.max(maxLunarRelErr, err);
+        dirReports.push({
+          label: dirs[i].label,
+          gpuLum: Number(gpuLum.toFixed(6)),
+          cpuLum: Number(cpuLum.toFixed(6)),
+          relErr: Number(err.toFixed(4)),
+        });
+        assert.ok(
+          err <= 0.05,
+          `${lc.name}/${dirs[i].label}: lunar sky relErr=${err} > 5% (gpu=${gpuLum}, cpu=${cpuLum})`
+        );
+      }
+      assert.ok(
+        dirReports[1].gpuLum > dirReports[2].gpuLum * 1.35,
+        `${lc.name}: near-moon physical Mie aureole must exceed side sky (${dirReports[1].gpuLum} vs ${dirReports[2].gpuLum})`
+      );
+      lunarReports.push({ name: lc.name, directions: dirReports });
+    }
+    // Deep below-horizon moon (-15 deg) must be occluded by Earth shadow.
+    input.setCelestial({
+      moonDirectionWorld: moonBelowDir,
+      moonIntensity: 1.0,
+      nightAirglow: [0, 0, 0],
+      starIntensity: 0,
+      lightningSkyFlash: 0,
+    });
+    await submitFrame(input, [{ view: viewGround, cameraPos: [0, 50, 0] }], false);
+    const moonBelowSky = (await evaluateProbes(viewGround, [{ mode: 1, worldPos: [0, 50, 0], dir: [0, 1, 0] }]))[0];
+    assert.ok(
+      luminance(moonBelowSky) < 1e-5,
+      `Moon at -15 deg below horizon must be Earth-shadowed, got ${luminance(moonBelowSky)}`
+    );
+
+    // 7. W1-R Hard Gate C: Starfield 3x3 scintillation across time & lunar phase contrast.
+    input.setSolarEnabled(true);
+    input.setSun(sunFromElevationDeg(-25, 40), nearSunIrr);
+    input.setCelestial({
+      moonDirectionWorld: moonHighDir,
+      moonIntensity: 1.0,
+      nightAirglow: [0, 0, 0],
+      starIntensity: 2.0,
+      lightningSkyFlash: 0,
+    });
+    await submitFrame(input, [{ view: viewGround, cameraPos: [0, 50, 0] }], false);
+    const starDirs = [];
+    for (let j = 0; j < 96; j++) {
+      for (let i = 0; i < 96; i++) {
+        const az = 0.2 + i * 0.0014;
+        const el = 0.25 + j * 0.0014;
+        starDirs.push(norm3([Math.cos(el) * Math.sin(az), Math.sin(el), Math.cos(el) * Math.cos(az)]));
+      }
+    }
+    const starsT0 = await evaluateProbes(
+      viewGround,
+      starDirs.map((dir) => ({ mode: 5, worldPos: [0, 50, 0], dir, timeSec: 0.0 }))
+    );
+    const starsT1 = await evaluateProbes(
+      viewGround,
+      starDirs.map((dir) => ({ mode: 5, worldPos: [0, 50, 0], dir, timeSec: 1.7 }))
+    );
+    let maxStarLum = 0;
+    let maxTwinkleDelta = 0;
+    for (let i = 0; i < starDirs.length; i++) {
+      const l0 = luminance(starsT0[i]);
+      const l1 = luminance(starsT1[i]);
+      maxStarLum = Math.max(maxStarLum, l0, l1);
+      maxTwinkleDelta = Math.max(maxTwinkleDelta, Math.abs(l1 - l0));
+    }
+    assert.ok(maxStarLum > 1e-4, `Starfield patch must contain visible stars, max=${maxStarLum}`);
+    assert.ok(maxTwinkleDelta > maxStarLum * 0.05, `Starfield scintillation must vary over time: delta=${maxTwinkleDelta}, max=${maxStarLum}`);
+
+    // Real GPU timestamp budget check (warmed steady-state <= 0.08 ms, dynamic sun <= 0.35 ms).
+    if (hasTimestamp) {
+      assert.ok(
+        timingSteadyState.totalMs <= 0.08,
+        `Steady-state AtmosphereView GPU time ${timingSteadyState.totalMs} ms exceeds 0.08 ms budget`
+      );
+      assert.ok(
+        timingSunOnly.totalMs <= 0.35,
+        `Dynamic sun-only Atmosphere GPU time ${timingSunOnly.totalMs} ms exceeds 0.35 ms budget`
+      );
+    }
+
     return {
       cases: caseReports,
+      nearFieldAerial: {
+        maxRelErr: Number(maxNearAerialRelErr.toFixed(4)),
+        samples: nearAerialReport,
+      },
+      lunarScattering: {
+        maxRelErr: Number(maxLunarRelErr.toFixed(4)),
+        belowHorizonZenithLum: Number(luminance(moonBelowSky).toFixed(7)),
+        cases: lunarReports,
+      },
+      celestialChecks: {
+        starPatchMaxLum: Number(maxStarLum.toFixed(6)),
+        starMaxTwinkleDelta: Number(maxTwinkleDelta.toFixed(6)),
+      },
       negativeControls: {
         hazyDirectAttenuationRatio: Number((luminance(hazy30[0]) / luminance(clear30[0])).toFixed(4)),
         hazyForwardScatterGain: Number((luminance(hazy30[1]) / luminance(clear30[1])).toFixed(4)),

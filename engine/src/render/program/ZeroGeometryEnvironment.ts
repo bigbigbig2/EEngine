@@ -21,7 +21,7 @@ export interface ZeroGeometryEnvironmentBindings {
   physical: PhysicalEnvironmentRuntime | null;
   authored: GPUTexture | null;
   output: GPUTextureView;
-  settings: { source: EnvironmentSource; exposure: number; blur: number };
+  settings: { source: EnvironmentSource; exposure: number; blur: number; timeSeconds?: number };
 }
 
 /** No geometry publication is fabricated. The same Resolve/Seed/FSR/Post owners

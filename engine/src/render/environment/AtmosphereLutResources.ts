@@ -56,6 +56,8 @@ export interface AtmosphereLutRecordOptions {
   readonly referenceAltitudeKm?: number;
   /** Sun zenith cosine at reference point (default sunDirectionWorld.y). */
   readonly sunZenithCos?: number;
+  /** Moon zenith cosine at reference point (default -sunZenithCos). */
+  readonly moonZenithCos?: number;
   /** Planet bottom radius in km (default 6360.0). */
   readonly bottomRadiusKm?: number;
   /** Encoder-ordered uniform writer (falls back to device.queue.writeBuffer). */
@@ -231,10 +233,11 @@ export class AtmosphereLutResources {
     const bottomRadiusKm = options.bottomRadiusKm ?? DEFAULT_ATMOSPHERE_OPTICAL_PROFILE.bottomRadiusKm;
     const referenceAltitudeKm = options.referenceAltitudeKm ?? 0.05;
     const sunZenithCos = options.sunZenithCos ?? DEFAULT_SNAPSHOT.sunDirectionWorld[1];
+    const moonZenithCos = options.moonZenithCos ?? -sunZenithCos;
     const skyViewData = new Float32Array([
       bottomRadiusKm + Math.max(referenceAltitudeKm, 0.001),
       sunZenithCos,
-      0,
+      moonZenithCos,
       0,
     ]).buffer;
 

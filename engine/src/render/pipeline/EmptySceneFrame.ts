@@ -211,7 +211,12 @@ export function renderEmptySceneFrame(
     cloudSelection: cloudsEnabled ? zeroSelection : null,
     authored: source === "authored" ? environment.lights.authoredIbl.backgroundTexture : null,
     output: ctx.observationOutput(observation, batch).createView(),
-    settings: { source, exposure: ctx.authoredBackgroundExposure, blur: ctx.authoredBackgroundBlur }
+    settings: {
+      source,
+      exposure: ctx.authoredBackgroundExposure,
+      blur: ctx.authoredBackgroundBlur,
+      timeSeconds: snapshot.timeSeconds
+    }
   };
   const graphKey = `zero/${cloudsEnabled}/${fogEnabled}/${descriptor.id}/${state.identity}/${world.identity}/${state.width}/${state.height}/${state.outputWidth}/${state.outputHeight}/${state.format}/${source}/${policy}/${ctx.bloomEnabled}`;
   const compiled = ctx.graphCache.getOrCreate(

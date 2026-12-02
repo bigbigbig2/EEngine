@@ -214,8 +214,8 @@ ${ATMOSPHERE_RUNTIME_WGSL}
 struct SkyViewUniform {
   camera_planet_height_km: f32,
   sun_zenith_cos: f32,
-  reserved1: f32,
-  reserved2: f32,
+  moon_zenith_cos: f32,
+  reserved: f32,
 };
 
 @group(0) @binding(0) var<uniform> environment: PhysicalEnvironmentParameters;
@@ -286,7 +286,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     t_max = min(t_top, t_bottom);
   }
 
-  if (environment.solar_disabled != 0u) {
+  if (environment.solar_disabled != 0u && environment.moon_intensity <= 0.0) {
     textureStore(output_sky_view, id.xy, vec4f(0.0, 0.0, 0.0, 1.0));
     return;
   }
@@ -299,8 +299,13 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let cos_theta = dot(dir, sun_dir);
   let ray_phase = atmosphere_rayleigh_phase(cos_theta);
   let mie_phase = atmosphere_mie_phase(environment.mie_phase_g, cos_theta);
-  let global_l = environment.sun_irradiance *
-    ATMOSPHERE_SKY_RADIANCE_TO_LUMINANCE * ATMOSPHERE_LUMINANCE_SCALE;
+  let global_l = select(
+    environment.sun_irradiance * ATMOSPHERE_SKY_RADIANCE_TO_LUMINANCE * ATMOSPHERE_LUMINANCE_SCALE,
+    vec3f(0.0),
+    environment.solar_disabled != 0u
+  );
+  let moon_zenith_cos = clamp(view_params.moon_zenith_cos, -1.0, 1.0);
+  let lunar_l = atmosphere_lunar_radiance_scale(environment);
 
   var luminance = vec3f(0.0);
   var throughput = vec3f(1.0);
@@ -323,22 +328,32 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     let medium = atmosphere_sample_medium(r - bottom, environment);
     let sample_trans = exp(-medium.extinction * dt);
 
-    let local_sun_cos = clamp(dot(sun_dir, up), -1.0, 1.0);
-    let t_uv = atmosphere_transmittance_uv_radii(r, local_sun_cos, bottom, top);
-    let trans_to_sun = textureSampleLevel(transmittance_lut, lut_sampler, t_uv, 0.0).rgb;
+    var source = vec3f(0.0);
+    if (environment.solar_disabled == 0u) {
+      let local_sun_cos = clamp(dot(sun_dir, up), -1.0, 1.0);
+      let t_uv = atmosphere_transmittance_uv_radii(r, local_sun_cos, bottom, top);
+      let trans_to_sun = textureSampleLevel(transmittance_lut, lut_sampler, t_uv, 0.0).rgb;
 
-    let t_earth = atmosphere_ray_sphere_intersect_nearest(
-      p - up * ATMOSPHERE_PLANET_RADIUS_OFFSET,
-      sun_dir,
-      bottom
-    );
-    let earth_shadow = select(1.0, 0.0, t_earth >= 0.0);
+      let t_earth = atmosphere_ray_sphere_intersect_nearest(
+        p - up * ATMOSPHERE_PLANET_RADIUS_OFFSET,
+        sun_dir,
+        bottom
+      );
+      let earth_shadow = select(1.0, 0.0, t_earth >= 0.0);
 
-    let ms_uv = atmosphere_multi_scattering_uv(r, local_sun_cos, bottom, top);
-    let ms = textureSampleLevel(multi_scat_lut, lut_sampler, ms_uv, 0.0).rgb;
+      let ms_uv = atmosphere_multi_scattering_uv(r, local_sun_cos, bottom, top);
+      let ms = textureSampleLevel(multi_scat_lut, lut_sampler, ms_uv, 0.0).rgb;
 
-    let phase_scat = medium.scattering_mie * mie_phase + medium.scattering_ray * ray_phase;
-    let source = global_l * (earth_shadow * trans_to_sun * phase_scat + ms * medium.scattering);
+      let phase_scat = medium.scattering_mie * mie_phase + medium.scattering_ray * ray_phase;
+      source += global_l * (earth_shadow * trans_to_sun * phase_scat + ms * medium.scattering);
+    }
+    if (environment.moon_intensity > 0.0) {
+      // Isotropic lunar multi-scattering depends only on altitude and lunar zenith angle,
+      // pairing cleanly with exact directional lunar single-scattering in runtime.ts.
+      let moon_ms_uv = atmosphere_multi_scattering_uv(r, moon_zenith_cos, bottom, top);
+      let moon_ms = textureSampleLevel(multi_scat_lut, lut_sampler, moon_ms_uv, 0.0).rgb;
+      source += lunar_l * (moon_ms * medium.scattering);
+    }
     let s_int = (source - source * sample_trans) / medium.extinction;
     luminance += throughput * s_int;
     throughput *= sample_trans;
@@ -441,14 +456,16 @@ struct AerialViewUniform {
 @group(0) @binding(4) var lut_sampler: sampler;
 @group(0) @binding(5) var output_aerial: texture_storage_3d<rgba16float, write>;
 
-@compute @workgroup_size(8, 8, 1)
+@compute @workgroup_size(8, 4, 1)
 fn main(@builtin(global_invocation_id) id: vec3u) {
   let dims = textureDimensions(output_aerial);
-  if (any(id >= dims)) {
+  if (any(id.xy >= dims.xy)) {
     return;
   }
   if (environment.solar_disabled != 0u && environment.moon_intensity <= 0.0) {
-    textureStore(output_aerial, id, vec4f(0.0, 0.0, 0.0, 0.0));
+    for (var z = 0u; z < dims.z; z++) {
+      textureStore(output_aerial, vec3u(id.xy, z), vec4f(0.0, 0.0, 0.0, 0.0));
+    }
     return;
   }
 
@@ -462,27 +479,22 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let bottom = environment.bottom_radius;
   let top = environment.top_radius;
   let cam_planet = atmosphere_world_to_planet_radius(origin_world, environment.world_to_unit, bottom);
-
-  let slice_unit = (f32(id.z) + 0.5) / f32(dims.z);
-  let slice_sq = slice_unit * slice_unit;
   let start_offset = environment.aerial_start_distance_km;
   let range_km = max(environment.aerial_max_distance_km - start_offset, 1e-3);
-  let seg_len = slice_sq * range_km;
+  let ray_origin = cam_planet + dir * start_offset;
 
-  var ray_origin = cam_planet + dir * start_offset;
-  var t_max = seg_len;
-  let end_pos = ray_origin + dir * t_max;
-  if (length(end_pos) <= bottom + ATMOSPHERE_PLANET_RADIUS_OFFSET) {
-    let clamped_end = normalize(end_pos) * (bottom + ATMOSPHERE_PLANET_RADIUS_OFFSET + 0.001);
-    t_max = length(clamped_end - ray_origin);
-  }
+  var t_limit = range_km;
   let t_top = atmosphere_ray_sphere_intersect_nearest(ray_origin, dir, top);
   if (t_top >= 0.0 && length(ray_origin) < top) {
-    t_max = min(t_max, t_top);
+    t_limit = min(t_limit, t_top);
   }
-  if (t_max <= 1e-5) {
-    textureStore(output_aerial, id, vec4f(0.0, 0.0, 0.0, 0.0));
-    return;
+  let t_ground = atmosphere_ray_sphere_intersect_nearest(
+    ray_origin,
+    dir,
+    bottom + ATMOSPHERE_PLANET_RADIUS_OFFSET
+  );
+  if (t_ground >= 0.0) {
+    t_limit = min(t_limit, t_ground);
   }
 
   let sun_dir = normalize(environment.sun_direction_world);
@@ -494,56 +506,76 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     vec3f(0.0),
     environment.solar_disabled != 0u
   );
+  let has_sun = environment.solar_disabled == 0u;
+  let has_moon = environment.moon_intensity > 0.0;
   let moon_dir = normalize(environment.moon_direction_world);
   let moon_cos_theta = dot(dir, moon_dir);
   let moon_ray_phase = atmosphere_rayleigh_phase(moon_cos_theta);
   let moon_mie_phase = atmosphere_mie_phase(environment.mie_phase_g, moon_cos_theta);
-  let lunar_l = vec3f(0.28, 0.42, 0.72) * environment.moon_intensity *
-    ATMOSPHERE_SKY_RADIANCE_TO_LUMINANCE * ATMOSPHERE_LUMINANCE_SCALE;
+  let lunar_l = atmosphere_lunar_radiance_scale(environment);
 
-  let steps = max(2u, min(16u, (id.z + 1u) * 2u));
-  let ds = t_max / f32(steps);
+  // Prefix-integrate forward through all 32 squared slices (2 midpoint sub-steps per slice = 64 steps total),
+  // eliminating 7x redundant per-slice raymarching while guaranteeing strict monotonicity and higher accuracy.
+  let inv_n_max = 1.0 / max(f32(dims.z) - 0.5, 1.0);
+  var t_prev = 0.0;
   var luminance = vec3f(0.0);
   var throughput = vec3f(1.0);
-  for (var s = 0u; s < steps; s++) {
-    let t = (f32(s) + 0.5) * ds;
-    let p = ray_origin + dir * t;
-    let r = max(length(p), bottom + 0.0005);
-    let up = p / max(length(p), 1e-6);
-    let medium = atmosphere_sample_medium(r - bottom, environment);
-    let sample_trans = exp(-medium.extinction * ds);
+  for (var z = 0u; z < dims.z; z++) {
+    let slice_unit = (f32(z) + 0.5) * inv_n_max;
+    let t_target = min(slice_unit * slice_unit * range_km, t_limit);
+    let seg_dt = t_target - t_prev;
+    if (seg_dt > 1e-6) {
+      let ds = seg_dt * 0.5;
+      for (var sub = 0u; sub < 2u; sub++) {
+        let t = t_prev + (f32(sub) + 0.5) * ds;
+        let p = ray_origin + dir * t;
+        let r = max(length(p), bottom + 0.0005);
+        let up = p / max(length(p), 1e-6);
+        let medium = atmosphere_sample_medium(r - bottom, environment);
+        let sample_trans = exp(-medium.extinction * ds);
 
-    let local_sun_cos = clamp(dot(sun_dir, up), -1.0, 1.0);
-    let t_uv = atmosphere_transmittance_uv_radii(r, local_sun_cos, bottom, top);
-    let trans_to_sun = textureSampleLevel(transmittance_lut, lut_sampler, t_uv, 0.0).rgb;
-    let t_earth = atmosphere_ray_sphere_intersect_nearest(
-      p - up * ATMOSPHERE_PLANET_RADIUS_OFFSET,
-      sun_dir,
-      bottom
-    );
-    let earth_shadow = select(1.0, 0.0, t_earth >= 0.0);
-    let ms_uv = atmosphere_multi_scattering_uv(r, local_sun_cos, bottom, top);
-    let ms = textureSampleLevel(multi_scat_lut, lut_sampler, ms_uv, 0.0).rgb;
+        var source = vec3f(0.0);
+        if (has_sun) {
+          let local_sun_cos = clamp(dot(sun_dir, up), -1.0, 1.0);
+          let t_uv = atmosphere_transmittance_uv_radii(r, local_sun_cos, bottom, top);
+          let trans_to_sun = textureSampleLevel(transmittance_lut, lut_sampler, t_uv, 0.0).rgb;
+          let t_earth = atmosphere_ray_sphere_intersect_nearest(
+            p - up * ATMOSPHERE_PLANET_RADIUS_OFFSET,
+            sun_dir,
+            bottom
+          );
+          let earth_shadow = select(1.0, 0.0, t_earth >= 0.0);
+          let ms_uv = atmosphere_multi_scattering_uv(r, local_sun_cos, bottom, top);
+          let ms = textureSampleLevel(multi_scat_lut, lut_sampler, ms_uv, 0.0).rgb;
 
-    let phase_scat = medium.scattering_mie * mie_phase + medium.scattering_ray * ray_phase;
-    var source = global_l * (earth_shadow * trans_to_sun * phase_scat + ms * medium.scattering);
-    if (environment.moon_intensity > 0.0) {
-      let local_moon_cos = clamp(dot(moon_dir, up), -1.0, 1.0);
-      let moon_elev = smoothstep(-0.08, 0.12, local_moon_cos);
-      if (moon_elev > 0.0) {
-        let m_uv = atmosphere_transmittance_uv_radii(r, max(local_moon_cos, -0.1), bottom, top);
-        let trans_to_moon = textureSampleLevel(transmittance_lut, lut_sampler, m_uv, 0.0).rgb;
-        let moon_scat = medium.scattering_mie * moon_mie_phase + medium.scattering_ray * moon_ray_phase;
-        source += lunar_l * (moon_elev * trans_to_moon * moon_scat);
+          let phase_scat = medium.scattering_mie * mie_phase + medium.scattering_ray * ray_phase;
+          source += global_l * (earth_shadow * trans_to_sun * phase_scat + ms * medium.scattering);
+        }
+        if (has_moon) {
+          let local_moon_cos = clamp(dot(moon_dir, up), -1.0, 1.0);
+          let t_earth_moon = atmosphere_ray_sphere_intersect_nearest(
+            p - up * ATMOSPHERE_PLANET_RADIUS_OFFSET,
+            moon_dir,
+            bottom
+          );
+          let moon_earth_shadow = select(1.0, 0.0, t_earth_moon >= 0.0);
+          let m_uv = atmosphere_transmittance_uv_radii(r, local_moon_cos, bottom, top);
+          let trans_to_moon = textureSampleLevel(transmittance_lut, lut_sampler, m_uv, 0.0).rgb;
+          let moon_ms_uv = atmosphere_multi_scattering_uv(r, local_moon_cos, bottom, top);
+          let moon_ms = textureSampleLevel(multi_scat_lut, lut_sampler, moon_ms_uv, 0.0).rgb;
+          let moon_scat = medium.scattering_mie * moon_mie_phase + medium.scattering_ray * moon_ray_phase;
+          source += lunar_l * (moon_earth_shadow * trans_to_moon * moon_scat + moon_ms * medium.scattering);
+        }
+        let s_int = (source - source * sample_trans) / medium.extinction;
+        luminance += throughput * s_int;
+        throughput *= sample_trans;
       }
+      t_prev = t_target;
     }
-    let s_int = (source - source * sample_trans) / medium.extinction;
-    luminance += throughput * s_int;
-    throughput *= sample_trans;
-  }
 
-  let mean_trans = dot(throughput, vec3f(1.0 / 3.0));
-  let opacity = clamp(1.0 - mean_trans, 0.0, 1.0);
-  textureStore(output_aerial, id, vec4f(clamp(luminance, vec3f(0.0), vec3f(65000.0)), opacity));
+    let mean_trans = dot(throughput, vec3f(1.0 / 3.0));
+    let opacity = clamp(1.0 - mean_trans, 0.0, 1.0);
+    textureStore(output_aerial, vec3u(id.xy, z), vec4f(clamp(luminance, vec3f(0.0), vec3f(65000.0)), opacity));
+  }
 }
 `;

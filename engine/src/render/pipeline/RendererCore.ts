@@ -4281,7 +4281,8 @@ export class Renderer {
         authoredBackground: Object.freeze({
           source: environmentSource,
           exposure: this._authoredBackgroundExposure,
-          blur: this._authoredBackgroundBlur
+          blur: this._authoredBackgroundBlur,
+          timeSeconds: scene.physical_environment.timeSeconds
         }),
         displayToneMapping: this._displayToneMapping,
         lightingEnvironmentRevision:

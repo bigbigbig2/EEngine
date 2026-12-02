@@ -111,3 +111,22 @@ verifies:
   3. **留档返工前基线**至 `.local/validation/dynamic-sky-weather/baseline-before-rework/`（通过 `EENGINE_IMAGE_KERNELS_DIR` 挂载主仓库 Spark 本地评估内核，0 控制台/GPU 错误）；
   4. **重构设计与执行文档**：更新 [eengine-dynamic-sky-weather-2026-12.md](../design/eengine-dynamic-sky-weather-2026-12.md)（§2.2/§3.1–3.3/§5/§6.1/§7.5/§8）与 [dynamic-sky-weather.md](dynamic-sky-weather.md)，展开三张带逐函数 1:1 映射与反缩水硬门的返工卡（`W1-R`、`W2-R`、`W3-R`）；`docs/porting/renderer.md` 留待各返工卡落地验收通过后逐项入账。
 - **未跑项及下一步**：当前仅完成返工准备与文档/旧示例清理，尚未改动任何 `engine/src/` 生产代码；停在评审点等待用户确认三张返工卡并授权进入 `W1-R`。
+
+## 2026-12-02 · 模块 `W1-R` 完成：大气与昼夜天体忠实修补（`sebh` + `WickedEngine`）
+
+- **改动**：
+  - **近景 `AerialPerspective` 根治**（`hillaire_lut.ts`、`runtime.ts`、`AtmosphereView.ts`）：彻底删除误照搬 128 km 的 `if (slice < 0.5)` 跳转；将 `HILLAIRE_AERIAL_PERSPECTIVE_WGSL` 由 32 切片各自从 0 重复步进重构为 `@workgroup_size(8, 4, 1)`、`dispatch(4, 8, 1)` 沿每条射线前向累加的 64 步前缀积分（算力降 7×、精度提升 4×），并在 `atmosphere_aerial_lookup` 中采用精确距离线性切片插值（单次硬件 trilinear，消除平方映射的凸度偏差）；
+  - **物理月光散射忠实移植**（`runtime.ts`、`hillaire_lut.ts`、`AtmosphereLutResources.ts`、`AtmosphereView.ts`、`PhysicalEnvironmentRuntime.ts`）：彻底移除硬编码 `vec3f(0.28, 0.42, 0.72)` 与 `1/(view_cos+0.15)` 近似；统一直接月光、月光单散射、月光多散射与月光 Aerial 到共享 TOA 物理月光谱（`ATMOSPHERE_LUNAR_BASE_SCALE = 0.05`）；单散射在 `atmosphere_lunar_sky_radiance` 执行 10 步平方分布物理步进（`Transmittance LUT` + Rayleigh/Cornette-Shanks Mie + 地球球面阴影，白天 `moon_intensity=0` 零开销），各向同性月光多散射复用 `SkyView` 既有 `multi_scat_lut` 绑定与 16 B `SkyViewUniform` 预留槽传入 `moon_zenith_cos`（0 新增纹理、0 消费者绑定变更）；
+  - **物理月球与 3×3 闪烁星空**（`celestial.ts`、`EnvironmentResolvePass.ts`、`FrameProgramBindings.ts`、`RendererCore.ts`、`EmptySceneFrame.ts`、`ZeroGeometryEnvironment.ts`）：月球升级为 3D 球面 4 倍频 fBm 月海 + 细胞陨石坑 + Lommel-Seeliger 月壤相位 BRDF 与微弱地球反照；星空升级为等角立方体面 3×3 邻域搜索（根治晶格裁切与极点畸变）、Nyquist 1080p 针尖 PSF（`176/k=140` + `320/k=85`）、黑体色温分布与大气质量相关闪烁（复用 `EnvironmentResolvePass` `settings.w` 传入 `timeSeconds`）；
+  - **代码净身、许可与曝光基准**：彻底删除 `runtime.ts` 残留过渡函数 `atmosphere_cloud_segment` / `atmosphere_sky_transport_cloud`；新增 `engine/src/render/assets/atmosphere/LICENSE-WickedEngine.txt` 并更新 `source.json` 与 [来源账本](../porting/renderer.md)；校准 `examples/modules/sky-weather-showcase/{presets, scene}.ts` 物理曝光基准。
+- **关键决策与捕获缺陷（已修复）**：
+  - **A9 前缀积分压帧时**：初版 32 切片独立步进使稳态 `AerialPerspective` 升至 `0.1498 ms`（超 `0.08 ms` 预算）；改 2D 射线前向累加 64 步前缀积分后，稳态直降至 **`0.0369 ms`**（比旧 W1 `0.062 ms` 快近 2×）且 `50 m–2 km` 相对误差仅 **`0.01%–0.32%`**；
+  - **目视复检捕获星空 PSF 与夜空趾区标度**：首轮 1080p 实景目视发现 `grid=96/k=46` 导致 10 px 模糊星斑、`0.015` 月光基数经 ACES 暗部趾区近纯黑，而 `340/k=680` 又会使星点缩至 `0.14 px` 欠采样；经 1080p Nyquist 像素角距匹配与 `0.05` 统一月光基数校准后，复检 `05-night-clear-sky.png` 清晰呈现物理月晕、月牙相位与 1–2 px 锐利繁星。
+- **已跑验证与数据（`.local/validation/dynamic-sky-weather/w1-r/`）**：
+  - 编译与规范：`node tools/test-build.mjs`、`npm --prefix examples run typecheck:sky-weather` 均 0 错；6 个核心改动文件 `style-guard` **0 finding**；
+  - 点名合同单测（3 文件，25/25 通过）：`atmosphere-lut.test.mjs`（含 WickedEngine 许可及防回退断言）、`physical-environment.test.mjs`、`physical-sky-cache.test.mjs`；
+  - 串行真 GPU Oracle（7/7 通过，0 GPU 错，NVIDIA Turing + Chrome 158）：`atmosphere-hillaire`（Transmittance ≤ **0.84%**、SkyView ≤ **2.34%**、近景 Aerial `50 m–2 km` ≤ **0.32%**、物理月光 35°/4° 8 方向 ≤ **4.73%**、`-15°` 地影 **0.0**、星空闪烁有效、稳态 **`0.0369 ms`** / 动态太阳 **`0.270 ms`** / 全量冷建 **`0.536 ms`**）、`environment-optical`、`sky-radiometry`、`physical-sky-motion`、`environment-m1-renderer`、`multi-view`、`volumetric-fog-w2`（300 m 接缝兼容）；
+  - 1080p 实景前后对比（`visual-report.json` + 5 张截图目视复检通过）：`sky-atmosphere`（60.2 FPS，0 错）与 `sky-weather-showcase`（清晨/晴空/月夜含云与无云，60 FPS，0 GPU/控制台错）。
+- **未跑项及原因**：
+  - 按 `AGENTS.md` 第 6 条未运行全库测试；
+  - 停在 `W1-R` 出口等待用户复检对比图并授权开工 `W2-R`。

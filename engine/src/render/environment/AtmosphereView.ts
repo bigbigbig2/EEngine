@@ -7,6 +7,7 @@ import {
 } from "../../shaders/atmosphere/hillaire_lut.js";
 import type { AtmosphereLutResources } from "./AtmosphereLutResources.js";
 import {
+  resolveAtmosphereCelestialState,
   resolveAtmosphereOpticalProfile,
   type PhysicalEnvironmentSnapshot,
 } from "./PhysicalEnvironmentState.js";
@@ -136,6 +137,7 @@ export class AtmosphereView {
     }
 
     const optical = resolveAtmosphereOpticalProfile(input.snapshot);
+    const celestial = resolveAtmosphereCelestialState(input.snapshot);
     const scale = input.snapshot.worldToUnit;
     const px = input.cameraPosition[0] * scale;
     const py = input.cameraPosition[1] * scale + optical.bottomRadiusKm;
@@ -144,13 +146,15 @@ export class AtmosphereView {
     const invLen = 1 / Math.max(Math.hypot(px, py, pz), 1e-6);
     const sunDir = input.snapshot.sunDirectionWorld;
     const sunZenithCos = (px * sunDir[0] + py * sunDir[1] + pz * sunDir[2]) * invLen;
+    const moonDir = celestial.moonDirectionWorld;
+    const moonZenithCos = (px * moonDir[0] + py * moonDir[1] + pz * moonDir[2]) * invLen;
 
     // Quantize height to 10 m steps to avoid re-dispatching SkyView on sub-meter camera jitter.
     const heightBucket = Math.round((planetHeightKm - optical.bottomRadiusKm) * 100);
-    const skyKey = `${input.environmentGeneration}:${heightBucket}:${Math.round(sunZenithCos * 1e4)}`;
+    const skyKey = `${input.environmentGeneration}:${heightBucket}:${Math.round(sunZenithCos * 1e4)}:${Math.round(moonZenithCos * 1e4)}`;
 
     if (this.committedSkyKey !== skyKey) {
-      const skyData = new Float32Array([planetHeightKm, sunZenithCos, 0, 0]).buffer;
+      const skyData = new Float32Array([planetHeightKm, sunZenithCos, moonZenithCos, 0]).buffer;
       command.writeBuffer(this.skyViewUniform, 0, skyData, 0, 16);
 
       const skyPipe = this.skyViewPipeline.requirePrepared();
@@ -199,7 +203,7 @@ export class AtmosphereView {
       const pass = beginNativeComputePass(command, 135, { label: "AtmosphereView/AerialPerspective" });
       pass.setPipeline(aerialPipe);
       pass.setBindGroup(0, this.aerialGroup);
-      pass.dispatchWorkgroups(4, 4, 32);
+      pass.dispatchWorkgroups(4, 8, 1);
       pass.end();
     }
   }

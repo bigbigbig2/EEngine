@@ -11,6 +11,19 @@
     "Resources/RenderSkyRayMarching.hlsl",
     "Application/SkyAtmosphereCommon.cpp"
   ],
+  "secondaryReferences": [
+    {
+      "name": "WickedEngine",
+      "repository": "https://github.com/turanszkij/WickedEngine",
+      "commit": "accaa68f838f95ec4b381f877cc86fcee9f4b60b",
+      "license": "MIT",
+      "licenseFile": "LICENSE-WickedEngine.txt",
+      "portedFiles": [
+        "WickedEngine/shaders/skyHF.hlsli",
+        "WickedEngine/shaders/skyAtmosphere_cameraVolumeLutCS.hlsl"
+      ]
+    }
+  ],
   "localMapping": {
     "shaders": [
       "engine/src/shaders/atmosphere/hillaire_lut.ts",
@@ -27,6 +40,9 @@
     "Converted Transmittance, SkyView, and AerialPerspective pixel/geometry passes to WebGPU compute shaders using rgba16float storage textures.",
     "Kept 64-thread workgroup shared-memory reduction in MultiScattering without fixed wave-width assumptions.",
     "Applied EEngine linear Rec.709 radiometric luminance normalization (SKY/SUN_RADIANCE_TO_LUMINANCE * ATMOSPHERE_LUMINANCE_SCALE) and World/View LUT isolation.",
-    "Fixed fromUnitToSubUvs/fromSubUvsToUnit to exact inverse sub-texel center mapping and guarded zenith cross-product singularity."
+    "Fixed fromUnitToSubUvs/fromSubUvsToUnit to exact inverse sub-texel center mapping and guarded zenith cross-product singularity.",
+    "W1-R: Replaced sebh 128 km slice<0.5 heuristic in AerialPerspective lookup with exact distance-linear intra-slice blending over squared slices [0, 32 km].",
+    "W1-R: Replaced analytic single-step lunar sky approximation with 10-step squared physical raymarch (Transmittance LUT + Rayleigh/Mie + spherical Earth shadow) paired with SkyView MultiScattering LUT.",
+    "W1-R: Upgraded lunar disk to 3D fBm maria + cellular craters + Lommel-Seeliger phase BRDF and starfield to equal-area cube-face 3x3 neighbor search with blackbody color and airmass scintillation."
   ]
 }

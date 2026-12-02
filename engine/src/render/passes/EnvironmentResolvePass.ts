@@ -198,7 +198,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         moon_disk = atmosphere_moon_disk_radiance(direction, moon, sun, environment.moon_intensity, nx, ny);
       }
       let far_celestial = (atmosphere_solar_luminance(environment.sun_irradiance) * disk + moon_disk) * sky.transmittance;
-      let stars = atmosphere_starfield_radiance(direction, environment.star_intensity, sky.transmittance * cloud_trans);
+      let stars = atmosphere_starfield_radiance(direction, environment.star_intensity, sky.transmittance * cloud_trans, settings.w);
       sky_radiance = cloud_rgb * environment.sky_luminance_scale +
         cloud_trans * (sky.luminance * environment.sky_luminance_scale + far_celestial) +
         stars;
@@ -244,7 +244,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
           neighbor_y
         );
       }
-      let stars = atmosphere_starfield_radiance(direction, environment.star_intensity, sky.transmittance);
+      let stars = atmosphere_starfield_radiance(direction, environment.star_intensity, sky.transmittance, settings.w);
       sky_radiance = sky.luminance * environment.sky_luminance_scale +
         (atmosphere_solar_luminance(environment.sun_irradiance) * disk + moon_disk) * sky.transmittance +
         stars;
@@ -627,7 +627,7 @@ export class EnvironmentResolvePass {
       temporal?: { opaque: ResourceId; output?: ResourceId; transparency?: ResourceId };
       width: number;
       height: number;
-      settings: { source: EnvironmentSource; exposure: number; blur: number };
+      settings: { source: EnvironmentSource; exposure: number; blur: number; timeSeconds?: number };
     }
   ): ResourceId {
     const physical = input.environment !== undefined;
@@ -651,7 +651,7 @@ export class EnvironmentResolvePass {
         settings.source === "physical" ? 1 : settings.source === "authored" ? 2 : 0,
         settings.exposure,
         settings.blur,
-        0
+        settings.timeSeconds ?? 0
       ]);
       const parameters = command.allocateTransientBufferAndLoad(values.buffer, GPUBufferUsage.UNIFORM);
       const entries: GPUBindGroupEntry[] = [

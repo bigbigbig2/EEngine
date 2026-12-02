@@ -64,6 +64,7 @@ export type SceneFrameBindings = Readonly<{
     source: import("../environment/PhysicalEnvironmentState.js").EnvironmentSource;
     exposure: number;
     blur: number;
+    timeSeconds?: number;
   }>;
   displayToneMapping?: "engine" | "neutral" | "aces" | "reinhard";
   lightingEnvironmentRevision: number;

@@ -1,10 +1,14 @@
 /**
  * Runtime Hillaire EGSR 2020 4-LUT sampling & transport WGSL.
- * Ported from sebh/UnrealEngineSkyAtmosphere (commit 183ead5bdacc701b3b626347a680a2f3cd3d4fbd, MIT).
- * License: engine/src/render/assets/atmosphere/LICENSE-UnrealEngineSkyAtmosphere.txt.
+ * Ported from:
+ * - sebh/UnrealEngineSkyAtmosphere (commit 183ead5bdacc701b3b626347a680a2f3cd3d4fbd, MIT)
+ * - turanszkij/WickedEngine skyHF.hlsli / skyAtmosphere_cameraVolumeLutCS.hlsl
+ *   (commit accaa68f838f95ec4b381f877cc86fcee9f4b60b, MIT)
+ * Licenses: engine/src/render/assets/atmosphere/{LICENSE-UnrealEngineSkyAtmosphere, LICENSE-WickedEngine}.txt.
  *
  * Adapted to EEngine Y-up planet coordinates, linear Rec.709 physical luminance units,
- * World/View LUT isolation, and smooth solar-to-lunar night transitions.
+ * World/View LUT isolation, exact distance-linear AerialPerspective lookup, and
+ * physical multi-step lunar atmospheric scattering with spherical Earth shadow.
  */
 import { ATMOSPHERE_WORLD_COORDINATES_WGSL } from "./coordinates.js";
 
@@ -23,6 +27,10 @@ const ATMOSPHERE_AERIAL_SLICE_COUNT: f32 = 32.0;
 const ATMOSPHERE_SKY_RADIANCE_TO_LUMINANCE: vec3f = vec3f(114974.91644, 71305.954816, 65310.548555);
 const ATMOSPHERE_SUN_RADIANCE_TO_LUMINANCE: vec3f = vec3f(98242.786222, 69954.398112, 66475.012354);
 const ATMOSPHERE_LUMINANCE_SCALE: f32 = 0.000013207021769386792;
+// Top-of-atmosphere lunar irradiance ratio relative to solar spectrum at moon_intensity = 1.0,
+// shared across direct moonlight, lunar single/multi-scattering, and lunar aerial perspective.
+const ATMOSPHERE_LUNAR_BASE_SCALE: f32 = 0.05;
+const ATMOSPHERE_LUNAR_SPECTRUM_TINT: vec3f = vec3f(0.88, 0.95, 1.08);
 const ATMOSPHERE_BOTTOM_RADIUS: f32 = 6360.0;
 const ATMOSPHERE_TOP_RADIUS: f32 = 6460.0;
 
@@ -87,6 +95,22 @@ fn atmosphere_unit_coord(v: f32, size: f32) -> f32 {
 
 fn atmosphere_from_sub_uv_to_unit(u: f32, resolution: f32) -> f32 {
   return clamp((u - 0.5 / resolution) / (1.0 - 1.0 / resolution), 0.0, 1.0);
+}
+
+fn atmosphere_lunar_radiance_scale(environment: PhysicalEnvironmentParameters) -> vec3f {
+  return environment.sun_irradiance *
+    ATMOSPHERE_LUNAR_SPECTRUM_TINT *
+    (environment.moon_intensity * ATMOSPHERE_LUNAR_BASE_SCALE) *
+    ATMOSPHERE_SKY_RADIANCE_TO_LUMINANCE *
+    ATMOSPHERE_LUMINANCE_SCALE;
+}
+
+fn atmosphere_lunar_irradiance_scale(environment: PhysicalEnvironmentParameters) -> vec3f {
+  return environment.sun_irradiance *
+    ATMOSPHERE_LUNAR_SPECTRUM_TINT *
+    (environment.moon_intensity * ATMOSPHERE_LUNAR_BASE_SCALE) *
+    ATMOSPHERE_SUN_RADIANCE_TO_LUMINANCE *
+    ATMOSPHERE_LUMINANCE_SCALE;
 }
 
 fn atmosphere_ray_sphere_intersect_nearest(
@@ -303,7 +327,7 @@ fn atmosphere_sun_irradiance(
   var direct = environment.sun_irradiance * transmission *
     ATMOSPHERE_SUN_RADIANCE_TO_LUMINANCE * ATMOSPHERE_LUMINANCE_SCALE;
 
-  // Smooth moonlight handoff when the sun is below the horizon and moon is above it.
+  // Energy-consistent direct moonlight handoff sharing the physical TOA lunar spectrum.
   if (environment.moon_intensity > 0.0) {
     let moon_dir = normalize(environment.moon_direction_world);
     let moon_cos = clamp(dot(up, moon_dir), -1.0, 1.0);
@@ -320,15 +344,17 @@ fn atmosphere_sun_irradiance(
         environment.top_radius
       );
       let moon_trans = textureSampleLevel(trans, s, moon_uv, 0.0).rgb * moon_horizon;
-      let lunar_irradiance = vec3f(0.022, 0.030, 0.048) * environment.moon_intensity;
-      direct += lunar_irradiance * moon_trans;
+      direct += atmosphere_lunar_irradiance_scale(environment) * moon_trans;
     }
   }
   return direct;
 }
 
-// Smooth analytic lunar sky scatter evaluated omnidirectionally from Transmittance + MultiScatter,
-// so the moon can occupy any azimuth independent of the sun without LUT frame switching.
+// Physical multi-step lunar single-scattering integral ported from
+// sebh/RenderSkyRayMarching.hlsl::IntegrateScatteredLuminance and WickedEngine/skyHF.hlsli.
+// Pairs with isotropic lunar MultiScattering integrated into SkyView LUT so arbitrary
+// independent moon azimuths produce exact Rayleigh + Cornette-Shanks Mie + Earth shadow
+// with zero extra textures and 0.0 ms cost in daytime (moon_intensity == 0).
 fn atmosphere_lunar_sky_radiance(
   planet_pos: vec3f,
   direction: vec3f,
@@ -339,36 +365,66 @@ fn atmosphere_lunar_sky_radiance(
   if (environment.moon_intensity <= 0.0) {
     return vec3f(0.0);
   }
-  let radius = atmosphere_clamp_radius(
-    length(planet_pos),
-    environment.bottom_radius,
-    environment.top_radius
-  );
-  let up = planet_pos / max(length(planet_pos), 1e-6);
-  let moon_dir = normalize(environment.moon_direction_world);
-  let moon_cos = dot(up, moon_dir);
-  let moon_elev = smoothstep(-0.08, 0.12, moon_cos);
-  if (moon_elev <= 0.0) {
+  let bottom = environment.bottom_radius;
+  let top = environment.top_radius;
+  let radius = atmosphere_clamp_radius(length(planet_pos), bottom, top - 0.001);
+  let origin = normalize(planet_pos) * radius;
+
+  let t_bottom = atmosphere_ray_sphere_intersect_nearest(origin, direction, bottom);
+  let t_top = atmosphere_ray_sphere_intersect_nearest(origin, direction, top);
+  var t_max = 0.0;
+  if (t_bottom < 0.0) {
+    if (t_top <= 0.0) {
+      return vec3f(0.0);
+    }
+    t_max = t_top;
+  } else if (t_top > 0.0) {
+    t_max = min(t_top, t_bottom);
+  }
+  if (t_max <= 1e-5) {
     return vec3f(0.0);
   }
-  let view_cos = dot(up, direction);
+
+  let moon_dir = normalize(environment.moon_direction_world);
   let cos_theta = dot(direction, moon_dir);
   let ray_phase = atmosphere_rayleigh_phase(cos_theta);
   let mie_phase = atmosphere_mie_phase(environment.mie_phase_g, cos_theta);
-  let moon_uv = atmosphere_transmittance_uv_radii(
-    radius,
-    max(moon_cos, -0.1),
-    environment.bottom_radius,
-    environment.top_radius
-  );
-  let moon_trans = textureSampleLevel(trans, s, moon_uv, 0.0).rgb;
-  let optical_len = clamp(1.0 / max(view_cos + 0.15, 0.12), 0.5, 8.0);
-  let ray_scatter = environment.rayleigh_scattering * 10.0 * ray_phase * optical_len;
-  let mie_scatter = environment.mie_scattering * 1.4 * mie_phase * min(optical_len, 4.0);
-  // Scaled into the same linear Rec.709 physical luminance space as daytime SkyView LUT.
-  let lunar_color = vec3f(0.28, 0.42, 0.72) * (environment.moon_intensity * moon_elev) *
-    ATMOSPHERE_SKY_RADIANCE_TO_LUMINANCE * ATMOSPHERE_LUMINANCE_SCALE;
-  return max((ray_scatter + mie_scatter) * moon_trans * lunar_color, vec3f(0.0));
+  let lunar_l = atmosphere_lunar_radiance_scale(environment);
+
+  const steps: u32 = 10u;
+  const inv_steps: f32 = 1.0 / f32(steps);
+  var luminance = vec3f(0.0);
+  var throughput = vec3f(1.0);
+  for (var i = 0u; i < steps; i++) {
+    let f0 = f32(i) * inv_steps;
+    let f1 = f32(i + 1u) * inv_steps;
+    let t0 = t_max * (f0 * f0);
+    let t1 = t_max * (f1 * f1);
+    let dt = max(t1 - t0, 1e-6);
+    let t = t0 + dt * 0.5;
+    let p = origin + direction * t;
+    let r = length(p);
+    let up = p / max(r, 1e-6);
+    let medium = atmosphere_sample_medium(r - bottom, environment);
+    let sample_trans = exp(-medium.extinction * dt);
+
+    let local_moon_cos = clamp(dot(moon_dir, up), -1.0, 1.0);
+    let t_earth = atmosphere_ray_sphere_intersect_nearest(
+      p - up * ATMOSPHERE_PLANET_RADIUS_OFFSET,
+      moon_dir,
+      bottom
+    );
+    if (t_earth < 0.0) {
+      let m_uv = atmosphere_transmittance_uv_radii(r, local_moon_cos, bottom, top);
+      let trans_to_moon = textureSampleLevel(trans, s, m_uv, 0.0).rgb;
+      let phase_scat = medium.scattering_mie * mie_phase + medium.scattering_ray * ray_phase;
+      let source = lunar_l * trans_to_moon * phase_scat;
+      let s_int = (source - source * sample_trans) / medium.extinction;
+      luminance += throughput * s_int;
+    }
+    throughput *= sample_trans;
+  }
+  return max(luminance, vec3f(0.0));
 }
 
 fn atmosphere_sky_radiance_lut(
@@ -481,7 +537,9 @@ fn atmosphere_transmittance_between(
   return clamp(ratio, vec3f(0.0), vec3f(1.0));
 }
 
-// View-frustum Aerial Perspective 3D LUT lookup (1x trilinear + colored transmittance).
+// View-frustum Aerial Perspective 3D LUT lookup (1x hardware trilinear + colored transmittance).
+// Uses exact distance-linear intra-slice blending for the squared slice distribution
+// ((id.z + 0.5) / (N - 0.5))^2 so slices 0..3 (0..500 m) stay accurate without convexity bias.
 fn atmosphere_aerial_lookup(
   screen_uv: vec2f,
   start_km: vec3f,
@@ -500,13 +558,26 @@ fn atmosphere_aerial_lookup(
   let range_km = max(environment.aerial_max_distance_km - start_offset, 1e-3);
   let effective_km = min(dist_km - start_offset, range_km);
   let normalized = clamp(effective_km / range_km, 0.0, 1.0);
-  var slice = normalized * ATMOSPHERE_AERIAL_SLICE_COUNT;
+
+  let n_max = ATMOSPHERE_AERIAL_SLICE_COUNT - 0.5;
+  let first_unit = 0.5 / n_max;
+  let first_norm = first_unit * first_unit;
+  var w = 0.5 / ATMOSPHERE_AERIAL_SLICE_COUNT;
   var weight = 1.0;
-  if (slice < 0.5) {
-    weight = clamp(slice * 2.0, 0.0, 1.0);
-    slice = 0.5;
+  if (normalized <= first_norm) {
+    weight = clamp(normalized / max(first_norm, 1e-12), 0.0, 1.0);
+    w = 0.5 / ATMOSPHERE_AERIAL_SLICE_COUNT;
+  } else {
+    let slice_f = sqrt(normalized) * n_max;
+    let z = min(floor(slice_f - 0.5), ATMOSPHERE_AERIAL_SLICE_COUNT - 2.0);
+    let s0 = (z + 0.5) / n_max;
+    let s1 = (z + 1.5) / n_max;
+    let n0 = s0 * s0;
+    let n1 = s1 * s1;
+    let alpha = clamp((normalized - n0) / max(n1 - n0, 1e-12), 0.0, 1.0);
+    w = (z + 0.5 + alpha) / ATMOSPHERE_AERIAL_SLICE_COUNT;
   }
-  let w = sqrt(slice / ATMOSPHERE_AERIAL_SLICE_COUNT);
+
   let ap = weight * textureSampleLevel(aerial_lut, s, vec3f(screen_uv, w), 0.0);
   let seg_start = select(start_km, start_km + (delta / dist_km) * start_offset, start_offset > 0.0);
   let transmittance = atmosphere_transmittance_between(seg_start, end_km, environment, trans, s);
@@ -514,7 +585,7 @@ fn atmosphere_aerial_lookup(
 }
 
 // Arbitrary world-space segment atmospheric transport using Transmittance + MultiScattering (2D LUTs).
-// Used by non-frustum rays (SSSR reflections and transitional W1 cloud/fog segments).
+// Used by non-frustum rays (SSSR reflections).
 fn atmosphere_segment_transport(
   start_km: vec3f,
   end_km: vec3f,
@@ -538,6 +609,11 @@ fn atmosphere_segment_transport(
     vec3f(0.0),
     environment.solar_disabled != 0u
   );
+  let moon_dir = normalize(environment.moon_direction_world);
+  let moon_cos_theta = dot(dir, moon_dir);
+  let moon_ray_phase = atmosphere_rayleigh_phase(moon_cos_theta);
+  let moon_mie_phase = atmosphere_mie_phase(environment.mie_phase_g, moon_cos_theta);
+  let lunar_scale = atmosphere_lunar_radiance_scale(environment);
 
   let steps = u32(clamp(ceil(dist * 0.5), 2.0, 8.0));
   let ds = dist / f32(steps);
@@ -569,7 +645,28 @@ fn atmosphere_segment_transport(
     let ms = textureSampleLevel(multi_scat, s, ms_uv, 0.0).rgb;
 
     let phase_scatter = medium.scattering_ray * ray_phase + medium.scattering_mie * mie_phase;
-    let source = sun_scale * (earth_shadow * sun_trans * phase_scatter + ms * medium.scattering);
+    var source = sun_scale * (earth_shadow * sun_trans * phase_scatter + ms * medium.scattering);
+    if (environment.moon_intensity > 0.0) {
+      let moon_cos = clamp(dot(up, moon_dir), -1.0, 1.0);
+      let moon_shadow = select(1.0, 0.0, atmosphere_ground(r, moon_cos, environment.bottom_radius));
+      let m_t_uv = atmosphere_transmittance_uv_radii(
+        r,
+        moon_cos,
+        environment.bottom_radius,
+        environment.top_radius
+      );
+      let moon_trans = textureSampleLevel(trans, s, m_t_uv, 0.0).rgb;
+      let m_ms_uv = atmosphere_multi_scattering_uv(
+        r,
+        moon_cos,
+        environment.bottom_radius,
+        environment.top_radius
+      );
+      let moon_ms = textureSampleLevel(multi_scat, s, m_ms_uv, 0.0).rgb;
+      let moon_phase_scatter =
+        medium.scattering_ray * moon_ray_phase + medium.scattering_mie * moon_mie_phase;
+      source += lunar_scale * (moon_shadow * moon_trans * moon_phase_scatter + moon_ms * medium.scattering);
+    }
     let s_int = (source - source * sample_trans) / medium.extinction;
     luminance += throughput * s_int;
     throughput *= sample_trans;
@@ -578,102 +675,6 @@ fn atmosphere_segment_transport(
     clamp(throughput, vec3f(0.0), vec3f(1.0)),
     max(luminance, vec3f(0.0))
   );
-}
-
-// Transitional segment transport helper for W1 cloud/fog callers that only pass
-// sun direction, solar irradiance, and the 2D Transmittance + MultiScattering LUTs.
-fn atmosphere_cloud_segment(
-  start_km: vec3f,
-  end_km: vec3f,
-  sun_dir: vec3f,
-  sun_irradiance: vec3f,
-  trans: texture_2d<f32>,
-  multi_scat: texture_2d<f32>,
-  s: sampler
-) -> AtmosphereTransport {
-  let delta = end_km - start_km;
-  let dist = length(delta);
-  if (dist <= 1e-5) {
-    return AtmosphereTransport(vec3f(1.0), vec3f(0.0));
-  }
-  let dir = delta / dist;
-  let cos_theta = dot(dir, sun_dir);
-  let ray_phase = atmosphere_rayleigh_phase(cos_theta);
-  let mie_phase = atmosphere_mie_phase(0.8, cos_theta);
-  let sun_scale = sun_irradiance * ATMOSPHERE_SKY_RADIANCE_TO_LUMINANCE * ATMOSPHERE_LUMINANCE_SCALE;
-
-  let steps = u32(clamp(ceil(dist * 0.4), 2.0, 6.0));
-  let ds = dist / f32(steps);
-  var luminance = vec3f(0.0);
-  var throughput = vec3f(1.0);
-  for (var i = 0u; i < steps; i++) {
-    let t = (f32(i) + 0.5) * ds;
-    let p = start_km + dir * t;
-    let r = atmosphere_clamp_radius(length(p), ATMOSPHERE_BOTTOM_RADIUS, ATMOSPHERE_TOP_RADIUS);
-    let up = p / max(length(p), 1e-6);
-    let h = max(r - ATMOSPHERE_BOTTOM_RADIUS, 0.0);
-    let s_ray = exp(-h * 0.125) * vec3f(0.005802, 0.013558, 0.0331);
-    let d_mie = exp(-h * 0.8333333333333334);
-    let s_mie = d_mie * vec3f(0.003996);
-    let e_mie = d_mie * vec3f(0.00444);
-    let a_ozo = clamp(1.0 - abs(h - 25.0) / 15.0, 0.0, 1.0) * vec3f(0.00065, 0.001881, 0.000085);
-    let scattering = s_ray + s_mie;
-    let extinction = max(s_ray + e_mie + a_ozo, vec3f(1e-7));
-    let sample_trans = exp(-extinction * ds);
-
-    let sun_cos = clamp(dot(up, sun_dir), -1.0, 1.0);
-    let t_uv = atmosphere_transmittance_uv_radii(
-      r,
-      sun_cos,
-      ATMOSPHERE_BOTTOM_RADIUS,
-      ATMOSPHERE_TOP_RADIUS
-    );
-    let sun_trans = textureSampleLevel(trans, s, t_uv, 0.0).rgb;
-    let earth_shadow = select(1.0, 0.0, atmosphere_ground(r, sun_cos, ATMOSPHERE_BOTTOM_RADIUS));
-    let ms_uv = atmosphere_multi_scattering_uv(
-      r,
-      sun_cos,
-      ATMOSPHERE_BOTTOM_RADIUS,
-      ATMOSPHERE_TOP_RADIUS
-    );
-    let ms = textureSampleLevel(multi_scat, s, ms_uv, 0.0).rgb;
-
-    let phase_scat = s_ray * ray_phase + s_mie * mie_phase;
-    let source = sun_scale * (earth_shadow * sun_trans * phase_scat + ms * scattering);
-    let s_int = (source - source * sample_trans) / extinction;
-    luminance += throughput * s_int;
-    throughput *= sample_trans;
-  }
-  return AtmosphereTransport(
-    clamp(throughput, vec3f(0.0), vec3f(1.0)),
-    max(luminance, vec3f(0.0))
-  );
-}
-
-fn atmosphere_sky_transport_cloud(
-  planet_pos: vec3f,
-  direction: vec3f,
-  sun_dir: vec3f,
-  trans: texture_2d<f32>,
-  sky_view: texture_2d<f32>,
-  s: sampler
-) -> AtmosphereSkyTransport {
-  let radius = atmosphere_clamp_radius(length(planet_pos), ATMOSPHERE_BOTTOM_RADIUS, ATMOSPHERE_TOP_RADIUS);
-  let up = planet_pos / max(length(planet_pos), 1e-6);
-  let mu = clamp(dot(up, direction), -1.0, 1.0);
-  var transmittance = vec3f(0.0);
-  if (!atmosphere_ground(radius, mu, ATMOSPHERE_BOTTOM_RADIUS)) {
-    let t_uv = atmosphere_transmittance_uv_radii(
-      radius,
-      mu,
-      ATMOSPHERE_BOTTOM_RADIUS,
-      ATMOSPHERE_TOP_RADIUS
-    );
-    transmittance = textureSampleLevel(trans, s, t_uv, 0.0).rgb;
-  }
-  let uv = atmosphere_sky_view_direction_uv(planet_pos, direction, sun_dir, ATMOSPHERE_BOTTOM_RADIUS);
-  let luminance = max(textureSampleLevel(sky_view, s, uv, 0.0).rgb, vec3f(0.0));
-  return AtmosphereSkyTransport(luminance, transmittance);
 }
 `;
 }

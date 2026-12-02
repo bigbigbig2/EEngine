@@ -16,6 +16,8 @@ import {
   packPhysicalAtmosphereUniform,
   PHYSICAL_ATMOSPHERE_UNIFORM_BYTES,
 } from "../../.test-dist/render/environment/PhysicalEnvironmentState.js";
+import { ATMOSPHERE_RUNTIME_WGSL } from "../../.test-dist/shaders/atmosphere/runtime.js";
+import { ATMOSPHERE_CELESTIAL_WGSL } from "../../.test-dist/shaders/atmosphere/celestial.js";
 
 globalThis.GPUBufferUsage = { UNIFORM: 1, COPY_DST: 2, COPY_SRC: 4 };
 globalThis.GPUTextureUsage = { STORAGE_BINDING: 4, TEXTURE_BINDING: 8, COPY_SRC: 16 };
@@ -29,10 +31,24 @@ test("Hillaire 2020 atmosphere port has MIT provenance and legacy Takram assets 
   assert.match(manifest.commit, /^[0-9a-f]{40}$/);
   const license = readFileSync(new URL("LICENSE-UnrealEngineSkyAtmosphere.txt", root), "utf8");
   assert.match(license, /MIT License/);
+  const wickedRef = manifest.secondaryReferences?.find((entry) => entry.name === "WickedEngine");
+  assert.ok(wickedRef, "W1-R WickedEngine secondary reference must be recorded");
+  assert.equal(wickedRef.license, "MIT");
+  assert.match(wickedRef.commit, /^[0-9a-f]{40}$/);
+  const wickedLicense = readFileSync(new URL("LICENSE-WickedEngine.txt", root), "utf8");
+  assert.match(wickedLicense, /MIT License/);
   assert.equal(existsSync(new URL("../../src/render/assets/takram", import.meta.url)), false);
   assert.equal(existsSync(new URL("../../src/shaders/atmosphere/lut.ts", import.meta.url)), false);
   assert.equal(WORLD_ATMOSPHERE_LUT_BYTES, (256 * 64 + 32 * 32 + 192 * 108 + 64 * 16) * 8);
   assert.equal(VIEW_ATMOSPHERE_LUT_BYTES, (192 * 108 + 32 * 32 * 32) * 8);
+  // W1-R anti-regression: legacy hardcoded-Earth transitional helpers removed; no 128 km slice<0.5 jump.
+  assert.equal(ATMOSPHERE_RUNTIME_WGSL.includes("atmosphere_cloud_segment"), false);
+  assert.equal(ATMOSPHERE_RUNTIME_WGSL.includes("atmosphere_sky_transport_cloud"), false);
+  assert.equal(ATMOSPHERE_RUNTIME_WGSL.includes("if (slice < 0.5)"), false);
+  assert.equal(ATMOSPHERE_RUNTIME_WGSL.includes("vec3f(0.28, 0.42, 0.72)"), false);
+  assert.ok(ATMOSPHERE_CELESTIAL_WGSL.includes("atmosphere_moon_crater_field"));
+  assert.ok(ATMOSPHERE_CELESTIAL_WGSL.includes("for (var dy = -1; dy <= 1; dy++)"));
+  assert.ok(ATMOSPHERE_CELESTIAL_WGSL.includes("time_seconds: f32"));
 });
 
 function harness() {

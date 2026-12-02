@@ -8,6 +8,7 @@ import {
   packPhysicalAtmosphereUniform,
   PHYSICAL_ATMOSPHERE_UNIFORM_BYTES,
   PhysicalEnvironmentState,
+  resolveAtmosphereCelestialState,
   resolveAtmosphereOpticalProfile,
   type EnvironmentPublication,
   type PhysicalEnvironmentSnapshot,
@@ -176,7 +177,8 @@ export class PhysicalEnvironmentRuntime {
       active.solarEnabled !== snapshot.solarEnabled ||
       (active.celestialRevision ?? 0) !== (snapshot.celestialRevision ?? 0) ||
       !sameVec3(active.sunDirectionWorld, snapshot.sunDirectionWorld) ||
-      !sameVec3(active.sunIrradiance, snapshot.sunIrradiance);
+      !sameVec3(active.sunIrradiance, snapshot.sunIrradiance) ||
+      !sameCelestial(active, snapshot);
 
     // Upload the 176 B uniform BEFORE dispatching LUT compute passes.
     if (writeBuffer !== undefined) {
@@ -187,6 +189,7 @@ export class PhysicalEnvironmentRuntime {
     }
 
     const optical = resolveAtmosphereOpticalProfile(snapshot);
+    const celestial = resolveAtmosphereCelestialState(snapshot);
     try {
       this.ticket =
         this.luts.record(encoder, {
@@ -196,6 +199,7 @@ export class PhysicalEnvironmentRuntime {
           parameters: this.parameters,
           bottomRadiusKm: optical.bottomRadiusKm,
           sunZenithCos: snapshot.sunDirectionWorld[1],
+          moonZenithCos: celestial.moonDirectionWorld[1],
           writeBuffer,
         }) ?? 0;
     } catch (error) {
@@ -415,6 +419,21 @@ function sameAerialRange(
   );
 }
 
+function sameCelestial(
+  active: PhysicalEnvironmentSnapshot,
+  next: Omit<PhysicalEnvironmentSnapshot, "generation">
+): boolean {
+  const a = resolveAtmosphereCelestialState(active);
+  const b = resolveAtmosphereCelestialState(next);
+  return (
+    a.moonIntensity === b.moonIntensity &&
+    a.starIntensity === b.starIntensity &&
+    a.lightningSkyFlash === b.lightningSkyFlash &&
+    sameVec3(a.moonDirectionWorld, b.moonDirectionWorld) &&
+    sameVec3(a.nightAirglow, b.nightAirglow)
+  );
+}
+
 function sameEnvironment(
   active: PhysicalEnvironmentSnapshot,
   next: Omit<PhysicalEnvironmentSnapshot, "generation">
@@ -437,6 +456,7 @@ function sameEnvironment(
     sameVec3(active.sunIrradiance, next.sunIrradiance) &&
     active.shadowLength.every((value, index) => value === next.shadowLength[index]) &&
     sameOpticalProfile(active, next) &&
-    sameAerialRange(active, next)
+    sameAerialRange(active, next) &&
+    sameCelestial(active, next)
   );
 }
