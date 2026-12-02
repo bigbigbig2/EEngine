@@ -1542,6 +1542,20 @@ entry: "runPineMaterialGpu",
       "M3 Bend Studio wavefront screen-space contact shadows proof: sub-VSM-texel crisp contact shadows on ground & grass, zero false striations on open sunlit surfaces, zero screen-border artifacts, and off-screen + on-screen sun stability."
   }),
   Object.freeze({
+    name: "vsm-foliage-static-dynamic",
+    file: "engine/tests/oracle/vsm-foliage-static-dynamic-gpu.mjs",
+    entry: "runVsmFoliageStaticDynamicGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: [
+      "engine/src/assets/web-cook/wasm/vendor/",
+      "engine/src/assets/codec/vendor/",
+      "engine/src/render/assets/"
+    ],
+    timeoutMs: 180000,
+    description:
+      "M4 VSM static/dynamic page caching separation + WPO Disable Distance proof: near windy shadows sway while static geometry emits 0 triangles, far windy forest emits 0 dirty pages, and lifecycle transitions stay artifact-free."
+  }),
+  Object.freeze({
     name: "self-test-wrong-kernel",
     file: "tools/gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",
     url: "/__gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",

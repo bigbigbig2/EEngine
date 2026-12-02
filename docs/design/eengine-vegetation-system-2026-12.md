@@ -500,57 +500,116 @@ flowchart LR
 
 ---
 
-## 8. 后续模块边界（M4–M5）与待决问题
+## 8. M4 详细设计：VSM 静动分离缓存 + WPO Disable Distance
 
-> 按设计纪律，本节只明确尚未开卡模块的职责边界、进入前置与待核读上游。M3 开放问题 #1 已通过通用 `GroundCoverSurface` 契约关闭。
+> **进入前提**：M1（`60fc3918`）、M2（`e73bdb65`）、M3（`0ec14767`）已全部闭合；已逐行核读 `Sunset-Flock/Timberdoodle`（`4ab9446c07ccaa97a03e6f719275fe98d362be25`, `Apache-2.0`：`invalidate_pages.hlsl`、`allocate_pages.hlsl`、`cull_and_draw_directional_pages.hlsl`、`vsm_shared.inl`、`vsm.hpp`）与本仓完整 VSM 管线（`VsmDepthBoundsPass`、`vsm_depth_bounds`、`vsm_caster_invalidation`、`vsm_allocate_pages`、`ShadowDirtyDomain`、`ShadowMeshletBounds`、`VsmAtlasRasterPass`、`VsmGeometryRaster`、`vsm_geometry`、`vsm_prepared_raster`）。
 
-| 模块 | 边界与职责 | 进入前置 | 待核读上游候选（开工前逐行核读） |
+### 8.1 架构决策：WPO Disable Distance + 惰性双层静动页缓存（关闭待决问题 #1）
+
+| 候选路线 | 做法 | 与本仓契合度与优劣 | 结论 |
 | :--- | :--- | :--- | :--- |
-| **M4 · VSM 静动分离缓存 + WPO Disable Distance** | 为 VSM 引入风动距离截断（`WPO Disable Distance`）与静动页缓存策略：近景 `< D_wpo` 真风动投影、远景 `≥ D_wpo` 刚体静态页零重绘，杜绝整林吹风导致 VSM 爆页 | M1–M3 闭合 | `Sunset-Flock/Timberdoodle` (`4ab9446c`, Apache-2.0)、UE 5.3+ Rigid VSM / WPO Disable Distance 公开设计思路 |
-| **M5 · 原版森林综合标杆验收与死链清理** | 使用未修改原版 `polyhaven_pine_fir_forest.blend`（通道 A 常规树实例 + M2 Impostor + 通道 B 程序化地被 + M3 Bend SSS + M4 VSM）验证 1080p 全链路 AAA 画质与 `v0-q-metric`；彻底删除退役的 OEGPACK 7 装配死代码与旧 119 万零件拆件脚本 | M1–M4 全部闭合 | 无新增上游 |
+| **选定路线 · WPO Disable Distance（`D_wpo = 35 m`）+ 惰性双层静动 VSM 页缓存（`separateStaticDynamicCache = true` 默认，支持显式开关对照）** | ① **距离截断**：仅对 `WindAnimated && windActive && dist(pivot, wpoOrigin) < D_wpo` 的近景树在 VSM 中求值 M1 `foliage_wind_displace * wpoWeight`（平滑淡出 `[0.8·D_wpo, D_wpo]` + CPU `1 m` 死区滞回防边界抖动）；中远景树 `≥ D_wpo` 严格保持静姿且**零失效、零重绘**。② **真静动分离双层页**：`VsmResources` 仅在存在活跃动态 WPO 投射体时惰性分配 `staticAtlasDepth`（同尺寸 `depth32float`，非风场景 `0 B` 零税）；页表空闲位采用反向编码 `bit 5 (32u) = DYNAMIC_ONLY`、`bit 6 (64u) = STATIC_CACHED`（新页与非分离模式保持逐比特兼容 `flags == 11u/9u`）；`ShadowDirtyDomain`（`22.5 KiB`）同步构建双金字塔（Pyramid 0 全脏页给动态树、Pyramid 1 仅 `(flags & 32u) == 0u` 静态脏页给静态几何）；分离模式动态脏页预算提升至 `256`（静态层 0 开销）并由 `vsm_sampling_publication` 对预算外 `DYNAMIC_ONLY \| STATIC_CACHED` 页保留上一帧精页以防粗 Mip 块状跳变；稳态吹风帧仅重绘近景风动树进 `atlasDepth`，**静态地形/建筑/远树在 `cull_groups`/`cull_instances` 100% 剔除（0 静态三角形）**，并以单次 `drawIndirect` `textureLoad → frag_depth` 将静态深度恢复进 `atlasDepth` 后同 Pass 叠加动态风动树（`depthCompare: "greater"`） | ① 彻底解决两大 AAA VSM 痛点：远林永不爆页（0 dirty pages）+ 近林同页静态高模地形/建筑零重复光栅；② 100% GPU-Driven、零 CPU readback、零改动 `vsm_sampling.ts` 与下游阴影消费者；③ 多 Chunk / 多 Batch 采用首遍 `always` + 续遍 `greater` 的结合律深度合并，结果严格无序无关；④ 非风/无植被场景（Bistro）0 分配、0 Pass、0 绑定、+0.000 ms（V5） | **采用** |
+| **降级对照 · 仅 WPO Disable Distance + 单层局部失效（`separateStaticDynamicCache = false`）** | 保留 `D_wpo` 距离截断与近景风动投影，但近景脏页清 `0` 后同时重绘该页内的静态与动态投射体 | 节省 `staticAtlasDepth` 显存，但近景树与复杂静态地形/建筑共页时每帧重复光栅静态几何；保留为 `VsmSettings.separateStaticDynamicCache = false` 可配项用于 4 GB 低内存档及 1080p 三方实测 A/B 对照 | 保留作可配档位 |
+| 否决路线 · 全林无截断 VSM 风位移 | 所有 `WindAnimated` 树每帧失效并应用风位移 | 数百至数千远树每帧击爆 `dirtyPageBudget = 64`，全帧 VSM 飙升至数毫秒且远景阴影滞后拖尾 | 否决 |
+
+### 8.2 端到端数据流与两比特页状态机
+
+```mermaid
+flowchart LR
+  Wind["Scope 328 GlobalWindField"] --> DB["VsmDepthBoundsPass\n近景<D_wpo发Dynamic Damage\n静物/跨界/开关风发Static Damage"]
+  DB --> Inv["vsm_caster_invalidation\nStatic Damage → DIRTY(清DYNAMIC_ONLY/STATIC_CACHED)\nDynamic-Only且已缓存 → DIRTY|DYNAMIC_ONLY|STATIC_CACHED"]
+  Inv --> Alloc["VsmAllocatePagesPass\n新分配页flags=11(DYNAMIC_ONLY=0)\n分离模式动态预算256，VsmPageWork.flags原样透传"]
+  Alloc --> Dom["ShadowDirtyDomain (22.5 KiB)\nPyramid 0: 全脏页 (动态树)\nPyramid 1: 仅(flags&32)==0 静态脏页"]
+  Dom --> SG["ShadowGeometryWork\n静态群/实例查Pyramid 1 (稳态吹风0输出)\n近景风动树查Pyramid 0 + wind_pad"]
+  SG --> Raster["VsmGeometryRaster\n静态Bin(0..B-1, 0风) → staticAtlasDepth (Scope 336)\n动态Bin(B..2B-1, M1风) → atlasDepth (Scope 199)"]
+  Raster -->|"Restore Static (always/greater) + Dynamic (greater)"| Atlas["atlasDepth (下游采样零改动)"]
+  Atlas --> Commit["vsm_page_commit\n清DIRTY|IN_FLIGHT|DYNAMIC_ONLY\n静动分离态置STATIC_CACHED(64u)"]
+```
+
+**物理页两比特状态机（零扩容 `VsmPageEntry` / `VsmMetaEntry` / `VsmPageWork`）**：
+- 沿用既有低 5 位：`bit 0 = ALLOCATED (1u)`、`bit 1 = DIRTY (2u)`、`bit 2 = IN_FLIGHT (4u)`、`bit 3 = GENERATION_VALID (8u)`、`bit 4 = COARSE (16u)`；
+- 新增高 2 位（反向编码，保旧场景 `11u`/`9u` 逐比特兼容）：`bit 5 = DYNAMIC_ONLY (32u)`（`0` = 静态脏页需重绘 `staticAtlasDepth`，`1` = 仅动态脏页且 `staticAtlasDepth` 有效）、`bit 6 = STATIC_CACHED (64u)`；
+- **状态迁移不变量**：
+  1. 新分配页（`vsm_allocate_pages::allocate` 零改动）：`flags = 11u | coarse`（`DYNAMIC_ONLY = 0, STATIC_CACHED = 0`，天然按静态脏页首绘）；
+  2. 静态损伤（静态投射体变动、**风动树跨越 `D_wpo` 进出边界**、风开关切换、`all_dirty`、`debt` 唤醒）：置 `DIRTY`，清除 `DYNAMIC_ONLY | STATIC_CACHED`；
+  3. 仅动态损伤（近景风动树 `< D_wpo` 稳态随风摆动）：若 `STATIC_CACHED == 1` 且未处于静态脏态则置 `DIRTY | DYNAMIC_ONLY`（保留 `STATIC_CACHED`）；若 `STATIC_CACHED == 0`（如无风切有风首帧）则清 `DYNAMIC_ONLY` 自动补采一次静态层；
+  4. 发布与提交：`vsm_sampling_publication` 对超出单帧预算的 `DYNAMIC_ONLY | STATIC_CACHED` 页保留上一帧精页（避免粗 Mip 块状跳变），静态脏页仍严守 `VSM_QUERY_DIRTY`；`vsm_page_commit` 清 `DIRTY | IN_FLIGHT | DYNAMIC_ONLY`，仅在静动分离模式活跃（`atlas_axis` bit 16）时置 `STATIC_CACHED (64u)`。
+
+### 8.3 关键数学与确定性合同（单源真值 `vsm_foliage_wpo.ts`）
+
+1. **跨全管线完全一致的 WPO 权重核**：
+   - CPU 与全部 6 处 WGSL 消费者（`vsm_depth_bounds`、`vsm_spatial_coverage`、`shadow_tile_domain` / `view_geometry_cull` / `view_geometry_selection`、`shadow_meshlet_bounds`、`vsm_geometry`、`vsm_prepared_raster`）共享同一无分支纯函数：
+     - 若 `(flags & WindAnimated) == 0u` 或 `wpoDisableDistance <= 0` 或 `windMaxDisp <= 0`，返回 `0.0`；
+     - 取实例世界枢轴 `pivot = transform[3].xyz`，距离 `d = length(pivot - wpoOrigin)`；
+     - `d >= wpoDisableDistance` 严格返回 `0.0`；
+     - 否则 `fadeStart = wpoDisableDistance * (1.0 - fadeRatio)`（`fadeRatio = 0.2`，即默认 `[28 m, 35 m]` 平滑过渡），返回 `1.0 - smoothstep(fadeStart, wpoDisableDistance, d)`。
+2. **`wpoOrigin` 事务性死区滞回（防相机微抖反复跨界）**：
+   - 仅当 `distance(cameraPos, committedWpoOrigin) >= 1.0 m` 或 `fullInvalidate` / 首帧时更新 `wpoOrigin`，且仅在 `command.observeSubmission.submitted` 回写（Abort 完整回滚，Trajectory C）。
+3. **多 Chunk / 多 Batch 结合律深度合并**：
+   - `firstBatch && chunk == 0`：静态 Pass 仅清 `STATIC_DIRTY` 页并光栅静态 Bin 进 `staticAtlasDepth`；合成 Pass 以 `depthCompare: "always"` 执行 `restore_static_page`（`textureLoad(staticAtlasDepth) → frag_depth` 覆盖全脏页）后紧接动态 WPO Bin（`depthCompare: "greater"`）；
+   - 后续 `chunk > 0` 或 `!firstBatch`：静态 Pass 继续以 `greater` 写入 `staticAtlasDepth`，合成 Pass 以 `restore_static_page_greater`（`depthCompare: "greater"`）合并更近静态深度而不破坏先前 chunk 的动态树深度，再绘制本 chunk 动态 Bin。因 reverse-Z `max(a, b)` 满足结合律与交换律，结果与分块顺序严格无关。
+
+### 8.4 M4 Cost Card 与 WebGPU 绑定预算
+
+| 成本项 | 规格与预算 | 显存 (`active`) | 1080p GPU 耗时目标（500–2,000 棵风动树林） | 非风/无植被场景（Bistro `p = 0%`） |
+| :--- | :--- | :--- | :--- | :--- |
+| **`staticAtlasDepth`（惰性）** | 同 `atlasDepth` 尺寸 `depth32float`（4096² = `64 MiB`，2048² = `16 MiB`），仅活跃动态 WPO 时创建 | `64 MiB`（`high`）/ `16 MiB`（`bounded`） | — | **0 B**（永不分配） |
+| **`ShadowDirtyDomain` 双金字塔** | Pyramid 0（全脏）+ Pyramid 1（仅静态脏）+ 16 B WPO 头 | **`22.5 KiB`**（`+11.25 KiB`） | `≤ 0.02 ms` | 同现役（0 额外开销） |
+| **`VsmDepthBoundsPass`（WPO 损伤分类）** | `CasterSnapshot +16 B/inst`；仅近景 `< D_wpo` 发动态损伤，远景 `≥ D_wpo` 0 损伤 | `+16 B/inst`（10k 实例仅 `160 KiB`） | `≤ 0.08 ms`（稳态无全林爆页） | **0 dispatch**（`rebuildDepth = false` 跳过） |
+| **静态光栅（Scope `336`）+ 静态恢复 + 动态光栅（Scope `199`）** | 稳态吹风帧 `static_dirty == 0` → 静态剔除/光栅 `0` 三角形；`restore_static_page` 仅搬运近景脏页 72×72 纹素 + 动态 Bin 仅画 `< D_wpo` 近树 | `0 B` 瞬态 | 相对全林无截断方案：脏页数下降 **≥ 70%**，稳态静态三角形 **`0`**，VSM 总耗时下降 **≥ 50%** | **0 Pass / 0 绑定 / +0.000 ms（V5）** |
+
+**WebGPU 绑定上限逐 Pass 核对**：
+- `vsm_geometry::prepare_source`：保持 14/15 Storage Buffers（+0），WPO 参数复用 480 B `VsmGeometryConstants` 闲置尾部；
+- `vsm_geometry::emit_triangles`：Group 0 保持 13/15 Storage Buffers（+0），风场 3 绑定放原空 Group 1 bindings `2, 3, 4`（仅动态模式使用，0 新增 Bind Group）；
+- `vsm_prepared_raster`：静态 Bin `windEnabled = false`（与改前字节码完全一致，V5 零税）；动态 Bin `windEnabled = true` 在 Group 0 bindings `13, 14, 15` 增绑风场（VS `1/16` 纹理、FS `≤ 16` 纹理、Storage Buffers `+0`、Bind Groups 保持 `3/4`）；
+- `restore_static_page`：1 Bind Group（1 Uniform + 1 Storage + 1 `texture_depth_2d`），0 Storage Texture。
+
+### 8.5 生命周期矩阵（M4）
+
+| 事件 | 契约行为 |
+| :--- | :--- |
+| **无风 → 开风** | `VsmResources.ensureStaticAtlas()` 惰性分配 `staticAtlasDepth`；所有既有页因 `STATIC_CACHED == 0` 在首次受近树触碰时自动升格 `STATIC_DIRTY` 补采一次静态深度，第 2 帧起稳态零静态重绘 |
+| **开风 → 停风（`speed = 0`）** | `CLEAR_TO_REST` 帧检测到 `prev_is_wpo (1) != curr_is_wpo (0)`，发 1 次 `STATIC` 损伤把刚体静姿烤回 `atlasDepth`；下一帧起 `rebuildDepth = false`、0 脏页、0 ms VSM 光栅 |
+| **相机漫游跨 `D_wpo`** | 进出 `D_wpo` 的树自动触发单次 `STATIC` 损伤（移出/拷回 `staticAtlasDepth`）防重影；`[0.8·D_wpo, D_wpo]` 权重平滑至 0 防跳变；`1 m` 死区滞回防边界抖动 |
+| **运行中改 `wpoDisableDistance` / `separateStaticDynamicCache`** | 经 `VsmSettings` 校验后下帧生效；`VsmGeneration` 触发一次局部重建，无全帧闪烁或泄漏 |
+| **FrameGraph Abort / DeviceLost** | `VsmGeneration` 与 `wpoOrigin` 仅在 `submitted` 提交推进；Abort 回滚零污染；`VsmResources.destroy()` 同步释放 `staticAtlasDepth` |
 
 ---
 
-## 9. 来源
+## 9. 后续模块边界（M5）
+
+| 模块 | 边界与职责 | 进入前置 | 待核读上游候选 |
+| :--- | :--- | :--- | :--- |
+| **M5 · 原版森林综合标杆验收与死链清理** | 使用未修改原版 `polyhaven_pine_fir_forest.blend`（通道 A 常规树实例 + M2 Impostor + 通道 B 程序化地被 + M3 Bend SSS + M4 VSM 静动分离）验证 1080p 全链路 AAA 画质与 `v0-q-metric`（零资产专用硬编码 V2）；彻底删除退役的 OEGPACK 7 装配死代码与旧 119 万零件拆件脚本 | M1–M4 全部闭合 | 无新增上游 |
+
+---
+
+## 10. 来源
 
 按 [来源研究规范](../../.agents/skills/writing-technical-design/references/source-research.md) 与 [来源账本](../porting/README.md)，严格区分 **已采用 / 已核源码** 与 **待核读候选**。
 
-### 9.1 已采用（M1 & M2）
+### 10.1 已采用（M1–M4）
 
 1. **Google Filament — 双面次表面散射（直光 + IBL）**
    - **身份与许可**：`google/filament` commit `41f996de8fcc2d6b60b73159aa1bc44a05a40700` · `Apache-2.0`（随包许可 `engine/src/render/assets/foliage/Filament-LICENSE.txt`）
-   - **核读源码与落地**：`surface_shading_model_subsurface.fs`（L1–46）+ `surface_light_indirect.fs`（L437–447）→ `lighting_brdf.ts`、`native_surface_lighting.ts`、`native_surface.ts::native_environment`（M1 已验收采用）。
+   - **核读源码与落地**：`surface_shading_model_subsurface.fs`（L1–46）+ `surface_light_indirect.fs`（L437–447）→ `lighting_brdf.ts`、`native_surface_lighting.ts`、`native_surface.ts::native_environment`（M1 已验收采用，提交 `60fc3918`）。
 
-2. **WickedEngine — 全局双帧向量风场**
+2. **WickedEngine — 全局双帧向量风场与 GPU Compute 植被实例压缩**
    - **身份与许可**：`turanszkij/WickedEngine` commit `0c97cfcdc2a146e12e31ef9464a7aece71706264` · `MIT`（随包许可 `engine/src/render/assets/foliage/WickedEngine-LICENSE.txt`）
-   - **核读源码与落地**：`windCS.hlsl`（L1–33）+ `globals.hlsli`（L2237–2260）→ `GlobalWindField.ts`、`foliage_wind.ts`（M1 已验收采用）。
+   - **核读源码与落地**：`windCS.hlsl`（L1–33）+ `globals.hlsli`（L2237–2260）→ `GlobalWindField.ts`、`foliage_wind.ts`（M1 `60fc3918`）；`hairparticle_simulateCS.hlsl`（L105–145）→ `GroundCoverPass.ts`、`ground_cover.ts`（M3 `0ec14767`）。
 
 3. **Godot-Octahedral-Impostors + SmartImposter + WickedEngine — 半八面体 Impostor 烘焙、3 帧视差与 GPU 合批**
    - **身份与许可**：`wojtekpil/Godot-Octahedral-Impostors@706e9a55` (`MIT`)、`SamG-Coder/SmartImposter@fe2ac7cc` (`MIT`)、`turanszkij/WickedEngine@0c97cfcd` (`MIT`)（随包许可 `GodotOctahedralImpostors-LICENSE.txt`、`SmartImposter-LICENSE.txt`）
    - **核读源码与落地**：`octahedral_impostor.ts`、`OctahedralImpostorAtlas.ts`、`OctahedralImpostorBaker.ts`、`OctahedralImpostorPass.ts`（M2 已验收采用，提交 `e73bdb65`）。
 
-### 9.2 已核源码（M3 拟忠实移植）
-
 4. **Sony Interactive Entertainment / Bend Studio — 波前屏幕空间接触阴影（Bend SSS）**
-   - **身份与许可**：`bend_sss_cpu.h` + `bend_sss_gpu.h`（原版归档于 `WatchDogStudios/WDScreenSpaceShadows` commit `81d04dcd755b98b26e280f166384a8b72ba174c1` `External/BendSSS/`）· **`Apache-2.0`**（随包写入 `engine/src/render/assets/foliage/BendSSS-LICENSE.txt`）
-   - **核读源码**：`bend_sss_cpu.h`（L73–210 `BuildDispatchList` 4 象限矩形剖分与动态偏移）、`bend_sss_gpu.h`（L183–232 `ComputeWavefrontExtents`、L246–483 `WriteScreenSpaceShadow`：`WAVE_SIZE=64`、`SAMPLE_COUNT=60`、`HARD_SHADOW_SAMPLES=4`、`FADE_OUT_SAMPLES=8`、512 B LDS 透视校正深度缓存与边缘检测）。
-   - **本地适配**：完整移植 CPU 派发剖分与 GPU 64-lane 波前步进；WebGPU 无 `Clamp-To-Border` 采样器改为 `textureLoad` + 边界返回 `FarDepthValue (0.0)`；`UseEarlyOut` 改用 `atomicOr` + `workgroupUniformLoad` 满足 WGSL 一致控制流；按 `texture-formats-tier1` 能力协商 `r8unorm` / `r32float`。
+   - **身份与许可**：`bend_sss_cpu.h` + `bend_sss_gpu.h`（原版归档于 `WatchDogStudios/WDScreenSpaceShadows@81d04dcd755b98b26e280f166384a8b72ba174c1` `External/BendSSS/`）· `Apache-2.0`（随包许可 `engine/src/render/assets/foliage/BendSSS-LICENSE.txt`）
+   - **核读源码与落地**：`bend_sss.ts`、`BendScreenSpaceShadowsPass.ts`（M3 已验收采用，提交 `0ec14767`）。
 
-5. **WickedEngine — GPU Compute 植被实例压缩与间接绘制**
-   - **身份与许可**：`turanszkij/WickedEngine` commit `0c97cfcdc2a146e12e31ef9464a7aece71706264` · `MIT`
-   - **核读源码**：`hairparticle_simulateCS.hlsl`（L105–145 视距/视锥剔除 + workgroup 级单次原子追加 `drawIndexedIndirect`）。
-   - **本地适配**：不采用其按静态发射三角形预分配每段顶点缓冲的做法（内存与地形面积线性增长）；改为相机滑窗世界晶格 Compute 散射 + 固定有界 24 B/实例缓冲（4 km² 与 200 m² 同耗时）+ 双 LOD `drawIndexedIndirect`。
+5. **simondevyoutube/Quick_Grass & NicoZweifel/bevy_feronia — 程序化弯曲草叶、掠射加厚与跨叶曲面法线**
+   - **身份与许可**：`simondevyoutube/Quick_Grass@6b561642` (`MIT`)、`NicoZweifel/bevy_feronia@f3ab133f` (`MIT OR Apache-2.0`)（随包许可 `QuickGrass-LICENSE.txt`、`BevyFeronia-LICENSE.txt`）
+   - **核读源码与落地**：`ground_cover.ts`、`GroundCover.ts`、`GroundCoverPass.ts`（M3 已验收采用，提交 `0ec14767`）。
 
-6. **simondevyoutube/Quick_Grass — 锥形弯曲草叶几何、掠射加厚与远距衰减**
-   - **身份与许可**：`simondevyoutube/Quick_Grass` commit `6b56164272f213e353a4045d1439d071d5a968cd` · `MIT`（随包写入 `engine/src/render/assets/foliage/QuickGrass-LICENSE.txt`）
-   - **核读源码**：`grass-lighting-model-vsh.glsl`（L55–95 确定性世界格哈希 + 高/低 LOD 锥形宽度、L113–146 弧长弯曲与顶点法线、L173–206 掠射视角 `viewSpaceThickenFactor` 防刃口消失）、`grass-lighting-model-fsh.glsl`（L87–103 中脉折痕与根部 AO）。
-   - **本地适配**：将 Three.js 前向 Phong + CPU 逐块 `Mesh` 升级为纯 GPU Compute 散射 + Visibility-Buffer 1× Deferred Shade + Filament PBR/SSS + M1 双帧 `GlobalWindField`。
-
-7. **NicoZweifel/bevy_feronia — 跨叶曲面法线、垂直色阶与高度场散射契约**
-   - **身份与许可**：`NicoZweifel/bevy_feronia` commit `f3ab133f683791e5f52b8ed57e88cb40b3c9b4b3` · `MIT OR Apache-2.0`（随包写入 `engine/src/render/assets/foliage/BevyFeronia-LICENSE.txt`）
-   - **核读源码**：`src/instancing/instanced.wgsl`（L175–197 根/梢垂直渐变与 AO、L220–229 `CURVE_NORMALS` 切线方向正弦弯曲法线消除纸片扁平感）、`src/height_map/height_map.wgsl`（归一化高度场契约）。
-   - **本地适配**：结合 Ghost of Tsushima GDC 2021 公开资料补全 Voronoi 丛聚与根部地形法线/颜色融合，统一接入 EEngine 延迟管线与 `TemporalSeed`。
-
-### 9.3 候选来源（M4，待开卡前核读源码）
-
-- **M4 候选**：`Sunset-Flock/Timberdoodle`（`4ab9446c07ccaa97a03e6f719275fe98d362be25`，`Apache-2.0`）。
+6. **Sunset-Flock/Timberdoodle — VSM 局部实例失效与静动分离页缓存**
+   - **身份与许可**：`Sunset-Flock/Timberdoodle` commit `4ab9446c07ccaa97a03e6f719275fe98d362be25` · `Apache-2.0`（随包许可 `engine/src/render/assets/vsm/Timberdoodle-LICENSE.txt` + `NOTICE.txt`）
+   - **核读源码与落地**：`invalidate_pages.hlsl`（L11–62 逐变动实例按级联 AABB 局部失效）、`allocate_pages.hlsl`（L29–40 已分配脏页直走重绘）、`cull_and_draw_directional_pages.hlsl`（L46–56 脏页位图 HZB 粗剔除）、`vsm.hpp`（L137–145）→ `vsm_foliage_wpo.ts`、`VsmDepthBoundsPass`、`vsm_caster_invalidation`、`ShadowDirtyDomain`（双金字塔）、`VsmResources`（惰性 `staticAtlasDepth`）、`VsmAtlasRasterPass`（Scope `336` + `restore_static_page`）与 `VsmGeometryRaster`（动态 WPO Bin）；结合 UE 5.3+ WPO Disable Distance 公开设计思路（不移植 UE 源码），M4 已实机验收采用。

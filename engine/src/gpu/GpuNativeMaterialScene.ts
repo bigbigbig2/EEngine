@@ -499,6 +499,10 @@ export class GpuNativeMaterialScene {
     return (this.prepared ?? this.candidate ?? this.active)?.hasLit ?? false;
   }
 
+  get hasWindAnimated(): boolean {
+    return this.materialProfiles.some((profile) => profile.wind);
+  }
+
   get routes(): readonly NativeSurfaceRoute[] {
     const snapshot = this.prepared ?? this.candidate ?? this.active;
     if (snapshot === null || this.stopped) {
@@ -1300,12 +1304,18 @@ export class GpuNativeMaterialScene {
     await this.prepareRasterProfile(snapshot);
   }
 
-  async prepareShadowPipelines(pageCapacity = 64, fullUpgrade = false): Promise<void> {
+  async prepareShadowPipelines(pageCapacity = 64, fullUpgrade = false, residentSlots = pageCapacity): Promise<void> {
     const snapshot = (fullUpgrade ? this.upgrade : null) ?? this.candidate ?? this.active;
     if (!snapshot || this.stopped) {
       throw new Error("Native shadow preparation requires a live scene");
     }
-    await prepareVsmGeometryProfile(this.graphics, snapshot.publication, pageCapacity);
+    await prepareVsmGeometryProfile(
+      this.graphics,
+      snapshot.publication,
+      pageCapacity,
+      this.hasWindAnimated,
+      residentSlots
+    );
   }
 
   /** Explicit retry after reporting a candidate error; the committed publication

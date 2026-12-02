@@ -1,6 +1,7 @@
 import { VSM_DEPTH_DEFERRAL_WGSL, VSM_MAX_CLIP_LEVELS } from "../../gpu/GpuVsmProjectionAbi.js";
 import { VSM_PAGE_TABLE_WGSL } from "./vsm_page_table.js";
 import { VSM_CASTER_DAMAGE_WGSL } from "./vsm_depth_bounds.js";
+import { VSM_WPO_WEIGHT_WGSL } from "./vsm_foliage_wpo.js";
 
 /** One writer per physical slot/page. Revoke content-ready, retain allocation
  * and the complete world/projection/generation identity. */
@@ -8,6 +9,7 @@ export const VSM_CASTER_INVALIDATION_WGSL = /* wgsl */ `
 ${VSM_PAGE_TABLE_WGSL}
 ${VSM_CASTER_DAMAGE_WGSL}
 ${VSM_DEPTH_DEFERRAL_WGSL}
+${VSM_WPO_WEIGHT_WGSL}
 struct Constants {
   light_view: mat4x4f,
   clips: array<vec4f, ${VSM_MAX_CLIP_LEVELS}>,
@@ -42,11 +44,12 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       entry.slot_y * constants.dimensions.y + entry.slot_x != id.x ||
       entry.projection_epoch != constants.identity.x || entry.content_namespace != constants.identity.y ||
       entry.mip != slot_meta.mip) { return; }
-  var dirty = atomicLoad(&damages.all_dirty) != 0u || atomicLoad(&damages.invalid) != 0u;
+  var static_dirty = atomicLoad(&damages.all_dirty) != 0u || atomicLoad(&damages.invalid) != 0u;
+  var dynamic_dirty = false;
   let count = atomicLoad(&damages.count);
-  if (count > arrayLength(&damages.records)) { dirty = true; }
+  if (count > arrayLength(&damages.records)) { static_dirty = true; }
   var debt = entry.deferred_caster_depth;
-  if (!dirty) {
+  if (!static_dirty) {
     let coordinate = vsm_page_entry_coordinates(slot_meta.virtual_page, constants.dimensions.x);
     let page_world = constants.clips[min(coordinate.x, ${VSM_MAX_CLIP_LEVELS - 1}u)].z /
       f32(max(1u, constants.dimensions.x >> min(entry.mip, 5u)));
@@ -66,42 +69,56 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       let maximum_slope = 64.0;
       reference_limit = receiver + offset * maximum_slope * texel + depth_margin;
       if debt != 0u && !(vsm_decode_ordered_depth(debt) > reference_limit) {
-        dirty = true;
+        static_dirty = true;
       }
     } else if debt != 0u {
-      dirty = true;
+      static_dirty = true;
     }
-    for (var index = 0u; index < count && !dirty; index++) {
+    for (var index = 0u; index < count && !static_dirty; index++) {
       let damage = damages.records[index];
-      let old_overlap = damage.caster_enabled.x != 0u && overlaps(damage.old_xy, low - vec2f(gutter), high + vec2f(gutter));
-      let new_overlap = damage.caster_enabled.y != 0u && overlaps(damage.new_xy, low - vec2f(gutter), high + vec2f(gutter));
+      let old_overlap = (damage.caster_enabled.x & 1u) != 0u && overlaps(damage.old_xy, low - vec2f(gutter), high + vec2f(gutter));
+      let new_overlap = (damage.caster_enabled.y & 1u) != 0u && overlaps(damage.new_xy, low - vec2f(gutter), high + vec2f(gutter));
       if old_overlap || new_overlap {
-        if !can_defer {
-          dirty = true;
-          break;
-        }
-        if old_overlap {
-          let old_minimum = bitcast<f32>(damage.caster_enabled.z);
-          if !(old_minimum > reference_limit) {
-            dirty = true;
-            break;
+        let is_static_damage = ((damage.caster_enabled.x | damage.caster_enabled.y) & VSM_CASTER_DAMAGE_STATIC_BIT) != 0u;
+        var triggers_dirty = !can_defer;
+        if can_defer {
+          if old_overlap {
+            let old_minimum = bitcast<f32>(damage.caster_enabled.z);
+            if !(old_minimum > reference_limit) {
+              triggers_dirty = true;
+            } else {
+              debt = min(select(0xffffffffu, debt, debt != 0u), vsm_ordered_depth(old_minimum));
+            }
           }
-          debt = min(select(0xffffffffu, debt, debt != 0u), vsm_ordered_depth(old_minimum));
-        }
-        if new_overlap {
-          let new_minimum = bitcast<f32>(damage.caster_enabled.w);
-          if !(new_minimum > reference_limit) {
-            dirty = true;
-            break;
+          if new_overlap && !triggers_dirty {
+            let new_minimum = bitcast<f32>(damage.caster_enabled.w);
+            if !(new_minimum > reference_limit) {
+              triggers_dirty = true;
+            } else {
+              debt = min(select(0xffffffffu, debt, debt != 0u), vsm_ordered_depth(new_minimum));
+            }
           }
-          debt = min(select(0xffffffffu, debt, debt != 0u), vsm_ordered_depth(new_minimum));
+        }
+        if triggers_dirty {
+          if is_static_damage {
+            static_dirty = true;
+            break;
+          } else {
+            dynamic_dirty = true;
+          }
         }
       }
     }
-    if !dirty && debt != entry.deferred_caster_depth {
+    if !static_dirty && !dynamic_dirty && debt != entry.deferred_caster_depth {
       pages[slot_meta.virtual_page].deferred_caster_depth = debt;
     }
   }
+  let separate_mode = (constants.identity.z & 1u) != 0u;
+  let already_static_dirty = (entry.flags & 2u) != 0u && (entry.flags & VSM_PAGE_DYNAMIC_ONLY) == 0u;
+  if (dynamic_dirty && (!separate_mode || (entry.flags & VSM_PAGE_STATIC_CACHED) == 0u || already_static_dirty)) {
+    static_dirty = true;
+  }
+  let dirty = static_dirty || dynamic_dirty;
   if (dirty) {
     if ((slot_meta.flags & 2u) == 0u) {
       metas[id.x].dirty_since = constants.control.z;
@@ -109,9 +126,14 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     let dirty_offset = 4u + (arrayLength(&pages) + 31u) / 32u;
     atomicOr(&descriptor_mutations[dirty_offset + id.x / 32u], 1u << (id.x % 32u));
     vsm_mark_descriptor(slot_meta.virtual_page);
-    pages[slot_meta.virtual_page].flags = (entry.flags | 2u) & ~4u;
+    if (static_dirty) {
+      pages[slot_meta.virtual_page].flags = (entry.flags | 2u) & ~(4u | VSM_PAGE_DYNAMIC_ONLY | VSM_PAGE_STATIC_CACHED);
+      metas[id.x].flags = (slot_meta.flags | 2u) & ~(4u | VSM_PAGE_DYNAMIC_ONLY | VSM_PAGE_STATIC_CACHED);
+    } else {
+      pages[slot_meta.virtual_page].flags = (entry.flags | 2u | VSM_PAGE_DYNAMIC_ONLY) & ~4u;
+      metas[id.x].flags = (slot_meta.flags | 2u | VSM_PAGE_DYNAMIC_ONLY) & ~4u;
+    }
     pages[slot_meta.virtual_page].deferred_caster_depth = 0u;
-    metas[id.x].flags = (slot_meta.flags | 2u) & ~4u;
     atomicStore(&content[1], 1u);
     atomicAdd(&damages.dirty_slots, 1u);
   }

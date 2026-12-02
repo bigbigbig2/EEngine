@@ -3,8 +3,10 @@ import {
   GPU_INSTANCE_RECORD_STRIDE,
   GPU_INSTANCE_FLAGS
 } from "../../gpu/GpuInstanceAbi.js";
+import { VSM_WPO_WEIGHT_WGSL } from "./vsm_foliage_wpo.js";
 
-export const VSM_CASTER_SNAPSHOT_BYTES = GPU_INSTANCE_RECORD_STRIDE + 16;
+export const VSM_CASTER_SNAPSHOT_BYTES = GPU_INSTANCE_RECORD_STRIDE + 32;
+export const VSM_CASTER_BOUNDS_CONSTANT_BYTES = 128;
 export const VSM_CASTER_DAMAGE_RECORD_BYTES = 48;
 export const VSM_CASTER_DAMAGE_HEADER_BYTES = 16;
 /** Per asset-reference influence record: min xyz, revision, max xyz, flags. */
@@ -32,14 +34,18 @@ struct CasterDamages {
 export const VSM_DEPTH_BOUNDS_WGSL = /* wgsl */ `
 ${GPU_INSTANCE_RECORD_WGSL}
 ${VSM_CASTER_DAMAGE_WGSL}
+${VSM_WPO_WEIGHT_WGSL}
 struct BoundsConstants {
   light_view: mat4x4f,
   domain: vec4u, // work count, current count, group count, reset depth
   control: vec4u, // invalidate MASK, Product header count, rebuild depth range, remap snapshots
+  wpo_origin_dist: vec4f, // xyz: wpo origin, w: wpo disable distance (0 = disabled)
+  wpo_params: vec4f, // x: wind max displacement, y: fade ratio, z: separateStaticDynamic (0/1), w: wind ticked (0/1)
 }
 struct CasterSnapshot {
   instance: EEngineInstanceRecord,
   source: vec4u,
+  wpo: vec4u, // x: is_wpo (0/1), y: f32bits(wind_pad), z: reserved, w: reserved
 }
 struct LightBounds {
   xy: vec4f,
@@ -113,12 +119,20 @@ fn light_bounds_of(instance: EEngineInstanceRecord, minimum: vec3f, maximum: vec
   }
   return bound;
 }
-fn light_bounds(instance: EEngineInstanceRecord) -> LightBounds {
+fn light_bounds_padded(instance: EEngineInstanceRecord, wind_pad: f32) -> LightBounds {
   if (!eengine_instance_active(instance) || (instance.flags & ${GPU_INSTANCE_FLAGS.CastsShadow}u) == 0u ||
       (instance.flags & ${GPU_INSTANCE_FLAGS.Transparent}u) != 0u) {
     return LightBounds(vec4f(0.0), vec2f(0.0), 1u, 0u, -1e20);
   }
   var bound = light_bounds_of(instance, instance.bounds_min.xyz, instance.bounds_max.xyz);
+  if (bound.valid != 0u && wind_pad > 0.0) {
+    let pad_x = length(vec3f(constants.light_view[0].x, constants.light_view[1].x, constants.light_view[2].x)) * wind_pad;
+    let pad_y = length(vec3f(constants.light_view[0].y, constants.light_view[1].y, constants.light_view[2].y)) * wind_pad;
+    let pad_z = length(vec3f(constants.light_view[0].z, constants.light_view[1].z, constants.light_view[2].z)) * wind_pad;
+    bound.xy += vec4f(-pad_x, -pad_y, pad_x, pad_y);
+    bound.z += vec2f(-pad_z, pad_z);
+    bound.guarded_minimum -= pad_z;
+  }
   bound.caster_enabled = 1u;
   return bound;
 }
@@ -139,14 +153,16 @@ fn residency_influence_bounds(instance: EEngineInstanceRecord, index: u32, stamp
   return light_bounds_of(instance, minimum, maximum);
 }
 fn caster_changed(a: EEngineInstanceRecord, b: EEngineInstanceRecord) -> bool {
-  let mask = ${GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.CastsShadow | GPU_INSTANCE_FLAGS.AlphaTested | GPU_INSTANCE_FLAGS.DoubleSided | GPU_INSTANCE_FLAGS.Transparent | GPU_INSTANCE_FLAGS.VirtualGeometry | GPU_INSTANCE_FLAGS.GeometryPending}u;
+  let mask = ${GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.CastsShadow | GPU_INSTANCE_FLAGS.AlphaTested | GPU_INSTANCE_FLAGS.DoubleSided | GPU_INSTANCE_FLAGS.Transparent | GPU_INSTANCE_FLAGS.VirtualGeometry | GPU_INSTANCE_FLAGS.GeometryPending | GPU_INSTANCE_FLAGS.WindAnimated}u;
   let masked = ((a.flags | b.flags) & ${GPU_INSTANCE_FLAGS.AlphaTested}u) != 0u;
+  let windy = ((a.flags | b.flags) & ${GPU_INSTANCE_FLAGS.WindAnimated}u) != 0u;
   return (a.flags & mask) != (b.flags & mask) || a.geometry_record_index != b.geometry_record_index ||
     eengine_instance_geometry_generation(a) != eengine_instance_geometry_generation(b) ||
     a.product_table_slot != b.product_table_slot || a.instance_lifetime_generation != b.instance_lifetime_generation ||
     a.dynamic_revision != b.dynamic_revision || any(a.bounds_min.xyz != b.bounds_min.xyz) ||
     any(a.bounds_max.xyz != b.bounds_max.xyz) || any(a.current_affine_0 != b.current_affine_0) ||
     any(a.current_affine_1 != b.current_affine_1) || any(a.current_affine_2 != b.current_affine_2) ||
+    (windy && eengine_instance_wind_params_bits(a) != eengine_instance_wind_params_bits(b)) ||
     (masked && (a.material_handle != b.material_handle || constants.control.x != 0u));
 }
 fn combine(a: vec4f, b: vec4f) -> vec4f {
@@ -183,7 +199,20 @@ fn instance_bounds(@builtin(global_invocation_id) id: vec3u,
       bounds.z = 1.0;
       atomicOr(&damages.invalid, 1u);
     } else {
-      let current = light_bounds(instance);
+      var curr_wpo_weight = 0.0;
+      if (has_current) {
+        let curr_transform = eengine_instance_current_object_to_world(instance);
+        curr_wpo_weight = vsm_wpo_weight(
+          curr_transform[3].xyz,
+          instance.flags,
+          constants.wpo_origin_dist,
+          constants.wpo_params.x,
+          constants.wpo_params.y
+        );
+      }
+      let curr_is_wpo = curr_wpo_weight > 0.0;
+      let curr_wind_pad = select(0.0, constants.wpo_params.x * curr_wpo_weight, curr_is_wpo);
+      let current = light_bounds_padded(instance, curr_wind_pad);
       if (current.valid == 0u) {
           bounds.z = 1.0;
         atomicOr(&damages.invalid, 1u);
@@ -202,16 +231,22 @@ fn instance_bounds(@builtin(global_invocation_id) id: vec3u,
         } else {
           prior = snapshots[id.x];
         }
-        let old = light_bounds(prior.instance);
+        let prev_is_wpo = prior.wpo.x != 0u;
+        let prev_wind_pad = bitcast<f32>(prior.wpo.y);
+        let old = light_bounds_padded(prior.instance, prev_wind_pad);
         if (old.valid == 0u) { atomicOr(&damages.invalid, 1u); }
         let changed = caster_changed(prior.instance, instance);
         let stampChanged = any(prior.source != stamp);
-        if ((current.caster_enabled | old.caster_enabled) != 0u && (changed || stampChanged)) {
+        let wpo_membership_changed = curr_is_wpo != prev_is_wpo;
+        let wind_pad_changed = abs(curr_wind_pad - prev_wind_pad) > 1e-4;
+        let static_changed = changed || stampChanged || wpo_membership_changed;
+        let dynamic_only_changed = !static_changed && curr_is_wpo && (constants.wpo_params.w != 0.0 || wind_pad_changed);
+        if ((current.caster_enabled | old.caster_enabled) != 0u && (static_changed || dynamic_only_changed)) {
           var damage_old = old.xy;
           var damage_new = current.xy;
           var old_minimum = old.guarded_minimum;
           var new_minimum = current.guarded_minimum;
-          if (!changed && stampChanged) {
+          if (!changed && !wpo_membership_changed && !dynamic_only_changed && stampChanged) {
             // Pure residency or content-version change: the rendered geometry
             // changes only where the newly available group and its coarse parents
             // live, not across the whole instance bounds. Without a proven
@@ -224,15 +259,23 @@ fn instance_bounds(@builtin(global_invocation_id) id: vec3u,
               new_minimum = tight.guarded_minimum;
             }
           }
+          let is_static_damage = static_changed || constants.wpo_params.z == 0.0;
+          let static_bit = select(0u, VSM_CASTER_DAMAGE_STATIC_BIT, is_static_damage);
+          let old_mask = old.caster_enabled | select(0u, static_bit, old.caster_enabled != 0u);
+          let new_mask = current.caster_enabled | select(0u, static_bit, current.caster_enabled != 0u);
           let ticket = atomicAdd(&damages.count, 1u);
           if (ticket < arrayLength(&damages.records)) {
             damages.records[ticket] = CasterDamage(damage_old, damage_new,
-              vec4u(old.caster_enabled, current.caster_enabled, bitcast<u32>(old_minimum), bitcast<u32>(new_minimum)));
+              vec4u(old_mask, new_mask, bitcast<u32>(old_minimum), bitcast<u32>(new_minimum)));
           } else { atomicOr(&damages.invalid, 2u); }
         }
       }
       if (has_current) {
-        snapshots[id.x] = CasterSnapshot(instance, stamp);
+        snapshots[id.x] = CasterSnapshot(
+          instance,
+          stamp,
+          vec4u(select(0u, 1u, curr_is_wpo), bitcast<u32>(curr_wind_pad), 0u, 0u)
+        );
       }
     }
   }

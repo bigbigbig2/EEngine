@@ -362,7 +362,8 @@ function compileSceneGraph(
           firstView: bindings.vsmFirstView,
           deferReceiverDepth: !request.fog && !request.hasTransparency && !bindings.vsmAccumulateViews &&
             (request.debugView === undefined || request.debugView === RenderDebugViewValue.None),
-          contentVersion
+          contentVersion,
+          wpo: bindings.vsmWpo
         }))
       )
     );
@@ -389,6 +390,7 @@ function compileSceneGraph(
                   bindings.vsmGeneration.generation,
                   bindings.vsmGeneration.projectionEpoch,
                   bindings.vsmGeneration.casterRevision,
+                  bindings.vsmWpo?.enabled ? bindings.vsmWpo.windGeneration : 0,
                   bindings.view.environment.scene.renderSourceRevision,
                   bindings.runtime.shadingPublication.revision,
                   bindings.runtime.materialPublicationRevision,
@@ -473,7 +475,8 @@ function compileSceneGraph(
             generation: bindings.vsmFrame!.generation,
             contentVersion: casterInvalidation.contentVersion,
             frameSerial: bindings.vsmGeneration.frameSerial,
-            frame: vsmFrame
+            frame: vsmFrame,
+            wpo: bindings.vsmWpo
           }))
         )
       );
@@ -645,7 +648,9 @@ function compileSceneGraph(
           geometries: geometryRecords,
           materials: materialRecords,
           productHeap: virtualMetadata,
-          productBanks: virtualBanks
+          productBanks: virtualBanks,
+          windField,
+          wpo: bindings.vsmWpo
         }))
       )
     );

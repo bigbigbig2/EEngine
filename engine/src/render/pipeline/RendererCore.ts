@@ -52,6 +52,11 @@ import type { VsmDirectionalFrameConstants } from "../vsm/VsmProjection.js";
 import type { FrameEncoding } from "../FrameCoordinator.js";
 import { VisibilityFeature, type PackedVisibilityJob } from "../features/VisibilityFeature.js";
 import { isWindSnapshotActive } from "../foliage/WindState.js";
+import {
+  resolveVsmWpoOriginCpu,
+  VSM_WPO_FADE_RATIO,
+  type VsmFoliageWpoFrame
+} from "../../shaders/vsm/vsm_foliage_wpo.js";
 import { XeGtaoPreparationPass } from "../ao/XeGtaoPreparationPass.js";
 import { XeGtaoMainPass } from "../ao/XeGtaoMainPass.js";
 import { XeGtaoFilterPass } from "../ao/XeGtaoFilterPass.js";
@@ -179,7 +184,11 @@ export interface ViewFrameBatch {
   readonly targets: Map<object, GPUTexture>;
   readonly vsm: Map<
     Scene,
-    { generation: VsmGenerationState; projection: VsmDirectionalFrameConstants | null }
+    {
+      generation: VsmGenerationState;
+      projection: VsmDirectionalFrameConstants | null;
+      wpo: VsmFoliageWpoFrame;
+    }
   >;
   readonly observations: readonly ViewObservation[];
   readonly motion: Map<Scene, number>;
@@ -453,7 +462,9 @@ export class Renderer {
       if (shadow) {
         jobs.push(
           native.prepareShadowPipelines(
-            Math.min(world.vsm!.capabilities.residentSlots, this._vsmSettings.dirtyPageBudget), fullUpgrade
+            Math.min(world.vsm!.capabilities.residentSlots, this._vsmSettings.dirtyPageBudget),
+            fullUpgrade,
+            world.vsm!.capabilities.residentSlots
           ),
           world.depthBounds!.preparePipelines(),
           this._vsmReceiverDemand.preparePipelines({
@@ -3983,8 +3994,37 @@ export class Renderer {
         : null;
       const vsmSourceRevision = streaming?.contentRevision ?? 0;
       const bindings = this._graphics.render_world.bindings();
+      const windSnapshot = scene.wind.snapshot();
+      const hasWindMaterials = runtime.nativeMaterials?.hasWindAnimated === true;
+      const wpoDisableDistance = this._vsmSettings.wpoDisableDistance;
+      const windWpoActive =
+        vsmEnabled &&
+        hasWindMaterials &&
+        wpoDisableDistance > 0 &&
+        isWindSnapshotActive(windSnapshot) &&
+        windSnapshot.maxDisplacement > 0;
       let familyVsm = batch.vsm.get(scene);
       if (!familyVsm) {
+        const wpoOriginUpdate = resolveVsmWpoOriginCpu(
+          world.vsmWpoOrigin,
+          origin,
+          world.vsmWpoOrigin === null
+        );
+        const wpoOrigin = wpoOriginUpdate.origin;
+        const wpoOriginKey = `${wpoOrigin[0].toFixed(2)},${wpoOrigin[1].toFixed(2)},${wpoOrigin[2].toFixed(2)}`;
+        const windTicked =
+          windWpoActive &&
+          (world.lastVsmWindRevision < 0 || world.lastVsmWindRevision !== windSnapshot.revision);
+        const vsmWpo: VsmFoliageWpoFrame = Object.freeze({
+          enabled: windWpoActive,
+          separateStaticDynamic: windWpoActive && this._vsmSettings.separateStaticDynamicCache,
+          origin: wpoOrigin,
+          disableDistance: windWpoActive ? wpoDisableDistance : 0,
+          fadeRatio: VSM_WPO_FADE_RATIO,
+          maxDisplacement: windWpoActive ? windSnapshot.maxDisplacement : 0,
+          windTicked,
+          windGeneration: windSnapshot.revision
+        });
         const generation = world.generation.prepare({
           deviceEpoch: this.deviceEpoch,
           scene: runtime.instanceHandle,
@@ -3997,17 +4037,32 @@ export class Renderer {
           cameraCut: false,
           clipOriginExtent: vsmPreview?.clipOriginExtent ?? [],
           width: Math.max(...family.map((o) => o.state.width)),
-          height: Math.max(...family.map((o) => o.state.height))
+          height: Math.max(...family.map((o) => o.state.height)),
+          windWpoActive,
+          windGeneration: windSnapshot.revision,
+          windMaxDisplacement: windWpoActive ? windSnapshot.maxDisplacement : 0,
+          wpoDisableDistance: windWpoActive ? wpoDisableDistance : 0,
+          separateStaticDynamicCache: windWpoActive && this._vsmSettings.separateStaticDynamicCache,
+          wpoOriginKey: windWpoActive ? wpoOriginKey : ""
         });
-        familyVsm = { generation, projection: vsmPreview };
+        familyVsm = { generation, projection: vsmPreview, wpo: vsmWpo };
         batch.vsm.set(scene, familyVsm);
         const pendingGeneration = generation;
+        const pendingWpoOrigin = wpoOrigin;
+        const pendingWindRevision = windSnapshot.revision;
         command.observeSubmission({
-          submitted: () => world.generation.commit(pendingGeneration),
+          submitted: () => {
+            world.generation.commit(pendingGeneration);
+            if (windWpoActive || world.vsmWpoOrigin !== null) {
+              world.vsmWpoOrigin = pendingWpoOrigin;
+              world.lastVsmWindRevision = pendingWindRevision;
+            }
+          },
           aborted: () => world.generation.abort(),
           failed: () => world.generation.invalidate()
         });
       }
+      const vsmWpo = familyVsm.wpo;
       const vsmGeneration = firstWorldView
         ? familyVsm.generation
         : {
@@ -4017,7 +4072,8 @@ export class Renderer {
             rebuildDepthRange: false,
             invalidateMask: false,
             pageQuantumChanged: false,
-            resized: false
+            resized: false,
+            wpoConfigChanged: false
           };
       if (
         streaming &&
@@ -4131,6 +4187,7 @@ export class Renderer {
       });
       const prepareJob = {
         shadowFrame: vsmPreview,
+        shadowWpo: vsmWpo,
         runtime,
         assets: bindings.assets,
         scene: bindings.scene,
@@ -4318,6 +4375,7 @@ export class Renderer {
                 projectionEpoch: vsmGeneration.projectionEpoch
               },
         vsmGeneration,
+        vsmWpo,
         finalizeVirtualTexture: this.isLastVirtualTextureView(observation, batch),
         vsmFirstView: firstWorldView,
         vsmAccumulateViews: family.length > 1

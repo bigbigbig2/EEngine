@@ -47,11 +47,12 @@ const FRUSTUM_AABB_TEST_WGSL = /* wgsl */ `
 fn cull_world_aabb_visible(
   world_min: vec3f,
   world_max: vec3f,
-  view: ptr<uniform, EEngineHierarchyView>
+  view: ptr<uniform, EEngineHierarchyView>,
+  static_only: bool
 ) -> bool {
   let center = (world_min + world_max) * 0.5;
   let extent = (world_max - world_min) * 0.5;
-  if ((*view).orthographic.w != 0.0 && !hierarchy_shadow_aabb_requested(world_min, world_max)) {
+  if ((*view).orthographic.w != 0.0 && !hierarchy_shadow_aabb_requested_layer(world_min, world_max, static_only)) {
     return false;
   }
   for (var i = 0u; i < 6u; i++) {
@@ -115,10 +116,17 @@ fn cull_groups(
       (flags_union & required) == required &&
       (flags_and & excluded) == 0u
     ) {
-      let wind_pad = select(0.0, max(cull.wind.x, 0.0), (flags_union & ${GPU_INSTANCE_FLAGS.WindAnimated}u) != 0u);
+      let is_shadow = view.orthographic.w != 0.0;
+      let group_has_wind = (flags_union & ${GPU_INSTANCE_FLAGS.WindAnimated}u) != 0u;
+      let wind_pad = select(
+        select(0.0, max(cull.wind.x, 0.0), group_has_wind),
+        select(0.0, max(shadow_tiles.wpo_control.z, 0.0), group_has_wind),
+        is_shadow
+      );
+      let static_only = is_shadow && !group_has_wind;
       if (
         eengine_instance_group_unbounded(group) ||
-        cull_world_aabb_visible(group.aabb_min - vec3f(wind_pad), group.aabb_max + vec3f(wind_pad), &view)
+        cull_world_aabb_visible(group.aabb_min - vec3f(wind_pad), group.aabb_max + vec3f(wind_pad), &view, static_only)
       ) {
         keep = 1u;
       }
@@ -209,7 +217,7 @@ ${CULL_SETTINGS_WGSL}
 var<workgroup> instance_prefix: array<vec2u, 64>;
 var<workgroup> instance_base: vec2u;
 
-fn cull_instance_bounds_visible(low: vec3f, high: vec3f, transform: mat4x4f, wind_pad: f32) -> bool {
+fn cull_instance_bounds_visible(low: vec3f, high: vec3f, transform: mat4x4f, wind_pad: f32, static_only: bool) -> bool {
   if (any(low != low) || any(high != high) || any(high < low)) {
     return true;
   }
@@ -230,7 +238,7 @@ fn cull_instance_bounds_visible(low: vec3f, high: vec3f, transform: mat4x4f, win
   if (any(world != world) || any(radius != radius) || any(abs(world) >= vec3f(1e19))) {
     return true;
   }
-  if (view.orthographic.w != 0.0 && !hierarchy_shadow_aabb_requested(world - radius, world + radius)) {
+  if (view.orthographic.w != 0.0 && !hierarchy_shadow_aabb_requested_layer(world - radius, world + radius, static_only)) {
     return false;
   }
   for (var i = 0u; i < 6u; i++) {
@@ -272,8 +280,14 @@ fn cull_instances(
       (instance.flags & cull.flags.y) == 0u;
     if (flags_ok) {
       let transform = eengine_instance_current_object_to_world(instance);
-      let wind_pad = select(0.0, max(cull.wind.x, 0.0), (instance.flags & ${GPU_INSTANCE_FLAGS.WindAnimated}u) != 0u);
-      if (cull_instance_bounds_visible(instance.bounds_min.xyz, instance.bounds_max.xyz, transform, wind_pad)) {
+      var wind_pad = select(0.0, max(cull.wind.x, 0.0), (instance.flags & ${GPU_INSTANCE_FLAGS.WindAnimated}u) != 0u);
+      var static_only = false;
+      if (view.orthographic.w != 0.0) {
+        let wpo_w = shadow_wpo_weight(transform[3].xyz, instance.flags);
+        wind_pad = max(shadow_tiles.wpo_control.z, 0.0) * wpo_w;
+        static_only = wpo_w <= 0.0;
+      }
+      if (cull_instance_bounds_visible(instance.bounds_min.xyz, instance.bounds_max.xyz, transform, wind_pad, static_only)) {
         let word = slot >> 5u;
         let bit = 1u << (slot & 31u);
         let is_main_perspective =

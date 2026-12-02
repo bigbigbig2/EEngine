@@ -81,7 +81,7 @@ fn selection_wind_pad(flags: u32) -> f32 {
   return max(bitcast<f32>(selection.tasks.y), 0.0);
 }
 
-fn selection_bounds_visible(low: vec3f, high: vec3f, transform: mat4x4f, wind_pad: f32) -> bool {
+fn selection_bounds_visible(low: vec3f, high: vec3f, transform: mat4x4f, wind_pad: f32, static_only: bool) -> bool {
   let center = (low + high) * 0.5;
   let extent = (high - low) * 0.5;
   let world = (transform * vec4f(center, 1.0)).xyz;
@@ -89,7 +89,7 @@ fn selection_bounds_visible(low: vec3f, high: vec3f, transform: mat4x4f, wind_pa
     abs(transform[2].xyz) * abs(center.z) + abs(transform[3].xyz);
   let radius = abs(transform[0].xyz) * extent.x + abs(transform[1].xyz) * extent.y +
     abs(transform[2].xyz) * extent.z + absolute * 0.0000019073486328125 + vec3f(wind_pad);
-  if (view.orthographic.w != 0.0 && !hierarchy_shadow_requested(EEngineWorldSphere(world, length(radius)))) {
+  if (view.orthographic.w != 0.0 && !hierarchy_shadow_requested_layer(EEngineWorldSphere(world, length(radius)), static_only)) {
     return false;
   }
   for (var i = 0u; i < 6u; i++) {
@@ -237,9 +237,16 @@ fn select_nodes(@builtin(workgroup_id) workgroup: vec3u, @builtin(num_workgroups
     let node = eengine_virtual_hierarchy_node_v1(&metadata, asset, seed.z);
     let valid = eengine_instance_active(instance.source) && instance.generation == selection.frame.x &&
       (instance.source.flags & selection.frame.y) == selection.frame.y && (instance.source.flags & selection.frame.z) == 0u;
-    let node_wind_pad = selection_wind_pad(instance.source.flags);
+    let shadow_mode = view.orthographic.w != 0.0;
+    var node_wind_pad = selection_wind_pad(instance.source.flags);
+    var node_static_only = false;
+    if (shadow_mode) {
+      let node_shadow_wpo = shadow_wpo_weight(transform[3].xyz, instance.source.flags);
+      node_wind_pad = max(shadow_tiles.wpo_control.z, 0.0) * node_shadow_wpo;
+      node_static_only = node_shadow_wpo <= 0.0;
+    }
     if !asset.valid || !node.valid { atomicOr(&output.control.status, 1u); }
-    else if valid && selection_frontier_node(seed.z) && selection_bounds_visible(node.bounds_min, node.bounds_max, transform, node_wind_pad) &&
+    else if valid && selection_frontier_node(seed.z) && selection_bounds_visible(node.bounds_min, node.bounds_max, transform, node_wind_pad, node_static_only) &&
       (((instance.source.flags & 64u) != 0u) || hierarchy_projected_error_pixels(node.max_parent_error, hierarchy_transform_sphere(node.bounds_sphere, transform),
         hierarchy_conservative_scale(transform), &view) > view.sse.x) {
       var visible = true;
@@ -359,7 +366,14 @@ fn select_groups(@builtin(workgroup_id) workgroup: vec3u, @builtin(num_workgroup
   // groups. Invalid metadata still rejects the frame; inactive lanes still
   // participate in every workgroup barrier without publishing a repeated task.
   let det = instance.normal_x.w;
-  let group_wind_pad = selection_wind_pad(instance.source.flags);
+  let shadow_mode = view.orthographic.w != 0.0;
+  var group_wind_pad = selection_wind_pad(instance.source.flags);
+  var group_static_only = false;
+  if (shadow_mode) {
+    let group_shadow_wpo = shadow_wpo_weight(transform[3].xyz, instance.source.flags);
+    group_wind_pad = max(shadow_tiles.wpo_control.z, 0.0) * group_shadow_wpo;
+    group_static_only = group_shadow_wpo <= 0.0;
+  }
   let cone_enabled = (view.hzb.w & 1u) != 0u && view.orthographic.y <= 0.5 &&
     (instance.source.flags & (${GPU_INSTANCE_FLAGS.DoubleSided}u | ${GPU_INSTANCE_FLAGS.WindAnimated}u)) == 0u && abs(det) > 1e-12;
   var eye_obj = vec3f(0.0);
@@ -386,7 +400,7 @@ fn select_groups(@builtin(workgroup_id) workgroup: vec3u, @builtin(num_workgroup
         atomicOr(&output.control.status, 4u); selected = false;
       } else {
         vertices = cluster.counts & 255u;
-        selected = selection_bounds_visible(cluster.bounds_min, cluster.bounds_max, transform, group_wind_pad);
+        selected = selection_bounds_visible(cluster.bounds_min, cluster.bounds_max, transform, group_wind_pad, group_static_only);
         if selected && cone_enabled && cluster.cone != 0u {
           selected = !selection_cone_occluded(cluster.bounds_min, cluster.bounds_max, cluster.cone, eye_obj);
         }

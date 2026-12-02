@@ -23,6 +23,13 @@ export interface VsmGenerationInput {
   readonly clipOriginExtent: readonly (readonly [number, number, number, number])[];
   readonly width: number;
   readonly height: number;
+  /** Optional foliage WPO state for M4 static/dynamic VSM invalidation. */
+  readonly windWpoActive?: boolean;
+  readonly windGeneration?: number;
+  readonly windMaxDisplacement?: number;
+  readonly wpoDisableDistance?: number;
+  readonly separateStaticDynamicCache?: boolean;
+  readonly wpoOriginKey?: string;
 }
 export interface VsmGenerationState {
   readonly generation: number;
@@ -41,6 +48,8 @@ export interface VsmGenerationState {
   /** Residency changes affect local content, not the authored caster extent. */
   readonly rebuildDepthRange: boolean;
   readonly invalidateMask: boolean;
+  /** True when VSM WPO parameters/origin/mode changed and spatial coverage should refresh. */
+  readonly wpoConfigChanged: boolean;
 }
 const REASONS: VsmInvalidationReason[] = [
   "initial",
@@ -117,6 +126,22 @@ export class VsmGeneration {
           previous.instanceRevision !== input.instanceRevision ||
           previous.sourceRevision !== input.sourceRevision ||
           previous.sceneRevision !== input.sceneRevision));
+    const prevWindWpoActive = previous?.windWpoActive === true;
+    const currWindWpoActive = input.windWpoActive === true;
+    const wpoActiveOrExiting = currWindWpoActive || prevWindWpoActive;
+    const wpoConfigChanged =
+      previous !== null &&
+      wpoActiveOrExiting &&
+      (prevWindWpoActive !== currWindWpoActive ||
+        (previous.wpoDisableDistance ?? 0) !== (input.wpoDisableDistance ?? 0) ||
+        (previous.separateStaticDynamicCache ?? false) !== (input.separateStaticDynamicCache ?? false) ||
+        (previous.windMaxDisplacement ?? 0) !== (input.windMaxDisplacement ?? 0) ||
+        (previous.wpoOriginKey ?? "") !== (input.wpoOriginKey ?? ""));
+    const windPhaseChanged =
+      previous !== null &&
+      currWindWpoActive &&
+      (previous.windGeneration ?? 0) !== (input.windGeneration ?? 0);
+    const windInvalidation = wpoConfigChanged || windPhaseChanged;
     const profileChanged =
       previous !== null &&
       (previous.clipOriginExtent.length !== input.clipOriginExtent.length ||
@@ -139,7 +164,7 @@ export class VsmGeneration {
             ? "scene"
             : sunChanged || profileChanged
               ? "sun"
-              : casterChanged
+              : casterChanged || windInvalidation
                 ? "caster-publication"
                 : pageQuantumChanged
                   ? "page-quantum"
@@ -158,15 +183,21 @@ export class VsmGeneration {
       reason,
       reasonMask: vsmInvalidationReasonMask(reason),
       fullInvalidate,
-      rebuildDepth: fullInvalidate || casterChanged,
-      rebuildDepthRange: fullInvalidate || (previous !== null &&
-        (previous.casterRevision !== input.casterRevision ||
-          previous.instanceRevision !== input.instanceRevision ||
-          previous.sceneRevision !== input.sceneRevision)),
+      rebuildDepth: fullInvalidate || casterChanged || windInvalidation,
+      rebuildDepthRange:
+        fullInvalidate ||
+        (previous !== null &&
+          (previous.casterRevision !== input.casterRevision ||
+            previous.instanceRevision !== input.instanceRevision ||
+            previous.sceneRevision !== input.sceneRevision ||
+            (currWindWpoActive &&
+              (!prevWindWpoActive ||
+                (input.windMaxDisplacement ?? 0) > (previous.windMaxDisplacement ?? 0))))),
       invalidateMask: input.coverageChanged === true,
       temporalInvalidate: fullInvalidate || input.cameraCut || resized,
       pageQuantumChanged,
       resized,
+      wpoConfigChanged
     });
     this.pending = {
       state,

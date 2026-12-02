@@ -7,11 +7,15 @@ import { RESIDENT_SURFACE_READER_WGSL } from "../resident_surface_reader.js";
 import { SHADOW_BOUNDS_WGSL } from "../../gpu/GpuShadowBoundsAbi.js";
 import { VSM_MAX_CLIP_LEVELS } from "../../gpu/GpuVsmProjectionAbi.js";
 import { RESIDENT_GEOMETRY_WGSL, residentGeometryBanks } from "../resident_geometry.js";
+import { foliageWindConsumerWgsl } from "../foliage/foliage_wind.js";
+import { VSM_WPO_WEIGHT_WGSL } from "./vsm_foliage_wpo.js";
 
-export const VSM_RESIDENT_PULL_WGSL = /* wgsl */ `
+export function vsmResidentPullWgsl(windEnabled = false): string {
+  return /* wgsl */ `
 ${GPU_INSTANCE_RECORD_WGSL}
 ${GPU_FRAME_INSTANCE_WGSL}
 ${RESIDENT_GEOMETRY_WGSL}
+${windEnabled ? VSM_WPO_WEIGHT_WGSL : ""}
 fn vsm_triangle_ids(meshlet: u32, triangle: u32) -> vec3u {
   let header = prepared[meshlet];
   let cluster = resident_cluster_read(&source_heap, header.descriptor_slot);
@@ -24,13 +28,49 @@ fn vsm_triangle_ids(meshlet: u32, triangle: u32) -> vec3u {
   }
   return ids;
 }
-fn vsm_light_vertex(meshlet: u32, vertex: u32) -> vec3f {
+fn vsm_world_vertex(meshlet: u32, vertex: u32) -> vec3f {
   let header = prepared[meshlet];
+  let instance = frame_instances[header.instance_slot].source;
   let cluster = resident_cluster_read(&source_heap, header.descriptor_slot);
-  let world = eengine_instance_current_object_to_world(frame_instances[header.instance_slot].source) * vec4f(resident_position(cluster, vertex), 1.0);
-  return (constants.light_view * world).xyz;
+  let local_pos = resident_position(cluster, vertex);
+  let transform = eengine_instance_current_object_to_world(instance);
+  var world = (transform * vec4f(local_pos, 1.0)).xyz;
+  ${
+    windEnabled
+      ? `let wpo_w = vsm_wpo_weight(
+    transform[3].xyz,
+    instance.flags,
+    constants.wpo_origin_dist,
+    constants.wpo_params.y,
+    constants.wpo_params.x
+  );
+  if (wpo_w > 0.0 && foliage_wind_is_active()) {
+    let has_vc = resident_has_vertex_color(cluster);
+    let wind_bits = eengine_instance_wind_params_bits(instance);
+    world += foliage_wind_displace(
+      local_pos,
+      resident_normal(cluster, vertex),
+      world,
+      transform[3].xyz,
+      instance.bounds_min.xyz,
+      instance.bounds_max.xyz,
+      has_vc,
+      select(vec4f(1.0), resident_color(cluster, vertex), has_vc),
+      wind_bits,
+      false
+    ) * wpo_w;
+  }`
+      : ""
+  }
+  return world;
+}
+fn vsm_light_vertex(meshlet: u32, vertex: u32) -> vec3f {
+  return (constants.light_view * vec4f(vsm_world_vertex(meshlet, vertex), 1.0)).xyz;
 }
 `;
+}
+
+export const VSM_RESIDENT_PULL_WGSL = vsmResidentPullWgsl(false);
 
 export interface VsmAttributeLayout {
   readonly world: number;
@@ -54,6 +94,8 @@ struct VsmGeometryConstants {
   identity: vec4u,
   selector: vec4f,
   footprint: vec4f,
+  wpo_origin_dist: vec4f,
+  wpo_params: vec4f,
 }
 `;
 
@@ -102,6 +144,7 @@ ${GPU_FRAME_INSTANCE_WGSL}
 ${GPU_VISIBILITY_KEY_WGSL}
 ${NATIVE_RASTER_DIRECTORY_WGSL}
 ${SHADOW_BOUNDS_WGSL}
+${VSM_WPO_WEIGHT_WGSL}
 ${vsmGeometryWgsl(attributes.vectors, pageWords)}
 ${VSM_GEOMETRY_CONSTANTS_WGSL}
 @group(0) @binding(0) var<uniform> settings: VsmChunkSettings;
@@ -155,12 +198,28 @@ fn prepare_source(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation
     }
   }
   if workgroupUniformLoad(&task_valid) == 0u { return; }
+  let cluster_ref = source.refs[slot];
+  let frame_instance = frame_instances[cluster_ref.instance_slot];
+  let inst_transform = eengine_instance_current_object_to_world(frame_instance.source);
+  let inst_wpo_w = vsm_wpo_weight(
+    inst_transform[3].xyz,
+    frame_instance.source.flags,
+    constants.wpo_origin_dist,
+    constants.wpo_params.y,
+    constants.wpo_params.x
+  );
+  let is_dynamic_wpo = inst_wpo_w > 0.0;
+  let separate = constants.wpo_params.z != 0.0;
   let box = bounds.elements[slot].light_xy;
   let margin = (max(abs(box.xy), abs(box.zw)) + vec2f(1.0)) * 0.000004;
   for (var word = lane; word < (allocation.written + 31u) / 32u; word += 128u) {
     var mask = 0u;
     for (var bit = 0u; bit < min(32u, allocation.written - word * 32u); bit++) {
-      let rect = vsm_page_rect(allocation.records[word * 32u + bit]);
+      let page_work = allocation.records[word * 32u + bit];
+      if (separate && !is_dynamic_wpo && (page_work.flags & VSM_PAGE_DYNAMIC_ONLY) != 0u) {
+        continue;
+      }
+      let rect = vsm_page_rect(page_work);
       if all(box.zw + margin >= rect.xy) && all(box.xy - margin <= rect.zw) {
         mask |= 1u << bit;
       }
@@ -175,8 +234,6 @@ fn prepare_source(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation
     has_supported_page = atomicLoad(&source_has_page);
   }
   if workgroupUniformLoad(&has_supported_page) == 0u { return; }
-  let cluster_ref = source.refs[slot];
-  let frame_instance = frame_instances[cluster_ref.instance_slot];
   let work = geometry_resolve_work(EEngineVisibilityKeyResolveResult(cluster_ref.instance_slot, cluster_ref.descriptor_slot, 0u, 1u, 0u), frame_instance);
   if lane == 0u {
     counts = vec2u(0u);
@@ -186,8 +243,11 @@ fn prepare_source(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation
       } else {
         let instance = frame_instances[work.instance_slot];
         let material = directory[work.material_slot_or_range];
+        let base_bin = material.raster_class * 2u + select(0u, 1u, (work.packed_raster_flags & 16u) != 0u);
+        let bin_offset = select(0u, u32(constants.wpo_params.w), separate && is_dynamic_wpo);
+        let target_bin = base_bin + bin_offset;
         if instance.generation != status.source_generation || material.valid == 0u ||
-          material.raster_class * 2u >= settings.control.x ||
+          target_bin >= settings.control.x ||
           (instance.source.flags & ${GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.CastsShadow | GPU_INSTANCE_FLAGS.Transparent | GPU_INSTANCE_FLAGS.GeometryPending}u) != ${GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.CastsShadow}u {
           atomicOr(&status.failure, 2u);
         } else {
@@ -201,7 +261,7 @@ fn prepare_source(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation
           active_attributes = bin_attributes[material.raster_class];
           prepared.elements[local].counts = counts;
           prepared.elements[local].material = work.material_slot_or_range;
-          prepared.elements[local].raster_bin = material.raster_class * 2u + select(0u, 1u, (work.packed_raster_flags & 16u) != 0u);
+          prepared.elements[local].raster_bin = target_bin;
           prepared.elements[local].flags = instance.source.flags;
           prepared.elements[local].attributes = active_attributes;
           prepared.elements[local].source_slot = slot;
@@ -272,11 +332,18 @@ fn vsm_clip_triangle(a: vec3f, b: vec3f, c: vec3f, rect: vec4f) -> VsmClipPolygo
   return polygon;
 }
 `;
-export function vsmTriangleStreamWgsl(vectors: number, pageWords: number, clipDistances: boolean): string {
+export function vsmTriangleStreamWgsl(
+  vectors: number,
+  pageWords: number,
+  clipDistances: boolean,
+  windEnabled = false
+): string {
   return /* wgsl */ `
 ${GPU_VISIBILITY_KEY_WGSL}
 ${vsmGeometryWgsl(vectors, pageWords)}
 ${VSM_GEOMETRY_CONSTANTS_WGSL}
+${windEnabled ? "" : VSM_WPO_WEIGHT_WGSL}
+${windEnabled ? foliageWindConsumerWgsl(1, 2, 3, 4) : ""}
 @group(0) @binding(0) var<uniform> settings: VsmChunkSettings;
 @group(0) @binding(1) var<uniform> constants: VsmGeometryConstants;
 @group(0) @binding(2) var<storage, read> source: ViewClusterQueueRead;
@@ -291,7 +358,7 @@ ${VSM_GEOMETRY_CONSTANTS_WGSL}
 @group(0) @binding(9) var<storage, read> frame_instances: array<EEngineFrameInstanceRecord>;
 @group(0) @binding(10) var<storage, read> source_heap: array<u32>;
 ${residentGeometryBanks(0, 11, 4)}
-${VSM_RESIDENT_PULL_WGSL}
+${vsmResidentPullWgsl(windEnabled)}
 ${VSM_TRIANGLE_PAGE_MATH_WGSL}
 var<workgroup> triangle_scan: array<u32, 128>;
 var<workgroup> source_pages: array<atomic<u32>, ${pageWords}>;
@@ -306,6 +373,18 @@ fn begin_frame() {
   status.generation = constants.control.x;
   status.source_generation = source.control.generation;
   status.dirty_count = allocation.written;
+  var static_pages = 0u;
+  var dynamic_pages = 0u;
+  let clamped_written = min(allocation.written, settings.chunk.z);
+  for (var p = 0u; p < clamped_written; p++) {
+    if ((allocation.records[p].flags & VSM_PAGE_DYNAMIC_ONLY) != 0u) {
+      dynamic_pages++;
+    } else {
+      static_pages++;
+    }
+  }
+  status.static_dirty_pages = static_pages;
+  status.dynamic_only_pages = dynamic_pages;
   status.source_count = min(source.control.count, settings.control.y);
   status.expected_chunks += select((status.source_count + settings.chunk.y - 1u) / settings.chunk.y,
     0u, status.dirty_count == 0u);
@@ -346,7 +425,12 @@ fn emit_triangles(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation
       let c = vsm_light_vertex(meshlet, ids.z);
       let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
       let bin = prepared[meshlet].raster_bin;
-      if area != 0.0 && !(bin == 0u && area >= 0.0) {
+      let opaque_single_sided = select(
+        bin == 0u,
+        (bin % u32(constants.wpo_params.w)) == 0u,
+        constants.wpo_params.w >= 1.0
+      );
+      if area != 0.0 && !(opaque_single_sided && area >= 0.0) {
         for (var word = 0u; word < (status.dirty_count + 31u) / 32u; word++) {
           var pages = records[meshlet].bits[word];
           while pages != 0u {
@@ -389,6 +473,13 @@ fn emit_triangles(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation
     let total = triangle_scan[triangle];
     let previous = atomicAdd(&status.incidences, total);
     if previous > 0xffffffffu - total { atomicAdd(&status.incidence_high, 1u); }
+    let separate = constants.wpo_params.z != 0.0;
+    let base_bins = u32(constants.wpo_params.w);
+    if (separate && prepared[meshlet].raster_bin >= base_bins) {
+      atomicAdd(&status.dynamic_triangles, total);
+    } else {
+      atomicAdd(&status.static_triangles, total);
+    }
   }
 }
 @compute @workgroup_size(64)

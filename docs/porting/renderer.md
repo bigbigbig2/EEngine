@@ -51,7 +51,7 @@ verifies:
 
 | 上游来源 / Revision / License | 源参考文件与函数 | 本地 Owner → 产品 → 消费者 | 保留语义与 WebGPU 适配 |
 | :--- | :--- | :--- | :--- |
-| Timberdoodle `1987cf3b8ddda42585d2470bb5806efbc96c6cae` · `Apache-2.0` | `find_free_pages`/`allocate_pages`、`invalidate_pages.hlsl`、`directional_vsm_entry_task` | `VsmAllocatePagesPass`、`VsmInvalidationPass`、`vsm_geometry.ts` | 参考 free-first/unvisited-next 分配、局部失效与 meshlet 位图 broad phase；WebGPU 适配为有序 32-bit 唯一 writer，无 64-bit 原子与 mesh shader |
+| Timberdoodle `1987cf3b8ddda42585d2470bb5806efbc96c6cae` & `4ab9446c07ccaa97a03e6f719275fe98d362be25` · `Apache-2.0` | `find_free_pages`/`allocate_pages`、`invalidate_pages.hlsl`、`cull_and_draw_directional_pages.hlsl`、`directional_vsm_entry_task` | `VsmAllocatePagesPass`、`VsmInvalidationPass`、`VsmDepthBoundsPass`、`ShadowDirtyDomain`、`VsmAtlasRasterPass`、`vsm_geometry.ts`、`vsm_foliage_wpo.ts`（植被 M4 已采用） | 参考 free-first/unvisited-next 分配、局部实例失效与 meshlet 位图 broad phase；WebGPU 适配为有序 32-bit 唯一 writer，并在 M4 扩展为两比特静动页状态机（`DYNAMIC_ONLY`/`STATIC_CACHED`）、双金字塔 `ShadowDirtyDomain`、惰性 `staticAtlasDepth` 与 WPO Disable Distance 距离截断 |
 | Sundial `c262b6f16bc1cf9ee41ac9c796d29fa5053e0d3d` · `MIT` | `raster.ts::casterVertex`、`kernels.ts::pageRectLs` | `vsm_prepared_raster.ts`、`VsmGeometryRaster` | 硬件 `clip-distances` 路径单角点拉取；软件裁剪路径并存，保留完整 compute SAT 与 MASK 梯度 |
 | [bevyengine/bevy](https://github.com/bevyengine/bevy/tree/fd98063564218bd210308675602a3e9643014c31)<br>`fd98063564218bd210308675602a3e9643014c31` · `MIT OR Apache-2.0` | `shadow_sampling.wesl::sample_shadow_map_castano_thirteen` + Castano 2013 Tent | `vsm_sampling.ts` → `OpaqueDirectionalLightPass` (`rgba16float`) → `NativeSurface` | 近景/混合端点 5→9 早退、非混合远景 4-Gather Tent；保留接收面梯度、逆向深度与级联混合 |
 

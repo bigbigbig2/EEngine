@@ -27,6 +27,14 @@ The packed selected-page pyramid, SAT page test, lossless CSR stream, source
 chunk scheduling and baseline polygon clipping are local execution adaptations,
 not copies of the Vulkan task/mesh framework or performance results.
 
+Vegetation M4 local invalidation and static/dynamic separation audit:
+Source: https://github.com/Sunset-Flock/Timberdoodle
+Revision: 4ab9446c07ccaa97a03e6f719275fe98d362be25
+License: Apache-2.0, reproduced in Timberdoodle-LICENSE.txt.
+Audited invalidate_pages.hlsl, allocate_pages.hlsl, and cull_and_draw_directional_pages.hlsl;
+extended locally for WebGPU with two-bit static/dynamic page caching (staticAtlasDepth),
+dual-pyramid ShadowDirtyDomain, and camera-distance WPO Disable Distance.
+
 Sundial hardware page clipping adaptation
 Source: https://github.com/increasinglyHuman/poqpoq-sundial
 Revision: c262b6f16bc1cf9ee41ac9c796d29fa5053e0d3d

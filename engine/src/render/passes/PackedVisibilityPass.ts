@@ -3,6 +3,7 @@ import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { GeometryHierarchyView } from "../../geometry/GeometryHierarchy.js";
 import type { VsmDirectionalFrameConstants } from "../vsm/VsmReceiverDemandPass.js";
+import type { VsmFoliageWpoFrame } from "../../shaders/vsm/vsm_foliage_wpo.js";
 import type { PreparedShadowGeometry } from "../ShadowGeometryWork.js";
 import type { GpuAssetBindings } from "../../gpu/GpuAssetStore.js";
 import type { GpuSceneBindings } from "../../gpu/GpuScene.js";
@@ -25,6 +26,7 @@ import { visibilityBindingSet, type VisibilityBindingSet } from "../VisibilityBi
 
 export interface PackedVisibilityPrepareJob {
   readonly shadowFrame?: VsmDirectionalFrameConstants | null;
+  readonly shadowWpo?: VsmFoliageWpoFrame;
   readonly runtime: GpuRenderWorldRuntime;
   readonly assets: GpuAssetBindings;
   readonly scene: GpuSceneBindings;

@@ -3,12 +3,14 @@ import { VSM_MAX_CLIP_LEVELS, VSM_SPATIAL_HEADER_WORDS, VSM_SPATIAL_VALID,
 import { GPU_INSTANCE_RECORD_WGSL, GPU_INSTANCE_FLAGS } from "../../gpu/GpuInstanceAbi.js";
 import { VSM_PAGE_TABLE_WGSL } from "./vsm_page_table.js";
 import { VSM_FILTER_SUPPORT_WGSL } from "./vsm_filter_support.js";
+import { VSM_WPO_WEIGHT_WGSL } from "./vsm_foliage_wpo.js";
 
 export const VSM_SPATIAL_COVERAGE_WGSL = /* wgsl */ `
 ${VSM_PAGE_TABLE_WGSL}
 ${GPU_INSTANCE_RECORD_WGSL}
 ${VSM_FILTER_SUPPORT_WGSL}
 ${VSM_DEPTH_DEFERRAL_WGSL}
+${VSM_WPO_WEIGHT_WGSL}
 struct SpatialConstants {
   light_view: mat4x4f,
   clips: array<vec4f, ${VSM_MAX_CLIP_LEVELS}>,
@@ -90,12 +92,27 @@ fn caster_coverage(id: vec3u) {
   if ((instance.flags & ${GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.CastsShadow}u) !=
       ${GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.CastsShadow}u ||
       (instance.flags & ${GPU_INSTANCE_FLAGS.Transparent}u) != 0u) { return; }
-  let transform = constants.light_view * eengine_instance_current_object_to_world(instance);
+  let object_to_world = eengine_instance_current_object_to_world(instance);
+  let transform = constants.light_view * object_to_world;
   let center = (instance.bounds_min.xyz + instance.bounds_max.xyz) * 0.5;
   let half_extent = (instance.bounds_max.xyz - instance.bounds_min.xyz) * 0.5;
   let light = (transform * vec4f(center, 1.0)).xy;
-  let radius = abs(transform[0].xy) * half_extent.x + abs(transform[1].xy) * half_extent.y +
+  var radius = abs(transform[0].xy) * half_extent.x + abs(transform[1].xy) * half_extent.y +
     abs(transform[2].xy) * half_extent.z;
+  let wpo_w = vsm_wpo_weight(
+    object_to_world[3].xyz,
+    instance.flags,
+    constants.footprint,
+    constants.depth.x,
+    constants.depth.y
+  );
+  if (wpo_w > 0.0) {
+    let wind_pad = constants.depth.x * wpo_w;
+    radius += vec2f(
+      length(vec3f(constants.light_view[0].x, constants.light_view[1].x, constants.light_view[2].x)),
+      length(vec3f(constants.light_view[0].y, constants.light_view[1].y, constants.light_view[2].y))
+    ) * wind_pad;
+  }
   if (any(half_extent < vec3f(0.0)) || !all(abs(light) + radius < vec2f(1e19))) {
     atomicStore(&coverage[0], 1u); return;
   }

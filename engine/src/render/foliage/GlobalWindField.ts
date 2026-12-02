@@ -193,6 +193,11 @@ export class GlobalWindField {
     return this.bindingsValue!;
   }
 
+  /** Read-only preview of the next wind transition plan without mutating GPU state. */
+  peekPlan(snapshot: FoliageWindSnapshot): GlobalWindStepPlan {
+    return planGlobalWindStep(this.committed, snapshot);
+  }
+
   /**
    * Encodes the per-frame dual-frame wind update into the active FrameGraph command.
    * Returns the conservative world-space max displacement (in meters) for culling.

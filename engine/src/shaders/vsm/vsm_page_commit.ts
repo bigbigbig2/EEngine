@@ -1,6 +1,7 @@
 import { VSM_PAGE_TABLE_WGSL } from "./vsm_page_table.js";
 import { VSM_RASTER_COMPLETION_WGSL } from "../../gpu/GpuVsmGeometryAbi.js";
 import { VSM_PAGE_WORK_WGSL } from "../../gpu/GpuVsmAdmissionAbi.js";
+import { VSM_PAGE_FLAG_DYNAMIC_ONLY, VSM_PAGE_FLAG_STATIC_CACHED } from "./vsm_foliage_wpo.js";
 
 /** One dirty page writer after real raster completion. Empty pages publish the
  * clear result; incomplete Geometry/caster/native partitions never publish. */
@@ -11,7 +12,7 @@ struct Constants {
   generation: u32,
   projection_epoch: u32,
   content_namespace: u32,
-  atlas_axis: u32,
+  atlas_axis: u32, // low 16 bits = atlas_axis, bit 16 = separateStaticDynamic active
 };
 ${VSM_PAGE_WORK_WGSL}
 @group(0) @binding(0) var<uniform> constants: Constants;
@@ -38,9 +39,11 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   }
   var entry = pages[work.virtual_page];
   var slot_meta = metas[work.slot];
+  let atlas_axis = constants.atlas_axis & 0xffffu;
+  let static_cached_bit = select(0u, ${VSM_PAGE_FLAG_STATIC_CACHED}u, (constants.atlas_axis & 0x10000u) != 0u);
   if ((work.flags & 11u) != 11u || (entry.flags & 11u) != 11u || entry.generation != constants.generation ||
       !vsm_key_matches(entry, work.world, vec4u(constants.projection_epoch, constants.content_namespace, 0u, 0u)) ||
-      entry.slot_y * constants.atlas_axis + entry.slot_x != work.slot ||
+      entry.slot_y * atlas_axis + entry.slot_x != work.slot ||
       slot_meta.virtual_page != work.virtual_page || slot_meta.generation != constants.generation ||
       (slot_meta.flags & 11u) != 11u || slot_meta.owner != work.slot || slot_meta.mip != entry.mip ||
       work.generation != constants.generation || entry.reserved_0 == 0xffffffffu) {
@@ -48,8 +51,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   }
   entry.reserved_0++;
   entry.deferred_caster_depth = 0u;
-  entry.flags &= ~6u;
-  slot_meta.flags &= ~6u;
+  entry.flags = (entry.flags & ~(6u | ${VSM_PAGE_FLAG_DYNAMIC_ONLY}u)) | static_cached_bit;
+  slot_meta.flags = (slot_meta.flags & ~(6u | ${VSM_PAGE_FLAG_DYNAMIC_ONLY}u)) | static_cached_bit;
   slot_meta.reserved_0 = entry.reserved_0;
   slot_meta.dirty_since = 0u;
   let dirty_offset = 4u + (arrayLength(&pages) + 31u) / 32u;

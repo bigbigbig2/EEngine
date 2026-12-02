@@ -7,11 +7,15 @@ import {
   VSM_GEOMETRY_CONSTANTS_WGSL,
   VSM_TRIANGLE_PAGE_MATH_WGSL,
   VSM_POLYGON_CLIP_WGSL,
-  VSM_RESIDENT_PULL_WGSL,
+  vsmResidentPullWgsl,
   type VsmAttributeLayout
 } from "./vsm_geometry.js";
 import { residentGeometryBanks } from "../resident_geometry.js";
 import { ALPHA_HASH_WGSL } from "../alpha_hash.js";
+import {
+  foliageWindConsumerLayoutEntries,
+  foliageWindConsumerWgsl
+} from "../foliage/foliage_wind.js";
 
 export function vsmCoverageAttributes(program: NativeMaterialProgram | null, hashed = false): number {
   if (program === null) {
@@ -74,7 +78,8 @@ export function vsmPreparedRasterShader(
   attributes: VsmAttributeLayout,
   pageWords: number,
   clipDistances: boolean,
-  hashed = false
+  hashed = false,
+  windEnabled = false
 ): NativeVisibilityShader {
   const mask = vsmCoverageAttributes(program, hashed);
   const attribute = (slot: number) => `vsm_attribute(record.meshlet, ids, weights, ${slot}u)`;
@@ -126,7 +131,8 @@ ${VSM_GEOMETRY_CONSTANTS_WGSL}
 @group(0) @binding(7) var<storage, read> frame_instances: array<EEngineFrameInstanceRecord>;
 @group(0) @binding(8) var<storage, read> source_heap: array<u32>;
 ${residentGeometryBanks(0, 9, 4)}
-${VSM_RESIDENT_PULL_WGSL}
+${windEnabled ? foliageWindConsumerWgsl(0, 13, 14, 15) : ""}
+${vsmResidentPullWgsl(windEnabled)}
 ${hashed ? ALPHA_HASH_WGSL : ""}
 ${VSM_TRIANGLE_PAGE_MATH_WGSL}
 ${clipDistances ? "" : VSM_POLYGON_CLIP_WGSL}
@@ -226,7 +232,7 @@ fn vsm_resident_attribute(meshlet: u32, vertex: u32, slot: u32) -> vec4f {
   let cluster = resident_cluster_read(&source_heap, header.descriptor_slot);
   let transform = eengine_instance_current_object_to_world(instance.source);
   let determinant = sign(instance.normal_x.w);
-  ${attributes.world < 0 ? "" : `if (slot == ${attributes.world}u) { return transform * vec4f(resident_position(cluster, vertex), 1.0); }`}
+  ${attributes.world < 0 ? "" : `if (slot == ${attributes.world}u) { return vec4f(vsm_world_vertex(meshlet, vertex), 1.0); }`}
   ${attributes.normal < 0 ? "" : `if (slot == ${attributes.normal}u) { return vec4f(mat3x3f(instance.normal_x.xyz, instance.normal_y, instance.normal_z.xyz) * determinant * resident_normal(cluster, vertex), 0.0); }`}
   ${attributes.tangent < 0 ? "" : `if (slot == ${attributes.tangent}u) { let tangent = resident_tangent(cluster, vertex); return vec4f((transform * vec4f(tangent.xyz, 0.0)).xyz, tangent.w * determinant); }`}
   ${attributes.uv01 < 0 ? "" : `if (slot == ${attributes.uv01}u) { return vec4f(resident_uv(cluster, vertex, 0u), resident_uv(cluster, vertex, 1u)); }`}
@@ -310,7 +316,8 @@ fn native_visibility_fragment(fragment: Fragment) {
         read(4, program ? 3 : 1),
         uniform(5, program ? 3 : 1, VSM_PROJECTION_CONSTANT_BYTES),
         uniform(6, 1, 16),
-        ...[7, 8, 9, 10, 11, 12].map((binding) => read(binding, program ? 3 : 1))
+        ...[7, 8, 9, 10, 11, 12].map((binding) => read(binding, program ? 3 : 1)),
+        ...(windEnabled ? foliageWindConsumerLayoutEntries(13, 14, 15, program ? 3 : 1) : [])
       ],
       program
         ? [read(0, 2), read(1, 2), uniform(2, 2, Math.max(1, program.inputCount) * 16), uniform(3, 2, 80)]

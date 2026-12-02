@@ -11,7 +11,10 @@ export const VSM_PAGE_FLAGS = Object.freeze({
   allocated: 1 << 0,
   dirty: 1 << 1,
   inFlight: 1 << 2,
-  generationValid: 1 << 3
+  generationValid: 1 << 3,
+  coarse: 1 << 4,
+  dynamicOnly: 1 << 5,
+  staticCached: 1 << 6
 } as const);
 
 export interface VsmPageEntry {

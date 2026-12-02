@@ -1,6 +1,7 @@
 import { VSM_MAX_CLIP_LEVELS } from "../../gpu/GpuVsmProjectionAbi.js";
 import { VSM_SAMPLING_TYPES_WGSL } from "./vsm_sampling.js";
 import { VSM_SPATIAL_FLAGS_WGSL } from "./vsm_spatial_coverage.js";
+import { VSM_PAGE_FLAG_DYNAMIC_ONLY, VSM_PAGE_FLAG_STATIC_CACHED } from "./vsm_foliage_wpo.js";
 
 /** Initialize the complete domain once; atomic mutation words maintain the
  * persistent 16B descriptors after raster/content commit. Window rejection is
@@ -49,7 +50,11 @@ fn vsm_publish_descriptor(index: u32) {
       } else if (entry.mip != mip || !vsm_key_matches(entry, world, constants.identity) ||
           !vsm_page_is_current(entry, constants.control.y)) {
         result.status = VSM_QUERY_STALE;
-      } else if ((entry.flags & 6u) != 0u) {
+      } else if (
+          (entry.flags & 6u) != 0u &&
+          (entry.flags & ${VSM_PAGE_FLAG_DYNAMIC_ONLY | VSM_PAGE_FLAG_STATIC_CACHED}u) !=
+            ${VSM_PAGE_FLAG_DYNAMIC_ONLY | VSM_PAGE_FLAG_STATIC_CACHED}u
+        ) {
         result.status = VSM_QUERY_DIRTY;
       }
     }

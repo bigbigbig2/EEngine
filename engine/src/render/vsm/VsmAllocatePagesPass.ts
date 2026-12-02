@@ -11,6 +11,10 @@ import { VSM_ADMISSION_WGSL } from "../../shaders/vsm/vsm_admission.js";
 import type { VsmAllocationFrame } from "./VsmResidency.js";
 import type { VsmResources, VsmBufferKey } from "./VsmResources.js";
 import type { VsmDirectionalFrameConstants } from "./VsmProjection.js";
+import {
+  resolveVsmEffectivePageBudget,
+  type VsmFoliageWpoFrame
+} from "../../shaders/vsm/vsm_foliage_wpo.js";
 
 export interface VsmAllocatePagesInputs {
   /** The receiver-produced complete request bitset, before compaction. */
@@ -21,6 +25,7 @@ export interface VsmAllocatePagesInputs {
   readonly frameSerial: number;
   readonly contentVersion: ResourceId;
   readonly frame: VsmDirectionalFrameConstants;
+  readonly wpo?: VsmFoliageWpoFrame;
 }
 
 type Stage =
@@ -65,7 +70,11 @@ export function packVsmResidencyConstants(input: VsmAllocatePagesInputs): ArrayB
     input.frame.projectionEpoch,
     input.frame.namespace,
     profile.coarseReservedSlots,
-    input.frame.settings?.dirtyPageBudget ?? 64
+    resolveVsmEffectivePageBudget(
+      profile.residentSlots,
+      input.frame.settings?.dirtyPageBudget ?? 64,
+      Boolean(input.wpo?.enabled && input.wpo?.separateStaticDynamic)
+    )
   ]);
   const floats = new Float32Array(data);
   for (let level = 0; level < profile.clipLevels; level++) {

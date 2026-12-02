@@ -84,6 +84,8 @@ export type SceneFrameBindings = Readonly<{
   vsmFrame: VsmDirectionalFrameConstants | null;
   /** CPU lifecycle facts consumed by the graph-local VSM invalidation pass. */
   vsmGeneration: VsmGenerationState;
+  /** M4 foliage WPO distance cutoff and static/dynamic page caching state. */
+  vsmWpo?: import("../../shaders/vsm/vsm_foliage_wpo.js").VsmFoliageWpoFrame;
   vsmFirstView: boolean;
   vsmAccumulateViews: boolean;
   finalizeVirtualTexture: boolean;

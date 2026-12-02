@@ -3,6 +3,7 @@ import { PreparedComputePipeline } from "../gpu/PreparedPipeline.js";
 import type { ViewGeometryExecution } from "./ViewGeometryExecution.js";
 import { SHADOW_BOUNDS_HEADER_BYTES, SHADOW_BOUNDS_STRIDE } from "../gpu/GpuShadowBoundsAbi.js";
 import { SHADOW_MESHLET_BOUNDS_WGSL } from "../shaders/shadow_meshlet_bounds.js";
+import { VSM_WPO_INACTIVE_FRAME, type VsmFoliageWpoFrame } from "../shaders/vsm/vsm_foliage_wpo.js";
 import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import type { ResourceAccounting, ResourceHandle } from "../gpu/ResourceAccounting.js";
 
@@ -82,7 +83,7 @@ export class ShadowMeshletBounds {
   private readonly dispatchGroups = new Map<GPUBuffer, GPUBindGroup>();
   private readonly handles: ResourceHandle[] = [];
   private destroyed = false;
-  private readonly values = new Float32Array(20);
+  private readonly values = new Float32Array(28);
 
   constructor(
     private readonly device: GPUDevice,
@@ -101,7 +102,7 @@ export class ShadowMeshletBounds {
     });
     this.constants = device.createBuffer({
       label: "Shadow Geometry/bounds constants",
-      size: 80,
+      size: 112,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
     });
     this.dispatch = device.createBuffer({
@@ -143,7 +144,12 @@ export class ShadowMeshletBounds {
     void device.lost.then(() => this.destroy());
   }
 
-  encode(command: GPUCommandContext, lightView: ArrayLike<number>, allocation: GPUBuffer): void {
+  encode(
+    command: GPUCommandContext,
+    lightView: ArrayLike<number>,
+    allocation: GPUBuffer,
+    wpo: VsmFoliageWpoFrame = VSM_WPO_INACTIVE_FRAME
+  ): void {
     let dispatchGroup = this.dispatchGroups.get(allocation);
     if (!dispatchGroup) {
       dispatchGroup = this.device.createBindGroup({
@@ -157,7 +163,17 @@ export class ShadowMeshletBounds {
       this.dispatchGroups.set(allocation, dispatchGroup);
     }
     this.values.set(lightView, 0);
-    command.writeBuffer(this.constants, 0, this.values.buffer, 0, 80);
+    this.values.set(
+      wpo.enabled ? [wpo.origin[0], wpo.origin[1], wpo.origin[2], wpo.disableDistance] : [0, 0, 0, 0],
+      20
+    );
+    this.values.set(
+      wpo.enabled
+        ? [wpo.separateStaticDynamic ? 1 : 0, wpo.fadeRatio, wpo.maxDisplacement, 0]
+        : [0, wpo.fadeRatio, 0, 0],
+      24
+    );
+    command.writeBuffer(this.constants, 0, this.values.buffer, 0, 112);
     const begin = beginNativeComputePass(command, 127, { label: "Shadow Geometry/prepare bounds" });
     begin.setPipeline(this.begin.requirePrepared());
     begin.setBindGroup(0, this.group);

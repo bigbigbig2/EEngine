@@ -3,6 +3,9 @@ import {
   VSM_DIMENSIONS_WORD,
   VSM_CONTROL_WORD,
   VSM_PARAMETERS_WORD,
+  VSM_DEPTH_RANGE_BYTE_OFFSET,
+  VSM_IDENTITY_BYTE_OFFSET,
+  VSM_FOOTPRINT_WORD,
   VSM_PROJECTION_CONSTANT_BYTES as VSM_ABI_BYTES
 } from "../../gpu/GpuVsmProjectionAbi.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
@@ -12,12 +15,14 @@ import { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import {
   VSM_DEPTH_BOUNDS_WGSL,
   VSM_CASTER_SNAPSHOT_BYTES,
+  VSM_CASTER_BOUNDS_CONSTANT_BYTES,
   VSM_CASTER_DAMAGE_RECORD_BYTES,
   VSM_CASTER_DAMAGE_HEADER_BYTES,
   VSM_RESIDENCY_INFLUENCE_WORDS
 } from "../../shaders/vsm/vsm_depth_bounds.js";
 import { VSM_CASTER_INVALIDATION_WGSL } from "../../shaders/vsm/vsm_caster_invalidation.js";
 import { VSM_SPATIAL_COVERAGE_WGSL } from "../../shaders/vsm/vsm_spatial_coverage.js";
+import { VSM_WPO_INACTIVE_FRAME, type VsmFoliageWpoFrame } from "../../shaders/vsm/vsm_foliage_wpo.js";
 import { GeometryPageStreamingRuntimeV1 } from "../../gpu/GeometryPageStreamingRuntime.js";
 import type { VirtualGeometryResidency } from "../../gpu/VirtualGeometryResidency.js";
 import type { VsmResources } from "./VsmResources.js";
@@ -72,7 +77,7 @@ export class VsmDepthBoundsPass {
   constructor(private readonly device: GPUDevice) {
     this.constants = device.createBuffer({
       label: "VSM/depth bounds constants",
-      size: 96,
+      size: VSM_CASTER_BOUNDS_CONSTANT_BYTES,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
     });
     this.scratch = device.createBuffer({
@@ -340,6 +345,7 @@ export class VsmDepthBoundsPass {
       contentVersion: ResourceId;
       firstView?: boolean;
       deferReceiverDepth?: boolean;
+      wpo?: VsmFoliageWpoFrame;
     }
   ): { depthRange: ResourceId; contentVersion: ResourceId } {
     const activeSlots = input.activeSlots;
@@ -373,9 +379,13 @@ export class VsmDepthBoundsPass {
       const deferral = data.deferReceiverDepth && (data.frame.settings?.debugView ?? "none") === "none"
         ? filter === "point" ? 1 : filter === "stable-pcf" && data.resources.capabilities.border >= 4 ? 2 : 0
         : 0;
-      const spatialKey = `${data.frame.namespace}/${data.frame.projectionEpoch}/${data.frame.settings?.lightSize ?? 1}/${deferral}/${data.frame.clipOriginExtent.flat().join(",")}`;
+      const wpo = data.wpo ?? VSM_WPO_INACTIVE_FRAME;
+      const wpoSpatialKey = wpo.enabled
+        ? `${wpo.origin[0].toFixed(2)},${wpo.origin[1].toFixed(2)},${wpo.origin[2].toFixed(2)}/${wpo.disableDistance}/${wpo.maxDisplacement}`
+        : "off";
+      const spatialKey = `${data.frame.namespace}/${data.frame.projectionEpoch}/${data.frame.settings?.lightSize ?? 1}/${deferral}/${wpoSpatialKey}/${data.frame.clipOriginExtent.flat().join(",")}`;
       const spatialChanged = spatialKey !== this.submittedSpatialKey || data.state.rebuildDepthRange || data.state.pageQuantumChanged ||
-        remap !== undefined;
+        data.state.wpoConfigChanged || remap !== undefined;
       if (!data.state.rebuildDepth && !spatialChanged) {
         (context.encoder as GPUCommandContext).diagnostics?.counterNotApplicable(
           "vsmDirtyPagesInvalidated",
@@ -386,9 +396,11 @@ export class VsmDepthBoundsPass {
       const command = context.encoder as GPUCommandContext;
       const workCount = remap?.workCount ?? data.instanceCount;
       const groups = Math.max(1, Math.ceil(workCount / 64));
-      const packed = new ArrayBuffer(96);
-      new Float32Array(packed).set(data.frame.lightView);
-      new Uint32Array(packed).set(
+      const packed = new ArrayBuffer(VSM_CASTER_BOUNDS_CONSTANT_BYTES);
+      const packedFloats = new Float32Array(packed);
+      const packedWords = new Uint32Array(packed);
+      packedFloats.set(data.frame.lightView);
+      packedWords.set(
         [
           workCount,
           data.instanceCount,
@@ -398,11 +410,23 @@ export class VsmDepthBoundsPass {
         16
       );
       const rebuildRange = data.state.rebuildDepthRange || remap !== undefined;
-      new Uint32Array(packed).set(
+      packedWords.set(
         [Number(data.state.invalidateMask), this.sourceHeaderCount, Number(rebuildRange), Number(remap !== undefined)],
         20
       );
-      command.writeBuffer(this.constants, 0, packed, 0, 96);
+      packedFloats.set(
+        wpo.enabled
+          ? [wpo.origin[0], wpo.origin[1], wpo.origin[2], wpo.disableDistance]
+          : [0, 0, 0, 0],
+        24
+      );
+      packedFloats.set(
+        wpo.enabled
+          ? [wpo.maxDisplacement, wpo.fadeRatio, wpo.separateStaticDynamic ? 1 : 0, wpo.windTicked ? 1 : 0]
+          : [0, wpo.fadeRatio, wpo.separateStaticDynamic ? 1 : 0, 0],
+        28
+      );
+      command.writeBuffer(this.constants, 0, packed, 0, VSM_CASTER_BOUNDS_CONSTANT_BYTES);
       if (this.sourceUploadRevision !== this.submittedUploadRevision) {
         const revision = this.sourceUploadRevision;
         const uploadChanges = (buffer: GPUBuffer, current: Uint32Array, submitted: Uint32Array) => {
@@ -477,20 +501,34 @@ export class VsmDepthBoundsPass {
       }
       const projection = packVsmProjection(data.frame);
       const caps = data.resources.capabilities;
-      new Uint32Array(projection).set(
+      const projectionWords = new Uint32Array(projection);
+      projectionWords.set(
         [caps.virtualPagesPerAxis, caps.atlasPagesPerAxis, caps.pageSize, caps.border],
         VSM_DIMENSIONS_WORD
       );
-      new Uint32Array(projection).set(
+      projectionWords.set(
         [data.frame.generation, caps.residentSlots, data.state.frameSerial, deferral],
         VSM_CONTROL_WORD
       );
+      projectionWords[VSM_IDENTITY_BYTE_OFFSET / 4 + 2] = wpo.separateStaticDynamic ? 1 : 0;
       command.writeBuffer(this.dirtyConstants, 0, projection, 0, projection.byteLength);
       if (spatialChanged) {
         const spatialConstants = packVsmProjection(data.frame);
-        new Uint32Array(spatialConstants).set([caps.virtualPagesPerAxis, 0, caps.pageSize, caps.border], VSM_DIMENSIONS_WORD);
-        new Uint32Array(spatialConstants).set([caps.clipLevels, data.instanceCount, Number(deferral !== 0), 0], VSM_CONTROL_WORD);
-        new Float32Array(spatialConstants)[VSM_PARAMETERS_WORD + 3] = data.frame.settings?.lightSize ?? 1;
+        const spatialWords = new Uint32Array(spatialConstants);
+        const spatialFloats = new Float32Array(spatialConstants);
+        spatialWords.set([caps.virtualPagesPerAxis, 0, caps.pageSize, caps.border], VSM_DIMENSIONS_WORD);
+        spatialWords.set([caps.clipLevels, data.instanceCount, Number(deferral !== 0), 0], VSM_CONTROL_WORD);
+        spatialFloats[VSM_PARAMETERS_WORD + 3] = data.frame.settings?.lightSize ?? 1;
+        spatialFloats.set(
+          wpo.enabled
+            ? [wpo.origin[0], wpo.origin[1], wpo.origin[2], wpo.disableDistance]
+            : [0, 0, 0, 0],
+          VSM_FOOTPRINT_WORD
+        );
+        spatialFloats.set(
+          wpo.enabled ? [wpo.maxDisplacement, wpo.fadeRatio, 0, 0] : [0, wpo.fadeRatio, 0, 0],
+          VSM_DEPTH_RANGE_BYTE_OFFSET / 4
+        );
         const uniform = command.allocateTransientBuffer(GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, spatialConstants.byteLength);
         command.writeBuffer(uniform, 0, spatialConstants, 0, spatialConstants.byteLength);
         const coverage = resolved.get(spatial) as GPUBuffer;

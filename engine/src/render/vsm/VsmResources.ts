@@ -53,8 +53,13 @@ export interface VsmDiagnostics {
     incidencesByteOffset: number;
     incidenceHighByteOffset: number;
     completedChunksByteOffset: number;
+    staticDirtyPagesByteOffset: number;
+    dynamicOnlyPagesByteOffset: number;
+    staticTrianglesByteOffset: number;
+    dynamicTrianglesByteOffset: number;
   }>;
   readonly atlasPixels: number;
+  readonly staticAtlasBytes: number;
   readonly samplingFallback: null;
   readonly overflowMask: null;
   readonly admission: Readonly<{
@@ -71,6 +76,8 @@ export class VsmResources {
   readonly profile: VsmCapabilities["profile"];
   readonly atlasDepth: GPUTexture | null;
   readonly atlasDepthView: GPUTextureView | null;
+  private _staticAtlasDepth: GPUTexture | null = null;
+  private _staticAtlasDepthView: GPUTextureView | null = null;
   private readonly buffers = new Map<VsmBufferKey, GPUBuffer>();
   private destroyed = false;
   private readonly demandReuse = new WeakMap<object, boolean>();
@@ -231,6 +238,37 @@ export class VsmResources {
     return new VsmResources(device, capabilities);
   }
 
+  get staticAtlasDepth(): GPUTexture | null {
+    return this._staticAtlasDepth;
+  }
+
+  get staticAtlasDepthView(): GPUTextureView | null {
+    return this._staticAtlasDepthView;
+  }
+
+  /** Lazily allocate the static-layer backing depth atlas only when dynamic
+   * WPO casters activate separate static/dynamic VSM caching (0 B on static scenes). */
+  ensureStaticAtlas(): { readonly texture: GPUTexture; readonly view: GPUTextureView } {
+    if (this.destroyed || this.profile === "shadow-disabled" || !this.atlasDepth) {
+      throw new Error("VSM static depth atlas is unavailable for this profile");
+    }
+    if (!this._staticAtlasDepth || !this._staticAtlasDepthView) {
+      this._staticAtlasDepth = this.device.createTexture({
+        label: `VSM/${this.capabilities.profile}/static-depth-atlas`,
+        size: {
+          width: this.capabilities.atlasDimension,
+          height: this.capabilities.atlasDimension,
+          depthOrArrayLayers: 1
+        },
+        dimension: "2d",
+        format: "depth32float",
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING
+      });
+      this._staticAtlasDepthView = this._staticAtlasDepth.createView({ dimension: "2d", aspect: "all" });
+    }
+    return { texture: this._staticAtlasDepth, view: this._staticAtlasDepthView };
+  }
+
   get depthRange(): GPUBuffer | null {
     return this.getBuffer("depthRange");
   }
@@ -321,9 +359,16 @@ export class VsmResources {
         trianglesByteOffset: 32,
         incidencesByteOffset: 36,
         incidenceHighByteOffset: 44,
-        completedChunksByteOffset: 8
+        completedChunksByteOffset: 8,
+        staticDirtyPagesByteOffset: 56,
+        dynamicOnlyPagesByteOffset: 60,
+        staticTrianglesByteOffset: 64,
+        dynamicTrianglesByteOffset: 68
       }),
       atlasPixels: this.atlasDepth.width * this.atlasDepth.height,
+      staticAtlasBytes: this._staticAtlasDepth
+        ? this._staticAtlasDepth.width * this._staticAtlasDepth.height * 4
+        : 0,
       samplingFallback: null,
       overflowMask: null,
       admission: Object.freeze({
@@ -375,6 +420,9 @@ export class VsmResources {
     if (this.destroyed) return;
     this.destroyed = true;
     this.atlasDepth?.destroy();
+    this._staticAtlasDepth?.destroy();
+    this._staticAtlasDepth = null;
+    this._staticAtlasDepthView = null;
     for (const buffer of this.buffers.values()) buffer.destroy();
     this.buffers.clear();
   }

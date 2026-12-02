@@ -7,6 +7,7 @@ import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import { VSM_VIRTUAL_PAGES_PER_AXIS } from "./VsmCapabilities.js";
+import { VSM_WPO_INACTIVE_FRAME, type VsmFoliageWpoFrame } from "../../shaders/vsm/vsm_foliage_wpo.js";
 
 const pipelines = new WeakMap<GPUDevice, PreparedComputePipeline>();
 function pipeline(device: GPUDevice): PreparedComputePipeline {
@@ -49,7 +50,7 @@ export class ShadowDirtyDomain {
     try {
       this.constants = device.createBuffer({
         label: "VSM/selected dirty hierarchy constants",
-        size: 336,
+        size: 368,
         usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
       });
     } catch (error) {
@@ -69,14 +70,33 @@ export class ShadowDirtyDomain {
     }
   }
 
-  encode(command: GPUCommandContext, frame: VsmDirectionalFrameConstants, allocation: GPUBuffer): void {
+  encode(
+    command: GPUCommandContext,
+    frame: VsmDirectionalFrameConstants,
+    allocation: GPUBuffer,
+    wpo: VsmFoliageWpoFrame = VSM_WPO_INACTIVE_FRAME
+  ): void {
     if (this.destroyed) {
       throw new Error("Selected dirty domain is destroyed");
     }
     const bytes = packVsmProjection(frame);
-    new Uint32Array(bytes).set([0, VSM_VIRTUAL_PAGES_PER_AXIS, 0, 0], 80);
-    command.writeBuffer(this.constants, 0, bytes, 0, 336);
-    command.copyBufferToBuffer(this.constants, 0, this.buffer, 0, 320);
+    const words = new Uint32Array(bytes);
+    const floats = new Float32Array(bytes);
+    words.set([0, VSM_VIRTUAL_PAGES_PER_AXIS, 0, 0], 80);
+    floats.set(
+      wpo.enabled
+        ? [wpo.origin[0], wpo.origin[1], wpo.origin[2], wpo.disableDistance]
+        : [0, 0, 0, 0],
+      84
+    );
+    floats.set(
+      wpo.enabled
+        ? [wpo.separateStaticDynamic ? 1 : 0, wpo.fadeRatio, wpo.maxDisplacement, 0]
+        : [0, wpo.fadeRatio, 0, 0],
+      88
+    );
+    command.writeBuffer(this.constants, 0, bytes, 0, 368);
+    command.copyBufferToBuffer(this.constants, 0, this.buffer, 0, 368);
     command.clearBuffer(this.buffer, VSM_SHADOW_DOMAIN_HEADER_BYTES);
     const program = pipeline(this.device).requirePrepared();
     let group = this.groups.get(allocation);

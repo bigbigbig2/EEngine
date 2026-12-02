@@ -137,7 +137,7 @@ export class ShadowGeometryWork {
     const generation =
       sharedGeneration >= 1 && sharedGeneration < 0xffffffff ? sharedGeneration : ++this.generation;
     const frame = job.shadowFrame;
-    prepared.dirty.encode(command, frame, allocation);
+    prepared.dirty.encode(command, frame, allocation, job.shadowWpo);
     // LOD error is measured per selected VSM page (hierarchyShadowLodWgsl,
     // keyed by the shadow-domain flag); the view's orthographic size is unused.
     const view = shadowGeometryView(frame);

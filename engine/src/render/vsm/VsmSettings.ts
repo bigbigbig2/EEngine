@@ -1,4 +1,8 @@
 import { VSM_FILTER_MODES, type VsmFilterMode } from "../../gpu/GpuVsmFilterAbi.js";
+import {
+  VSM_WPO_DEFAULT_DISABLE_DISTANCE,
+  VSM_WPO_MAX_DISABLE_DISTANCE
+} from "../../shaders/vsm/vsm_foliage_wpo.js";
 export type { VsmFilterMode } from "../../gpu/GpuVsmFilterAbi.js";
 
 export const VSM_DEBUG_VIEWS = { none: 0, visibility: 1, "clip-level": 2, "page-state": 3 } as const;
@@ -29,6 +33,13 @@ export interface VsmSettings {
   /** Bounded complete shadow pages selected for raster work per frame.
    * Prevents unbounded GPU rebuild storms while streaming geometry. */
   readonly dirtyPageBudget: number;
+  /** World-space distance from the camera beyond which WindAnimated casters
+   * disable VSM WPO displacement and stay 100% rigid/cached (0 disables VSM WPO). */
+  readonly wpoDisableDistance: number;
+  /** Lazily maintain a separate static depth atlas layer when dynamic WPO
+   * casters are active so static terrain/buildings are never re-rasterized on
+   * dynamic-only wind frames. */
+  readonly separateStaticDynamicCache: boolean;
 }
 
 export const VSM_DEFAULT_SETTINGS: Readonly<VsmSettings> = Object.freeze({
@@ -42,7 +53,9 @@ export const VSM_DEFAULT_SETTINGS: Readonly<VsmSettings> = Object.freeze({
   clipTransitionRatio: 0.16,
   debugView: "none",
   shadowLodErrorTexels: 1,
-  dirtyPageBudget: 64
+  dirtyPageBudget: 64,
+  wpoDisableDistance: VSM_WPO_DEFAULT_DISABLE_DISTANCE,
+  separateStaticDynamicCache: true
 });
 
 /** Return the active filter profile. */
@@ -104,6 +117,16 @@ export function resolveVsmSettings(current: VsmSettings, patch: Partial<VsmSetti
   }
   if (!Number.isInteger(next.dirtyPageBudget) || next.dirtyPageBudget < 1 || next.dirtyPageBudget > 2048) {
     throw new RangeError("VSM dirtyPageBudget must be an integer in [1, 2048]");
+  }
+  if (
+    !Number.isFinite(next.wpoDisableDistance) ||
+    next.wpoDisableDistance < 0 ||
+    next.wpoDisableDistance > VSM_WPO_MAX_DISABLE_DISTANCE
+  ) {
+    throw new RangeError(`VSM wpoDisableDistance must be finite in [0, ${VSM_WPO_MAX_DISABLE_DISTANCE}]`);
+  }
+  if (typeof next.separateStaticDynamicCache !== "boolean") {
+    throw new RangeError("VSM separateStaticDynamicCache must be a boolean");
   }
   return Object.freeze(next);
 }

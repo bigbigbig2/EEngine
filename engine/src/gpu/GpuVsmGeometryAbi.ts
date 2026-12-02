@@ -6,6 +6,10 @@ export const VSM_SOURCE_TRIANGLES = 128;
 export const VSM_SOURCE_MESHLET_WORDS = 10;
 export const VSM_RASTER_STATUS_BYTES = 256;
 export const VSM_RASTER_STATUS_LIVE_BYTES = 48;
+export const VSM_RASTER_STATUS_STATIC_DIRTY_PAGES_OFFSET = 56;
+export const VSM_RASTER_STATUS_DYNAMIC_ONLY_PAGES_OFFSET = 60;
+export const VSM_RASTER_STATUS_STATIC_TRIANGLES_OFFSET = 64;
+export const VSM_RASTER_STATUS_DYNAMIC_TRIANGLES_OFFSET = 68;
 export const VSM_CHUNK_SETTINGS_BYTES = 64;
 export const VSM_RASTER_STATUS_WGSL = /* wgsl */ `
 struct VsmRasterStatus {
@@ -23,6 +27,10 @@ struct VsmRasterStatus {
   incidence_high: atomic<u32>,
   candidate_incidences: atomic<u32>,
   candidate_high: atomic<u32>,
+  static_dirty_pages: u32,
+  dynamic_only_pages: u32,
+  static_triangles: atomic<u32>,
+  dynamic_triangles: atomic<u32>,
 }
 `;
 export const VSM_RASTER_COMPLETION_WGSL = VSM_RASTER_STATUS_WGSL.replaceAll("atomic<u32>", "u32");

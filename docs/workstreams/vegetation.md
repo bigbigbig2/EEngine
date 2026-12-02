@@ -32,8 +32,9 @@ verifies:
   - **模块 A**（`ad7efeb3`）：通用底层几何前置剔除 + GPU 直接 $O(N_{\text{visible}})$ 种子发射 + VSM 0 脏页短路。
   - **M1**（`60fc3918`，G1–G7 全绿）：Filament `41f996de8f` 直光/IBL 次表面散射 + WickedEngine `0c97cfcd` 双帧全局风场 + 保守剔除 + 全 4 几何消费者同步 + 双帧精确运动向量 + 非植被 V5 零税。
   - **M2**（`e73bdb65`，M2-G1–G7 全绿）：通道 A 宏观树远景 Octahedral Impostor（Visibility-Buffer `r32uint` + 1× Deferred Shade），万棵树 1080p 混合 P50 **`0.590 ms`**，Bistro `+0.000 ms`。
-  - **M3（已完成 · M3-G1–G7 全绿）**：通道 B 程序化 GPU 地被散射（独立 24 B/实例有界缓冲不进 `GpuScene`，Scope `332/333/335` 硬件 Early-Z Visibility + 1× Deferred Shade）+ Sony/Bend Studio 波前屏幕空间接触阴影（Scope `334`，1080p P50 **`0.197 ms`**），215k 草叶起伏丘陵 `1.376 ms` / 4 km² 滑窗 **`0.721 ms`**（~146 FPS），运动向量 P95 `0.0014 px`，Bistro `+0.000 ms` 零税。
-- **当前推进**：按用户 `/goal` 授权进入 **M4（VSM 静动分离缓存 + WPO Disable Distance）**：先逐行核读 `Sunset-Flock/Timberdoodle`（`4ab9446c`）与本仓 `engine/src/render/vsm/`、`engine/src/shaders/vsm/` 源码并定稿 M4 详细设计与验收卡，无误后开工。
+  - **M3**（`0ec14767`，M3-G1–G7 全绿）：通道 B 程序化 GPU 地被散射（独立 24 B/实例有界缓冲不进 `GpuScene`，Scope `332/333/335` 硬件 Early-Z Visibility + 1× Deferred Shade）+ Sony/Bend Studio 波前屏幕空间接触阴影（Scope `334`，1080p P50 **`0.197 ms`**），215k 草叶起伏丘陵 `1.376 ms` / 4 km² 滑窗 **`0.721 ms`**（~146 FPS），运动向量 P95 `0.0014 px`，Bistro `+0.000 ms` 零税。
+  - **M4**（M4-G1–G7 全绿，提交哈希见 M5 开卡回填）：VSM 静动分离页缓存（反向编码 `DYNAMIC_ONLY (32u)` / `STATIC_CACHED (64u)`、双金字塔 `ShadowDirtyDomain`、惰性 `staticAtlasDepth`、Scope `336` 静态光栅 + `restore_static_page`）+ UE 5.3+ 风格 WPO Disable Distance（默认 `35 m`，`1 m` 死区滞回）；1080p 千棵风动林相对无截断方案脏页 **`-74.3%`**、VSM 总耗时 `7.406 → 0.721 ms`（**10.27× 提速**）、光栅 `6.619 → 0.328 ms`（**20.2× 提速**）、整帧 `16.42 → 8.61 ms`（**116 FPS**），既有 6 项 GPU 回归全绿、Bistro Scopes `328–336` 全 `null`（`staticAtlasBytes = 0 B`）。
+- **当前推进**：M1–M4 共享底座与双通道全部闭合，准备进入收官模块 **M5（原版 `polyhaven_pine_fir_forest.blend` 1080p 综合标杆验收 + 退役死链清理）**。
 - **已退役路线**：原百万零件平铺与 OEGPACK 7 `AssemblyDag` 设计已归档至 [历史设计](../history/design/eengine-vegetation-instance-hierarchy-2026-11.md)，不再施工；原版松林仅作 M5 外部通用标杆素材。
 
 ---
@@ -47,9 +48,9 @@ verifies:
 | **A（已完成）** | 引擎通用几何前置剔除 + GPU 直接种子发射 + VSM 0 脏页短路与斜率收紧 | 70/70 点名 Node + 8/8 实机 GPU Oracle | [日志](vegetation-log.md) · Bistro 1080p 基线 `12.06 ms` | `ad7efeb3` |
 | **M1（已完成）** | 共享底座：Filament `41f996de8f` 双面次表面散射 + WickedEngine `0c97cfcd` 双帧风场 + 全 6 消费者同步 · [设计 §3](../design/eengine-vegetation-system-2026-12.md#3-下一模块m1的端到端闭环植被物理着色与全局双帧风场) | 见 [M1 集中验收](#集中验收)（G1–G7 全 PASS） | [性能页](../performance/vegetation.md) · 58/58 Node + 5/5 GPU Oracle + Bistro `+0.13 ms` | `60fc3918` |
 | **M2（已完成）** | 通道 A 宏观树远景 Octahedral Impostor 烘焙与 `cull_instances` 双轨分流（Visibility-Buffer + 1× Deferred Shade） · [设计 §6](../design/eengine-vegetation-system-2026-12.md#6-m2-详细设计通道-a-宏观树远景-octahedral-impostor) | 见 [M2 集中验收](#m2-集中验收)（M2-G1–G7 全 PASS） | [性能页](../performance/vegetation.md) · 39/39 Node + 4/4 GPU Oracle + 万棵树 `0.590 ms` + Bistro `+0.000 ms` | `e73bdb65` |
-| **M3（已完成）** | 通道 B 程序化 GPU 地被散射（独立 24 B/实例有界缓冲 + Visibility-Buffer 1× Deferred Shade）+ Bend SSS 波前屏幕接触阴影 · [设计 §7](../design/eengine-vegetation-system-2026-12.md#7-m3-详细设计通道-b-程序化-gpu-地被散射--bend-sss-屏幕接触阴影) | 见 [M3 集中验收](#m3-集中验收)（M3-G1–G7 全 PASS） | [性能页](../performance/vegetation.md) · 48/48 Node + 5/5 GPU Oracle + 215k 草叶 0.72–1.38 ms + Bend SSS 0.197 ms + Bistro +0.000 ms | 待填 |
-| **M4（当前卡）** | VSM 静动分离缓存 + WPO Disable Distance（防风吹爆页） · [设计 §8](../design/eengine-vegetation-system-2026-12.md#8-后续模块边界m4m5与待决问题) | 核读上游 `Timberdoodle` 与本地 VSM 源码开卡 | 核读上游中 | — |
-| **M5（后续边界）** | 原版 `polyhaven_pine_fir_forest.blend` 1080p 综合标杆验收 + 退役死链清理 · [设计 §8](../design/eengine-vegetation-system-2026-12.md#8-后续模块边界m4m5与待决问题) | M1–M4 闭合后开卡 | 未开工 | — |
+| **M3（已完成）** | 通道 B 程序化 GPU 地被散射（独立 24 B/实例有界缓冲 + Visibility-Buffer 1× Deferred Shade）+ Bend SSS 波前屏幕接触阴影 · [设计 §7](../design/eengine-vegetation-system-2026-12.md#7-m3-详细设计通道-b-程序化-gpu-地被散射--bend-sss-屏幕接触阴影) | 见 [M3 集中验收](#m3-集中验收)（M3-G1–G7 全 PASS） | [性能页](../performance/vegetation.md) · 48/48 Node + 5/5 GPU Oracle + 215k 草叶 0.72–1.38 ms + Bend SSS 0.197 ms + Bistro +0.000 ms | `0ec14767` |
+| **M4（已完成）** | VSM 静动分离缓存 + WPO Disable Distance（防风吹爆页） · [设计 §8](../design/eengine-vegetation-system-2026-12.md#8-m4-详细设计vsm-静动分离缓存--wpo-disable-distance) | 见 [M4 集中验收](#m4-集中验收)（M4-G1–G7 全 PASS） | [性能页](../performance/vegetation.md) · 35/35 Node + 7/7 GPU Oracle + 千林 VSM `7.41→0.72 ms`（10.27×）+ Bistro 零税 | 待回填 |
+| **M5（后续边界）** | 原版 `polyhaven_pine_fir_forest.blend` 1080p 综合标杆验收 + 退役死链清理 · [设计 §9](../design/eengine-vegetation-system-2026-12.md#9-后续模块边界m5) | M1–M4 闭合后开卡 | 未开工 | — |
 
 ---
 
@@ -194,6 +195,28 @@ verifies:
 
 ---
 
+### M4：VSM 静动分离缓存 + WPO Disable Distance
+
+- **整卡交付**：自上游 `Timberdoodle 4ab9446c` 与本地 VSM 源码核读及本卡定稿起连续完成：① 单源真值 `vsm_foliage_wpo.ts`（CPU + WGSL 统一 WPO 距离权重与平滑淡出 `[0.8·D_wpo, D_wpo]`）；② `VsmSettings` 扩展 `wpoDisableDistance`（默认 `35 m`）与 `separateStaticDynamicCache`（默认 `true`）及 `VsmGeneration` 事务性风相/死区 `wpoOrigin` 支持；③ `VsmDepthBoundsPass` + `vsm_depth_bounds` + `vsm_spatial_coverage` + `vsm_caster_invalidation` + `vsm_sampling_publication` 实现反向两比特静动页状态机（`DYNAMIC_ONLY = 32u`、`STATIC_CACHED = 64u`，分离模式动态预算 `256` + 预算外精页保留）与跨界/开关风精准单次静态损伤；④ `ShadowDirtyDomain` 双金字塔（Pyramid 0 全脏页 + Pyramid 1 仅 `(flags & 32u) == 0u` 静态脏页）+ `view_geometry_cull` / `view_geometry_selection` / `ShadowMeshletBounds` 静动分层剔除与风外扩；⑤ `VsmResources` 惰性 `staticAtlasDepth`（非风场景 0 B）+ `VsmAtlasRasterPass` / `VsmGeometryRaster` / `vsm_geometry` / `vsm_prepared_raster` / `vsm_page_commit` 落地静态层光栅（Scope `336`）、静态深度恢复（`always` / 多块 `greater` 结合律合并）与动态 WPO Bin（精确 M1 `foliage_wind_displace`）；⑥ 点名 Node 单测 + 新建实机 GPU Oracle `vsm-foliage-static-dynamic` + 1080p 风动森林三方 A/B 基准 + 全套 VSM/植被/Bistro 零税回归与文档收口。
+
+- **范围**：
+  - **新增**：`engine/src/shaders/vsm/vsm_foliage_wpo.ts`、`engine/tests/unit/vsm-foliage-wpo-distance.test.mjs`、`engine/tests/oracle/vsm-foliage-static-dynamic-gpu.mjs`。
+  - **修改**：`engine/src/devtools/NativeScopeCatalog.ts`（注册 Scope `336`）、`engine/src/render/vsm/{VsmSettings.ts, VsmResources.ts, VsmPageState.ts, VsmGeneration.ts, VsmDepthBoundsPass.ts, VsmAtlasRasterPass.ts, VsmGeometryRaster.ts, ShadowDirtyDomain.ts}`、`engine/src/shaders/vsm/{vsm_depth_bounds.ts, vsm_spatial_coverage.ts, vsm_caster_invalidation.ts, vsm_allocate_pages.ts, vsm_atlas_raster.ts, vsm_geometry.ts, vsm_prepared_raster.ts, vsm_page_commit.ts}`、`engine/src/shaders/{shadow_tile_domain.ts, shadow_meshlet_bounds.ts, view_geometry_cull.ts, view_geometry_selection.ts}`、`engine/src/render/{ShadowMeshletBounds.ts, ShadowGeometryWork.ts, ViewGeometryExecution.ts}`、`engine/src/gpu/{GpuVsmGeometryAbi.ts, GpuNativeMaterialScene.ts}`、`engine/src/render/program/FrameProgramLowering.ts`、`engine/src/render/pipeline/RendererCore.ts`、`engine/src/render/assets/vsm/NOTICE.txt`、`tools/gpu-oracle/registry.mjs`。
+
+#### M4 集中验收
+
+| 硬门槛 | 测量对象与汇总口径 | 判定入口 | 原始证据路径 |
+| :--- | :--- | :--- | :--- |
+| **M4-G1 · 编译与文档** | `tsc --noEmit`、`build:test`、`check-docs.mjs` 全部 0 错误 | 命令行 | 终端退出码 `0` |
+| **M4-G2 · 点名 Node 单测** | 新增 `vsm-foliage-wpo-distance`（权重单调性与 `>= D_wpo` 严格归零、平滑带、1m 死区滞回、页两比特状态迁移、`VsmSettings` 合法与越界拒绝、`VsmGeneration` Abort 回滚）+ 既有 `vsm-settings`、`vsm-sampling-publication`、`foliage-wind-abi`、`view-geometry-storage-limit` 100% PASS | `node tools/test-node.mjs --strict <点名清单>` | 终端逐项计数 |
+| **M4-G3 · 近景风动阴影同步与静态页零重绘** | ① 近景风动树（`dist < D_wpo`）投影地面阴影随风相位真实摆动（相邻相位影边界显著位移且与树冠同步）；② 同页共存的高模静态建筑/地面在第 1 帧缓存入 `staticAtlasDepth` 后，第 2+ 稳态吹风帧 **`static_dirty_pages == 0` 且 `static_triangles == 0`**，且静态建筑地面投影保持 100% 完整无破洞、无重影 | `vsm-foliage-static-dynamic` GPU Oracle | `.local/validation/m4-vsm-foliage-oracle/summary.json` + 截图 |
+| **M4-G4 · 远景 WPO 截断零爆页** | 置于 `dist >= D_wpo` 的风动树群在持续强风下：稳态帧 **`vsmDirtyPagesInvalidated == 0`、`dirty_count == 0`、`triangles == 0`**，阴影刚体锐利无闪烁 | `vsm-foliage-static-dynamic` GPU Oracle | `.local/validation/m4-vsm-foliage-oracle/summary.json` |
+| **M4-G5 · 生命周期与动态切换（停风/跨界/参数切换）** | ① 运行中停风（`speed = 0`）：回归刚体静姿后后续帧 `dirty_count == 0`、无残留歪影；② 相机推进使远树跨入 `< D_wpo` 再退回 `≥ D_wpo`：单次触发静态损伤（清 `DYNAMIC_ONLY`/`STATIC_CACHED`）更新 `staticAtlasDepth` 无双影鬼影；③ 动态调整 `wpoDisableDistance`（`35 → 0 → 35`）与 `separateStaticDynamicCache`（`true → false → true`）0 GPU 错误 | `vsm-foliage-static-dynamic` GPU Oracle | `.local/validation/m4-vsm-foliage-oracle/summary.json` |
+| **M4-G6 · 1080p 风动森林三方 A/B 性能基准** | 1080p 实机 1,000 棵风动树 + 静态高模建筑与起伏地形，串行对比：① 无截断全林吹风（`D_wpo = 512, sep = false`）；② 仅 WPO 截断（`D_wpo = 35, sep = false`）；③ 完整 M4（`D_wpo = 35, sep = true`）。证明完整 M4 相对无截断脏页数下降 **≥ 70%**、稳态静态三角形 **`0`**、VSM 总耗时大幅下降且 0 GPU 错误、截图目视锐利连贯 | `scratch/m4_vsm_foliage_perf.mjs` | `.local/validation/m4-vsm-foliage-perf/summary.json` + 截图 |
+| **M4-G7 · 既有 VSM/植被/Bistro 零税回归（V5）** | `vsm-local-invalidation`、`vsm-n3`、`foliage-shading-wind`、`foliage-impostor`、`foliage-ground-scatter`、`bend-sss-contact` 全绿；Bistro 1080p `nativeScopeSumMs` P50 增量 `≤ +0.15 ms`，Scope `336` 为 `null`，`staticAtlasDepth` 未分配（`0 B`），0 错误 | 串行 GPU 回归 + `bistro_verify.mjs` | `.local/validation/m4-bistro-regression/summary.json` |
+
+---
+
 ## 决策记录
 
 | 日期 | 模块 | 决定与理由 | 证据链接 |
@@ -203,11 +226,10 @@ verifies:
 | 2026-12-03 | M1 设计审计 | 逐行核读全部 5 处几何消费者源码与 `writing-technical-design` 模板，锁定 5 项关键架构决策：① 风参 `(windStrength, windFlutter)` 打包进全仓闲置的 `bounds_max.w`（零新增存储缓冲）；② 同步接入 `gi_view_receiver.ts`（守住 `0.0001` 深度校验）与 `opaque_directional_light.ts`；③ `apply_direct_physical_visible` 独立传 `visibility` 完整还原 Filament 着色半影；④ `(format.mask & 32u) == 0u` 无顶点色高度退化保根钉地；⑤ `GpuNativeMaterialScene` 自动扣除 `wind` 纹理槽守住 16 下限 | [设计 §2–§4](../design/eengine-vegetation-system-2026-12.md#2-现役与目标边界) |
 
 | 2026-12-03 | M2 实测升级 | 10,000 棵树 1080p 实测发现单遍前向 MRT 因 `frag_depth`+`discard` 禁用 Early-Z 产生 15–25× 过绘（`3.08 ms > 1.2 ms`），当场切换为 Visibility-Buffer `r32uint`（4 B/px，Scope `329`）+ 1× Deferred Compute Shade（Scope `331`），同时移除 `identity`/`response` 双 scratch 拷贝与 `RENDER_ATTACHMENT` 标志，总耗时降至 **`0.590 ms`**（5.2× 提速），关闭待决问题 #1 | [设计 §6](../design/eengine-vegetation-system-2026-12.md#6-m2-详细设计通道-a-宏观树远景-octahedral-impostor) · [性能页](../performance/vegetation.md) |
+| 2026-12-03 | M4 静动分离编码与预算 | ① 将 bit 5 反向编码为 `DYNAMIC_ONLY (32u)`（`0` = 静态脏页，`1` = 仅动态脏页且 `staticAtlasDepth` 有效），使非分离/既有场景严格保持 `flags == 11u/9u` 零回归且 `vsm_allocate_pages` 零改动；② 目视 `m4-vsm-wind-sway.png` 捕获单帧 `64` 页预算导致近树动态页回退 Mip 5 块状伪影，将分离模式动态预算提至 `256`（零静态几何开销）并在 `vsm_sampling_publication` 对预算外 `DYNAMIC_ONLY \| STATIC_CACHED` 页保留上一帧精页，截图彻底锐利且同页静态建筑 `staticShadowMeanDelta = 0.00000` | [设计 §8.2](../design/eengine-vegetation-system-2026-12.md#82-端到端数据流与两比特页状态机) · [性能页](../performance/vegetation.md) |
 
 ---
 
 ## 待验证问题
 
-> 仅保留仍会影响 M4 架构选型的真实开放问题；M2 开放问题 #1 与 M3 开放问题 #1（`GroundCoverSurface` 通用地表契约 + `groundCoverDepth` 不污染 VG HZB/XeGTAO）均已关闭。
-
-1. **M4（VSM 静动双层页策略）**：对宏观风动树是采用「静态缓存页 + 动态稀疏页合并」还是「近景 `< D_wpo` 强制动态页 + 远景 `≥ D_wpo` 关闭 VSM 风位移」？——需结合 M1 风动页失效率在 M4 核读 `Timberdoodle` 后决策。
+> 所有 M2、M3、M4 架构开放问题均已关闭（M4 已采用「WPO Disable Distance + 惰性双层静动页缓存」并保留单层档位做 1080p 三方实测对照）。待验证项仅剩 M5 原版 `polyhaven_pine_fir_forest.blend` 端到端 1080p 综合实测。
