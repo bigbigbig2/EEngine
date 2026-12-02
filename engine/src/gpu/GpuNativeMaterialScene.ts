@@ -8,11 +8,11 @@ import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import type { CompiledAppearanceGraph } from "../material/AppearanceGraphCompiler.js";
 import { appearanceCoatIsAbsent } from "../material/AppearanceGraphCompiler.js";
 import { standardAppearanceParameters } from "../material/AppearanceRuntimeInputs.js";
-import type { StandardMaterial } from "../material/StandardMaterial.js";
+import { isMaterialWindAnimated, type StandardMaterial } from "../material/StandardMaterial.js";
 import { observeNativeMaterial } from "../material/NativeMaterialMutation.js";
 import { DrawSide, TransparencyMode } from "../material/enums.js";
 import { materialCoverageMode } from "../material/CanonicalMaterial.js";
-import { NATIVE_MATERIAL_HASHED_ALPHA_FLAG } from "./NativePublicationAbi.js";
+import { NATIVE_MATERIAL_HASHED_ALPHA_FLAG, NATIVE_MATERIAL_WIND_FLAG } from "./NativePublicationAbi.js";
 import {
   lowerNativeMaterial,
   nativeMaterialDynamicInputs,
@@ -160,6 +160,7 @@ export class GpuNativeMaterialScene {
     masked: boolean;
     transparent: boolean;
     emissive: boolean;
+    wind: boolean;
   }>[];
   private readonly materialBindings: (MaterialBindingSnapshot | undefined)[] = [];
   private descriptors = new Map<
@@ -222,7 +223,8 @@ export class GpuNativeMaterialScene {
         unlit: material.is_unlit,
         masked: material.transparency_mode === TransparencyMode.AlphaTested,
         transparent: materialCoverageMode(material) === "transparent",
-        emissive: material.texture_emissive !== undefined
+        emissive: material.texture_emissive !== undefined,
+        wind: isMaterialWindAnimated(material)
       })
     );
     this.clouds = initialClouds;
@@ -810,7 +812,8 @@ export class GpuNativeMaterialScene {
         unlit: this.materialProfiles[sourceIndex]!.unlit,
         physicalSun: this.physicalSun && !this.materialProfiles[sourceIndex]!.unlit,
         forward: this.materialProfiles[sourceIndex]!.transparent,
-        clouds: this.clouds
+        clouds: this.clouds,
+        wind: this.materialProfiles[sourceIndex]!.wind
       });
       const providers = groups.reduce((sum, group) => sum + group.filter((entry) => entry.texture).length, 0);
       const productTextures = graph.productReads?.some((read) => read.field.constant === undefined) ? 1 : 0;
@@ -924,7 +927,8 @@ export class GpuNativeMaterialScene {
       data[constants.length + 1] =
         Number(this.materialProfiles[sourceIndex]!.masked) |
         (Number(this.materialProfiles[sourceIndex]!.emissive) << 1) |
-        (alphaHash ? NATIVE_MATERIAL_HASHED_ALPHA_FLAG : 0);
+        (alphaHash ? NATIVE_MATERIAL_HASHED_ALPHA_FLAG : 0) |
+        (this.materialProfiles[sourceIndex]!.wind ? NATIVE_MATERIAL_WIND_FLAG : 0);
       data.set(inputs, constants.length + 2);
       data.set(coverageConstants, mainLength);
       if (coverageInputs) data.set(coverageInputs, mainLength + coverageConstants.length);
@@ -971,7 +975,8 @@ export class GpuNativeMaterialScene {
           alphaCutoff: data[constants.length]!,
           ...(alphaHash ? { alphaHash } : {}),
           alphaMask: this.materialProfiles[sourceIndex]!.masked,
-          hasEmissiveTexture: this.materialProfiles[sourceIndex]!.emissive
+          hasEmissiveTexture: this.materialProfiles[sourceIndex]!.emissive,
+          wind: this.materialProfiles[sourceIndex]!.wind
         }
       });
     }
@@ -1043,7 +1048,7 @@ export class GpuNativeMaterialScene {
       routedSources.flatMap((source, index) =>
         this.materialProfiles[index]!.transparent
           ? []
-          : [`${source.program.key}/${source.bindingSet}/${this.materialProfiles[index]!.unlit}`]
+          : [`${source.program.key}/${source.bindingSet}/${this.materialProfiles[index]!.unlit}/${this.materialProfiles[index]!.wind}`]
       )
     );
     // One composed shader descriptor per exact code/layout/profile in this
@@ -1109,6 +1114,7 @@ export class GpuNativeMaterialScene {
         vsmFilter: this.vsmFilter,
         ambientOcclusion: bootstrap ? "off" : this.ambientOcclusion,
         physicalSun: this.physicalSun && !this.materialProfiles[index]!.unlit,
+        wind: this.materialProfiles[index]!.wind,
         costSlice: this.graphics.diagnosticExperiment.nativeCostSlice,
         ...(this.graphics.diagnosticExperiment.nativeVtProbe
           ? { vtProbe: this.graphics.diagnosticExperiment.nativeVtProbe }

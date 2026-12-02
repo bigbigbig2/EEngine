@@ -16,7 +16,11 @@ verifies:
 
 | 项 | 值 | 来源 |
 | --- | --- | --- |
-| Pine 全量作者实例 | 2,068,190（树零件 1,190,538 / 4,008 棵；地被 877,652） | `forest-cook-source-v2/source-assembly.json` |
+| Bistro 1080p 非植被零税基线（`ad7efeb3`，VSM 开、GI 关） | `nativeScopeSumMs` P50 **12.06 ms** / P95 **12.58 ms**；`surfaceScopeSumMs` P50 **7.60 ms**；scope 299 **0.983 ms**；0 错误 | `.local/validation/phase1-bistro-precull/summary.json` |
+| **M1 实测 · Bistro 1080p 零回归（V5）** | `nativeScopeSumMs` P50 **12.19 ms**（`+0.13 ms ≤ +0.15 ms` 门槛），`surfaceScopeSumMs` P50 **7.67 ms**（`+0.07 ms`），scope 299 **0.983 ms**（完全零税），scope 328 `GlobalWindField` **0 次派发**；0 错误 | `.local/validation/m1-bistro-regression/summary.json` |
+| **M1 实测 · 1080p 200 棵风动 SSS 树（VSM 开、GI 关）** | `GlobalWindField` 显存 **1.00 MiB**（`1,048,640 B`）；scope 328 P50 **0.000 ms** / P95 **0.066 ms**；scope 255 光栅 `0.131 → 0.131 ms`；scope 299 定向光 `0.655 → 0.655 ms`；scope 193 `NativeSurface`（双帧风动 + Filament 直光/IBL 次表面）`1.311 → 1.507 ms`（**`+0.196 ms ≤ 0.8 ms`**）；0 错误 | `.local/validation/m1-foliage-perf/summary.json` |
+| **M1 实测 · `foliage-shading-wind` 实机 GPU Oracle（G3–G6）** | Filament 逆光增益 **2.762×**（≥1.8×）、深影 **`[0,0,0]`**、IBL 增益 **1.445×**（≥1.15×）、零透射差 **0**；GI 强风探针覆盖 **100.0% → 100.0%**（掉率 **0.00%** ≤2%）；双帧运动向量：首帧 **`0.000000 px`**，稳态解析 P95 **`0.0111 px`**（刚体基线 26.28 px），90° 突变+2×风速 P95 **`0.0313 px`**（刚体基线 100.65 px），停风回静 P95 **`0.0196 px`**；无顶点色根部偏移 **`0.000 px`**，边缘摆入树 **8,502 px**，动态 patch 归位 **`0.000 px`** | `.local/validation/m1-foliage-oracle/summary.json` |
+| Pine 全量作者实例（历史参考） | 2,068,190（树零件 1,190,538 / 4,008 棵；地被 877,652） | `forest-cook-source-v2/source-assembly.json` |
 | 树原型三角 | 唯一零件 259 万；逐棵展开 6,134 万（约 24 倍） | 同上 |
 | 全量密林稳态 | 600 s 内不收敛；光视图每帧访问约 1,230 万节点，单帧 5–10 s | `stream-attr-20261127/`、`shadow-lod-20261127/` |
 | 光视图 LOD 修复（`58826d58`） | 15k 失效窗口 GPU 合计 613.6 → 137.4 ms，峰值帧 264 → 81.5 ms；120k 首帧到 view-settled 257 → 29 s；阴影 A/A 与改前改后 clip 级差异均为 0 | `shadow-lod-20261127/` |

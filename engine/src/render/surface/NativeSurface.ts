@@ -28,6 +28,8 @@ import { PACKED_CAMERA_TYPE } from "../../shaders/packed_camera.js";
 import { NativeExecutionBins } from "./NativeExecutionBins.js";
 import { NativeExecutionTiles, type NativeExecutionTileFrame } from "./NativeExecutionTiles.js";
 import { OpaqueDirectionalLightPass } from "../lighting/OpaqueDirectionalLightPass.js";
+import { OPAQUE_DIRECTIONAL_VIEW_BYTES } from "../../shaders/opaque_directional_light.js";
+import type { GlobalWindBindings } from "../foliage/GlobalWindField.js";
 import type { AppearanceProgramDescriptor } from "../../gpu/AppearanceProgramRegistry.js";
 
 export interface NativeSurfaceGeometry {
@@ -97,6 +99,8 @@ export interface NativeSurfaceFrame {
     readonly identity: GPUTexture;
     readonly viewBuffer: GPUBuffer;
   };
+  /** Global dual-frame wind field bindings consumed only by wind-animated bins. */
+  readonly wind?: GlobalWindBindings;
 }
 
 export interface NativeSurfaceGraphProducts {
@@ -119,7 +123,9 @@ interface ExtentState {
   readonly geometry: NativeSurfaceGeometry;
   readonly visibility: GPUTexture;
   readonly directional?: GPUTexture;
-  readonly directionalProfile?: NonNullable<AppearanceProgramDescriptor["opaqueDirectional"]>;
+  readonly directionalProfile?: Readonly<
+    NonNullable<AppearanceProgramDescriptor["opaqueDirectional"]> & { readonly windEnabled: boolean }
+  >;
   readonly directionalLighting: readonly GPUBindGroupEntry[];
   readonly allocation: ExtentAllocation;
   readonly width: number;
@@ -140,6 +146,7 @@ interface ExtentState {
   readonly reactive: GPUTexture | undefined;
   readonly reflectionReceivers?: GPUBuffer;
   readonly reflectionBytes: number;
+  readonly wind?: GlobalWindBindings;
 }
 
 /** Storage depends on extent/code, while frame products are late-bound. References
@@ -186,8 +193,12 @@ export class NativeSurface {
     }
   }
   private async prepareDirectionalPipelines(publication: GpuNativeMaterialPublication): Promise<void> {
+    const windEnabled = publication.rasterClasses.some((rc) => rc.wind === true);
     for (const profile of publication.opaqueDirectionalProfiles) {
-      await this.directional.prepare(profile.filter, profile.clouds);
+      await this.directional.prepare(profile.filter, profile.clouds, false);
+      if (windEnabled) {
+        await this.directional.prepare(profile.filter, profile.clouds, true);
+      }
     }
   }
   private neutralEntries: readonly GPUBindGroupEntry[] | null = null;
@@ -826,7 +837,17 @@ export class NativeSurface {
       const usesVt = frame.publication.entries.some(
         (entry) => entry.programIndex === route.programIndex && entry.program.virtualTextures
       );
-      const materialBindings = [0, 3, 4, ...(usesVt ? [1] : []), ...(compact ? [2] : [])];
+      const usesWind = material.some(
+        (entry) => entry.binding === 5 || entry.binding === 6 || entry.binding === 7
+      );
+      const materialBindings = [
+        0,
+        3,
+        4,
+        ...(usesVt ? [1] : []),
+        ...(compact ? [2] : []),
+        ...(usesWind ? [5, 6, 7] : [])
+      ];
       if (
         geometry.length !== geometryBindings.length ||
         geometryBindings.some((binding) => !geometry.some((entry) => entry.binding === binding)) ||
@@ -846,13 +867,23 @@ export class NativeSurface {
         [geometry, frame.reflections ? [15] : [], "storage"],
         [material, [0, ...(compact ? [2] : [])], "read-only-storage"],
         [material, usesVt ? [1] : [], "storage"],
-        [material, [3, 4], "uniform"]
+        [material, [3, 4, ...(usesWind ? [5] : [])], "uniform"]
       ] as const) {
         for (const binding of bindings) {
           if (group.find((entry) => entry.binding === binding)?.buffer?.type !== type) {
             throw new Error("NativeSurface native buffer access does not match its binding ABI");
           }
         }
+      }
+      if (
+        usesWind &&
+        (material.find((entry) => entry.binding === 6)?.texture?.sampleType !== "float" ||
+          material.find((entry) => entry.binding === 7)?.sampler?.type !== "filtering")
+      ) {
+        throw new Error("NativeSurface wind bindings do not match GlobalWindField ABI");
+      }
+      if (usesWind && (frame.wind ?? this.graphics?.globalWind.bindings) === undefined) {
+        throw new Error("Wind-animated NativeSurface route requires GlobalWindField bindings");
       }
       if (
         geometry.find((entry) => entry.binding === 5)?.texture?.sampleType !== "uint" ||
@@ -1027,10 +1058,19 @@ export class NativeSurface {
         previous?.settings ??
         buffer(NATIVE_SURFACE_SETTINGS_BYTES);
       const shadingView = previous?.shadingView ?? buffer(16);
-      const directionalProfile = frame.routes
+      const baseDirectionalProfile = frame.routes
         .map((route) => frame.publication.descriptor(route.programIndex).opaqueDirectional)
         .find((profile) => profile !== undefined);
-      const directionalSettings = previous?.directionalSettings ?? (directionalProfile && !frame.directional ? buffer(96) : undefined);
+      const directionalProfile =
+        baseDirectionalProfile !== undefined
+          ? {
+              ...baseDirectionalProfile,
+              windEnabled: frame.publication.rasterClasses.some((rc) => rc.wind === true)
+            }
+          : undefined;
+      const directionalSettings =
+        previous?.directionalSettings ??
+        (directionalProfile && !frame.directional ? buffer(OPAQUE_DIRECTIONAL_VIEW_BYTES) : undefined);
       ownedDirectional = previous?.ownedDirectional;
       if (directionalProfile && !frame.directional && !ownedDirectional) {
         ownedDirectional = this.device.createTexture({
@@ -1118,6 +1158,17 @@ export class NativeSurface {
         if (bins.queue !== null) {
           entries.push({ binding: 2, resource: { buffer: bins.queue } });
         }
+        const wind = frame.wind ?? this.graphics?.globalWind.bindings;
+        if (descriptor.groups[2]!.some((entry) => entry.binding === 5)) {
+          if (wind === undefined) {
+            throw new Error("Wind-animated NativeSurface route requires GlobalWindField bindings");
+          }
+          entries.push(
+            { binding: 5, resource: { buffer: wind.uniformBuffer } },
+            { binding: 6, resource: wind.textureView },
+            { binding: 7, resource: wind.sampler }
+          );
+        }
         const groups = [
           this.bindGroups.create(this.device, {
             layout: pipeline.layouts[0]!,
@@ -1193,7 +1244,8 @@ export class NativeSurface {
         reflectionBytes: frame.reflections
           ? frame.width * frame.height * sssrReceiverStride(frame.reflections.lobeCount)
           : 0,
-        reactive: frame.reactive
+        reactive: frame.reactive,
+        wind: frame.wind ?? this.graphics?.globalWind.bindings
       };
     } catch (error) {
       if (previous !== null) {
@@ -1218,6 +1270,10 @@ export class NativeSurface {
       throw new Error("Opaque directional requires one encoding of a prepared frame");
     }
     if (state.directional && state.directionalProfile) {
+      const wind = state.wind ?? this.graphics?.globalWind.bindings;
+      if (state.directionalProfile.windEnabled && wind === undefined) {
+        throw new Error("Opaque directional pass requires GlobalWindField bindings");
+      }
       this.directional.encode(encoder, {
         ...state.directionalProfile,
         settings: state.allocation.directionalSettings!,
@@ -1225,7 +1281,8 @@ export class NativeSurface {
         geometry: state.geometry,
         visibility: state.visibility,
         output: state.directional,
-        lighting: state.directionalLighting
+        lighting: state.directionalLighting,
+        wind
       });
     }
     this.directionalEncoded = true;
@@ -1249,6 +1306,13 @@ export class NativeSurface {
       PACKED_CAMERA_TYPE.fields.find((field) => field.name === "view_projection_matrix_inverse")!.offset,
       state.settings,
       144,
+      64
+    );
+    encoder.copyBufferToBuffer(
+      state.camera,
+      PACKED_CAMERA_TYPE.fields.find((field) => field.name === "view_projection_matrix")!.offset,
+      state.settings,
+      208,
       64
     );
     if (state.generationSource !== undefined) {

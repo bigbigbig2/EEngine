@@ -11,7 +11,11 @@ import type {
 } from "./AppearanceProgramRegistry.js";
 import { nativeMaterialRevision } from "./NativeMaterialBindings.js";
 import { FINAL_PIXEL_DIRECTORY_WORDS, FINAL_PIXEL_DIRECTORY_WGSL } from "./FinalPixelAbi.js";
-import { NATIVE_PUBLICATION_HEADER_WORDS, NATIVE_MATERIAL_HASHED_ALPHA_FLAG } from "./NativePublicationAbi.js";
+import {
+  NATIVE_PUBLICATION_HEADER_WORDS,
+  NATIVE_MATERIAL_HASHED_ALPHA_FLAG,
+  NATIVE_MATERIAL_WIND_FLAG
+} from "./NativePublicationAbi.js";
 
 export interface NativeMaterialPublicationSource {
   readonly materialSlot: number;
@@ -50,6 +54,7 @@ export interface NativeMaterialPublicationSource {
     alphaHash?: AlphaHashProfile;
     alphaMask: boolean;
     hasEmissiveTexture?: boolean;
+    wind?: boolean;
   }>;
 }
 
@@ -71,6 +76,7 @@ export interface NativeMaterialExecutionBin {
 
 export interface NativeRasterClass {
   readonly hashed?: boolean;
+  readonly wind?: boolean;
   readonly sides: number;
   /** Class zero is universal OPAQUE and has no material evaluator/resources. */
   readonly program: NativeMaterialProgram | null;
@@ -245,10 +251,13 @@ export class GpuNativeMaterialPublication {
         parameters.length + NATIVE_MATERIAL_RASTER_CONSTANT_WORDS + (instanceInputs?.length ?? 0)
       );
       data.set(parameters);
+      const wind = !!source.raster?.wind;
       data[parameters.length] = Math.max(0, Math.min(1, alphaCutoff));
       data[parameters.length + 1] =
-        Number(source.raster?.alphaMask ?? false) | (Number(source.raster?.hasEmissiveTexture ?? false) << 1) |
-        (alphaHash ? NATIVE_MATERIAL_HASHED_ALPHA_FLAG : 0);
+        Number(source.raster?.alphaMask ?? false) |
+        (Number(source.raster?.hasEmissiveTexture ?? false) << 1) |
+        (alphaHash ? NATIVE_MATERIAL_HASHED_ALPHA_FLAG : 0) |
+        (wind ? NATIVE_MATERIAL_WIND_FLAG : 0);
       if (instanceInputs !== undefined) {
         data.set(instanceInputs, parameters.length + NATIVE_MATERIAL_RASTER_CONSTANT_WORDS);
       }
@@ -276,6 +285,7 @@ export class GpuNativeMaterialPublication {
         rasterClass = rasterClasses.findIndex(
           (candidate) =>
             !!candidate.hashed === !!alphaHash &&
+            !!candidate.wind === wind &&
             candidate.program?.key === coverage.program.key &&
             candidate.materialEntries.length === coverage.materialEntries.length &&
             candidate.materialEntries.every(
@@ -291,6 +301,7 @@ export class GpuNativeMaterialPublication {
           rasterClasses.push(
             Object.freeze({
               hashed: !!alphaHash,
+              wind,
               sides,
               program: coverage.program,
               layoutEntries: Object.freeze(
@@ -319,6 +330,30 @@ export class GpuNativeMaterialPublication {
         );
         if (coverage.program.instanceInputs) rasterValues.push(...inputs);
         if (alphaHash) rasterValues.push(alphaHash.scale, ...alphaHash.domain);
+      } else if (wind) {
+        // Opaque wind-animated surfaces (e.g. swaying tree trunks) get a dedicated
+        // wind raster class while leaving rasterClass 0 (non-wind OPAQUE) untouched.
+        rasterClass = rasterClasses.findIndex(
+          (candidate) => candidate.program === null && !!candidate.wind
+        );
+        if (rasterClass < 0) {
+          rasterClass = rasterClasses.length;
+          rasterClasses.push(
+            Object.freeze({
+              wind: true,
+              sides,
+              program: null,
+              layoutEntries: Object.freeze([]),
+              materialEntries: Object.freeze([]),
+              frameInputs: new Float32Array(4)
+            })
+          );
+        } else {
+          const existing = rasterClasses[rasterClass]!;
+          if ((existing.sides | sides) !== existing.sides) {
+            rasterClasses[rasterClass] = Object.freeze({ ...existing, sides: existing.sides | sides });
+          }
+        }
       }
       rasterEntries.push([rasterBase, rasterClass, Number(source.raster?.alphaMask ?? false), 1]);
       const bits = new Uint32Array(data.buffer, data.byteOffset, data.length);

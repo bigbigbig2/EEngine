@@ -702,6 +702,7 @@ export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
   { id: 298, owner: "Fsr3FoliagePass", name: "FSR3/Foliage gated relaxation", domain: "gpu", role: "production" },
   { id: 299, owner: "OpaqueDirectionalLightPass", name: "Opaque directional/position-only resolve", domain: "gpu", role: "production" },
   { id: 300, owner: "ShadowDirtyDomain", name: "VSM/selected dirty hierarchy", domain: "gpu", role: "production" },
+  { id: 328, owner: "GlobalWindField", name: "Foliage/global wind field update", domain: "gpu", role: "production" },
   { id: 291, owner: "Cloud", name: "Cloud/demand", domain: "gpu", role: "production" },
   {id:265,owner:"Fog",name:"Fog/source injection",domain:"gpu",role:"production"},
   {id:266,owner:"Fog",name:"Fog/media coefficients",domain:"gpu",role:"production"},

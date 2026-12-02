@@ -38,6 +38,7 @@ fn surface_source_vertex_normal(vertex: u32) -> vec4f { return vec4f(resident_no
 fn surface_source_vertex_tangent(vertex: u32) -> vec4f { return resident_tangent(surface_cluster, vertex); }
 fn surface_source_vertex_uv(vertex: u32, uv_set: u32) -> vec2f { return resident_uv(surface_cluster, vertex, uv_set); }
 fn surface_source_vertex_color(vertex: u32) -> vec4f { return resident_color(surface_cluster, vertex); }
+fn surface_source_has_vertex_color() -> bool { return resident_has_vertex_color(surface_cluster); }
 fn surface_source_triangle(primitive: u32) -> vec3u {
   return resident_triangle(surface_cluster, primitive);
 }

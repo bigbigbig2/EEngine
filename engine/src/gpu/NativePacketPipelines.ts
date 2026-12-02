@@ -44,7 +44,9 @@ export async function prepareNativePacketPipelines(
       !graphics.device.features.has("primitive-index" as GPUFeatureName),
       undefined,
       route.hashed,
-      graphics.foliage.sampling
+      graphics.foliage.sampling,
+      "instance",
+      !!route.wind
     );
     for (const side of [0, 1] as const) {
       if ((route.sides & (1 << side)) === 0) continue;

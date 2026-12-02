@@ -142,6 +142,11 @@ function snapshotMaterialInputs(material: StandardMaterial): readonly unknown[] 
     material.translucency_color.g,
     material.translucency_color.b,
     material.translucency_weight,
+    material.subsurface_power,
+    material.subsurface_thickness,
+    material.wind_strength,
+    material.wind_flutter,
+    material.wind_vertex_color_weights,
     material.ambient_factors.a
   ];
   for (const [property, uv] of TEXTURE_INPUTS) {
@@ -433,7 +438,12 @@ export function compileCanonicalMaterial(material: StandardMaterial): CanonicalM
   // Custom graphs can omit them and retain the native zero-transmission default.
   const demanded = { ...expected };
   if (!material.is_unlit) {
-    for (const [name, width] of Object.entries({ translucencyColor: 3, translucencyWeight: 1 })) {
+    for (const [name, width] of Object.entries({
+      translucencyColor: 3,
+      translucencyWeight: 1,
+      subsurfacePower: 1,
+      subsurfaceThickness: 1
+    })) {
       if (graph.outputs[name] === undefined) {
         continue;
       }

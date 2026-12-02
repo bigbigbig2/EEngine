@@ -26,9 +26,10 @@ import { NATIVE_MATERIAL_DIRECTORY_WGSL } from "../../gpu/GpuNativeMaterialPubli
 import { surfaceGeometryCompletionWgsl } from "../surface_geometry_completion.js";
 import {
   NATIVE_SURFACE_SETUP_BYTES,
-  NATIVE_SURFACE_SETUP_WGSL,
+  nativeSurfaceSetupWgsl,
   nativeSurfaceAttributeWgsl
 } from "./native_surface_frontend.js";
+import { foliageWindConsumerLayoutEntries, foliageWindConsumerWgsl } from "../foliage/foliage_wind.js";
 import {
   NATIVE_RESOLVED_POSITION_WGSL,
   NATIVE_RESOLVED_POSITION_WEIGHTED_WGSL
@@ -147,9 +148,11 @@ export interface NativeSurfaceShaderProfile {
   /** Final Pixel consumes FrameProgram `indirect-diffuse` (scheme S GI D). */
   readonly globalIllumination?: boolean;
   readonly localLights?: boolean;
+  /** True only for wind-animated material bins; non-wind bins keep zero wind bindings. */
+  readonly wind?: boolean;
 }
 
-export const NATIVE_SURFACE_SETTINGS_BYTES = 208;
+export const NATIVE_SURFACE_SETTINGS_BYTES = 272;
 
 /**
  * GI diagnostics, compiled only into the debug Surface profile. Reads exactly
@@ -553,6 +556,8 @@ export function nativeSurfaceMaterialGraph(
           "emissive",
           "translucencyColor",
           "translucencyWeight",
+          "subsurfacePower",
+          "subsurfaceThickness",
           "coatWeight",
           "coatRoughness",
           "coatNormalTS",
@@ -746,6 +751,9 @@ export function nativeSurfaceBindingGroups(
   }
   if (profile.compact) {
     material.push(read(2));
+  }
+  if (profile.wind) {
+    material.push(...foliageWindConsumerLayoutEntries(5, 6, 7, COMPUTE));
   }
   if (profile.bootstrap) {
     return [geometry, !profile.unlit && profile.physicalSun ? nativeSurfacePhysicalSunLayoutEntries() : [], material, materialLayout];
@@ -983,9 +991,25 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
       ? `let gi_contact = mix(vec3f(1.0), native_diffuse_multi_bounce(occlusion.screen_visibility, material.diffuse), saturate(bitcast<f32>(settings.source_payload.y)));
   let gi_weight = gi.a * (1.0 - gi_far_fade);
   let gi_fallback_sky = mix(gi_sky, 1.0, gi_far_fade);
-  let diffuse = mix(irradiance * material.diffuse * RECIPROCAL_PI * diffuse_ao * gi_fallback_sky,
+  var diffuse = mix(irradiance * material.diffuse * RECIPROCAL_PI * diffuse_ao * gi_fallback_sky,
     gi.rgb * material.diffuse * occlusion.material_visibility * gi_contact, gi_weight);`
-      : "let diffuse = irradiance * material.diffuse * RECIPROCAL_PI * diffuse_ao;"
+      : "var diffuse = irradiance * material.diffuse * RECIPROCAL_PI * diffuse_ao;"
+  }
+  if (material.translucencyWeight > 0.0) {
+    // Filament surface_light_indirect.fs::evaluateSubsurfaceIBL (commit 41f996de8f, Apache-2.0):
+    // combine view-independent back irradiance with view-dependent reverse-view prefiltered radiance.
+    let back_env = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, -normal, 0u);
+    ${
+      gi
+        ? `let back_irradiance = mix(back_env * gi_fallback_sky,
+      select(vec3f(0.0), native_gi_eval_sh_l1(gi_probe, -normal) * PI, gi_probe.valid > 0.0), gi_weight);`
+        : "let back_irradiance = back_env;"
+    }
+    let back_roughness = saturate(material.roughness + saturate(material.subsurfaceThickness) * 0.5);
+    let view_dependent = sample_native_environment_atlas(environment_specular, environment_sampler, -direction, back_roughness);
+    let sss_attenuation = (1.0 - saturate(material.subsurfaceThickness)) * (0.5 * RECIPROCAL_PI);
+    diffuse += material.translucency * material.translucencyWeight *
+      (back_irradiance + view_dependent) * sss_attenuation * occlusion.material_visibility;
   }
   let specular = radiance * environment_dfg_single_scatter(dfg, material.specularF0) * base_specular_ao;
   ${
@@ -1097,6 +1121,8 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
   material.emissive = ${vector("emissive", "vec3f(0.0)")};
   material.translucency = ${vector("translucencyColor", "vec3f(0.0)")};
   material.translucencyWeight = clamp(${scalar("translucencyWeight", "0.0")}, 0.0, 1.0);
+  material.subsurfacePower = clamp(${scalar("subsurfacePower", "12.0")}, 0.5, 64.0);
+  material.subsurfaceThickness = clamp(${scalar("subsurfaceThickness", "0.35")}, 0.0, 1.0);
   material.coatFactor = clamp(${scalar("coatWeight", "0.0")}, 0.0, 1.0);
   material.coatRoughness = clamp(${scalar("coatRoughness", "1.0")}, 0.04, 1.0);
   material.coatNormal = ${hasCoatNormal ? `select(normal, native_safe_normal(basis * ${vector("coatNormalTS", "vec3f(0.0, 0.0, 1.0)")}, normal), ${scalar("coatNormalTSValidity", "1.0")} > 0.5)` : "normal"};
@@ -1423,7 +1449,12 @@ ${normalDecl}${tangentDecl}${material}
     evaluation += "  let color = vec3f(0.2) + vec3f(diagnostic_anchor * 0.0001);\n";
   }
   const seedSurfaceBlock = profile.finalPixel
-    ? /* wgsl */ `seed_surface(pixel, resolved_position, settings.view_matrix, instance_source,
+    ? streamed && profile.wind
+      ? /* wgsl */ `let wind_previous_world = native_wind_previous_world(resolved, instance_source, interpolation.weights, resolved_position);
+    seed_surface_with_previous(pixel, resolved_position, wind_previous_world, settings.view_matrix, instance_source,
+    work, entry, select(select(0.0, 1.0, (raster_flags & 1u) != 0u), 0.5,
+      (raster_flags & ${NATIVE_MATERIAL_HASHED_ALPHA_FLAG}u) != 0u), ${gi ? "native_gi_reactive(pixel, resolved_position, native_face_normal(resolved.world_plane.xyz, resolved_position))" : "0.0"});`
+      : /* wgsl */ `seed_surface(pixel, resolved_position, settings.view_matrix, instance_source,
     work, entry, select(select(0.0, 1.0, (raster_flags & 1u) != 0u), 0.5,
       (raster_flags & ${NATIVE_MATERIAL_HASHED_ALPHA_FLAG}u) != 0u), ${gi ? `native_gi_reactive(pixel, resolved_position, ${streamed ? "native_face_normal(resolved.world_plane.xyz, resolved_position)" : "vec3f(0.0)"})` : "0.0"});`
     : "";
@@ -1439,7 +1470,8 @@ ${normalDecl}${tangentDecl}${material}
     : "if (settings.source.z != 0u) { textureStore(hdr, vec2i(pixel), vec4f(0.0, 0.0, 0.0, 1.0)); }";
   const source = /* wgsl */ `
 // Native cost slice: ${costSlice}
-${streamed ? NATIVE_SURFACE_SETUP_WGSL : surfaceGeometryCompletionWgsl(needs)}
+${profile.wind ? foliageWindConsumerWgsl(2, 5, 6, 7) : ""}
+${streamed ? nativeSurfaceSetupWgsl({ wind: !!profile.wind, viewProjectionExpr: "settings.view_projection" }) : surfaceGeometryCompletionWgsl(needs)}
 ${(NATIVE_RESOLVED_POSITION_WGSL + NATIVE_RESOLVED_POSITION_WEIGHTED_WGSL).replaceAll("resolved: GeometryResolved", `resolved: ${streamed ? "NativeGeometrySetup" : "GeometryCompletion"}`)}
 ${lighting}
 ${NATIVE_DIFFUSE_AO_WGSL}
@@ -1453,6 +1485,7 @@ struct NativeSurfaceSettings {
   view_matrix: mat4x4f,
   background: vec4f,
   inverse_view_projection: mat4x4f,
+  view_projection: mat4x4f,
 }
 @group(0) @binding(0) var<uniform> settings: NativeSurfaceSettings;
 @group(0) @binding(1) var<storage, read> geometry_frame: ViewClusterQueueRead;

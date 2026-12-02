@@ -10,6 +10,8 @@ struct StandardMaterial {
   emissive: vec3f,
   translucency: vec3f,
   translucencyWeight: f32,
+  subsurfacePower: f32,
+  subsurfaceThickness: f32,
   opacity: f32,
   coatFactor: f32,
   coatRoughness: f32,
@@ -39,7 +41,9 @@ struct DirectPhysicalResponse {
   coat_no_l: f32,
   coat_brdf: f32,
   translucency: vec3f,
-  translucency_no_l: f32,
+  subsurface: f32,
+  subsurface_thickness: f32,
+  has_subsurface: bool,
   has_coat: bool,
 }
 
@@ -111,9 +115,18 @@ fn prepare_direct_physical(
   // Filament Standard profile uses Lambert for the direct diffuse lobe.
   let diffuse = material.diffuse;
   let translucency = material.translucency * material.translucencyWeight;
-  // Thin leaf transmission: light arriving on the back side exits toward the
-  // viewer. This is a diffuse approximation, not specular transmission.
-  let translucency_no_l = saturate(dot(-n, l));
+  let thickness = saturate(material.subsurfaceThickness);
+  let has_subsurface = material.translucencyWeight > 0.0 && any(translucency > vec3f(0.0));
+  var subsurface = 0.0;
+  if (has_subsurface) {
+    // Filament surface_shading_model_subsurface.fs (commit 41f996de8f, Apache-2.0):
+    // spherical-gaussian forward scattering + thickness-modulated back scattering.
+    let power = max(material.subsurfacePower, 0.5);
+    let scatter_vo_h = saturate(dot(v, -l));
+    let forward_scatter = exp2(scatter_vo_h * power - power);
+    let back_scatter = saturate(dot(n, l) * thickness + (1.0 - thickness)) * 0.5;
+    subsurface = mix(back_scatter, 1.0, forward_scatter) * (1.0 - thickness);
+  }
   var base_attenuation = 1.0;
   var coat_no_l = 0.0;
   var coat_brdf = 0.0;
@@ -128,14 +141,52 @@ fn prepare_direct_physical(
     base_attenuation = 1.0 - coat_fresnel;
   }
   return DirectPhysicalResponse(diffuse, specular, no_l, base_attenuation,
-    coat_no_l, coat_brdf, translucency, translucency_no_l, material.coatFactor > 0.0);
+    coat_no_l, coat_brdf, translucency, subsurface, thickness, has_subsurface, material.coatFactor > 0.0);
 }
 
 fn direct_physical_can_contribute(response: DirectPhysicalResponse) -> bool {
   // Use the prepared shading/coat response, never geometric-normal NdotL.
   // NaN compares unequal to zero, so uncertain arithmetic is not culled.
-  return response.no_l != 0.0 || response.translucency_no_l != 0.0 || (response.has_coat &&
-    response.coat_no_l != 0.0 && response.coat_brdf != 0.0);
+  return response.no_l != 0.0 || (response.has_subsurface && response.subsurface != 0.0) ||
+    (response.has_coat && response.coat_no_l != 0.0 && response.coat_brdf != 0.0);
+}
+
+fn apply_direct_physical_visible(
+  incident_irradiance: vec3f,
+  visibility: f32,
+  response: DirectPhysicalResponse,
+  reflected: ptr<function, ReflectedLight>
+) {
+  let vis = saturate(visibility);
+  let base_attenuation = response.base_attenuation;
+  let direct_diffuse_brdf = response.diffuse * RECIPROCAL_PI;
+  var diffuse_term = direct_diffuse_brdf * (response.no_l * vis);
+  var transmitted = vec3f(0.0);
+  if (response.has_subsurface && vis > 0.0) {
+    let scattered = response.translucency * (response.subsurface * RECIPROCAL_PI);
+    // Filament colored penumbra: shift shadow transition diffuse toward subsurface color.
+    let vis2 = vis * vis;
+    let vis4 = vis2 * vis2;
+    let penumbra_fd = mix(scattered, direct_diffuse_brdf, vis4);
+    diffuse_term = penumbra_fd * (response.no_l * vis);
+    // Soften penumbra slightly for thin transmission while keeping vis == 0 strictly zero.
+    let trans_vis = mix(vis, 1.0, 0.15 * (1.0 - response.subsurface_thickness));
+    transmitted = incident_irradiance * scattered * trans_vis * base_attenuation;
+  }
+  var coat_radiance = vec3f(0.0);
+  if (response.has_coat) {
+    coat_radiance = incident_irradiance * (response.coat_no_l * vis) * response.coat_brdf;
+  }
+  let spec_radiance = incident_irradiance * (response.no_l * vis) * response.specular * base_attenuation;
+  let diff_radiance = incident_irradiance * diffuse_term * base_attenuation + transmitted;
+  let contribution = diff_radiance + spec_radiance + coat_radiance;
+  if (!all(vec3<bool>(
+    finite_f32(contribution.x), finite_f32(contribution.y), finite_f32(contribution.z)
+  ))) {
+    return;
+  }
+  (*reflected).specular += spec_radiance + coat_radiance;
+  (*reflected).diffuse += diff_radiance;
 }
 
 fn apply_direct_physical(
@@ -143,25 +194,7 @@ fn apply_direct_physical(
   response: DirectPhysicalResponse,
   reflected: ptr<function, ReflectedLight>
 ) {
-  let radiance = response.no_l * incident_color;
-  let specular = response.specular;
-  let diffuse = response.diffuse;
-  let base_attenuation = response.base_attenuation;
-  var coat_radiance = vec3f(0.0);
-  if response.has_coat {
-    coat_radiance = incident_color * response.coat_no_l * response.coat_brdf;
-  }
-  let transmitted = incident_color * response.translucency_no_l *
-    response.translucency * RECIPROCAL_PI * base_attenuation;
-  let contribution = radiance * (specular + diffuse * RECIPROCAL_PI) *
-    base_attenuation + coat_radiance + transmitted;
-  if !all(vec3<bool>(
-    finite_f32(contribution.x), finite_f32(contribution.y), finite_f32(contribution.z)
-  )) {
-    return;
-  }
-  (*reflected).specular += radiance * specular * base_attenuation + coat_radiance;
-  (*reflected).diffuse += radiance * diffuse * RECIPROCAL_PI * base_attenuation + transmitted;
+  apply_direct_physical_visible(incident_color, 1.0, response, reflected);
 }
 
 fn re_direct_physical(

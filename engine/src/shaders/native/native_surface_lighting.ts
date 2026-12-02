@@ -45,7 +45,12 @@ fn native_surface_product_sun(
   if (!direct_physical_can_contribute(response)) { return vec3f(0.0); }
   let micro_visibility = native_micro_visibility(sun_direction, occlusion);
   var reflected: ReflectedLight;
-  apply_direct_physical(product.rgb * native_light_visibility(product.a, micro_visibility), response, &reflected);
+  apply_direct_physical_visible(
+    product.rgb,
+    native_light_visibility(product.a, micro_visibility),
+    response,
+    &reflected
+  );
   return reflected.diffuse + reflected.specular;
 }
 `;
@@ -74,9 +79,8 @@ fn native_surface_physical_sun(response: DirectPhysicalResponse, position: vec3f
   ${clouds ? "incident_color *= cloud_solar_world(position);" : ""}
   // The caller composes receiver-qualified geometric and micro visibility.
   // Micro visibility is material-local, not conditional on ReceivesShadow/VSM.
-  incident_color *= sun_visibility;
   var reflected: ReflectedLight;
-  apply_direct_physical(incident_color, response, &reflected);
+  apply_direct_physical_visible(incident_color, sun_visibility, response, &reflected);
   return reflected.diffuse + reflected.specular;
 }
 `;

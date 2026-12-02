@@ -4,12 +4,17 @@ import { GEOMETRY_PRODUCT_GPU_WGSL_V1 } from "../gpu/GeometryProductGpuAbiV1.js"
 import { hierarchyShadowLodWgsl } from "./hierarchy_lod.js";
 import { SHADOW_TILE_QUERY_WGSL } from "./shadow_tile_domain.js";
 
+export const VIEW_CULL_SETTINGS_WORDS = 12;
+export const VIEW_CULL_SETTINGS_BYTES = VIEW_CULL_SETTINGS_WORDS * 4;
+
 const CULL_SETTINGS_WGSL = /* wgsl */ `
 struct ViewCullSettings {
   // x: group_count, y: high_water, z: max_groups_per_dim, w: mode_bits (bit0=patch_mode, bit1=shadow_mode)
   counts: vec4u,
   // x: required_flags, y: excluded_flags, z: visible_groups_capacity, w: visible_slots_capacity
   flags: vec4u,
+  // x: conservative world-space wind displacement pad (meters), yzw: reserved
+  wind: vec4f,
 }
 
 struct VisibleIndexList {
@@ -109,7 +114,11 @@ fn cull_groups(
       (flags_union & required) == required &&
       (flags_and & excluded) == 0u
     ) {
-      if (eengine_instance_group_unbounded(group) || cull_world_aabb_visible(group.aabb_min, group.aabb_max, &view)) {
+      let wind_pad = select(0.0, max(cull.wind.x, 0.0), (flags_union & ${GPU_INSTANCE_FLAGS.WindAnimated}u) != 0u);
+      if (
+        eengine_instance_group_unbounded(group) ||
+        cull_world_aabb_visible(group.aabb_min - vec3f(wind_pad), group.aabb_max + vec3f(wind_pad), &view)
+      ) {
         keep = 1u;
       }
     }
@@ -199,7 +208,7 @@ ${CULL_SETTINGS_WGSL}
 var<workgroup> instance_prefix: array<vec2u, 64>;
 var<workgroup> instance_base: vec2u;
 
-fn cull_instance_bounds_visible(low: vec3f, high: vec3f, transform: mat4x4f) -> bool {
+fn cull_instance_bounds_visible(low: vec3f, high: vec3f, transform: mat4x4f, wind_pad: f32) -> bool {
   if (any(low != low) || any(high != high) || any(high < low)) {
     return true;
   }
@@ -215,7 +224,8 @@ fn cull_instance_bounds_visible(low: vec3f, high: vec3f, transform: mat4x4f) -> 
     abs(transform[0].xyz) * extent.x +
     abs(transform[1].xyz) * extent.y +
     abs(transform[2].xyz) * extent.z +
-    absolute * 0.0000019073486328125;
+    absolute * 0.0000019073486328125 +
+    vec3f(wind_pad);
   if (any(world != world) || any(radius != radius) || any(abs(world) >= vec3f(1e19))) {
     return true;
   }
@@ -261,7 +271,8 @@ fn cull_instances(
       (instance.flags & cull.flags.y) == 0u;
     if (flags_ok) {
       let transform = eengine_instance_current_object_to_world(instance);
-      if (cull_instance_bounds_visible(instance.bounds_min.xyz, instance.bounds_max.xyz, transform)) {
+      let wind_pad = select(0.0, max(cull.wind.x, 0.0), (instance.flags & ${GPU_INSTANCE_FLAGS.WindAnimated}u) != 0u);
+      if (cull_instance_bounds_visible(instance.bounds_min.xyz, instance.bounds_max.xyz, transform, wind_pad)) {
         keep = 1u;
         let word = slot >> 5u;
         let bit = 1u << (slot & 31u);

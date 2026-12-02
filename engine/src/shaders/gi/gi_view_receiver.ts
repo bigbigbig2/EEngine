@@ -1,6 +1,7 @@
-import { NATIVE_SURFACE_SETUP_WGSL } from "../native/native_surface_frontend.js";
+import { nativeSurfaceSetupWgsl } from "../native/native_surface_frontend.js";
 import { PRIMARY_SURFACE_POSITION_WGSL } from "../native/native_resolved_position.js";
 import { PACKED_CAMERA_TYPE } from "../packed_camera.js";
+import { foliageWindConsumerWgsl } from "../foliage/foliage_wind.js";
 
 export const GI_VIEW_RECEIVER_BYTES = 48;
 export const GI_VIEW_RECEIVER_WORKGROUP = 8;
@@ -41,7 +42,8 @@ fn gi_view_representative(receivers: array<GiViewReceiver, 4>) -> GiViewReceiver
 `;
 
 export const GI_VIEW_WINNER_READER_WGSL = /* wgsl */ `
-${NATIVE_SURFACE_SETUP_WGSL}
+${foliageWindConsumerWgsl(0, 10, 11, 12)}
+${nativeSurfaceSetupWgsl({ wind: true, viewProjectionExpr: "gi_view_camera.view_projection_matrix" })}
 ${PRIMARY_SURFACE_POSITION_WGSL}
 ${GI_VIEW_RECEIVER_WGSL}
 

@@ -49,6 +49,8 @@ export interface PackedVisibilityPrepareJob {
   readonly coverageTemporal?: boolean;
   readonly coverageFrameIndex?: number;
   readonly currentHzbLateRecheck?: Readonly<{ width: number; height: number; mipLevelCount: number }> | null;
+  /** Conservative world-space wind displacement pad (meters) from GlobalWindField. */
+  readonly windMaxDisplacement?: number;
 }
 export interface PackedVisibilityJob extends PackedVisibilityPrepareJob {
   readonly prepared: PreparedPackedVisibility;
@@ -57,6 +59,7 @@ export interface PackedVisibilityInputs {
   readonly camera: ResourceId;
   readonly counters: ResourceId;
   readonly previousHzb?: ResourceId;
+  readonly windField?: ResourceId;
   readonly meshletWorkRecords: ResourceId;
   readonly frameInstances: ResourceId;
   readonly frameGeometry: ResourceId;
@@ -262,7 +265,8 @@ export class PackedVisibilityPass {
         feedbackFrame: data.demandFrameIndex ?? generation,
         coverageTemporal: data.coverageTemporal,
         coverageFrameIndex: data.coverageFrameIndex,
-        previousHzb: data.prepared.currentHzbLateRecheck ? data.previousHzb : null
+        previousHzb: data.prepared.currentHzbLateRecheck ? data.previousHzb : null,
+        windMaxDisplacement: data.windMaxDisplacement
       });
       execution.encode(
         command,
@@ -275,6 +279,7 @@ export class PackedVisibilityPass {
     builder.read(inputs.camera);
     builder.read(inputs.counters);
     if (inputs.previousHzb !== undefined) builder.read(inputs.previousHzb);
+    if (inputs.windField !== undefined) builder.read(inputs.windField);
     const depth = builder.write(inputs.depth),
       instances = builder.write(inputs.frameInstances);
     const geometry = builder.write(inputs.frameGeometry),

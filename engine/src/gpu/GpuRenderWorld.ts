@@ -5,13 +5,14 @@ import { DEFAULT_INSTANCE_SHADOW_FLAGS } from "../core/InstanceShadowSemantics.j
 import { validateGeometryProductSceneWorkLimits } from "../assets/geometry-product/GeometryProductWorkload.js";
 import { GPU_COUNTER_BYTE_SIZE } from "../debug/GpuFrameCounters.js";
 import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
-import type { StandardMaterial } from "../material/StandardMaterial.js";
+import { isMaterialWindAnimated, type StandardMaterial } from "../material/StandardMaterial.js";
 import { DrawSide } from "../material/enums.js";
 import { materialCoverageMode } from "../material/CanonicalMaterial.js";
 import {
   GPU_INSTANCE_FLAGS,
   GPU_INSTANCE_MATERIAL_CLASSIFICATION_MASK,
   encodeInstanceShadingBinId,
+  packGpuWindParams,
 } from "./GpuInstanceAbi.js";
 import type { ActiveShadingSummary } from "./GpuShadingPublication.js";
 import {
@@ -241,7 +242,10 @@ export class GpuRenderWorld {
   private readonly nativeMaterialOwners = new Set<GpuNativeMaterialScene>();
   private readonly appearanceCaptures = new WeakMap<GpuRenderWorldRuntime, AppearanceCapture>();
   private readonly publicationSources = new WeakMap<GpuRenderWorldRuntime, VirtualGeometrySceneSource>();
-  private readonly instanceColumnsByScene = new Map<Scene, { handles: Uint32Array; flags: Uint32Array }>();
+  private readonly instanceColumnsByScene = new Map<
+    Scene,
+    { handles: Uint32Array; flags: Uint32Array; windParams: Uint32Array }
+  >();
   private readonly nativePreparation = new Map<GpuRenderWorldHandle, NativePreparation>();
   private readonly nativeDescriptions = new WeakMap<
     GpuRenderWorldRuntime,
@@ -372,13 +376,18 @@ export class GpuRenderWorld {
     let instanceColumns = this.instanceColumnsByScene.get(scene);
     if (!instanceColumns || instanceColumns.handles.length < source.count) {
       const capacity = Math.max(source.count, 64, Math.ceil((instanceColumns?.handles.length ?? 0) * 1.5));
-      instanceColumns = { handles: new Uint32Array(capacity), flags: new Uint32Array(capacity) };
+      instanceColumns = {
+        handles: new Uint32Array(capacity),
+        flags: new Uint32Array(capacity),
+        windParams: new Uint32Array(capacity),
+      };
       this.instanceColumnsByScene.set(scene, instanceColumns);
     }
     // These are encoding scratch, not committed CPU truth. Unchanged records
-    // are retained by GpuScene; only changed rows consume these two columns.
+    // are retained by GpuScene; only changed rows consume these columns.
     const materialHandles = instanceColumns.handles.subarray(0, source.count);
     const normalizedFlags = instanceColumns.flags.subarray(0, source.count);
+    const windParams = instanceColumns.windParams.subarray(0, source.count);
     for (let ordinal = 0; ordinal < (incremental ? trustedDelta!.changed.length : source.count); ordinal++) {
       const index = incremental ? trustedDelta!.changed[ordinal]! : ordinal;
       materialHandles[index] = materialAssociationSlot(
@@ -393,6 +402,7 @@ export class GpuRenderWorld {
         classification.binIds[index]!,
         source.flags?.[index] ?? DEFAULT_INSTANCE_SHADOW_FLAGS,
       );
+      windParams[index] = packMaterialWindParams(material);
     }
     const instanceSource: InstanceSource = {
       count: source.count,
@@ -407,6 +417,7 @@ export class GpuRenderWorld {
       boundsSpheres: source.boundsSpheres,
       boundsMin: source.boundsMin,
       boundsMax: source.boundsMax,
+      windParams,
       flags: normalizedFlags,
       debugIds: source.debugIds,
     };
@@ -1506,6 +1517,7 @@ function toInstancePatchBatch(
   }
   const materialHandles = new Uint32Array(materials.materialIndices.length);
   const flags = new Uint32Array(materials.materialIndices.length);
+  const windParams = new Uint32Array(materials.materialIndices.length);
   for (let index = 0; index < materials.materialIndices.length; index++) {
     const instanceIndex = materials.indices[index]!;
     assertInstanceIndex(instanceIndex, state, `material patch indices[${index}]`);
@@ -1513,11 +1525,9 @@ function toInstancePatchBatch(
     if (dictionaryIndex >= materialDictionaryCount) {
       throw new RangeError(`Packed Scene materialIndices[${index}] is outside the material dictionary`);
     }
+    const material = materialsDictionary[dictionaryIndex]!;
     const identity = deriveGpuShadingIdentity(
-      shadingMaterialProfile(
-        materialsDictionary[dictionaryIndex]!,
-        state.materialBindingSetIds[dictionaryIndex]!,
-      ),
+      shadingMaterialProfile(material, state.materialBindingSetIds[dictionaryIndex]!),
       shadingGeometryProfileFromState(state, instanceIndex),
     );
     materialHandles[index] = materialAssociationSlot(
@@ -1526,15 +1536,27 @@ function toInstancePatchBatch(
       dictionaryIndex,
       identity.binId,
     );
-    flags[index] = materialClassificationFlags(materialsDictionary[dictionaryIndex]!, identity.binId, 0);
+    flags[index] = materialClassificationFlags(material, identity.binId, 0);
+    windParams[index] = packMaterialWindParams(material);
   }
   return {
     frameId: batch.frameId,
     staticInstances: batch.staticInstances,
     transforms: batch.transforms,
-    materials: { indices: materials.indices, materialHandles, flags },
+    materials: { indices: materials.indices, materialHandles, flags, windParams },
     visibility: batch.visibility,
   };
+}
+
+function packMaterialWindParams(material: StandardMaterial): number {
+  if (!isMaterialWindAnimated(material)) {
+    return 0;
+  }
+  return packGpuWindParams(
+    material.wind_strength,
+    material.wind_flutter,
+    material.wind_vertex_color_weights,
+  );
 }
 
 function materialClassificationFlags(
@@ -1554,6 +1576,9 @@ function materialClassificationFlags(
   }
   if (material.is_unlit) {
     flags |= GPU_INSTANCE_FLAGS.Unlit;
+  }
+  if (isMaterialWindAnimated(material)) {
+    flags |= GPU_INSTANCE_FLAGS.WindAnimated;
   }
   return encodeInstanceShadingBinId(flags, shadingBinId);
 }

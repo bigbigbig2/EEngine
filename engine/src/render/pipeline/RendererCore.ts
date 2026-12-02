@@ -51,6 +51,7 @@ import type { VsmGenerationState } from "../vsm/VsmGeneration.js";
 import type { VsmDirectionalFrameConstants } from "../vsm/VsmProjection.js";
 import type { FrameEncoding } from "../FrameCoordinator.js";
 import { VisibilityFeature, type PackedVisibilityJob } from "../features/VisibilityFeature.js";
+import { isWindSnapshotActive } from "../foliage/WindState.js";
 import { XeGtaoPreparationPass } from "../ao/XeGtaoPreparationPass.js";
 import { XeGtaoMainPass } from "../ao/XeGtaoMainPass.js";
 import { XeGtaoFilterPass } from "../ao/XeGtaoFilterPass.js";
@@ -4145,7 +4146,8 @@ export class Renderer {
                 height: hzb.height,
                 mipLevelCount: hzb.mipLevelCount
               }
-            : null
+            : null,
+        windMaxDisplacement: isWindSnapshotActive(scene.wind.snapshot()) ? scene.wind.maxDisplacement : 0
       };
       const job: PackedVisibilityJob = {
         ...prepareJob,

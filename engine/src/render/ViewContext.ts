@@ -48,6 +48,10 @@ export class GPUViewContext {
   readonly hierarchical_z_buffer: HierarchicalZBuffer;
   readonly uniform_buffer: GPUBuffer;
 
+  get globalWind() {
+    return this.graphics.globalWind;
+  }
+
   private readonly graphics: GraphicsContext;
   private readonly device: GPUDevice;
   private readonly uniformData = new ArrayBuffer(GPU_VIEW_TYPE.size);

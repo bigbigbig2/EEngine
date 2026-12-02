@@ -441,6 +441,16 @@ test("Frame Program lowering wires owner resource contracts through Present", ()
       gpu_camera_state: { buffer: resource },
       gpu_previous_camera_state: { buffer: resource },
       frame_index: 1,
+      globalWind: {
+        bindings: { uniformBuffer: resource, texture: resource, textureView: resource, sampler: resource },
+        encode: () => 0,
+      },
+      environment: {
+        scene: {
+          physical_environment: { lightingDiagnostic: "all" },
+          wind: { snapshot: () => ({ speed: 0, gust: 0, maxDisplacement: 0 }) },
+        },
+      },
     },
     swapchain: resource,
     preExposure: { multiplier: 1 },
@@ -466,6 +476,8 @@ test("Frame Program lowering wires owner resource contracts through Present", ()
     visibility: {
       addToGraph(graph, _job, input) {
         const pass = graph.add("test/Visibility", {}, () => {});
+        assert.notEqual(input.windField, undefined);
+        pass.read(input.windField);
         pass.read(input.meshletWorkRecords);
         const depth = pass.write(input.depth);
         const meshletWork = pass.write(input.meshletWorkRecords);
@@ -642,6 +654,7 @@ test("Frame Program lowering wires owner resource contracts through Present", ()
   assert.deepEqual(
     dump.executablePassOrder.map((id) => dump.passes[id].name),
     [
+      "Foliage/global wind field update",
       "test/Visibility",
       "NativeExecutionTiles/classify and publish",
       "NativeSurface/native opaque",
@@ -702,6 +715,7 @@ test("Frame Program lowering wires owner resource contracts through Present", ()
   assert.deepEqual(
     withEnvironment.executablePassOrder.map((id) => withEnvironment.passes[id].name),
     [
+      "Foliage/global wind field update",
       "test/Visibility",
       "NativeExecutionTiles/classify and publish",
       "NativeSurface/native opaque",

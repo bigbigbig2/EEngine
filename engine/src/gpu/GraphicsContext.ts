@@ -37,6 +37,7 @@ import type { VirtualTextureSettings } from "./VirtualTextureAbi.js";
 import { GPU_MATERIAL_VISIBILITY_RECORD_STRIDE } from "./GpuMaterialVisibilityAbi.js";
 import { ResourceAccounting, type ResourceAccountingSnapshot } from "./ResourceAccounting.js";
 import { FoliageNoise } from "../render/foliage/FoliageNoise.js";
+import { GlobalWindField } from "../render/foliage/GlobalWindField.js";
 import { foliageSettings, type FoliageSettings } from "../render/foliage/FoliageSettings.js";
 
 export interface GraphicsMemoryEvidence {
@@ -85,6 +86,7 @@ export class GraphicsContext {
   readonly resource_accounting = new ResourceAccounting();
   readonly foliage: Readonly<FoliageSettings>;
   readonly foliageNoise: FoliageNoise;
+  readonly globalWind: GlobalWindField;
   private assetStoreValue: GpuAssetStore | undefined;
   private gpuSceneValue: GpuScene | undefined;
   private renderWorldValue: GpuRenderWorld | undefined;
@@ -111,6 +113,7 @@ export class GraphicsContext {
     this.device = device;
     this.foliage = foliageSettings(foliage);
     this.foliageNoise = new FoliageNoise(device, this.resource_accounting);
+    this.globalWind = new GlobalWindField(device, this.resource_accounting);
     this.instrumentation = instrumentation;
     this.assetStoreOptions = assetStoreOptions;
     instrumentation.attach(device, this.resource_accounting);
@@ -338,6 +341,7 @@ export class GraphicsContext {
   get gpu_memory_usage(): number {
     return (
       this.foliageNoise.allocatedBytes +
+      this.globalWind.allocatedBytes +
       this.viewGeometryBytes +
       geometryProductGpuBudgetEvidence(this.device).totalBytes +
       (this.assetStoreValue?.evidence().allocatedBytes ?? 0) +
@@ -519,6 +523,7 @@ export class GraphicsContext {
     if (this.destroyed) return;
     this.destroyed = true;
     this.foliageNoise.destroy();
+    this.globalWind.destroy();
     this.instrumentation.destroy();
     this.renderWorldValue?.destroy();
     this.renderWorldValue = undefined;

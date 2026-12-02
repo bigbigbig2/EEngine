@@ -29,8 +29,12 @@ export const GPU_INSTANCE_FLAGS = Object.freeze({
   VirtualGeometry: 1 << 7,
   /** Material uses an unlit shading profile and never consumes directional lighting. */
   Unlit: 1 << 12,
+  /** Instance vertices participate in the global dual-frame wind field. */
+  WindAnimated: 1 << 13,
   /** Authored row exists; its geometry reference is not currently admitted. */
-  GeometryPending: 1 << 14
+  GeometryPending: 1 << 14,
+  /** Reserved for M2 macro-tree distant octahedral impostor routing. */
+  HasImpostor: 1 << 15
 } as const);
 
 /** Bits replaced by an InstanceMaterialPatch; every other instance bit persists. */
@@ -39,6 +43,7 @@ export const GPU_INSTANCE_MATERIAL_CLASSIFICATION_MASK =
   GPU_INSTANCE_FLAGS.DoubleSided |
   GPU_INSTANCE_FLAGS.Transparent |
   GPU_INSTANCE_FLAGS.Unlit |
+  GPU_INSTANCE_FLAGS.WindAnimated |
   GPU_INSTANCE_SHADING_BIN_MASK;
 
 /** Bits replaced by an InstanceVisibilityPatch; material routing remains intact. */
@@ -58,6 +63,8 @@ export const GPU_INSTANCE_RECORD_OFFSETS = Object.freeze({
   /** Reserved bounds_min.w lane, published as the expected geometry/Product generation. */
   geometry_generation: 44,
   bounds_max: 48,
+  /** Reserved bounds_max.w lane, published as pack2x16float(windStrength, windFlutter) with bit 15 = vertexColorWeights. */
+  wind_params: 60,
   current_affine: 64,
   previous_from_current_affine: 112,
   dynamic_revision: 160,
@@ -89,6 +96,8 @@ export interface GpuInstanceRecordCpu {
   readonly boundsSphere: ArrayLike<number>;
   readonly boundsMin: ArrayLike<number>;
   readonly boundsMax: ArrayLike<number>;
+  /** Packed pack2x16float(windStrength, windFlutter) stored in bounds_max.w (bit 15 = vertexColorWeights). */
+  readonly windParams?: number;
   readonly currentObjectToWorld: ArrayLike<number>;
   /** Previous-frame object-to-world; the packer converts it to previous_from_current. */
   readonly previousObjectToWorld: ArrayLike<number>;
@@ -163,6 +172,10 @@ fn eengine_instance_virtual_geometry(instance: EEngineInstanceRecord) -> bool {
 
 fn eengine_instance_geometry_generation(instance: EEngineInstanceRecord) -> u32 {
   return bitcast<u32>(instance.bounds_min.w);
+}
+
+fn eengine_instance_wind_params_bits(instance: EEngineInstanceRecord) -> u32 {
+  return bitcast<u32>(instance.bounds_max.w);
 }
 
 fn eengine_instance_product_table_slot(instance: EEngineInstanceRecord) -> u32 {
@@ -274,6 +287,7 @@ export function writeGpuInstanceRecord(
   writeF32Array(view, GPU_INSTANCE_RECORD_OFFSETS.bounds_sphere, record.boundsSphere, 4, "boundsSphere");
   writeF32Array(view, GPU_INSTANCE_RECORD_OFFSETS.bounds_min, record.boundsMin, 3, "boundsMin");
   writeF32Array(view, GPU_INSTANCE_RECORD_OFFSETS.bounds_max, record.boundsMax, 3, "boundsMax");
+  writeU32(view, GPU_INSTANCE_RECORD_OFFSETS.wind_params, record.windParams ?? 0, "windParams");
   writeGpuInstanceAffineMatrix(
     destination,
     byteOffset + GPU_INSTANCE_RECORD_OFFSETS.current_affine,
@@ -490,4 +504,87 @@ function requireNonZeroU32(value: number, label: string): number {
   assertU32(value, label);
   if (value === 0) throw new RangeError(`${label} must be non-zero`);
   return value;
+}
+
+const HALF_FLOAT_SCRATCH_F32 = new Float32Array(1);
+const HALF_FLOAT_SCRATCH_U32 = new Uint32Array(HALF_FLOAT_SCRATCH_F32.buffer);
+
+function float32ToHalfBits(value: number): number {
+  HALF_FLOAT_SCRATCH_F32[0] = value;
+  const bits = HALF_FLOAT_SCRATCH_U32[0]!;
+  const sign = (bits >>> 16) & 0x8000;
+  const exponent = (bits >>> 23) & 0xff;
+  const mantissa = bits & 0x007fffff;
+  if (exponent === 0xff) {
+    return sign | 0x7c00 | (mantissa !== 0 ? 0x0200 : 0);
+  }
+  const unbiased = exponent - 127 + 15;
+  if (unbiased >= 31) {
+    return sign | 0x7bff;
+  }
+  if (unbiased <= 0) {
+    if (unbiased < -10) {
+      return sign;
+    }
+    const sub = (mantissa | 0x00800000) >>> (1 - unbiased);
+    return sign | ((sub + 0x00001000) >>> 13);
+  }
+  const rounded = mantissa + 0x00000fff + ((mantissa >>> 13) & 1);
+  if ((rounded & 0x00800000) !== 0) {
+    return sign | ((unbiased + 1) << 10);
+  }
+  return sign | (unbiased << 10) | (rounded >>> 13);
+}
+
+function halfBitsToFloat32(bits: number): number {
+  const sign = (bits & 0x8000) !== 0 ? -1 : 1;
+  const exponent = (bits >>> 10) & 0x1f;
+  const mantissa = bits & 0x03ff;
+  if (exponent === 0) {
+    return sign * (mantissa / 1024) * Math.pow(2, -14);
+  }
+  if (exponent === 31) {
+    return mantissa === 0 ? sign * Infinity : Number.NaN;
+  }
+  return sign * (1 + mantissa / 1024) * Math.pow(2, exponent - 15);
+}
+
+/**
+ * Packs per-instance `(windStrength, windFlutter)` into the `bounds_max.w` u32 lane
+ * (`pack2x16float` format). Bit 15 (sign bit of low f16) carries `vertexColorWeights`.
+ */
+export function packGpuWindParams(
+  windStrength: number,
+  windFlutter: number,
+  vertexColorWeights = false
+): number {
+  if (!Number.isFinite(windStrength) || windStrength < 0 || !Number.isFinite(windFlutter) || windFlutter < 0) {
+    throw new RangeError(`GPU wind parameters must be finite non-negative numbers; got (${windStrength}, ${windFlutter})`);
+  }
+  const clampedStrength = Math.min(windStrength, 4);
+  const clampedFlutter = Math.min(windFlutter, 4);
+  if (clampedStrength === 0 && clampedFlutter === 0) {
+    return 0;
+  }
+  let lo = float32ToHalfBits(clampedStrength) & 0x7fff;
+  if (vertexColorWeights) {
+    lo |= 0x8000;
+  }
+  const hi = float32ToHalfBits(clampedFlutter) & 0x7fff;
+  return (lo | (hi << 16)) >>> 0;
+}
+
+export function unpackGpuWindParams(packed: number): Readonly<{
+  windStrength: number;
+  windFlutter: number;
+  vertexColorWeights: boolean;
+}> {
+  const u32 = packed >>> 0;
+  const lo = u32 & 0xffff;
+  const hi = (u32 >>> 16) & 0xffff;
+  return Object.freeze({
+    windStrength: halfBitsToFloat32(lo & 0x7fff),
+    windFlutter: halfBitsToFloat32(hi & 0x7fff),
+    vertexColorWeights: (lo & 0x8000) !== 0
+  });
 }

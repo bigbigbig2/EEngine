@@ -71,6 +71,8 @@ export interface InstanceSource {
   readonly boundsMin?: Float32Array;
   /** Object-space AABB maximum. */
   readonly boundsMax?: Float32Array;
+  /** Optional packed per-instance wind params written to bounds_max.w (byte 60). */
+  readonly windParams?: Uint32Array;
   readonly flags?: Uint32Array;
   readonly debugIds?: Uint32Array;
 }
@@ -85,6 +87,8 @@ export interface InstanceMaterialPatch {
   readonly materialHandles: Uint32Array;
   /** Optional classification flags written atomically with each material handle. */
   readonly flags?: Uint32Array;
+  /** Optional packed wind params written to bounds_max.w atomically with the material handle. */
+  readonly windParams?: Uint32Array;
 }
 
 /** Low-frequency fields that do not belong to transform or material updates. */
@@ -1242,6 +1246,12 @@ export class GpuScene {
     ) {
       throw new RangeError("material patch flags and materialHandles must match");
     }
+    if (
+      batch.materials?.windParams !== undefined &&
+      batch.materials.windParams.length !== batch.materials.materialHandles.length
+    ) {
+      throw new RangeError("material patch windParams and materialHandles must match");
+    }
     if (batch.transforms !== undefined) {
       for (let index = 0; index < batch.transforms.transforms.length; index++) {
         if (!Number.isFinite(batch.transforms.transforms[index])) {
@@ -1403,6 +1413,7 @@ export class GpuScene {
         // invalidate rigid query coverage and erase an existing skin revision.
         entry.lastTransformFrame[localIndex] = batch.frameId;
       }
+      const materialWindParams = batch.materials?.windParams;
       for (let cursor = 0; cursor < materialOrders.length; cursor++) {
         const order = materialOrders[cursor]!;
         const localIndex = materialIndices![order]!;
@@ -1419,6 +1430,15 @@ export class GpuScene {
           const persistentFlags = previousFlags & ~GPU_INSTANCE_MATERIAL_CLASSIFICATION_MASK;
           const classificationFlags = materialFlags[order]! & GPU_INSTANCE_MATERIAL_CLASSIFICATION_MASK;
           recordView.setUint32(flagsOffset, (persistentFlags | classificationFlags) >>> 0, true);
+        }
+        if (materialWindParams !== undefined) {
+          const windBits = materialWindParams[order]!;
+          assertU32(windBits, `windParams[${order}]`);
+          recordView.setUint32(
+            localIndex * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.wind_params,
+            windBits,
+            true
+          );
         }
       }
       for (const order of visibilityOrders) {
@@ -1509,6 +1529,21 @@ export class GpuScene {
         recordGpuQueueUpload(this.device.queue, "GpuScene/patch-material", byteLength);
         uploadedBytes += byteLength;
         uploadCalls++;
+        if (materialWindParams !== undefined) {
+          const windLocalOffset =
+            localIndex * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.wind_params;
+          command.writeBuffer(
+            this.buffer,
+            entry.physicalSlots[localIndex]! * GPU_INSTANCE_RECORD_STRIDE +
+              GPU_INSTANCE_RECORD_OFFSETS.wind_params,
+            entry.bytes.buffer,
+            entry.bytes.byteOffset + windLocalOffset,
+            4
+          );
+          recordGpuQueueUpload(this.device.queue, "GpuScene/patch-material-wind", 4);
+          uploadedBytes += 4;
+          uploadCalls++;
+        }
       }
       for (const order of visibilityOrders) {
         const localIndex = visibilityPatch!.indices[order]!;
@@ -1558,7 +1593,7 @@ export class GpuScene {
       const sourceBytes =
         staticUploadedBytes +
         transformOrders.length * 16 * 4 +
-        materialOrders.length * (materialFlags === undefined ? 4 : 8) +
+        materialOrders.length * ((materialFlags === undefined ? 4 : 8) + (materialWindParams === undefined ? 0 : 4)) +
         visibilityOrders.length * 4;
       const result = Object.freeze({
         staticCount: staticOrders.length,
@@ -2318,6 +2353,9 @@ export class GpuScene {
           "boundsMax"
         );
       }
+      const windBits = source.windParams === undefined ? 0 : source.windParams[index]!;
+      assertU32(windBits, `windParams[${index}]`);
+      view.setUint32(base + GPU_INSTANCE_RECORD_OFFSETS.wind_params, windBits, true);
       writeGpuInstanceAffineMatrix(
         bytes,
         base + GPU_INSTANCE_RECORD_OFFSETS.current_affine,
@@ -2897,6 +2935,7 @@ function validateInstanceSource(source: InstanceSource, selected?: readonly numb
   assertLength(source.boundsSpheres, source.count * 4, "boundsSpheres");
   if (source.boundsMin !== undefined) assertLength(source.boundsMin, source.count * 3, "boundsMin");
   if (source.boundsMax !== undefined) assertLength(source.boundsMax, source.count * 3, "boundsMax");
+  if (source.windParams !== undefined) assertLength(source.windParams, source.count, "windParams");
   if (source.flags !== undefined) assertLength(source.flags, source.count, "flags");
   if (source.debugIds !== undefined) assertLength(source.debugIds, source.count, "debugIds");
 }

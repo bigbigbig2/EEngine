@@ -62,12 +62,11 @@ fn seed_unassigned(pixel: vec2u, sky: bool) {
 }
 ${
   surface
-    ? `fn seed_surface(pixel: vec2u, position: vec3f, current_view: mat4x4f,
+    ? `fn seed_surface_with_previous(pixel: vec2u, position: vec3f, previous_world: vec3f, current_view: mat4x4f,
   instance: EEngineInstanceRecord, work: EEngineResolvedGeometryWork,
   entry: NativeMaterialDirectoryEntry, coverage_kind: f32, reactive: f32) {
   let view = seed_view();
-  let previous_world = eengine_instance_previous_from_current(instance) * vec4f(position, 1.0);
-  let primary_motion = primary_surface_motion(position, previous_world.xyz, pixel, view.control.xy,
+  let primary_motion = primary_surface_motion(position, previous_world, pixel, view.control.xy,
     current_view, view.previous_view, view.previous_projection, eengine_instance_motion_valid(instance));
   let clip = primary_motion.previous_clip;
   var geometry_signature = seed_hash(2166136261u, instance.instance_lifetime_generation);
@@ -83,6 +82,12 @@ ${
   seed_store(pixel, clip, primary_motion.expected_depth,
     primary_motion.current_depth, identity,
     primary_motion.valid && entry.value_revision != 0u, reactive, coverage_kind);
+}
+fn seed_surface(pixel: vec2u, position: vec3f, current_view: mat4x4f,
+  instance: EEngineInstanceRecord, work: EEngineResolvedGeometryWork,
+  entry: NativeMaterialDirectoryEntry, coverage_kind: f32, reactive: f32) {
+  let previous_world = (eengine_instance_previous_from_current(instance) * vec4f(position, 1.0)).xyz;
+  seed_surface_with_previous(pixel, position, previous_world, current_view, instance, work, entry, coverage_kind, reactive);
 }`
     : ""
 }

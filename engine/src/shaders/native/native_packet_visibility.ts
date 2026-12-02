@@ -1,6 +1,6 @@
 import { nativeCoverageEvaluationWgsl } from "./native_coverage.js";
 import type { NativeMaterialProgram } from "./native_material.js";
-import { GPU_INSTANCE_RECORD_WGSL } from "../../gpu/GpuInstanceAbi.js";
+import { GPU_INSTANCE_FLAGS, GPU_INSTANCE_RECORD_WGSL } from "../../gpu/GpuInstanceAbi.js";
 import { GPU_FRAME_INSTANCE_WGSL } from "../../gpu/GpuFrameInstanceAbi.js";
 import { VIEW_GEOMETRY_WGSL } from "../../gpu/ViewGeometryAbi.js";
 import { RESIDENT_GEOMETRY_WGSL, residentGeometryBanks } from "../resident_geometry.js";
@@ -8,6 +8,7 @@ import { NATIVE_RASTER_DIRECTORY_WGSL } from "../../gpu/GpuNativeMaterialPublica
 import { nativePublicationConstantAccessor } from "../../gpu/NativePublicationAbi.js";
 import type { FoliageSettings } from "../../render/foliage/FoliageSettings.js";
 import { FOLIAGE_FAST_SAMPLING_WGSL } from "../foliage_sampling.js";
+import { foliageWindConsumerLayoutEntries, foliageWindConsumerWgsl } from "../foliage/foliage_wind.js";
 
 export interface NativePacketForwardFragment {
   readonly lit: boolean;
@@ -33,8 +34,10 @@ export function nativePacketVisibilityShader(
   foliageSampling: FoliageSettings["sampling"] = "stratified",
   // "instance": frame instance object_to_clip (main camera). "view": the bound
   // view's clip_from_world (GI P3-S1 surface-card capture, one 256 B view slot per card).
-  vertexSpace: "instance" | "view" = "instance"
+  vertexSpace: "instance" | "view" = "instance",
+  wind = false
 ): NativePacketVisibilityShader {
+  const windEnabled = wind && vertexSpace === "instance" && forward === undefined;
   const clipPosition =
     vertexSpace === "view"
       ? "view.clip_from_world * (eengine_instance_current_object_to_world(instance.source) * vec4f(resident_position(raster_cluster, local_vertex), 1.0))"
@@ -153,6 +156,7 @@ struct NativeVisibilityView {
 @group(0) @binding(5) var<uniform> route: vec4u;
 @group(0) @binding(6) var<storage, read> packet_control: array<u32>;
 ${hashed && foliageSampling === "fast" ? "@group(1) @binding(0) var foliage_noise: texture_2d_array<f32>;" : ""}
+${windEnabled ? foliageWindConsumerWgsl(1, 1, 2, 3) : ""}
 @group(2) @binding(${forward ? 5 : 1}) var<storage, read> native_directory: array<NativeRasterDirectoryEntry>;
 ${
   program === null
@@ -186,15 +190,46 @@ fn native_visibility_vertex(@builtin(vertex_index) vertex: u32) -> NativeVisibil
   let instance = frame_instances[cluster_ref.instance_slot];
   raster_cluster = resident_cluster_read(&resident_heap, cluster_ref.descriptor_slot);
   let local_vertex = ${provoking ? "resident_heap[raster_cluster.topology + 2u + alias_index]" : "alias_index"};
-  output.position = ${clipPosition};
+  ${
+    windEnabled
+      ? `let local_position = surface_source_vertex_position(local_vertex);
+  let transform = eengine_instance_current_object_to_world(instance.source);
+  var displaced_world = (transform * vec4f(local_position, 1.0)).xyz;
+  if ((instance.source.flags & ${GPU_INSTANCE_FLAGS.WindAnimated}u) != 0u && foliage_wind_is_active()) {
+    let has_vc = resident_has_vertex_color(raster_cluster);
+    let wind_bits = eengine_instance_wind_params_bits(instance.source);
+    displaced_world += foliage_wind_displace(
+      local_position,
+      resident_normal(raster_cluster, local_vertex),
+      displaced_world,
+      transform[3].xyz,
+      instance.source.bounds_min.xyz,
+      instance.source.bounds_max.xyz,
+      has_vc,
+      select(vec4f(1.0), resident_color(raster_cluster, local_vertex), has_vc),
+      wind_bits,
+      false
+    );
+    output.position = view.clip_from_world * vec4f(displaced_world, 1.0);
+  } else {
+    output.position = instance.object_to_clip * vec4f(local_position, 1.0);
+  }`
+      : `output.position = ${clipPosition};`
+  }
   output.identity = vec2u(cluster_ref.instance_slot, cluster_ref.descriptor_slot);
   output.primitive = alias_index;
   ${
     program === null
       ? ""
       : `output.material = instance.source.material_handle;
-  ${needsPosition || needsTangent ? "let transform = eengine_instance_current_object_to_world(instance.source);" : ""}
-  ${needsPosition ? "let world_position = transform * vec4f(surface_source_vertex_position(local_vertex), 1.0); output.world_position = world_position;" : ""}
+  ${!windEnabled && (needsPosition || needsTangent) ? "let transform = eengine_instance_current_object_to_world(instance.source);" : ""}
+  ${
+    needsPosition
+      ? windEnabled
+        ? "let world_position = vec4f(displaced_world, 1.0); output.world_position = world_position;"
+        : "let world_position = transform * vec4f(surface_source_vertex_position(local_vertex), 1.0); output.world_position = world_position;"
+      : ""
+  }
   ${vertexInputs.join("\n")}`
   }
   return output;
@@ -295,9 +330,13 @@ fn native_visibility_fragment(fragment: NativeVisibilityVertex${provoking ? "" :
   geometry.push(...(forward?.geometryLayout ?? []));
   const groups = [
     geometry,
-    [...(forward?.lightingLayout ?? []), ...(hashed && foliageSampling === "fast" ? [{
-      binding: 0, visibility: 2, texture: { sampleType: "float" as const, viewDimension: "2d-array" as const }
-    }] : [])],
+    [
+      ...(forward?.lightingLayout ?? []),
+      ...(hashed && foliageSampling === "fast"
+        ? [{ binding: 0, visibility: 2, texture: { sampleType: "float" as const, viewDimension: "2d-array" as const } }]
+        : []),
+      ...(windEnabled ? foliageWindConsumerLayoutEntries(1, 2, 3, 1) : [])
+    ],
     [
       read(forward ? 5 : 1, program === null ? 1 : 3),
       ...(forward?.feedback ? [{ binding: 1, visibility: 2, buffer: { type: "storage" as const } }] : []),

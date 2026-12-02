@@ -1,16 +1,24 @@
 import { GPU_INSTANCE_FLAGS } from "../gpu/GpuInstanceAbi.js";
 import { FINAL_PIXEL_LIGHTING_DIRECTORY_WGSL } from "../gpu/FinalPixelAbi.js";
-import { NATIVE_SURFACE_SETUP_WGSL } from "./native/native_surface_frontend.js";
+import { nativeSurfaceSetupWgsl } from "./native/native_surface_frontend.js";
 import { PRIMARY_SURFACE_POSITION_WGSL } from "./native/native_resolved_position.js";
 import { vsmSamplingWgsl } from "./vsm/vsm_sampling.js";
 import { atmosphereRuntimeWgsl } from "./atmosphere/runtime.js";
 import { cloudBindingsWgsl } from "./clouds.js";
 import type { VsmFilterMode } from "../gpu/GpuVsmFilterAbi.js";
 import { LOCAL_LIGHT_TYPES_WGSL } from "../gpu/GpuLocalLightWorkAbi.js";
+import { foliageWindConsumerWgsl } from "./foliage/foliage_wind.js";
 
-export function opaqueDirectionalLightWgsl(filter: VsmFilterMode, clouds: boolean): string {
+export const OPAQUE_DIRECTIONAL_VIEW_BYTES = 160;
+
+export function opaqueDirectionalLightWgsl(
+  filter: VsmFilterMode,
+  clouds: boolean,
+  wind = false
+): string {
   return /* wgsl */ `
-${NATIVE_SURFACE_SETUP_WGSL}
+${wind ? foliageWindConsumerWgsl(2, 0, 1, 2) : ""}
+${nativeSurfaceSetupWgsl({ wind, viewProjectionExpr: "view.view_projection" })}
 ${PRIMARY_SURFACE_POSITION_WGSL}
 ${LOCAL_LIGHT_TYPES_WGSL}
 ${FINAL_PIXEL_LIGHTING_DIRECTORY_WGSL}
@@ -27,6 +35,7 @@ struct OpaqueDirectionalView {
   dimensions: vec4u,
   camera: vec4f,
   inverse_view_projection: mat4x4f,
+  view_projection: mat4x4f,
 }
 @group(0) @binding(0) var<uniform> view: OpaqueDirectionalView;
 @group(0) @binding(1) var<storage, read> geometry_frame: ViewClusterQueueRead;
@@ -71,16 +80,30 @@ fn opaque_directional_plane(
   let position0 = surface_source_vertex_position(vertices.x);
   let position1 = surface_source_vertex_position(vertices.y);
   let position2 = surface_source_vertex_position(vertices.z);
-  let p0 = transform * vec4f(position0, 1.0);
-  let p1 = transform * vec4f(position1, 1.0);
-  let p2 = transform * vec4f(position2, 1.0);
-  let raw = cross(p1.xyz - p0.xyz, p2.xyz - p0.xyz);
+  var p0 = (transform * vec4f(position0, 1.0)).xyz;
+  var p1 = (transform * vec4f(position1, 1.0)).xyz;
+  var p2 = (transform * vec4f(position2, 1.0)).xyz;
+  ${
+    wind
+      ? `if ((instance.source.flags & ${GPU_INSTANCE_FLAGS.WindAnimated}u) != 0u && foliage_wind_is_active()) {
+    let has_vc = surface_source_has_vertex_color();
+    let wind_bits = eengine_instance_wind_params_bits(instance.source);
+    let pivot = transform[3].xyz;
+    let bmin = instance.source.bounds_min.xyz;
+    let bmax = instance.source.bounds_max.xyz;
+    p0 += foliage_wind_displace(position0, surface_source_vertex_normal(vertices.x).xyz, p0, pivot, bmin, bmax, has_vc, select(vec4f(1.0), surface_source_vertex_color(vertices.x), has_vc), wind_bits, false);
+    p1 += foliage_wind_displace(position1, surface_source_vertex_normal(vertices.y).xyz, p1, pivot, bmin, bmax, has_vc, select(vec4f(1.0), surface_source_vertex_color(vertices.y), has_vc), wind_bits, false);
+    p2 += foliage_wind_displace(position2, surface_source_vertex_normal(vertices.z).xyz, p2, pivot, bmin, bmax, has_vc, select(vec4f(1.0), surface_source_vertex_color(vertices.z), has_vc), wind_bits, false);
+  }`
+      : ""
+  }
+  let raw = cross(p1 - p0, p2 - p0);
   let length2 = dot(raw, raw);
   var normal = vec3f(0.0, 0.0, 1.0);
   if (length2 > 1e-20) {
     normal = raw * inverseSqrt(length2);
   }
-  result.world_plane = vec4f(normal, -dot(normal, p0.xyz));
+  result.world_plane = vec4f(normal, -dot(normal, p0));
   result.valid = true;
   return result;
 }

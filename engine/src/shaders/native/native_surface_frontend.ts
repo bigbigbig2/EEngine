@@ -1,12 +1,19 @@
-import { GPU_INSTANCE_RECORD_WGSL } from "../../gpu/GpuInstanceAbi.js";
+import { GPU_INSTANCE_FLAGS, GPU_INSTANCE_RECORD_WGSL } from "../../gpu/GpuInstanceAbi.js";
 import { GPU_FRAME_INSTANCE_WGSL } from "../../gpu/GpuFrameInstanceAbi.js";
 import { GPU_VISIBILITY_KEY_WGSL } from "../../gpu/GpuVisibilityKeyAbi.js";
+import { WIND_FIELD_FLAG_FIRST_ACTIVE } from "../foliage/foliage_wind.js";
 import { WINNER_INTERPOLATION_WGSL } from "../winner_interpolation.js";
 import { RESIDENT_SURFACE_READER_WGSL } from "../resident_surface_reader.js";
 
 export const NATIVE_SURFACE_SETUP_BYTES = 128;
 
-export const NATIVE_SURFACE_SETUP_WGSL = /* wgsl */ `
+export function nativeSurfaceSetupWgsl(options?: {
+  readonly wind?: boolean;
+  readonly viewProjectionExpr?: string;
+}): string {
+  const wind = options?.wind === true;
+  const vpExpr = options?.viewProjectionExpr ?? "settings.view_projection";
+  return /* wgsl */ `
 ${GPU_INSTANCE_RECORD_WGSL}
 ${GPU_FRAME_INSTANCE_WGSL}
 ${GPU_VISIBILITY_KEY_WGSL}
@@ -37,11 +44,38 @@ fn native_geometry_setup(decoded: EEngineVisibilityKeyResolveResult,
   let position0 = surface_source_vertex_position(vertices.x);
   let position1 = surface_source_vertex_position(vertices.y);
   let position2 = surface_source_vertex_position(vertices.z);
-  result.position.p0 = transform * vec4f(position0, 1.0);
-  result.position.p1 = transform * vec4f(position1, 1.0);
-  result.position.p2 = transform * vec4f(position2, 1.0);
+  var w0 = (transform * vec4f(position0, 1.0)).xyz;
+  var w1 = (transform * vec4f(position1, 1.0)).xyz;
+  var w2 = (transform * vec4f(position2, 1.0)).xyz;
+  ${
+    wind
+      ? `if ((instance.source.flags & ${GPU_INSTANCE_FLAGS.WindAnimated}u) != 0u && foliage_wind_is_active()) {
+    let has_vc = surface_source_has_vertex_color();
+    let wind_bits = eengine_instance_wind_params_bits(instance.source);
+    let pivot = transform[3].xyz;
+    let bmin = instance.source.bounds_min.xyz;
+    let bmax = instance.source.bounds_max.xyz;
+    w0 += foliage_wind_displace(position0, surface_source_vertex_normal(vertices.x).xyz, w0, pivot, bmin, bmax, has_vc, select(vec4f(1.0), surface_source_vertex_color(vertices.x), has_vc), wind_bits, false);
+    w1 += foliage_wind_displace(position1, surface_source_vertex_normal(vertices.y).xyz, w1, pivot, bmin, bmax, has_vc, select(vec4f(1.0), surface_source_vertex_color(vertices.y), has_vc), wind_bits, false);
+    w2 += foliage_wind_displace(position2, surface_source_vertex_normal(vertices.z).xyz, w2, pivot, bmin, bmax, has_vc, select(vec4f(1.0), surface_source_vertex_color(vertices.z), has_vc), wind_bits, false);
+    result.position.p0 = vec4f(w0, 1.0);
+    result.position.p1 = vec4f(w1, 1.0);
+    result.position.p2 = vec4f(w2, 1.0);
+    result.coefficients = winner_build_coefficients(${vpExpr} * result.position.p0,
+      ${vpExpr} * result.position.p1, ${vpExpr} * result.position.p2);
+  } else {
+    result.position.p0 = vec4f(w0, 1.0);
+    result.position.p1 = vec4f(w1, 1.0);
+    result.position.p2 = vec4f(w2, 1.0);
+    result.coefficients = winner_build_coefficients(instance.object_to_clip * vec4f(position0, 1.0),
+      instance.object_to_clip * vec4f(position1, 1.0), instance.object_to_clip * vec4f(position2, 1.0));
+  }`
+      : `result.position.p0 = vec4f(w0, 1.0);
+  result.position.p1 = vec4f(w1, 1.0);
+  result.position.p2 = vec4f(w2, 1.0);
   result.coefficients = winner_build_coefficients(instance.object_to_clip * vec4f(position0, 1.0),
-    instance.object_to_clip * vec4f(position1, 1.0), instance.object_to_clip * vec4f(position2, 1.0));
+    instance.object_to_clip * vec4f(position1, 1.0), instance.object_to_clip * vec4f(position2, 1.0));`
+  }
   let raw = cross(result.position.p1.xyz - result.position.p0.xyz, result.position.p2.xyz - result.position.p0.xyz);
   let length2 = dot(raw, raw);
   var normal = vec3f(0.0, 0.0, 1.0);
@@ -49,12 +83,51 @@ fn native_geometry_setup(decoded: EEngineVisibilityKeyResolveResult,
   result.world_plane = vec4f(normal, -dot(normal, result.position.p0.xyz));
   return result;
 }
+${
+  wind
+    ? `fn native_wind_previous_world(
+  setup: NativeGeometrySetup,
+  instance: EEngineInstanceRecord,
+  weights: vec3f,
+  current_world: vec3f
+) -> vec3f {
+  let prev_from_curr = eengine_instance_previous_from_current(instance);
+  let wind_flags = bitcast<u32>(foliage_wind_uniform.domain_params.z);
+  if (
+    (instance.flags & ${GPU_INSTANCE_FLAGS.WindAnimated}u) == 0u ||
+    !foliage_wind_is_active() ||
+    (wind_flags & ${WIND_FIELD_FLAG_FIRST_ACTIVE}u) != 0u
+  ) {
+    return (prev_from_curr * vec4f(current_world, 1.0)).xyz;
+  }
+  let transform = eengine_instance_current_object_to_world(instance);
+  let has_vc = surface_source_has_vertex_color();
+  let wind_bits = eengine_instance_wind_params_bits(instance);
+  let bmin = instance.bounds_min.xyz;
+  let bmax = instance.bounds_max.xyz;
+  let pivot_prev = (prev_from_curr * vec4f(transform[3].xyz, 1.0)).xyz;
+  let pos0 = surface_source_vertex_position(setup.vertices.x);
+  let pos1 = surface_source_vertex_position(setup.vertices.y);
+  let pos2 = surface_source_vertex_position(setup.vertices.z);
+  let rest_prev0 = (prev_from_curr * (transform * vec4f(pos0, 1.0))).xyz;
+  let rest_prev1 = (prev_from_curr * (transform * vec4f(pos1, 1.0))).xyz;
+  let rest_prev2 = (prev_from_curr * (transform * vec4f(pos2, 1.0))).xyz;
+  let prev0 = rest_prev0 + foliage_wind_displace(pos0, surface_source_vertex_normal(setup.vertices.x).xyz, rest_prev0, pivot_prev, bmin, bmax, has_vc, select(vec4f(1.0), surface_source_vertex_color(setup.vertices.x), has_vc), wind_bits, true);
+  let prev1 = rest_prev1 + foliage_wind_displace(pos1, surface_source_vertex_normal(setup.vertices.y).xyz, rest_prev1, pivot_prev, bmin, bmax, has_vc, select(vec4f(1.0), surface_source_vertex_color(setup.vertices.y), has_vc), wind_bits, true);
+  let prev2 = rest_prev2 + foliage_wind_displace(pos2, surface_source_vertex_normal(setup.vertices.z).xyz, rest_prev2, pivot_prev, bmin, bmax, has_vc, select(vec4f(1.0), surface_source_vertex_color(setup.vertices.z), has_vc), wind_bits, true);
+  return prev0 * weights.x + prev1 * weights.y + prev2 * weights.z;
+}`
+    : ""
+}
 fn native_safe_normal(value: vec3f, fallback: vec3f) -> vec3f {
   let length2 = dot(value, value);
   if (length2 > 1e-20) { return value * inverseSqrt(length2); }
   return fallback;
 }
 `;
+}
+
+export const NATIVE_SURFACE_SETUP_WGSL = nativeSurfaceSetupWgsl();
 
 export function nativeSurfaceAttributeWgsl(
   centerKinds: ReadonlySet<number>,

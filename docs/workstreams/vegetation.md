@@ -28,10 +28,11 @@ verifies:
 
 ## 状态（2026-12-03）
 
-- **当前整卡**：**M1（植被物理着色与全局双帧风场 · 共享底座）**——设计已完成全源码审计与模板对齐，**待用户批准后开工**，尚无 M1 生产代码提交。
-- **已落地前置**：通用底层引擎 **模块 A**（`GpuInstanceGroups` 64-slot 空间组前置剔除、`emit_visible_seeds` GPU 直接 $O(N_{\text{visible}})$ 种子发射、VSM 0 脏页短路与 `maximum_slope = 64.0` 收紧）已于 `ad7efeb3` 提交并验证通过（70/70 点名 Node 单测 + 8/8 实机 GPU Oracle 全绿）。
-- **已退役路线**：原百万零件平铺与 OEGPACK 7 `AssemblyDag` 设计已归档至 [历史设计](../history/design/eengine-vegetation-instance-hierarchy-2026-11.md)，不再施工；原版松林仅作外部通用标杆素材。
-- **阻塞与下一步**：无客观前置阻塞；等待用户审阅 [设计](../design/eengine-vegetation-system-2026-12.md) 与本页 M1 模块卡，获批后提交文档并连续推进 M1 整卡直至集中验收闭合。
+- **已完成整卡**：
+  - **模块 A**（`ad7efeb3`）：通用底层几何前置剔除 + GPU 直接 $O(N_{\text{visible}})$ 种子发射 + VSM 0 脏页短路。
+  - **M1（已完成 · 集中验收 G1–G7 全绿）**：Filament `41f996de8f` 直光/IBL 次表面散射 + WickedEngine `0c97cfcd` 双帧全局风场 + 保守剔除 + 全 4 几何消费者同步 + 双帧精确运动向量 + 非植被 V5 零税（Bistro 1080p `+0.13 ms`、`OpaqueDirectionalLight` 零风分支零增绑）。
+- **当前推进**：按用户 `/goal` 授权进入 **M2（通道 A 宏观树远景 Octahedral Impostor）**：先逐行核读 `SmartImposter` / `Godot-Octahedral-Impostors` / `WickedEngine` 源码并落盘详细设计与 M2 模块卡，检查无误后再开工。
+- **已退役路线**：原百万零件平铺与 OEGPACK 7 `AssemblyDag` 设计已归档至 [历史设计](../history/design/eengine-vegetation-instance-hierarchy-2026-11.md)，不再施工；原版松林仅作 M5 外部通用标杆素材。
 
 ---
 
@@ -42,10 +43,10 @@ verifies:
 | 模块 | 目标与设计链接 | 验收口径 | 实测链接 / 未测 | 提交 |
 | :--- | :--- | :--- | :--- | :--- |
 | **A（已完成）** | 引擎通用几何前置剔除 + GPU 直接种子发射 + VSM 0 脏页短路与斜率收紧 | 70/70 点名 Node + 8/8 实机 GPU Oracle | [日志](vegetation-log.md) · Bistro 1080p 基线 `12.06 ms` | `ad7efeb3` |
-| **M1（当前卡）** | 共享底座：Filament `41f996de8f` 双面次表面散射 + WickedEngine `0c97cfcd` 双帧风场 + 全 6 消费者同步 · [设计 §3](../design/eengine-vegetation-system-2026-12.md#3-下一模块m1的端到端闭环植被物理着色与全局双帧风场) | 见 [M1 集中验收](#集中验收) | 未测（未开工） | — |
-| **M2（后续边界）** | 通道 A 宏观树远景 Octahedral Impostor 烘焙与 `cull_instances` 双轨分流 · [设计 §6](../design/eengine-vegetation-system-2026-12.md#6-后续模块边界m2m5与待决问题) | M1 闭合后开卡定阈值 | 未开工 | — |
-| **M3（后续边界）** | 通道 B 程序化 GPU 地被散射（独立 24 B/实例有界缓冲）+ Bend SSS 屏幕接触阴影 · [设计 §6](../design/eengine-vegetation-system-2026-12.md#6-后续模块边界m2m5与待决问题) | M1 闭合后开卡定阈值 | 未开工 | — |
-| **M4（后续边界）** | VSM 静动分离缓存 + WPO Disable Distance（防风吹爆页） · [设计 §6](../design/eengine-vegetation-system-2026-12.md#6-后续模块边界m2m5与待决问题) | M1 闭合后开卡定阈值 | 未开工 | — |
+| **M1（已完成）** | 共享底座：Filament `41f996de8f` 双面次表面散射 + WickedEngine `0c97cfcd` 双帧风场 + 全 6 消费者同步 · [设计 §3](../design/eengine-vegetation-system-2026-12.md#3-下一模块m1的端到端闭环植被物理着色与全局双帧风场) | 见 [M1 集中验收](#集中验收)（G1–G7 全 PASS） | [性能页](../performance/vegetation.md) · 58/58 Node + 5/5 GPU Oracle + Bistro `+0.13 ms` | 本轮提交 |
+| **M2（下一步）** | 通道 A 宏观树远景 Octahedral Impostor 烘焙与 `cull_instances` 双轨分流 · [设计 §6](../design/eengine-vegetation-system-2026-12.md#6-后续模块边界m2m5与待决问题) | 核读上游源码后开卡定阈值 | 待设计 | — |
+| **M3（后续边界）** | 通道 B 程序化 GPU 地被散射（独立 24 B/实例有界缓冲）+ Bend SSS 屏幕接触阴影 · [设计 §6](../design/eengine-vegetation-system-2026-12.md#6-后续模块边界m2m5与待决问题) | M2 闭合后核读上游源码开卡 | 未开工 | — |
+| **M4（后续边界）** | VSM 静动分离缓存 + WPO Disable Distance（防风吹爆页） · [设计 §6](../design/eengine-vegetation-system-2026-12.md#6-后续模块边界m2m5与待决问题) | M3 闭合后核读上游源码开卡 | 未开工 | — |
 | **M5（后续边界）** | 原版 `polyhaven_pine_fir_forest.blend` 1080p 60 FPS 综合标杆验收 + 退役死链清理 · [设计 §6](../design/eengine-vegetation-system-2026-12.md#6-后续模块边界m2m5与待决问题) | M1–M4 闭合后开卡 | 未开工 | — |
 
 ---

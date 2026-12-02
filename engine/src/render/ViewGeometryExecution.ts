@@ -39,6 +39,8 @@ import { viewGeometrySelectionWgsl } from "../shaders/view_geometry_selection.js
 import { viewGeometryPacketWgsl } from "../shaders/view_geometry_packet.js";
 import { VIEW_GEOMETRY_INSTANCES_WGSL } from "../shaders/view_geometry_instances.js";
 import {
+  VIEW_CULL_SETTINGS_BYTES,
+  VIEW_CULL_SETTINGS_WORDS,
   VIEW_GEOMETRY_CULL_GROUPS_WGSL,
   VIEW_GEOMETRY_CULL_PREPARE_WGSL,
   VIEW_GEOMETRY_CULL_INSTANCES_WGSL,
@@ -95,11 +97,11 @@ export function viewGeometryLayoutEntries(banks: number) {
     visibility: 4,
     buffer: { type: "uniform", minBindingSize }
   });
-  const cullGroups = [uniform(0, 256), uniform(1, 32), read(2), read(3), write(4)];
-  const cullPrepare = [uniform(0, 32), read(1), read(2), read(3), write(4)];
+  const cullGroups = [uniform(0, 256), uniform(1, VIEW_CULL_SETTINGS_BYTES), read(2), read(3), write(4)];
+  const cullPrepare = [uniform(0, VIEW_CULL_SETTINGS_BYTES), read(1), read(2), read(3), write(4)];
   const cullInstances = [
     uniform(0, 256),
-    uniform(1, 32),
+    uniform(1, VIEW_CULL_SETTINGS_BYTES),
     read(2),
     read(3),
     read(4),
@@ -371,6 +373,8 @@ export interface ViewGeometryFrame {
   readonly excludedFlags?: number;
   readonly demandFlags?: number;
   readonly coneEnabled?: boolean;
+  /** Conservative world-space wind displacement pad (meters) for WindAnimated culling. */
+  readonly windMaxDisplacement?: number;
 }
 
 /** Single View execution owner. Packet resources live only through ordered draw
@@ -478,7 +482,8 @@ export class ViewGeometryExecution {
   readonly #rasterBundles: readonly GPURenderBundle[] | null;
   readonly #controlWords = new Uint32Array(VIEW_GEOMETRY_CONTROL_BYTES / 4);
   readonly #shadowFlag = new Float32Array(1);
-  readonly #cullWords = new Uint32Array(8);
+  readonly #cullWords = new Uint32Array(VIEW_CULL_SETTINGS_WORDS);
+  readonly #cullFloats = new Float32Array(this.#cullWords.buffer);
   readonly #instanceWords = new Uint32Array(4);
   readonly #packetWords = new Uint32Array(8);
   readonly #rasterPayloadWords = new Uint32Array(4);
@@ -668,7 +673,7 @@ export class ViewGeometryExecution {
       );
       this.#cullSettings = buffer(
         "View pre-cull settings",
-        32,
+        VIEW_CULL_SETTINGS_BYTES,
         GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
       );
       this.#cullDispatch = buffer(
@@ -1273,7 +1278,9 @@ export class ViewGeometryExecution {
         this.capacity.provoking,
         undefined,
         route.hashed,
-        this.graphics.foliage.sampling
+        this.graphics.foliage.sampling,
+        "instance",
+        !!route.wind
       );
       const layouts = shader.groups.map((entries) =>
         this.graphics.pipeline_layouts.obtainBindGroupLayout({ entries })
@@ -1286,10 +1293,20 @@ export class ViewGeometryExecution {
           )
         : undefined;
       if (inputs) device.queue.writeBuffer(inputs, 0, route.frameInputs);
+      const group1Entries: GPUBindGroupEntry[] = [];
+      if (route.hashed && this.graphics.foliage.sampling === "fast") {
+        group1Entries.push({ binding: 0, resource: this.graphics.foliageNoise.view });
+      }
+      if (route.wind) {
+        const wind = this.graphics.globalWind.bindings;
+        group1Entries.push(
+          { binding: 1, resource: { buffer: wind.uniformBuffer } },
+          { binding: 2, resource: wind.textureView },
+          { binding: 3, resource: wind.sampler }
+        );
+      }
       const common = [
-        device.createBindGroup({ layout: layouts[1]!, entries:
-          route.hashed && this.graphics.foliage.sampling === "fast"
-            ? [{ binding: 0, resource: this.graphics.foliageNoise.view }] : [] }),
+        device.createBindGroup({ layout: layouts[1]!, entries: group1Entries }),
         device.createBindGroup({
           layout: layouts[2]!,
           entries: [
@@ -1413,6 +1430,7 @@ export class ViewGeometryExecution {
     const requiredFlags = (frame.requiredFlags ?? 0) >>> 0;
     const excludedFlags = (frame.excludedFlags ?? GPU_INSTANCE_FLAGS.Transparent) >>> 0;
     const slotCapacity = patchMode ? this.#patchSlotsCapacity : this.#visibleSlotsCapacity;
+    const windPad = shadowMode ? 0 : Math.max(0, frame.windMaxDisplacement ?? 0);
     this.#cullWords[0] = instanceGroups.groupCount;
     this.#cullWords[1] = Math.max(this.scene.highWaterCount, instanceGroups.highWater);
     this.#cullWords[2] = maxGroupsPerDim;
@@ -1421,6 +1439,10 @@ export class ViewGeometryExecution {
     this.#cullWords[5] = excludedFlags;
     this.#cullWords[6] = this.#visibleGroupsCapacity;
     this.#cullWords[7] = slotCapacity;
+    this.#cullFloats[8] = windPad;
+    this.#cullFloats[9] = 0;
+    this.#cullFloats[10] = 0;
+    this.#cullFloats[11] = 0;
     device.queue.writeBuffer(this.#cullSettings, 0, this.#cullWords);
 
     this.#instanceWords[0] = slotCapacity;
@@ -1473,7 +1495,7 @@ export class ViewGeometryExecution {
         for (let lane = 0; lane < 16; lane++)
           settings.setFloat32(at + 48 + lane * 4, previous?.[lane] ?? Number(lane % 5 === 0), true);
         settings.setUint32(at + 112, this.#nodeCapacity, true);
-        settings.setUint32(at + 116, 0, true);
+        settings.setFloat32(at + 116, windPad, true);
         settings.setUint32(at + 120, this.#frontierWord, true);
         settings.setUint32(at + 124, maxGroupsPerDim, true);
       }

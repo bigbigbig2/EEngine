@@ -70,6 +70,9 @@ fn resident_color(cluster: ResidentCluster, vertex: u32) -> vec4f {
   resident_v5_bank = cluster.bank;
   return frame_vertex_color_v5(cluster.vertex_byte, resident_v5_meshlet(cluster), resident_v5_format(cluster), vertex);
 }
+fn resident_has_vertex_color(cluster: ResidentCluster) -> bool {
+  return (cluster.format & 32u) != 0u;
+}
 `;
 
 export function residentGeometryBanks(group: number, firstBinding: number, count: number): string {

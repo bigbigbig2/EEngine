@@ -40,6 +40,11 @@ export {
 export type { RendererConfig } from "./render/RendererConfig.js";
 export type { FoliageSettings } from "./render/foliage/FoliageSettings.js";
 export {
+  FoliageWindInput,
+  type FoliageWindPatch,
+  type FoliageWindSnapshot,
+} from "./render/foliage/WindState.js";
+export {
   AMBIENT_OCCLUSION_DEFAULT_SETTINGS,
   resolveAmbientOcclusionSettings,
   type AmbientOcclusionSettings,

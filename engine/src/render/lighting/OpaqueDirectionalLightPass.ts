@@ -1,11 +1,16 @@
 import type { NativeSurfaceGeometry } from "../surface/NativeSurface.js";
 import type { VsmFilterMode } from "../../gpu/GpuVsmFilterAbi.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
-import { opaqueDirectionalLightWgsl } from "../../shaders/opaque_directional_light.js";
+import {
+  OPAQUE_DIRECTIONAL_VIEW_BYTES,
+  opaqueDirectionalLightWgsl
+} from "../../shaders/opaque_directional_light.js";
 import { cloudLayoutEntries } from "../environment/CloudResources.js";
 import { createNativeTextureView } from "../../gpu/GPUTextureDescriptors.js";
 import { PACKED_CAMERA_TYPE } from "../../shaders/packed_camera.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
+import { foliageWindConsumerLayoutEntries } from "../../shaders/foliage/foliage_wind.js";
+import type { GlobalWindBindings } from "../foliage/GlobalWindField.js";
 
 interface DirectionalPipeline {
   readonly layouts: readonly GPUBindGroupLayout[];
@@ -15,6 +20,9 @@ interface DirectionalPipeline {
 
 const CAMERA_INVERSE_VIEW_PROJECTION_OFFSET = PACKED_CAMERA_TYPE.fields.find(
   (field) => field.name === "view_projection_matrix_inverse"
+)!.offset;
+const CAMERA_VIEW_PROJECTION_OFFSET = PACKED_CAMERA_TYPE.fields.find(
+  (field) => field.name === "view_projection_matrix"
 )!.offset;
 
 const BASE_LIGHTING_BINDINGS = new Set([2, 8, 9, 10, 12, 14, 16]);
@@ -40,8 +48,8 @@ export class OpaqueDirectionalLightPass {
     return this.sampler;
   }
 
-  prepare(filter: VsmFilterMode, clouds: boolean): Promise<void> {
-    const key = `${filter}/${clouds}`;
+  prepare(filter: VsmFilterMode, clouds: boolean, wind = false): Promise<void> {
+    const key = `${filter}/${clouds}/${wind}`;
     const previous = this.pipelines.get(key);
     if (previous) {
       return previous.ready;
@@ -83,7 +91,8 @@ export class OpaqueDirectionalLightPass {
         { binding: 16, visibility: 4, sampler: { type: "non-filtering" } },
         { binding: 20, visibility: 4, sampler: { type: "filtering" } },
         ...(clouds ? cloudLayoutEntries(21, 4, true) : [])
-      ]
+      ],
+      ...(wind ? [foliageWindConsumerLayoutEntries(0, 1, 2, 4)] : [])
     ];
     const storage = groups.flat().filter((entry) => entry.buffer?.type === "read-only-storage").length;
     const sampled = groups.flat().filter((entry) => entry.texture).length;
@@ -96,7 +105,7 @@ export class OpaqueDirectionalLightPass {
       throw new RangeError("Opaque directional footprint exceeds negotiated device limits");
     }
     const layouts = groups.map((entries) => this.device.createBindGroupLayout({ entries }));
-    const source = opaqueDirectionalLightWgsl(filter, clouds);
+    const source = opaqueDirectionalLightWgsl(filter, clouds, wind);
     const candidate: DirectionalPipeline = {
       layouts,
       ready: this.device
@@ -118,15 +127,18 @@ export class OpaqueDirectionalLightPass {
     frame: {
       readonly filter: VsmFilterMode;
       readonly clouds: boolean;
+      readonly windEnabled?: boolean;
       readonly settings: GPUBuffer;
       readonly camera: GPUBuffer;
       readonly geometry: NativeSurfaceGeometry;
       readonly visibility: GPUTexture;
       readonly output: GPUTexture;
       readonly lighting: readonly GPUBindGroupEntry[];
+      readonly wind?: GlobalWindBindings;
     }
   ): void {
-    const program = this.pipelines.get(`${frame.filter}/${frame.clouds}`);
+    const windEnabled = frame.windEnabled === true;
+    const program = this.pipelines.get(`${frame.filter}/${frame.clouds}/${windEnabled}`);
     if (!program?.pipeline || this.destroyed) {
       throw new Error("Opaque directional pipeline must be admitted before frame encoding");
     }
@@ -134,7 +146,7 @@ export class OpaqueDirectionalLightPass {
       frame.output.format !== "rgba16float" ||
       frame.output.width !== frame.visibility.width ||
       frame.output.height !== frame.visibility.height ||
-      frame.settings.size < 96 ||
+      frame.settings.size < OPAQUE_DIRECTIONAL_VIEW_BYTES ||
       (frame.output.usage & (GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING)) !==
         (GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING)
     ) {
@@ -147,6 +159,15 @@ export class OpaqueDirectionalLightPass {
       32,
       64
     );
+    if (windEnabled) {
+      encoder.copyBufferToBuffer(
+        frame.camera,
+        CAMERA_VIEW_PROJECTION_OFFSET,
+        frame.settings,
+        96,
+        64
+      );
+    }
     const geometry: GPUBindGroupEntry[] = [
       { binding: 0, resource: { buffer: frame.settings } },
       { binding: 1, resource: { buffer: frame.geometry.completion } },
@@ -184,6 +205,17 @@ export class OpaqueDirectionalLightPass {
     pass.setPipeline(program.pipeline);
     pass.setBindGroup(0, this.bindings.create(this.device, { layout: program.layouts[0]!, entries: geometry }));
     pass.setBindGroup(1, this.bindings.create(this.device, { layout: program.layouts[1]!, entries: lighting }));
+    if (windEnabled) {
+      if (frame.wind === undefined) {
+        throw new Error("Wind-enabled opaque directional pass requires GlobalWindField bindings");
+      }
+      const windEntries: GPUBindGroupEntry[] = [
+        { binding: 0, resource: { buffer: frame.wind.uniformBuffer } },
+        { binding: 1, resource: frame.wind.textureView },
+        { binding: 2, resource: frame.wind.sampler }
+      ];
+      pass.setBindGroup(2, this.bindings.create(this.device, { layout: program.layouts[2]!, entries: windEntries }));
+    }
     pass.dispatchWorkgroups(Math.ceil(frame.output.width / 8), Math.ceil(frame.output.height / 8));
     pass.end();
   }

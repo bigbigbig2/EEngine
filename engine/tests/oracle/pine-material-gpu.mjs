@@ -80,6 +80,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   material.energyCompensation = vec3f(1.0);
   material.translucency = vec3f(${program.outputs.translucencyColor.map(c => `values[${c}]`).join(", ")});
   material.translucencyWeight = clamp(values[${program.outputs.translucencyWeight[0]}], 0.0, 1.0);
+  material.subsurfacePower = 12.0;
+  material.subsurfaceThickness = 0.35;
   var geometry: SurfaceGeometry;
   geometry.shading_normal = vec3f(0.0, 0.0, 1.0);
   geometry.geometric_normal = geometry.shading_normal;
@@ -89,7 +91,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   apply_direct_physical(vec3f(3.0), back, &reflected);
   output[id.x * 2u] = vec4f(reflected.diffuse, values[${program.outputs.alpha[0]}]);
   let front = prepare_direct_physical(normalize(vec3f(0.1, 0.0, 1.0)), geometry, material);
-  output[id.x * 2u + 1u] = vec4f(front.translucency * front.translucency_no_l, material.translucencyWeight);
+  var front_zero_vis: ReflectedLight;
+  apply_direct_physical_visible(vec3f(3.0), 0.0, front, &front_zero_vis);
+  output[id.x * 2u + 1u] = vec4f(front_zero_vis.diffuse, material.translucencyWeight);
 }`;
     const module = device.createShaderModule({ label: "Pine production native lobe probe", code: source });
     assert.deepEqual((await module.getCompilationInfo()).messages.filter(m => m.type === "error"), []);
@@ -114,18 +118,26 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     await readback.mapAsync(GPUMapMode.READ);
     const values = new Float32Array(readback.getMappedRange());
     let maximum = 0, alphaMaximum = 0, negativeControl = 0, lit = 0;
+    const backDirLen = Math.sqrt(1.01);
+    const noLBack = -1 / backDirLen;
+    const voNegLBack = 1 / backDirLen;
+    const thickness = 0.35;
+    const power = 12.0;
+    const forwardScatter = Math.pow(2, voNegLBack * power - power);
+    const backScatter = Math.min(Math.max(noLBack * thickness + (1 - thickness), 0), 1) * 0.5;
+    const expectedSubsurface = (backScatter + (1 - backScatter) * forwardScatter) * (1 - thickness);
     for (let i = 0; i < count; i++) {
       const denominator = Math.max(probes.alpha[i * 4], 1 / 255);
       const weight = Math.min(1, .4 * probes.mask[i * 4] / denominator);
       for (let c = 0; c < 3; c++) {
         const actual = values[i * 8 + c];
-        const expected = probes.base[i * 4 + c] * weight * (1 / Math.sqrt(1.01)) * 3 / Math.PI;
+        const expected = probes.base[i * 4 + c] * weight * expectedSubsurface * 3 / Math.PI;
         assert(Number.isFinite(actual));
         maximum = Math.max(maximum, Math.abs(actual - expected));
-        assert.equal(values[i * 8 + 4 + c], 0, "front light cannot become back transmission");
+        assert.equal(values[i * 8 + 4 + c], 0, "zero visibility must yield zero subsurface radiance");
         lit += Number(expected > .0001);
         const wrongWeight = Math.min(1, .4 * probes.alpha[i * 4] / denominator);
-        negativeControl = Math.max(negativeControl, Math.abs(expected - probes.base[i * 4 + c] * wrongWeight * 3 / Math.PI / Math.sqrt(1.01)));
+        negativeControl = Math.max(negativeControl, Math.abs(expected - probes.base[i * 4 + c] * wrongWeight * expectedSubsurface * 3 / Math.PI));
       }
       alphaMaximum = Math.max(alphaMaximum, Math.abs(values[i * 8 + 3] - probes.alpha[i * 4]));
       maximum = Math.max(maximum, Math.abs(values[i * 8 + 7] - weight));

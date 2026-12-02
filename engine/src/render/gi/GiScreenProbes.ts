@@ -2,6 +2,7 @@ import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import type { PhysicalEnvironmentView } from "../environment/PhysicalEnvironmentRuntime.js";
+import type { GlobalWindBindings } from "../foliage/GlobalWindField.js";
 import { loadSssrNoiseTables } from "../reflections/SssrNoiseData.js";
 import type { NativeSurfaceGeometry } from "../surface/NativeSurface.js";
 import type { GPUViewContext } from "../ViewContext.js";
@@ -71,6 +72,7 @@ export interface GiScreenProbeEncodeInput {
   readonly worldRadianceCache?: GiWorldRadianceCache | null;
   readonly physical: PhysicalEnvironmentView | null;
   readonly authoredEnvironment: GPUTextureView | null;
+  readonly wind: GlobalWindBindings;
 }
 
 interface ScreenProbePipelines {
@@ -1030,6 +1032,9 @@ export class GiScreenProbes {
           { binding: 6, resource: { buffer: input.geometry.banks[3] } },
           { binding: 7, resource: visibilityView },
           { binding: 8, resource: depthView },
+          { binding: 10, resource: { buffer: input.wind.uniformBuffer } },
+          { binding: 11, resource: input.wind.textureView },
+          { binding: 12, resource: input.wind.sampler },
         ],
       });
       const wrcMark = input.worldRadianceCache?.ready ? input.worldRadianceCache.markResources : null;
@@ -1277,6 +1282,9 @@ export class GiScreenProbes {
           { binding: 6, resource: { buffer: input.geometry.banks[3] } },
           { binding: 7, resource: visibilityView },
           { binding: 8, resource: depthView },
+          { binding: 10, resource: { buffer: input.wind.uniformBuffer } },
+          { binding: 11, resource: input.wind.textureView },
+          { binding: 12, resource: input.wind.sampler },
         ],
       });
       // Group 1 binds ONLY the exact read-only Surface Cache subset statically referenced by

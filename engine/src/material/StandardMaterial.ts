@@ -102,6 +102,16 @@ export class StandardMaterial extends Material {
   /** Thin diffuse transmission used by the explicit foliage profile. */
   translucency_color = new Color(0, 0, 0);
   translucency_weight = 0;
+  /** Filament subsurface forward-scattering exponent (higher = tighter backlit lobe). */
+  subsurface_power = 12;
+  /** Filament subsurface thickness in [0, 1] (0 = thin translucent leaf, 1 = opaque). */
+  subsurface_thickness = 0.35;
+  /** Primary trunk/branch wind sway strength in [0, 4] (0 disables wind animation). */
+  wind_strength = 0;
+  /** Secondary twig/leaf high-frequency wind flutter amplitude in [0, 4]. */
+  wind_flutter = 0;
+  /** When true, RGBA8 vertex colors encode (R=trunk, G=flutter, B=phase, A=canopyAO) instead of albedo tint. */
+  wind_vertex_color_weights = false;
   ambient_factors = new LinearModifier(1, 1);
 
   /** Numeric/raster mutations; source publication separately captures topology. */
@@ -111,11 +121,14 @@ export class StandardMaterial extends Material {
   constructor() {
     super();
     let coverage = materialCoverageMode(this);
+    let windAnimated = isMaterialWindAnimated(this);
     const changed = () => {
       this.onChanged.send1(this);
       const next = materialCoverageMode(this);
-      if (next !== coverage) {
+      const nextWind = isMaterialWindAnimated(this);
+      if (next !== coverage || nextWind !== windAnimated) {
         coverage = next;
+        windAnimated = nextWind;
         this.onStructureChanged.send1(this);
       }
     };
@@ -128,7 +141,10 @@ export class StandardMaterial extends Material {
       "draw_side",
       "draw_mode",
       "transparency_mode",
-      "is_unlit"
+      "is_unlit",
+      "wind_strength",
+      "wind_flutter",
+      "wind_vertex_color_weights"
     ]);
     const observeArray = (input: unknown): unknown =>
       Array.isArray(input)
@@ -217,6 +233,11 @@ export class StandardMaterial extends Material {
       this.emissive_factor.hash(),
       this.translucency_color.hash(),
       hashFloat(this.translucency_weight),
+      hashFloat(this.subsurface_power),
+      hashFloat(this.subsurface_thickness),
+      hashFloat(this.wind_strength),
+      hashFloat(this.wind_flutter),
+      this.wind_vertex_color_weights ? 1 : 0,
       this.ambient_factors.hash(),
       hashOptional(this.texture_albedo),
       hashOptional(this.texture_normal),
@@ -329,9 +350,23 @@ export class StandardMaterial extends Material {
       this.emissive_factor.equals(other.emissive_factor) &&
       this.translucency_color.equals(other.translucency_color) &&
       this.translucency_weight === other.translucency_weight &&
+      this.subsurface_power === other.subsurface_power &&
+      this.subsurface_thickness === other.subsurface_thickness &&
+      this.wind_strength === other.wind_strength &&
+      this.wind_flutter === other.wind_flutter &&
+      this.wind_vertex_color_weights === other.wind_vertex_color_weights &&
       this.ambient_factors.equals(other.ambient_factors)
     );
   }
+}
+
+export function isMaterialWindAnimated(
+  material: Pick<StandardMaterial, "wind_strength" | "wind_flutter">
+): boolean {
+  return (
+    (Number.isFinite(material.wind_strength) && material.wind_strength > 0) ||
+    (Number.isFinite(material.wind_flutter) && material.wind_flutter > 0)
+  );
 }
 
 const EXTRA_UV_ROLES = [

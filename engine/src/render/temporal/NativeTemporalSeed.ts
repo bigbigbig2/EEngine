@@ -97,6 +97,11 @@ export class NativeTemporalSeed {
     return this.prepared?.previousValid ?? this.submittedPreviousValid;
   }
 
+  /** Read-only GPU texture handle for validation oracles (never allocates or submits). */
+  oracleSeedTexture(): GPUTexture | null {
+    return this.active?.seed ?? null;
+  }
+
   constructor(
     private readonly device: GPUDevice,
     private readonly accounting?: ResourceAccounting,

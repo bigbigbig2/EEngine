@@ -1486,6 +1486,20 @@ entry: "runPineMaterialGpu",
       "Phase 1 pre-cull proof: off-screen VSM caster patch snapshot, 0-dirty-page O(0) shadow bypass, 16,384-instance >97% spatial pre-cull, and incremental GpuScene.patch() group updates."
   }),
   Object.freeze({
+    name: "foliage-shading-wind",
+    file: "engine/tests/oracle/foliage-shading-wind-gpu.mjs",
+    entry: "runFoliageShadingWindGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: [
+      "engine/src/assets/web-cook/wasm/vendor/",
+      "engine/src/assets/codec/vendor/",
+      "engine/src/render/assets/"
+    ],
+    timeoutMs: 180000,
+    description:
+      "M1 foliage shared foundation proof: Filament 41f996de8f direct/IBL subsurface & zero cave glow, WickedEngine 0c97cfcd dual-frame wind field, 4-consumer displacement sync (including GI 0.0001 depth check), dynamic reversal motion vectors, uncolored root pinning, edge conservative culling, and live material patch."
+  }),
+  Object.freeze({
     name: "self-test-wrong-kernel",
     file: "tools/gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",
     url: "/__gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",

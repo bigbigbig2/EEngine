@@ -83,6 +83,8 @@ export function standardAppearanceParameters(material: StandardMaterial): Readon
     ["coat weight", material.clearcoat_factor],
     ["coat roughness", material.clearcoat_roughness_factor],
     ["translucency weight", material.translucency_weight],
+    ["subsurface power", material.subsurface_power],
+    ["subsurface thickness", material.subsurface_thickness],
   ] as const)
     p.set(name, value);
   return p;

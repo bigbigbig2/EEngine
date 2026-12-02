@@ -56,14 +56,14 @@ export function lowerStandardAppearanceGraph(
   };
 
   const base = leaf("base");
-  const color = g.input("vertexColor", 3, "geometry", { low: 0, high: 1 });
+  const color = g.input("vertexColor", 4, "geometry", { low: 0, high: 1 });
   const colorFactors = [material.diffuse_color.r, material.diffuse_color.g, material.diffuse_color.b];
   const baseChannels = colorFactors.map((value, index) => {
     const constant = finite(value, `base color ${index}`);
-    return multiply(
-      multiply(g.parameter(`base color ${index}`, constant), channel(color, index)),
-      channel(base, index),
-    );
+    const tinted = material.wind_vertex_color_weights
+      ? g.parameter(`base color ${index}`, constant)
+      : multiply(g.parameter(`base color ${index}`, constant), channel(color, index));
+    return multiply(tinted, channel(base, index));
   });
   g.output("baseColor", g.combine(...baseChannels));
   g.output("alpha", scaleField(material.diffuse_color.a, channel(base, 3), "alpha"));
@@ -80,9 +80,15 @@ export function lowerStandardAppearanceGraph(
   );
   const ao = leaves.has("occlusion") ? leaf("occlusion") : orm;
   const strength = boundedFactor(material.ambient_factors.a, "occlusion strength");
+  const textureAo = g.operation(
+    "mix",
+    one,
+    channel(ao, 0),
+    g.parameter("occlusion strength", strength, { low: 0, high: 1 }),
+  );
   g.output(
     "occlusion",
-    g.operation("mix", one, channel(ao, 0), g.parameter("occlusion strength", strength, { low: 0, high: 1 })),
+    material.wind_vertex_color_weights ? multiply(textureAo, channel(color, 3)) : textureAo,
   );
   g.output(
     "emissive",
@@ -105,6 +111,22 @@ export function lowerStandardAppearanceGraph(
   g.output(
     "translucencyWeight",
     g.parameter("translucency weight", boundedFactor(material.translucency_weight, "translucency weight"), { low: 0, high: 1 }),
+  );
+  g.output(
+    "subsurfacePower",
+    g.parameter(
+      "subsurface power",
+      Math.min(Math.max(finite(material.subsurface_power, "subsurface power"), 0.5), 64),
+      { low: 0.5, high: 64 },
+    ),
+  );
+  g.output(
+    "subsurfaceThickness",
+    g.parameter(
+      "subsurface thickness",
+      boundedFactor(material.subsurface_thickness, "subsurface thickness"),
+      { low: 0, high: 1 },
+    ),
   );
   const mappedNormal = (role: "normal" | "coatNormal", scale: number): AppearanceRef => {
     if (!leaves.has(role)) return g.constant([0, 0, 1]);

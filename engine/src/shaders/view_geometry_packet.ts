@@ -245,7 +245,8 @@ fn emit_indexed_packet(@builtin(workgroup_id) group: vec3u,
   let vp_packed = settings.payload.z;
   let vp_w = f32(vp_packed & 0xffffu);
   let vp_h = f32(vp_packed >> 16u);
-  let micro_cull = vp_w > 0.0 && vp_h > 0.0 && bin != 0xffffffffu;
+  let micro_cull = vp_w > 0.0 && vp_h > 0.0 && bin != 0xffffffffu &&
+    (instance.source.flags & ${GPU_INSTANCE_FLAGS.WindAnimated}u) == 0u;
   if micro_cull {
     for (var v = lane; v < safe_vertices; v += 64u) {
       wg_clip[v] = instance.object_to_clip * vec4f(resident_position(cluster, v), 1.0);

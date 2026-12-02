@@ -13,6 +13,7 @@ import {
   type SssrDebug
 } from "../reflections/SssrDebug.js";
 import { VSM_FILTER_NOISE_PHASES } from "../../gpu/GpuVsmFilterAbi.js";
+import { OPAQUE_DIRECTIONAL_VIEW_BYTES } from "../../shaders/opaque_directional_light.js";
 import { nativeWinnerGeometry } from "../ResidentWinnerGeometry.js";
 import { nativeSurfacePhysicalSunEntries } from "../../shaders/native/native_surface_lighting.js";
 import { FrameGraph, FrameGraphBindingLayout, type CompiledFrameGraph } from "../../framegraph/FrameGraph.js";
@@ -156,7 +157,7 @@ function compileSceneGraph(
   const graph = new FrameGraph("Renderer/visibility-frame");
   graph.programKey = plan.key;
   graph.diagnosticLayoutKey = owners.diagnosticLayoutKey ?? "none";
-  const { result, cameraBuffer, builtHzb } = lowerVisibility(plan, graph, bind, owners);
+  const { result, cameraBuffer, builtHzb, windField } = lowerVisibility(plan, graph, bind, owners);
   let fogResource: ResourceId | undefined = request.fog
     ? graph.import_resource(
         "Fog/current coefficient publication",
@@ -1075,6 +1076,7 @@ function compileSceneGraph(
       })
     );
     gi.read(result.frame.visibilityKey);
+    gi.read(windField);
     for (const id of [result.frame.depth, nearestDepth, ...vtResources]) {
       if (id !== undefined && id !== null) {
         gi.read(id);
@@ -1241,14 +1243,15 @@ function compileSceneGraph(
         geometry: nativeWinnerGeometry(frame.job.prepared.execution, frame.runtime),
         publication: material.publication,
         routes: material.routes,
-        lightingEntries: entries
+        lightingEntries: entries,
+        wind: frame.view.globalWind.bindings
       };
       owners.surface.prepareFrameNow(surfaceFrame);
       return surfaceFrame;
   };
   if (plan.products.includes("opaque-directional")) {
     let directionalSettings = -1;
-    const directionalValues = new ArrayBuffer(96);
+    const directionalValues = new ArrayBuffer(OPAQUE_DIRECTIONAL_VIEW_BYTES);
     const directionalUints = new Uint32Array(directionalValues);
     const directionalFloats = new Float32Array(directionalValues);
     const producer = graph.withStage("surface", "OpaqueDirectionalLight", () =>
@@ -1288,12 +1291,13 @@ function compileSceneGraph(
           geometry: nativeWinnerGeometry(frame.job.prepared.execution, frame.runtime),
           visibility: visibility.gpu_texture ?? visibility,
           output: output.gpu_texture ?? output,
-          lighting: nativeLightingEntries(frame, resources)
+          lighting: nativeLightingEntries(frame, resources),
+          wind: frame.view.globalWind.bindings
         });
       })
     );
     for (const resource of [
-      cameraBuffer, result.frame.visibilityKey, result.frame.meshletWork.records,
+      cameraBuffer, windField, result.frame.visibilityKey, result.frame.meshletWork.records,
       frameInstancesAfterShadow, result.frame.frameGeometry, vertexPayload,
       vsmSamplingConstants, vsmAtlasDepth, vsmContentVersion, physicalEnvironmentSun,
       atmosphereEnvironment, finalLighting, lightingRanges,
@@ -1316,7 +1320,7 @@ function compileSceneGraph(
     assertTextureProduct(plan, graph, "opaque-directional", directional);
     directionalSettings = producer.create("Opaque directional/view", {
       kind: "transient_buffer",
-      size: 96,
+      size: OPAQUE_DIRECTIONAL_VIEW_BYTES,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
     });
   }
@@ -1372,6 +1376,7 @@ function compileSceneGraph(
     giMeta,
     physicalEnvironmentSun,
     atmosphereEnvironment,
+    windField,
     virtualMetadata,
     ...(virtualBanks ?? [])
   ]) {
@@ -2064,6 +2069,7 @@ function lowerVisibility(
   result: PackedVisibilityOutputs;
   cameraBuffer: ResourceId;
   builtHzb: ResourceId | undefined;
+  windField: ResourceId;
 } {
   if (plan.request.kind !== "scene") throw new Error("Visibility requires a scene Frame Program");
   const depth = graph.import_resource(
@@ -2076,6 +2082,25 @@ function lowerVisibility(
     { kind: "imported", label: "current camera" },
     bind("camera", (bindings) => bindings.view.gpu_camera_state.buffer)
   );
+  const windImported = graph.import_resource(
+    "foliage-wind-field",
+    { kind: "imported", label: "Foliage dual-frame wind field" },
+    bind("foliage-wind-field", (bindings) => bindings.view.globalWind.bindings.texture)
+  );
+  const windPass = graph.withStage("visibility", "GlobalWindField", () =>
+    graph.add(
+      "Foliage/global wind field update",
+      bind("foliage-wind-job", (bindings) => ({ view: bindings.view })),
+      (data, _resources, context) => {
+        data.view.globalWind.encode(
+          context.encoder as GPUCommandContext,
+          data.view.environment.scene.wind.snapshot()
+        );
+      }
+    )
+  );
+  const windField = windPass.write(windImported);
+  windPass.make_side_effect();
   const counters = graph.import_resource(
     "visibility-counters",
     { kind: "imported", label: "counter sink" },
@@ -2120,6 +2145,7 @@ function lowerVisibility(
         frameInstances,
         frameGeometry,
         previousHzb,
+        windField,
         depth
       }
     )
@@ -2183,7 +2209,7 @@ function lowerVisibility(
     builtHzb = finalHzb.write(builtHzb);
     finalHzb.make_side_effect();
   }
-  return { result, cameraBuffer, builtHzb };
+  return { result, cameraBuffer, builtHzb, windField };
 }
 
 /** Step two installs the final HDR/Temporal/Presentation chain after Appearance data consumers are complete. */

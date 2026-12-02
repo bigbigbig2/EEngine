@@ -650,6 +650,7 @@ export class GiRenderer {
         worldRadianceCache: this.worldRadianceCache,
         physical: input.physical,
         authoredEnvironment: input.authoredEnvironment,
+        wind: this.graphics.globalWind.bindings,
       });
     }
   }
