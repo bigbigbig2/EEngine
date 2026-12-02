@@ -697,6 +697,8 @@ fn gi_surface_cache_reset_queues(@builtin(global_invocation_id) id: vec3u) {
   if i == 0u {
     atomicStore(&gi_surface_cache_counters[0], 0u);
     atomicStore(&gi_surface_cache_counters[1], 0u);
+    atomicStore(&gi_surface_cache_counters[2], 0u);
+    atomicStore(&gi_surface_cache_counters[3], 0u);
   }
 }
 
@@ -811,10 +813,34 @@ fn gi_surface_cache_decay(@builtin(global_invocation_id) id: vec3u) {
           staleSun = false;
         }
       }
-      let needsWarmup = nextState == GI_SURFACE_CACHE_STATE_READY && gi_surface_cache_read_indirect(i).w < 6.0;
-      if isPending || queried || needsWarmup || windowed || staleSun {
-        let slot = atomicAdd(&gi_surface_cache_counters[1], 1u);
-        if slot < GI_SURFACE_CACHE_U_CELLS { gi_surface_cache_update_queue[slot] = i; }
+      let recent = nextLife >= GI_SURFACE_CACHE_LIFE - 16u;
+      let needsWarmup = recent && nextState == GI_SURFACE_CACHE_STATE_READY && gi_surface_cache_read_indirect(i).w < 6.0;
+      // 3-tier priority partitioning over update_queue[0..U_CELLS) using counters[1..3]:
+      //   Tier 0 [0..512):      isPending || staleSun (spills into Tier 1 -> up to 3584/frame on cold start / sun tilt)
+      //   Tier 1 [512..3584):   currently queried cells (spills into Tier 2 -> never starved by off-screen warmup cells)
+      //   Tier 2 [3584..4096):  round-robin window & recent warmup cells
+      let t0Cap = GI_SURFACE_CACHE_U_CELLS / 8u;
+      let t2Cap = GI_SURFACE_CACHE_U_CELLS / 8u;
+      let t1Cap = GI_SURFACE_CACHE_U_CELLS - t0Cap - t2Cap;
+      if isPending || staleSun {
+        let s0 = atomicAdd(&gi_surface_cache_counters[1], 1u);
+        if s0 < t0Cap {
+          gi_surface_cache_update_queue[s0] = i;
+        } else {
+          let s1 = atomicAdd(&gi_surface_cache_counters[2], 1u);
+          if s1 < t1Cap { gi_surface_cache_update_queue[t0Cap + s1] = i; }
+        }
+      } else if queried {
+        let s1 = atomicAdd(&gi_surface_cache_counters[2], 1u);
+        if s1 < t1Cap {
+          gi_surface_cache_update_queue[t0Cap + s1] = i;
+        } else {
+          let s2 = atomicAdd(&gi_surface_cache_counters[3], 1u);
+          if s2 < t2Cap { gi_surface_cache_update_queue[t0Cap + t1Cap + s2] = i; }
+        }
+      } else if windowed || needsWarmup {
+        let s2 = atomicAdd(&gi_surface_cache_counters[3], 1u);
+        if s2 < t2Cap { gi_surface_cache_update_queue[t0Cap + t1Cap + s2] = i; }
       }
     }
     return;

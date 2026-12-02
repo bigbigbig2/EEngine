@@ -81,10 +81,13 @@ test("G7 Layer 1: Ambient-Cube weights conserve sum == 1.0 and i32 fixed-point a
   // 45-deg corbel bevel smoothly blends 2 faces.
   assert.equal(giBrickShAmbientCubeWeights([Math.SQRT1_2, 0, -Math.SQRT1_2]).length, 2);
 
-  // Overflow bound proof: sh clamped to [-16000, 16000], max wInt = 16, scale = 4 * wInt = 64 -> 1,024,000/probe.
-  const maxPerProbe = 16000 * 4 * 16;
-  assert.equal(maxPerProbe, 1024000);
-  assert.ok(maxPerProbe * 2000 < 0x7fffffff, "2,000 full-weight probes in one face-slot must not overflow i32");
+  // Overflow bound proof: sh clamped to [-4096, 4096], max wInt = 16, scale = 64 * wInt = 1024 -> 4,194,304/probe
+  // (> 511 saturated probes/face-slot without i32 overflow, while preserving 32x finer dark-corridor precision).
+  const maxPerProbe = 4096 * 64 * 16;
+  assert.equal(maxPerProbe, 4194304);
+  assert.ok(maxPerProbe * 500 < 0x7fffffff, "500 full-weight saturated probes in one face-slot must not overflow i32");
+  // Dark-corridor low-light precision proof: 0.00003 linear irradiance * 1024 * 64 * wInt=1 = 1.97 -> rounds to 2 (non-zero!).
+  assert.ok(Math.round(0.00003 * 1024 * 64) >= 1, "dark-corridor SH must not truncate to 0 in GiBrickSh6");
 });
 
 test("G7 Layer 2: GiWorldSdf frustum-forward scroll ranks forward pages strictly ahead of backward pages", () => {
@@ -102,14 +105,14 @@ test("G7 Layer 2 & 3: locked WRC R_near = 8.5 m, two-stage safe ray origin, cons
 
   const trace4 = giScreenProbeScreenTraceWgsl(false, 4);
   assert.ok(trace4.includes("let screenBias = clamp(0.02 + 0.005 * geom.positionDepth.w, 0.02, 0.045);"));
-  assert.ok(trace4.includes("geom.positionDepth.xyz + n * 0.072 + rayDir * 0.015"));
+  assert.ok(trace4.includes("geom.positionDepth.xyz + n * 0.095 + rayDir * 0.025"));
 
   const spat4 = giScreenProbeOctSpatialShWgsl(4);
   assert.ok(spat4.includes("var<workgroup> wg_coplanar_cnt: atomic<u32>;"));
   assert.ok(spat4.includes("let isolatedAtten = select(1.0, 0.55, coplanarNbrs < 2u && wg_center_hist < 4.0);"));
 
   const p5a = giPixelTemporalResolveWgsl();
-  assert.ok(p5a.includes("if curHistNorm < 0.15 || curConf < 0.55 {") && p5a.includes("curSky = min(curSky, brickSky + 0.08);"));
+  assert.ok(p5a.includes("if gi_px_params.flags.y == 0u && (curHistNorm < 0.15 || curConf < 0.55) {") && p5a.includes("curSky = min(curSky, brickSky + 0.08);"));
 
   const wrc = giWorldRadianceCacheSampleWgsl(3, 3);
   assert.ok(wrc.includes("vMin < distPQ - 0.35") && wrc.includes("visDist < distPQ - 0.20"));

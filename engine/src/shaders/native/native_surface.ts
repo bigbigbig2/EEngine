@@ -284,9 +284,11 @@ fn native_gi_geometry_weight(probe_meta: vec4f, view_depth: f32, guide_normal: v
     if normal_dot < 0.65 {
       return 0.0;
     }
-    normal_weight = pow(normal_dot, 4.0);
+    let n_taper = saturate((normal_dot - 0.65) * (1.0 / 0.35));
+    normal_weight = n_taper * n_taper * pow(normal_dot, 4.0);
   }
-  return exp(-relative * 20.0) * normal_weight;
+  let d_taper = smoothstep(0.055, 0.010, relative);
+  return d_taper * exp(-relative * 28.0) * normal_weight;
 }
 
 fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> NativeGiProbe {
@@ -315,32 +317,29 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
   );
   let base = vec2i(floor(grid));
   let fraction = grid - floor(grid);
-  // Nearest-corner 3-tap barycentric triangle: exact C0 linear interpolation on flat surfaces
-  // (weights 0.50 / 0.25 / 0.25 for half-res output) with 25% less SH bandwidth than 2x2.
-  let nx = select(0, 1, fraction.x >= 0.5);
-  let ny = select(0, 1, fraction.y >= 0.5);
-  let dx = abs(fraction.x - f32(nx));
-  let dy = abs(fraction.y - f32(ny));
-  let corners = array<vec2i, 3>(
-    vec2i(nx, ny),
-    vec2i(1 - nx, ny),
-    vec2i(nx, 1 - ny)
+  // Full 4-corner C0 bilinear gather so diagonal edges never miss the 4th matching corner.
+  let corners = array<vec2i, 4>(
+    vec2i(0, 0),
+    vec2i(1, 0),
+    vec2i(0, 1),
+    vec2i(1, 1)
   );
-  let tri_weights = array<f32, 3>(
-    max(1.0 - dx - dy, 0.01),
-    max(dx, 0.01),
-    max(dy, 0.01)
+  let bilin_weights = array<f32, 4>(
+    max((1.0 - fraction.x) * (1.0 - fraction.y), 0.01),
+    max(fraction.x * (1.0 - fraction.y), 0.01),
+    max((1.0 - fraction.x) * fraction.y, 0.01),
+    max(fraction.x * fraction.y, 0.01)
   );
   var sh_r = vec4f(0.0);
   var sh_g = vec4f(0.0);
   var sh_b = vec4f(0.0);
   var vis = vec4f(0.0);
   var total = 0.0;
-  for (var c = 0u; c < 3u; c++) {
+  for (var c = 0u; c < 4u; c++) {
     let at = clamp(base + corners[c], vec2i(0), size - vec2i(1));
     // Prune first using lightweight binding 19 (8 B); skip 32 B SH reads on rejected probes.
-    let weight = tri_weights[c] * native_gi_geometry_weight(textureLoad(native_gi_meta, at, 0), view_depth, guide_normal, has_normal);
-    if weight < 1e-4 {
+    let weight = bilin_weights[c] * native_gi_geometry_weight(textureLoad(native_gi_meta, at, 0), view_depth, guide_normal, has_normal);
+    if weight < 1e-5 {
       continue;
     }
     let raw0 = textureLoad(native_gi_sh0, at, 0);
@@ -356,76 +355,141 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
     vis += vec4f(sky_conf.x, react_flags.x, react_flags.y, sky_conf.y) * weight;
     total += weight;
   }
-  if total >= 1e-4 {
+  let has_c0 = total >= 1e-5;
+  if has_c0 {
     let inv = 1.0 / total;
     result.sh_r = sh_r * inv;
     result.sh_g = sh_g * inv;
     result.sh_b = sh_b * inv;
     result.visibility = vis * inv;
     result.valid = 1.0;
-  } else {
-    // Lightweight edge fallback: inspect the 8-ring of meta texels (8 B each, cardinals +
-    // diagonals) around the nearest probe to pull in a same-depth foreground neighbor on thin
-    // pillars/arches/doorframes, then issue a single SH read so edges never flash sky IBL or
-    // grab far sunlit background probes across diagonal silhouettes.
+  }
+  if total < 0.05 {
+    // C1-smooth multi-neighbor 3x3 fallback (nearest + ring8 with exact 1.50 window vanishing):
+    // eliminates single-texel winner-take-all snapping and C0->fallback branch steps while
+    // preserving strictly binary result.valid = 1.0 and 0 magenta pinholes on pillar capitals.
     let nearest = clamp(vec2i(round(grid)), vec2i(0), size - vec2i(1));
-    var best_weight = 0.0;
-    var best_at = vec2i(0);
+    var ring_r = vec4f(0.0);
+    var ring_g = vec4f(0.0);
+    var ring_b = vec4f(0.0);
+    var ring_vis = vec4f(0.0);
+    var ring_total = 0.0;
+    var crease_dc = vec3f(0.0);
+    var crease_vis = vec4f(0.0);
     var best_crease_w = 0.0;
-    var best_crease_at = vec2i(0);
-    let ring8 = array<vec2i, 8>(
+    let ring9 = array<vec2i, 9>(
+      vec2i(0, 0),
       vec2i(-1, 0), vec2i(1, 0), vec2i(0, -1), vec2i(0, 1),
       vec2i(-1, -1), vec2i(1, -1), vec2i(-1, 1), vec2i(1, 1)
     );
-    for (var k = 0u; k < 8u; k++) {
-      let at = nearest + ring8[k];
+    for (var k = 0u; k < 9u; k++) {
+      let at = nearest + ring9[k];
       if any(at < vec2i(0)) || any(at >= size) {
         continue;
       }
-      let ring_w = select(0.35, 0.5, k < 4u);
-      let weight = ring_w * native_gi_geometry_weight(textureLoad(native_gi_meta, at, 0), view_depth, guide_normal, has_normal);
-      if weight > best_weight {
-        best_weight = weight;
-        best_at = at;
+      let d_grid = abs(vec2f(at) - grid) * (1.0 / 1.56);
+      if any(d_grid >= vec2f(1.0)) {
+        continue;
       }
-      // Same-depth crease fallback (rel <= 0.25, rawDot >= -0.05): prevents 90-degree pillar
-      // capitals & carved reliefs from popping to pitch-black (valid=0) during camera motion
-      // while strictly rejecting opposite faces (dot = -1) and far background silhouettes.
-      if best_weight <= 0.0 {
-        let pm = textureLoad(native_gi_meta, at, 0);
-        if pm.a > 0.0 && pm.b > 0.0 {
-          let rel = abs(pm.b - view_depth) / max(view_depth, 1e-3);
-          if rel <= 0.25 {
-            var raw_nd = 1.0;
-            if has_normal {
-              raw_nd = dot(native_gi_oct_decode(pm.xy), guide_normal);
-            }
-            if raw_nd >= -0.05 {
-              let nd = max(raw_nd, 0.0);
-              let cw = ring_w * exp(-rel * 12.0) * (0.05 + 0.95 * nd);
-              if cw > best_crease_w {
-                best_crease_w = cw;
-                best_crease_at = at;
-              }
+      let t_grid = vec2f(1.0) - d_grid;
+      let s_grid = t_grid * t_grid * (vec2f(3.0) - 2.0 * t_grid);
+      let ring_w = s_grid.x * s_grid.y;
+      if ring_w <= 1e-5 {
+        continue;
+      }
+      let pm = textureLoad(native_gi_meta, at, 0);
+      let weight = ring_w * native_gi_geometry_weight(pm, view_depth, guide_normal, has_normal);
+      if weight > 1e-5 {
+        let raw0 = textureLoad(native_gi_sh0, at, 0);
+        let raw1 = textureLoad(native_gi_sh1, at, 0);
+        let sky_conf = unpack2x16float(raw1.z);
+        let react_flags = unpack2x16float(raw1.w);
+        ring_r += vec4f(unpack2x16float(raw0.x), unpack2x16float(raw0.y)) * weight;
+        ring_g += vec4f(unpack2x16float(raw0.z), unpack2x16float(raw0.w)) * weight;
+        ring_b += vec4f(unpack2x16float(raw1.x), unpack2x16float(raw1.y)) * weight;
+        ring_vis += vec4f(sky_conf.x, react_flags.x, react_flags.y, sky_conf.y) * weight;
+        ring_total += weight;
+        continue;
+      }
+      // Quadratic-outlier-immune isotropic L0 crease & grazing-edge fallback (rel <= 0.32,
+      // raw_nd >= -0.25): heals 80-87 deg grazing hanging drapes, balustrades, and curved pillar
+      // capitals at div=4 with 0 magenta holes while strictly rejecting far background (rel=1.0),
+      // opposite faces (raw_nd=-1.0), and isolated 250x sunlit jambs via inv_lum weighting.
+      if pm.a > 0.0 && pm.b > 0.0 {
+        let rel = abs(pm.b - view_depth) / max(view_depth, 1e-3);
+        if rel <= 0.32 {
+          var raw_nd = 1.0;
+          if has_normal {
+            raw_nd = dot(native_gi_oct_decode(pm.xy), guide_normal);
+          }
+          if raw_nd >= -0.25 {
+            let raw0 = textureLoad(native_gi_sh0, at, 0);
+            let raw1 = textureLoad(native_gi_sh1, at, 0);
+            let dc = max(vec3f(unpack2x16float(raw0.x).x, unpack2x16float(raw0.z).x, unpack2x16float(raw1.x).x), vec3f(0.0));
+            let dc_lum = dot(dc, vec3f(0.2126, 0.7152, 0.0722));
+            let lum_den = dc_lum + 0.0005;
+            let inv_lum = 1.0 / (lum_den * lum_den);
+            let nd_w = 0.15 + 0.85 * saturate((raw_nd + 0.25) * (1.0 / 1.25));
+            let cw = ring_w * smoothstep(0.32, 0.01, rel) * exp(-rel * 12.0) * nd_w * inv_lum;
+            if cw > 1e-9 {
+              let sky_conf = unpack2x16float(raw1.z);
+              let react_flags = unpack2x16float(raw1.w);
+              crease_dc += dc * (0.85 * cw);
+              crease_vis += vec4f(sky_conf.x * 0.5, react_flags.x, react_flags.y, sky_conf.y) * cw;
+              best_crease_w += cw;
             }
           }
         }
       }
     }
-    if best_weight <= 0.0 && best_crease_w > 0.0 {
-      best_weight = best_crease_w;
-      best_at = best_crease_at;
+    var fb_r = vec4f(0.0);
+    var fb_g = vec4f(0.0);
+    var fb_b = vec4f(0.0);
+    var fb_vis = vec4f(0.0);
+    var has_fb = false;
+    if ring_total > 1e-5 {
+      let inv_r = 1.0 / ring_total;
+      fb_r = ring_r * inv_r;
+      fb_g = ring_g * inv_r;
+      fb_b = ring_b * inv_r;
+      fb_vis = ring_vis * inv_r;
+      has_fb = true;
     }
-    if best_weight > 0.0 {
-      let raw0 = textureLoad(native_gi_sh0, best_at, 0);
-      let raw1 = textureLoad(native_gi_sh1, best_at, 0);
-      result.sh_r = vec4f(unpack2x16float(raw0.x), unpack2x16float(raw0.y));
-      result.sh_g = vec4f(unpack2x16float(raw0.z), unpack2x16float(raw0.w));
-      result.sh_b = vec4f(unpack2x16float(raw1.x), unpack2x16float(raw1.y));
-      let sky_conf = unpack2x16float(raw1.z);
-      let react_flags = unpack2x16float(raw1.w);
-      result.visibility = vec4f(sky_conf.x, react_flags.x, react_flags.y, sky_conf.y);
-      result.valid = 1.0;
+    if best_crease_w > 1e-9 {
+      let inv_c = 1.0 / best_crease_w;
+      let dc = crease_dc * inv_c;
+      let cr = vec4f(dc.r, 0.0, 0.0, 0.0);
+      let cg = vec4f(dc.g, 0.0, 0.0, 0.0);
+      let cb = vec4f(dc.b, 0.0, 0.0, 0.0);
+      let cvis = crease_vis * inv_c;
+      if !has_fb {
+        fb_r = cr;
+        fb_g = cg;
+        fb_b = cb;
+        fb_vis = cvis;
+        has_fb = true;
+      } else if ring_total < 0.04 {
+        let ring_cover = smoothstep(0.0, 0.04, ring_total);
+        fb_r = mix(cr, fb_r, ring_cover);
+        fb_g = mix(cg, fb_g, ring_cover);
+        fb_b = mix(cb, fb_b, ring_cover);
+        fb_vis = mix(cvis, fb_vis, ring_cover);
+      }
+    }
+    if has_fb {
+      if has_c0 {
+        let c0_cover = smoothstep(0.0, 0.05, total);
+        result.sh_r = mix(fb_r, result.sh_r, c0_cover);
+        result.sh_g = mix(fb_g, result.sh_g, c0_cover);
+        result.sh_b = mix(fb_b, result.sh_b, c0_cover);
+        result.visibility = mix(fb_vis, result.visibility, c0_cover);
+      } else {
+        result.sh_r = fb_r;
+        result.sh_g = fb_g;
+        result.sh_b = fb_b;
+        result.visibility = fb_vis;
+        result.valid = 1.0;
+      }
     }
   }
   native_gi_cached_probe = result;

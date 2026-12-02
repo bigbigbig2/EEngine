@@ -1003,10 +1003,11 @@ export class GiScreenProbes {
     u32[13] = state.gridH;
     u32[14] = state.prevLitViewFrame === input.view.frame_index - 1 && !resetHistory ? 1 : 0;
     u32[15] = cameraStatic ? 1 : 0;
+    const prevGpuVp = input.view.gpu_previous_camera_state?.viewProjectionMatrix ?? state.prevViewProjection;
     for (let i = 0; i < 16; i++) {
-      f32[16 + i] = state.prevViewProjection[i]!;
+      f32[16 + i] = (state.hasHistory ? prevGpuVp[i] : state.prevViewProjection[i]) ?? 0;
     }
-    f32.set(input.view.gpu_previous_camera_state.viewProjectionMatrix, 32);
+    f32.set(prevGpuVp, 32);
     this.device.queue.writeBuffer(state.paramsUniform, 0, this.paramsData);
     command.clearBuffer(state.counters, 0, 16);
 
@@ -1250,14 +1251,14 @@ export class GiScreenProbes {
       pu32[7] = GI_SCREEN_PROBE_TILE;
       pu32[8] = resetHistory ? 1 : 0;
       pu32[9] = typeof input.lightingResponse === "number" ? input.lightingResponse : (input.lightingResponse ? 1 : 0);
-      pu32[10] = 10;
+      pu32[10] = 16;
       pu32[11] = input.frameIndex >>> 0;
       pu32[12] = state.pxGridW;
       pu32[13] = state.pxGridH;
       pu32[14] = 0;
       pu32[15] = 0;
       for (let i = 0; i < 16; i++) {
-        pf32[16 + i] = state.prevViewProjection[i]!;
+        pf32[16 + i] = (state.hasHistory ? prevGpuVp[i] : state.prevViewProjection[i]) ?? 0;
       }
       this.device.queue.writeBuffer(state.pixelParamsUniform, 0, this.pixelParamsData);
 

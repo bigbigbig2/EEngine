@@ -46,11 +46,11 @@ test("native_gi_sample requires resolved probes and one geometry gate for biline
   assert.match(shader, /if !\(probe_meta\.a > 0\.0 && probe_meta\.b > 0\.0\)/);
   assert.match(shader, /if relative > 0\.15/);
   assert.match(shader, /if normal_dot < 0\.65/);
-  assert.equal((shader.match(/native_gi_geometry_weight\(textureLoad\(native_gi_meta/g) ?? []).length, 2);
+  assert.equal((shader.match(/native_gi_geometry_weight\(/g) ?? []).length, 3);
   assert.doesNotMatch(shader, /relax_score/);
   assert.match(shader, /let is_tile16 = abs\(f32\(size\.x\) \* 16\.0 - dim\.x\) <= 16\.0/);
   assert.match(shader, /\(vec2f\(pixel\) - vec2f\(8\.0\)\) \* \(1\.0 \/ 16\.0\)/);
-  assert.match(shader, /let ring8 = array<vec2i, 8>/);
+  assert.match(shader, /let ring9 = array<vec2i, 9>/);
   assert.match(shader, /let gi_probe = native_gi_sample\(pixel, view_depth, geometry_normal\);/);
   assert.match(shader, /native_gi_eval_sh_l1\(gi_probe, normal\)/);
   assert.match(shader, /native_gi_reactive\(pixel, resolved_position, native_face_normal\(resolved\.world_plane\.xyz, resolved_position\)\)/);
@@ -60,10 +60,10 @@ test("native_gi_sample requires resolved probes and one geometry gate for biline
 test("gi_screen_probe shaders include jitter-stable placement, octahedral history retirement, and parallax back-projection leak guard", () => {
   const place = giScreenProbePlaceWgsl();
   assert.match(place, /fn gi_probe_surface_smooth\(/);
-  assert.match(place, /!gi_probe_surface_smooth\(primary, ext, receiver\)/);
+  assert.match(place, /gi_probe_surface_smooth\(primary, ext, receiver\)/);
 
   const octTemp = giScreenProbeOctTemporalWgsl();
-  assert.match(octTemp, /let isStatic = all\(abs\(prevPx - curPxF\) < vec2f\(0\.75\)\);/);
+  assert.match(octTemp, /all\(abs\(prevPx - curPxF\) < vec2f\(0\.75\)\);/);
   assert.match(octTemp, /else if hasPrev && lightingResponseStage != 1u/);
   assert.match(octTemp, /let rem = wg_prev_hist \* 0\.75 - 1\.0;/);
   assert.match(octTemp, /let maxLum = 24\.0 \* GI_PROBE_INTERNAL_SCALE;/);
@@ -105,7 +105,7 @@ test("G4a bilateral rough specular, SDF overflow UNKNOWN, relaxed same-depth cre
   assert.match(nsSrc, /var best_crease_w = 0\.0;/, "8-ring must keep depth-guarded crease fallback");
 
   const spSrc = readFileSync(new URL("../../src/shaders/gi/gi_screen_probe.ts", import.meta.url), "utf8");
-  assert.match(spSrc, /let maxRel = select\(0\.14, 0\.22, nd >= 0\.85\);/, "oct temporal reprojection must preserve grazing coplanar walls");
+  assert.match(spSrc, /let maxRel = select\(0\.06, 0\.10, nd >= 0\.90\);/, "oct temporal reprojection must preserve grazing coplanar walls while blocking foreground pillar history theft");
 });
 
 test("GI pipeline motion fixes: Surface Cache cross-LOD fallback and G6-P octahedral coverage confidence", () => {

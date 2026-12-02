@@ -24,11 +24,11 @@ import { GI_WORLD_TRACE_WGSL } from "../../.test-dist/shaders/gi/gi_world_trace.
 
 test("Pass 2B2 validates the prior triangle footprint against the reprojected hit before using lit history", () => {
   const place = giScreenProbePlaceWgsl();
-  assert.ok(place.includes("let jitterOff = select(r2Off, vec2u(tileSize / 2u), gi_probe_params.prevDims.w != 0u);"));
+  assert.ok(place.includes("let primary = min(tileBase + vec2u(halfTile), ext - vec2u(1u));"));
 
   const resolve = giScreenProbeScreenResolveWgsl();
   assert.ok(resolve.includes("gi_prev_lit: texture_2d<u32>"));
-  assert.ok(resolve.includes("let hasPrevLit = gi_probe_params.prevDims.z != 0u && gi_probe_params.flags.x == 0u;"));
+  assert.ok(resolve.includes("let hasPrevLit = gi_probe_params.prevDims.z != 0u && gi_probe_params.flags.x == 0u && gi_probe_params.flags.y != 1u;"));
   assert.ok(resolve.includes("gi_probe_params.prevLitViewProjection * vec4f(item.point, 1.0)"));
   assert.ok(resolve.includes("if gi_lit_history_matches(record, bit, offset, prevClip.w, prevNdc.z)"));
   assert.ok(resolve.includes("let rad = gi_world_radiance(item.point, item.vector);"), "must keep Surface Cache fallback");
@@ -78,7 +78,7 @@ test("Step 3 (G7 upgraded): Near-field 6-face oriented toroidal Brick SH-L1 Cach
   assert.ok(inj.includes("fn gi_brick_sh_inject(") && inj.includes("array<atomic<i32>>") && inj.includes("gi_brick_face_slot(bCoord, axis)"));
   assert.ok(res.includes("fn gi_brick_sh_resolve(") && res.includes("let sameBrick = prevMeta.w > 0 && all(prevMeta.xyz == bCoord)"));
   assert.ok(p5a.includes("gi_brick_meta: array<vec4i>") && p5a.includes("gi_brick_sh0: array<vec4u>"));
-  assert.ok(p5a.includes("let spikeCap = max(brickLum * 2.2, 1e-4 * GI_PROBE_INTERNAL_SCALE);"));
+  assert.ok(p5a.includes("let spikeCap = max(brickLum * 4.0, 0.002 * GI_PROBE_INTERNAL_SCALE);"));
   assert.ok(p5a.includes("let axisW = geoN * geoN;"), "Ambient-Cube 6-face basis query required");
 });
 
@@ -96,7 +96,7 @@ test("Pass 2A uses deterministic 5-tap cross, full 4-cell mean, and cosine-weigh
   assert.ok(src.includes("if localRay < 16u {"), "quality 32 spp top-4 full 2x2 allocation required");
 });
 
-test("Pass 3A uses 2x2 bilinear probe blend, 2x2 octahedral bilinear interpolation, and 3x3 directional firefly clamp", () => {
+test("Pass 3A uses 2x2 bilinear probe blend, 2x2 octahedral bilinear interpolation, and avoids cross-direction arch collapse", () => {
   const src = giScreenProbeOctTemporalWgsl(8);
   assert.ok(src.includes("var<workgroup> wg_prev_coords: array<vec2i, 4>;"));
   assert.ok(src.includes("var<workgroup> wg_prev_normals: array<vec3f, 4>;"));
@@ -104,16 +104,15 @@ test("Pass 3A uses 2x2 bilinear probe blend, 2x2 octahedral bilinear interpolati
   assert.ok(src.includes("var<workgroup> wg_prev_count: u32;"));
   assert.ok(src.includes("for (var k = 0u; k < wg_prev_count; k++)"), "multi-probe bilinear blend required");
   assert.ok(src.includes("let fCoord = pOctUv * f32(GI_OCT_SIZE) - vec2f(0.5);"), "2x2 octahedral bilinear required");
-  assert.ok(src.includes("var<workgroup> wg_prev_rad: array<vec3f, 64>;"), "shared-memory neighborhood buffer required");
-  assert.ok(src.includes("let softCap = max(meanL + sigmaMult * stdL, meanL * meanMult + 1e-4 * GI_PROBE_INTERNAL_SCALE);"));
+  assert.ok(!src.includes("softCap"), "cross-direction 3x3 clamp collapses dark-corridor arch openings");
   assert.ok(!/rg16float/.test(src), "must remain WebGPU core storage format compliant");
 });
 
-test("Pass 3B uses 2x2 bilinear octahedral neighbor lookup and tightened indoor firefly trim", () => {
+test("Pass 3B uses 2x2 bilinear octahedral neighbor lookup and preserves arch shadow boundaries", () => {
   const src = giScreenProbeOctSpatialShWgsl(8);
   assert.ok(src.includes("let fCoord = nOctUv * f32(GI_OCT_SIZE) - vec2f(0.5);"), "Pass 3B 2x2 oct bilinear required");
-  assert.ok(src.includes("if tapCount >= 4u && wAcc > maxTapW + 1e-4 {"));
-  assert.ok(src.includes("if maxTapLum > remMeanLum * 3.0 + 1e-4 * GI_PROBE_INTERNAL_SCALE {"));
+  assert.ok(src.includes("if tapCount >= 5u && wAcc > maxTapW + 1e-4 {"));
+  assert.ok(src.includes("if maxTapLum > remMeanLum * 6.0 + 0.002 * GI_PROBE_INTERNAL_SCALE {"));
 });
 
 test("WRC uses 2x2 soft bilinear visibility guard over 10x10 guttered atlas", () => {

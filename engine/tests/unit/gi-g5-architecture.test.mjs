@@ -54,9 +54,9 @@ test("G5 gi_world_irradiance is strictly read-only (zero atomics) with +-1 cross
 
 test("G6-P Pass 1/2A/3A/3B/5A/5B WGSL contracts & layout:auto Group 1 exact static binding set", () => {
   const place = giScreenProbePlaceWgsl();
-  assert.match(place, /0\.7548776662/);
-  assert.match(place, /0\.5698402910/);
-  assert.match(place, /let jitCore = max\(tileSize \/ 4u, 1u\);/);
+  assert.doesNotMatch(place, /0\.7548776662/);
+  assert.match(place, /let samples = array<vec2u, 9>/);
+  assert.match(place, /let encodedSub = f32\(1 \+ subPx\.y \* 16 \+ subPx\.x\);/);
 
   const trace = giScreenProbeScreenTraceWgsl(true);
   assert.match(trace, /var blockIdx = localRay & 15u;/);
@@ -68,7 +68,7 @@ test("G6-P Pass 1/2A/3A/3B/5A/5B WGSL contracts & layout:auto Group 1 exact stat
   const octTemp = giScreenProbeOctTemporalWgsl();
   assert.match(octTemp, /@workgroup_size\(8, 8\)/);
   assert.match(octTemp, /var<workgroup> wg_new_rad: array<vec3f, 64>/);
-  assert.match(octTemp, /let isStatic = all\(abs\(prevPx - curPxF\) < vec2f\(0\.75\)\);/);
+  assert.match(octTemp, /all\(abs\(prevPx - curPxF\) < vec2f\(0\.75\)\);/);
   assert.match(octTemp, /let rem = wg_prev_hist \* 0\.75 - 1\.0;/);
 
   const octSpat = giScreenProbeOctSpatialShWgsl();
