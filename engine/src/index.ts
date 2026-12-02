@@ -53,10 +53,40 @@ export { PhysicalWeatherInput, CLOUD_QUALITY_SPECS } from "./render/environment/
 export type {
   CloudQuality,
   CloudQualitySpec,
-  CloudLayerInput,
   AuthoredWeatherField,
   PhysicalWeatherSnapshot,
 } from "./render/environment/PhysicalWeather.js";
+export {
+  WEATHER_PRESET_IDS,
+  WEATHER_PRESETS,
+  WEATHER_AUTO_EXPOSURE_SETTINGS,
+  blendWeatherPresets,
+} from "./render/environment/WeatherPresets.js";
+export type {
+  WeatherPresetId,
+  PrecipitationType,
+  WeatherPresetDefinition,
+  WeatherAtmospherePreset,
+  WeatherCloudPreset,
+  WeatherFogPreset,
+  WeatherLightShaftsPreset,
+  WeatherWindPreset,
+  WeatherPrecipitationPreset,
+  WeatherLightningPreset,
+} from "./render/environment/WeatherPresets.js";
+export { WeatherController, evaluateWeatherAstronomy } from "./render/environment/WeatherController.js";
+export type {
+  WeatherAstronomyConfig,
+  WeatherAstronomyOverride,
+  WeatherAstronomySnapshot,
+  WeatherCoreControls,
+  WeatherPhysicalOverrides,
+  WeatherSurfaceState,
+  WeatherPrecipitationState,
+  WeatherLightningState,
+  WeatherTransitionSnapshot,
+  WeatherStateSnapshot,
+} from "./render/environment/WeatherController.js";
 export { AnimationChannel } from "./animation/AnimationChannel.js";
 export { AnimationClip } from "./animation/AnimationClip.js";
 export { Material } from "./material/Material.js";

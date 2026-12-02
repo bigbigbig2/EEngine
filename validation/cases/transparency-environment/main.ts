@@ -440,10 +440,8 @@ async function run() {
     await renderer.prepare(world.scene);
     await measure("layer-tail-pressure");
     world.scene.remove(...stress);
-    env.weather.configure({ prefixBudgetBytes: 512 });
     await draw(4);
     await image("prefix-overflow-combined");
-    env.weather.configure({ prefixBudgetBytes: 16 * 1024 * 1024 });
     camera.position.set(0, 3900, 0);
     camera.lookAt({ x: 500, y: 4100, z: -3000 });
     camera.update();

@@ -301,10 +301,11 @@ flowchart LR
 
 ### 3.4 统一天气状态机与全局风场（W1 契约 / W2 风场落地 / W4 状态机收口）
 
-- **`GlobalWindField`（W1 定数据契约，W2 落地 GPU 资源）**：World 级 `64 B` uniform（主风向、风速、阵风频率/振幅、时间相位）+ 共享 `256×256 rg8unorm` 平铺阵风噪声，同步驱动 W2 晨雾流动、W3 云层漂移与风切变、W5 雨雪斜向与旋风、以及后续植被工作线的风动，消除中途临时风参数返工。
-- **两层天气接口（W4 统一收口）**：
-  - 高层 `WeatherController`：`timeOfDay (0–24h)`、`sunAzimuth`、内置物理校准预设（`clear` / `fairCumulus` / `partlyCloudy` / `overcast` / `lightRain` / `storm` / `snowfall` / `blizzard` / `morningMist` / `goldenDusk` / `moonlitNight`）与 `blend(from, to, t)` 平滑过渡、物理惯性演进状态（`wetness` 随降雨快速上升并在雨停后按蒸发率缓慢干燥；`snowAccumulation` 随降雪缓慢累积并在转晴升温后缓慢融化）、以及 6–8 个核心滑杆（`cloudCoverage`、`cloudType`、`cirrusAmount`、`fogDensity`、`hazeTurbidity`、`precipitation`、`wind`）。
-  - 底层可选物理覆盖层（`atmosphereOverrides` / `cloudOverrides` / `fogOverrides`），同时彻底清理旧 `PhysicalWeatherInput` 的 50+ 耦合旋钮。
+- **`GlobalWindField`（W1 定数据契约，W2 落地 GPU 资源）**：World 级 `64 B` uniform（主风向、风速、阵风频率/振幅、时间相位）+ 共享 `256×256 rgba16float` 平铺阵风噪声，同步驱动 W2 晨雾流动、W3 云层漂移与风切变、W5 雨雪斜向与旋风、以及后续植被工作线的风动，消除中途临时风参数返工。
+- **`Scene.weather` 统一状态机（W4 详细设计见 [§4B](#4b-模块-w4-端到端闭环详细设计下一可开工模块)）**：
+  - 由 `Scene` 直接持有 `scene.weather: WeatherController`（默认惰性未激活，不干扰手工配置 `physical_environment` / `volumetrics` 的既有场景）；
+  - 集成解析天文太阳/月亮星历（`timeOfDay 0–24h` + 纬度/方位角）、11 套物理校准天气预设（7 套 Phase 1 现役 + 4 套为 Phase 2/3 预埋的雨/雷暴/雪/暴风雪预设）、`blend` / `transitionTo` 平滑过渡、物理惯性状态演进（`wetness`、`puddleLevel`、`snowAccumulation` 及雪地 `groundAlbedo` 反哺）、8 个核心滑杆与可选底层物理覆盖层；
+  - 彻底清理旧 `PhysicalWeatherInput` 遗留的 Takram 过渡旋钮（`layers`、`prefixBudgetBytes`、`silverLiningBoost` 等 14 项）并统一 `GpuRadiometryPass` 24 小时自动曝光补偿曲线（`WEATHER_AUTO_EXPOSURE_SETTINGS`）。
 
 ### 3.5 防室内遮挡与 GPU 降水系统（W5 · Phase 2）
 
@@ -417,30 +418,131 @@ W1 验收通过前在分支上原子完成：
 
 ---
 
+## 4B. 模块 W4 端到端闭环详细设计（下一可开工模块）
+
+> `W1-R`、`W2-R`、`W3-R` 三个渲染核心子系统已完成忠实移植与真 GPU 验收。本节写透 **W4：统一天气状态机（`Scene.weather`）、旧 `PhysicalWeatherInput` 冗余旋钮清理、以及 Phase 1 全天 24 小时自动曝光综合收口** 的端到端闭环。W4 闭合后，再暂停复盘并联合细化 Phase 2/3（W5–W7）的详细设计与合并/分拆边界。
+
+### 4B.1 Producer → Product → 全部直接消费者闭环
+
+```text
+Scene.weather (WeatherController, 默认 enabled = false 不干预既有场景)
+  │  输入：timeOfDay(0–24h) / latitudeDeg / dayOfYear / northAzimuthDeg
+  │       preset / transitionTo / blend / coreSliders(8项) / overrides / inertia(dt)
+  │
+  ├─► [CPU 快照] WeatherStateSnapshot（纯只读冻结快照，供 UI / 音频 / 未来 W5–W7 直接消费）
+  │     ├─ astronomy: { timeOfDay, sunDirection, sunElevationDeg, moonDirection, moonElevationDeg, daylightFactor }
+  │     ├─ precipitation: { type: "none" | "rain" | "snow", intensity: 0..1 }         ← W5 直接消费
+  │     ├─ lightning: { frequency: 0..1, activity: 0..1 }                              ← W6 直接消费
+  │     └─ surface: { wetness: 0..1, puddleLevel: 0..1, snowAccumulation: 0..1 }       ← W7 直接消费
+  │
+  ├─► [A1 增量发布] scene.physical_environment (PhysicalEnvironmentInput)
+  │     ├─ setSource("physical") + setSolarEnabled(true) + setAerialPerspectiveEnabled(true)
+  │     ├─ setSun(...) / setSkyLuminanceScale(...)       ← 仅方向/辐照度变化超阈值时更新
+  │     ├─ setOpticalProfile(...)                        ← 仅 Rayleigh/Mie/Ozone/groundAlbedo 变化时更新（防每帧重算 4-LUT!）
+  │     ├─ setCelestial(...)                             ← 仅月亮/星空/气辉变化时更新
+  │     ├─ setWind(...)                                  ← 仅风向/风速/阵风变化时更新
+  │     └─ weather.configure(...)                        ← 精简版 PhysicalWeatherInput（已删除 14 项 Takram 遗留旋钮）
+  │
+  ├─► [A1 增量发布] scene.volumetrics (SceneVolumetrics)
+  │     ├─ configureHeight(...)                          ← 双层指数高度雾 + Froxel 档位/散射/噪声
+  │     └─ configureLightShafts(...)                     ← 低仰角太阳/穿云自动按阈值开关光束
+  │
+  └─► [自动曝光契约] WEATHER_AUTO_EXPOSURE_SETTINGS (Partial<ExposureSettings>)
+        └─ 传入 Renderer({ autoExposure: true, exposure: WEATHER_AUTO_EXPOSURE_SETTINGS })
+           驱动 GpuRadiometryPass 4 点 compensationCurve 全天 0–24h 无手工切曝光
+```
+
+**为什么必须严守 A1 变更门控（防每帧无谓重算 LUT）**：
+- `PhysicalEnvironmentInput.setOpticalProfile()` 每次调用都会递增 `opticalRevision`，触发 World 级 `Transmittance` + `MultiScattering` 重建；
+- `WeatherController` 内部缓存上次成功发布到 `physical_environment` / `volumetrics` 的分项状态，对 `optical`、`celestial`、`sun`、`wind`、`clouds`、`heightFog`、`lightShafts` 分别做 $\epsilon = 10^{-5}$ 差值比对——**稳态 `update(dt)` 仅推进时间与惯性，对未变化的光学通道严格 0 次调用、0 次 `opticalRevision` 递增**。
+
+### 4B.2 `WeatherController` 数据合同与物理模型
+
+1. **解析天文星历（纯确定性，零外部依赖）**：
+   - 坐标约定遵循 EEngine 右手 Y-up 世界系（`+Y` 天顶，`-Z` 默认正北，经 `northAzimuthDeg` 旋转对齐任意建筑朝向，例如让 `sky-weather-showcase` 清晨太阳穿过东侧柱廊或 `sponza` 庭院纵轴）；
+   - 太阳赤纬 $\delta = 23.44^\circ \sin\!\left(\frac{2\pi (d - 81)}{365}\right)$，时角 $H = 15^\circ (t - 12)$，太阳高度角 $\sin\alpha_s = \sin\phi\sin\delta + \cos\phi\cos\delta\cos H$，太阳方位角由 $\text{atan2}$ 连续求出；
+   - 月亮轨道默认与太阳相位角错开（默认 `moonOrbitalOffsetHours = 11.2h`、`moonInclinationDeg = 5.14°`、`moonPhase = 0.78` 盈凸月，可配置），确保太阳落入地平线（$\alpha_s \in [+6^\circ, -12^\circ]$）时月亮自然高悬夜空并平滑拉起 `moonIntensity` 与 `starIntensity`；
+   - 支持可选显式覆盖 `astronomyOverride?: { sunElevationDeg?, sunAzimuthDeg?, moonElevationDeg?, moonAzimuthDeg? }`，便于精准机位回归与艺术定帧。
+2. **11 套物理校准天气预设（`WEATHER_PRESETS`）**：
+   - **Phase 1 现役 7 套**：`clear`（晴空万里）、`fairCumulus`（晴空积云）、`partlyCloudy`（多云间晴）、`overcast`（厚云阴天）、`morningMist`（清晨薄雾与云隙光）、`goldenDusk`（金色黄昏）、`moonlitNight`（月夜繁星流云）；
+   - **Phase 2/3 前向预埋 4 套**（W4 驱动对应的暗云/高湿雾/强风/冷色调与惯性演化，W5–W7 直接接管降水/闪电/地表渲染，零 ABI 改动）：`lightRain`（小雨）、`storm`（雷暴）、`snowfall`（降雪）、`blizzard`（暴风雪）；
+   - 每套预设附带推荐时段 `recommendedTimeOfDay`（仅当 `setPreset(id, { syncTimeOfDay: true })` 时同步时钟，默认切换天气不跳变当前时间）；
+   - `blend(fromId, toId, t)` 为纯函数，`transitionTo(targetId, durationSeconds)` 在 `update(dt)` 中平滑插值并支持过渡中途无缝换目标（从当前实时插值态作为新起点，绝无跳变）。
+3. **物理惯性状态演进（W5–W7 前置契约）**：
+   - `wetness ∈ [0, 1]`：降雨时按 $\tau_{\text{wet}} = 20\text{ s}$ 指数上升；雨停后按日照与风速调制蒸发常数 $\tau_{\text{dry}} = \frac{180}{1 + 0.8\,\text{daylight} + 0.04\,v_{\text{wind}}}\text{ s}$ 缓慢干燥；
+   - `puddleLevel ∈ [0, 1]`：仅当 `wetness > 0.45` 时滞后蓄积，雨停后比表层水膜更快退水；
+   - `snowAccumulation ∈ [0, 1]`：降雪时按 $\tau_{\text{acc}} = 120\text{ s}$ 累积，无雪且非严寒时按 $\tau_{\text{melt}} = 240\text{ s}$ 融化；
+   - **大气地表反照率闭环**：`groundAlbedo = mix(baseGroundAlbedo, [0.62, 0.66, 0.72], snowAccumulation)`，降雪累积时自动抬升 W1 `AtmosphereOpticalProfile.groundAlbedo`（仅变化超阈值时刷新 LUT）；
+   - 提供 `setInertiaState(patch)` 供测试与场景脚本瞬时定格任意湿润/积雪状态。
+4. **两层 API（核心滑杆 + 底层物理覆盖）与 A5 全关入口**：
+   - **高层 8 项核心控制**：`cloudCoverage`、`cloudType`、`cirrusCoverage`、`fogDensity`（按能见度与双层高度雾系数统一映射）、`hazeTurbidity`（统一缩放 Mie 气溶胶）、`windSpeed`、`windDirectionDeg`、`precipitationIntensity`；外加 `cloudQuality`、`fogQuality`、`cloudsEnabled`、`fogEnabled`、`lightShaftsEnabled`、`timeSpeed`；
+   - **底层可选覆盖**：`setOverrides({ atmosphere?, clouds?, fog?, lightShafts?, wind? })`，在状态机解算完成后合并覆盖；
+   - **一键 A5 零税关闭**：`scene.weather.disableWeatherEffects()` 原子关闭云、雾与光束，确保 W2/W3 全部 GPU 缓冲按 fence 回收至 `0 B`。
+
+### 4B.3 彻底清理旧 `PhysicalWeatherInput` 冗余旋钮（锚点 A6）
+
+经全仓 `rg` 源码核查，[PhysicalWeather.ts](../../engine/src/render/environment/PhysicalWeather.ts) 当前残留 14 项已被 W2/W3-R 彻底淘汰的旧 Takram/旧云过渡字段与类型。W4 一次删除并原子迁移全仓全部调用方，不留兼容桥：
+
+| 删除项（来源 `PhysicalWeather.ts` / `index.ts` / `CloudView.ts`） | 淘汰原因 | W3-R / W4 现役替代 |
+| --- | --- | --- |
+| `CloudLayerInput`、`CloudLayerNoise`、`layers`（3 层旧数组） | 旧 Takram 3 层壳模型，已在 W3-R 被 WickedEngine 双层参数取代 | `cloudBaseAltitude`、`cloudThickness`、`cirrusAltitude`、`cirrusCoverage`、`cloudType` |
+| `prefixBudgetBytes`、`CloudView._prefixBudgetBytes` | 旧 `CloudDemand` 透明前缀预算，已于 W2 删除 | 已彻底无此概念（0 B） |
+| `silverLiningBoost` | 违反 W3-R 能量守恒多散射红线，着色器已禁用 | HG-Draine 主阶 + 4 阶能量守恒 `multiScatterBoost` / `multiScatterExtinction` |
+| `cloudUpsample`、`cloudUpsampleMode()` | 旧平滑/锐利切换，已被 WickedEngine 自适应高斯双边上采样取代 | 固定使用 WickedEngine 高斯深度双边上采样 |
+| `shapeStretch`、`warpAmount`、`warpScale`、`marchStepScale`、`marchLightScale`、`skyOcclusion`、`noiseFilter`、`cloudSharpness`、`historySamples` | 旧云着色器私有参数，现役 WGSL 均不消费 | 聚焦 ~20 个 100% GPU 真实消费的物理/分档字段（保留 W6 闪电槽） |
+
+**全仓受影响调用方一次性迁移清单（源码 `rg` 核定）**：
+1. 引擎核心：`engine/src/render/environment/{PhysicalWeather, CloudView}.ts`、`engine/src/scene/Scene.ts`、`engine/src/index.ts`；
+2. 合同测试与 GPU Oracle：`engine/tests/contract/weather-m3.test.mjs`、`engine/tests/oracle/{weather-m3-renderer-gpu, weather-m3-gpu, weather-diagnostics-gpu}.mjs`；
+3. 示例与验证夹具：`examples/modules/sky-weather-showcase/*`、`examples/modules/weather/{main, presets}.ts`、`examples/modules/sea-island/{main, presets}.ts`、`validation/cases/transparency-environment/{main, combined-scene}.ts`。
+
+### 4B.4 24 小时真实自动曝光校准（`GpuRadiometryPass`）
+
+核查 [ExposureSettings.ts](../../engine/src/render/temporal/ExposureSettings.ts#L25-L69) 证实，EEngine 现役 `GpuRadiometryPass` 已原生具备 UE 风格的 4 点 `compensationCurve: [adaptedLogLuminance, EV][]`、中心加权测光 `meteringCenterWeight` 与高光带 `highlightBand`——**W4 无需修改任何自动曝光核心 shader 或新增 pass**，直接导出经物理校准的 `WEATHER_AUTO_EXPOSURE_SETTINGS`：
+
+- **白昼高亮度段**（`adaptedLog >= -2.5`）：`compensation ≈ +0.0 EV`，`highlightPercentile = 0.985`、`highlightHeadroom = 2.2`、`highlightBand = 0.02`，保证晴空白云蓬松洁白不剪裁、蓝天不发灰；
+- **晨昏过渡段**（`adaptedLog ≈ -5.0`）：`compensation ≈ -0.35 EV`，防止日出/日落时自动曝光把暖暗阴影过度提亮成灰白；
+- **月夜暗场景段**（`adaptedLog <= -9.0`）：`compensation ≈ -1.35 EV` 且收紧 `minAdaptedLogLuminance ≈ -10.5`，保持夜空深邃墨蓝、繁星与建筑暖灯层次清晰，绝不把午夜拉灰成白昼；
+- **平滑过渡**：`meteringCenterWeight = 0.35`、`speedUp = 2.5`、`speedDown = 1.2`，使 0–24h 动态昼夜循环与机位切换丝滑无闪跳，同时为 W6 闪电 `exposureHold` 做好现役自动曝光基线。
+
+### 4B.5 生命周期与三条最小轨迹
+
+1. **未启用零干预轨迹**：新建 `Scene` 未调用 `scene.weather` → `scene.weather.enabled === false` → 0 次写入 `physical_environment` / `volumetrics`，既有场景（`sponza`、`pine-forest`、`sky-atmosphere` 及全部既有 GPU Oracle）行为逐字节不变。
+2. **稳态 24h 运行与过渡轨迹**：启用 `scene.weather` 并每帧调用 `scene.weather.update(dt)` → `timeSpeed == 0` 稳态帧下 `opticalRevision` 递增 **0 次**（0 World LUT 重建）；开启昼夜循环或 `transitionTo("overcast", 4.0)` 时连续平滑推进太阳/月亮、大气/云/雾、风场与 `GpuRadiometryPass` 自动曝光，0 NaN/Inf、0 GPU 错误。
+3. **非法参数与 A5 关闭恢复轨迹**：非法时间/预设/滑杆/覆盖值立即抛出 `RangeError` 且不污染已发布快照；调用 `disableWeatherEffects()` 后云、雾、光束全部置关并验证 GPU 缓冲严格归零（`0 B`）。
+
+### 4B.6 W4 最小充分证据
+
+1. **纯 CPU 确定性合同**：星历连续性（0–24h 无奇点/跳变）、11 套预设有效性与幂等性、`blend`/`transitionTo` 单调与中途换目标无跳变、A1 变更隔离（稳态 0 次 `opticalRevision` 递增）、惯性演进收敛（雨停蒸发、积雪反哺 `groundAlbedo`）、覆盖层优先级、以及旧 `PhysicalWeatherInput` 14 项字段彻底删除与全仓示例类型检查 0 错。
+2. **真 GPU Timestamp 与自动曝光闭环**：Phase 1 全链（`Atmosphere + FogView + LightShafts + CloudView + BSM`）1080p 真 `GPUQuerySet("timestamp")` 总耗时 ≤ `3.0 ms`（`balanced` 默认档）；实测 `GpuRadiometryPass` 在清晨/正午/黄昏/月夜 4 时段下的 `adaptedExposure` 单调平滑且白昼云体不过曝、月夜不压黑。
+3. **双场景 1080p 真实自动曝光视觉验收**：`sky-weather-showcase`（完全改由 `scene.weather` + 真实自动曝光驱动，采集清晨/晴空/阴天/黄昏/月夜 5 态 + A5 `0 B`）与 `sponza`（由 `scene.weather` + 自动曝光驱动清晨光柱与正午积云，`view-settled` + `vsmValid: true`）全 0 错且经目视复检达标。
+
+---
+
 ## 5. 后续模块依赖、进入条件与待决点（W2 – W7）
 
-> 按设计纪律，此处明确模块依赖拓扑、进入条件、产品边界、验收夹具与待决点，不预先锁死未来内部类布局与私有着色代码细节。
+> 按设计纪律，已闭合模块保留边界汇总；**Phase 2/3（W5–W7）当前保持顶层架构纲要**，待 **W4 闭合后暂停复盘**，结合实际情况评估将关联紧密的子项（如共享 `PrecipitationOcclusionMap` 与 `WeatherSurfaceState` 的 W5 与 W7）联合或分阶段展开详细设计与施工卡，不提前锁死内部类与私有着色代码细节。
 
 ```text
 Phase 1 (核心底座):
-  W1 (Hillaire 4-LUT 大气 + 昼夜 + Wind 数据契约)
-    └─► W2 (三段雾: Froxel + 双层指数高度雾 + 远景太阳光束 + GlobalWindField + 删 Endpoints/Demand)
-          └─► W3 (4 通道体积云 + 2D 卷云 + HG-Draine + 2 级联 BSM + 预留云内闪)
-                └─► W4 (WeatherController 状态机 + 清理旧 50+ 旋钮 + 综合场景校准 + Phase 1 性能收口)
+  W1 / W1-R (Hillaire 4-LUT 大气 + 物理月光 + 天体)            [已闭合]
+    └─► W2 / W2-R (Godot 4 Froxel + WickedEngine 高度雾/光束)  [已闭合]
+          └─► W3 / W3-R (WickedEngine 体积云 + sebh + Takram)  [已闭合]
+                └─► W4 (Scene.weather 状态机 + 清理旧旋钮 + 24h 自动曝光收口) [下一可授权]
 
-Phase 2 & 3 (极端天气与地表响应，按需独立展开):
+Phase 2 & 3 (极端天气与地表响应 — 待 W4 闭合后联合细化设计与卡面边界):
   W4 ─┬─► W5 (512² 俯视防室内遮挡图 + GPU 环绕雨雪粒子 + 雨幕雪帘) ──► W7 (NativeSurface 零 PSO 膨胀潮湿涟漪 + 坡度积雪)
       └─► W6 (四位一体闪电 + GpuRadiometryPass 曝光防拉黑保护)
 ```
 
 | 阶段 / 模块 | 进入条件 | 闭环交付边界与验收场景 | 需在对应模块开工前确认的待决点 |
 | --- | --- | --- | --- |
-| **Phase 1 · W2 / W2-R**<br>三段统一雾与太阳光束 + `GlobalWindField` + 退役 Endpoints/Demand | W1 / W1-R 闭合（`AerialPerspective`、`Transmittance` 与 `wind` 数据契约就绪）。 | `GlobalWindField` GPU 落地；`FogView` 忠实移植 `godotengine/godot` `volumetric_fog_process.glsl`（`0.5–300 m` 条件抖动、3D 滤波/方差防鬼影、NaN 防护、空间裁剪局部灯、VSM + BSM + HG-Draine + `lightning_flash` 槽）+ 对标 UE5/`WickedEngine/fogHF.hlsli` 全程解析双层指数高度雾（按 `froxel_far / cos_view` 严格 A3 接力 + BSM 云影）+ 云/深度双遮挡 `1/4` Res 远景太阳光束（深度双边上采样）；`WeatherEndpoints`/`CloudDemand` 已彻底删除。**工程验收场景**：Sponza（拱廊/建筑 VSM 光柱）+ `sky-weather-showcase`。 | 1）3D 分离空间滤波是否按质量档开启；2）`t = 300/cos_view` 全屏边缘斜射线零双算误差门禁；3）远景光束在云缝与背光下的平滑淡出曲线。 |
-| **Phase 1 · W3 / W3-R**<br>WickedEngine + Frostbite/Takram 物理体积云与 2D 卷云 | W2 / W2-R 闭合（`WeatherEndpoints`/`CloudDemand` 已退役，`GlobalWindField` 就绪）。 | 忠实移植 `turanszkij/WickedEngine` 11 个云 Compute/Resolve 阶段 + `sebh/TileableVolumeNoise` 频谱校验 + `Takram` Catmull-Rom/`clipAABB` 抗糊核 + HG-Draine：双云层 + 4 阶能量守恒 `ParticipatingMedia` + 真地面反光步进 + 近距非均匀太阳自阴影衔接 3 通道过滤 2-Cascade BSM + 真 HZB 深度截断 + 自适应边缘高斯深度双边上采样 + 2D 卷云；统一物理亮度与自动/固定曝光口径。**工程验收场景**：`sky-weather-showcase` + Sponza。 | 1）`balanced`（`1/2 Res 2×2`）vs `performance`（`1/4 Res 2×2`）vs `quality`（`1/2 Res 全帧`）的真实 GPU Timestamp 与闪烁/锐度盈亏；2）启动 Compute 烘焙 3D 噪声冷启动耗时（目标 < 15 ms）。 |
-| **Phase 1 · W4**<br>统一天气状态机与综合展示验收 | W3-R 闭合。 | `WeatherController`（时间/预设融合/湿润与积雪惯性演进/核心滑杆 + 物理覆盖），一次确立 W5–W7 消费的快照字段并彻底清理旧 `PhysicalWeatherInput` 冗余旋钮；基于已移除旧 `sky-clouds` 后的 **`sky-weather-showcase` + Sponza** 完成 Phase 1 1080p 整套 GPU Timestamp 性能收口。 | 预设组在真实 PBR 场景下的曝光与对比度校准。 |
-| **Phase 2 · W5**<br>防室内遮挡与 GPU 环绕降水（雨/雪/雨幕） | W4 闭合（与 W6 并列解锁）。 | `PrecipitationOcclusionMap`（`512×512` 独立低频俯视正交 VG 深度 Pass，复用 `ResidentClusterHeap`，**不依赖 GI**）+ GPU 环绕式 32k–64k 雨丝/飘雪粒子（查 `OcclusionMap` 屋檐裁剪 + `GlobalWindField` + 主光/局部灯照明）+ 远景雨幕/雪帘/雨幡；关闭时 0 Pass、0 显存。**工程验收场景**：Sponza 拱廊/屋檐室内防穿帮 + `sky-weather-showcase`。 | 1）`OcclusionMap` 增量重栅格复用 `VsmGeometryRaster` 入口的最小封装边界；2）暴风雪粒子与 `NativeTAA` 的 Reactive Mask 权重（防止雪花拖出长黑尾）。 |
-| **Phase 2 · W6**<br>四位一体雷暴闪电与自动曝光保护 | W4 闭合（与 W5 并列解锁，**不强依赖 W5**）。 | `LightningDirector` + 激活 W1（天空）/W2（Froxel）/W3（云内闪）预留闪电槽（0 布局返工）+ 云地分叉闪电电弧 Pass + **`GpuRadiometryPass` `exposureHold` 防自动曝光拉黑（A7）** + `LightningEvent` 雷声延迟事件；非雷暴期 0 常驻开销。 | 闪电曝光保护采用完全冻结直方图还是限幅上升斜率，以及多连击回击时的恢复时间常数。 |
-| **Phase 3 · W7**<br>地表物理天气响应（潮湿积水涟漪与积雪） | W5 闭合（`PrecipitationOcclusionMap` 就绪）。 | 严格遵守 **A8 锚点（0 新增 `NativeSurface` PSO 变体、0 额外 G-Buffer）**：复用 `@group(1) @binding(12)` + 1 个 `OcclusionMap` 槽（关闭时绑 `1×1` 占位），动态门控融合雨水潮湿（压暗 + 降粗糙度自动激活现役 `SSSR` 倒影）+ 水平面积水坑与程序化雨滴涟漪法线 + 朝上坡度积雪与冰晶闪点；雪量动态抬升大气 `groundAlbedo`。**工程验收场景**：Sponza 湿石板倒影/屋顶积雪 + `sky-weather-showcase`。 | 实测 `NativeSurface` 新增动态门控片段对稳态帧时（目标 ≤ 0.15 ms）与 Bistro 50 材质冷编译时间（目标零显著回归）的影响。 |
+| **Phase 1 · W2 / W2-R**<br>三段统一雾与太阳光束 + `GlobalWindField` + 退役 Endpoints/Demand | W1 / W1-R 闭合。 | **已闭合（`2e60520c`）**：`GlobalWindField` + Godot 4 Froxel + WickedEngine 高度雾/48-tap 云透射光束 + 退役 `WeatherEndpoints`/`CloudDemand`。 | 已全部闭合。 |
+| **Phase 1 · W3 / W3-R**<br>WickedEngine + sebh + Takram 物理体积云与 2D 卷云 | W2 / W2-R 闭合。 | **已闭合（`fa23aa98`）**：WickedEngine 11 着色器 + `sebh` 4 噪声烘焙 + 4 阶能量守恒多散射 + 3 通道 BSM + HZB 早退 + Takram Resolve + 高斯双边上采样。 | 已全部闭合。 |
+| **Phase 1 · W4**<br>统一天气状态机、旧旋钮清理与 24h 自动曝光收口 | W3-R 闭合（已就绪）。 | 见 [§4B](#4b-模块-w4-端到端闭环详细设计下一可开工模块)：`Scene.weather` (`WeatherController`)、彻底删除旧 `PhysicalWeatherInput` 14 项遗留旋钮并迁移全仓调用方、`WEATHER_AUTO_EXPOSURE_SETTINGS` 24h 真实自动曝光校准；**工程验收场景**：`sky-weather-showcase` + `sponza`。 | 已全部拍板（由 `Scene` 持有、全量清理旧旋钮、切回真实自动曝光）；待确认卡面后开工。 |
+| **Phase 2 · W5（纲要）**<br>防室内遮挡与 GPU 环绕降水（雨/雪/雨幕） | W4 闭合后讨论细化。 | 独立 `512×512` 顶视正交 VG 深度 Pass（`PrecipitationOcclusionMap`，不依赖 GI）+ GPU 环绕 32k–64k 雨雪粒子（渲染于 TAA 之后防黑尾/涂抹）+ 远景雨幕/雪帘/雨幡；关闭 0 Pass / 0 显存。**工程验收场景**：Sponza 拱廊/屋檐 + `sky-weather-showcase` 柱廊。 | 待 W4 闭合后联合 W6/W7 评审：1）是否与 W7 联合规划共享 `OcclusionMap`；2）MIT 参考核调研（Godot/WickedEngine 粒子与遮挡方案）；3）顶视深度 Pass 复用 `ResidentClusterHeap` 最小封装边界。 |
+| **Phase 2 · W6（纲要）**<br>四位一体雷暴闪电与自动曝光保护 | W4 闭合后讨论细化。 | `LightningDirector` + 激活 W1/W2/W3 预埋闪电槽（0 ABI 返工）+ 瞬态云地分叉电弧 Pass + `GpuRadiometryPass` `exposureHold` 防自动曝光拉黑（A7）+ `LightningEvent` 雷声延迟事件；非雷暴期 0 常驻开销。 | 待 W4 闭合后评审：1）脉冲期 + 250 ms 尾窗冻结向上适应的具体阈值；2）云地电弧是否叠加近景瞬时方向光脉冲。 |
+| **Phase 3 · W7（纲要）**<br>地表物理天气响应（潮湿积水涟漪与积雪） | W4 闭合后与 W5 联合评估细化。 | 严格遵守 **A8（0 新增 `NativeSurface` PSO 变体、0 额外 G-Buffer）**：动态门控融合 Lagarde PBR 潮湿压暗与粗糙度降低（联动现役 `SSSR` 实时倒影）+ 水平面积水坑与程序化雨滴涟漪 + 朝上坡度积雪与冰晶闪点。**工程验收场景**：Sponza 湿石板倒影/拱廊干燥对比/屋顶积雪 + `sky-weather-showcase`。 | 待 W4 闭合后评审：1）是否与 W5 合并或紧邻串联设计实施；2）干地关闭态 `≤ 0.03 ms`、开启态 `≤ 0.15 ms` 与零冷编译退化验证方案。 |
 
 ---
 

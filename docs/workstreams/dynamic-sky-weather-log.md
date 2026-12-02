@@ -172,3 +172,23 @@ verifies:
 - **未跑项及原因**：
   - 按 `AGENTS.md` 第 6 条未运行全库测试（`npm test` / `test:node` / `check:unit`）；
   - 停在 `W3-R` 出口等待用户目视复检双场景前后对比图并授权进入 `W4`。
+
+### 2026-12-02 · W4 完成：统一天气状态机（`Scene.weather`）、旧旋钮彻底清理与 Phase 1 24h 自动曝光收口
+
+- **范围与实现**：
+  - **统一天气状态机与 24h 自动曝光契约**（新建 `WeatherPresets.ts`、`WeatherController.ts`，接入 `Scene.ts` 与 `index.ts`）：由 `Scene` 直接持有 `readonly weather: WeatherController`（默认惰性 `enabled = false`，零干预既有手工场景）；内置 0–24h 解析太阳/月亮星历（支持 `latitudeDeg` / `dayOfYear` / `northAzimuthDeg` 建筑朝向对齐及手动角度覆盖）、11 套物理预设（7 套 Phase 1 现役 + 4 套 W5–W7 前向预埋）、`blendWeatherPresets` 与 `transitionTo`（支持过渡中途无缝换目标）、`wetness`/`puddleLevel`/`snowAccumulation` 物理惯性演进与雪地 `groundAlbedo` 反哺、8 项高层核心滑杆 + 底层物理覆盖层、严格 A1 逐通道增量门控（稳态帧 0 次 `opticalRevision` 递增）与 A5 一键 `disableWeatherEffects()`；导出复用 `GpuRadiometryPass` 原生 4 点 `compensationCurve` 的 `WEATHER_AUTO_EXPOSURE_SETTINGS`；
+  - **旧 `PhysicalWeatherInput` 14 项 Takram 遗留旋钮彻底清理（A6）**：删除 `CloudLayerInput`、`CloudLayerNoise`、`layers`、`prefixBudgetBytes`（及 `CloudView.allocate` 冗余参数）、`silverLiningBoost`、`cloudUpsample`/`cloudUpsampleMode`、`shapeStretch`、`warpAmount`、`warpScale`、`marchStepScale`、`marchLightScale`、`skyOcclusion`、`noiseFilter`、`cloudSharpness`、`historySamples`，并一次性迁移全仓调用方（`CloudView`、`FrameProgramLowering`、`ZeroGeometryEnvironment`、`examples/modules/{sky-weather-showcase, weather, sea-island}`、`validation/cases/transparency-environment` 与全部合同/Oracle 测试）；
+  - **旗舰实景全面切换**：`examples/modules/sky-weather-showcase/*` 彻底删除 180 行手工环境同步与假昼夜循环代码，100% 切至 `scene.weather` + 真实 `GpuRadiometryPass` 24h 自动曝光运行。
+- **关键决策与实测校准**：
+  - **天空测光 4 点 `compensationCurve` 实测校准**：首轮 1080p 自动曝光目视复检发现，当晴空/白昼天空占屏 > 55% 且视野内含 HDR 太阳冠时，`highlightHeadroom = 2.2` 与 `0 EV` 基准会把正午压暗至 `exp = 0.72`（黄昏 `1.43`）；依据真实测光 `meteredLuminance`（正午 `0.245` / 阴天 `0.135` / 黄昏 `0.122` / 黎明 `0.045` / 月夜 `0.0037`）校准 `low/highPercentile = 0.35/0.88`、`highlightHeadroom = 3.2` 与 4 点曲线 `[-7.2→-1.15, -4.6→+0.55, -3.0→+1.35, -1.5→+2.30]` 后，复检全 5 态自动曝光精准收敛至 `goldenDusk 4.11` / `morningMist 6.48` / `fairCumulus 3.05` / `overcast 3.85` / `moonlitNight 11.06`，白昼白云洁白通透且剪裁仅 `0.21%`、月夜深邃繁星清晰；
+  - **Sponza 庭院雾远平面与 VSM 稳定**：在 35 m 封闭庭院中使用 `morningMist` 时通过 `overrides.fog.froxelMaxDistance = 48` 避免 VSM 雾接收体越出建筑边界，实现正午积云与清晨雾柱双视角均达 `view-settled` + `vsmValid: true`。
+- **已跑验证与数据（`.local/validation/dynamic-sky-weather/w4/`）**：
+  - 编译、类型、文档与风格：`node tools/test-build.mjs`、引擎 `tsc --noEmit`、`examples` 4 项类型检查（`sky-weather` / `weather` / `sea-island` / `sponza`）、`node tools/check-docs.mjs`、`style-guard`（4 核心文件 0 finding）全绿；
+  - 点名合同单测（6 文件，32/32 通过）：`weather-controller-w4.test.mjs`、`weather-m3.test.mjs`、`atmosphere-lut.test.mjs`、`fog-w2.test.mjs`、`fog-m4.test.mjs`、`physical-environment.test.mjs`；
+  - 串行真 GPU Oracle（8/8 通过，0 WebGPU 错误，NVIDIA Turing + Chrome 158）：
+    - `weather-cycle-w4`：**Phase 1 1080p 8-Pass 联合真 GPU 耗时 `1.0292 ms`（≤ `3.0 ms`）**，24h 真实自动曝光 4 时段收敛平滑（`dawn 6.46 / noon 2.99 / dusk 5.10 / night 11.93`），A1 稳态 `opticalRevision` 增量 `0`，A5 关闭严格 `0 B`；
+    - 集成回归：`volumetric-clouds-w3`、`volumetric-fog-w2`、`atmosphere-hillaire`、`weather-m3-renderer`、`environment-m1-renderer`、`sky-radiometry`、`multi-view` 全绿；
+  - 双场景 1080p 真实自动曝光目视验收（0 控制台/GPU 错）：`sky-weather-showcase` 5 态（137–144 FPS + A5 `0 B`）+ `sponza` 2 态（`view-settled` + `vsmValid: true`）。
+- **未跑项及原因**：
+  - 按 `AGENTS.md` 第 6 条未运行全库测试（`npm test` / `test:node` / `check:unit`）；
+  - Phase 1 全量闭合，停在 `W4` 出口等待用户目视复检并开展 Phase 2/3（`W5`–`W7`）联合详细设计讨论。

@@ -35,7 +35,9 @@ test("weather snapshots isolate authored bytes, profiles and abort/retry time", 
   assert.equal(next.weather.field.rgba[1], 128);
   assert.equal(next.weather.quality, "quality");
   assert.equal(next.weather.cirrusCoverage, 0.4);
-  assert.ok(Object.isFrozen(next.weather.layers[0].profile));
+  assert.equal("layers" in next.weather, false);
+  assert.equal("prefixBudgetBytes" in next.weather, false);
+  assert.equal("silverLiningBoost" in next.weather, false);
   const state = new PhysicalEnvironmentState();
   const generation = state.stage(next, true);
   state.abort(generation);
@@ -50,17 +52,16 @@ test("W3-R cloud admission, 3-tier quality specs, and 288 B ABI packing (incl. W
   const weather = new PhysicalEnvironmentInput().weather;
   const initial = weather.snapshot();
   for (const bad of [
-    { prefixBudgetBytes: 511 },
     { coverage: NaN },
     { cloudType: -0.1 },
     { cirrusCoverage: 1.5 },
     { cloudBaseAltitude: 50 },
     { cloudThickness: 100 },
     { quality: "ultra" },
-    { layers: [] },
     { wind: [NaN, 0] },
     { densityScale: -1 },
-    { layers: initial.layers.map((layer, i) => (i === 0 ? { ...layer, thickness: 0 } : layer)) },
+    { multiScatterBoost: 1.5 },
+    { multiScatterExtinction: 0.05 },
   ]) {
     assert.throws(() => weather.configure(bad), RangeError);
     assert.equal(weather.snapshot(), initial);
@@ -237,19 +238,19 @@ test("W3-R CloudResources & CloudView enforce strictly distinct 3-tier VRAM and 
 
   // Verify 1080p 3-tier VRAM is strictly monotonic: performance < balanced < quality
   const perfSpec = CLOUD_QUALITY_SPECS.performance;
-  view.allocate(1920, 1080, false, 0, perfSpec.viewDivisor, perfSpec.viewPhaseStride);
+  view.allocate(1920, 1080, perfSpec.viewDivisor, perfSpec.viewPhaseStride);
   const perfBytes = view.allocatedBytes;
   assert.equal(view.evidence.width, 480);
   assert.equal(view.evidence.renderWidth, 240);
 
   const balSpec = CLOUD_QUALITY_SPECS.balanced;
-  view.allocate(1920, 1080, false, 0, balSpec.viewDivisor, balSpec.viewPhaseStride);
+  view.allocate(1920, 1080, balSpec.viewDivisor, balSpec.viewPhaseStride);
   const balBytes = view.allocatedBytes;
   assert.equal(view.evidence.width, 960);
   assert.equal(view.evidence.renderWidth, 480);
 
   const qualSpec = CLOUD_QUALITY_SPECS.quality;
-  view.allocate(1920, 1080, false, 0, qualSpec.viewDivisor, qualSpec.viewPhaseStride);
+  view.allocate(1920, 1080, qualSpec.viewDivisor, qualSpec.viewPhaseStride);
   const qualBytes = view.allocatedBytes;
   assert.equal(view.evidence.width, 960);
   assert.equal(view.evidence.renderWidth, 960);

@@ -1,5 +1,5 @@
 /**
- * Immutable CPU weather / volumetric cloud input (W3-R WickedEngine + sebh + Takram physical clouds).
+ * Immutable CPU weather / volumetric cloud input (W3-R / W4 WickedEngine + sebh + Takram physical clouds).
  * Distances and velocities are metres and metres per second, independent of Scene worldToUnit.
  * Changes publish atomically at the next frame boundary; invalid inputs throw immediately.
  * Enabling clouds lazily allocates World noise/BSM and View cloud buffers; disabling releases to 0 B.
@@ -29,32 +29,6 @@ export const CLOUD_QUALITY_SPECS: Readonly<Record<CloudQuality, CloudQualitySpec
   quality: Object.freeze({ viewDivisor: 2, viewPhaseStride: 1, maxSteps: 54, sunLightSteps: 4 }),
 });
 
-export interface CloudLayerNoise {
-  readonly shapeScale?: number;
-  readonly detailScale?: number;
-  readonly shapeStretch?: number;
-  readonly shapeShear?: number;
-  readonly warpAmount?: number;
-  readonly warpScale?: number;
-}
-
-export interface CloudLayerInput {
-  readonly altitude: number;
-  readonly thickness: number;
-  readonly density: number;
-  readonly shape: number;
-  readonly detail: number;
-  readonly weatherExponent: number;
-  readonly heightBias: number;
-  readonly filterWidth: number;
-  readonly profile: readonly [number, number, number, number];
-  readonly type?: "classic" | "cumulus";
-  readonly baseSharpness?: number;
-  readonly heightVariation?: number;
-  readonly topRoundness?: number;
-  readonly noise?: CloudLayerNoise;
-}
-
 export interface AuthoredWeatherField {
   readonly width: number;
   readonly height: number;
@@ -73,44 +47,29 @@ export interface PhysicalWeatherSnapshot {
   readonly cloudThickness: number;
   readonly cirrusAltitude: number;
   readonly densityScale: number;
+  readonly shapeScale: number;
+  readonly detailScale: number;
   readonly erosionStrength: number;
   readonly curlStrength: number;
+  readonly windShear: number;
   readonly phaseG: number;
-  /** Retained in snapshot type for transitional callers; ignored by W3-R energy-conserving MS. */
-  readonly silverLiningBoost: number;
-  /** Multi-scattering per-octave scattering decay factor a in [0, 0.85] (W3-R energy-conserving). */
+  /** Multi-scattering per-octave scattering decay factor a in [0, 0.82] (energy-conserving). */
   readonly multiScatterBoost: number;
-  /** Multi-scattering per-octave extinction decay factor b in [0.2, 0.85]. */
-  readonly multiScatterExtinction?: number;
+  /** Multi-scattering per-octave extinction decay factor b in [0.15, 0.85]. */
+  readonly multiScatterExtinction: number;
   /** WickedEngine ambientGroundMultiplier in [0, 0.85] for height-weighted sky irradiance. */
-  readonly ambientGroundMultiplier?: number;
+  readonly ambientGroundMultiplier: number;
   readonly groundBounceScale: number;
   readonly weatherTileMeters: number;
   readonly wind: readonly [number, number];
-  readonly layers: readonly CloudLayerInput[];
   readonly scattering: number;
   readonly absorption: number;
   readonly field: AuthoredWeatherField | null;
-  /** Retained for transitional caller compatibility until W4 WeatherController cleanup. */
-  readonly prefixBudgetBytes: number;
-  readonly shapeScale?: number;
-  readonly detailScale?: number;
-  readonly marchStepScale?: number;
-  readonly marchLightScale?: number;
-  readonly viewDivisor?: 1 | 2 | 3 | 4;
-  readonly shapeStretch?: number;
-  readonly shapeShear?: number;
-  readonly warpAmount?: number;
-  readonly warpScale?: number;
-  readonly viewPhaseStride?: 1 | 2 | 4 | 8;
-  readonly cloudUpsample?: "smooth" | "sharp" | "cubic";
+  readonly viewDivisor?: 2 | 4;
+  readonly viewPhaseStride?: 1 | 2 | 4;
   readonly selfShadowSteps?: number;
   readonly selfShadowDistance?: number;
-  readonly skyOcclusion?: number;
-  readonly noiseFilter?: number;
   readonly marchJitter?: boolean | "spatial";
-  readonly historySamples?: number;
-  readonly cloudSharpness?: number;
   readonly cloudReactive?: number;
   // W6 pre-allocated intra-cloud lightning point light slot (0 when inactive)
   readonly lightningPosition?: readonly [number, number, number];
@@ -118,19 +77,6 @@ export interface PhysicalWeatherSnapshot {
   readonly lightningColor?: readonly [number, number, number];
   readonly lightningIntensity?: number;
 }
-
-const layer = (altitude: number, thickness: number, density: number, detail = 1): CloudLayerInput =>
-  Object.freeze({
-    altitude,
-    thickness,
-    density,
-    shape: 1,
-    detail,
-    weatherExponent: 1,
-    heightBias: 0.35,
-    filterWidth: 0.6,
-    profile: Object.freeze([0, 0, 0.75, 0.25] as const),
-  });
 
 export const CLOUD_SHAPE_SCALE_DEFAULT = 3600;
 export const CLOUD_DETAIL_SCALE_DEFAULT = 640;
@@ -163,18 +109,6 @@ export function resolveCloudGridSpec(
   };
 }
 
-export function cloudUpsampleMode(weather: {
-  readonly cloudUpsample?: "smooth" | "sharp" | "cubic";
-  readonly viewDivisor?: number;
-}): number {
-  const divisor = weather.viewDivisor ?? CLOUD_VIEW_DIVISOR_DEFAULT;
-  const mode = weather.cloudUpsample ?? (divisor >= 4 ? "smooth" : "sharp");
-  if (mode === "sharp") {
-    return divisor >= 4 ? 0 : 1;
-  }
-  return mode === "cubic" ? 2 : 0;
-}
-
 const validScale = (value: number | undefined, low: number, high: number): boolean =>
   value === undefined || (Number.isFinite(value) && value >= low && value <= high);
 
@@ -190,37 +124,39 @@ export class PhysicalWeatherInput {
     cloudThickness: 3200,
     cirrusAltitude: 10200,
     densityScale: 0.056,
+    shapeScale: CLOUD_SHAPE_SCALE_DEFAULT,
+    detailScale: CLOUD_DETAIL_SCALE_DEFAULT,
     erosionStrength: 0.68,
     curlStrength: 0.48,
+    windShear: 520,
     phaseG: 0.76,
-    silverLiningBoost: 0.0,
     multiScatterBoost: 0.78,
     multiScatterExtinction: 0.22,
     ambientGroundMultiplier: 0.38,
     groundBounceScale: 1.0,
     weatherTileMeters: 42000,
     wind: Object.freeze([10, 0] as const),
-    layers: Object.freeze([layer(1500, 3200, 0.2), layer(5000, 2000, 0.12), layer(10200, 500, 0.03, 0.2)]),
     scattering: 1,
     absorption: 0.01,
     field: null,
-    prefixBudgetBytes: 16 * 1024 * 1024,
-    shapeScale: CLOUD_SHAPE_SCALE_DEFAULT,
-    detailScale: CLOUD_DETAIL_SCALE_DEFAULT,
-    marchStepScale: 1,
   });
 
   snapshot(): PhysicalWeatherSnapshot {
-    return this.value.field
-      ? Object.freeze({
-          ...this.value,
-          field: Object.freeze({ ...this.value.field, rgba: this.value.field.rgba.slice() }),
-        })
-      : this.value;
+    if (this.value.field) {
+      return Object.freeze({
+        ...this.value,
+        field: Object.freeze({ ...this.value.field, rgba: this.value.field.rgba.slice() }),
+      });
+    }
+    return this.value;
   }
 
   configure(input: Partial<Omit<PhysicalWeatherSnapshot, "revision" | "field">>): void {
-    const next = { ...this.value, ...input, revision: this.value.revision + 1 };
+    const next: PhysicalWeatherSnapshot = {
+      ...this.value,
+      ...input,
+      revision: this.value.revision + 1,
+    };
     if (
       typeof next.enabled !== "boolean" ||
       !(next.quality === "performance" || next.quality === "balanced" || next.quality === "quality") ||
@@ -245,23 +181,23 @@ export class PhysicalWeatherInput {
       !Number.isFinite(next.densityScale) ||
       next.densityScale < 0 ||
       next.densityScale > 1 ||
+      !validScale(next.shapeScale, 500, 200000) ||
+      !validScale(next.detailScale, 50, 50000) ||
       !Number.isFinite(next.erosionStrength) ||
       next.erosionStrength < 0 ||
       next.erosionStrength > 1.5 ||
       !Number.isFinite(next.curlStrength) ||
       next.curlStrength < 0 ||
       next.curlStrength > 2 ||
+      !validScale(next.windShear, -5000, 5000) ||
       !Number.isFinite(next.phaseG) ||
       next.phaseG < 0 ||
       next.phaseG > 0.95 ||
-      !Number.isFinite(next.silverLiningBoost) ||
-      next.silverLiningBoost < 0 ||
-      next.silverLiningBoost > 3 ||
       !Number.isFinite(next.multiScatterBoost) ||
       next.multiScatterBoost < 0 ||
-      next.multiScatterBoost > 3 ||
-      !validScale(next.multiScatterExtinction, 0.1, 0.95) ||
-      !validScale(next.ambientGroundMultiplier, 0.0, 0.95) ||
+      next.multiScatterBoost > 0.85 ||
+      !validScale(next.multiScatterExtinction, 0.15, 0.85) ||
+      !validScale(next.ambientGroundMultiplier, 0.0, 0.85) ||
       !Number.isFinite(next.groundBounceScale) ||
       next.groundBounceScale < 0 ||
       next.groundBounceScale > 2 ||
@@ -270,123 +206,50 @@ export class PhysicalWeatherInput {
       next.weatherTileMeters > 300000 ||
       next.wind.length !== 2 ||
       next.wind.some((v) => !Number.isFinite(v)) ||
-      !Number.isInteger(next.prefixBudgetBytes) ||
-      next.prefixBudgetBytes < 512 ||
-      next.prefixBudgetBytes > 256 * 1024 * 1024 ||
-      next.prefixBudgetBytes % 512 !== 0 ||
-      next.layers.length !== 3 ||
       !Number.isFinite(next.scattering) ||
       next.scattering < 0 ||
       !Number.isFinite(next.absorption) ||
       next.absorption < 0 ||
-      !validScale(next.shapeScale, 500, 200000) ||
-      !validScale(next.detailScale, 50, 50000) ||
-      !validScale(next.marchStepScale, 0.1, 4) ||
-      !validScale(next.marchLightScale, 0.1, 4) ||
-      !(
-        next.viewDivisor === undefined ||
-        next.viewDivisor === 1 ||
-        next.viewDivisor === 2 ||
-        next.viewDivisor === 3 ||
-        next.viewDivisor === 4
-      ) ||
-      !validScale(next.shapeStretch, 1, 16) ||
-      !validScale(next.shapeShear, -5000, 5000) ||
-      !validScale(next.warpAmount, 0, 20000) ||
-      !validScale(next.warpScale, 100, 200000) ||
+      !(next.viewDivisor === undefined || next.viewDivisor === 2 || next.viewDivisor === 4) ||
       !(
         next.viewPhaseStride === undefined ||
         next.viewPhaseStride === 1 ||
         next.viewPhaseStride === 2 ||
-        next.viewPhaseStride === 4 ||
-        next.viewPhaseStride === 8
-      ) ||
-      !(
-        next.cloudUpsample === undefined ||
-        next.cloudUpsample === "smooth" ||
-        next.cloudUpsample === "sharp" ||
-        next.cloudUpsample === "cubic"
+        next.viewPhaseStride === 4
       ) ||
       !(
         next.selfShadowSteps === undefined ||
-        (Number.isInteger(next.selfShadowSteps) && next.selfShadowSteps >= 2 && next.selfShadowSteps <= 8)
+        (Number.isInteger(next.selfShadowSteps) && next.selfShadowSteps >= 3 && next.selfShadowSteps <= 6)
       ) ||
       !validScale(next.selfShadowDistance, 100, 10000) ||
-      !validScale(next.skyOcclusion, 0, 20) ||
-      !validScale(next.noiseFilter, 0, 8) ||
       !(next.marchJitter === undefined || typeof next.marchJitter === "boolean" || next.marchJitter === "spatial") ||
-      !validScale(next.cloudSharpness, 0, 1) ||
       !validScale(next.cloudReactive, 0, 1) ||
-      !(
-        next.historySamples === undefined ||
-        (Number.isInteger(next.historySamples) && next.historySamples >= 1 && next.historySamples <= 63)
-      ) ||
       !validScale(next.lightningRadius, 0, 50000) ||
       !validScale(next.lightningIntensity, 0, 1000)
     ) {
       throw new RangeError("Invalid physical weather input");
     }
-    const layers = next.layers.map((l) => {
-      const { type, noise, ...numeric } = l;
-      if (
-        !(type === undefined || type === "classic" || type === "cumulus") ||
-        (noise !== undefined &&
-          (typeof noise !== "object" ||
-            !validScale(noise.shapeScale, 500, 200000) ||
-            !validScale(noise.detailScale, 50, 50000) ||
-            !validScale(noise.shapeStretch, 1, 16) ||
-            !validScale(noise.shapeShear, -5000, 5000) ||
-            !validScale(noise.warpAmount, 0, 20000) ||
-            !validScale(noise.warpScale, 100, 200000))) ||
-        Object.values(numeric)
-          .flat()
-          .some((v) => !Number.isFinite(v)) ||
-        !validScale(l.baseSharpness, 0.005, 0.8) ||
-        !validScale(l.heightVariation, 0, 0.95) ||
-        !validScale(l.topRoundness, 0.5, 12) ||
-        l.altitude < 0 ||
-        l.thickness <= 0 ||
-        l.altitude + l.thickness > 60000 ||
-        l.density < 0 ||
-        l.shape < 0 ||
-        l.shape > 1 ||
-        l.detail < 0 ||
-        l.detail > 1 ||
-        l.weatherExponent <= 0 ||
-        l.heightBias <= 0 ||
-        l.filterWidth <= 0 ||
-        l.filterWidth > 1 ||
-        l.profile.length !== 4
-      ) {
-        throw new RangeError("Invalid cloud layer input");
-      }
-      return Object.freeze({
-        ...l,
-        profile: Object.freeze([...l.profile]) as CloudLayerInput["profile"],
-        ...(l.noise ? { noise: Object.freeze({ ...l.noise }) } : {}),
-      });
-    });
-
-    // Sync explicit layers[0] altitude/thickness if caller mutated legacy layers without cloudBaseAltitude
-    const cloudBaseAltitude =
-      input.cloudBaseAltitude !== undefined
-        ? next.cloudBaseAltitude
-        : input.layers !== undefined
-          ? Math.max(200, layers[0]!.altitude)
-          : next.cloudBaseAltitude;
-    const cloudThickness =
-      input.cloudThickness !== undefined
-        ? next.cloudThickness
-        : input.layers !== undefined
-          ? Math.max(200, layers[0]!.thickness)
-          : next.cloudThickness;
-
     this.value = Object.freeze({
       ...next,
-      cloudBaseAltitude,
-      cloudThickness,
-      layers: Object.freeze(layers),
-      wind: Object.freeze([...next.wind]) as readonly [number, number],
+      wind: Object.freeze([next.wind[0], next.wind[1]] as const),
+      ...(next.lightningPosition
+        ? {
+            lightningPosition: Object.freeze([
+              next.lightningPosition[0],
+              next.lightningPosition[1],
+              next.lightningPosition[2],
+            ] as const),
+          }
+        : {}),
+      ...(next.lightningColor
+        ? {
+            lightningColor: Object.freeze([
+              next.lightningColor[0],
+              next.lightningColor[1],
+              next.lightningColor[2],
+            ] as const),
+          }
+        : {}),
     });
   }
 
@@ -464,9 +327,9 @@ export function packCloudParameters(
   const ext1 = options?.cascade1Extent ?? 65000;
 
   // Strictly energy-conserving multi-scattering decay factors (a <= 0.82, b in [0.15, 0.85])
-  const msScattering = Math.max(0.0, Math.min(0.82, weather.multiScatterBoost > 0.9 ? 0.78 : weather.multiScatterBoost));
-  const msExtinction = Math.max(0.15, Math.min(0.85, weather.multiScatterExtinction ?? 0.22));
-  const ambientGroundMult = Math.max(0.0, Math.min(0.85, weather.ambientGroundMultiplier ?? 0.38));
+  const msScattering = Math.max(0.0, Math.min(0.82, weather.multiScatterBoost));
+  const msExtinction = Math.max(0.15, Math.min(0.85, weather.multiScatterExtinction));
+  const ambientGroundMult = Math.max(0.0, Math.min(0.85, weather.ambientGroundMultiplier));
 
   const jitterMode = weather.marchJitter === false ? 0 : weather.marchJitter === "spatial" ? 2 : 1;
   const lPos = weather.lightningPosition ?? [0, 0, 0];
@@ -494,14 +357,14 @@ export function packCloudParameters(
       weather.cloudType,
       weather.erosionStrength,
       weather.curlStrength,
-      weather.shapeScale ?? CLOUD_SHAPE_SCALE_DEFAULT,
+      weather.shapeScale,
     ],
     16
   );
   // 5: detail_and_wind
   data.set(
     [
-      weather.detailScale ?? CLOUD_DETAIL_SCALE_DEFAULT,
+      weather.detailScale,
       weather.weatherTileMeters,
       advect[0],
       advect[1],
@@ -509,7 +372,7 @@ export function packCloudParameters(
     20
   );
   // 6: wind_shear (w = energy-conserving MS scattering decay factor a)
-  data.set([wDir[0], wDir[1], weather.shapeShear ?? 520, msScattering], 24);
+  data.set([wDir[0], wDir[1], weather.windShear, msScattering], 24);
   // 7: lighting (w = energy-conserving MS extinction decay factor b)
   data.set(
     [

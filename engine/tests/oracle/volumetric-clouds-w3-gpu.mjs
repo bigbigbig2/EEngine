@@ -715,7 +715,7 @@ export async function runVolumetricCloudsW3GpuOracle(device) {
       );
       const sel = envView.clouds;
       assert.ok(sel, "CloudSelection must be active when clouds enabled");
-      cloudView.allocate(width, height, false, 0, sel.viewDivisor, sel.viewPhaseStride);
+      cloudView.allocate(width, height, sel.viewDivisor, sel.viewPhaseStride);
       cloudView.encode(
         cmd,
         sel,

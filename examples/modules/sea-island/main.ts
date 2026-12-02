@@ -133,11 +133,14 @@ function setPreset(id: IslandPresetId) {
   environment.weather.configure({
     enabled: true,
     coverage: p.coverage,
+    cloudType: p.cloudType,
+    cirrusCoverage: p.cirrusCoverage,
+    cloudBaseAltitude: p.cloudBaseAltitude,
+    cloudThickness: p.cloudThickness,
+    densityScale: p.densityScale,
     wind: p.wind,
-    layers: p.layers,
     scattering: 1,
-    absorption: 0,
-    prefixBudgetBytes: 16 * 1024 ** 2
+    absorption: 0.01
   });
   Object.assign(world.fog, p.fog);
   world.applyFog();

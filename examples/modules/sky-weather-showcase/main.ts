@@ -2,24 +2,43 @@ import {
   OrbitControls,
   PerspectiveCamera,
   Renderer,
-  type CloudQuality
+  WEATHER_AUTO_EXPOSURE_SETTINGS,
+  WEATHER_PRESETS,
+  type CloudQuality,
+  type WeatherPresetId
 } from "../../../engine/src/index.ts";
 import { mountDemoDevTools } from "../../shared/devtools-host.ts";
 import { ExampleControls } from "../../shared/example-controls.ts";
 import { exampleImageKernels } from "../../shared/image-kernels.ts";
 import { ExampleLoadingScreen } from "../../shared/loading-screen.ts";
 import { PANEL } from "./panel.ts";
-import { CAMERA_POSES, MOOD_PRESETS, type CameraPoseId, type MoodPresetId } from "./presets.ts";
+import {
+  CAMERA_POSES,
+  LEGACY_MOOD_MAP,
+  SHOWCASE_PRESETS,
+  type CameraPoseId
+} from "./presets.ts";
 import { createHighlandSanctuaryWorld } from "./scene.ts";
 
 interface ShowcaseHandle {
-  setMood: (id: MoodPresetId) => void;
+  setPreset: (id: WeatherPresetId, syncTime?: boolean) => void;
+  transitionTo: (id: WeatherPresetId, durationSeconds?: number) => void;
+  setTimeOfDay: (hours: number) => void;
+  setMood: (id: string) => void;
   setCamera: (id: CameraPoseId, instant?: boolean) => void;
   setFogActive: (active: boolean) => void;
   setCloudsActive: (active: boolean) => void;
   setCloudQuality: (quality: CloudQuality) => void;
+  disableAllWeather: () => void;
   setCinemaMode: (on: boolean) => void;
   setDayCycle: (on: boolean) => void;
+  resetExposure: () => void;
+  getExposureDiagnostics: () => Promise<{
+    adaptedExposure: number;
+    adaptedLuminance: number;
+    meteredLuminance: number;
+    autoExposure: boolean;
+  }>;
   getTelemetry: () => {
     fps: number;
     fogBytes: number;
@@ -33,11 +52,14 @@ interface ShowcaseHandle {
     cloudBakeMs: number;
     quality: string;
     cloudQuality: CloudQuality;
-    mood: MoodPresetId;
+    preset: WeatherPresetId;
+    timeOfDay: number;
+    sunElevationDeg: number;
     camera: CameraPoseId;
     fogEnabled: boolean;
     cloudsEnabled: boolean;
     lightShaftsEnabled: boolean;
+    opticalRevision: number;
     gpuErrors: number;
   };
   waitFrames: (count?: number) => Promise<void>;
@@ -53,7 +75,7 @@ async function main(): Promise<void> {
   const canvas = document.getElementById("viewport") as HTMLCanvasElement;
   const ui = new ExampleControls(PANEL);
   const world = createHighlandSanctuaryWorld();
-  const { scene, state, applyAll, updateDynamic } = world;
+  const { scene, syncLocalEffects } = world;
 
   const loader = new ExampleLoadingScreen({
     name: document.title,
@@ -66,7 +88,7 @@ async function main(): Promise<void> {
     near: 0.3,
     far: 25000
   });
-  camera.fovDegrees = 52;
+  camera.fovDegrees = 54;
 
   const orbit = new OrbitControls(camera, canvas);
   orbit.enableDamping = true;
@@ -82,8 +104,8 @@ async function main(): Promise<void> {
   let ready = false;
   let disposed = false;
 
-  let activeMood: MoodPresetId = "dawn";
   let activeCamera: CameraPoseId = "pergola";
+  let localMistEnabled = true;
   let dayCycle = false;
   let renderedFrames = 0;
   let gpuErrorCount = 0;
@@ -94,7 +116,9 @@ async function main(): Promise<void> {
 
   function applyCameraPose(id: CameraPoseId): void {
     const pose = CAMERA_POSES.find((p) => p.id === id);
-    if (!pose) return;
+    if (!pose) {
+      return;
+    }
     activeCamera = id;
     camera.fovDegrees = pose.fov;
     camera.position.set(pose.position[0], pose.position[1], pose.position[2]);
@@ -108,44 +132,50 @@ async function main(): Promise<void> {
     }
   }
 
-  function applyRendererSettings(): void {
-    if (!renderer) return;
-    renderer.setFixedExposure(state.exposure);
-    renderer.bloom_enabled = state.bloom;
-  }
-
-  function syncUiFromState(): void {
+  function syncUiFromWeather(): void {
+    const snap = scene.weather.snapshot();
+    const def = WEATHER_PRESETS[snap.preset];
     syncingUi = true;
-    ui.edit("mood", activeMood);
+    ui.edit("preset", snap.preset);
     ui.edit("camera", activeCamera);
+    ui.edit("timeOfDay", Number(snap.astronomy.timeOfDay.toFixed(2)));
     ui.edit("dayCycle", dayCycle);
-    ui.edit("sunElevationDeg", state.sunElevationDeg);
-    ui.edit("sunAzimuthDeg", state.sunAzimuthDeg);
-    ui.edit("hazeScale", state.hazeScale);
-    ui.edit("exposure", state.exposure);
-    ui.edit("cloudsEnabled", state.cloudsEnabled);
-    ui.edit("cloudQuality", state.cloudQuality);
-    ui.edit("cloudCoverage", state.cloudCoverage);
-    ui.edit("cloudType", state.cloudType);
-    ui.edit("cirrusCoverage", state.cirrusCoverage);
-    ui.edit("cloudBaseAltitude", state.cloudBaseAltitude);
-    ui.edit("fogEnabled", state.fogEnabled);
-    ui.edit("froxelEnabled", state.froxelEnabled);
-    ui.edit("visibilityKm", state.visibilityKm);
-    ui.edit("lightShaftsEnabled", state.lightShaftsEnabled);
-    ui.edit("windSpeed", state.windSpeed);
+    ui.edit("cloudsEnabled", snap.controls.cloudsEnabled);
+    ui.edit("cloudQuality", snap.controls.cloudQuality);
+    ui.edit("cloudCoverage", snap.controls.cloudCoverage ?? def.clouds.coverage);
+    ui.edit("cloudType", snap.controls.cloudType ?? def.clouds.cloudType);
+    ui.edit("cirrusCoverage", snap.controls.cirrusCoverage ?? def.clouds.cirrusCoverage);
+    ui.edit("hazeTurbidity", snap.controls.hazeTurbidity ?? def.atmosphere.hazeTurbidity);
+    ui.edit("fogEnabled", snap.controls.fogEnabled);
+    ui.edit("froxelEnabled", snap.controls.froxelEnabled);
+    ui.edit("fogDensity", snap.controls.fogDensity ?? 1.0);
+    ui.edit("lightShaftsEnabled", snap.controls.lightShaftsEnabled);
+    ui.edit("windSpeed", snap.controls.windSpeed ?? def.wind.speedMetersPerSecond);
     syncingUi = false;
   }
 
-  function applyMood(id: MoodPresetId, moveCamera = true): void {
-    const preset = MOOD_PRESETS.find((m) => m.id === id);
-    if (!preset) return;
-    activeMood = id;
-    Object.assign(state, preset.patch);
-    applyAll();
-    applyRendererSettings();
-    if (moveCamera) applyCameraPose(preset.recommendedCamera);
-    syncUiFromState();
+  function applyShowcasePreset(presetId: WeatherPresetId, moveCamera = true, syncTime = true): void {
+    const mapping = SHOWCASE_PRESETS.find((m) => m.preset === presetId);
+    scene.weather.clearSliderOverrides();
+    scene.weather.configure({
+      cloudsEnabled: true,
+      fogEnabled: true,
+      froxelEnabled: true,
+      lightShaftsEnabled: true
+    });
+    scene.weather.setPreset(presetId, { syncTimeOfDay: syncTime });
+    if (syncTime && mapping) {
+      scene.weather.setTimeOfDay(mapping.timeOfDay);
+    }
+    localMistEnabled = mapping?.localMist ?? false;
+    syncLocalEffects(localMistEnabled);
+    if (moveCamera && mapping) {
+      applyCameraPose(mapping.recommendedCamera);
+    }
+    if (ready) {
+      renderer?.resetExposure();
+    }
+    syncUiFromWeather();
   }
 
   function readVramTelemetry(): {
@@ -184,7 +214,8 @@ async function main(): Promise<void> {
     const cloudViewBytes = viewState?.clouds?.allocatedBytes ?? 0;
     const cloudWorldBytes = worldState?.physical?.clouds?.evidence?.bytes ?? 0;
     const cloudBakeMs = worldState?.physical?.clouds?.evidence?.bakeMs ?? 0;
-    const quality = viewState?.fog?.evidence?.quality ?? (state.fogEnabled ? "analytic" : "off");
+    const snap = scene.weather.snapshot();
+    const quality = viewState?.fog?.evidence?.quality ?? (snap.controls.fogEnabled ? "analytic" : "off");
     return {
       fogBytes,
       shaftsBytes,
@@ -197,112 +228,127 @@ async function main(): Promise<void> {
   }
 
   function readTelemetry() {
-    const {
-      fogBytes,
-      shaftsBytes,
-      cloudWorldBytes,
-      cloudViewBytes,
-      cloudBytes,
-      cloudBakeMs,
-      quality
-    } = readVramTelemetry();
+    const vram = readVramTelemetry();
+    const snap = scene.weather.snapshot();
+    const envSnap = scene.physical_environment.snapshot();
     return {
       fps: Math.round(smoothedFps),
-      fogBytes,
-      fogMiB: Number((fogBytes / (1024 * 1024)).toFixed(2)),
-      shaftsBytes,
-      shaftsMiB: Number((shaftsBytes / (1024 * 1024)).toFixed(2)),
-      cloudBytes,
-      cloudMiB: Number((cloudBytes / (1024 * 1024)).toFixed(2)),
-      cloudWorldBytes,
-      cloudViewBytes,
-      cloudBakeMs: Number(cloudBakeMs.toFixed(2)),
-      quality,
-      cloudQuality: state.cloudQuality,
-      mood: activeMood,
+      fogBytes: vram.fogBytes,
+      fogMiB: Number((vram.fogBytes / (1024 * 1024)).toFixed(2)),
+      shaftsBytes: vram.shaftsBytes,
+      shaftsMiB: Number((vram.shaftsBytes / (1024 * 1024)).toFixed(2)),
+      cloudBytes: vram.cloudBytes,
+      cloudMiB: Number((vram.cloudBytes / (1024 * 1024)).toFixed(2)),
+      cloudWorldBytes: vram.cloudWorldBytes,
+      cloudViewBytes: vram.cloudViewBytes,
+      cloudBakeMs: Number(vram.cloudBakeMs.toFixed(2)),
+      quality: vram.quality,
+      cloudQuality: snap.controls.cloudQuality,
+      preset: snap.preset,
+      timeOfDay: Number(snap.astronomy.timeOfDay.toFixed(2)),
+      sunElevationDeg: Number(snap.astronomy.sunElevationDeg.toFixed(2)),
       camera: activeCamera,
-      fogEnabled: state.fogEnabled,
-      cloudsEnabled: state.cloudsEnabled,
-      lightShaftsEnabled: state.lightShaftsEnabled,
+      fogEnabled: snap.controls.fogEnabled,
+      cloudsEnabled: snap.controls.cloudsEnabled,
+      lightShaftsEnabled: snap.controls.lightShaftsEnabled,
+      opticalRevision: envSnap.opticalRevision ?? 0,
       gpuErrors: gpuErrorCount
     };
   }
 
-  // Bind reference debug panel controls
-  ui.onChange("mood", () => {
-    if (syncingUi) return;
+  // Bind Scene.weather UI controls
+  ui.onChange("preset", () => {
+    if (syncingUi) {
+      return;
+    }
     dayCycle = false;
-    applyMood(ui.value("mood") as MoodPresetId, true);
+    scene.weather.configure({ timeSpeed: 0 });
+    applyShowcasePreset(ui.value("preset") as WeatherPresetId, true, true);
   });
   ui.onChange("camera", () => {
-    if (syncingUi) return;
+    if (syncingUi) {
+      return;
+    }
     applyCameraPose(ui.value("camera") as CameraPoseId);
   });
+  ui.onChange("timeOfDay", () => {
+    if (syncingUi) {
+      return;
+    }
+    scene.weather.setTimeOfDay(ui.number("timeOfDay"));
+    syncLocalEffects(localMistEnabled);
+  });
   ui.onChange("dayCycle", () => {
-    if (syncingUi) return;
+    if (syncingUi) {
+      return;
+    }
     dayCycle = ui.flag("dayCycle");
+    // 1 real second = 24 minutes of simulation time when dayCycle is enabled
+    scene.weather.configure({ timeSpeed: dayCycle ? 1440 : 0 });
   });
 
-  const bindNumber = (key: keyof typeof state & string, updateRenderer = false) => {
+  const bindNum = (key: "cloudCoverage" | "cloudType" | "cirrusCoverage" | "hazeTurbidity" | "fogDensity" | "windSpeed") => {
     ui.onChange(key, () => {
-      if (syncingUi) return;
-      (state as unknown as Record<string, unknown>)[key] = ui.number(key);
-      applyAll();
-      if (updateRenderer) applyRendererSettings();
+      if (syncingUi) {
+        return;
+      }
+      scene.weather.configure({ [key]: ui.number(key) });
     });
   };
-  const bindBool = (key: keyof typeof state & string) => {
+  const bindBool = (key: "cloudsEnabled" | "fogEnabled" | "froxelEnabled" | "lightShaftsEnabled") => {
     ui.onChange(key, () => {
-      if (syncingUi) return;
-      (state as unknown as Record<string, unknown>)[key] = ui.flag(key);
-      applyAll();
+      if (syncingUi) {
+        return;
+      }
+      scene.weather.configure({ [key]: ui.flag(key) });
+      syncLocalEffects(localMistEnabled);
     });
   };
 
-  bindNumber("sunElevationDeg");
-  bindNumber("sunAzimuthDeg");
-  bindNumber("hazeScale");
-  bindNumber("exposure", true);
   bindBool("cloudsEnabled");
   ui.onChange("cloudQuality", () => {
-    if (syncingUi) return;
-    state.cloudQuality = ui.value("cloudQuality") as CloudQuality;
-    applyAll();
+    if (syncingUi) {
+      return;
+    }
+    scene.weather.configure({ cloudQuality: ui.value("cloudQuality") as CloudQuality });
   });
-  bindNumber("cloudCoverage");
-  bindNumber("cloudType");
-  bindNumber("cirrusCoverage");
-  bindNumber("cloudBaseAltitude");
+  bindNum("cloudCoverage");
+  bindNum("cloudType");
+  bindNum("cirrusCoverage");
+  bindNum("hazeTurbidity");
   bindBool("fogEnabled");
   bindBool("froxelEnabled");
-  bindNumber("visibilityKm");
+  bindNum("fogDensity");
   bindBool("lightShaftsEnabled");
-  bindNumber("windSpeed");
+  bindNum("windSpeed");
 
   ui.onAction("disableAllWeather", () => {
-    state.cloudsEnabled = false;
-    state.fogEnabled = false;
-    state.lightShaftsEnabled = false;
-    applyAll();
-    syncUiFromState();
+    scene.weather.disableWeatherEffects();
+    syncLocalEffects(false);
+    syncUiFromWeather();
   });
 
   ui.onAction("exportScreenshot", () => {
     const link = document.createElement("a");
-    link.download = `eengine-sky-${activeMood}.png`;
+    link.download = `eengine-sky-${scene.weather.preset}.png`;
     link.href = canvas.toDataURL("image/png");
     link.click();
   });
 
   ui.metric("fps", "FPS", () => `${readTelemetry().fps}`);
+  ui.metric("time", "Time", () => `${readTelemetry().timeOfDay.toFixed(2)}h`);
   ui.metric("clouds-vram", "Clouds VRAM", () => `${readTelemetry().cloudMiB.toFixed(2)} MiB`);
   ui.metric("froxel-vram", "Froxel VRAM", () => `${readTelemetry().fogMiB.toFixed(2)} MiB`);
   ui.metric("shafts-vram", "Shafts VRAM", () => `${readTelemetry().shaftsMiB.toFixed(2)} MiB`);
 
   window.addEventListener("keydown", (e) => {
-    if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return;
+    if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) {
+      return;
+    }
     const pose = CAMERA_POSES.find((p) => p.key === e.key);
-    if (pose) applyCameraPose(pose.id);
+    if (pose) {
+      applyCameraPose(pose.id);
+    }
   });
 
   function resize(): void {
@@ -319,34 +365,73 @@ async function main(): Promise<void> {
   window.addEventListener("resize", resize);
 
   window.skyWeatherShowcase = {
-    setMood: (id) => {
+    setPreset: (id, syncTime = true) => {
       dayCycle = false;
-      applyMood(id, true);
+      scene.weather.configure({ timeSpeed: 0 });
+      applyShowcasePreset(id, true, syncTime);
+    },
+    transitionTo: (id, durationSeconds = 3.0) => {
+      scene.weather.transitionTo(id, durationSeconds);
+      syncLocalEffects(localMistEnabled);
+      syncUiFromWeather();
+    },
+    setTimeOfDay: (hours) => {
+      scene.weather.setTimeOfDay(hours);
+      syncLocalEffects(localMistEnabled);
+      syncUiFromWeather();
+    },
+    setMood: (id) => {
+      const mapped = LEGACY_MOOD_MAP[id] ?? (id as WeatherPresetId);
+      dayCycle = false;
+      scene.weather.configure({ timeSpeed: 0 });
+      applyShowcasePreset(mapped, true, true);
     },
     setCamera: (id) => applyCameraPose(id),
     setFogActive: (active) => {
-      state.fogEnabled = active;
-      state.lightShaftsEnabled = active && activeMood === "dawn";
-      applyAll();
-      syncUiFromState();
+      scene.weather.configure({ fogEnabled: active, lightShaftsEnabled: active });
+      syncLocalEffects(localMistEnabled && active);
+      syncUiFromWeather();
     },
     setCloudsActive: (active) => {
-      state.cloudsEnabled = active;
-      applyAll();
-      syncUiFromState();
+      scene.weather.configure({ cloudsEnabled: active });
+      syncUiFromWeather();
     },
     setCloudQuality: (quality) => {
-      state.cloudQuality = quality;
-      applyAll();
-      syncUiFromState();
+      scene.weather.configure({ cloudQuality: quality });
+      syncUiFromWeather();
+    },
+    disableAllWeather: () => {
+      scene.weather.disableWeatherEffects();
+      syncLocalEffects(false);
+      syncUiFromWeather();
     },
     setCinemaMode: (on) => {
       const rootEl = document.querySelector<HTMLElement>(".example-debug-panel");
-      if (rootEl) rootEl.style.display = on ? "none" : "";
+      if (rootEl) {
+        rootEl.style.display = on ? "none" : "";
+      }
     },
     setDayCycle: (on) => {
       dayCycle = on;
-      syncUiFromState();
+      scene.weather.configure({ timeSpeed: on ? 1440 : 0 });
+      syncUiFromWeather();
+    },
+    resetExposure: () => {
+      if (ready) {
+      renderer?.resetExposure();
+    }
+    },
+    getExposureDiagnostics: async () => {
+      if (!renderer) {
+        return { adaptedExposure: 1, adaptedLuminance: 0.18, meteredLuminance: 0.18, autoExposure: true };
+      }
+      const d = await renderer.readExposureDiagnostics();
+      return {
+        adaptedExposure: d.exposure,
+        adaptedLuminance: d.adaptedLuminance,
+        meteredLuminance: d.meteredLuminance,
+        autoExposure: d.autoExposure
+      };
     },
     getTelemetry: readTelemetry,
     waitFrames: (count = 20) =>
@@ -360,12 +445,13 @@ async function main(): Promise<void> {
     exampleImageKernels()
   );
 
+  // W4: Enable real GpuRadiometryPass 24h auto-exposure with calibrated 4-point compensation curve!
   renderer = new Renderer({
     enableVsm: true,
     enablePhysicalEnvironment: true,
     imageTextureKernels,
-    autoExposure: false,
-    fixedExposure: state.exposure,
+    autoExposure: true,
+    exposure: WEATHER_AUTO_EXPOSURE_SETTINGS,
     ambientOcclusion: { enabled: true, mode: "fast", strength: 0.85 },
     screenSpaceReflections: { enabled: true, strength: 0.72, maxRoughness: 0.45 },
     globalIllumination: { enabled: false },
@@ -382,7 +468,7 @@ async function main(): Promise<void> {
     renderer.device.addEventListener("uncapturederror", () => {
       gpuErrorCount++;
     });
-    renderer.bloom_enabled = state.bloom;
+    renderer.bloom_enabled = true;
     renderer.fsr3_enabled = false;
     resize();
 
@@ -392,7 +478,7 @@ async function main(): Promise<void> {
       ui.panel.onDispose(disposeDevTools);
     }
 
-    applyMood("dawn", true);
+    applyShowcasePreset("goldenDusk", true, true);
     await loader.prepare(renderer, scene);
     ready = true;
   } catch (err) {
@@ -400,32 +486,23 @@ async function main(): Promise<void> {
     throw err;
   }
 
-  let simTime = 0;
   const loop = (now: number): void => {
-    if (disposed) return;
+    if (disposed) {
+      return;
+    }
     requestAnimationFrame(loop);
-    if (!ready || !renderer) return;
+    if (!ready || !renderer) {
+      return;
+    }
 
     const dt = Math.min(Math.max((now - lastFrameMs) * 0.001, 0.001), 0.1);
     lastFrameMs = now;
     smoothedFps = smoothedFps * 0.9 + (1 / dt) * 0.1;
-    simTime += dt;
 
+    scene.weather.update(dt);
     if (dayCycle) {
-      const phase = (simTime * 0.05) % 1.0;
-      const elev = Math.sin(phase * Math.PI * 2.0) * 42.0 - 4.0;
-      state.sunElevationDeg = Number(elev.toFixed(1));
-      state.sunAzimuthDeg = Number(((110 + phase * 180) % 360).toFixed(1));
-      const nightFactor = Math.max(0, Math.min(1, (-elev - 2) / 10));
-      state.moonIntensity = Number((nightFactor * 0.55).toFixed(2));
-      state.starIntensity = Number((nightFactor * 2.2).toFixed(2));
-      state.exposure = Number((1.8 + nightFactor * 3.0).toFixed(2));
-      state.lanternIntensity = Number((nightFactor * 14.0).toFixed(1));
-      applyAll();
-      applyRendererSettings();
+      syncLocalEffects(localMistEnabled);
     }
-
-    updateDynamic(simTime);
     orbit.update();
 
     try {

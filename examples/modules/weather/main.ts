@@ -6,8 +6,7 @@ import {
   PerspectiveCamera,
   OrbitControls,
   RENDER_DEBUG_VIEW_OPTIONS,
-  type RenderDebugViewName,
-  type CloudLayerInput
+  type RenderDebugViewName
 } from "../../../engine/src/index.ts";
 import { ExampleDebugPanel } from "../../shared/debug-panel.ts";
 import { mountDemoDevTools } from "../../shared/devtools-host.ts";
@@ -114,11 +113,14 @@ function setPreset(id: WeatherPresetId) {
   environment.weather.configure({
     enabled: true,
     coverage: p.coverage,
+    cloudType: p.cloudType,
+    cirrusCoverage: p.cirrusCoverage,
+    cloudBaseAltitude: p.cloudBaseAltitude,
+    cloudThickness: p.cloudThickness,
+    densityScale: p.densityScale,
     wind: p.wind,
-    layers: p.layers,
     scattering: 1,
-    absorption: 0,
-    prefixBudgetBytes: 16 * 1024 ** 2
+    absorption: 0.01
   });
   Object.assign(world.fog, p.fog, {
     shadows: true,
@@ -268,45 +270,21 @@ panel.bind(clouds, {
   },
   options: { min: 0.1, max: 10, step: 0.1 }
 });
-for (let i = 0; i < 3; i++) {
-  const f = panel.folder(["低层积云", "中层云", "高层薄云"][i]!, false, clouds);
-  const patch = (input: Partial<CloudLayerInput>) =>
-    environment.weather.configure({
-      layers: environment.weather.snapshot().layers.map((l, n) => (n === i ? { ...l, ...input } : l))
-    });
-  for (const [label, key, min, max, step] of [
-    ["高度 m", "altitude", 1000, 18000, 100],
-    ["厚度 m", "thickness", 100, 5000, 100],
-    ["密度", "density", 0, 0.1, 0.001],
-    ["Shape", "shape", 0, 1, 0.05],
-    ["Detail", "detail", 0, 1, 0.05],
-    ["Weather contrast", "weatherExponent", 0.1, 4, 0.1],
-    ["Height bias", "heightBias", 0.05, 1, 0.05],
-    ["Filter width", "filterWidth", 0.05, 1, 0.05]
-  ] as const) {
-    panel.bind(f, {
-      label,
-      read: () => environment.weather.snapshot().layers[i]![key],
-      write: (v) => patch({ [key]: v }),
-      options: { min, max, step }
-    });
-  }
-  const profile = panel.folder("垂直密度 profile", false, f);
-  for (const channel of [0, 1, 2, 3] as const)
-    panel.bind(profile, {
-      label: `分量 ${channel}`,
-      read: () => environment.weather.snapshot().layers[i]!.profile[channel],
-      write: (value) => {
-        const values = [...environment.weather.snapshot().layers[i]!.profile] as [
-          number,
-          number,
-          number,
-          number
-        ];
-        values[channel] = value;
-        patch({ profile: values });
-      }
-    });
+for (const [label, key, min, max, step] of [
+  ["云底高度 m", "cloudBaseAltitude", 400, 12000, 100],
+  ["云层厚度 m", "cloudThickness", 400, 8000, 100],
+  ["云型 (层云→积云)", "cloudType", 0, 1, 0.02],
+  ["高空卷云", "cirrusCoverage", 0, 1, 0.02],
+  ["密度缩放", "densityScale", 0, 0.2, 0.002],
+  ["细节侵蚀", "erosionStrength", 0, 1.2, 0.02],
+  ["旋度扰动", "curlStrength", 0, 1.5, 0.02]
+] as const) {
+  panel.bind(clouds, {
+    label,
+    read: () => environment.weather.snapshot()[key],
+    write: (v) => environment.weather.configure({ [key]: v }),
+    options: { min, max, step }
+  });
 }
 for (const key of ["scattering", "absorption"] as const)
   panel.bind(clouds, {

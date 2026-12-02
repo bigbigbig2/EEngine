@@ -82,19 +82,19 @@ export async function runWeatherM3RendererGpu() {
     await renderer.prepare(scene);
     await draw();
     await capture("cloud-empty");
-    const baseLayers = scene.physical_environment.weather.snapshot().layers;
-    for (const [name, coverage, density] of [
-      ["scattered", 0.45, 0.025],
+    const baseDensity = scene.physical_environment.weather.snapshot().densityScale;
+    for (const [name, coverage, densityScale] of [
+      ["scattered", 0.45, 0.04],
       ["overcast", 0.95, 0.1],
     ]) {
       scene.physical_environment.weather.configure({
         coverage,
-        layers: baseLayers.map((l) => ({ ...l, density })),
+        densityScale,
       });
       await draw();
       await capture(name);
     }
-    scene.physical_environment.weather.configure({ coverage: 0.65, layers: baseLayers });
+    scene.physical_environment.weather.configure({ coverage: 0.65, densityScale: baseDensity });
     await draw();
     const m = new StandardMaterial();
     m.transparency_mode = 2;

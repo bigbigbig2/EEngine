@@ -1,5 +1,3 @@
-import type { CloudLayerInput } from "../../../engine/src/index.ts";
-
 export type IslandPresetId = "golden" | "sunset" | "night";
 export type CameraId = "aerial" | "meadow" | "coast";
 
@@ -10,18 +8,6 @@ export const CAMERAS = {
   meadow: { label: "草地低机位", position: [-30, 1.7, 40], target: [-70, 2.5, -20], ground: true },
   coast: { label: "海岸", position: [-175, 5, -382], target: [-40, 12, -110], ground: false }
 } as const;
-
-const cloud = (altitude: number, thickness: number, density: number, detail: number): CloudLayerInput => ({
-  altitude,
-  thickness,
-  density,
-  shape: 1,
-  detail,
-  weatherExponent: 1.2,
-  heightBias: 0.35,
-  filterWidth: 0.6,
-  profile: [0, 0, 0.75, 0.25]
-});
 
 export interface IslandPreset {
   title: string;
@@ -36,7 +22,11 @@ export interface IslandPreset {
   sky: number;
   bloom: boolean;
   coverage: number;
-  layers: CloudLayerInput[];
+  cloudType: number;
+  cirrusCoverage: number;
+  cloudBaseAltitude: number;
+  cloudThickness: number;
+  densityScale: number;
   wind: [number, number];
   camera: CameraId;
   fog: { enabled: boolean; visibilityKm: number; falloff: number; g: number };
@@ -46,7 +36,7 @@ export const ISLAND_PRESETS: Record<IslandPresetId, IslandPreset> = {
   golden: {
     title: "Golden Hour",
     subtitle: "低角度暖光",
-    description: "太阳高度 4° · 三层积云 · 高度雾 + 太阳体积散射 · Bloom",
+    description: "太阳高度 4° · 积云与高空卷云 · 高度雾 + 太阳体积散射 · Bloom",
     azimuth: 200,
     elevation: 4,
     strength: 0.8,
@@ -55,7 +45,11 @@ export const ISLAND_PRESETS: Record<IslandPresetId, IslandPreset> = {
     sky: 1,
     bloom: true,
     coverage: 0.32,
-    layers: [cloud(1800, 1400, 0.016, 0.9), cloud(6500, 1200, 0.006, 0.6), cloud(10500, 450, 0.0015, 0.2)],
+    cloudType: 0.62,
+    cirrusCoverage: 0.3,
+    cloudBaseAltitude: 1800,
+    cloudThickness: 2400,
+    densityScale: 0.056,
     wind: [14, 5],
     camera: "meadow",
     fog: { enabled: true, visibilityKm: 45, falloff: 0.006, g: 0.55 }
@@ -72,15 +66,19 @@ export const ISLAND_PRESETS: Record<IslandPresetId, IslandPreset> = {
     sky: 1,
     bloom: true,
     coverage: 0.42,
-    layers: [cloud(2000, 900, 0.004, 0.6), cloud(7200, 1300, 0.01, 0.6), cloud(10800, 600, 0.004, 0.3)],
+    cloudType: 0.52,
+    cirrusCoverage: 0.45,
+    cloudBaseAltitude: 2000,
+    cloudThickness: 2200,
+    densityScale: 0.05,
     wind: [10, 3],
     camera: "coast",
     fog: { enabled: true, visibilityKm: 28, falloff: 0.008, g: 0.65 }
   },
   night: {
     title: "Moonlight",
-    subtitle: "月夜（占位）",
-    description: "暂用低亮度冷色主光模拟月光；月亮、星空与暗光曝光校准在第 4 步接入",
+    subtitle: "月夜",
+    description: "低亮度冷色月光与流云",
     azimuth: 160,
     elevation: 28,
     strength: 0.04,
@@ -89,7 +87,11 @@ export const ISLAND_PRESETS: Record<IslandPresetId, IslandPreset> = {
     sky: 0.6,
     bloom: true,
     coverage: 0.35,
-    layers: [cloud(2200, 1000, 0.006, 0.7), cloud(7000, 1200, 0.004, 0.5), cloud(10500, 450, 0.001, 0.2)],
+    cloudType: 0.48,
+    cirrusCoverage: 0.3,
+    cloudBaseAltitude: 2200,
+    cloudThickness: 2000,
+    densityScale: 0.048,
     wind: [8, 2],
     camera: "coast",
     fog: { enabled: true, visibilityKm: 35, falloff: 0.006, g: 0.5 }

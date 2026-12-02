@@ -159,14 +159,12 @@ export function lowerZeroGeometryEnvironment(
   if (zeroBindings.cloudSelection) {
     const divisor = zeroBindings.cloudSelection.viewDivisor;
     const stride = zeroBindings.cloudSelection.viewPhaseStride;
-    const products = zeroBindings.cloudView.allocate(state.width, state.height, false, undefined, divisor, stride);
+    const products = zeroBindings.cloudView.allocate(state.width, state.height, divisor, stride);
     const resource = (name: string, key: keyof typeof products) =>
       imported(name, (b) =>
         b.cloudView.allocate(
           state.width,
           state.height,
-          false,
-          undefined,
           b.cloudSelection!.viewDivisor,
           b.cloudSelection!.viewPhaseStride
         )[key]
@@ -176,8 +174,6 @@ export function lowerZeroGeometryEnvironment(
         b.cloudView.allocate(
           state.width,
           state.height,
-          false,
-          undefined,
           b.cloudSelection!.viewDivisor,
           b.cloudSelection!.viewPhaseStride
         );
@@ -187,8 +183,6 @@ export function lowerZeroGeometryEnvironment(
         b.cloudView.allocate(
           state.width,
           state.height,
-          false,
-          undefined,
           b.cloudSelection!.viewDivisor,
           b.cloudSelection!.viewPhaseStride
         );

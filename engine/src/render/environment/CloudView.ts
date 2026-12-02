@@ -678,9 +678,7 @@ export class CloudView {
   allocate(
     width: number,
     height: number,
-    _hasTransparency = false,
-    _prefixBudgetBytes = 0,
-    divisor: 1 | 2 | 3 | 4 = 2,
+    divisor: 2 | 4 = 2,
     stride: 1 | 2 | 4 = 2
   ): CloudViewProducts {
     const resolvedDiv: 2 | 4 = divisor <= 2 ? 2 : 4;

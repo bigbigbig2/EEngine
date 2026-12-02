@@ -825,8 +825,6 @@ function compileSceneGraph(
     const products = owner.allocate(
       request.internalWidth,
       request.internalHeight,
-      false,
-      undefined,
       initial.environment!.clouds!.viewDivisor,
       initial.environment!.clouds!.viewPhaseStride
     );
@@ -842,8 +840,6 @@ function compileSceneGraph(
             bindings.clouds!.allocate(
               request.internalWidth,
               request.internalHeight,
-              false,
-              undefined,
               bindings.environment!.clouds!.viewDivisor,
               bindings.environment!.clouds!.viewPhaseStride
             ),

@@ -1502,6 +1502,22 @@ entry: "runPineMaterialGpu",
       "W3-R hard gate: real GPUQuerySet(timestamp) per-pass timing (Bake/BSM/Raymarch/TemporalResolve), 3-tier distinct VRAM + A5 0-B idle, WickedEngine+sebh noise tiling, 4-octave energy-conserving MS, 2-Cascade 3-channel BSM + FogView cloud-gap contrast, HZB early-out speedup, 12-frame rapid camera rotation Catmull-Rom + 3x3 variance clipping, Cirrus, moonlight, and W6 lightning slot."
   }),
   Object.freeze({
+    name: "weather-cycle-w4",
+    file: "engine/tests/oracle/weather-cycle-w4-gpu.mjs",
+    entry: "runWeatherCycleW4GpuOracle",
+    requiredFeatures: ["timestamp-query", "texture-formats-tier1", "texture-compression-bc"],
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: [
+      "engine/src/render/assets/",
+      "engine/.test-dist/render/assets/",
+      "engine/src/assets/web-cook/wasm/vendor/",
+      ".local/extreme-web-asset/"
+    ],
+    timeoutMs: 180000,
+    description:
+      "W4 hard gate: combined Phase 1 1080p real GPUQuerySet(timestamp) benchmark (Atmosphere+Fog+Clouds+BSM+LightShafts <= 3.0 ms), Scene.weather + real GpuRadiometryPass 24h auto-exposure convergence, A1 steady-state 0 LUT rebuilds, and A5 0 B VRAM release."
+  }),
+  Object.freeze({
     name: "self-test-wrong-kernel",
     file: "tools/gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",
     url: "/__gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",

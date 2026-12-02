@@ -7,6 +7,7 @@ verifies:
     - validation/labs/architecture-reconstruction/run.mjs
     - engine/src/render/environment/CloudView.ts
     - engine/tests/oracle/volumetric-clouds-w3-gpu.mjs
+    - engine/tests/oracle/weather-cycle-w4-gpu.mjs
 ---
 
 # 体积云实测
@@ -29,6 +30,24 @@ verifies:
 - **Reverse-Z HZB 单次深度早退**（75% 屏幕被近景建筑/山峰遮挡）：Raymarch 由 `0.5431 ms` 降至 **`0.2440 ms`**（实测加速 **`2.23×`**）。
 - **相机 12 帧急转棋盘抑制**：`rapidRotationCheckerRatio = 0.0722`（门限 `≤ 0.14`），0 NaN/Inf，0 WebGPU 错误。
 - **实景 1080p 帧率**（`sky-weather-showcase` 1920×1080）：`performance` 139 FPS / `balanced` 133–145 FPS / `quality` 144 FPS。
+
+## 3.2 Phase 1（W1-R + W2-R + W3-R + W4）联合 1080p 真 GPU Timestamp 实测（2026-12-02，NVIDIA Turing RTX 2060 级，Chrome 158，1920×1080 `balanced` 全开）
+
+数据来自 `node tools/gpu-oracle.mjs weather-cycle-w4 --json`（完整 JSON 落盘 `.local/validation/dynamic-sky-weather/w4/weather-cycle-w4.json`），在 `goldenDusk` 预设下同时运行全套 8 个 Phase 1 计算 Pass（`AtmosphereView` SkyView + 32³ AerialPerspective、`CloudView` 1/2 2×2 Raymarch + Takram Resolve、`FogView` 160×90×64 Froxel Inject + Integrate、`LightShaftsPass` 1/4 Res Occlusion + 48-tap RadialBlur）：
+
+| Phase 1 子 Pass（1920×1080 `balanced` 全开） | 真 GPU 耗时 |
+| --- | ---: |
+| `AtmosphereView/SkyView`（192×108） | `0.0491 ms` |
+| `AtmosphereView/AerialPerspective`（32³ 前缀积分） | `0.0389 ms` |
+| `Cloud/Raymarch`（1/2 Res 2×2 + HZB 早退） | `0.4220 ms` |
+| `Cloud/TemporalResolve`（5-tap Catmull-Rom + 3×3 `clipAABB`） | `0.1137 ms` |
+| `FogView/InjectAndScatter`（160×90×64 + BSM） | `0.2621 ms` |
+| `FogView/Integrate`（含 5-tap XY 去噪） | `0.0676 ms` |
+| `LightShafts/Occlusion`（480×270 云透射遮罩） | `0.0266 ms` |
+| `LightShafts/RadialBlur`（48-tap IGN 径向步进） | `0.0531 ms` |
+| **Phase 1 联合总真 GPU 耗时（中位）** | **`1.0292 ms`（预算红线 `≤ 3.0 ms`）** |
+
+- 同步验证 `Scene.weather` 稳态 `opticalRevision` 增量 = **`0`**（0 次无谓 4-LUT 重建）、`disableWeatherEffects()` 显存严格归零（`0 B`），以及 `sky-weather-showcase` 1080p 真实 `GpuRadiometryPass` 24h 自动曝光全 5 态 **137–144 FPS**。
 
 ---
 

@@ -1,4 +1,4 @@
-import type { ShowcaseRuntimeState } from "./scene.ts";
+import type { WeatherPresetId } from "../../../engine/src/index.ts";
 import { LOOKOUT_ELEVATION } from "./terrain.ts";
 
 export type CameraPoseId = "pergola" | "vista" | "nightDeck";
@@ -41,163 +41,27 @@ export const CAMERA_POSES: readonly CameraPose[] = [
   }
 ];
 
-export type MoodPresetId = "dawn" | "clear" | "night";
-
-export interface MoodPreset {
-  readonly id: MoodPresetId;
-  readonly title: string;
+export interface ShowcaseMoodMapping {
+  readonly preset: WeatherPresetId;
+  readonly label: string;
   readonly recommendedCamera: CameraPoseId;
-  readonly patch: Partial<ShowcaseRuntimeState>;
+  readonly timeOfDay: number;
+  readonly localMist: boolean;
 }
 
-export const MOOD_PRESETS: readonly MoodPreset[] = [
-  {
-    id: "dawn",
-    title: "日出 · 柱廊云隙光",
-    recommendedCamera: "pergola",
-    patch: {
-      sunAzimuthDeg: 138,
-      sunElevationDeg: 7.5,
-      sunStrength: 1.8,
-      hazeScale: 1.15,
-      ozoneScale: 1.2,
-      rayleighScale: 1.0,
-      moonIntensity: 0.0,
-      starIntensity: 0.0,
-      skyLuminanceScale: 1.5,
-      exposure: 4.2,
-      bloom: true,
-      fogEnabled: true,
-      froxelEnabled: true,
-      froxelQuality: "balanced",
-      visibilityKm: 7.5,
-      baseHeight: 36,
-      heightFalloff: 0.022,
-      secondDensity: 1.8,
-      secondBaseHeight: 6,
-      secondHeightFalloff: 0.055,
-      phaseG: 0.72,
-      noiseStrength: 0.32,
-      noiseScale: 0.022,
-      temporalBlend: 0.9,
-      fogShadows: true,
-      fogLocalLights: true,
-      localVolumesEnabled: true,
-      skyContribution: 0.85,
-      lightShaftsEnabled: true,
-      lightShaftsIntensity: 0.35,
-      lightShaftsDecay: 0.94,
-      lightShaftsDensity: 0.85,
-      windDirectionDeg: 35,
-      windSpeed: 6.5,
-      windGust: 0.3,
-      cloudsEnabled: true,
-      cloudQuality: "balanced",
-      cloudCoverage: 0.56,
-      cloudType: 0.62,
-      cirrusCoverage: 0.36,
-      cloudBaseAltitude: 1300,
-      cloudThickness: 2800,
-      cloudDensityScale: 0.060,
-      lanternIntensity: 3.0
-    }
-  },
-  {
-    id: "clear",
-    title: "晴空 · 海天积云",
-    recommendedCamera: "vista",
-    patch: {
-      sunAzimuthDeg: 126,
-      sunElevationDeg: 32.0,
-      sunStrength: 1.8,
-      hazeScale: 0.85,
-      ozoneScale: 1.05,
-      rayleighScale: 1.0,
-      moonIntensity: 0.0,
-      starIntensity: 0.0,
-      skyLuminanceScale: 1.5,
-      exposure: 5.0,
-      bloom: true,
-      fogEnabled: true,
-      froxelEnabled: true,
-      froxelQuality: "balanced",
-      visibilityKm: 22.0,
-      baseHeight: 30,
-      heightFalloff: 0.014,
-      secondDensity: 0.45,
-      secondBaseHeight: 4,
-      secondHeightFalloff: 0.05,
-      phaseG: 0.62,
-      noiseStrength: 0.14,
-      noiseScale: 0.018,
-      temporalBlend: 0.9,
-      fogShadows: true,
-      fogLocalLights: false,
-      localVolumesEnabled: false,
-      skyContribution: 1.0,
-      lightShaftsEnabled: false,
-      windDirectionDeg: 45,
-      windSpeed: 5.5,
-      windGust: 0.22,
-      cloudsEnabled: true,
-      cloudQuality: "balanced",
-      cloudCoverage: 0.52,
-      cloudType: 0.64,
-      cirrusCoverage: 0.32,
-      cloudBaseAltitude: 1400,
-      cloudThickness: 3000,
-      cloudDensityScale: 0.058,
-      lanternIntensity: 0
-    }
-  },
-  {
-    id: "night",
-    title: "月夜 · 繁星流云",
-    recommendedCamera: "nightDeck",
-    patch: {
-      sunAzimuthDeg: 250,
-      sunElevationDeg: -15.0,
-      sunStrength: 1.2,
-      hazeScale: 0.95,
-      ozoneScale: 1.0,
-      rayleighScale: 1.0,
-      moonAzimuthDeg: 158,
-      moonElevationDeg: 22.0,
-      moonIntensity: 0.85,
-      starIntensity: 2.2,
-      skyLuminanceScale: 1.2,
-      exposure: 11.5,
-      bloom: true,
-      fogEnabled: true,
-      froxelEnabled: true,
-      froxelQuality: "balanced",
-      visibilityKm: 4.5,
-      baseHeight: 34,
-      heightFalloff: 0.024,
-      secondDensity: 1.2,
-      secondBaseHeight: 6,
-      secondHeightFalloff: 0.045,
-      phaseG: 0.6,
-      noiseStrength: 0.28,
-      noiseScale: 0.022,
-      temporalBlend: 0.9,
-      fogShadows: false,
-      fogLocalLights: true,
-      localVolumesEnabled: true,
-      skyContribution: 0.9,
-      lightShaftsEnabled: false,
-      windDirectionDeg: 210,
-      windSpeed: 4.8,
-      windGust: 0.2,
-      cloudsEnabled: true,
-      cloudQuality: "balanced",
-      cloudCoverage: 0.46,
-      cloudType: 0.48,
-      cirrusCoverage: 0.32,
-      cloudBaseAltitude: 1400,
-      cloudThickness: 2200,
-      cloudDensityScale: 0.050,
-      lanternIntensity: 14.0
-    }
-  }
+export const SHOWCASE_PRESETS: readonly ShowcaseMoodMapping[] = [
+  { preset: "goldenDusk", label: "黄昏 · 柱廊云隙光", recommendedCamera: "pergola", timeOfDay: 16.75, localMist: true },
+  { preset: "morningMist", label: "清晨 · 薄雾海天", recommendedCamera: "vista", timeOfDay: 6.95, localMist: true },
+  { preset: "fairCumulus", label: "晴空 · 海天积云", recommendedCamera: "vista", timeOfDay: 12.8, localMist: false },
+  { preset: "partlyCloudy", label: "多云间晴", recommendedCamera: "vista", timeOfDay: 10.6, localMist: false },
+  { preset: "overcast", label: "厚云阴天", recommendedCamera: "vista", timeOfDay: 14.0, localMist: true },
+  { preset: "moonlitNight", label: "月夜 · 繁星流云", recommendedCamera: "nightDeck", timeOfDay: 23.3, localMist: true },
+  { preset: "clear", label: "晴空万里", recommendedCamera: "vista", timeOfDay: 13.0, localMist: false }
 ];
+
+/** Backward-compatible mood alias map for automated verification scripts. */
+export const LEGACY_MOOD_MAP: Readonly<Record<string, WeatherPresetId>> = {
+  dawn: "goldenDusk",
+  clear: "fairCumulus",
+  night: "moonlitNight"
+};

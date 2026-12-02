@@ -1,5 +1,3 @@
-import type { CloudLayerInput } from "../../../engine/src/index.ts";
-
 export type WeatherPresetId = "golden" | "clear" | "passage" | "shafts" | "fog";
 export type CameraId = "panorama" | "shadows" | "light" | "fog";
 export const CAMERAS = {
@@ -8,17 +6,6 @@ export const CAMERAS = {
   light: { label: "Volumetric Light", position: [-800, 900, 1500], target: [-3500, 1250, -9000] },
   fog: { label: "Valley Fog", position: [-600, 510, -1600], target: [1000, 700, -15500] }
 } as const;
-const cloud = (altitude: number, thickness: number, density: number, detail: number): CloudLayerInput => ({
-  altitude,
-  thickness,
-  density,
-  shape: 1,
-  detail,
-  weatherExponent: 1.2,
-  heightBias: 0.35,
-  filterWidth: 0.6,
-  profile: [0, 0, 0.75, 0.25]
-});
 export interface WeatherPreset {
   title: string;
   subtitle: string;
@@ -28,7 +15,11 @@ export interface WeatherPreset {
   exposure: number;
   sky: number;
   coverage: number;
-  layers: CloudLayerInput[];
+  cloudType: number;
+  cirrusCoverage: number;
+  cloudBaseAltitude: number;
+  cloudThickness: number;
+  densityScale: number;
   wind: [number, number];
   playing: boolean;
   camera: CameraId;
@@ -51,7 +42,11 @@ const base: WeatherPreset = {
   exposure: 12,
   sky: 1,
   coverage: 0.27,
-  layers: [cloud(4200, 1600, 0.014, 0.8), cloud(7900, 1300, 0.005, 0.6), cloud(11500, 450, 0.0015, 0.2)],
+  cloudType: 0.58,
+  cirrusCoverage: 0.28,
+  cloudBaseAltitude: 4200,
+  cloudThickness: 1800,
+  densityScale: 0.055,
   wind: [18, 7],
   playing: false,
   camera: "panorama",
@@ -76,7 +71,10 @@ export const WEATHER_PRESETS: Record<WeatherPresetId, WeatherPreset> = {
     strength: 0.9,
     exposure: 10,
     coverage: 0.12,
-    layers: [cloud(4800, 1300, 0.006, 0.6), cloud(8500, 1200, 0.002, 0.5), cloud(12000, 400, 0.001, 0.2)]
+    cirrusCoverage: 0.16,
+    cloudBaseAltitude: 4800,
+    cloudThickness: 1500,
+    densityScale: 0.045
   },
   passage: {
     ...base,
@@ -86,10 +84,14 @@ export const WEATHER_PRESETS: Record<WeatherPresetId, WeatherPreset> = {
     elevation: 27,
     exposure: 11,
     coverage: 0.5,
+    cloudType: 0.68,
+    cirrusCoverage: 0.36,
+    cloudBaseAltitude: 3900,
+    cloudThickness: 2200,
+    densityScale: 0.068,
     wind: [45, 16],
     playing: true,
-    camera: "shadows",
-    layers: [cloud(3900, 2100, 0.026, 1), cloud(7600, 1600, 0.012, 0.8), cloud(11300, 650, 0.003, 0.3)]
+    camera: "shadows"
   },
   shafts: {
     ...base,
@@ -99,12 +101,12 @@ export const WEATHER_PRESETS: Record<WeatherPresetId, WeatherPreset> = {
     elevation: 25,
     exposure: 12,
     coverage: 0.8,
+    cloudType: 0.72,
+    cirrusCoverage: 0.2,
+    cloudBaseAltitude: 3700,
+    cloudThickness: 2000,
+    densityScale: 0.08,
     camera: "light",
-    layers: [
-      { ...cloud(3700, 1800, 0.04, 0), shape: 0, filterWidth: 0.1, weatherExponent: 1 },
-      cloud(7400, 1200, 0, 0.6),
-      cloud(11200, 450, 0, 0.2)
-    ],
     fog: {
       enabled: true,
       visibilityKm: 30,

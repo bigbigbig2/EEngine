@@ -15,6 +15,7 @@ import type { Texture } from "../texture/Texture.js";
 import { SceneChangeSet, type SceneChangeSnapshot } from "./SceneChangeSet.js";
 import type { RenderSource } from "./RenderSource.js";
 import { PhysicalEnvironmentInput } from "../render/environment/PhysicalEnvironmentState.js";
+import { WeatherController } from "../render/environment/WeatherController.js";
 
 function max2(e: number, t: number): number {
   return fmax(e, t);
@@ -1268,6 +1269,8 @@ export class Scene {
   volumetrics = new SceneVolumetrics();
   /** World environment authority; local lights do not own the physical sun. */
   physical_environment = new PhysicalEnvironmentInput();
+  /** Unified high-level weather state machine (W4); opt-in by default (enabled = false). */
+  readonly weather = new WeatherController(this.physical_environment, this.volumetrics);
   private readonly changeSet = new SceneChangeSet();
   private modelInstanceCount = 0;
   readonly onRenderSourceChanged = new ChangeSignal();
