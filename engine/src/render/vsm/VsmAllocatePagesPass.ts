@@ -12,7 +12,7 @@ import type { VsmAllocationFrame } from "./VsmResidency.js";
 import type { VsmResources, VsmBufferKey } from "./VsmResources.js";
 import type { VsmDirectionalFrameConstants } from "./VsmProjection.js";
 import {
-  resolveVsmEffectivePageBudget,
+  packVsmDirtyPageBudgets,
   type VsmFoliageWpoFrame
 } from "../../shaders/vsm/vsm_foliage_wpo.js";
 
@@ -70,7 +70,7 @@ export function packVsmResidencyConstants(input: VsmAllocatePagesInputs): ArrayB
     input.frame.projectionEpoch,
     input.frame.namespace,
     profile.coarseReservedSlots,
-    resolveVsmEffectivePageBudget(
+    packVsmDirtyPageBudgets(
       profile.residentSlots,
       input.frame.settings?.dirtyPageBudget ?? 64,
       Boolean(input.wpo?.enabled && input.wpo?.separateStaticDynamic)

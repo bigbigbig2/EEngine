@@ -40,7 +40,6 @@ verifies:
     - engine/src/render/pipeline/RendererCore.ts
     - engine/src/gpu/GeometryQueryDirectory.ts
     - examples/integrated/pine-forest/main.ts
-    - tools/pine-forest-pipeline/assemble-forest-source.mjs
 ---
 
 # OEGPACK 7 格式

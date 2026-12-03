@@ -33,8 +33,9 @@ verifies:
   - **M1**（`60fc3918`，G1–G7 全绿）：Filament `41f996de8f` 直光/IBL 次表面散射 + WickedEngine `0c97cfcd` 双帧全局风场 + 保守剔除 + 全 4 几何消费者同步 + 双帧精确运动向量 + 非植被 V5 零税。
   - **M2**（`e73bdb65`，M2-G1–G7 全绿）：通道 A 宏观树远景 Octahedral Impostor（Visibility-Buffer `r32uint` + 1× Deferred Shade），万棵树 1080p 混合 P50 **`0.590 ms`**，Bistro `+0.000 ms`。
   - **M3**（`0ec14767`，M3-G1–G7 全绿）：通道 B 程序化 GPU 地被散射（独立 24 B/实例有界缓冲不进 `GpuScene`，Scope `332/333/335` 硬件 Early-Z Visibility + 1× Deferred Shade）+ Sony/Bend Studio 波前屏幕空间接触阴影（Scope `334`，1080p P50 **`0.197 ms`**），215k 草叶起伏丘陵 `1.376 ms` / 4 km² 滑窗 **`0.721 ms`**（~146 FPS），运动向量 P95 `0.0014 px`，Bistro `+0.000 ms` 零税。
-  - **M4**（M4-G1–G7 全绿，提交哈希见 M5 开卡回填）：VSM 静动分离页缓存（反向编码 `DYNAMIC_ONLY (32u)` / `STATIC_CACHED (64u)`、双金字塔 `ShadowDirtyDomain`、惰性 `staticAtlasDepth`、Scope `336` 静态光栅 + `restore_static_page`）+ UE 5.3+ 风格 WPO Disable Distance（默认 `35 m`，`1 m` 死区滞回）；1080p 千棵风动林相对无截断方案脏页 **`-74.3%`**、VSM 总耗时 `7.406 → 0.721 ms`（**10.27× 提速**）、光栅 `6.619 → 0.328 ms`（**20.2× 提速**）、整帧 `16.42 → 8.61 ms`（**116 FPS**），既有 6 项 GPU 回归全绿、Bistro Scopes `328–336` 全 `null`（`staticAtlasBytes = 0 B`）。
-- **当前推进**：M1–M4 共享底座与双通道全部闭合，准备进入收官模块 **M5（原版 `polyhaven_pine_fir_forest.blend` 1080p 综合标杆验收 + 退役死链清理）**。
+  - **M4**（`83d5bff2`，M4-G1–G7 全绿）：VSM 静动分离页缓存（反向编码 `DYNAMIC_ONLY (32u)` / `STATIC_CACHED (64u)`、双金字塔 `ShadowDirtyDomain`、惰性 `staticAtlasDepth`、Scope `336` 静态光栅 + `restore_static_page`）+ UE 5.3+ 风格 WPO Disable Distance（默认 `35 m`，`1 m` 死区滞回）；1080p 千棵风动林相对无截断方案脏页 **`-74.3%`**、VSM 总耗时 `7.406 → 0.721 ms`（**10.27× 提速**）、光栅 `6.619 → 0.328 ms`（**20.2× 提速**）、整帧 `16.42 → 8.61 ms`（**116 FPS**），既有 6 项 GPU 回归全绿、Bistro Scopes `328–336` 全 `null`（`staticAtlasBytes = 0 B`）。
+  - **M5**（待提交，M5-G1–G7 全绿）：基于未修改原版 `polyhaven_pine_fir_forest.blend` 完成 1920×1080 双通道全链路 5 档实机标杆验收（`GpuScene` 实例 `7,865` 较旧 207 万拆件降 **`263×`**、通道 B 散射 `154,840` 草叶零进 `GpuScene`、46 树种实机烘焙 Impostor、`dense-forest-rigid-vsm` 1080p P50 **`16.32 ms / 61.3 FPS`** 较旧方案提速 **306×–613×**、4 张 1080p 截图目视无破洞无伪影）；修复 4,008 棵林压测暴露的 VSM 静动分页预算隔离与普通材质 `vertexColor` 3 通道契约；迁移 `pine-needle-material.mjs` 并删除全部 62 文件 `tools/pine-forest-pipeline/` 与 2 个退役切包脚本；13 文件 64/64 点名 Node 单测 + 7/7 串行实机 GPU Oracle + Bistro 1080p `12.19 ms`（Scopes `328–336` 全 `null`）全绿。
+- **当前状态**：通用双通道 AAA 植被架构（核心模块 A + M1–M5）**全部里程碑闭合交付**，无阻塞遗留项。
 - **已退役路线**：原百万零件平铺与 OEGPACK 7 `AssemblyDag` 设计已归档至 [历史设计](../history/design/eengine-vegetation-instance-hierarchy-2026-11.md)，不再施工；原版松林仅作 M5 外部通用标杆素材。
 
 ---
@@ -49,8 +50,8 @@ verifies:
 | **M1（已完成）** | 共享底座：Filament `41f996de8f` 双面次表面散射 + WickedEngine `0c97cfcd` 双帧风场 + 全 6 消费者同步 · [设计 §3](../design/eengine-vegetation-system-2026-12.md#3-下一模块m1的端到端闭环植被物理着色与全局双帧风场) | 见 [M1 集中验收](#集中验收)（G1–G7 全 PASS） | [性能页](../performance/vegetation.md) · 58/58 Node + 5/5 GPU Oracle + Bistro `+0.13 ms` | `60fc3918` |
 | **M2（已完成）** | 通道 A 宏观树远景 Octahedral Impostor 烘焙与 `cull_instances` 双轨分流（Visibility-Buffer + 1× Deferred Shade） · [设计 §6](../design/eengine-vegetation-system-2026-12.md#6-m2-详细设计通道-a-宏观树远景-octahedral-impostor) | 见 [M2 集中验收](#m2-集中验收)（M2-G1–G7 全 PASS） | [性能页](../performance/vegetation.md) · 39/39 Node + 4/4 GPU Oracle + 万棵树 `0.590 ms` + Bistro `+0.000 ms` | `e73bdb65` |
 | **M3（已完成）** | 通道 B 程序化 GPU 地被散射（独立 24 B/实例有界缓冲 + Visibility-Buffer 1× Deferred Shade）+ Bend SSS 波前屏幕接触阴影 · [设计 §7](../design/eengine-vegetation-system-2026-12.md#7-m3-详细设计通道-b-程序化-gpu-地被散射--bend-sss-屏幕接触阴影) | 见 [M3 集中验收](#m3-集中验收)（M3-G1–G7 全 PASS） | [性能页](../performance/vegetation.md) · 48/48 Node + 5/5 GPU Oracle + 215k 草叶 0.72–1.38 ms + Bend SSS 0.197 ms + Bistro +0.000 ms | `0ec14767` |
-| **M4（已完成）** | VSM 静动分离缓存 + WPO Disable Distance（防风吹爆页） · [设计 §8](../design/eengine-vegetation-system-2026-12.md#8-m4-详细设计vsm-静动分离缓存--wpo-disable-distance) | 见 [M4 集中验收](#m4-集中验收)（M4-G1–G7 全 PASS） | [性能页](../performance/vegetation.md) · 35/35 Node + 7/7 GPU Oracle + 千林 VSM `7.41→0.72 ms`（10.27×）+ Bistro 零税 | 待回填 |
-| **M5（后续边界）** | 原版 `polyhaven_pine_fir_forest.blend` 1080p 综合标杆验收 + 退役死链清理 · [设计 §9](../design/eengine-vegetation-system-2026-12.md#9-后续模块边界m5) | M1–M4 闭合后开卡 | 未开工 | — |
+| **M4（已完成）** | VSM 静动分离缓存 + WPO Disable Distance（防风吹爆页） · [设计 §8](../design/eengine-vegetation-system-2026-12.md#8-m4-详细设计vsm-静动分离缓存--wpo-disable-distance) | 见 [M4 集中验收](#m4-集中验收)（M4-G1–G7 全 PASS） | [性能页](../performance/vegetation.md) · 35/35 Node + 7/7 GPU Oracle + 千林 VSM `7.41→0.72 ms`（10.27×）+ Bistro 零税 | `83d5bff2` |
+| **M5（已完成）** | 原版 `polyhaven_pine_fir_forest.blend` 1080p 综合标杆验收 + 退役死链清理 + 通用 VSM 静动预算隔离修复 · [设计 §9](../design/eengine-vegetation-system-2026-12.md#9-m5-详细设计原版-polyhaven-森林-1080p-综合标杆验收与退役死链清理) | 见 [M5 集中验收](#m5-集中验收)（M5-G1–G7 全 PASS） | [性能页](../performance/vegetation.md) · 64/64 Node + 7/7 GPU Oracle + 原版森林 `16.32 ms / 61.3 FPS`（263× 实例压缩）+ Bistro `12.19 ms` 零税 | 本轮提交 |
 
 ---
 
@@ -217,6 +218,30 @@ verifies:
 
 ---
 
+### M5：原版 PolyHaven 森林 1080p 综合标杆验收与退役死链清理
+
+- **整卡交付**：① 基于未修改 `polyhaven_pine_fir_forest.blend`（`forest-cook-source-v2/` 原版 177 网格、87 张 PBR 贴图与全量作者位姿）在 `.local/validation/m5-pine-forest-pack/` 完成离线整株资产准备（59 原型含 17 树种整株 + 6 小幼树 + 枯木/遗迹/巨岩 + `terrain_main` 真实高度场，**零资产特化引擎代码**）；② 在 1920×1080（RTX 2060 SUPER，VSM 开、连续吹风）端到端实测完整双通道全链路（M1 风/Filament SSS + M2 46 树种实机烘焙 Impostor + M3 154,840 通道 B 地被 & Bend SSS + M4 VSM 静动分离），覆盖 4 个经典规范机位截图目视审查与高帧率刚体 VSM 档实测；③ 修复 4,008 棵全林压测暴露的通用 VSM 静动分页预算隔离问题及普通材质 `vertexColor` 3 通道发布契约；④ 迁移 `needle-material.mjs` 至 `engine/tests/fixtures/pine-needle-material.mjs`，彻底删除退役的 `tools/pine-forest-pipeline/`（全部 62 文件）、`engine/tools/vegetation/{cells.mjs, quantization-report.mjs}` 与 `vegetation-cells.test.mjs`（保留 GI P2-1b `offline-mask-coverage.mjs` 与 `cook-offline-scene.mjs` 消费的 5 个冻结脚本），同步 `docs/specs/oegpack-7.md`、`examples/integrated/pine-forest/README.md` 与 `tools/gpu-oracle/registry.mjs`；⑤ 串行复验 13 文件点名 Node 单测、7 项实机 GPU Oracle（含 `pine-material`）与 Bistro 1080p 零税终验并收口全部工作线文档与中文提交。
+
+- **范围**：
+  - **新增**：`engine/tests/fixtures/pine-needle-material.mjs`（迁移原 42 行材质测试辅助）。
+  - **修改**：通用引擎修复（`engine/src/shaders/vsm/vsm_foliage_wpo.ts`、`engine/src/render/vsm/VsmAllocatePagesPass.ts`、`engine/src/shaders/vsm/vsm_allocate_pages.ts`、`engine/src/material/StandardAppearanceGraph.ts`）；测试与注册表（`engine/tests/unit/vsm-foliage-wpo-distance.test.mjs`、`engine/tests/oracle/vsm-foliage-static-dynamic-gpu.mjs`、`engine/tests/contract/material-translucency.test.mjs`、`engine/tests/oracle/pine-material-gpu.mjs`、`engine/tests/oracle/pine-needle-renderer-gpu.mjs`、`tools/gpu-oracle/registry.mjs`）；文档（`docs/specs/oegpack-7.md`、`examples/integrated/pine-forest/README.md`、`docs/design/eengine-vegetation-system-2026-12.md`、`docs/performance/vegetation.md`、`docs/workstreams/vegetation.md`、`docs/workstreams/vegetation-log.md`）。
+  - **删除**：`tools/pine-forest-pipeline/`（全部 62 文件）、`engine/tools/vegetation/{cells.mjs, quantization-report.mjs}`、`engine/tests/contract/vegetation-cells.test.mjs`。
+  - **严禁改动**：零资产专用引擎分支、`OegPackV7.ts`/`Cardify.cpp`/`VegetationSections.ts` 与现役 GI P2-1b 离线 MASK 依赖脚本。
+
+#### M5 集中验收
+
+| 硬门槛 | 测量对象与汇总口径 | 判定入口 | 原始证据路径 |
+| :--- | :--- | :--- | :--- |
+| **M5-G1 · 编译与文档** | `tsc --noEmit`、`build:test`、`check-docs.mjs` 全部 0 错误 | 命令行 | 终端退出码 `0` |
+| **M5-G2 · V1/V2 隔离验证** | `engine/src/` 对森林资产零改动；`GpuScene` 宏观看实例 `< 10,000`（相对旧 2,068,190 零件降 **≥ 250×**）；通道 B 实时散射 **≥ 150,000** 叶片且对 `GpuScene` 增量为 **`0`** | `scratch/m5_pine_forest_bench.mjs` | `.local/validation/m5-pine-forest-bench/summary.json` |
+| **M5-G3 · 原版森林 1080p 全链路性能** | 1920×1080（VSM 开、连续强风、M1–M4 全开）：整帧 `nativeScopeSumMs` P50 **`≤ 16.6 ms`**（≥ 60 FPS，较旧方案 5–10 s 提速 > 300×）；M4 VSM **`≤ 2.5 ms`**、M2 Impostor **`≤ 1.2 ms`**、通道 B 地被 **`≤ 1.5 ms`**、Bend SSS **`≤ 0.35 ms`**，0 GPU/console/page 错误 | `scratch/m5_pine_forest_bench.mjs` | `.local/validation/m5-pine-forest-bench/summary.json` |
+| **M5-G4 · 4 机位 1080p 截图目视审查** | `terrain-far`（全景 + 远景 Impostor 天际线）、`dense-forest`（林间小径 + 通道 B 地被 + Bend SSS）、`needle-backlight`（Filament 次表面逆光透射）、`ruins-clearing`（Montaigle 石遗迹静动 VSM 共页）4 张 1080p PNG 逐张 `read_file` 目视确认无破洞、无伪影、光照自然连贯 | `read_file` 目视审查 | `.local/validation/m5-pine-forest-bench/*.png` |
+| **M5-G5 · 退役死链彻底清理** | `tools/pine-forest-pipeline/`（62 文件）及无消费方切包脚本清空，保留 GI P2-1b / OEGPACK v7 现役工具依赖，`rg` 零悬空引用，`check-docs.mjs` 0 错误 | `rg` + `check-docs.mjs` | 终端退出码 `0` |
+| **M5-G6 · 点名 Node 回归** | 13 个显式点名文件（含迁移后 `material-translucency`、`material-closure-v2`、`appearance-graph`、M1–M4 全套单测、`oegpack-v7-mesh-sdf` 及冻结合约）100% PASS；`offline-cook-semantics` 0 新增失败 | `node tools/test-node.mjs --strict <点名清单>` | 终端逐项计数 |
+| **M5-G7 · 串行全套 GPU 终验与 Bistro 零税** | `pine-material`、`foliage-shading-wind`、`foliage-impostor`、`foliage-ground-scatter`、`bend-sss-contact`、`vsm-foliage-static-dynamic`、`vsm-local-invalidation` 7/7 全绿；Bistro 1080p Scopes `328–336` 全 `null`、0 错误 | 串行 GPU 回归 + `bistro_verify.mjs` | `.local/validation/m5-final-regression/` |
+
+---
+
 ## 决策记录
 
 | 日期 | 模块 | 决定与理由 | 证据链接 |
@@ -227,6 +252,7 @@ verifies:
 
 | 2026-12-03 | M2 实测升级 | 10,000 棵树 1080p 实测发现单遍前向 MRT 因 `frag_depth`+`discard` 禁用 Early-Z 产生 15–25× 过绘（`3.08 ms > 1.2 ms`），当场切换为 Visibility-Buffer `r32uint`（4 B/px，Scope `329`）+ 1× Deferred Compute Shade（Scope `331`），同时移除 `identity`/`response` 双 scratch 拷贝与 `RENDER_ATTACHMENT` 标志，总耗时降至 **`0.590 ms`**（5.2× 提速），关闭待决问题 #1 | [设计 §6](../design/eengine-vegetation-system-2026-12.md#6-m2-详细设计通道-a-宏观树远景-octahedral-impostor) · [性能页](../performance/vegetation.md) |
 | 2026-12-03 | M4 静动分离编码与预算 | ① 将 bit 5 反向编码为 `DYNAMIC_ONLY (32u)`（`0` = 静态脏页，`1` = 仅动态脏页且 `staticAtlasDepth` 有效），使非分离/既有场景严格保持 `flags == 11u/9u` 零回归且 `vsm_allocate_pages` 零改动；② 目视 `m4-vsm-wind-sway.png` 捕获单帧 `64` 页预算导致近树动态页回退 Mip 5 块状伪影，将分离模式动态预算提至 `256`（零静态几何开销）并在 `vsm_sampling_publication` 对预算外 `DYNAMIC_ONLY \| STATIC_CACHED` 页保留上一帧精页，截图彻底锐利且同页静态建筑 `staticShadowMeanDelta = 0.00000` | [设计 §8.2](../design/eengine-vegetation-system-2026-12.md#82-端到端数据流与两比特页状态机) · [性能页](../performance/vegetation.md) |
+| 2026-12-03 | M5 全林压测与清理边界 | ① 原版 4,008 棵松林冷启动暴露分离模式全局 `256` 脏页预算会让单帧光栅 `256` 张静态脏页（1.08B incidences 溢出）→ 引入 `packVsmDirtyPageBudgets`（低 16 位 `static_budget` 严守 `dirtyPageBudget`、高 16 位 `total_budget = 256` 仅服务 tier 3 `DYNAMIC_ONLY`），同步根治持续吹风下新分配细页被低槽位 `DYNAMIC_ONLY` 页饿死的问题；② `material-translucency.test.mjs` 捕获 `StandardAppearanceGraph` 非风材质 `vertexColor` 宽度回归 → 仅 `wind_vertex_color_weights` 开启时用 4 通道；③ `offline-cook-semantics.test.mjs` 捕获 GI P2-1b `offline-mask-coverage.mjs` 相对导入 `./vegetation/coverage-descriptor.mjs` → 精确收紧清理边界，删除全部 62 文件 `tools/pine-forest-pipeline/` 与无消费方切包脚本，零误伤 GI / WASM | [设计 §9.2](../design/eengine-vegetation-system-2026-12.md#92-退役死链清理范围与压测暴露的通用引擎修复) · [性能页](../performance/vegetation.md) |
 
 ---
 

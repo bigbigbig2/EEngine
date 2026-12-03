@@ -39,6 +39,6 @@ npm --prefix examples run cook:pine-forest
 npm --prefix examples run prepare:pine-forest
 ```
 
-基础光照固定机位截图：`node tools/pine-forest-pipeline/validate-showcase.mjs .local/pine-forest/new-capture`，需从仓库根执行，输出目录必须为新目录。该入口不拦截shader、不修改材质或SSE、不重Cook。现有0.5阈值植被画质仍待修正；0.25是局部诊断候选，未写入正式Release。
+2026-12 M5 清理已移除退役的 119 万零件拆件脚本目录，整株双通道植被实测口径见 `docs/performance/vegetation.md`。
 
 2026-11-16 跟随远程 `ab8350a9` 恢复稳定 NativeSurface／SSSR 生产链，移除已退休的 `materialQuality` 配置；首次进入和释放后重挂均等待完整 `prepare(scene)`，保留全部布局。诊断同时报告 Bootstrap 与 Bloom/FSR/jitter 关闭状态。截图入口加 `--lifecycle` 可验证释放、完整重挂、重新收敛及几何资源最终归零；若初次收敛画面已有独立通过记录，加 `--lifecycle-only` 只等待首张场景帧作为释放前置，再测重挂，不重复初次收敛。它不跳过重挂后的完整实例与画面检查。

@@ -12,7 +12,7 @@ import { PerspectiveCamera } from "../../.test-dist/camera/PerspectiveCamera.js"
 import { DirectionalLight } from "../../.test-dist/light/DirectionalLight.js";
 import { BoxGeometry } from "../../.test-dist/geometry/BoxGeometry.js";
 import { DrawSide, TransparencyMode } from "../../.test-dist/material/enums.js";
-import { attachPineNeedleTransmission } from "../../../tools/pine-forest-pipeline/needle-material.mjs";
+import { attachPineNeedleTransmission } from "../fixtures/pine-needle-material.mjs";
 import { evaluationImageKernels } from "./texture-fixture.mjs";
 
 /** Actual source geometry + native Image6/BC products in the ordinary Renderer.

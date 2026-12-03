@@ -5,7 +5,7 @@ import { lowerNativeMaterial } from "../../.test-dist/shaders/native/native_mate
 import { LIGHTING_BRDF_TYPES_WGSL, LIGHTING_BRDF_MATH_WGSL } from "../../.test-dist/shaders/lighting_brdf.js";
 import { Texture } from "../../.test-dist/texture/Texture.js";
 import { TransparencyMode } from "../../.test-dist/material/enums.js";
-import { attachPineNeedleTransmission } from "../../../tools/pine-forest-pipeline/needle-material.mjs";
+import { attachPineNeedleTransmission } from "../fixtures/pine-needle-material.mjs";
 
 /** Actual pine_twig image probes through the production native graph emitter and
  * direct BRDF, with independent f64 transmission/coverage checks. Image decoding

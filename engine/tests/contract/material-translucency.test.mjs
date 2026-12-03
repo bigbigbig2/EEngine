@@ -10,7 +10,7 @@ import { materialExactAlphaLeaves } from "../../.test-dist/assets/PcMaterialText
 import { compileMaterialUsage } from "../../.test-dist/assets/MaterialUsage.js";
 import { Texture } from "../../.test-dist/texture/Texture.js";
 import { TransparencyMode } from "../../.test-dist/material/enums.js";
-import { attachPineNeedleTransmission } from "../../../tools/pine-forest-pipeline/needle-material.mjs";
+import { attachPineNeedleTransmission } from "../fixtures/pine-needle-material.mjs";
 import { standardAppearanceParameters } from "../../.test-dist/material/AppearanceRuntimeInputs.js";
 import { evaluateCompiledAppearance } from "../../.test-dist/material/AppearanceGraphEvaluation.js";
 

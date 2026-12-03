@@ -122,7 +122,7 @@ EEngine 需要一套**通用游戏引擎级、WebGPU Native、AAA 画质的实�
 | **保留复用** | 模块 A 组剔除与 `emit_visible_seeds`（`ad7efeb3`）、NVTT `AlphaCoverage`（`nvtt-bilinear-coverage-v1`）、Godot Alpha Hash + EA `FAST`（`foliage_sampling.ts`、`FoliageNoise.ts`）、`Fsr3FoliagePass.ts`、`NativeTaaRuntime.ts`、`v0-q-metric.mjs` v2、`Cardify.cpp` | 均已通过真实 GPU 验证且与通用双通道架构正交 |
 | **M1 改造** | `CanonicalMaterial`、`StandardAppearanceGraph`、`GpuInstanceAbi`、`GpuInstanceGroups`、`GpuScene`、`GpuNativeMaterialPublication`、`GpuNativeMaterialScene`、`lighting_brdf`、`native_surface_lighting`、`native_surface`、`native_surface_frontend`、`native_temporal_seed`、`native_packet_visibility`、`opaque_directional_light`、`gi_view_receiver`、`GiScreenProbes`、`OpaqueDirectionalLightPass`、`ViewGeometryExecution`、`view_geometry_cull/selection/packet` | 落地共享植被着色（Filament `41f996de8f`）与双帧风场（WickedEngine `0c97cfcd`）完整端到端闭环 |
 | **M2–M4 新增** | 通道 A 宏观树 Octahedral Impostor（M2）、通道 B 程序化 GPU 地被散射 + Bend SSS 接触阴影（M3）、VSM 静动分离缓存 + WPO Disable Distance（M4） | 按独立模块卡依次进入，各管各的 GPU 工作集与历史 |
-| **已归档 / M5 删除** | `docs/history/design/eengine-vegetation-instance-hierarchy-2026-11.md`（已归档）；旧 OEGPACK 7 死装配代码（`VegetationSections.ts`、`AssemblyDag.cpp`、`assembly-*.mjs`、`cells.mjs`）与旧 119 万零件拆分脚本（`tools/pine-forest-pipeline/`） | 在 M5 端到端标杆收口时彻底删除，不留兼容 bridge |
+| **已归档 / M5 清理边界** | `docs/history/design/eengine-vegetation-instance-hierarchy-2026-11.md`（已归档）；旧 119 万零件拆分试点目录（`tools/pine-forest-pipeline/` 全部 62 文件，仅将 3 项材质测试依赖的 42 行辅助迁至 `engine/tests/fixtures/pine-needle-material.mjs`）及无消费方的旧切包脚本（`engine/tools/vegetation/{cells.mjs, quantization-report.mjs}` 与 `vegetation-cells.test.mjs`）在 M5 彻底删除；`OegPackV7.ts`/`VegetationSections.ts`/`AssemblyDag.cpp`/`Cardify.cpp` 以及被现役 GI P2-1b `offline-mask-coverage.mjs` 与 `cook-offline-scene.mjs` 消费的 5 个冻结工具脚本按底层保留且零运行时植被消费 | 彻底清除退役拆件流水线且不破坏 GI Mesh-SDF / 离线 MASK 烘焙与 WASM 字节校验 |
 | **外部标杆素材** | `D:/data/opensourceModel/forest/polyhaven_pine_fir_forest.blend`（原版未拆件常规场景） | 仅作常规场景输入与 M5 综合验收标杆，绝不引入资产特化代码 |
 
 ### 2.3 目标总架构与跨模块锚点
@@ -576,11 +576,32 @@ flowchart LR
 
 ---
 
-## 9. 后续模块边界（M5）
+## 9. M5 详细设计：原版 PolyHaven 森林 1080p 综合标杆验收与退役死链清理
 
-| 模块 | 边界与职责 | 进入前置 | 待核读上游候选 |
+> **进入前提**：M1（`60fc3918`）、M2（`e73bdb65`）、M3（`0ec14767`）、M4（`83d5bff2`）全部闭合，共享底座与双通道均已通过实机 GPU Oracle、1080p 压测与 Bistro 零税回归。
+
+### 9.1 原版森林双通道内容映射（严守 V1/V2：引擎零资产硬编码）
+
+未修改源资产 `D:/data/opensourceModel/forest/polyhaven_pine_fir_forest.blend`（SHA-256 `fdce77741081f462f11e5cefe8bf79a0bc796727dbb6e51d12fc6cf20e9c9cfb`，由离线源提取为 `forest-cook-source-v2/` 的 177 网格、30 材质、87 张原版 PolyHaven PBR 贴图与 881,660 条作者根位姿）按标准 AAA 游戏引擎内容管线一次性映射进现役通用双通道（**不修改 `engine/src/` 任何一行渲染逻辑**）：
+
+| 原版 `.blend` 内容分类 | 旧退役方案（2026-11） | **M5 通用双通道接入（标准外部内容准备）** | 消费的引擎能力 |
 | :--- | :--- | :--- | :--- |
-| **M5 · 原版森林综合标杆验收与死链清理** | 使用未修改原版 `polyhaven_pine_fir_forest.blend`（通道 A 常规树实例 + M2 Impostor + 通道 B 程序化地被 + M3 Bend SSS + M4 VSM 静动分离）验证 1080p 全链路 AAA 画质与 `v0-q-metric`（零资产专用硬编码 V2）；彻底删除退役的 OEGPACK 7 装配死代码与旧 119 万零件拆件脚本 | M1–M4 全部闭合 | 无新增上游 |
+| **17 种乔木与中幼树**（`pine_01..05` 266、`silver_fir_01..06` 319、`pine_sapling_medium_a..c` 491、`fir_sapling_medium_a..c` 748，共 **1,824 株**） | 拆散为 **1,188,354** 个小枝零件进 `GpuScene`（600 s 不收敛） | 离线将每树种合并为标准整株原型（1 树干 `OPAQUE` + 1 树冠 `MASK`），保留原版树皮/针叶 PBR 贴图与全部 1,824 株精确作者世界位姿进通道 A（仅 **3,648** `GpuScene` 实例） | VG LOD + **M1** Filament SSS & 双帧风场 + **M2** 实机烘焙 17 树种半八面体 Impostor + **M4** VSM 静动分离（`D_wpo = 35 m`） |
+| **6 种小幼树 + 枯木/倒木/树根 + 遗迹 + 苔藓巨岩 + 地形**（`sapling_small` 1,099、`dead_tree/trunk/roots` 1,085、`montaigle_ruins` 4、手摆/苔藓巨岩、`terrain_main` 203×200 m） | 直接全量塞入平铺实例 | 按原版单网格与作者位姿直接作为标准 `Mesh` 实例进通道 A（幼树同样烘焙 Impostor 并启用 M1 风/SSS） | VG LOD + **M2** Impostor + **M4** 静态层缓存（稳态吹风 `staticAtlasDepth` 0 重绘） |
+| **地被与林下草丛/蕨类**（原 `grass_*`、`fern_*`、`moss_*`、`pine_cover_*` 共 **834,000** 静态实例） | 877,652 个静态实例塞进 `GpuScene` | 从真实 `terrain_main` 顶点离线采样 `256×256` 真实世界高度场与河道/陡坡密度图，经标准 `GroundCoverSurface.fromHeightfield` + 多层 `GroundCoverLayer` 交由 **通道 B** 实时 GPU 散射 **200,000+ 叶片**（`GpuScene` 增量 **`0`**，V1） | **M3** Scope `332/333/335`（硬件 Early-Z + 1× Deferred Shade + Filament SSS + M1 风场）+ **M3 Bend SSS**（Scope `334` 接触阴影） |
+
+### 9.2 退役死链清理范围与压测暴露的通用引擎修复
+
+1. **彻底删除（零现役消费方）**：
+   - `tools/pine-forest-pipeline/` 全部 62 个旧 119 万零件拆件/减面/薄化试点脚本及 2026-11 日志（仅将其内被 `pine-material-gpu.mjs`、`pine-needle-renderer-gpu.mjs`、`material-translucency.test.mjs` 消费的 42 行材质构图辅助函数迁移至 `engine/tests/fixtures/pine-needle-material.mjs` 并更新 `tools/gpu-oracle/registry.mjs`、`docs/specs/oegpack-7.md`）；
+   - `engine/tools/vegetation/{cells.mjs, quantization-report.mjs}` 旧 119 万零件 cell 切包/量化试点脚本及仅测该脚本的 `engine/tests/contract/vegetation-cells.test.mjs`。
+2. **显式保留（已核对现役消费方）**：
+   - `validation/labs/pine-forest/`（`v0-q-metric.mjs` v2 与 `v0-page.mjs` 被 `view-geometry-capacity`、`geometry-lod-coverage` 文档与性能基线复用）；
+   - `engine/tools/vegetation/{coverage-descriptor.mjs, cardify-scene.mjs, assembly-manifest.mjs, scene-assembly-input.mjs, assembly-stage-a.mjs}` 及对应合约测试（其中 `coverage-descriptor.mjs` 被现役 GI P2-1b `engine/tools/offline-mask-coverage.mjs` 直接导入，其余为 `cook-offline-scene.mjs` 与 `Cardify.cpp` 冻结工具合约）；
+   - `engine/src/assets/OegPackV7.ts`、`VegetationSections.ts`、`engine/tools/asset-core/src/vegetation/{Cardify.cpp, AssemblyDag.cpp}`（`OegPackV7` 与 `Cardify` 被现役 GI Mesh-SDF 直接消费，`AssemblyDag.cpp` 锁定在预编译 WASM `vendor/source.json` 哈希校验中；运行时零植被装配路径）。
+3. **M5 实机压测与回归暴露的通用引擎修复（无任何资产特化逻辑）**：
+   - **VSM 静动分页预算隔离**（`vsm_foliage_wpo.ts` / `VsmAllocatePagesPass.ts` / `vsm_allocate_pages.ts`）：4,008 棵全林冷启动暴露分离模式将 `dirtyPageBudget` 整体提至 `256` 会让冷启动/切机位在单帧光栅 `256` 张静态脏页（101M 三角 / 1.08B incidences 溢出）；通过 `packVsmDirtyPageBudgets` 将 `identity.w` 拆为低 16 位 `static_budget`（严守 `dirtyPageBudget`）与高 16 位 `total_budget`（`256`，仅向 tier 3 `DYNAMIC_ONLY` 页开放），同时消除持续吹风下新分配细页被低槽位 `DYNAMIC_ONLY` 页饿死的隐患并保持非分离模式 ABI 逐比特不变；
+   - **普通材质 `vertexColor` 3 通道发布契约恢复**（`StandardAppearanceGraph.ts`）：仅在 `wind_vertex_color_weights === true` 时声明 4 通道 `vertexColor`，否则保持 3 通道，修复既有标准材质合约回归。
 
 ---
 

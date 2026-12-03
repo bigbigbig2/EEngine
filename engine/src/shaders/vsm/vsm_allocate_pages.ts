@@ -223,7 +223,7 @@ fn allocate(@builtin(global_invocation_id) id: vec3u) {
 fn dirty_tier(slot: u32) -> u32 {
   let slot_meta = metas[slot];
   if (slot_meta.virtual_page >= constants.dimensions.z) {
-    return 3u;
+    return 4u;
   }
   let entry = pages[slot_meta.virtual_page];
   let is_dirty = (entry.flags & 11u) == 11u && entry.generation == constants.control.x &&
@@ -231,6 +231,11 @@ fn dirty_tier(slot: u32) -> u32 {
     entry.slot_y * constants.dimensions.y + entry.slot_x == slot && slot_meta.generation == constants.control.x &&
     (slot_meta.flags & 11u) == 11u && slot_meta.owner == slot && slot_meta.mip == entry.mip;
   if (!is_dirty) {
+    return 4u;
+  }
+  // Tier 3: dynamic-only page (staticAtlasDepth already cached, 0 static geometry
+  // cost). Uses the expanded separated-mode dynamic budget above static_budget.
+  if ((entry.flags & 32u) != 0u) {
     return 3u;
   }
   // Restore valid coarse fallback first. Remaining requested fine pages have
@@ -263,7 +268,7 @@ fn publish_dirty(@builtin(local_invocation_index) lane: u32) {
       let slot = word * 32u + bit;
       if (slot >= constants.control.z) { continue; }
 
-      if (dirty_tier(slot) >= 3u) {
+      if (dirty_tier(slot) >= 4u) {
         continue;
       }
       let age = metas[slot].dirty_since;
@@ -300,7 +305,7 @@ fn publish_dirty(@builtin(local_invocation_index) lane: u32) {
       if (slot >= constants.control.z) { continue; }
 
       let tier = dirty_tier(slot);
-      if (tier < 3u && slot != oldest_selected) {
+      if (tier < 4u && slot != oldest_selected) {
         counts[tier]++;
       }
     }
@@ -308,14 +313,25 @@ fn publish_dirty(@builtin(local_invocation_index) lane: u32) {
 
   let base = scan_lanes(lane, counts);
   let total = prefix[63];
-  let total_dirty = total.x + total.y + total.z + reserved;
+  let total_dirty = total.x + total.y + total.z + total.w + reserved;
 
-  let budget = min(select(constants.identity.w, constants.control.z, constants.identity.w == 0u), constants.control.z);
-  let remaining = budget - reserved;
-  let take0 = min(total.x, remaining);
-  let take1 = min(total.y, remaining - take0);
-  let take2 = min(total.z, remaining - take0 - take1);
-  let total_selected = reserved + take0 + take1 + take2;
+  // Low 16 bits = static-dirty cap; high 16 bits (when nonzero) = total cap in
+  // separated static/dynamic mode so dynamic-only pages never starve while
+  // static-dirty pages strictly obey dirtyPageBudget.
+  let packed_budget = constants.identity.w;
+  let packed_total = packed_budget >> 16u;
+  let raw_static = select(packed_budget, packed_budget & 0xffffu, packed_total != 0u);
+  let static_budget = min(select(raw_static, constants.control.z, raw_static == 0u), constants.control.z);
+  let total_budget = min(select(static_budget, max(static_budget, packed_total), packed_total != 0u), constants.control.z);
+  let oldest_is_dynamic = oldest_selected != 0xffffffffu && dirty_tier(oldest_selected) == 3u;
+  let static_reserved = select(reserved, 0u, oldest_is_dynamic);
+  let static_rem = static_budget - min(static_budget, static_reserved);
+  let take0 = min(total.x, static_rem);
+  let take1 = min(total.y, static_rem - take0);
+  let take2 = min(total.z, static_rem - take0 - take1);
+  let total_used = reserved + take0 + take1 + take2;
+  let take3 = min(total.w, total_budget - min(total_budget, total_used));
+  let total_selected = total_used + take3;
 
   if (lane == 63u) {
     allocation.attempted = total_dirty;
@@ -331,6 +347,7 @@ fn publish_dirty(@builtin(local_invocation_index) lane: u32) {
   var at0 = reserved + base.x;
   var at1 = reserved + take0 + base.y;
   var at2 = reserved + take0 + take1 + base.z;
+  var at3 = reserved + take0 + take1 + take2 + base.w;
 
   for (var word = begin; word < end; word++) {
     var dirty_bits = atomicLoad(&descriptor_mutations[dirty_word_offset() + word]);
@@ -342,7 +359,7 @@ fn publish_dirty(@builtin(local_invocation_index) lane: u32) {
 
       let tier = dirty_tier(slot);
       let slot_meta = metas[slot];
-      if (tier >= 3u) {
+      if (tier >= 4u) {
         atomicAnd(&descriptor_mutations[dirty_word_offset() + slot / 32u], ~(1u << (slot % 32u)));
         if ((slot_meta.flags & 4u) != 0u) {
           metas[slot].flags = slot_meta.flags & ~4u;
@@ -360,9 +377,13 @@ fn publish_dirty(@builtin(local_invocation_index) lane: u32) {
         at = at1;
         at1++;
         selected = true;
-      } else if (!selected && tier == 2u && at2 < total_selected) {
+      } else if (!selected && tier == 2u && at2 < reserved + take0 + take1 + take2) {
         at = at2;
         at2++;
+        selected = true;
+      } else if (!selected && tier == 3u && at3 < total_selected) {
+        at = at3;
+        at3++;
         selected = true;
       }
       if (slot_meta.dirty_since == 0u) {

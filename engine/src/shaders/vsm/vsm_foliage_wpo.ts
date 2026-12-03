@@ -23,8 +23,36 @@ export function resolveVsmEffectivePageBudget(
   dirtyPageBudget: number,
   separated: boolean
 ): number {
+  if (dirtyPageBudget === 0) return residentSlots;
   const target = separated ? Math.max(dirtyPageBudget, VSM_WPO_SEPARATED_DIRTY_BUDGET) : dirtyPageBudget;
   return Math.max(1, Math.min(residentSlots, target));
+}
+
+/**
+ * Encodes `identity.w` for `vsm_allocate_pages::publish_dirty`:
+ * - Unified mode (`separated === false`): plain `dirtyPageBudget` (bit-exact legacy ABI).
+ * - Separated mode (`separated === true`): low 16 bits = static-dirty page cap
+ *   (`dirtyPageBudget`), high 16 bits = total dirty page cap (`>= 256` for
+ *   dynamic-only `< D_wpo` pages). Prevents dense cold-start / camera-cut scenes
+ *   from rasterizing 256 static pages in one frame while keeping dynamic-only
+ *   wind frames sharp and overflow-free.
+ */
+export function packVsmDirtyPageBudgets(
+  residentSlots: number,
+  dirtyPageBudget: number,
+  separated: boolean
+): number {
+  if (!separated) return dirtyPageBudget;
+  const staticBudget =
+    dirtyPageBudget === 0
+      ? Math.min(residentSlots, 0xffff)
+      : Math.max(1, Math.min(residentSlots, dirtyPageBudget, 0xffff));
+  const totalBudget = Math.min(
+    resolveVsmEffectivePageBudget(residentSlots, dirtyPageBudget, true),
+    0xffff
+  );
+  if (totalBudget <= staticBudget) return dirtyPageBudget;
+  return ((totalBudget & 0xffff) << 16) | (staticBudget & 0xffff);
 }
 
 /** Bit 5 of VsmPageEntry.flags / VsmMetaEntry.flags: page is dirty ONLY from dynamic WPO casters (staticAtlasDepth valid). */

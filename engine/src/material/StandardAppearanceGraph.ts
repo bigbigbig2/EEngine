@@ -56,7 +56,7 @@ export function lowerStandardAppearanceGraph(
   };
 
   const base = leaf("base");
-  const color = g.input("vertexColor", 4, "geometry", { low: 0, high: 1 });
+  const color = g.input("vertexColor", material.wind_vertex_color_weights ? 4 : 3, "geometry", { low: 0, high: 1 });
   const colorFactors = [material.diffuse_color.r, material.diffuse_color.g, material.diffuse_color.b];
   const baseChannels = colorFactors.map((value, index) => {
     const constant = finite(value, `base color ${index}`);

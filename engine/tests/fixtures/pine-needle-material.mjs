@@ -4,10 +4,10 @@
  * Coverage remains the independent Standard alpha output. This coverage-gated
  * realtime candidate is not claimed identical to Cycles' additive closure.
  */
-import { compileCanonicalMaterial } from "../../engine/.test-dist/material/CanonicalMaterial.js";
-import { lowerStandardAppearanceGraph } from "../../engine/.test-dist/material/StandardAppearanceGraph.js";
-import { snapshotAppearanceTexture } from "../../engine/.test-dist/material/AppearanceGraph.js";
-import { AppearanceMaterialDefinition } from "../../engine/.test-dist/material/AppearanceMaterialDefinition.js";
+import { compileCanonicalMaterial } from "../../.test-dist/material/CanonicalMaterial.js";
+import { lowerStandardAppearanceGraph } from "../../.test-dist/material/StandardAppearanceGraph.js";
+import { snapshotAppearanceTexture } from "../../.test-dist/material/AppearanceGraph.js";
+import { AppearanceMaterialDefinition } from "../../.test-dist/material/AppearanceMaterialDefinition.js";
 
 export function attachPineNeedleTransmission(material, maskTexture, { compensateCoverage = false } = {}) {
   if (material.appearance_definition || material.is_unlit || !maskTexture) {

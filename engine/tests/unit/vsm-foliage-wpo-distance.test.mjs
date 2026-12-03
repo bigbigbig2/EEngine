@@ -4,8 +4,11 @@ import { GPU_INSTANCE_FLAGS } from "../../.test-dist/gpu/GpuInstanceAbi.js";
 import {
   VSM_WPO_DEFAULT_DISABLE_DISTANCE,
   VSM_WPO_FADE_RATIO,
+  VSM_WPO_SEPARATED_DIRTY_BUDGET,
   VSM_PAGE_FLAG_DYNAMIC_ONLY,
   VSM_PAGE_FLAG_STATIC_CACHED,
+  resolveVsmEffectivePageBudget,
+  packVsmDirtyPageBudgets,
   vsmWpoWeightCpu,
   resolveVsmWpoOriginCpu,
   vsmPageInvalidationNextFlagsCpu,
@@ -190,4 +193,32 @@ test("VsmGeneration triggers local rebuildDepth (not fullInvalidate) on wind pha
   assert.equal(afterStop.rebuildDepth, false);
   assert.equal(afterStop.wpoConfigChanged, false);
   gen.commit(afterStop);
+});
+
+test("packVsmDirtyPageBudgets separates static-dirty and dynamic-only dirty budgets without changing legacy ABI", () => {
+  // Unified mode: bit-exact legacy ABI pass-through
+  assert.equal(packVsmDirtyPageBudgets(4096, 64, false), 64);
+  assert.equal(packVsmDirtyPageBudgets(4096, 32, false), 32);
+  assert.equal(packVsmDirtyPageBudgets(4096, 0, false), 0);
+  assert.equal(resolveVsmEffectivePageBudget(4096, 64, false), 64);
+  assert.equal(resolveVsmEffectivePageBudget(4096, 0, false), 4096);
+
+  // Separated mode: low16 = static dirty cap, high16 = total dirty cap (>= 256 for dynamic-only wind pages)
+  const packed32 = packVsmDirtyPageBudgets(4096, 32, true);
+  assert.equal(packed32 & 0xffff, 32);
+  assert.equal(packed32 >>> 16, VSM_WPO_SEPARATED_DIRTY_BUDGET);
+
+  const packed64 = packVsmDirtyPageBudgets(4096, 64, true);
+  assert.equal(packed64 & 0xffff, 64);
+  assert.equal(packed64 >>> 16, VSM_WPO_SEPARATED_DIRTY_BUDGET);
+
+  // Clamps totalBudget to residentSlots when residentSlots < 256
+  const packedSmallPool = packVsmDirtyPageBudgets(128, 64, true);
+  assert.equal(packedSmallPool & 0xffff, 64);
+  assert.equal(packedSmallPool >>> 16, 128);
+
+  // Unlimited (0) or static budget already >= 256 passes through unchanged
+  assert.equal(packVsmDirtyPageBudgets(4096, 0, true), 0);
+  assert.equal(packVsmDirtyPageBudgets(4096, 300, true), 300);
+  assert.equal(packVsmDirtyPageBudgets(16, 32, true), 32);
 });
