@@ -4,6 +4,10 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
+    "prepare:procedural-forest": "node integrated/procedural-forest/prepare.mjs",
+    "demo:procedural-forest": "vite --config integrated/procedural-forest/vite.config.ts --host 127.0.0.1 --strictPort --open /integrated/procedural-forest/index.html",
+    "typecheck:procedural-forest": "tsc --noEmit -p integrated/procedural-forest/tsconfig.json",
+    "build:procedural-forest": "npm run typecheck:procedural-forest && vite build --config integrated/procedural-forest/vite.config.ts",
     "prepare:vegetation-forest": "node integrated/vegetation-forest/prepare.mjs",
     "demo:vegetation-forest": "vite --config integrated/vegetation-forest/vite.config.ts --host 127.0.0.1 --strictPort --open /integrated/vegetation-forest/index.html",
     "typecheck:vegetation-forest": "tsc --noEmit -p integrated/vegetation-forest/tsconfig.json",
