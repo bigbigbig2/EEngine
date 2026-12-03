@@ -126,8 +126,10 @@ export type FrameProgramRequest = FrameProgramBase &
         hasImpostors?: boolean;
         /** True when Channel B procedural GPU ground-cover layers are active for this scene. */
         hasGroundCover?: boolean;
-        /** True when Bend Studio wavefront screen-space contact shadows are active. */
+        /** True when Bend Studio wavefront screen-space contact shadows are active for directional sun. */
         hasBendSss?: boolean;
+        /** True when Bend Studio wavefront screen-space contact shadows are active for 1..4 Hero Local Lights. */
+        hasLocalBendSss?: boolean;
         /** Scheme S GI profile; absent means no `indirect-diffuse` producer. */
         globalIllumination?: GlobalIlluminationProfile;
         reflectionProfile?: SssrProfile;
@@ -151,6 +153,8 @@ export type FrameProgramRequest = FrameProgramBase &
         bloomEnabled?: boolean;
         /** Optional Takram-style optical lens flare (halo, glare, ghosts) chained onto Bloom/up0. */
         lensFlareEnabled?: boolean;
+        /** Optional UE5 64x36x32 3D Bilateral Grid Local Exposure & Clarity fused into Uber Present. */
+        localExposureEnabled?: boolean;
         /** Optional final debug resolve. `none` keeps the production presentation. */
         debugView?: RenderDebugView;
       }>
@@ -863,6 +867,7 @@ function normalizeRequest(request: FrameProgramRequest): FrameProgramRequest {
     fsr3Enabled: request.fsr3Enabled !== false,
     bloomEnabled: request.bloomEnabled !== false,
     lensFlareEnabled: request.lensFlareEnabled === true,
+    localExposureEnabled: request.localExposureEnabled === true,
     debugView,
   });
 }
@@ -898,6 +903,7 @@ function structuralKey(request: FrameProgramRequest): string {
     !!request.hasImpostors,
     !!request.hasGroundCover,
     !!request.hasBendSss,
+    !!request.hasLocalBendSss,
     request.globalIllumination ?? "off",
     request.reflectionProfile ?? "off",
     request.reflectionResolution ?? "low-rate",
@@ -916,6 +922,7 @@ function structuralKey(request: FrameProgramRequest): string {
     request.fsr3Enabled !== false,
     request.bloomEnabled !== false,
     request.lensFlareEnabled === true,
+    request.localExposureEnabled === true,
     request.debugView ?? RenderDebugViewValue.None,
   ]);
 }

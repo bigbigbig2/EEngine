@@ -26,7 +26,7 @@ import {
 import {
   createDefaultBendContactShadowSettings,
   type BendContactShadowSettings
-} from "../render/foliage/BendScreenSpaceShadowsPass.js";
+} from "../render/lighting/BendScreenSpaceShadowsPass.js";
 import { WeatherController } from "../render/environment/WeatherController.js";
 import { PostProcessState } from "../render/post/PostProcessSettings.js";
 

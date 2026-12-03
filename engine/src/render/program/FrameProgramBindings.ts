@@ -69,6 +69,8 @@ export type SceneFrameBindings = Readonly<{
   displayToneMapping?: import("../post/PostProcessSettings.js").ToneMappingMode;
   postProcess?: Readonly<import("../post/PostProcessSettings.js").PostProcessSettings>;
   postProcessFrameIndex?: number;
+  displayExposure?: number;
+  heroContactLights?: readonly import("../lighting/BendScreenSpaceShadowsPass.js").SelectedHeroContactLight[];
   lightingEnvironmentRevision: number;
   /** GPU light collection publication revision; independent from sky/IBL revision. */
   lightingLightRevision: number;

@@ -1924,6 +1924,32 @@ if (query.has("grain")) {
 if (query.has("dither")) {
   scene.postProcess.set({ filmFinish: { dithering: query.get("dither") !== "0" } });
 }
+if (query.has("contactShadows")) {
+  scene.contactShadows.enabled = query.get("contactShadows") === "1";
+}
+if (query.has("localExposure")) {
+  scene.postProcess.set({
+    localExposure: { enabled: query.get("localExposure") === "1" }
+  });
+}
+if (query.has("leHighlight")) {
+  const v = Number(query.get("leHighlight"));
+  if (Number.isFinite(v)) {
+    scene.postProcess.set({ localExposure: { highlightContrast: v } });
+  }
+}
+if (query.has("leShadow")) {
+  const v = Number(query.get("leShadow"));
+  if (Number.isFinite(v)) {
+    scene.postProcess.set({ localExposure: { shadowContrast: v } });
+  }
+}
+if (query.has("leClarity")) {
+  const v = Number(query.get("leClarity"));
+  if (Number.isFinite(v)) {
+    scene.postProcess.set({ localExposure: { detailStrength: v } });
+  }
+}
 
 function syncPostProcessUiFromScene(): void {
   const pp = scene.postProcess.snapshot;
@@ -1942,6 +1968,11 @@ function syncPostProcessUiFromScene(): void {
   ui.set("pp-ca", String(pp.filmFinish.chromaticAberration));
   ui.set("pp-grain", String(pp.filmFinish.filmGrainIntensity));
   ui.set("pp-dither", pp.filmFinish.dithering);
+  ui.set("pp-contact-shadows", scene.contactShadows.enabled === true);
+  ui.set("pp-local-exposure", pp.localExposure.enabled);
+  ui.set("pp-le-highlight", String(pp.localExposure.highlightContrast));
+  ui.set("pp-le-shadow", String(pp.localExposure.shadowContrast));
+  ui.set("pp-le-clarity", String(pp.localExposure.detailStrength));
 }
 
 function applyBistroPostProcessFromUi(): void {
@@ -1977,8 +2008,15 @@ function applyBistroPostProcessFromUi(): void {
       chromaticAberration: Number(ui.value("pp-ca")),
       filmGrainIntensity: Number(ui.value("pp-grain")),
       dithering: ui.flag("pp-dither")
+    },
+    localExposure: {
+      enabled: ui.flag("pp-local-exposure"),
+      highlightContrast: Number(ui.value("pp-le-highlight")),
+      shadowContrast: Number(ui.value("pp-le-shadow")),
+      detailStrength: Number(ui.value("pp-le-clarity"))
     }
   });
+  scene.contactShadows.enabled = ui.flag("pp-contact-shadows") ? true : "auto";
   if (renderer) {
     renderer.bloom_enabled = bloomOn;
     renderer.lens_flare_enabled = flareOn;
@@ -2017,7 +2055,12 @@ for (const key of [
   "pp-vignette",
   "pp-ca",
   "pp-grain",
-  "pp-dither"
+  "pp-dither",
+  "pp-contact-shadows",
+  "pp-local-exposure",
+  "pp-le-highlight",
+  "pp-le-shadow",
+  "pp-le-clarity"
 ] as const) {
   ui.onChange(key, applyBistroPostProcessFromUi);
 }

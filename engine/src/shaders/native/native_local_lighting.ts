@@ -12,7 +12,8 @@ import { VSM_LOCAL_SAMPLING_WGSL } from "../vsm/vsm_local_sampling.js";
 /** New local-light consumer. Reads only finalized products; never owns work generation. */
 export function nativeLocalLighting(
   finalPixel = false,
-  localShadows = false
+  localShadows = false,
+  localContactShadows = false
 ): { declarations: string; source: string } {
   const lookupDeclaration = finalPixel
     ? ""
@@ -25,6 +26,27 @@ export function nativeLocalLighting(
     finalPixel && localShadows
       ? `if ((light_flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u && lighting_ranges.local_shadow_meta.w > 0u) {
       shadow = vsm_sample_local_shadow(light_shadow_id, geometry.position, geometry.geometric_normal, pixel);
+    }`
+      : "";
+  const localContactEval =
+    finalPixel && localContactShadows
+      ? `let cs_channel = select(
+      select(
+        select(
+          select(-1, 3, tuple == lighting_ranges.local_contact_tuples.w),
+          2,
+          tuple == lighting_ranges.local_contact_tuples.z
+        ),
+        1,
+        tuple == lighting_ranges.local_contact_tuples.y
+      ),
+      0,
+      tuple == lighting_ranges.local_contact_tuples.x
+    );
+    if (cs_channel >= 0 && cs_channel < i32(textureNumLayers(local_contact_shadow_mask))) {
+      let cs_dims = vec2i(textureDimensions(local_contact_shadow_mask));
+      let cs_coord = clamp(vec2i(pixel) >> vec2u(1u), vec2i(0), cs_dims - vec2i(1));
+      shadow = min(shadow, textureLoad(local_contact_shadow_mask, cs_coord, cs_channel, 0).r);
     }`
       : "";
   return {
@@ -65,6 +87,7 @@ fn native_local_accumulate(tuple: u32, geometry: SurfaceGeometry, material: Stan
   if any(incident.color != vec3f(0.0)) {
     var shadow = 1.0;
     ${localShadowEval}
+    ${localContactEval}
     incident.color *= native_light_visibility(shadow, native_micro_visibility(incident.direction, occlusion));
     re_direct_physical(incident, geometry, material, reflected);
   }

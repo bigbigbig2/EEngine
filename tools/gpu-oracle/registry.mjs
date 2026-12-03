@@ -1666,6 +1666,15 @@ entry: "runPineMaterialGpu",
       "PP1 hard gate: L0 Uber SurfacePresentPass (CA, anti-double-sharpening RCAS, Scatter Bloom + Lens Dirt, cos^4 Vignette, 32^3 LUT + AgX + .cube tetrahedral bake, Film Grain, Blue-Noise Triangular-PDF Dithering) and L1 Jimenez 2014 13-tap Karis-averaged anti-flicker Bloom + optical bokeh Lens Flare (default 0 starbursts), 1080p GPU timestamp budgets (Uber Present <= 0.35 ms, Bloom <= 0.32 ms, Bloom+Flare <= 0.48 ms), and A5 0 Pass / 0 B idle."
   }),
   Object.freeze({
+    name: "post-process-l3",
+    file: "engine/tests/oracle/post-process-l3-gpu.mjs",
+    entry: "runPostProcessL3GpuOracle",
+    requiredFeatures: ["timestamp-query"],
+    timeoutMs: 120000,
+    description:
+      "PP2 hard gate: L3 Multi-Light BendSSS Contact Shadows (Directional Sun + Top 4 Hero Local Lights, smooth distance fade) and L3 UE5 64x36x32 3D Bilateral Grid Local Exposure & Clarity (400:1 doorway lift/compress, zero haloing, zero-copy Present fusion), A5 0 Pass / 0 B idle, and 1080p GPU timestamp budgets."
+  }),
+  Object.freeze({
     name: "self-test-wrong-kernel",
     file: "tools/gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",
     url: "/__gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",

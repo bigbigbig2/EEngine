@@ -73,7 +73,14 @@ import { localLightPublication, type LocalLightWorkFrame } from "../lighting/Loc
 import { EnvironmentResolvePass } from "../passes/EnvironmentResolvePass.js";
 import { OctahedralImpostorPass } from "../foliage/OctahedralImpostorPass.js";
 import { GroundCoverPass } from "../foliage/GroundCoverPass.js";
-import { BendScreenSpaceShadowsPass } from "../foliage/BendScreenSpaceShadowsPass.js";
+import {
+  BendScreenSpaceShadowsPass,
+  selectHeroContactShadowLights,
+  type HeroContactShadowLightCandidate,
+  type SelectedHeroContactLight
+} from "../lighting/BendScreenSpaceShadowsPass.js";
+import { LocalExposurePass } from "../post/LocalExposurePass.js";
+import { FINAL_PIXEL_CONTACT_SHADOW_UNUSED } from "../../gpu/FinalPixelAbi.js";
 import type { DirectionalLight } from "../../light/DirectionalLight.js";
 import {
   bakeOctahedralImpostor,
@@ -356,7 +363,7 @@ export class Renderer {
     const precipOcclusionEnabled = !bootstrap && precipFlags.occlusionEnabled;
     const precipEnabled = !bootstrap && precipFlags.precipitationEnabled;
     const lightningBoltPrepare = !bootstrap && precipFlags.lightningBoltPrepare;
-    const key = `cloudgrid-${cloudsSnapshot.quality}/${cloudsSnapshot.viewDivisor ?? CLOUD_VIEW_DIVISOR_DEFAULT}/${cloudsSnapshot.viewPhaseStride ?? "auto"}/${cloudsEnabled}/${fogEnabled}/${lightShaftsEnabled}/${precipOcclusionEnabled}/${precipEnabled}/${lightningBoltPrepare}/${scene.volumetrics.heightFog.shadows}/${scene.volumetrics.heightFog.localLighting}/${scene.physical_environment.source}/${native.hasTransparency}/${this.weatherDiagnosticsEnabled()}/${world.identity}/${nativeProfile}/${state.format}/${state.width}x${state.height}/${lit}/${shadow}/${this._vsmSettings.dirtyPageBudget}/${aoEnabled ? `${ao.mode}` : "off"}/${policy}/${this.bloom_enabled}/${debug}/${reflectionEnabled}/gi-${globalIllumination}/${compact}/${this.packed_visibility_hzb_enabled}/${this.packed_visibility_current_hzb_late_recheck_enabled}/${Boolean(scene.lights.environment)}/native/${lightRecords}/${localLightRecords}/visibility-${visibilityDiagnostics}`;
+    const key = `cloudgrid-${cloudsSnapshot.quality}/${cloudsSnapshot.viewDivisor ?? CLOUD_VIEW_DIVISOR_DEFAULT}/${cloudsSnapshot.viewPhaseStride ?? "auto"}/${cloudsEnabled}/${fogEnabled}/${lightShaftsEnabled}/${precipOcclusionEnabled}/${precipEnabled}/${lightningBoltPrepare}/${scene.volumetrics.heightFog.shadows}/${scene.volumetrics.heightFog.localLighting}/${scene.physical_environment.source}/${native.hasTransparency}/${this.weatherDiagnosticsEnabled()}/${world.identity}/${nativeProfile}/${state.format}/${state.width}x${state.height}/${lit}/${shadow}/${this._vsmSettings.dirtyPageBudget}/${aoEnabled ? `${ao.mode}` : "off"}/${policy}/${this.bloom_enabled}/${scene.postProcess.localExposure.enabled}/${debug}/${reflectionEnabled}/gi-${globalIllumination}/${compact}/${this.packed_visibility_hzb_enabled}/${this.packed_visibility_current_hzb_late_recheck_enabled}/${Boolean(scene.lights.environment)}/native/${lightRecords}/${localLightRecords}/visibility-${visibilityDiagnostics}`;
     const profileKey = `${bootstrap}/${runtime.hierarchyMaxDepth}/${key}`;
     let readiness = this.scenePipelineReadiness.get(state);
     if (!readiness) {
@@ -443,6 +450,9 @@ export class Renderer {
       }
       if (this.bloom_enabled) {
         jobs.push(this._bloom.preparePipelines());
+      }
+      if (scene.postProcess.localExposure.enabled) {
+        jobs.push(this._localExposure.preparePipelines());
       }
       jobs.push(
         this._environmentResolve.preparePipelines({
@@ -649,6 +659,7 @@ export class Renderer {
   private _physicalClearSkyProbeVerticalStepMeters =
     DEFAULT_CLEAR_SKY_PROBE_VERTICAL_STEP_METERS;
   private _bloom!: BloomPass;
+  private _localExposure!: LocalExposurePass;
   private _renderDebugViewPass!: RenderDebugViewPass;
   private _instrumentation: RendererInstrumentation;
   private readonly diagnosticContext = {
@@ -2585,6 +2596,7 @@ export class Renderer {
     this._sssrDebug = new SssrDebug(device);
     this._bloom = new BloomPass(device);
     this._bloom.setLensFlare(this._lensFlareSettings);
+    this._localExposure = new LocalExposurePass(device);
     this._renderDebugViewPass = new RenderDebugViewPass(this._graphics);
 
     // The pinned Takram LUT profile is device-local and recorded into the
@@ -2783,6 +2795,7 @@ export class Renderer {
       sssrDebug: this._sssrDebug,
       radiometry: state.exposure,
       bloom: this._bloom,
+      localExposure: this._localExposure,
       debug: this._renderDebugViewPass,
       xeGtaoPreparation: this._xeGtaoPreparation,
       xeGtaoMain: this._xeGtaoMain,
@@ -4445,6 +4458,69 @@ export class Renderer {
       };
       let finalPixelLighting:
         import("../lighting/FinalPixelLightingPublication.js").FinalPixelLightingFrame | null = null;
+      let heroContactLights: readonly SelectedHeroContactLight[] = [];
+      let localContactTuples: readonly [number, number, number, number] = [
+        FINAL_PIXEL_CONTACT_SHADOW_UNUSED,
+        FINAL_PIXEL_CONTACT_SHADOW_UNUSED,
+        FINAL_PIXEL_CONTACT_SHADOW_UNUSED,
+        FINAL_PIXEL_CONTACT_SHADOW_UNUSED
+      ];
+      if (!bootstrapShading && hasLit) {
+        const cs = scene.contactShadows;
+        const gcActive =
+          scene.groundCoverSurface !== null && scene.groundCoverLayers.some((l) => l.enabled);
+        const localContactWanted =
+          (cs.enabled === true || (cs.enabled === "auto" && gcActive)) && cs.maxLocalLights > 0;
+        if (localContactWanted) {
+          const candidates: HeroContactShadowLightCandidate[] = [];
+          let pointSlot = 0;
+          let spotSlot = 0;
+          for (const light of scene.lights.elements) {
+            const asPoint = light as import("../../light/PointLight.js").PointLight;
+            const asSpot = light as import("../../light/SpotLight.js").SpotLight;
+            if (asPoint.isPointLight) {
+              const slot = pointSlot++;
+              if (light.intensity > 0) {
+                candidates.push({
+                  tuple: slot >>> 0,
+                  position: [light.worldMatrix[12]!, light.worldMatrix[13]!, light.worldMatrix[14]!],
+                  intensity: light.intensity,
+                  distance: asPoint.distance,
+                  castsShadow: Boolean(light.casts_shadow)
+                });
+              }
+            } else if (asSpot.isSpotLight) {
+              const slot = spotSlot++;
+              if (light.intensity > 0) {
+                candidates.push({
+                  tuple: ((1 << 24) | slot) >>> 0,
+                  position: [light.worldMatrix[12]!, light.worldMatrix[13]!, light.worldMatrix[14]!],
+                  intensity: light.intensity,
+                  distance: asSpot.distance,
+                  castsShadow: Boolean(light.casts_shadow)
+                });
+              }
+            }
+          }
+          heroContactLights = selectHeroContactShadowLights(
+            candidates,
+            [camera.worldMatrix[12]!, camera.worldMatrix[13]!, camera.worldMatrix[14]!],
+            cs.maxLocalLights,
+            cs.localMaxDistance
+          );
+          if (heroContactLights.length > 0) {
+            localContactTuples = [
+              heroContactLights[0]?.tuple ?? FINAL_PIXEL_CONTACT_SHADOW_UNUSED,
+              heroContactLights[1]?.tuple ?? FINAL_PIXEL_CONTACT_SHADOW_UNUSED,
+              heroContactLights[2]?.tuple ?? FINAL_PIXEL_CONTACT_SHADOW_UNUSED,
+              heroContactLights[3]?.tuple ?? FINAL_PIXEL_CONTACT_SHADOW_UNUSED
+            ];
+          }
+        }
+      }
+      if (heroContactLights.length === 0) {
+        this._bendSssPass.releaseLocalResources();
+      }
       if ((!bootstrapShading && hasLit) || scene.volumetrics.enabled) {
         const publication = localLightPublication(environment.lights);
         const lookupCount =
@@ -4471,7 +4547,8 @@ export class Renderer {
           descriptorCount,
           command,
           undefined,
-          localShadowSegment
+          localShadowSegment,
+          localContactTuples
         );
         localLightWork = state.localLights.prepare({
           publication,
@@ -4666,6 +4743,8 @@ export class Renderer {
         displayToneMapping: effectiveToneMapping,
         postProcess: effectivePostProcess,
         postProcessFrameIndex: this._frame_count,
+        displayExposure: this.presentationExposure,
+        heroContactLights,
         lightingEnvironmentRevision:
           environmentSource === "authored"
             ? (environment.lights.authoredIbl.publicationRevision | 0x80000000) >>> 0
@@ -4757,6 +4836,7 @@ export class Renderer {
           if (world.physical !== null) return true;
           return scene.lights.elements.some((l) => (l as DirectionalLight).isDirectionalLight === true);
         })(),
+        hasLocalBendSss: heroContactLights.length > 0,
         ...(giFrame === null ? {} : { globalIllumination: giFrame.owner.profile }),
         reflectionProfile,
         reflectionResolution: reflectionSettings.reflectionResolution,
@@ -4781,6 +4861,7 @@ export class Renderer {
         fsr3Enabled: this.fsr3_enabled && descriptor.options.temporal !== false,
         bloomEnabled: effectiveBloomEnabled,
         lensFlareEnabled: effectiveLensFlareEnabled,
+        localExposureEnabled: effectivePostProcess.localExposure.enabled,
         debugView: this._render_debug_view
       });
       assertFrameProgramBindings(program, graphBindings);
@@ -5369,6 +5450,7 @@ export class Renderer {
     this._bendSssPass?.destroy();
     this._sssrDebug?.releaseBindings();
     this._bloom?.destroy();
+    this._localExposure?.destroy();
     this._renderDebugViewPass?.destroy();
     this._vsm?.destroy();
     this._vsm = null;

@@ -108,7 +108,12 @@ export const PANEL = {
         { key: "pp-vignette", label: "物理暗角 (cos⁴)", kind: "number", min: 0, max: 1, step: 0.02, value: 0 },
         { key: "pp-ca", label: "镜头色散 (CA)", kind: "number", min: 0, max: 1, step: 0.02, value: 0 },
         { key: "pp-grain", label: "胶片颗粒 (Grain)", kind: "number", min: 0, max: 0.5, step: 0.01, value: 0 },
-        { key: "pp-dither", label: "蓝噪声去带抖动", kind: "boolean", value: true }
+        { key: "pp-dither", label: "蓝噪声去带抖动", kind: "boolean", value: true },
+        { key: "pp-contact-shadows", label: "多光源接触阴影 (BendSSS)", kind: "boolean", value: false },
+        { key: "pp-local-exposure", label: "UE5 局部曝光与清晰度", kind: "boolean", value: false },
+        { key: "pp-le-highlight", label: "局部高光压缩", kind: "number", min: 0.35, max: 1.0, step: 0.02, value: 0.78 },
+        { key: "pp-le-shadow", label: "局部暗部提亮", kind: "number", min: 0.35, max: 1.0, step: 0.02, value: 0.75 },
+        { key: "pp-le-clarity", label: "局部清晰度 (Clarity)", kind: "number", min: 0.6, max: 1.8, step: 0.02, value: 1.15 }
       ]
     },
     {

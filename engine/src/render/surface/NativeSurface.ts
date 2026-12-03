@@ -17,6 +17,7 @@ import { resolveGpuEncoder } from "../../framegraph/FrameGraph.js";
 import type { GpuNativeMaterialPublication } from "../../gpu/GpuNativeMaterialPublication.js";
 import { VIEW_GEOMETRY_CONTROL_OFFSETS } from "../../gpu/ViewGeometryAbi.js";
 import {
+  NATIVE_LOCAL_CONTACT_SHADOW_BINDING,
   NATIVE_SURFACE_SETTINGS_BYTES
 } from "../../shaders/native/native_surface.js";
 import { SURFACE_WEATHER_UNIFORM_BYTES } from "../../shaders/atmosphere/precipitation.js";
@@ -220,6 +221,8 @@ export class NativeSurface {
   private neutralSurfaceWeather: readonly GPUBindGroupEntry[] | null = null;
   private neutralCanopyVolumeBuffer: GPUBuffer | null = null;
   private neutralCanopyVolume: GPUBindGroupEntry | null = null;
+  private neutralLocalContactTexture: GPUTexture | null = null;
+  private neutralLocalContactEntry: GPUBindGroupEntry | null = null;
   private neutralBuffers: readonly GPUBuffer[] = [];
   private neutralTextures: readonly GPUTexture[] = [];
   private state: ExtentState | null = null;
@@ -384,6 +387,36 @@ export class NativeSurface {
     return this.neutralCanopyVolume;
   }
 
+  /** Neutral 1x1x1 white (1.0) 2d-array texture for Group 1 @binding(26) local BendSSS mask. */
+  get neutralLocalContactShadowEntry(): GPUBindGroupEntry {
+    if (this.destroyed) {
+      throw new Error("NativeSurface cannot allocate provider defaults after teardown");
+    }
+    if (this.neutralLocalContactEntry !== null) {
+      return this.neutralLocalContactEntry;
+    }
+    const format: GPUTextureFormat = this.device.features.has("texture-formats-tier1") ? "r8unorm" : "r32float";
+    const tex = this.device.createTexture({
+      label: "NativeSurface/neutral local contact shadows",
+      size: [1, 1, 1],
+      dimension: "2d",
+      format,
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
+    });
+    if (format === "r8unorm") {
+      this.device.queue.writeTexture({ texture: tex }, new Uint8Array([255]), { bytesPerRow: 256 }, [1, 1, 1]);
+    } else {
+      this.device.queue.writeTexture({ texture: tex }, new Float32Array([1.0]), { bytesPerRow: 256 }, [1, 1, 1]);
+    }
+    this.neutralLocalContactTexture = tex;
+    this.track(tex, "texture", format === "r8unorm" ? 1 : 4);
+    this.neutralLocalContactEntry = {
+      binding: NATIVE_LOCAL_CONTACT_SHADOW_BINDING,
+      resource: tex.createView({ dimension: "2d-array", baseArrayLayer: 0, arrayLayerCount: 1 })
+    };
+    return this.neutralLocalContactEntry;
+  }
+
   /** Absent environment radiance contributes exactly zero to every IBL lobe.
    * The same zero texel supplies diffuse/specular/DFG; no convolution is needed. */
   get absentEnvironmentSpecular(): GPUTexture {
@@ -515,6 +548,12 @@ export class NativeSurface {
       frame = {
         ...frame,
         lightingEntries: [...frame.lightingEntries, this.neutralCanopyVolumeEntry]
+      };
+    }
+    if (!hasSource(NATIVE_LOCAL_CONTACT_SHADOW_BINDING)) {
+      frame = {
+        ...frame,
+        lightingEntries: [...frame.lightingEntries, this.neutralLocalContactShadowEntry]
       };
     }
     return frame;
@@ -1672,6 +1711,11 @@ export class NativeSurface {
         this.neutralCanopyVolumeBuffer = null;
       }
       this.neutralCanopyVolume = null;
+      if (this.neutralLocalContactTexture !== null) {
+        this.releaseResource(this.neutralLocalContactTexture);
+        this.neutralLocalContactTexture = null;
+      }
+      this.neutralLocalContactEntry = null;
     };
     void this.lastCompletion.then(releaseNeutral, releaseNeutral);
     ++this.prepareEpoch;

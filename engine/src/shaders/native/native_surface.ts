@@ -157,11 +157,13 @@ export interface NativeSurfaceShaderProfile {
   readonly globalIllumination?: boolean;
   readonly localLights?: boolean;
   readonly localShadows?: boolean;
+  readonly localContactShadows?: boolean;
   /** True only for wind-animated material bins; non-wind bins keep zero wind bindings. */
   readonly wind?: boolean;
 }
 
 export const NATIVE_SURFACE_SETTINGS_BYTES = 272;
+export const NATIVE_LOCAL_CONTACT_SHADOW_BINDING = 26;
 
 /**
  * GI diagnostics, compiled only into the debug Surface profile. Reads exactly
@@ -672,6 +674,8 @@ export function nativeSurfaceBindingGroups(
   const fusedSun = true;
   const directionalProduct = !!profile.finalPixel && !!profile.physicalSun && !profile.forward && !profile.bootstrap;
   const localShadows = !!profile.localShadows && !!profile.finalPixel && !profile.unlit && profile.localLights !== false;
+  const localContactShadows =
+    !!profile.localContactShadows && !!profile.finalPixel && !profile.unlit && profile.localLights !== false;
   if (profile.finalPixel && !profile.reactive) {
     throw new RangeError("Final Pixel requires all three Temporal outputs");
   }
@@ -725,6 +729,9 @@ export function nativeSurfaceBindingGroups(
       ...(directionalProduct
         ? [texture(13, "unfilterable-float"), ...(localShadows ? [texture(10, "depth")] : [])]
         : [uniform(8), texture(10, "depth")]),
+      ...(localContactShadows
+        ? [{ binding: NATIVE_LOCAL_CONTACT_SHADOW_BINDING, visibility: COMPUTE, texture: { sampleType: "unfilterable-float" as const, viewDimension: "2d-array" as const } }]
+        : []),
       ...((profile.ambientOcclusion ?? "off") === "off"
         ? []
         : [texture(11, profile.ambientOcclusion === "directional" ? "uint" : "float")])
@@ -825,6 +832,8 @@ export function nativeSurfaceShadingWgsl(
   const fusedSun = true;
   const directionalProduct = !!profile.finalPixel && !!profile.physicalSun && !profile.forward && !profile.bootstrap;
   const localShadows = !!profile.localShadows && !!profile.finalPixel && !profile.unlit && profile.localLights !== false;
+  const localContactShadows =
+    !!profile.localContactShadows && !!profile.finalPixel && !profile.unlit && profile.localLights !== false;
   const scalar = (name: string, fallback: string): string => {
     const output = program.outputs[name];
     return output === undefined ? fallback : `values[${output[0]}u]`;
@@ -895,7 +904,7 @@ ${solar}
   const localLighting =
     profile.localLights === false
       ? { declarations: "", source: nativeLightingCoreWgsl() }
-      : nativeLocalLighting(fusedSun, localShadows);
+      : nativeLocalLighting(fusedSun, localShadows, localContactShadows);
   const lighting = profile.unlit
     ? profile.finalPixel
       ? FINAL_PIXEL_LIGHTING_DECLARATIONS_WGSL.replace(
@@ -943,6 +952,7 @@ ${gi ? NATIVE_GI_DIFFUSE_WGSL : ""}
 ${gi && profile.diagnostic ? NATIVE_GI_DEBUG_WGSL : ""}
 ${surfaceWeather ? nativeSurfaceWeatherWgsl() : ""}
 ${surfaceWeather ? nativeCanopyVolumeWgsl() : ""}
+${localContactShadows ? `@group(1) @binding(${NATIVE_LOCAL_CONTACT_SHADOW_BINDING}) var local_contact_shadow_mask: texture_2d_array<f32>;` : ""}
 fn native_surface_occlusion(pixel: vec2u, normal: vec3f, material_visibility: f32) -> NativeSurfaceOcclusion {
   ${
     (profile.ambientOcclusion ?? "off") === "off"
@@ -1214,6 +1224,8 @@ export function nativeSurfaceWgsl(
   const fusedSun = true;
   const directionalProduct = !!profile.finalPixel && !!profile.physicalSun && !profile.forward && !profile.bootstrap;
   const localShadows = !!profile.localShadows && !!profile.finalPixel && !profile.unlit && profile.localLights !== false;
+  const localContactShadows =
+    !!profile.localContactShadows && !!profile.finalPixel && !profile.unlit && profile.localLights !== false;
   const streamed = !["A", "B0", "B", "C"].includes(costSlice);
   if (costSlice === "Q0") {
     throw new RangeError("Q0 embedded VSM query slice is retired; use the Native Sun consumer timing");

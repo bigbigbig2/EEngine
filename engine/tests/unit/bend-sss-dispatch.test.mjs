@@ -119,7 +119,8 @@ describe("M3 Bend Studio Screen-Space Shadows Dispatch & WGSL", () => {
     const r32 = bendSssComputeWgsl("r32float");
     assert.ok(r8.includes("texture_storage_2d<r8unorm, write>"));
     assert.ok(r32.includes("texture_storage_2d<r32float, write>"));
-    assert.ok(r8.includes("workgroupUniformLoad(&lds_active_uniform)"));
+    assert.ok(r8.includes("early_out_pixel(sampling_depth0)"));
+    assert.ok(r8.includes("workgroupBarrier()"));
     assert.ok(r8.includes("sample_depth_border"));
   });
 });

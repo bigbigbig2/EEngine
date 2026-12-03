@@ -278,7 +278,19 @@ export {
   type CoverageMipLevel,
 } from "./render/foliage/GroundCover.js";
 export {
+  BEND_SSS_MAX_LOCAL_LIGHTS,
   createDefaultBendContactShadowSettings,
+  selectHeroContactShadowLights,
   type BendContactShadowSettings,
-} from "./render/foliage/BendScreenSpaceShadowsPass.js";
+  type HeroContactShadowLightCandidate,
+  type SelectedHeroContactLight,
+} from "./render/lighting/BendScreenSpaceShadowsPass.js";
+export {
+  LOCAL_EXPOSURE_GRID_X,
+  LOCAL_EXPOSURE_GRID_Y,
+  LOCAL_EXPOSURE_GRID_Z,
+  LOCAL_EXPOSURE_LOG_MIN,
+  LOCAL_EXPOSURE_LOG_SPAN,
+  LocalExposurePass,
+} from "./render/post/LocalExposurePass.js";
 export type { CookedModelImpostorBinding } from "./loaders/loadAssetRelease.js";

@@ -1,7 +1,14 @@
 import type { NativeTransparency } from "../surface/NativeTransparency.js";
 import type { OctahedralImpostorPass } from "../foliage/OctahedralImpostorPass.js";
 import type { GroundCoverPass } from "../foliage/GroundCoverPass.js";
-import type { BendScreenSpaceShadowsPass } from "../foliage/BendScreenSpaceShadowsPass.js";
+import type { BendScreenSpaceShadowsPass } from "../lighting/BendScreenSpaceShadowsPass.js";
+import { BEND_SSS_MAX_LOCAL_LIGHTS } from "../lighting/BendScreenSpaceShadowsPass.js";
+import { NATIVE_LOCAL_CONTACT_SHADOW_BINDING } from "../../shaders/native/native_surface.js";
+import {
+  LOCAL_EXPOSURE_LOG_MIN,
+  LOCAL_EXPOSURE_LOG_SPAN,
+  type LocalExposurePass
+} from "../post/LocalExposurePass.js";
 import type { DirectionalLight } from "../../light/DirectionalLight.js";
 import { nativeSurfaceDebugMode, isNativeSurfaceOverlay } from "../../debug/NativeSurfaceDebug.js";
 import { cloudEntries } from "../environment/CloudResources.js";
@@ -68,6 +75,7 @@ export type FrameProgramOwners = Readonly<{
   bendSss?: BendScreenSpaceShadowsPass;
   transparency: NativeTransparency;
   radiometry: GpuRadiometryPass;
+  localExposure?: LocalExposurePass;
   bloom: BloomPass;
   present: SurfacePresentPass;
   debug: RenderDebugViewPass;
@@ -1378,6 +1386,18 @@ function compileSceneGraph(
       } else {
         entries.push(owners.surface.neutralCanopyVolumeEntry);
       }
+      if (localBendSssMask !== undefined) {
+        entries.push({
+          binding: NATIVE_LOCAL_CONTACT_SHADOW_BINDING,
+          resource: texture(localBendSssMask).createView({
+            dimension: "2d-array",
+            baseArrayLayer: 0,
+            arrayLayerCount: BEND_SSS_MAX_LOCAL_LIGHTS
+          })
+        });
+      } else {
+        entries.push(owners.surface.neutralLocalContactShadowEntry);
+      }
       const surfaceFrame: NativeSurfaceFrame = {
         diagnostic: {
           mode: nativeSurfaceDebugMode(request.debugView),
@@ -1434,6 +1454,7 @@ function compileSceneGraph(
   let groundCoverVis: ResourceId | undefined;
   let groundCoverDepth: ResourceId | undefined;
   let bendSssMask: ResourceId | undefined;
+  let localBendSssMask: ResourceId | undefined;
   if (request.hasGroundCover && owners.groundCover !== undefined) {
     const gcOwner = owners.groundCover;
     const gcVisNode = graph.withStage("surface", "GroundCoverVisibility", () =>
@@ -1561,6 +1582,55 @@ function compileSceneGraph(
       format: bendOwner.outputFormat,
       domain: "internal-full",
       usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC
+    });
+  }
+  if (request.hasLocalBendSss && owners.bendSss !== undefined) {
+    const bendOwner = owners.bendSss;
+    const bendInputDepth = groundCoverDepth ?? result.frame.depth;
+    const localBendNode = graph.withStage("surface", "BendScreenSpaceShadows", () =>
+      graph.add("Lighting/bend local contact shadows", nativeFrame, (data, resources, context) => {
+        const frame = data.bindings;
+        const heroLights = frame.heroContactLights ?? [];
+        if (heroLights.length === 0) {
+          return;
+        }
+        const command = context.encoder as GPUCommandContext;
+        const scene = frame.view.environment.scene;
+        const cs = scene.contactShadows;
+        const texture = (id: ResourceId): GPUTexture => {
+          const value = resources.get(id) as GPUTexture & { gpu_texture?: GPUTexture };
+          return value.gpu_texture ?? value;
+        };
+        bendOwner.encodeLocalLights(command.gpu_encoder, {
+          width: request.internalWidth,
+          height: request.internalHeight,
+          viewProjection: frame.view.camera.viewProjectionMatrix,
+          cameraNear: frame.camera.near,
+          lights: heroLights,
+          depthTexture: texture(bendInputDepth),
+          outputArrayTexture: texture(localBendSssMask!),
+          settings: {
+            surfaceThickness: cs.surfaceThickness,
+            bilinearThreshold: cs.bilinearThreshold,
+            shadowContrast: cs.shadowContrast,
+            ignoreEdgePixels: cs.ignoreEdgePixels,
+            useEarlyOut: cs.useEarlyOut,
+            debugMode: cs.debugMode
+          }
+        });
+      })
+    );
+    localBendNode.read(bendInputDepth);
+    localBendNode.read(cameraBuffer);
+    localBendSssMask = localBendNode.create("Lighting/bend local contact shadow array", {
+      kind: "transient_texture",
+      dimension: "2d",
+      width: Math.max(1, Math.ceil(request.internalWidth / 2)),
+      height: Math.max(1, Math.ceil(request.internalHeight / 2)),
+      depthOrArrayLayers: BEND_SSS_MAX_LOCAL_LIGHTS,
+      format: bendOwner.outputFormat,
+      domain: "internal-half",
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
     });
   }
   if (plan.products.includes("opaque-directional")) {
@@ -1693,6 +1763,7 @@ function compileSceneGraph(
     surfaceEnvironment?.dfg,
     directionalAo,
     directional,
+    localBendSssMask,
     vsmSamplingConstants,
     vsmAtlasDepth,
     vsmContentVersion,
@@ -2556,6 +2627,24 @@ function compileSceneGraph(
       bindRadiometry
     )
   );
+  const localExposureActive =
+    request.localExposureEnabled === true && owners.localExposure !== undefined && !aoTemporalPreview;
+  const localExposureGrid = localExposureActive
+    ? graph.withStage("bloom", "localExposure", () =>
+        owners.localExposure!.addToGraph(graph, {
+          scene: reconstructedRadiance,
+          adaptedExposure: radiometry.adaptedExposure,
+          preExposure: gpuPreviousExposure,
+          width: request.outputWidth,
+          height: request.outputHeight,
+          enabled: true,
+          bindDynamic: bind("local-exposure-post", (bindings) => ({
+            settings: bindings.postProcess?.localExposure,
+            displayExposure: bindings.displayExposure ?? 1.0
+          }))
+        })
+      )
+    : null;
   const bloomActive = request.bloomEnabled && !aoTemporalPreview;
   const bloomGlow = bloomActive
     ? graph.withStage("bloom", "bloom", () =>
@@ -2664,6 +2753,7 @@ function compileSceneGraph(
       isNativeSurfaceOverlay(request.debugView) ? (debugColor ?? undefined) : undefined,
       {
         bloomGlow: fullDebugPresent ? null : bloomGlow,
+        localExposureGrid: fullDebugPresent ? null : localExposureGrid,
         bindDynamic: bind("present-post", (bindings) => {
           const post = bindings.postProcess;
           return {
@@ -2674,7 +2764,9 @@ function compileSceneGraph(
             // Anti-double-sharpening: FSR3 runs its own internal RCAS, so suppress Present RCAS when FSR3 is active.
             rcasSharpness: allowPresentRcas ? (post?.filmFinish.rcasSharpness ?? 0.2) : null,
             frameIndex: bindings.postProcessFrameIndex ?? 0,
-            localExposure: post?.localExposure
+            localExposure: post?.localExposure,
+            localExposureLogMin: LOCAL_EXPOSURE_LOG_MIN,
+            localExposureLogSpan: LOCAL_EXPOSURE_LOG_SPAN
           };
         })
       }
