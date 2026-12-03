@@ -293,31 +293,42 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   }
   let pos = fract((vec2f(id.xy) + 0.5) / vec2f(dims) + vec2f(0.16, -0.14));
 
-  // Multi-scale WickedEngine synoptic WeatherMap:
-  // Broad low-frequency synoptic decks (freq 4) + crisp mid-scale cumulus banks (freq 7)
-  // carved by blue-sky corridors so overhanging decks and horizon cloud islands coexist.
+  // Multi-scale synoptic WeatherMap (RDR2 / Horizon Nubis / Reference A1-A2 composition):
+  // STRICT INTEGER frequencies & UV multipliers only so every channel wraps 100% seamlessly across [0, 1]^2!
+  // Broad sculpted cumulus banks (freq 4 + Worley 6) + small detached fair-weather islands (Worley 11)
+  // carved by wide deep-blue sky corridors; sparse convective super-cells (p_tower, ~15-20% of clouds)
+  // drive heroic towering Congestus/Anvil peaks strictly inside dense cloud cores without walling off the sky.
+  let p_tower = cloud_remap_01(cloud_get_perlin_7_octaves(vec3f(pos, 0.23), 3.0, true), 0.86, 1.38);
   let p_macro = cloud_remap_01(cloud_get_perlin_7_octaves(vec3f(pos, 0.07), 4.0, true), 0.76, 1.24);
-  let w_mid = cloud_remap_01(cloud_get_worley_2_octaves(vec3f(pos, 0.07), 7.0, 1.0), 0.38, 0.88);
-  let p_type = cloud_remap_01(cloud_get_perlin_7_octaves(vec3f(pos, 0.31), 5.0, true), 0.78, 1.56);
+  let w_mid = cloud_remap_01(cloud_get_worley_2_octaves(vec3f(pos, 0.07), 6.0, 1.0), 0.38, 0.88);
+  let w_small = cloud_remap_01(cloud_get_worley_2_octaves(vec3f(pos, 0.43), 11.0, 2.0), 0.56, 0.94);
+  let p_type = cloud_remap_01(cloud_get_perlin_7_octaves(vec3f(pos, 0.31), 4.0, true), 0.76, 1.48);
   let p_rain = cloud_remap_01(cloud_get_perlin_7_octaves(vec3f(pos, 0.57), 4.0, true), 0.66, 1.36);
-  let p_clear = cloud_remap_01(cloud_get_perlin_7_octaves(vec3f(pos, 0.83), 4.0, true), 0.98, 1.36);
+  let p_clear = cloud_remap_01(cloud_get_perlin_7_octaves(vec3f(pos, 0.83), 3.0, true), 0.94, 1.34);
 
-  // Layer 1 coverage: broad Perlin decks modulated by Worley cumulus lobes and synoptic clearings
+  // Layer 1 coverage: preserve airy blue-sky gaps & crisp silver-lined rims
   let raw_cov = cloud_dilate_perlin_worley(p_macro, w_mid, 0.60);
-  let coverage = clamp(raw_cov - p_clear * 0.48, 0.0, 1.0);
+  let coverage = clamp(raw_cov + w_small * 0.14 - p_clear * 0.50, 0.0, 1.0);
 
-  // Layer 1 cloud type (0 = flat humilis/stratocumulus, 0.5 = billowing mediocris, 1 = towering congestus)
-  let cloud_type = p_type;
+  // Meteorologically coupled Layer 1 cloud_type:
+  // Only select dense updraft cores erupt vertically into towering Congestus/Anvil landmarks (0.8..1.0),
+  // surrounded by crisp low Humilis & mid Mediocris for strong A1/A2 silhouette contrast.
+  let core_lift = smoothstep(0.45, 0.88, coverage);
+  let cloud_type = clamp(
+    pow(p_tower, 1.35) * (0.25 + 0.72 * core_lift) + p_type * (0.16 + 0.30 * core_lift),
+    0.0,
+    1.0
+  );
 
   // Layer 1 rain / density modulation
   let rain_density = p_rain;
 
-  // Layer 2 high-altitude straight-sheared silky cirrus streaks (minimal curl to avoid wormy swirls)
-  let c_warp = cloud_curl_noise(vec3f(pos, 0.41), 3.0).xy * 0.014;
-  let c_pos = vec3f(pos + c_warp, 0.69);
-  let cirrus_streak = cloud_remap_01(cloud_get_perlin_7_octaves(vec3f(c_pos.x, c_pos.y * 4.5, c_pos.z), 3.0, true), 0.82, 1.38);
-  let cirrus_fiber = cloud_remap_01(cloud_get_perlin_5_octaves(vec3f(c_pos.x * 2.0, c_pos.y * 7.0, 0.19), 3.0, true), 0.78, 1.34);
-  let cirrus = clamp(cirrus_streak * 0.72 + cirrus_fiber * 0.28, 0.0, 1.0);
+  // Layer 2 sweeping grand-scale jet-stream ice-crystal cirrus corridors (exact integer periods -> zero seams!)
+  let c_warp = cloud_curl_noise(vec3f(pos, 0.41), 2.0).xy * 0.036;
+  let c_pos = fract(pos + c_warp);
+  let cirrus_band = cloud_remap_01(cloud_get_perlin_7_octaves(vec3f(c_pos.x, c_pos.y * 3.0, 0.69), 2.0, true), 0.78, 1.34);
+  let cirrus_fiber = cloud_remap_01(cloud_get_perlin_5_octaves(vec3f(c_pos.x, c_pos.y * 4.0, 0.19), 3.0, true), 0.78, 1.32);
+  let cirrus = clamp(cirrus_band * (0.55 + 0.55 * cirrus_fiber), 0.0, 1.0);
 
   textureStore(out_tex, vec2i(id.xy), vec4f(coverage, cloud_type, rain_density, cirrus));
 }
