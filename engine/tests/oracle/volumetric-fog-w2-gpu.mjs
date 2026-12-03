@@ -394,7 +394,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       const sunIrr = res[0].a.slice(0, 3);
       const sunDir = scene.physical_environment.snapshot().sunDirectionWorld;
       const cosTheta = -sunDir[2]; // view_dir = (0, 0, -1)
-      const phase = cpuHgDrainePhase(cosTheta, 0.65);
+      const phase = cpuHgPhase(0.65, cosTheta);
 
       let maxTransRelErr = 0;
       let maxInScatRelErr = 0;

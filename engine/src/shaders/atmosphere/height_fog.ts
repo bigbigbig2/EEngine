@@ -10,7 +10,7 @@
  * Rec.2020 & pre-exposure conversion happens once at the Resolve / OIT consumer boundary (Anchor A4).
  */
 
-export const FOG_UNIFORM_BYTES = 304;
+export const FOG_UNIFORM_BYTES = 320;
 
 export const FOG_FLAG_ENABLED = 1 << 0;
 export const FOG_FLAG_FROXEL_ENABLED = 1 << 1;
@@ -85,8 +85,10 @@ struct FogParameters {
   camera_forward_and_start: vec4f,
   // rgb: directional solar inscatter tint, w: max_opacity in [0, 1]
   inscatter_color_and_max_opacity: vec4f,
-  // x: directional solar cone exponent (0 = pure HG-Draine), y: spatial_filter_strength [0, 1], zw: reserved
+  // x: directional solar cone exponent (0 = pure atmospheric HG), y: spatial_filter_strength [0, 1], zw: reserved
   inscatter_exp_and_filter: vec4f,
+  // xyz: previous-frame camera world position (for view-ray parallax anti-comet-tail guard), w: reserved
+  prev_camera_world_and_pad: vec4f,
 };
 
 struct FogOpticalResult {
@@ -230,12 +232,14 @@ export const FOG_TYPES_AND_SAMPLING_WGSL = /* wgsl */ `
 ${HG_DRAINE_PHASE_WGSL}
 ${FOG_CORE_TYPES_WGSL}
 
-// Energy-conserving solar phase function combining HG-Draine Mie with optional
-// WickedEngine/UE5 directional solar cone exponent (integrates to 1 over the sphere).
+// Energy-conserving atmospheric fog solar phase function combining smooth Henyey-Greenstein Mie
+// (bandwidth-safe for 160x90 Froxel grids — avoids 14-micron cloud-droplet g=0.992 diffraction spikes)
+// with optional WickedEngine/UE5 directional solar cone exponent (integrates to 1 over the sphere).
 fn fog_solar_phase(cos_theta: f32, g: f32, inscatter_exp: f32, is_far_analytic: bool) -> f32 {
+  let atm_g = clamp(g, -0.92, 0.85);
   let base_phase = select(
-    fog_hg_draine_phase(cos_theta, g),
-    mix(fog_hg_phase(min(g, 0.35), cos_theta), fog_hg_draine_phase(cos_theta, g), 0.35),
+    fog_hg_phase(atm_g, cos_theta),
+    mix(fog_hg_phase(min(atm_g, 0.35), cos_theta), fog_hg_phase(atm_g, cos_theta), 0.35),
     is_far_analytic
   );
   if (inscatter_exp <= 1e-4) {

@@ -220,7 +220,7 @@ fn fog_eval_local_light(
     range_window = w * w;
   }
   let falloff = range_window / max(dist2, 0.04);
-  let phase = fog_hg_draine_phase(dot(view_dir, l_dir_to), effective_g);
+  let phase = fog_hg_phase(clamp(effective_g, -0.92, 0.85), dot(view_dir, l_dir_to));
   return scattering * l_color * (falloff * l_atten * phase);
 }`
     : "";
@@ -329,7 +329,16 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
           history = sampled_history;
           let uv_delta = length((prev_uv - center_uv) * dims_f.xy);
           let slice_delta = abs(prev_slice - center_slice) * dims_f.z;
-          motion_froxels = uv_delta * 0.55 + slice_delta * 0.85;
+          // Measure view-ray angular parallax relative to prev_camera_world so Orbit/pan around a pivot
+          // inside the Froxel frustum (where prev_uv ~= center_uv) still detects view-dependent phase motion.
+          let prev_camera_world = fog.prev_camera_world_and_pad.xyz;
+          let curr_center_vec = center_world - camera_world;
+          let prev_center_vec = center_world - prev_camera_world;
+          let curr_center_dir = curr_center_vec / max(length(curr_center_vec), 1e-4);
+          let prev_center_dir = prev_center_vec / max(length(prev_center_vec), 1e-4);
+          let parallax_rad = length(curr_center_dir - prev_center_dir);
+          let angular_froxels = parallax_rad * (dims_f.x * 0.65);
+          motion_froxels = uv_delta * 0.55 + slice_delta * 0.85 + angular_froxels * 1.1;
           reproject_amount = clamp(temporal_blend, 0.0, 0.95);
         }
       }
@@ -515,11 +524,11 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     let vel_decay = exp(-min(motion_froxels, 5.0) * 0.72);
     let curr_luma = max(current.r, max(current.g, current.b));
     let hist_luma = max(history.r, max(history.g, history.b));
-    let max_ratio = mix(4.0, 1.35, motion_t);
+    let max_ratio = mix(3.2, 1.15, motion_t);
     let min_ratio = mix(0.25, 0.72, motion_t);
     var clamped_hist = history;
     if (hist_luma > 1e-6) {
-      let upper = curr_luma * max_ratio + mix(0.015, 0.002, motion_t);
+      let upper = curr_luma * max_ratio + mix(0.012, 0.001, motion_t);
       let lower = curr_luma * min_ratio;
       let target_luma = clamp(hist_luma, lower, upper);
       clamped_hist = vec4f(history.rgb * (target_luma / hist_luma), history.a);

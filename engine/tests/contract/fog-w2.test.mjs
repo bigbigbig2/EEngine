@@ -251,7 +251,7 @@ test("SceneVolumetrics validates dual-layer height fog, Froxel tiers, and indepe
 });
 
 test("FogView respects exact 3-tier VRAM footprints and guarantees 0 VRAM when disabled", async () => {
-  assert.equal(FOG_UNIFORM_BYTES, 304);
+  assert.equal(FOG_UNIFORM_BYTES, 320);
   assert.equal(LIGHT_SHAFTS_UNIFORM_BYTES, 48);
 
   // Exact VRAM footprints for 3 × rgba16float 3D volumes (scatterA, scatterB, integrated):
@@ -309,6 +309,7 @@ test("FogView respects exact 3-tier VRAM footprints and guarantees 0 VRAM when d
     invViewProj: new Float32Array(16),
     prevViewProj: new Float32Array(16),
     cameraWorld: [1, 2, 3],
+    prevCameraWorld: [4, 5, 6],
     cameraForward: [0, 0, -1],
     startDistance: 12.5,
     froxelNear: 0.5,
@@ -337,7 +338,7 @@ test("FogView respects exact 3-tier VRAM footprints and guarantees 0 VRAM when d
     inscatterExponent: 4.0,
     spatialFilterStrength: 1.0,
   });
-  assert.equal(packed.byteLength, 304);
+  assert.equal(packed.byteLength, 320);
   const f32 = new Float32Array(packed);
   assert.equal(f32[66], -1);
   assert.equal(f32[67], 12.5);
@@ -345,6 +346,9 @@ test("FogView respects exact 3-tier VRAM footprints and guarantees 0 VRAM when d
   assert.ok(Math.abs(f32[71] - 0.65) < 1e-6);
   assert.equal(f32[72], 4.0);
   assert.equal(f32[73], 1.0);
+  assert.equal(f32[76], 4.0);
+  assert.equal(f32[77], 5.0);
+  assert.equal(f32[78], 6.0);
 
   fogView.destroy();
   shafts.destroy();
@@ -403,6 +407,7 @@ test("W2-R faithful Godot 4 + WickedEngine shader provenance and anti-shortcut m
   assert.match(injectWgsl, /reproject_amount/, "Must use reprojection-first conditional jitter");
   assert.match(injectWgsl, /local_light_cluster\(/, "Must use 3D clustered LocalLightWork lookup");
   assert.match(injectWgsl, /local_light_lookup/, "Must read LocalLightLookup cluster table");
+  assert.match(injectWgsl, /prev_camera_world_and_pad/, "Must compute view-ray parallax against previous camera world position");
   assert.doesNotMatch(injectWgsl, /43758\.5453/, "Must not use legacy sin-dot pseudo-random jitter");
   assert.doesNotMatch(injectWgsl, /min\(fog\.control_and_counts\.w,\s*64u\)/, "Must not cap local lights at 64");
 

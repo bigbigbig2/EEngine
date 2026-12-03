@@ -317,7 +317,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       let far_celestial = (atmosphere_solar_luminance(environment.sun_irradiance) * disk + moon_disk) * sky.transmittance;
       let celestial_vis = select(cloud_trans, cloud_celestial_visibility(id.xy, size, jitter_px), need_quad);
       var solar_aureole = vec3f(0.0);
-      if (environment.solar_disabled == 0u && dot(direction, sun) > 0.80) {
+      if (environment.solar_disabled == 0u && dot(direction, sun) > 0.96) {
         let sun_dir_irr = atmosphere_sun_direct_irradiance(origin, environment, transmittance, lut_sampler);
         solar_aureole = atmosphere_solar_aureole_radiance(
           direction,
@@ -329,7 +329,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       }
       let stars = atmosphere_starfield_radiance(direction, environment.star_intensity, sky.transmittance * cloud_trans, settings.w);
       sky_radiance = cloud_rgb * environment.sky_luminance_scale +
-        cloud_trans * ((sky.luminance + solar_aureole) * environment.sky_luminance_scale) +
+        cloud_trans * (sky.luminance * environment.sky_luminance_scale + solar_aureole) +
         celestial_vis * far_celestial +
         stars;
           `
@@ -375,7 +375,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         );
       }
       var solar_aureole = vec3f(0.0);
-      if (environment.solar_disabled == 0u && dot(direction, sun) > 0.80) {
+      if (environment.solar_disabled == 0u && dot(direction, sun) > 0.96) {
         let sun_dir_irr = atmosphere_sun_direct_irradiance(origin, environment, transmittance, lut_sampler);
         solar_aureole = atmosphere_solar_aureole_radiance(
           direction,
@@ -386,7 +386,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         );
       }
       let stars = atmosphere_starfield_radiance(direction, environment.star_intensity, sky.transmittance, settings.w);
-      sky_radiance = (sky.luminance + solar_aureole) * environment.sky_luminance_scale +
+      sky_radiance = sky.luminance * environment.sky_luminance_scale + solar_aureole +
         (atmosphere_solar_luminance(environment.sun_irradiance) * disk + moon_disk) * sky.transmittance +
         stars;
           `
@@ -644,7 +644,15 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 `
       : ""
   }
-  textureStore(output, pixel, vec4f(result, color.a));
+  // Preserve solar chromaticity while keeping rgba16float output well inside FSR3 inverse_tonemap
+  // headroom (<= 4096 = +12 EV above white, far below f16 max 65504 and FSR3 1/0.000061 = 16393)
+  // so extreme physical solar disk radiance never overflows f16 or rings in YCoCg Lanczos2.
+  var out_rgb = max(result, vec3f(0.0));
+  let peak_out = max(out_rgb.r, max(out_rgb.g, out_rgb.b));
+  if (peak_out > 4096.0) {
+    out_rgb *= 4096.0 / peak_out;
+  }
+  textureStore(output, pixel, vec4f(out_rgb, color.a));
 }
 `;
   if (diagnostic && clouds) {

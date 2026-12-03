@@ -114,7 +114,9 @@ export class FogView {
   private historyValid = false;
   private frameIndex = 0;
   private prevViewProj = new Float32Array(16);
+  private prevCameraWorld: [number, number, number] = [0, 0, 0];
   private stagedViewProj: Float32Array | null = null;
+  private stagedCameraWorld: readonly [number, number, number] | null = null;
   private stagedFroxelEncoded = false;
   private destroyed = false;
 
@@ -432,6 +434,7 @@ export class FogView {
       invViewProj,
       prevViewProj: this.historyValid ? this.prevViewProj : viewProj,
       cameraWorld,
+      prevCameraWorld: this.historyValid ? this.prevCameraWorld : cameraWorld,
       cameraForward,
       startDistance: height.startDistance,
       froxelNear: height.froxelNear,
@@ -463,6 +466,7 @@ export class FogView {
     command.writeBuffer(this.parametersBuffer, 0, uniformData, 0, uniformData.byteLength);
 
     this.stagedViewProj = viewProj;
+    this.stagedCameraWorld = cameraWorld;
     this.stagedFroxelEncoded = false;
 
     const bytes = activeSet?.bytes ?? 0;
@@ -615,6 +619,12 @@ export class FogView {
       this.prevViewProj.set(this.stagedViewProj);
       this.stagedViewProj = null;
     }
+    if (this.stagedCameraWorld !== null) {
+      this.prevCameraWorld[0] = this.stagedCameraWorld[0];
+      this.prevCameraWorld[1] = this.stagedCameraWorld[1];
+      this.prevCameraWorld[2] = this.stagedCameraWorld[2];
+      this.stagedCameraWorld = null;
+    }
     this.stagedFroxelEncoded = false;
 
     if (this.retiredSets.length > 0) {
@@ -635,6 +645,7 @@ export class FogView {
   /** Aborts staged frame without flipping temporal ping-pong or polluting prior view-projection. */
   abort(): void {
     this.stagedViewProj = null;
+    this.stagedCameraWorld = null;
     this.stagedFroxelEncoded = false;
   }
 
@@ -686,6 +697,7 @@ interface PackFogUniformInput {
   readonly invViewProj: Float32Array;
   readonly prevViewProj: Float32Array;
   readonly cameraWorld: readonly [number, number, number];
+  readonly prevCameraWorld?: readonly [number, number, number];
   readonly cameraForward?: readonly [number, number, number];
   readonly startDistance?: number;
   readonly froxelNear: number;
@@ -792,6 +804,13 @@ export function packFogParameters(input: PackFogUniformInput): ArrayBuffer {
   f32[73] = input.spatialFilterStrength ?? 0;
   f32[74] = 0;
   f32[75] = 0;
+
+  // 304..319: prev_camera_world_and_pad
+  const prevCam = input.prevCameraWorld ?? input.cameraWorld;
+  f32[76] = prevCam[0];
+  f32[77] = prevCam[1];
+  f32[78] = prevCam[2];
+  f32[79] = 0;
   return buffer;
 }
 
