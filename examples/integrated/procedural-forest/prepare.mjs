@@ -14,11 +14,12 @@
  *            anti-overlap) -> synthesize 2K 5-layer terrain splat + 1K blended normal + brook water
  *            ribbon + curated CC0 hero tree/boulder/log GLB.
  *   Stage B: Native EEngine offline cook (`OEGPACK V5` + Resident BC7/BC5/R8 AssetRelease).
- *   Stage C: Headless Chrome WebGPU bake of 10 unified whole-tree `6x6 @ 128px` (768x768)
- *            Octahedral Impostors (`ImpostorProxyFollower` + shared union bounding sphere).
+ *   Stage C: Headless Chrome WebGPU bake of 12 unified whole-tree `8x8 @ 128px` (1024x1024, 64 views)
+ *            Octahedral Impostors (`ImpostorProxyFollower` + shared union bounding sphere +
+ *            64-ray multi-view Canopy AO / SkyVis / Normal Spread + `16³` 3D Canopy Volume).
  *   Stage D: Channel B GroundCover offline pack (257x257 heightfield, 512x512 WickedEngine pow8
  *            4-channel ecological density map, 512x512 terrain splat root albedoMap, live browser
- *            re-scatter region/spline/shade fields, and 8 CC0 3D PBR meshes with Castano mip chains).
+ *            re-scatter region/spline/shade fields, and 11 CC0 3D PBR meshes with Castano mip chains).
  */
 
 import assert from "node:assert/strict";
@@ -33,6 +34,7 @@ import { gzipSync } from "node:zlib";
 import { cookOfflineScene } from "../../../engine/tools/cook-offline-scene.mjs";
 import { publishScenePackage } from "../../../engine/tools/extreme-web-asset/scene-package.mjs";
 import { verifyAssetRelease } from "../../../engine/tools/offline-release-verifier.mjs";
+import { loadVerdantWoodlandAssets } from "./verdant-woodland-loader.mjs";
 import {
   buildCanopyShadeField,
   clamp,
@@ -50,6 +52,9 @@ const root = resolve(here, "../../..");
 const srcAssetDir = process.env.VEGETATION_FOREST_PACK_DIR
   ? resolve(process.env.VEGETATION_FOREST_PACK_DIR)
   : resolve(root, ".local/assets/vegetation-forest");
+const verdantDir = process.env.VERDANT_WOODLAND_DIR
+  ? resolve(process.env.VERDANT_WOODLAND_DIR)
+  : resolve(root, ".local/assets/verdant-woodland");
 const DEFAULT_TEXTURE_SOURCE_DIR =
   "D:/data/opensourceModel/forest/pipeline-2026-11-14/forest-cook-source-v2";
 const texImagesDir = process.env.VEGETATION_FOREST_TEX_DIR
@@ -162,7 +167,7 @@ function bleedRgbaOverAlpha(rgba, width, height, alphaThreshold = 14, passes = 1
 async function decodeRgbaResized(relUri, size, { isSrgb = true } = {}) {
   const inPack = join(srcAssetDir, relUri);
   const fileName = relUri.split(/[\\/]/).pop();
-  const fullPath = existsSync(inPack) ? inPack : join(texImagesDir, fileName);
+  const fullPath = existsSync(relUri) ? relUri : existsSync(inPack) ? inPack : join(texImagesDir, fileName);
   let pipe = sharp(fullPath).ensureAlpha();
   if (size) {
     pipe = pipe.resize(size, size, {
@@ -447,35 +452,35 @@ async function buildProceduralTerrainMaps(manifest, terrain, canopyShade, albedo
         0.09 * Math.sin(u * 27.0 + Math.cos(v * 21.0) * 1.4) +
         0.06 * Math.cos(v * 37.0 - u * 17.0);
 
-      // Region 0 (Meadow Grass Turf): deep natural woodland moss-green ground hiding grass roots seamlessly
-      const meadowR = (alb1[to] * 0.65 + alb0[to] * 0.35) * 0.56;
-      const meadowG = (alb1[to + 1] * 0.65 + alb0[to + 1] * 0.35) * 0.80;
-      const meadowB = (alb1[to + 2] * 0.65 + alb0[to + 2] * 0.35) * 0.42;
+      // Region 0 (Meadow Grass Turf): deep lush temperate meadow moss-green ground hiding grass roots seamlessly
+      const meadowR = (alb1[to] * 0.68 + alb0[to] * 0.32) * 0.50;
+      const meadowG = (alb1[to + 1] * 0.68 + alb0[to + 1] * 0.32) * 0.84;
+      const meadowB = (alb1[to + 2] * 0.68 + alb0[to + 2] * 0.32) * 0.38;
 
       // Region 1 (Steep Earthy/Rocky Bank): rich dark loamy soil + stone grit
-      const slopeR = alb2[to] * 0.66;
-      const slopeG = alb2[to + 1] * 0.60;
-      const slopeB = alb2[to + 2] * 0.50;
+      const slopeR = alb2[to] * 0.62;
+      const slopeG = alb2[to + 1] * 0.58;
+      const slopeB = alb2[to + 2] * 0.46;
 
-      // Region 2 (Low Alt Brook Bank): deep damp mossy dark earth
-      const lowR = alb1[to] * 0.44;
-      const lowG = alb1[to + 1] * 0.62;
-      const lowB = alb1[to + 2] * 0.36;
+      // Region 2 (Low Alt Brook Bank): deep damp emerald mossy dark earth
+      const lowR = alb1[to] * 0.38;
+      const lowG = alb1[to + 1] * 0.66;
+      const lowB = alb1[to + 2] * 0.32;
 
-      // Region 3 (High Alt Conifer Ridge): rich dark pine-needle humus + mossy understory
-      const highR = (alb0[to] * 0.62 + alb1[to] * 0.38) * 0.62;
-      const highG = (alb0[to + 1] * 0.62 + alb1[to + 1] * 0.38) * 0.66;
-      const highB = (alb0[to + 2] * 0.62 + alb1[to + 2] * 0.38) * 0.44;
+      // Region 3 (High Alt Woodland Ridge): rich dark forest humus + lush mossy understory
+      const highR = (alb0[to] * 0.55 + alb1[to] * 0.45) * 0.54;
+      const highG = (alb0[to + 1] * 0.55 + alb1[to + 1] * 0.45) * 0.70;
+      const highB = (alb0[to + 2] * 0.55 + alb1[to + 2] * 0.45) * 0.40;
 
       let cr = meadowR * r[0] + slopeR * r[1] + lowR * r[2] + highR * r[3];
       let cg = meadowG * r[0] + slopeG * r[1] + lowG * r[2] + highG * r[3];
       let cb = meadowB * r[0] + slopeB * r[1] + lowB * r[2] + highB * r[3];
 
-      // Deep conifer grove floor shifts toward rich brown pine-needle humus
+      // Deep shaded broadleaf & conifer grove floor shifts toward damp leaf-mold & emerald moss
       const groveFloor = smoothstep(0.24, 0.85, shade) * (1 - trail);
-      cr = lerp(cr, alb0[to] * 0.62, groveFloor * 0.52);
-      cg = lerp(cg, alb0[to + 1] * 0.54, groveFloor * 0.52);
-      cb = lerp(cb, alb0[to + 2] * 0.40, groveFloor * 0.52);
+      cr = lerp(cr, (alb0[to] * 0.62 + alb1[to] * 0.38) * 0.50, groveFloor * 0.50);
+      cg = lerp(cg, (alb0[to + 1] * 0.62 + alb1[to + 1] * 0.38) * 0.58, groveFloor * 0.50);
+      cb = lerp(cb, (alb0[to + 2] * 0.62 + alb1[to + 2] * 0.38) * 0.36, groveFloor * 0.50);
 
       // Damp brook bed darkening
       if (brook > 0.01) {
@@ -739,12 +744,14 @@ async function main() {
   ]);
 
   const manifest = JSON.parse(await readFile(join(srcAssetDir, "scene-manifest.json"), "utf8"));
-  const [geomBufRaw, gcMeshBufRaw] = await Promise.all([
+  const [geomBufRaw, gcMeshBufRaw, verdant] = await Promise.all([
     readFile(join(srcAssetDir, "geometries.bin")),
-    readFile(join(srcAssetDir, "ground-cover-meshes.bin"))
+    readFile(join(srcAssetDir, "ground-cover-meshes.bin")),
+    loadVerdantWoodlandAssets(verdantDir)
   ]);
   const geomBuf = geomBufRaw.buffer.slice(geomBufRaw.byteOffset, geomBufRaw.byteOffset + geomBufRaw.byteLength);
   const gcMeshBuf = gcMeshBufRaw.buffer.slice(gcMeshBufRaw.byteOffset, gcMeshBufRaw.byteOffset + gcMeshBufRaw.byteLength);
+  const allMaterialsInfo = { ...manifest.materials, ...verdant.materials };
 
   // =========================================================================
   // STAGE A: WickedEngine Procedural Terrain + Spline Trail/Brook + Grove Scatter
@@ -819,19 +826,35 @@ async function main() {
     z: heroTrailPt.z - heroTrailPt.tx * 10.5
   };
 
-  // Curated, game-engine-budgeted CC0 species set (10 whole-tree species + 4 mossy boulders + 3 fallen logs)
+  // Curated cohesive 4-story mixed broadleaf-conifer CC0 woodland (12 whole-tree & shrub species + 4 mossy boulders + 3 fallen logs):
+  // - 4 hero broadleaf canopy species (`jacaranda_giant`, `broadleaf_oak_01`, `broadleaf_oak_02`, `woodland_beech_01`)
+  // - 5 dense mid-story woodland shrubs (`searsia_shrub_a/b/c`, `thicket_bush_a/b`)
+  // - 3 darkest full-crown evergreen fir accents (`silver_fir_01`, `silver_fir_03`, `fir_sapling_medium_a`)
   const protoByName = new Map(manifest.prototypes.map((p) => [p.name, p]));
+  for (const sp of verdant.treeSpecies) {
+    protoByName.set(sp.trunkName, {
+      name: sp.trunkName,
+      material: sp.trunkMat,
+      isFoliage: false,
+      inlineMesh: sp.trunk
+    });
+    protoByName.set(sp.canopyName, {
+      name: sp.canopyName,
+      material: sp.canopyMat,
+      isFoliage: true,
+      inlineMesh: sp.canopy
+    });
+  }
   const selectedTreeSpecies = [
-    { name: "silver_fir_01", trunk: "silver_fir_01_trunk", canopy: "silver_fir_01_canopy", tier: "mature" },
-    { name: "silver_fir_03", trunk: "silver_fir_03_trunk", canopy: "silver_fir_03_canopy", tier: "mature" },
-    { name: "silver_fir_05", trunk: "silver_fir_05_trunk", canopy: "silver_fir_05_canopy", tier: "mature" },
-    { name: "pine_01", trunk: "pine_01_trunk", canopy: "pine_01_canopy", tier: "mature" },
-    { name: "pine_03", trunk: "pine_03_trunk", canopy: "pine_03_canopy", tier: "mature" },
-    { name: "fir_sapling_medium_a", trunk: "fir_sapling_medium_a_trunk", canopy: "fir_sapling_medium_a_canopy", tier: "medium" },
-    { name: "fir_sapling_medium_b", trunk: "fir_sapling_medium_b_trunk", canopy: "fir_sapling_medium_b_canopy", tier: "medium" },
-    { name: "pine_sapling_medium_a", trunk: "pine_sapling_medium_a_trunk", canopy: "pine_sapling_medium_a_canopy", tier: "medium" },
-    { name: "fir_sapling_small_01", trunk: "fir_sapling_small_01_branches", canopy: "fir_sapling_small_01_canopy", tier: "small" },
-    { name: "pine_sapling_small_a", trunk: "pine_sapling_small_a_branches", canopy: "pine_sapling_small_a_canopy", tier: "small" }
+    ...verdant.treeSpecies.map((sp) => ({
+      name: sp.speciesName,
+      trunk: sp.trunkName,
+      canopy: sp.canopyName,
+      tier: sp.tier
+    })),
+    { name: "silver_fir_01", trunk: "silver_fir_01_trunk", canopy: "silver_fir_01_canopy", tier: "conifer" },
+    { name: "silver_fir_03", trunk: "silver_fir_03_trunk", canopy: "silver_fir_03_canopy", tier: "conifer" },
+    { name: "fir_sapling_medium_a", trunk: "fir_sapling_medium_a_trunk", canopy: "fir_sapling_medium_a_canopy", tier: "shrub" }
   ];
   const selectedRockNames = [
     "rock_moss_set_01_a_lod1",
@@ -844,98 +867,106 @@ async function main() {
   // Run WickedEngine `ComputePropPlacements` with elliptical grove clumping + spatial-hash spacing!
   const clearings = [
     // Open sunlit grass meadow directly beside the hero trail stretch (like wicked_steam_0.jpg!)
-    { x: meadowClearingPt.x, z: meadowClearingPt.z, radius: 14.0, excludeKinds: ["mature_tree", "sapling"] },
+    { x: meadowClearingPt.x, z: meadowClearingPt.z, radius: 13.5, excludeKinds: ["mature_tree", "sapling"] },
     // Keep hero trail lookout corridor open for crisp sightline
     { x: heroTrailPt.x, z: heroTrailPt.z, radius: 7.5, excludeKinds: ["mature_tree", "sapling", "rock"] }
   ];
 
   const propRules = [
-    // 1. Mature conifer groves (elliptical WickedEngine clumping framing sunlit trail & meadow — rich full-crown firs & pines)
+    // 1. Emergent Giant Broadleaf Canopy (tall, majestic overarching crowns framing groves & distant horizons)
     {
-      name: "mature_conifer_groves",
+      name: "emergent_broadleaf_canopy",
       kind: "mature_tree",
-      species: ["silver_fir_01", "silver_fir_03", "silver_fir_05", "silver_fir_01", "pine_01", "pine_03"],
+      species: ["jacaranda_giant", "broadleaf_oak_01", "jacaranda_giant"],
+      seed: WORLD_SEED + 83,
+      density: 220,
+      region: 0,
+      allowAnyRegion: true,
+      regionPower: 0.34,
+      clumping: 0.34,
+      clumpSpacing: 44,
+      minSize: 0.78,
+      maxSize: 1.12,
+      minYOffset: -0.26,
+      maxYOffset: -0.08,
+      minSpacing: 5.8,
+      collisionMask: 1,
+      splineClearanceMultiplier: 1.52,
+      chanceThreshold: 0.22,
+      minSlopeCos: 0.74
+    },
+    // 2. Main Broadleaf Woodland Groves (dense oak & beech mid-upper canopy creating sculptural green mass)
+    {
+      name: "mid_broadleaf_groves",
+      kind: "mature_tree",
+      species: ["broadleaf_oak_01", "broadleaf_oak_02", "woodland_beech_01", "broadleaf_oak_01", "woodland_beech_01"],
       seed: WORLD_SEED + 101,
-      density: 620,
+      density: 540,
       region: 0,
       allowAnyRegion: true,
       regionPower: 0.36,
       clumping: 0.36,
-      clumpSpacing: 38,
-      minSize: 0.84,
-      maxSize: 1.32,
+      clumpSpacing: 36,
+      minSize: 0.85,
+      maxSize: 1.24,
       minYOffset: -0.24,
       maxYOffset: -0.06,
-      minSpacing: 2.55,
+      minSpacing: 3.4,
       collisionMask: 1,
       splineClearanceMultiplier: 1.32,
-      chanceThreshold: 0.20,
-      minSlopeCos: 0.72
+      chanceThreshold: 0.19,
+      minSlopeCos: 0.70
     },
-    // 2. Ridge-top & rim-hill dense pine & fir canopy (creates lush forested horizon all around!)
+    // 3. Dark-Emerald Conifer Accents (deep cool vertical evergreen silhouettes along ridges & mixed groves)
     {
-      name: "ridge_canopy_belt",
+      name: "emerald_conifer_accents",
       kind: "mature_tree",
-      species: ["silver_fir_01", "silver_fir_05", "pine_01", "pine_03"],
+      species: ["silver_fir_01", "silver_fir_03", "silver_fir_01"],
       seed: WORLD_SEED + 211,
-      density: 360,
+      density: 340,
       region: 3,
-      regionPower: 0.36,
-      clumping: 0.22,
-      clumpSpacing: 42,
+      allowAnyRegion: true,
+      regionPower: 0.28,
+      clumping: 0.26,
+      clumpSpacing: 40,
       minSize: 0.88,
-      maxSize: 1.36,
+      maxSize: 1.28,
       minYOffset: -0.26,
       maxYOffset: -0.06,
-      minSpacing: 2.75,
+      minSpacing: 3.2,
       collisionMask: 1,
-      splineClearanceMultiplier: 1.25,
-      chanceThreshold: 0.16,
+      splineClearanceMultiplier: 1.28,
+      chanceThreshold: 0.18,
       minSlopeCos: 0.68
     },
-    // 3. Medium forest-edge & understory saplings (low full branches framing trail & clearings!)
+    // 4. Lush Mid-Story Woodland Understory Shrubs & Thickets (fills lower-canopy gap under mature trees!)
     {
-      name: "medium_saplings",
+      name: "woodland_understory_shrubs",
       kind: "sapling",
-      species: ["fir_sapling_medium_a", "fir_sapling_medium_b", "fir_sapling_medium_a", "pine_sapling_medium_a"],
+      species: [
+        "searsia_shrub_a",
+        "searsia_shrub_b",
+        "searsia_shrub_c",
+        "thicket_bush_a",
+        "thicket_bush_b",
+        "fir_sapling_medium_a"
+      ],
       seed: WORLD_SEED + 307,
-      density: 260,
+      density: 580,
       region: 0,
       allowAnyRegion: true,
-      regionPower: 0.44,
+      regionPower: 0.42,
       clumping: 0.40,
-      clumpSpacing: 26,
-      minSize: 0.85,
-      maxSize: 1.32,
+      clumpSpacing: 22,
+      minSize: 0.82,
+      maxSize: 1.28,
       minYOffset: -0.14,
       maxYOffset: -0.02,
-      minSpacing: 2.0,
-      collisionMask: 1,
-      splineClearanceMultiplier: 1.22,
-      chanceThreshold: 0.24,
-      minSlopeCos: 0.72
-    },
-    // 4. Small sunlit meadow-border saplings
-    {
-      name: "small_saplings",
-      kind: "sapling",
-      species: ["fir_sapling_small_01", "pine_sapling_small_a"],
-      seed: WORLD_SEED + 409,
-      density: 190,
-      region: 0,
-      allowAnyRegion: true,
-      regionPower: 0.45,
-      clumping: 0.44,
-      clumpSpacing: 20,
-      minSize: 0.88,
-      maxSize: 1.40,
-      minYOffset: -0.10,
-      maxYOffset: 0.0,
-      minSpacing: 1.6,
+      minSpacing: 1.85,
       collisionMask: 2,
-      splineClearanceMultiplier: 1.15,
-      chanceThreshold: 0.26,
-      minSlopeCos: 0.72
+      splineClearanceMultiplier: 1.18,
+      chanceThreshold: 0.20,
+      minSlopeCos: 0.70
     },
     // 5. Bold mossy boulders on steep embankments & woodland slopes (ZERO tiny pebbles!)
     {
@@ -1106,13 +1137,14 @@ async function main() {
     seenMats.add(p.material);
     const matName = p.material;
     const isFoliage = Boolean(p.isFoliage);
-    const info = manifest.materials[matName];
+    const info = allMaterialsInfo[matName];
     const isHero =
       isFoliage ||
       matName.startsWith("pine_trunk") ||
       matName.startsWith("fir_trunk") ||
       matName.startsWith("pine_bark") ||
-      matName.startsWith("fir_bark");
+      matName.startsWith("fir_bark") ||
+      matName.endsWith("_wood");
     const albedoSize = isHero ? 1024 : 512;
 
     let baseColorTexIndex;
@@ -1141,12 +1173,18 @@ async function main() {
       normalFile = added.fileName;
     }
 
-    const baseColorFactor = isFoliage
-      ? matName === "fir_twig"
-        ? [0.38, 0.46, 0.28, 1]
-        : [0.68, 0.74, 0.56, 1]
-      : [1, 1, 1, 1];
-    const roughnessFactor = isFoliage ? 0.78 : matName.startsWith("rock_moss") ? 0.78 : 0.88;
+    const baseColorFactor = info?.baseColorFactor
+      ? info.baseColorFactor
+      : isFoliage
+        ? matName === "fir_twig"
+          ? [0.58, 0.78, 0.44, 1]
+          : [0.76, 0.88, 0.62, 1]
+        : [1, 1, 1, 1];
+    const roughnessFactor =
+      info?.roughnessFactor ??
+      (isFoliage ? 0.44 : matName.startsWith("rock_moss") ? 0.78 : 0.88);
+    const alphaCutoff = info?.alphaCutoff ?? 0.28;
+    const translucencyWeight = info?.translucencyWeight ?? 0.58;
 
     const matIdx = materials.length;
     materials.push({
@@ -1159,11 +1197,30 @@ async function main() {
       },
       ...(normalTexIndex !== undefined ? { normalTexture: { index: normalTexIndex } } : {}),
       doubleSided: isFoliage,
-      ...(isFoliage ? { alphaMode: "MASK", alphaCutoff: 0.28 } : { alphaMode: "OPAQUE" })
+      ...(isFoliage
+        ? {
+            alphaMode: "MASK",
+            alphaCutoff,
+            extras: {
+              eengineFoliage: {
+                preserveCoverage: true,
+                translucencyWeight
+              }
+            }
+          }
+        : { alphaMode: "OPAQUE" })
     });
     gltfMaterialIndexByName.set(matName, matIdx);
     gltfMaterialNames.push(matName);
-    preparedMaterialFiles[matName] = { albedoFile, normalFile, isFoliage, baseColorFactor, roughnessFactor };
+    preparedMaterialFiles[matName] = {
+      albedoFile,
+      normalFile,
+      isFoliage,
+      baseColorFactor,
+      roughnessFactor,
+      alphaCutoff,
+      translucencyWeight
+    };
   }
 
   // Terrain material (`main_terrain`)
@@ -1256,14 +1313,14 @@ async function main() {
     return meshIdx;
   };
 
-  // Add curated prototype meshes
+  // Add curated prototype meshes (supports both inline verdant broadleaf/shrub geometry and manifest pack buffers)
   const meshIdxByProtoName = new Map();
   let totalUniqueTriangles = 0;
   for (const p of usedProtos) {
-    const pos = new Float32Array(geomBuf, p.posOff, p.posBytes / 4);
-    const norm = new Float32Array(geomBuf, p.normOff, p.normBytes / 4);
-    const uv = new Float32Array(geomBuf, p.uvOff, p.uvBytes / 4);
-    const idx = new Uint32Array(geomBuf, p.idxOff, p.idxBytes / 4);
+    const pos = p.inlineMesh ? p.inlineMesh.pos : new Float32Array(geomBuf, p.posOff, p.posBytes / 4);
+    const norm = p.inlineMesh ? p.inlineMesh.norm : new Float32Array(geomBuf, p.normOff, p.normBytes / 4);
+    const uv = p.inlineMesh ? p.inlineMesh.uv : new Float32Array(geomBuf, p.uvOff, p.uvBytes / 4);
+    const idx = p.inlineMesh ? p.inlineMesh.idx : new Uint32Array(geomBuf, p.idxOff, p.idxBytes / 4);
     const mi = addMeshPrimitive(p.name, pos, norm, uv, idx, gltfMaterialIndexByName.get(p.material));
     meshIdxByProtoName.set(p.name, mi);
     totalUniqueTriangles += idx.length / 3;
@@ -1419,14 +1476,15 @@ async function main() {
     await cookOfflineScene({
       input: glbPath,
       output: cookOutDir,
-      workers: 4,
+      workers: 2,
+      prepareConcurrency: 2,
+      cookThreads: 4,
       tiled: false,
       cookMode: "fixed",
-      geometryBudgets: {
-        assemblyBaseBytes: 1280 * 1024 * 1024,
-        memoryLimit: 4096 * 1024 * 1024,
-        assemblyMemoryBudget: 4096 * 1024 * 1024
-      }
+      assemblyBaseBytes: 1280 * 1024 * 1024,
+      domainCapacityBytes: 1536 * 1024 * 1024,
+      memoryLimit: 4096 * 1024 * 1024,
+      assemblyMemoryBudget: 4096 * 1024 * 1024
     });
   } else {
     console.log("[prepare:procedural-forest] Stage B: Reusing existing scene cook (--skip-scene-cook).");
@@ -1451,7 +1509,7 @@ async function main() {
   const foliageMaterialIndices = [];
   for (let slot = 0; slot < liveMaterials.length; slot++) {
     const matName = gltfMaterialNames[liveMaterials[slot]];
-    if (matName === "fir_twig" || matName === "pine_twig") foliageMaterialIndices.push(slot);
+    if (preparedMaterialFiles[matName]?.isFoliage === true) foliageMaterialIndices.push(slot);
   }
 
   const meshToModelIndex = new Map();
@@ -1476,8 +1534,9 @@ async function main() {
   );
 
   // =========================================================================
-  // STAGE C: Offline Headless Chrome WebGPU Bake of 10 Unified Whole-Tree
-  //          Octahedral Impostors (6x6 @ 128px = 768x768)
+  // STAGE C: Offline Headless Chrome WebGPU Bake of 12 Unified Whole-Tree
+  //          Octahedral Impostors (8x8 @ 128px = 1024x1024, 64 views,
+  //          64-ray Canopy AO + SkyVis + Normal Spread + 16³ 3D Canopy Volume)
   // =========================================================================
   const tStageC = performance.now();
   let bakedImpostorMeta;
@@ -1487,7 +1546,7 @@ async function main() {
     !existsSync(join(cookedDir, "impostors-atlas.bin.gz"))
   ) {
     console.log(
-      `[prepare:procedural-forest] Stage C: Baking ${selectedTreeSpecies.length} unified whole-tree impostors (6x6 @ 128px) offline on WebGPU...`
+      `[prepare:procedural-forest] Stage C: Baking ${selectedTreeSpecies.length} unified whole-tree impostors (8x8 @ 128px, 64-ray AO + 16³ volume) offline on WebGPU...`
     );
     const { createServer } = await import(
       pathToFileURL(resolve(root, "validation/node_modules/vite/dist/node/index.js")).href
@@ -1496,40 +1555,59 @@ async function main() {
       pathToFileURL(resolve(root, "validation/node_modules/playwright-core/index.mjs")).href
     );
 
-    const gridSize = 6;
+    const gridSize = 8;
     const cellSize = 128;
     const atlasSize = gridSize * cellSize;
     const planeBytes = atlasSize * atlasSize * 4;
+    const canopyVolumeBytes = 16 * 16 * 16 * 2; // 2048 u32 words = 8192 bytes per species
+    const expectedUploadBytes = planeBytes * 4 + canopyVolumeBytes;
     const layerBuffers = new Array(selectedTreeSpecies.length);
     const layerMetas = new Array(selectedTreeSpecies.length);
 
-    const packSub = (p) => ({
-      name: p.name,
-      material: p.material,
-      isFoliage: p.isFoliage,
-      posOff: p.posOff,
-      posBytes: p.posBytes,
-      normOff: p.normOff,
-      normBytes: p.normBytes,
-      uvOff: p.uvOff,
-      uvBytes: p.uvBytes,
-      idxOff: p.idxOff,
-      idxBytes: p.idxBytes
-    });
+    // Pack all 12 tree/shrub species (both inline verdant broadleaf & manifest fir) into a unified baker buffer
+    const bakerGeom = new BinaryCollector();
+    const packSub = (p) => {
+      const pos = p.inlineMesh ? p.inlineMesh.pos : new Float32Array(geomBuf, p.posOff, p.posBytes / 4);
+      const norm = p.inlineMesh ? p.inlineMesh.norm : new Float32Array(geomBuf, p.normOff, p.normBytes / 4);
+      const uv = p.inlineMesh ? p.inlineMesh.uv : new Float32Array(geomBuf, p.uvOff, p.uvBytes / 4);
+      const idx = p.inlineMesh ? p.inlineMesh.idx : new Uint32Array(geomBuf, p.idxOff, p.idxBytes / 4);
+      const posS = bakerGeom.append(pos, 4);
+      const normS = bakerGeom.append(norm, 4);
+      const uvS = bakerGeom.append(uv, 4);
+      const idxS = bakerGeom.append(idx, 4);
+      return {
+        name: p.name,
+        material: p.material,
+        isFoliage: p.isFoliage,
+        posOff: posS.offset,
+        posBytes: posS.bytes,
+        normOff: normS.offset,
+        normBytes: normS.bytes,
+        uvOff: uvS.offset,
+        uvBytes: uvS.bytes,
+        idxOff: idxS.offset,
+        idxBytes: idxS.bytes
+      };
+    };
 
     const bakerJobSpec = {
       gridSize,
       cellSize,
       materials: preparedMaterialFiles,
-      impostors: selectedTreeSpecies.map((sp, layerIndex) => ({
-        layerIndex,
-        name: sp.name,
-        trunkMeshIdx: meshIdxByProtoName.get(sp.trunk),
-        canopyMeshIdx: meshIdxByProtoName.get(sp.canopy),
-        alphaCutoff: 0.28,
-        submeshes: [packSub(protoByName.get(sp.trunk)), packSub(protoByName.get(sp.canopy))]
-      }))
+      impostors: selectedTreeSpecies.map((sp, layerIndex) => {
+        const canopyProto = protoByName.get(sp.canopy);
+        const canopyMatInfo = preparedMaterialFiles[canopyProto.material];
+        return {
+          layerIndex,
+          name: sp.name,
+          trunkMeshIdx: meshIdxByProtoName.get(sp.trunk),
+          canopyMeshIdx: meshIdxByProtoName.get(sp.canopy),
+          alphaCutoff: canopyMatInfo?.alphaCutoff ?? 0.28,
+          submeshes: [packSub(protoByName.get(sp.trunk)), packSub(canopyProto)]
+        };
+      })
     };
+    const bakerGeomBuf = Buffer.concat(bakerGeom.chunks);
 
     const engineSrcRoot = resolve(root, "engine/src").replaceAll("\\", "/");
     const bakerTsCode = `
@@ -1597,12 +1675,12 @@ async function runBake(): Promise<number> {
     if (info.isFoliage) {
       mat.transparency_mode = TransparencyMode.AlphaTested;
       mat.alpha_method = "threshold";
-      mat.alpha_cutoff = 0.28;
+      mat.alpha_cutoff = info.alphaCutoff ?? 0.28;
       mat.draw_side = DrawSide.Double;
-      mat.translucency_color.set(0.30, 0.54, 0.11, 1);
-      mat.translucency_weight = 0.42;
-      mat.subsurface_power = 6.5;
-      mat.subsurface_thickness = 0.34;
+      mat.translucency_color.set(0.46, 0.78, 0.14, 1);
+      mat.translucency_weight = info.translucencyWeight ?? 0.58;
+      mat.subsurface_power = 7.5;
+      mat.subsurface_thickness = 0.28;
     }
     matCache.set(matName, mat);
     return mat;
@@ -1631,10 +1709,18 @@ async function runBake(): Promise<number> {
       alphaCutoff: item.alphaCutoff
     });
     const planes = await renderer.readbackOctahedralImpostorMip0(handle);
-    const combined = new Uint8Array(planes.albedoAlphaMip0.byteLength * 3);
+    const pBytes = planes.albedoAlphaMip0.byteLength;
+    const volBytes = new Uint8Array(
+      planes.canopyVolumeWords.buffer,
+      planes.canopyVolumeWords.byteOffset,
+      planes.canopyVolumeWords.byteLength
+    );
+    const combined = new Uint8Array(pBytes * 4 + volBytes.byteLength);
     combined.set(planes.albedoAlphaMip0, 0);
-    combined.set(planes.normalDepthMip0, planes.albedoAlphaMip0.byteLength);
-    combined.set(planes.ormSssMip0, planes.albedoAlphaMip0.byteLength * 2);
+    combined.set(planes.normalDepthMip0, pBytes);
+    combined.set(planes.ormSssMip0, pBytes * 2);
+    combined.set(planes.canopyVisMip0, pBytes * 3);
+    combined.set(volBytes, pBytes * 4);
 
     const metaHeader = encodeURIComponent(JSON.stringify({
       layerIndex: item.layerIndex,
@@ -1688,7 +1774,7 @@ Object.assign(window, { __runOfflineImpostorBake: runBake });
           }
           if (url.pathname === "/__src-pack/geometries.bin") {
             res.setHeader("Content-Type", "application/octet-stream");
-            res.end(geomBufRaw);
+            res.end(bakerGeomBuf);
             return;
           }
           if (url.pathname.startsWith("/__prepared-tex/")) {
@@ -1711,9 +1797,9 @@ Object.assign(window, { __runOfflineImpostorBake: runBake });
             req.on("data", (c) => parts.push(c));
             req.on("end", () => {
               const body = Buffer.concat(parts);
-              if (body.byteLength !== planeBytes * 3) {
+              if (body.byteLength !== expectedUploadBytes) {
                 res.statusCode = 400;
-                res.end(`Expected ${planeBytes * 3} bytes, got ${body.byteLength}`);
+                res.end(`Expected ${expectedUploadBytes} bytes, got ${body.byteLength}`);
                 return;
               }
               layerBuffers[idx] = body;
@@ -1778,11 +1864,16 @@ Object.assign(window, { __runOfflineImpostorBake: runBake });
       const albSlice = atlasCollector.append(buf.subarray(0, planeBytes), 4);
       const ndSlice = atlasCollector.append(buf.subarray(planeBytes, planeBytes * 2), 4);
       const ormSlice = atlasCollector.append(buf.subarray(planeBytes * 2, planeBytes * 3), 4);
+      const visSlice = atlasCollector.append(buf.subarray(planeBytes * 3, planeBytes * 4), 4);
+      const volSlice = atlasCollector.append(buf.subarray(planeBytes * 4, expectedUploadBytes), 4);
       layersOut.push({
         ...m,
         albedoOffset: albSlice.offset,
         normalDepthOffset: ndSlice.offset,
         ormSssOffset: ormSlice.offset,
+        canopyVisOffset: visSlice.offset,
+        canopyVolumeOffset: volSlice.offset,
+        canopyVolumeBytes,
         planeBytes
       });
     }
@@ -1790,7 +1881,7 @@ Object.assign(window, { __runOfflineImpostorBake: runBake });
     const gzAtlas = gzipSync(rawAtlas, { level: 6 });
     await atomicWrite(join(cookedDir, "impostors-atlas.bin.gz"), gzAtlas);
     bakedImpostorMeta = {
-      schema: "eengine-octahedral-impostors-v1",
+      schema: "eengine-octahedral-impostors-v2",
       gridSize,
       cellSize,
       atlasSize,
@@ -1802,7 +1893,7 @@ Object.assign(window, { __runOfflineImpostorBake: runBake });
     await atomicWrite(join(cookedDir, "impostors-meta.json"), JSON.stringify(bakedImpostorMeta, null, 2));
     console.log(
       `[prepare:procedural-forest] Stage C done in ${((performance.now() - tStageC) / 1000).toFixed(1)}s: ` +
-        `${layersOut.length} unified 6x6@128px impostors (${(gzAtlas.byteLength / (1024 * 1024)).toFixed(2)} MiB gzip)`
+        `${layersOut.length} unified 8x8@128px 64-ray AO + 16³ volume impostors (${(gzAtlas.byteLength / (1024 * 1024)).toFixed(2)} MiB gzip)`
     );
   } else {
     bakedImpostorMeta = JSON.parse(await readFile(join(cookedDir, "impostors-meta.json"), "utf8"));
@@ -1886,6 +1977,58 @@ Object.assign(window, { __runOfflineImpostorBake: runBake });
       name: meshName,
       material: gm.material,
       alphaCutoff,
+      vertexCount: pos.length / 3,
+      indexCount: idx.length,
+      posOffset: posS.offset,
+      posBytes: posS.bytes,
+      normOffset: normS.offset,
+      normBytes: normS.bytes,
+      uvOffset: uvS.offset,
+      uvBytes: uvS.bytes,
+      idxOffset: idxS.offset,
+      idxBytes: idxS.bytes,
+      albedoWidth: texSize,
+      albedoHeight: texSize,
+      albedoMips: albMipMeta,
+      normalMips: normMipMeta
+    });
+  }
+
+  // Append verdant CC0 broadleaf woodland herbs & dense meadow grass tufts
+  for (const vm of verdant.groundCoverMeshes) {
+    const { pos, norm, uv, idx } = vm.mesh;
+    const posS = gcBin.append(pos, 4);
+    const normS = gcBin.append(norm, 4);
+    const uvS = gcBin.append(uv, 4);
+    const idxS = gcBin.append(idx, 4);
+    const texSize = 512;
+    const albRgba = await loadCombinedRgba(vm.baseColor, {
+      alphaUri: vm.alpha ?? null,
+      size: texSize,
+      isSrgb: true,
+      bleed: Boolean(vm.alpha)
+    });
+    const albMips = buildCoveragePreservingMipChainCpu(albRgba, texSize, texSize, vm.alphaCutoff, 2.4);
+    const albMipMeta = albMips.map((m) => {
+      const s = gcBin.append(m.data, 4);
+      return { width: m.width, height: m.height, offset: s.offset, bytes: s.bytes };
+    });
+
+    let normMipMeta = null;
+    if (vm.normal) {
+      const normRgba = await decodeRgbaResized(vm.normal, texSize, { isSrgb: false });
+      const normMips = buildNormalMipChainCpu(normRgba, texSize, texSize);
+      normMipMeta = normMips.map((m) => {
+        const s = gcBin.append(m.data, 4);
+        return { width: m.width, height: m.height, offset: s.offset, bytes: s.bytes };
+      });
+    }
+
+    gcMeshesOut.push({
+      key: vm.key,
+      name: vm.name,
+      material: vm.material,
+      alphaCutoff: vm.alphaCutoff,
       vertexCount: pos.length / 3,
       indexCount: idx.length,
       posOffset: posS.offset,

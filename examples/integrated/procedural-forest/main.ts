@@ -103,6 +103,9 @@ interface PrebakedImpostorAtlasMeta {
     readonly albedoOffset: number;
     readonly normalDepthOffset: number;
     readonly ormSssOffset: number;
+    readonly canopyVisOffset?: number;
+    readonly canopyVolumeOffset?: number;
+    readonly canopyVolumeBytes?: number;
     readonly planeBytes: number;
   }[];
 }
@@ -178,7 +181,7 @@ const FOREST_WEATHER_PRESETS: Record<ForestWeatherId, ForestWeatherPresetMeta> =
   fairCumulus: {
     id: "fairCumulus",
     label: "1 · 晴空积云午后 (Wicked 对标)",
-    timeOfDay: 14.3,
+    timeOfDay: 15.85,
     cloudCoverage: 0.42,
     lightShaftsEnabled: true,
     syncSurface: true
@@ -339,7 +342,7 @@ let selectedWeather: ForestWeatherId = "fairCumulus";
 let navMode: NavMode = "orbit";
 let weatherPlaying = true;
 let dayCycleEnabled = false;
-let needleTranslucencyWeight = 0.42;
+let needleTranslucencyWeight = 0.58;
 let gcDistanceScale = 1.0;
 let gcDensityScale = 1.0;
 let statusPre: HTMLPreElement | null = null;
@@ -602,14 +605,14 @@ function mountPrebakedGroundCover(gcMeta: BakedGroundCoverMeta, gcBuf: ArrayBuff
       minSlopeCos: 0.42,
       minDensity: 0.06,
       seed: 101,
-      baseColor: [0.024, 0.044, 0.009],
-      tipColor: [0.125, 0.165, 0.032],
-      clumpColor: [0.245, 0.195, 0.065],
-      subsurfaceColor: [0.24, 0.36, 0.05],
-      subsurfaceWeight: 0.44,
-      subsurfacePower: 8.5,
-      subsurfaceThickness: 0.34,
-      roughness: 0.74,
+      baseColor: [0.018, 0.036, 0.007],
+      tipColor: [0.095, 0.140, 0.022],
+      clumpColor: [0.195, 0.160, 0.048],
+      subsurfaceColor: [0.34, 0.58, 0.07],
+      subsurfaceWeight: 0.42,
+      subsurfacePower: 7.5,
+      subsurfaceThickness: 0.30,
+      roughness: 0.46,
       windStrength: 0.10,
       windFlutter: 0.34,
       rootAo: 0.22,
@@ -638,17 +641,17 @@ function mountPrebakedGroundCover(gcMeta: BakedGroundCoverMeta, gcBuf: ArrayBuff
       clumpScale: 1.5,
       clumpStrength: 0.50,
       distanceWidening: 1.55,
-      minSlopeCos: 0.40,
+      minSlopeCos: 0.30,
       minDensity: 0.03,
       seed: 193,
-      baseColor: [0.032, 0.056, 0.012],
-      tipColor: [0.145, 0.188, 0.040],
-      clumpColor: [0.255, 0.205, 0.072],
-      subsurfaceColor: [0.26, 0.38, 0.06],
-      subsurfaceWeight: 0.40,
-      subsurfacePower: 9.0,
-      subsurfaceThickness: 0.36,
-      roughness: 0.76,
+      baseColor: [0.024, 0.046, 0.009],
+      tipColor: [0.110, 0.155, 0.028],
+      clumpColor: [0.210, 0.172, 0.054],
+      subsurfaceColor: [0.36, 0.60, 0.08],
+      subsurfaceWeight: 0.38,
+      subsurfacePower: 8.0,
+      subsurfaceThickness: 0.32,
+      roughness: 0.50,
       windStrength: 0.08,
       windFlutter: 0.26,
       rootAo: 0.26,
@@ -730,7 +733,7 @@ function mountPrebakedGroundCover(gcMeta: BakedGroundCoverMeta, gcBuf: ArrayBuff
         maxDistance: spec.maxDistance,
         fadeStartDistance: spec.fadeStartDistance,
         heightRandomness: spec.heightRandomness,
-        minSlopeCos: 0.42,
+        minSlopeCos: group === "moss" || group === "fern" ? 0.22 : 0.38,
         minDensity: spec.minDensity,
         seed: spec.seed,
         baseColor: spec.baseTint ?? [1.0, 1.0, 1.0],
@@ -749,27 +752,55 @@ function mountPrebakedGroundCover(gcMeta: BakedGroundCoverMeta, gcBuf: ArrayBuff
     );
   };
 
-  // Channel G (1): Forest-edge ferns & Channel R (0): rich 3D meadow grass tufts
+  // Channel G (1): Forest-edge ferns & broadleaf woodland herbs/saplings; Channel R (0): rich 3D meadow grass tufts
   addMeshSpec("fern_a", "fern", {
-    densityChannel: 1, cellSize: 0.78, maxDistance: 42, fadeStartDistance: 30,
+    densityChannel: 1, cellSize: 0.78, maxDistance: 44, fadeStartDistance: 32,
     scale: 2.35, heightRandomness: 0.42, slopeAlign: 0.35, minDensity: 0.10, seed: 211,
-    roughness: 0.78, sssWeight: 0.40, sssColor: [0.26, 0.50, 0.09],
+    roughness: 0.44, sssWeight: 0.56, sssColor: [0.38, 0.68, 0.11],
     windStrength: 0.16, windFlutter: 0.24, rootAo: 0.28, rootColorBlend: 0.22, rootNormalBlend: 0.24,
-    baseTint: [0.68, 0.80, 0.52]
+    baseTint: [0.76, 0.90, 0.58]
   });
   addMeshSpec("fern_b", "fern", {
-    densityChannel: 1, cellSize: 0.92, maxDistance: 40, fadeStartDistance: 28,
+    densityChannel: 1, cellSize: 0.92, maxDistance: 42, fadeStartDistance: 30,
     scale: 2.45, heightRandomness: 0.42, slopeAlign: 0.35, minDensity: 0.12, seed: 257,
-    roughness: 0.78, sssWeight: 0.40, sssColor: [0.26, 0.50, 0.09],
+    roughness: 0.44, sssWeight: 0.56, sssColor: [0.38, 0.68, 0.11],
     windStrength: 0.15, windFlutter: 0.22, rootAo: 0.28, rootColorBlend: 0.22, rootNormalBlend: 0.24,
-    baseTint: [0.66, 0.78, 0.50]
+    baseTint: [0.74, 0.88, 0.56]
+  });
+  addMeshSpec("woodland_sapling_04", "fern", {
+    densityChannel: 1, cellSize: 1.05, maxDistance: 44, fadeStartDistance: 32,
+    scale: 1.40, heightRandomness: 0.44, slopeAlign: 0.24, minDensity: 0.10, seed: 281,
+    roughness: 0.42, sssWeight: 0.58, sssColor: [0.42, 0.72, 0.12],
+    windStrength: 0.18, windFlutter: 0.26, rootAo: 0.26, rootColorBlend: 0.18, rootNormalBlend: 0.20,
+    baseTint: [0.88, 0.96, 0.70]
+  });
+  addMeshSpec("woodland_herb_01", "fern", {
+    densityChannel: 1, cellSize: 1.12, maxDistance: 40, fadeStartDistance: 28,
+    scale: 1.25, heightRandomness: 0.42, slopeAlign: 0.28, minDensity: 0.12, seed: 293,
+    roughness: 0.42, sssWeight: 0.58, sssColor: [0.42, 0.72, 0.12],
+    windStrength: 0.16, windFlutter: 0.24, rootAo: 0.26, rootColorBlend: 0.18, rootNormalBlend: 0.22,
+    baseTint: [0.86, 0.96, 0.68]
   });
   addMeshSpec("grass_mid", "meadow", {
-    densityChannel: 0, cellSize: 0.50, maxDistance: 36, fadeStartDistance: 26,
+    densityChannel: 0, cellSize: 0.54, maxDistance: 36, fadeStartDistance: 26,
     scale: 2.05, heightRandomness: 0.42, slopeAlign: 0.42, minDensity: 0.12, seed: 313,
-    roughness: 0.74, sssWeight: 0.42, sssColor: [0.26, 0.48, 0.08],
+    roughness: 0.44, sssWeight: 0.56, sssColor: [0.38, 0.66, 0.10],
     windStrength: 0.16, windFlutter: 0.28, rootAo: 0.28, rootColorBlend: 0.28, rootNormalBlend: 0.32,
-    baseTint: [0.72, 0.82, 0.56]
+    baseTint: [0.80, 0.90, 0.60]
+  });
+  addMeshSpec("meadow_tuft_a", "meadow", {
+    densityChannel: 0, cellSize: 0.58, maxDistance: 38, fadeStartDistance: 26,
+    scale: 1.45, heightRandomness: 0.44, slopeAlign: 0.40, minDensity: 0.10, seed: 347,
+    roughness: 0.44, sssWeight: 0.56, sssColor: [0.40, 0.68, 0.10],
+    windStrength: 0.18, windFlutter: 0.30, rootAo: 0.26, rootColorBlend: 0.26, rootNormalBlend: 0.30,
+    baseTint: [0.86, 0.96, 0.66]
+  });
+  addMeshSpec("meadow_tuft_b", "meadow", {
+    densityChannel: 0, cellSize: 0.68, maxDistance: 36, fadeStartDistance: 24,
+    scale: 1.55, heightRandomness: 0.44, slopeAlign: 0.40, minDensity: 0.12, seed: 389,
+    roughness: 0.44, sssWeight: 0.56, sssColor: [0.40, 0.68, 0.10],
+    windStrength: 0.17, windFlutter: 0.28, rootAo: 0.26, rootColorBlend: 0.26, rootNormalBlend: 0.30,
+    baseTint: [0.84, 0.94, 0.64]
   });
 
   // Channel B (2): Damp brook-bank & shaded mossy carpets
@@ -1269,7 +1300,7 @@ async function start(): Promise<void> {
 
   const offlineAssets = await loader.task(
     "assets",
-    "拉取程序化森林元数据、10 树种整树 Impostor 与通道 B 地被包",
+    "拉取程序化森林元数据、12 树种 8×8 整树 Impostor 与通道 B 地被包",
     async () => {
       const fetchJson = async <T>(file: string): Promise<T> => {
         const res = await fetch(new URL(file, COOKED_BASE), { signal: abort.signal });
@@ -1305,7 +1336,7 @@ async function start(): Promise<void> {
   setWeather(initialWeather);
   setViewpoint(viewpoints.some((v) => v.id === initialCamera) ? initialCamera : "trail-hero");
 
-  await loader.task("materials", "上传 10 树种整树 Impostor 图集并配置通道 B 曲叶草海与地被", () => {
+  await loader.task("materials", "上传 12 树种 64 射线 AO 整树 Impostor + 16³ 树冠体素并配置通道 B 地被", () => {
     const tImp0 = performance.now();
     const layers: PrebakedOctahedralImpostorLayer[] = impostorMeta.layers.map((l) => ({
       center: l.center,
@@ -1318,7 +1349,13 @@ async function start(): Promise<void> {
       depthScale: l.depthScale,
       albedoAlphaMip0: new Uint8Array(impostorBuf, l.albedoOffset, l.planeBytes),
       normalDepthMip0: new Uint8Array(impostorBuf, l.normalDepthOffset, l.planeBytes),
-      ormSssMip0: new Uint8Array(impostorBuf, l.ormSssOffset, l.planeBytes)
+      ormSssMip0: new Uint8Array(impostorBuf, l.ormSssOffset, l.planeBytes),
+      ...(l.canopyVisOffset !== undefined
+        ? { canopyVisMip0: new Uint8Array(impostorBuf, l.canopyVisOffset, l.planeBytes) }
+        : {}),
+      ...(l.canopyVolumeOffset !== undefined && l.canopyVolumeBytes !== undefined
+        ? { canopyVolumeWords: new Uint32Array(impostorBuf, l.canopyVolumeOffset, l.canopyVolumeBytes / 4) }
+        : {})
     }));
     const handles = renderer!.uploadPrebakedOctahedralImpostors({
       gridSize: impostorMeta.gridSize,
@@ -1332,9 +1369,9 @@ async function start(): Promise<void> {
     mountPrebakedGroundCover(gcMeta, gcBuf);
     groundCoverSetupMs = performance.now() - tGc0;
 
-    scene.impostorSwitchPixels = 260;
+    scene.impostorSwitchPixels = 165;
     scene.impostorHysteresis = 0.16;
-    scene.minInstancePixels = 4.0;
+    scene.minInstancePixels = 1.5;
     scene.contactShadows.enabled = "auto";
   });
   if (closed) return;
@@ -1354,10 +1391,10 @@ async function start(): Promise<void> {
     (materials, materialIndex) => {
       if (materialIndex === undefined || !foliageMatSet.has(materialIndex)) return;
       for (const mat of materials) {
-        mat.translucency_color.set(0.30, 0.54, 0.11, 1);
+        mat.translucency_color.set(0.46, 0.78, 0.14, 1);
         mat.translucency_weight = needleTranslucencyWeight;
-        mat.subsurface_power = 6.5;
-        mat.subsurface_thickness = 0.34;
+        mat.subsurface_power = 7.5;
+        mat.subsurface_thickness = 0.28;
         mat.wind_strength = 0.62;
         mat.wind_flutter = 0.40;
         foliageMaterials.add(mat);
@@ -1476,6 +1513,10 @@ Object.assign(window, {
       return rebuildLiveGroundCoverSurface(256);
     },
     setVsm: (patch: Parameters<Renderer["setVsmSettings"]>[0]) => renderer?.setVsmSettings(patch),
+    setImpostorSwitchPixels: (px: number) => {
+      scene.impostorSwitchPixels = px;
+      renderer?.invalidateTemporalHistory();
+    },
     capturePerformance: performanceCapture.capture,
     close
   }
