@@ -1636,8 +1636,32 @@ ui.onAction("export", () => {
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 });
+function setDemoCamera(
+  position: readonly [number, number, number],
+  target: readonly [number, number, number],
+  cut = false
+): void {
+  controls?.stop();
+  camera.position.set(...position);
+  if (controls) {
+    controls.lookAt(...target);
+  } else {
+    camera.lookAt({ x: target[0], y: target[1], z: target[2] });
+  }
+  camera.update();
+  if (cut) {
+    renderer?.invalidateTemporalHistory();
+  }
+}
 // Read-only browser inspection and the same lifecycle action as the Release button.
-Object.assign(window, { bistroDemo: { report, release } });
+Object.assign(window, {
+  bistroDemo: {
+    report,
+    release,
+    setCamera: setDemoCamera,
+    cameraPosition: () => [camera.position.x, camera.position.y, camera.position.z]
+  }
+});
 
 if (query.get("devtools") !== "0") {
   const host = createDevToolsHost({
@@ -1950,6 +1974,58 @@ if (query.has("leClarity")) {
     scene.postProcess.set({ localExposure: { detailStrength: v } });
   }
 }
+if (query.has("dof")) {
+  scene.postProcess.set({
+    depthOfField: { enabled: query.get("dof") === "1" }
+  });
+}
+if (query.has("dofFocus")) {
+  const v = Number(query.get("dofFocus"));
+  if (Number.isFinite(v)) {
+    scene.postProcess.set({ depthOfField: { focusDistanceM: v } });
+  }
+}
+if (query.has("dofFStop")) {
+  const v = Number(query.get("dofFStop"));
+  if (Number.isFinite(v)) {
+    scene.postProcess.set({ depthOfField: { apertureFStop: v } });
+  }
+}
+if (query.has("dofFocal")) {
+  const v = Number(query.get("dofFocal"));
+  if (Number.isFinite(v)) {
+    scene.postProcess.set({ depthOfField: { focalLengthMm: v } });
+  }
+}
+if (query.has("dofBlades")) {
+  const v = Number(query.get("dofBlades"));
+  if (Number.isFinite(v)) {
+    scene.postProcess.set({ depthOfField: { bladeCount: v } });
+  }
+}
+if (query.has("dofRadius")) {
+  const v = Number(query.get("dofRadius"));
+  if (Number.isFinite(v)) {
+    scene.postProcess.set({ depthOfField: { maxBokehRadiusPx: v } });
+  }
+}
+if (query.has("motionBlur")) {
+  scene.postProcess.set({
+    motionBlur: { enabled: query.get("motionBlur") === "1" }
+  });
+}
+if (query.has("shutter")) {
+  const v = Number(query.get("shutter"));
+  if (Number.isFinite(v)) {
+    scene.postProcess.set({ motionBlur: { shutterAngleRatio: v } });
+  }
+}
+if (query.has("mbRadius")) {
+  const v = Number(query.get("mbRadius"));
+  if (Number.isFinite(v)) {
+    scene.postProcess.set({ motionBlur: { maxBlurRadiusPx: v } });
+  }
+}
 
 function syncPostProcessUiFromScene(): void {
   const pp = scene.postProcess.snapshot;
@@ -1973,6 +2049,14 @@ function syncPostProcessUiFromScene(): void {
   ui.set("pp-le-highlight", String(pp.localExposure.highlightContrast));
   ui.set("pp-le-shadow", String(pp.localExposure.shadowContrast));
   ui.set("pp-le-clarity", String(pp.localExposure.detailStrength));
+  ui.set("pp-dof", pp.depthOfField.enabled);
+  ui.set("pp-dof-focus", String(pp.depthOfField.focusDistanceM));
+  ui.set("pp-dof-fstop", String(pp.depthOfField.apertureFStop));
+  ui.set("pp-dof-focal", String(pp.depthOfField.focalLengthMm));
+  ui.set("pp-dof-blades", String(pp.depthOfField.bladeCount));
+  ui.set("pp-motion-blur", pp.motionBlur.enabled);
+  ui.set("pp-mb-shutter", String(pp.motionBlur.shutterAngleRatio));
+  ui.set("pp-mb-radius", String(pp.motionBlur.maxBlurRadiusPx));
 }
 
 function applyBistroPostProcessFromUi(): void {
@@ -2014,6 +2098,18 @@ function applyBistroPostProcessFromUi(): void {
       highlightContrast: Number(ui.value("pp-le-highlight")),
       shadowContrast: Number(ui.value("pp-le-shadow")),
       detailStrength: Number(ui.value("pp-le-clarity"))
+    },
+    depthOfField: {
+      enabled: ui.flag("pp-dof"),
+      focusDistanceM: Number(ui.value("pp-dof-focus")),
+      apertureFStop: Number(ui.value("pp-dof-fstop")),
+      focalLengthMm: Number(ui.value("pp-dof-focal")),
+      bladeCount: Number(ui.value("pp-dof-blades"))
+    },
+    motionBlur: {
+      enabled: ui.flag("pp-motion-blur"),
+      shutterAngleRatio: Number(ui.value("pp-mb-shutter")),
+      maxBlurRadiusPx: Number(ui.value("pp-mb-radius"))
     }
   });
   scene.contactShadows.enabled = ui.flag("pp-contact-shadows") ? true : "auto";
@@ -2060,7 +2156,15 @@ for (const key of [
   "pp-local-exposure",
   "pp-le-highlight",
   "pp-le-shadow",
-  "pp-le-clarity"
+  "pp-le-clarity",
+  "pp-dof",
+  "pp-dof-focus",
+  "pp-dof-fstop",
+  "pp-dof-focal",
+  "pp-dof-blades",
+  "pp-motion-blur",
+  "pp-mb-shutter",
+  "pp-mb-radius"
 ] as const) {
   ui.onChange(key, applyBistroPostProcessFromUi);
 }

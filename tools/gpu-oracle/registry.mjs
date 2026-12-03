@@ -1675,6 +1675,15 @@ entry: "runPineMaterialGpu",
       "PP2 hard gate: L3 Multi-Light BendSSS Contact Shadows (Directional Sun + Top 4 Hero Local Lights, smooth distance fade) and L3 UE5 64x36x32 3D Bilateral Grid Local Exposure & Clarity (400:1 doorway lift/compress, zero haloing, zero-copy Present fusion), A5 0 Pass / 0 B idle, and 1080p GPU timestamp budgets."
   }),
   Object.freeze({
+    name: "post-process-l2",
+    file: "engine/tests/oracle/post-process-l2-gpu.mjs",
+    entry: "runPostProcessL2GpuOracle",
+    requiredFeatures: ["timestamp-query"],
+    timeoutMs: 120000,
+    description:
+      "PP3 hard gate: Post-FSR3 L2 UE5 Diaphragm DoF (thin-lens CoC, >=48 dB in-focus PSNR, <1% background bleed into sharp foreground, natural near bleed, 6-blade hexagonal bokeh) and L2 McGuire 2012/2014 Velocity Motion Blur (reusing NativeTemporalSeed, zero background bleed onto static pillar, static tile early-out), A5 0 Pass / 0 B idle, and 1080p GPU timestamp budgets."
+  }),
+  Object.freeze({
     name: "self-test-wrong-kernel",
     file: "tools/gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",
     url: "/__gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",

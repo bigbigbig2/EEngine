@@ -293,4 +293,27 @@ export {
   LOCAL_EXPOSURE_LOG_SPAN,
   LocalExposurePass,
 } from "./render/post/LocalExposurePass.js";
+export {
+  DOF_TILE_SIZE_HALF,
+  DiaphragmDofPass,
+  computeSignedCocPx,
+  mapDiskToDiaphragmPolygon,
+} from "./render/post/DiaphragmDofPass.js";
+export type {
+  DiaphragmDofDynamicBindings,
+  DiaphragmDofGraphInputs,
+} from "./render/post/DiaphragmDofPass.js";
+export {
+  MOTION_BLUR_SOFT_Z_EXTENT_M,
+  MOTION_BLUR_TILE_SIZE,
+  MotionBlurPass,
+  computeShutterVelocityPx,
+  mcGuireCone,
+  mcGuireCylinder,
+  mcGuireSoftDepthCompare,
+} from "./render/post/MotionBlurPass.js";
+export type {
+  MotionBlurDynamicBindings,
+  MotionBlurGraphInputs,
+} from "./render/post/MotionBlurPass.js";
 export type { CookedModelImpostorBinding } from "./loaders/loadAssetRelease.js";

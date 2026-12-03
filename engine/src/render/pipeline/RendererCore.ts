@@ -80,6 +80,8 @@ import {
   type SelectedHeroContactLight
 } from "../lighting/BendScreenSpaceShadowsPass.js";
 import { LocalExposurePass } from "../post/LocalExposurePass.js";
+import { DiaphragmDofPass } from "../post/DiaphragmDofPass.js";
+import { MotionBlurPass } from "../post/MotionBlurPass.js";
 import { FINAL_PIXEL_CONTACT_SHADOW_UNUSED } from "../../gpu/FinalPixelAbi.js";
 import type { DirectionalLight } from "../../light/DirectionalLight.js";
 import {
@@ -363,7 +365,7 @@ export class Renderer {
     const precipOcclusionEnabled = !bootstrap && precipFlags.occlusionEnabled;
     const precipEnabled = !bootstrap && precipFlags.precipitationEnabled;
     const lightningBoltPrepare = !bootstrap && precipFlags.lightningBoltPrepare;
-    const key = `cloudgrid-${cloudsSnapshot.quality}/${cloudsSnapshot.viewDivisor ?? CLOUD_VIEW_DIVISOR_DEFAULT}/${cloudsSnapshot.viewPhaseStride ?? "auto"}/${cloudsEnabled}/${fogEnabled}/${lightShaftsEnabled}/${precipOcclusionEnabled}/${precipEnabled}/${lightningBoltPrepare}/${scene.volumetrics.heightFog.shadows}/${scene.volumetrics.heightFog.localLighting}/${scene.physical_environment.source}/${native.hasTransparency}/${this.weatherDiagnosticsEnabled()}/${world.identity}/${nativeProfile}/${state.format}/${state.width}x${state.height}/${lit}/${shadow}/${this._vsmSettings.dirtyPageBudget}/${aoEnabled ? `${ao.mode}` : "off"}/${policy}/${this.bloom_enabled}/${scene.postProcess.localExposure.enabled}/${debug}/${reflectionEnabled}/gi-${globalIllumination}/${compact}/${this.packed_visibility_hzb_enabled}/${this.packed_visibility_current_hzb_late_recheck_enabled}/${Boolean(scene.lights.environment)}/native/${lightRecords}/${localLightRecords}/visibility-${visibilityDiagnostics}`;
+    const key = `cloudgrid-${cloudsSnapshot.quality}/${cloudsSnapshot.viewDivisor ?? CLOUD_VIEW_DIVISOR_DEFAULT}/${cloudsSnapshot.viewPhaseStride ?? "auto"}/${cloudsEnabled}/${fogEnabled}/${lightShaftsEnabled}/${precipOcclusionEnabled}/${precipEnabled}/${lightningBoltPrepare}/${scene.volumetrics.heightFog.shadows}/${scene.volumetrics.heightFog.localLighting}/${scene.physical_environment.source}/${native.hasTransparency}/${this.weatherDiagnosticsEnabled()}/${world.identity}/${nativeProfile}/${state.format}/${state.width}x${state.height}/${lit}/${shadow}/${this._vsmSettings.dirtyPageBudget}/${aoEnabled ? `${ao.mode}` : "off"}/${policy}/${this.bloom_enabled}/${scene.postProcess.localExposure.enabled}/${scene.postProcess.depthOfField.enabled}/${scene.postProcess.motionBlur.enabled}/${debug}/${reflectionEnabled}/gi-${globalIllumination}/${compact}/${this.packed_visibility_hzb_enabled}/${this.packed_visibility_current_hzb_late_recheck_enabled}/${Boolean(scene.lights.environment)}/native/${lightRecords}/${localLightRecords}/visibility-${visibilityDiagnostics}`;
     const profileKey = `${bootstrap}/${runtime.hierarchyMaxDepth}/${key}`;
     let readiness = this.scenePipelineReadiness.get(state);
     if (!readiness) {
@@ -453,6 +455,12 @@ export class Renderer {
       }
       if (scene.postProcess.localExposure.enabled) {
         jobs.push(this._localExposure.preparePipelines());
+      }
+      if (scene.postProcess.depthOfField.enabled) {
+        jobs.push(this._depthOfField.preparePipelines());
+      }
+      if (scene.postProcess.motionBlur.enabled) {
+        jobs.push(this._motionBlur.preparePipelines());
       }
       jobs.push(
         this._environmentResolve.preparePipelines({
@@ -660,6 +668,10 @@ export class Renderer {
     DEFAULT_CLEAR_SKY_PROBE_VERTICAL_STEP_METERS;
   private _bloom!: BloomPass;
   private _localExposure!: LocalExposurePass;
+  private _depthOfField!: DiaphragmDofPass;
+  private _motionBlur!: MotionBlurPass;
+  private _lastPostProcessTimestampMs = 0;
+  private _lastPostProcessFps = 60;
   private _renderDebugViewPass!: RenderDebugViewPass;
   private _instrumentation: RendererInstrumentation;
   private readonly diagnosticContext = {
@@ -2597,6 +2609,8 @@ export class Renderer {
     this._bloom = new BloomPass(device);
     this._bloom.setLensFlare(this._lensFlareSettings);
     this._localExposure = new LocalExposurePass(device);
+    this._depthOfField = new DiaphragmDofPass(device);
+    this._motionBlur = new MotionBlurPass(device);
     this._renderDebugViewPass = new RenderDebugViewPass(this._graphics);
 
     // The pinned Takram LUT profile is device-local and recorded into the
@@ -2794,6 +2808,8 @@ export class Renderer {
       transparency: state.transparency,
       sssrDebug: this._sssrDebug,
       radiometry: state.exposure,
+      depthOfField: this._depthOfField,
+      motionBlur: this._motionBlur,
       bloom: this._bloom,
       localExposure: this._localExposure,
       debug: this._renderDebugViewPass,
@@ -4676,6 +4692,14 @@ export class Renderer {
       batch.aborts.push(() => state.lightningBolt.abort());
       const frameEnvironment = environmentView;
       const scenePost = scene.postProcess.snapshot;
+      const nowPostMs = performance.now();
+      if (this._lastPostProcessTimestampMs > 0) {
+        const dtSec = (nowPostMs - this._lastPostProcessTimestampMs) * 0.001;
+        if (dtSec > 0.001 && dtSec < 0.25) {
+          this._lastPostProcessFps = Math.max(15, Math.min(240, 1 / dtSec));
+        }
+      }
+      this._lastPostProcessTimestampMs = nowPostMs;
       const effectiveBloomEnabled = this.bloom_enabled && scenePost.bloom.enabled;
       const effectiveLensFlareEnabled =
         effectiveBloomEnabled && (this.lens_flare_enabled || scenePost.lensFlare.enabled);
@@ -4743,6 +4767,7 @@ export class Renderer {
         displayToneMapping: effectiveToneMapping,
         postProcess: effectivePostProcess,
         postProcessFrameIndex: this._frame_count,
+        postProcessActualFps: this._lastPostProcessFps,
         displayExposure: this.presentationExposure,
         heroContactLights,
         lightingEnvironmentRevision:
@@ -4862,6 +4887,8 @@ export class Renderer {
         bloomEnabled: effectiveBloomEnabled,
         lensFlareEnabled: effectiveLensFlareEnabled,
         localExposureEnabled: effectivePostProcess.localExposure.enabled,
+        depthOfFieldEnabled: effectivePostProcess.depthOfField.enabled,
+        motionBlurEnabled: effectivePostProcess.motionBlur.enabled,
         debugView: this._render_debug_view
       });
       assertFrameProgramBindings(program, graphBindings);
@@ -5451,6 +5478,8 @@ export class Renderer {
     this._sssrDebug?.releaseBindings();
     this._bloom?.destroy();
     this._localExposure?.destroy();
+    this._depthOfField?.destroy();
+    this._motionBlur?.destroy();
     this._renderDebugViewPass?.destroy();
     this._vsm?.destroy();
     this._vsm = null;

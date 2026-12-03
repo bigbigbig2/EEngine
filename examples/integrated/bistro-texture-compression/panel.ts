@@ -113,7 +113,15 @@ export const PANEL = {
         { key: "pp-local-exposure", label: "UE5 局部曝光与清晰度", kind: "boolean", value: false },
         { key: "pp-le-highlight", label: "局部高光压缩", kind: "number", min: 0.35, max: 1.0, step: 0.02, value: 0.78 },
         { key: "pp-le-shadow", label: "局部暗部提亮", kind: "number", min: 0.35, max: 1.0, step: 0.02, value: 0.75 },
-        { key: "pp-le-clarity", label: "局部清晰度 (Clarity)", kind: "number", min: 0.6, max: 1.8, step: 0.02, value: 1.15 }
+        { key: "pp-le-clarity", label: "局部清晰度 (Clarity)", kind: "number", min: 0.6, max: 1.8, step: 0.02, value: 1.15 },
+        { key: "pp-dof", label: "物理光圈景深 (Diaphragm DoF)", kind: "boolean", value: false },
+        { key: "pp-dof-focus", label: "对焦距离 (m)", kind: "number", min: 0.8, max: 35, step: 0.2, value: 6.5 },
+        { key: "pp-dof-fstop", label: "光圈 (f-stop)", kind: "number", min: 1.2, max: 11.0, step: 0.1, value: 2.0 },
+        { key: "pp-dof-focal", label: "焦距 (mm)", kind: "number", min: 24, max: 135, step: 2, value: 50 },
+        { key: "pp-dof-blades", label: "光圈叶片数", kind: "number", min: 0, max: 9, step: 1, value: 7 },
+        { key: "pp-motion-blur", label: "速度场运动模糊 (McGuire)", kind: "boolean", value: false },
+        { key: "pp-mb-shutter", label: "快门开角比", kind: "number", min: 0.1, max: 1.0, step: 0.05, value: 0.5 },
+        { key: "pp-mb-radius", label: "最大模糊半径 (px)", kind: "number", min: 4, max: 40, step: 2, value: 24 }
       ]
     },
     {

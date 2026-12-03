@@ -155,6 +155,10 @@ export type FrameProgramRequest = FrameProgramBase &
         lensFlareEnabled?: boolean;
         /** Optional UE5 64x36x32 3D Bilateral Grid Local Exposure & Clarity fused into Uber Present. */
         localExposureEnabled?: boolean;
+        /** Optional Post-FSR3 UE5 Diaphragm Depth of Field (output domain). */
+        depthOfFieldEnabled?: boolean;
+        /** Optional Post-FSR3 McGuire 2012/2014 Velocity Motion Blur (output domain). */
+        motionBlurEnabled?: boolean;
         /** Optional final debug resolve. `none` keeps the production presentation. */
         debugView?: RenderDebugView;
       }>
@@ -868,6 +872,8 @@ function normalizeRequest(request: FrameProgramRequest): FrameProgramRequest {
     bloomEnabled: request.bloomEnabled !== false,
     lensFlareEnabled: request.lensFlareEnabled === true,
     localExposureEnabled: request.localExposureEnabled === true,
+    depthOfFieldEnabled: request.depthOfFieldEnabled === true,
+    motionBlurEnabled: request.motionBlurEnabled === true,
     debugView,
   });
 }
@@ -923,6 +929,8 @@ function structuralKey(request: FrameProgramRequest): string {
     request.bloomEnabled !== false,
     request.lensFlareEnabled === true,
     request.localExposureEnabled === true,
+    request.depthOfFieldEnabled === true,
+    request.motionBlurEnabled === true,
     request.debugView ?? RenderDebugViewValue.None,
   ]);
 }

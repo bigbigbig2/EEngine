@@ -3,12 +3,14 @@ import type { OctahedralImpostorPass } from "../foliage/OctahedralImpostorPass.j
 import type { GroundCoverPass } from "../foliage/GroundCoverPass.js";
 import type { BendScreenSpaceShadowsPass } from "../lighting/BendScreenSpaceShadowsPass.js";
 import { BEND_SSS_MAX_LOCAL_LIGHTS } from "../lighting/BendScreenSpaceShadowsPass.js";
-import { NATIVE_LOCAL_CONTACT_SHADOW_BINDING } from "../../shaders/native/native_surface.js";
+import { NATIVE_LOCAL_CONTACT_SHADOW_BINDING } from "../../gpu/FinalPixelAbi.js";
 import {
   LOCAL_EXPOSURE_LOG_MIN,
   LOCAL_EXPOSURE_LOG_SPAN,
   type LocalExposurePass
 } from "../post/LocalExposurePass.js";
+import type { DiaphragmDofPass } from "../post/DiaphragmDofPass.js";
+import type { MotionBlurPass } from "../post/MotionBlurPass.js";
 import type { DirectionalLight } from "../../light/DirectionalLight.js";
 import { nativeSurfaceDebugMode, isNativeSurfaceOverlay } from "../../debug/NativeSurfaceDebug.js";
 import { cloudEntries } from "../environment/CloudResources.js";
@@ -75,6 +77,8 @@ export type FrameProgramOwners = Readonly<{
   bendSss?: BendScreenSpaceShadowsPass;
   transparency: NativeTransparency;
   radiometry: GpuRadiometryPass;
+  depthOfField?: DiaphragmDofPass;
+  motionBlur?: MotionBlurPass;
   localExposure?: LocalExposurePass;
   bloom: BloomPass;
   present: SurfacePresentPass;
@@ -2613,6 +2617,52 @@ function compileSceneGraph(
     boltNode.read(result.frame.depth);
     boltNode.read(gpuPreviousExposure);
     reconstructedRadiance = boltNode.write(reconstructedRadianceInput);
+  }
+  // Anchor P1 strict resolution-domain order: Post-FSR3/TAA -> Diaphragm DoF -> McGuire Motion Blur -> Radiometry -> LocalExposure -> Bloom -> Uber Present.
+  if (request.depthOfFieldEnabled === true && owners.depthOfField !== undefined && !aoTemporalPreview) {
+    const dofInput = reconstructedRadiance;
+    reconstructedRadiance = graph.withStage("radiometry", "depthOfField", () =>
+      owners.depthOfField!.addToGraph(graph, {
+        scene: dofInput,
+        depth: result.frame.depth,
+        width: request.outputWidth,
+        height: request.outputHeight,
+        depthWidth: request.internalWidth,
+        depthHeight: request.internalHeight,
+        enabled: true,
+        bindDynamic: bind("dof-post", (bindings) => ({
+          settings: bindings.postProcess?.depthOfField,
+          cameraNear: bindings.camera.near,
+          cameraFar: bindings.camera.far,
+          isInfiniteFar: bindings.camera.isInfiniteFar
+        }))
+      })
+    );
+  }
+  if (request.motionBlurEnabled === true && owners.motionBlur !== undefined && !aoTemporalPreview) {
+    const mbInput = reconstructedRadiance;
+    reconstructedRadiance = graph.withStage("radiometry", "motionBlur", () =>
+      owners.motionBlur!.addToGraph(graph, {
+        scene: mbInput,
+        depth: result.frame.depth,
+        seed,
+        width: request.outputWidth,
+        height: request.outputHeight,
+        depthWidth: request.internalWidth,
+        depthHeight: request.internalHeight,
+        seedWidth: request.internalWidth,
+        seedHeight: request.internalHeight,
+        enabled: true,
+        bindDynamic: bind("motion-blur-post", (bindings) => ({
+          settings: bindings.postProcess?.motionBlur,
+          cameraNear: bindings.camera.near,
+          cameraFar: bindings.camera.far,
+          isInfiniteFar: bindings.camera.isInfiniteFar,
+          actualFps: bindings.postProcessActualFps ?? 60,
+          frameIndex: bindings.postProcessFrameIndex ?? bindings.frameIndex
+        }))
+      })
+    );
   }
   const radiometry = graph.withStage("radiometry", "radiometry", () =>
     owners.radiometry.addToGraph(
