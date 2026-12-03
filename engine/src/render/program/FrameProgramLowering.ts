@@ -2565,7 +2565,11 @@ function compileSceneGraph(
           width: request.outputWidth,
           height: request.outputHeight,
           enabled: true,
-          lensFlareEnabled: request.lensFlareEnabled === true
+          lensFlareEnabled: request.lensFlareEnabled === true,
+          bindDynamic: bind("bloom-post", (bindings) => ({
+            settings: bindings.postProcess?.bloom,
+            lensFlareSettings: bindings.postProcess?.lensFlare
+          }))
         })
       )
     : null;
@@ -2645,6 +2649,7 @@ function compileSceneGraph(
         )
       : null);
   const fullDebugPresent = debugColor !== null && !isNativeSurfaceOverlay(request.debugView);
+  const allowPresentRcas = !fullDebugPresent && temporalPolicy === "native" && !aoTemporalPreview;
   graph.withStage("present", "present", () =>
     owners.present.addToGraph(
       graph,
@@ -2659,7 +2664,19 @@ function compileSceneGraph(
       isNativeSurfaceOverlay(request.debugView) ? (debugColor ?? undefined) : undefined,
       {
         bloomGlow: fullDebugPresent ? null : bloomGlow,
-        rcasSharpness: !fullDebugPresent && temporalPolicy === "native" && !aoTemporalPreview ? 0.2 : null
+        bindDynamic: bind("present-post", (bindings) => {
+          const post = bindings.postProcess;
+          return {
+            bloomSettings: post?.bloom,
+            filmFinish: post?.filmFinish,
+            colorGrading: post?.colorGrading,
+            toneMapping: post?.colorGrading.toneMapping ?? bindings.displayToneMapping ?? "engine",
+            // Anti-double-sharpening: FSR3 runs its own internal RCAS, so suppress Present RCAS when FSR3 is active.
+            rcasSharpness: allowPresentRcas ? (post?.filmFinish.rcasSharpness ?? 0.2) : null,
+            frameIndex: bindings.postProcessFrameIndex ?? 0,
+            localExposure: post?.localExposure
+          };
+        })
       }
     )
   );

@@ -5,18 +5,21 @@ import type { ResourceId } from "../../framegraph/ResourceHandle.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import { resolveTextureView } from "../RenderTargetViews.js";
+import type { BloomSettings } from "../post/PostProcessSettings.js";
 
 const UNIFORM_STRIDE = 256;
-const BLOOM_PASS_SLOTS = 9;
-const MAX_CACHED_EXTENTS = 8;
+const BLOOM_UNIFORM_BYTES = 32;
+const MAX_BLOOM_LEVELS = 6; // Mip 0 (1/2) .. Mip 5 (1/64) -> 12 passes max per view
+const SLOTS_PER_FRAME = 16;
+const UNIFORM_RING_SLOTS = 64;
 const LENS_FLARE_UNIFORM_BYTES = 48;
 
 /**
- * Optical lens flare controls modeled after Takram three-geospatial LensFlareNode (UE4 / Lena Piquet):
+ * Optical lens flare controls (UE5 / Jimenez / Takram-inspired camera-tracking optical ghosts & halo):
  * - Halo: chromatic aberration diffraction ring opposite bright unoccluded sources
- * - Glare: 6-ray directional iris diffraction starburst spikes
- * - Ghosts: subtle symmetric optical lens reflections along the screen center axis
- * Consumes Bloom's already depth/cloud/fog-occluded HDR bright-pass mips; 0 pass / 0 VRAM when disabled.
+ * - Ghosts: 6-element multi-coated symmetric optical bokeh reflections along the optical axis
+ * - Glare: optional directional iris diffraction spikes (default 0.0 = zero artificial starbursts)
+ * Consumes depth/cloud/fog-occluded HDR feature mips; strictly 0 pass / 0 VRAM when disabled.
  */
 export interface LensFlareSettings {
   readonly enabled: boolean;
@@ -30,9 +33,9 @@ export interface LensFlareSettings {
 
 export const DEFAULT_LENS_FLARE_SETTINGS: Readonly<LensFlareSettings> = Object.freeze({
   enabled: false,
-  haloIntensity: 0.36,
-  glareIntensity: 0.48,
-  ghostIntensity: 0.14,
+  haloIntensity: 0.32,
+  glareIntensity: 0.0,
+  ghostIntensity: 0.24,
   haloRadius: 0.38,
   haloThickness: 0.08,
   chromaticAberration: 0.0045
@@ -60,74 +63,125 @@ export function normalizeLensFlareSettings(
 }
 
 const WGSL = /* wgsl */ `
-struct Size {
+struct BloomParams {
   width: u32,
   height: u32,
+  threshold: f32,
+  knee: f32,
+  max_cap: f32,
+  radius: f32,
+  scatter_mode: u32,
+  pad0: u32,
 };
 
 @group(0) @binding(0) var source: texture_2d<f32>;
 @group(0) @binding(1) var output: texture_storage_2d<rgba16float, write>;
-@group(0) @binding(2) var<uniform> size: Size;
+@group(0) @binding(2) var<uniform> params: BloomParams;
 @group(0) @binding(3) var<storage, read> pre_exposure: array<f32>;
 @group(0) @binding(4) var bloom_sampler: sampler;
 
+const REC2020_LUMA: vec3f = vec3f(0.2627002, 0.6779981, 0.0593017);
+
+fn sanitize_rgb(c: vec3f) -> vec3f {
+  return select(vec3f(0.0), max(c, vec3f(0.0)), all(abs(c) <= vec3f(3.402823e38)));
+}
+
 fn load_clamped(tex: texture_2d<f32>, p: vec2i) -> vec3f {
   let d = vec2i(textureDimensions(tex));
-  return textureLoad(tex, clamp(p, vec2i(0), d - vec2i(1)), 0).rgb;
+  return sanitize_rgb(textureLoad(tex, clamp(p, vec2i(0), d - vec2i(1)), 0).rgb);
 }
 
-fn bright_sample(c: vec3f, p: f32) -> vec3f {
-  // Smooth luma-preserving firefly compression in scene units before downsampling:
-  // preserves exact linear threshold for normal emissives (<= 3x white) while preventing
-  // 50,000-radiance physical solar disk pixels from exploding across all 9 bloom mips.
-  let s = max(c / p, vec3f(0.0));
-  let l = dot(s, vec3f(0.2126, 0.7152, 0.0722));
-  if (l <= 1.0) {
+fn bloom_prefilter(c: vec3f, pre: f32) -> vec3f {
+  let safe = sanitize_rgb(c);
+  let s = safe / pre;
+  let l = dot(s, REC2020_LUMA);
+  if (l <= 1e-6) {
     return vec3f(0.0);
   }
-  const KNEE: f32 = 2.5;
-  const CAP: f32 = 5.2;
-  var mapped = s;
-  if (l > KNEE) {
-    let over = l - KNEE;
-    let span = CAP - KNEE;
-    let soft_l = KNEE + (over * span) / (over + span);
-    mapped = s * (soft_l / max(l, 1e-6));
+  let threshold = params.threshold;
+  let knee = max(params.knee, 1e-4);
+  var contribution = 1.0;
+  if (threshold > 1e-5) {
+    let soft = clamp(l - threshold + knee, 0.0, 2.0 * knee);
+    let curve = (soft * soft) / (4.0 * knee + 1e-5);
+    let excess = max(curve, l - threshold);
+    contribution = excess / max(l, 1e-5);
   }
-  return max(mapped - vec3f(1.0), vec3f(0.0)) * p;
+  var mapped = s * contribution;
+  // Smooth hue-preserving shoulder cap for extreme solar/firefly pixels.
+  let mapped_l = dot(mapped, REC2020_LUMA);
+  let cap = max(params.max_cap, 1.0);
+  let shoulder = cap * 0.5;
+  if (mapped_l > shoulder) {
+    let over = mapped_l - shoulder;
+    let soft_l = shoulder + (over * shoulder) / (over + shoulder);
+    mapped *= soft_l / max(mapped_l, 1e-6);
+  }
+  return max(mapped, vec3f(0.0)) * pre;
 }
 
+fn karis_weight(rgb: vec3f, pre: f32) -> f32 {
+  // Karis (2013) / Jimenez (2014) inverse-luminance weight in exposed units prevents sub-pixel firefly flicker.
+  let luma = dot(max(rgb, vec3f(0.0)) / pre, REC2020_LUMA);
+  return 1.0 / (1.0 + luma);
+}
+
+// Jimenez SIGGRAPH 2014 (Call of Duty: Advanced Warfare) 13-tap overlapping 5-box downsample + Karis Average.
 @compute @workgroup_size(8, 8)
 fn extract(@builtin(global_invocation_id) id: vec3u) {
-  if (id.x >= size.width || id.y >= size.height) {
+  if (id.x >= params.width || id.y >= params.height) {
     return;
   }
-  let p = vec2i(id.xy) * 2;
   let pre = max(pre_exposure[0], 1e-6);
-  var c = vec3f(0.0);
-  // Four bilinear Gaussian samples expand to this separable 4x4 kernel;
-  // per-tap firefly compression prevents single sun pixels from flooding the 4x4 footprint.
-  let weights = array<f32, 4>(1.0, 3.0, 3.0, 1.0);
-  for (var y = 0; y < 4; y++) {
-    for (var x = 0; x < 4; x++) {
-      c += weights[x] * weights[y] * bright_sample(load_clamped(source, p + vec2i(x - 1, y - 1)), pre);
-    }
-  }
-  textureStore(output, vec2i(id.xy), vec4f(c / 64.0, 1.0));
+  let out_size = vec2f(f32(params.width), f32(params.height));
+  let uv = (vec2f(id.xy) + vec2f(0.5)) / out_size;
+  let d = 1.0 / max(vec2f(textureDimensions(source)), vec2f(1.0));
+
+  // 13 bilinear taps forming 5 overlapping 2x2 sub-blocks (a..m)
+  let a = bloom_prefilter(textureSampleLevel(source, bloom_sampler, uv + vec2f(-2.0 * d.x, -2.0 * d.y), 0.0).rgb, pre);
+  let b = bloom_prefilter(textureSampleLevel(source, bloom_sampler, uv + vec2f( 0.0,       -2.0 * d.y), 0.0).rgb, pre);
+  let c = bloom_prefilter(textureSampleLevel(source, bloom_sampler, uv + vec2f( 2.0 * d.x, -2.0 * d.y), 0.0).rgb, pre);
+
+  let d0 = bloom_prefilter(textureSampleLevel(source, bloom_sampler, uv + vec2f(-2.0 * d.x,  0.0), 0.0).rgb, pre);
+  let e = bloom_prefilter(textureSampleLevel(source, bloom_sampler, uv, 0.0).rgb, pre);
+  let f = bloom_prefilter(textureSampleLevel(source, bloom_sampler, uv + vec2f( 2.0 * d.x,  0.0), 0.0).rgb, pre);
+
+  let g = bloom_prefilter(textureSampleLevel(source, bloom_sampler, uv + vec2f(-2.0 * d.x,  2.0 * d.y), 0.0).rgb, pre);
+  let h = bloom_prefilter(textureSampleLevel(source, bloom_sampler, uv + vec2f( 0.0,        2.0 * d.y), 0.0).rgb, pre);
+  let i = bloom_prefilter(textureSampleLevel(source, bloom_sampler, uv + vec2f( 2.0 * d.x,  2.0 * d.y), 0.0).rgb, pre);
+
+  let j = bloom_prefilter(textureSampleLevel(source, bloom_sampler, uv + vec2f(-d.x, -d.y), 0.0).rgb, pre);
+  let k = bloom_prefilter(textureSampleLevel(source, bloom_sampler, uv + vec2f( d.x, -d.y), 0.0).rgb, pre);
+  let l = bloom_prefilter(textureSampleLevel(source, bloom_sampler, uv + vec2f(-d.x,  d.y), 0.0).rgb, pre);
+  let m = bloom_prefilter(textureSampleLevel(source, bloom_sampler, uv + vec2f( d.x,  d.y), 0.0).rgb, pre);
+
+  let g0 = (j + k + l + m) * 0.25;
+  let g1 = (a + b + d0 + e) * 0.25;
+  let g2 = (b + c + e + f) * 0.25;
+  let g3 = (d0 + e + g + h) * 0.25;
+  let g4 = (e + f + h + i) * 0.25;
+
+  let kw0 = 0.5 * karis_weight(g0, pre);
+  let kw1 = 0.125 * karis_weight(g1, pre);
+  let kw2 = 0.125 * karis_weight(g2, pre);
+  let kw3 = 0.125 * karis_weight(g3, pre);
+  let kw4 = 0.125 * karis_weight(g4, pre);
+  let w_sum = max(kw0 + kw1 + kw2 + kw3 + kw4, 1e-6);
+  let result = (g0 * kw0 + g1 * kw1 + g2 * kw2 + g3 * kw3 + g4 * kw4) / w_sum;
+
+  textureStore(output, vec2i(id.xy), vec4f(max(result, vec3f(0.0)), 1.0));
 }
 
 fn lens_feature_sample(c: vec3f, p: f32) -> vec3f {
-  // Dedicated high-HDR lens flare extraction (decoupled from Bloom's CAP=5.2 firefly clamp):
-  // strictly ignores bright sunlit clouds, snow, and walls (l/p <= 2.5) while preserving
-  // high dynamic headroom (up to 32x white) for unoccluded sun disks & blazing speculars.
-  let s = max(c / p, vec3f(0.0));
-  let l = dot(s, vec3f(0.2126, 0.7152, 0.0722));
-  const THRESHOLD: f32 = 3.2;
+  // Dedicated high-HDR lens flare extraction (ignores normal walls/clouds, preserves sun & bright lamps).
+  let s = sanitize_rgb(c) / p;
+  let l = dot(s, REC2020_LUMA);
+  const THRESHOLD: f32 = 2.6;
   if (l <= THRESHOLD) {
     return vec3f(0.0);
   }
-  const KNEE: f32 = 8.0;
-  const CAP: f32 = 32.0;
+  const KNEE: f32 = 7.5;
+  const CAP: f32 = 30.0;
   var mapped = s;
   if (l > KNEE) {
     let over = l - KNEE;
@@ -141,14 +195,13 @@ fn lens_feature_sample(c: vec3f, p: f32) -> vec3f {
 
 @compute @workgroup_size(8, 8)
 fn lens_feature(@builtin(global_invocation_id) id: vec3u) {
-  if (id.x >= size.width || id.y >= size.height) {
+  if (id.x >= params.width || id.y >= params.height) {
     return;
   }
   let pre = max(pre_exposure[0], 1e-6);
-  let out_size = vec2f(f32(size.width), f32(size.height));
+  let out_size = vec2f(f32(params.width), f32(params.height));
   let src_texel = 1.0 / max(vec2f(textureDimensions(source)), vec2f(1.0));
   let uv = (vec2f(id.xy) + vec2f(0.5)) / out_size;
-  // 4 bilinear taps cover the full 4x4 full-res footprint (1/4-res feature extraction, 0 subpixel shimmer).
   let s0 = textureSampleLevel(source, bloom_sampler, uv + vec2f(-src_texel.x, -src_texel.y), 0.0).rgb;
   let s1 = textureSampleLevel(source, bloom_sampler, uv + vec2f(src_texel.x, -src_texel.y), 0.0).rgb;
   let s2 = textureSampleLevel(source, bloom_sampler, uv + vec2f(-src_texel.x, src_texel.y), 0.0).rgb;
@@ -162,79 +215,75 @@ fn lens_feature(@builtin(global_invocation_id) id: vec3u) {
   textureStore(output, vec2i(id.xy), vec4f(c, 1.0));
 }
 
+// Jimenez 2014 13-tap overlapping 5-box downsample across all pyramid levels (energy-preserving).
 @compute @workgroup_size(8, 8)
 fn downsample(@builtin(global_invocation_id) id: vec3u) {
-  if (id.x >= size.width || id.y >= size.height) {
+  if (id.x >= params.width || id.y >= params.height) {
     return;
   }
-  let source_size = vec2f(textureDimensions(source));
-  let uv = (vec2f(id.xy) + vec2f(0.5)) / vec2f(f32(size.width), f32(size.height));
-  let texel = 1.0 / source_size;
-  var c = vec3f(0.0);
-  if (u32(source_size.x) % 2u == 0u && u32(source_size.y) % 2u == 0u) {
-    // Filament bloomDownsample9: 6x6 support, nine bilinear taps.
-    let shift = texel * (1.5 + 0.261629);
-    let wa = 7.46602 / 32.0;
-    let wb = 1.0 - 2.0 * wa;
-    c = textureSampleLevel(source, bloom_sampler, uv, 0.0).rgb * (wb * wb);
-    for (var y = -1; y <= 1; y++) {
-      for (var x = -1; x <= 1; x++) {
-        if (x == 0 && y == 0) {
-          continue;
-        }
-        let weight = select(wa, wb, x == 0) * select(wa, wb, y == 0);
-        c += textureSampleLevel(source, bloom_sampler, uv + vec2f(f32(x), f32(y)) * shift, 0.0).rgb * weight;
-      }
-    }
-  } else {
-    // Filament bloomDownsample: five weighted 4x4 boxes, 13 taps.
-    let d = texel;
-    let center = textureSampleLevel(source, bloom_sampler, uv, 0.0).rgb;
-    let lt = textureSampleLevel(source, bloom_sampler, uv + vec2f(-d.x, -d.y), 0.0).rgb;
-    let rt = textureSampleLevel(source, bloom_sampler, uv + vec2f(d.x, -d.y), 0.0).rgb;
-    let rb = textureSampleLevel(source, bloom_sampler, uv + vec2f(d.x, d.y), 0.0).rgb;
-    let lb = textureSampleLevel(source, bloom_sampler, uv + vec2f(-d.x, d.y), 0.0).rgb;
-    let lt2 = textureSampleLevel(source, bloom_sampler, uv + vec2f(-2.0 * d.x, -2.0 * d.y), 0.0).rgb;
-    let rt2 = textureSampleLevel(source, bloom_sampler, uv + vec2f(2.0 * d.x, -2.0 * d.y), 0.0).rgb;
-    let rb2 = textureSampleLevel(source, bloom_sampler, uv + vec2f(2.0 * d.x, 2.0 * d.y), 0.0).rgb;
-    let lb2 = textureSampleLevel(source, bloom_sampler, uv + vec2f(-2.0 * d.x, 2.0 * d.y), 0.0).rgb;
-    let left = textureSampleLevel(source, bloom_sampler, uv + vec2f(-2.0 * d.x, 0.0), 0.0).rgb;
-    let top = textureSampleLevel(source, bloom_sampler, uv + vec2f(0.0, -2.0 * d.y), 0.0).rgb;
-    let right = textureSampleLevel(source, bloom_sampler, uv + vec2f(2.0 * d.x, 0.0), 0.0).rgb;
-    let bottom = textureSampleLevel(source, bloom_sampler, uv + vec2f(0.0, 2.0 * d.y), 0.0).rgb;
-    c = (lt + rt + rb + lb) * 0.125 +
-      (4.0 * center + 2.0 * (left + top + right + bottom) + lt2 + rt2 + rb2 + lb2) * 0.03125;
-  }
-  textureStore(output, vec2i(id.xy), vec4f(c, 1.0));
+  let source_size = max(vec2f(textureDimensions(source)), vec2f(1.0));
+  let uv = (vec2f(id.xy) + vec2f(0.5)) / vec2f(f32(params.width), f32(params.height));
+  let d = 1.0 / source_size;
+
+  let a = textureSampleLevel(source, bloom_sampler, uv + vec2f(-2.0 * d.x, -2.0 * d.y), 0.0).rgb;
+  let b = textureSampleLevel(source, bloom_sampler, uv + vec2f( 0.0,       -2.0 * d.y), 0.0).rgb;
+  let c = textureSampleLevel(source, bloom_sampler, uv + vec2f( 2.0 * d.x, -2.0 * d.y), 0.0).rgb;
+
+  let d0 = textureSampleLevel(source, bloom_sampler, uv + vec2f(-2.0 * d.x,  0.0), 0.0).rgb;
+  let e = textureSampleLevel(source, bloom_sampler, uv, 0.0).rgb;
+  let f = textureSampleLevel(source, bloom_sampler, uv + vec2f( 2.0 * d.x,  0.0), 0.0).rgb;
+
+  let g = textureSampleLevel(source, bloom_sampler, uv + vec2f(-2.0 * d.x,  2.0 * d.y), 0.0).rgb;
+  let h = textureSampleLevel(source, bloom_sampler, uv + vec2f( 0.0,        2.0 * d.y), 0.0).rgb;
+  let i = textureSampleLevel(source, bloom_sampler, uv + vec2f( 2.0 * d.x,  2.0 * d.y), 0.0).rgb;
+
+  let j = textureSampleLevel(source, bloom_sampler, uv + vec2f(-d.x, -d.y), 0.0).rgb;
+  let k = textureSampleLevel(source, bloom_sampler, uv + vec2f( d.x, -d.y), 0.0).rgb;
+  let l = textureSampleLevel(source, bloom_sampler, uv + vec2f(-d.x,  d.y), 0.0).rgb;
+  let m = textureSampleLevel(source, bloom_sampler, uv + vec2f( d.x,  d.y), 0.0).rgb;
+
+  let result =
+    e * 0.125 +
+    (a + c + g + i) * 0.03125 +
+    (b + d0 + f + h) * 0.0625 +
+    (j + k + l + m) * 0.125;
+
+  textureStore(output, vec2i(id.xy), vec4f(sanitize_rgb(result), 1.0));
 }
 
 @group(1) @binding(0) var low: texture_2d<f32>;
 @group(1) @binding(1) var high: texture_2d<f32>;
 @group(1) @binding(2) var up_output: texture_storage_2d<rgba16float, write>;
-@group(1) @binding(3) var<uniform> up_size: Size;
+@group(1) @binding(3) var<uniform> up_params: BloomParams;
 @group(1) @binding(4) var up_sampler: sampler;
 
+// Jimenez 2014 progressive 3x3 Tent filter upsample with configurable radius & scatter energy conservation.
 @compute @workgroup_size(8, 8)
 fn upsample(@builtin(global_invocation_id) id: vec3u) {
-  if (id.x >= up_size.width || id.y >= up_size.height) {
+  if (id.x >= up_params.width || id.y >= up_params.height) {
     return;
   }
   let p = vec2i(id.xy);
   let h = load_clamped(high, p);
-  let uv = (vec2f(p) + vec2f(0.5)) / vec2f(f32(up_size.width), f32(up_size.height));
-  let d = 1.0 / vec2f(textureDimensions(high));
-  // Filament High bloomUpsample: center 4, edges 2, corners 1.
-  var b = 4.0 * textureSampleLevel(low, up_sampler, uv, 0.0).rgb;
-  for (var y = -1; y <= 1; y++) {
-    for (var x = -1; x <= 1; x++) {
-      if (x == 0 && y == 0) {
-        continue;
-      }
-      let weight = select(1.0, 2.0, x == 0 || y == 0);
-      b += weight * textureSampleLevel(low, up_sampler, uv + vec2f(f32(x), f32(y)) * d, 0.0).rgb;
-    }
-  }
-  textureStore(up_output, p, vec4f(h + b / 16.0, 1.0));
+  let uv = (vec2f(p) + vec2f(0.5)) / vec2f(f32(up_params.width), f32(up_params.height));
+  let d = (1.0 / max(vec2f(textureDimensions(low)), vec2f(1.0))) * up_params.radius;
+
+  let a = textureSampleLevel(low, up_sampler, uv + vec2f(-d.x, -d.y), 0.0).rgb;
+  let b = textureSampleLevel(low, up_sampler, uv + vec2f( 0.0, -d.y), 0.0).rgb;
+  let c = textureSampleLevel(low, up_sampler, uv + vec2f( d.x, -d.y), 0.0).rgb;
+
+  let d0 = textureSampleLevel(low, up_sampler, uv + vec2f(-d.x,  0.0), 0.0).rgb;
+  let e = textureSampleLevel(low, up_sampler, uv, 0.0).rgb;
+  let f = textureSampleLevel(low, up_sampler, uv + vec2f( d.x,  0.0), 0.0).rgb;
+
+  let g = textureSampleLevel(low, up_sampler, uv + vec2f(-d.x,  d.y), 0.0).rgb;
+  let h0 = textureSampleLevel(low, up_sampler, uv + vec2f( 0.0,  d.y), 0.0).rgb;
+  let i = textureSampleLevel(low, up_sampler, uv + vec2f( d.x,  d.y), 0.0).rgb;
+
+  let tent = (e * 4.0 + (b + d0 + f + h0) * 2.0 + (a + c + g + i)) * (1.0 / 16.0);
+  let safe_tent = sanitize_rgb(tent);
+  let combined = select(h + safe_tent * 0.65, mix(h, safe_tent, 0.55), up_params.scatter_mode != 0u);
+  textureStore(up_output, p, vec4f(max(combined, vec3f(0.0)), 1.0));
 }
 
 struct LensFlareParams {
@@ -280,7 +329,7 @@ fn lf_sample_chromatic(
 
 fn lf_screen_vignette(uv: vec2f) -> f32 {
   let d = length((uv - vec2f(0.5)) * 2.0);
-  return smoothstep(1.42, 0.28, d);
+  return smoothstep(1.38, 0.22, d);
 }
 
 @compute @workgroup_size(8, 8)
@@ -301,8 +350,7 @@ fn lens_flare(@builtin(global_invocation_id) id: vec3u) {
 
   var flare = vec3f(0.0);
 
-  // 1. Chromatic Aberration Diffraction Halo Arc (Takram LensFlareNode / UE5).
-  // Samples soft 1/8-res bokeh feature buffer with tangential arc smoothing & spectral dispersion.
+  // 1. Chromatic Aberration Diffraction Halo Ring (camera-tracking optical arc, smooth edge fade).
   if (lf_params.halo_intensity > 1e-4) {
     let radial_vec = ghost_vec * aspect_v;
     let radial_len = length(radial_vec);
@@ -327,41 +375,37 @@ fn lens_flare(@builtin(global_invocation_id) id: vec3u) {
       }
     }
     let edge_w = smoothstep(0.04, 0.18, radial_len) * lf_screen_vignette(uv);
-    flare += halo_col * (edge_w * lf_params.halo_intensity * 1.35);
+    flare += halo_col * (edge_w * lf_params.halo_intensity * 1.25);
   }
 
-  // 2. Multi-Coated Optical Lens Ghosts (5 well-spaced bokeh reflections along screen-center axis).
+  // 2. Multi-Coated Optical Lens Ghosts (6 soft bokeh elements along the optical axis).
   if (lf_params.ghost_intensity > 1e-4) {
     let disp_len = length(ghost_vec);
     let disp_dir = select(vec2f(1.0, 0.0), ghost_vec / max(disp_len, 1e-5), disp_len > 1e-5);
-    // Position multiplier k = 1 / inv_scale places reflections at k = {-1.32, -0.70, -0.32, +0.48, +1.48} * S.
-    let inv_scales = array<f32, 5>(-0.76, -1.42, -3.10, 2.08, 0.68);
-    let tints = array<vec3f, 5>(
-      vec3f(0.84, 1.06, 1.18),
-      vec3f(0.76, 1.12, 0.94),
-      vec3f(1.08, 0.86, 1.16),
-      vec3f(1.16, 0.96, 0.74),
-      vec3f(0.92, 0.88, 1.18)
+    let inv_scales = array<f32, 6>(-0.62, -1.18, -2.05, -3.45, 1.85, 0.72);
+    let tints = array<vec3f, 6>(
+      vec3f(0.84, 1.06, 1.20),
+      vec3f(0.76, 1.12, 0.96),
+      vec3f(1.08, 0.88, 1.16),
+      vec3f(0.92, 1.10, 0.84),
+      vec3f(1.16, 0.96, 0.76),
+      vec3f(0.90, 0.88, 1.18)
     );
-    let weights = array<f32, 5>(0.68, 1.08, 0.88, 0.60, 0.64);
+    let weights = array<f32, 6>(0.58, 0.96, 1.05, 0.76, 0.62, 0.56);
     var ghosts = vec3f(0.0);
-    for (var i = 0; i < 5; i++) {
+    for (var i = 0; i < 6; i++) {
       let g_uv = vec2f(0.5) + ghost_vec * inv_scales[i];
       if (all(g_uv >= vec2f(0.0)) && all(g_uv <= vec2f(1.0))) {
-        let g_dist = length((g_uv - vec2f(0.5)) * 1.35);
-        let w = pow(clamp(1.0 - g_dist, 0.0, 1.0), 1.65) * weights[i];
-        ghosts +=
-          lf_sample_chromatic(lf_mip2, g_uv, disp_dir, aberr * 1.45) *
-          tints[i] *
-          w;
+        let g_dist = length((g_uv - vec2f(0.5)) * 1.38);
+        let edge_fade = smoothstep(1.0, 0.15, g_dist);
+        let w = pow(clamp(1.0 - g_dist, 0.0, 1.0), 1.55) * edge_fade * weights[i];
+        ghosts += lf_sample_chromatic(lf_mip2, g_uv, disp_dir, aberr * 1.65) * tints[i] * w;
       }
     }
-    flare += ghosts * (lf_params.ghost_intensity * 1.05);
+    flare += ghosts * (lf_params.ghost_intensity * 1.05 * lf_screen_vignette(uv));
   }
 
-  // 3. Silky Bead-Free 6-Ray Iris Diffraction Glare Starburst (UE5 / Takram 6-blade aperture).
-  // Tight 1/4-res inner core (0.5 texel steps) + Nyquist-oversampled 1/8-res outer rays (0.62 texel steps)
-  // completely eliminate dotted/beaded ray stepping while preserving crisp optical prism sheen.
+  // 3. Optional Iris Diffraction Glare (default glare_intensity == 0.0 -> zero artificial starburst spikes).
   if (lf_params.glare_intensity > 1e-4) {
     let axes = array<vec2f, 3>(
       vec2f(0.9659258, 0.2588190),
@@ -372,7 +416,6 @@ fn lens_flare(@builtin(global_invocation_id) id: vec3u) {
     for (var a = 0; a < 3; a++) {
       let dir = axes[a] * inv_aspect;
       let disp_spec = dir * (aberr * 0.24);
-      // Inner sharp core bridge on 1/4-res feature buffer
       var core_decay = 0.85;
       for (var c = 1; c <= 4; c++) {
         let off = dir * (f32(c) * 0.0020);
@@ -381,12 +424,11 @@ fn lens_flare(@builtin(global_invocation_id) id: vec3u) {
         glare += (tap_pos + tap_neg) * (vec3f(1.08, 1.00, 0.90) * core_decay * 0.22);
         core_decay *= 0.76;
       }
-      // Silky Nyquist-oversampled outer diffraction spikes on 1/8-res soft bokeh buffer
       var decay = 0.94;
-      for (var s = 1; s <= 30; s++) {
+      for (var s = 1; s <= 24; s++) {
         let sf = f32(s);
-        let off = dir * (sf * 0.0046);
-        let tip = sf / 30.0;
+        let off = dir * (sf * 0.0048);
+        let tip = sf / 24.0;
         let spectral = mix(vec3f(1.08, 0.99, 0.88), vec3f(0.78, 0.94, 1.16), tip);
         let tap_pos = lf_sample_chromatic(lf_mip2, uv + off, disp_spec, 1.0);
         let tap_neg = lf_sample_chromatic(lf_mip2, uv - off, -disp_spec, 1.0);
@@ -397,8 +439,7 @@ fn lens_flare(@builtin(global_invocation_id) id: vec3u) {
     flare += glare * (lf_params.glare_intensity * 0.23);
   }
 
-  // Soft cinematic headroom limiter so max-intensity sliders never blow out or overflow f16.
-  let flare_luma = dot(flare, vec3f(0.2126, 0.7152, 0.0722));
+  let flare_luma = dot(flare, REC2020_LUMA);
   let flare_cap = pre * 28.0;
   if (flare_luma > flare_cap * 0.5) {
     let over = flare_luma - flare_cap * 0.5;
@@ -409,6 +450,31 @@ fn lens_flare(@builtin(global_invocation_id) id: vec3u) {
   textureStore(lf_output, p, vec4f(max(base_bloom + flare, vec3f(0.0)), 1.0));
 }
 `;
+
+export interface BloomDynamicParams {
+  readonly settings?: Readonly<BloomSettings>;
+  readonly lensFlareSettings?: Readonly<LensFlareSettings>;
+}
+
+export interface BloomGraphInput {
+  readonly scene: ResourceId;
+  readonly preExposure: ResourceId;
+  readonly width: number;
+  readonly height: number;
+  readonly enabled?: boolean;
+  readonly lensFlareEnabled?: boolean;
+  readonly settings?: Readonly<BloomSettings>;
+  readonly lensFlareSettings?: Readonly<LensFlareSettings>;
+  readonly bindDynamic?: BloomDynamicParams;
+}
+
+const FALLBACK_BLOOM_PARAMS = {
+  threshold: 1.0,
+  knee: 0.5,
+  maxLuminanceCap: 6.0,
+  radius: 1.0,
+  mode: "scatter" as const
+};
 
 export class BloomPass {
   private readonly sampler: GPUSampler;
@@ -421,14 +487,17 @@ export class BloomPass {
   private readonly upPipeline: PreparedComputePipeline;
   private readonly lensFeaturePipeline: PreparedComputePipeline;
   private readonly lensFlarePipeline: PreparedComputePipeline;
+  private uniformBuffer: GPUBuffer | null = null;
+  private uniformSlotCursor = 0;
+  private readonly uniformScratch = new ArrayBuffer(BLOOM_UNIFORM_BYTES);
+  private readonly uniformU32 = new Uint32Array(this.uniformScratch);
+  private readonly uniformF32 = new Float32Array(this.uniformScratch);
   private lensFlareUniform: GPUBuffer | null = null;
   private readonly lensFlareScratch = new ArrayBuffer(LENS_FLARE_UNIFORM_BYTES);
   private readonly lensFlareU32 = new Uint32Array(this.lensFlareScratch);
   private readonly lensFlareF32 = new Float32Array(this.lensFlareScratch);
   private lensFlareSettings: Readonly<LensFlareSettings> = DEFAULT_LENS_FLARE_SETTINGS;
   private readonly bindGroups = new GpuBindGroupCache();
-  private readonly sizeBuffers = new Map<string, GPUBuffer>();
-  private readonly retiredSizeBuffers: GPUBuffer[] = [];
 
   constructor(private readonly device: GPUDevice) {
     this.sampler = device.createSampler({
@@ -438,7 +507,7 @@ export class BloomPass {
       addressModeU: "clamp-to-edge",
       addressModeV: "clamp-to-edge"
     });
-    const module = device.createShaderModule({ label: "Bloom High core", code: WGSL });
+    const module = device.createShaderModule({ label: "Bloom Jimenez 13-tap core", code: WGSL });
     this.extractLayout = device.createBindGroupLayout({
       label: "Bloom/extract layout",
       entries: [
@@ -448,7 +517,11 @@ export class BloomPass {
           visibility: GPUShaderStage.COMPUTE,
           storageTexture: { access: "write-only", format: "rgba16float" }
         },
-        { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform", minBindingSize: 8 } },
+        {
+          binding: 2,
+          visibility: GPUShaderStage.COMPUTE,
+          buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: BLOOM_UNIFORM_BYTES }
+        },
         { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
         { binding: 4, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } }
       ]
@@ -462,7 +535,11 @@ export class BloomPass {
           visibility: GPUShaderStage.COMPUTE,
           storageTexture: { access: "write-only", format: "rgba16float" }
         },
-        { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform", minBindingSize: 8 } },
+        {
+          binding: 2,
+          visibility: GPUShaderStage.COMPUTE,
+          buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: BLOOM_UNIFORM_BYTES }
+        },
         { binding: 4, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } }
       ]
     });
@@ -476,7 +553,11 @@ export class BloomPass {
           visibility: GPUShaderStage.COMPUTE,
           storageTexture: { access: "write-only", format: "rgba16float" }
         },
-        { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform", minBindingSize: 8 } },
+        {
+          binding: 3,
+          visibility: GPUShaderStage.COMPUTE,
+          buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: BLOOM_UNIFORM_BYTES }
+        },
         { binding: 4, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } }
       ]
     });
@@ -502,17 +583,17 @@ export class BloomPass {
       ]
     });
     this.extractPipeline = new PreparedComputePipeline(device, {
-      label: "Bloom/extract",
+      label: "Bloom/extract 13-tap Karis",
       layout: device.createPipelineLayout({ bindGroupLayouts: [this.extractLayout] }),
       compute: { module, entryPoint: "extract" }
     });
     this.downPipeline = new PreparedComputePipeline(device, {
-      label: "Bloom/downsample",
+      label: "Bloom/downsample 13-tap",
       layout: device.createPipelineLayout({ bindGroupLayouts: [this.downLayout] }),
       compute: { module, entryPoint: "downsample" }
     });
     this.upPipeline = new PreparedComputePipeline(device, {
-      label: "Bloom/upsample",
+      label: "Bloom/upsample tent",
       layout: device.createPipelineLayout({ bindGroupLayouts: [emptyLayout, this.upLayout] }),
       compute: { module, entryPoint: "upsample" }
     });
@@ -560,61 +641,46 @@ export class BloomPass {
     return this.lensFlareUniform;
   }
 
-  private obtainSizeBuffer(width: number, height: number): GPUBuffer {
-    const key = `${width}x${height}`;
-    const cached = this.sizeBuffers.get(key);
-    if (cached !== undefined) {
-      return cached;
+  private obtainUniformBuffer(): GPUBuffer {
+    if (!this.uniformBuffer) {
+      this.uniformBuffer = this.device.createBuffer({
+        label: "Bloom/params ring",
+        size: UNIFORM_RING_SLOTS * UNIFORM_STRIDE,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+      });
     }
-    const extent = (level: number): readonly [number, number] => [
-      Math.max(1, width >> level),
-      Math.max(1, height >> level)
-    ];
-    const data = new Uint32Array((BLOOM_PASS_SLOTS * UNIFORM_STRIDE) / 4);
-    const writeSlot = (slot: number, slotWidth: number, slotHeight: number): void => {
-      const base = (slot * UNIFORM_STRIDE) / 4;
-      data[base] = slotWidth >>> 0;
-      data[base + 1] = slotHeight >>> 0;
-    };
-    writeSlot(0, extent(1)[0], extent(1)[1]);
-    for (let level = 2; level <= 5; level++) {
-      writeSlot(level - 1, extent(level)[0], extent(level)[1]);
-    }
-    for (let level = 3; level >= 0; level--) {
-      const slot = 5 + (3 - level);
-      const targetLevel = level + 1;
-      writeSlot(slot, extent(targetLevel)[0], extent(targetLevel)[1]);
-    }
-    const buffer = this.device.createBuffer({
-      label: `Bloom/mip sizes ${key}`,
-      size: BLOOM_PASS_SLOTS * UNIFORM_STRIDE,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
-    });
-    this.device.queue.writeBuffer(buffer, 0, data);
-    if (this.sizeBuffers.size >= MAX_CACHED_EXTENTS) {
-      const oldestKey = this.sizeBuffers.keys().next().value!;
-      const evicted = this.sizeBuffers.get(oldestKey)!;
-      this.sizeBuffers.delete(oldestKey);
-      this.retiredSizeBuffers.push(evicted);
-    }
-    this.sizeBuffers.set(key, buffer);
-    return buffer;
+    return this.uniformBuffer;
   }
 
-  /** Produces half-resolution pre-exposed glow (`Bloom/up0`), or `null` when disabled.
-   * Final upsample/composite is fused directly into SurfacePresentPass. */
-  addToGraph(
-    graph: FrameGraph,
-    input: {
-      scene: ResourceId;
-      preExposure: ResourceId;
-      width: number;
-      height: number;
-      enabled?: boolean;
-      lensFlareEnabled?: boolean;
-    }
-  ): ResourceId | null {
-    if (input.enabled === false) {
+  private writeBloomUniformSlot(
+    width: number,
+    height: number,
+    threshold: number,
+    knee: number,
+    maxCap: number,
+    radius: number,
+    scatterMode: boolean
+  ): { buffer: GPUBuffer; offset: number } {
+    const buffer = this.obtainUniformBuffer();
+    const slot = this.uniformSlotCursor;
+    this.uniformSlotCursor = (this.uniformSlotCursor + 1) % UNIFORM_RING_SLOTS;
+    const offset = slot * UNIFORM_STRIDE;
+    this.uniformU32[0] = width >>> 0;
+    this.uniformU32[1] = height >>> 0;
+    this.uniformF32[2] = threshold;
+    this.uniformF32[3] = knee;
+    this.uniformF32[4] = maxCap;
+    this.uniformF32[5] = radius;
+    this.uniformU32[6] = scatterMode ? 1 : 0;
+    this.uniformU32[7] = 0;
+    this.device.queue.writeBuffer(buffer, offset, this.uniformScratch);
+    return { buffer, offset };
+  }
+
+  /** Produces half-resolution pre-exposed glow (`Bloom/up0`), or `null` when disabled (A5: 0 Pass / 0 B). */
+  addToGraph(graph: FrameGraph, input: BloomGraphInput): ResourceId | null {
+    const settings = input.settings ?? FALLBACK_BLOOM_PARAMS;
+    if (input.enabled === false || (input.settings !== undefined && !input.settings.enabled)) {
       return null;
     }
     const baseWidth = input.width;
@@ -634,27 +700,65 @@ export class BloomPass {
         usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
       });
 
+    // Determine pyramid depth dynamically up to 6 levels (1/2 .. 1/64) while keeping >= 2x2 smallest mip
+    let mipCount = 2;
+    for (let l = 2; l <= MAX_BLOOM_LEVELS; l++) {
+      const [w, h] = extent(l);
+      if (w < 2 && h < 2) {
+        break;
+      }
+      mipCount = l;
+    }
+    const resolveParams = (bound: unknown) => {
+      const dyn = input.bindDynamic ? (bound as BloomDynamicParams | undefined) : undefined;
+      const active = dyn?.settings ?? input.settings ?? FALLBACK_BLOOM_PARAMS;
+      return {
+        scatterMode: active.mode === "scatter",
+        threshold: active.threshold,
+        knee: active.knee,
+        maxCap: active.maxLuminanceCap,
+        radius: active.radius,
+        lensFlare: dyn?.lensFlareSettings ?? input.lensFlareSettings ?? this.lensFlareSettings
+      };
+    };
+    const makeUniformEntry = (buffer: GPUBuffer) => ({
+      buffer,
+      offset: 0,
+      size: BLOOM_UNIFORM_BYTES
+    });
+
     let extract = -1;
+    const extractW = extent(1)[0];
+    const extractH = extent(1)[1];
     const first = graph.add(
       "Bloom/extract threshold",
-      { width: extent(1)[0], height: extent(1)[1] },
+      input.bindDynamic ?? {},
       (data, res, ctx) => {
         const command = ctx.encoder as GPUCommandContext;
-        const sizeBuffer = this.obtainSizeBuffer(baseWidth, baseHeight);
+        const p = resolveParams(data);
+        const { buffer, offset: dynOff } = this.writeBloomUniformSlot(
+          extractW,
+          extractH,
+          p.threshold,
+          p.knee,
+          p.maxCap,
+          p.radius,
+          p.scatterMode
+        );
         const group = this.bindGroups.create(this.device, {
           layout: this.extractLayout,
           entries: [
             { binding: 0, resource: resolveTextureView(res.get(input.scene)) },
             { binding: 1, resource: resolveTextureView(res.get(extract)) },
-            { binding: 2, resource: { buffer: sizeBuffer, offset: 0, size: 16 } },
+            { binding: 2, resource: makeUniformEntry(buffer) },
             { binding: 3, resource: { buffer: res.get(input.preExposure) as GPUBuffer } },
             { binding: 4, resource: this.sampler }
           ]
         });
         const pass = beginNativeComputePass(command, 167, { label: "Bloom/extract threshold" });
         pass.setPipeline(this.extractPipeline.requirePrepared());
-        pass.setBindGroup(0, group);
-        pass.dispatchWorkgroups(Math.ceil(data.width / 8), Math.ceil(data.height / 8));
+        pass.setBindGroup(0, group, [dynOff]);
+        pass.dispatchWorkgroups(Math.ceil(extractW / 8), Math.ceil(extractH / 8));
         pass.end();
       }
     );
@@ -663,22 +767,31 @@ export class BloomPass {
     first.read(input.preExposure);
     levels.push(extract);
 
-    for (let level = 2; level <= 5; level++) {
+    for (let level = 2; level <= mipCount; level++) {
       const source = levels[level - 2]!;
-      const slotOffset = (level - 1) * UNIFORM_STRIDE;
+      const [downW, downH] = extent(level);
       let output = -1;
       const node = graph.add(
         `Bloom/downsample ${level - 1}`,
-        { width: extent(level)[0], height: extent(level)[1] },
+        input.bindDynamic ?? {},
         (data, res, ctx) => {
           const command = ctx.encoder as GPUCommandContext;
-          const sizeBuffer = this.obtainSizeBuffer(baseWidth, baseHeight);
+          const p = resolveParams(data);
+          const { buffer, offset: dynOff } = this.writeBloomUniformSlot(
+            downW,
+            downH,
+            p.threshold,
+            p.knee,
+            p.maxCap,
+            p.radius,
+            p.scatterMode
+          );
           const group = this.bindGroups.create(this.device, {
             layout: this.downLayout,
             entries: [
               { binding: 0, resource: resolveTextureView(res.get(source)) },
               { binding: 1, resource: resolveTextureView(res.get(output)) },
-              { binding: 2, resource: { buffer: sizeBuffer, offset: slotOffset, size: 16 } },
+              { binding: 2, resource: makeUniformEntry(buffer) },
               { binding: 4, resource: this.sampler }
             ]
           });
@@ -686,8 +799,8 @@ export class BloomPass {
             label: `Bloom/downsample ${level - 1}`
           });
           pass.setPipeline(this.downPipeline.requirePrepared());
-          pass.setBindGroup(0, group);
-          pass.dispatchWorkgroups(Math.ceil(data.width / 8), Math.ceil(data.height / 8));
+          pass.setBindGroup(0, group, [dynOff]);
+          pass.dispatchWorkgroups(Math.ceil(downW / 8), Math.ceil(downH / 8));
           pass.end();
         }
       );
@@ -696,25 +809,34 @@ export class BloomPass {
       levels.push(output);
     }
 
-    for (let level = 3; level >= 0; level--) {
+    for (let level = mipCount - 2; level >= 0; level--) {
       const low = levels[level + 1]!;
       const high = levels[level]!;
       const targetLevel = level + 1;
-      const slotOffset = (5 + (3 - level)) * UNIFORM_STRIDE;
+      const [upW, upH] = extent(targetLevel);
       let output = -1;
       const node = graph.add(
         `Bloom/upsample ${level}`,
-        { width: extent(targetLevel)[0], height: extent(targetLevel)[1] },
+        input.bindDynamic ?? {},
         (data, res, ctx) => {
           const command = ctx.encoder as GPUCommandContext;
-          const sizeBuffer = this.obtainSizeBuffer(baseWidth, baseHeight);
+          const p = resolveParams(data);
+          const { buffer, offset: dynOff } = this.writeBloomUniformSlot(
+            upW,
+            upH,
+            p.threshold,
+            p.knee,
+            p.maxCap,
+            p.radius,
+            p.scatterMode
+          );
           const group = this.bindGroups.create(this.device, {
             layout: this.upLayout,
             entries: [
               { binding: 0, resource: resolveTextureView(res.get(low)) },
               { binding: 1, resource: resolveTextureView(res.get(high)) },
               { binding: 2, resource: resolveTextureView(res.get(output)) },
-              { binding: 3, resource: { buffer: sizeBuffer, offset: slotOffset, size: 16 } },
+              { binding: 3, resource: makeUniformEntry(buffer) },
               { binding: 4, resource: this.sampler }
             ]
           });
@@ -722,8 +844,8 @@ export class BloomPass {
             label: `Bloom/upsample ${level}`
           });
           pass.setPipeline(this.upPipeline.requirePrepared());
-          pass.setBindGroup(1, group);
-          pass.dispatchWorkgroups(Math.ceil(data.width / 8), Math.ceil(data.height / 8));
+          pass.setBindGroup(1, group, [dynOff]);
+          pass.dispatchWorkgroups(Math.ceil(upW / 8), Math.ceil(upH / 8));
           pass.end();
         }
       );
@@ -733,34 +855,44 @@ export class BloomPass {
       levels[level] = output;
     }
 
-    if (input.lensFlareEnabled) {
+    const initialLf = input.lensFlareSettings ?? this.lensFlareSettings;
+    const flareActive = input.lensFlareEnabled === true || initialLf.enabled;
+    if (flareActive) {
       const bloomOut = levels[0]!;
       const [feat1W, feat1H] = extent(2);
       const [feat2W, feat2H] = extent(3);
       const [lfW, lfH] = extent(1);
 
-      // 1/4-res dedicated high-HDR solar/specular feature extraction (decoupled from Bloom CAP=5.2)
       let lfFeat1 = -1;
       const featNode = graph.add(
         "Bloom/lens feature",
-        { width: feat1W, height: feat1H },
+        input.bindDynamic ?? {},
         (data, res, ctx) => {
           const command = ctx.encoder as GPUCommandContext;
-          const sizeBuffer = this.obtainSizeBuffer(baseWidth, baseHeight);
+          const p = resolveParams(data);
+          const { buffer, offset: dynOff } = this.writeBloomUniformSlot(
+            feat1W,
+            feat1H,
+            p.threshold,
+            p.knee,
+            p.maxCap,
+            p.radius,
+            p.scatterMode
+          );
           const group = this.bindGroups.create(this.device, {
             layout: this.extractLayout,
             entries: [
               { binding: 0, resource: resolveTextureView(res.get(input.scene)) },
               { binding: 1, resource: resolveTextureView(res.get(lfFeat1)) },
-              { binding: 2, resource: { buffer: sizeBuffer, offset: UNIFORM_STRIDE, size: 16 } },
+              { binding: 2, resource: makeUniformEntry(buffer) },
               { binding: 3, resource: { buffer: res.get(input.preExposure) as GPUBuffer } },
               { binding: 4, resource: this.sampler }
             ]
           });
           const pass = beginNativeComputePass(command, 169, { label: "Bloom/lens feature" });
           pass.setPipeline(this.lensFeaturePipeline.requirePrepared());
-          pass.setBindGroup(0, group);
-          pass.dispatchWorkgroups(Math.ceil(data.width / 8), Math.ceil(data.height / 8));
+          pass.setBindGroup(0, group, [dynOff]);
+          pass.dispatchWorkgroups(Math.ceil(feat1W / 8), Math.ceil(feat1H / 8));
           pass.end();
         }
       );
@@ -768,27 +900,35 @@ export class BloomPass {
       featNode.read(input.scene);
       featNode.read(input.preExposure);
 
-      // 1/8-res soft-bokeh feature downsample for coated optical lens ghosts
       let lfFeat2 = -1;
       const feat2Node = graph.add(
         "Bloom/lens feature blur",
-        { width: feat2W, height: feat2H },
+        input.bindDynamic ?? {},
         (data, res, ctx) => {
           const command = ctx.encoder as GPUCommandContext;
-          const sizeBuffer = this.obtainSizeBuffer(baseWidth, baseHeight);
+          const p = resolveParams(data);
+          const { buffer, offset: dynOff } = this.writeBloomUniformSlot(
+            feat2W,
+            feat2H,
+            p.threshold,
+            p.knee,
+            p.maxCap,
+            p.radius,
+            p.scatterMode
+          );
           const group = this.bindGroups.create(this.device, {
             layout: this.downLayout,
             entries: [
               { binding: 0, resource: resolveTextureView(res.get(lfFeat1)) },
               { binding: 1, resource: resolveTextureView(res.get(lfFeat2)) },
-              { binding: 2, resource: { buffer: sizeBuffer, offset: UNIFORM_STRIDE * 2, size: 16 } },
+              { binding: 2, resource: makeUniformEntry(buffer) },
               { binding: 4, resource: this.sampler }
             ]
           });
           const pass = beginNativeComputePass(command, 169, { label: "Bloom/lens feature blur" });
           pass.setPipeline(this.downPipeline.requirePrepared());
-          pass.setBindGroup(0, group);
-          pass.dispatchWorkgroups(Math.ceil(data.width / 8), Math.ceil(data.height / 8));
+          pass.setBindGroup(0, group, [dynOff]);
+          pass.dispatchWorkgroups(Math.ceil(feat2W / 8), Math.ceil(feat2H / 8));
           pass.end();
         }
       );
@@ -798,19 +938,19 @@ export class BloomPass {
       let flareOutput = -1;
       const flareNode = graph.add(
         "Bloom/lens flare",
-        { width: lfW, height: lfH },
+        input.bindDynamic ?? {},
         (data, res, ctx) => {
           const command = ctx.encoder as GPUCommandContext;
-          const lf = this.lensFlareSettings;
-          this.lensFlareU32[0] = data.width >>> 0;
-          this.lensFlareU32[1] = data.height >>> 0;
-          this.lensFlareF32[2] = lf.haloIntensity;
-          this.lensFlareF32[3] = lf.glareIntensity;
-          this.lensFlareF32[4] = lf.ghostIntensity;
-          this.lensFlareF32[5] = lf.haloRadius;
-          this.lensFlareF32[6] = lf.haloThickness;
-          this.lensFlareF32[7] = lf.chromaticAberration;
-          this.lensFlareF32[8] = data.width / Math.max(data.height, 1);
+          const lfSettings = resolveParams(data).lensFlare;
+          this.lensFlareU32[0] = lfW >>> 0;
+          this.lensFlareU32[1] = lfH >>> 0;
+          this.lensFlareF32[2] = lfSettings.haloIntensity;
+          this.lensFlareF32[3] = lfSettings.glareIntensity;
+          this.lensFlareF32[4] = lfSettings.ghostIntensity;
+          this.lensFlareF32[5] = lfSettings.haloRadius;
+          this.lensFlareF32[6] = lfSettings.haloThickness;
+          this.lensFlareF32[7] = lfSettings.chromaticAberration;
+          this.lensFlareF32[8] = lfW / Math.max(lfH, 1);
           this.lensFlareF32[9] = 0;
           this.lensFlareF32[10] = 0;
           this.lensFlareF32[11] = 0;
@@ -837,7 +977,7 @@ export class BloomPass {
           const pass = beginNativeComputePass(command, 169, { label: "Bloom/lens flare" });
           pass.setPipeline(this.lensFlarePipeline.requirePrepared());
           pass.setBindGroup(2, group);
-          pass.dispatchWorkgroups(Math.ceil(data.width / 8), Math.ceil(data.height / 8));
+          pass.dispatchWorkgroups(Math.ceil(lfW / 8), Math.ceil(lfH / 8));
           pass.end();
         }
       );
@@ -853,18 +993,13 @@ export class BloomPass {
   }
 
   destroy(): void {
+    this.uniformBuffer?.destroy();
+    this.uniformBuffer = null;
     this.lensFlareUniform?.destroy();
     this.lensFlareUniform = null;
-    for (const buffer of this.sizeBuffers.values()) {
-      buffer.destroy();
-    }
-    this.sizeBuffers.clear();
-    for (const buffer of this.retiredSizeBuffers) {
-      buffer.destroy();
-    }
-    this.retiredSizeBuffers.length = 0;
     this.bindGroups.clear();
   }
 }
 
 export const BLOOM_WGSL = WGSL;
+export const BLOOM_MAX_PASS_SLOTS = SLOTS_PER_FRAME;

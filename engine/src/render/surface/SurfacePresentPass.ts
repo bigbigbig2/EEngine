@@ -5,9 +5,37 @@ import type { ResourceId } from "../../framegraph/ResourceHandle.js";
 import { GpuBindGroupResourceCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import { PreparedRenderPipeline } from "../../gpu/PreparedPipeline.js";
 import { resolveTextureView } from "../RenderTargetViews.js";
-import { buildHdrDisplayLut, buildSdrDisplayLut, type SdrGradeOptions } from "./DisplayColorGrading.js";
+import {
+  BLUE_NOISE_TILE_SIZE,
+  buildProceduralLensDirtRgba8,
+  getBlueNoiseTileRgba8
+} from "../post/BlueNoiseDither.js";
+import {
+  DEFAULT_BLOOM_SETTINGS,
+  DEFAULT_FILM_FINISH_SETTINGS,
+  DEFAULT_LOCAL_EXPOSURE_SETTINGS,
+  type BloomSettings,
+  type ColorGradingSettings,
+  type FilmFinishSettings,
+  type LocalExposureSettings,
+  type ToneMappingMode
+} from "../post/PostProcessSettings.js";
+import {
+  buildHdrDisplayLut,
+  buildSdrDisplayLut,
+  colorGradingFingerprint,
+  colorGradingOptionsFromSettings,
+  type SdrGradeOptions
+} from "./DisplayColorGrading.js";
 
-const MAX_CACHED_PARAM_BUFFERS = 16;
+const PRESENT_UNIFORM_BYTES = 128;
+const PRESENT_UNIFORM_STRIDE = 256;
+const PRESENT_UNIFORM_SLOTS = 16;
+const FLAG_BLOOM_SCATTER = 1 << 0;
+const FLAG_LOCAL_EXPOSURE = 1 << 1;
+const FLAG_HDR_OUTPUT = 1 << 2;
+const FLAG_LENS_DIRT = 1 << 3;
+const FLAG_BLOOM_THRESHOLDED = 1 << 4;
 
 /** Maps user sharpness in [0, 1] to FsrRcasCon attenuation strength. */
 export function packPresentRcasStrength(sharpness: number): number {
@@ -18,20 +46,49 @@ export function packPresentRcasStrength(sharpness: number): number {
 }
 
 const PRESENT_COMMON_WGSL = /* wgsl */ `
-struct PresentParams {
+struct PresentUniforms {
   output_size: vec2u,
+  frame_index: u32,
+  flags: u32,
   rcas_strength: f32,
   bloom_weight: f32,
+  bloom_scatter: f32,
+  lens_dirt_intensity: f32,
+  vignette_intensity: f32,
+  vignette_smoothness: f32,
+  vignette_roundness: f32,
+  ca_intensity: f32,
+  vignette_tint: vec3f,
+  grain_intensity: f32,
+  grain_response: f32,
+  dither_scale: f32,
+  le_highlight_contrast: f32,
+  le_shadow_contrast: f32,
+  le_detail_strength: f32,
+  le_min_gain_ev: f32,
+  le_max_gain_ev: f32,
+  le_middle_grey_log2: f32,
+  bloom_tint: vec3f,
+  le_log_min: f32,
+  le_log_inv_span: f32,
+  pad0: f32,
+  pad1: f32,
+  pad2: f32,
 }
 
 @group(0) @binding(0) var surface_radiance: texture_2d<f32>;
-@group(0) @binding(1) var<uniform> params: PresentParams;
+@group(0) @binding(1) var<uniform> params: PresentUniforms;
 @group(0) @binding(2) var<storage, read> adapted_exposure: array<f32>;
 @group(0) @binding(3) var display_lut: texture_3d<f32>;
-@group(0) @binding(4) var display_lut_sampler: sampler;
+@group(0) @binding(4) var linear_sampler: sampler;
 @group(0) @binding(5) var<storage, read> pre_exposure: array<f32>;
 @group(0) @binding(6) var<uniform> display_exposure: f32;
 @group(0) @binding(7) var bloom_glow: texture_2d<f32>;
+@group(0) @binding(8) var lens_dirt: texture_2d<f32>;
+@group(0) @binding(9) var blue_noise: texture_2d<f32>;
+@group(0) @binding(10) var local_exposure_grid: texture_3d<f32>;
+
+const REC2020_LUMA: vec3f = vec3f(0.2627002, 0.6779981, 0.0593017);
 
 fn linear_to_logc(x: f32) -> f32 {
   return 0.244161 * log2(5.555556 * max(0.0, x) + 0.047996) / log2(10.0) + 0.386036;
@@ -41,20 +98,64 @@ fn rcas_luma2(rgb: vec3f) -> f32 {
   return rgb.b * 0.5 + (rgb.r * 0.5 + rgb.g);
 }
 
+fn sanitize_hdr(raw: vec3f) -> vec3f {
+  return select(vec3f(0.0), max(raw, vec3f(0.0)), all(abs(raw) <= vec3f(3.402823e38)));
+}
+
 fn load_exposed_radiance(pixel: vec2i, max_coord: vec2i, scale: f32) -> vec3f {
   let clamped = clamp(pixel, vec2i(0), max_coord);
-  let raw = textureLoad(surface_radiance, clamped, 0).rgb * scale;
-  return select(vec3f(0.0), max(raw, vec3f(0.0)), all(abs(raw) <= vec3f(3.402823e38)));
+  return sanitize_hdr(textureLoad(surface_radiance, clamped, 0).rgb * scale);
+}
+
+fn sample_exposed_radiance(uv: vec2f, scale: f32) -> vec3f {
+  let clamped_uv = clamp(uv, vec2f(0.0), vec2f(1.0));
+  return sanitize_hdr(textureSampleLevel(surface_radiance, linear_sampler, clamped_uv, 0.0).rgb * scale);
+}
+
+fn apply_local_exposure(hdr: vec3f, uv: vec2f) -> vec3f {
+  let luma = max(dot(hdr, REC2020_LUMA), 1e-5);
+  let log_lum = log2(luma);
+  let z_norm = clamp((log_lum - params.le_log_min) * params.le_log_inv_span, 0.0, 1.0);
+  let grid_dim = vec3f(textureDimensions(local_exposure_grid));
+  let uvw = (vec3f(uv, z_norm) * (grid_dim - vec3f(1.0)) + vec3f(0.5)) / max(grid_dim, vec3f(1.0));
+  let bilateral = textureSampleLevel(local_exposure_grid, linear_sampler, uvw, 0.0).rg;
+  if (bilateral.g <= 1e-4) {
+    return hdr;
+  }
+  let base_log = bilateral.r / bilateral.g;
+  let rel_base = base_log - params.le_middle_grey_log2;
+  let detail = log_lum - base_log;
+  let compressed_base = select(
+    rel_base * params.le_shadow_contrast,
+    rel_base * params.le_highlight_contrast,
+    rel_base > 0.0
+  );
+  let target_log = params.le_middle_grey_log2 + compressed_base + detail * params.le_detail_strength;
+  let gain_ev = clamp(target_log - log_lum, params.le_min_gain_ev, params.le_max_gain_ev);
+  return hdr * exp2(gain_ev);
 }
 
 fn resolve_terminal_scene(position_xy: vec2f) -> vec3f {
   let extent = textureDimensions(surface_radiance);
   let safe_out = max(params.output_size, vec2u(1u));
+  let uv = position_xy / vec2f(safe_out);
   let pixel = vec2i(min(vec2u(position_xy) * extent / safe_out, extent - vec2u(1u)));
   let max_coord = vec2i(extent) - vec2i(1);
   let exposure_scale = (adapted_exposure[0] / max(pre_exposure[0], 1e-6)) * display_exposure;
   var hdr = load_exposed_radiance(pixel, max_coord, exposure_scale);
 
+  // Step 1: Radial optical chromatic aberration (3-tap spectral fringe, strict 1-tap early out when 0).
+  if (params.ca_intensity > 1e-4) {
+    let centered = uv - vec2f(0.5);
+    let r2 = dot(centered, centered);
+    let shift = centered * (r2 * params.ca_intensity * 0.032);
+    let r_chan = sample_exposed_radiance(uv + shift, exposure_scale).r;
+    let g_chan = hdr.g;
+    let b_chan = sample_exposed_radiance(uv - shift, exposure_scale).b;
+    hdr = vec3f(r_chan, g_chan, b_chan);
+  }
+
+  // Step 2: Anti-double-sharpening RCAS (suppressed automatically when FSR3 internal RCAS is active).
   if (params.rcas_strength > 0.0) {
     let b = load_exposed_radiance(pixel + vec2i(0, -1), max_coord, exposure_scale);
     let d = load_exposed_radiance(pixel + vec2i(-1, 0), max_coord, exposure_scale);
@@ -86,14 +187,74 @@ fn resolve_terminal_scene(position_xy: vec2f) -> vec3f {
     hdr = max(vec3f(0.0), (lobe * (b + d + f + h) + e) / max(4.0 * lobe + 1.0, 0.25));
   }
 
-  if (params.bloom_weight > 0.0) {
-    let uv = position_xy / vec2f(safe_out);
-    let glow = textureSampleLevel(bloom_glow, display_lut_sampler, uv, 0.0).rgb;
-    let safe_glow = select(vec3f(0.0), max(glow, vec3f(0.0)), all(abs(glow) <= vec3f(3.402823e38)));
-    hdr += safe_glow * (params.bloom_weight * exposure_scale);
+  // Step 3: UE5 3D Bilateral Grid Local Exposure & Clarity (bound in PP2; bypassed when flag clear).
+  if ((params.flags & 2u) != 0u) {
+    hdr = apply_local_exposure(hdr, uv);
   }
 
-  return hdr;
+  // Step 4: Physical Bloom (Energy-Conserving Scatter or Additive) + Optical Lens Dirt.
+  if (params.bloom_weight > 0.0 || params.bloom_scatter > 0.0) {
+    let glow_raw = textureSampleLevel(bloom_glow, linear_sampler, uv, 0.0).rgb;
+    let safe_glow = sanitize_hdr(glow_raw * exposure_scale) * params.bloom_tint;
+    if ((params.flags & 1u) != 0u) {
+      let scatter_target = select(safe_glow, max(hdr, safe_glow), (params.flags & 16u) != 0u);
+      hdr = mix(hdr, scatter_target, clamp(params.bloom_scatter, 0.0, 1.0));
+    } else {
+      hdr += safe_glow * params.bloom_weight;
+    }
+    if ((params.flags & 8u) != 0u && params.lens_dirt_intensity > 1e-4) {
+      let dirt = textureSampleLevel(lens_dirt, linear_sampler, uv, 0.0).rgb;
+      hdr += safe_glow * dirt * params.lens_dirt_intensity;
+    }
+  }
+
+  // Step 5: Physical linear-space cos^4 Vignette (before tone mapping so dark edges keep natural chroma).
+  if (params.vignette_intensity > 1e-4) {
+    let aspect = f32(safe_out.x) / f32(safe_out.y);
+    let centered = (uv - vec2f(0.5)) * 2.0;
+    let scaled = vec2f(centered.x * mix(1.0, aspect, params.vignette_roundness * 0.5), centered.y);
+    let dist = length(scaled) * (0.55 + params.vignette_intensity * 0.55);
+    let cos_angle = 1.0 / sqrt(1.0 + dist * dist);
+    let cos4 = cos_angle * cos_angle * cos_angle * cos_angle;
+    let falloff = pow(clamp(cos4, 0.0, 1.0), 1.0 / max(params.vignette_smoothness, 0.08));
+    let mask = mix(1.0, falloff, params.vignette_intensity);
+    hdr = mix(params.vignette_tint * dot(hdr, REC2020_LUMA), hdr, mask);
+  }
+
+  return max(hdr, vec3f(0.0));
+}
+
+fn apply_display_finish(display_rgb: vec3f, position_xy: vec2f, clamp_sdr: bool) -> vec3f {
+  var out = display_rgb;
+  let bn_dim = textureDimensions(blue_noise);
+  let bn_mask = bn_dim - vec2u(1u);
+
+  // Step 7: Photographic Silver-Halide Film Grain (animated temporally only when grain_intensity > 0).
+  if (params.grain_intensity > 1e-4) {
+    let frame_shift = vec2u(
+      (params.frame_index * 17u) & bn_mask.x,
+      (params.frame_index * 31u) & bn_mask.y
+    );
+    let grain_coord = (vec2u(position_xy) + frame_shift) & bn_mask;
+    let grain_bn = textureLoad(blue_noise, vec2i(grain_coord), 0);
+    let luma = clamp(dot(out, vec3f(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+    let midtone_bell = 1.0 - pow(luma, mix(3.5, 1.25, params.grain_response));
+    let grain_noise = grain_bn.b - grain_bn.a;
+    out += vec3f(grain_noise * params.grain_intensity * 0.16 * midtone_bell);
+  }
+
+  // Step 8: Spatially-anchored Blue-Noise Triangular-PDF Dithering (0 static buzz, 0 DC bias, deterministic).
+  if (params.dither_scale > 0.0) {
+    let dither_coord = vec2u(position_xy) & bn_mask;
+    let dither_bn = textureLoad(blue_noise, vec2i(dither_coord), 0);
+    let tpdf = dither_bn.r - dither_bn.g;
+    out += vec3f(tpdf * params.dither_scale);
+  }
+
+  if (clamp_sdr) {
+    return clamp(out, vec3f(0.0), vec3f(1.0));
+  }
+  return max(out, vec3f(0.0));
 }
 
 @vertex
@@ -120,7 +281,8 @@ fn fs(@builtin(position) position: vec4f) -> @location(0) vec4f {
   );
   let lut_size = f32(textureDimensions(display_lut).x);
   let uvw = (encoded * (lut_size - 1.0) + vec3f(0.5)) / lut_size;
-  return vec4f(textureSampleLevel(display_lut, display_lut_sampler, uvw, 0.0).rgb, 1.0);
+  let graded = textureSampleLevel(display_lut, linear_sampler, uvw, 0.0).rgb;
+  return vec4f(apply_display_finish(graded, position.xy, true), 1.0);
 }
 `;
 
@@ -139,7 +301,8 @@ fn fs_hdr(@builtin(position) position: vec4f) -> @location(0) vec4f {
   );
   let lut_size = f32(textureDimensions(display_lut).x);
   let uvw = (encoded * (lut_size - 1.0) + vec3f(0.5)) / lut_size;
-  return vec4f(textureSampleLevel(display_lut, display_lut_sampler, uvw, 0.0).rgb, 1.0);
+  let graded = textureSampleLevel(display_lut, linear_sampler, uvw, 0.0).rgb;
+  return vec4f(apply_display_finish(graded, position.xy, false), 1.0);
 }
 `;
 
@@ -167,13 +330,26 @@ fn fs(@builtin(position) position: vec4f) -> @location(0) vec4f {
 }
 `;
 
-export interface SurfacePresentPostOptions {
-  readonly bloomGlow?: ResourceId | null;
+export interface SurfacePresentDynamicState {
+  readonly bloomSettings?: Readonly<BloomSettings>;
   readonly bloomWeight?: number;
+  readonly filmFinish?: Readonly<FilmFinishSettings>;
+  readonly colorGrading?: Readonly<ColorGradingSettings>;
+  readonly toneMapping?: ToneMappingMode;
   readonly rcasSharpness?: number | null;
+  readonly frameIndex?: number;
+  readonly localExposure?: Readonly<LocalExposureSettings>;
+  readonly localExposureLogMin?: number;
+  readonly localExposureLogSpan?: number;
 }
 
-/** Presents the completed Surface/TAA/FSR3 radiance; fuses optional RCAS + half-res Bloom. */
+export interface SurfacePresentPostOptions extends SurfacePresentDynamicState {
+  readonly bloomGlow?: ResourceId | null;
+  readonly localExposureGrid?: ResourceId | null;
+  readonly bindDynamic?: SurfacePresentDynamicState;
+}
+
+/** Single-pass Uber Present: CA -> RCAS -> LocalExposure -> Bloom+Dirt -> Vignette -> 32^3 LUT -> Grain -> BlueNoise Dither. */
 export class SurfacePresentPass {
   private readonly layout: GPUBindGroupLayout;
   private readonly pipeline: PreparedRenderPipeline;
@@ -185,12 +361,23 @@ export class SurfacePresentPass {
   private readonly lutSampler: GPUSampler;
   private readonly zeroGlowTexture: GPUTexture;
   private readonly zeroGlowView: GPUTextureView;
+  private readonly defaultDirtTexture: GPUTexture;
+  private readonly defaultDirtView: GPUTextureView;
+  private customDirtView: GPUTextureView | null = null;
+  private readonly blueNoiseTexture: GPUTexture;
+  private readonly blueNoiseView: GPUTextureView;
+  private readonly dummyLocalExposureTexture: GPUTexture;
+  private readonly dummyLocalExposureView: GPUTextureView;
   private readonly profile: "sdr" | "hdr";
-  private toneMapping: "engine" | "neutral" | "aces" | "reinhard" = "engine";
+  private toneMapping: ToneMappingMode = "engine";
+  private gradeFingerprint = "";
   private readonly exposure: GPUBuffer;
   private exposureValue = 1;
-  private readonly paramBuffers = new Map<string, GPUBuffer>();
-  private readonly retiredParamBuffers: GPUBuffer[] = [];
+  private readonly uniformBuffer: GPUBuffer;
+  private uniformSlot = 0;
+  private readonly uniformRaw = new ArrayBuffer(PRESENT_UNIFORM_BYTES);
+  private readonly uniformU32 = new Uint32Array(this.uniformRaw);
+  private readonly uniformF32 = new Float32Array(this.uniformRaw);
   private readonly bindings = new GpuBindGroupResourceCache();
   private readonly debugBindings = new GpuBindGroupResourceCache();
 
@@ -207,6 +394,12 @@ export class SurfacePresentPass {
     });
     device.queue.writeBuffer(this.exposure, 0, new Float32Array([1, 0, 0, 0]));
 
+    this.uniformBuffer = device.createBuffer({
+      label: "Surface/present uber uniforms",
+      size: PRESENT_UNIFORM_STRIDE * PRESENT_UNIFORM_SLOTS,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+    });
+
     this.zeroGlowTexture = device.createTexture({
       label: "Surface/present zero bloom",
       size: [1, 1],
@@ -214,6 +407,44 @@ export class SurfacePresentPass {
       usage: GPUTextureUsage.TEXTURE_BINDING
     });
     this.zeroGlowView = this.zeroGlowTexture.createView();
+
+    const dirtSize = 256;
+    this.defaultDirtTexture = device.createTexture({
+      label: "Surface/present procedural lens dirt",
+      size: [dirtSize, dirtSize],
+      format: "rgba8unorm",
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
+    });
+    device.queue.writeTexture(
+      { texture: this.defaultDirtTexture },
+      buildProceduralLensDirtRgba8(dirtSize),
+      { bytesPerRow: dirtSize * 4, rowsPerImage: dirtSize },
+      { width: dirtSize, height: dirtSize }
+    );
+    this.defaultDirtView = this.defaultDirtTexture.createView();
+
+    this.blueNoiseTexture = device.createTexture({
+      label: "Surface/present blue noise 64x64",
+      size: [BLUE_NOISE_TILE_SIZE, BLUE_NOISE_TILE_SIZE],
+      format: "rgba8unorm",
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
+    });
+    device.queue.writeTexture(
+      { texture: this.blueNoiseTexture },
+      getBlueNoiseTileRgba8(),
+      { bytesPerRow: BLUE_NOISE_TILE_SIZE * 4, rowsPerImage: BLUE_NOISE_TILE_SIZE },
+      { width: BLUE_NOISE_TILE_SIZE, height: BLUE_NOISE_TILE_SIZE }
+    );
+    this.blueNoiseView = this.blueNoiseTexture.createView();
+
+    this.dummyLocalExposureTexture = device.createTexture({
+      label: "Surface/present dummy local exposure grid",
+      size: [1, 1, 1],
+      dimension: "3d",
+      format: "rgba16float",
+      usage: GPUTextureUsage.TEXTURE_BINDING
+    });
+    this.dummyLocalExposureView = this.dummyLocalExposureTexture.createView({ dimension: "3d" });
 
     const lutSize = 32;
     this.lutTexture = device.createTexture({
@@ -223,16 +454,10 @@ export class SurfacePresentPass {
       format: profile === "hdr" ? "rgba16float" : "rgba8unorm",
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
     });
-    const lut = profile === "hdr" ? buildHdrDisplayLut(lutSize) : buildSdrDisplayLut(lutSize);
-    device.queue.writeTexture(
-      { texture: this.lutTexture },
-      lut,
-      { bytesPerRow: lutSize * (profile === "hdr" ? 8 : 4), rowsPerImage: lutSize },
-      { width: lutSize, height: lutSize, depthOrArrayLayers: lutSize }
-    );
+    this.uploadDisplayLut({ toneMapping: "engine" });
     this.lutView = this.lutTexture.createView({ dimension: "3d" });
     this.lutSampler = device.createSampler({
-      label: "Presentation/SDR LUT linear",
+      label: "Presentation/linear clamp",
       minFilter: "linear",
       magFilter: "linear",
       addressModeU: "clamp-to-edge",
@@ -240,10 +465,14 @@ export class SurfacePresentPass {
       addressModeW: "clamp-to-edge"
     });
     this.layout = device.createBindGroupLayout({
-      label: "Surface/present layout",
+      label: "Surface/present uber layout",
       entries: [
-        { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "unfilterable-float" } },
-        { binding: 1, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "uniform", minBindingSize: 16 } },
+        { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
+        {
+          binding: 1,
+          visibility: GPUShaderStage.FRAGMENT,
+          buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: PRESENT_UNIFORM_BYTES }
+        },
         { binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "read-only-storage" } },
         {
           binding: 3,
@@ -253,7 +482,14 @@ export class SurfacePresentPass {
         { binding: 4, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
         { binding: 5, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "read-only-storage" } },
         { binding: 6, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
-        { binding: 7, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } }
+        { binding: 7, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
+        { binding: 8, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
+        { binding: 9, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "unfilterable-float" } },
+        {
+          binding: 10,
+          visibility: GPUShaderStage.FRAGMENT,
+          texture: { sampleType: "float", viewDimension: "3d" }
+        }
       ]
     });
     const module = device.createShaderModule({
@@ -271,7 +507,11 @@ export class SurfacePresentPass {
       label: "Surface/present debug layout",
       entries: [
         { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "unfilterable-float" } },
-        { binding: 1, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "uniform", minBindingSize: 8 } }
+        {
+          binding: 1,
+          visibility: GPUShaderStage.FRAGMENT,
+          buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: 8 }
+        }
       ]
     });
     const debugModule = device.createShaderModule({
@@ -327,43 +567,7 @@ export class SurfacePresentPass {
     return this.overlayPipeline;
   }
 
-  private obtainParamsBuffer(
-    width: number,
-    height: number,
-    rcasStrength: number,
-    bloomWeight: number
-  ): GPUBuffer {
-    const rcasBits = Math.fround(rcasStrength);
-    const bloomBits = Math.fround(bloomWeight);
-    const key = `${width}x${height}|${rcasBits}|${bloomBits}`;
-    const existing = this.paramBuffers.get(key);
-    if (existing !== undefined) {
-      return existing;
-    }
-    const raw = new ArrayBuffer(16);
-    const u32 = new Uint32Array(raw);
-    const f32 = new Float32Array(raw);
-    u32[0] = width >>> 0;
-    u32[1] = height >>> 0;
-    f32[2] = rcasBits;
-    f32[3] = bloomBits;
-    const buffer = this.device.createBuffer({
-      label: `Surface/present params ${key}`,
-      size: 16,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
-    });
-    this.device.queue.writeBuffer(buffer, 0, raw);
-    if (this.paramBuffers.size >= MAX_CACHED_PARAM_BUFFERS) {
-      const oldestKey = this.paramBuffers.keys().next().value!;
-      const evicted = this.paramBuffers.get(oldestKey)!;
-      this.paramBuffers.delete(oldestKey);
-      this.retiredParamBuffers.push(evicted);
-    }
-    this.paramBuffers.set(key, buffer);
-    return buffer;
-  }
-
-  setToneMapping(mode: "engine" | "neutral" | "aces" | "reinhard"): void {
+  setToneMapping(mode: ToneMappingMode): void {
     this.toneMapping = mode;
     this.uploadDisplayLut({ toneMapping: mode });
   }
@@ -379,7 +583,16 @@ export class SurfacePresentPass {
     this.device.queue.writeBuffer(this.exposure, 0, new Float32Array([value, 0, 0, 0]));
   }
 
+  setLensDirtTexture(view: GPUTextureView | null): void {
+    this.customDirtView = view;
+  }
+
   private uploadDisplayLut(options: SdrGradeOptions = {}): void {
+    const fingerprint = colorGradingFingerprint(options);
+    if (fingerprint === this.gradeFingerprint) {
+      return;
+    }
+    this.gradeFingerprint = fingerprint;
     const size = 32;
     this.device.queue.writeTexture(
       { texture: this.lutTexture },
@@ -389,9 +602,98 @@ export class SurfacePresentPass {
     );
   }
 
-  /** Rebuild only when static color-grade parameters change. */
+  /** Rebuild only when static color-grade parameters change (fingerprint-cached). */
   setGrade(options: SdrGradeOptions): void {
-    this.uploadDisplayLut({ ...options, toneMapping: this.toneMapping });
+    this.uploadDisplayLut({ ...options, toneMapping: options.toneMapping ?? this.toneMapping });
+  }
+
+  setColorGrading(settings: Readonly<ColorGradingSettings>): void {
+    this.toneMapping = settings.toneMapping;
+    this.uploadDisplayLut(colorGradingOptionsFromSettings(settings));
+  }
+
+  private writeUniforms(
+    width: number,
+    height: number,
+    frameIndex: number,
+    rcasStrength: number,
+    hasGlow: boolean,
+    bloomSettings: Readonly<BloomSettings>,
+    bloomWeightOverride: number | undefined,
+    film: Readonly<FilmFinishSettings>,
+    hasLocalExposure: boolean,
+    localExposure: Readonly<LocalExposureSettings>,
+    leLogMin: number,
+    leLogSpan: number
+  ): number {
+    const useScatter = hasGlow && bloomSettings.mode === "scatter";
+    const bloomWeight = !hasGlow ? 0 : (bloomWeightOverride ?? bloomSettings.intensity);
+    const bloomScatter = useScatter ? Math.min(1, Math.max(0, bloomWeight)) : 0;
+    const dirtActive = hasGlow && bloomSettings.lensDirtIntensity > 1e-4;
+    let flags = 0;
+    if (useScatter) {
+      flags |= FLAG_BLOOM_SCATTER;
+    }
+    if (hasLocalExposure) {
+      flags |= FLAG_LOCAL_EXPOSURE;
+    }
+    if (this.profile === "hdr") {
+      flags |= FLAG_HDR_OUTPUT;
+    }
+    if (dirtActive) {
+      flags |= FLAG_LENS_DIRT;
+    }
+    if (useScatter && bloomSettings.threshold > 1e-4) {
+      flags |= FLAG_BLOOM_THRESHOLDED;
+    }
+    const ditherScale = !film.dithering
+      ? 0
+      : this.profile === "hdr"
+        ? 1 / 2048
+        : this.format === "rgb10a2unorm"
+          ? 1 / 1023
+          : 1 / 255;
+
+    const u32 = this.uniformU32;
+    const f32 = this.uniformF32;
+    u32[0] = width >>> 0;
+    u32[1] = height >>> 0;
+    u32[2] = frameIndex >>> 0;
+    u32[3] = flags >>> 0;
+    f32[4] = rcasStrength;
+    f32[5] = bloomWeight;
+    f32[6] = bloomScatter;
+    f32[7] = dirtActive ? bloomSettings.lensDirtIntensity : 0;
+    f32[8] = film.vignetteIntensity;
+    f32[9] = film.vignetteSmoothness;
+    f32[10] = film.vignetteRoundness;
+    f32[11] = film.chromaticAberration;
+    f32[12] = film.vignetteTint[0];
+    f32[13] = film.vignetteTint[1];
+    f32[14] = film.vignetteTint[2];
+    f32[15] = film.filmGrainIntensity;
+    f32[16] = film.filmGrainResponse;
+    f32[17] = ditherScale;
+    f32[18] = localExposure.highlightContrast;
+    f32[19] = localExposure.shadowContrast;
+    f32[20] = localExposure.detailStrength;
+    f32[21] = localExposure.minGainEv;
+    f32[22] = localExposure.maxGainEv;
+    f32[23] = Math.log2(0.18);
+    f32[24] = bloomSettings.tint[0];
+    f32[25] = bloomSettings.tint[1];
+    f32[26] = bloomSettings.tint[2];
+    f32[27] = leLogMin;
+    f32[28] = 1 / Math.max(leLogSpan, 1e-4);
+    f32[29] = 0;
+    f32[30] = 0;
+    f32[31] = 0;
+
+    const slot = this.uniformSlot;
+    this.uniformSlot = (this.uniformSlot + 1) % PRESENT_UNIFORM_SLOTS;
+    const dynamicOffset = slot * PRESENT_UNIFORM_STRIDE;
+    this.device.queue.writeBuffer(this.uniformBuffer, dynamicOffset, this.uniformRaw);
+    return dynamicOffset;
   }
 
   addToGraph(
@@ -403,35 +705,76 @@ export class SurfacePresentPass {
     width: number,
     height: number,
     debug = false,
-    toneMapping: "engine" | "neutral" | "aces" | "reinhard" = this.toneMapping,
+    toneMapping: ToneMappingMode = this.toneMapping,
     overlay?: ResourceId,
     postOptions?: SurfacePresentPostOptions
   ): ResourceId {
-    if (toneMapping !== this.toneMapping) {
+    if (postOptions?.colorGrading) {
+      this.setColorGrading(postOptions.colorGrading);
+    } else if (toneMapping !== this.toneMapping) {
       this.setToneMapping(toneMapping);
     }
     const hasGlow = !debug && postOptions?.bloomGlow !== undefined && postOptions.bloomGlow !== null;
     const bloomGlowId = hasGlow ? postOptions!.bloomGlow! : null;
-    const bloomWeight = hasGlow ? (postOptions?.bloomWeight ?? 0.1) : 0.0;
-    const rcasStrength =
-      !debug && postOptions?.rcasSharpness !== undefined && postOptions.rcasSharpness !== null
-        ? packPresentRcasStrength(postOptions.rcasSharpness)
-        : 0.0;
+    const localExposureGridId =
+      !debug && postOptions?.localExposureGrid !== undefined && postOptions.localExposureGrid !== null
+        ? postOptions!.localExposureGrid!
+        : null;
 
     const present = graph.add(
       debug ? "Surface/present debug color" : "Surface/present radiance",
-      {},
-      (_data, resources, context) => {
+      postOptions?.bindDynamic ?? {},
+      (data, resources, context) => {
         const command = context.encoder as GPUCommandContext;
-        const paramsBuffer = this.obtainParamsBuffer(width, height, rcasStrength, bloomWeight);
+        const dynamic = (postOptions?.bindDynamic ? data : postOptions) as SurfacePresentDynamicState | undefined;
+        if (!debug) {
+          if (dynamic?.colorGrading) {
+            this.setColorGrading(dynamic.colorGrading);
+          } else if (dynamic?.toneMapping && dynamic.toneMapping !== this.toneMapping) {
+            this.setToneMapping(dynamic.toneMapping);
+          }
+        }
+        const bloomSettings = dynamic?.bloomSettings ?? postOptions?.bloomSettings ?? DEFAULT_BLOOM_SETTINGS;
+        const filmFinish = dynamic?.filmFinish ?? postOptions?.filmFinish ?? DEFAULT_FILM_FINISH_SETTINGS;
+        const localExposure =
+          dynamic?.localExposure ?? postOptions?.localExposure ?? DEFAULT_LOCAL_EXPOSURE_SETTINGS;
+        const hasLocalExposure = localExposureGridId !== null && localExposure.enabled;
+        const rawRcas =
+          dynamic?.rcasSharpness !== undefined ? dynamic.rcasSharpness : postOptions?.rcasSharpness;
+        const rcasStrength =
+          !debug && rawRcas !== undefined && rawRcas !== null && rawRcas > 0
+            ? packPresentRcasStrength(rawRcas)
+            : 0.0;
+        const frameIndex = dynamic?.frameIndex ?? postOptions?.frameIndex ?? 0;
+        const leLogMin = dynamic?.localExposureLogMin ?? postOptions?.localExposureLogMin ?? -10;
+        const leLogSpan = dynamic?.localExposureLogSpan ?? postOptions?.localExposureLogSpan ?? 16;
+        const dynamicOffset = this.writeUniforms(
+          width,
+          height,
+          frameIndex,
+          rcasStrength,
+          hasGlow,
+          bloomSettings,
+          dynamic?.bloomWeight ?? postOptions?.bloomWeight,
+          filmFinish,
+          hasLocalExposure,
+          localExposure,
+          leLogMin,
+          leLogSpan
+        );
+        const uniformEntry = {
+          buffer: this.uniformBuffer,
+          offset: 0,
+          size: PRESENT_UNIFORM_BYTES
+        };
         const entries: GPUBindGroupEntry[] = debug
           ? [
               { binding: 0, resource: resolveTextureView(resources.get(input)) },
-              { binding: 1, resource: { buffer: paramsBuffer } }
+              { binding: 1, resource: uniformEntry }
             ]
           : [
               { binding: 0, resource: resolveTextureView(resources.get(input)) },
-              { binding: 1, resource: { buffer: paramsBuffer } },
+              { binding: 1, resource: uniformEntry },
               { binding: 2, resource: { buffer: resources.get(exposure) as GPUBuffer } },
               { binding: 3, resource: this.lutView },
               { binding: 4, resource: this.lutSampler },
@@ -440,9 +783,19 @@ export class SurfacePresentPass {
               {
                 binding: 7,
                 resource:
-                  bloomGlowId !== null
-                    ? resolveTextureView(resources.get(bloomGlowId))
-                    : this.zeroGlowView
+                  bloomGlowId !== null ? resolveTextureView(resources.get(bloomGlowId)) : this.zeroGlowView
+              },
+              {
+                binding: 8,
+                resource: this.customDirtView ?? this.defaultDirtView
+              },
+              { binding: 9, resource: this.blueNoiseView },
+              {
+                binding: 10,
+                resource:
+                  localExposureGridId !== null
+                    ? resolveTextureView(resources.get(localExposureGridId))
+                    : this.dummyLocalExposureView
               }
             ];
         const layout = debug ? this.debugLayout : this.layout;
@@ -462,19 +815,19 @@ export class SurfacePresentPass {
           ]
         });
         pass.setPipeline((debug ? this.debugPipeline : this.pipeline).requirePrepared());
-        pass.setBindGroup(0, bind);
+        pass.setBindGroup(0, bind, [dynamicOffset]);
         pass.draw(3);
         if (overlay !== undefined) {
           const overlayEntries: GPUBindGroupEntry[] = [
             { binding: 0, resource: resolveTextureView(resources.get(overlay)) },
-            { binding: 1, resource: { buffer: paramsBuffer } }
+            { binding: 1, resource: uniformEntry }
           ];
           const overlayBind = this.debugBindings.obtain(
             overlayEntries.map((entry) => entry.resource),
             () => this.device.createBindGroup({ layout: this.debugLayout, entries: overlayEntries })
           );
           pass.setPipeline(this.overlayPipeline!.requirePrepared());
-          pass.setBindGroup(0, overlayBind);
+          pass.setBindGroup(0, overlayBind, [dynamicOffset]);
           pass.draw(3);
         }
         pass.end();
@@ -483,6 +836,9 @@ export class SurfacePresentPass {
     present.read(input);
     if (bloomGlowId !== null) {
       present.read(bloomGlowId);
+    }
+    if (localExposureGridId !== null) {
+      present.read(localExposureGridId);
     }
     if (overlay !== undefined) {
       present.read(overlay);
@@ -498,15 +854,11 @@ export class SurfacePresentPass {
   destroy(): void {
     this.lutTexture.destroy();
     this.zeroGlowTexture.destroy();
+    this.defaultDirtTexture.destroy();
+    this.blueNoiseTexture.destroy();
+    this.dummyLocalExposureTexture.destroy();
     this.exposure.destroy();
-    for (const buffer of this.paramBuffers.values()) {
-      buffer.destroy();
-    }
-    this.paramBuffers.clear();
-    for (const buffer of this.retiredParamBuffers) {
-      buffer.destroy();
-    }
-    this.retiredParamBuffers.length = 0;
+    this.uniformBuffer.destroy();
     this.bindings.clear();
     this.debugBindings.clear();
   }

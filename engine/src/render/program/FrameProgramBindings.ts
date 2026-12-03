@@ -66,7 +66,9 @@ export type SceneFrameBindings = Readonly<{
     blur: number;
     timeSeconds?: number;
   }>;
-  displayToneMapping?: "engine" | "neutral" | "aces" | "reinhard";
+  displayToneMapping?: import("../post/PostProcessSettings.js").ToneMappingMode;
+  postProcess?: Readonly<import("../post/PostProcessSettings.js").PostProcessSettings>;
+  postProcessFrameIndex?: number;
   lightingEnvironmentRevision: number;
   /** GPU light collection publication revision; independent from sky/IBL revision. */
   lightingLightRevision: number;

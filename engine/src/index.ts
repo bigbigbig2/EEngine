@@ -77,6 +77,38 @@ export { DEFAULT_EXPOSURE_SETTINGS } from "./render/temporal/ExposureSettings.js
 export type { ExposureSettings, ExposureDiagnostics } from "./render/temporal/ExposureSettings.js";
 export { DEFAULT_LENS_FLARE_SETTINGS } from "./render/passes/BloomPass.js";
 export type { LensFlareSettings } from "./render/passes/BloomPass.js";
+export {
+  DEFAULT_BLOOM_SETTINGS,
+  DEFAULT_COLOR_GRADING_SETTINGS,
+  DEFAULT_DEPTH_OF_FIELD_SETTINGS,
+  DEFAULT_FILM_FINISH_SETTINGS,
+  DEFAULT_LOCAL_EXPOSURE_SETTINGS,
+  DEFAULT_MOTION_BLUR_SETTINGS,
+  DEFAULT_POST_PROCESS_SETTINGS,
+  PostProcessState,
+  getPostProcessPreset,
+  normalizePostProcessSettings
+} from "./render/post/PostProcessSettings.js";
+export type {
+  BloomCompositeMode,
+  BloomSettings,
+  ColorGradingSettings,
+  DepthOfFieldSettings,
+  FilmFinishSettings,
+  LocalExposureSettings,
+  LutApplicationSpace,
+  MotionBlurSettings,
+  PostProcessPresetId,
+  PostProcessSettings,
+  PostProcessSettingsUpdate,
+  ToneMappingMode
+} from "./render/post/PostProcessSettings.js";
+export {
+  generateCubeLutText,
+  parseCubeLut,
+  sampleCubeLutTetrahedral
+} from "./render/post/CubeLutParser.js";
+export type { CubeLut3D, RgbTuple } from "./render/post/CubeLutParser.js";
 export { Scene, SceneVolumetrics } from "./scene/Scene.js";
 export type { HeightFogSettings, ParticipatingMediaVolume, ParticipatingMediaParticleSpec } from "./scene/Scene.js";
 export { PhysicalWeatherInput, CLOUD_QUALITY_SPECS } from "./render/environment/PhysicalWeather.js";

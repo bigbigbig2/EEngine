@@ -1657,6 +1657,15 @@ entry: "runPineMaterialGpu",
       "LV1 hard gate: Scheme A Local Light VSM (PointLight 6-face cube + SpotLight 1-face perspective sharing VsmResources.atlasDepth), umbra darkening & +X/+Z cube seam continuity, 100% static page cache hit rate (0 dirty pages / 0 draw items), partial dynamic light invalidation, A5 0 B idle release, and 1080p real GPUQuerySet(timestamp) steady (<= 0.35 ms) & dynamic (<= 1.40 ms) budgets."
   }),
   Object.freeze({
+    name: "post-process-l0-l1",
+    file: "engine/tests/oracle/post-process-l0-l1-gpu.mjs",
+    entry: "runPostProcessL0L1GpuOracle",
+    requiredFeatures: ["timestamp-query"],
+    timeoutMs: 120000,
+    description:
+      "PP1 hard gate: L0 Uber SurfacePresentPass (CA, anti-double-sharpening RCAS, Scatter Bloom + Lens Dirt, cos^4 Vignette, 32^3 LUT + AgX + .cube tetrahedral bake, Film Grain, Blue-Noise Triangular-PDF Dithering) and L1 Jimenez 2014 13-tap Karis-averaged anti-flicker Bloom + optical bokeh Lens Flare (default 0 starbursts), 1080p GPU timestamp budgets (Uber Present <= 0.35 ms, Bloom <= 0.32 ms, Bloom+Flare <= 0.48 ms), and A5 0 Pass / 0 B idle."
+  }),
+  Object.freeze({
     name: "self-test-wrong-kernel",
     file: "tools/gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",
     url: "/__gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",

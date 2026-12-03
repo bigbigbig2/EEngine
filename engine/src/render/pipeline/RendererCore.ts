@@ -192,6 +192,7 @@ export interface ViewObservation {
   readonly environmentRevision: number;
   readonly sourceRevision: number;
   readonly weatherRevision: number;
+  readonly postProcessRevision: number;
   readonly sources: readonly (readonly [object, number, number])[];
 }
 export interface ViewFrameBatch {
@@ -635,7 +636,8 @@ export class Renderer {
   private _authoredBackgroundBlur = 0;
   private presentationExposure = 1;
   private defaultFixedExposure: number | undefined;
-  private _displayToneMapping: "engine" | "neutral" | "aces" | "reinhard" = "engine";
+  private _displayToneMapping: import("../post/PostProcessSettings.js").ToneMappingMode = "engine";
+  private _displayToneMappingExplicit = false;
   private _present!: SurfacePresentPass;
   private _sssrDebug!: SssrDebug;
   private _screenSpaceReflectionsSettings = SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS;
@@ -1942,8 +1944,9 @@ export class Renderer {
     this._authoredBackgroundExposure = exposure;
     this._authoredBackgroundBlur = blur;
   }
-  setToneMapping(mode: "engine" | "neutral" | "aces" | "reinhard"): void {
+  setToneMapping(mode: import("../post/PostProcessSettings.js").ToneMappingMode): void {
     this._displayToneMapping = mode;
+    this._displayToneMappingExplicit = true;
     for (const present of this.presents.values()) {
       present.setToneMapping(mode);
     }
@@ -3212,6 +3215,7 @@ export class Renderer {
       environmentRevision: view.scene.physical_environment.revision,
       sourceRevision: view.scene.renderSourceRevision,
       weatherRevision: view.scene.physical_environment.weather.snapshot().revision,
+      postProcessRevision: view.scene.postProcess.revision,
       sources: view.scene.sources.map((source) => [source, source.generation, source.revision] as const)
     };
   }
@@ -3335,6 +3339,7 @@ export class Renderer {
         o.scene.lights.version === o.lightRevision &&
         o.scene.physical_environment.revision === o.environmentRevision &&
         o.scene.physical_environment.weather.snapshot().revision === o.weatherRevision &&
+        o.scene.postProcess.revision === o.postProcessRevision &&
         !o.scene.disposed &&
         o.sourceRevision === o.scene.renderSourceRevision
       );
@@ -4593,6 +4598,31 @@ export class Renderer {
         : null;
       batch.aborts.push(() => state.lightningBolt.abort());
       const frameEnvironment = environmentView;
+      const scenePost = scene.postProcess.snapshot;
+      const effectiveBloomEnabled = this.bloom_enabled && scenePost.bloom.enabled;
+      const effectiveLensFlareEnabled =
+        effectiveBloomEnabled && (this.lens_flare_enabled || scenePost.lensFlare.enabled);
+      const effectiveToneMapping =
+        scene.postProcess.revision > 1
+          ? scenePost.colorGrading.toneMapping
+          : this._displayToneMappingExplicit
+            ? this._displayToneMapping
+            : scenePost.colorGrading.toneMapping;
+      const effectivePostProcess =
+        effectiveToneMapping === scenePost.colorGrading.toneMapping &&
+        (!this.lens_flare_enabled || scenePost.lensFlare.enabled)
+          ? scenePost
+          : Object.freeze({
+              ...scenePost,
+              colorGrading: Object.freeze({
+                ...scenePost.colorGrading,
+                toneMapping: effectiveToneMapping
+              }),
+              lensFlare:
+                this.lens_flare_enabled && !scenePost.lensFlare.enabled
+                  ? this._lensFlareSettings
+                  : scenePost.lensFlare
+            });
       const graphBindings: SceneFrameBindings = {
         kind: "scene",
         diagnosticsCounterBuffer: this._instrumentation.counterBuffer ?? runtime.counterSink,
@@ -4633,7 +4663,9 @@ export class Renderer {
           blur: this._authoredBackgroundBlur,
           timeSeconds: scene.physical_environment.timeSeconds
         }),
-        displayToneMapping: this._displayToneMapping,
+        displayToneMapping: effectiveToneMapping,
+        postProcess: effectivePostProcess,
+        postProcessFrameIndex: this._frame_count,
         lightingEnvironmentRevision:
           environmentSource === "authored"
             ? (environment.lights.authoredIbl.publicationRevision | 0x80000000) >>> 0
@@ -4747,8 +4779,8 @@ export class Renderer {
         lightningBolt: lightningBoltEnabled,
         environmentSource,
         fsr3Enabled: this.fsr3_enabled && descriptor.options.temporal !== false,
-        bloomEnabled: this.bloom_enabled,
-        lensFlareEnabled: this.bloom_enabled && this.lens_flare_enabled,
+        bloomEnabled: effectiveBloomEnabled,
+        lensFlareEnabled: effectiveLensFlareEnabled,
         debugView: this._render_debug_view
       });
       assertFrameProgramBindings(program, graphBindings);

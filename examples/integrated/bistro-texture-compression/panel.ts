@@ -56,6 +56,62 @@ export const PANEL = {
       ]
     },
     {
+      title: "Post-Process · 电影级调色与泛光",
+      expanded: false,
+      controls: [
+        {
+          key: "pp-preset",
+          label: "电影风格预设",
+          kind: "select",
+          choices: [
+            { value: "default", label: "默认标准 (Default)" },
+            { value: "parisian-night", label: "巴黎夜景 (Parisian Night · AgX)" },
+            { value: "filmic-agx", label: "电影胶片 (Filmic AgX)" },
+            { value: "golden-cinema", label: "黄金电影 (Golden Cinema)" },
+            { value: "noir", label: "黑白胶片 (Noir)" }
+          ],
+          value: "default"
+        },
+        {
+          key: "pp-tonemap",
+          label: "色调映射 (ToneMap)",
+          kind: "select",
+          choices: [
+            { value: "engine", label: "GT7 Filmic (Engine)" },
+            { value: "agx", label: "AgX (Blender 4 / UE)" },
+            { value: "agx-punchy", label: "AgX Punchy" },
+            { value: "aces", label: "ACES Filmic" },
+            { value: "neutral", label: "Khronos PBR Neutral" },
+            { value: "reinhard", label: "Reinhard" }
+          ],
+          value: "engine"
+        },
+        { key: "pp-temp", label: "色温 (Temp)", kind: "number", min: -1, max: 1, step: 0.02, value: 0 },
+        { key: "pp-contrast", label: "对比度", kind: "number", min: 0.5, max: 1.8, step: 0.02, value: 1 },
+        { key: "pp-saturation", label: "饱和度", kind: "number", min: 0, max: 2, step: 0.02, value: 1 },
+        { key: "pp-bloom", label: "Jimenez 物理泛光", kind: "boolean", value: true },
+        {
+          key: "pp-bloom-mode",
+          label: "泛光混合模式",
+          kind: "select",
+          choices: [
+            { value: "scatter", label: "能量守恒 Scatter" },
+            { value: "additive", label: "叠加 Additive" }
+          ],
+          value: "scatter"
+        },
+        { key: "pp-bloom-intensity", label: "泛光强度", kind: "number", min: 0, max: 1, step: 0.01, value: 0.08 },
+        { key: "pp-bloom-threshold", label: "泛光阈值", kind: "number", min: 0, max: 4, step: 0.05, value: 1.0 },
+        { key: "pp-bloom-radius", label: "泛光扩散半径", kind: "number", min: 0.5, max: 1.5, step: 0.02, value: 1.0 },
+        { key: "pp-lens-dirt", label: "镜头微尘 (Lens Dirt)", kind: "number", min: 0, max: 1.5, step: 0.02, value: 0 },
+        { key: "pp-lens-flare", label: "光学散景鬼影 (零星芒)", kind: "boolean", value: false },
+        { key: "pp-vignette", label: "物理暗角 (cos⁴)", kind: "number", min: 0, max: 1, step: 0.02, value: 0 },
+        { key: "pp-ca", label: "镜头色散 (CA)", kind: "number", min: 0, max: 1, step: 0.02, value: 0 },
+        { key: "pp-grain", label: "胶片颗粒 (Grain)", kind: "number", min: 0, max: 0.5, step: 0.01, value: 0 },
+        { key: "pp-dither", label: "蓝噪声去带抖动", kind: "boolean", value: true }
+      ]
+    },
+    {
       title: "VSM",
       expanded: false,
       controls: [

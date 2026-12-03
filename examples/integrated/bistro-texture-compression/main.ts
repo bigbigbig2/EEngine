@@ -443,6 +443,17 @@ function snapshot() {
       ambientOcclusionSettings: renderer?.ambientOcclusionSettings ?? null,
       fsr3: renderer?.fsr3_enabled ?? false,
       bloom: renderer?.bloom_enabled ?? false,
+      postProcess: {
+        toneMapping: scene.postProcess.colorGrading.toneMapping,
+        bloomMode: scene.postProcess.bloom.mode,
+        bloomIntensity: scene.postProcess.bloom.intensity,
+        lensDirtIntensity: scene.postProcess.bloom.lensDirtIntensity,
+        lensFlareEnabled: scene.postProcess.lensFlare.enabled,
+        vignetteIntensity: scene.postProcess.filmFinish.vignetteIntensity,
+        chromaticAberration: scene.postProcess.filmFinish.chromaticAberration,
+        filmGrainIntensity: scene.postProcess.filmFinish.filmGrainIntensity,
+        dithering: scene.postProcess.filmFinish.dithering
+      },
       jitter: renderer?.temporalJitterActive ?? false,
       hzb: renderer?.packed_visibility_hzb_enabled ?? false,
       sse: renderer?.packed_visibility_sse_threshold ?? null,
@@ -858,6 +869,8 @@ async function start(): Promise<void> {
   scene.physical_environment.setSkyLuminanceScale(Number(ui.value("sky")));
   applyBistroLocalVsmControls();
   applyBistroLightingMood(initialLightingMood);
+  renderer.bloom_enabled = scene.postProcess.bloom.enabled;
+  renderer.lens_flare_enabled = scene.postProcess.lensFlare.enabled;
   setPhase("Reading / parsing GLB range catalog");
   ui.panel.onRefresh(refresh, { intervalMs: 500 });
   if (cookedMode) {
@@ -1848,6 +1861,166 @@ ui.onChange("local-shadow-filter", () => {
 ui.onChange("local-shadow-bias", () => {
   applyBistroLocalVsmControls();
 });
+
+const initialPpPreset = query.get("ppPreset") as
+  | "default"
+  | "parisian-night"
+  | "filmic-agx"
+  | "golden-cinema"
+  | "noir"
+  | null;
+if (
+  initialPpPreset === "parisian-night" ||
+  initialPpPreset === "filmic-agx" ||
+  initialPpPreset === "golden-cinema" ||
+  initialPpPreset === "noir"
+) {
+  scene.postProcess.applyPreset(initialPpPreset);
+  ui.set("pp-preset", initialPpPreset);
+}
+const queryToneMap = query.get("toneMapping");
+if (
+  queryToneMap === "engine" ||
+  queryToneMap === "agx" ||
+  queryToneMap === "agx-punchy" ||
+  queryToneMap === "aces" ||
+  queryToneMap === "neutral" ||
+  queryToneMap === "reinhard"
+) {
+  scene.postProcess.set({ colorGrading: { toneMapping: queryToneMap } });
+}
+if (query.has("bloom")) {
+  scene.postProcess.set({ bloom: { enabled: query.get("bloom") !== "0" } });
+}
+if (query.has("lensFlare")) {
+  scene.postProcess.set({
+    lensFlare: { enabled: query.get("lensFlare") === "1", glareIntensity: 0 }
+  });
+}
+if (query.has("lensDirt")) {
+  const dirt = Number(query.get("lensDirt"));
+  if (Number.isFinite(dirt)) {
+    scene.postProcess.set({ bloom: { lensDirtIntensity: dirt } });
+  }
+}
+if (query.has("vignette")) {
+  const vig = Number(query.get("vignette"));
+  if (Number.isFinite(vig)) {
+    scene.postProcess.set({ filmFinish: { vignetteIntensity: vig } });
+  }
+}
+if (query.has("ca")) {
+  const ca = Number(query.get("ca"));
+  if (Number.isFinite(ca)) {
+    scene.postProcess.set({ filmFinish: { chromaticAberration: ca } });
+  }
+}
+if (query.has("grain")) {
+  const grain = Number(query.get("grain"));
+  if (Number.isFinite(grain)) {
+    scene.postProcess.set({ filmFinish: { filmGrainIntensity: grain } });
+  }
+}
+if (query.has("dither")) {
+  scene.postProcess.set({ filmFinish: { dithering: query.get("dither") !== "0" } });
+}
+
+function syncPostProcessUiFromScene(): void {
+  const pp = scene.postProcess.snapshot;
+  ui.set("pp-tonemap", pp.colorGrading.toneMapping);
+  ui.set("pp-temp", String(pp.colorGrading.temperature));
+  ui.set("pp-contrast", String(pp.colorGrading.contrast));
+  ui.set("pp-saturation", String(pp.colorGrading.saturation));
+  ui.set("pp-bloom", pp.bloom.enabled);
+  ui.set("pp-bloom-mode", pp.bloom.mode);
+  ui.set("pp-bloom-intensity", String(pp.bloom.intensity));
+  ui.set("pp-bloom-threshold", String(pp.bloom.threshold));
+  ui.set("pp-bloom-radius", String(pp.bloom.radius));
+  ui.set("pp-lens-dirt", String(pp.bloom.lensDirtIntensity));
+  ui.set("pp-lens-flare", pp.lensFlare.enabled);
+  ui.set("pp-vignette", String(pp.filmFinish.vignetteIntensity));
+  ui.set("pp-ca", String(pp.filmFinish.chromaticAberration));
+  ui.set("pp-grain", String(pp.filmFinish.filmGrainIntensity));
+  ui.set("pp-dither", pp.filmFinish.dithering);
+}
+
+function applyBistroPostProcessFromUi(): void {
+  const bloomOn = ui.flag("pp-bloom");
+  const flareOn = ui.flag("pp-lens-flare");
+  scene.postProcess.set({
+    colorGrading: {
+      toneMapping: ui.value("pp-tonemap") as
+        | "engine"
+        | "agx"
+        | "agx-punchy"
+        | "aces"
+        | "neutral"
+        | "reinhard",
+      temperature: Number(ui.value("pp-temp")),
+      contrast: Number(ui.value("pp-contrast")),
+      saturation: Number(ui.value("pp-saturation"))
+    },
+    bloom: {
+      enabled: bloomOn,
+      mode: ui.value("pp-bloom-mode") as "scatter" | "additive",
+      intensity: Number(ui.value("pp-bloom-intensity")),
+      threshold: Number(ui.value("pp-bloom-threshold")),
+      radius: Number(ui.value("pp-bloom-radius")),
+      lensDirtIntensity: Number(ui.value("pp-lens-dirt"))
+    },
+    lensFlare: {
+      enabled: flareOn,
+      glareIntensity: 0
+    },
+    filmFinish: {
+      vignetteIntensity: Number(ui.value("pp-vignette")),
+      chromaticAberration: Number(ui.value("pp-ca")),
+      filmGrainIntensity: Number(ui.value("pp-grain")),
+      dithering: ui.flag("pp-dither")
+    }
+  });
+  if (renderer) {
+    renderer.bloom_enabled = bloomOn;
+    renderer.lens_flare_enabled = flareOn;
+  }
+}
+
+syncPostProcessUiFromScene();
+
+ui.onChange("pp-preset", () => {
+  const id = ui.value("pp-preset") as
+    | "default"
+    | "parisian-night"
+    | "filmic-agx"
+    | "golden-cinema"
+    | "noir";
+  scene.postProcess.applyPreset(id);
+  syncPostProcessUiFromScene();
+  if (renderer) {
+    renderer.bloom_enabled = scene.postProcess.bloom.enabled;
+    renderer.lens_flare_enabled = scene.postProcess.lensFlare.enabled;
+  }
+});
+
+for (const key of [
+  "pp-tonemap",
+  "pp-temp",
+  "pp-contrast",
+  "pp-saturation",
+  "pp-bloom",
+  "pp-bloom-mode",
+  "pp-bloom-intensity",
+  "pp-bloom-threshold",
+  "pp-bloom-radius",
+  "pp-lens-dirt",
+  "pp-lens-flare",
+  "pp-vignette",
+  "pp-ca",
+  "pp-grain",
+  "pp-dither"
+] as const) {
+  ui.onChange(key, applyBistroPostProcessFromUi);
+}
 
 window.addEventListener("pagehide", () => {
   void release().catch(failCleanup);
