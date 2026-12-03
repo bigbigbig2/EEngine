@@ -1110,8 +1110,15 @@ fn cs_ground_cover_shade(@builtin(global_invocation_id) id: vec3u) {
   albedo = mix(mix(albedo, ground_col, root_col_blend), albedo, root_mix);
 
   let ao = mix(layer.tip_color_root_ao.w, 1.0, pow(t, 1.35));
-  let roughness = clamp(layer.base_color_roughness.w, 0.14, 1.0);
-  let spec_f0 = vec3f(0.022);
+  // Botanical leaf cuticle optics: waxy glossy upper face vs paler matte underside
+  let gc_hue = mix(vec3f(0.84, 1.00, 0.80), vec3f(1.16, 1.03, 0.72), fract(ev_curr.seed * 7.13));
+  albedo *= gc_hue;
+  if (!is_front) {
+    albedo *= vec3f(1.14, 1.12, 1.20);
+  }
+  let base_r_gc = clamp(layer.base_color_roughness.w, 0.14, 1.0);
+  let roughness = select(mix(base_r_gc, 0.84, 0.55), base_r_gc, is_front);
+  let spec_f0 = select(vec3f(0.012), vec3f(0.036), is_front);
 
   let bend_shadow = ${useBend ? "textureLoad(bend_sss_tex, pixel_i, 0).r" : "1.0"};
 
@@ -1127,10 +1134,10 @@ fn cs_ground_cover_shade(@builtin(global_invocation_id) id: vec3u) {
   mat.roughness = roughness;
   mat.occlusion = ao;
   mat.specularF0 = spec_f0;
-  mat.specularF90 = 0.55;
+  mat.specularF90 = select(0.50, 0.90, is_front);
   mat.energyCompensation = vec3f(1.0);
   mat.emissive = vec3f(0.0);
-  mat.translucency = layer.subsurface_color_weight.rgb;
+  mat.translucency = layer.subsurface_color_weight.rgb * gc_hue;
   mat.translucencyWeight = trans_weight;
   mat.subsurfacePower = max(layer.sss_and_root.x, 0.5);
   mat.subsurfaceThickness = saturate(layer.sss_and_root.y * (1.0 - 0.5 * t));
@@ -1550,10 +1557,14 @@ fn fs_ground_cover_mesh_shade(
   let blended_l2 = dot(blended_n, blended_n);
   world_normal = select(ground_n, blended_n * inverseSqrt(blended_l2), blended_l2 > 1e-8);
 
-  // Authentic PBR texture albedo with subtle per-clump organic tone variation & root terrain blend
-  var albedo = sampled.rgb * layer.base_color_roughness.rgb;
-  albedo *= mix(0.84, 1.14, seed);
+  // Authentic PBR texture albedo with botanical per-clump hue/luma variation, underside lift & root blend
+  let clump_hue = mix(vec3f(0.84, 1.00, 0.80), vec3f(1.16, 1.03, 0.72), fract(seed * 7.13 + in.clump_tint * 0.37));
+  var albedo = sampled.rgb * layer.base_color_roughness.rgb * clump_hue;
+  albedo *= mix(0.82, 1.16, seed);
   albedo = mix(albedo, albedo * mix(vec3f(0.86, 0.90, 0.80), layer.clump_color_curve.rgb * 2.4, 0.45), in.clump_tint * 0.25);
+  if (!is_front) {
+    albedo *= vec3f(1.14, 1.12, 1.20);
+  }
 
   var ground_col = vec3f(gc_view.options_and_ground.z, gc_view.options_and_ground.w, flat_ground_b.x);
   if (gc_view.options_and_ground.y > 0.5) {
@@ -1566,8 +1577,9 @@ fn fs_ground_cover_mesh_shade(
 
   let ao = mix(layer.tip_color_root_ao.w, 1.0, smoothstep(0.0, 0.50, y_norm));
   let base_r = clamp(layer.base_color_roughness.w, 0.14, 1.0);
-  let roughness = sqrt(clamp(base_r * base_r + min(spec_aa_var * 0.5, 0.34), 0.0196, 1.0));
-  let spec_f0 = vec3f(0.020);
+  let eff_base_r = select(mix(base_r, 0.84, 0.55), base_r, is_front);
+  let roughness = sqrt(clamp(eff_base_r * eff_base_r + min(spec_aa_var * 0.5, 0.34), 0.0196, 1.0));
+  let spec_f0 = select(vec3f(0.012), vec3f(0.036), is_front);
 
   let pixel_i = vec2i(in.clip_pos.xy);
   let pixel_u = vec2u(in.clip_pos.xy);
@@ -1583,7 +1595,7 @@ fn fs_ground_cover_mesh_shade(
   mat.roughness = roughness;
   mat.occlusion = ao;
   mat.specularF0 = spec_f0;
-  mat.specularF90 = 0.55;
+  mat.specularF90 = select(0.50, 0.90, is_front);
   mat.energyCompensation = vec3f(1.0);
   mat.emissive = vec3f(0.0);
   mat.translucency = albedo * layer.subsurface_color_weight.rgb * 2.0;

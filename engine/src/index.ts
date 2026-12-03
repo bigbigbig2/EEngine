@@ -120,6 +120,20 @@ export {
   NATIVE_SURFACE_WEATHER_OCCLUSION_BINDING,
   nativeSurfaceWeatherLayoutEntries,
 } from "./shaders/native/native_surface_weather.js";
+export {
+  NATIVE_CANOPY_VOLUME_BINDING,
+  CANOPY_VOLUME_GRID_DIM,
+  CANOPY_VOLUME_VOXELS_PER_LAYER,
+  CANOPY_VOLUME_WORDS_PER_LAYER,
+  CANOPY_VOLUME_BYTES_PER_LAYER,
+  CANOPY_VOLUME_HEADER_WORDS,
+  nativeCanopyVolumeLayoutEntries,
+  foliagePcgCpu,
+  foliageRnd01Cpu,
+  foliageWorldSeedCpu,
+  foliageInstanceTintCpu,
+  packCanopyVoxelPairCpu,
+} from "./shaders/foliage/foliage_optics.js";
 export { PrecipitationOcclusionPass } from "./render/environment/PrecipitationOcclusionPass.js";
 export { PrecipitationPass } from "./render/environment/PrecipitationPass.js";
 export {

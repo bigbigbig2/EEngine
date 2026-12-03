@@ -269,7 +269,8 @@ export class OctahedralImpostorPass {
       { binding: 1, resource: inputs.atlas.normalDepthView },
       { binding: 2, resource: inputs.atlas.ormSssView },
       { binding: 3, resource: inputs.atlas.sampler },
-      { binding: 4, resource: inputs.colorTarget.createView() }
+      { binding: 4, resource: inputs.colorTarget.createView() },
+      { binding: 8, resource: inputs.atlas.canopyVisView }
     ];
     if (inputs.temporal) {
       g2Entries.push(
@@ -508,7 +509,8 @@ export class OctahedralImpostorPass {
       { binding: 1, visibility: C, texture: { sampleType: "float", viewDimension: "2d-array" } },
       { binding: 2, visibility: C, texture: { sampleType: "float", viewDimension: "2d-array" } },
       { binding: 3, visibility: C, sampler: { type: "filtering" } },
-      { binding: 4, visibility: C, storageTexture: { access: "write-only", format: "rgba16float" } }
+      { binding: 4, visibility: C, storageTexture: { access: "write-only", format: "rgba16float" } },
+      { binding: 8, visibility: C, texture: { sampleType: "float", viewDimension: "2d-array" } }
     ];
     if (temporal) {
       g2Entries.push(

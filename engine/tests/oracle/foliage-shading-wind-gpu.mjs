@@ -662,10 +662,10 @@ export async function runFoliageShadingWindGpu() {
         `G5 deep shadow must have zero cave glow, got rgb=${deepShadowRgb}`
       );
 
-      // 4. IBL-only indirect subsurface (solar off, sky IBL on).
+      // 4. IBL-only indirect subsurface (direct sun excluded via diffuse-only diagnostic, Hillaire sky IBL active).
       blocker.position.set(0, 0, -50);
-      scene.physical_environment.setSolarEnabled(false);
-      scene.physical_environment.setLightingDiagnostic("all", false);
+      scene.physical_environment.setSolarEnabled(true);
+      scene.physical_environment.setLightingDiagnostic("diffuse-only", false);
       const iblSunRaw = [0.2, 0.7, -0.68];
       const iblSunLen = Math.hypot(...iblSunRaw);
       scene.physical_environment.setSun(iblSunRaw.map((v) => v / iblSunLen), [3.0, 3.0, 3.0]);

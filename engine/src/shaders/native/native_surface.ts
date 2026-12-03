@@ -47,6 +47,10 @@ import {
   nativeSurfaceWeatherLayoutEntries,
   nativeSurfaceWeatherWgsl
 } from "./native_surface_weather.js";
+import {
+  nativeCanopyVolumeLayoutEntries,
+  nativeCanopyVolumeWgsl
+} from "../foliage/foliage_optics.js";
 import type { VsmFilterMode } from "../../gpu/GpuVsmFilterAbi.js";
 import { vsmSamplingWgsl, vsmFilterNoiseWgsl } from "../vsm/vsm_sampling.js";
 import { NATIVE_ENVIRONMENT_SAMPLE_WGSL } from "./native_environment_sample.js";
@@ -755,6 +759,7 @@ export function nativeSurfaceBindingGroups(
   }
   if (!profile.unlit && !profile.forward && !profile.bootstrap) {
     lighting.push(...nativeSurfaceWeatherLayoutEntries());
+    lighting.push(...nativeCanopyVolumeLayoutEntries());
   }
   if (profile.compact) {
     material.push(read(2));
@@ -932,6 +937,7 @@ ${NATIVE_SURFACE_OCCLUSION_WGSL}
 ${gi ? NATIVE_GI_DIFFUSE_WGSL : ""}
 ${gi && profile.diagnostic ? NATIVE_GI_DEBUG_WGSL : ""}
 ${surfaceWeather ? nativeSurfaceWeatherWgsl() : ""}
+${surfaceWeather ? nativeCanopyVolumeWgsl() : ""}
 fn native_surface_occlusion(pixel: vec2u, normal: vec3f, material_visibility: f32) -> NativeSurfaceOcclusion {
   ${
     (profile.ambientOcclusion ?? "off") === "off"
@@ -1073,6 +1079,7 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
   let materialLighting = `${directionalProduct ? "  let directional_product = textureLoad(opaque_directional, vec2i(pixel), 0);\n" : ""}  var direct = vec3f(0.0);
   if (${directEnabled}) {
     direct = ${directLighting};
+    ${surfaceWeather ? "if (foliage_canopy.valid > 0.5 && material.translucencyWeight > 0.01) { direct *= mix(0.32, 1.0, foliage_canopy.canopy_ao); }" : ""}
   }
   if (shading_view.lighting_mode == 8u) {
     direct = material.emissive;
@@ -1138,7 +1145,20 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
   var mapped_normal = ${hasBaseNormal ? `select(normal, native_safe_normal(basis * ${vector("normalTS", "vec3f(0.0, 0.0, 1.0)")}, normal), ${scalar("normalTSValidity", "1.0")} > 0.5)` : "normal"};
   ${
     surfaceWeather
-      ? `let weather_meters_per_world = ${profile.physicalSun ? "max(native_physical_sun.world_to_unit * 1000.0, 1.0e-4)" : "1.0"};
+      ? `let foliage_view_dir = native_safe_normal(settings.camera_position_exposure.xyz - position, normal);
+  let foliage_inst = ${!["A", "B0", "B", "C"].includes(costSlice) ? "instance.source" : "instance_source"};
+  let foliage_canopy = native_apply_foliage_optics(
+    &material,
+    position,
+    resolved.world_plane.xyz,
+    foliage_view_dir,
+    resolved.flags,
+    foliage_inst.geometry_record_index,
+    foliage_inst.current_affine_0,
+    foliage_inst.current_affine_1,
+    foliage_inst.current_affine_2
+  );
+  let weather_meters_per_world = ${profile.physicalSun ? "max(native_physical_sun.world_to_unit * 1000.0, 1.0e-4)" : "1.0"};
   let weather_sun_dir = ${profile.physicalSun ? "normalize(native_physical_sun.sun_direction_world)" : "normalize(vec3f(0.35, 0.78, 0.52))"};
   native_apply_surface_weather(
     &material,

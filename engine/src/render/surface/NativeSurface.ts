@@ -25,6 +25,10 @@ import {
   NATIVE_SURFACE_WEATHER_UNIFORM_BINDING
 } from "../../shaders/native/native_surface_weather.js";
 import {
+  CANOPY_VOLUME_HEADER_WORDS,
+  NATIVE_CANOPY_VOLUME_BINDING
+} from "../../shaders/foliage/foliage_optics.js";
+import {
   NATIVE_TEMPORAL_SEED_FORMAT,
   NATIVE_TEMPORAL_SEED_VIEW_BYTES,
   FINAL_PIXEL_LIGHTING_RANGES_BYTES
@@ -214,6 +218,8 @@ export class NativeSurface {
   private neutralSourceBuffers: readonly GPUBuffer[] | null = null;
   private neutralSurfaceWeatherBuffers: readonly GPUBuffer[] | null = null;
   private neutralSurfaceWeather: readonly GPUBindGroupEntry[] | null = null;
+  private neutralCanopyVolumeBuffer: GPUBuffer | null = null;
+  private neutralCanopyVolume: GPUBindGroupEntry | null = null;
   private neutralBuffers: readonly GPUBuffer[] = [];
   private neutralTextures: readonly GPUTexture[] = [];
   private state: ExtentState | null = null;
@@ -355,6 +361,29 @@ export class NativeSurface {
     return this.neutralSurfaceWeather;
   }
 
+  /** Neutral 16 B zero header for Group 1 @binding(25) 3D Volumetric Canopy AO buffer.
+   * Exits on the first scalar `layer_count == 0u` branch on non-forest scenes (0.00 ms tax). */
+  get neutralCanopyVolumeEntry(): GPUBindGroupEntry {
+    if (this.destroyed) {
+      throw new Error("NativeSurface cannot allocate provider defaults after teardown");
+    }
+    if (this.neutralCanopyVolume !== null) {
+      return this.neutralCanopyVolume;
+    }
+    const canopyBuf = this.device.createBuffer({
+      label: "NativeSurface/neutral canopy volume",
+      size: CANOPY_VOLUME_HEADER_WORDS * 4,
+      usage: GPUBufferUsage.STORAGE
+    });
+    this.neutralCanopyVolumeBuffer = canopyBuf;
+    this.track(canopyBuf, "buffer", canopyBuf.size);
+    this.neutralCanopyVolume = {
+      binding: NATIVE_CANOPY_VOLUME_BINDING,
+      resource: { buffer: canopyBuf }
+    };
+    return this.neutralCanopyVolume;
+  }
+
   /** Absent environment radiance contributes exactly zero to every IBL lobe.
    * The same zero texel supplies diffuse/specular/DFG; no convolution is needed. */
   get absentEnvironmentSpecular(): GPUTexture {
@@ -422,6 +451,7 @@ export class NativeSurface {
       this.neutralBuffers.reduce((total, buffer) => total + buffer.size, 0) +
       (this.neutralSourceBuffers?.reduce((sum, buffer) => sum + buffer.size, 0) ?? 0) +
       (this.neutralSurfaceWeatherBuffers?.reduce((sum, buffer) => sum + buffer.size, 0) ?? 0) +
+      (this.neutralCanopyVolumeBuffer?.size ?? 0) +
       (this.neutralEntries === null ? 0 : 4) +
       (this.neutralEnvironmentTexture === null ? 0 : 8) +
       (this.neutralGiTextures === null ? 0 : 40);
@@ -480,6 +510,12 @@ export class NativeSurface {
           lightingEntries: [...frame.lightingEntries, ...additions]
         };
       }
+    }
+    if (!hasSource(NATIVE_CANOPY_VOLUME_BINDING)) {
+      frame = {
+        ...frame,
+        lightingEntries: [...frame.lightingEntries, this.neutralCanopyVolumeEntry]
+      };
     }
     return frame;
   }
@@ -1631,6 +1667,11 @@ export class NativeSurface {
       this.neutralSurfaceWeatherBuffers?.forEach((buffer) => this.releaseResource(buffer));
       this.neutralSurfaceWeatherBuffers = null;
       this.neutralSurfaceWeather = null;
+      if (this.neutralCanopyVolumeBuffer !== null) {
+        this.releaseResource(this.neutralCanopyVolumeBuffer);
+        this.neutralCanopyVolumeBuffer = null;
+      }
+      this.neutralCanopyVolume = null;
     };
     void this.lastCompletion.then(releaseNeutral, releaseNeutral);
     ++this.prepareEpoch;

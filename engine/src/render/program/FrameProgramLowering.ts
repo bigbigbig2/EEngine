@@ -1325,6 +1325,12 @@ function compileSceneGraph(
       } else {
         entries.push(...owners.surface.neutralSurfaceWeatherEntries);
       }
+      const canopyVolBuf = frame.view.impostorAtlas.canopyVolumeBuffer;
+      if (canopyVolBuf !== null) {
+        entries.push({ binding: 25, resource: { buffer: canopyVolBuf } });
+      } else {
+        entries.push(owners.surface.neutralCanopyVolumeEntry);
+      }
       const surfaceFrame: NativeSurfaceFrame = {
         diagnostic: {
           mode: nativeSurfaceDebugMode(request.debugView),
