@@ -1,26 +1,20 @@
 import {
-  DataType,
-  DrawSide,
+  type CoverageMipLevel,
   FirstPersonControls,
-  Geometry,
   GroundCoverLayer,
   type GroundCoverMeshPrototype,
   GroundCoverSurface,
   load_environment_map,
-  Mesh,
   OrbitControls,
   PerspectiveCamera,
+  type PrebakedOctahedralImpostorLayer,
   ProjectionMappingType,
   Renderer,
   Scene,
-  StandardMaterial,
-  Texture,
-  TextureImage,
-  TransparencyMode
+  type StandardMaterial,
+  type Texture
 } from "../../../engine/src/index.ts";
-import { Attribute } from "../../../engine/src/geometry/Attribute.ts";
-import { GeometryAttribute } from "../../../engine/src/geometry/GeometryAttribute.ts";
-import { GeometryBuilder } from "../../../engine/src/geometry/GeometryBuilder.ts";
+import { loadCookedScene } from "../../lib/cooked-scene.ts";
 import { ExampleDebugPanel } from "../../shared/debug-panel.ts";
 import { mountDemoDevTools } from "../../shared/devtools-host.ts";
 import { ExampleFramePacing } from "../../shared/frame-pacing.ts";
@@ -28,74 +22,86 @@ import { exampleImageKernels } from "../../shared/image-kernels.ts";
 import { ExampleLoadingScreen } from "../../shared/loading-screen.ts";
 import { createPerformanceCapture } from "../../shared/performance-capture.ts";
 
-interface PackMaterial {
-  readonly alphaMode: string;
-  readonly alphaCutoff: number;
-  readonly alphaInvert?: boolean;
-  readonly doubleSided: boolean;
-  readonly baseColor: string | null;
-  readonly baseColorLayers?: readonly string[];
-  readonly alpha: string | null;
-  readonly normal: string | null;
-  readonly normalLayers?: readonly string[];
-  readonly roughness: string | null;
+interface ForestOfflineMeta {
+  readonly schema: string;
+  readonly sourceSchema: string;
+  readonly releaseId: string;
+  readonly skyHdr: string | null;
+  readonly stats: {
+    readonly prototypeCount: number;
+    readonly macroMeshCount: number;
+    readonly macroInstanceCount: number;
+    readonly totalUniqueTriangles: number;
+    readonly impostorLayerCount: number;
+    readonly groundCoverMeshCount: number;
+  };
+  readonly foliageMaterialIndices: readonly number[];
+  readonly materialNamesByIndex: Readonly<Record<string, string>>;
+  readonly impostorByModel: Readonly<Record<string, number>>;
 }
 
-interface PackPrototype {
-  readonly id: number;
+interface PrebakedImpostorMetaLayer {
+  readonly layerIndex: number;
+  readonly protoId: number;
   readonly name: string;
-  readonly category: string;
-  readonly material: string;
-  readonly isFoliage: boolean;
-  readonly hasImpostor: boolean;
-  readonly posOff: number;
-  readonly posBytes: number;
-  readonly normOff: number;
-  readonly normBytes: number;
-  readonly uvOff: number;
-  readonly uvBytes: number;
-  readonly idxOff: number;
-  readonly idxBytes: number;
+  readonly center: readonly [number, number, number];
+  readonly radius: number;
+  readonly alphaCutoff: number;
+  readonly subsurfaceColor: readonly [number, number, number];
+  readonly subsurfaceWeight: number;
+  readonly subsurfacePower: number;
+  readonly subsurfaceThickness: number;
+  readonly depthScale: number;
+  readonly albedoOffset: number;
+  readonly normalDepthOffset: number;
+  readonly ormSssOffset: number;
+  readonly planeBytes: number;
 }
 
-interface PackGroundCoverMesh {
+interface PrebakedImpostorAtlasMeta {
+  readonly schema: string;
+  readonly gridSize: number;
+  readonly cellSize: number;
+  readonly atlasSize: number;
+  readonly planeBytes: number;
+  readonly rawBytes: number;
+  readonly gzipBytes: number;
+  readonly layers: readonly PrebakedImpostorMetaLayer[];
+}
+
+interface BakedMipSlice {
+  readonly width: number;
+  readonly height: number;
+  readonly offset: number;
+  readonly bytes: number;
+}
+
+interface BakedGroundCoverMeshMeta {
   readonly id: string;
   readonly object: string;
   readonly material: string;
   readonly densityChannel: 0 | 1 | 2 | 3;
   readonly authoredScale: number;
   readonly localHeightM: number;
+  readonly alphaCutoff: number;
   readonly vertexCount: number;
   readonly triangleCount: number;
-  readonly posOff: number;
+  readonly posOffset: number;
   readonly posBytes: number;
-  readonly normOff: number;
+  readonly normOffset: number;
   readonly normBytes: number;
-  readonly uvOff: number;
+  readonly uvOffset: number;
   readonly uvBytes: number;
-  readonly idxOff: number;
+  readonly idxOffset: number;
   readonly idxBytes: number;
+  readonly albedoMips: readonly BakedMipSlice[];
+  readonly normalMips: readonly BakedMipSlice[] | null;
 }
 
-interface PackRiverWater {
-  readonly file?: string;
-  readonly vertexCount: number;
-  readonly triangleCount: number;
-  readonly posOff: number;
-  readonly posBytes: number;
-  readonly normOff: number;
-  readonly normBytes: number;
-  readonly uvOff: number;
-  readonly uvBytes: number;
-  readonly idxOff: number;
-  readonly idxBytes: number;
-}
-
-interface ForestPackManifest {
+interface BakedGroundCoverMeta {
   readonly schema: string;
-  readonly sourceBlend: string;
-  readonly skyHdr?: string | null;
-  readonly riverWater?: PackRiverWater | null;
+  readonly rawBytes: number;
+  readonly gzipBytes: number;
   readonly terrain: {
     readonly width: number;
     readonly height: number;
@@ -103,20 +109,14 @@ interface ForestPackManifest {
     readonly originZ: number;
     readonly sizeX: number;
     readonly sizeZ: number;
-    readonly hasSplat?: boolean;
-    readonly densityRgbaWidth?: number;
-    readonly densityRgbaHeight?: number;
+    readonly densityWidth: number;
+    readonly densityHeight: number;
+    readonly heightsOffset: number;
+    readonly heightsBytes: number;
+    readonly densityOffset: number;
+    readonly densityBytes: number;
   };
-  readonly stats: {
-    readonly prototypeCount: number;
-    readonly totalUniqueTriangles: number;
-    readonly macroInstanceCount: number;
-    readonly groundCoverMeshCount?: number;
-    readonly authoredGroundCoverPlacements?: number;
-  };
-  readonly materials: Readonly<Record<string, PackMaterial>>;
-  readonly prototypes: readonly PackPrototype[];
-  readonly groundCoverMeshes?: readonly PackGroundCoverMesh[];
+  readonly meshes: readonly BakedGroundCoverMeshMeta[];
 }
 
 type ViewpointId = "dense-forest" | "terrain-far" | "needle-backlight" | "ruins-clearing";
@@ -247,8 +247,7 @@ const WEATHER_PRESETS: Readonly<Record<WeatherId, WeatherPreset>> = Object.freez
   }
 });
 
-const PACK_URL = "/__veg-forest";
-const TEX_URL = "/__veg-forest-tex";
+const COOKED_BASE = new URL("/__veg-forest-cooked/", location.href).href;
 
 const canvasElement = document.querySelector<HTMLCanvasElement>("#viewport");
 if (!canvasElement) throw new Error("Missing #viewport canvas");
@@ -268,18 +267,18 @@ walk.enableSpeedWheel = true;
 
 const loader = new ExampleLoadingScreen({
   name: document.title,
-  mode: "raw",
+  mode: "cooked",
   scene: () => scene
 });
 
 const panel = new ExampleDebugPanel({
   title: "Vegetation Forest",
-  subtitle: "双通道 AAA 植被 · M1–M4"
+  subtitle: "离线烘焙 · 双通道 AAA 植被 · M1–M4"
 });
 
 const abort = new AbortController();
 const errors: string[] = [];
-const foliageMaterials: StandardMaterial[] = [];
+const foliageMaterials = new Set<StandardMaterial>();
 
 type GroundCoverGroupKey = "grass" | "fern" | "moss" | "litter";
 
@@ -291,6 +290,7 @@ interface GroundCoverGroupEntry {
 }
 
 let renderer: Renderer | undefined;
+let cooked: Awaited<ReturnType<typeof loadCookedScene>> | undefined;
 let pacing: ExampleFramePacing | undefined;
 let disposeDevTools: (() => void) | undefined;
 const gcGroups: Record<GroundCoverGroupKey, GroundCoverGroupEntry[]> = {
@@ -300,12 +300,15 @@ const gcGroups: Record<GroundCoverGroupKey, GroundCoverGroupEntry[]> = {
   litter: []
 };
 let frameId = 0;
-let startedAt = performance.now();
+const startedAt = performance.now();
+let bootMs: number | null = null;
 let ready = false;
 let closed = false;
 let failure: string | null = null;
 let bakedImpostorCount = 0;
-let bakeImpostorsMs = 0;
+let impostorUploadMs = 0;
+let groundCoverSetupMs = 0;
+let releaseId: string | null = null;
 let macroInstanceCount = 0;
 let uniqueTriangles = 0;
 
@@ -347,6 +350,22 @@ function fail(error: unknown): void {
   loader.fail(error);
   panel.showError(error);
   console.error(error);
+}
+
+/** Fetches a `.bin.gz` asset and transparently decompresses it with native DecompressionStream. */
+async function fetchGzipArrayBuffer(url: string, signal: AbortSignal): Promise<ArrayBuffer> {
+  const res = await fetch(url, { signal });
+  if (!res.ok) {
+    throw new Error(`读取离线烘焙资产失败 ${url} (HTTP ${res.status})，请先运行 npm --prefix examples run prepare:vegetation-forest`);
+  }
+  const raw = await res.arrayBuffer();
+  const view = new Uint8Array(raw);
+  // Handle gzip magic header (0x1f 0x8b); if a proxy already decoded it, return directly.
+  if (view.byteLength >= 2 && view[0] === 0x1f && view[1] === 0x8b) {
+    const stream = new Blob([raw]).stream().pipeThrough(new DecompressionStream("gzip"));
+    return await new Response(stream).arrayBuffer();
+  }
+  return raw;
 }
 
 function updateViewportSize(): void {
@@ -465,172 +484,203 @@ function setContactShadowMode(mode: ContactShadowMode): void {
   renderer?.invalidateTemporalHistory();
 }
 
-function createTerrainMesh(
-  manifest: ForestPackManifest,
-  hfHeights: Float32Array,
-  albedoTex: Texture | undefined,
-  normalTex: Texture | undefined,
-  worldMappedUv: boolean
-): Mesh {
-  const { width: w, height: h, originX, originZ, sizeX, sizeZ } = manifest.terrain;
-  const pos = new Float32Array(w * h * 3);
-  const norm = new Float32Array(w * h * 3);
-  const uv = new Float32Array(w * h * 2);
-  const idx = new Uint32Array((w - 1) * (h - 1) * 6);
-  const dx = sizeX / (w - 1);
-  const dz = sizeZ / (h - 1);
-  const getH = (ix: number, iz: number): number =>
-    hfHeights[Math.min(h - 1, Math.max(0, iz)) * w + Math.min(w - 1, Math.max(0, ix))]!;
+function mountPrebakedGroundCover(gcMeta: BakedGroundCoverMeta, gcBuf: ArrayBuffer): void {
+  const { terrain } = gcMeta;
+  const hfHeights = new Float32Array(gcBuf, terrain.heightsOffset, terrain.heightsBytes / 4);
+  const densRgba = new Uint8Array(gcBuf, terrain.densityOffset, terrain.densityBytes);
 
-  const uvScale = worldMappedUv ? 1 : 42;
-  for (let iz = 0; iz < h; iz++) {
-    for (let ix = 0; ix < w; ix++) {
-      const i = iz * w + ix;
-      pos[i * 3] = originX + ix * dx;
-      pos[i * 3 + 1] = getH(ix, iz);
-      pos[i * 3 + 2] = originZ + iz * dz;
-      const nx = -(getH(ix + 1, iz) - getH(ix - 1, iz)) / (2 * dx);
-      const nz = -(getH(ix, iz + 1) - getH(ix, iz - 1)) / (2 * dz);
-      const inv = 1 / Math.hypot(nx, 1, nz);
-      norm[i * 3] = nx * inv;
-      norm[i * 3 + 1] = inv;
-      norm[i * 3 + 2] = nz * inv;
-      uv[i * 2] = (ix / (w - 1)) * uvScale;
-      uv[i * 2 + 1] = (iz / (h - 1)) * uvScale;
+  const gcSurface = GroundCoverSurface.fromHeightfield({
+    originX: terrain.originX,
+    originZ: terrain.originZ,
+    sizeX: terrain.sizeX,
+    sizeZ: terrain.sizeZ,
+    width: terrain.width,
+    height: terrain.height,
+    worldHeights: hfHeights,
+    densityMap: { width: terrain.densityWidth, height: terrain.densityHeight, data: densRgba },
+    flatGroundColor: [0.038, 0.03, 0.016]
+  });
+  scene.setGroundCoverSurface(gcSurface);
+  scene.groundCoverMaxInstances = 262_144;
+
+  const gcMeshProtos = new Map<string, GroundCoverMeshPrototype>();
+  const toMipLevels = (slices: readonly BakedMipSlice[]): CoverageMipLevel[] =>
+    slices.map((s) => ({
+      width: s.width,
+      height: s.height,
+      data: new Uint8Array(gcBuf, s.offset, s.bytes)
+    }));
+
+  for (const m of gcMeta.meshes) {
+    const albedoMips = toMipLevels(m.albedoMips);
+    const mip0 = albedoMips[0]!;
+    const normalMips = m.normalMips ? toMipLevels(m.normalMips) : undefined;
+    const normalMip0 = normalMips?.[0];
+    gcMeshProtos.set(m.id, {
+      positions: new Float32Array(gcBuf, m.posOffset, m.posBytes / 4),
+      normals: new Float32Array(gcBuf, m.normOffset, m.normBytes / 4),
+      uvs: new Float32Array(gcBuf, m.uvOffset, m.uvBytes / 4),
+      indices: new Uint32Array(gcBuf, m.idxOffset, m.idxBytes / 4),
+      albedoMap: { width: mip0.width, height: mip0.height, data: mip0.data, mips: albedoMips },
+      normalMap: normalMip0
+        ? { width: normalMip0.width, height: normalMip0.height, data: normalMip0.data, mips: normalMips }
+        : undefined,
+      alphaCutoff: m.alphaCutoff
+    });
+  }
+
+  const registerGcLayer = (
+    group: GroundCoverGroupKey,
+    opts: ConstructorParameters<typeof GroundCoverLayer>[0]
+  ) => {
+    const layer = new GroundCoverLayer(opts);
+    scene.addGroundCoverLayer(layer);
+    gcGroups[group].push({
+      layer,
+      baseCellSize: layer.cellSize,
+      baseMaxDistance: layer.maxDistance,
+      baseFadeStart: layer.fadeStartDistance
+    });
+  };
+
+  const addMeshSpec = (
+    id: string,
+    group: GroundCoverGroupKey,
+    cfg: {
+      densityChannel: 0 | 1 | 2 | 3;
+      cellSize: number;
+      bladesPerCell?: number;
+      maxDistance: number;
+      fadeStartDistance: number;
+      scale: number;
+      heightRandomness: number;
+      slopeAlign: number;
+      minDensity: number;
+      seed: number;
+      roughness: number;
+      sssWeight: number;
+      sssColor: [number, number, number];
+      windStrength: number;
+      windFlutter: number;
+      rootAo: number;
+      rootColorBlend: number;
+      rootNormalBlend: number;
+      baseTint?: [number, number, number];
     }
-  }
-  let ptr = 0;
-  for (let iz = 0; iz < h - 1; iz++) {
-    for (let ix = 0; ix < w - 1; ix++) {
-      const a = iz * w + ix;
-      idx[ptr++] = a;
-      idx[ptr++] = a + w;
-      idx[ptr++] = a + 1;
-      idx[ptr++] = a + 1;
-      idx[ptr++] = a + w;
-      idx[ptr++] = a + w + 1;
-    }
-  }
+  ) => {
+    const proto = gcMeshProtos.get(id);
+    if (!proto) return;
+    registerGcLayer(group, {
+      name: `polyhaven-${id}`,
+      mesh: proto,
+      densityChannel: cfg.densityChannel,
+      cellSize: cfg.cellSize,
+      bladesPerCell: cfg.bladesPerCell ?? 1,
+      maxDistance: cfg.maxDistance,
+      fadeStartDistance: cfg.fadeStartDistance,
+      bladeHeight: cfg.scale,
+      heightRandomness: cfg.heightRandomness,
+      slopeAlign: cfg.slopeAlign,
+      minDensity: cfg.minDensity,
+      minSlopeCos: 0.62,
+      clumpScale: 3.2,
+      clumpStrength: 0.55,
+      seed: cfg.seed,
+      baseColor: cfg.baseTint ?? [1.0, 1.0, 1.0],
+      clumpColor: [0.42, 0.42, 0.40],
+      roughness: cfg.roughness,
+      subsurfaceColor: cfg.sssColor,
+      subsurfaceWeight: cfg.sssWeight,
+      subsurfacePower: 7.5,
+      subsurfaceThickness: 0.28,
+      windStrength: cfg.windStrength,
+      windFlutter: cfg.windFlutter,
+      rootAo: cfg.rootAo,
+      rootColorBlend: cfg.rootColorBlend,
+      rootNormalBlend: cfg.rootNormalBlend
+    });
+  };
 
-  const builder = new GeometryBuilder();
-  builder.name = "PolyHavenTerrainMain";
-  builder.index = Attribute.from(idx, 1, "index");
-  builder.addAttribute(Attribute.from(pos, 3, GeometryAttribute.Position));
-  builder.addAttribute(Attribute.from(norm, 3, GeometryAttribute.Normal));
-  builder.addAttribute(Attribute.from(uv, 2, GeometryAttribute.Uv0));
-  builder.computeTangents();
+  // Channel R (0): Authentic PolyHaven woodland grass clumps
+  addMeshSpec("grass_small", "grass", {
+    densityChannel: 0, cellSize: 0.38, bladesPerCell: 2, maxDistance: 36, fadeStartDistance: 26,
+    scale: 1.72, heightRandomness: 0.34, slopeAlign: 0.35, minDensity: 0.04, seed: 11,
+    roughness: 0.60, sssWeight: 0.72, sssColor: [0.44, 0.64, 0.14],
+    windStrength: 0.62, windFlutter: 0.45, rootAo: 0.38, rootColorBlend: 0.18, rootNormalBlend: 0.28,
+    baseTint: [0.78, 0.86, 0.58]
+  });
+  addMeshSpec("grass_mid", "grass", {
+    densityChannel: 0, cellSize: 0.46, bladesPerCell: 1, maxDistance: 32, fadeStartDistance: 24,
+    scale: 1.72, heightRandomness: 0.36, slopeAlign: 0.35, minDensity: 0.05, seed: 107,
+    roughness: 0.60, sssWeight: 0.72, sssColor: [0.44, 0.64, 0.14],
+    windStrength: 0.68, windFlutter: 0.48, rootAo: 0.38, rootColorBlend: 0.18, rootNormalBlend: 0.28,
+    baseTint: [0.78, 0.86, 0.58]
+  });
 
-  const geom = new Geometry(builder.toSourceGeometry({ sourceId: "polyhaven-terrain-main" }));
-  const mat = new StandardMaterial();
-  mat.name = "main_terrain";
-  if (albedoTex) mat.texture_albedo = albedoTex;
-  if (normalTex) mat.texture_normal = normalTex;
-  mat.diffuse_color.set(worldMappedUv ? 0.76 : 0.56, worldMappedUv ? 0.75 : 0.54, worldMappedUv ? 0.70 : 0.44, 1);
-  mat.roughness_factor = 0.92;
+  // Channel G (1): Continuous lush PolyHaven feathered sword fern banks
+  addMeshSpec("fern_b", "fern", {
+    densityChannel: 1, cellSize: 0.42, bladesPerCell: 2, maxDistance: 42, fadeStartDistance: 30,
+    scale: 2.35, heightRandomness: 0.36, slopeAlign: 0.28, minDensity: 0.06, seed: 211,
+    roughness: 0.56, sssWeight: 0.80, sssColor: [0.42, 0.70, 0.14],
+    windStrength: 0.50, windFlutter: 0.38, rootAo: 0.34, rootColorBlend: 0.14, rootNormalBlend: 0.22,
+    baseTint: [0.76, 0.86, 0.62]
+  });
+  addMeshSpec("fern_a", "fern", {
+    densityChannel: 1, cellSize: 0.46, bladesPerCell: 2, maxDistance: 38, fadeStartDistance: 28,
+    scale: 2.25, heightRandomness: 0.36, slopeAlign: 0.28, minDensity: 0.08, seed: 317,
+    roughness: 0.56, sssWeight: 0.80, sssColor: [0.42, 0.70, 0.14],
+    windStrength: 0.50, windFlutter: 0.38, rootAo: 0.34, rootColorBlend: 0.14, rootNormalBlend: 0.22,
+    baseTint: [0.76, 0.86, 0.62]
+  });
 
-  const mesh = new Mesh(geom, mat);
-  mesh.castShadow = true;
-  mesh.receiveShadow = true;
-  return mesh;
-}
+  // Channel B (2): Dense velvety emerald PolyHaven moss carpets
+  addMeshSpec("moss_01", "moss", {
+    densityChannel: 2, cellSize: 0.28, bladesPerCell: 1, maxDistance: 30, fadeStartDistance: 21,
+    scale: 1.72, heightRandomness: 0.36, slopeAlign: 0.92, minDensity: 0.06, seed: 421,
+    roughness: 0.82, sssWeight: 0.38, sssColor: [0.32, 0.58, 0.10],
+    windStrength: 0.0, windFlutter: 0.0, rootAo: 0.45, rootColorBlend: 0.15, rootNormalBlend: 0.48,
+    baseTint: [0.68, 0.80, 0.48]
+  });
+  addMeshSpec("moss_03", "moss", {
+    densityChannel: 2, cellSize: 0.32, bladesPerCell: 1, maxDistance: 28, fadeStartDistance: 19,
+    scale: 1.72, heightRandomness: 0.36, slopeAlign: 0.92, minDensity: 0.08, seed: 523,
+    roughness: 0.82, sssWeight: 0.38, sssColor: [0.32, 0.58, 0.10],
+    windStrength: 0.0, windFlutter: 0.0, rootAo: 0.45, rootColorBlend: 0.15, rootNormalBlend: 0.48,
+    baseTint: [0.68, 0.80, 0.48]
+  });
 
-/** Synthesize organic multi-scale flowing forest-stream ripples (non-grid prime harmonics). */
-function createWaterRippleNormalTexture(size = 512): Texture {
-  const h = new Float32Array(size * size);
-  const tau = Math.PI * 2;
-  const waves: readonly [number, number, number, number, number][] = [
-    [2, 5, 0.24, 0.7, 0.0],
-    [-3, 7, 0.19, 1.9, 0.8],
-    [5, -9, 0.14, 3.1, 1.6],
-    [-7, 13, 0.11, 4.7, 2.5],
-    [11, -15, 0.08, 0.4, 3.8],
-    [-13, 21, 0.06, 2.6, 5.1],
-    [19, 17, 0.045, 5.2, 1.7],
-    [-23, -29, 0.035, 1.1, 4.4],
-    [31, 23, 0.025, 2.9, 0.9]
-  ];
-  for (let y = 0; y < size; y++) {
-    const v = y / size;
-    for (let x = 0; x < size; x++) {
-      const u = x / size;
-      const warpA = Math.sin(tau * (u * 2 + v * 3) + 0.4) * 0.28 + Math.cos(tau * (u * 3 - v * 2) + 1.7) * 0.18;
-      let val = 0;
-      for (const [fx, fy, amp, ph, warp] of waves) {
-        val += Math.sin(tau * (u * fx + v * fy) + ph + warpA * (0.7 + warp * 0.12)) * amp;
-      }
-      h[y * size + x] = val;
-    }
-  }
-  const rgba = new Uint8Array(size * size * 4);
-  const strength = 0.40;
-  for (let y = 0; y < size; y++) {
-    const ym = (y - 1 + size) % size;
-    const yp = (y + 1) % size;
-    for (let x = 0; x < size; x++) {
-      const xm = (x - 1 + size) % size;
-      const xp = (x + 1) % size;
-      const dx = (h[y * size + xp]! - h[y * size + xm]!) * strength;
-      const dy = (h[yp * size + x]! - h[ym * size + x]!) * strength;
-      const inv = 1 / Math.hypot(-dx, -dy, 1.0);
-      const o = (y * size + x) * 4;
-      rgba[o] = Math.round(((-dx * inv) * 0.5 + 0.5) * 255);
-      rgba[o + 1] = Math.round(((-dy * inv) * 0.5 + 0.5) * 255);
-      rgba[o + 2] = Math.round((inv * 0.5 + 0.5) * 255);
-      rgba[o + 3] = 255;
-    }
-  }
-  const img = TextureImage.fromArrayBuffer(rgba.buffer, 4, DataType.Uint8, size, size, 1);
-  img.normalized = true;
-  img.color_space = 0;
-  const tex = Texture.from(img);
-  tex.label = "river-ripple-normal";
-  return tex;
-}
-
-function createRiverWaterMesh(rwMeta: PackRiverWater, rwBuf: ArrayBuffer): Mesh {
-  const pos = new Float32Array(rwBuf, rwMeta.posOff, rwMeta.posBytes / 4);
-  const norm = new Float32Array(rwBuf, rwMeta.normOff, rwMeta.normBytes / 4);
-  const uvSrc = new Float32Array(rwBuf, rwMeta.uvOff, rwMeta.uvBytes / 4);
-  const uv = new Float32Array(uvSrc.length);
-  // Crisp mountain-creek ripple frequency without far-view grid repetition
-  for (let i = 0; i < uvSrc.length; i += 2) {
-    uv[i] = uvSrc[i]! * 2.6;
-    uv[i + 1] = uvSrc[i + 1]! * 1.7;
-  }
-  const idx = new Uint32Array(rwBuf, rwMeta.idxOff, rwMeta.idxBytes / 4);
-  const builder = new GeometryBuilder();
-  builder.name = "PolyHavenRiverWater";
-  builder.index = Attribute.from(idx, 1, "index");
-  builder.addAttribute(Attribute.from(pos, 3, GeometryAttribute.Position));
-  builder.addAttribute(Attribute.from(norm, 3, GeometryAttribute.Normal));
-  builder.addAttribute(Attribute.from(uv, 2, GeometryAttribute.Uv0));
-  builder.computeTangents();
-
-  const geom = new Geometry(builder.toSourceGeometry({ sourceId: "polyhaven-river-water" }));
-  const mat = new StandardMaterial();
-  mat.name = "river_flow";
-  mat.diffuse_color.set(0.004, 0.008, 0.005, 1);
-  mat.roughness_factor = 0.020;
-  mat.metallic_factor = 0.0;
-  mat.draw_side = DrawSide.Double;
-  mat.texture_normal = createWaterRippleNormalTexture(512);
-
-  const mesh = new Mesh(geom, mat);
-  mesh.castShadow = false;
-  mesh.receiveShadow = true;
-  return mesh;
+  // Channel A (3): Authentic PolyHaven pine-needle litter carpets & dry fallen branches
+  addMeshSpec("pine_cover", "litter", {
+    densityChannel: 3, cellSize: 0.38, bladesPerCell: 1, maxDistance: 26, fadeStartDistance: 18,
+    scale: 1.65, heightRandomness: 0.35, slopeAlign: 0.95, minDensity: 0.09, seed: 631,
+    roughness: 0.88, sssWeight: 0.08, sssColor: [0.30, 0.22, 0.12],
+    windStrength: 0.0, windFlutter: 0.0, rootAo: 0.52, rootColorBlend: 0.20, rootNormalBlend: 0.65,
+    baseTint: [1.15, 1.05, 0.92]
+  });
+  addMeshSpec("dry_branches", "litter", {
+    densityChannel: 3, cellSize: 1.45, bladesPerCell: 1, maxDistance: 36, fadeStartDistance: 26,
+    scale: 0.62, heightRandomness: 0.42, slopeAlign: 0.88, minDensity: 0.14, seed: 739,
+    roughness: 0.88, sssWeight: 0.0, sssColor: [0.20, 0.15, 0.10],
+    windStrength: 0.0, windFlutter: 0.0, rootAo: 0.55, rootColorBlend: 0.12, rootNormalBlend: 0.35
+  });
 }
 
 function report(): Record<string, unknown> {
   const vsm = renderer?.vsmSettings;
   const activeLayers = scene.groundCoverLayers.filter((l) => l.enabled).length;
   return {
-    schema: "vegetation-forest-demo-v1",
+    schema: "vegetation-forest-demo-v2-offline",
+    mode: "offline-cooked",
+    releaseId,
     ready,
     closed,
     failure,
     errors: [...errors],
     elapsedMs: Number((performance.now() - startedAt).toFixed(1)),
+    bootMs: bootMs !== null ? Number(bootMs.toFixed(1)) : null,
+    impostorUploadMs: Number(impostorUploadMs.toFixed(1)),
+    groundCoverSetupMs: Number(groundCoverSetupMs.toFixed(1)),
+    runtimeGeometryCook: 0,
     fps: Number(smoothedFps.toFixed(1)),
     frameCount: renderer?.frame_count ?? 0,
     viewpoint: selectedViewpoint,
@@ -639,7 +689,6 @@ function report(): Record<string, unknown> {
     macroInstances: macroInstanceCount,
     uniqueTriangles,
     bakedImpostors: bakedImpostorCount,
-    bakeImpostorsMs: Number(bakeImpostorsMs.toFixed(1)),
     impostorSwitchPixels: scene.impostorSwitchPixels,
     groundCoverActiveLayers: activeLayers,
     contactShadows: getContactShadowMode(),
@@ -967,7 +1016,7 @@ function setupPanel(): void {
   const diagFolder = panel.group("诊断与资源", "运行报告", false);
   statusPre = document.createElement("pre");
   statusPre.className = "vf-status-pre";
-  statusPre.textContent = "等待场景就绪…";
+  statusPre.textContent = "等待离线烘焙场景就绪…";
   panel.content(diagFolder, statusPre);
   panel.onRefresh(
     () => {
@@ -1004,6 +1053,10 @@ async function close(): Promise<void> {
   disposeDevTools = undefined;
   panel.dispose();
   loader.cancel();
+  try {
+    await cooked?.dispose();
+  } catch {}
+  cooked = undefined;
   if (renderer) {
     try {
       renderer.destroy();
@@ -1058,651 +1111,124 @@ async function start(): Promise<void> {
 
   disposeDevTools = await mountDemoDevTools(renderer);
 
-  // 1) Fetch offline high-fidelity PolyHaven forest pack + HDRI sky + river water + splat & density maps
-  const packData = await loader.task("assets", "读取原版 PolyHaven 森林高密树冠、溪流、HDRI 天空与 3D 地被原型", async () => {
-    const manifestRes = await fetch(`${PACK_URL}/scene-manifest.json`, { signal: abort.signal });
-    if (!manifestRes.ok) {
-      throw new Error(
-        `未找到森林整株资产包（HTTP ${manifestRes.status}），请确认 .local/assets/vegetation-forest/ 已准备或设置 VEGETATION_FOREST_PACK_DIR`
-      );
-    }
-    const manifest = (await manifestRes.json()) as ForestPackManifest;
-    const hasHifiGc = (manifest.groundCoverMeshes?.length ?? 0) > 0 && manifest.terrain.densityRgbaWidth != null;
-    const [geomBuf, instBuf, hfBuf, densBuf, gcMeshBuf, splatBuf, riverBuf, skyEnvTex] = await Promise.all([
-      fetch(`${PACK_URL}/geometries.bin`, { signal: abort.signal }).then((r) => {
-        if (!r.ok) throw new Error(`读取 geometries.bin 失败 (HTTP ${r.status})`);
-        return r.arrayBuffer();
-      }),
-      fetch(`${PACK_URL}/instances.bin`, { signal: abort.signal }).then((r) => {
-        if (!r.ok) throw new Error(`读取 instances.bin 失败 (HTTP ${r.status})`);
-        return r.arrayBuffer();
-      }),
-      fetch(`${PACK_URL}/terrain-heightfield.f32`, { signal: abort.signal }).then((r) => {
-        if (!r.ok) throw new Error(`读取 terrain-heightfield.f32 失败 (HTTP ${r.status})`);
-        return r.arrayBuffer();
-      }),
-      fetch(`${PACK_URL}/${hasHifiGc ? "terrain-density-rgba.u8" : "terrain-density.u8"}`, {
-        signal: abort.signal
-      }).then((r) => {
-        if (!r.ok) throw new Error(`读取生态密度图失败 (HTTP ${r.status})`);
-        return r.arrayBuffer();
-      }),
-      hasHifiGc
-        ? fetch(`${PACK_URL}/ground-cover-meshes.bin`, { signal: abort.signal }).then((r) => {
-            if (!r.ok) throw new Error(`读取 ground-cover-meshes.bin 失败 (HTTP ${r.status})`);
-            return r.arrayBuffer();
-          })
-        : Promise.resolve<ArrayBuffer | null>(null),
-      manifest.terrain.hasSplat
-        ? fetch(`${PACK_URL}/terrain-splat.u8`, { signal: abort.signal }).then((r) => (r.ok ? r.arrayBuffer() : null))
-        : Promise.resolve<ArrayBuffer | null>(null),
-      manifest.riverWater
-        ? fetch(`${PACK_URL}/${manifest.riverWater.file ?? "river-water.bin"}`, { signal: abort.signal }).then((r) =>
-            r.ok ? r.arrayBuffer() : null
-          )
-        : Promise.resolve<ArrayBuffer | null>(null),
-      manifest.skyHdr
-        ? load_environment_map(`${PACK_URL}/${manifest.skyHdr}`, ProjectionMappingType.Equirectangular, abort.signal).catch(
-            () => null
-          )
-        : Promise.resolve<Texture | null>(null)
-    ]);
-    return {
-      manifest,
-      geomBuf,
-      instBuf,
-      hfHeights: new Float32Array(hfBuf),
-      densBytes: new Uint8Array(densBuf),
-      gcMeshBuf,
-      splatBytes: splatBuf ? new Uint8Array(splatBuf) : null,
-      riverBuf,
-      skyEnvTex,
-      hasHifiGc
-    };
-  });
+  // 1) Parallel fetch of offline metadata, pre-baked Impostors, pre-baked Channel B GroundCover, and sky HDR
+  const offlineAssets = await loader.task(
+    "assets",
+    "拉取离线烘焙元数据、46 树种 Impostor 图集与通道 B 地被包",
+    async () => {
+      const fetchJson = async <T>(file: string): Promise<T> => {
+        const res = await fetch(new URL(file, COOKED_BASE), { signal: abort.signal });
+        if (!res.ok) {
+          throw new Error(
+            `未找到离线烘焙资产 ${file} (HTTP ${res.status})，请先执行 npm --prefix examples run prepare:vegetation-forest`
+          );
+        }
+        return (await res.json()) as T;
+      };
 
-  const { manifest, geomBuf, instBuf, hfHeights, densBytes, gcMeshBuf, splatBytes, riverBuf, skyEnvTex, hasHifiGc } =
-    packData;
+      const [forestMeta, impostorMeta, impostorBuf, gcMeta, gcBuf] = await Promise.all([
+        fetchJson<ForestOfflineMeta>("forest-offline-meta.json"),
+        fetchJson<PrebakedImpostorAtlasMeta>("impostors-meta.json"),
+        fetchGzipArrayBuffer(new URL("impostors-atlas.bin.gz", COOKED_BASE).href, abort.signal),
+        fetchJson<BakedGroundCoverMeta>("ground-cover-baked.json"),
+        fetchGzipArrayBuffer(new URL("ground-cover-baked.bin.gz", COOKED_BASE).href, abort.signal)
+      ]);
+
+      const skyEnvTex: Texture | null = forestMeta.skyHdr
+        ? await load_environment_map(
+            new URL(forestMeta.skyHdr, COOKED_BASE).href,
+            ProjectionMappingType.Equirectangular,
+            abort.signal
+          ).catch(() => null)
+        : null;
+
+      return { forestMeta, impostorMeta, impostorBuf, gcMeta, gcBuf, skyEnvTex };
+    }
+  );
+  if (closed) return;
+
+  const { forestMeta, impostorMeta, impostorBuf, gcMeta, gcBuf, skyEnvTex } = offlineAssets;
   if (skyEnvTex) {
     scene.lights.environment = skyEnvTex;
     hasAuthoredSky = true;
   }
-  uniqueTriangles = manifest.stats.totalUniqueTriangles;
+  uniqueTriangles = forestMeta.stats.totalUniqueTriangles;
+  releaseId = forestMeta.releaseId;
 
-  // 2) Load authentic PolyHaven PBR textures (with mip-0 alpha-bleed dilation for crisp zero-halo cutouts)
-  const bitmapCache = new Map<string, ImageBitmap>();
-  const loadBitmap = async (uri: string | null | undefined): Promise<ImageBitmap | null> => {
-    if (!uri) return null;
-    const cached = bitmapCache.get(uri);
-    if (cached) return cached;
-    const res = await fetch(`${TEX_URL}/${uri}`, { signal: abort.signal });
-    if (!res.ok) throw new Error(`读取原版贴图失败 ${uri} (HTTP ${res.status})`);
-    const bmp = await createImageBitmap(await res.blob());
-    bitmapCache.set(uri, bmp);
-    return bmp;
-  };
-
-  /** Dilate RGB from opaque texels into nearby transparent pixels to prevent mip-0 bilinear dark/white halos. */
-  const dilateAlphaBleed = (rgba: Uint8Array, w: number, h: number, passes = 3): void => {
-    const tmp = new Uint8Array(rgba.length);
-    let mask = new Uint8Array(w * h);
-    for (let i = 0; i < w * h; i++) mask[i] = rgba[i * 4 + 3]! >= 24 ? 1 : 0;
-    for (let pass = 0; pass < passes; pass++) {
-      tmp.set(rgba);
-      const nextMask = new Uint8Array(mask);
-      for (let y = 0; y < h; y++) {
-        for (let x = 0; x < w; x++) {
-          const p = y * w + x;
-          if (mask[p]) continue;
-          let sr = 0;
-          let sg = 0;
-          let sb = 0;
-          let cnt = 0;
-          if (x > 0 && mask[p - 1]) {
-            const o = (p - 1) * 4;
-            sr += rgba[o]!; sg += rgba[o + 1]!; sb += rgba[o + 2]!; cnt++;
-          }
-          if (x + 1 < w && mask[p + 1]) {
-            const o = (p + 1) * 4;
-            sr += rgba[o]!; sg += rgba[o + 1]!; sb += rgba[o + 2]!; cnt++;
-          }
-          if (y > 0 && mask[p - w]) {
-            const o = (p - w) * 4;
-            sr += rgba[o]!; sg += rgba[o + 1]!; sb += rgba[o + 2]!; cnt++;
-          }
-          if (y + 1 < h && mask[p + w]) {
-            const o = (p + w) * 4;
-            sr += rgba[o]!; sg += rgba[o + 1]!; sb += rgba[o + 2]!; cnt++;
-          }
-          if (cnt > 0) {
-            const o = p * 4;
-            tmp[o] = Math.round(sr / cnt);
-            tmp[o + 1] = Math.round(sg / cnt);
-            tmp[o + 2] = Math.round(sb / cnt);
-            nextMask[p] = 1;
-          }
-        }
-      }
-      rgba.set(tmp);
-      mask = nextMask;
-    }
-  };
-
-  const rgbaCache = new Map<string, Uint8Array>();
-  const loadRgbaPixels = async (
-    uri: string | null | undefined,
-    opts: { alphaUri?: string | null; alphaInvert?: boolean; size?: number; bleed?: boolean } = {}
-  ): Promise<Uint8Array | null> => {
-    if (!uri) return null;
-    const size = opts.size ?? 512;
-    const alphaUri = opts.alphaUri ?? null;
-    const alphaInvert = opts.alphaInvert ?? false;
-    const bleed = opts.bleed ?? Boolean(alphaUri);
-    const key = `${uri}|${alphaUri ?? ""}|${alphaInvert ? 1 : 0}|${size}|${bleed ? 1 : 0}`;
-    const cached = rgbaCache.get(key);
-    if (cached) return cached;
-
-    const bmp = await loadBitmap(uri);
-    if (!bmp) return null;
-    const off = new OffscreenCanvas(size, size);
-    const c = off.getContext("2d", { willReadFrequently: true })!;
-    c.drawImage(bmp, 0, 0, size, size);
-    const rgba = new Uint8Array(c.getImageData(0, 0, size, size).data.buffer);
-
-    if (alphaUri) {
-      const aBmp = await loadBitmap(alphaUri);
-      if (aBmp) {
-        const ac = new OffscreenCanvas(size, size);
-        const ax = ac.getContext("2d", { willReadFrequently: true })!;
-        ax.drawImage(aBmp, 0, 0, size, size);
-        const aData = ax.getImageData(0, 0, size, size).data;
-        let aMin = 255;
-        let aMax = 0;
-        for (let i = 3; i < aData.length; i += 4) {
-          const a = aData[i]!;
-          if (a < aMin) aMin = a;
-          if (a > aMax) aMax = a;
-        }
-        const useAlphaCh = aMax - aMin > 20;
-        for (let i = 0; i < rgba.length; i += 4) {
-          const rawA = useAlphaCh ? aData[i + 3]! : aData[i]!;
-          rgba[i + 3] = alphaInvert ? 255 - rawA : rawA;
-        }
-      }
-      if (bleed) dilateAlphaBleed(rgba, size, size, 4);
-    }
-
-    rgbaCache.set(key, rgba);
-    return rgba;
-  };
-
-  const texCache = new Map<string, Texture>();
-  const makeTexture = async (
-    uri: string | null | undefined,
-    opts: { alphaUri?: string | null; alphaInvert?: boolean; isSrgb?: boolean; size?: number } = {}
-  ): Promise<Texture | undefined> => {
-    if (!uri) return undefined;
-    const size = opts.size ?? 512;
-    const isSrgb = opts.isSrgb ?? true;
-    const alphaUri = opts.alphaUri ?? null;
-    const alphaInvert = opts.alphaInvert ?? false;
-    const key = `${uri}|${alphaUri ?? ""}|${alphaInvert ? 1 : 0}|${size}|${isSrgb ? 1 : 0}`;
-    const cached = texCache.get(key);
-    if (cached) return cached;
-
-    const rgba = await loadRgbaPixels(uri, { alphaUri, alphaInvert, size, bleed: Boolean(alphaUri) });
-    if (!rgba) return undefined;
-
-    const img = TextureImage.fromArrayBuffer(rgba.slice().buffer, 4, DataType.Uint8, size, size, 1);
-    img.normalized = true;
-    img.color_space = isSrgb ? 1 : 0;
-    const tex = Texture.from(img);
-    tex.label = uri.slice(7, 19);
-    texCache.set(key, tex);
-    return tex;
-  };
-
-  const matMap = new Map<string, StandardMaterial>();
-  const getMaterial = async (matName: string, isFoliage: boolean): Promise<StandardMaterial> => {
-    const key = `${matName}:${isFoliage ? 1 : 0}`;
-    const existing = matMap.get(key);
-    if (existing) return existing;
-
-    const info = manifest.materials[matName];
-    const mat = new StandardMaterial();
-    mat.name = matName;
-    const isHeroDetail =
-      isFoliage || matName.startsWith("montaigle_ruins") || matName.startsWith("pine_trunk") || matName.startsWith("fir_trunk");
-    const albedoTex = await makeTexture(info?.baseColor, {
-      alphaUri: isFoliage ? info?.alpha : null,
-      alphaInvert: info?.alphaInvert,
-      isSrgb: true,
-      size: isHeroDetail ? 1024 : 512
-    });
-    if (albedoTex) mat.texture_albedo = albedoTex;
-    const normalTex = await makeTexture(info?.normal, { isSrgb: false, size: 512 });
-    if (normalTex) mat.texture_normal = normalTex;
-
-    if (isFoliage) {
-      mat.transparency_mode = TransparencyMode.AlphaTested;
-      mat.alpha_method = "threshold";
-      mat.alpha_cutoff = 0.28;
-      mat.draw_side = DrawSide.Double;
-      if (matName === "fir_twig") {
-        // Match Blender fir_twig shader: HSV(V=0.8) x Mix(MULTIPLY, [0.086, 0.138, 0.026], fac=0.55)
-        mat.diffuse_color.set(0.38, 0.46, 0.28, 1);
-      } else {
-        // Rich deep olive-conifer tone matching Blender Cycles pine_twig
-        mat.diffuse_color.set(0.68, 0.74, 0.56, 1);
-      }
-      mat.roughness_factor = 0.62;
-      mat.translucency_color.set(0.38, 0.62, 0.12, 1);
-      mat.translucency_weight = needleTranslucencyWeight;
-      mat.subsurface_power = 6.5;
-      mat.subsurface_thickness = 0.32;
-      mat.wind_strength = 0.62;
-      mat.wind_flutter = 0.4;
-      foliageMaterials.push(mat);
-    } else {
-      mat.roughness_factor = matName.startsWith("rock_moss") ? 0.78 : 0.88;
-      mat.metallic_factor = 0.0;
-    }
-    matMap.set(key, mat);
-    return mat;
-  };
-
-  // 3) Terrain + Material construction + GPU baking of 46 lush Octahedral Impostors + Ground-Cover PBR textures
-  const protoGeoms: Geometry[] = [];
-  const protoMats: StandardMaterial[] = [];
-  const gcMeshProtos = new Map<string, GroundCoverMeshPrototype>();
-
-  await loader.task("materials", "解码原版 PBR 贴图、三层地形融合与地被贴图，并烘焙 46 树种 Impostor", async () => {
-    const tMatInfo = manifest.materials.main_terrain;
-    let tAlbedo: Texture | undefined;
-    let tNormal: Texture | undefined;
-    let worldMappedTerrain = false;
-
-    const layerUris = tMatInfo?.baseColorLayers;
-    if (splatBytes && layerUris && layerUris.length >= 3) {
-      // Composite Blender's exact 3-layer main_terrain shader:
-      // mix(mix(forest_dirt, dark_pebbles, splat0), light_gravel_path_and_riverbank, splat1)
-      // plus subtle mossy conifer earth shading where Blender's 654k moss cushions blanket the slopes!
-      const tileSz = 256;
-      const outSz = 1024;
-      const [l0, l1, l2, normRaw] = await Promise.all([
-        loadRgbaPixels(layerUris[0], { size: tileSz, bleed: false }),
-        loadRgbaPixels(layerUris[1], { size: tileSz, bleed: false }),
-        loadRgbaPixels(layerUris[2], { size: tileSz, bleed: false }),
-        makeTexture(tMatInfo?.normal, { isSrgb: false, size: 512 })
-      ]);
-      tNormal = normRaw;
-      if (l0 && l1 && l2) {
-        const out = new Uint8Array(outSz * outSz * 4);
-        const sW = manifest.terrain.width;
-        const sH = manifest.terrain.height;
-        const dW = manifest.terrain.densityRgbaWidth ?? sW;
-        const dH = manifest.terrain.densityRgbaHeight ?? sH;
-        const hasDens4 = hasHifiGc && densBytes.length === dW * dH * 4;
-        const tiles = 42;
-        for (let y = 0; y < outSz; y++) {
-          const v = y / (outSz - 1);
-          const sy = Math.min(sH - 1, Math.round(v * (sH - 1)));
-          const dy = Math.min(dH - 1, Math.round(v * (dH - 1)));
-          const ty = Math.floor(((v * tiles) % 1) * tileSz) & (tileSz - 1);
-          for (let x = 0; x < outSz; x++) {
-            const u = x / (outSz - 1);
-            const sx = Math.min(sW - 1, Math.round(u * (sW - 1)));
-            const dx = Math.min(dW - 1, Math.round(u * (dW - 1)));
-            const tx = Math.floor(((u * tiles) % 1) * tileSz) & (tileSz - 1);
-            const tOff = (ty * tileSz + tx) * 4;
-            const sOff = (sy * sW + sx) * 2;
-            const wPebble = splatBytes[sOff]! / 255;
-            const wGravel = splatBytes[sOff + 1]! / 255;
-            // Subtle mossy woodland earth infusion where Blender scatters 654k moss patches (outside gravel path)
-            const mossD = hasDens4 ? densBytes[(dy * dW + dx) * 4 + 2]! / 255 : 0;
-            const fernD = hasDens4 ? densBytes[(dy * dW + dx) * 4 + 1]! / 255 : 0;
-            const forestFloorGreen = Math.max(mossD, fernD * 0.8) * (1 - Math.min(1, wGravel * 1.6));
-
-            // Layer 0 (forest dirt) toned down from terracotta toward cool damp pine humus
-            let r = l0[tOff]! * 0.62;
-            let g = l0[tOff + 1]! * 0.68;
-            let b = l0[tOff + 2]! * 0.56;
-            // Mix Layer 1 (dark woodland pebble/soil)
-            r = r * (1 - wPebble) + l1[tOff]! * 0.88 * wPebble;
-            g = g * (1 - wPebble) + l1[tOff + 1]! * 0.9 * wPebble;
-            b = b * (1 - wPebble) + l1[tOff + 2]! * 0.86 * wPebble;
-            // Blend deep mossy olive undertone onto shaded woodland soil so ferns & moss fuse seamlessly
-            const mossMix = forestFloorGreen * 0.58;
-            r = r * (1 - mossMix) + 52 * mossMix;
-            g = g * (1 - mossMix) + 68 * mossMix;
-            b = b * (1 - mossMix) + 32 * mossMix;
-            // Mix Layer 2 (natural damp grey-beige gravel trail & riverbank beach)
-            const gBoost = Math.min(1, Math.pow(wGravel, 0.76) * 1.08);
-            r = r * (1 - gBoost) + l2[tOff]! * 0.82 * gBoost;
-            g = g * (1 - gBoost) + l2[tOff + 1]! * 0.82 * gBoost;
-            b = b * (1 - gBoost) + l2[tOff + 2]! * 0.78 * gBoost;
-
-            const o = (y * outSz + x) * 4;
-            out[o] = Math.min(255, Math.max(0, Math.round(r)));
-            out[o + 1] = Math.min(255, Math.max(0, Math.round(g)));
-            out[o + 2] = Math.min(255, Math.max(0, Math.round(b)));
-            out[o + 3] = 255;
-          }
-        }
-        const img = TextureImage.fromArrayBuffer(out.buffer, 4, DataType.Uint8, outSz, outSz, 1);
-        img.normalized = true;
-        img.color_space = 1;
-        tAlbedo = Texture.from(img);
-        tAlbedo.label = "main_terrain_splat_2k";
-        worldMappedTerrain = true;
-      }
-    }
-    if (!tAlbedo) {
-      const [fbAlbedo, fbNormal] = await Promise.all([
-        makeTexture(tMatInfo?.baseColor, { isSrgb: true, size: 1024 }),
-        makeTexture(tMatInfo?.normal, { isSrgb: false, size: 512 })
-      ]);
-      tAlbedo = fbAlbedo;
-      tNormal = fbNormal;
-    }
-    scene.add(createTerrainMesh(manifest, hfHeights, tAlbedo, tNormal, worldMappedTerrain));
-    if (manifest.riverWater && riverBuf) {
-      scene.add(createRiverWaterMesh(manifest.riverWater, riverBuf));
-    }
-
-    const tBake0 = performance.now();
-    for (const p of manifest.prototypes) {
-      const pos = new Float32Array(geomBuf, p.posOff, p.posBytes / 4);
-      const norm = new Float32Array(geomBuf, p.normOff, p.normBytes / 4);
-      const uv = new Float32Array(geomBuf, p.uvOff, p.uvBytes / 4);
-      const idx = new Uint32Array(geomBuf, p.idxOff, p.idxBytes / 4);
-      const builder = new GeometryBuilder();
-      builder.name = p.name;
-      builder.index = Attribute.from(idx, 1, "index");
-      builder.addAttribute(Attribute.from(pos, 3, GeometryAttribute.Position));
-      builder.addAttribute(Attribute.from(norm, 3, GeometryAttribute.Normal));
-      builder.addAttribute(Attribute.from(uv, 2, GeometryAttribute.Uv0));
-      builder.computeTangents();
-      const geom = new Geometry(builder.toSourceGeometry({ sourceId: `vf-polyhaven:${p.name}` }));
-      const mat = await getMaterial(p.material, p.isFoliage);
-
-      if (p.hasImpostor && renderer) {
-        const tmpMesh = new Mesh(geom, mat);
-        geom.impostor = renderer.bakeOctahedralImpostor(tmpMesh, {
-          gridSize: 8,
-          cellSize: 64,
-          alphaCutoff: p.isFoliage ? 0.28 : 0.5
-        });
-        bakedImpostorCount++;
-      }
-      protoGeoms.push(geom);
-      protoMats.push(mat);
-    }
-    bakeImpostorsMs = performance.now() - tBake0;
-
-    // Build authentic 3D PBR mesh prototypes for Channel B GroundCover (0 GpuScene instances!)
-    if (hasHifiGc && gcMeshBuf && manifest.groundCoverMeshes) {
-      const gcAlphaCutoffs: Record<string, number> = {
-        grass_small: 0.36,
-        grass_mid: 0.36,
-        fern_b: 0.36,
-        fern_a: 0.36,
-        moss_01: 0.22,
-        moss_03: 0.22,
-        pine_cover: 0.30,
-        dry_branches: 0.0
-      };
-      for (const gcm of manifest.groundCoverMeshes) {
-        const matInfo = manifest.materials[gcm.material];
-        const texSize = gcm.id.startsWith("moss") || gcm.id.startsWith("fern") ? 512 : 512;
-        const albedoRgba = await loadRgbaPixels(matInfo?.baseColor, {
-          alphaUri: matInfo?.alphaMode === "MASK" ? matInfo.alpha : null,
-          alphaInvert: matInfo?.alphaInvert,
-          size: texSize,
-          bleed: matInfo?.alphaMode === "MASK"
-        });
-        if (!albedoRgba) continue;
-        const normalRgba = matInfo?.normal
-          ? await loadRgbaPixels(matInfo.normal, { size: 512, bleed: false })
-          : null;
-        gcMeshProtos.set(gcm.id, {
-          positions: new Float32Array(gcMeshBuf, gcm.posOff, gcm.posBytes / 4),
-          normals: new Float32Array(gcMeshBuf, gcm.normOff, gcm.normBytes / 4),
-          uvs: new Float32Array(gcMeshBuf, gcm.uvOff, gcm.uvBytes / 4),
-          indices: new Uint32Array(gcMeshBuf, gcm.idxOff, gcm.idxBytes / 4),
-          albedoMap: { width: texSize, height: texSize, data: albedoRgba },
-          normalMap: normalRgba ? { width: 512, height: 512, data: normalRgba } : undefined,
-          alphaCutoff: gcAlphaCutoffs[gcm.id] ?? 0.35
-        });
-      }
-    }
-
-    for (const bmp of bitmapCache.values()) bmp.close();
-    bitmapCache.clear();
-    rgbaCache.clear();
-  });
-
-  // 4) Instantiate Channel A macro instances + Channel B authentic 3D PBR ground cover + Bend SSS
-  await loader.task("geometry", "挂载宏观乔木遗迹实例与通道 B 真实 3D PBR 地被生态层", () => {
-    scene.impostorSwitchPixels = 160;
-    const instView = new DataView(instBuf);
-    const instCount = instBuf.byteLength / 44;
-    for (let i = 0; i < instCount; i++) {
-      const base = i * 44;
-      const pid = instView.getUint32(base, true);
-      const mesh = new Mesh(protoGeoms[pid]!, protoMats[pid]!);
-      mesh.position.set(
-        instView.getFloat32(base + 4, true),
-        instView.getFloat32(base + 8, true),
-        instView.getFloat32(base + 12, true)
-      );
-      mesh.quaternion.set(
-        instView.getFloat32(base + 16, true),
-        instView.getFloat32(base + 20, true),
-        instView.getFloat32(base + 24, true),
-        instView.getFloat32(base + 28, true)
-      );
-      mesh.scale.set(
-        instView.getFloat32(base + 32, true),
-        instView.getFloat32(base + 36, true),
-        instView.getFloat32(base + 40, true)
-      );
-      const protoMeta = manifest.prototypes[pid]!;
-      mesh.castShadow = protoMeta.category !== "sapling_canopy";
-      mesh.receiveShadow = true;
-      scene.add(mesh);
-    }
-    macroInstanceCount = scene.instances.nodes.length;
-
-    const { width, height, originX, originZ, sizeX, sizeZ } = manifest.terrain;
-    const densW = manifest.terrain.densityRgbaWidth ?? width;
-    const densH = manifest.terrain.densityRgbaHeight ?? height;
-    let densRgba: Uint8Array;
-    if (hasHifiGc && densBytes.length === densW * densH * 4) {
-      densRgba = densBytes;
-    } else {
-      densRgba = new Uint8Array(width * height * 4);
-      for (let i = 0; i < densBytes.length; i++) {
-        const d = densBytes[i]!;
-        densRgba[i * 4] = d;
-        densRgba[i * 4 + 1] = d;
-        densRgba[i * 4 + 2] = d;
-        densRgba[i * 4 + 3] = 255;
-      }
-    }
-    const gcSurface = GroundCoverSurface.fromHeightfield({
-      originX,
-      originZ,
-      sizeX,
-      sizeZ,
-      width,
-      height,
-      worldHeights: hfHeights,
-      densityMap: { width: densW, height: densH, data: densRgba },
-      flatGroundColor: [0.038, 0.03, 0.016]
-    });
-    scene.setGroundCoverSurface(gcSurface);
-    scene.groundCoverMaxInstances = 262_144;
-
-    const registerGcLayer = (
-      group: GroundCoverGroupKey,
-      opts: ConstructorParameters<typeof GroundCoverLayer>[0]
-    ) => {
-      const layer = new GroundCoverLayer(opts);
-      scene.addGroundCoverLayer(layer);
-      gcGroups[group].push({
-        layer,
-        baseCellSize: layer.cellSize,
-        baseMaxDistance: layer.maxDistance,
-        baseFadeStart: layer.fadeStartDistance
-      });
-    };
-
-    if (gcMeshProtos.size > 0) {
-      const addMeshSpec = (
-        id: string,
-        group: GroundCoverGroupKey,
-        cfg: {
-          densityChannel: 0 | 1 | 2 | 3;
-          cellSize: number;
-          bladesPerCell?: number;
-          maxDistance: number;
-          fadeStartDistance: number;
-          scale: number;
-          heightRandomness: number;
-          slopeAlign: number;
-          minDensity: number;
-          seed: number;
-          roughness: number;
-          sssWeight: number;
-          sssColor: [number, number, number];
-          windStrength: number;
-          windFlutter: number;
-          rootAo: number;
-          rootColorBlend: number;
-          rootNormalBlend: number;
-          baseTint?: [number, number, number];
-        }
-      ) => {
-        const proto = gcMeshProtos.get(id);
-        if (!proto) return;
-        registerGcLayer(group, {
-          name: `polyhaven-${id}`,
-          mesh: proto,
-          densityChannel: cfg.densityChannel,
-          cellSize: cfg.cellSize,
-          bladesPerCell: cfg.bladesPerCell ?? 1,
-          maxDistance: cfg.maxDistance,
-          fadeStartDistance: cfg.fadeStartDistance,
-          bladeHeight: cfg.scale,
-          heightRandomness: cfg.heightRandomness,
-          slopeAlign: cfg.slopeAlign,
-          minDensity: cfg.minDensity,
-          minSlopeCos: 0.62,
-          clumpScale: 3.2,
-          clumpStrength: 0.55,
-          seed: cfg.seed,
-          baseColor: cfg.baseTint ?? [1.0, 1.0, 1.0],
-          clumpColor: [0.42, 0.42, 0.40],
-          roughness: cfg.roughness,
-          subsurfaceColor: cfg.sssColor,
-          subsurfaceWeight: cfg.sssWeight,
-          subsurfacePower: 7.5,
-          subsurfaceThickness: 0.28,
-          windStrength: cfg.windStrength,
-          windFlutter: cfg.windFlutter,
-          rootAo: cfg.rootAo,
-          rootColorBlend: cfg.rootColorBlend,
-          rootNormalBlend: cfg.rootNormalBlend
-        });
-      };
-
-      // Channel R (0): Authentic PolyHaven woodland grass clumps (clearings & path edges)
-      addMeshSpec("grass_small", "grass", {
-        densityChannel: 0, cellSize: 0.38, bladesPerCell: 2, maxDistance: 36, fadeStartDistance: 26,
-        scale: 1.72, heightRandomness: 0.34, slopeAlign: 0.35, minDensity: 0.04, seed: 11,
-        roughness: 0.60, sssWeight: 0.72, sssColor: [0.44, 0.64, 0.14],
-        windStrength: 0.62, windFlutter: 0.45, rootAo: 0.38, rootColorBlend: 0.18, rootNormalBlend: 0.28,
-        baseTint: [0.78, 0.86, 0.58]
-      });
-      addMeshSpec("grass_mid", "grass", {
-        densityChannel: 0, cellSize: 0.46, bladesPerCell: 1, maxDistance: 32, fadeStartDistance: 24,
-        scale: 1.72, heightRandomness: 0.36, slopeAlign: 0.35, minDensity: 0.05, seed: 107,
-        roughness: 0.60, sssWeight: 0.72, sssColor: [0.44, 0.64, 0.14],
-        windStrength: 0.68, windFlutter: 0.48, rootAo: 0.38, rootColorBlend: 0.18, rootNormalBlend: 0.28,
-        baseTint: [0.78, 0.86, 0.58]
-      });
-
-      // Channel G (1): Continuous lush PolyHaven feathered sword fern banks (dense Blender match!)
-      addMeshSpec("fern_b", "fern", {
-        densityChannel: 1, cellSize: 0.42, bladesPerCell: 2, maxDistance: 42, fadeStartDistance: 30,
-        scale: 2.35, heightRandomness: 0.36, slopeAlign: 0.28, minDensity: 0.06, seed: 211,
-        roughness: 0.56, sssWeight: 0.80, sssColor: [0.42, 0.70, 0.14],
-        windStrength: 0.50, windFlutter: 0.38, rootAo: 0.34, rootColorBlend: 0.14, rootNormalBlend: 0.22,
-        baseTint: [0.76, 0.86, 0.62]
-      });
-      addMeshSpec("fern_a", "fern", {
-        densityChannel: 1, cellSize: 0.46, bladesPerCell: 2, maxDistance: 38, fadeStartDistance: 28,
-        scale: 2.25, heightRandomness: 0.36, slopeAlign: 0.28, minDensity: 0.08, seed: 317,
-        roughness: 0.56, sssWeight: 0.80, sssColor: [0.42, 0.70, 0.14],
-        windStrength: 0.50, windFlutter: 0.38, rootAo: 0.34, rootColorBlend: 0.14, rootNormalBlend: 0.22,
-        baseTint: [0.76, 0.86, 0.62]
-      });
-
-      // Channel B (2): Dense velvety emerald PolyHaven moss carpets (654k Blender scatter!)
-      addMeshSpec("moss_01", "moss", {
-        densityChannel: 2, cellSize: 0.28, bladesPerCell: 1, maxDistance: 30, fadeStartDistance: 21,
-        scale: 1.72, heightRandomness: 0.36, slopeAlign: 0.92, minDensity: 0.06, seed: 421,
-        roughness: 0.82, sssWeight: 0.38, sssColor: [0.32, 0.58, 0.10],
-        windStrength: 0.0, windFlutter: 0.0, rootAo: 0.45, rootColorBlend: 0.15, rootNormalBlend: 0.48,
-        baseTint: [0.68, 0.80, 0.48]
-      });
-      addMeshSpec("moss_03", "moss", {
-        densityChannel: 2, cellSize: 0.32, bladesPerCell: 1, maxDistance: 28, fadeStartDistance: 19,
-        scale: 1.72, heightRandomness: 0.36, slopeAlign: 0.92, minDensity: 0.08, seed: 523,
-        roughness: 0.82, sssWeight: 0.38, sssColor: [0.32, 0.58, 0.10],
-        windStrength: 0.0, windFlutter: 0.0, rootAo: 0.45, rootColorBlend: 0.15, rootNormalBlend: 0.48,
-        baseTint: [0.68, 0.80, 0.48]
-      });
-
-      // Channel A (3): Authentic PolyHaven pine-needle litter carpets & dry fallen branches
-      addMeshSpec("pine_cover", "litter", {
-        densityChannel: 3, cellSize: 0.38, bladesPerCell: 1, maxDistance: 26, fadeStartDistance: 18,
-        scale: 1.65, heightRandomness: 0.35, slopeAlign: 0.95, minDensity: 0.09, seed: 631,
-        roughness: 0.88, sssWeight: 0.08, sssColor: [0.30, 0.22, 0.12],
-        windStrength: 0.0, windFlutter: 0.0, rootAo: 0.52, rootColorBlend: 0.20, rootNormalBlend: 0.65,
-        baseTint: [1.15, 1.05, 0.92]
-      });
-      addMeshSpec("dry_branches", "litter", {
-        densityChannel: 3, cellSize: 1.45, bladesPerCell: 1, maxDistance: 36, fadeStartDistance: 26,
-        scale: 0.62, heightRandomness: 0.42, slopeAlign: 0.88, minDensity: 0.14, seed: 739,
-        roughness: 0.88, sssWeight: 0.0, sssColor: [0.20, 0.15, 0.10],
-        windStrength: 0.0, windFlutter: 0.0, rootAo: 0.55, rootColorBlend: 0.12, rootNormalBlend: 0.35
-      });
-    } else {
-      // Fallback if running against legacy M5 pack without ground-cover-meshes.bin
-      registerGcLayer("grass", {
-        name: "polyhaven-woodland-grass",
-        cellSize: 0.18,
-        bladesPerCell: 2,
-        maxDistance: 48,
-        fadeStartDistance: 36,
-        lodDistance: 15,
-        bladeWidth: 0.022,
-        bladeHeight: 0.22,
-        heightRandomness: 0.45
-      });
-    }
-    scene.contactShadows.enabled = "auto";
-    applyWind();
-  });
-
+  // Apply initial weather & camera BEFORE attaching cooked AssetRelease so initial view demand is exact
   const initialWeather = (query.get("weather") as WeatherId | null) ?? "evening";
   const initialCamera = (query.get("camera") as ViewpointId | null) ?? "dense-forest";
   setWeather(initialWeather in WEATHER_PRESETS ? initialWeather : "evening");
   setViewpoint(VIEWPOINTS.some((v) => v.id === initialCamera) ? initialCamera : "dense-forest");
 
-  await loader.prepare(renderer, scene);
+  // 2) Upload offline pre-baked 46 Octahedral Impostor mip-0 planes & build GPU mipmaps (~2 ms)
+  await loader.task("materials", "上传 46 树种预烘焙半八面体 Impostor 图集并配置通道 B 地被", () => {
+    const tImp0 = performance.now();
+    const layers: PrebakedOctahedralImpostorLayer[] = impostorMeta.layers.map((l) => ({
+      center: l.center,
+      radius: l.radius,
+      alphaCutoff: l.alphaCutoff,
+      subsurfaceColor: l.subsurfaceColor,
+      subsurfaceWeight: l.subsurfaceWeight,
+      subsurfacePower: l.subsurfacePower,
+      subsurfaceThickness: l.subsurfaceThickness,
+      depthScale: l.depthScale,
+      albedoAlphaMip0: new Uint8Array(impostorBuf, l.albedoOffset, l.planeBytes),
+      normalDepthMip0: new Uint8Array(impostorBuf, l.normalDepthOffset, l.planeBytes),
+      ormSssMip0: new Uint8Array(impostorBuf, l.ormSssOffset, l.planeBytes)
+    }));
+    const handles = renderer!.uploadPrebakedOctahedralImpostors({
+      gridSize: impostorMeta.gridSize,
+      cellSize: impostorMeta.cellSize,
+      layers
+    });
+    bakedImpostorCount = handles.length;
+    impostorUploadMs = performance.now() - tImp0;
+
+    const tGc0 = performance.now();
+    mountPrebakedGroundCover(gcMeta, gcBuf);
+    groundCoverSetupMs = performance.now() - tGc0;
+
+    scene.impostorSwitchPixels = 160;
+    scene.contactShadows.enabled = "auto";
+    applyWind();
+  });
+  if (closed) return;
+
+  // 3) Attach immutable offline-cooked AssetRelease (OEGPACK V5 + VT BC7/BC5/R8 + NVTT alpha coverage)
+  const foliageMatSet = new Set<number>(forestMeta.foliageMaterialIndices);
+  const impostorByModel = new Map<number, number>(
+    Object.entries(forestMeta.impostorByModel).map(([modelIdx, layerIdx]) => [Number(modelIdx), layerIdx])
+  );
+
+  cooked = await loadCookedScene(
+    renderer,
+    scene,
+    COOKED_BASE,
+    abort.signal,
+    () => {},
+    256 * 1024 * 1024,
+    (materials, materialIndex) => {
+      if (materialIndex === undefined || !foliageMatSet.has(materialIndex)) return;
+      for (const mat of materials) {
+        mat.translucency_color.set(0.38, 0.62, 0.12, 1);
+        mat.translucency_weight = needleTranslucencyWeight;
+        mat.subsurface_power = 6.5;
+        mat.subsurface_thickness = 0.32;
+        mat.wind_strength = 0.62;
+        mat.wind_flutter = 0.4;
+        foliageMaterials.add(mat);
+      }
+    },
+    undefined,
+    camera,
+    impostorByModel
+  );
+  if (closed) {
+    await cooked.dispose();
+    return;
+  }
+  macroInstanceCount = cooked.manifest.placements;
   panel.setEnabled(true);
 
   pacing = new ExampleFramePacing(
@@ -1745,6 +1271,7 @@ async function start(): Promise<void> {
     lastFrameAt = now;
     if (!ready && renderer?.sceneRefinementEvidence(scene)?.firstCompletedAtMs != null) {
       ready = true;
+      bootMs = now - startedAt;
       panel.invalidate();
     }
   });

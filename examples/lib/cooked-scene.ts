@@ -10,9 +10,10 @@ export async function loadCookedScene(
   signal: AbortSignal,
   phase: (value: string) => void,
   _geometryCapacityBytes = 1024 ** 3,
-  configureMaterials?: (materials: readonly StandardMaterial[]) => void,
+  configureMaterials?: (materials: readonly StandardMaterial[], materialIndex?: number) => void,
   onFraming?: (framing: { center: [number, number, number]; radius: number }) => void,
-  camera?: PerspectiveCamera
+  camera?: PerspectiveCamera,
+  impostorByModel?: ReadonlyMap<number, number>
 ) {
   const started = performance.now();
   phase("Reading immutable asset release");
@@ -46,7 +47,8 @@ export async function loadCookedScene(
       renderer.attachAssetRelease(scene, source, {
         signal,
         camera,
-        onMaterial: configureMaterials && ((material) => configureMaterials([material]))
+        onMaterial: configureMaterials && ((material, index) => configureMaterials([material], index)),
+        ...(impostorByModel ? { impostorByModel } : {})
       });
     await (loader ? loader.task("geometry", "挂接初始场景成员与几何目录", attach) : attach());
     phase("Preparing view geometry and materials");

@@ -4,6 +4,7 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
+    "prepare:vegetation-forest": "node integrated/vegetation-forest/prepare.mjs",
     "demo:vegetation-forest": "vite --config integrated/vegetation-forest/vite.config.ts --host 127.0.0.1 --strictPort --open /integrated/vegetation-forest/index.html",
     "typecheck:vegetation-forest": "tsc --noEmit -p integrated/vegetation-forest/tsconfig.json",
     "build:vegetation-forest": "npm run typecheck:vegetation-forest && vite build --config integrated/vegetation-forest/vite.config.ts",
