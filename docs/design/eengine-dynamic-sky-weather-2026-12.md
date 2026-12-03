@@ -519,30 +519,189 @@ Scene.weather (WeatherController, 默认 enabled = false 不干预既有场景)
 
 ---
 
-## 5. 后续模块依赖、进入条件与待决点（W2 – W7）
+## 4C. Phase 2+3 联合端到端详细设计：W5（防室内遮挡与 Post-FSR3 降水）+ W7（地表潮湿涟漪与积雪）
 
-> 按设计纪律，已闭合模块保留边界汇总；**Phase 2/3（W5–W7）当前保持顶层架构纲要**，待 **W4 闭合后暂停复盘**，结合实际情况评估将关联紧密的子项（如共享 `PrecipitationOcclusionMap` 与 `WeatherSurfaceState` 的 W5 与 W7）联合或分阶段展开详细设计与施工卡，不提前锁死内部类与私有着色代码细节。
+> **为什么 W5 与 W7 联合设计、紧邻串联施工（`W5 卡 → W7 卡`）？**
+> 1. 两者共同消费同一张相机跟随俯视正交深度图 **`PrecipitationOcclusionMap`**（一图四用：雨丝、雪花、潮湿/积水、积雪），以及 `Scene.weather` 已在 W4 落地的 `WeatherSurfaceState { wetness, puddleLevel, snowAccumulation }` 与 `PrecipitationState`。
+> 2. 一次把 `PrecipitationOcclusionMap` 的坐标锚点、texel 步长量化、Reverse-Z 深度编码、增量失效触发和 `SurfaceWeatherUniform` ABI 定死，W5 落地即可让室内/桥洞/凉亭严格零淋雨零飘雪，紧接着 W7 直接复用同一产物零返工接入 `NativeSurface`！
+
+### 4C.1 共享数据流：Producer → Product → 全部直接消费者闭环
 
 ```text
-Phase 1 (核心底座):
-  W1 / W1-R (Hillaire 4-LUT 大气 + 物理月光 + 天体)            [已闭合]
-    └─► W2 / W2-R (Godot 4 Froxel + WickedEngine 高度雾/光束)  [已闭合]
-          └─► W3 / W3-R (WickedEngine 体积云 + sebh + Takram)  [已闭合]
-                └─► W4 (Scene.weather 状态机 + 清理旧旋钮 + 24h 自动曝光收口) [下一可授权]
-
-Phase 2 & 3 (极端天气与地表响应 — 待 W4 闭合后联合细化设计与卡面边界):
-  W4 ─┬─► W5 (512² 俯视防室内遮挡图 + GPU 环绕雨雪粒子 + 雨幕雪帘) ──► W7 (NativeSurface 零 PSO 膨胀潮湿涟漪 + 坡度积雪)
-      └─► W6 (四位一体闪电 + GpuRadiometryPass 曝光防拉黑保护)
+Scene.weather (WeatherController, 已在 W4 落地)
+  ├── precipitation { type: "none"|"rain"|"snow", intensity: 0..1, dropletSize, streakLength }
+  ├── surface       { wetness: 0..1, puddleLevel: 0..1, snowAccumulation: 0..1 }
+  └── wind          (GlobalWindField, 已在 W2-R 落地)
+          │
+          ▼
+[World/View 共享按需缓存 · W5 落地, W5 & W7 共用] PrecipitationOcclusionMap
+  • 仅当 (precipitation.intensity > 0 || wetness > 0 || snowAccumulation > 0) 时分配 (A5: 全关 0 Pass / 0 B)
+  • 尺寸与格式：512×512 depth32float (1.00 MiB)，覆盖相机周围 80 m × 80 m 水平范围 (0.15625 m/texel)
+  • 垂直范围：[camY - 60 m, camY + 120 m] (180 m 跨度，Reverse-Z: 1.0 = 顶面 +120 m, 0.0 = 底面 -60 m)
+  • 统一几何覆盖：复用现役 ViewGeometryExecution (kind: "orthographic") + 极简 depth-only 管线 (cullMode: "none")
+      ↳ 自动同时覆盖普通网格 (如 sky-weather-showcase 凉亭) 与流式 VG (如 Sponza 拱廊 / Bistro 屋檐)，绝不依赖 GI (A8)
+  • 增量更新策略：锚点按 texel 步长量化防游泳；仅当水平位移 > 8 m、垂直位移 > 16 m 或场景几何/变换 epoch 变化时重栅格
+      ↳ 稳态静止/小幅漫游帧 0 draw / 0.00 ms
+          │
+          ├───► [W5 消费者 1] PrecipitationPass (View 级, Post-FSR3 / Post-TAA 1.0x 原生输出分辨率)
+          │       ├─ Pass 5A: Precipitation/Simulate (Compute, 32k–64k 环形 GPU 粒子池, 2.0 MiB)
+          │       │    • 相机周围 36 m × 22 m × 36 m 环绕盒 fract 永不断档
+          │       │    • 读 GlobalWindField + 重力/Curl 旋风 + PrecipitationOcclusionMap (室内粒子直接剔除/撞地触发水花)
+          │       ├─ Pass 5B: Precipitation/Render (RenderPass, in-place loadOp:"load" 写 reconstructedRadiance @ outputWidth×outputHeight)
+          │       │    • 放在 NativeTAA / FSR3 重建之后、Bloom / Tonemap 之前 → 0.7x FSR3 下雨丝依然 100% 锐利、零 TAA 黑尾/涂抹
+          │       │    • 片段内按 UV 读 internal depth (result.frame.depth) 做 2×2 保守软深度遮挡 (0.25 m 平滑过渡，零锯齿)
+          │       │    • 粒子读取主方向光 (太阳/月亮) + 天空辐照度 + 近处局部灯 (路灯高光)；含极简地面溅射水花与远景 2 层滚动雨幕/雪帘
+          │       └─ CloudView 轻量联动：云底 rain 通道在降水强度 > 0 时平滑加深底部散射消光形成远景雨幡 (Virga)
+          │
+          └───► [W7 消费者 2] NativeSurface SurfaceWeather 融合 (严格遵守 A8: 0 新增 PSO 变体, 0 额外 G-Buffer)
+                  • Group 1 新增固定常驻槽位 (源码核查 NativeSurface Group 1 最重路径仅占 6 uniform / 10 sampled tex / 3 sampler，余量充足)：
+                      @group(1) @binding(23) var<uniform> surface_weather: SurfaceWeatherUniform (64 B)
+                      @group(1) @binding(24) var precipitation_occlusion: texture_depth_2d (干地/关闭时绑 1×1 depth32float 占位=0.0)
+                  • 动态标量早退：if (surface_weather.params.x <= 1e-4 && surface_weather.params.z <= 1e-4) { 跳过全部分支 }
+                  • 每实例屏蔽位：预留 GPU_INSTANCE_FLAGS 1 bit (ReceivesWeather / ExcludeWeather)，可排除玻璃/角色皮肤/特定植被
+                  • 潮湿/积水涟漪 (Lagarde 物理模型)：压暗多孔反照率 + 降低 roughness (自然触发 SSSR 实时倒影) + 水平面 (N.y > 0.85) 积水坑 + 降雨同心圆涟漪程序化法线
+                  • 坡度积雪：对未被 OcclusionMap 遮挡且朝上表面 (smoothstep 坡度 + 世界噪声边界) 混合高反照率积雪 + 微冰晶闪点；平均反照率已由 W4 反哺 AtmosphereLutResources.groundAlbedo
 ```
 
-| 阶段 / 模块 | 进入条件 | 闭环交付边界与验收场景 | 需在对应模块开工前确认的待决点 |
+### 4C.2 共享 `PrecipitationOcclusionMap` 精确 ABI 与坐标契约（W5 生产，W5 + W7 消费）
+
+1. **Uniform ABI（`SurfaceWeatherUniform`，64 B，16 字节对齐，`@group(1) @binding(23)` 与 `PrecipitationPass` 共享同一 struct 布局）**：
+
+| 偏移 | 字段 | 语义与单位 |
+| --- | --- | --- |
+| `0..15` | `params: vec4f` | `x`: `wetness` (`0..1`), `y`: `puddleLevel` (`0..1`), `z`: `snowAccumulation` (`0..1`), `w`: `rainIntensity` (`0..1`, 驱动涟漪速度与幅度) |
+| `16..31` | `occlusion_origin_span: vec4f` | `xyz`: 量化后顶视正交中心世界坐标 `(anchorX, anchorTopY, anchorZ)`（米，世界单位按 `worldToUnit` 换算）, `w`: `invHorizontalSpan` (`1 / 80.0 m`) |
+| `32..47` | `occlusion_depth_and_time: vec4f` | `x`: `verticalSpanM` (`180.0 m`), `y`: `timeSeconds`, `z`: `occlusionEnabled` (`0` 或 `1`), `w`: `snowSlopeThreshold` (默认 `0.62`) |
+| `48..63` | `puddle_and_snow_tuning: vec4f` | `x`: `puddleScale` (世界平铺尺度的倒数, 默认 `1/7.5 m`), `y`: `rippleIntensity` (`0..1`), `z`: `porosityDefault` (`0.65`), `w`: `sparkleIntensity` (`0..1`) |
+
+2. **顶视正交深度重构与室内遮挡判定（W5 & W7 严格逐字一致）**：
+   - 世界坐标 `P`（米）投影到 `OcclusionMap`：
+     - `occ_uv = (P.xz - anchor.xz) * invHorizontalSpan + vec2f(0.5)`；
+     - 越界（`any(occ_uv < 0.0) || any(occ_uv > 1.0)`）时默认 **暴露在室外**（`exposure = 1.0`，平滑在 `[0.42, 0.50]` 边界淡出到 `1.0`，避免 40 m 边缘突变）；
+     - 采样 `occ_z = textureLoad(precipitation_occlusion, coord, 0)`（Reverse-Z：`1.0` 对应 `anchorTopY`，`0.0` 对应 `anchorTopY - verticalSpanM`）；
+     - 最高遮挡物世界高度：`blocker_y = anchorTopY - (1.0 - occ_z) * verticalSpanM`；
+     - **W5 粒子室内裁剪**：若 `occ_z > 0.0 && P.y < blocker_y - 0.12`，该粒子位于屋顶/廊顶/桥洞下方 → 直接跳过绘制（室内 0 雨滴 0 雪花）；若 `abs(P.y - blocker_y) < 0.18`（仅雨模式）→ 在 `blocker_y` 表面触发轻量水花脉冲。
+     - **W7 地表暴露度（4-tap PCF 软边界）**：对 `occ_uv` 做 `2×2` 偏移 `±1 texel` 软采样，比较 `P.y + 0.15 >= blocker_y` 计算连续 `roof_exposure ∈ [0, 1]`，让 Sponza 拱廊与凉亭屋檐滴水线呈现自然柔和的干/湿过渡边缘（不出现锯齿硬切线）。
+
+3. **顶视正交深度 Pass 复用 `ViewGeometryExecution` 的工程要点**：
+   - 复用现役 `ViewGeometryExecution`（参考 [ShadowGeometryWork.ts](../../engine/src/render/ShadowGeometryWork.ts#L19-L55) 的 `kind: "orthographic"` 构造），传入 6 个正交裁剪平面与俯视 `-Y` 视图投影矩阵（`up = (0, 0, -1)` 避免奇异）；
+   - 使用单个极简 **Depth-Only RenderPipeline**（`colorAttachments: []`，`depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "greater" }`，`cullMode: "none"`），直接复用 `ViewGeometryExecution` 的 `encodePacket` 与 `drawIndexedIndirect(packetControl, ...)`；
+   - **增量失效门控**：记录 `lastAnchorXZ`、`lastAnchorY`、`lastGeometryRevision`、`lastTransformEpoch`；仅当 `hypot(camX - lastX, camZ - lastZ) > 8.0` 或 `|camY - lastY| > 16.0` 或几何/变换变化时执行；重绘一次 512² 深度实测目标 **≤ 0.20 ms**，其余 95%+ 帧 **0.00 ms**。
+
+### 4C.3 W5 Post-FSR3 全分辨率降水管线详细设计
+
+1. **为什么放在 Post-FSR3 / Post-TAA（`reconstructedRadiance` → `PrecipitationPass` → `BloomPass`）**：
+   - 在 `0.7x` FSR3 下，雨丝仅 1–2 px 宽且单帧位移 15–40 px；若画在 `0.7x` `FinalHDR` 上，FSR3 / TAA 的运动矢量来自背景几何而非雨丝，必然将其抹糊或拖出黑色反鬼影。
+   - 核查 [NativeTaaRuntime.ts:814](../../engine/src/render/temporal/NativeTaaRuntime.ts#L814) 已带 `GPUTextureUsage.RENDER_ATTACHMENT`；仅需为 `Fsr3RcasPass` 输出纹理与 `EnvironmentResolvePass`（`bypass` 分支 `finalHdr`）补充 `GPUTextureUsage.RENDER_ATTACHMENT` 标志，即可让 `PrecipitationPass` **in-place** 以 `loadOp: "load", storeOp: "store"` 直接绘制到 `outputWidth × outputHeight` 的 `reconstructedRadiance`（**0 额外全屏 `rgba16float` 拷贝、0 额外显存**）。
+   - 深度遮挡：片段着色器按 `fragCoord / outputSize` 采样 `result.frame.depth`（`internalWidth × internalHeight` Reverse-Z），取 `2×2` 邻域最大 Reverse-Z（最近遮挡物，防止 0.7x 建筑边缘雨滴穿墙）做 `0.25 m` 软深度淡出。
+2. **三档容量与显存总账（Anchor A5 关闭严格 `0 Pass / 0 B`）**：
+   - `performance`：`16,384` 粒子（`512 KiB`）+ 1 层远景雨幕；
+   - `balanced`（默认）：`32,768` 粒子（`1.00 MiB`）+ 2 层远景雨幕/雪帘；
+   - `quality`：`65,536` 粒子（`2.00 MiB`）+ 2 层远景雨幕/雪帘；
+   - 单个粒子结构体 `32 B`（`posLocal: vec3f`, `seed: f32`, `vel: vec3f`, `phase: f32`），仅在 `precipitation.intensity > 1e-4` 时惰性分配；强度归零并待 `fence` 完成后立即释放至 `0 B`。
+3. **光学着色与 Rec.709 → Rec.2020 预曝光对齐（Anchor A4）**：
+   - 雨丝沿相对屏幕速度矢量 `v_rel = particleVel - cameraVel` 拉伸成抗锯齿软胶囊条带，法线圆柱高光接收太阳/月亮直射 + `SkyIrradiance` 环境散射 + 最多 4 盏最近局部灯（路灯下雨丝发亮），乘 `pre_exposure[0]` 转 Rec.2020 经预乘 Alpha 混合叠加；
+   - 雪花受 `GlobalWindField` + 3D 正弦/Curl 旋风缓慢飘落，绘制为带程序化柔边与旋转的六瓣/圆形软粒子，近相机 `0.6–1.8 m` 平滑淡出避免糊镜头；
+   - 远景雨幕/雪帘：相机外围 2 个圆柱壳（半径 `18 m` 与 `34 m`）按风向倾斜滚动多倍频程序化雨丝/雪幕噪声，受 `OcclusionMap` + 场景深度软裁剪，在 35 m 外无缝衔接 `FogView` 增强的雨雾能见度。
+
+### 4C.4 W7 地表物理天气响应详细设计（`NativeSurface` 零 PSO 膨胀）
+
+1. **绑定布局与零冷编译退化（Anchor A8 硬门）**：
+   - 源码核查 [native_surface.ts:626-677](../../engine/src/shaders/native/native_surface.ts#L626-L677) 证实，生产态最重 `NativeSurface`（`!unlit && physicalSun && clouds && GI && AO && VSM`）在 Group 1 共占用 `6` uniform、`10` sampled textures、`3` samplers，距 WebGPU Core 上限（`12` / `16` / `16`）分别余留 `6` / `6` / `13`。
+   - W7 将 `@group(1) @binding(23)`（`SurfaceWeatherUniform`, 64 B）与 `@group(1) @binding(24)`（`precipitation_occlusion: texture_depth_2d`）固定编入所有非 `unlit` `NativeSurface` layout，**新增 PSO 变体数严格 = `0`**；干地稳态时绑静态全零 64 B uniform 与共享 `1×1` 空深度占位纹理，单标量早退 `if (wetness <= 1e-4 && snow <= 1e-4)` 实测开销目标 **≤ 0.03 ms**。
+   - **可选材质/实例屏蔽**：在 `GPU_INSTANCE_FLAGS` 预留 `NoSurfaceWeather`（或 `ReceivesWeather`）1 bit，并在材质配置暴露 `weatherResponse?: boolean`（默认 `true`），使玻璃/透明/皮肤或特定室内道具可显式豁免潮湿与积雪。
+2. **Lagarde 物理潮湿 + 积水涟漪（联动 SSSR）**：
+   - 在 `NativeSurface` 材质求值之后、直接光与 `native_environment`（IBL + SSSR）之前调用 `native_apply_surface_weather(&material, &geometry, resolved_position, resolved.flags)`：
+   - **室内干燥保护**：先算 `roof_exposure`（4-tap `PrecipitationOcclusionMap`），并将 `eff_wet = wetness * roof_exposure`、`eff_puddle = puddleLevel * roof_exposure`；
+   - **多孔吸水变暗（Lagarde 2012）**：对非金属表面（`1 - metallic`），`porosity = clamp((material.roughness - 0.15) / 0.75, 0.0, 1.0) * porosityDefault`，按 `mix(albedo, pow(albedo, 1.65) * 0.58, eff_wet * porosity)` 压暗漫反射反照率；金属表面不吸水仅变光滑；
+   - **粗糙度压低与 SSSR 自动联动**：`material.roughness = mix(material.roughness, min(material.roughness, 0.16), eff_wet * 0.85)`；当水平面 `up = saturate(dot(geometry_normal, vec3f(0,1,0)))` 满足 `up > 0.85` 时，结合世界空间双频程序化噪声形成积水掩码 `puddle_mask`，将积水区 `roughness → 0.035`、`F0 → 0.02`、法线拉向 `(0, 1, 0)` → **自动落入现役 `SSSR` 低粗糙度路由阈值，在湿石板与水洼中呈现清晰实时倒影**；
+   - **程序化雨滴涟漪（0 外部贴图）**：当 `puddle_mask > 0.05 && rainIntensity > 0.02` 时，在世界空间 `P.xz` 做 2 层错相 Voronoi 同心圆波纹解析求导（按距相机距离 `> 28 m` 自动淡出防远景摩尔纹），扰动积水法线 `N_puddle` 形成逼真雨点涟漪。
+3. **朝上坡度积雪 + 冰晶微闪点**：
+   - 积雪遮罩：`eff_snow = snowAccumulation * roof_exposure`，结合朝上坡度 `smoothstep(snowSlopeThreshold, min(snowSlopeThreshold + 0.22, 0.98), geometry_normal.y)` 与世界空间 2D/3D 程序化微噪声（自然堆积在石缝、屋瓦与台面，垂直墙面不积雪）；
+   - 积雪表面混合：`albedo → vec3f(0.84, 0.88, 0.93)`、`metallic → 0.0`、`roughness → 0.42`（含轻微次表面冷蓝阴影柔化）+ 随视角与半程向量变化的亚像素冰晶高光闪点（微弱且抗锯齿，不闪烁）；
+   - **大气雪光反哺闭环**：`WeatherController` 已在 W4 实现按 `snowAccumulation` 将 `groundAlbedo` 向 `[0.52, 0.56, 0.62]` 抬升并经 A1 增量更新大气/云底反光，W7 落地后地表白雪与天空冷白反射彻底闭环。
+
+### 4C.5 W5 + W7 生命周期、多 View 隔离与最小充分证据
+
+- **生命周期与多 View 隔离（Anchor A2 / A5）**：`PrecipitationOcclusionMap` 与粒子池均按 View（`ViewRenderState`）独立持有；双 View 位于室内/室外或不同海拔时各自遮挡图与粒子环绕盒完全隔离；关闭降水/潮湿/积雪或 `View` 销毁时经 `fence` 严格释放至 `0 B`。
+- **W5 最小充分证据**：
+  1. 合同单测：遮挡图锚点量化防游泳、增量重绘触发条件、A5 关闭严格 `0 B`、3 档容量单调递增与粒子 ABI 字节对齐；
+  2. `precipitation-w5` 真 GPU Oracle：① 顶视遮挡图同时遮挡普通 `Mesh` 屋顶（凉亭）与 VG 拱廊（Sponza），**屋顶下方粒子存活率 = 0%**、室外粒子正常可见；② 相机高速平移 100 m 粒子环绕不断档；③ `0.7x` FSR3 下 Post-FSR3 渲染输出 0 拖尾/0 WebGPU 错；④ 真 `GPUQuerySet("timestamp")`：稳态遮挡图 `0.00 ms`、重绘 `≤ 0.25 ms`、Balanced 32k 粒子模拟+渲染 `≤ 0.55 ms`；A5 关闭 `0 B`；
+  3. 1080p 双场景视觉验收：`sky-weather-showcase`（大雨凉亭内干外湿 + 暴风雪）+ `sponza`（庭院降雨、拱廊内严格零雨滴）。
+- **W7 最小充分证据**：
+  1. 合同单测：验证 **0 新增 `NativeSurface` PSO 变体**（干/湿/雪全共用同一编译管线）、`SurfaceWeatherUniform` 64 B 布局、实例屏蔽 bit 生效；
+  2. `surface-weather-w7` 真 GPU Oracle：① 湿润石板漫反射显著压暗且粗糙度降低触发 SSSR 反射增强；② 水平积水区降雨涟漪随时间产生有效法线扰动且 `> 30 m` 自动抗锯齿淡出；③ 屋顶下（被 `OcclusionMap` 遮挡）严格保持干燥与零积雪，屋顶外朝上平面正常积水/积雪、垂直墙面零积雪；④ 真 `GPUQuerySet("timestamp")`：干地早退增量 **≤ 0.03 ms**，开启潮湿涟漪/积雪增量 **≤ 0.15 ms**；
+  3. 1080p 双场景视觉验收：`sky-weather-showcase`（雨天湿滑广场 SSSR 倒影 + 凉亭内干燥分界 + 雪天积雪广场）+ `sponza`（庭院湿石板倒影 vs 拱廊干燥对比 + 屋顶积雪）。
+
+---
+
+## 4D. Phase 2 独立模块详细设计：W6（四位一体雷暴闪电与自动曝光保护）
+
+> **架构正交性**：W6 仅依赖 Phase 1 已闭合的 W1–W4（云/雾闪电槽均已预埋并验通），不阻塞 W5/W7；按推荐路线排在 **W5 → W7 之后**落地，届时雷暴闪电可同时照亮积雨云、雨幕体积雾并在 W7 湿滑水洼中映出瞬时蓝紫倒影，达成完整雷暴大片体验。
+
+### 4D.1 Producer → Product → 全部直接消费者闭环
+
+```text
+Scene.weather (storm 预设 / lightning { frequency, activity })
+  └─► [Scene / CPU] LightningDirector (由 WeatherController 持有, 可确定性 seed 复现)
+        • 按泊松过程生成瞬时放电生命周期 (150–400 ms, 含 1–3 次主/回击抖动峰 + 250 ms 曝光尾窗)
+        • 区分两类放电：
+            1) Sheet / Intra-Cloud (云内闪, ~65%): 3D 坐标位于积雨云层内
+            2) Cloud-to-Ground     (云地闪, ~35%): 起点在云底、终点在相机可视锥内 300–4500 m 地面
+        • 对外发射只读 LightningEvent { id, type, worldPosition, strikeGroundPosition, peakIntensity, thunderDelaySeconds }
+          (thunderDelaySeconds = distance / 343.0 m/s，供上层音频系统无耦合触发雷声)
+        │
+        ├─► [已预留槽 1 · 0 ABI 改动] CloudResources / clouds.ts
+        │     写入 lightning_pos_radius & lightning_color_intensity → 照亮 3–5 km 积雨云内部 (冷蓝白 Rec.709)
+        ├─► [已预留槽 2 · 0 ABI 改动] FogView / volumetric_fog.ts & height_fog.ts
+        │     写入 lightning_flash_and_sky.rgb → 瞬时照亮近中景 Froxel 雨雾与远景高度雾轮廓
+        ├─► [已预留槽 3 · 0 额外字节] GpuRadiometryPass (Anchor A7 防自动曝光拉黑)
+        │     复用现有 112 B Settings.metering.z (当前未用) 传入 exposureHold (0 或 1)：
+        │     在脉冲期 + 250 ms 尾窗内，若 target_log > previous.adapted_log 则冻结向上适应 (speed_up = 0)，
+        │     彻底杜绝闪电后 0.5–1.5 s 画面被自动曝光压成死黑！
+        └─► [瞬态按需 Pass · 静默期 0 draw / 0 B] LightningBoltPass (Post-FSR3 全分辨率, 与 W5 共用渲染锚点)
+              • 仅在 Cloud-to-Ground 激活窗口 (150–350 ms) 内编码绘制，静默期严格 0 Pass / 0 显存
+              • CPU/轻量顶点缓冲 (< 64 KiB) 生成主干 (32–64 段中点位移折线) + 2–3 级分叉毛细枝条带
+              • 屏幕空间视图对齐宽条带，核部白热高 HDR (自然驱动 BloomPass + 可选 Takram Glare) + 外层蓝紫电离辉光
+              • 按 UV 采样 result.frame.depth 做软深度遮挡（闪电可自然落于建筑/山峰后方）
+```
+
+### 4D.2 `GpuRadiometryPass` 曝光防拉黑精确契约（Anchor A7）
+
+- 源码核查 [GpuRadiometryPass.ts:72-75](../../engine/src/render/temporal/GpuRadiometryPass.ts#L72-L75) 与 [L211-L218](../../engine/src/render/temporal/GpuRadiometryPass.ts#L211-L218)：
+  - `Settings` uniform 已占 `112 B`，其中 `metering.zw` 当前明确标为 unused；
+  - W6 将 `metering.z` 定义为 `hold_upward_adaptation`（`0.0` = 正常；`1.0` = 冻结向上适应，仅 1 行 WGSL：`let eff_speed = select(speed, 0.0, reduce_settings.metering.z > 0.5 && target_log > previous.adapted_log);`）；
+  - 这样既**完全避免闪电闪光污染自动曝光造成随后黑屏**，又保留了正常暗场恢复能力，且 **0 ABI 字节增长、0 新建缓冲、0 破坏既有 `sky-radiometry` Oracle**！
+
+### 4D.3 W6 最小充分证据
+
+1. **合同单测**：`LightningDirector` 确定性种子复现、脉冲曲线有限且归零、`thunderDelaySeconds == dist / 343`、尾窗 `exposureHold` 持续 `pulseDuration + 0.25 s`、静默期 `LightningBoltPass` 严格 `0 B`。
+2. **`lightning-w6` 真 GPU Oracle**：① 云内闪激活时 `CloudView` 局部云团亮度显著跃升（沿用并扩展 W3-R 槽位检验）；② 雾闪光激活时 `FogView` 与 `height_fog` 同步提亮；③ 云地分叉电弧可见且被前景深度正确遮挡；④ **A7 防黑屏对比测试**：同一次 400 ms 高亮闪电脉冲下，开启 `exposureHold` 后闪后第 1–10 帧 `adaptedExposure` 跌幅 `< 2%`（而对照组关闭 `exposureHold` 时显著拉暗）；⑤ 静默期 0 Pass / 0 B、激活帧闪电 Pass 真 GPU Timestamp **≤ 0.15 ms**。
+3. **1080p 视觉验收**：`sky-weather-showcase`（`storm` 预设捕捉云内闪 + 云地分叉电弧 + 湿滑水洼蓝紫倒影 + 闪后不黑屏连续帧验证）。
+
+---
+
+## 5. 模块依赖、进入条件与实施拓扑（Phase 1 – Phase 3）
+
+```text
+Phase 1 (核心底座 — 全部已闭合并经高清晰度体积云与光学光晕精修):
+  W1 / W1-R (Hillaire 4-LUT 大气 + 物理月光 + 天体)             [已闭合]
+    └─► W2 / W2-R (Godot 4 Froxel + WickedEngine 高度雾/光束)   [已闭合]
+          └─► W3 / W3-R (WickedEngine 体积云 + 64³ 精修)         [已闭合]
+                └─► W4 (Scene.weather + 清理旧旋钮 + 24h 自动曝光) [已闭合]
+
+Phase 2 & 3 (极端天气与地表响应 — 详细设计已定稿, 推荐顺序 W5 → W7 → W6):
+  W4 ──► W5 (512² 顶视防室内遮挡图 + Post-FSR3 GPU 雨雪粒子 + 雨幕雪帘) [下一可开工]
+           └─► W7 (NativeSurface 零 PSO 膨胀潮湿/积水涟漪联动 SSSR + 坡度积雪)
+                 └─► W6 (四位一体雷暴闪电 + GpuRadiometryPass exposureHold 曝光保护)
+```
+
+| 阶段 / 模块 | 进入条件 | 闭环交付边界与验收场景 | 状态 |
 | --- | --- | --- | --- |
-| **Phase 1 · W2 / W2-R**<br>三段统一雾与太阳光束 + `GlobalWindField` + 退役 Endpoints/Demand | W1 / W1-R 闭合。 | **已闭合（`2e60520c`）**：`GlobalWindField` + Godot 4 Froxel + WickedEngine 高度雾/48-tap 云透射光束 + 退役 `WeatherEndpoints`/`CloudDemand`。 | 已全部闭合。 |
-| **Phase 1 · W3 / W3-R**<br>WickedEngine + sebh + Takram 物理体积云与 2D 卷云 | W2 / W2-R 闭合。 | **已闭合（`fa23aa98`）**：WickedEngine 11 着色器 + `sebh` 4 噪声烘焙 + 4 阶能量守恒多散射 + 3 通道 BSM + HZB 早退 + Takram Resolve + 高斯双边上采样。 | 已全部闭合。 |
-| **Phase 1 · W4**<br>统一天气状态机、旧旋钮清理与 24h 自动曝光收口 | W3-R 闭合（已就绪）。 | 见 [§4B](#4b-模块-w4-端到端闭环详细设计下一可开工模块)：`Scene.weather` (`WeatherController`)、彻底删除旧 `PhysicalWeatherInput` 14 项遗留旋钮并迁移全仓调用方、`WEATHER_AUTO_EXPOSURE_SETTINGS` 24h 真实自动曝光校准；**工程验收场景**：`sky-weather-showcase` + `sponza`。 | 已全部拍板（由 `Scene` 持有、全量清理旧旋钮、切回真实自动曝光）；待确认卡面后开工。 |
-| **Phase 2 · W5（纲要）**<br>防室内遮挡与 GPU 环绕降水（雨/雪/雨幕） | W4 闭合后讨论细化。 | 独立 `512×512` 顶视正交 VG 深度 Pass（`PrecipitationOcclusionMap`，不依赖 GI）+ GPU 环绕 32k–64k 雨雪粒子（渲染于 TAA 之后防黑尾/涂抹）+ 远景雨幕/雪帘/雨幡；关闭 0 Pass / 0 显存。**工程验收场景**：Sponza 拱廊/屋檐 + `sky-weather-showcase` 柱廊。 | 待 W4 闭合后联合 W6/W7 评审：1）是否与 W7 联合规划共享 `OcclusionMap`；2）MIT 参考核调研（Godot/WickedEngine 粒子与遮挡方案）；3）顶视深度 Pass 复用 `ResidentClusterHeap` 最小封装边界。 |
-| **Phase 2 · W6（纲要）**<br>四位一体雷暴闪电与自动曝光保护 | W4 闭合后讨论细化。 | `LightningDirector` + 激活 W1/W2/W3 预埋闪电槽（0 ABI 返工）+ 瞬态云地分叉电弧 Pass + `GpuRadiometryPass` `exposureHold` 防自动曝光拉黑（A7）+ `LightningEvent` 雷声延迟事件；非雷暴期 0 常驻开销。 | 待 W4 闭合后评审：1）脉冲期 + 250 ms 尾窗冻结向上适应的具体阈值；2）云地电弧是否叠加近景瞬时方向光脉冲。 |
-| **Phase 3 · W7（纲要）**<br>地表物理天气响应（潮湿积水涟漪与积雪） | W4 闭合后与 W5 联合评估细化。 | 严格遵守 **A8（0 新增 `NativeSurface` PSO 变体、0 额外 G-Buffer）**：动态门控融合 Lagarde PBR 潮湿压暗与粗糙度降低（联动现役 `SSSR` 实时倒影）+ 水平面积水坑与程序化雨滴涟漪 + 朝上坡度积雪与冰晶闪点。**工程验收场景**：Sponza 湿石板倒影/拱廊干燥对比/屋顶积雪 + `sky-weather-showcase`。 | 待 W4 闭合后评审：1）是否与 W5 合并或紧邻串联设计实施；2）干地关闭态 `≤ 0.03 ms`、开启态 `≤ 0.15 ms` 与零冷编译退化验证方案。 |
+| **Phase 1 · W1-R / W2-R / W3-R / W4** | — | 动态物理大气、三段统一雾与光束、64³ 清晰体积云、物理 Mie 光晕与可开关 Takram 镜头光晕、`Scene.weather` 与 24h 自动曝光全部闭合。 | **已闭合** |
+| **Phase 2 · W5**<br>防室内遮挡与 Post-FSR3 GPU 降水 | W4 闭合（已就绪）。 | 见 [§4C](#4c-phase-23-联合端到端详细设计w5防室内遮挡与-post-fsr3-降水w7地表潮湿涟漪与积雪)：`PrecipitationOcclusionMap`（`512²` 统一 `ViewGeometryExecution` 顶视深度，覆盖 Mesh + VG）+ Post-FSR3 全分辨率 GPU 32k–64k 雨雪粒子与远景雨幕/雨幡；关闭 `0 Pass / 0 B`。**验收场景**：`sky-weather-showcase` 凉亭 + `sponza` 拱廊。 | **详细设计定稿，待授权开工** |
+| **Phase 3 · W7**<br>地表物理天气响应（潮湿涟漪与积雪） | W5 闭合（共享 `PrecipitationOcclusionMap`）。 | 见 [§4C](#4c-phase-23-联合端到端详细设计w5防室内遮挡与-post-fsr3-降水w7地表潮湿涟漪与积雪)：严格 **A8（0 新增 PSO 变体、0 额外 G-Buffer）**，复用 Group 1 `@binding(23/24)` 实现 Lagarde 潮湿压暗、粗糙度联动 SSSR 倒影、积水程序化涟漪与坡度积雪；干地早退 `≤ 0.03 ms`，开启 `≤ 0.15 ms`。**验收场景**：`sky-weather-showcase` + `sponza`。 | **详细设计定稿，紧随 W5** |
+| **Phase 2 · W6**<br>四位一体雷暴闪电与自动曝光保护 | W4 闭合（架构正交，推荐紧随 W7 形成完整雷暴湿滑倒影闭环）。 | 见 [§4D](#4d-phase-2-独立模块详细设计w6四位一体雷暴闪电与自动曝光保护)：`LightningDirector` + 激活云/雾已有闪电槽 + Post-FSR3 瞬态分叉电弧 + `GpuRadiometryPass` `metering.z` `exposureHold` 防黑屏（A7）+ `LightningEvent` 雷声事件；静默期 `0 Pass / 0 B`。**验收场景**：`sky-weather-showcase` 雷暴夜。 | **详细设计定稿，排在 W7 后** |
 
 ---
 
