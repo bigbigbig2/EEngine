@@ -1,5 +1,6 @@
 import type { SourceGeometry, SourceVertexStream } from "../../assets/SourceGeometry.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
+import { sparkPrecisionSource } from "../../gpu/ImageTextureTranscoder.js";
 import type { Geometry } from "../../geometry/Geometry.js";
 import { DrawSide, TransparencyMode, type Material } from "../../material/Material.js";
 import { StandardMaterial } from "../../material/StandardMaterial.js";
@@ -1094,7 +1095,17 @@ export function uploadPrebakedOctahedralImpostors(
   const atlasSize = gridSize * cellSize;
   const expectedBytes = atlasSize * atlasSize * 4;
   const baseLayer = atlas.layerCount;
-  const targetAtlas = atlas.ensureLayerCapacity(baseLayer + layers.length, gridSize, cellSize);
+  const canUseBc7 =
+    graphics.can_encode_bc7_rgba &&
+    (atlasSize & 3) === 0 &&
+    (baseLayer === 0 || atlas.textureFormat === "bc7-rgba-unorm");
+  const targetAtlas = atlas.ensureLayerCapacity(
+    baseLayer + layers.length,
+    gridSize,
+    cellSize,
+    canUseBc7 ? "bc7-rgba-unorm" : "rgba8unorm"
+  );
+  const useBc7 = targetAtlas.format === "bc7-rgba-unorm" && graphics.can_encode_bc7_rgba;
   const mipCount = targetAtlas.mipCount;
 
   const handles: OctahedralImpostorHandle[] = [];
@@ -1206,7 +1217,7 @@ export function uploadPrebakedOctahedralImpostors(
     GPUTextureUsage.STORAGE_BINDING |
     GPUTextureUsage.COPY_SRC;
   const mip0Usage = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST;
-  const needScratch0 = mipCount > 1 || anyMissingCanopyVis || anyMissingCanopyVol;
+  const needScratch0 = useBc7 || mipCount > 1 || anyMissingCanopyVis || anyMissingCanopyVol;
   const src0Alb = needScratch0 ? makeTemp2d("OctahedralImpostorBaker/prebakedSrc0Alb", atlasSize, mip0Usage) : undefined;
   const src0Nd = needScratch0 ? makeTemp2d("OctahedralImpostorBaker/prebakedSrc0Nd", atlasSize, mip0Usage) : undefined;
   const src0Orm = needScratch0 ? makeTemp2d("OctahedralImpostorBaker/prebakedSrc0Orm", atlasSize, mip0Usage) : undefined;
@@ -1217,6 +1228,68 @@ export function uploadPrebakedOctahedralImpostors(
   const rtVisDst = anyMissingCanopyVis
     ? makeTemp2d("OctahedralImpostorBaker/prebakedRtVisDst", atlasSize, computeUsage)
     : undefined;
+
+  let bc7Pipeline: GPUComputePipeline | undefined;
+  let bc7Layout: GPUBindGroupLayout | undefined;
+  let bc7Sampler: GPUSampler | undefined;
+  let bc7BlocksBuf: GPUBuffer | undefined;
+  if (useBc7) {
+    const kernelSource = graphics.image_kernel_source!;
+    const precision: "f16" | "f32" = device.features.has("shader-f16") ? "f16" : "f32";
+    const bc7Module = device.createShaderModule({
+      label: `OctahedralImpostorBaker/sparkBc7Rgba-${precision}`,
+      code: sparkPrecisionSource(kernelSource.shaders["bc7-rgba"], precision)
+    });
+    bc7Pipeline = device.createComputePipeline({
+      label: `OctahedralImpostorBaker/sparkBc7RgbaPipe-${precision}`,
+      layout: "auto",
+      compute: { module: bc7Module, entryPoint: "main" }
+    });
+    bc7Layout = bc7Pipeline.getBindGroupLayout(0);
+    bc7Sampler = device.createSampler({ magFilter: "linear", minFilter: "linear" });
+    const mip0RowBytes = alignUp(Math.ceil(atlasSize / 4) * 16, 256);
+    const mip0BlockBytes = mip0RowBytes * Math.ceil(atlasSize / 4);
+    bc7BlocksBuf = device.createBuffer({
+      label: "OctahedralImpostorBaker/bc7ScratchBlocks",
+      size: mip0BlockBytes,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
+    });
+    tempBuffers.push(bc7BlocksBuf);
+  }
+
+  const encodeBc7Plane = (
+    enc: GPUCommandEncoder,
+    srcTex: GPUTexture,
+    dstTex: GPUTexture,
+    layerIndex: number,
+    mipLevel: number,
+    dim: number
+  ): void => {
+    const blocksX = Math.ceil(dim / 4);
+    const blocksY = Math.ceil(dim / 4);
+    const bytesPerRow = alignUp(blocksX * 16, 256);
+    const levelBytes = bytesPerRow * blocksY;
+    const bg = device.createBindGroup({
+      layout: bc7Layout!,
+      entries: [
+        { binding: 0, resource: srcTex.createView({ usage: GPUTextureUsage.TEXTURE_BINDING }) },
+        { binding: 1, resource: bc7Sampler! },
+        { binding: 2, resource: { buffer: bc7BlocksBuf!, offset: 0, size: levelBytes } }
+      ]
+    });
+    const cp = enc.beginComputePass({
+      label: `OctahedralImpostorBaker/bc7-${layerIndex}-m${mipLevel}`
+    });
+    cp.setPipeline(bc7Pipeline!);
+    cp.setBindGroup(0, bg);
+    cp.dispatchWorkgroups(Math.ceil(dim / 64), Math.ceil(dim / 32), 1);
+    cp.end();
+    enc.copyBufferToTexture(
+      { buffer: bc7BlocksBuf!, offset: 0, bytesPerRow },
+      { texture: dstTex, mipLevel, origin: [0, 0, layerIndex] },
+      [blocksX * 4, blocksY * 4, 1]
+    );
+  };
 
   const mipChainTargets: {
     alb: GPUTexture;
@@ -1239,46 +1312,91 @@ export function uploadPrebakedOctahedralImpostors(
     }
   }
 
-  const encoder = device.createCommandEncoder({
-    label: `OctahedralImpostorBaker/uploadPrebaked-${layers.length}`
-  });
+  // Uncompressed mode uses one batched encoder; BC7 mode submits per-layer so the
+  // 16 MiB reusable RGBA8 staging textures remain strictly queue-ordered without
+  // allocating 256 MiB of peak uncompressed VRAM.
+  let sharedEncoder: GPUCommandEncoder | undefined = useBc7
+    ? undefined
+    : device.createCommandEncoder({
+        label: `OctahedralImpostorBaker/uploadPrebaked-${layers.length}`
+      });
 
   for (let i = 0; i < layers.length; i++) {
     const entry = layers[i]!;
     const layerIndex = handles[i]!.layerIndex;
     const dstOrigin = [0, 0, layerIndex] as const;
+    const isLastLayer = i === layers.length - 1;
+    const encoder =
+      sharedEncoder ??
+      device.createCommandEncoder({
+        label: `OctahedralImpostorBaker/uploadPrebakedBc7-${i}`
+      });
 
-    // Upload mip-0 directly into atlas array layer (queue writes execute before submit).
-    device.queue.writeTexture(
-      { texture: targetAtlas.albedoAlpha, mipLevel: 0, origin: dstOrigin },
-      entry.albedoAlphaMip0.buffer as ArrayBuffer,
-      { offset: entry.albedoAlphaMip0.byteOffset, bytesPerRow: atlasSize * 4, rowsPerImage: atlasSize },
-      [atlasSize, atlasSize, 1]
-    );
-    device.queue.writeTexture(
-      { texture: targetAtlas.normalDepth, mipLevel: 0, origin: dstOrigin },
-      entry.normalDepthMip0.buffer as ArrayBuffer,
-      { offset: entry.normalDepthMip0.byteOffset, bytesPerRow: atlasSize * 4, rowsPerImage: atlasSize },
-      [atlasSize, atlasSize, 1]
-    );
-    device.queue.writeTexture(
-      { texture: targetAtlas.ormSss, mipLevel: 0, origin: dstOrigin },
-      entry.ormSssMip0.buffer as ArrayBuffer,
-      { offset: entry.ormSssMip0.byteOffset, bytesPerRow: atlasSize * 4, rowsPerImage: atlasSize },
-      [atlasSize, atlasSize, 1]
-    );
-    if (entry.canopyVisMip0 !== undefined) {
-      if (entry.canopyVisMip0.byteLength !== expectedBytes) {
-        throw new RangeError(
-          `Prebaked canopyVis mip-0 plane must be ${expectedBytes} bytes (${atlasSize}x${atlasSize} RGBA8)`
-        );
-      }
+    if (useBc7) {
       device.queue.writeTexture(
-        { texture: targetAtlas.canopyVis, mipLevel: 0, origin: dstOrigin },
-        entry.canopyVisMip0.buffer as ArrayBuffer,
-        { offset: entry.canopyVisMip0.byteOffset, bytesPerRow: atlasSize * 4, rowsPerImage: atlasSize },
+        { texture: src0Alb! },
+        entry.albedoAlphaMip0.buffer as ArrayBuffer,
+        { offset: entry.albedoAlphaMip0.byteOffset, bytesPerRow: atlasSize * 4, rowsPerImage: atlasSize },
         [atlasSize, atlasSize, 1]
       );
+      device.queue.writeTexture(
+        { texture: src0Nd! },
+        entry.normalDepthMip0.buffer as ArrayBuffer,
+        { offset: entry.normalDepthMip0.byteOffset, bytesPerRow: atlasSize * 4, rowsPerImage: atlasSize },
+        [atlasSize, atlasSize, 1]
+      );
+      device.queue.writeTexture(
+        { texture: src0Orm! },
+        entry.ormSssMip0.buffer as ArrayBuffer,
+        { offset: entry.ormSssMip0.byteOffset, bytesPerRow: atlasSize * 4, rowsPerImage: atlasSize },
+        [atlasSize, atlasSize, 1]
+      );
+      if (entry.canopyVisMip0 !== undefined) {
+        if (entry.canopyVisMip0.byteLength !== expectedBytes) {
+          throw new RangeError(
+            `Prebaked canopyVis mip-0 plane must be ${expectedBytes} bytes (${atlasSize}x${atlasSize} RGBA8)`
+          );
+        }
+        device.queue.writeTexture(
+          { texture: src0Vis! },
+          entry.canopyVisMip0.buffer as ArrayBuffer,
+          { offset: entry.canopyVisMip0.byteOffset, bytesPerRow: atlasSize * 4, rowsPerImage: atlasSize },
+          [atlasSize, atlasSize, 1]
+        );
+      }
+    } else {
+      // Upload mip-0 directly into uncompressed RGBA8 atlas array layer.
+      device.queue.writeTexture(
+        { texture: targetAtlas.albedoAlpha, mipLevel: 0, origin: dstOrigin },
+        entry.albedoAlphaMip0.buffer as ArrayBuffer,
+        { offset: entry.albedoAlphaMip0.byteOffset, bytesPerRow: atlasSize * 4, rowsPerImage: atlasSize },
+        [atlasSize, atlasSize, 1]
+      );
+      device.queue.writeTexture(
+        { texture: targetAtlas.normalDepth, mipLevel: 0, origin: dstOrigin },
+        entry.normalDepthMip0.buffer as ArrayBuffer,
+        { offset: entry.normalDepthMip0.byteOffset, bytesPerRow: atlasSize * 4, rowsPerImage: atlasSize },
+        [atlasSize, atlasSize, 1]
+      );
+      device.queue.writeTexture(
+        { texture: targetAtlas.ormSss, mipLevel: 0, origin: dstOrigin },
+        entry.ormSssMip0.buffer as ArrayBuffer,
+        { offset: entry.ormSssMip0.byteOffset, bytesPerRow: atlasSize * 4, rowsPerImage: atlasSize },
+        [atlasSize, atlasSize, 1]
+      );
+      if (entry.canopyVisMip0 !== undefined) {
+        if (entry.canopyVisMip0.byteLength !== expectedBytes) {
+          throw new RangeError(
+            `Prebaked canopyVis mip-0 plane must be ${expectedBytes} bytes (${atlasSize}x${atlasSize} RGBA8)`
+          );
+        }
+        device.queue.writeTexture(
+          { texture: targetAtlas.canopyVis, mipLevel: 0, origin: dstOrigin },
+          entry.canopyVisMip0.buffer as ArrayBuffer,
+          { offset: entry.canopyVisMip0.byteOffset, bytesPerRow: atlasSize * 4, rowsPerImage: atlasSize },
+          [atlasSize, atlasSize, 1]
+        );
+      }
     }
     if (entry.canopyVolumeWords !== undefined) {
       if (entry.canopyVolumeWords.length !== CANOPY_VOLUME_WORDS_PER_LAYER) {
@@ -1296,21 +1414,23 @@ export function uploadPrebakedOctahedralImpostors(
     }
 
     if (needScratch0 && src0Alb && src0Nd && src0Orm && src0Vis) {
-      encoder.copyTextureToTexture(
-        { texture: targetAtlas.albedoAlpha, mipLevel: 0, origin: dstOrigin },
-        { texture: src0Alb },
-        [atlasSize, atlasSize, 1]
-      );
-      encoder.copyTextureToTexture(
-        { texture: targetAtlas.normalDepth, mipLevel: 0, origin: dstOrigin },
-        { texture: src0Nd },
-        [atlasSize, atlasSize, 1]
-      );
-      encoder.copyTextureToTexture(
-        { texture: targetAtlas.ormSss, mipLevel: 0, origin: dstOrigin },
-        { texture: src0Orm },
-        [atlasSize, atlasSize, 1]
-      );
+      if (!useBc7) {
+        encoder.copyTextureToTexture(
+          { texture: targetAtlas.albedoAlpha, mipLevel: 0, origin: dstOrigin },
+          { texture: src0Alb },
+          [atlasSize, atlasSize, 1]
+        );
+        encoder.copyTextureToTexture(
+          { texture: targetAtlas.normalDepth, mipLevel: 0, origin: dstOrigin },
+          { texture: src0Nd },
+          [atlasSize, atlasSize, 1]
+        );
+        encoder.copyTextureToTexture(
+          { texture: targetAtlas.ormSss, mipLevel: 0, origin: dstOrigin },
+          { texture: src0Orm },
+          [atlasSize, atlasSize, 1]
+        );
+      }
 
       let mip0OrmSrc: GPUTexture = src0Orm;
       let mip0VisSrc: GPUTexture = src0Vis;
@@ -1343,24 +1463,33 @@ export function uploadPrebakedOctahedralImpostors(
         cp.setBindGroup(0, bg);
         cp.dispatchWorkgroups(wg, wg, 1);
         cp.end();
-        encoder.copyTextureToTexture(
-          { texture: rtOrmDst },
-          { texture: targetAtlas.ormSss, mipLevel: 0, origin: dstOrigin },
-          [atlasSize, atlasSize, 1]
-        );
-        encoder.copyTextureToTexture(
-          { texture: rtVisDst },
-          { texture: targetAtlas.canopyVis, mipLevel: 0, origin: dstOrigin },
-          [atlasSize, atlasSize, 1]
-        );
+        if (!useBc7) {
+          encoder.copyTextureToTexture(
+            { texture: rtOrmDst },
+            { texture: targetAtlas.ormSss, mipLevel: 0, origin: dstOrigin },
+            [atlasSize, atlasSize, 1]
+          );
+          encoder.copyTextureToTexture(
+            { texture: rtVisDst },
+            { texture: targetAtlas.canopyVis, mipLevel: 0, origin: dstOrigin },
+            [atlasSize, atlasSize, 1]
+          );
+        }
         mip0OrmSrc = rtOrmDst;
         mip0VisSrc = rtVisDst;
-      } else if (entry.canopyVisMip0 !== undefined) {
+      } else if (!useBc7 && entry.canopyVisMip0 !== undefined) {
         encoder.copyTextureToTexture(
           { texture: targetAtlas.canopyVis, mipLevel: 0, origin: dstOrigin },
           { texture: src0Vis },
           [atlasSize, atlasSize, 1]
         );
+      }
+
+      if (useBc7) {
+        encodeBc7Plane(encoder, src0Alb, targetAtlas.albedoAlpha, layerIndex, 0, atlasSize);
+        encodeBc7Plane(encoder, src0Nd, targetAtlas.normalDepth, layerIndex, 0, atlasSize);
+        encodeBc7Plane(encoder, mip0OrmSrc, targetAtlas.ormSss, layerIndex, 0, atlasSize);
+        encodeBc7Plane(encoder, mip0VisSrc, targetAtlas.canopyVis, layerIndex, 0, atlasSize);
       }
 
       if (entry.canopyVolumeWords === undefined && volPipeline && volLayout) {
@@ -1429,26 +1558,33 @@ export function uploadPrebakedOctahedralImpostors(
           cp.dispatchWorkgroups(wg, wg, 1);
           cp.end();
 
-          encoder.copyTextureToTexture(
-            { texture: dst.alb },
-            { texture: targetAtlas.albedoAlpha, mipLevel, origin: dstOrigin },
-            [dst.dim, dst.dim, 1]
-          );
-          encoder.copyTextureToTexture(
-            { texture: dst.nd },
-            { texture: targetAtlas.normalDepth, mipLevel, origin: dstOrigin },
-            [dst.dim, dst.dim, 1]
-          );
-          encoder.copyTextureToTexture(
-            { texture: dst.orm },
-            { texture: targetAtlas.ormSss, mipLevel, origin: dstOrigin },
-            [dst.dim, dst.dim, 1]
-          );
-          encoder.copyTextureToTexture(
-            { texture: dst.vis },
-            { texture: targetAtlas.canopyVis, mipLevel, origin: dstOrigin },
-            [dst.dim, dst.dim, 1]
-          );
+          if (useBc7) {
+            encodeBc7Plane(encoder, dst.alb, targetAtlas.albedoAlpha, layerIndex, mipLevel, dst.dim);
+            encodeBc7Plane(encoder, dst.nd, targetAtlas.normalDepth, layerIndex, mipLevel, dst.dim);
+            encodeBc7Plane(encoder, dst.orm, targetAtlas.ormSss, layerIndex, mipLevel, dst.dim);
+            encodeBc7Plane(encoder, dst.vis, targetAtlas.canopyVis, layerIndex, mipLevel, dst.dim);
+          } else {
+            encoder.copyTextureToTexture(
+              { texture: dst.alb },
+              { texture: targetAtlas.albedoAlpha, mipLevel, origin: dstOrigin },
+              [dst.dim, dst.dim, 1]
+            );
+            encoder.copyTextureToTexture(
+              { texture: dst.nd },
+              { texture: targetAtlas.normalDepth, mipLevel, origin: dstOrigin },
+              [dst.dim, dst.dim, 1]
+            );
+            encoder.copyTextureToTexture(
+              { texture: dst.orm },
+              { texture: targetAtlas.ormSss, mipLevel, origin: dstOrigin },
+              [dst.dim, dst.dim, 1]
+            );
+            encoder.copyTextureToTexture(
+              { texture: dst.vis },
+              { texture: targetAtlas.canopyVis, mipLevel, origin: dstOrigin },
+              [dst.dim, dst.dim, 1]
+            );
+          }
           curAlb = dst.alb;
           curNd = dst.nd;
           curOrm = dst.orm;
@@ -1456,10 +1592,19 @@ export function uploadPrebakedOctahedralImpostors(
         }
       }
     }
+
+    if (useBc7) {
+      if (isLastLayer) {
+        atlas.rebuildCanopyVolumeBuffer(encoder);
+      }
+      device.queue.submit([encoder.finish()]);
+    }
   }
 
-  atlas.rebuildCanopyVolumeBuffer(encoder);
-  device.queue.submit([encoder.finish()]);
+  if (sharedEncoder) {
+    atlas.rebuildCanopyVolumeBuffer(sharedEncoder);
+    device.queue.submit([sharedEncoder.finish()]);
+  }
 
   const cleanup = () => {
     for (const buf of tempBuffers) buf.destroy();
@@ -1486,6 +1631,11 @@ export async function readbackOctahedralImpostorMip0(
   const backing = graphics.impostorAtlas.getBackingTextures();
   if (!backing) {
     throw new Error("OctahedralImpostorAtlas has no allocated layers");
+  }
+  if (backing.format !== "rgba8unorm") {
+    throw new Error(
+      `readbackOctahedralImpostorMip0 requires an uncompressed rgba8unorm atlas (got ${backing.format})`
+    );
   }
   const device = graphics.device;
   const dim = backing.atlasSize;

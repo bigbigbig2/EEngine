@@ -192,6 +192,7 @@ export class OctahedralImpostorPass {
     // Pass 1 (Scope 329): Visibility Raster (r32uint 4 B/px + reverse-Z depth)
     // -----------------------------------------------------------------------
     const visView = inputs.visibilityTarget.createView();
+    const depthView = inputs.depthTarget.createView();
     const visG0 = this.device.createBindGroup({
       label: "OctahedralImpostorPass/visG0",
       layout: this.visGroup0Layout!,
@@ -223,7 +224,7 @@ export class OctahedralImpostorPass {
         }
       ],
       depthStencilAttachment: {
-        view: inputs.depthTarget.createView(),
+        view: depthView,
         depthLoadOp: "load",
         depthStoreOp: "store"
       }
@@ -238,7 +239,7 @@ export class OctahedralImpostorPass {
     visPass.end();
 
     // -----------------------------------------------------------------------
-    // Pass 2 (Scope 331): 1x Deferred Compute Shade (0 overdraw)
+    // Pass 2 (Scope 331): 1x Deferred Compute Shade (0 overdraw, 0 re-march)
     // -----------------------------------------------------------------------
     const shadeG0 = this.device.createBindGroup({
       label: "OctahedralImpostorPass/shadeG0",
@@ -248,7 +249,8 @@ export class OctahedralImpostorPass {
         { binding: 1, resource: { buffer: inputs.sourceInstances } },
         { binding: 2, resource: { buffer: inputs.atlas.geometryToLayerBuffer } },
         { binding: 3, resource: { buffer: inputs.atlas.metaBuffer } },
-        { binding: 4, resource: visView }
+        { binding: 4, resource: visView },
+        { binding: 5, resource: depthView }
       ]
     });
 
@@ -469,7 +471,8 @@ export class OctahedralImpostorPass {
         { binding: 1, visibility: C, buffer: { type: "read-only-storage" } },
         { binding: 2, visibility: C, buffer: { type: "read-only-storage" } },
         { binding: 3, visibility: C, buffer: { type: "read-only-storage" } },
-        { binding: 4, visibility: C, texture: { sampleType: "uint" } }
+        { binding: 4, visibility: C, texture: { sampleType: "uint" } },
+        { binding: 5, visibility: C, texture: { sampleType: "depth" } }
       ]
     });
 

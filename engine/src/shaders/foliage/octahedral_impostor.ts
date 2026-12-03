@@ -849,7 +849,15 @@ fn impostor_virtual_plane_uv(
   );
   return vec4f(uv, par);
 }
+`;
 
+/**
+ * Volumetric depth-shell ray-marching inside the prototype bounding sphere.
+ * Used exclusively by Scope 329 (`fs_impostor_vis`); Scope 331 (`cs_impostor_shade`)
+ * reconstructs the exact marched surface directly from hardware reverse-Z depth
+ * with zero duplicate ray-marching.
+ */
+const IMPOSTOR_SPHERE_MARCH_WGSL = /* wgsl */ `
 struct ImpostorMarchHit {
   hit: bool,
   t: f32,
@@ -981,6 +989,7 @@ export const IMPOSTOR_VISIBILITY_RASTER_WGSL = /* wgsl */ `
 ${GPU_INSTANCE_RECORD_WGSL}
 ${OCTAHEDRAL_IMPOSTOR_MATH_WGSL}
 ${IMPOSTOR_COMMON_STRUCTS_WGSL}
+${IMPOSTOR_SPHERE_MARCH_WGSL}
 
 struct VisibleIndexListRead {
   count: u32,
@@ -1243,12 +1252,13 @@ ${useTemporal ? `${PRIMARY_SURFACE_MOTION_WGSL}\n${TEMPORAL_SEED_CODEC_WGSL}` : 
 ${useVsm ? `${FINAL_PIXEL_LIGHTING_DIRECTORY_WGSL}\n${vsmSamplingWgsl(true, options.vsmFilter!)}` : ""}
 ${useSun ? atmosphereRuntimeWgsl() : ""}
 
-// Group 0: View + Instance/Atlas Metadata + Visibility Buffer (3 storage buffers)
+// Group 0: View + Instance/Atlas Metadata + Visibility & Depth Buffers (3 storage buffers)
 @group(0) @binding(0) var<uniform> imp_view: ImpostorViewUniform;
 @group(0) @binding(1) var<storage, read> source_instances: array<EEngineInstanceRecord>;
 @group(0) @binding(2) var<storage, read> geometry_to_impostor: array<i32>;
 @group(0) @binding(3) var<storage, read> impostor_metas: array<OctahedralImpostorMeta>;
 @group(0) @binding(4) var impostor_vis: texture_2d<u32>;
+@group(0) @binding(5) var impostor_depth: texture_depth_2d;
 
 // Group 1: Shared Physical Lighting / VSM / IBL (<= 2 storage buffers -> total 5 <= 8)
 ${useLights ? `@group(1) @binding(0) var<storage, read> node: array<u32>;` : ""}
@@ -1374,79 +1384,101 @@ fn cs_impostor_shade(@builtin(global_invocation_id) id: vec3u) {
 
   let depth_scale = imp_meta.subsurface_params.z * imp_view.viewport_params.w;
   let layer_i32 = i32(layer);
-  let cutoff = max(imp_meta.grid.w, imp_view.viewport_params.z);
   var uv0_p = impostor_atlas_uv(f0, vp0.xy, grid_n, cell_res, mip_lod);
   var uv1_p = impostor_atlas_uv(f1, vp1.xy, grid_n, cell_res, mip_lod);
   var uv2_p = impostor_atlas_uv(f2, vp2.xy, grid_n, cell_res, mip_lod);
   var marched_hit = false;
   var p_world = quad_world;
 
+  // R4: Reconstruct exact marched surface position directly from Scope 329 reverse-Z depth
+  // instead of re-executing the 26-tap volumetric sphere march a second time.
   if (mip_lod < 1.35 && depth_scale > 0.01) {
-    var dom_frame = f0;
-    if (w.y >= w.x && w.y >= w.z) {
-      dom_frame = f1;
-    } else if (w.z >= w.x && w.z >= w.y) {
-      dom_frame = f2;
-    }
-    let o_n = (inv_rot * to_cam) / max(world_radius, 1e-5);
-    let d_n = normalize(ray_obj);
-    let hit = impostor_march_sphere(o_n, d_n, dom_frame, grid_n, cell_res, mip_lod, layer_i32, cutoff);
-    if (hit.hit) {
+    let z_ndc = textureLoad(impostor_depth, pixel_i, 0);
+    if (z_ndc > 0.0) {
+      let clip_hit = imp_view.inverse_view_projection * vec4f(ndc, z_ndc, 1.0);
+      let hit_world = clip_hit.xyz / max(abs(clip_hit.w), 1e-6);
+      let hit_n_raw = (inv_rot * (hit_world - world_center)) / max(world_radius, 1e-5);
+      let hit_n_len = length(hit_n_raw);
+      let p_n = select(hit_n_raw, hit_n_raw / hit_n_len, hit_n_len > 1.02);
       marched_hit = true;
-      p_world = cam_pos + ray_dir_world * (hit.t * world_radius);
-      let u0 = vec2f(dot(hit.p_n, b0.right) * 0.5 + 0.5, 0.5 - dot(hit.p_n, b0.up) * 0.5);
-      let u1 = vec2f(dot(hit.p_n, b1.right) * 0.5 + 0.5, 0.5 - dot(hit.p_n, b1.up) * 0.5);
-      let u2 = vec2f(dot(hit.p_n, b2.right) * 0.5 + 0.5, 0.5 - dot(hit.p_n, b2.up) * 0.5);
+      p_world = hit_world;
+      let u0 = vec2f(dot(p_n, b0.right) * 0.5 + 0.5, 0.5 - dot(p_n, b0.up) * 0.5);
+      let u1 = vec2f(dot(p_n, b1.right) * 0.5 + 0.5, 0.5 - dot(p_n, b1.up) * 0.5);
+      let u2 = vec2f(dot(p_n, b2.right) * 0.5 + 0.5, 0.5 - dot(p_n, b2.up) * 0.5);
       uv0_p = impostor_atlas_uv(f0, u0, grid_n, cell_res, mip_lod);
       uv1_p = impostor_atlas_uv(f1, u1, grid_n, cell_res, mip_lod);
       uv2_p = impostor_atlas_uv(f2, u2, grid_n, cell_res, mip_lod);
     }
   }
 
-  var a0 = vec4f(0.0);
-  var a1 = vec4f(0.0);
-  var a2 = vec4f(0.0);
-  var nd0 = vec4f(0.5, 1.0, 0.5, 0.5);
-  var nd1 = vec4f(0.5, 1.0, 0.5, 0.5);
-  var nd2 = vec4f(0.5, 1.0, 0.5, 0.5);
-  var o0 = vec4f(1.0, 0.7, 0.0, 0.0);
-  var o1 = vec4f(1.0, 0.7, 0.0, 0.0);
-  var o2 = vec4f(1.0, 0.7, 0.0, 0.0);
-  var v0 = vec4f(1.0, 1.0, 1.0, 0.5);
-  var v1 = vec4f(1.0, 1.0, 1.0, 0.5);
-  var v2 = vec4f(1.0, 1.0, 1.0, 0.5);
-  if (w.x > 0.01) {
-    a0 = textureSampleLevel(impostor_albedo_alpha, impostor_sampler, uv0_p, layer_i32, mip_lod);
-    nd0 = textureSampleLevel(impostor_normal_depth, impostor_sampler, uv0_p, layer_i32, mip_lod);
-    o0 = textureSampleLevel(impostor_orm_sss, impostor_sampler, uv0_p, layer_i32, mip_lod);
-    v0 = textureSampleLevel(impostor_canopy_vis, impostor_sampler, uv0_p, layer_i32, mip_lod);
-  }
-  if (w.y > 0.01) {
-    a1 = textureSampleLevel(impostor_albedo_alpha, impostor_sampler, uv1_p, layer_i32, mip_lod);
-    nd1 = textureSampleLevel(impostor_normal_depth, impostor_sampler, uv1_p, layer_i32, mip_lod);
-    o1 = textureSampleLevel(impostor_orm_sss, impostor_sampler, uv1_p, layer_i32, mip_lod);
-    v1 = textureSampleLevel(impostor_canopy_vis, impostor_sampler, uv1_p, layer_i32, mip_lod);
-  }
-  if (w.z > 0.01) {
-    a2 = textureSampleLevel(impostor_albedo_alpha, impostor_sampler, uv2_p, layer_i32, mip_lod);
-    nd2 = textureSampleLevel(impostor_normal_depth, impostor_sampler, uv2_p, layer_i32, mip_lod);
-    o2 = textureSampleLevel(impostor_orm_sss, impostor_sampler, uv2_p, layer_i32, mip_lod);
-    v2 = textureSampleLevel(impostor_canopy_vis, impostor_sampler, uv2_p, layer_i32, mip_lod);
-  }
-  let cw = vec3f(w.x * max(a0.a, 1e-4), w.y * max(a1.a, 1e-4), w.z * max(a2.a, 1e-4));
-  let bw = cw / max(cw.x + cw.y + cw.z, 1e-5);
+  var srgb_alb = vec3f(0.0);
+  var obj_n_raw = vec3f(0.0, 1.0, 0.0);
+  var depth_norm = 0.5;
+  var orm = vec4f(1.0, 0.7, 0.0, 0.0);
+  var canopy_vis = vec4f(1.0, 1.0, 1.0, 0.5);
 
-  let srgb_alb = a0.rgb * bw.x + a1.rgb * bw.y + a2.rgb * bw.z;
+  if (mip_lod >= 2.2) {
+    // Distant impostor (< 28 px): match Scope 329 dominant-frame 1x lookup (4 taps instead of 12).
+    var dom_uv_p = uv0_p;
+    if (w.y >= w.x && w.y >= w.z) {
+      dom_uv_p = uv1_p;
+    } else if (w.z >= w.x && w.z >= w.y) {
+      dom_uv_p = uv2_p;
+    }
+    let a_dom = textureSampleLevel(impostor_albedo_alpha, impostor_sampler, dom_uv_p, layer_i32, mip_lod);
+    let nd_dom = textureSampleLevel(impostor_normal_depth, impostor_sampler, dom_uv_p, layer_i32, mip_lod);
+    orm = textureSampleLevel(impostor_orm_sss, impostor_sampler, dom_uv_p, layer_i32, mip_lod);
+    canopy_vis = textureSampleLevel(impostor_canopy_vis, impostor_sampler, dom_uv_p, layer_i32, mip_lod);
+    srgb_alb = a_dom.rgb;
+    obj_n_raw = nd_dom.xyz * 2.0 - vec3f(1.0);
+    depth_norm = saturate(nd_dom.w);
+  } else {
+    var a0 = vec4f(0.0);
+    var a1 = vec4f(0.0);
+    var a2 = vec4f(0.0);
+    var nd0 = vec4f(0.5, 1.0, 0.5, 0.5);
+    var nd1 = vec4f(0.5, 1.0, 0.5, 0.5);
+    var nd2 = vec4f(0.5, 1.0, 0.5, 0.5);
+    var o0 = vec4f(1.0, 0.7, 0.0, 0.0);
+    var o1 = vec4f(1.0, 0.7, 0.0, 0.0);
+    var o2 = vec4f(1.0, 0.7, 0.0, 0.0);
+    var v0 = vec4f(1.0, 1.0, 1.0, 0.5);
+    var v1 = vec4f(1.0, 1.0, 1.0, 0.5);
+    var v2 = vec4f(1.0, 1.0, 1.0, 0.5);
+    if (w.x > 0.01) {
+      a0 = textureSampleLevel(impostor_albedo_alpha, impostor_sampler, uv0_p, layer_i32, mip_lod);
+      nd0 = textureSampleLevel(impostor_normal_depth, impostor_sampler, uv0_p, layer_i32, mip_lod);
+      o0 = textureSampleLevel(impostor_orm_sss, impostor_sampler, uv0_p, layer_i32, mip_lod);
+      v0 = textureSampleLevel(impostor_canopy_vis, impostor_sampler, uv0_p, layer_i32, mip_lod);
+    }
+    if (w.y > 0.01) {
+      a1 = textureSampleLevel(impostor_albedo_alpha, impostor_sampler, uv1_p, layer_i32, mip_lod);
+      nd1 = textureSampleLevel(impostor_normal_depth, impostor_sampler, uv1_p, layer_i32, mip_lod);
+      o1 = textureSampleLevel(impostor_orm_sss, impostor_sampler, uv1_p, layer_i32, mip_lod);
+      v1 = textureSampleLevel(impostor_canopy_vis, impostor_sampler, uv1_p, layer_i32, mip_lod);
+    }
+    if (w.z > 0.01) {
+      a2 = textureSampleLevel(impostor_albedo_alpha, impostor_sampler, uv2_p, layer_i32, mip_lod);
+      nd2 = textureSampleLevel(impostor_normal_depth, impostor_sampler, uv2_p, layer_i32, mip_lod);
+      o2 = textureSampleLevel(impostor_orm_sss, impostor_sampler, uv2_p, layer_i32, mip_lod);
+      v2 = textureSampleLevel(impostor_canopy_vis, impostor_sampler, uv2_p, layer_i32, mip_lod);
+    }
+    let cw = vec3f(w.x * max(a0.a, 1e-4), w.y * max(a1.a, 1e-4), w.z * max(a2.a, 1e-4));
+    let bw = cw / max(cw.x + cw.y + cw.z, 1e-5);
+
+    srgb_alb = a0.rgb * bw.x + a1.rgb * bw.y + a2.rgb * bw.z;
+    obj_n_raw =
+      (nd0.xyz * 2.0 - vec3f(1.0)) * bw.x +
+      (nd1.xyz * 2.0 - vec3f(1.0)) * bw.y +
+      (nd2.xyz * 2.0 - vec3f(1.0)) * bw.z;
+    depth_norm = saturate(nd0.w * bw.x + nd1.w * bw.y + nd2.w * bw.z);
+    orm = o0 * bw.x + o1 * bw.y + o2 * bw.z;
+    canopy_vis = v0 * bw.x + v1 * bw.y + v2 * bw.z;
+  }
+
   var albedo = pow(max(srgb_alb, vec3f(0.0)), vec3f(2.2));
-  let obj_n_raw =
-    (nd0.xyz * 2.0 - vec3f(1.0)) * bw.x +
-    (nd1.xyz * 2.0 - vec3f(1.0)) * bw.y +
-    (nd2.xyz * 2.0 - vec3f(1.0)) * bw.z;
   let obj_n_len = length(obj_n_raw);
   let obj_normal = select(vec3f(0.0, 1.0, 0.0), obj_n_raw / obj_n_len, obj_n_len > 1e-4);
-  let depth_norm = saturate(nd0.w * bw.x + nd1.w * bw.y + nd2.w * bw.z);
-  let orm = o0 * bw.x + o1 * bw.y + o2 * bw.z;
-  let canopy_vis = v0 * bw.x + v1 * bw.y + v2 * bw.z;
 
   let world_normal = normalize(r_mat * obj_normal);
   let view_dir = -ray_dir_world;

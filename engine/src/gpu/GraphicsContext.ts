@@ -282,6 +282,28 @@ export class GraphicsContext {
     return this.textureResidencyValue;
   }
 
+  /** Pinned Spark kernel source supplied to RendererConfig, if any. */
+  get image_kernel_source(): ImageKernelSource | undefined {
+    return this.imageKernelSource;
+  }
+
+  /** True when GPU Spark `bc7-rgba` encoding is legally & hardware-supported on this device. */
+  get can_encode_bc7_rgba(): boolean {
+    if (!this.imageKernelSource) {
+      return false;
+    }
+    if (!this.device.features.has("texture-compression-bc")) {
+      return false;
+    }
+    const limits = this.device.limits;
+    return (
+      limits.maxComputeInvocationsPerWorkgroup >= 128 &&
+      limits.maxComputeWorkgroupSizeX >= 16 &&
+      limits.maxComputeWorkgroupSizeY >= 8 &&
+      limits.maxComputeWorkgroupStorageSize >= 5184
+    );
+  }
+
   prepareImageTranscoder(): Promise<ImageTextureTranscoder> {
     if (!this.imageKernelSource) {
       return Promise.reject(

@@ -64,11 +64,23 @@ function mipLevelCount(size: number, cellSize: number): number {
   return mips;
 }
 
-function textureArrayBytes(size: number, layers: number, mips: number, bpp: number): number {
+export type OctahedralImpostorAtlasFormat = "rgba8unorm" | "bc7-rgba-unorm";
+
+function textureArrayBytes(
+  size: number,
+  layers: number,
+  mips: number,
+  format: OctahedralImpostorAtlasFormat
+): number {
   let perLayer = 0;
   let dim = size;
   for (let m = 0; m < mips; m++) {
-    perLayer += dim * dim * bpp;
+    if (format === "bc7-rgba-unorm") {
+      const blocks = Math.ceil(dim / 4);
+      perLayer += blocks * blocks * 16;
+    } else {
+      perLayer += dim * dim * 4;
+    }
     dim = Math.max(1, dim >> 1);
   }
   return perLayer * layers;
@@ -87,6 +99,7 @@ export class OctahedralImpostorAtlas {
   private gridSize = 8;
   private cellSize = 128;
   private mipCount = 7;
+  private format: OctahedralImpostorAtlasFormat = "rgba8unorm";
   private layerCapacity = 0;
   private readonly layers: OctahedralImpostorHandle[] = [];
   private albedoAlphaTex: GPUTexture | undefined;
@@ -139,6 +152,10 @@ export class OctahedralImpostorAtlas {
     return this.mipCount;
   }
 
+  get textureFormat(): OctahedralImpostorAtlasFormat {
+    return this.format;
+  }
+
   /** Packed Group 1 @binding(25) 3D Volumetric Canopy AO buffer for NativeSurface, or null when empty. */
   get canopyVolumeBuffer(): GPUBuffer | null {
     if (this.destroyed || this.layers.length === 0 || this.canopyVoxelStore === undefined) {
@@ -154,7 +171,7 @@ export class OctahedralImpostorAtlas {
     if (!this.albedoAlphaTex) {
       return 0;
     }
-    const texBytes = textureArrayBytes(this.atlasSize, this.layerCapacity, this.mipCount, 4) * 4;
+    const texBytes = textureArrayBytes(this.atlasSize, this.layerCapacity, this.mipCount, this.format) * 4;
     const metaBytes = Math.max(1, this.layerCapacity) * IMPOSTOR_META_STRIDE;
     const mapBytes = Math.max(16, this.geometryToLayerCapacity * 4);
     const voxelStoreBytes = this.layerCapacity * CANOPY_VOLUME_BYTES_PER_LAYER;
@@ -168,7 +185,8 @@ export class OctahedralImpostorAtlas {
   ensureLayerCapacity(
     requiredLayers: number,
     gridSize = this.gridSize,
-    cellSize = this.cellSize
+    cellSize = this.cellSize,
+    preferredFormat?: OctahedralImpostorAtlasFormat
   ): {
     readonly albedoAlpha: GPUTexture;
     readonly normalDepth: GPUTexture;
@@ -177,6 +195,7 @@ export class OctahedralImpostorAtlas {
     readonly canopyVoxelStore: GPUBuffer;
     readonly atlasSize: number;
     readonly mipCount: number;
+    readonly format: OctahedralImpostorAtlasFormat;
   } {
     if (this.destroyed) {
       throw new Error("OctahedralImpostorAtlas is destroyed");
@@ -204,6 +223,7 @@ export class OctahedralImpostorAtlas {
       this.cellSize = cellSize;
       this.atlasSize = requestedSize;
       this.mipCount = mipLevelCount(this.atlasSize, this.cellSize);
+      this.format = preferredFormat ?? "rgba8unorm";
       this.allocateArrays(Math.max(4, requiredLayers));
     } else if (requestedSize !== this.atlasSize || gridSize !== this.gridSize) {
       throw new RangeError(
@@ -224,7 +244,8 @@ export class OctahedralImpostorAtlas {
       canopyVis: this.canopyVisTex!,
       canopyVoxelStore: this.canopyVoxelStore!,
       atlasSize: this.atlasSize,
-      mipCount: this.mipCount
+      mipCount: this.mipCount,
+      format: this.format
     };
   }
 
@@ -268,6 +289,7 @@ export class OctahedralImpostorAtlas {
     readonly canopyVoxelStore: GPUBuffer;
     readonly atlasSize: number;
     readonly mipCount: number;
+    readonly format: OctahedralImpostorAtlasFormat;
   } | null {
     if (
       this.destroyed ||
@@ -286,7 +308,8 @@ export class OctahedralImpostorAtlas {
       canopyVis: this.canopyVisTex,
       canopyVoxelStore: this.canopyVoxelStore,
       atlasSize: this.atlasSize,
-      mipCount: this.mipCount
+      mipCount: this.mipCount,
+      format: this.format
     };
   }
 
@@ -511,10 +534,10 @@ export class OctahedralImpostorAtlas {
       label,
       size: [this.atlasSize, this.atlasSize, layers],
       mipLevelCount: this.mipCount,
-      format: "rgba8unorm",
+      format: this.format,
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC
     });
-    const bytes = textureArrayBytes(this.atlasSize, layers, this.mipCount, 4);
+    const bytes = textureArrayBytes(this.atlasSize, layers, this.mipCount, this.format);
     this.handles.push(
       this.accounting.created(
         {

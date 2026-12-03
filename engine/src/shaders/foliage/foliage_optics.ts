@@ -149,26 +149,28 @@ fn foliage_instance_tint(seed: u32) -> vec3f {
   return tint;
 }
 
-fn foliage_hash31(p_in: vec3i) -> f32 {
+fn foliage_hash32_pair(p_in: vec3i) -> vec2f {
   let ux = bitcast<u32>(p_in.x);
   let uy = bitcast<u32>(p_in.y);
   let uz = bitcast<u32>(p_in.z);
-  let h = (ux * 374761393u) ^ (uy * 668265263u) ^ (uz * 2147483647u);
-  return foliage_rnd01(h);
+  let h = foliage_pcg((ux * 374761393u) ^ (uy * 668265263u) ^ (uz * 2147483647u));
+  let lo = f32(h & 0xffffu) * (1.0 / 65535.0);
+  let hi = f32((h >> 16u) & 0xffffu) * (1.0 / 65535.0);
+  return vec2f(lo, hi);
 }
 
-fn foliage_value_noise_3d(p: vec3f) -> f32 {
+fn foliage_value_noise_3d_pair(p: vec3f) -> vec2f {
   let i = vec3i(floor(p));
   let f = fract(p);
   let u = f * f * (vec3f(3.0) - 2.0 * f);
-  let n000 = foliage_hash31(i + vec3i(0, 0, 0));
-  let n100 = foliage_hash31(i + vec3i(1, 0, 0));
-  let n010 = foliage_hash31(i + vec3i(0, 1, 0));
-  let n110 = foliage_hash31(i + vec3i(1, 1, 0));
-  let n001 = foliage_hash31(i + vec3i(0, 0, 1));
-  let n101 = foliage_hash31(i + vec3i(1, 0, 1));
-  let n011 = foliage_hash31(i + vec3i(0, 1, 1));
-  let n111 = foliage_hash31(i + vec3i(1, 1, 1));
+  let n000 = foliage_hash32_pair(i + vec3i(0, 0, 0));
+  let n100 = foliage_hash32_pair(i + vec3i(1, 0, 0));
+  let n010 = foliage_hash32_pair(i + vec3i(0, 1, 0));
+  let n110 = foliage_hash32_pair(i + vec3i(1, 1, 0));
+  let n001 = foliage_hash32_pair(i + vec3i(0, 0, 1));
+  let n101 = foliage_hash32_pair(i + vec3i(1, 0, 1));
+  let n011 = foliage_hash32_pair(i + vec3i(0, 1, 1));
+  let n111 = foliage_hash32_pair(i + vec3i(1, 1, 1));
   let nx00 = mix(n000, n100, u.x);
   let nx10 = mix(n010, n110, u.x);
   let nx01 = mix(n001, n101, u.x);
@@ -179,11 +181,11 @@ fn foliage_value_noise_3d(p: vec3f) -> f32 {
 }
 
 // Per-leaf / twig-cluster micro-variation in prototype object space (sway-locked, 0 swimming).
+// R4: extracts both warm/cool hue and luma from a single dual-channel 3D lattice pass (4x less ALU).
 fn foliage_leaf_micro_tint(obj_pos: vec3f) -> vec3f {
-  let h1 = foliage_value_noise_3d(obj_pos * 2.8 + vec3f(11.3, 4.7, -8.1));
-  let h2 = foliage_value_noise_3d(obj_pos * 4.5 + vec3f(-5.2, 17.9, 13.4));
-  let warm_cool = mix(vec3f(1.07, 1.01, 0.87), vec3f(0.93, 1.00, 1.08), h1);
-  let luma = mix(0.89, 1.12, h2);
+  let h = foliage_value_noise_3d_pair(obj_pos * 3.4 + vec3f(11.3, 4.7, -8.1));
+  let warm_cool = mix(vec3f(1.07, 1.01, 0.87), vec3f(0.93, 1.00, 1.08), h.x);
+  let luma = mix(0.89, 1.12, h.y);
   return warm_cool * luma;
 }
 
@@ -239,23 +241,45 @@ struct NativeCanopySample {
   valid: f32,
 }
 
-fn native_canopy_read_voxel(voxel_base: u32, ix: u32, iy: u32, iz: u32, grid_dim: u32) -> vec2f {
-  let linear_idx = (iz * grid_dim + iy) * grid_dim + ix;
-  let word_idx = voxel_base + (linear_idx >> 1u);
-  if (word_idx >= arrayLength(&canopy_volume_packed)) {
-    return vec2f(1.0, 1.0);
-  }
-  let word = canopy_volume_packed[word_idx];
-  let pair = select(word & 0xffffu, word >> 16u, (linear_idx & 1u) != 0u);
+fn native_canopy_unpack_half(pair: u32) -> vec2f {
   let ao = f32(pair & 0xffu) * (1.0 / 255.0);
   let sky = f32((pair >> 8u) & 0xffu) * (1.0 / 255.0);
   return vec2f(ao, sky);
 }
 
+// R4: Fused X-pair voxel fetch. Two adjacent X voxels (2k, 2k+1) share one u32 word,
+// halving storage reads whenever x0 is even (or x0 == x1) with 0 extra sampled textures.
+fn native_canopy_read_x_lerp(
+  voxel_base: u32,
+  x0: u32,
+  x1: u32,
+  iy: u32,
+  iz: u32,
+  grid_dim: u32,
+  fx: f32
+) -> vec2f {
+  let row_base = (iz * grid_dim + iy) * grid_dim;
+  let w0 = voxel_base + ((row_base + x0) >> 1u);
+  let word0 = canopy_volume_packed[w0];
+  if ((x0 & 1u) == 0u) {
+    let v0 = native_canopy_unpack_half(word0 & 0xffffu);
+    let v1 = select(native_canopy_unpack_half(word0 >> 16u), v0, x1 == x0);
+    return mix(v0, v1, fx);
+  }
+  let v0 = native_canopy_unpack_half(word0 >> 16u);
+  if (x1 == x0) {
+    return v0;
+  }
+  let word1 = canopy_volume_packed[w0 + 1u];
+  let v1 = native_canopy_unpack_half(word1 & 0xffffu);
+  return mix(v0, v1, fx);
+}
+
 // Trilinear lookup into the 64-ray baked 16^3 volumetric canopy occlusion grid.
 fn native_sample_canopy_volume(geom_idx: u32, obj_pos: vec3f) -> NativeCanopySample {
   var result = NativeCanopySample(1.0, 1.0, 0.0);
-  if (arrayLength(&canopy_volume_packed) < ${CANOPY_VOLUME_HEADER_WORDS}u) {
+  let total_words = arrayLength(&canopy_volume_packed);
+  if (total_words < ${CANOPY_VOLUME_HEADER_WORDS}u) {
     return result;
   }
   let layer_count = canopy_volume_packed[0u];
@@ -268,7 +292,7 @@ fn native_sample_canopy_volume(geom_idx: u32, obj_pos: vec3f) -> NativeCanopySam
     return result;
   }
   let map_word_idx = ${CANOPY_VOLUME_HEADER_WORDS}u + geom_idx;
-  if (map_word_idx >= arrayLength(&canopy_volume_packed)) {
+  if (map_word_idx >= total_words) {
     return result;
   }
   let layer_i = bitcast<i32>(canopy_volume_packed[map_word_idx]);
@@ -277,7 +301,12 @@ fn native_sample_canopy_volume(geom_idx: u32, obj_pos: vec3f) -> NativeCanopySam
   }
   let layer = u32(layer_i);
   let meta_base = ${CANOPY_VOLUME_HEADER_WORDS}u + geom_map_count + layer * 4u;
-  if (meta_base + 3u >= arrayLength(&canopy_volume_packed)) {
+  if (meta_base + 3u >= total_words) {
+    return result;
+  }
+  let words_per_layer = (grid_dim * grid_dim * grid_dim) >> 1u;
+  let voxel_base = ${CANOPY_VOLUME_HEADER_WORDS}u + geom_map_count + layer_count * 4u + layer * words_per_layer;
+  if (voxel_base + words_per_layer > total_words) {
     return result;
   }
   let sphere_center = vec3f(
@@ -294,22 +323,11 @@ fn native_sample_canopy_volume(geom_idx: u32, obj_pos: vec3f) -> NativeCanopySam
   let p1 = min(p0 + vec3u(1u), vec3u(grid_dim - 1u));
   let fr = coord - vec3f(p0);
 
-  let words_per_layer = (grid_dim * grid_dim * grid_dim) >> 1u;
-  let voxel_base = ${CANOPY_VOLUME_HEADER_WORDS}u + geom_map_count + layer_count * 4u + layer * words_per_layer;
+  let c00 = native_canopy_read_x_lerp(voxel_base, p0.x, p1.x, p0.y, p0.z, grid_dim, fr.x);
+  let c10 = native_canopy_read_x_lerp(voxel_base, p0.x, p1.x, p1.y, p0.z, grid_dim, fr.x);
+  let c01 = native_canopy_read_x_lerp(voxel_base, p0.x, p1.x, p0.y, p1.z, grid_dim, fr.x);
+  let c11 = native_canopy_read_x_lerp(voxel_base, p0.x, p1.x, p1.y, p1.z, grid_dim, fr.x);
 
-  let c000 = native_canopy_read_voxel(voxel_base, p0.x, p0.y, p0.z, grid_dim);
-  let c100 = native_canopy_read_voxel(voxel_base, p1.x, p0.y, p0.z, grid_dim);
-  let c010 = native_canopy_read_voxel(voxel_base, p0.x, p1.y, p0.z, grid_dim);
-  let c110 = native_canopy_read_voxel(voxel_base, p1.x, p1.y, p0.z, grid_dim);
-  let c001 = native_canopy_read_voxel(voxel_base, p0.x, p0.y, p1.z, grid_dim);
-  let c101 = native_canopy_read_voxel(voxel_base, p1.x, p0.y, p1.z, grid_dim);
-  let c011 = native_canopy_read_voxel(voxel_base, p0.x, p1.y, p1.z, grid_dim);
-  let c111 = native_canopy_read_voxel(voxel_base, p1.x, p1.y, p1.z, grid_dim);
-
-  let c00 = mix(c000, c100, fr.x);
-  let c10 = mix(c010, c110, fr.x);
-  let c01 = mix(c001, c101, fr.x);
-  let c11 = mix(c011, c111, fr.x);
   let c0 = mix(c00, c10, fr.y);
   let c1 = mix(c01, c11, fr.y);
   let sampled = mix(c0, c1, fr.z);

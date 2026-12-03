@@ -139,11 +139,46 @@ test("P0+P1 WGSL modules emit volumetric depth-shell ray-marching, 64-ray AO, 16
   assert.ok(IMPOSTOR_CANOPY_VOLUME_WGSL.includes("out_voxels"));
   assert.ok(IMPOSTOR_VISIBILITY_RASTER_WGSL.includes("fn impostor_march_sphere"));
 
-  const shadeWgsl = octahedralImpostorShadeWgsl({ physicalSun: true, clouds: false });
+  const shadeWgsl = octahedralImpostorShadeWgsl({
+    vsmFilter: "stable-pcf",
+    temporal: true,
+    physicalSun: true,
+    hasLights: false
+  });
+  assert.ok(shadeWgsl.includes("@group(0) @binding(5) var impostor_depth: texture_depth_2d"));
   assert.ok(shadeWgsl.includes("@group(2) @binding(8) var impostor_canopy_vis"));
-  assert.ok(shadeWgsl.includes("fn impostor_march_sphere"));
+  assert.ok(!shadeWgsl.includes("fn impostor_march_sphere"), "R4: Scope 331 must reconstruct depth without duplicate ray-marching");
+  assert.ok(shadeWgsl.includes("textureLoad(impostor_depth, pixel_i, 0)"));
   assert.ok(shadeWgsl.includes("foliage_spread_ndl"));
   assert.ok(shadeWgsl.includes("foliage_crown_fresnel_sheen"));
+  assert.ok(nativeVolWgsl.includes("fn native_canopy_read_x_lerp"), "R4: Canopy volume must use fused X-pair lookup");
+});
+
+test("R4 OctahedralImpostorAtlas allocates bc7-rgba-unorm at 4x lower VRAM than rgba8unorm", () => {
+  const makeFakeDevice = () => ({
+    limits: { maxTextureDimension2D: 8192, maxTextureArrayLayers: 256 },
+    createTexture: (desc) => ({ ...desc, createView: () => ({}), destroy: () => {} }),
+    createBuffer: (desc) => ({ ...desc, destroy: () => {} }),
+    createSampler: () => ({}),
+    queue: { writeBuffer: () => {}, submit: () => {} }
+  });
+  const accRaw = new ResourceAccounting();
+  const atlasRaw = new OctahedralImpostorAtlas(makeFakeDevice(), accRaw);
+  const rawInfo = atlasRaw.ensureLayerCapacity(12, 8, 128, "rgba8unorm");
+  assert.equal(rawInfo.format, "rgba8unorm");
+
+  const accBc7 = new ResourceAccounting();
+  const atlasBc7 = new OctahedralImpostorAtlas(makeFakeDevice(), accBc7);
+  const bc7Info = atlasBc7.ensureLayerCapacity(12, 8, 128, "bc7-rgba-unorm");
+  assert.equal(bc7Info.format, "bc7-rgba-unorm");
+
+  const rawTexBytes = accRaw.snapshot().owners.OctahedralImpostorAtlas.texture;
+  const bc7TexBytes = accBc7.snapshot().owners.OctahedralImpostorAtlas.texture;
+  assert.equal(rawTexBytes, bc7TexBytes * 4, `Expected exact 4x BC7 VRAM savings (${rawTexBytes} vs ${bc7TexBytes})`);
+  assert.ok(bc7TexBytes < 68 * 1024 * 1024, `12-layer 1024^2 BC7 atlas must stay < 68 MiB, got ${bc7TexBytes}`);
+
+  atlasRaw.destroy();
+  atlasBc7.destroy();
 });
 
 test("P1 OctahedralImpostorAtlas preserves V5 0-byte lazy allocation before first bake (including canopyVis & canopyVolume)", () => {
