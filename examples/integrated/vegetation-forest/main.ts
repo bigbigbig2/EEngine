@@ -1,4 +1,5 @@
 import {
+  type CookedModelImpostorBinding,
   type CoverageMipLevel,
   FirstPersonControls,
   GroundCoverLayer,
@@ -15,6 +16,7 @@ import {
   type Texture
 } from "../../../engine/src/index.ts";
 import { loadCookedScene } from "../../lib/cooked-scene.ts";
+import { AO_DEMO_PRESET } from "../../shared/ao-preset.ts";
 import { ExampleDebugPanel } from "../../shared/debug-panel.ts";
 import { mountDemoDevTools } from "../../shared/devtools-host.ts";
 import { ExampleFramePacing } from "../../shared/frame-pacing.ts";
@@ -37,7 +39,7 @@ interface ForestOfflineMeta {
   };
   readonly foliageMaterialIndices: readonly number[];
   readonly materialNamesByIndex: Readonly<Record<string, string>>;
-  readonly impostorByModel: Readonly<Record<string, number>>;
+  readonly impostorByModel: Readonly<Record<string, CookedModelImpostorBinding>>;
 }
 
 interface PrebakedImpostorMetaLayer {
@@ -115,6 +117,10 @@ interface BakedGroundCoverMeta {
     readonly heightsBytes: number;
     readonly densityOffset: number;
     readonly densityBytes: number;
+    readonly albedoWidth?: number;
+    readonly albedoHeight?: number;
+    readonly albedoOffset?: number;
+    readonly albedoBytes?: number;
   };
   readonly meshes: readonly BakedGroundCoverMeshMeta[];
 }
@@ -334,7 +340,7 @@ let windPlaying = true;
 let windSpeed = 4.5;
 let windGust = 1.3;
 let windTimeSeconds = 0;
-let needleTranslucencyWeight = 0.52;
+let needleTranslucencyWeight = 0.42;
 
 let gcDistanceScale = 1.0;
 let gcDensityScale = 1.0;
@@ -488,6 +494,17 @@ function mountPrebakedGroundCover(gcMeta: BakedGroundCoverMeta, gcBuf: ArrayBuff
   const { terrain } = gcMeta;
   const hfHeights = new Float32Array(gcBuf, terrain.heightsOffset, terrain.heightsBytes / 4);
   const densRgba = new Uint8Array(gcBuf, terrain.densityOffset, terrain.densityBytes);
+  const surfaceAlbedo =
+    terrain.albedoOffset !== undefined &&
+    terrain.albedoBytes !== undefined &&
+    terrain.albedoWidth !== undefined &&
+    terrain.albedoHeight !== undefined
+      ? {
+          width: terrain.albedoWidth,
+          height: terrain.albedoHeight,
+          data: new Uint8Array(gcBuf, terrain.albedoOffset, terrain.albedoBytes)
+        }
+      : undefined;
 
   const gcSurface = GroundCoverSurface.fromHeightfield({
     originX: terrain.originX,
@@ -498,6 +515,7 @@ function mountPrebakedGroundCover(gcMeta: BakedGroundCoverMeta, gcBuf: ArrayBuff
     height: terrain.height,
     worldHeights: hfHeights,
     densityMap: { width: terrain.densityWidth, height: terrain.densityHeight, data: densRgba },
+    ...(surfaceAlbedo ? { albedoMap: surfaceAlbedo } : {}),
     flatGroundColor: [0.038, 0.03, 0.016]
   });
   scene.setGroundCoverSurface(gcSurface);
@@ -605,15 +623,15 @@ function mountPrebakedGroundCover(gcMeta: BakedGroundCoverMeta, gcBuf: ArrayBuff
   addMeshSpec("grass_small", "grass", {
     densityChannel: 0, cellSize: 0.38, bladesPerCell: 2, maxDistance: 36, fadeStartDistance: 26,
     scale: 1.72, heightRandomness: 0.34, slopeAlign: 0.35, minDensity: 0.04, seed: 11,
-    roughness: 0.60, sssWeight: 0.72, sssColor: [0.44, 0.64, 0.14],
-    windStrength: 0.62, windFlutter: 0.45, rootAo: 0.38, rootColorBlend: 0.18, rootNormalBlend: 0.28,
+    roughness: 0.72, sssWeight: 0.72, sssColor: [0.44, 0.64, 0.14],
+    windStrength: 0.62, windFlutter: 0.45, rootAo: 0.34, rootColorBlend: 0.28, rootNormalBlend: 0.32,
     baseTint: [0.78, 0.86, 0.58]
   });
   addMeshSpec("grass_mid", "grass", {
     densityChannel: 0, cellSize: 0.46, bladesPerCell: 1, maxDistance: 32, fadeStartDistance: 24,
     scale: 1.72, heightRandomness: 0.36, slopeAlign: 0.35, minDensity: 0.05, seed: 107,
-    roughness: 0.60, sssWeight: 0.72, sssColor: [0.44, 0.64, 0.14],
-    windStrength: 0.68, windFlutter: 0.48, rootAo: 0.38, rootColorBlend: 0.18, rootNormalBlend: 0.28,
+    roughness: 0.72, sssWeight: 0.72, sssColor: [0.44, 0.64, 0.14],
+    windStrength: 0.68, windFlutter: 0.48, rootAo: 0.34, rootColorBlend: 0.28, rootNormalBlend: 0.32,
     baseTint: [0.78, 0.86, 0.58]
   });
 
@@ -621,15 +639,15 @@ function mountPrebakedGroundCover(gcMeta: BakedGroundCoverMeta, gcBuf: ArrayBuff
   addMeshSpec("fern_b", "fern", {
     densityChannel: 1, cellSize: 0.42, bladesPerCell: 2, maxDistance: 42, fadeStartDistance: 30,
     scale: 2.35, heightRandomness: 0.36, slopeAlign: 0.28, minDensity: 0.06, seed: 211,
-    roughness: 0.56, sssWeight: 0.80, sssColor: [0.42, 0.70, 0.14],
-    windStrength: 0.50, windFlutter: 0.38, rootAo: 0.34, rootColorBlend: 0.14, rootNormalBlend: 0.22,
+    roughness: 0.70, sssWeight: 0.76, sssColor: [0.42, 0.70, 0.14],
+    windStrength: 0.50, windFlutter: 0.38, rootAo: 0.30, rootColorBlend: 0.24, rootNormalBlend: 0.26,
     baseTint: [0.76, 0.86, 0.62]
   });
   addMeshSpec("fern_a", "fern", {
     densityChannel: 1, cellSize: 0.46, bladesPerCell: 2, maxDistance: 38, fadeStartDistance: 28,
     scale: 2.25, heightRandomness: 0.36, slopeAlign: 0.28, minDensity: 0.08, seed: 317,
-    roughness: 0.56, sssWeight: 0.80, sssColor: [0.42, 0.70, 0.14],
-    windStrength: 0.50, windFlutter: 0.38, rootAo: 0.34, rootColorBlend: 0.14, rootNormalBlend: 0.22,
+    roughness: 0.70, sssWeight: 0.76, sssColor: [0.42, 0.70, 0.14],
+    windStrength: 0.50, windFlutter: 0.38, rootAo: 0.30, rootColorBlend: 0.24, rootNormalBlend: 0.26,
     baseTint: [0.76, 0.86, 0.62]
   });
 
@@ -637,15 +655,15 @@ function mountPrebakedGroundCover(gcMeta: BakedGroundCoverMeta, gcBuf: ArrayBuff
   addMeshSpec("moss_01", "moss", {
     densityChannel: 2, cellSize: 0.28, bladesPerCell: 1, maxDistance: 30, fadeStartDistance: 21,
     scale: 1.72, heightRandomness: 0.36, slopeAlign: 0.92, minDensity: 0.06, seed: 421,
-    roughness: 0.82, sssWeight: 0.38, sssColor: [0.32, 0.58, 0.10],
-    windStrength: 0.0, windFlutter: 0.0, rootAo: 0.45, rootColorBlend: 0.15, rootNormalBlend: 0.48,
+    roughness: 0.86, sssWeight: 0.34, sssColor: [0.32, 0.58, 0.10],
+    windStrength: 0.0, windFlutter: 0.0, rootAo: 0.42, rootColorBlend: 0.26, rootNormalBlend: 0.52,
     baseTint: [0.68, 0.80, 0.48]
   });
   addMeshSpec("moss_03", "moss", {
     densityChannel: 2, cellSize: 0.32, bladesPerCell: 1, maxDistance: 28, fadeStartDistance: 19,
     scale: 1.72, heightRandomness: 0.36, slopeAlign: 0.92, minDensity: 0.08, seed: 523,
-    roughness: 0.82, sssWeight: 0.38, sssColor: [0.32, 0.58, 0.10],
-    windStrength: 0.0, windFlutter: 0.0, rootAo: 0.45, rootColorBlend: 0.15, rootNormalBlend: 0.48,
+    roughness: 0.86, sssWeight: 0.34, sssColor: [0.32, 0.58, 0.10],
+    windStrength: 0.0, windFlutter: 0.0, rootAo: 0.42, rootColorBlend: 0.26, rootNormalBlend: 0.52,
     baseTint: [0.68, 0.80, 0.48]
   });
 
@@ -653,15 +671,15 @@ function mountPrebakedGroundCover(gcMeta: BakedGroundCoverMeta, gcBuf: ArrayBuff
   addMeshSpec("pine_cover", "litter", {
     densityChannel: 3, cellSize: 0.38, bladesPerCell: 1, maxDistance: 26, fadeStartDistance: 18,
     scale: 1.65, heightRandomness: 0.35, slopeAlign: 0.95, minDensity: 0.09, seed: 631,
-    roughness: 0.88, sssWeight: 0.08, sssColor: [0.30, 0.22, 0.12],
-    windStrength: 0.0, windFlutter: 0.0, rootAo: 0.52, rootColorBlend: 0.20, rootNormalBlend: 0.65,
+    roughness: 0.90, sssWeight: 0.06, sssColor: [0.30, 0.22, 0.12],
+    windStrength: 0.0, windFlutter: 0.0, rootAo: 0.48, rootColorBlend: 0.26, rootNormalBlend: 0.65,
     baseTint: [1.15, 1.05, 0.92]
   });
   addMeshSpec("dry_branches", "litter", {
     densityChannel: 3, cellSize: 1.45, bladesPerCell: 1, maxDistance: 36, fadeStartDistance: 26,
     scale: 0.62, heightRandomness: 0.42, slopeAlign: 0.88, minDensity: 0.14, seed: 739,
-    roughness: 0.88, sssWeight: 0.0, sssColor: [0.20, 0.15, 0.10],
-    windStrength: 0.0, windFlutter: 0.0, rootAo: 0.55, rootColorBlend: 0.12, rootNormalBlend: 0.35
+    roughness: 0.90, sssWeight: 0.0, sssColor: [0.20, 0.15, 0.10],
+    windStrength: 0.0, windFlutter: 0.0, rootAo: 0.52, rootColorBlend: 0.16, rootNormalBlend: 0.35
   });
 }
 
@@ -878,15 +896,15 @@ function setupPanel(): void {
     options: { min: 0.5, max: 1.8, step: 0.05 }
   });
 
-  // 几何与可见性：M2 Impostor
-  const impFolder = panel.group("几何与可见性", "M2 远景 Impostor", false);
+  // 几何与可见性：M2 Impostor + 远距碎石剔除
+  const impFolder = panel.group("几何与可见性", "M2 远景 Impostor · 细节剔除", false);
   panel.bind(impFolder, {
     label: "切换像素阈值",
     read: () => scene.impostorSwitchPixels,
     write: (v) => {
       scene.impostorSwitchPixels = v;
     },
-    options: { min: 0, max: 400, step: 5 }
+    options: { min: 0, max: 520, step: 10 }
   });
   panel.bind(impFolder, {
     label: "滞回比例",
@@ -896,9 +914,24 @@ function setupPanel(): void {
     },
     options: { min: 0, max: 0.4, step: 0.02 }
   });
+  panel.bind(impFolder, {
+    label: "碎石剔除 (px)",
+    read: () => scene.minInstancePixels,
+    write: (v) => {
+      scene.minInstancePixels = v;
+    },
+    options: { min: 0, max: 16, step: 0.5 }
+  });
 
-  // 渲染效果：M3 Bend SSS + M4 VSM 静动分离
-  const fxFolder = panel.group("渲染效果", "M3 Bend SSS · M4 VSM", true);
+  // 渲染效果：XeGTAO + M3 Bend SSS + M4 VSM 静动分离
+  const fxFolder = panel.group("渲染效果", "XeGTAO · Bend SSS · VSM", true);
+  panel.bind(fxFolder, {
+    label: "XeGTAO 环境遮蔽",
+    read: () => renderer?.ambientOcclusionSettings.enabled ?? true,
+    write: (v) => {
+      renderer?.setAmbientOcclusionSettings({ enabled: v });
+    }
+  });
   panel.bind(fxFolder, {
     label: "Bend SSS 接触影",
     read: () => getContactShadowMode(),
@@ -996,12 +1029,29 @@ function setupPanel(): void {
   });
   panel.bind(outFolder, {
     label: "FSR3 / TAA",
-    read: () => renderer?.fsr3_enabled ?? false,
+    read: () => renderer?.fsr3_enabled ?? true,
     write: (v) => {
       if (!renderer) return;
       renderer.fsr3_enabled = v;
       renderer.temporal_jitter_enabled = v;
       renderer.invalidateTemporalHistory();
+    }
+  });
+  panel.bind(outFolder, {
+    label: "渲染缩放 (FSR3)",
+    read: () => String(renderer?.resolutionEvidence().renderScale ?? 0.77),
+    write: (v) => {
+      const s = Number(v);
+      if (renderer && Number.isFinite(s) && s > 0 && s <= 1) {
+        renderer.setResolutionScale(s);
+      }
+    },
+    options: {
+      options: {
+        "FSR3 画质 (0.77)": "0.77",
+        "原生 AA (1.0)": "1",
+        "FSR3 平衡 (0.67)": "0.67"
+      }
     }
   });
   panel.bind(outFolder, {
@@ -1073,10 +1123,15 @@ async function start(): Promise<void> {
 
   const initialWpo = Number(query.get("wpo") ?? "0");
   const wpoDisableDistance = Number.isFinite(initialWpo) && initialWpo >= 0 && initialWpo <= 512 ? initialWpo : 0;
+  const rawScale = Number(query.get("scale") ?? "0.77");
+  const initialRenderScale = Number.isFinite(rawScale) && rawScale > 0.4 && rawScale <= 1 ? rawScale : 0.77;
+  const initialFsr3 = query.get("fsr3") !== "0";
+  const initialAo = query.get("ao") !== "0";
 
   renderer = new Renderer({
     autoExposure: false,
     fixedExposure,
+    renderScale: initialRenderScale,
     enableVsm: true,
     imageTextureKernels: await exampleImageKernels(),
     enablePhysicalEnvironment: true,
@@ -1084,7 +1139,12 @@ async function start(): Promise<void> {
       maxResidentBytes: 256 * 1024 * 1024,
       maxUploadBytes: 64 * 1024 * 1024
     },
-    ambientOcclusion: { enabled: false },
+    ambientOcclusion: {
+      ...AO_DEMO_PRESET,
+      enabled: initialAo,
+      strength: 1.0,
+      radiusMeters: 1.2
+    },
     screenSpaceReflections: { enabled: true },
     globalIllumination: { enabled: false }
   });
@@ -1099,12 +1159,13 @@ async function start(): Promise<void> {
 
   updateViewportSize();
   renderer.setToneMapping("aces");
-  renderer.fsr3_enabled = false;
-  renderer.temporal_jitter_enabled = false;
+  renderer.fsr3_enabled = initialFsr3;
+  renderer.temporal_jitter_enabled = initialFsr3;
   renderer.bloom_enabled = false;
   renderer.setVsmSettings({
-    dirtyPageBudget: 32,
-    shadowLodErrorTexels: 2.5,
+    dirtyPageBudget: 48,
+    shadowLodErrorTexels: 3.5,
+    clipSelectionBias: 1.5,
     wpoDisableDistance,
     separateStaticDynamicCache: true
   });
@@ -1114,7 +1175,7 @@ async function start(): Promise<void> {
   // 1) Parallel fetch of offline metadata, pre-baked Impostors, pre-baked Channel B GroundCover, and sky HDR
   const offlineAssets = await loader.task(
     "assets",
-    "拉取离线烘焙元数据、46 树种 Impostor 图集与通道 B 地被包",
+    "拉取离线烘焙元数据、23 树种整树 Impostor 图集与通道 B 地被包",
     async () => {
       const fetchJson = async <T>(file: string): Promise<T> => {
         const res = await fetch(new URL(file, COOKED_BASE), { signal: abort.signal });
@@ -1161,8 +1222,8 @@ async function start(): Promise<void> {
   setWeather(initialWeather in WEATHER_PRESETS ? initialWeather : "evening");
   setViewpoint(VIEWPOINTS.some((v) => v.id === initialCamera) ? initialCamera : "dense-forest");
 
-  // 2) Upload offline pre-baked 46 Octahedral Impostor mip-0 planes & build GPU mipmaps (~2 ms)
-  await loader.task("materials", "上传 46 树种预烘焙半八面体 Impostor 图集并配置通道 B 地被", () => {
+  // 2) Upload offline pre-baked 23 unified whole-tree Octahedral Impostor mip-0 planes & build GPU mipmaps (~2 ms)
+  await loader.task("materials", "上传 23 树种整树预烘焙半八面体 Impostor 图集并配置通道 B 地被", () => {
     const tImp0 = performance.now();
     const layers: PrebakedOctahedralImpostorLayer[] = impostorMeta.layers.map((l) => ({
       center: l.center,
@@ -1189,16 +1250,17 @@ async function start(): Promise<void> {
     mountPrebakedGroundCover(gcMeta, gcBuf);
     groundCoverSetupMs = performance.now() - tGc0;
 
-    scene.impostorSwitchPixels = 160;
+    scene.impostorSwitchPixels = 260;
+    scene.minInstancePixels = 5.0;
     scene.contactShadows.enabled = "auto";
     applyWind();
   });
   if (closed) return;
 
-  // 3) Attach immutable offline-cooked AssetRelease (OEGPACK V5 + VT BC7/BC5/R8 + NVTT alpha coverage)
+  // 3) Attach immutable offline-cooked AssetRelease (OEGPACK V5 + Resident BC7/BC5/R8)
   const foliageMatSet = new Set<number>(forestMeta.foliageMaterialIndices);
-  const impostorByModel = new Map<number, number>(
-    Object.entries(forestMeta.impostorByModel).map(([modelIdx, layerIdx]) => [Number(modelIdx), layerIdx])
+  const impostorByModel = new Map<number, CookedModelImpostorBinding>(
+    Object.entries(forestMeta.impostorByModel).map(([modelIdx, binding]) => [Number(modelIdx), binding])
   );
 
   cooked = await loadCookedScene(
@@ -1211,7 +1273,7 @@ async function start(): Promise<void> {
     (materials, materialIndex) => {
       if (materialIndex === undefined || !foliageMatSet.has(materialIndex)) return;
       for (const mat of materials) {
-        mat.translucency_color.set(0.38, 0.62, 0.12, 1);
+        mat.translucency_color.set(0.30, 0.52, 0.11, 1);
         mat.translucency_weight = needleTranslucencyWeight;
         mat.subsurface_power = 6.5;
         mat.subsurface_thickness = 0.32;

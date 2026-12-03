@@ -1,4 +1,4 @@
-import { loadAssetRelease } from "../../engine/src/loaders/loadAssetRelease.ts";
+import { loadAssetRelease, type CookedModelImpostorBinding } from "../../engine/src/loaders/loadAssetRelease.ts";
 import type { PerspectiveCamera, Renderer, Scene } from "../../engine/src/index.ts";
 import type { StandardMaterial } from "../../engine/src/material/StandardMaterial.ts";
 import { loadingFor } from "../shared/loading-screen.ts";
@@ -13,7 +13,7 @@ export async function loadCookedScene(
   configureMaterials?: (materials: readonly StandardMaterial[], materialIndex?: number) => void,
   onFraming?: (framing: { center: [number, number, number]; radius: number }) => void,
   camera?: PerspectiveCamera,
-  impostorByModel?: ReadonlyMap<number, number>
+  impostorByModel?: ReadonlyMap<number, CookedModelImpostorBinding>
 ) {
   const started = performance.now();
   phase("Reading immutable asset release");

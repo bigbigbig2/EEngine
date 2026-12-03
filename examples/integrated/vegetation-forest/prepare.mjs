@@ -81,7 +81,18 @@ async function atomicWrite(path, content) {
   await mkdir(dirname(path), { recursive: true });
   const tmp = `${path}.${process.pid}.partial`;
   await writeFile(tmp, content);
-  await rename(tmp, path);
+  try {
+    await rename(tmp, path);
+  } catch (err) {
+    if (err && (err.code === "EPERM" || err.code === "EBUSY")) {
+      // On Windows an active dev server holding a read-only fd blocks rename(2)
+      // while allowing in-place overwrite.
+      await writeFile(path, content);
+      await rm(tmp, { force: true });
+      return;
+    }
+    throw err;
+  }
 }
 
 function runNode(scriptRel, args = []) {
@@ -190,37 +201,56 @@ async function encodeRgbaPng(rgba, width, height) {
     .toBuffer();
 }
 
-/** Synthesize organic multi-scale flowing forest-stream ripples (exact match with main.ts). */
+/**
+ * Synthesize tileable multi-octave domain-warped FBM forest-stream ripples.
+ * Pure value-noise octaves on wrapped integer lattices avoid any periodic sine-grid
+ * or fish-scale pattern at grazing angles and far camera distances.
+ */
 function synthesizeWaterRippleNormalRgba(size = 512) {
+  const hash2 = (ix, iy, seed) => {
+    let n = Math.imul(ix, 374761393) + Math.imul(iy, 668265263) + Math.imul(seed, 1442695041);
+    n = (n ^ (n >>> 13)) >>> 0;
+    n = Math.imul(n, 1274126177) >>> 0;
+    return ((n ^ (n >>> 16)) >>> 0) / 4294967295;
+  };
+  const fade = (t) => t * t * t * (t * (t * 6 - 15) + 10);
+  const tileNoise = (u, v, periodU, periodV, seed) => {
+    const x = (((u % 1) + 1) % 1) * periodU;
+    const y = (((v % 1) + 1) % 1) * periodV;
+    const x0 = Math.floor(x);
+    const y0 = Math.floor(y);
+    const x1 = (x0 + 1) % periodU;
+    const y1 = (y0 + 1) % periodV;
+    const fx = fade(x - x0);
+    const fy = fade(y - y0);
+    const a = hash2(x0, y0, seed);
+    const b = hash2(x1, y0, seed);
+    const c = hash2(x0, y1, seed);
+    const d = hash2(x1, y1, seed);
+    return (a + (b - a) * fx) * (1 - fy) + (c + (d - c) * fx) * fy;
+  };
+  const fbm = (u, v, seedBase) => {
+    // Slightly anisotropic along creek flow direction (v) without grid alignment
+    let sum = 0;
+    sum += tileNoise(u, v, 5, 8, seedBase + 1) * 0.42;
+    sum += tileNoise(u, v, 11, 16, seedBase + 2) * 0.27;
+    sum += tileNoise(u, v, 21, 31, seedBase + 3) * 0.16;
+    sum += tileNoise(u, v, 43, 61, seedBase + 4) * 0.095;
+    sum += tileNoise(u, v, 83, 113, seedBase + 5) * 0.055;
+    return sum;
+  };
   const h = new Float32Array(size * size);
-  const tau = Math.PI * 2;
-  const waves = [
-    [2, 5, 0.24, 0.7, 0.0],
-    [-3, 7, 0.19, 1.9, 0.8],
-    [5, -9, 0.14, 3.1, 1.6],
-    [-7, 13, 0.11, 4.7, 2.5],
-    [11, -15, 0.08, 0.4, 3.8],
-    [-13, 21, 0.06, 2.6, 5.1],
-    [19, 17, 0.045, 5.2, 1.7],
-    [-23, -29, 0.035, 1.1, 4.4],
-    [31, 23, 0.025, 2.9, 0.9]
-  ];
   for (let y = 0; y < size; y++) {
     const v = y / size;
     for (let x = 0; x < size; x++) {
       const u = x / size;
-      const warpA =
-        Math.sin(tau * (u * 2 + v * 3) + 0.4) * 0.28 +
-        Math.cos(tau * (u * 3 - v * 2) + 1.7) * 0.18;
-      let val = 0;
-      for (const [fx, fy, amp, ph, warp] of waves) {
-        val += Math.sin(tau * (u * fx + v * fy) + ph + warpA * (0.7 + warp * 0.12)) * amp;
-      }
-      h[y * size + x] = val;
+      const wx = (fbm(u, v, 17) - 0.5) * 0.14;
+      const wy = (fbm(u + 0.37, v + 0.61, 43) - 0.5) * 0.14;
+      h[y * size + x] = fbm(u + wx, v + wy, 97);
     }
   }
   const rgba = new Uint8Array(size * size * 4);
-  const strength = 0.40;
+  const strength = 1.15;
   for (let y = 0; y < size; y++) {
     const ym = (y - 1 + size) % size;
     const yp = (y + 1) % size;
@@ -238,6 +268,66 @@ function synthesizeWaterRippleNormalRgba(size = 512) {
     }
   }
   return rgba;
+}
+
+/** Composite 3-layer splatted tangent-space terrain normal map matching the 42x42 albedo tiling. */
+async function buildTerrainSplatNormalRgba(manifest, splatBytes, outSz = 2048) {
+  const tMatInfo = manifest.materials.main_terrain;
+  const rawLayers = tMatInfo?.normalLayers;
+  const uniqueUris = rawLayers ? [...new Set(rawLayers)] : [];
+  if (!splatBytes || uniqueUris.length < 3) {
+    return await decodeRgbaResized(tMatInfo.normal, 512, { isSrgb: false });
+  }
+  const tileSz = 512;
+  const [n0, n1, n2] = await Promise.all([
+    decodeRgbaResized(uniqueUris[0], tileSz, { isSrgb: false }),
+    decodeRgbaResized(uniqueUris[1], tileSz, { isSrgb: false }),
+    decodeRgbaResized(uniqueUris[2], tileSz, { isSrgb: false })
+  ]);
+  const out = new Uint8Array(outSz * outSz * 4);
+  const sW = manifest.terrain.width;
+  const sH = manifest.terrain.height;
+  const tiles = 42;
+  for (let y = 0; y < outSz; y++) {
+    const v = y / (outSz - 1);
+    const sy = Math.min(sH - 1, Math.round(v * (sH - 1)));
+    const ty = Math.floor(((v * tiles) % 1) * tileSz) & (tileSz - 1);
+    for (let x = 0; x < outSz; x++) {
+      const u = x / (outSz - 1);
+      const sx = Math.min(sW - 1, Math.round(u * (sW - 1)));
+      const tx = Math.floor(((u * tiles) % 1) * tileSz) & (tileSz - 1);
+      const tOff = (ty * tileSz + tx) * 4;
+      const sOff = (sy * sW + sx) * 2;
+      const wPebble = splatBytes[sOff] / 255;
+      const wGravel = Math.min(1, Math.pow(splatBytes[sOff + 1] / 255, 0.76) * 1.08);
+
+      let nx = (n0[tOff] / 255) * 2 - 1;
+      let ny = (n0[tOff + 1] / 255) * 2 - 1;
+      let nz = (n0[tOff + 2] / 255) * 2 - 1;
+
+      const n1x = (n1[tOff] / 255) * 2 - 1;
+      const n1y = (n1[tOff + 1] / 255) * 2 - 1;
+      const n1z = (n1[tOff + 2] / 255) * 2 - 1;
+      nx = nx * (1 - wPebble) + n1x * wPebble;
+      ny = ny * (1 - wPebble) + n1y * wPebble;
+      nz = nz * (1 - wPebble) + n1z * wPebble;
+
+      const n2x = (n2[tOff] / 255) * 2 - 1;
+      const n2y = (n2[tOff + 1] / 255) * 2 - 1;
+      const n2z = (n2[tOff + 2] / 255) * 2 - 1;
+      nx = nx * (1 - wGravel) + n2x * wGravel;
+      ny = ny * (1 - wGravel) + n2y * wGravel;
+      nz = nz * (1 - wGravel) + n2z * wGravel;
+
+      const inv = 1 / (Math.hypot(nx, ny, Math.max(nz, 0.05)) || 1);
+      const o = (y * outSz + x) * 4;
+      out[o] = Math.min(255, Math.max(0, Math.round((nx * inv * 0.5 + 0.5) * 255)));
+      out[o + 1] = Math.min(255, Math.max(0, Math.round((ny * inv * 0.5 + 0.5) * 255)));
+      out[o + 2] = Math.min(255, Math.max(0, Math.round((Math.max(nz, 0.05) * inv * 0.5 + 0.5) * 255)));
+      out[o + 3] = 255;
+    }
+  }
+  return out;
 }
 
 /** Composite Blender's exact 3-layer main_terrain splat shader + mossy forest floor infusion. */
@@ -566,7 +656,7 @@ async function main() {
         ? [0.38, 0.46, 0.28, 1]
         : [0.68, 0.74, 0.56, 1]
       : [1, 1, 1, 1];
-    const roughnessFactor = isFoliage ? 0.62 : matName.startsWith("rock_moss") ? 0.78 : 0.88;
+    const roughnessFactor = isFoliage ? 0.78 : matName.startsWith("rock_moss") ? 0.78 : 0.88;
 
     const gltfMat = {
       name: matName,
@@ -598,7 +688,8 @@ async function main() {
     };
   }
 
-  // Material: main_terrain (2048x2048 composited 3-layer splat + moss woodland floor)
+  // Material: main_terrain (2048x2048 composited 3-layer splat albedo + 2048x2048 3-layer splat normal)
+  let terrainAlbedo512Rgba = null;
   {
     const terrainOutSize = 2048;
     const terrainAlbedoRgba = await buildTerrainSplatAlbedoRgba(
@@ -610,10 +701,21 @@ async function main() {
     const terrainAlbedoPng = await encodeRgbaPng(terrainAlbedoRgba, terrainOutSize, terrainOutSize);
     const addedAlb = await addPngTexture("mat_main_terrain_albedo", terrainAlbedoPng, 1);
 
+    // Compact 512x512 copy for Channel B GroundCoverSurface root color fusion
+    const { data: alb512 } = await sharp(
+      Buffer.from(terrainAlbedoRgba.buffer, terrainAlbedoRgba.byteOffset, terrainAlbedoRgba.byteLength),
+      { raw: { width: terrainOutSize, height: terrainOutSize, channels: 4 } }
+    )
+      .resize(512, 512, { fit: "fill" })
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+    terrainAlbedo512Rgba = new Uint8Array(alb512.buffer, alb512.byteOffset, alb512.byteLength);
+
     let terrainNormTexIndex;
-    if (manifest.materials.main_terrain?.normal) {
-      const nRgba = await decodeRgbaResized(manifest.materials.main_terrain.normal, 512, { isSrgb: false });
-      const nPng = await encodeRgbaPng(nRgba, 512, 512);
+    if (manifest.materials.main_terrain?.normal || manifest.materials.main_terrain?.normalLayers?.length) {
+      const nRgba = await buildTerrainSplatNormalRgba(manifest, splatBytes, 1024);
+      const nDim = Math.round(Math.sqrt(nRgba.byteLength / 4));
+      const nPng = await encodeRgbaPng(nRgba, nDim, nDim);
       terrainNormTexIndex = (await addPngTexture("mat_main_terrain_normal", nPng, 1)).texIndex;
     }
 
@@ -634,7 +736,7 @@ async function main() {
     gltfMaterialNames.push("main_terrain");
   }
 
-  // Material: river_flow (512x512 organic ripple normal + dark alpine stream surface)
+  // Material: river_flow (512x512 non-periodic domain-warped FBM normal + natural stream roughness)
   {
     const rippleRgba = synthesizeWaterRippleNormalRgba(512);
     const ripplePng = await encodeRgbaPng(rippleRgba, 512, 512);
@@ -644,9 +746,9 @@ async function main() {
     materials.push({
       name: "river_flow",
       pbrMetallicRoughness: {
-        baseColorFactor: [0.004, 0.008, 0.005, 1],
+        baseColorFactor: [0.010, 0.018, 0.012, 1],
         metallicFactor: 0.0,
-        roughnessFactor: 0.020
+        roughnessFactor: 0.085
       },
       normalTexture: { index: addedNorm.texIndex },
       doubleSided: true,
@@ -722,11 +824,18 @@ async function main() {
     return meshIndex;
   };
 
-  // Meshes 0..73: the 74 macro prototypes (in exact proto.id order)
+  // Meshes 0..73: the 74 macro prototypes (in exact proto.id order), recording local bounding radius
+  const protoLocalRadii = new Float32Array(manifest.prototypes.length);
   for (let i = 0; i < manifest.prototypes.length; i++) {
     const p = manifest.prototypes[i];
     assert.equal(p.id, i, `Expected prototype id ${i}, got ${p.id}`);
     const pos = new Float32Array(geomBuf, p.posOff, p.posBytes / 4);
+    let maxR = 0;
+    for (let k = 0; k < pos.length; k += 3) {
+      const r = Math.hypot(pos[k], pos[k + 1], pos[k + 2]);
+      if (r > maxR) maxR = r;
+    }
+    protoLocalRadii[i] = maxR;
     const norm = new Float32Array(geomBuf, p.normOff, p.normBytes / 4);
     const uv = new Float32Array(geomBuf, p.uvOff, p.uvBytes / 4);
     const idx = new Uint32Array(geomBuf, p.idxOff, p.idxBytes / 4);
@@ -753,8 +862,8 @@ async function main() {
     const uvSrc = new Float32Array(riverBuf, rw.uvOff, rw.uvBytes / 4);
     const uv = new Float32Array(uvSrc.length);
     for (let i = 0; i < uvSrc.length; i += 2) {
-      uv[i] = uvSrc[i] * 2.6;
-      uv[i + 1] = uvSrc[i + 1] * 1.7;
+      uv[i] = uvSrc[i] * 1.8;
+      uv[i + 1] = uvSrc[i + 1] * 1.2;
     }
     const idx = new Uint32Array(riverBuf, rw.idxOff, rw.idxBytes / 4);
     riverMeshIndex = addMeshPrimitive(
@@ -771,6 +880,7 @@ async function main() {
   const nodes = [];
   const instView = new DataView(instBuf);
   const instCount = instBuf.byteLength / 44;
+  let pebbleNoShadowCount = 0;
   for (let i = 0; i < instCount; i++) {
     const base = i * 44;
     const pid = instView.getUint32(base, true);
@@ -793,7 +903,10 @@ async function main() {
       rotation: [qx, qy, qz, qw],
       scale: [sx, sy, sz]
     };
-    if (protoMeta.category === "sapling_canopy") {
+    const worldRadius = protoLocalRadii[pid] * Math.max(Math.abs(sx), Math.abs(sy), Math.abs(sz));
+    const isTinyPebble = protoMeta.category === "rock" && worldRadius < 0.25;
+    if (isTinyPebble) pebbleNoShadowCount++;
+    if (protoMeta.category === "sapling_canopy" || isTinyPebble) {
       node.extras = { castShadow: false, receiveShadow: true };
     }
     nodes.push(node);
@@ -923,25 +1036,36 @@ async function main() {
   );
 
   // =========================================================================
-  // STAGE C: Offline headless Chrome WebGPU bake of 46 Octahedral Impostors
+  // STAGE C: Offline headless Chrome WebGPU bake of 23 Unified Whole-Tree
+  // Octahedral Impostors (6x6 grid @ 128px/cell = 768x768, 4x sharper per cell!)
+  // Each species bakes [trunk/branches + canopy] together into ONE layer so
+  // both parts switch in lockstep on the shared union bounding sphere.
   // =========================================================================
   const impostorProtos = manifest.prototypes.filter((p) => p.hasImpostor);
-  const impostorByModel = {};
-  for (let layerIdx = 0; layerIdx < impostorProtos.length; layerIdx++) {
-    const proto = impostorProtos[layerIdx];
-    const modelIndex = meshToModelIndex.get(proto.id);
-    assert.ok(Number.isInteger(modelIndex), `Missing modelIndex for impostor prototype ${proto.id}`);
-    impostorByModel[modelIndex] = layerIdx;
+  assert.equal(impostorProtos.length % 2, 0, "Expected paired trunk+canopy impostor prototypes");
+  const impostorSpecies = [];
+  for (let i = 0; i < impostorProtos.length; i += 2) {
+    const trunk = impostorProtos[i];
+    const canopy = impostorProtos[i + 1];
+    assert.ok(!trunk.isFoliage && canopy.isFoliage, `Expected trunk+canopy pair at ${trunk.name}/${canopy.name}`);
+    const baseName = trunk.name.replace(/_(trunk|branches)$/, "");
+    impostorSpecies.push({
+      layerIndex: impostorSpecies.length,
+      name: baseName,
+      trunk,
+      canopy
+    });
   }
 
   const tStageC = performance.now();
+  let bakedImpostorMeta;
   if (
     !flags.has("--skip-impostors") ||
     !existsSync(join(cookedDir, "impostors-meta.json")) ||
     !existsSync(join(cookedDir, "impostors-atlas.bin.gz"))
   ) {
     console.log(
-      `[prepare:vegetation-forest] Stage C: Baking ${impostorProtos.length} octahedral impostors offline on WebGPU...`
+      `[prepare:vegetation-forest] Stage C: Baking ${impostorSpecies.length} unified whole-tree impostors (6x6 @ 128px) offline on WebGPU...`
     );
     const { createServer } = await import(
       pathToFileURL(resolve(root, "validation/node_modules/vite/dist/node/index.js")).href
@@ -950,32 +1074,39 @@ async function main() {
       pathToFileURL(resolve(root, "validation/node_modules/playwright-core/index.mjs")).href
     );
 
-    const gridSize = 8;
-    const cellSize = 64;
+    const gridSize = 6;
+    const cellSize = 128;
     const atlasSize = gridSize * cellSize;
     const planeBytes = atlasSize * atlasSize * 4;
-    const layerBuffers = new Array(impostorProtos.length);
-    const layerMetas = new Array(impostorProtos.length);
+    const layerBuffers = new Array(impostorSpecies.length);
+    const layerMetas = new Array(impostorSpecies.length);
+
+    const packSub = (p) => ({
+      protoId: p.id,
+      name: p.name,
+      material: p.material,
+      isFoliage: p.isFoliage,
+      posOff: p.posOff,
+      posBytes: p.posBytes,
+      normOff: p.normOff,
+      normBytes: p.normBytes,
+      uvOff: p.uvOff,
+      uvBytes: p.uvBytes,
+      idxOff: p.idxOff,
+      idxBytes: p.idxBytes
+    });
 
     const bakerJobSpec = {
       gridSize,
       cellSize,
       materials: preparedMaterialFiles,
-      impostors: impostorProtos.map((p, layerIndex) => ({
-        layerIndex,
-        protoId: p.id,
-        name: p.name,
-        material: p.material,
-        isFoliage: p.isFoliage,
-        alphaCutoff: p.isFoliage ? 0.28 : 0.5,
-        posOff: p.posOff,
-        posBytes: p.posBytes,
-        normOff: p.normOff,
-        normBytes: p.normBytes,
-        uvOff: p.uvOff,
-        uvBytes: p.uvBytes,
-        idxOff: p.idxOff,
-        idxBytes: p.idxBytes
+      impostors: impostorSpecies.map((sp) => ({
+        layerIndex: sp.layerIndex,
+        protoId: sp.trunk.id,
+        canopyProtoId: sp.canopy.id,
+        name: sp.name,
+        alphaCutoff: 0.28,
+        submeshes: [packSub(sp.trunk), packSub(sp.canopy)]
       }))
     };
 
@@ -985,7 +1116,6 @@ import {
   DataType,
   DrawSide,
   Geometry,
-  Mesh,
   Renderer,
   StandardMaterial,
   Texture,
@@ -1069,21 +1199,24 @@ async function runBake(): Promise<number> {
   };
 
   for (const item of spec.impostors) {
-    const pos = new Float32Array(geomBuf, item.posOff, item.posBytes / 4);
-    const norm = new Float32Array(geomBuf, item.normOff, item.normBytes / 4);
-    const uv = new Float32Array(geomBuf, item.uvOff, item.uvBytes / 4);
-    const idx = new Uint32Array(geomBuf, item.idxOff, item.idxBytes / 4);
-    const builder = new GeometryBuilder();
-    builder.name = item.name;
-    builder.index = Attribute.from(idx, 1, "index");
-    builder.addAttribute(Attribute.from(pos, 3, GeometryAttribute.Position));
-    builder.addAttribute(Attribute.from(norm, 3, GeometryAttribute.Normal));
-    builder.addAttribute(Attribute.from(uv, 2, GeometryAttribute.Uv0));
-    builder.computeTangents();
-    const geom = new Geometry(builder.toSourceGeometry({ sourceId: "offline-bake:" + item.name }));
-    const mat = await getMat(item.material);
-    const tmpMesh = new Mesh(geom, mat);
-    const handle = renderer.bakeOctahedralImpostor(tmpMesh, {
+    const bakeSubmeshes = [];
+    for (const sub of item.submeshes) {
+      const pos = new Float32Array(geomBuf, sub.posOff, sub.posBytes / 4);
+      const norm = new Float32Array(geomBuf, sub.normOff, sub.normBytes / 4);
+      const uv = new Float32Array(geomBuf, sub.uvOff, sub.uvBytes / 4);
+      const idx = new Uint32Array(geomBuf, sub.idxOff, sub.idxBytes / 4);
+      const builder = new GeometryBuilder();
+      builder.name = sub.name;
+      builder.index = Attribute.from(idx, 1, "index");
+      builder.addAttribute(Attribute.from(pos, 3, GeometryAttribute.Position));
+      builder.addAttribute(Attribute.from(norm, 3, GeometryAttribute.Normal));
+      builder.addAttribute(Attribute.from(uv, 2, GeometryAttribute.Uv0));
+      builder.computeTangents();
+      const geom = new Geometry(builder.toSourceGeometry({ sourceId: "offline-bake:" + sub.name }));
+      const mat = await getMat(sub.material);
+      bakeSubmeshes.push({ geometry: geom, material: mat });
+    }
+    const handle = renderer.bakeOctahedralImpostor(bakeSubmeshes, {
       gridSize: spec.gridSize,
       cellSize: spec.cellSize,
       alphaCutoff: item.alphaCutoff
@@ -1097,6 +1230,7 @@ async function runBake(): Promise<number> {
     const metaHeader = encodeURIComponent(JSON.stringify({
       layerIndex: item.layerIndex,
       protoId: item.protoId,
+      canopyProtoId: item.canopyProtoId,
       name: item.name,
       center: Array.from(handle.center),
       radius: handle.radius,
@@ -1226,7 +1360,7 @@ Object.assign(window, { __runOfflineImpostorBake: runBake });
       if (pageErrors.length > 0) {
         throw new Error(`Offline impostor baker browser errors:\n${pageErrors.join("\n")}`);
       }
-      assert.equal(bakedCount, impostorProtos.length);
+      assert.equal(bakedCount, impostorSpecies.length);
     } finally {
       if (browser) await browser.close();
       await viteServer.close();
@@ -1234,7 +1368,7 @@ Object.assign(window, { __runOfflineImpostorBake: runBake });
 
     const impostorBin = new BinaryCollector();
     const metaLayers = [];
-    for (let i = 0; i < impostorProtos.length; i++) {
+    for (let i = 0; i < impostorSpecies.length; i++) {
       const buf = layerBuffers[i];
       const meta = layerMetas[i];
       assert.ok(buf && meta, `Missing baked impostor layer ${i}`);
@@ -1251,7 +1385,7 @@ Object.assign(window, { __runOfflineImpostorBake: runBake });
     }
     const rawImpostorBuf = impostorBin.toBuffer();
     const gzImpostorBuf = gzipSync(rawImpostorBuf, { level: 6 });
-    const impostorMeta = {
+    bakedImpostorMeta = {
       schema: "eengine-impostor-atlas-v1",
       gridSize,
       cellSize,
@@ -1263,18 +1397,33 @@ Object.assign(window, { __runOfflineImpostorBake: runBake });
       layers: metaLayers
     };
     await atomicWrite(join(cookedDir, "impostors-atlas.bin.gz"), gzImpostorBuf);
-    await atomicWrite(join(cookedDir, "impostors-meta.json"), JSON.stringify(impostorMeta, null, 2) + "\n");
+    await atomicWrite(join(cookedDir, "impostors-meta.json"), JSON.stringify(bakedImpostorMeta, null, 2) + "\n");
     console.log(
       `[prepare:vegetation-forest] Stage C done in ${((performance.now() - tStageC) / 1000).toFixed(1)}s: ` +
-        `${metaLayers.length} layers (${(rawImpostorBuf.length / (1024 * 1024)).toFixed(1)} MiB raw -> ` +
+        `${metaLayers.length} unified whole-tree layers (${gridSize}x${gridSize}@${cellSize}px, ` +
+        `${(rawImpostorBuf.length / (1024 * 1024)).toFixed(1)} MiB raw -> ` +
         `${(gzImpostorBuf.length / (1024 * 1024)).toFixed(2)} MiB gzip)`
     );
   } else {
+    bakedImpostorMeta = JSON.parse(await readFile(join(cookedDir, "impostors-meta.json"), "utf8"));
     console.log("[prepare:vegetation-forest] Stage C: Reusing existing impostor atlas (--skip-impostors).");
   }
 
+  // Bind each paired trunk (master) + canopy (follower) to the exact same union sphere & unified impostor layer
+  const impostorByModel = {};
+  for (const sp of impostorSpecies) {
+    const layerMeta = bakedImpostorMeta.layers[sp.layerIndex];
+    assert.ok(layerMeta, `Missing impostor layer metadata ${sp.layerIndex}`);
+    const unionSphere = [layerMeta.center[0], layerMeta.center[1], layerMeta.center[2], layerMeta.radius];
+    const trunkModel = meshToModelIndex.get(sp.trunk.id);
+    const canopyModel = meshToModelIndex.get(sp.canopy.id);
+    assert.ok(Number.isInteger(trunkModel) && Number.isInteger(canopyModel));
+    impostorByModel[trunkModel] = { layer: sp.layerIndex, boundsSphere: unionSphere, follower: false };
+    impostorByModel[canopyModel] = { layer: sp.layerIndex, boundsSphere: unionSphere, follower: true };
+  }
+
   // =========================================================================
-  // STAGE D: Pre-bake Channel B GroundCover (meshes + prebuilt mip chains) + HDR
+  // STAGE D: Pre-bake Channel B GroundCover (meshes + prebuilt mip chains + surface albedo) + HDR
   // =========================================================================
   const tStageD = performance.now();
   if (!flags.has("--skip-ground-cover")) {
@@ -1292,6 +1441,7 @@ Object.assign(window, { __runOfflineImpostorBake: runBake });
     const gcBin = new BinaryCollector();
     const heightsSlice = gcBin.append(hfBufRaw, 4);
     const densitySlice = gcBin.append(densBufRaw, 4);
+    const albedoSlice = terrainAlbedo512Rgba ? gcBin.append(terrainAlbedo512Rgba, 4) : null;
 
     // Deduplicate identical (material, alphaCutoff) baked mip chains across pairs like fern_a/fern_b!
     const bakedAlbedoMipsCache = new Map();
@@ -1382,7 +1532,15 @@ Object.assign(window, { __runOfflineImpostorBake: runBake });
         heightsOffset: heightsSlice.offset,
         heightsBytes: heightsSlice.bytes,
         densityOffset: densitySlice.offset,
-        densityBytes: densitySlice.bytes
+        densityBytes: densitySlice.bytes,
+        ...(albedoSlice
+          ? {
+              albedoWidth: 512,
+              albedoHeight: 512,
+              albedoOffset: albedoSlice.offset,
+              albedoBytes: albedoSlice.bytes
+            }
+          : {})
       },
       meshes: gcMeshesMeta
     };
@@ -1412,8 +1570,9 @@ Object.assign(window, { __runOfflineImpostorBake: runBake });
       macroMeshCount: meshes.length,
       macroInstanceCount: sceneProduct.placements,
       totalUniqueTriangles: cookReceipt.source.triangles,
-      impostorLayerCount: impostorProtos.length,
-      groundCoverMeshCount: (manifest.groundCoverMeshes ?? []).length
+      impostorLayerCount: impostorSpecies.length,
+      groundCoverMeshCount: (manifest.groundCoverMeshes ?? []).length,
+      pebbleNoShadowCount
     },
     foliageMaterialIndices,
     materialNamesByIndex,
