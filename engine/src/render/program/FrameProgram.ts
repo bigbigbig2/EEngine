@@ -53,6 +53,7 @@ export type FrameProduct =
 export type FrameProgramStage =
   | "clear-present"
   | "visibility"
+  | "precipitation-occlusion"
   | "hzb"
   | "local-light-work"
   | "xe-gtao"
@@ -68,6 +69,8 @@ export type FrameProgramStage =
   | "native-taa"
   | "fsr3"
   | "temporal-bypass"
+  | "precipitation"
+  | "lightning-bolt"
   | "radiometry"
   | "bloom"
   | "debug-view"
@@ -135,11 +138,17 @@ export type FrameProgramRequest = FrameProgramBase &
         physicalEnvironment: boolean;
         clouds?: boolean;
         fog?: boolean;
+        lightShafts?: boolean;
+        precipitationOcclusion?: boolean;
+        precipitation?: boolean;
+        lightningBolt?: boolean;
         environmentSource: EnvironmentSource;
         /** Perf-host diagnostic: keep the semantic reconstruction edge but bypass FSR3 passes. */
         fsr3Enabled?: boolean;
         /** Perf-host diagnostic: keep the semantic bloom edge but bypass Bloom passes. */
         bloomEnabled?: boolean;
+        /** Optional Takram-style optical lens flare (halo, glare, ghosts) chained onto Bloom/up0. */
+        lensFlareEnabled?: boolean;
         /** Optional final debug resolve. `none` keeps the production presentation. */
         debugView?: RenderDebugView;
       }>
@@ -833,7 +842,9 @@ function normalizeRequest(request: FrameProgramRequest): FrameProgramRequest {
   }
   const debugView = request.debugView ?? RenderDebugViewValue.None;
   if (request.bootstrapShading && (request.environmentSource !== "physical" || request.hasTransparency ||
-      request.globalIllumination !== undefined || request.clouds || request.fog || reflectionProfile !== "off" || aoProfile !== "off" ||
+      request.globalIllumination !== undefined || request.clouds || request.fog ||
+      request.precipitationOcclusion || request.precipitation || request.lightningBolt ||
+      reflectionProfile !== "off" || aoProfile !== "off" ||
       (shadowProfile !== "off" && shadowProfile !== "shadow-disabled"))) {
     throw new Error("Bootstrap Frame Program requires the opaque clear-sky startup profile");
   }
@@ -849,6 +860,7 @@ function normalizeRequest(request: FrameProgramRequest): FrameProgramRequest {
     shadowProfile,
     fsr3Enabled: request.fsr3Enabled !== false,
     bloomEnabled: request.bloomEnabled !== false,
+    lensFlareEnabled: request.lensFlareEnabled === true,
     debugView,
   });
 }
@@ -893,9 +905,14 @@ function structuralKey(request: FrameProgramRequest): string {
     request.physicalEnvironment,
     !!request.clouds,
     !!request.fog,
+    !!request.lightShafts,
+    !!request.precipitationOcclusion,
+    !!request.precipitation,
+    !!request.lightningBolt,
     request.environmentSource,
     request.fsr3Enabled !== false,
     request.bloomEnabled !== false,
+    request.lensFlareEnabled === true,
     request.debugView ?? RenderDebugViewValue.None,
   ]);
 }
@@ -1233,6 +1250,7 @@ function createProgram(request: FrameProgramRequest, key: string): FrameProgram 
     request.debugView !== RenderDebugViewValue.AmbientOcclusionTemporal;
   const stages: FrameProgramStage[] = [
     "visibility",
+    ...(request.precipitationOcclusion ? ["precipitation-occlusion" as const] : []),
     ...(buildHzb ? ["hzb" as const] : []),
     ...(directLighting ? ["local-light-work" as const] : []),
     ...(request.shadowProfile !== undefined &&
@@ -1254,6 +1272,12 @@ function createProgram(request: FrameProgramRequest, key: string): FrameProgram 
       ? ["environment-resolve" as const]
       : []),
     policy === "bypass" ? "temporal-bypass" : policy === "native" ? "native-taa" : "fsr3",
+    ...(request.precipitation && request.debugView !== RenderDebugViewValue.AmbientOcclusionTemporal
+      ? ["precipitation" as const]
+      : []),
+    ...(request.lightningBolt && request.debugView !== RenderDebugViewValue.AmbientOcclusionTemporal
+      ? ["lightning-bolt" as const]
+      : []),
     "radiometry",
     ...(bloomStageActive ? ["bloom" as const] : []),
     ...(request.debugView !== undefined && request.debugView !== RenderDebugViewValue.None

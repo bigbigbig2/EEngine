@@ -139,7 +139,10 @@ export class Fsr3RcasPass {
       height: input.height,
       format: "rgba16float",
       domain: "output-full",
-      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+      usage:
+        GPUTextureUsage.STORAGE_BINDING |
+        GPUTextureUsage.TEXTURE_BINDING |
+        GPUTextureUsage.RENDER_ATTACHMENT,
     });
     builder.read(input.color);
     builder.read(input.exposure);

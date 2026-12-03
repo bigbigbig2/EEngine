@@ -689,10 +689,11 @@ test("Frame Program lowering wires owner resource contracts through Present", ()
     ),
   );
   assert.equal(dump.resources.find((entry) => entry.name === "test/FSR3 history").binding, "fsr3/history");
-  const lut = { transmittance: {}, scattering: {}, higherOrderScattering: {}, irradiance: {} };
+  const lut = { transmittance: {}, multiScattering: {}, worldSkyView: {}, irradiance: {} };
   const environment = {
-    parameters: { size: 64 },
+    parameters: { size: 176 },
     luts: { views: lut },
+    atmosphereView: { skyView: {}, aerialPerspective: {} },
     ibl: { specularTexture: {}, views: { diffuse: {}, specular: {}, dfg: {} } },
   };
   const environmentPlan = buildFrameProgram({ ...request, physicalEnvironment: true, environmentSource: "physical" });
@@ -701,7 +702,7 @@ test("Frame Program lowering wires owner resource contracts through Present", ()
     environmentResolve: {
       addToGraph(graph, input) {
         const pass = graph.add("test/Environment Resolve", {}, () => {});
-        for (const resource of [input.scene, input.depth, input.transmittance, input.scattering, input.higherOrder, input.environment]) {
+        for (const resource of [input.scene, input.depth, input.transmittance, input.skyView, input.aerialPerspective, input.environment]) {
           pass.read(resource);
         }
         return pass.create("test/final hdr", { kind: "transient_texture", width: 640, height: 360,

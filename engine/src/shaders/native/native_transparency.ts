@@ -1,13 +1,5 @@
-import { fogBindingsWgsl } from "../fog.js";
+import { FOG_TYPES_AND_SAMPLING_WGSL } from "../fog.js";
 import type { NativeMaterialProgram } from "./native_material.js";
-import {
-  cloudBindingsWgsl,
-  CLOUD_TRANSPORT_WGSL,
-  CLOUD_DENSITY_WGSL,
-  CLOUD_LIGHTING_WGSL
-} from "../clouds.js";
-import { CLOUD_PREFIX_QUERY_WGSL } from "../../render/environment/CloudView.js";
-import { cloudLayoutEntries } from "../../render/environment/CloudResources.js";
 import { nativePacketVisibilityShader } from "./native_packet_visibility.js";
 import { nativeSurfaceBindingGroups, nativeSurfaceShadingWgsl } from "./native_surface.js";
 import { NATIVE_DIFFUSE_AO_WGSL } from "../ambient_occlusion_composition.js";
@@ -86,6 +78,7 @@ export function nativeTransparencyDescriptor(
     vsmFilter: VsmFilterMode;
     layers: "insert" | "shade" | "temporal";
     clouds?: boolean;
+    fog?: boolean;
     provoking?: boolean;
   }
 ): AppearanceRenderDescriptor {
@@ -106,7 +99,7 @@ export function nativeTransparencyDescriptor(
   // without compute diagnostic, screen AO/GI, SSSR or temporal side effects.
   const shared = nativeSurfaceShadingWgsl(program, { ...shading, forward: true });
   const layout = nativeSurfaceBindingGroups([], shading)[1]!
-    .filter((entry) => entry.binding !== 14 && entry.binding !== 20 && (!profile.clouds || entry.binding < 21))
+    .filter((entry) => entry.binding !== 14 && entry.binding !== 20)
     .map((entry) => ({
       ...entry,
       visibility: GPUShaderStage.FRAGMENT,
@@ -121,13 +114,21 @@ export function nativeTransparencyDescriptor(
           visibility: 2,
           texture: {
             sampleType: "float" as const,
-            viewDimension: binding === 14 ? ("2d" as const) : ("3d" as const)
+            viewDimension: "2d" as const
           }
         })),
         { binding: 20, visibility: 2, sampler: { type: "filtering" } },
         ...(profile.unlit ? [{ binding: 12, visibility: 2, buffer: { type: "uniform" as const } }] : [])
       ]
     : [];
+  const fogBindings: GPUBindGroupLayoutEntry[] =
+    profile.physical && profile.fog
+      ? [
+          { binding: 23, visibility: 2, buffer: { type: "uniform" as const } },
+          { binding: 24, visibility: 2, texture: { sampleType: "float" as const, viewDimension: "3d" as const } },
+          { binding: 25, visibility: 2, texture: { sampleType: "float" as const, viewDimension: "2d" as const } }
+        ]
+      : [];
   const scalar = (name: string, fallback: string): string =>
     program.outputs[name] ? `values[${program.outputs[name]![0]}u]` : fallback;
   const shader = nativePacketVisibilityShader(program, materialLayout, 4, profile.provoking ?? true, {
@@ -136,14 +137,7 @@ export function nativeTransparencyDescriptor(
     lightingLayout: [
       ...layout,
       ...physicalBindings,
-      ...(profile.clouds
-        ? [
-            ...cloudLayoutEntries(21, 2),
-            { binding: 28, visibility: 2, buffer: { type: "uniform" as const } },
-            { binding: 29, visibility: 2, buffer: { type: "read-only-storage" as const } },
-            { binding: 30, visibility: 2, buffer: { type: "read-only-storage" as const } }
-          ]
-        : [])
+      ...fogBindings
     ],
     geometryLayout: [
       { binding: 13, visibility: 2, texture: { sampleType: "depth" } },
@@ -171,29 +165,18 @@ ${
     ? `
 ${profile.unlit ? ATMOSPHERE_RUNTIME_WGSL + "@group(1) @binding(12) var<uniform> native_physical_sun: PhysicalEnvironmentParameters;" : ""}
 ${profile.unlit ? "@group(1) @binding(14) var air_transmittance: texture_2d<f32>;" : ""}
-@group(1) @binding(18) var air_scattering: texture_3d<f32>;
-@group(1) @binding(19) var air_higher: texture_3d<f32>;
+@group(1) @binding(19) var air_multi_scat: texture_2d<f32>;
 ${profile.unlit ? "@group(1) @binding(20) var air_sampler: sampler;" : ""}
 `
     : ""
 }
 ${profile.layers === "insert" ? "" : shared.lighting}
 ${
-  profile.clouds && profile.layers !== "insert"
-    ? (profile.unlit
-        ? cloudBindingsWgsl(1, 21)
-        : `
-@group(1) @binding(23) var cloud_weather:texture_2d<f32>;
-@group(1) @binding(24) var cloud_shape:texture_3d<f32>;
-@group(1) @binding(25) var cloud_detail:texture_3d<f32>;
-@group(1) @binding(26) var cloud_sampler:sampler;
-@group(1) @binding(27) var cloud_irradiance:texture_2d<f32>;
-${CLOUD_DENSITY_WGSL}
-${CLOUD_LIGHTING_WGSL}
-${fogBindingsWgsl(1)}
-`) +
-      CLOUD_TRANSPORT_WGSL +
-      CLOUD_PREFIX_QUERY_WGSL
+  profile.physical && profile.fog && profile.layers !== "insert"
+    ? `${FOG_TYPES_AND_SAMPLING_WGSL}
+@group(1) @binding(23) var<uniform> fog_params: FogParameters;
+@group(1) @binding(24) var fog_integrated: texture_3d<f32>;
+@group(1) @binding(25) var fog_sky_irradiance: texture_2d<f32>;`
     : ""
 }
 ${profile.layers === "insert" ? "" : NATIVE_DIFFUSE_AO_WGSL}
@@ -285,22 +268,58 @@ ${shared.material}
   var radiance = eengine_linear_rec709_to_rec2020(color) * forward_parameters.x;
   ${
     profile.physical
-      ? `${
-          profile.clouds
-            ? `{
-    let optics=cloud_to_depth(pixel,view.camera_position.xyz,position,air_transmittance,air_scattering,air_higher,air_sampler);
-    radiance=eengine_apply_optical_transport(radiance,optics.luminance*forward_parameters.x,optics.transmittance);
+      ? `{
+    var seg_inscatter = vec3f(0.0);
+    var seg_trans = vec3f(1.0);
+    let cam_pos = view.camera_position.xyz;
+    let delta_world = position - cam_pos;
+    let ray_dist = length(delta_world);
+    let ray_dir = delta_world / max(ray_dist, 1e-5);
+    var air_start_m = 0.0;
+    ${
+      profile.fog
+        ? `if (fog_is_enabled(fog_params)) {
+      let screen_uv = fragment.position.xy / max(vec2f(textureDimensions(opaque_depth)), vec2f(1.0));
+      let linear_depth = max(-(view.view_matrix * vec4f(position, 1.0)).z, 0.0);
+      let fog_opt = fog_evaluate_unified(
+        screen_uv,
+        cam_pos,
+        ray_dir,
+        linear_depth,
+        ray_dist,
+        false,
+        fog_params,
+        native_physical_sun,
+        fog_integrated,
+        air_transmittance,
+        fog_sky_irradiance,
+        air_sampler
+      );
+      seg_inscatter = fog_opt.inscattering;
+      seg_trans = fog_opt.transmittance;
+      if (fog_is_froxel_enabled(fog_params)) {
+        air_start_m = fog_froxel_far_ray_distance(ray_dir, fog_params);
+      }
+    }`
+        : ""
+    }
+    if (native_physical_sun.aerial_disabled == 0u &&
+      (native_physical_sun.diagnostic_mode == 0u || native_physical_sun.diagnostic_mode == 5u) &&
+      ray_dist > air_start_m + 1e-3) {
+      let air_origin = cam_pos + ray_dir * air_start_m;
+      let transport = atmosphere_segment_transport(
+        atmosphere_world_to_planet_radius(air_origin, native_physical_sun.world_to_unit, native_physical_sun.bottom_radius),
+        atmosphere_world_to_planet_radius(position, native_physical_sun.world_to_unit, native_physical_sun.bottom_radius),
+        native_physical_sun,
+        air_transmittance,
+        air_multi_scat,
+        air_sampler
+      );
+      seg_inscatter += seg_trans * transport.inscattering * native_physical_sun.sky_luminance_scale;
+      seg_trans *= transport.transmittance;
+    }
+    radiance = eengine_apply_optical_transport(radiance, seg_inscatter * forward_parameters.x, seg_trans);
   }`
-            : `if native_physical_sun.aerial_disabled == 0u &&
-      (native_physical_sun.diagnostic_mode == 0u || native_physical_sun.diagnostic_mode == 5u) {
-    let transport = atmosphere_aerial_to_point(
-      atmosphere_world_to_planet(view.camera_position.xyz, native_physical_sun.world_to_unit),
-      atmosphere_world_to_planet(position, native_physical_sun.world_to_unit),
-      normalize(native_physical_sun.sun_direction_world), air_transmittance, air_scattering, air_higher, air_sampler);
-    radiance = eengine_apply_optical_transport(radiance,
-      transport.inscattering * native_physical_sun.sky_luminance_scale * forward_parameters.x, transport.transmittance);
-  }`
-        }`
       : ""
   }
   let weight = native_oit_weight(alpha, (view.view_matrix * vec4f(position, 1.0)).z, forward_parameters.y);

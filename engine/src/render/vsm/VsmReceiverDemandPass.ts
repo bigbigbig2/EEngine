@@ -1,5 +1,4 @@
 import type { ViewGeometryExecution } from "../ViewGeometryExecution.js";
-import { FOG_GRID_PIXEL_SIZE, FOG_DEPTH_SLICES } from "../../shaders/fog.js";
 import type { NativeSurfaceGeometry } from "../surface/NativeSurface.js";
 import { VSM_COMPACT_DEMAND_WORDS_WGSL } from "../../shaders/vsm/vsm_admission.js";
 import { VSM_RESIDENCY_CONSTANT_BYTES } from "../../gpu/GpuVsmProjectionAbi.js";
@@ -50,7 +49,10 @@ export interface VsmReceiverDemandInputs {
   readonly viewIdentity?: object;
   readonly viewState?: readonly number[];
   readonly viewPhase?: readonly number[];
-  readonly media?: ResourceId;
+  readonly media?: {
+    readonly parameters: ResourceId;
+    readonly volumes: ResourceId;
+  };
   readonly transparentCapacity?: number;
   readonly transparentExecution?: ViewGeometryExecution;
   readonly transparentGeometry?: NativeSurfaceGeometry;
@@ -643,21 +645,19 @@ export class VsmReceiverDemandPass {
           this.bindGroups.create(this.device, {
             layout: media.getBindGroupLayout(0),
             entries: [
+              { binding: 0, resource: { buffer: resources.get(input.camera) as GPUBuffer } },
+              { binding: 1, resource: resolveTextureView(resources.get(input.depth)) },
               { binding: 3, resource: { buffer: resources.get(currentConstants) as GPUBuffer } },
               { binding: 4, resource: { buffer: demandBuffer } },
               { binding: 8, resource: { buffer: priorityBuffer } },
               { binding: 9, resource: { buffer: resources.get(activeWords) as GPUBuffer } },
-              { binding: 11, resource: { buffer: resources.get(minimumDepth) as GPUBuffer } },
               { binding: 13, resource: { buffer: resources.get(spatialCoverage) as GPUBuffer } },
-              { binding: 34, resource: { buffer: resources.get(input.media) as GPUBuffer } }
+              { binding: 34, resource: { buffer: resources.get(input.media.parameters) as GPUBuffer } },
+              { binding: 35, resource: { buffer: resources.get(input.media.volumes) as GPUBuffer } }
             ]
           })
         );
-        pass.dispatchWorkgroups(
-          Math.ceil(input.width / FOG_GRID_PIXEL_SIZE / 8),
-          Math.ceil(input.height / FOG_GRID_PIXEL_SIZE / 8),
-          FOG_DEPTH_SLICES
-        );
+        pass.dispatchWorkgroups(5, 3, 16);
       }
       pass.setBindGroup(0, group);
       pass.setPipeline(this.coarsePipeline.requirePrepared());
@@ -738,7 +738,8 @@ export class VsmReceiverDemandPass {
     }
     const executionOutputs = input.executionTiles?.outputs.map((output) => produce.write(output));
     if (input.media !== undefined) {
-      produce.read(input.media);
+      produce.read(input.media.parameters);
+      produce.read(input.media.volumes);
     }
     for (const resource of input.transparentResources ?? []) {
       produce.read(resource);

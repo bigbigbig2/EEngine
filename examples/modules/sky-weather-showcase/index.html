@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Dynamic Sky &amp; Weather</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="../../shared/example-page.css" />
+    <link rel="stylesheet" href="../../shared/loading-screen.css" />
+  </head>
+  <body>
+    <section id="engine-boot-splash" class="engine-loading-screen" aria-label="EEngine 启动中">
+      <main class="els-center">
+        <div class="els-heading"><strong class="els-title">准备运行环境</strong></div>
+        <div class="els-track"><span class="els-fill"></span></div>
+        <p class="els-detail" role="status">正在加载动态天空与气象场景</p>
+      </main>
+    </section>
+    <main class="viewport">
+      <canvas id="viewport" tabindex="0" aria-label="Dynamic Sky &amp; Weather viewport"></canvas>
+    </main>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

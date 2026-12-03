@@ -5,13 +5,73 @@ verifies:
   files:
     - docs/VALIDATION.md
     - validation/labs/architecture-reconstruction/run.mjs
+    - engine/src/render/environment/CloudView.ts
+    - engine/src/render/environment/PrecipitationOcclusionPass.ts
+    - engine/src/render/environment/PrecipitationPass.ts
+    - engine/src/render/environment/LightningBoltPass.ts
+    - engine/tests/oracle/volumetric-clouds-w3-gpu.mjs
+    - engine/tests/oracle/weather-cycle-w4-gpu.mjs
+    - engine/tests/oracle/precipitation-w5-gpu.mjs
+    - engine/tests/oracle/surface-weather-w7-gpu.mjs
+    - engine/tests/oracle/lightning-w6-gpu.mjs
 ---
 
 # 体积云实测
 
 口径规则见 [性能基线入口](README.md)。
 
-## 2.16 体积云视图网格与时域（2026-11-24，RTX 2060 级 Turing，Chrome Headless，输出 1920×1080 / 内部 1344×756，sky-clouds「晴空积云」，`cloud-quality.mjs --fov 0`，取样框 768×432 落在云上，云像素约 0.39）
+## 3.1 W3-R 忠实移植体积云真 GPU Timestamp 实测（2026-12-02，NVIDIA Turing RTX 2060 级，Chrome 158 Headless，1920×1080，`GPUQuerySet("timestamp")`）
+
+数据来自 `node tools/gpu-oracle.mjs volumetric-clouds-w3 --json`（完整 JSON 落盘 `.local/validation/dynamic-sky-weather/w3-r/volumetric-clouds-w3.json`）。覆盖 WickedEngine 4 噪声烘焙 + 2-Cascade 3 通道 BSM + 4 阶能量守恒多散射（主阶 HG-Draine）+ 近表 1 步细节自阴影 + Reverse-Z HZB 单次早退 + Takram 5-tap Catmull-Rom / 3×3 方差 `clipAABB` 时域解析 + WickedEngine 高斯双边上采样。
+
+| 项目 / 质量档位 | 视图网格（Raymarch 渲染网格） | Raymarch 真 GPU | Temporal Resolve 真 GPU | 云总真 GPU | 预算红线 | View 显存 | 总显存（含 World 12.35 MiB） |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`performance`（1/4 2×2）** | `480×270`（`240×135`） | `0.2172 ms` | `0.0410 ms` | **`0.2582 ms`** | `≤ 1.0 ms` | `5.45 MiB` | **`17.80 MiB`** |
+| **`balanced`（默认 1/2 2×2）** | `960×540`（`480×270`） | `0.5431 ms` | `0.1147 ms` | **`0.6578 ms`** | `≤ 1.8 ms` | `18.80 MiB` | **`31.15 MiB`** |
+| **`quality`（1/2 全速 1×1）** | `960×540`（`960×540`） | `1.5631 ms` | `0.1166 ms` | **`1.6797 ms`** | `≤ 3.2 ms` | `24.73 MiB` | **`37.08 MiB`** |
+| **关闭状态（Anchor A5）** | — | `0 ms`（0 Pass） | `0 ms`（0 Pass） | **`0 ms`** | `0` | **`0 B`** | **`0 B`** |
+
+- **一次性惰性 GPU 噪声烘焙**（`128³` BaseShape + 8 mip、`32³` DetailErosion + 6 mip、`128²` Curl、`512²` 双层 WeatherMap）：真 GPU **`10.771 ms`**，3D 边界接缝误差 `baseSeamDiff = 0.0181` vs 内部 `0.0165`、`detailSeamDiff = 0.0714` vs 内部 `0.0841`。
+- **2-Cascade 3 通道 Beer Shadow Map**（`2×256² rgba16float = 1.00 MiB`）：全量双级联 **`0.3744 ms`**，稳态风漂移交替单级联更新 **`0.2253 ms`**；驱动 Froxel 云隙体积光实测对比度 **`29.12×`**。
+- **Reverse-Z HZB 单次深度早退**（75% 屏幕被近景建筑/山峰遮挡）：Raymarch 由 `0.5431 ms` 降至 **`0.2440 ms`**（实测加速 **`2.23×`**）。
+- **相机 12 帧急转棋盘抑制**：`rapidRotationCheckerRatio = 0.0722`（门限 `≤ 0.14`），0 NaN/Inf，0 WebGPU 错误。
+- **实景 1080p 帧率**（`sky-weather-showcase` 1920×1080）：`performance` 139 FPS / `balanced` 133–145 FPS / `quality` 144 FPS。
+
+## 3.2 Phase 1（W1-R + W2-R + W3-R + W4）联合 1080p 真 GPU Timestamp 实测（2026-12-02，NVIDIA Turing RTX 2060 级，Chrome 158，1920×1080 `balanced` 全开）
+
+数据来自 `node tools/gpu-oracle.mjs weather-cycle-w4 --json`（完整 JSON 落盘 `.local/validation/dynamic-sky-weather/w4/weather-cycle-w4.json`），在 `goldenDusk` 预设下同时运行全套 8 个 Phase 1 计算 Pass（`AtmosphereView` SkyView + 32³ AerialPerspective、`CloudView` 1/2 2×2 Raymarch + Takram Resolve、`FogView` 160×90×64 Froxel Inject + Integrate、`LightShaftsPass` 1/4 Res Occlusion + 48-tap RadialBlur）：
+
+| Phase 1 子 Pass（1920×1080 `balanced` 全开） | 真 GPU 耗时 |
+| --- | ---: |
+| `AtmosphereView/SkyView`（192×108） | `0.0491 ms` |
+| `AtmosphereView/AerialPerspective`（32³ 前缀积分） | `0.0389 ms` |
+| `Cloud/Raymarch`（1/2 Res 2×2 + HZB 早退） | `0.4220 ms` |
+| `Cloud/TemporalResolve`（5-tap Catmull-Rom + 3×3 `clipAABB`） | `0.1137 ms` |
+| `FogView/InjectAndScatter`（160×90×64 + BSM） | `0.2621 ms` |
+| `FogView/Integrate`（含 5-tap XY 去噪） | `0.0676 ms` |
+| `LightShafts/Occlusion`（480×270 云透射遮罩） | `0.0266 ms` |
+| `LightShafts/RadialBlur`（48-tap IGN 径向步进） | `0.0531 ms` |
+| **Phase 1 联合总真 GPU 耗时（中位）** | **`1.0292 ms`（预算红线 `≤ 3.0 ms`）** |
+
+- 同步验证 `Scene.weather` 稳态 `opticalRevision` 增量 = **`0`**（0 次无谓 4-LUT 重建）、`disableWeatherEffects()` 显存严格归零（`0 B`），以及 `sky-weather-showcase` 1080p 真实 `GpuRadiometryPass` 24h 自动曝光全 5 态 **137–144 FPS**。
+
+## 3.3 Phase 2 / 3（W5 降水 + W7 地表天气 + W6 雷暴闪电）1080p 真 GPU Timestamp 与显存总账（2026-12-03，NVIDIA Turing，Chrome 158）
+
+数据来自串行真 GPU Oracle：`precipitation-w5`（`.local/validation/dynamic-sky-weather/w5/precipitation-w5.json`）、`surface-weather-w7`（`.local/validation/dynamic-sky-weather/w7/surface-weather-w7.json`）与 `lightning-w6`（`.local/validation/dynamic-sky-weather/w6/lightning-w6.json`）。所有模块均在关闭/静默时按 Anchor A5 严格归零（`0 Pass / 0 B`）。
+
+| 模块 / Pass（1920×1080 `balanced`） | 稳态 / 静默真 GPU | 激活真 GPU（中位数） | 预算红线 | 激活显存 | 静默 / 关闭显存（A5） |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **W5-R · `PrecipitationOcclusionMap`**（`512² depth32float` + `512 KiB u16` 打包） | **`0.0000 ms`**（0 Pass） | **`0.0210 ms`**（移动 > 8 m 增量重绘） | `≤ 0.25 ms` | `1.50 MiB` | **`0 B`** |
+| **W5-R · `PrecipitationPass`**（Post-FSR3 `1.0x` 3 层 32k 宽片 AA 玻璃丝雨丝/散景雪花 + 2048 持久溅射 + 64×4 无缝帘 + BSM 阴影 + GPU 烘焙图集） | `0.0000 ms`（0 Pass） | **`0.1844 ms`**（烘焙一次性 `0 ms` 稳态） | `≤ 0.55 ms` | `1.70 MiB`（含 `512 KiB` 图集 + `72 KiB` 溅射池） | **`0 B`** |
+| **W7-R · `NativeSurface` 地表响应**（0 PSO 膨胀 / `+0` 采样纹理 / 64 B 零 ABI 增长：斑驳湿润 + `0.024` 镜面水洼 + 0-SFU 纤细同心波前涟漪 + 垂直墙柱雨痕 + 3 尺度雪丘/糖霜微粒 + 零自发光纯阳光 1 px 钻石闪点） | **`≤ 0.0000 ms`**（干地早退 `-0.0091 ms`） | 满水洼涟漪 **`+0.1100 ms`** / 粉雪闪点 **`+0.0985 ms`** | 干 `≤ 0.03 ms` / 活 `≤ 0.15 ms` | 复用 W5 遮挡图（`+0 B`） | **`0 B`** |
+| **W6 · `LightningBoltPass`**（Post-FSR3 `1.0x` 分叉电弧 + Reverse-Z 遮挡） | **`0.0000 ms`**（0 Pass） | **`0.0092 ms`**（p95 `0.0102 ms`） | `≤ 0.15 ms` | **`16.1 KiB`**（`16,512 B` < `64 KiB`） | **`0 B`** |
+| **W6 · `GpuRadiometryPass` A7 防黑屏**（复用 `metering.z`，`+0 B` ABI） | `0.0000 ms` 额外开销 | 400 ms 强闪后 1–10 帧曝光跌幅 **`0.00%`**（对照组 **`58.60%`**） | `< 2.0%` | `0 B` | **`0 B`** |
+
+- **全气象联合总账（1920×1080 `balanced` 暴雨雷暴全开峰值，含 `W5-R + W7-R` AAA 重构及镜头/风场/水洼涟漪精修）**：Phase 1 大气/云/雾/光束（含 `64³` 清晰度精修后）+ `W5-R` AAA 降水（`1.70 MiB`）+ `W7-R` AAA 地表响应（`+0 B`）+ `W6` 瞬态云地分叉闪电全栈显存约 `55.6 MiB`（`disableWeatherEffects()` 一键严格归 **`0 B`**），Post-FSR3 全分辨率降水 + 闪电总耗时 **`0.1952 ms`**（裕量 `> 2.8×`），W7-R 零 PSO 膨胀且 `sky-weather-showcase` 1080p 实景稳锁 **60 FPS**、0 WebGPU 错误（完整 JSON 与 1080p 静态/Orbit 拖拽/水洼特写对照图落盘 `.local/validation/dynamic-sky-weather/{w5-r-w7-r, w5-r-w7-r-orbit-fix}/`）。
+
+---
+
+## 2.16 历史归档：旧版体积云视图网格与时域（2026-11-24，W3 返工前）
 
 1px 细节 = 首帧亮度减 1 px box 模糊的 RMS（云掩码内）；条纹 = 每行垂直二阶差分均值的绝对值（随机噪声抵消，只留整行条纹）。GPU 为 `Cloud/initial integration` + `Cloud/reconstruction` 均值。代码为工作树（`4eb771d7` 之上 + 本次云默认改动，未提交）。
 

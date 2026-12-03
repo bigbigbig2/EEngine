@@ -159,32 +159,83 @@ export async function runFogM4RendererGpu() {
     await capture("local-transparent");
     scene.add(Mesh.from(new BoxGeometry(1000, 60, 600), material,
       [1,0,0,0,0,1,0,0,0,0,1,0,0,1600,-1300,1]));
+    // W2 Froxel VSM shadows cover [0.5, 300] m; a near plate casts a volumetric shadow inside that range.
+    scene.add(Mesh.from(new BoxGeometry(200, 10, 200), material,
+      [1,0,0,0,0,1,0,0,0,0,1,0,0,1150,-200,1]));
     scene.volumetrics.configureHeight({ shadows: true });
     await renderer.prepare(scene);
     await draw(2);
     await capture("local-shadow");
     const shadowState = [...renderer.viewStates.values()].find((s) => s.fog.evidence.bytes > 0);
-    const published = shadowState.fog.allocations.find((a) => !a.retired);
-    const coefficientRead = renderer.device.createBuffer({size: published.buffer.size,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
-    const coefficientCopy = renderer.device.createCommandEncoder();
-    coefficientCopy.copyBufferToBuffer(published.buffer,0,coefficientRead,0,published.buffer.size);
-    renderer.device.queue.submit([coefficientCopy.finish()]);
-    await coefficientRead.mapAsync(GPUMapMode.READ);
-    const field = new Float32Array(coefficientRead.getMappedRange());
-    const header = new Uint32Array(field.buffer,field.byteOffset,84);
-    let minimumVisibility=1,maximumVisibility=0,solarEnergy=0,finite=true;
-    for(let i=0;i<header[27];i++){
-      const at=(header[82]+i*4)*4;
-      minimumVisibility=Math.min(minimumVisibility,field[at+3]);
-      maximumVisibility=Math.max(maximumVisibility,field[at+3]);
-      solarEnergy+=field[at+4]+field[at+5]+field[at+6];
-      finite=finite&&Array.from(field.subarray(at,at+16)).every(Number.isFinite);
+    assert.ok(shadowState !== undefined, "W2 Froxel fog allocates resident 3D textures when enabled");
+    // Surviving semantic assertion migrated from the retired coefficient field to the W2 Froxel owner:
+    // the production VSM must both block and pass sunlight inside the media. Compare the integrated
+    // far slice with shadows on vs off at temporalBlend 0 (deterministic single-frame integration).
+    const { FROXEL_QUALITY_DIMS } = await import("../../.test-dist/render/environment/FogView.js");
+    const [gx, gy] = FROXEL_QUALITY_DIMS[shadowState.fog.evidence.quality];
+    const farSlicePipe = await renderer.device.createComputePipelineAsync({
+      layout: "auto",
+      compute: {
+        entryPoint: "main",
+        module: renderer.device.createShaderModule({ code: `
+@group(0) @binding(0) var volume: texture_3d<f32>;
+@group(0) @binding(1) var<storage, read_write> out: array<vec4f>;
+@compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) id: vec3u) {
+  let d = textureDimensions(volume);
+  if (any(id.xy >= d.xy)) { return; }
+  out[id.y * d.x + id.x] = textureLoad(volume, vec3u(id.xy, d.z - 1u), 0);
+}` })
+      }
+    });
+    const readFarSlice = async () => {
+      const bytes = gx * gy * 16;
+      const storage = renderer.device.createBuffer({ size: bytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+      const read = renderer.device.createBuffer({ size: bytes, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+      const encoder = renderer.device.createCommandEncoder();
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(farSlicePipe);
+      pass.setBindGroup(0, renderer.device.createBindGroup({
+        layout: farSlicePipe.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: shadowState.fog.integratedView },
+          { binding: 1, resource: { buffer: storage } }
+        ]
+      }));
+      pass.dispatchWorkgroups(Math.ceil(gx / 8), Math.ceil(gy / 8));
+      pass.end();
+      encoder.copyBufferToBuffer(storage, 0, read, 0, bytes);
+      renderer.device.queue.submit([encoder.finish()]);
+      await read.mapAsync(GPUMapMode.READ);
+      const values = new Float32Array(read.getMappedRange().slice(0));
+      read.unmap(); read.destroy(); storage.destroy();
+      return values;
+    };
+    scene.volumetrics.configureHeight({ temporalBlend: 0 });
+    await draw(2);
+    const shadowed = await readFarSlice();
+    scene.volumetrics.configureHeight({ shadows: false });
+    await renderer.prepare(scene);
+    await draw(2);
+    const unshadowed = await readFarSlice();
+    let minimumVisibility = 1, maximumVisibility = 0, solarEnergy = 0, finite = true;
+    for (let i = 0; i < gx * gy; i++) {
+      const on = shadowed[i * 4] + shadowed[i * 4 + 1] + shadowed[i * 4 + 2];
+      const off = unshadowed[i * 4] + unshadowed[i * 4 + 1] + unshadowed[i * 4 + 2];
+      finite = finite && Number.isFinite(on) && Number.isFinite(off);
+      solarEnergy += off;
+      if (off > 1e-6) {
+        const visibility = on / off;
+        minimumVisibility = Math.min(minimumVisibility, visibility);
+        maximumVisibility = Math.max(maximumVisibility, visibility);
+      }
     }
-    coefficientRead.unmap();coefficientRead.destroy();
-    assert.ok(finite && solarEnergy>0,"finite nonzero production solar incident field");
+    assert.ok(finite && solarEnergy > 0, "finite nonzero production Froxel solar in-scattering");
     assert.ok(minimumVisibility < .9 && maximumVisibility > .9,
-      `production solar shadow contains both blocked and lit media: ${minimumVisibility}/${maximumVisibility}`);
-    samples.push({name:"solar-incident-field",minimumVisibility,maximumVisibility,solarEnergy});
+      `production Froxel VSM shadow contains both blocked and lit media: ${minimumVisibility}/${maximumVisibility}`);
+    samples.push({ name: "solar-incident-field", minimumVisibility, maximumVisibility, solarEnergy, evidence: shadowState.fog.evidence });
+    scene.volumetrics.configureHeight({ shadows: true, temporalBlend: 0.9 });
+    await renderer.prepare(scene);
+    await draw(2);
 
     const { PointLight } = await import("../../.test-dist/light/PointLight.js");
     const light = new PointLight();

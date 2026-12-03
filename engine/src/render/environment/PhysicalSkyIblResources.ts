@@ -9,7 +9,7 @@ import {
   physicalSkyRadianceWgsl
 } from "../../shaders/physical_sky_ibl.js";
 import type { AtmosphereLutName } from "./AtmosphereLutResources.js";
-import { cloudEntries, type CloudResources, type CloudSelection } from "./CloudResources.js";
+import { cloudEntries, cloudLayoutEntries, type CloudResources, type CloudSelection } from "./CloudResources.js";
 import {
   octahedralAtlasDiffuseWgsl,
   octahedralAtlasExtent,
@@ -173,11 +173,33 @@ export class PhysicalSkyIblResources {
         }
       });
     this.radiancePipeline = pipeline("PhysicalSkyIBL/radiance", PHYSICAL_SKY_RADIANCE_WGSL, "radiance");
-    this.cloudRadiancePipeline = pipeline(
-      "PhysicalSkyIBL/cloud radiance",
-      physicalSkyRadianceWgsl(true),
-      "radiance"
-    );
+    const cloudRadianceLayout = device.createBindGroupLayout({
+      label: "PhysicalSkyIBL/cloud radiance layout",
+      entries: [
+        { binding: 0, visibility: 4, buffer: { type: "uniform" } },
+        { binding: 1, visibility: 4, buffer: { type: "uniform" } },
+        { binding: 2, visibility: 4, texture: { sampleType: "float", viewDimension: "2d" } },
+        { binding: 3, visibility: 4, texture: { sampleType: "float", viewDimension: "2d" } },
+        { binding: 4, visibility: 4, sampler: { type: "filtering" } },
+        {
+          binding: 5,
+          visibility: 4,
+          storageTexture: { access: "write-only", format: "rgba16float", viewDimension: "2d" }
+        },
+        ...cloudLayoutEntries(6, 4, false)
+      ]
+    });
+    this.cloudRadiancePipeline = new PreparedComputePipeline(device, {
+      label: "PhysicalSkyIBL/cloud radiance",
+      layout: device.createPipelineLayout({ bindGroupLayouts: [cloudRadianceLayout] }),
+      compute: {
+        module: device.createShaderModule({
+          label: "PhysicalSkyIBL/cloud radiance",
+          code: physicalSkyRadianceWgsl(true)
+        }),
+        entryPoint: "radiance"
+      }
+    });
     this.mipPipeline = pipeline("PhysicalSkyIBL/source mips", PHYSICAL_SKY_MIP_WGSL, "downsample");
     this.prefilterPipeline = pipeline(
       "PhysicalSkyIBL/GGX prefilter",
@@ -344,6 +366,7 @@ export class PhysicalSkyIblResources {
 
   record(
     encoder: GPUCommandEncoder,
+    parameters: GPUBuffer,
     luts: Readonly<Record<AtmosphereLutName, GPUTextureView>>,
     lutSampler: GPUSampler,
     snapshot: Omit<PhysicalEnvironmentSnapshot, "generation">,
@@ -356,6 +379,7 @@ export class PhysicalSkyIblResources {
     if (clouds && scope && cloudOwner) {
       return this.recordCloud(
         encoder,
+        parameters,
         luts,
         lutSampler,
         snapshot,
@@ -391,12 +415,13 @@ export class PhysicalSkyIblResources {
       0,
       0
     ]);
-    const key = `${snapshot.lutGeneration}:${new Uint32Array(probeData.buffer).join(",")}:${clouds?.key ?? "clear"}`;
-    const lutViews = [luts.transmittance, luts.scattering, luts.higherOrderScattering];
+    const key = `${snapshot.lutGeneration}:${snapshot.opticalRevision ?? 0}:${snapshot.celestialRevision ?? 0}:${snapshot.solarEnabled ? 1 : 0}:${new Uint32Array(probeData.buffer).join(",")}:${clouds?.key ?? "clear"}`;
+    const lutViews = [luts.transmittance, luts.worldSkyView, luts.multiScattering];
 
     if (scope !== undefined && clouds === null) {
       return this.recordScopedClearSky(
         encoder,
+        parameters,
         luts,
         lutViews,
         lutSampler,
@@ -428,12 +453,13 @@ export class PhysicalSkyIblResources {
     }
     const set = this.createSet(key, lutViews, lutSampler);
     this.pending.push(set);
-    this.encodeSet(encoder, set, luts, lutSampler, snapshot, cameraPosition, clouds, -1);
+    this.encodeSet(encoder, parameters, set, luts, lutSampler, snapshot, cameraPosition, clouds, -1);
     return this.selection(set);
   }
 
   private recordScopedClearSky(
     encoder: GPUCommandEncoder,
+    parameters: GPUBuffer,
     luts: Readonly<Record<AtmosphereLutName, GPUTextureView>>,
     lutViews: readonly GPUTextureView[],
     lutSampler: GPUSampler,
@@ -521,7 +547,7 @@ export class PhysicalSkyIblResources {
         complete: true,
         priorStage: state.job?.stage ?? 0
       });
-      this.encodeSet(encoder, set, luts, lutSampler, snapshot, position, null, -1);
+      this.encodeSet(encoder, parameters, set, luts, lutSampler, snapshot, position, null, -1);
       return this.selection(set);
     }
 
@@ -570,12 +596,13 @@ export class PhysicalSkyIblResources {
       complete,
       priorStage
     });
-    this.encodeClearSkyStage(encoder, job.set, luts, lutSampler, job.snapshot, job.position, job.stage);
+    this.encodeClearSkyStage(encoder, parameters, job.set, luts, lutSampler, job.snapshot, job.position, job.stage);
     return this.selection(state.active!);
   }
 
   private recordCloud(
     encoder: GPUCommandEncoder,
+    parameters: GPUBuffer,
     luts: Readonly<Record<AtmosphereLutName, GPUTextureView>>,
     lutSampler: GPUSampler,
     snapshot: Omit<PhysicalEnvironmentSnapshot, "generation">,
@@ -592,6 +619,8 @@ export class PhysicalSkyIblResources {
     this.selectedScopes.add(scope);
     const hard = JSON.stringify([
       snapshot.lutGeneration,
+      snapshot.opticalRevision ?? 0,
+      snapshot.celestialRevision ?? 0,
       snapshot.source,
       snapshot.weather?.revision,
       snapshot.sunDirectionWorld,
@@ -623,7 +652,7 @@ export class PhysicalSkyIblResources {
       }
       const set = this.createSet(
         clouds.key,
-        [luts.transmittance, luts.scattering, luts.higherOrderScattering],
+        [luts.transmittance, luts.worldSkyView, luts.multiScattering],
         lutSampler
       );
       job = { set, clouds, snapshot, position: [...position], stage: 0, time: snapshot.timeSeconds };
@@ -647,11 +676,12 @@ export class PhysicalSkyIblResources {
     this.steps.push({ scope, state, job, created, complete, cancelled });
     if (urgent) {
       for (let stage = job.stage; stage <= 5; stage++) {
-        this.encodeSet(encoder, job.set, luts, lutSampler, job.snapshot, job.position, job.clouds, stage);
+        this.encodeSet(encoder, parameters, job.set, luts, lutSampler, job.snapshot, job.position, job.clouds, stage);
       }
     } else {
       this.encodeSet(
         encoder,
+        parameters,
         job.set,
         luts,
         lutSampler,
@@ -713,6 +743,7 @@ export class PhysicalSkyIblResources {
 
   private encodeSet(
     encoder: GPUCommandEncoder,
+    parameters: GPUBuffer,
     set: SkySet,
     luts: Readonly<Record<AtmosphereLutName, GPUTextureView>>,
     lutSampler: GPUSampler,
@@ -730,21 +761,10 @@ export class PhysicalSkyIblResources {
     ): void => {
       const prepared = pipeline.requirePrepared();
       const layout = this.getGroupLayout(prepared);
-      const extraEntries =
-        clouds && pipeline === this.cloudRadiancePipeline
-          ? [
-              { binding: 31, resource: clouds.totalTau },
-              { binding: 34, resource: { buffer: clouds.fogBuffer } }
-            ]
-          : [];
-      const entries = [
-        ...resources.map((resource, binding) => ({ binding, resource })),
-        ...extraEntries
-      ];
-      const group =
-        cacheable && extraEntries.length === 0
-          ? set.bindGroups.create(this.device, { label, layout, entries })
-          : this.device.createBindGroup({ label, layout, entries });
+      const entries = resources.map((resource, binding) => ({ binding, resource }));
+      const group = cacheable
+        ? set.bindGroups.create(this.device, { label, layout, entries })
+        : this.device.createBindGroup({ label, layout, entries });
       const id =
         pipeline === this.cloudRadiancePipeline || pipeline === this.radiancePipeline
           ? 292
@@ -784,21 +804,13 @@ export class PhysicalSkyIblResources {
         clouds ? this.cloudRadiancePipeline : this.radiancePipeline,
         [
           { buffer: probe },
+          { buffer: parameters },
           luts.transmittance,
-          luts.scattering,
-          luts.higherOrderScattering,
+          luts.worldSkyView,
           lutSampler,
           set.sourceMipViews[0]!,
           ...(clouds
-            ? cloudEntries(clouds, 6)
-                .filter(
-                  (entry) =>
-                    entry.binding !== 31 &&
-                    entry.binding !== 34 &&
-                    entry.binding !== 35 &&
-                    entry.binding !== 36
-                )
-                .map((entry) => entry.resource)
+            ? cloudEntries(clouds, 6, false).map((entry) => entry.resource)
             : [])
         ],
         SKY_RESOLUTION,
@@ -859,6 +871,7 @@ export class PhysicalSkyIblResources {
    * so every progressive frame stays well below 0.5 ms. */
   private encodeClearSkyStage(
     encoder: GPUCommandEncoder,
+    parameters: GPUBuffer,
     set: SkySet,
     luts: Readonly<Record<AtmosphereLutName, GPUTextureView>>,
     lutSampler: GPUSampler,
@@ -908,9 +921,9 @@ export class PhysicalSkyIblResources {
         this.radiancePipeline,
         [
           { buffer: probe },
+          { buffer: parameters },
           luts.transmittance,
-          luts.scattering,
-          luts.higherOrderScattering,
+          luts.worldSkyView,
           lutSampler,
           set.sourceMipViews[0]!
         ],

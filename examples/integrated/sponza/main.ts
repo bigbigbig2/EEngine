@@ -1126,7 +1126,7 @@ ui.onAction("export", () => {
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 });
-Object.assign(window, { sponzaDemo: { report, release, frames, setPaused, setCamera, viewpoint } });
+Object.assign(window, { sponzaDemo: { report, release, frames, setPaused, setCamera, viewpoint, scene } });
 // Same validation-host status/capture port as Bistro and Dungeon (L4 qualification host).
 Object.assign(window, {
   rendererDevTools: createDevToolsHost({

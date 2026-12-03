@@ -26,7 +26,7 @@ const CAMERA_VIEW_PROJECTION_OFFSET = PACKED_CAMERA_TYPE.fields.find(
 )!.offset;
 
 const BASE_LIGHTING_BINDINGS = new Set([2, 8, 9, 10, 12, 14, 16]);
-const CLOUD_LIGHTING_BINDINGS = new Set([2, 8, 9, 10, 12, 14, 16, 21, 22, 31]);
+const CLOUD_LIGHTING_BINDINGS = new Set([2, 8, 9, 10, 12, 14, 16, 21, 22]);
 
 export class OpaqueDirectionalLightPass {
   private readonly pipelines = new Map<string, DirectionalPipeline>();
@@ -220,7 +220,7 @@ export class OpaqueDirectionalLightPass {
       { binding: 14, resource: { buffer: frame.geometry.banks[3] } }
     ];
     const allowedBindings = frame.clouds ? CLOUD_LIGHTING_BINDINGS : BASE_LIGHTING_BINDINGS;
-    const expectedCount = frame.clouds ? 11 : 8;
+    const expectedCount = frame.clouds ? 10 : 8;
     const lighting: GPUBindGroupEntry[] = [];
     let seenMask = 0;
     for (let index = 0; index < frame.lighting.length; index++) {

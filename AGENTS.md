@@ -31,6 +31,6 @@ EEngine 追求 GPU-Driven、WebGPU Native、AAA 画质和可持续扩展。低�
 
 ## 来源、文档与提交
 
-- 复杂、高风险或性能敏感的机制，先核读成熟实现；许可、平台、语义与成本匹配时，优先固定版本直接复用或忠实移植，否则记录缺口与本地做法。现役第三方来源、revision、license 与核心适配集中在[来源账本](docs/porting/README.md)。
+- **AAA 画质优先的来源与移植原则**：复杂、高风险或性能敏感的机制，先核读业界最先进的成熟实现与前沿文献。① 若该领域存在真正达到 AAA 水准且许可兼容的开源实现（如 Hillaire Sky、WickedEngine Clouds、Godot Froxel、FidelityFX FSR3 等），优先固定 revision 忠实移植并登记至[来源账本](docs/porting/README.md)；② 若不存在 AAA 级开源 MIT 仓库，**严禁为了凑“单一 MIT 源码抄写”而退化为低质教学/独立玩具 Demo（如粗糙粒子示例），更不得以此限制技术上限**——应主动研读顶尖 AAA 商业引擎（UE5、Frostbite、RDR2、God of War、Driveclub、The Last of Us 等）公开技术方案与 SIGGRAPH / GDC / HPG 前沿论文，在不直接复制闭源代码的前提下，按其完整物理方程、光学模型与工程架构用原生 WebGPU WGSL/TS 严谨重写复现。
 - 文档按寿命分层，规则见[文档导航](docs/README.md)的「文档规则」。每完成一个模块只改两处：工作线的「状态 / 模块表」和日志追加一条（关键决策与否决方案）。
 - 提交使用中文：标题写对象与意图，正文写动机、范围、实际验证及未运行的原因；一个提交一个连贯意图。

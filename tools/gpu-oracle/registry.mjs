@@ -1511,7 +1511,7 @@ entry: "runPineMaterialGpu",
     ],
     timeoutMs: 180000,
     description:
-      "M2 Octahedral Impostor proof: 360-deg + 45-deg + 80-deg top-down continuity, dynamic sun normal response, reverse-Z parallax frag_depth occlusion, VG <-> Impostor dual-track split & 0-oscillation hysteresis, TemporalSeed motion precision <= 0.25 px, identity sentinel 0xfffffffe, and Takram aerial perspective attenuation."
+      "M2 Octahedral Impostor proof: 360-deg + 45-deg + 80-deg top-down continuity, dynamic sun normal response, reverse-Z parallax frag_depth occlusion, VG <-> Impostor dual-track split & 0-oscillation hysteresis, TemporalSeed motion precision <= 0.25 px, identity sentinel 0xfffffffe, and Hillaire aerial perspective attenuation."
   }),
   Object.freeze({
     name: "foliage-ground-scatter",
@@ -1554,6 +1554,102 @@ entry: "runPineMaterialGpu",
     timeoutMs: 180000,
     description:
       "M4 VSM static/dynamic page caching separation + WPO Disable Distance proof: near windy shadows sway while static geometry emits 0 triangles, far windy forest emits 0 dirty pages, and lifecycle transitions stay artifact-free."
+  }),
+  Object.freeze({
+    name: "atmosphere-hillaire",
+    file: "engine/tests/oracle/atmosphere-hillaire-gpu.mjs",
+    entry: "runAtmosphereHillaireGpuOracle",
+    requiredFeatures: ["timestamp-query"],
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    timeoutMs: 180000,
+    description:
+      "W1 hard gate: Hillaire EGSR 2020 4-LUT vs CPU double-precision reference (4 optical cases), negative controls, day-night continuity, multi-View altitude isolation, and GPU timestamps."
+  }),
+  Object.freeze({
+    name: "volumetric-fog-w2",
+    file: "engine/tests/oracle/volumetric-fog-w2-gpu.mjs",
+    entry: "runVolumetricFogW2GpuOracle",
+    requiredFeatures: ["timestamp-query"],
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    timeoutMs: 180000,
+    description:
+      "W2 hard gate: Three-segment unified fog (Froxel Beer-Lambert <2%, 300m seam zero double-counting, VSM light shafts, dual-layer analytic + dy=0 stability, local volumes + local lights, GlobalWindField gust/advection, LightShafts + 0-VRAM idle, dual-View isolation, GPU timestamps)."
+  }),
+  Object.freeze({
+    name: "volumetric-clouds-w3",
+    file: "engine/tests/oracle/volumetric-clouds-w3-gpu.mjs",
+    entry: "runVolumetricCloudsW3GpuOracle",
+    requiredFeatures: ["timestamp-query", "texture-formats-tier1"],
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: ["engine/src/render/assets/textures/", "engine/.test-dist/render/assets/textures/"],
+    timeoutMs: 180000,
+    description:
+      "W3-R hard gate: real GPUQuerySet(timestamp) per-pass timing (Bake/BSM/Raymarch/TemporalResolve), 3-tier distinct VRAM + A5 0-B idle, WickedEngine+sebh noise tiling, 4-octave energy-conserving MS, 2-Cascade 3-channel BSM + FogView cloud-gap contrast, HZB early-out speedup, 12-frame rapid camera rotation Catmull-Rom + 3x3 variance clipping, Cirrus, moonlight, and W6 lightning slot."
+  }),
+  Object.freeze({
+    name: "weather-cycle-w4",
+    file: "engine/tests/oracle/weather-cycle-w4-gpu.mjs",
+    entry: "runWeatherCycleW4GpuOracle",
+    requiredFeatures: ["timestamp-query", "texture-formats-tier1", "texture-compression-bc"],
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: [
+      "engine/src/render/assets/",
+      "engine/.test-dist/render/assets/",
+      "engine/src/assets/web-cook/wasm/vendor/",
+      ".local/extreme-web-asset/"
+    ],
+    timeoutMs: 180000,
+    description:
+      "W4 hard gate: combined Phase 1 1080p real GPUQuerySet(timestamp) benchmark (Atmosphere+Fog+Clouds+BSM+LightShafts <= 3.0 ms), Scene.weather + real GpuRadiometryPass 24h auto-exposure convergence, A1 steady-state 0 LUT rebuilds, and A5 0 B VRAM release."
+  }),
+  Object.freeze({
+    name: "precipitation-w5",
+    file: "engine/tests/oracle/precipitation-w5-gpu.mjs",
+    entry: "runPrecipitationW5GpuOracle",
+    requiredFeatures: ["timestamp-query", "texture-formats-tier1", "texture-compression-bc"],
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: [
+      ".local/assets/sponza/",
+      ".local/extreme-web-asset/",
+      "engine/src/render/assets/",
+      "engine/.test-dist/render/assets/",
+      "engine/src/assets/web-cook/wasm/vendor/"
+    ],
+    timeoutMs: 300000,
+    description:
+      "W5 hard gate: 512x512 PrecipitationOcclusionMap on procedural Mesh pavilion + streamed VG Sponza (0% indoor particle survival rate), 100 m continuous camera travel, Post-FSR3 0.7x full-res rain/snow & soft depth occlusion, real GPUQuerySet(timestamp) budgets (steady 0.00 ms / redraw <= 0.25 ms / balanced 32k <= 0.55 ms), and A5 0 B VRAM release."
+  }),
+  Object.freeze({
+    name: "surface-weather-w7",
+    file: "engine/tests/oracle/surface-weather-w7-gpu.mjs",
+    entry: "runSurfaceWeatherW7GpuOracle",
+    requiredFeatures: ["timestamp-query", "texture-formats-tier1", "texture-compression-bc"],
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: [
+      ".local/extreme-web-asset/",
+      "engine/src/render/assets/",
+      "engine/.test-dist/render/assets/",
+      "engine/src/assets/web-cook/wasm/vendor/"
+    ],
+    timeoutMs: 240000,
+    description:
+      "W7 hard gate: Zero-PSO Lagarde porous wetness darkening + SSSR real-time reflection jump, procedural 2-layer raindrop ripples with >30 m anti-aliasing fadeout, indoor roof dry/zero-snow isolation + vertical wall zero-snow + weatherResponse=false shield bit, real GPUQuerySet(timestamp) @ 1920x1080 (dry <= 0.03 ms, active <= 0.15 ms), and A5 0 B release."
+  }),
+  Object.freeze({
+    name: "lightning-w6",
+    file: "engine/tests/oracle/lightning-w6-gpu.mjs",
+    entry: "runLightningW6GpuOracle",
+    requiredFeatures: ["timestamp-query", "texture-formats-tier1", "texture-compression-bc"],
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: [
+      ".local/extreme-web-asset/",
+      "engine/src/render/assets/",
+      "engine/.test-dist/render/assets/",
+      "engine/src/assets/web-cook/wasm/vendor/"
+    ],
+    timeoutMs: 240000,
+    description:
+      "W6 hard gate: 4-way thunderstorm lightning (CloudView intra-cloud point light + FogView/height_fog flash + sky/IBL flash + Post-FSR3 1.0x forked bolt with Reverse-Z foreground occlusion), Anchor A7 GpuRadiometryPass anti-blackout contrast (< 2% drop protected vs > 10% drop unprotected), 1080p real GPU timestamp budget (<= 0.15 ms), and A5 0 Pass / 0 B silent release."
   }),
   Object.freeze({
     name: "self-test-wrong-kernel",

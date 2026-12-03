@@ -208,8 +208,12 @@ fn reduce_main(@builtin(local_invocation_index) lane: u32) {
     // Adaptation limits (min/max EV) act on the target only; the meter above
     // keeps the full histogram range. Also bounds a held target after a change.
     target_log = clamp(target_log, reduce_settings.min_adapted, reduce_settings.max_adapted);
-    let speed = select(reduce_settings.speed_down, reduce_settings.speed_up,
+    // Anchor A7 (W6 lightning anti-blackout): metering.z > 0.5 freezes upward adaptation
+    // during transient flash pulses + 250 ms post-pulse tail while leaving downward adaptation intact.
+    let base_speed = select(reduce_settings.speed_down, reduce_settings.speed_up,
       target_log > previous.adapted_log);
+    let speed = select(base_speed, 0.0,
+      reduce_settings.metering.z > 0.5 && target_log > previous.adapted_log);
     let weight = 1.0 - exp(-reduce_settings.dt * speed);
     var adapted_log = mix(previous.adapted_log, target_log, weight);
     // First valid meter initializes immediately; history reset is exposure-owned.
@@ -260,6 +264,7 @@ export class GpuRadiometryPass {
   private writeIndex: 0 | 1 = 1;
   private historyValid = false;
   private deltaTime = 1 / 60;
+  private holdUpwardAdaptation = false;
   private resetPending = true;
   private destroyed = false;
   private policy: Readonly<ExposureSettings>;
@@ -359,14 +364,16 @@ export class GpuRadiometryPass {
   }
 
   /** Exposure roles survive color/TAA resets, resizing and camera cuts.
-   * A cut uses normal metering/adaptation; only resetExposure requests a reset. */
-  prepareFrame(deltaTime = 1 / 60): void {
+   * A cut uses normal metering/adaptation; only resetExposure requests a reset.
+   * `holdUpwardAdaptation` (Anchor A7) freezes upward adaptation during transient lightning flashes. */
+  prepareFrame(deltaTime = 1 / 60, holdUpwardAdaptation = false): void {
     if (this.destroyed || this.prepared) {
       throw new Error("GPU radiometry unavailable or already prepared");
     }
     this.prepared = true;
     this.active = this.policy;
     this.deltaTime = Number.isFinite(deltaTime) ? Math.max(0, Math.min(1, deltaTime)) : 1 / 60;
+    this.holdUpwardAdaptation = Boolean(holdUpwardAdaptation);
     if (this.resetPending) {
       this.device.queue.writeBuffer(this.readBuffer(), 0, this.initialState);
     }
@@ -443,6 +450,8 @@ export class GpuRadiometryPass {
     });
     values[24] = s.meteringCenterWeight;
     values[25] = s.highlightBand;
+    values[26] = this.holdUpwardAdaptation ? 1 : 0;
+    values[27] = 0;
     return values.buffer;
   }
 

@@ -1,5 +1,6 @@
 import { beginNativeComputePass, beginNativeRenderPass } from "../../devtools/NativeScopes.js";
 import type { VsmFilterMode } from "../../gpu/GpuVsmFilterAbi.js";
+import { PHYSICAL_ATMOSPHERE_UNIFORM_BYTES } from "../environment/PhysicalEnvironmentState.js";
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import { foliageWindConsumerLayoutEntries } from "../../shaders/foliage/foliage_wind.js";
 import {
@@ -674,7 +675,7 @@ export class GroundCoverPass {
       requiredLightingBindings.add(14);
       requiredLightingBindings.add(20);
       g1Entries.push(
-        { binding: 12, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+        { binding: 12, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform", minBindingSize: PHYSICAL_ATMOSPHERE_UNIFORM_BYTES } },
         { binding: 14, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float" } },
         { binding: 20, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } }
       );
@@ -1083,7 +1084,7 @@ export class GroundCoverPass {
       requiredLightingBindings.add(14);
       requiredLightingBindings.add(20);
       g1Entries.push(
-        { binding: 12, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
+        { binding: 12, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "uniform", minBindingSize: PHYSICAL_ATMOSPHERE_UNIFORM_BYTES } },
         { binding: 14, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
         { binding: 20, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } }
       );

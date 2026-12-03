@@ -24,6 +24,7 @@ export interface EmptySceneFrameContext {
   readonly bloom: BloomPass;
   readonly fsr3Enabled: boolean;
   readonly bloomEnabled: boolean;
+  readonly lensFlareEnabled: boolean;
   readonly frameCount: number;
   readonly deviceEpoch: number;
   readonly authoredBackgroundExposure: number;
@@ -58,7 +59,9 @@ export function renderEmptySceneFrame(
   batch.worlds.add(scene);
   const snapshot = batch.environmentSnapshots.get(scene)!;
   if (first) {
-    const generation = world.physical?.record(command.gpu_encoder, snapshot);
+    const generation = world.physical?.record(command.gpu_encoder, snapshot, (buffer, data) =>
+      command.writeBuffer(buffer, 0, data, 0, data.byteLength)
+    );
     batch.worldEnvironment.set(scene, generation);
     batch.aborts.push(() => {
       world.physical?.abortViews();
@@ -72,11 +75,6 @@ export function renderEmptySceneFrame(
         world.physical?.commit(generation, fence);
       }
     });
-    if (generation != null) {
-      world.physical!.writeParameters((buffer, data) =>
-        command.writeBuffer(buffer, 0, data, 0, data.byteLength)
-      );
-    }
   }
   const environment = ctx.environments.obtain(scene);
   if (first && (source === "authored" || scene.volumetrics.enabled)) {
@@ -90,24 +88,33 @@ export function renderEmptySceneFrame(
     outputHeight: state.outputHeight,
     fsr3Enabled: ctx.fsr3Enabled && descriptor.options.temporal !== false
   });
-  const sourceKey = `${scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled}/${source}/${scene.lights.version}/${scene.physical_environment.solarEnabled}/${scene.physical_environment.aerialPerspectiveEnabled}`;
+  const cloudsEnabled = scene.physical_environment.weather.snapshot().enabled;
+  const fogEnabled = scene.volumetrics.enabled;
+  const sourceKey = `${cloudsEnabled}/${fogEnabled}/${source}/${scene.lights.version}/${scene.physical_environment.solarEnabled}/${scene.physical_environment.aerialPerspectiveEnabled}`;
   if (state.historyRuntime !== null || state.environmentSourceKey !== sourceKey) {
     state.invalidate();
   }
+  const weatherSnap = scene.weather.snapshot();
+  const exposureHold =
+    weatherSnap.enabled &&
+    weatherSnap.controls.lightningEnabled &&
+    weatherSnap.controls.exposureHoldEnabled &&
+    weatherSnap.lightning.exposureHold;
   state.radiometry.beginFrame(scene.physical_environment.revision);
-  state.exposure.prepareFrame(deltaSeconds);
+  state.exposure.prepareFrame(deltaSeconds, exposureHold);
   gpuView.setViewportSize(state.width, state.height, state.lastFence);
   gpuView.setJitter(0, 0);
   gpuView.update(command);
   const camera = gpuView.gpu_camera_state;
   batch.aborts.push(() => {
+    state.atmosphereView.abort();
+    state.fog.abort();
     state.nativeTaa.abort();
     state.fsr3.abort();
     state.seed.abort();
     state.exposure.abort();
   });
-  const zeroClouds =
-    scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled;
+  const zeroClouds = cloudsEnabled;
   const zeroInlineClassify = policy === "native" && !zeroClouds;
   state.seed.prepare(
     state.width,
@@ -181,17 +188,26 @@ export function renderEmptySceneFrame(
     command,
     scene,
     state.camera,
-    state.width,
-    state.height,
     zeroLocal,
-    batch.mediaSnapshots.get(scene)!
+    batch.mediaSnapshots.get(scene)!,
+    {
+      viewProjection: camera.viewProjectionMatrix,
+      inverseViewProjection: camera.view_projection_matrix_inverse,
+      frameIndex: ctx.frameCount,
+      lightningFlash: weatherSnap.enabled ? weatherSnap.lightning.fogFlashRgb : undefined,
+      resetHistory: state.resetPending
+    }
   );
   const zeroSelection =
     world.physical?.selectView(
       command,
       snapshot,
       [state.camera.worldMatrix[12]!, state.camera.worldMatrix[13]!, state.camera.worldMatrix[14]!],
-      false
+      false,
+      undefined,
+      false,
+      state.atmosphereView,
+      camera.view_projection_matrix_inverse
     ).clouds ?? null;
   const zeroBindings = {
     fog: zeroFog,
@@ -200,13 +216,17 @@ export function renderEmptySceneFrame(
     camera: camera.buffer,
     physical: world.physical,
     cloudView: state.clouds,
-    cloudSelection:
-      zeroSelection && zeroFog ? { ...zeroSelection, fogBuffer: zeroFog.buffer } : zeroSelection,
+    cloudSelection: cloudsEnabled ? zeroSelection : null,
     authored: source === "authored" ? environment.lights.authoredIbl.backgroundTexture : null,
     output: ctx.observationOutput(observation, batch).createView(),
-    settings: { source, exposure: ctx.authoredBackgroundExposure, blur: ctx.authoredBackgroundBlur }
+    settings: {
+      source,
+      exposure: ctx.authoredBackgroundExposure,
+      blur: ctx.authoredBackgroundBlur,
+      timeSeconds: snapshot.timeSeconds
+    }
   };
-  const graphKey = `zero/${scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled}/${descriptor.id}/${state.identity}/${world.identity}/${state.width}/${state.height}/${state.outputWidth}/${state.outputHeight}/${state.format}/${source}/${policy}/${ctx.bloomEnabled}`;
+  const graphKey = `zero/${cloudsEnabled}/${fogEnabled}/${descriptor.id}/${state.identity}/${world.identity}/${state.width}/${state.height}/${state.outputWidth}/${state.outputHeight}/${state.format}/${source}/${policy}/${ctx.bloomEnabled}/${ctx.lensFlareEnabled}`;
   const compiled = ctx.graphCache.getOrCreate(
     graphKey,
     () => {
@@ -217,6 +237,7 @@ export function renderEmptySceneFrame(
           policy,
           physical: world.physical,
           bloom: ctx.bloomEnabled,
+          lensFlare: ctx.lensFlareEnabled,
           toneMapping: ctx.displayToneMapping
         },
         {
@@ -230,6 +251,7 @@ export function renderEmptySceneFrame(
   );
   command.encodeCompiledGraph(compiled, zeroBindings);
   batch.commits.push((fence) => {
+    state.atmosphereView.commit();
     if (policy === "native") {
       state.nativeTaa.commit(fence);
       state.fsr3.releaseHistory();
@@ -251,11 +273,19 @@ export function renderEmptySceneFrame(
     state.ao.releaseHistory();
     state.surface.releaseFrameResources();
     state.transparency.releaseFrameResources(fence);
-    if (!(scene.physical_environment.weather.snapshot().enabled || scene.volumetrics.enabled))
+    if (!cloudsEnabled) {
       state.clouds.release(fence);
-    if (!scene.volumetrics.enabled) {
+      world.physical?.clouds.releaseIdle(fence);
+    }
+    if (fogEnabled) {
+      state.fog.commit(fence);
+    } else {
       state.fog.release(fence);
     }
+    state.lightShafts.releaseTextures();
+    state.precipitationOcclusion.release(fence);
+    state.precipitation.release(fence);
+    state.lightningBolt.release(fence);
     state.localLights.releaseFrameResources();
     state.lighting.releaseFrameResources();
     ctx.retireReflections(fence, state);

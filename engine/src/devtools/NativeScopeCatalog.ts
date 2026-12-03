@@ -1,6 +1,10 @@
 import type { ScopeDescriptor } from "./MetricCatalog.js";
 /** Static source call-site identities; labels and runtime strings never classify work. */
 export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
+  { id: 340, owner: "LightningBoltPass", name: "Lightning/BoltRender", domain: "gpu", role: "production" },
+  { id: 339, owner: "PrecipitationPass", name: "Precipitation/render", domain: "gpu", role: "production" },
+  { id: 338, owner: "PrecipitationPass", name: "Precipitation/simulate", domain: "gpu", role: "production" },
+  { id: 337, owner: "PrecipitationOcclusionPass", name: "Precipitation/occlusion depth", domain: "gpu", role: "production" },
   { id: 304, owner: "NativeTaaRuntime", name: "NativeTaa/reconstruct", domain: "gpu", role: "production" },
   { id: 301, owner: "Fog", name: "Camera joint transmission prefix", domain: "gpu", role: "production" },
   { id: 302, owner: "Cloud", name: "Opaque endpoint classify", domain: "gpu", role: "production" },

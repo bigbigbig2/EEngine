@@ -10,28 +10,31 @@ import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import { resolveTextureView } from "../RenderTargetViews.js";
 import { PACKED_CAMERA_TYPE } from "../../shaders/packed_camera.js";
 import { ATMOSPHERE_RUNTIME_WGSL } from "../../shaders/atmosphere/runtime.js";
-import { atmosphereSunWgsl } from "../../shaders/atmosphere/sun.js";
+import { atmosphereCelestialWgsl } from "../../shaders/atmosphere/celestial.js";
+import { FOG_TYPES_AND_SAMPLING_WGSL } from "../../shaders/fog.js";
 import { OPTICAL_TRANSPORT_WGSL } from "../../shaders/working_color.js";
 import { NATIVE_ENVIRONMENT_SAMPLE_WGSL } from "../../shaders/native/native_environment_sample.js";
 import type { EnvironmentSource } from "../environment/PhysicalEnvironmentState.js";
 import { NATIVE_LAYERED_OIT_WGSL } from "../../shaders/native/native_transparency.js";
-import { WeatherEndpoints } from "../environment/WeatherEndpoints.js";
-import { WEATHER_ENDPOINT_ABI_WGSL, WEATHER_ENDPOINT_FORMAT } from "../../shaders/weather_endpoint_abi.js";
 
-/** One output writer; existing atmosphere and octahedral kernels are reused.
- * 8x8 independent pixels, sequential image reads/writes, no atomics/barriers. */
+/** One output writer; existing atmosphere, W2 unified three-segment fog, optional light shafts
+ * and octahedral kernels compose once into FinalHDR. 8x8 independent pixels, no atomics/barriers. */
 export function environmentResolveWgsl(
   physical: boolean,
   oit = false,
   masks = false,
   clouds = false,
+  fog = false,
+  lightShafts = false,
   diagnostic = false
 ): string {
+  const useFog = physical && fog;
   let source = /* wgsl */ `
 ${PACKED_CAMERA_TYPE.wgsl_declaration}
 ${OPTICAL_TRANSPORT_WGSL}
 ${NATIVE_ENVIRONMENT_SAMPLE_WGSL}
-${physical ? ATMOSPHERE_RUNTIME_WGSL + atmosphereSunWgsl(true) : ""}
+${physical ? ATMOSPHERE_RUNTIME_WGSL + atmosphereCelestialWgsl(true) : ""}
+${useFog ? FOG_TYPES_AND_SAMPLING_WGSL : ""}
 @group(0) @binding(0) var scene_color: texture_2d<f32>;
 @group(0) @binding(1) var depth: texture_depth_2d;
 @group(0) @binding(2) var<uniform> camera: CommandEncoder;
@@ -41,12 +44,149 @@ ${physical ? ATMOSPHERE_RUNTIME_WGSL + atmosphereSunWgsl(true) : ""}
 ${
   clouds
     ? `${cloudBindingsWgsl(0, 21, true)}
-${WEATHER_ENDPOINT_ABI_WGSL}
-@group(0) @binding(37) var opaque_endpoint: texture_2d<u32>;
-struct CloudViewParameters { size: vec4u, origin: vec4f, }
+struct CloudViewParameters { size: vec4u, extra: vec4u, }
 @group(0) @binding(28) var<uniform> cloud_view: CloudViewParameters;
-@group(0) @binding(19) var cloud_l:texture_2d<f32>;
-@group(0) @binding(20) var cloud_t:texture_2d<f32>;`
+@group(0) @binding(19) var cloud_l: texture_2d<f32>;
+@group(0) @binding(20) var cloud_t: texture_2d<f32>;
+
+// WickedEngine volumetricCloud_upsamplePS.hlsl::Gaussian
+fn cloud_upsample_gaussian(x: f32, sigma: f32) -> f32 {
+  return exp(-(x * x) / (2.0 * sigma * sigma));
+}
+
+// Ringing-clamped 5-tap Catmull-Rom bicubic upsampler for interior sky clouds:
+// preserves crisp cauliflower silhouettes without bilinear softening or bright-edge ringing halos.
+fn cloud_sample_catmull_rom_clamped(
+  uv: vec2f,
+  c00: vec2i,
+  c10: vec2i,
+  c01: vec2i,
+  c11: vec2i,
+  samp: sampler
+) -> vec4f {
+  let tex_size = vec2f(textureDimensions(cloud_l));
+  let sample_pos = uv * tex_size;
+  let tex_pos1 = floor(sample_pos - 0.5) + 0.5;
+  let f = sample_pos - tex_pos1;
+
+  let w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+  let w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+  let w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+  let w3 = f * f * (-0.5 + 0.5 * f);
+
+  let w12 = w1 + w2;
+  let offset12 = w2 / max(w12, vec2f(1e-5));
+
+  let inv_size = vec2f(1.0) / tex_size;
+  let uv0 = clamp((tex_pos1 - 1.0) * inv_size, vec2f(0.0), vec2f(1.0));
+  let uv3 = clamp((tex_pos1 + 2.0) * inv_size, vec2f(0.0), vec2f(1.0));
+  let uv12 = clamp((tex_pos1 + offset12) * inv_size, vec2f(0.0), vec2f(1.0));
+
+  let wt = w12.x * w0.y;
+  let wl = w0.x * w12.y;
+  let wc = w12.x * w12.y;
+  let wr = w3.x * w12.y;
+  let wb = w12.x * w3.y;
+  let w_sum = wt + wl + wc + wr + wb;
+
+  var res = vec4f(0.0);
+  res += textureSampleLevel(cloud_l, samp, vec2f(uv12.x, uv0.y), 0.0) * wt;
+  res += textureSampleLevel(cloud_l, samp, vec2f(uv0.x, uv12.y), 0.0) * wl;
+  res += textureSampleLevel(cloud_l, samp, vec2f(uv12.x, uv12.y), 0.0) * wc;
+  res += textureSampleLevel(cloud_l, samp, vec2f(uv3.x, uv12.y), 0.0) * wr;
+  res += textureSampleLevel(cloud_l, samp, vec2f(uv12.x, uv3.y), 0.0) * wb;
+  res /= max(w_sum, 1e-5);
+
+  let s00 = textureLoad(cloud_l, c00, 0);
+  let s10 = textureLoad(cloud_l, c10, 0);
+  let s01 = textureLoad(cloud_l, c01, 0);
+  let s11 = textureLoad(cloud_l, c11, 0);
+  let lo = min(min(s00, s10), min(s01, s11));
+  let hi = max(max(s00, s10), max(s01, s11));
+  let clamped = clamp(res, lo, hi);
+  return vec4f(max(clamped.rgb, vec3f(0.0)), clamp(clamped.a, 0.0, 1.0));
+}
+
+// WickedEngine volumetricCloud_upsamplePS.hlsl: ringing-clamped Catmull-Rom interior + 3x3 Gaussian bilateral edge filter.
+fn cloud_upsample_bilateral(
+  pixel_id: vec2u,
+  full_size: vec2u,
+  t_scene_km: f32,
+  jitter_px: vec2f,
+  samp: sampler
+) -> vec4f {
+  let cloud_dims = vec2i(textureDimensions(cloud_l));
+  let cloud_dims_f = vec2f(cloud_dims);
+  let inv_dims = vec2f(1.0) / cloud_dims_f;
+  // Resolution-independent UV mapping handles renderScale != 1 cleanly when cloud_l targets output res.
+  let cloud_uv = clamp((vec2f(pixel_id) + 0.5 + jitter_px) / vec2f(max(full_size, vec2u(1u))), vec2f(0.0), vec2f(1.0));
+  let cpos = cloud_uv * cloud_dims_f;
+
+  let cbase = vec2i(floor(cpos - 0.5));
+  let c00 = clamp(cbase, vec2i(0), cloud_dims - vec2i(1));
+  let c10 = clamp(cbase + vec2i(1, 0), vec2i(0), cloud_dims - vec2i(1));
+  let c01 = clamp(cbase + vec2i(0, 1), vec2i(0), cloud_dims - vec2i(1));
+  let c11 = clamp(cbase + vec2i(1, 1), vec2i(0), cloud_dims - vec2i(1));
+
+  let ep00 = textureLoad(cloud_t, c00, 0).z;
+  let ep10 = textureLoad(cloud_t, c10, 0).z;
+  let ep01 = textureLoad(cloud_t, c01, 0).z;
+  let ep11 = textureLoad(cloud_t, c11, 0).z;
+  let d00 = select(ep00, 200.0, ep00 <= 1e-4);
+  let d10 = select(ep10, 200.0, ep10 <= 1e-4);
+  let d01 = select(ep01, 200.0, ep01 <= 1e-4);
+  let d11 = select(ep11, 200.0, ep11 <= 1e-4);
+
+  let diff_max = max(
+    max(abs(t_scene_km - d00), abs(t_scene_km - d10)),
+    max(abs(t_scene_km - d01), abs(t_scene_km - d11))
+  );
+  if (diff_max < t_scene_km * 0.2) {
+    return cloud_sample_catmull_rom_clamped(cloud_uv, c00, c10, c01, c11, samp);
+  }
+
+  // Depth discontinuity silhouette: WickedEngine 3x3 Gaussian spatial * range bilateral filter
+  let center_coord = clamp(vec2i(cpos), vec2i(0), cloud_dims - vec2i(1));
+  var sum_col = vec4f(0.0);
+  var sum_w = 0.0;
+  for (var oy = -1; oy <= 1; oy++) {
+    for (var ox = -1; ox <= 1; ox++) {
+      let nc = clamp(center_coord + vec2i(ox, oy), vec2i(0), cloud_dims - vec2i(1));
+      let nd = textureLoad(cloud_t, nc, 0);
+      let n_ep = select(nd.z, 200.0, nd.z <= 1e-4);
+      let spatial_w = cloud_upsample_gaussian(length(vec2f(f32(ox), f32(oy))), 0.5);
+      let range_w = cloud_upsample_gaussian(abs(t_scene_km - n_ep), 1.0);
+      let w = spatial_w * range_w;
+      let nc_uv = (vec2f(nc) + 0.5) * inv_dims;
+      sum_col += textureSampleLevel(cloud_l, samp, nc_uv, 0.0) * w;
+      sum_w += w;
+    }
+  }
+  if (sum_w > 1e-5) {
+    return sum_col / sum_w;
+  }
+  return textureLoad(cloud_l, center_coord, 0);
+}
+
+// Conservative 4-tap minimum cloud transmittance for ultra-bright 50,000-radiance celestial disks:
+// prevents half-res filtering at cloud edges from leaking T=1 clear sky across the sun,
+// and ensures 95%+ opaque clouds smoothly extinguish direct sun disk burn-through.
+fn cloud_celestial_visibility(pixel_id: vec2u, full_size: vec2u, jitter_px: vec2f) -> f32 {
+  let cloud_dims = vec2i(textureDimensions(cloud_l));
+  let cloud_uv = clamp((vec2f(pixel_id) + 0.5 + jitter_px) / vec2f(max(full_size, vec2u(1u))), vec2f(0.0), vec2f(1.0));
+  let cpos = cloud_uv * vec2f(cloud_dims);
+  let cbase = vec2i(floor(cpos - 0.5));
+  let c00 = clamp(cbase, vec2i(0), cloud_dims - vec2i(1));
+  let c10 = clamp(cbase + vec2i(1, 0), vec2i(0), cloud_dims - vec2i(1));
+  let c01 = clamp(cbase + vec2i(0, 1), vec2i(0), cloud_dims - vec2i(1));
+  let c11 = clamp(cbase + vec2i(1, 1), vec2i(0), cloud_dims - vec2i(1));
+  let t00 = clamp(textureLoad(cloud_l, c00, 0).a, 0.0, 1.0);
+  let t10 = clamp(textureLoad(cloud_l, c10, 0).a, 0.0, 1.0);
+  let t01 = clamp(textureLoad(cloud_l, c01, 0).a, 0.0, 1.0);
+  let t11 = clamp(textureLoad(cloud_l, c11, 0).a, 0.0, 1.0);
+  let min_t = min(min(t00, t10), min(t01, t11));
+  return pow(smoothstep(0.05, 0.90, min_t), 1.8);
+}`
     : ""
 }
 @group(0) @binding(6) var output: texture_storage_2d<rgba16float, write>;
@@ -55,11 +195,25 @@ ${
     ? `
 @group(0) @binding(7) var<uniform> environment: PhysicalEnvironmentParameters;
 @group(0) @binding(8) var transmittance: texture_2d<f32>;
-@group(0) @binding(9) var scattering: texture_3d<f32>;
-@group(0) @binding(10) var higher_order: texture_3d<f32>;
+@group(0) @binding(9) var sky_view: texture_2d<f32>;
+@group(0) @binding(10) var aerial_perspective: texture_3d<f32>;
 @group(0) @binding(11) var lut_sampler: sampler;
 `
     : "@group(0) @binding(11) var lut_sampler: sampler;"
+}
+${
+  useFog
+    ? `
+@group(0) @binding(34) var<uniform> fog_params: FogParameters;
+@group(0) @binding(35) var fog_integrated: texture_3d<f32>;
+@group(0) @binding(36) var fog_sky_irradiance: texture_2d<f32>;
+`
+    : ""
+}
+${
+  lightShafts
+    ? `@group(0) @binding(38) var light_shafts_tex: texture_2d<f32>;`
+    : ""
 }
 ${
   oit
@@ -101,6 +255,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let direction = normalize(near_point.xyz / near_point.w - origin);
   let exposure = max(pre_exposure[0], 1e-6);
   var result = color.rgb;
+  var optical_t = vec3f(1.0);
+
   if (z == 0.0) {
     if (settings.x == 2.0) {
       let roughness = clamp(settings.z, 0.0, 1.0);
@@ -108,146 +264,341 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         f32(native_environment_max_mip(source_environment));
       let low = u32(floor(lod));
       let high = min(low + 1u, native_environment_max_mip(source_environment));
-      // Authored texture and current native environment are linear Rec.709.
       let radiance = mix(sample_native_environment_atlas_mip(source_environment, lut_sampler, direction, low),
         sample_native_environment_atlas_mip(source_environment, lut_sampler, direction, high), fract(lod));
       result = eengine_linear_rec709_to_rec2020(radiance * settings.y * exposure);
     }
     ${
-      physical && !clouds
+      physical
         ? `else if (settings.x == 1.0 &&
       (environment.diagnostic_mode == 0u || environment.diagnostic_mode == 1u)) {
-      let position = atmosphere_world_to_planet(origin, environment.world_to_unit);
+      var sky_radiance = vec3f(0.0);
+      ${
+        clouds
+          ? `
+      let position = atmosphere_world_to_planet_radius(origin, environment.world_to_unit, environment.bottom_radius);
       let sun = normalize(environment.sun_direction_world);
-      let sky = atmosphere_sky_transport(position, direction, sun,
-        transmittance, scattering, higher_order, lut_sampler);
+      let moon = normalize(environment.moon_direction_world);
+      let sky = atmosphere_sky_transport_lut(
+        position,
+        direction,
+        environment,
+        transmittance,
+        sky_view,
+        lut_sampler
+      );
+      // WickedEngine Gaussian depth-weighted bilateral cloud upsample on sky pixels
+      let jitter_px = camera.projection_matrix[2].xy * vec2f(0.5, -0.5) * vec2f(size);
+      let cloud_sample = cloud_upsample_bilateral(id.xy, size, 200.0, jitter_px, lut_sampler);
+      let cloud_rgb = max(cloud_sample.rgb, vec3f(0.0));
+      let cloud_trans = clamp(cloud_sample.a, 0.0, 1.0);
+      optical_t = vec3f(cloud_trans);
+
       var disk = 0.0;
-      let chord = direction - sun;
-      if (dot(chord, chord) < ATMOSPHERE_SUN_CHORD_THRESHOLD && environment.solar_disabled == 0u) {
-      let quad = id.xy & vec2u(0xfffffffeu);
-      let q00 = resolve_direction(vec2f(quad), vec2f(size));
-      let q10 = resolve_direction(vec2f(quad + vec2u(1u, 0u)), vec2f(size));
-      let q01 = resolve_direction(vec2f(quad + vec2u(0u, 1u)), vec2f(size));
-      let q11 = resolve_direction(vec2f(quad + vec2u(1u, 1u)), vec2f(size));
-      let neighbor_x = select(select(q10, q00, (id.x & 1u) != 0u),
-        select(q11, q01, (id.x & 1u) != 0u), (id.y & 1u) != 0u);
-      let neighbor_y = select(select(q01, q11, (id.x & 1u) != 0u),
-        select(q00, q10, (id.x & 1u) != 0u), (id.y & 1u) != 0u);
-      disk = atmosphere_sun_coverage(direction, sun, neighbor_x, neighbor_y);
+      var moon_disk = vec3f(0.0);
+      let sun_chord = direction - sun;
+      let moon_chord = direction - moon;
+      let need_quad =
+        (dot(sun_chord, sun_chord) < ATMOSPHERE_SUN_CHORD_THRESHOLD && environment.solar_disabled == 0u) ||
+        (dot(moon_chord, moon_chord) < ATMOSPHERE_MOON_CHORD_THRESHOLD && environment.moon_intensity > 0.0);
+      if (need_quad) {
+        let quad = id.xy & vec2u(0xfffffffeu);
+        let q00 = resolve_direction(vec2f(quad), vec2f(size));
+        let q10 = resolve_direction(vec2f(quad + vec2u(1u, 0u)), vec2f(size));
+        let q01 = resolve_direction(vec2f(quad + vec2u(0u, 1u)), vec2f(size));
+        let q11 = resolve_direction(vec2f(quad + vec2u(1u, 1u)), vec2f(size));
+        let nx = select(select(q10, q00, (id.x & 1u) != 0u), select(q11, q01, (id.x & 1u) != 0u), (id.y & 1u) != 0u);
+        let ny = select(select(q01, q11, (id.x & 1u) != 0u), select(q00, q10, (id.x & 1u) != 0u), (id.y & 1u) != 0u);
+        if (environment.solar_disabled == 0u) {
+          disk = atmosphere_sun_coverage(direction, sun, nx, ny);
+        }
+        moon_disk = atmosphere_moon_disk_radiance(direction, moon, sun, environment.moon_intensity, nx, ny);
       }
-      let radiance = sky.luminance * environment.sky_luminance_scale +
-        atmosphere_solar_luminance(environment.sun_irradiance) * disk * sky.transmittance;
-      result = eengine_linear_rec709_to_rec2020(radiance * exposure);
+      let far_celestial = (atmosphere_solar_luminance(environment.sun_irradiance) * disk + moon_disk) * sky.transmittance;
+      let celestial_vis = select(cloud_trans, cloud_celestial_visibility(id.xy, size, jitter_px), need_quad);
+      var solar_aureole = vec3f(0.0);
+      if (environment.solar_disabled == 0u && dot(direction, sun) > 0.96) {
+        let sun_dir_irr = atmosphere_sun_direct_irradiance(origin, environment, transmittance, lut_sampler);
+        solar_aureole = atmosphere_solar_aureole_radiance(
+          direction,
+          sun,
+          sun_dir_irr,
+          sky.transmittance,
+          environment.mie_scattering.x
+        );
+      }
+      let stars = atmosphere_starfield_radiance(direction, environment.star_intensity, sky.transmittance * cloud_trans, settings.w);
+      sky_radiance = cloud_rgb * environment.sky_luminance_scale +
+        cloud_trans * (sky.luminance * environment.sky_luminance_scale + solar_aureole) +
+        celestial_vis * far_celestial +
+        stars;
+          `
+          : `
+      let position = atmosphere_world_to_planet_radius(origin, environment.world_to_unit, environment.bottom_radius);
+      let sun = normalize(environment.sun_direction_world);
+      let moon = normalize(environment.moon_direction_world);
+      let sky = atmosphere_sky_transport_lut(
+        position,
+        direction,
+        environment,
+        transmittance,
+        sky_view,
+        lut_sampler
+      );
+      var disk = 0.0;
+      var moon_disk = vec3f(0.0);
+      let sun_chord = direction - sun;
+      let moon_chord = direction - moon;
+      let need_quad =
+        (dot(sun_chord, sun_chord) < ATMOSPHERE_SUN_CHORD_THRESHOLD && environment.solar_disabled == 0u) ||
+        (dot(moon_chord, moon_chord) < ATMOSPHERE_MOON_CHORD_THRESHOLD && environment.moon_intensity > 0.0);
+      if (need_quad) {
+        let quad = id.xy & vec2u(0xfffffffeu);
+        let q00 = resolve_direction(vec2f(quad), vec2f(size));
+        let q10 = resolve_direction(vec2f(quad + vec2u(1u, 0u)), vec2f(size));
+        let q01 = resolve_direction(vec2f(quad + vec2u(0u, 1u)), vec2f(size));
+        let q11 = resolve_direction(vec2f(quad + vec2u(1u, 1u)), vec2f(size));
+        let neighbor_x = select(select(q10, q00, (id.x & 1u) != 0u),
+          select(q11, q01, (id.x & 1u) != 0u), (id.y & 1u) != 0u);
+        let neighbor_y = select(select(q01, q11, (id.x & 1u) != 0u),
+          select(q00, q10, (id.x & 1u) != 0u), (id.y & 1u) != 0u);
+        if (environment.solar_disabled == 0u) {
+          disk = atmosphere_sun_coverage(direction, sun, neighbor_x, neighbor_y);
+        }
+        moon_disk = atmosphere_moon_disk_radiance(
+          direction,
+          moon,
+          sun,
+          environment.moon_intensity,
+          neighbor_x,
+          neighbor_y
+        );
+      }
+      var solar_aureole = vec3f(0.0);
+      if (environment.solar_disabled == 0u && dot(direction, sun) > 0.96) {
+        let sun_dir_irr = atmosphere_sun_direct_irradiance(origin, environment, transmittance, lut_sampler);
+        solar_aureole = atmosphere_solar_aureole_radiance(
+          direction,
+          sun,
+          sun_dir_irr,
+          sky.transmittance,
+          environment.mie_scattering.x
+        );
+      }
+      let stars = atmosphere_starfield_radiance(direction, environment.star_intensity, sky.transmittance, settings.w);
+      sky_radiance = sky.luminance * environment.sky_luminance_scale + solar_aureole +
+        (atmosphere_solar_luminance(environment.sun_irradiance) * disk + moon_disk) * sky.transmittance +
+        stars;
+          `
+      }
+      ${
+        useFog
+          ? `if (fog_is_enabled(fog_params)) {
+        var sky_fog_cloud_vis = 1.0;
+        ${
+          clouds
+            ? `if ((fog_params.control_and_counts.x & FOG_FLAG_CLOUDS_BSM_BIT) != 0u) {
+          let sky_far_start = select(0.0, fog_froxel_far_ray_distance(direction, fog_params), fog_is_froxel_enabled(fog_params));
+          let sky_far_end = min(fog_params.height_range_and_flags.y, sky_far_start + 5000.0);
+          let v0 = cloud_solar_world(origin + direction * mix(sky_far_start, sky_far_end, 0.15));
+          let v1 = cloud_solar_world(origin + direction * mix(sky_far_start, sky_far_end, 0.48));
+          let v2 = cloud_solar_world(origin + direction * mix(sky_far_start, sky_far_end, 0.82));
+          // Multi-point segment average + physical multi-scattering floor so distant horizon haze stays luminous.
+          sky_fog_cloud_vis = mix(0.72, 1.0, (v0 + v1 + v2) * 0.33333334);
+        }`
+            : ""
+        }
+        let sky_h_dir = normalize(vec3f(direction.x, max(direction.y, 0.004), direction.z));
+        let sky_h_rad = atmosphere_sky_radiance_lut(
+          position,
+          sky_h_dir,
+          environment,
+          transmittance,
+          sky_view,
+          lut_sampler
+        ) * environment.sky_luminance_scale;
+        let fog_sky = fog_evaluate_unified_horizon_lit(
+          uv,
+          origin,
+          direction,
+          0.0,
+          fog_params.height_range_and_flags.y,
+          true,
+          sky_fog_cloud_vis,
+          sky_h_rad,
+          fog_params,
+          environment,
+          fog_integrated,
+          transmittance,
+          fog_sky_irradiance,
+          lut_sampler
+        );
+        sky_radiance = fog_sky.inscattering + fog_sky.transmittance * sky_radiance;
+        optical_t *= fog_sky.transmittance;
+      }`
+          : ""
+      }
+      result = eengine_linear_rec709_to_rec2020(sky_radiance * exposure);
     }`
         : ""
     }
   } ${
-    physical && !clouds
-      ? `else if (environment.aerial_disabled == 0u &&
-    (environment.diagnostic_mode == 0u || environment.diagnostic_mode == 5u)) {
+    physical
+      ? `else if (environment.diagnostic_mode == 0u || environment.diagnostic_mode == 5u) {
     let point = camera.view_projection_matrix_inverse * vec4f(ndc, z, 1.0);
-    let transport = atmosphere_aerial_to_point(
-      atmosphere_world_to_planet(origin, environment.world_to_unit),
-      atmosphere_world_to_planet(point.xyz / point.w, environment.world_to_unit),
-      normalize(environment.sun_direction_world), transmittance, scattering, higher_order, lut_sampler);
-    result = eengine_apply_optical_transport(color.rgb,
-      transport.inscattering * environment.sky_luminance_scale * exposure, transport.transmittance);
+    let end_world = point.xyz / point.w;
+    let opaque_ray_dist = length(end_world - origin);
+    let linear_depth = max(-(camera.view_matrix * vec4f(end_world, 1.0)).z, 0.0);
+    var seg_inscatter = vec3f(0.0);
+    var seg_trans = vec3f(1.0);
+    ${
+      useFog
+        ? `if (fog_is_enabled(fog_params)) {
+      var op_fog_cloud_vis = 1.0;
+      ${
+        clouds
+          ? `if ((fog_params.control_and_counts.x & FOG_FLAG_CLOUDS_BSM_BIT) != 0u) {
+        let op_far_start = select(0.0, fog_froxel_far_ray_distance(direction, fog_params), fog_is_froxel_enabled(fog_params));
+        let op_far_end = min(opaque_ray_dist, fog_params.height_range_and_flags.y);
+        if (op_far_end > op_far_start + 1e-3) {
+          let seg_end = min(op_far_end, op_far_start + 5000.0);
+          let v0 = cloud_solar_world(origin + direction * mix(op_far_start, seg_end, 0.15));
+          let v1 = cloud_solar_world(origin + direction * mix(op_far_start, seg_end, 0.48));
+          let v2 = cloud_solar_world(origin + direction * mix(op_far_start, seg_end, 0.82));
+          op_fog_cloud_vis = mix(0.72, 1.0, (v0 + v1 + v2) * 0.33333334);
+        }
+      }`
+          : ""
+      }
+      let op_cam_pos = atmosphere_world_to_planet_radius(origin, environment.world_to_unit, environment.bottom_radius);
+      let op_h_dir = normalize(vec3f(direction.x, max(direction.y, 0.004), direction.z));
+      let op_h_rad = atmosphere_sky_radiance_lut(
+        op_cam_pos,
+        op_h_dir,
+        environment,
+        transmittance,
+        sky_view,
+        lut_sampler
+      ) * environment.sky_luminance_scale;
+      let fog_opt = fog_evaluate_unified_horizon_lit(
+        uv,
+        origin,
+        direction,
+        linear_depth,
+        opaque_ray_dist,
+        false,
+        op_fog_cloud_vis,
+        op_h_rad,
+        fog_params,
+        environment,
+        fog_integrated,
+        transmittance,
+        fog_sky_irradiance,
+        lut_sampler
+      );
+      seg_inscatter = fog_opt.inscattering;
+      seg_trans = fog_opt.transmittance;
+    }`
+        : ""
+    }
+    if (environment.aerial_disabled == 0u) {
+      let cos_view_ap = max(linear_depth / max(opaque_ray_dist, 1e-4), 0.1);
+      let aerial_start_km = environment.aerial_start_distance_km / cos_view_ap;
+      let transport = atmosphere_aerial_lookup_offset(
+        uv,
+        atmosphere_world_to_planet_radius(origin, environment.world_to_unit, environment.bottom_radius),
+        atmosphere_world_to_planet_radius(end_world, environment.world_to_unit, environment.bottom_radius),
+        aerial_start_km,
+        environment,
+        transmittance,
+        aerial_perspective,
+        lut_sampler
+      );
+      // AerialPerspective starts at aerial_start_distance_km / cos_view (= froxel_far / cos_view),
+      // so Froxel, Analytic Height Fog, and AerialPerspective never double-count even at FOV corners.
+      seg_inscatter += seg_trans * transport.inscattering * environment.sky_luminance_scale;
+      seg_trans *= transport.transmittance;
+    }
+    optical_t = seg_trans;
+    result = eengine_apply_optical_transport(color.rgb, seg_inscatter * exposure, seg_trans);
+    ${
+      clouds
+        ? `{
+      // WickedEngine Gaussian bilateral opaque cloud composite using independent frontDepthKm (cd.y)
+      // and hit mask (cd.w): distant peaks behind low cloud banks composite smoothly while foreground
+      // buildings/silhouettes remain razor-sharp with zero cloud bleed.
+      let dist_km = opaque_ray_dist * environment.world_to_unit;
+      let c_dims = vec2i(textureDimensions(cloud_l));
+      let center_c = clamp(vec2i(uv * vec2f(c_dims)), vec2i(0), c_dims - vec2i(1));
+      var c_sum_rad = vec3f(0.0);
+      var c_sum_t = 0.0;
+      var c_sum_blend = 0.0;
+      var c_sum_w = 0.0;
+      for (var oy = -1; oy <= 1; oy++) {
+        for (var ox = -1; ox <= 1; ox++) {
+          let coord = clamp(center_c + vec2i(ox, oy), vec2i(0), c_dims - vec2i(1));
+          let cd = textureLoad(cloud_t, coord, 0);
+          let n_ep = select(cd.z, 200.0, cd.z <= 1e-4);
+          let sw = cloud_upsample_gaussian(length(vec2f(f32(ox), f32(oy))), 0.5);
+          let rw = cloud_upsample_gaussian(abs(dist_km - n_ep), 1.0);
+          let w = sw * rw;
+          if (cd.w > 0.5 && cd.y > 0.05 && dist_km > cd.y + 0.15) {
+            let cl = textureLoad(cloud_l, coord, 0);
+            let db = smoothstep(cd.y + 0.15, cd.y + 0.85, dist_km);
+            c_sum_rad += max(cl.rgb, vec3f(0.0)) * (w * db);
+            c_sum_t += mix(1.0, clamp(cl.a, 0.0, 1.0), db) * w;
+            c_sum_blend += db * w;
+            c_sum_w += w;
+          }
+        }
+      }
+      if (c_sum_w > 1e-4 && c_sum_blend > 1e-4) {
+        let ct = clamp(c_sum_t / c_sum_w, 0.0, 1.0);
+        let c_rad = eengine_linear_rec709_to_rec2020((c_sum_rad / c_sum_w) * environment.sky_luminance_scale * exposure);
+        result = result * ct + c_rad;
+        optical_t *= vec3f(ct);
+      }
+    }`
+        : ""
+    }
   }`
       : ""
   }
   ${
-    clouds
-      ? `
-  let cloud_pixel = clamp(pixel / i32(cloud_view.size.w), vec2i(0), vec2i(textureDimensions(cloud_l)) - 1);
-  var optical_l = vec4f(0.0);
-  var optical_t = vec3f(1.0);
-  if z == 0.0 {
-    optical_l = textureLoad(cloud_l, cloud_pixel, 0);
-    optical_t = textureLoad(cloud_t, cloud_pixel, 0).rgb;
-    // The cloud grid is unjittered; sample it where this jittered pixel looks.
-    let jitter_px = camera.projection_matrix[2].xy * vec2f(.5, -.5) * vec2f(size);
-    let position = (vec2f(id.xy) + .5 + jitter_px) / f32(cloud_view.size.w) - .5;
-    let base = vec2i(floor(position));
-    let fraction = fract(position);
-    var sum_l = vec3f(0.0);
-    var sum_t = vec3f(0.0);
-    var weights = 0.0;
-    // Sky pixels magnify the quarter-resolution cloud grid by 4x. Bilinear
-    // magnification shows the grid as stair steps on hard cloud edges, so use
-    // a 4x4 cubic B-spline (C2, non-negative weights, no ringing) instead.
-    let f = fraction; let f2 = f * f; let f3 = f2 * f;
-    var bw = array<vec2f, 4>((1.0 - f) * (1.0 - f) * (1.0 - f) / 6.0,
-      (3.0 * f3 - 6.0 * f2 + 4.0) / 6.0,
-      (-3.0 * f3 + 3.0 * f2 + 3.0 * f + 1.0) / 6.0,
-      f3 / 6.0);
-    // Optional sharp filter: Catmull-Rom (no blur), clamped to the nearest
-    // 2x2 texels so it cannot overshoot into halos or amplify reprojection.
-    // reserved.w: 1 = Catmull-Rom; 2 = BC cubic blending the B-spline and
-    // Catmull-Rom kernels by temporal.w (0 = smooth, 1 = sharp; 0.67 ~ Mitchell).
-    let sharp = cloud_parameters.reserved.w > 0.0;
-    var cw = array<vec2f, 4>(f * (-.5 + f * (1.0 - .5 * f)), 1.0 + f2 * (-2.5 + 1.5 * f),
-      f * (.5 + f * (2.0 - 1.5 * f)), f2 * (-.5 + .5 * f));
-    if cloud_parameters.reserved.w > 1.5 {
-      let k = clamp(cloud_parameters.temporal.w, 0.0, 1.0);
-      for (var i = 0u; i < 4u; i++) { cw[i] = mix(bw[i], cw[i], k); }
+    lightShafts
+      ? `{
+    let is_sky_px = z <= 1e-6;
+    var shaft_weight = 1.0;
+    if (!is_sky_px) {
+      let sp = camera.view_projection_matrix_inverse * vec4f(ndc, z, 1.0);
+      let s_dist = length(sp.xyz / sp.w - origin);
+      // Screen-space crepuscular rays apply across sky, distant silhouettes, and architectural colonnades
+      // without bleeding halos onto near camera foreground occluders.
+      shaft_weight = smoothstep(2.0, 14.0, s_dist);
     }
-    var cr_l = vec3f(0.0); var cr_t = vec3f(0.0); var cr_w = 0.0;
-    var cr_low_l = vec3f(1e30); var cr_high_l = vec3f(-1e30);
-    var cr_low_t = vec3f(1e30); var cr_high_t = vec3f(-1e30);
-    for (var tap = 0u; tap < 16u; tap++) {
-      let offset = vec2i(i32(tap & 3u) - 1, i32(tap >> 2u) - 1);
-      let coord = clamp(base + offset, vec2i(0), vec2i(textureDimensions(cloud_l)) - 1);
-      let l = textureLoad(cloud_l, coord, 0);
-      let t = textureLoad(cloud_t, coord, 0);
-      if t.a > 0.0 { continue; }
-      let weight = bw[tap & 3u].x * bw[tap >> 2u].y;
-      sum_l += l.rgb * weight;
-      sum_t += t.rgb * weight;
-      weights += weight;
-      if sharp {
-        let cweight = cw[tap & 3u].x * cw[tap >> 2u].y;
-        cr_l += l.rgb * cweight; cr_t += t.rgb * cweight; cr_w += cweight;
-        if all(offset >= vec2i(0)) && all(offset <= vec2i(1)) {
-          cr_low_l = min(cr_low_l, l.rgb); cr_high_l = max(cr_high_l, l.rgb);
-          cr_low_t = min(cr_low_t, t.rgb); cr_high_t = max(cr_high_t, t.rgb);
-        }
-      }
+    // 4-tap sky-mask bilateral upsample from 1/4-res light shafts to prevent silhouette halos.
+    let s_dims = vec2i(textureDimensions(light_shafts_tex));
+    let spos = (vec2f(id.xy) + 0.5) * 0.25 - 0.5;
+    let sbase = vec2i(floor(spos));
+    let sfrac = fract(spos);
+    let target_sky = select(0.0, 1.0, is_sky_px);
+    var s_sum = vec3f(0.0);
+    var s_w = 0.0;
+    for (var tap = 0u; tap < 4u; tap++) {
+      let off = vec2i(i32(tap & 1u), i32(tap >> 1u));
+      let coord = clamp(sbase + off, vec2i(0), s_dims - vec2i(1));
+      let st = textureLoad(light_shafts_tex, coord, 0);
+      let bw = select(1.0 - sfrac.x, sfrac.x, (tap & 1u) != 0u) *
+        select(1.0 - sfrac.y, sfrac.y, (tap >> 1u) != 0u);
+      let bilateral_w = exp(-abs(st.a - target_sky) * 4.5);
+      let w = bw * bilateral_w;
+      s_sum += st.rgb * w;
+      s_w += w;
     }
-    if sharp && cr_w > .5 && all(cr_high_l >= cr_low_l) {
-      optical_l = vec4f(clamp(cr_l / cr_w, cr_low_l, cr_high_l), optical_l.a);
-      optical_t = clamp(cr_t / cr_w, cr_low_t, cr_high_t);
-    } else if weights > 0.0 {
-      optical_l = vec4f(sum_l / weights, optical_l.a);
-      optical_t = sum_t / weights;
-    }
-  }
-  if z > 0.0 {
-    let endpoint = textureLoad(opaque_endpoint, pixel, 0);
-    optical_t = weather_endpoint_transmittance(endpoint);
-    result = eengine_apply_optical_transport(color.rgb,
-      weather_endpoint_luminance(endpoint) * exposure, optical_t);
-  } else if settings.x==1.0 {
-    let start=cloud_planet(origin,cloud_parameters);
-
-    var disk=0.0;
-    if environment.solar_disabled==0u {
-      let sun=normalize(environment.sun_direction_world);
-      let quad=id.xy&vec2u(0xfffffffeu);
-      let q00=resolve_direction(vec2f(quad),vec2f(size));
-      let q10=resolve_direction(vec2f(quad+vec2u(1u,0u)),vec2f(size));
-      let q01=resolve_direction(vec2f(quad+vec2u(0u,1u)),vec2f(size));
-      let q11=resolve_direction(vec2f(quad+vec2u(1u,1u)),vec2f(size));
-      let nx=select(select(q10,q00,(id.x&1u)!=0u),select(q11,q01,(id.x&1u)!=0u),(id.y&1u)!=0u);
-      let ny=select(select(q01,q11,(id.x&1u)!=0u),select(q00,q10,(id.x&1u)!=0u),(id.y&1u)!=0u);
-      disk=atmosphere_sun_coverage(direction,sun,nx,ny);
-    }
-    let far_sun=atmosphere_solar_luminance(environment.sun_irradiance)*disk;
-    result=eengine_linear_rec709_to_rec2020((optical_l.rgb*environment.sky_luminance_scale+optical_t*far_sun)*exposure);
-  } else {
-    result=eengine_apply_optical_transport(result,optical_l.rgb*exposure,optical_t);
-  }
-
-  `
+    let fallback_s = textureSampleLevel(light_shafts_tex, lut_sampler, uv, 0.0).rgb;
+    let shaft_rgb = select(fallback_s, s_sum / s_w, s_w > 1e-5) * shaft_weight;
+    result += eengine_linear_rec709_to_rec2020(max(shaft_rgb, vec3f(0.0)) * exposure);
+  }`
       : ""
   }
   ${
@@ -275,8 +626,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       ? `
   let prior = textureLoad(opaque_mask, pixel, 0);
   let mixed_coverage = coverage * (1.0 - coverage);
-  textureStore(final_mask, pixel, vec4f(${clouds ? "max(prior.r,max(mixed_coverage,clamp(1.0-dot(optical_t,vec3f(.333333)),0.0,1.0)*cloud_parameters.composite.x))" : "max(prior.r,mixed_coverage)"}, prior.g, prior.ba));
-  textureStore(final_transparency, pixel, vec4f(${clouds ? "max(mixed_coverage,clamp(1.0-dot(optical_t,vec3f(.333333)),0.0,1.0)*cloud_parameters.composite.x)" : "mixed_coverage"}));
+  textureStore(final_mask, pixel, vec4f(${clouds ? "max(prior.r,max(mixed_coverage,clamp(1.0-dot(optical_t,vec3f(.333333)),0.0,1.0)*cloud_parameters.march.w))" : "max(prior.r,mixed_coverage)"}, prior.g, prior.ba));
+  textureStore(final_transparency, pixel, vec4f(${clouds ? "max(mixed_coverage,clamp(1.0-dot(optical_t,vec3f(.333333)),0.0,1.0)*cloud_parameters.march.w)" : "mixed_coverage"}));
   `
       : ""
   }
@@ -286,17 +637,22 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   ${
     clouds && masks && !oit
       ? `
-  let prior=textureLoad(opaque_mask,pixel,0);
-  // composite.x scales how strongly cloud opacity marks pixels reactive for
-  // the upscaler (1 = original). The cloud grid has its own temporal
-  // reconstruction, so a lower value lets the upscaler accumulate clouds.
-  let coverage=clamp(1.0-dot(optical_t,vec3f(.333333)),0.0,1.0)*cloud_parameters.composite.x;
-  textureStore(final_mask,pixel,vec4f(max(prior.r,coverage),prior.g,prior.ba));
-  textureStore(final_transparency,pixel,vec4f(coverage));
+  let prior = textureLoad(opaque_mask, pixel, 0);
+  let coverage = clamp(1.0 - dot(optical_t, vec3f(.333333)), 0.0, 1.0) * cloud_parameters.march.w;
+  textureStore(final_mask, pixel, vec4f(max(prior.r, coverage), prior.g, prior.ba));
+  textureStore(final_transparency, pixel, vec4f(coverage));
 `
       : ""
   }
-  textureStore(output, pixel, vec4f(result, color.a));
+  // Preserve solar chromaticity while keeping rgba16float output well inside FSR3 inverse_tonemap
+  // headroom (<= 4096 = +12 EV above white, far below f16 max 65504 and FSR3 1/0.000061 = 16393)
+  // so extreme physical solar disk radiance never overflows f16 or rings in YCoCg Lanczos2.
+  var out_rgb = max(result, vec3f(0.0));
+  let peak_out = max(out_rgb.r, max(out_rgb.g, out_rgb.b));
+  if (peak_out > 4096.0) {
+    out_rgb *= 4096.0 / peak_out;
+  }
+  textureStore(output, pixel, vec4f(out_rgb, color.a));
 }
 `;
   if (diagnostic && clouds) {
@@ -329,7 +685,6 @@ export class EnvironmentResolvePass {
   private readonly black: GPUTexture;
   private readonly blackView: GPUTextureView;
   private readonly sampler: GPUSampler;
-  private endpoints?: WeatherEndpoints;
 
   constructor(private readonly device: GPUDevice) {
     this.black = device.createTexture({
@@ -351,9 +706,12 @@ export class EnvironmentResolvePass {
     oit: boolean,
     masks: boolean,
     clouds = false,
+    fog = false,
+    lightShafts = false,
     diagnostic = false
   ): PreparedComputePipeline {
-    const key = `${physical}/${oit}/${masks}/${clouds}/${diagnostic}`;
+    const useFog = physical && fog;
+    const key = `${physical}/${oit}/${masks}/${clouds}/${useFog}/${lightShafts}/${diagnostic}`;
     let pipeline = this.pipelines.get(key);
     if (pipeline) {
       return pipeline;
@@ -384,25 +742,35 @@ export class EnvironmentResolvePass {
       entries.push(
         buffer(7, "uniform"),
         texture(8, "float"),
-        texture(9, "float", "3d"),
+        texture(9, "float", "2d"),
         texture(10, "float", "3d"),
         { binding: 11, visibility: 4, sampler: { type: "filtering" } }
       );
     }
-    if (oit) {
-      entries.push(texture(12, "unfilterable-float"), texture(13, "unfilterable-float"));
+    if (useFog) {
+      entries.push(
+        buffer(34, "uniform"),
+        texture(35, "float", "3d"),
+        texture(36, "float", "2d")
+      );
+    }
+    if (lightShafts) {
+      entries.push(texture(38, "float", "2d"));
     }
     if (oit) {
-      entries.push(texture(17, "float"), buffer(18, "read-only-storage"));
+      entries.push(
+        texture(12, "unfilterable-float"),
+        texture(13, "unfilterable-float"),
+        texture(17, "float"),
+        buffer(18, "read-only-storage")
+      );
     }
     if (clouds) {
-      this.endpoints ??= new WeatherEndpoints(this.device);
       entries.push(
         texture(19, "float"),
         texture(20, "float"),
         ...cloudLayoutEntries(21, 4, true),
-        buffer(28, "uniform"),
-        texture(37, "uint")
+        buffer(28, "uniform")
       );
     }
     if (masks) {
@@ -421,7 +789,7 @@ export class EnvironmentResolvePass {
       layout: this.device.createPipelineLayout({ bindGroupLayouts: [layout] }),
       compute: {
         module: this.device.createShaderModule({
-          code: environmentResolveWgsl(physical, oit, masks, clouds, diagnostic)
+          code: environmentResolveWgsl(physical, oit, masks, clouds, useFog, lightShafts, diagnostic)
         }),
         entryPoint: "main"
       }
@@ -435,39 +803,32 @@ export class EnvironmentResolvePass {
     oit: boolean;
     masks: boolean;
     clouds: boolean;
+    fog?: boolean;
+    lightShafts?: boolean;
     diagnostic?: boolean;
   }): Promise<void> {
     if (profile) {
-      const { physical, oit, masks, clouds, diagnostic } = profile;
-      await this.pipeline(physical, oit, masks, clouds, false).prepare();
-      if (clouds) {
-        await this.endpoints!.prepare();
-      }
+      const { physical, oit, masks, clouds, fog = false, lightShafts = false, diagnostic = false } = profile;
+      await this.pipeline(physical, oit, masks, clouds, fog, lightShafts, false).prepare();
       if (diagnostic && clouds) {
-        await this.pipeline(physical, oit, masks, clouds, true).prepare();
-        await this.endpoints!.prepareDiagnostics();
+        await this.pipeline(physical, oit, masks, clouds, fog, lightShafts, true).prepare();
       }
       return;
     }
-    await Promise.all([
-      this.pipeline(false, false, false).prepare(),
-      this.pipeline(true, false, false).prepare()
-    ]);
+    const jobs: Promise<unknown>[] = [];
+    for (const physical of [false, true]) {
+      for (const oit of [false, true]) {
+        for (const masks of [false, true]) {
+          jobs.push(this.pipeline(physical, oit, masks, false, false, false, false).prepare());
+        }
+      }
+    }
+    await Promise.all(jobs);
   }
 
   addToGraph(
     graph: FrameGraph,
     input: {
-      oit?: { accumulation: ResourceId; reveal: ResourceId; nearColor: ResourceId; layers: ResourceId };
-      clouds?: {
-        luminance: ResourceId;
-        transmission: ResourceId;
-        table: ResourceId;
-        prefix: ResourceId;
-        parameters: ResourceId;
-        selection: CloudSelection;
-      };
-      temporal?: { opaque: ResourceId; output: ResourceId; transparency: ResourceId };
       scene: ResourceId;
       depth: ResourceId;
       camera: ResourceId;
@@ -475,80 +836,41 @@ export class EnvironmentResolvePass {
       source?: ResourceId;
       environment?: ResourceId;
       transmittance?: ResourceId;
-      scattering?: ResourceId;
-      higherOrder?: ResourceId;
+      skyView?: ResourceId;
+      aerialPerspective?: ResourceId;
+      multiScattering?: ResourceId;
+      fog?: {
+        parameters: ResourceId;
+        integrated: ResourceId;
+        skyIrradiance: ResourceId;
+      };
+      lightShafts?: ResourceId;
+      clouds?: {
+        luminance: ResourceId;
+        transmission: ResourceId;
+        parameters: ResourceId;
+        selection: CloudSelection;
+      };
+      oit?: { accumulation: ResourceId; reveal: ResourceId; nearColor?: ResourceId; layers?: ResourceId };
+      temporal?: { opaque: ResourceId; output?: ResourceId; transparency?: ResourceId };
       width: number;
       height: number;
-      settings: { source: EnvironmentSource; exposure: number; blur: number };
+      settings: { source: EnvironmentSource; exposure: number; blur: number; timeSeconds?: number };
     }
   ): ResourceId {
     const physical = input.environment !== undefined;
-    let opaqueEndpoint: ResourceId | undefined;
-    if (input.clouds) {
-      const { width, height } = input;
-      const limits = this.device.limits;
-      const queueBytes = 32 + width * height * 4;
-      const rayGroups = Math.ceil((width * height) / 64);
-      if (
-        ![width, height].every((extent) =>
-          Number.isSafeInteger(extent) && extent > 0 && extent <= limits.maxTextureDimension2D &&
-          Math.ceil(extent / 8) <= limits.maxComputeWorkgroupsPerDimension
-        ) ||
-        !Number.isSafeInteger(queueBytes) ||
-        width * height > 0xffffffff - 63 ||
-        queueBytes > limits.maxStorageBufferBindingSize ||
-        queueBytes > limits.maxBufferSize ||
-        Math.min(65535, rayGroups) > limits.maxComputeWorkgroupsPerDimension ||
-        Math.ceil(rayGroups / 65535) > limits.maxComputeWorkgroupsPerDimension
-      ) {
-        throw new RangeError("Complete weather endpoint working set exceeds negotiated capacity");
-      }
-      const endpoint = graph.add("Weather/opaque endpoint transport", input, (data, resources, context) => {
-        this.endpoints!.encode(context.encoder as GPUCommandContext, {
-          width: data.width,
-          height: data.height,
-          camera: resources.get(data.camera) as GPUBuffer,
-          depth: resolveTextureView(resources.get(data.depth)),
-          luminance: resolveTextureView(resources.get(data.clouds!.luminance)),
-          transmission: resolveTextureView(resources.get(data.clouds!.transmission)),
-          output: resolveTextureView(resources.get(opaqueEndpoint!)),
-          selection: data.clouds!.selection,
-          parameters: resources.get(data.clouds!.parameters) as GPUBuffer,
-          table: resources.get(data.clouds!.table) as GPUBuffer,
-          prefix: resources.get(data.clouds!.prefix) as GPUBuffer,
-          air: [data.transmittance!, data.scattering!, data.higherOrder!].map((id) =>
-            resolveTextureView(resources.get(id))
-          ),
-          sampler: this.sampler
-        });
-      });
-      opaqueEndpoint = endpoint.create("Weather/opaque endpoint optics", {
-        kind: "transient_texture",
-        width: input.width,
-        height: input.height,
-        format: WEATHER_ENDPOINT_FORMAT,
-        domain: "internal-full",
-        usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC
-      });
-      endpoint.write(opaqueEndpoint);
-      for (const id of [
-        input.camera,
-        input.depth,
-        input.clouds.luminance,
-        input.clouds.transmission,
-        input.clouds.parameters,
-        input.clouds.table,
-        input.clouds.prefix,
-        input.transmittance!,
-        input.scattering!,
-        input.higherOrder!
-      ]) {
-        endpoint.read(id);
-      }
-    }
-    const pipeline = this.pipeline(physical, !!input.oit, !!input.temporal, !!input.clouds);
+    const hasFog = physical && input.fog !== undefined;
+    const hasLightShafts = input.lightShafts !== undefined;
+    const pipeline = this.pipeline(
+      physical,
+      !!input.oit,
+      !!input.temporal,
+      !!input.clouds,
+      hasFog,
+      hasLightShafts
+    );
     const diagnosticPipeline = input.clouds
-      ? this.pipeline(physical, !!input.oit, !!input.temporal, true, true)
+      ? this.pipeline(physical, !!input.oit, !!input.temporal, true, hasFog, hasLightShafts, true)
       : null;
     const node = graph.add("Environment/Unified Resolve", input, (data, resources, context) => {
       const command = context.encoder as GPUCommandContext;
@@ -557,7 +879,7 @@ export class EnvironmentResolvePass {
         settings.source === "physical" ? 1 : settings.source === "authored" ? 2 : 0,
         settings.exposure,
         settings.blur,
-        0
+        settings.timeSeconds ?? 0
       ]);
       const parameters = command.allocateTransientBufferAndLoad(values.buffer, GPUBufferUsage.UNIFORM);
       const entries: GPUBindGroupEntry[] = [
@@ -577,21 +899,31 @@ export class EnvironmentResolvePass {
         entries.push(
           { binding: 7, resource: { buffer: resources.get(data.environment!) as GPUBuffer } },
           { binding: 8, resource: resolveTextureView(resources.get(data.transmittance!)) },
-          { binding: 9, resource: resolveTextureView(resources.get(data.scattering!)) },
-          { binding: 10, resource: resolveTextureView(resources.get(data.higherOrder!)) },
+          { binding: 9, resource: resolveTextureView(resources.get(data.skyView!)) },
+          { binding: 10, resource: resolveTextureView(resources.get(data.aerialPerspective!)) },
           { binding: 11, resource: this.sampler }
         );
       } else {
         entries.push({ binding: 11, resource: this.sampler });
       }
-      if (data.clouds)
+      if (hasFog && data.fog) {
+        entries.push(
+          { binding: 34, resource: { buffer: resources.get(data.fog.parameters) as GPUBuffer } },
+          { binding: 35, resource: resolveTextureView(resources.get(data.fog.integrated)) },
+          { binding: 36, resource: resolveTextureView(resources.get(data.fog.skyIrradiance)) }
+        );
+      }
+      if (hasLightShafts && data.lightShafts !== undefined) {
+        entries.push({ binding: 38, resource: resolveTextureView(resources.get(data.lightShafts)) });
+      }
+      if (data.clouds) {
         entries.push(
           ...cloudEntries(data.clouds.selection, 21, true),
           { binding: 28, resource: { buffer: resources.get(data.clouds.parameters) as GPUBuffer } },
           { binding: 19, resource: resolveTextureView(resources.get(data.clouds.luminance)) },
-          { binding: 20, resource: resolveTextureView(resources.get(data.clouds.transmission)) },
-          { binding: 37, resource: resolveTextureView(resources.get(opaqueEndpoint!)) }
+          { binding: 20, resource: resolveTextureView(resources.get(data.clouds.transmission)) }
         );
+      }
       if (data.oit) {
         entries.push(
           { binding: 12, resource: resolveTextureView(resources.get(data.oit.accumulation)) },
@@ -607,8 +939,8 @@ export class EnvironmentResolvePass {
       if (data.temporal) {
         entries.push(
           { binding: 14, resource: resolveTextureView(resources.get(data.temporal.opaque)) },
-          { binding: 15, resource: resolveTextureView(resources.get(data.temporal.output)) },
-          { binding: 16, resource: resolveTextureView(resources.get(data.temporal.transparency)) }
+          { binding: 15, resource: resolveTextureView(resources.get(data.temporal.output!)) },
+          { binding: 16, resource: resolveTextureView(resources.get(data.temporal.transparency!)) }
         );
       }
       const diagnosticBuffer = data.clouds ? command.diagnostics?.weatherCounterBuffer : null;
@@ -633,7 +965,11 @@ export class EnvironmentResolvePass {
       height: input.height,
       format: "rgba16float",
       domain: "internal-full",
-      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC
+      usage:
+        GPUTextureUsage.STORAGE_BINDING |
+        GPUTextureUsage.TEXTURE_BINDING |
+        GPUTextureUsage.RENDER_ATTACHMENT |
+        GPUTextureUsage.COPY_SRC
     });
     for (const resource of [
       input.scene,
@@ -643,10 +979,12 @@ export class EnvironmentResolvePass {
       input.source,
       input.environment,
       input.transmittance,
-      input.scattering,
-      input.higherOrder,
-      input.clouds?.table,
-      input.clouds?.prefix,
+      input.skyView,
+      input.aerialPerspective,
+      input.fog?.parameters,
+      input.fog?.integrated,
+      input.fog?.skyIrradiance,
+      input.lightShafts,
       input.clouds?.parameters,
       input.clouds?.luminance,
       input.clouds?.transmission,
@@ -654,8 +992,7 @@ export class EnvironmentResolvePass {
       input.oit?.reveal,
       input.oit?.nearColor,
       input.oit?.layers,
-      input.temporal?.opaque,
-      opaqueEndpoint
+      input.temporal?.opaque
     ]) {
       if (resource !== undefined) {
         node.read(resource);

@@ -39,10 +39,6 @@
     "cook:sky": "node modules/sky-atmosphere/cook-assets.mjs",
     "typecheck:sky": "tsc --noEmit -p modules/sky-atmosphere/tsconfig.json",
     "build:sky": "vite build --config modules/sky-atmosphere/vite.config.ts",
-    "demo:sky-clouds": "vite --config modules/sky-clouds/vite.config.ts --host 127.0.0.1 --strictPort --open /modules/sky-clouds/index.html",
-    "typecheck:sky-clouds": "tsc --noEmit -p modules/sky-clouds/tsconfig.json",
-    "build:sky-clouds": "vite build --config modules/sky-clouds/vite.config.ts",
-    "test:sky-clouds-quality": "node modules/sky-clouds/cloud-quality.mjs",
     "demo:ao": "vite --config integrated/xegtao-lab/vite.config.ts --host 127.0.0.1 --strictPort --open /integrated/xegtao-lab/",
     "cook:ao": "npm run cook:dungeon-base",
     "typecheck:ao": "tsc --noEmit -p integrated/xegtao-lab/tsconfig.json",
@@ -86,6 +82,9 @@
     "demo:vt-terrain": "vite --config modules/virtual-texture-terrain/vite.config.ts --host 127.0.0.1 --strictPort --open /modules/virtual-texture-terrain/index.html",
     "typecheck:vt-terrain": "tsc --noEmit -p modules/virtual-texture-terrain/tsconfig.json",
     "build:vt-terrain": "vite build --config modules/virtual-texture-terrain/vite.config.ts",
+    "demo:sky-weather": "vite --config modules/sky-weather-showcase/vite.config.ts --host 127.0.0.1 --strictPort --open /modules/sky-weather-showcase/index.html",
+    "typecheck:sky-weather": "tsc --noEmit -p modules/sky-weather-showcase/tsconfig.json",
+    "build:sky-weather": "npm run typecheck:sky-weather && vite build --config modules/sky-weather-showcase/vite.config.ts",
     "test:vt-terrain-browser": "node tests/virtual-texture-terrain-browser.mjs"
   },
   "dependencies": {

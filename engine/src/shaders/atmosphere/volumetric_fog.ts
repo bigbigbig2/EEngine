@@ -1,0 +1,640 @@
+/**
+ * Godot 4 (volumetric_fog_process.glsl, MIT rev 40be60ed) + Hillaire (SIGGRAPH 2015) / Wronski (SIGGRAPH 2014)
+ * 3D Temporal Froxel Volumetric Fog compute shaders.
+ *
+ * 2-Pass fused architecture (21.1 MiB at 160x90x64 balanced; 13.5 MiB at 128x72x64 performance; 0 MiB when off):
+ * - Pass 1 (`VOLUMETRIC_FOG_INJECT_SCATTER_WGSL`):
+ *   Godot 4 reprojection-first conditional jitter (16-frame 3D Halton + integer hash3f, jitter disabled on
+ *   disoccluded frustum edges), dual-layer height fog + wind-drifted 3D noise + local ParticipatingMediaVolumes,
+ *   direct sunlight (Transmittance * VSM * Cloud BSM * HG-Draine) + SkyIrradiance + 3D clustered LocalLights
+ *   (LocalLightWork SPARSE mode + DIRECT fallback) + W6 lightning_flash, with NaN/Inf sanitization.
+ * - Pass 2 (`VOLUMETRIC_FOG_INTEGRATE_WGSL`):
+ *   Optional 5-tap XY spatial denoise cross filter + exact startDistance sub-slice masking +
+ *   energy-conserving analytical Beer-Lambert raymarch accumulation along Z slices into the 3D Integrated Volume.
+ */
+
+import { LOCAL_LIGHT_TYPES_WGSL } from "../../gpu/GpuLocalLightWorkAbi.js";
+import {
+  LIGHT_DATABASE_READ_CHUNK,
+  POINT_LIGHT_DESCRIPTOR,
+  SPOT_LIGHT_DESCRIPTOR,
+} from "../../gpu/LightDatabase.js";
+import { vsmSamplingWgsl } from "../vsm/vsm_sampling.js";
+import { cloudBindingsWgsl } from "../clouds.js";
+import { ATMOSPHERE_RUNTIME_WGSL } from "./runtime.js";
+import { FOG_CORE_TYPES_WGSL, FOG_TYPES_AND_SAMPLING_WGSL } from "./height_fog.js";
+import { GLOBAL_WIND_TYPES_WGSL } from "./wind.js";
+
+/** Local participating media volume record (112 B = 7 vec4f, 16-byte aligned). */
+export const FOG_LOCAL_VOLUME_BYTES = 112;
+
+export const FOG_LOCAL_VOLUME_WGSL = /* wgsl */ `
+struct FogLocalVolume {
+  inv_row0: vec4f,
+  inv_row1: vec4f,
+  inv_row2: vec4f,
+  // rgb: scattering (1/m), w: anisotropy g
+  scattering_g: vec4f,
+  // rgb: extinction (1/m), w: density
+  extinction_density: vec4f,
+  // x: fade_distance (local box space), y: radius (0 => box [-0.5, 0.5]^3, >0 => sphere), zw: pad
+  shape_fade_pad: vec4f,
+  reserved: vec4f,
+};
+
+fn fog_eval_local_volume(world_pos: vec3f, vol: FogLocalVolume) -> f32 {
+  let local = vec3f(
+    dot(vol.inv_row0.xyz, world_pos) + vol.inv_row0.w,
+    dot(vol.inv_row1.xyz, world_pos) + vol.inv_row1.w,
+    dot(vol.inv_row2.xyz, world_pos) + vol.inv_row2.w
+  );
+  let fade = max(vol.shape_fade_pad.x, 1e-4);
+  let radius = vol.shape_fade_pad.y;
+  var dist_outside = 0.0;
+  if (radius > 0.0) {
+    dist_outside = length(local) - radius;
+  } else {
+    let q = abs(local) - vec3f(0.5);
+    dist_outside = max(max(q.x, q.y), q.z);
+  }
+  if (dist_outside >= 0.0) {
+    return 0.0;
+  }
+  let edge_weight = clamp(-dist_outside / fade, 0.0, 1.0);
+  return vol.extinction_density.w * edge_weight;
+}
+
+// Fast 3D hash-based value noise for low-frequency wind-drifted ground mist modulation.
+fn fog_hash3(p: vec3f) -> f32 {
+  var q = fract(p * vec3f(0.1031, 0.1030, 0.0973));
+  q += dot(q, q.yxz + 33.33);
+  return fract((q.x + q.y) * q.z);
+}
+
+fn fog_noise_3d(p: vec3f) -> f32 {
+  let i = floor(p);
+  let f = fract(p);
+  let u = f * f * (3.0 - 2.0 * f);
+  let n000 = fog_hash3(i + vec3f(0.0, 0.0, 0.0));
+  let n100 = fog_hash3(i + vec3f(1.0, 0.0, 0.0));
+  let n010 = fog_hash3(i + vec3f(0.0, 1.0, 0.0));
+  let n110 = fog_hash3(i + vec3f(1.0, 1.0, 0.0));
+  let n001 = fog_hash3(i + vec3f(0.0, 0.0, 1.0));
+  let n101 = fog_hash3(i + vec3f(1.0, 0.0, 1.0));
+  let n011 = fog_hash3(i + vec3f(0.0, 1.0, 1.0));
+  let n111 = fog_hash3(i + vec3f(1.0, 1.0, 1.0));
+  let nx00 = mix(n000, n100, u.x);
+  let nx10 = mix(n010, n110, u.x);
+  let nx01 = mix(n001, n101, u.x);
+  let nx11 = mix(n011, n111, u.x);
+  let nxy0 = mix(nx00, nx10, u.y);
+  let nxy1 = mix(nx01, nx11, u.y);
+  return mix(nxy0, nxy1, u.z);
+}
+
+// Reconstruct world ray direction and world point at linear view-Z depth from screen UV.
+fn fog_world_pos_from_uv_depth(
+  uv: vec2f,
+  linear_depth: f32,
+  inv_view_proj: mat4x4f,
+  camera_world: vec3f
+) -> vec3f {
+  let ndc = uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0);
+  // Reverse-Z near plane (z = 1.0) stays finite for infinite far projections.
+  let near_clip = inv_view_proj * vec4f(ndc, 1.0, 1.0);
+  let near_world = near_clip.xyz / near_clip.w;
+  let ray_dir = normalize(near_world - camera_world);
+
+  let center_clip = inv_view_proj * vec4f(0.0, 0.0, 1.0, 1.0);
+  let forward_dir = normalize(center_clip.xyz / center_clip.w - camera_world);
+  let cos_view = max(dot(ray_dir, forward_dir), 0.1);
+  return camera_world + ray_dir * (linear_depth / cos_view);
+}
+
+fn fog_point_has_media(
+  world_pos: vec3f,
+  fog: FogParameters,
+  volumes: ptr<storage, array<FogLocalVolume>, read>
+) -> bool {
+  if (!fog_is_enabled(fog)) {
+    return false;
+  }
+  let base_h1 = fog.height_range_and_flags.x;
+  let falloff1 = fog.primary_extinction_falloff.w;
+  let d1 = exp(-min(max(world_pos.y - base_h1, 0.0) * falloff1, 60.0));
+  let base_h2 = fog.height_range_and_flags.z;
+  let falloff2 = fog.height_range_and_flags.w;
+  let d2 = fog.second_layer_and_noise.x * exp(-min(max(world_pos.y - base_h2, 0.0) * falloff2, 60.0));
+  if (any(fog.primary_extinction_falloff.rgb * (d1 + d2) > vec3f(1e-6))) {
+    return true;
+  }
+  let vol_count = fog.control_and_counts.y;
+  for (var i = 0u; i < vol_count; i++) {
+    if (fog_eval_local_volume(world_pos, (*volumes)[i]) > 1e-5) {
+      return true;
+    }
+  }
+  return false;
+}
+`;
+
+/**
+ * Generates Pass 1 (`Fog/InjectAndScatter`) WGSL.
+ * Parameterized on `withShadows` and `withLocalLights` so zero-cost bindings stay omitted when unused.
+ */
+export function volumetricFogInjectScatterWgsl(
+  withShadows: boolean,
+  withLocalLights: boolean
+): string {
+  const lightDbRead = withLocalLights
+    ? `${LIGHT_DATABASE_READ_CHUNK.compile().text}
+${LOCAL_LIGHT_TYPES_WGSL}`
+    : "";
+
+  const vsmBlock = withShadows
+    ? `${
+        withLocalLights
+          ? ""
+          : `struct GpuPrimitiveTypeTable {
+  direction: vec3f,
+  color: vec3f,
+  radius: f32,
+  distance: f32,
+}
+`
+      }${vsmSamplingWgsl(false, "point")}
+@group(1) @binding(0) var<uniform> vsm_constants: VsmSamplingConstants;
+@group(1) @binding(1) var<storage, read> vsm_sampling_descriptors: array<VsmSamplingDescriptor>;
+@group(1) @binding(2) var vsm_atlas_depth: texture_depth_2d;
+@group(1) @binding(3) var vsm_atlas_sampler: sampler;`
+    : "";
+
+  const localLightBindings = withLocalLights
+    ? `@group(1) @binding(4) var<storage, read> light_database: array<u32>;
+@group(1) @binding(5) var<storage, read> local_light_work: LocalLightData;
+@group(1) @binding(6) var<uniform> local_light_params: LocalLightParameters;
+@group(1) @binding(7) var<storage, read> local_light_lookup: array<LocalLightLookup>;
+
+fn fog_eval_local_light(
+  tuple: u32,
+  sample_world: vec3f,
+  view_dir: vec3f,
+  scattering: vec3f,
+  effective_g: f32
+) -> vec3f {
+  let slot = tuple & 0xffffffu;
+  var l_pos = vec3f(0.0);
+  var l_color = vec3f(0.0);
+  var l_cutoff = 0.0;
+  var l_atten = 1.0;
+  if ((tuple >> 24u) == 0u) {
+    let l = ${POINT_LIGHT_DESCRIPTOR.marshalling_method_read}(&light_database, slot);
+    l_pos = l.position;
+    l_color = l.color;
+    l_cutoff = l.distance;
+  } else {
+    let l = ${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&light_database, slot);
+    l_pos = l.position;
+    l_color = l.color;
+    l_cutoff = l.distance;
+    let to_sample = sample_world - l_pos;
+    let d_len = max(length(to_sample), 1e-4);
+    let cos_spot = dot(to_sample / d_len, normalize(l.direction));
+    l_atten = smoothstep(l.coneCos, l.penumbraCos, cos_spot);
+  }
+  let delta = l_pos - sample_world;
+  let dist2 = dot(delta, delta);
+  if (l_cutoff > 0.0 && dist2 >= l_cutoff * l_cutoff) {
+    return vec3f(0.0);
+  }
+  if (l_atten <= 1e-5) {
+    return vec3f(0.0);
+  }
+  let dist = sqrt(max(dist2, 1e-4));
+  let l_dir_to = delta / dist;
+  var range_window = 1.0;
+  if (l_cutoff > 0.0) {
+    let ratio = dist / l_cutoff;
+    let r2 = ratio * ratio;
+    let w = max(1.0 - r2 * r2, 0.0);
+    range_window = w * w;
+  }
+  let falloff = range_window / max(dist2, 0.04);
+  let phase = fog_hg_phase(clamp(effective_g, -0.92, 0.85), dot(view_dir, l_dir_to));
+  return scattering * l_color * (falloff * l_atten * phase);
+}`
+    : "";
+
+  return /* wgsl */ `
+fn saturate(v: f32) -> f32 {
+  return clamp(v, 0.0, 1.0);
+}
+${ATMOSPHERE_RUNTIME_WGSL}
+${GLOBAL_WIND_TYPES_WGSL}
+${FOG_TYPES_AND_SAMPLING_WGSL}
+${FOG_LOCAL_VOLUME_WGSL}
+${cloudBindingsWgsl(0, 11, true)}
+${lightDbRead}
+${vsmBlock}
+
+@group(0) @binding(0) var<uniform> fog: FogParameters;
+@group(0) @binding(1) var<uniform> environment: PhysicalEnvironmentParameters;
+@group(0) @binding(2) var<uniform> wind: GlobalWindParameters;
+@group(0) @binding(3) var<storage, read> volumes: array<FogLocalVolume>;
+@group(0) @binding(4) var trans_lut: texture_2d<f32>;
+@group(0) @binding(5) var sky_irr_lut: texture_2d<f32>;
+@group(0) @binding(6) var gust_tex: texture_2d<f32>;
+@group(0) @binding(7) var history_volume: texture_3d<f32>;
+@group(0) @binding(8) var linear_sampler: sampler;
+@group(0) @binding(9) var repeat_sampler: sampler;
+@group(0) @binding(10) var output_scatter: texture_storage_3d<rgba16float, write>;
+${localLightBindings}
+
+// Godot 4 volumetric_fog_process.glsl (MIT, rev 40be60ed): 16-frame 3D Halton map + integer hash3f.
+const FOG_HALTON_MAP = array<vec3f, 16>(
+  vec3f(0.5, 0.33333333, 0.2),
+  vec3f(0.25, 0.66666667, 0.4),
+  vec3f(0.75, 0.11111111, 0.6),
+  vec3f(0.125, 0.44444444, 0.8),
+  vec3f(0.625, 0.77777778, 0.04),
+  vec3f(0.375, 0.22222222, 0.24),
+  vec3f(0.875, 0.55555556, 0.44),
+  vec3f(0.0625, 0.88888889, 0.64),
+  vec3f(0.5625, 0.03703704, 0.84),
+  vec3f(0.3125, 0.37037037, 0.08),
+  vec3f(0.8125, 0.70370370, 0.28),
+  vec3f(0.1875, 0.14814815, 0.48),
+  vec3f(0.6875, 0.48148148, 0.68),
+  vec3f(0.4375, 0.81481481, 0.88),
+  vec3f(0.9375, 0.25925926, 0.12),
+  vec3f(0.03125, 0.59259259, 0.32)
+);
+
+fn fog_hash3f(x_in: vec3u) -> vec3f {
+  var x = ((x_in >> vec3u(16u)) ^ x_in) * 0x45d9f3bu;
+  x = ((x >> vec3u(16u)) ^ x) * 0x45d9f3bu;
+  x = (x >> vec3u(16u)) ^ x;
+  return vec3f(x) * 2.3283064365386963e-10;
+}
+
+fn fog_temporal_jitter(id: vec3u, frame: u32) -> vec3f {
+  let halton = FOG_HALTON_MAP[frame & 15u];
+  return fract(fog_hash3f(id) + halton) - vec3f(0.5);
+}
+
+@compute @workgroup_size(4, 4, 4)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+  let dims = textureDimensions(output_scatter);
+  if (any(id >= dims)) {
+    return;
+  }
+
+  let dims_f = vec3f(dims);
+  let near_m = fog.camera_world_and_near.w;
+  let far_m = fog.grid_dims_and_far.w;
+  let camera_world = fog.camera_world_and_near.xyz;
+  let temporal_blend = fog.second_layer_and_noise.w;
+  let history_valid = (fog.control_and_counts.x & FOG_FLAG_HISTORY_VALID_BIT) != 0u;
+
+  let center_uv = (vec2f(id.xy) + 0.5) / dims_f.xy;
+  let center_slice = (f32(id.z) + 0.5) / dims_f.z;
+  let center_depth = fog_froxel_slice_to_depth(center_slice, near_m, far_m);
+  let center_world = fog_world_pos_from_uv_depth(center_uv, center_depth, fog.inv_view_proj, camera_world);
+
+  // Godot 4 reprojection-first test: verify prior-frame history BEFORE jittering.
+  // Disoccluded frustum edges / cuts disable jitter cleanly (reproject_amount = 0) so edges never shimmer.
+  var reproject_amount = 0.0;
+  var history = vec4f(0.0);
+  var motion_froxels = 0.0;
+  if (history_valid && temporal_blend > 0.001) {
+    let prev_clip = fog.prev_view_proj * vec4f(center_world, 1.0);
+    if (prev_clip.w > 1e-4) {
+      let prev_ndc = prev_clip.xyz / prev_clip.w;
+      let prev_uv = prev_ndc.xy * vec2f(0.5, -0.5) + vec2f(0.5);
+      // Reconstruct prior view-space depth from prev_clip.w (standard perspective clip.w == linear view Z).
+      let prev_depth = prev_clip.w;
+      if (
+        prev_uv.x > 0.0 && prev_uv.x < 1.0 &&
+        prev_uv.y > 0.0 && prev_uv.y < 1.0 &&
+        prev_depth >= near_m && prev_depth <= far_m
+      ) {
+        let prev_slice = fog_froxel_depth_to_slice(prev_depth, near_m, far_m);
+        let prev_uvw = vec3f(
+          clamp(prev_uv.x, 0.5 / dims_f.x, 1.0 - 0.5 / dims_f.x),
+          clamp(prev_uv.y, 0.5 / dims_f.y, 1.0 - 0.5 / dims_f.y),
+          clamp(prev_slice, 0.5 / dims_f.z, 1.0 - 0.5 / dims_f.z)
+        );
+        let sampled_history = textureSampleLevel(history_volume, linear_sampler, prev_uvw, 0.0);
+        if (all(sampled_history >= vec4f(0.0)) && all(sampled_history <= vec4f(65504.0))) {
+          history = sampled_history;
+          let uv_delta = length((prev_uv - center_uv) * dims_f.xy);
+          let slice_delta = abs(prev_slice - center_slice) * dims_f.z;
+          // Measure view-ray angular parallax relative to prev_camera_world so Orbit/pan around a pivot
+          // inside the Froxel frustum (where prev_uv ~= center_uv) still detects view-dependent phase motion.
+          let prev_camera_world = fog.prev_camera_world_and_pad.xyz;
+          let curr_center_vec = center_world - camera_world;
+          let prev_center_vec = center_world - prev_camera_world;
+          let curr_center_dir = curr_center_vec / max(length(curr_center_vec), 1e-4);
+          let prev_center_dir = prev_center_vec / max(length(prev_center_vec), 1e-4);
+          let parallax_rad = length(curr_center_dir - prev_center_dir);
+          let angular_froxels = parallax_rad * (dims_f.x * 0.65);
+          motion_froxels = uv_delta * 0.55 + slice_delta * 0.85 + angular_froxels * 1.1;
+          reproject_amount = clamp(temporal_blend, 0.0, 0.95);
+        }
+      }
+    }
+  }
+
+  var jitter = vec3f(0.0);
+  if (reproject_amount > 0.001) {
+    jitter = fog_temporal_jitter(id, fog.control_and_counts.z) * 0.85;
+  }
+
+  let jittered_uv = clamp((vec2f(id.xy) + 0.5 + jitter.xy) / dims_f.xy, vec2f(0.0), vec2f(1.0));
+  let jittered_slice = clamp((f32(id.z) + 0.5 + jitter.z) / dims_f.z, 0.0, 1.0);
+  let jittered_depth = fog_froxel_slice_to_depth(jittered_slice, near_m, far_m);
+  let sample_world = select(
+    center_world,
+    fog_world_pos_from_uv_depth(jittered_uv, jittered_depth, fog.inv_view_proj, camera_world),
+    reproject_amount > 0.001
+  );
+  let view_dir = normalize(sample_world - camera_world);
+
+  // 1. Evaluate participating media (primary + secondary height fog + wind-drifted 3D noise + local volumes).
+  let base_h1 = fog.height_range_and_flags.x;
+  let falloff1 = fog.primary_extinction_falloff.w;
+  let base_h2 = fog.height_range_and_flags.z;
+  let falloff2 = fog.height_range_and_flags.w;
+  let density2 = fog.second_layer_and_noise.x;
+
+  let d1 = exp(-min(max(sample_world.y - base_h1, 0.0) * falloff1, 60.0));
+  let d2 = density2 * exp(-min(max(sample_world.y - base_h2, 0.0) * falloff2, 60.0));
+  var height_density = d1 + d2;
+
+  let noise_strength = fog.second_layer_and_noise.y;
+  if (noise_strength > 1e-4 && height_density > 1e-6) {
+    let noise_scale = max(fog.second_layer_and_noise.z, 1e-4);
+    let advected_xz = wind_advect_xz(sample_world.xz, wind, 0.65);
+    let wind_vec = wind_sample_world(sample_world, wind, gust_tex, repeat_sampler);
+    let noise_p = vec3f(advected_xz.x, sample_world.y * 1.4 - wind_vec.y * 0.2, advected_xz.y) * noise_scale;
+    let n =
+      fog_noise_3d(noise_p) * 0.56 +
+      fog_noise_3d(noise_p * 2.13 + vec3f(7.3, 2.1, 4.9)) * 0.29 +
+      fog_noise_3d(noise_p * 4.37 + vec3f(13.1, 5.7, 2.3)) * 0.15;
+    height_density *= max(0.0, 1.0 + (n - 0.5) * 2.4 * noise_strength);
+  }
+
+  var scattering = fog.primary_scattering_g.rgb * height_density;
+  var extinction = fog.primary_extinction_falloff.rgb * height_density;
+  let primary_weight = dot(scattering, vec3f(0.333333));
+  var g_weighted = fog.primary_scattering_g.w * primary_weight;
+  var total_weight = primary_weight;
+
+  let vol_count = fog.control_and_counts.y;
+  for (var i = 0u; i < vol_count; i++) {
+    let vol = volumes[i];
+    let w = fog_eval_local_volume(sample_world, vol);
+    if (w > 1e-6) {
+      let vs = vol.scattering_g.rgb * w;
+      let ve = vol.extinction_density.rgb * w;
+      scattering += vs;
+      extinction += ve;
+      let vw = dot(vs, vec3f(0.333333));
+      g_weighted += vol.scattering_g.w * vw;
+      total_weight += vw;
+    }
+  }
+
+  let effective_g = select(fog.primary_scattering_g.w, g_weighted / max(total_weight, 1e-6), total_weight > 1e-6);
+  let mean_extinction = dot(extinction, vec3f(0.33333334));
+
+  // 2. Evaluate in-scattering lighting at sample_world.
+  var in_scattering = vec3f(0.0);
+  if (total_weight > 1e-8) {
+    let sun_dir = normalize(environment.sun_direction_world);
+
+    // 2a. Direct sunlight + VSM volumetric shadows + Cloud BSM + HG-Draine / solar cone phase.
+    // Strictly decouples solar irradiance (along sun_dir, 0 below horizon) from lunar irradiance
+    // (along moon_dir) so nighttime moonlight can never focus into a fake underground sun!
+    let sky_weight = fog.lightning_flash_and_sky.w;
+    if ((fog.control_and_counts.x & FOG_FLAG_SOLAR_BIT) != 0u && environment.solar_disabled == 0u) {
+      let sun_irr = atmosphere_sun_direct_irradiance(sample_world, environment, trans_lut, linear_sampler);
+      if (any(sun_irr > vec3f(1e-7))) {
+        var sun_vis = 1.0;
+        ${
+          withShadows
+            ? `if ((fog.control_and_counts.x & FOG_FLAG_SHADOWS_BIT) != 0u) {
+          var incident: GpuPrimitiveTypeTable;
+          incident.direction = sun_dir;
+          incident.color = vec3f(1.0);
+          sun_vis = vsm_sample_directional(sample_world, sun_dir, incident, vec2f(id.xy));
+        }`
+            : ""
+        }
+        if ((fog.control_and_counts.x & FOG_FLAG_CLOUDS_BSM_BIT) != 0u) {
+          sun_vis *= cloud_solar_world(sample_world);
+        }
+        if (sun_vis > 1e-5) {
+          var eff_g_sun = effective_g;
+          var eff_exp_sun = fog.inscatter_exp_and_filter.x;
+          var self_atten = 1.0;
+          // Apply physical fog self-extinction when sky-lit scene fog is active (preserves exact
+          // sky_weight == 0 single-scattering Beer-Lambert oracle parity).
+          if (sky_weight > 0.0) {
+            let sun_self_t = fog_sun_self_transmittance(sample_world.y, sun_dir.y, fog);
+            eff_g_sun = mix(0.24, eff_g_sun, sun_self_t);
+            eff_exp_sun = eff_exp_sun * sun_self_t;
+            self_atten = mix(0.25, 1.0, sun_self_t);
+          }
+          let phase = fog_solar_phase(dot(view_dir, sun_dir), eff_g_sun, eff_exp_sun, false);
+          in_scattering += scattering * sun_irr * fog.inscatter_color_and_max_opacity.rgb *
+            (sun_vis * phase * self_atten);
+        }
+      }
+      if (environment.moon_intensity > 0.0) {
+        let moon_irr = atmosphere_moon_direct_irradiance(sample_world, environment, trans_lut, linear_sampler);
+        if (any(moon_irr > vec3f(1e-7))) {
+          let moon_dir = normalize(environment.moon_direction_world);
+          let moon_phase = fog_hg_phase(min(effective_g, 0.45), dot(view_dir, moon_dir));
+          in_scattering += scattering * moon_irr * moon_phase;
+        }
+      }
+    }
+
+    // 2b. Sky ambient in-scattering via Hillaire SkyIrradiance LUT + night airglow.
+    if (sky_weight > 0.0) {
+      let planet = atmosphere_world_to_planet_radius(sample_world, environment.world_to_unit, environment.bottom_radius);
+      let r = atmosphere_clamp_radius(length(planet), environment.bottom_radius, environment.top_radius);
+      let up = planet / max(length(planet), 1e-6);
+      let sun_cos = clamp(dot(up, sun_dir), -1.0, 1.0);
+      let irr_uv = vec2f(
+        atmosphere_unit_coord(sun_cos * 0.5 + 0.5, 64.0),
+        atmosphere_unit_coord((r - environment.bottom_radius) / max(env_top_minus_bottom(environment), 1.0), 16.0)
+      );
+      let sky_irr = textureSampleLevel(sky_irr_lut, linear_sampler, irr_uv, 0.0).rgb *
+        ATMOSPHERE_SKY_RADIANCE_TO_LUMINANCE * ATMOSPHERE_LUMINANCE_SCALE;
+      // Exact upper-hemisphere isotropic sky in-scattering: E_sky / (2pi), matched to sky_luminance_scale.
+      in_scattering += scattering * (sky_irr * FOG_INV_2PI + environment.night_airglow) * environment.sky_luminance_scale * sky_weight;
+    }
+
+    // 2c. Local point & spot lights via 3D clustered LocalLightWork (SPARSE mode) or DIRECT fallback.
+    ${
+      withLocalLights
+        ? `if ((fog.control_and_counts.x & FOG_FLAG_LOCAL_LIGHTS_BIT) != 0u) {
+      if (local_light_work.mode == 2u) {
+        let view_depth = max(-(local_light_params.view * vec4f(sample_world, 1.0)).z, local_light_params.depth.x);
+        let pixel = min(
+          vec2u(jittered_uv * vec2f(local_light_params.grid.xy)),
+          max(local_light_params.grid.xy, vec2u(1u)) - vec2u(1u)
+        );
+        let cluster_idx = local_light_cluster(pixel, view_depth, local_light_params);
+        if (cluster_idx < arrayLength(&local_light_lookup)) {
+          let range = local_light_lookup[cluster_idx];
+          for (var li = 0u; li < range.count; li++) {
+            let tuple = local_light_work.ids[local_light_work.indices_offset + range.offset + li];
+            in_scattering += fog_eval_local_light(tuple, sample_world, view_dir, scattering, effective_g);
+          }
+        }
+        for (var gi = 0u; gi < local_light_work.global_count; gi++) {
+          let tuple = local_light_work.ids[local_light_work.global_offset + gi];
+          in_scattering += fog_eval_local_light(tuple, sample_world, view_dir, scattering, effective_g);
+        }
+      } else if (local_light_work.mode == 1u) {
+        let light_count = min(local_light_work.admitted, fog.control_and_counts.w);
+        for (var li = 0u; li < light_count; li++) {
+          let tuple = local_light_work.ids[local_light_work.all_offset + li];
+          in_scattering += fog_eval_local_light(tuple, sample_world, view_dir, scattering, effective_g);
+        }
+      }
+    }`
+        : ""
+    }
+
+    // 2d. W6 lightning flash slot (0 when inactive).
+    in_scattering += scattering * fog.lightning_flash_and_sky.rgb * FOG_INV_4PI;
+  }
+
+  var current = fog_sanitize_vec4(vec4f(in_scattering, mean_extinction));
+  if (reproject_amount > 0.001) {
+    // Motion-adaptive temporal decay + energy clamp (Frostbite/UE5 anti-comet-tail guard):
+    // when orbiting/panning rapidly, view-dependent solar Mie cones and point-light cores shift across
+    // coarse 160x90x64 Froxels; decaying blend weight and clamping stale bright peaks eliminates comet tails
+    // while keeping stationary volumetric god rays noise-free at full temporalBlend.
+    let motion_t = smoothstep(0.08, 1.4, motion_froxels);
+    let vel_decay = exp(-min(motion_froxels, 5.0) * 0.72);
+    let curr_luma = max(current.r, max(current.g, current.b));
+    let hist_luma = max(history.r, max(history.g, history.b));
+    let max_ratio = mix(3.2, 1.15, motion_t);
+    let min_ratio = mix(0.25, 0.72, motion_t);
+    var clamped_hist = history;
+    if (hist_luma > 1e-6) {
+      let upper = curr_luma * max_ratio + mix(0.012, 0.001, motion_t);
+      let lower = curr_luma * min_ratio;
+      let target_luma = clamp(hist_luma, lower, upper);
+      clamped_hist = vec4f(history.rgb * (target_luma / hist_luma), history.a);
+    }
+    let luma_gap = abs(hist_luma - curr_luma) / max(max(hist_luma, curr_luma), 1e-4);
+    let mismatch_decay = mix(1.0, 1.0 - luma_gap * 0.75, motion_t);
+    let effective_blend = clamp(reproject_amount * vel_decay * mismatch_decay, 0.0, 0.95);
+    current = fog_sanitize_vec4(mix(current, clamped_hist, effective_blend));
+  }
+
+  textureStore(output_scatter, id, current);
+}
+
+fn env_top_minus_bottom(env: PhysicalEnvironmentParameters) -> f32 {
+  return env.top_radius - env.bottom_radius;
+}
+`;
+}
+
+/**
+ * Pass 2 (`Fog/Integrate`): Godot-style 5-tap XY spatial denoise cross filter + exact startDistance sub-slice
+ * masking + energy-conserving analytical Beer-Lambert integration along Froxel Z slices.
+ */
+export const VOLUMETRIC_FOG_INTEGRATE_WGSL = /* wgsl */ `
+${FOG_CORE_TYPES_WGSL}
+
+@group(0) @binding(0) var<uniform> fog: FogParameters;
+@group(0) @binding(1) var scatter_volume: texture_3d<f32>;
+@group(0) @binding(2) var output_integrated: texture_storage_3d<rgba16float, write>;
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+  let dims = textureDimensions(output_integrated);
+  if (any(id.xy >= dims.xy)) {
+    return;
+  }
+
+  let dims_f = vec3f(dims);
+  let max_xy = vec2i(dims.xy) - vec2i(1);
+  let near_m = fog.camera_world_and_near.w;
+  let far_m = fog.grid_dims_and_far.w;
+  let camera_world = fog.camera_world_and_near.xyz;
+  let start_dist = max(fog.camera_forward_and_start.w, 0.0);
+  let filter_strength = select(
+    0.0,
+    clamp(fog.inscatter_exp_and_filter.y, 0.0, 1.0),
+    (fog.control_and_counts.x & FOG_FLAG_SPATIAL_FILTER_BIT) != 0u
+  );
+
+  // Compute off-axis ray cosine factor so slice thickness along slanted corner rays is exact in meters.
+  let uv = (vec2f(id.xy) + 0.5) / dims_f.xy;
+  let ndc = uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0);
+  let near_clip = fog.inv_view_proj * vec4f(ndc, 1.0, 1.0);
+  let ray_dir = normalize(near_clip.xyz / near_clip.w - camera_world);
+  let center_clip = fog.inv_view_proj * vec4f(0.0, 0.0, 1.0, 1.0);
+  let forward_dir = normalize(center_clip.xyz / center_clip.w - camera_world);
+  let inv_cos_view = 1.0 / max(dot(ray_dir, forward_dir), 0.1);
+
+  let cx = i32(id.x);
+  let cy = i32(id.y);
+  let xl = max(cx - 1, 0);
+  let xr = min(cx + 1, max_xy.x);
+  let yd = max(cy - 1, 0);
+  let yu = min(cy + 1, max_xy.y);
+
+  var accum_l = vec3f(0.0);
+  var accum_t = 1.0;
+  var prev_depth = 0.0;
+
+  for (var z = 0u; z < dims.z; z++) {
+    let slice_end = fog_froxel_slice_to_depth(f32(z + 1u) / dims_f.z, near_m, far_m);
+    let ray_t0 = prev_depth * inv_cos_view;
+    let ray_t1 = slice_end * inv_cos_view;
+    let ds = max(ray_t1 - max(ray_t0, start_dist), 0.0);
+    prev_depth = slice_end;
+
+    if (ds > 1e-6) {
+      let iz = i32(z);
+      var sample_val = fog_sanitize_vec4(textureLoad(scatter_volume, vec3i(cx, cy, iz), 0));
+      if (filter_strength > 0.001) {
+        let nl = fog_sanitize_vec4(textureLoad(scatter_volume, vec3i(xl, cy, iz), 0));
+        let nr = fog_sanitize_vec4(textureLoad(scatter_volume, vec3i(xr, cy, iz), 0));
+        let nd = fog_sanitize_vec4(textureLoad(scatter_volume, vec3i(cx, yd, iz), 0));
+        let nu = fog_sanitize_vec4(textureLoad(scatter_volume, vec3i(cx, yu, iz), 0));
+        let filtered = sample_val * 0.5 + (nl + nr + nd + nu) * 0.125;
+        sample_val = mix(sample_val, filtered, filter_strength);
+      }
+      let in_scat = sample_val.rgb;
+      let extinction = sample_val.a;
+
+      // Energy-conserving analytical step (Hillaire SIGGRAPH 2015 Eq. 11).
+      let sample_t = exp(-min(extinction * ds, 60.0));
+      let s_int = select(
+        in_scat * ds,
+        (in_scat - in_scat * sample_t) / extinction,
+        extinction > 1e-5
+      );
+      accum_l += accum_t * s_int;
+      accum_t *= sample_t;
+    }
+
+    textureStore(
+      output_integrated,
+      vec3u(id.xy, z),
+      vec4f(clamp(accum_l, vec3f(0.0), vec3f(65000.0)), clamp(accum_t, 0.0, 1.0))
+    );
+  }
+}
+`;

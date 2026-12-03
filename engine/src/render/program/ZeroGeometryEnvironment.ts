@@ -21,7 +21,7 @@ export interface ZeroGeometryEnvironmentBindings {
   physical: PhysicalEnvironmentRuntime | null;
   authored: GPUTexture | null;
   output: GPUTextureView;
-  settings: { source: EnvironmentSource; exposure: number; blur: number };
+  settings: { source: EnvironmentSource; exposure: number; blur: number; timeSeconds?: number };
 }
 
 /** No geometry publication is fabricated. The same Resolve/Seed/FSR/Post owners
@@ -33,6 +33,7 @@ export function lowerZeroGeometryEnvironment(
     policy: "native" | "upscale" | "bypass";
     physical: PhysicalEnvironmentRuntime | null;
     bloom: boolean;
+    lensFlare?: boolean;
     toneMapping: "engine" | "neutral" | "aces" | "reinhard";
   },
   owners: { environmentResolve: EnvironmentResolvePass; bloom: BloomPass; present: SurfacePresentPass }
@@ -107,32 +108,89 @@ export function lowerZeroGeometryEnvironment(
     name: string,
     resolve: (bindings: ZeroGeometryEnvironmentBindings) => T
   ): number => graph.import_resource(name, { kind: "imported" }, bind(name, resolve));
+  let fogResources:
+    | {
+        parameters: number;
+        integrated: number;
+        skyIrradiance: number;
+      }
+    | undefined;
+  if (zeroBindings.fog?.enabled && physical) {
+    const fogParamsId = imported("zero fog params", (b) => b.fog!.parametersBuffer);
+    let fogIntegratedId = imported("zero fog integrated", (b) => b.fog!.integratedView);
+    const fogSkyIrrId = imported("zero fog sky irr", (b) => b.physical!.luts.views.irradiance);
+    const fogNode = graph.add(
+      "Fog/zero geometry integration",
+      bind("zero-fog-frame", (b) => b),
+      (data, _r, c) => {
+        if (data.fog && data.physical) {
+          data.fogOwner!.encode(
+            c.encoder as GPUCommandContext,
+            data.fog,
+            {
+              parameters: data.physical.parameters,
+              luts: data.physical.luts,
+              wind: data.physical.wind,
+              atmosphereView: state.atmosphereView,
+              ibl: null,
+              clouds: data.cloudSelection
+            },
+            data.localLights ?? null
+          );
+        }
+      }
+    );
+    fogNode.read(fogParamsId);
+    fogNode.read(fogSkyIrrId);
+    fogIntegratedId = fogNode.write(fogIntegratedId);
+    fogResources = {
+      parameters: fogParamsId,
+      integrated: fogIntegratedId,
+      skyIrradiance: fogSkyIrrId
+    };
+  }
   let clouds:
     | {
         luminance: number;
         transmission: number;
-        table: number;
-        prefix: number;
         parameters: number;
         selection: CloudSelection;
       }
     | undefined;
   if (zeroBindings.cloudSelection) {
     const divisor = zeroBindings.cloudSelection.viewDivisor;
-    const products = zeroBindings.cloudView.allocate(state.width, state.height, false, undefined, divisor);
+    const stride = zeroBindings.cloudSelection.viewPhaseStride;
+    const cloudTargetW = Math.max(state.width, state.outputWidth);
+    const cloudTargetH = Math.max(state.height, state.outputHeight);
+    const products = zeroBindings.cloudView.allocate(cloudTargetW, cloudTargetH, divisor, stride);
     const resource = (name: string, key: keyof typeof products) =>
-      imported(name, (b) => b.cloudView.allocate(state.width, state.height, false, undefined, divisor)[key]);
+      imported(name, (b) =>
+        b.cloudView.allocate(
+          cloudTargetW,
+          cloudTargetH,
+          b.cloudSelection!.viewDivisor,
+          b.cloudSelection!.viewPhaseStride
+        )[key]
+      );
     clouds = {
       luminance: imported("cloud L", (b) => {
-        b.cloudView.allocate(state.width, state.height, false, undefined, divisor);
+        b.cloudView.allocate(
+          cloudTargetW,
+          cloudTargetH,
+          b.cloudSelection!.viewDivisor,
+          b.cloudSelection!.viewPhaseStride
+        );
         return b.cloudView.output[0];
       }),
       transmission: imported("cloud T", (b) => {
-        b.cloudView.allocate(state.width, state.height, false, undefined, divisor);
+        b.cloudView.allocate(
+          cloudTargetW,
+          cloudTargetH,
+          b.cloudSelection!.viewDivisor,
+          b.cloudSelection!.viewPhaseStride
+        );
         return b.cloudView.output[1];
       }),
-      table: resource("cloud table", "table"),
-      prefix: resource("cloud prefix", "prefix"),
       parameters: resource("cloud params", "parameters"),
       selection: bind("cloud selection", (b) => b.cloudSelection!)
     };
@@ -141,47 +199,25 @@ export function lowerZeroGeometryEnvironment(
       bind("cloud-frame", (b) => b),
       (data, r, c) => {
         const d = r.get(depth) as GPUTexture & { gpu_texture?: GPUTexture };
-        if (data.fog) {
-          data.fogOwner!.encodeDensity(c.encoder as GPUCommandContext, data.fog);
-          data.fogOwner!.encode(
-            c.encoder as GPUCommandContext,
-            data.fog,
-            {
-              parameters: data.physical!.parameters,
-              luts: data.physical!.luts,
-              ibl: null,
-              clouds: data.cloudSelection
-            },
-            data.cloudSelection!,
-            data.localLights ?? null
-          );
-        }
         data.cloudView.encode(
           c.encoder as GPUCommandContext,
           data.cloudSelection!,
           r.get(cameraId) as GPUBuffer,
+          data.physical!.parameters,
           d.gpu_texture ?? d,
-          [
-            data.physical!.luts.views.transmittance,
-            data.physical!.luts.views.scattering,
-            data.physical!.luts.views.higherOrderScattering
-          ],
+          data.physical!.luts.views.transmittance,
+          state.atmosphereView.aerialPerspective,
           data.physical!.luts.sampler,
-          () => {},
           data.cloudSelection!.sampledTime,
-          `${data.cloudSelection!.revision}/fog-${data.fog?.revision ?? 0}/lights-${data.localLights?.request.publication.revision ?? 0}`,
+          `${data.cloudSelection!.revision}`,
           state.resetPending
         );
       }
     );
     node.read(depth);
     node.read(cameraId);
-    // Resolve consumes reconstructed history roles, with a dependency on this
-    // command's integration, not sparse raw scratch or previous contents.
     clouds.luminance = node.write(clouds.luminance);
     clouds.transmission = node.write(clouds.transmission);
-    clouds.table = node.write(clouds.table);
-    clouds.prefix = node.write(clouds.prefix);
   }
   const bindSeed = <T extends object>(
     name: string,
@@ -197,6 +233,7 @@ export function lowerZeroGeometryEnvironment(
   const temporal = clouds && mask !== null ? { opaque: mask, output: -1, transparency: -1 } : undefined;
   let color = owners.environmentResolve.addToGraph(graph, {
     clouds,
+    fog: fogResources,
     temporal,
     scene: black,
     depth,
@@ -209,11 +246,12 @@ export function lowerZeroGeometryEnvironment(
     transmittance: physical
       ? imported("air T", (bindings) => bindings.physical!.luts.views.transmittance)
       : undefined,
-    scattering: physical
-      ? imported("air S", (bindings) => bindings.physical!.luts.views.scattering)
+    skyView: physical ? imported("air SkyView", () => state.atmosphereView.skyView) : undefined,
+    aerialPerspective: physical
+      ? imported("air Aerial", () => state.atmosphereView.aerialPerspective)
       : undefined,
-    higherOrder: physical
-      ? imported("air H", (bindings) => bindings.physical!.luts.views.higherOrderScattering)
+    multiScattering: physical
+      ? imported("air MS", (bindings) => bindings.physical!.luts.views.multiScattering)
       : undefined,
     width: state.width,
     height: state.height,
@@ -276,7 +314,8 @@ export function lowerZeroGeometryEnvironment(
     preExposure: exposure,
     width: state.outputWidth,
     height: state.outputHeight,
-    enabled: options.bloom
+    enabled: options.bloom,
+    lensFlareEnabled: options.lensFlare === true
   });
   owners.present.addToGraph(
     graph,

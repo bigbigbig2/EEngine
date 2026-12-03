@@ -1,7 +1,11 @@
-import {FogView} from "./environment/FogView.js";
+import { FogView } from "./environment/FogView.js";
+import { LightShaftsPass } from "./environment/LightShaftsPass.js";
+import { AtmosphereView } from "./environment/AtmosphereView.js";
+import { PrecipitationOcclusionPass } from "./environment/PrecipitationOcclusionPass.js";
+import { PrecipitationPass } from "./environment/PrecipitationPass.js";
+import { LightningBoltPass } from "./environment/LightningBoltPass.js";
 import { NearestDepthPyramid } from "./depth/NearestDepthPyramid.js";
 import { CloudView } from "./environment/CloudView.js";
-import { CloudDemand } from "./environment/CloudDemand.js";
 import { NativeTransparency } from "./surface/NativeTransparency.js";
 import { XeGtaoTemporal } from "./ao/XeGtaoTemporal.js";
 import { FinalPixelLightingPublication } from "./lighting/FinalPixelLightingPublication.js";
@@ -44,8 +48,12 @@ export class ViewRenderState {
   readonly surface: NativeSurface;
   readonly transparency: NativeTransparency;
   readonly clouds: CloudView;
-  readonly fog:FogView;
-  readonly cloudDemand: CloudDemand;
+  readonly fog: FogView;
+  readonly lightShafts: LightShaftsPass;
+  readonly atmosphereView: AtmosphereView;
+  readonly precipitationOcclusion: PrecipitationOcclusionPass;
+  readonly precipitation: PrecipitationPass;
+  readonly lightningBolt: LightningBoltPass;
   readonly lighting: FinalPixelLightingPublication;
   readonly localLights: LocalLightWorkGenerator;
   reflection: SssrRuntime | null = null;
@@ -111,8 +119,12 @@ export class ViewRenderState {
     this.surface = new NativeSurface(device, true, graphics, true, programs?.surface);
     this.transparency = new NativeTransparency(graphics);
     this.clouds = new CloudView(device);
-    this.fog=new FogView(device, graphics.resource_accounting);
-    this.cloudDemand = new CloudDemand(device);
+    this.fog = new FogView(device, graphics.resource_accounting);
+    this.lightShafts = new LightShaftsPass(device, graphics.resource_accounting);
+    this.atmosphereView = new AtmosphereView(device);
+    this.precipitationOcclusion = new PrecipitationOcclusionPass(graphics);
+    this.precipitation = new PrecipitationPass(device, graphics.resource_accounting);
+    this.lightningBolt = new LightningBoltPass(device, graphics.resource_accounting);
     this.lighting = new FinalPixelLightingPublication(device, graphics);
     this.localLights = new LocalLightWorkGenerator(device, deviceEpoch, graphics, programs?.localLights);
     this.targets.initializeDepth(graphics.textures, 1, 1);
@@ -125,6 +137,9 @@ export class ViewRenderState {
     this.fsr3.invalidate();
     this.seed.invalidate();
     this.ao.invalidate();
+    this.precipitationOcclusion.invalidate();
+    this.precipitation.invalidate();
+    this.lightningBolt.invalidate();
   }
 
   trackOutput(texture: GPUTexture): void {
@@ -168,7 +183,11 @@ export class ViewRenderState {
     this.transparency.destroy();
     this.clouds.destroy();
     this.fog.destroy();
-    this.cloudDemand.destroy();
+    this.lightShafts.destroy();
+    this.atmosphereView.destroy();
+    this.precipitationOcclusion.destroy();
+    this.precipitation.destroy();
+    this.lightningBolt.destroy();
     this.exposure.destroy();
     this.lighting.destroy();
     this.localLights.destroy();

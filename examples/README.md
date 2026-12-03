@@ -36,7 +36,7 @@ Bistro 与 Dungeon 默认使用低率 SSSR 和 `Fast` XeGTAO。可在「渲染�
 | `modules/xegtao-living-room` | 完整离线客厅；白模 / 原材质 / XeGTAO 诊断视图，自由第一人称观察 | `yarn demo:ao-room` | 5179 |
 | `modules/sssr-kitchen` | 程序几何反射展厅；金属球、三档粗糙度地面、Clearcoat、移动目标与 SSSR 调试 | `yarn demo:sssr-kitchen` | 5182 |
 | `modules/sky-atmosphere` | Mesa Commons 程序化户外场景；Physical Sky + VSM + FSR3 时域抗锯齿 | `yarn demo:sky` | 5175 |
-| `modules/sky-clouds` | 复用 Mesa Commons 地面的天空调参：物理大气、三层体积云、高度雾与晴空 / 黄昏 / 日落 / 月夜预设 | `npm run demo:sky-clouds` | 5193 |
+| `modules/sky-weather-showcase` | 云海网格展厅：30 km Mesa 网格地面、中心建筑/PBR 几何广场、Scene.weather 体积云影、Froxel 雾与 24h 自动曝光 | `npm run demo:sky-weather` | 5196 |
 | `modules/virtual-texture` | 复用原离线地面与 Island Tree；8K VT + BLEND + Physical Sky + VSM + FSR3 | `npm run demo:vt` | 5189 |
 | `modules/weather` | 离线程序化山谷、物理天空、云影与空间雾的五组预设 | `npm run demo:weather` | 5187 |
 | `modules/transparency` | 独立 K=4 OIT 材质展厅与手动层叠压力预设 | `npm run demo:transparency` | 5188 |

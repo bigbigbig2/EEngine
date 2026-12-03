@@ -2,6 +2,7 @@ import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccou
 import type { VsmFilterMode } from "../../gpu/GpuVsmFilterAbi.js";
 import { NATIVE_TEMPORAL_SEED_FORMAT } from "../../gpu/FinalPixelAbi.js";
 import { beginNativeComputePass, beginNativeRenderPass } from "../../devtools/NativeScopes.js";
+import { PHYSICAL_ATMOSPHERE_UNIFORM_BYTES } from "../environment/PhysicalEnvironmentState.js";
 import {
   IMPOSTOR_PREPARE_INDIRECT_WGSL,
   IMPOSTOR_VIEW_EXPOSURE_OFFSET,
@@ -491,7 +492,7 @@ export class OctahedralImpostorPass {
     }
     if (physicalSun) {
       g1Entries.push(
-        { binding: 12, visibility: C, buffer: { type: "uniform", minBindingSize: 64 } },
+        { binding: 12, visibility: C, buffer: { type: "uniform", minBindingSize: PHYSICAL_ATMOSPHERE_UNIFORM_BYTES } },
         { binding: 14, visibility: C, texture: { sampleType: "float" } },
         { binding: 20, visibility: C, sampler: { type: "filtering" } }
       );

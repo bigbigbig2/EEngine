@@ -75,14 +75,94 @@ export {
 } from "./render/ao/AmbientOcclusionSettings.js";
 export { DEFAULT_EXPOSURE_SETTINGS } from "./render/temporal/ExposureSettings.js";
 export type { ExposureSettings, ExposureDiagnostics } from "./render/temporal/ExposureSettings.js";
+export { DEFAULT_LENS_FLARE_SETTINGS } from "./render/passes/BloomPass.js";
+export type { LensFlareSettings } from "./render/passes/BloomPass.js";
 export { Scene, SceneVolumetrics } from "./scene/Scene.js";
 export type { HeightFogSettings, ParticipatingMediaVolume, ParticipatingMediaParticleSpec } from "./scene/Scene.js";
-export { PhysicalWeatherInput } from "./render/environment/PhysicalWeather.js";
+export { PhysicalWeatherInput, CLOUD_QUALITY_SPECS } from "./render/environment/PhysicalWeather.js";
 export type {
-  CloudLayerInput,
+  CloudQuality,
+  CloudQualitySpec,
   AuthoredWeatherField,
   PhysicalWeatherSnapshot,
 } from "./render/environment/PhysicalWeather.js";
+export {
+  WEATHER_PRESET_IDS,
+  WEATHER_PRESETS,
+  WEATHER_AUTO_EXPOSURE_SETTINGS,
+  blendWeatherPresets,
+} from "./render/environment/WeatherPresets.js";
+export type {
+  WeatherPresetId,
+  PrecipitationType,
+  WeatherPresetDefinition,
+  WeatherAtmospherePreset,
+  WeatherCloudPreset,
+  WeatherFogPreset,
+  WeatherLightShaftsPreset,
+  WeatherWindPreset,
+  WeatherPrecipitationPreset,
+  WeatherLightningPreset,
+} from "./render/environment/WeatherPresets.js";
+export { WeatherController, evaluateWeatherAstronomy } from "./render/environment/WeatherController.js";
+export {
+  PRECIPITATION_QUALITY_SPECS,
+  PRECIPITATION_OCCLUSION_SIZE,
+  PRECIPITATION_OCCLUSION_BYTES,
+  PRECIPITATION_OCCLUSION_PACKED_WORDS,
+  PRECIPITATION_OCCLUSION_PACKED_BYTES,
+  SURFACE_WEATHER_UNIFORM_BYTES,
+  type PrecipitationQuality,
+  type PrecipitationQualitySpec,
+} from "./shaders/atmosphere/precipitation.js";
+export {
+  NATIVE_SURFACE_WEATHER_UNIFORM_BINDING,
+  NATIVE_SURFACE_WEATHER_OCCLUSION_BINDING,
+  nativeSurfaceWeatherLayoutEntries,
+} from "./shaders/native/native_surface_weather.js";
+export { PrecipitationOcclusionPass } from "./render/environment/PrecipitationOcclusionPass.js";
+export { PrecipitationPass } from "./render/environment/PrecipitationPass.js";
+export {
+  LightningDirector,
+  evaluateLightningEnvelope,
+  generateLightningBoltGeometry,
+  LIGHTNING_SPEED_OF_SOUND_MPS,
+  LIGHTNING_EXPOSURE_HOLD_TAIL_SECONDS,
+  LIGHTNING_MIN_DURATION_SECONDS,
+  LIGHTNING_MAX_DURATION_SECONDS,
+  LIGHTNING_MAX_BOLT_SEGMENTS,
+  LIGHTNING_BOLT_SEGMENT_FLOATS,
+  LIGHTNING_BOLT_SEGMENT_BYTES,
+  LIGHTNING_BOLT_MAX_BUFFER_BYTES,
+  type LightningStrikeType,
+  type LightningReturnStrokePeak,
+  type LightningEvent,
+  type LightningEventListener,
+  type LightningTriggerOptions,
+  type LightningBoltGeometry,
+  type LightningCloudLightState,
+  type LightningFrameState,
+  type LightningUpdateConfig,
+} from "./render/environment/LightningDirector.js";
+export {
+  LightningBoltPass,
+  type LightningBoltStageInput,
+  type LightningBoltFrame,
+} from "./render/environment/LightningBoltPass.js";
+export { LIGHTNING_BOLT_UNIFORM_BYTES } from "./shaders/atmosphere/lightning_bolt.js";
+export type {
+  WeatherAstronomyConfig,
+  WeatherAstronomyOverride,
+  WeatherAstronomySnapshot,
+  WeatherCoreControls,
+  WeatherPhysicalOverrides,
+  WeatherSurfaceState,
+  WeatherSurfaceTuning,
+  WeatherPrecipitationState,
+  WeatherLightningState,
+  WeatherTransitionSnapshot,
+  WeatherStateSnapshot,
+} from "./render/environment/WeatherController.js";
 export { AnimationChannel } from "./animation/AnimationChannel.js";
 export { AnimationClip } from "./animation/AnimationClip.js";
 export { Material } from "./material/Material.js";

@@ -95,7 +95,7 @@ const EXCLUDE_PREFIXES = Object.freeze(["tools/atmosphere-port/", "tools/fsr3-po
 const FORMATTABLE = new Set([".ts", ".mjs", ".js", ".json", ".yaml", ".yml", ".md"]);
 
 /** Generated or lock files the formatter must never rewrite. */
-const PROTECTED = Object.freeze(["package-lock.json", "engine/src/shaders/atmosphere/lut.ts"]);
+const PROTECTED = Object.freeze(["package-lock.json"]);
 
 /** Extensions whose template literals are verified by `--verify-wgsl`. */
 const SCRIPT_EXTENSIONS = new Set([".ts", ".mjs", ".js"]);

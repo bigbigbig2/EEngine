@@ -57,7 +57,8 @@ async function fixture() {
       return { setPipeline() {}, setBindGroup() {}, dispatchWorkgroups() {}, end() {} };
     },
   };
-  const luts = { transmittance: {}, scattering: {}, higherOrderScattering: {} };
+  const luts = { transmittance: {}, multiScattering: {}, worldSkyView: {} };
+  const parameters = { size: 176 };
   const sampler = {};
   const snapshot = {
     lutGeneration: 1,
@@ -71,12 +72,13 @@ async function fixture() {
     owner,
     textures,
     passes,
+    parameters,
     luts,
     sampler,
     snapshot,
     record(position, input = snapshot, sources = luts, sampling = sampler) {
       const before = passes.length;
-      owner.record(encoder, sources, sampling, input, position);
+      owner.record(encoder, parameters, sources, sampling, input, position);
       return passes.length - before;
     },
     encoder,
@@ -170,7 +172,7 @@ test("sky cache key includes exact producer values, LUT identity and sampler", a
     [[0, 0, 0], { ...f.snapshot, sunDirectionWorld: [0.0001, 1, 0] }, f.luts, f.sampler],
     [[0, 0, 0], { ...f.snapshot, worldToUnit: 0.002 }, f.luts, f.sampler],
     [[0, 0, 0], { ...f.snapshot, lutGeneration: 2 }, f.luts, f.sampler],
-    [[0, 0, 0], f.snapshot, { ...f.luts, scattering: {} }, f.sampler],
+    [[0, 0, 0], f.snapshot, { ...f.luts, worldSkyView: {} }, f.sampler],
     [[0, 0, 0], f.snapshot, f.luts, {}],
     [[-0, 0, 0], f.snapshot, f.luts, f.sampler],
   ]) {
@@ -289,7 +291,7 @@ test("cloud IBL freezes solar, publishes only complete generations and retries a
     timeSeconds: 0,
   };
   const record = (time, c) =>
-    f.owner.record(f.encoder, f.luts, f.sampler, { ...snap, timeSeconds: time }, [0, 0, 0], c, scope, solar);
+    f.owner.record(f.encoder, f.parameters, f.luts, f.sampler, { ...snap, timeSeconds: time }, [0, 0, 0], c, scope, solar);
   const first = record(0, cloud("initial", 0));
   f.owner.commit(Promise.resolve());
   assert.equal(holds.size, 0);
@@ -348,6 +350,7 @@ test("removed cloud View releases a frozen pending solar snapshot after the fram
   const record = (time) =>
     f.owner.record(
       f.encoder,
+      f.parameters,
       f.luts,
       f.sampler,
       { ...f.snapshot, timeSeconds: time, weather: { revision: 1 } },
@@ -385,7 +388,7 @@ test("scoped clear-sky builds synchronously on frame 0 and slices live updates a
   const scope = {};
   const recordScoped = (pos, snap = f.snapshot, reset = false) => {
     const before = f.passes.length;
-    const selection = f.owner.record(f.encoder, f.luts, f.sampler, snap, pos, null, scope, undefined, reset);
+    const selection = f.owner.record(f.encoder, f.parameters, f.luts, f.sampler, snap, pos, null, scope, undefined, reset);
     return { selection, count: f.passes.length - before, labels: f.passes.slice(before) };
   };
 
@@ -427,7 +430,7 @@ test("scoped clear-sky builds synchronously on frame 0 and slices live updates a
   const batchScopes = [scope, {}, {}, {}, {}];
   assert.throws(() => {
     for (const item of batchScopes) {
-      f.owner.record(f.encoder, f.luts, f.sampler, f.snapshot, [100, 0, 0], null, item);
+      f.owner.record(f.encoder, f.parameters, f.luts, f.sampler, f.snapshot, [100, 0, 0], null, item);
     }
   }, /four admitted/);
   f.owner.abortIfPending();

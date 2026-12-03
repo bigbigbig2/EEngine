@@ -64,6 +64,7 @@ export type SceneFrameBindings = Readonly<{
     source: import("../environment/PhysicalEnvironmentState.js").EnvironmentSource;
     exposure: number;
     blur: number;
+    timeSeconds?: number;
   }>;
   displayToneMapping?: "engine" | "neutral" | "aces" | "reinhard";
   lightingEnvironmentRevision: number;
@@ -76,8 +77,16 @@ export type SceneFrameBindings = Readonly<{
   environment: PhysicalEnvironmentView | null;
   fog?: import("../environment/FogView.js").FogFrame | null;
   fogOwner?: import("../environment/FogView.js").FogView;
+  lightShaftsOwner?: import("../environment/LightShaftsPass.js").LightShaftsPass;
+  lightShaftsSettings?: Readonly<import("../../scene/Scene.js").LightShaftSettings>;
+  precipitationOcclusion?: import("../environment/PrecipitationOcclusionPass.js").PrecipitationOcclusionFrame | null;
+  precipitationOcclusionOwner?: import("../environment/PrecipitationOcclusionPass.js").PrecipitationOcclusionPass;
+  precipitation?: import("../environment/PrecipitationPass.js").PrecipitationFrame | null;
+  precipitationOwner?: import("../environment/PrecipitationPass.js").PrecipitationPass;
+  lightningBolt?: import("../environment/LightningBoltPass.js").LightningBoltFrame | null;
+  lightningBoltOwner?: import("../environment/LightningBoltPass.js").LightningBoltPass;
+  environmentSnapshot?: Omit<import("../environment/PhysicalEnvironmentState.js").PhysicalEnvironmentSnapshot, "generation">;
   clouds?: import("../environment/CloudView.js").CloudView;
-  cloudDemand?: import("../environment/CloudDemand.js").CloudDemand;
   /** Persistent VSM owner; null is valid for the explicit shadow-disabled profile. */
   vsm: VsmResources | null;
   /** Frame-local directional light/clipmap constants published by the environment owner. */
@@ -340,11 +349,11 @@ export function assertFrameProgramBindings(plan: FrameProgram, bindings: FramePr
     throw new Error("Frame Program VSM generation facts are stale");
   }
   if (bindings.environment !== null) {
-    if (bindings.environment.parameters.size < 64) {
+    if (bindings.environment.parameters.size < 176) {
       throw new Error("Frame Program environment parameter descriptor changed");
     }
     const views = bindings.environment.luts.views;
-    if (!views.transmittance || !views.scattering || !views.higherOrderScattering || !views.irradiance) {
+    if (!views.transmittance || !views.multiScattering || !views.worldSkyView || !views.irradiance) {
       throw new Error("Frame Program environment LUT publication is incomplete");
     }
   }
@@ -360,4 +369,13 @@ export function assertFrameProgramBindings(plan: FrameProgram, bindings: FramePr
     );
   }
   bindings.temporalSeed.assertPreparedFrame(request.internalWidth, request.internalHeight);
+  if (request.precipitationOcclusion && (!bindings.precipitationOcclusion || !bindings.precipitationOcclusionOwner)) {
+    throw new Error("Frame Program precipitation occlusion producer is missing");
+  }
+  if (request.precipitation && (!bindings.precipitation || !bindings.precipitationOwner)) {
+    throw new Error("Frame Program precipitation producer is missing");
+  }
+  if (request.lightningBolt && (!bindings.lightningBolt || !bindings.lightningBoltOwner)) {
+    throw new Error("Frame Program lightning bolt producer is missing");
+  }
 }

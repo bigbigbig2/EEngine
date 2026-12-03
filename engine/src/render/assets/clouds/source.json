@@ -1,0 +1,58 @@
+{
+  "module": "W3-R Volumetric Clouds & High-Altitude Cirrus",
+  "note": "Text-only provenance manifest. Zero static binary cloud textures are bundled; all 4 cloud noise maps are GPU-baked at runtime.",
+  "upstreams": [
+    {
+      "repository": "https://github.com/turanszkij/WickedEngine",
+      "commit": "accaa68f838f95ec4b381f877cc86fcee9f4b60b",
+      "license": "MIT",
+      "licenseFile": "LICENSE-WickedEngine.txt",
+      "files": [
+        "WickedEngine/shaders/volumetricCloudsHF.hlsli",
+        "WickedEngine/shaders/volumetricCloud_shapenoiseCS.hlsl",
+        "WickedEngine/shaders/volumetricCloud_detailnoiseCS.hlsl",
+        "WickedEngine/shaders/volumetricCloud_curlnoiseCS.hlsl",
+        "WickedEngine/shaders/volumetricCloud_weathermapCS.hlsl",
+        "WickedEngine/shaders/volumetricCloud_renderCS.hlsl",
+        "WickedEngine/shaders/volumetricCloud_shadow_renderCS.hlsl",
+        "WickedEngine/shaders/volumetricCloud_reprojectCS.hlsl",
+        "WickedEngine/shaders/volumetricCloud_upsamplePS.hlsl",
+        "WickedEngine/shaders/ShaderInterop_Weather.h"
+      ],
+      "adaptations": [
+        "Ported 7-octave tileable Perlin, 2/3-octave Worley, DilatePerlinWorley, CurlNoise, and 4-pass procedural GPU noise baking to WGSL compute passes with full 3D mip chains.",
+        "Ported dual-layer cloud density sculpting (SampleHeightGradient, SampleAnvilDeformation, SampleCloudDensity, Layer 2 high-altitude cirrus/altostratus), 4-octave energy-conserving ParticipatingMedia/ParticipatingMediaPhase (with SIGGRAPH 2023 HG-Draine primary lobe), VolumetricShadow + BSM macro-shadowing, VolumetricGroundContribution, and physical SkyIrradiance SampleAmbientLight.",
+        "Ported angle-adaptive 16-32 step 3-channel Beer Shadow Map (frontDepthKm, meanExtinction, maxOpticalDepth) into 2-cascade rgba16float array with alternating cascade wind-drift refresh and full 3-channel consumption across all lighting/fog consumers.",
+        "Ported WickedEngine Gaussian depth-weighted bilateral upsampling into EnvironmentResolvePass."
+      ]
+    },
+    {
+      "repository": "https://github.com/sebh/TileableVolumeNoise",
+      "commit": "1f879a26b89aaa4b5a7f112f14ec149d08057661",
+      "license": "MIT",
+      "licenseFile": "LICENSE-TileableVolumeNoise.txt",
+      "files": [
+        "TileableVolumeNoise.cpp",
+        "TileableVolumeNoise.h",
+        "main.cpp"
+      ],
+      "adaptations": [
+        "Adopted positive-modulo 3D cell coordinate wrapping (v - floor(v / s) * s) and multi-frequency tileable 3D Perlin/Worley channel packing in WGSL for guaranteed seamless 128^3 and 32^3 periodic volumes."
+      ]
+    },
+    {
+      "repository": "https://github.com/takram-design-engineering/three-geospatial",
+      "commit": "b012ad06d858fc035d88aacfd73f092f93c994e4",
+      "license": "MIT",
+      "licenseFile": "LICENSE-Takram.txt",
+      "files": [
+        "packages/clouds/src/shaders/cloudsResolve.frag",
+        "packages/clouds/src/shaders/catmullRomSampling.glsl",
+        "packages/clouds/src/shaders/varianceClipping.glsl"
+      ],
+      "adaptations": [
+        "Ported 9-tap (4x4 bilinear-collapsed) textureCatmullRom bicubic history sampling, 3x3 neighborhood moment varianceClipping + Playdead clipAABB, and getClosestFragment depth-discontinuity neighborhood selector into CloudView temporal resolve compute pass."
+      ]
+    }
+  ]
+}

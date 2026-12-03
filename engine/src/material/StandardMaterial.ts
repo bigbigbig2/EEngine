@@ -62,6 +62,8 @@ export class StandardMaterial extends Material {
   emissive_uv_scale: [number, number] = [1, 1];
   emissive_uv_rotation = 0;
   is_unlit = false;
+  /** Whether W7 dynamic surface wetness, puddles, and snow apply to this material (default true). */
+  weather_response = true;
   roughness_factor = 1;
   metallic_factor = 0;
   transmission_factor = 0;
@@ -144,7 +146,8 @@ export class StandardMaterial extends Material {
       "is_unlit",
       "wind_strength",
       "wind_flutter",
-      "wind_vertex_color_weights"
+      "wind_vertex_color_weights",
+      "weather_response"
     ]);
     const observeArray = (input: unknown): unknown =>
       Array.isArray(input)
@@ -195,6 +198,15 @@ export class StandardMaterial extends Material {
       });
     }
     this.appearance_inputs.onChanged.add(changed);
+  }
+
+  /** CamelCase alias for `weather_response` (set false to exempt glass/props from W7 wet/snow). */
+  get weatherResponse(): boolean {
+    return this.weather_response;
+  }
+
+  set weatherResponse(value: boolean) {
+    this.weather_response = Boolean(value);
   }
 
   override get textures(): Texture[] {
@@ -347,6 +359,7 @@ export class StandardMaterial extends Material {
       refOrDeepEquals(this.texture_occlusion, other.texture_occlusion) &&
       refOrDeepEquals(this.texture_emissive, other.texture_emissive) &&
       this.is_unlit === other.is_unlit &&
+      this.weather_response === other.weather_response &&
       this.emissive_factor.equals(other.emissive_factor) &&
       this.translucency_color.equals(other.translucency_color) &&
       this.translucency_weight === other.translucency_weight &&

@@ -78,7 +78,7 @@ export const WEATHER_METRICS: readonly MetricDescriptor[] = WEATHER_FIELDS.map((
   coverage: "Diagnostic shader variant; summed across encoded views; ordered rejection reasons are exclusive",
   aggregation: "sum",
   semanticVersion: 3,
-  source: "CloudView / WeatherEndpoints / EnvironmentResolve diagnostic workgroup reduction"
+  source: "CloudView / EnvironmentResolve diagnostic workgroup reduction"
 }));
 export function weatherWord(name: (typeof WEATHER_FIELDS)[number][0]): number {
   const index = WEATHER_FIELDS.findIndex(([field]) => field === name);

@@ -1,0 +1,590 @@
+/**
+ * Unified three-segment fog optical math:
+ * - Jendersie & d'Eon (SIGGRAPH 2023) HG-Draine physical Mie phase function
+ * - WickedEngine fogHF.hlsli (MIT, rev accaa68f) height fog startDistance / maxOpacity / directional solar inscatter
+ * - Closed-form analytic dual-layer exponential height fog (primary + valley/ground layer)
+ * - Exponential Froxel depth slicing & hardware 3D trilinear lookup
+ * - Exact Anchor A3 zero double-counting across full FOV corners (froxel_far / cos_view)
+ *
+ * All optical integration stays in linear Rec.709 physical luminance space;
+ * Rec.2020 & pre-exposure conversion happens once at the Resolve / OIT consumer boundary (Anchor A4).
+ */
+
+export const FOG_UNIFORM_BYTES = 320;
+
+export const FOG_FLAG_ENABLED = 1 << 0;
+export const FOG_FLAG_FROXEL_ENABLED = 1 << 1;
+export const FOG_FLAG_SOLAR_LIGHTING = 1 << 2;
+export const FOG_FLAG_LOCAL_LIGHTING = 1 << 3;
+export const FOG_FLAG_SHADOWS = 1 << 4;
+export const FOG_FLAG_HISTORY_VALID = 1 << 5;
+export const FOG_FLAG_CLOUDS_BSM = 1 << 6;
+export const FOG_FLAG_SPATIAL_FILTER = 1 << 7;
+
+export const HG_DRAINE_PHASE_WGSL = /* wgsl */ `
+const FOG_PI: f32 = 3.141592653589793;
+const FOG_INV_2PI: f32 = 0.15915494309189535;
+const FOG_INV_4PI: f32 = 0.07957747154594767;
+
+fn fog_hg_phase(g: f32, cos_theta: f32) -> f32 {
+  let g2 = g * g;
+  let denom = max(1.0 + g2 - 2.0 * g * cos_theta, 1e-5);
+  return FOG_INV_4PI * (1.0 - g2) / (denom * sqrt(denom));
+}
+
+// Jendersie & d'Eon (SIGGRAPH 2023): Draine phase function.
+fn fog_draine_phase(g: f32, alpha: f32, cos_theta: f32) -> f32 {
+  let g2 = g * g;
+  let denom = max(1.0 + g2 - 2.0 * g * cos_theta, 1e-5);
+  let num = (1.0 - g2) * (1.0 + alpha * cos_theta * cos_theta);
+  let norm = 1.0 + alpha * (1.0 + 2.0 * g2) / 3.0;
+  return FOG_INV_4PI * num / (denom * sqrt(denom) * max(norm, 1e-5));
+}
+
+// Jendersie & d'Eon (SIGGRAPH 2023) HG-Draine physical Mie blend for fog/cloud droplets.
+// For strong forward anisotropy (g > 0.2), blends HG + Draine using droplet-fit parameters;
+// smoothly reduces to exact Henyey-Greenstein for low/isotropic/backscattering g <= 0.2.
+fn fog_hg_draine_phase(cos_theta: f32, g: f32) -> f32 {
+  let clamped_g = clamp(g, -0.98, 0.98);
+  let blend_regime = smoothstep(0.2, 0.55, clamped_g);
+  if (blend_regime <= 0.0) {
+    return fog_hg_phase(clamped_g, cos_theta);
+  }
+  // Map anisotropy g in [0.55, 0.92] -> droplet diameter d in [5, 30] microns (Jendersie 2023 Eq. 7-10).
+  let d = clamp(5.0 + ((clamped_g - 0.55) / 0.37) * 25.0, 5.0, 50.0);
+  let g_hg = exp(-0.0990567 / max(d - 1.67154, 0.5));
+  let g_d = exp(-2.20679 / (d + 3.91029) - 0.428934);
+  let alpha = exp(3.62489 - 8.29288 / (d + 5.52825));
+  let w_d = exp(-0.599085 / (d - 0.641583) - 0.665888);
+  let mie = mix(fog_hg_phase(g_hg, cos_theta), fog_draine_phase(g_d, alpha, cos_theta), w_d);
+  return mix(fog_hg_phase(clamped_g, cos_theta), mie, blend_regime);
+}
+`;
+
+export const FOG_CORE_TYPES_WGSL = /* wgsl */ `
+struct FogParameters {
+  inv_view_proj: mat4x4f,
+  prev_view_proj: mat4x4f,
+  // xyz: camera world position, w: froxel_near_m (default 0.5)
+  camera_world_and_near: vec4f,
+  // xyz: froxel grid dims (e.g. 160, 90, 64), w: froxel_far_m (default 300.0)
+  grid_dims_and_far: vec4f,
+  // rgb: primary height-fog scattering (1/m), w: anisotropy g
+  primary_scattering_g: vec4f,
+  // rgb: primary height-fog extinction (1/m), w: primary height_falloff (1/m)
+  primary_extinction_falloff: vec4f,
+  // x: primary base_height (m), y: max_distance (m), z: second base_height (m), w: second height_falloff (1/m)
+  height_range_and_flags: vec4f,
+  // x: second layer density multiplier (scales primary scattering/extinction), y: noise_strength, z: noise_scale, w: temporal_blend
+  second_layer_and_noise: vec4f,
+  // x: flags bitmask, y: local volume count, z: frame index, w: local light count
+  control_and_counts: vec4u,
+  // rgb: W6 lightning_flash radiance slot (0 when inactive), w: sky_contribution
+  lightning_flash_and_sky: vec4f,
+  // xyz: unit camera forward world direction, w: start_distance (m)
+  camera_forward_and_start: vec4f,
+  // rgb: directional solar inscatter tint, w: max_opacity in [0, 1]
+  inscatter_color_and_max_opacity: vec4f,
+  // x: directional solar cone exponent (0 = pure atmospheric HG), y: spatial_filter_strength [0, 1], zw: reserved
+  inscatter_exp_and_filter: vec4f,
+  // xyz: previous-frame camera world position (for view-ray parallax anti-comet-tail guard), w: reserved
+  prev_camera_world_and_pad: vec4f,
+};
+
+struct FogOpticalResult {
+  inscattering: vec3f,
+  transmittance: vec3f,
+};
+
+const FOG_FLAG_ENABLED_BIT: u32 = 1u;
+const FOG_FLAG_FROXEL_BIT: u32 = 2u;
+const FOG_FLAG_SOLAR_BIT: u32 = 4u;
+const FOG_FLAG_LOCAL_LIGHTS_BIT: u32 = 8u;
+const FOG_FLAG_SHADOWS_BIT: u32 = 16u;
+const FOG_FLAG_HISTORY_VALID_BIT: u32 = 32u;
+const FOG_FLAG_CLOUDS_BSM_BIT: u32 = 64u;
+const FOG_FLAG_SPATIAL_FILTER_BIT: u32 = 128u;
+
+fn fog_is_enabled(fog: FogParameters) -> bool {
+  return (fog.control_and_counts.x & FOG_FLAG_ENABLED_BIT) != 0u;
+}
+
+fn fog_is_froxel_enabled(fog: FogParameters) -> bool {
+  return (fog.control_and_counts.x & FOG_FLAG_FROXEL_BIT) != 0u;
+}
+
+// Compute exact Euclidean ray distance where Froxel linear view-Z ends (froxel_far / cos_view).
+// Eliminates screen-corner double-counting against Analytic Height Fog and AerialPerspective (Anchor A3).
+fn fog_froxel_far_ray_distance(dir_world: vec3f, fog: FogParameters) -> f32 {
+  let cos_view = max(dot(dir_world, fog.camera_forward_and_start.xyz), 0.1);
+  return fog.grid_dims_and_far.w / cos_view;
+}
+
+// Godot 4 volumetric_fog_process.glsl NaN/Inf/negative sanitization for rgba16float volumes.
+fn fog_sanitize_vec4(v: vec4f) -> vec4f {
+  let ok_r = v.r >= 0.0 && v.r <= 65504.0;
+  let ok_g = v.g >= 0.0 && v.g <= 65504.0;
+  let ok_b = v.b >= 0.0 && v.b <= 65504.0;
+  let ok_a = v.a >= 0.0 && v.a <= 65504.0;
+  return vec4f(
+    select(0.0, v.r, ok_r),
+    select(0.0, v.g, ok_g),
+    select(0.0, v.b, ok_b),
+    select(0.0, v.a, ok_a)
+  );
+}
+
+// Exponential depth distribution matching Hillaire 2015 / Wronski 2014:
+// z(s) = near * (far / near)^s, s in [0, 1].
+fn fog_froxel_slice_to_depth(slice_norm: f32, near_m: f32, far_m: f32) -> f32 {
+  let n = max(near_m, 0.05);
+  let f = max(far_m, n + 1.0);
+  return n * pow(f / n, clamp(slice_norm, 0.0, 1.0));
+}
+
+fn fog_froxel_depth_to_slice(linear_depth: f32, near_m: f32, far_m: f32) -> f32 {
+  let n = max(near_m, 0.05);
+  let f = max(far_m, n + 1.0);
+  let d = clamp(linear_depth, n, f);
+  return log(d / n) / log(f / n);
+}
+
+// Exact closed-form integral of exp(-falloff * max(y0 + t * dy - base_h, 0)) over t in [t0, t1].
+// Uses Taylor expansion when |dy * falloff| < 1e-4 to avoid 0/0 singularities on horizontal rays.
+fn fog_exponential_layer_integral(
+  y0: f32,
+  dy: f32,
+  t0: f32,
+  t1: f32,
+  base_h: f32,
+  falloff: f32
+) -> f32 {
+  let seg_len = max(t1 - t0, 0.0);
+  if (seg_len <= 1e-5) {
+    return 0.0;
+  }
+  if (falloff <= 1e-6) {
+    return seg_len;
+  }
+  // Split at y = base_h so altitudes below base_h clamp cleanly to density = 1.0 (not > 1.0!).
+  let h0 = y0 + dy * t0 - base_h;
+  let h1 = y0 + dy * t1 - base_h;
+  if (h0 <= 0.0 && h1 <= 0.0) {
+    return seg_len;
+  }
+
+  var a = t0;
+  var b = t1;
+  var clamped_part = 0.0;
+  if (h0 < 0.0 && h1 > 0.0) {
+    let t_cross = (base_h - y0) / max(dy, 1e-6);
+    clamped_part = clamp(t_cross - t0, 0.0, seg_len);
+    a = clamp(t_cross, t0, t1);
+  } else if (h0 > 0.0 && h1 < 0.0) {
+    let t_cross = (base_h - y0) / min(dy, -1e-6);
+    clamped_part = clamp(t1 - t_cross, 0.0, seg_len);
+    b = clamp(t_cross, t0, t1);
+  }
+
+  let exp_len = max(b - a, 0.0);
+  if (exp_len <= 1e-5) {
+    return clamped_part;
+  }
+  let ha = max(y0 + dy * a - base_h, 0.0);
+  let k = falloff * dy;
+  let base_exp = exp(-min(falloff * ha, 80.0));
+  var exp_part = 0.0;
+  if (abs(k * exp_len) < 1e-3) {
+    // Second-order Taylor expansion around k * exp_len = 0.
+    let x = k * exp_len;
+    exp_part = base_exp * exp_len * (1.0 - 0.5 * x + (x * x) / 6.0);
+  } else {
+    let decay = exp(-clamp(k * exp_len, -80.0, 80.0));
+    exp_part = base_exp * (1.0 - decay) / k;
+  }
+  return clamped_part + max(exp_part, 0.0);
+}
+
+// Closed-form O(1) solar self-extinction through the dual-layer height fog along the sun ray:
+// prevents thick low-visibility fog (e.g. 0.4 km soup fog) from focusing unattenuated sunlight
+// into an artificial sharp hotspot while preserving crisp morning/dusk mist shafts.
+fn fog_sun_self_transmittance(sample_y: f32, sun_y: f32, fog: FogParameters) -> f32 {
+  let sigma_t = dot(fog.primary_extinction_falloff.rgb, vec3f(0.33333334));
+  if (sigma_t <= 1e-8) {
+    return 1.0;
+  }
+  let dy = max(sun_y, 0.035);
+  let base_h1 = fog.height_range_and_flags.x;
+  let falloff1 = fog.primary_extinction_falloff.w;
+  let base_h2 = fog.height_range_and_flags.z;
+  let falloff2 = fog.height_range_and_flags.w;
+  let density2 = fog.second_layer_and_noise.x;
+  let p1 = fog_exponential_layer_integral(sample_y, dy, 0.0, 12000.0, base_h1, falloff1);
+  var p2 = 0.0;
+  if (density2 > 1e-6) {
+    p2 = density2 * fog_exponential_layer_integral(sample_y, dy, 0.0, 12000.0, base_h2, falloff2);
+  }
+  return exp(-min(sigma_t * (p1 + p2), 20.0));
+}
+`;
+
+export const FOG_TYPES_AND_SAMPLING_WGSL = /* wgsl */ `
+${HG_DRAINE_PHASE_WGSL}
+${FOG_CORE_TYPES_WGSL}
+
+// Energy-conserving atmospheric fog solar phase function combining smooth Henyey-Greenstein Mie
+// (bandwidth-safe for 160x90 Froxel grids — avoids 14-micron cloud-droplet g=0.992 diffraction spikes)
+// with optional WickedEngine/UE5 directional solar cone exponent (integrates to 1 over the sphere).
+fn fog_solar_phase(cos_theta: f32, g: f32, inscatter_exp: f32, is_far_analytic: bool) -> f32 {
+  let atm_g = clamp(g, -0.92, 0.85);
+  let base_phase = select(
+    fog_hg_phase(atm_g, cos_theta),
+    mix(fog_hg_phase(min(atm_g, 0.35), cos_theta), fog_hg_phase(atm_g, cos_theta), 0.35),
+    is_far_analytic
+  );
+  if (inscatter_exp <= 1e-4) {
+    return base_phase;
+  }
+  let cone_phase = ((inscatter_exp + 1.0) / (2.0 * FOG_PI)) * pow(max(cos_theta, 0.0), inscatter_exp);
+  return mix(base_phase, cone_phase, 0.65);
+}
+
+// Applies UE5/WickedEngine maxOpacity clamp once on the composed fog optical result while
+// preserving the physical inscattering-to-opacity color ratio.
+fn fog_apply_max_opacity(res: FogOpticalResult, fog: FogParameters) -> FogOpticalResult {
+  let max_op = clamp(fog.inscatter_color_and_max_opacity.w, 0.0, 1.0);
+  if (max_op >= 0.9999) {
+    return res;
+  }
+  let raw_op = clamp(vec3f(1.0) - res.transmittance, vec3f(0.0), vec3f(1.0));
+  let clamped_op = min(raw_op, vec3f(max_op));
+  let scale = select(vec3f(1.0), clamped_op / max(raw_op, vec3f(1e-6)), raw_op > vec3f(1e-6));
+  return FogOpticalResult(
+    max(res.inscattering * scale, vec3f(0.0)),
+    clamp(vec3f(1.0) - clamped_op, vec3f(0.0), vec3f(1.0))
+  );
+}
+
+// Internal analytic dual-layer exponential height fog over [max(t_start, startDistance), t_end]
+// with optional cloud BSM solar visibility modulation and directional SkyView horizon radiance
+// (pass horizon_sky_radiance.x < 0.0 to use pure isotropic SkyIrradiance only).
+fn fog_eval_analytic_height_raw(
+  origin_world: vec3f,
+  dir_world: vec3f,
+  t_start: f32,
+  t_end: f32,
+  sun_cloud_vis: f32,
+  horizon_sky_radiance: vec3f,
+  fog: FogParameters,
+  env: PhysicalEnvironmentParameters,
+  trans_lut: texture_2d<f32>,
+  sky_irr_lut: texture_2d<f32>,
+  lut_sampler: sampler
+) -> FogOpticalResult {
+  let eff_start = max(t_start, max(fog.camera_forward_and_start.w, 0.0));
+  if (!fog_is_enabled(fog) || t_end <= eff_start + 1e-4) {
+    return FogOpticalResult(vec3f(0.0), vec3f(1.0));
+  }
+  let sigma_s = fog.primary_scattering_g.rgb;
+  let sigma_t = fog.primary_extinction_falloff.rgb;
+  if (all(sigma_t <= vec3f(1e-8))) {
+    return FogOpticalResult(vec3f(0.0), vec3f(1.0));
+  }
+
+  let base_h1 = fog.height_range_and_flags.x;
+  let falloff1 = fog.primary_extinction_falloff.w;
+  let base_h2 = fog.height_range_and_flags.z;
+  let falloff2 = fog.height_range_and_flags.w;
+  let density2 = fog.second_layer_and_noise.x;
+
+  let path_primary = fog_exponential_layer_integral(
+    origin_world.y,
+    dir_world.y,
+    eff_start,
+    t_end,
+    base_h1,
+    falloff1
+  );
+  var path_secondary = 0.0;
+  if (density2 > 1e-6) {
+    path_secondary = density2 * fog_exponential_layer_integral(
+      origin_world.y,
+      dir_world.y,
+      eff_start,
+      t_end,
+      base_h2,
+      falloff2
+    );
+  }
+  let total_path = path_primary + path_secondary;
+  if (total_path <= 1e-6) {
+    return FogOpticalResult(vec3f(0.0), vec3f(1.0));
+  }
+
+  let optical_depth = sigma_t * total_path;
+  let transmittance = exp(-min(optical_depth, vec3f(60.0)));
+  let albedo = sigma_s / max(sigma_t, vec3f(1e-7));
+
+  // Evaluate representative mid-segment lighting using Hillaire Transmittance + SkyIrradiance.
+  let t_mid = mix(eff_start, min(t_end, eff_start + 2000.0), 0.35);
+  let sample_world = origin_world + dir_world * t_mid;
+  let sun_dir = normalize(env.sun_direction_world);
+
+  var direct_light = vec3f(0.0);
+  if ((fog.control_and_counts.x & FOG_FLAG_SOLAR_BIT) != 0u && env.solar_disabled == 0u && sun_cloud_vis > 1e-5) {
+    // Strictly evaluate solar direct irradiance along sun_dir (never moonlight along an underground sun!).
+    let sun_irr = atmosphere_sun_direct_irradiance(sample_world, env, trans_lut, lut_sampler);
+    if (any(sun_irr > vec3f(1e-7))) {
+      let cos_theta = dot(dir_world, sun_dir);
+      var eff_g = fog.primary_scattering_g.w;
+      var eff_exp = fog.inscatter_exp_and_filter.x;
+      var self_atten = 1.0;
+      // In full-scene horizon-lit mode, apply physical fog solar self-extinction & multiple-scattering
+      // isotropization so thick 0.4 km soup fog diffuses sunlight instead of burning a sharp sun hotspot.
+      if (horizon_sky_radiance.x >= 0.0) {
+        let sun_self_t = fog_sun_self_transmittance(sample_world.y, sun_dir.y, fog);
+        eff_g = mix(0.22, eff_g, sun_self_t);
+        eff_exp = eff_exp * sun_self_t;
+        self_atten = mix(0.28, 1.0, sun_self_t);
+      }
+      let phase = fog_solar_phase(cos_theta, eff_g, eff_exp, true);
+      direct_light = sun_irr * fog.inscatter_color_and_max_opacity.rgb * (phase * sun_cloud_vis * self_atten);
+    }
+    // Separate physically aligned lunar fog scattering along moon_dir (cool neutral, never underground sun!).
+    if (env.moon_intensity > 0.0) {
+      let moon_irr = atmosphere_moon_direct_irradiance(sample_world, env, trans_lut, lut_sampler);
+      if (any(moon_irr > vec3f(1e-7))) {
+        let moon_dir = normalize(env.moon_direction_world);
+        let moon_phase = fog_hg_phase(min(fog.primary_scattering_g.w, 0.45), dot(dir_world, moon_dir));
+        direct_light += moon_irr * (moon_phase * sun_cloud_vis);
+      }
+    }
+  }
+
+  // Indirect hemisphere sky light via Hillaire SkyIrradiance LUT (64x16).
+  var ambient_light = vec3f(0.0);
+  let sky_weight = fog.lightning_flash_and_sky.w;
+  if (sky_weight > 0.0) {
+    let planet = atmosphere_world_to_planet_radius(sample_world, env.world_to_unit, env.bottom_radius);
+    let r = atmosphere_clamp_radius(length(planet), env.bottom_radius, env.top_radius);
+    let up = planet / max(length(planet), 1e-6);
+    let sun_cos = clamp(dot(up, sun_dir), -1.0, 1.0);
+    let irr_uv = vec2f(
+      atmosphere_unit_coord(sun_cos * 0.5 + 0.5, 64.0),
+      atmosphere_unit_coord((r - env.bottom_radius) / max(env.top_radius - env.bottom_radius, 1.0), 16.0)
+    );
+    let sky_irr = textureSampleLevel(sky_irr_lut, lut_sampler, irr_uv, 0.0).rgb *
+      ATMOSPHERE_SKY_RADIANCE_TO_LUMINANCE * ATMOSPHERE_LUMINANCE_SCALE;
+    // Exact upper-hemisphere isotropic sky in-scattering: integral_{2pi} (L_sky / 4pi) dw = L_sky / 2 = E_sky / (2pi).
+    ambient_light = (sky_irr * FOG_INV_2PI + env.night_airglow) * env.sky_luminance_scale * sky_weight;
+  }
+
+  var in_light = direct_light + ambient_light;
+
+  // Far-distance directional SkyView horizon fusion (matching UE5 ExponentialHeightFog & WickedEngine fogHF):
+  // anchored cleanly at eff_start (strictly 0 at the Froxel boundary so 0 seam exists at any froxelMaxDistance),
+  // ramping smoothly by both distance and optical thickness so opaque ground mist and distant horizon haze
+  // melt seamlessly into the directional SkyView horizon glow with zero dark band at sunrise/dusk.
+  if (horizon_sky_radiance.x >= 0.0 && sky_weight > 0.0) {
+    let far_opacity = clamp(1.0 - dot(transmittance, vec3f(0.33333334)), 0.0, 1.0);
+    let dist_ramp = smoothstep(eff_start, eff_start + 1600.0, t_end);
+    let optical_ramp = smoothstep(0.15, 0.78, far_opacity) * smoothstep(eff_start, eff_start + 450.0, t_end);
+    let horizon_blend = max(dist_ramp, optical_ramp) * clamp(sky_weight, 0.0, 1.0);
+    let target_horizon = horizon_sky_radiance / max(albedo, vec3f(0.25)) + direct_light * 0.15;
+    in_light = mix(in_light, target_horizon, horizon_blend);
+  }
+
+  // W6 lightning flash slot (0 when inactive).
+  in_light += fog.lightning_flash_and_sky.rgb * FOG_INV_4PI;
+
+  let inscattering = in_light * albedo * (vec3f(1.0) - transmittance);
+  return FogOpticalResult(max(inscattering, vec3f(0.0)), clamp(transmittance, vec3f(0.0), vec3f(1.0)));
+}
+
+// Analytic dual-layer exponential height fog over distance interval [t_start, t_end].
+// Uses Hillaire Transmittance + SkyIrradiance for physically consistent solar & sky in-scattering.
+fn fog_eval_analytic_height(
+  origin_world: vec3f,
+  dir_world: vec3f,
+  t_start: f32,
+  t_end: f32,
+  fog: FogParameters,
+  env: PhysicalEnvironmentParameters,
+  trans_lut: texture_2d<f32>,
+  sky_irr_lut: texture_2d<f32>,
+  lut_sampler: sampler
+) -> FogOpticalResult {
+  let raw = fog_eval_analytic_height_raw(
+    origin_world,
+    dir_world,
+    t_start,
+    t_end,
+    1.0,
+    vec3f(-1.0),
+    fog,
+    env,
+    trans_lut,
+    sky_irr_lut,
+    lut_sampler
+  );
+  return fog_apply_max_opacity(raw, fog);
+}
+
+fn fog_sample_froxel(
+  screen_uv: vec2f,
+  linear_depth: f32,
+  fog: FogParameters,
+  integrated_tex: texture_3d<f32>,
+  fog_sampler: sampler
+) -> FogOpticalResult {
+  if (!fog_is_froxel_enabled(fog)) {
+    return FogOpticalResult(vec3f(0.0), vec3f(1.0));
+  }
+  let near_m = fog.camera_world_and_near.w;
+  let far_m = fog.grid_dims_and_far.w;
+  if (linear_depth <= near_m * 0.5) {
+    return FogOpticalResult(vec3f(0.0), vec3f(1.0));
+  }
+  let slice_norm = fog_froxel_depth_to_slice(linear_depth, near_m, far_m);
+  let dims = fog.grid_dims_and_far.xyz;
+  // Texel k stores the cumulative integral up to slice boundary (k + 1) / N and sits at center (k + 0.5) / N.
+  let uvw = vec3f(
+    clamp(screen_uv.x, 0.5 / dims.x, 1.0 - 0.5 / dims.x),
+    clamp(screen_uv.y, 0.5 / dims.y, 1.0 - 0.5 / dims.y),
+    clamp(slice_norm - 0.5 / dims.z, 0.5 / dims.z, 1.0 - 0.5 / dims.z)
+  );
+  let raw = textureSampleLevel(integrated_tex, fog_sampler, uvw, 0.0);
+  // Smooth near-plane fade over [0, near_m] to prevent hard slice pop at z = near_m.
+  let near_fade = smoothstep(0.0, near_m, linear_depth);
+  let inscattering = max(raw.rgb, vec3f(0.0)) * near_fade;
+  let t_scalar = mix(1.0, clamp(raw.a, 0.0, 1.0), near_fade);
+  return FogOpticalResult(inscattering, vec3f(t_scalar));
+}
+
+// Unified three-segment fog composition with optional far cloud BSM shadow modulation
+// and directional SkyView horizon radiance fusion (pass horizon_sky_radiance.x < 0.0 to disable).
+fn fog_evaluate_unified_horizon_lit(
+  screen_uv: vec2f,
+  origin_world: vec3f,
+  dir_world: vec3f,
+  linear_depth: f32,
+  ray_distance: f32,
+  is_sky: bool,
+  sun_cloud_vis: f32,
+  horizon_sky_radiance: vec3f,
+  fog: FogParameters,
+  env: PhysicalEnvironmentParameters,
+  integrated_tex: texture_3d<f32>,
+  trans_lut: texture_2d<f32>,
+  sky_irr_lut: texture_2d<f32>,
+  lut_sampler: sampler
+) -> FogOpticalResult {
+  if (!fog_is_enabled(fog)) {
+    return FogOpticalResult(vec3f(0.0), vec3f(1.0));
+  }
+  let raw_max_dist = fog.height_range_and_flags.y;
+  let max_dist = select(raw_max_dist, 100000.0, raw_max_dist <= 0.0);
+  let froxel_on = fog_is_froxel_enabled(fog);
+  let froxel_far = fog.grid_dims_and_far.w;
+
+  var near_opt = FogOpticalResult(vec3f(0.0), vec3f(1.0));
+  if (froxel_on) {
+    let query_depth = select(min(linear_depth, froxel_far), froxel_far, is_sky);
+    near_opt = fog_sample_froxel(screen_uv, query_depth, fog, integrated_tex, lut_sampler);
+  }
+
+  // Far analytic height fog starts strictly at exact Euclidean ray distance where Froxel ends
+  // (froxel_far / cos_view), guaranteeing zero gap and zero overlap even at 60-90 deg FOV corners.
+  let far_start = select(0.0, fog_froxel_far_ray_distance(dir_world, fog), froxel_on);
+  let sky_limit = min(max_dist, 100000.0);
+  let opaque_limit = select(min(ray_distance, max_dist), ray_distance, raw_max_dist <= 0.0);
+  let far_end = select(opaque_limit, sky_limit, is_sky);
+  var far_opt = FogOpticalResult(vec3f(0.0), vec3f(1.0));
+  if (far_end > far_start + 1e-3) {
+    far_opt = fog_eval_analytic_height_raw(
+      origin_world,
+      dir_world,
+      far_start,
+      far_end,
+      sun_cloud_vis,
+      horizon_sky_radiance,
+      fog,
+      env,
+      trans_lut,
+      sky_irr_lut,
+      lut_sampler
+    );
+  }
+
+  // Compose near (front) over far (back): L = L_near + T_near * L_far, T = T_near * T_far.
+  let composed = FogOpticalResult(
+    near_opt.inscattering + near_opt.transmittance * far_opt.inscattering,
+    near_opt.transmittance * far_opt.transmittance
+  );
+  return fog_apply_max_opacity(composed, fog);
+}
+
+fn fog_evaluate_unified_lit(
+  screen_uv: vec2f,
+  origin_world: vec3f,
+  dir_world: vec3f,
+  linear_depth: f32,
+  ray_distance: f32,
+  is_sky: bool,
+  sun_cloud_vis: f32,
+  fog: FogParameters,
+  env: PhysicalEnvironmentParameters,
+  integrated_tex: texture_3d<f32>,
+  trans_lut: texture_2d<f32>,
+  sky_irr_lut: texture_2d<f32>,
+  lut_sampler: sampler
+) -> FogOpticalResult {
+  return fog_evaluate_unified_horizon_lit(
+    screen_uv,
+    origin_world,
+    dir_world,
+    linear_depth,
+    ray_distance,
+    is_sky,
+    sun_cloud_vis,
+    vec3f(-1.0),
+    fog,
+    env,
+    integrated_tex,
+    trans_lut,
+    sky_irr_lut,
+    lut_sampler
+  );
+}
+
+fn fog_evaluate_unified(
+  screen_uv: vec2f,
+  origin_world: vec3f,
+  dir_world: vec3f,
+  linear_depth: f32,
+  ray_distance: f32,
+  is_sky: bool,
+  fog: FogParameters,
+  env: PhysicalEnvironmentParameters,
+  integrated_tex: texture_3d<f32>,
+  trans_lut: texture_2d<f32>,
+  sky_irr_lut: texture_2d<f32>,
+  lut_sampler: sampler
+) -> FogOpticalResult {
+  return fog_evaluate_unified_lit(
+    screen_uv,
+    origin_world,
+    dir_world,
+    linear_depth,
+    ray_distance,
+    is_sky,
+    1.0,
+    fog,
+    env,
+    integrated_tex,
+    trans_lut,
+    sky_irr_lut,
+    lut_sampler
+  );
+}
+`;

@@ -36,7 +36,9 @@ export const GPU_INSTANCE_FLAGS = Object.freeze({
   /** Reserved for M2 macro-tree distant octahedral impostor routing. */
   HasImpostor: 1 << 15,
   /** Multi-primitive tree follower: exits VG on the same union sphere as its master without emitting a duplicate billboard. */
-  ImpostorProxyFollower: 1 << 16
+  ImpostorProxyFollower: 1 << 16,
+  /** Opts out of W7 dynamic surface wetness, puddles, and snow accumulation in NativeSurface. */
+  NoSurfaceWeather: 1 << 17
 } as const);
 
 /** Bits replaced by an InstanceMaterialPatch; every other instance bit persists. */
@@ -46,6 +48,7 @@ export const GPU_INSTANCE_MATERIAL_CLASSIFICATION_MASK =
   GPU_INSTANCE_FLAGS.Transparent |
   GPU_INSTANCE_FLAGS.Unlit |
   GPU_INSTANCE_FLAGS.WindAnimated |
+  GPU_INSTANCE_FLAGS.NoSurfaceWeather |
   GPU_INSTANCE_SHADING_BIN_MASK;
 
 /** Bits replaced by an InstanceVisibilityPatch; material routing remains intact. */

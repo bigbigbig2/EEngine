@@ -269,12 +269,10 @@ export function createWeatherScene() {
   scene.physical_environment.weather.configure({
     enabled: true,
     coverage: 0.38,
-    layers: scene.physical_environment.weather.snapshot().layers.map((l, i) => ({
-      ...l,
-      altitude: [3300, 7200, 11000][i]!,
-      thickness: [1600, 1300, 350][i]!,
-      density: [0.018, 0.008, 0.002][i]!
-    }))
+    cloudBaseAltitude: 3300,
+    cloudThickness: 2200,
+    cirrusCoverage: 0.25,
+    densityScale: 0.055
   });
   const updateMotion = (time: number, enabled: boolean) => {
     nearPanels[0]!.position.x = -66 + (enabled ? Math.sin(time * 0.6) * 30 : 0);

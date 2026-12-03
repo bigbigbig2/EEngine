@@ -833,7 +833,7 @@
 
           <!-- Results Summary -->
           <div class="results-meta">
-            <span id="results-count-text">共 18 个示例可用</span>
+            <span id="results-count-text">共 20 个示例可用</span>
             <button class="clear-btn" id="clear-filters-btn" style="display: none;">清除筛选条件</button>
           </div>
         </div>
@@ -1032,10 +1032,31 @@
           </div>
         </a>
 
-        <a href="/modules/sky-clouds/index.html" target="_blank" rel="noopener noreferrer" class="card" data-category="modules" data-subcategory="sky" data-tags="module sky atmosphere clouds weather vsm webgpu" data-search="sky clouds 天空 体积云 积云 卷云 晚霞 日落 月夜 高度雾 npm run demo:sky-clouds 5193">
-          <div class="card-header"><div class="card-badge-row"><span class="badge module">功能模块</span><span class="card-route">modules/sky-clouds</span></div></div>
-          <div class="card-content"><div class="card-title">Sky &amp; Clouds · 天空与体积云</div><p class="card-desc">复用 Mesa Commons 地面，专门调天空：物理大气、三层体积云、高度雾，晴空 / 粉霞黄昏 / 橙色日落 / 月夜预设。</p><div class="card-tags"><span class="tag">Physical Sky</span><span class="tag">Volumetric Clouds</span><span class="tag">Height Fog</span></div></div>
-          <div class="card-footer"><span class="open-link-text">打开示例 ↗</span><button class="cmd-btn" data-cmd="npm run demo:sky-clouds" title="复制独立运行命令"><span>demo:sky-clouds (5193)</span></button></div>
+        <!-- 6b. Dynamic Sky & Weather Showcase -->
+        <a href="/modules/sky-weather-showcase/index.html" target="_blank" rel="noopener noreferrer" class="card" data-category="modules" data-subcategory="sky" data-tags="module webgpu sky atmosphere clouds fog light-shafts vsm sssr showcase" data-search="sky-weather-showcase dynamic sky weather 云海网格展厅 网格地面 几何广场 物理大气 体积云 银边云 云影 体积雾 丁达尔光柱 太阳光束 昼夜 自动曝光 npm run demo:sky-weather 5196">
+          <div class="card-header">
+            <div class="card-badge-row">
+              <span class="badge module">旗舰展厅</span>
+              <span class="card-route">modules/sky-weather-showcase</span>
+            </div>
+            <div class="card-open-arrow" title="在新标签页打开">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>
+            </div>
+          </div>
+          <div class="card-content">
+            <div class="card-title">Dynamic Sky &amp; Weather · 云海网格展厅</div>
+            <p class="card-desc">30 km Mesa 网格地面与中心建筑/PBR 校准几何广场，接入统一 Scene.weather 状态机、WickedEngine 银边体积云与丝缕卷云、BSM 云影、Froxel 体积雾、太阳光束及 24h 真实自动曝光。</p>
+            <div class="card-tags">
+              <span class="tag">Scene.weather</span><span class="tag">体积云与云影</span><span class="tag">网格地面</span><span class="tag">Froxel 雾</span><span class="tag">24h 自动曝光</span>
+            </div>
+          </div>
+          <div class="card-footer">
+            <span class="open-link-text">打开示例 ↗</span>
+            <button class="cmd-btn" data-cmd="npm run demo:sky-weather" title="复制独立运行命令">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
+              <span>demo:sky-weather (5196)</span>
+            </button>
+          </div>
         </a>
 
         <a href="/modules/virtual-texture/index.html" target="_blank" rel="noopener noreferrer" class="card" data-category="modules" data-subcategory="materials" data-tags="module virtual-texture transparency sky vsm fsr3 webgpu" data-search="virtual texture VT 虚拟纹理 island tree 树木 半透明 8k npm run demo:vt 5189">
