@@ -79,6 +79,10 @@ export type SceneFrameBindings = Readonly<{
   fogOwner?: import("../environment/FogView.js").FogView;
   lightShaftsOwner?: import("../environment/LightShaftsPass.js").LightShaftsPass;
   lightShaftsSettings?: Readonly<import("../../scene/Scene.js").LightShaftSettings>;
+  precipitationOcclusion?: import("../environment/PrecipitationOcclusionPass.js").PrecipitationOcclusionFrame | null;
+  precipitationOcclusionOwner?: import("../environment/PrecipitationOcclusionPass.js").PrecipitationOcclusionPass;
+  precipitation?: import("../environment/PrecipitationPass.js").PrecipitationFrame | null;
+  precipitationOwner?: import("../environment/PrecipitationPass.js").PrecipitationPass;
   environmentSnapshot?: Omit<import("../environment/PhysicalEnvironmentState.js").PhysicalEnvironmentSnapshot, "generation">;
   clouds?: import("../environment/CloudView.js").CloudView;
   /** Persistent VSM owner; null is valid for the explicit shadow-disabled profile. */
@@ -361,4 +365,10 @@ export function assertFrameProgramBindings(plan: FrameProgram, bindings: FramePr
     );
   }
   bindings.temporalSeed.assertPreparedFrame(request.internalWidth, request.internalHeight);
+  if (request.precipitationOcclusion && (!bindings.precipitationOcclusion || !bindings.precipitationOcclusionOwner)) {
+    throw new Error("Frame Program precipitation occlusion producer is missing");
+  }
+  if (request.precipitation && (!bindings.precipitation || !bindings.precipitationOwner)) {
+    throw new Error("Frame Program precipitation producer is missing");
+  }
 }

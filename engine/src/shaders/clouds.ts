@@ -953,8 +953,18 @@ fn cloud_march_ray(
           }
 
           let lightning_lum = cloud_eval_lightning(pos_planet);
-          // Energy-conserving albedo <= 0.99 (modestly darkened only in heavy rain cores)
-          let local_albedo = base_albedo * (1.0 - fine_s.rain * p.irradiance_absorption.w * 0.45);
+          // Energy-conserving albedo <= 0.99; during active precipitation (absorption_ratio > 0.02),
+          // softly deepen lower cloud-base absorption for rain-laden nimbus bottoms & distant virga
+          // while remaining bit-exact 0 change on dry weather (absorption <= 0.02).
+          let virga_boost =
+            (1.0 - smoothstep(0.0, 0.38, fine_s.height_frac)) *
+            clamp((p.irradiance_absorption.w - 0.02) * 2.2, 0.0, 0.42);
+          let rain_darken = clamp(
+            fine_s.rain * p.irradiance_absorption.w * 0.45 + virga_boost * (0.35 + 0.65 * fine_s.rain),
+            0.0,
+            0.48
+          );
+          let local_albedo = base_albedo * (1.0 - rain_darken);
           let total_in_light = local_albedo * (direct_scatter + env_lum + lightning_lum);
 
           // Step-size-invariant Frostbite/WickedEngine analytical integration

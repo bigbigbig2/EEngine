@@ -276,6 +276,8 @@ export function renderEmptySceneFrame(
       state.fog.release(fence);
     }
     state.lightShafts.releaseTextures();
+    state.precipitationOcclusion.release(fence);
+    state.precipitation.release(fence);
     state.localLights.releaseFrameResources();
     state.lighting.releaseFrameResources();
     ctx.retireReflections(fence, state);

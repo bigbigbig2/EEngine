@@ -192,3 +192,22 @@ verifies:
 - **未跑项及原因**：
   - 按 `AGENTS.md` 第 6 条未运行全库测试（`npm test` / `test:node` / `check:unit`）；
   - Phase 1 全量闭合，停在 `W4` 出口等待用户目视复检并开展 Phase 2/3（`W5`–`W7`）联合详细设计讨论。
+
+### 2026-12-03 · W5 完成：防室内遮挡图（`PrecipitationOcclusionMap`）与 Post-FSR3 全分辨率 GPU 降水
+
+- **范围与实现**：
+  - **共享防室内遮挡图与 `SurfaceWeatherUniform` 契约**（新建 `engine/src/shaders/atmosphere/precipitation.ts`、`engine/src/render/environment/PrecipitationOcclusionPass.ts`）：按 W5/W7 联合契约实现 `512×512 depth32float`（`1.00 MiB`）相机跟随纹素对齐顶视正交深度图（`80 m × 80 m`、`[-60, +120] m` Reverse-Z）与 `64 B SurfaceWeatherUniform`；复用 `ViewGeometryExecution`（`raster: false` + 共享主视口实例池，零重复缓冲）单次 `drawIndirect` 覆盖普通 `Mesh` 与流式 VG 资产（不依赖 GI）；仅在水平位移 `> 8 m`、垂直 `> 16 m` 或场景/几何/流式 revision 变化时增量重绘，稳态严格 **0 Pass / 0.00 ms**；关闭按 A5 彻底销毁并回收至 `0 B`。
+  - **Post-FSR3 / Post-TAA `1.0x` 全分辨率 GPU 环绕降水**（新建 `engine/src/render/environment/PrecipitationPass.ts`，接入 `FrameProgram` / `FrameProgramBindings` / `FrameProgramLowering` / `ViewRenderState` / `RendererCore` / `EmptySceneFrame` / `Fsr3RcasPass` / `EnvironmentResolvePass` / `NativeScopeCatalog` scope `328/329/330`）：在 `fsr3` / `native-taa` / `temporal-bypass` 之后、`radiometry` 与 `bloom` 之前 in-place 渲染至 `reconstructedRadiance`（`loadOp: "load"`，零全屏拷贝）；Pass 5A 计算 `16k / 32k / 64k` 环形 36×22×36 m 粒子池（`GlobalWindField` + 重力 + 雪花 3D 旋流 + 遮挡图室内屋顶严苛剔除与着地微溅射 + 工作组聚合 `DrawIndirect` 流压缩）；Pass 5B 渲染单 Pass 融合双层风斜远景雨/雪帘与 2×2 保守软深度雨丝/柔焦雪花/微溅射，融合太阳/月亮、天空环境光与最近 4 盏局部灯，按 `pre_exposure[0]` 输出至线性 Rec.2020；`clouds.ts` 接入降水云底雨幡（virga）加暗且干态预设（`absorption <= 0.02`）严格零偏差。
+  - **`WeatherController` 与 `sky-weather-showcase` 实景接入**：补齐 `precipitationEnabled / Quality / Type / dropletSize / streakLength` 统一控制与 A5 一键清零；旗舰展示场景新增 `lightRain` / `storm` / `snowfall` / `blizzard` 4 套降水预设、凉亭室内防雨机位 `6 · 凉亭内防雨视角`（`shelter`）、降水面板控件与 `Precip VRAM` / `Occl VRAM` 实时读数。
+- **关键决策与否决方案（已捕获修复）**：
+  - **否决双圆柱全屏连续雾帘方案（`0.9881 ms` 超 `0.55 ms` 硬门禁）**：首轮审图修复了低频光柱感雨帘、偏大月牙溅射与硬六角星雪花，但将雨帘改为连续雾幕后 2 个重叠 `rgba16float` 全屏圆柱触发 100% 像素 ROP 读写混合（约 `66 MB/帧`），叠加 5-tap 遮挡与片段光照使 `balanced` 32k 升至 `0.5955–0.9881 ms`。重构为 **单 Pass 圆柱融合双层解析雨/雪帘 + 顶点阶段照明（384 顶点替代 4M 片段）+ 1-tap 场景深度 + 1-tap `3.6 m` 屋顶平滑羽化 + 2 的幂无除法周期哈希**后，彻底消除 Sponza 拱门水平接缝与光柱感，同时将 1080p `balanced` 32k 总 GPU 耗时骤降至 **`0.1628 ms`**（较 `0.55 ms` 门禁裕量 **3.4×**）。
+- **已跑验证与数据（`.local/validation/dynamic-sky-weather/w5/`）**：
+  - 构建、类型、文档与风格：`node tools/test-build.mjs`、`tsc --noEmit`（`engine` & `examples`）、`node tools/check-docs.mjs` 全绿；8 个核心 W5 引擎文件 `style-guard` **0 finding**；
+  - 点名合同单测（3 文件，32/32 通过）：`precipitation-w5.test.mjs`、`weather-controller-w4.test.mjs`、`frame-program.test.mjs`；
+  - 串行真 GPU Oracle（6/6 通过，0 WebGPU 错误，NVIDIA Turing + Chrome 158）：
+    - `precipitation-w5`：Mesh 凉亭屋顶 `5.00 m` / 户外地面 `0.00 m` 精确解码，凉亭与流式 VG Sponza 室内粒子存活率严格 **`0.00%`**（`indoorSurvived = 0`、`sponzaIndoorLeaks = 0`）；1080p 真实 `GPUQuerySet("timestamp")` 稳态遮挡 **`0.00 ms`**（`0` Pass）、增量重绘中位数 **`0.0118 ms`**（≤ `0.25 ms`）、`balanced` 32k 模拟+渲染中位数 **`0.1628 ms`**（≤ `0.55 ms`）；102 m 连续移动 60 帧仅 `12` 次增量重绘且 0 断档 / 0 NaN；A5 关闭 `precipBytesAfter = 0`、`occBytesAfter = 0`；
+    - 回归套件：`weather-cycle-w4`、`volumetric-clouds-w3`、`volumetric-fog-w2`、`m1-native-taa-post-sky`、`multi-view` 全部 PASSED（0 GPU 错误）；
+  - 双场景 1080p 视觉验收（0 控制台/GPU 错，`.local/validation/dynamic-sky-weather/w5/01–08*.png`）：`sky-weather-showcase`（`0.7x` FSR3 -> `1920×1080` 稳定 60 FPS，`storm`/`lightRain`/`snowfall`/`blizzard` + `shelter` 凉亭室内 0 穿透 + UI 面板 + A5 `0 B`）与 `sponza`（`view-settled` + `vsmValid: true`，柱廊拱门内完全干燥而窗外中庭暴雨清晰可见、暴雪中庭无水平裁切边）。
+- **未跑项及原因**：
+  - 按 `AGENTS.md` 第 6 条未运行全库测试（`npm test` / `test:node` / `check:unit`）；
+  - 停在 `W5` 出口等待用户目视复检并授权开工 **W7**（地表物理潮湿积水涟漪与坡度积雪）。

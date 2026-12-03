@@ -1,0 +1,713 @@
+/**
+ * W5 + W7 Shared Per-View Top-Down Orthographic `PrecipitationOcclusionMap` Pass.
+ *
+ * - Lazily allocates a 512x512 depth32float (1.00 MiB) camera-following texel-snapped depth map
+ *   covering 80 m x 80 m XZ and [camY - 60 m, camY + 120 m] Y in Reverse-Z (1.0 = top, 0.0 = bottom).
+ * - Reuses `ViewGeometryExecution` (raster = false, sharing `mainExecution.instances`) + a single
+ *   vertex-only depth pipeline (`cullMode: "none"`) so both procedural `Mesh` and streamed Virtual
+ *   Geometry roofs/archways are covered automatically without depending on GI.
+ * - Incremental update gate: only redraws when camera moves > 8 m XZ or > 16 m Y, or when scene
+ *   geometry / transform / streaming revisions change -> 0.00 ms on 95%+ steady frames.
+ * - Strict Anchor A5: 0 GPU passes and 0 B allocated when precipitation, wetness, and snow are all 0.
+ */
+import { beginNativeComputePass, beginNativeRenderPass } from "../../devtools/NativeScopes.js";
+import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
+import { GEOMETRY_PAGE_DEMAND_MAX_PRIORITY } from "../../gpu/GeometryPageDemandAbiV1.js";
+import { GPU_INSTANCE_FLAGS } from "../../gpu/GpuInstanceAbi.js";
+import type { GpuRenderWorldRuntime } from "../../gpu/GpuRenderWorld.js";
+import type { GpuSceneBindings } from "../../gpu/GpuScene.js";
+import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
+import { PreparedComputePipeline, PreparedRenderPipeline } from "../../gpu/PreparedPipeline.js";
+import { estimateTextureBytes, type ResourceHandle } from "../../gpu/ResourceAccounting.js";
+import {
+  computePrecipitationOcclusionAnchor,
+  packSurfaceWeatherUniform,
+  PRECIPITATION_OCCLUSION_BYTES,
+  PRECIPITATION_OCCLUSION_MAX_CLUSTER_VERTICES,
+  PRECIPITATION_OCCLUSION_SIZE,
+  PRECIPITATION_OCCLUSION_VIEW_UNIFORM_BYTES,
+  precipitationOcclusionDepthWgsl,
+  PRECIPITATION_OCCLUSION_PREPARE_INDIRECT_WGSL,
+  shouldRedrawPrecipitationOcclusion,
+  SURFACE_WEATHER_UNIFORM_BYTES,
+  type PrecipitationOcclusionAnchor,
+} from "../../shaders/atmosphere/precipitation.js";
+import { ViewGeometryExecution } from "../ViewGeometryExecution.js";
+
+const BANK_COUNT = 4;
+
+export interface PrecipitationOcclusionStageInput {
+  readonly active: boolean;
+  readonly cameraPositionWorld: readonly [number, number, number];
+  readonly worldToUnit: number;
+  readonly wetness: number;
+  readonly puddleLevel: number;
+  readonly snowAccumulation: number;
+  readonly rainIntensity: number;
+  readonly timeSeconds: number;
+  readonly sceneRevision: number;
+  readonly instanceRevision: number;
+  readonly streamingRevision: number;
+  readonly runtime: GpuRenderWorldRuntime | null;
+  readonly sceneBindings: GpuSceneBindings | null;
+  readonly mainExecution: ViewGeometryExecution | null;
+  readonly cameraBuffer: GPUBuffer | null;
+  readonly demandFrameIndex?: number;
+}
+
+export interface PrecipitationOcclusionFrame {
+  readonly active: boolean;
+  readonly needsRedraw: boolean;
+  readonly hasGeometry: boolean;
+  readonly anchor: PrecipitationOcclusionAnchor;
+  readonly depthTexture: GPUTexture;
+  readonly depthView: GPUTextureView;
+  readonly surfaceWeatherBuffer: GPUBuffer;
+  readonly bytes: number;
+  readonly redrawCount: number;
+  readonly mainExecution: ViewGeometryExecution | null;
+  readonly runtime: GpuRenderWorldRuntime | null;
+  readonly demandFrameIndex: number;
+}
+
+interface OcclusionExecutionRecord {
+  readonly runtimeHandle: unknown;
+  readonly sceneBuffer: GPUBuffer;
+  readonly productEpoch: string;
+  readonly materialPublication: object;
+  readonly mainInstances: GPUBuffer;
+  readonly cameraBuffer: GPUBuffer;
+  readonly execution: ViewGeometryExecution;
+}
+
+interface CommittedOcclusionState {
+  hasRendered: boolean;
+  lastAnchorX_m: number;
+  lastCameraY_m: number;
+  lastAnchorZ_m: number;
+  lastSceneRevision: number;
+  lastInstanceRevision: number;
+  lastGeometryEpoch: string;
+  lastStreamingRevision: number;
+  anchor: PrecipitationOcclusionAnchor;
+}
+
+interface OcclusionGpuResources {
+  readonly depthTexture: GPUTexture;
+  readonly depthView: GPUTextureView;
+  readonly surfaceWeatherBuffer: GPUBuffer;
+  readonly viewUniformBuffer: GPUBuffer;
+  readonly indirectArgsBuffer: GPUBuffer;
+  readonly handles: ResourceHandle[];
+  readonly bytes: number;
+}
+
+interface SharedPipelines {
+  readonly prepareLayout: GPUBindGroupLayout;
+  readonly depthLayout: GPUBindGroupLayout;
+  readonly preparePipeline: PreparedComputePipeline;
+  readonly depthPipeline: PreparedRenderPipeline;
+}
+
+const pipelineCache = new WeakMap<GPUDevice, SharedPipelines>();
+
+function obtainPipelines(device: GPUDevice): SharedPipelines {
+  const cached = pipelineCache.get(device);
+  if (cached) {
+    return cached;
+  }
+
+  const prepareLayout = device.createBindGroupLayout({
+    label: "PrecipitationOcclusion/PrepareIndirect layout",
+    entries: [
+      {
+        binding: 0,
+        visibility: GPUShaderStage.COMPUTE,
+        buffer: { type: "uniform", minBindingSize: PRECIPITATION_OCCLUSION_VIEW_UNIFORM_BYTES },
+      },
+      {
+        binding: 1,
+        visibility: GPUShaderStage.COMPUTE,
+        buffer: { type: "read-only-storage" },
+      },
+      {
+        binding: 2,
+        visibility: GPUShaderStage.COMPUTE,
+        buffer: { type: "storage" },
+      },
+    ],
+  });
+
+  const depthEntries: GPUBindGroupLayoutEntry[] = [
+    {
+      binding: 0,
+      visibility: GPUShaderStage.VERTEX,
+      buffer: { type: "uniform", minBindingSize: PRECIPITATION_OCCLUSION_VIEW_UNIFORM_BYTES },
+    },
+    {
+      binding: 1,
+      visibility: GPUShaderStage.VERTEX,
+      buffer: { type: "read-only-storage" },
+    },
+    {
+      binding: 2,
+      visibility: GPUShaderStage.VERTEX,
+      buffer: { type: "read-only-storage" },
+    },
+    {
+      binding: 3,
+      visibility: GPUShaderStage.VERTEX,
+      buffer: { type: "read-only-storage" },
+    },
+  ];
+  for (let bank = 0; bank < BANK_COUNT; bank++) {
+    depthEntries.push({
+      binding: 4 + bank,
+      visibility: GPUShaderStage.VERTEX,
+      buffer: { type: "read-only-storage" },
+    });
+  }
+  const depthLayout = device.createBindGroupLayout({
+    label: "PrecipitationOcclusion/Depth layout",
+    entries: depthEntries,
+  });
+
+  const prepareModule = device.createShaderModule({
+    label: "PrecipitationOcclusion/PrepareIndirect",
+    code: PRECIPITATION_OCCLUSION_PREPARE_INDIRECT_WGSL,
+  });
+  const preparePipeline = new PreparedComputePipeline(device, {
+    label: "PrecipitationOcclusion/PrepareIndirect",
+    layout: device.createPipelineLayout({ bindGroupLayouts: [prepareLayout] }),
+    compute: { module: prepareModule, entryPoint: "main" },
+  });
+
+  const depthModule = device.createShaderModule({
+    label: "PrecipitationOcclusion/DepthVertex",
+    code: precipitationOcclusionDepthWgsl(BANK_COUNT),
+  });
+  const depthPipeline = new PreparedRenderPipeline(device, {
+    label: "PrecipitationOcclusion/DepthOnly",
+    layout: device.createPipelineLayout({ bindGroupLayouts: [depthLayout] }),
+    vertex: { module: depthModule, entryPoint: "main" },
+    primitive: { topology: "triangle-list", frontFace: "ccw", cullMode: "none" },
+    depthStencil: {
+      format: "depth32float",
+      depthWriteEnabled: true,
+      depthCompare: "greater",
+    },
+  });
+
+  const created: SharedPipelines = {
+    prepareLayout,
+    depthLayout,
+    preparePipeline,
+    depthPipeline,
+  };
+  pipelineCache.set(device, created);
+  return created;
+}
+
+export class PrecipitationOcclusionPass {
+  private readonly device: GPUDevice;
+  private readonly surfaceWeatherScratch = new Float32Array(SURFACE_WEATHER_UNIFORM_BYTES / 4);
+  private readonly viewUniformScratch = new ArrayBuffer(PRECIPITATION_OCCLUSION_VIEW_UNIFORM_BYTES);
+  private readonly viewUniformF32 = new Float32Array(this.viewUniformScratch);
+  private readonly viewUniformU32 = new Uint32Array(this.viewUniformScratch);
+
+  private pipelines: SharedPipelines | null = null;
+  private gpuResources: OcclusionGpuResources | null = null;
+  private executionRecord: OcclusionExecutionRecord | null = null;
+  private committed: CommittedOcclusionState | null = null;
+  private stagedCommit: CommittedOcclusionState | null = null;
+  private totalRedraws = 0;
+  private lastEncodedRedraw = false;
+  private generation = 0;
+  private destroyed = false;
+
+  constructor(private readonly graphics: GraphicsContext) {
+    this.device = graphics.device!;
+  }
+
+  get allocatedBytes(): number {
+    return this.gpuResources?.bytes ?? 0;
+  }
+
+  get depthTexture(): GPUTexture | null {
+    return this.gpuResources?.depthTexture ?? null;
+  }
+
+  get depthView(): GPUTextureView | null {
+    return this.gpuResources?.depthView ?? null;
+  }
+
+  get surfaceWeatherBuffer(): GPUBuffer | null {
+    return this.gpuResources?.surfaceWeatherBuffer ?? null;
+  }
+
+  get redrawCount(): number {
+    return this.totalRedraws;
+  }
+
+  get didRedrawLastFrame(): boolean {
+    return this.lastEncodedRedraw;
+  }
+
+  async preparePipelines(): Promise<void> {
+    if (this.destroyed) {
+      return;
+    }
+    this.pipelines = obtainPipelines(this.device);
+    await Promise.all([
+      ViewGeometryExecution.preparePipelines(this.graphics),
+      this.pipelines.preparePipeline.prepare(),
+      this.pipelines.depthPipeline.prepare(),
+    ]);
+  }
+
+  stage(
+    command: GPUCommandContext,
+    input: PrecipitationOcclusionStageInput
+  ): PrecipitationOcclusionFrame | null {
+    if (this.destroyed || !input.active) {
+      this.stagedCommit = null;
+      this.lastEncodedRedraw = false;
+      return null;
+    }
+
+    const resources = this.ensureResources();
+    const metersPerWorld = Math.max(1e-4, input.worldToUnit * 1000.0);
+    const camPosM: readonly [number, number, number] = [
+      input.cameraPositionWorld[0] * metersPerWorld,
+      input.cameraPositionWorld[1] * metersPerWorld,
+      input.cameraPositionWorld[2] * metersPerWorld,
+    ];
+
+    const hasGeometry =
+      input.runtime !== null &&
+      input.sceneBindings !== null &&
+      input.mainExecution !== null &&
+      input.cameraBuffer !== null &&
+      input.runtime.virtualGeometry !== null &&
+      input.runtime.nativeMaterials !== null &&
+      input.runtime.instanceCount > 0;
+
+    const geometryEpoch = hasGeometry
+      ? `${input.runtime!.handle}/${input.runtime!.virtualGeometry!.bindingEpoch}/${input.runtime!.nativeMaterials!.identity}`
+      : "none";
+
+    const needsRedraw = shouldRedrawPrecipitationOcclusion({
+      hasRendered: this.committed?.hasRendered ?? false,
+      cameraPosM: camPosM,
+      lastAnchorX_m: this.committed?.lastAnchorX_m ?? 0,
+      lastCameraY_m: this.committed?.lastCameraY_m ?? 0,
+      lastAnchorZ_m: this.committed?.lastAnchorZ_m ?? 0,
+      sceneRevision: input.sceneRevision,
+      lastSceneRevision: this.committed?.lastSceneRevision ?? -1,
+      instanceRevision: input.instanceRevision,
+      lastInstanceRevision: this.committed?.lastInstanceRevision ?? -1,
+      geometryEpoch,
+      lastGeometryEpoch: this.committed?.lastGeometryEpoch ?? "",
+      streamingRevision: input.streamingRevision,
+      lastStreamingRevision: this.committed?.lastStreamingRevision ?? -1,
+    });
+
+    const anchor =
+      needsRedraw || this.committed === null
+        ? computePrecipitationOcclusionAnchor(input.cameraPositionWorld, input.worldToUnit)
+        : this.committed.anchor;
+
+    if (needsRedraw && hasGeometry) {
+      this.ensureExecution(
+        command,
+        input.runtime!,
+        input.sceneBindings!,
+        input.mainExecution!,
+        input.cameraBuffer!
+      );
+    }
+
+    packSurfaceWeatherUniform(
+      {
+        wetness: input.wetness,
+        puddleLevel: input.puddleLevel,
+        snowAccumulation: input.snowAccumulation,
+        rainIntensity: input.rainIntensity,
+        anchorX_m: anchor.anchorX_m,
+        anchorTopY_m: anchor.anchorTopY_m,
+        anchorZ_m: anchor.anchorZ_m,
+        horizontalSpanM: anchor.horizontalSpanM,
+        verticalSpanM: anchor.verticalSpanM,
+        timeSeconds: input.timeSeconds,
+        occlusionEnabled: hasGeometry,
+      },
+      this.surfaceWeatherScratch
+    );
+
+    if (needsRedraw) {
+      this.stagedCommit = {
+        hasRendered: true,
+        lastAnchorX_m: anchor.anchorX_m,
+        lastCameraY_m: camPosM[1],
+        lastAnchorZ_m: anchor.anchorZ_m,
+        lastSceneRevision: input.sceneRevision,
+        lastInstanceRevision: input.instanceRevision,
+        lastGeometryEpoch: geometryEpoch,
+        lastStreamingRevision: input.streamingRevision,
+        anchor,
+      };
+    } else {
+      this.stagedCommit = null;
+    }
+
+    return {
+      active: true,
+      needsRedraw,
+      hasGeometry,
+      anchor,
+      depthTexture: resources.depthTexture,
+      depthView: resources.depthView,
+      surfaceWeatherBuffer: resources.surfaceWeatherBuffer,
+      bytes: resources.bytes,
+      redrawCount: this.totalRedraws,
+      mainExecution: input.mainExecution,
+      runtime: input.runtime,
+      demandFrameIndex: input.demandFrameIndex ?? 1,
+    };
+  }
+
+  encode(command: GPUCommandContext, frame: PrecipitationOcclusionFrame): void {
+    const resources = this.gpuResources;
+    if (this.destroyed || resources === null || !frame.active) {
+      this.lastEncodedRedraw = false;
+      return;
+    }
+
+    // Always upload fresh 64 B SurfaceWeatherUniform (time / wetness / anchor).
+    command.writeBuffer(
+      resources.surfaceWeatherBuffer,
+      0,
+      this.surfaceWeatherScratch.buffer,
+      0,
+      SURFACE_WEATHER_UNIFORM_BYTES
+    );
+
+    if (!frame.needsRedraw) {
+      this.lastEncodedRedraw = false;
+      return;
+    }
+
+    const pipelines = this.pipelines ?? obtainPipelines(this.device);
+    const preparePipe = pipelines.preparePipeline.requirePrepared();
+    const depthPipe = pipelines.depthPipeline.requirePrepared();
+
+    if (!frame.hasGeometry || this.executionRecord === null || frame.mainExecution === null || frame.runtime === null) {
+      const clearPass = beginNativeRenderPass(command, 328, {
+        label: "Precipitation/OcclusionClearEmpty",
+        colorAttachments: [],
+        depthStencilAttachment: {
+          view: frame.depthView,
+          depthLoadOp: "clear",
+          depthStoreOp: "store",
+          depthClearValue: 0.0,
+        },
+      });
+      clearPass.end();
+      this.lastEncodedRedraw = true;
+      return;
+    }
+
+    const execution = this.executionRecord.execution;
+    const product = frame.runtime.virtualGeometry!;
+    const sharedGen = frame.mainExecution.currentGeneration;
+    const generation = sharedGen >= 1 && sharedGen < 0xffffffff ? sharedGen : ++this.generation;
+
+    this.viewUniformF32.set(frame.anchor.clipFromWorld, 0);
+    this.viewUniformU32[16] = execution.capacity.refs >>> 0;
+    this.viewUniformU32[17] = PRECIPITATION_OCCLUSION_MAX_CLUSTER_VERTICES;
+    this.viewUniformU32[18] = 0;
+    this.viewUniformU32[19] = 0;
+    command.writeBuffer(
+      resources.viewUniformBuffer,
+      0,
+      this.viewUniformScratch,
+      0,
+      PRECIPITATION_OCCLUSION_VIEW_UNIFORM_BYTES
+    );
+
+    execution.begin(command, {
+      hierarchyView: frame.anchor.hierarchyView,
+      viewportWidth: PRECIPITATION_OCCLUSION_SIZE,
+      sse: 2.0,
+      generation,
+      feedbackFrame: frame.demandFrameIndex,
+      previousHzb: null,
+      requiredFlags: 0,
+      excludedFlags: GPU_INSTANCE_FLAGS.Transparent,
+      demandFlags: GEOMETRY_PAGE_DEMAND_MAX_PRIORITY,
+      coneEnabled: false,
+    });
+
+    const prepareGroup = this.device.createBindGroup({
+      label: "PrecipitationOcclusion/PrepareIndirect group",
+      layout: pipelines.prepareLayout,
+      entries: [
+        { binding: 0, resource: { buffer: resources.viewUniformBuffer } },
+        { binding: 1, resource: { buffer: execution.refs } },
+        { binding: 2, resource: { buffer: resources.indirectArgsBuffer } },
+      ],
+    });
+
+    const depthEntries: GPUBindGroupEntry[] = [
+      { binding: 0, resource: { buffer: resources.viewUniformBuffer } },
+      { binding: 1, resource: { buffer: execution.refs } },
+      { binding: 2, resource: { buffer: execution.resident } },
+      { binding: 3, resource: { buffer: execution.instances } },
+    ];
+    for (let bank = 0; bank < BANK_COUNT; bank++) {
+      const bankBuf = product.banks[bank] ?? product.banks[0]!;
+      depthEntries.push({ binding: 4 + bank, resource: { buffer: bankBuf } });
+    }
+    const depthGroup = this.device.createBindGroup({
+      label: "PrecipitationOcclusion/Depth group",
+      layout: pipelines.depthLayout,
+      entries: depthEntries,
+    });
+
+    let drewBatch = false;
+    execution.selectBatches(command, (first) => {
+      drewBatch = true;
+      const prepPass = beginNativeComputePass(command, 328, {
+        label: "Precipitation/OcclusionIndirect",
+      });
+      prepPass.setPipeline(preparePipe);
+      prepPass.setBindGroup(0, prepareGroup);
+      prepPass.dispatchWorkgroups(1, 1, 1);
+      prepPass.end();
+
+      const depthPass = beginNativeRenderPass(command, 328, {
+        label: "Precipitation/OcclusionDepth",
+        colorAttachments: [],
+        depthStencilAttachment: {
+          view: frame.depthView,
+          depthLoadOp: first ? "clear" : "load",
+          depthStoreOp: "store",
+          depthClearValue: 0.0,
+        },
+      });
+      depthPass.setPipeline(depthPipe);
+      depthPass.setBindGroup(0, depthGroup);
+      depthPass.drawIndirect(resources.indirectArgsBuffer, 0);
+      depthPass.end();
+    });
+
+    if (!drewBatch) {
+      const clearPass = beginNativeRenderPass(command, 328, {
+        label: "Precipitation/OcclusionClearFallback",
+        colorAttachments: [],
+        depthStencilAttachment: {
+          view: frame.depthView,
+          depthLoadOp: "clear",
+          depthStoreOp: "store",
+          depthClearValue: 0.0,
+        },
+      });
+      clearPass.end();
+    }
+
+    this.lastEncodedRedraw = true;
+  }
+
+  commit(): void {
+    if (this.stagedCommit !== null) {
+      this.committed = this.stagedCommit;
+      this.stagedCommit = null;
+      this.totalRedraws++;
+    }
+  }
+
+  abort(): void {
+    this.stagedCommit = null;
+    this.lastEncodedRedraw = false;
+  }
+
+  invalidate(): void {
+    if (this.committed !== null) {
+      this.committed.hasRendered = false;
+    }
+    this.stagedCommit = null;
+  }
+
+  /** Strict Anchor A5: retires all occlusion depth & traversal GPU resources to 0 B when disabled. */
+  release(fence: Promise<void>): void {
+    const oldResources = this.gpuResources;
+    const oldExecution = this.executionRecord;
+    this.gpuResources = null;
+    this.executionRecord = null;
+    this.committed = null;
+    this.stagedCommit = null;
+    this.lastEncodedRedraw = false;
+
+    if (oldResources === null && oldExecution === null) {
+      return;
+    }
+    const dispose = (): void => {
+      if (oldExecution !== null) {
+        oldExecution.execution.destroy();
+      }
+      if (oldResources !== null) {
+        this.destroyResources(oldResources);
+      }
+    };
+    void fence.then(dispose, dispose);
+  }
+
+  destroy(): void {
+    if (this.destroyed) {
+      return;
+    }
+    this.destroyed = true;
+    if (this.executionRecord !== null) {
+      this.executionRecord.execution.destroy();
+      this.executionRecord = null;
+    }
+    if (this.gpuResources !== null) {
+      this.destroyResources(this.gpuResources);
+      this.gpuResources = null;
+    }
+    this.committed = null;
+    this.stagedCommit = null;
+  }
+
+  private ensureResources(): OcclusionGpuResources {
+    if (this.gpuResources !== null) {
+      return this.gpuResources;
+    }
+    const depthTexture = this.device.createTexture({
+      label: "Precipitation/OcclusionDepth 512x512",
+      size: [PRECIPITATION_OCCLUSION_SIZE, PRECIPITATION_OCCLUSION_SIZE, 1],
+      format: "depth32float",
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    const depthView = depthTexture.createView({ dimension: "2d" });
+    const surfaceWeatherBuffer = this.device.createBuffer({
+      label: "SurfaceWeather/Uniform 64B",
+      size: SURFACE_WEATHER_UNIFORM_BYTES,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+    });
+    const viewUniformBuffer = this.device.createBuffer({
+      label: "PrecipitationOcclusion/ViewUniform",
+      size: PRECIPITATION_OCCLUSION_VIEW_UNIFORM_BYTES,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    const indirectArgsBuffer = this.device.createBuffer({
+      label: "PrecipitationOcclusion/IndirectArgs",
+      size: 16,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST,
+    });
+
+    const depthBytes = estimateTextureBytes({
+      width: PRECIPITATION_OCCLUSION_SIZE,
+      height: PRECIPITATION_OCCLUSION_SIZE,
+      format: "depth32float",
+    });
+    const totalBytes =
+      depthBytes +
+      SURFACE_WEATHER_UNIFORM_BYTES +
+      PRECIPITATION_OCCLUSION_VIEW_UNIFORM_BYTES +
+      16;
+
+    const handles: ResourceHandle[] = [
+      this.graphics.resource_accounting.created(
+        {
+          owner: "PrecipitationOcclusion/depth",
+          kind: "texture",
+          category: "work-cache",
+          bytes: depthBytes,
+        },
+        depthTexture
+      ),
+      this.graphics.resource_accounting.created(
+        {
+          owner: "PrecipitationOcclusion/uniforms",
+          kind: "buffer",
+          category: "work-cache",
+          bytes: SURFACE_WEATHER_UNIFORM_BYTES + PRECIPITATION_OCCLUSION_VIEW_UNIFORM_BYTES + 16,
+        },
+        surfaceWeatherBuffer
+      ),
+    ];
+
+    this.gpuResources = {
+      depthTexture,
+      depthView,
+      surfaceWeatherBuffer,
+      viewUniformBuffer,
+      indirectArgsBuffer,
+      handles,
+      bytes: totalBytes,
+    };
+    return this.gpuResources;
+  }
+
+  private ensureExecution(
+    command: GPUCommandContext,
+    runtime: GpuRenderWorldRuntime,
+    sceneBindings: GpuSceneBindings,
+    mainExecution: ViewGeometryExecution,
+    cameraBuffer: GPUBuffer
+  ): void {
+    const productEpoch = runtime.virtualGeometry!.bindingEpoch;
+    const publication = runtime.nativeMaterials!.publication;
+    const existing = this.executionRecord;
+    if (
+      existing !== null &&
+      existing.runtimeHandle === runtime.instanceHandle &&
+      existing.sceneBuffer === sceneBindings.instances &&
+      existing.productEpoch === productEpoch &&
+      existing.materialPublication === publication &&
+      existing.mainInstances === mainExecution.instances &&
+      existing.cameraBuffer === cameraBuffer
+    ) {
+      return;
+    }
+
+    const next = new ViewGeometryExecution(
+      this.graphics,
+      runtime,
+      sceneBindings,
+      cameraBuffer,
+      4 * 1024 * 1024,
+      false,
+      existing?.execution,
+      "opaque",
+      mainExecution.instances
+    );
+
+    this.executionRecord = {
+      runtimeHandle: runtime.instanceHandle,
+      sceneBuffer: sceneBindings.instances,
+      productEpoch,
+      materialPublication: publication,
+      mainInstances: mainExecution.instances,
+      cameraBuffer,
+      execution: next,
+    };
+
+    if (existing !== null) {
+      command.destroyAfterGpuDone({ destroy: () => existing.execution.destroy() });
+    }
+  }
+
+  private destroyResources(resources: OcclusionGpuResources): void {
+    resources.depthTexture.destroy();
+    resources.surfaceWeatherBuffer.destroy();
+    resources.viewUniformBuffer.destroy();
+    resources.indirectArgsBuffer.destroy();
+    for (const handle of resources.handles) {
+      this.graphics.resource_accounting.destroyed(handle);
+    }
+  }
+}
+
+export { PRECIPITATION_OCCLUSION_BYTES };

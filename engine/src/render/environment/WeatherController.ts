@@ -13,6 +13,7 @@ import type {
   PhysicalEnvironmentInput,
 } from "./PhysicalEnvironmentState.js";
 import type { CloudQuality, PhysicalWeatherSnapshot } from "./PhysicalWeather.js";
+import type { PrecipitationQuality } from "../../shaders/atmosphere/precipitation.js";
 import {
   WEATHER_PRESETS,
   blendWeatherPresets,
@@ -84,6 +85,9 @@ export interface WeatherSurfaceState {
 export interface WeatherPrecipitationState {
   readonly type: PrecipitationType;
   readonly intensity: number;
+  readonly quality: PrecipitationQuality;
+  readonly dropletSize: number;
+  readonly streakLength: number;
 }
 
 export interface WeatherLightningState {
@@ -98,8 +102,10 @@ export interface WeatherCoreControls {
   readonly froxelEnabled: boolean;
   readonly fogQuality: FroxelFogQuality;
   readonly lightShaftsEnabled: boolean;
+  readonly precipitationEnabled: boolean;
+  readonly precipitationQuality: PrecipitationQuality;
   readonly timeSpeed: number;
-  // Optional 8 ergonomic core overrides (undefined = follow active/blended preset)
+  // Optional ergonomic core overrides (undefined = follow active/blended preset)
   readonly cloudCoverage?: number;
   readonly cloudType?: number;
   readonly cirrusCoverage?: number;
@@ -107,7 +113,10 @@ export interface WeatherCoreControls {
   readonly hazeTurbidity?: number;
   readonly windSpeed?: number;
   readonly windDirectionDeg?: number;
+  readonly precipitationType?: PrecipitationType;
   readonly precipitationIntensity?: number;
+  readonly dropletSize?: number;
+  readonly streakLength?: number;
 }
 
 export interface WeatherPhysicalOverrides {
@@ -334,6 +343,8 @@ export class WeatherController {
     froxelEnabled: true,
     fogQuality: "balanced",
     lightShaftsEnabled: true,
+    precipitationEnabled: true,
+    precipitationQuality: "balanced",
     timeSpeed: 0,
   });
 
@@ -392,8 +403,9 @@ export class WeatherController {
   }
 
   /**
-   * Anchor A5 one-click weather effect disable: turns off clouds, fog, and light shafts
-   * while keeping physical sky active, releasing all weather GPU buffers to 0 B.
+   * Anchor A5 one-click weather effect disable: turns off clouds, fog, light shafts,
+   * precipitation, and surface wetness/snow while keeping physical sky active,
+   * releasing all weather GPU buffers to 0 B.
    */
   disableWeatherEffects(): WeatherStateSnapshot {
     this.isEnabled = true;
@@ -402,6 +414,12 @@ export class WeatherController {
       cloudsEnabled: false,
       fogEnabled: false,
       lightShaftsEnabled: false,
+      precipitationEnabled: false,
+    });
+    this.surfaceState = Object.freeze({
+      wetness: 0,
+      puddleLevel: 0,
+      snowAccumulation: 0,
     });
     return this.apply();
   }
@@ -540,8 +558,20 @@ export class WeatherController {
       typeof next.fogEnabled !== "boolean" ||
       typeof next.froxelEnabled !== "boolean" ||
       typeof next.lightShaftsEnabled !== "boolean" ||
+      typeof next.precipitationEnabled !== "boolean" ||
       !(next.cloudQuality === "performance" || next.cloudQuality === "balanced" || next.cloudQuality === "quality") ||
       !(next.fogQuality === "performance" || next.fogQuality === "balanced" || next.fogQuality === "quality") ||
+      !(
+        next.precipitationQuality === "performance" ||
+        next.precipitationQuality === "balanced" ||
+        next.precipitationQuality === "quality"
+      ) ||
+      !(
+        next.precipitationType === undefined ||
+        next.precipitationType === "none" ||
+        next.precipitationType === "rain" ||
+        next.precipitationType === "snow"
+      ) ||
       !Number.isFinite(next.timeSpeed) ||
       next.timeSpeed < -86400 ||
       next.timeSpeed > 86400 ||
@@ -552,7 +582,9 @@ export class WeatherController {
       !unitValid(next.hazeTurbidity, 0.1, 5) ||
       !unitValid(next.windSpeed, 0, 60) ||
       !unitValid(next.windDirectionDeg, -720, 720) ||
-      !unitValid(next.precipitationIntensity, 0, 1)
+      !unitValid(next.precipitationIntensity, 0, 1) ||
+      !unitValid(next.dropletSize, 0.4, 2.5) ||
+      !unitValid(next.streakLength, 0.4, 2.5)
     ) {
       throw new RangeError("Invalid weather core controls");
     }
@@ -570,6 +602,8 @@ export class WeatherController {
       froxelEnabled: this.coreControls.froxelEnabled,
       fogQuality: this.coreControls.fogQuality,
       lightShaftsEnabled: this.coreControls.lightShaftsEnabled,
+      precipitationEnabled: this.coreControls.precipitationEnabled,
+      precipitationQuality: this.coreControls.precipitationQuality,
       timeSpeed: this.coreControls.timeSpeed,
     });
     if (this.isEnabled) {
@@ -634,9 +668,15 @@ export class WeatherController {
 
       const resolved = this.resolveCurrentPreset();
       const astro = evaluateWeatherAstronomy(this.timeOfDayHours, this.astronomyConfig);
-      const precipIntensity = this.coreControls.precipitationIntensity ?? resolved.precipitation.intensity;
+      const effPrecipType: PrecipitationType = this.coreControls.precipitationEnabled
+        ? (this.coreControls.precipitationType ?? resolved.precipitation.type)
+        : "none";
+      const precipIntensity =
+        effPrecipType === "none"
+          ? 0
+          : (this.coreControls.precipitationIntensity ?? resolved.precipitation.intensity);
       const windSpeed = this.coreControls.windSpeed ?? resolved.wind.speedMetersPerSecond;
-      this.advanceInertia(dtSeconds, resolved.precipitation.type, precipIntensity, astro.daylightFactor, windSpeed);
+      this.advanceInertia(dtSeconds, effPrecipType, precipIntensity, astro.daylightFactor, windSpeed);
     }
 
     return this.apply();
@@ -741,7 +781,13 @@ export class WeatherController {
       };
     }
 
-    // 5. Volumetric clouds & cirrus (W3-R cleaned ABI)
+    // 5. Volumetric clouds & cirrus (W3-R cleaned ABI + W5 virga bottom absorption coupling)
+    const effPrecipType: PrecipitationType = ctrl.precipitationEnabled
+      ? (ctrl.precipitationType ?? resolved.precipitation.type)
+      : "none";
+    const effPrecipIntensity =
+      effPrecipType === "none" ? 0 : (ctrl.precipitationIntensity ?? resolved.precipitation.intensity);
+    const virgaAbsorption = effPrecipIntensity > 1e-4 ? 0.01 + effPrecipIntensity * 0.16 : 0.01;
     const cloudsPayload: Partial<Omit<PhysicalWeatherSnapshot, "revision" | "field">> = {
       enabled: ctrl.cloudsEnabled && resolved.clouds.enabled,
       quality: ctrl.cloudQuality,
@@ -762,6 +808,7 @@ export class WeatherController {
       groundBounceScale: resolved.clouds.groundBounceScale,
       selfShadowDistance: resolved.clouds.selfShadowDistance,
       weatherTileMeters: resolved.clouds.weatherTileMeters,
+      absorption: virgaAbsorption,
       wind: [Math.cos(windRad) * windSpeed, Math.sin(windRad) * windSpeed],
       ...ov?.clouds,
     };
@@ -913,7 +960,13 @@ export class WeatherController {
     resolved: WeatherPresetDefinition,
     astro: WeatherAstronomySnapshot
   ): WeatherStateSnapshot {
-    const precipIntensity = this.coreControls.precipitationIntensity ?? resolved.precipitation.intensity;
+    const precipType: PrecipitationType = this.coreControls.precipitationEnabled
+      ? (this.coreControls.precipitationType ?? resolved.precipitation.type)
+      : "none";
+    const precipIntensity =
+      precipType === "none"
+        ? 0
+        : (this.coreControls.precipitationIntensity ?? resolved.precipitation.intensity);
     const transitionActive = this.transitionDuration > 0;
     const progress = transitionActive ? clamp(this.transitionElapsed / this.transitionDuration, 0, 1) : 1;
 
@@ -924,8 +977,11 @@ export class WeatherController {
       preset: this.activePresetId,
       astronomy: astro,
       precipitation: Object.freeze({
-        type: resolved.precipitation.type,
+        type: precipType,
         intensity: precipIntensity,
+        quality: this.coreControls.precipitationQuality,
+        dropletSize: this.coreControls.dropletSize ?? 1.0,
+        streakLength: this.coreControls.streakLength ?? 1.0,
       }),
       lightning: Object.freeze({
         frequency: resolved.lightning.frequency,

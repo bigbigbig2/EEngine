@@ -1518,6 +1518,23 @@ entry: "runPineMaterialGpu",
       "W4 hard gate: combined Phase 1 1080p real GPUQuerySet(timestamp) benchmark (Atmosphere+Fog+Clouds+BSM+LightShafts <= 3.0 ms), Scene.weather + real GpuRadiometryPass 24h auto-exposure convergence, A1 steady-state 0 LUT rebuilds, and A5 0 B VRAM release."
   }),
   Object.freeze({
+    name: "precipitation-w5",
+    file: "engine/tests/oracle/precipitation-w5-gpu.mjs",
+    entry: "runPrecipitationW5GpuOracle",
+    requiredFeatures: ["timestamp-query", "texture-formats-tier1", "texture-compression-bc"],
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: [
+      ".local/assets/sponza/",
+      ".local/extreme-web-asset/",
+      "engine/src/render/assets/",
+      "engine/.test-dist/render/assets/",
+      "engine/src/assets/web-cook/wasm/vendor/"
+    ],
+    timeoutMs: 300000,
+    description:
+      "W5 hard gate: 512x512 PrecipitationOcclusionMap on procedural Mesh pavilion + streamed VG Sponza (0% indoor particle survival rate), 100 m continuous camera travel, Post-FSR3 0.7x full-res rain/snow & soft depth occlusion, real GPUQuerySet(timestamp) budgets (steady 0.00 ms / redraw <= 0.25 ms / balanced 32k <= 0.55 ms), and A5 0 B VRAM release."
+  }),
+  Object.freeze({
     name: "self-test-wrong-kernel",
     file: "tools/gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",
     url: "/__gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",

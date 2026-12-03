@@ -77,6 +77,16 @@ export type {
   WeatherLightningPreset,
 } from "./render/environment/WeatherPresets.js";
 export { WeatherController, evaluateWeatherAstronomy } from "./render/environment/WeatherController.js";
+export {
+  PRECIPITATION_QUALITY_SPECS,
+  PRECIPITATION_OCCLUSION_SIZE,
+  PRECIPITATION_OCCLUSION_BYTES,
+  SURFACE_WEATHER_UNIFORM_BYTES,
+  type PrecipitationQuality,
+  type PrecipitationQualitySpec,
+} from "./shaders/atmosphere/precipitation.js";
+export { PrecipitationOcclusionPass } from "./render/environment/PrecipitationOcclusionPass.js";
+export { PrecipitationPass } from "./render/environment/PrecipitationPass.js";
 export type {
   WeatherAstronomyConfig,
   WeatherAstronomyOverride,

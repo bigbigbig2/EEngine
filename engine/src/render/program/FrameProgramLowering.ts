@@ -157,6 +157,41 @@ function compileSceneGraph(
   graph.programKey = plan.key;
   graph.diagnosticLayoutKey = owners.diagnosticLayoutKey ?? "none";
   const { result, cameraBuffer, builtHzb } = lowerVisibility(plan, graph, bind, owners);
+  let precipitationOcclusionDepth: ResourceId | undefined;
+  let surfaceWeatherUniform: ResourceId | undefined;
+  if (request.precipitationOcclusion) {
+    const importedOcclusionDepth = graph.import_resource(
+      "Precipitation/OcclusionDepth",
+      { kind: "imported" },
+      bind("precipitation-occlusion-depth", (bindings) => bindings.precipitationOcclusion!.depthTexture)
+    );
+    const importedSurfaceWeather = graph.import_resource(
+      "SurfaceWeather/Uniform",
+      { kind: "imported" },
+      bind("surface-weather-uniform", (bindings) => bindings.precipitationOcclusion!.surfaceWeatherBuffer)
+    );
+    const occlusionNode = graph.withStage("precipitation-occlusion", "PrecipitationOcclusion", () =>
+      graph.add(
+        "Precipitation/top-down occlusion depth",
+        bind("precipitation-occlusion-frame", (bindings) => ({ bindings })),
+        (data, _resources, context) => {
+          const f = data.bindings;
+          if (!f.precipitationOcclusion || !f.precipitationOcclusionOwner) {
+            return;
+          }
+          f.precipitationOcclusionOwner.encode(
+            context.encoder as GPUCommandContext,
+            f.precipitationOcclusion
+          );
+        }
+      )
+    );
+    occlusionNode.read(result.frame.frameInstances);
+    occlusionNode.read(cameraBuffer);
+    precipitationOcclusionDepth = occlusionNode.write(importedOcclusionDepth);
+    surfaceWeatherUniform = occlusionNode.write(importedSurfaceWeather);
+    occlusionNode.make_side_effect();
+  }
   const fogParamsResource: ResourceId | undefined = request.fog
     ? graph.import_resource(
         "Fog/parameters",
@@ -2006,6 +2041,39 @@ function compileSceneGraph(
         (name, resolve) => bind(`fsr3/${name}`, (bindings) => resolve(bindings.fsr3))
       )
     );
+  }
+  if (request.precipitation && !aoTemporalPreview) {
+    const reconstructedRadianceInput = reconstructedRadiance;
+    const precipNode = graph.withStage("precipitation", "Precipitation", () =>
+      graph.add(
+        "Precipitation/Post-FSR3 simulate and render",
+        bind("precipitation-frame", (bindings) => ({ bindings })),
+        (data, resources, context) => {
+          const f = data.bindings;
+          if (!f.precipitation || !f.precipitationOwner) {
+            return;
+          }
+          const colorRes = resources.get(reconstructedRadianceInput) as GPUTexture & { gpu_texture?: GPUTexture };
+          const depthRes = resources.get(result.frame.depth) as GPUTexture & { gpu_texture?: GPUTexture };
+          const preExpBuf = resources.get(gpuPreviousExposure) as GPUBuffer;
+          f.precipitationOwner.encode(context.encoder as GPUCommandContext, f.precipitation, {
+            colorTargetView: resolveTextureView(colorRes.gpu_texture ?? colorRes),
+            sceneDepthView: resolveTextureView(depthRes.gpu_texture ?? depthRes),
+            preExposureBuffer: preExpBuf
+          });
+        }
+      )
+    );
+    precipNode.read(reconstructedRadianceInput);
+    precipNode.read(result.frame.depth);
+    precipNode.read(gpuPreviousExposure);
+    if (precipitationOcclusionDepth !== undefined) {
+      precipNode.read(precipitationOcclusionDepth);
+    }
+    if (surfaceWeatherUniform !== undefined) {
+      precipNode.read(surfaceWeatherUniform);
+    }
+    reconstructedRadiance = precipNode.write(reconstructedRadianceInput);
   }
   const radiometry = graph.withStage("radiometry", "radiometry", () =>
     owners.radiometry.addToGraph(

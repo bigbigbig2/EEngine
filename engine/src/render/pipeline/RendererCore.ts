@@ -315,7 +315,10 @@ export class Renderer {
     const cloudsEnabled = cloudsSnapshot.enabled;
     const fogEnabled = scene.volumetrics.enabled;
     const lightShaftsEnabled = world.physical !== null && scene.volumetrics.lightShaftsEnabled;
-    const key = `cloudgrid-${cloudsSnapshot.quality}/${cloudsSnapshot.viewDivisor ?? CLOUD_VIEW_DIVISOR_DEFAULT}/${cloudsSnapshot.viewPhaseStride ?? "auto"}/${cloudsEnabled}/${fogEnabled}/${lightShaftsEnabled}/${scene.volumetrics.heightFog.shadows}/${scene.volumetrics.heightFog.localLighting}/${scene.physical_environment.source}/${native.hasTransparency}/${this.weatherDiagnosticsEnabled()}/${world.identity}/${nativeProfile}/${state.format}/${state.width}x${state.height}/${lit}/${shadow}/${this._vsmSettings.dirtyPageBudget}/${aoEnabled ? `${ao.mode}` : "off"}/${policy}/${this.bloom_enabled}/${debug}/${reflectionEnabled}/gi-${globalIllumination}/${compact}/${this.packed_visibility_hzb_enabled}/${this.packed_visibility_current_hzb_late_recheck_enabled}/${Boolean(scene.lights.environment)}/native/${lightRecords}/${localLightRecords}/visibility-${visibilityDiagnostics}`;
+    const precipFlags = this.scenePrecipitationFlags(scene);
+    const precipOcclusionEnabled = !bootstrap && precipFlags.occlusionEnabled;
+    const precipEnabled = !bootstrap && precipFlags.precipitationEnabled;
+    const key = `cloudgrid-${cloudsSnapshot.quality}/${cloudsSnapshot.viewDivisor ?? CLOUD_VIEW_DIVISOR_DEFAULT}/${cloudsSnapshot.viewPhaseStride ?? "auto"}/${cloudsEnabled}/${fogEnabled}/${lightShaftsEnabled}/${precipOcclusionEnabled}/${precipEnabled}/${scene.volumetrics.heightFog.shadows}/${scene.volumetrics.heightFog.localLighting}/${scene.physical_environment.source}/${native.hasTransparency}/${this.weatherDiagnosticsEnabled()}/${world.identity}/${nativeProfile}/${state.format}/${state.width}x${state.height}/${lit}/${shadow}/${this._vsmSettings.dirtyPageBudget}/${aoEnabled ? `${ao.mode}` : "off"}/${policy}/${this.bloom_enabled}/${debug}/${reflectionEnabled}/gi-${globalIllumination}/${compact}/${this.packed_visibility_hzb_enabled}/${this.packed_visibility_current_hzb_late_recheck_enabled}/${Boolean(scene.lights.environment)}/native/${lightRecords}/${localLightRecords}/visibility-${visibilityDiagnostics}`;
     const profileKey = `${bootstrap}/${runtime.hierarchyMaxDepth}/${key}`;
     let readiness = this.scenePipelineReadiness.get(state);
     if (!readiness) {
@@ -443,6 +446,12 @@ export class Renderer {
       }
       if (lightShaftsEnabled) {
         jobs.push(state.lightShafts.preparePipelines());
+      }
+      if (precipOcclusionEnabled) {
+        jobs.push(state.precipitationOcclusion.preparePipelines());
+      }
+      if (precipEnabled) {
+        jobs.push(state.precipitation.preparePipelines());
       }
       if (world.physical) {
         jobs.push(world.physical.preparePipelines(!bootstrap), state.atmosphereView.preparePipelines());
@@ -1010,6 +1019,7 @@ export class Renderer {
           !transparent && this._environmentRuntime !== null &&
           owner.scene.physical_environment.source === "physical" &&
           !owner.scene.physical_environment.weather.snapshot().enabled && !owner.scene.volumetrics.enabled &&
+          !this.scenePrecipitationFlags(owner.scene).occlusionEnabled &&
           this._render_debug_view === RenderDebugViewValue.None &&
           this._graphics.diagnosticExperiment.nativeCostSlice === undefined;
         const geometryPipelinePreparation = this.prepareVirtualGeometryPipelines(
@@ -2610,6 +2620,25 @@ export class Renderer {
     });
   }
 
+  private scenePrecipitationFlags(scene: Scene): {
+    readonly precipitationEnabled: boolean;
+    readonly occlusionEnabled: boolean;
+  } {
+    const snap = scene.weather.snapshot();
+    if (!snap.enabled) {
+      return { precipitationEnabled: false, occlusionEnabled: false };
+    }
+    const precipitationEnabled =
+      snap.controls.precipitationEnabled &&
+      snap.precipitation.type !== "none" &&
+      snap.precipitation.intensity > 1e-4;
+    const surfaceActive = snap.surface.wetness > 1e-4 || snap.surface.snowAccumulation > 1e-4;
+    return {
+      precipitationEnabled,
+      occlusionEnabled: precipitationEnabled || surfaceActive
+    };
+  }
+
   private weatherDiagnosticsEnabled(): boolean {
     const runtime = this._instrumentation.runtime;
     return (
@@ -3724,6 +3753,9 @@ export class Renderer {
       const cloudsEnabled = scene.physical_environment.weather.snapshot().enabled;
       const fogEnabled = scene.volumetrics.enabled;
       const lightShaftsEnabled = world.physical !== null && scene.volumetrics.lightShaftsEnabled;
+      const precipFlags = this.scenePrecipitationFlags(scene);
+      const precipitationOcclusionEnabled = !bootstrapShading && precipFlags.occlusionEnabled;
+      const precipitationEnabled = !bootstrapShading && precipFlags.precipitationEnabled;
       const environmentSourceKey = `${cloudsEnabled}/${fogEnabled}/${lightShaftsEnabled}/${scene.physical_environment.source}/${scene.physical_environment.solarEnabled}/${scene.physical_environment.aerialPerspectiveEnabled}`;
       if (state.environmentSourceKey !== environmentSourceKey) {
         state.invalidate();
@@ -4265,6 +4297,56 @@ export class Renderer {
         }
       );
       batch.aborts.push(() => state.fog.abort());
+      const weatherSnap = scene.weather.snapshot();
+      const envSnap = batch.environmentSnapshots.get(scene)!;
+      const precipitationOcclusionFrame = precipitationOcclusionEnabled
+        ? state.precipitationOcclusion.stage(command, {
+            active: true,
+            cameraPositionWorld: [
+              camera.worldMatrix[12]!,
+              camera.worldMatrix[13]!,
+              camera.worldMatrix[14]!
+            ],
+            worldToUnit: envSnap.worldToUnit,
+            wetness: weatherSnap.surface.wetness,
+            puddleLevel: weatherSnap.surface.puddleLevel,
+            snowAccumulation: weatherSnap.surface.snowAccumulation,
+            rainIntensity:
+              weatherSnap.precipitation.type === "rain" ? weatherSnap.precipitation.intensity : 0,
+            timeSeconds: envSnap.timeSeconds,
+            sceneRevision: runtime.shadingPublication.revision,
+            instanceRevision: bindings.scene.contentRevision,
+            streamingRevision: job.streamingRuntime?.contentRevision ?? 0,
+            runtime,
+            sceneBindings: bindings.scene,
+            mainExecution: job.prepared.execution,
+            cameraBuffer: view.gpu_camera_state.buffer,
+            demandFrameIndex: job.demandFrameIndex
+          })
+        : null;
+      batch.aborts.push(() => state.precipitationOcclusion.abort());
+      const precipitationFrame = precipitationEnabled
+        ? state.precipitation.stage(command, {
+            enabled: true,
+            type: weatherSnap.precipitation.type,
+            intensity: weatherSnap.precipitation.intensity,
+            quality: weatherSnap.precipitation.quality,
+            dropletSize: weatherSnap.precipitation.dropletSize,
+            streakLength: weatherSnap.precipitation.streakLength,
+            deltaSeconds: timeDeltaSeconds,
+            timeSeconds: envSnap.timeSeconds,
+            frameIndex,
+            reset: cameraCut || cameraChanged || state.resetPending,
+            outputWidth: state.outputWidth,
+            outputHeight: state.outputHeight,
+            camera,
+            scene,
+            environmentSnapshot: envSnap,
+            wind: world.physical?.wind ?? null,
+            occlusion: precipitationOcclusionFrame
+          })
+        : null;
+      batch.aborts.push(() => state.precipitation.abort());
       const frameEnvironment = environmentView;
       const graphBindings: SceneFrameBindings = {
         kind: "scene",
@@ -4321,7 +4403,11 @@ export class Renderer {
         fogOwner: state.fog,
         lightShaftsOwner: state.lightShafts,
         lightShaftsSettings: scene.volumetrics.lightShafts,
-        environmentSnapshot: batch.environmentSnapshots.get(scene)!,
+        precipitationOcclusion: precipitationOcclusionFrame,
+        precipitationOcclusionOwner: state.precipitationOcclusion,
+        precipitation: precipitationFrame,
+        precipitationOwner: state.precipitation,
+        environmentSnapshot: envSnap,
         clouds: state.clouds,
         vsm: world.vsm,
         vsmFrame:
@@ -4381,6 +4467,8 @@ export class Renderer {
         clouds: cloudsEnabled,
         fog: fogEnabled,
         lightShafts: lightShaftsEnabled,
+        precipitationOcclusion: precipitationOcclusionEnabled,
+        precipitation: precipitationEnabled,
         environmentSource,
         fsr3Enabled: this.fsr3_enabled && descriptor.options.temporal !== false,
         bloomEnabled: this.bloom_enabled,
@@ -4549,6 +4637,16 @@ export class Renderer {
         }
         if (!lightShaftsEnabled) {
           state.lightShafts.releaseTextures();
+        }
+        if (precipitationOcclusionEnabled) {
+          state.precipitationOcclusion.commit();
+        } else {
+          state.precipitationOcclusion.release(command.gpuDone);
+        }
+        if (precipitationEnabled) {
+          state.precipitation.commit();
+        } else {
+          state.precipitation.release(command.gpuDone);
         }
         state.exposure.commit(command.gpuDone);
         state.temporal.commit(sampleIndex);
