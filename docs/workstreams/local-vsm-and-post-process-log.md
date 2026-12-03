@@ -71,3 +71,23 @@ verifies:
   - 串行回归：`bend-sss-contact`、`local-vsm`、`post-process-l0-l1` 全部 **PASS**；
   - Bistro 1080p 4 工况：`bistro-pp2-night-baseline.png`、`bistro-pp2-night-contact-and-le.png`、`bistro-pp2-dusk-le-off.png`、`bistro-pp2-dusk-le-on.png`（0 错，花盆/栏杆贴地接触阴影与石板高光纹理恢复/暗部抬升零光晕目视通过）。
 - **下一步**：按 `/goal` 立即开工收官卡 **Card 4 · `PP3`（Post-FSR3 输出域 L2 UE5 Diaphragm DoF + L2 McGuire 2012/2014 速度场运动模糊）**。
+
+## 2026-12-04 · Card 4 · `PP3`（Post-FSR3 Diaphragm DoF + McGuire Motion Blur）闭合与全工作线收口
+
+- **结论**：提交 `cd6297ce`，完整落地 Post-FSR3 输出分辨率域 L2 UE5 *Diaphragm DoF* 与 L2 McGuire 2012/2014 *Velocity Motion Blur*，严格保持锚点 P1 物理执行顺序、A5 零空闲开销与 `Native TAA 1.0×` / `FSR3 0.75×` 双模式对齐。至此工作线全部 4 张模块卡（`LV1` `777a010b` → `PP1` `738fd32b` → `PP2` `b02ddb57` → `PP3` `cd6297ce`）全部闭合。
+- **关键决策、性能优化与否决方案**：
+  1. **Diaphragm DoF 工作组 LDS 预计算多边形偏移 + IGN 径向分层**：
+     - 初版在 49/81-tap 循环内逐像素执行 `atan2/sin/cos` 导致 1080p 全屏 `f/1.4` 耗时 `1.0691 ms`；且 Bistro 1080p 首轮目视检查发现左上角极小 2px 串灯在 `R=24` 时出现轻微同心圆点采样空隙；
+     - 改用 `var<workgroup> lds_taps_full` 预计算多边形单位方向 + 逐像素 IGN 径向分层 + 3×3 Tent `post_filter`，全屏 `f/1.4` 耗时降至 **`0.7209 ms`**（Balanced **`0.4791 ms`**），六边形顶点/边中点对比度提升至 **`6.2×`**，Bistro 复拍串灯散景完全实心丝滑无环隙。
+  2. **McGuire Motion Blur 融合 1/4 分辨率缓存 + Guerrilla/UE5 均匀速度 Tile 快路径（`0.8218 ms → 0.2560 ms`，提速 3.2×）**：
+     - 否决了初版非合并 `tile_max_x/y` + 逐 tap 读全分辨率 `seed`/`depth` 方案（`0.8218 ms`）以及 `loadOp: "clear"` RenderPass 方案（因全屏 `rgba16float` clear 增加 `+0.07 ms`）；
+     - 改用单 Pass 融合 `prep_tile_max`（1/4 分辨率 L2 驻留 `velDepth` + `4×4` LDS `tileMax`）+ `neighbor_max` 计算 `min_neighbor_speed` 区分静止 Tile（1-tap 早退）、均匀运动 Tile（免逐 tap 深度/速度读取的对称 IGN 15-tap，`0.2560 ms` @ 1080p）与前景/背景速度突变边界 Tile（全分辨率中心深度 + 完整 `softDepthCompare + cone + cylinder`，静柱渗色 `0.00000`）。
+  3. **纯 Node 导入卫生**：将 `NATIVE_LOCAL_CONTACT_SHADOW_BINDING` 移至 `FinalPixelAbi.ts`，使 `FrameProgramLowering` 在 Node 合同测试中不再牵连 `GPUDatabase` 顶层 `GPUShaderStage` 引用。
+- **实测证据（`.local/validation/local-vsm-post/pp3/`）**：
+  - `tsc --noEmit -p engine` 0 错；`style-guard`（`DiaphragmDofPass.ts`、`MotionBlurPass.ts`）0 告警；
+  - 点名合同单测（`post-process-l2` / `post-process-l0-l1` / `post-process-l3` / `frame-program`）：**PASS（4 files, 33/33）**；
+  - `post-process-l2` 真机 GPU Oracle：**PASS** — 焦面 PSNR **`86.66 dB`**（≥48 dB）、背景渗色 **`0.00000`**、近景自然溢色 `1.1357`、六边形散景 `6.2×` 顶点/边比、运动模糊拖尾 `1.229`、静柱渗色 **`0.00000`**、FSR3 `0.75×` 缩放渗色 **`0.00000`** / `0 NaN`、A5 闲置 **`0 Pass`**；1080p GPU Timestamp：DoF Balanced **`0.4791 ms`**（≤0.65 ms）/ Worst **`0.7209 ms`**（≤1.10 ms）、MotionBlur Full **`0.2560 ms`**（≤0.42 ms）/ Static **`0.2086 ms`**；
+  - 全栈串行回归：`local-vsm`、`post-process-l0-l1`、`post-process-l3`、`vsm-n3`、`multi-view` **5/5 PASS**；
+  - Bistro 1080p 4 工况：`bistro-pp3-night-dof-bokeh.png`、`bistro-pp3-night-dof-fsr3.png`、`bistro-pp3-dusk-full-stack.png`、`bistro-pp3-night-motion-blur-pan.png`（`0` 错，全部人工目视验收通过）；
+  - **四卡全栈 1080p 稳态合计**：`0.293 (LV1) + 0.307 (Uber Present) + 0.211 (Bloom) + 0.510 (BendSSS) + 0.078 (LocalExposure) + 0.479 (DoF) + 0.209 (MotionBlur)` = **`2.087 ms`**（≤ `2.50 ms` 总预算）。
+- **状态**：本工作线全部模块卡闭合完成。

@@ -13,6 +13,8 @@ verifies:
     - engine/src/render/lighting/FinalPixelLightingPublication.ts
     - engine/src/render/lighting/BendScreenSpaceShadowsPass.ts
     - engine/src/render/post/LocalExposurePass.ts
+    - engine/src/render/post/DiaphragmDofPass.ts
+    - engine/src/render/post/MotionBlurPass.ts
     - engine/src/render/passes/BloomPass.ts
     - engine/src/render/surface/DisplayColorGrading.ts
     - engine/src/render/surface/SurfacePresentPass.ts
@@ -27,8 +29,8 @@ verifies:
 
 ## 状态（2026-12-04）
 
-- **当前阶段**：**Card 1 · `LV1`**（`777a010b`）、**Card 2 · `PP1`**（`738fd32b`）与 **Card 3 · `PP2`**（`b02ddb57`）均已闭合，当前按 `/goal` 自主连续推进收官卡 **Card 4 · `PP3`**。
-- **当前执行模块**：**`PP3`（Post-FSR3 L2 UE5 Diaphragm DoF + L2 McGuire 2012/2014 速度场运动模糊）**。
+- **当前阶段**：**全部 4 张模块卡已闭合** — **Card 1 · `LV1`**（`777a010b`）、**Card 2 · `PP1`**（`738fd32b`）、**Card 3 · `PP2`**（`b02ddb57`）与 **Card 4 · `PP3`**（`cd6297ce`）均已完成实现、实机 GPU Oracle、回归与 Bistro 1080p 目视验收并提交。
+- **当前执行模块**：无（全工作线已收口，1080p 全栈稳态合计 **`2.08 ms` ≤ `2.50 ms`**）。
 - **阻塞项**：无。
 
 ## 模块表
@@ -38,7 +40,7 @@ verifies:
 | **Card 1 · `LV1`**<br>方案 A · Local Light VSM + Bistro 局部灯光 | — | 共享 `VsmResources.atlasDepth` 物理页池与静态/动态缓存；PointLight 6 面 Cube + SpotLight 1 面透视 `2048²` 虚拟页表（5 级 Mip）；接收者需求分配 + 独立 GPU 集群/网格透视裁剪光栅化（Mesh/VG）；`FinalPixelLightingPublication` 并入 `+0` Storage/Uniform；`vsm_local_sampling.ts` 12-tap IGN PCF / 物理 PCSS + Bistro 夜景/黄昏街灯实装（[设计 §3](../design/eengine-local-vsm-and-post-process-2026-12.md)） | [`LV1` 卡](#lv1方案-a--local-light-vsm-与-bistro-局部灯光实装) | **已闭合**<br>1080p 真 GPU 稳态 `0.29 ms`（≤0.35 ms）/ 8 光源全动态重建 `0.74 ms`（≤1.40 ms）；本影衰减 `96.1%`、45° 接缝 `0.00%`、静景缓存 `100%`（`577/577`）、A5 闲置 `0 B`；回归全 PASS；Bistro 1080p 实拍 5 工况 0 错（`.local/validation/local-vsm-post/lv1/`） | `777a010b` |
 | **Card 2 · `PP1`**<br>统一 `PostProcessStack` + L0 Uber Present + L1 物理泛光与光学镜头光晕 | `LV1` | 建立 `Scene.postProcess` 统一配置栈；升级 `DisplayColorGrading`（Filament 全量调色 + AgX + `.cube` 3D LUT 烘焙）；重构 `SurfacePresentPass` 为单一 `128 B` UBO Uber Pass（CA + 防双锐化 RCAS + Bloom/LensDirt + `cos⁴` Vignette + `32³` LUT + FilmGrain + BlueNoise Dither）；升级 `BloomPass` 为 Jimenez 13-tap 抗闪烁金字塔（Scatter/Additive + LensDirt + 无人工星芒光学散景鬼影）（[设计 §4](../design/eengine-local-vsm-and-post-process-2026-12.md)） | [`PP1` 卡](#pp1统一-postprocessstack--l0-uber-present--l1-物理泛光与光学镜头光晕) | **已闭合**<br>1080p 真 GPU Bloom `0.211 ms`（≤0.32 ms）/ Bloom+Flare `0.372 ms`（≤0.48 ms）/ Uber Present 全开 `0.308 ms`（≤0.35 ms）；Karis 闪烁方差降 `97.35%`、Scatter 黑场漂移 `0.0000`、`.cube` 均值误差 `0.435/255`、A5 `0 Pass`；`multi-view` PASS；Bistro 1080p 4 工况 0 错（`.local/validation/local-vsm-post/pp1/`） | `738fd32b` |
 | **Card 3 · `PP2`**<br>L3 多光源接触阴影（BendSSS）+ L3 UE5 局部曝光与清晰度 | `PP1` | 将 `BendScreenSpaceShadowsPass` 提权至 `render/lighting/` 并扩展至 Directional Sun + Top 1–4 Hero Local Lights（L2 驻留半分辨率深度 + 4 层 `2d-array` 掩码 + 物理距离淡出，单次 `textureLoad` 接入 `NativeSurface` `@binding(26)`）；完整实现 UE5 `64×36×32` 3D Bilateral Grid Local Exposure & Clarity 并零拷贝融进 `SurfacePresentPass` `@binding(10)`（[设计 §5](../design/eengine-local-vsm-and-post-process-2026-12.md)） | [`PP2` 卡](#pp2l3-多光源接触阴影bendsss--l3-ue5-局部曝光与清晰度) | **已闭合**<br>1080p 真 GPU BendSSS Sun+4Local `0.5105 ms`（≤0.55 ms）/ LocalExposure `0.0781 ms`（≤0.22 ms）；4 局部光源层全 `shadow=0/lit=1`、高反差暗部 `0.125→0.2467` / 高光 `0.9511→0.8384`、硬边 Halo `0.0000`、A5 闲置 `0 Pass`；回归全 PASS；Bistro 1080p 4 工况 0 错（`.local/validation/local-vsm-post/pp2/`） | `b02ddb57` |
-| **Card 4 · `PP3`**<br>L2 物理光圈景深（Diaphragm DoF）+ L2 速度场运动模糊（McGuire） | `PP2` | Post-FSR3 输出域完整实现 UE5 *Diaphragm DoF*（物理薄透镜有符号 CoC、Karis 预滤波、TileMax/Dilate 焦内早退、半分辨率多边形光圈分离近/远景 Gather、防前景溢色全分辨率合成）与 McGuire 2012/2014 运动模糊（复用 `NativeTemporalSeed` 速度场 → `TileMax` → `NeighborMax` → 深度感知中心对称变长重建）（[设计 §6](../design/eengine-local-vsm-and-post-process-2026-12.md)） | [`PP3` 卡](#pp3l2-物理光圈景深diaphragm-dof--l2-速度场运动模糊mcguire) | 进行中 | — |
+| **Card 4 · `PP3`**<br>L2 物理光圈景深（Diaphragm DoF）+ L2 速度场运动模糊（McGuire） | `PP2` | Post-FSR3 输出域完整实现 UE5 *Diaphragm DoF*（物理薄透镜有符号 CoC、Karis 预滤波、TileMax/Dilate 焦内早退、半分辨率 LDS 多边形光圈 + IGN 径向分层分离近/远景 Gather、防前景溢色全分辨率合成）与 McGuire 2012/2014 运动模糊（复用 `NativeTemporalSeed` 速度场 → 融合 1/4 分辨率缓存+TileMax → `NeighborMax` 均匀速度分类 → 深度感知中心对称变长重建）（[设计 §6](../design/eengine-local-vsm-and-post-process-2026-12.md)） | [`PP3` 卡](#pp3l2-物理光圈景深diaphragm-dof--l2-速度场运动模糊mcguire) | **已闭合**<br>1080p 真 GPU DoF Balanced `0.4791 ms`（≤0.65 ms）/ Worst `0.7209 ms`（≤1.10 ms）、MotionBlur Full `0.2560 ms`（≤0.42 ms）/ Static `0.2086 ms`；焦面 PSNR `86.66 dB`、背景渗色 `0.00000`、六边形对比度 `6.2×`、静柱渗色 `0.00000`、FSR3 `0.75×` 缩放 `0` 渗色、A5 `0 Pass`；5 项全栈回归 PASS；Bistro 1080p 4 工况 0 错（`.local/validation/local-vsm-post/pp3/`） | `cd6297ce` |
 
 **跨模块锚点**（[设计 §1.3](../design/eengine-local-vsm-and-post-process-2026-12.md)）：**P1** 物理分辨率域硬序（`Internal` 阴影/接触阴影 → `FSR3/TAA` → `DoF` → `MotionBlur` → `Radiometry` → `LocalExposure` → `Bloom` → `Uber Present`）、**P2** 线性 Rec.2020 预曝光能量契约、**P3** A5 严格关闭 `0 Pass / 0 B`、**P4** 单帧提交零 GPU→CPU 回读、**P5** 无双轨桥与零 PSO 爆炸。任何模块欲改锚点必须先停问。
 
