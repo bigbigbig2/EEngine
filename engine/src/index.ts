@@ -81,10 +81,17 @@ export {
   PRECIPITATION_QUALITY_SPECS,
   PRECIPITATION_OCCLUSION_SIZE,
   PRECIPITATION_OCCLUSION_BYTES,
+  PRECIPITATION_OCCLUSION_PACKED_WORDS,
+  PRECIPITATION_OCCLUSION_PACKED_BYTES,
   SURFACE_WEATHER_UNIFORM_BYTES,
   type PrecipitationQuality,
   type PrecipitationQualitySpec,
 } from "./shaders/atmosphere/precipitation.js";
+export {
+  NATIVE_SURFACE_WEATHER_UNIFORM_BINDING,
+  NATIVE_SURFACE_WEATHER_OCCLUSION_BINDING,
+  nativeSurfaceWeatherLayoutEntries,
+} from "./shaders/native/native_surface_weather.js";
 export { PrecipitationOcclusionPass } from "./render/environment/PrecipitationOcclusionPass.js";
 export { PrecipitationPass } from "./render/environment/PrecipitationPass.js";
 export type {
@@ -94,6 +101,7 @@ export type {
   WeatherCoreControls,
   WeatherPhysicalOverrides,
   WeatherSurfaceState,
+  WeatherSurfaceTuning,
   WeatherPrecipitationState,
   WeatherLightningState,
   WeatherTransitionSnapshot,

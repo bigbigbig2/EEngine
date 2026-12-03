@@ -19,6 +19,11 @@ import { VIEW_GEOMETRY_CONTROL_OFFSETS } from "../../gpu/ViewGeometryAbi.js";
 import {
   NATIVE_SURFACE_SETTINGS_BYTES
 } from "../../shaders/native/native_surface.js";
+import { SURFACE_WEATHER_UNIFORM_BYTES } from "../../shaders/atmosphere/precipitation.js";
+import {
+  NATIVE_SURFACE_WEATHER_OCCLUSION_BINDING,
+  NATIVE_SURFACE_WEATHER_UNIFORM_BINDING
+} from "../../shaders/native/native_surface_weather.js";
 import {
   NATIVE_TEMPORAL_SEED_FORMAT,
   NATIVE_TEMPORAL_SEED_VIEW_BYTES,
@@ -196,6 +201,8 @@ export class NativeSurface {
   private neutralGiTextures: readonly GPUTexture[] | null = null;
   private neutralGi: readonly GPUBindGroupEntry[] | null = null;
   private neutralSourceBuffers: readonly GPUBuffer[] | null = null;
+  private neutralSurfaceWeatherBuffers: readonly GPUBuffer[] | null = null;
+  private neutralSurfaceWeather: readonly GPUBindGroupEntry[] | null = null;
   private neutralBuffers: readonly GPUBuffer[] = [];
   private neutralTextures: readonly GPUTexture[] = [];
   private state: ExtentState | null = null;
@@ -309,6 +316,34 @@ export class NativeSurface {
     return this.neutralGi;
   }
 
+  /** Dry-frame neutral W7 bindings (64 B zero uniform + 4 B zero occlusion storage buffer).
+   * Shared by every lit opaque NativeSurface route so dry/wet/snow reuse 0 new PSO variants. */
+  get neutralSurfaceWeatherEntries(): readonly GPUBindGroupEntry[] {
+    if (this.destroyed) {
+      throw new Error("NativeSurface cannot allocate provider defaults after teardown");
+    }
+    if (this.neutralSurfaceWeather !== null) {
+      return this.neutralSurfaceWeather;
+    }
+    const uniformBuf = this.device.createBuffer({
+      label: "NativeSurface/neutral surface weather uniform",
+      size: SURFACE_WEATHER_UNIFORM_BYTES,
+      usage: GPUBufferUsage.UNIFORM
+    });
+    const occBuf = this.device.createBuffer({
+      label: "NativeSurface/neutral surface weather occlusion",
+      size: 4,
+      usage: GPUBufferUsage.STORAGE
+    });
+    this.neutralSurfaceWeatherBuffers = [uniformBuf, occBuf];
+    this.neutralSurfaceWeatherBuffers.forEach((buffer) => this.track(buffer, "buffer", buffer.size));
+    this.neutralSurfaceWeather = [
+      { binding: NATIVE_SURFACE_WEATHER_UNIFORM_BINDING, resource: { buffer: uniformBuf } },
+      { binding: NATIVE_SURFACE_WEATHER_OCCLUSION_BINDING, resource: { buffer: occBuf } }
+    ];
+    return this.neutralSurfaceWeather;
+  }
+
   /** Absent environment radiance contributes exactly zero to every IBL lobe.
    * The same zero texel supplies diffuse/specular/DFG; no convolution is needed. */
   get absentEnvironmentSpecular(): GPUTexture {
@@ -375,6 +410,7 @@ export class NativeSurface {
     let total =
       this.neutralBuffers.reduce((total, buffer) => total + buffer.size, 0) +
       (this.neutralSourceBuffers?.reduce((sum, buffer) => sum + buffer.size, 0) ?? 0) +
+      (this.neutralSurfaceWeatherBuffers?.reduce((sum, buffer) => sum + buffer.size, 0) ?? 0) +
       (this.neutralEntries === null ? 0 : 4) +
       (this.neutralEnvironmentTexture === null ? 0 : 8) +
       (this.neutralGiTextures === null ? 0 : 40);
@@ -420,6 +456,19 @@ export class NativeSurface {
           { binding: 9, resource: { buffer: this.neutralSourceBuffers[1]! } }
         ]
       };
+    }
+    const missingWeather = !hasSource(NATIVE_SURFACE_WEATHER_UNIFORM_BINDING) || !hasSource(NATIVE_SURFACE_WEATHER_OCCLUSION_BINDING);
+    if (missingWeather) {
+      const defaults = this.neutralSurfaceWeatherEntries;
+      const additions = defaults.filter(
+        (entry) => !frame.lightingEntries.some((existing) => existing.binding === entry.binding)
+      );
+      if (additions.length > 0) {
+        frame = {
+          ...frame,
+          lightingEntries: [...frame.lightingEntries, ...additions]
+        };
+      }
     }
     return frame;
   }
@@ -1515,6 +1564,9 @@ export class NativeSurface {
       this.neutralGi = null;
       this.neutralSourceBuffers?.forEach((buffer) => this.releaseResource(buffer));
       this.neutralSourceBuffers = null;
+      this.neutralSurfaceWeatherBuffers?.forEach((buffer) => this.releaseResource(buffer));
+      this.neutralSurfaceWeatherBuffers = null;
+      this.neutralSurfaceWeather = null;
     };
     void this.lastCompletion.then(releaseNeutral, releaseNeutral);
     ++this.prepareEpoch;

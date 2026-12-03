@@ -1535,6 +1535,22 @@ entry: "runPineMaterialGpu",
       "W5 hard gate: 512x512 PrecipitationOcclusionMap on procedural Mesh pavilion + streamed VG Sponza (0% indoor particle survival rate), 100 m continuous camera travel, Post-FSR3 0.7x full-res rain/snow & soft depth occlusion, real GPUQuerySet(timestamp) budgets (steady 0.00 ms / redraw <= 0.25 ms / balanced 32k <= 0.55 ms), and A5 0 B VRAM release."
   }),
   Object.freeze({
+    name: "surface-weather-w7",
+    file: "engine/tests/oracle/surface-weather-w7-gpu.mjs",
+    entry: "runSurfaceWeatherW7GpuOracle",
+    requiredFeatures: ["timestamp-query", "texture-formats-tier1", "texture-compression-bc"],
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: [
+      ".local/extreme-web-asset/",
+      "engine/src/render/assets/",
+      "engine/.test-dist/render/assets/",
+      "engine/src/assets/web-cook/wasm/vendor/"
+    ],
+    timeoutMs: 240000,
+    description:
+      "W7 hard gate: Zero-PSO Lagarde porous wetness darkening + SSSR real-time reflection jump, procedural 2-layer raindrop ripples with >30 m anti-aliasing fadeout, indoor roof dry/zero-snow isolation + vertical wall zero-snow + weatherResponse=false shield bit, real GPUQuerySet(timestamp) @ 1920x1080 (dry <= 0.03 ms, active <= 0.15 ms), and A5 0 B release."
+  }),
+  Object.freeze({
     name: "self-test-wrong-kernel",
     file: "tools/gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",
     url: "/__gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",

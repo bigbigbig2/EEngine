@@ -2632,7 +2632,11 @@ export class Renderer {
       snap.controls.precipitationEnabled &&
       snap.precipitation.type !== "none" &&
       snap.precipitation.intensity > 1e-4;
-    const surfaceActive = snap.surface.wetness > 1e-4 || snap.surface.snowAccumulation > 1e-4;
+    const surfaceActive =
+      snap.controls.surfaceWeatherEnabled &&
+      (snap.surface.wetness > 1e-4 ||
+        snap.surface.puddleLevel > 1e-4 ||
+        snap.surface.snowAccumulation > 1e-4);
     return {
       precipitationEnabled,
       occlusionEnabled: precipitationEnabled || surfaceActive
@@ -4299,6 +4303,7 @@ export class Renderer {
       batch.aborts.push(() => state.fog.abort());
       const weatherSnap = scene.weather.snapshot();
       const envSnap = batch.environmentSnapshots.get(scene)!;
+      const surfaceWeatherOn = weatherSnap.controls.surfaceWeatherEnabled;
       const precipitationOcclusionFrame = precipitationOcclusionEnabled
         ? state.precipitationOcclusion.stage(command, {
             active: true,
@@ -4308,12 +4313,17 @@ export class Renderer {
               camera.worldMatrix[14]!
             ],
             worldToUnit: envSnap.worldToUnit,
-            wetness: weatherSnap.surface.wetness,
-            puddleLevel: weatherSnap.surface.puddleLevel,
-            snowAccumulation: weatherSnap.surface.snowAccumulation,
+            wetness: surfaceWeatherOn ? weatherSnap.surface.wetness : 0,
+            puddleLevel: surfaceWeatherOn ? weatherSnap.surface.puddleLevel : 0,
+            snowAccumulation: surfaceWeatherOn ? weatherSnap.surface.snowAccumulation : 0,
             rainIntensity:
               weatherSnap.precipitation.type === "rain" ? weatherSnap.precipitation.intensity : 0,
             timeSeconds: envSnap.timeSeconds,
+            snowSlopeThreshold: weatherSnap.surfaceTuning.snowSlopeThreshold,
+            puddleScale: weatherSnap.surfaceTuning.puddleScale,
+            rippleIntensity: weatherSnap.surfaceTuning.rippleIntensity,
+            porosityDefault: weatherSnap.surfaceTuning.porosityDefault,
+            sparkleIntensity: weatherSnap.surfaceTuning.sparkleIntensity,
             sceneRevision: runtime.shadingPublication.revision,
             instanceRevision: bindings.scene.contentRevision,
             streamingRevision: job.streamingRuntime?.contentRevision ?? 0,

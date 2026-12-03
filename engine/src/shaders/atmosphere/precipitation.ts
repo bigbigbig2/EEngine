@@ -36,6 +36,11 @@ export const SURFACE_WEATHER_UNIFORM_BYTES = 64;
 export const PRECIPITATION_OCCLUSION_SIZE = 512;
 export const PRECIPITATION_OCCLUSION_BYTES =
   PRECIPITATION_OCCLUSION_SIZE * PRECIPITATION_OCCLUSION_SIZE * 4;
+/** Packed 2x u16 normalized Reverse-Z depth words consumed by W7 NativeSurface (+0 sampled textures). */
+export const PRECIPITATION_OCCLUSION_PACKED_WORDS =
+  (PRECIPITATION_OCCLUSION_SIZE * PRECIPITATION_OCCLUSION_SIZE) / 2;
+export const PRECIPITATION_OCCLUSION_PACKED_BYTES =
+  PRECIPITATION_OCCLUSION_PACKED_WORDS * 4;
 export const PRECIPITATION_OCCLUSION_HORIZONTAL_SPAN_M = 80.0;
 export const PRECIPITATION_OCCLUSION_VERTICAL_SPAN_M = 180.0;
 export const PRECIPITATION_OCCLUSION_BELOW_CAM_M = 60.0;
@@ -299,11 +304,8 @@ function clamp01(v: number): number {
   return v;
 }
 
-/**
- * Shared WGSL struct and top-down Reverse-Z height reconstruction helpers
- * consumed verbatim by both W5 (`PrecipitationPass`) and W7 (`NativeSurface`).
- */
-export const SURFACE_WEATHER_OCCLUSION_WGSL = /* wgsl */ `
+/** Shared 64 B SurfaceWeatherUniform WGSL struct reused verbatim by W5 and W7 NativeSurface. */
+export const SURFACE_WEATHER_UNIFORM_STRUCT_WGSL = /* wgsl */ `
 struct SurfaceWeatherUniform {
   // x: wetness [0..1], y: puddleLevel [0..1], z: snowAccumulation [0..1], w: rainIntensity [0..1]
   params: vec4f,
@@ -314,6 +316,41 @@ struct SurfaceWeatherUniform {
   // x: puddleScale (1/7.5m), y: rippleIntensity [0..1], z: porosityDefault, w: sparkleIntensity
   puddle_and_snow_tuning: vec4f,
 };
+`;
+
+/**
+ * Tiny 256x512 compute pass (runs ONLY on incremental occlusion redraw frames; 0.00 ms steady state)
+ * that packs 512x512 depth32float into 512 KiB of 2x u16 Reverse-Z words (2.75 mm vertical precision
+ * across 180 m span) so W7 NativeSurface reads roof occlusion via read-only-storage with 0 extra
+ * sampled texture bindings (preserving maxSampledTexturesPerShaderStage = 16 for 10-texture materials).
+ */
+export const PRECIPITATION_OCCLUSION_PACK_WGSL = /* wgsl */ `
+@group(0) @binding(0) var occ_depth: texture_depth_2d;
+@group(0) @binding(1) var<storage, read_write> occ_packed: array<u32>;
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+  let half_w = ${PRECIPITATION_OCCLUSION_SIZE / 2}u;
+  let height = ${PRECIPITATION_OCCLUSION_SIZE}u;
+  if (id.x >= half_w || id.y >= height) {
+    return;
+  }
+  let x0 = i32(id.x * 2u);
+  let y = i32(id.y);
+  let z0 = clamp(textureLoad(occ_depth, vec2i(x0, y), 0), 0.0, 1.0);
+  let z1 = clamp(textureLoad(occ_depth, vec2i(x0 + 1, y), 0), 0.0, 1.0);
+  let q0 = u32(round(z0 * 65535.0));
+  let q1 = u32(round(z1 * 65535.0));
+  occ_packed[id.y * half_w + id.x] = q0 | (q1 << 16u);
+}
+`;
+
+/**
+ * Shared WGSL struct and top-down Reverse-Z height reconstruction helpers
+ * consumed verbatim by both W5 (`PrecipitationPass`) and W7 (`NativeSurface`).
+ */
+export const SURFACE_WEATHER_OCCLUSION_WGSL = /* wgsl */ `
+${SURFACE_WEATHER_UNIFORM_STRUCT_WGSL}
 
 fn precipitation_occlusion_uv(world_pos_m: vec3f, sw: SurfaceWeatherUniform) -> vec2f {
   return (world_pos_m.xz - sw.occlusion_origin_span.xz) * sw.occlusion_origin_span.w + vec2f(0.5);
@@ -1089,9 +1126,12 @@ fn vs_curtain(@builtin(vertex_index) vertex_index: u32) -> CurtainVertexOut {
   let is_snow = u32(round(render_u.camera_pos_mode.w)) == 2u;
   let wind_xz = vec2f(render_u.sky_ambient_windx.w, render_u.wind_z_tuning.x);
   let y_rel = (v0 * 2.0 - 1.0) * half_h;
-  // Tilt upper cylinder opposite wind so curtains slant in harmony with falling particles
-  let tilt_factor = select(0.028, 0.072, is_snow);
-  let tilt_xz = -wind_xz * (y_rel * tilt_factor);
+  // Tilt upper cylinder opposite wind (clamped within 45% of radius so 20 m/s blizzards never self-fold)
+  let tilt_factor = select(0.024, 0.045, is_snow);
+  let raw_tilt_xz = -wind_xz * (y_rel * tilt_factor);
+  let tilt_len = length(raw_tilt_xz);
+  let max_tilt = radius * 0.42;
+  let tilt_xz = select(raw_tilt_xz, raw_tilt_xz * (max_tilt / max(tilt_len, 1.0e-4)), tilt_len > max_tilt);
 
   let world_pos = vec3f(
     cam_pos.x + cos(angle) * radius + tilt_xz.x,

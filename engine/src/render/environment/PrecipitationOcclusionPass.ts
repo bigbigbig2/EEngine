@@ -24,6 +24,8 @@ import {
   packSurfaceWeatherUniform,
   PRECIPITATION_OCCLUSION_BYTES,
   PRECIPITATION_OCCLUSION_MAX_CLUSTER_VERTICES,
+  PRECIPITATION_OCCLUSION_PACKED_BYTES,
+  PRECIPITATION_OCCLUSION_PACK_WGSL,
   PRECIPITATION_OCCLUSION_SIZE,
   PRECIPITATION_OCCLUSION_VIEW_UNIFORM_BYTES,
   precipitationOcclusionDepthWgsl,
@@ -45,6 +47,11 @@ export interface PrecipitationOcclusionStageInput {
   readonly snowAccumulation: number;
   readonly rainIntensity: number;
   readonly timeSeconds: number;
+  readonly snowSlopeThreshold?: number;
+  readonly puddleScale?: number;
+  readonly rippleIntensity?: number;
+  readonly porosityDefault?: number;
+  readonly sparkleIntensity?: number;
   readonly sceneRevision: number;
   readonly instanceRevision: number;
   readonly streamingRevision: number;
@@ -62,6 +69,7 @@ export interface PrecipitationOcclusionFrame {
   readonly anchor: PrecipitationOcclusionAnchor;
   readonly depthTexture: GPUTexture;
   readonly depthView: GPUTextureView;
+  readonly packedDepthBuffer: GPUBuffer;
   readonly surfaceWeatherBuffer: GPUBuffer;
   readonly bytes: number;
   readonly redrawCount: number;
@@ -95,6 +103,7 @@ interface CommittedOcclusionState {
 interface OcclusionGpuResources {
   readonly depthTexture: GPUTexture;
   readonly depthView: GPUTextureView;
+  readonly packedDepthBuffer: GPUBuffer;
   readonly surfaceWeatherBuffer: GPUBuffer;
   readonly viewUniformBuffer: GPUBuffer;
   readonly indirectArgsBuffer: GPUBuffer;
@@ -105,8 +114,10 @@ interface OcclusionGpuResources {
 interface SharedPipelines {
   readonly prepareLayout: GPUBindGroupLayout;
   readonly depthLayout: GPUBindGroupLayout;
+  readonly packLayout: GPUBindGroupLayout;
   readonly preparePipeline: PreparedComputePipeline;
   readonly depthPipeline: PreparedRenderPipeline;
+  readonly packPipeline: PreparedComputePipeline;
 }
 
 const pipelineCache = new WeakMap<GPUDevice, SharedPipelines>();
@@ -198,11 +209,39 @@ function obtainPipelines(device: GPUDevice): SharedPipelines {
     },
   });
 
+  const packLayout = device.createBindGroupLayout({
+    label: "PrecipitationOcclusion/Pack layout",
+    entries: [
+      {
+        binding: 0,
+        visibility: GPUShaderStage.COMPUTE,
+        texture: { sampleType: "depth", viewDimension: "2d" },
+      },
+      {
+        binding: 1,
+        visibility: GPUShaderStage.COMPUTE,
+        buffer: { type: "storage" },
+      },
+    ],
+  });
+
+  const packModule = device.createShaderModule({
+    label: "PrecipitationOcclusion/Pack",
+    code: PRECIPITATION_OCCLUSION_PACK_WGSL,
+  });
+  const packPipeline = new PreparedComputePipeline(device, {
+    label: "PrecipitationOcclusion/Pack",
+    layout: device.createPipelineLayout({ bindGroupLayouts: [packLayout] }),
+    compute: { module: packModule, entryPoint: "main" },
+  });
+
   const created: SharedPipelines = {
     prepareLayout,
     depthLayout,
+    packLayout,
     preparePipeline,
     depthPipeline,
+    packPipeline,
   };
   pipelineCache.set(device, created);
   return created;
@@ -241,6 +280,10 @@ export class PrecipitationOcclusionPass {
     return this.gpuResources?.depthView ?? null;
   }
 
+  get packedDepthBuffer(): GPUBuffer | null {
+    return this.gpuResources?.packedDepthBuffer ?? null;
+  }
+
   get surfaceWeatherBuffer(): GPUBuffer | null {
     return this.gpuResources?.surfaceWeatherBuffer ?? null;
   }
@@ -262,6 +305,7 @@ export class PrecipitationOcclusionPass {
       ViewGeometryExecution.preparePipelines(this.graphics),
       this.pipelines.preparePipeline.prepare(),
       this.pipelines.depthPipeline.prepare(),
+      this.pipelines.packPipeline.prepare(),
     ]);
   }
 
@@ -340,6 +384,11 @@ export class PrecipitationOcclusionPass {
         verticalSpanM: anchor.verticalSpanM,
         timeSeconds: input.timeSeconds,
         occlusionEnabled: hasGeometry,
+        snowSlopeThreshold: input.snowSlopeThreshold,
+        puddleScale: input.puddleScale,
+        rippleIntensity: input.rippleIntensity,
+        porosityDefault: input.porosityDefault,
+        sparkleIntensity: input.sparkleIntensity,
       },
       this.surfaceWeatherScratch
     );
@@ -367,6 +416,7 @@ export class PrecipitationOcclusionPass {
       anchor,
       depthTexture: resources.depthTexture,
       depthView: resources.depthView,
+      packedDepthBuffer: resources.packedDepthBuffer,
       surfaceWeatherBuffer: resources.surfaceWeatherBuffer,
       bytes: resources.bytes,
       redrawCount: this.totalRedraws,
@@ -400,6 +450,29 @@ export class PrecipitationOcclusionPass {
     const pipelines = this.pipelines ?? obtainPipelines(this.device);
     const preparePipe = pipelines.preparePipeline.requirePrepared();
     const depthPipe = pipelines.depthPipeline.requirePrepared();
+    const packPipe = pipelines.packPipeline.requirePrepared();
+
+    const encodePackPass = (): void => {
+      const packGroup = this.device.createBindGroup({
+        label: "PrecipitationOcclusion/Pack group",
+        layout: pipelines.packLayout,
+        entries: [
+          { binding: 0, resource: frame.depthView },
+          { binding: 1, resource: { buffer: resources.packedDepthBuffer } },
+        ],
+      });
+      const packPass = beginNativeComputePass(command, 328, {
+        label: "Precipitation/OcclusionPack",
+      });
+      packPass.setPipeline(packPipe);
+      packPass.setBindGroup(0, packGroup);
+      packPass.dispatchWorkgroups(
+        Math.ceil(PRECIPITATION_OCCLUSION_SIZE / 2 / 8),
+        Math.ceil(PRECIPITATION_OCCLUSION_SIZE / 8),
+        1
+      );
+      packPass.end();
+    };
 
     if (!frame.hasGeometry || this.executionRecord === null || frame.mainExecution === null || frame.runtime === null) {
       const clearPass = beginNativeRenderPass(command, 328, {
@@ -413,6 +486,7 @@ export class PrecipitationOcclusionPass {
         },
       });
       clearPass.end();
+      encodePackPass();
       this.lastEncodedRedraw = true;
       return;
     }
@@ -515,6 +589,7 @@ export class PrecipitationOcclusionPass {
       clearPass.end();
     }
 
+    encodePackPass();
     this.lastEncodedRedraw = true;
   }
 
@@ -590,6 +665,11 @@ export class PrecipitationOcclusionPass {
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
     });
     const depthView = depthTexture.createView({ dimension: "2d" });
+    const packedDepthBuffer = this.device.createBuffer({
+      label: "Precipitation/OcclusionPacked 512x512 u16",
+      size: PRECIPITATION_OCCLUSION_PACKED_BYTES,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+    });
     const surfaceWeatherBuffer = this.device.createBuffer({
       label: "SurfaceWeather/Uniform 64B",
       size: SURFACE_WEATHER_UNIFORM_BYTES,
@@ -613,6 +693,7 @@ export class PrecipitationOcclusionPass {
     });
     const totalBytes =
       depthBytes +
+      PRECIPITATION_OCCLUSION_PACKED_BYTES +
       SURFACE_WEATHER_UNIFORM_BYTES +
       PRECIPITATION_OCCLUSION_VIEW_UNIFORM_BYTES +
       16;
@@ -629,6 +710,15 @@ export class PrecipitationOcclusionPass {
       ),
       this.graphics.resource_accounting.created(
         {
+          owner: "PrecipitationOcclusion/packedDepth",
+          kind: "buffer",
+          category: "work-cache",
+          bytes: PRECIPITATION_OCCLUSION_PACKED_BYTES,
+        },
+        packedDepthBuffer
+      ),
+      this.graphics.resource_accounting.created(
+        {
           owner: "PrecipitationOcclusion/uniforms",
           kind: "buffer",
           category: "work-cache",
@@ -641,6 +731,7 @@ export class PrecipitationOcclusionPass {
     this.gpuResources = {
       depthTexture,
       depthView,
+      packedDepthBuffer,
       surfaceWeatherBuffer,
       viewUniformBuffer,
       indirectArgsBuffer,
@@ -701,6 +792,7 @@ export class PrecipitationOcclusionPass {
 
   private destroyResources(resources: OcclusionGpuResources): void {
     resources.depthTexture.destroy();
+    resources.packedDepthBuffer.destroy();
     resources.surfaceWeatherBuffer.destroy();
     resources.viewUniformBuffer.destroy();
     resources.indirectArgsBuffer.destroy();

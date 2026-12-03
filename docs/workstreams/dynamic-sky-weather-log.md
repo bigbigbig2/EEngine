@@ -211,3 +211,23 @@ verifies:
 - **未跑项及原因**：
   - 按 `AGENTS.md` 第 6 条未运行全库测试（`npm test` / `test:node` / `check:unit`）；
   - 停在 `W5` 出口等待用户目视复检并授权开工 **W7**（地表物理潮湿积水涟漪与坡度积雪）。
+
+### 2026-12-03 · W7 完成：地表物理天气响应（零 PSO 膨胀潮湿积水涟漪联动 SSSR 与坡度积雪）
+
+- **范围与实现**：
+  - **零 PSO 膨胀 & `+0` 采样纹理的 W7 `NativeSurface` 架构**（新建 `engine/src/shaders/native/native_surface_weather.ts`，接入 `native_surface.ts`、`NativeSurface.ts`、`PrecipitationOcclusionPass.ts`、`FrameProgramLowering.ts`、`RendererCore.ts`、`index.ts`）：在 `PrecipitationOcclusionPass` 增量重绘帧末尾追加轻量 `Precipitation/OcclusionPack` 计算 pass，将 `512×512 depth32float` 打包为 `512 KiB`（每 `u32` 打包 2 枚 `u16` Reverse-Z 深度，180 m 垂直跨度精度 `2.75 mm`，稳态帧 0 Pass、A5 关闭同步回收至 `0 B`）；将 `SurfaceWeatherUniform`（64 B、`@binding(23)`）与 `precipitation_occlusion_packed`（`read-only-storage`、`@binding(24)`）固定编入全部受光不透明 `NativeSurface`（干态绑定静态 `64 B + 4 B` 零缓冲），实现 **0 新增 PSO 变体、0 额外 G-Buffer、`+0` 采样纹理**（完全保全 `maxSampledTexturesPerShaderStage = 16` 下 10 贴图材质合同）。
+  - **实例/材质屏蔽位与统一天气控制**（`GpuInstanceAbi.ts`、`StandardMaterial.ts`、`GpuRenderWorld.ts`、`WeatherController.ts`）：新增 `GPU_INSTANCE_FLAGS.NoSurfaceWeather = 1 << 13`（纳入 `GPU_INSTANCE_MATERIAL_CLASSIFICATION_MASK`）与 `StandardMaterial.weather_response` / `weatherResponse`（默认 `true`）；`WeatherController` 新增 `surfaceWeatherEnabled`、`setPreset(..., { syncSurface })` 与 `surfaceTuning` 覆盖层（坡度阈值、水洼尺度、涟漪、孔隙度、冰晶闪点），`disableWeatherEffects()` 一键清零。
+  - **纯程序化地表物理响应与旗舰展厅接入**（`native_surface_weather.ts`、`examples/modules/sky-weather-showcase/{panel, main}.ts`）：4-tap 打包遮挡图屋顶曝光 + 下朝向檐底屏蔽、Lagarde (2012) 多孔漫反射压暗与粗糙度压低（自动落入现役 SSSR 阈值触发实时倒影）、水平面程序化水洼与 2×2 无缝紧支雨滴涟漪（`< 29 m` 淡出抗锯齿）、朝上坡度积雪（垂直墙面零积雪 + 屋檐边缘自然羽化 + 距离淡出冰晶微闪点）；`sky-weather-showcase` 开放 W7 面板微调与 `Surface (Wet/Snow)` 实时惯性读数。
+- **关键决策与否决方案（已捕获修复）**：
+  - **否决在 `NativeSurface` Group 1 直接绑定 `texture_depth_2d` 采样纹理**：源码核查发现 10 贴图材质 + 方向 AO + PhysicalSun 已恰好占满 WebGPU Core `16/16` 采样纹理上限（3 项核心合同测试硬断言 `== 16`）。改用 `512 KiB u16` 打包只读存储缓冲后，`NativeSurface` 最大存储缓冲 `15 <= 16`、采样纹理增量严格 **`+0`**，3 项既有 16 纹理合同零修改全绿；
+  - **否决首版 8 迭代 `sqrt + exp + sin + div`（32 次 SFU/像素）涟漪方案（交错实测 `+0.1946 ms` 超 `0.15 ms` 硬门禁）**：重构为 **2×2 紧支多项式包络（0 次 `exp`）+ `dist2` 外半径早退 + 单次硬件 `inverseSqrt` + `> 14.5 m` 单层距离 LOD** 后，保持 `8.12°` 清晰波峰并消除远景锯齿，将 1080p 满水洼涟漪增量压缩至 **`+0.0909 ms`**（裕量 `1.65×`）；同步修复 `19 m/s` 暴风雪下雪帘过度倾斜折缝。
+- **已跑验证与数据（`.local/validation/dynamic-sky-weather/w7/`）**：
+  - 构建、类型、文档与风格：`node tools/test-build.mjs`、`tsc --noEmit`（`engine` & `examples`）、`node tools/check-docs.mjs` 全绿；4 个核心 W7 引擎文件 `style-guard` **0 finding**；
+  - 点名合同单测（7 文件全通过）：`surface-weather-w7.test.mjs`、`weather-controller-w4.test.mjs`、`precipitation-w5.test.mjs`、`frame-program.test.mjs`、`sssr.test.mjs`、`final-pixel-phase1.test.mjs`、`final-pixel-shadow-cutover.test.mjs`；
+  - 串行真 GPU Oracle（NVIDIA Turing + Chrome 158）：
+    - `surface-weather-w7`：室外多孔混凝土漫反射压暗 `0.5422 → 0.2195`、粗糙度 `0.8784 → 0.0413`、SSSR 实时反射差由干地 `0.0000` 跃升至 **`0.4449`**（峰值 `0.5111`）；雨滴涟漪近景法线偏角 **`8.12°`**、`> 32 m` 远景与室内严格 **`0°`**；室外积雪亮度 `0.5422 → 0.8586`，凉亭室内、垂直砖墙与 `weatherResponse = false` 屏蔽实例误差严格 **`0.0000`**；1080p 24 帧热身 + 5 轮交错 `GPUQuerySet("timestamp")` 干地早退增量 **`<= 0.00 ms`**（≤ `0.03 ms`）、满水洼涟漪增量 **`+0.0909 ms`**（≤ `0.15 ms`）、积雪闪点增量 **`+0.0371 ms`**（≤ `0.15 ms`）；A5 关闭严格 **`0 B`**；
+    - 回归套件：`precipitation-w5`（增量重绘含打包 `0.0209 ms` ≤ `0.25 ms`、`balanced` 32k `0.1630 ms` ≤ `0.55 ms`）、`weather-cycle-w4`、`m1-native-taa-post-sky`、`multi-view` 全部 PASSED（0 GPU 错）；注：`sssr-phase12-production` 的旧公式行存在前序 GI 置信度混合遗留偏差（与 W7 无关且 0 GPU 错）；
+  - 双场景 1080p 视觉验收（0 控制台/GPU 错，`.local/validation/dynamic-sky-weather/w7/01–08*.png`）：`sky-weather-showcase`（稳定 **60 FPS**，湿滑广场 SSSR 倒影 + 涟漪 + 凉亭屋檐干湿/雪线精确分界 + UI 面板 + A5 `0 B`）与 `sponza`（`view-settled` + `vsmValid: true`，中庭湿石板清晰映出蓝/红旗帜 SSSR 倒影与雨滴涟漪、两侧拱廊完全干燥，雪景中庭与吊炉/花盆积雪自然、拱门与垂直砖墙零积雪）。
+- **未跑项及原因**：
+  - 按 `AGENTS.md` 第 6 条未运行全库测试（`npm test` / `test:node` / `check:unit`）；
+  - 停在 `W7` 出口等待用户目视复检并授权开工 **W6**（四位一体雷暴闪电与 `GpuRadiometryPass` 自动曝光防黑屏）。

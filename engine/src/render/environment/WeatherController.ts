@@ -82,6 +82,14 @@ export interface WeatherSurfaceState {
   readonly snowAccumulation: number;
 }
 
+export interface WeatherSurfaceTuning {
+  readonly snowSlopeThreshold: number;
+  readonly puddleScale: number;
+  readonly rippleIntensity?: number;
+  readonly porosityDefault: number;
+  readonly sparkleIntensity: number;
+}
+
 export interface WeatherPrecipitationState {
   readonly type: PrecipitationType;
   readonly intensity: number;
@@ -104,6 +112,7 @@ export interface WeatherCoreControls {
   readonly lightShaftsEnabled: boolean;
   readonly precipitationEnabled: boolean;
   readonly precipitationQuality: PrecipitationQuality;
+  readonly surfaceWeatherEnabled: boolean;
   readonly timeSpeed: number;
   // Optional ergonomic core overrides (undefined = follow active/blended preset)
   readonly cloudCoverage?: number;
@@ -125,6 +134,7 @@ export interface WeatherPhysicalOverrides {
   readonly fog?: Partial<HeightFogSettings>;
   readonly lightShafts?: Partial<LightShaftSettings>;
   readonly wind?: Partial<Omit<GlobalWindSnapshot, "revision">>;
+  readonly surface?: Partial<WeatherSurfaceTuning>;
   readonly sunStrength?: number;
   readonly skyLuminanceScale?: number;
 }
@@ -146,6 +156,7 @@ export interface WeatherStateSnapshot {
   readonly precipitation: WeatherPrecipitationState;
   readonly lightning: WeatherLightningState;
   readonly surface: WeatherSurfaceState;
+  readonly surfaceTuning: WeatherSurfaceTuning;
   readonly controls: WeatherCoreControls;
   readonly transition: WeatherTransitionSnapshot;
 }
@@ -345,6 +356,7 @@ export class WeatherController {
     lightShaftsEnabled: true,
     precipitationEnabled: true,
     precipitationQuality: "balanced",
+    surfaceWeatherEnabled: true,
     timeSpeed: 0,
   });
 
@@ -415,6 +427,7 @@ export class WeatherController {
       fogEnabled: false,
       lightShaftsEnabled: false,
       precipitationEnabled: false,
+      surfaceWeatherEnabled: false,
     });
     this.surfaceState = Object.freeze({
       wetness: 0,
@@ -424,7 +437,10 @@ export class WeatherController {
     return this.apply();
   }
 
-  setPreset(id: WeatherPresetId, options?: { syncTimeOfDay?: boolean }): WeatherStateSnapshot {
+  setPreset(
+    id: WeatherPresetId,
+    options?: { syncTimeOfDay?: boolean; syncSurface?: boolean }
+  ): WeatherStateSnapshot {
     const def = WEATHER_PRESETS[id];
     if (!def) {
       throw new RangeError(`Unknown weather preset: ${String(id)}`);
@@ -440,6 +456,20 @@ export class WeatherController {
     this.transitionDuration = 0;
     if (options?.syncTimeOfDay) {
       this.timeOfDayHours = def.recommendedTimeOfDay;
+    }
+    if (options?.syncSurface) {
+      const pType = def.precipitation.type;
+      const pInt = def.precipitation.intensity;
+      if (pType === "rain" && pInt > 0.01) {
+        const wetness = clamp(0.35 + pInt * 0.65, 0, 1);
+        const puddleLevel = clamp(((wetness - 0.45) / 0.55) * pInt, 0, 1);
+        this.surfaceState = Object.freeze({ wetness, puddleLevel, snowAccumulation: 0 });
+      } else if (pType === "snow" && pInt > 0.01) {
+        const snowAccumulation = clamp(0.25 + pInt * 0.75, 0, 1);
+        this.surfaceState = Object.freeze({ wetness: 0, puddleLevel: 0, snowAccumulation });
+      } else {
+        this.surfaceState = Object.freeze({ wetness: 0, puddleLevel: 0, snowAccumulation: 0 });
+      }
     }
     return this.apply();
   }
@@ -559,6 +589,7 @@ export class WeatherController {
       typeof next.froxelEnabled !== "boolean" ||
       typeof next.lightShaftsEnabled !== "boolean" ||
       typeof next.precipitationEnabled !== "boolean" ||
+      typeof next.surfaceWeatherEnabled !== "boolean" ||
       !(next.cloudQuality === "performance" || next.cloudQuality === "balanced" || next.cloudQuality === "quality") ||
       !(next.fogQuality === "performance" || next.fogQuality === "balanced" || next.fogQuality === "quality") ||
       !(
@@ -604,6 +635,7 @@ export class WeatherController {
       lightShaftsEnabled: this.coreControls.lightShaftsEnabled,
       precipitationEnabled: this.coreControls.precipitationEnabled,
       precipitationQuality: this.coreControls.precipitationQuality,
+      surfaceWeatherEnabled: this.coreControls.surfaceWeatherEnabled,
       timeSpeed: this.coreControls.timeSpeed,
     });
     if (this.isEnabled) {
@@ -988,6 +1020,15 @@ export class WeatherController {
         activity: resolved.lightning.activity,
       }),
       surface: this.surfaceState,
+      surfaceTuning: Object.freeze({
+        snowSlopeThreshold: clamp(this.overrides?.surface?.snowSlopeThreshold ?? 0.62, 0.3, 0.96),
+        puddleScale: clamp(this.overrides?.surface?.puddleScale ?? 1.0 / 7.5, 0.02, 1.0),
+        ...(this.overrides?.surface?.rippleIntensity !== undefined
+          ? { rippleIntensity: clamp(this.overrides.surface.rippleIntensity, 0, 1) }
+          : {}),
+        porosityDefault: clamp(this.overrides?.surface?.porosityDefault ?? 0.65, 0, 1),
+        sparkleIntensity: clamp(this.overrides?.surface?.sparkleIntensity ?? 0.65, 0, 1),
+      }),
       controls: this.coreControls,
       transition: Object.freeze({
         active: transitionActive,

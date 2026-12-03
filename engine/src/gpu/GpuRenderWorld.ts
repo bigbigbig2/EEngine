@@ -1558,6 +1558,9 @@ function materialClassificationFlags(
   if (material.is_unlit) {
     flags |= GPU_INSTANCE_FLAGS.Unlit;
   }
+  if (!material.weather_response) {
+    flags |= GPU_INSTANCE_FLAGS.NoSurfaceWeather;
+  }
   return encodeInstanceShadingBinId(flags, shadingBinId);
 }
 

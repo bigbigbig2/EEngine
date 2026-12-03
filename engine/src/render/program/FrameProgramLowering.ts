@@ -158,12 +158,18 @@ function compileSceneGraph(
   graph.diagnosticLayoutKey = owners.diagnosticLayoutKey ?? "none";
   const { result, cameraBuffer, builtHzb } = lowerVisibility(plan, graph, bind, owners);
   let precipitationOcclusionDepth: ResourceId | undefined;
+  let precipitationOcclusionPacked: ResourceId | undefined;
   let surfaceWeatherUniform: ResourceId | undefined;
   if (request.precipitationOcclusion) {
     const importedOcclusionDepth = graph.import_resource(
       "Precipitation/OcclusionDepth",
       { kind: "imported" },
       bind("precipitation-occlusion-depth", (bindings) => bindings.precipitationOcclusion!.depthTexture)
+    );
+    const importedOcclusionPacked = graph.import_resource(
+      "Precipitation/OcclusionPacked",
+      { kind: "imported" },
+      bind("precipitation-occlusion-packed", (bindings) => bindings.precipitationOcclusion!.packedDepthBuffer)
     );
     const importedSurfaceWeather = graph.import_resource(
       "SurfaceWeather/Uniform",
@@ -189,6 +195,7 @@ function compileSceneGraph(
     occlusionNode.read(result.frame.frameInstances);
     occlusionNode.read(cameraBuffer);
     precipitationOcclusionDepth = occlusionNode.write(importedOcclusionDepth);
+    precipitationOcclusionPacked = occlusionNode.write(importedOcclusionPacked);
     surfaceWeatherUniform = occlusionNode.write(importedSurfaceWeather);
     occlusionNode.make_side_effect();
   }
@@ -1289,6 +1296,14 @@ function compileSceneGraph(
         // (a = 0) keeps diffuse/specular IBL exactly without shader recompilation.
         entries.push(...owners.surface.neutralGiEntries);
       }
+      if (surfaceWeatherUniform !== undefined && precipitationOcclusionPacked !== undefined) {
+        entries.push(
+          { binding: 23, resource: { buffer: resources.get(surfaceWeatherUniform) as GPUBuffer } },
+          { binding: 24, resource: { buffer: resources.get(precipitationOcclusionPacked) as GPUBuffer } }
+        );
+      } else {
+        entries.push(...owners.surface.neutralSurfaceWeatherEntries);
+      }
       const surfaceFrame: NativeSurfaceFrame = {
         diagnostic: {
           mode: nativeSurfaceDebugMode(request.debugView),
@@ -1467,6 +1482,8 @@ function compileSceneGraph(
     giMeta,
     physicalEnvironmentSun,
     atmosphereEnvironment,
+    surfaceWeatherUniform,
+    precipitationOcclusionPacked,
     virtualMetadata,
     ...(virtualBanks ?? [])
   ]) {

@@ -42,6 +42,10 @@ import {
   NATIVE_TEMPORAL_SEED_VIEW_BYTES
 } from "../../gpu/FinalPixelAbi.js";
 import { nativeTemporalSeedWgsl, nativeResponseWgsl } from "./native_temporal_seed.js";
+import {
+  nativeSurfaceWeatherLayoutEntries,
+  nativeSurfaceWeatherWgsl
+} from "./native_surface_weather.js";
 import type { VsmFilterMode } from "../../gpu/GpuVsmFilterAbi.js";
 import { vsmSamplingWgsl, vsmFilterNoiseWgsl } from "../vsm/vsm_sampling.js";
 import { NATIVE_ENVIRONMENT_SAMPLE_WGSL } from "./native_environment_sample.js";
@@ -675,6 +679,9 @@ export function nativeSurfaceBindingGroups(
       if (profile.clouds) lighting.push(...cloudLayoutEntries(21, 4, true));
     }
   }
+  if (!profile.unlit && !profile.forward && !profile.bootstrap) {
+    lighting.push(...nativeSurfaceWeatherLayoutEntries());
+  }
   if (profile.compact) {
     material.push(read(2));
   }
@@ -794,6 +801,7 @@ ${solar}
   }
   const reflections = isSssrProfile(profile.reflections);
   const gi = !!profile.finalPixel && !!profile.globalIllumination && !profile.bootstrap && !profile.unlit;
+  const surfaceWeather = !profile.unlit && !profile.forward && !profile.bootstrap;
   const hasCoat = program.outputs.coatWeight !== undefined;
   const hasCoatNormal = program.outputs.coatNormalTS !== undefined;
   const hasBaseNormal = program.outputs.normalTS !== undefined;
@@ -846,6 +854,7 @@ ${XE_GTAO_DIRECTIONAL_WGSL}
 ${NATIVE_SURFACE_OCCLUSION_WGSL}
 ${gi ? NATIVE_GI_DIFFUSE_WGSL : ""}
 ${gi && profile.diagnostic ? NATIVE_GI_DEBUG_WGSL : ""}
+${surfaceWeather ? nativeSurfaceWeatherWgsl() : ""}
 fn native_surface_occlusion(pixel: vec2u, normal: vec3f, material_visibility: f32) -> NativeSurfaceOcclusion {
   ${
     (profile.ambientOcclusion ?? "off") === "off"
@@ -1030,13 +1039,28 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
   material.coatFactor = clamp(${scalar("coatWeight", "0.0")}, 0.0, 1.0);
   material.coatRoughness = clamp(${scalar("coatRoughness", "1.0")}, 0.04, 1.0);
   material.coatNormal = ${hasCoatNormal ? `select(normal, native_safe_normal(basis * ${vector("coatNormalTS", "vec3f(0.0, 0.0, 1.0)")}, normal), ${scalar("coatNormalTSValidity", "1.0")} > 0.5)` : "normal"};
-  let mapped_normal = ${hasBaseNormal ? `select(normal, native_safe_normal(basis * ${vector("normalTS", "vec3f(0.0, 0.0, 1.0)")}, normal), ${scalar("normalTSValidity", "1.0")} > 0.5)` : "normal"};
+  var mapped_normal = ${hasBaseNormal ? `select(normal, native_safe_normal(basis * ${vector("normalTS", "vec3f(0.0, 0.0, 1.0)")}, normal), ${scalar("normalTSValidity", "1.0")} > 0.5)` : "normal"};
+  ${
+    surfaceWeather
+      ? `let weather_meters_per_world = ${profile.physicalSun ? "max(native_physical_sun.world_to_unit * 1000.0, 1.0e-4)" : "1.0"};
+  native_apply_surface_weather(
+    &material,
+    &mapped_normal,
+    normal,
+    position * weather_meters_per_world,
+    settings.camera_position_exposure.xyz * weather_meters_per_world,
+    resolved.flags,
+    metallic
+  );`
+      : ""
+  }
   ${
     profile.diagnostic
-      ? `switch settings.source_payload.z {
-    case ${NATIVE_SURFACE_DEBUG_MODE.baseColor}u: { native_surface_debug_rgb = base; }
+      ? `let weather_diag_active = ${surfaceWeather ? "surface_weather.params.x > 1.0e-4 || surface_weather.params.y > 1.0e-4 || surface_weather.params.z > 1.0e-4" : "false"};
+  switch settings.source_payload.z {
+    case ${NATIVE_SURFACE_DEBUG_MODE.baseColor}u: { native_surface_debug_rgb = select(base, select(material.diffuse / max(1.0 - metallic, 1.0e-4), base, metallic > 0.99), weather_diag_active); }
     case ${NATIVE_SURFACE_DEBUG_MODE.normal}u: { native_surface_debug_rgb = mapped_normal * 0.5 + 0.5; }
-    case ${NATIVE_SURFACE_DEBUG_MODE.roughness}u: { native_surface_debug_rgb = vec3f(clamp(${scalar("roughness", "1.0")}, 0.0, 1.0)); }
+    case ${NATIVE_SURFACE_DEBUG_MODE.roughness}u: { native_surface_debug_rgb = vec3f(select(clamp(${scalar("roughness", "1.0")}, 0.0, 1.0), material.roughness, weather_diag_active)); }
     default: {}
   }`
       : ""
