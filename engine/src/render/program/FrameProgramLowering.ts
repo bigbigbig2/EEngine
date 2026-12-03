@@ -2092,6 +2092,33 @@ function compileSceneGraph(
     }
     reconstructedRadiance = precipNode.write(reconstructedRadianceInput);
   }
+  if (request.lightningBolt && !aoTemporalPreview) {
+    const reconstructedRadianceInput = reconstructedRadiance;
+    const boltNode = graph.withStage("lightning-bolt", "LightningBolt", () =>
+      graph.add(
+        "Lightning/Post-FSR3 forked bolt",
+        bind("lightning-bolt-frame", (bindings) => ({ bindings })),
+        (data, resources, context) => {
+          const f = data.bindings;
+          if (!f.lightningBolt || !f.lightningBoltOwner) {
+            return;
+          }
+          const colorRes = resources.get(reconstructedRadianceInput) as GPUTexture & { gpu_texture?: GPUTexture };
+          const depthRes = resources.get(result.frame.depth) as GPUTexture & { gpu_texture?: GPUTexture };
+          const preExpBuf = resources.get(gpuPreviousExposure) as GPUBuffer;
+          f.lightningBoltOwner.encode(context.encoder as GPUCommandContext, f.lightningBolt, {
+            colorTargetView: resolveTextureView(colorRes.gpu_texture ?? colorRes),
+            sceneDepthView: resolveTextureView(depthRes.gpu_texture ?? depthRes),
+            preExposureBuffer: preExpBuf
+          });
+        }
+      )
+    );
+    boltNode.read(reconstructedRadianceInput);
+    boltNode.read(result.frame.depth);
+    boltNode.read(gpuPreviousExposure);
+    reconstructedRadiance = boltNode.write(reconstructedRadianceInput);
+  }
   const radiometry = graph.withStage("radiometry", "radiometry", () =>
     owners.radiometry.addToGraph(
       graph,

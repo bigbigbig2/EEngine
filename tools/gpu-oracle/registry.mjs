@@ -1551,6 +1551,22 @@ entry: "runPineMaterialGpu",
       "W7 hard gate: Zero-PSO Lagarde porous wetness darkening + SSSR real-time reflection jump, procedural 2-layer raindrop ripples with >30 m anti-aliasing fadeout, indoor roof dry/zero-snow isolation + vertical wall zero-snow + weatherResponse=false shield bit, real GPUQuerySet(timestamp) @ 1920x1080 (dry <= 0.03 ms, active <= 0.15 ms), and A5 0 B release."
   }),
   Object.freeze({
+    name: "lightning-w6",
+    file: "engine/tests/oracle/lightning-w6-gpu.mjs",
+    entry: "runLightningW6GpuOracle",
+    requiredFeatures: ["timestamp-query", "texture-formats-tier1", "texture-compression-bc"],
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: [
+      ".local/extreme-web-asset/",
+      "engine/src/render/assets/",
+      "engine/.test-dist/render/assets/",
+      "engine/src/assets/web-cook/wasm/vendor/"
+    ],
+    timeoutMs: 240000,
+    description:
+      "W6 hard gate: 4-way thunderstorm lightning (CloudView intra-cloud point light + FogView/height_fog flash + sky/IBL flash + Post-FSR3 1.0x forked bolt with Reverse-Z foreground occlusion), Anchor A7 GpuRadiometryPass anti-blackout contrast (< 2% drop protected vs > 10% drop unprotected), 1080p real GPU timestamp budget (<= 0.15 ms), and A5 0 Pass / 0 B silent release."
+  }),
+  Object.freeze({
     name: "self-test-wrong-kernel",
     file: "tools/gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",
     url: "/__gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",

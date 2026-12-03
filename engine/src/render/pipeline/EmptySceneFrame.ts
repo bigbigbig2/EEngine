@@ -94,8 +94,14 @@ export function renderEmptySceneFrame(
   if (state.historyRuntime !== null || state.environmentSourceKey !== sourceKey) {
     state.invalidate();
   }
+  const weatherSnap = scene.weather.snapshot();
+  const exposureHold =
+    weatherSnap.enabled &&
+    weatherSnap.controls.lightningEnabled &&
+    weatherSnap.controls.exposureHoldEnabled &&
+    weatherSnap.lightning.exposureHold;
   state.radiometry.beginFrame(scene.physical_environment.revision);
-  state.exposure.prepareFrame(deltaSeconds);
+  state.exposure.prepareFrame(deltaSeconds, exposureHold);
   gpuView.setViewportSize(state.width, state.height, state.lastFence);
   gpuView.setJitter(0, 0);
   gpuView.update(command);
@@ -188,6 +194,7 @@ export function renderEmptySceneFrame(
       viewProjection: camera.viewProjectionMatrix,
       inverseViewProjection: camera.view_projection_matrix_inverse,
       frameIndex: ctx.frameCount,
+      lightningFlash: weatherSnap.enabled ? weatherSnap.lightning.fogFlashRgb : undefined,
       resetHistory: state.resetPending
     }
   );
@@ -278,6 +285,7 @@ export function renderEmptySceneFrame(
     state.lightShafts.releaseTextures();
     state.precipitationOcclusion.release(fence);
     state.precipitation.release(fence);
+    state.lightningBolt.release(fence);
     state.localLights.releaseFrameResources();
     state.lighting.releaseFrameResources();
     ctx.retireReflections(fence, state);

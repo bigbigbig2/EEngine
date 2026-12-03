@@ -15,6 +15,14 @@ import type {
 import type { CloudQuality, PhysicalWeatherSnapshot } from "./PhysicalWeather.js";
 import type { PrecipitationQuality } from "../../shaders/atmosphere/precipitation.js";
 import {
+  LightningDirector,
+  type LightningBoltGeometry,
+  type LightningEvent,
+  type LightningEventListener,
+  type LightningStrikeType,
+  type LightningTriggerOptions,
+} from "./LightningDirector.js";
+import {
   WEATHER_PRESETS,
   blendWeatherPresets,
   type PrecipitationType,
@@ -101,6 +109,15 @@ export interface WeatherPrecipitationState {
 export interface WeatherLightningState {
   readonly frequency: number;
   readonly activity: number;
+  readonly active: boolean;
+  readonly exposureHold: boolean;
+  readonly strikeId: number;
+  readonly strikeType: LightningStrikeType | null;
+  readonly envelope: number;
+  readonly fogFlashRgb: Vec3Tuple;
+  readonly skyFlash: number;
+  readonly activeBolt: LightningBoltGeometry | null;
+  readonly lastEvent: LightningEvent | null;
 }
 
 export interface WeatherCoreControls {
@@ -113,6 +130,8 @@ export interface WeatherCoreControls {
   readonly precipitationEnabled: boolean;
   readonly precipitationQuality: PrecipitationQuality;
   readonly surfaceWeatherEnabled: boolean;
+  readonly lightningEnabled: boolean;
+  readonly exposureHoldEnabled: boolean;
   readonly timeSpeed: number;
   // Optional ergonomic core overrides (undefined = follow active/blended preset)
   readonly cloudCoverage?: number;
@@ -126,6 +145,7 @@ export interface WeatherCoreControls {
   readonly precipitationIntensity?: number;
   readonly dropletSize?: number;
   readonly streakLength?: number;
+  readonly lightningFrequency?: number;
 }
 
 export interface WeatherPhysicalOverrides {
@@ -357,8 +377,12 @@ export class WeatherController {
     precipitationEnabled: true,
     precipitationQuality: "balanced",
     surfaceWeatherEnabled: true,
+    lightningEnabled: true,
+    exposureHoldEnabled: true,
     timeSpeed: 0,
   });
+
+  private readonly lightningDirector = new LightningDirector();
 
   private overrides: WeatherPhysicalOverrides | null = null;
   private surfaceState: WeatherSurfaceState = Object.freeze({
@@ -421,6 +445,7 @@ export class WeatherController {
    */
   disableWeatherEffects(): WeatherStateSnapshot {
     this.isEnabled = true;
+    this.lightningDirector.reset();
     this.coreControls = Object.freeze({
       ...this.coreControls,
       cloudsEnabled: false,
@@ -428,6 +453,7 @@ export class WeatherController {
       lightShaftsEnabled: false,
       precipitationEnabled: false,
       surfaceWeatherEnabled: false,
+      lightningEnabled: false,
     });
     this.surfaceState = Object.freeze({
       wetness: 0,
@@ -435,6 +461,53 @@ export class WeatherController {
       snowAccumulation: 0,
     });
     return this.apply();
+  }
+
+  /** Sets deterministic PRNG seed for spontaneous & manual lightning strikes. */
+  setLightningSeed(seed: number): void {
+    this.lightningDirector.setSeed(seed);
+    this.cachedSnapshot = null;
+  }
+
+  /** Supplies main-view camera pose (world meters) so lightning strikes spawn inside the forward cone. */
+  setCameraContext(positionWorld: Vec3Tuple, forwardWorld: Vec3Tuple): void {
+    this.lightningDirector.setCameraContext(positionWorld, forwardWorld);
+  }
+
+  /** Subscribes to pure-data `LightningEvent` notifications (zero audio engine dependency). */
+  onLightning(listener: LightningEventListener): () => void {
+    return this.lightningDirector.onLightning(listener);
+  }
+
+  /** Immediately triggers a deterministic lightning strike and publishes all 4 photometric slots. */
+  triggerLightning(options: LightningTriggerOptions = {}): LightningEvent {
+    const resolved = this.resolveCurrentPreset();
+    const astro = evaluateWeatherAstronomy(this.timeOfDayHours, this.astronomyConfig);
+    const event = this.lightningDirector.trigger({
+      cloudBaseAltitudeM: resolved.clouds.cloudBaseAltitude,
+      cloudThicknessM: resolved.clouds.cloudThickness,
+      daylightFactor: astro.daylightFactor,
+      ...options,
+    });
+    this.isEnabled = true;
+    if (!this.coreControls.lightningEnabled) {
+      this.coreControls = Object.freeze({
+        ...this.coreControls,
+        lightningEnabled: true,
+      });
+    }
+    this.apply();
+    return event;
+  }
+
+  /** Clears any active lightning strike and exposure-hold tail window immediately. */
+  resetLightning(): WeatherStateSnapshot {
+    this.lightningDirector.reset();
+    if (this.isEnabled) {
+      return this.apply();
+    }
+    this.cachedSnapshot = null;
+    return this.snapshot();
   }
 
   setPreset(
@@ -590,6 +663,8 @@ export class WeatherController {
       typeof next.lightShaftsEnabled !== "boolean" ||
       typeof next.precipitationEnabled !== "boolean" ||
       typeof next.surfaceWeatherEnabled !== "boolean" ||
+      typeof next.lightningEnabled !== "boolean" ||
+      typeof next.exposureHoldEnabled !== "boolean" ||
       !(next.cloudQuality === "performance" || next.cloudQuality === "balanced" || next.cloudQuality === "quality") ||
       !(next.fogQuality === "performance" || next.fogQuality === "balanced" || next.fogQuality === "quality") ||
       !(
@@ -615,11 +690,15 @@ export class WeatherController {
       !unitValid(next.windDirectionDeg, -720, 720) ||
       !unitValid(next.precipitationIntensity, 0, 1) ||
       !unitValid(next.dropletSize, 0.4, 2.5) ||
-      !unitValid(next.streakLength, 0.4, 2.5)
+      !unitValid(next.streakLength, 0.4, 2.5) ||
+      !unitValid(next.lightningFrequency, 0, 3)
     ) {
       throw new RangeError("Invalid weather core controls");
     }
     this.isEnabled = true;
+    if (!next.lightningEnabled) {
+      this.lightningDirector.reset();
+    }
     this.coreControls = Object.freeze(next);
     return this.apply();
   }
@@ -636,6 +715,8 @@ export class WeatherController {
       precipitationEnabled: this.coreControls.precipitationEnabled,
       precipitationQuality: this.coreControls.precipitationQuality,
       surfaceWeatherEnabled: this.coreControls.surfaceWeatherEnabled,
+      lightningEnabled: this.coreControls.lightningEnabled,
+      exposureHoldEnabled: this.coreControls.exposureHoldEnabled,
       timeSpeed: this.coreControls.timeSpeed,
     });
     if (this.isEnabled) {
@@ -709,6 +790,15 @@ export class WeatherController {
           : (this.coreControls.precipitationIntensity ?? resolved.precipitation.intensity);
       const windSpeed = this.coreControls.windSpeed ?? resolved.wind.speedMetersPerSecond;
       this.advanceInertia(dtSeconds, effPrecipType, precipIntensity, astro.daylightFactor, windSpeed);
+      const effLightningFrequency = this.coreControls.lightningFrequency ?? resolved.lightning.frequency;
+      this.lightningDirector.update(dtSeconds, {
+        enabled: this.coreControls.lightningEnabled,
+        frequency: effLightningFrequency,
+        activity: resolved.lightning.activity,
+        cloudBaseAltitudeM: resolved.clouds.cloudBaseAltitude,
+        cloudThicknessM: resolved.clouds.cloudThickness,
+        daylightFactor: astro.daylightFactor,
+      });
     }
 
     return this.apply();
@@ -774,22 +864,27 @@ export class WeatherController {
       this.lastSkyScale = skyScale;
     }
 
-    // 3. Celestial (moon + stars)
+    // 3. Celestial (moon + stars + W6 lightning sky/IBL flash; strictly does NOT bump opticalRevision)
+    const lightningState = ctrl.lightningEnabled ? this.lightningDirector.state() : null;
+    const skyFlash = lightningState?.skyFlash ?? 0;
     const celestialRec: Record<string, unknown> = {
       moonDirectionWorld: astro.moonDirectionWorld,
       moonIntensity: astro.moonIntensity,
       starIntensity: astro.starIntensity,
+      lightningSkyFlash: skyFlash,
     };
     if (shallowRecordChanged(this.lastCelestial, celestialRec)) {
       this.environment.setCelestial({
         moonDirectionWorld: astro.moonDirectionWorld,
         moonIntensity: astro.moonIntensity,
         starIntensity: astro.starIntensity,
+        lightningSkyFlash: skyFlash,
       });
       this.lastCelestial = {
         moonDirectionWorld: [...astro.moonDirectionWorld],
         moonIntensity: astro.moonIntensity,
         starIntensity: astro.starIntensity,
+        lightningSkyFlash: skyFlash,
       };
     }
 
@@ -842,6 +937,10 @@ export class WeatherController {
       weatherTileMeters: resolved.clouds.weatherTileMeters,
       absorption: virgaAbsorption,
       wind: [Math.cos(windRad) * windSpeed, Math.sin(windRad) * windSpeed],
+      lightningPosition: lightningState?.cloudLight.position ?? [0, 0, 0],
+      lightningRadius: lightningState?.cloudLight.radius ?? 0,
+      lightningColor: lightningState?.cloudLight.color ?? [0.74, 0.85, 1.0],
+      lightningIntensity: lightningState?.cloudLight.intensity ?? 0,
       ...ov?.clouds,
     };
     const cloudsRec = cloudsPayload as Record<string, unknown>;
@@ -850,6 +949,8 @@ export class WeatherController {
       this.lastClouds = {
         ...cloudsRec,
         wind: cloudsPayload.wind ? [...cloudsPayload.wind] : undefined,
+        lightningPosition: cloudsPayload.lightningPosition ? [...cloudsPayload.lightningPosition] : undefined,
+        lightningColor: cloudsPayload.lightningColor ? [...cloudsPayload.lightningColor] : undefined,
       };
     }
 
@@ -1002,6 +1103,9 @@ export class WeatherController {
     const transitionActive = this.transitionDuration > 0;
     const progress = transitionActive ? clamp(this.transitionElapsed / this.transitionDuration, 0, 1) : 1;
 
+    const lState = this.coreControls.lightningEnabled ? this.lightningDirector.state() : null;
+    const effLightningFrequency = this.coreControls.lightningFrequency ?? resolved.lightning.frequency;
+
     return Object.freeze({
       enabled: this.isEnabled,
       revision: this.revision,
@@ -1016,8 +1120,17 @@ export class WeatherController {
         streakLength: this.coreControls.streakLength ?? 1.0,
       }),
       lightning: Object.freeze({
-        frequency: resolved.lightning.frequency,
+        frequency: effLightningFrequency,
         activity: resolved.lightning.activity,
+        active: lState?.active ?? false,
+        exposureHold: lState?.exposureHold ?? false,
+        strikeId: lState?.strikeId ?? 0,
+        strikeType: lState?.strikeType ?? null,
+        envelope: lState?.envelope ?? 0,
+        fogFlashRgb: lState?.fogFlashRgb ?? Object.freeze([0, 0, 0] as const),
+        skyFlash: lState?.skyFlash ?? 0,
+        activeBolt: lState?.activeBolt ?? null,
+        lastEvent: lState?.lastEvent ?? null,
       }),
       surface: this.surfaceState,
       surfaceTuning: Object.freeze({

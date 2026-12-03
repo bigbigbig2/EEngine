@@ -94,6 +94,34 @@ export {
 } from "./shaders/native/native_surface_weather.js";
 export { PrecipitationOcclusionPass } from "./render/environment/PrecipitationOcclusionPass.js";
 export { PrecipitationPass } from "./render/environment/PrecipitationPass.js";
+export {
+  LightningDirector,
+  evaluateLightningEnvelope,
+  generateLightningBoltGeometry,
+  LIGHTNING_SPEED_OF_SOUND_MPS,
+  LIGHTNING_EXPOSURE_HOLD_TAIL_SECONDS,
+  LIGHTNING_MIN_DURATION_SECONDS,
+  LIGHTNING_MAX_DURATION_SECONDS,
+  LIGHTNING_MAX_BOLT_SEGMENTS,
+  LIGHTNING_BOLT_SEGMENT_FLOATS,
+  LIGHTNING_BOLT_SEGMENT_BYTES,
+  LIGHTNING_BOLT_MAX_BUFFER_BYTES,
+  type LightningStrikeType,
+  type LightningReturnStrokePeak,
+  type LightningEvent,
+  type LightningEventListener,
+  type LightningTriggerOptions,
+  type LightningBoltGeometry,
+  type LightningCloudLightState,
+  type LightningFrameState,
+  type LightningUpdateConfig,
+} from "./render/environment/LightningDirector.js";
+export {
+  LightningBoltPass,
+  type LightningBoltStageInput,
+  type LightningBoltFrame,
+} from "./render/environment/LightningBoltPass.js";
+export { LIGHTNING_BOLT_UNIFORM_BYTES } from "./shaders/atmosphere/lightning_bolt.js";
 export type {
   WeatherAstronomyConfig,
   WeatherAstronomyOverride,

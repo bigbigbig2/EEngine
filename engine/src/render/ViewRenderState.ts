@@ -3,6 +3,7 @@ import { LightShaftsPass } from "./environment/LightShaftsPass.js";
 import { AtmosphereView } from "./environment/AtmosphereView.js";
 import { PrecipitationOcclusionPass } from "./environment/PrecipitationOcclusionPass.js";
 import { PrecipitationPass } from "./environment/PrecipitationPass.js";
+import { LightningBoltPass } from "./environment/LightningBoltPass.js";
 import { NearestDepthPyramid } from "./depth/NearestDepthPyramid.js";
 import { CloudView } from "./environment/CloudView.js";
 import { NativeTransparency } from "./surface/NativeTransparency.js";
@@ -52,6 +53,7 @@ export class ViewRenderState {
   readonly atmosphereView: AtmosphereView;
   readonly precipitationOcclusion: PrecipitationOcclusionPass;
   readonly precipitation: PrecipitationPass;
+  readonly lightningBolt: LightningBoltPass;
   readonly lighting: FinalPixelLightingPublication;
   readonly localLights: LocalLightWorkGenerator;
   reflection: SssrRuntime | null = null;
@@ -122,6 +124,7 @@ export class ViewRenderState {
     this.atmosphereView = new AtmosphereView(device);
     this.precipitationOcclusion = new PrecipitationOcclusionPass(graphics);
     this.precipitation = new PrecipitationPass(device, graphics.resource_accounting);
+    this.lightningBolt = new LightningBoltPass(device, graphics.resource_accounting);
     this.lighting = new FinalPixelLightingPublication(device, graphics);
     this.localLights = new LocalLightWorkGenerator(device, deviceEpoch, graphics, programs?.localLights);
     this.targets.initializeDepth(graphics.textures, 1, 1);
@@ -136,6 +139,7 @@ export class ViewRenderState {
     this.ao.invalidate();
     this.precipitationOcclusion.invalidate();
     this.precipitation.invalidate();
+    this.lightningBolt.invalidate();
   }
 
   trackOutput(texture: GPUTexture): void {
@@ -183,6 +187,7 @@ export class ViewRenderState {
     this.atmosphereView.destroy();
     this.precipitationOcclusion.destroy();
     this.precipitation.destroy();
+    this.lightningBolt.destroy();
     this.exposure.destroy();
     this.lighting.destroy();
     this.localLights.destroy();

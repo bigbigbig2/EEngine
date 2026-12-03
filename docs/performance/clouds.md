@@ -6,8 +6,14 @@ verifies:
     - docs/VALIDATION.md
     - validation/labs/architecture-reconstruction/run.mjs
     - engine/src/render/environment/CloudView.ts
+    - engine/src/render/environment/PrecipitationOcclusionPass.ts
+    - engine/src/render/environment/PrecipitationPass.ts
+    - engine/src/render/environment/LightningBoltPass.ts
     - engine/tests/oracle/volumetric-clouds-w3-gpu.mjs
     - engine/tests/oracle/weather-cycle-w4-gpu.mjs
+    - engine/tests/oracle/precipitation-w5-gpu.mjs
+    - engine/tests/oracle/surface-weather-w7-gpu.mjs
+    - engine/tests/oracle/lightning-w6-gpu.mjs
 ---
 
 # 体积云实测
@@ -48,6 +54,20 @@ verifies:
 | **Phase 1 联合总真 GPU 耗时（中位）** | **`1.0292 ms`（预算红线 `≤ 3.0 ms`）** |
 
 - 同步验证 `Scene.weather` 稳态 `opticalRevision` 增量 = **`0`**（0 次无谓 4-LUT 重建）、`disableWeatherEffects()` 显存严格归零（`0 B`），以及 `sky-weather-showcase` 1080p 真实 `GpuRadiometryPass` 24h 自动曝光全 5 态 **137–144 FPS**。
+
+## 3.3 Phase 2 / 3（W5 降水 + W7 地表天气 + W6 雷暴闪电）1080p 真 GPU Timestamp 与显存总账（2026-12-03，NVIDIA Turing，Chrome 158）
+
+数据来自串行真 GPU Oracle：`precipitation-w5`（`.local/validation/dynamic-sky-weather/w5/precipitation-w5.json`）、`surface-weather-w7`（`.local/validation/dynamic-sky-weather/w7/surface-weather-w7.json`）与 `lightning-w6`（`.local/validation/dynamic-sky-weather/w6/lightning-w6.json`）。所有模块均在关闭/静默时按 Anchor A5 严格归零（`0 Pass / 0 B`）。
+
+| 模块 / Pass（1920×1080 `balanced`） | 稳态 / 静默真 GPU | 激活真 GPU（中位数） | 预算红线 | 激活显存 | 静默 / 关闭显存（A5） |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **W5 · `PrecipitationOcclusionMap`**（`512² depth32float` + `512 KiB u16` 打包） | **`0.0000 ms`**（0 Pass） | **`0.0209 ms`**（移动 > 8 m 增量重绘） | `≤ 0.25 ms` | `1.50 MiB` | **`0 B`** |
+| **W5 · `PrecipitationPass`**（Post-FSR3 `1.0x` 32k 粒子 + 融合双层帘） | `0.0000 ms`（0 Pass） | **`0.1630 ms`** | `≤ 0.55 ms` | `1.13 MiB` | **`0 B`** |
+| **W7 · `NativeSurface` 地表响应**（0 PSO 膨胀 / `+0` 采样纹理） | **`≤ 0.0000 ms`**（干地早退） | 满水洼涟漪 **`+0.0909 ms`** / 积雪 **`+0.0371 ms`** | 干 `≤ 0.03 ms` / 活 `≤ 0.15 ms` | 复用 W5 遮挡图（`+0 B`） | **`0 B`** |
+| **W6 · `LightningBoltPass`**（Post-FSR3 `1.0x` 分叉电弧 + Reverse-Z 遮挡） | **`0.0000 ms`**（0 Pass） | **`0.0092 ms`**（p95 `0.0102 ms`） | `≤ 0.15 ms` | **`16.1 KiB`**（`16,512 B` < `64 KiB`） | **`0 B`** |
+| **W6 · `GpuRadiometryPass` A7 防黑屏**（复用 `metering.z`，`+0 B` ABI） | `0.0000 ms` 额外开销 | 400 ms 强闪后 1–10 帧曝光跌幅 **`0.00%`**（对照组 **`58.60%`**） | `< 2.0%` | `0 B` | **`0 B`** |
+
+- **全气象联合总账（1920×1080 `balanced` 暴雨雷暴全开峰值）**：Phase 1 大气/云/雾/光束（含 `64³` 清晰度精修后）+ Phase 2/3 稳态降水 + 满水洼涟漪 + 瞬态云地分叉闪电全栈显存约 `55.0 MiB`（`disableWeatherEffects()` 一键严格归 **`0 B`**），Post-FSR3 全分辨率降水 + 闪电总耗时 **`0.1722 ms`**，W7 零 PSO 膨胀且 `sky-weather-showcase` 1080p 实景稳定满帧运行、0 WebGPU 错误。
 
 ---
 

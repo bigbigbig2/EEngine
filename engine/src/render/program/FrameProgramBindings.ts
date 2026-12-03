@@ -83,6 +83,8 @@ export type SceneFrameBindings = Readonly<{
   precipitationOcclusionOwner?: import("../environment/PrecipitationOcclusionPass.js").PrecipitationOcclusionPass;
   precipitation?: import("../environment/PrecipitationPass.js").PrecipitationFrame | null;
   precipitationOwner?: import("../environment/PrecipitationPass.js").PrecipitationPass;
+  lightningBolt?: import("../environment/LightningBoltPass.js").LightningBoltFrame | null;
+  lightningBoltOwner?: import("../environment/LightningBoltPass.js").LightningBoltPass;
   environmentSnapshot?: Omit<import("../environment/PhysicalEnvironmentState.js").PhysicalEnvironmentSnapshot, "generation">;
   clouds?: import("../environment/CloudView.js").CloudView;
   /** Persistent VSM owner; null is valid for the explicit shadow-disabled profile. */
@@ -370,5 +372,8 @@ export function assertFrameProgramBindings(plan: FrameProgram, bindings: FramePr
   }
   if (request.precipitation && (!bindings.precipitation || !bindings.precipitationOwner)) {
     throw new Error("Frame Program precipitation producer is missing");
+  }
+  if (request.lightningBolt && (!bindings.lightningBolt || !bindings.lightningBoltOwner)) {
+    throw new Error("Frame Program lightning bolt producer is missing");
   }
 }

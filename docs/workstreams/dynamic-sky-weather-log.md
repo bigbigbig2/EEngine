@@ -231,3 +231,25 @@ verifies:
 - **未跑项及原因**：
   - 按 `AGENTS.md` 第 6 条未运行全库测试（`npm test` / `test:node` / `check:unit`）；
   - 停在 `W7` 出口等待用户目视复检并授权开工 **W6**（四位一体雷暴闪电与 `GpuRadiometryPass` 自动曝光防黑屏）。
+
+
+### 2026-12-03 · W6 完成：四位一体雷暴闪电与 `GpuRadiometryPass` 自动曝光防黑屏（全工作线 W1–W7 闭合）
+
+- **范围与实现**：
+  - **确定性闪电调度与分叉电弧几何**（新建 `engine/src/render/environment/LightningDirector.ts`）：由 `WeatherController` 直接持有（零 GPU/音频引擎依赖）；实现确定性 `mulberry32` 种子泊松到达过程、1–3 峰物理回击闪烁包络（`150–400 ms` 有限非负并严格归零）+ `250 ms` 闪后曝光保护尾窗、`sheet`（~65% 积雨云内闪）与 `cloud-to-ground`（~35% 相机前向视锥 `300–4500 m` 64 段中点位移主干 + 3 级向下偏置毛细分叉、硬上限 512 段 / `16 KiB`）双模式，以及纯数据 `LightningEvent`（含 `thunderDelaySeconds = distance / 343.0`）；同步结合 `astro.daylightFactor` 校准夜/昼四通道光度。
+  - **Post-FSR3 `1.0x` 全分辨率分叉电弧 Pass 与 A5 零静默开销**（新建 `engine/src/shaders/atmosphere/lightning_bolt.ts`、`engine/src/render/environment/LightningBoltPass.ts`，注册 `NativeScopeCatalog` scope `331`，接入 `ViewRenderState`、`FrameProgram` / `FrameProgramBindings` / `FrameProgramLowering`、`RendererCore`、`EmptySceneFrame`、`index.ts`）：排布在 `precipitation` 之后、`radiometry` 与 `bloom` 之前，以加性 HDR（线性 Rec.709→Rec.2020 × `pre_exposure[0]`）in-place 渲染至 `reconstructedRadiance`（`loadOp: "load"`），自然驱动 `BloomPass` 辉光与可选 Takram 镜头光晕；圆帽连接处采用精确 `0.5 + 0.5` 权重避免折点亮斑，以 2×2 保守 Reverse-Z 场景深度软遮挡使电弧自然穿过建筑/山体后方；静默期与云内闪期严格 **0 Pass / 0 B**，仅在云地闪激活期瞬态分配 `16,512 B`（`16.1 KiB` < `64 KiB`）并在脉冲结束后经 `release(fence)` 立即销毁归零。
+  - **四位一体已有槽位零 ABI 改动激活与 A7 防黑屏曝光冻结**（`WeatherController.ts`、`GpuRadiometryPass.ts`、`RendererCore.ts`、`examples/modules/sky-weather-showcase/{panel, main}.ts`）：零布局改动直接写入 `CloudResources` 云内点光槽、`FogView`/`height_fog` `lightningFlash` 槽与 `PhysicalEnvironmentState` `celestial.lightningSkyFlash` 槽（不递增 `opticalRevision`，严守 A1）；复用 `GpuRadiometryPass` 现有 `112 B` `Settings.metering.z`（0 字节 ABI 增长），在 `reduce_main` 中当 `metering.z > 0.5 && target_log > previous.adapted_log` 时将 `speed` 置 `0.0` 冻结向上适应同时保留向下适应；`sky-weather-showcase` 新增「雷暴闪电与曝光保护 (W6)」面板组（开关、频率、A7 防黑屏开关、云内闪/云地闪即时触发按钮）及 `Lightning Bolt` 显存读数。
+- **关键决策与实测捕获修复**：
+  - **捕获并修复 EEngine `Camera` 前向向量符号**：首轮 1080p 实景截屏发现云地闪虽分配了 `16.1 KiB` 但画面内不可见，查验 `Camera.ts:80-87`（节点相机沿 `+Z` 朝向并在 `viewMatrix` 中取反 X/Z 行）确认 `-wm[8..10]` 指向相机正后方 180°。改为直接由 `camera.viewMatrix` 第 2 行取反 `[-vm[2], -vm[6], -vm[10]]` 传入 `setCameraContext`，并在 `lightning-w6` Oracle 增加相机相对触发前向视锥断言永久防回归；
+  - **捕获并重校准夜间高曝光（`~9.45x`）下四通道闪光白屏过曝**：首轮 1080p 截图因采用白昼量级闪光参数，在夜间自动曝光 `9.45x` 下将全屏天空/雾推入白爆并掩盖分叉电弧；按 `daylightFactor` 分段校准云内点光半径（`1.7–2.9 km`）与夜/昼能量并收紧电弧主干宽度与电晕包络后，实现暗靛蓝雷暴夜空下局部积雨云爆发电光、锐利 3 级分叉电弧穿凉亭柱廊遮挡与水洼冷蓝反光并存的电影级质感；
+  - **捕获并修正面板布局键名路由**：`examples/shared/panel-layout.ts` 会把含 `exposure` 子串的控件键自动路由至「画面输出 / 曝光」，将展示面板 UI 键名改为 `lightningAntiBlackout`（保持引擎 API `exposureHoldEnabled` 不变）后，全部 5 项 W6 控件完整呈现在 W6 折叠组内。
+- **已跑验证与数据（`.local/validation/dynamic-sky-weather/w6/`）**：
+  - 构建、类型、文档与风格：`npm --prefix engine run build:test`、`tsc --noEmit`（`engine` & `examples`）、`node tools/check-docs.mjs` 全绿；W6 新增/修改核心文件 `style-guard` **0 新增告警**；
+  - 点名合同单测（8 文件，58/58 通过）：`lightning-w6.test.mjs`、`weather-controller-w4.test.mjs`、`frame-program.test.mjs`、`precipitation-w5.test.mjs`、`surface-weather-w7.test.mjs`、`physical-environment.test.mjs`、`fog-w2.test.mjs`、`weather-m3.test.mjs`；
+  - 串行真 GPU Oracle（**8/8 全部 PASSED**，0 WebGPU 错误，NVIDIA Turing + Chrome 158）：
+    - `lightning-w6`：四位一体联动（云亮度 `0.0170 → 0.5701`、雾亮度 `0.0308 → 0.1976`、`opticalRevision` 增量 `0`、前景不透明墙遮挡区 `wallDuringBoltBrightPixels = 0` / `maxLuma = 0.0154` 而墙顶开阔天空电弧 `maxLuma = 1.0000` / `39,724` 亮像素、相机相对前向视锥校验通过）；**A7 防黑屏对照硬门**：400 ms 高亮脉冲下开启保护闪后 1–10 帧曝光跌幅 **`0.0000%`**（`11.9263 → 11.9263`），对照组关闭保护跌至 `4.9379`（跌幅 **`58.60%`**）；1080p 真实 `GPUQuerySet("timestamp")` 激活电弧中位 **`0.0092 ms`**（p95 **`0.0102 ms`** ≤ `0.15 ms`），静默期与闪后严格 **`0 Pass / 0 B`**（激活 `16,512 B`）；
+    - 回归套件：`weather-cycle-w4`、`sky-radiometry`、`volumetric-clouds-w3`、`volumetric-fog-w2`、`precipitation-w5`、`surface-weather-w7`、`multi-view` 全部 PASSED（0 GPU 错误）；
+  - 1080p 雷暴夜视觉验收（0 控制台/GPU 错，`.local/validation/dynamic-sky-weather/w6/01–06*.png`）：静默雷暴夜基线（`0 B`）→ 云内蓝紫积雨云闪光（`0 B`）→ 广场水洼云地分叉电弧（`16.1 KiB`）→ 地平线云海 3 级分叉电弧（精准遮挡于凉亭屋顶/立柱/球体后）→ 闪后稳态帧曝光仅 `9.440 → 9.426`（`0.15%` 无黑屏且显存归 `0 B`）→ 展开 W6 面板全控件与 A5 全关 `0 B` 验证。
+- **未跑项及原因**：
+  - 按 `AGENTS.md` 第 6 条未运行全库测试（`npm test` / `test:node` / `check:unit`）；
+  - 动态天空、体积云雾与全气象系统（W1–W7）已全部闭合，待用户审阅 W6 提交与截图后决定是否推送远端。

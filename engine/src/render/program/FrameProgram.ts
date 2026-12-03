@@ -70,6 +70,7 @@ export type FrameProgramStage =
   | "fsr3"
   | "temporal-bypass"
   | "precipitation"
+  | "lightning-bolt"
   | "radiometry"
   | "bloom"
   | "debug-view"
@@ -134,6 +135,7 @@ export type FrameProgramRequest = FrameProgramBase &
         lightShafts?: boolean;
         precipitationOcclusion?: boolean;
         precipitation?: boolean;
+        lightningBolt?: boolean;
         environmentSource: EnvironmentSource;
         /** Perf-host diagnostic: keep the semantic reconstruction edge but bypass FSR3 passes. */
         fsr3Enabled?: boolean;
@@ -835,7 +837,7 @@ function normalizeRequest(request: FrameProgramRequest): FrameProgramRequest {
   const debugView = request.debugView ?? RenderDebugViewValue.None;
   if (request.bootstrapShading && (request.environmentSource !== "physical" || request.hasTransparency ||
       request.globalIllumination !== undefined || request.clouds || request.fog ||
-      request.precipitationOcclusion || request.precipitation ||
+      request.precipitationOcclusion || request.precipitation || request.lightningBolt ||
       reflectionProfile !== "off" || aoProfile !== "off" ||
       (shadowProfile !== "off" && shadowProfile !== "shadow-disabled"))) {
     throw new Error("Bootstrap Frame Program requires the opaque clear-sky startup profile");
@@ -897,6 +899,7 @@ function structuralKey(request: FrameProgramRequest): string {
     !!request.lightShafts,
     !!request.precipitationOcclusion,
     !!request.precipitation,
+    !!request.lightningBolt,
     request.environmentSource,
     request.fsr3Enabled !== false,
     request.bloomEnabled !== false,
@@ -1262,6 +1265,9 @@ function createProgram(request: FrameProgramRequest, key: string): FrameProgram 
     policy === "bypass" ? "temporal-bypass" : policy === "native" ? "native-taa" : "fsr3",
     ...(request.precipitation && request.debugView !== RenderDebugViewValue.AmbientOcclusionTemporal
       ? ["precipitation" as const]
+      : []),
+    ...(request.lightningBolt && request.debugView !== RenderDebugViewValue.AmbientOcclusionTemporal
+      ? ["lightning-bolt" as const]
       : []),
     "radiometry",
     ...(bloomStageActive ? ["bloom" as const] : []),
