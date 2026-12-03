@@ -259,8 +259,10 @@ flowchart LR
 - **A6（一次切换、无双轨桥）**：每个模块验收切换后立即删除被取代的旧类、旧资产与旧 shader 路径，不保留新旧切换开关。
 - **A7（闪电曝光隔离）**：闪电瞬时闪光必须与 `GpuRadiometryPass` 的 `exposureHold` 信号联动，禁止 150–400 ms 的极亮闪光污染自动曝光直方图造成随后黑屏。
 - **A8（W7 零 PSO 膨胀 & W5 不依赖 GI）**：`SurfaceWeather` 禁止为干/湿/雪增加 `NativeSurface` PSO 变体（复用现有 `@group(1) @binding(12)` 与 1 个 `OcclusionMap` 纹理槽，关闭时绑 `1×1` 占位纹理并用动态 uniform 跳过），避免恶化材质冷编译墙；`PrecipitationOcclusionMap` 走独立低频顶视正交 VG 深度 Pass，绝不依赖默认关闭的 GI。
-- **A9（忠实移植、WebGPU 等价替代与「高画质 × 高性能」四层权衡纪律）**：
-  1. **第一层 · 核心骨架必须忠实移植/完整复现（防偷懒缩水）**：决定画质上限与稳定性的核心算法、架构与 GPU 调度（Hillaire 4-LUT、HG-Draine、3 阶多散射、时域 Froxel、4 通道噪声、空跳状态机、双边重建、曝光保护等）**必须先核读成熟上游一手实现（不限 HLSL/GLSL/C++）再跨语言移植到 WebGPU 2026 WGSL/TS**；许可兼容源固定 commit SHA 并入账 [来源账本](../porting/renderer.md)，受限商业源遵守许可不抄代码但完整复现全部必要阶段与物理方程并过独立数值对照，禁止拍脑袋写土法简化版。
+- **A9（AAA 前沿标准、忠实移植/原生重写与「高画质 × 高性能」四层权衡纪律）**：
+  1. **第一层 · 核心骨架必须对标顶尖 AAA / 学术前沿（严禁拍脑袋简版，亦严禁降级为低质玩具 MIT Demo）**：决定画质上限与稳定性的核心算法、架构与 GPU 调度分两条合规主路并行——
+     - **路径 A（AAA 级开源兼容源）**：当领域存在真正达到 AAA 水准的 MIT/Apache 成熟上游（如 Hillaire 4-LUT、WickedEngine 体积云、Godot Froxel、Takram 时域重建等），固定 commit SHA 逐阶段跨语言忠实移植到 WebGPU 2026 WGSL/TS，并入账 [来源账本](../porting/renderer.md)；
+     - **路径 B（顶尖 AAA 商业方案 & SIGGRAPH/GDC/HPG 前沿论文原生重写）**：当领域缺乏 AAA 级开源 MIT 实现（如影视级 GPU 降水光学雨丝/雪花/溅射与地表水膜/涟漪/垂直水痕/粉雪微闪点）时，**严禁退而采用画质低劣的玩具/独立开源 Demo，更不得以此自我设限**；必须直接研读顶尖 AAA 引擎公开方案（UE5、Frostbite、RDR2、God of War: Ragnarök、Driveclub、The Last of Us、Watch Dogs）与 SIGGRAPH/GDC/HPG 经典论文，在不粘贴闭源代码的合规前提下，用原生 WebGPU WGSL/TS **完整复现其全部光学模型、数学方程与工程架构**，并经独立数值与真 GPU 观感验收。
   2. **第二层 · WebGPU 能力对齐与语义等价实现**：对照 [WebGPU 2026 能力合同](../WEBGPU.md) 与真实 `device.features/limits` 启用可用能力；上游依赖但 WebGPU 尚不支持的特性（bindless、64 位原子、mesh shader、固定 wave 宽度、单资源并发读写等）必须改用**语义与画质等价**的 WebGPU 实现（显式 bind group、LDS 规约、双缓冲/Pass 拆分），不得借口平台限制直接砍阶段。
   3. **第三层 · 鼓励「视觉近无损 / 高性价比」AAA 性能换取（自主执行）**：追求极致性能同样是一等目标。在通过客观对照（光学误差带 + 截图观感 + 闪烁/条纹/黑块指标不掉档）的前提下，**允许并鼓励卡内自主实施 AAA 级高性能近似与工程优化**，包括：频率/空间分层（粗到细空跳、远景按像素足迹平滑退场高频细节、太阳自阴影光步进免高频侵蚀、低频/增量更新 BSM/IBL/`OcclusionMap`）、解析替代数值积分（2D 卷云、300 m 外解析双层指数高度雾、HG-Draine 解析相函数）、以及硬件亲和优化（经精度审计的 `shader-f16`、LDS 预取、带宽合并）。
   4. **第四层 · 有感知代价的权衡走「显式分档 + 数据盈亏」，禁止暗中阉割**：若某项性能换取确实带来肉眼可感知差异（如 `1/4` vs `1/2` 云网格、Froxel `128×72×64` vs `160×90×64`、降水 32k vs 64k），**不得静默砍效果凑帧时**，必须拿出「省下的 ms/MiB vs 画质变化」实测数据并沉淀为**显式质量档位（`performance` / `balanced` / `quality`）**，让默认档稳守「1080p 高帧率 + AAA 观感甜点区」；凡为省微小帧时却导致脏灰、闪烁、鬼影、光柱断裂的劣化方案直接否决；唯有默认档穷尽上述手段仍无法兼顾帧时预算与 AAA 观感底线时，才停问附对比证据由用户裁决。
@@ -681,6 +683,46 @@ Scene.weather (storm 预设 / lightning { frequency, activity })
 
 ---
 
+## 4E. 联合深度重构详细设计：W5-R + W7-R（AAA 影视级降水与地表天气）
+
+> **重构动因**：初版 W5/W7 虽跑通了防室内遮挡图、零 PSO 膨胀与 GPU 耗时闭环，但实景审图（`.local/validation/dynamic-sky-weather/{precip-audit,w7-audit}/`）暴露出 11 项典型手写简版视觉短板：Post-FSR3 无 MSAA 下 `0.625 px` 细雨丝严重断线虚化、32 段粗圆柱大风斜切出撕裂 V 形折纸三角、单一 `36×22×36 m` 盒子导致近景粒子稀疏、雪花呈 2×2 静态白点/短横线且缺乏 3D 旋流、雨滴 1 帧即过地面窗口导致溅射几乎不可见、降水完全缺少 VSM/BSM 场景阴影受光、地表涟漪高达 40–60 cm 宛如橡胶环、缺少水洼毛细浸润暗边与垂直墙柱下行雨痕、粉雪粗糙度过低（`0.48`）呈塑料湿冰反光、以及雪晶闪点错用视线点积而非太阳半程向量 `H`。按更新后的 **锚点 A9（路径 B）**，以原生 WebGPU WGSL/TS 完整复现 AAA 影视级光学与物理模型，并严守 A5/A8 与既有真 GPU 性能红线。
+
+### 4E.1 `W5-R`：AAA 影视级 GPU 降水架构（Garg & Nayar + Driveclub / Frostbite / GoW）
+
+1. **按需 GPU 烘焙光学图集（严守 A5：关闭 `0 B`，开启总计 `< 0.5 MiB`）**：
+   - `rain_streak_atlas`（`256×256` RGBA8 / 8 列变体）：依据 Garg & Nayar (SIGGRAPH 2006) 振荡雨滴光路模型在 GPU Compute 烘焙——每条雨丝具备物理折射暗边轮廓、沿运动方向起伏的振荡内部高光核、双瓣折射/前向散射响应与柔和端头淡出；
+   - `snowflake_bokeh_atlas`（`256×256` RGBA8 / 2×2 变体）：模拟 *God of War / RDR2* 多叶有机绒絮与景深光学散景（soft hexagonal/organic cotton core + translucent edge），彻底替代 2×2 静态死点；
+   - `curtain_sheet_tex`（`512×512` RGBA8 双通道无缝可平铺）：GPU Compute 烘焙高频各向异性雨丝幕布与多尺度柔絮风雪幕布，彻底替代粗糙 2D 值噪声 `curtain_periodic_noise_pow2`。
+2. **能量守恒解析宽片抗锯齿雨丝（根治 Post-FSR3 0-MSAA 断线）**：
+   - 取消 `0.625 px` 亚像素超细片元，将屏幕空间雨丝半宽下限提升至 **`>= 2.0 px`**（整片 `>= 4.0 px`），通过物理实际线宽与渲染宽度的比值 `energy_conservation = clamp(phys_w_px / render_w_px, 0.14, 1.0)` 对透明度做精确能量守恒缩放，结合光栅化平滑解析轮廓 + 图集调制，实现斜向雨丝丝滑连续、零虚线锯齿。
+3. **3 层嵌套相机环绕环形体积（同预算 4–6× 感知密度）**：
+   - 将单一 `36×22×36 m` 盒子拆为 3 层同心嵌套环形体积（Near `0.4–7.5 m` 高密英雄雨滴/近景散景大雪花、Mid `6.5–17 m` 核心中景层、Far `15–32 m` 景深层次层），保持 `16k / 32k / 64k` 同粒子总数与 `<= 0.55 ms` GPU 预算，近景空间密度直接提升 4–6 倍。
+4. **高细分无缝双层风斜远景雨/雪帘（彻底根治 V 形折纸三角）**：
+   - 将远景帘网格提升至 **64 段周向 × 4 段垂向**，严格限制顶部风斜剪切角并加入柱顶/地平线平滑淡出，采样 GPU 烘焙 `curtain_sheet_tex` 叠加双速阵风卷动与云底暗化，消除一切多边形棱角与壁纸涂抹感。
+5. **解耦持久地面溅射水冠池**：
+   - 为每粒子维护独立持久溅射状态（碰撞 `PrecipitationOcclusionMap` 瞬间锁定 `(hit_x, blocker_y, hit_z)` 与 `0.24–0.38 s` 独立生命周期），不再受雨滴下坠速度跨越检测窗限制；粒子撞地后持续渲染展开水冠 + 飞溅微珠 + 接触微雾，同时原粒子立即于上方重生无缝循环。
+6. **3D Curl Noise 真实旋流飘雪与真实 3D 场景阴影受光**：
+   - 用解析 3D 无散度 Curl 湍流场驱动雪花翻滚飘荡，采用重尾对数正态尺度分布（大绒絮近景 + 细腻中远景）与柔和速度拉伸；
+   - 接入世界主光云影（**Cloud BSM** 软阴影）与高度感知方向遮蔽（屋檐侧影 / 地平线遮光），使阴影与开阔阳光下的雨雪亮度层次自然融入 3D 空间，不再像贴在镜头前的均匀白滤镜。
+
+### 4E.2 `W7-R`：AAA 影视级地表天气响应（Lagarde *Water Drop 2b/3b* + GoW / Bowles / Deliot-Belcour）
+
+1. **严守 A8（0 新增 `NativeSurface` PSO、0 额外 G-Buffer、`+0` 采样纹理、零外部 ABI 变更）**：
+   - 继续固定复用 Group 1 `@binding(23)` `SurfaceWeatherUniform`（严守既有 `64 B` ABI 零增长，太阳方向直接复用 `NativeSurface` 已有的 `native_physical_sun.sun_direction_world`）与 `@binding(24)` `512 KiB u16` 打包遮挡缓冲；干态早退仍严格 **≤ 0.03 ms**，激活增量 **≤ 0.15 ms** @ 1080p。
+2. **Lagarde 双瓣 Clear Coat 湿润与毛细浸润深暗边**：
+   - 复用 `NativeSurface` 内置的 `material.coatFactor / coatRoughness / coatNormal`（直通现有 SSSR `base-coat` 路由）：在多孔潮湿表面叠加物理 Clear Coat 水膜（`coatRoughness ≈ 0.04–0.08`），保留底层材质法线/微观粗糙细节的同时呈现自然水膜光泽；水洼内部平滑压低 `material.roughness → 0.04` 保持强 SSSR 镜面倒影，并在水洼边界外缘叠加 Lagarde **毛细吸水深暗边缘（damp capillary rim）**，消除贴纸感硬水潭。
+3. **8–16 cm 真实尺度 4 层错相涟漪 + 风吹水洼微纹**：
+   - 彻底废弃 40–60 cm 巨型橡胶环，重构为 Lagarde 4 层时间错相紧支同心雨滴涟漪（单元尺度 `0.12–0.18 m`，细锐水波峰 + 柔和法线倾角），并叠加沿 `GlobalWindField` 风向双层滚动的高频水洼风纹，近景细节逼真、`> 28 m` 按距离足迹平滑退场防闪烁。
+4. **垂直墙柱下行雨痕（Rivulets / Dripping Streaks）与屋檐抖动羽化**：
+   - 在暴露于雨中的陡坡/垂直立面（`abs(normal.y) < 0.55`、`roof_exposure > 0`）沿世界 `-Y` 方向叠加多尺度周期性下行湿润水痕（深暗水路 + 细亮水珠拖尾法线/高光），凉亭立柱与 Sponza 柱廊墙面立现真实雨中湿润质感，室内严格保持 `0`；
+   - 在 `512²` 屋顶遮挡采样引入亚纹素世界空间抖动羽化（同时保证纯室内 `raw_exposure == 0` 严格保持 `0.0`，不漏雨雪）。
+5. **AAA 高粗糙粉雪、风蚀雪脊（Sastrugi）与太阳半程向量 `H` 抗锯齿雪晶闪点**：
+   - 彻底根治 `roughness = 0.48` 远景湿冰塑料反光：粉雪反照率采用冷蓝阴影次表面包绕 + 暖象牙向阳柔光，粉雪粗糙度提升至 **`0.78–0.88`**，在球体与台沿顶部形成更蓬松的积雪软垫；
+   - 引入沿风向拉伸的多尺度 **sastrugi 风蚀雪脊法线 + 细腻粒雪微法线**；
+   - 依据 Huw Bowles (SIGGRAPH 2015) 与 Deliot & Belcour (HPG 2023) 重写冰晶微闪点：严格基于 **太阳半程向量 `H = normalize(L_sun + V)`** 驱动双尺度 3D 抖动微平面格点，并采用相机距离像素足迹 LOD 衰减（适配 Compute Shader 无 `fwidth` 限制），随视角与阳光呈现锐利闪烁的钻石雪晶且远景零噪点抖动。
+
+---
+
 ## 5. 模块依赖、进入条件与实施拓扑（Phase 1 – Phase 3）
 
 ```text
@@ -757,19 +799,21 @@ Phase 2 & 3 (极端天气与地表响应 — 详细设计已定稿, 推荐顺序
 
 ---
 
-## 8. 来源、忠实移植策略与许可映射
+## 8. 来源、AAA 架构对标与许可映射
 
-所有正式采用或纳入架构设计的来源同步维护至 [来源账本](../porting/renderer.md)。严格落实 **锚点 A9**：W1–W3 核心骨架**全部固定许可兼容的 MIT 一手开源仓库与 commit SHA，逐阶段忠实移植到 WebGPU 2026 WGSL/TS**；商业引擎/AAA 论文仅用于公开物理方程补强（绝不拷贝商业代码），所有关键数值与观感必须过独立参考对照 oracle：
+所有正式采用或纳入架构设计的来源同步维护至 [来源账本](../porting/renderer.md)。严格落实 **锚点 A9**：存在 AAA 级 MIT 开源实现时固定 commit SHA 忠实移植（W1-R–W3-R）；缺乏 AAA 级开源实现的领域（W5-R / W7-R）不向低质玩具 Demo 妥协，直接研读顶尖 AAA 引擎公开技术与 SIGGRAPH/GDC/HPG 论文并以原生 WebGPU WGSL/TS 完整重写复现（绝不复制闭源代码），且全部过真 GPU 数值与 1080p 视觉验收：
 
 | 上游来源 / 固定 Revision / License | 源参考文件与关键核 | 本地映射 Owner | 采用性质与合规边界 |
 | --- | --- | --- | --- |
 | [sebh/UnrealEngineSkyAtmosphere](https://github.com/sebh/UnrealEngineSkyAtmosphere/tree/183ead5bdacc701b3b626347a680a2f3cd3d4fbd)<br>`183ead5bdacc701b3b626347a680a2f3cd3d4fbd` · `MIT` | `Resources/{SkyAtmosphereCommon, RenderSkyCommon, RenderSkyRayMarching}.hlsl`（Hillaire EGSR 2020 4-LUT 完整数学核） | W1 / W1-R `AtmosphereLutResources`、`AtmosphereView`、`shaders/atmosphere/*` | **已固定并忠实移植**（随包 LICENSE 与 `source.json` 在 `engine/src/render/assets/atmosphere/`）。W1-R 补齐真物理双光源月夜 LUT 积分与精确平方 Aerial 切片映射。 |
-| [godotengine/godot](https://github.com/godotengine/godot/tree/40be60ed71f431c4907e4e3f82607fd2d62f4387)<br>`40be60ed71f431c4907e4e3f82607fd2d62f4387` · `MIT` | `servers/rendering/renderer_rd/shaders/environment/{volumetric_fog, volumetric_fog_process}.glsl`（Froxel 注入、条件抖动、3D 分离滤波、防 NaN 重投影与 Z 积分） | W2-R `FogView`、`shaders/atmosphere/volumetric_fog.ts` | **W2-R 拟忠实移植主核**（验收闭合后随包落盘 `LICENSE` / `source.json` 并入账 `porting/renderer.md`）。同步结合现役 VSM、BSM、空间裁剪局部灯与 HG-Draine 相函数。 |
-| [turanszkij/WickedEngine](https://github.com/turanszkij/WickedEngine/tree/accaa68f838f95ec4b381f877cc86fcee9f4b60b)<br>`accaa68f838f95ec4b381f877cc86fcee9f4b60b` · `MIT` | `WickedEngine/shaders/{volumetricCloudsHF.hlsli, volumetricCloud_{shapenoise,detailnoise,curlnoise,weathermap,render,reproject,shadow_render}CS.hlsl, volumetricCloud_upsamplePS.hlsl, fogHF.hlsli, lightShaftsCS.hlsl, skyHF.hlsli}` | W1-R 天空衔接、W2-R 解析高度雾与远景太阳光束、W3-R 全套体积云管线（`CloudResources`/`CloudView`/`clouds.ts`/`cloud_noise.ts`） | **W2-R / W3-R 拟忠实移植主核**（验收闭合后随包落盘 `LICENSE` / `source.json` 并入账 `porting/renderer.md`）。在忠实保留双云层、多阶 `ParticipatingMedia`、真地面反光步进、3 通道 BSM 与自适应双边上采样的基础上，接入 HG-Draine、HZB 截断与 Takram 抗糊重建。 |
-| [sebh/TileableVolumeNoise](https://github.com/sebh/TileableVolumeNoise/tree/1f879a26b89aaa4b5a7f112f14ec149d08057661)<br>`1f879a26b89aaa4b5a7f112f14ec149d08057661` · `MIT` | `TileableVolumeNoise.{h,cpp}`、`main.cpp`（Frostbite SIGGRAPH 2016 周期 3D Perlin-Worley 与 3×Worley 噪声通道定义） | W3-R `shaders/atmosphere/cloud_noise.ts` 与噪声频谱对照 Oracle | **W3-R 噪声标准与离线数值校验源**（随 W3-R 落盘许可与 `source.json`）。 |
-| [takram-design-engineering/three-geospatial](https://github.com/takram-design-engineering/three-geospatial/tree/b012ad06d858fc035d88aacfd73f092f93c994e4)<br>`b012ad06d858fc035d88aacfd73f092f93c994e4` · `MIT` | `packages/clouds/src/shaders/{cloudsResolve.frag, varianceClipping.glsl, catmullRomSampling.glsl}`（5-tap Catmull-Rom 历史采样 + Playdead `clipAABB` 精确方差线段裁剪） | W3-R `CloudView.ts`（`Cloud/TemporalResolve`） | **W3-R 时域抗糊核忠实移植**（仅移植时域重建与裁剪数学核，不恢复已退役的旧静态二进制资产与 `WeatherEndpoints`/`CloudDemand`）。 |
+| [godotengine/godot](https://github.com/godotengine/godot/tree/40be60ed71f431c4907e4e3f82607fd2d62f4387)<br>`40be60ed71f431c4907e4e3f82607fd2d62f4387` · `MIT` | `servers/rendering/renderer_rd/shaders/environment/{volumetric_fog, volumetric_fog_process}.glsl`（Froxel 注入、条件抖动、3D 分离滤波、防 NaN 重投影与 Z 积分） | W2-R `FogView`、`shaders/atmosphere/volumetric_fog.ts` | **已忠实移植主核**（随包落盘 `LICENSE` / `source.json` 并入账 `porting/renderer.md`）。同步结合现役 VSM、BSM、空间裁剪局部灯与 HG-Draine 相函数。 |
+| [turanszkij/WickedEngine](https://github.com/turanszkij/WickedEngine/tree/accaa68f838f95ec4b381f877cc86fcee9f4b60b)<br>`accaa68f838f95ec4b381f877cc86fcee9f4b60b` · `MIT` | `WickedEngine/shaders/{volumetricCloudsHF.hlsli, volumetricCloud_{shapenoise,detailnoise,curlnoise,weathermap,render,reproject,shadow_render}CS.hlsl, volumetricCloud_upsamplePS.hlsl, fogHF.hlsli, lightShaftsCS.hlsl, skyHF.hlsli}` | W1-R 天空衔接、W2-R 解析高度雾与远景太阳光束、W3-R 全套体积云管线（`CloudResources`/`CloudView`/`clouds.ts`/`cloud_noise.ts`） | **已忠实移植主核**（随包落盘 `LICENSE` / `source.json` 并入账 `porting/renderer.md`）。 |
+| [sebh/TileableVolumeNoise](https://github.com/sebh/TileableVolumeNoise/tree/1f879a26b89aaa4b5a7f112f14ec149d08057661)<br>`1f879a26b89aaa4b5a7f112f14ec149d08057661` · `MIT` | `TileableVolumeNoise.{h,cpp}`、`main.cpp`（Frostbite SIGGRAPH 2016 周期 3D Perlin-Worley 与 3×Worley 噪声通道定义） | W3-R `shaders/atmosphere/cloud_noise.ts` 与噪声频谱对照 Oracle | **已采用并入账**（随 W3-R 落盘许可与 `source.json`）。 |
+| [takram-design-engineering/three-geospatial](https://github.com/takram-design-engineering/three-geospatial/tree/b012ad06d858fc035d88aacfd73f092f93c994e4)<br>`b012ad06d858fc035d88aacfd73f092f93c994e4` · `MIT` | `packages/clouds/src/shaders/{cloudsResolve.frag, varianceClipping.glsl, catmullRomSampling.glsl}`（5-tap Catmull-Rom 历史采样 + Playdead `clipAABB` 精确方差线段裁剪） | W3-R `CloudView.ts`（`Cloud/TemporalResolve`） | **已忠实移植时域抗糊核**（不恢复已退役的旧静态二进制资产）。 |
 | [ebruneton/precomputed_atmospheric_scattering](https://github.com/ebruneton/precomputed_atmospheric_scattering)<br>`BSD-3-Clause` | 物理大气高精度参考方程 | W1 / W1-R 离线参考校色基准 | **参考对照基准**（仅用于验证实时 4-LUT 精度，不进入运行时生产链）。 |
-| NVIDIA Jendersie & d'Eon (SIGGRAPH 2023)<br>*An Approximate Mie Scattering Function for Fog and Cloud Rendering*（公开论文） | HG-Draine 解析混合 Mie 相函数（5 参数解析近似，~95% 匹配水滴 Mie） | W2-R `FogView`、W3-R `CloudView` | **公开论文公式独立实现**，零第三方代码依赖。 |
+| NVIDIA Jendersie & d'Eon (SIGGRAPH 2023)<br>*An Approximate Mie Scattering Function for Fog and Cloud Rendering*（公开论文） | HG-Draine 解析混合 Mie 相函数（5 参数解析近似，~95% 匹配水滴 Mie） | W2-R `FogView`、W3-R `CloudView` | **公开论文公式原生实现**，零第三方代码依赖。 |
+| Garg & Nayar (SIGGRAPH 2006) *Photorealistic Rendering of Rain Streaks* + NVIDIA Tariq (2007) *Rain* + *Driveclub / Watch Dogs / Frostbite / RDR2* AAA 降水架构 | 振荡雨滴双瓣光学折射/高光雨丝图集、能量守恒解析宽片抗锯齿、3 层嵌套环形体积、高细分平滑风斜雨/雪帘、解耦持久地面水冠溅射池、VSM/BSM/局部灯真实 3D 受光 | W5-R `PrecipitationPass`、`shaders/atmosphere/precipitation.ts` | **AAA 论文与工业公开架构原生 WebGPU WGSL 重写**（零闭源代码拷贝）。 |
+| *God of War: Ragnarök* (GDC 2023) / *RDR2* / *Ghost of Tsushima* + Huw Bowles & Beibei Wang (SIGGRAPH 2015) *Sparkly but not too sparkly!* + Deliot & Belcour (HPG 2023) | 3D Curl 旋流飘雪、重尾景深散景雪花、高粗糙粉雪（`0.78–0.88`）+ 冰蓝次表面散射 + 风蚀雪脊（sastrugi）+ 基于太阳半程向量 `H` 与像素足迹抗锯齿的双尺度 3D 微平面雪晶闪点 | W5-R 雪粒子与 W7-R `native_surface_weather.ts` | **AAA 公开演讲与学术论文原生 WebGPU WGSL 重写**（零闭源代码拷贝）。 |
+| Sébastien Lagarde (2012–2013) *Water Drop 2b/3b* (*Remember Me*) + *The Last of Us II / Forza* | 双瓣 Clear Coat 湿润水膜、多孔压暗与水洼毛细浸润深暗边缘、4 层错相真实尺度（8–16 cm）雨滴同心涟漪 + 风吹水洼双层微纹、垂直墙柱下行雨痕（rivulets）与屋檐抖动羽化 | W7-R `native_surface_weather.ts` | **公开算法与 AAA 地表湿润体系原生 WebGPU WGSL 重写**（严守 A8 零 PSO 膨胀）。 |
 | Rockstar North Fabian Bauer (SIGGRAPH 2019) & Guerrilla Games Andrew Schneider (SIGGRAPH 2015–2023) | 地面视角大气/云/雾/雷暴一体化分层与 Nubis 云型构图原理 | W2–W6 全局组织 | **公开演讲架构参考**。 |
-| Lagarde (2012–2013) *Water Drop / Wet Surface* & AAA GPU Precipitation 公开技术演讲 | 相机环绕 GPU 降水池、顶视正交遮挡图防室内淋雨、多孔吸水潮湿与涟漪法线模型 | W5 `PrecipitationSystem`、W7 `SurfaceWeather` | **公开原理与架构参考**，本地原生 WGSL 独立实现。 |
-| Unity HDRP (`Unity-Technologies/Graphics`, Unity Companion License) & Unreal Engine 5 (`SkyAtmosphere` / `VolumetricCloud` / `VolumetricFog` / `ExponentialHeightFog`, UE License) | 工程级边界处理参考（双层指数高度雾衔接、空跳状态机、双边深度重建、级联云影、闪电曝光保护） | W1–W7 | **严格仅作公开架构与工程避坑研读，绝不拷贝任何代码或 shader 片段**。 |
+| Unity HDRP & Unreal Engine 5 (`SkyAtmosphere` / `VolumetricCloud` / `VolumetricFog` / `Niagara Precipitation`) | 工程级边界处理与架构标杆参考 | W1–W7 | **严格仅作公开架构、物理模型与工程避坑研读，以原生 WebGPU WGSL/TS 独立重写，绝不拷贝闭源代码**。 |

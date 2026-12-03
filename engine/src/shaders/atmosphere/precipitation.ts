@@ -17,6 +17,7 @@ import { GPU_FRAME_INSTANCE_WGSL } from "../../gpu/GpuFrameInstanceAbi.js";
 import { GPU_INSTANCE_RECORD_WGSL } from "../../gpu/GpuInstanceAbi.js";
 import { VIEW_GEOMETRY_WGSL } from "../../gpu/ViewGeometryAbi.js";
 import { RESIDENT_GEOMETRY_WGSL, residentGeometryBanks } from "../resident_geometry.js";
+import { cloudBindingsWgsl } from "../clouds.js";
 import { LINEAR_REC709_TO_REC2020_WGSL } from "../working_color.js";
 import { GLOBAL_WIND_TYPES_WGSL } from "./wind.js";
 
@@ -59,6 +60,16 @@ export const PRECIPITATION_SIM_UNIFORM_BYTES = 192;
 export const PRECIPITATION_RENDER_UNIFORM_BYTES = 336;
 export const PRECIPITATION_COUNTERS_BYTES = 32;
 export const PRECIPITATION_MAX_LOCAL_LIGHTS = 4;
+
+/** W5-R decoupled persistent ground/roof splash ring buffer & GPU-baked optical atlases. */
+export const PRECIPITATION_SPLASH_STRIDE_BYTES = 32;
+export const PRECIPITATION_MAX_SPLASHES = 2048;
+export const PRECIPITATION_SPLASH_CTRL_BYTES = 32;
+export const PRECIPITATION_ATLAS_SIZE = 256;
+export const PRECIPITATION_CURTAIN_SEGMENTS = 64;
+export const PRECIPITATION_CURTAIN_ROWS = 4;
+export const PRECIPITATION_CURTAIN_VERTS =
+  PRECIPITATION_CURTAIN_SEGMENTS * PRECIPITATION_CURTAIN_ROWS * 6;
 
 /** Camera-centered toroidal wrap box half-extents in meters (36 m x 22 m x 36 m full volume). */
 export const PRECIPITATION_BOX_HALF_X_M = 18.0;
@@ -493,13 +504,230 @@ fn main(
 }
 
 /**
+ * Pass 5.0 (`Precipitation/BakeAtlas` — one-time lazy compute bake on pool allocation, 0 ms steady):
+ * - Bakes `optical_atlas` (256x256 rgba8unorm):
+ *   - Top half (y 0..127): 8 columns (32x128 each) of Garg & Nayar (SIGGRAPH 2006) oscillating
+ *     raindrop streaks (R = oscillatory internal specular caustics, G = grazing Fresnel refraction
+ *     rim, B = anti-aliased droplet body density, A = motion-blur longitudinal opacity).
+ *   - Row y 128..191: 4 tiles (64x64 each) of God of War / RDR2 organic multi-lobed bokeh
+ *     snowflakes (R = cottony core thickness, G = feathery rim, B = crystalline facet sparkle,
+ *     A = smooth antialiased alpha with 2 px zero-guard border).
+ *   - Row y 192..255: 4 tiles (64x64 each) of Edgerton water-crown splash keyframes (impact cup ->
+ *     rising parabolic crown -> ballistic rim droplets -> dissipating surface spray mist).
+ * - Bakes `curtain_sheet` (256x256 rgba8unorm, strictly periodic in U and V):
+ *   - R = fine high-frequency anisotropic rain strands,
+ *   - G = secondary rolling squall rain band,
+ *   - B = feathery wind-driven snow veil,
+ *   - A = fine secondary blowing snow spindrift.
+ */
+export const PRECIPITATION_BAKE_ATLAS_WGSL = /* wgsl */ `
+@group(0) @binding(0) var optical_atlas_out: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(1) var curtain_sheet_out: texture_storage_2d<rgba8unorm, write>;
+
+fn bake_hash2(ix: i32, iy: i32, seed: u32) -> f32 {
+  var h = (bitcast<u32>(ix) * 374761393u) ^ (bitcast<u32>(iy) * 668265263u) ^ (seed * 2246822519u);
+  h = (h ^ (h >> 13u)) * 1274126177u;
+  return f32((h ^ (h >> 16u)) & 0x00ffffffu) / 16777216.0;
+}
+
+fn bake_periodic_value_noise(uv: vec2f, period: vec2i, seed: u32) -> f32 {
+  let p = uv * vec2f(period);
+  let i0 = vec2i(floor(p));
+  let f = fract(p);
+  let u = f * f * (3.0 - 2.0 * f);
+  let x0 = ((i0.x % period.x) + period.x) % period.x;
+  let y0 = ((i0.y % period.y) + period.y) % period.y;
+  let x1 = (x0 + 1) % period.x;
+  let y1 = (y0 + 1) % period.y;
+  let a = bake_hash2(x0, y0, seed);
+  let b = bake_hash2(x1, y0, seed);
+  let c = bake_hash2(x0, y1, seed);
+  let d = bake_hash2(x1, y1, seed);
+  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+fn bake_rain_streak_column(col: u32, local_uv: vec2f) -> vec4f {
+  // local_uv.x in [0..1], local_uv.y in [0..1] (0 = trailing tail, 1 = leading head)
+  let u = local_uv.x * 2.0 - 1.0;
+  let v = local_uv.y;
+  let cf = f32(col);
+  let osc_freq = 2.0 + cf * 0.42;
+  let osc_phase = cf * 1.6180339 * 3.14159265;
+  let osc_freq2 = 4.3 + cf * 0.55;
+  let bend = (bake_hash2(i32(col), 7, 19u) - 0.5) * 0.14;
+
+  // Garg & Nayar (2006) oscillating oblate/prolate drop radius & subtle wobble along fall streak
+  let osc_wave = sin(v * 6.2831853 * osc_freq + osc_phase);
+  let osc_wave2 = cos(v * 6.2831853 * osc_freq2 - osc_phase * 0.7);
+  let width_mod = 0.78 + 0.18 * osc_wave + 0.06 * osc_wave2;
+  let center_shift = bend * sin(v * 3.14159265) + 0.04 * osc_wave2;
+  let au = abs(u - center_shift) / max(width_mod, 0.35);
+
+  // Longitudinal motion-blur taper: soft trailing tail, crisp bright leading droplet head
+  let tail_taper = smoothstep(0.02, 0.48, v);
+  let head_cap = smoothstep(0.99, 0.84, v);
+  let long_env = tail_taper * head_cap;
+  let edge_guard = smoothstep(0.98, 0.78, abs(u));
+
+  // R: Oscillatory internal specular caustic beads concentrated near leading head
+  let bead_mod = 0.38 + 0.62 * pow(0.5 + 0.5 * sin(v * 6.2831853 * osc_freq + osc_phase + 0.65), 2.4);
+  let head_bead = 0.52 + 0.68 * smoothstep(0.25, 0.86, v);
+  let spec_core = exp(-au * au * 11.5) * bead_mod * head_bead * long_env;
+
+  // G: Dual-band grazing Fresnel refraction rim (authentic translucent glass filament look)
+  let rim_band = exp(-pow((au - 0.32) * 5.8, 2.0)) * (0.65 + 0.35 * bead_mod) * long_env;
+
+  // B: Smooth anti-aliased droplet body coverage
+  let body = exp(-au * au * 4.4) * long_env * edge_guard;
+
+  // A: Overall optical coverage alpha (smooth, zero hard clip)
+  let alpha = clamp((body * 0.78 + rim_band * 0.28 + spec_core * 0.22) * edge_guard, 0.0, 1.0);
+  return vec4f(clamp(spec_core, 0.0, 1.0), clamp(rim_band, 0.0, 1.0), clamp(body, 0.0, 1.0), alpha);
+}
+
+fn bake_bokeh_snowflake_tile(tile: u32, local_uv: vec2f) -> vec4f {
+  let p = local_uv * 2.0 - vec2f(1.0);
+  let r = length(p);
+  let guard = smoothstep(0.95, 0.78, max(abs(p.x), abs(p.y)));
+  if (r >= 0.96) {
+    return vec4f(0.0);
+  }
+
+  let tf = f32(tile);
+  let ang = atan2(p.y, p.x);
+  let rot0 = tf * 1.17 + 0.35;
+
+  // Multi-lobed organic cottony snow clump (soft core + 5 asymmetric fuzzy sub-lobes)
+  var density = exp(-r * r * 5.2) * 0.78;
+  var sparkle = exp(-r * r * 14.0) * 0.55;
+  for (var i: i32 = 0; i < 5; i = i + 1) {
+    let fi = f32(i);
+    let a = rot0 + fi * 1.256637 + (bake_hash2(i, i32(tile), 71u) - 0.5) * 0.42;
+    let dist = 0.22 + 0.20 * bake_hash2(i + 11, i32(tile), 97u);
+    let lobe_c = vec2f(cos(a), sin(a)) * dist;
+    let lr = length(p - lobe_c);
+    let lobe_sz = 7.5 + 4.5 * bake_hash2(i + 23, i32(tile), 131u);
+    density = density + exp(-lr * lr * lobe_sz) * 0.46;
+    sparkle = sparkle + exp(-lr * lr * (lobe_sz * 2.4)) * 0.35;
+  }
+
+  // Soft feathery bokeh halo + subtle organic edge undulation (zero rigid 6-point star)
+  let edge_wobble = 0.90 + 0.06 * cos(ang * 3.0 + rot0) + 0.04 * sin(ang * 5.0 - rot0 * 1.6);
+  let rn = r / edge_wobble;
+  let bokeh_disc = smoothstep(0.95, 0.26, rn) * (0.40 + 0.22 * exp(-pow((rn - 0.55) * 3.2, 2.0)));
+  let core = clamp(density * 0.62, 0.0, 1.0);
+  let rim = clamp(bokeh_disc * (1.0 - core * 0.45), 0.0, 1.0);
+  let alpha = clamp((core * 0.68 + bokeh_disc * 0.52) * guard, 0.0, 1.0);
+  return vec4f(core, rim, clamp(sparkle, 0.0, 1.0), alpha);
+}
+
+fn bake_splash_crown_tile(frame_idx: u32, local_uv: vec2f) -> vec4f {
+  // local_uv.x in [0..1], local_uv.y in [0..1] (0 = ground contact, 1 = upward air)
+  let x = local_uv.x * 2.0 - 1.0;
+  let y = local_uv.y;
+  let guard = smoothstep(0.96, 0.78, abs(x)) * smoothstep(0.96, 0.80, y) * smoothstep(0.01, 0.09, y);
+  if (guard <= 0.001) {
+    return vec4f(0.0);
+  }
+
+  let t = (f32(frame_idx) + 0.30) * 0.25; // 0.075, 0.325, 0.575, 0.825
+
+  // Delicate asymmetric ballistic micro-droplets arcing upward & outward (no rigid "W" cup icon!)
+  var drops = 0.0;
+  for (var i: i32 = 0; i < 6; i = i + 1) {
+    let fi = (f32(i) - 2.5) / 2.5; // -1..+1
+    let jx = (bake_hash2(i * 3, i32(frame_idx), 211u) - 0.5) * 0.22;
+    let jy = (bake_hash2(i * 5 + 19, i32(frame_idx), 229u) - 0.5) * 0.20;
+    let vx = fi * 0.74 + jx;
+    let vy = (0.78 - 0.22 * abs(fi)) * 0.92 + jy;
+    let dx_pos = vx * (0.12 + 0.78 * t);
+    let dy_pos = clamp(0.10 + vy * t * 1.12 - 0.95 * t * t, 0.06, 0.88);
+    let d = length(vec2f((x - dx_pos) * 1.05, (y - dy_pos) * 1.15));
+    let drop_sz = mix(0.044, 0.030, t) * (0.85 + 0.35 * bake_hash2(i, 7, 251u));
+    drops = drops + exp(-(d * d) / (drop_sz * drop_sz));
+  }
+
+  // Soft low contact mist puff & subtle flat horizontal water impact glint
+  let puff_r = 0.24 + 0.52 * t;
+  let puff_d = length(vec2f(x / max(puff_r, 0.18), (y - 0.16) * 3.2));
+  let mist = exp(-puff_d * puff_d * 2.8) * (0.48 - 0.28 * t);
+  let base_glint_d = length(vec2f(x / (0.28 + 0.48 * t), (y - 0.09) * 6.5));
+  let base_glint = exp(-base_glint_d * base_glint_d * 4.5) * (0.55 - 0.32 * t);
+
+  let spec = clamp((drops * 0.92 + base_glint * 0.52) * guard, 0.0, 1.0);
+  let body = clamp((drops * 0.58 + mist * 0.75 + base_glint * 0.45) * guard, 0.0, 1.0);
+  let alpha = clamp((drops * 0.62 + mist * 0.46 + base_glint * 0.36) * guard, 0.0, 1.0);
+  return vec4f(spec, clamp(base_glint * guard, 0.0, 1.0), body, alpha);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+  if (id.x >= 256u || id.y >= 256u) {
+    return;
+  }
+
+  // 1. Optical particle atlas (256x256)
+  var atlas_val = vec4f(0.0);
+  if (id.y < 128u) {
+    let col = id.x / 32u;
+    let lu = (f32(id.x - col * 32u) + 0.5) / 32.0;
+    let lv = (f32(id.y) + 0.5) / 128.0;
+    atlas_val = bake_rain_streak_column(col, vec2f(lu, lv));
+  } else if (id.y < 192u) {
+    let tile = id.x / 64u;
+    let lu = (f32(id.x - tile * 64u) + 0.5) / 64.0;
+    let lv = (f32(id.y - 128u) + 0.5) / 64.0;
+    atlas_val = bake_bokeh_snowflake_tile(tile, vec2f(lu, lv));
+  } else {
+    let frame_idx = id.x / 64u;
+    let lu = (f32(id.x - frame_idx * 64u) + 0.5) / 64.0;
+    let lv = (f32(id.y - 192u) + 0.5) / 64.0;
+    atlas_val = bake_splash_crown_tile(frame_idx, vec2f(lu, lv));
+  }
+  textureStore(optical_atlas_out, vec2i(id.xy), atlas_val);
+
+  // 2. Seamless periodic dual-channel rain & snow curtain sheet (256x256)
+  let uv = (vec2f(id.xy) + vec2f(0.5)) / 256.0;
+
+  // R: Fine anisotropic rain curtain strands (strictly periodic, zero seam)
+  let r0 = bake_periodic_value_noise(uv, vec2i(48, 4), 11u);
+  let r1 = bake_periodic_value_noise(uv + vec2f(0.17, 0.31), vec2i(96, 8), 23u);
+  let r2 = bake_periodic_value_noise(uv + vec2f(0.53, 0.19), vec2i(24, 2), 37u);
+  let rain_fine = clamp(
+    smoothstep(0.26, 0.88, r0 * 0.50 + r1 * 0.35 + r2 * 0.15) * (0.62 + 0.38 * r2),
+    0.0,
+    1.0
+  );
+
+  // G: Secondary rolling squall rain band for dual-layer parallax
+  let g0 = bake_periodic_value_noise(uv + vec2f(0.37, 0.11), vec2i(32, 3), 53u);
+  let g1 = bake_periodic_value_noise(uv + vec2f(0.71, 0.43), vec2i(64, 6), 67u);
+  let rain_band = clamp(smoothstep(0.24, 0.90, g0 * 0.60 + g1 * 0.40), 0.0, 1.0);
+
+  // B: Feathery wind-driven snow veil (billowing organic multi-octave clouds of flakes)
+  let s0 = bake_periodic_value_noise(uv, vec2i(8, 8), 101u);
+  let s1 = bake_periodic_value_noise(uv + vec2f(0.29, 0.61), vec2i(16, 16), 113u);
+  let s2 = bake_periodic_value_noise(uv + vec2f(0.47, 0.13), vec2i(32, 32), 127u);
+  let snow_veil = clamp(smoothstep(0.22, 0.86, s0 * 0.45 + s1 * 0.35 + s2 * 0.20), 0.0, 1.0);
+
+  // A: Fine secondary blowing snow spindrift
+  let d0 = bake_periodic_value_noise(uv + vec2f(0.63, 0.27), vec2i(24, 16), 149u);
+  let d1 = bake_periodic_value_noise(uv + vec2f(0.11, 0.83), vec2i(48, 32), 163u);
+  let snow_drift = clamp(smoothstep(0.28, 0.90, d0 * 0.55 + d1 * 0.45), 0.0, 1.0);
+
+  textureStore(curtain_sheet_out, vec2i(id.xy), vec4f(rain_fine, rain_band, snow_veil, snow_drift));
+}
+`;
+
+/**
  * Pass 5A (`Precipitation/Simulate`):
- * - Advances 16k/32k/64k toroidal camera-following precipitation particles in world meters.
- * - Samples World `GlobalWindField` + gravity + snow 3D curl/sway.
- * - Culls particles strictly below `PrecipitationOcclusionMap` roof/archway blockers (0% indoor survival)
- *   and triggers ground/roof impact splashes for rain.
- * - Frustum-culls and stream-compacts visible particles into `visible_indices` + `DrawIndirectArgs`
- *   using workgroup-aggregated atomics (1 global atomic per 64 lanes).
+ * - Entry point `main`: 3-tier nested camera-centered toroidal volumes (Near 7.5m / Mid 15m / Far 25m)
+ *   for 4-6x denser near-field precipitation at identical 16k/32k/64k budgets.
+ * - Divergence-free analytical 3D Curl Noise snow turbulence + World GlobalWindField advection.
+ * - Strict 512x512 PrecipitationOcclusionMap indoor roof culling (0.00% indoor survival).
+ * - Segment-crossing impact detection spawning lock-free persistent ground/roof splashes (0.24-0.38s).
+ * - Entry point `cs_update_splashes` (same compute pass, zero extra pass overhead): steps and
+ *   frustum-compacts the 2048-slot persistent splash ring buffer into indirect draw args.
  */
 export const PRECIPITATION_SIMULATE_WGSL = /* wgsl */ `
 ${GLOBAL_WIND_TYPES_WGSL}
@@ -508,8 +736,15 @@ ${SURFACE_WEATHER_OCCLUSION_WGSL}
 struct PrecipitationParticle {
   // xyz: world position in meters, w: stable particle seed [0..1)
   pos_seed: vec4f,
-  // xyz: velocity in m/s, w: >=0 falling phase, (-1.0..0.0) splash age, <= -1.5 indoor occluded
+  // xyz: velocity in m/s, w: >=0 falling phase, <= -1.5 indoor occluded
   vel_state: vec4f,
+};
+
+struct PrecipitationSplash {
+  // xyz: locked world impact position in meters, w: age in seconds (<= 0 inactive)
+  pos_age: vec4f,
+  // x: duration in seconds, y: radius in meters, z: stable seed [0..1), w: impact strength
+  params: vec4f,
 };
 
 struct PrecipitationSimUniform {
@@ -537,6 +772,19 @@ struct PrecipitationCounters {
   active_tested: atomic<u32>,
 };
 
+struct PrecipitationSplashCtrl {
+  // DrawIndirectArgs: vertexCount (6), instanceCount (visible splashes), firstVertex (0), firstInstance (0)
+  vertex_count: atomic<u32>,
+  instance_count: atomic<u32>,
+  first_vertex: atomic<u32>,
+  first_instance: atomic<u32>,
+  // Persistent ring write cursor (NOT cleared per frame!)
+  write_cursor: atomic<u32>,
+  pad0: u32,
+  pad1: u32,
+  pad2: u32,
+};
+
 @group(0) @binding(0) var<uniform> sim: PrecipitationSimUniform;
 @group(0) @binding(1) var<uniform> surface_weather: SurfaceWeatherUniform;
 @group(0) @binding(2) var<uniform> wind: GlobalWindParameters;
@@ -546,11 +794,13 @@ struct PrecipitationCounters {
 @group(0) @binding(6) var<storage, read_write> particles: array<PrecipitationParticle>;
 @group(0) @binding(7) var<storage, read_write> visible_indices: array<u32>;
 @group(0) @binding(8) var<storage, read_write> counters: PrecipitationCounters;
+@group(0) @binding(9) var<storage, read_write> splashes: array<PrecipitationSplash>;
+@group(0) @binding(10) var<storage, read_write> visible_splash_indices: array<u32>;
+@group(0) @binding(11) var<storage, read_write> splash_ctrl: PrecipitationSplashCtrl;
 
 var<workgroup> wg_visible_count: atomic<u32>;
 var<workgroup> wg_visible_base: u32;
 var<workgroup> wg_occluded_count: atomic<u32>;
-var<workgroup> wg_splash_count: atomic<u32>;
 var<workgroup> wg_falling_count: atomic<u32>;
 var<workgroup> wg_tested_count: atomic<u32>;
 
@@ -568,6 +818,32 @@ fn precip_rand01(seed: u32) -> f32 {
   return f32(precip_hash_u32(seed) & 0x00ffffffu) / 16777216.0;
 }
 
+// 3-tier nested toroidal volume half-extents (40% Near 7.5m, 40% Mid 15m, 20% Far 25m).
+// All 3 tiers fit strictly inside the 80m x 80m (+/-40m) PrecipitationOcclusionMap.
+fn precip_tier_half_box(idx: u32) -> vec3f {
+  let tier_mod = idx % 10u;
+  if (tier_mod < 4u) {
+    return vec3f(7.5, 6.0, 7.5);
+  }
+  if (tier_mod < 8u) {
+    return vec3f(15.0, 10.0, 15.0);
+  }
+  return vec3f(25.0, 14.0, 25.0);
+}
+
+// Divergence-free analytical 3D Curl Noise for volumetric snow vortices (zero texture reads).
+fn precip_curl_3d(p: vec3f) -> vec3f {
+  let a = p * 0.58;
+  let b = p * 1.27 + vec3f(2.1, -1.7, 3.4);
+  let dpsi_z_dy = -0.58 * sin(a.x) * sin(a.y) - 0.5715 * cos(b.x - b.y);
+  let dpsi_y_dz = 0.58 * cos(a.z) * cos(a.x) + 0.5715 * cos(b.z - b.x);
+  let dpsi_x_dz = -0.58 * sin(a.y) * sin(a.z) - 0.5715 * cos(b.y - b.z);
+  let dpsi_z_dx = 0.58 * cos(a.x) * cos(a.y) + 0.5715 * cos(b.x - b.y);
+  let dpsi_y_dx = -0.58 * sin(a.z) * sin(a.x) - 0.5715 * cos(b.z - b.x);
+  let dpsi_x_dy = 0.58 * cos(a.y) * cos(a.z) + 0.5715 * cos(b.y - b.z);
+  return vec3f(dpsi_z_dy - dpsi_y_dz, dpsi_x_dz - dpsi_z_dx, dpsi_y_dx - dpsi_x_dy);
+}
+
 @compute @workgroup_size(64, 1, 1)
 fn main(
   @builtin(global_invocation_id) global_id: vec3u,
@@ -576,12 +852,12 @@ fn main(
   if (local_idx == 0u) {
     atomicStore(&wg_visible_count, 0u);
     atomicStore(&wg_occluded_count, 0u);
-    atomicStore(&wg_splash_count, 0u);
     atomicStore(&wg_falling_count, 0u);
     atomicStore(&wg_tested_count, 0u);
   }
   if (global_id.x == 0u) {
     atomicStore(&counters.vertex_count, 6u);
+    atomicStore(&splash_ctrl.vertex_count, 6u);
   }
   workgroupBarrier();
 
@@ -599,7 +875,7 @@ fn main(
     let cam_pos = sim.camera_pos_dt.xyz;
     let dt = clamp(sim.camera_pos_dt.w, 0.0, 0.1);
     let time_s = sim.camera_vel_time.w;
-    let half_box = sim.box_half_extents_mode.xyz;
+    let half_box = precip_tier_half_box(idx);
     let full_box = half_box * 2.0;
 
     var p = particles[idx];
@@ -619,40 +895,45 @@ fn main(
       let rz = precip_rand01(idx * 3u + 97u);
       seed = clamp(precip_rand01(idx * 5u + 131u), 0.001, 0.999);
       pos = cam_pos + (vec3f(rx, ry, rz) * 2.0 - vec3f(1.0)) * half_box;
-      vel = vec3f(0.0, select(-1.8, -16.5, is_rain), 0.0);
+      vel = vec3f(0.0, select(-1.45, -16.5, is_rain), 0.0);
     }
 
     let wind_world = wind_sample_world(pos, wind, wind_gust_tex, wind_sampler);
     let size_scale = clamp(sim.tuning.y, 0.4, 2.5);
 
     if (is_rain) {
-      let fall_speed = (14.5 + 6.5 * seed) * mix(0.85, 1.25, clamp((size_scale - 0.4) / 2.1, 0.0, 1.0));
-      let wind_horiz = wind_world.xz * (0.62 + 0.18 * seed);
+      let fall_speed = (14.5 + 7.0 * seed) * mix(0.85, 1.25, clamp((size_scale - 0.4) / 2.1, 0.0, 1.0));
+      let wind_horiz = wind_world.xz * (0.64 + 0.18 * seed);
       vel = vec3f(wind_horiz.x, -fall_speed + wind_world.y * 0.25, wind_horiz.y);
     } else {
-      let fall_speed = (1.15 + 1.15 * seed) * mix(0.8, 1.3, clamp((size_scale - 0.4) / 2.1, 0.0, 1.0));
-      let swirl_t = time_s * (1.2 + 0.9 * seed) + seed * 62.831853;
-      let flutter = vec3f(
-        sin(swirl_t) * 0.72 + cos(swirl_t * 0.57 + pos.y * 0.35) * 0.45,
-        sin(swirl_t * 0.83) * 0.24,
-        cos(swirl_t * 1.13) * 0.72 + sin(swirl_t * 0.61 + pos.x * 0.35) * 0.45
+      // Heavy-tail snowflake mass: large fluffy flakes drift slower, tiny dense granules fall slightly faster
+      let mass_f = 0.72 + 0.58 * (1.0 - seed * seed);
+      let fall_speed = (0.85 + 0.95 * mass_f) * mix(0.82, 1.25, clamp((size_scale - 0.4) / 2.1, 0.0, 1.0));
+      let curl = precip_curl_3d(pos * 0.24 + vec3f(time_s * 0.14, time_s * 0.08, -time_s * 0.11));
+      let flutter_t = time_s * (1.4 + 0.8 * seed) + seed * 62.831853;
+      let flutter = vec3f(sin(flutter_t) * 0.32, cos(flutter_t * 0.73) * 0.14, cos(flutter_t * 1.11) * 0.32);
+      let wind_speed_xz = length(wind_world.xz);
+      let swirl_gain = 0.78 + min(wind_speed_xz * 0.08, 0.95);
+      let wind_horiz = wind_world.xz * (0.76 + 0.24 * seed);
+      vel = vec3f(
+        wind_horiz.x + curl.x * swirl_gain + flutter.x,
+        -fall_speed + wind_world.y * 0.38 + curl.y * 0.48 + flutter.y,
+        wind_horiz.y + curl.z * swirl_gain + flutter.z
       );
-      let wind_horiz = wind_world.xz * (0.88 + 0.22 * seed);
-      vel = vec3f(wind_horiz.x + flutter.x, -fall_speed + wind_world.y * 0.45 + flutter.y, wind_horiz.y + flutter.z);
     }
 
     let prev_pos = pos;
     pos = pos + vel * dt;
 
-    // Seamless toroidal wrap around camera box so even 100 m/s motion stays 100% populated.
+    // Seamless toroidal wrap around each tier's camera-centered volume.
     var rel = pos - cam_pos;
     let wrap_cells = floor((rel + half_box) / full_box);
+    let wrapped_y = wrap_cells.y != 0.0;
     if (any(wrap_cells != vec3f(0.0))) {
       rel = rel - wrap_cells * full_box;
-      // Add tiny fresh XZ jitter when wrapping vertically so rain columns never repeat rigidly.
-      if (wrap_cells.y != 0.0) {
-        let jx = (precip_rand01(idx * 7u + sim.counts.w * 13u + 1u) - 0.5) * 1.6;
-        let jz = (precip_rand01(idx * 7u + sim.counts.w * 13u + 2u) - 0.5) * 1.6;
+      if (wrapped_y) {
+        let jx = (precip_rand01(idx * 7u + sim.counts.w * 13u + 1u) - 0.5) * 1.8;
+        let jz = (precip_rand01(idx * 7u + sim.counts.w * 13u + 2u) - 0.5) * 1.8;
         rel.x = rel.x + jx - full_box.x * floor((rel.x + jx + half_box.x) / full_box.x);
         rel.z = rel.z + jz - full_box.z * floor((rel.z + jz + half_box.z) / full_box.z);
       }
@@ -669,32 +950,45 @@ fn main(
       let blocker_y = occ.y;
 
       var is_occluded = false;
-      var is_splash = false;
 
       if (has_blocker) {
+        // Segment-crossing persistent splash spawn (catches fast 16-22 m/s raindrops reliably!)
+        if (
+          is_rain &&
+          !reset_needed &&
+          !wrapped_y &&
+          sim.camera_forward_splash.w > 0.5 &&
+          prev_pos.y >= blocker_y - 0.08 &&
+          pos.y <= blocker_y + 0.16 &&
+          (idx % 10u) < 8u
+        ) {
+          let t_hit = clamp((prev_pos.y - blocker_y) / max(prev_pos.y - pos.y, 1.0e-4), 0.0, 1.0);
+          let hit_xz = mix(prev_pos.xz, pos.xz, t_hit);
+          let hit_pos = vec3f(hit_xz.x, blocker_y + 0.018, hit_xz.y);
+          let hit_dist = length(hit_pos - cam_pos);
+          if (hit_dist > 0.75 && hit_dist < 18.5) {
+            let slot = atomicAdd(&splash_ctrl.write_cursor, 1u) & ${PRECIPITATION_MAX_SPLASHES - 1}u;
+            let dur = 0.20 + 0.14 * precip_rand01(idx * 11u + sim.counts.w * 17u + 3u);
+            let rad = (0.030 + 0.028 * seed) * size_scale;
+            let s_seed = precip_rand01(idx * 13u + sim.counts.w * 29u + 7u);
+            splashes[slot] = PrecipitationSplash(
+              vec4f(hit_pos, 0.001),
+              vec4f(dur, rad, s_seed, clamp(sim.tuning.x, 0.25, 1.0))
+            );
+          }
+        }
+
         if (pos.y < blocker_y - 0.12) {
           is_occluded = true;
           state = -2.0;
           atomicAdd(&wg_occluded_count, 1u);
-        } else if (
-          is_rain &&
-          sim.camera_forward_splash.w > 0.5 &&
-          pos.y <= blocker_y + 0.16 &&
-          (prev_pos.y >= blocker_y - 0.02 || ((idx & 7u) == 0u && pos.y <= blocker_y + 0.08))
-        ) {
-          // Particle struck roof or ground surface: render delicate micro-spray burst at blocker_y.
-          is_splash = true;
-          let splash_frac = clamp((blocker_y + 0.16 - pos.y) / 0.28, 0.02, 0.98);
-          state = -splash_frac;
         }
       }
 
       if (!is_occluded) {
-        // Quick clip-space frustum cull (padded for rain streak length) before GPU compaction.
-        let render_pos = select(pos, vec3f(pos.x, blocker_y + 0.04, pos.z), is_splash);
-        let clip = sim.view_proj_m * vec4f(render_pos, 1.0);
+        let clip = sim.view_proj_m * vec4f(pos, 1.0);
         let in_front = clip.w > 0.15;
-        let pad = clip.w * 1.18 + 0.8;
+        let pad = clip.w * 1.22 + 0.85;
         let in_frustum =
           in_front &&
           abs(clip.x) <= pad &&
@@ -703,12 +997,8 @@ fn main(
 
         if (in_frustum) {
           should_emit = true;
-          emit_packed = idx | select(0u, 0x80000000u, is_splash);
-          if (is_splash) {
-            atomicAdd(&wg_splash_count, 1u);
-          } else {
-            atomicAdd(&wg_falling_count, 1u);
-          }
+          emit_packed = idx;
+          atomicAdd(&wg_falling_count, 1u);
         }
       }
     } else {
@@ -733,10 +1023,6 @@ fn main(
     if (wg_occ > 0u) {
       atomicAdd(&counters.occluded_indoor, wg_occ);
     }
-    let wg_spl = atomicLoad(&wg_splash_count);
-    if (wg_spl > 0u) {
-      atomicAdd(&counters.visible_splashes, wg_spl);
-    }
     let wg_fall = atomicLoad(&wg_falling_count);
     if (wg_fall > 0u) {
       atomicAdd(&counters.visible_falling, wg_fall);
@@ -755,23 +1041,85 @@ fn main(
     }
   }
 }
+
+@compute @workgroup_size(64, 1, 1)
+fn cs_update_splashes(@builtin(global_invocation_id) global_id: vec3u) {
+  let idx = global_id.x;
+  if (idx >= ${PRECIPITATION_MAX_SPLASHES}u) {
+    return;
+  }
+
+  let mode = u32(round(sim.box_half_extents_mode.w));
+  let is_rain = mode == 1u;
+  let reset_needed = sim.counts.z != 0u;
+  var sp = splashes[idx];
+
+  if (reset_needed || !is_rain || sim.camera_forward_splash.w <= 0.5 || any(sp.pos_age != sp.pos_age)) {
+    sp.pos_age.w = 0.0;
+    splashes[idx] = sp;
+    return;
+  }
+
+  let age = sp.pos_age.w;
+  if (age <= 0.0) {
+    return;
+  }
+
+  let dt = clamp(sim.camera_pos_dt.w, 0.0, 0.1);
+  let dur = max(sp.params.x, 0.12);
+  let next_age = age + dt;
+  if (next_age >= dur) {
+    sp.pos_age.w = 0.0;
+    splashes[idx] = sp;
+    return;
+  }
+
+  sp.pos_age.w = next_age;
+  splashes[idx] = sp;
+
+  let cam_pos = sim.camera_pos_dt.xyz;
+  let dist_m = length(sp.pos_age.xyz - cam_pos);
+  if (dist_m < 0.65 || dist_m > 19.0) {
+    return;
+  }
+
+  let clip = sim.view_proj_m * vec4f(sp.pos_age.xyz, 1.0);
+  let pad = clip.w * 1.12 + 0.35;
+  if (clip.w > 0.15 && abs(clip.x) <= pad && abs(clip.y) <= pad && clip.z > 0.0) {
+    let slot = atomicAdd(&splash_ctrl.instance_count, 1u);
+    if (slot < ${PRECIPITATION_MAX_SPLASHES}u) {
+      visible_splash_indices[slot] = idx;
+      atomicAdd(&counters.visible_splashes, 1u);
+    }
+  }
+}
 `;
 
 /**
  * Pass 5B (`Precipitation/Render`):
  * Full-resolution Post-FSR3 / Post-TAA in-place rendering onto `reconstructedRadiance`:
- * - Entry points `vs_particle` / `fs_particle`: GPU-compacted rain streaks, snowflakes, and impact splashes.
- * - Entry points `vs_curtain` / `fs_curtain`: 2-layer wind-slanted far rain/snow curtains (18 m & 34 m).
- * - Uses 2x2 conservative Reverse-Z scene depth comparison (`0.25 m` soft fade) so 0.7x internal depth
- *   never causes hard edge aliasing or rain bleeding through walls.
+ * - Draw 1 (`vs_curtain` / `fs_curtain`): 64x4 high-tessellation smooth wind-sheared far rain/snow
+ *   curtains sampling GPU-baked seamless `curtain_sheet` (zero V-shaped origami triangles).
+ * - Draw 2 (`vs_particle` / `fs_particle`): Wide-quad (>= 4.4 px) analytical energy-conserving AA
+ *   Garg-Nayar rain streaks & rotating heavy-tail organic bokeh snowflakes.
+ * - Draw 3 (`vs_splash` / `fs_splash`): Decoupled persistent Edgerton water-crown splashes with
+ *   ground-contact-aware soft depth occlusion.
+ * - All 3 draws consume Cloud BSM macro shadow + directional OcclusionMap eaves/building side shadow
+ *   + nearest 4 local point/spot lights.
  */
 export const PRECIPITATION_RENDER_WGSL = /* wgsl */ `
 ${LINEAR_REC709_TO_REC2020_WGSL}
 ${SURFACE_WEATHER_OCCLUSION_WGSL}
+${cloudBindingsWgsl(0, 13, true)}
 
 struct PrecipitationParticle {
   pos_seed: vec4f,
   vel_state: vec4f,
+};
+
+struct PrecipitationSplash {
+  pos_age: vec4f,
+  params: vec4f,
 };
 
 struct PrecipitationRenderUniform {
@@ -796,39 +1144,78 @@ struct PrecipitationRenderUniform {
 @group(0) @binding(4) var scene_depth: texture_depth_2d;
 @group(0) @binding(5) var occlusion_depth: texture_depth_2d;
 @group(0) @binding(6) var<storage, read> pre_exposure: array<f32>;
+@group(0) @binding(7) var<storage, read> splashes: array<PrecipitationSplash>;
+@group(0) @binding(8) var<storage, read> visible_splash_indices: array<u32>;
+@group(0) @binding(9) var optical_atlas: texture_2d<f32>;
+@group(0) @binding(10) var curtain_sheet: texture_2d<f32>;
+@group(0) @binding(11) var atlas_sampler: sampler;
+@group(0) @binding(12) var curtain_sampler: sampler;
+
+struct PrecipLit {
+  amb_rgb: vec3f,
+  spec_rgb: vec3f,
+};
 
 struct ParticleVertexOut {
   @builtin(position) position: vec4f,
   @location(0) local_uv: vec2f,
-  @location(1) color_rgb: vec3f,
-  @location(2) params: vec4f, // x: alpha_scale, y: view_z_m, z: kind (0=rain, 1=snow, 2=splash), w: seed/phase
+  @location(1) amb_rgb: vec3f,
+  @location(2) spec_rgb: vec3f,
+  @location(3) params: vec4f, // x: alpha_scale, y: view_z_m, z: kind (0=rain,1=snow), w: half_w_px or bokeh_soft
+  @location(4) extra: vec4f,  // x: variant/tile, y: rotation/seed, z: dist_m, w: width_energy
 };
 
-fn precip_eval_lighting(
+struct SplashVertexOut {
+  @builtin(position) position: vec4f,
+  @location(0) local_uv: vec2f,
+  @location(1) amb_rgb: vec3f,
+  @location(2) spec_rgb: vec3f,
+  @location(3) params: vec4f, // x: alpha_scale, y: view_z_m, z: age_norm [0..1], w: seed
+};
+
+// Volumetric 3D lighting with Cloud BSM macro shadow + directional eaves/building side shadow + 4 local lights.
+fn precip_eval_lighting_shadowed(
   world_pos_m: vec3f,
   view_dir: vec3f,
   is_snow: bool
-) -> vec3f {
+) -> PrecipLit {
   let sun_dir = normalize(render_u.sun_dir_time.xyz);
   let sun_col = render_u.sun_color_curtains.rgb;
   let sky_amb = render_u.sky_ambient_windx.rgb;
 
+  // Cloud BSM macro transmittance (1.0 automatically when clouds are off)
+  let cloud_tau = cloud_bsm_macro_tau_fast(world_pos_m);
+  let cloud_vis = exp(-min(cloud_tau * 0.55, 6.0));
+
+  // 1-tap directional structure/eaves side shadow from OcclusionMap
+  var struct_vis = 1.0;
+  if (surface_weather.occlusion_depth_and_time.z > 0.5 && sun_dir.y > 0.05) {
+    let proj_scale = clamp(2.8 / max(sun_dir.y, 0.35), 1.5, 5.5);
+    let probe_m = world_pos_m + vec3f(sun_dir.x * proj_scale, 0.0, sun_dir.z * proj_scale);
+    let occ_sun = precipitation_point_blocker_y(probe_m, surface_weather, occlusion_depth);
+    if (occ_sun.x > 0.5 && occ_sun.y > world_pos_m.y + 0.40) {
+      struct_vis = 0.30;
+    }
+  }
+  let sun_vis = cloud_vis * struct_vis;
+
   let cos_sun = dot(view_dir, sun_dir);
   var sun_phase = 0.0;
   if (is_snow) {
-    // Soft wrap-diffuse + forward ice scatter for snowflakes
-    let fwd = pow(clamp(cos_sun * 0.5 + 0.5, 0.0, 1.0), 2.5);
-    sun_phase = 0.34 + 0.42 * fwd;
+    let fwd = pow(clamp(cos_sun * 0.5 + 0.5, 0.0, 1.0), 2.8);
+    sun_phase = 0.32 + 0.58 * fwd;
   } else {
-    // Grazing specular glint + Mie forward scatter for transparent raindrops
-    let fwd = pow(clamp(cos_sun * 0.5 + 0.5, 0.0, 1.0), 4.0);
-    let back_glint = pow(clamp(-cos_sun * 0.5 + 0.5, 0.0, 1.0), 3.0);
-    sun_phase = 0.18 + 0.55 * fwd + 0.22 * back_glint;
+    // Garg & Nayar dual-lobe drop optics: strong forward refraction + grazing specular back-glint
+    let fwd = pow(clamp(cos_sun * 0.5 + 0.5, 0.0, 1.0), 4.2);
+    let back_glint = pow(clamp(-cos_sun * 0.5 + 0.5, 0.0, 1.0), 3.2);
+    sun_phase = 0.16 + 0.68 * fwd + 0.30 * back_glint;
   }
 
-  var lighting = sky_amb * select(0.50, 0.72, is_snow) + sun_col * sun_phase;
+  let sky_shade = mix(0.68, 1.0, struct_vis) * mix(0.76, 1.0, cloud_vis);
+  var amb_rgb = sky_amb * (select(0.46, 0.70, is_snow) * sky_shade);
+  var spec_rgb = sun_col * (sun_phase * sun_vis);
 
-  // Evaluate up to 4 nearest local lights (streetlamps / pavilion sconces)
+  // Nearest 4 local lights (warm streetlamps / pavilion sconces)
   let light_count = u32(clamp(render_u.wind_z_tuning.w, 0.0, 4.0));
   for (var i = 0u; i < light_count; i = i + 1u) {
     let l_pos_r = render_u.local_light_pos_invr2[i];
@@ -840,13 +1227,15 @@ fn precip_eval_lighting(
       let ratio2 = dist2 * l_pos_r.w;
       let win = max(1.0 - ratio2 * ratio2, 0.0);
       let atten = (win * win) / max(dist2, 0.35);
-      lighting = lighting + l_col_c.rgb * (atten * select(0.32, 0.52, is_snow));
+      let l_contrib = l_col_c.rgb * atten;
+      amb_rgb = amb_rgb + l_contrib * select(0.16, 0.38, is_snow);
+      spec_rgb = spec_rgb + l_contrib * select(0.48, 0.36, is_snow);
     }
   }
-  return lighting;
+  return PrecipLit(amb_rgb, spec_rgb);
 }
 
-// 1-tap Reverse-Z scene depth compare for smooth distant curtains (4x fewer depth reads than 2x2).
+// 1-tap Reverse-Z scene depth compare for smooth distant curtains.
 fn precip_soft_depth_occlusion_1tap(frag_xy: vec2f, view_z_m: f32) -> f32 {
   let out_size = max(vec2f(render_u.camera_right_outw.w, render_u.camera_up_outh.w), vec2f(1.0));
   let uv = frag_xy / out_size;
@@ -859,11 +1248,11 @@ fn precip_soft_depth_occlusion_1tap(frag_xy: vec2f, view_z_m: f32) -> f32 {
   let d2v = render_u.depth_to_view.xy;
   let scene_view_z_world = d2v.y / max(z - d2v.x, 1.0e-6);
   let diff_m = (scene_view_z_world - view_z_m) * render_u.wind_z_tuning.y;
-  return smoothstep(-0.08, 0.85, diff_m);
+  return smoothstep(-0.08, 0.90, diff_m);
 }
 
 // 2x2 conservative Reverse-Z scene depth compare (max reverse-Z = nearest solid surface).
-fn precip_soft_depth_occlusion(frag_xy: vec2f, particle_view_z_m: f32) -> f32 {
+fn precip_soft_depth_occlusion(frag_xy: vec2f, particle_view_z_m: f32, bias_lo: f32, bias_hi: f32) -> f32 {
   let out_size = max(vec2f(render_u.camera_right_outw.w, render_u.camera_up_outh.w), vec2f(1.0));
   let uv = frag_xy / out_size;
   let depth_dims = vec2i(textureDimensions(scene_depth));
@@ -884,7 +1273,7 @@ fn precip_soft_depth_occlusion(frag_xy: vec2f, particle_view_z_m: f32) -> f32 {
   let denom = max(nearest_z - d2v.x, 1.0e-6);
   let scene_view_z_world = d2v.y / denom;
   let diff_m = (scene_view_z_world - particle_view_z_m) * render_u.wind_z_tuning.y;
-  return smoothstep(-0.04, 0.28, diff_m);
+  return smoothstep(bias_lo, bias_hi, diff_m);
 }
 
 @vertex
@@ -893,9 +1282,7 @@ fn vs_particle(
   @builtin(instance_index) instance_index: u32
 ) -> ParticleVertexOut {
   var out: ParticleVertexOut;
-  let packed = visible_indices[instance_index];
-  let idx = packed & 0x7fffffffu;
-  let is_splash = (packed & 0x80000000u) != 0u;
+  let idx = visible_indices[instance_index] & 0x7fffffffu;
   let p = particles[idx];
 
   let mode = u32(round(render_u.camera_pos_mode.w));
@@ -905,8 +1292,8 @@ fn vs_particle(
   let size_scale = clamp(render_u.depth_to_view.z, 0.4, 2.5);
   let streak_scale = clamp(render_u.depth_to_view.w, 0.4, 2.5);
   let seed = p.pos_seed.w;
+  let time_s = render_u.sun_dir_time.w;
 
-  // 2 triangles per quad
   let corners = array<vec2f, 6>(
     vec2f(-1.0, -1.0),
     vec2f(1.0, -1.0),
@@ -917,14 +1304,7 @@ fn vs_particle(
   );
   let corner = corners[vertex_index];
 
-  var world_pos = p.pos_seed.xyz;
-  if (is_splash) {
-    let occ = precipitation_point_blocker_y(world_pos, surface_weather, occlusion_depth);
-    if (occ.x > 0.5) {
-      world_pos.y = occ.y + 0.022;
-    }
-  }
-
+  let world_pos = p.pos_seed.xyz;
   let to_particle = world_pos - cam_pos;
   let dist_m = max(length(to_particle), 0.05);
   let view_dir = to_particle / dist_m;
@@ -938,38 +1318,43 @@ fn vs_particle(
   let px_per_ndc = out_size * 0.5;
   let ndc_per_px = 2.0 / max(out_size, vec2f(1.0));
 
-  let near_fade = smoothstep(0.85, 2.35, dist_m);
-  let far_fade = 1.0 - smoothstep(13.5, 18.5, dist_m);
+  // Tier-aware smooth distance fade matching Near (7.5m), Mid (15m), Far (25m) volumes
+  let tier_mod = idx % 10u;
+  var far_start = 18.0;
+  var far_end = 26.0;
+  if (tier_mod < 4u) {
+    far_start = 5.2;
+    far_end = 8.0;
+  } else if (tier_mod < 8u) {
+    far_start = 11.5;
+    far_end = 16.0;
+  }
+  let near_fade = smoothstep(0.55, 1.75, dist_m);
+  let far_fade = 1.0 - smoothstep(far_start, far_end, dist_m);
   let dist_fade = near_fade * far_fade;
 
-  let color_rgb = precip_eval_lighting(world_pos, view_dir, is_snow);
+  let lit = precip_eval_lighting_shadowed(world_pos, view_dir, is_snow);
   var ndc_offset = vec2f(0.0);
   var alpha_scale = dist_fade;
   var kind = select(0.0, 1.0, is_snow);
+  var param_w = 2.4;
+  var variant = f32(idx & 7u);
+  var rot_or_seed = seed;
+  var width_energy = 1.0;
 
-  if (is_splash) {
-    kind = 2.0;
-    let splash_age = clamp(-p.vel_state.w, 0.0, 1.0);
-    let splash_r_m = (0.026 + 0.038 * splash_age) * size_scale;
-    let clip_right = render_u.view_proj_m * vec4f(world_pos + render_u.camera_right_outw.xyz * splash_r_m, 1.0);
-    let clip_up = render_u.view_proj_m * vec4f(world_pos + vec3f(0.0, splash_r_m * 0.85, 0.0), 1.0);
-    let rad_x_px = clamp(length((clip_right.xy / max(clip_right.w, 0.1) - ndc_center) * px_per_ndc), 1.5, 11.0);
-    let rad_y_px = clamp(length((clip_up.xy / max(clip_up.w, 0.1) - ndc_center) * px_per_ndc), 1.4, 10.0);
-    ndc_offset = vec2f(corner.x * rad_x_px, corner.y * rad_y_px) * ndc_per_px;
-    let splash_dist_fade = smoothstep(0.6, 1.8, dist_m) * (1.0 - smoothstep(6.5, 13.5, dist_m));
-    alpha_scale = splash_dist_fade * pow(1.0 - splash_age, 1.35) * 0.26;
-    out.params = vec4f(alpha_scale, clip_center.w, kind, splash_age);
-  } else if (is_snow) {
-    let size_u = seed * seed;
-    let radius_m = (0.0065 + 0.0175 * size_u) * size_scale;
+  if (is_snow) {
+    // God of War / RDR2 heavy-tail bokeh snowflake sizing
+    let size_u = pow(seed, 2.35);
+    let radius_m = (0.0058 + 0.0225 * size_u) * size_scale;
     let clip_edge = render_u.view_proj_m * vec4f(world_pos + render_u.camera_right_outw.xyz * radius_m, 1.0);
     let phys_px = length((clip_edge.xy / max(clip_edge.w, 0.1) - ndc_center) * px_per_ndc);
-    let clamped_px = clamp(phys_px, 1.45, 11.5);
-    let area_atten = clamp(phys_px / clamped_px, 0.30, 1.0);
+    // Minimum 2.6 px radius ensures smooth feathered cotton flakes instead of 2x2 white dots
+    let clamped_px = clamp(phys_px, 2.6, 15.0);
+    let area_atten = clamp((phys_px * phys_px) / (clamped_px * clamped_px), 0.16, 1.0);
 
-    // Subtle velocity stretch in strong blizzard winds while keeping calm snow gently round
+    // Gentle velocity stretch capped at 1.38x (never collapses flakes into tiny horizontal dashes)
     let v_rel = p.vel_state.xyz - render_u.camera_vel_intensity.xyz;
-    let clip_tail = render_u.view_proj_m * vec4f(world_pos - v_rel * 0.016, 1.0);
+    let clip_tail = render_u.view_proj_m * vec4f(world_pos - v_rel * 0.011, 1.0);
     let delta_px = (ndc_center - clip_tail.xy / max(clip_tail.w, 0.1)) * px_per_ndc;
     let vel_len_px = length(delta_px);
     var axis_px = vec2f(0.0, -1.0);
@@ -977,16 +1362,21 @@ fn vs_particle(
       axis_px = delta_px / vel_len_px;
     }
     let perp_px = vec2f(-axis_px.y, axis_px.x);
-    let stretch = clamp(1.0 + (vel_len_px - clamped_px) * 0.22, 1.0, 1.85);
-    let near_bokeh = smoothstep(0.85, 2.8, dist_m);
+    let stretch = clamp(1.0 + (vel_len_px - clamped_px * 0.65) * 0.10, 1.0, 1.38);
+
+    // Close-up camera bokeh softening (< 2.8 m)
+    let bokeh_soft = 1.0 - smoothstep(1.0, 3.0, dist_m);
     let offset_px = axis_px * (corner.y * clamped_px * stretch) + perp_px * (corner.x * clamped_px);
     ndc_offset = offset_px * ndc_per_px;
-    alpha_scale = dist_fade * area_atten * mix(0.45, 1.0, near_bokeh) * (0.36 + 0.38 * seed);
-    out.params = vec4f(alpha_scale, clip_center.w, kind, seed);
+    alpha_scale = dist_fade * sqrt(area_atten) * mix(1.0, 0.55, bokeh_soft) * (0.42 + 0.44 * seed);
+    param_w = bokeh_soft;
+    variant = f32(idx & 3u);
+    let spin_sign = select(-1.0, 1.0, (idx & 4u) != 0u);
+    rot_or_seed = seed * 6.2831853 + time_s * (0.55 + 1.15 * seed) * spin_sign;
   } else {
-    // Velocity-aligned rain streak with area-conserving output width floor & per-drop length variance
+    // Wide-quad analytical anti-aliased Garg & Nayar rain streak (zero Post-FSR3 0-MSAA dashing!)
     let v_rel = p.vel_state.xyz - render_u.camera_vel_intensity.xyz;
-    let shutter_s = clamp(0.022 * streak_scale * (0.72 + 0.56 * seed), 0.009, 0.056);
+    let shutter_s = clamp(0.024 * streak_scale * (0.72 + 0.56 * seed), 0.010, 0.060);
     let tail_world = world_pos - v_rel * shutter_s;
     let clip_tail = render_u.view_proj_m * vec4f(tail_world, 1.0);
     let ndc_tail = clip_tail.xy / max(clip_tail.w, 0.1);
@@ -997,86 +1387,197 @@ fn vs_particle(
       axis_px = delta_px / raw_len_px;
     }
     let perp_px = vec2f(-axis_px.y, axis_px.x);
-    let len_px = clamp(raw_len_px, 4.0, 84.0);
+    let len_px = clamp(raw_len_px, 6.0, 96.0);
 
-    let width_m = (0.0042 + 0.0040 * seed * seed) * size_scale;
+    // Enforce >= 2.25 px half-width (4.5+ px full quad) so slanted lines NEVER drop pixels at 0 MSAA!
+    let width_m = (0.0034 + 0.0038 * seed * seed) * size_scale;
     let clip_side = render_u.view_proj_m * vec4f(world_pos + render_u.camera_right_outw.xyz * width_m, 1.0);
     let phys_w_px = length((clip_side.xy / max(clip_side.w, 0.1) - ndc_center) * px_per_ndc);
-    let half_w_px = clamp(phys_w_px, 1.25, 4.2) * 0.5;
-    let area_atten = clamp((phys_w_px + 0.28) / max(half_w_px * 2.0, 1.0), 0.22, 1.0);
+    let half_w_px = clamp(max(phys_w_px * 1.45, 2.25), 2.25, 5.5);
+    width_energy = clamp((phys_w_px + 0.36) / (half_w_px * 1.18), 0.15, 1.0);
 
     let offset_px = axis_px * (corner.y * len_px * 0.5) + perp_px * (corner.x * half_w_px);
     ndc_offset = offset_px * ndc_per_px;
-    alpha_scale = dist_fade * area_atten * (0.20 + 0.24 * seed);
-    out.params = vec4f(alpha_scale, clip_center.w, kind, seed);
+    alpha_scale = dist_fade * width_energy * (0.28 + 0.30 * seed);
+    param_w = half_w_px;
+    variant = f32(idx & 7u);
   }
 
   out.position = vec4f((ndc_center + ndc_offset) * clip_center.w, clip_center.z, clip_center.w);
   out.local_uv = corner;
-  out.color_rgb = color_rgb;
+  out.amb_rgb = lit.amb_rgb;
+  out.spec_rgb = lit.spec_rgb;
+  out.params = vec4f(alpha_scale, clip_center.w, kind, param_w);
+  out.extra = vec4f(variant, rot_or_seed, dist_m, width_energy);
   return out;
 }
 
 @fragment
 fn fs_particle(in: ParticleVertexOut) -> @location(0) vec4f {
-  let depth_vis = precip_soft_depth_occlusion(in.position.xy, in.params.y);
+  let depth_vis = precip_soft_depth_occlusion(in.position.xy, in.params.y, -0.04, 0.28);
   if (depth_vis <= 0.005) {
     discard;
   }
 
   let uv = in.local_uv;
-  let kind = in.params.z;
-  var shape_alpha = 0.0;
+  let is_snow = in.params.z > 0.5;
+  let exposure = max(pre_exposure[0], 1.0e-6);
 
-  if (kind > 1.5) {
-    // Delicate rain impact micro-spray: 3 tiny rising droplets + soft contact mist puff
-    let age = in.params.w;
-    let spread = 0.22 + 0.56 * age;
-    let lift = 0.10 + 0.52 * (age - 0.45 * age * age);
-    let d1 = length(uv - vec2f(-spread * 0.72, lift * 0.85));
-    let d2 = length(uv - vec2f(spread * 0.68, lift * 0.78));
-    let d3 = length(uv - vec2f(spread * 0.08, lift * 1.04));
-    let drops =
-      exp(-d1 * d1 * 28.0) +
-      exp(-d2 * d2 * 28.0) +
-      exp(-d3 * d3 * 32.0);
-    let mist_r = length(vec2f(uv.x * 0.9, (uv.y + 0.35) * 1.45));
-    let mist = exp(-mist_r * mist_r * 5.5) * 0.42;
-    let base_cut = smoothstep(-0.75, -0.20, uv.y);
-    shape_alpha = clamp((drops * 0.72 + mist) * base_cut, 0.0, 1.0);
-  } else if (kind > 0.5) {
-    // Organic soft-bokeh snowflake clump with feathery optical halo (no sharp 6-point star)
-    let r = length(uv);
-    if (r >= 1.0) {
+  var shape_alpha = 0.0;
+  var lit_rgb = vec3f(0.0);
+
+  if (is_snow) {
+    let r2 = dot(uv, uv);
+    if (r2 >= 1.0) {
       discard;
     }
-    let ang = atan2(uv.y, uv.x);
-    let phase = in.params.w * 6.2831853;
-    let organic = 0.93 + 0.045 * cos(ang * 3.0 + phase) + 0.025 * sin(ang * 5.0 - phase * 1.7);
-    let rn = r / organic;
-    let core = exp(-rn * rn * 3.6);
-    let feather = smoothstep(1.0, 0.22, rn);
-    shape_alpha = feather * (0.38 + 0.62 * core);
+    // Rotate UV smoothly inside the selected 64x64 organic bokeh snowflake tile (y in [0.5, 0.75))
+    let rot = in.extra.y;
+    let cs = cos(rot);
+    let sn = sin(rot);
+    let ruv = vec2f(uv.x * cs - uv.y * sn, uv.x * sn + uv.y * cs);
+    let tile_idx = clamp(in.extra.x, 0.0, 3.0);
+    let tile_u = (tile_idx + clamp(ruv.x * 0.46 + 0.5, 0.04, 0.96)) * 0.25;
+    let tile_v = 0.5 + clamp(ruv.y * 0.46 + 0.5, 0.04, 0.96) * 0.25;
+    let atlas = textureSampleLevel(optical_atlas, atlas_sampler, vec2f(tile_u, tile_v), 0.0);
+
+    let bokeh_soft = in.params.w;
+    let bokeh_disc = smoothstep(1.0, 0.18, sqrt(r2));
+    shape_alpha = mix(atlas.a, bokeh_disc * 0.78, bokeh_soft * 0.55);
+
+    let snow_tint = vec3f(0.95, 0.975, 1.0);
+    let core_glow = 0.68 + 0.36 * atlas.r;
+    lit_rgb = (in.amb_rgb * core_glow + in.spec_rgb * (0.50 * atlas.r + 0.62 * atlas.b)) * snow_tint;
   } else {
-    // Glossy tapered motion-blur raindrop: bright leading tip (+uv.y) + soft trailing tail (-uv.y)
-    let perp = exp(-uv.x * uv.x * 6.8);
-    let tail_taper = smoothstep(-1.0, 0.55, uv.y);
-    let head_cap = smoothstep(1.0, 0.72, uv.y);
-    let head_glint = 0.52 + 0.65 * smoothstep(0.05, 0.78, uv.y);
-    shape_alpha = perp * tail_taper * head_cap * head_glint;
+    // Garg & Nayar (2006) optical rain streak with analytical pixel-width anti-aliasing
+    let half_w_px = max(in.params.w, 2.25);
+    let radial_px = abs(uv.x) * half_w_px;
+    // Continuous >= 1.35 px anti-aliased cross-section guarantees ZERO pixel gaps on slanted drops
+    let aa_perp = 1.0 - smoothstep(0.28, max(half_w_px * 0.92, 1.45), radial_px);
+
+    let col_idx = clamp(in.extra.x, 0.0, 7.0);
+    let streak_u = (col_idx + clamp(uv.x * 0.48 + 0.5, 0.03, 0.97)) * 0.125;
+    let streak_v = clamp(uv.y * 0.5 + 0.5, 0.01, 0.99) * 0.5;
+    let atlas = textureSampleLevel(optical_atlas, atlas_sampler, vec2f(streak_u, streak_v), 0.0);
+
+    let long_env = smoothstep(-1.0, 0.48, uv.y) * smoothstep(1.0, 0.78, uv.y);
+    shape_alpha = max(atlas.a, aa_perp * long_env * 0.58) * (0.45 + 0.55 * aa_perp);
+
+    // Glassy raindrop optical shading: translucent ambient body + crisp oscillatory Fresnel/specular core
+    let glass_body_tint = vec3f(0.80, 0.88, 0.97);
+    let spec_glint_tint = vec3f(0.96, 0.98, 1.0);
+    lit_rgb =
+      in.amb_rgb * glass_body_tint * (0.48 * atlas.b + 0.58 * atlas.g + 0.18 * aa_perp) +
+      in.spec_rgb * spec_glint_tint * (0.42 * atlas.g + 1.55 * atlas.r);
   }
 
-  let alpha = clamp(shape_alpha * in.params.x * depth_vis, 0.0, 0.85);
+  let alpha = clamp(shape_alpha * in.params.x * depth_vis, 0.0, 0.88);
+  if (alpha <= 0.003) {
+    discard;
+  }
+  let radiance = eengine_linear_rec709_to_rec2020(lit_rgb * exposure);
+  return vec4f(radiance * alpha, alpha);
+}
+
+// --- Draw 3: Decoupled Persistent Edgerton Water-Crown Ground & Roof Splashes ---
+
+@vertex
+fn vs_splash(
+  @builtin(vertex_index) vertex_index: u32,
+  @builtin(instance_index) instance_index: u32
+) -> SplashVertexOut {
+  var out: SplashVertexOut;
+  let idx = visible_splash_indices[instance_index];
+  let sp = splashes[idx];
+
+  let cam_pos = render_u.camera_pos_mode.xyz;
+  let out_size = vec2f(render_u.camera_right_outw.w, render_u.camera_up_outh.w);
+  let px_per_ndc = out_size * 0.5;
+  let ndc_per_px = 2.0 / max(out_size, vec2f(1.0));
+
+  let world_pos = sp.pos_age.xyz;
+  let age_norm = clamp(sp.pos_age.w / max(sp.params.x, 0.12), 0.0, 1.0);
+  let rad_m = sp.params.y * (0.85 + 0.55 * age_norm);
+
+  let to_sp = world_pos - cam_pos;
+  let dist_m = max(length(to_sp), 0.1);
+  let view_dir = to_sp / dist_m;
+  let clip_center = render_u.view_proj_m * vec4f(world_pos, 1.0);
+  if (clip_center.w <= 0.15) {
+    out.position = vec4f(0.0, 0.0, 2.0, 1.0);
+    return out;
+  }
+
+  let ndc_center = clip_center.xy / clip_center.w;
+  let clip_right = render_u.view_proj_m * vec4f(world_pos + render_u.camera_right_outw.xyz * rad_m, 1.0);
+  let clip_up = render_u.view_proj_m * vec4f(world_pos + vec3f(0.0, rad_m * 1.18, 0.0), 1.0);
+  let rad_x_px = clamp(length((clip_right.xy / max(clip_right.w, 0.1) - ndc_center) * px_per_ndc), 2.5, 22.0);
+  let rad_y_px = clamp(length((clip_up.xy / max(clip_up.w, 0.1) - ndc_center) * px_per_ndc), 2.5, 22.0);
+
+  // Quad anchored at bottom (y in [0..1]) so crown rises cleanly above ground contact plane
+  let corners = array<vec2f, 6>(
+    vec2f(-1.0, 0.0),
+    vec2f(1.0, 0.0),
+    vec2f(1.0, 1.0),
+    vec2f(-1.0, 0.0),
+    vec2f(1.0, 1.0),
+    vec2f(-1.0, 1.0)
+  );
+  let corner = corners[vertex_index];
+  let ndc_offset = vec2f(corner.x * rad_x_px, (corner.y - 0.12) * rad_y_px) * ndc_per_px;
+
+  let lit = precip_eval_lighting_shadowed(world_pos, view_dir, false);
+  let dist_fade = smoothstep(0.85, 2.2, dist_m) * (1.0 - smoothstep(9.5, 16.5, dist_m));
+  let life_fade = smoothstep(0.0, 0.10, age_norm) * pow(1.0 - age_norm, 1.25);
+  let alpha_scale = dist_fade * life_fade * sp.params.w * 0.34;
+
+  out.position = vec4f((ndc_center + ndc_offset) * clip_center.w, clip_center.z, clip_center.w);
+  out.local_uv = vec2f(corner.x * 0.5 + 0.5, corner.y);
+  out.amb_rgb = lit.amb_rgb;
+  out.spec_rgb = lit.spec_rgb;
+  out.params = vec4f(alpha_scale, clip_center.w, age_norm, sp.params.z);
+  return out;
+}
+
+@fragment
+fn fs_splash(in: SplashVertexOut) -> @location(0) vec4f {
+  // Tight ground-contact-aware soft depth test: never self-occludes on floors while
+  // strictly preventing back-surface bleed through curved objects like spheres/pillars.
+  let depth_vis = precip_soft_depth_occlusion(in.position.xy, in.params.y, -0.10, 0.14);
+  if (depth_vis <= 0.005) {
+    discard;
+  }
+
+  let age_norm = clamp(in.params.z, 0.0, 0.999);
+  let f_pos = age_norm * 3.0;
+  let f0 = floor(f_pos);
+  let f1 = min(f0 + 1.0, 3.0);
+  let blend = fract(f_pos);
+
+  // Randomly mirror X per splash seed for natural variety
+  let lu = select(in.local_uv.x, 1.0 - in.local_uv.x, in.params.w > 0.5);
+  let lv = clamp(in.local_uv.y, 0.02, 0.98);
+  let v_atlas = 0.75 + lv * 0.25;
+  let u0 = (f0 + clamp(lu, 0.02, 0.98)) * 0.25;
+  let u1 = (f1 + clamp(lu, 0.02, 0.98)) * 0.25;
+
+  let s0 = textureSampleLevel(optical_atlas, atlas_sampler, vec2f(u0, v_atlas), 0.0);
+  let s1 = textureSampleLevel(optical_atlas, atlas_sampler, vec2f(u1, v_atlas), 0.0);
+  let splash_tex = mix(s0, s1, blend);
+
+  let alpha = clamp(splash_tex.a * in.params.x * depth_vis, 0.0, 0.78);
   if (alpha <= 0.003) {
     discard;
   }
   let exposure = max(pre_exposure[0], 1.0e-6);
-  let tint = select(vec3f(0.84, 0.90, 0.98), vec3f(0.95, 0.97, 1.0), kind > 0.5 && kind < 1.5);
-  let radiance = eengine_linear_rec709_to_rec2020(in.color_rgb * tint * exposure);
+  let lit_rgb =
+    in.amb_rgb * vec3f(0.84, 0.90, 0.98) * (0.55 + 0.50 * splash_tex.b) +
+    in.spec_rgb * vec3f(0.98, 0.99, 1.0) * (1.25 * splash_tex.r + 0.35 * splash_tex.g);
+  let radiance = eengine_linear_rec709_to_rec2020(lit_rgb * exposure);
   return vec4f(radiance * alpha, alpha);
 }
 
-// --- Draw 2: Single-Pass Dual-Layer Wind-Slanted Far Rain / Snow Curtains (20 m + 38 m fused) ---
+// --- Draw 1: High-Tessellation (64x4) Seamless Wind-Sheared Far Rain / Snow Curtains ---
 
 struct CurtainVertexOut {
   @builtin(position) position: vec4f,
@@ -1084,78 +1585,77 @@ struct CurtainVertexOut {
   @location(1) curtain_uv: vec2f,
   @location(2) view_z_m: f32,
   @location(3) lit_rgb: vec3f,
+  @location(4) wind_tangent: f32,
 };
-
-fn curtain_hash_u32(ix: u32, iy: i32) -> f32 {
-  var h = (ix * 374761393u) ^ (bitcast<u32>(iy) * 668265263u);
-  h = (h ^ (h >> 13u)) * 1274126177u;
-  return f32((h ^ (h >> 16u)) & 0x00ffffffu) / 16777216.0;
-}
-
-// Fast power-of-2 periodic 2D value noise (zero float division, seamless across u=0..1)
-fn curtain_periodic_noise_pow2(p: vec2f, mask_x: u32) -> f32 {
-  let i = vec2i(floor(p));
-  let f = fract(p);
-  let u = f * f * (3.0 - 2.0 * f);
-  let ix0 = bitcast<u32>(i.x) & mask_x;
-  let ix1 = (ix0 + 1u) & mask_x;
-  let a = curtain_hash_u32(ix0, i.y);
-  let b = curtain_hash_u32(ix1, i.y);
-  let c = curtain_hash_u32(ix0, i.y + 1);
-  let d = curtain_hash_u32(ix1, i.y + 1);
-  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
-}
 
 @vertex
 fn vs_curtain(@builtin(vertex_index) vertex_index: u32) -> CurtainVertexOut {
   var out: CurtainVertexOut;
-  const SEGMENTS: u32 = 32u;
-  let seg = vertex_index / 6u;
-  let corner_idx = vertex_index - seg * 6u;
+  const SEGMENTS: u32 = ${PRECIPITATION_CURTAIN_SEGMENTS}u;
+  const ROWS: u32 = ${PRECIPITATION_CURTAIN_ROWS}u;
+
+  let quad_idx = vertex_index / 6u;
+  let corner_idx = vertex_index - quad_idx * 6u;
+  let row = quad_idx / SEGMENTS;
+  let seg = quad_idx - row * SEGMENTS;
 
   let u_corners = array<f32, 6>(0.0, 1.0, 1.0, 0.0, 1.0, 0.0);
   let v_corners = array<f32, 6>(0.0, 0.0, 1.0, 0.0, 1.0, 1.0);
   let u0 = (f32(seg) + u_corners[corner_idx]) / f32(SEGMENTS);
-  let v0 = v_corners[corner_idx];
+  let v0 = (f32(row) + v_corners[corner_idx]) / f32(ROWS);
 
-  let radius = 22.0;
-  let half_h = 26.0;
+  let radius = 28.0;
+  let half_h = 24.0;
   let angle = u0 * 6.28318530718;
+  let ca = cos(angle);
+  let sa = sin(angle);
 
   let cam_pos = render_u.camera_pos_mode.xyz;
   let is_snow = u32(round(render_u.camera_pos_mode.w)) == 2u;
   let wind_xz = vec2f(render_u.sky_ambient_windx.w, render_u.wind_z_tuning.x);
   let y_rel = (v0 * 2.0 - 1.0) * half_h;
-  // Tilt upper cylinder opposite wind (clamped within 45% of radius so 20 m/s blizzards never self-fold)
-  let tilt_factor = select(0.024, 0.045, is_snow);
-  let raw_tilt_xz = -wind_xz * (y_rel * tilt_factor);
-  let tilt_len = length(raw_tilt_xz);
-  let max_tilt = radius * 0.42;
-  let tilt_xz = select(raw_tilt_xz, raw_tilt_xz * (max_tilt / max(tilt_len, 1.0e-4)), tilt_len > max_tilt);
 
+  // Keep cylinder geometry strictly vertical & smooth; all wind-driven streak slant happens
+  // cleanly in seamless UV space -> geometrically impossible to ever crease or fold!
   let world_pos = vec3f(
-    cam_pos.x + cos(angle) * radius + tilt_xz.x,
+    cam_pos.x + ca * radius,
     cam_pos.y + y_rel,
-    cam_pos.z + sin(angle) * radius + tilt_xz.y
+    cam_pos.z + sa * radius
   );
   let clip = render_u.view_proj_m * vec4f(world_pos, 1.0);
   let view_dir = normalize(world_pos - cam_pos);
-  let lit = precip_eval_lighting(world_pos, view_dir, is_snow) * 0.78;
-  let tint = select(vec3f(0.76, 0.83, 0.92), vec3f(0.90, 0.94, 0.99), is_snow);
-  let exposure = max(pre_exposure[0], 1.0e-6);
+
+  // Smooth Cloud BSM macro lighting on curtain (zero coarse-vertex building shadow jumps!)
+  let sun_dir = normalize(render_u.sun_dir_time.xyz);
+  let cloud_tau = cloud_bsm_macro_tau_fast(world_pos);
+  let cloud_vis = exp(-min(cloud_tau * 0.55, 6.0));
+  let cos_sun = dot(view_dir, sun_dir);
+  let sun_phase = select(
+    0.16 + 0.52 * pow(clamp(cos_sun * 0.5 + 0.5, 0.0, 1.0), 3.6),
+    0.34 + 0.44 * pow(clamp(cos_sun * 0.5 + 0.5, 0.0, 1.0), 2.5),
+    is_snow
+  );
+  let amb = render_u.sky_ambient_windx.rgb * (select(0.48, 0.72, is_snow) * mix(0.76, 1.0, cloud_vis));
+  let dir = render_u.sun_color_curtains.rgb * (sun_phase * cloud_vis * 0.65);
+  let tint = select(vec3f(0.78, 0.85, 0.94), vec3f(0.92, 0.95, 1.0), is_snow);
+  let combined_lit = (amb + dir) * tint;
+
+  // Project horizontal wind onto cylinder unit tangent (-sin(a), cos(a)) for seamless UV wind shear
+  let wind_tan = clamp(dot(wind_xz, vec2f(-sa, ca)) * 0.065, -1.0, 1.0);
 
   out.position = clip;
   out.world_pos_m = world_pos;
   out.curtain_uv = vec2f(u0, v0);
   out.view_z_m = max(clip.w, 0.1);
-  out.lit_rgb = eengine_linear_rec709_to_rec2020(lit * tint * exposure);
+  out.lit_rgb = combined_lit;
+  out.wind_tangent = wind_tan;
   return out;
 }
 
 @fragment
 fn fs_curtain(in: CurtainVertexOut) -> @location(0) vec4f {
   let intensity = clamp(render_u.camera_vel_intensity.w, 0.0, 1.0);
-  let v_fade = smoothstep(0.08, 0.36, in.curtain_uv.y) * smoothstep(0.92, 0.56, in.curtain_uv.y);
+  let v_fade = smoothstep(0.06, 0.32, in.curtain_uv.y) * smoothstep(0.94, 0.54, in.curtain_uv.y);
   if (intensity * v_fade <= 0.005) {
     discard;
   }
@@ -1165,9 +1665,10 @@ fn fs_curtain(in: CurtainVertexOut) -> @location(0) vec4f {
     discard;
   }
 
-  // Single-tap roof height lookup with 3.6 m smooth vertical feather (no hard seam across arches)
+  // Occlude curtain ONLY underneath roofs (y < occ.y); open sky above roofs (y >= occ.y) stays 1.0
+  // so buildings never carve invisible vertical cutout chimneys into blizzard/storm sheets!
   let occ = precipitation_point_blocker_y(in.world_pos_m, surface_weather, occlusion_depth);
-  let roof_vis = select(1.0, smoothstep(0.0, 3.6, in.world_pos_m.y - occ.y), occ.x > 0.5);
+  let roof_vis = select(1.0, smoothstep(-1.4, 0.05, in.world_pos_m.y - occ.y), occ.x > 0.5);
   if (roof_vis <= 0.01) {
     discard;
   }
@@ -1176,46 +1677,44 @@ fn fs_curtain(in: CurtainVertexOut) -> @location(0) vec4f {
   let dual_layer = render_u.sun_color_curtains.w > 1.5;
   let time_s = render_u.sun_dir_time.w;
   let theta = in.curtain_uv.x * 6.28318530718;
-  // Cheap analytic seamless rolling squall modulation (zero extra hash/noise taps)
-  let squall = 0.72 + 0.18 * sin(theta * 5.0 + time_s * 0.45 + in.curtain_uv.y * 2.5)
-    + 0.10 * cos(theta * 11.0 - time_s * 0.32);
+
+  // Organic rolling wind squall modulation across the horizon
+  let squall =
+    0.70 +
+    0.18 * sin(theta * 4.0 + time_s * 0.42 + in.curtain_uv.y * 2.2) +
+    0.12 * cos(theta * 9.0 - time_s * 0.28);
 
   var sheet = 0.0;
   if (is_snow) {
-    let n1 = curtain_periodic_noise_pow2(
-      vec2f(in.curtain_uv.x * 128.0 + time_s * 1.1, in.curtain_uv.y * 16.0 + time_s * 1.2),
-      127u
-    );
-    var veil = (0.30 + 0.70 * n1) * 0.044;
+    let shear_u = in.wind_tangent * in.curtain_uv.y * 0.55;
+    let uv1 = vec2f(in.curtain_uv.x * 5.0 + shear_u + time_s * 0.14, in.curtain_uv.y * 2.2 + time_s * 0.24);
+    let s1 = textureSampleLevel(curtain_sheet, curtain_sampler, uv1, 0.0);
+    var veil = (0.28 + 0.72 * s1.b) * 0.056;
     if (dual_layer) {
-      let n2 = curtain_periodic_noise_pow2(
-        vec2f(in.curtain_uv.x * 256.0 - time_s * 0.7, in.curtain_uv.y * 26.0 + time_s * 0.85),
-        255u
-      );
-      veil = veil + (0.25 + 0.75 * n2) * 0.028;
+      let uv2 = vec2f(in.curtain_uv.x * 9.0 + shear_u * 1.35 - time_s * 0.09, in.curtain_uv.y * 3.8 + time_s * 0.16);
+      let s2 = textureSampleLevel(curtain_sheet, curtain_sampler, uv2, 0.0);
+      veil = veil + (0.24 + 0.76 * s2.a) * 0.036;
     }
     sheet = veil * squall * intensity;
   } else {
-    // High-frequency fine wind-slanted rain sheet (near 20 m + optional fused far 38 m band)
-    let f1 = curtain_periodic_noise_pow2(
-      vec2f(in.curtain_uv.x * 256.0, in.curtain_uv.y * 3.6 + time_s * 3.4),
-      255u
-    );
-    var mist = (0.32 + 0.68 * smoothstep(0.28, 0.88, f1)) * 0.052;
+    let shear_u = in.wind_tangent * in.curtain_uv.y * 0.35;
+    let uv1 = vec2f(in.curtain_uv.x * 6.0 + shear_u, in.curtain_uv.y * 1.45 + time_s * 1.85);
+    let r1 = textureSampleLevel(curtain_sheet, curtain_sampler, uv1, 0.0);
+    var mist = (0.26 + 0.74 * r1.r) * 0.064;
     if (dual_layer) {
-      let f2 = curtain_periodic_noise_pow2(
-        vec2f(in.curtain_uv.x * 512.0 + 37.0, in.curtain_uv.y * 5.2 + time_s * 4.4),
-        511u
-      );
-      mist = mist + (0.28 + 0.72 * smoothstep(0.32, 0.90, f2)) * 0.036;
+      let uv2 = vec2f(in.curtain_uv.x * 11.0 + shear_u * 1.25 + 0.37, in.curtain_uv.y * 2.1 + time_s * 2.45);
+      let r2 = textureSampleLevel(curtain_sheet, curtain_sampler, uv2, 0.0);
+      mist = mist + (0.24 + 0.76 * r2.g) * 0.042;
     }
     sheet = mist * squall;
   }
 
-  let alpha = clamp(sheet * intensity * v_fade * depth_vis * roof_vis, 0.0, 0.16);
+  let alpha = clamp(sheet * intensity * v_fade * depth_vis * roof_vis, 0.0, 0.18);
   if (alpha <= 0.002) {
     discard;
   }
-  return vec4f(in.lit_rgb * alpha, alpha);
+  let exposure = max(pre_exposure[0], 1.0e-6);
+  let radiance = eengine_linear_rec709_to_rec2020(in.lit_rgb * exposure);
+  return vec4f(radiance * alpha, alpha);
 }
 `;

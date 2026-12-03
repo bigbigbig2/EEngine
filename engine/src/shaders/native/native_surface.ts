@@ -1043,12 +1043,14 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
   ${
     surfaceWeather
       ? `let weather_meters_per_world = ${profile.physicalSun ? "max(native_physical_sun.world_to_unit * 1000.0, 1.0e-4)" : "1.0"};
+  let weather_sun_dir = ${profile.physicalSun ? "normalize(native_physical_sun.sun_direction_world)" : "normalize(vec3f(0.35, 0.78, 0.52))"};
   native_apply_surface_weather(
     &material,
     &mapped_normal,
     normal,
     position * weather_meters_per_world,
     settings.camera_position_exposure.xyz * weather_meters_per_world,
+    weather_sun_dir,
     resolved.flags,
     metallic
   );`

@@ -2076,7 +2076,9 @@ function compileSceneGraph(
           f.precipitationOwner.encode(context.encoder as GPUCommandContext, f.precipitation, {
             colorTargetView: resolveTextureView(colorRes.gpu_texture ?? colorRes),
             sceneDepthView: resolveTextureView(depthRes.gpu_texture ?? depthRes),
-            preExposureBuffer: preExpBuf
+            preExposureBuffer: preExpBuf,
+            cloudParametersBuffer: f.environment?.clouds?.parameters,
+            cloudBsmView: f.environment?.clouds?.bsm
           });
         }
       )
