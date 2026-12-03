@@ -235,7 +235,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 }
 `;
 
-// 2. DetailErosion 32^3 RGBA8 (WickedEngine volumetricCloud_detailnoiseCS.hlsl)
+// 2. DetailErosion 64^3 RGBA8 (WickedEngine volumetricCloud_detailnoiseCS.hlsl)
 export const CLOUD_BAKE_DETAIL_EROSION_WGSL = /* wgsl */ `
 ${CLOUD_NOISE_CORE_WGSL}
 
@@ -249,11 +249,11 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   }
   let pos = (vec3f(id) + 0.5) / vec3f(dims);
 
-  // Integer periodic cell counts (5, 8, 10) matching WickedEngine detailnoiseCS with zero seam wrapping.
-  // Remap [-0.35, 0.88] -> [0, 1] preserves full 8-bit dynamic range for crisp Worley cauliflower erosion.
-  let worley_large = cloud_remap_01(cloud_get_worley_3_octaves(pos, 5.0, 0.0), -0.35, 0.88);
-  let worley_medium = cloud_remap_01(cloud_get_worley_3_octaves(pos, 8.0, 0.0), -0.35, 0.88);
-  let worley_small = cloud_remap_01(cloud_get_worley_3_octaves(pos, 10.0, 0.0), -0.35, 0.88);
+  // Nyquist-safe periodic Worley cell counts (4, 7, 11) in 64^3:
+  // preserves razor-sharp cauliflower billows at both mip 0 (64^3) and mip 1 (32^3) without grey washout.
+  let worley_large = cloud_remap_01(cloud_get_worley_3_octaves(pos, 4.0, 0.0), -0.35, 0.88);
+  let worley_medium = cloud_remap_01(cloud_get_worley_3_octaves(pos, 7.0, 0.0), -0.35, 0.88);
+  let worley_small = cloud_remap_01(cloud_get_worley_3_octaves(pos, 11.0, 0.0), -0.35, 0.88);
 
   textureStore(out_tex, vec3i(id), vec4f(worley_large, worley_medium, worley_small, 1.0));
 }

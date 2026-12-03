@@ -263,11 +263,13 @@ async function sampleNoiseStatsAndTiling(device, selection) {
             var s2 = vec4f(0.0);
             var s3 = vec4f(0.0);
             var n = 0.0;
+            let d_dims = vec3i(textureDimensions(detail_tex));
+            let d_step = max(d_dims.x / 8, 1);
             for (var z = 0; z < 8; z++) {
               for (var y = 0; y < 8; y++) {
                 for (var x = 0; x < 8; x++) {
                   s0 += textureLoad(base_shape, vec3i(x * 16, y * 16, z * 16), 0);
-                  s1 += textureLoad(detail_tex, vec3i(x * 4, y * 4, z * 4), 0);
+                  s1 += textureLoad(detail_tex, vec3i(x * d_step, y * d_step, z * d_step), 0);
                   n += 1.0;
                 }
               }
@@ -280,21 +282,24 @@ async function sampleNoiseStatsAndTiling(device, selection) {
                 n2 += 1.0;
               }
             }
-            // Check 3D periodic wrap seam: compare seam delta |tex(0) - tex(N-1)| vs interior delta |tex(64) - tex(63)|
+            // Check 3D periodic wrap seam: compare seam delta |tex(0) - tex(N-1)| vs interior delta |tex(N/2) - tex(N/2-1)|
             var base_seam = 0.0;
             var base_interior = 0.0;
             var detail_seam = 0.0;
             var detail_interior = 0.0;
+            let d_last = d_dims.x - 1;
+            let d_mid = d_dims.x / 2;
+            let d_stride = max(d_dims.x / 16, 1);
             for (var y = 0; y < 16; y++) {
               for (var z = 0; z < 16; z++) {
                 let by = y * 8;
                 let bz = z * 8;
                 base_seam += abs(textureLoad(base_shape, vec3i(0, by, bz), 0).r - textureLoad(base_shape, vec3i(127, by, bz), 0).r);
                 base_interior += abs(textureLoad(base_shape, vec3i(64, by, bz), 0).r - textureLoad(base_shape, vec3i(63, by, bz), 0).r);
-                let dy = y * 2;
-                let dz = z * 2;
-                detail_seam += abs(textureLoad(detail_tex, vec3i(0, dy, dz), 0).r - textureLoad(detail_tex, vec3i(31, dy, dz), 0).r);
-                detail_interior += abs(textureLoad(detail_tex, vec3i(16, dy, dz), 0).r - textureLoad(detail_tex, vec3i(15, dy, dz), 0).r);
+                let dy = y * d_stride;
+                let dz = z * d_stride;
+                detail_seam += abs(textureLoad(detail_tex, vec3i(0, dy, dz), 0).r - textureLoad(detail_tex, vec3i(d_last, dy, dz), 0).r);
+                detail_interior += abs(textureLoad(detail_tex, vec3i(d_mid, dy, dz), 0).r - textureLoad(detail_tex, vec3i(d_mid - 1, dy, dz), 0).r);
               }
             }
             stats[0] = s0 / n;

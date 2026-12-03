@@ -822,9 +822,13 @@ function compileSceneGraph(
   }
   if (request.clouds) {
     const owner = initial.clouds!;
+    // Allocate cloud grid against output resolution so renderScale < 1 (e.g. 0.7x FSR3) does not
+    // compound with viewDivisor to collapse volumetric clouds to 0.35x / 0.175x of output width.
+    const cloudTargetW = Math.max(request.internalWidth, request.outputWidth);
+    const cloudTargetH = Math.max(request.internalHeight, request.outputHeight);
     const products = owner.allocate(
-      request.internalWidth,
-      request.internalHeight,
+      cloudTargetW,
+      cloudTargetH,
       initial.environment!.clouds!.viewDivisor,
       initial.environment!.clouds!.viewPhaseStride
     );
@@ -838,8 +842,8 @@ function compileSceneGraph(
         bind(name, (bindings) =>
           select(
             bindings.clouds!.allocate(
-              request.internalWidth,
-              request.internalHeight,
+              cloudTargetW,
+              cloudTargetH,
               bindings.environment!.clouds!.viewDivisor,
               bindings.environment!.clouds!.viewPhaseStride
             ),

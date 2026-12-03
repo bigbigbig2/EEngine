@@ -54,7 +54,60 @@ fn cloud_upsample_gaussian(x: f32, sigma: f32) -> f32 {
   return exp(-(x * x) / (2.0 * sigma * sigma));
 }
 
-// WickedEngine volumetricCloud_upsamplePS.hlsl: fast bilinear interior + 3x3 Gaussian bilateral edge filter.
+// Ringing-clamped 5-tap Catmull-Rom bicubic upsampler for interior sky clouds:
+// preserves crisp cauliflower silhouettes without bilinear softening or bright-edge ringing halos.
+fn cloud_sample_catmull_rom_clamped(
+  uv: vec2f,
+  c00: vec2i,
+  c10: vec2i,
+  c01: vec2i,
+  c11: vec2i,
+  samp: sampler
+) -> vec4f {
+  let tex_size = vec2f(textureDimensions(cloud_l));
+  let sample_pos = uv * tex_size;
+  let tex_pos1 = floor(sample_pos - 0.5) + 0.5;
+  let f = sample_pos - tex_pos1;
+
+  let w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+  let w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+  let w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+  let w3 = f * f * (-0.5 + 0.5 * f);
+
+  let w12 = w1 + w2;
+  let offset12 = w2 / max(w12, vec2f(1e-5));
+
+  let inv_size = vec2f(1.0) / tex_size;
+  let uv0 = clamp((tex_pos1 - 1.0) * inv_size, vec2f(0.0), vec2f(1.0));
+  let uv3 = clamp((tex_pos1 + 2.0) * inv_size, vec2f(0.0), vec2f(1.0));
+  let uv12 = clamp((tex_pos1 + offset12) * inv_size, vec2f(0.0), vec2f(1.0));
+
+  let wt = w12.x * w0.y;
+  let wl = w0.x * w12.y;
+  let wc = w12.x * w12.y;
+  let wr = w3.x * w12.y;
+  let wb = w12.x * w3.y;
+  let w_sum = wt + wl + wc + wr + wb;
+
+  var res = vec4f(0.0);
+  res += textureSampleLevel(cloud_l, samp, vec2f(uv12.x, uv0.y), 0.0) * wt;
+  res += textureSampleLevel(cloud_l, samp, vec2f(uv0.x, uv12.y), 0.0) * wl;
+  res += textureSampleLevel(cloud_l, samp, vec2f(uv12.x, uv12.y), 0.0) * wc;
+  res += textureSampleLevel(cloud_l, samp, vec2f(uv3.x, uv12.y), 0.0) * wr;
+  res += textureSampleLevel(cloud_l, samp, vec2f(uv12.x, uv3.y), 0.0) * wb;
+  res /= max(w_sum, 1e-5);
+
+  let s00 = textureLoad(cloud_l, c00, 0);
+  let s10 = textureLoad(cloud_l, c10, 0);
+  let s01 = textureLoad(cloud_l, c01, 0);
+  let s11 = textureLoad(cloud_l, c11, 0);
+  let lo = min(min(s00, s10), min(s01, s11));
+  let hi = max(max(s00, s10), max(s01, s11));
+  let clamped = clamp(res, lo, hi);
+  return vec4f(max(clamped.rgb, vec3f(0.0)), clamp(clamped.a, 0.0, 1.0));
+}
+
+// WickedEngine volumetricCloud_upsamplePS.hlsl: ringing-clamped Catmull-Rom interior + 3x3 Gaussian bilateral edge filter.
 fn cloud_upsample_bilateral(
   pixel_id: vec2u,
   full_size: vec2u,
@@ -65,8 +118,9 @@ fn cloud_upsample_bilateral(
   let cloud_dims = vec2i(textureDimensions(cloud_l));
   let cloud_dims_f = vec2f(cloud_dims);
   let inv_dims = vec2f(1.0) / cloud_dims_f;
-  let cpos = (vec2f(pixel_id) + 0.5 + jitter_px) / f32(cloud_view.size.w);
-  let cloud_uv = clamp(cpos * inv_dims, vec2f(0.0), vec2f(1.0));
+  // Resolution-independent UV mapping handles renderScale != 1 cleanly when cloud_l targets output res.
+  let cloud_uv = clamp((vec2f(pixel_id) + 0.5 + jitter_px) / vec2f(max(full_size, vec2u(1u))), vec2f(0.0), vec2f(1.0));
+  let cpos = cloud_uv * cloud_dims_f;
 
   let cbase = vec2i(floor(cpos - 0.5));
   let c00 = clamp(cbase, vec2i(0), cloud_dims - vec2i(1));
@@ -88,11 +142,11 @@ fn cloud_upsample_bilateral(
     max(abs(t_scene_km - d01), abs(t_scene_km - d11))
   );
   if (diff_max < t_scene_km * 0.2) {
-    return textureSampleLevel(cloud_l, samp, cloud_uv, 0.0);
+    return cloud_sample_catmull_rom_clamped(cloud_uv, c00, c10, c01, c11, samp);
   }
 
   // Depth discontinuity silhouette: WickedEngine 3x3 Gaussian spatial * range bilateral filter
-  let center_coord = clamp(vec2i(pixel_id / cloud_view.size.w), vec2i(0), cloud_dims - vec2i(1));
+  let center_coord = clamp(vec2i(cpos), vec2i(0), cloud_dims - vec2i(1));
   var sum_col = vec4f(0.0);
   var sum_w = 0.0;
   for (var oy = -1; oy <= 1; oy++) {
@@ -115,11 +169,12 @@ fn cloud_upsample_bilateral(
 }
 
 // Conservative 4-tap minimum cloud transmittance for ultra-bright 50,000-radiance celestial disks:
-// prevents half-res bilinear filtering at cloud edges from leaking T=1 clear sky across the sun,
+// prevents half-res filtering at cloud edges from leaking T=1 clear sky across the sun,
 // and ensures 95%+ opaque clouds smoothly extinguish direct sun disk burn-through.
-fn cloud_celestial_visibility(pixel_id: vec2u, jitter_px: vec2f) -> f32 {
+fn cloud_celestial_visibility(pixel_id: vec2u, full_size: vec2u, jitter_px: vec2f) -> f32 {
   let cloud_dims = vec2i(textureDimensions(cloud_l));
-  let cpos = (vec2f(pixel_id) + 0.5 + jitter_px) / f32(cloud_view.size.w);
+  let cloud_uv = clamp((vec2f(pixel_id) + 0.5 + jitter_px) / vec2f(max(full_size, vec2u(1u))), vec2f(0.0), vec2f(1.0));
+  let cpos = cloud_uv * vec2f(cloud_dims);
   let cbase = vec2i(floor(cpos - 0.5));
   let c00 = clamp(cbase, vec2i(0), cloud_dims - vec2i(1));
   let c10 = clamp(cbase + vec2i(1, 0), vec2i(0), cloud_dims - vec2i(1));
@@ -260,7 +315,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         moon_disk = atmosphere_moon_disk_radiance(direction, moon, sun, environment.moon_intensity, nx, ny);
       }
       let far_celestial = (atmosphere_solar_luminance(environment.sun_irradiance) * disk + moon_disk) * sky.transmittance;
-      let celestial_vis = select(cloud_trans, cloud_celestial_visibility(id.xy, jitter_px), need_quad);
+      let celestial_vis = select(cloud_trans, cloud_celestial_visibility(id.xy, size, jitter_px), need_quad);
       var solar_aureole = vec3f(0.0);
       if (environment.solar_disabled == 0u && dot(direction, sun) > 0.80) {
         let sun_dir_irr = atmosphere_sun_direct_irradiance(origin, environment, transmittance, lut_sampler);
@@ -474,7 +529,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       // buildings/silhouettes remain razor-sharp with zero cloud bleed.
       let dist_km = opaque_ray_dist * environment.world_to_unit;
       let c_dims = vec2i(textureDimensions(cloud_l));
-      let center_c = clamp(vec2i(id.xy / cloud_view.size.w), vec2i(0), c_dims - vec2i(1));
+      let center_c = clamp(vec2i(uv * vec2f(c_dims)), vec2i(0), c_dims - vec2i(1));
       var c_sum_rad = vec3f(0.0);
       var c_sum_t = 0.0;
       var c_sum_blend = 0.0;

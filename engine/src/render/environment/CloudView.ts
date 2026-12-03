@@ -49,9 +49,8 @@ struct CloudTemporalSettings {
   wind_dt: vec4f,
 };
 
-fn cloud_pixel_center(pixel: vec2u, depth_dims: vec2u, divisor: u32) -> vec2f {
-  let begin = pixel * divisor;
-  return vec2f(begin) + 0.5 * vec2f(min(vec2u(divisor), depth_dims - begin));
+fn cloud_pixel_uv(pixel: vec2u, resolved_dims: vec2u) -> vec2f {
+  return (vec2f(pixel) + 0.5) / vec2f(max(resolved_dims, vec2u(1u)));
 }
 
 // Single-tap conservative Reverse-Z min (farthest) depth via HZB pyramid (0.0 = sky).
@@ -109,9 +108,8 @@ fn main(@builtin(global_invocation_id) tid: vec3u) {
   let resolved_pixel = min(tid.xy * stride + sub_offset, resolved_dims - vec2u(1u));
 
   let depth_dims = textureDimensions(scene_depth);
-  let divisor = view_params.size.w;
-  let center_px = cloud_pixel_center(resolved_pixel, depth_dims, divisor);
-  let uv = center_px / vec2f(depth_dims);
+  let uv = cloud_pixel_uv(resolved_pixel, resolved_dims);
+  let center_px = uv * vec2f(depth_dims);
 
   // Unjittered ray direction so the cloud lattice stays rock-solid across TAA/FSR frames.
   let jitter_ndc = camera.projection_matrix[2].xy;
@@ -293,9 +291,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     ((id.x % stride) == (phase % stride) && (id.y % stride) == (phase / stride));
 
   let depth_dims = textureDimensions(scene_depth);
-  let divisor = view_params.size.w;
-  let center_px = cloud_pixel_center(id.xy, depth_dims, divisor);
-  let uv = center_px / vec2f(depth_dims);
+  let uv = cloud_pixel_uv(id.xy, dims);
+  let center_px = uv * vec2f(depth_dims);
 
   // History reset / first frame: clean spatial reconstruction from contiguous packed cur_radiance (0 checkerboard!)
   if (!history_valid) {
@@ -413,7 +410,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   } else if (is_active) {
     // Active Bayer sub-pixel: freshly raymarched sample blended smoothly to kill STBN boil
     if (reproj_valid) {
-      let alpha = mix(0.14, 0.40, motion_t);
+      let alpha = mix(0.16, 0.42, motion_t);
       let blended = mix(clipped_hist, cur_r, alpha);
       textureStore(out_radiance, pixel, vec4f(max(blended.rgb, vec3f(0.0)), clamp(blended.a, 0.0, 1.0)));
       textureStore(out_depth, pixel, cur_d);
@@ -422,9 +419,10 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       textureStore(out_depth, pixel, cur_d);
     }
   } else {
-    // Inactive Bayer sub-pixel: preserve steady pixel history cleanly, tighten clip only under motion
+    // Inactive Bayer sub-pixel: preserve crisp full-grid history edges when steady so half-res cur_radiance
+    // neighborhood clipping does not smear fine silhouettes, tightening immediately under motion.
     if (reproj_valid) {
-      let out_r = mix(hist_r, clipped_hist, mix(0.20, 1.0, motion_t));
+      let out_r = mix(hist_r, clipped_hist, mix(0.06, 1.0, motion_t));
       textureStore(out_radiance, pixel, vec4f(max(out_r.rgb, vec3f(0.0)), clamp(out_r.a, 0.0, 1.0)));
       textureStore(out_depth, pixel, hist_d);
     } else {

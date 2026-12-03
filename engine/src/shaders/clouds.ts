@@ -412,14 +412,14 @@ fn cloud_sample_density(
   var cloud_sample = cloud_remap_unclamped(shape_tex.r, -(1.0 - low_freq_fbm), 1.0, 0.0, 1.0);
   cloud_sample *= height_grad;
   cloud_sample = cloud_remap_unclamped(cloud_sample, 1.0 - eff_cov, 1.0, 0.0, 1.0);
-  let soft_bottom = mix(0.32, 1.0, smoothstep(0.0, 0.24, h));
-  cloud_sample *= pow(eff_cov, 1.12) * anvil * soft_bottom;
+  let soft_bottom = mix(0.46, 1.0, smoothstep(0.0, 0.20, h));
+  cloud_sample *= pow(eff_cov, 1.08) * anvil * soft_bottom;
 
   if (cloud_sample <= 1e-4) {
     return out;
   }
 
-  // WickedEngine volumetricCloudsHF.hlsli:518-538: 3-channel Curl + height-dilated Worley detail erosion
+  // WickedEngine volumetricCloudsHF.hlsli:518-538: 3-channel Curl + height-dilated 64^3 Worley detail erosion
   if (with_detail && p.shaping.y > 1e-3 && detail_mip < 3.6) {
     let detail_tile = max(p.detail_and_wind.x, 200.0);
     var high_pos = vec3f(
@@ -427,18 +427,19 @@ fn cloud_sample_density(
       alt_m - base_m,
       local.z - wind_advect.y + shear_offset.y
     );
-    if (p.shaping.z > 1e-3 && detail_mip < 0.75) {
-      let curl_raw = textureSampleLevel(cloud_curl, cloud_sampler, high_pos.xz / (detail_tile * 4.5), 0.0).rgb;
+    if (p.shaping.z > 1e-3 && detail_mip < 1.35) {
+      let curl_raw = textureSampleLevel(cloud_curl, cloud_sampler, high_pos.xz / (detail_tile * 4.2), 0.0).rgb;
       let curl = cloud_decode_curl(curl_raw);
-      let curl_weight = pow(clamp(1.0 - h, 0.0, 1.0), 2.5) * p.shaping.z * detail_tile * 0.35;
+      let curl_lod = 1.0 - smoothstep(0.75, 1.35, detail_mip);
+      let curl_weight = (0.28 + 0.72 * pow(clamp(1.0 - h, 0.0, 1.0), 1.8)) * p.shaping.z * detail_tile * 0.34 * curl_lod;
       high_pos += vec3f(curl.x, curl.z, curl.y) * curl_weight;
     }
     let detail_tex = textureSampleLevel(cloud_detail, cloud_sampler, high_pos / detail_tile, max(detail_mip, 0.0)).rgb;
     let high_freq_fbm = clamp(detail_tex.r * 0.625 + detail_tex.g * 0.25 + detail_tex.b * 0.125, 0.0, 1.0);
     // Wispy bottom (high_freq_fbm), convex puffy cauliflower billows toward sides & tops (1.0 - high_freq_fbm)
     let detail_mod = mix(high_freq_fbm, 1.0 - high_freq_fbm, clamp(h * 4.5, 0.0, 1.0));
-    let lod_fade = 1.0 - smoothstep(2.0, 3.6, detail_mip);
-    cloud_sample = cloud_remap_unclamped(cloud_sample, detail_mod * p.shaping.y * 0.42 * lod_fade, 1.0, 0.0, 1.0);
+    let lod_fade = 1.0 - smoothstep(2.2, 3.6, detail_mip);
+    cloud_sample = cloud_remap_unclamped(cloud_sample, detail_mod * p.shaping.y * 0.50 * lod_fade, 1.0, 0.0, 1.0);
   }
 
   out.density = max(cloud_sample, 0.0) * p.sun_scattering.w;
@@ -533,13 +534,13 @@ fn cloud_volumetric_shadow(
     if (r < r_base || r > r_top) {
       break;
     }
-    // Nearest shadow step on visible surface retains 1-tap DetailErosion (skipping curl via mip >= 0.8)
+    // Nearest shadow step on visible surface retains 1-tap DetailErosion (skipping curl via mip >= 1.4)
     // for crisp 3D cauliflower crevice self-shadowing while keeping far shadow steps fast.
     let use_detail = s == 0u && allow_detail_shadow && detail_mip < 1.6;
     let sample_s = cloud_sample_density(
       sample_p,
       max(shape_mip + lod_off, 0.85),
-      max(detail_mip + 0.8, 0.8),
+      max(detail_mip + 0.8, 1.4),
       use_detail
     );
     tau_base += sample_s.density * (delta * shadow_len);
@@ -869,8 +870,9 @@ fn cloud_march_ray(
     var coarse = true;
     var zero_streak = 0u;
     var coarse_hit_t = 0.0;
+    var cloud_depth_m = 0.0;
     var iter = 0u;
-    let max_iters = max_steps + 24u;
+    let max_iters = max_steps + 14u;
 
     loop {
       if (t >= t_end || accum_t <= 0.01 || iter >= max_iters) {
@@ -879,14 +881,24 @@ fn cloud_march_ray(
       iter++;
 
       let fine_step = fine_step_base * (1.0 + step_k * max(t - t_start, 0.0));
-      let ds = select(fine_step, fine_step * coarse_mult, coarse);
+      // Adaptive front-skin step refinement: tighten step (72-145 m) across the visible outer
+      // cauliflower skin (first ~260 m, accum_t > 0.34), relaxing immediately deep inside the cloud
+      // so all 3 GPU tiers stay comfortably under 1.0 / 1.8 / 3.2 ms budgets while keeping crisp rims.
+      let surface_step = clamp(fine_step * 0.72, 72.0, 145.0);
+      let skin_relax = smoothstep(130.0, 440.0, cloud_depth_m);
+      let active_fine = mix(surface_step, fine_step, select(skin_relax, 1.0, accum_t < 0.34));
+      let ds = select(active_fine, fine_step * coarse_mult, coarse);
       let step_len = min(ds, t_end - t);
       let sample_t = t + step_len * 0.5;
       let pos_planet = origin_planet + view_dir * sample_t;
 
-      let footprint_m = sample_t * max(pixel_rad * 0.55, 0.0003);
-      let shape_mip = clamp(log2(max(footprint_m * 128.0 / shape_tile, 1.0)), 0.0, 4.0);
-      let detail_mip = clamp(log2(max(sample_t * max(pixel_rad * 0.85, 0.0004) * 32.0 / detail_tile, 1.0)), 0.0, 3.2);
+      let footprint_m = sample_t * max(pixel_rad * 0.50, 0.00028);
+      let shape_mip = clamp(log2(max(footprint_m * 128.0 / shape_tile, 1.0)), 0.0, 3.8);
+      let detail_mip = clamp(
+        log2(max(sample_t * max(pixel_rad * 0.60, 0.00032) * 64.0 / detail_tile, 1.0)),
+        0.0,
+        3.2
+      );
 
       if (coarse) {
         let coarse_s = cloud_sample_density(pos_planet, shape_mip, 4.0, false);
@@ -902,6 +914,7 @@ fn cloud_march_ray(
         let fine_s = cloud_sample_density(pos_planet, shape_mip, detail_mip, accum_t > 0.03);
         if (fine_s.density > 1e-5) {
           zero_streak = 0u;
+          cloud_depth_m += step_len;
           if (!res.cloud_hit) {
             front_depth = sample_t;
             res.cloud_hit = true;
@@ -917,7 +930,7 @@ fn cloud_march_ray(
             light_env.light_dir,
             shape_mip,
             detail_mip,
-            accum_t > 0.14,
+            accum_t > 0.38,
             !light_env.use_moon
           );
 
@@ -929,7 +942,7 @@ fn cloud_march_ray(
           }
 
           var env_lum = cloud_sample_ambient_light(fine_s.height_frac, light_env.sky_irr_hemi);
-          if (accum_t > 0.08 && fine_s.height_frac < 0.65) {
+          if (accum_t > 0.22 && fine_s.height_frac < 0.58) {
             env_lum += cloud_volumetric_ground_contribution(
               pos_planet,
               light_env.light_dir,
@@ -954,6 +967,7 @@ fn cloud_march_ray(
           zero_streak++;
           if (zero_streak >= 2u) {
             coarse = true;
+            cloud_depth_m = 0.0;
           }
         }
         t += step_len;

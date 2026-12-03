@@ -442,7 +442,7 @@ export class CloudResources {
     const t0 = performance.now();
 
     const baseMips = 8; // 128 -> 1
-    const detailMips = 6; // 32 -> 1
+    const detailMips = 7; // 64 -> 1
     const texUsage3d = GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING;
     const texUsage2d = GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST;
 
@@ -455,8 +455,8 @@ export class CloudResources {
       usage: texUsage3d,
     });
     const detailErosion = this.device.createTexture({
-      label: "Cloud/DetailErosion 32^3 RGBA8",
-      size: [32, 32, 32],
+      label: "Cloud/DetailErosion 64^3 RGBA8",
+      size: [64, 64, 64],
       mipLevelCount: detailMips,
       dimension: "3d",
       format: "rgba8unorm",
@@ -517,7 +517,7 @@ export class CloudResources {
       encode3dMipChain(baseShape, 128, baseMips);
     }
 
-    // 2. DetailErosion 32^3 + mips
+    // 2. DetailErosion 64^3 + mips
     {
       const pipe = this.bakeDetailPipe!.requirePrepared();
       const pass = encoder.beginComputePass({ label: "Cloud/BakeDetailErosion" });
@@ -529,9 +529,9 @@ export class CloudResources {
           entries: [{ binding: 0, resource: detailErosion.createView({ dimension: "3d", baseMipLevel: 0, mipLevelCount: 1 }) }],
         })
       );
-      pass.dispatchWorkgroups(32 / 4, 32 / 4, 32 / 4);
+      pass.dispatchWorkgroups(64 / 4, 64 / 4, 64 / 4);
       pass.end();
-      encode3dMipChain(detailErosion, 32, detailMips);
+      encode3dMipChain(detailErosion, 64, detailMips);
     }
 
     // 3. CurlNoise 128^2
@@ -579,7 +579,7 @@ export class CloudResources {
 
     const bytes =
       mip3dBytes(128, 128, 128, 4) +
-      mip3dBytes(32, 32, 32, 4) +
+      mip3dBytes(64, 64, 64, 4) +
       128 * 128 * 4 +
       512 * 512 * 4;
 
