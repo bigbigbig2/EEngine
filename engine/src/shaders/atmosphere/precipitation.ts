@@ -1356,18 +1356,18 @@ fn vs_particle(
   var width_energy = 1.0;
 
   if (is_snow) {
-    // God of War / RDR2 heavy-tail bokeh snowflake sizing
-    let size_u = pow(seed, 2.35);
-    let radius_m = (0.0058 + 0.0225 * size_u) * size_scale;
+    // UE5/God of War heavy-tail bokeh snowflake sizing (fine distant powder motes + soft foreground flakes)
+    let size_u = pow(seed, 2.55);
+    let radius_m = (0.0046 + 0.0245 * size_u) * size_scale;
     let clip_edge = render_u.view_proj_m * vec4f(world_pos + render_u.camera_right_outw.xyz * radius_m, 1.0);
     let phys_px = length((clip_edge.xy / max(clip_edge.w, 0.1) - ndc_center) * px_per_ndc);
-    // Minimum 2.6 px radius ensures smooth feathered cotton flakes instead of 2x2 white dots
-    let clamped_px = clamp(phys_px, 2.6, 15.0);
-    let area_atten = clamp((phys_px * phys_px) / (clamped_px * clamped_px), 0.16, 1.0);
+    // Minimum 2.4 px radius keeps fine powder flakes crisp while close flakes expand into soft bokeh
+    let clamped_px = clamp(phys_px, 2.4, 16.0);
+    let area_atten = clamp((phys_px * phys_px) / (clamped_px * clamped_px), 0.14, 1.0);
 
     // Align subtle snow motion stretch to TRUE world velocity (never subtract raw Orbit camera_vel!)
     let v_world = p.vel_state.xyz;
-    let clip_tail = render_u.view_proj_m * vec4f(world_pos - v_world * 0.011, 1.0);
+    let clip_tail = render_u.view_proj_m * vec4f(world_pos - v_world * 0.014, 1.0);
     let delta_px = (ndc_center - clip_tail.xy / max(clip_tail.w, 0.1)) * px_per_ndc;
     let vel_len_px = length(delta_px);
     var axis_px = vec2f(0.0, -1.0);
@@ -1375,22 +1375,22 @@ fn vs_particle(
       axis_px = delta_px / vel_len_px;
     }
     let perp_px = vec2f(-axis_px.y, axis_px.x);
-    let stretch = clamp(1.0 + (vel_len_px - clamped_px * 0.75) * 0.08, 1.0, 1.24);
+    let stretch = clamp(1.0 + (vel_len_px - clamped_px * 0.65) * 0.10, 1.0, 1.38);
 
     // Close-up camera bokeh softening (< 2.8 m)
     let bokeh_soft = 1.0 - smoothstep(1.0, 3.0, dist_m);
     let offset_px = axis_px * (corner.y * clamped_px * stretch) + perp_px * (corner.x * clamped_px);
     ndc_offset = offset_px * ndc_per_px;
-    alpha_scale = dist_fade * sqrt(area_atten) * mix(1.0, 0.55, bokeh_soft) * (0.42 + 0.44 * seed);
+    alpha_scale = dist_fade * sqrt(area_atten) * mix(1.0, 0.52, bokeh_soft) * (0.40 + 0.48 * seed);
     param_w = bokeh_soft;
     variant = f32(idx & 3u);
     let spin_sign = select(-1.0, 1.0, (idx & 4u) != 0u);
     rot_or_seed = seed * 6.2831853 + time_s * (0.55 + 1.15 * seed) * spin_sign;
   } else {
-    // Wide-quad analytical anti-aliased Garg & Nayar rain streak anchored to TRUE world velocity
-    // (zero raw camera_vel subtraction so Orbit rotation NEVER whips rain sideways across screen!).
+    // Wide-quad analytical anti-aliased UE5 EasyRain/Garg-Nayar glass-thread rain streak anchored to
+    // TRUE world velocity (zero raw camera_vel subtraction so Orbit rotation NEVER whips rain sideways!).
     let v_world = p.vel_state.xyz;
-    let shutter_s = clamp(0.022 * streak_scale * (0.72 + 0.56 * seed), 0.010, 0.054);
+    let shutter_s = clamp(0.020 * streak_scale * (0.62 + 0.72 * seed), 0.009, 0.052);
     let tail_world = world_pos - v_world * shutter_s;
     let clip_tail = render_u.view_proj_m * vec4f(tail_world, 1.0);
     let ndc_tail = clip_tail.xy / max(clip_tail.w, 0.1);
@@ -1401,18 +1401,19 @@ fn vs_particle(
       axis_px = delta_px / raw_len_px;
     }
     let perp_px = vec2f(-axis_px.y, axis_px.x);
-    let len_px = clamp(raw_len_px, 6.0, 96.0);
+    let len_px = clamp(raw_len_px, 6.0, 92.0);
 
-    // Enforce >= 2.25 px half-width (4.5+ px full quad) so slanted lines NEVER drop pixels at 0 MSAA!
-    let width_m = (0.0034 + 0.0038 * seed * seed) * size_scale;
+    // Enforce >= 2.25 px half-width (4.5+ px quad) for 0-gap AA while keeping physical thread delicate!
+    let width_m = (0.0026 + 0.0030 * seed * seed) * size_scale;
     let clip_side = render_u.view_proj_m * vec4f(world_pos + render_u.camera_right_outw.xyz * width_m, 1.0);
     let phys_w_px = length((clip_side.xy / max(clip_side.w, 0.1) - ndc_center) * px_per_ndc);
-    let half_w_px = clamp(max(phys_w_px * 1.45, 2.25), 2.25, 5.5);
-    width_energy = clamp((phys_w_px + 0.36) / (half_w_px * 1.18), 0.15, 1.0);
+    let half_w_px = clamp(max(phys_w_px * 1.45, 2.25), 2.25, 5.0);
+    width_energy = clamp((phys_w_px + 0.30) / (half_w_px * 1.25), 0.12, 1.0);
 
     let offset_px = axis_px * (corner.y * len_px * 0.5) + perp_px * (corner.x * half_w_px);
     ndc_offset = offset_px * ndc_per_px;
-    alpha_scale = dist_fade * width_energy * (0.28 + 0.30 * seed);
+    // High dynamic range glass-thread opacity: gossamer majority + rare bright specular foreground drops
+    alpha_scale = dist_fade * width_energy * (0.16 + 0.34 * seed * seed);
     param_w = half_w_px;
     variant = f32(idx & 7u);
   }
@@ -1464,26 +1465,28 @@ fn fs_particle(in: ParticleVertexOut) -> @location(0) vec4f {
     // feathered alpha/bokeh footprint so snowflakes NEVER draw dark grey circles over white snow!
     lit_rgb = (in.amb_rgb * (1.0 + 0.08 * atlas.r) + in.spec_rgb * (1.0 + 0.28 * atlas.b)) * snow_tint;
   } else {
-    // Garg & Nayar (2006) optical rain streak with analytical pixel-width anti-aliasing
+    // Garg & Nayar (2006) / UE5 EasyRain fine glass-thread streak with analytical pixel-width AA
     let half_w_px = max(in.params.w, 2.25);
     let radial_px = abs(uv.x) * half_w_px;
-    // Continuous >= 1.35 px anti-aliased cross-section guarantees ZERO pixel gaps on slanted drops
-    let aa_perp = 1.0 - smoothstep(0.28, max(half_w_px * 0.92, 1.45), radial_px);
+    // Sharper Gaussian needle core inside the 4.5+ px AA quad: 0 pixel gaps, 2x finer glass-thread look!
+    let aa_perp = 1.0 - smoothstep(0.18, max(half_w_px * 0.82, 1.35), radial_px);
+    let core_sharp = aa_perp * aa_perp;
 
     let col_idx = clamp(in.extra.x, 0.0, 7.0);
     let streak_u = (col_idx + clamp(uv.x * 0.48 + 0.5, 0.03, 0.97)) * 0.125;
     let streak_v = clamp(uv.y * 0.5 + 0.5, 0.01, 0.99) * 0.5;
     let atlas = textureSampleLevel(optical_atlas, atlas_sampler, vec2f(streak_u, streak_v), 0.0);
 
-    let long_env = smoothstep(-1.0, 0.48, uv.y) * smoothstep(1.0, 0.78, uv.y);
-    shape_alpha = max(atlas.a, aa_perp * long_env * 0.58) * (0.45 + 0.55 * aa_perp);
+    // Graceful tapered needle tips at both head & tail (no blunt stick ends)
+    let long_env = smoothstep(-1.0, 0.15, uv.y) * smoothstep(1.0, 0.65, uv.y);
+    shape_alpha = max(atlas.a * 0.85, core_sharp * long_env * 0.52) * (0.35 + 0.65 * aa_perp) * long_env;
 
-    // Glassy raindrop optical shading: translucent ambient body + crisp oscillatory Fresnel/specular core
-    let glass_body_tint = vec3f(0.80, 0.88, 0.97);
-    let spec_glint_tint = vec3f(0.96, 0.98, 1.0);
+    // Glassy raindrop optical shading: translucent refracted body + crisp oscillatory Fresnel/specular glint
+    let glass_body_tint = vec3f(0.82, 0.89, 0.97);
+    let spec_glint_tint = vec3f(0.97, 0.99, 1.0);
     lit_rgb =
-      in.amb_rgb * glass_body_tint * (0.48 * atlas.b + 0.58 * atlas.g + 0.18 * aa_perp) +
-      in.spec_rgb * spec_glint_tint * (0.42 * atlas.g + 1.55 * atlas.r);
+      in.amb_rgb * glass_body_tint * (0.44 * atlas.b + 0.52 * atlas.g + 0.14 * core_sharp) +
+      in.spec_rgb * spec_glint_tint * (0.48 * atlas.g + 1.85 * atlas.r);
   }
 
   let alpha = clamp(shape_alpha * in.params.x * depth_vis, 0.0, 0.88);
@@ -1542,9 +1545,9 @@ fn vs_splash(
   let ndc_offset = vec2f(corner.x * rad_x_px, (corner.y - 0.12) * rad_y_px) * ndc_per_px;
 
   let lit = precip_eval_lighting_shadowed(world_pos, view_dir, false);
-  let dist_fade = smoothstep(0.85, 2.2, dist_m) * (1.0 - smoothstep(9.5, 16.5, dist_m));
-  let life_fade = smoothstep(0.0, 0.10, age_norm) * pow(1.0 - age_norm, 1.25);
-  let alpha_scale = dist_fade * life_fade * sp.params.w * 0.34;
+  let dist_fade = smoothstep(0.85, 2.2, dist_m) * (1.0 - smoothstep(10.0, 17.5, dist_m));
+  let life_fade = smoothstep(0.0, 0.08, age_norm) * pow(1.0 - age_norm, 1.15);
+  let alpha_scale = dist_fade * life_fade * sp.params.w * 0.46;
 
   out.position = vec4f((ndc_center + ndc_offset) * clip_center.w, clip_center.z, clip_center.w);
   out.local_uv = vec2f(corner.x * 0.5 + 0.5, corner.y);
@@ -1708,11 +1711,11 @@ fn fs_curtain(in: CurtainVertexOut) -> @location(0) vec4f {
     let drift_u = in.wind_tangent * time_s * 0.14;
     let uv1 = vec2f(in.curtain_uv.x * 5.0 + shear_u - drift_u, world_v * 2.2 + time_s * 0.24);
     let s1 = textureSampleLevel(curtain_sheet, curtain_sampler, uv1, 0.0);
-    var veil = (0.28 + 0.72 * s1.b) * 0.056;
+    var veil = (0.30 + 0.70 * s1.b) * 0.078;
     if (dual_layer) {
       let uv2 = vec2f(in.curtain_uv.x * 9.0 + shear_u * 1.35 - drift_u * 1.4, world_v * 3.8 + time_s * 0.16);
       let s2 = textureSampleLevel(curtain_sheet, curtain_sampler, uv2, 0.0);
-      veil = veil + (0.24 + 0.76 * s2.a) * 0.036;
+      veil = veil + (0.26 + 0.74 * s2.a) * 0.048;
     }
     sheet = veil * squall * intensity;
   } else {
@@ -1729,7 +1732,8 @@ fn fs_curtain(in: CurtainVertexOut) -> @location(0) vec4f {
     sheet = mist * squall;
   }
 
-  let alpha = clamp(sheet * intensity * v_fade * depth_vis * roof_vis, 0.0, 0.18);
+  let max_curtain_alpha = select(0.18, 0.24, is_snow && intensity > 0.65);
+  let alpha = clamp(sheet * intensity * v_fade * depth_vis * roof_vis, 0.0, max_curtain_alpha);
   if (alpha <= 0.002) {
     discard;
   }

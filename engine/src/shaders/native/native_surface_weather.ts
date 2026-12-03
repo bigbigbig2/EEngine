@@ -191,46 +191,46 @@ fn native_weather_ripple_layer_grad(pos_xz: vec2f, time_s: f32, layer_offset: ve
       let center = c + vec2f(0.18) + rnd * 0.64;
       let dvec = p - center;
       let dist2 = dot(dvec, dvec);
-      // Varying drop max radius per cell avoids uniform-size stamps (strictly <= 0.62 < 0.68 -> 0 cell seams)
+      // Varying drop max radius per cell avoids uniform-size stamps (strictly <= 0.56 < 0.68 -> 0 cell seams)
       let ring_r = phase * (0.28 + 0.14 * rnd.x);
-      let r_outer = ring_r + 0.20;
-      let r_inner = max(ring_r - 0.20, 0.0);
+      let r_outer = ring_r + 0.145;
+      let r_inner = max(ring_r - 0.145, 0.0);
       if (dist2 > r_outer * r_outer || dist2 < r_inner * r_inner) {
         continue;
       }
       let inv_d = inverseSqrt(max(dist2, 4.0e-4));
       let dist = dist2 * inv_d;
-      let u = (dist - ring_r) * 5.0;
+      let u = (dist - ring_r) * 6.89655;
       let w = max(1.0 - u * u, 0.0);
-      // 0-SFU exact 2-ring concentric capillary wave (sin(2*pi*u) * (1-u^2)^2): crisp primary ring +
-      // delicate outer harmonic, zero sub-pixel speckle aliasing, zero pothole crater, zero sin() VGPR hit!
+      // 0-SFU crisp thin EasyRain/Lagarde concentric wavefront (sin(2*pi*u) * (1-u^2)^2):
+      // razor-clean silver ring edge without thick mottled discs or sin() VGPR spill!
       let wave = native_weather_fast_wave(u + 0.25) * (w * w);
-      let env = (1.0 - phase) * min(phase * 14.0, 1.0);
+      let env = (1.0 - phase) * min(phase * 16.0, 1.0);
       grad = grad + dvec * (inv_d * wave * env);
     }
   }
   return grad;
 }
 
-// Pure organic Lagarde staggered concentric raindrop ripples on glass-smooth mirror puddles
+// Pure organic Lagarde/EasyRain staggered concentric raindrop ripples on glass-smooth mirror puddles
 // (zero orthogonal waffle waves, zero parallel wind zebra stripes, rotated 19 deg / 56 deg layers).
 fn native_weather_rain_ripples_grad(pos_xz: vec2f, time_s: f32, strength: f32, dist_m: f32) -> vec2f {
-  // Primary 12-18 cm organic concentric rings (rotated 19 deg so cells NEVER align with world X/Z!)
+  // Primary 12-18 cm crisp concentric rings (rotated 19 deg so cells NEVER align with world X/Z!)
   let p0 = vec2f(pos_xz.x * 0.9455 - pos_xz.y * 0.3256, pos_xz.x * 0.3256 + pos_xz.y * 0.9455);
-  let g0_r = native_weather_ripple_layer_grad(p0 * 2.8, time_s * 1.12, vec2f(0.0, 0.0));
+  let g0_r = native_weather_ripple_layer_grad(p0 * 2.8, time_s * 1.15, vec2f(0.0, 0.0));
   var g = vec2f(g0_r.x * 0.9455 + g0_r.y * 0.3256, -g0_r.x * 0.3256 + g0_r.y * 0.9455);
 
   // Secondary finer 7-10 cm micro-rings strictly in close-up (< 8.0 m), rotated 56 deg to break any repeat pattern
   if (dist_m < 8.0) {
     let p1 = vec2f(pos_xz.x * 0.5592 - pos_xz.y * 0.8290, pos_xz.x * 0.8290 + pos_xz.y * 0.5592);
-    let g1_r = native_weather_ripple_layer_grad(p1 * 4.8, time_s * 1.42 + 3.7, vec2f(13.7, -8.3));
+    let g1_r = native_weather_ripple_layer_grad(p1 * 4.8, time_s * 1.45 + 3.7, vec2f(13.7, -8.3));
     let g1 = vec2f(g1_r.x * 0.5592 + g1_r.y * 0.8290, -g1_r.x * 0.8290 + g1_r.y * 0.5592);
     let near_w = 1.0 - smoothstep(5.0, 8.0, dist_m);
     g = g * (1.0 - 0.25 * near_w) + g1 * (0.45 * near_w);
   }
 
-  let footprint_atten = mix(0.86, 0.72, smoothstep(8.0, 21.0, dist_m));
-  return g * (0.35 * footprint_atten * strength);
+  let footprint_atten = mix(0.84, 0.72, smoothstep(8.0, 21.0, dist_m));
+  return g * (0.29 * footprint_atten * strength);
 }
 
 // Exposed vertical wall & column downward rain rivulets (isolated helper to minimize VGPR overlap).
@@ -279,18 +279,18 @@ fn native_weather_snow_glint_scale(
   let cell_p = vec3f(rx, world_pos_m.y, rz) * cells_per_m;
   let cell_id = floor(cell_p);
   let rnd = native_weather_hash33(cell_id);
-  if (rnd.z < 0.86) {
+  if (rnd.z < 0.88) {
     return 0.0;
   }
-  let tilt = (rnd.xy - vec2f(0.5)) * 0.95;
-  let facet_n = normalize(snow_normal + vec3f(tilt.x, 0.20, tilt.y));
+  let tilt = (rnd.xy - vec2f(0.5)) * 0.90;
+  let facet_n = normalize(snow_normal + vec3f(tilt.x, 0.22, tilt.y));
   let align = max(dot(facet_n, half_vec), 0.0);
-  if (align < 0.88) {
+  if (align < 0.86) {
     return 0.0;
   }
   // Tiny pinpoint crystal center (eliminates giant circular polka-dot stamps on snow ground!)
   let cell_f = fract(cell_p) - vec3f(0.5);
-  let crystal = smoothstep(0.28, 0.04, length(cell_f.xz));
+  let crystal = smoothstep(0.26, 0.04, length(cell_f.xz));
   return pow(align, exp_sharp) * crystal;
 }
 
@@ -383,22 +383,30 @@ fn native_apply_surface_weather(
     let puddle_mask =
       smoothstep(puddle_thresh - 0.08, puddle_thresh + 0.07, puddle_field) * puddle_active;
 
+    // UE5/Surface-Forge organic damp roughness breakup outside puddles (0 extra noise taps!):
+    // damp concrete varies organically across 0.12..0.34, dramatically contrasting mirror 0.024 puddles!
+    let wet_blotch = clamp(puddle_field * 0.65 + n2 * 0.35, 0.0, 1.0);
+    if (eff_wet > 1.0e-4) {
+      let damp_rough = mix(0.32, 0.12, wet_blotch);
+      (*material).roughness = mix((*material).roughness, damp_rough, eff_wet * (1.0 - puddle_mask) * 0.72);
+    }
+
     // Lagarde capillary-wicking dark damp rim hugging puddle shorelines (0 extra noise taps!)
     let damp_rim =
       smoothstep(puddle_thresh - 0.22, puddle_thresh - 0.02, puddle_field) *
       (1.0 - puddle_mask) *
       puddle_active;
     if (damp_rim > 0.005) {
-      (*material).diffuse = (*material).diffuse * mix(1.0, 0.72, damp_rim * (1.0 - metallic));
-      (*material).roughness = mix((*material).roughness, 0.11, damp_rim * 0.55);
+      (*material).diffuse = (*material).diffuse * mix(1.0, 0.68, damp_rim * (1.0 - metallic));
+      (*material).roughness = mix((*material).roughness, 0.095, damp_rim * 0.65);
     }
 
     if (puddle_mask > 0.005) {
-      let submerged_dark = mix(1.0, 0.78, puddle_mask * (1.0 - metallic));
+      let submerged_dark = mix(1.0, 0.74, puddle_mask * (1.0 - metallic));
       (*material).diffuse = (*material).diffuse * submerged_dark;
-      // Mirror-smooth single-interface water puddle guarantees crisp SSSR reflections at 0 extra IBL cost.
-      (*material).roughness = mix((*material).roughness, 0.036, puddle_mask);
-      (*material).specularF0 = mix((*material).specularF0, vec3f(0.022), puddle_mask);
+      // Razor-mirror single-interface water puddle (roughness 0.024) maximizes UE5-grade SSSR reflection pop.
+      (*material).roughness = mix((*material).roughness, 0.024, puddle_mask);
+      (*material).specularF0 = mix((*material).specularF0, vec3f(0.024), puddle_mask);
 
       var puddle_normal = vec3f(0.0, 1.0, 0.0);
       let ripple_intensity = clamp(surface_weather.puddle_and_snow_tuning.y, 0.0, 1.0);
@@ -416,27 +424,32 @@ fn native_apply_surface_weather(
     }
   }
 
-  // --- 3. AAA Powder Snow (God of War: Ragnarok + Bowles 2015 / Deliot-Belcour 2023) ---
+  // --- 3. AAA Powder Snow (UE5 80.lv Snow + God of War + Bowles 2015 / Deliot-Belcour 2023) ---
   let eff_snow = clamp(snow_level * roof_exposure, 0.0, 1.0);
   if (eff_snow > 1.0e-4 && geometry_normal.y > 0.25) {
     let slope_thresh = clamp(surface_weather.occlusion_depth_and_time.w, 0.30, 0.96);
 
-    // Anisotropic wind-sculpted sastrugi drifts (soft & bright so flat snow never looks muddy grey)
+    // Multi-scale sculpted snow drifts: pillowy rolling mounds + wind-swept sastrugi (rotated, zero X/Z grid)
     let wind_axis = vec2f(0.84, 0.54);
     let wind_perp = vec2f(-0.54, 0.84);
     let sastrugi_uv = vec2f(
-      dot(world_pos_m.xz, wind_axis) * 0.16,
-      dot(world_pos_m.xz, wind_perp) * 0.42
+      dot(world_pos_m.xz, wind_axis) * 0.24,
+      dot(world_pos_m.xz, wind_perp) * 0.54
     );
     let sn1 = native_weather_noise_2d(sastrugi_uv + vec2f(3.1, -7.4));
-    let sn2 = native_weather_noise_2d(world_pos_m.xz * 0.95 + vec2f(-12.7, 5.2));
-    let snow_noise = sn1.x * 0.62 + sn2.x * 0.38;
+    let sn2_uv = vec2f(
+      world_pos_m.x * 0.62 - world_pos_m.z * 0.78,
+      world_pos_m.x * 0.78 + world_pos_m.z * 0.62
+    );
+    let sn2 = native_weather_noise_2d(sn2_uv * 1.15 + vec2f(-12.7, 5.2));
+    let snow_noise = sn1.x * 0.58 + sn2.x * 0.42;
 
-    let eave_feather = clamp(roof_exposure * (0.88 + 0.24 * snow_noise), 0.0, 1.0);
+    // Fluffy wind-drifted snow edge breakup around shelter eaves (strictly 0.0 inside roof_exposure == 0)
+    let eave_feather = clamp(roof_exposure * (0.82 + 0.36 * snow_noise), 0.0, 1.0);
     let slope_mask = smoothstep(
       slope_thresh,
       min(slope_thresh + 0.18, 0.98),
-      geometry_normal.y + (snow_noise - 0.5) * 0.12
+      geometry_normal.y + (snow_noise - 0.5) * 0.14
     );
     // Crisp physical snow blanket: light dusting forms opaque white patches; snowfall/blizzard reach
     // full 1.0 opacity so dark concrete & tile grid lines NEVER bleed through to turn snow muddy grey!
@@ -447,50 +460,58 @@ fn native_apply_surface_weather(
       smoothstep(0.0, 0.06, eff_snow);
 
     if (snow_mask > 0.005) {
-      // Soft sculpted wind-drift micro-relief (avoids dark muddy shadow grooves across flat plazas)
+      // Tactile 3-scale snow relief (UE5 detailed snow benchmark):
+      // 1) Soft rolling snow mounds (0.22) + 2) mid-scale wind ripples (0.10) + 3) crisp sugar-snow grain (0.068)
       let sastrugi_grad_xz =
-        wind_axis * (sn1.y * 0.16) + wind_perp * (sn1.z * 0.42);
-      var drift_grad = sastrugi_grad_xz * 0.12 + sn2.yz * 0.032;
+        wind_axis * (sn1.y * 0.24) + wind_perp * (sn1.z * 0.54);
+      let sn2_grad_xz = vec2f(
+        sn2.y * 0.62 + sn2.z * 0.78,
+        -sn2.y * 0.78 + sn2.z * 0.62
+      );
+      var drift_grad = sastrugi_grad_xz * 0.22 + sn2_grad_xz * 0.095;
+      var grain_val = 0.5;
       if (dist_m < 14.0) {
-        let grain = native_weather_noise_2d(world_pos_m.xz * 6.5 + vec2f(9.2, -4.6));
+        let grain = native_weather_noise_2d(world_pos_m.xz * 7.8 + vec2f(9.2, -4.6));
         let grain_fade = 1.0 - smoothstep(5.5, 14.0, dist_m);
-        drift_grad = drift_grad + grain.yz * (0.028 * grain_fade);
+        drift_grad = drift_grad + grain.yz * (0.068 * grain_fade);
+        grain_val = mix(0.5, grain.x, grain_fade);
       }
       let snow_normal = native_safe_normal(
         geometry_normal + vec3f(-drift_grad.x, 0.0, -drift_grad.y),
         geometry_normal
       );
 
-      // Fresh high-albedo dry powder snow (cool crisp winter white, never warm sand or muddy grey)
+      // Authentic UE5 snow subsurface palette: luminous icy-blue troughs -> radiant pure white sunlit crests
       let sun_wrap = clamp(dot(snow_normal, sun_dir_world) * 0.5 + 0.5, 0.0, 1.0);
-      let sss_cool = vec3f(0.88, 0.94, 1.00);
-      let crest_bright = vec3f(0.95, 0.98, 1.00);
-      let snow_albedo = mix(sss_cool, crest_bright, clamp(0.35 + 0.40 * snow_noise + 0.25 * sun_wrap, 0.0, 1.0));
+      let sss_cool = vec3f(0.80, 0.90, 1.00);
+      let crest_bright = vec3f(0.96, 0.985, 1.00);
+      let crest_t = clamp(0.28 + 0.44 * snow_noise + 0.22 * sun_wrap + (grain_val - 0.5) * 0.08, 0.0, 1.0);
+      let snow_albedo = mix(sss_cool, crest_bright, crest_t);
 
-      // Subtle 0-SFU grazing powder velvet backscatter (bright snowy horizon sheen, 0 night glow)
+      // Soft 0-SFU Fresnel subsurface ice-blue/white snow edge translucency (UE5 80.lv Fresnel snow rim)
       let f1 = 1.0 - clamp(dot(snow_normal, view_dir), 0.0, 1.0);
-      let velvet = f1 * f1 * f1 * 0.04;
+      let velvet = f1 * f1 * f1 * 0.06;
 
-      *mapped_normal = native_safe_normal(mix(*mapped_normal, snow_normal, snow_mask * 0.50), geometry_normal);
+      *mapped_normal = native_safe_normal(mix(*mapped_normal, snow_normal, snow_mask * 0.64), geometry_normal);
       (*material).diffuse = mix(
         (*material).diffuse,
-        min(snow_albedo + vec3f(velvet * 0.92, velvet * 0.96, velvet), vec3f(1.0)),
+        min(snow_albedo + vec3f(velvet * 0.85, velvet * 0.94, velvet), vec3f(1.0)),
         snow_mask
       );
       // Thick snow fills surface crevices and strongly multi-scatters ambient light
       (*material).occlusion = mix((*material).occlusion, 1.0, snow_mask * 0.78);
-      // Soft powdery snow roughness (0.72-0.78) with clean cool-sky Fresnel sheen (zero wet-ice glare)
-      (*material).roughness = mix((*material).roughness, 0.78 - 0.06 * snow_noise, snow_mask);
-      (*material).specularF0 = mix((*material).specularF0, vec3f(0.036, 0.038, 0.042), snow_mask);
+      // Tactile powdery snow roughness (0.70-0.80) modulated by drift & micro-grain (zero wet-ice glare)
+      (*material).roughness = mix((*material).roughness, 0.80 - 0.09 * snow_noise - 0.03 * grain_val, snow_mask);
+      (*material).specularF0 = mix((*material).specularF0, vec3f(0.038, 0.040, 0.045), snow_mask);
       (*material).coatFactor = (*material).coatFactor * (1.0 - snow_mask);
 
-      // Bowles (2015) / Deliot-Belcour (2023) sub-centimeter sunlit specular glints (ZERO fake emissive!)
+      // UE5-grade sunlit-only 1-pixel diamond snow crystal glints (ZERO fake emissive -> 100% shadowed!)
       let sparkle_cfg = clamp(surface_weather.puddle_and_snow_tuning.w, 0.0, 1.0);
-      if (sparkle_cfg > 0.01 && dist_m < 12.0 && sun_dir_world.y > 0.04) {
+      if (sparkle_cfg > 0.01 && dist_m < 13.0 && sun_dir_world.y > 0.06) {
         let half_vec = normalize(sun_dir_world + view_dir);
-        let exp_sharp = mix(130.0, 72.0, clamp(dist_m / 12.0, 0.0, 1.0));
-        let cells_per_m = select(135.0, 78.0, dist_m > 5.5);
-        let dist_lod = 1.0 - smoothstep(7.0, 12.0, dist_m);
+        let exp_sharp = mix(115.0, 65.0, clamp(dist_m / 13.0, 0.0, 1.0));
+        let cells_per_m = select(108.0, 64.0, dist_m > 5.5);
+        let dist_lod = 1.0 - smoothstep(7.5, 13.0, dist_m);
         let glint = clamp(
           native_weather_snow_glint_scale(world_pos_m, snow_normal, half_vec, cells_per_m, exp_sharp) *
             dist_lod *
@@ -499,9 +520,12 @@ fn native_apply_surface_weather(
           0.0,
           1.0
         );
-        if (glint > 0.01) {
-          (*material).roughness = mix((*material).roughness, 0.035, clamp(glint * 0.92, 0.0, 0.92));
-          (*material).specularF0 = (*material).specularF0 + vec3f(0.88, 0.92, 1.00) * glint;
+        if (glint > 0.012) {
+          // Align rare crystal microfacet toward half_vec so real native_surface_physical_sun GGX
+          // fires a crisp 1-px sunlit diamond star (automatically zero in VSM/BSM shadows & overcast!)
+          *mapped_normal = native_safe_normal(mix(*mapped_normal, half_vec, clamp(glint * 0.82, 0.0, 0.82)), geometry_normal);
+          (*material).roughness = mix((*material).roughness, 0.045, clamp(glint * 0.94, 0.0, 0.94));
+          (*material).specularF0 = (*material).specularF0 + vec3f(1.85, 2.15, 2.75) * glint;
         }
       }
     }

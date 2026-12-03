@@ -452,7 +452,7 @@ export const WEATHER_PRESETS: Readonly<Record<WeatherPresetId, WeatherPresetDefi
   snowfall: makePreset("snowfall", "静谧降雪", 11.0, {
     sunStrength: 1.5,
     skyLuminanceScale: 1.5,
-    atmosphere: { hazeTurbidity: 1.35, ozoneScale: 1.05, groundAlbedo: [0.8, 0.85, 0.92] },
+    atmosphere: { hazeTurbidity: 1.15, ozoneScale: 1.08, groundAlbedo: [0.8, 0.85, 0.92] },
     clouds: {
       coverage: 0.66,
       cloudType: 0.36,
@@ -488,12 +488,12 @@ export const WEATHER_PRESETS: Readonly<Record<WeatherPresetId, WeatherPresetDefi
       ambientGroundMultiplier: 0.84,
     },
     fog: {
-      visibilityKm: 1.35,
-      secondDensity: 3.1,
+      visibilityKm: 0.85,
+      secondDensity: 3.8,
       noiseStrength: 0.48,
       phaseG: 0.48,
-      skyContribution: 0.92,
-      inscatterColor: [0.92, 0.96, 1.0],
+      skyContribution: 0.95,
+      inscatterColor: [0.94, 0.97, 1.0],
       inscatterExponent: 3.0,
     },
     wind: { directionDeg: 350, speedMetersPerSecond: 19.0, gustStrength: 0.85, gustFrequencyHz: 0.32 },

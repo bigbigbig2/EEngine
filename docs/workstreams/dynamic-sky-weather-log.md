@@ -320,3 +320,18 @@ verifies:
   - 1920×1080 实景 UI 默认时间口径（`syncTime = true`）雪景与 2× 裁切图复检（`w7-r-snow-fix/`，0 错误）：`snowfall`（`[189, 179, 175]`）、`blizzard`（`[149, 146, 154]`）、`blizzard-shelter`（`[136, 131, 136]`）均呈纯正洁白雪层与纯白雪花，地面圆圈点与铁灰发脏 100% 根除。
 - **未跑项及原因**：
   - 按 `AGENTS.md` 第 6 条未运行全库测试（`npm test` / `test:node` / `check:unit`）。
+
+### 2026-12-03 · 对标 UE5 实景截图（*EasyRain* / *Surface Forge* / 80.lv UE5 雪景与冬日村庄 / *UDW*）全四维精修
+
+- **横向拉取真实 UE5 截图对比并收口的 4 项差距**（参考图落盘 `.local/validation/dynamic-sky-weather/ue-refs/`，精修前后对照图落盘 `.local/validation/dynamic-sky-weather/ue5-parity-after/`）：
+  1. **下雨（对标 UE5 *EasyRain*）**（`engine/src/shaders/atmosphere/precipitation.ts`）：在 `>= 4.5 px` 零断线宽片内收锐高斯针芯（`core_sharp = aa_perp²`）、柔化首尾针尖淡出、降低常态透明并拉开 `seed²` 高动态范围反光滴，消除“白色粗直棒”观感，呈纤细通透的玻璃雨丝质感；同步增强着地微溅射对比度（`367` 枚/帧）。
+  2. **积雨与水洼涟漪（对标 UE5 *EasyRain* + *Surface Forge*）**（`engine/src/shaders/native/native_surface_weather.ts`）：复用既有水洼噪声场实现**零额外采样斑驳潮湿粗糙度**（水洼外水泥 `0.12–0.32` 斑驳潮湿 vs 水洼内 `0.024` 镜面反射，拉开 UE5 级干湿/水洼反差）；将同心涟漪波前收紧至 `band = 0.145`（`9.83°` 峰值），兼得锐利银边波纹与更紧早退提速（`wetRippleDeltaMs` 降至 **`+0.1100 ms`**）。
+  3. **积雪材质与阳光钻石闪点（对标 80.lv UE5 详细雪景与冬日村庄）**（`engine/src/shaders/native/native_surface_weather.ts`）：恢复 3 尺度雪面立体浮雕（旋转宏雪丘 `0.22` + 中尺度风纹 `0.095` + 近景 `7.8/m` 糖霜雪粒 `0.068`）终结平坦石膏板观感；拉开冰蓝次表面凹槽（`0.80, 0.90, 1.00`）与纯白雪脊（`0.96, 0.985, 1.00`）对比并加入 `0-SFU` 冰蓝菲涅耳柔边；阳光微晶闪点在极稀疏（`rnd.z > 0.88`）微晶处将法线微调向 `half_vec` 配合高镜面 `specularF0`（**0 `emissive`**），实现**仅在真实阳光直照区闪烁 1 px 钻石星点、阴影内严格归零**且耗时反而降至 **`+0.0985 ms`**。
+  4. **暴风雪大气与地平线衔接（对标 UE5 *Sky Creator* / *UDW*）**（`engine/src/shaders/atmosphere/precipitation.ts`、`engine/src/render/environment/WeatherPresets.ts`）：扩宽雪花重尾尺度层次与风向微拉伸（`1.38×`）、增强暴风雪远景风雪帘雾幕、下调 `blizzard` 雾能见度至 `0.85 km`（`skyContribution: 0.95`）彻底融化地平线暗蓝断层，下调 `snowfall` 气溶胶浑浊度至 `1.15` 使冬日晴雪更清冽通透。
+- **已跑验证与数据**：
+  - `npm --prefix engine run typecheck`、`npm --prefix engine run build:test`、`npm --prefix examples run typecheck:sky-weather`、`node tools/check-docs.mjs`、`style-guard`（0 告警）全绿；
+  - 点名合同单测（3 文件，16/16）：`precipitation-w5.test.mjs`、`surface-weather-w7.test.mjs`、`weather-controller-w4.test.mjs`；
+  - 串行真 GPU Oracle（3/3 PASSED，0 WebGPU 错误）：`precipitation-w5`（`0.1844 ms ≤ 0.55 ms` / 室内 `0.00%` / `367` 溅射）、`surface-weather-w7`（干 `-0.0091 ms` / 湿涟漪 `+0.1100 ms` / 粉雪闪点 `+0.0985 ms` / SSSR `0→0.4549` / 涟漪 `9.83°`）、`weather-cycle-w4`；
+  - 1920×1080 全四维 7 镜 + 5 张 2× 裁切图（`.local/validation/dynamic-sky-weather/ue5-parity-after/`，0 错误）逐帧复检达标。
+- **未跑项及原因**：
+  - 按 `AGENTS.md` 第 6 条未运行全库测试（`npm test` / `test:node` / `check:unit`）。
