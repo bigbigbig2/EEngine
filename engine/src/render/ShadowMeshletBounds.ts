@@ -63,6 +63,12 @@ function obtainBoundsPipelines(device: GPUDevice) {
 /** Geometry-owned per-frame bounds of its independent shadow selection.
  * Cost: 32W+112 bytes; two dispatches, actual-count indirect, AABB affine
  * projection/work, one sequential write/work. No vertex payload/history/copy. */
+interface SharedShadowBoundsLease {
+  readonly buffer: GPUBuffer;
+  readonly handle?: ResourceHandle;
+  readonly owners: Set<ShadowMeshletBounds>;
+}
+
 export class ShadowMeshletBounds {
   static async preparePipelines(device: GPUDevice): Promise<void> {
     const { begin, produce } = obtainBoundsPipelines(device);
@@ -74,6 +80,7 @@ export class ShadowMeshletBounds {
   }
 
   readonly records: GPUBuffer;
+  private readonly recordsLease: SharedShadowBoundsLease;
   private readonly constants: GPUBuffer;
   private readonly dispatch: GPUBuffer;
   private readonly begin: PreparedComputePipeline;
@@ -88,18 +95,37 @@ export class ShadowMeshletBounds {
   constructor(
     private readonly device: GPUDevice,
     readonly work: ViewGeometryExecution,
-    private readonly accounting?: ResourceAccounting
+    private readonly accounting?: ResourceAccounting,
+    reuse?: ShadowMeshletBounds
   ) {
     const borrowed = [work.refs, work.instances, work.resident];
     const size = SHADOW_BOUNDS_HEADER_BYTES + work.capacity.refs * SHADOW_BOUNDS_STRIDE;
     if (size > device.limits.maxStorageBufferBindingSize || size > device.limits.maxBufferSize) {
       throw new RangeError("Shadow batch bounds exceed negotiated limits");
     }
-    this.records = device.createBuffer({
-      label: "Shadow Geometry/meshlet bounds",
-      size,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
-    });
+    if (reuse && !reuse.destroyed && reuse.device === device && reuse.records.size >= size) {
+      this.recordsLease = reuse.recordsLease;
+      this.recordsLease.owners.add(this);
+      this.records = this.recordsLease.buffer;
+    } else {
+      const records = device.createBuffer({
+        label: "Shadow Geometry/meshlet bounds",
+        size,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
+      });
+      const handle = accounting?.created(
+        {
+          kind: "buffer",
+          category: "transient",
+          owner: "ShadowMeshletBounds",
+          bytes: records.size,
+          label: records.label
+        },
+        records
+      );
+      this.recordsLease = { buffer: records, handle, owners: new Set([this]) };
+      this.records = records;
+    }
     this.constants = device.createBuffer({
       label: "Shadow Geometry/bounds constants",
       size: 112,
@@ -125,7 +151,7 @@ export class ShadowMeshletBounds {
         (buffer, binding) => ({ binding, resource: { buffer } })
       )
     });
-    for (const buffer of [this.records, this.constants, this.dispatch]) {
+    for (const buffer of [this.constants, this.dispatch]) {
       if (accounting) {
         this.handles.push(
           accounting.created(
@@ -192,7 +218,13 @@ export class ShadowMeshletBounds {
       return;
     }
     this.destroyed = true;
-    this.records.destroy();
+    this.recordsLease.owners.delete(this);
+    if (this.recordsLease.owners.size === 0) {
+      this.recordsLease.buffer.destroy();
+      if (this.recordsLease.handle) {
+        this.accounting?.destroyed(this.recordsLease.handle);
+      }
+    }
     this.constants.destroy();
     this.dispatch.destroy();
     this.dispatchGroups.clear();
@@ -203,6 +235,9 @@ export class ShadowMeshletBounds {
   }
 
   retire(): void {
+    if (this.recordsLease.owners.size === 1 && this.recordsLease.handle) {
+      this.accounting?.setRetired(this.recordsLease.handle, true);
+    }
     for (const handle of this.handles) {
       this.accounting?.setRetired(handle, true);
     }

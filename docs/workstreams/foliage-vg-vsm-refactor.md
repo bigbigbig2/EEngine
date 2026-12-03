@@ -40,9 +40,9 @@ verifies:
 | 模块 | 目标与设计链接 | 验收口径 | 实测链接 / 状态 | 提交 |
 | :--- | :--- | :--- | :--- | :--- |
 | **R4（已完成）** | 单遍深度重建 Impostor（删 Scope 331 二次光步进）+ GPU Spark BC7 图集（4× 省显存）+ Fused X-pair 冠层体 & 单晶格微变化 · [设计 R4](../design/eengine-foliage-vg-vsm-refactor-2026-12.md) | 见 [R4 集中验收](#r4-集中验收)（全 PASS） | [日志](foliage-vg-vsm-refactor-log.md) · 显存 `256.4→64.37 MiB` · Scope 331 `1.60→0.66 ms` | `8dcdd57a` |
-| **R3（已完成）** | VSM 紧凑 `prefix_bins` 2-Chunk 光栅（0 脏页跳过）+ 顶点插值覆盖快路径 + `AlphaTested` 距离/LOD 分层 · [设计 R3](../design/eengine-foliage-vg-vsm-refactor-2026-12.md) | 见 [R3 集中验收](#r3-集中验收)（全 PASS） | [日志](foliage-vg-vsm-refactor-log.md) · 0 脏页 `1.44→0.20 ms` · 脏页风暴 `125.9→30.6 ms` | 本提交 |
-| **R2** | VG `emit_indexed_packet` 广播/无锁化与包显存治理 + 自适应 WebGPU 限额协商与 `geometryResidency` 流式池打通 · [设计 R2](../design/eengine-foliage-vg-vsm-refactor-2026-12.md) | 见 [R2 集中验收](#r2-集中验收) | 进行中 | — |
-| **R1** | Cook 期 Alpha 紧贴 Cutout 裁剪 + 覆盖率保持 LOD（G2）+ 灌木代理统一接管与重烘焙验收 · [设计 R1](../design/eengine-foliage-vg-vsm-refactor-2026-12.md) | 见 [R1 集中验收](#r1-集中验收) | 待开工 | — |
+| **R3（已完成）** | VSM 紧凑 `prefix_bins` 2-Chunk 光栅（0 脏页跳过）+ 顶点插值覆盖快路径 + `AlphaTested` 距离/LOD 分层 · [设计 R3](../design/eengine-foliage-vg-vsm-refactor-2026-12.md) | 见 [R3 集中验收](#r3-集中验收)（全 PASS） | [日志](foliage-vg-vsm-refactor-log.md) · 0 脏页 `1.44→0.20 ms` · 脏页风暴 `125.9→30.6 ms` | `a9b44618` |
+| **R2（已完成）** | VG `emit_indexed_packet` 广播/无原子风场流式快路径 + `128 MiB` 包预算/`16 MiB` HZB 拒绝/`ShadowMeshletBounds` 复用 + 自适应流式页池打通 · [设计 R2](../design/eengine-foliage-vg-vsm-refactor-2026-12.md) | 见 [R2 集中验收](#r2-集中验收)（全 PASS） | [日志](foliage-vg-vsm-refactor-log.md) · `VG 379→173.7 MiB` · `Live 721 MiB` · 流式 `0` 失败 | 本提交 |
+| **R1** | Cook 期 Alpha 紧贴 Cutout 裁剪 + 覆盖率保持 LOD（G2）+ 灌木简化与重烘焙验收 · [设计 R1](../design/eengine-foliage-vg-vsm-refactor-2026-12.md) | 见 [R1 集中验收](#r1-集中验收) | 进行中 | — |
 
 ---
 

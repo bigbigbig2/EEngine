@@ -131,6 +131,7 @@ import type { StandardMaterial } from "../../material/StandardMaterial.js";
 import {
   DEFAULT_RENDERER_CONFIG,
   mergeRendererConfig,
+  resolveRendererGeometryProductsConfig,
   validateRendererConfig,
   type RendererConfig
 } from "../RendererConfig.js";
@@ -947,7 +948,10 @@ export class Renderer {
     this.observeScene(scene);
     const pending = this._preparingScenes.get(scene);
     if (pending) return pending;
-    this._modelResidency ??= new GpuModelResidency(this.device, this._initializationConfig?.geometryProducts);
+    this._modelResidency ??= new GpuModelResidency(
+      this.device,
+      resolveRendererGeometryProductsConfig(this.device.limits, this._initializationConfig)
+    );
     let publication = this._publications.get(scene);
     if (
       publication &&

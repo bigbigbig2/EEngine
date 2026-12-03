@@ -208,3 +208,49 @@ export function validateRendererConfig(config: RendererConfig): void {
       throw new RangeError(`requiredLimits.${name} must be positive`);
   }
 }
+
+const DESKTOP_AUTO_LIMIT_THRESHOLD_BYTES = 512 * 1024 * 1024;
+const DESKTOP_AUTO_GEOMETRY_CAPACITY_BYTES = 384 * 1024 * 1024;
+const DESKTOP_AUTO_GEOMETRY_BANK_BYTES = 96 * 1024 * 1024;
+
+/**
+ * R2 residency wiring: honors explicit `geometryProducts.residency.configuredCapacityBytes`,
+ * bridges legacy `geometryResidency.maxResidentBytes`, and promotes unconfigured desktop
+ * devices (negotiated limit >= 512 MiB) from the 128 MiB portable ceiling to a lazy-growing
+ * 384 MiB (4x 96 MiB bank) ceiling without guessing physical VRAM.
+ */
+export function resolveRendererGeometryProductsConfig(
+  limits: Readonly<{ maxBufferSize: number; maxStorageBufferBindingSize: number }>,
+  config?: RendererConfig | null
+): RendererConfig["geometryProducts"] {
+  const products = config?.geometryProducts;
+  const residency = products?.residency;
+  if (residency?.configuredCapacityBytes !== undefined) {
+    return products;
+  }
+  const legacyCapacity = config?.geometryResidency?.maxResidentBytes;
+  if (legacyCapacity !== undefined) {
+    return Object.freeze({
+      ...products,
+      residency: Object.freeze({
+        ...residency,
+        configuredCapacityBytes: legacyCapacity
+      })
+    });
+  }
+  const requestedProfile = residency?.requestedProfile ?? "auto";
+  const effectiveLimit = Math.min(Number(limits.maxBufferSize), Number(limits.maxStorageBufferBindingSize));
+  if (requestedProfile === "auto" && effectiveLimit >= DESKTOP_AUTO_LIMIT_THRESHOLD_BYTES) {
+    return Object.freeze({
+      ...products,
+      residency: Object.freeze({
+        ...residency,
+        configuredCapacityBytes: DESKTOP_AUTO_GEOMETRY_CAPACITY_BYTES,
+        ...(residency?.configuredBankBytes === undefined
+          ? { configuredBankBytes: DESKTOP_AUTO_GEOMETRY_BANK_BYTES }
+          : {})
+      })
+    });
+  }
+  return products;
+}

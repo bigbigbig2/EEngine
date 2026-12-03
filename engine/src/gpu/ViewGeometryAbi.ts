@@ -2,8 +2,9 @@ export interface ViewGeometryBudget {
   readonly maxBytes: number;
 }
 // One indexed packet per traversal batch. The byte budget sizes its triangle
-// payload; the GPU reserves it from actual pre-cull counts (review 10.19).
-export const DEFAULT_VIEW_GEOMETRY_MAX_BYTES = 256 * 1024 ** 2;
+// payload (128 MiB = 8.39M tris @ 16 B/tri or 11.18M @ 12 B/tri); callers can
+// raise frameGeometry.maxBytes if an extreme batch needs more.
+export const DEFAULT_VIEW_GEOMETRY_MAX_BYTES = 128 * 1024 ** 2;
 export const DEFAULT_VIEW_GEOMETRY_OWNER_MAX_BYTES = 1024 * 1024 ** 2;
 export const VIEW_CLUSTER_REF_BYTES = 8;
 // Control/queue addresses remain u32. Vertex/triangle diagnostics use carry

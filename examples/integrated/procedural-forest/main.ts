@@ -1263,8 +1263,14 @@ async function start(): Promise<void> {
     imageTextureKernels: await exampleImageKernels(),
     enablePhysicalEnvironment: true,
     geometryResidency: {
-      maxResidentBytes: 256 * 1024 * 1024,
+      maxResidentBytes: 384 * 1024 * 1024,
       maxUploadBytes: 64 * 1024 * 1024
+    },
+    geometryProducts: {
+      residency: {
+        configuredCapacityBytes: 384 * 1024 * 1024,
+        configuredBankBytes: 96 * 1024 * 1024
+      }
     },
     ambientOcclusion: {
       ...AO_DEMO_PRESET,

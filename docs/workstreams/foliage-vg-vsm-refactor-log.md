@@ -44,3 +44,16 @@ state: current
   - 实机 GPU Oracle：`vsm-resident-raster` PASS（`clipDistances=false/true` 双路径 + 紧凑前缀/多 Chunk 校验）、`vsm-foliage-static-dynamic` PASS（`failure=0`、`staticShadowMeanDelta=0`）。
   - 1080p `procedural-forest` 实机剖析（0 控制台错误）：0 脏页稳态 `VSM206` **`1.44 → 0.20–0.26 ms`（-82~86%）**、`VSM199` **`0.20 → 0.00 ms`**（`ridge-overlook (imp=360)` 整帧 **`20.77 → 18.94 ms` / `51.6 FPS`**）；首帧全量脏页风暴（`986` 脏页）`VSM199` **`125.89 → 30.61 ms`（-76%，4.1× 提速）**、`VSM206` **`34.14 → 18.74 ms`（-45%）**；动态风影 81 脏页刷新（`44,601` 阴影簇）总计仅 **`2.82 ms`**（`VSM206 1.51 ms + VSM199 1.31 ms`，稳住 **`31.5 FPS`**）；1080p 多机位截图阴影边缘与树冠斑驳光影自然无破损。
 - **否决记录**：曾试验将 `ShadowGeometryWork` 队列上限 `shadowMaxRefs` 缩至 `65,535`，实测导致 `GeometryTraversalPlanPages` 静态拆分出 `28` 个遍历批次（原 `2` 批），帧率从 `35.5` 暴跌至 `15.3 FPS` 且触发时间戳查询溢出；立即回滚，改用 `prefix_bins` 紧凑分桶 + 2D 分派，在不增加遍历批次的前提下将 Chunk 由 `16–22` 压至 `2`。
+
+## 2026-12-04 · 模块 R2 闭合（VG 索引包广播与无原子风场流式快路径 + 显存治理 + 自适应流式池）
+
+- **架构实施**：
+  - `engine/src/shaders/view_geometry_packet.ts`：① `prepare_packet_dispatch` 引入 `min(maxGrid, 4096)` 2D 分派步幅，消除 146k 簇时 5 万+ 空尾部工作组；② `count_packet_bins` 仅读取描述符 `counts` 单字（减少 24× 描述符带宽）并用字段读取替代整结构拷贝；③ `emit_indexed_packet` 将 cluster/instance/bin 读取提升至 `lane == 0` 广播，`!micro_cull`（全部风动植被）走单屏障零原子直写快路径，`micro_cull`（静态网格）将双三角合并为每 lane 至多 1 次共享原子，保留硬件索引复用（无 VS 顶点缓存退化）。
+  - `engine/src/gpu/ViewGeometryAbi.ts` & `engine/src/render/ViewGeometryExecution.ts`：默认包预算 `DEFAULT_VIEW_GEOMETRY_MAX_BYTES` 由 `256 MiB → 128 MiB`（单批可容纳 `8.39M` 三角），HZB 拒绝池由 `32 → 16 MiB`（可容纳 `524k` 拒绝记录/`2M` 簇）。
+  - `engine/src/render/ShadowMeshletBounds.ts` & `ShadowGeometryWork.ts`：为 `records`（`32 MiB`）引入引用计数借用复用，彻底消除流式重建期 `32 → 96 MiB` 峰值暴涨。
+  - `engine/src/render/RendererConfig.ts` & `RendererCore.ts` & `examples/integrated/procedural-forest/main.ts`：新增 `resolveRendererGeometryProductsConfig`，自动桥接旧 `geometryResidency.maxResidentBytes`，并在桌面 WebGPU 限额（`≥ 512 MiB`）下将未配置场景的 `auto` 上限提升至按需增长的 `384 MiB`（`4 × 96 MiB`），同时保留低限额便携设备 `128 MiB` 上限与既有 profile 单测契约；`procedural-forest` 显式配置 `384 MiB` 页池。
+- **验证与实测（RTX 2060 SUPER · 1080p）**：
+  - 静态与单测：`tsc --noEmit` PASS、`npm run check:docs` PASS、`view-geometry-r2.test.mjs` + `m3-virtual-geometry-culling.test.mjs` 6/6 PASS。
+  - 实机 GPU Oracle：`native-raster-triangle-count`（`provoking=false/true` 双路径 + 溢出/脏输入拒绝）、`view-geometry-coverage`（`missing=0, extra=0`）、`view-geometry-cluster-recovery`（`missing=0, extra=0`）、`foliage-shading-wind` 4 项全 PASS。
+  - 1080p `procedural-forest` 实机剖析（0 控制台错误）：稳态 `ViewGeometryExecution` **`379.4 → 173.68 MiB`（-54%）**、`ShadowMeshletBounds` 恒定 **`32.00 MiB`**（原 `64–96 MiB`）、整机稳态 Live VRAM **`1,126.3 → 721.36 MiB`（-36%）**；流式页池 **`allocationFailure = none`、`growthDeferredPages = 0`**；`Geometry/packet arguments` 降至 `2.23–2.36 ms`（剩余 ~1.2 ms 固定项源自当前未优化资产 `3.82M` 总簇被拆分为多遍历批次，将在 R1 资产优化后随批次数收敛同步消除）。
+- **否决记录**：① 否决将 `ViewGeometryExecution` 改为非索引 `drawIndirect(384, N)`（会破坏连接网格硬件后变换顶点缓存导致 Bistro/树干 VS 放大 6×）；② 曾试验将 `micro_cull` 改 13 屏障 Hillis-Steele 扫描，静态网格 `imp=360` 反慢 `+0.13 ms`，已改为单 lane 合并原子；③ 曾试验将 `VIEW_GEOMETRY_NODE_CAPACITY` 扩至 `524,288`，因分批瓶颈在 `ref` 上限而非 `node` 上限导致 `+108 MiB` 显存零提速，立即回滚。
