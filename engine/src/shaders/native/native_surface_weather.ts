@@ -164,8 +164,15 @@ fn native_weather_roof_exposure(world_pos_m: vec3f, geom_normal_y: f32) -> f32 {
   return mix(pcf, 1.0, border_blend) * soffit_mask;
 }
 
+// Fast 0-SFU smooth cosine wave (period = 1.0, C1 smooth) for concentric ripples & wall rivulet wobble.
+fn native_weather_fast_wave(x: f32) -> f32 {
+  let f = abs(fract(x) * 2.0 - 1.0);
+  return 1.0 - 2.0 * f * f * (3.0 - 2.0 * f);
+}
+
 // Lagarde (2012) compact-support 2x2 raindrop ripple layer returning crisp analytic XZ gradient.
-// Tight ring band (r_outer = ring_r + 0.14) maximizes early-reject coherence and uses 0 exp/sin SFUs.
+// Uses staggered duty-cycle sparsity (~64% active drops per layer, rest calm mirror water) and
+// a 0-SFU primary+harmonic concentric ring profile -> zero dimple craters, zero VGPR/SFU spill!
 fn native_weather_ripple_layer_grad(pos_xz: vec2f, time_s: f32, layer_offset: vec2f) -> vec2f {
   let p = pos_xz + layer_offset;
   let base_cell = floor(p - vec2f(0.5));
@@ -175,66 +182,55 @@ fn native_weather_ripple_layer_grad(pos_xz: vec2f, time_s: f32, layer_offset: ve
     for (var ox: i32 = 0; ox <= 1; ox = ox + 1) {
       let c = base_cell + vec2f(f32(ox), f32(oy));
       let rnd = native_weather_hash22(c);
-      let center = c + vec2f(0.24) + rnd * 0.52;
-      let dvec = p - center;
-      let dist2 = dot(dvec, dvec);
-      if (dist2 > 0.20) {
+      // Staggered active drop duty cycle (~80% active, ~20% calm mirror water) + randomized freq/radius/pos breaks lattice regularity
+      let cycle = fract(time_s * (0.56 + 0.46 * rnd.x) + rnd.y * 13.73);
+      let phase = cycle * 1.25;
+      if (phase >= 1.0) {
         continue;
       }
-      let phase = fract(time_s * (1.08 + 0.62 * rnd.x) + rnd.y * 9.73);
-      let ring_r = phase * 0.38;
-      let r_outer = ring_r + 0.14;
-      if (dist2 > r_outer * r_outer) {
+      let center = c + vec2f(0.18) + rnd * 0.64;
+      let dvec = p - center;
+      let dist2 = dot(dvec, dvec);
+      // Varying drop max radius per cell avoids uniform-size stamps (strictly <= 0.62 < 0.68 -> 0 cell seams)
+      let ring_r = phase * (0.28 + 0.14 * rnd.x);
+      let r_outer = ring_r + 0.20;
+      let r_inner = max(ring_r - 0.20, 0.0);
+      if (dist2 > r_outer * r_outer || dist2 < r_inner * r_inner) {
         continue;
       }
       let inv_d = inverseSqrt(max(dist2, 4.0e-4));
       let dist = dist2 * inv_d;
-      let u = (dist - ring_r) * 7.1428;
-      let u2 = u * u;
-      if (u2 >= 1.0) {
-        continue;
-      }
-      let w = 1.0 - u2;
-      // Crisp 2-lobe concentric water ring slope (0 sin() SFUs!)
-      let wave = u * (1.0 - 3.4 * u2 + 2.4 * u2 * u2) * (w * w);
-      let env = (1.0 - phase) * smoothstep(0.0, 0.05, phase) * smoothstep(0.45, 0.28, dist);
+      let u = (dist - ring_r) * 5.0;
+      let w = max(1.0 - u * u, 0.0);
+      // 0-SFU exact 2-ring concentric capillary wave (sin(2*pi*u) * (1-u^2)^2): crisp primary ring +
+      // delicate outer harmonic, zero sub-pixel speckle aliasing, zero pothole crater, zero sin() VGPR hit!
+      let wave = native_weather_fast_wave(u + 0.25) * (w * w);
+      let env = (1.0 - phase) * min(phase * 14.0, 1.0);
       grad = grad + dvec * (inv_d * wave * env);
     }
   }
   return grad;
 }
 
-// Fast 0-SFU smooth cosine wave for puddle wind capillary micro-ripples (period = 1.0).
-fn native_weather_fast_wave(x: f32) -> f32 {
-  let f = abs(fract(x) * 2.0 - 1.0);
-  return 1.0 - 2.0 * f * f * (3.0 - 2.0 * f);
-}
-
-// Multi-scale 8-16 cm Lagarde staggered concentric raindrop ripples + dual-scrolling puddle wind ripples.
+// Pure organic Lagarde staggered concentric raindrop ripples on glass-smooth mirror puddles
+// (zero orthogonal waffle waves, zero parallel wind zebra stripes, rotated 19 deg / 56 deg layers).
 fn native_weather_rain_ripples_grad(pos_xz: vec2f, time_s: f32, strength: f32, dist_m: f32) -> vec2f {
-  // Primary 10-16 cm concentric rings (4.2 cells/m -> ~24 cm cell, ~15 cm crisp max ring diameter)
-  let g0 = native_weather_ripple_layer_grad(pos_xz * 4.2, time_s * 1.28, vec2f(0.0, 0.0));
-  var g = g0;
-  // Secondary finer 6-10 cm micro-rings in close-up (< 8.5 m) for lush near-field overlap
-  if (dist_m < 8.5) {
-    let g1 = native_weather_ripple_layer_grad(pos_xz * 6.8, time_s * 1.62 + 3.7, vec2f(13.7, -8.3));
-    let near_w = 1.0 - smoothstep(5.5, 8.5, dist_m);
-    g = g0 * (1.0 - 0.34 * near_w) + g1 * (0.42 * near_w);
-  }
-  // Dual-scrolling wind-driven capillary micro-ripples on near puddles (0 trig SFUs!)
-  var wind_grad = vec2f(0.0);
-  if (dist_m < 14.5) {
-    let wind_fade = 1.0 - smoothstep(8.0, 14.5, dist_m);
-    let w_dir0 = vec2f(0.84, 0.54);
-    let w_dir1 = vec2f(0.58, -0.81);
-    let wp0 = dot(pos_xz, w_dir0) * 2.2 - time_s * 0.68;
-    let wp1 = dot(pos_xz, w_dir1) * 3.1 - time_s * 0.49;
-    wind_grad = (w_dir0 * native_weather_fast_wave(wp0) * 0.026 + w_dir1 * native_weather_fast_wave(wp1) * 0.018) * wind_fade;
+  // Primary 12-18 cm organic concentric rings (rotated 19 deg so cells NEVER align with world X/Z!)
+  let p0 = vec2f(pos_xz.x * 0.9455 - pos_xz.y * 0.3256, pos_xz.x * 0.3256 + pos_xz.y * 0.9455);
+  let g0_r = native_weather_ripple_layer_grad(p0 * 2.8, time_s * 1.12, vec2f(0.0, 0.0));
+  var g = vec2f(g0_r.x * 0.9455 + g0_r.y * 0.3256, -g0_r.x * 0.3256 + g0_r.y * 0.9455);
+
+  // Secondary finer 7-10 cm micro-rings strictly in close-up (< 8.0 m), rotated 56 deg to break any repeat pattern
+  if (dist_m < 8.0) {
+    let p1 = vec2f(pos_xz.x * 0.5592 - pos_xz.y * 0.8290, pos_xz.x * 0.8290 + pos_xz.y * 0.5592);
+    let g1_r = native_weather_ripple_layer_grad(p1 * 4.8, time_s * 1.42 + 3.7, vec2f(13.7, -8.3));
+    let g1 = vec2f(g1_r.x * 0.5592 + g1_r.y * 0.8290, -g1_r.x * 0.8290 + g1_r.y * 0.5592);
+    let near_w = 1.0 - smoothstep(5.0, 8.0, dist_m);
+    g = g * (1.0 - 0.25 * near_w) + g1 * (0.45 * near_w);
   }
 
-  // Pixel-footprint distance softening prevents moire on fine ripples beyond 12 m
-  let footprint_atten = mix(1.0, 0.62, smoothstep(8.0, 22.0, dist_m));
-  return (g * (1.08 * footprint_atten) + wind_grad) * strength;
+  let footprint_atten = mix(0.86, 0.72, smoothstep(8.0, 21.0, dist_m));
+  return g * (0.35 * footprint_atten * strength);
 }
 
 // Exposed vertical wall & column downward rain rivulets (isolated helper to minimize VGPR overlap).
@@ -367,9 +363,14 @@ fn native_apply_surface_weather(
   let eff_puddle = clamp(puddle_level * roof_exposure * flat_mask, 0.0, 1.0);
   if (eff_puddle > 0.01) {
     let puddle_scale = max(surface_weather.puddle_and_snow_tuning.x, 0.01);
-    let n1 = native_weather_noise_2d_scalar(world_pos_m.xz * puddle_scale);
-    let n2 = native_weather_noise_2d_scalar(world_pos_m.xz * (puddle_scale * 2.55) + vec2f(17.3, -9.1));
-    let puddle_field = n1 * 0.66 + n2 * 0.34;
+    // Domain-rotate both puddle noise octaves (23 deg & 60 deg) + organic cross-warp so
+    // puddle boundaries NEVER inherit axis-aligned square X/Z grid regularity!
+    let p_base = world_pos_m.xz * puddle_scale;
+    let p_rot2 = vec2f(p_base.x * 0.50 - p_base.y * 0.866, p_base.x * 0.866 + p_base.y * 0.50);
+    let n2 = native_weather_noise_2d_scalar(p_rot2 * 2.35 + vec2f(17.3, -9.1));
+    let p_rot1 = vec2f(p_base.x * 0.9205 - p_base.y * 0.3907, p_base.x * 0.3907 + p_base.y * 0.9205);
+    let n1 = native_weather_noise_2d_scalar(p_rot1 + vec2f(n2 - 0.5, 0.5 - n2) * 0.55);
+    let puddle_field = n1 * 0.68 + n2 * 0.32;
     let puddle_thresh = 1.0 - eff_puddle * 0.86;
     let puddle_active = smoothstep(0.01, 0.14, eff_puddle);
     let puddle_mask =
@@ -394,8 +395,8 @@ fn native_apply_surface_weather(
 
       var puddle_normal = vec3f(0.0, 1.0, 0.0);
       let ripple_intensity = clamp(surface_weather.puddle_and_snow_tuning.y, 0.0, 1.0);
-      if (ripple_intensity > 0.02 && puddle_mask > 0.05 && dist_m < 23.5) {
-        let ripple_fade = 1.0 - smoothstep(14.5, 23.5, dist_m);
+      if (ripple_intensity > 0.02 && puddle_mask > 0.05 && dist_m < 21.5) {
+        let ripple_fade = 1.0 - smoothstep(14.5, 21.5, dist_m);
         let grad = native_weather_rain_ripples_grad(
           world_pos_m.xz,
           time_s,

@@ -818,17 +818,17 @@ fn precip_rand01(seed: u32) -> f32 {
   return f32(precip_hash_u32(seed) & 0x00ffffffu) / 16777216.0;
 }
 
-// 3-tier nested toroidal volume half-extents (40% Near 7.5m, 40% Mid 15m, 20% Far 25m).
-// All 3 tiers fit strictly inside the 80m x 80m (+/-40m) PrecipitationOcclusionMap.
+// 3-tier nested toroidal volume half-extents (40% Near 9.5m, 40% Mid 16m, 20% Far 26m).
+// Roomier near tier eliminates pop-in during fast Orbit/camera sweeps while staying strictly inside +/-40m occlusion.
 fn precip_tier_half_box(idx: u32) -> vec3f {
   let tier_mod = idx % 10u;
   if (tier_mod < 4u) {
-    return vec3f(7.5, 6.0, 7.5);
+    return vec3f(9.5, 7.0, 9.5);
   }
   if (tier_mod < 8u) {
-    return vec3f(15.0, 10.0, 15.0);
+    return vec3f(16.0, 10.5, 16.0);
   }
-  return vec3f(25.0, 14.0, 25.0);
+  return vec3f(26.0, 14.0, 26.0);
 }
 
 // Divergence-free analytical 3D Curl Noise for volumetric snow vortices (zero texture reads).
@@ -899,25 +899,33 @@ fn main(
     }
 
     let wind_world = wind_sample_world(pos, wind, wind_gust_tex, wind_sampler);
+    let wind_len_xz = length(wind_world.xz);
+    let wind_dir_xz = select(vec2f(0.0), wind_world.xz / max(wind_len_xz, 1.0e-4), wind_len_xz > 1.0e-4);
     let size_scale = clamp(sim.tuning.y, 0.4, 2.5);
 
     if (is_rain) {
-      let fall_speed = (14.5 + 7.0 * seed) * mix(0.85, 1.25, clamp((size_scale - 0.4) / 2.1, 0.0, 1.0));
-      let wind_horiz = wind_world.xz * (0.64 + 0.18 * seed);
-      vel = vec3f(wind_horiz.x, -fall_speed + wind_world.y * 0.25, wind_horiz.y);
+      // Ground boundary-layer rain aerodynamics: raindrops carry high downward inertia and
+      // slant naturally (~6-22 deg even in heavy storms) instead of blasting sideways at 50 deg.
+      let fall_speed = (15.5 + 6.5 * seed) * mix(0.88, 1.20, clamp((size_scale - 0.4) / 2.1, 0.0, 1.0));
+      let rain_wind_speed = min(wind_len_xz * (0.20 + 0.07 * seed), 5.2);
+      let wind_horiz = wind_dir_xz * rain_wind_speed;
+      vel = vec3f(wind_horiz.x, -fall_speed, wind_horiz.y);
     } else {
-      // Heavy-tail snowflake mass: large fluffy flakes drift slower, tiny dense granules fall slightly faster
-      let mass_f = 0.72 + 0.58 * (1.0 - seed * seed);
-      let fall_speed = (0.85 + 0.95 * mass_f) * mix(0.82, 1.25, clamp((size_scale - 0.4) / 2.1, 0.0, 1.0));
-      let curl = precip_curl_3d(pos * 0.24 + vec3f(time_s * 0.14, time_s * 0.08, -time_s * 0.11));
-      let flutter_t = time_s * (1.4 + 0.8 * seed) + seed * 62.831853;
-      let flutter = vec3f(sin(flutter_t) * 0.32, cos(flutter_t * 0.73) * 0.14, cos(flutter_t * 1.11) * 0.32);
-      let wind_speed_xz = length(wind_world.xz);
-      let swirl_gain = 0.78 + min(wind_speed_xz * 0.08, 0.95);
-      let wind_horiz = wind_world.xz * (0.76 + 0.24 * seed);
+      // Natural calm-to-blizzard snow aerodynamics: always settles steadily downward under gravity
+      // with soft boundary-layer drift and gentle swirling eddies (never chaotic upward/warp-speed flight).
+      let mass_f = 0.78 + 0.52 * (1.0 - seed * seed);
+      let fall_speed = (1.35 + 0.80 * mass_f) * mix(0.85, 1.20, clamp((size_scale - 0.4) / 2.1, 0.0, 1.0));
+      let curl = precip_curl_3d(pos * 0.20 + vec3f(time_s * 0.08, time_s * 0.05, -time_s * 0.07));
+      let flutter_t = time_s * (1.15 + 0.65 * seed) + seed * 62.831853;
+      let flutter = vec3f(sin(flutter_t) * 0.18, cos(flutter_t * 0.73) * 0.05, cos(flutter_t * 1.11) * 0.18);
+      // Softly compress storm-level 19-34 m/s gusts into realistic near-ground snow drift (0.8-3.1 m/s)
+      let snow_wind_speed = min(wind_len_xz * (0.14 + 0.04 * seed), 3.1);
+      let swirl_gain = 0.26 + min(wind_len_xz * 0.012, 0.22);
+      let wind_horiz = wind_dir_xz * snow_wind_speed;
+      let vy = min(-0.75, -fall_speed + curl.y * 0.12 + flutter.y);
       vel = vec3f(
         wind_horiz.x + curl.x * swirl_gain + flutter.x,
-        -fall_speed + wind_world.y * 0.38 + curl.y * 0.48 + flutter.y,
+        vy,
         wind_horiz.y + curl.z * swirl_gain + flutter.z
       );
     }
@@ -1318,18 +1326,18 @@ fn vs_particle(
   let px_per_ndc = out_size * 0.5;
   let ndc_per_px = 2.0 / max(out_size, vec2f(1.0));
 
-  // Tier-aware smooth distance fade matching Near (7.5m), Mid (15m), Far (25m) volumes
+  // Tier-aware smooth distance fade matching Near (9.5m), Mid (16m), Far (26m) volumes
   let tier_mod = idx % 10u;
-  var far_start = 18.0;
+  var far_start = 19.0;
   var far_end = 26.0;
   if (tier_mod < 4u) {
-    far_start = 5.2;
-    far_end = 8.0;
+    far_start = 6.5;
+    far_end = 9.5;
   } else if (tier_mod < 8u) {
-    far_start = 11.5;
+    far_start = 12.2;
     far_end = 16.0;
   }
-  let near_fade = smoothstep(0.55, 1.75, dist_m);
+  let near_fade = smoothstep(0.85, 2.25, dist_m);
   let far_fade = 1.0 - smoothstep(far_start, far_end, dist_m);
   let dist_fade = near_fade * far_fade;
 
@@ -1352,9 +1360,9 @@ fn vs_particle(
     let clamped_px = clamp(phys_px, 2.6, 15.0);
     let area_atten = clamp((phys_px * phys_px) / (clamped_px * clamped_px), 0.16, 1.0);
 
-    // Gentle velocity stretch capped at 1.38x (never collapses flakes into tiny horizontal dashes)
-    let v_rel = p.vel_state.xyz - render_u.camera_vel_intensity.xyz;
-    let clip_tail = render_u.view_proj_m * vec4f(world_pos - v_rel * 0.011, 1.0);
+    // Align subtle snow motion stretch to TRUE world velocity (never subtract raw Orbit camera_vel!)
+    let v_world = p.vel_state.xyz;
+    let clip_tail = render_u.view_proj_m * vec4f(world_pos - v_world * 0.011, 1.0);
     let delta_px = (ndc_center - clip_tail.xy / max(clip_tail.w, 0.1)) * px_per_ndc;
     let vel_len_px = length(delta_px);
     var axis_px = vec2f(0.0, -1.0);
@@ -1362,7 +1370,7 @@ fn vs_particle(
       axis_px = delta_px / vel_len_px;
     }
     let perp_px = vec2f(-axis_px.y, axis_px.x);
-    let stretch = clamp(1.0 + (vel_len_px - clamped_px * 0.65) * 0.10, 1.0, 1.38);
+    let stretch = clamp(1.0 + (vel_len_px - clamped_px * 0.75) * 0.08, 1.0, 1.24);
 
     // Close-up camera bokeh softening (< 2.8 m)
     let bokeh_soft = 1.0 - smoothstep(1.0, 3.0, dist_m);
@@ -1374,10 +1382,11 @@ fn vs_particle(
     let spin_sign = select(-1.0, 1.0, (idx & 4u) != 0u);
     rot_or_seed = seed * 6.2831853 + time_s * (0.55 + 1.15 * seed) * spin_sign;
   } else {
-    // Wide-quad analytical anti-aliased Garg & Nayar rain streak (zero Post-FSR3 0-MSAA dashing!)
-    let v_rel = p.vel_state.xyz - render_u.camera_vel_intensity.xyz;
-    let shutter_s = clamp(0.024 * streak_scale * (0.72 + 0.56 * seed), 0.010, 0.060);
-    let tail_world = world_pos - v_rel * shutter_s;
+    // Wide-quad analytical anti-aliased Garg & Nayar rain streak anchored to TRUE world velocity
+    // (zero raw camera_vel subtraction so Orbit rotation NEVER whips rain sideways across screen!).
+    let v_world = p.vel_state.xyz;
+    let shutter_s = clamp(0.022 * streak_scale * (0.72 + 0.56 * seed), 0.010, 0.054);
+    let tail_world = world_pos - v_world * shutter_s;
     let clip_tail = render_u.view_proj_m * vec4f(tail_world, 1.0);
     let ndc_tail = clip_tail.xy / max(clip_tail.w, 0.1);
     let delta_px = (ndc_center - ndc_tail) * px_per_ndc;
@@ -1640,8 +1649,10 @@ fn vs_curtain(@builtin(vertex_index) vertex_index: u32) -> CurtainVertexOut {
   let tint = select(vec3f(0.78, 0.85, 0.94), vec3f(0.92, 0.95, 1.0), is_snow);
   let combined_lit = (amb + dir) * tint;
 
-  // Project horizontal wind onto cylinder unit tangent (-sin(a), cos(a)) for seamless UV wind shear
-  let wind_tan = clamp(dot(wind_xz, vec2f(-sa, ca)) * 0.065, -1.0, 1.0);
+  // Project horizontal wind onto cylinder unit tangent (-sin(a), cos(a)) matching realistic
+  // ground-layer slant (angle is already world-azimuth anchored, so Orbit rotation has 0 drag/fold).
+  let tan_xz = vec2f(-sa, ca);
+  let wind_tan = clamp(dot(wind_xz, tan_xz) * 0.022, -0.42, 0.42);
 
   out.position = clip;
   out.world_pos_m = world_pos;
@@ -1677,32 +1688,35 @@ fn fs_curtain(in: CurtainVertexOut) -> @location(0) vec4f {
   let dual_layer = render_u.sun_color_curtains.w > 1.5;
   let time_s = render_u.sun_dir_time.w;
   let theta = in.curtain_uv.x * 6.28318530718;
+  let world_v = in.world_pos_m.y * (1.0 / 48.0);
 
   // Organic rolling wind squall modulation across the horizon
   let squall =
     0.70 +
-    0.18 * sin(theta * 4.0 + time_s * 0.42 + in.curtain_uv.y * 2.2) +
+    0.18 * sin(theta * 4.0 + time_s * 0.42 + world_v * 2.2) +
     0.12 * cos(theta * 9.0 - time_s * 0.28);
 
   var sheet = 0.0;
   if (is_snow) {
-    let shear_u = in.wind_tangent * in.curtain_uv.y * 0.55;
-    let uv1 = vec2f(in.curtain_uv.x * 5.0 + shear_u + time_s * 0.14, in.curtain_uv.y * 2.2 + time_s * 0.24);
+    let shear_u = in.wind_tangent * world_v * 0.65;
+    let drift_u = in.wind_tangent * time_s * 0.14;
+    let uv1 = vec2f(in.curtain_uv.x * 5.0 + shear_u - drift_u, world_v * 2.2 + time_s * 0.24);
     let s1 = textureSampleLevel(curtain_sheet, curtain_sampler, uv1, 0.0);
     var veil = (0.28 + 0.72 * s1.b) * 0.056;
     if (dual_layer) {
-      let uv2 = vec2f(in.curtain_uv.x * 9.0 + shear_u * 1.35 - time_s * 0.09, in.curtain_uv.y * 3.8 + time_s * 0.16);
+      let uv2 = vec2f(in.curtain_uv.x * 9.0 + shear_u * 1.35 - drift_u * 1.4, world_v * 3.8 + time_s * 0.16);
       let s2 = textureSampleLevel(curtain_sheet, curtain_sampler, uv2, 0.0);
       veil = veil + (0.24 + 0.76 * s2.a) * 0.036;
     }
     sheet = veil * squall * intensity;
   } else {
-    let shear_u = in.wind_tangent * in.curtain_uv.y * 0.35;
-    let uv1 = vec2f(in.curtain_uv.x * 6.0 + shear_u, in.curtain_uv.y * 1.45 + time_s * 1.85);
+    let shear_u = in.wind_tangent * world_v * 0.42;
+    let drift_u = in.wind_tangent * time_s * 0.20;
+    let uv1 = vec2f(in.curtain_uv.x * 6.0 + shear_u - drift_u, world_v * 1.45 + time_s * 1.85);
     let r1 = textureSampleLevel(curtain_sheet, curtain_sampler, uv1, 0.0);
     var mist = (0.26 + 0.74 * r1.r) * 0.064;
     if (dual_layer) {
-      let uv2 = vec2f(in.curtain_uv.x * 11.0 + shear_u * 1.25 + 0.37, in.curtain_uv.y * 2.1 + time_s * 2.45);
+      let uv2 = vec2f(in.curtain_uv.x * 11.0 + shear_u * 1.25 - drift_u * 1.3 + 0.37, world_v * 2.1 + time_s * 2.45);
       let r2 = textureSampleLevel(curtain_sheet, curtain_sampler, uv2, 0.0);
       mist = mist + (0.24 + 0.76 * r2.g) * 0.042;
     }

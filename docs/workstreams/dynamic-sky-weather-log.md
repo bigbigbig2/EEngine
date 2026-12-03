@@ -283,3 +283,22 @@ verifies:
   - 1920×1080 实景 11 镜头 + 2× 裁切图复检（`visual-audit-report.json`）：`P1–P6` 与 `W7-1–W7-5` 全 11 镜稳锁 **60 FPS**、`0` 控制台/页面/GPU 错误、`precipMiB = 1.70 MiB`、`disableAllWeather()` 归 **`0 B`**。
 - **未跑项及原因**：
   - 按 `AGENTS.md` 第 6 条未运行全库测试（`npm test` / `test:node` / `check:unit`）。
+
+### 2026-12-03 · `W5-R + W7-R` 交互体验与水洼涟漪根治精修
+
+- **用户实操暴露的 3 项根因与彻底修复**：
+  1. **旋转/拖拽 Orbit 镜头时雨雪乱甩乱飘**（`engine/src/shaders/atmosphere/precipitation.ts`）：`vs_particle` 此前用 `p.vel_state.xyz - render_u.camera_vel_intensity.xyz` 对齐雨丝和雪花拉伸方向；在 19 m 半径的 `OrbitControls` 绕行拖拽时，切向相机平移速度高达 `15–25 m/s`，直接把全屏雨丝甩偏 `55°`、松手又弹回。改为严格锚定真实世界速度 `p.vel_state.xyz`（雪花拉伸上限 `1.24×`），同步微扩近景环绕体积（Tier 0 `±9.5×7×9.5 m`、Tier 1 `±16×10.5×16 m`、Tier 2 `±26×14×26 m`）并令远景雨/雪帘保持世界方位角 + 世界高度 `world_v` 滚动（移除随 `|cam_pos.xz|` 产生畸变的 `cam_parallax_u`，并将帘横向漂移绑定 `wind_tangent`）。
+  2. **近地风力过曝导致暴雨横扫、暴风雪倒飞/子弹化**（`engine/src/shaders/atmosphere/precipitation.ts`）：`GlobalWindField` 的高空阵风在 `storm` / `blizzard` 下峰值达 `26–34 m/s` 且含正向 `wind_world.y`；直接以 `0.64–1.0×` 施加于近地雨雪导致雨丝横倾 `50°`、雪花 `30 m/s` 乱飞甚至向上倒飞。加入近地边界层风速软压缩：雨滴水平风速封顶 `5.2 m/s`（`fall_speed = 15.5–22 m/s`，自然 `9°–16°` 倾角，清零 `wind_world.y`），雪花水平风速封顶 `3.1 m/s`（`fall_speed = 1.75–2.3 m/s`，强制 `vy <= -0.75 m/s` 稳定下落，柔和 3D Curl 旋流 `0.26–0.48`）。
+  3. **水洼表面出现规则“华夫/坑洼”网格**（`engine/src/shaders/native/native_surface_weather.ts`）：2× 裁切审图定位出 3 层叠加伪影——① 原双风吹平面波方向 `(0.84, 0.54)` 与 `(0.58, -0.81)` 夹角 `87°`（`dot = 0.05`），在逆光镜面水洼中直接干涉成规则华夫蛋托坑格；② 原涟漪多项式 `u*(1 - 3.4u² + 2.4u⁴)*(1-u²)²` 积分为单一圆坑（碗状凹坑）；③ 原水洼噪声与涟漪网格均对齐世界 X/Z 轴。彻底重构为：域旋转（`23° / 60°`）+ 交叉扭曲有机水洼掩码、完全移除周期风吹平面波（消除华夫格与平行斑马条带）、以及 **19° / 56° 双层旋转、错相占空比 + 随机半径 + 0-SFU 双环同心波剖面**（`native_weather_fast_wave(u + 0.25) * (1 - u²)²`，内外边界早退跳过 `inverseSqrt`）。
+- **中间迭代与否决方案**：
+  - 否决单八度 2D Value Noise 梯度风纹（立方 Hermite 导数在整数网格线恒为 0，逆光下易留隐性枕格）与 32° 浅夹角双周期风波（2× 逆光特写仍可见平行斑马亮暗带）；
+  - 否决在涟漪内环调用 `sin(u * 3π)`（实测在 Turing 上触发 `NativeSurface` VGPR 占用率跃迁，即使积雪路径未调用涟漪也让 `snowDeltaMs` 从 `0.110 ms` 跳至 `0.1521 ms` 越线；换回 0-SFU `native_weather_fast_wave(u + 0.25)` 后 `snowDeltaMs` 立刻回落至 `0.1105 ms` 且彻底消除子像素高频麻点）。
+- **已跑验证与数据（`.local/validation/dynamic-sky-weather/{w5-r-w7-r, w5-r-w7-r-orbit-fix}/`）**：
+  - `npm --prefix engine run typecheck`、`npm --prefix engine run build:test`、`npm --prefix examples run typecheck:sky-weather`、`style-guard`（0 告警）、`node tools/check-docs.mjs`（0 错）全绿；
+  - 点名合同单测（2 文件，10/10）：`precipitation-w5.test.mjs`、`surface-weather-w7.test.mjs`；
+  - 串行真 GPU Oracle（NVIDIA Turing + Chrome 158，0 WebGPU 错误）：
+    - `precipitation-w5`：1080p `balanced` 32k **`0.1860 ms`**（≤ `0.55 ms`，较前版 `0.2286 ms` 再快 19%）、增量遮挡 **`0.0206 ms`**、Mesh + Sponza VG 室内穿透 **`0.00%`**、持久溅射 **`363` 枚/帧**、A5 **`0 B`**；
+    - `surface-weather-w7`：干地早退 **`-0.0075 ms`**（≤ `0.03 ms`）、满水洼涟漪 **`+0.1187 ms`**（≤ `0.15 ms`）、粉雪闪点 **`+0.1105 ms`**（≤ `0.15 ms`）、SSSR 反射差 **`0 → 0.4504`**、近景涟漪 **`16.14°`** / 远景与室内 **`0°`**、A5 **`0 B`**；
+  - 1920×1080 实景静态 + **Orbit 水平高速拖拽中（Mid-Drag）** + 2× 逆光水洼特写复检（`w5-r-w7-r-orbit-fix/`，0 控制台/页面/GPU 错误）：`01/02` 暴雨拖拽中雨丝倾角纹丝不动、`03/04/07` 暴风雪/降雪稳定柔和下落无乱飞、`05/06` 及 2× 裁切图逆光水洼呈玻璃镜面 + 有机双环同心涟漪，规则华夫坑洼与条带 100% 根除。
+- **未跑项及原因**：
+  - 按 `AGENTS.md` 第 6 条未运行全库测试（`npm test` / `test:node` / `check:unit`）。
