@@ -343,7 +343,7 @@ export class VsmAtlasRasterPass {
             status: resolved.get(status) as GPUBuffer,
             workCapacity: data.workCapacity,
             pageCapacity,
-            maxBytes: (data.resources.capabilities.atlasDimension === 8192 ? 64 : 32) * 1024 * 1024,
+            maxBytes: (data.resources.capabilities.atlasDimension === 8192 ? 64 : 48) * 1024 * 1024,
             mode
           },
           previous ?? undefined

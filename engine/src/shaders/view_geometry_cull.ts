@@ -282,12 +282,21 @@ fn cull_instances(
       let transform = eengine_instance_current_object_to_world(instance);
       var wind_pad = select(0.0, max(cull.wind.x, 0.0), (instance.flags & ${GPU_INSTANCE_FLAGS.WindAnimated}u) != 0u);
       var static_only = false;
+      var shadow_foliage_culled = false;
       if (view.orthographic.w != 0.0) {
         let wpo_w = shadow_wpo_weight(transform[3].xyz, instance.flags);
         wind_pad = max(shadow_tiles.wpo_control.z, 0.0) * wpo_w;
         static_only = wpo_w <= 0.0;
+        let max_at_dist = shadow_alpha_tested_max_dist();
+        if (max_at_dist > 0.0 && (instance.flags & ${GPU_INSTANCE_FLAGS.AlphaTested}u) != 0u) {
+          let ws = hierarchy_transform_sphere(instance.bounds_sphere, transform);
+          let cam_dist = length(ws.center - shadow_tiles.wpo_origin_dist.xyz) - ws.radius;
+          if (cam_dist > max_at_dist) {
+            shadow_foliage_culled = true;
+          }
+        }
       }
-      if (cull_instance_bounds_visible(instance.bounds_min.xyz, instance.bounds_max.xyz, transform, wind_pad, static_only)) {
+      if (!shadow_foliage_culled && cull_instance_bounds_visible(instance.bounds_min.xyz, instance.bounds_max.xyz, transform, wind_pad, static_only)) {
         let word = slot >> 5u;
         let bit = 1u << (slot & 31u);
         let is_main_perspective =

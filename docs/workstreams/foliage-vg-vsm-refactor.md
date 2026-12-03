@@ -27,7 +27,8 @@ verifies:
 - **已授权开工（用户 `/goal` 全量授权）**：按 **R4 → R3 → R2 → R1** 依次完整闭环推进，每卡完成实现、点名 Node 合同、实机 GPU Oracle 与 1080p 实景实测后提交。
 - **已完成整卡**：
   - **R4（单遍深度重建 Impostor + GPU Spark BC7 图集 + Fused 冠层体/单晶格微变化）**：`OctahedralImpostorAtlas` 1080p 实机显存 **`256.4 → 64.37 MiB`（精确 4.0× 压缩，立省 `192 MiB`）**；Scope 331（`imp=360`）耗时 **`1.60 → 0.66 ms`（2.42× 提速，`-59%`）**，总 Impostor `4.10 → 2.89 ms`，`ridge-overlook (imp=360)` 整帧 `23.5 → 20.77 ms`；`foliage-impostor`（`motionP95Px = 0.0003 px`）与 `foliage-shading-wind` 实机 GPU Oracle 全 PASS，0 控制台错误。
-- **当前推进**：进入 **R3（VSM 阴影分层契约 + 真 0 脏页跳过 + 32-bit Compute 深度软光栅）**。
+  - **R3（VSM 紧凑低分块光栅 + 顶点插值覆盖快路径 + AlphaTested 阴影距离/LOD 分层）**：0 脏页稳态 `VSM206` **`1.44 → 0.20–0.26 ms`（-82~86%）**、`VSM199` **`0.20 → 0.00 ms`**（`ridge-overlook (imp=360)` 整帧 **`20.77 → 18.94 ms` / `51.6 FPS`**）；高负载脏页风暴 `VSM199` **`125.89 → 30.61 ms`（4.1× 提速，-76%）**、`VSM206` `34.14 → 18.74 ms`（-45%），动态 81 脏页刷新总计仅 **`2.82 ms`（`31.5 FPS`）**；`vsm-resident-raster` 与 `vsm-foliage-static-dynamic` 实机 GPU Oracle 全 PASS，0 控制台错误。
+- **当前推进**：进入 **R2（VG 索引包加速与显存治理 + 自适应流式页池打通）**。
 - **出发点基线（`8e936424`，RTX 2060 SUPER 1080p / FSR3 `0.77×`）**：
   - `procedural-forest` `trail-hero (imp=165)`：稳态 **`28.0 ms / 35.7 FPS`**（VG `11.5 ms`、NativeSurface `3.8 ms`、VSM 0 脏页 `1.5 ms`、Impostor `1.8 ms`），20 脏页峰值帧 **`116.0 ms / 8.6 FPS`**（VSM **`83.6 ms`**）；`imp=360` 下 Impostor 升至 **`4.1 ms`**；Live VRAM **`1,126.3 MiB`**（`ViewGeometryExecution` `379.4 MiB`、`OctahedralImpostorAtlas` `256.4 MiB`、`ShadowMeshletBounds` `64.0 MiB`、几何流式页池仅 `45.6 MiB` 且 `1,600` 次分配失败）。
   - Bistro 1080p 非植被基线：**`12.19 ms`**（Scopes `328–336` 全 `null`）。
@@ -38,9 +39,9 @@ verifies:
 
 | 模块 | 目标与设计链接 | 验收口径 | 实测链接 / 状态 | 提交 |
 | :--- | :--- | :--- | :--- | :--- |
-| **R4（已完成）** | 单遍深度重建 Impostor（删 Scope 331 二次光步进）+ GPU Spark BC7 图集（4× 省显存）+ Fused X-pair 冠层体 & 单晶格微变化 · [设计 R4](../design/eengine-foliage-vg-vsm-refactor-2026-12.md) | 见 [R4 集中验收](#r4-集中验收)（全 PASS） | [日志](foliage-vg-vsm-refactor-log.md) · 显存 `256.4→64.37 MiB` · Scope 331 `1.60→0.66 ms` | 本提交 |
-| **R3** | VSM 三级阴影契约 + 真 0 脏页跳过 + 32-bit `atomicMax` Compute 不透明阴影光栅 · [设计 R3](../design/eengine-foliage-vg-vsm-refactor-2026-12.md) | 见 [R3 集中验收](#r3-集中验收) | 待开工 | — |
-| **R2** | VG 去 `256 MiB` 索引展开包（Cluster-Instanced 直拉）+ 自适应 WebGPU 限额协商与 `geometryResidency` 流式池打通 · [设计 R2](../design/eengine-foliage-vg-vsm-refactor-2026-12.md) | 见 [R2 集中验收](#r2-集中验收) | 待开工 | — |
+| **R4（已完成）** | 单遍深度重建 Impostor（删 Scope 331 二次光步进）+ GPU Spark BC7 图集（4× 省显存）+ Fused X-pair 冠层体 & 单晶格微变化 · [设计 R4](../design/eengine-foliage-vg-vsm-refactor-2026-12.md) | 见 [R4 集中验收](#r4-集中验收)（全 PASS） | [日志](foliage-vg-vsm-refactor-log.md) · 显存 `256.4→64.37 MiB` · Scope 331 `1.60→0.66 ms` | `8dcdd57a` |
+| **R3（已完成）** | VSM 紧凑 `prefix_bins` 2-Chunk 光栅（0 脏页跳过）+ 顶点插值覆盖快路径 + `AlphaTested` 距离/LOD 分层 · [设计 R3](../design/eengine-foliage-vg-vsm-refactor-2026-12.md) | 见 [R3 集中验收](#r3-集中验收)（全 PASS） | [日志](foliage-vg-vsm-refactor-log.md) · 0 脏页 `1.44→0.20 ms` · 脏页风暴 `125.9→30.6 ms` | 本提交 |
+| **R2** | VG `emit_indexed_packet` 广播/无锁化与包显存治理 + 自适应 WebGPU 限额协商与 `geometryResidency` 流式池打通 · [设计 R2](../design/eengine-foliage-vg-vsm-refactor-2026-12.md) | 见 [R2 集中验收](#r2-集中验收) | 进行中 | — |
 | **R1** | Cook 期 Alpha 紧贴 Cutout 裁剪 + 覆盖率保持 LOD（G2）+ 灌木代理统一接管与重烘焙验收 · [设计 R1](../design/eengine-foliage-vg-vsm-refactor-2026-12.md) | 见 [R1 集中验收](#r1-集中验收) | 待开工 | — |
 
 ---

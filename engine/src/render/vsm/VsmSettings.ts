@@ -40,6 +40,12 @@ export interface VsmSettings {
    * casters are active so static terrain/buildings are never re-rasterized on
    * dynamic-only wind frames. */
   readonly separateStaticDynamicCache: boolean;
+  /** World-space distance from the camera beyond which AlphaTested casters
+   * skip VSM shadow rasterization (0 = unlimited; opaque trunks/terrain unaffected). */
+  readonly alphaTestedShadowMaxDistance: number;
+  /** Multiplier applied to `shadowLodErrorTexels` for AlphaTested shadow casters
+   * so distant masked foliage selects coarser shadow clusters (1.0 = identical to opaque). */
+  readonly alphaTestedLodErrorScale: number;
 }
 
 export const VSM_DEFAULT_SETTINGS: Readonly<VsmSettings> = Object.freeze({
@@ -55,7 +61,9 @@ export const VSM_DEFAULT_SETTINGS: Readonly<VsmSettings> = Object.freeze({
   shadowLodErrorTexels: 1,
   dirtyPageBudget: 64,
   wpoDisableDistance: VSM_WPO_DEFAULT_DISABLE_DISTANCE,
-  separateStaticDynamicCache: true
+  separateStaticDynamicCache: true,
+  alphaTestedShadowMaxDistance: 0,
+  alphaTestedLodErrorScale: 1
 });
 
 /** Return the active filter profile. */
@@ -127,6 +135,20 @@ export function resolveVsmSettings(current: VsmSettings, patch: Partial<VsmSetti
   }
   if (typeof next.separateStaticDynamicCache !== "boolean") {
     throw new RangeError("VSM separateStaticDynamicCache must be a boolean");
+  }
+  if (
+    !Number.isFinite(next.alphaTestedShadowMaxDistance) ||
+    next.alphaTestedShadowMaxDistance < 0 ||
+    next.alphaTestedShadowMaxDistance > 2048
+  ) {
+    throw new RangeError("VSM alphaTestedShadowMaxDistance must be finite in [0, 2048]");
+  }
+  if (
+    !Number.isFinite(next.alphaTestedLodErrorScale) ||
+    next.alphaTestedLodErrorScale < 1 ||
+    next.alphaTestedLodErrorScale > 16
+  ) {
+    throw new RangeError("VSM alphaTestedLodErrorScale must be finite in [1, 16]");
   }
   return Object.freeze(next);
 }

@@ -1289,11 +1289,13 @@ async function start(): Promise<void> {
   renderer.temporal_jitter_enabled = initialFsr3;
   renderer.bloom_enabled = false;
   renderer.setVsmSettings({
-    dirtyPageBudget: 48,
+    dirtyPageBudget: 32,
     shadowLodErrorTexels: 3.5,
     clipSelectionBias: 1.5,
     wpoDisableDistance,
-    separateStaticDynamicCache: true
+    separateStaticDynamicCache: true,
+    alphaTestedShadowMaxDistance: 85,
+    alphaTestedLodErrorScale: 3.5
   });
 
   disposeDevTools = await mountDemoDevTools(renderer);

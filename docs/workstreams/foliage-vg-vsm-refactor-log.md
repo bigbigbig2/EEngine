@@ -32,3 +32,15 @@ state: current
   - 实机 GPU Oracle：`foliage-impostor` PASS（`areaRatio=0.965`、`frontBoxImpLeak=0`、`motionP95Px=0.0003`）、`foliage-shading-wind` PASS（`backlitGain=2.757`、`iblGain=1.49`、`giCoverageDrop=0`）。
   - 1080p `procedural-forest` 实机剖析：`OctahedralImpostorAtlas` 显存 **`256.36 → 64.37 MiB`**（4.0× 下降，Live 总显存 `1,126.3 → 840.6 MiB`）；`ridge-overlook (imp=360)` Scope 331 **`1.60 → 0.66 ms`（-59%）**、Scope 329 `2.50 → 2.23 ms`、整帧 `23.5 → 20.77 ms`；`NativeSurface` 稳态降至 `3.41–3.47 ms`；1080p 截图目视无 BC7 伪影、无深度断层、0 控制台错误。
 - **否决记录**：原计划将 `16³` 冠层体改为 `texture_3d<f32>`，核查 `PhysicalSamplingProfile.ts` 与 `foliage-optics.test.mjs` 确认会触碰 `NativeSurface` Group 1 每 stage `≤ 16` 采样纹理红线，改为 storage buffer X-pair 融合查表 + 单晶格噪声替代，兼得性能与零采样纹理增税。
+
+## 2026-12-04 · 模块 R3 闭合（VSM 紧凑低分块光栅 + 顶点插值覆盖快路径 + AlphaTested 分层）
+
+- **架构实施**：
+  - `engine/src/gpu/GpuVsmGeometryAbi.ts`、`engine/src/shaders/vsm/vsm_geometry.ts`、`engine/src/render/vsm/VsmGeometryRaster.ts`、`engine/src/render/vsm/VsmAtlasRasterPass.ts`：新增 `planVsmCompactGeometryChunks` 与 `prefix_bins` 紧凑前缀分桶，`indices` 从 `chunkSize × bins × 16 B` 收缩为 `chunkSize × 16 B`（省 40× 索引内存），配合 2D `gridStride = min(maxGrid, 4096)` 消除旧 65,535 1D 分块上限，将 1M 阴影簇由 `16–22` 个 Chunk 压至 `2` 个 Chunk；`build_bins` 升级 `@workgroup_size(256)` + 空桶零迭代早退 + 空 256 块屏障跳过 + 找齐即止。
+  - `engine/src/shaders/vsm/vsm_prepared_raster.ts`：新增 `fastInterpolated` 顶点插值覆盖快路径（`program !== null && (mask & 7) === 0`），由顶点阶段直接插值 `uv01`/`uv2`/`color`/`object_pos` 并在 `clipDistances=false` 路径用裁剪重心插值，彻底删除片元阶段每像素 3× `vsm_light_vertex` + 3× `mat4`/WPO + 手算重心 + 36 次存储拉取，并将 Group 0 可见性收窄至 Vertex-only。
+  - `engine/src/render/vsm/VsmSettings.ts`、`ShadowDirtyDomain.ts`、`shadow_tile_domain.ts`、`view_geometry_cull.ts`、`view_geometry_selection.ts`：新增并校验引擎级 `alphaTestedShadowMaxDistance` 与 `alphaTestedLodErrorScale`（通过阴影域常量 `foliage_policy` 在 GPU 阴影剔除/LOD 阶段原生生效）；`examples/integrated/procedural-forest/main.ts` 启用 `dirtyPageBudget: 32, alphaTestedShadowMaxDistance: 85, alphaTestedLodErrorScale: 3.5`，`prepare.mjs` 修正 `tier === "shrub"` 退出 VSM 阴影投射（待 R1 重烘焙生效）。
+- **验证与实测（RTX 2060 SUPER · 1080p）**：
+  - 静态与单测：`tsc --noEmit` PASS、`vsm-foliage-wpo-distance.test.mjs` 10/10 PASS、`npm run check:docs` PASS。
+  - 实机 GPU Oracle：`vsm-resident-raster` PASS（`clipDistances=false/true` 双路径 + 紧凑前缀/多 Chunk 校验）、`vsm-foliage-static-dynamic` PASS（`failure=0`、`staticShadowMeanDelta=0`）。
+  - 1080p `procedural-forest` 实机剖析（0 控制台错误）：0 脏页稳态 `VSM206` **`1.44 → 0.20–0.26 ms`（-82~86%）**、`VSM199` **`0.20 → 0.00 ms`**（`ridge-overlook (imp=360)` 整帧 **`20.77 → 18.94 ms` / `51.6 FPS`**）；首帧全量脏页风暴（`986` 脏页）`VSM199` **`125.89 → 30.61 ms`（-76%，4.1× 提速）**、`VSM206` **`34.14 → 18.74 ms`（-45%）**；动态风影 81 脏页刷新（`44,601` 阴影簇）总计仅 **`2.82 ms`**（`VSM206 1.51 ms + VSM199 1.31 ms`，稳住 **`31.5 FPS`**）；1080p 多机位截图阴影边缘与树冠斑驳光影自然无破损。
+- **否决记录**：曾试验将 `ShadowGeometryWork` 队列上限 `shadowMaxRefs` 缩至 `65,535`，实测导致 `GeometryTraversalPlanPages` 静态拆分出 `28` 个遍历批次（原 `2` 批），帧率从 `35.5` 暴跌至 `15.3 FPS` 且触发时间戳查询溢出；立即回滚，改用 `prefix_bins` 紧凑分桶 + 2D 分派，在不增加遍历批次的前提下将 Chunk 由 `16–22` 压至 `2`。

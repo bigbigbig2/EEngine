@@ -1421,7 +1421,7 @@ async function main() {
         rotation: rot,
         scale: [pl.scale, pl.scale, pl.scale]
       };
-      if (treeSpec.tier === "small") {
+      if (treeSpec.tier === "small" || treeSpec.tier === "shrub") {
         canopyNode.extras = { castShadow: false, receiveShadow: true };
       }
       nodes.push(canopyNode);

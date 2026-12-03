@@ -238,6 +238,11 @@ fn select_nodes(@builtin(workgroup_id) workgroup: vec3u, @builtin(num_workgroups
     let valid = eengine_instance_active(instance.source) && instance.generation == selection.frame.x &&
       (instance.source.flags & selection.frame.y) == selection.frame.y && (instance.source.flags & selection.frame.z) == 0u;
     let shadow_mode = view.orthographic.w != 0.0;
+    let effective_sse = select(
+      view.sse.x,
+      view.sse.x * shadow_alpha_tested_lod_scale(),
+      shadow_mode && (instance.source.flags & ${GPU_INSTANCE_FLAGS.AlphaTested}u) != 0u
+    );
     var node_wind_pad = selection_wind_pad(instance.source.flags);
     var node_static_only = false;
     if (shadow_mode) {
@@ -248,7 +253,7 @@ fn select_nodes(@builtin(workgroup_id) workgroup: vec3u, @builtin(num_workgroups
     if !asset.valid || !node.valid { atomicOr(&output.control.status, 1u); }
     else if valid && selection_frontier_node(seed.z) && selection_bounds_visible(node.bounds_min, node.bounds_max, transform, node_wind_pad, node_static_only) &&
       (((instance.source.flags & 64u) != 0u) || hierarchy_projected_error_pixels(node.max_parent_error, hierarchy_transform_sphere(node.bounds_sphere, transform),
-        hierarchy_conservative_scale(transform), &view) > view.sse.x) {
+        hierarchy_conservative_scale(transform), &view) > effective_sse) {
       var visible = true;
       if (selection.batch.w != 0u || selection.reject.w != 0u) && selection_occluded(node.bounds_min, node.bounds_max, instance) {
         if selection.batch.w != 0u { visible = false; }
@@ -262,7 +267,7 @@ fn select_nodes(@builtin(workgroup_id) workgroup: vec3u, @builtin(num_workgroups
           else {
             let error_pixels = select(selection_group_error(asset, group_id, transform),
               3.402823466e38, (instance.source.flags & 64u) != 0u);
-            if error_pixels > view.sse.x {
+            if error_pixels > effective_sse {
               let location = eengine_geometry_product_lookup_page_heap_v1(&metadata, asset, group.page_id);
               if (group.flags & EENGINE_VIRTUAL_GROUP_EFFECTIVE) != 0u && location.valid {
                 group_task = 1u;
@@ -367,6 +372,11 @@ fn select_groups(@builtin(workgroup_id) workgroup: vec3u, @builtin(num_workgroup
   // participate in every workgroup barrier without publishing a repeated task.
   let det = instance.normal_x.w;
   let shadow_mode = view.orthographic.w != 0.0;
+  let effective_group_sse = select(
+    view.sse.x,
+    view.sse.x * shadow_alpha_tested_lod_scale(),
+    shadow_mode && (instance.source.flags & ${GPU_INSTANCE_FLAGS.AlphaTested}u) != 0u
+  );
   var group_wind_pad = selection_wind_pad(instance.source.flags);
   var group_static_only = false;
   if (shadow_mode) {
@@ -414,7 +424,7 @@ fn select_groups(@builtin(workgroup_id) workgroup: vec3u, @builtin(num_workgroup
               let fine_location = eengine_geometry_product_lookup_page_heap_v1(&metadata, asset, fine.page_id);
               if fine_location.valid && (fine.flags & EENGINE_VIRTUAL_GROUP_EFFECTIVE) != 0u {
                 let table = metadata[4u] + asset.product_table_slot * 16u;
-                selected = (instance.source.flags & 64u) == 0u && selection_group_error(asset, metadata[table + 8u] + fine_local, transform) <= view.sse.x;
+                selected = (instance.source.flags & 64u) == 0u && selection_group_error(asset, metadata[table + 8u] + fine_local, transform) <= effective_group_sse;
               }
             }
           }

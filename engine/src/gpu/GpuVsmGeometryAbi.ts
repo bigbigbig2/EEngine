@@ -86,6 +86,62 @@ export function planVsmGeometryChunks(
   });
 }
 
+/**
+ * R3 compact chunk planner: each visible meshlet belongs to exactly one raster bin,
+ * so `indices` needs only `chunkSize * 16` bytes total (instead of `chunkSize * bins * 16`)
+ * and 2D workgroup dispatch removes the obsolete 65,535 1D chunk cap.
+ */
+export function planVsmCompactGeometryChunks(
+  workCapacity: number,
+  pageCapacity: number,
+  maxBytes: number,
+  vertexVectors = 1,
+  bins = 1,
+  maxSourcesPerChunk = 524288
+) {
+  if (
+    ![workCapacity, pageCapacity, maxBytes, vertexVectors, bins, maxSourcesPerChunk].every(Number.isSafeInteger) ||
+    workCapacity < 1 ||
+    workCapacity > 0xffffffff ||
+    pageCapacity < 1 ||
+    pageCapacity > 2048 ||
+    maxBytes < 1 ||
+    vertexVectors < 1 ||
+    vertexVectors > 8 ||
+    bins < 1 ||
+    bins > 65535 ||
+    maxSourcesPerChunk < 1 ||
+    maxSourcesPerChunk > 0xffffffff
+  ) {
+    throw new RangeError("VSM geometry requires bounded source/page/attribute capacities");
+  }
+  const pageWords = Math.ceil(pageCapacity / 32);
+  const sourceStride = VSM_SOURCE_MESHLET_WORDS * 4;
+  const maskStride = (pageWords + 1) * 4;
+  const perSource = sourceStride + maskStride + 16;
+  const chunkSize = Math.min(
+    workCapacity,
+    maxSourcesPerChunk,
+    Math.floor(maxBytes / perSource),
+    Math.floor(0xffffffff / (VSM_SOURCE_TRIANGLES * pageCapacity)),
+    Math.floor(0xffffffff / bins)
+  );
+  if (chunkSize < 1 || chunkSize * VSM_SOURCE_TRIANGLES * pageCapacity > 0xffffffff) {
+    throw new RangeError("VSM scratch cannot hold even one complete source meshlet");
+  }
+  return Object.freeze({
+    chunkSize,
+    chunkCount: Math.ceil(workCapacity / chunkSize),
+    sourceBytes: chunkSize * sourceStride,
+    sourceStride,
+    vertexVectors,
+    pageWords,
+    maskStride,
+    streamBytes: chunkSize * maskStride,
+    indexBytes: chunkSize * 16
+  });
+}
+
 export function vsmGeometryWgsl(vertexVectors: number, pageWords = 1): string {
   return /* wgsl */ `
 struct VsmPreparedMeshlet {

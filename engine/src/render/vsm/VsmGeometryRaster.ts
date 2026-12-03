@@ -8,7 +8,7 @@ import type { GpuNativeMaterialPublication } from "../../gpu/GpuNativeMaterialPu
 import type { NativeSurfaceGeometry } from "../surface/NativeSurface.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { VSM_PROJECTION_CONSTANT_BYTES } from "../../gpu/GpuVsmProjectionAbi.js";
-import { planVsmGeometryChunks } from "../../gpu/GpuVsmGeometryAbi.js";
+import { planVsmCompactGeometryChunks } from "../../gpu/GpuVsmGeometryAbi.js";
 import { vsmSourcePrepareWgsl, vsmTriangleStreamWgsl } from "../../shaders/vsm/vsm_geometry.js";
 import {
   vsmCoverageAttributes,
@@ -87,7 +87,7 @@ export function vsmGeometryProfile(
               streamLayouts[0]!,
               entryPoint === "emit_triangles"
                 ? { entries: emitGroup1Entries }
-                : entryPoint === "build_bins"
+                : entryPoint === "build_bins" || entryPoint === "prefix_bins"
                   ? { entries: [storage(1, "storage")] }
                   : { entries: [...streamLayouts[1]!.entries, storage(1, "storage")] }
             ]
@@ -143,7 +143,7 @@ export async function prepareVsmGeometryProfile(
   const enqueue = (mode: VsmGeometryRasterMode, cap: number) => {
     const profile = vsmGeometryProfile(publication, clipDistances, Math.ceil(cap / 32), mode);
     jobs.push(
-      ...["prepare_source", "begin_frame", "emit_triangles", "build_bins"].map(
+      ...["prepare_source", "begin_frame", "emit_triangles", "prefix_bins", "build_bins"].map(
         (entry) => graphics.compute_pipelines.prepare(profile.compute(entry))
       ),
       ...profile.raster.map((descriptor) => graphics.render_pipelines.prepare(descriptor))
@@ -186,7 +186,7 @@ export class VsmGeometryRaster {
   private readonly coverageView: GPUBuffer;
   readonly indirect: GPUBuffer;
   readonly draws: GPUBuffer;
-  readonly plan: ReturnType<typeof planVsmGeometryChunks>;
+  readonly plan: ReturnType<typeof planVsmCompactGeometryChunks>;
   readonly allocatedBytes: number;
   private destroyed = false;
   private scratch: SharedVsmScratch | undefined;
@@ -219,9 +219,11 @@ export class VsmGeometryRaster {
     const baseBins = input.publication.rasterClasses.length * 2;
     const bins = mode === "separated" ? baseBins * 2 : baseBins;
     const alignment = device.limits.minUniformBufferOffsetAlignment;
+    const maxGrid = device.limits.maxComputeWorkgroupsPerDimension;
+    const gridStride = Math.min(maxGrid, 4096);
+    const statesBytes = Math.ceil((bins * 5) / 4) * 16 + 16;
     const fixedBytes =
-      bins * 16 +
-      16 +
+      statesBytes +
       Math.max(16, profile.flags.length * 4) +
       80 +
       profile.raster.reduce(
@@ -235,14 +237,15 @@ export class VsmGeometryRaster {
       );
     let settingsBytes = alignment;
     let plan;
+    const maxSourcesPerChunk = Math.min(input.workCapacity, 524288, gridStride * maxGrid);
     for (;;) {
-      plan = planVsmGeometryChunks(
+      plan = planVsmCompactGeometryChunks(
         input.workCapacity,
         input.pageCapacity,
         input.maxBytes - fixedBytes - settingsBytes,
         profile.attributes.vectors,
         bins,
-        device.limits.maxComputeWorkgroupsPerDimension
+        maxSourcesPerChunk
       );
       const required = plan.chunkCount * (alignment + (bins + 3) * 16) + 16;
       if (required <= settingsBytes) {
@@ -252,8 +255,8 @@ export class VsmGeometryRaster {
     }
     this.plan = plan;
     if (
-      plan.chunkSize > device.limits.maxComputeWorkgroupsPerDimension ||
-      bins > device.limits.maxComputeWorkgroupsPerDimension ||
+      Math.ceil(plan.chunkSize / gridStride) > maxGrid ||
+      bins > maxGrid ||
       device.limits.maxStorageBuffersPerShaderStage < 15 ||
       [plan.sourceBytes, plan.streamBytes, plan.indexBytes].some(
         (bytes) => bytes > device.limits.maxStorageBufferBindingSize || bytes > device.limits.maxBufferSize
@@ -329,7 +332,7 @@ export class VsmGeometryRaster {
       );
       const records = buffer("source-page support", this.plan.streamBytes, undefined, undefined, true);
       const indices = buffer("triangle bin indices", this.plan.indexBytes, undefined, undefined, true);
-      const states = buffer("triangle bin counts and prefixes", bins * 16 + 16, undefined, undefined, true);
+      const states = buffer("triangle bin counts and prefixes", statesBytes, undefined, undefined, true);
       this.indirect = buffer(
         "chunk dispatch and clear indirect",
         this.plan.chunkCount * 48 + 16,
@@ -359,7 +362,7 @@ export class VsmGeometryRaster {
           word
         );
         chunkData.set(
-          [bins, input.workCapacity, device.limits.maxComputeWorkgroupsPerDimension, this.plan.chunkCount],
+          [bins, input.workCapacity, gridStride, this.plan.chunkCount],
           word + 12
         );
       }
@@ -374,7 +377,7 @@ export class VsmGeometryRaster {
       const makeGroup = (layout: GPUBindGroupLayout, bindings: GPUBindGroupEntry[]) =>
         device.createBindGroup({ layout, entries: bindings });
       this.compute = new Map(
-        ["prepare_source", "begin_frame", "emit_triangles", "build_bins"].map(
+        ["prepare_source", "begin_frame", "emit_triangles", "prefix_bins", "build_bins"].map(
           (entry) => [entry, graphics.compute_pipelines.requirePrepared(profile.compute(entry))]
         )
       );
@@ -573,7 +576,7 @@ export class VsmGeometryRaster {
           ? this.sourceAttributes
           : entry === "emit_triangles"
             ? this.passiveGroup
-            : entry === "build_bins"
+            : entry === "build_bins" || entry === "prefix_bins"
               ? this.binGroup
               : this.dispatchGroup
       );
@@ -591,6 +594,7 @@ export class VsmGeometryRaster {
       });
       dispatch("prepare_source", chunk, 0);
       dispatch("emit_triangles", chunk, 16);
+      dispatch("prefix_bins", chunk, 32);
       dispatch("build_bins", chunk, 32);
       computePass.end();
       if (this.mode === "separated" && separated) {

@@ -536,12 +536,14 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
           );
           const draws = await inspectStorage(raster.draws);
           const firstSource = (raster.plan.chunkCount - 1) * raster.plan.chunkSize;
+          let expectedBase = 0;
           for (let bin = 0; bin < 6; bin++) {
             const sources = [];
             for (let source = firstSource; source < sourceCapacity; source++) {
               if ((source % 3) * 2 + (source % 2) === bin) sources.push(source - firstSource);
             }
-            const base = bin * raster.plan.chunkSize;
+            const base = expectedBase;
+            expectedBase += sources.length;
             check(
               JSON.stringify([...states.slice(bin * 4, bin * 4 + 4)]) ===
                 JSON.stringify([sources.length * 4, base, sources.length, 0]),
@@ -591,7 +593,7 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
         raster = new VsmGeometryRaster(graphics, {
           ...previous.input,
           workCapacity: sourceCapacity,
-          maxBytes: 16000
+          maxBytes: 7500
         });
         check(
           raster.plan.chunkCount > 1 &&
