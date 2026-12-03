@@ -1115,6 +1115,14 @@ export class GpuNativeMaterialScene {
         });
         continue;
       }
+      const materialTextureCount = bindings[index]!.layoutEntries.filter(
+        (entry) => entry.texture !== undefined
+      ).length;
+      const localShadows =
+        !bootstrap &&
+        this.localLights &&
+        !this.materialProfiles[index]!.unlit &&
+        10 + materialTextureCount <= this.graphics.device.limits.maxSampledTexturesPerShaderStage;
       const profile: NativeSurfaceShaderProfile = {
         diagnostic: this.surfaceDiagnostic,
         bootstrap,
@@ -1127,6 +1135,7 @@ export class GpuNativeMaterialScene {
         // Always compiled outside bootstrap (W6 S7): GI on/off only swaps D.
         globalIllumination: !bootstrap,
         localLights: this.localLights,
+        localShadows,
         vsmFilter: this.vsmFilter,
         ambientOcclusion: bootstrap ? "off" : this.ambientOcclusion,
         physicalSun: this.physicalSun && !this.materialProfiles[index]!.unlit,

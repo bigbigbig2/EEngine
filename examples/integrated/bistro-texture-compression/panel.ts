@@ -18,6 +18,44 @@ export const PANEL = {
     },
     { title: "Display", expanded: true, controls: [control("debug-view")] },
     {
+      title: "Local Lights · 局部光与 VSM 阴影",
+      expanded: true,
+      controls: [
+        {
+          key: "bistro-lighting",
+          label: "时段光照",
+          kind: "select",
+          choices: [
+            { value: "day", label: "白昼晴朗 (Daylight)" },
+            { value: "dusk", label: "黄金黄昏 + 街灯 (Golden Dusk)" },
+            { value: "night", label: "巴黎夜景 + 街灯 (Parisian Night)" }
+          ],
+          value: "day"
+        },
+        { key: "local-shadows", label: "局部光 VSM 阴影", kind: "boolean", value: true },
+        {
+          key: "local-shadow-filter",
+          label: "局部阴影滤波",
+          kind: "select",
+          choices: [
+            { value: "soft-pcss", label: "物理 PCSS 软阴影" },
+            { value: "stable-pcf", label: "稳定 PCF" },
+            { value: "point", label: "硬阴影 (Point)" }
+          ],
+          value: "soft-pcss"
+        },
+        {
+          key: "local-shadow-bias",
+          label: "法线偏移 (texel)",
+          kind: "number",
+          min: 0.25,
+          max: 4.0,
+          step: 0.05,
+          value: 1.5
+        }
+      ]
+    },
+    {
       title: "VSM",
       expanded: false,
       controls: [

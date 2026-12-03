@@ -57,21 +57,22 @@ const STAGES: readonly Stage[] = [
 /** Shared scan/residency constants ABI: three vec4u followed by sixteen clip vec4f. */
 export function packVsmResidencyConstants(input: VsmAllocatePagesInputs): ArrayBuffer {
   const profile = input.resources.capabilities;
+  const sunSlots = input.resources.activeSunSlots;
   const data = new ArrayBuffer(VSM_RESIDENCY_CONSTANT_BYTES);
   new Uint32Array(data).set([
     input.generation,
     profile.demandCapacity,
-    profile.residentSlots,
+    sunSlots,
     profile.clipLevels,
     profile.virtualPagesPerAxis,
     profile.atlasPagesPerAxis,
     profile.virtualEntryCount,
     input.frameSerial,
-    input.frame.projectionEpoch,
+    (input.frame.projectionEpoch + input.resources.partitionEpoch) >>> 0,
     input.frame.namespace,
     profile.coarseReservedSlots,
     packVsmDirtyPageBudgets(
-      profile.residentSlots,
+      sunSlots,
       input.frame.settings?.dirtyPageBudget ?? 64,
       Boolean(input.wpo?.enabled && input.wpo?.separateStaticDynamic)
     )

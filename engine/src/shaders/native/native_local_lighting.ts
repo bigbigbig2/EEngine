@@ -1,15 +1,32 @@
-import { LIGHT_DATABASE_READ_CHUNK, DIRECTIONAL_LIGHT_DESCRIPTOR } from "../../gpu/LightDatabase.js";
+import {
+  DIRECTIONAL_LIGHT_DESCRIPTOR,
+  LIGHT_DATABASE_READ_CHUNK,
+  LIGHT_FLAG_CASTS_SHADOW,
+  POINT_LIGHT_DESCRIPTOR,
+  SPOT_LIGHT_DESCRIPTOR
+} from "../../gpu/LightDatabase.js";
 import { LOCAL_LIGHT_TYPES_WGSL } from "../../gpu/GpuLocalLightWorkAbi.js";
 import { LIGHTING_BRDF_MATH_WGSL, LIGHTING_BRDF_TYPES_WGSL } from "../lighting_brdf.js";
+import { VSM_LOCAL_SAMPLING_WGSL } from "../vsm/vsm_local_sampling.js";
 
 /** New local-light consumer. Reads only finalized products; never owns work generation. */
-export function nativeLocalLighting(finalPixel = false): { declarations: string; source: string } {
+export function nativeLocalLighting(
+  finalPixel = false,
+  localShadows = false
+): { declarations: string; source: string } {
   const lookupDeclaration = finalPixel
     ? ""
     : "@group(1) @binding(2) var<storage, read> local_lookup: array<LocalLightLookup>;";
   const lookup = finalPixel
     ? "final_pixel_receiver_lookup(local_light_cluster(vec2u(pixel), view_depth, local_parameters))"
     : "local_lookup[local_light_cluster(vec2u(pixel), view_depth, local_parameters)]";
+  const localShadowHelpers = finalPixel && localShadows ? VSM_LOCAL_SAMPLING_WGSL : "";
+  const localShadowEval =
+    finalPixel && localShadows
+      ? `if ((light_flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u && lighting_ranges.local_shadow_meta.w > 0u) {
+      shadow = vsm_sample_local_shadow(light_shadow_id, geometry.position, geometry.geometric_normal, pixel);
+    }`
+      : "";
   return {
     declarations: /* wgsl */ `
 ${LOCAL_LIGHT_TYPES_WGSL}
@@ -28,16 +45,27 @@ fn saturate(value: f32) -> f32 {
 ${LIGHT_DATABASE_READ_CHUNK.compile().text}
 ${LIGHTING_BRDF_TYPES_WGSL}
 ${LIGHTING_BRDF_MATH_WGSL}
-fn native_local_accumulate(tuple: u32, geometry: SurfaceGeometry, material: StandardMaterial, occlusion: NativeSurfaceOcclusion, reflected: ptr<function, ReflectedLight>) {
+${localShadowHelpers}
+fn native_local_accumulate(tuple: u32, geometry: SurfaceGeometry, material: StandardMaterial, occlusion: NativeSurfaceOcclusion, pixel: vec2f, reflected: ptr<function, ReflectedLight>) {
   let slot = tuple & 0xffffffu;
   var incident: GpuPrimitiveTypeTable;
+  var light_flags = 0u;
+  var light_shadow_id = 0u;
   if tuple >> 24u == 0u {
-    incident = get_point_light_info_by_index(&node, slot, geometry.position);
+    let source = ${POINT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
+    light_flags = source.flags;
+    light_shadow_id = source.shadow_id;
+    incident = get_point_light_info(source, geometry.position);
   } else {
-    incident = get_spot_light_info_by_index(&node, slot, geometry.position);
+    let source = ${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
+    light_flags = source.flags;
+    light_shadow_id = source.shadow_id;
+    incident = get_spot_light_info(source, geometry.position);
   }
   if any(incident.color != vec3f(0.0)) {
-    incident.color *= native_light_visibility(1.0, native_micro_visibility(incident.direction, occlusion));
+    var shadow = 1.0;
+    ${localShadowEval}
+    incident.color *= native_light_visibility(shadow, native_micro_visibility(incident.direction, occlusion));
     re_direct_physical(incident, geometry, material, reflected);
   }
 }
@@ -49,7 +77,7 @@ fn shade_standard_material_direct(material: StandardMaterial, geometry: SurfaceG
     directional_mask &= ~(1u << slot);
     let source = ${DIRECTIONAL_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
     var incident = get_directional_light_info(source);
-    // LightDatabase rejects authored shadow references before publication.
+    // LightDatabase rejects authored directional shadow references before publication.
     // Directional VSM belongs exclusively to Physical Sun's mask consumer.
     incident.color *= native_light_visibility(1.0, native_micro_visibility(incident.direction, occlusion));
     re_direct_physical(incident, geometry, material, &reflected);
@@ -60,15 +88,15 @@ fn shade_standard_material_direct(material: StandardMaterial, geometry: SurfaceG
   }
   if local_data.mode == 1u {
     for (var i = 0u; i < local_data.admitted; i++) {
-      native_local_accumulate(local_data.ids[local_data.all_offset + i], geometry, material, occlusion, &reflected);
+      native_local_accumulate(local_data.ids[local_data.all_offset + i], geometry, material, occlusion, pixel, &reflected);
     }
   } else if local_data.mode == 2u {
     let range = ${lookup};
     for (var i = 0u; i < range.count; i++) {
-      native_local_accumulate(local_data.ids[local_data.indices_offset + range.offset + i], geometry, material, occlusion, &reflected);
+      native_local_accumulate(local_data.ids[local_data.indices_offset + range.offset + i], geometry, material, occlusion, pixel, &reflected);
     }
     for (var i = 0u; i < local_data.global_count; i++) {
-      native_local_accumulate(local_data.ids[local_data.global_offset + i], geometry, material, occlusion, &reflected);
+      native_local_accumulate(local_data.ids[local_data.global_offset + i], geometry, material, occlusion, pixel, &reflected);
     }
   }
   // Direct-only diagnostics exclude emission without subtractive cancellation.

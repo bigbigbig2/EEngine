@@ -26,6 +26,8 @@ import {
   type ModelInstance,
   FirstPersonControls,
   PerspectiveCamera,
+  PointLight,
+  SpotLight,
   Renderer,
   RenderDebugView,
   type RenderDebugViewName,
@@ -429,6 +431,14 @@ function snapshot() {
       view: renderer?.render_debug_view ?? "none",
       vsm: renderer?.shadowVisibilityEnabled ?? false,
       vsmSettings: renderer?.vsmSettings ?? null,
+      localVsm: renderer
+        ? {
+            active: renderer.localVsmStats.active,
+            lightCount: renderer.localVsmStats.lightCount,
+            faceCount: renderer.localVsmStats.faceCount,
+            allocatedBytes: renderer.localVsmStats.allocatedBytes
+          }
+        : null,
       gtao: renderer?.ambientOcclusionSettings.enabled ?? false,
       ambientOcclusionSettings: renderer?.ambientOcclusionSettings ?? null,
       fsr3: renderer?.fsr3_enabled ?? false,
@@ -846,6 +856,8 @@ async function start(): Promise<void> {
   if (query.get("devtools") === "1") await devtoolsHost?.ui(true);
   applySunControls();
   scene.physical_environment.setSkyLuminanceScale(Number(ui.value("sky")));
+  applyBistroLocalVsmControls();
+  applyBistroLightingMood(initialLightingMood);
   setPhase("Reading / parsing GLB range catalog");
   ui.panel.onRefresh(refresh, { intervalMs: 500 });
   if (cookedMode) {
@@ -1654,6 +1666,189 @@ if (query.get("devtools") !== "0") {
   devtoolsHost = host;
   Object.assign(window, { rendererDevTools: host });
 }
+type BistroLightingMood = "day" | "dusk" | "night";
+
+const initialLightingMood: BistroLightingMood = (() => {
+  const raw = query.get("lighting");
+  if (raw === "dusk" || raw === "night") {
+    return raw;
+  }
+  return "day";
+})();
+
+const initialLocalShadows = query.get("localShadows") !== "0";
+const initialLocalFilter = (() => {
+  const raw = query.get("localFilter");
+  if (raw === "point" || raw === "stable-pcf" || raw === "soft-pcss") {
+    return raw;
+  }
+  return "soft-pcss";
+})();
+
+const bistroLocalLights: (PointLight | SpotLight)[] = [];
+
+function clearBistroLocalLights(): void {
+  for (const light of bistroLocalLights) {
+    scene.remove(light);
+  }
+  bistroLocalLights.length = 0;
+}
+
+function populateBistroLocalLights(intensityScale: number): void {
+  clearBistroLocalLights();
+  if (intensityScale <= 0) {
+    return;
+  }
+  const pointSpecs: readonly {
+    pos: readonly [number, number, number];
+    rgb: readonly [number, number, number];
+    intensity: number;
+    distance: number;
+    radius: number;
+  }[] = [
+    // Far-left cast-iron Parisian street lamp overlooking the sidewalk & planters
+    { pos: [1.5, 4.15, 8.4], rgb: [1.0, 0.72, 0.36], intensity: 26, distance: 20, radius: 0.12 },
+    // Right hanging globe lantern under "Le Petit Coin" red awning
+    { pos: [6.4, 2.82, 10.0], rgb: [1.0, 0.68, 0.32], intensity: 16, distance: 15, radius: 0.11 },
+    // Center hanging globe lantern under "Restaurant" red awning
+    { pos: [4.2, 2.82, 6.5], rgb: [1.0, 0.66, 0.30], intensity: 16, distance: 15, radius: 0.11 },
+    // Left hanging globe lantern under left awning bay
+    { pos: [2.1, 2.82, 3.3], rgb: [1.0, 0.68, 0.34], intensity: 15, distance: 15, radius: 0.11 },
+    // Foreground boulevard lamp casting long directional shadows across cobblestones
+    { pos: [2.8, 4.6, 15.2], rgb: [1.0, 0.74, 0.40], intensity: 20, distance: 19, radius: 0.12 },
+    // Further down-street corner street lamp
+    { pos: [-1.5, 4.2, -1.8], rgb: [1.0, 0.70, 0.35], intensity: 24, distance: 20, radius: 0.12 }
+  ];
+  for (const spec of pointSpecs) {
+    const light = new PointLight();
+    light.position.set(spec.pos[0], spec.pos[1], spec.pos[2]);
+    light.color.setRGB(spec.rgb[0], spec.rgb[1], spec.rgb[2]);
+    light.intensity = spec.intensity * intensityScale;
+    light.distance = spec.distance;
+    light.radius = spec.radius;
+    light.near_clip_distance = 0.08;
+    light.casts_shadow = true;
+    light.updateMatrices();
+    light.notifyChanged();
+    scene.add(light);
+    bistroLocalLights.push(light);
+  }
+  const spotSpecs: readonly {
+    pos: readonly [number, number, number];
+    target: readonly [number, number, number];
+    rgb: readonly [number, number, number];
+    intensity: number;
+    distance: number;
+    angle: number;
+    penumbra: number;
+    radius: number;
+  }[] = [
+    // Warm awning patio spot casting crisp boxwood, fence & chair shadows onto sidewalk
+    {
+      pos: [5.2, 3.25, 8.2],
+      target: [3.4, 0.0, 9.6],
+      rgb: [1.0, 0.78, 0.46],
+      intensity: 34,
+      distance: 16,
+      angle: 0.68,
+      penumbra: 0.35,
+      radius: 0.10
+    },
+    // Second awning spot raking across foreground right terrace & cobblestone curb
+    {
+      pos: [7.6, 3.25, 11.8],
+      target: [5.4, 0.0, 12.8],
+      rgb: [1.0, 0.76, 0.44],
+      intensity: 30,
+      distance: 16,
+      angle: 0.65,
+      penumbra: 0.38,
+      radius: 0.10
+    }
+  ];
+  for (const spec of spotSpecs) {
+    const spot = new SpotLight();
+    spot.position.set(spec.pos[0], spec.pos[1], spec.pos[2]);
+    spot.lookAt({ x: spec.target[0], y: spec.target[1], z: spec.target[2] });
+    spot.color.setRGB(spec.rgb[0], spec.rgb[1], spec.rgb[2]);
+    spot.intensity = spec.intensity * intensityScale;
+    spot.distance = spec.distance;
+    spot.angle = spec.angle;
+    spot.penumbra = spec.penumbra;
+    spot.radius = spec.radius;
+    spot.near_clip_distance = 0.08;
+    spot.casts_shadow = true;
+    spot.updateMatrices();
+    spot.notifyChanged();
+    scene.add(spot);
+    bistroLocalLights.push(spot);
+  }
+}
+
+function applyBistroLocalVsmControls(): void {
+  if (!renderer) {
+    return;
+  }
+  const enabled = ui.flag("local-shadows");
+  const filterMode = ui.value("local-shadow-filter") as "point" | "stable-pcf" | "soft-pcss";
+  const normalBias = Number(ui.value("local-shadow-bias"));
+  renderer.setVsmSettings({
+    localShadowsEnabled: enabled,
+    localShadowFilterMode: filterMode,
+    localShadowNormalBias: Number.isFinite(normalBias) ? normalBias : 1.5
+  });
+}
+
+function applyBistroLightingMood(mood: BistroLightingMood): void {
+  ui.set("bistro-lighting", mood);
+  if (mood === "day") {
+    clearBistroLocalLights();
+    ui.set("sun-time", "13");
+    ui.set("sun", "1");
+    ui.set("sky", "1");
+    applySunControls();
+    scene.physical_environment.setSkyLuminanceScale(1.0);
+  } else if (mood === "dusk") {
+    // Golden Hour Parisian Dusk: low amber sun raking upper facades + warm café lanterns
+    ui.set("sun-time", "17.45");
+    ui.set("sun", "0.42");
+    ui.set("sky", "0.55");
+    applySunControls();
+    scene.physical_environment.setSkyLuminanceScale(0.55);
+    populateBistroLocalLights(0.32);
+  } else {
+    // Parisian Blue-Hour Night: indigo twilight sky + warm street lamps & patio spots
+    ui.set("sun-time", "18.42");
+    ui.set("sun", "0.015");
+    ui.set("sky", "0.22");
+    applySunControls();
+    scene.physical_environment.setSkyLuminanceScale(0.22);
+    populateBistroLocalLights(0.28);
+  }
+  renderer?.invalidateTemporalHistory();
+  resetFrameSamples();
+}
+
+ui.set("bistro-lighting", initialLightingMood);
+ui.set("local-shadows", initialLocalShadows);
+ui.set("local-shadow-filter", initialLocalFilter);
+
+ui.onChange("bistro-lighting", () => {
+  applyBistroLightingMood(ui.value("bistro-lighting") as BistroLightingMood);
+});
+ui.onChange("local-shadows", () => {
+  applyBistroLocalVsmControls();
+  renderer?.invalidateTemporalHistory();
+  resetFrameSamples();
+});
+ui.onChange("local-shadow-filter", () => {
+  applyBistroLocalVsmControls();
+  resetFrameSamples();
+});
+ui.onChange("local-shadow-bias", () => {
+  applyBistroLocalVsmControls();
+});
+
 window.addEventListener("pagehide", () => {
   void release().catch(failCleanup);
 });

@@ -93,8 +93,9 @@ function packConstants(input: VsmAtlasRasterInputs): ArrayBuffer {
   const wpo = input.wpo ?? VSM_WPO_INACTIVE_FRAME;
   const mode = resolveRasterMode(wpo);
   const baseBins = (input.publication.runtime.nativeMaterials?.publication.rasterClasses.length ?? 1) * 2;
+  const sunSlots = input.resources.activeSunSlots;
   uints.set([c.virtualPagesPerAxis, c.pageSize, c.border, c.atlasDimension], VSM_DIMENSIONS_WORD);
-  uints.set([input.generation >>> 0, 0, 0, c.residentSlots >>> 0], VSM_CONTROL_WORD);
+  uints.set([input.generation >>> 0, 0, 0, sunSlots >>> 0], VSM_CONTROL_WORD);
   floats.set(
     wpo.enabled ? [wpo.origin[0], wpo.origin[1], wpo.origin[2], wpo.disableDistance] : [0, 0, 0, 0],
     VSM_CASTER_BOUNDS_BYTE_OFFSET / 4

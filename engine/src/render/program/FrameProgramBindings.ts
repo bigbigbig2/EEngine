@@ -95,6 +95,13 @@ export type SceneFrameBindings = Readonly<{
   vsmGeneration: VsmGenerationState;
   /** M4 foliage WPO distance cutoff and static/dynamic page caching state. */
   vsmWpo?: import("../../shaders/vsm/vsm_foliage_wpo.js").VsmFoliageWpoFrame;
+  localVsm?: import("../vsm/LocalVsmDirector.js").LocalVsmFramePlan | null;
+  localVsmOwner?: import("../vsm/LocalVsmPass.js").LocalVsmPass;
+  localVsmCamera?: Readonly<{
+    inverseViewProjection: ArrayLike<number>;
+    position: readonly [number, number, number];
+    tanHalfFovY: number;
+  }>;
   vsmFirstView: boolean;
   vsmAccumulateViews: boolean;
   finalizeVirtualTexture: boolean;

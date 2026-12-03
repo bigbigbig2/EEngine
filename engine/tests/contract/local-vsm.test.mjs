@@ -1,0 +1,244 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+
+globalThis.GPUShaderStage ??= { VERTEX: 1, FRAGMENT: 2, COMPUTE: 4 };
+globalThis.GPUBufferUsage ??= { MAP_READ: 1, MAP_WRITE: 2, COPY_SRC: 4, COPY_DST: 8, INDEX: 16, VERTEX: 32, UNIFORM: 64, STORAGE: 128, INDIRECT: 256, QUERY_RESOLVE: 512 };
+globalThis.GPUTextureUsage ??= { COPY_SRC: 1, COPY_DST: 2, TEXTURE_BINDING: 4, STORAGE_BINDING: 8, RENDER_ATTACHMENT: 16 };
+
+const abi = await import("../../.test-dist/gpu/GpuLocalVsmAbi.js");
+const finalPixel = await import("../../.test-dist/gpu/FinalPixelAbi.js");
+const directorMod = await import("../../.test-dist/render/vsm/LocalVsmDirector.js");
+const vsmSettingsMod = await import("../../.test-dist/render/vsm/VsmSettings.js");
+const nativeSurfaceMod = await import("../../.test-dist/shaders/native/native_surface.js");
+const { PointLight } = await import("../../.test-dist/light/PointLight.js");
+const { SpotLight } = await import("../../.test-dist/light/SpotLight.js");
+const { Scene } = await import("../../.test-dist/scene/Scene.js");
+
+function transformPoint(m, p) {
+  const x = m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12];
+  const y = m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13];
+  const z = m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14];
+  const w = m[3] * p[0] + m[7] * p[1] + m[11] * p[2] + m[15];
+  return [x / w, y / w, z / w, w];
+}
+
+test("Local VSM mip indexing, descriptor codec, and slot quota invariants", () => {
+  const seen = new Set();
+  for (let mip = 0; mip < abi.LOCAL_VSM_MIP_COUNT; mip++) {
+    const axis = abi.localVsmMipAxis(mip);
+    assert.equal(axis, 32 >>> mip);
+    for (let y = 0; y < axis; y++) {
+      for (let x = 0; x < axis; x++) {
+        const idx = abi.localVsmEntryIndex(0, mip, x, y);
+        assert.ok(idx >= 0 && idx < abi.LOCAL_VSM_ENTRIES_PER_FACE);
+        assert.ok(!seen.has(idx), `Duplicate local VSM entry index ${idx}`);
+        seen.add(idx);
+      }
+    }
+  }
+  assert.equal(seen.size, abi.LOCAL_VSM_ENTRIES_PER_FACE);
+
+  // Bit-exact 4-byte sampling descriptor roundtrip
+  for (const [sx, sy, mip, status] of [
+    [0, 0, 0, abi.LOCAL_VSM_DESCRIPTOR_STATUS.missing],
+    [55, 48, 0, abi.LOCAL_VSM_DESCRIPTOR_STATUS.valid],
+    [112, 112, 4, abi.LOCAL_VSM_DESCRIPTOR_STATUS.valid],
+    [1023, 512, 3, abi.LOCAL_VSM_DESCRIPTOR_STATUS.empty]
+  ]) {
+    const packed = abi.packLocalVsmDescriptor(sx, sy, mip, status);
+    const decoded = abi.unpackLocalVsmDescriptor(packed);
+    assert.deepEqual(decoded, { slotX: sx, slotY: sy, mip, status });
+  }
+
+  // Deterministic physical slot partitioning
+  assert.equal(abi.localVsmSlotQuota(784), 256);
+  assert.equal(abi.localVsmSlotQuota(3136), 1024);
+  assert.equal(abi.localVsmSlotQuota(12769), 4096);
+  assert.equal(abi.localVsmSlotQuota(100), 0);
+});
+
+test("Local VSM Reverse-Z perspective projections for PointLight 6-face Cube and SpotLight", () => {
+  const eye = [2.5, 4.0, -1.5];
+  const near = 0.1;
+  const far = 20.0;
+  const mat = new Float32Array(16);
+
+  for (let face = 0; face < 6; face++) {
+    abi.buildPointLightFaceViewProjection(eye, face, near, far, mat, 0);
+    const [fwd] = abi.LOCAL_VSM_CUBE_FACE_BASIS[face];
+    const pNear = [eye[0] + fwd[0] * near, eye[1] + fwd[1] * near, eye[2] + fwd[2] * near];
+    const pFar = [eye[0] + fwd[0] * far, eye[1] + fwd[1] * far, eye[2] + fwd[2] * far];
+    const pMid = [eye[0] + fwd[0] * 4.0, eye[1] + fwd[1] * 4.0, eye[2] + fwd[2] * 4.0];
+
+    const cNear = transformPoint(mat, pNear);
+    const cFar = transformPoint(mat, pFar);
+    const cMid = transformPoint(mat, pMid);
+
+    assert.ok(Math.abs(cNear[0]) < 1e-5 && Math.abs(cNear[1]) < 1e-5, `face ${face} near center XY`);
+    assert.ok(Math.abs(cNear[2] - 1.0) < 1e-4, `face ${face} Reverse-Z near=${cNear[2]}`);
+    assert.ok(Math.abs(cFar[2] - 0.0) < 1e-4, `face ${face} Reverse-Z far=${cFar[2]}`);
+    assert.ok(cMid[2] > 0.0 && cMid[2] < 1.0 && cMid[3] > 0, `face ${face} mid Reverse-Z=${cMid[2]}`);
+  }
+
+  // Cube seam continuity: a point along the 45-degree +X/+Z edge projects cleanly to NDC |x|=1 on both faces
+  const seamPt = [eye[0] + 5.0, eye[1], eye[2] + 5.0];
+  const matPX = new Float32Array(16);
+  const matPZ = new Float32Array(16);
+  abi.buildPointLightFaceViewProjection(eye, 0, near, far, matPX, 0);
+  abi.buildPointLightFaceViewProjection(eye, 4, near, far, matPZ, 0);
+  const cPX = transformPoint(matPX, seamPt);
+  const cPZ = transformPoint(matPZ, seamPt);
+  assert.ok(Math.abs(Math.abs(cPX[0]) - 1.0) < 1e-4, `+X seam NDC x=${cPX[0]}`);
+  assert.ok(Math.abs(Math.abs(cPZ[0]) - 1.0) < 1e-4, `+Z seam NDC x=${cPZ[0]}`);
+  assert.ok(Math.abs(cPX[2] - cPZ[2]) < 1e-5, `Seam Reverse-Z depth mismatch: ${cPX[2]} vs ${cPZ[2]}`);
+
+  // SpotLight Reverse-Z projection
+  abi.buildSpotLightViewProjection(eye, [0, -1, 0], Math.PI / 4, near, far, mat, 0);
+  const spotNear = transformPoint(mat, [eye[0], eye[1] - near, eye[2]]);
+  const spotFar = transformPoint(mat, [eye[0], eye[1] - far, eye[2]]);
+  assert.ok(Math.abs(spotNear[2] - 1.0) < 1e-4);
+  assert.ok(Math.abs(spotFar[2] - 0.0) < 1e-4);
+});
+
+test("FinalPixelLightingDirectory packs Local VSM segment with 0 B idle overhead", () => {
+  const limits = {
+    minStorageBufferOffsetAlignment: 256,
+    maxBufferSize: 256 * 1024 * 1024,
+    maxStorageBufferBindingSize: 128 * 1024 * 1024
+  };
+  const idle = finalPixel.planFinalPixelLightingDirectory(limits, 1024, 16384, 0);
+  assert.equal(idle.words.byteLength, finalPixel.FINAL_PIXEL_LIGHTING_RANGES_BYTES);
+  assert.equal(idle.localShadowLightCount, 0);
+  assert.equal(idle.localShadowFaceCount, 0);
+  assert.equal(idle.localShadowHeaderBytes, 0);
+  assert.equal(idle.localShadowDescriptorBytes, 0);
+
+  const active = finalPixel.planFinalPixelLightingDirectory(limits, 1024, 16384, 0, {
+    lightCount: 8,
+    faceCount: 38,
+    atlasDimension: 4096,
+    slotStride: 72,
+    border: 4,
+    temporalPhase: 3
+  });
+  assert.equal(active.localShadowLightCount, 8);
+  assert.equal(active.localShadowFaceCount, 38);
+  assert.equal(active.localShadowHeaderBytes, 8 * abi.LOCAL_VSM_LIGHT_HEADER_BYTES);
+  assert.equal(active.localShadowFaceBytes, 38 * abi.LOCAL_VSM_FACE_PROJ_BYTES);
+  assert.equal(active.localShadowDescriptorBytes, 38 * abi.LOCAL_VSM_FACE_STRIDE * 4);
+  assert.ok(active.bytes > idle.bytes);
+  assert.equal(active.words[9], 8);
+  assert.equal(active.words[11], 38);
+});
+
+test("LocalVsmDirector preserves stable face slots and detects movement / A5 idle", () => {
+  const scene = new Scene();
+  const director = new directorMod.LocalVsmDirector();
+
+  // Empty scene -> A5 inactive
+  const empty = director.prepare(scene.lights, [0, 2, 10], 1);
+  assert.equal(empty.plan.active, false);
+  assert.equal(empty.plan.lightCount, 0);
+  assert.equal(empty.plan.faceCount, 0);
+
+  const p1 = new PointLight();
+  p1.position.set(2, 4, 2);
+  p1.intensity = 20;
+  p1.distance = 15;
+  p1.casts_shadow = true;
+  p1.updateMatrices();
+  p1.notifyChanged();
+  scene.add(p1);
+
+  const s1 = new SpotLight();
+  s1.position.set(-3, 4, 1);
+  s1.lookAt({ x: -3, y: 0, z: 1 });
+  s1.intensity = 30;
+  s1.distance = 14;
+  s1.casts_shadow = true;
+  s1.updateMatrices();
+  s1.notifyChanged();
+  scene.add(s1);
+
+  const f1 = director.prepare(scene.lights, [0, 2, 10], 1);
+  assert.equal(f1.plan.active, true);
+  assert.equal(f1.plan.lightCount, 2);
+  assert.equal(f1.plan.faceCount, 7); // 6 + 1
+  assert.equal(f1.shadowIdsChanged, true);
+  assert.ok(p1._gpu_shadowmap_id >= 0 && s1._gpu_shadowmap_id >= 0);
+  const p1FaceGen1 = f1.plan.faceWords[f1.plan.headerWords[p1._gpu_shadowmap_id * 8] * 24 + 22];
+
+  // Camera moves, lights stay static -> transformGen stays identical (100% static cache hit!)
+  const f2 = director.prepare(scene.lights, [1, 2, 12], 1);
+  assert.equal(f2.plan.anyTransformChanged, false);
+  const p1FaceGen2 = f2.plan.faceWords[f2.plan.headerWords[p1._gpu_shadowmap_id * 8] * 24 + 22];
+  assert.equal(p1FaceGen2, p1FaceGen1);
+
+  // Move p1 -> ONLY p1 bumps transformGen
+  p1.position.set(2.5, 4, 2);
+  p1.updateMatrices();
+  p1.notifyChanged();
+  const f3 = director.prepare(scene.lights, [1, 2, 12], 1);
+  assert.equal(f3.plan.anyTransformChanged, true);
+  const p1FaceGen3 = f3.plan.faceWords[f3.plan.headerWords[p1._gpu_shadowmap_id * 8] * 24 + 22];
+  assert.notEqual(p1FaceGen3, p1FaceGen2);
+
+  // Disable via settings -> A5 inactive & clears shadowmap IDs
+  const fOff = director.prepare(scene.lights, [1, 2, 12], 1, {
+    ...directorMod.DEFAULT_LOCAL_VSM_SETTINGS,
+    enabled: false
+  });
+  assert.equal(fOff.plan.active, false);
+  assert.equal(p1._gpu_shadowmap_id, -1);
+  assert.equal(s1._gpu_shadowmap_id, -1);
+});
+
+test("VsmSettings validates local shadow fields and NativeSurface layout obeys sampled texture budget", () => {
+  const next = vsmSettingsMod.resolveVsmSettings(vsmSettingsMod.VSM_DEFAULT_SETTINGS, {
+    localShadowsEnabled: true,
+    localShadowFilterMode: "soft-pcss",
+    localShadowNormalBias: 2.0
+  });
+  assert.equal(next.localShadowsEnabled, true);
+  assert.equal(next.localShadowFilterMode, "soft-pcss");
+  assert.equal(next.localShadowNormalBias, 2.0);
+  assert.throws(() =>
+    vsmSettingsMod.resolveVsmSettings(vsmSettingsMod.VSM_DEFAULT_SETTINGS, {
+      localShadowNormalBias: 99
+    })
+  );
+
+  // Verify NativeSurface layout adds @binding(10) depth when localShadows=true without breaking 16-texture VT budget
+  const program = {
+    key: "local-vsm-contract",
+    inputCount: 0,
+    inputs: [],
+    outputs: { baseColor: [0, 1, 2] },
+    source: "fn eval_material() -> array<f32, 3> { return array<f32, 3>(1.0, 1.0, 1.0); }"
+  };
+  const vtMaterialLayout = [
+    { binding: 0, visibility: 4, texture: { sampleType: "uint" } },
+    { binding: 1, visibility: 4, texture: { sampleType: "float" } },
+    { binding: 2, visibility: 4, sampler: { type: "filtering" } }
+  ];
+  const baseProfile = {
+    finalPixel: true,
+    reactive: true,
+    physicalSun: true,
+    globalIllumination: true,
+    localLights: true,
+    ambientOcclusion: "directional"
+  };
+  const withoutLocal = nativeSurfaceMod.nativeSurfaceBindingGroups(vtMaterialLayout, {
+    ...baseProfile,
+    localShadows: false
+  });
+  const withLocal = nativeSurfaceMod.nativeSurfaceBindingGroups(vtMaterialLayout, {
+    ...baseProfile,
+    localShadows: true
+  });
+  assert.equal(withoutLocal[1].some((e) => e.binding === 10), false);
+  assert.equal(withLocal[1].some((e) => e.binding === 10 && e.texture?.sampleType === "depth"), true);
+  const totalSampled = withLocal.reduce((acc, g) => acc + g.filter((e) => e.texture !== undefined).length, 0);
+  assert.ok(totalSampled <= 16, `VT + Local VSM sampled textures ${totalSampled} must fit within 16 Core`);
+});

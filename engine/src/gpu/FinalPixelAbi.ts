@@ -1,7 +1,12 @@
 import { VSM_FILTER_DATA_BYTES } from "./GpuVsmFilterAbi.js";
+import {
+  LOCAL_VSM_FACE_PROJ_BYTES,
+  LOCAL_VSM_FACE_STRIDE,
+  LOCAL_VSM_LIGHT_HEADER_BYTES
+} from "./GpuLocalVsmAbi.js";
 /** Internal V5 ABI used by the production Final Pixel frame program. */
 export const FINAL_PIXEL_DIRECTORY_WORDS = 8;
-export const FINAL_PIXEL_LIGHTING_RANGES_BYTES = 32;
+export const FINAL_PIXEL_LIGHTING_RANGES_BYTES = 64;
 export const FINAL_PIXEL_DIRECTORY_WGSL = /* wgsl */ `
 struct NativeMaterialDirectoryEntry {
   constant_base: u32,
@@ -140,6 +145,15 @@ struct NativeTemporalSeedView {
 }
 `;
 
+export interface LocalVsmDirectorySegment {
+  readonly lightCount: number;
+  readonly faceCount: number;
+  readonly atlasDimension: number;
+  readonly slotStride: number;
+  readonly border: number;
+  readonly temporalPhase: number;
+}
+
 export interface FinalPixelLightingDirectoryPlan {
   readonly lookupCount: number;
   readonly descriptorCount: number;
@@ -149,6 +163,14 @@ export interface FinalPixelLightingDirectoryPlan {
   readonly descriptorBytes: number;
   readonly filterNoiseOffset: number;
   readonly filterNoiseBytes: number;
+  readonly localShadowLightCount: number;
+  readonly localShadowFaceCount: number;
+  readonly localShadowHeaderOffset: number;
+  readonly localShadowHeaderBytes: number;
+  readonly localShadowFaceOffset: number;
+  readonly localShadowFaceBytes: number;
+  readonly localShadowDescriptorOffset: number;
+  readonly localShadowDescriptorBytes: number;
   readonly bytes: number;
   readonly words: Uint32Array<ArrayBuffer>;
 }
@@ -164,7 +186,8 @@ export function planFinalPixelLightingDirectory(
   >,
   lookupCount: number,
   descriptorCount: number,
-  filterNoiseBytes = 0
+  filterNoiseBytes = 0,
+  localShadow?: LocalVsmDirectorySegment
 ): FinalPixelLightingDirectoryPlan {
   for (const count of [lookupCount, descriptorCount]) {
     if (!Number.isSafeInteger(count) || count < 1 || count > 0xffffffff) {
@@ -185,7 +208,16 @@ export function planFinalPixelLightingDirectory(
   }
   const filterNoiseOffset = lookupOffset + lookupBytes;
   const baseBytes = filterNoiseOffset + filterNoiseBytes;
-  const bytes = baseBytes;
+  const localShadowLightCount = localShadow && localShadow.faceCount > 0 ? localShadow.lightCount : 0;
+  const localShadowFaceCount = localShadow && localShadow.faceCount > 0 ? localShadow.faceCount : 0;
+  const localShadowHeaderOffset = localShadowFaceCount > 0 ? Math.ceil(baseBytes / 16) * 16 : baseBytes;
+  const localShadowHeaderBytes = localShadowLightCount * LOCAL_VSM_LIGHT_HEADER_BYTES;
+  const localShadowFaceOffset = localShadowHeaderOffset + localShadowHeaderBytes;
+  const localShadowFaceBytes = localShadowFaceCount * LOCAL_VSM_FACE_PROJ_BYTES;
+  const localShadowDescriptorOffset = localShadowFaceOffset + localShadowFaceBytes;
+  const localShadowDescriptorCount = localShadowFaceCount * LOCAL_VSM_FACE_STRIDE;
+  const localShadowDescriptorBytes = localShadowDescriptorCount * 4;
+  const bytes = localShadowDescriptorOffset + localShadowDescriptorBytes;
   if (
     !Number.isSafeInteger(bytes) ||
     bytes / 4 > 0xffffffff ||
@@ -193,6 +225,14 @@ export function planFinalPixelLightingDirectory(
   ) {
     throw new RangeError("Final Pixel lighting directory exceeds negotiated capacity");
   }
+  const packedAtlas =
+    localShadow && localShadowFaceCount > 0
+      ? ((localShadow.atlasDimension & 0xffff) | ((localShadow.slotStride & 0xffff) << 16)) >>> 0
+      : 0;
+  const packedFilter =
+    localShadow && localShadowFaceCount > 0
+      ? ((localShadow.border & 0xff) | ((localShadow.temporalPhase & 0xff) << 8)) >>> 0
+      : 0;
   return Object.freeze({
     lookupCount,
     descriptorCount,
@@ -202,6 +242,14 @@ export function planFinalPixelLightingDirectory(
     descriptorBytes,
     filterNoiseOffset,
     filterNoiseBytes,
+    localShadowLightCount,
+    localShadowFaceCount,
+    localShadowHeaderOffset,
+    localShadowHeaderBytes,
+    localShadowFaceOffset,
+    localShadowFaceBytes,
+    localShadowDescriptorOffset,
+    localShadowDescriptorBytes,
     bytes,
     words: new Uint32Array([
       lookupOffset / 4,
@@ -211,7 +259,15 @@ export function planFinalPixelLightingDirectory(
       0,
       filterNoiseOffset / 4,
       0,
-      0
+      0,
+      localShadowHeaderOffset / 4,
+      localShadowLightCount,
+      localShadowFaceOffset / 4,
+      localShadowFaceCount,
+      localShadowDescriptorOffset / 4,
+      localShadowDescriptorCount,
+      packedAtlas,
+      packedFilter
     ])
   });
 }
@@ -221,7 +277,8 @@ export const FINAL_PIXEL_LIGHTING_DECLARATIONS_WGSL = /* wgsl */ `
 struct FinalPixelLightingRanges {
   local_vsm: vec4u,
   segments: vec4u, // reserved, noise word offset, reserved, reserved
-
+  local_shadow_meta: vec4u, // headerWordOffset, headerCount, faceWordOffset, faceCount
+  local_shadow_desc: vec4u, // descWordOffset, descCount, atlasDim|(slotStride<<16), border|(phase<<8)
 }
 @group(1) @binding(9) var<uniform> lighting_ranges: FinalPixelLightingRanges;
 `;

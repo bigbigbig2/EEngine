@@ -135,6 +135,8 @@ export type FrameProgramRequest = FrameProgramBase &
         reflectionDebugLobe?: 0 | 1;
         aoProfile?: FrameAoProfile;
         shadowProfile?: FrameVsmProfile;
+        /** Scheme A Local Light VSM (PointLight 6-face + SpotLight 1-face). */
+        localShadows?: boolean;
         physicalEnvironment: boolean;
         clouds?: boolean;
         fog?: boolean;
@@ -902,6 +904,7 @@ function structuralKey(request: FrameProgramRequest): string {
     request.reflectionProfile === "base" && request.reflectionDebugLobe === 1,
     request.aoProfile ?? "off",
     request.shadowProfile ?? "off",
+    !!request.localShadows,
     request.physicalEnvironment,
     !!request.clouds,
     !!request.fog,
@@ -1253,9 +1256,10 @@ function createProgram(request: FrameProgramRequest, key: string): FrameProgram 
     ...(request.precipitationOcclusion ? ["precipitation-occlusion" as const] : []),
     ...(buildHzb ? ["hzb" as const] : []),
     ...(directLighting ? ["local-light-work" as const] : []),
-    ...(request.shadowProfile !== undefined &&
+    ...((request.shadowProfile !== undefined &&
     request.shadowProfile !== "off" &&
-    request.shadowProfile !== "shadow-disabled"
+    request.shadowProfile !== "shadow-disabled") ||
+    request.localShadows
       ? ["vsm" as const]
       : []),
     ...(request.aoProfile !== "off" ? ["xe-gtao" as const] : []),

@@ -719,6 +719,53 @@ function compileSceneGraph(
       throw new Error("VSM sampling constants have no producer");
     }
   }
+  if (request.localShadows && initial.vsm?.atlasDepth) {
+    if (vsmAtlasDepth === null) {
+      vsmAtlasDepth = graph.import_resource(
+        "LocalVSM/depth atlas",
+        { kind: "imported", label: "VSM depth atlas" },
+        bind("local-vsm-atlas-depth", (bindings) => bindings.vsm!.atlasDepth!)
+      );
+    }
+    const localVsmNode = graph.withStage("vsm", "localVsm", () =>
+      graph.add(
+        "LocalVSM/demand-allocate-raster",
+        bind("local-vsm-frame", (bindings) => ({ bindings })),
+        (data, resources, context) => {
+          const f = data.bindings;
+          if (!f.localVsm?.active || !f.localVsmOwner || !f.vsm?.atlasDepth || !f.localVsmCamera) {
+            return;
+          }
+          const depthRes = resources.get(result.frame.depth) as GPUTexture & { gpu_texture?: GPUTexture };
+          f.localVsmOwner.encode(context.encoder as GPUCommandContext, {
+            plan: f.localVsm,
+            vsmResources: f.vsm,
+            runtime: f.runtime,
+            scene: f.job.scene,
+            mainExecution: f.job.prepared.execution,
+            cameraBuffer: f.view.gpu_camera_state.buffer,
+            depthTexture: depthRes.gpu_texture ?? depthRes,
+            width: result.frame.domain.width,
+            height: result.frame.domain.height,
+            inverseViewProjection: f.localVsmCamera.inverseViewProjection,
+            cameraPosition: f.localVsmCamera.position,
+            tanHalfFovY: f.localVsmCamera.tanHalfFovY,
+            demandFrameIndex: f.job.demandFrameIndex,
+            lightingDirectory: f.finalPixelLighting
+              ? { buffer: f.finalPixelLighting.buffer, plan: f.finalPixelLighting.plan }
+              : undefined
+          });
+        }
+      )
+    );
+    localVsmNode.read(result.frame.depth);
+    localVsmNode.read(frameInstancesAfterShadow);
+    localVsmNode.read(cameraBuffer);
+    vsmAtlasDepth = localVsmNode.write(vsmAtlasDepth);
+    if (finalLighting !== undefined) {
+      finalLighting = localVsmNode.write(finalLighting);
+    }
+  }
   const transparentGeometryResourcesAfterShadow = request.hasTransparency
     ? transparentGeometryResources.map((resource, index) =>
         index === 1 ? frameInstancesAfterShadow : resource
@@ -1649,6 +1696,7 @@ function compileSceneGraph(
     vsmSamplingConstants,
     vsmAtlasDepth,
     vsmContentVersion,
+    finalLighting,
     lightingRanges,
     giField,
     giVisibility,

@@ -1,6 +1,7 @@
 import {
   planFinalPixelLightingDirectory,
   type FinalPixelLightingDirectoryPlan,
+  type LocalVsmDirectorySegment,
   FINAL_PIXEL_LIGHTING_RANGES_BYTES
 } from "../../gpu/FinalPixelAbi.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
@@ -47,7 +48,8 @@ export class FinalPixelLightingPublication {
     lookupCount: number,
     descriptorCount: number,
     command: GPUCommandContext,
-    filterData?: Uint8Array<ArrayBuffer>
+    filterData?: Uint8Array<ArrayBuffer>,
+    localShadow?: LocalVsmDirectorySegment
   ): FinalPixelLightingFrame {
     if (this.destroyed || command.closed || command.device !== this.device) {
       throw new Error("Final lighting publication requires a live frame command on its device");
@@ -56,13 +58,16 @@ export class FinalPixelLightingPublication {
       this.device.limits,
       lookupCount,
       descriptorCount,
-      filterData?.byteLength ?? 0
+      filterData?.byteLength ?? 0,
+      localShadow
     );
     let allocation = this.allocations.find(
       (value) =>
         value.state === "free" &&
         value.plan.lookupCount === lookupCount &&
         value.plan.descriptorCount === descriptorCount &&
+        value.plan.localShadowLightCount === plan.localShadowLightCount &&
+        value.plan.localShadowFaceCount === plan.localShadowFaceCount &&
         value.filterData === filterData
     );
     if (!allocation) {
@@ -119,6 +124,16 @@ export class FinalPixelLightingPublication {
       }
       allocation = { plan, buffer, ranges, handles, filterData, state: "free" };
       this.allocations.push(allocation);
+    } else if (
+      allocation.plan.words[14] !== plan.words[14] ||
+      allocation.plan.words[15] !== plan.words[15]
+    ) {
+      this.device.queue.writeBuffer(allocation.ranges, 0, plan.words);
+      allocation = { ...allocation, plan };
+      const idx = this.allocations.findIndex((item) => item.buffer === allocation!.buffer);
+      if (idx >= 0) {
+        this.allocations[idx] = allocation;
+      }
     }
     const current = allocation;
     current.state = "prepared";
