@@ -9,6 +9,8 @@ import {
   type HeightFogSettings,
   type LensFlareSettings,
   type PhysicalWeatherSnapshot,
+  type PrecipitationQuality,
+  type PrecipitationType,
   type WeatherCoreControls,
   type WeatherPhysicalOverrides,
   type WeatherPresetId
@@ -50,6 +52,14 @@ interface ShowcaseHandle {
   setCloudsActive: (active: boolean) => void;
   setCloudQuality: (quality: CloudQuality) => void;
   setCloudCoverage: (coverage: number) => void;
+  setPrecipitation: (options: {
+    enabled?: boolean;
+    quality?: PrecipitationQuality;
+    type?: PrecipitationType;
+    intensity?: number;
+    dropletSize?: number;
+    streakLength?: number;
+  }) => void;
   disableAllWeather: () => void;
   setCinemaMode: (on: boolean) => void;
   setDayCycle: (on: boolean) => void;
@@ -71,6 +81,14 @@ interface ShowcaseHandle {
     cloudWorldBytes: number;
     cloudViewBytes: number;
     cloudBakeMs: number;
+    precipBytes: number;
+    precipMiB: number;
+    occlusionBytes: number;
+    occlusionMiB: number;
+    occlusionRedraws: number;
+    precipitationType: PrecipitationType;
+    precipitationIntensity: number;
+    precipitationQuality: PrecipitationQuality;
     quality: string;
     cloudQuality: CloudQuality;
     preset: WeatherPresetId;
@@ -298,6 +316,14 @@ async function main(): Promise<void> {
     ui.edit("cirrusCoverage", Number(cs.cirrusCoverage.toFixed(2)));
     ui.edit("cirrusAltitude", Math.round(cloudSnap?.cirrusAltitude ?? 9500));
 
+    // Precipitation
+    ui.edit("precipitationEnabled", snap.controls.precipitationEnabled);
+    ui.edit("precipitationQuality", snap.controls.precipitationQuality);
+    ui.edit("precipitationType", snap.controls.precipitationType ?? "preset");
+    ui.edit("precipitationIntensity", Number(snap.precipitation.intensity.toFixed(2)));
+    ui.edit("dropletSize", Number(snap.precipitation.dropletSize.toFixed(2)));
+    ui.edit("streakLength", Number(snap.precipitation.streakLength.toFixed(2)));
+
     // Global Wind
     ui.edit("windSpeed", snap.controls.windSpeed ?? def.wind.speedMetersPerSecond);
     ui.edit("windDirectionDeg", snap.controls.windDirectionDeg ?? def.wind.directionDeg);
@@ -321,7 +347,8 @@ async function main(): Promise<void> {
       cloudsEnabled: true,
       fogEnabled: true,
       froxelEnabled: true,
-      lightShaftsEnabled: true
+      lightShaftsEnabled: true,
+      precipitationEnabled: true
     });
     scene.weather.setPreset(presetId, { syncTimeOfDay: syncTime });
     if (syncTime && mapping) {
@@ -346,6 +373,9 @@ async function main(): Promise<void> {
     cloudViewBytes: number;
     cloudBytes: number;
     cloudBakeMs: number;
+    precipBytes: number;
+    occlusionBytes: number;
+    occlusionRedraws: number;
     quality: string;
   } {
     const internal = renderer as unknown as {
@@ -355,6 +385,8 @@ async function main(): Promise<void> {
           fog?: { allocatedFroxelBytes?: number; evidence?: { quality?: string | null } };
           lightShafts?: { allocatedBytes?: number };
           clouds?: { allocatedBytes?: number };
+          precipitation?: { allocatedBytes?: number };
+          precipitationOcclusion?: { allocatedBytes?: number; redrawCount?: number };
         }
       >;
       worldStates?: Map<
@@ -375,6 +407,9 @@ async function main(): Promise<void> {
     const cloudViewBytes = viewState?.clouds?.allocatedBytes ?? 0;
     const cloudWorldBytes = worldState?.physical?.clouds?.evidence?.bytes ?? 0;
     const cloudBakeMs = worldState?.physical?.clouds?.evidence?.bakeMs ?? 0;
+    const precipBytes = viewState?.precipitation?.allocatedBytes ?? 0;
+    const occlusionBytes = viewState?.precipitationOcclusion?.allocatedBytes ?? 0;
+    const occlusionRedraws = viewState?.precipitationOcclusion?.redrawCount ?? 0;
     const snap = scene.weather.snapshot();
     const quality = viewState?.fog?.evidence?.quality ?? (snap.controls.fogEnabled ? "analytic" : "off");
     return {
@@ -384,6 +419,9 @@ async function main(): Promise<void> {
       cloudViewBytes,
       cloudBytes: cloudWorldBytes + cloudViewBytes,
       cloudBakeMs,
+      precipBytes,
+      occlusionBytes,
+      occlusionRedraws,
       quality
     };
   }
@@ -404,6 +442,14 @@ async function main(): Promise<void> {
       cloudWorldBytes: vram.cloudWorldBytes,
       cloudViewBytes: vram.cloudViewBytes,
       cloudBakeMs: Number(vram.cloudBakeMs.toFixed(2)),
+      precipBytes: vram.precipBytes,
+      precipMiB: Number((vram.precipBytes / (1024 * 1024)).toFixed(2)),
+      occlusionBytes: vram.occlusionBytes,
+      occlusionMiB: Number((vram.occlusionBytes / (1024 * 1024)).toFixed(2)),
+      occlusionRedraws: vram.occlusionRedraws,
+      precipitationType: snap.precipitation.type,
+      precipitationIntensity: Number(snap.precipitation.intensity.toFixed(2)),
+      precipitationQuality: snap.precipitation.quality,
       quality: vram.quality,
       cloudQuality: snap.controls.cloudQuality,
       preset: snap.preset,
@@ -642,6 +688,31 @@ async function main(): Promise<void> {
   bindCloudNum("cloudWeatherTile", "weatherTileMeters");
   bindCloudNum("cirrusAltitude", "cirrusAltitude");
 
+  // --- Precipitation bindings ---
+  ui.onChange("precipitationEnabled", guard(() => {
+    scene.weather.configure({ precipitationEnabled: ui.flag("precipitationEnabled") });
+  }));
+  ui.onChange("precipitationQuality", guard(() => {
+    scene.weather.configure({
+      precipitationQuality: ui.value("precipitationQuality") as PrecipitationQuality
+    });
+  }));
+  ui.onChange("precipitationType", guard(() => {
+    const val = ui.value("precipitationType");
+    scene.weather.configure({
+      precipitationType: val === "preset" ? undefined : (val as PrecipitationType)
+    });
+  }));
+  ui.onChange("precipitationIntensity", guard(() => {
+    scene.weather.configure({ precipitationIntensity: ui.number("precipitationIntensity") });
+  }));
+  ui.onChange("dropletSize", guard(() => {
+    scene.weather.configure({ dropletSize: ui.number("dropletSize") });
+  }));
+  ui.onChange("streakLength", guard(() => {
+    scene.weather.configure({ streakLength: ui.number("streakLength") });
+  }));
+
   // --- Global Wind bindings ---
   ui.onChange("windSpeed", guard(() => {
     scene.weather.configure({ windSpeed: ui.number("windSpeed") });
@@ -663,6 +734,8 @@ async function main(): Promise<void> {
   ui.metric("clouds-vram", "Clouds VRAM", () => `${readTelemetry().cloudMiB.toFixed(2)} MiB`);
   ui.metric("froxel-vram", "Froxel VRAM", () => `${readTelemetry().fogMiB.toFixed(2)} MiB`);
   ui.metric("shafts-vram", "Shafts VRAM", () => `${readTelemetry().shaftsMiB.toFixed(2)} MiB`);
+  ui.metric("precip-vram", "Precip VRAM", () => `${readTelemetry().precipMiB.toFixed(2)} MiB`);
+  ui.metric("occl-vram", "Occl VRAM", () => `${readTelemetry().occlusionMiB.toFixed(2)} MiB`);
 
   window.addEventListener("keydown", (e) => {
     if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) {
@@ -765,6 +838,17 @@ async function main(): Promise<void> {
     },
     setCloudCoverage: (coverage) => {
       scene.weather.configure({ cloudCoverage: coverage });
+      syncUiFromWeather();
+    },
+    setPrecipitation: (options) => {
+      scene.weather.configure({
+        ...(options.enabled !== undefined ? { precipitationEnabled: options.enabled } : {}),
+        ...(options.quality !== undefined ? { precipitationQuality: options.quality } : {}),
+        ...(options.type !== undefined ? { precipitationType: options.type } : {}),
+        ...(options.intensity !== undefined ? { precipitationIntensity: options.intensity } : {}),
+        ...(options.dropletSize !== undefined ? { dropletSize: options.dropletSize } : {}),
+        ...(options.streakLength !== undefined ? { streakLength: options.streakLength } : {})
+      });
       syncUiFromWeather();
     },
     disableAllWeather: () => {

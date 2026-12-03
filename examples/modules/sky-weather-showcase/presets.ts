@@ -1,6 +1,6 @@
 import type { WeatherPresetId } from "../../../engine/src/index.ts";
 
-export type CameraPoseId = "horizon" | "plaza" | "sunriseMist" | "colonnade" | "nightPlaza";
+export type CameraPoseId = "horizon" | "plaza" | "sunriseMist" | "colonnade" | "nightPlaza" | "shelter";
 
 export interface CameraPose {
   readonly id: CameraPoseId;
@@ -51,6 +51,14 @@ export const CAMERA_POSES: readonly CameraPose[] = [
     position: [-10.5, 2.6, 11.8],
     target: [1.2, 4.4, -8.0],
     fov: 54
+  },
+  {
+    id: "shelter",
+    key: "6",
+    label: "6 · 凉亭内防雨视角",
+    position: [3.8, 2.0, 2.8],
+    target: [-2.2, 2.2, -1.5],
+    fov: 56
   }
 ];
 
@@ -78,6 +86,10 @@ export const SHOWCASE_PRESETS: readonly ShowcaseMoodMapping[] = [
   { preset: "goldenDusk", label: "黄昏 · 柱廊体积光", recommendedCamera: "colonnade", timeOfDay: 16.55, localMist: true, localMistDensity: 1.05, froxelMaxDistance: 95 },
   { preset: "overcast", label: "厚云阴天", recommendedCamera: "horizon", timeOfDay: 14.0, localMist: true, localMistDensity: 0.45, froxelMaxDistance: 220 },
   { preset: "moonlitNight", label: "月夜 · 繁星流云", recommendedCamera: "nightPlaza", timeOfDay: 23.3, localMist: true, localMistDensity: 0.38, froxelMaxDistance: 160 },
+  { preset: "lightRain", label: "细雨蒙蒙 · 防雨遮挡", recommendedCamera: "plaza", timeOfDay: 15.0, localMist: false, localMistDensity: 0.0, froxelMaxDistance: 200 },
+  { preset: "storm", label: "雷暴大雨 · 暴风骤雨", recommendedCamera: "shelter", timeOfDay: 14.8, localMist: false, localMistDensity: 0.0, froxelMaxDistance: 180 },
+  { preset: "snowfall", label: "静谧降雪 · 旋风飘雪", recommendedCamera: "plaza", timeOfDay: 11.2, localMist: false, localMistDensity: 0.0, froxelMaxDistance: 200 },
+  { preset: "blizzard", label: "暴风雪 · 强风雪帘", recommendedCamera: "shelter", timeOfDay: 14.0, localMist: false, localMistDensity: 0.0, froxelMaxDistance: 160 },
   { preset: "clear", label: "晴空万里", recommendedCamera: "plaza", timeOfDay: 13.0, localMist: false, localMistDensity: 0.0, froxelMaxDistance: 300 }
 ];
 

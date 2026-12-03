@@ -17,7 +17,8 @@ export const PANEL: { title: string; sections: ControlSection[] } = {
             { value: "horizon", label: "2 · 地平线云海" },
             { value: "sunriseMist", label: "3 · 清晨柱廊逆光" },
             { value: "colonnade", label: "4 · 黄昏柱廊体积光" },
-            { value: "nightPlaza", label: "5 · 月夜广场" }
+            { value: "nightPlaza", label: "5 · 月夜广场" },
+            { value: "shelter", label: "6 · 凉亭内防雨视角" }
           ]
         },
         {
@@ -50,13 +51,17 @@ export const PANEL: { title: string; sections: ControlSection[] } = {
             { value: "goldenDusk", label: "黄昏 · 柱廊体积光" },
             { value: "overcast", label: "厚云阴天" },
             { value: "moonlitNight", label: "月夜 · 繁星流云" },
+            { value: "lightRain", label: "细雨蒙蒙" },
+            { value: "storm", label: "雷暴大雨" },
+            { value: "snowfall", label: "静谧降雪" },
+            { value: "blizzard", label: "暴风雪" },
             { value: "clear", label: "晴空万里" }
           ]
         },
         { key: "timeOfDay", label: "时间 (0–24h)", kind: "number", value: 9.05, min: 0, max: 23.95, step: 0.05 },
         { key: "dayCycle", label: "24h 自动昼夜循环", kind: "boolean", value: false },
         { key: "resetPresetOverrides", label: "恢复当前预设默认", kind: "action" },
-        { key: "disableAllWeather", label: "A5 关闭全部云雾 (0 MiB)", kind: "action" }
+        { key: "disableAllWeather", label: "A5 关闭全部天气 (0 MiB)", kind: "action" }
       ]
     },
     {
@@ -173,6 +178,39 @@ export const PANEL: { title: string; sections: ControlSection[] } = {
         { key: "cloudWeatherTile", label: "天气图平铺 (m)", kind: "number", value: 48000, min: 15000, max: 100000, step: 1000 },
         { key: "cirrusCoverage", label: "高层薄云覆盖率", kind: "number", value: 0.42, min: 0.0, max: 1.0, step: 0.02 },
         { key: "cirrusAltitude", label: "高层薄云高度 (m)", kind: "number", value: 10200, min: 6000, max: 18000, step: 200 }
+      ]
+    },
+    {
+      title: "光照与环境 / 降水与防雨遮挡",
+      expanded: false,
+      controls: [
+        { key: "precipitationEnabled", label: "启用 GPU 环绕降水", kind: "boolean", value: true },
+        {
+          key: "precipitationQuality",
+          label: "降水粒子档位",
+          kind: "select",
+          value: "balanced",
+          choices: [
+            { value: "performance", label: "Performance (16k + 1幕)" },
+            { value: "balanced", label: "Balanced (32k + 2幕)" },
+            { value: "quality", label: "Quality (64k + 2幕)" }
+          ]
+        },
+        {
+          key: "precipitationType",
+          label: "降水类型",
+          kind: "select",
+          value: "preset",
+          choices: [
+            { value: "preset", label: "跟随天气预设" },
+            { value: "none", label: "无降水" },
+            { value: "rain", label: "降雨 (Rain)" },
+            { value: "snow", label: "降雪 (Snow)" }
+          ]
+        },
+        { key: "precipitationIntensity", label: "降水强度", kind: "number", value: 0.0, min: 0.0, max: 1.0, step: 0.02 },
+        { key: "dropletSize", label: "雨滴/雪花尺寸", kind: "number", value: 1.0, min: 0.4, max: 2.5, step: 0.05 },
+        { key: "streakLength", label: "雨丝拉伸倍率", kind: "number", value: 1.0, min: 0.4, max: 2.5, step: 0.05 }
       ]
     },
     {
