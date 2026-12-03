@@ -39,7 +39,6 @@ verifies:
     - engine/src/render/temporal/NativeTaaRuntime.ts
     - engine/src/render/pipeline/RendererCore.ts
     - engine/src/gpu/GeometryQueryDirectory.ts
-    - examples/integrated/pine-forest/main.ts
 ---
 
 # OEGPACK 7 格式

@@ -22,7 +22,7 @@ test("gallery dev config loads without compiled offline tooling", async () => {
     }]
   });
   const inputs = Object.keys(result.metafile.inputs);
-  assert(inputs.some((path) => path.endsWith("pine-forest/assets-plugin.ts")));
+  assert(inputs.some((path) => path.endsWith("vegetation-forest/assets-plugin.ts")));
   assert(inputs.some((path) => path.endsWith("sky-atmosphere/assets-plugin.ts")));
   assert(inputs.some((path) => path.endsWith("zorah-virtual-geometry/assets-plugin.ts")));
   assert(!inputs.some((path) => /asset-package-planner|offline-release-verifier|\.test-dist/.test(path)));

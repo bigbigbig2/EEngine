@@ -1,6 +1,0 @@
-{
-  "id": "pine-forest",
-  "title": "Pine Forest · 松林植被场景",
-  "description": "Poly Haven 完整无水松林，共享枝叶原型、VT 与物理日光；默认关闭阴影和高级效果。",
-  "tags": ["integrated", "forest", "foliage", "instancing", "offline-cook", "virtual-geometry", "vt", "weather"]
-}
