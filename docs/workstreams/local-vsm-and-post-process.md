@@ -26,8 +26,8 @@ verifies:
 
 ## 状态（2026-12-04）
 
-- **当前阶段**：**Card 1 · `LV1`（方案 A · Local Light VSM + Bistro 局部灯光实装）已闭合**，全部合同单测、真机 GPU Oracle（`local-vsm`）、3 项串行真机回归（`vsm-n3` / `multi-view` / `volumetric-fog-w2`）及 Bistro 1080p 真机多工况实拍目视验收全部通过。
-- **下一可开工模块**：**`PP1`（统一 `PostProcessStack` + L0 Uber Present + L1 物理泛光与光学镜头光晕）**。等待用户确认后开工，不越界自动开启。
+- **当前阶段**：**Card 1 · `LV1`**（`777a010b`）与 **Card 2 · `PP1`**（`738fd32b`）均已闭合，当前按 `/goal` 自主连续推进 **Card 3 · `PP2`**。
+- **当前执行模块**：**`PP2`（L3 多光源接触阴影 BendSSS + L3 UE5 3D Bilateral Grid Local Exposure & Clarity）**。
 - **阻塞项**：无。
 
 ## 模块表
@@ -35,7 +35,7 @@ verifies:
 | 阶段 / 模块 | 依赖 | 目标与设计 | 验收口径 | 实测链接 / 状态 | 提交 |
 | --- | --- | --- | --- | --- | --- |
 | **Card 1 · `LV1`**<br>方案 A · Local Light VSM + Bistro 局部灯光 | — | 共享 `VsmResources.atlasDepth` 物理页池与静态/动态缓存；PointLight 6 面 Cube + SpotLight 1 面透视 `2048²` 虚拟页表（5 级 Mip）；接收者需求分配 + 独立 GPU 集群/网格透视裁剪光栅化（Mesh/VG）；`FinalPixelLightingPublication` 并入 `+0` Storage/Uniform；`vsm_local_sampling.ts` 12-tap IGN PCF / 物理 PCSS + Bistro 夜景/黄昏街灯实装（[设计 §3](../design/eengine-local-vsm-and-post-process-2026-12.md)） | [`LV1` 卡](#lv1方案-a--local-light-vsm-与-bistro-局部灯光实装) | **已闭合**<br>1080p 真 GPU 稳态 `0.29 ms`（≤0.35 ms）/ 8 光源全动态重建 `0.74 ms`（≤1.40 ms）；本影衰减 `96.1%`、45° 接缝 `0.00%`、静景缓存 `100%`（`577/577`）、A5 闲置 `0 B`；回归全 PASS；Bistro 1080p 实拍 5 工况 0 错（`.local/validation/local-vsm-post/lv1/`） | `777a010b` |
-| **Card 2 · `PP1`**<br>统一 `PostProcessStack` + L0 Uber Present + L1 物理泛光与光学镜头光晕 | `LV1` | 建立 `Scene.postProcess` 统一配置栈；升级 `DisplayColorGrading`（Filament 全量调色 + AgX + `.cube` 3D LUT 烘焙）；重构 `SurfacePresentPass` 为单一 `128 B` UBO Uber Pass（CA + 防双锐化 RCAS + Bloom/LensDirt + `cos⁴` Vignette + `32³` LUT + FilmGrain + BlueNoise Dither）；升级 `BloomPass` 为 Jimenez 13-tap 抗闪烁金字塔（Scatter/Additive + LensDirt + 无人工星芒光学散景鬼影）（[设计 §4](../design/eengine-local-vsm-and-post-process-2026-12.md)） | [`PP1` 卡](#pp1统一-postprocessstack--l0-uber-present--l1-物理泛光与光学镜头光晕) | 待前置 `LV1` | — |
+| **Card 2 · `PP1`**<br>统一 `PostProcessStack` + L0 Uber Present + L1 物理泛光与光学镜头光晕 | `LV1` | 建立 `Scene.postProcess` 统一配置栈；升级 `DisplayColorGrading`（Filament 全量调色 + AgX + `.cube` 3D LUT 烘焙）；重构 `SurfacePresentPass` 为单一 `128 B` UBO Uber Pass（CA + 防双锐化 RCAS + Bloom/LensDirt + `cos⁴` Vignette + `32³` LUT + FilmGrain + BlueNoise Dither）；升级 `BloomPass` 为 Jimenez 13-tap 抗闪烁金字塔（Scatter/Additive + LensDirt + 无人工星芒光学散景鬼影）（[设计 §4](../design/eengine-local-vsm-and-post-process-2026-12.md)） | [`PP1` 卡](#pp1统一-postprocessstack--l0-uber-present--l1-物理泛光与光学镜头光晕) | **已闭合**<br>1080p 真 GPU Bloom `0.211 ms`（≤0.32 ms）/ Bloom+Flare `0.372 ms`（≤0.48 ms）/ Uber Present 全开 `0.308 ms`（≤0.35 ms）；Karis 闪烁方差降 `97.35%`、Scatter 黑场漂移 `0.0000`、`.cube` 均值误差 `0.435/255`、A5 `0 Pass`；`multi-view` PASS；Bistro 1080p 4 工况 0 错（`.local/validation/local-vsm-post/pp1/`） | `738fd32b` |
 | **Card 3 · `PP2`**<br>L3 多光源接触阴影（BendSSS）+ L3 UE5 局部曝光与清晰度 | `PP1` | 将 `BendScreenSpaceShadowsPass` 提权至 `render/lighting/` 并扩展至 Directional Sun + Top 1–4 Hero Local Lights（`rgba8unorm` 掩码 + 物理厚度/距离淡出，单次 `textureLoad` 接入 `NativeSurface`）；完整实现 UE5 `64×36×32` 3D Bilateral Grid Local Exposure & Clarity 并直接融进 `SurfacePresentPass`（零全屏拷贝、零光晕反转）（[设计 §5](../design/eengine-local-vsm-and-post-process-2026-12.md)） | [`PP2` 卡](#pp2l3-多光源接触阴影bendsss--l3-ue5-局部曝光与清晰度) | 待前置 `PP1` | — |
 | **Card 4 · `PP3`**<br>L2 物理光圈景深（Diaphragm DoF）+ L2 速度场运动模糊（McGuire） | `PP2` | Post-FSR3 输出域完整实现 UE5 *Diaphragm DoF*（物理薄透镜有符号 CoC、Karis 预滤波、TileMax/Dilate 焦内早退、半分辨率多边形光圈分离近/远景 Gather、防前景溢色全分辨率合成）与 McGuire 2012/2014 运动模糊（复用 `NativeTemporalSeed` 速度场 → `TileMax` → `NeighborMax` → 深度感知中心对称变长重建）（[设计 §6](../design/eengine-local-vsm-and-post-process-2026-12.md)） | [`PP3` 卡](#pp3l2-物理光圈景深diaphragm-dof--l2-速度场运动模糊mcguire) | 待前置 `PP2` | — |
 

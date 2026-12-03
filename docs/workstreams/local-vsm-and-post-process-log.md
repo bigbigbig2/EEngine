@@ -42,3 +42,16 @@ verifies:
     - 回归：`vsm-n3`、`multi-view`、`volumetric-fog-w2` 全部 **PASS**；
   - Bistro 1080p 实拍：`bistro-night-local-shadow-off.png`、`bistro-night-local-shadow-pcss.png`、`bistro-night-local-shadow-pcf.png`、`bistro-dusk-local-shadow-pcss.png`、`bistro-day-baseline.png`（激活时 `8` 灯 `38` 面 `5,044,704 B`，白昼闲置 `0 B`，`0` 错）。
 - **下一步**：`LV1` 提交后等待用户授权启动 **Card 2 · `PP1`（统一 `PostProcessStack` + L0 Uber Present + L1 物理泛光与光学镜头光晕）**。
+
+## 2026-12-04 · Card 2 · `PP1`（PostProcessStack + L0 Uber Present + L1 Jimenez 13-tap Bloom）闭合验收
+
+- **结论**：提交 `738fd32b`，完成声明式 `Scene.postProcess`、Filament 全量调色 + AgX + `.cube` 3D LUT 离线烘焙、单 Pass `128 B` Uber Present 与 Jimenez 2014 13-tap Karis 防闪烁泛光 + 无人工星芒光学散景鬼影，并通过全项真机 GPU Oracle、回归与 Bistro 1080p 4 工况实拍目视验收。
+- **关键决策与捕获缺陷**：
+  1. **动态偏移环 UBO（`16 × 256 B`）**：彻底淘汰旧 16 槽字符串键 `paramBuffers` 缓存，同时支持多视图同批次零覆盖与动态调参零 FrameGraph 重编译。
+  2. **`multi-view` 回归捕错并修复**：初版蓝噪声去带随 `frame_index` 偏移导致静态多视图切换调用顺序出现 `±1/255` 差异 → 改为**空间锚定蓝噪声去带**（零静态抖动、零直流偏置、多视图位级确定性）与**仅开启颗粒时时域动态的银盐 Film Grain**，`multi-view` 复测 PASS。
+  3. **Energy-Conserving Scatter 兼容软阈值**：`threshold == 0` 采用纯 `mix(hdr, glow, scatter)` 严格能量守恒，`threshold > 0` 采用 `mix(hdr, max(hdr, glow), scatter)` 避免压暗阈值以下中间调，同时保持黑场漂移 `0.0000`。
+- **实测证据（`.local/validation/local-vsm-post/pp1/`）**：
+  - 点名合同单测（`post-process-l0-l1` / `frame-program` / `m1-temporal-seed-codec` / `d4-d5-radiometry-presentation`）：**PASS（4 files, 36/36）**；`style-guard`（8 文件）0 告警；
+  - `post-process-l0-l1` 真机 GPU Oracle：**PASS** — Karis 闪烁方差下降 **`97.35%`**（CV `0.0281` vs `0.1724`）、Scatter 黑场漂移 **`0.0000`**、`.cube` LUT 均值误差 **`0.435 / 255`**、蓝噪声去带偏置 **`0.00004`**（列阶梯 `3 → 22`）、默认 `glareIntensity = 0` 且对角光学鬼影能量 `169.53`、A5 闲置 `0 Pass`；1080p GPU Timestamp：Bloom **`0.2108 ms`**（≤0.32 ms）/ Bloom+Flare **`0.3718 ms`**（≤0.48 ms）/ Uber Present 全开 **`0.3081 ms`**（≤0.35 ms）；
+  - Bistro 1080p 4 工况：`bistro-pp1-night-gt7-default.png`、`bistro-pp1-night-parisian-agx.png`、`bistro-pp1-dusk-golden-cinema.png`、`bistro-pp1-night-noir.png`（0 错）。
+- **下一步**：按 `/goal` 立即开工 **Card 3 · `PP2`（L3 多光源接触阴影 BendSSS + L3 UE5 3D Bilateral Grid Local Exposure & Clarity）**。
