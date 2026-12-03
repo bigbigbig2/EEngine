@@ -1055,8 +1055,10 @@ fn cs_impostor_shade(@builtin(global_invocation_id) id: vec3u) {
   let roughness = clamp(orm.y, 0.08, 1.0);
   let metallic = saturate(orm.z);
   let trans_weight = saturate(orm.w * imp_meta.subsurface_color.w);
+  let is_foliage = trans_weight > 0.01;
   let diffuse_color = albedo * (1.0 - metallic);
-  let spec_f0 = mix(vec3f(0.04), albedo, metallic);
+  let dielectric_f0 = select(0.04, 0.022, is_foliage);
+  let spec_f0 = mix(vec3f(dielectric_f0), albedo, metallic);
 
   let no_v = saturate(dot(world_normal, view_dir));
   let dfg = sample_environment_dfg(environment_dfg, environment_sampler, no_v, roughness);
@@ -1066,7 +1068,7 @@ fn cs_impostor_shade(@builtin(global_invocation_id) id: vec3u) {
   mat.roughness = roughness;
   mat.occlusion = ao;
   mat.specularF0 = spec_f0;
-  mat.specularF90 = 1.0;
+  mat.specularF90 = select(1.0, 0.60, is_foliage);
   mat.energyCompensation = vec3f(1.0);
   mat.emissive = vec3f(0.0);
   mat.translucency = albedo * imp_meta.subsurface_color.rgb;
@@ -1116,10 +1118,18 @@ fn cs_impostor_shade(@builtin(global_invocation_id) id: vec3u) {
         inc.radius = 0.0;
         inc.distance = 0.0;
         let bias_dir = normalize(world_normal + sun_dir + vec3f(1e-5));
-        let shadow_pos = p_world + bias_dir * (world_radius * 0.14);
+        let shadow_pos = p_world + bias_dir * min(world_radius * 0.08, 0.45);
         sun_vis = vsm_sample_directional(shadow_pos, world_normal, inc, id.xy);
       }`
           : ""
+      }
+      if (ao < 0.999) {
+        // Match NativeSurface micro-shadowing + 3D crown internal self-shadowing
+        // so volumetric foliage crowns do not read over-lit relative to adjacent VG trees.
+        let micro_aperture = inverseSqrt(1.0000001 - ao);
+        let micro_vis = clamp((saturate(dot(world_normal, sun_dir)) + 0.1) * micro_aperture, 0.0, 1.0);
+        let crown_self_vis = mix(1.0, ao, select(0.0, 0.65, is_foliage));
+        sun_vis = min(sun_vis, micro_vis) * crown_self_vis;
       }
       apply_direct_physical_visible(sun_irr, sun_vis, response, &reflected);
     }

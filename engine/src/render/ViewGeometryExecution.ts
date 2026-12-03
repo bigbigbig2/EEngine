@@ -377,6 +377,7 @@ export interface ViewGeometryFrame {
   /** Conservative world-space wind displacement pad (meters) for WindAnimated culling. */
   readonly windMaxDisplacement?: number;
   /** Projected height threshold (px) below which HasImpostor trees route to impostor track (0 disables). */
+  readonly minInstancePixels?: number;
   readonly impostorSwitchPixels?: number;
   /** Stateful hysteresis fraction [0, 0.45] preventing VG <-> Impostor oscillation. */
   readonly impostorHysteresis?: number;
@@ -1509,7 +1510,10 @@ export class ViewGeometryExecution {
     this.#cullWords[6] = this.#visibleGroupsCapacity;
     this.#cullWords[7] = slotCapacity;
     this.#cullFloats[8] = windPad;
-    this.#cullFloats[9] = 0;
+    this.#cullFloats[9] =
+      !patchMode && !shadowMode && this.role === "opaque" && frame.hierarchyView.kind === "perspective"
+        ? Math.max(0, frame.minInstancePixels ?? 0)
+        : 0;
     this.#cullFloats[10] = impostorActive ? frame.impostorSwitchPixels! : 0;
     this.#cullFloats[11] = impostorActive ? (frame.impostorHysteresis ?? 0.15) : 0;
     device.queue.writeBuffer(this.#cullSettings, 0, this.#cullWords);

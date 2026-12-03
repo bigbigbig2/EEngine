@@ -54,6 +54,8 @@ export interface PackedVisibilityPrepareJob {
   readonly currentHzbLateRecheck?: Readonly<{ width: number; height: number; mipLevelCount: number }> | null;
   /** Conservative world-space wind displacement pad (meters) from GlobalWindField. */
   readonly windMaxDisplacement?: number;
+  /** Projected bounding-sphere diameter (px) below which distant non-impostor detail instances are culled (0 disables). */
+  readonly minInstancePixels?: number;
   /** Projected bounding-sphere height threshold (px) for distant octahedral impostor routing. */
   readonly impostorSwitchPixels?: number;
   /** Stateful hysteresis fraction [0, 0.45] around impostorSwitchPixels. */
@@ -276,6 +278,7 @@ export class PackedVisibilityPass {
         coverageFrameIndex: data.coverageFrameIndex,
         previousHzb: data.prepared.currentHzbLateRecheck ? data.previousHzb : null,
         windMaxDisplacement: data.windMaxDisplacement,
+        minInstancePixels: data.minInstancePixels,
         impostorSwitchPixels: data.impostorSwitchPixels,
         impostorHysteresis: data.impostorHysteresis,
         impostorPass: data.impostorPass

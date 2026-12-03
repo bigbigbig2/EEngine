@@ -1110,8 +1110,8 @@ fn cs_ground_cover_shade(@builtin(global_invocation_id) id: vec3u) {
   albedo = mix(mix(albedo, ground_col, root_col_blend), albedo, root_mix);
 
   let ao = mix(layer.tip_color_root_ao.w, 1.0, pow(t, 1.35));
-  let roughness = clamp(layer.base_color_roughness.w, 0.08, 1.0);
-  let spec_f0 = vec3f(0.04);
+  let roughness = clamp(layer.base_color_roughness.w, 0.14, 1.0);
+  let spec_f0 = vec3f(0.022);
 
   let bend_shadow = ${useBend ? "textureLoad(bend_sss_tex, pixel_i, 0).r" : "1.0"};
 
@@ -1127,7 +1127,7 @@ fn cs_ground_cover_shade(@builtin(global_invocation_id) id: vec3u) {
   mat.roughness = roughness;
   mat.occlusion = ao;
   mat.specularF0 = spec_f0;
-  mat.specularF90 = 1.0;
+  mat.specularF90 = 0.55;
   mat.energyCompensation = vec3f(1.0);
   mat.emissive = vec3f(0.0);
   mat.translucency = layer.subsurface_color_weight.rgb;
@@ -1536,6 +1536,11 @@ fn fs_ground_cover_mesh_shade(
   if (mesh_mat.y > 0.5) {
     world_normal = gc_perturb_normal(base_n, p_world, in.uv, map_n_raw);
   }
+  // Geometric + normal-map Specular AA (Kaplanyan & Hill 2016 / Filament) before discard
+  // so sub-pixel fronds do not shimmer into white specular salt-and-pepper noise.
+  let dn_dx = dpdx(world_normal);
+  let dn_dy = dpdy(world_normal);
+  let spec_aa_var = dot(dn_dx, dn_dx) + dot(dn_dy, dn_dy);
   if (mesh_mat.x > 0.0 && sampled.a < mesh_mat.x) {
     discard;
   }
@@ -1560,8 +1565,9 @@ fn fs_ground_cover_mesh_shade(
   albedo = mix(albedo, ground_col, root_col_blend);
 
   let ao = mix(layer.tip_color_root_ao.w, 1.0, smoothstep(0.0, 0.50, y_norm));
-  let roughness = clamp(layer.base_color_roughness.w, 0.12, 1.0);
-  let spec_f0 = vec3f(0.035);
+  let base_r = clamp(layer.base_color_roughness.w, 0.14, 1.0);
+  let roughness = sqrt(clamp(base_r * base_r + min(spec_aa_var * 0.5, 0.34), 0.0196, 1.0));
+  let spec_f0 = vec3f(0.020);
 
   let pixel_i = vec2i(in.clip_pos.xy);
   let pixel_u = vec2u(in.clip_pos.xy);
@@ -1577,7 +1583,7 @@ fn fs_ground_cover_mesh_shade(
   mat.roughness = roughness;
   mat.occlusion = ao;
   mat.specularF0 = spec_f0;
-  mat.specularF90 = 1.0;
+  mat.specularF90 = 0.55;
   mat.energyCompensation = vec3f(1.0);
   mat.emissive = vec3f(0.0);
   mat.translucency = albedo * layer.subsurface_color_weight.rgb * 2.0;

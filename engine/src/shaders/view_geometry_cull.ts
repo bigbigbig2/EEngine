@@ -293,25 +293,32 @@ fn cull_instances(
         let is_main_perspective =
           (cull.counts.w & 3u) == 0u && view.orthographic.y == 0.0 && view.orthographic.w == 0.0;
         var route_impostor = false;
-        if (
-          is_main_perspective &&
-          cull.wind.z > 0.0 &&
-          (instance.flags & ${GPU_INSTANCE_FLAGS.HasImpostor}u) != 0u
-        ) {
-          let world_sphere = hierarchy_transform_sphere(instance.bounds_sphere, transform);
-          let dist = length(world_sphere.center - view.camera_position.xyz);
-          let proj_scale = view.sse.y * abs(view.sse.z) * 0.5;
-          let proj_px = (world_sphere.radius * 2.0 * proj_scale) / max(dist, 0.01);
-          let was_impostor =
-            word < arrayLength(&main_visible_bitmap) && (main_visible_bitmap[word] & bit) != 0u;
-          let h = clamp(cull.wind.w, 0.0, 0.45);
-          let low = cull.wind.z * (1.0 - h);
-          let high = cull.wind.z * (1.0 + h);
-          route_impostor = select(proj_px < low, proj_px <= high, was_impostor);
+        var small_culled = false;
+        if (is_main_perspective) {
+          let has_imp = (instance.flags & ${GPU_INSTANCE_FLAGS.HasImpostor}u) != 0u;
+          let need_proj = (has_imp && cull.wind.z > 0.0) || (!has_imp && cull.wind.y > 0.0);
+          if (need_proj) {
+            let world_sphere = hierarchy_transform_sphere(instance.bounds_sphere, transform);
+            let dist = length(world_sphere.center - view.camera_position.xyz);
+            let proj_scale = view.sse.y * abs(view.sse.z) * 0.5;
+            let proj_px = (world_sphere.radius * 2.0 * proj_scale) / max(dist, 0.01);
+            if (has_imp && cull.wind.z > 0.0) {
+              let was_impostor =
+                word < arrayLength(&main_visible_bitmap) && (main_visible_bitmap[word] & bit) != 0u;
+              let h = clamp(cull.wind.w, 0.0, 0.45);
+              let low = cull.wind.z * (1.0 - h);
+              let high = cull.wind.z * (1.0 + h);
+              route_impostor = select(proj_px < low, proj_px <= high, was_impostor);
+            } else if (!has_imp && cull.wind.y > 0.0 && world_sphere.radius > 0.0 && proj_px < cull.wind.y) {
+              small_culled = true;
+            }
+          }
         }
         if (route_impostor) {
-          needs_patch = 1u;
-        } else {
+          if ((instance.flags & ${GPU_INSTANCE_FLAGS.ImpostorProxyFollower}u) == 0u) {
+            needs_patch = 1u;
+          }
+        } else if (!small_culled) {
           keep = 1u;
           if (word < arrayLength(&visible_bitmap)) {
             atomicOr(&visible_bitmap[word], bit);

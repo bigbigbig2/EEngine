@@ -155,3 +155,4 @@ export {
   createDefaultBendContactShadowSettings,
   type BendContactShadowSettings,
 } from "./render/foliage/BendScreenSpaceShadowsPass.js";
+export type { CookedModelImpostorBinding } from "./loaders/loadAssetRelease.js";

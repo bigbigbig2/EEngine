@@ -1092,6 +1092,7 @@ export class Scene {
   wind = new FoliageWindInput();
   private _impostorSwitchPixels = 48;
   private _impostorHysteresis = 0.15;
+  private _minInstancePixels = 0;
   /** Projected bounding-sphere height (pixels) below which impostor-enabled trees switch from VG to Octahedral Impostor. Set 0 to disable. */
   get impostorSwitchPixels(): number {
     return this._impostorSwitchPixels;
@@ -1111,6 +1112,16 @@ export class Scene {
       throw new RangeError("Scene.impostorHysteresis must be finite and in [0, 0.45]");
     }
     this._impostorHysteresis = value;
+  }
+  /** Projected bounding-sphere diameter (pixels) below which distant non-impostor detail instances are culled in the main perspective view. Set 0 to disable. */
+  get minInstancePixels(): number {
+    return this._minInstancePixels;
+  }
+  set minInstancePixels(value: number) {
+    if (!Number.isFinite(value) || value < 0) {
+      throw new RangeError("Scene.minInstancePixels must be finite and >= 0");
+    }
+    this._minInstancePixels = value;
   }
   /** Bend Studio wavefront screen-space contact shadow configuration. */
   readonly contactShadows: BendContactShadowSettings = createDefaultBendContactShadowSettings();

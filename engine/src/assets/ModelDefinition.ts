@@ -45,6 +45,10 @@ export interface ModelPrimitiveInput {
   readonly boundsSphere?: readonly [number, number, number, number];
   /** Optional pre-baked OctahedralImpostorAtlas layer index bound to this primitive's geometry. */
   readonly impostorLayer?: number;
+  /** Optional shared whole-tree bounding sphere overriding the primitive sphere for synchronized impostor switching. */
+  readonly impostorBoundsSphere?: readonly [number, number, number, number];
+  /** Multi-primitive tree follower: exits VG with its master without emitting a duplicate billboard. */
+  readonly impostorFollower?: boolean;
 }
 
 export interface ModelPrimitiveDefinition extends Omit<ModelPrimitiveInput, "localMatrix"> {

@@ -112,6 +112,16 @@ interface CellProduct {
   blocks: { model: number; blob: string; count: number }[];
 }
 
+export type CookedModelImpostorBinding =
+  | number
+  | Readonly<{
+      readonly layer: number;
+      /** Optional shared whole-tree sphere [cx, cy, cz, r] so multi-part trees switch in lockstep. */
+      readonly boundsSphere?: readonly [number, number, number, number];
+      /** When true, this part exits VG on switch without drawing a duplicate billboard. */
+      readonly follower?: boolean;
+    }>;
+
 /** CPU source/activation handle. Cells publish existing InstanceSets, never a
  * second world or GPU owner. prepare/render/releaseScene remain Renderer work.
  * Attachments retain image/source lifetimes until their last device consumer. */
@@ -155,7 +165,7 @@ export class AssetReleaseScene {
   #startup: ReleaseStartupPlan | undefined;
   #startupPlanning = false;
   #onMaterial?: (material: StandardMaterial, materialIndex: number) => void;
-  #impostorByModel?: ReadonlyMap<number, number>;
+  #impostorByModel?: ReadonlyMap<number, CookedModelImpostorBinding>;
   private constructor(
     readonly release: AssetRelease,
     readonly product: SceneProduct,
@@ -528,7 +538,10 @@ export class AssetReleaseScene {
         const charge = bytes.byteLength * 4 + model.domains.length * 512 + 4096;
         if (this.#metadataBytes + this.#modelDirectoryBytes + charge > this.geometryMetadataLimit)
           throw new RangeError("Release lightweight model directory exceeds configured CPU budget");
-        const impostorLayer = this.#impostorByModel?.get(index);
+        const rawImpostor = this.#impostorByModel?.get(index);
+        const impostorLayer = typeof rawImpostor === "number" ? rawImpostor : rawImpostor?.layer;
+        const impostorBoundsSphere = typeof rawImpostor === "object" ? rawImpostor.boundsSphere : undefined;
+        const impostorFollower = typeof rawImpostor === "object" ? rawImpostor.follower : undefined;
         const definition = new ModelDefinition({
           nodes: [{ id: 0, parentId: null, localMatrix: mat4Identity() }],
           primitives: model.domains.map((domain) => ({
@@ -538,7 +551,9 @@ export class AssetReleaseScene {
             flags: 7,
             sourcePrimitive: domain.source,
             ...(domain.boundsSphere ? { boundsSphere: domain.boundsSphere } : {}),
-            ...(impostorLayer !== undefined ? { impostorLayer } : {})
+            ...(impostorLayer !== undefined ? { impostorLayer } : {}),
+            ...(impostorBoundsSphere !== undefined ? { impostorBoundsSphere } : {}),
+            ...(impostorFollower ? { impostorFollower: true } : {})
           })),
           materials: model.materials.map((index, slot) => {
             const instance = this.materialProduct.instances[index]!;
@@ -832,7 +847,7 @@ export class AssetReleaseScene {
   async attachForRendering(
     scene: Scene, frustum: readonly number[] | undefined, signal: AbortSignal,
     onMaterial?: (material: StandardMaterial, materialIndex: number) => void,
-    impostorByModel?: ReadonlyMap<number, number>
+    impostorByModel?: ReadonlyMap<number, CookedModelImpostorBinding>
   ): Promise<ProgressiveReleaseAttachment> {
     if (this.#closed || this.#active.size || this.#loading.size) {
       throw new Error("Progressive attachment requires a new live release scene");

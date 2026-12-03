@@ -13,7 +13,11 @@ import { GpuModelResidency } from "../../gpu/GpuModelResidency.js";
 import { ScenePublication, ScenePublicationSupersededError } from "../../gpu/ScenePublication.js";
 import type { SceneAdmissionEvidence, SceneViewAdmission } from "../../gpu/SceneViewAdmission.js";
 import { StartupViewAdmission } from "../StartupViewAdmission.js";
-import type { AssetReleaseScene, ProgressiveReleaseAttachment } from "../../loaders/loadAssetRelease.js";
+import type {
+  AssetReleaseScene,
+  CookedModelImpostorBinding,
+  ProgressiveReleaseAttachment
+} from "../../loaders/loadAssetRelease.js";
 
 import {
   SssrDebug,
@@ -214,8 +218,8 @@ export interface AssetReleaseRenderOptions {
   readonly camera?: PerspectiveCamera;
   /** Runs once per live material before its first GPU publication. */
   readonly onMaterial?: (material: StandardMaterial, materialIndex: number) => void;
-  /** Optional scene modelIndex -> prebaked OctahedralImpostorAtlas layer mapping for cooked scenes. */
-  readonly impostorByModel?: ReadonlyMap<number, number>;
+  /** Optional scene modelIndex -> prebaked OctahedralImpostorAtlas layer binding for cooked scenes. */
+  readonly impostorByModel?: ReadonlyMap<number, CookedModelImpostorBinding>;
 }
 
 interface ReleaseRenderAttachment {
@@ -4232,6 +4236,7 @@ export class Renderer {
               }
             : null,
         windMaxDisplacement: isWindSnapshotActive(scene.wind.snapshot()) ? scene.wind.maxDisplacement : 0,
+        minInstancePixels: !bootstrapShading ? scene.minInstancePixels : 0,
         impostorSwitchPixels:
           runtime.hasImpostors && this._graphics.impostorAtlas.hasLayers && !bootstrapShading
             ? scene.impostorSwitchPixels

@@ -34,7 +34,9 @@ export const GPU_INSTANCE_FLAGS = Object.freeze({
   /** Authored row exists; its geometry reference is not currently admitted. */
   GeometryPending: 1 << 14,
   /** Reserved for M2 macro-tree distant octahedral impostor routing. */
-  HasImpostor: 1 << 15
+  HasImpostor: 1 << 15,
+  /** Multi-primitive tree follower: exits VG on the same union sphere as its master without emitting a duplicate billboard. */
+  ImpostorProxyFollower: 1 << 16
 } as const);
 
 /** Bits replaced by an InstanceMaterialPatch; every other instance bit persists. */
@@ -52,7 +54,8 @@ export const GPU_INSTANCE_VISIBILITY_FLAGS_MASK =
   GPU_INSTANCE_FLAGS.CastsShadow |
   GPU_INSTANCE_FLAGS.ReceivesShadow |
   GPU_INSTANCE_FLAGS.GeometryPending |
-  GPU_INSTANCE_FLAGS.HasImpostor;
+  GPU_INSTANCE_FLAGS.HasImpostor |
+  GPU_INSTANCE_FLAGS.ImpostorProxyFollower;
 
 export const GPU_INSTANCE_RECORD_OFFSETS = Object.freeze({
   geometry_record_index: 0,

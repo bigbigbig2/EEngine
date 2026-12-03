@@ -70,6 +70,7 @@ interface Primitive {
   readonly content?: ModelInstanceContent;
   readonly boundsSphere?: readonly [number, number, number, number];
   readonly impostorLayer?: number;
+  readonly impostorBoundsSphere?: readonly [number, number, number, number];
 }
 interface SourceCursor {
   generation: number;
@@ -999,9 +1000,15 @@ export class ScenePublication {
           material: primitive.materialSlot,
           flags:
             (records.flags[i]! & (primitive.flags ?? DEFAULT_FLAGS)) |
-            (impostorLayer !== undefined ? GPU_INSTANCE_FLAGS.HasImpostor : 0),
+            (impostorLayer !== undefined ? GPU_INSTANCE_FLAGS.HasImpostor : 0) |
+            (impostorLayer !== undefined && primitive.impostorFollower
+              ? GPU_INSTANCE_FLAGS.ImpostorProxyFollower
+              : 0),
           boundsSphere: primitive.boundsSphere,
           ...(impostorLayer !== undefined ? { impostorLayer } : {}),
+          ...(primitive.impostorBoundsSphere !== undefined
+            ? { impostorBoundsSphere: primitive.impostorBoundsSphere }
+            : {}),
           transform: mat4Multiply(
             new Float32Array(16),
             root,
@@ -1750,8 +1757,15 @@ export class ScenePublication {
         shard.descriptor.assetRecords.byteOffset + row.localAsset * 128,
         128,
       );
-      for (let k = 0; k < 4; k++) {
-        boundsSpheres[i * 4 + k] = record.getFloat32(32 + k * 4, true);
+      const sphereOverride = row.primitive.impostorBoundsSphere;
+      if (sphereOverride !== undefined) {
+        for (let k = 0; k < 4; k++) {
+          boundsSpheres[i * 4 + k] = sphereOverride[k]!;
+        }
+      } else {
+        for (let k = 0; k < 4; k++) {
+          boundsSpheres[i * 4 + k] = record.getFloat32(32 + k * 4, true);
+        }
       }
       for (let k = 0; k < 3; k++) {
         boundsMin[i * 3 + k] = record.getFloat32(48 + k * 4, true);
