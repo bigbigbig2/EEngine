@@ -80,7 +80,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   }
   let pixel = vec2i(id.xy);
   let hdr = textureLoad(opaque_radiance, pixel, 0);
-  if (work_args.total_rays == 0u) {
+  if (work_args.total_rays == 0u || textureLoad(identity, pixel, 0).x >= 0xfffffffdu) {
     textureStore(output_radiance, pixel, hdr);
     return;
   }

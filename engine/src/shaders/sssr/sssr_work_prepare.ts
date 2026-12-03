@@ -42,7 +42,7 @@ fn prepare_surface(coordinate: vec2u) -> SssrWorkSurface {
       continue;
     }
     let index = pixel.y * frame.dimensions.x + pixel.x;
-    if (candidate_demand(index, sssr_receiver_flags(index))) {
+    if (candidate_demand(index, sssr_receiver_flags(index)) && textureLoad(identity, vec2i(pixel), 0).x < 0xfffffffdu) {
       let z = textureLoad(depth, vec2i(pixel), 0);
       if (frame.work.z == 2u) {
         low_depths[candidate_index] = z;

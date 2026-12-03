@@ -252,6 +252,7 @@ struct BakeVsOut {
   @location(0) obj_normal: vec3f,
   @location(1) uv: vec2f,
   @location(2) linear_depth: f32,
+  @location(3) canopy_ao: f32,
 }
 
 struct BakeFsOut {
@@ -272,11 +273,17 @@ fn vs_bake(in: BakeVsIn) -> BakeVsOut {
   let y_ndc = dot(rel, bake.cam_up.xyz) * inv_r;
   // 0.0 at front of sphere (+cam_dir * r), 0.5 at center, 1.0 at back (-cam_dir * r)
   let z_lin = 0.5 - dot(rel, bake.cam_dir.xyz) * (0.5 * inv_r);
+  let radial = saturate(length(rel) * inv_r);
+  let y_hemi = saturate(rel.y * inv_r * 0.5 + 0.5);
+  // Volumetric canopy self-occlusion for foliage crowns so distant impostors retain
+  // interior depth and match 3D VG self-shadowing instead of reading flatly over-lit.
+  let foliage_ao = clamp(0.38 + 0.36 * radial + 0.24 * y_hemi, 0.38, 0.96);
   var out: BakeVsOut;
   out.clip_pos = vec4f(x_ndc, y_ndc, clamp(z_lin, 0.0, 1.0), 1.0);
   out.obj_normal = obj_n;
   out.uv = in.uv;
   out.linear_depth = clamp(z_lin, 0.0, 1.0);
+  out.canopy_ao = select(1.0, foliage_ao, bake.orm_sss.w > 0.0 || bake.flags.z > 0.5);
   return out;
 }
 
@@ -302,7 +309,7 @@ fn fs_bake(in: BakeVsOut, @builtin(front_facing) front_facing: bool) -> BakeFsOu
   out.albedo_alpha = vec4f(srgb, saturate(alpha));
   out.normal_depth = vec4f(n * 0.5 + vec3f(0.5), saturate(in.linear_depth));
   out.orm_sss = vec4f(
-    saturate(bake.orm_sss.z),
+    saturate(bake.orm_sss.z * in.canopy_ao),
     saturate(bake.orm_sss.x),
     saturate(bake.orm_sss.y),
     saturate(bake.orm_sss.w)

@@ -230,7 +230,8 @@ function tryUploadAlbedoTexture(
   }
   const width = image.width;
   const height = image.height;
-  const format: GPUTextureFormat = image.color_space === 1 ? "rgba8unorm" : "rgba8unorm-srgb";
+  // Match GPUTextureUpload / WebCookSceneSource convention: color_space === 1 is sRGB, 0/2 is linear.
+  const format: GPUTextureFormat = image.color_space === 1 ? "rgba8unorm-srgb" : "rgba8unorm";
   const src = image.source as Record<string, unknown>;
 
   // Browser external image sources (ImageBitmap / HTMLCanvasElement / OffscreenCanvas)

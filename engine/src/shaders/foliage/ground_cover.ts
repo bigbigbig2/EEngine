@@ -1317,7 +1317,7 @@ ${windEnabled ? foliageWindConsumerWgsl(2, 0, 1, 2) : ""}
 @group(1) @binding(2) var<uniform> mesh_mat: vec4f; // x=alphaCutoff, y=hasNormal, z=heightM, w=slopeAlign
 
 struct MeshPrepassOut {
-  @builtin(position) clip_pos: vec4f,
+  @invariant @builtin(position) clip_pos: vec4f,
   @location(0) uv: vec2f,
 }
 
@@ -1441,7 +1441,7 @@ ${
 @group(2) @binding(3) var<uniform> mesh_mat: vec4f; // x=alphaCutoff, y=hasNormal, z=heightM, w=slopeAlign
 
 struct MeshShadeOut {
-  @builtin(position) clip_pos: vec4f,
+  @invariant @builtin(position) clip_pos: vec4f,
   @location(0) world_pos: vec3f,
   @location(1) world_normal: vec3f,
   @location(2) uv: vec2f,
@@ -1502,7 +1502,9 @@ fn gc_perturb_normal(n_world: vec3f, pos: vec3f, uv: vec2f, map_n: vec3f) -> vec
   let invmax = inverseSqrt(max_l2);
   let tn = t * invmax;
   let bn = b * invmax;
-  return normalize(tn * map_n.x + bn * map_n.y + n_world * map_n.z);
+  let raw = tn * map_n.x + bn * map_n.y + n_world * max(map_n.z, 0.05);
+  let raw_l2 = dot(raw, raw);
+  return select(n_world, raw * inverseSqrt(raw_l2), raw_l2 > 1e-8);
 }
 
 @fragment
@@ -1516,22 +1518,32 @@ fn fs_ground_cover_mesh_shade(
   let layer = layers[in.layer_idx];
   let p_world = in.world_pos;
   let cam_pos = gc_view.camera_pos_exposure.xyz;
-  let view_dir = normalize(cam_pos - p_world);
-  let ground_n = normalize(in.ground_normal);
+  let v_raw = cam_pos - p_world;
+  let v_l2 = dot(v_raw, v_raw);
+  let view_dir = select(vec3f(0.0, 0.0, 1.0), v_raw * inverseSqrt(v_l2), v_l2 > 1e-10);
+  let gn_l2 = dot(in.ground_normal, in.ground_normal);
+  let ground_n = select(vec3f(0.0, 1.0, 0.0), in.ground_normal * inverseSqrt(gn_l2), gn_l2 > 1e-10);
   let y_norm = in.root_xz_y_seed.z;
   let seed = in.root_xz_y_seed.w;
 
-  var base_n = normalize(in.world_normal);
+  let bn_l2 = dot(in.world_normal, in.world_normal);
+  var base_n = select(ground_n, in.world_normal * inverseSqrt(bn_l2), bn_l2 > 1e-10);
   if (!is_front) {
     base_n = -base_n;
   }
+  // Perturb before alpha discard so quad derivatives remain in uniform control flow.
   var world_normal = base_n;
   if (mesh_mat.y > 0.5) {
     world_normal = gc_perturb_normal(base_n, p_world, in.uv, map_n_raw);
   }
+  if (mesh_mat.x > 0.0 && sampled.a < mesh_mat.x) {
+    discard;
+  }
   // Gently harmonize normal with terrain slope near root for seamless forest-floor contact
   let root_n_blend = layer.sss_and_root.z * (1.0 - smoothstep(0.0, 0.45, y_norm));
-  world_normal = normalize(mix(world_normal, ground_n, root_n_blend));
+  let blended_n = mix(world_normal, ground_n, root_n_blend);
+  let blended_l2 = dot(blended_n, blended_n);
+  world_normal = select(ground_n, blended_n * inverseSqrt(blended_l2), blended_l2 > 1e-8);
 
   // Authentic PBR texture albedo with subtle per-clump organic tone variation & root terrain blend
   var albedo = sampled.rgb * layer.base_color_roughness.rgb;

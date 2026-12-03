@@ -117,7 +117,7 @@ function createPineAlbedoTexture() {
     }
   }
   const img = TextureImage.fromArrayBuffer(data, 4, DataType.Uint8, w, h, 1);
-  img.color_space = 2; // sRGB
+  img.color_space = 1; // sRGB (matches GPUTextureUpload / WebCookSceneSource)
   const tex = Texture.from(img);
   tex.label = "m2-pine-albedo";
   return tex;
