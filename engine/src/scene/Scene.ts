@@ -1002,6 +1002,8 @@ export interface HeightFogSettings {
   inscatterColor?: readonly [number, number, number];
   /** Directional solar cone exponent (0 = pure HG-Draine; >0 blends solar cone). */
   inscatterExponent?: number;
+  /** Optional UE5-style custom fog emissive/ambient floor color in linear Rec.709 (default [0, 0, 0]). */
+  emissiveColor?: readonly [number, number, number];
   /** Enables Godot-style 5-tap XY spatial filter during Froxel integration (default true). */
   spatialFilter?: boolean;
 }
@@ -1058,6 +1060,7 @@ export class SceneVolumetrics {
     maxOpacity: 1.0,
     inscatterColor: Object.freeze([1.0, 1.0, 1.0] as const),
     inscatterExponent: 0,
+    emissiveColor: Object.freeze([0.0, 0.0, 0.0] as const),
     spatialFilter: true,
   });
   private lightShaftsValue: Readonly<LightShaftSettings> = DEFAULT_LIGHT_SHAFTS_SETTINGS;
@@ -1123,6 +1126,8 @@ export class SceneVolumetrics {
       next.inscatterExponent > 64 ||
       next.inscatterColor.length !== 3 ||
       next.inscatterColor.some((v) => !Number.isFinite(v) || v < 0) ||
+      next.emissiveColor.length !== 3 ||
+      next.emissiveColor.some((v) => !Number.isFinite(v) || v < 0) ||
       !["performance", "balanced", "quality"].includes(next.froxelQuality) ||
       [
         next.enabled,
@@ -1140,6 +1145,7 @@ export class SceneVolumetrics {
       scattering: Object.freeze([...next.scattering]) as typeof next.scattering,
       extinction: Object.freeze([...next.extinction]) as typeof next.extinction,
       inscatterColor: Object.freeze([...next.inscatterColor]) as typeof next.inscatterColor,
+      emissiveColor: Object.freeze([...next.emissiveColor]) as typeof next.emissiveColor,
     });
     this.revision++;
   }

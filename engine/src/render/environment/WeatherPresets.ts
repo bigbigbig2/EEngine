@@ -73,8 +73,10 @@ export interface WeatherFogPreset {
   readonly startDistance: number;
   readonly maxDistance: number;
   readonly maxOpacity: number;
+  readonly fogColor: Vec3Tuple;
   readonly inscatterColor: Vec3Tuple;
   readonly inscatterExponent: number;
+  readonly emissiveColor: Vec3Tuple;
   readonly shadows: boolean;
 }
 
@@ -160,8 +162,8 @@ const BASE_CLOUDS: WeatherCloudPreset = Object.freeze({
   phaseG: 0.77,
   multiScatterBoost: 0.78,
   multiScatterExtinction: 0.32,
-  ambientGroundMultiplier: 0.36,
-  groundBounceScale: 0.95,
+  ambientGroundMultiplier: 0.46,
+  groundBounceScale: 0.62,
   selfShadowDistance: 3200,
   weatherTileMeters: 48000,
 });
@@ -182,8 +184,10 @@ const BASE_FOG: WeatherFogPreset = Object.freeze({
   startDistance: 0,
   maxDistance: 100000,
   maxOpacity: 1.0,
+  fogColor: Object.freeze([0.94, 0.97, 1.0] as const),
   inscatterColor: Object.freeze([1.0, 0.96, 0.88] as const),
   inscatterExponent: 6.0,
+  emissiveColor: Object.freeze([0.0, 0.0, 0.0] as const),
   shadows: true,
 });
 
@@ -224,8 +228,14 @@ function makePreset(
   const fog: WeatherFogPreset = Object.freeze({
     ...BASE_FOG,
     ...spec.fog,
+    fogColor: Object.freeze([
+      ...(spec.fog?.fogColor ?? BASE_FOG.fogColor),
+    ] as const),
     inscatterColor: Object.freeze([
       ...(spec.fog?.inscatterColor ?? BASE_FOG.inscatterColor),
+    ] as const),
+    emissiveColor: Object.freeze([
+      ...(spec.fog?.emissiveColor ?? BASE_FOG.emissiveColor),
     ] as const),
   });
   const lightShafts: WeatherLightShaftsPreset = Object.freeze({
@@ -299,7 +309,7 @@ export const WEATHER_PRESETS: Readonly<Record<WeatherPresetId, WeatherPresetDefi
       phaseG: 0.78,
       multiScatterBoost: 0.78,
       multiScatterExtinction: 0.32,
-      ambientGroundMultiplier: 0.36,
+      ambientGroundMultiplier: 0.46,
     },
     fog: { visibilityKm: 16.0, secondDensity: 0.75, noiseStrength: 0.18, phaseG: 0.68 },
     lightShafts: { enabled: true, intensity: 0.22, decay: 0.94, density: 0.82 },
@@ -362,7 +372,7 @@ export const WEATHER_PRESETS: Readonly<Record<WeatherPresetId, WeatherPresetDefi
       cloudBaseAltitude: 1500,
       cloudThickness: 2900,
       densityScale: 0.064,
-      ambientGroundMultiplier: 0.38,
+      ambientGroundMultiplier: 0.44,
     },
     fog: {
       visibilityKm: 5.8,
@@ -374,6 +384,7 @@ export const WEATHER_PRESETS: Readonly<Record<WeatherPresetId, WeatherPresetDefi
       phaseG: 0.78,
       noiseStrength: 0.26,
       skyContribution: 0.95,
+      fogColor: [0.99, 0.95, 0.90],
       inscatterColor: [1.0, 0.78, 0.54],
       inscatterExponent: 9.0,
     },
@@ -589,8 +600,10 @@ export function blendWeatherPresets(
       startDistance: lerp(from.fog.startDistance, to.fog.startDistance, t),
       maxDistance: lerp(from.fog.maxDistance, to.fog.maxDistance, t),
       maxOpacity: lerp(from.fog.maxOpacity, to.fog.maxOpacity, t),
+      fogColor: lerpVec3(from.fog.fogColor, to.fog.fogColor, t),
       inscatterColor: lerpVec3(from.fog.inscatterColor, to.fog.inscatterColor, t),
       inscatterExponent: lerp(from.fog.inscatterExponent, to.fog.inscatterExponent, t),
+      emissiveColor: lerpVec3(from.fog.emissiveColor, to.fog.emissiveColor, t),
       shadows: t < 0.5 ? from.fog.shadows : to.fog.shadows,
     }),
     lightShafts: Object.freeze({

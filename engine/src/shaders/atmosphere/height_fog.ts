@@ -85,9 +85,10 @@ struct FogParameters {
   camera_forward_and_start: vec4f,
   // rgb: directional solar inscatter tint, w: max_opacity in [0, 1]
   inscatter_color_and_max_opacity: vec4f,
-  // x: directional solar cone exponent (0 = pure atmospheric HG), y: spatial_filter_strength [0, 1], zw: reserved
+  // x: directional solar cone exponent (0 = pure atmospheric HG), y: spatial_filter_strength [0, 1],
+  // z: emissive_color.r, w: emissive_color.g (linear Rec.709 custom fog ambient/emissive floor)
   inscatter_exp_and_filter: vec4f,
-  // xyz: previous-frame camera world position (for view-ray parallax anti-comet-tail guard), w: reserved
+  // xyz: previous-frame camera world position (for view-ray parallax anti-comet-tail guard), w: emissive_color.b
   prev_camera_world_and_pad: vec4f,
 };
 
@@ -111,6 +112,17 @@ fn fog_is_enabled(fog: FogParameters) -> bool {
 
 fn fog_is_froxel_enabled(fog: FogParameters) -> bool {
   return (fog.control_and_counts.x & FOG_FLAG_FROXEL_BIT) != 0u;
+}
+
+fn fog_emissive_color(fog: FogParameters) -> vec3f {
+  return max(
+    vec3f(
+      fog.inscatter_exp_and_filter.z,
+      fog.inscatter_exp_and_filter.w,
+      fog.prev_camera_world_and_pad.w
+    ),
+    vec3f(0.0)
+  );
 }
 
 // Compute exact Euclidean ray distance where Froxel linear view-Z ends (froxel_far / cos_view).
@@ -330,7 +342,16 @@ fn fog_eval_analytic_height_raw(
   let sample_world = origin_world + dir_world * t_mid;
   let sun_dir = normalize(env.sun_direction_world);
 
+  let sky_weight = fog.lightning_flash_and_sky.w;
+  let ms_enable = select(0.0, smoothstep(0.05, 0.25, sky_weight), horizon_sky_radiance.x >= 0.0);
+  var sun_self_t = 1.0;
+  if (ms_enable > 0.0) {
+    sun_self_t = fog_sun_self_transmittance(sample_world.y, sun_dir.y, fog);
+  }
+  let thick_fog = 1.0 - sun_self_t;
+
   var direct_light = vec3f(0.0);
+  var ground_bounce = vec3f(0.0);
   if ((fog.control_and_counts.x & FOG_FLAG_SOLAR_BIT) != 0u && env.solar_disabled == 0u && sun_cloud_vis > 1e-5) {
     // Strictly evaluate solar direct irradiance along sun_dir (never moonlight along an underground sun!).
     let sun_irr = atmosphere_sun_direct_irradiance(sample_world, env, trans_lut, lut_sampler);
@@ -339,16 +360,30 @@ fn fog_eval_analytic_height_raw(
       var eff_g = fog.primary_scattering_g.w;
       var eff_exp = fog.inscatter_exp_and_filter.x;
       var self_atten = 1.0;
-      // In full-scene horizon-lit mode, apply physical fog solar self-extinction & multiple-scattering
-      // isotropization so thick 0.4 km soup fog diffuses sunlight instead of burning a sharp sun hotspot.
-      if (horizon_sky_radiance.x >= 0.0) {
-        let sun_self_t = fog_sun_self_transmittance(sample_world.y, sun_dir.y, fog);
-        eff_g = mix(0.22, eff_g, sun_self_t);
+      if (ms_enable > 0.0) {
+        eff_g = mix(0.24, eff_g, sun_self_t);
         eff_exp = eff_exp * sun_self_t;
-        self_atten = mix(0.28, 1.0, sun_self_t);
+        self_atten = mix(0.22, 1.0, sun_self_t);
       }
       let phase = fog_solar_phase(cos_theta, eff_g, eff_exp, true);
-      direct_light = sun_irr * fog.inscatter_color_and_max_opacity.rgb * (phase * sun_cloud_vis * self_atten);
+      let inscatter_tint = fog.inscatter_color_and_max_opacity.rgb;
+      let direct_1 = sun_irr * inscatter_tint * (phase * sun_cloud_vis * self_atten);
+      // Energy-conserving 2-octave multiple scattering in dense fog (matches Froxel InjectAndScatter):
+      // returns self-scattered sunlight as a luminous isotropic mist glow so 0.4 km soup fog stays bright.
+      var direct_ms = vec3f(0.0);
+      if (ms_enable > 0.0 && thick_fog > 1e-4) {
+        let ms_shadow = mix(0.55, 1.0, sun_cloud_vis);
+        let ms_phase = mix(FOG_INV_4PI, fog_hg_phase(0.28, cos_theta), 0.35);
+        let ms_energy = thick_fog * 0.58 * ms_enable;
+        direct_ms = sun_irr * mix(vec3f(1.0), inscatter_tint, 0.45) * (ms_phase * ms_shadow * ms_energy);
+      }
+      direct_light = direct_1 + direct_ms;
+      if (ms_enable > 0.0) {
+        ground_bounce =
+          sun_irr *
+          env.ground_albedo *
+          (max(sun_dir.y, 0.0) * FOG_INV_4PI * 0.55 * mix(0.45, 1.0, sun_cloud_vis) * ms_enable);
+      }
     }
     // Separate physically aligned lunar fog scattering along moon_dir (cool neutral, never underground sun!).
     if (env.moon_intensity > 0.0) {
@@ -361,9 +396,8 @@ fn fog_eval_analytic_height_raw(
     }
   }
 
-  // Indirect hemisphere sky light via Hillaire SkyIrradiance LUT (64x16).
+  // Indirect hemisphere sky light via Hillaire SkyIrradiance LUT (64x16) fused with directional SkyView horizon.
   var ambient_light = vec3f(0.0);
-  let sky_weight = fog.lightning_flash_and_sky.w;
   if (sky_weight > 0.0) {
     let planet = atmosphere_world_to_planet_radius(sample_world, env.world_to_unit, env.bottom_radius);
     let r = atmosphere_clamp_radius(length(planet), env.bottom_radius, env.top_radius);
@@ -375,29 +409,36 @@ fn fog_eval_analytic_height_raw(
     );
     let sky_irr = textureSampleLevel(sky_irr_lut, lut_sampler, irr_uv, 0.0).rgb *
       ATMOSPHERE_SKY_RADIANCE_TO_LUMINANCE * ATMOSPHERE_LUMINANCE_SCALE;
-    // Exact upper-hemisphere isotropic sky in-scattering: integral_{2pi} (L_sky / 4pi) dw = L_sky / 2 = E_sky / (2pi).
-    ambient_light = (sky_irr * FOG_INV_2PI + env.night_airglow) * env.sky_luminance_scale * sky_weight;
+    // Exact upper-hemisphere isotropic sky in-scattering: E_sky / (2pi), smoothly fused with directional
+    // SkyView horizon radiance to match Froxel InjectAndScatter at all visibilities (0.3-60 km).
+    let sky_irr_amb = (sky_irr * FOG_INV_2PI + env.night_airglow) * env.sky_luminance_scale;
+    if (horizon_sky_radiance.x >= 0.0 && ms_enable > 0.0) {
+      let sky_h_amb = horizon_sky_radiance * (1.0 / 0.96);
+      let h_mix = clamp(0.42 + 0.46 * thick_fog, 0.0, 0.88) * ms_enable;
+      ambient_light = mix(sky_irr_amb, sky_h_amb, h_mix) * sky_weight;
+    } else {
+      ambient_light = sky_irr_amb * sky_weight;
+    }
   }
 
-  var in_light = direct_light + ambient_light;
+  var in_light = direct_light + ambient_light + ground_bounce;
 
-  // Far-distance directional SkyView horizon fusion (matching UE5 ExponentialHeightFog & WickedEngine fogHF):
-  // anchored cleanly at eff_start (strictly 0 at the Froxel boundary so 0 seam exists at any froxelMaxDistance),
-  // ramping smoothly by both distance and optical thickness so opaque ground mist and distant horizon haze
-  // melt seamlessly into the directional SkyView horizon glow with zero dark band at sunrise/dusk.
+  // Far-distance directional SkyView horizon fusion (UE5 ExponentialHeightFog & WickedEngine fogHF):
+  // preserves user fogColor (albedo tint) while melting distant ground/sky haze into the horizon glow.
   if (horizon_sky_radiance.x >= 0.0 && sky_weight > 0.0) {
     let far_opacity = clamp(1.0 - dot(transmittance, vec3f(0.33333334)), 0.0, 1.0);
     let dist_ramp = smoothstep(eff_start, eff_start + 1600.0, t_end);
     let optical_ramp = smoothstep(0.15, 0.78, far_opacity) * smoothstep(eff_start, eff_start + 450.0, t_end);
     let horizon_blend = max(dist_ramp, optical_ramp) * clamp(sky_weight, 0.0, 1.0);
-    let target_horizon = horizon_sky_radiance / max(albedo, vec3f(0.25)) + direct_light * 0.15;
+    let target_horizon = horizon_sky_radiance * (1.0 / 0.96) + direct_light * 0.15;
     in_light = mix(in_light, target_horizon, horizon_blend);
   }
 
   // W6 lightning flash slot (0 when inactive).
   in_light += fog.lightning_flash_and_sky.rgb * FOG_INV_4PI;
 
-  let inscattering = in_light * albedo * (vec3f(1.0) - transmittance);
+  let emissive = fog_emissive_color(fog);
+  let inscattering = (in_light * albedo + emissive) * (vec3f(1.0) - transmittance);
   return FogOpticalResult(max(inscattering, vec3f(0.0)), clamp(transmittance, vec3f(0.0), vec3f(1.0)));
 }
 
@@ -496,7 +537,8 @@ fn fog_evaluate_unified_horizon_lit(
   // Far analytic height fog starts strictly at exact Euclidean ray distance where Froxel ends
   // (froxel_far / cos_view), guaranteeing zero gap and zero overlap even at 60-90 deg FOV corners.
   let far_start = select(0.0, fog_froxel_far_ray_distance(dir_world, fog), froxel_on);
-  let sky_limit = min(max_dist, 100000.0);
+  let sky_req = select(max_dist, min(ray_distance, max_dist), ray_distance > 0.0);
+  let sky_limit = min(sky_req, 100000.0);
   let opaque_limit = select(min(ray_distance, max_dist), ray_distance, raw_max_dist <= 0.0);
   let far_end = select(opaque_limit, sky_limit, is_sky);
   var far_opt = FogOpticalResult(vec3f(0.0), vec3f(1.0));

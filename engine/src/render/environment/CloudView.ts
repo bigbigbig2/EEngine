@@ -163,12 +163,26 @@ fn main(@builtin(global_invocation_id) tid: vec3u) {
   var final_lum = result.luminance;
   let final_t = result.transmittance;
 
-  // Single post-loop AerialPerspective 3D LUT lookup at weighted mean depth (Anchor A3/A4).
+  // Single post-loop AerialPerspective 3D LUT lookup at weighted mean depth starting strictly at
+  // aerial_start_distance_km / cos_view (Anchor A3 zero double-counting against Froxel/HeightFog).
   if (result.cloud_hit && environment.aerial_disabled == 0u) {
-    let start_km = atmosphere_world_to_planet_radius(cam_world, environment.world_to_unit, environment.bottom_radius);
-    let end_world = cam_world + view_dir * (result.mean_depth_m / max(cloud_parameters.control.w * 1000.0, 1e-6));
+    let safe_cam = vec3f(cam_world.x, max(cam_world.y, 0.0), cam_world.z);
+    let start_km = atmosphere_world_to_planet_radius(safe_cam, environment.world_to_unit, environment.bottom_radius);
+    let end_world = safe_cam + view_dir * (result.mean_depth_m / max(cloud_parameters.control.w * 1000.0, 1e-6));
     let end_km = atmosphere_world_to_planet_radius(end_world, environment.world_to_unit, environment.bottom_radius);
-    let ap = atmosphere_aerial_lookup(uv, start_km, end_km, environment, trans_lut, aerial_lut, lut_sampler);
+    let cam_fwd = normalize((camera.view_matrix_inverse * vec4f(0.0, 0.0, -1.0, 0.0)).xyz);
+    let cos_view_c = max(dot(view_dir, cam_fwd), 0.1);
+    let aerial_start_km = environment.aerial_start_distance_km / cos_view_c;
+    let ap = atmosphere_aerial_lookup_offset(
+      uv,
+      start_km,
+      end_km,
+      aerial_start_km,
+      environment,
+      trans_lut,
+      aerial_lut,
+      lut_sampler
+    );
     let cloud_alpha = 1.0 - final_t;
     final_lum = final_lum * ap.transmittance + ap.inscattering * cloud_alpha;
   }

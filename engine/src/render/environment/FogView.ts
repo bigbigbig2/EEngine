@@ -461,6 +461,7 @@ export class FogView {
       inscatterColor: height.inscatterColor,
       maxOpacity: height.maxOpacity,
       inscatterExponent: height.inscatterExponent,
+      emissiveColor: height.emissiveColor,
       spatialFilterStrength: spatialFilterEnabled ? 1.0 : 0.0,
     });
     command.writeBuffer(this.parametersBuffer, 0, uniformData, 0, uniformData.byteLength);
@@ -546,6 +547,10 @@ export class FogView {
         { binding: 10, resource: writeCurrentView },
         { binding: 11, resource: { buffer: environment.clouds?.parameters ?? this.dummyCloudParams } },
         { binding: 12, resource: environment.clouds?.bsm ?? this.dummyCloudBsmView },
+        {
+          binding: 13,
+          resource: environment.atmosphereView?.skyView ?? environment.luts.views.worldSkyView,
+        },
       ],
     });
 
@@ -724,6 +729,7 @@ interface PackFogUniformInput {
   readonly inscatterColor?: readonly [number, number, number];
   readonly maxOpacity?: number;
   readonly inscatterExponent?: number;
+  readonly emissiveColor?: readonly [number, number, number];
   readonly spatialFilterStrength?: number;
 }
 
@@ -799,18 +805,19 @@ export function packFogParameters(input: PackFogUniformInput): ArrayBuffer {
   f32[70] = tint[2];
   f32[71] = input.maxOpacity ?? 1.0;
 
-  // 288..303: inscatter_exp_and_filter
+  // 288..303: inscatter_exp_and_filter (z, w = emissive.r, g)
+  const emissive = input.emissiveColor ?? [0, 0, 0];
   f32[72] = input.inscatterExponent ?? 0;
   f32[73] = input.spatialFilterStrength ?? 0;
-  f32[74] = 0;
-  f32[75] = 0;
+  f32[74] = Math.max(0, emissive[0]);
+  f32[75] = Math.max(0, emissive[1]);
 
-  // 304..319: prev_camera_world_and_pad
+  // 304..319: prev_camera_world_and_pad (w = emissive.b)
   const prevCam = input.prevCameraWorld ?? input.cameraWorld;
   f32[76] = prevCam[0];
   f32[77] = prevCam[1];
   f32[78] = prevCam[2];
-  f32[79] = 0;
+  f32[79] = Math.max(0, emissive[2]);
   return buffer;
 }
 

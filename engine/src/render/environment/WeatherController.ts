@@ -959,11 +959,16 @@ export class WeatherController {
     const effVisKm = clamp(resolved.fog.visibilityKm / Math.max(fogMult, 0.05), 0.4, 80.0);
     const sigmaT = 3.912 / (effVisKm * 1000.0);
     const sigmaS = sigmaT * 0.96;
+    const fc = resolved.fog.fogColor;
     const fogPayload: Partial<HeightFogSettings> = {
       enabled: ctrl.fogEnabled && resolved.fog.enabled && fogMult > 0,
       froxelEnabled: ctrl.froxelEnabled && resolved.fog.froxelEnabled,
       froxelQuality: ctrl.fogQuality,
-      scattering: [sigmaS * 0.94, sigmaS * 0.97, sigmaS * 1.03],
+      scattering: [
+        Math.min(sigmaS * clamp(fc[0], 0, 1.03), sigmaT * 0.99),
+        Math.min(sigmaS * clamp(fc[1], 0, 1.03), sigmaT * 0.99),
+        Math.min(sigmaS * clamp(fc[2], 0, 1.03), sigmaT * 0.99),
+      ],
       extinction: [sigmaT, sigmaT, sigmaT],
       baseHeight: resolved.fog.baseHeight,
       heightFalloff: resolved.fog.heightFalloff,
@@ -979,6 +984,7 @@ export class WeatherController {
       maxOpacity: resolved.fog.maxOpacity,
       inscatterColor: [...resolved.fog.inscatterColor],
       inscatterExponent: resolved.fog.inscatterExponent,
+      emissiveColor: [...resolved.fog.emissiveColor],
       shadows: resolved.fog.shadows && astro.sunElevationDeg > -1.0,
       solarLighting: true,
       ...ov?.fog,
@@ -991,6 +997,7 @@ export class WeatherController {
         scattering: fogPayload.scattering ? [...fogPayload.scattering] : undefined,
         extinction: fogPayload.extinction ? [...fogPayload.extinction] : undefined,
         inscatterColor: fogPayload.inscatterColor ? [...fogPayload.inscatterColor] : undefined,
+        emissiveColor: fogPayload.emissiveColor ? [...fogPayload.emissiveColor] : undefined,
       };
     }
 

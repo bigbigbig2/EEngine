@@ -49,7 +49,12 @@ interface ShowcaseHandle {
   ) => void;
   setGroundGridSpacing: (spacingMeters: GroundGridSpacingMeters) => void;
   setFogActive: (active: boolean) => void;
-  setFogOverrides: (overrides: Partial<HeightFogSettings> & { visibilityKm?: number }) => void;
+  setFogOverrides: (
+    overrides: Partial<HeightFogSettings> & {
+      visibilityKm?: number;
+      fogColor?: readonly [number, number, number];
+    }
+  ) => void;
   setLightShaftsOverrides: (overrides: ShowcaseLightShaftOverrides) => void;
   setLensFlare: (overrides: Partial<LensFlareSettings>) => Readonly<LensFlareSettings>;
   setCloudsActive: (active: boolean) => void;
@@ -192,8 +197,30 @@ async function main(): Promise<void> {
   orbit.dampingFactor = 0.08;
   orbit.minDistance = 2.0;
   orbit.maxDistance = 5000;
+  // Allow full upward sky-gazing while dynamically clamping camera.position.y >= MIN_CAMERA_GROUND_Y
   orbit.maxPolarAngle = Math.PI * 0.92;
   orbit.stopListenToKeyEvents();
+
+  const MIN_CAMERA_GROUND_Y = 0.45;
+  function updateGroundSafeOrbitLimit(): void {
+    if (orbit.target.y < MIN_CAMERA_GROUND_Y) {
+      orbit.target.y = MIN_CAMERA_GROUND_Y;
+    }
+    const dx = camera.position.x - orbit.target.x;
+    const dy = camera.position.y - orbit.target.y;
+    const dz = camera.position.z - orbit.target.z;
+    const dist = Math.hypot(dx, dy, dz);
+    const minCos =
+      dist > 1e-3 ? Math.max(-0.985, Math.min(0.985, (MIN_CAMERA_GROUND_Y - orbit.target.y) / dist)) : 0;
+    orbit.maxPolarAngle = Math.min(Math.PI * 0.92, Math.acos(minCos));
+  }
+  function enforceCameraAboveGround(): void {
+    if (camera.position.y < MIN_CAMERA_GROUND_Y) {
+      camera.position.y = MIN_CAMERA_GROUND_Y;
+      camera.lookAt(orbit.target);
+      camera.update();
+    }
+  }
 
   let renderer: Renderer | undefined;
   let disposeDevTools: (() => void) | undefined;
@@ -204,9 +231,65 @@ async function main(): Promise<void> {
   let localMistEnabled = false;
   let localMistDensity = 0.75;
   let userFogLocalLightingOverride: boolean | undefined;
+  let userFogColorOverride: readonly [number, number, number] | undefined;
+  let userFogVisKmOverride: number | undefined;
   let userRayleighScale: number | undefined;
   let userOzoneScale: number | undefined;
   let userOverrides: MutableOverrides = emptyOverrides();
+
+  const FOG_EMISSIVE_UI_SCALE = 0.35;
+
+  function srgbByteToLinear(byte: number): number {
+    const c = Math.max(0, Math.min(1, byte / 255));
+    return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+  }
+
+  function linearToSrgbByte(linear: number): number {
+    const c = Math.max(0, Math.min(1, linear));
+    const s = c <= 0.0031308 ? c * 12.92 : 1.055 * Math.pow(c, 1 / 2.4) - 0.055;
+    return Math.round(Math.max(0, Math.min(1, s)) * 255);
+  }
+
+  function hexToLinearRgb(hex: string): [number, number, number] {
+    const clean = hex.trim().replace(/^#/, "");
+    if (clean.length !== 6) {
+      return [1, 1, 1];
+    }
+    const n = Number.parseInt(clean, 16);
+    if (!Number.isFinite(n)) {
+      return [1, 1, 1];
+    }
+    return [
+      srgbByteToLinear((n >>> 16) & 0xff),
+      srgbByteToLinear((n >>> 8) & 0xff),
+      srgbByteToLinear(n & 0xff)
+    ];
+  }
+
+  function linearRgbToHex(rgb: readonly [number, number, number]): string {
+    const r = linearToSrgbByte(rgb[0]).toString(16).padStart(2, "0");
+    const g = linearToSrgbByte(rgb[1]).toString(16).padStart(2, "0");
+    const b = linearToSrgbByte(rgb[2]).toString(16).padStart(2, "0");
+    return `#${r}${g}${b}`;
+  }
+
+  function syncFogScatteringFromOverrides(): void {
+    const snap = scene.weather.snapshot();
+    const defFog = WEATHER_PRESETS[snap.preset].fog;
+    const fogSnap = scene.volumetrics.heightFog;
+    const visKm =
+      userFogVisKmOverride ??
+      (fogSnap.extinction[0] > 1e-7 ? 3.912 / (fogSnap.extinction[0] * 1000.0) : defFog.visibilityKm);
+    const fc = userFogColorOverride ?? defFog.fogColor;
+    const sigmaT = 3.912 / (Math.max(0.2, visKm) * 1000.0);
+    const sigmaS = sigmaT * 0.96;
+    userOverrides.fog.scattering = [
+      Math.min(sigmaS * Math.max(0, Math.min(1.03, fc[0])), sigmaT * 0.99),
+      Math.min(sigmaS * Math.max(0, Math.min(1.03, fc[1])), sigmaT * 0.99),
+      Math.min(sigmaS * Math.max(0, Math.min(1.03, fc[2])), sigmaT * 0.99)
+    ];
+    userOverrides.fog.extinction = [sigmaT, sigmaT, sigmaT];
+  }
   let dayCycle = false;
   let renderedFrames = 0;
   let gpuErrorCount = 0;
@@ -284,7 +367,23 @@ async function main(): Promise<void> {
     ui.edit("skyLuminanceScale", userOverrides.skyLuminanceScale ?? def.skyLuminanceScale);
 
     // Exponential Height Fog
+    const ext0 = Math.max(fogSnap.extinction[0], 1e-7);
+    const activeFogColor: readonly [number, number, number] = userFogColorOverride ?? [
+      Math.min(1, fogSnap.scattering[0] / (ext0 * 0.96)),
+      Math.min(1, fogSnap.scattering[1] / (ext0 * 0.96)),
+      Math.min(1, fogSnap.scattering[2] / (ext0 * 0.96))
+    ];
     ui.edit("fogEnabled", snap.controls.fogEnabled);
+    ui.edit("fogColor", linearRgbToHex(activeFogColor));
+    ui.edit("fogInscatterColor", linearRgbToHex(fogSnap.inscatterColor));
+    ui.edit(
+      "fogEmissiveColor",
+      linearRgbToHex([
+        fogSnap.emissiveColor[0] / FOG_EMISSIVE_UI_SCALE,
+        fogSnap.emissiveColor[1] / FOG_EMISSIVE_UI_SCALE,
+        fogSnap.emissiveColor[2] / FOG_EMISSIVE_UI_SCALE
+      ])
+    );
     ui.edit("fogVisibilityKm", visKm);
     ui.edit("fogBaseHeight", Number(fogSnap.baseHeight.toFixed(1)));
     ui.edit("fogHeightFalloff", Number(fogSnap.heightFalloff.toFixed(4)));
@@ -292,7 +391,7 @@ async function main(): Promise<void> {
     ui.edit("fogSecondBaseHeight", Number(fogSnap.secondBaseHeight.toFixed(1)));
     ui.edit("fogSecondHeightFalloff", Number(fogSnap.secondHeightFalloff.toFixed(4)));
     ui.edit("fogStartDistance", Number(fogSnap.startDistance.toFixed(1)));
-    ui.edit("fogMaxDistance", Math.round(fogSnap.maxDistance));
+    ui.edit("fogMaxDistance", Number((fogSnap.maxDistance / 1000).toFixed(1)));
     ui.edit("fogMaxOpacity", Number(fogSnap.maxOpacity.toFixed(2)));
     ui.edit("fogPhaseG", Number(fogSnap.g.toFixed(2)));
     ui.edit("fogInscatterExponent", Number(fogSnap.inscatterExponent.toFixed(1)));
@@ -393,6 +492,8 @@ async function main(): Promise<void> {
     const mapping = SHOWCASE_PRESETS.find((m) => m.preset === presetId);
     userOverrides = emptyOverrides();
     userFogLocalLightingOverride = undefined;
+    userFogColorOverride = undefined;
+    userFogVisKmOverride = undefined;
     userRayleighScale = undefined;
     userOzoneScale = undefined;
     if (mapping) {
@@ -633,12 +734,27 @@ async function main(): Promise<void> {
     scene.weather.configure({ fogEnabled: ui.flag("fogEnabled") });
     publishAllOverrides();
   }));
+  ui.onChange("fogColor", guard(() => {
+    userFogColorOverride = hexToLinearRgb(ui.value("fogColor"));
+    syncFogScatteringFromOverrides();
+    publishAllOverrides();
+  }));
+  ui.onChange("fogInscatterColor", guard(() => {
+    userOverrides.fog.inscatterColor = hexToLinearRgb(ui.value("fogInscatterColor"));
+    publishAllOverrides();
+  }));
+  ui.onChange("fogEmissiveColor", guard(() => {
+    const lin = hexToLinearRgb(ui.value("fogEmissiveColor"));
+    userOverrides.fog.emissiveColor = [
+      lin[0] * FOG_EMISSIVE_UI_SCALE,
+      lin[1] * FOG_EMISSIVE_UI_SCALE,
+      lin[2] * FOG_EMISSIVE_UI_SCALE
+    ];
+    publishAllOverrides();
+  }));
   ui.onChange("fogVisibilityKm", guard(() => {
-    const visKm = Math.max(0.2, ui.number("fogVisibilityKm"));
-    const sigmaT = 3.912 / (visKm * 1000.0);
-    const sigmaS = sigmaT * 0.96;
-    userOverrides.fog.scattering = [sigmaS * 0.94, sigmaS * 0.97, sigmaS * 1.03];
-    userOverrides.fog.extinction = [sigmaT, sigmaT, sigmaT];
+    userFogVisKmOverride = Math.max(0.2, ui.number("fogVisibilityKm"));
+    syncFogScatteringFromOverrides();
     publishAllOverrides();
   }));
   const bindFogNum = <K extends keyof HeightFogSettings>(uiKey: string, fogKey: K) => {
@@ -653,7 +769,10 @@ async function main(): Promise<void> {
   bindFogNum("fogSecondBaseHeight", "secondBaseHeight");
   bindFogNum("fogSecondHeightFalloff", "secondHeightFalloff");
   bindFogNum("fogStartDistance", "startDistance");
-  bindFogNum("fogMaxDistance", "maxDistance");
+  ui.onChange("fogMaxDistance", guard(() => {
+    userOverrides.fog.maxDistance = Math.max(500, ui.number("fogMaxDistance") * 1000.0);
+    publishAllOverrides();
+  }));
   bindFogNum("fogMaxOpacity", "maxOpacity");
   bindFogNum("fogPhaseG", "g");
   bindFogNum("fogInscatterExponent", "inscatterExponent");
@@ -923,10 +1042,12 @@ async function main(): Promise<void> {
       if (fov !== undefined) {
         camera.fovDegrees = fov;
       }
-      camera.position.set(position[0], position[1], position[2]);
-      orbit.target.set(target[0], target[1], target[2]);
+      camera.position.set(position[0], Math.max(position[1], MIN_CAMERA_GROUND_Y), position[2]);
+      orbit.target.set(target[0], Math.max(target[1], MIN_CAMERA_GROUND_Y), target[2]);
       camera.update();
+      updateGroundSafeOrbitLimit();
       orbit.update();
+      enforceCameraAboveGround();
     },
     setGroundGridSpacing: (spacingMeters) => {
       setGroundGridSpacing(spacingMeters);
@@ -938,13 +1059,15 @@ async function main(): Promise<void> {
       syncUiFromWeather();
     },
     setFogOverrides: (overrides) => {
-      const { visibilityKm, ...rest } = overrides;
+      const { visibilityKm, fogColor, ...rest } = overrides;
       if (visibilityKm !== undefined) {
-        const visKm = Math.max(0.2, visibilityKm);
-        const sigmaT = 3.912 / (visKm * 1000.0);
-        const sigmaS = sigmaT * 0.96;
-        userOverrides.fog.scattering = [sigmaS * 0.94, sigmaS * 0.97, sigmaS * 1.03];
-        userOverrides.fog.extinction = [sigmaT, sigmaT, sigmaT];
+        userFogVisKmOverride = Math.max(0.2, visibilityKm);
+      }
+      if (fogColor !== undefined) {
+        userFogColorOverride = [...fogColor] as readonly [number, number, number];
+      }
+      if (visibilityKm !== undefined || fogColor !== undefined) {
+        syncFogScatteringFromOverrides();
       }
       if (rest.localLighting !== undefined) {
         userFogLocalLightingOverride = rest.localLighting;
@@ -1184,7 +1307,9 @@ async function main(): Promise<void> {
       if (dayCycle) {
         publishAllOverrides();
       }
+      updateGroundSafeOrbitLimit();
       orbit.update();
+      enforceCameraAboveGround();
 
       try {
         renderer.render(scene, camera, dt);

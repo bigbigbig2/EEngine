@@ -219,6 +219,8 @@ test("SceneVolumetrics validates dual-layer height fog, Froxel tiers, and indepe
     { maxOpacity: -0.1 },
     { inscatterExponent: -1 },
     { inscatterColor: [-0.5, 1, 1] },
+    { emissiveColor: [-0.1, 0, 0] },
+    { emissiveColor: [0, NaN, 0] },
   ]) {
     assert.throws(() => scene.volumetrics.configureHeight(bad), RangeError);
   }
@@ -229,12 +231,14 @@ test("SceneVolumetrics validates dual-layer height fog, Froxel tiers, and indepe
     startDistance: 25,
     maxOpacity: 0.75,
     inscatterColor: [1.0, 0.85, 0.6],
+    emissiveColor: [0.08, 0.12, 0.18],
     inscatterExponent: 6,
     spatialFilter: false,
   });
   assert.equal(scene.volumetrics.heightFog.startDistance, 25);
   assert.equal(scene.volumetrics.heightFog.maxOpacity, 0.75);
   assert.deepEqual(scene.volumetrics.heightFog.inscatterColor, [1.0, 0.85, 0.6]);
+  assert.deepEqual(scene.volumetrics.heightFog.emissiveColor, [0.08, 0.12, 0.18]);
   assert.equal(scene.volumetrics.heightFog.inscatterExponent, 6);
   assert.equal(scene.volumetrics.heightFog.spatialFilter, false);
 
@@ -334,6 +338,7 @@ test("FogView respects exact 3-tier VRAM footprints and guarantees 0 VRAM when d
     lightningFlash: [0, 0, 0],
     skyContribution: 1.0,
     inscatterColor: [1.0, 0.8, 0.5],
+    emissiveColor: [0.1, 0.2, 0.3],
     maxOpacity: 0.65,
     inscatterExponent: 4.0,
     spatialFilterStrength: 1.0,
@@ -346,9 +351,12 @@ test("FogView respects exact 3-tier VRAM footprints and guarantees 0 VRAM when d
   assert.ok(Math.abs(f32[71] - 0.65) < 1e-6);
   assert.equal(f32[72], 4.0);
   assert.equal(f32[73], 1.0);
+  assert.ok(Math.abs(f32[74] - 0.1) < 1e-6);
+  assert.ok(Math.abs(f32[75] - 0.2) < 1e-6);
   assert.equal(f32[76], 4.0);
   assert.equal(f32[77], 5.0);
   assert.equal(f32[78], 6.0);
+  assert.ok(Math.abs(f32[79] - 0.3) < 1e-6);
 
   fogView.destroy();
   shafts.destroy();

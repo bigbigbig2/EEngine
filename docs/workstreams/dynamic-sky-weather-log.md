@@ -351,3 +351,21 @@ verifies:
   - 1920×1080 Headless Chrome 实景复检（高空俯视暴雨/暴风雪 + 平视广场暴雨/暴风雪 4 镜，0 错误，`143–144 FPS`，`precipMiB = 1.45 MiB`）：高空俯视地面圆环 **100% 彻底消失**，平视与俯视 3D 雨丝/雪花均自然融入远景体积雾。
 - **未跑项及原因**：
   - 按 `AGENTS.md` 第 6 条未运行全库测试（`npm test` / `test:node` / `check:unit`）。
+
+### 2026-12-03 · 雾多散射与可配置雾色 + 镜头光晕能量链 + 云底冷蓝/防穿地/去二次吃雾联合精修
+
+- **用户实操反馈与根因**：
+  1. **低能见度浓雾异常暗蓝断层与缺少雾色配置**：`0.4 km` 浓雾下 3D Froxel 存在三处耦合缺陷——Cloud BSM 阴影无浓雾多散射下限导致斜切天空的锐利深蓝暗幕、`self_atten = 0.25` 过度削能且缺少 `SkyView` 地平线融合导致 Froxel 地平线暗蓝带与远景解析雾断裂、以及旧解析雾 `horizon / albedo` 抵消自定义雾色；同时 `sky-weather-showcase` 缺少雾色取色器且 `fogMaxDistance` 滑杆以 `m` 显示 `100000` 被截断为 `1000`。
+  2. **镜头光晕默认不可见**：旧链路直接从 Bloom `CAP = 5.2` 二次 6×6 降采样图取样并扣除 `0.90 * pre` 阈值，再被 `SurfacePresentPass` `bloomWeight = 0.10` 衰减 10×，导致晴空直视太阳时默认光晕完全淹没（实测最大差值不足 1/255）。
+  3. **仰视云底发褐、穿地视角与远云二次吃雾**：地面反射偏高叠加云底环境光偏低使仰视积云底部发暗褐；Orbit 允许穿入单面地面 `y < 0` 下方看到浮空黑底凉亭；`CloudView` 采样 `AerialPerspective` 未应用 A3 `aerial_start_distance_km` 偏移且远云雾积分未按云前缘截断。
+- **改动与关键决策（含否决方案）**：
+  - **雾系统多散射统一与三色可配置体系**（`Scene.ts`、`height_fog.ts`、`volumetric_fog.ts`、`FogView.ts`、`WeatherPresets.ts`、`WeatherController.ts`、`fog-w2.test.mjs`、`sky-weather-showcase/{panel, main}.ts`）：复用 `FOG_UNIFORM_BYTES = 320` 既有 3 个保留浮点槽（`f32[74/75/79]`，零 ABI 增长）打包 UE5 风格 `emissiveColor`，连同 `fogColor`（散射基底色）与 `inscatterColor`（太阳散射晕色）接入 Tweakpane 3 组 `kind: "color"` 取色器，并将 `最远积分距离` 改用 `km`（`0.5–100.0`）；在 `volumetric_fog.ts` 新增 `@binding(13) sky_view_lut` 并将多散射/地平线融合门控在 `ms_enable = smoothstep(0.05, 0.25, sky_weight)`，既消除 `0.4 km` 浓雾暗蓝斜幕与 Froxel/解析雾断层，又完整保留 `skyContribution ≤ 0.05` 单散射 Beer-Lambert 与 BSM 缝隙对比门禁。
+  - **镜头光晕独立高光特征提取与 UE5/Takram 级光学精修**（`BloomPass.ts`）：新增 1/4 屏 `lens_feature`（`THRESHOLD = 3.2`、`CAP = 32.0`）与复用 `downPipeline` 的 1/8 屏柔和散景 `lfFeat2`，彻底与 Bloom `CAP = 5.2` 解耦并对冲 `bloomWeight = 0.10`；关闭状态严守 `0 Pass / 0 B`。**否决首版 1/4 屏 24 步宽步进 6 芒星**（实测 1080p 呈现虚线珠串且 5 重鬼影中有 2 枚放大出屏）：改用 1/4 屏 4 步紧致内核桥接 + 1/8 屏 30 步过采样（`0.62 texel/步`）丝滑外芒、`inv_scale = {-0.76, -1.42, -3.10, +2.08, +0.68}` 全轴 5 重多镀膜光学鬼影及切向平滑虹彩光环弧，完全消除珠串且背光多云/建筑零误触发。
+  - **云底冷银蓝校准、动态防穿地与去远云二次吃雾**（`clouds.ts`、`CloudView.ts`、`EnvironmentResolvePass.ts`、`WeatherPresets.ts`、`sky-weather-showcase/main.ts`）：提升 `ambientGroundMultiplier`（`0.46`）并在 `cloud_sample_ambient_light` 云底段加入能量中性冷蓝偏色 `vec3f(0.88, 0.95, 1.12)`，将 `groundBounceScale` 降至 `0.62`；在 `cloud_planet`、`CloudView` 与 `EnvironmentResolvePass` 对 `world.y` 钳位 `>= 0.0`；`CloudView` 切换至 `atmosphere_aerial_lookup_offset` 严守 A3 零双倍计雾，并在 `EnvironmentResolvePass` 按稠密云前缘距离平滑截断远空高度雾；**否决静态 `orbit.maxPolarAngle = 0.492π`**（首轮实拍暴露其锁死 `camera.y >= target.y` 导致无法低机位仰视天空），改为按目标高度与距离动态计算 `maxPolarAngle` 并钳位 `camera.position.y >= 0.45 m`，兼顾自由大仰角看云与 100% 防穿地。
+- **已跑验证与数据（`.local/validation/dynamic-sky-weather/fog-flare-cloud-polish/`）**：
+  - `npm --prefix engine run typecheck`、`npm --prefix engine run build:test`、`npm --prefix examples run typecheck:sky-weather`、`style-guard`（全部改动文件 0 新增告警）、`node tools/check-docs.mjs` 全绿；
+  - 点名合同单测（6 文件，45/45）：`fog-w2.test.mjs`（含 `emissiveColor` 320 B 零增长断言）、`fog-m4.test.mjs`、`weather-controller-w4.test.mjs`、`weather-m3.test.mjs`、`frame-program.test.mjs`、`physical-environment.test.mjs`；
+  - 串行真 GPU Oracle（4/4 全绿，0 WebGPU 错误）：`volumetric-fog-w2` 13/13 PASS（Balanced Froxel **`0.4736 ms ≤ 1.0 ms`**、LightShafts `0.0772 ms`、4 角 A3 跳变 `≤ 0.00096`）、`volumetric-clouds-w3` PASS（Balanced 云 **`1.3458 ms ≤ 1.8 ms`**、BSM 缝隙对比 **`211.97×`**、HZB 提速 **`19.33×`**、A5 `0 B`）、`fog-m4-renderer` 0 错误、`weather-cycle-w4` PASS（Phase 1 1080p 联合 **`1.7807 ms ≤ 3.0 ms`**、24h 自动曝光与 A5 `0 B` 全绿）；
+  - 1920×1080 Headless Chrome 实景二轮逐帧验收（9 镜，0 控制台/GPU 错误，`143 FPS`）：`0.4 km` 浓雾地平线无缝融合（Froxel ON `[159,127,101]` vs 地面 `[153,117,92]`，多云顶棚下暗蓝斜幕消失）、3 色雾取色器与 `100.0 km` UI 正常生效、晴空太阳默认镜头光晕清晰丝滑无珠串且背光多云零误触发、低机位仰视积云底自然银蓝灰且 `y = -12` 穿地输入被安全钳位在地面之上。
+- **未跑项及原因**：
+  - 按 `AGENTS.md` 第 6 条未运行全库测试（`npm test` / `test:node` / `check:unit`）。
