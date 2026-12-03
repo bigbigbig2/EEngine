@@ -61,13 +61,13 @@ verifies:
 
 | 模块 / Pass（1920×1080 `balanced`） | 稳态 / 静默真 GPU | 激活真 GPU（中位数） | 预算红线 | 激活显存 | 静默 / 关闭显存（A5） |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| **W5-R · `PrecipitationOcclusionMap`**（`512² depth32float` + `512 KiB u16` 打包） | **`0.0000 ms`**（0 Pass） | **`0.0210 ms`**（移动 > 8 m 增量重绘） | `≤ 0.25 ms` | `1.50 MiB` | **`0 B`** |
-| **W5-R · `PrecipitationPass`**（Post-FSR3 `1.0x` 3 层 32k 宽片 AA 玻璃丝雨丝/散景雪花 + 2048 持久溅射 + 64×4 无缝帘 + BSM 阴影 + GPU 烘焙图集） | `0.0000 ms`（0 Pass） | **`0.1844 ms`**（烘焙一次性 `0 ms` 稳态） | `≤ 0.55 ms` | `1.70 MiB`（含 `512 KiB` 图集 + `72 KiB` 溅射池） | **`0 B`** |
+| **W5-R · `PrecipitationOcclusionMap`**（`512² depth32float` + `512 KiB u16` 打包） | **`0.0000 ms`**（0 Pass） | **`0.0218 ms`**（移动 > 8 m 增量重绘） | `≤ 0.25 ms` | `1.50 MiB` | **`0 B`** |
+| **W5-R · `PrecipitationPass`**（Post-FSR3 `1.0x` 纯 3 层 3D 32k 宽片 AA 玻璃丝雨丝/散景雪花 `±31.5 m` + 2048 持久溅射 + BSM 阴影 + GPU 烘焙图集，已移除 2D 圆柱幕帘） | `0.0000 ms`（0 Pass） | **`0.0636 ms`**（烘焙一次性 `0 ms` 稳态） | `≤ 0.55 ms` | `1.45 MiB`（含 `256 KiB` 光学图集 + `72 KiB` 溅射池） | **`0 B`** |
 | **W7-R · `NativeSurface` 地表响应**（0 PSO 膨胀 / `+0` 采样纹理 / 64 B 零 ABI 增长：斑驳湿润 + `0.024` 镜面水洼 + 0-SFU 纤细同心波前涟漪 + 垂直墙柱雨痕 + 3 尺度雪丘/糖霜微粒 + 零自发光纯阳光 1 px 钻石闪点） | **`≤ 0.0000 ms`**（干地早退 `-0.0091 ms`） | 满水洼涟漪 **`+0.1100 ms`** / 粉雪闪点 **`+0.0985 ms`** | 干 `≤ 0.03 ms` / 活 `≤ 0.15 ms` | 复用 W5 遮挡图（`+0 B`） | **`0 B`** |
 | **W6 · `LightningBoltPass`**（Post-FSR3 `1.0x` 分叉电弧 + Reverse-Z 遮挡） | **`0.0000 ms`**（0 Pass） | **`0.0092 ms`**（p95 `0.0102 ms`） | `≤ 0.15 ms` | **`16.1 KiB`**（`16,512 B` < `64 KiB`） | **`0 B`** |
 | **W6 · `GpuRadiometryPass` A7 防黑屏**（复用 `metering.z`，`+0 B` ABI） | `0.0000 ms` 额外开销 | 400 ms 强闪后 1–10 帧曝光跌幅 **`0.00%`**（对照组 **`58.60%`**） | `< 2.0%` | `0 B` | **`0 B`** |
 
-- **全气象联合总账（1920×1080 `balanced` 暴雨雷暴全开峰值，含 `W5-R + W7-R` AAA 重构及镜头/风场/水洼涟漪精修）**：Phase 1 大气/云/雾/光束（含 `64³` 清晰度精修后）+ `W5-R` AAA 降水（`1.70 MiB`）+ `W7-R` AAA 地表响应（`+0 B`）+ `W6` 瞬态云地分叉闪电全栈显存约 `55.6 MiB`（`disableWeatherEffects()` 一键严格归 **`0 B`**），Post-FSR3 全分辨率降水 + 闪电总耗时 **`0.1952 ms`**（裕量 `> 2.8×`），W7-R 零 PSO 膨胀且 `sky-weather-showcase` 1080p 实景稳锁 **60 FPS**、0 WebGPU 错误（完整 JSON 与 1080p 静态/Orbit 拖拽/水洼特写对照图落盘 `.local/validation/dynamic-sky-weather/{w5-r-w7-r, w5-r-w7-r-orbit-fix}/`）。
+- **全气象联合总账（1920×1080 `balanced` 暴雨雷暴全开峰值，含 `W5-R + W7-R` AAA 重构、UE5 对标精修与移除 2D 圆柱幕帘后）**：Phase 1 大气/云/雾/光束（含 `64³` 清晰度精修后）+ `W5-R` AAA 降水（`1.45 MiB`）+ `W7-R` AAA 地表响应（`+0 B`）+ `W6` 瞬态云地分叉闪电全栈显存约 `55.3 MiB`（`disableWeatherEffects()` 一键严格归 **`0 B`**），Post-FSR3 全分辨率降水 + 闪电总耗时 **`0.0728 ms`**（裕量 `> 7.5×`），W7-R 零 PSO 膨胀且 `sky-weather-showcase` 1080p 实景稳跑 **143–144 FPS**、0 WebGPU 错误（完整 JSON 与 1080p 高空俯视/平视对照图落盘 `.local/validation/dynamic-sky-weather/{w5-r-w7-r, ue5-parity-after, w5-r-no-curtain}/`）。
 
 ---
 

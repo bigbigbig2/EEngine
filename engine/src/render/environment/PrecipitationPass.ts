@@ -4,13 +4,13 @@
  * - Runs AFTER NativeTAA / FSR3 reconstruction and BEFORE BloomPass, drawing in-place onto
  *   `reconstructedRadiance` at 1.0x output resolution (`loadOp: "load", storeOp: "store"`).
  * - Eliminates 0.7x FSR3/TAA motion-vector smear and black trails with 0 extra full-res copies.
- * - Pass 5A (`Precipitation/Simulate`): toroidal camera-following 36m x 22m x 36m GPU particle box
- *   (16k / 32k / 64k), World GlobalWindField advection + curl snow swirl, PrecipitationOcclusionMap
- *   indoor roof culling (0% indoor survival) + ground/roof splash trigger, frustum culling, and
- *   workgroup-aggregated GPU stream compaction into DrawIndirectArgs.
- * - Pass 5B (`Precipitation/Render`): 2-layer wind-slanted far rain/snow curtains + velocity-aligned
- *   rain streaks / rotating snowflakes / splashes with 2x2 conservative Reverse-Z soft depth occlusion
- *   and physical sun/moon + sky ambient + up to 4 nearest local lights.
+ * - Pass 5A (`Precipitation/Simulate`): 3-tier nested camera-following toroidal GPU particle box
+ *   (16k / 32k / 64k, Near 9.5m / Mid 16m / Far 31.5m), World GlobalWindField advection + curl snow
+ *   swirl, PrecipitationOcclusionMap indoor roof culling (0% indoor survival) + ground/roof splash
+ *   trigger, frustum culling, and workgroup-aggregated GPU stream compaction into DrawIndirectArgs.
+ * - Pass 5B (`Precipitation/Render`): velocity-aligned Garg-Nayar rain streaks, rotating bokeh
+ *   snowflakes, and persistent splashes with 2x2 conservative Reverse-Z soft depth occlusion and
+ *   physical sun/moon + sky ambient + Cloud BSM + up to 4 nearest local lights.
  * - Strict Anchor A5: 0 passes and strictly 0 B VRAM allocated when precipitation is inactive.
  */
 import type { PerspectiveCamera } from "../../camera/PerspectiveCamera.js";
@@ -28,7 +28,6 @@ import {
   PRECIPITATION_BOX_HALF_Y_M,
   PRECIPITATION_BOX_HALF_Z_M,
   PRECIPITATION_COUNTERS_BYTES,
-  PRECIPITATION_CURTAIN_VERTS,
   PRECIPITATION_MAX_LOCAL_LIGHTS,
   PRECIPITATION_MAX_SPLASHES,
   PRECIPITATION_QUALITY_SPECS,
@@ -87,7 +86,6 @@ export interface PrecipitationFrame {
   readonly intensity: number;
   readonly maxParticles: number;
   readonly activeCount: number;
-  readonly curtainLayers: 1 | 2;
   readonly bytes: number;
   readonly wind: GlobalWindField | null;
   readonly occlusion: PrecipitationOcclusionFrame | null;
@@ -106,10 +104,7 @@ interface PrecipitationGpuPool {
   readonly renderUniformBuffer: GPUBuffer;
   readonly opticalAtlasTex: GPUTexture;
   readonly opticalAtlasView: GPUTextureView;
-  readonly curtainSheetTex: GPUTexture;
-  readonly curtainSheetView: GPUTextureView;
   readonly atlasSampler: GPUSampler;
-  readonly curtainSampler: GPUSampler;
   readonly fallbackOcclusionTex: GPUTexture;
   readonly fallbackOcclusionView: GPUTextureView;
   readonly fallbackSurfaceWeatherBuffer: GPUBuffer;
@@ -134,7 +129,6 @@ interface SharedPrecipitationPipelines {
   readonly splashUpdatePipeline: PreparedComputePipeline;
   readonly particlePipeline: PreparedRenderPipeline;
   readonly splashPipeline: PreparedRenderPipeline;
-  readonly curtainPipeline: PreparedRenderPipeline;
 }
 
 const pipelineCache = new WeakMap<GPUDevice, SharedPrecipitationPipelines>();
@@ -150,11 +144,6 @@ function obtainPipelines(device: GPUDevice): SharedPrecipitationPipelines {
     entries: [
       {
         binding: 0,
-        visibility: GPUShaderStage.COMPUTE,
-        storageTexture: { access: "write-only", format: "rgba8unorm", viewDimension: "2d" },
-      },
-      {
-        binding: 1,
         visibility: GPUShaderStage.COMPUTE,
         storageTexture: { access: "write-only", format: "rgba8unorm", viewDimension: "2d" },
       },
@@ -237,7 +226,7 @@ function obtainPipelines(device: GPUDevice): SharedPrecipitationPipelines {
       },
       {
         binding: 1,
-        visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+        visibility: GPUShaderStage.VERTEX,
         buffer: { type: "uniform", minBindingSize: SURFACE_WEATHER_UNIFORM_BYTES },
       },
       {
@@ -257,7 +246,7 @@ function obtainPipelines(device: GPUDevice): SharedPrecipitationPipelines {
       },
       {
         binding: 5,
-        visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+        visibility: GPUShaderStage.VERTEX,
         texture: { sampleType: "depth", viewDimension: "2d" },
       },
       {
@@ -283,25 +272,15 @@ function obtainPipelines(device: GPUDevice): SharedPrecipitationPipelines {
       {
         binding: 10,
         visibility: GPUShaderStage.FRAGMENT,
-        texture: { sampleType: "float", viewDimension: "2d" },
+        sampler: { type: "filtering" },
       },
       {
         binding: 11,
-        visibility: GPUShaderStage.FRAGMENT,
-        sampler: { type: "filtering" },
-      },
-      {
-        binding: 12,
-        visibility: GPUShaderStage.FRAGMENT,
-        sampler: { type: "filtering" },
-      },
-      {
-        binding: 13,
         visibility: GPUShaderStage.VERTEX,
         buffer: { type: "uniform", minBindingSize: CLOUD_PARAMETERS_BYTES },
       },
       {
-        binding: 14,
+        binding: 12,
         visibility: GPUShaderStage.VERTEX,
         texture: { sampleType: "unfilterable-float", viewDimension: "2d-array" },
       },
@@ -368,18 +347,6 @@ function obtainPipelines(device: GPUDevice): SharedPrecipitationPipelines {
     primitive: { topology: "triangle-list", cullMode: "none" },
   });
 
-  const curtainPipeline = new PreparedRenderPipeline(device, {
-    label: "Precipitation/FarCurtains",
-    layout: renderPipelineLayout,
-    vertex: { module: renderModule, entryPoint: "vs_curtain" },
-    fragment: {
-      module: renderModule,
-      entryPoint: "fs_curtain",
-      targets: [{ format: "rgba16float", blend: premultipliedBlend }],
-    },
-    primitive: { topology: "triangle-list", cullMode: "none" },
-  });
-
   const created: SharedPrecipitationPipelines = {
     bakeLayout,
     simLayout,
@@ -389,7 +356,6 @@ function obtainPipelines(device: GPUDevice): SharedPrecipitationPipelines {
     splashUpdatePipeline,
     particlePipeline,
     splashPipeline,
-    curtainPipeline,
   };
   pipelineCache.set(device, created);
   return created;
@@ -480,7 +446,6 @@ export class PrecipitationPass {
       this.pipelines.splashUpdatePipeline.prepare(),
       this.pipelines.particlePipeline.prepare(),
       this.pipelines.splashPipeline.prepare(),
-      this.pipelines.curtainPipeline.prepare(),
     ]);
   }
 
@@ -499,7 +464,6 @@ export class PrecipitationPass {
 
     const poolReallocated = this.ensurePool(command, input.quality);
     const pool = this.pool!;
-    const spec = PRECIPITATION_QUALITY_SPECS[pool.quality];
     const intensity = clamp(input.intensity, 0, 1);
     const dropletSize = clamp(input.dropletSize, 0.4, 2.5);
     const streakLength = clamp(input.streakLength, 0.4, 2.5);
@@ -670,7 +634,7 @@ export class PrecipitationPass {
     rf[40] = lightColor[0];
     rf[41] = lightColor[1];
     rf[42] = lightColor[2];
-    rf[43] = spec.curtainLayers;
+    rf[43] = 0.0;
 
     rf[44] = skyAmbient[0];
     rf[45] = skyAmbient[1];
@@ -699,7 +663,6 @@ export class PrecipitationPass {
       intensity,
       maxParticles: pool.maxParticles,
       activeCount,
-      curtainLayers: spec.curtainLayers,
       bytes: pool.bytes,
       wind: input.wind,
       occlusion: input.occlusion,
@@ -728,17 +691,13 @@ export class PrecipitationPass {
     const splashUpdatePipe = pipelines.splashUpdatePipeline.requirePrepared();
     const particlePipe = pipelines.particlePipeline.requirePrepared();
     const splashPipe = pipelines.splashPipeline.requirePrepared();
-    const curtainPipe = pipelines.curtainPipeline.requirePrepared();
 
     // Pass 5.0 (one-time lazy bake on pool allocation; 0.00 ms steady-state)
     if (!pool.atlasBaked) {
       const bakeGroup = this.device.createBindGroup({
         label: "Precipitation/BakeAtlas group",
         layout: pipelines.bakeLayout,
-        entries: [
-          { binding: 0, resource: pool.opticalAtlasView },
-          { binding: 1, resource: pool.curtainSheetView },
-        ],
+        entries: [{ binding: 0, resource: pool.opticalAtlasView }],
       });
       const bakePass = beginNativeComputePass(command, 329, { label: "Precipitation/BakeAtlas" });
       bakePass.setPipeline(bakePipe);
@@ -818,11 +777,9 @@ export class PrecipitationPass {
         { binding: 7, resource: { buffer: pool.splashesBuffer } },
         { binding: 8, resource: { buffer: pool.visibleSplashIndicesBuffer } },
         { binding: 9, resource: pool.opticalAtlasView },
-        { binding: 10, resource: pool.curtainSheetView },
-        { binding: 11, resource: pool.atlasSampler },
-        { binding: 12, resource: pool.curtainSampler },
-        { binding: 13, resource: { buffer: cloudParamsBuf } },
-        { binding: 14, resource: cloudBsmView },
+        { binding: 10, resource: pool.atlasSampler },
+        { binding: 11, resource: { buffer: cloudParamsBuf } },
+        { binding: 12, resource: cloudBsmView },
       ],
     });
 
@@ -837,17 +794,12 @@ export class PrecipitationPass {
       ],
     });
 
-    // Draw 1: High-tessellation (64x4) wind-sheared far rain/snow curtains
-    renderPass.setPipeline(curtainPipe);
-    renderPass.setBindGroup(0, renderGroup);
-    renderPass.draw(PRECIPITATION_CURTAIN_VERTS, 1, 0, 0);
-
-    // Draw 2: Wide-quad analytical AA Garg-Nayar rain streaks & organic bokeh snowflakes
+    // Draw 1: Wide-quad analytical AA Garg-Nayar rain streaks & organic bokeh snowflakes
     renderPass.setPipeline(particlePipe);
     renderPass.setBindGroup(0, renderGroup);
     renderPass.drawIndirect(pool.countersBuffer, 0);
 
-    // Draw 3: Decoupled persistent Edgerton water-crown ground & roof splashes
+    // Draw 2: Decoupled persistent Edgerton water-crown ground & roof splashes
     renderPass.setPipeline(splashPipe);
     renderPass.setBindGroup(0, renderGroup);
     renderPass.drawIndirect(pool.splashCtrlBuffer, 0);
@@ -959,26 +911,12 @@ export class PrecipitationPass {
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING,
     });
     const opticalAtlasView = opticalAtlasTex.createView({ dimension: "2d" });
-    const curtainSheetTex = this.device.createTexture({
-      label: "Precipitation/CurtainSheet 256x256",
-      size: [PRECIPITATION_ATLAS_SIZE, PRECIPITATION_ATLAS_SIZE, 1],
-      format: "rgba8unorm",
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING,
-    });
-    const curtainSheetView = curtainSheetTex.createView({ dimension: "2d" });
     const atlasSampler = this.device.createSampler({
       label: "Precipitation/AtlasSampler",
       minFilter: "linear",
       magFilter: "linear",
       addressModeU: "clamp-to-edge",
       addressModeV: "clamp-to-edge",
-    });
-    const curtainSampler = this.device.createSampler({
-      label: "Precipitation/CurtainSampler",
-      minFilter: "linear",
-      magFilter: "linear",
-      addressModeU: "repeat",
-      addressModeV: "repeat",
     });
 
     const fallbackOcclusionTex = this.device.createTexture({
@@ -1034,7 +972,7 @@ export class PrecipitationPass {
       PRECIPITATION_SPLASH_CTRL_BYTES +
       PRECIPITATION_SIM_UNIFORM_BYTES +
       PRECIPITATION_RENDER_UNIFORM_BYTES +
-      ATLAS_TEX_BYTES * 2;
+      ATLAS_TEX_BYTES;
 
     const handles: ResourceHandle[] = [];
     if (this.accounting) {
@@ -1063,10 +1001,10 @@ export class PrecipitationPass {
         ),
         this.accounting.created(
           {
-            owner: "Precipitation/opticalAtlases",
+            owner: "Precipitation/opticalAtlas",
             kind: "texture",
             category: "work-cache",
-            bytes: ATLAS_TEX_BYTES * 2,
+            bytes: ATLAS_TEX_BYTES,
           },
           opticalAtlasTex
         )
@@ -1086,10 +1024,7 @@ export class PrecipitationPass {
       renderUniformBuffer,
       opticalAtlasTex,
       opticalAtlasView,
-      curtainSheetTex,
-      curtainSheetView,
       atlasSampler,
-      curtainSampler,
       fallbackOcclusionTex,
       fallbackOcclusionView,
       fallbackSurfaceWeatherBuffer,
@@ -1121,7 +1056,6 @@ export class PrecipitationPass {
     pool.simUniformBuffer.destroy();
     pool.renderUniformBuffer.destroy();
     pool.opticalAtlasTex.destroy();
-    pool.curtainSheetTex.destroy();
     pool.fallbackOcclusionTex.destroy();
     pool.fallbackSurfaceWeatherBuffer.destroy();
     pool.fallbackWindBuffer.destroy();

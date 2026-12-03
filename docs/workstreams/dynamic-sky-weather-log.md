@@ -335,3 +335,19 @@ verifies:
   - 1920×1080 全四维 7 镜 + 5 张 2× 裁切图（`.local/validation/dynamic-sky-weather/ue5-parity-after/`，0 错误）逐帧复检达标。
 - **未跑项及原因**：
   - 按 `AGENTS.md` 第 6 条未运行全库测试（`npm test` / `test:node` / `check:unit`）。
+
+### 2026-12-03 · 彻底移除垂直圆柱雨/雪帘（消除高空俯视地面圆环与 65% 全屏过绘）
+
+- **用户实操反馈与架构决策**：
+  - 用户高空俯视暴雨截图暴露 28 m 半径垂直圆柱雨/雪帘（`vs_curtain` / `fs_curtain`）在大平面地面上切割出明显圆形暗色交界环，且在雨雪两种模式下均带来 2D 纸片幕布感；由于引擎已拥有 3 层嵌套 16k/32k/64k 真 3D GPU 粒子及 `W2-R` 3D Froxel 体积雾 + 双层解析高度雾，按用户确认**彻底删除圆柱幕帘子系统**，不保留任何开关或冗余桥接。
+- **改动**：
+  - `engine/src/shaders/atmosphere/precipitation.ts`：删除 `PRECIPITATION_CURTAIN_*`、`curtainLayers`、`curtain_sheet_out`、`bake_periodic_value_noise`、`curtain_sheet`/`curtain_sampler`、`precip_soft_depth_occlusion_1tap`、`CurtainVertexOut`/`vs_curtain`/`fs_curtain`；压缩 `Render` 绑定至 `0..12`（`atlas_sampler` 迁至 `10`、`cloudBindingsWgsl(0, 11, true)` 迁至 `11/12`）；将 3 层 3D 粒子分配调优为 `30% / 40% / 30%`（Near `±9.5×7×9.5 m`、Mid `±16×10.5×16 m`、Far **`±31.5×17×31.5 m`**，`far_start=22 m / far_end=31.5 m`），严格保持在 `80 m` 遮挡图 `40 m - 8 m = 32 m` 移动重绘安全半径内。
+  - `engine/src/render/environment/PrecipitationPass.ts`：移除 `curtainSheetTex`/`View`、`curtainSampler`、`curtainPipeline` 与 Draw 1，压缩 `bakeLayout`（仅绑定 `0`）与 `renderLayout`（`0..12`，并将 `surface_weather` 与 `occlusion_depth` 紧缩为 `VERTEX` 阶段），显存账本由 `1.70 MiB` 降至 **`1.45 MiB`**（净省 `256 KiB`）。
+  - 同步更新 `engine/tests/contract/precipitation-w5.test.mjs`、`engine/tests/oracle/precipitation-w5-gpu.mjs` 注释及设计/性能文档。
+- **已跑验证与数据（`.local/validation/dynamic-sky-weather/w5-r-no-curtain/`）**：
+  - `npm --prefix engine run typecheck`、`npm --prefix engine run build:test`、`npm --prefix examples run typecheck:sky-weather`、`style-guard`（2 文件 0 告警）、`node tools/check-docs.mjs`（0 错）全绿；
+  - 点名合同单测（2 文件，10/10）：`precipitation-w5.test.mjs`、`surface-weather-w7.test.mjs`；
+  - 串行真 GPU Oracle `precipitation-w5` 全绿（0 WebGPU 错误）：1080p `balanced` 32k 帧时由 `0.1844 ms` 骤降至 **`0.0636 ms`**（提速 **2.9×**，裕量 `8.6×`）、增量遮挡 `0.0218 ms`、Mesh 凉亭 + Sponza VG 室内穿透 **`0.00%`**、`369` 持久溅射、102 m 移动 12 次重绘、`rainDiffPixels = 5185`、A5 严格 **`0 B`**；
+  - 1920×1080 Headless Chrome 实景复检（高空俯视暴雨/暴风雪 + 平视广场暴雨/暴风雪 4 镜，0 错误，`143–144 FPS`，`precipMiB = 1.45 MiB`）：高空俯视地面圆环 **100% 彻底消失**，平视与俯视 3D 雨丝/雪花均自然融入远景体积雾。
+- **未跑项及原因**：
+  - 按 `AGENTS.md` 第 6 条未运行全库测试（`npm test` / `test:node` / `check:unit`）。
