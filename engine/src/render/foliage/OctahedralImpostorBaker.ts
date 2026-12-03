@@ -34,6 +34,36 @@ export interface BakeOctahedralImpostorOptions {
   readonly depthScale?: number;
 }
 
+export interface PrebakedOctahedralImpostorLayer {
+  readonly center: readonly [number, number, number];
+  readonly radius: number;
+  readonly alphaCutoff: number;
+  readonly subsurfaceColor: readonly [number, number, number];
+  readonly subsurfaceWeight: number;
+  readonly subsurfacePower: number;
+  readonly subsurfaceThickness: number;
+  readonly depthScale: number;
+  /** Pre-dilated mip-0 RGBA8 bytes (`atlasSize * atlasSize * 4`) for albedo+alpha. */
+  readonly albedoAlphaMip0: Uint8Array;
+  /** Pre-dilated mip-0 RGBA8 bytes (`atlasSize * atlasSize * 4`) for normal+depth. */
+  readonly normalDepthMip0: Uint8Array;
+  /** Pre-dilated mip-0 RGBA8 bytes (`atlasSize * atlasSize * 4`) for ORM+SSS. */
+  readonly ormSssMip0: Uint8Array;
+}
+
+export interface PrebakedOctahedralImpostorBundle {
+  readonly gridSize: number;
+  readonly cellSize: number;
+  readonly layers: readonly PrebakedOctahedralImpostorLayer[];
+}
+
+export interface OctahedralImpostorMip0Readback {
+  readonly atlasSize: number;
+  readonly albedoAlphaMip0: Uint8Array;
+  readonly normalDepthMip0: Uint8Array;
+  readonly ormSssMip0: Uint8Array;
+}
+
 const BAKE_UNIFORM_BYTES = 176;
 const IDENTITY_MAT4 = new Float32Array([
   1, 0, 0, 0,
@@ -925,4 +955,290 @@ export function bakeOctahedralImpostor(
   }
 
   return finalHandle;
+}
+
+/**
+ * Uploads offline pre-baked (and pre-dilated) mip-0 octahedral impostor layers directly
+ * into `graphics.impostorAtlas` and generates cell-clamped AlphaCoverage mipmaps on GPU
+ * in a single submission (~2 ms for 46 layers), skipping runtime mesh rasterization and dilation.
+ */
+export function uploadPrebakedOctahedralImpostors(
+  graphics: GraphicsContext,
+  bundle: PrebakedOctahedralImpostorBundle
+): readonly OctahedralImpostorHandle[] {
+  const { gridSize, cellSize, layers } = bundle;
+  if (layers.length === 0) {
+    return [];
+  }
+  const device = graphics.device;
+  const atlas = graphics.impostorAtlas;
+  const atlasSize = gridSize * cellSize;
+  const expectedBytes = atlasSize * atlasSize * 4;
+  const baseLayer = atlas.layerCount;
+  const targetAtlas = atlas.ensureLayerCapacity(baseLayer + layers.length, gridSize, cellSize);
+  const mipCount = targetAtlas.mipCount;
+
+  const handles: OctahedralImpostorHandle[] = [];
+  for (const entry of layers) {
+    if (
+      entry.albedoAlphaMip0.byteLength !== expectedBytes ||
+      entry.normalDepthMip0.byteLength !== expectedBytes ||
+      entry.ormSssMip0.byteLength !== expectedBytes
+    ) {
+      throw new RangeError(
+        `Prebaked impostor mip-0 planes must each be ${expectedBytes} bytes (${atlasSize}x${atlasSize} RGBA8)`
+      );
+    }
+    const handle = atlas.registerLayer({
+      gridSize,
+      cellSize,
+      mipCount,
+      center: entry.center,
+      radius: entry.radius,
+      alphaCutoff: entry.alphaCutoff,
+      subsurfaceColor: entry.subsurfaceColor,
+      subsurfaceWeight: entry.subsurfaceWeight,
+      subsurfacePower: entry.subsurfacePower,
+      subsurfaceThickness: entry.subsurfaceThickness,
+      depthScale: entry.depthScale
+    });
+    handles.push(handle);
+  }
+
+  const tempBuffers: GPUBuffer[] = [];
+  const tempTextures: GPUTexture[] = [];
+  const makeTemp2d = (label: string, size: number, usage: GPUTextureUsageFlags): GPUTexture => {
+    const tex = device.createTexture({
+      label,
+      size: [size, size, 1],
+      format: "rgba8unorm",
+      usage
+    });
+    tempTextures.push(tex);
+    return tex;
+  };
+
+  let mipPipeline: GPUComputePipeline | undefined;
+  let mipLayout: GPUBindGroupLayout | undefined;
+  const mipUbos: GPUBuffer[] = [];
+  if (mipCount > 1) {
+    const mipModule = device.createShaderModule({
+      label: "OctahedralImpostorBaker/prebakedMipShader",
+      code: IMPOSTOR_MIP_WGSL
+    });
+    mipPipeline = device.createComputePipeline({
+      label: "OctahedralImpostorBaker/prebakedMipPipe",
+      layout: "auto",
+      compute: { module: mipModule, entryPoint: "main" }
+    });
+    mipLayout = mipPipeline.getBindGroupLayout(0);
+    let srcDim = atlasSize;
+    let dstCell = cellSize;
+    for (let mip = 1; mip < mipCount; mip++) {
+      const dstDim = srcDim >> 1;
+      dstCell = dstCell >> 1;
+      const ubo = device.createBuffer({
+        label: `OctahedralImpostorBaker/prebakedMipUbo-${mip}`,
+        size: 16,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+      });
+      device.queue.writeBuffer(ubo, 0, new Uint32Array([dstDim, dstCell, srcDim, 0]));
+      tempBuffers.push(ubo);
+      mipUbos.push(ubo);
+      srcDim = dstDim;
+    }
+  }
+
+  const computeUsage =
+    GPUTextureUsage.TEXTURE_BINDING |
+    GPUTextureUsage.STORAGE_BINDING |
+    GPUTextureUsage.COPY_SRC;
+  const mip0Usage = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST;
+  const src0Alb = mipCount > 1 ? makeTemp2d("OctahedralImpostorBaker/prebakedSrc0Alb", atlasSize, mip0Usage) : undefined;
+  const src0Nd = mipCount > 1 ? makeTemp2d("OctahedralImpostorBaker/prebakedSrc0Nd", atlasSize, mip0Usage) : undefined;
+  const src0Orm = mipCount > 1 ? makeTemp2d("OctahedralImpostorBaker/prebakedSrc0Orm", atlasSize, mip0Usage) : undefined;
+  const mipChainTargets: { alb: GPUTexture; nd: GPUTexture; orm: GPUTexture; dim: number }[] = [];
+  if (mipCount > 1) {
+    let dim = atlasSize;
+    for (let mip = 1; mip < mipCount; mip++) {
+      dim = dim >> 1;
+      mipChainTargets.push({
+        alb: makeTemp2d(`OctahedralImpostorBaker/prebakedDstAlb-${mip}`, dim, computeUsage),
+        nd: makeTemp2d(`OctahedralImpostorBaker/prebakedDstNd-${mip}`, dim, computeUsage),
+        orm: makeTemp2d(`OctahedralImpostorBaker/prebakedDstOrm-${mip}`, dim, computeUsage),
+        dim
+      });
+    }
+  }
+
+  const encoder = device.createCommandEncoder({
+    label: `OctahedralImpostorBaker/uploadPrebaked-${layers.length}`
+  });
+
+  for (let i = 0; i < layers.length; i++) {
+    const entry = layers[i]!;
+    const layerIndex = handles[i]!.layerIndex;
+    const dstOrigin = [0, 0, layerIndex] as const;
+
+    // Upload mip-0 directly into atlas array layer (queue writes execute before submit).
+    device.queue.writeTexture(
+      { texture: targetAtlas.albedoAlpha, mipLevel: 0, origin: dstOrigin },
+      entry.albedoAlphaMip0.buffer as ArrayBuffer,
+      { offset: entry.albedoAlphaMip0.byteOffset, bytesPerRow: atlasSize * 4, rowsPerImage: atlasSize },
+      [atlasSize, atlasSize, 1]
+    );
+    device.queue.writeTexture(
+      { texture: targetAtlas.normalDepth, mipLevel: 0, origin: dstOrigin },
+      entry.normalDepthMip0.buffer as ArrayBuffer,
+      { offset: entry.normalDepthMip0.byteOffset, bytesPerRow: atlasSize * 4, rowsPerImage: atlasSize },
+      [atlasSize, atlasSize, 1]
+    );
+    device.queue.writeTexture(
+      { texture: targetAtlas.ormSss, mipLevel: 0, origin: dstOrigin },
+      entry.ormSssMip0.buffer as ArrayBuffer,
+      { offset: entry.ormSssMip0.byteOffset, bytesPerRow: atlasSize * 4, rowsPerImage: atlasSize },
+      [atlasSize, atlasSize, 1]
+    );
+
+    if (mipCount > 1 && mipPipeline && mipLayout && src0Alb && src0Nd && src0Orm) {
+      // Reuse one 2D scratch triplet across all layers in command-buffer submission order.
+      encoder.copyTextureToTexture(
+        { texture: targetAtlas.albedoAlpha, mipLevel: 0, origin: dstOrigin },
+        { texture: src0Alb },
+        [atlasSize, atlasSize, 1]
+      );
+      encoder.copyTextureToTexture(
+        { texture: targetAtlas.normalDepth, mipLevel: 0, origin: dstOrigin },
+        { texture: src0Nd },
+        [atlasSize, atlasSize, 1]
+      );
+      encoder.copyTextureToTexture(
+        { texture: targetAtlas.ormSss, mipLevel: 0, origin: dstOrigin },
+        { texture: src0Orm },
+        [atlasSize, atlasSize, 1]
+      );
+
+      let curAlb = src0Alb;
+      let curNd = src0Nd;
+      let curOrm = src0Orm;
+      for (let m = 0; m < mipChainTargets.length; m++) {
+        const dst = mipChainTargets[m]!;
+        const mipLevel = m + 1;
+        const bg = device.createBindGroup({
+          layout: mipLayout,
+          entries: [
+            { binding: 0, resource: { buffer: mipUbos[m]! } },
+            { binding: 1, resource: curAlb.createView() },
+            { binding: 2, resource: curNd.createView() },
+            { binding: 3, resource: curOrm.createView() },
+            { binding: 4, resource: dst.alb.createView() },
+            { binding: 5, resource: dst.nd.createView() },
+            { binding: 6, resource: dst.orm.createView() }
+          ]
+        });
+        const cp = encoder.beginComputePass({ label: `OctahedralImpostorBaker/prebakedMip-${i}-${mipLevel}` });
+        cp.setPipeline(mipPipeline);
+        cp.setBindGroup(0, bg);
+        const wg = Math.max(1, Math.ceil(dst.dim / 8));
+        cp.dispatchWorkgroups(wg, wg, 1);
+        cp.end();
+
+        encoder.copyTextureToTexture(
+          { texture: dst.alb },
+          { texture: targetAtlas.albedoAlpha, mipLevel, origin: dstOrigin },
+          [dst.dim, dst.dim, 1]
+        );
+        encoder.copyTextureToTexture(
+          { texture: dst.nd },
+          { texture: targetAtlas.normalDepth, mipLevel, origin: dstOrigin },
+          [dst.dim, dst.dim, 1]
+        );
+        encoder.copyTextureToTexture(
+          { texture: dst.orm },
+          { texture: targetAtlas.ormSss, mipLevel, origin: dstOrigin },
+          [dst.dim, dst.dim, 1]
+        );
+        curAlb = dst.alb;
+        curNd = dst.nd;
+        curOrm = dst.orm;
+      }
+    }
+  }
+
+  device.queue.submit([encoder.finish()]);
+
+  const cleanup = () => {
+    for (const buf of tempBuffers) buf.destroy();
+    for (const tex of tempTextures) tex.destroy();
+  };
+  if (typeof device.queue.onSubmittedWorkDone === "function") {
+    void device.queue.onSubmittedWorkDone().finally(cleanup);
+  } else {
+    cleanup();
+  }
+
+  return handles;
+}
+
+/**
+ * Offline tooling helper: reads back mip-0 RGBA8 bytes of a baked layer from `graphics.impostorAtlas`
+ * so an offline prepare script can persist the exact GPU-baked & dilated atlas planes.
+ */
+export async function readbackOctahedralImpostorMip0(
+  graphics: GraphicsContext,
+  handle: OctahedralImpostorHandle
+): Promise<OctahedralImpostorMip0Readback> {
+  const backing = graphics.impostorAtlas.getBackingTextures();
+  if (!backing) {
+    throw new Error("OctahedralImpostorAtlas has no allocated layers");
+  }
+  const device = graphics.device;
+  const dim = backing.atlasSize;
+  const bytesPerRow = alignUp(dim * 4, 256);
+  const planeBytes = bytesPerRow * dim;
+  const staging = device.createBuffer({
+    label: `OctahedralImpostorBaker/readback-${handle.layerIndex}`,
+    size: planeBytes * 3,
+    usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
+  });
+  try {
+    const enc = device.createCommandEncoder({ label: "OctahedralImpostorBaker/readback" });
+    const origin = [0, 0, handle.layerIndex] as const;
+    enc.copyTextureToBuffer(
+      { texture: backing.albedoAlpha, mipLevel: 0, origin },
+      { buffer: staging, offset: 0, bytesPerRow, rowsPerImage: dim },
+      [dim, dim, 1]
+    );
+    enc.copyTextureToBuffer(
+      { texture: backing.normalDepth, mipLevel: 0, origin },
+      { buffer: staging, offset: planeBytes, bytesPerRow, rowsPerImage: dim },
+      [dim, dim, 1]
+    );
+    enc.copyTextureToBuffer(
+      { texture: backing.ormSss, mipLevel: 0, origin },
+      { buffer: staging, offset: planeBytes * 2, bytesPerRow, rowsPerImage: dim },
+      [dim, dim, 1]
+    );
+    device.queue.submit([enc.finish()]);
+    await staging.mapAsync(GPUMapMode.READ);
+    const mapped = new Uint8Array(staging.getMappedRange());
+    const unpack = (base: number): Uint8Array => {
+      const out = new Uint8Array(dim * dim * 4);
+      const rowBytes = dim * 4;
+      for (let y = 0; y < dim; y++) {
+        out.set(mapped.subarray(base + y * bytesPerRow, base + y * bytesPerRow + rowBytes), y * rowBytes);
+      }
+      return out;
+    };
+    const result: OctahedralImpostorMip0Readback = {
+      atlasSize: dim,
+      albedoAlphaMip0: unpack(0),
+      normalDepthMip0: unpack(planeBytes),
+      ormSssMip0: unpack(planeBytes * 2)
+    };
+    staging.unmap();
+    return result;
+  } finally {
+    staging.destroy();
+  }
 }

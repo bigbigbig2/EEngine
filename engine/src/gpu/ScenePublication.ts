@@ -885,14 +885,17 @@ export class ScenePublication {
           node.forEachPrimitive((geometry, material, transform, _nodeId, id, flags) => {
             const primitiveContent = node._primitiveRenderContent(id, material);
             retain(primitiveContent);
+            const defPrim = node.definition.primitives[id]!;
+            const impostorLayer = defPrim.impostorLayer;
             primitives.push({
               id,
               geometry,
               material,
               transform: transform.slice(),
-              flags,
+              flags: flags | (impostorLayer !== undefined ? GPU_INSTANCE_FLAGS.HasImpostor : 0),
               content: primitiveContent,
-              boundsSphere: node.definition.primitives[id]!.boundsSphere,
+              boundsSphere: defPrim.boundsSphere,
+              ...(impostorLayer !== undefined ? { impostorLayer } : {}),
             });
           });
           nodes.set(node, { key, content, primitives });
@@ -987,23 +990,29 @@ export class ScenePublication {
       retain(content);
       const definition = content.definition;
       const root = records.transforms.subarray(i * 16, i * 16 + 16);
-      const primitives = definition.primitives.map((primitive, ordinal) => ({
-        content: modelGeometryContent(content, primitive.geometryIndex),
-        id: ordinal,
-        geometry: primitive.geometryIndex,
-        material: primitive.materialSlot,
-        flags: records.flags[i]! & (primitive.flags ?? DEFAULT_FLAGS),
-        boundsSphere: primitive.boundsSphere,
-        transform: mat4Multiply(
-          new Float32Array(16),
-          root,
-          mat4Multiply(
+      const primitives = definition.primitives.map((primitive, ordinal) => {
+        const impostorLayer = primitive.impostorLayer;
+        return {
+          content: modelGeometryContent(content, primitive.geometryIndex),
+          id: ordinal,
+          geometry: primitive.geometryIndex,
+          material: primitive.materialSlot,
+          flags:
+            (records.flags[i]! & (primitive.flags ?? DEFAULT_FLAGS)) |
+            (impostorLayer !== undefined ? GPU_INSTANCE_FLAGS.HasImpostor : 0),
+          boundsSphere: primitive.boundsSphere,
+          ...(impostorLayer !== undefined ? { impostorLayer } : {}),
+          transform: mat4Multiply(
             new Float32Array(16),
-            definition.node(primitive.nodeId).defaultWorldMatrix,
-            primitive.localMatrix,
+            root,
+            mat4Multiply(
+              new Float32Array(16),
+              definition.node(primitive.nodeId).defaultWorldMatrix,
+              primitive.localMatrix,
+            ),
           ),
-        ),
-      }));
+        };
+      });
       placements.set(id, { key: `${prefix}:${id}`, content, primitives, source });
     }
     return placements;

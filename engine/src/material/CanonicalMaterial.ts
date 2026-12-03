@@ -186,9 +186,11 @@ export function compileCanonicalMaterial(material: StandardMaterial): CanonicalM
     material.transparency_mode !== TransparencyMode.AlphaTested ||
     material.appearance_definition !== undefined ||
     (coverageProfile.method === "nvtt-bilinear-coverage-v1"
-      ? material.alpha_method !== "threshold" || material.alpha_cutoff !== coverageProfile.cutoff
+      ? material.alpha_method !== "threshold" ||
+        coverageProfile.cutoff === undefined ||
+        Math.fround(material.alpha_cutoff) !== Math.fround(coverageProfile.cutoff)
       : material.alpha_method !== "hashed" || material.texture_albedo!.image_source!.directory.colorEncoding !== "premultiplied-linear-v1") ||
-    material.diffuse_color.a !== coverageProfile.alphaFactor ||
+    Math.fround(material.diffuse_color.a) !== Math.fround(coverageProfile.alphaFactor) ||
     coverageAddresses[material.texture_albedo!.wrapS] !== coverageProfile.addressU ||
     coverageAddresses[material.texture_albedo!.wrapT] !== coverageProfile.addressV ||
     material.texture_albedo!.minFilter !== TextureFilterType.Linear ||

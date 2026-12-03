@@ -72,8 +72,12 @@ import { BendScreenSpaceShadowsPass } from "../foliage/BendScreenSpaceShadowsPas
 import type { DirectionalLight } from "../../light/DirectionalLight.js";
 import {
   bakeOctahedralImpostor,
+  readbackOctahedralImpostorMip0,
+  uploadPrebakedOctahedralImpostors,
   type BakeOctahedralImpostorOptions,
-  type ImpostorBakeSubmesh
+  type ImpostorBakeSubmesh,
+  type OctahedralImpostorMip0Readback,
+  type PrebakedOctahedralImpostorBundle
 } from "../foliage/OctahedralImpostorBaker.js";
 import type { OctahedralImpostorHandle } from "../foliage/OctahedralImpostorAtlas.js";
 import type { Geometry } from "../../geometry/Geometry.js";
@@ -209,7 +213,9 @@ export interface AssetReleaseRenderOptions {
   /** Optional camera for a cooked index; ordinary render views still choose GPU admission. */
   readonly camera?: PerspectiveCamera;
   /** Runs once per live material before its first GPU publication. */
-  readonly onMaterial?: (material: StandardMaterial) => void;
+  readonly onMaterial?: (material: StandardMaterial, materialIndex: number) => void;
+  /** Optional scene modelIndex -> prebaked OctahedralImpostorAtlas layer mapping for cooked scenes. */
+  readonly impostorByModel?: ReadonlyMap<number, number>;
 }
 
 interface ReleaseRenderAttachment {
@@ -812,7 +818,7 @@ export class Renderer {
    * Resolves once initial membership is attached, not after GPU preparation.
    * Invalid assets and cancellation reject; the scene cannot attach a second release. */
   async attachAssetRelease(scene: Scene, source: AssetReleaseScene, options: AssetReleaseRenderOptions = {}): Promise<void> {
-    const { signal, camera, onMaterial } = options;
+    const { signal, camera, onMaterial, impostorByModel } = options;
     if (this._destroyed || this._deviceLost || scene.disposed || this.releaseAttachments.has(scene)) {
       throw new Error("Scene cannot attach this cooked release");
     }
@@ -824,7 +830,7 @@ export class Renderer {
     camera?.update();
     const frustum = camera ? Array.from(camera.frustum) : undefined;
     try {
-      entry.pending = source.attachForRendering(scene, frustum, combined, onMaterial).then((attachment) => {
+      entry.pending = source.attachForRendering(scene, frustum, combined, onMaterial, impostorByModel).then((attachment) => {
         entry.attachment = attachment;
       });
       await entry.pending;
@@ -4727,6 +4733,29 @@ export class Renderer {
       throw new Error("Renderer must be initialized before baking octahedral impostors");
     }
     return bakeOctahedralImpostor(this._graphics, input, options);
+  }
+
+  /**
+   * Uploads offline pre-baked mip-0 octahedral impostor layers directly into this
+   * renderer's OctahedralImpostorAtlas and builds AlphaCoverage mipmaps on GPU in one batch.
+   */
+  uploadPrebakedOctahedralImpostors(
+    bundle: PrebakedOctahedralImpostorBundle
+  ): readonly OctahedralImpostorHandle[] {
+    if (!this._graphics) {
+      throw new Error("Renderer must be initialized before uploading prebaked octahedral impostors");
+    }
+    return uploadPrebakedOctahedralImpostors(this._graphics, bundle);
+  }
+
+  /** Offline tooling helper: reads back mip-0 atlas planes of a baked octahedral impostor layer. */
+  readbackOctahedralImpostorMip0(
+    handle: OctahedralImpostorHandle
+  ): Promise<OctahedralImpostorMip0Readback> {
+    if (!this._graphics) {
+      throw new Error("Renderer must be initialized before reading back octahedral impostors");
+    }
+    return readbackOctahedralImpostorMip0(this._graphics, handle);
   }
 
   private renderEmptyScene(

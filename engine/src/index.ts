@@ -52,8 +52,13 @@ export {
 } from "./render/foliage/OctahedralImpostorAtlas.js";
 export {
   bakeOctahedralImpostor,
+  readbackOctahedralImpostorMip0,
+  uploadPrebakedOctahedralImpostors,
   type BakeOctahedralImpostorOptions,
   type ImpostorBakeSubmesh,
+  type OctahedralImpostorMip0Readback,
+  type PrebakedOctahedralImpostorBundle,
+  type PrebakedOctahedralImpostorLayer,
 } from "./render/foliage/OctahedralImpostorBaker.js";
 export {
   octaHemiEncodeCpu,

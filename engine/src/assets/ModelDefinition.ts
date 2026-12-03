@@ -43,6 +43,8 @@ export interface ModelPrimitiveInput {
   /** Conservative geometry-local sphere for model demand before page metadata.
    * Missing bounds remain explicitly unbounded, never silently culled. */
   readonly boundsSphere?: readonly [number, number, number, number];
+  /** Optional pre-baked OctahedralImpostorAtlas layer index bound to this primitive's geometry. */
+  readonly impostorLayer?: number;
 }
 
 export interface ModelPrimitiveDefinition extends Omit<ModelPrimitiveInput, "localMatrix"> {

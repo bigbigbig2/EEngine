@@ -154,7 +154,8 @@ export class AssetReleaseScene {
   #closed = false;
   #startup: ReleaseStartupPlan | undefined;
   #startupPlanning = false;
-  #onMaterial?: (material: StandardMaterial) => void;
+  #onMaterial?: (material: StandardMaterial, materialIndex: number) => void;
+  #impostorByModel?: ReadonlyMap<number, number>;
   private constructor(
     readonly release: AssetRelease,
     readonly product: SceneProduct,
@@ -309,7 +310,7 @@ export class AssetReleaseScene {
             await image;
           }
           const material = instantiateMaterialProduct(this.materialProduct, this.#images, [index])[0]!;
-          this.#onMaterial?.(material);
+          this.#onMaterial?.(material, index);
           this.#materialInstances.set(index, material);
           return material;
         } catch (error) {
@@ -527,6 +528,7 @@ export class AssetReleaseScene {
         const charge = bytes.byteLength * 4 + model.domains.length * 512 + 4096;
         if (this.#metadataBytes + this.#modelDirectoryBytes + charge > this.geometryMetadataLimit)
           throw new RangeError("Release lightweight model directory exceeds configured CPU budget");
+        const impostorLayer = this.#impostorByModel?.get(index);
         const definition = new ModelDefinition({
           nodes: [{ id: 0, parentId: null, localMatrix: mat4Identity() }],
           primitives: model.domains.map((domain) => ({
@@ -535,7 +537,8 @@ export class AssetReleaseScene {
             materialSlot: domain.slot,
             flags: 7,
             sourcePrimitive: domain.source,
-            ...(domain.boundsSphere ? { boundsSphere: domain.boundsSphere } : {})
+            ...(domain.boundsSphere ? { boundsSphere: domain.boundsSphere } : {}),
+            ...(impostorLayer !== undefined ? { impostorLayer } : {})
           })),
           materials: model.materials.map((index, slot) => {
             const instance = this.materialProduct.instances[index]!;
@@ -828,12 +831,14 @@ export class AssetReleaseScene {
    * use the normal lightweight directory; model and page admission is still deferred. */
   async attachForRendering(
     scene: Scene, frustum: readonly number[] | undefined, signal: AbortSignal,
-    onMaterial?: (material: StandardMaterial) => void
+    onMaterial?: (material: StandardMaterial, materialIndex: number) => void,
+    impostorByModel?: ReadonlyMap<number, number>
   ): Promise<ProgressiveReleaseAttachment> {
     if (this.#closed || this.#active.size || this.#loading.size) {
       throw new Error("Progressive attachment requires a new live release scene");
     }
     this.#onMaterial = onMaterial;
+    this.#impostorByModel = impostorByModel;
     if (!frustum || !this.release.root.startup) {
       const attachment = await this.attach(scene, signal);
       return {
@@ -842,6 +847,7 @@ export class AssetReleaseScene {
         detach: () => {
           attachment.detach();
           this.#onMaterial = undefined;
+          this.#impostorByModel = undefined;
         }
       };
     }
@@ -852,6 +858,7 @@ export class AssetReleaseScene {
     const detach = () => {
       remaining.length = 0;
       this.#onMaterial = undefined;
+      this.#impostorByModel = undefined;
       for (const key of attached.splice(0)) {
         this.deactivateCell(key);
       }

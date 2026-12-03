@@ -126,17 +126,19 @@ export interface GroundCoverMeshPrototype {
   readonly uvs: Float32Array;
   /** Triangle index buffer (`Uint32Array` or `Uint16Array`). */
   readonly indices: Uint32Array | Uint16Array;
-  /** RGBA8 sRGB albedo + alpha cutout texture (mip 0; GPU mip chain auto-built with coverage preservation). */
+  /** RGBA8 sRGB albedo + alpha cutout texture (mip 0; optional offline prebuilt coverage-preserving mip chain). */
   readonly albedoMap: {
     readonly width: number;
     readonly height: number;
     readonly data: Uint8Array;
+    readonly mips?: readonly CoverageMipLevel[];
   };
-  /** Optional RGBA8 linear tangent-space normal map. */
+  /** Optional RGBA8 linear tangent-space normal map (optional offline prebuilt mip chain). */
   readonly normalMap?: {
     readonly width: number;
     readonly height: number;
     readonly data: Uint8Array;
+    readonly mips?: readonly CoverageMipLevel[];
   };
   /** Alpha cutout threshold in `(0..1)` (default `0.35`; `<= 0` disables cutout). */
   readonly alphaCutoff?: number;

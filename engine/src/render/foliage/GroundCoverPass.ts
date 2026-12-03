@@ -853,12 +853,15 @@ export class GroundCoverPass {
     this.track(indexBuffer.label, "buffer", indexBuffer.size, indexBuffer.usage);
 
     const alphaCutoff = proto.alphaCutoff ?? 0.35;
-    const albedoMips = buildCoveragePreservingMipChain(
-      proto.albedoMap.data,
-      proto.albedoMap.width,
-      proto.albedoMap.height,
-      alphaCutoff
-    );
+    const albedoMips =
+      proto.albedoMap.mips && proto.albedoMap.mips.length > 0
+        ? proto.albedoMap.mips
+        : buildCoveragePreservingMipChain(
+            proto.albedoMap.data,
+            proto.albedoMap.width,
+            proto.albedoMap.height,
+            alphaCutoff
+          );
     const albedoTexture = this.device.createTexture({
       label: `GroundCover/meshAlbedo/${proto.name ?? "proto"}`,
       size: [proto.albedoMap.width, proto.albedoMap.height, 1],
@@ -884,12 +887,15 @@ export class GroundCoverPass {
     let normalTexture: GPUTexture | undefined;
     let normalView = this.fallbackNormalView!;
     if (proto.normalMap) {
-      const normMips = buildCoveragePreservingMipChain(
-        proto.normalMap.data,
-        proto.normalMap.width,
-        proto.normalMap.height,
-        0
-      );
+      const normMips =
+        proto.normalMap.mips && proto.normalMap.mips.length > 0
+          ? proto.normalMap.mips
+          : buildCoveragePreservingMipChain(
+              proto.normalMap.data,
+              proto.normalMap.width,
+              proto.normalMap.height,
+              0
+            );
       normalTexture = this.device.createTexture({
         label: `GroundCover/meshNormal/${proto.name ?? "proto"}`,
         size: [proto.normalMap.width, proto.normalMap.height, 1],

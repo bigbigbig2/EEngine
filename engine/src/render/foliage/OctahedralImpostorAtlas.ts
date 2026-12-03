@@ -227,6 +227,26 @@ export class OctahedralImpostorAtlas {
     return this.layers[layerIndex];
   }
 
+  /** Internal read-only view of backing 2D-array textures for offline baker mip-0 export. */
+  getBackingTextures(): {
+    readonly albedoAlpha: GPUTexture;
+    readonly normalDepth: GPUTexture;
+    readonly ormSss: GPUTexture;
+    readonly atlasSize: number;
+    readonly mipCount: number;
+  } | null {
+    if (this.destroyed || !this.albedoAlphaTex || !this.normalDepthTex || !this.ormSssTex) {
+      return null;
+    }
+    return {
+      albedoAlpha: this.albedoAlphaTex,
+      normalDepth: this.normalDepthTex,
+      ormSss: this.ormSssTex,
+      atlasSize: this.atlasSize,
+      mipCount: this.mipCount
+    };
+  }
+
   /** Updates the `geometry_record_index -> impostorLayerIndex` lookup table (4 B/asset). */
   syncGeometryLayerMapping(assetCount: number, mapping: ReadonlyMap<number, number>): void {
     if (this.destroyed) {
