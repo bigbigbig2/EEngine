@@ -6,9 +6,11 @@ import {
   GroundCoverLayer,
   type GroundCoverMeshPrototype,
   GroundCoverSurface,
+  load_environment_map,
   Mesh,
   OrbitControls,
   PerspectiveCamera,
+  ProjectionMappingType,
   Renderer,
   Scene,
   StandardMaterial,
@@ -32,8 +34,10 @@ interface PackMaterial {
   readonly alphaInvert?: boolean;
   readonly doubleSided: boolean;
   readonly baseColor: string | null;
+  readonly baseColorLayers?: readonly string[];
   readonly alpha: string | null;
   readonly normal: string | null;
+  readonly normalLayers?: readonly string[];
   readonly roughness: string | null;
 }
 
@@ -73,9 +77,25 @@ interface PackGroundCoverMesh {
   readonly idxBytes: number;
 }
 
+interface PackRiverWater {
+  readonly file?: string;
+  readonly vertexCount: number;
+  readonly triangleCount: number;
+  readonly posOff: number;
+  readonly posBytes: number;
+  readonly normOff: number;
+  readonly normBytes: number;
+  readonly uvOff: number;
+  readonly uvBytes: number;
+  readonly idxOff: number;
+  readonly idxBytes: number;
+}
+
 interface ForestPackManifest {
   readonly schema: string;
   readonly sourceBlend: string;
+  readonly skyHdr?: string | null;
+  readonly riverWater?: PackRiverWater | null;
   readonly terrain: {
     readonly width: number;
     readonly height: number;
@@ -83,6 +103,7 @@ interface ForestPackManifest {
     readonly originZ: number;
     readonly sizeX: number;
     readonly sizeZ: number;
+    readonly hasSplat?: boolean;
     readonly densityRgbaWidth?: number;
     readonly densityRgbaHeight?: number;
   };
@@ -99,7 +120,7 @@ interface ForestPackManifest {
 }
 
 type ViewpointId = "dense-forest" | "terrain-far" | "needle-backlight" | "ruins-clearing";
-type WeatherId = "daylight" | "golden" | "mist" | "backlight";
+type WeatherId = "evening" | "daylight" | "golden" | "mist";
 type NavMode = "orbit" | "walk";
 type ContactShadowMode = "auto" | "on" | "off";
 
@@ -114,24 +135,24 @@ interface ViewpointSpec {
 const VIEWPOINTS: readonly ViewpointSpec[] = Object.freeze([
   {
     id: "dense-forest",
-    label: "1 · 林间小径 (Dense Forest)",
-    eye: [23.16, 1.35, 47.56],
-    target: [13.33, 2.18, 46.16],
-    fov: 46
+    label: "1 · 溪流松林 (Blender 原机位)",
+    eye: [23.155, 0.922, 47.56],
+    target: [13.334, 2.183, 46.163],
+    fov: 44.1
   },
   {
     id: "terrain-far",
     label: "2 · 森林全景 (Terrain Far)",
-    eye: [38, 21, 58],
-    target: [-24, 9.5, 18],
-    fov: 45
+    eye: [40.0, 35.0, 60.0],
+    target: [-15.0, 8.0, 18.0],
+    fov: 44.1
   },
   {
     id: "needle-backlight",
-    label: "3 · 针叶逆光 (Filament SSS)",
-    eye: [11.5, 2.5, 48.0],
-    target: [21.5, 13.5, 36.5],
-    fov: 38
+    label: "3 · 林间近景 (Trunk & Ferns)",
+    eye: [18.385, 1.488, 44.338],
+    target: [10.117, 2.153, 38.753],
+    fov: 35.0
   },
   {
     id: "ruins-clearing",
@@ -145,59 +166,84 @@ const VIEWPOINTS: readonly ViewpointSpec[] = Object.freeze([
 interface WeatherPreset {
   readonly id: WeatherId;
   readonly label: string;
+  readonly envSource: "authored" | "physical";
   readonly elevationDeg: number;
   readonly azimuthDeg: number;
   readonly sunStrength: number;
   readonly sunColor: readonly [number, number, number];
+  readonly skyLuminanceScale: number;
+  readonly skyIblScale: number;
   readonly exposure: number;
   readonly fogEnabled: boolean;
   readonly fogDensity: number;
+  readonly fogColor: readonly [number, number, number];
+  readonly fogG: number;
 }
 
 const WEATHER_PRESETS: Readonly<Record<WeatherId, WeatherPreset>> = Object.freeze({
+  evening: {
+    id: "evening",
+    label: "原版暮光 (HDRI + 丁达尔雾)",
+    envSource: "authored",
+    elevationDeg: 30.85,
+    azimuthDeg: -161.47,
+    sunStrength: 10.5,
+    sunColor: [1.0, 0.80, 0.42],
+    skyLuminanceScale: 0.88,
+    skyIblScale: 0.36,
+    exposure: 1.15,
+    fogEnabled: true,
+    fogDensity: 0.0030,
+    fogColor: [1.0, 0.74, 0.38],
+    fogG: 0.80
+  },
   daylight: {
     id: "daylight",
-    label: "林间日光",
+    label: "晴朗物理天空 (Physical Sky)",
+    envSource: "physical",
     elevationDeg: 37.5,
-    azimuthDeg: 138.0,
+    azimuthDeg: -158.0,
     sunStrength: 10.5,
     sunColor: [1.0, 0.94, 0.85],
-    exposure: 2.15,
+    skyLuminanceScale: 1.65,
+    skyIblScale: 0.62,
+    exposure: 1.55,
     fogEnabled: false,
-    fogDensity: 0.00045
+    fogDensity: 0.0006,
+    fogColor: [0.92, 0.95, 1.0],
+    fogG: 0.45
   },
   golden: {
     id: "golden",
-    label: "金色晨光",
-    elevationDeg: 16.0,
-    azimuthDeg: 122.0,
-    sunStrength: 12.5,
-    sunColor: [1.0, 0.72, 0.44],
-    exposure: 2.35,
+    label: "金色低阳",
+    envSource: "authored",
+    elevationDeg: 17.5,
+    azimuthDeg: -158.0,
+    sunStrength: 11.5,
+    sunColor: [1.0, 0.70, 0.38],
+    skyLuminanceScale: 0.92,
+    skyIblScale: 0.38,
+    exposure: 1.32,
     fogEnabled: true,
-    fogDensity: 0.00085
+    fogDensity: 0.0052,
+    fogColor: [1.0, 0.72, 0.40],
+    fogG: 0.80
   },
   mist: {
     id: "mist",
-    label: "薄雾清晨",
-    elevationDeg: 22.0,
-    azimuthDeg: 150.0,
-    sunStrength: 8.5,
-    sunColor: [0.95, 0.94, 0.9],
-    exposure: 2.35,
+    label: "浓雾清晨",
+    envSource: "authored",
+    elevationDeg: 24.0,
+    azimuthDeg: -161.5,
+    sunStrength: 8.0,
+    sunColor: [0.96, 0.90, 0.80],
+    skyLuminanceScale: 1.0,
+    skyIblScale: 0.52,
+    exposure: 1.38,
     fogEnabled: true,
-    fogDensity: 0.003
-  },
-  backlight: {
-    id: "backlight",
-    label: "针叶逆光",
-    elevationDeg: 31.0,
-    azimuthDeg: 138.5,
-    sunStrength: 11.5,
-    sunColor: [1.0, 0.92, 0.76],
-    exposure: 2.2,
-    fogEnabled: false,
-    fogDensity: 0.00045
+    fogDensity: 0.0085,
+    fogColor: [0.95, 0.90, 0.82],
+    fogG: 0.68
   }
 });
 
@@ -264,22 +310,28 @@ let macroInstanceCount = 0;
 let uniqueTriangles = 0;
 
 let selectedViewpoint: ViewpointId = "dense-forest";
-let selectedWeather: WeatherId = "daylight";
+let selectedWeather: WeatherId = "evening";
 let navMode: NavMode = "orbit";
-let sunElevationDeg = WEATHER_PRESETS.daylight.elevationDeg;
-let sunAzimuthDeg = WEATHER_PRESETS.daylight.azimuthDeg;
-let sunStrength = WEATHER_PRESETS.daylight.sunStrength;
-let sunColor: readonly [number, number, number] = WEATHER_PRESETS.daylight.sunColor;
-let fogEnabled = WEATHER_PRESETS.daylight.fogEnabled;
-let fogDensity = WEATHER_PRESETS.daylight.fogDensity;
-let fixedExposure = WEATHER_PRESETS.daylight.exposure;
+let envSourceMode: "authored" | "physical" = WEATHER_PRESETS.evening.envSource;
+let hasAuthoredSky = false;
+let sunElevationDeg = WEATHER_PRESETS.evening.elevationDeg;
+let sunAzimuthDeg = WEATHER_PRESETS.evening.azimuthDeg;
+let sunStrength = WEATHER_PRESETS.evening.sunStrength;
+let sunColor: readonly [number, number, number] = WEATHER_PRESETS.evening.sunColor;
+let skyLuminanceScale = WEATHER_PRESETS.evening.skyLuminanceScale;
+let skyIblScale = WEATHER_PRESETS.evening.skyIblScale;
+let fogEnabled = WEATHER_PRESETS.evening.fogEnabled;
+let fogDensity = WEATHER_PRESETS.evening.fogDensity;
+let fogColor: readonly [number, number, number] = WEATHER_PRESETS.evening.fogColor;
+let fogG = WEATHER_PRESETS.evening.fogG;
+let fixedExposure = WEATHER_PRESETS.evening.exposure;
 
 let windEnabled = true;
 let windPlaying = true;
 let windSpeed = 4.5;
 let windGust = 1.3;
 let windTimeSeconds = 0;
-let needleTranslucencyWeight = 0.65;
+let needleTranslucencyWeight = 0.52;
 
 let gcDistanceScale = 1.0;
 let gcDensityScale = 1.0;
@@ -316,22 +368,23 @@ function applySunAndFog(): void {
   const dy = Math.sin(elevRad);
   const dz = Math.cos(azimRad) * cosElev;
   const len = Math.hypot(dx, dy, dz) || 1;
-  scene.physical_environment.setSource("physical");
+  scene.physical_environment.setSource(envSourceMode === "authored" && hasAuthoredSky ? "authored" : "physical");
   scene.physical_environment.setSolarEnabled(true);
   scene.physical_environment.setSun(
     [dx / len, dy / len, dz / len],
     [sunColor[0] * sunStrength, sunColor[1] * sunStrength, sunColor[2] * sunStrength]
   );
-  scene.physical_environment.setSkyLuminanceScale(1.85);
+  scene.physical_environment.setSkyLuminanceScale(skyLuminanceScale);
+  scene.physical_environment.setSkyIblScale(skyIblScale);
   scene.physical_environment.weather.configure({ enabled: false });
   scene.volumetrics.configureHeight({
     enabled: fogEnabled,
-    scattering: [fogDensity * 0.9, fogDensity * 0.94, fogDensity],
-    extinction: [fogDensity, fogDensity, fogDensity],
-    baseHeight: 0,
-    heightFalloff: 0.08,
-    maxDistance: 360,
-    g: 0.35,
+    scattering: [fogDensity * fogColor[0], fogDensity * fogColor[1], fogDensity * fogColor[2]],
+    extinction: [fogDensity * 1.12, fogDensity * 1.08, fogDensity * 1.02],
+    baseHeight: -3.0,
+    heightFalloff: 0.045,
+    maxDistance: 240,
+    g: fogG,
     solarLighting: true,
     localLighting: false,
     shadows: true
@@ -364,14 +417,19 @@ function setViewpoint(id: ViewpointId): void {
 }
 
 function setWeather(id: WeatherId): void {
-  const preset = WEATHER_PRESETS[id] ?? WEATHER_PRESETS.daylight;
+  const preset = WEATHER_PRESETS[id] ?? WEATHER_PRESETS.evening;
   selectedWeather = preset.id;
+  envSourceMode = preset.envSource;
   sunElevationDeg = preset.elevationDeg;
   sunAzimuthDeg = preset.azimuthDeg;
   sunStrength = preset.sunStrength;
   sunColor = preset.sunColor;
+  skyLuminanceScale = preset.skyLuminanceScale;
+  skyIblScale = preset.skyIblScale;
   fogEnabled = preset.fogEnabled;
   fogDensity = preset.fogDensity;
+  fogColor = preset.fogColor;
+  fogG = preset.fogG;
   fixedExposure = preset.exposure;
   renderer?.setFixedExposure(fixedExposure);
   applySunAndFog();
@@ -411,7 +469,8 @@ function createTerrainMesh(
   manifest: ForestPackManifest,
   hfHeights: Float32Array,
   albedoTex: Texture | undefined,
-  normalTex: Texture | undefined
+  normalTex: Texture | undefined,
+  worldMappedUv: boolean
 ): Mesh {
   const { width: w, height: h, originX, originZ, sizeX, sizeZ } = manifest.terrain;
   const pos = new Float32Array(w * h * 3);
@@ -423,6 +482,7 @@ function createTerrainMesh(
   const getH = (ix: number, iz: number): number =>
     hfHeights[Math.min(h - 1, Math.max(0, iz)) * w + Math.min(w - 1, Math.max(0, ix))]!;
 
+  const uvScale = worldMappedUv ? 1 : 42;
   for (let iz = 0; iz < h; iz++) {
     for (let ix = 0; ix < w; ix++) {
       const i = iz * w + ix;
@@ -435,8 +495,8 @@ function createTerrainMesh(
       norm[i * 3] = nx * inv;
       norm[i * 3 + 1] = inv;
       norm[i * 3 + 2] = nz * inv;
-      uv[i * 2] = (ix / (w - 1)) * 42;
-      uv[i * 2 + 1] = (iz / (h - 1)) * 42;
+      uv[i * 2] = (ix / (w - 1)) * uvScale;
+      uv[i * 2 + 1] = (iz / (h - 1)) * uvScale;
     }
   }
   let ptr = 0;
@@ -465,11 +525,98 @@ function createTerrainMesh(
   mat.name = "main_terrain";
   if (albedoTex) mat.texture_albedo = albedoTex;
   if (normalTex) mat.texture_normal = normalTex;
-  mat.diffuse_color.set(0.56, 0.54, 0.44, 1);
-  mat.roughness_factor = 0.94;
+  mat.diffuse_color.set(worldMappedUv ? 0.76 : 0.56, worldMappedUv ? 0.75 : 0.54, worldMappedUv ? 0.70 : 0.44, 1);
+  mat.roughness_factor = 0.92;
 
   const mesh = new Mesh(geom, mat);
   mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  return mesh;
+}
+
+/** Synthesize organic multi-scale flowing forest-stream ripples (non-grid prime harmonics). */
+function createWaterRippleNormalTexture(size = 512): Texture {
+  const h = new Float32Array(size * size);
+  const tau = Math.PI * 2;
+  const waves: readonly [number, number, number, number, number][] = [
+    [2, 5, 0.24, 0.7, 0.0],
+    [-3, 7, 0.19, 1.9, 0.8],
+    [5, -9, 0.14, 3.1, 1.6],
+    [-7, 13, 0.11, 4.7, 2.5],
+    [11, -15, 0.08, 0.4, 3.8],
+    [-13, 21, 0.06, 2.6, 5.1],
+    [19, 17, 0.045, 5.2, 1.7],
+    [-23, -29, 0.035, 1.1, 4.4],
+    [31, 23, 0.025, 2.9, 0.9]
+  ];
+  for (let y = 0; y < size; y++) {
+    const v = y / size;
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      const warpA = Math.sin(tau * (u * 2 + v * 3) + 0.4) * 0.28 + Math.cos(tau * (u * 3 - v * 2) + 1.7) * 0.18;
+      let val = 0;
+      for (const [fx, fy, amp, ph, warp] of waves) {
+        val += Math.sin(tau * (u * fx + v * fy) + ph + warpA * (0.7 + warp * 0.12)) * amp;
+      }
+      h[y * size + x] = val;
+    }
+  }
+  const rgba = new Uint8Array(size * size * 4);
+  const strength = 0.40;
+  for (let y = 0; y < size; y++) {
+    const ym = (y - 1 + size) % size;
+    const yp = (y + 1) % size;
+    for (let x = 0; x < size; x++) {
+      const xm = (x - 1 + size) % size;
+      const xp = (x + 1) % size;
+      const dx = (h[y * size + xp]! - h[y * size + xm]!) * strength;
+      const dy = (h[yp * size + x]! - h[ym * size + x]!) * strength;
+      const inv = 1 / Math.hypot(-dx, -dy, 1.0);
+      const o = (y * size + x) * 4;
+      rgba[o] = Math.round(((-dx * inv) * 0.5 + 0.5) * 255);
+      rgba[o + 1] = Math.round(((-dy * inv) * 0.5 + 0.5) * 255);
+      rgba[o + 2] = Math.round((inv * 0.5 + 0.5) * 255);
+      rgba[o + 3] = 255;
+    }
+  }
+  const img = TextureImage.fromArrayBuffer(rgba.buffer, 4, DataType.Uint8, size, size, 1);
+  img.normalized = true;
+  img.color_space = 0;
+  const tex = Texture.from(img);
+  tex.label = "river-ripple-normal";
+  return tex;
+}
+
+function createRiverWaterMesh(rwMeta: PackRiverWater, rwBuf: ArrayBuffer): Mesh {
+  const pos = new Float32Array(rwBuf, rwMeta.posOff, rwMeta.posBytes / 4);
+  const norm = new Float32Array(rwBuf, rwMeta.normOff, rwMeta.normBytes / 4);
+  const uvSrc = new Float32Array(rwBuf, rwMeta.uvOff, rwMeta.uvBytes / 4);
+  const uv = new Float32Array(uvSrc.length);
+  // Crisp mountain-creek ripple frequency without far-view grid repetition
+  for (let i = 0; i < uvSrc.length; i += 2) {
+    uv[i] = uvSrc[i]! * 2.6;
+    uv[i + 1] = uvSrc[i + 1]! * 1.7;
+  }
+  const idx = new Uint32Array(rwBuf, rwMeta.idxOff, rwMeta.idxBytes / 4);
+  const builder = new GeometryBuilder();
+  builder.name = "PolyHavenRiverWater";
+  builder.index = Attribute.from(idx, 1, "index");
+  builder.addAttribute(Attribute.from(pos, 3, GeometryAttribute.Position));
+  builder.addAttribute(Attribute.from(norm, 3, GeometryAttribute.Normal));
+  builder.addAttribute(Attribute.from(uv, 2, GeometryAttribute.Uv0));
+  builder.computeTangents();
+
+  const geom = new Geometry(builder.toSourceGeometry({ sourceId: "polyhaven-river-water" }));
+  const mat = new StandardMaterial();
+  mat.name = "river_flow";
+  mat.diffuse_color.set(0.004, 0.008, 0.005, 1);
+  mat.roughness_factor = 0.020;
+  mat.metallic_factor = 0.0;
+  mat.draw_side = DrawSide.Double;
+  mat.texture_normal = createWaterRippleNormalTexture(512);
+
+  const mesh = new Mesh(geom, mat);
+  mesh.castShadow = false;
   mesh.receiveShadow = true;
   return mesh;
 }
@@ -744,10 +891,10 @@ function setupPanel(): void {
     write: (v) => setWeather(v as WeatherId),
     options: {
       options: {
-        林间日光: "daylight",
-        金色晨光: "golden",
-        薄雾清晨: "mist",
-        针叶逆光: "backlight"
+        "原版暮光 (HDRI)": "evening",
+        "晴朗物理天空": "daylight",
+        "金色低阳": "golden",
+        "浓雾清晨": "mist"
       }
     }
   });
@@ -885,7 +1032,7 @@ async function start(): Promise<void> {
       maxUploadBytes: 64 * 1024 * 1024
     },
     ambientOcclusion: { enabled: false },
-    screenSpaceReflections: { enabled: false },
+    screenSpaceReflections: { enabled: true },
     globalIllumination: { enabled: false }
   });
 
@@ -898,6 +1045,7 @@ async function start(): Promise<void> {
   });
 
   updateViewportSize();
+  renderer.setToneMapping("aces");
   renderer.fsr3_enabled = false;
   renderer.temporal_jitter_enabled = false;
   renderer.bloom_enabled = false;
@@ -910,8 +1058,8 @@ async function start(): Promise<void> {
 
   disposeDevTools = await mountDemoDevTools(renderer);
 
-  // 1) Fetch offline high-fidelity PolyHaven forest pack + 4-ch ecological density + ground-cover meshes
-  const packData = await loader.task("assets", "读取原版 PolyHaven 森林高密树冠、地形高度场与 3D 地被原型", async () => {
+  // 1) Fetch offline high-fidelity PolyHaven forest pack + HDRI sky + river water + splat & density maps
+  const packData = await loader.task("assets", "读取原版 PolyHaven 森林高密树冠、溪流、HDRI 天空与 3D 地被原型", async () => {
     const manifestRes = await fetch(`${PACK_URL}/scene-manifest.json`, { signal: abort.signal });
     if (!manifestRes.ok) {
       throw new Error(
@@ -920,7 +1068,7 @@ async function start(): Promise<void> {
     }
     const manifest = (await manifestRes.json()) as ForestPackManifest;
     const hasHifiGc = (manifest.groundCoverMeshes?.length ?? 0) > 0 && manifest.terrain.densityRgbaWidth != null;
-    const [geomBuf, instBuf, hfBuf, densBuf, gcMeshBuf] = await Promise.all([
+    const [geomBuf, instBuf, hfBuf, densBuf, gcMeshBuf, splatBuf, riverBuf, skyEnvTex] = await Promise.all([
       fetch(`${PACK_URL}/geometries.bin`, { signal: abort.signal }).then((r) => {
         if (!r.ok) throw new Error(`读取 geometries.bin 失败 (HTTP ${r.status})`);
         return r.arrayBuffer();
@@ -944,7 +1092,20 @@ async function start(): Promise<void> {
             if (!r.ok) throw new Error(`读取 ground-cover-meshes.bin 失败 (HTTP ${r.status})`);
             return r.arrayBuffer();
           })
-        : Promise.resolve<ArrayBuffer | null>(null)
+        : Promise.resolve<ArrayBuffer | null>(null),
+      manifest.terrain.hasSplat
+        ? fetch(`${PACK_URL}/terrain-splat.u8`, { signal: abort.signal }).then((r) => (r.ok ? r.arrayBuffer() : null))
+        : Promise.resolve<ArrayBuffer | null>(null),
+      manifest.riverWater
+        ? fetch(`${PACK_URL}/${manifest.riverWater.file ?? "river-water.bin"}`, { signal: abort.signal }).then((r) =>
+            r.ok ? r.arrayBuffer() : null
+          )
+        : Promise.resolve<ArrayBuffer | null>(null),
+      manifest.skyHdr
+        ? load_environment_map(`${PACK_URL}/${manifest.skyHdr}`, ProjectionMappingType.Equirectangular, abort.signal).catch(
+            () => null
+          )
+        : Promise.resolve<Texture | null>(null)
     ]);
     return {
       manifest,
@@ -953,11 +1114,19 @@ async function start(): Promise<void> {
       hfHeights: new Float32Array(hfBuf),
       densBytes: new Uint8Array(densBuf),
       gcMeshBuf,
+      splatBytes: splatBuf ? new Uint8Array(splatBuf) : null,
+      riverBuf,
+      skyEnvTex,
       hasHifiGc
     };
   });
 
-  const { manifest, geomBuf, instBuf, hfHeights, densBytes, gcMeshBuf, hasHifiGc } = packData;
+  const { manifest, geomBuf, instBuf, hfHeights, densBytes, gcMeshBuf, splatBytes, riverBuf, skyEnvTex, hasHifiGc } =
+    packData;
+  if (skyEnvTex) {
+    scene.lights.environment = skyEnvTex;
+    hasAuthoredSky = true;
+  }
   uniqueTriangles = manifest.stats.totalUniqueTriangles;
 
   // 2) Load authentic PolyHaven PBR textures (with mip-0 alpha-bleed dilation for crisp zero-halo cutouts)
@@ -1119,17 +1288,23 @@ async function start(): Promise<void> {
       mat.alpha_method = "threshold";
       mat.alpha_cutoff = 0.28;
       mat.draw_side = DrawSide.Double;
-      mat.diffuse_color.set(0.92, 1.0, 0.86, 1);
+      if (matName === "fir_twig") {
+        // Match Blender fir_twig shader: HSV(V=0.8) x Mix(MULTIPLY, [0.086, 0.138, 0.026], fac=0.55)
+        mat.diffuse_color.set(0.38, 0.46, 0.28, 1);
+      } else {
+        // Rich deep olive-conifer tone matching Blender Cycles pine_twig
+        mat.diffuse_color.set(0.68, 0.74, 0.56, 1);
+      }
       mat.roughness_factor = 0.62;
-      mat.translucency_color.set(0.42, 0.74, 0.16, 1);
+      mat.translucency_color.set(0.38, 0.62, 0.12, 1);
       mat.translucency_weight = needleTranslucencyWeight;
       mat.subsurface_power = 6.5;
-      mat.subsurface_thickness = 0.3;
+      mat.subsurface_thickness = 0.32;
       mat.wind_strength = 0.62;
       mat.wind_flutter = 0.4;
       foliageMaterials.push(mat);
     } else {
-      mat.roughness_factor = 0.88;
+      mat.roughness_factor = matName.startsWith("rock_moss") ? 0.78 : 0.88;
       mat.metallic_factor = 0.0;
     }
     matMap.set(key, mat);
@@ -1141,13 +1316,99 @@ async function start(): Promise<void> {
   const protoMats: StandardMaterial[] = [];
   const gcMeshProtos = new Map<string, GroundCoverMeshPrototype>();
 
-  await loader.task("materials", "解码原版 PBR 贴图、地被贴图并实机烘焙 46 树种 Octahedral Impostor", async () => {
+  await loader.task("materials", "解码原版 PBR 贴图、三层地形融合与地被贴图，并烘焙 46 树种 Impostor", async () => {
     const tMatInfo = manifest.materials.main_terrain;
-    const [tAlbedo, tNormal] = await Promise.all([
-      makeTexture(tMatInfo?.baseColor, { isSrgb: true, size: 1024 }),
-      makeTexture(tMatInfo?.normal, { isSrgb: false, size: 512 })
-    ]);
-    scene.add(createTerrainMesh(manifest, hfHeights, tAlbedo, tNormal));
+    let tAlbedo: Texture | undefined;
+    let tNormal: Texture | undefined;
+    let worldMappedTerrain = false;
+
+    const layerUris = tMatInfo?.baseColorLayers;
+    if (splatBytes && layerUris && layerUris.length >= 3) {
+      // Composite Blender's exact 3-layer main_terrain shader:
+      // mix(mix(forest_dirt, dark_pebbles, splat0), light_gravel_path_and_riverbank, splat1)
+      // plus subtle mossy conifer earth shading where Blender's 654k moss cushions blanket the slopes!
+      const tileSz = 256;
+      const outSz = 1024;
+      const [l0, l1, l2, normRaw] = await Promise.all([
+        loadRgbaPixels(layerUris[0], { size: tileSz, bleed: false }),
+        loadRgbaPixels(layerUris[1], { size: tileSz, bleed: false }),
+        loadRgbaPixels(layerUris[2], { size: tileSz, bleed: false }),
+        makeTexture(tMatInfo?.normal, { isSrgb: false, size: 512 })
+      ]);
+      tNormal = normRaw;
+      if (l0 && l1 && l2) {
+        const out = new Uint8Array(outSz * outSz * 4);
+        const sW = manifest.terrain.width;
+        const sH = manifest.terrain.height;
+        const dW = manifest.terrain.densityRgbaWidth ?? sW;
+        const dH = manifest.terrain.densityRgbaHeight ?? sH;
+        const hasDens4 = hasHifiGc && densBytes.length === dW * dH * 4;
+        const tiles = 42;
+        for (let y = 0; y < outSz; y++) {
+          const v = y / (outSz - 1);
+          const sy = Math.min(sH - 1, Math.round(v * (sH - 1)));
+          const dy = Math.min(dH - 1, Math.round(v * (dH - 1)));
+          const ty = Math.floor(((v * tiles) % 1) * tileSz) & (tileSz - 1);
+          for (let x = 0; x < outSz; x++) {
+            const u = x / (outSz - 1);
+            const sx = Math.min(sW - 1, Math.round(u * (sW - 1)));
+            const dx = Math.min(dW - 1, Math.round(u * (dW - 1)));
+            const tx = Math.floor(((u * tiles) % 1) * tileSz) & (tileSz - 1);
+            const tOff = (ty * tileSz + tx) * 4;
+            const sOff = (sy * sW + sx) * 2;
+            const wPebble = splatBytes[sOff]! / 255;
+            const wGravel = splatBytes[sOff + 1]! / 255;
+            // Subtle mossy woodland earth infusion where Blender scatters 654k moss patches (outside gravel path)
+            const mossD = hasDens4 ? densBytes[(dy * dW + dx) * 4 + 2]! / 255 : 0;
+            const fernD = hasDens4 ? densBytes[(dy * dW + dx) * 4 + 1]! / 255 : 0;
+            const forestFloorGreen = Math.max(mossD, fernD * 0.8) * (1 - Math.min(1, wGravel * 1.6));
+
+            // Layer 0 (forest dirt) toned down from terracotta toward cool damp pine humus
+            let r = l0[tOff]! * 0.62;
+            let g = l0[tOff + 1]! * 0.68;
+            let b = l0[tOff + 2]! * 0.56;
+            // Mix Layer 1 (dark woodland pebble/soil)
+            r = r * (1 - wPebble) + l1[tOff]! * 0.88 * wPebble;
+            g = g * (1 - wPebble) + l1[tOff + 1]! * 0.9 * wPebble;
+            b = b * (1 - wPebble) + l1[tOff + 2]! * 0.86 * wPebble;
+            // Blend deep mossy olive undertone onto shaded woodland soil so ferns & moss fuse seamlessly
+            const mossMix = forestFloorGreen * 0.58;
+            r = r * (1 - mossMix) + 52 * mossMix;
+            g = g * (1 - mossMix) + 68 * mossMix;
+            b = b * (1 - mossMix) + 32 * mossMix;
+            // Mix Layer 2 (natural damp grey-beige gravel trail & riverbank beach)
+            const gBoost = Math.min(1, Math.pow(wGravel, 0.76) * 1.08);
+            r = r * (1 - gBoost) + l2[tOff]! * 0.82 * gBoost;
+            g = g * (1 - gBoost) + l2[tOff + 1]! * 0.82 * gBoost;
+            b = b * (1 - gBoost) + l2[tOff + 2]! * 0.78 * gBoost;
+
+            const o = (y * outSz + x) * 4;
+            out[o] = Math.min(255, Math.max(0, Math.round(r)));
+            out[o + 1] = Math.min(255, Math.max(0, Math.round(g)));
+            out[o + 2] = Math.min(255, Math.max(0, Math.round(b)));
+            out[o + 3] = 255;
+          }
+        }
+        const img = TextureImage.fromArrayBuffer(out.buffer, 4, DataType.Uint8, outSz, outSz, 1);
+        img.normalized = true;
+        img.color_space = 1;
+        tAlbedo = Texture.from(img);
+        tAlbedo.label = "main_terrain_splat_2k";
+        worldMappedTerrain = true;
+      }
+    }
+    if (!tAlbedo) {
+      const [fbAlbedo, fbNormal] = await Promise.all([
+        makeTexture(tMatInfo?.baseColor, { isSrgb: true, size: 1024 }),
+        makeTexture(tMatInfo?.normal, { isSrgb: false, size: 512 })
+      ]);
+      tAlbedo = fbAlbedo;
+      tNormal = fbNormal;
+    }
+    scene.add(createTerrainMesh(manifest, hfHeights, tAlbedo, tNormal, worldMappedTerrain));
+    if (manifest.riverWater && riverBuf) {
+      scene.add(createRiverWaterMesh(manifest.riverWater, riverBuf));
+    }
 
     const tBake0 = performance.now();
     for (const p of manifest.prototypes) {
@@ -1223,7 +1484,7 @@ async function start(): Promise<void> {
 
   // 4) Instantiate Channel A macro instances + Channel B authentic 3D PBR ground cover + Bend SSS
   await loader.task("geometry", "挂载宏观乔木遗迹实例与通道 B 真实 3D PBR 地被生态层", () => {
-    scene.impostorSwitchPixels = 195;
+    scene.impostorSwitchPixels = 160;
     const instView = new DataView(instBuf);
     const instCount = instBuf.byteLength / 44;
     for (let i = 0; i < instCount; i++) {
@@ -1304,6 +1565,7 @@ async function start(): Promise<void> {
         cfg: {
           densityChannel: 0 | 1 | 2 | 3;
           cellSize: number;
+          bladesPerCell?: number;
           maxDistance: number;
           fadeStartDistance: number;
           scale: number;
@@ -1329,7 +1591,7 @@ async function start(): Promise<void> {
           mesh: proto,
           densityChannel: cfg.densityChannel,
           cellSize: cfg.cellSize,
-          bladesPerCell: 1,
+          bladesPerCell: cfg.bladesPerCell ?? 1,
           maxDistance: cfg.maxDistance,
           fadeStartDistance: cfg.fadeStartDistance,
           bladeHeight: cfg.scale,
@@ -1357,55 +1619,62 @@ async function start(): Promise<void> {
 
       // Channel R (0): Authentic PolyHaven woodland grass clumps (clearings & path edges)
       addMeshSpec("grass_small", "grass", {
-        densityChannel: 0, cellSize: 0.42, maxDistance: 38, fadeStartDistance: 28,
-        scale: 1.68, heightRandomness: 0.34, slopeAlign: 0.35, minDensity: 0.04, seed: 11,
-        roughness: 0.62, sssWeight: 0.72, sssColor: [0.46, 0.68, 0.14],
-        windStrength: 0.62, windFlutter: 0.45, rootAo: 0.42, rootColorBlend: 0.22, rootNormalBlend: 0.30
+        densityChannel: 0, cellSize: 0.38, bladesPerCell: 2, maxDistance: 36, fadeStartDistance: 26,
+        scale: 1.72, heightRandomness: 0.34, slopeAlign: 0.35, minDensity: 0.04, seed: 11,
+        roughness: 0.60, sssWeight: 0.72, sssColor: [0.44, 0.64, 0.14],
+        windStrength: 0.62, windFlutter: 0.45, rootAo: 0.38, rootColorBlend: 0.18, rootNormalBlend: 0.28,
+        baseTint: [0.78, 0.86, 0.58]
       });
       addMeshSpec("grass_mid", "grass", {
-        densityChannel: 0, cellSize: 0.52, maxDistance: 34, fadeStartDistance: 25,
-        scale: 1.68, heightRandomness: 0.36, slopeAlign: 0.35, minDensity: 0.06, seed: 107,
-        roughness: 0.62, sssWeight: 0.72, sssColor: [0.46, 0.68, 0.14],
-        windStrength: 0.68, windFlutter: 0.48, rootAo: 0.42, rootColorBlend: 0.22, rootNormalBlend: 0.30
+        densityChannel: 0, cellSize: 0.46, bladesPerCell: 1, maxDistance: 32, fadeStartDistance: 24,
+        scale: 1.72, heightRandomness: 0.36, slopeAlign: 0.35, minDensity: 0.05, seed: 107,
+        roughness: 0.60, sssWeight: 0.72, sssColor: [0.44, 0.64, 0.14],
+        windStrength: 0.68, windFlutter: 0.48, rootAo: 0.38, rootColorBlend: 0.18, rootNormalBlend: 0.28,
+        baseTint: [0.78, 0.86, 0.58]
       });
 
-      // Channel G (1): Authentic PolyHaven feathered sword ferns (dense understory clusters)
+      // Channel G (1): Continuous lush PolyHaven feathered sword fern banks (dense Blender match!)
       addMeshSpec("fern_b", "fern", {
-        densityChannel: 1, cellSize: 0.58, maxDistance: 44, fadeStartDistance: 32,
-        scale: 2.50, heightRandomness: 0.38, slopeAlign: 0.30, minDensity: 0.07, seed: 211,
-        roughness: 0.58, sssWeight: 0.85, sssColor: [0.44, 0.74, 0.14],
-        windStrength: 0.52, windFlutter: 0.40, rootAo: 0.38, rootColorBlend: 0.16, rootNormalBlend: 0.25
+        densityChannel: 1, cellSize: 0.42, bladesPerCell: 2, maxDistance: 42, fadeStartDistance: 30,
+        scale: 2.35, heightRandomness: 0.36, slopeAlign: 0.28, minDensity: 0.06, seed: 211,
+        roughness: 0.56, sssWeight: 0.80, sssColor: [0.42, 0.70, 0.14],
+        windStrength: 0.50, windFlutter: 0.38, rootAo: 0.34, rootColorBlend: 0.14, rootNormalBlend: 0.22,
+        baseTint: [0.76, 0.86, 0.62]
       });
       addMeshSpec("fern_a", "fern", {
-        densityChannel: 1, cellSize: 0.66, maxDistance: 42, fadeStartDistance: 30,
-        scale: 2.35, heightRandomness: 0.38, slopeAlign: 0.30, minDensity: 0.09, seed: 317,
-        roughness: 0.58, sssWeight: 0.85, sssColor: [0.44, 0.74, 0.14],
-        windStrength: 0.52, windFlutter: 0.40, rootAo: 0.38, rootColorBlend: 0.16, rootNormalBlend: 0.25
+        densityChannel: 1, cellSize: 0.46, bladesPerCell: 2, maxDistance: 38, fadeStartDistance: 28,
+        scale: 2.25, heightRandomness: 0.36, slopeAlign: 0.28, minDensity: 0.08, seed: 317,
+        roughness: 0.56, sssWeight: 0.80, sssColor: [0.42, 0.70, 0.14],
+        windStrength: 0.50, windFlutter: 0.38, rootAo: 0.34, rootColorBlend: 0.14, rootNormalBlend: 0.22,
+        baseTint: [0.76, 0.86, 0.62]
       });
 
-      // Channel B (2): Authentic PolyHaven velvety emerald moss cushions (654k Blender scatter!)
+      // Channel B (2): Dense velvety emerald PolyHaven moss carpets (654k Blender scatter!)
       addMeshSpec("moss_01", "moss", {
-        densityChannel: 2, cellSize: 0.30, maxDistance: 32, fadeStartDistance: 22,
-        scale: 1.58, heightRandomness: 0.36, slopeAlign: 0.92, minDensity: 0.06, seed: 421,
-        roughness: 0.84, sssWeight: 0.42, sssColor: [0.34, 0.62, 0.12],
-        windStrength: 0.0, windFlutter: 0.0, rootAo: 0.52, rootColorBlend: 0.16, rootNormalBlend: 0.50
+        densityChannel: 2, cellSize: 0.28, bladesPerCell: 1, maxDistance: 30, fadeStartDistance: 21,
+        scale: 1.72, heightRandomness: 0.36, slopeAlign: 0.92, minDensity: 0.06, seed: 421,
+        roughness: 0.82, sssWeight: 0.38, sssColor: [0.32, 0.58, 0.10],
+        windStrength: 0.0, windFlutter: 0.0, rootAo: 0.45, rootColorBlend: 0.15, rootNormalBlend: 0.48,
+        baseTint: [0.68, 0.80, 0.48]
       });
       addMeshSpec("moss_03", "moss", {
-        densityChannel: 2, cellSize: 0.34, maxDistance: 30, fadeStartDistance: 20,
-        scale: 1.58, heightRandomness: 0.36, slopeAlign: 0.92, minDensity: 0.08, seed: 523,
-        roughness: 0.84, sssWeight: 0.42, sssColor: [0.34, 0.62, 0.12],
-        windStrength: 0.0, windFlutter: 0.0, rootAo: 0.52, rootColorBlend: 0.16, rootNormalBlend: 0.50
+        densityChannel: 2, cellSize: 0.32, bladesPerCell: 1, maxDistance: 28, fadeStartDistance: 19,
+        scale: 1.72, heightRandomness: 0.36, slopeAlign: 0.92, minDensity: 0.08, seed: 523,
+        roughness: 0.82, sssWeight: 0.38, sssColor: [0.32, 0.58, 0.10],
+        windStrength: 0.0, windFlutter: 0.0, rootAo: 0.45, rootColorBlend: 0.15, rootNormalBlend: 0.48,
+        baseTint: [0.68, 0.80, 0.48]
       });
 
       // Channel A (3): Authentic PolyHaven pine-needle litter carpets & dry fallen branches
       addMeshSpec("pine_cover", "litter", {
-        densityChannel: 3, cellSize: 0.38, maxDistance: 26, fadeStartDistance: 18,
+        densityChannel: 3, cellSize: 0.38, bladesPerCell: 1, maxDistance: 26, fadeStartDistance: 18,
         scale: 1.65, heightRandomness: 0.35, slopeAlign: 0.95, minDensity: 0.09, seed: 631,
-        roughness: 0.88, sssWeight: 0.10, sssColor: [0.30, 0.22, 0.12],
-        windStrength: 0.0, windFlutter: 0.0, rootAo: 0.58, rootColorBlend: 0.20, rootNormalBlend: 0.65
+        roughness: 0.88, sssWeight: 0.08, sssColor: [0.30, 0.22, 0.12],
+        windStrength: 0.0, windFlutter: 0.0, rootAo: 0.52, rootColorBlend: 0.20, rootNormalBlend: 0.65,
+        baseTint: [1.15, 1.05, 0.92]
       });
       addMeshSpec("dry_branches", "litter", {
-        densityChannel: 3, cellSize: 1.45, maxDistance: 36, fadeStartDistance: 26,
+        densityChannel: 3, cellSize: 1.45, bladesPerCell: 1, maxDistance: 36, fadeStartDistance: 26,
         scale: 0.62, heightRandomness: 0.42, slopeAlign: 0.88, minDensity: 0.14, seed: 739,
         roughness: 0.88, sssWeight: 0.0, sssColor: [0.20, 0.15, 0.10],
         windStrength: 0.0, windFlutter: 0.0, rootAo: 0.55, rootColorBlend: 0.12, rootNormalBlend: 0.35
@@ -1428,9 +1697,9 @@ async function start(): Promise<void> {
     applyWind();
   });
 
-  const initialWeather = (query.get("weather") as WeatherId | null) ?? "daylight";
+  const initialWeather = (query.get("weather") as WeatherId | null) ?? "evening";
   const initialCamera = (query.get("camera") as ViewpointId | null) ?? "dense-forest";
-  setWeather(initialWeather in WEATHER_PRESETS ? initialWeather : "daylight");
+  setWeather(initialWeather in WEATHER_PRESETS ? initialWeather : "evening");
   setViewpoint(VIEWPOINTS.some((v) => v.id === initialCamera) ? initialCamera : "dense-forest");
 
   await loader.prepare(renderer, scene);
