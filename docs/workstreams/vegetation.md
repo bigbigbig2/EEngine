@@ -34,7 +34,7 @@ verifies:
   - **M2**（`e73bdb65`，M2-G1–G7 全绿）：通道 A 宏观树远景 Octahedral Impostor（Visibility-Buffer `r32uint` + 1× Deferred Shade），万棵树 1080p 混合 P50 **`0.590 ms`**，Bistro `+0.000 ms`。
   - **M3**（`0ec14767`，M3-G1–G7 全绿）：通道 B 程序化 GPU 地被散射（独立 24 B/实例有界缓冲不进 `GpuScene`，Scope `332/333/335` 硬件 Early-Z Visibility + 1× Deferred Shade）+ Sony/Bend Studio 波前屏幕空间接触阴影（Scope `334`，1080p P50 **`0.197 ms`**），215k 草叶起伏丘陵 `1.376 ms` / 4 km² 滑窗 **`0.721 ms`**（~146 FPS），运动向量 P95 `0.0014 px`，Bistro `+0.000 ms` 零税。
   - **M4**（`83d5bff2`，M4-G1–G7 全绿）：VSM 静动分离页缓存（反向编码 `DYNAMIC_ONLY (32u)` / `STATIC_CACHED (64u)`、双金字塔 `ShadowDirtyDomain`、惰性 `staticAtlasDepth`、Scope `336` 静态光栅 + `restore_static_page`）+ UE 5.3+ 风格 WPO Disable Distance（默认 `35 m`，`1 m` 死区滞回）；1080p 千棵风动林相对无截断方案脏页 **`-74.3%`**、VSM 总耗时 `7.406 → 0.721 ms`（**10.27× 提速**）、光栅 `6.619 → 0.328 ms`（**20.2× 提速**）、整帧 `16.42 → 8.61 ms`（**116 FPS**），既有 6 项 GPU 回归全绿、Bistro Scopes `328–336` 全 `null`（`staticAtlasBytes = 0 B`）。
-  - **M5**（待提交，M5-G1–G7 全绿）：基于未修改原版 `polyhaven_pine_fir_forest.blend` 完成 1920×1080 双通道全链路 5 档实机标杆验收（`GpuScene` 实例 `7,865` 较旧 207 万拆件降 **`263×`**、通道 B 散射 `154,840` 草叶零进 `GpuScene`、46 树种实机烘焙 Impostor、`dense-forest-rigid-vsm` 1080p P50 **`16.32 ms / 61.3 FPS`** 较旧方案提速 **306×–613×**、4 张 1080p 截图目视无破洞无伪影）；修复 4,008 棵林压测暴露的 VSM 静动分页预算隔离与普通材质 `vertexColor` 3 通道契约；迁移 `pine-needle-material.mjs` 并删除全部 62 文件 `tools/pine-forest-pipeline/` 与 2 个退役切包脚本；13 文件 64/64 点名 Node 单测 + 7/7 串行实机 GPU Oracle + Bistro 1080p `12.19 ms`（Scopes `328–336` 全 `null`）全绿。
+  - **M5**（`ba6664c1`，M5-G1–G7 全绿）：基于未修改原版 `polyhaven_pine_fir_forest.blend` 完成 1920×1080 双通道全链路 5 档实机标杆验收（`GpuScene` 实例 `7,865` 较旧 207 万拆件降 **`263×`**、通道 B 散射 `154,840` 草叶零进 `GpuScene`、46 树种实机烘焙 Impostor、`dense-forest-rigid-vsm` 1080p P50 **`16.32 ms / 61.3 FPS`** 较旧方案提速 **306×–613×**、4 张 1080p 截图目视无破洞无伪影）；修复 4,008 棵林压测暴露的 VSM 静动分页预算隔离与普通材质 `vertexColor` 3 通道契约；迁移 `pine-needle-material.mjs` 并删除全部 62 文件 `tools/pine-forest-pipeline/` 与 2 个退役切包脚本；13 文件 64/64 点名 Node 单测 + 7/7 串行实机 GPU Oracle + Bistro 1080p `12.19 ms`（Scopes `328–336` 全 `null`）全绿。
 - **当前状态**：通用双通道 AAA 植被架构（核心模块 A + M1–M5）**全部里程碑闭合交付**，无阻塞遗留项。
 - **已退役路线**：原百万零件平铺与 OEGPACK 7 `AssemblyDag` 设计已归档至 [历史设计](../history/design/eengine-vegetation-instance-hierarchy-2026-11.md)，不再施工；原版松林仅作 M5 外部通用标杆素材。
 
@@ -51,7 +51,7 @@ verifies:
 | **M2（已完成）** | 通道 A 宏观树远景 Octahedral Impostor 烘焙与 `cull_instances` 双轨分流（Visibility-Buffer + 1× Deferred Shade） · [设计 §6](../design/eengine-vegetation-system-2026-12.md#6-m2-详细设计通道-a-宏观树远景-octahedral-impostor) | 见 [M2 集中验收](#m2-集中验收)（M2-G1–G7 全 PASS） | [性能页](../performance/vegetation.md) · 39/39 Node + 4/4 GPU Oracle + 万棵树 `0.590 ms` + Bistro `+0.000 ms` | `e73bdb65` |
 | **M3（已完成）** | 通道 B 程序化 GPU 地被散射（独立 24 B/实例有界缓冲 + Visibility-Buffer 1× Deferred Shade）+ Bend SSS 波前屏幕接触阴影 · [设计 §7](../design/eengine-vegetation-system-2026-12.md#7-m3-详细设计通道-b-程序化-gpu-地被散射--bend-sss-屏幕接触阴影) | 见 [M3 集中验收](#m3-集中验收)（M3-G1–G7 全 PASS） | [性能页](../performance/vegetation.md) · 48/48 Node + 5/5 GPU Oracle + 215k 草叶 0.72–1.38 ms + Bend SSS 0.197 ms + Bistro +0.000 ms | `0ec14767` |
 | **M4（已完成）** | VSM 静动分离缓存 + WPO Disable Distance（防风吹爆页） · [设计 §8](../design/eengine-vegetation-system-2026-12.md#8-m4-详细设计vsm-静动分离缓存--wpo-disable-distance) | 见 [M4 集中验收](#m4-集中验收)（M4-G1–G7 全 PASS） | [性能页](../performance/vegetation.md) · 35/35 Node + 7/7 GPU Oracle + 千林 VSM `7.41→0.72 ms`（10.27×）+ Bistro 零税 | `83d5bff2` |
-| **M5（已完成）** | 原版 `polyhaven_pine_fir_forest.blend` 1080p 综合标杆验收 + 退役死链清理 + 通用 VSM 静动预算隔离修复 · [设计 §9](../design/eengine-vegetation-system-2026-12.md#9-m5-详细设计原版-polyhaven-森林-1080p-综合标杆验收与退役死链清理) | 见 [M5 集中验收](#m5-集中验收)（M5-G1–G7 全 PASS） | [性能页](../performance/vegetation.md) · 64/64 Node + 7/7 GPU Oracle + 原版森林 `16.32 ms / 61.3 FPS`（263× 实例压缩）+ Bistro `12.19 ms` 零税 | 本轮提交 |
+| **M5（已完成）** | 原版 `polyhaven_pine_fir_forest.blend` 1080p 综合标杆验收 + 退役死链清理 + 通用 VSM 静动预算隔离修复 · [设计 §9](../design/eengine-vegetation-system-2026-12.md#9-m5-详细设计原版-polyhaven-森林-1080p-综合标杆验收与退役死链清理) | 见 [M5 集中验收](#m5-集中验收)（M5-G1–G7 全 PASS） | [性能页](../performance/vegetation.md) · 64/64 Node + 7/7 GPU Oracle + 原版森林 `16.32 ms / 61.3 FPS`（263× 实例压缩）+ Bistro `12.19 ms` 零税 | `ba6664c1` |
 
 ---
 
@@ -106,8 +106,8 @@ verifies:
 | 前置项 | Owner | 归属 | 状态 | 解除证据 | 受阻时可并行工作 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | 模块 A 空间组剔除与 `frameInstances` v2 | 核心几何 | 卡外 | **已就绪** | 提交 `ad7efeb3`，8/8 实机 GPU Oracle PASS | — |
-| 上游 Filament `41f996de8f` + WickedEngine `0c97cfcd` 许可与源码核读 | 植被 M1 | 卡内前置 | **已就绪** | [设计 §7.1](../design/eengine-vegetation-system-2026-12.md#71-已核源码m1-拟忠实移植) 已逐行核读 | — |
-| 用户批准 M1 设计与模块卡 | 用户 | 卡外审批 | **待确认** | 用户在对话中批准开工 | 仅限文档预览与修订，不改 `engine/src/` |
+| 上游 Filament `41f996de8f` + WickedEngine `0c97cfcd` 许可与源码核读 | 植被 M1 | 卡内前置 | **已就绪** | [设计 §10.1](../design/eengine-vegetation-system-2026-12.md#101-已采用m1m4) 已逐行核读 | — |
+| 用户批准 M1–M5 设计与 `/goal` 执行 | 用户 | 卡外审批 | **已批准** | 用户已授权依序完成 M1–M5 | — |
 
 - **卡内施工顺序（仅表达依赖，不拆小卡）**：
   1. ABI 与编译层：`GpuInstanceAbi`（`WindAnimated` + `bounds_max.w`）+ `GpuScene` / `GpuInstanceGroups` 增量同步 + `Material` / `CanonicalMaterial` / `StandardAppearanceGraph` / `GpuNativeMaterialPublication` / `GpuNativeMaterialScene`（16 下限槽位扣除）；
