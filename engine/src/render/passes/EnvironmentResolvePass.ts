@@ -276,7 +276,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       ${
         clouds
           ? `
-      let position = atmosphere_world_to_planet_radius(origin, environment.world_to_unit, environment.bottom_radius);
+      let safe_origin = vec3f(origin.x, max(origin.y, 0.0), origin.z);
+      let position = atmosphere_world_to_planet_radius(safe_origin, environment.world_to_unit, environment.bottom_radius);
       let sun = normalize(environment.sun_direction_world);
       let moon = normalize(environment.moon_direction_world);
       let sky = atmosphere_sky_transport_lut(
@@ -334,7 +335,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         stars;
           `
           : `
-      let position = atmosphere_world_to_planet_radius(origin, environment.world_to_unit, environment.bottom_radius);
+      let safe_origin = vec3f(origin.x, max(origin.y, 0.0), origin.z);
+      let position = atmosphere_world_to_planet_radius(safe_origin, environment.world_to_unit, environment.bottom_radius);
       let sun = normalize(environment.sun_direction_world);
       let moon = normalize(environment.moon_direction_world);
       let sky = atmosphere_sky_transport_lut(
@@ -417,12 +419,26 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
           sky_view,
           lut_sampler
         ) * environment.sky_luminance_scale;
+        let sky_fog_origin = vec3f(origin.x, max(origin.y, 0.0), origin.z);
+        var sky_fog_dist = fog_params.height_range_and_flags.y;
+        ${
+          clouds
+            ? `let c_dims_sky = vec2i(textureDimensions(cloud_t));
+        let c_coord_sky = clamp(vec2i(uv * vec2f(c_dims_sky)), vec2i(0), c_dims_sky - vec2i(1));
+        let c_depth_sky = textureLoad(cloud_t, c_coord_sky, 0);
+        if (c_depth_sky.w > 0.5 && c_depth_sky.y > 0.1) {
+          let cloud_cov = 1.0 - cloud_trans;
+          let cloud_front_m = c_depth_sky.y * 1000.0;
+          sky_fog_dist = mix(sky_fog_dist, min(sky_fog_dist, cloud_front_m), smoothstep(0.15, 0.85, cloud_cov));
+        }`
+            : ""
+        }
         let fog_sky = fog_evaluate_unified_horizon_lit(
           uv,
-          origin,
+          sky_fog_origin,
           direction,
           0.0,
-          fog_params.height_range_and_flags.y,
+          sky_fog_dist,
           true,
           sky_fog_cloud_vis,
           sky_h_rad,

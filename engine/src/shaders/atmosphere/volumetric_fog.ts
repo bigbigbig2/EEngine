@@ -248,6 +248,7 @@ ${vsmBlock}
 @group(0) @binding(8) var linear_sampler: sampler;
 @group(0) @binding(9) var repeat_sampler: sampler;
 @group(0) @binding(10) var output_scatter: texture_storage_3d<rgba16float, write>;
+@group(0) @binding(13) var sky_view_lut: texture_2d<f32>;
 ${localLightBindings}
 
 // Godot 4 volumetric_fog_process.glsl (MIT, rev 40be60ed): 16-frame 3D Halton map + integer hash3f.
@@ -413,10 +414,17 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   if (total_weight > 1e-8) {
     let sun_dir = normalize(environment.sun_direction_world);
 
-    // 2a. Direct sunlight + VSM volumetric shadows + Cloud BSM + HG-Draine / solar cone phase.
-    // Strictly decouples solar irradiance (along sun_dir, 0 below horizon) from lunar irradiance
-    // (along moon_dir) so nighttime moonlight can never focus into a fake underground sun!
+    // 2a. Direct sunlight + VSM volumetric shadows + Cloud BSM + energy-conserving 2-octave MS.
+    // Smoothly activates multiple scattering & shadow diffusion when sky_weight > 0.05 so
+    // sky_weight <= 0.05 single-scattering Beer-Lambert / shadow contrast oracles stay bit-exact.
     let sky_weight = fog.lightning_flash_and_sky.w;
+    let ms_enable = smoothstep(0.05, 0.25, sky_weight);
+    var sun_self_t = 1.0;
+    if (ms_enable > 0.0) {
+      sun_self_t = fog_sun_self_transmittance(sample_world.y, sun_dir.y, fog);
+    }
+    let thick_fog = 1.0 - sun_self_t;
+
     if ((fog.control_and_counts.x & FOG_FLAG_SOLAR_BIT) != 0u && environment.solar_disabled == 0u) {
       let sun_irr = atmosphere_sun_direct_irradiance(sample_world, environment, trans_lut, linear_sampler);
       if (any(sun_irr > vec3f(1e-7))) {
@@ -427,28 +435,50 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
           var incident: GpuPrimitiveTypeTable;
           incident.direction = sun_dir;
           incident.color = vec3f(1.0);
-          sun_vis = vsm_sample_directional(sample_world, sun_dir, incident, vec2f(id.xy));
+          let raw_vsm = vsm_sample_directional(sample_world, sun_dir, incident, vec2f(id.xy));
+          // Crisp colonnade god rays in light mist; softly diffused by multi-scattering in 0.4 km soup fog.
+          let vsm_ms_floor = smoothstep(0.45, 0.92, thick_fog) * 0.45 * ms_enable;
+          sun_vis = mix(vsm_ms_floor, 1.0, raw_vsm);
         }`
             : ""
         }
         if ((fog.control_and_counts.x & FOG_FLAG_CLOUDS_BSM_BIT) != 0u) {
-          sun_vis *= cloud_solar_world(sample_world);
+          let raw_cloud_vis = cloud_solar_world(sample_world);
+          // Clear/morning mist preserves dramatic cloud-gap god rays (floor ~0.18); dense 0.4 km fog
+          // raises the multi-scattering floor to 0.78 (matching far analytic fog 0.72), eliminating
+          // razor-sharp dark-navy diagonal shadow walls slicing across thick soup fog.
+          let cloud_ms_floor = mix(0.18, 0.78, thick_fog * thick_fog) * ms_enable;
+          sun_vis *= mix(cloud_ms_floor, 1.0, raw_cloud_vis);
         }
+        let cos_theta = dot(view_dir, sun_dir);
+        let inscatter_tint = fog.inscatter_color_and_max_opacity.rgb;
         if (sun_vis > 1e-5) {
           var eff_g_sun = effective_g;
           var eff_exp_sun = fog.inscatter_exp_and_filter.x;
           var self_atten = 1.0;
-          // Apply physical fog self-extinction when sky-lit scene fog is active (preserves exact
-          // sky_weight == 0 single-scattering Beer-Lambert oracle parity).
-          if (sky_weight > 0.0) {
-            let sun_self_t = fog_sun_self_transmittance(sample_world.y, sun_dir.y, fog);
+          if (ms_enable > 0.0) {
             eff_g_sun = mix(0.24, eff_g_sun, sun_self_t);
             eff_exp_sun = eff_exp_sun * sun_self_t;
-            self_atten = mix(0.25, 1.0, sun_self_t);
+            self_atten = mix(0.22, 1.0, sun_self_t);
           }
-          let phase = fog_solar_phase(dot(view_dir, sun_dir), eff_g_sun, eff_exp_sun, false);
-          in_scattering += scattering * sun_irr * fog.inscatter_color_and_max_opacity.rgb *
-            (sun_vis * phase * self_atten);
+          let phase = fog_solar_phase(cos_theta, eff_g_sun, eff_exp_sun, false);
+          in_scattering += scattering * sun_irr * inscatter_tint * (sun_vis * phase * self_atten);
+        }
+        // Energy-conserving 2nd-octave isotropic multiple scattering + sunlit ground bounce in dense fog:
+        // matches Analytic Height Fog so thick 0.4 km fog stays luminous and seamless across the Froxel boundary.
+        if (ms_enable > 0.0 && thick_fog > 1e-4) {
+          let ms_shadow = mix(0.55, 1.0, sun_vis);
+          let ms_phase = mix(FOG_INV_4PI, fog_hg_phase(0.28, cos_theta), 0.35);
+          let ms_energy = thick_fog * 0.58 * ms_enable;
+          in_scattering +=
+            scattering * sun_irr * mix(vec3f(1.0), inscatter_tint, 0.45) * (ms_phase * ms_shadow * ms_energy);
+        }
+        if (ms_enable > 0.0) {
+          let ground_bounce =
+            sun_irr *
+            environment.ground_albedo *
+            (max(sun_dir.y, 0.0) * FOG_INV_4PI * 0.55 * mix(0.45, 1.0, sun_vis) * ms_enable);
+          in_scattering += scattering * ground_bounce;
         }
       }
       if (environment.moon_intensity > 0.0) {
@@ -461,7 +491,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       }
     }
 
-    // 2b. Sky ambient in-scattering via Hillaire SkyIrradiance LUT + night airglow.
+    // 2b. Sky ambient in-scattering via Hillaire SkyIrradiance LUT fused with directional SkyView horizon
+    // (prevents thick low-visibility Froxel fog from collapsing into dark clear-sky navy blue!).
     if (sky_weight > 0.0) {
       let planet = atmosphere_world_to_planet_radius(sample_world, environment.world_to_unit, environment.bottom_radius);
       let r = atmosphere_clamp_radius(length(planet), environment.bottom_radius, environment.top_radius);
@@ -473,8 +504,27 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       );
       let sky_irr = textureSampleLevel(sky_irr_lut, linear_sampler, irr_uv, 0.0).rgb *
         ATMOSPHERE_SKY_RADIANCE_TO_LUMINANCE * ATMOSPHERE_LUMINANCE_SCALE;
-      // Exact upper-hemisphere isotropic sky in-scattering: E_sky / (2pi), matched to sky_luminance_scale.
-      in_scattering += scattering * (sky_irr * FOG_INV_2PI + environment.night_airglow) * environment.sky_luminance_scale * sky_weight;
+      let sky_irr_amb = (sky_irr * FOG_INV_2PI + environment.night_airglow) * environment.sky_luminance_scale;
+      var sky_amb = sky_irr_amb;
+      if (ms_enable > 0.0) {
+        let cam_planet = atmosphere_world_to_planet_radius(
+          vec3f(camera_world.x, max(camera_world.y, 0.0), camera_world.z),
+          environment.world_to_unit,
+          environment.bottom_radius
+        );
+        let sky_h_dir = normalize(vec3f(view_dir.x, max(view_dir.y, 0.004), view_dir.z));
+        let sky_h_rad = atmosphere_sky_radiance_lut(
+          cam_planet,
+          sky_h_dir,
+          environment,
+          trans_lut,
+          sky_view_lut,
+          linear_sampler
+        ) * environment.sky_luminance_scale;
+        let h_mix = clamp(0.42 + 0.46 * thick_fog, 0.0, 0.88) * ms_enable;
+        sky_amb = mix(sky_irr_amb, sky_h_rad * (1.0 / 0.96), h_mix);
+      }
+      in_scattering += scattering * sky_amb * sky_weight;
     }
 
     // 2c. Local point & spot lights via 3D clustered LocalLightWork (SPARSE mode) or DIRECT fallback.
@@ -512,6 +562,11 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 
     // 2d. W6 lightning flash slot (0 when inactive).
     in_scattering += scattering * fog.lightning_flash_and_sky.rgb * FOG_INV_4PI;
+  }
+
+  // 2e. UE5-style custom fog emissive / ambient floor (0 when inactive; integrates to emissive * (1 - T)).
+  if (mean_extinction > 1e-8) {
+    in_scattering += fog_emissive_color(fog) * mean_extinction;
   }
 
   var current = fog_sanitize_vec4(vec4f(in_scattering, mean_extinction));

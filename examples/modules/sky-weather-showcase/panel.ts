@@ -80,6 +80,9 @@ export const PANEL: { title: string; sections: ControlSection[] } = {
       expanded: false,
       controls: [
         { key: "fogEnabled", label: "启用指数高度雾", kind: "boolean", value: true },
+        { key: "fogColor", label: "雾基础颜色 (Albedo)", kind: "color", value: "#f5f8ff" },
+        { key: "fogInscatterColor", label: "太阳前向散射色", kind: "color", value: "#fff8eb" },
+        { key: "fogEmissiveColor", label: "雾自发光底色", kind: "color", value: "#000000" },
         { key: "fogVisibilityKm", label: "主雾能见度 (km)", kind: "number", value: 16.0, min: 0.3, max: 60.0, step: 0.2 },
         { key: "fogBaseHeight", label: "主层基准高度 (m)", kind: "number", value: 30.0, min: -50.0, max: 300.0, step: 2.0 },
         { key: "fogHeightFalloff", label: "主层高度衰减", kind: "number", value: 0.015, min: 0.001, max: 0.2, step: 0.002 },
@@ -87,7 +90,7 @@ export const PANEL: { title: string; sections: ControlSection[] } = {
         { key: "fogSecondBaseHeight", label: "次层基准高度 (m)", kind: "number", value: 5.0, min: -20.0, max: 100.0, step: 1.0 },
         { key: "fogSecondHeightFalloff", label: "次层高度衰减", kind: "number", value: 0.05, min: 0.005, max: 0.4, step: 0.005 },
         { key: "fogStartDistance", label: "起雾距离 (m)", kind: "number", value: 0.0, min: 0.0, max: 500.0, step: 5.0 },
-        { key: "fogMaxDistance", label: "最远积分距离 (m)", kind: "number", value: 100000.0, min: 0.0, max: 100000.0, step: 1000.0 },
+        { key: "fogMaxDistance", label: "最远积分距离 (km)", kind: "number", value: 100.0, min: 0.5, max: 100.0, step: 0.5 },
         { key: "fogMaxOpacity", label: "最大不透明度", kind: "number", value: 1.0, min: 0.0, max: 1.0, step: 0.02 },
         { key: "fogPhaseG", label: "散射相函数 g", kind: "number", value: 0.68, min: -0.5, max: 0.92, step: 0.02 },
         { key: "fogInscatterExponent", label: "太阳前向锥指数", kind: "number", value: 6.0, min: 0.0, max: 24.0, step: 0.5 },
@@ -172,8 +175,8 @@ export const PANEL: { title: string; sections: ControlSection[] } = {
         { key: "cloudPhaseG", label: "银边相函数 g", kind: "number", value: 0.78, min: 0.3, max: 0.92, step: 0.02 },
         { key: "cloudMsBoost", label: "多散射强度 a", kind: "number", value: 0.78, min: 0.1, max: 0.82, step: 0.02 },
         { key: "cloudMsExtinction", label: "多散射消光 b", kind: "number", value: 0.32, min: 0.15, max: 0.85, step: 0.02 },
-        { key: "cloudAmbientGround", label: "云底环境光系数", kind: "number", value: 0.36, min: 0.0, max: 0.85, step: 0.02 },
-        { key: "cloudGroundBounce", label: "地面反光系数", kind: "number", value: 0.95, min: 0.0, max: 2.0, step: 0.05 },
+        { key: "cloudAmbientGround", label: "云底环境光系数", kind: "number", value: 0.46, min: 0.0, max: 0.85, step: 0.02 },
+        { key: "cloudGroundBounce", label: "地面反光系数", kind: "number", value: 0.62, min: 0.0, max: 2.0, step: 0.05 },
         { key: "cloudSelfShadowDist", label: "自阴影步进距 (m)", kind: "number", value: 3200, min: 800, max: 8000, step: 100 },
         { key: "cloudWeatherTile", label: "天气图平铺 (m)", kind: "number", value: 48000, min: 15000, max: 100000, step: 1000 },
         { key: "cirrusCoverage", label: "高层薄云覆盖率", kind: "number", value: 0.42, min: 0.0, max: 1.0, step: 0.02 },
@@ -191,9 +194,9 @@ export const PANEL: { title: string; sections: ControlSection[] } = {
           kind: "select",
           value: "balanced",
           choices: [
-            { value: "performance", label: "Performance (16k + 1幕)" },
-            { value: "balanced", label: "Balanced (32k + 2幕)" },
-            { value: "quality", label: "Quality (64k + 2幕)" }
+            { value: "performance", label: "Performance (16k 3D粒子)" },
+            { value: "balanced", label: "Balanced (32k 3D粒子)" },
+            { value: "quality", label: "Quality (64k 3D粒子)" }
           ]
         },
         {

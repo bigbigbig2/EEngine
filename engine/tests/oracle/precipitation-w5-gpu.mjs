@@ -10,7 +10,7 @@
  * 4. Real GPUQuerySet("timestamp") Performance Budgets @ 1920x1080:
  *    - Steady-state occlusion map: 0.00 ms (0 redraw passes)
  *    - Incremental occlusion map redraw: <= 0.25 ms
- *    - Balanced 32k simulate + render (curtains + streaks/splashes): <= 0.55 ms
+ *    - Balanced 32k simulate + render (3-tier 3D particles + splashes): <= 0.55 ms
  * 5. Anchor A5 Zero-VRAM Release:
  *    - Disabling weather releases both `PrecipitationPass` and `PrecipitationOcclusionPass` to strictly 0 B.
  */

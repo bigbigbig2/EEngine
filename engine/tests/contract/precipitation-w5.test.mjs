@@ -134,9 +134,7 @@ test("Precipitation quality tiers are strictly monotonic across capacities and V
   const qual = PRECIPITATION_QUALITY_SPECS.quality;
   assert.ok(perf.maxParticles < bal.maxParticles && bal.maxParticles < qual.maxParticles);
   assert.ok(perf.particleBufferBytes < bal.particleBufferBytes && bal.particleBufferBytes < qual.particleBufferBytes);
-  assert.equal(perf.curtainLayers, 1);
-  assert.equal(bal.curtainLayers, 2);
-  assert.equal(qual.curtainLayers, 2);
+  assert.ok(perf.indexBufferBytes < bal.indexBufferBytes && bal.indexBufferBytes < qual.indexBufferBytes);
 });
 
 test("FrameProgram places precipitation-occlusion before surface and precipitation after FSR3/TAA & before bloom", () => {

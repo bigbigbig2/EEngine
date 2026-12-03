@@ -91,7 +91,9 @@ fn cloud_compose(front: CloudOptics, back: CloudOptics) -> CloudOptics {
 }
 
 fn cloud_planet(world: vec3f, parameters: CloudParameters) -> vec3f {
-  return world * (parameters.control.w * 1000.0) + vec3f(0.0, CLOUD_PLANET_RADIUS_M, 0.0);
+  // Clamp altitude >= 0 so cameras below y = 0 never enter the Earth sphere interior.
+  let safe_world = vec3f(world.x, max(world.y, 0.0), world.z);
+  return safe_world * (parameters.control.w * 1000.0) + vec3f(0.0, CLOUD_PLANET_RADIUS_M, 0.0);
 }
 
 fn cloud_sphere(origin: vec3f, direction: vec3f, radius: f32) -> vec2f {
@@ -594,10 +596,12 @@ fn cloud_volumetric_ground_contribution(
 }
 
 // Faithful WickedEngine SampleAmbientLight: physical hemispherical SkyIrradiance LUT / (2*pi)
-// weighted by height-dependent sky visibility clamp(ambientGroundMultiplier + heightFraction, 0, 1).
+// weighted by height-dependent sky visibility clamp(ambientGroundMultiplier + heightFraction, 0, 1),
+// with energy-neutral cool sky-scatter tint on cloud undersides (UE5/MSFS clean silver-slate bases).
 fn cloud_sample_ambient_light(height_frac: f32, sky_irr_hemi: vec3f) -> vec3f {
   let top_contrib = clamp(cloud_parameters.light_z.w + height_frac, 0.0, 1.0);
-  return top_contrib * (sky_irr_hemi * CLOUD_INV_2PI);
+  let cool_base = mix(vec3f(0.88, 0.95, 1.12), vec3f(1.0), smoothstep(0.0, 0.45, height_frac));
+  return top_contrib * cool_base * (sky_irr_hemi * CLOUD_INV_2PI);
 }
 
 // W6 pre-allocated intra-cloud lightning point light slot (0 cost when intensity == 0).

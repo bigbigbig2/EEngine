@@ -116,6 +116,52 @@ fn extract(@builtin(global_invocation_id) id: vec3u) {
   textureStore(output, vec2i(id.xy), vec4f(c / 64.0, 1.0));
 }
 
+fn lens_feature_sample(c: vec3f, p: f32) -> vec3f {
+  // Dedicated high-HDR lens flare extraction (decoupled from Bloom's CAP=5.2 firefly clamp):
+  // strictly ignores bright sunlit clouds, snow, and walls (l/p <= 2.5) while preserving
+  // high dynamic headroom (up to 32x white) for unoccluded sun disks & blazing speculars.
+  let s = max(c / p, vec3f(0.0));
+  let l = dot(s, vec3f(0.2126, 0.7152, 0.0722));
+  const THRESHOLD: f32 = 3.2;
+  if (l <= THRESHOLD) {
+    return vec3f(0.0);
+  }
+  const KNEE: f32 = 8.0;
+  const CAP: f32 = 32.0;
+  var mapped = s;
+  if (l > KNEE) {
+    let over = l - KNEE;
+    let span = CAP - KNEE;
+    let soft_l = KNEE + (over * span) / (over + span);
+    mapped = s * (soft_l / max(l, 1e-6));
+  }
+  let excess = max(mapped - vec3f(THRESHOLD), vec3f(0.0));
+  return excess * p;
+}
+
+@compute @workgroup_size(8, 8)
+fn lens_feature(@builtin(global_invocation_id) id: vec3u) {
+  if (id.x >= size.width || id.y >= size.height) {
+    return;
+  }
+  let pre = max(pre_exposure[0], 1e-6);
+  let out_size = vec2f(f32(size.width), f32(size.height));
+  let src_texel = 1.0 / max(vec2f(textureDimensions(source)), vec2f(1.0));
+  let uv = (vec2f(id.xy) + vec2f(0.5)) / out_size;
+  // 4 bilinear taps cover the full 4x4 full-res footprint (1/4-res feature extraction, 0 subpixel shimmer).
+  let s0 = textureSampleLevel(source, bloom_sampler, uv + vec2f(-src_texel.x, -src_texel.y), 0.0).rgb;
+  let s1 = textureSampleLevel(source, bloom_sampler, uv + vec2f(src_texel.x, -src_texel.y), 0.0).rgb;
+  let s2 = textureSampleLevel(source, bloom_sampler, uv + vec2f(-src_texel.x, src_texel.y), 0.0).rgb;
+  let s3 = textureSampleLevel(source, bloom_sampler, uv + vec2f(src_texel.x, src_texel.y), 0.0).rgb;
+  let c =
+    (lens_feature_sample(s0, pre) +
+      lens_feature_sample(s1, pre) +
+      lens_feature_sample(s2, pre) +
+      lens_feature_sample(s3, pre)) *
+    0.25;
+  textureStore(output, vec2i(id.xy), vec4f(c, 1.0));
+}
+
 @compute @workgroup_size(8, 8)
 fn downsample(@builtin(global_invocation_id) id: vec3u) {
   if (id.x >= size.width || id.y >= size.height) {
@@ -214,23 +260,11 @@ struct LensFlareParams {
 @group(2) @binding(5) var lf_sampler: sampler;
 @group(2) @binding(6) var<storage, read> lf_pre_exposure: array<f32>;
 
-fn lf_threshold_color(c: vec3f, flare_floor: f32) -> vec3f {
-  let l = dot(c, vec3f(0.2126, 0.7152, 0.0722));
-  if (l <= flare_floor) {
-    return vec3f(0.0);
-  }
-  let knee = flare_floor * 0.5;
-  let soft = clamp((l - flare_floor) / max(knee, 1e-5), 0.0, 1.0);
-  let gain = ((l - flare_floor) / max(l, 1e-5)) * (0.35 + 0.65 * soft);
-  return max(c * gain, vec3f(0.0));
-}
-
 fn lf_sample_chromatic(
   tex: texture_2d<f32>,
   uv: vec2f,
   dir: vec2f,
-  aberr: f32,
-  flare_floor: f32
+  aberr: f32
 ) -> vec3f {
   let uv_r = uv + dir * aberr;
   let uv_g = uv;
@@ -241,12 +275,12 @@ fn lf_sample_chromatic(
   let r = select(0.0, textureSampleLevel(tex, lf_sampler, uv_r, 0.0).r, in_r);
   let g = select(0.0, textureSampleLevel(tex, lf_sampler, uv_g, 0.0).g, in_g);
   let b = select(0.0, textureSampleLevel(tex, lf_sampler, uv_b, 0.0).b, in_b);
-  return lf_threshold_color(max(vec3f(r, g, b), vec3f(0.0)), flare_floor);
+  return max(vec3f(r, g, b), vec3f(0.0));
 }
 
 fn lf_screen_vignette(uv: vec2f) -> f32 {
   let d = length((uv - vec2f(0.5)) * 2.0);
-  return pow(clamp(1.0 - d * 0.68, 0.0, 1.0), 1.8);
+  return smoothstep(1.42, 0.28, d);
 }
 
 @compute @workgroup_size(8, 8)
@@ -257,9 +291,6 @@ fn lens_flare(@builtin(global_invocation_id) id: vec3u) {
   let p = vec2i(id.xy);
   let base_bloom = textureLoad(lf_bloom, p, 0).rgb;
   let pre = max(lf_pre_exposure[0], 1e-6);
-  // Strict highlight gate: only true intense solar / blazing HDR peaks trigger optical glass flare,
-  // preventing dim night lanterns or broad cloud rims from spawning stray ghosts.
-  let flare_floor = pre * 0.90;
   let uv = (vec2f(p) + vec2f(0.5)) / vec2f(f32(lf_params.width), f32(lf_params.height));
   let aspect_v = vec2f(lf_params.aspect, 1.0);
   let inv_aspect = vec2f(1.0 / max(lf_params.aspect, 0.25), 1.0);
@@ -270,60 +301,68 @@ fn lens_flare(@builtin(global_invocation_id) id: vec3u) {
 
   var flare = vec3f(0.0);
 
-  // 1. Chromatic Aberration Halo Ring (Takram LensFlareNode / UE4 Lena Piquet).
+  // 1. Chromatic Aberration Diffraction Halo Arc (Takram LensFlareNode / UE5).
+  // Samples soft 1/8-res bokeh feature buffer with tangential arc smoothing & spectral dispersion.
   if (lf_params.halo_intensity > 1e-4) {
     let radial_vec = ghost_vec * aspect_v;
     let radial_len = length(radial_vec);
     let halo_dir = select(vec2f(1.0, 0.0), radial_vec / max(radial_len, 1e-5), radial_len > 1e-5);
-    let band_half = lf_params.halo_thickness * 0.22;
-    let radii = array<f32, 3>(
-      max(lf_params.halo_radius - band_half, 0.04),
-      lf_params.halo_radius,
-      lf_params.halo_radius + band_half
-    );
-    let band_w = array<f32, 3>(0.25, 0.50, 0.25);
+    let halo_tan = vec2f(-halo_dir.y, halo_dir.x);
+    let band_half = lf_params.halo_thickness * 0.45;
+    let r_offs = array<f32, 3>(-0.75, 0.0, 0.75);
+    let r_w = array<f32, 3>(0.24, 0.52, 0.24);
+    let t_offs = array<f32, 3>(-0.022, 0.0, 0.022);
+    let t_w = array<f32, 3>(0.26, 0.48, 0.26);
     var halo_col = vec3f(0.0);
     for (var b = 0; b < 3; b++) {
-      let s_uv = flip_uv + halo_dir * radii[b] * inv_aspect;
-      let center_dist = length((vec2f(0.5) - s_uv) * aspect_v) / max(diag_half, 0.5);
-      let ring_w = pow(clamp(1.0 - center_dist, 0.0, 1.0), 2.4);
-      halo_col +=
-        lf_sample_chromatic(lf_mip1, s_uv, halo_dir * inv_aspect, aberr * 1.15, flare_floor * 0.85) *
-        (ring_w * band_w[b]);
+      let r_cur = max(lf_params.halo_radius + r_offs[b] * band_half, 0.05);
+      let s_base = flip_uv + halo_dir * r_cur * inv_aspect;
+      let center_dist = length((vec2f(0.5) - s_base) * aspect_v) / max(diag_half, 0.5);
+      let ring_w = pow(clamp(1.0 - center_dist * 0.88, 0.0, 1.0), 1.35) * r_w[b];
+      for (var t = 0; t < 3; t++) {
+        let s_uv = s_base + halo_tan * t_offs[t] * inv_aspect;
+        halo_col +=
+          lf_sample_chromatic(lf_mip2, s_uv, halo_dir * inv_aspect, aberr * 2.8) *
+          (ring_w * t_w[t]);
+      }
     }
-    let edge_w = smoothstep(0.0, 0.12, radial_len) * lf_screen_vignette(uv);
+    let edge_w = smoothstep(0.04, 0.18, radial_len) * lf_screen_vignette(uv);
     flare += halo_col * (edge_w * lf_params.halo_intensity * 1.35);
   }
 
-  // 2. Subtle Coated Optical Ghosts along screen-center axis (4 low-gain reflections).
+  // 2. Multi-Coated Optical Lens Ghosts (5 well-spaced bokeh reflections along screen-center axis).
   if (lf_params.ghost_intensity > 1e-4) {
-    let disp = ghost_vec * 0.42;
-    let disp_len = length(disp);
-    let disp_dir = select(vec2f(1.0, 0.0), disp / max(disp_len, 1e-5), disp_len > 1e-5);
-    let tints = array<vec3f, 4>(
-      vec3f(1.04, 0.96, 0.88),
-      vec3f(0.88, 0.97, 1.06),
-      vec3f(0.95, 0.91, 1.05),
-      vec3f(1.03, 0.94, 0.86)
+    let disp_len = length(ghost_vec);
+    let disp_dir = select(vec2f(1.0, 0.0), ghost_vec / max(disp_len, 1e-5), disp_len > 1e-5);
+    // Position multiplier k = 1 / inv_scale places reflections at k = {-1.32, -0.70, -0.32, +0.48, +1.48} * S.
+    let inv_scales = array<f32, 5>(-0.76, -1.42, -3.10, 2.08, 0.68);
+    let tints = array<vec3f, 5>(
+      vec3f(0.84, 1.06, 1.18),
+      vec3f(0.76, 1.12, 0.94),
+      vec3f(1.08, 0.86, 1.16),
+      vec3f(1.16, 0.96, 0.74),
+      vec3f(0.92, 0.88, 1.18)
     );
+    let weights = array<f32, 5>(0.68, 1.08, 0.88, 0.60, 0.64);
     var ghosts = vec3f(0.0);
-    for (var i = 0; i < 4; i++) {
-      let g_uv = flip_uv + disp * (f32(i) + 1.0);
+    for (var i = 0; i < 5; i++) {
+      let g_uv = vec2f(0.5) + ghost_vec * inv_scales[i];
       if (all(g_uv >= vec2f(0.0)) && all(g_uv <= vec2f(1.0))) {
-        let w = pow(clamp(1.0 - length((g_uv - vec2f(0.5)) * 1.42), 0.0, 1.0), 2.6);
+        let g_dist = length((g_uv - vec2f(0.5)) * 1.35);
+        let w = pow(clamp(1.0 - g_dist, 0.0, 1.0), 1.65) * weights[i];
         ghosts +=
-          lf_sample_chromatic(lf_mip2, g_uv, disp_dir, aberr * 0.65, flare_floor * 0.92) *
+          lf_sample_chromatic(lf_mip2, g_uv, disp_dir, aberr * 1.45) *
           tints[i] *
           w;
       }
     }
-    flare += ghosts * (lf_params.ghost_intensity * 0.95);
+    flare += ghosts * (lf_params.ghost_intensity * 1.05);
   }
 
-  // 3. Takram-style 6-ray continuous silky diffraction Glare starburst spikes.
-  // Dense 1-texel step spacing on 1/4-res mip1 guarantees smooth continuous streaks with zero dotted beads.
+  // 3. Silky Bead-Free 6-Ray Iris Diffraction Glare Starburst (UE5 / Takram 6-blade aperture).
+  // Tight 1/4-res inner core (0.5 texel steps) + Nyquist-oversampled 1/8-res outer rays (0.62 texel steps)
+  // completely eliminate dotted/beaded ray stepping while preserving crisp optical prism sheen.
   if (lf_params.glare_intensity > 1e-4) {
-    // 3 symmetric axes rotated by 15 deg (15, 75, 135 deg) -> 6 silky starburst rays.
     let axes = array<vec2f, 3>(
       vec2f(0.9659258, 0.2588190),
       vec2f(0.2588190, 0.9659258),
@@ -332,22 +371,39 @@ fn lens_flare(@builtin(global_invocation_id) id: vec3u) {
     var glare = vec3f(0.0);
     for (var a = 0; a < 3; a++) {
       let dir = axes[a] * inv_aspect;
-      var decay = 0.90;
-      for (var s = 1; s <= 16; s++) {
+      let disp_spec = dir * (aberr * 0.24);
+      // Inner sharp core bridge on 1/4-res feature buffer
+      var core_decay = 0.85;
+      for (var c = 1; c <= 4; c++) {
+        let off = dir * (f32(c) * 0.0020);
+        let tap_pos = lf_sample_chromatic(lf_mip1, uv + off, disp_spec, 1.0);
+        let tap_neg = lf_sample_chromatic(lf_mip1, uv - off, -disp_spec, 1.0);
+        glare += (tap_pos + tap_neg) * (vec3f(1.08, 1.00, 0.90) * core_decay * 0.22);
+        core_decay *= 0.76;
+      }
+      // Silky Nyquist-oversampled outer diffraction spikes on 1/8-res soft bokeh buffer
+      var decay = 0.94;
+      for (var s = 1; s <= 30; s++) {
         let sf = f32(s);
-        let dist = sf * 0.0038 * (1.0 + sf * 0.035);
-        let off = dir * dist;
-        // Delicate warm-to-cool spectral sheen without detaching RGB into dotted beads.
-        let tip = sf / 16.0;
-        let spectral = mix(vec3f(1.04, 0.99, 0.93), vec3f(0.88, 0.96, 1.08), tip);
-        let disp_spec = dir * (aberr * 0.14);
-        let tap_pos = lf_sample_chromatic(lf_mip1, uv + off, disp_spec, 1.0, flare_floor);
-        let tap_neg = lf_sample_chromatic(lf_mip1, uv - off, -disp_spec, 1.0, flare_floor);
-        glare += (tap_pos + tap_neg) * spectral * decay;
-        decay *= 0.85;
+        let off = dir * (sf * 0.0046);
+        let tip = sf / 30.0;
+        let spectral = mix(vec3f(1.08, 0.99, 0.88), vec3f(0.78, 0.94, 1.16), tip);
+        let tap_pos = lf_sample_chromatic(lf_mip2, uv + off, disp_spec, 1.0);
+        let tap_neg = lf_sample_chromatic(lf_mip2, uv - off, -disp_spec, 1.0);
+        glare += (tap_pos + tap_neg) * (spectral * decay);
+        decay *= 0.905;
       }
     }
-    flare += glare * (lf_params.glare_intensity * 0.16);
+    flare += glare * (lf_params.glare_intensity * 0.23);
+  }
+
+  // Soft cinematic headroom limiter so max-intensity sliders never blow out or overflow f16.
+  let flare_luma = dot(flare, vec3f(0.2126, 0.7152, 0.0722));
+  let flare_cap = pre * 28.0;
+  if (flare_luma > flare_cap * 0.5) {
+    let over = flare_luma - flare_cap * 0.5;
+    let soft_l = flare_cap * 0.5 + (over * flare_cap * 0.5) / (over + flare_cap * 0.5);
+    flare *= soft_l / max(flare_luma, 1e-6);
   }
 
   textureStore(lf_output, p, vec4f(max(base_bloom + flare, vec3f(0.0)), 1.0));
@@ -363,6 +419,7 @@ export class BloomPass {
   private readonly extractPipeline: PreparedComputePipeline;
   private readonly downPipeline: PreparedComputePipeline;
   private readonly upPipeline: PreparedComputePipeline;
+  private readonly lensFeaturePipeline: PreparedComputePipeline;
   private readonly lensFlarePipeline: PreparedComputePipeline;
   private lensFlareUniform: GPUBuffer | null = null;
   private readonly lensFlareScratch = new ArrayBuffer(LENS_FLARE_UNIFORM_BYTES);
@@ -459,6 +516,11 @@ export class BloomPass {
       layout: device.createPipelineLayout({ bindGroupLayouts: [emptyLayout, this.upLayout] }),
       compute: { module, entryPoint: "upsample" }
     });
+    this.lensFeaturePipeline = new PreparedComputePipeline(device, {
+      label: "Bloom/lens feature",
+      layout: device.createPipelineLayout({ bindGroupLayouts: [this.extractLayout] }),
+      compute: { module, entryPoint: "lens_feature" }
+    });
     this.lensFlarePipeline = new PreparedComputePipeline(device, {
       label: "Bloom/lens flare",
       layout: device.createPipelineLayout({
@@ -482,6 +544,7 @@ export class BloomPass {
       this.extractPipeline.prepare(),
       this.downPipeline.prepare(),
       this.upPipeline.prepare(),
+      this.lensFeaturePipeline.prepare(),
       this.lensFlarePipeline.prepare()
     ]);
   }
@@ -633,9 +696,6 @@ export class BloomPass {
       levels.push(output);
     }
 
-    const rawMip1 = levels[1]!;
-    const rawMip2 = levels[2]!;
-
     for (let level = 3; level >= 0; level--) {
       const low = levels[level + 1]!;
       const high = levels[level]!;
@@ -675,7 +735,66 @@ export class BloomPass {
 
     if (input.lensFlareEnabled) {
       const bloomOut = levels[0]!;
+      const [feat1W, feat1H] = extent(2);
+      const [feat2W, feat2H] = extent(3);
       const [lfW, lfH] = extent(1);
+
+      // 1/4-res dedicated high-HDR solar/specular feature extraction (decoupled from Bloom CAP=5.2)
+      let lfFeat1 = -1;
+      const featNode = graph.add(
+        "Bloom/lens feature",
+        { width: feat1W, height: feat1H },
+        (data, res, ctx) => {
+          const command = ctx.encoder as GPUCommandContext;
+          const sizeBuffer = this.obtainSizeBuffer(baseWidth, baseHeight);
+          const group = this.bindGroups.create(this.device, {
+            layout: this.extractLayout,
+            entries: [
+              { binding: 0, resource: resolveTextureView(res.get(input.scene)) },
+              { binding: 1, resource: resolveTextureView(res.get(lfFeat1)) },
+              { binding: 2, resource: { buffer: sizeBuffer, offset: UNIFORM_STRIDE, size: 16 } },
+              { binding: 3, resource: { buffer: res.get(input.preExposure) as GPUBuffer } },
+              { binding: 4, resource: this.sampler }
+            ]
+          });
+          const pass = beginNativeComputePass(command, 169, { label: "Bloom/lens feature" });
+          pass.setPipeline(this.lensFeaturePipeline.requirePrepared());
+          pass.setBindGroup(0, group);
+          pass.dispatchWorkgroups(Math.ceil(data.width / 8), Math.ceil(data.height / 8));
+          pass.end();
+        }
+      );
+      lfFeat1 = make(featNode, "Bloom/lens_feat1", 2);
+      featNode.read(input.scene);
+      featNode.read(input.preExposure);
+
+      // 1/8-res soft-bokeh feature downsample for coated optical lens ghosts
+      let lfFeat2 = -1;
+      const feat2Node = graph.add(
+        "Bloom/lens feature blur",
+        { width: feat2W, height: feat2H },
+        (data, res, ctx) => {
+          const command = ctx.encoder as GPUCommandContext;
+          const sizeBuffer = this.obtainSizeBuffer(baseWidth, baseHeight);
+          const group = this.bindGroups.create(this.device, {
+            layout: this.downLayout,
+            entries: [
+              { binding: 0, resource: resolveTextureView(res.get(lfFeat1)) },
+              { binding: 1, resource: resolveTextureView(res.get(lfFeat2)) },
+              { binding: 2, resource: { buffer: sizeBuffer, offset: UNIFORM_STRIDE * 2, size: 16 } },
+              { binding: 4, resource: this.sampler }
+            ]
+          });
+          const pass = beginNativeComputePass(command, 169, { label: "Bloom/lens feature blur" });
+          pass.setPipeline(this.downPipeline.requirePrepared());
+          pass.setBindGroup(0, group);
+          pass.dispatchWorkgroups(Math.ceil(data.width / 8), Math.ceil(data.height / 8));
+          pass.end();
+        }
+      );
+      lfFeat2 = make(feat2Node, "Bloom/lens_feat2", 3);
+      feat2Node.read(lfFeat1);
+
       let flareOutput = -1;
       const flareNode = graph.add(
         "Bloom/lens flare",
@@ -707,8 +826,8 @@ export class BloomPass {
             layout: this.lensFlareLayout,
             entries: [
               { binding: 0, resource: resolveTextureView(res.get(bloomOut)) },
-              { binding: 1, resource: resolveTextureView(res.get(rawMip1)) },
-              { binding: 2, resource: resolveTextureView(res.get(rawMip2)) },
+              { binding: 1, resource: resolveTextureView(res.get(lfFeat1)) },
+              { binding: 2, resource: resolveTextureView(res.get(lfFeat2)) },
               { binding: 3, resource: resolveTextureView(res.get(flareOutput)) },
               { binding: 4, resource: { buffer: lensFlareUniform } },
               { binding: 5, resource: this.sampler },
@@ -724,8 +843,8 @@ export class BloomPass {
       );
       flareOutput = make(flareNode, "Bloom/up0_lens", 1);
       flareNode.read(bloomOut);
-      flareNode.read(rawMip1);
-      flareNode.read(rawMip2);
+      flareNode.read(lfFeat1);
+      flareNode.read(lfFeat2);
       flareNode.read(input.preExposure);
       return flareOutput;
     }
