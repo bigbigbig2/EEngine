@@ -214,6 +214,20 @@ export const PANEL: { title: string; sections: ControlSection[] } = {
       ]
     },
     {
+      title: "光照与环境 / 地表天气响应 (W7)",
+      expanded: false,
+      controls: [
+        { key: "surfaceWeatherEnabled", label: "启用地表潮湿与积雪", kind: "boolean", value: true },
+        { key: "surfaceWetness", label: "潮湿程度 (Wetness)", kind: "number", value: 0.0, min: 0.0, max: 1.0, step: 0.02 },
+        { key: "surfacePuddleLevel", label: "水平面积水 (Puddle)", kind: "number", value: 0.0, min: 0.0, max: 1.0, step: 0.02 },
+        { key: "surfaceRippleIntensity", label: "雨滴涟漪强度", kind: "number", value: 0.0, min: 0.0, max: 1.0, step: 0.02 },
+        { key: "surfaceSnowAccumulation", label: "坡度积雪厚度 (Snow)", kind: "number", value: 0.0, min: 0.0, max: 1.0, step: 0.02 },
+        { key: "surfaceSnowSlopeThreshold", label: "积雪坡度阈值 (N.y)", kind: "number", value: 0.62, min: 0.35, max: 0.92, step: 0.02 },
+        { key: "surfacePorosity", label: "多孔吸水压暗系数", kind: "number", value: 0.65, min: 0.0, max: 1.0, step: 0.02 },
+        { key: "surfaceSparkle", label: "积雪冰晶闪点", kind: "number", value: 0.65, min: 0.0, max: 1.0, step: 0.02 }
+      ]
+    },
+    {
       title: "光照与环境 / 全局风场",
       expanded: false,
       controls: [

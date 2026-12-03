@@ -13,7 +13,8 @@ import {
   type PrecipitationType,
   type WeatherCoreControls,
   type WeatherPhysicalOverrides,
-  type WeatherPresetId
+  type WeatherPresetId,
+  type WeatherSurfaceTuning
 } from "../../../engine/src/index.ts";
 import { mountDemoDevTools } from "../../shared/devtools-host.ts";
 import { ExampleControls } from "../../shared/example-controls.ts";
@@ -60,6 +61,16 @@ interface ShowcaseHandle {
     dropletSize?: number;
     streakLength?: number;
   }) => void;
+  setSurfaceWeather: (options: {
+    enabled?: boolean;
+    wetness?: number;
+    puddleLevel?: number;
+    snowAccumulation?: number;
+    rippleIntensity?: number;
+    snowSlopeThreshold?: number;
+    porosityDefault?: number;
+    sparkleIntensity?: number;
+  }) => void;
   disableAllWeather: () => void;
   setCinemaMode: (on: boolean) => void;
   setDayCycle: (on: boolean) => void;
@@ -89,6 +100,10 @@ interface ShowcaseHandle {
     precipitationType: PrecipitationType;
     precipitationIntensity: number;
     precipitationQuality: PrecipitationQuality;
+    surfaceWetness: number;
+    surfacePuddleLevel: number;
+    surfaceSnowAccumulation: number;
+    surfaceWeatherEnabled: boolean;
     quality: string;
     cloudQuality: CloudQuality;
     preset: WeatherPresetId;
@@ -127,12 +142,13 @@ interface MutableOverrides {
   fog: Partial<HeightFogSettings>;
   lightShafts: ShowcaseLightShaftOverrides;
   wind: NonNullable<WeatherPhysicalOverrides["wind"]>;
+  surface: Partial<WeatherSurfaceTuning>;
   sunStrength?: number;
   skyLuminanceScale?: number;
 }
 
 function emptyOverrides(): MutableOverrides {
-  return { atmosphere: {}, clouds: {}, fog: {}, lightShafts: {}, wind: {} };
+  return { atmosphere: {}, clouds: {}, fog: {}, lightShafts: {}, wind: {}, surface: {} };
 }
 
 async function main(): Promise<void> {
@@ -194,6 +210,7 @@ async function main(): Promise<void> {
       fog: fogOv,
       ...(Object.keys(userOverrides.lightShafts).length > 0 ? { lightShafts: userOverrides.lightShafts } : {}),
       ...(Object.keys(userOverrides.wind).length > 0 ? { wind: userOverrides.wind } : {}),
+      ...(Object.keys(userOverrides.surface).length > 0 ? { surface: userOverrides.surface } : {}),
       ...(userOverrides.sunStrength !== undefined ? { sunStrength: userOverrides.sunStrength } : {}),
       ...(userOverrides.skyLuminanceScale !== undefined
         ? { skyLuminanceScale: userOverrides.skyLuminanceScale }
@@ -324,6 +341,24 @@ async function main(): Promise<void> {
     ui.edit("dropletSize", Number(snap.precipitation.dropletSize.toFixed(2)));
     ui.edit("streakLength", Number(snap.precipitation.streakLength.toFixed(2)));
 
+    // Surface Weather (W7)
+    ui.edit("surfaceWeatherEnabled", snap.controls.surfaceWeatherEnabled);
+    ui.edit("surfaceWetness", Number(snap.surface.wetness.toFixed(2)));
+    ui.edit("surfacePuddleLevel", Number(snap.surface.puddleLevel.toFixed(2)));
+    ui.edit(
+      "surfaceRippleIntensity",
+      Number(
+        (
+          snap.surfaceTuning.rippleIntensity ??
+          (snap.precipitation.type === "rain" ? snap.precipitation.intensity : 0)
+        ).toFixed(2)
+      )
+    );
+    ui.edit("surfaceSnowAccumulation", Number(snap.surface.snowAccumulation.toFixed(2)));
+    ui.edit("surfaceSnowSlopeThreshold", Number(snap.surfaceTuning.snowSlopeThreshold.toFixed(2)));
+    ui.edit("surfacePorosity", Number(snap.surfaceTuning.porosityDefault.toFixed(2)));
+    ui.edit("surfaceSparkle", Number(snap.surfaceTuning.sparkleIntensity.toFixed(2)));
+
     // Global Wind
     ui.edit("windSpeed", snap.controls.windSpeed ?? def.wind.speedMetersPerSecond);
     ui.edit("windDirectionDeg", snap.controls.windDirectionDeg ?? def.wind.directionDeg);
@@ -348,9 +383,10 @@ async function main(): Promise<void> {
       fogEnabled: true,
       froxelEnabled: true,
       lightShaftsEnabled: true,
-      precipitationEnabled: true
+      precipitationEnabled: true,
+      surfaceWeatherEnabled: true
     });
-    scene.weather.setPreset(presetId, { syncTimeOfDay: syncTime });
+    scene.weather.setPreset(presetId, { syncTimeOfDay: syncTime, syncSurface: true });
     if (syncTime && mapping) {
       scene.weather.setTimeOfDay(mapping.timeOfDay);
     }
@@ -450,6 +486,10 @@ async function main(): Promise<void> {
       precipitationType: snap.precipitation.type,
       precipitationIntensity: Number(snap.precipitation.intensity.toFixed(2)),
       precipitationQuality: snap.precipitation.quality,
+      surfaceWetness: Number(snap.surface.wetness.toFixed(2)),
+      surfacePuddleLevel: Number(snap.surface.puddleLevel.toFixed(2)),
+      surfaceSnowAccumulation: Number(snap.surface.snowAccumulation.toFixed(2)),
+      surfaceWeatherEnabled: snap.controls.surfaceWeatherEnabled,
       quality: vram.quality,
       cloudQuality: snap.controls.cloudQuality,
       preset: snap.preset,
@@ -713,6 +753,36 @@ async function main(): Promise<void> {
     scene.weather.configure({ streakLength: ui.number("streakLength") });
   }));
 
+  // --- Surface Weather (W7) bindings ---
+  ui.onChange("surfaceWeatherEnabled", guard(() => {
+    scene.weather.configure({ surfaceWeatherEnabled: ui.flag("surfaceWeatherEnabled") });
+  }));
+  ui.onChange("surfaceWetness", guard(() => {
+    scene.weather.setInertiaState({ wetness: ui.number("surfaceWetness") });
+  }));
+  ui.onChange("surfacePuddleLevel", guard(() => {
+    scene.weather.setInertiaState({ puddleLevel: ui.number("surfacePuddleLevel") });
+  }));
+  ui.onChange("surfaceRippleIntensity", guard(() => {
+    userOverrides.surface = { ...userOverrides.surface, rippleIntensity: ui.number("surfaceRippleIntensity") };
+    publishAllOverrides();
+  }));
+  ui.onChange("surfaceSnowAccumulation", guard(() => {
+    scene.weather.setInertiaState({ snowAccumulation: ui.number("surfaceSnowAccumulation") });
+  }));
+  ui.onChange("surfaceSnowSlopeThreshold", guard(() => {
+    userOverrides.surface = { ...userOverrides.surface, snowSlopeThreshold: ui.number("surfaceSnowSlopeThreshold") };
+    publishAllOverrides();
+  }));
+  ui.onChange("surfacePorosity", guard(() => {
+    userOverrides.surface = { ...userOverrides.surface, porosityDefault: ui.number("surfacePorosity") };
+    publishAllOverrides();
+  }));
+  ui.onChange("surfaceSparkle", guard(() => {
+    userOverrides.surface = { ...userOverrides.surface, sparkleIntensity: ui.number("surfaceSparkle") };
+    publishAllOverrides();
+  }));
+
   // --- Global Wind bindings ---
   ui.onChange("windSpeed", guard(() => {
     scene.weather.configure({ windSpeed: ui.number("windSpeed") });
@@ -736,6 +806,10 @@ async function main(): Promise<void> {
   ui.metric("shafts-vram", "Shafts VRAM", () => `${readTelemetry().shaftsMiB.toFixed(2)} MiB`);
   ui.metric("precip-vram", "Precip VRAM", () => `${readTelemetry().precipMiB.toFixed(2)} MiB`);
   ui.metric("occl-vram", "Occl VRAM", () => `${readTelemetry().occlusionMiB.toFixed(2)} MiB`);
+  ui.metric("surface-weather", "Surface (Wet/Snow)", () => {
+    const t = readTelemetry();
+    return `${t.surfaceWetness.toFixed(2)} / ${t.surfaceSnowAccumulation.toFixed(2)}`;
+  });
 
   window.addEventListener("keydown", (e) => {
     if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) {
@@ -849,6 +923,38 @@ async function main(): Promise<void> {
         ...(options.dropletSize !== undefined ? { dropletSize: options.dropletSize } : {}),
         ...(options.streakLength !== undefined ? { streakLength: options.streakLength } : {})
       });
+      syncUiFromWeather();
+    },
+    setSurfaceWeather: (options) => {
+      if (options.enabled !== undefined) {
+        scene.weather.configure({ surfaceWeatherEnabled: options.enabled });
+      }
+      if (
+        options.wetness !== undefined ||
+        options.puddleLevel !== undefined ||
+        options.snowAccumulation !== undefined
+      ) {
+        scene.weather.setInertiaState({
+          ...(options.wetness !== undefined ? { wetness: options.wetness } : {}),
+          ...(options.puddleLevel !== undefined ? { puddleLevel: options.puddleLevel } : {}),
+          ...(options.snowAccumulation !== undefined ? { snowAccumulation: options.snowAccumulation } : {})
+        });
+      }
+      if (
+        options.rippleIntensity !== undefined ||
+        options.snowSlopeThreshold !== undefined ||
+        options.porosityDefault !== undefined ||
+        options.sparkleIntensity !== undefined
+      ) {
+        userOverrides.surface = {
+          ...userOverrides.surface,
+          ...(options.rippleIntensity !== undefined ? { rippleIntensity: options.rippleIntensity } : {}),
+          ...(options.snowSlopeThreshold !== undefined ? { snowSlopeThreshold: options.snowSlopeThreshold } : {}),
+          ...(options.porosityDefault !== undefined ? { porosityDefault: options.porosityDefault } : {}),
+          ...(options.sparkleIntensity !== undefined ? { sparkleIntensity: options.sparkleIntensity } : {})
+        };
+        publishAllOverrides();
+      }
       syncUiFromWeather();
     },
     disableAllWeather: () => {
