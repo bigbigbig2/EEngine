@@ -302,3 +302,21 @@ verifies:
   - 1920×1080 实景静态 + **Orbit 水平高速拖拽中（Mid-Drag）** + 2× 逆光水洼特写复检（`w5-r-w7-r-orbit-fix/`，0 控制台/页面/GPU 错误）：`01/02` 暴雨拖拽中雨丝倾角纹丝不动、`03/04/07` 暴风雪/降雪稳定柔和下落无乱飞、`05/06` 及 2× 裁切图逆光水洼呈玻璃镜面 + 有机双环同心涟漪，规则华夫坑洼与条带 100% 根除。
 - **未跑项及原因**：
   - 按 `AGENTS.md` 第 6 条未运行全库测试（`npm test` / `test:node` / `check:unit`）。
+
+### 2026-12-03 · `W7-R / W5-R / W3-R` 积雪发灰与地面圆圈点根治精修
+
+- **用户实操暴露的两项根因与彻底修复**：
+  1. **地面一个个圆圈点（双重根因，100% 根除）**：
+     - **成因 A（地表雪晶闪点 `native_surface_weather.ts`）**：原 `native_weather_snow_glint_scale` 在 `dist > 9 m` 用 `17 cells/m`（`5.9 cm` 大格）配合 `smoothstep(0.56, 0.12, length(cell_f.xz))` 画大圆片，且通过未受阴影遮挡的 `(*material).emissive` 自发光，导致在阴影和阴天暴风雪里满地冒出白色圆圈点。改为 **0-emissive 真实阳光高光驱动**：亚厘米雪晶微面（`135 / 78 cells/m`、`31°` 旋转去网格、稀疏 `rnd.z > 0.86`、锐利高光 `pow(align, 72..130)` + `align < 0.88` 早退），仅调节 `roughness`/`specularF0`，阴影与厚云下自动归零；
+     - **成因 B（飘雪粒子外缘暗环 `precipitation.ts`）**：`fs_particle` 此前将雪花外缘柔和羽化区乘以 `atlas.r`（边缘归 0）且 `PrecipitationPass` + `cloud_vis` + `sun_phase=0.32` 对雪花阳光双重衰减，导致雪花在亮白雪地前边缘比雪地更暗，预乘混合印出灰色空心圆圈。改为全羽化/散景足迹统一保持雪白未预乘亮度，并校准高反照率各向同性雪晶受光（`amb * 1.35`、`sun_phase = 0.88 + 0.52 * fwd`），2× 裁切图证实雪花呈纯白柔和棉絮，零灰圈与暗斑。
+  2. **积雪整体灰暗发脏（着色器 + IBL + 预设三层根治）**：
+     - **`cloud_eval_ibl` 缺失高阶多散射与雪地反弹（最大成因，`clouds.ts`）**：天空 IBL 云采样原仅算 2 阶散射且漏掉 `ground_bounce`，导致暴风雪厚云（`tau ~ 15`）下天空 IBL 比实景 4 阶渲染云暗约 `3×`，暴风雪地面实测仅 `RGB [76, 82, 101]` 铁灰色。补齐 4 阶能量守恒多散射与零额外纹理采样的 `ground_bounce_base` 后，暴风雪雪地直接提亮近 `2×` 至纯正清冷冬雪白（`RGB [149, 146, 154]`）；
+     - **地表雪覆盖度、反照率与雪脊法线（`native_surface_weather.ts`）**：收紧 `snow_mask` 覆盖阶跃（`smoothstep(0.10, 0.34, ...)`）彻底消除 `snowfall` 中 30–45% 水泥底色与地砖网格线透灰；提升新雪反照率至冷白 `0.88–1.00`、减柔 `sastrugi` 法线（`0.38 → 0.12` 消除平地脏灰沟槽）、柔化缝隙 AO（`occlusion → 1.0`）并加 0-SFU 掠射粉雪丝绒感；
+     - **雪景预设与大气雪地反照率校准（`WeatherPresets.ts`、`WeatherController.ts`）**：`SNOW_GROUND_ALBEDO` 提升至 `[0.84, 0.88, 0.94]`，`snowfall` / `blizzard` 云底 `ambientGroundMultiplier` 提升至 `0.78 / 0.84`、优化云层光学厚度模拟真实“雪-云互反射（Iceblink）”银白冬云。
+- **已跑验证与数据（`.local/validation/dynamic-sky-weather/{w5-r-w7-r, w7-r-snow-fix}/`）**：
+  - `npm --prefix engine run typecheck`、`npm --prefix engine run build:test`、`npm --prefix examples run typecheck:sky-weather`、`style-guard`（5 文件 0 告警）、`node tools/check-docs.mjs`（0 错）全绿；
+  - 点名合同单测（4 文件，21/21）：`precipitation-w5.test.mjs`、`surface-weather-w7.test.mjs`、`weather-controller-w4.test.mjs`、`weather-m3.test.mjs`；
+  - 串行真 GPU Oracle（4/4 PASSED，0 WebGPU 错误）：`surface-weather-w7`（`snowOutAlbedoLuma = 0.9828`，室内/垂直墙/屏蔽实例误差 `0`，干/湿/雪全低于 `0.15 ms`）、`precipitation-w5`（`0.1867 ms ≤ 0.55 ms`，室内 `0.00%`）、`volumetric-clouds-w3`、`weather-cycle-w4`；
+  - 1920×1080 实景 UI 默认时间口径（`syncTime = true`）雪景与 2× 裁切图复检（`w7-r-snow-fix/`，0 错误）：`snowfall`（`[189, 179, 175]`）、`blizzard`（`[149, 146, 154]`）、`blizzard-shelter`（`[136, 131, 136]`）均呈纯正洁白雪层与纯白雪花，地面圆圈点与铁灰发脏 100% 根除。
+- **未跑项及原因**：
+  - 按 `AGENTS.md` 第 6 条未运行全库测试（`npm test` / `test:node` / `check:unit`）。

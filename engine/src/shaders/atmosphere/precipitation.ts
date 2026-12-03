@@ -1210,8 +1210,9 @@ fn precip_eval_lighting_shadowed(
   let cos_sun = dot(view_dir, sun_dir);
   var sun_phase = 0.0;
   if (is_snow) {
-    let fwd = pow(clamp(cos_sun * 0.5 + 0.5, 0.0, 1.0), 2.8);
-    sun_phase = 0.32 + 0.58 * fwd;
+    // High-albedo isotropic snow crystal receives direct sun + upward snow-ground bounce (never darker than sunlit snow!)
+    let fwd = pow(clamp(cos_sun * 0.5 + 0.5, 0.0, 1.0), 2.4);
+    sun_phase = 0.88 + 0.52 * fwd;
   } else {
     // Garg & Nayar dual-lobe drop optics: strong forward refraction + grazing specular back-glint
     let fwd = pow(clamp(cos_sun * 0.5 + 0.5, 0.0, 1.0), 4.2);
@@ -1219,8 +1220,12 @@ fn precip_eval_lighting_shadowed(
     sun_phase = 0.16 + 0.68 * fwd + 0.30 * back_glint;
   }
 
-  let sky_shade = mix(0.68, 1.0, struct_vis) * mix(0.76, 1.0, cloud_vis);
-  var amb_rgb = sky_amb * (select(0.46, 0.70, is_snow) * sky_shade);
+  let sky_shade = select(
+    mix(0.68, 1.0, struct_vis) * mix(0.76, 1.0, cloud_vis),
+    mix(0.84, 1.0, struct_vis) * mix(0.88, 1.0, cloud_vis),
+    is_snow
+  );
+  var amb_rgb = sky_amb * (select(0.46, 1.35, is_snow) * sky_shade);
   var spec_rgb = sun_col * (sun_phase * sun_vis);
 
   // Nearest 4 local lights (warm streetlamps / pavilion sconces)
@@ -1454,9 +1459,10 @@ fn fs_particle(in: ParticleVertexOut) -> @location(0) vec4f {
     let bokeh_disc = smoothstep(1.0, 0.18, sqrt(r2));
     shape_alpha = mix(atlas.a, bokeh_disc * 0.78, bokeh_soft * 0.55);
 
-    let snow_tint = vec3f(0.95, 0.975, 1.0);
-    let core_glow = 0.68 + 0.36 * atlas.r;
-    lit_rgb = (in.amb_rgb * core_glow + in.spec_rgb * (0.50 * atlas.r + 0.62 * atlas.b)) * snow_tint;
+    let snow_tint = vec3f(0.97, 0.985, 1.0);
+    // Keep unpremultiplied snowflake radiance uniformly bright snow-white across the entire
+    // feathered alpha/bokeh footprint so snowflakes NEVER draw dark grey circles over white snow!
+    lit_rgb = (in.amb_rgb * (1.0 + 0.08 * atlas.r) + in.spec_rgb * (1.0 + 0.28 * atlas.b)) * snow_tint;
   } else {
     // Garg & Nayar (2006) optical rain streak with analytical pixel-width anti-aliasing
     let half_w_px = max(in.params.w, 2.25);

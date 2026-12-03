@@ -46,7 +46,7 @@ const BASE_MIE_SCAT: Vec3Tuple = Object.freeze([0.003996, 0.003996, 0.003996] as
 const BASE_MIE_EXT: Vec3Tuple = Object.freeze([0.00444, 0.00444, 0.00444] as const);
 const BASE_OZONE: Vec3Tuple = Object.freeze([0.00065, 0.001881, 0.000085] as const);
 const BALANCED_SUN_IRRADIANCE: Vec3Tuple = Object.freeze([1.474, 1.8504, 1.91198] as const);
-const SNOW_GROUND_ALBEDO: Vec3Tuple = Object.freeze([0.62, 0.66, 0.72] as const);
+const SNOW_GROUND_ALBEDO: Vec3Tuple = Object.freeze([0.84, 0.88, 0.94] as const);
 
 export interface WeatherAstronomyOverride {
   readonly sunElevationDeg?: number;

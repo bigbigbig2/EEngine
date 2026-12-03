@@ -1085,7 +1085,17 @@ fn cloud_eval_ibl(
   let p1 = mix(CLOUD_INV_4PI, fog_hg_phase(clamp(p.lighting.z * 0.45, 0.1, 0.5), cos_theta), 0.45);
   let ms_scat = clamp(p.wind_shear.w, 0.0, 0.82);
   let ms_ext = clamp(p.lighting.w, 0.15, 0.85);
+  let ms_scat2 = ms_scat * ms_scat;
+  let ms_scat3 = ms_scat2 * ms_scat;
+  let ms_ext2 = ms_ext * ms_ext;
+  let ms_ext3 = ms_ext2 * ms_ext;
   let albedo = clamp(1.0 - p.irradiance_absorption.w, 0.5, 0.99);
+  let ndotl_g = max(light_env.light_dir.y, 0.0);
+  let ground_alb = p.ground_albedo_and_sky.rgb;
+  let ground_bounce_base =
+    (light_env.irr_base * (ndotl_g * ground_alb * (0.5 / CLOUD_PI)) +
+      (light_env.sky_irr_hemi * (0.5 / CLOUD_PI)) * ground_alb) *
+    p.cascade1_anchor.w;
 
   var accum_l = vec3f(0.0);
   var accum_t = 1.0;
@@ -1103,16 +1113,20 @@ fn cloud_eval_ibl(
       let s = cloud_sample_density(pos_planet, 2.0, 4.0, false);
       if (s.density > 1e-5) {
         let step_trans = exp(-min(s.density * ds, 30.0));
-        // 1-tap 3-channel BSM sunlight transmittance instead of multi-step 3D light march
+        // 1-tap 3-channel BSM sunlight transmittance + full 4-octave energy-conserving MS + ground bounce
+        // so overcast snow-cloud sky IBL matches rendered 4-octave clouds (prevents 3x too-dark grey snow!)
         let world_m = pos_planet - vec3f(0.0, CLOUD_PLANET_RADIUS_M, 0.0);
         let tau_sun = select(s.density * 350.0, cloud_bsm_optical_depth(world_m), !light_env.use_moon);
         let local_irr = mix(light_env.irr_base, light_env.irr_top, clamp(s.height_frac, 0.0, 1.0));
         let direct = local_irr * (
           exp(-min(tau_sun, 30.0)) * p0 +
-          ms_scat * exp(-min(tau_sun * ms_ext, 30.0)) * p1
+          ms_scat * exp(-min(tau_sun * ms_ext, 30.0)) * p1 +
+          (ms_scat2 * exp(-min(tau_sun * ms_ext2, 30.0)) +
+            ms_scat3 * exp(-min(tau_sun * ms_ext3, 30.0))) * CLOUD_INV_4PI
         );
+        let ground_lit = ground_bounce_base * (1.0 - clamp(s.height_frac, 0.0, 1.0) * 0.65);
         let ambient = cloud_sample_ambient_light(s.height_frac, light_env.sky_irr_hemi);
-        accum_l += accum_t * (1.0 - step_trans) * (albedo * (direct + ambient));
+        accum_l += accum_t * (1.0 - step_trans) * (albedo * (direct + ambient + ground_lit));
         accum_t *= step_trans;
       }
     }

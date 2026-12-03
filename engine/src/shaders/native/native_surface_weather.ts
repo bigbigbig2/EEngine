@@ -263,7 +263,9 @@ fn native_weather_wall_rivulet(
   return vec2f(rivulet, -bead_d * bead * wall_mask * 0.34);
 }
 
-// Huw Bowles (SIGGRAPH 2015) / Deliot & Belcour (HPG 2023) half-vector H snow microfacet glint scale.
+// Huw Bowles (SIGGRAPH 2015) / Deliot & Belcour (HPG 2023) sub-centimeter snow crystal glint.
+// Ultra-sparse micro-pinpoints (~0.7 cm crystals) driven strictly by real sunlit GGX specular
+// (ZERO fake emissive, ZERO circular polka-dots in shadows or overcast blizzard!).
 fn native_weather_snow_glint_scale(
   world_pos_m: vec3f,
   snow_normal: vec3f,
@@ -271,20 +273,25 @@ fn native_weather_snow_glint_scale(
   cells_per_m: f32,
   exp_sharp: f32
 ) -> f32 {
-  let cell_p = world_pos_m * cells_per_m;
+  // Rotate crystal lattice 31 deg so micro-pinpoints never align with world X/Z
+  let rx = world_pos_m.x * 0.8572 - world_pos_m.z * 0.5150;
+  let rz = world_pos_m.x * 0.5150 + world_pos_m.z * 0.8572;
+  let cell_p = vec3f(rx, world_pos_m.y, rz) * cells_per_m;
   let cell_id = floor(cell_p);
   let rnd = native_weather_hash33(cell_id);
-  if (rnd.z < 0.64) {
+  if (rnd.z < 0.86) {
     return 0.0;
   }
-  // Randomize snow crystal microfacet orientation around local macro snow normal
-  let tilt = (rnd.xy - vec2f(0.5)) * 1.10;
-  let facet_n = normalize(snow_normal + vec3f(tilt.x, 0.14, tilt.y));
+  let tilt = (rnd.xy - vec2f(0.5)) * 0.95;
+  let facet_n = normalize(snow_normal + vec3f(tilt.x, 0.20, tilt.y));
   let align = max(dot(facet_n, half_vec), 0.0);
-  // Subtle circular cell mask avoids square voxel sparkle corners close up
+  if (align < 0.88) {
+    return 0.0;
+  }
+  // Tiny pinpoint crystal center (eliminates giant circular polka-dot stamps on snow ground!)
   let cell_f = fract(cell_p) - vec3f(0.5);
-  let cell_spot = smoothstep(0.56, 0.12, length(cell_f.xz));
-  return pow(align, exp_sharp) * cell_spot;
+  let crystal = smoothstep(0.28, 0.04, length(cell_f.xz));
+  return pow(align, exp_sharp) * crystal;
 }
 
 fn native_apply_surface_weather(
@@ -414,64 +421,76 @@ fn native_apply_surface_weather(
   if (eff_snow > 1.0e-4 && geometry_normal.y > 0.25) {
     let slope_thresh = clamp(surface_weather.occlusion_depth_and_time.w, 0.30, 0.96);
 
-    // Anisotropic wind-sculpted sastrugi ridges aligned with prevailing wind axis
+    // Anisotropic wind-sculpted sastrugi drifts (soft & bright so flat snow never looks muddy grey)
     let wind_axis = vec2f(0.84, 0.54);
     let wind_perp = vec2f(-0.54, 0.84);
     let sastrugi_uv = vec2f(
-      dot(world_pos_m.xz, wind_axis) * 0.19,
-      dot(world_pos_m.xz, wind_perp) * 0.58
+      dot(world_pos_m.xz, wind_axis) * 0.16,
+      dot(world_pos_m.xz, wind_perp) * 0.42
     );
     let sn1 = native_weather_noise_2d(sastrugi_uv + vec2f(3.1, -7.4));
-    let sn2 = native_weather_noise_2d(world_pos_m.xz * 1.15 + vec2f(-12.7, 5.2));
+    let sn2 = native_weather_noise_2d(world_pos_m.xz * 0.95 + vec2f(-12.7, 5.2));
     let snow_noise = sn1.x * 0.62 + sn2.x * 0.38;
 
-    let eave_feather = clamp(roof_exposure * (0.86 + 0.28 * snow_noise), 0.0, 1.0);
+    let eave_feather = clamp(roof_exposure * (0.88 + 0.24 * snow_noise), 0.0, 1.0);
     let slope_mask = smoothstep(
       slope_thresh,
-      min(slope_thresh + 0.20, 0.98),
-      geometry_normal.y + (snow_noise - 0.5) * 0.15
+      min(slope_thresh + 0.18, 0.98),
+      geometry_normal.y + (snow_noise - 0.5) * 0.12
     );
+    // Crisp physical snow blanket: light dusting forms opaque white patches; snowfall/blizzard reach
+    // full 1.0 opacity so dark concrete & tile grid lines NEVER bleed through to turn snow muddy grey!
+    let snow_coverage = snow_level * eave_feather * 1.48 - (1.0 - snow_noise) * 0.34;
     let snow_mask =
-      smoothstep(0.05, 0.74, snow_level * eave_feather * 1.18 - (1.0 - snow_noise) * 0.36) *
+      smoothstep(0.10, 0.34, snow_coverage) *
       slope_mask *
-      smoothstep(0.0, 0.08, eff_snow);
+      smoothstep(0.0, 0.06, eff_snow);
 
     if (snow_mask > 0.005) {
-      // Transform wind-aligned sastrugi gradient back into world XZ + near-field fine granular snow
+      // Soft sculpted wind-drift micro-relief (avoids dark muddy shadow grooves across flat plazas)
       let sastrugi_grad_xz =
-        wind_axis * (sn1.y * 0.19) + wind_perp * (sn1.z * 0.58);
-      var drift_grad = sastrugi_grad_xz * 0.38 + sn2.yz * 0.085;
-      if (dist_m < 15.0) {
-        let grain = native_weather_noise_2d(world_pos_m.xz * 6.8 + vec2f(9.2, -4.6));
-        let grain_fade = 1.0 - smoothstep(6.0, 15.0, dist_m);
-        drift_grad = drift_grad + grain.yz * (0.045 * grain_fade);
+        wind_axis * (sn1.y * 0.16) + wind_perp * (sn1.z * 0.42);
+      var drift_grad = sastrugi_grad_xz * 0.12 + sn2.yz * 0.032;
+      if (dist_m < 14.0) {
+        let grain = native_weather_noise_2d(world_pos_m.xz * 6.5 + vec2f(9.2, -4.6));
+        let grain_fade = 1.0 - smoothstep(5.5, 14.0, dist_m);
+        drift_grad = drift_grad + grain.yz * (0.028 * grain_fade);
       }
       let snow_normal = native_safe_normal(
         geometry_normal + vec3f(-drift_grad.x, 0.0, -drift_grad.y),
         geometry_normal
       );
 
-      // Cool ice-blue subsurface wrap in troughs + crisp sunlit snow crests (always cool: b >= r)
+      // Fresh high-albedo dry powder snow (cool crisp winter white, never warm sand or muddy grey)
       let sun_wrap = clamp(dot(snow_normal, sun_dir_world) * 0.5 + 0.5, 0.0, 1.0);
-      let sss_cool = vec3f(0.76, 0.83, 0.94);
-      let crest_bright = vec3f(0.88, 0.91, 0.96);
-      let snow_albedo = mix(sss_cool, crest_bright, clamp(0.32 + 0.44 * snow_noise + 0.24 * sun_wrap, 0.0, 1.0));
+      let sss_cool = vec3f(0.88, 0.94, 1.00);
+      let crest_bright = vec3f(0.95, 0.98, 1.00);
+      let snow_albedo = mix(sss_cool, crest_bright, clamp(0.35 + 0.40 * snow_noise + 0.25 * sun_wrap, 0.0, 1.0));
 
-      *mapped_normal = native_safe_normal(mix(*mapped_normal, snow_normal, snow_mask * 0.74), geometry_normal);
-      (*material).diffuse = mix((*material).diffuse, snow_albedo, snow_mask);
-      // Matte powdery snow roughness (0.76-0.84) completely eliminates wet-ice plastic glare!
-      (*material).roughness = mix((*material).roughness, 0.84 - 0.08 * snow_noise, snow_mask);
-      (*material).specularF0 = mix((*material).specularF0, vec3f(0.022), snow_mask);
+      // Subtle 0-SFU grazing powder velvet backscatter (bright snowy horizon sheen, 0 night glow)
+      let f1 = 1.0 - clamp(dot(snow_normal, view_dir), 0.0, 1.0);
+      let velvet = f1 * f1 * f1 * 0.04;
+
+      *mapped_normal = native_safe_normal(mix(*mapped_normal, snow_normal, snow_mask * 0.50), geometry_normal);
+      (*material).diffuse = mix(
+        (*material).diffuse,
+        min(snow_albedo + vec3f(velvet * 0.92, velvet * 0.96, velvet), vec3f(1.0)),
+        snow_mask
+      );
+      // Thick snow fills surface crevices and strongly multi-scatters ambient light
+      (*material).occlusion = mix((*material).occlusion, 1.0, snow_mask * 0.78);
+      // Soft powdery snow roughness (0.72-0.78) with clean cool-sky Fresnel sheen (zero wet-ice glare)
+      (*material).roughness = mix((*material).roughness, 0.78 - 0.06 * snow_noise, snow_mask);
+      (*material).specularF0 = mix((*material).specularF0, vec3f(0.036, 0.038, 0.042), snow_mask);
       (*material).coatFactor = (*material).coatFactor * (1.0 - snow_mask);
 
-      // Bowles (2015) / Deliot-Belcour (2023) sun half-vector H footprint-antialiased glints
+      // Bowles (2015) / Deliot-Belcour (2023) sub-centimeter sunlit specular glints (ZERO fake emissive!)
       let sparkle_cfg = clamp(surface_weather.puddle_and_snow_tuning.w, 0.0, 1.0);
-      if (sparkle_cfg > 0.01 && dist_m < 20.0) {
-        let glint_light = select(normalize(vec3f(0.25, 0.85, 0.45)), sun_dir_world, sun_dir_world.y > 0.04);
-        let half_vec = normalize(glint_light + view_dir);
-        let exp_sharp = mix(34.0, 16.0, clamp(dist_m / 20.0, 0.0, 1.0));
-        let cells_per_m = select(36.0, 17.0, dist_m > 9.0);
-        let dist_lod = (1.0 - smoothstep(12.5, 20.0, dist_m)) * mix(1.0, 0.85, smoothstep(8.0, 10.5, dist_m));
+      if (sparkle_cfg > 0.01 && dist_m < 12.0 && sun_dir_world.y > 0.04) {
+        let half_vec = normalize(sun_dir_world + view_dir);
+        let exp_sharp = mix(130.0, 72.0, clamp(dist_m / 12.0, 0.0, 1.0));
+        let cells_per_m = select(135.0, 78.0, dist_m > 5.5);
+        let dist_lod = 1.0 - smoothstep(7.0, 12.0, dist_m);
         let glint = clamp(
           native_weather_snow_glint_scale(world_pos_m, snow_normal, half_vec, cells_per_m, exp_sharp) *
             dist_lod *
@@ -480,11 +499,9 @@ fn native_apply_surface_weather(
           0.0,
           1.0
         );
-        if (glint > 0.005) {
-          (*material).roughness = mix((*material).roughness, 0.06, clamp(glint * 0.90, 0.0, 0.90));
-          (*material).specularF0 = (*material).specularF0 + vec3f(0.52, 0.58, 0.68) * glint;
-          let sun_gate = clamp(glint_light.y * 1.8, 0.22, 1.0);
-          (*material).emissive = (*material).emissive + vec3f(0.68, 0.76, 0.92) * (glint * sun_gate);
+        if (glint > 0.01) {
+          (*material).roughness = mix((*material).roughness, 0.035, clamp(glint * 0.92, 0.0, 0.92));
+          (*material).specularF0 = (*material).specularF0 + vec3f(0.88, 0.92, 1.00) * glint;
         }
       }
     }
