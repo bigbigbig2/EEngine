@@ -36,6 +36,7 @@ import type {
   LightShaftSettings,
   SceneVolumetrics,
 } from "../../scene/Scene.js";
+import type { FoliageWindInput } from "../foliage/WindState.js";
 
 const DEG2RAD = Math.PI / 180;
 const RAD2DEG = 180 / Math.PI;
@@ -132,6 +133,8 @@ export interface WeatherCoreControls {
   readonly surfaceWeatherEnabled: boolean;
   readonly lightningEnabled: boolean;
   readonly exposureHoldEnabled: boolean;
+  /** Synchronize global weather wind (direction, speed, gust, clock) into Scene.wind for foliage (default true). */
+  readonly syncFoliageWind?: boolean;
   readonly timeSpeed: number;
   // Optional ergonomic core overrides (undefined = follow active/blended preset)
   readonly cloudCoverage?: number;
@@ -343,6 +346,7 @@ function shallowRecordChanged(
 export class WeatherController {
   private readonly environment: PhysicalEnvironmentInput;
   private readonly volumetrics: SceneVolumetrics;
+  private readonly foliageWind: FoliageWindInput | null;
 
   private isEnabled = false;
   private revision = 0;
@@ -379,6 +383,7 @@ export class WeatherController {
     surfaceWeatherEnabled: true,
     lightningEnabled: true,
     exposureHoldEnabled: true,
+    syncFoliageWind: true,
     timeSpeed: 0,
   });
 
@@ -397,6 +402,8 @@ export class WeatherController {
   private lastCelestial: Record<string, unknown> | null = null;
   private lastSun: Record<string, unknown> | null = null;
   private lastWind: Record<string, unknown> | null = null;
+  private lastFoliageWind: Record<string, unknown> | null = null;
+  private lastFoliageWindTime = NaN;
   private lastClouds: Record<string, unknown> | null = null;
   private lastFog: Record<string, unknown> | null = null;
   private lastShafts: Record<string, unknown> | null = null;
@@ -404,9 +411,14 @@ export class WeatherController {
 
   private cachedSnapshot: WeatherStateSnapshot | null = null;
 
-  constructor(environment: PhysicalEnvironmentInput, volumetrics: SceneVolumetrics) {
+  constructor(
+    environment: PhysicalEnvironmentInput,
+    volumetrics: SceneVolumetrics,
+    foliageWind?: FoliageWindInput
+  ) {
     this.environment = environment;
     this.volumetrics = volumetrics;
+    this.foliageWind = foliageWind ?? null;
   }
 
   get enabled(): boolean {
@@ -665,6 +677,7 @@ export class WeatherController {
       typeof next.surfaceWeatherEnabled !== "boolean" ||
       typeof next.lightningEnabled !== "boolean" ||
       typeof next.exposureHoldEnabled !== "boolean" ||
+      (next.syncFoliageWind !== undefined && typeof next.syncFoliageWind !== "boolean") ||
       !(next.cloudQuality === "performance" || next.cloudQuality === "balanced" || next.cloudQuality === "quality") ||
       !(next.fogQuality === "performance" || next.fogQuality === "balanced" || next.fogQuality === "quality") ||
       !(
@@ -717,6 +730,7 @@ export class WeatherController {
       surfaceWeatherEnabled: this.coreControls.surfaceWeatherEnabled,
       lightningEnabled: this.coreControls.lightningEnabled,
       exposureHoldEnabled: this.coreControls.exposureHoldEnabled,
+      syncFoliageWind: this.coreControls.syncFoliageWind ?? true,
       timeSpeed: this.coreControls.timeSpeed,
     });
     if (this.isEnabled) {
@@ -906,6 +920,34 @@ export class WeatherController {
         ...windRec,
         direction: windPayload.direction ? [...windPayload.direction] : undefined,
       };
+    }
+    if (this.foliageWind !== null && (ctrl.syncFoliageWind ?? true)) {
+      const fDir = windPayload.direction ?? [Math.cos(windRad), Math.sin(windRad)];
+      const fSpeed = clamp(windPayload.speedMetersPerSecond ?? windSpeed, 0, 100);
+      const fGust = clamp(windPayload.gustStrength ?? resolved.wind.gustStrength, 0, 4);
+      const foliageRec: Record<string, unknown> = {
+        direction: fDir,
+        speed: fSpeed,
+        gust: fGust,
+      };
+      const paramsChanged = shallowRecordChanged(this.lastFoliageWind, foliageRec);
+      const clockChanged =
+        (fSpeed > 0 || fGust > 0) &&
+        (!Number.isFinite(this.lastFoliageWindTime) || this.simTimeSeconds !== this.lastFoliageWindTime);
+      if (paramsChanged || clockChanged) {
+        this.foliageWind.configure({
+          direction: [fDir[0], fDir[1]],
+          speed: fSpeed,
+          gust: fGust,
+          timeSeconds: this.simTimeSeconds,
+        });
+        this.lastFoliageWind = {
+          direction: [fDir[0], fDir[1]],
+          speed: fSpeed,
+          gust: fGust,
+        };
+        this.lastFoliageWindTime = this.simTimeSeconds;
+      }
     }
 
     // 5. Volumetric clouds & cirrus (W3-R cleaned ABI + W5 virga bottom absorption coupling)

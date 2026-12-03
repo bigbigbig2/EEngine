@@ -1281,10 +1281,10 @@ export class Scene {
   volumetrics = new SceneVolumetrics();
   /** World environment authority; local lights do not own the physical sun. */
   physical_environment = new PhysicalEnvironmentInput();
-  /** Unified high-level weather state machine (W4); opt-in by default (enabled = false). */
-  readonly weather = new WeatherController(this.physical_environment, this.volumetrics);
   /** Authoritative global wind field state for foliage and cloth consumers. */
   wind = new FoliageWindInput();
+  /** Unified high-level weather state machine (W4); opt-in by default (enabled = false). */
+  readonly weather = new WeatherController(this.physical_environment, this.volumetrics, this.wind);
   private _impostorSwitchPixels = 48;
   private _impostorHysteresis = 0.15;
   private _minInstancePixels = 0;

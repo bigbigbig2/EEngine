@@ -215,3 +215,34 @@ test("two-tier controls, overrides, A5 disableWeatherEffects, auto-exposure poli
     assert.equal(deadKey in wSnap, false, `Legacy field ${deadKey} must be deleted`);
   }
 });
+
+test("Scene.weather automatically synchronizes wind direction, speed, gust and clock into Scene.wind with opt-out", () => {
+  const scene = new Scene();
+  // Disabled Scene.weather must leave Scene.wind strictly untouched
+  const revInit = scene.wind.revision;
+  scene.weather.update(0.5);
+  assert.equal(scene.wind.revision, revInit);
+  assert.equal(scene.wind.speed, 0);
+
+  // Activating weather bridges preset wind into Scene.wind
+  scene.weather.enable("storm");
+  assert.ok(scene.wind.speed > 10, `Expected storm wind synced to Scene.wind, got ${scene.wind.speed}`);
+  assert.ok(scene.wind.gust > 0.5, `Expected storm gust synced to Scene.wind, got ${scene.wind.gust}`);
+  const envDir = scene.physical_environment.snapshot().wind.direction;
+  assert.ok(Math.abs(scene.wind.direction[0] - envDir[0]) < 1e-5);
+  assert.ok(Math.abs(scene.wind.direction[1] - envDir[1]) < 1e-5);
+
+  // Advancing weather clock advances foliage wind clock; zero-dt steady call keeps revision unchanged (A1)
+  scene.weather.update(0.25);
+  assert.ok(Math.abs(scene.wind.timeSeconds - 0.25) < 1e-6);
+  const revAfterAdvance = scene.wind.revision;
+  scene.weather.update(0);
+  assert.equal(scene.wind.revision, revAfterAdvance);
+
+  // Explicit opt-out decouples Scene.wind for manual control
+  scene.weather.configure({ syncFoliageWind: false, windSpeed: 2.0 });
+  scene.wind.configure({ speed: 7.5, gust: 1.2 });
+  scene.weather.update(0.5);
+  assert.equal(scene.wind.speed, 7.5);
+  assert.equal(scene.wind.gust, 1.2);
+});
