@@ -136,11 +136,15 @@ export {
   GroundCoverSurface,
   GroundCoverLayer,
   MAX_GROUND_COVER_LAYERS,
+  MAX_MESH_GROUND_COVER_LAYERS,
   GROUND_COVER_INSTANCE_BYTES,
   DEFAULT_GROUND_COVER_MAX_INSTANCES,
   MAX_GROUND_COVER_INSTANCES,
+  buildCoveragePreservingMipChain,
   type GroundCoverSurfaceOptions,
   type GroundCoverLayerOptions,
+  type GroundCoverMeshPrototype,
+  type CoverageMipLevel,
 } from "./render/foliage/GroundCover.js";
 export {
   createDefaultBendContactShadowSettings,

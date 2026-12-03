@@ -48,6 +48,11 @@ export const GROUND_COVER_SCATTER_UNIFORM_STRIDE = 256;
 
 export const GROUND_COVER_IDENTITY_SENTINEL = 0xfffffffd;
 export const GROUND_COVER_VIS_EMPTY = 0xffffffff;
+/** Disjoint visibility sentinel marking authored 3D mesh ground-cover pixels (instanceIdx=0x7ffff never collides with valid blades <= 0x7fffe or empty 0xffffffff). */
+export const GROUND_COVER_VIS_MESH_PIXEL = 0x0007ffff;
+export const GROUND_COVER_MESH_INDIRECT_BYTES = 8 * 20; // 160 B for MAX_MESH_GROUND_COVER_LAYERS=8
+export const GROUND_COVER_MESH_SLOT_CAPACITY = 16_384;
+export const GROUND_COVER_MESH_VERTEX_STRIDE = 32; // pos3 + norm3 + uv2
 export const GROUND_COVER_HIGH_SEGMENTS = 5;
 export const GROUND_COVER_LOW_SEGMENTS = 2;
 export const GROUND_COVER_HIGH_INDEX_COUNT = (2 * GROUND_COVER_HIGH_SEGMENTS - 1) * 3; // 27
@@ -168,6 +173,7 @@ export function groundCoverCellHashCpu(cx: number, cz: number, salt: number): nu
 const GROUND_COVER_COMMON_WGSL = /* wgsl */ `
 const GC_TWO_PI: f32 = 6.28318530717958647692;
 const GC_VIS_EMPTY: u32 = ${GROUND_COVER_VIS_EMPTY}u;
+const GC_VIS_MESH_PIXEL: u32 = ${GROUND_COVER_VIS_MESH_PIXEL}u;
 const GC_IDENTITY_SENTINEL: u32 = ${GROUND_COVER_IDENTITY_SENTINEL}u;
 
 // Compact 24-byte procedural ground-cover instance (strictly isolated from GpuScene, V1)
@@ -682,6 +688,157 @@ fn cs_ground_cover_clamp_indirect() {
     atomicStore(&indirect_args[1].instance_count, scatter.budget_u.w);
   }
 }
+
+// Channel B Authored 3D Mesh-Prototype Scatter (UE LandscapeGrass / WickedEngine mesh mode).
+// Uses identical world-grid snapped sliding window + Voronoi clumping + 4-channel density mask +
+// frustum/slope culling -> writes 24B GroundCoverInstance into per-species bounded slice (V1).
+@compute @workgroup_size(8, 8, 1)
+fn cs_ground_cover_mesh_scatter(
+  @builtin(global_invocation_id) gid: vec3u,
+  @builtin(local_invocation_index) lid: u32
+) {
+  let layer_idx = scatter.budget_u.x;
+  let mesh_slot = scatter.budget_u.y;
+  let slot_base = scatter.budget_u.z;
+  let slot_cap = scatter.budget_u.w;
+  let layer = layers[layer_idx];
+  let grid_dim = scatter.grid_i.w;
+  let in_grid = i32(gid.x) < grid_dim && i32(gid.y) < grid_dim;
+
+  let per_cell = min(layer.meta_u.x, 4u);
+  var local_insts: array<GroundCoverInstance, 4>;
+  var local_n = 0u;
+
+  if (in_grid) {
+    let cell_x = scatter.grid_i.x + i32(gid.x) - scatter.grid_i.z;
+    let cell_z = scatter.grid_i.y + i32(gid.y) - scatter.grid_i.z;
+    let cell_size = layer.scatter_dist.x;
+    let max_dist = layer.scatter_dist.y;
+    let fade_start = layer.scatter_dist.z;
+    let seed_base = layer.meta_u.z + layer_idx * 1361u;
+
+    for (var sub = 0u; sub < per_cell; sub = sub + 1u) {
+      let salt = seed_base + sub * 173u;
+      let jx = gc_hash_f32(cell_x, cell_z, salt + 1u);
+      let jz = gc_hash_f32(cell_x, cell_z, salt + 2u);
+      let wx = (f32(cell_x) + jx) * cell_size;
+      let wz = (f32(cell_z) + jz) * cell_size;
+
+      let uv = (vec2f(wx, wz) - scatter.surface_bounds.xy) / scatter.surface_bounds.zw;
+      if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
+        continue;
+      }
+
+      var density = 1.0;
+      if (scatter.tex_u.z != 0u) {
+        let d4 = textureSampleLevel(density_tex, linear_sampler, uv, 0.0);
+        let ch = layer.meta_u.y;
+        density = select(select(d4.z, d4.w, ch == 3u), select(d4.x, d4.y, ch == 1u), ch < 2u);
+      }
+      if (density < layer.clump_and_cull.w) {
+        continue;
+      }
+
+      let wy = sample_height_bilinear(uv);
+      let ground_n = sample_ground_normal(uv);
+      if (ground_n.y < layer.clump_and_cull.z) {
+        continue;
+      }
+
+      let root = vec3f(wx, wy, wz);
+      let dist = length(root - scatter.camera_pos.xyz);
+      if (dist > max_dist) {
+        continue;
+      }
+
+      // Deterministic distance thinning + smooth outer scale shrink (zero swimming)
+      let dist_t = saturate(dist / max(max_dist, 1.0));
+      let fade_out = smoothstep(max_dist, fade_start, dist);
+      let keep_prob = mix(1.0, 0.35, dist_t * dist_t) * density;
+      if (gc_hash_f32(cell_x, cell_z, salt + 3u) > keep_prob) {
+        continue;
+      }
+
+      let clump_str = layer.clump_and_cull.y;
+      let clump = eval_voronoi_clump(vec2f(wx, wz), layer.clump_and_cull.x, seed_base + 701u);
+
+      let s_rand = gc_hash_f32(cell_x, cell_z, salt + 4u);
+      let s_var = mix(1.0 - layer.shape_params.x, 1.0 + layer.shape_params.x, s_rand);
+      let s_clump = mix(1.0, clump.height_mul, clump_str * 0.75);
+      let outer_scale = smoothstep(max_dist, mix(fade_start, max_dist, 0.35), dist);
+      let final_scale = layer.wind_and_size.w * s_var * s_clump * mix(0.22, 1.0, outer_scale) * mix(0.72, 1.0, density);
+      if (final_scale <= 0.02) {
+        continue;
+      }
+
+      let height_m = layer.shape_params.z;
+      let local_r = layer.wind_and_size.z;
+      let wind_pad = bitcast<f32>(scatter.tex_u.w);
+      let bound_r = local_r * final_scale + wind_pad;
+      if (!frustum_sphere_visible(root + vec3f(0.0, height_m * final_scale * 0.45, 0.0), bound_r)) {
+        continue;
+      }
+
+      let yaw01 = gc_hash_f32(cell_x, cell_z, salt + 5u);
+      let slope_align01 = saturate(layer.shape_params.y);
+      let seed_h = gc_hash_f32(cell_x, cell_z, salt + 7u);
+      let clump_tint = mix(seed_h, clump.tint, clump_str);
+
+      let fade8 = u32(round(saturate(fade_out) * 255.0)) & 0xffu;
+      let oct16 = gc_encode_oct_normal16(ground_n);
+      let gc_meta = oct16 | (fade8 << 16u) | ((layer_idx & 0xfu) << 24u);
+
+      local_insts[local_n] = GroundCoverInstance(
+        wx,
+        wy,
+        wz,
+        pack2x16float(vec2f(final_scale, height_m)),
+        pack4x8unorm(vec4f(yaw01, slope_align01, clump_tint, seed_h)),
+        gc_meta
+      );
+      local_n += 1u;
+    }
+  }
+
+  if (lid == 0u) {
+    atomicStore(&wg_high_count, 0u);
+  }
+  workgroupBarrier();
+
+  var my_off = 0u;
+  if (local_n > 0u) {
+    my_off = atomicAdd(&wg_high_count, local_n);
+  }
+  workgroupBarrier();
+
+  if (lid == 0u) {
+    let total = atomicLoad(&wg_high_count);
+    wg_high_base = 0u;
+    if (total > 0u) {
+      wg_high_base = atomicAdd(&indirect_args[mesh_slot].instance_count, total);
+    }
+  }
+  workgroupBarrier();
+
+  var cursor = wg_high_base + my_off;
+  for (var k = 0u; k < local_n; k = k + 1u) {
+    if (cursor < slot_cap) {
+      instances[slot_base + cursor] = local_insts[k];
+    }
+    cursor += 1u;
+  }
+}
+
+@compute @workgroup_size(1, 1, 1)
+fn cs_ground_cover_mesh_clamp() {
+  let slot_cap = scatter.budget_u.w;
+  for (var s = 0u; s < 8u; s = s + 1u) {
+    let c = atomicLoad(&indirect_args[s].instance_count);
+    if (c > slot_cap) {
+      atomicStore(&indirect_args[s].instance_count, slot_cap);
+    }
+  }
+}
 `;
 
 /**
@@ -857,6 +1014,38 @@ fn cs_ground_cover_shade(@builtin(global_invocation_id) id: vec3u) {
   let pixel_i = vec2i(id.xy);
   let packed = textureLoad(gc_vis, pixel_i, 0).x;
   if (packed == GC_VIS_EMPTY) {
+    return;
+  }
+  // Authored 3D mesh ground-cover pixels are shaded with 1x zero-overdraw in the
+  // equal-depth PBR render pass; here we only emit exact TemporalSeed/identity when TAA is active.
+  if (packed == GC_VIS_MESH_PIXEL) {
+    ${
+      useTemporal
+        ? `{
+      let depth_z = textureLoad(gc_depth, pixel_i, 0);
+      let uv_screen = (vec2f(id.xy) + vec2f(0.5)) / gc_view.viewport_and_times.xy;
+      let ndc = vec2f(uv_screen.x * 2.0 - 1.0, 1.0 - uv_screen.y * 2.0);
+      let clip_w = gc_view.inverse_view_projection * vec4f(ndc, depth_z, 1.0);
+      if (abs(clip_w.w) > 1e-6 && depth_z > 0.0) {
+        let p_world = clip_w.xyz / clip_w.w;
+        let pm = primary_surface_motion(
+          p_world,
+          p_world,
+          id.xy,
+          extent,
+          gc_view.view_matrix,
+          gc_view.previous_view,
+          gc_view.previous_projection,
+          gc_view.options_and_ground.x > 0.5
+        );
+        let packed_seed = pack_temporal_seed(select(vec2f(0.0), pm.motion, pm.valid), pm.expected_depth);
+        textureStore(out_seed, pixel_i, vec4u(packed_seed, 0u, 0u));
+        textureStore(out_response, pixel_i, vec4f(0.0, select(0.0, 1.0, pm.valid), 1.0, select(16.0 / 255.0, 0.0, pm.valid)));
+        textureStore(out_identity, pixel_i, vec4u(GC_IDENTITY_SENTINEL, 0xffffu, 0u, 1u));
+      }
+    }`
+        : ""
+    }
     return;
   }
 
@@ -1045,6 +1234,419 @@ fn cs_ground_cover_shade(@builtin(global_invocation_id) id: vec3u) {
   }`
       : ""
   }
+}
+`;
+}
+
+const GROUND_COVER_MESH_VERTEX_HELPER_WGSL = /* wgsl */ `
+struct GcMeshVertexOut {
+  world_pos: vec3f,
+  world_normal: vec3f,
+  ground_normal: vec3f,
+  root_xz: vec2f,
+  y_norm: f32,
+  clump_tint: f32,
+  seed: f32,
+  layer_idx: u32,
+}
+
+fn gc_eval_mesh_vertex(
+  local_pos: vec3f,
+  local_norm: vec3f,
+  inst: GroundCoverInstance,
+  layer: GroundCoverLayerUniform,
+  wind_vec: vec2f,
+  wind_t: f32
+) -> GcMeshVertexOut {
+  let root = vec3f(inst.pos_x, inst.pos_y, inst.pos_z);
+  let size = unpack2x16float(inst.size_packed);
+  let scale = size.x;
+  let height_m = max(size.y, 0.05);
+  let shape = unpack4x8unorm(inst.shape_packed);
+  let yaw = shape.x * GC_TWO_PI;
+  let slope_align = shape.y;
+  let clump_tint = shape.z;
+  let seed = shape.w;
+  let ground_n = gc_decode_oct_normal16(inst.ground_and_meta);
+  let layer_idx = (inst.ground_and_meta >> 24u) & 0xfu;
+
+  // Smoothly tilt plant basis toward local terrain normal (moss hugs slopes; ferns stay mostly upright)
+  let up = normalize(mix(vec3f(0.0, 1.0, 0.0), ground_n, slope_align));
+  let raw_fwd = vec3f(cos(yaw), 0.0, sin(yaw));
+  let fwd = normalize(raw_fwd - up * dot(raw_fwd, up));
+  let right = normalize(cross(up, fwd));
+
+  let sp = local_pos * scale;
+  var offset = right * sp.x + up * sp.y + fwd * sp.z;
+  let wn = normalize(right * local_norm.x + up * local_norm.y + fwd * local_norm.z);
+
+  // Height-weighted M1 wind sway + subtle leaf flutter: root at y=0 stays strictly pinned
+  let y_norm = saturate(local_pos.y / height_m);
+  let bend_w = pow(y_norm, 1.55);
+  let wind_str = layer.wind_and_size.x;
+  let flutter_str = layer.wind_and_size.y;
+  if (bend_w > 1e-4 && (wind_str > 0.0 || flutter_str > 0.0)) {
+    let bend = vec3f(wind_vec.x, 0.0, wind_vec.y) * (0.28 * wind_str * height_m * scale * bend_w);
+    let phase = wind_t * 4.2 + seed * GC_TWO_PI + (root.x + offset.x) * 2.1 + (root.z + offset.z) * 1.9;
+    let flut = (right * sin(phase) + up * (cos(phase * 1.37) * 0.45)) * (0.018 * flutter_str * scale * bend_w);
+    offset += bend + flut;
+  }
+
+  return GcMeshVertexOut(root + offset, wn, ground_n, vec2f(inst.pos_x, inst.pos_z), y_norm, clump_tint, seed, layer_idx);
+}
+`;
+
+/**
+ * Scope 333 (Mesh Mode): Hardware-anisotropic coverage-preserving alpha-cutout Depth + Visibility
+ * prepass for GPU-scattered authored 3D ground-cover meshes (ferns, grass clumps, moss, branches).
+ * Writes exact cutout depth into `groundCoverDepth` (feeding Bend SSS contact shadows!) and
+ * marks surviving pixels with `GC_VIS_MESH_PIXEL` in `visibilityTarget`.
+ */
+export function groundCoverMeshPrepassWgsl(windEnabled: boolean): string {
+  return /* wgsl */ `
+${GROUND_COVER_COMMON_WGSL}
+${GROUND_COVER_MESH_VERTEX_HELPER_WGSL}
+${windEnabled ? foliageWindConsumerWgsl(2, 0, 1, 2) : ""}
+
+@group(0) @binding(0) var<uniform> gc_view: GroundCoverViewUniform;
+@group(0) @binding(1) var<storage, read> instances: array<GroundCoverInstance>;
+@group(0) @binding(2) var<storage, read> layers: array<GroundCoverLayerUniform>;
+
+@group(1) @binding(0) var mesh_albedo_tex: texture_2d<f32>;
+@group(1) @binding(1) var mesh_sampler: sampler;
+@group(1) @binding(2) var<uniform> mesh_mat: vec4f; // x=alphaCutoff, y=hasNormal, z=heightM, w=slopeAlign
+
+struct MeshPrepassOut {
+  @builtin(position) clip_pos: vec4f,
+  @location(0) uv: vec2f,
+}
+
+@vertex
+fn vs_ground_cover_mesh_prepass(
+  @location(0) local_pos: vec3f,
+  @location(1) local_norm: vec3f,
+  @location(2) uv: vec2f,
+  @builtin(instance_index) iid: u32
+) -> MeshPrepassOut {
+  let inst = instances[iid];
+  let layer_idx = (inst.ground_and_meta >> 24u) & 0xfu;
+  let layer = layers[layer_idx];
+
+  var wind_vec = vec2f(0.0);
+  var wind_t = gc_view.viewport_and_times.z;
+  ${
+    windEnabled
+      ? `if (foliage_wind_is_active()) {
+    wind_vec = foliage_wind_sample_2d(vec2f(inst.pos_x, inst.pos_z), false);
+    wind_t = foliage_wind_phase_time(false);
+  }`
+      : ""
+  }
+
+  let ev = gc_eval_mesh_vertex(local_pos, local_norm, inst, layer, wind_vec, wind_t);
+  var out: MeshPrepassOut;
+  out.clip_pos = gc_view.view_projection * vec4f(ev.world_pos, 1.0);
+  out.uv = uv;
+  return out;
+}
+
+@fragment
+fn fs_ground_cover_mesh_prepass(in: MeshPrepassOut) -> @location(0) u32 {
+  let alpha_cutoff = mesh_mat.x;
+  if (alpha_cutoff > 0.0) {
+    let a = textureSample(mesh_albedo_tex, mesh_sampler, in.uv).a;
+    if (a < alpha_cutoff) {
+      discard;
+    }
+  }
+  return GC_VIS_MESH_PIXEL;
+}
+`;
+}
+
+/**
+ * Scope 335 (Mesh Mode): 1x zero-overdraw Equal-Depth Physical PBR + Filament Direct/IBL SSS
+ * forward shade pass for surviving authored 3D ground-cover mesh pixels.
+ * Runs with `depthCompare: "equal", depthWriteEnabled: false` against `groundCoverDepth` populated
+ * in Scope 333, with full hardware anisotropic mipmaps, normal maps, VSM x Bend SSS, and Takram sun.
+ */
+export function groundCoverMeshShadeWgsl(options: {
+  readonly vsmFilter: VsmFilterMode | null;
+  readonly physicalSun: boolean;
+  readonly hasLights: boolean;
+  readonly windEnabled: boolean;
+  readonly bendSss: boolean;
+}): string {
+  const useVsm = options.vsmFilter !== null;
+  const useSun = options.physicalSun;
+  const useLights = options.hasLights;
+  const useWind = options.windEnabled;
+  const useBend = options.bendSss;
+
+  const lightingCore = useLights
+    ? `const PI: f32 = 3.1415926535897932384626433832795;
+const RECIPROCAL_PI: f32 = 0.318309886183790671537767526745028724;
+const EPSILON: f32 = 1e-6;
+${LOCAL_LIGHT_TYPES_WGSL}
+${LIGHT_DATABASE_READ_CHUNK.compile().text}
+${LIGHTING_BRDF_TYPES_WGSL}
+${LIGHTING_BRDF_MATH_WGSL}`
+    : nativeLightingCoreWgsl();
+
+  return /* wgsl */ `
+${GROUND_COVER_COMMON_WGSL}
+${GROUND_COVER_MESH_VERTEX_HELPER_WGSL}
+${lightingCore}
+${NATIVE_ENVIRONMENT_SAMPLE_WGSL}
+${ENVIRONMENT_BRDF_WGSL}
+${LINEAR_REC709_TO_REC2020_WGSL}
+${useVsm ? `${FINAL_PIXEL_LIGHTING_DIRECTORY_WGSL}\n${vsmSamplingWgsl(true, options.vsmFilter!)}` : ""}
+${useSun ? atmosphereRuntimeWgsl() : ""}
+${useWind ? foliageWindConsumerWgsl(3, 0, 1, 2) : ""}
+
+// Group 0: View + Mesh Instances + Layer Table + Surface Albedo + Bend SSS
+@group(0) @binding(0) var<uniform> gc_view: GroundCoverViewUniform;
+@group(0) @binding(1) var<storage, read> instances: array<GroundCoverInstance>;
+@group(0) @binding(2) var<storage, read> layers: array<GroundCoverLayerUniform>;
+@group(0) @binding(3) var surface_albedo_tex: texture_2d<f32>;
+@group(0) @binding(4) var surface_albedo_sampler: sampler;
+@group(0) @binding(5) var<uniform> flat_ground_b: vec4f;
+${useBend ? `@group(0) @binding(6) var bend_sss_tex: texture_2d<f32>;` : ""}
+
+// Group 1: Shared Physical Lighting / VSM / IBL (identical binding slots to blade shade)
+${useLights ? `@group(1) @binding(0) var<storage, read> node: array<u32>;` : ""}
+@group(1) @binding(5) var environment_diffuse: texture_2d<f32>;
+@group(1) @binding(6) var environment_specular: texture_2d<f32>;
+@group(1) @binding(7) var environment_dfg: texture_2d<f32>;
+@group(1) @binding(15) var environment_sampler: sampler;
+${
+  useVsm
+    ? `@group(1) @binding(8) var<uniform> vsm_constants: VsmSamplingConstants;
+@group(1) @binding(10) var vsm_atlas_depth: texture_depth_2d;
+@group(1) @binding(16) var vsm_atlas_sampler: sampler;`
+    : ""
+}
+${
+  useSun
+    ? `@group(1) @binding(12) var<uniform> native_physical_sun: PhysicalEnvironmentParameters;
+@group(1) @binding(14) var solar_transmittance: texture_2d<f32>;
+@group(1) @binding(20) var solar_sampler: sampler;`
+    : ""
+}
+
+// Group 2: Per-species Authored PBR Material Textures
+@group(2) @binding(0) var mesh_albedo_tex: texture_2d<f32>;
+@group(2) @binding(1) var mesh_normal_tex: texture_2d<f32>;
+@group(2) @binding(2) var mesh_sampler: sampler;
+@group(2) @binding(3) var<uniform> mesh_mat: vec4f; // x=alphaCutoff, y=hasNormal, z=heightM, w=slopeAlign
+
+struct MeshShadeOut {
+  @builtin(position) clip_pos: vec4f,
+  @location(0) world_pos: vec3f,
+  @location(1) world_normal: vec3f,
+  @location(2) uv: vec2f,
+  @location(3) ground_normal: vec3f,
+  @location(4) root_xz_y_seed: vec4f,
+  @location(5) @interpolate(flat) layer_idx: u32,
+  @location(6) clump_tint: f32,
+}
+
+@vertex
+fn vs_ground_cover_mesh_shade(
+  @location(0) local_pos: vec3f,
+  @location(1) local_norm: vec3f,
+  @location(2) uv: vec2f,
+  @builtin(instance_index) iid: u32
+) -> MeshShadeOut {
+  let inst = instances[iid];
+  let layer_idx = (inst.ground_and_meta >> 24u) & 0xfu;
+  let layer = layers[layer_idx];
+
+  var wind_vec = vec2f(0.0);
+  var wind_t = gc_view.viewport_and_times.z;
+  ${
+    useWind
+      ? `if (foliage_wind_is_active()) {
+    wind_vec = foliage_wind_sample_2d(vec2f(inst.pos_x, inst.pos_z), false);
+    wind_t = foliage_wind_phase_time(false);
+  }`
+      : ""
+  }
+
+  let ev = gc_eval_mesh_vertex(local_pos, local_norm, inst, layer, wind_vec, wind_t);
+  var out: MeshShadeOut;
+  out.clip_pos = gc_view.view_projection * vec4f(ev.world_pos, 1.0);
+  out.world_pos = ev.world_pos;
+  out.world_normal = ev.world_normal;
+  out.uv = uv;
+  out.ground_normal = ev.ground_normal;
+  out.root_xz_y_seed = vec4f(ev.root_xz, ev.y_norm, ev.seed);
+  out.layer_idx = ev.layer_idx;
+  out.clump_tint = ev.clump_tint;
+  return out;
+}
+
+fn gc_perturb_normal(n_world: vec3f, pos: vec3f, uv: vec2f, map_n: vec3f) -> vec3f {
+  let dp1 = dpdx(pos);
+  let dp2 = dpdy(pos);
+  let duv1 = dpdx(uv);
+  let duv2 = dpdy(uv);
+  let dp2perp = cross(dp2, n_world);
+  let dp1perp = cross(n_world, dp1);
+  let t = dp2perp * duv1.x + dp1perp * duv2.x;
+  let b = dp2perp * duv1.y + dp1perp * duv2.y;
+  let max_l2 = max(dot(t, t), dot(b, b));
+  if (max_l2 < 1e-10) {
+    return n_world;
+  }
+  let invmax = inverseSqrt(max_l2);
+  let tn = t * invmax;
+  let bn = b * invmax;
+  return normalize(tn * map_n.x + bn * map_n.y + n_world * map_n.z);
+}
+
+@fragment
+fn fs_ground_cover_mesh_shade(
+  in: MeshShadeOut,
+  @builtin(front_facing) is_front: bool
+) -> @location(0) vec4f {
+  let sampled = textureSample(mesh_albedo_tex, mesh_sampler, in.uv);
+  let map_n_raw = textureSample(mesh_normal_tex, mesh_sampler, in.uv).xyz * 2.0 - vec3f(1.0);
+
+  let layer = layers[in.layer_idx];
+  let p_world = in.world_pos;
+  let cam_pos = gc_view.camera_pos_exposure.xyz;
+  let view_dir = normalize(cam_pos - p_world);
+  let ground_n = normalize(in.ground_normal);
+  let y_norm = in.root_xz_y_seed.z;
+  let seed = in.root_xz_y_seed.w;
+
+  var base_n = normalize(in.world_normal);
+  if (!is_front) {
+    base_n = -base_n;
+  }
+  var world_normal = base_n;
+  if (mesh_mat.y > 0.5) {
+    world_normal = gc_perturb_normal(base_n, p_world, in.uv, map_n_raw);
+  }
+  // Gently harmonize normal with terrain slope near root for seamless forest-floor contact
+  let root_n_blend = layer.sss_and_root.z * (1.0 - smoothstep(0.0, 0.45, y_norm));
+  world_normal = normalize(mix(world_normal, ground_n, root_n_blend));
+
+  // Authentic PBR texture albedo with subtle per-clump organic tone variation & root terrain blend
+  var albedo = sampled.rgb * layer.base_color_roughness.rgb;
+  albedo *= mix(0.84, 1.14, seed);
+  albedo = mix(albedo, albedo * mix(vec3f(0.86, 0.90, 0.80), layer.clump_color_curve.rgb * 2.4, 0.45), in.clump_tint * 0.25);
+
+  var ground_col = vec3f(gc_view.options_and_ground.z, gc_view.options_and_ground.w, flat_ground_b.x);
+  if (gc_view.options_and_ground.y > 0.5) {
+    let surf_uv = saturate((in.root_xz_y_seed.xy - gc_view.surface_bounds.xy) * gc_view.surface_bounds.zw);
+    let srgb_g = textureSampleLevel(surface_albedo_tex, surface_albedo_sampler, surf_uv, 0.0).rgb;
+    ground_col = pow(max(srgb_g, vec3f(0.0)), vec3f(2.2));
+  }
+  let root_col_blend = layer.sss_and_root.w * (1.0 - smoothstep(0.0, 0.30, y_norm));
+  albedo = mix(albedo, ground_col, root_col_blend);
+
+  let ao = mix(layer.tip_color_root_ao.w, 1.0, smoothstep(0.0, 0.50, y_norm));
+  let roughness = clamp(layer.base_color_roughness.w, 0.12, 1.0);
+  let spec_f0 = vec3f(0.035);
+
+  let pixel_i = vec2i(in.clip_pos.xy);
+  let pixel_u = vec2u(in.clip_pos.xy);
+  let bend_shadow = ${useBend ? "textureLoad(bend_sss_tex, pixel_i, 0).r" : "1.0"};
+
+  let no_v = saturate(dot(world_normal, view_dir));
+  let dfg = sample_environment_dfg(environment_dfg, environment_sampler, no_v, roughness);
+
+  let trans_weight = saturate(layer.subsurface_color_weight.w * mix(0.45, 1.0, y_norm));
+
+  var mat: StandardMaterial;
+  mat.diffuse = albedo;
+  mat.roughness = roughness;
+  mat.occlusion = ao;
+  mat.specularF0 = spec_f0;
+  mat.specularF90 = 1.0;
+  mat.energyCompensation = vec3f(1.0);
+  mat.emissive = vec3f(0.0);
+  mat.translucency = albedo * layer.subsurface_color_weight.rgb * 2.0;
+  mat.translucencyWeight = trans_weight;
+  mat.subsurfacePower = max(layer.sss_and_root.x, 0.5);
+  mat.subsurfaceThickness = saturate(layer.sss_and_root.y);
+  mat.opacity = 1.0;
+  mat.coatNormal = world_normal;
+  mat.coatRoughness = 0.04;
+  mat.coatFactor = 0.0;
+
+  var geom: SurfaceGeometry;
+  geom.position = p_world;
+  geom.shading_normal = world_normal;
+  geom.geometric_normal = base_n;
+  geom.view_direction = view_dir;
+
+  var reflected = ReflectedLight(vec3f(0.0), vec3f(0.0));
+  ${
+    useLights
+      ? `{
+    var directional_mask = directional_lights_iteration_mask(&node);
+    var first_dir = true;
+    while (directional_mask != 0u) {
+      let dslot = countTrailingZeros(directional_mask);
+      directional_mask &= ~(1u << dslot);
+      let dsource = ${DIRECTIONAL_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, dslot);
+      let dinc = get_directional_light_info(dsource);
+      let response = prepare_direct_physical(dinc.direction, geom, mat);
+      if (direct_physical_can_contribute(response)) {
+        let vis = select(1.0, bend_shadow, first_dir);
+        apply_direct_physical_visible(dinc.color, vis, response, &reflected);
+      }
+      first_dir = false;
+    }
+  }`
+      : ""
+  }
+  ${
+    useSun
+      ? `{
+    let sun_dir = normalize(native_physical_sun.sun_direction_world);
+    let response = prepare_direct_physical(sun_dir, geom, mat);
+    if (direct_physical_can_contribute(response)) {
+      let sun_irr = atmosphere_sun_irradiance(p_world, native_physical_sun, solar_transmittance, solar_sampler);
+      var sun_vis = bend_shadow;
+      ${
+        useVsm
+          ? `if (bend_shadow > 0.01) {
+        var inc: GpuPrimitiveTypeTable;
+        inc.direction = sun_dir;
+        inc.color = vec3f(1.0);
+        inc.radius = 0.0;
+        inc.distance = 0.0;
+        let shadow_pos = p_world + ground_n * 0.04;
+        let vsm_vis = vsm_sample_directional(shadow_pos, ground_n, inc, pixel_u);
+        sun_vis = min(vsm_vis, bend_shadow);
+      }`
+          : ""
+      }
+      apply_direct_physical_visible(sun_irr, sun_vis, response, &reflected);
+    }
+  }`
+      : ""
+  }
+
+  let irr_env = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, world_normal, 0u);
+  let refl_dir = reflect(-view_dir, world_normal);
+  let rad_env = sample_native_environment_atlas(environment_specular, environment_sampler, refl_dir, roughness);
+  var indirect_diffuse = irr_env * albedo * RECIPROCAL_PI * ao;
+  if (trans_weight > 0.0) {
+    let back_env = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, -world_normal, 0u);
+    let back_rough = saturate(roughness + mat.subsurfaceThickness * 0.5);
+    let view_dep = sample_native_environment_atlas(environment_specular, environment_sampler, -view_dir, back_rough);
+    let sss_att = (1.0 - mat.subsurfaceThickness) * (0.5 * RECIPROCAL_PI);
+    indirect_diffuse += mat.translucency * trans_weight * (back_env + view_dep) * sss_att * ao;
+  }
+  let indirect_specular = rad_env * environment_dfg_single_scatter(dfg, spec_f0) * ao;
+  let linear_rgb = reflected.diffuse + reflected.specular + indirect_diffuse + indirect_specular;
+  let rec2020 = eengine_linear_rec709_to_rec2020(max(linear_rgb, vec3f(0.0))) * gc_view.camera_pos_exposure.w;
+  return vec4f(rec2020, 1.0);
 }
 `;
 }

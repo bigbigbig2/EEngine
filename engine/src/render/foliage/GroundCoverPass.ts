@@ -10,12 +10,17 @@ import {
   GROUND_COVER_LAYER_STRIDE_BYTES,
   GROUND_COVER_LOW_INDEX_COUNT,
   GROUND_COVER_LOW_SEGMENTS,
+  GROUND_COVER_MESH_INDIRECT_BYTES,
+  GROUND_COVER_MESH_SLOT_CAPACITY,
+  GROUND_COVER_MESH_VERTEX_STRIDE,
   GROUND_COVER_SCATTER_UNIFORM_STRIDE,
   GROUND_COVER_VIEW_EXPOSURE_OFFSET,
   GROUND_COVER_VIEW_UNIFORM_BYTES,
   GROUND_COVER_SCATTER_WGSL,
   buildBladeIndicesCpu,
   computeGroundCoverLodBucketsCpu,
+  groundCoverMeshPrepassWgsl,
+  groundCoverMeshShadeWgsl,
   groundCoverShadeWgsl,
   groundCoverVisibilityWgsl
 } from "../../shaders/foliage/ground_cover.js";
@@ -24,7 +29,10 @@ import {
   DEFAULT_GROUND_COVER_MAX_INSTANCES,
   MAX_GROUND_COVER_INSTANCES,
   MAX_GROUND_COVER_LAYERS,
+  MAX_MESH_GROUND_COVER_LAYERS,
+  buildCoveragePreservingMipChain,
   type GroundCoverLayer,
+  type GroundCoverMeshPrototype,
   type GroundCoverSurface
 } from "./GroundCover.js";
 
@@ -88,6 +96,31 @@ interface ShadeVariant {
   readonly requiredLightingBindings: Set<number>;
 }
 
+interface MeshShadeVariant {
+  readonly pipeline: GPURenderPipeline;
+  readonly group0Layout: GPUBindGroupLayout;
+  readonly group1Layout: GPUBindGroupLayout;
+  readonly group2Layout: GPUBindGroupLayout;
+  readonly group3Layout?: GPUBindGroupLayout;
+  readonly requiredLightingBindings: Set<number>;
+}
+
+interface MeshProtoGpu {
+  readonly vertexBuffer: GPUBuffer;
+  readonly indexBuffer: GPUBuffer;
+  readonly indexFormat: GPUIndexFormat;
+  readonly indexCount: number;
+  readonly albedoTexture: GPUTexture;
+  readonly albedoView: GPUTextureView;
+  readonly normalTexture?: GPUTexture;
+  readonly normalView: GPUTextureView;
+  readonly matUbo: GPUBuffer;
+  readonly heightMeters: number;
+  readonly boundingRadius: number;
+  readonly baseScale: number;
+  readonly alphaCutoff: number;
+}
+
 interface SurfaceGpuCache {
   revision: number;
   heightTexture?: GPUTexture;
@@ -136,6 +169,34 @@ export class GroundCoverPass {
   private scatterG1Layout?: GPUBindGroupLayout;
   private scatterPipeline?: GPUComputePipeline;
   private clampPipeline?: GPUComputePipeline;
+  private meshScatterPipeline?: GPUComputePipeline;
+  private meshClampPipeline?: GPUComputePipeline;
+
+  // Lazy Channel B Authored 3D Mesh resources (0 B when unused, V5)
+  private meshInstanceBuffer?: GPUBuffer;
+  private meshIndirectBuffer?: GPUBuffer;
+  private meshIndirectTemplateBuffer?: GPUBuffer;
+  private anisoSampler?: GPUSampler;
+  private fallbackNormalTex?: GPUTexture;
+  private fallbackNormalView?: GPUTextureView;
+  private readonly meshProtoCache = new WeakMap<GroundCoverMeshPrototype, MeshProtoGpu>();
+  private readonly ownedMeshObjects: Array<{ destroy(): void }> = [];
+  private readonly meshPrepassPipelines = new Map<
+    string,
+    {
+      readonly pipeline: GPURenderPipeline;
+      readonly g0: GPUBindGroupLayout;
+      readonly g1: GPUBindGroupLayout;
+      readonly g2?: GPUBindGroupLayout;
+    }
+  >();
+  private readonly meshShadeVariants = new Map<string, MeshShadeVariant>();
+  private lastActiveBladeCount = 0;
+  private lastActiveMeshEntries: Array<{
+    readonly meshSlot: number;
+    readonly layerIndex: number;
+    readonly gpu: MeshProtoGpu;
+  }> = [];
 
   private readonly visPipelines = new Map<
     string,
@@ -170,6 +231,11 @@ export class GroundCoverPass {
   /** Exposes indirect buffer for diagnostic/oracle readback (read-only). */
   get indirectArgsBuffer(): GPUBuffer | undefined {
     return this.indirectBuffer;
+  }
+
+  /** Exposes mesh-mode indirect buffer for diagnostic/oracle readback (read-only). */
+  get meshIndirectArgsBuffer(): GPUBuffer | undefined {
+    return this.meshIndirectBuffer;
   }
 
   /** Exposes bounded 24 B/instance buffer for diagnostic/oracle verification (read-only). */
@@ -244,6 +310,16 @@ export class GroundCoverPass {
         label: "GroundCover/clampIndirectPipeline",
         layout,
         compute: { module: mod, entryPoint: "cs_ground_cover_clamp_indirect" }
+      });
+      this.meshScatterPipeline = this.device.createComputePipeline({
+        label: "GroundCover/meshScatterPipeline",
+        layout,
+        compute: { module: mod, entryPoint: "cs_ground_cover_mesh_scatter" }
+      });
+      this.meshClampPipeline = this.device.createComputePipeline({
+        label: "GroundCover/meshClampPipeline",
+        layout,
+        compute: { module: mod, entryPoint: "cs_ground_cover_mesh_clamp" }
       });
 
       this.indirectBuffer = this.device.createBuffer({
@@ -664,6 +740,427 @@ export class GroundCoverPass {
     return variant;
   }
 
+  private ensureMeshCoreResources(): void {
+    if (this.meshInstanceBuffer) return;
+
+    const totalSlots = MAX_MESH_GROUND_COVER_LAYERS * GROUND_COVER_MESH_SLOT_CAPACITY;
+    const bytes = totalSlots * GROUND_COVER_INSTANCE_BYTES;
+    this.meshInstanceBuffer = this.device.createBuffer({
+      label: "GroundCover/meshInstances24B",
+      size: bytes,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
+    });
+    this.track("GroundCover/meshInstances24B", "buffer", bytes, this.meshInstanceBuffer.usage);
+
+    this.meshIndirectBuffer = this.device.createBuffer({
+      label: "GroundCover/meshIndirectArgs",
+      size: GROUND_COVER_MESH_INDIRECT_BYTES,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
+    });
+    this.track("GroundCover/meshIndirectArgs", "buffer", GROUND_COVER_MESH_INDIRECT_BYTES, this.meshIndirectBuffer.usage);
+
+    this.meshIndirectTemplateBuffer = this.device.createBuffer({
+      label: "GroundCover/meshIndirectTemplate",
+      size: GROUND_COVER_MESH_INDIRECT_BYTES,
+      usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
+    });
+    this.track("GroundCover/meshIndirectTemplate", "buffer", GROUND_COVER_MESH_INDIRECT_BYTES, this.meshIndirectTemplateBuffer.usage);
+
+    this.anisoSampler = this.device.createSampler({
+      label: "GroundCover/meshAnisoRepeat",
+      magFilter: "linear",
+      minFilter: "linear",
+      mipmapFilter: "linear",
+      maxAnisotropy: 8,
+      addressModeU: "repeat",
+      addressModeV: "repeat"
+    });
+
+    this.fallbackNormalTex = this.device.createTexture({
+      label: "GroundCover/fallbackNormal1x1",
+      size: [1, 1, 1],
+      format: "rgba8unorm",
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
+    });
+    this.device.queue.writeTexture(
+      { texture: this.fallbackNormalTex },
+      new Uint8Array([128, 128, 255, 255]),
+      { bytesPerRow: 4 },
+      [1, 1, 1]
+    );
+    this.fallbackNormalView = this.fallbackNormalTex.createView();
+    this.track("GroundCover/fallbackNormal1x1", "texture", 4, this.fallbackNormalTex.usage);
+  }
+
+  private getOrCreateMeshProto(proto: GroundCoverMeshPrototype): MeshProtoGpu {
+    const cached = this.meshProtoCache.get(proto);
+    if (cached) return cached;
+
+    this.ensureMeshCoreResources();
+    const vCount = proto.positions.length / 3;
+    const interleaved = new Float32Array(vCount * 8);
+    let maxY = 0.05;
+    let maxR2 = 0.04;
+    for (let i = 0; i < vCount; i++) {
+      const px = proto.positions[i * 3]!;
+      const py = proto.positions[i * 3 + 1]!;
+      const pz = proto.positions[i * 3 + 2]!;
+      if (py > maxY) maxY = py;
+      const r2 = px * px + py * py + pz * pz;
+      if (r2 > maxR2) maxR2 = r2;
+      interleaved[i * 8 + 0] = px;
+      interleaved[i * 8 + 1] = py;
+      interleaved[i * 8 + 2] = pz;
+      interleaved[i * 8 + 3] = proto.normals[i * 3] ?? 0;
+      interleaved[i * 8 + 4] = proto.normals[i * 3 + 1] ?? 1;
+      interleaved[i * 8 + 5] = proto.normals[i * 3 + 2] ?? 0;
+      interleaved[i * 8 + 6] = proto.uvs[i * 2] ?? 0;
+      interleaved[i * 8 + 7] = proto.uvs[i * 2 + 1] ?? 0;
+    }
+
+    const vertexBuffer = this.device.createBuffer({
+      label: `GroundCover/meshVerts/${proto.name ?? "proto"}`,
+      size: Math.max(32, interleaved.byteLength),
+      usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST
+    });
+    this.device.queue.writeBuffer(vertexBuffer, 0, interleaved.buffer, interleaved.byteOffset, interleaved.byteLength);
+    this.ownedMeshObjects.push(vertexBuffer);
+    this.track(vertexBuffer.label, "buffer", vertexBuffer.size, vertexBuffer.usage);
+
+    const isU16 = proto.indices instanceof Uint16Array;
+    const indexFormat: GPUIndexFormat = isU16 ? "uint16" : "uint32";
+    const indexCount = proto.indices.length;
+    const paddedIdxBytes = Math.max(4, (proto.indices.byteLength + 3) & ~3);
+    const indexBuffer = this.device.createBuffer({
+      label: `GroundCover/meshIdx/${proto.name ?? "proto"}`,
+      size: paddedIdxBytes,
+      usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST
+    });
+    if (paddedIdxBytes === proto.indices.byteLength) {
+      this.device.queue.writeBuffer(
+        indexBuffer,
+        0,
+        proto.indices.buffer as ArrayBuffer,
+        proto.indices.byteOffset,
+        proto.indices.byteLength
+      );
+    } else {
+      const padded = new Uint8Array(paddedIdxBytes);
+      padded.set(new Uint8Array(proto.indices.buffer as ArrayBuffer, proto.indices.byteOffset, proto.indices.byteLength));
+      this.device.queue.writeBuffer(indexBuffer, 0, padded);
+    }
+    this.ownedMeshObjects.push(indexBuffer);
+    this.track(indexBuffer.label, "buffer", indexBuffer.size, indexBuffer.usage);
+
+    const alphaCutoff = proto.alphaCutoff ?? 0.35;
+    const albedoMips = buildCoveragePreservingMipChain(
+      proto.albedoMap.data,
+      proto.albedoMap.width,
+      proto.albedoMap.height,
+      alphaCutoff
+    );
+    const albedoTexture = this.device.createTexture({
+      label: `GroundCover/meshAlbedo/${proto.name ?? "proto"}`,
+      size: [proto.albedoMap.width, proto.albedoMap.height, 1],
+      mipLevelCount: albedoMips.length,
+      format: "rgba8unorm-srgb",
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
+    });
+    let albedoBytes = 0;
+    for (let mip = 0; mip < albedoMips.length; mip++) {
+      const lvl = albedoMips[mip]!;
+      this.device.queue.writeTexture(
+        { texture: albedoTexture, mipLevel: mip },
+        lvl.data.buffer as ArrayBuffer,
+        { offset: lvl.data.byteOffset, bytesPerRow: lvl.width * 4, rowsPerImage: lvl.height },
+        [lvl.width, lvl.height, 1]
+      );
+      albedoBytes += lvl.width * lvl.height * 4;
+    }
+    const albedoView = albedoTexture.createView();
+    this.ownedMeshObjects.push(albedoTexture);
+    this.track(albedoTexture.label, "texture", albedoBytes, albedoTexture.usage);
+
+    let normalTexture: GPUTexture | undefined;
+    let normalView = this.fallbackNormalView!;
+    if (proto.normalMap) {
+      const normMips = buildCoveragePreservingMipChain(
+        proto.normalMap.data,
+        proto.normalMap.width,
+        proto.normalMap.height,
+        0
+      );
+      normalTexture = this.device.createTexture({
+        label: `GroundCover/meshNormal/${proto.name ?? "proto"}`,
+        size: [proto.normalMap.width, proto.normalMap.height, 1],
+        mipLevelCount: normMips.length,
+        format: "rgba8unorm",
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
+      });
+      let normBytes = 0;
+      for (let mip = 0; mip < normMips.length; mip++) {
+        const lvl = normMips[mip]!;
+        this.device.queue.writeTexture(
+          { texture: normalTexture, mipLevel: mip },
+          lvl.data.buffer as ArrayBuffer,
+          { offset: lvl.data.byteOffset, bytesPerRow: lvl.width * 4, rowsPerImage: lvl.height },
+          [lvl.width, lvl.height, 1]
+        );
+        normBytes += lvl.width * lvl.height * 4;
+      }
+      normalView = normalTexture.createView();
+      this.ownedMeshObjects.push(normalTexture);
+      this.track(normalTexture.label, "texture", normBytes, normalTexture.usage);
+    }
+
+    const heightMeters = proto.heightMeters ?? maxY;
+    const boundingRadius = proto.boundingRadius ?? Math.sqrt(maxR2);
+    const baseScale = proto.baseScale ?? 1.0;
+    const matUbo = this.device.createBuffer({
+      label: `GroundCover/meshMat/${proto.name ?? "proto"}`,
+      size: 16,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+    });
+    this.device.queue.writeBuffer(
+      matUbo,
+      0,
+      new Float32Array([alphaCutoff, proto.normalMap ? 1.0 : 0.0, heightMeters, proto.slopeAlign ?? 0.45])
+    );
+    this.ownedMeshObjects.push(matUbo);
+    this.track(matUbo.label, "buffer", 16, matUbo.usage);
+
+    const gpu: MeshProtoGpu = {
+      vertexBuffer,
+      indexBuffer,
+      indexFormat,
+      indexCount,
+      albedoTexture,
+      albedoView,
+      normalTexture,
+      normalView,
+      matUbo,
+      heightMeters,
+      boundingRadius,
+      baseScale,
+      alphaCutoff
+    };
+    this.meshProtoCache.set(proto, gpu);
+    return gpu;
+  }
+
+  private getOrCreateMeshPrepassPipeline(windEnabled: boolean) {
+    const key = windEnabled ? "wind" : "static";
+    const cached = this.meshPrepassPipelines.get(key);
+    if (cached) return cached;
+
+    const g0 = this.device.createBindGroupLayout({
+      label: `GroundCover/meshPreG0-${key}`,
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: "uniform" } },
+        { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
+        { binding: 2, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } }
+      ]
+    });
+    const g1 = this.device.createBindGroupLayout({
+      label: `GroundCover/meshPreG1-${key}`,
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
+        { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
+        { binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } }
+      ]
+    });
+    const g2 = windEnabled
+      ? this.device.createBindGroupLayout({
+          label: "GroundCover/meshPreG2-wind",
+          entries: foliageWindConsumerLayoutEntries(0, 1, 2, GPUShaderStage.VERTEX)
+        })
+      : undefined;
+
+    const mod = this.device.createShaderModule({
+      label: `GroundCover/meshPrepass-${key}`,
+      code: groundCoverMeshPrepassWgsl(windEnabled)
+    });
+    const pipeline = this.device.createRenderPipeline({
+      label: `GroundCover/meshPrepassPipe-${key}`,
+      layout: this.device.createPipelineLayout({ bindGroupLayouts: g2 ? [g0, g1, g2] : [g0, g1] }),
+      vertex: {
+        module: mod,
+        entryPoint: "vs_ground_cover_mesh_prepass",
+        buffers: [
+          {
+            arrayStride: GROUND_COVER_MESH_VERTEX_STRIDE,
+            attributes: [
+              { shaderLocation: 0, offset: 0, format: "float32x3" },
+              { shaderLocation: 1, offset: 12, format: "float32x3" },
+              { shaderLocation: 2, offset: 24, format: "float32x2" }
+            ]
+          }
+        ]
+      },
+      fragment: {
+        module: mod,
+        entryPoint: "fs_ground_cover_mesh_prepass",
+        targets: [{ format: "r32uint" }]
+      },
+      primitive: { topology: "triangle-list", cullMode: "none" },
+      depthStencil: {
+        format: "depth32float",
+        depthWriteEnabled: true,
+        depthCompare: "greater-equal"
+      }
+    });
+
+    const entry = { pipeline, g0, g1, g2 };
+    this.meshPrepassPipelines.set(key, entry);
+    return entry;
+  }
+
+  private getOrCreateMeshShadeVariant(
+    vsmFilter: VsmFilterMode | null,
+    physicalSun: boolean,
+    hasLights: boolean,
+    windEnabled: boolean,
+    bendSss: boolean
+  ): MeshShadeVariant {
+    const key = `${vsmFilter ?? "none"}/${physicalSun}/${hasLights}/${windEnabled}/${bendSss}`;
+    const existing = this.meshShadeVariants.get(key);
+    if (existing) return existing;
+
+    const g0Entries: GPUBindGroupLayoutEntry[] = [
+      { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
+      { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
+      { binding: 2, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "read-only-storage" } },
+      { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
+      { binding: 4, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
+      { binding: 5, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } }
+    ];
+    if (bendSss) {
+      g0Entries.push({
+        binding: 6,
+        visibility: GPUShaderStage.FRAGMENT,
+        texture: { sampleType: "unfilterable-float" }
+      });
+    }
+    const group0Layout = this.device.createBindGroupLayout({
+      label: `GroundCover/meshShadeG0-${key}`,
+      entries: g0Entries
+    });
+
+    const g1Entries: GPUBindGroupLayoutEntry[] = [];
+    const requiredLightingBindings = new Set<number>([5, 6, 7, 15]);
+    if (hasLights) {
+      requiredLightingBindings.add(0);
+      g1Entries.push({ binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "read-only-storage" } });
+    }
+    g1Entries.push(
+      { binding: 5, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
+      { binding: 6, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
+      { binding: 7, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
+      { binding: 15, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } }
+    );
+    if (vsmFilter !== null) {
+      requiredLightingBindings.add(2);
+      requiredLightingBindings.add(8);
+      requiredLightingBindings.add(9);
+      requiredLightingBindings.add(10);
+      requiredLightingBindings.add(16);
+      g1Entries.push(
+        { binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "read-only-storage" } },
+        { binding: 8, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
+        { binding: 9, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
+        { binding: 10, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "depth" } },
+        { binding: 16, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "non-filtering" } }
+      );
+    }
+    if (physicalSun) {
+      requiredLightingBindings.add(12);
+      requiredLightingBindings.add(14);
+      requiredLightingBindings.add(20);
+      g1Entries.push(
+        { binding: 12, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
+        { binding: 14, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
+        { binding: 20, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } }
+      );
+    }
+    const group1Layout = this.device.createBindGroupLayout({
+      label: `GroundCover/meshShadeG1-${key}`,
+      entries: g1Entries
+    });
+
+    const group2Layout = this.device.createBindGroupLayout({
+      label: `GroundCover/meshShadeG2-${key}`,
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
+        { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
+        { binding: 2, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
+        { binding: 3, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } }
+      ]
+    });
+
+    const group3Layout = windEnabled
+      ? this.device.createBindGroupLayout({
+          label: "GroundCover/meshShadeG3-wind",
+          entries: foliageWindConsumerLayoutEntries(0, 1, 2, GPUShaderStage.VERTEX)
+        })
+      : undefined;
+
+    const mod = this.device.createShaderModule({
+      label: `GroundCover/meshShade-${key}`,
+      code: groundCoverMeshShadeWgsl({
+        vsmFilter,
+        physicalSun,
+        hasLights,
+        windEnabled,
+        bendSss
+      })
+    });
+    const pipeline = this.device.createRenderPipeline({
+      label: `GroundCover/meshShadePipe-${key}`,
+      layout: this.device.createPipelineLayout({
+        bindGroupLayouts: group3Layout
+          ? [group0Layout, group1Layout, group2Layout, group3Layout]
+          : [group0Layout, group1Layout, group2Layout]
+      }),
+      vertex: {
+        module: mod,
+        entryPoint: "vs_ground_cover_mesh_shade",
+        buffers: [
+          {
+            arrayStride: GROUND_COVER_MESH_VERTEX_STRIDE,
+            attributes: [
+              { shaderLocation: 0, offset: 0, format: "float32x3" },
+              { shaderLocation: 1, offset: 12, format: "float32x3" },
+              { shaderLocation: 2, offset: 24, format: "float32x2" }
+            ]
+          }
+        ]
+      },
+      fragment: {
+        module: mod,
+        entryPoint: "fs_ground_cover_mesh_shade",
+        targets: [{ format: "rgba16float" }]
+      },
+      primitive: { topology: "triangle-list", cullMode: "none" },
+      // Equal-depth test against Scope 333 prepass guarantees 1.0x shading with ZERO overdraw!
+      depthStencil: {
+        format: "depth32float",
+        depthWriteEnabled: false,
+        depthCompare: "equal"
+      }
+    });
+
+    const variant: MeshShadeVariant = {
+      pipeline,
+      group0Layout,
+      group1Layout,
+      group2Layout,
+      group3Layout,
+      requiredLightingBindings
+    };
+    this.meshShadeVariants.set(key, variant);
+    return variant;
+  }
+
   /**
    * Scope 332: Scatters all active GroundCoverLayers around the camera into the
    * bounded 24 B/instance GPU buffer and populates dual-LOD `drawIndexedIndirect` args.
@@ -673,17 +1170,42 @@ export class GroundCoverPass {
       throw new Error("GroundCoverPass is destroyed");
     }
     const activeLayers = inputs.layers.filter((l) => l.enabled).slice(0, MAX_GROUND_COVER_LAYERS);
+    this.lastActiveBladeCount = 0;
+    this.lastActiveMeshEntries = [];
     if (activeLayers.length === 0) {
       return 0;
     }
     this.ensureCoreResources(inputs.maxInstances ?? DEFAULT_GROUND_COVER_MAX_INSTANCES);
     this.ensureSurfaceTextures(inputs.surface);
 
+    const bladeLayerIndices: number[] = [];
+    const meshEntries: Array<{ readonly meshSlot: number; readonly layerIndex: number; readonly gpu: MeshProtoGpu }> = [];
+    const meshSlotByLayer = new Map<number, number>();
+    const meshGpuByLayer = new Map<number, MeshProtoGpu>();
+
+    for (let i = 0; i < activeLayers.length; i++) {
+      const l = activeLayers[i]!;
+      if (l.mesh) {
+        if (meshEntries.length < MAX_MESH_GROUND_COVER_LAYERS) {
+          const gpu = this.getOrCreateMeshProto(l.mesh);
+          const meshSlot = meshEntries.length;
+          meshEntries.push({ meshSlot, layerIndex: i, gpu });
+          meshSlotByLayer.set(i, meshSlot);
+          meshGpuByLayer.set(i, gpu);
+        }
+      } else {
+        bladeLayerIndices.push(i);
+      }
+    }
+    this.lastActiveBladeCount = bladeLayerIndices.length;
+    this.lastActiveMeshEntries = meshEntries;
+
     // Pack active layer uniforms (160 B / layer)
     const lf = this.layerF32;
     const lu = this.layerU32;
     for (let i = 0; i < activeLayers.length; i++) {
       const l = activeLayers[i]!;
+      const gpu = meshGpuByLayer.get(i);
       const b = (i * GROUND_COVER_LAYER_STRIDE_BYTES) >> 2;
       lf[b + 0] = l.baseColor[0];
       lf[b + 1] = l.baseColor[1];
@@ -712,8 +1234,8 @@ export class GroundCoverPass {
 
       lf[b + 20] = l.windStrength;
       lf[b + 21] = l.windFlutter;
-      lf[b + 22] = l.bladeWidth;
-      lf[b + 23] = l.bladeHeight;
+      lf[b + 22] = gpu ? gpu.boundingRadius : l.bladeWidth;
+      lf[b + 23] = gpu ? gpu.baseScale : l.bladeHeight;
 
       lf[b + 24] = l.cellSize;
       lf[b + 25] = l.maxDistance;
@@ -721,9 +1243,9 @@ export class GroundCoverPass {
       lf[b + 27] = l.lodDistance;
 
       lf[b + 28] = l.heightRandomness;
-      lf[b + 29] = l.leanMin;
-      lf[b + 30] = l.leanMax;
-      lf[b + 31] = l.distanceWidening;
+      lf[b + 29] = gpu ? l.slopeAlign : l.leanMin;
+      lf[b + 30] = gpu ? gpu.heightMeters : l.leanMax;
+      lf[b + 31] = gpu ? gpu.alphaCutoff : l.distanceWidening;
 
       lf[b + 32] = l.clumpScale;
       lf[b + 33] = l.clumpStrength;
@@ -753,6 +1275,7 @@ export class GroundCoverPass {
 
     for (let i = 0; i < activeLayers.length; i++) {
       const l = activeLayers[i]!;
+      const meshSlot = meshSlotByLayer.get(i);
       const b = (i * GROUND_COVER_SCATTER_UNIFORM_STRIDE) >> 2;
       sf.set(inputs.viewProjection, b + 0);
       sf[b + 16] = inputs.cameraPosition[0];
@@ -781,10 +1304,17 @@ export class GroundCoverPass {
       si[b + 30] = gridHalf;
       si[b + 31] = gridDim;
 
-      su[b + 32] = i >>> 0;
-      su[b + 33] = this.highCapacity >>> 0;
-      su[b + 34] = this.lowStart >>> 0;
-      su[b + 35] = this.lowCapacity >>> 0;
+      if (meshSlot !== undefined) {
+        su[b + 32] = i >>> 0;
+        su[b + 33] = meshSlot >>> 0;
+        su[b + 34] = (meshSlot * GROUND_COVER_MESH_SLOT_CAPACITY) >>> 0;
+        su[b + 35] = GROUND_COVER_MESH_SLOT_CAPACITY >>> 0;
+      } else {
+        su[b + 32] = i >>> 0;
+        su[b + 33] = this.highCapacity >>> 0;
+        su[b + 34] = this.lowStart >>> 0;
+        su[b + 35] = this.lowCapacity >>> 0;
+      }
 
       su[b + 36] = (surf.heightMap?.width ?? 1) >>> 0;
       su[b + 37] = (surf.heightMap?.height ?? 1) >>> 0;
@@ -799,19 +1329,29 @@ export class GroundCoverPass {
       activeLayers.length * GROUND_COVER_SCATTER_UNIFORM_STRIDE
     );
 
-    // Reset indirect instance counts to 0 via 40 B GPU buffer copy
-    encoder.copyBufferToBuffer(this.indirectTemplateBuffer!, 0, this.indirectBuffer!, 0, GROUND_COVER_INDIRECT_BYTES);
+    if (bladeLayerIndices.length > 0) {
+      encoder.copyBufferToBuffer(this.indirectTemplateBuffer!, 0, this.indirectBuffer!, 0, GROUND_COVER_INDIRECT_BYTES);
+    }
+    if (meshEntries.length > 0) {
+      const tpl = new Uint32Array(MAX_MESH_GROUND_COVER_LAYERS * 5);
+      for (const e of meshEntries) {
+        const off = e.meshSlot * 5;
+        tpl[off + 0] = e.gpu.indexCount;
+        tpl[off + 1] = 0;
+        tpl[off + 2] = 0;
+        tpl[off + 3] = 0;
+        tpl[off + 4] = e.meshSlot * GROUND_COVER_MESH_SLOT_CAPACITY;
+      }
+      this.device.queue.writeBuffer(this.meshIndirectTemplateBuffer!, 0, tpl);
+      encoder.copyBufferToBuffer(
+        this.meshIndirectTemplateBuffer!,
+        0,
+        this.meshIndirectBuffer!,
+        0,
+        GROUND_COVER_MESH_INDIRECT_BYTES
+      );
+    }
 
-    const g0 = this.device.createBindGroup({
-      label: "GroundCover/scatterG0-bg",
-      layout: this.scatterG0Layout!,
-      entries: [
-        { binding: 0, resource: { buffer: this.scatterUbo!, offset: 0, size: 160 } },
-        { binding: 1, resource: { buffer: this.layersBuffer! } },
-        { binding: 2, resource: { buffer: this.instanceBuffer! } },
-        { binding: 3, resource: { buffer: this.indirectBuffer! } }
-      ]
-    });
     const g1 = this.device.createBindGroup({
       label: "GroundCover/scatterG1-bg",
       layout: this.scatterG1Layout!,
@@ -825,17 +1365,54 @@ export class GroundCoverPass {
     const pass = beginNativeComputePass(encoder, SCOPE_GROUND_COVER_SCATTER, {
       label: "Foliage/ground cover scatter"
     });
-    pass.setPipeline(this.scatterPipeline!);
     pass.setBindGroup(1, g1);
-    for (let i = 0; i < activeLayers.length; i++) {
-      const dim = gridDims[i]!;
-      const wg = Math.ceil(dim / 8);
-      pass.setBindGroup(0, g0, [i * GROUND_COVER_SCATTER_UNIFORM_STRIDE]);
-      pass.dispatchWorkgroups(wg, wg, 1);
+
+    if (bladeLayerIndices.length > 0) {
+      const bladeG0 = this.device.createBindGroup({
+        label: "GroundCover/scatterG0-bg",
+        layout: this.scatterG0Layout!,
+        entries: [
+          { binding: 0, resource: { buffer: this.scatterUbo!, offset: 0, size: 160 } },
+          { binding: 1, resource: { buffer: this.layersBuffer! } },
+          { binding: 2, resource: { buffer: this.instanceBuffer! } },
+          { binding: 3, resource: { buffer: this.indirectBuffer! } }
+        ]
+      });
+      pass.setPipeline(this.scatterPipeline!);
+      for (const i of bladeLayerIndices) {
+        const dim = gridDims[i]!;
+        const wg = Math.ceil(dim / 8);
+        pass.setBindGroup(0, bladeG0, [i * GROUND_COVER_SCATTER_UNIFORM_STRIDE]);
+        pass.dispatchWorkgroups(wg, wg, 1);
+      }
+      pass.setPipeline(this.clampPipeline!);
+      pass.setBindGroup(0, bladeG0, [bladeLayerIndices[0]! * GROUND_COVER_SCATTER_UNIFORM_STRIDE]);
+      pass.dispatchWorkgroups(1, 1, 1);
     }
-    pass.setPipeline(this.clampPipeline!);
-    pass.setBindGroup(0, g0, [0]);
-    pass.dispatchWorkgroups(1, 1, 1);
+
+    if (meshEntries.length > 0) {
+      const meshG0 = this.device.createBindGroup({
+        label: "GroundCover/meshScatterG0-bg",
+        layout: this.scatterG0Layout!,
+        entries: [
+          { binding: 0, resource: { buffer: this.scatterUbo!, offset: 0, size: 160 } },
+          { binding: 1, resource: { buffer: this.layersBuffer! } },
+          { binding: 2, resource: { buffer: this.meshInstanceBuffer! } },
+          { binding: 3, resource: { buffer: this.meshIndirectBuffer! } }
+        ]
+      });
+      pass.setPipeline(this.meshScatterPipeline!);
+      for (const e of meshEntries) {
+        const dim = gridDims[e.layerIndex]!;
+        const wg = Math.ceil(dim / 8);
+        pass.setBindGroup(0, meshG0, [e.layerIndex * GROUND_COVER_SCATTER_UNIFORM_STRIDE]);
+        pass.dispatchWorkgroups(wg, wg, 1);
+      }
+      pass.setPipeline(this.meshClampPipeline!);
+      pass.setBindGroup(0, meshG0, [meshEntries[0]!.layerIndex * GROUND_COVER_SCATTER_UNIFORM_STRIDE]);
+      pass.dispatchWorkgroups(1, 1, 1);
+    }
+
     pass.end();
     return activeLayers.length;
   }
@@ -940,25 +1517,75 @@ export class GroundCoverPass {
     });
     pass.setViewport(0, 0, inputs.width, inputs.height, 0, 1);
     pass.setScissorRect(0, 0, inputs.width, inputs.height);
-    pass.setBindGroup(0, g0);
-    if (g1) {
-      pass.setBindGroup(1, g1);
+
+    if (this.lastActiveBladeCount > 0) {
+      pass.setBindGroup(0, g0);
+      if (g1) {
+        pass.setBindGroup(1, g1);
+      }
+
+      // High-LOD (5-segment curved tapered blades)
+      pass.setPipeline(vis.high);
+      pass.setIndexBuffer(this.highIndexBuffer!, "uint16");
+      pass.drawIndexedIndirect(this.indirectBuffer!, 0);
+
+      // Low-LOD (2-segment curved blades)
+      pass.setPipeline(vis.low);
+      pass.setIndexBuffer(this.lowIndexBuffer!, "uint16");
+      pass.drawIndexedIndirect(this.indirectBuffer!, 20);
     }
 
-    // High-LOD (5-segment curved tapered blades)
-    pass.setPipeline(vis.high);
-    pass.setIndexBuffer(this.highIndexBuffer!, "uint16");
-    pass.drawIndexedIndirect(this.indirectBuffer!, 0);
-
-    // Low-LOD (2-segment curved blades)
-    pass.setPipeline(vis.low);
-    pass.setIndexBuffer(this.lowIndexBuffer!, "uint16");
-    pass.drawIndexedIndirect(this.indirectBuffer!, 20);
+    if (this.lastActiveMeshEntries.length > 0 && this.meshInstanceBuffer && this.meshIndirectBuffer) {
+      const meshPre = this.getOrCreateMeshPrepassPipeline(windEnabled);
+      const meshG0 = this.device.createBindGroup({
+        label: "GroundCover/meshPreG0-bg",
+        layout: meshPre.g0,
+        entries: [
+          { binding: 0, resource: { buffer: this.viewUbo! } },
+          { binding: 1, resource: { buffer: this.meshInstanceBuffer } },
+          { binding: 2, resource: { buffer: this.layersBuffer! } }
+        ]
+      });
+      const meshG2 =
+        windEnabled && meshPre.g2
+          ? this.device.createBindGroup({
+              label: "GroundCover/meshPreG2-wind-bg",
+              layout: meshPre.g2,
+              entries: [
+                { binding: 0, resource: { buffer: inputs.wind!.uniformBuffer } },
+                { binding: 1, resource: inputs.wind!.textureView },
+                { binding: 2, resource: inputs.wind!.sampler }
+              ]
+            })
+          : undefined;
+      pass.setPipeline(meshPre.pipeline);
+      pass.setBindGroup(0, meshG0);
+      if (meshG2) {
+        pass.setBindGroup(2, meshG2);
+      }
+      for (const e of this.lastActiveMeshEntries) {
+        const meshG1 = this.device.createBindGroup({
+          label: "GroundCover/meshPreG1-mat-bg",
+          layout: meshPre.g1,
+          entries: [
+            { binding: 0, resource: e.gpu.albedoView },
+            { binding: 1, resource: this.anisoSampler! },
+            { binding: 2, resource: { buffer: e.gpu.matUbo } }
+          ]
+        });
+        pass.setBindGroup(1, meshG1);
+        pass.setVertexBuffer(0, e.gpu.vertexBuffer);
+        pass.setIndexBuffer(e.gpu.indexBuffer, e.gpu.indexFormat);
+        pass.drawIndexedIndirect(this.meshIndirectBuffer, e.meshSlot * 20);
+      }
+    }
     pass.end();
   }
 
   /**
-   * Scope 335: 1x zero-overdraw full-screen Deferred Compute Shade for winning ground-cover pixels.
+   * Scope 335: 1x zero-overdraw shade for surviving Channel B ground-cover pixels
+   * (Deferred Compute for procedural blades + temporal seed, and Equal-Depth PBR Render Pass
+   * for GPU-scattered authored 3D ground-cover meshes).
    */
   encodeShade(encoder: GPUCommandEncoder, inputs: GroundCoverShadeInputs): void {
     if (this.destroyed) {
@@ -968,87 +1595,182 @@ export class GroundCoverPass {
     const temporal = inputs.temporal !== undefined;
     const windEnabled = inputs.wind !== undefined;
     const bendSss = inputs.bendSssTexture !== undefined;
-    const variant = this.getOrCreateShadeVariant(
-      useVsm ? inputs.vsmFilter : null,
-      temporal,
-      inputs.physicalSun,
-      inputs.hasLights,
-      windEnabled,
-      bendSss
-    );
 
-    const g0Entries: GPUBindGroupEntry[] = [
-      { binding: 0, resource: { buffer: this.viewUbo! } },
-      { binding: 1, resource: { buffer: this.instanceBuffer! } },
-      { binding: 2, resource: { buffer: this.layersBuffer! } },
-      { binding: 3, resource: inputs.visibilityTarget.createView() },
-      { binding: 4, resource: this.surfaceCache.albedoView ?? this.fallbackAlbedoTex!.createView() },
-      { binding: 5, resource: this.linearSampler! },
-      { binding: 6, resource: { buffer: this.flatGroundUbo! } },
-      { binding: 7, resource: inputs.depthTarget.createView({ aspect: "depth-only" }) }
-    ];
-    if (bendSss && inputs.bendSssTexture) {
-      g0Entries.push({ binding: 8, resource: inputs.bendSssTexture.createView() });
-    }
-    const g0 = this.device.createBindGroup({
-      label: "GroundCover/shadeG0-bg",
-      layout: variant.group0Layout,
-      entries: g0Entries
-    });
-
-    const filteredLighting: GPUBindGroupEntry[] = [];
-    for (const entry of inputs.lightingEntries) {
-      if (variant.requiredLightingBindings.has(entry.binding)) {
-        filteredLighting.push(entry);
-      }
-    }
-    const g1 = this.device.createBindGroup({
-      label: "GroundCover/shadeG1-bg",
-      layout: variant.group1Layout,
-      entries: filteredLighting
-    });
-
-    const g2Entries: GPUBindGroupEntry[] = [
-      { binding: 0, resource: inputs.colorTarget.createView() }
-    ];
-    if (inputs.temporal) {
-      g2Entries.push(
-        { binding: 1, resource: inputs.temporal.seedTarget.createView() },
-        { binding: 2, resource: inputs.temporal.responseTarget.createView() },
-        { binding: 3, resource: inputs.temporal.identityTarget.createView() }
+    if (this.lastActiveBladeCount > 0 || (temporal && this.lastActiveMeshEntries.length > 0)) {
+      const variant = this.getOrCreateShadeVariant(
+        useVsm ? inputs.vsmFilter : null,
+        temporal,
+        inputs.physicalSun,
+        inputs.hasLights,
+        windEnabled,
+        bendSss
       );
-    }
-    const g2 = this.device.createBindGroup({
-      label: "GroundCover/shadeG2-bg",
-      layout: variant.group2Layout,
-      entries: g2Entries
-    });
 
-    const g3 =
-      windEnabled && variant.group3Layout
-        ? this.device.createBindGroup({
-            label: "GroundCover/shadeG3-wind-bg",
-            layout: variant.group3Layout,
-            entries: [
-              { binding: 0, resource: { buffer: inputs.wind!.uniformBuffer } },
-              { binding: 1, resource: inputs.wind!.textureView },
-              { binding: 2, resource: inputs.wind!.sampler }
-            ]
-          })
-        : undefined;
+      const g0Entries: GPUBindGroupEntry[] = [
+        { binding: 0, resource: { buffer: this.viewUbo! } },
+        { binding: 1, resource: { buffer: this.instanceBuffer! } },
+        { binding: 2, resource: { buffer: this.layersBuffer! } },
+        { binding: 3, resource: inputs.visibilityTarget.createView() },
+        { binding: 4, resource: this.surfaceCache.albedoView ?? this.fallbackAlbedoTex!.createView() },
+        { binding: 5, resource: this.linearSampler! },
+        { binding: 6, resource: { buffer: this.flatGroundUbo! } },
+        { binding: 7, resource: inputs.depthTarget.createView({ aspect: "depth-only" }) }
+      ];
+      if (bendSss && inputs.bendSssTexture) {
+        g0Entries.push({ binding: 8, resource: inputs.bendSssTexture.createView() });
+      }
+      const g0 = this.device.createBindGroup({
+        label: "GroundCover/shadeG0-bg",
+        layout: variant.group0Layout,
+        entries: g0Entries
+      });
 
-    const pass = beginNativeComputePass(encoder, SCOPE_GROUND_COVER_SHADE, {
-      label: "Foliage/ground cover deferred shade"
-    });
-    pass.setPipeline(variant.pipeline);
-    pass.setBindGroup(0, g0);
-    pass.setBindGroup(1, g1);
-    pass.setBindGroup(2, g2);
-    if (g3) {
-      pass.setBindGroup(3, g3);
+      const filteredLighting: GPUBindGroupEntry[] = [];
+      for (const entry of inputs.lightingEntries) {
+        if (variant.requiredLightingBindings.has(entry.binding)) {
+          filteredLighting.push(entry);
+        }
+      }
+      const g1 = this.device.createBindGroup({
+        label: "GroundCover/shadeG1-bg",
+        layout: variant.group1Layout,
+        entries: filteredLighting
+      });
+
+      const g2Entries: GPUBindGroupEntry[] = [
+        { binding: 0, resource: inputs.colorTarget.createView() }
+      ];
+      if (inputs.temporal) {
+        g2Entries.push(
+          { binding: 1, resource: inputs.temporal.seedTarget.createView() },
+          { binding: 2, resource: inputs.temporal.responseTarget.createView() },
+          { binding: 3, resource: inputs.temporal.identityTarget.createView() }
+        );
+      }
+      const g2 = this.device.createBindGroup({
+        label: "GroundCover/shadeG2-bg",
+        layout: variant.group2Layout,
+        entries: g2Entries
+      });
+
+      const g3 =
+        windEnabled && variant.group3Layout
+          ? this.device.createBindGroup({
+              label: "GroundCover/shadeG3-wind-bg",
+              layout: variant.group3Layout,
+              entries: [
+                { binding: 0, resource: { buffer: inputs.wind!.uniformBuffer } },
+                { binding: 1, resource: inputs.wind!.textureView },
+                { binding: 2, resource: inputs.wind!.sampler }
+              ]
+            })
+          : undefined;
+
+      const pass = beginNativeComputePass(encoder, SCOPE_GROUND_COVER_SHADE, {
+        label: "Foliage/ground cover deferred shade"
+      });
+      pass.setPipeline(variant.pipeline);
+      pass.setBindGroup(0, g0);
+      pass.setBindGroup(1, g1);
+      pass.setBindGroup(2, g2);
+      if (g3) {
+        pass.setBindGroup(3, g3);
+      }
+      pass.dispatchWorkgroups(Math.ceil(inputs.width / 8), Math.ceil(inputs.height / 8), 1);
+      pass.end();
     }
-    pass.dispatchWorkgroups(Math.ceil(inputs.width / 8), Math.ceil(inputs.height / 8), 1);
-    pass.end();
+
+    if (this.lastActiveMeshEntries.length > 0 && this.meshInstanceBuffer && this.meshIndirectBuffer) {
+      const meshVariant = this.getOrCreateMeshShadeVariant(
+        useVsm ? inputs.vsmFilter : null,
+        inputs.physicalSun,
+        inputs.hasLights,
+        windEnabled,
+        bendSss
+      );
+      const mg0Entries: GPUBindGroupEntry[] = [
+        { binding: 0, resource: { buffer: this.viewUbo! } },
+        { binding: 1, resource: { buffer: this.meshInstanceBuffer } },
+        { binding: 2, resource: { buffer: this.layersBuffer! } },
+        { binding: 3, resource: this.surfaceCache.albedoView ?? this.fallbackAlbedoTex!.createView() },
+        { binding: 4, resource: this.linearSampler! },
+        { binding: 5, resource: { buffer: this.flatGroundUbo! } }
+      ];
+      if (bendSss && inputs.bendSssTexture) {
+        mg0Entries.push({ binding: 6, resource: inputs.bendSssTexture.createView() });
+      }
+      const mg0 = this.device.createBindGroup({
+        label: "GroundCover/meshShadeG0-bg",
+        layout: meshVariant.group0Layout,
+        entries: mg0Entries
+      });
+
+      const filteredLighting: GPUBindGroupEntry[] = [];
+      for (const entry of inputs.lightingEntries) {
+        if (meshVariant.requiredLightingBindings.has(entry.binding)) {
+          filteredLighting.push(entry);
+        }
+      }
+      const mg1 = this.device.createBindGroup({
+        label: "GroundCover/meshShadeG1-bg",
+        layout: meshVariant.group1Layout,
+        entries: filteredLighting
+      });
+
+      const mg3 =
+        windEnabled && meshVariant.group3Layout
+          ? this.device.createBindGroup({
+              label: "GroundCover/meshShadeG3-wind-bg",
+              layout: meshVariant.group3Layout,
+              entries: [
+                { binding: 0, resource: { buffer: inputs.wind!.uniformBuffer } },
+                { binding: 1, resource: inputs.wind!.textureView },
+                { binding: 2, resource: inputs.wind!.sampler }
+              ]
+            })
+          : undefined;
+
+      const pass = beginNativeRenderPass(encoder, SCOPE_GROUND_COVER_SHADE, {
+        label: "Foliage/ground cover mesh shade",
+        colorAttachments: [
+          {
+            view: inputs.colorTarget.createView(),
+            loadOp: "load",
+            storeOp: "store"
+          }
+        ],
+        depthStencilAttachment: {
+          view: inputs.depthTarget.createView(),
+          depthLoadOp: "load",
+          depthStoreOp: "store"
+        }
+      });
+      pass.setViewport(0, 0, inputs.width, inputs.height, 0, 1);
+      pass.setScissorRect(0, 0, inputs.width, inputs.height);
+      pass.setPipeline(meshVariant.pipeline);
+      pass.setBindGroup(0, mg0);
+      pass.setBindGroup(1, mg1);
+      if (mg3) {
+        pass.setBindGroup(3, mg3);
+      }
+      for (const e of this.lastActiveMeshEntries) {
+        const mg2 = this.device.createBindGroup({
+          label: "GroundCover/meshShadeG2-mat-bg",
+          layout: meshVariant.group2Layout,
+          entries: [
+            { binding: 0, resource: e.gpu.albedoView },
+            { binding: 1, resource: e.gpu.normalView },
+            { binding: 2, resource: this.anisoSampler! },
+            { binding: 3, resource: { buffer: e.gpu.matUbo } }
+          ]
+        });
+        pass.setBindGroup(2, mg2);
+        pass.setVertexBuffer(0, e.gpu.vertexBuffer);
+        pass.setIndexBuffer(e.gpu.indexBuffer, e.gpu.indexFormat);
+        pass.drawIndexedIndirect(this.meshIndirectBuffer, e.meshSlot * 20);
+      }
+      pass.end();
+    }
   }
 
   destroy(): void {
@@ -1062,6 +1784,14 @@ export class GroundCoverPass {
     }
     this.indirectBuffer?.destroy();
     this.indirectTemplateBuffer?.destroy();
+    this.meshInstanceBuffer?.destroy();
+    this.meshIndirectBuffer?.destroy();
+    this.meshIndirectTemplateBuffer?.destroy();
+    this.fallbackNormalTex?.destroy();
+    for (const obj of this.ownedMeshObjects) {
+      obj.destroy();
+    }
+    this.ownedMeshObjects.length = 0;
     this.layersBuffer?.destroy();
     this.scatterUbo?.destroy();
     this.viewUbo?.destroy();
@@ -1077,5 +1807,8 @@ export class GroundCoverPass {
     this.handles.length = 0;
     this.visPipelines.clear();
     this.shadeVariants.clear();
+    this.meshPrepassPipelines.clear();
+    this.meshShadeVariants.clear();
+    this.lastActiveMeshEntries = [];
   }
 }
