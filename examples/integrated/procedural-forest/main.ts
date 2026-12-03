@@ -1377,7 +1377,7 @@ async function start(): Promise<void> {
     mountPrebakedGroundCover(gcMeta, gcBuf);
     groundCoverSetupMs = performance.now() - tGc0;
 
-    scene.impostorSwitchPixels = 165;
+    scene.impostorSwitchPixels = 260;
     scene.impostorHysteresis = 0.16;
     scene.minInstancePixels = 1.5;
     scene.contactShadows.enabled = "auto";
