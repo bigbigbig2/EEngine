@@ -11,7 +11,7 @@ verifies:
     - engine/src/render/vsm/VsmAtlasRasterPass.ts
     - engine/src/render/lighting/FinalPixelLightingPublication.ts
     - engine/src/render/lighting/OpaqueDirectionalLightPass.ts
-    - engine/src/render/foliage/BendScreenSpaceShadowsPass.ts
+    - engine/src/render/lighting/BendScreenSpaceShadowsPass.ts
     - engine/src/shaders/foliage/bend_sss.ts
     - engine/src/shaders/native/native_local_lighting.ts
     - engine/src/shaders/native/native_surface.ts
@@ -123,7 +123,7 @@ flowchart TD
 - **光源与目录 ABI**（[LightDatabase.ts](../../engine/src/gpu/LightDatabase.ts)、[FinalPixelAbi.ts](../../engine/src/gpu/FinalPixelAbi.ts)）：
   - `PointLightRecord` 与 `SpotLightRecord` 均已具备 `flags`（`LIGHT_FLAG_CASTS_SHADOW`）与 `shadow_id` 字段；当前仅在 `GPULightCollection.build()` 第 700 行显式拒绝。
   - `FinalPixelLightingPublication` 已通过单个 `@group(1) @binding(2) lighting_directory` + `@group(1) @binding(9) lighting_ranges` 承载 `local_lookup`、`vsm_sampling_descriptors` 与 `filter_noise`，且 `lighting_ranges.segments` 尚有 `segments.x / z / w` 三个空槽。
-- **接触阴影基线**（[BendScreenSpaceShadowsPass.ts](../../engine/src/render/foliage/BendScreenSpaceShadowsPass.ts)、[bend_sss.ts](../../engine/src/shaders/foliage/bend_sss.ts)）：
+- **接触阴影基线**（[BendScreenSpaceShadowsPass.ts](../../engine/src/render/lighting/BendScreenSpaceShadowsPass.ts)、[bend_sss.ts](../../engine/src/shaders/foliage/bend_sss.ts)）：
   - 已有忠实移植的 Apache-2.0 `BendSSS` 波前计算 Pass（64-lane LDS、`60` 样本、支持 `r8unorm` Tier-1 / `r32float` Core 回退），`projectLightForBendSss()` 已支持齐次 `w = 0`（方向光）与 `w = 1`（点/聚光灯），当前仅由 `GroundCoverPass` 与 `OpaqueDirectionalLightPass` 为太阳启用。
 - **后处理与速度场基线**（[DisplayColorGrading.ts](../../engine/src/render/surface/DisplayColorGrading.ts)、[BloomPass.ts](../../engine/src/render/passes/BloomPass.ts)、[SurfacePresentPass.ts](../../engine/src/render/surface/SurfacePresentPass.ts)、[FinalPixelAbi.ts](../../engine/src/gpu/FinalPixelAbi.ts)）：
   - `DisplayColorGrading.ts` 已忠实移植 Filament `hdrColorAt` + `GT7ToneMapper` / `ACES` / `Neutral` / `Reinhard` 并烘焙至 `32³` 3D LUT（SDR `rgba8unorm` + HDR Display-P3 `rgba16float`），但 `RendererCore` 尚未暴露调色参数与 `.cube` LUT。
@@ -285,7 +285,7 @@ export interface PostProcessSettings {
 ### 5.1 L3 · 屏幕空间接触阴影（BendSSS 推广至 Directional + Hero Local Lights）
 
 1. **架构提升与重定位**：
-   - 将 [BendScreenSpaceShadowsPass.ts](../../engine/src/render/foliage/BendScreenSpaceShadowsPass.ts) 与 [bend_sss.ts](../../engine/src/shaders/foliage/bend_sss.ts) 提权为通用照明资产（置于 `engine/src/render/lighting/`，`foliage/` 仅做向后兼容导出或直接迁移消费者），彻底打破“只有植被草地才开接触阴影”的局限。
+   - 将 [BendScreenSpaceShadowsPass.ts](../../engine/src/render/lighting/BendScreenSpaceShadowsPass.ts) 与 [bend_sss.ts](../../engine/src/shaders/foliage/bend_sss.ts) 提权为通用照明资产（置于 `engine/src/render/lighting/`，`foliage/` 仅做向后兼容导出或直接迁移消费者），彻底打破“只有植被草地才开接触阴影”的局限。
    - 调整 `Scene.contactShadows`（`ContactShadowSettings`）：
      - `enabled`: `"auto" | boolean`（默认 `"auto"`，在 Bistro 等室内外场景可显式设为 `true`）；
      - `maxLocalLights`: `0..4`（默认 `4`，设为 `0` 则仅跑太阳）；

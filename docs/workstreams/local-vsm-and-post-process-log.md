@@ -55,3 +55,19 @@ verifies:
   - `post-process-l0-l1` 真机 GPU Oracle：**PASS** — Karis 闪烁方差下降 **`97.35%`**（CV `0.0281` vs `0.1724`）、Scatter 黑场漂移 **`0.0000`**、`.cube` LUT 均值误差 **`0.435 / 255`**、蓝噪声去带偏置 **`0.00004`**（列阶梯 `3 → 22`）、默认 `glareIntensity = 0` 且对角光学鬼影能量 `169.53`、A5 闲置 `0 Pass`；1080p GPU Timestamp：Bloom **`0.2108 ms`**（≤0.32 ms）/ Bloom+Flare **`0.3718 ms`**（≤0.48 ms）/ Uber Present 全开 **`0.3081 ms`**（≤0.35 ms）；
   - Bistro 1080p 4 工况：`bistro-pp1-night-gt7-default.png`、`bistro-pp1-night-parisian-agx.png`、`bistro-pp1-dusk-golden-cinema.png`、`bistro-pp1-night-noir.png`（0 错）。
 - **下一步**：按 `/goal` 立即开工 **Card 3 · `PP2`（L3 多光源接触阴影 BendSSS + L3 UE5 3D Bilateral Grid Local Exposure & Clarity）**。
+
+## 2026-12-04 · Card 3 · `PP2`（多光源 BendSSS 接触阴影 + UE5 3D 双边网格局部曝光）闭合验收
+
+- **结论**：提交 `b02ddb57`，完成 `BendScreenSpaceShadowsPass` 提权与 Sun + Top-4 Hero Local Lights 扩展、`NativeSurface` `@binding(26)` 零 PSO 变体接入及完整 UE5 `64×36×32` 3D Bilateral Grid Local Exposure & Clarity（零额外拷贝直融 `SurfacePresentPass` `@binding(10)`），并通过全部合同单测、真机 GPU Oracle、回归测试及 Bistro 1080p 4 工况实拍目视验收。
+- **关键决策、性能优化与否决方案**：
+  1. **多光源 BendSSS 从 `1.4017 ms → 0.5105 ms`（提速 2.75×）**：
+     - 否决了初版 4 盏局部光源全分辨率各跑 60-tap + `workgroupUniformLoad` 4 重 barrier 模拟方案（1080p 满屏实测 `1.4017 ms`）；
+     - 改用：4 盏 Hero 局部光源共享一次 L2 驻留半分辨率 `r32float` 深度降采样（`~2 MiB` 完整驻留 Turing 3 MiB L2 Cache）+ 半分辨率 `24-tap`（等价 `48` 全分辨率像素接触射程）融合单 Compute Pass + 消除 4 重原子 barrier 模拟与 4-lane 无分支向量归约；实测满屏无天空早退最坏工况下 Sun（全分辨率 60-tap）+ 4 Local 仅 **`0.5105 ms`**。
+  2. **无竞争 3D Bilateral Grid Local Exposure（`0.0781 ms` @ 1080p）**：1/4 分辨率无符号定点 `atomicAdd` splat + 可分离 X/Y/Z 边缘保持高斯滤波，`rgba16float` `64×36×32` 仅 `576 KiB`，直接由 `SurfacePresentPass` 采样，关闭时严格 `0 Pass / 0 B`。
+  3. **零 `GPULightCollection` 重建 & 零 PSO 变体**：`FinalPixelAbi` 扩展 `lighting_ranges` 至 `80 B` 打包 `local_contact_tuples: vec4u`，未开启时绑定 `1×1×1` 中性白 2D-Array 回退。
+- **实测证据（`.local/validation/local-vsm-post/pp2/`）**：
+  - 点名合同/单测（`post-process-l3` / `local-vsm` / `final-pixel-phase1` / `bend-sss-dispatch`）：**PASS（4 files, 18/18）**；`style-guard`（4 核心文件）0 告警；
+  - `post-process-l3` 真机 GPU Oracle：**PASS** — 4 局部光源层全 `shadow=0/lit=1`；LocalExposure 400:1 门洞暗部 `0.125 → 0.2467`、亮部 `0.9511 → 0.8384`、硬边 Halo **`0.0000`**；A5 闲置 **`0 Pass`**；1080p GPU Timestamp：BendSSS Sun+4Local **`0.5105 ms`**（≤0.55 ms）、LocalExposure **`0.0781 ms`**（≤0.22 ms）；
+  - 串行回归：`bend-sss-contact`、`local-vsm`、`post-process-l0-l1` 全部 **PASS**；
+  - Bistro 1080p 4 工况：`bistro-pp2-night-baseline.png`、`bistro-pp2-night-contact-and-le.png`、`bistro-pp2-dusk-le-off.png`、`bistro-pp2-dusk-le-on.png`（0 错，花盆/栏杆贴地接触阴影与石板高光纹理恢复/暗部抬升零光晕目视通过）。
+- **下一步**：按 `/goal` 立即开工收官卡 **Card 4 · `PP3`（Post-FSR3 输出域 L2 UE5 Diaphragm DoF + L2 McGuire 2012/2014 速度场运动模糊）**。
