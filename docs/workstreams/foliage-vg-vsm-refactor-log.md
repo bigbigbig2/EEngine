@@ -57,3 +57,20 @@ state: current
   - 实机 GPU Oracle：`native-raster-triangle-count`（`provoking=false/true` 双路径 + 溢出/脏输入拒绝）、`view-geometry-coverage`（`missing=0, extra=0`）、`view-geometry-cluster-recovery`（`missing=0, extra=0`）、`foliage-shading-wind` 4 项全 PASS。
   - 1080p `procedural-forest` 实机剖析（0 控制台错误）：稳态 `ViewGeometryExecution` **`379.4 → 173.68 MiB`（-54%）**、`ShadowMeshletBounds` 恒定 **`32.00 MiB`**（原 `64–96 MiB`）、整机稳态 Live VRAM **`1,126.3 → 721.36 MiB`（-36%）**；流式页池 **`allocationFailure = none`、`growthDeferredPages = 0`**；`Geometry/packet arguments` 降至 `2.23–2.36 ms`（剩余 ~1.2 ms 固定项源自当前未优化资产 `3.82M` 总簇被拆分为多遍历批次，将在 R1 资产优化后随批次数收敛同步消除）。
 - **否决记录**：① 否决将 `ViewGeometryExecution` 改为非索引 `drawIndirect(384, N)`（会破坏连接网格硬件后变换顶点缓存导致 Bistro/树干 VS 放大 6×）；② 曾试验将 `micro_cull` 改 13 屏障 Hillis-Steele 扫描，静态网格 `imp=360` 反慢 `+0.13 ms`，已改为单 lane 合并原子；③ 曾试验将 `VIEW_GEOMETRY_NODE_CAPACITY` 扩至 `524,288`，因分批瓶颈在 `ref` 上限而非 `node` 上限导致 `+108 MiB` 显存零提速，立即回滚。
+
+## 2026-12-04 · 模块 R1 闭合与整项重构总终验（Cutout 裁剪 + 覆盖率保持简化 + 全套 GPU Oracle & Bistro 零回归）
+
+- **架构实施**：
+  - `engine/tools/foliage-cutout-optimizer.mjs`：新增零外部依赖（仅 `node:zlib`）Cook 期通用植被优化器，支持 8-bit/16-bit 灰度/GA/RGB/RGBA PNG（含 Poly Haven RGBA mask-in-R 自动回退）Alpha 解析、每叶卡紧贴不透明 UV 边界裁剪（含 2-texel 双线性/BC7/mipmap 安全边与 3D 顶点/法线双线性重映射）、透明废卡自动剔除，以及覆盖率保持质心缩放（`sqrt(targetCoverage / keepRatio)`）。
+  - `examples/integrated/procedural-forest/verdant-woodland-loader.mjs`：全量切换至 `foliage-cutout-optimizer.mjs` 并删除 3 个旧简化函数；补齐原未简化的 `searsia_shrub_a/b/c`（`40k→11k` 100% 留叶）、裁除 `thicket_bush` `37.1%` 空透明边，并对前景宽叶主树采用 `116–118%` 覆盖率补偿（目视比对 `r1` 首版微稀疏后调优至 `28k/22k/22k` 叶卡）；9 树种唯一面数 `1,032k → ~370k`；重烘焙 `prepare:procedural-forest`（`130.6s`，源 GLB `102.5 MiB`，同步落盘 R3 `shrub` 退出 VSM 阴影与 12 树种 8×8 Impostor）。
+  - `examples/integrated/procedural-forest/main.ts`：结合 R4 单遍 BC7 Impostor，默认 `impostorSwitchPixels = 260`。
+- **全套终验实测（RTX 2060 SUPER 8 GB · `1920×1080`）**：
+  - `procedural-forest` 1080p FSR3 `0.77×`（0 控制台错误）：
+    - `ridge-overlook (imp=360)`：**`61.42 FPS / 16.12 ms`**（突破 60 FPS！`Geometry/packet arguments 0.72 ms`、`first traversal 1.97 ms`、`impostor shade 0.66 ms`、`VSM 0.13 ms`）。
+    - 默认 `imp=260`：`ridge-overlook` **`55.99 FPS / 17.56 ms`**、`meadow-clearing` **`48.00 FPS / 20.38 ms`**、`trail-hero (imp=165 稳态)` **`47.40 FPS / 20.91 ms`**（基线 `35.7 FPS / 28.0 ms`）。
+    - `trail-hero` VSM 脏页风暴：**`41.37 FPS / 23.66 ms`**（`VSM206 0.66 ms + VSM199 0.72 ms = 1.38 ms`，较基线 `83.6 ms / 8.6 FPS` 提速 **60×**）。
+    - 稳态 Live VRAM：**`719.10 MiB`**（较基线 `1,126.3 MiB` 降 **`-407.2 MiB / -36.2%`**；`ViewGeometryExecution 173.65 MiB`、`OctahedralImpostorAtlas 64.37 MiB`、`ShadowMeshletBounds 32.00 MiB`、流式页池 **`allocFail=none, deferred=0`**）。
+    - 多机位 1080p 截图（`trail-hero-imp260`、`meadow-clearing-imp260`、`ridge-overlook-imp260`、`ridge-overlook-imp360`）目视树冠饱满、光影锐利、无穿帮。
+  - 全套 9 项实机 GPU Oracle 串行全 PASS：`foliage-shading-wind`、`foliage-impostor`、`foliage-ground-scatter`、`bend-sss-contact`、`vsm-foliage-static-dynamic`、`vsm-resident-raster`、`native-raster-triangle-count`、`view-geometry-coverage`、`view-geometry-cluster-recovery`。
+  - Bistro 1080p 零回归（`.local/validation/refactor-bistro-regression/summary.json`）：0 错误、Scopes `328–336` 全为 **`null`**，Scope `299 (0.983 ms)`、`247 (0.918 ms)`、`255 (0.524 ms)`、`244 (0.262 ms)` 全零回归，`249 (0.328 ms)`。
+  - 静态与点名 Node 测试：`foliage-optics`、`foliage-impostor-math`、`vsm-foliage-wpo-distance`、`view-geometry-r2`、`m3-virtual-geometry-culling`、`foliage-cutout-optimizer`、`npm run check:quick` & `npm run check:docs` 全 PASS。
