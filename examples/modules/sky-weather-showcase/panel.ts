@@ -228,6 +228,17 @@ export const PANEL: { title: string; sections: ControlSection[] } = {
       ]
     },
     {
+      title: "光照与环境 / 雷暴闪电与曝光保护 (W6)",
+      expanded: false,
+      controls: [
+        { key: "lightningEnabled", label: "启用雷暴闪电系统", kind: "boolean", value: true },
+        { key: "lightningFrequency", label: "闪电发生频率", kind: "number", value: 0.0, min: 0.0, max: 3.0, step: 0.05 },
+        { key: "lightningAntiBlackout", label: "A7 防黑屏曝光冻结", kind: "boolean", value: true },
+        { key: "triggerSheetLightning", label: "触发云内闪 (Sheet)", kind: "action" },
+        { key: "triggerBoltLightning", label: "触发云地分叉闪电 (Bolt)", kind: "action" }
+      ]
+    },
+    {
       title: "光照与环境 / 全局风场",
       expanded: false,
       controls: [

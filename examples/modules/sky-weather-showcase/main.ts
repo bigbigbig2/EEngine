@@ -8,6 +8,8 @@ import {
   type CloudQuality,
   type HeightFogSettings,
   type LensFlareSettings,
+  type LightningEvent,
+  type LightningTriggerOptions,
   type PhysicalWeatherSnapshot,
   type PrecipitationQuality,
   type PrecipitationType,
@@ -71,6 +73,14 @@ interface ShowcaseHandle {
     porosityDefault?: number;
     sparkleIntensity?: number;
   }) => void;
+  setLightning: (options: {
+    enabled?: boolean;
+    frequency?: number;
+    exposureHoldEnabled?: boolean;
+    seed?: number;
+  }) => void;
+  triggerLightning: (options?: LightningTriggerOptions) => LightningEvent;
+  resetLightning: () => void;
   disableAllWeather: () => void;
   setCinemaMode: (on: boolean) => void;
   setDayCycle: (on: boolean) => void;
@@ -104,6 +114,13 @@ interface ShowcaseHandle {
     surfacePuddleLevel: number;
     surfaceSnowAccumulation: number;
     surfaceWeatherEnabled: boolean;
+    lightningEnabled: boolean;
+    lightningFrequency: number;
+    exposureHoldEnabled: boolean;
+    lightningActive: boolean;
+    lightningExposureHold: boolean;
+    lightningBoltBytes: number;
+    lastThunderDelaySeconds: number | null;
     quality: string;
     cloudQuality: CloudQuality;
     preset: WeatherPresetId;
@@ -359,6 +376,11 @@ async function main(): Promise<void> {
     ui.edit("surfacePorosity", Number(snap.surfaceTuning.porosityDefault.toFixed(2)));
     ui.edit("surfaceSparkle", Number(snap.surfaceTuning.sparkleIntensity.toFixed(2)));
 
+    // Lightning (W6)
+    ui.edit("lightningEnabled", snap.controls.lightningEnabled);
+    ui.edit("lightningFrequency", Number(snap.lightning.frequency.toFixed(2)));
+    ui.edit("lightningAntiBlackout", snap.controls.exposureHoldEnabled);
+
     // Global Wind
     ui.edit("windSpeed", snap.controls.windSpeed ?? def.wind.speedMetersPerSecond);
     ui.edit("windDirectionDeg", snap.controls.windDirectionDeg ?? def.wind.directionDeg);
@@ -384,8 +406,11 @@ async function main(): Promise<void> {
       froxelEnabled: true,
       lightShaftsEnabled: true,
       precipitationEnabled: true,
-      surfaceWeatherEnabled: true
+      surfaceWeatherEnabled: true,
+      lightningEnabled: true,
+      exposureHoldEnabled: true
     });
+    scene.weather.resetLightning();
     scene.weather.setPreset(presetId, { syncTimeOfDay: syncTime, syncSurface: true });
     if (syncTime && mapping) {
       scene.weather.setTimeOfDay(mapping.timeOfDay);
@@ -412,6 +437,7 @@ async function main(): Promise<void> {
     precipBytes: number;
     occlusionBytes: number;
     occlusionRedraws: number;
+    lightningBoltBytes: number;
     quality: string;
   } {
     const internal = renderer as unknown as {
@@ -423,6 +449,7 @@ async function main(): Promise<void> {
           clouds?: { allocatedBytes?: number };
           precipitation?: { allocatedBytes?: number };
           precipitationOcclusion?: { allocatedBytes?: number; redrawCount?: number };
+          lightningBolt?: { allocatedBytes?: number };
         }
       >;
       worldStates?: Map<
@@ -446,6 +473,7 @@ async function main(): Promise<void> {
     const precipBytes = viewState?.precipitation?.allocatedBytes ?? 0;
     const occlusionBytes = viewState?.precipitationOcclusion?.allocatedBytes ?? 0;
     const occlusionRedraws = viewState?.precipitationOcclusion?.redrawCount ?? 0;
+    const lightningBoltBytes = viewState?.lightningBolt?.allocatedBytes ?? 0;
     const snap = scene.weather.snapshot();
     const quality = viewState?.fog?.evidence?.quality ?? (snap.controls.fogEnabled ? "analytic" : "off");
     return {
@@ -458,6 +486,7 @@ async function main(): Promise<void> {
       precipBytes,
       occlusionBytes,
       occlusionRedraws,
+      lightningBoltBytes,
       quality
     };
   }
@@ -490,6 +519,15 @@ async function main(): Promise<void> {
       surfacePuddleLevel: Number(snap.surface.puddleLevel.toFixed(2)),
       surfaceSnowAccumulation: Number(snap.surface.snowAccumulation.toFixed(2)),
       surfaceWeatherEnabled: snap.controls.surfaceWeatherEnabled,
+      lightningEnabled: snap.controls.lightningEnabled,
+      lightningFrequency: Number(snap.lightning.frequency.toFixed(2)),
+      exposureHoldEnabled: snap.controls.exposureHoldEnabled,
+      lightningActive: snap.lightning.active,
+      lightningExposureHold: snap.lightning.exposureHold,
+      lightningBoltBytes: vram.lightningBoltBytes,
+      lastThunderDelaySeconds: snap.lightning.lastEvent
+        ? Number(snap.lightning.lastEvent.thunderDelaySeconds.toFixed(2))
+        : null,
       quality: vram.quality,
       cloudQuality: snap.controls.cloudQuality,
       preset: snap.preset,
@@ -783,6 +821,23 @@ async function main(): Promise<void> {
     publishAllOverrides();
   }));
 
+  // --- Lightning (W6) bindings ---
+  ui.onChange("lightningEnabled", guard(() => {
+    scene.weather.configure({ lightningEnabled: ui.flag("lightningEnabled") });
+  }));
+  ui.onChange("lightningFrequency", guard(() => {
+    scene.weather.configure({ lightningFrequency: ui.number("lightningFrequency") });
+  }));
+  ui.onChange("lightningAntiBlackout", guard(() => {
+    scene.weather.configure({ exposureHoldEnabled: ui.flag("lightningAntiBlackout") });
+  }));
+  ui.onAction("triggerSheetLightning", () => {
+    scene.weather.triggerLightning({ type: "sheet" });
+  });
+  ui.onAction("triggerBoltLightning", () => {
+    scene.weather.triggerLightning({ type: "cloud-to-ground" });
+  });
+
   // --- Global Wind bindings ---
   ui.onChange("windSpeed", guard(() => {
     scene.weather.configure({ windSpeed: ui.number("windSpeed") });
@@ -809,6 +864,12 @@ async function main(): Promise<void> {
   ui.metric("surface-weather", "Surface (Wet/Snow)", () => {
     const t = readTelemetry();
     return `${t.surfaceWetness.toFixed(2)} / ${t.surfaceSnowAccumulation.toFixed(2)}`;
+  });
+  ui.metric("lightning-bolt-vram", "Lightning Bolt", () => {
+    const t = readTelemetry();
+    return t.lightningBoltBytes > 0
+      ? `${(t.lightningBoltBytes / 1024).toFixed(1)} KiB`
+      : "0 B (silent)";
   });
 
   window.addEventListener("keydown", (e) => {
@@ -955,6 +1016,24 @@ async function main(): Promise<void> {
         };
         publishAllOverrides();
       }
+      syncUiFromWeather();
+    },
+    setLightning: (options) => {
+      if (options.seed !== undefined) {
+        scene.weather.setLightningSeed(options.seed);
+      }
+      scene.weather.configure({
+        ...(options.enabled !== undefined ? { lightningEnabled: options.enabled } : {}),
+        ...(options.frequency !== undefined ? { lightningFrequency: options.frequency } : {}),
+        ...(options.exposureHoldEnabled !== undefined
+          ? { exposureHoldEnabled: options.exposureHoldEnabled }
+          : {})
+      });
+      syncUiFromWeather();
+    },
+    triggerLightning: (options) => scene.weather.triggerLightning(options),
+    resetLightning: () => {
+      scene.weather.resetLightning();
       syncUiFromWeather();
     },
     disableAllWeather: () => {
