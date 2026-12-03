@@ -306,22 +306,22 @@ fn cloud_weather_type_mask(cloud_type: f32) -> vec3f {
 }
 
 fn cloud_height_gradient_params(type_mask: vec3f) -> vec4f {
-  // Dramatic 3-archetype vertical profile (eliminates uniform horizontal sausage bands):
-  // small  = crisp flat-bottomed fair-weather humilis islands (~0.6-1.2 km tall),
-  // medium = bold puffy cumulus mediocris (~1.8-2.6 km tall),
-  // large  = towering congestus / cumulonimbus anvil peaks (~3.6-4.6 km tall).
-  const GRAD_SMALL = vec4f(0.012, 0.065, 0.14, 0.28);
-  const GRAD_MEDIUM = vec4f(0.012, 0.072, 0.34, 0.58);
-  const GRAD_LARGE = vec4f(0.010, 0.060, 0.74, 0.98);
+  // WickedEngine 3-type cloud gradients tuned for [base_m, top_m] layer span:
+  // small = crisp flat-bottomed humilis/stratocumulus bands,
+  // medium = broad sculpted flat-bottomed cumulus mediocris,
+  // large = towering congestus/cumulonimbus
+  const GRAD_SMALL = vec4f(0.01, 0.09, 0.16, 0.34);
+  const GRAD_MEDIUM = vec4f(0.01, 0.10, 0.32, 0.62);
+  const GRAD_LARGE = vec4f(0.01, 0.08, 0.62, 0.96);
   return GRAD_SMALL * type_mask.x + GRAD_MEDIUM * type_mask.y + GRAD_LARGE * type_mask.z;
 }
 
 fn cloud_anvil_params(type_mask: vec3f) -> vec4f {
   // amountTop, offsetTop, amountBot, offsetBot (WickedEngine ShaderInterop_Weather.h)
-  // Keep small & medium cumulus bold rounded domes; apply graceful upper anvil flare to towering peaks.
+  // Keep small & medium cumulus organic rounded domes; apply anvil flare only to towering large cumulonimbus.
   const ANVIL_SMALL = vec4f(0.0, 0.0, 0.0, 0.0);
   const ANVIL_MEDIUM = vec4f(0.0, 0.0, 0.0, 0.0);
-  const ANVIL_LARGE = vec4f(2.3, 0.26, 1.8, 0.16);
+  const ANVIL_LARGE = vec4f(3.0, 0.32, 2.2, 0.22);
   return ANVIL_SMALL * type_mask.x + ANVIL_MEDIUM * type_mask.y + ANVIL_LARGE * type_mask.z;
 }
 
@@ -382,10 +382,7 @@ fn cloud_sample_density(
     return out;
   }
 
-  // Contrast-preserving cloud_type mapping: unlocks full [humilis .. towering anvil] height drama
-  // across the sky instead of crushing weather.g variance into a uniform horizontal shelf.
-  let type_shift = (p.shaping.x - 0.48) * 0.92;
-  let cloud_type = clamp(weather.g * (0.74 + p.shaping.x * 0.66) + type_shift * 0.44, 0.0, 1.0);
+  let cloud_type = clamp(mix(weather.g, p.shaping.x, 0.55), 0.0, 1.0);
   let type_mask = cloud_weather_type_mask(cloud_type);
   let grad_params = cloud_height_gradient_params(type_mask);
   if (h <= grad_params.x || h >= grad_params.w) {
@@ -410,23 +407,21 @@ fn cloud_sample_density(
   );
   let shape_tex = textureSampleLevel(cloud_shape, cloud_sampler, low_pos / shape_tile, max(shape_mip, 0.0));
 
-  // WickedEngine volumetricCloudsHF.hlsli:498-516: dilate Perlin-Worley with 3-octave Worley FBM.
-  // Preserve crisp condensation-level (LCL) cumulus base while allowing bold sunlit cauliflower density.
+  // WickedEngine volumetricCloudsHF.hlsli:498-516: dilate Perlin-Worley with 3-octave Worley FBM
+  // Plus soft-bottom / feathered-edge density shaping so cumulus stays airy and translucent at rims
+  // instead of cutting into heavy clay-like opaque blocks.
   let low_freq_fbm = clamp(shape_tex.g * 0.625 + shape_tex.b * 0.25 + shape_tex.a * 0.125, 0.0, 1.0);
   var cloud_sample = cloud_remap_unclamped(shape_tex.r, -(1.0 - low_freq_fbm), 1.0, 0.0, 1.0);
   cloud_sample *= height_grad;
   cloud_sample = cloud_remap_unclamped(cloud_sample, 1.0 - eff_cov, 1.0, 0.0, 1.0);
-  let soft_bottom = mix(0.58, 1.0, smoothstep(0.0, 0.14, h));
-  cloud_sample *= pow(eff_cov, 1.05) * anvil * soft_bottom;
+  let soft_bottom = mix(0.46, 1.0, smoothstep(0.0, 0.20, h));
+  cloud_sample *= pow(eff_cov, 1.08) * anvil * soft_bottom;
 
   if (cloud_sample <= 1e-4) {
     return out;
   }
 
-  // Height-segmented rigid-to-silky detail sculpting (Nubis / Reference A1):
-  // - Base (h < 0.14): delicate wispy wisps;
-  // - Mid-core & towers (0.14..0.72): plump sculpted cauliflower spheres carved mainly at rims (not peppery fuzz);
-  // - Tall anvil cap (h > 0.72 on large_type): smooth transition to wind-sheared silky velvet.
+  // WickedEngine volumetricCloudsHF.hlsli:518-538: 3-channel Curl + height-dilated 64^3 Worley detail erosion
   if (with_detail && p.shaping.y > 1e-3 && detail_mip < 3.6) {
     let detail_tile = max(p.detail_and_wind.x, 200.0);
     var high_pos = vec3f(
@@ -438,30 +433,15 @@ fn cloud_sample_density(
       let curl_raw = textureSampleLevel(cloud_curl, cloud_sampler, high_pos.xz / (detail_tile * 4.2), 0.0).rgb;
       let curl = cloud_decode_curl(curl_raw);
       let curl_lod = 1.0 - smoothstep(0.75, 1.35, detail_mip);
-      let anvil_curl = smoothstep(0.68, 0.94, h) * type_mask.z;
-      let curl_weight =
-        (0.22 + 0.65 * pow(clamp(1.0 - h, 0.0, 1.0), 1.8) + 0.55 * anvil_curl) *
-        p.shaping.z *
-        detail_tile *
-        0.34 *
-        curl_lod;
+      let curl_weight = (0.28 + 0.72 * pow(clamp(1.0 - h, 0.0, 1.0), 1.8)) * p.shaping.z * detail_tile * 0.34 * curl_lod;
       high_pos += vec3f(curl.x, curl.z, curl.y) * curl_weight;
     }
     let detail_tex = textureSampleLevel(cloud_detail, cloud_sampler, high_pos / detail_tile, max(detail_mip, 0.0)).rgb;
     let high_freq_fbm = clamp(detail_tex.r * 0.625 + detail_tex.g * 0.25 + detail_tex.b * 0.125, 0.0, 1.0);
-    let billow_mod = mix(high_freq_fbm, 1.0 - high_freq_fbm, clamp(h * 5.2, 0.0, 1.0));
-    let anvil_cap = smoothstep(0.72, 0.94, h) * type_mask.z;
-    let detail_mod = mix(billow_mod, high_freq_fbm * 0.62, anvil_cap * 0.80);
-    // Protect plump sunlit interior domes while carving sharp sculptural crevices at cloud rims
-    let rim_focus = 1.0 - smoothstep(0.28, 0.84, cloud_sample) * 0.46;
+    // Wispy bottom (high_freq_fbm), convex puffy cauliflower billows toward sides & tops (1.0 - high_freq_fbm)
+    let detail_mod = mix(high_freq_fbm, 1.0 - high_freq_fbm, clamp(h * 4.5, 0.0, 1.0));
     let lod_fade = 1.0 - smoothstep(2.2, 3.6, detail_mip);
-    cloud_sample = cloud_remap_unclamped(
-      cloud_sample,
-      detail_mod * p.shaping.y * 0.46 * rim_focus * lod_fade,
-      1.0,
-      0.0,
-      1.0
-    );
+    cloud_sample = cloud_remap_unclamped(cloud_sample, detail_mod * p.shaping.y * 0.50 * lod_fade, 1.0, 0.0, 1.0);
   }
 
   out.density = max(cloud_sample, 0.0) * p.sun_scattering.w;
@@ -489,9 +469,8 @@ struct CloudParticipatingMediaPhase {
   phase: array<f32, 4>,
 };
 
-// Energy-conserving 4-octave ParticipatingMedia with deep-cloud tail recovery (MS_COUNT = 4).
-// Single-scattering albedo strictly <= 0.99; infinite-series tail boost on octave 3 keeps thick
-// sunlit cumulus domes luminous creamy-white rather than truncated mid-grey.
+// Energy-conserving 4-octave ParticipatingMedia (WickedEngine SampleParticipatingMedia generalized to MS_COUNT = 4).
+// Single-scattering albedo strictly <= 0.99; each higher octave decays by a^n <= 0.82^n and b^n <= 0.85^n.
 fn cloud_sample_participating_media(
   ms_scat_factor: f32,
   ms_ext_factor: f32,
@@ -507,17 +486,15 @@ fn cloud_sample_participating_media(
     a_pow *= ms_scat_factor;
     b_pow *= ms_ext_factor;
   }
-  // Recover truncated 5..inf multiple-scattering energy inside deep clouds without violating albedo <= 0.99
-  media.scattering_weight[CLOUD_MS_COUNT - 1u] *= 1.0 + 0.38 * ms_scat_factor;
   return media;
 }
 
-// Energy-conserving 4-octave ParticipatingMediaPhase (pure SIGGRAPH 2023 HG-Draine primary droplet phase).
-// Preserves blazing forward silver-lining rims + physical droplet backscatter & strong forward multi-scattering.
+// Energy-conserving 4-octave ParticipatingMediaPhase (WickedEngine SampleParticipatingMediaPhase + HG-Draine).
+// Primary lobe uses SIGGRAPH 2023 HG-Draine; higher octaves isotropize toward UniformPhase = 1/(4*pi).
 fn cloud_sample_participating_media_phase(cos_theta: f32, base_g: f32) -> CloudParticipatingMediaPhase {
   var out: CloudParticipatingMediaPhase;
   out.phase[0] = fog_hg_draine_phase(cos_theta, base_g);
-  const MS_ECC: f32 = 0.64;
+  const MS_ECC: f32 = 0.58;
   var ecc_pow = MS_ECC;
   for (var ms = 1u; ms < CLOUD_MS_COUNT; ms++) {
     let hg_n = fog_hg_phase(base_g * ecc_pow, cos_theta);
@@ -618,16 +595,13 @@ fn cloud_volumetric_ground_contribution(
   return (sun_bounce + sky_bounce) * exp(-min(tau_down, 25.0)) * p.cascade1_anchor.w;
 }
 
-// Physical hemispherical SkyIrradiance LUT / (2*pi) with continuous vertical sky-visibility
-// gradient (no flat saturation plateau at mid-height) and clean cobalt-blue / twilight-indigo shadow harmony.
+// Faithful WickedEngine SampleAmbientLight: physical hemispherical SkyIrradiance LUT / (2*pi)
+// weighted by height-dependent sky visibility clamp(ambientGroundMultiplier + heightFraction, 0, 1),
+// with energy-neutral cool sky-scatter tint on cloud undersides (UE5/MSFS clean silver-slate bases).
 fn cloud_sample_ambient_light(height_frac: f32, sky_irr_hemi: vec3f) -> vec3f {
-  let h = clamp(height_frac, 0.0, 1.0);
-  let top_contrib = mix(cloud_parameters.light_z.w * 0.78, 1.0, pow(h, 0.72));
-  let sun_y = cloud_parameters.sun_scattering.y;
-  let twilight_t = smoothstep(0.24, 0.02, sun_y) * smoothstep(-0.10, -0.01, sun_y);
-  let base_tint = mix(vec3f(0.72, 0.89, 1.28), vec3f(0.84, 0.78, 1.26), twilight_t);
-  let sky_tint = mix(base_tint, vec3f(0.99, 0.995, 1.02), smoothstep(0.0, 0.62, h));
-  return top_contrib * sky_tint * (sky_irr_hemi * CLOUD_INV_2PI);
+  let top_contrib = clamp(cloud_parameters.light_z.w + height_frac, 0.0, 1.0);
+  let cool_base = mix(vec3f(0.88, 0.95, 1.12), vec3f(1.0), smoothstep(0.0, 0.45, height_frac));
+  return top_contrib * cool_base * (sky_irr_hemi * CLOUD_INV_2PI);
 }
 
 // W6 pre-allocated intra-cloud lightning point light slot (0 cost when intensity == 0).
@@ -680,47 +654,45 @@ fn cloud_eval_cirrus(
     return cloud_identity();
   }
 
-  // Grand sweeping high-altitude jet-stream ice-crystal silk plumes (Reference E1 / Lofoten cirrus):
-  // Enlarged macro-arc fiber scale + delicate wispy substructure sampled from existing noise volumes (0 extra VRAM).
+  // Anisotropically sheared high-frequency fibrous ice-crystal filaments sampled from 128^3 shape & 32^3 detail
+  // (eliminates blurry 512px smudge streaks while adding 0 VRAM and staying cache-friendly).
   let w_len = length(p.wind_shear.xy);
   let w_dir = select(vec2f(0.866, 0.5), p.wind_shear.xy / max(w_len, 1e-4), w_len > 1e-4);
   let w_perp = vec2f(-w_dir.y, w_dir.x);
   let along = dot(local_rel, w_dir);
   let across = dot(local_rel, w_perp);
   let curl_c = cloud_decode_curl(
-    textureSampleLevel(cloud_curl, cloud_sampler, vec2f(along * 0.000018, across * 0.000052), 0.0).rgb
+    textureSampleLevel(cloud_curl, cloud_sampler, vec2f(along * 0.00004, across * 0.00011), 0.0).rgb
   ).xy;
-  let jet_bow = sin(along * 0.000024) * 0.045;
-  let fiber_p1 = vec3f(along * 0.000022 + curl_c.x * 0.11, 0.27, across * 0.000105 + curl_c.y * 0.11 + jet_bow);
-  let f1 = textureSampleLevel(cloud_shape, cloud_sampler, fiber_p1, 0.35);
-  let streak = cloud_remap(f1.r * 0.58 + f1.g * 0.42, 0.30, 0.82);
+  let fiber_p1 = vec3f(along * 0.000048 + curl_c.x * 0.06, 0.27, across * 0.00024 + curl_c.y * 0.06);
+  let f1 = textureSampleLevel(cloud_shape, cloud_sampler, fiber_p1, 0.5);
+  let streak = cloud_remap(f1.r * 0.55 + f1.g * 0.45, 0.34, 0.84);
   if (streak <= 0.04) {
     return cloud_identity();
   }
-  let fiber_p2 = vec3f(along * 0.000072 - curl_c.y * 0.06, 0.63, across * 0.00029 + curl_c.x * 0.06);
-  let f2 = textureSampleLevel(cloud_detail, cloud_sampler, fiber_p2, 0.35).rgb;
+  let fiber_p2 = vec3f(along * 0.00013 - curl_c.y * 0.04, 0.63, across * 0.00056 + curl_c.x * 0.04);
+  let f2 = textureSampleLevel(cloud_detail, cloud_sampler, fiber_p2, 0.5).rgb;
   let wisp = cloud_remap(f2.r * 0.62 + f2.g * 0.38, 0.28, 0.86);
-  let raw_cirrus = clamp(macro_mask * streak * (0.44 + 0.78 * wisp), 0.0, 1.0);
+  let raw_cirrus = clamp(macro_mask * (streak * 0.68 + streak * wisp * 0.55), 0.0, 1.0);
 
-  let thr = (1.0 - cirrus_cov) * 0.56;
-  let density = cloud_remap(raw_cirrus, thr, clamp(thr + 0.44, 0.22, 1.0)) * cirrus_cov;
+  let thr = (1.0 - cirrus_cov) * 0.58;
+  let density = cloud_remap(raw_cirrus, thr, clamp(thr + 0.46, 0.22, 1.0)) * cirrus_cov;
   if (density <= 1e-4) {
     return cloud_identity();
   }
-  let horizon_fade = smoothstep(0.015, 0.12, view_dir.y) * smoothstep(178000.0, 56000.0, t);
-  let tau = density * 0.30 * horizon_fade;
+  let horizon_fade = smoothstep(0.015, 0.14, view_dir.y) * smoothstep(175000.0, 52000.0, t);
+  let tau = density * 0.24 * horizon_fade;
   let trans = exp(-tau);
   let cos_theta = dot(view_dir, light_dir);
   let phases = cloud_sample_participating_media_phase(cos_theta, 0.68);
-  // High-albedo ice crystals: crisp feather-light silk-white in daytime, fiery coral-rose-gold at twilight.
-  let dusk_ice = smoothstep(0.22, 0.02, light_dir.y) * smoothstep(-0.08, 0.0, light_dir.y);
-  let ice_tint = mix(vec3f(1.0), vec3f(1.38, 0.86, 0.74), dusk_ice * 0.82);
-  let direct = sun_irr_cirrus * ice_tint * (
-    phases.phase[0] * 0.74 * exp(-tau * 0.35) +
-    (phases.phase[1] * 0.64 + CLOUD_INV_4PI * 1.25)
+  // High-albedo ice crystals: combine forward phase + hexagonal-prism isotropic scatter so sunlit cirrus
+  // glows softly luminous white/gold against blue sky instead of darkening into dull grey smudges.
+  let direct = sun_irr_cirrus * (
+    phases.phase[0] * 0.65 * exp(-tau * 0.4) +
+    (phases.phase[1] * 0.55 + CLOUD_INV_4PI * 0.85)
   );
-  let ambient = sky_irr_hemi * CLOUD_INV_2PI * 1.40;
-  let in_light = 0.99 * (direct + ambient);
+  let ambient = sky_irr_hemi * CLOUD_INV_2PI * 1.15;
+  let in_light = 0.98 * (direct + ambient);
   return CloudOptics(max(in_light * (1.0 - trans), vec3f(0.0)), vec3f(trans));
 }
 
@@ -967,30 +939,13 @@ fn cloud_march_ray(
           );
 
           let local_light_irr = mix(light_env.irr_base, light_env.irr_top, clamp(fine_s.height_frac, 0.0, 1.0));
-          // Step-size-invariant Beer-Powder 3D pillow relief on side/back-lit domes while preserving blazing backlit silver rims
-          let powder = mix(
-            1.0,
-            1.0 - 0.30 * exp(-min(sigma_t * 220.0, 12.0)),
-            smoothstep(0.35, -0.35, cos_theta)
-          );
-          // Physical low-sun golden-hour long-path warm enrichment in deep multiple scattering (0 in daytime/night)
-          let sunset_t = smoothstep(0.24, 0.03, light_env.light_dir.y) * select(1.0, 0.0, light_env.use_moon);
           var direct_scatter = vec3f(0.0);
           for (var ms = 0u; ms < CLOUD_MS_COUNT; ms++) {
-            let oct_powder = select(1.0, powder, ms == 0u);
-            let warm_shift = mix(
-              vec3f(1.0),
-              vec3f(1.38, 0.88, 0.58),
-              sunset_t * (0.42 + 0.48 * (f32(ms) / 3.0))
-            );
-            direct_scatter += media.transmittance_to_light[ms] * local_light_irr * warm_shift *
-              (media.scattering_weight[ms] * phases.phase[ms] * oct_powder);
+            direct_scatter += media.transmittance_to_light[ms] * local_light_irr *
+              (media.scattering_weight[ms] * phases.phase[ms]);
           }
 
-          // Local density crevice AO gives sunlit cauliflower valleys crisp cobalt-blue 3D relief
-          let norm_d = clamp(fine_s.density / max(p.sun_scattering.w, 1e-4), 0.0, 1.0);
-          let crevice_ao = mix(1.0, 0.70, smoothstep(0.18, 0.82, norm_d) * (1.0 - fine_s.height_frac * 0.65));
-          var env_lum = cloud_sample_ambient_light(fine_s.height_frac, light_env.sky_irr_hemi) * crevice_ao;
+          var env_lum = cloud_sample_ambient_light(fine_s.height_frac, light_env.sky_irr_hemi);
           if (accum_t > 0.22 && fine_s.height_frac < 0.58) {
             env_lum += cloud_volumetric_ground_contribution(
               pos_planet,
