@@ -21,12 +21,15 @@ import {
 import {
   LOCAL_VSM_CONSTANTS_BYTES,
   LOCAL_VSM_FACE_PROJ_BYTES,
+  LOCAL_VSM_FACE_PROJ_WORDS,
   LOCAL_VSM_FACE_STRIDE,
   LOCAL_VSM_LIGHT_HEADER_BYTES,
+  LOCAL_VSM_LIGHT_HEADER_WORDS,
   LOCAL_VSM_MAX_FACES,
 } from "../../gpu/GpuLocalVsmAbi.js";
 import type { GpuRenderWorldRuntime } from "../../gpu/GpuRenderWorld.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
+import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import { PreparedComputePipeline, PreparedRenderPipeline } from "../../gpu/PreparedPipeline.js";
 import type { GpuSceneBindings } from "../../gpu/GpuScene.js";
 import { VSM_LOCAL_ALLOCATE_WGSL } from "../../shaders/vsm/vsm_local_allocate.js";
@@ -46,6 +49,37 @@ import type { VsmResources } from "./VsmResources.js";
 const SCOPE_LOCAL_VSM_DEMAND = 341;
 const SCOPE_LOCAL_VSM_ALLOCATE = 342;
 const SCOPE_LOCAL_VSM_RASTER = 343;
+// 16 sub-pixel phases of VSM_LOCAL_DEMAND_WGSL's 4x4 receiver sweep + 4 budget warm-up frames.
+const LOCAL_VSM_STATIC_CONVERGE_FRAMES = 20;
+
+interface LocalVsmStaticState {
+  readonly cameraBuffer: GPUBuffer;
+  readonly atlasDepth: GPUTexture;
+  readonly runtime: GpuRenderWorldRuntime;
+  readonly partitionEpoch: number;
+  readonly localSlotBase: number;
+  readonly localSlotCount: number;
+  readonly width: number;
+  readonly height: number;
+  readonly lightCount: number;
+  readonly faceCount: number;
+  readonly staticSceneVersion: number;
+  readonly streamingContentRevision: number;
+  readonly viewMatrix: Float64Array;
+  readonly projectionMatrix: Float64Array;
+  readonly headerWords: Uint32Array;
+  readonly faceWords: Uint32Array;
+  stableFrames: number;
+}
+
+function arrayLikeMatches(a: ArrayLike<number>, b: ArrayLike<number>, len: number): boolean {
+  for (let i = 0; i < len; i++) {
+    if (a[i] !== b[i]) {
+      return false;
+    }
+  }
+  return true;
+}
 
 export interface LocalVsmEncodeInputs {
   readonly plan: LocalVsmFramePlan;
@@ -60,6 +94,9 @@ export interface LocalVsmEncodeInputs {
   readonly inverseViewProjection: ArrayLike<number>;
   readonly cameraPosition: readonly [number, number, number];
   readonly tanHalfFovY: number;
+  readonly viewMatrix?: ArrayLike<number>;
+  readonly projectionMatrix?: ArrayLike<number>;
+  readonly streamingContentRevision?: number;
   readonly dirtyPageBudget?: number;
   readonly demandFrameIndex?: number;
   readonly lightingDirectory?: Readonly<{
@@ -120,8 +157,94 @@ export class LocalVsmPass {
   private rasterNonePipeline?: PreparedRenderPipeline;
 
   private readonly geometryStates = new Map<GPUBuffer, { main: ViewGeometryExecution; execution: ViewGeometryExecution }>();
+  private readonly bindGroups = new GpuBindGroupCache();
+  private readonly depthViews = new WeakMap<GPUTexture, GPUTextureView>();
+  private committedStatic: LocalVsmStaticState | null = null;
   private generation = 0;
   private destroyed = false;
+
+  private getDepthView(texture: GPUTexture): GPUTextureView {
+    let view = this.depthViews.get(texture);
+    if (!view) {
+      view = texture.createView({ dimension: "2d", aspect: "depth-only" });
+      this.depthViews.set(texture, view);
+    }
+    return view;
+  }
+
+  private matchesStaticDomain(
+    prev: LocalVsmStaticState,
+    inputs: LocalVsmEncodeInputs,
+    localSlotBase: number,
+    localSlotCount: number
+  ): boolean {
+    const { plan, vsmResources } = inputs;
+    if (
+      plan.anyTransformChanged ||
+      !inputs.viewMatrix ||
+      !inputs.projectionMatrix ||
+      !vsmResources.atlasDepth ||
+      prev.cameraBuffer !== inputs.cameraBuffer ||
+      prev.atlasDepth !== vsmResources.atlasDepth ||
+      prev.runtime !== inputs.runtime ||
+      prev.partitionEpoch !== vsmResources.partitionEpoch ||
+      prev.localSlotBase !== localSlotBase ||
+      prev.localSlotCount !== localSlotCount ||
+      prev.width !== inputs.width ||
+      prev.height !== inputs.height ||
+      prev.lightCount !== plan.lightCount ||
+      prev.faceCount !== plan.faceCount ||
+      prev.staticSceneVersion !== plan.staticSceneVersion ||
+      prev.streamingContentRevision !== (inputs.streamingContentRevision ?? 0)
+    ) {
+      return false;
+    }
+    const headerLen = plan.lightCount * LOCAL_VSM_LIGHT_HEADER_WORDS;
+    const faceLen = plan.faceCount * LOCAL_VSM_FACE_PROJ_WORDS;
+    return (
+      arrayLikeMatches(prev.viewMatrix, inputs.viewMatrix, 16) &&
+      arrayLikeMatches(prev.projectionMatrix, inputs.projectionMatrix, 16) &&
+      arrayLikeMatches(prev.headerWords, plan.headerWords, headerLen) &&
+      arrayLikeMatches(prev.faceWords, plan.faceWords, faceLen)
+    );
+  }
+
+  private publishLightingDirectory(command: GPUCommandContext, inputs: LocalVsmEncodeInputs): void {
+    if (!inputs.lightingDirectory) {
+      return;
+    }
+    const lightHeadersBuf = this.resources.getBuffer("lightHeaders");
+    const faceProjsBuf = this.resources.getBuffer("faceProjections");
+    const descriptorsBuf = this.resources.getBuffer("samplingDescriptors");
+    const { buffer: dst, plan: dirPlan } = inputs.lightingDirectory;
+    if (dirPlan.localShadowHeaderBytes > 0) {
+      command.copyBufferToBuffer(
+        lightHeadersBuf,
+        0,
+        dst,
+        dirPlan.localShadowHeaderOffset,
+        dirPlan.localShadowHeaderBytes
+      );
+    }
+    if (dirPlan.localShadowFaceBytes > 0) {
+      command.copyBufferToBuffer(
+        faceProjsBuf,
+        0,
+        dst,
+        dirPlan.localShadowFaceOffset,
+        dirPlan.localShadowFaceBytes
+      );
+    }
+    if (dirPlan.localShadowDescriptorBytes > 0) {
+      command.copyBufferToBuffer(
+        descriptorsBuf,
+        0,
+        dst,
+        dirPlan.localShadowDescriptorOffset,
+        dirPlan.localShadowDescriptorBytes
+      );
+    }
+  }
 
   constructor(private readonly graphics: GraphicsContext) {
     this.device = graphics.device;
@@ -277,6 +400,19 @@ export class LocalVsmPass {
     const { base: localSlotBase, count: localSlotCount } = vsmResources.localSlotRange;
     this.resources.ensureAllocated(localSlotCount);
 
+    // Converged static-frame fast path (mirrors VsmReceiverDemandPass transactional viewState reuse):
+    // once camera, scene casters, streaming content, atlas partition, and all local light projections
+    // have remained bit-identical across all 16 sub-pixel demand phases + warm-up frames, every
+    // visible local VSM page is already resident in atlasDepth and sampling_descriptors.
+    const priorStatic = this.committedStatic;
+    const domainMatches =
+      priorStatic !== null &&
+      this.matchesStaticDomain(priorStatic, inputs, localSlotBase, localSlotCount);
+    if (domainMatches && priorStatic.stableFrames >= LOCAL_VSM_STATIC_CONVERGE_FRAMES) {
+      this.publishLightingDirectory(command, inputs);
+      return;
+    }
+
     // 0. Traverse scene Mesh + VG clusters inside the active local lights' union AABB.
     const localExecution = this.ensureGeometryExecution(inputs, command);
     const sharedGen = inputs.mainExecution.currentGeneration;
@@ -379,7 +515,7 @@ export class LocalVsmPass {
         10: indirectArgsBuf,
         11: diagnosticsBuf,
       };
-      return this.device.createBindGroup({
+      return this.bindGroups.create(this.device, {
         label,
         layout: pipeline.getBindGroupLayout(0),
         entries: bindings.map((binding) => ({ binding, resource: { buffer: map[binding]! } })),
@@ -413,12 +549,12 @@ export class LocalVsmPass {
     const demandPass = beginNativeComputePass(command, SCOPE_LOCAL_VSM_DEMAND, {
       label: "LocalVSM/demand",
     });
-    const demandGroup = this.device.createBindGroup({
+    const demandGroup = this.bindGroups.create(this.device, {
       label: "LocalVSM/demand_bg",
       layout: demandPipe.getBindGroupLayout(0),
       entries: [
         { binding: 0, resource: { buffer: constantsBuf } },
-        { binding: 1, resource: inputs.depthTexture.createView({ dimension: "2d", aspect: "depth-only" }) },
+        { binding: 1, resource: this.getDepthView(inputs.depthTexture) },
         { binding: 2, resource: { buffer: lightHeadersBuf } },
         { binding: 3, resource: { buffer: faceProjsBuf } },
         { binding: 4, resource: { buffer: requestedBitsBuf } },
@@ -487,12 +623,12 @@ export class LocalVsmPass {
     const bank2 = banks[2] ?? bank0;
     const bank3 = banks[3] ?? bank0;
 
-    const prepCullGroup0 = this.device.createBindGroup({
+    const prepCullGroup0 = this.bindGroups.create(this.device, {
       label: "LocalVSM/prep_cull_g0",
       layout: prepCullPipe.getBindGroupLayout(0),
       entries: [{ binding: 2, resource: { buffer: winnerGeo.completion } }],
     });
-    const prepCullGroup1 = this.device.createBindGroup({
+    const prepCullGroup1 = this.bindGroups.create(this.device, {
       label: "LocalVSM/prep_cull_g1",
       layout: prepCullPipe.getBindGroupLayout(1),
       entries: [
@@ -502,7 +638,7 @@ export class LocalVsmPass {
       ],
     });
 
-    const cullGroup0 = this.device.createBindGroup({
+    const cullGroup0 = this.bindGroups.create(this.device, {
       label: "LocalVSM/cull_g0",
       layout: cullPipe.getBindGroupLayout(0),
       entries: [
@@ -512,7 +648,7 @@ export class LocalVsmPass {
         { binding: 3, resource: { buffer: winnerGeo.residentClusters } },
       ],
     });
-    const cullGroup1 = this.device.createBindGroup({
+    const cullGroup1 = this.bindGroups.create(this.device, {
       label: "LocalVSM/cull_g1",
       layout: cullPipe.getBindGroupLayout(1),
       entries: [
@@ -527,7 +663,7 @@ export class LocalVsmPass {
     });
 
     // 3. Select Mesh + VG batches, cull against dirty pages, and clear+rasterize in ONE atlas render pass
-    const clearBg = this.device.createBindGroup({
+    const clearBg = this.bindGroups.create(this.device, {
       label: "LocalVSM/clear_atlas_bg",
       layout: clearAtlasPipe.getBindGroupLayout(0),
       entries: [
@@ -536,7 +672,7 @@ export class LocalVsmPass {
       ],
     });
     const makeRasterGroups = (pipe: GPURenderPipeline, tag: string) => [
-      this.device.createBindGroup({
+      this.bindGroups.create(this.device, {
         label: `LocalVSM/${tag}_g0`,
         layout: pipe.getBindGroupLayout(0),
         entries: [
@@ -550,7 +686,7 @@ export class LocalVsmPass {
           { binding: 7, resource: { buffer: bank3 } },
         ],
       }),
-      this.device.createBindGroup({
+      this.bindGroups.create(this.device, {
         label: `LocalVSM/${tag}_g1`,
         layout: pipe.getBindGroupLayout(1),
         entries: [
@@ -642,39 +778,67 @@ export class LocalVsmPass {
     }
 
     // 5. Publish compact headers + face projections + 4-byte descriptors into FinalPixel lighting_directory
-    if (inputs.lightingDirectory) {
-      const { buffer: dst, plan: dirPlan } = inputs.lightingDirectory;
-      if (dirPlan.localShadowHeaderBytes > 0) {
-        command.copyBufferToBuffer(
-          lightHeadersBuf,
-          0,
-          dst,
-          dirPlan.localShadowHeaderOffset,
-          dirPlan.localShadowHeaderBytes
-        );
+    this.publishLightingDirectory(command, inputs);
+
+    // Commit static-domain convergence only when this command finishes (aborted frames never advance state).
+    const cameraKey = inputs.cameraBuffer;
+    const atlasDepth = vsmResources.atlasDepth;
+    const runtime = inputs.runtime;
+    const partitionEpoch = vsmResources.partitionEpoch;
+    const width = inputs.width;
+    const height = inputs.height;
+    const lightCount = plan.lightCount;
+    const faceCount = plan.faceCount;
+    const staticSceneVersion = plan.staticSceneVersion;
+    const streamingContentRevision = inputs.streamingContentRevision ?? 0;
+    const nextStableFrames = domainMatches ? Math.min(priorStatic.stableFrames + 1, LOCAL_VSM_STATIC_CONVERGE_FRAMES) : 1;
+    const viewMatrixCopy = inputs.viewMatrix ? Float64Array.from({ length: 16 }, (_, i) => inputs.viewMatrix![i]!) : null;
+    const projMatrixCopy = inputs.projectionMatrix
+      ? Float64Array.from({ length: 16 }, (_, i) => inputs.projectionMatrix![i]!)
+      : null;
+    const headerLen = lightCount * LOCAL_VSM_LIGHT_HEADER_WORDS;
+    const faceLen = faceCount * LOCAL_VSM_FACE_PROJ_WORDS;
+    const headerWordsCopy =
+      viewMatrixCopy && projMatrixCopy && !domainMatches ? plan.headerWords.slice(0, headerLen) : null;
+    const faceWordsCopy =
+      viewMatrixCopy && projMatrixCopy && !domainMatches ? plan.faceWords.slice(0, faceLen) : null;
+    command.onFinished.addOne(() => {
+      if (this.destroyed) {
+        return;
       }
-      if (dirPlan.localShadowFaceBytes > 0) {
-        command.copyBufferToBuffer(
-          faceProjsBuf,
-          0,
-          dst,
-          dirPlan.localShadowFaceOffset,
-          dirPlan.localShadowFaceBytes
-        );
+      if (!viewMatrixCopy || !projMatrixCopy || !atlasDepth) {
+        this.committedStatic = null;
+        return;
       }
-      if (dirPlan.localShadowDescriptorBytes > 0) {
-        command.copyBufferToBuffer(
-          descriptorsBuf,
-          0,
-          dst,
-          dirPlan.localShadowDescriptorOffset,
-          dirPlan.localShadowDescriptorBytes
-        );
+      if (domainMatches && priorStatic) {
+        priorStatic.stableFrames = nextStableFrames;
+      } else {
+        this.committedStatic = {
+          cameraBuffer: cameraKey,
+          atlasDepth,
+          runtime,
+          partitionEpoch,
+          localSlotBase,
+          localSlotCount,
+          width,
+          height,
+          lightCount,
+          faceCount,
+          staticSceneVersion,
+          streamingContentRevision,
+          viewMatrix: viewMatrixCopy,
+          projectionMatrix: projMatrixCopy,
+          headerWords: headerWordsCopy!,
+          faceWords: faceWordsCopy!,
+          stableFrames: 1,
+        };
       }
-    }
+    });
   }
 
   releaseForRuntime(runtime: GpuRenderWorldRuntime, command: GPUCommandContext): void {
+    this.committedStatic = null;
+    this.bindGroups.clear();
     for (const [camera, state] of this.geometryStates) {
       if (state.execution.runtime.instanceHandle !== runtime.instanceHandle) {
         continue;
@@ -685,6 +849,8 @@ export class LocalVsmPass {
   }
 
   releaseForIdle(command?: GPUCommandContext): void {
+    this.committedStatic = null;
+    this.bindGroups.clear();
     for (const [camera, state] of this.geometryStates) {
       this.geometryStates.delete(camera);
       if (command) {
@@ -698,6 +864,8 @@ export class LocalVsmPass {
 
   destroy(): void {
     this.destroyed = true;
+    this.committedStatic = null;
+    this.bindGroups.clear();
     for (const state of this.geometryStates.values()) {
       state.execution.destroy();
     }

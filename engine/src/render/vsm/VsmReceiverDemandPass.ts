@@ -500,8 +500,8 @@ export class VsmReceiverDemandPass {
       const sameDomain = state !== undefined && priorDemand !== undefined && priorDemand.view === view &&
         state.length === priorDemand.state.length && state.every((value, index) => value === priorDemand.state[index]);
       const knownPhase = sameDomain && priorDemand.phases.some((previous) => matches(previous, phase));
-      const eligible = state !== undefined && view !== undefined && !input.accumulate && input.media === undefined &&
-        !input.transparentExecution && !this.demandDiagnostics && !input.resources.spatialUpdated(command);
+      const eligible = state !== undefined && view !== undefined && !input.accumulate &&
+        !this.demandDiagnostics && !input.resources.spatialUpdated(command);
       const unchanged = eligible && sameDomain && (knownPhase || priorDemand.phases.length < 32);
       const reusable = unchanged && knownPhase;
       const tiles = input.executionTiles;

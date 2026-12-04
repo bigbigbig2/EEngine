@@ -470,32 +470,37 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     ${
       useFog
         ? `if (fog_is_enabled(fog_params)) {
+      let op_raw_max = fog_params.height_range_and_flags.y;
+      let op_far_start = select(0.0, fog_froxel_far_ray_distance(direction, fog_params), fog_is_froxel_enabled(fog_params));
+      let op_far_end = select(min(opaque_ray_dist, op_raw_max), opaque_ray_dist, op_raw_max <= 0.0);
       var op_fog_cloud_vis = 1.0;
-      ${
-        clouds
-          ? `if ((fog_params.control_and_counts.x & FOG_FLAG_CLOUDS_BSM_BIT) != 0u) {
-        let op_far_start = select(0.0, fog_froxel_far_ray_distance(direction, fog_params), fog_is_froxel_enabled(fog_params));
-        let op_far_end = min(opaque_ray_dist, fog_params.height_range_and_flags.y);
-        if (op_far_end > op_far_start + 1e-3) {
+      var op_h_rad = vec3f(-1.0);
+      // Only evaluate far-segment cloud BSM and directional SkyView horizon radiance (including the
+      // 10-step lunar scattering integral at night) when the pixel actually extends past the Froxel
+      // range; opaque geometry inside Froxel range never enters fog_eval_analytic_height_raw.
+      if (op_far_end > op_far_start + 1e-3) {
+        ${
+          clouds
+            ? `if ((fog_params.control_and_counts.x & FOG_FLAG_CLOUDS_BSM_BIT) != 0u) {
           let seg_end = min(op_far_end, op_far_start + 5000.0);
           let v0 = cloud_solar_world(origin + direction * mix(op_far_start, seg_end, 0.15));
           let v1 = cloud_solar_world(origin + direction * mix(op_far_start, seg_end, 0.48));
           let v2 = cloud_solar_world(origin + direction * mix(op_far_start, seg_end, 0.82));
           op_fog_cloud_vis = mix(0.72, 1.0, (v0 + v1 + v2) * 0.33333334);
+        }`
+            : ""
         }
-      }`
-          : ""
+        let op_cam_pos = atmosphere_world_to_planet_radius(origin, environment.world_to_unit, environment.bottom_radius);
+        let op_h_dir = normalize(vec3f(direction.x, max(direction.y, 0.004), direction.z));
+        op_h_rad = atmosphere_sky_radiance_lut(
+          op_cam_pos,
+          op_h_dir,
+          environment,
+          transmittance,
+          sky_view,
+          lut_sampler
+        ) * environment.sky_luminance_scale;
       }
-      let op_cam_pos = atmosphere_world_to_planet_radius(origin, environment.world_to_unit, environment.bottom_radius);
-      let op_h_dir = normalize(vec3f(direction.x, max(direction.y, 0.004), direction.z));
-      let op_h_rad = atmosphere_sky_radiance_lut(
-        op_cam_pos,
-        op_h_dir,
-        environment,
-        transmittance,
-        sky_view,
-        lut_sampler
-      ) * environment.sky_luminance_scale;
       let fog_opt = fog_evaluate_unified_horizon_lit(
         uv,
         origin,

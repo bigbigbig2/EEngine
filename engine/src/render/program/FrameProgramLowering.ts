@@ -433,7 +433,6 @@ function compileSceneGraph(
         bind("vsm-receiver-job", (bindings) => ({
           viewIdentity: bindings.view,
           viewState:
-            request.fog ||
             bindings.vsmAccumulateViews ||
             bindings.runtime.nativeMaterials?.viewDependentCoverage
               ? undefined
@@ -454,6 +453,8 @@ function compileSceneGraph(
                   bindings.runtime.materialPublicationRevision,
                   bindings.job.streamingRuntime?.contentRevision ?? 0,
                   bindings.job.sseThreshold,
+                  request.fog ? bindings.view.environment.scene.volumetrics.snapshot().revision : -1,
+                  request.hasTransparency ? 1 : 0,
                   ...bindings.camera.projectionMatrix,
                   ...vsmFrame.lightView,
                   ...vsmFrame.clipOriginExtent.flat(),
@@ -762,6 +763,9 @@ function compileSceneGraph(
             inverseViewProjection: f.localVsmCamera.inverseViewProjection,
             cameraPosition: f.localVsmCamera.position,
             tanHalfFovY: f.localVsmCamera.tanHalfFovY,
+            viewMatrix: f.camera.viewMatrix,
+            projectionMatrix: f.camera.projectionMatrix,
+            streamingContentRevision: f.job.streamingRuntime?.contentRevision ?? 0,
             demandFrameIndex: f.job.demandFrameIndex,
             lightingDirectory: f.finalPixelLighting
               ? { buffer: f.finalPixelLighting.buffer, plan: f.finalPixelLighting.plan }

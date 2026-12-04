@@ -310,7 +310,7 @@ fn atmosphere_starfield_radiance(
   transmittance: vec3f,
   time_seconds: f32
 ) -> vec3f {
-  if (star_intensity <= 0.0 || direction.y <= 0.0) {
+  if (star_intensity <= 0.0 || direction.y <= 0.0 || max(transmittance.r, max(transmittance.g, transmittance.b)) < 1e-4) {
     return vec3f(0.0);
   }
   let horizon_fade = smoothstep(0.0, 0.14, direction.y);

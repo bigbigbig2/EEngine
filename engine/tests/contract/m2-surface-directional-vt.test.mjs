@@ -150,9 +150,9 @@ test("U2: NativeSurface DCEs tangent/coat when unused, broadcasts wg_cache_clust
     physicalSun: true,
     reflections: "base-coat"
   });
-  assert.doesNotMatch(flatDesc.source, /surface_source_vertex_tangent\(setup\.vertices/);
+  assert.doesNotMatch(flatDesc.source, /(surface_source_vertex_tangent|frame_vertex_tangent_v5)\([^)]*setup\.vertices/);
   assert.doesNotMatch(flatDesc.source, /let basis = mat3x3f/);
-  assert.doesNotMatch(flatDesc.source, /coat_radiance = sample_native_environment_atlas/);
+  assert.doesNotMatch(flatDesc.source, /(coat_radiance|coat_env) = sample_native_environment_atlas/);
   assert.doesNotMatch(flatDesc.source, /_ = surface_source_load\(work\)/);
   assert.match(flatDesc.source, /var<workgroup> wg_cache_cluster: ResidentCluster;/);
   assert.equal((flatDesc.source.match(/textureLoad\(opaque_directional/g) ?? []).length, 1);
@@ -189,9 +189,9 @@ test("U2: NativeSurface DCEs tangent/coat when unused, broadcasts wg_cache_clust
     finalPixel: true,
     physicalSun: true
   });
-  assert.match(coatedWgsl, /surface_source_vertex_tangent\(setup\.vertices/);
+  assert.match(coatedWgsl, /(surface_source_vertex_tangent|frame_vertex_tangent_v5)\([^)]*setup\.vertices/);
   assert.match(coatedWgsl, /let basis = mat3x3f/);
-  assert.match(coatedWgsl, /coat_radiance = sample_native_environment_atlas/);
+  assert.match(coatedWgsl, /(coat_radiance|coat_env) = sample_native_environment_atlas/);
 
   const unlitBuilder = new AppearanceGraphBuilder();
   unlitBuilder.output("baseColor", unlitBuilder.constant([1, 0, 0]));
@@ -202,7 +202,7 @@ test("U2: NativeSurface DCEs tangent/coat when unused, broadcasts wg_cache_clust
     reactive: true,
     finalPixel: true
   });
-  assert.doesNotMatch(unlitWgsl, /surface_source_vertex_normal\(setup\.vertices|surface_source_vertex_tangent\(setup\.vertices/);
+  assert.doesNotMatch(unlitWgsl, /(surface_source_vertex_normal|frame_vertex_normal_v5|surface_source_vertex_tangent|frame_vertex_tangent_v5)\([^)]*setup\.vertices/);
 
   const sssrWrite = sssrReceiverWriteWgsl(2);
   assert.match(sssrWrite, /if \(\(u32\(baseline\.w\) & 6u\) != 0u\)/);
