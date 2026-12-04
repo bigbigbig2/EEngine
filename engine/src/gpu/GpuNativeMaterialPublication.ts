@@ -664,6 +664,10 @@ export class GpuNativeMaterialPublication {
     return this.descriptors.flatMap((descriptor) => descriptor.opaqueDirectional ? [descriptor.opaqueDirectional] : []);
   }
 
+  get deferredLightingProfiles(): readonly NonNullable<AppearanceProgramDescriptor["deferredLighting"]>[] {
+    return this.descriptors.flatMap((descriptor) => descriptor.deferredLighting ? [descriptor.deferredLighting] : []);
+  }
+
   /** Immutable publication-time layout/source snapshot, with the same encoding availability as pipeline(). */
   descriptor(programIndex: number): AppearanceProgramDescriptor {
     this.pipeline(programIndex);

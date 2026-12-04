@@ -1118,14 +1118,22 @@ export class GpuNativeMaterialScene {
       const materialTextureCount = bindings[index]!.layoutEntries.filter(
         (entry) => entry.texture !== undefined
       ).length;
+      const deferredLighting =
+        !bootstrap &&
+        !this.surfaceDiagnostic &&
+        !this.materialProfiles[index]!.unlit &&
+        (this.graphics.diagnosticExperiment.nativeCostSlice ?? "G") === "G" &&
+        !this.graphics.diagnosticExperiment.nativeVtProbe;
       const localShadows =
         !bootstrap &&
         this.localLights &&
         !this.materialProfiles[index]!.unlit &&
-        10 + materialTextureCount <= this.graphics.device.limits.maxSampledTexturesPerShaderStage;
+        (deferredLighting ||
+          10 + materialTextureCount <= this.graphics.device.limits.maxSampledTexturesPerShaderStage);
       const localContactShadows =
         localShadows &&
-        11 + materialTextureCount <= this.graphics.device.limits.maxSampledTexturesPerShaderStage;
+        (deferredLighting ||
+          11 + materialTextureCount <= this.graphics.device.limits.maxSampledTexturesPerShaderStage);
       const profile: NativeSurfaceShaderProfile = {
         diagnostic: this.surfaceDiagnostic,
         bootstrap,
@@ -1135,6 +1143,7 @@ export class GpuNativeMaterialScene {
         unlit: this.materialProfiles[index]!.unlit,
         reactive: true,
         finalPixel: true,
+        deferredLighting,
         // Always compiled outside bootstrap (W6 S7): GI on/off only swaps D.
         globalIllumination: !bootstrap,
         localLights: this.localLights,

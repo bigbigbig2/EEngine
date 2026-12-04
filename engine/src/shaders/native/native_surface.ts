@@ -35,6 +35,11 @@ import {
   NATIVE_RESOLVED_POSITION_WEIGHTED_WGSL
 } from "./native_resolved_position.js";
 import { nativeLocalLighting, nativeLightingCoreWgsl } from "./native_local_lighting.js";
+import { LIGHTING_BRDF_TYPES_WGSL } from "../lighting_brdf.js";
+import {
+  OPAQUE_DEFERRED_PACK_WGSL,
+  OPAQUE_DEFERRED_SURFACE_BINDING
+} from "../opaque_deferred_lighting.js";
 import {
   FINAL_PIXEL_DIRECTORY_WGSL,
   FINAL_PIXEL_LIGHTING_DIRECTORY_WGSL,
@@ -160,6 +165,20 @@ export interface NativeSurfaceShaderProfile {
   readonly localContactShadows?: boolean;
   /** True only for wind-animated material bins; non-wind bins keep zero wind bindings. */
   readonly wind?: boolean;
+  /** Decouple LocalLights/LocalVSM/GI/IBL/SSSR into OpaqueDeferredLightingPass (Stage C). */
+  readonly deferredLighting?: boolean;
+}
+
+export function isDeferredLightingProfile(profile: NativeSurfaceShaderProfile): boolean {
+  return (
+    !!profile.deferredLighting &&
+    !!profile.finalPixel &&
+    !profile.bootstrap &&
+    !profile.diagnostic &&
+    !profile.unlit &&
+    !profile.forward &&
+    (profile.costSlice ?? "G") === "G"
+  );
 }
 
 export const NATIVE_SURFACE_SETTINGS_BYTES = 272;
@@ -228,7 +247,7 @@ fn native_gi_debug(ibl_incident: vec3f, gi: vec4f, gi_visibility: vec4f, gi_scal
  * probes), cached per-pixel across `seed_surface` and `native_environment`, and evaluated
  * with Geomerics/Sloan non-negative energy-conserving SH-L1 reconstruction (no ringing).
  */
-const NATIVE_GI_DIFFUSE_WGSL = /* wgsl */ `
+export const NATIVE_GI_DIFFUSE_WGSL = /* wgsl */ `
 @group(1) @binding(17) var native_gi_sh0: texture_2d<u32>;
 @group(1) @binding(18) var native_gi_sh1: texture_2d<u32>;
 @group(1) @binding(19) var native_gi_meta: texture_2d<f32>;
@@ -662,10 +681,23 @@ export function nativeSurfaceDescriptor(
     throw new Error("Native Surface requires its generated GeometryCompletion layout");
   }
   const cornerFields = completion ? [...completion[1]!.matchAll(/: GeometryCorners,/g)].length : 0;
+  const deferred = isDeferredLightingProfile(profile);
+  const deferredProfile = deferred
+    ? {
+        physicalSun: !!profile.physicalSun,
+        globalIllumination: !!profile.globalIllumination,
+        localLights: profile.localLights !== false,
+        localShadows: !!profile.localShadows && profile.localLights !== false,
+        localContactShadows: !!profile.localContactShadows && profile.localLights !== false,
+        ambientOcclusion: profile.ambientOcclusion ?? ("off" as const),
+        reflections: profile.reflections ?? ("off" as const)
+      }
+    : undefined;
   return {
     ...(profile.finalPixel && profile.physicalSun && !profile.unlit && !profile.forward && !profile.bootstrap
       ? { opaqueDirectional: { filter: profile.vsmFilter ?? "stable-pcf", clouds: !!profile.clouds } }
       : {}),
+    ...(deferredProfile ? { deferredLighting: deferredProfile } : {}),
     source,
     entryPoint: "main",
     workgroupSize: 64,
@@ -689,6 +721,7 @@ export function nativeSurfaceBindingGroups(
   profile: NativeSurfaceShaderProfile
 ): readonly (readonly GPUBindGroupLayoutEntry[])[] {
   const fusedSun = true;
+  const deferred = isDeferredLightingProfile(profile);
   const directionalProduct = !!profile.finalPixel && !!profile.physicalSun && !profile.forward && !profile.bootstrap;
   const localShadows = !!profile.localShadows && !!profile.finalPixel && !profile.unlit && profile.localLights !== false;
   const localContactShadows =
@@ -702,11 +735,15 @@ export function nativeSurfaceBindingGroups(
     read(2),
     read(4),
     texture(5, "uint"),
-    {
-      binding: 7,
-      visibility: COMPUTE,
-      storageTexture: { format: "rgba16float", access: "write-only" }
-    }
+    ...(deferred
+      ? [{ binding: OPAQUE_DEFERRED_SURFACE_BINDING, visibility: COMPUTE, buffer: { type: "storage" as const } }]
+      : [
+          {
+            binding: 7,
+            visibility: COMPUTE,
+            storageTexture: { format: "rgba16float" as const, access: "write-only" as const }
+          }
+        ])
   ];
   if (profile.reactive) {
     geometry.push({
@@ -725,10 +762,29 @@ export function nativeSurfaceBindingGroups(
   for (let binding = 11; binding < 15; binding++) {
     geometry.push(read(binding));
   }
-  if (isSssrProfile(profile.reflections)) {
+  if (!deferred && isSssrProfile(profile.reflections)) {
     geometry.push({ binding: 15, visibility: COMPUTE, buffer: { type: "storage" } });
   }
   const lighting: GPUBindGroupLayoutEntry[] = [];
+  if (deferred) {
+    lighting.push(uniform(4));
+    if (profile.physicalSun) {
+      lighting.push(...nativeSurfacePhysicalSunLayoutEntries());
+    }
+    lighting.push(...nativeSurfaceWeatherLayoutEntries());
+    lighting.push(...nativeCanopyVolumeLayoutEntries());
+    const material: GPUBindGroupLayoutEntry[] = [read(0), uniform(3), uniform(4)];
+    if (profile.virtualTextures) {
+      material.push({ binding: 1, visibility: COMPUTE, buffer: { type: "storage" } });
+    }
+    if (profile.compact) {
+      material.push(read(2));
+    }
+    if (profile.wind) {
+      material.push(...foliageWindConsumerLayoutEntries(5, 6, 7, COMPUTE));
+    }
+    return [geometry, lighting, material, materialLayout];
+  }
   if (!profile.unlit) {
     if (profile.localLights !== false) {
       lighting.push(
@@ -911,6 +967,88 @@ ${solar}
 `;
     }
     return { lighting: solarDeclarations, material: bootstrapMaterial };
+  }
+  if (isDeferredLightingProfile(profile)) {
+    const hasCoatNormal = program.outputs.coatNormalTS !== undefined;
+    const hasBaseNormal = program.outputs.normalTS !== undefined;
+    const deferredLighting = /* wgsl */ `
+${LIGHTING_BRDF_TYPES_WGSL}
+${
+  profile.physicalSun
+    ? `${atmosphereRuntimeWgsl().split("fn atmosphere_sqrt_safe")[0]}
+@group(1) @binding(12) var<uniform> native_physical_sun: PhysicalEnvironmentParameters;`
+    : ""
+}
+struct NativeShadingView {
+  width: u32,
+  height: u32,
+  frame_index: u32,
+  lighting_mode: u32,
+}
+@group(1) @binding(4) var<uniform> shading_view: NativeShadingView;
+${nativeSurfaceWeatherWgsl()}
+${nativeCanopyVolumeWgsl()}
+${OPAQUE_DEFERRED_PACK_WGSL}
+`;
+    const deferredMaterial = /* wgsl */ `
+  let base = max(${vector("baseColor", "vec3f(1.0)")}, vec3f(0.0));
+  let metallic = clamp(${scalar("metallic", "0.0")}, 0.0, 1.0);
+  var material: StandardMaterial;
+  material.diffuse = base * (1.0 - metallic);
+  material.roughness = clamp(${scalar("roughness", "1.0")}, 0.04, 1.0);
+  material.occlusion = clamp(${scalar("occlusion", "1.0")}, 0.0, 1.0);
+  let ior = max(${scalar("ior", "1.5")}, 1.0);
+  let f0 = (ior - 1.0) / (ior + 1.0);
+  material.specularF0 = mix(vec3f(f0 * f0), base, metallic) * clamp(${scalar("specularWeight", "1.0")}, 0.0, 1.0) * max(${vector("specularColor", "vec3f(1.0)")}, vec3f(0.0));
+  material.specularF90 = 1.0;
+  material.energyCompensation = vec3f(1.0);
+  material.emissive = ${vector("emissive", "vec3f(0.0)")};
+  material.translucency = ${vector("translucencyColor", "vec3f(0.0)")};
+  material.translucencyWeight = clamp(${scalar("translucencyWeight", "0.0")}, 0.0, 1.0);
+  material.subsurfacePower = clamp(${scalar("subsurfacePower", "12.0")}, 0.5, 64.0);
+  material.subsurfaceThickness = clamp(${scalar("subsurfaceThickness", "0.35")}, 0.0, 1.0);
+  material.coatFactor = clamp(${scalar("coatWeight", "0.0")}, 0.0, 1.0);
+  material.coatRoughness = clamp(${scalar("coatRoughness", "1.0")}, 0.04, 1.0);
+  material.coatNormal = ${hasCoatNormal ? `select(normal, native_safe_normal(basis * ${vector("coatNormalTS", "vec3f(0.0, 0.0, 1.0)")}, normal), ${scalar("coatNormalTSValidity", "1.0")} > 0.5)` : "normal"};
+  var mapped_normal = ${hasBaseNormal ? `select(normal, native_safe_normal(basis * ${vector("normalTS", "vec3f(0.0, 0.0, 1.0)")}, normal), ${scalar("normalTSValidity", "1.0")} > 0.5)` : "normal"};
+  var foliage_canopy = NativeCanopySample(1.0, 1.0, 0.0);
+  if ((resolved.flags & ${GPU_INSTANCE_FLAGS.WindAnimated | GPU_INSTANCE_FLAGS.AlphaTested | GPU_INSTANCE_FLAGS.DoubleSided | GPU_INSTANCE_FLAGS.HasImpostor}u) != 0u) {
+    let foliage_view_dir = native_safe_normal(settings.camera_position_exposure.xyz - position, normal);
+    let foliage_slot = work.instance_slot;
+    foliage_canopy = native_apply_foliage_optics(
+      &material,
+      position,
+      resolved.world_plane.xyz,
+      foliage_view_dir,
+      resolved.flags,
+      frame_instances[foliage_slot].source.geometry_record_index,
+      frame_instances[foliage_slot].source.current_affine_0,
+      frame_instances[foliage_slot].source.current_affine_1,
+      frame_instances[foliage_slot].source.current_affine_2
+    );
+  }
+  if (surface_weather.params.x > 1.0e-4 || surface_weather.params.y > 1.0e-4 || surface_weather.params.z > 1.0e-4) {
+    let weather_meters_per_world = ${profile.physicalSun ? "max(native_physical_sun.world_to_unit * 1000.0, 1.0e-4)" : "1.0"};
+    let weather_sun_dir = ${profile.physicalSun ? "normalize(native_physical_sun.sun_direction_world)" : "normalize(vec3f(0.35, 0.78, 0.52))"};
+    native_apply_surface_weather(
+      &material,
+      &mapped_normal,
+      normal,
+      position * weather_meters_per_world,
+      settings.camera_position_exposure.xyz * weather_meters_per_world,
+      weather_sun_dir,
+      resolved.flags,
+      metallic
+    );
+  }
+  var canopy_atten = 1.0;
+  if (foliage_canopy.valid > 0.5 && material.translucencyWeight > 0.01) {
+    canopy_atten = mix(0.32, 1.0, foliage_canopy.canopy_ao);
+  }
+  let base_radiance = select(vec3f(0.0), max(material.emissive, vec3f(0.0)), shading_view.lighting_mode == 0u || shading_view.lighting_mode == 8u);
+  deferred_surface_write(pixel, settings.dimensions.x, material, mapped_normal, normal, base_radiance, canopy_atten, deferred_seed_meta);
+`;
+    return { lighting: deferredLighting, material: deferredMaterial };
   }
   const reflections = isSssrProfile(profile.reflections);
   const gi = !!profile.finalPixel && !!profile.globalIllumination && !profile.bootstrap && !profile.unlit;
@@ -1361,10 +1499,11 @@ export function nativeSurfaceWgsl(
   if ((needs & ((1 << 5) | (1 << 6) | (1 << 8) | (1 << 11) | (1 << 12) | (1 << 14))) !== 0) {
     needs |= (1 << 5) | (1 << 7);
   }
-  const reflections = isSssrProfile(profile.reflections);
+  const deferred = isDeferredLightingProfile(profile);
+  const reflections = !deferred && isSssrProfile(profile.reflections);
   // Unlit and bootstrap shading return before the GI helpers are emitted
   // (nativeSurfaceShadingWgsl); they receive no GI, so no GI reactivity either.
-  const gi = !!profile.finalPixel && !!profile.globalIllumination && !profile.bootstrap && !profile.unlit;
+  const gi = !deferred && !!profile.finalPixel && !!profile.globalIllumination && !profile.bootstrap && !profile.unlit;
   const reactiveDeclaration = profile.finalPixel
     ? nativeTemporalSeedWgsl(0, 6, 8, 9)
     : nativeResponseWgsl(!!profile.reactive);
@@ -1380,7 +1519,7 @@ export function nativeSurfaceWgsl(
   const directEnabled = "shading_view.lighting_mode == 0u || shading_view.lighting_mode == 4u";
   // Debug sampling uses the existing invocation facts; no cross-pass mask.
   const vsmDebug =
-    costSlice === "G" && profile.physicalSun && !profile.unlit && (directionalProduct || !profile.bootstrap)
+    !deferred && costSlice === "G" && profile.physicalSun && !profile.unlit && (directionalProduct || !profile.bootstrap)
       ? directionalProduct ? /* wgsl */ `
   if (directional_product.a < 0.0) {
     output_radiance = eengine_linear_rec709_to_rec2020(directional_product.rgb);
@@ -1565,17 +1704,27 @@ ${normalDecl}${tangentDecl}${material}
         virtualTextureSampleWgsl(!!profile.diagnostic, fastSurfaceVt, false)
       )
     : program.source;
-  const denseUnassignedHdr = profile.compact
-    ? ""
-    : "if (settings.source.z != 0u) { textureStore(hdr, vec2i(pixel), vec4f(0.0, 0.0, 0.0, 1.0)); }";
+  const denseUnassignedHdr =
+    profile.compact || deferred
+      ? ""
+      : "if (settings.source.z != 0u) { textureStore(hdr, vec2i(pixel), vec4f(0.0, 0.0, 0.0, 1.0)); }";
+  const deferredSeedBlock =
+    deferred && profile.finalPixel
+      ? streamed && profile.wind
+        ? /* wgsl */ `let wind_previous_world = native_wind_previous_world(resolved, instance_source, interpolation.weights, resolved_position);
+    let deferred_cov_code = select(select(0u, 2u, (raster_flags & 1u) != 0u), 1u, (raster_flags & ${NATIVE_MATERIAL_HASHED_ALPHA_FLAG}u) != 0u);
+    deferred_seed_meta = seed_surface_with_previous_deferred_meta(pixel, resolved_position, wind_previous_world, settings.view_matrix, instance_source, work, entry, deferred_cov_code);`
+        : /* wgsl */ `let deferred_cov_code = select(select(0u, 2u, (raster_flags & 1u) != 0u), 1u, (raster_flags & ${NATIVE_MATERIAL_HASHED_ALPHA_FLAG}u) != 0u);
+    deferred_seed_meta = seed_surface_deferred_meta(pixel, resolved_position, settings.view_matrix, instance_source, work, entry, deferred_cov_code);`
+      : "";
   const source = /* wgsl */ `
 // Native cost slice: ${costSlice}
 ${profile.wind ? foliageWindConsumerWgsl(2, 5, 6, 7) : ""}
 ${streamed ? nativeSurfaceSetupWgsl({ wind: !!profile.wind, viewProjectionExpr: "settings.view_projection" }) : surfaceGeometryCompletionWgsl(needs)}
 ${(NATIVE_RESOLVED_POSITION_WGSL + NATIVE_RESOLVED_POSITION_WEIGHTED_WGSL).replaceAll("resolved: GeometryResolved", `resolved: ${streamed ? "NativeGeometrySetup" : "GeometryCompletion"}`)}
 ${lighting}
-${NATIVE_DIFFUSE_AO_WGSL}
-${LINEAR_REC709_TO_REC2020_WGSL}
+${deferred ? "" : NATIVE_DIFFUSE_AO_WGSL}
+${deferred ? "" : LINEAR_REC709_TO_REC2020_WGSL}
 ${profile.finalPixel ? FINAL_PIXEL_DIRECTORY_WGSL : NATIVE_MATERIAL_DIRECTORY_WGSL}
 struct NativeSurfaceSettings {
   source: vec4u,
@@ -1592,7 +1741,11 @@ struct NativeSurfaceSettings {
 @group(0) @binding(2) var<storage, read> source_heap: array<u32>;
 @group(0) @binding(4) var<storage, read> frame_instances: array<EEngineFrameInstanceRecord>;
 @group(0) @binding(5) var visibility: texture_2d<u32>;
-@group(0) @binding(7) var hdr: texture_storage_2d<rgba16float, write>;
+${
+  deferred
+    ? `@group(0) @binding(${OPAQUE_DEFERRED_SURFACE_BINDING}) var<storage, read_write> deferred_surface: array<vec4u>;`
+    : "@group(0) @binding(7) var hdr: texture_storage_2d<rgba16float, write>;"
+}
 ${
   reflections
     ? `@group(0) @binding(15) var<storage, read_write> reflection_receivers: array<u32>;
@@ -1618,7 +1771,7 @@ ${profile.diagnostic ? "var<private> native_surface_debug_rgb: vec3f;" : ""}
 ${evaluatorSource}
 ${streamed ? nativeSurfaceAttributeWgsl(centerGeometryKinds, geometryKinds) : nativeGeometryInputsWgsl(centerGeometryKinds, geometryKinds)}
 ${
-  fusedSun
+  fusedSun && !deferred
     ? `fn native_face_normal(value: vec3f, position: vec3f) -> vec3f {
   let face = native_safe_normal(value, vec3f(0.0, 0.0, 1.0));
   return select(face, -face, dot(face, settings.camera_position_exposure.xyz - position) < 0.0);
@@ -1740,14 +1893,21 @@ ${
   }
   let resolved_position = native_resolved_position_weighted(resolved, pixel, interpolation.weights);
   ${
-    streamed && profile.finalPixel && !gi
-      ? `{
+    deferred
+      ? `var deferred_seed_meta = 0u;
+  {
+    let instance_source = frame_instances[work.instance_slot].source;
+    ${deferredSeedBlock}
+  }`
+      : streamed && profile.finalPixel && !gi
+        ? `{
     let instance_source = frame_instances[work.instance_slot].source;
     ${seedSurfaceBlock}
   }`
-      : ""
+        : ""
   }
   ${
+    !deferred &&
     profile.physicalSun &&
     !profile.unlit &&
     !profile.bootstrap &&
@@ -1764,7 +1924,7 @@ ${
       : ""
   }
   ${
-    profile.finalPixel && !profile.unlit
+    !deferred && profile.finalPixel && !profile.unlit
       ? `final_pixel_receiver = pixel;
   `
       : ""
@@ -1779,7 +1939,10 @@ ${
     : ""
 }
 ${evaluation}
-  // P is the positive GPU exposure published by radiometry. An artistic lower
+${
+  deferred
+    ? ""
+    : /* wgsl */ `  // P is the positive GPU exposure published by radiometry. An artistic lower
   // floor here would disagree with Sky/Aerial and HDR metering above L=1800.
   let contribution = eengine_linear_rec709_to_rec2020(color) * settings.camera_position_exposure.w;
   var output_radiance = contribution;
@@ -1799,7 +1962,8 @@ ${vsmDebug}
       : "textureStore(hdr, vec2i(pixel), vec4f(output_radiance, 1.0));"
   }
   ${streamed ? (profile.finalPixel && gi ? `{\n    let instance_source = frame_instances[work.instance_slot].source;\n    ${seedSurfaceBlock}\n  }` : "") : seedSurfaceBlock}
-  ${reactiveWrite}
+  ${reactiveWrite}`
+}
 }
 `;
   return nativeSurfaceVtProbeWgsl(source, profile.vtProbe);

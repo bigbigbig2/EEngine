@@ -88,6 +88,48 @@ fn seed_surface(pixel: vec2u, position: vec3f, current_view: mat4x4f,
   entry: NativeMaterialDirectoryEntry, coverage_kind: f32, reactive: f32) {
   let previous_world = (eengine_instance_previous_from_current(instance) * vec4f(position, 1.0)).xyz;
   seed_surface_with_previous(pixel, position, previous_world, current_view, instance, work, entry, coverage_kind, reactive);
+}
+fn seed_store_deferred_meta(pixel: vec2u, clip: vec4f, expected_depth: f32, current_depth: f32,
+  identity: vec4u, motion_available: bool, coverage_code: u32) -> u32 {
+  let view = seed_view();
+  let uv = (vec2f(pixel) + vec2f(0.5)) / vec2f(view.control.xy);
+  let previous_uv = clip.xy / clip.w * vec2f(0.5, -0.5) + vec2f(0.5);
+  let motion = uv - previous_uv;
+  let valid = motion_available && view.control.z != 0u &&
+    all(abs(clip) < vec4f(3.402823466e38)) && clip.w > 1e-6 &&
+    clip.z >= 0.0 && clip.z <= clip.w && expected_depth > 0.0 && current_depth > 0.0 &&
+    seed_inside(previous_uv) && all(abs(motion) < vec2f(2.0));
+  let packed_seed = pack_temporal_seed(select(vec2f(0.0), motion, valid), expected_depth);
+  textureStore(temporal_seed, vec2i(pixel), vec4u(packed_seed, 0u, 0u));
+  textureStore(temporal_identity, vec2i(pixel), identity);
+  return select(0u, 1u, valid) | ((coverage_code & 3u) << 1u);
+}
+fn seed_surface_with_previous_deferred_meta(pixel: vec2u, position: vec3f, previous_world: vec3f, current_view: mat4x4f,
+  instance: EEngineInstanceRecord, work: EEngineResolvedGeometryWork,
+  entry: NativeMaterialDirectoryEntry, coverage_code: u32) -> u32 {
+  let view = seed_view();
+  let primary_motion = primary_surface_motion(position, previous_world, pixel, view.control.xy,
+    current_view, view.previous_view, view.previous_projection, eengine_instance_motion_valid(instance));
+  let clip = primary_motion.previous_clip;
+  var geometry_signature = seed_hash(2166136261u, instance.instance_lifetime_generation);
+  geometry_signature = seed_hash(geometry_signature, eengine_instance_geometry_generation(instance));
+  geometry_signature = seed_hash(geometry_signature, work.geometry_slot);
+  var material_signature = seed_hash(2166136261u, instance.material_handle);
+  material_signature = seed_hash(material_signature, instance.flags);
+  material_signature = seed_hash(material_signature, work.material_slot_or_range);
+  material_signature = seed_hash(material_signature, entry.signature);
+  material_signature = seed_hash(material_signature, entry.value_revision);
+  let identity = vec4u(work.instance_slot + 1u, geometry_signature,
+    material_signature, work.material_slot_or_range + 1u);
+  return seed_store_deferred_meta(pixel, clip, primary_motion.expected_depth,
+    primary_motion.current_depth, identity,
+    primary_motion.valid && entry.value_revision != 0u, coverage_code);
+}
+fn seed_surface_deferred_meta(pixel: vec2u, position: vec3f, current_view: mat4x4f,
+  instance: EEngineInstanceRecord, work: EEngineResolvedGeometryWork,
+  entry: NativeMaterialDirectoryEntry, coverage_code: u32) -> u32 {
+  let previous_world = (eengine_instance_previous_from_current(instance) * vec4f(position, 1.0)).xyz;
+  return seed_surface_with_previous_deferred_meta(pixel, position, previous_world, current_view, instance, work, entry, coverage_code);
 }`
     : ""
 }

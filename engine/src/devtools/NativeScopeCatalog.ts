@@ -718,6 +718,8 @@ export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
   { id: 334, owner: "BendScreenSpaceShadowsPass", name: "Foliage/bend screen-space shadows", domain: "gpu", role: "production" },
   { id: 335, owner: "GroundCoverPass", name: "Foliage/ground cover deferred shade", domain: "gpu", role: "production" },
   { id: 336, owner: "VsmAtlasRasterPass", name: "VSM/static-layer page-confined raster", domain: "gpu", role: "production" },
+  { id: 344, owner: "OpaqueDeferredLightingPass", name: "Opaque deferred/local lights & VSM", domain: "gpu", role: "production" },
+  { id: 345, owner: "OpaqueDeferredLightingPass", name: "Opaque deferred/GI & environment", domain: "gpu", role: "production" },
   { id: 291, owner: "Cloud", name: "Cloud/demand", domain: "gpu", role: "production" },
   {id:265,owner:"Fog",name:"Fog/source injection",domain:"gpu",role:"production"},
   {id:266,owner:"Fog",name:"Fog/media coefficients",domain:"gpu",role:"production"},
