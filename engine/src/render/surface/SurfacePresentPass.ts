@@ -244,11 +244,12 @@ fn apply_display_finish(display_rgb: vec3f, position_xy: vec2f, clamp_sdr: bool)
   }
 
   // Step 8: Spatially-anchored Blue-Noise Triangular-PDF Dithering (0 static buzz, 0 DC bias, deterministic).
+  // Preserve exact zero black channels so deep shadows/unlit regions never receive +1/255 salt noise.
   if (params.dither_scale > 0.0) {
     let dither_coord = vec2u(position_xy) & bn_mask;
     let dither_bn = textureLoad(blue_noise, vec2i(dither_coord), 0);
     let tpdf = dither_bn.r - dither_bn.g;
-    out += vec3f(tpdf * params.dither_scale);
+    out = select(vec3f(0.0), out + vec3f(tpdf * params.dither_scale), out > vec3f(0.0));
   }
 
   if (clamp_sdr) {

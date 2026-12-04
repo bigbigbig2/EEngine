@@ -89,8 +89,14 @@ export function offlineMaterialInputs(document) {
   if (process.env.EENGINE_EXPLICIT_TANGENTS !== "1") {
     for (let index = 0; index < usages.length; index++) {
       const geom = usages[index].geometry;
-      const normalUvBit = geom.normalUvSet === 1 ? 16 : 8;
-      if ((geom.attributeMask & 4) !== 0 && (geom.attributeMask & (normalUvBit | 8)) !== 0) {
+      // Runtime implicit tangent shaders select UV0 whenever bit 8 is present and fall back
+      // to UV1 only when UV0 is absent. Preserve explicit tangents when normal maps bind UV1
+      // on a mesh that also carries UV0 so tangent basis never derives from the wrong UV set.
+      const hasUv0 = (geom.attributeMask & 8) !== 0;
+      const hasUv1 = (geom.attributeMask & 16) !== 0;
+      const canUseImplicit =
+        (geom.normalUvSet !== 1 && hasUv0) || (geom.normalUvSet === 1 && !hasUv0 && hasUv1);
+      if ((geom.attributeMask & 4) !== 0 && canUseImplicit) {
         usages[index] = {
           ...usages[index],
           geometry: { ...geom, attributeMask: geom.attributeMask & ~4 }

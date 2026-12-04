@@ -236,7 +236,7 @@ export function validateImageTextureDirectory(directory: ImageTextureDirectory):
       if (plane.target === "r8") {
         const expectedDecoded = 144 * 144;
         if (
-          item.kind !== "exact" ||
+          (item.kind !== "exact" && item.kind !== "bc-page") ||
           !["raw", "zstd"].includes(item.codec) ||
           item.width !== 144 ||
           item.height !== 144 ||
@@ -256,6 +256,30 @@ export function validateImageTextureDirectory(directory: ImageTextureDirectory):
         }
         if (item.codec === "raw" && item.bytes !== item.decodedBytes) {
           throw new Error("Raw exact virtual page byte count mismatch");
+        }
+      } else if (item.kind === "bc-page") {
+        // Legacy pre-encoded 144x144 BC virtual pages (BC4=10368B, BC5/BC7=20736B) remain readable.
+        const expectedDecoded = plane.target === "bc4-r" ? 10368 : 20736;
+        if (
+          !["raw", "zstd"].includes(item.codec) ||
+          item.width !== 144 ||
+          item.height !== 144 ||
+          item.mip > tailFirst ||
+          item.decodedBytes !== expectedDecoded
+        ) {
+          throw new Error("Virtual BC page item encoded/decoded domain mismatch");
+        }
+        if (item.mip < tailFirst) {
+          checkedImageInteger(item.x, 0, width - 1);
+          checkedImageInteger(item.y, 0, height - 1);
+          if (item.x % 128 || item.y % 128) {
+            throw new Error("Virtual BC page must align to the 128-texel spatial grid");
+          }
+        } else if (item.x !== 0 || item.y !== 0) {
+          throw new Error("Virtual BC tail page origin must be zero");
+        }
+        if (item.codec === "raw" && item.bytes !== item.decodedBytes) {
+          throw new Error("Raw BC page byte count mismatch");
         }
       } else {
         if (
@@ -340,7 +364,18 @@ export function validateImageTextureDirectory(directory: ImageTextureDirectory):
       continue;
     }
     if (plane.mode === "virtual") {
-      const cellStride = plane.target === "r8" ? 128 : 512;
+      let planeItemKind: ImageTextureItem["kind"] | null = null;
+      for (const item of directory.items) {
+        if (item.plane !== planeIndex) {
+          continue;
+        }
+        if (planeItemKind === null) {
+          planeItemKind = item.kind;
+        } else if (item.kind !== planeItemKind) {
+          throw new Error("Virtual plane must not mix bc-page and super-tile image items");
+        }
+      }
+      const cellStride = plane.target === "r8" || planeItemKind === "bc-page" ? 128 : 512;
       for (let mip = 0; mip < directory.mipCount; mip++) {
         const items = domains.get(`${planeIndex}/${mip}`) ?? [];
         if (mip > tailFirst) {

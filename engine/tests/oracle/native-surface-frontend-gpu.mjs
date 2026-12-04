@@ -7,6 +7,7 @@ import { NATIVE_GEOMETRY_INPUTS_WGSL } from "../../.test-dist/shaders/native/nat
 import { surfaceGeometryCompletionWgsl } from "../../.test-dist/shaders/surface_geometry_completion.js";
 import { PRIMARY_SURFACE_POSITION_WGSL } from "../../.test-dist/shaders/native/native_resolved_position.js";
 import { GPU_FRAME_INSTANCE_STRIDE } from "../../.test-dist/gpu/GpuFrameInstanceAbi.js";
+import { RESIDENT_CLUSTER_OFFSETS, RESIDENT_CLUSTER_WORDS } from "../../.test-dist/gpu/ResidentClusterAbi.js";
 import { mat4 } from "/__gpu-oracle/vendor/gl-matrix/esm/index.js";
 
 export async function runNativeSurfaceFrontendGpu(device) {
@@ -39,7 +40,7 @@ fn main(@builtin(global_invocation_id) id:vec3u) {
   let instance = frame_instances[input.x];
   let decoded = eengine_visibility_key_decode(vec2u(input.x, 1u | (input.y << 24u)));
   let work = geometry_resolve_work(decoded, instance);
-  let setup = ${reference ? "geometry_complete_resolved" : "native_geometry_setup"}(decoded, work, instance);
+  let setup = ${reference ? "geometry_complete_resolved(decoded, work, instance)" : "native_geometry_setup_slot(decoded, work)"};
   let interpolation = winner_interpolate(setup.coefficients, vec2f(input.zw) + vec2f(0.5), vec2f(127.0, 65.0));
   ${
     reference
@@ -79,26 +80,37 @@ ${stores.join("\n")}
   };
   const storage = (size, data) =>
     buffer(size, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC, data);
-  const vertexWords = new Uint32Array(256),
-    vertexFloats = new Float32Array(vertexWords.buffer);
+  const vertexWords = new Uint32Array(256);
+  const vertexU16 = new Uint16Array(vertexWords.buffer);
   const positions = [
     [-0.7, -0.5, 0.2],
     [0.8, -0.4, 0.4],
     [-0.1, 0.9, -0.2]
   ];
-  for (let corner = 0; corner < 3; corner++)
-    for (let channel = 0; channel < 3; channel++)
-      vertexFloats[channel * 3 + corner] = positions[corner][channel];
-  vertexWords.set([0, 0x20001000, 0xefff1000], 9);
-  vertexWords.set([0x10001000, 0xefff2000, 0x1000efff], 12);
-  vertexWords.set([0x38003400, 0x3c003800, 0x34003c00], 15);
-  vertexWords.set([0x38003c00, 0x34003800, 0x3c003400], 18);
-  vertexWords.set([0xff203040, 0x8000ff60, 0x20ff8030], 21);
+  // Geometry ABI V5 SoA vertex layout (n=3, mask=63, tangentSignEncoding=1, stride=26):
+  // xy[0..11], normal[12..23], tangent[24..35], uv0[36..47], uv1[48..59], color[60..71], z[72..77], sign[78].
+  const positionStepLog2 = -12;
+  const positionScale = 2 ** -positionStepLog2;
+  const positionOrigin = -4096;
+  for (let corner = 0; corner < 3; corner++) {
+    vertexU16[corner * 2] = Math.round(positions[corner][0] * positionScale) - positionOrigin;
+    vertexU16[corner * 2 + 1] = Math.round(positions[corner][1] * positionScale) - positionOrigin;
+    vertexU16[36 + corner] = Math.round(positions[corner][2] * positionScale) - positionOrigin;
+  }
+  vertexWords.set([0, 0x20001000, 0xefff1000], 3);
+  vertexWords.set([0x10001000, 0xefff2000, 0x1000efff], 6);
+  vertexWords.set([0x38003400, 0x3c003800, 0x34003c00], 9);
+  vertexWords.set([0x38003c00, 0x34003800, 0x3c003400], 12);
+  vertexWords.set([0xff203040, 0x8000ff60, 0x20ff8030], 15);
+  new Uint8Array(vertexWords.buffer).set([2], 78);
   new Uint8Array(vertexWords.buffer).set([0, 1, 2, 0, 2, 1], 104);
-  new Uint8Array(vertexWords.buffer).set([2], 96);
-  const heap = new Uint32Array(40);
+  const heap = new Uint32Array(RESIDENT_CLUSTER_WORDS * 2);
   heap[0] = 2;
-  heap.set([0, 0, 104, 3 | (2 << 8), 60 | (1 << 6)], 20);
+  heap.set([0, 0, 104, 3 | (2 << 8), 63 | (1 << 6)], RESIDENT_CLUSTER_WORDS);
+  heap[RESIDENT_CLUSTER_WORDS + RESIDENT_CLUSTER_OFFSETS.positionOrigin] = positionOrigin >>> 0;
+  heap[RESIDENT_CLUSTER_WORDS + RESIDENT_CLUSTER_OFFSETS.positionOrigin + 1] = positionOrigin >>> 0;
+  heap[RESIDENT_CLUSTER_WORDS + RESIDENT_CLUSTER_OFFSETS.positionOrigin + 2] = positionOrigin >>> 0;
+  heap[RESIDENT_CLUSTER_WORDS + RESIDENT_CLUSTER_OFFSETS.positionStep] = positionStepLog2 >>> 0;
   const cross = (left, right) => [left[1]*right[2]-left[2]*right[1], left[2]*right[0]-left[0]*right[2], left[0]*right[1]-left[1]*right[0]];
   const dot = (left, right) => left.reduce((sum, value, axis) => sum+value*right[axis],0);
   const instances = new ArrayBuffer(GPU_FRAME_INSTANCE_STRIDE * 4),

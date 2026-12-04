@@ -248,7 +248,7 @@ ${
     profile.unlit
       ? ""
       : `
-  let basis = mat3x3f(tangent, cross(normal, tangent) * fragment.tangent.w, normal);
+  let basis = mat3x3f(tangent, cross(normal, tangent) * tangent_w, normal);
   let resolved_position = position;
     let resolved = NativeForwardReceiver(fragment.flags, vec4f(geometric, 0.0));
   var sun_visibility = 1.0;

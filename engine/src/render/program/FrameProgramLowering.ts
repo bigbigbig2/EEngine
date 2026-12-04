@@ -1690,9 +1690,11 @@ function compileSceneGraph(
                 return value.gpu_texture ?? value;
               })()
             : undefined;
+        const windEnabled = publication.rasterClasses.some((rc) => rc.wind === true);
         owners.surface.directional.encode(command.gpu_encoder, {
           filter: profile.filter,
           clouds: !!request.clouds,
+          windEnabled,
           settings,
           camera: frame.view.gpu_camera_state.buffer,
           geometry: nativeWinnerGeometry(frame.job.prepared.execution, frame.runtime),

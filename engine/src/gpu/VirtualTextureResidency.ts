@@ -603,12 +603,21 @@ export class VirtualTextureResidency {
     record.bootstrap = (async () => {
       await this.ready;
       const needsTranscoder = source.directory.planes.some(
-        (plane) => plane.mode === "virtual" && plane.target !== "r8" && !imagePlaneConstant(plane),
+        (plane, planeIndex) =>
+          plane.mode === "virtual" &&
+          plane.target !== "r8" &&
+          !imagePlaneConstant(plane) &&
+          source.directory.items.some((item) => item.plane === planeIndex && item.kind === "image"),
       );
       if (needsTranscoder) {
         this.transcoder ??= await this.graphics.prepareImageTranscoder();
         await this.transcoder.prepare(
-          source.directory.planes.filter((plane) => plane.mode === "virtual" && !imagePlaneConstant(plane)),
+          source.directory.planes.filter(
+            (plane, planeIndex) =>
+              plane.mode === "virtual" &&
+              !imagePlaneConstant(plane) &&
+              source.directory.items.some((item) => item.plane === planeIndex && item.kind === "image"),
+          ),
         );
       }
       const abort = new AbortController();
@@ -942,8 +951,8 @@ export class VirtualTextureResidency {
       bytes += layout.stagingBytes;
     }
     if (decodedOrder.length > 0 && this.transcoder) {
-      const maxDecodedSuperTiles = 6;
-      const maxDecodedPages = Math.min(maxPages - selected.length, 24);
+      const maxDecodedSuperTiles = 2;
+      const maxDecodedPages = Math.min(maxPages - selected.length, 16);
       let decodedTilesRecorded = 0;
       let superTilesRecorded = 0;
       for (const bitmap of decodedOrder) {

@@ -83,9 +83,9 @@ fn opaque_directional_plane(
   let a1 = frame_instances[slot].source.current_affine_1;
   let a2 = frame_instances[slot].source.current_affine_2;
   let transform = mat4x4f(
-    vec4f(a0.x, a1.x, a2.x, 0.0),
-    vec4f(a0.y, a1.y, a2.y, 0.0),
-    vec4f(a0.z, a1.z, a2.z, 0.0),
+    vec4f(a0.xyz, 0.0),
+    vec4f(a1.xyz, 0.0),
+    vec4f(a2.xyz, 0.0),
     vec4f(a0.w, a1.w, a2.w, 1.0)
   );
   resident_v5_bank = surface_cluster.bank;
@@ -141,15 +141,15 @@ fn main(
 ) {
   let pixel = id.xy;
   let in_bounds = all(pixel < view.dimensions.xy);
-  let direct = view.dimensions.w == 0u || view.dimensions.w == 4u;
-  let sun_active = native_physical_sun.solar_disabled == 0u &&
-    any(native_physical_sun.sun_irradiance > vec3f(0.0)) &&
-    native_physical_sun.sun_direction_world.y > -0.15;
-  let moon_active = native_physical_sun.moon_intensity > 0.0 &&
-    native_physical_sun.moon_direction_world.y > -0.15;
-  let need_directional = vsm_constants.identity.z != 0u || (direct && (sun_active || moon_active));
-  let need_vsm = vsm_constants.identity.z != 0u || vsm_constants.depth_range.w != 0.0;
-  let need_plane = need_directional && (need_vsm || ${clouds ? "(sun_active && cloud_parameters.control.x > 0.0)" : "false"});
+  let direct = (view.dimensions.w == 0u) | (view.dimensions.w == 4u);
+  let sun_active = (native_physical_sun.solar_disabled == 0u) &
+    any(native_physical_sun.sun_irradiance > vec3f(0.0)) &
+    (native_physical_sun.sun_direction_world.y > -0.15);
+  let moon_active = (native_physical_sun.moon_intensity > 0.0) &
+    (native_physical_sun.moon_direction_world.y > -0.15);
+  let need_directional_pre = (vsm_constants.identity.z != 0u) | (direct & (sun_active | moon_active));
+  let need_vsm = (vsm_constants.identity.z != 0u) | (vsm_constants.depth_range.w != 0.0);
+  let need_plane = need_directional_pre & (need_vsm | ${clouds ? "(sun_active & (cloud_parameters.control.x > 0.0))" : "false"});
   let frame_ok = geometry_frame.control.status == 0u;
   var raw_key = EENGINE_VISIBILITY_KEY_EMPTY;
   var tile_broadcast = false;
@@ -184,6 +184,16 @@ fn main(
   if (!in_bounds) {
     return;
   }
+  // Re-evaluate uniform directional gate with bitwise ops after workgroup barriers so
+  // Tint/DXC never corrupts a live short-circuit boolean across workgroupUniformLoad().
+  let need_directional =
+    (vsm_constants.identity.z != 0u) |
+    (((view.dimensions.w == 0u) | (view.dimensions.w == 4u)) &
+      (((native_physical_sun.solar_disabled == 0u) &
+        any(native_physical_sun.sun_irradiance > vec3f(0.0)) &
+        (native_physical_sun.sun_direction_world.y > -0.15)) |
+        ((native_physical_sun.moon_intensity > 0.0) &
+          (native_physical_sun.moon_direction_world.y > -0.15))));
   if (!need_directional) {
     textureStore(output, vec2i(pixel), vec4f(0.0, 0.0, 0.0, 1.0));
     return;

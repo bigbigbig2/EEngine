@@ -753,8 +753,13 @@ export class CookedAssetPreparation {
       if (!Number.isSafeInteger(id) || id < 0 || !snapshot.items[id]) {
         throw new RangeError("Image dependency ID is outside its directory");
       }
-      if (delivery && snapshot.items[id]!.kind !== "image" && snapshot.items[id]!.kind !== "exact") {
-        throw new Error("Independent page delivery requires immutable image or exact pages");
+      if (
+        delivery &&
+        snapshot.items[id]!.kind !== "image" &&
+        snapshot.items[id]!.kind !== "exact" &&
+        snapshot.items[id]!.kind !== "bc-page"
+      ) {
+        throw new Error("Independent page delivery requires immutable image, exact, or bc-page pages");
       }
     }
     // Cache identities belong to source registrations, not just identical recipes.
