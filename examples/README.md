@@ -53,7 +53,7 @@ Bistro 与 Dungeon 默认使用低率 SSSR 和 `Fast` XeGTAO。可在「光照�
 
 ## 共享加载界面
 
-共享加载界面采用极简黑白无边框排版（自动同步深色纯黑 / 浅色纯白极简主题），无发光卡片与冗余品牌装饰。中央 2px 细线进度条、轻字重百分比与底部克制的 7 阶段索引仅依据“已完成启动阶段 / 本次需要的启动阶段”真实事件推进，不是下载字节比例或剩余时间估计，绝不按计时器伪造进度。GPU 首张场景画面完成即表示启动就绪，进度到 100% 并平滑淡出，包括既有 bootstrap 快速首帧。完整材质、纹理、几何和阴影的后续细化继续由原渲染循环推进，`view-settled`、容量受限或后台编译均不得成为新增的全屏启动前置。百分比终点表示首帧启动完成，不表示全部资产驻留或画质收敛。GI / AO / SSSR 的历史收敛不由此宣称。
+共享加载界面采用极简黑白无边框排版（自动同步深色纯黑 / 浅色纯白极简主题），无发光卡片与冗余品牌装饰。顶部 2px 细线总进度条、轻字重百分比、启动期 60fps 真实耗时与下方 7 条并行泳道细线进度严格基于真实引擎事件（`initializeReadyAtMs`、`publicationBuildMs`、`nativeMaterialsMs`、`PipelineCompilationQueue` 实时编译数与 `firstSubmittedAtMs / firstCompletedAtMs`）连续推进，绝不按计时器伪造进度。GPU 首张场景画面完成即表示启动就绪，进度到 100% 并平滑淡出，包括既有 bootstrap 快速首帧；退场后立即销毁启动期计时动画，零常驻开销。完整材质、纹理、几何和阴影的后续细化继续由原渲染循环推进，`view-settled`、容量受限或后台编译均不得成为新增的全屏启动前置。百分比终点表示首帧启动完成，不表示全部资产驻留或画质收敛。GI / AO / SSSR 的历史收敛不由此宣称。
 
 示例在启动前创建 `ExampleLoadingScreen`，通过 `initialize`、`prepare` 和 `task(stage, detail, callback)` 记录真实操作。离线 `loadCookedScene` 复用已登记会话；Raw GLB 与 HDR 使用各自 Promise 边界。Loader 失败入口调用 `fail(error)`，释放调用 `cancel()`；失败后的清理保留错误界面，页面离开则解除计时器与监听。Forest 在选择模型前明确等待输入。UI 不增加 GPU submit/readback，不更改资源预算、效果设置或加载顺序。
 

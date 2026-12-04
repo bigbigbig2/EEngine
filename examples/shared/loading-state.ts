@@ -7,15 +7,38 @@ export const LOADING_STAGES = [
   ["frame", "生成首帧画面", "FIRST FRAME"],
   ["refinement", "细化当前视角", "REFINEMENT"]
 ] as const;
+
 export type LoadingStage = (typeof LOADING_STAGES)[number][0];
 export type StageStatus = "waiting" | "active" | "done" | "skipped";
 export type LoadingMode = "procedural" | "cooked" | "raw" | "selection";
+
+export type LoadingStartupMilestones = {
+  initializeReadyAtMs?: number | null;
+  publicationBuildMs?: number | null;
+  textureProductsMs?: number | null;
+  nativeMaterialsMs?: number | null;
+  firstPrepareReadyAtMs?: number | null;
+  firstSubmittedAtMs?: number | null;
+};
+
 export type LoadingObservation = {
   firstCompleted: boolean;
   fullMaterialCompleted: boolean;
   bootstrap: boolean;
-  pipelines?: { active: number; queued: number; completed: number; failed: number };
-  textures?: { activeBatches: number; cookedTasks: number; failure: string | null };
+  pipelines?: {
+    active: number;
+    queued: number;
+    completed: number;
+    failed: number;
+    activeLabel?: string | null;
+  };
+  textures?: {
+    activeBatches: number;
+    completedBatches?: number;
+    cookedTasks: number;
+    failure: string | null;
+  };
+  startup?: LoadingStartupMilestones | null;
   refinement?: {
     epoch: number;
     phase: string;
@@ -26,8 +49,24 @@ export type LoadingObservation = {
   } | null;
 };
 
-/** Real startup milestones. Percent is completed startup requirements, not an
- * estimate of download bytes, elapsed work or remaining time. */
+/**
+ * Startup stage weights summing to 100 on cooked/raw scenes.
+ * - `environment` = 14, `assets` = 14 -> exact 14% / 28% after first two milestones.
+ * - `pipelines` = 30 -> reflects real WebGPU shader compilation weight with continuous sub-progress.
+ * - `refinement` = 0 -> post-first-frame background convergence, never blocks startup completion.
+ */
+const STARTUP_STAGE_WEIGHTS: Record<LoadingStage, number> = {
+  environment: 14,
+  assets: 14,
+  geometry: 16,
+  materials: 16,
+  pipelines: 30,
+  frame: 10,
+  refinement: 0
+};
+
+/** Real startup milestones & parallel sub-stage progress.
+ * Every percentage point derives strictly from observed engine completion — never timers. */
 export class LoadingState {
   readonly stages = new Map<LoadingStage, StageStatus>(LOADING_STAGES.map(([id]) => [id, "waiting"]));
   readonly tasks = new Map<symbol, { stage: LoadingStage; detail: string }>();
@@ -42,11 +81,92 @@ export class LoadingState {
   current: LoadingStage = "environment";
   observation: LoadingObservation | null = null;
 
+  pipelineCompleted = 0;
+  pipelineActive = 0;
+  pipelineQueued = 0;
+  pipelinePeakTotal = 0;
+  pipelineLabel: string | null = null;
+  textureCooked = 0;
+  textureActiveBatches = 0;
+  frameSubmitted = false;
+
+  private maxObservedProgress = 0;
+
   get progress(): number {
     if (this.complete) return 100;
-    const required = [...this.stages].filter(([, status]) => status !== "skipped");
-    const finished = required.filter(([, status]) => status === "done").length;
-    return Math.min(99, Math.floor((finished / required.length) * 100));
+    let totalWeight = 0;
+    let earnedWeight = 0;
+    for (const [id, status] of this.stages) {
+      const weight = STARTUP_STAGE_WEIGHTS[id];
+      if (weight <= 0 || status === "skipped") continue;
+      totalWeight += weight;
+      if (status === "done") {
+        earnedWeight += weight;
+      } else if (status === "active") {
+        const frac = this.stageFraction(id);
+        if (frac !== null && frac > 0) {
+          earnedWeight += weight * Math.min(0.98, frac);
+        }
+      }
+    }
+    if (totalWeight <= 0) return 0;
+    const computed = Math.min(99, Math.floor((earnedWeight / totalWeight) * 100));
+    if (computed > this.maxObservedProgress) {
+      this.maxObservedProgress = computed;
+    }
+    return this.maxObservedProgress;
+  }
+
+  /** Real fractional progress in [0, 1] for a stage, or `null` when actively working without a known total. */
+  stageFraction(id: LoadingStage): number | null {
+    const status = this.stages.get(id);
+    if (status === "done") return 1;
+    if (status === "waiting" || status === "skipped") return 0;
+    if (id === "pipelines") {
+      const liveTotal = this.pipelineCompleted + this.pipelineActive + this.pipelineQueued;
+      const denom = Math.max(liveTotal, this.pipelinePeakTotal);
+      if (denom > 0) return Math.min(0.98, this.pipelineCompleted / denom);
+      return null;
+    }
+    if (id === "frame") {
+      return this.frameSubmitted ? 0.6 : null;
+    }
+    return null;
+  }
+
+  /** Concise truthful per-lane status string for parallel swimlanes. */
+  stageMeta(id: LoadingStage): string {
+    const status = this.stages.get(id);
+    if (id === "refinement" && !this.complete) return "首帧后";
+    if (status === "skipped") return "跳过";
+    if (status === "done") return "完成";
+    if (status === "waiting") {
+      if (id === "pipelines" && this.pipelineCompleted > 0) {
+        return `已预热 ${this.pipelineCompleted}`;
+      }
+      return "等待";
+    }
+    if (id === "pipelines") {
+      const total = Math.max(this.pipelineCompleted + this.pipelineActive + this.pipelineQueued, this.pipelinePeakTotal);
+      return total > 0 ? `${this.pipelineCompleted} / ${total}` : "编译中";
+    }
+    if (id === "materials" && (this.textureCooked > 0 || this.textureActiveBatches > 0)) {
+      return this.textureActiveBatches > 0
+        ? `${this.textureCooked} 项 · ${this.textureActiveBatches} 批`
+        : `${this.textureCooked} 项`;
+    }
+    if (id === "frame") {
+      return this.frameSubmitted ? "GPU 渲染中" : "提交首帧";
+    }
+    return "进行中";
+  }
+
+  get activeStages(): LoadingStage[] {
+    const active: LoadingStage[] = [];
+    for (const [id, status] of this.stages) {
+      if (status === "active") active.push(id);
+    }
+    return active;
   }
 
   get completedStages(): number {
@@ -82,8 +202,9 @@ export class LoadingState {
     const task = this.tasks.get(token);
     if (!task || this.error || this.cancelled) return;
     this.tasks.delete(token);
-    if (![...this.tasks.values()].some((other) => other.stage === task.stage))
+    if (![...this.tasks.values()].some((other) => other.stage === task.stage)) {
       this.stages.set(task.stage, "done");
+    }
   }
 
   fail(error: unknown): void {
@@ -114,26 +235,63 @@ export class LoadingState {
       this.cancel();
       return;
     }
+
+    const startup = value.startup ?? null;
+    if (value.pipelines) {
+      this.pipelineCompleted = value.pipelines.completed;
+      this.pipelineActive = value.pipelines.active;
+      this.pipelineQueued = value.pipelines.queued;
+      this.pipelineLabel = value.pipelines.activeLabel ?? null;
+      const total = value.pipelines.completed + value.pipelines.active + value.pipelines.queued;
+      if (total > this.pipelinePeakTotal) this.pipelinePeakTotal = total;
+    }
+    if (value.textures) {
+      this.textureCooked = value.textures.cookedTasks;
+      this.textureActiveBatches = value.textures.activeBatches;
+    }
+    if (startup?.firstSubmittedAtMs != null) {
+      this.frameSubmitted = true;
+    }
+
     const compiling = Boolean(value.pipelines && value.pipelines.active + value.pipelines.queued > 0);
     const texturing = Boolean(value.textures?.activeBatches);
-    if (compiling) this.stages.set("pipelines", "active");
-    if (texturing) this.stages.set("materials", "active");
 
-    // Only completed scene work opens the curtain. Submission counters, empty
-    // queues, prepare() return and RAF ticks cannot satisfy this condition.
+    // Promote real completed engine sub-milestones even while an outer `prepare()` promise is still awaiting pipelines.
+    if (startup?.initializeReadyAtMs != null && !this.hasPendingTask("environment")) {
+      this.stages.set("environment", "done");
+    }
+    if (startup?.publicationBuildMs != null) {
+      this.stages.set("geometry", "done");
+    }
+    if (texturing) {
+      this.stages.set("materials", "active");
+    } else if (startup?.nativeMaterialsMs != null) {
+      this.stages.set("materials", "done");
+    }
+    if (compiling) {
+      this.stages.set("pipelines", "active");
+    } else if (
+      startup?.firstPrepareReadyAtMs != null ||
+      (value.pipelines && value.pipelines.completed > 0 && startup?.nativeMaterialsMs != null)
+    ) {
+      this.stages.set("pipelines", "done");
+    } else if (this.stages.get("pipelines") === "active") {
+      // Initial device-only pipeline batch finished while still awaiting scene assets/geometry.
+      this.stages.set("pipelines", "waiting");
+    }
+
+    // Only completed scene work opens the curtain.
     if (value.firstCompleted) {
       this.revealed = true;
-      // Fast startup ends at the first completed scene frame, including the
-      // deliberate bootstrap material path. View convergence is background
-      // work and must never become a new startup admission requirement.
       this.complete = true;
       this.stages.set("frame", "done");
-      // A completed frame proves its actual scene dependencies were consumed;
-      // it does not prove every source model or every texture mip is resident.
-      if (![...this.tasks.values()].some((task) => task.stage === "geometry"))
+      if (!this.hasPendingTask("geometry") || startup?.publicationBuildMs != null) {
         this.stages.set("geometry", "done");
+      }
       if (!compiling) this.stages.set("pipelines", "done");
-      if (value.fullMaterialCompleted && !texturing) this.stages.set("materials", "done");
+      if ((value.fullMaterialCompleted || startup?.nativeMaterialsMs != null) && !texturing) {
+        this.stages.set("materials", "done");
+      }
       this.current = "refinement";
       if (value.bootstrap) {
         this.detail = "正在准备完整材质";
@@ -159,20 +317,38 @@ export class LoadingState {
       this.count = "";
       return;
     }
+
     if (texturing) {
       this.current = "materials";
-      this.detail = "正在准备当前场景的纹理产品";
-      this.count = `已完成 ${value.textures!.cookedTasks} 项 · ${value.textures!.activeBatches} 批进行中`;
+      this.detail = "正在解码并准备材质纹理";
+      this.count = `纹理已完成 ${value.textures!.cookedTasks} 项 · ${value.textures!.activeBatches} 批进行中`;
     } else if (compiling) {
       this.current = "pipelines";
-      this.detail = "正在编译实际场景与效果所需管线";
-      this.count = `已完成 ${value.pipelines!.completed} 项 · ${value.pipelines!.active} 项进行中 · ${value.pipelines!.queued} 项排队`;
+      const labelSuffix = this.pipelineLabel ? ` · ${this.pipelineLabel}` : "";
+      this.detail = `正在并发编译渲染管线${labelSuffix}`;
+      const total = Math.max(
+        value.pipelines!.completed + value.pipelines!.active + value.pipelines!.queued,
+        this.pipelinePeakTotal
+      );
+      this.count = `着色器管线 ${value.pipelines!.completed} / ${total} · ${value.pipelines!.active} 项并行编译 · ${value.pipelines!.queued} 项排队`;
+    } else if (this.frameSubmitted || startup?.firstPrepareReadyAtMs != null) {
+      this.current = "frame";
+      this.stages.set("frame", "active");
+      this.detail = this.frameSubmitted ? "首帧已提交 GPU，等待渲染完成" : "管线已就绪，正在生成首帧画面";
+      this.count = "";
     } else {
-      const task = [...this.tasks.values()].at(-1);
+      const task = [...this.tasks.values()].find((t) => this.stages.get(t.stage) !== "done");
       this.current = task?.stage ?? "frame";
       this.detail = task?.detail ?? "等待第一张场景画面完成";
       if (!task) this.stages.set("frame", "active");
       this.count = "";
     }
+  }
+
+  private hasPendingTask(stage: LoadingStage): boolean {
+    for (const task of this.tasks.values()) {
+      if (task.stage === stage) return true;
+    }
+    return false;
   }
 }

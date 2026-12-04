@@ -117,3 +117,68 @@ test("progress follows real work and first completion releases startup without w
   assert.equal(state.complete, true);
   assert.equal(state.progress, 100);
 });
+
+test("real engine startup milestones and parallel pipeline compilation advance progress continuously and monotonically", () => {
+  const state = new LoadingState("procedural");
+  const env = state.begin("environment", "初始化");
+  state.finish(env);
+  const afterEnv = state.progress;
+  assert.equal(afterEnv, 16);
+
+  // Outer prepare() starts geometry while pipelines compile in parallel.
+  state.begin("geometry", "准备场景");
+  state.observe(
+    frame({
+      pipelines: { active: 4, queued: 16, completed: 4, failed: 0, activeLabel: "FSR3/Accumulate" },
+      startup: { initializeReadyAtMs: 50 }
+    })
+  );
+  const p1 = state.progress;
+  assert.ok(p1 > afterEnv && p1 < 50, `expected pipeline sub-progress > ${afterEnv}, got ${p1}`);
+  assert.equal(state.stageMeta("pipelines"), "4 / 24");
+
+  // Geometry build & materials finish inside prepare() while pipelines continue compiling.
+  state.observe(
+    frame({
+      pipelines: { active: 4, queued: 40, completed: 20, failed: 0, activeLabel: "VSM/AtlasRaster" },
+      startup: { initializeReadyAtMs: 50, publicationBuildMs: 80, nativeMaterialsMs: 120 }
+    })
+  );
+  assert.equal(state.stages.get("geometry"), "done");
+  assert.equal(state.stages.get("materials"), "done");
+  const p2 = state.progress;
+  assert.ok(p2 > p1 && p2 < 90, `expected milestone advance > ${p1}, got ${p2}`);
+
+  // More pipelines finish -> progress keeps rising monotonically.
+  state.observe(
+    frame({
+      pipelines: { active: 2, queued: 6, completed: 56, failed: 0, activeLabel: "Clouds/Raymarch" },
+      startup: { initializeReadyAtMs: 50, publicationBuildMs: 80, nativeMaterialsMs: 120 }
+    })
+  );
+  const p3 = state.progress;
+  assert.ok(p3 > p2 && p3 < 95, `expected continuous pipeline advance > ${p2}, got ${p3}`);
+
+  // Pipelines complete & frame submitted to GPU.
+  state.observe(
+    frame({
+      pipelines: { active: 0, queued: 0, completed: 64, failed: 0 },
+      startup: {
+        initializeReadyAtMs: 50,
+        publicationBuildMs: 80,
+        nativeMaterialsMs: 120,
+        firstPrepareReadyAtMs: 900,
+        firstSubmittedAtMs: 920
+      }
+    })
+  );
+  assert.equal(state.stages.get("pipelines"), "done");
+  assert.equal(state.stages.get("frame"), "active");
+  const p4 = state.progress;
+  assert.ok(p4 > p3 && p4 < 100, `expected submitted frame advance > ${p3}, got ${p4}`);
+
+  // GPU completes frame 1 -> 100%.
+  state.observe(frame({ firstCompleted: true, fullMaterialCompleted: true }));
+  assert.equal(state.progress, 100);
+  assert.equal(state.complete, true);
+});

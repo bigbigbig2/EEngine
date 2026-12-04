@@ -4,14 +4,14 @@ import "./loading-screen.css";
 
 const THEME_STORAGE_KEY = "eengine-panel-theme";
 
-const STAGE_SHORT_LABELS: Record<LoadingStage, string> = {
-  environment: "环境",
-  assets: "资源",
-  geometry: "几何",
-  materials: "材质",
-  pipelines: "管线",
-  frame: "首帧",
-  refinement: "细化"
+const STAGE_LANE_LABELS: Record<LoadingStage, string> = {
+  environment: "运行环境",
+  assets: "场景资源",
+  geometry: "几何构建",
+  materials: "材质纹理",
+  pipelines: "着色器管线",
+  frame: "首帧合成",
+  refinement: "后台细化"
 };
 
 function readInitialTheme(): "smoked" | "alabaster" {
@@ -26,13 +26,20 @@ function readInitialTheme(): "smoked" | "alabaster" {
   return "smoked";
 }
 
+type StageRowDom = {
+  root: HTMLElement;
+  bar: HTMLElement;
+  meta: HTMLElement;
+};
+
 const sessions = new WeakMap<Renderer, ExampleLoadingScreen>();
 export function loadingFor(renderer: Renderer): ExampleLoadingScreen | undefined {
   return sessions.get(renderer);
 }
 
 /** Browser-owned presentation. Does not change Renderer configuration or submit
- * GPU work. One visible-only 250ms startup observer; 1s after startup completion. */
+ * GPU work. Runs a lightweight rAF clock + 60ms evidence sampler strictly during
+ * the startup curtain, cancelling immediately on reveal; 1s passive observer afterwards. */
 export class ExampleLoadingScreen {
   state: LoadingState;
   private readonly root: HTMLElement;
@@ -43,12 +50,14 @@ export class ExampleLoadingScreen {
   private readonly detail: HTMLElement;
   private readonly count: HTMLElement;
   private readonly clock: HTMLElement;
-  private readonly stages: HTMLElement[];
+  private readonly stages: StageRowDom[];
   private readonly life = new AbortController();
   private started = performance.now();
   private renderer: Renderer | undefined;
   private initialized = false;
   private timer: ReturnType<typeof setTimeout> | undefined;
+  private rafId = 0;
+  private lastSampleMs = 0;
   private stopped = false;
   private entered = false;
   private revealTimer: ReturnType<typeof setTimeout> | undefined;
@@ -88,7 +97,7 @@ export class ExampleLoadingScreen {
         </div>
         <span class="els-clock"></span>
       </div>
-      <div class="els-stages" aria-label="启动阶段"></div>
+      <div class="els-stages" aria-label="启动阶段与并行进度"></div>
       <div class="els-actions">
         <button class="els-choose" type="button" hidden>选择 GLB 模型</button>
         <button class="els-retry" type="button" hidden>重新加载示例</button>
@@ -111,6 +120,7 @@ export class ExampleLoadingScreen {
       () => {
         this.entered = true;
         this.paint();
+        this.schedule();
       },
       { signal: this.life.signal }
     );
@@ -126,13 +136,20 @@ export class ExampleLoadingScreen {
       const num = document.createElement("span");
       num.className = "els-stage-num";
       num.textContent = String(idx + 1).padStart(2, "0");
-      const text = document.createElement("span");
-      text.className = "els-stage-label";
-      text.textContent = STAGE_SHORT_LABELS[id];
-      item.append(num, text);
+      const label = document.createElement("span");
+      label.className = "els-stage-label";
+      label.textContent = STAGE_LANE_LABELS[id];
+      const rail = document.createElement("div");
+      rail.className = "els-stage-rail";
+      const bar = document.createElement("span");
+      bar.className = "els-stage-bar";
+      rail.append(bar);
+      const meta = document.createElement("span");
+      meta.className = "els-stage-meta";
+      item.append(num, label, rail, meta);
       item.title = `${fullName} · 等待真实任务`;
       stagesHost.append(item);
-      return item;
+      return { root: item, bar, meta };
     });
 
     window.addEventListener(
@@ -186,9 +203,13 @@ export class ExampleLoadingScreen {
     const token = this.state.begin(stage, detail);
     this.selection.hidden = true;
     this.paint();
+    this.schedule();
     try {
       const value = await run();
-      if (generation === this.generation) this.state.finish(token);
+      if (generation === this.generation) {
+        this.state.finish(token);
+        this.paint();
+      }
       return value;
     } catch (error) {
       if (generation === this.generation) this.fail(error);
@@ -201,7 +222,10 @@ export class ExampleLoadingScreen {
   async initialize(renderer: Renderer, options: RendererInitializeOptions): Promise<void> {
     this.bind(renderer);
     await this.task("environment", "协商 WebGPU 能力并初始化运行时", () => renderer.initialize(options));
-    if (!this.stopped && this.renderer === renderer) this.initialized = true;
+    if (!this.stopped && this.renderer === renderer) {
+      this.initialized = true;
+      this.tick();
+    }
   }
 
   prepare(renderer: Renderer, scene: Scene): Promise<void> {
@@ -241,21 +265,62 @@ export class ExampleLoadingScreen {
     if (!this.state.error) this.dispose();
   }
 
-  private schedule(): void {
+  private stopLoops(): void {
     if (this.timer !== undefined) clearTimeout(this.timer);
     this.timer = undefined;
+    if (this.rafId) cancelAnimationFrame(this.rafId);
+    this.rafId = 0;
+  }
+
+  private schedule(): void {
+    this.stopLoops();
     if (this.stopped || this.state.error || document.hidden || this.state.waitingForInput) return;
-    this.timer = setTimeout(
-      () => {
-        try {
-          this.tick();
-        } catch (error) {
-          this.fail(error);
+
+    // During startup curtain: smooth 60fps clock + 60ms real engine evidence sampling.
+    if (!this.state.complete && !this.entered) {
+      this.lastSampleMs = performance.now();
+      const step = (now: number) => {
+        this.rafId = 0;
+        if (
+          this.stopped ||
+          this.state.error ||
+          document.hidden ||
+          this.state.waitingForInput ||
+          this.state.complete ||
+          this.entered
+        ) {
+          this.schedule();
+          return;
         }
-        this.schedule();
-      },
-      this.state.complete || this.entered ? 1000 : 250
-    );
+        this.clock.textContent = `${((now - this.started) / 1000).toFixed(2)}s`;
+        if (now - this.lastSampleMs >= 60) {
+          this.lastSampleMs = now;
+          try {
+            this.tick();
+          } catch (error) {
+            this.fail(error);
+            return;
+          }
+        }
+        if (!this.state.complete && !this.entered && !this.state.error && !this.stopped) {
+          this.rafId = requestAnimationFrame(step);
+        } else {
+          this.schedule();
+        }
+      };
+      this.rafId = requestAnimationFrame(step);
+      return;
+    }
+
+    // After first frame reveal: zero rAF; passive 1s observer only.
+    this.timer = setTimeout(() => {
+      try {
+        this.tick();
+      } catch (error) {
+        this.fail(error);
+      }
+      this.schedule();
+    }, 1000);
   }
 
   private tick(): void {
@@ -280,6 +345,16 @@ export class ExampleLoadingScreen {
         bootstrap: scene ? renderer.sceneUsesBootstrapShading(scene) : false,
         pipelines: startup?.pipelines,
         textures: this.state.complete || this.entered ? undefined : renderer.texturePreparationEvidence(),
+        startup: startup
+          ? {
+              initializeReadyAtMs: startup.initializeReadyAtMs,
+              publicationBuildMs: startup.publicationBuildMs,
+              textureProductsMs: startup.textureProductsMs,
+              nativeMaterialsMs: startup.nativeMaterialsMs,
+              firstPrepareReadyAtMs: startup.firstPrepareReadyAtMs,
+              firstSubmittedAtMs: startup.firstSubmittedAtMs
+            }
+          : null,
         refinement
       });
     }
@@ -290,22 +365,29 @@ export class ExampleLoadingScreen {
     if (this.stopped) return;
     const { state } = this;
     const index = LOADING_STAGES.findIndex(([id]) => id === state.current);
+    const activeLanes = state.activeStages.filter((id) => id !== "refinement");
     const text = state.error
       ? "加载失败"
       : state.waitingForInput
         ? "等待选择模型"
         : LOADING_STAGES[index]![1];
     this.title.textContent = text;
-    this.indexEl.textContent = `${String(index + 1).padStart(2, "0")} / 07`;
+    const parallelTag =
+      !state.error && !state.complete && activeLanes.length >= 2
+        ? ` · ${activeLanes.length} 项并行`
+        : "";
+    this.indexEl.textContent = `${String(index + 1).padStart(2, "0")} / 07${parallelTag}`;
     if (this.detail.textContent !== state.detail) this.detail.textContent = state.detail;
     this.count.textContent = state.complete
       ? "首帧已就绪 · 后续细化继续在后台进行"
-      : state.count || `已完成 ${state.completedStages} / ${state.requiredStages} 项启动任务`;
-    this.percentEl.textContent = `${state.progress}%`;
-    this.root.style.setProperty("--els-progress", `${state.progress}%`);
+      : state.count || `已完成 ${state.completedStages} / ${state.requiredStages} 项阶段`;
+
+    const pct = state.progress;
+    this.percentEl.textContent = `${pct}%`;
+    this.root.style.setProperty("--els-progress", `${pct}%`);
     this.clock.textContent = state.waitingForInput
       ? "等待输入"
-      : `${((performance.now() - this.started) / 1000).toFixed(1)}s`;
+      : `${((performance.now() - this.started) / 1000).toFixed(2)}s`;
 
     const isWorking = !state.complete && !state.error && !state.waitingForInput;
     this.trackEl.classList.toggle("is-working", isWorking);
@@ -321,7 +403,7 @@ export class ExampleLoadingScreen {
           if (this.root.contains(document.activeElement))
             document.querySelector<HTMLCanvasElement>("#viewport")?.focus({ preventScroll: true });
         }
-      }, 220);
+      }, 240);
     }
     if (state.error) {
       const firstFailure = this.root.dataset.mode !== "failed";
@@ -341,25 +423,38 @@ export class ExampleLoadingScreen {
     this.trackEl.setAttribute("aria-label", "实际启动任务完成进度");
     this.trackEl.setAttribute("aria-valuemin", "0");
     this.trackEl.setAttribute("aria-valuemax", "100");
-    this.trackEl.setAttribute("aria-valuenow", String(state.progress));
+    this.trackEl.setAttribute("aria-valuenow", String(pct));
     this.trackEl.setAttribute(
       "aria-valuetext",
       state.complete
         ? "首帧启动完成，100%；后续细化继续在后台进行"
-        : `启动任务 ${state.completedStages} / ${state.requiredStages} 项完成，${state.progress}%`
+        : `启动任务 ${state.completedStages} / ${state.requiredStages} 项完成，${pct}%`
     );
 
-    this.stages.forEach((element, idx) => {
+    this.stages.forEach((row, idx) => {
       const [id, fullName] = LOADING_STAGES[idx]!;
-      const status = state.stages.get(id);
-      element.dataset.state = status;
-      element.title =
+      const status = state.stages.get(id)!;
+      const frac = state.stageFraction(id);
+      row.root.dataset.state = status;
+      row.root.dataset.indeterminate = status === "active" && frac === null ? "true" : "false";
+      if (status === "done") {
+        row.bar.style.width = "100%";
+      } else if (status === "active" && frac !== null) {
+        row.bar.style.width = `${Math.max(4, Math.round(frac * 100))}%`;
+      } else if (status === "active") {
+        row.bar.style.width = "";
+      } else {
+        row.bar.style.width = "0%";
+      }
+      const metaText = state.stageMeta(id);
+      if (row.meta.textContent !== metaText) row.meta.textContent = metaText;
+      row.root.title =
         status === "skipped"
           ? `${fullName} · 本次无需该任务`
           : status === "done"
             ? `${fullName} · 本阶段已完成`
             : status === "active"
-              ? `${fullName} · 正在处理`
+              ? `${fullName} · 正在处理（可并行）`
               : `${fullName} · 等待`;
     });
 
@@ -376,7 +471,7 @@ export class ExampleLoadingScreen {
     this.stopped = true;
     this.state.cancel();
     this.life.abort();
-    if (this.timer !== undefined) clearTimeout(this.timer);
+    this.stopLoops();
     if (this.revealTimer !== undefined) clearTimeout(this.revealTimer);
     if (this.renderer) sessions.delete(this.renderer);
     this.root.remove();
