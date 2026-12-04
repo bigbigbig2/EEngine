@@ -192,33 +192,6 @@ export const PANEL = {
       ]
     },
     {
-      title: "渲染效果 / 后处理 · 屏幕空间雨水镜头水滴与结霜",
-      expanded: false,
-      controls: [
-        {
-          key: "pp-weather-preset",
-          label: "动态天气联动",
-          kind: "select",
-          choices: [
-            { value: "none", label: "关闭天气联动" },
-            { value: "lightRain", label: "巴黎细雨（雨滴 + 湿地面 + 镜头水珠）" },
-            { value: "storm", label: "雷暴大雨（暴雨 + 镜头水珠凝雾）" },
-            { value: "snowfall", label: "冬夜飘雪（降雪 + 镜头冰晶结霜）" },
-            { value: "blizzard", label: "暴风雪（强雪 + 厚镜头结霜）" }
-          ],
-          value: "none"
-        },
-        { key: "pp-lens-weather", label: "镜头水滴 / 雾气 / 结霜", kind: "boolean", value: false },
-        { key: "pp-lw-link", label: "自动联动天气降水", kind: "boolean", value: true },
-        { key: "pp-lw-rain", label: "镜头雨滴强度", kind: "number", min: 0, max: 1, step: 0.02, value: 0 },
-        { key: "pp-lw-fog", label: "镜头水汽凝雾", kind: "number", min: 0, max: 1, step: 0.02, value: 0 },
-        { key: "pp-lw-frost", label: "镜头边缘冰晶结霜", kind: "number", min: 0, max: 1, step: 0.02, value: 0 },
-        { key: "pp-lw-scale", label: "水滴尺寸倍率", kind: "number", min: 0.5, max: 2.0, step: 0.05, value: 1.0 },
-        { key: "pp-lw-refract", label: "水珠折射强度", kind: "number", min: 0, max: 2.0, step: 0.05, value: 1.0 },
-        { key: "pp-lw-speed", label: "重力滑落速度", kind: "number", min: 0.25, max: 3.0, step: 0.05, value: 1.0 }
-      ]
-    },
-    {
       title: "VSM",
       expanded: false,
       controls: [

@@ -82,24 +82,19 @@ export {
   DEFAULT_COLOR_GRADING_SETTINGS,
   DEFAULT_DEPTH_OF_FIELD_SETTINGS,
   DEFAULT_FILM_FINISH_SETTINGS,
-  DEFAULT_LENS_WEATHER_SETTINGS,
   DEFAULT_LOCAL_EXPOSURE_SETTINGS,
   DEFAULT_MOTION_BLUR_SETTINGS,
   DEFAULT_POST_PROCESS_SETTINGS,
   PostProcessState,
   getPostProcessPreset,
-  normalizePostProcessSettings,
-  resolveEffectiveLensWeather
+  normalizePostProcessSettings
 } from "./render/post/PostProcessSettings.js";
 export type {
   BloomCompositeMode,
   BloomSettings,
   ColorGradingSettings,
   DepthOfFieldSettings,
-  EffectiveLensWeather,
   FilmFinishSettings,
-  LensWeatherExternalState,
-  LensWeatherSettings,
   LocalExposureSettings,
   LutApplicationSpace,
   MotionBlurSettings,

@@ -2816,8 +2816,7 @@ function compileSceneGraph(
             frameIndex: bindings.postProcessFrameIndex ?? 0,
             localExposure: post?.localExposure,
             localExposureLogMin: LOCAL_EXPOSURE_LOG_MIN,
-            localExposureLogSpan: LOCAL_EXPOSURE_LOG_SPAN,
-            lensWeather: bindings.effectiveLensWeather
+            localExposureLogSpan: LOCAL_EXPOSURE_LOG_SPAN
           };
         })
       }

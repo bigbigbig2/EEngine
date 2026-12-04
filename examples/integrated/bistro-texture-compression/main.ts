@@ -2027,72 +2027,6 @@ if (query.has("mbRadius")) {
     scene.postProcess.set({ motionBlur: { maxBlurRadiusPx: v } });
   }
 }
-if (query.has("lensWeather")) {
-  scene.postProcess.set({
-    lensWeather: { enabled: query.get("lensWeather") === "1" }
-  });
-}
-if (query.has("lwLink")) {
-  scene.postProcess.set({
-    lensWeather: { linkToWeather: query.get("lwLink") !== "0" }
-  });
-}
-if (query.has("lwRain")) {
-  const v = Number(query.get("lwRain"));
-  if (Number.isFinite(v)) {
-    scene.postProcess.set({ lensWeather: { enabled: true, rainIntensity: v } });
-  }
-}
-if (query.has("lwFog")) {
-  const v = Number(query.get("lwFog"));
-  if (Number.isFinite(v)) {
-    scene.postProcess.set({ lensWeather: { enabled: true, fogIntensity: v } });
-  }
-}
-if (query.has("lwFrost")) {
-  const v = Number(query.get("lwFrost"));
-  if (Number.isFinite(v)) {
-    scene.postProcess.set({ lensWeather: { enabled: true, frostIntensity: v } });
-  }
-}
-if (query.has("lwScale")) {
-  const v = Number(query.get("lwScale"));
-  if (Number.isFinite(v)) {
-    scene.postProcess.set({ lensWeather: { dropletScale: v } });
-  }
-}
-if (query.has("lwRefract")) {
-  const v = Number(query.get("lwRefract"));
-  if (Number.isFinite(v)) {
-    scene.postProcess.set({ lensWeather: { refractionStrength: v } });
-  }
-}
-if (query.has("lwSpeed")) {
-  const v = Number(query.get("lwSpeed"));
-  if (Number.isFinite(v)) {
-    scene.postProcess.set({ lensWeather: { slideSpeed: v } });
-  }
-}
-
-function applyBistroWeatherPreset(preset: string): void {
-  if (preset === "lightRain" || preset === "storm" || preset === "snowfall" || preset === "blizzard") {
-    scene.weather.enable(preset, { syncTimeOfDay: false });
-    scene.postProcess.set({
-      lensWeather: {
-        enabled: true,
-        linkToWeather: true
-      }
-    });
-  } else {
-    scene.weather.disable();
-  }
-}
-
-const initialWeatherPreset = query.get("weatherPreset");
-if (initialWeatherPreset) {
-  ui.set("pp-weather-preset", initialWeatherPreset);
-  applyBistroWeatherPreset(initialWeatherPreset);
-}
 
 function syncPostProcessUiFromScene(): void {
   const pp = scene.postProcess.snapshot;
@@ -2156,14 +2090,6 @@ function syncPostProcessUiFromScene(): void {
   ui.set("pp-mb-shutter", String(pp.motionBlur.shutterAngleRatio));
   ui.set("pp-mb-radius", String(pp.motionBlur.maxBlurRadiusPx));
   ui.set("pp-mb-samples", String(pp.motionBlur.sampleCount));
-  ui.set("pp-lens-weather", pp.lensWeather.enabled);
-  ui.set("pp-lw-link", pp.lensWeather.linkToWeather);
-  ui.set("pp-lw-rain", String(pp.lensWeather.rainIntensity));
-  ui.set("pp-lw-fog", String(pp.lensWeather.fogIntensity));
-  ui.set("pp-lw-frost", String(pp.lensWeather.frostIntensity));
-  ui.set("pp-lw-scale", String(pp.lensWeather.dropletScale));
-  ui.set("pp-lw-refract", String(pp.lensWeather.refractionStrength));
-  ui.set("pp-lw-speed", String(pp.lensWeather.slideSpeed));
 }
 
 function applyBistroPostProcessFromUi(): void {
@@ -2246,16 +2172,6 @@ function applyBistroPostProcessFromUi(): void {
       shutterAngleRatio: Number(ui.value("pp-mb-shutter")),
       maxBlurRadiusPx: Number(ui.value("pp-mb-radius")),
       sampleCount: Number(ui.value("pp-mb-samples")) === 23 ? 23 : 15
-    },
-    lensWeather: {
-      enabled: ui.flag("pp-lens-weather"),
-      linkToWeather: ui.flag("pp-lw-link"),
-      rainIntensity: Number(ui.value("pp-lw-rain")),
-      fogIntensity: Number(ui.value("pp-lw-fog")),
-      frostIntensity: Number(ui.value("pp-lw-frost")),
-      dropletScale: Number(ui.value("pp-lw-scale")),
-      refractionStrength: Number(ui.value("pp-lw-refract")),
-      slideSpeed: Number(ui.value("pp-lw-speed"))
     }
   });
   scene.contactShadows.enabled = ui.flag("pp-contact-shadows") ? true : "auto";
@@ -2280,11 +2196,6 @@ ui.onChange("pp-preset", () => {
     renderer.bloom_enabled = scene.postProcess.bloom.enabled;
     renderer.lens_flare_enabled = scene.postProcess.lensFlare.enabled;
   }
-});
-
-ui.onChange("pp-weather-preset", () => {
-  applyBistroWeatherPreset(ui.value("pp-weather-preset"));
-  syncPostProcessUiFromScene();
 });
 
 ui.onAction("pp-cube-load", () => {
@@ -2371,15 +2282,7 @@ for (const key of [
   "pp-motion-blur",
   "pp-mb-shutter",
   "pp-mb-radius",
-  "pp-mb-samples",
-  "pp-lens-weather",
-  "pp-lw-link",
-  "pp-lw-rain",
-  "pp-lw-fog",
-  "pp-lw-frost",
-  "pp-lw-scale",
-  "pp-lw-refract",
-  "pp-lw-speed"
+  "pp-mb-samples"
 ] as const) {
   ui.onChange(key, applyBistroPostProcessFromUi);
 }

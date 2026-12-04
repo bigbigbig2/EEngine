@@ -70,7 +70,6 @@ export type SceneFrameBindings = Readonly<{
   postProcess?: Readonly<import("../post/PostProcessSettings.js").PostProcessSettings>;
   postProcessFrameIndex?: number;
   postProcessActualFps?: number;
-  effectiveLensWeather?: Readonly<import("../post/PostProcessSettings.js").EffectiveLensWeather>;
   displayExposure?: number;
   heroContactLights?: readonly import("../lighting/BendScreenSpaceShadowsPass.js").SelectedHeroContactLight[];
   lightingEnvironmentRevision: number;

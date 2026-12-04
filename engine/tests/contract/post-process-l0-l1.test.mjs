@@ -11,11 +11,9 @@ import {
   getBlueNoiseTileRgba8
 } from "../../.test-dist/render/post/BlueNoiseDither.js";
 import {
-  DEFAULT_LENS_WEATHER_SETTINGS,
   DEFAULT_POST_PROCESS_SETTINGS,
   PostProcessState,
-  getPostProcessPreset,
-  resolveEffectiveLensWeather
+  getPostProcessPreset
 } from "../../.test-dist/render/post/PostProcessSettings.js";
 import {
   agxToneMapRec2020,
@@ -209,76 +207,4 @@ test("PostProcessState, default optical lens flare (zero artificial starbursts),
   assert.equal(graph.compile().dump().passes.length, 0);
   assert.equal(graph.resourceNodeCount, 2);
   bloom.destroy();
-});
-
-test("LensWeather linkage resolves rain/snow/wind/pitch and guarantees A5 zero-cost early-out", () => {
-  // 1. Disabled => strictly inactive (A5)
-  const off = resolveEffectiveLensWeather(DEFAULT_LENS_WEATHER_SETTINGS, {
-    precipitationType: "rain",
-    precipitationIntensity: 0.9,
-    surfaceWetness: 1.0,
-    surfaceSnow: 0,
-    windXZ: [12, 0],
-    timeSeconds: 5
-  });
-  assert.equal(off.active, false);
-  assert.equal(off.rainIntensity, 0);
-  assert.equal(off.fogIntensity, 0);
-  assert.equal(off.frostIntensity, 0);
-
-  // 2. Enabled + linked to dynamic rainstorm
-  const linkedSettings = { ...DEFAULT_LENS_WEATHER_SETTINGS, enabled: true, linkToWeather: true };
-  const rain = resolveEffectiveLensWeather(linkedSettings, {
-    precipitationType: "rain",
-    precipitationIntensity: 0.85,
-    surfaceWetness: 0.7,
-    surfaceSnow: 0,
-    windXZ: [15, 0],
-    cameraViewMatrix: new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]),
-    timeSeconds: 12.5
-  });
-  assert.equal(rain.active, true);
-  assert.ok(rain.rainIntensity >= 0.85);
-  assert.ok(rain.fogIntensity >= 0.4);
-  assert.ok(rain.windTiltX > 0.1 && rain.windTiltX <= 0.35);
-  assert.equal(rain.pitchSlide, 1.0);
-
-  // 3. Enabled + linked to snowfall drives frost & condensation
-  const snow = resolveEffectiveLensWeather(linkedSettings, {
-    precipitationType: "snow",
-    precipitationIntensity: 0.9,
-    surfaceWetness: 0,
-    surfaceSnow: 0.8,
-    timeSeconds: 20
-  });
-  assert.equal(snow.active, true);
-  assert.ok(snow.frostIntensity >= 0.75);
-  assert.ok(snow.fogIntensity >= 0.3);
-
-  // 4. Camera looking straight up reduces downward gravity slide speed
-  const lookUpVm = new Float32Array([1, 0, 0, 0, 0, 0, -1, 0, 0, 1, 0, 0, 0, 0, 0, 1]);
-  const lookingUp = resolveEffectiveLensWeather(
-    { ...DEFAULT_LENS_WEATHER_SETTINGS, enabled: true, rainIntensity: 0.6 },
-    {
-      precipitationType: "none",
-      precipitationIntensity: 0,
-      surfaceWetness: 0,
-      surfaceSnow: 0,
-      cameraViewMatrix: lookUpVm,
-      timeSeconds: 3
-    }
-  );
-  assert.ok(lookingUp.pitchSlide < 0.35, `expected pitchSlide < 0.35 looking up, got ${lookingUp.pitchSlide}`);
-
-  // 5. PostProcessState preserves lensWeather across preset switches
-  const state = new PostProcessState();
-  state.set({ lensWeather: { enabled: true, rainIntensity: 0.75, frostIntensity: 0.25 } });
-  state.applyPreset("parisian-night");
-  assert.equal(state.lensWeather.enabled, true);
-  assert.equal(state.lensWeather.rainIntensity, 0.75);
-  assert.equal(state.lensWeather.frostIntensity, 0.25);
-
-  // 6. SurfacePresentPass WGSL strictly gates apply_lens_weather behind FLAG_LENS_WEATHER (32u)
-  assert.match(SURFACE_PRESENT_WGSL, /fn apply_lens_weather\(/);
-  assert.match(SURFACE_PRESENT_WGSL, /\(params\.flags & 32u\) != 0u/);
 });
