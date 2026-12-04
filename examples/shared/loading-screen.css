@@ -1,9 +1,38 @@
-/* Full viewport startup curtain; fill advances only from observed completion. */
+/* Minimalist frosted-glass startup curtain aligned with ExampleDebugPanel themes.
+ * Fill advances strictly from observed completion; zero fake progress timers. */
+
 html.engine-loading-owned #loading {
   display: none !important;
 }
+
 .engine-loading-screen {
   --els-progress: 0%;
+
+  /* Default: Smoked Dark Glass (matches ExampleDebugPanel smoked theme) */
+  --els-backdrop: #101316;
+  --els-glow: rgba(126, 226, 196, 0.065);
+  --els-card: rgba(24, 28, 32, 0.78);
+  --els-card-border: rgba(255, 255, 255, 0.09);
+  --els-card-highlight: rgba(255, 255, 255, 0.06);
+  --els-shadow: 0 28px 72px rgba(0, 0, 0, 0.56), inset 0 1px 0 rgba(255, 255, 255, 0.07);
+  --els-divider: rgba(255, 255, 255, 0.06);
+  --els-text: rgba(245, 247, 250, 0.94);
+  --els-text-sub: rgba(214, 220, 228, 0.68);
+  --els-text-muted: rgba(176, 184, 196, 0.48);
+  --els-accent: #7ee2c4;
+  --els-accent-2: #5cc9ab;
+  --els-accent-soft: rgba(126, 226, 196, 0.14);
+  --els-accent-done: rgba(126, 226, 196, 0.45);
+  --els-track-bg: rgba(255, 255, 255, 0.07);
+  --els-stage-idle: rgba(255, 255, 255, 0.10);
+  --els-stage-skip: rgba(255, 255, 255, 0.07);
+  --els-btn-bg: rgba(255, 255, 255, 0.055);
+  --els-btn-hover: rgba(255, 255, 255, 0.11);
+  --els-btn-border: rgba(255, 255, 255, 0.14);
+  --els-warn: #f5b971;
+  --els-error: #f87171;
+  --els-error-bg: rgba(248, 113, 113, 0.12);
+
   position: fixed;
   inset: 0;
   width: 100vw;
@@ -11,224 +40,410 @@ html.engine-loading-owned #loading {
   z-index: 20000;
   box-sizing: border-box;
   overflow: auto;
-  padding: 48px clamp(24px, 5vw, 96px);
+  padding: clamp(20px, 4vw, 48px);
   display: grid;
-  grid-template-rows: 1fr auto;
-  gap: 64px;
-  background: #090a0c;
-  color: #f4f4f5;
+  place-items: center;
+  background: var(--els-backdrop);
+  color: var(--els-text);
   color-scheme: dark;
-  font:
-    500 16px/1.6 "Segoe UI",
-    "Microsoft YaHei UI",
-    "Microsoft YaHei",
-    system-ui,
-    sans-serif;
+  font-family: "Inter", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
+  font-size: 14px;
+  line-height: 1.5;
   -webkit-font-smoothing: antialiased;
   font-variant-numeric: tabular-nums;
 }
+
+/* Warm Alabaster Studio light theme (synced with ExampleDebugPanel) */
+.engine-loading-screen[data-theme="alabaster"],
+html[data-eengine-panel-theme="alabaster"] .engine-loading-screen:not([data-theme="smoked"]) {
+  --els-backdrop: #efede7;
+  --els-glow: rgba(46, 110, 88, 0.065);
+  --els-card: rgba(255, 254, 251, 0.84);
+  --els-card-border: rgba(26, 32, 36, 0.09);
+  --els-card-highlight: rgba(255, 255, 255, 0.85);
+  --els-shadow: 0 24px 60px rgba(24, 30, 34, 0.09), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  --els-divider: rgba(26, 32, 36, 0.07);
+  --els-text: rgba(23, 28, 31, 0.92);
+  --els-text-sub: rgba(46, 54, 60, 0.68);
+  --els-text-muted: rgba(74, 84, 92, 0.50);
+  --els-accent: #2e6e58;
+  --els-accent-2: #3d8a6f;
+  --els-accent-soft: rgba(46, 110, 88, 0.11);
+  --els-accent-done: rgba(46, 110, 88, 0.42);
+  --els-track-bg: rgba(26, 32, 36, 0.08);
+  --els-stage-idle: rgba(26, 32, 36, 0.11);
+  --els-stage-skip: rgba(26, 32, 36, 0.08);
+  --els-btn-bg: rgba(26, 32, 36, 0.04);
+  --els-btn-hover: rgba(26, 32, 36, 0.085);
+  --els-btn-border: rgba(26, 32, 36, 0.13);
+  --els-warn: #b45309;
+  --els-error: #dc2626;
+  --els-error-bg: rgba(220, 38, 38, 0.08);
+  color-scheme: light;
+}
+
 .engine-loading-screen::before {
   content: "";
   position: absolute;
   inset: 0;
   pointer-events: none;
-  background: radial-gradient(ellipse at 50% 46%, #ffffff06, transparent 65%);
+  background: radial-gradient(ellipse 68% 54% at 50% 44%, var(--els-glow), transparent 72%);
 }
+
 .engine-loading-screen[hidden] {
   display: none;
 }
+
 .engine-loading-screen.els-leaving {
   opacity: 0;
   transition: opacity 0.24s ease-out;
   pointer-events: none;
 }
+
+.engine-loading-screen.els-leaving .els-center {
+  transform: translateY(-6px) scale(0.99);
+  transition: transform 0.24s ease-out;
+}
+
+/* ── Centered Minimal Frosted-Glass Card ── */
 .els-center {
   position: relative;
   width: min(100%, 680px);
-  align-self: center;
-  justify-self: center;
-  padding: 0;
+  box-sizing: border-box;
+  padding: 30px 34px 26px;
+  border-radius: 22px;
+  background: var(--els-card);
+  border: 1px solid var(--els-card-border);
+  box-shadow: var(--els-shadow);
+  backdrop-filter: blur(22px) saturate(140%);
+  -webkit-backdrop-filter: blur(22px) saturate(140%);
   margin: 0;
 }
+
+/* ── Header: Stage Counter + Title | Percentage ── */
 .els-heading {
   display: flex;
   justify-content: space-between;
-  align-items: center;
-  gap: 24px;
-  margin-bottom: 26px;
+  align-items: flex-end;
+  gap: 20px;
+  margin-bottom: 18px;
 }
-.els-heading > div {
+
+.els-heading-main {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 6px;
+  min-width: 0;
 }
+
+.els-step-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.els-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--els-accent);
+  box-shadow: 0 0 0 3px var(--els-accent-soft);
+  flex-shrink: 0;
+  animation: elsPulse 1.8s ease-in-out infinite;
+}
+
+.engine-loading-screen[data-waiting="true"] .els-dot {
+  background: var(--els-warn);
+  box-shadow: 0 0 0 3px rgba(245, 185, 113, 0.18);
+  animation: none;
+}
+
+.engine-loading-screen[data-mode="failed"] .els-dot {
+  background: var(--els-error);
+  box-shadow: 0 0 0 3px var(--els-error-bg);
+  animation: none;
+}
+
+@keyframes elsPulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.86);
+  }
+}
+
 .els-index {
-  font-size: 14px;
+  font-family: ui-monospace, "Cascadia Mono", "JetBrains Mono", Consolas, monospace;
+  font-size: 11px;
   font-weight: 600;
-  letter-spacing: 0.14em;
-  color: #969aa3;
+  letter-spacing: 0.1em;
+  color: var(--els-text-muted);
 }
+
 .els-title {
-  font-size: clamp(25px, 2.3vw, 34px);
+  font-size: clamp(19px, 1.8vw, 23px);
   line-height: 1.25;
-  font-weight: 650;
-  letter-spacing: 0.025em;
+  font-weight: 620;
+  letter-spacing: -0.015em;
+  color: var(--els-text);
 }
+
 .els-percent {
-  font-size: clamp(36px, 3.7vw, 52px);
+  font-family: ui-monospace, "Cascadia Mono", "JetBrains Mono", Consolas, monospace;
+  font-size: clamp(26px, 2.5vw, 34px);
   line-height: 1;
   font-weight: 600;
-  letter-spacing: -0.035em;
+  letter-spacing: -0.04em;
+  color: var(--els-accent);
   white-space: nowrap;
 }
+
+.engine-loading-screen[data-mode="failed"] .els-percent {
+  color: var(--els-error);
+}
+
+/* ── Ultra-Clean 6px Progress Track ── */
 .els-track {
-  height: 14px;
+  height: 6px;
   position: relative;
   overflow: hidden;
-  border-radius: 12px;
-  background: #1b1d22;
-  border: 1px solid #ffffff12;
+  border-radius: 999px;
+  background: var(--els-track-bg);
 }
+
 .els-fill {
   display: block;
   width: var(--els-progress);
   height: 100%;
   border-radius: inherit;
-  background: linear-gradient(90deg, #a4abb6, #f4f5f7);
-  transition: width 0.22s ease-out;
+  background: linear-gradient(90deg, var(--els-accent-2), var(--els-accent));
+  transition: width 0.24s cubic-bezier(0.22, 1, 0.36, 1);
 }
-.els-detail {
-  color: #c0c4cc;
-  font-size: 17px;
-  font-weight: 500;
-  margin: 23px 0 0;
-  overflow-wrap: anywhere;
+
+.engine-loading-screen[data-mode="failed"] .els-fill {
+  background: var(--els-error);
 }
-.els-meta {
-  display: flex;
-  justify-content: space-between;
-  gap: 20px;
-  align-items: baseline;
-  margin-top: 12px;
+
+.engine-loading-screen[data-mode="failed"] .els-stage[data-state="active"] .els-stage-bar {
+  background: var(--els-error);
+  box-shadow: none;
 }
-.els-count {
-  color: #8e949f;
-  font-size: 14px;
-  margin: 0;
+
+/* Subtle alive travelling sheen while tasks are genuinely running (does not fake progress) */
+.els-track.is-working::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -35%;
+  width: 35%;
+  border-radius: inherit;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    color-mix(in srgb, var(--els-accent) 42%, transparent),
+    transparent
+  );
+  animation: elsSheen 1.9s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  pointer-events: none;
 }
-.els-clock {
-  font-size: 14px;
-  font-weight: 500;
-  color: #8e949f;
-  white-space: nowrap;
+
+@keyframes elsSheen {
+  0% {
+    transform: translateX(0);
+  }
+  100% {
+    transform: translateX(400%);
+  }
 }
+
+/* ── Integrated 7-Step Hairline Milestone Strip ── */
 .els-stages {
-  position: relative;
   display: grid;
   grid-template-columns: repeat(7, minmax(0, 1fr));
-  gap: 24px;
-  width: min(100%, 1280px);
-  margin: 0 auto;
+  gap: 8px;
+  margin-top: 14px;
 }
+
 .els-stage {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 17px 0 0;
-  border-top: 2px solid #292c32;
-  color: #858b96;
-  font-size: 15px;
+  gap: 6px;
+  min-width: 0;
+  cursor: default;
+}
+
+.els-stage-bar {
+  display: block;
+  height: 3px;
+  border-radius: 999px;
+  background: var(--els-stage-idle);
+  transition: background-color 0.2s ease, opacity 0.2s ease;
+}
+
+.els-stage-label {
+  font-size: 11px;
   font-weight: 500;
+  color: var(--els-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: color 0.2s ease;
 }
-.els-stage > :first-child {
-  font-size: 13px;
+
+.els-stage[data-state="active"] .els-stage-bar {
+  background: var(--els-accent);
+  box-shadow: 0 0 8px var(--els-accent-soft);
+}
+
+.els-stage[data-state="active"] .els-stage-label {
+  color: var(--els-text);
   font-weight: 600;
-  letter-spacing: 0.06em;
 }
-.els-stage[data-state="active"] {
-  color: #fafafa;
-  border-color: #f4f4f5;
+
+.els-stage[data-state="done"] .els-stage-bar {
+  background: var(--els-accent-done);
 }
-.els-stage[data-state="done"] {
-  color: #b7bdc7;
-  border-color: #717988;
+
+.els-stage[data-state="done"] .els-stage-label {
+  color: var(--els-text-sub);
 }
-.els-stage[data-state="skipped"] {
-  color: #7b818c;
-  border-top-style: dashed;
+
+.els-stage[data-state="skipped"] .els-stage-bar {
+  background: transparent;
+  border-top: 2px dashed var(--els-stage-skip);
+  height: 0;
+  margin-top: 1px;
 }
+
+.els-stage[data-state="skipped"] .els-stage-label {
+  opacity: 0.42;
+}
+
+/* ── Honest Live Task Detail & Telemetry Footer ── */
+.els-detail {
+  color: var(--els-text-sub);
+  font-size: 13.5px;
+  font-weight: 500;
+  margin: 18px 0 0;
+  padding-top: 14px;
+  border-top: 1px solid var(--els-divider);
+  overflow-wrap: anywhere;
+}
+
+.engine-loading-screen[data-mode="failed"] .els-detail {
+  color: var(--els-error);
+  background: var(--els-error-bg);
+  border-top-color: transparent;
+  border-radius: 10px;
+  padding: 10px 12px;
+}
+
+.els-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  align-items: baseline;
+  margin-top: 8px;
+}
+
+.els-count,
+.els-clock {
+  font-family: ui-monospace, "Cascadia Mono", "JetBrains Mono", Consolas, monospace;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--els-text-muted);
+  margin: 0;
+}
+
+.els-clock {
+  white-space: nowrap;
+}
+
+/* ── Action Buttons (Choose Model / Retry / Enter) ── */
 .els-actions {
   display: flex;
   flex-wrap: wrap;
-  gap: 12px;
-  margin-top: 26px;
+  gap: 10px;
+  margin-top: 18px;
 }
+
 .els-actions:not(:has(> :not([hidden]))) {
   display: none;
 }
+
 .els-actions button {
   font: inherit;
+  font-size: 13px;
   font-weight: 600;
-  padding: 11px 22px;
-  color: #f4f4f5;
-  background: #ffffff0e;
-  border: 1px solid #ffffff38;
-  border-radius: 7px;
+  padding: 9px 18px;
+  color: var(--els-text);
+  background: var(--els-btn-bg);
+  border: 1px solid var(--els-btn-border);
+  border-radius: 10px;
   cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, transform 0.12s ease;
 }
+
+.els-actions button.els-choose,
+.els-actions button.els-retry {
+  background: var(--els-accent-soft);
+  border-color: color-mix(in srgb, var(--els-accent) 36%, transparent);
+  color: var(--els-accent);
+}
+
 .els-actions button[hidden] {
   display: none;
 }
+
 .els-actions button:hover {
-  background: #ffffff1c;
+  background: var(--els-btn-hover);
 }
+
+.els-actions button.els-choose:hover,
+.els-actions button.els-retry:hover {
+  background: color-mix(in srgb, var(--els-accent) 22%, transparent);
+}
+
 .els-actions button:focus-visible {
-  outline: 2px solid #fff;
-  outline-offset: 4px;
+  outline: 2px solid var(--els-accent);
+  outline-offset: 3px;
 }
-.engine-loading-screen[data-mode="failed"] .els-detail {
-  color: #f0bdbd;
-}
+
 .engine-loading-screen[data-mode="refinement"] {
   display: none;
 }
-@media (max-width: 900px) {
+
+/* ── Narrow / Mobile Layout ── */
+@media (max-width: 640px) {
+  .els-center {
+    padding: 24px 20px 20px;
+    border-radius: 18px;
+  }
+
   .els-stages {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 20px;
+    gap: 5px;
   }
-  .engine-loading-screen {
-    padding: 32px;
-    gap: 48px;
+
+  .els-stage-label {
+    font-size: 10px;
   }
-}
-@media (max-width: 480px) {
-  .engine-loading-screen {
-    padding: 28px 22px;
-    gap: 32px;
-  }
-  .els-stages {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 14px 20px;
-  }
-  .els-stage {
-    font-size: 14px;
-    padding-top: 10px;
-    gap: 4px;
-  }
-  .els-detail {
-    font-size: 16px;
-  }
+
   .els-heading {
     gap: 12px;
   }
-  .els-meta {
-    align-items: flex-start;
-  }
 }
+
 @media (prefers-reduced-motion: reduce) {
   .engine-loading-screen,
-  .els-fill {
+  .engine-loading-screen.els-leaving .els-center,
+  .els-fill,
+  .els-dot,
+  .els-track.is-working::after {
     animation: none !important;
     transition: none !important;
   }

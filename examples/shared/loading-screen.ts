@@ -2,6 +2,30 @@ import type { Renderer, RendererInitializeOptions, Scene } from "../../engine/sr
 import { LOADING_STAGES, LoadingState, type LoadingMode, type LoadingStage } from "./loading-state.ts";
 import "./loading-screen.css";
 
+const THEME_STORAGE_KEY = "eengine-panel-theme";
+
+const STAGE_SHORT_LABELS: Record<LoadingStage, string> = {
+  environment: "环境",
+  assets: "资源",
+  geometry: "几何",
+  materials: "材质",
+  pipelines: "管线",
+  frame: "首帧",
+  refinement: "细化"
+};
+
+function readInitialTheme(): "smoked" | "alabaster" {
+  const fromDoc = document.documentElement.dataset.eenginePanelTheme;
+  if (fromDoc === "smoked" || fromDoc === "alabaster") return fromDoc;
+  try {
+    const saved = globalThis.localStorage?.getItem(THEME_STORAGE_KEY);
+    if (saved === "smoked" || saved === "alabaster") return saved;
+  } catch {
+    // Ignore storage access errors in restricted environments.
+  }
+  return "smoked";
+}
+
 const sessions = new WeakMap<Renderer, ExampleLoadingScreen>();
 export function loadingFor(renderer: Renderer): ExampleLoadingScreen | undefined {
   return sessions.get(renderer);
@@ -13,6 +37,9 @@ export class ExampleLoadingScreen {
   state: LoadingState;
   private readonly root: HTMLElement;
   private readonly title: HTMLElement;
+  private readonly indexEl: HTMLElement;
+  private readonly percentEl: HTMLElement;
+  private readonly trackEl: HTMLElement;
   private readonly detail: HTMLElement;
   private readonly count: HTMLElement;
   private readonly clock: HTMLElement;
@@ -38,21 +65,45 @@ export class ExampleLoadingScreen {
     }
   ) {
     this.state = new LoadingState(options.mode);
+    const theme = readInitialTheme();
+    document.documentElement.dataset.eenginePanelTheme = theme;
     this.root = document.createElement("section");
     this.root.className = "engine-loading-screen";
     this.root.dataset.mode = "startup";
+    this.root.dataset.theme = theme;
     this.root.setAttribute("aria-label", "EEngine 加载状态");
-    this.root.innerHTML = `<main class="els-center"><div class="els-heading"><div><span class="els-index"></span><strong class="els-title"></strong></div><span class="els-percent"></span></div>
+    this.root.innerHTML = `<main class="els-center">
+      <div class="els-heading">
+        <div class="els-heading-main">
+          <div class="els-step-line">
+            <span class="els-dot" aria-hidden="true"></span>
+            <span class="els-index"></span>
+          </div>
+          <strong class="els-title"></strong>
+        </div>
+        <span class="els-percent"></span>
+      </div>
       <div class="els-track" role="progressbar" aria-label="当前任务正在进行"><span class="els-fill"></span></div>
-      <p class="els-detail" role="status" aria-live="polite"></p><div class="els-meta"><p class="els-count"></p><span class="els-clock"></span></div>
-      <div class="els-actions"><button class="els-choose" hidden>选择 GLB 模型</button><button class="els-retry" hidden>重新加载示例</button><button class="els-enter" hidden>进入当前画面</button></div></main>
-      <footer class="els-stages"></footer>`;
+      <div class="els-stages" aria-label="启动阶段"></div>
+      <p class="els-detail" role="status" aria-live="polite"></p>
+      <div class="els-meta"><p class="els-count"></p><span class="els-clock"></span></div>
+      <div class="els-actions">
+        <button class="els-choose" type="button" hidden>选择 GLB 模型</button>
+        <button class="els-retry" type="button" hidden>重新加载示例</button>
+        <button class="els-enter" type="button" hidden>进入当前画面</button>
+      </div>
+    </main>`;
+
     this.title = this.root.querySelector(".els-title")!;
+    this.indexEl = this.root.querySelector(".els-index")!;
+    this.percentEl = this.root.querySelector(".els-percent")!;
+    this.trackEl = this.root.querySelector(".els-track")!;
     this.detail = this.root.querySelector(".els-detail")!;
     this.count = this.root.querySelector(".els-count")!;
     this.clock = this.root.querySelector(".els-clock")!;
     this.selection = this.root.querySelector<HTMLButtonElement>(".els-choose")!;
     this.selection.hidden = !options.chooseFile;
+
     this.root.querySelector(".els-enter")!.addEventListener(
       "click",
       () => {
@@ -65,18 +116,35 @@ export class ExampleLoadingScreen {
     this.root
       .querySelector(".els-retry")!
       .addEventListener("click", () => location.reload(), { signal: this.life.signal });
-    this.stages = LOADING_STAGES.map(([, name], index) => {
+
+    const stagesHost = this.root.querySelector(".els-stages")!;
+    this.stages = LOADING_STAGES.map(([id, fullName]) => {
       const item = document.createElement("div");
       item.className = "els-stage";
-      const number = document.createElement("span");
-      number.textContent = String(index + 1).padStart(2, "0");
+      const bar = document.createElement("span");
+      bar.className = "els-stage-bar";
+      bar.setAttribute("aria-hidden", "true");
       const text = document.createElement("span");
-      text.textContent = name;
-      item.append(number, text);
-      item.title = "等待真实任务；多个阶段可同时进行";
-      this.root.querySelector(".els-stages")!.append(item);
+      text.className = "els-stage-label";
+      text.textContent = STAGE_SHORT_LABELS[id];
+      item.append(bar, text);
+      item.title = `${fullName} · 等待真实任务`;
+      stagesHost.append(item);
       return item;
     });
+
+    // Sync live theme changes from ExampleDebugPanel.
+    window.addEventListener(
+      "eengine-panel-theme-change",
+      (event) => {
+        const next = (event as CustomEvent<{ theme?: string }>).detail?.theme;
+        if (next === "smoked" || next === "alabaster") {
+          this.root.dataset.theme = next;
+        }
+      },
+      { signal: this.life.signal }
+    );
+
     // Loading owns interaction until a real completed frame. Keep keyboard
     // focus out of the still-initializing scene controls without hiding canvas
     // or suspending the host's ordinary rendering work.
@@ -102,6 +170,7 @@ export class ExampleLoadingScreen {
       },
       { signal: this.life.signal }
     );
+
     const splash = document.getElementById("engine-boot-splash");
     if (splash) splash.replaceWith(this.root);
     else document.body.append(this.root);
@@ -231,16 +300,20 @@ export class ExampleLoadingScreen {
         ? "等待选择模型"
         : LOADING_STAGES[index]![1];
     this.title.textContent = text;
-    this.root.querySelector(".els-index")!.textContent = `${String(index + 1).padStart(2, "0")} / 07`;
+    this.indexEl.textContent = `${String(index + 1).padStart(2, "0")} / 07`;
     if (this.detail.textContent !== state.detail) this.detail.textContent = state.detail;
     this.count.textContent = state.complete
       ? "首帧已就绪 · 后续细化继续在后台进行"
       : state.count || `启动任务 ${state.completedStages} / ${state.requiredStages} 项完成`;
-    this.root.querySelector(".els-percent")!.textContent = `${state.progress}%`;
+    this.percentEl.textContent = `${state.progress}%`;
     this.root.style.setProperty("--els-progress", `${state.progress}%`);
     this.clock.textContent = state.waitingForInput
       ? "等待输入"
       : `${((performance.now() - this.started) / 1000).toFixed(1)} s`;
+
+    const isWorking = !state.complete && !state.error && !state.waitingForInput;
+    this.trackEl.classList.toggle("is-working", isWorking);
+
     if ((state.complete || this.entered) && !this.revealing && this.root.dataset.mode === "startup") {
       this.revealing = true;
       this.root.classList.add("els-leaving");
@@ -248,6 +321,7 @@ export class ExampleLoadingScreen {
         if (!this.stopped && !this.state.error) {
           this.root.dataset.mode = "refinement";
           this.root.classList.remove("els-leaving");
+          if (this.state.complete) this.root.hidden = true;
           if (this.root.contains(document.activeElement))
             document.querySelector<HTMLCanvasElement>("#viewport")?.focus({ preventScroll: true });
         }
@@ -258,35 +332,41 @@ export class ExampleLoadingScreen {
       this.root.classList.remove("els-leaving");
       this.root.dataset.mode = "failed";
       if (firstFailure) this.root.focus({ preventScroll: true });
-    } else if (!state.revealed) this.root.dataset.mode = "startup";
+    } else if (!state.revealed) {
+      this.root.dataset.mode = "startup";
+    }
+
     this.root.dataset.stage = state.current;
     this.root.dataset.waiting = String(state.waitingForInput);
     this.root.querySelector<HTMLButtonElement>(".els-retry")!.hidden = !state.error;
     this.root.querySelector<HTMLButtonElement>(".els-enter")!.hidden =
       state.observation?.refinement?.phase !== "limited";
-    const track = this.root.querySelector(".els-track")!;
-    track.setAttribute("aria-label", "实际启动任务完成进度");
-    track.setAttribute("aria-valuemin", "0");
-    track.setAttribute("aria-valuemax", "100");
-    track.setAttribute("aria-valuenow", String(state.progress));
-    track.setAttribute(
+
+    this.trackEl.setAttribute("aria-label", "实际启动任务完成进度");
+    this.trackEl.setAttribute("aria-valuemin", "0");
+    this.trackEl.setAttribute("aria-valuemax", "100");
+    this.trackEl.setAttribute("aria-valuenow", String(state.progress));
+    this.trackEl.setAttribute(
       "aria-valuetext",
       state.complete
         ? "首帧启动完成，100%；后续细化继续在后台进行"
         : `启动任务 ${state.completedStages} / ${state.requiredStages} 项完成，${state.progress}%`
     );
-    this.stages.forEach((element, index) => {
-      const status = state.stages.get(LOADING_STAGES[index]![0]);
+
+    this.stages.forEach((element, idx) => {
+      const [id, fullName] = LOADING_STAGES[idx]!;
+      const status = state.stages.get(id);
       element.dataset.state = status;
       element.title =
         status === "skipped"
-          ? "本次无需该任务"
+          ? `${fullName} · 本次无需该任务`
           : status === "done"
-            ? "本阶段任务已完成，不代表整个源资产已驻留"
+            ? `${fullName} · 本阶段任务已完成`
             : status === "active"
-              ? "正在处理；可与其他阶段并行"
-              : "等待实际任务";
+              ? `${fullName} · 正在处理`
+              : `${fullName} · 等待实际任务`;
     });
+
     if (state.cancelled) {
       this.dispose();
       return;
