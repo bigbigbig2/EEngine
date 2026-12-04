@@ -11,9 +11,7 @@ owns the eight ordered orthogonal categories: 场景 / 相机 / 环境 / 光照 
 Local `panel.ts` declarations retain scene operations and startup editing values;
 imperative labs compose the same directories. Mount `mountLibraryPanel` **after**
 applying the scene's startup preset. It does not write settings while mounting or
-reading back values. `panel-modules.ts` owns the complete shared VSM / XeGTAO / SSSR /
-GI editors, validators and per-mount preset restore. GI exposes only enable and
-profile (performance/quality).
+reading back values. `panel-modules.ts` owns the complete shared VSM (directional + local light + foliage/WPO + paging diagnostics), BendSSS Contact Shadows (`auto | on | off` + tuning), XeGTAO, SSSR and GI editors, live header status badges, validators and per-mount preset restore. On non-baseline examples, all lighting effects are mounted uniformly in collapsed A5-compliant sections (0 Pass / 0 B when disabled, hot-toggleable at runtime without recreating a second editor state store). `weather-controls.ts` and `post-process-controls.ts` own the layered core + collapsed-advanced controls for `环境` (including astronomy ephemeris) and `后处理` (with automatic `autoExposureEnabled` detection, runtime AE metering policy controls, single EV offset, and FSR3-aware RCAS gating). `panel-runtime.ts` also owns camera preset bookmarks under `相机`, two-phase HZB & impostor thresholds under `几何`, and live categorized debug views under `诊断`. `modules/sky-weather-showcase` serves as the reference baseline example.
 `example-control-definitions.ts` shares scalar metadata,
 `example-control-choices.ts` installs supported debug choices, and the AO/SSSR/VSM
 helpers connect changed fields to their real owners. Page-specific scene actions,

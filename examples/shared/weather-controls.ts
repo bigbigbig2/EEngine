@@ -2,12 +2,14 @@ import {
   WEATHER_PRESETS,
   type CloudQuality,
   type HeightFogSettings,
+  type PhysicalWeatherSnapshot,
   type PrecipitationQuality,
   type PrecipitationType,
   type Renderer,
   type Scene,
   type WeatherPhysicalOverrides,
-  type WeatherPresetId
+  type WeatherPresetId,
+  type WeatherSurfaceTuning
 } from "../../engine/src/index.ts";
 import type { ExampleDebugPanel } from "./debug-panel.ts";
 
@@ -18,6 +20,14 @@ export interface WeatherPanelOptions {
   renderer: () => Renderer | undefined;
   scene: () => Scene | undefined;
   onWeatherChange?: () => void;
+  /** Optional host hook when user picks a weather preset from the shared dropdown. */
+  onPresetSelect?: (preset: WeatherPresetId) => void;
+  /** Optional host hook when user clicks reset current weather preset. */
+  onResetPreset?: () => void;
+  /** Optional host hook when user disables the weather system. */
+  onDisableWeather?: () => void;
+  /** Optional base fog overrides merged underneath user overrides (e.g. scene local lanterns). */
+  baseFogOverrides?: () => Partial<HeightFogSettings> | undefined;
   /** Hide redundant weather-preset dropdown when host provides a single top-level Director Preset. */
   hidePresetDropdown?: boolean;
 }
@@ -59,28 +69,43 @@ export interface WeatherPanelController {
       overrides?: WeatherPhysicalOverrides;
     }
   ): void;
+  /** Merge programmatic physical overrides into the same override layer used by panel sliders. */
+  mergeOverrides(
+    patch: WeatherPhysicalOverrides & {
+      fogVisibilityKm?: number;
+      fogColor?: readonly [number, number, number];
+    }
+  ): void;
+  /** Republish current overrides (for example after host scene local-lantern state changes). */
+  republishOverrides(): void;
+  /** Clear all UI slider overrides back to active preset defaults. */
+  clearOverrides(): void;
   disableWeather(): void;
   setDayCycle(enabled: boolean): void;
   isDayCycle(): boolean;
   setTimeOfDay(hour: number): void;
 }
 
+type Mutable<T> = { -readonly [K in keyof T]: T[K] };
+
 interface MutableOverrides {
-  atmosphere: Record<string, number>;
-  clouds: Record<string, number>;
-  fog: Partial<HeightFogSettings>;
-  lightShafts: Record<string, number>;
-  wind: Record<string, number>;
-  surface: Record<string, number>;
+  atmosphere: Mutable<NonNullable<WeatherPhysicalOverrides["atmosphere"]>>;
+  clouds: Mutable<Partial<Omit<PhysicalWeatherSnapshot, "revision" | "field">>>;
+  fog: Mutable<Partial<HeightFogSettings>>;
+  lightShafts: Mutable<NonNullable<WeatherPhysicalOverrides["lightShafts"]>>;
+  wind: Mutable<NonNullable<WeatherPhysicalOverrides["wind"]>>;
+  surface: Mutable<Partial<WeatherSurfaceTuning>>;
   sunStrength?: number;
   skyLuminanceScale?: number;
 }
 
+const BASE_RAYLEIGH: readonly [number, number, number] = [0.005802, 0.013558, 0.0331];
+const BASE_OZONE: readonly [number, number, number] = [0.00065, 0.001881, 0.000085];
+const FOG_EMISSIVE_UI_SCALE = 0.35;
+
 function emptyOverrides(): MutableOverrides {
   return { atmosphere: {}, clouds: {}, fog: {}, lightShafts: {}, wind: {}, surface: {} };
 }
-
-const FOG_EMISSIVE_UI_SCALE = 0.35;
 
 function srgbByteToLinear(byte: number): number {
   const c = Math.max(0, Math.min(1, byte / 255));
@@ -113,16 +138,19 @@ function linearRgbToHex(rgb: readonly [number, number, number]): string {
 }
 
 /**
- * Shared full Dynamic Sky & Weather panel module.
- * Binds directly to `scene.weather` (`WeatherController`) under `"环境"`.
+ * Shared full Dynamic Sky & Weather panel module under `"环境"`.
+ * Layered into high-frequency core controls + collapsed advanced physics sub-folders.
  * Strictly A5-compliant: stays 0 MiB / 0 Pass until enabled by user or scene preset.
  */
 export function mountWeatherControls(options: WeatherPanelOptions): WeatherPanelController {
   const { panel, renderer, scene, onWeatherChange } = options;
+  const envDir = panel.directory("环境");
   let dayCycle = false;
   let overrides = emptyOverrides();
   let fogColorOverride: readonly [number, number, number] | undefined;
   let fogVisKmOverride: number | undefined;
+  let rayleighScaleOverride: number | undefined;
+  let ozoneScaleOverride: number | undefined;
 
   const ensureEnabled = (): Scene | undefined => {
     const s = scene();
@@ -133,26 +161,39 @@ export function mountWeatherControls(options: WeatherPanelOptions): WeatherPanel
     return s;
   };
 
-  const publishOverrides = () => {
-    const s = ensureEnabled();
+  const publishOverrides = (autoEnable = true) => {
+    const s = autoEnable ? ensureEnabled() : scene();
     if (!s) return;
+    const baseFog = options.baseFogOverrides?.();
+    const mergedFog: Partial<HeightFogSettings> = {
+      ...(baseFog ?? {}),
+      ...overrides.fog
+    };
     const next: WeatherPhysicalOverrides = {
       ...(Object.keys(overrides.atmosphere).length > 0 ? { atmosphere: overrides.atmosphere } : {}),
       ...(Object.keys(overrides.clouds).length > 0 ? { clouds: overrides.clouds } : {}),
-      ...(Object.keys(overrides.fog).length > 0 ? { fog: overrides.fog } : {}),
+      ...(Object.keys(mergedFog).length > 0 ? { fog: mergedFog } : {}),
       ...(Object.keys(overrides.lightShafts).length > 0 ? { lightShafts: overrides.lightShafts } : {}),
       ...(Object.keys(overrides.wind).length > 0 ? { wind: overrides.wind } : {}),
       ...(Object.keys(overrides.surface).length > 0 ? { surface: overrides.surface } : {}),
       ...(overrides.sunStrength !== undefined ? { sunStrength: overrides.sunStrength } : {}),
       ...(overrides.skyLuminanceScale !== undefined ? { skyLuminanceScale: overrides.skyLuminanceScale } : {})
     };
-    s.weather.setOverrides(next);
+    s.weather.setOverrides(Object.keys(next).length > 0 ? next : null);
     onWeatherChange?.();
     panel.invalidate();
   };
 
-  const syncFogScattering = () => {
-    const s = ensureEnabled();
+  const clearOverrides = () => {
+    overrides = emptyOverrides();
+    fogColorOverride = undefined;
+    fogVisKmOverride = undefined;
+    rayleighScaleOverride = undefined;
+    ozoneScaleOverride = undefined;
+  };
+
+  const syncFogScattering = (autoEnable = true) => {
+    const s = autoEnable ? ensureEnabled() : scene();
     if (!s) return;
     const snap = s.weather.snapshot();
     const defFog = WEATHER_PRESETS[snap.preset].fog;
@@ -169,15 +210,13 @@ export function mountWeatherControls(options: WeatherPanelOptions): WeatherPanel
       Math.min(sigmaS * Math.max(0, Math.min(1.03, fc[2])), sigmaT * 0.99)
     ];
     overrides.fog.extinction = [sigmaT, sigmaT, sigmaT];
-    publishOverrides();
+    publishOverrides(autoEnable);
   };
 
   const applyPreset: WeatherPanelController["applyPreset"] = (preset, opts) => {
     const s = scene();
     if (!s) return;
-    overrides = emptyOverrides();
-    fogColorOverride = undefined;
-    fogVisKmOverride = undefined;
+    clearOverrides();
     s.weather.clearSliderOverrides();
     s.weather.setOverrides(null);
     s.weather.setAstronomy({
@@ -218,8 +257,8 @@ export function mountWeatherControls(options: WeatherPanelOptions): WeatherPanel
       if (opts.overrides.skyLuminanceScale !== undefined) {
         overrides.skyLuminanceScale = opts.overrides.skyLuminanceScale;
       }
-      s.weather.setOverrides(opts.overrides);
     }
+    publishOverrides(false);
     renderer()?.invalidateTemporalHistory();
     onWeatherChange?.();
     panel.invalidate();
@@ -229,19 +268,26 @@ export function mountWeatherControls(options: WeatherPanelOptions): WeatherPanel
     const s = scene();
     if (!s) return;
     dayCycle = false;
-    overrides = emptyOverrides();
-    fogColorOverride = undefined;
-    fogVisKmOverride = undefined;
+    clearOverrides();
     s.weather.clearSliderOverrides();
     s.weather.setOverrides(null);
     s.weather.disable();
+    options.onDisableWeather?.();
     renderer()?.invalidateTemporalHistory();
     onWeatherChange?.();
     panel.invalidate();
   };
 
   // --- 1. 天气总控与昼夜 ---
-  const stateFolder = panel.group("环境", "天气总控与昼夜", false);
+  const initialWeatherOn = Boolean(scene()?.weather.snapshot().enabled);
+  const stateFolder = panel.group("环境", "天气总控与昼夜", initialWeatherOn);
+
+  const syncStateBadge = () => {
+    const on = Boolean(scene()?.weather.snapshot().enabled);
+    stateFolder.setBadge?.(on ? "开" : "关", on ? "on" : "off");
+  };
+  syncStateBadge();
+  panel.onRefresh(syncStateBadge, { folder: envDir });
 
   panel.bind(stateFolder, {
     label: "启用动态天气系统",
@@ -254,6 +300,7 @@ export function mountWeatherControls(options: WeatherPanelOptions): WeatherPanel
       } else {
         disableWeather();
       }
+      syncStateBadge();
     }
   });
 
@@ -262,7 +309,14 @@ export function mountWeatherControls(options: WeatherPanelOptions): WeatherPanel
       label: "天气预设",
       read: () => scene()?.weather.snapshot().preset ?? "partlyCloudy",
       write: (v) => {
-        applyPreset(v as WeatherPresetId, { syncTimeOfDay: true });
+        const presetId = v as WeatherPresetId;
+        if (options.onPresetSelect) {
+          dayCycle = false;
+          options.onPresetSelect(presetId);
+        } else {
+          applyPreset(presetId, { syncTimeOfDay: true });
+        }
+        syncStateBadge();
       },
       options: {
         options: {
@@ -290,8 +344,7 @@ export function mountWeatherControls(options: WeatherPanelOptions): WeatherPanel
       if (!s) return;
       s.weather.setAstronomy({ override: null });
       s.weather.setTimeOfDay(v);
-      onWeatherChange?.();
-      panel.invalidate();
+      publishOverrides(false);
     },
     options: { min: 0, max: 23.95, step: 0.05 }
   });
@@ -313,80 +366,17 @@ export function mountWeatherControls(options: WeatherPanelOptions): WeatherPanel
     panel.action(stateFolder, "恢复当前天气预设默认", () => {
       const s = scene();
       if (!s) return;
-      applyPreset(s.weather.snapshot().preset, { syncTimeOfDay: true });
+      if (options.onResetPreset) {
+        options.onResetPreset();
+      } else {
+        applyPreset(s.weather.snapshot().preset, { syncTimeOfDay: true });
+      }
     });
   }
+  panel.note(stateFolder, "关闭总开关时严格执行 A5 零开销，立即释放云/Froxel/光束/降水显存。");
 
-  panel.action(stateFolder, "A5 一键关闭全部天气 (0 MiB)", () => {
-    disableWeather();
-  });
-
-  // --- 2. 大气光学与 IBL ---
-  const atmoFolder = panel.group("环境", "大气光学与天空 IBL", false);
-
-  panel.bind(atmoFolder, {
-    label: "天空 IBL 强度",
-    read: () => Number((scene()?.physical_environment.skyIblScale ?? 1).toFixed(2)),
-    write: (v) => {
-      scene()?.physical_environment.setSkyIblScale(v);
-      panel.invalidate();
-    },
-    options: { min: 0, max: 3, step: 0.05 }
-  });
-
-  panel.bind(atmoFolder, {
-    label: "空气透视",
-    read: () => scene()?.physical_environment.aerialPerspectiveEnabled ?? true,
-    write: (v) => {
-      const env = scene()?.physical_environment;
-      if (!env) return;
-      env.setLightingDiagnostic(env.lightingDiagnostic, v);
-      panel.invalidate();
-    }
-  });
-
-  panel.bind(atmoFolder, {
-    label: "Rayleigh 瑞利散射",
-    read: () => {
-      const s = scene();
-      const preset = s?.weather.snapshot().preset ?? "clear";
-      return overrides.atmosphere.rayleighScale ?? WEATHER_PRESETS[preset].atmosphere.rayleighScale;
-    },
-    write: (v) => {
-      overrides.atmosphere.rayleighScale = v;
-      publishOverrides();
-    },
-    options: { min: 0.2, max: 2.5, step: 0.05 }
-  });
-
-  panel.bind(atmoFolder, {
-    label: "Mie 浑浊度",
-    read: () => {
-      const snap = scene()?.weather.snapshot();
-      return snap?.controls.hazeTurbidity ?? WEATHER_PRESETS[snap?.preset ?? "clear"].atmosphere.hazeTurbidity;
-    },
-    write: (v) => {
-      const s = ensureEnabled();
-      if (!s) return;
-      s.weather.configure({ hazeTurbidity: v });
-      onWeatherChange?.();
-      panel.invalidate();
-    },
-    options: { min: 0.2, max: 4.0, step: 0.05 }
-  });
-
-  panel.bind(atmoFolder, {
-    label: "Ozone 臭氧吸收",
-    read: () => {
-      const preset = scene()?.weather.snapshot().preset ?? "clear";
-      return overrides.atmosphere.ozoneScale ?? WEATHER_PRESETS[preset].atmosphere.ozoneScale;
-    },
-    write: (v) => {
-      overrides.atmosphere.ozoneScale = v;
-      publishOverrides();
-    },
-    options: { min: 0.0, max: 3.0, step: 0.05 }
-  });
+  // --- 2. 天文与大气光学 ---
+  const atmoFolder = panel.group("环境", "天文与大气光学", false);
 
   panel.bind(atmoFolder, {
     label: "太阳辐照强度",
@@ -414,16 +404,192 @@ export function mountWeatherControls(options: WeatherPanelOptions): WeatherPanel
     options: { min: 0.2, max: 4.0, step: 0.05 }
   });
 
-  // --- 3. 体积云与高层薄云 ---
+  panel.bind(atmoFolder, {
+    label: "天空 IBL 强度",
+    read: () => Number((scene()?.physical_environment.skyIblScale ?? 1).toFixed(2)),
+    write: (v) => {
+      scene()?.physical_environment.setSkyIblScale(v);
+      renderer()?.invalidateTemporalHistory();
+      panel.invalidate();
+    },
+    options: { min: 0, max: 4, step: 0.05 }
+  });
+
+  panel.bind(atmoFolder, {
+    label: "空气透视",
+    read: () => scene()?.physical_environment.aerialPerspectiveEnabled ?? true,
+    write: (v) => {
+      const env = scene()?.physical_environment;
+      if (!env) return;
+      env.setLightingDiagnostic(env.lightingDiagnostic, v);
+      panel.invalidate();
+    }
+  });
+
+  panel.bind(atmoFolder, {
+    label: "Mie 浑浊度",
+    read: () => {
+      const snap = scene()?.weather.snapshot();
+      return snap?.controls.hazeTurbidity ?? WEATHER_PRESETS[snap?.preset ?? "clear"].atmosphere.hazeTurbidity;
+    },
+    write: (v) => {
+      const s = ensureEnabled();
+      if (!s) return;
+      s.weather.configure({ hazeTurbidity: v });
+      onWeatherChange?.();
+      panel.invalidate();
+    },
+    options: { min: 0.2, max: 4.0, step: 0.05 }
+  });
+
+  const opticsSub = panel.folder("散射与吸收系数", false, atmoFolder);
+  panel.bind(opticsSub, {
+    label: "Rayleigh 瑞利散射",
+    read: () => {
+      const preset = scene()?.weather.snapshot().preset ?? "clear";
+      return rayleighScaleOverride ?? WEATHER_PRESETS[preset].atmosphere.rayleighScale;
+    },
+    write: (v) => {
+      rayleighScaleOverride = v;
+      overrides.atmosphere.rayleighScattering = [
+        BASE_RAYLEIGH[0] * v,
+        BASE_RAYLEIGH[1] * v,
+        BASE_RAYLEIGH[2] * v
+      ];
+      publishOverrides();
+    },
+    options: { min: 0.2, max: 2.5, step: 0.05 }
+  });
+
+  panel.bind(opticsSub, {
+    label: "Ozone 臭氧吸收",
+    read: () => {
+      const preset = scene()?.weather.snapshot().preset ?? "clear";
+      return ozoneScaleOverride ?? WEATHER_PRESETS[preset].atmosphere.ozoneScale;
+    },
+    write: (v) => {
+      ozoneScaleOverride = v;
+      overrides.atmosphere.ozoneAbsorption = [
+        BASE_OZONE[0] * v,
+        BASE_OZONE[1] * v,
+        BASE_OZONE[2] * v
+      ];
+      publishOverrides();
+    },
+    options: { min: 0.0, max: 3.0, step: 0.05 }
+  });
+
+  const astroSub = panel.folder("天文历与晴空 IBL", false, atmoFolder);
+  panel.bind(astroSub, {
+    label: "观测纬度 (°)",
+    read: () => scene()?.weather.astronomyConfigSnapshot.latitudeDeg ?? 35,
+    write: (v) => {
+      const s = ensureEnabled();
+      if (!s) return;
+      s.weather.setAstronomy({ latitudeDeg: v, override: null });
+      publishOverrides(false);
+    },
+    options: { min: -89, max: 89, step: 1 }
+  });
+
+  panel.bind(astroSub, {
+    label: "年积日 (Day of Year)",
+    read: () => scene()?.weather.astronomyConfigSnapshot.dayOfYear ?? 172,
+    write: (v) => {
+      const s = ensureEnabled();
+      if (!s) return;
+      s.weather.setAstronomy({ dayOfYear: Math.round(v), override: null });
+      publishOverrides(false);
+    },
+    options: { min: 1, max: 365, step: 1 }
+  });
+
+  panel.bind(astroSub, {
+    label: "正北世界方位 (°)",
+    read: () => scene()?.weather.astronomyConfigSnapshot.northAzimuthDeg ?? 180,
+    write: (v) => {
+      const s = ensureEnabled();
+      if (!s) return;
+      s.weather.setAstronomy({ northAzimuthDeg: v, override: null });
+      publishOverrides(false);
+    },
+    options: { min: 0, max: 360, step: 5 }
+  });
+
+  panel.bind(astroSub, {
+    label: "月相照明度",
+    read: () => scene()?.weather.astronomyConfigSnapshot.moonPhase ?? 0.78,
+    write: (v) => {
+      const s = ensureEnabled();
+      if (!s) return;
+      s.weather.setAstronomy({ moonPhase: v });
+      publishOverrides(false);
+    },
+    options: { min: 0, max: 1, step: 0.02 }
+  });
+
+  panel.bind(astroSub, {
+    label: "月轨时差 (h)",
+    read: () => scene()?.weather.astronomyConfigSnapshot.moonOrbitalOffsetHours ?? 12.2,
+    write: (v) => {
+      const s = ensureEnabled();
+      if (!s) return;
+      s.weather.setAstronomy({ moonOrbitalOffsetHours: v });
+      publishOverrides(false);
+    },
+    options: { min: 0, max: 23.8, step: 0.2 }
+  });
+
+  panel.bind(astroSub, {
+    label: "动态晴空 IBL 更新",
+    read: () => renderer()?.physical_clear_sky_ibl_updates_enabled ?? true,
+    write: (v) => {
+      const r = renderer();
+      if (r) r.physical_clear_sky_ibl_updates_enabled = v;
+    }
+  });
+
+  panel.bind(astroSub, {
+    label: "IBL 水平探针步距 (m)",
+    read: () => renderer()?.physical_clear_sky_probe_spacing_meters[0] ?? 500,
+    write: (v) => {
+      const r = renderer();
+      if (!r) return;
+      r.setPhysicalClearSkyProbeSpacingMeters(v, r.physical_clear_sky_probe_spacing_meters[1]!);
+    },
+    options: { min: 100, max: 2000, step: 50 }
+  });
+
+  panel.bind(astroSub, {
+    label: "IBL 垂直探针步距 (m)",
+    read: () => renderer()?.physical_clear_sky_probe_spacing_meters[1] ?? 50,
+    write: (v) => {
+      const r = renderer();
+      if (!r) return;
+      r.setPhysicalClearSkyProbeSpacingMeters(r.physical_clear_sky_probe_spacing_meters[0]!, v);
+    },
+    options: { min: 5, max: 200, step: 5 }
+  });
+
+  // --- 3. 体积云与高层卷云 ---
   const cloudFolder = panel.group("环境", "体积云与高层卷云", false);
+  const isCloudsActive = () =>
+    Boolean(scene()?.weather.snapshot().enabled && scene()?.weather.snapshot().controls.cloudsEnabled);
+  const syncCloudBadge = () => {
+    const on = isCloudsActive();
+    cloudFolder.setBadge?.(on ? "开" : "关", on ? "on" : "off");
+  };
+  syncCloudBadge();
+  panel.onRefresh(syncCloudBadge, { folder: envDir });
 
   panel.bind(cloudFolder, {
     label: "启用体积云",
-    read: () => scene()?.weather.snapshot().controls.cloudsEnabled ?? false,
+    read: () => isCloudsActive(),
     write: (v) => {
       const s = ensureEnabled();
       if (!s) return;
       s.weather.configure({ cloudsEnabled: v });
+      syncCloudBadge();
       onWeatherChange?.();
       panel.invalidate();
     }
@@ -439,6 +605,7 @@ export function mountWeatherControls(options: WeatherPanelOptions): WeatherPanel
       onWeatherChange?.();
       panel.invalidate();
     },
+    disabled: () => !isCloudsActive(),
     options: {
       options: {
         "Performance (1/4 2×2)": "performance",
@@ -461,6 +628,7 @@ export function mountWeatherControls(options: WeatherPanelOptions): WeatherPanel
       onWeatherChange?.();
       panel.invalidate();
     },
+    disabled: () => !isCloudsActive(),
     options: { min: 0, max: 1, step: 0.02 }
   });
 
@@ -477,85 +645,54 @@ export function mountWeatherControls(options: WeatherPanelOptions): WeatherPanel
       onWeatherChange?.();
       panel.invalidate();
     },
+    disabled: () => !isCloudsActive(),
     options: { min: 0, max: 1, step: 0.02 }
   });
 
+  const readCloudField = <K extends keyof Omit<PhysicalWeatherSnapshot, "revision" | "field">>(
+    key: K,
+    fallback: number
+  ): number => {
+    const ov = overrides.clouds[key];
+    if (typeof ov === "number") return ov;
+    const live = scene()?.physical_environment.snapshot().weather?.[key];
+    if (typeof live === "number") return live;
+    const preset = scene()?.weather.snapshot().preset ?? "partlyCloudy";
+    const defVal = (WEATHER_PRESETS[preset].clouds as unknown as Record<string, unknown>)[key as string];
+    return typeof defVal === "number" ? defVal : fallback;
+  };
+
   panel.bind(cloudFolder, {
     label: "云底高度 (m)",
-    read: () => {
-      const preset = scene()?.weather.snapshot().preset ?? "partlyCloudy";
-      return overrides.clouds.cloudBaseAltitude ?? WEATHER_PRESETS[preset].clouds.cloudBaseAltitude;
-    },
+    read: () => Math.round(readCloudField("cloudBaseAltitude", 1480)),
     write: (v) => {
       overrides.clouds.cloudBaseAltitude = v;
       publishOverrides();
     },
+    disabled: () => !isCloudsActive(),
     options: { min: 400, max: 4500, step: 50 }
   });
 
   panel.bind(cloudFolder, {
     label: "云层厚度 (m)",
-    read: () => {
-      const preset = scene()?.weather.snapshot().preset ?? "partlyCloudy";
-      return overrides.clouds.cloudThickness ?? WEATHER_PRESETS[preset].clouds.cloudThickness;
-    },
+    read: () => Math.round(readCloudField("cloudThickness", 3100)),
     write: (v) => {
       overrides.clouds.cloudThickness = v;
       publishOverrides();
     },
+    disabled: () => !isCloudsActive(),
     options: { min: 600, max: 8000, step: 100 }
   });
 
   panel.bind(cloudFolder, {
     label: "云密度倍率",
-    read: () => {
-      const preset = scene()?.weather.snapshot().preset ?? "partlyCloudy";
-      return overrides.clouds.densityScale ?? WEATHER_PRESETS[preset].clouds.densityScale;
-    },
+    read: () => Number(readCloudField("densityScale", 0.072).toFixed(3)),
     write: (v) => {
       overrides.clouds.densityScale = v;
       publishOverrides();
     },
+    disabled: () => !isCloudsActive(),
     options: { min: 0.005, max: 0.14, step: 0.002 }
-  });
-
-  panel.bind(cloudFolder, {
-    label: "边缘侵蚀强度",
-    read: () => {
-      const preset = scene()?.weather.snapshot().preset ?? "partlyCloudy";
-      return overrides.clouds.erosionStrength ?? WEATHER_PRESETS[preset].clouds.erosionStrength;
-    },
-    write: (v) => {
-      overrides.clouds.erosionStrength = v;
-      publishOverrides();
-    },
-    options: { min: 0, max: 1.2, step: 0.02 }
-  });
-
-  panel.bind(cloudFolder, {
-    label: "Curl 涡旋强度",
-    read: () => {
-      const preset = scene()?.weather.snapshot().preset ?? "partlyCloudy";
-      return overrides.clouds.curlStrength ?? WEATHER_PRESETS[preset].clouds.curlStrength;
-    },
-    write: (v) => {
-      overrides.clouds.curlStrength = v;
-      publishOverrides();
-    },
-    options: { min: 0, max: 1.5, step: 0.02 }
-  });
-
-  panel.bind(cloudFolder, {
-    label: "银边相函数 g",
-    read: () => {
-      const preset = scene()?.weather.snapshot().preset ?? "partlyCloudy";
-      return overrides.clouds.phaseG ?? WEATHER_PRESETS[preset].clouds.phaseG;
-    },
-    write: (v) => {
-      overrides.clouds.phaseG = v;
-      publishOverrides();
-    },
-    options: { min: 0.3, max: 0.92, step: 0.02 }
   });
 
   panel.bind(cloudFolder, {
@@ -571,19 +708,62 @@ export function mountWeatherControls(options: WeatherPanelOptions): WeatherPanel
       onWeatherChange?.();
       panel.invalidate();
     },
+    disabled: () => !isCloudsActive(),
     options: { min: 0, max: 1, step: 0.02 }
   });
 
-  // --- 4. 指数高度雾 ---
-  const fogFolder = panel.group("环境", "指数高度雾", false);
+  const cloudAdv = panel.folder("云形细节与多散射", false, cloudFolder);
+  for (const [key, label, min, max, step, fallback] of [
+    ["shapeScale", "基础形状平铺 (m)", 1000, 8000, 100, 2400],
+    ["detailScale", "细节侵蚀平铺 (m)", 250, 2000, 20, 450],
+    ["erosionStrength", "边缘侵蚀强度", 0, 1.2, 0.02, 0.76],
+    ["curlStrength", "Curl 涡旋强度", 0, 1.5, 0.02, 0.58],
+    ["phaseG", "银边相函数 g", 0.3, 0.92, 0.02, 0.78],
+    ["multiScatterBoost", "多散射强度 a", 0.1, 0.82, 0.02, 0.78],
+    ["multiScatterExtinction", "多散射消光 b", 0.15, 0.85, 0.02, 0.32],
+    ["ambientGroundMultiplier", "云底环境光系数", 0, 0.85, 0.02, 0.46],
+    ["groundBounceScale", "地面反光系数", 0, 2.0, 0.05, 0.62],
+    ["selfShadowDistance", "自阴影步进距 (m)", 800, 8000, 100, 3200],
+    ["weatherTileMeters", "天气图平铺 (m)", 15000, 100000, 1000, 48000],
+    ["cirrusAltitude", "高层卷云高度 (m)", 6000, 18000, 200, 10200]
+  ] as const) {
+    panel.bind(cloudAdv, {
+      label,
+      read: () => readCloudField(key, fallback),
+      write: (v) => {
+        overrides.clouds[key] = v;
+        publishOverrides();
+      },
+      disabled: () => !isCloudsActive(),
+      options: { min, max, step }
+    });
+  }
+
+  // --- 4. 高度雾、Froxel 与太阳光束 ---
+  const fogFolder = panel.group("环境", "高度雾、Froxel 与太阳光束", false);
+  const isFogActive = () =>
+    Boolean(scene()?.weather.snapshot().enabled && scene()?.weather.snapshot().controls.fogEnabled);
+  const isFroxelActive = () =>
+    isFogActive() && Boolean(scene()?.weather.snapshot().controls.froxelEnabled);
+  const isShaftsActive = () =>
+    Boolean(scene()?.weather.snapshot().enabled && scene()?.weather.snapshot().controls.lightShaftsEnabled);
+
+  const syncFogBadge = () => {
+    const fOn = isFogActive();
+    const xOn = isFroxelActive();
+    fogFolder.setBadge?.(xOn ? "Froxel 开" : fOn ? "高度雾" : "关", fOn ? "on" : "off");
+  };
+  syncFogBadge();
+  panel.onRefresh(syncFogBadge, { folder: envDir });
 
   panel.bind(fogFolder, {
     label: "启用指数高度雾",
-    read: () => scene()?.weather.snapshot().controls.fogEnabled ?? false,
+    read: () => isFogActive(),
     write: (v) => {
       const s = ensureEnabled();
       if (!s) return;
       s.weather.configure({ fogEnabled: v });
+      syncFogBadge();
       onWeatherChange?.();
       panel.invalidate();
     }
@@ -602,6 +782,7 @@ export function mountWeatherControls(options: WeatherPanelOptions): WeatherPanel
       fogVisKmOverride = v;
       syncFogScattering();
     },
+    disabled: () => !isFogActive(),
     options: { min: 0.3, max: 60, step: 0.2 }
   });
 
@@ -612,6 +793,7 @@ export function mountWeatherControls(options: WeatherPanelOptions): WeatherPanel
       overrides.fog.baseHeight = v;
       publishOverrides();
     },
+    disabled: () => !isFogActive(),
     options: { min: -50, max: 300, step: 2 }
   });
 
@@ -622,50 +804,100 @@ export function mountWeatherControls(options: WeatherPanelOptions): WeatherPanel
       overrides.fog.heightFalloff = v;
       publishOverrides();
     },
+    disabled: () => !isFogActive(),
     options: { min: 0.001, max: 0.2, step: 0.002 }
   });
 
   panel.bind(fogFolder, {
-    label: "次层低空雾倍率",
-    read: () => Number((scene()?.volumetrics.heightFog.secondDensity ?? 0.75).toFixed(2)),
+    label: "启用 3D Froxel 体积雾",
+    read: () => isFroxelActive(),
     write: (v) => {
-      overrides.fog.secondDensity = v;
-      publishOverrides();
+      const s = ensureEnabled();
+      if (!s) return;
+      s.weather.configure({ froxelEnabled: v });
+      syncFogBadge();
+      onWeatherChange?.();
+      panel.invalidate();
     },
-    options: { min: 0, max: 8, step: 0.1 }
+    disabled: () => !isFogActive()
   });
 
   panel.bind(fogFolder, {
-    label: "起雾距离 (m)",
-    read: () => Number((scene()?.volumetrics.heightFog.startDistance ?? 0).toFixed(1)),
+    label: "Froxel 分辨率档位",
+    read: () => scene()?.weather.snapshot().controls.fogQuality ?? "balanced",
     write: (v) => {
-      overrides.fog.startDistance = v;
-      publishOverrides();
+      const s = ensureEnabled();
+      if (!s) return;
+      s.weather.configure({ fogQuality: v as FroxelFogQuality });
+      onWeatherChange?.();
+      panel.invalidate();
     },
-    options: { min: 0, max: 500, step: 5 }
+    disabled: () => !isFroxelActive(),
+    options: {
+      options: {
+        "Performance (128×72×64)": "performance",
+        "Balanced (160×90×64)": "balanced",
+        "Quality (160×90×96)": "quality"
+      }
+    }
   });
 
   panel.bind(fogFolder, {
-    label: "最大不透明度",
-    read: () => Number((scene()?.volumetrics.heightFog.maxOpacity ?? 1).toFixed(2)),
+    label: "Froxel 最大距离 (m)",
+    read: () => Math.round(scene()?.volumetrics.heightFog.froxelMaxDistance ?? 240),
     write: (v) => {
-      overrides.fog.maxOpacity = v;
+      overrides.fog.froxelMaxDistance = v;
       publishOverrides();
     },
-    options: { min: 0, max: 1, step: 0.02 }
+    disabled: () => !isFroxelActive(),
+    options: { min: 30, max: 400, step: 10 }
   });
 
   panel.bind(fogFolder, {
-    label: "散射相函数 g",
-    read: () => Number((scene()?.volumetrics.heightFog.g ?? 0.68).toFixed(2)),
+    label: "VSM 体积光阴影",
+    read: () => scene()?.volumetrics.heightFog.shadows ?? true,
     write: (v) => {
-      overrides.fog.g = v;
+      overrides.fog.shadows = v;
       publishOverrides();
     },
-    options: { min: -0.5, max: 0.92, step: 0.02 }
+    disabled: () => !isFroxelActive()
   });
 
   panel.bind(fogFolder, {
+    label: "局部灯体积散射",
+    read: () => scene()?.volumetrics.heightFog.localLighting ?? false,
+    write: (v) => {
+      overrides.fog.localLighting = v;
+      publishOverrides();
+    },
+    disabled: () => !isFroxelActive()
+  });
+
+  panel.bind(fogFolder, {
+    label: "启用屏幕太阳光束",
+    read: () => isShaftsActive(),
+    write: (v) => {
+      const s = ensureEnabled();
+      if (!s) return;
+      s.weather.configure({ lightShaftsEnabled: v });
+      onWeatherChange?.();
+      panel.invalidate();
+    }
+  });
+
+  panel.bind(fogFolder, {
+    label: "光束强度",
+    read: () => Number((scene()?.volumetrics.lightShafts.intensity ?? 0.22).toFixed(2)),
+    write: (v) => {
+      overrides.lightShafts.intensity = v;
+      publishOverrides();
+    },
+    disabled: () => !isShaftsActive(),
+    options: { min: 0, max: 2, step: 0.02 }
+  });
+
+  const fogColorSub = panel.folder("高度雾颜色与次层", false, fogFolder);
+  panel.bind(fogColorSub, {
     label: "雾基础颜色 (Albedo)",
     read: () => {
       const fogSnap = scene()?.volumetrics.heightFog;
@@ -681,19 +913,23 @@ export function mountWeatherControls(options: WeatherPanelOptions): WeatherPanel
     write: (hex) => {
       fogColorOverride = hexToLinearRgb(hex);
       syncFogScattering();
-    }
+    },
+    disabled: () => !isFogActive(),
+    options: { view: "color" }
   });
 
-  panel.bind(fogFolder, {
+  panel.bind(fogColorSub, {
     label: "太阳前向散射色",
     read: () => linearRgbToHex(scene()?.volumetrics.heightFog.inscatterColor ?? [1, 0.97, 0.92]),
     write: (hex) => {
       overrides.fog.inscatterColor = hexToLinearRgb(hex);
       publishOverrides();
-    }
+    },
+    disabled: () => !isFogActive(),
+    options: { view: "color" }
   });
 
-  panel.bind(fogFolder, {
+  panel.bind(fogColorSub, {
     label: "雾自发光底色",
     read: () => {
       const e = scene()?.volumetrics.heightFog.emissiveColor ?? [0, 0, 0];
@@ -711,123 +947,234 @@ export function mountWeatherControls(options: WeatherPanelOptions): WeatherPanel
         rgb[2] * FOG_EMISSIVE_UI_SCALE
       ];
       publishOverrides();
-    }
-  });
-
-  // --- 5. 3D Froxel 体积雾与太阳光束 ---
-  const froxelFolder = panel.group("环境", "3D Froxel 体积雾与太阳光束", false);
-
-  panel.bind(froxelFolder, {
-    label: "启用 3D Froxel 体积雾",
-    read: () => scene()?.weather.snapshot().controls.froxelEnabled ?? false,
-    write: (v) => {
-      const s = ensureEnabled();
-      if (!s) return;
-      s.weather.configure({ froxelEnabled: v });
-      onWeatherChange?.();
-      panel.invalidate();
-    }
-  });
-
-  panel.bind(froxelFolder, {
-    label: "Froxel 分辨率档位",
-    read: () => scene()?.weather.snapshot().controls.fogQuality ?? "balanced",
-    write: (v) => {
-      const s = ensureEnabled();
-      if (!s) return;
-      s.weather.configure({ fogQuality: v as FroxelFogQuality });
-      onWeatherChange?.();
-      panel.invalidate();
     },
-    options: {
-      options: {
-        "Performance (128×72×64)": "performance",
-        "Balanced (160×90×64)": "balanced",
-        "Quality (160×90×96)": "quality"
-      }
-    }
+    disabled: () => !isFogActive(),
+    options: { view: "color" }
   });
 
-  panel.bind(froxelFolder, {
-    label: "Froxel 最大距离 (m)",
-    read: () => Math.round(scene()?.volumetrics.heightFog.froxelMaxDistance ?? 240),
+  panel.bind(fogColorSub, {
+    label: "次层低空雾倍率",
+    read: () => Number((scene()?.volumetrics.heightFog.secondDensity ?? 0.75).toFixed(2)),
     write: (v) => {
-      overrides.fog.froxelMaxDistance = v;
+      overrides.fog.secondDensity = v;
       publishOverrides();
     },
-    options: { min: 30, max: 400, step: 10 }
+    disabled: () => !isFogActive(),
+    options: { min: 0, max: 8, step: 0.1 }
   });
 
-  panel.bind(froxelFolder, {
+  panel.bind(fogColorSub, {
+    label: "次层基准高度 (m)",
+    read: () => Number((scene()?.volumetrics.heightFog.secondBaseHeight ?? 5).toFixed(1)),
+    write: (v) => {
+      overrides.fog.secondBaseHeight = v;
+      publishOverrides();
+    },
+    disabled: () => !isFogActive(),
+    options: { min: -20, max: 100, step: 1 }
+  });
+
+  panel.bind(fogColorSub, {
+    label: "次层高度衰减",
+    read: () => Number((scene()?.volumetrics.heightFog.secondHeightFalloff ?? 0.05).toFixed(4)),
+    write: (v) => {
+      overrides.fog.secondHeightFalloff = v;
+      publishOverrides();
+    },
+    disabled: () => !isFogActive(),
+    options: { min: 0.005, max: 0.4, step: 0.005 }
+  });
+
+  panel.bind(fogColorSub, {
+    label: "起雾距离 (m)",
+    read: () => Number((scene()?.volumetrics.heightFog.startDistance ?? 0).toFixed(1)),
+    write: (v) => {
+      overrides.fog.startDistance = v;
+      publishOverrides();
+    },
+    disabled: () => !isFogActive(),
+    options: { min: 0, max: 500, step: 5 }
+  });
+
+  panel.bind(fogColorSub, {
+    label: "最远积分距离 (km)",
+    read: () => Number(((scene()?.volumetrics.heightFog.maxDistance ?? 100000) / 1000).toFixed(1)),
+    write: (v) => {
+      overrides.fog.maxDistance = Math.max(500, v * 1000);
+      publishOverrides();
+    },
+    disabled: () => !isFogActive(),
+    options: { min: 0.5, max: 100, step: 0.5 }
+  });
+
+  panel.bind(fogColorSub, {
+    label: "最大不透明度",
+    read: () => Number((scene()?.volumetrics.heightFog.maxOpacity ?? 1).toFixed(2)),
+    write: (v) => {
+      overrides.fog.maxOpacity = v;
+      publishOverrides();
+    },
+    disabled: () => !isFogActive(),
+    options: { min: 0, max: 1, step: 0.02 }
+  });
+
+  panel.bind(fogColorSub, {
+    label: "散射相函数 g",
+    read: () => Number((scene()?.volumetrics.heightFog.g ?? 0.68).toFixed(2)),
+    write: (v) => {
+      overrides.fog.g = v;
+      publishOverrides();
+    },
+    disabled: () => !isFogActive(),
+    options: { min: -0.5, max: 0.92, step: 0.02 }
+  });
+
+  panel.bind(fogColorSub, {
+    label: "太阳前向锥指数",
+    read: () => Number((scene()?.volumetrics.heightFog.inscatterExponent ?? 6).toFixed(1)),
+    write: (v) => {
+      overrides.fog.inscatterExponent = v;
+      publishOverrides();
+    },
+    disabled: () => !isFogActive(),
+    options: { min: 0, max: 24, step: 0.5 }
+  });
+
+  panel.bind(fogColorSub, {
+    label: "天空环境光贡献",
+    read: () => Number((scene()?.volumetrics.heightFog.skyContribution ?? 1).toFixed(2)),
+    write: (v) => {
+      overrides.fog.skyContribution = v;
+      publishOverrides();
+    },
+    disabled: () => !isFogActive(),
+    options: { min: 0, max: 2, step: 0.05 }
+  });
+
+  const froxelAdv = panel.folder("Froxel 与光束细参", false, fogFolder);
+  panel.bind(froxelAdv, {
+    label: "Froxel 近距 (m)",
+    read: () => Number((scene()?.volumetrics.heightFog.froxelNear ?? 0.5).toFixed(2)),
+    write: (v) => {
+      overrides.fog.froxelNear = v;
+      publishOverrides();
+    },
+    disabled: () => !isFroxelActive(),
+    options: { min: 0.2, max: 10, step: 0.1 }
+  });
+
+  panel.bind(froxelAdv, {
+    label: "时域混合权",
+    read: () => Number((scene()?.volumetrics.heightFog.temporalBlend ?? 0.9).toFixed(2)),
+    write: (v) => {
+      overrides.fog.temporalBlend = v;
+      publishOverrides();
+    },
+    disabled: () => !isFroxelActive(),
+    options: { min: 0, max: 0.95, step: 0.02 }
+  });
+
+  panel.bind(froxelAdv, {
     label: "3D 晨雾噪声强度",
     read: () => Number((scene()?.volumetrics.heightFog.noiseStrength ?? 0.18).toFixed(2)),
     write: (v) => {
       overrides.fog.noiseStrength = v;
       publishOverrides();
     },
+    disabled: () => !isFroxelActive(),
     options: { min: 0, max: 1, step: 0.02 }
   });
 
-  panel.bind(froxelFolder, {
-    label: "VSM 体积光阴影",
-    read: () => scene()?.volumetrics.heightFog.shadows ?? true,
+  panel.bind(froxelAdv, {
+    label: "3D 晨雾噪声尺度",
+    read: () => Number((scene()?.volumetrics.heightFog.noiseScale ?? 0.018).toFixed(4)),
     write: (v) => {
-      overrides.fog.shadows = v;
-      publishOverrides();
-    }
-  });
-
-  panel.bind(froxelFolder, {
-    label: "局部灯体积散射",
-    read: () => scene()?.volumetrics.heightFog.localLighting ?? false,
-    write: (v) => {
-      overrides.fog.localLighting = v;
-      publishOverrides();
-    }
-  });
-
-  panel.bind(froxelFolder, {
-    label: "启用屏幕太阳光束",
-    read: () => scene()?.weather.snapshot().controls.lightShaftsEnabled ?? false,
-    write: (v) => {
-      const s = ensureEnabled();
-      if (!s) return;
-      s.weather.configure({ lightShaftsEnabled: v });
-      onWeatherChange?.();
-      panel.invalidate();
-    }
-  });
-
-  panel.bind(froxelFolder, {
-    label: "光束强度",
-    read: () => Number((scene()?.volumetrics.lightShafts.intensity ?? 0.22).toFixed(2)),
-    write: (v) => {
-      overrides.lightShafts.intensity = v;
+      overrides.fog.noiseScale = v;
       publishOverrides();
     },
-    options: { min: 0, max: 2, step: 0.02 }
+    disabled: () => !isFroxelActive(),
+    options: { min: 0.002, max: 0.1, step: 0.002 }
   });
 
-  panel.bind(froxelFolder, {
-    label: "光束径向衰减",
+  panel.bind(froxelAdv, {
+    label: "XY 空间滤波",
+    read: () => scene()?.volumetrics.heightFog.spatialFilter ?? true,
+    write: (v) => {
+      overrides.fog.spatialFilter = v;
+      publishOverrides();
+    },
+    disabled: () => !isFroxelActive()
+  });
+
+  panel.bind(froxelAdv, {
+    label: "光束径向衰减 (decay)",
     read: () => Number((scene()?.volumetrics.lightShafts.decay ?? 0.94).toFixed(3)),
     write: (v) => {
       overrides.lightShafts.decay = v;
       publishOverrides();
     },
+    disabled: () => !isShaftsActive(),
     options: { min: 0.75, max: 0.99, step: 0.005 }
   });
 
-  // --- 6. 3D 粒子雨雪与地表湿滑积雪 ---
-  const precipFolder = panel.group("环境", "3D 粒子雨雪与地表响应", false);
+  panel.bind(froxelAdv, {
+    label: "光束步进密度 (density)",
+    read: () => Number((scene()?.volumetrics.lightShafts.density ?? 0.82).toFixed(2)),
+    write: (v) => {
+      overrides.lightShafts.density = v;
+      publishOverrides();
+    },
+    disabled: () => !isShaftsActive(),
+    options: { min: 0.2, max: 1.4, step: 0.04 }
+  });
+
+  panel.bind(froxelAdv, {
+    label: "光束采样权重 (weight)",
+    read: () => Number((scene()?.volumetrics.lightShafts.weight ?? 0.35).toFixed(2)),
+    write: (v) => {
+      overrides.lightShafts.weight = v;
+      publishOverrides();
+    },
+    disabled: () => !isShaftsActive(),
+    options: { min: 0.05, max: 1.0, step: 0.02 }
+  });
+
+  // --- 5. 降水与地表响应 ---
+  const precipFolder = panel.group("环境", "降水与地表响应", false);
+  const isPrecipActive = () =>
+    Boolean(scene()?.weather.snapshot().enabled && scene()?.weather.snapshot().controls.precipitationEnabled);
+  const isSurfaceActive = () =>
+    Boolean(scene()?.weather.snapshot().enabled && scene()?.weather.snapshot().controls.surfaceWeatherEnabled);
+
+  const syncPrecipBadge = () => {
+    const snap = scene()?.weather.snapshot();
+    if (!snap?.enabled) {
+      precipFolder.setBadge?.("关", "off");
+      return;
+    }
+    const rainOn = snap.controls.precipitationEnabled && snap.precipitation.intensity > 0.01;
+    const wetOrSnow =
+      snap.controls.surfaceWeatherEnabled &&
+      (snap.surface.wetness > 0.02 || snap.surface.snowAccumulation > 0.02);
+    if (rainOn) {
+      precipFolder.setBadge?.(snap.precipitation.type === "snow" ? "降雪" : "降雨", "on");
+    } else if (wetOrSnow) {
+      precipFolder.setBadge?.("地表响应", "on");
+    } else {
+      precipFolder.setBadge?.(snap.controls.precipitationEnabled ? "待命" : "关", "off");
+    }
+  };
+  syncPrecipBadge();
+  panel.onRefresh(syncPrecipBadge, { folder: envDir });
 
   panel.bind(precipFolder, {
     label: "启用 GPU 3D 环绕降水",
-    read: () => scene()?.weather.snapshot().controls.precipitationEnabled ?? false,
+    read: () => isPrecipActive(),
     write: (v) => {
       const s = ensureEnabled();
       if (!s) return;
       s.weather.configure({ precipitationEnabled: v });
+      syncPrecipBadge();
       onWeatherChange?.();
       panel.invalidate();
     }
@@ -843,6 +1190,7 @@ export function mountWeatherControls(options: WeatherPanelOptions): WeatherPanel
       onWeatherChange?.();
       panel.invalidate();
     },
+    disabled: () => !isPrecipActive(),
     options: {
       options: {
         "Performance (16k 3D粒子)": "performance",
@@ -861,9 +1209,11 @@ export function mountWeatherControls(options: WeatherPanelOptions): WeatherPanel
       s.weather.configure({
         precipitationType: v === "preset" ? undefined : (v as PrecipitationType)
       });
+      syncPrecipBadge();
       onWeatherChange?.();
       panel.invalidate();
     },
+    disabled: () => !isPrecipActive(),
     options: {
       options: {
         跟随天气预设: "preset",
@@ -881,45 +1231,22 @@ export function mountWeatherControls(options: WeatherPanelOptions): WeatherPanel
       const s = ensureEnabled();
       if (!s) return;
       s.weather.configure({ precipitationIntensity: v });
+      syncPrecipBadge();
       onWeatherChange?.();
       panel.invalidate();
     },
+    disabled: () => !isPrecipActive(),
     options: { min: 0, max: 1, step: 0.02 }
   });
 
   panel.bind(precipFolder, {
-    label: "雨滴/雪花尺寸",
-    read: () => Number((scene()?.weather.snapshot().controls.dropletSize ?? 1).toFixed(2)),
-    write: (v) => {
-      const s = ensureEnabled();
-      if (!s) return;
-      s.weather.configure({ dropletSize: v });
-      onWeatherChange?.();
-      panel.invalidate();
-    },
-    options: { min: 0.4, max: 2.5, step: 0.05 }
-  });
-
-  panel.bind(precipFolder, {
-    label: "雨丝拉伸倍率",
-    read: () => Number((scene()?.weather.snapshot().controls.streakLength ?? 1).toFixed(2)),
-    write: (v) => {
-      const s = ensureEnabled();
-      if (!s) return;
-      s.weather.configure({ streakLength: v });
-      onWeatherChange?.();
-      panel.invalidate();
-    },
-    options: { min: 0.4, max: 2.5, step: 0.05 }
-  });
-
-  panel.bind(precipFolder, {
     label: "启用地表潮湿与积雪",
-    read: () => scene()?.weather.snapshot().controls.surfaceWeatherEnabled ?? false,
+    read: () => isSurfaceActive(),
     write: (v) => {
       const s = ensureEnabled();
       if (!s) return;
       s.weather.configure({ surfaceWeatherEnabled: v });
+      syncPrecipBadge();
       onWeatherChange?.();
       panel.invalidate();
     }
@@ -932,9 +1259,11 @@ export function mountWeatherControls(options: WeatherPanelOptions): WeatherPanel
       const s = ensureEnabled();
       if (!s) return;
       s.weather.setInertiaState({ wetness: v });
+      syncPrecipBadge();
       onWeatherChange?.();
       panel.invalidate();
     },
+    disabled: () => !isSurfaceActive(),
     options: { min: 0, max: 1, step: 0.02 }
   });
 
@@ -948,16 +1277,7 @@ export function mountWeatherControls(options: WeatherPanelOptions): WeatherPanel
       onWeatherChange?.();
       panel.invalidate();
     },
-    options: { min: 0, max: 1, step: 0.02 }
-  });
-
-  panel.bind(precipFolder, {
-    label: "雨滴涟漪强度",
-    read: () => Number((overrides.surface.rippleIntensity ?? 0.65).toFixed(2)),
-    write: (v) => {
-      overrides.surface.rippleIntensity = v;
-      publishOverrides();
-    },
+    disabled: () => !isSurfaceActive(),
     options: { min: 0, max: 1, step: 0.02 }
   });
 
@@ -968,42 +1288,120 @@ export function mountWeatherControls(options: WeatherPanelOptions): WeatherPanel
       const s = ensureEnabled();
       if (!s) return;
       s.weather.setInertiaState({ snowAccumulation: v });
+      syncPrecipBadge();
       onWeatherChange?.();
       panel.invalidate();
     },
+    disabled: () => !isSurfaceActive(),
     options: { min: 0, max: 1, step: 0.02 }
   });
 
-  panel.bind(precipFolder, {
+  const precipAdv = panel.folder("粒子形态与地表物理", false, precipFolder);
+  panel.bind(precipAdv, {
+    label: "雨滴/雪花尺寸",
+    read: () => Number((scene()?.weather.snapshot().precipitation.dropletSize ?? 1).toFixed(2)),
+    write: (v) => {
+      const s = ensureEnabled();
+      if (!s) return;
+      s.weather.configure({ dropletSize: v });
+      onWeatherChange?.();
+      panel.invalidate();
+    },
+    disabled: () => !isPrecipActive(),
+    options: { min: 0.4, max: 2.5, step: 0.05 }
+  });
+
+  panel.bind(precipAdv, {
+    label: "雨丝拉伸倍率",
+    read: () => Number((scene()?.weather.snapshot().precipitation.streakLength ?? 1).toFixed(2)),
+    write: (v) => {
+      const s = ensureEnabled();
+      if (!s) return;
+      s.weather.configure({ streakLength: v });
+      onWeatherChange?.();
+      panel.invalidate();
+    },
+    disabled: () => !isPrecipActive(),
+    options: { min: 0.4, max: 2.5, step: 0.05 }
+  });
+
+  panel.bind(precipAdv, {
+    label: "雨滴涟漪强度",
+    read: () => {
+      const snap = scene()?.weather.snapshot();
+      return Number(
+        (
+          overrides.surface.rippleIntensity ??
+          snap?.surfaceTuning.rippleIntensity ??
+          (snap?.precipitation.type === "rain" ? snap.precipitation.intensity : 0)
+        ).toFixed(2)
+      );
+    },
+    write: (v) => {
+      overrides.surface.rippleIntensity = v;
+      publishOverrides();
+    },
+    disabled: () => !isSurfaceActive(),
+    options: { min: 0, max: 1, step: 0.02 }
+  });
+
+  panel.bind(precipAdv, {
     label: "积雪坡度阈值 (N.y)",
     read: () => Number((scene()?.weather.snapshot().surfaceTuning.snowSlopeThreshold ?? 0.62).toFixed(2)),
     write: (v) => {
       overrides.surface.snowSlopeThreshold = v;
       publishOverrides();
     },
+    disabled: () => !isSurfaceActive(),
     options: { min: 0.35, max: 0.92, step: 0.02 }
   });
 
-  panel.bind(precipFolder, {
+  panel.bind(precipAdv, {
+    label: "多孔吸水压暗系数",
+    read: () => Number((scene()?.weather.snapshot().surfaceTuning.porosityDefault ?? 0.65).toFixed(2)),
+    write: (v) => {
+      overrides.surface.porosityDefault = v;
+      publishOverrides();
+    },
+    disabled: () => !isSurfaceActive(),
+    options: { min: 0, max: 1, step: 0.02 }
+  });
+
+  panel.bind(precipAdv, {
     label: "积雪冰晶闪点",
     read: () => Number((scene()?.weather.snapshot().surfaceTuning.sparkleIntensity ?? 0.65).toFixed(2)),
     write: (v) => {
       overrides.surface.sparkleIntensity = v;
       publishOverrides();
     },
+    disabled: () => !isSurfaceActive(),
     options: { min: 0, max: 1, step: 0.02 }
   });
 
-  // --- 7. 雷暴闪电与全局风场 ---
+  // --- 6. 雷暴闪电与全局风场 ---
   const stormFolder = panel.group("环境", "雷暴闪电与全局风场", false);
+  const isLightningActive = () =>
+    Boolean(scene()?.weather.snapshot().enabled && scene()?.weather.snapshot().controls.lightningEnabled);
+
+  const syncStormBadge = () => {
+    const snap = scene()?.weather.snapshot();
+    if (!snap?.enabled || !snap.controls.lightningEnabled) {
+      stormFolder.setBadge?.("关", "off");
+      return;
+    }
+    stormFolder.setBadge?.(snap.lightning.frequency > 0.01 ? "活跃" : "待命", snap.lightning.frequency > 0.01 ? "on" : "off");
+  };
+  syncStormBadge();
+  panel.onRefresh(syncStormBadge, { folder: envDir });
 
   panel.bind(stormFolder, {
     label: "启用雷暴闪电",
-    read: () => scene()?.weather.snapshot().controls.lightningEnabled ?? false,
+    read: () => isLightningActive(),
     write: (v) => {
       const s = ensureEnabled();
       if (!s) return;
       s.weather.configure({ lightningEnabled: v });
+      syncStormBadge();
       onWeatherChange?.();
       panel.invalidate();
     }
@@ -1016,9 +1414,11 @@ export function mountWeatherControls(options: WeatherPanelOptions): WeatherPanel
       const s = ensureEnabled();
       if (!s) return;
       s.weather.configure({ lightningFrequency: v });
+      syncStormBadge();
       onWeatherChange?.();
       panel.invalidate();
     },
+    disabled: () => !isLightningActive(),
     options: { min: 0, max: 3, step: 0.05 }
   });
 
@@ -1031,18 +1431,29 @@ export function mountWeatherControls(options: WeatherPanelOptions): WeatherPanel
       s.weather.configure({ exposureHoldEnabled: v });
       onWeatherChange?.();
       panel.invalidate();
-    }
+    },
+    disabled: () => !isLightningActive()
   });
 
-  panel.action(stormFolder, "触发云内闪 (Sheet)", () => {
-    const s = ensureEnabled();
-    s?.weather.triggerLightning({ type: "sheet" });
-  });
+  panel.action(
+    stormFolder,
+    "触发云内闪 (Sheet)",
+    () => {
+      const s = ensureEnabled();
+      s?.weather.triggerLightning({ type: "sheet" });
+    },
+    () => !isLightningActive()
+  );
 
-  panel.action(stormFolder, "触发云地分叉闪电 (Bolt)", () => {
-    const s = ensureEnabled();
-    s?.weather.triggerLightning({ type: "cloud-to-ground" });
-  });
+  panel.action(
+    stormFolder,
+    "触发云地分叉闪电 (Bolt)",
+    () => {
+      const s = ensureEnabled();
+      s?.weather.triggerLightning({ type: "cloud-to-ground" });
+    },
+    () => !isLightningActive()
+  );
 
   panel.bind(stormFolder, {
     label: "风速 (m/s)",
@@ -1089,6 +1500,19 @@ export function mountWeatherControls(options: WeatherPanelOptions): WeatherPanel
     options: { min: 0, max: 1, step: 0.02 }
   });
 
+  panel.bind(stormFolder, {
+    label: "阵风频率 (Hz)",
+    read: () => {
+      const preset = scene()?.weather.snapshot().preset ?? "partlyCloudy";
+      return overrides.wind.gustFrequencyHz ?? WEATHER_PRESETS[preset].wind.gustFrequencyHz;
+    },
+    write: (v) => {
+      overrides.wind.gustFrequencyHz = v;
+      publishOverrides();
+    },
+    options: { min: 0.02, max: 1.0, step: 0.02 }
+  });
+
   return {
     tick(dtSeconds: number) {
       const s = scene();
@@ -1103,6 +1527,27 @@ export function mountWeatherControls(options: WeatherPanelOptions): WeatherPanel
       s.weather.update(dtSeconds);
     },
     applyPreset,
+    mergeOverrides(patch) {
+      if (patch.atmosphere) Object.assign(overrides.atmosphere, patch.atmosphere);
+      if (patch.clouds) Object.assign(overrides.clouds, patch.clouds);
+      if (patch.fog) Object.assign(overrides.fog, patch.fog);
+      if (patch.lightShafts) Object.assign(overrides.lightShafts, patch.lightShafts);
+      if (patch.wind) Object.assign(overrides.wind, patch.wind);
+      if (patch.surface) Object.assign(overrides.surface, patch.surface);
+      if (patch.sunStrength !== undefined) overrides.sunStrength = patch.sunStrength;
+      if (patch.skyLuminanceScale !== undefined) overrides.skyLuminanceScale = patch.skyLuminanceScale;
+      if (patch.fogVisibilityKm !== undefined) fogVisKmOverride = Math.max(0.2, patch.fogVisibilityKm);
+      if (patch.fogColor !== undefined) fogColorOverride = [...patch.fogColor] as readonly [number, number, number];
+      if (patch.fogVisibilityKm !== undefined || patch.fogColor !== undefined) {
+        syncFogScattering(false);
+      } else {
+        publishOverrides(false);
+      }
+    },
+    republishOverrides() {
+      publishOverrides(false);
+    },
+    clearOverrides,
     disableWeather,
     setDayCycle(enabled: boolean) {
       if (enabled) {
@@ -1120,8 +1565,7 @@ export function mountWeatherControls(options: WeatherPanelOptions): WeatherPanel
       if (!s) return;
       s.weather.setAstronomy({ override: null });
       s.weather.setTimeOfDay(hour);
-      onWeatherChange?.();
-      panel.invalidate();
+      publishOverrides(false);
     }
   };
 }

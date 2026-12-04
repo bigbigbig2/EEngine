@@ -1,22 +1,21 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import "./helpers/engine-source-resolution.mjs";
-import { mountEffectModules } from "../shared/panel-modules.ts";
-import { PANEL_DIRECTORIES, controlLocation } from "../shared/panel-layout.ts";
-import { VSM_DEFAULT_SETTINGS, resolveVsmSettings } from "../../engine/src/render/vsm/VsmSettings.ts";
-import {
-  AMBIENT_OCCLUSION_DEFAULT_SETTINGS,
-  resolveAmbientOcclusionSettings
-} from "../../engine/src/render/ao/AmbientOcclusionSettings.ts";
-import {
-  SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS,
-  resolveScreenSpaceReflectionsSettings
-} from "../../engine/src/render/reflections/ScreenSpaceReflectionsSettings.ts";
-import {
-  GLOBAL_ILLUMINATION_DEFAULTS,
-  globalIlluminationSettings
-} from "../../engine/src/render/gi/GlobalIlluminationSettings.ts";
-import { panelFrameControl, allowPanelFrame } from "../shared/panel-frame-control.ts";
+const { mountEffectModules, mountContactShadowModule } = await import("../shared/panel-modules.ts");
+const { PANEL_DIRECTORIES, controlLocation } = await import("../shared/panel-layout.ts");
+const { VSM_DEFAULT_SETTINGS, resolveVsmSettings } = await import(
+  "../../engine/src/render/vsm/VsmSettings.ts"
+);
+const { AMBIENT_OCCLUSION_DEFAULT_SETTINGS, resolveAmbientOcclusionSettings } = await import(
+  "../../engine/src/render/ao/AmbientOcclusionSettings.ts"
+);
+const { SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS, resolveScreenSpaceReflectionsSettings } = await import(
+  "../../engine/src/render/reflections/ScreenSpaceReflectionsSettings.ts"
+);
+const { GLOBAL_ILLUMINATION_DEFAULTS, globalIlluminationSettings } = await import(
+  "../../engine/src/render/gi/GlobalIlluminationSettings.ts"
+);
+const { panelFrameControl, allowPanelFrame } = await import("../shared/panel-frame-control.ts");
 
 function fixture() {
   const bindings = new Map(),
@@ -95,10 +94,54 @@ test("GI profile writes only the GI owner; restore uses the authored preset", ()
 
 test("navigation and observation have stable separate homes", () => {
   assert.equal(PANEL_DIRECTORIES.length, 8);
+  assert.equal(controlLocation("camera", "Scene").directory, "相机");
   assert.equal(controlLocation("reset-camera", "Scene").directory, "相机");
   assert.equal(controlLocation("exposure", "Scene").directory, "后处理");
   assert.equal(controlLocation("vt-view", "虚拟纹理").directory, "诊断");
   assert.equal(controlLocation("foliage-hash-scale", "Geometry").directory, "场景");
+});
+
+test("VSM local light & foliage fields and BendSSS 3-state controls write directly to owners", () => {
+  const { bindings, renderer } = fixture();
+  bindings.get("局部光阴影/启用局部光 VSM").write(false);
+  bindings.get("局部光阴影/局部光法线偏移（texel）").write(2.5);
+  bindings.get("植被与风场阴影/WPO 阴影停用距离（m）").write(64);
+  bindings.get("植被与风场阴影/镂空植被阴影最大距（m）").write(120);
+  assert.equal(renderer.vsmSettings.localShadowsEnabled, false);
+  assert.equal(renderer.vsmSettings.localShadowNormalBias, 2.5);
+  assert.equal(renderer.vsmSettings.wpoDisableDistance, 64);
+  assert.equal(renderer.vsmSettings.alphaTestedShadowMaxDistance, 120);
+
+  const csBindings = new Map();
+  const csPanel = {
+    group: (_dir, title) => title,
+    folder: (title) => title,
+    bind: (folder, setting) => csBindings.set(`${folder}/${setting.label}`, setting),
+    onRefresh: () => {},
+    directory: (title) => title,
+    invalidate: () => {}
+  };
+  const scene = {
+    contactShadows: {
+      enabled: "auto",
+      surfaceThickness: 0.005,
+      bilinearThreshold: 0.06,
+      shadowContrast: 4.0,
+      ignoreEdgePixels: false,
+      useEarlyOut: true,
+      maxLocalLights: 4,
+      localMaxDistance: 18,
+      debugMode: 0
+    }
+  };
+  mountContactShadowModule(csPanel, () => scene);
+  assert.equal(csBindings.get("接触阴影 (BendSSS)/接触阴影模式").read(), "auto");
+  csBindings.get("接触阴影 (BendSSS)/接触阴影模式").write("on");
+  assert.equal(scene.contactShadows.enabled, true);
+  csBindings.get("接触阴影 (BendSSS)/接触阴影模式").write("off");
+  assert.equal(scene.contactShadows.enabled, false);
+  csBindings.get("接触阴影 (BendSSS)/阴影对比度").write(6.0);
+  assert.equal(scene.contactShadows.shadowContrast, 6.0);
 });
 
 test("single step retries admission but stops after one actual submitted frame", () => {

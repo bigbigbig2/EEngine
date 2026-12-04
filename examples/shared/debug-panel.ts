@@ -15,6 +15,7 @@ export type PanelOptionEntry = {
   value: string | number;
   label: string;
   desc?: string;
+  group?: string;
   disabled?: boolean;
 };
 
@@ -34,12 +35,15 @@ export type Setting<T extends SettingValue> = {
   options?: PanelControlOptions;
 };
 
+export type PanelBadgeTone = "on" | "off" | "auto" | "info";
+
 export interface PanelFolder {
   readonly element: HTMLElement;
   readonly directory: PanelDirectory;
   readonly title: string;
   expanded: boolean;
   disabled: boolean;
+  setBadge?(text: string, tone?: PanelBadgeTone): void;
   on(event: "fold", listener: (ev: { expanded: boolean }) => void): () => void;
 }
 
@@ -138,6 +142,7 @@ class NativeFolder implements PanelFolder {
   readonly title: string;
   readonly isDirectoryRoot: boolean;
   private readonly head: HTMLButtonElement | null;
+  private readonly badgeEl: HTMLSpanElement | null;
   private readonly foldListeners = new Set<(ev: { expanded: boolean }) => void>();
   private _expanded: boolean;
   private _disabled = false;
@@ -163,6 +168,7 @@ class NativeFolder implements PanelFolder {
       this.element.dataset.directory = options.directory;
       this.body = this.element;
       this.head = null;
+      this.badgeEl = null;
       return;
     }
 
@@ -176,9 +182,10 @@ class NativeFolder implements PanelFolder {
     head.type = "button";
     head.className = "example-section-head";
     head.setAttribute("aria-expanded", String(options.expanded));
-    head.innerHTML = `<span class="example-section-head-left">${ICON_CHEVRON}<span class="example-section-title"></span></span><span class="example-section-dir-tag"></span>`;
+    head.innerHTML = `<span class="example-section-head-left">${ICON_CHEVRON}<span class="example-section-title"></span></span><span class="example-section-head-right"><span class="example-section-badge" hidden></span><span class="example-section-dir-tag"></span></span>`;
     head.querySelector(".example-section-title")!.textContent = options.title;
     head.querySelector(".example-section-dir-tag")!.textContent = options.directory;
+    this.badgeEl = head.querySelector(".example-section-badge") as HTMLSpanElement;
     head.addEventListener("click", () => {
       this.expanded = !this._expanded;
     });
@@ -217,6 +224,19 @@ class NativeFolder implements PanelFolder {
   set disabled(value: boolean) {
     this._disabled = Boolean(value);
     this.element.classList.toggle("is-disabled", this._disabled);
+  }
+
+  setBadge(text: string, tone: PanelBadgeTone = "info"): void {
+    if (!this.badgeEl) return;
+    const trimmed = text.trim();
+    if (!trimmed) {
+      this.badgeEl.hidden = true;
+      this.badgeEl.textContent = "";
+      return;
+    }
+    this.badgeEl.hidden = false;
+    if (this.badgeEl.textContent !== trimmed) this.badgeEl.textContent = trimmed;
+    if (this.badgeEl.dataset.tone !== tone) this.badgeEl.dataset.tone = tone;
   }
 
   on(event: "fold", listener: (ev: { expanded: boolean }) => void): () => void {
@@ -795,6 +815,7 @@ export class ExampleDebugPanel {
     parent.body.append(section.element);
     this.allFolders.add(section);
     this.folderTitles.set(section, title.toLowerCase());
+    this.groupNames.set(section, `${this.groupNames.get(parent) ?? parent.directory}/${title}`);
     const siblings = this.folderChildren.get(parent) ?? [];
     siblings.push(section);
     this.folderChildren.set(parent, siblings);
@@ -940,7 +961,15 @@ export class ExampleDebugPanel {
       entries.findIndex((entry) => String(entry.value) === currentValue && !entry.disabled)
     );
 
+    let lastGroup: string | undefined;
     const optButtons = entries.map((entry, idx) => {
+      if (entry.group && entry.group !== lastGroup) {
+        lastGroup = entry.group;
+        const groupEl = document.createElement("div");
+        groupEl.className = "example-dropdown-group";
+        groupEl.textContent = entry.group;
+        menu.append(groupEl);
+      }
       const selected = String(entry.value) === currentValue;
       const parts = splitOptionLabel(entry.label, entry.desc);
       const btn = document.createElement("button");

@@ -2070,6 +2070,10 @@ export class Renderer {
     state.exposure.resetExposure();
   }
   private exposureSettingsPending: Readonly<ExposureSettings> | null = null;
+  /** Whether automatic GPU exposure metering is enabled (immutable for renderer lifetime). */
+  get autoExposureEnabled(): boolean {
+    return this._rendererConfig.autoExposure !== false;
+  }
   /** Current HDR metering policy, shared by every View. */
   get exposureSettings(): Readonly<ExposureSettings> {
     return (

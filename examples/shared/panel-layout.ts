@@ -13,14 +13,14 @@ export const PANEL_DIRECTORIES = [
 export type PanelDirectory = (typeof PANEL_DIRECTORIES)[number];
 
 export const PANEL_DIRECTORY_META: Record<PanelDirectory, { subtitle: string }> = {
-  场景: { subtitle: "氛围预设、画质档位与场景专属策略" },
+  场景: { subtitle: "场景专属内容、导演预设与材质切换" },
   相机: { subtitle: "精选观景机位、视野角与导航控制" },
-  环境: { subtitle: "昼夜天空、体积云雾、降水与全局风场" },
-  光照: { subtitle: "VSM 阴影、Surfel GI、SSSR 与 XeGTAO" },
-  后处理: { subtitle: "曝光调色、泛光景深、FSR3 超分与画面输出" },
-  几何: { subtitle: "虚拟几何裁剪、植被代理与 LOD 策略" },
+  环境: { subtitle: "昼夜天文、大气光学、云雾降水与全局风场" },
+  光照: { subtitle: "VSM 阴影、接触阴影、XeGTAO、SSSR 与 GI" },
+  后处理: { subtitle: "输出重建、曝光测光、调色 LUT 与物理镜头" },
+  几何: { subtitle: "虚拟几何 LOD、两阶段 HZB 剔除与远景替身" },
   性能: { subtitle: "实时帧率曲线、显存分布与状态遥测（2 Hz 低开销）" },
-  诊断: { subtitle: "调试视图、EEngine DevTools 与生命周期控制" }
+  诊断: { subtitle: "调试视图、EEngine DevTools 与帧控生命周期" }
 };
 
 export function sectionLocation(title: string): { directory: PanelDirectory; title: string } {
@@ -72,7 +72,7 @@ export function controlLocation(key: string, section: string): { directory: Pane
     return { directory: "诊断", title: "画面诊断" };
   }
   if (
-    /^(reset-camera|frame-scene|viewpoint|navigation|move-speed|look-speed|damping|damping-factor|fov|auto-forward|orbit-speed|overview|close-view|detail|travel)$/.test(
+    /^(camera|reset-camera|frame-scene|viewpoint|navigation|move-speed|look-speed|damping|damping-factor|fov|auto-forward|orbit-speed|overview|close-view|detail|travel)$/.test(
       key
     )
   ) {

@@ -433,6 +433,11 @@ export class WeatherController {
     return this.timeOfDayHours;
   }
 
+  /** Read-only observer and ephemeris configuration. */
+  get astronomyConfigSnapshot(): Readonly<WeatherAstronomyConfig> {
+    return this.astronomyConfig;
+  }
+
   /** Activates Scene.weather control and publishes immediately. */
   enable(preset?: WeatherPresetId, options?: { syncTimeOfDay?: boolean }): WeatherStateSnapshot {
     this.isEnabled = true;

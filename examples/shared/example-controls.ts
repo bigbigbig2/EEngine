@@ -64,7 +64,7 @@ export class ExampleControls {
           Object.assign(location, { directory: "光照", title: "GI" });
         // Scene callbacks keep their typed semantic keys; shared modules own UI.
         if (isSharedModuleField(field.key)) continue;
-        const folder = this.panel.group(location.directory, location.title);
+        const folder = this.panel.group(location.directory, location.title, Boolean(section.expanded));
         this.folders.set(field.key, folder);
         if (field.kind === "action") {
           this.panel.action(
