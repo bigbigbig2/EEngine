@@ -35,15 +35,15 @@ export type LibraryPanelOptions = {
   modules: readonly EffectModule[];
   physicalSky?: boolean;
   nativeBaseline?: boolean;
-  /** Mount the full-stack L0–L3 Post-Processing & Cinema Camera module under "后处理与摄影机"
-   * and suppress duplicate legacy Bloom / ToneMap controls in "画面输出 -> 输出设置". */
+  /** Mount the full-stack L0–L3 Post-Processing module under "后处理"
+   * and suppress duplicate legacy Bloom / ToneMap controls in "后处理 -> 输出设置". */
   postProcess?:
     | boolean
     | {
         onPostProcessChange?: () => void;
         onControllerReady?: (ctrl: PostProcessPanelController) => void;
       };
-  /** Mount the full Dynamic Sky & Weather module under "光照与环境" (replaces legacy Sun/Sky folder). */
+  /** Mount the full Dynamic Sky & Weather module under "环境" (replaces legacy Sun/Sky folder). */
   weather?:
     | boolean
     | {
@@ -107,12 +107,12 @@ export function mountLibraryPanel(options: LibraryPanelOptions): void {
     });
     wCfg.onControllerReady?.(wCtrl);
   }
-  const output = panel.group("画面输出", "输出设置");
-  const exposure = panel.group("画面输出", "曝光");
+  const output = panel.group("后处理", "输出设置");
+  const exposure = panel.group("后处理", "曝光");
   const navigation = panel.group("相机", "导航与机位");
-  const geometry = panel.group("几何与可见性", "几何设置");
-  const diagnostic = panel.group("诊断与资源", "画面诊断");
-  const resources = panel.group("诊断与资源", "运行与资源");
+  const geometry = panel.group("几何", "几何设置");
+  const diagnostic = panel.group("诊断", "画面诊断");
+  const resources = panel.group("诊断", "运行与资源");
   const frameControl = panelFrameControl(initialRenderer);
   panel.onDispose(connectPanelFrameControl(initialRenderer));
   panel.bind(resources, {
@@ -402,7 +402,7 @@ export function mountLibraryPanel(options: LibraryPanelOptions): void {
         (light) => (light as typeof light & { isDirectionalLight?: boolean }).isDirectionalLight
       ) ?? [];
   if (directionalLights.length) {
-    const lightFolder = panel.group("光照与环境", "普通方向光");
+    const lightFolder = panel.group("光照", "普通方向光");
     directionalLights.forEach((light, index) => {
       const folder = panel.folder(light.name || `方向光 ${index + 1}`, false, lightFolder);
       panel.bind(folder, {
@@ -427,7 +427,7 @@ export function mountLibraryPanel(options: LibraryPanelOptions): void {
   if (options.physicalSky && !options.weather) mountSky(options);
   else if (!options.weather)
     panel.note(
-      panel.directory("光照与环境"),
+      panel.directory("环境"),
       options.id === "hello-hdr-gltf"
         ? "Authored HDR 环境；背景参数不改变 IBL 辐射。"
         : "使用场景既有光照；本示例未接入物理天空调参。"
@@ -486,18 +486,18 @@ export function mountLibraryPanel(options: LibraryPanelOptions): void {
     renderer()?.deviceLost ? "设备丢失" : frameControl.paused ? "渲染暂停" : "运行"
   );
   const focus = options.modules.includes("ao")
-    ? "渲染效果"
+    ? "光照"
     : options.modules.includes("gi")
-      ? "渲染效果"
+      ? "光照"
       : options.physicalSky
-        ? "光照与环境"
+        ? "环境"
         : "场景";
   panel.directory(focus).expanded = true;
   if (focus === "场景") panel.open(panel.group("场景", "示例操作"));
   if (options.modules.length)
     panel.open(
       panel.group(
-        "渲染效果",
+        "光照",
         options.modules.includes("gi")
           ? "GI"
           : options.modules.includes("ao")
@@ -611,7 +611,7 @@ function mountSky(options: LibraryPanelOptions) {
   const { panel, renderer } = options;
   const env = () => options.scene()!.physical_environment;
   const sky = options.dynamicSun ?? new PhysicalSkyControls(env, () => renderer()!);
-  const folder = panel.group("光照与环境", "太阳与天空");
+  const folder = panel.group("环境", "太阳与天空");
   const azimuth = () => options.sky?.azimuth() ?? sky.azimuth;
   const elevation = () => options.sky?.elevation() ?? sky.elevation;
   const initial = {

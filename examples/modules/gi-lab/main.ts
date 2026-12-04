@@ -366,7 +366,7 @@ async function start(): Promise<void> {
   });
 
   // Live GI telemetry note inside the panel's diagnostics folder
-  const diagFolder = ui.panel.group("诊断与资源", "GI 实时遥测");
+  const diagFolder = ui.panel.group("诊断", "GI 实时遥测");
   const telemetryNote = ui.panel.note(diagFolder, "正在准备 GI 世界…");
   ui.panel.onRefresh(
     () => {

@@ -45,27 +45,27 @@ try {
     report.status = "captured";
   } else {
     await page.waitForFunction(() => !!window.virtualTextureTerrainDemo, undefined, { timeout: 180000 });
-    const diagnostics = page.locator('[data-directory="诊断与资源"]');
-    await diagnostics.locator(":scope > button").click();
+    await page.locator('[data-directory-tab="诊断"]').click();
+    const diagnostics = page.locator('[data-directory="诊断"]');
     await diagnostics.getByText("画面诊断", { exact: true }).click();
     const view = page.getByRole("combobox", { name: "Renderer 画面", exact: true });
     await view.waitFor();
-    const selectView = (mode) =>
-      view.selectOption({
-        label:
-          mode === "none"
-            ? "最终着色"
-            : RENDER_DEBUG_VIEW_OPTIONS.find((choice) => choice.view === mode).label
-      });
+    const selectView = async (mode) => {
+      const targetLabel =
+        mode === "none"
+          ? "最终着色"
+          : RENDER_DEBUG_VIEW_OPTIONS.find((choice) => choice.view === mode).label;
+      await view.click();
+      await page.getByRole("option", { name: targetLabel }).first().click();
+    };
     const setCheckbox = async (name, checked) => {
       const input = page.getByRole("checkbox", { name, exact: true });
-      // Tweakpane hides the native input and presents its containing label.
       if ((await input.isChecked()) !== checked) await input.locator("..").click();
       assert.equal(await input.isChecked(), checked);
     };
     assert.equal(
-      await view.locator("option:checked").textContent(),
-      RENDER_DEBUG_VIEW_OPTIONS.find((choice) => choice.view === "vt-fallback-overlay").label
+      await view.getAttribute("data-value"),
+      "vt-fallback-overlay"
     );
     assert.equal(
       await page.evaluate(() => window.virtualTextureTerrainDemo.report().geometry.debugView),
@@ -147,7 +147,7 @@ try {
       const inspector = await page.locator(".vt-inspector").boundingBox();
       const panel = await page.locator(".example-debug-panel").boundingBox();
       assert.ok(inspector && panel);
-      assert.ok(inspector.x + inspector.width <= panel.x, "preview and controls must not overlap");
+      assert.ok(panel.x + panel.width <= inspector.x, "left panel and right VT preview must not overlap");
       assert.ok(
         inspector.y >= 0 && inspector.y + inspector.height <= page.viewportSize().height,
         "preview must fit in the viewport"

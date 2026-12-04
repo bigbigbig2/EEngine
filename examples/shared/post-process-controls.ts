@@ -26,7 +26,7 @@ export interface PostProcessPanelController {
 /**
  * Shared full-stack L0–L3 Post-Processing & Cinema Camera panel module.
  * Binds directly to `scene.postProcess` + `scene.contactShadows` + `renderer.bloom_enabled/lens_flare_enabled`
- * as the single source of truth under the top-level `"后处理与摄影机"` directory.
+ * as the single source of truth under the top-level `"后处理"` directory.
  */
 export function mountPostProcessControls(options: PostProcessPanelOptions): PostProcessPanelController {
   const { panel, renderer, scene, onPostProcessChange } = options;
@@ -39,7 +39,7 @@ export function mountPostProcessControls(options: PostProcessPanelOptions): Post
   };
 
   // --- 1. 调色、色调映射与 .cube 3D LUT ---
-  const gradeFolder = panel.group("后处理与摄影机", "调色、色调映射与 .cube 3D LUT", false);
+  const gradeFolder = panel.group("后处理", "调色、色调映射与 .cube 3D LUT", false);
 
   if (!options.hidePresetDropdown) {
     panel.bind(gradeFolder, {
@@ -294,7 +294,7 @@ export function mountPostProcessControls(options: PostProcessPanelOptions): Post
   });
 
   // --- 2. 局部曝光与清晰度 (UE5) ---
-  const leFolder = panel.group("后处理与摄影机", "局部曝光与清晰度 (UE5)", false);
+  const leFolder = panel.group("后处理", "局部曝光与清晰度 (UE5)", false);
 
   panel.bind(leFolder, {
     label: "启用 UE5 局部曝光",
@@ -356,7 +356,7 @@ export function mountPostProcessControls(options: PostProcessPanelOptions): Post
   });
 
   // --- 3. 泛光、镜头光晕与胶片质感 ---
-  const bloomFolder = panel.group("后处理与摄影机", "泛光、镜头光晕与胶片质感", false);
+  const bloomFolder = panel.group("后处理", "泛光、镜头光晕与胶片质感", false);
 
   panel.bind(bloomFolder, {
     label: "Jimenez 13-tap 物理泛光",
@@ -572,7 +572,7 @@ export function mountPostProcessControls(options: PostProcessPanelOptions): Post
   });
 
   // --- 4. 物理景深、运动模糊与接触阴影 ---
-  const camFolder = panel.group("后处理与摄影机", "物理景深、运动模糊与接触阴影", false);
+  const camFolder = panel.group("后处理", "物理景深、运动模糊与接触阴影", false);
 
   panel.bind(camFolder, {
     label: "多光源接触阴影 (BendSSS)",

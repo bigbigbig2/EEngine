@@ -1155,13 +1155,9 @@ async function start(): Promise<void> {
       sunDirection = [...direction];
     }
   });
-  // Keep ONLY the top "场景 -> 导演台" open on startup so the entire panel stays crisp & clean
-  for (const dir of ["光照与环境", "渲染效果", "后处理与摄影机", "画面输出", "相机", "几何与可见性", "诊断与资源"] as const) {
-    ui.panel.directory(dir).expanded = false;
-  }
-  ui.panel.directory("场景").expanded = true;
+  // Start on "场景 -> 导演台" so the left smoked-glass panel opens cleanly on the director deck.
   const directorFolder = ui.panel.group("场景", "导演台", true);
-  directorFolder.expanded = true;
+  ui.panel.open(directorFolder);
   if (!cookedMode) {
     await loader.task("geometry", "生成模型几何产品并准备材质", () => asset?.whenContentReady());
     if (closing || !renderer) return;

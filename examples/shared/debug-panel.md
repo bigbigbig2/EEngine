@@ -5,14 +5,15 @@ Use `ExampleDebugPanel` with `panel.folder`, `panel.bind`, `panel.action` and
 The host/theme/binding is independent of scene choice. Engine DevTools
 remains a separate diagnostics/Views UI; this module adds no effect controls to it.
 
-All 16 runtime pages use this host. `panel-layout.ts` owns the seven ordered
-directories: 场景 / 相机 / 画面输出 / 光照与环境 / 渲染效果 / 几何与可见性 /
-诊断与资源. Local `panel.ts` declarations retain scene operations and startup
-editing values; imperative labs compose the same directories. Mount
-`mountLibraryPanel` **after** applying the scene's startup preset. It does not
-write settings while mounting or reading back values. `panel-modules.ts` owns
-the complete shared VSM / XeGTAO / SSSR / GI editors, validators and
-per-mount preset restore. GI exposes only enable and profile (performance/quality).
+All 16 runtime pages use this zero-dependency native DOM host. `panel-layout.ts`
+owns the seven ordered orthogonal categories: 场景 / 相机 / 环境 / 光照 / 后处理 /
+几何 / 诊断 (rendered as a left-side vertical icon rail, auto-hiding empty categories).
+Local `panel.ts` declarations retain scene operations and startup editing values;
+imperative labs compose the same directories. Mount `mountLibraryPanel` **after**
+applying the scene's startup preset. It does not write settings while mounting or
+reading back values. `panel-modules.ts` owns the complete shared VSM / XeGTAO / SSSR /
+GI editors, validators and per-mount preset restore. GI exposes only enable and
+profile (performance/quality).
 `example-control-definitions.ts` shares scalar metadata,
 `example-control-choices.ts` installs supported debug choices, and the AO/SSSR/VSM
 helpers connect changed fields to their real owners. Page-specific scene actions,
@@ -52,10 +53,12 @@ status/encoding mismatch before shared-module mounting. Forest's initial file
 selection and seven roots were inspected without loading a new 100k model.
 These asset/run limitations are not passing renderer or performance evidence.
 
-The shared light glass theme uses a 312px host, 13px parameter text and 24px
-control rows, with smaller switches and separate widths for numeric inputs and
-selects. Translucency and an 8px backdrop blur are scoped to the panel; filters
-are not animated. Browser compositing cost has not been benchmarked.
+The shared panel uses a 416px left-docked floating smoked-glass host (collapsible
+to its 68px vertical icon rail) with a live dual-theme switcher (`烟熏暗玻璃` /
+`暖白工作室`, persisted in `localStorage`), custom body-portaled frosted-glass
+dropdown popovers with auto-flip & keyboard navigation, precision sliders with
+label-drag scrubbing and dirty-value reset, and a top-right floating telemetry HUD
+pill. `contain: layout style` and `blur(22px)` keep compositing bounded.
 
 `bind` supports scalar string/number/boolean drafts. `read` returns an actual
 domain value; `write` validates/applies one changed field through its existing
@@ -74,14 +77,16 @@ panel.bind(gi, {
 panel.setEnabled(true); // after actual owner initialization
 ```
 
-- Edits commit on Tweakpane's `change.last`; a drag sends one final value.
-  Heavy grouped edits should use an explicit action and an atomic domain patch.
-- Programmatic `binding.refresh()` can emit `change`. The binder guards its
-  origin and never calls the setter for readback or equal values.
+- Edits commit at gesture end (slider pointerup / text blur or Enter / dropdown
+  selection); a drag sends one final value. Heavy grouped edits should use an
+  explicit action and an atomic domain patch.
+- Programmatic `binding.refresh()` never triggers a write-back setter for readback
+  or equal values (`Object.is`).
 - One visible-only 500ms timer checks bounded scalar reads because the current
   engine does not publish all settings changes. Focused/in-progress edits are
-  protected; folded groups are skipped; reopening invalidates once. There is no
-  per-control monitor/listen loop or second canonical history.
+  protected; inactive category tabs and folded sections are skipped; switching
+  tabs or reopening invalidates once. There is no per-control monitor/listen loop
+  or second canonical history.
 - A rejected setter keeps its actual value and displays the reason. Deferred
   engine application is not presented as GPU completion. Controls that require
   submission receipts must use the existing typed control port.
@@ -120,10 +125,7 @@ Dispose removes all refresh/event ownership and pending UI registries, including
 when one cleanup fails. Scalar report data may remain for terminal export;
 renderer callbacks and detached output nodes are released.
 
-Source: direct dependency Tweakpane 4.0.5 / type dependency @tweakpane/core 2.0.5,
-MIT. Fixed upstream revision/source mapping lives in
-[`docs/porting/renderer.md`](../../docs/porting/renderer.md); full notice is
-[`TWEAKPANE-LICENSE.txt`](./TWEAKPANE-LICENSE.txt) and the theme's retained legal
-comment. No fork or renderer algorithm is introduced. Passive UI adds no GPU
-queries/readbacks/submits; DOM/layout/JS still have a cost, and no FPS improvement
-is claimed without a controlled measurement.
+Implementation: zero-dependency native TypeScript DOM + CSS in `debug-panel.ts` /
+`debug-panel.css` (Tweakpane and Lucide removed). Passive UI adds no GPU
+queries/readbacks/submits; DOM/layout/compositing still have a cost, and no FPS
+improvement is claimed without a controlled measurement.

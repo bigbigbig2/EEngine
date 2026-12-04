@@ -162,7 +162,7 @@ export function mountEffectModules(
   const folders = new Map<EffectModule, ReturnType<ExampleDebugPanel["folder"]>>();
   for (const module of modules) {
     const folder = panel.group(
-      "渲染效果",
+      "光照",
       { vsm: "VSM", ao: "XeGTAO", sssr: "SSSR", gi: "GI" }[module]
     );
     folders.set(module, folder);
@@ -276,12 +276,12 @@ export function mountEffectModules(
     }
   }
   if (!modules.length)
-    panel.note(panel.directory("渲染效果"), "本示例保留原有展示条件，未接入 VSM / AO / SSSR / GI 调参。");
+    panel.note(panel.directory("光照"), "本示例保留原有展示条件，未接入 VSM / AO / SSSR / GI 调参。");
   else {
     const absent = (["vsm", "ao", "sssr", "gi"] as const).filter((module) => !modules.includes(module));
     if (absent.length)
       panel.note(
-        panel.directory("渲染效果"),
+        panel.directory("光照"),
         `本示例未接入：${absent.map((module) => ({ vsm: "VSM", ao: "XeGTAO", sssr: "SSSR", gi: "GI" })[module]).join(" / ")}`
       );
   }

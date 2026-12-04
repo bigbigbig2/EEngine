@@ -168,7 +168,7 @@ panel.note(
   materials,
   "BLEND 着色，不是物理玻璃：没有折射、Transmission 或透明太阳投影。四个最近量化深度层顺序合成，更远层为加权近似；双面球贡献前后表面。实体可通过 VSM 遮挡透明表面的直射光。"
 );
-const transparency = panel.group("渲染效果", "透明合成");
+const transparency = panel.group("光照", "透明合成");
 panel.note(transparency, "K=4 最近层 + 加权远层；固定生产路径，不提供折射、透明命中或透明专用反射开关。");
 const diagnostics = panel.folder("GPU Capture & Export", false),
   evidence = document.createElement("pre");

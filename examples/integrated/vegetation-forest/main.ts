@@ -896,8 +896,8 @@ function setupPanel(): void {
     options: { min: 0.5, max: 1.8, step: 0.05 }
   });
 
-  // 几何与可见性：M2 Impostor + 远距碎石剔除
-  const impFolder = panel.group("几何与可见性", "M2 远景 Impostor · 细节剔除", false);
+  // 几何：M2 Impostor + 远距碎石剔除
+  const impFolder = panel.group("几何", "M2 远景 Impostor · 细节剔除", false);
   panel.bind(impFolder, {
     label: "切换像素阈值",
     read: () => scene.impostorSwitchPixels,
@@ -923,8 +923,8 @@ function setupPanel(): void {
     options: { min: 0, max: 16, step: 0.5 }
   });
 
-  // 渲染效果：XeGTAO + M3 Bend SSS + M4 VSM 静动分离
-  const fxFolder = panel.group("渲染效果", "XeGTAO · Bend SSS · VSM", true);
+  // 光照：XeGTAO + M3 Bend SSS + M4 VSM 静动分离
+  const fxFolder = panel.group("光照", "XeGTAO · Bend SSS · VSM", true);
   panel.bind(fxFolder, {
     label: "XeGTAO 环境遮蔽",
     read: () => renderer?.ambientOcclusionSettings.enabled ?? true,
@@ -965,8 +965,8 @@ function setupPanel(): void {
     renderer?.setVsmSettings({ wpoDisableDistance: 35, separateStaticDynamicCache: true });
   });
 
-  // 光照与环境
-  const lightFolder = panel.group("光照与环境", "太阳与天空", false);
+  // 环境
+  const lightFolder = panel.group("环境", "太阳与天空", false);
   panel.bind(lightFolder, {
     label: "光照预设",
     read: () => selectedWeather,
@@ -1016,8 +1016,8 @@ function setupPanel(): void {
     }
   });
 
-  // 画面输出
-  const outFolder = panel.group("画面输出", "曝光与后处理", false);
+  // 后处理
+  const outFolder = panel.group("后处理", "曝光与后处理", false);
   panel.bind(outFolder, {
     label: "固定曝光",
     read: () => fixedExposure,
@@ -1062,8 +1062,8 @@ function setupPanel(): void {
     }
   });
 
-  // 诊断与资源
-  const diagFolder = panel.group("诊断与资源", "运行报告", false);
+  // 诊断
+  const diagFolder = panel.group("诊断", "运行报告", false);
   statusPre = document.createElement("pre");
   statusPre.className = "vf-status-pre";
   statusPre.textContent = "等待离线烘焙场景就绪…";
@@ -1087,8 +1087,6 @@ function setupPanel(): void {
   });
 
   panel.open(panel.directory("场景"));
-  panel.open(panel.directory("相机"));
-  panel.open(panel.directory("渲染效果"));
 }
 
 async function close(): Promise<void> {

@@ -17,14 +17,12 @@ export const DEMO_CAPTURE_BUDGET = Object.freeze({
 function createDemoDevToolsUi(renderer: Renderer) {
   const host = document.createElement("div");
   host.className = "example-devtools-launcher";
-  host.style.cssText = "position:fixed;left:16px;bottom:16px;z-index:10000;pointer-events:none;";
   const toggle = document.createElement("button");
   toggle.type = "button";
+  toggle.className = "example-devtools-toggle";
   toggle.textContent = "EEngine DevTools";
   toggle.setAttribute("aria-label", "Open EEngine DevTools");
   toggle.setAttribute("aria-expanded", "false");
-  toggle.style.cssText =
-    'background:#ffffffe8;border:1px solid #d3dae1;padding:7px 12px;border-radius:6px;font:600 12px "Segoe UI",sans-serif;cursor:pointer;box-shadow:0 2px 12px #00000014;color:#252a30;pointer-events:auto;';
   host.append(toggle);
   document.body.append(host);
   const panel = mountDevTools(host, renderer.devtoolsPort);

@@ -21,7 +21,7 @@ examples/
 
 示例相机默认视野角统一45°。
 
-Bistro 与 Dungeon 默认使用低率 SSSR 和 `Fast` XeGTAO。可在「渲染效果」选择 `quarter-rate` SSSR 与 `Performance` XeGTAO，以复现 V6 性能档。两项设置不改变输出分辨率。
+Bistro 与 Dungeon 默认使用低率 SSSR 和 `Fast` XeGTAO。可在「光照」选择 `quarter-rate` SSSR 与 `Performance` XeGTAO，以复现 V6 性能档。两项设置不改变输出分辨率。
 
 | 示例 | 内容 | 独立命令 | 端口 |
 | --- | --- | --- | --- |
@@ -47,7 +47,7 @@ Bistro 与 Dungeon 默认使用低率 SSSR 和 `Fast` XeGTAO。可在「渲染�
 
 ## 共享参数面板
 
-16 个运行时示例统一使用 Tweakpane 的紧凑半透明面板，顶层固定为“场景、相机、画面输出、光照与环境、渲染效果、几何与可见性、诊断与资源”。共享模块提供完整 VSM / XeGTAO / SSSR / GI 参数与预设恢复，示例保留当前启动效果、专属操作与机位；未接入模块不生成无效控件。详细诊断折叠时不采集完整报告，面板折叠或页面进入后台时停止刷新。引擎 DevTools 独立保留诊断与 Views，不放效果调参。
+16 个运行时示例统一使用零依赖原生 DOM 左侧双主题烟熏玻璃面板（支持「烟熏暗玻璃 / 暖白工作室」即时切换），左侧竖向图标栏固定为 7 个正交一级分类：“场景、相机、环境、光照、后处理、几何、诊断”。共享模块提供完整 VSM / XeGTAO / SSSR / GI 参数与预设恢复，示例保留当前启动效果、专属操作与机位；未接入模块不生成无效控件、空分类自动隐藏。非激活分类页与折叠分组均跳过读取，面板折叠或页面进入后台时停止刷新。引擎 DevTools 独立保留诊断与 Views，不放效果调参。
 
 新增示例与参数的接入约定见 [共享面板说明](shared/debug-panel.md)。`integrated/xegtao-lab` 也接入同一面板，继续使用完整 Dungeon 资产。
 

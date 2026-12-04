@@ -36,7 +36,7 @@ export const PANEL: { title: string; sections: ControlSection[] } = {
       ]
     },
     {
-      title: "光照与环境 / 天气状态机",
+      title: "环境 / 天气状态机",
       expanded: true,
       controls: [
         {
@@ -65,7 +65,7 @@ export const PANEL: { title: string; sections: ControlSection[] } = {
       ]
     },
     {
-      title: "光照与环境 / 大气光学",
+      title: "环境 / 大气光学",
       expanded: false,
       controls: [
         { key: "rayleighScale", label: "Rayleigh 瑞利散射", kind: "number", value: 1.0, min: 0.2, max: 2.5, step: 0.05 },
@@ -76,7 +76,7 @@ export const PANEL: { title: string; sections: ControlSection[] } = {
       ]
     },
     {
-      title: "光照与环境 / 指数高度雾",
+      title: "环境 / 指数高度雾",
       expanded: false,
       controls: [
         { key: "fogEnabled", label: "启用指数高度雾", kind: "boolean", value: true },
@@ -98,7 +98,7 @@ export const PANEL: { title: string; sections: ControlSection[] } = {
       ]
     },
     {
-      title: "光照与环境 / 3D Froxel 体积雾",
+      title: "环境 / 3D Froxel 体积雾",
       expanded: false,
       controls: [
         { key: "froxelEnabled", label: "启用 3D Froxel 体积雾", kind: "boolean", value: true },
@@ -124,7 +124,7 @@ export const PANEL: { title: string; sections: ControlSection[] } = {
       ]
     },
     {
-      title: "光照与环境 / 太阳光束",
+      title: "环境 / 太阳光束",
       expanded: false,
       controls: [
         { key: "lightShaftsEnabled", label: "启用屏幕太阳光束", kind: "boolean", value: true },
@@ -135,7 +135,7 @@ export const PANEL: { title: string; sections: ControlSection[] } = {
       ]
     },
     {
-      title: "光照与环境 / 镜头光晕 (Takram)",
+      title: "后处理 / 镜头光晕 (Takram)",
       expanded: false,
       controls: [
         { key: "lensFlareEnabled", label: "启用镜头光晕 (Halo & Glare)", kind: "boolean", value: true },
@@ -148,7 +148,7 @@ export const PANEL: { title: string; sections: ControlSection[] } = {
       ]
     },
     {
-      title: "光照与环境 / 体积云与高层薄云",
+      title: "环境 / 体积云与高层薄云",
       expanded: false,
       controls: [
         { key: "cloudsEnabled", label: "启用体积云", kind: "boolean", value: true },
@@ -184,7 +184,7 @@ export const PANEL: { title: string; sections: ControlSection[] } = {
       ]
     },
     {
-      title: "光照与环境 / 降水与防雨遮挡",
+      title: "环境 / 降水与防雨遮挡",
       expanded: false,
       controls: [
         { key: "precipitationEnabled", label: "启用 GPU 环绕降水", kind: "boolean", value: true },
@@ -217,7 +217,7 @@ export const PANEL: { title: string; sections: ControlSection[] } = {
       ]
     },
     {
-      title: "光照与环境 / 地表天气响应 (W7)",
+      title: "环境 / 地表天气响应 (W7)",
       expanded: false,
       controls: [
         { key: "surfaceWeatherEnabled", label: "启用地表潮湿与积雪", kind: "boolean", value: true },
@@ -231,7 +231,7 @@ export const PANEL: { title: string; sections: ControlSection[] } = {
       ]
     },
     {
-      title: "光照与环境 / 雷暴闪电与曝光保护 (W6)",
+      title: "环境 / 雷暴闪电与曝光保护 (W6)",
       expanded: false,
       controls: [
         { key: "lightningEnabled", label: "启用雷暴闪电系统", kind: "boolean", value: true },
@@ -242,7 +242,7 @@ export const PANEL: { title: string; sections: ControlSection[] } = {
       ]
     },
     {
-      title: "光照与环境 / 全局风场",
+      title: "环境 / 全局风场",
       expanded: false,
       controls: [
         { key: "windSpeed", label: "风速 (m/s)", kind: "number", value: 7.2, min: 0.0, max: 30.0, step: 0.5 },

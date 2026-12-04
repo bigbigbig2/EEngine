@@ -1,5 +1,4 @@
-import type { FolderApi } from "@tweakpane/core";
-import { ExampleDebugPanel } from "./debug-panel.ts";
+import { ExampleDebugPanel, type PanelFolder } from "./debug-panel.ts";
 import { controlLocation } from "./panel-layout.ts";
 import { isSharedModuleField } from "./panel-modules.ts";
 
@@ -25,7 +24,7 @@ export class ExampleControls {
   readonly panel: ExampleDebugPanel;
   private readonly fields = new Map<string, ControlDefinition>();
   private readonly values = new Map<string, ControlValue>();
-  private readonly folders = new Map<string, FolderApi>();
+  private readonly folders = new Map<string, PanelFolder>();
   private readonly changes = new Map<string, Set<() => void>>();
   private readonly actions = new Map<string, () => void | Promise<void>>();
   private readonly owners = new Map<
@@ -36,7 +35,7 @@ export class ExampleControls {
   private batchDepth = 0;
   private readonly pendingWrites = new Map<string, ControlValue>();
   private readonly outputs = new Map<string, HTMLElement>();
-  private readonly outputFolders = new Map<string, FolderApi>();
+  private readonly outputFolders = new Map<string, PanelFolder>();
   private readonly texts = new Map<string, string>();
   private readonly renderedTexts = new Set<string>();
   private readonly metricReaders = new Map<string, () => string>();
@@ -56,13 +55,13 @@ export class ExampleControls {
         this.values.set(field.key, field.value ?? "");
         const location = controlLocation(field.key, section.title);
         if (/^vsm/.test(field.key) && !field.key.includes("debug"))
-          Object.assign(location, { directory: "渲染效果", title: "VSM" });
+          Object.assign(location, { directory: "光照", title: "VSM" });
         if (/^(ao-|xegtao)/.test(field.key))
-          Object.assign(location, { directory: "渲染效果", title: "XeGTAO" });
+          Object.assign(location, { directory: "光照", title: "XeGTAO" });
         if (/^ssr/.test(field.key) && !field.key.includes("debug"))
-          Object.assign(location, { directory: "渲染效果", title: "SSSR" });
+          Object.assign(location, { directory: "光照", title: "SSSR" });
         if (/^gi/.test(field.key) && !field.key.includes("debug"))
-          Object.assign(location, { directory: "渲染效果", title: "GI" });
+          Object.assign(location, { directory: "光照", title: "GI" });
         // Scene callbacks keep their typed semantic keys; shared modules own UI.
         if (isSharedModuleField(field.key)) continue;
         const folder = this.panel.group(location.directory, location.title);
@@ -124,17 +123,12 @@ export class ExampleControls {
                 : {})
             }
           });
-          if (field.kind === "select") {
-            // Tweakpane owns the select; only option availability is adjusted.
-            // The pinned public binding element is the boundary, not its model.
-            const select = binding.element.querySelector("select");
-            const choices = new Map(field.choices?.map((choice) => [choice.label, choice]));
+          if (field.kind === "select" && field.choices) {
+            const choices = field.choices;
             this.panel.onRefresh(
               () => {
-                if (!select) return;
-                for (const option of select.options) {
-                  const disabled = choices.get(option.textContent ?? "")?.disabled ?? false;
-                  if (option.disabled !== disabled) option.disabled = disabled;
+                for (const choice of choices) {
+                  binding.setChoiceDisabled?.(choice.value, choice.disabled ?? false);
                 }
               },
               { folder }
@@ -179,7 +173,7 @@ export class ExampleControls {
   has(key: string): boolean {
     return this.fields.has(key);
   }
-  section(title: string): FolderApi {
+  section(title: string): PanelFolder {
     let folder = this.folders.get(title);
     if (!folder) {
       folder = this.panel.folder(title, false);
@@ -198,7 +192,7 @@ export class ExampleControls {
   definition(key: string): ControlDefinition | undefined {
     return this.fields.get(key);
   }
-  place(key: string, folder: FolderApi): void {
+  place(key: string, folder: PanelFolder): void {
     this.folders.set(key, folder);
   }
   snapshot(): Record<string, ControlValue> {

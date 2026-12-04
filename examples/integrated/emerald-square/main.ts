@@ -767,8 +767,8 @@ function setupPanel(): void {
     write: (v) => { for (const l of groundCoverLayers) l.enabled = v; }
   });
 
-  // 渲染效果：Scheme S GI（懒加载 Mesh SDF）、SSSR、局部光 VSM、XeGTAO
-  const fxFolder = panel.group("渲染效果", "GI (按需流式) · 局部光 VSM · SSSR · AO", true);
+  // 光照：Scheme S GI（懒加载 Mesh SDF）、SSSR、局部光 VSM、XeGTAO
+  const fxFolder = panel.group("光照", "GI (按需流式) · 局部光 VSM · SSSR · AO", true);
   panel.bind(fxFolder, {
     label: "Scheme S GI (按需拉取 SDF)",
     read: () => giEnabled,
@@ -819,7 +819,7 @@ function setupPanel(): void {
   });
 
   // 天气进阶
-  const envFolder = panel.group("光照与环境", "动态天空 · 体积云雾 · 雨雪 (W1–W7)", false);
+  const envFolder = panel.group("环境", "动态天空 · 体积云雾 · 雨雪", false);
   panel.bind(envFolder, {
     label: "64³ 体积积云 (W3)",
     read: () => scene.weather.snapshot().controls.cloudsEnabled,
@@ -853,8 +853,8 @@ function setupPanel(): void {
     options: { min: 0, max: 20, step: 0.5 }
   });
 
-  // 画面输出
-  const outFolder = panel.group("画面输出", "FSR3 超分 · 树冠 Impostor", false);
+  // 后处理与几何输出
+  const outFolder = panel.group("后处理", "FSR3 超分 · 树冠 Impostor", false);
   panel.bind(outFolder, {
     label: "FSR3 / TAA 抗锯齿",
     read: () => renderer?.fsr3_enabled ?? true,
@@ -883,7 +883,7 @@ function setupPanel(): void {
 
   mountPostProcessControls({ panel, renderer: () => renderer, scene: () => scene });
 
-  const diagFolder = panel.group("诊断与资源", "线上流式与资源账本", false);
+  const diagFolder = panel.group("诊断", "线上流式与资源账本", false);
   statusPre = document.createElement("pre");
   statusPre.className = "es-status-pre";
   statusPre.textContent = "等待 Emerald Square 6×6 资产就绪…";
@@ -894,7 +894,6 @@ function setupPanel(): void {
   );
 
   panel.open(panel.directory("场景"));
-  panel.open(panel.directory("渲染效果"));
 }
 
 async function close(): Promise<void> {

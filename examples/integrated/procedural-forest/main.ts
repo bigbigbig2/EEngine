@@ -1237,8 +1237,8 @@ function setupPanel(): void {
     options: { min: 0.5, max: 1.6, step: 0.05 }
   });
 
-  // 几何与可见性：M2 Impostor
-  const impFolder = panel.group("几何与可见性", "M2 整树 Impostor", false);
+  // 几何：M2 Impostor
+  const impFolder = panel.group("几何", "M2 整树 Impostor", false);
   panel.bind(impFolder, {
     label: "切换像素阈值",
     read: () => scene.impostorSwitchPixels,
@@ -1252,8 +1252,8 @@ function setupPanel(): void {
     options: { min: 0, max: 0.4, step: 0.02 }
   });
 
-  // 渲染效果：XeGTAO + Bend SSS + M4 VSM
-  const fxFolder = panel.group("渲染效果", "XeGTAO · Bend SSS · VSM", true);
+  // 光照：XeGTAO + Bend SSS + M4 VSM
+  const fxFolder = panel.group("光照", "XeGTAO · Bend SSS · VSM", true);
   panel.bind(fxFolder, {
     label: "XeGTAO 环境遮蔽",
     read: () => renderer?.ambientOcclusionSettings.enabled ?? true,
@@ -1277,8 +1277,8 @@ function setupPanel(): void {
     options: { min: 0, max: 80, step: 1 }
   });
 
-  // 光照与环境：全新 W1–W7 动态天空与全气象系统
-  const envFolder = panel.group("光照与环境", "动态天空 · 体积云雾 · 雨雪雷电 (W1–W7)", true);
+  // 环境：动态天空与全气象系统
+  const envFolder = panel.group("环境", "动态天空 · 体积云雾 · 雨雪雷电", true);
   panel.bind(envFolder, {
     label: "林间气象预设",
     read: () => selectedWeather,
@@ -1354,8 +1354,8 @@ function setupPanel(): void {
     scene.weather.triggerLightning();
   });
 
-  // 画面输出
-  const outFolder = panel.group("画面输出", "FSR3 / TAA · 24h 自动曝光", false);
+  // 后处理：FSR3 / TAA 与自动曝光
+  const outFolder = panel.group("后处理", "FSR3 / TAA · 24h 自动曝光", false);
   panel.bind(outFolder, {
     label: "FSR3 / TAA 抗锯齿",
     read: () => renderer?.fsr3_enabled ?? true,
@@ -1389,7 +1389,7 @@ function setupPanel(): void {
   });
 
   // 诊断
-  const diagFolder = panel.group("诊断与资源", "运行报告", false);
+  const diagFolder = panel.group("诊断", "运行报告", false);
   statusPre = document.createElement("pre");
   statusPre.className = "pf-status-pre";
   statusPre.textContent = "等待程序化森林资产就绪…";
@@ -1400,8 +1400,6 @@ function setupPanel(): void {
   );
 
   panel.open(panel.directory("场景"));
-  panel.open(panel.directory("相机"));
-  panel.open(panel.directory("渲染效果"));
 }
 
 async function close(): Promise<void> {

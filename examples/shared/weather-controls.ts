@@ -114,7 +114,7 @@ function linearRgbToHex(rgb: readonly [number, number, number]): string {
 
 /**
  * Shared full Dynamic Sky & Weather panel module.
- * Binds directly to `scene.weather` (`WeatherController`) under `"光照与环境"`.
+ * Binds directly to `scene.weather` (`WeatherController`) under `"环境"`.
  * Strictly A5-compliant: stays 0 MiB / 0 Pass until enabled by user or scene preset.
  */
 export function mountWeatherControls(options: WeatherPanelOptions): WeatherPanelController {
@@ -241,7 +241,7 @@ export function mountWeatherControls(options: WeatherPanelOptions): WeatherPanel
   };
 
   // --- 1. 天气总控与昼夜 ---
-  const stateFolder = panel.group("光照与环境", "天气总控与昼夜", false);
+  const stateFolder = panel.group("环境", "天气总控与昼夜", false);
 
   panel.bind(stateFolder, {
     label: "启用动态天气系统",
@@ -322,7 +322,7 @@ export function mountWeatherControls(options: WeatherPanelOptions): WeatherPanel
   });
 
   // --- 2. 大气光学与 IBL ---
-  const atmoFolder = panel.group("光照与环境", "大气光学与天空 IBL", false);
+  const atmoFolder = panel.group("环境", "大气光学与天空 IBL", false);
 
   panel.bind(atmoFolder, {
     label: "天空 IBL 强度",
@@ -415,7 +415,7 @@ export function mountWeatherControls(options: WeatherPanelOptions): WeatherPanel
   });
 
   // --- 3. 体积云与高层薄云 ---
-  const cloudFolder = panel.group("光照与环境", "体积云与高层卷云", false);
+  const cloudFolder = panel.group("环境", "体积云与高层卷云", false);
 
   panel.bind(cloudFolder, {
     label: "启用体积云",
@@ -575,7 +575,7 @@ export function mountWeatherControls(options: WeatherPanelOptions): WeatherPanel
   });
 
   // --- 4. 指数高度雾 ---
-  const fogFolder = panel.group("光照与环境", "指数高度雾", false);
+  const fogFolder = panel.group("环境", "指数高度雾", false);
 
   panel.bind(fogFolder, {
     label: "启用指数高度雾",
@@ -715,7 +715,7 @@ export function mountWeatherControls(options: WeatherPanelOptions): WeatherPanel
   });
 
   // --- 5. 3D Froxel 体积雾与太阳光束 ---
-  const froxelFolder = panel.group("光照与环境", "3D Froxel 体积雾与太阳光束", false);
+  const froxelFolder = panel.group("环境", "3D Froxel 体积雾与太阳光束", false);
 
   panel.bind(froxelFolder, {
     label: "启用 3D Froxel 体积雾",
@@ -819,7 +819,7 @@ export function mountWeatherControls(options: WeatherPanelOptions): WeatherPanel
   });
 
   // --- 6. 3D 粒子雨雪与地表湿滑积雪 ---
-  const precipFolder = panel.group("光照与环境", "3D 粒子雨雪与地表响应", false);
+  const precipFolder = panel.group("环境", "3D 粒子雨雪与地表响应", false);
 
   panel.bind(precipFolder, {
     label: "启用 GPU 3D 环绕降水",
@@ -995,7 +995,7 @@ export function mountWeatherControls(options: WeatherPanelOptions): WeatherPanel
   });
 
   // --- 7. 雷暴闪电与全局风场 ---
-  const stormFolder = panel.group("光照与环境", "雷暴闪电与全局风场", false);
+  const stormFolder = panel.group("环境", "雷暴闪电与全局风场", false);
 
   panel.bind(stormFolder, {
     label: "启用雷暴闪电",

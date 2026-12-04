@@ -223,63 +223,17 @@ body.clean .masthead,
 body.clean .caption,
 body.clean .preset-dock,
 body.clean .example-debug-panel,
+body.clean .example-hud-telemetry,
 body.clean .example-devtools-launcher {
   display: none !important;
 }
 /* H restores the UI. Clean capture deliberately contains no hint or watermark. */
-/* Same ExampleDebugPanel/Tweakpane components; showcase palette only. */
+/* Showcase pages render a top masthead; offset left glass panel below it and keep #stats in masthead. */
 .example-debug-panel {
-  top: 82px;
-  right: 25px;
-  width: 330px;
-  max-height: calc(100dvh - 106px);
-  background: #1a1c18f5;
-  backdrop-filter: none;
-  color: #e1ded3;
-  border: 1px solid #d1c6a52b;
-  border-radius: 4px;
-  box-shadow: 0 16px 50px #0004;
-  color-scheme: dark;
-  --tp-container-foreground-color: #e1ded3;
-  --tp-label-foreground-color: #b7b7a9;
-  --tp-input-background-color: #ffffff0b;
-  --tp-input-foreground-color: #e1ded3;
-  --tp-button-background-color: #ffffff0a;
-  --tp-button-foreground-color: #d6c398;
-  --tp-groove-foreground-color: #aaa58e30;
-  --tp-container-background-color-hover: #ffffff0a;
-  --tp-input-background-color-hover: #ffffff18;
-  --tp-container-background-color-active: #ffffff10;
-  --tp-input-background-color-focus: #ffffff18;
+  top: 76px;
 }
-.example-panel-header {
-  border-bottom-color: #ffffff16;
-}
-.example-panel-header h1,
-.example-panel-header span,
-.example-panel-section,
-.example-setting {
-  color: inherit;
-}
-.example-panel-header span {
-  color: #96978b;
-}
-.example-panel-section {
-  background: transparent;
-  border-color: #ffffff16;
-}
-.example-panel-note {
-  color: #a9ab9d;
-  font-size: 11px;
-}
-.example-icon-button {
-  color: #d8d5c9;
-  background: #ffffff08;
-}
-.example-metric {
-  background: transparent;
-  color: #e1ded3;
-  border-color: #ffffff18;
+.example-hud-telemetry {
+  display: none;
 }
 pre {
   font:

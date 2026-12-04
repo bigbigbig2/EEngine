@@ -53,7 +53,7 @@ export const PANEL = {
       ]
     },
     {
-      title: "光照与环境 / 街灯局部光与 VSM 阴影",
+      title: "光照 / 街灯局部光与 VSM 阴影",
       expanded: false,
       controls: [
         {

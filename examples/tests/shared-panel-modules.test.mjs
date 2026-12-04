@@ -96,8 +96,8 @@ test("GI profile writes only the GI owner; restore uses the authored preset", ()
 test("navigation and observation have stable separate homes", () => {
   assert.equal(PANEL_DIRECTORIES.length, 7);
   assert.equal(controlLocation("reset-camera", "Scene").directory, "相机");
-  assert.equal(controlLocation("exposure", "Scene").directory, "画面输出");
-  assert.equal(controlLocation("vt-view", "虚拟纹理").directory, "诊断与资源");
+  assert.equal(controlLocation("exposure", "Scene").directory, "后处理");
+  assert.equal(controlLocation("vt-view", "虚拟纹理").directory, "诊断");
   assert.equal(controlLocation("foliage-hash-scale", "Geometry").directory, "场景");
 });
 
