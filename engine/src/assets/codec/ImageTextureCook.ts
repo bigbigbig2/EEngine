@@ -12,7 +12,13 @@ import {
   type ImageTexturePlane,
   type ImageTextureSemantic
 } from "../ImageTextureProduct.js";
-import { IMAGE_PAGE_GUTTER, IMAGE_PAGE_INTERIOR, IMAGE_PAGE_SIZE, IMAGE_TAIL_ORIGINS } from "../ImageTexturePages.js";
+import {
+  IMAGE_PAGE_GUTTER,
+  IMAGE_PAGE_INTERIOR,
+  IMAGE_PAGE_SIZE,
+  IMAGE_SUPER_TILE_PAGES,
+  IMAGE_TAIL_ORIGINS
+} from "../ImageTexturePages.js";
 
 export interface CanonicalImageMip {
   readonly width: number;
@@ -257,70 +263,119 @@ export async function cookImageTexture(
     const mode = targetPlane.mode;
     if (mode === "virtual") {
       const tailFirst = imageTailFirst(base.width, base.height);
-      const expectedDecodedBytes = targetPlane.target === "bc4-r" ? 10368 : 20736;
-      if (sink.encodeBcPlane) {
-        const encoded = await sink.encodeBcPlane({
-          width: base.width,
-          height: base.height,
-          mipCount,
-          tailFirst,
-          target: targetPlane.target,
-          addressU: targetPlane.addressU,
-          addressV: targetPlane.addressV,
-          quality: request.quality,
-          perceptual: false,
-          constants: exact ? [null, null, null, null] : targetPlane.constants,
-          inputs
-        });
-        if (items.length + encoded.length >= 65536) {
-          throw new RangeError("Cooked image item count exceeds capacity");
-        }
-        const baseId = items.length;
-        for (let index = 0; index < encoded.length; index++) {
-          const page = encoded[index]!;
-          if (
-            page.decodedBytes !== expectedDecodedBytes ||
-            page.bytes < 1 ||
-            page.bytes > 4 * 1024 * 1024 ||
-            !["raw", "zstd"].includes(page.codec)
-          ) {
-            throw new Error("Cooked BC page receipt violates virtual page contract");
+      if (exact) {
+        const jobs: { mip: number; x: number; y: number; tail: boolean }[] = [];
+        for (let mip = 0; mip < tailFirst; mip++) {
+          const mw = inputs[mip]!.width;
+          const mh = inputs[mip]!.height;
+          for (let y = 0; y < mh; y += IMAGE_PAGE_INTERIOR) {
+            for (let x = 0; x < mw; x += IMAGE_PAGE_INTERIOR) {
+              if (items.length + jobs.length >= 65536) {
+                throw new RangeError("Cooked image item count exceeds capacity");
+              }
+              jobs.push({ mip, x, y, tail: false });
+            }
           }
-          checkedImageHash(page.sha256);
-          items.push({
-            id: baseId + index,
-            plane: planeIndex,
-            mip: page.mip,
-            x: page.x,
-            y: page.y,
-            width: IMAGE_PAGE_SIZE,
-            height: IMAGE_PAGE_SIZE,
-            kind: "bc-page",
-            codec: page.codec,
-            bytes: page.bytes,
-            decodedBytes: page.decodedBytes,
-            sha256: page.sha256
-          });
         }
+        jobs.push({ mip: tailFirst, x: 0, y: 0, tail: true });
+        const baseId = items.length;
+        const results = new Array<ImageTextureItem>(jobs.length);
+        let next = 0;
+        let failure: unknown;
+        let failed = false;
+        const consume = async (): Promise<void> => {
+          while (!failed && next < jobs.length) {
+            const index = next++;
+            const job = jobs[index]!;
+            try {
+              const pageRgba = extractVirtualRegionRgba(
+                inputs,
+                job.mip,
+                job.x,
+                job.y,
+                IMAGE_PAGE_SIZE,
+                IMAGE_PAGE_SIZE,
+                job.tail,
+                tailFirst,
+                targetPlane.addressU,
+                targetPlane.addressV,
+                [null, null, null, null]
+              );
+              const rawAlpha = new Uint8Array(IMAGE_PAGE_SIZE * IMAGE_PAGE_SIZE);
+              for (let i = 0; i < rawAlpha.length; i++) {
+                rawAlpha[i] = pageRgba[i * 4 + 3]!;
+              }
+              let payload: Uint8Array = rawAlpha;
+              let codec: "raw" | "zstd" = "raw";
+              if (sink.encodeExact) {
+                const encoded = await sink.encodeExact(rawAlpha);
+                if (encoded.bytes.length < rawAlpha.length) {
+                  payload = encoded.bytes;
+                  codec = encoded.codec;
+                }
+              }
+              const sha256 = await imageTextureHash(payload);
+              await sink.put(sha256, payload, "exact");
+              results[index] = {
+                id: baseId + index,
+                plane: planeIndex,
+                mip: job.mip,
+                x: job.x,
+                y: job.y,
+                width: IMAGE_PAGE_SIZE,
+                height: IMAGE_PAGE_SIZE,
+                kind: "exact",
+                codec,
+                bytes: payload.byteLength,
+                decodedBytes: rawAlpha.byteLength,
+                sha256
+              };
+            } catch (error) {
+              if (!failed) failure = error;
+              failed = true;
+            }
+          }
+        };
+        await Promise.all(Array.from({ length: Math.min(concurrency, jobs.length) }, consume));
+        if (failed) throw failure;
+        for (const item of results) items.push(item);
         return;
       }
-      if (!sink.encodeBcPage) {
-        throw new Error("Virtual BC page cooking requires encodeBcPlane or encodeBcPage");
+      if (!sink.encodeAvif) {
+        throw new Error("Virtual super-tile cooking requires encodeAvif");
       }
-      const jobs: { mip: number; x: number; y: number; tail: boolean }[] = [];
+      const jobs: { mip: number; x: number; y: number; width: number; height: number; tail: boolean }[] = [];
       for (let mip = 0; mip < tailFirst; mip++) {
         const mw = inputs[mip]!.width;
         const mh = inputs[mip]!.height;
-        for (let y = 0; y < mh; y += IMAGE_PAGE_INTERIOR) {
-          for (let x = 0; x < mw; x += IMAGE_PAGE_INTERIOR) {
+        const cols = Math.ceil(mw / IMAGE_PAGE_INTERIOR);
+        const rows = Math.ceil(mh / IMAGE_PAGE_INTERIOR);
+        for (let ty = 0; ty < rows; ty += IMAGE_SUPER_TILE_PAGES) {
+          for (let tx = 0; tx < cols; tx += IMAGE_SUPER_TILE_PAGES) {
             if (items.length + jobs.length >= 65536) {
               throw new RangeError("Cooked image item count exceeds capacity");
             }
-            jobs.push({ mip, x, y, tail: false });
+            const tileCols = Math.min(IMAGE_SUPER_TILE_PAGES, cols - tx);
+            const tileRows = Math.min(IMAGE_SUPER_TILE_PAGES, rows - ty);
+            jobs.push({
+              mip,
+              x: tx * IMAGE_PAGE_INTERIOR,
+              y: ty * IMAGE_PAGE_INTERIOR,
+              width: tileCols * IMAGE_PAGE_INTERIOR + 2 * IMAGE_PAGE_GUTTER,
+              height: tileRows * IMAGE_PAGE_INTERIOR + 2 * IMAGE_PAGE_GUTTER,
+              tail: false
+            });
           }
         }
       }
-      jobs.push({ mip: tailFirst, x: 0, y: 0, tail: true });
+      jobs.push({
+        mip: tailFirst,
+        x: 0,
+        y: 0,
+        width: IMAGE_PAGE_SIZE,
+        height: IMAGE_PAGE_SIZE,
+        tail: true
+      });
       const baseId = items.length;
       const results = new Array<ImageTextureItem>(jobs.length);
       let next = 0;
@@ -331,42 +386,41 @@ export async function cookImageTexture(
           const index = next++;
           const job = jobs[index]!;
           try {
-            const pageRgba = extractVirtualPageRgba(
+            const tileRgba = extractVirtualRegionRgba(
               inputs,
               job.mip,
               job.x,
               job.y,
+              job.width,
+              job.height,
               job.tail,
               tailFirst,
               targetPlane.addressU,
               targetPlane.addressV,
-              exact ? [null, null, null, null] : targetPlane.constants
+              targetPlane.constants
             );
-            const encoded = await sink.encodeBcPage!(
-              { width: IMAGE_PAGE_SIZE, height: IMAGE_PAGE_SIZE, rgba: pageRgba },
-              targetPlane.target
+            const payload = await sink.encodeAvif!(
+              { width: job.width, height: job.height, rgba: tileRgba },
+              targetPlane.semantic,
+              request.quality
             );
-            if (
-              encoded.bytes.byteLength < 1 ||
-              encoded.bytes.byteLength > 4 * 1024 * 1024 ||
-              !["raw", "zstd"].includes(encoded.codec)
-            ) {
-              throw new RangeError("Cooked BC page exceeds capacity or uses invalid codec");
+            if (payload.byteLength < 1 || payload.byteLength > 4 * 1024 * 1024) {
+              throw new RangeError("Cooked virtual super-tile exceeds item capacity");
             }
-            const sha256 = await imageTextureHash(encoded.bytes);
-            await sink.put(sha256, encoded.bytes, "bc-page");
+            const sha256 = await imageTextureHash(payload);
+            await sink.put(sha256, payload, "image");
             results[index] = {
               id: baseId + index,
               plane: planeIndex,
               mip: job.mip,
               x: job.x,
               y: job.y,
-              width: IMAGE_PAGE_SIZE,
-              height: IMAGE_PAGE_SIZE,
-              kind: "bc-page",
-              codec: encoded.codec,
-              bytes: encoded.bytes.byteLength,
-              decodedBytes: expectedDecodedBytes,
+              width: job.width,
+              height: job.height,
+              kind: "image",
+              codec: sink.imageCodec ?? "avif",
+              bytes: payload.byteLength,
+              decodedBytes: job.width * job.height * 4,
               sha256
             };
           } catch (error) {
@@ -519,18 +573,20 @@ function addressedCoord(
   return wrapped < size ? wrapped : period - 1 - wrapped;
 }
 
-function extractVirtualPageRgba(
+function extractVirtualRegionRgba(
   inputs: readonly CanonicalImageMip[],
   mipIndex: number,
   x: number,
   y: number,
+  outWidth: number,
+  outHeight: number,
   tail: boolean,
   tailFirst: number,
   addressU: ImageTexturePlane["addressU"],
   addressV: ImageTexturePlane["addressV"],
   constants: readonly (number | null)[]
 ): Uint8Array {
-  const out = new Uint8Array(IMAGE_PAGE_SIZE * IMAGE_PAGE_SIZE * 4);
+  const out = new Uint8Array(outWidth * outHeight * 4);
   const sampleInto = (
     mip: CanonicalImageMip,
     sxRaw: number,
@@ -549,9 +605,9 @@ function extractVirtualPageRgba(
     const mip = inputs[mipIndex]!;
     const ox = x - IMAGE_PAGE_GUTTER;
     const oy = y - IMAGE_PAGE_GUTTER;
-    for (let dy = 0; dy < IMAGE_PAGE_SIZE; dy++) {
-      for (let dx = 0; dx < IMAGE_PAGE_SIZE; dx++) {
-        sampleInto(mip, ox + dx, oy + dy, (dy * IMAGE_PAGE_SIZE + dx) * 4);
+    for (let dy = 0; dy < outHeight; dy++) {
+      for (let dx = 0; dx < outWidth; dx++) {
+        sampleInto(mip, ox + dx, oy + dy, (dy * outWidth + dx) * 4);
       }
     }
     return out;
@@ -567,7 +623,7 @@ function extractVirtualPageRgba(
           mip,
           dx - IMAGE_PAGE_GUTTER,
           dy - IMAGE_PAGE_GUTTER,
-          ((oy + dy) * IMAGE_PAGE_SIZE + (ox + dx)) * 4
+          ((oy + dy) * outWidth + (ox + dx)) * 4
         );
       }
     }

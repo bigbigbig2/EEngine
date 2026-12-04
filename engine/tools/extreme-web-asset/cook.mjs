@@ -10,7 +10,7 @@ import { createImagePayloadWriter } from "../image-payloads.mjs";
 import { deflateSync } from "node:zlib";
 import { cookImageTexture } from "../../.test-dist/assets/codec/ImageTextureCook.js";
 import { validateImageAvif } from "../../.test-dist/assets/codec/ImageTextureAvif.js";
-import { bcPageAnchors, nativeAvifArguments, qualityAnchors } from "./native-profiles.mjs";
+import { avifSpeedForProfile, bcPageAnchors, bcPageProfile, nativeAvifArguments, qualityAnchors } from "./native-profiles.mjs";
 import { AssetCompilerStore, DEFAULT_ASSET_COMPILER_STORE } from "../asset-compiler-store.mjs";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
@@ -130,6 +130,7 @@ function buildBcJobBuffer(spec, bcAnchor, mipsPath, offsets, threads) {
   buffer.writeUInt32LE(bcAnchor.lookbackBytes, 32);
   buffer.writeUInt32LE(threads, 36);
   buffer[40] = spec.perceptual ? 1 : 0;
+  buffer[41] = bcAnchor.zstdLevel ?? 9;
   for (let i = 0; i < 4; i++) {
     const value = spec.constants[i];
     buffer.writeInt32LE(value === null || value === undefined ? -1 : value, 44 + i * 4);
@@ -179,9 +180,11 @@ function parseBcResultBuffer(bytes) {
 export async function nativeCook(
   request,
   output,
-  candidate = { quality: qualityAnchors[request.quality], speed: 4 },
+  candidate,
   execution = {}
 ) {
+  const cookProfile = execution.profile ?? "ship";
+  candidate ??= { quality: qualityAnchors[request.quality], speed: avifSpeedForProfile(cookProfile) };
   const virtual = request.mode === "virtual" || request.exactMode === "virtual";
   const normalized = {
     ...request,
@@ -191,18 +194,13 @@ export async function nativeCook(
     } : {})
   };
   request = Object.fromEntries(Object.entries(normalized).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0));
-  const residentAvif = request.mode === "resident";
-  const bcEncoder = virtual ? await (bcEncoderIdentity ??= prepareBcEncoder()) : null;
-  const avifEncoder = residentAvif ? await (encoderIdentity ??= prepareAvifEncoder()) : null;
-  const bcCandidate = bcPageAnchors[request.quality];
-  if (virtual && !bcCandidate) {
-    throw new Error(`Unsupported virtual BC page quality tier: ${request.quality}`);
-  }
+  const avifEncoder = await (encoderIdentity ??= prepareAvifEncoder());
   const toolHash = hash(
     Buffer.from(
       JSON.stringify({
-        ...(avifEncoder ? { avif: avifEncoder.tools, candidate } : {}),
-        ...(bcEncoder ? { bc: bcEncoder.tools, bcCandidate } : {})
+        avif: avifEncoder.tools,
+        candidate,
+        superTileVt: true
       })
     )
   );
@@ -211,8 +209,14 @@ export async function nativeCook(
   const payloadWriter = await createImagePayloadWriter(output);
   const publishBlob = async (identity, readPayload) => payloadWriter.put(identity, await readPayload());
   try {
+  // Single-threaded avifenc (-j 1) with per-worker process parallelism achieves
+  // linear scaling across all CPU cores without libaom tile-threading overhead
+  // (e.g. 4 workers x 3 concurrent -j 1 = 12/12 threads instead of 8/12).
+  const workerThreadBudget = execution.bcThreads ?? Math.max(2, Math.floor(availableParallelism() / 2));
+  const avifThreads = Math.max(1, Number(process.env.EENGINE_AVIF_THREADS ?? 1));
   const concurrency = Number(
-    process.env.EENGINE_AVIF_CONCURRENCY ?? Math.min(8, Math.max(1, Math.floor(availableParallelism() / 2)))
+    process.env.EENGINE_AVIF_CONCURRENCY ??
+      Math.max(1, Math.min(8, Math.floor(workerThreadBudget / avifThreads)))
   );
   const store = new AssetCompilerStore(DEFAULT_ASSET_COMPILER_STORE);
   const result = await cookImageTexture(
@@ -246,7 +250,7 @@ export async function nativeCook(
             const args = [
               ...nativeAvifArguments(semantic, candidate.quality, candidate.speed),
               "-j",
-              "2",
+              String(avifThreads),
               png,
               avif
             ];
@@ -275,113 +279,6 @@ export async function nativeCook(
         validateImageAvif(bytes, input, semantic);
         invocations.push({ ...action.value.invocation, cacheHit: action.reused });
         return bytes;
-      },
-      async encodeBcPlane(spec) {
-        const { encoder } = bcEncoder ?? (await (bcEncoderIdentity ??= prepareBcEncoder()));
-        const anchor = bcPageAnchors[spec.quality];
-        if (!anchor) throw new Error(`Unsupported virtual BC quality tier: ${spec.quality}`);
-        const threads = Number(execution.bcThreads ?? process.env.EENGINE_BC_THREADS ?? 0);
-        if (!Number.isInteger(threads) || threads < 0 || threads > 64) {
-          throw new RangeError("EENGINE_BC_THREADS must be an integer in 0..64");
-        }
-        const inputHashes = spec.inputs.map((input) => ({
-          width: input.width,
-          height: input.height,
-          sha256: hash(input.rgba)
-        }));
-        const action = await store.action(
-          {
-            stage: "bc-page-encode-v2",
-            tools: { bcEncoder: toolHash, version: 1 },
-            target: spec.target,
-            recipe: {
-              width: spec.width,
-              height: spec.height,
-              mipCount: spec.mipCount,
-              tailFirst: spec.tailFirst,
-              addressU: spec.addressU,
-              addressV: spec.addressV,
-              quality: spec.quality,
-              perceptual: spec.perceptual,
-              constants: spec.constants,
-              uber: anchor.uber,
-              lambda: anchor.lambda,
-              lookbackBytes: anchor.lookbackBytes
-            },
-            inputs: inputHashes,
-            dependencies: []
-          },
-          async (work) => {
-            const mipsPath = join(work, "mips.rgba");
-            const jobPath = join(work, "job.bin");
-            const resultPath = join(work, "result.bin");
-            const pagesPath = join(work, "pages.bin");
-            const offsets = new Array(spec.inputs.length);
-            const mipsFile = await open(mipsPath, "wx");
-            try {
-              let cursor = 0;
-              for (let m = 0; m < spec.inputs.length; m++) {
-                offsets[m] = cursor;
-                const rgba = spec.inputs[m].rgba;
-                let written = 0;
-                while (written < rgba.byteLength) {
-                  const part = await mipsFile.write(rgba, written, rgba.byteLength - written, cursor + written);
-                  if (!part.bytesWritten) throw new Error("Short mip RGBA write");
-                  written += part.bytesWritten;
-                }
-                cursor += rgba.byteLength;
-              }
-            } finally {
-              await mipsFile.close();
-            }
-            await writeFile(jobPath, buildBcJobBuffer(spec, anchor, mipsPath, offsets, threads));
-            const encoderStarted = performance.now();
-            const run = await runBoundedBinary(encoder, [jobPath, work, resultPath], "Native BC encoder");
-            const encoderMs = performance.now() - encoderStarted;
-            if (run.status !== 0) {
-              throw new Error(`Native BC encoder failed (${run.status}): ${run.stderr || run.stdout}`);
-            }
-            const resultBytes = await readFile(resultPath);
-            const { encodeMs, outputs } = parseBcResultBuffer(resultBytes);
-            const pagesBytes = (await stat(pagesPath)).size;
-            const packed = new Set();
-            for (const item of outputs) {
-              if (!Number.isSafeInteger(item.offset) || item.offset < 0 || item.offset + item.bytes > pagesBytes) {
-                throw new Error("Native BC page escapes its packed output");
-              }
-              packed.add(item.sha256);
-            }
-            await rm(mipsPath, { force: true });
-            await rm(jobPath, { force: true });
-            return {
-              files: ["pages.bin", "result.bin"],
-              value: {
-                encodeMs,
-                encoderMs,
-                outputCount: outputs.length,
-                uniqueBlobs: packed.size,
-                pagesBytes,
-                invocation: {
-                  argv: [encoder, spec.target, spec.quality, `${spec.width}x${spec.height}`],
-                  status: run.status,
-                  stdout: run.stdout,
-                  stderr: run.stderr,
-                  encodeMs,
-                  encoderMs
-                }
-              }
-            };
-          }
-        );
-        const resultOut = action.outputs.find((entry) => entry.name === "result.bin");
-        const pagesOut = action.outputs.find((entry) => entry.name === "pages.bin");
-        if (!resultOut || !pagesOut) throw new Error("BC page encode action is missing packed outputs");
-        const resultBytes = await store.readBlob(resultOut.id, resultOut.bytes);
-        const { outputs } = parseBcResultBuffer(resultBytes);
-        const pagesSource = await store.extent(pagesOut.id, pagesOut.bytes);
-        await payloadWriter.appendPlane(pagesSource, outputs);
-        invocations.push({ ...action.value.invocation, cacheHit: action.reused });
-        return outputs;
       },
       async put(identity, bytes, kind) {
         return publishBlob(identity, async () => bytes);
@@ -427,7 +324,7 @@ export function encodePng({ width, height, rgba }) {
   return Buffer.concat([
     Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
     chunk("IHDR", header),
-    chunk("IDAT", deflateSync(rows)),
+    chunk("IDAT", deflateSync(rows, { level: 1 })),
     chunk("IEND", Buffer.alloc(0))
   ]);
 }

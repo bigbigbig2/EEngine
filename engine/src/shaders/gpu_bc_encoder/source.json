@@ -1,0 +1,65 @@
+{
+  "schemaVersion": 1,
+  "owner": "ImageTextureTranscoder",
+  "sources": {
+    "DirectXTex": {
+      "repository": "https://github.com/microsoft/DirectXTex",
+      "revision": "368b2d89c2278fd59bec49b04abb1159183ce1ab",
+      "license": "MIT",
+      "licenseFile": "LICENSE-DirectXTex.txt",
+      "files": {
+        "DirectXTex/Shaders/BC7Encode.hlsl": {
+          "bytes": 73607,
+          "sha256": "190e1cc344988e1bb61d3fc67f7fc373e533bb94ddd0f3c27cb440c06bd2efff",
+          "portTarget": "directxtex_bc7.ts",
+          "functions": [
+            "TryMode456CS",
+            "TryMode137CS",
+            "TryMode02CS",
+            "EncodeBlockCS",
+            "compress_endpoints0",
+            "compress_endpoints1",
+            "compress_endpoints2",
+            "compress_endpoints3",
+            "compress_endpoints4",
+            "compress_endpoints5",
+            "compress_endpoints6",
+            "compress_endpoints7",
+            "block_package0",
+            "block_package1",
+            "block_package2",
+            "block_package3",
+            "block_package4",
+            "block_package5",
+            "block_package6",
+            "block_package7"
+          ],
+          "adaptations": [
+            "Direct HLSL-to-WGSL translation retaining all 8 BC7 modes (0..7), all 64 2-subset and 64 3-subset partitions, all rotations, index selector, P-bits, and 4-pass compute architecture.",
+            "Uniform-control-flow workgroupBarrier() with clamped source texel coordinates and guarded output writes for NPOT/sub-rect regions.",
+            "Explicit src_offset_x/y and dst_row_stride_vec4 parameters for direct 256-byte row-aligned WebGPU copyBufferToTexture and Super-Tile sub-rectangle transcoding."
+          ]
+        }
+      }
+    },
+    "betsy": {
+      "repository": "https://github.com/darksylinc/betsy",
+      "revision": "cc723dcae9a6783ae572f64d12a90d60ef8d631a",
+      "license": "MIT",
+      "licenseFile": "LICENSE-betsy.txt",
+      "files": {
+        "bin/Data/bc4.glsl": {
+          "bytes": 4449,
+          "sha256": "b22d84f808a97d0795d56085948bfce084d60512f018a2d48ff3d5c9969ae989",
+          "portTarget": "betsy_bc4_bc5.ts",
+          "functions": ["main (BC4-R and dual-channel BC5-RG)"],
+          "adaptations": [
+            "Direct GLSL-to-WGSL translation retaining @workgroup_size(4, 4, 4), 4-pixels-per-thread min/max LDS reduction, Fabian Giesen / ryg optimal 8-value BC4 index determination, and atomic workgroup mask packing.",
+            "Dual-channel BC5-RG entry point encodes R and G channels with the exact same algorithm into 128-bit vec4<u32> blocks in one dispatch.",
+            "Explicit src_offset_x/y, width/height clamping, and dst_row_stride_u32 for direct 256-byte row-aligned WebGPU copyBufferToTexture."
+          ]
+        }
+      }
+    }
+  }
+}

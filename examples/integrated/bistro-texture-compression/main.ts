@@ -110,7 +110,7 @@ const scope = [
   ["Mip/Page Eviction", "BUDGETED LRU"],
   ["BC5 Normal", "GPU XY / RECONSTRUCT Z"],
   ["BC6H Environment", "NOT IMPLEMENTED"],
-  ["Spark GPU Encoder", "EXPLICIT KERNEL SCOPE"],
+  ["MIT GPU BC Encoder", "DIRECTXTEX BC7 + BETSY BC4/5"],
   ["ASTC production fallback", "NOT TARGET"],
   ["ETC2 production fallback", "NOT TARGET"],
   ["RGBA material fallback", "REMOVED BY DESIGN"],

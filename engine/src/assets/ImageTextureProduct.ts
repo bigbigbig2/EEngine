@@ -233,28 +233,66 @@ export function validateImageTextureDirectory(directory: ImageTextureDirectory):
       throw new Error("Image Product must not contain transport locations; recook source");
     }
     if (plane.mode === "virtual") {
-      const expectedDecoded = plane.target === "bc4-r" ? 10368 : 20736;
-      if (
-        item.kind !== "bc-page" ||
-        !["raw", "zstd"].includes(item.codec) ||
-        item.width !== 144 ||
-        item.height !== 144 ||
-        item.mip > tailFirst ||
-        item.decodedBytes !== expectedDecoded
-      ) {
-        throw new Error("Virtual BC page item encoded/decoded domain mismatch");
-      }
-      if (item.mip < tailFirst) {
-        checkedImageInteger(item.x, 0, width - 1);
-        checkedImageInteger(item.y, 0, height - 1);
-        if (item.x % 128 || item.y % 128) {
-          throw new Error("Virtual BC page must align to the 128-texel spatial grid");
+      if (plane.target === "r8") {
+        const expectedDecoded = 144 * 144;
+        if (
+          item.kind !== "exact" ||
+          !["raw", "zstd"].includes(item.codec) ||
+          item.width !== 144 ||
+          item.height !== 144 ||
+          item.mip > tailFirst ||
+          item.decodedBytes !== expectedDecoded
+        ) {
+          throw new Error("Virtual exact page item encoded/decoded domain mismatch");
         }
-      } else if (item.x !== 0 || item.y !== 0) {
-        throw new Error("Virtual BC tail page origin must be zero");
-      }
-      if (item.codec === "raw" && item.bytes !== item.decodedBytes) {
-        throw new Error("Raw BC page byte count mismatch");
+        if (item.mip < tailFirst) {
+          checkedImageInteger(item.x, 0, width - 1);
+          checkedImageInteger(item.y, 0, height - 1);
+          if (item.x % 128 || item.y % 128) {
+            throw new Error("Virtual exact page must align to the 128-texel spatial grid");
+          }
+        } else if (item.x !== 0 || item.y !== 0) {
+          throw new Error("Virtual exact tail page origin must be zero");
+        }
+        if (item.codec === "raw" && item.bytes !== item.decodedBytes) {
+          throw new Error("Raw exact virtual page byte count mismatch");
+        }
+      } else {
+        if (
+          item.kind !== "image" ||
+          !["avif", "png"].includes(item.codec) ||
+          item.mip > tailFirst
+        ) {
+          throw new Error("Virtual super-tile item encoded/decoded domain mismatch");
+        }
+        if (item.mip < tailFirst) {
+          checkedImageInteger(item.x, 0, width - 1);
+          checkedImageInteger(item.y, 0, height - 1);
+          if (item.x % 512 || item.y % 512) {
+            throw new Error("Virtual super-tile must align to the 512-texel spatial grid");
+          }
+          const tileCols = Math.min(4, Math.ceil((width - item.x) / 128));
+          const tileRows = Math.min(4, Math.ceil((height - item.y) / 128));
+          const expectedW = tileCols * 128 + 16;
+          const expectedH = tileRows * 128 + 16;
+          if (
+            item.width !== expectedW ||
+            item.height !== expectedH ||
+            item.decodedBytes !== expectedW * expectedH * 4
+          ) {
+            throw new Error("Virtual super-tile dimensions/decoded bytes mismatch");
+          }
+        } else {
+          if (
+            item.x !== 0 ||
+            item.y !== 0 ||
+            item.width !== 144 ||
+            item.height !== 144 ||
+            item.decodedBytes !== 144 * 144 * 4
+          ) {
+            throw new Error("Virtual super-tile tail item dimensions/origin mismatch");
+          }
+        }
       }
     } else {
       checkedImageInteger(item.x, 0, width - item.width);
@@ -302,34 +340,35 @@ export function validateImageTextureDirectory(directory: ImageTextureDirectory):
       continue;
     }
     if (plane.mode === "virtual") {
+      const cellStride = plane.target === "r8" ? 128 : 512;
       for (let mip = 0; mip < directory.mipCount; mip++) {
         const items = domains.get(`${planeIndex}/${mip}`) ?? [];
         if (mip > tailFirst) {
           if (items.length !== 0) {
-            throw new Error("Virtual BC plane must pack coarse levels into tailFirst");
+            throw new Error("Virtual plane must pack coarse levels into tailFirst");
           }
           continue;
         }
         if (mip === tailFirst) {
           if (items.length !== 1) {
-            throw new Error("Virtual BC plane requires one packed tail page");
+            throw new Error("Virtual plane requires one packed tail page");
           }
           continue;
         }
         const width = Math.max(1, Math.floor(directory.width / 2 ** mip));
         const height = Math.max(1, Math.floor(directory.height / 2 ** mip));
-        const columns = Math.ceil(width / 128);
-        const rows = Math.ceil(height / 128);
+        const columns = Math.ceil(width / cellStride);
+        const rows = Math.ceil(height / cellStride);
         if (items.length !== columns * rows) {
-          throw new Error("Virtual BC page grid has missing or duplicate pages");
+          throw new Error("Virtual page/super-tile grid has missing or duplicate entries");
         }
         const seen = new Uint8Array(columns * rows);
         for (const item of items) {
-          const tx = item.x / 128;
-          const ty = item.y / 128;
+          const tx = item.x / cellStride;
+          const ty = item.y / cellStride;
           const idx = ty * columns + tx;
           if (tx >= columns || ty >= rows || seen[idx] !== 0) {
-            throw new Error("Virtual BC page grid has hole or overlap");
+            throw new Error("Virtual page/super-tile grid has hole or overlap");
           }
           seen[idx] = 1;
         }

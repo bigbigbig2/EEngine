@@ -437,10 +437,6 @@ test("image bootstrap closure covers the actual complete protected NPOT tail and
     {
       imageCodec: "png",
       encodeAvif: async (input) => input.rgba,
-      encodeBcPage: async (input, target) => ({
-        codec: "raw",
-        bytes: input.rgba.slice(0, target === "bc4-r" ? 10368 : 20736)
-      }),
       put: async (id) => id
     }
   );

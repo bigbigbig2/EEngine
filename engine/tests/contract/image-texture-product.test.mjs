@@ -8,13 +8,14 @@ import {
   writeImageTextureDirectory
 } from "../../.test-dist/assets/ImageTextureProduct.js";
 import { validateImageAvif } from "../../.test-dist/assets/codec/ImageTextureAvif.js";
-import { sparkPrecisionSource } from "../../.test-dist/gpu/ImageTextureTranscoder.js";
+import { BUILTIN_MIT_IMAGE_KERNELS } from "../../.test-dist/gpu/ImageTextureTranscoder.js";
+import { DIRECTXTEX_BC7_WGSL, BETSY_BC4_WGSL, BETSY_BC5_WGSL } from "../../.test-dist/shaders/gpu_bc_encoder/index.js";
 import { AssetWorkerPool } from "../../.test-dist/assets/codec/AssetWorkerPool.js";
 
 const hash = "a".repeat(64);
 test("bounded parallel canonical encoding preserves serial product bytes and settles siblings on failure", async () => {
   const inputs = [];
-  for (let width = 512; width >= 1; width /= 2) {
+  for (let width = 1024; width >= 1; width /= 2) {
     const rgba = new Uint8Array(width * width * 4);
     for (let at = 0; at < rgba.length; at++) rgba[at] = (at + Math.floor(at / 512)) % 256;
     inputs.push({ width, height: width, rgba });
@@ -25,17 +26,18 @@ test("bounded parallel canonical encoding preserves serial product bytes and set
     mode: "virtual",
     mips: "provided",
     toolHash: hash,
-    cellSize: 128,
+    cellSize: 512,
     inputs
   };
   let active = 0,
     peak = 0;
   const sink = {
-    async encodeBcPage(input) {
+    imageCodec: "png",
+    async encodeAvif(input) {
       peak = Math.max(peak, ++active);
       await new Promise((resolve) => setTimeout(resolve, 2 + ((input.rgba[0] ?? 0) % 3)));
       active--;
-      return { codec: "raw", bytes: input.rgba.slice(0, 20736) };
+      return input.rgba.slice(0, 256);
     },
     async put(identity) {
       return `${identity}.blob`;
@@ -53,10 +55,10 @@ test("bounded parallel canonical encoding preserves serial product bytes and set
     cookImageTexture(request, {
       ...sink,
       encodeConcurrency: 4,
-      async encodeBcPage(input, target) {
+      async encodeAvif(input, semantic, quality) {
         calls++;
         if (calls === 1) throw new Error("injected encode failure");
-        return sink.encodeBcPage(input, target);
+        return sink.encodeAvif(input, semantic, quality);
       }
     }),
     /injected encode failure/
@@ -144,17 +146,14 @@ test("schema6 OEIM binary roundtrip; rejects schema 5, holes, overlap, padding, 
       }
     ],
     items: [
-      { id: 0, plane: 0, mip: 0, x: 0, y: 0, width: 144, height: 144, kind: "bc-page", codec: "zstd", bytes: 4200, decodedBytes: 20736, sha256: hash },
-      { id: 1, plane: 0, mip: 0, x: 128, y: 0, width: 144, height: 144, kind: "bc-page", codec: "zstd", bytes: 4200, decodedBytes: 20736, sha256: hash },
-      { id: 2, plane: 0, mip: 0, x: 0, y: 128, width: 144, height: 144, kind: "bc-page", codec: "zstd", bytes: 4200, decodedBytes: 20736, sha256: hash },
-      { id: 3, plane: 0, mip: 0, x: 128, y: 128, width: 144, height: 144, kind: "bc-page", codec: "zstd", bytes: 4200, decodedBytes: 20736, sha256: hash },
-      { id: 4, plane: 0, mip: 1, x: 0, y: 0, width: 144, height: 144, kind: "bc-page", codec: "raw", bytes: 20736, decodedBytes: 20736, sha256: hash }
+      { id: 0, plane: 0, mip: 0, x: 0, y: 0, width: 272, height: 272, kind: "image", codec: "avif", bytes: 4200, decodedBytes: 272 * 272 * 4, sha256: hash },
+      { id: 1, plane: 0, mip: 1, x: 0, y: 0, width: 144, height: 144, kind: "image", codec: "avif", bytes: 1800, decodedBytes: 144 * 144 * 4, sha256: hash }
     ]
   };
   assert.deepEqual(readImageTextureDirectory(writeImageTextureDirectory(virtualDir)), virtualDir);
-  assert.throws(() => validateImageTextureDirectory({ ...virtualDir, items: virtualDir.items.slice(0, 4) }), /tail/);
+  assert.throws(() => validateImageTextureDirectory({ ...virtualDir, items: virtualDir.items.slice(0, 1) }), /tail/);
   assert.throws(
-    () => validateImageTextureDirectory({ ...virtualDir, items: [virtualDir.items[0], virtualDir.items[0], ...virtualDir.items.slice(2)] }),
+    () => validateImageTextureDirectory({ ...virtualDir, items: [virtualDir.items[0], virtualDir.items[0]] }),
     /item IDs|grid/
   );
   for (const mutate of [
@@ -249,10 +248,8 @@ test("provided canonical owner domains split without overlap; exact coverage byt
       exactCoverage: inputs
     },
     {
-      encodeBcPage: async (input, target) => ({
-        codec: "raw",
-        bytes: input.rgba.slice(0, target === "bc4-r" ? 10368 : 20736)
-      }),
+      imageCodec: "png",
+      encodeAvif: async (input) => input.rgba.slice(0, 128),
       put: async (h, b, k) => {
         payloads.push({ bytes: b, kind: k });
         return h;
@@ -261,8 +258,8 @@ test("provided canonical owner domains split without overlap; exact coverage byt
   );
   validateImageTextureDirectory(result.directory);
   const mip0 = result.directory.items.filter((i) => i.mip === 0 && i.plane === 0);
-  assert.equal(mip0.length, 2);
-  assert.ok(mip0.every((i) => i.kind === "bc-page" && i.width === 144 && i.height === 144));
+  assert.equal(mip0.length, 1);
+  assert.ok(mip0.every((i) => i.kind === "image" && i.width === 272 && i.height === 144));
   assert.equal(result.directory.planes[1].mode, "resident");
   assert.deepEqual(
     [...payloads.find((p) => p.kind === "exact").bytes],
@@ -292,11 +289,13 @@ test("native generated AVIF metadata is admitted; malformed size, CICP and trans
   assert.throws(() => validateImageAvif(bytes, { ...item, width: item.width + 1 }, "normal-xy"));
   assert.throws(() => validateImageAvif(bytes, item, "color-rgb"));
 });
-test("faithful f32 transformation preserves operations; late retired pool receipt discarded", async () => {
-  assert.equal(
-    sparkPrecisionSource("enable f16;\nlet a: vec2h = vec2h(0.5h);", "f32"),
-    "let a: vec2f = vec2f(0.5);"
-  );
+test("built-in MIT GPU BC kernels cover all BC7/BC5/BC4 modes; late retired pool receipt discarded", async () => {
+  assert.equal(BUILTIN_MIT_IMAGE_KERNELS.scope, "builtin-mit");
+  for (const fn of ["TryMode456CS", "TryMode137CS", "TryMode02CS", "EncodeBlockCS", "block_package0", "block_package7"]) {
+    assert.ok(DIRECTXTEX_BC7_WGSL.includes(fn), `missing DirectXTex BC7 ${fn}`);
+  }
+  assert.ok(BETSY_BC4_WGSL.includes("encode_bc4"));
+  assert.ok(BETSY_BC5_WGSL.includes("encode_bc5"));
   let worker,
     closed = 0;
   const pool = new AssetWorkerPool({

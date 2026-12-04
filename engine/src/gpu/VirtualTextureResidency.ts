@@ -2,7 +2,12 @@ import { imagePlaneConstant } from "../assets/ImageTextureProduct.js";
 import type { ImageTextureSource } from "../assets/ImageTextureSource.js";
 import type { ImageTextureLease } from "../assets/codec/ImageTexturePreparation.js";
 import type { ImagePagePlan } from "../assets/ImageTexturePages.js";
-import { imageGpuFormat } from "./ImageTextureTranscoder.js";
+import {
+  imageGpuFormat,
+  type ImageEncodeRegion,
+  type ImageRecordCommand,
+  type ImageTextureTranscoder
+} from "./ImageTextureTranscoder.js";
 import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import type { GraphicsContext } from "./GraphicsContext.js";
 import {
@@ -92,9 +97,13 @@ interface AtlasUpload {
   readonly blockRows: number;
   readonly rowBytes: number;
 }
-interface Upload extends AtlasUpload {
+interface Upload {
+  readonly page: Page;
+  readonly slot: number;
   generation: number;
   readonly victim?: Page;
+  readonly lease: ImageTextureLease;
+  readonly exact?: { readonly src: Uint8Array; readonly blockRows: number; readonly rowBytes: number };
 }
 
 /** Intel 714e144d (MIT), StreamingResourceBase::{SetMinMip,AddTileRef,
@@ -284,6 +293,7 @@ export class VirtualTextureResidency {
   private readonly lastQueryGrant = new Map<Page, number>();
   private readonly diagnosticDeviceEpoch: number;
   private mappingCandidate: { command: GPUCommandContext; generation: number } | null = null;
+  private transcoder: ImageTextureTranscoder | null = null;
 
   constructor(
     private readonly graphics: GraphicsContext,
@@ -582,6 +592,7 @@ export class VirtualTextureResidency {
     source: ImageTextureSource,
     publication: GPUCommandContext,
     signal?: AbortSignal,
+    batch?: (record: (command: ImageRecordCommand) => "recorded" | "needs-drain" | void) => Promise<void>,
   ): Promise<void> {
     const record = this.sources.get(source);
     if (!record) return;
@@ -591,6 +602,15 @@ export class VirtualTextureResidency {
     if (record.bootstrap) return record.bootstrap;
     record.bootstrap = (async () => {
       await this.ready;
+      const needsTranscoder = source.directory.planes.some(
+        (plane) => plane.mode === "virtual" && plane.target !== "r8" && !imagePlaneConstant(plane),
+      );
+      if (needsTranscoder) {
+        this.transcoder ??= await this.graphics.prepareImageTranscoder();
+        await this.transcoder.prepare(
+          source.directory.planes.filter((plane) => plane.mode === "virtual" && !imagePlaneConstant(plane)),
+        );
+      }
       const abort = new AbortController();
       publication.onAborted.addOne(() => abort.abort());
       const combined = AbortSignal.any([record.abort.signal, abort.signal, ...(signal ? [signal] : [])]);
@@ -612,7 +632,7 @@ export class VirtualTextureResidency {
               const leases = await source.readPage(page.plan, combined, 0);
               if (leases.length !== 1) {
                 for (const lease of leases) lease.close();
-                throw new Error("Virtual BC tail page requires exactly one lease");
+                throw new Error("Virtual tail page requires exactly one lease");
               }
               loaded[index] = { page, slot, generation, lease: leases[0]! };
             }
@@ -633,17 +653,50 @@ export class VirtualTextureResidency {
         if (!record.live || publication.closed || this.stopped) {
           throw new Error("VT bootstrap was cancelled");
         }
-        const uploads = loaded.map(({ page, slot, lease }) => {
-          const layout = this.pageStagingLayout(page, lease);
-          if (
-            lease.result.representation !== "exact-bytes" ||
-            lease.result.bytes.byteLength !== layout.rowBytes * layout.blockRows
-          ) {
-            throw new Error("Virtual BC tail page requires exact-bytes payload");
+        const exactUploads: AtlasUpload[] = [];
+        for (const { page, slot, lease } of loaded) {
+          if (lease.result.representation === "decoded-image") {
+            const dest = this.destination(page, slot);
+            const region: ImageEncodeRegion = {
+              srcX: page.plan.srcX,
+              srcY: page.plan.srcY,
+              width: VT_TILE_SIZE,
+              height: VT_TILE_SIZE,
+              destination: { texture: dest.texture, mip: 0, layer: dest.layer, x: dest.x, y: dest.y },
+            };
+            if (batch) {
+              await batch((hidden) => {
+                combined.throwIfAborted();
+                if (!record.live || publication.closed || this.stopped) {
+                  throw new Error("VT bootstrap was cancelled before recording");
+                }
+                const encodeLease = lease.retain();
+                const status = this.transcoder!.recordRegions(hidden, encodeLease, [region]);
+                if (status === "needs-drain") {
+                  encodeLease.close();
+                }
+                return status;
+              });
+            } else {
+              const encodeLease = lease.retain();
+              const status = this.transcoder!.recordRegions(publication, encodeLease, [region]);
+              if (status === "needs-drain") {
+                encodeLease.close();
+                throw new RangeError("VT bootstrap tail transcode exceeded GPU scratch budget");
+              }
+            }
+            this.countPageUpload(page, lease.item.decodedBytes);
+          } else {
+            const layout = this.pageStagingLayout(page, lease);
+            if (lease.result.bytes.byteLength !== layout.rowBytes * layout.blockRows) {
+              throw new Error("Virtual exact tail page byte extent mismatch");
+            }
+            exactUploads.push({ page, slot, lease, ...layout, src: new Uint8Array(lease.result.bytes) });
           }
-          return { page, slot, lease, ...layout, src: new Uint8Array(lease.result.bytes) };
-        });
-        this.encodeAtlasUploads(publication, uploads);
+        }
+        if (exactUploads.length > 0) {
+          this.encodeAtlasUploads(publication, exactUploads);
+        }
         const overrides = new Map<Page, { slot: number; generation: number }>();
         for (const item of loaded) {
           overrides.set(item.page, { slot: item.slot, generation: item.generation });
@@ -831,32 +884,44 @@ export class VirtualTextureResidency {
         this.importance(b) - this.importance(a) ||
         a.id - b.id,
     );
+    const exactSelected: AtlasUpload[] = [];
+    const decodedOrder: ImageBitmap[] = [];
+    const decodedGroups = new Map<ImageBitmap, Array<{ page: Page; lease: ImageTextureLease }>>();
     for (const page of readySorted) {
       if (!page.source.live || !this.admitted.has(page)) {
         this.discard(page);
         continue;
       }
       const lease = page.ready?.[0];
-      if (!lease || lease.result.representation !== "exact-bytes") {
+      if (!lease) {
         this.discard(page);
-        throw new Error("Virtual BC page requires an exact-bytes lease");
+        continue;
+      }
+      if (lease.result.representation === "decoded-image") {
+        let group = decodedGroups.get(lease.result.image);
+        if (!group) {
+          group = [];
+          decodedGroups.set(lease.result.image, group);
+          decodedOrder.push(lease.result.image);
+        }
+        group.push({ page, lease });
+        continue;
       }
       const layout = this.pageStagingLayout(page, lease);
       if (lease.result.bytes.byteLength !== layout.rowBytes * layout.blockRows) {
         this.discard(page);
-        throw new Error("Virtual BC page decoded byte extent mismatch");
+        throw new Error("Virtual exact page decoded byte extent mismatch");
       }
       if (
         selected.length >= maxPages ||
         bytes + layout.stagingBytes > this.settings.uploadBytes ||
         this.stagingBytes + bytes + layout.stagingBytes > 16 * 1024 ** 2
-      )
-        break;
+      ) {
+        continue;
+      }
       let slot = page.pool.free.pop();
       let victim: Page | undefined;
       if (slot === undefined) {
-        // Desired pages and recent usage are protected. Queue order ensures all
-        // prior GPU readers precede invalidation/overwrite in this command.
         victim = coldCandidates(page.pool).pop();
         if (!victim) {
           this.limited = true;
@@ -864,24 +929,86 @@ export class VirtualTextureResidency {
         }
         slot = victim.slot;
       }
-      const upload: Upload = {
+      const exact: AtlasUpload = {
         page,
         slot,
-        generation: 0,
-        victim,
         lease,
         src: new Uint8Array(lease.result.bytes),
         blockRows: layout.blockRows,
         rowBytes: layout.rowBytes,
       };
-      selected.push(upload);
+      exactSelected.push(exact);
+      selected.push({ page, slot, generation: 0, victim, lease, exact });
       bytes += layout.stagingBytes;
+    }
+    if (decodedOrder.length > 0 && this.transcoder) {
+      const maxDecodedSuperTiles = 6;
+      const maxDecodedPages = Math.min(maxPages - selected.length, 24);
+      let decodedTilesRecorded = 0;
+      let superTilesRecorded = 0;
+      for (const bitmap of decodedOrder) {
+        if (superTilesRecorded >= maxDecodedSuperTiles || decodedTilesRecorded >= maxDecodedPages) {
+          break;
+        }
+        const rawGroup = decodedGroups.get(bitmap)!;
+        const groupUploads: Upload[] = [];
+        const regions: ImageEncodeRegion[] = [];
+        for (const { page, lease } of rawGroup) {
+          if (decodedTilesRecorded + groupUploads.length >= maxDecodedPages) {
+            break;
+          }
+          let slot = page.pool.free.pop();
+          let victim: Page | undefined;
+          if (slot === undefined) {
+            victim = coldCandidates(page.pool).pop();
+            if (!victim) {
+              this.limited = true;
+              continue;
+            }
+            slot = victim.slot;
+          }
+          const dest = this.destination(page, slot);
+          regions.push({
+            srcX: page.plan.srcX,
+            srcY: page.plan.srcY,
+            width: VT_TILE_SIZE,
+            height: VT_TILE_SIZE,
+            destination: { texture: dest.texture, mip: 0, layer: dest.layer, x: dest.x, y: dest.y },
+          });
+          groupUploads.push({ page, slot, generation: 0, victim, lease });
+        }
+        if (groupUploads.length === 0) {
+          continue;
+        }
+        const encodeLease = groupUploads[0]!.lease.retain();
+        const status = this.transcoder.recordRegions(command, encodeLease, regions);
+        if (status === "needs-drain") {
+          encodeLease.close();
+          for (const upload of groupUploads) {
+            if (upload.victim) {
+              coldCandidates(upload.page.pool).push(upload.victim);
+            } else {
+              upload.page.pool.free.push(upload.slot);
+            }
+          }
+          break;
+        }
+        const perPageDecoded = Math.round(groupUploads[0]!.lease.item.decodedBytes / groupUploads.length);
+        for (const upload of groupUploads) {
+          this.countPageUpload(upload.page, perPageDecoded);
+          selected.push(upload);
+        }
+        decodedTilesRecorded += groupUploads.length;
+        superTilesRecorded++;
+      }
     }
     if (selected.length !== 0) {
       if (this.residencyRevision >= 0xfffffffe) {
         throw new RangeError("VT mapping generation exhausted; retire the owner before reuse");
       }
-      this.encodeAtlasUploads(command, selected);
+      if (exactSelected.length > 0) {
+        this.encodeAtlasUploads(command, exactSelected);
+      }
       const overrides = new Map<Page, { slot: number; generation: number }>();
       const roots: Page[] = [];
       for (const upload of selected) {
@@ -1470,19 +1597,22 @@ export class VirtualTextureResidency {
     // Form physical batches FIRST. Sorting individual pages by importance
     // fragments ranges and can delay the very central pages it tries to help.
     // Central coverage chooses among these existing bounded IO opportunities.
-    const groups: { pages: Page[]; important: number }[] = [];
+    const groups: { pages: Page[]; owners: Set<number>; important: number }[] = [];
     for (const page of pending) {
       let group = groups.at(-1);
+      const ownerId = page.plan.owners[0]!;
       if (
         !group ||
         group.pages.length === 16 ||
+        (!group.owners.has(ownerId) && group.owners.size >= 6) ||
         group.pages[0]!.source !== page.source ||
         group.pages[0]!.level !== page.level
       ) {
-        group = { pages: [], important: 0 };
+        group = { pages: [], owners: new Set(), important: 0 };
         groups.push(group);
       }
       group.pages.push(page);
+      group.owners.add(ownerId);
       group.important += this.importance(page);
     }
     if (this.settings.screenPriority)
@@ -1552,11 +1682,22 @@ export class VirtualTextureResidency {
 
   private dispatchPages(pages: Page[], speculative: boolean): void {
     const first = pages[0]!;
+    const byOwner = new Map<number, Page[]>();
+    for (const page of pages) {
+      const ownerId = page.plan.owners[0]!;
+      let list = byOwner.get(ownerId);
+      if (!list) {
+        list = [];
+        byOwner.set(ownerId, list);
+      }
+      list.push(page);
+    }
+    const itemIds = [...byOwner.keys()];
     const batch: Batch = {
       view: this.view,
       controller: new AbortController(),
       pages,
-      receiving: pages.length,
+      receiving: itemIds.length,
       remaining: pages.length,
       speculative,
     };
@@ -1565,7 +1706,6 @@ export class VirtualTextureResidency {
       page.pending = batch;
     }
     const batchSource = first.source;
-    const itemIds = pages.map((page) => page.plan.owners[0]!);
     const failed = (page: Page, error: unknown): void => {
       if (page.pending !== batch) return;
       const cancelled = batch.controller.signal.aborted;
@@ -1578,28 +1718,39 @@ export class VirtualTextureResidency {
         {
           ready: (id, lease) => {
             batch.receiving--;
-            const page = pages[itemIds.indexOf(id)]!;
-            if (
-              page.pending !== batch ||
-              this.stopped ||
-              batch.controller.signal.aborted ||
-              !batchSource.live
-            ) {
+            const ownerPages = byOwner.get(id)!;
+            let assigned = false;
+            for (const page of ownerPages) {
+              if (
+                page.pending !== batch ||
+                this.stopped ||
+                batch.controller.signal.aborted ||
+                !batchSource.live
+              ) {
+                continue;
+              }
+              const pageLease = assigned ? lease.retain() : lease;
+              assigned = true;
+              page.ready = [pageLease];
+              if (!this.admitted.has(page)) {
+                this.discard(page);
+                continue;
+              }
+              this.receiptBytes += Math.round(page.plan.encodedBytes / ownerPages.length);
+              if (batch.speculative) {
+                this.prefetchBytes += Math.round(page.plan.encodedBytes / ownerPages.length);
+              }
+              this.readyPages.add(page);
+            }
+            if (!assigned) {
               lease.close();
-              return;
             }
-            page.ready = [lease];
-            if (!this.admitted.has(page)) {
-              this.discard(page);
-              return;
-            }
-            this.receiptBytes += page.plan.encodedBytes;
-            if (batch.speculative) this.prefetchBytes += page.plan.encodedBytes;
-            this.readyPages.add(page);
           },
           failed: (id, error) => {
             batch.receiving--;
-            failed(pages[itemIds.indexOf(id)]!, error);
+            for (const page of byOwner.get(id)!) {
+              failed(page, error);
+            }
           },
         },
         batch.controller.signal,

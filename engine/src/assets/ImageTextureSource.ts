@@ -103,7 +103,7 @@ export class ImageTextureSource {
           (plane.addressU !== addressU || plane.addressV !== addressV)
       )
     ) {
-      throw new Error("Virtual bc-page address mode cannot change after offline gutter baking");
+      throw new Error("Virtual super-tile address mode cannot change after offline gutter baking");
     }
     const key = `${addressU}/${addressV}`;
     let source = this.#views.get(key);

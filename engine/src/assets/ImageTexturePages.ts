@@ -9,6 +9,8 @@ import {
 export const IMAGE_PAGE_INTERIOR = 128;
 export const IMAGE_PAGE_GUTTER = 8;
 export const IMAGE_PAGE_SIZE = IMAGE_PAGE_INTERIOR + 2 * IMAGE_PAGE_GUTTER;
+export const IMAGE_SUPER_TILE_PAGES = 4;
+export const IMAGE_SUPER_TILE_INTERIOR = IMAGE_PAGE_INTERIOR * IMAGE_SUPER_TILE_PAGES;
 export const IMAGE_PAGE_MAX_OWNERS = 16;
 const pageSources = new WeakMap<ImagePagePlan, ImageTextureDirectory>();
 const tailLevels = new WeakSet<ImageTailLevel>();
@@ -40,6 +42,9 @@ export interface ImagePagePlan {
   readonly mip: number;
   readonly x: number;
   readonly y: number;
+  /** Pixel origin of this 144x144 page inside its owning Super-Tile (0 for packed tail / exact page). */
+  readonly srcX: number;
+  readonly srcY: number;
   readonly logicalWidth: number;
   readonly logicalHeight: number;
   readonly owners: readonly number[];
@@ -121,9 +126,15 @@ export class ImageTexturePages {
         }
         continue;
       }
-      const tx = item.x / IMAGE_PAGE_INTERIOR;
-      const ty = item.y / IMAGE_PAGE_INTERIOR;
-      domain.items[ty * domain.columns + tx] = item.id;
+      const baseTx = item.x / IMAGE_PAGE_INTERIOR;
+      const baseTy = item.y / IMAGE_PAGE_INTERIOR;
+      const tileCols = Math.max(1, (item.width - 2 * IMAGE_PAGE_GUTTER) / IMAGE_PAGE_INTERIOR);
+      const tileRows = Math.max(1, (item.height - 2 * IMAGE_PAGE_GUTTER) / IMAGE_PAGE_INTERIOR);
+      for (let ly = 0; ly < tileRows; ly++) {
+        for (let lx = 0; lx < tileCols; lx++) {
+          domain.items[(baseTy + ly) * domain.columns + (baseTx + lx)] = item.id;
+        }
+      }
     }
     this.indexBytes = bytes;
   }
@@ -140,12 +151,17 @@ export class ImageTexturePages {
     if (!item) {
       throw new Error("Page source-domain index contains an unowned texel");
     }
+    const tailFirst = imageTailFirst(this.directory.width, this.directory.height);
+    const srcX = mip >= tailFirst ? 0 : x * IMAGE_PAGE_INTERIOR - item.x;
+    const srcY = mip >= tailFirst ? 0 : y * IMAGE_PAGE_INTERIOR - item.y;
     const ids = [id];
     const page = Object.freeze({
       plane,
       mip,
       x,
       y,
+      srcX,
+      srcY,
       logicalWidth: domain.width,
       logicalHeight: domain.height,
       owners: Object.freeze(ids),

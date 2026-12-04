@@ -4,29 +4,14 @@ import { CookedAssetPreparation } from "../../.test-dist/assets/codec/CookedAsse
 import { ImageTextureSource } from "../../.test-dist/assets/ImageTextureSource.js";
 import { imageTextureHash } from "../../.test-dist/assets/ImageTextureProduct.js";
 import { Texture } from "../../.test-dist/texture/Texture.js";
-import { ImageTextureTranscoder } from "../../.test-dist/gpu/ImageTextureTranscoder.js";
+import { BUILTIN_MIT_IMAGE_KERNELS, ImageTextureTranscoder } from "../../.test-dist/gpu/ImageTextureTranscoder.js";
 import { GPUCommandContext } from "../../.test-dist/framegraph/GPUCommandContext.js";
 
 const deviceKernels = new WeakMap();
 const fixtureOwners = new WeakMap();
 
 export async function evaluationImageKernels() {
-  const root = "/.local/extreme-web-asset/";
-  const identity = await (await fetch(root + "sources.json")).json();
-  const shaders = {};
-  for (const [key, name] of Object.entries({
-    "bc7-rgb": "spark_bc7_rgb.wgsl", "bc7-rgba": "spark_bc7_rgba.wgsl",
-    "bc5-rg": "spark_bc5_rg.wgsl", "bc4-r": "spark_bc4_r.wgsl", utils: "utils.wgsl"
-  })) {
-    const response = await fetch(root + "sources/spark/src/shaders/" + name);
-    if (!response.ok) throw new Error("Missing explicitly scoped evaluation kernels");
-    const bytes = new Uint8Array(await response.arrayBuffer());
-    if (await imageTextureHash(bytes) !== identity.sources.spark.files["src/shaders/" + name]) {
-      throw new Error("Evaluation kernel hash mismatch");
-    }
-    shaders[key] = new TextDecoder().decode(bytes);
-  }
-  return { revision: identity.sources.spark.revision, scope: "local-evaluation", shaders };
+  return BUILTIN_MIT_IMAGE_KERNELS;
 }
 
 /** Diagnostic composition only; production uses GraphicsContext's sole owner. */
@@ -128,10 +113,9 @@ export async function fixtureImageSource(semantic, inputs, { exactAlpha = false,
     toolHash: await imageTextureHash(new TextEncoder().encode("oracle-lossless-png-v1"))
   }, {
     imageCodec: "png", encodeAvif: encodeCanonicalPng,
-    encodeBcPage: async (input, target) => encodeTestBcPage(input, target),
     async put(hash, bytes, kind) {
       payloads.set(hash, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
-      return hash + (kind === "exact" || kind === "bc-page" ? ".bin" : ".png");
+      return hash + (kind === "exact" ? ".bin" : ".png");
     }
   });
   const preparation = new CookedAssetPreparation({ maxWorkers: 1 });

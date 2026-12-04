@@ -1684,6 +1684,15 @@ entry: "runPineMaterialGpu",
       "PP3 hard gate: Post-FSR3 L2 UE5 Diaphragm DoF (thin-lens CoC, >=48 dB in-focus PSNR, <1% background bleed into sharp foreground, natural near bleed, 6-blade hexagonal bokeh) and L2 McGuire 2012/2014 Velocity Motion Blur (reusing NativeTemporalSeed, zero background bleed onto static pillar, static tile early-out), A5 0 Pass / 0 B idle, and 1080p GPU timestamp budgets."
   }),
   Object.freeze({
+    name: "mit-gpu-bc-encoder",
+    file: "engine/tests/oracle/mit-gpu-bc-encoder-gpu.mjs",
+    entry: "runMitGpuBcEncoderOracle",
+    requiredFeatures: ["texture-compression-bc"],
+    timeoutMs: 120000,
+    description:
+      "MIT WebGPU BC7 (DirectXTex all-8-mode) + BC5/BC4 (Godot Betsy) + Super-Tile recordRegions + NPOT runtime mips PSNR and validation oracle."
+  }),
+  Object.freeze({
     name: "self-test-wrong-kernel",
     file: "tools/gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",
     url: "/__gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",

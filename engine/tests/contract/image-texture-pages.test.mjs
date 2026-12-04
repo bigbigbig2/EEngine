@@ -32,10 +32,8 @@ async function product(width, height, cellSize, addressU, addressV) {
         toolHash: "a".repeat(64)
       },
       {
-        encodeBcPage: async (input, target) => ({
-          codec: "raw",
-          bytes: input.rgba.slice(0, target === "bc4-r" ? 10368 : 20736)
-        }),
+        imageCodec: "png",
+        encodeAvif: async (input) => input.rgba.slice(0, 64),
         put: async (hash) => `${hash}.blob`
       }
     )
@@ -43,7 +41,7 @@ async function product(width, height, cellSize, addressU, addressV) {
   return { ...directory, planes: directory.planes.map((plane) => ({ ...plane, addressU, addressV })) };
 }
 
-test("1-to-1 bc-page index covers every NPOT page coordinate and packed tail domain", async () => {
+test("super-tile index covers every NPOT page coordinate and packed tail domain", async () => {
   let checked = 0;
   for (const [w, h, cell] of [
     [385, 385, 128],
@@ -64,17 +62,23 @@ test("1-to-1 bc-page index covers every NPOT page coordinate and packed tail dom
               const plan = pages.page(0, mip, x, y);
               assert.equal(plan.owners.length, 1);
               const item = directory.items[plan.owners[0]];
-              assert.equal(item.kind, "bc-page");
-              assert.equal(item.width, 144);
-              assert.equal(item.height, 144);
+              assert.equal(item.kind, "image");
               if (mip < tailFirst) {
                 assert.equal(item.mip, mip);
-                assert.equal(item.x, x * 128);
-                assert.equal(item.y, y * 128);
+                assert.equal(item.x, Math.floor(x / 4) * 512);
+                assert.equal(item.y, Math.floor(y / 4) * 512);
+                assert.equal(plan.srcX, x * 128 - item.x);
+                assert.equal(plan.srcY, y * 128 - item.y);
+                assert.ok(plan.srcX + 144 <= item.width);
+                assert.ok(plan.srcY + 144 <= item.height);
               } else {
                 assert.equal(item.mip, tailFirst);
                 assert.equal(item.x, 0);
                 assert.equal(item.y, 0);
+                assert.equal(item.width, 144);
+                assert.equal(item.height, 144);
+                assert.equal(plan.srcX, 0);
+                assert.equal(plan.srcY, 0);
               }
               assert.equal(plan.decodedBytes, item.decodedBytes);
               assert.equal(plan.encodedBytes, item.bytes);

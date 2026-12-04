@@ -283,11 +283,6 @@ export class GraphicsContext {
   }
 
   prepareImageTranscoder(): Promise<ImageTextureTranscoder> {
-    if (!this.imageKernelSource) {
-      return Promise.reject(
-        new Error("Image texture encoding requires explicitly scoped pinned Spark kernels")
-      );
-    }
     if (!this.imageTranscoderValue) {
       const pending = ImageTextureTranscoder.create(this.device, this.imageKernelSource).then(
         (transcoder) => {

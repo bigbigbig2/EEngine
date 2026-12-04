@@ -52,8 +52,9 @@ async function fixture() {
       toolHash: "a".repeat(64)
     },
     {
-      encodeBcPage: async (input, target) => {
-        const raw = input.rgba.slice(0, target === "bc4-r" ? 10368 : 20736);
+      imageCodec: "png",
+      encodeAvif: async (input) => input.rgba.slice(0, 512),
+      encodeExact: async (raw) => {
         if ((raw[0] & 1) === 0) {
           const compressed = new Uint8Array(
             zstdCompressSync(raw, { params: { [constants.ZSTD_c_checksumFlag]: 1 } })
@@ -315,7 +316,7 @@ test("bc-page preparation shares retained leases without retaining CPU cache and
   const session = preparation.openSession();
   const events = [];
   preparation.observeSession(session, (event) => events.push(event));
-  const id = directory.items.find((item) => item.kind === "bc-page").id;
+  const id = directory.items.find((item) => item.kind === "exact").id;
   try {
     const first = await preparation.readImageItem(session, directory, id, url);
     const held = preparation.evidence().credit.used.ready;
@@ -344,7 +345,7 @@ test("bc-page preparation shares retained leases without retaining CPU cache and
 
 test("independent BC receipts publish before a slow sibling and survive another page's integrity failure", async () => {
   const { directory, payloads } = await fixture();
-  const unique = [...new Map(directory.items.filter((item) => item.kind === "bc-page")
+  const unique = [...new Map(directory.items.filter((item) => item.kind === "exact")
     .map((item) => [item.sha256, item])).values()];
   assert.ok(unique.length >= 3);
   const [fast, slow, bad] = unique;

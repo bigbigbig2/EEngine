@@ -10,15 +10,30 @@ import {
   type ImageTextureLease
 } from "../assets/codec/ImageTexturePreparation.js";
 import type { CommandSubmissionObserver } from "../framegraph/GPUCommandContext.js";
+import {
+  BETSY_BC4_WGSL,
+  BETSY_BC5_WGSL,
+  DIRECTXTEX_BC7_WGSL,
+  GPU_IMAGE_MIPS_FRAGMENT_WGSL,
+  GPU_IMAGE_MIPS_WGSL,
+  GPU_IMAGE_RESTORE_WGSL
+} from "../shaders/gpu_bc_encoder/index.js";
 
 import { PreparedComputePipeline, PreparedRenderPipeline } from "./PreparedPipeline.js";
 
 export type ImageEncoderVariant = "bc7-rgb" | "bc7-rgba" | "bc5-rg" | "bc4-r";
+export type ImageBc7Quality = "full" | "fast";
+
+/** Built-in MIT GPU BC encoder identity (Microsoft DirectXTex BC7 + Godot Betsy BC4/BC5). */
 export interface ImageKernelSource {
-  readonly revision: "b9ea643a08cb9eef3a9ddc64564089bdd6fd0daf";
-  readonly scope: "local-evaluation" | "authorized-production";
-  readonly shaders: Readonly<Record<ImageEncoderVariant | "utils", string>>;
+  readonly revision: "mit-directxtex-betsy-v1";
+  readonly scope: "builtin-mit";
 }
+
+export const BUILTIN_MIT_IMAGE_KERNELS: ImageKernelSource = Object.freeze({
+  revision: "mit-directxtex-betsy-v1",
+  scope: "builtin-mit"
+});
 
 export interface ImageRecordCommand {
   readonly gpu_encoder: GPUCommandEncoder;
@@ -33,9 +48,21 @@ export interface ImageEncodeDestination {
   readonly y: number;
 }
 
-interface Level {
+export interface ImageEncodeRegion {
+  readonly srcX: number;
+  readonly srcY: number;
   readonly width: number;
   readonly height: number;
+  readonly destination: ImageEncodeDestination;
+}
+
+interface Level {
+  readonly srcX: number;
+  readonly srcY: number;
+  readonly width: number;
+  readonly height: number;
+  readonly blocksX: number;
+  readonly blocksY: number;
   readonly offset: number;
   readonly bytesPerRow: number;
   readonly bytes: number;
@@ -46,11 +73,21 @@ interface InputSlot {
   readonly textures: GPUTexture[];
   readonly upload: GPUTexture;
   readonly blocks: GPUBuffer;
+  readonly bc7ScratchA: GPUBuffer | null;
+  readonly bc7ScratchB: GPUBuffer | null;
   readonly params: GPUBuffer;
   readonly rgbaBytes: number;
   readonly blockBytes: number;
   readonly levels: readonly Level[];
   busy: boolean;
+}
+
+export interface ImageTextureTranscoderOptions {
+  readonly precision?: "f16" | "f32";
+  readonly maxRgbaBytes?: number;
+  readonly maxScratchBytes?: number;
+  readonly mipProfile?: "compute" | "fragment";
+  readonly bc7Quality?: ImageBc7Quality;
 }
 
 export function imageGpuFormat(semantic: ImageTextureSemantic): GPUTextureFormat {
@@ -72,61 +109,32 @@ export function imageGpuFormat(semantic: ImageTextureSemantic): GPUTextureFormat
   }
 }
 
-/** Same five mechanical substitutions as the pinned Spark #loadPipeline, not a rewritten encoder. */
-export function sparkPrecisionSource(source: string, precision: "f16" | "f32"): string {
-  if (precision === "f16") {
-    return source;
-  }
-  return source
-    .replace(/^enable f16;\s*/m, "")
-    .replace(/\bf16\b/g, "f32")
-    .replace(/\bvec([234])h\b/g, "vec$1f")
-    .replace(/\bmat([234]x[234])h/g, "mat$1f")
-    .replace(/\b(\d*\.\d+|\d+\.)h\b/g, "$1");
-}
-
-/** Local canonical constant restoration. Algorithms and mip filtering remain upstream. */
-const restoreSource = `
-struct Params {
-  constants: vec4<i32>,
-};
-@group(0) @binding(0) var source: texture_2d<f32>;
-@group(0) @binding(1) var destination: texture_storage_2d<rgba8unorm, write>;
-@group(0) @binding(2) var<uniform> params: Params;
-
-@compute @workgroup_size(8, 8)
-fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-  if (any(id.xy >= textureDimensions(destination))) {
-    return;
-  }
-  var color = textureLoad(source, vec2<i32>(id.xy), 0);
-  for (var channel = 0u; channel < 4u; channel++) {
-    if (params.constants[channel] >= 0) {
-      color[channel] = f32(params.constants[channel]) / 255.0;
-    }
-  }
-  textureStore(destination, id.xy, color);
-}
-`;
-
-/** Encode-only E1 owner. No fetch, final texture allocation, finish or submit rights.
- * Cost: one external upload, optional constant pass, donor mip chain + one BC dispatch/copy
- * per actual level. RGBA and padded block/uniform bytes are admitted before allocation;
- * idle work is zero. Slots remain exclusive through submission fence, including abort/loss. */
+/**
+ * Built-in MIT WebGPU BC7/BC5/BC4 runtime transcoder (Microsoft DirectXTex BC7 + Godot Betsy BC4/BC5).
+ * No fetch, final texture allocation, finish, or submit rights.
+ * Slots remain exclusive through submission fence, including abort/device loss.
+ */
 export class ImageTextureTranscoder {
   readonly #device: GPUDevice;
-  readonly #encoders: Readonly<Record<ImageEncoderVariant, PreparedComputePipeline>>;
-  readonly #mips: Readonly<Record<"magic" | "box", PreparedComputePipeline>>;
+  readonly #bc7BindGroupLayout: GPUBindGroupLayout;
+  readonly #bc7Try456: PreparedComputePipeline;
+  readonly #bc7Try137: PreparedComputePipeline;
+  readonly #bc7Try02: PreparedComputePipeline;
+  readonly #bc7Encode: PreparedComputePipeline;
+  readonly #bc5Encode: PreparedComputePipeline;
+  readonly #bc4Encode: PreparedComputePipeline;
+  readonly #mipCompute: PreparedComputePipeline;
   readonly #restore: PreparedComputePipeline;
   readonly #sampler: GPUSampler;
   readonly #fragmentMips: Readonly<Record<"rgba8unorm" | "rgba8unorm-srgb", PreparedRenderPipeline>>;
   readonly #mipProfile: "compute" | "fragment";
+  readonly #bc7Quality: ImageBc7Quality;
   readonly #slots: InputSlot[] = [];
   readonly #exactRetire = new Set<() => void>();
   readonly #rgbaLimit: number;
   readonly #blockLimit: number;
   readonly precision: "f16" | "f32";
-  readonly sourceScope: ImageKernelSource["scope"];
+  readonly sourceScope: ImageKernelSource["scope"] = "builtin-mit";
   #disposed = false;
   #rgbaBytes = 0;
   #blockBytes = 0;
@@ -137,30 +145,41 @@ export class ImageTextureTranscoder {
 
   private constructor(
     device: GPUDevice,
-    source: ImageKernelSource,
-    encoders: Record<ImageEncoderVariant, PreparedComputePipeline>,
-    mips: Record<"magic" | "box", PreparedComputePipeline>,
+    bc7BindGroupLayout: GPUBindGroupLayout,
+    bc7Try456: PreparedComputePipeline,
+    bc7Try137: PreparedComputePipeline,
+    bc7Try02: PreparedComputePipeline,
+    bc7Encode: PreparedComputePipeline,
+    bc5Encode: PreparedComputePipeline,
+    bc4Encode: PreparedComputePipeline,
+    mipCompute: PreparedComputePipeline,
     restore: PreparedComputePipeline,
     precision: "f16" | "f32",
     rgbaLimit: number,
     blockLimit: number,
     fragmentMips: Record<"rgba8unorm" | "rgba8unorm-srgb", PreparedRenderPipeline>,
-    mipProfile: "compute" | "fragment"
+    mipProfile: "compute" | "fragment",
+    bc7Quality: ImageBc7Quality
   ) {
     this.#device = device;
-    this.#encoders = encoders;
-    this.#mips = mips;
+    this.#bc7BindGroupLayout = bc7BindGroupLayout;
+    this.#bc7Try456 = bc7Try456;
+    this.#bc7Try137 = bc7Try137;
+    this.#bc7Try02 = bc7Try02;
+    this.#bc7Encode = bc7Encode;
+    this.#bc5Encode = bc5Encode;
+    this.#bc4Encode = bc4Encode;
+    this.#mipCompute = mipCompute;
     this.#restore = restore;
     this.precision = precision;
-    this.sourceScope = source.scope;
     this.#rgbaLimit = rgbaLimit;
     this.#blockLimit = blockLimit;
     this.#fragmentMips = fragmentMips;
     this.#mipProfile = mipProfile;
+    this.#bc7Quality = bc7Quality;
     this.#sampler = device.createSampler({ magFilter: "linear", minFilter: "linear" });
     void device.lost.then(() => {
       this.#disposed = true;
-      // No GPU work can read these resources after device loss, even an unsubmitted command.
       for (const slot of [...this.#slots]) {
         this.#retire(slot);
       }
@@ -172,41 +191,79 @@ export class ImageTextureTranscoder {
 
   static async create(
     device: GPUDevice,
-    source: ImageKernelSource,
-    options: {
-      precision?: "f16" | "f32";
-      maxRgbaBytes?: number;
-      maxScratchBytes?: number;
-      mipProfile?: "compute" | "fragment";
-    } = {}
+    sourceOrOptions?: ImageKernelSource | ImageTextureTranscoderOptions,
+    maybeOptions?: ImageTextureTranscoderOptions
   ): Promise<ImageTextureTranscoder> {
-    const precision = options.precision ?? (device.features.has("shader-f16") ? "f16" : "f32");
+    const isSource =
+      sourceOrOptions !== undefined &&
+      "revision" in sourceOrOptions &&
+      "scope" in sourceOrOptions;
+    const options: ImageTextureTranscoderOptions = isSource
+      ? (maybeOptions ?? {})
+      : ((sourceOrOptions as ImageTextureTranscoderOptions | undefined) ?? {});
+
     if (
       !device.features.has("texture-compression-bc") ||
-      (precision === "f16" && !device.features.has("shader-f16")) ||
-      device.limits.maxComputeInvocationsPerWorkgroup < 128 ||
-      device.limits.maxComputeWorkgroupSizeX < 16 ||
-      device.limits.maxComputeWorkgroupSizeY < 8 ||
-      device.limits.maxComputeWorkgroupStorageSize < 5184
+      device.limits.maxComputeInvocationsPerWorkgroup < 64 ||
+      device.limits.maxComputeWorkgroupSizeX < 64 ||
+      device.limits.maxComputeWorkgroupStorageSize < 8192
     ) {
-      throw new Error("Image transcoder BC/precision/workgroup profile unsupported");
+      throw new Error("Image transcoder BC/workgroup profile unsupported");
     }
-    if (
-      source.revision !== "b9ea643a08cb9eef3a9ddc64564089bdd6fd0daf" ||
-      !["local-evaluation", "authorized-production"].includes(source.scope)
-    ) {
-      throw new Error("Image transcoder requires pinned, explicitly scoped upstream kernels");
-    }
-    const rgbaLimit = checkedImageInteger(options.maxRgbaBytes ?? 48 * 1024 * 1024, 1, 512 * 1024 * 1024);
-    const blockLimit = checkedImageInteger(options.maxScratchBytes ?? 16 * 1024 * 1024, 1, 128 * 1024 * 1024);
-    // This module targets the engine's core binding profile, not WebGPU compatibility mode.
     if (!device.features.has("core-features-and-limits")) {
       throw new Error("Image transcoder requires the renderer core profile");
     }
+    const precision = options.precision ?? "f32";
+    const rgbaLimit = checkedImageInteger(options.maxRgbaBytes ?? 48 * 1024 * 1024, 1, 512 * 1024 * 1024);
+    const blockLimit = checkedImageInteger(options.maxScratchBytes ?? 24 * 1024 * 1024, 1, 128 * 1024 * 1024);
     const mipProfile =
       options.mipProfile ??
       (/Firefox\//.test(globalThis.navigator?.userAgent ?? "") ? "fragment" : "compute");
-    const compile = (code: string, entryPoint: string, label: string) => {
+    const bc7Quality: ImageBc7Quality = options.bc7Quality ?? "full";
+
+    const bc7BindGroupLayout = device.createBindGroupLayout({
+      label: "DirectXTex BC7 bind group layout",
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float" } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+        {
+          binding: 3,
+          visibility: GPUShaderStage.COMPUTE,
+          buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: 48 }
+        }
+      ]
+    });
+    const bc7PipelineLayout = device.createPipelineLayout({
+      label: "DirectXTex BC7 pipeline layout",
+      bindGroupLayouts: [bc7BindGroupLayout]
+    });
+    const bc7Module = device.createShaderModule({
+      code: DIRECTXTEX_BC7_WGSL,
+      label: "DirectXTex BC7 (MIT)"
+    });
+    const bc7Try456 = new PreparedComputePipeline(device, {
+      label: "DirectXTex BC7 TryMode456CS",
+      layout: bc7PipelineLayout,
+      compute: { module: bc7Module, entryPoint: "TryMode456CS" }
+    });
+    const bc7Try137 = new PreparedComputePipeline(device, {
+      label: "DirectXTex BC7 TryMode137CS",
+      layout: bc7PipelineLayout,
+      compute: { module: bc7Module, entryPoint: "TryMode137CS" }
+    });
+    const bc7Try02 = new PreparedComputePipeline(device, {
+      label: "DirectXTex BC7 TryMode02CS",
+      layout: bc7PipelineLayout,
+      compute: { module: bc7Module, entryPoint: "TryMode02CS" }
+    });
+    const bc7Encode = new PreparedComputePipeline(device, {
+      label: "DirectXTex BC7 EncodeBlockCS",
+      layout: bc7PipelineLayout,
+      compute: { module: bc7Module, entryPoint: "EncodeBlockCS" }
+    });
+
+    const compileAuto = (code: string, entryPoint: string, label: string) => {
       const module = device.createShaderModule({ code, label });
       return new PreparedComputePipeline(device, {
         label,
@@ -214,44 +271,43 @@ export class ImageTextureTranscoder {
         compute: { module, entryPoint }
       });
     };
-    const encoders = {} as Record<ImageEncoderVariant, PreparedComputePipeline>;
-    for (const variant of ["bc7-rgb", "bc7-rgba", "bc5-rg", "bc4-r"] as const) {
-      encoders[variant] = compile(
-        sparkPrecisionSource(source.shaders[variant], precision),
-        "main",
-        `Spark ${variant}/${precision}`
-      );
-    }
-    const mips = {
-      magic: compile(source.shaders.utils, "magic_mipmap", "Spark magic mip"),
-      box: compile(source.shaders.utils, "mipmap", "Spark alpha box mip")
-    };
-    const restore = compile(restoreSource, "main", "Canonical channel restore");
+    const bc5Encode = compileAuto(BETSY_BC5_WGSL, "encode_bc5", "Betsy BC5 (MIT)");
+    const bc4Encode = compileAuto(BETSY_BC4_WGSL, "encode_bc4", "Betsy BC4 (MIT)");
+    const mipCompute = compileAuto(GPU_IMAGE_MIPS_WGSL, "mipmap_compute", "MIT GPU mipmap compute");
+    const restore = compileAuto(GPU_IMAGE_RESTORE_WGSL, "main", "Canonical channel restore");
+
     const fragmentModule = device.createShaderModule({
-      code: source.shaders.utils,
-      label: "Spark fragment mip"
+      code: GPU_IMAGE_MIPS_FRAGMENT_WGSL,
+      label: "MIT GPU fragment mip"
     });
     const fragmentMips = {} as Record<"rgba8unorm" | "rgba8unorm-srgb", PreparedRenderPipeline>;
     for (const format of ["rgba8unorm", "rgba8unorm-srgb"] as const) {
       fragmentMips[format] = new PreparedRenderPipeline(device, {
-        label: `Spark fragment mip ${format}`,
+        label: `MIT fragment mip ${format}`,
         layout: "auto",
         vertex: { module: fragmentModule, entryPoint: "fullscreen_vs" },
         fragment: { module: fragmentModule, entryPoint: "mipmap_fs", targets: [{ format }] },
         primitive: { topology: "triangle-strip" }
       });
     }
+
     return new ImageTextureTranscoder(
       device,
-      source,
-      encoders,
-      mips,
+      bc7BindGroupLayout,
+      bc7Try456,
+      bc7Try137,
+      bc7Try02,
+      bc7Encode,
+      bc5Encode,
+      bc4Encode,
+      mipCompute,
       restore,
       precision,
       rgbaLimit,
       blockLimit,
       fragmentMips,
-      mipProfile
+      mipProfile,
+      bc7Quality
     );
   }
 
@@ -259,12 +315,9 @@ export class ImageTextureTranscoder {
   async prepare(planes: readonly ImageTexturePlane[]): Promise<void> {
     const jobs = new Set<PreparedComputePipeline | PreparedRenderPipeline>();
     for (const plane of planes) {
-      if (plane.mode === "virtual") {
-        continue;
-      }
       if (plane.target !== "r8") {
         jobs.add(this.#restore);
-        jobs.add(this.#encoders[plane.target]);
+        this.#addEncoderJobs(plane.target, jobs);
       }
       if (plane.mips === "runtime") {
         if (this.#mipProfile === "fragment") {
@@ -272,7 +325,7 @@ export class ImageTextureTranscoder {
             this.#fragmentMips[plane.semantic.startsWith("color-") ? "rgba8unorm-srgb" : "rgba8unorm"]
           );
         } else {
-          jobs.add(this.#mips[plane.semantic === "color-rgba" ? "box" : "magic"]);
+          jobs.add(this.#mipCompute);
         }
       }
     }
@@ -282,9 +335,38 @@ export class ImageTextureTranscoder {
     }
   }
 
-  /** Destinations are hidden caller-owned regions; publish only after successful command settlement.
-   * One destination per generated logical mip (or one for a provided item). NPOT/tiny output
-   * uses complete physical BC blocks, not resized source texels. E2 owns sampling metadata. */
+  /** Prepare a specific set of BC variants (e.g., for VT residency bootstrap). */
+  async prepareVariants(variants: readonly ImageEncoderVariant[]): Promise<void> {
+    const jobs = new Set<PreparedComputePipeline | PreparedRenderPipeline>([this.#restore]);
+    for (const variant of variants) {
+      this.#addEncoderJobs(variant, jobs);
+    }
+    await Promise.all([...jobs].map((pipeline) => pipeline.prepare()));
+    if (this.#disposed) {
+      throw new Error("Image pipeline preparation outlived its device/owner");
+    }
+  }
+
+  #addEncoderJobs(
+    variant: ImageEncoderVariant,
+    jobs: Set<PreparedComputePipeline | PreparedRenderPipeline>
+  ): void {
+    if (variant === "bc4-r") {
+      jobs.add(this.#bc4Encode);
+    } else if (variant === "bc5-rg") {
+      jobs.add(this.#bc5Encode);
+    } else {
+      jobs.add(this.#bc7Try456);
+      jobs.add(this.#bc7Try137);
+      jobs.add(this.#bc7Try02);
+      jobs.add(this.#bc7Encode);
+    }
+  }
+
+  /**
+   * Encode an admitted decoded image (and optional runtime mip chain) into caller-owned
+   * BC destinations. One destination per generated logical mip (or one for a provided item).
+   */
   record(
     command: ImageRecordCommand,
     lease: ImageTextureLease,
@@ -307,17 +389,19 @@ export class ImageTextureTranscoder {
       (plane.semantic === "color-rgba" || plane.alphaScales.length > 0)
     ) {
       throw new Error(
-        "Donor fragment mip does not preserve alpha weighting/scale; use canonical provided mips"
+        "Fragment mip does not preserve alpha weighting/scale; use canonical provided mips"
       );
     }
     if (destinations.length !== mipCount) {
       throw new Error("Image encode destinations must cover the complete admitted domain");
     }
-    const levels = layoutLevels(
+    const target = plane.target as ImageEncoderVariant;
+    const blockBytesPerBlock = target === "bc4-r" ? 8 : 16;
+    const levels = layoutMipLevels(
       item.width,
       item.height,
       mipCount,
-      plane.target === "bc4-r" ? 8 : 16,
+      blockBytesPerBlock,
       this.#device.limits.minStorageBufferOffsetAlignment
     );
     for (let mip = 0; mip < levels.length; mip++) {
@@ -325,237 +409,223 @@ export class ImageTextureTranscoder {
     }
     const width = levels[0]!.width;
     const height = levels[0]!.height;
-    const key = `${width}/${height}/${mipCount}/${plane.target}`;
-    let slot = this.#slots.find((candidate) => !candidate.busy && candidate.key === key);
+    const isBc7 = target === "bc7-rgb" || target === "bc7-rgba";
+    const paramsPerLevel = isBc7 ? 5 : 1;
+    const totalUniformSlots = 1 + Math.max(0, mipCount - 1) + mipCount * paramsPerLevel;
+    const key = `mip/${width}/${height}/${mipCount}/${target}`;
+    const slot = this.#acquireSlot(key, width, height, levels, totalUniformSlots, isBc7);
     if (!slot) {
-      const rgbaBytes =
-        4 * (width * height + levels.reduce((sum, level) => sum + level.width * level.height, 0));
-      const uniformBytes =
-        Math.max(256, this.#device.limits.minUniformBufferOffsetAlignment) * (mipCount + 1);
-      const last = levels.at(-1)!;
-      const blockBytes = last.offset + last.bytes + uniformBytes;
-      if (
-        rgbaBytes > this.#rgbaLimit ||
-        blockBytes > this.#blockLimit ||
-        width > this.#device.limits.maxTextureDimension2D ||
-        height > this.#device.limits.maxTextureDimension2D ||
-        last.offset + last.bytes > this.#device.limits.maxBufferSize ||
-        levels.some((level) => level.bytes > this.#device.limits.maxStorageBufferBindingSize)
-      ) {
-        throw new RangeError("Complete image encode exceeds negotiated scratch capacity");
-      }
-      for (const candidate of [...this.#slots]) {
-        if (
-          this.#rgbaBytes + rgbaBytes <= this.#rgbaLimit &&
-          this.#blockBytes + blockBytes <= this.#blockLimit
-        ) {
-          break;
-        }
-        if (!candidate.busy) {
-          this.#retire(candidate);
-        }
-      }
-      if (this.#rgbaBytes + rgbaBytes > this.#rgbaLimit || this.#blockBytes + blockBytes > this.#blockLimit) {
-        this.#needsDrain++;
-        return "needs-drain";
-      }
-      slot = this.#createSlot(key, levels, rgbaBytes, blockBytes, uniformBytes);
+      return "needs-drain";
     }
-    slot.busy = true;
-    const held = slot;
-    let settled = false;
-    const retire = () => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      held.busy = false;
-      if (this.#disposed) {
-        this.#retire(held);
-      }
-    };
-    try {
-      command.observeSubmission({
-        submitted: (fence) => {
-          void fence.then(retire, () => {
-            this.dispose();
-            retire();
-          });
-        },
-        aborted: retire,
-        failed: () => {
-          this.dispose();
-          retire();
-        }
-      });
-    } catch (error) {
-      retire();
-      throw error;
-    }
+    this.#bindSlotLifecycle(command, slot);
     try {
       this.#device.queue.copyExternalImageToTexture(
         { source: result.image, flipY: false },
-        { texture: held.upload, colorSpace: "srgb", premultipliedAlpha: false },
+        { texture: slot.upload, colorSpace: "srgb", premultipliedAlpha: false },
         { width: item.width, height: item.height }
       );
       lease.close();
+
       const stride = Math.max(256, this.#device.limits.minUniformBufferOffsetAlignment);
-      const params = new ArrayBuffer(held.params.size);
-      const values = new DataView(params);
+      const paramBuffer = new ArrayBuffer(slot.params.size);
+      const view = new DataView(paramBuffer);
+      // Slot 0: RestoreParams
       for (let channel = 0; channel < 4; channel++) {
-        values.setInt32(channel * 4, plane.constants[channel] ?? -1, true);
+        view.setInt32(channel * 4, plane.constants[channel] ?? -1, true);
       }
+      // Slots 1..mipCount-1: MipParams
       const mode =
         plane.semantic === "normal-xy"
           ? 4
           : (plane.semantic.startsWith("color-") ? 1 : 0) | (plane.semantic === "color-rgba" ? 2 : 0);
       for (let level = 1; level < mipCount; level++) {
-        values.setUint32(level * stride, mode, true);
-        values.setFloat32(
-          level * stride + 4,
+        const at = level * stride;
+        view.setUint32(at, mode, true);
+        view.setFloat32(
+          at + 4,
           plane.alphaScales[Math.min(level - 1, plane.alphaScales.length - 1)] ?? 1,
           true
         );
       }
-      this.#device.queue.writeBuffer(held.params, 0, params);
-      const encoder = command.gpu_encoder;
-      const restore = beginNativeComputePass(encoder, 105, { label: "Image canonical restore" });
-      const restorePipeline = this.#restore.requirePrepared();
-      restore.setPipeline(restorePipeline);
-      restore.setBindGroup(
-        0,
-        this.#device.createBindGroup({
-          layout: restorePipeline.getBindGroupLayout(0),
-          entries: [
-            { binding: 0, resource: held.upload.createView() },
-            {
-              binding: 1,
-              resource: held.textures[0]!.createView({ usage: GPUTextureUsage.STORAGE_BINDING })
-            },
-            { binding: 2, resource: { buffer: held.params, offset: 0, size: 16 } }
-          ]
-        })
-      );
-      restore.dispatchWorkgroups(Math.ceil(item.width / 8), Math.ceil(item.height / 8));
-      restore.end();
-      for (let level = 1; level < mipCount; level++) {
-        const layout = levels[level]!;
-        if (this.#mipProfile === "fragment") {
-          const format = mode & 1 ? "rgba8unorm-srgb" : "rgba8unorm";
-          const pipeline = this.#fragmentMips[format].requirePrepared();
-          const pass = beginNativeRenderPass(encoder, 106, {
-            label: "Spark fragment logical mip",
-            colorAttachments: [
-              {
-                view: held.textures[level]!.createView({ format, usage: GPUTextureUsage.RENDER_ATTACHMENT }),
-                loadOp: "clear",
-                storeOp: "store",
-                clearValue: [0, 0, 0, 0]
-              }
-            ]
-          });
-          pass.setPipeline(pipeline);
-          pass.setBindGroup(
-            0,
-            this.#device.createBindGroup({
-              layout: pipeline.getBindGroupLayout(0),
-              entries: [
-                {
-                  binding: 0,
-                  resource: held.textures[level - 1]!.createView({
-                    format,
-                    usage: GPUTextureUsage.TEXTURE_BINDING
-                  })
-                },
-                { binding: 2, resource: this.#sampler },
-                { binding: 3, resource: { buffer: held.params, offset: level * stride, size: 8 } }
-              ]
-            })
-          );
-          pass.draw(4);
-          pass.end();
-          this.#mipDispatches++;
-          continue;
-        }
-        const pipeline = this.#mips[plane.semantic === "color-rgba" ? "box" : "magic"].requirePrepared();
-        const pass = beginNativeComputePass(encoder, 107, { label: "Spark logical mip" });
-        pass.setPipeline(pipeline);
-        pass.setBindGroup(
-          0,
-          this.#device.createBindGroup({
-            layout: pipeline.getBindGroupLayout(0),
-            entries: [
-              {
-                binding: 0,
-                resource: held.textures[level - 1]!.createView({
-                  format: mode & 1 ? "rgba8unorm-srgb" : "rgba8unorm",
-                  usage: GPUTextureUsage.TEXTURE_BINDING
-                })
-              },
-              {
-                binding: 1,
-                resource: held.textures[level]!.createView({ usage: GPUTextureUsage.STORAGE_BINDING })
-              },
-              { binding: 2, resource: this.#sampler },
-              { binding: 3, resource: { buffer: held.params, offset: level * stride, size: 8 } }
-            ]
-          })
-        );
-        pass.dispatchWorkgroups(Math.ceil(layout.width / 8), Math.ceil(layout.height / 8));
-        pass.end();
-        this.#mipDispatches++;
-      }
-      const pipeline = (
-        this.#encoders[plane.target as ImageEncoderVariant]
-      ).requirePrepared();
-      const pass = beginNativeComputePass(encoder, 108, {
-        label: `Spark ${plane.target}/${this.precision}`
-      });
-      pass.setPipeline(pipeline);
+      // Slots mipCount..: Encode params for each level
+      const encodeSlotBase = mipCount;
+      const alphaWeight = target === "bc7-rgba" ? 1.0 : 0.0;
       for (let level = 0; level < mipCount; level++) {
         const layout = levels[level]!;
-        pass.setBindGroup(
-          0,
-          this.#device.createBindGroup({
-            layout: pipeline.getBindGroupLayout(0),
-            entries: [
-              {
-                binding: 0,
-                resource: held.textures[level]!.createView({ usage: GPUTextureUsage.TEXTURE_BINDING })
-              },
-              { binding: 1, resource: this.#sampler },
-              {
-                binding: 2,
-                resource: { buffer: held.blocks, offset: layout.offset, size: layout.bytes }
-              }
-            ]
-          })
-        );
-        pass.dispatchWorkgroups(
-          Math.ceil(layout.width / 64),
-          Math.ceil(layout.height / 32)
-        );
-        this.#encodeDispatches++;
+        if (isBc7) {
+          this.#writeBc7Params(view, (encodeSlotBase + level * 5) * stride, stride, layout, alphaWeight);
+        } else {
+          this.#writeBc45Params(view, (encodeSlotBase + level) * stride, layout, 0);
+        }
+      }
+      this.#device.queue.writeBuffer(slot.params, 0, paramBuffer);
+
+      const encoder = command.gpu_encoder;
+      this.#encodeRestorePass(encoder, slot, item.width, item.height);
+      this.#encodeMipPasses(encoder, slot, levels, mipCount, mode, stride);
+
+      const pass = beginNativeComputePass(encoder, 108, {
+        label: `MIT ${target}`
+      });
+      for (let level = 0; level < mipCount; level++) {
+        const layout = levels[level]!;
+        const sourceView = slot.textures[level]!.createView({ usage: GPUTextureUsage.TEXTURE_BINDING });
+        if (isBc7) {
+          this.#dispatchBc7(
+            pass,
+            slot,
+            sourceView,
+            layout,
+            target === "bc7-rgba",
+            (encodeSlotBase + level * 5) * stride,
+            stride
+          );
+        } else {
+          this.#dispatchBc45(pass, slot, sourceView, layout, target, (encodeSlotBase + level) * stride);
+        }
       }
       pass.end();
+
       for (let level = 0; level < mipCount; level++) {
         const layout = levels[level]!;
         const destination = destinations[level]!;
         encoder.copyBufferToTexture(
-          { buffer: held.blocks, offset: layout.offset, bytesPerRow: layout.bytesPerRow },
+          { buffer: slot.blocks, offset: layout.offset, bytesPerRow: layout.bytesPerRow },
           {
             texture: destination.texture,
             mipLevel: destination.mip,
             origin: { x: destination.x, y: destination.y, z: destination.layer }
           },
-          { width: Math.ceil(layout.width / 4) * 4, height: Math.ceil(layout.height / 4) * 4 }
+          { width: layout.blocksX * 4, height: layout.blocksY * 4 }
         );
       }
-      inspect?.(encoder, held.upload, held.textures);
+      inspect?.(encoder, slot.upload, slot.textures);
       this.#records++;
       return "recorded";
     } catch (error) {
-      // Caller must abort this command; never recycle partially recorded resources here.
+      lease.close();
+      throw error;
+    }
+  }
+
+  /**
+   * Encode one or more sub-rectangles of a single decoded Super-Tile (e.g. 528x528 AVIF/WebP)
+   * directly into caller-owned BC atlas destinations in one upload + one compute pass.
+   */
+  recordRegions(
+    command: ImageRecordCommand,
+    lease: ImageTextureLease,
+    regions: readonly ImageEncodeRegion[]
+  ): "recorded" | "needs-drain" {
+    assertImageTextureLease(lease);
+    if (this.#disposed) {
+      throw new Error("Image transcoder is disposed/device lost");
+    }
+    const { item, directory, result } = lease;
+    const plane = directory.planes[item.plane]!;
+    if (result.representation !== "decoded-image" || plane.target === "r8") {
+      throw new Error("BC region recorder requires a decoded image receipt");
+    }
+    if (regions.length < 1 || regions.length > 64) {
+      throw new RangeError("BC region batch must contain 1..64 regions");
+    }
+    const target = plane.target as ImageEncoderVariant;
+    const blockBytesPerBlock = target === "bc4-r" ? 8 : 16;
+    const levels = layoutRegions(
+      regions,
+      item.width,
+      item.height,
+      blockBytesPerBlock,
+      this.#device.limits.minStorageBufferOffsetAlignment
+    );
+    for (let i = 0; i < regions.length; i++) {
+      this.#validateDestination(regions[i]!.destination, levels[i]!, plane);
+    }
+    const isBc7 = target === "bc7-rgb" || target === "bc7-rgba";
+    const paramsPerRegion = isBc7 ? 5 : 1;
+    const totalUniformSlots = 1 + regions.length * paramsPerRegion;
+    const totalBlockBytes = levels.at(-1)!.offset + levels.at(-1)!.bytes;
+    const maxRegionBlocks = levels.reduce((max, l) => Math.max(max, l.blocksX * l.blocksY), 1);
+    const key = `reg/${item.width}/${item.height}/${target}/${totalBlockBytes}/${maxRegionBlocks}/${totalUniformSlots}`;
+    const slot = this.#acquireSlot(
+      key,
+      item.width,
+      item.height,
+      levels,
+      totalUniformSlots,
+      isBc7,
+      true
+    );
+    if (!slot) {
+      return "needs-drain";
+    }
+    this.#bindSlotLifecycle(command, slot);
+    try {
+      this.#device.queue.copyExternalImageToTexture(
+        { source: result.image, flipY: false },
+        { texture: slot.upload, colorSpace: "srgb", premultipliedAlpha: false },
+        { width: item.width, height: item.height }
+      );
+      lease.close();
+
+      const stride = Math.max(256, this.#device.limits.minUniformBufferOffsetAlignment);
+      const paramBuffer = new ArrayBuffer(slot.params.size);
+      const view = new DataView(paramBuffer);
+      for (let channel = 0; channel < 4; channel++) {
+        view.setInt32(channel * 4, plane.constants[channel] ?? -1, true);
+      }
+      const alphaWeight = target === "bc7-rgba" ? 1.0 : 0.0;
+      for (let i = 0; i < levels.length; i++) {
+        const layout = levels[i]!;
+        if (isBc7) {
+          this.#writeBc7Params(view, (1 + i * 5) * stride, stride, layout, alphaWeight);
+        } else {
+          this.#writeBc45Params(view, (1 + i) * stride, layout, 0);
+        }
+      }
+      this.#device.queue.writeBuffer(slot.params, 0, paramBuffer);
+
+      const encoder = command.gpu_encoder;
+      this.#encodeRestorePass(encoder, slot, item.width, item.height);
+      const sourceView = slot.textures[0]!.createView({ usage: GPUTextureUsage.TEXTURE_BINDING });
+
+      const pass = beginNativeComputePass(encoder, 108, {
+        label: `MIT VT ${target} (${levels.length} regions)`
+      });
+      for (let i = 0; i < levels.length; i++) {
+        const layout = levels[i]!;
+        if (isBc7) {
+          this.#dispatchBc7(
+            pass,
+            slot,
+            sourceView,
+            layout,
+            target === "bc7-rgba",
+            (1 + i * 5) * stride,
+            stride
+          );
+        } else {
+          this.#dispatchBc45(pass, slot, sourceView, layout, target, (1 + i) * stride);
+        }
+      }
+      pass.end();
+
+      for (let i = 0; i < regions.length; i++) {
+        const layout = levels[i]!;
+        const destination = regions[i]!.destination;
+        encoder.copyBufferToTexture(
+          { buffer: slot.blocks, offset: layout.offset, bytesPerRow: layout.bytesPerRow },
+          {
+            texture: destination.texture,
+            mipLevel: destination.mip,
+            origin: { x: destination.x, y: destination.y, z: destination.layer }
+          },
+          { width: layout.blocksX * 4, height: layout.blocksY * 4 }
+        );
+      }
+      this.#records++;
+      return "recorded";
+    } catch (error) {
       lease.close();
       throw error;
     }
@@ -655,6 +725,376 @@ export class ImageTextureTranscoder {
     return "recorded";
   }
 
+  #writeBc7Params(
+    view: DataView,
+    baseOffset: number,
+    stride: number,
+    layout: Level,
+    alphaWeight: number
+  ): void {
+    const modeIds = [1, 3, 7, 0, 2];
+    const rowStrideVec4 = layout.bytesPerRow / 16;
+    for (let i = 0; i < modeIds.length; i++) {
+      const at = baseOffset + i * stride;
+      view.setUint32(at + 0, layout.srcX, true);
+      view.setUint32(at + 4, layout.srcY, true);
+      view.setUint32(at + 8, layout.width, true);
+      view.setUint32(at + 12, layout.height, true);
+      view.setUint32(at + 16, layout.blocksX, true);
+      view.setUint32(at + 20, layout.blocksY, true);
+      view.setUint32(at + 24, modeIds[i]!, true);
+      view.setUint32(at + 28, rowStrideVec4, true);
+      view.setFloat32(at + 32, alphaWeight, true);
+      view.setUint32(at + 36, 0, true);
+      view.setUint32(at + 40, 0, true);
+      view.setUint32(at + 44, 0, true);
+    }
+  }
+
+  #writeBc45Params(
+    view: DataView,
+    offset: number,
+    layout: Level,
+    channelIndex: number
+  ): void {
+    view.setUint32(offset + 0, layout.srcX, true);
+    view.setUint32(offset + 4, layout.srcY, true);
+    view.setUint32(offset + 8, layout.width, true);
+    view.setUint32(offset + 12, layout.height, true);
+    view.setUint32(offset + 16, layout.blocksX, true);
+    view.setUint32(offset + 20, layout.blocksY, true);
+    view.setUint32(offset + 24, layout.bytesPerRow / 4, true);
+    view.setUint32(offset + 28, channelIndex, true);
+  }
+
+  #encodeRestorePass(
+    encoder: GPUCommandEncoder,
+    slot: InputSlot,
+    width: number,
+    height: number
+  ): void {
+    const restore = beginNativeComputePass(encoder, 105, { label: "Image canonical restore" });
+    const restorePipeline = this.#restore.requirePrepared();
+    restore.setPipeline(restorePipeline);
+    restore.setBindGroup(
+      0,
+      this.#device.createBindGroup({
+        layout: restorePipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: slot.upload.createView() },
+          {
+            binding: 1,
+            resource: slot.textures[0]!.createView({ usage: GPUTextureUsage.STORAGE_BINDING })
+          },
+          { binding: 2, resource: { buffer: slot.params, offset: 0, size: 16 } }
+        ]
+      })
+    );
+    restore.dispatchWorkgroups(Math.ceil(width / 8), Math.ceil(height / 8));
+    restore.end();
+  }
+
+  #encodeMipPasses(
+    encoder: GPUCommandEncoder,
+    slot: InputSlot,
+    levels: readonly Level[],
+    mipCount: number,
+    mode: number,
+    stride: number
+  ): void {
+    for (let level = 1; level < mipCount; level++) {
+      const layout = levels[level]!;
+      if (this.#mipProfile === "fragment") {
+        const format = mode & 1 ? "rgba8unorm-srgb" : "rgba8unorm";
+        const pipeline = this.#fragmentMips[format].requirePrepared();
+        const pass = beginNativeRenderPass(encoder, 106, {
+          label: "MIT fragment logical mip",
+          colorAttachments: [
+            {
+              view: slot.textures[level]!.createView({ format, usage: GPUTextureUsage.RENDER_ATTACHMENT }),
+              loadOp: "clear",
+              storeOp: "store",
+              clearValue: [0, 0, 0, 0]
+            }
+          ]
+        });
+        pass.setPipeline(pipeline);
+        pass.setBindGroup(
+          0,
+          this.#device.createBindGroup({
+            layout: pipeline.getBindGroupLayout(0),
+            entries: [
+              {
+                binding: 0,
+                resource: slot.textures[level - 1]!.createView({
+                  format,
+                  usage: GPUTextureUsage.TEXTURE_BINDING
+                })
+              },
+              { binding: 2, resource: this.#sampler },
+              { binding: 3, resource: { buffer: slot.params, offset: level * stride, size: 8 } }
+            ]
+          })
+        );
+        pass.draw(4);
+        pass.end();
+        this.#mipDispatches++;
+        continue;
+      }
+      const pipeline = this.#mipCompute.requirePrepared();
+      const pass = beginNativeComputePass(encoder, 107, { label: "MIT compute logical mip" });
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(
+        0,
+        this.#device.createBindGroup({
+          layout: pipeline.getBindGroupLayout(0),
+          entries: [
+            {
+              binding: 0,
+              resource: slot.textures[level - 1]!.createView({
+                format: mode & 1 ? "rgba8unorm-srgb" : "rgba8unorm",
+                usage: GPUTextureUsage.TEXTURE_BINDING
+              })
+            },
+            {
+              binding: 1,
+              resource: slot.textures[level]!.createView({ usage: GPUTextureUsage.STORAGE_BINDING })
+            },
+            { binding: 2, resource: { buffer: slot.params, offset: level * stride, size: 8 } }
+          ]
+        })
+      );
+      pass.dispatchWorkgroups(Math.ceil(layout.width / 8), Math.ceil(layout.height / 8));
+      pass.end();
+      this.#mipDispatches++;
+    }
+  }
+
+  #dispatchBc7(
+    pass: GPUComputePassEncoder,
+    slot: InputSlot,
+    sourceView: GPUTextureView,
+    layout: Level,
+    hasAlpha: boolean,
+    paramBaseOffset: number,
+    stride: number
+  ): void {
+    const scratchA = slot.bc7ScratchA!;
+    const scratchB = slot.bc7ScratchB!;
+    const scratchSize = Math.max(16, layout.blocksX * layout.blocksY * 16);
+    const paramResource = { buffer: slot.params, offset: 0, size: 48 };
+
+    const bgBtoA = this.#device.createBindGroup({
+      layout: this.#bc7BindGroupLayout,
+      entries: [
+        { binding: 0, resource: sourceView },
+        { binding: 1, resource: { buffer: scratchB, offset: 0, size: scratchSize } },
+        { binding: 2, resource: { buffer: scratchA, offset: 0, size: scratchSize } },
+        { binding: 3, resource: paramResource }
+      ]
+    });
+    const bgAtoB = this.#device.createBindGroup({
+      layout: this.#bc7BindGroupLayout,
+      entries: [
+        { binding: 0, resource: sourceView },
+        { binding: 1, resource: { buffer: scratchA, offset: 0, size: scratchSize } },
+        { binding: 2, resource: { buffer: scratchB, offset: 0, size: scratchSize } },
+        { binding: 3, resource: paramResource }
+      ]
+    });
+
+    const wg4x = Math.ceil(layout.blocksX / 4);
+    const wgY = layout.blocksY;
+
+    // Slot offsets within the 5-slot block: 0=mode1, 1=mode3, 2=mode7, 3=mode0, 4=mode2
+    const offM1 = paramBaseOffset + 0 * stride;
+    const offM3 = paramBaseOffset + 1 * stride;
+    const offM7 = paramBaseOffset + 2 * stride;
+    const offM0 = paramBaseOffset + 3 * stride;
+    const offM2 = paramBaseOffset + 4 * stride;
+
+    // Pass 1: Modes 4, 5, 6 -> writes scratchA
+    pass.setPipeline(this.#bc7Try456.requirePrepared());
+    pass.setBindGroup(0, bgBtoA, [offM1]);
+    pass.dispatchWorkgroups(wg4x, wgY);
+    this.#encodeDispatches++;
+
+    let resultInA = true;
+    const try137 = this.#bc7Try137.requirePrepared();
+    const runTry137 = (paramOff: number) => {
+      pass.setPipeline(try137);
+      pass.setBindGroup(0, resultInA ? bgAtoB : bgBtoA, [paramOff]);
+      pass.dispatchWorkgroups(layout.blocksX, wgY);
+      resultInA = !resultInA;
+      this.#encodeDispatches++;
+    };
+
+    // Pass 2: 2-subset modes 1, 3, (7 for RGBA)
+    runTry137(offM1);
+    runTry137(offM3);
+    if (hasAlpha) {
+      runTry137(offM7);
+    }
+
+    // Pass 3: 3-subset modes 0, 2 (full DirectXTex mode set)
+    if (this.#bc7Quality === "full") {
+      const try02 = this.#bc7Try02.requirePrepared();
+      pass.setPipeline(try02);
+      pass.setBindGroup(0, resultInA ? bgAtoB : bgBtoA, [offM0]);
+      pass.dispatchWorkgroups(layout.blocksX, wgY);
+      resultInA = !resultInA;
+      this.#encodeDispatches++;
+
+      pass.setBindGroup(0, resultInA ? bgAtoB : bgBtoA, [offM2]);
+      pass.dispatchWorkgroups(layout.blocksX, wgY);
+      resultInA = !resultInA;
+      this.#encodeDispatches++;
+    }
+
+    // Pass 4: Pack winning 128-bit BC7 block into row-padded output buffer
+    const finalScratch = resultInA ? scratchA : scratchB;
+    const bgEncode = this.#device.createBindGroup({
+      layout: this.#bc7BindGroupLayout,
+      entries: [
+        { binding: 0, resource: sourceView },
+        { binding: 1, resource: { buffer: finalScratch, offset: 0, size: scratchSize } },
+        { binding: 2, resource: { buffer: slot.blocks, offset: layout.offset, size: layout.bytes } },
+        { binding: 3, resource: paramResource }
+      ]
+    });
+    pass.setPipeline(this.#bc7Encode.requirePrepared());
+    pass.setBindGroup(0, bgEncode, [offM1]);
+    pass.dispatchWorkgroups(wg4x, wgY);
+    this.#encodeDispatches++;
+  }
+
+  #dispatchBc45(
+    pass: GPUComputePassEncoder,
+    slot: InputSlot,
+    sourceView: GPUTextureView,
+    layout: Level,
+    target: "bc4-r" | "bc5-rg",
+    paramOffset: number
+  ): void {
+    const pipeline = (target === "bc4-r" ? this.#bc4Encode : this.#bc5Encode).requirePrepared();
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(
+      0,
+      this.#device.createBindGroup({
+        layout: pipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: sourceView },
+          { binding: 1, resource: { buffer: slot.blocks, offset: layout.offset, size: layout.bytes } },
+          { binding: 2, resource: { buffer: slot.params, offset: paramOffset, size: 32 } }
+        ]
+      })
+    );
+    // Betsy @workgroup_size(4, 4, 4): 4 threads per block along X, 4x4 blocks in Y/Z
+    pass.dispatchWorkgroups(1, Math.ceil(layout.blocksX / 4), Math.ceil(layout.blocksY / 4));
+    this.#encodeDispatches++;
+  }
+
+  #acquireSlot(
+    key: string,
+    baseWidth: number,
+    baseHeight: number,
+    levels: readonly Level[],
+    totalUniformSlots: number,
+    isBc7: boolean,
+    singleSourceTexture = false
+  ): InputSlot | null {
+    const existing = this.#slots.find((candidate) => !candidate.busy && candidate.key === key);
+    if (existing) {
+      return existing;
+    }
+    const mipTextureBytes = singleSourceTexture
+      ? baseWidth * baseHeight
+      : levels.reduce((sum, level) => sum + level.width * level.height, 0);
+    const rgbaBytes = 4 * (baseWidth * baseHeight + mipTextureBytes);
+    const stride = Math.max(256, this.#device.limits.minUniformBufferOffsetAlignment);
+    const uniformBytes = stride * totalUniformSlots;
+    const last = levels.at(-1)!;
+    const outputBlockBytes = last.offset + last.bytes;
+    const maxBlocks = levels.reduce((max, level) => Math.max(max, level.blocksX * level.blocksY), 1);
+    const bc7ScratchOneBytes = isBc7 ? Math.max(256, Math.ceil((maxBlocks * 16) / 256) * 256) : 0;
+    const totalScratchBytes = outputBlockBytes + bc7ScratchOneBytes * 2 + uniformBytes;
+
+    if (
+      rgbaBytes > this.#rgbaLimit ||
+      totalScratchBytes > this.#blockLimit ||
+      baseWidth > this.#device.limits.maxTextureDimension2D ||
+      baseHeight > this.#device.limits.maxTextureDimension2D ||
+      outputBlockBytes > this.#device.limits.maxBufferSize ||
+      bc7ScratchOneBytes > this.#device.limits.maxStorageBufferBindingSize ||
+      levels.some((level) => level.bytes > this.#device.limits.maxStorageBufferBindingSize)
+    ) {
+      throw new RangeError("Complete image encode exceeds negotiated scratch capacity");
+    }
+    for (const candidate of [...this.#slots]) {
+      if (
+        this.#rgbaBytes + rgbaBytes <= this.#rgbaLimit &&
+        this.#blockBytes + totalScratchBytes <= this.#blockLimit
+      ) {
+        break;
+      }
+      if (!candidate.busy) {
+        this.#retire(candidate);
+      }
+    }
+    if (
+      this.#rgbaBytes + rgbaBytes > this.#rgbaLimit ||
+      this.#blockBytes + totalScratchBytes > this.#blockLimit
+    ) {
+      this.#needsDrain++;
+      return null;
+    }
+    return this.#createSlot(
+      key,
+      baseWidth,
+      baseHeight,
+      levels,
+      rgbaBytes,
+      totalScratchBytes,
+      outputBlockBytes,
+      bc7ScratchOneBytes,
+      uniformBytes,
+      singleSourceTexture
+    );
+  }
+
+  #bindSlotLifecycle(command: ImageRecordCommand, slot: InputSlot): void {
+    slot.busy = true;
+    let settled = false;
+    const retire = () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      slot.busy = false;
+      if (this.#disposed) {
+        this.#retire(slot);
+      }
+    };
+    try {
+      command.observeSubmission({
+        submitted: (fence) => {
+          void fence.then(retire, () => {
+            this.dispose();
+            retire();
+          });
+        },
+        aborted: retire,
+        failed: () => {
+          this.dispose();
+          retire();
+        }
+      });
+    } catch (error) {
+      retire();
+      throw error;
+    }
+  }
+
   #validateDestination(destination: ImageEncodeDestination, level: Level, plane: ImageTexturePlane): void {
     const texture = destination.texture;
     checkedImageInteger(destination.mip, 0, texture.mipLevelCount - 1);
@@ -686,21 +1126,31 @@ export class ImageTextureTranscoder {
 
   #createSlot(
     key: string,
+    baseWidth: number,
+    baseHeight: number,
     levels: readonly Level[],
     rgbaBytes: number,
     blockBytes: number,
-    uniformBytes: number
+    outputBlockBytes: number,
+    bc7ScratchOneBytes: number,
+    uniformBytes: number,
+    singleSourceTexture: boolean
   ): InputSlot {
     const textures: GPUTexture[] = [];
     let upload: GPUTexture | undefined;
     let blocks: GPUBuffer | undefined;
+    let bc7ScratchA: GPUBuffer | null = null;
+    let bc7ScratchB: GPUBuffer | null = null;
     let params: GPUBuffer | undefined;
     try {
-      for (const level of levels) {
+      const textureDims = singleSourceTexture
+        ? [{ width: baseWidth, height: baseHeight }]
+        : levels;
+      for (const dim of textureDims) {
         textures.push(
           this.#device.createTexture({
             label: "Image exact logical mip",
-            size: [level.width, level.height],
+            size: [dim.width, dim.height],
             format: "rgba8unorm",
             viewFormats: ["rgba8unorm-srgb"],
             usage:
@@ -711,22 +1161,33 @@ export class ImageTextureTranscoder {
           })
         );
       }
-      upload =
-        this.#device.createTexture({
-          label: "Image external upload",
-          size: [levels[0]!.width, levels[0]!.height],
-          format: "rgba8unorm",
-          usage:
-            GPUTextureUsage.COPY_DST |
-            GPUTextureUsage.COPY_SRC |
-            GPUTextureUsage.RENDER_ATTACHMENT |
-            GPUTextureUsage.TEXTURE_BINDING
-        });
+      upload = this.#device.createTexture({
+        label: "Image external upload",
+        size: [baseWidth, baseHeight],
+        format: "rgba8unorm",
+        usage:
+          GPUTextureUsage.COPY_DST |
+          GPUTextureUsage.COPY_SRC |
+          GPUTextureUsage.RENDER_ATTACHMENT |
+          GPUTextureUsage.TEXTURE_BINDING
+      });
       blocks = this.#device.createBuffer({
         label: "Image padded blocks",
-        size: blockBytes - uniformBytes,
+        size: outputBlockBytes,
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
       });
+      if (bc7ScratchOneBytes > 0) {
+        bc7ScratchA = this.#device.createBuffer({
+          label: "DirectXTex BC7 scratch A",
+          size: bc7ScratchOneBytes,
+          usage: GPUBufferUsage.STORAGE
+        });
+        bc7ScratchB = this.#device.createBuffer({
+          label: "DirectXTex BC7 scratch B",
+          size: bc7ScratchOneBytes,
+          usage: GPUBufferUsage.STORAGE
+        });
+      }
       params = this.#device.createBuffer({
         label: "Image exclusive recipe params",
         size: uniformBytes,
@@ -737,6 +1198,8 @@ export class ImageTextureTranscoder {
         textures,
         upload,
         blocks,
+        bc7ScratchA,
+        bc7ScratchB,
         params,
         rgbaBytes,
         blockBytes,
@@ -755,6 +1218,8 @@ export class ImageTextureTranscoder {
         upload.destroy();
       }
       blocks?.destroy();
+      bc7ScratchA?.destroy();
+      bc7ScratchB?.destroy();
       params?.destroy();
       throw error;
     }
@@ -773,6 +1238,8 @@ export class ImageTextureTranscoder {
       slot.upload.destroy();
     }
     slot.blocks.destroy();
+    slot.bc7ScratchA?.destroy();
+    slot.bc7ScratchB?.destroy();
     slot.params.destroy();
     this.#rgbaBytes -= slot.rgbaBytes;
     this.#blockBytes -= slot.blockBytes;
@@ -801,7 +1268,7 @@ export class ImageTextureTranscoder {
   }
 }
 
-function layoutLevels(
+function layoutMipLevels(
   width: number,
   height: number,
   count: number,
@@ -812,12 +1279,49 @@ function layoutLevels(
   let offset = 0;
   for (let mip = 0; mip < count; mip++) {
     offset = Math.ceil(offset / storageAlignment) * storageAlignment;
-    const bytesPerRow = Math.ceil((Math.ceil(width / 4) * blockBytes) / 256) * 256;
-    const bytes = bytesPerRow * Math.ceil(height / 4);
-    result.push({ width, height, offset, bytesPerRow, bytes });
+    const blocksX = Math.ceil(width / 4);
+    const blocksY = Math.ceil(height / 4);
+    const bytesPerRow = Math.ceil((blocksX * blockBytes) / 256) * 256;
+    const bytes = bytesPerRow * blocksY;
+    result.push({ srcX: 0, srcY: 0, width, height, blocksX, blocksY, offset, bytesPerRow, bytes });
     offset += bytes;
     width = Math.max(1, Math.floor(width / 2));
     height = Math.max(1, Math.floor(height / 2));
+  }
+  return result;
+}
+
+function layoutRegions(
+  regions: readonly ImageEncodeRegion[],
+  imageWidth: number,
+  imageHeight: number,
+  blockBytes: number,
+  storageAlignment: number
+): Level[] {
+  const result: Level[] = [];
+  let offset = 0;
+  for (const region of regions) {
+    checkedImageInteger(region.width, 1, imageWidth);
+    checkedImageInteger(region.height, 1, imageHeight);
+    checkedImageInteger(region.srcX, 0, imageWidth - region.width);
+    checkedImageInteger(region.srcY, 0, imageHeight - region.height);
+    offset = Math.ceil(offset / storageAlignment) * storageAlignment;
+    const blocksX = Math.ceil(region.width / 4);
+    const blocksY = Math.ceil(region.height / 4);
+    const bytesPerRow = Math.ceil((blocksX * blockBytes) / 256) * 256;
+    const bytes = bytesPerRow * blocksY;
+    result.push({
+      srcX: region.srcX,
+      srcY: region.srcY,
+      width: region.width,
+      height: region.height,
+      blocksX,
+      blocksY,
+      offset,
+      bytesPerRow,
+      bytes
+    });
+    offset += bytes;
   }
   return result;
 }

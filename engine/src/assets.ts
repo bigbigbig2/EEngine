@@ -1,4 +1,5 @@
 export { SOURCE_DEFAULT_MATERIAL_ID, createSourceGeometry } from "./assets/SourceGeometry.js";
+export { BUILTIN_MIT_IMAGE_KERNELS } from "./gpu/ImageTextureTranscoder.js";
 export type { ImageKernelSource } from "./gpu/ImageTextureTranscoder.js";
 export type {
   SourceAlphaMode,

@@ -18,7 +18,7 @@ import { prepareOfflineImage } from "./offline-image-canonical.mjs";
 import { optimizeImage } from "./extreme-web-asset/optimize.mjs";
 import { nativeCook } from "./extreme-web-asset/cook.mjs";
 import { offlineCookBudget } from "./offline-cook-budget.mjs";
-import { bcPageAnchors, qualityAnchors } from "./extreme-web-asset/native-profiles.mjs";
+import { avifSpeedForProfile, qualityAnchors } from "./extreme-web-asset/native-profiles.mjs";
 import { createOfflineEvaluator } from "./extreme-web-asset/evaluation-host.mjs";
 import {
   materialTextureLeaves,
@@ -87,10 +87,13 @@ async function textureTask(taskPath) {
   const encodeStarted = performance.now();
   try {
     result = fixed
-      ? await nativeCook(request, dirname(task.output), undefined, { bcThreads: task.bcThreads })
+      ? await nativeCook(request, dirname(task.output), undefined, {
+          bcThreads: task.bcThreads,
+          profile: task.profile ?? "ship"
+        })
       : await optimizeImage(request, dirname(task.output), evaluator, {
           trace: task.trace ?? null,
-          execution: { bcThreads: task.bcThreads },
+          execution: { bcThreads: task.bcThreads, profile: task.profile ?? "ship" },
           onCandidate: (value) => log({ phase: "candidate", image: task.imageIndex, ...value })
         });
   } finally {
@@ -112,9 +115,12 @@ async function textureTask(taskPath) {
     ...(fixed
       ? {
           cookMode: "fixed",
-          candidate: task.virtual
-            ? bcPageAnchors[task.quality]
-            : { quality: qualityAnchors[task.quality], speed: 4, cellSize: request.cellSize },
+          profile: task.profile ?? "ship",
+          candidate: {
+            quality: qualityAnchors[task.quality],
+            speed: avifSpeedForProfile(task.profile ?? "ship"),
+            cellSize: request.cellSize
+          },
           qualityEvaluated: false,
           commands: "commands.json",
           commandsHash: hash(await readFile(join(dirname(task.output), "commands.json")))
@@ -135,9 +141,10 @@ async function textureTask(taskPath) {
 
 export async function cookOfflineScene(options) {
   const input = resolve(options.input), output = resolve(options.output);
-  const { workers = 4, tiled = false, publishOnly = false, cookMode = "search", signal,
-    catalog: borrowedCatalog, ...geometryBudgets } = options;
+  const { workers = 4, tiled = false, publishOnly = false, cookMode = "search", profile = "ship",
+    startupIndex = false, signal, catalog: borrowedCatalog, ...geometryBudgets } = options;
   if (!["fixed", "search"].includes(cookMode)) throw new Error("Offline image Cook mode must be fixed or search");
+  if (!["dev", "ship"].includes(profile)) throw new Error("Offline cook profile must be dev or ship");
   signal?.throwIfAborted();
   await verifyTestBuild(root);
   const started = performance.now();
@@ -170,6 +177,27 @@ export async function cookOfflineScene(options) {
     ? await json(resolve(process.env.EENGINE_IMAGE_DEMAND_TRACES))
     : {};
   const activeMaterials = new Set(catalog.tasks.map((task) => task.material));
+  // Pre-hash every referenced source image before building the task DAG so
+  // duplicate embedded images converge to one unique task (eliminating worker
+  // races and redundant PNG decode/mip resampling).
+  const referencedImageIndices = new Set();
+  for (let index = 0; index < materials.length; index++) {
+    if (!activeMaterials.has(index)) continue;
+    const live = new Set(materialTextureLeaves(materials[index]));
+    for (const sourceBinding of materialInputs.textureBindings[index]) {
+      if (!sourceBinding.texture || !live.has(sourceBinding.texture)) continue;
+      const textureIndex = textureIndices.get(sourceBinding.texture);
+      const imageIndex = gltfTextureSourceIndex(document.textures[textureIndex], sourceImages.length);
+      referencedImageIndices.add(imageIndex);
+    }
+  }
+  const sourceImageHashes = new Map();
+  for (const imageIndex of referencedImageIndices) {
+    const imageSource = catalog.imageSources[imageIndex];
+    if (!imageSource) throw new Error("Texture references a missing source image");
+    sourceImageHashes.set(imageIndex, hash(await readOfflineSourceImage(imageSource)));
+  }
+
   const bindings = materials.map((material, index) => {
     if (!activeMaterials.has(index)) return {};
     const result = {};
@@ -205,9 +233,10 @@ export async function cookOfflineScene(options) {
               alphaFactor: 1, addressU: options.addressU, addressV: options.addressV };
         if (finalFoliage) options.colorEncoding = "premultiplied-linear-v1";
       }
+      const encodedHash = sourceImageHashes.get(imageIndex);
       const key = hash(
         JSON.stringify([
-          imageIndex,
+          encodedHash,
           { semantic: options.semantic, exactAlpha: options.exactAlpha, channelMask: options.channelMask,
             virtual,
             ...(tiled ? { addressU: options.addressU, addressV: options.addressV } : {}),
@@ -220,6 +249,7 @@ export async function cookOfflineScene(options) {
         tasks.set(key, {
           imageSource,
           imageIndex,
+          encodedHash,
           mimeType: imageSource.mimeType,
           options,
           output: join(output, uri),
@@ -228,6 +258,7 @@ export async function cookOfflineScene(options) {
           virtual,
           quality: process.env.EENGINE_IMAGE_QUALITY ?? "high",
           cookMode,
+          profile,
           bcThreads: budget.bcThreads,
           trace: demandTraces[key] ?? null
         });
@@ -318,16 +349,12 @@ export async function cookOfflineScene(options) {
       throw new Error("Completed image checkpoint differs from the requested source/profile");
     }
     if (cookMode === "fixed") {
-      const bcAnchor = bcPageAnchors[task.quality];
+      const expectedSpeed = avifSpeedForProfile(task.profile ?? "ship");
       if (
         receipt.cookMode !== "fixed" ||
         receipt.qualityEvaluated !== false ||
-        (task.virtual
-          ? receipt.candidate.uber !== bcAnchor.uber ||
-            receipt.candidate.lambda !== bcAnchor.lambda ||
-            receipt.candidate.lookbackBytes !== bcAnchor.lookbackBytes
-          : receipt.candidate.quality !== qualityAnchors[task.quality] ||
-            receipt.candidate.speed !== 4) ||
+        receipt.candidate.quality !== qualityAnchors[task.quality] ||
+        receipt.candidate.speed !== expectedSpeed ||
         hash(await readFile(join(dirname(task.output), receipt.commands))) !== receipt.commandsHash
       ) {
         throw new Error("Fixed cook checkpoint differs from its actual encoder receipt");
@@ -410,11 +437,9 @@ export async function cookOfflineScene(options) {
       directoryBytes: receipts.reduce((sum, value) => sum + value.byteLength, 0),
       payloadBytes: receipts.reduce((sum, value) => sum + value.payloadBytes, 0),
       imageCodec: tiled
-        ? `native-rdo-bc-zstd-${process.env.EENGINE_IMAGE_QUALITY ?? "high"}`
-        : `native-avif-10bit-444-${process.env.EENGINE_IMAGE_QUALITY ?? "high"}`,
-      runtimeTextureEncoding: tiled
-        ? "Offline BC7/BC5/BC4/R8 pages + Zstd (no runtime VT Spark)"
-        : "Spark BC7/BC5/BC4, exact R8",
+        ? `super-tile-avif-10bit-444-${process.env.EENGINE_IMAGE_QUALITY ?? "high"}-${profile}`
+        : `native-avif-10bit-444-${process.env.EENGINE_IMAGE_QUALITY ?? "high"}-${profile}`,
+      runtimeTextureEncoding: "MIT DirectXTex BC7 / Betsy BC5/BC4 GPU runtime transcoding, exact R8",
       runtimeMipGeneration: "GPU for runtime profile, canonical provided otherwise",
       wallMs: performance.now() - started
     }
@@ -444,6 +469,7 @@ export async function cookOfflineScene(options) {
     signal,
     cas: options.cas,
     layout: options.layout,
+    startupIndex,
     publicationConcurrency: options.publicationConcurrency,
     onProgress: options.onProgress,
     output,
@@ -564,13 +590,25 @@ try {
                   compressionConcurrency: geometryConcurrency
                 })
           };
+    const stringOption = (name) => {
+      const index = process.argv.indexOf(name);
+      if (index < 0) return undefined;
+      const value = process.argv[index + 1];
+      if (!value || value.startsWith("--")) throw new Error(`${name} requires a value`);
+      return value;
+    };
+    const profile = stringOption("--profile") ?? "ship";
+    const layout = stringOption("--layout");
+    const startupIndex = process.argv.includes("--startup-index");
     if (!Number.isInteger(workers) || workers < 1 || workers > 8) throw new Error("Workers must be 1..8");
     const abort = new AbortController();
     process.once("SIGINT", () => abort.abort());
     process.once("SIGTERM", () => abort.abort());
     await cookOfflineScene({ input, output, workers,
       tiled: process.argv.includes("--vt"), publishOnly: process.argv.includes("--publish-only"),
-      cookMode: process.argv.includes("--fixed") ? "fixed" : "search", signal: abort.signal,
+      cookMode: process.argv.includes("--fixed") ? "fixed" : "search", profile,
+      ...(layout ? { layout } : {}), startupIndex,
+      signal: abort.signal,
       ...geometryBudgets });
   }
 } catch (error) {

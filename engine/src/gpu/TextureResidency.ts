@@ -231,14 +231,12 @@ export class TextureResidency {
     const owners = this.publicationOwners(materials);
     const entries = new Set(materials.flatMap((material) => owners.get(material)!.entries));
     if (entries.size === 0) return;
-    const residentPlanes = [...entries].flatMap((entry) =>
-      entry.product.source.directory.planes.filter(
-        (plane) => plane.mode === "resident" && !imagePlaneConstant(plane)
-      )
+    const nonConstantPlanes = [...entries].flatMap((entry) =>
+      entry.product.source.directory.planes.filter((plane) => !imagePlaneConstant(plane))
     );
-    if (residentPlanes.length > 0) {
+    if (nonConstantPlanes.length > 0) {
       await this.prepare();
-      await this.transcoder!.prepare(residentPlanes);
+      await this.transcoder!.prepare(nonConstantPlanes);
     }
     this.assertCommand(command);
     const abort = new AbortController();
@@ -259,7 +257,7 @@ export class TextureResidency {
       bootstrap.ready = (async () => {
         const source = entry.product.source;
         if (entry.virtual) {
-          await this.virtualValue!.bootstrap(source, command, abort.signal);
+          await this.virtualValue!.bootstrap(source, command, abort.signal, batch);
         }
         for (const allocation of entry.planes) {
           const layout = allocation.layout;

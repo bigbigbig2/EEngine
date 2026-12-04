@@ -169,10 +169,8 @@ async function source(width = 1045, height = 133) {
       addressV: "repeat",
     },
     {
-      encodeBcPage: async (input, target) => ({
-        codec: "raw",
-        bytes: input.rgba.slice(0, target === "bc4-r" ? 10368 : 20736),
-      }),
+      imageCodec: "png",
+      encodeAvif: async (input) => input.rgba.slice(0, 64),
       put: async (hash, bytes) => {
         payloads.set(hash, bytes.slice());
         return hash + ".blob";
@@ -207,17 +205,31 @@ async function source(width = 1045, height = 133) {
       readBatches.push([...itemIds]);
       return itemIds.map((id) => {
         const item = directory.items[id];
-        const bytes = payloads.get(item.sha256).slice().buffer;
-        const lease = {
-          item,
-          result: { representation: "exact-bytes", bytes },
-          closed: false,
-          close() {
-            this.closed = true;
-          },
+        const backing = { refs: 1, closed: false };
+        const image = { width: item.width, height: item.height, close() {} };
+        const makeLease = () => {
+          const lease = {
+            item,
+            result: { representation: "decoded-image", image },
+            get closed() {
+              return backing.closed;
+            },
+            retain() {
+              backing.refs++;
+              return makeLease();
+            },
+            close() {
+              if (!this._closed) {
+                this._closed = true;
+                if (--backing.refs === 0) backing.closed = true;
+              }
+            },
+            _closed: false,
+          };
+          leases.push(lease);
+          return lease;
         };
-        leases.push(lease);
-        return lease;
+        return makeLease();
       });
     },
     async readPage(plan, signal) {
@@ -233,6 +245,15 @@ function fixture(cold) {
   const graphics = {
     instrumentation: new RendererInstrumentation(),
     resource_accounting: new ResourceAccounting(),
+    async prepareImageTranscoder() {
+      return {
+        async prepare() {},
+        recordRegions(_cmd, lease) {
+          lease.close();
+          return "recorded";
+        },
+      };
+    },
     device: {
       features: new Set(["texture-compression-bc"]),
       limits: {
@@ -572,32 +593,40 @@ test("a delivered page uploads while its sibling waits and late receipts retire 
     boot.finish();
     boot.complete();
     const tail = vt.snapshot.find((page) => page.pinned);
-    const parent = vt.snapshot.find((page) => page.level === tail.level - 1);
-    vt.observe({ frame: 1, view: 0, snapshot: vt.snapshot, wanted: [parent.id], used: [] });
-    await tick();
-    const prepare = f.command();
-    vt.prepareFrame(prepare, 2, "");
-    vt.encodeUploads(prepare);
-    prepare.finish();
-    prepare.complete();
-    const pages = vt.snapshot.filter((page) => page.level === tail.level - 2).slice(0, 2);
+    let frame = 1;
+    for (let level = tail.level - 1; level >= 2; level--) {
+      const coarse = vt.snapshot.filter((page) => page && page.level === level);
+      vt.observe({ frame: frame++, view: 0, snapshot: vt.snapshot, wanted: coarse.map((p) => p.id), used: [] });
+      await tick();
+      const prepare = f.command();
+      vt.prepareFrame(prepare, frame++, "");
+      vt.encodeUploads(prepare);
+      prepare.finish();
+      prepare.complete();
+    }
+    // Select two pages at level 1 owned by distinct 512x512 Super-Tiles.
+    const level1 = vt.snapshot.filter((page) => page && page.level === 1);
+    const firstPage = level1[0];
+    const secondPage = level1.find((page) => page.plan.owners[0] !== firstPage.plan.owners[0]);
+    assert.ok(secondPage, "level 1 must span multiple Super-Tiles");
+    const pages = [firstPage, secondPage];
     cold.readPages = async (ids, delivery, signal) => {
       const leases = await cold.read(ids, signal);
       delivery.ready(ids[0], leases[0]);
       await gate.promise;
       for (let index = 1; index < ids.length; index++) delivery.ready(ids[index], leases[index]);
     };
-    vt.observe({ frame: 3, view: 0, snapshot: vt.snapshot, wanted: pages.map((page) => page.id), used: [] });
+    vt.observe({ frame: frame++, view: 0, snapshot: vt.snapshot, wanted: pages.map((page) => page.id), used: [] });
     await tick();
     const upload = f.command();
-    vt.prepareFrame(upload, 4, "");
+    vt.prepareFrame(upload, frame++, "");
     vt.encodeUploads(upload);
     upload.finish();
     upload.complete();
     assert.notEqual(pages[0].slot, 0xffffffff);
     assert.equal(pages[1].slot, 0xffffffff);
     const reset = f.command();
-    vt.prepareFrame(reset, 5, "cut");
+    vt.prepareFrame(reset, frame++, "cut");
     reset.abort();
     gate.resolve();
     await tick();
@@ -707,13 +736,8 @@ test("virtual r8 exactMode uses r8unorm staging, skips constant virtual planes, 
       addressV: "repeat",
     },
     {
-      encodeBcPage: async (input, target) => {
-        const bytes =
-          target === "r8"
-            ? Uint8Array.from({ length: 144 * 144 }, (_, i) => input.rgba[i * 4 + 3])
-            : input.rgba.slice(0, 20736);
-        return { codec: "raw", bytes };
-      },
+      imageCodec: "png",
+      encodeAvif: async (input) => input.rgba.slice(0, 64),
       put: async (hash, bytes) => {
         payloads.set(hash, bytes.slice());
         return hash + ".blob";
@@ -736,16 +760,43 @@ test("virtual r8 exactMode uses r8unorm staging, skips constant virtual planes, 
       signal?.throwIfAborted();
       return itemIds.map((id) => {
         const item = directory.items[id];
-        const lease = {
-          item,
-          result: { representation: "exact-bytes", bytes: payloads.get(item.sha256).slice().buffer },
-          closed: false,
-          close() {
-            this.closed = true;
-          },
+        if (item.kind === "exact") {
+          const lease = {
+            item,
+            result: { representation: "exact-bytes", bytes: payloads.get(item.sha256).slice().buffer },
+            closed: false,
+            close() {
+              this.closed = true;
+            },
+          };
+          this.leases.push(lease);
+          return lease;
+        }
+        const backing = { refs: 1, closed: false };
+        const image = { width: item.width, height: item.height, close() {} };
+        const makeLease = () => {
+          const lease = {
+            item,
+            result: { representation: "decoded-image", image },
+            get closed() {
+              return backing.closed;
+            },
+            retain() {
+              backing.refs++;
+              return makeLease();
+            },
+            close() {
+              if (!this._closed) {
+                this._closed = true;
+                if (--backing.refs === 0) backing.closed = true;
+              }
+            },
+            _closed: false,
+          };
+          this.leases.push(lease);
+          return lease;
         };
-        this.leases.push(lease);
-        return lease;
+        return makeLease();
       });
     },
     async readPage(plan, signal) {
