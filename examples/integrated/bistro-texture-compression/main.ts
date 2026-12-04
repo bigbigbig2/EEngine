@@ -1754,21 +1754,21 @@ const BISTRO_LAMP_SPECS: readonly {
   castsShadow: boolean;
 }[] = [
   // 1. Left foreground tall Parisian cast-iron streetlamp (model 1166 exact lantern center, 12cm below iron cap)
-  { pos: [-6.93, 6.80, -6.70], rgb: [1.0, 0.81, 0.54], intensity: 54, distance: 21, radius: 0.16, nearClip: 0.56, castsShadow: true },
+  { pos: [-6.93, 6.80, -6.70], rgb: [1.0, 0.81, 0.54], intensity: 56, distance: 16.0, radius: 0.16, nearClip: 0.56, castsShadow: true },
   // 2. Middle archway-corner tall Parisian cast-iron streetlamp (model 1170 exact lantern center)
-  { pos: [-3.34, 6.81, 7.44], rgb: [1.0, 0.81, 0.54], intensity: 56, distance: 22, radius: 0.16, nearClip: 0.56, castsShadow: true },
+  { pos: [-3.34, 6.81, 7.44], rgb: [1.0, 0.81, 0.54], intensity: 58, distance: 16.5, radius: 0.16, nearClip: 0.56, castsShadow: true },
   // 3. Right boulevard tall Parisian cast-iron streetlamp (model 1171 exact lantern center)
-  { pos: [-2.81, 6.81, 16.06], rgb: [1.0, 0.80, 0.52], intensity: 50, distance: 20, radius: 0.15, nearClip: 0.56, castsShadow: true },
-  // 4. Right foreground-edge tall streetlamp illuminating foreground cobblestones & wet manhole (model 1169)
-  { pos: [-15.44, 6.81, 3.34], rgb: [1.0, 0.81, 0.54], intensity: 48, distance: 19, radius: 0.16, nearClip: 0.56, castsShadow: true },
+  { pos: [-2.81, 6.81, 16.06], rgb: [1.0, 0.80, 0.52], intensity: 52, distance: 15.5, radius: 0.15, nearClip: 0.56, castsShadow: true },
+  // 4. Left-behind-camera streetlamp providing warm foreground cobblestone fill (off-screen -> shadowless fill)
+  { pos: [-15.44, 6.81, 3.34], rgb: [1.0, 0.81, 0.54], intensity: 50, distance: 15.0, radius: 0.16, nearClip: 0.56, castsShadow: false },
   // 5. Inside-archway tall streetlamp adding warm Parisian street depth through the stone arch (38m distant -> shadowless fill)
-  { pos: [12.50, 6.81, 13.85], rgb: [1.0, 0.79, 0.50], intensity: 58, distance: 21, radius: 0.16, nearClip: 0.56, castsShadow: false },
+  { pos: [12.50, 6.81, 13.85], rgb: [1.0, 0.79, 0.50], intensity: 60, distance: 16.5, radius: 0.16, nearClip: 0.56, castsShadow: false },
   // 6. Left red-awning hanging warm tungsten globe (model 1269 near corner, soft fill)
-  { pos: [-1.96, 3.85, -7.36], rgb: [1.0, 0.76, 0.46], intensity: 18, distance: 11, radius: 0.11, nearClip: 0.34, castsShadow: false },
+  { pos: [-1.96, 3.85, -7.36], rgb: [1.0, 0.76, 0.46], intensity: 19, distance: 9.5, radius: 0.11, nearClip: 0.34, castsShadow: false },
   // 7. Right red-awning hanging warm tungsten globe directly above the blue Vespa & tables (model 553, hero shadow caster)
-  { pos: [-0.72, 4.28, 1.19], rgb: [1.0, 0.78, 0.48], intensity: 25, distance: 13, radius: 0.12, nearClip: 0.34, castsShadow: true },
+  { pos: [-0.72, 4.28, 1.19], rgb: [1.0, 0.78, 0.48], intensity: 26, distance: 11.0, radius: 0.12, nearClip: 0.34, castsShadow: true },
   // 8. Corner cafe facade warm wall sconce globe (soft doorway fill)
-  { pos: [-2.88, 4.27, -3.58], rgb: [1.0, 0.75, 0.44], intensity: 9.5, distance: 10, radius: 0.11, nearClip: 0.34, castsShadow: false }
+  { pos: [-2.88, 4.27, -3.58], rgb: [1.0, 0.75, 0.44], intensity: 10, distance: 8.5, radius: 0.11, nearClip: 0.34, castsShadow: false }
 ];
 
 function ensureBistroLocalLightsMounted(): void {

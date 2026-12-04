@@ -32,7 +32,7 @@ fn local_vsm_read_header(light_index: u32) -> LocalVsmLightHeader {
   );
 }
 
-fn local_vsm_read_face_proj(face_index: u32) -> LocalVsmFaceProjection {
+fn local_vsm_read_face_matrix(face_index: u32) -> mat4x4f {
   let base = lighting_ranges.local_shadow_meta.z + face_index * LOCAL_VSM_FACE_PROJ_WORDS;
   let c0 = vec4f(
     bitcast<f32>(lighting_directory[base + 0u]),
@@ -58,19 +58,7 @@ fn local_vsm_read_face_proj(face_index: u32) -> LocalVsmFaceProjection {
     bitcast<f32>(lighting_directory[base + 14u]),
     bitcast<f32>(lighting_directory[base + 15u])
   );
-  let pos_range = vec4f(
-    bitcast<f32>(lighting_directory[base + 16u]),
-    bitcast<f32>(lighting_directory[base + 17u]),
-    bitcast<f32>(lighting_directory[base + 18u]),
-    bitcast<f32>(lighting_directory[base + 19u])
-  );
-  let info = vec4u(
-    lighting_directory[base + 20u],
-    lighting_directory[base + 21u],
-    lighting_directory[base + 22u],
-    lighting_directory[base + 23u]
-  );
-  return LocalVsmFaceProjection(mat4x4f(c0, c1, c2, c3), pos_range, info);
+  return mat4x4f(c0, c1, c2, c3);
 }
 
 fn local_vsm_read_descriptor(face: u32, mip: u32, page_xy: vec2u) -> u32 {
@@ -129,6 +117,7 @@ const LOCAL_VSM_VOGEL_8: array<vec2f, 8> = array<vec2f, 8>(
 
 fn vsm_sample_local_shadow(
   shadow_id: u32,
+  light_pos: vec3f,
   world_pos: vec3f,
   world_normal: vec3f,
   pixel_xy: vec2f
@@ -138,24 +127,22 @@ fn vsm_sample_local_shadow(
   if (shadow_id >= light_count || face_total == 0u) {
     return 1.0;
   }
-  let header = local_vsm_read_header(shadow_id);
-  let first_face = header.info.x;
-  let face_count = header.info.y;
-  if (face_count == 0u || first_face >= face_total) {
-    return 1.0;
-  }
 
-  let first_proj = local_vsm_read_face_proj(first_face);
-  let light_pos = first_proj.light_pos_and_range.xyz;
   let to_receiver = world_pos - light_pos;
   let dist = length(to_receiver);
-  if (dist <= 1e-4 || dist >= header.params.y) {
+  if (dist <= 1e-4) {
     return 1.0;
   }
-  // Early-out backfacing surfaces BEFORE reading cubemap face matrix or scanning 5 mip descriptors.
   let l_dir = -to_receiver / dist;
   let ndl = dot(world_normal, l_dir);
   if (ndl <= 0.005) {
+    return 1.0;
+  }
+
+  let header = local_vsm_read_header(shadow_id);
+  let first_face = header.info.x;
+  let face_count = header.info.y;
+  if (face_count == 0u || first_face >= face_total || dist >= header.params.y) {
     return 1.0;
   }
 
@@ -164,13 +151,10 @@ fn vsm_sample_local_shadow(
   if (face_idx >= face_total) {
     return 1.0;
   }
-  var proj = first_proj;
-  if (face_offset != 0u) {
-    proj = local_vsm_read_face_proj(face_idx);
-  }
+  let light_view_proj = local_vsm_read_face_matrix(face_idx);
 
   // Project un-biased position to pick the finest resident mip (0..4) with smooth coarse fallback.
-  let base_clip = proj.light_view_proj * vec4f(world_pos, 1.0);
+  let base_clip = light_view_proj * vec4f(world_pos, 1.0);
   if (base_clip.w <= 1e-4) {
     return 1.0;
   }
@@ -204,7 +188,7 @@ fn vsm_sample_local_shadow(
 
   // Adaptive world-space Normal Offset Bias proportional to the resolved virtual texel size.
   let focal_scale = max(
-    length(vec3f(proj.light_view_proj[0].x, proj.light_view_proj[1].x, proj.light_view_proj[2].x)),
+    length(vec3f(light_view_proj[0].x, light_view_proj[1].x, light_view_proj[2].x)),
     1e-4
   );
   let axis_f = f32(local_vsm_mip_axis(resolved_mip));
@@ -215,7 +199,7 @@ fn vsm_sample_local_shadow(
   let bias_world = world_texel * header.params.w * (0.6 + 0.95 * slope_tan);
   let biased_world = world_pos + world_normal * bias_world + l_dir * (world_texel * 0.5);
 
-  let clip = proj.light_view_proj * vec4f(biased_world, 1.0);
+  let clip = light_view_proj * vec4f(biased_world, 1.0);
   if (clip.w <= 1e-4) {
     return 1.0;
   }

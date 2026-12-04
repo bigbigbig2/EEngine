@@ -438,10 +438,12 @@ function sameEnvironment(
   active: PhysicalEnvironmentSnapshot,
   next: Omit<PhysicalEnvironmentSnapshot, "generation">
 ): boolean {
+  // timeSeconds does not enter packPhysicalAtmosphereUniform or Hillaire World LUTs;
+  // wind, clouds, and sky IBL consume fresh snapshot.timeSeconds directly per frame.
+  // Excluding it avoids spurious per-frame environmentGeneration bumps that invalidate GI.
   return (
     active.source === next.source &&
     active.weather?.revision === next.weather?.revision &&
-    active.timeSeconds === next.timeSeconds &&
     active.solarEnabled === next.solarEnabled &&
     active.lutGeneration === next.lutGeneration &&
     (active.opticalRevision ?? 0) === (next.opticalRevision ?? 0) &&

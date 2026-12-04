@@ -56,10 +56,10 @@ export const GI_SURFACE_CACHE_CAPACITY_LOG2 = 18;
 export const GI_SURFACE_CACHE_CAPACITY = 1 << GI_SURFACE_CACHE_CAPACITY_LOG2; // 262144, ~12 MiB of cells
 export const GI_SURFACE_CACHE_S0 = 0.25;
 export const GI_SURFACE_CACHE_D0 = 4.0;
-export const GI_SURFACE_CACHE_LIFE = 240;
-/** Always the cold-start value (design table's parenthesized number): see simplification 3
- * above (no separate steady-state cap; every serial dispatches this many birth lanes). */
+export const GI_SURFACE_CACHE_LIFE = 480;
+/** Cold-start birth queue capacity; steady-state frames throttle via decayControl.pad0[31:16]. */
 export const GI_SURFACE_CACHE_N_BIRTH = 2048;
+export const GI_SURFACE_CACHE_N_BIRTH_STEADY = 128;
 export const GI_SURFACE_CACHE_U_CELLS = 4096;
 export const GI_SURFACE_CACHE_UPDATE_WINDOW = GI_SURFACE_CACHE_U_CELLS;
 export const GI_SURFACE_CACHE_WORKGROUP = 64;
@@ -744,7 +744,10 @@ fn gi_surface_cache_decay(@builtin(global_invocation_id) id: vec3u) {
     return;
   }
 
-  let dirtyCount = gi_surface_cache_decay_control.pad0;
+  let dirtyCount = gi_surface_cache_decay_control.pad0 & 0xffffu;
+  let birthLimitRaw = gi_surface_cache_decay_control.pad0 >> 16u;
+  // Upper 16 bits encode (birthBudget + 1), with 0 meaning full GI_SURFACE_CACHE_N_BIRTH default.
+  let birthLimit = select(min(birthLimitRaw - 1u, GI_SURFACE_CACHE_N_BIRTH), GI_SURFACE_CACHE_N_BIRTH, birthLimitRaw == 0u);
   var forceRebirth = false;
   if dirtyCount > 0u {
     let cellPos = gi_surface_cache_read_geometry(i).position;
@@ -805,7 +808,7 @@ fn gi_surface_cache_decay(@builtin(global_invocation_id) id: vec3u) {
     if !atomicCompareExchangeWeak(&gi_surface_cache_life[i], old, newWord).exchanged { continue; }
     if nextState == GI_SURFACE_CACHE_STATE_NEW {
       let slot = atomicAdd(&gi_surface_cache_counters[0], 1u);
-      if slot < GI_SURFACE_CACHE_N_BIRTH {
+      if slot < birthLimit {
         gi_surface_cache_birth_queue[slot] = i;
         atomicMax(&gi_surface_cache_counters[4], (slot + 32u) / 32u);
         atomicMax(&gi_surface_cache_counters[8], slot + 1u);

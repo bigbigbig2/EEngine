@@ -241,7 +241,7 @@ struct NativeGiProbe {
   valid: f32,
 }
 
-var<private> native_gi_cached_probe: NativeGiProbe;
+var<private> native_gi_cached_reactive: f32 = 0.0;
 var<private> native_gi_probe_ready: bool = false;
 
 // GI history rejection as TAA reactivity.
@@ -301,21 +301,19 @@ fn native_gi_geometry_weight(probe_meta: vec4f, view_depth: f32, guide_normal: v
       return 0.0;
     }
     let n_taper = saturate((normal_dot - 0.65) * (1.0 / 0.35));
-    normal_weight = n_taper * n_taper * pow(normal_dot, 4.0);
+    let nd2 = normal_dot * normal_dot;
+    normal_weight = n_taper * n_taper * nd2 * nd2;
   }
   let d_taper = smoothstep(0.055, 0.010, relative);
   return d_taper * exp(-relative * 28.0) * normal_weight;
 }
 
 fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> NativeGiProbe {
-  if native_gi_probe_ready {
-    return native_gi_cached_probe;
-  }
   var result: NativeGiProbe;
   result.visibility = vec4f(1.0, 0.0, 0.0, 0.0);
   result.valid = 0.0;
   if (settings.source_payload.x & 2u) == 0u {
-    native_gi_cached_probe = result;
+    native_gi_cached_reactive = 0.0;
     native_gi_probe_ready = true;
     return result;
   }
@@ -360,14 +358,11 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
     }
     let raw0 = textureLoad(native_gi_sh0, at, 0);
     let raw1 = textureLoad(native_gi_sh1, at, 0);
-    let p_r = vec4f(unpack2x16float(raw0.x), unpack2x16float(raw0.y));
-    let p_g = vec4f(unpack2x16float(raw0.z), unpack2x16float(raw0.w));
-    let p_b = vec4f(unpack2x16float(raw1.x), unpack2x16float(raw1.y));
+    sh_r += vec4f(unpack2x16float(raw0.x), unpack2x16float(raw0.y)) * weight;
+    sh_g += vec4f(unpack2x16float(raw0.z), unpack2x16float(raw0.w)) * weight;
+    sh_b += vec4f(unpack2x16float(raw1.x), unpack2x16float(raw1.y)) * weight;
     let sky_conf = unpack2x16float(raw1.z);
     let react_flags = unpack2x16float(raw1.w);
-    sh_r += p_r * weight;
-    sh_g += p_g * weight;
-    sh_b += p_b * weight;
     vis += vec4f(sky_conf.x, react_flags.x, react_flags.y, sky_conf.y) * weight;
     total += weight;
   }
@@ -380,15 +375,14 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
     result.visibility = vis * inv;
     result.valid = 1.0;
   }
-  if total < 0.05 {
-    // C1-smooth multi-neighbor 3x3 fallback (nearest + ring8 with exact 1.50 window vanishing):
-    // eliminates single-texel winner-take-all snapping and C0->fallback branch steps while
-    // preserving strictly binary result.valid = 1.0 and 0 magenta pinholes on pillar capitals.
+  if total < 0.008 {
+    // C1-smooth multi-neighbor 3x3 fallback (nearest + ring8 with exact 1.56 window vanishing),
+    // reusing sh_r/sh_g/sh_b/vis in place to avoid 32 extra VGPRs of duplicate accumulators.
     let nearest = clamp(vec2i(round(grid)), vec2i(0), size - vec2i(1));
-    var ring_r = vec4f(0.0);
-    var ring_g = vec4f(0.0);
-    var ring_b = vec4f(0.0);
-    var ring_vis = vec4f(0.0);
+    sh_r = vec4f(0.0);
+    sh_g = vec4f(0.0);
+    sh_b = vec4f(0.0);
+    vis = vec4f(0.0);
     var ring_total = 0.0;
     var crease_dc = vec3f(0.0);
     var crease_vis = vec4f(0.0);
@@ -420,17 +414,13 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
         let raw1 = textureLoad(native_gi_sh1, at, 0);
         let sky_conf = unpack2x16float(raw1.z);
         let react_flags = unpack2x16float(raw1.w);
-        ring_r += vec4f(unpack2x16float(raw0.x), unpack2x16float(raw0.y)) * weight;
-        ring_g += vec4f(unpack2x16float(raw0.z), unpack2x16float(raw0.w)) * weight;
-        ring_b += vec4f(unpack2x16float(raw1.x), unpack2x16float(raw1.y)) * weight;
-        ring_vis += vec4f(sky_conf.x, react_flags.x, react_flags.y, sky_conf.y) * weight;
+        sh_r += vec4f(unpack2x16float(raw0.x), unpack2x16float(raw0.y)) * weight;
+        sh_g += vec4f(unpack2x16float(raw0.z), unpack2x16float(raw0.w)) * weight;
+        sh_b += vec4f(unpack2x16float(raw1.x), unpack2x16float(raw1.y)) * weight;
+        vis += vec4f(sky_conf.x, react_flags.x, react_flags.y, sky_conf.y) * weight;
         ring_total += weight;
         continue;
       }
-      // Quadratic-outlier-immune isotropic L0 crease & grazing-edge fallback (rel <= 0.32,
-      // raw_nd >= -0.25): heals 80-87 deg grazing hanging drapes, balustrades, and curved pillar
-      // capitals at div=4 with 0 magenta holes while strictly rejecting far background (rel=1.0),
-      // opposite faces (raw_nd=-1.0), and isolated 250x sunlit jambs via inv_lum weighting.
       if pm.a > 0.0 && pm.b > 0.0 {
         let rel = abs(pm.b - view_depth) / max(view_depth, 1e-3);
         if rel <= 0.32 {
@@ -458,17 +448,13 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
         }
       }
     }
-    var fb_r = vec4f(0.0);
-    var fb_g = vec4f(0.0);
-    var fb_b = vec4f(0.0);
-    var fb_vis = vec4f(0.0);
     var has_fb = false;
     if ring_total > 1e-5 {
       let inv_r = 1.0 / ring_total;
-      fb_r = ring_r * inv_r;
-      fb_g = ring_g * inv_r;
-      fb_b = ring_b * inv_r;
-      fb_vis = ring_vis * inv_r;
+      sh_r *= inv_r;
+      sh_g *= inv_r;
+      sh_b *= inv_r;
+      vis *= inv_r;
       has_fb = true;
     }
     if best_crease_w > 1e-9 {
@@ -479,41 +465,44 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
       let cb = vec4f(dc.b, 0.0, 0.0, 0.0);
       let cvis = crease_vis * inv_c;
       if !has_fb {
-        fb_r = cr;
-        fb_g = cg;
-        fb_b = cb;
-        fb_vis = cvis;
+        sh_r = cr;
+        sh_g = cg;
+        sh_b = cb;
+        vis = cvis;
         has_fb = true;
       } else if ring_total < 0.04 {
         let ring_cover = smoothstep(0.0, 0.04, ring_total);
-        fb_r = mix(cr, fb_r, ring_cover);
-        fb_g = mix(cg, fb_g, ring_cover);
-        fb_b = mix(cb, fb_b, ring_cover);
-        fb_vis = mix(cvis, fb_vis, ring_cover);
+        sh_r = mix(cr, sh_r, ring_cover);
+        sh_g = mix(cg, sh_g, ring_cover);
+        sh_b = mix(cb, sh_b, ring_cover);
+        vis = mix(cvis, vis, ring_cover);
       }
     }
     if has_fb {
       if has_c0 {
-        let c0_cover = smoothstep(0.0, 0.05, total);
-        result.sh_r = mix(fb_r, result.sh_r, c0_cover);
-        result.sh_g = mix(fb_g, result.sh_g, c0_cover);
-        result.sh_b = mix(fb_b, result.sh_b, c0_cover);
-        result.visibility = mix(fb_vis, result.visibility, c0_cover);
+        let c0_cover = smoothstep(0.0, 0.008, total);
+        result.sh_r = mix(sh_r, result.sh_r, c0_cover);
+        result.sh_g = mix(sh_g, result.sh_g, c0_cover);
+        result.sh_b = mix(sh_b, result.sh_b, c0_cover);
+        result.visibility = mix(vis, result.visibility, c0_cover);
       } else {
-        result.sh_r = fb_r;
-        result.sh_g = fb_g;
-        result.sh_b = fb_b;
-        result.visibility = fb_vis;
+        result.sh_r = sh_r;
+        result.sh_g = sh_g;
+        result.sh_b = sh_b;
+        result.visibility = vis;
         result.valid = 1.0;
       }
     }
   }
-  native_gi_cached_probe = result;
+  native_gi_cached_reactive = result.visibility.g;
   native_gi_probe_ready = true;
   return result;
 }
 
 fn native_gi_reactive(pixel: vec2u, position: vec3f, guide_normal: vec3f) -> f32 {
+  if native_gi_probe_ready {
+    return NATIVE_GI_REACTIVE * native_gi_cached_reactive;
+  }
   let view_depth = max(-(settings.view_matrix * vec4f(position, 1.0)).z, 1e-4);
   return NATIVE_GI_REACTIVE * native_gi_sample(pixel, view_depth, guide_normal).visibility.g;
 }
@@ -1705,7 +1694,7 @@ ${
   }
   let resolved_position = native_resolved_position_weighted(resolved, pixel, interpolation.weights);
   ${
-    streamed && profile.finalPixel
+    streamed && profile.finalPixel && !gi
       ? `{
     let instance_source = instance.source;
     ${seedSurfaceBlock}
@@ -1763,7 +1752,7 @@ ${vsmDebug}
   textureStore(hdr, vec2i(pixel), vec4f(output_radiance, diagnostic_alpha));`
       : "textureStore(hdr, vec2i(pixel), vec4f(output_radiance, 1.0));"
   }
-  ${streamed ? "" : seedSurfaceBlock}
+  ${streamed ? (profile.finalPixel && gi ? `{\n    let instance_source = instance.source;\n    ${seedSurfaceBlock}\n  }` : "") : seedSurfaceBlock}
   ${reactiveWrite}
 }
 `;

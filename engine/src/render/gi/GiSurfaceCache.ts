@@ -5,7 +5,8 @@ import type { PhysicalEnvironmentView } from "../environment/PhysicalEnvironment
 import {
   giSurfaceCacheOwnerWgsl, GI_SURFACE_CACHE_CAPACITY, GI_SURFACE_CACHE_CLAMP_WGSL, GI_SURFACE_CACHE_GEOMETRY_WORDS,
   GI_SURFACE_CACHE_INDIRECT_WORDS, GI_SURFACE_CACHE_LOCAL_WORDS, GI_SURFACE_CACHE_MATERIAL_WORDS, GI_SURFACE_CACHE_N_BIRTH,
-  GI_SURFACE_CACHE_RESET_LOCAL_WGSL, GI_SURFACE_CACHE_U_CELLS, GI_SURFACE_CACHE_UPDATE_WINDOW, GI_SURFACE_CACHE_WORKGROUP,
+  GI_SURFACE_CACHE_N_BIRTH_STEADY, GI_SURFACE_CACHE_RESET_LOCAL_WGSL, GI_SURFACE_CACHE_U_CELLS,
+  GI_SURFACE_CACHE_UPDATE_WINDOW, GI_SURFACE_CACHE_WORKGROUP,
 } from "../../shaders/gi/gi_surface_cache.js";
 import { GI_DIRTY_BOX_LIMIT, GI_DYNAMIC_MASK_WORDS, giPackDirtyBoxes, type GiDirtyBox } from "./GiDynamicClassifier.js";
 import type { GiLightGridResources } from "./GiLightGrid.js";
@@ -271,6 +272,7 @@ export class GiSurfaceCache extends GiGpuOwner {
   localLightResets = 0;
   localBoxInvalidations = 0;
   steps = 0;
+  private stepsSinceClear = 0;
 
   private constructor(device: GPUDevice, accounting: ResourceAccounting | undefined, exactTrace: GiExactTrace) {
     super(device, "GI/surface cache", GI_SURFACE_CACHE_CAPACITY * 56 + 6 * 1024 * 1024, accounting);
@@ -406,6 +408,7 @@ export class GiSurfaceCache extends GiGpuOwner {
     this.observe(command);
     command.clearBuffer(this.keys, 0, this.keys.size);
     this.tilesCleared++;
+    this.stepsSinceClear = 0;
   }
 
   /** Clamps every occupied cell's indirect sample count to <= 2 (design §3.2 "失效":
@@ -483,11 +486,18 @@ export class GiSurfaceCache extends GiGpuOwner {
     this.pendingDirtyBoxCount = 0;
     const respCode = typeof input.lightingResponse === "number" ? input.lightingResponse : (input.lightingResponse ? 1 : 0);
     const totalSubSteps = respCode === 1 ? 12 : respCode === 2 ? 6 : 1;
+    // Cold start (first 48 steps after creation or full clear) runs full 2048 birth rays/frame for instant
+    // convergence; steady state runs 128 births on even steps and 0 on odd steps (indirect dispatch skips
+    // uncached BVH query completely on odd frames, keeping amortized birth query < 0.5 ms on large scenes).
+    const steadyBirth = (this.stepsSinceClear & 1) === 0 ? GI_SURFACE_CACHE_N_BIRTH_STEADY : 0;
+    const birthBudget = this.stepsSinceClear < 48 ? GI_SURFACE_CACHE_N_BIRTH : steadyBirth;
     for (let sub = 0; sub < totalSubSteps; sub++) {
       const windowSize = sub === 0 ? GI_SURFACE_CACHE_UPDATE_WINDOW : GI_SURFACE_CACHE_CAPACITY;
       this.decayControlScratch[0] = this.cursor;
       this.decayControlScratch[1] = windowSize;
-      this.decayControlScratch[2] = sub === 0 ? dirtyCount : 0;
+      // Encode birthBudget + 1 in upper 16 bits so 0 still means legacy default (N_BIRTH), while 1 means explicit 0 births.
+      this.decayControlScratch[2] =
+        sub === 0 ? ((dirtyCount & 0xffff) | (((birthBudget + 1) & 0xffff) << 16)) >>> 0 : 0;
       this.decayControlScratch[3] = sub === 0 ? 0 : 1;
       this.device.queue.writeBuffer(this.decayControl, sub * 256, this.decayControlScratch);
       this.frameControlScratch[0] = (input.frameIndex + sub * 10007) >>> 0;
@@ -587,6 +597,7 @@ export class GiSurfaceCache extends GiGpuOwner {
     }
     void generation;
     this.steps++;
+    this.stepsSinceClear++;
   }
 
   override async retire(): Promise<void> {

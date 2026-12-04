@@ -4129,7 +4129,10 @@ export class Renderer {
           sunDirection: sunDirNorm,
           sunIrradiance: giSunIrradiance,
           lightEpoch: environment.lights.publicationRevision,
-          environmentEpoch: environmentGeneration ?? 0,
+          environmentEpoch:
+            environmentSource === "authored"
+              ? (environment.lights.authoredIbl.publicationRevision | 0x80000000) >>> 0
+              : (environmentGeneration ?? world.physical?.queryGeneration ?? 0),
           resetHistory: cameraCut || cameraChanged,
           // Prepared transactions join this frame's submit and run their pre-finish work after GI.
           trailingTransactions: this._frameCoordinator.hasPendingTransactions
