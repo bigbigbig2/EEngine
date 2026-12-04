@@ -778,7 +778,7 @@ struct ImpostorPrepareUniform {
 fn write_args(@builtin(global_invocation_id) id: vec3u) {
   if (id.x == 0u) {
     let count = min(visible_impostors.count, prep.max_instances);
-    indirect_args[0] = 6u;     // indexCount (2 triangles per billboard)
+    indirect_args[0] = 18u;    // indexCount (6 triangles forming a tight circumscribed octagon)
     indirect_args[1] = count;  // instanceCount
     indirect_args[2] = 0u;     // firstIndex
     indirect_args[3] = 0u;     // baseVertex
@@ -920,7 +920,7 @@ fn impostor_march_sphere(
 
   let march_lod = floor(mip_lod + 0.5);
   let depth_span = abs(B.z) * (t1 - t0);
-  let steps = clamp(i32(ceil(depth_span / (0.72 * IMPOSTOR_DEPTH_SHELL))), 8, 20);
+  let steps = clamp(i32(ceil(depth_span / (1.05 * IMPOSTOR_DEPTH_SHELL))), 6, 12);
   let dt = (t1 - t0) / f32(steps);
   let solid_alpha_floor = max(cutoff * 0.45, 0.04);
 
@@ -955,7 +955,7 @@ fn impostor_march_sphere(
     if (sol) {
       var lo = t_prev;
       var hi = t;
-      for (var k = 0; k < 6; k++) {
+      for (var k = 0; k < 4; k++) {
         let mid = 0.5 * (lo + hi);
         let sm = A + B * mid;
         var mid_sol = false;
@@ -1079,10 +1079,21 @@ fn vs_impostor_vis(
   let half_extent = world_radius * (dist / safe_denom);
 
   let q_basis = impostor_frame_basis(to_cam_dir);
-  let corner_idx = vid & 3u;
-  let cx = select(-1.0, 1.0, (corner_idx & 1u) != 0u);
-  let cy = select(-1.0, 1.0, (corner_idx & 2u) != 0u);
-  let quad_offset_world = (q_basis.right * cx + q_basis.up * cy) * half_extent;
+  // Tight circumscribed regular octagon around the projected bounding sphere disk
+  // (tan(22.5 deg) ~= 0.4142, padded slightly to 0.422 for zero silhouette clipping)
+  // eliminates ~17.2% guaranteed-empty square billboard corner fragment launches.
+  var oct_corners = array<vec2f, 8>(
+    vec2f(-0.422, -1.004),
+    vec2f( 0.422, -1.004),
+    vec2f( 1.004, -0.422),
+    vec2f( 1.004,  0.422),
+    vec2f( 0.422,  1.004),
+    vec2f(-0.422,  1.004),
+    vec2f(-1.004,  0.422),
+    vec2f(-1.004, -0.422)
+  );
+  let oct_c = oct_corners[vid & 7u];
+  let quad_offset_world = (q_basis.right * oct_c.x + q_basis.up * oct_c.y) * half_extent;
   let quad_world = world_center + quad_offset_world;
 
   let r0 = m[0].xyz / max(sx, 1e-6);
@@ -1175,9 +1186,9 @@ fn fs_impostor_vis(in: VsOut) -> VisFsOut {
       discard;
     }
     depth_norm = textureSampleLevel(impostor_normal_depth, impostor_sampler, uv, layer, mip_lod).w;
-  } else if (mip_lod < 1.35 && depth_scale > 0.01) {
-    // Close / near-mid impostor (> 50 px): true volumetric depth-shell ray-marching
-    // inside the bounding sphere with 6-step binary surface refinement.
+  } else if (mip_lod < 0.85 && depth_scale > 0.01) {
+    // Close / near-mid impostor (> ~72 px): adaptive volumetric depth-shell ray-marching
+    // inside the bounding sphere with 4-step binary surface refinement.
     let d_n = normalize(in.ray_p_n - in.ray_o_n);
     let hit = impostor_march_sphere(in.ray_o_n, d_n, dom_frame, grid_n, cell_res, mip_lod, layer, cutoff);
     if (!hit.hit) {
@@ -1401,8 +1412,8 @@ fn cs_impostor_shade(@builtin(global_invocation_id) id: vec3u) {
   var p_world = quad_world;
 
   // R4: Reconstruct exact marched surface position directly from Scope 329 reverse-Z depth
-  // instead of re-executing the 26-tap volumetric sphere march a second time.
-  if (mip_lod < 1.35 && depth_scale > 0.01) {
+  // instead of re-executing the volumetric sphere march a second time.
+  if (mip_lod < 0.85 && depth_scale > 0.01) {
     let z_ndc = textureLoad(impostor_depth, pixel_i, 0);
     if (z_ndc > 0.0) {
       let clip_hit = imp_view.inverse_view_projection * vec4f(ndc, z_ndc, 1.0);

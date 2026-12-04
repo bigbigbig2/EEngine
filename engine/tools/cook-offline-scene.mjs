@@ -135,8 +135,9 @@ async function textureTask(taskPath) {
 
 export async function cookOfflineScene(options) {
   const input = resolve(options.input), output = resolve(options.output);
-  const { workers = 4, tiled = false, publishOnly = false, cookMode = "search", signal,
+  const { workers = 4, tiled = false, virtualMaterials = null, publishOnly = false, cookMode = "search", signal,
     catalog: borrowedCatalog, ...geometryBudgets } = options;
+  const virtualMaterialSet = virtualMaterials ? new Set(virtualMaterials) : null;
   if (!["fixed", "search"].includes(cookMode)) throw new Error("Offline image Cook mode must be fixed or search");
   signal?.throwIfAborted();
   await verifyTestBuild(root);
@@ -194,7 +195,11 @@ export async function cookOfflineScene(options) {
         addressU: ["clamp-to-edge", "repeat", "mirror-repeat"][texture.wrapS],
         addressV: ["clamp-to-edge", "repeat", "mirror-repeat"][texture.wrapT]
       };
-      const virtual = tiled && !sourceBinding.residentPrimary;
+      const forceVirtual =
+        virtualMaterialSet !== null &&
+        virtualMaterialSet.has(sourceMaterials[index]?.name ?? "") &&
+        property === "texture_albedo";
+      const virtual = (tiled || forceVirtual) && !sourceBinding.residentPrimary;
       if (exact.has(texture) && property === "texture_albedo" &&
           sourceMaterials[index].extras?.eengineFoliage?.preserveCoverage === true) {
         if (material.diffuse_color.a !== 1) throw new Error("Foliage coverage requires alpha factor one");
@@ -210,7 +215,7 @@ export async function cookOfflineScene(options) {
           imageIndex,
           { semantic: options.semantic, exactAlpha: options.exactAlpha, channelMask: options.channelMask,
             virtual,
-            ...(tiled ? { addressU: options.addressU, addressV: options.addressV } : {}),
+            ...(virtual ? { addressU: options.addressU, addressV: options.addressV } : {}),
             ...(options.coverageProfile ? { coverageProfile: options.coverageProfile } : {}),
             ...(options.colorEncoding ? { colorEncoding: options.colorEncoding } : {}) }
         ])

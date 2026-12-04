@@ -370,9 +370,17 @@ export class OctahedralImpostorPass {
 
   private ensureVisibilityResources(): void {
     if (this.visPipeline !== undefined) return;
-    const indices = new Uint16Array([0, 1, 2, 1, 3, 2, 0, 0]);
+    // 6-triangle fan for the 8-vertex circumscribed regular octagon (36 bytes, 4-byte aligned).
+    const indices = new Uint16Array([
+      0, 1, 2,
+      0, 2, 3,
+      0, 3, 4,
+      0, 4, 5,
+      0, 5, 6,
+      0, 6, 7
+    ]);
     this.indexBuffer = this.device.createBuffer({
-      label: "OctahedralImpostorPass/quadIndices",
+      label: "OctahedralImpostorPass/octagonIndices",
       size: indices.byteLength,
       usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST
     });
@@ -383,7 +391,7 @@ export class OctahedralImpostorPass {
         category: "resident",
         owner: "OctahedralImpostorPass",
         bytes: indices.byteLength,
-        label: "OctahedralImpostorPass/quadIndices"
+        label: "OctahedralImpostorPass/octagonIndices"
       },
       this.indexBuffer
     );
