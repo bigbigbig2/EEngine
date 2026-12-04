@@ -40,7 +40,7 @@ export const PANEL = {
           kind: "select",
           choices: [
             { value: "ultra", label: "旗舰光追级 (1.0× · Quality GI · Full SSSR)" },
-            { value: "balanced", label: "流畅均衡 (0.75× FSR3 · Balanced)" }
+            { value: "balanced", label: "流畅均衡 (0.85× FSR3 · Balanced)" }
           ],
           value: "balanced"
         },

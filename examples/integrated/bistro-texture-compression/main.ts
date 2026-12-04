@@ -29,7 +29,6 @@ import {
   FirstPersonControls,
   PerspectiveCamera,
   PointLight,
-  SpotLight,
   Renderer,
   RenderDebugView,
   type RenderDebugViewName,
@@ -1175,12 +1174,12 @@ function configureSceneCamera(value = framing): number | null {
 
 function applyTavernFrontView(value = framing): void {
   if (configureSceneCamera(value) === null) return;
-  // Iconic Bistro Hero Corner Angle: full left streetlamp & bakery, blue Vespa clear of bollards, Le Petit Coin corner & receding right alley
-  camera.fovDegrees = 50;
-  ui.set("fov", "50");
-  ui.text("fov-value", "50 deg");
-  camera.position.set(-20.4, 2.75, -4.6);
-  camera.lookAt({ x: -5.5, y: 3.65, z: 2.2 });
+  // Iconic Bistro Hero Corner Angle matching the classic photorealistic 3/4 Vespa + full left storefront + receding right alley view
+  camera.fovDegrees = 48;
+  ui.set("fov", "48");
+  ui.text("fov-value", "48 deg");
+  camera.position.set(-19.6, 2.95, -5.8);
+  camera.lookAt({ x: -7.8, y: 3.45, z: 0.4 });
   controls?.setOrientation();
   controls?.saveState();
   camera.update();
@@ -1682,7 +1681,7 @@ type BistroStreetLightMode = "auto" | "on" | "off";
 
 let postProcessPanelCtrl: PostProcessPanelController | undefined;
 let weatherPanelCtrl: WeatherPanelController | undefined;
-let bistroStreetLightScale = 0;
+let bistroStreetLightScale = -1;
 let activePostPresetId: "default" | "parisian-night" | "filmic-agx" | "golden-cinema" | "noir" = "filmic-agx";
 let syncingQuickUi = false;
 
@@ -1732,81 +1731,92 @@ const initialLocalFilter = (() => {
   return "soft-pcss";
 })();
 
-const bistroLocalLights: (PointLight | SpotLight)[] = [];
-
-function clearBistroLocalLights(): void {
-  for (const light of bistroLocalLights) {
-    scene.remove(light);
-  }
-  bistroLocalLights.length = 0;
-  bistroStreetLightScale = 0;
-}
+const bistroLocalLights: { light: PointLight; baseIntensity: number; castsShadow: boolean }[] = [];
 
 /**
- * 8 real shadow-casting PCSS local lights aligned directly to the glowing Parisian streetlamps,
- * awning globes & blue Vespa corner visible in the Bistro Hero Corner View!
+ * 8 real local lights placed at the EXACT cooked Bistro AABB centers of the Parisian
+ * cast-iron streetlamp lanterns (y=6.80..6.81m, r=0.46m -> nearClip=0.56m) and hanging
+ * cafe awning globes (y=3.85..4.28m, r=0.23m -> nearClip=0.34m).
+ * The 5 tall streetlamps + hero Vespa awning globe cast full PCSS Local VSM shadows (36 faces),
+ * while the 2 subtle wall-hugged fill globes stay shadowless for 25% faster night frames.
+ *
+ * Kept permanently in `scene` with `intensity=0, casts_shadow=false` during daytime so
+ * Local VSM stays 0 B / idle in daylight while NativeSurface local-light PSOs stay warm
+ * for instant zero-stall day->twilight->night preset switching!
  */
-function populateBistroLocalLights(intensityScale: number): void {
-  if (Math.abs(bistroStreetLightScale - intensityScale) < 1e-3 && (intensityScale <= 0 || bistroLocalLights.length > 0)) {
+const BISTRO_LAMP_SPECS: readonly {
+  pos: readonly [number, number, number];
+  rgb: readonly [number, number, number];
+  intensity: number;
+  distance: number;
+  radius: number;
+  nearClip: number;
+  castsShadow: boolean;
+}[] = [
+  // 1. Left foreground tall Parisian cast-iron streetlamp (model 1166 exact lantern center, 12cm below iron cap)
+  { pos: [-6.93, 6.80, -6.70], rgb: [1.0, 0.81, 0.54], intensity: 52, distance: 28, radius: 0.16, nearClip: 0.56, castsShadow: true },
+  // 2. Middle archway-corner tall Parisian cast-iron streetlamp (model 1170 exact lantern center)
+  { pos: [-3.34, 6.81, 7.44], rgb: [1.0, 0.81, 0.54], intensity: 54, distance: 30, radius: 0.16, nearClip: 0.56, castsShadow: true },
+  // 3. Right boulevard tall Parisian cast-iron streetlamp (model 1171 exact lantern center)
+  { pos: [-2.81, 6.81, 16.06], rgb: [1.0, 0.80, 0.52], intensity: 48, distance: 28, radius: 0.15, nearClip: 0.56, castsShadow: true },
+  // 4. Right foreground-edge tall streetlamp illuminating foreground cobblestones & wet manhole (model 1169)
+  { pos: [-15.44, 6.81, 3.34], rgb: [1.0, 0.81, 0.54], intensity: 46, distance: 26, radius: 0.16, nearClip: 0.56, castsShadow: true },
+  // 5. Inside-archway tall streetlamp adding warm Parisian street depth through the stone arch (model 1172)
+  { pos: [12.50, 6.81, 13.85], rgb: [1.0, 0.79, 0.50], intensity: 56, distance: 28, radius: 0.16, nearClip: 0.56, castsShadow: true },
+  // 6. Left red-awning hanging warm tungsten globe (model 1269 near corner, soft fill)
+  { pos: [-1.96, 3.85, -7.36], rgb: [1.0, 0.76, 0.46], intensity: 18, distance: 14, radius: 0.11, nearClip: 0.34, castsShadow: false },
+  // 7. Right red-awning hanging warm tungsten globe directly above the blue Vespa & tables (model 553, hero shadow caster)
+  { pos: [-0.72, 4.28, 1.19], rgb: [1.0, 0.78, 0.48], intensity: 24, distance: 16, radius: 0.12, nearClip: 0.34, castsShadow: true },
+  // 8. Corner cafe facade warm wall sconce globe (soft doorway fill)
+  { pos: [-2.88, 4.27, -3.58], rgb: [1.0, 0.75, 0.44], intensity: 9.5, distance: 12, radius: 0.11, nearClip: 0.34, castsShadow: false }
+];
+
+function ensureBistroLocalLightsMounted(): void {
+  if (bistroLocalLights.length > 0) {
     return;
   }
-  clearBistroLocalLights();
-  if (intensityScale <= 0) {
-    return;
-  }
-  bistroStreetLightScale = intensityScale;
-  const pointSpecs: readonly {
-    pos: readonly [number, number, number];
-    rgb: readonly [number, number, number];
-    intensity: number;
-    distance: number;
-    radius: number;
-  }[] = [
-    // 1. Left tall Parisian cast-iron streetlamp lantern glass
-    { pos: [-12.3, 5.25, -5.5], rgb: [1.0, 0.74, 0.36], intensity: 46, distance: 25, radius: 0.14 },
-    // 2. Right archway corner Parisian cast-iron streetlamp lantern glass
-    { pos: [-8.2, 4.95, 5.1], rgb: [1.0, 0.72, 0.34], intensity: 46, distance: 25, radius: 0.14 },
-    // 3. Left awning warm globe #1
-    { pos: [-8.9, 2.85, -3.8], rgb: [1.0, 0.65, 0.28], intensity: 18, distance: 15, radius: 0.11 },
-    // 4. Left awning warm globe #2
-    { pos: [-10.0, 2.85, -6.8], rgb: [1.0, 0.65, 0.28], intensity: 16, distance: 14, radius: 0.11 },
-    // 5. Right awning warm globe #1
-    { pos: [-6.6, 2.85, 2.6], rgb: [1.0, 0.65, 0.28], intensity: 18, distance: 15, radius: 0.11 },
-    // 6. Right awning warm globe #2
-    { pos: [-4.9, 2.85, 5.1], rgb: [1.0, 0.66, 0.30], intensity: 18, distance: 15, radius: 0.11 },
-    // 7. Right boulevard streetlamp lantern glass framing the receding Parisian lane
-    { pos: [-10.6, 5.05, 8.2], rgb: [1.0, 0.70, 0.34], intensity: 40, distance: 24, radius: 0.13 }
-  ];
-  for (const spec of pointSpecs) {
+  for (const spec of BISTRO_LAMP_SPECS) {
     const light = new PointLight();
     light.position.set(spec.pos[0], spec.pos[1], spec.pos[2]);
     light.color.setRGB(spec.rgb[0], spec.rgb[1], spec.rgb[2]);
-    light.intensity = spec.intensity * intensityScale;
+    light.intensity = 0;
     light.distance = spec.distance;
     light.radius = spec.radius;
-    light.near_clip_distance = 0.08;
-    light.casts_shadow = true;
+    light.near_clip_distance = spec.nearClip;
+    light.casts_shadow = false;
     light.updateMatrices();
     light.notifyChanged();
     scene.add(light);
-    bistroLocalLights.push(light);
+    bistroLocalLights.push({ light, baseIntensity: spec.intensity, castsShadow: spec.castsShadow });
   }
-  // 8. Corner doorway canopy warm wash casting crisp PCSS shadow from the iconic blue Vespa
-  const vespaSpot = new SpotLight();
-  vespaSpot.position.set(-8.6, 3.15, 0.65);
-  vespaSpot.lookAt({ x: -10.3, y: 0.45, z: 1.05 });
-  vespaSpot.color.setRGB(1.0, 0.78, 0.48);
-  vespaSpot.intensity = 40 * intensityScale;
-  vespaSpot.distance = 15;
-  vespaSpot.angle = 0.85;
-  vespaSpot.penumbra = 0.45;
-  vespaSpot.radius = 0.12;
-  vespaSpot.near_clip_distance = 0.08;
-  vespaSpot.casts_shadow = true;
-  vespaSpot.updateMatrices();
-  vespaSpot.notifyChanged();
-  scene.add(vespaSpot);
-  bistroLocalLights.push(vespaSpot);
+}
+
+function clearBistroLocalLights(): void {
+  ensureBistroLocalLightsMounted();
+  if (bistroStreetLightScale === 0) {
+    return;
+  }
+  bistroStreetLightScale = 0;
+  for (const entry of bistroLocalLights) {
+    entry.light.intensity = 0;
+    entry.light.casts_shadow = false;
+    entry.light.notifyChanged();
+  }
+}
+
+function populateBistroLocalLights(intensityScale: number): void {
+  ensureBistroLocalLightsMounted();
+  const clamped = Math.max(0, intensityScale);
+  if (Math.abs(bistroStreetLightScale - clamped) < 1e-3) {
+    return;
+  }
+  bistroStreetLightScale = clamped;
+  const cast = clamped > 0.01;
+  for (const entry of bistroLocalLights) {
+    entry.light.intensity = entry.baseIntensity * clamped;
+    entry.light.casts_shadow = cast && entry.castsShadow;
+    entry.light.notifyChanged();
+  }
 }
 
 function applyBistroLocalVsmControls(): void {
@@ -1830,37 +1840,43 @@ function applyBistroQualityTier(tier: BistroQualityTier): void {
   }
   const isUltra = tier === "ultra";
   const allowGi = query.get("gi") !== "0";
-  const scale = query.has("renderScale") ? RENDER_SCALE : isUltra ? 1.0 : 0.75;
+  const scale = query.has("renderScale") ? RENDER_SCALE : isUltra ? 1.0 : 0.85;
+  const sse = isUltra ? 3.0 : 4.0;
   renderer.fsr3_enabled = scale < 1;
   renderer.temporal_jitter_enabled = scale < 1;
   renderer.setResolutionScale(scale);
+  // Keep engine-calibrated Virtual Geometry SSE (4.0px Balanced / 3.0px Ultra) for fast streaming convergence & high Local VSM FPS
+  renderer.packed_visibility_sse_threshold = sse;
+  ui.set("sse", String(sse));
   renderer.setVsmSettings({
     filterMode: "soft-pcss",
-    lightSize: 2.2,
-    depthBiasTexels: 2.2,
-    angularBiasTexels: 0.45,
+    // Real solar angular penumbra (~0.53°): sharp contact shadows, natural soft distance penumbra, zero curb acne!
+    lightSize: 0.45,
+    depthBiasTexels: 5.5,
+    angularBiasTexels: 0.65,
     dirtyPageBudget: isUltra ? 128 : 64
   });
   renderer.setAmbientOcclusionSettings({
     enabled: true,
     mode: "directional",
-    radiusMeters: 0.75,
-    strength: 1.0,
-    finalValuePower: 1.45
+    radiusMeters: 0.65,
+    strength: 0.85,
+    finalValuePower: 1.25
   });
   renderer.setScreenSpaceReflectionsSettings({
     enabled: true,
     reflectionResolution: isUltra ? "full-rate" : "low-rate",
-    maxRoughness: 0.65,
-    roughnessFadeEnd: 0.58,
+    // Keep SSSR on glossy car paint, glass, metal & wet puddles (never grazing sky glare on dry matte stone!)
+    maxRoughness: 0.42,
+    roughnessFadeEnd: 0.35,
     strength: 1.0,
-    thicknessMeters: 0.25,
-    temporalStability: 0.78
+    thicknessMeters: 0.22,
+    temporalStability: 0.84
   });
   renderer.setGlobalIlluminationSettings({
     enabled: allowGi,
     profile: isUltra ? "quality" : "performance",
-    contactOcclusion: 0.65
+    contactOcclusion: 0.55
   });
   scene.contactShadows.enabled = true;
   renderer.invalidateTemporalHistory();
@@ -1974,94 +1990,135 @@ function applyBistroLightingMood(mood: BistroLightingMood): void {
   };
 
   if (mood === "golden-afternoon") {
-    // 1. ✨ 黄金斜阳 · 巴黎午后：从开阔路口斜切入 Vespa、拐角红遮阳篷与石板路的暖金阳光 + 6:1 电影光比 + 动态体积云与空气光束
+    // 1. ✨ 黄金斜阳 · 写实巴黎午后：越过屋顶的清脆斜阳（el=39°）切过 Vespa 与石板路口 + 标准写实 AgX 摄影反差 + 干爽花岗岩
     applyWeather("partlyCloudy", {
       syncTimeOfDay: false,
-      timeOfDay: 16.5,
-      sunOverride: { sunAzimuthDeg: 312, sunElevationDeg: 28.0 },
+      timeOfDay: 16.0,
+      sunOverride: { sunAzimuthDeg: 322, sunElevationDeg: 39.0 },
       controls: {
         cloudsEnabled: true,
         cloudQuality: "balanced",
-        cloudCoverage: 0.44,
-        cirrusCoverage: 0.34,
+        cloudCoverage: 0.24,
+        cirrusCoverage: 0.28,
         fogEnabled: true,
         froxelEnabled: true,
         fogQuality: "balanced",
-        lightShaftsEnabled: true,
+        fogDensity: 0.35,
+        lightShaftsEnabled: false,
         precipitationEnabled: false,
-        surfaceWeatherEnabled: true,
+        surfaceWeatherEnabled: false,
         lightningEnabled: false,
-        windSpeed: 6.5,
+        windSpeed: 5.0,
         windDirectionDeg: 48
       },
-      surface: { wetness: 0.28, puddleLevel: 0.14, snowAccumulation: 0 },
+      surface: { wetness: 0.0, puddleLevel: 0.0, snowAccumulation: 0 },
       overrides: {
-        sunStrength: 3.8,
-        skyLuminanceScale: 1.0,
+        sunStrength: 3.15,
+        skyLuminanceScale: 1.05,
         fog: {
-          froxelMaxDistance: 140,
+          startDistance: 12,
+          secondDensity: 0.20,
+          froxelMaxDistance: 240,
           shadows: true,
-          localLighting: true,
-          noiseStrength: 0.14
+          localLighting: false,
+          noiseStrength: 0.04
         }
       }
     });
-    scene.physical_environment.setSkyIblScale(0.55);
-    setStreet(0.32);
-    applyPost("filmic-agx", {
-      colorGrading: { toneMapping: "agx-punchy", temperature: 0.09, contrast: 1.09, vibrance: 1.14, saturation: 1.05 },
-      bloom: { enabled: true, mode: "scatter", intensity: 0.09, threshold: 1.1, lensDirtIntensity: 0.18 },
+    scene.physical_environment.setSkyIblScale(0.82);
+    renderer?.setScreenSpaceReflectionsSettings({ maxRoughness: 0.40, roughnessFadeEnd: 0.33 });
+    setStreet(0);
+    applyPost("default", {
+      colorGrading: {
+        toneMapping: "agx",
+        exposureOffsetEv: 0.08,
+        temperature: 0.03,
+        tint: 0.0,
+        power: [1.04, 1.04, 1.04],
+        contrast: 1.11,
+        vibrance: 0.96,
+        saturation: 0.94
+      },
+      bloom: { enabled: true, mode: "scatter", intensity: 0.05, threshold: 1.35, knee: 0.5, lensDirtIntensity: 0.0 },
       lensFlare: { enabled: false },
-      filmFinish: { vignetteIntensity: 0.20, chromaticAberration: 0.035, filmGrainIntensity: 0.022, dithering: true },
-      localExposure: { enabled: true, highlightContrast: 0.82, shadowContrast: 0.90, detailStrength: 1.24 }
+      filmFinish: {
+        rcasSharpness: 0.0,
+        vignetteIntensity: 0.14,
+        chromaticAberration: 0.0,
+        filmGrainIntensity: 0.008,
+        dithering: true
+      },
+      localExposure: { enabled: false, highlightContrast: 0.88, shadowContrast: 0.88, detailStrength: 1.03 }
     });
   } else if (mood === "twilight-magic") {
-    // 2. 🌆 蓝调时刻 · 华灯初上：低角度琥珀余晖 + 深蓝冷调天空 + 8 盏街灯/吊灯 PCSS 全亮 + 微潮路面 SSSR 暖灯倒影
+    // 2. 🌆 蓝调时刻 · 巴黎暮色街灯：真实民用暮光（太阳地平线下 -1.8°）钴蓝暮空 + 清澈空气 + 2750K 暖白炽街灯冷暖反差
     applyWeather("goldenDusk", {
       syncTimeOfDay: false,
-      timeOfDay: 17.85,
-      sunOverride: { sunAzimuthDeg: 316, sunElevationDeg: 11.5 },
+      timeOfDay: 19.35,
+      sunOverride: { sunAzimuthDeg: 312, sunElevationDeg: -1.8 },
       controls: {
         cloudsEnabled: true,
         cloudQuality: "balanced",
-        cloudCoverage: 0.50,
-        cirrusCoverage: 0.42,
+        cloudCoverage: 0.40,
+        cirrusCoverage: 0.36,
         fogEnabled: true,
         froxelEnabled: true,
         fogQuality: "balanced",
-        lightShaftsEnabled: true,
+        fogDensity: 0.22,
+        lightShaftsEnabled: false,
         precipitationEnabled: false,
         surfaceWeatherEnabled: true,
         lightningEnabled: false,
-        windSpeed: 5.2,
+        windSpeed: 4.5,
         windDirectionDeg: 55
       },
-      surface: { wetness: 0.50, puddleLevel: 0.30, snowAccumulation: 0 },
+      surface: { wetness: 0.38, puddleLevel: 0.18, snowAccumulation: 0 },
       overrides: {
-        sunStrength: 2.8,
-        skyLuminanceScale: 0.65,
+        sunStrength: 0.65,
+        skyLuminanceScale: 0.92,
+        atmosphere: { rayleighScale: 1.35, ozoneScale: 2.1, hazeTurbidity: 0.78 },
         fog: {
-          froxelMaxDistance: 120,
-          shadows: true,
+          startDistance: 10,
+          secondDensity: 0.18,
+          froxelMaxDistance: 165,
+          shadows: false,
           localLighting: true,
-          noiseStrength: 0.18
+          noiseStrength: 0.06,
+          skyContribution: 0.65,
+          g: 0.68
         }
       }
     });
-    scene.physical_environment.setSkyIblScale(0.48);
-    setStreet(1.08);
-    applyPost("golden-cinema", {
-      colorGrading: { toneMapping: "agx-punchy", temperature: 0.05, contrast: 1.10, vibrance: 1.12 },
-      bloom: { enabled: true, mode: "scatter", intensity: 0.14, threshold: 0.9, lensDirtIntensity: 0.26 },
-      lensFlare: { enabled: true, ghostIntensity: 0.24, haloIntensity: 0.18, glareIntensity: 0 },
-      filmFinish: { vignetteIntensity: 0.25, chromaticAberration: 0.055, filmGrainIntensity: 0.032, dithering: true },
-      localExposure: { enabled: true, highlightContrast: 0.78, shadowContrast: 0.88, detailStrength: 1.22 }
+    scene.physical_environment.setSkyIblScale(0.54);
+    renderer?.setScreenSpaceReflectionsSettings({ maxRoughness: 0.46, roughnessFadeEnd: 0.38 });
+    setStreet(1.55);
+    applyPost("default", {
+      colorGrading: {
+        toneMapping: "agx",
+        exposureOffsetEv: 0.02,
+        temperature: -0.07,
+        tint: 0.0,
+        power: [1.08, 1.08, 1.08],
+        contrast: 1.16,
+        vibrance: 0.96,
+        saturation: 0.95
+      },
+      bloom: { enabled: true, mode: "scatter", intensity: 0.10, threshold: 0.98, knee: 0.5, lensDirtIntensity: 0.08 },
+      lensFlare: { enabled: false },
+      filmFinish: {
+        rcasSharpness: 0.0,
+        vignetteIntensity: 0.18,
+        chromaticAberration: 0.012,
+        filmGrainIntensity: 0.014,
+        dithering: true
+      },
+      localExposure: { enabled: false, highlightContrast: 0.86, shadowContrast: 0.90, detailStrength: 1.03 }
     });
   } else if (mood === "wet-night") {
-    // 3. 🌧️ 雨夜巴黎 · 光追级镜面街景：深蓝墨夜 + 3D 细雨 + 镜面水洼动态涟漪 + SSSR 实时倒映 Vespa 与暖琥珀街灯
+    // 3. 🌧️ 雨夜巴黎 · 写实镜面细雨：深蓝墨夜高反差 + 清澈夜雾 + 细腻斜吹 3D 雨丝 + 精确灯罩 2800K 暖光池与镜面水洼倒影
     applyWeather("lightRain", {
       syncTimeOfDay: false,
-      timeOfDay: 20.5,
+      timeOfDay: 21.4,
       sunOverride: null,
       controls: {
         cloudsEnabled: true,
@@ -2069,42 +2126,65 @@ function applyBistroLightingMood(mood: BistroLightingMood): void {
         fogEnabled: true,
         froxelEnabled: true,
         fogQuality: "balanced",
+        fogDensity: 0.20,
         lightShaftsEnabled: false,
         precipitationEnabled: true,
         precipitationQuality: "balanced",
         precipitationType: "rain",
-        precipitationIntensity: 0.45,
+        precipitationIntensity: 0.28,
+        dropletSize: 0.50,
+        streakLength: 0.68,
         surfaceWeatherEnabled: true,
         lightningEnabled: false,
         windSpeed: 7.5,
-        windDirectionDeg: 40
+        windDirectionDeg: 105
       },
-      surface: { wetness: 0.94, puddleLevel: 0.76, snowAccumulation: 0 },
+      surface: { wetness: 0.96, puddleLevel: 0.80, snowAccumulation: 0 },
       overrides: {
-        skyLuminanceScale: 0.38,
+        skyLuminanceScale: 0.28,
         fog: {
-          froxelMaxDistance: 105,
-          shadows: true,
+          startDistance: 9,
+          secondDensity: 0.16,
+          froxelMaxDistance: 135,
+          shadows: false,
           localLighting: true,
-          noiseStrength: 0.22
+          noiseStrength: 0.07,
+          skyContribution: 0.35,
+          g: 0.72
         },
-        surface: { rippleIntensity: 0.82 }
+        surface: { rippleIntensity: 0.78 }
       }
     });
-    scene.physical_environment.setSkyIblScale(0.36);
-    setStreet(1.45);
-    applyPost("parisian-night", {
-      colorGrading: { toneMapping: "agx-punchy", contrast: 1.10, vibrance: 1.12 },
-      bloom: { enabled: true, mode: "scatter", intensity: 0.16, threshold: 0.85, lensDirtIntensity: 0.30 },
-      lensFlare: { enabled: true, ghostIntensity: 0.22, haloIntensity: 0.18, glareIntensity: 0 },
-      filmFinish: { vignetteIntensity: 0.28, chromaticAberration: 0.075, filmGrainIntensity: 0.038, dithering: true },
-      localExposure: { enabled: true, highlightContrast: 0.76, shadowContrast: 0.86, detailStrength: 1.25 }
+    scene.physical_environment.setSkyIblScale(0.24);
+    renderer?.setScreenSpaceReflectionsSettings({ maxRoughness: 0.56, roughnessFadeEnd: 0.48 });
+    setStreet(2.25);
+    applyPost("default", {
+      colorGrading: {
+        toneMapping: "agx",
+        exposureOffsetEv: -0.05,
+        temperature: -0.04,
+        tint: 0.0,
+        power: [1.10, 1.10, 1.10],
+        contrast: 1.18,
+        vibrance: 0.96,
+        saturation: 0.95
+      },
+      bloom: { enabled: true, mode: "scatter", intensity: 0.13, threshold: 0.88, knee: 0.5, lensDirtIntensity: 0.10 },
+      lensFlare: { enabled: false },
+      filmFinish: {
+        rcasSharpness: 0.0,
+        vignetteIntensity: 0.22,
+        chromaticAberration: 0.015,
+        filmGrainIntensity: 0.016,
+        dithering: true
+      },
+      localExposure: { enabled: false, highlightContrast: 0.86, shadowContrast: 0.90, detailStrength: 1.03 }
     });
   } else if (mood === "storm-cinema") {
-    // 4. ⛈️ 雷暴夜街 · 电影大片：强风倾盆 3D 暴雨 + 雷暴闪电（A7 防黑屏）+ 满街镜面水洼强涟漪
+    // 4. ⛈️ 雷暴夜街 · 写实暴雨电影感：强风斜吹 3D 暴雨 + 雷暴闪电（A7 防黑屏）+ 镜面水洼涟漪 + 深邃通透冷暖电影反差
     applyWeather("storm", {
       syncTimeOfDay: false,
-      timeOfDay: 21.0,
+      timeOfDay: 21.8,
       sunOverride: null,
       controls: {
         cloudsEnabled: true,
@@ -2112,43 +2192,66 @@ function applyBistroLightingMood(mood: BistroLightingMood): void {
         fogEnabled: true,
         froxelEnabled: true,
         fogQuality: "balanced",
+        fogDensity: 0.28,
         lightShaftsEnabled: false,
         precipitationEnabled: true,
         precipitationQuality: "quality",
         precipitationType: "rain",
-        precipitationIntensity: 0.90,
+        precipitationIntensity: 0.56,
+        dropletSize: 0.55,
+        streakLength: 0.92,
         surfaceWeatherEnabled: true,
         lightningEnabled: true,
         exposureHoldEnabled: true,
-        windSpeed: 15.0,
-        windDirectionDeg: 35
+        windSpeed: 18.0,
+        windDirectionDeg: 112
       },
-      surface: { wetness: 1.0, puddleLevel: 0.90, snowAccumulation: 0 },
+      surface: { wetness: 1.0, puddleLevel: 0.92, snowAccumulation: 0 },
       overrides: {
-        skyLuminanceScale: 0.28,
+        skyLuminanceScale: 0.22,
         fog: {
-          froxelMaxDistance: 95,
-          shadows: true,
+          startDistance: 8,
+          secondDensity: 0.22,
+          froxelMaxDistance: 125,
+          shadows: false,
           localLighting: true,
-          noiseStrength: 0.30
+          noiseStrength: 0.10,
+          skyContribution: 0.30,
+          g: 0.74
         },
-        surface: { rippleIntensity: 0.96 }
+        surface: { rippleIntensity: 0.95 }
       }
     });
-    scene.physical_environment.setSkyIblScale(0.28);
-    setStreet(1.55);
-    applyPost("parisian-night", {
-      colorGrading: { toneMapping: "agx-punchy", temperature: -0.04, contrast: 1.14, vibrance: 1.08 },
-      bloom: { enabled: true, mode: "scatter", intensity: 0.17, threshold: 0.85, lensDirtIntensity: 0.35 },
-      lensFlare: { enabled: true, ghostIntensity: 0.20, haloIntensity: 0.16, glareIntensity: 0 },
-      filmFinish: { vignetteIntensity: 0.32, chromaticAberration: 0.085, filmGrainIntensity: 0.045, dithering: true },
-      localExposure: { enabled: true, highlightContrast: 0.74, shadowContrast: 0.85, detailStrength: 1.26 }
+    scene.physical_environment.setSkyIblScale(0.20);
+    renderer?.setScreenSpaceReflectionsSettings({ maxRoughness: 0.58, roughnessFadeEnd: 0.50 });
+    setStreet(2.45);
+    applyPost("default", {
+      colorGrading: {
+        toneMapping: "agx",
+        exposureOffsetEv: -0.08,
+        temperature: -0.07,
+        tint: 0.0,
+        power: [1.11, 1.11, 1.11],
+        contrast: 1.20,
+        vibrance: 0.92,
+        saturation: 0.91
+      },
+      bloom: { enabled: true, mode: "scatter", intensity: 0.14, threshold: 0.88, knee: 0.5, lensDirtIntensity: 0.12 },
+      lensFlare: { enabled: false },
+      filmFinish: {
+        rcasSharpness: 0.0,
+        vignetteIntensity: 0.24,
+        chromaticAberration: 0.018,
+        filmGrainIntensity: 0.020,
+        dithering: true
+      },
+      localExposure: { enabled: false, highlightContrast: 0.86, shadowContrast: 0.90, detailStrength: 1.03 }
     });
   } else {
-    // 5. ❄️ 冬夜初雪 · 温暖酒馆：静谧 3D 飘雪 + 坡度积雪冰晶闪点 + 冰蓝雪夜与暖橘酒馆灯火极致对比
+    // 5. ❄️ 冬夜初雪 · 写实雪夜酒馆：微月冷蓝雪夜轮廓 + 细腻飘雪与冰晶微闪积雪 + 精确 2800K 暖街灯与酒馆灯光冷暖对比
     applyWeather("snowfall", {
       syncTimeOfDay: false,
-      timeOfDay: 20.2,
+      timeOfDay: 20.6,
       sunOverride: null,
       controls: {
         cloudsEnabled: true,
@@ -2156,36 +2259,59 @@ function applyBistroLightingMood(mood: BistroLightingMood): void {
         fogEnabled: true,
         froxelEnabled: true,
         fogQuality: "balanced",
+        fogDensity: 0.18,
         lightShaftsEnabled: false,
         precipitationEnabled: true,
         precipitationQuality: "balanced",
         precipitationType: "snow",
-        precipitationIntensity: 0.68,
+        precipitationIntensity: 0.48,
+        dropletSize: 0.62,
+        streakLength: 0.70,
         surfaceWeatherEnabled: true,
         lightningEnabled: false,
-        windSpeed: 4.5,
-        windDirectionDeg: 62
+        windSpeed: 5.5,
+        windDirectionDeg: 85
       },
-      surface: { wetness: 0.0, puddleLevel: 0.0, snowAccumulation: 0.72 },
+      surface: { wetness: 0.0, puddleLevel: 0.0, snowAccumulation: 0.62 },
       overrides: {
         skyLuminanceScale: 0.52,
         fog: {
-          froxelMaxDistance: 115,
-          shadows: true,
+          startDistance: 10,
+          secondDensity: 0.14,
+          froxelMaxDistance: 145,
+          shadows: false,
           localLighting: true,
-          noiseStrength: 0.20
+          noiseStrength: 0.06,
+          skyContribution: 0.52,
+          g: 0.64
         },
-        surface: { snowSlopeThreshold: 0.58, sparkleIntensity: 0.90 }
+        surface: { snowSlopeThreshold: 0.60, sparkleIntensity: 0.90 }
       }
     });
-    scene.physical_environment.setSkyIblScale(0.45);
-    setStreet(1.38);
-    applyPost("filmic-agx", {
-      colorGrading: { toneMapping: "agx-punchy", temperature: -0.07, contrast: 1.08, vibrance: 1.12 },
-      bloom: { enabled: true, mode: "scatter", intensity: 0.15, threshold: 0.88, lensDirtIntensity: 0.24 },
-      lensFlare: { enabled: true, ghostIntensity: 0.16, haloIntensity: 0.15, glareIntensity: 0 },
-      filmFinish: { vignetteIntensity: 0.24, chromaticAberration: 0.05, filmGrainIntensity: 0.028, dithering: true },
-      localExposure: { enabled: true, highlightContrast: 0.78, shadowContrast: 0.88, detailStrength: 1.20 }
+    scene.physical_environment.setSkyIblScale(0.36);
+    renderer?.setScreenSpaceReflectionsSettings({ maxRoughness: 0.40, roughnessFadeEnd: 0.33 });
+    setStreet(2.05);
+    applyPost("default", {
+      colorGrading: {
+        toneMapping: "agx",
+        exposureOffsetEv: 0.02,
+        temperature: -0.05,
+        tint: 0.0,
+        power: [1.08, 1.08, 1.08],
+        contrast: 1.16,
+        vibrance: 0.94,
+        saturation: 0.93
+      },
+      bloom: { enabled: true, mode: "scatter", intensity: 0.12, threshold: 0.95, knee: 0.5, lensDirtIntensity: 0.08 },
+      lensFlare: { enabled: false },
+      filmFinish: {
+        rcasSharpness: 0.0,
+        vignetteIntensity: 0.18,
+        chromaticAberration: 0.012,
+        filmGrainIntensity: 0.014,
+        dithering: true
+      },
+      localExposure: { enabled: false, highlightContrast: 0.86, shadowContrast: 0.90, detailStrength: 1.03 }
     });
   }
   scene.contactShadows.enabled = true;

@@ -42,12 +42,15 @@ export interface WeatherPanelController {
         precipitationQuality: PrecipitationQuality;
         precipitationType: PrecipitationType;
         precipitationIntensity: number;
+        dropletSize: number;
+        streakLength: number;
         surfaceWeatherEnabled: boolean;
         lightningEnabled: boolean;
         exposureHoldEnabled: boolean;
         cloudCoverage: number;
         cloudType: number;
         cirrusCoverage: number;
+        fogDensity: number;
         windSpeed: number;
         windDirectionDeg: number;
         hazeTurbidity: number;
