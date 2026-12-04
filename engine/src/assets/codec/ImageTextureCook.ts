@@ -612,23 +612,138 @@ function extractVirtualRegionRgba(
     }
     return out;
   }
+  const state = new Uint8Array(outWidth * outHeight);
   for (let m = tailFirst; m < inputs.length; m++) {
     const mip = inputs[m]!;
     const [ox, oy] = IMAGE_TAIL_ORIGINS[m - tailFirst]!;
     const pw = Math.ceil((mip.width + 16) / 4) * 4;
     const ph = Math.ceil((mip.height + 16) / 4) * 4;
     for (let dy = 0; dy < ph; dy++) {
+      const py = oy + dy;
+      if (py < 0 || py >= outHeight) {
+        continue;
+      }
       for (let dx = 0; dx < pw; dx++) {
-        sampleInto(
-          mip,
-          dx - IMAGE_PAGE_GUTTER,
-          dy - IMAGE_PAGE_GUTTER,
-          ((oy + dy) * outWidth + (ox + dx)) * 4
-        );
+        const px = ox + dx;
+        if (px < 0 || px >= outWidth) {
+          continue;
+        }
+        const pixelIndex = py * outWidth + px;
+        sampleInto(mip, dx - IMAGE_PAGE_GUTTER, dy - IMAGE_PAGE_GUTTER, pixelIndex * 4);
+        state[pixelIndex] = 2;
       }
     }
   }
+  dilateTailPadding(out, state, outWidth, outHeight);
   return out;
+}
+
+/**
+ * Fill unoccupied inter-mip padding texels in a packed VT tail using isotropic 8-connected
+ * wave dilation from occupied mip borders, preventing lossy AVIF/WebP DCT blocks from
+ * ringing (0, 0, 0, 0) cliffs into coarse normal-xy or albedo/scalar mips.
+ */
+function dilateTailPadding(
+  rgba: Uint8Array,
+  state: Uint8Array,
+  width: number,
+  height: number
+): void {
+  const total = width * height;
+  let wave = new Int32Array(total);
+  let nextWave = new Int32Array(total);
+  let waveLen = 0;
+  for (let y = 0; y < height; y++) {
+    const y0 = y > 0 ? y - 1 : 0;
+    const y1 = y + 1 < height ? y + 1 : height - 1;
+    const row = y * width;
+    for (let x = 0; x < width; x++) {
+      const idx = row + x;
+      if (state[idx] !== 0) {
+        continue;
+      }
+      const x0 = x > 0 ? x - 1 : 0;
+      const x1 = x + 1 < width ? x + 1 : width - 1;
+      let touchesFilled = false;
+      for (let ny = y0; ny <= y1 && !touchesFilled; ny++) {
+        const nRow = ny * width;
+        for (let nx = x0; nx <= x1; nx++) {
+          if (state[nRow + nx] === 2) {
+            touchesFilled = true;
+            break;
+          }
+        }
+      }
+      if (touchesFilled) {
+        state[idx] = 1;
+        wave[waveLen++] = idx;
+      }
+    }
+  }
+  while (waveLen > 0) {
+    for (let i = 0; i < waveLen; i++) {
+      const idx = wave[i]!;
+      const x = idx % width;
+      const y = (idx - x) / width;
+      const y0 = y > 0 ? y - 1 : 0;
+      const y1 = y + 1 < height ? y + 1 : height - 1;
+      const x0 = x > 0 ? x - 1 : 0;
+      const x1 = x + 1 < width ? x + 1 : width - 1;
+      let r = 0;
+      let g = 0;
+      let b = 0;
+      let a = 0;
+      let count = 0;
+      for (let ny = y0; ny <= y1; ny++) {
+        const nRow = ny * width;
+        for (let nx = x0; nx <= x1; nx++) {
+          const nIdx = nRow + nx;
+          if (state[nIdx] === 2) {
+            const off = nIdx * 4;
+            r += rgba[off]!;
+            g += rgba[off + 1]!;
+            b += rgba[off + 2]!;
+            a += rgba[off + 3]!;
+            count++;
+          }
+        }
+      }
+      if (count > 0) {
+        const outOff = idx * 4;
+        rgba[outOff] = Math.round(r / count);
+        rgba[outOff + 1] = Math.round(g / count);
+        rgba[outOff + 2] = Math.round(b / count);
+        rgba[outOff + 3] = Math.round(a / count);
+      }
+    }
+    let nextLen = 0;
+    for (let i = 0; i < waveLen; i++) {
+      state[wave[i]!] = 2;
+    }
+    for (let i = 0; i < waveLen; i++) {
+      const idx = wave[i]!;
+      const x = idx % width;
+      const y = (idx - x) / width;
+      const y0 = y > 0 ? y - 1 : 0;
+      const y1 = y + 1 < height ? y + 1 : height - 1;
+      const x0 = x > 0 ? x - 1 : 0;
+      const x1 = x + 1 < width ? x + 1 : width - 1;
+      for (let ny = y0; ny <= y1; ny++) {
+        const nRow = ny * width;
+        for (let nx = x0; nx <= x1; nx++) {
+          const nIdx = nRow + nx;
+          if (state[nIdx] === 0) {
+            state[nIdx] = 1;
+            nextWave[nextLen++] = nIdx;
+          }
+        }
+      }
+    }
+    const swap = wave;
+    wave = nextWave;
+    nextWave = swap;
+    waveLen = nextLen;
+  }
 }
 
 function canonicalize(

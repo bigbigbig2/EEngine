@@ -219,7 +219,7 @@ export class ImageTextureTranscoder {
     const mipProfile =
       options.mipProfile ??
       (/Firefox\//.test(globalThis.navigator?.userAgent ?? "") ? "fragment" : "compute");
-    const bc7Quality: ImageBc7Quality = options.bc7Quality ?? "full";
+    const bc7Quality: ImageBc7Quality = options.bc7Quality ?? "fast";
 
     const bc7BindGroupLayout = device.createBindGroupLayout({
       label: "DirectXTex BC7 bind group layout",
@@ -358,7 +358,9 @@ export class ImageTextureTranscoder {
     } else {
       jobs.add(this.#bc7Try456);
       jobs.add(this.#bc7Try137);
-      jobs.add(this.#bc7Try02);
+      if (this.#bc7Quality === "full") {
+        jobs.add(this.#bc7Try02);
+      }
       jobs.add(this.#bc7Encode);
     }
   }
@@ -544,9 +546,7 @@ export class ImageTextureTranscoder {
     const isBc7 = target === "bc7-rgb" || target === "bc7-rgba";
     const paramsPerRegion = isBc7 ? 5 : 1;
     const totalUniformSlots = 1 + regions.length * paramsPerRegion;
-    const totalBlockBytes = levels.at(-1)!.offset + levels.at(-1)!.bytes;
-    const maxRegionBlocks = levels.reduce((max, l) => Math.max(max, l.blocksX * l.blocksY), 1);
-    const key = `reg/${item.width}/${item.height}/${target}/${totalBlockBytes}/${maxRegionBlocks}/${totalUniformSlots}`;
+    const key = `reg/${item.width}/${item.height}/${isBc7 ? "bc7" : "bc45"}`;
     const slot = this.#acquireSlot(
       key,
       item.width,
@@ -554,7 +554,8 @@ export class ImageTextureTranscoder {
       levels,
       totalUniformSlots,
       isBc7,
-      true
+      true,
+      paramsPerRegion
     );
     if (!slot) {
       return "needs-drain";
@@ -569,7 +570,8 @@ export class ImageTextureTranscoder {
       lease.close();
 
       const stride = Math.max(256, this.#device.limits.minUniformBufferOffsetAlignment);
-      const paramBuffer = new ArrayBuffer(slot.params.size);
+      const activeParamBytes = totalUniformSlots * stride;
+      const paramBuffer = new ArrayBuffer(activeParamBytes);
       const view = new DataView(paramBuffer);
       for (let channel = 0; channel < 4; channel++) {
         view.setInt32(channel * 4, plane.constants[channel] ?? -1, true);
@@ -1001,22 +1003,67 @@ export class ImageTextureTranscoder {
     levels: readonly Level[],
     totalUniformSlots: number,
     isBc7: boolean,
-    singleSourceTexture = false
+    singleSourceTexture = false,
+    paramsPerRegion = 1
   ): InputSlot | null {
-    const existing = this.#slots.find((candidate) => !candidate.busy && candidate.key === key);
-    if (existing) {
-      return existing;
+    const stride = Math.max(256, this.#device.limits.minUniformBufferOffsetAlignment);
+    const requiredUniformBytes = stride * totalUniformSlots;
+    const last = levels.at(-1)!;
+    const requiredOutputBlockBytes = last.offset + last.bytes;
+    const maxBlocks = levels.reduce((max, level) => Math.max(max, level.blocksX * level.blocksY), 1);
+    const bc7ScratchOneBytes = isBc7 ? Math.max(256, Math.ceil((maxBlocks * 16) / 256) * 256) : 0;
+
+    if (singleSourceTexture) {
+      let undersized: InputSlot | undefined;
+      for (const candidate of this.#slots) {
+        if (candidate.busy || candidate.key !== key) {
+          continue;
+        }
+        const fits =
+          candidate.blocks.size >= requiredOutputBlockBytes &&
+          candidate.params.size >= requiredUniformBytes &&
+          (!isBc7 || (candidate.bc7ScratchA !== null && candidate.bc7ScratchA.size >= bc7ScratchOneBytes));
+        if (fits) {
+          return candidate;
+        }
+        undersized ??= candidate;
+      }
+      if (undersized) {
+        this.#retire(undersized);
+      }
+    } else {
+      const existing = this.#slots.find((candidate) => !candidate.busy && candidate.key === key);
+      if (existing) {
+        return existing;
+      }
     }
+
     const mipTextureBytes = singleSourceTexture
       ? baseWidth * baseHeight
       : levels.reduce((sum, level) => sum + level.width * level.height, 0);
     const rgbaBytes = 4 * (baseWidth * baseHeight + mipTextureBytes);
-    const stride = Math.max(256, this.#device.limits.minUniformBufferOffsetAlignment);
-    const uniformBytes = stride * totalUniformSlots;
-    const last = levels.at(-1)!;
-    const outputBlockBytes = last.offset + last.bytes;
-    const maxBlocks = levels.reduce((max, level) => Math.max(max, level.blocksX * level.blocksY), 1);
-    const bc7ScratchOneBytes = isBc7 ? Math.max(256, Math.ceil((maxBlocks * 16) / 256) * 256) : 0;
+
+    let outputBlockBytes = requiredOutputBlockBytes;
+    let uniformBytes = requiredUniformBytes;
+    if (singleSourceTexture && (baseWidth > 144 || baseHeight > 144)) {
+      const storageAlign = this.#device.limits.minStorageBufferOffsetAlignment;
+      const maxRegionAlignedBytes = levels.reduce(
+        (max, level) => Math.max(max, Math.ceil(level.bytes / storageAlign) * storageAlign),
+        0
+      );
+      const capRegions = Math.min(64, Math.max(16, levels.length));
+      const bucketOutputBytes = Math.max(requiredOutputBlockBytes, maxRegionAlignedBytes * capRegions);
+      const bucketUniformBytes = Math.max(requiredUniformBytes, stride * (1 + capRegions * paramsPerRegion));
+      const bucketScratchBytes = bucketOutputBytes + bc7ScratchOneBytes * 2 + bucketUniformBytes;
+      if (
+        bucketScratchBytes <= this.#blockLimit &&
+        bucketOutputBytes <= this.#device.limits.maxBufferSize
+      ) {
+        outputBlockBytes = bucketOutputBytes;
+        uniformBytes = bucketUniformBytes;
+      }
+    }
+
     const totalScratchBytes = outputBlockBytes + bc7ScratchOneBytes * 2 + uniformBytes;
 
     if (

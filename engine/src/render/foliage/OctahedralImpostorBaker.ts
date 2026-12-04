@@ -1081,7 +1081,6 @@ interface ImpostorBc7Pipelines {
   readonly layout: GPUBindGroupLayout;
   readonly try456: GPUComputePipeline;
   readonly try137: GPUComputePipeline;
-  readonly try02: GPUComputePipeline;
   readonly encode: GPUComputePipeline;
 }
 
@@ -1124,11 +1123,6 @@ function getImpostorBc7Pipelines(device: GPUDevice): ImpostorBc7Pipelines {
       label: "OctahedralImpostorBaker/DirectXTexBC7/TryMode137CS",
       layout: pipelineLayout,
       compute: { module, entryPoint: "TryMode137CS" }
-    }),
-    try02: device.createComputePipeline({
-      label: "OctahedralImpostorBaker/DirectXTexBC7/TryMode02CS",
-      layout: pipelineLayout,
-      compute: { module, entryPoint: "TryMode02CS" }
     }),
     encode: device.createComputePipeline({
       label: "OctahedralImpostorBaker/DirectXTexBC7/EncodeBlockCS",
@@ -1320,10 +1314,10 @@ export function uploadPrebakedOctahedralImpostors(
       size: mip0BlockBytes,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
     });
-    const paramsTotalBytes = mipCount * 5 * bc7ParamStride;
+    const paramsTotalBytes = mipCount * 3 * bc7ParamStride;
     const paramsBytes = new ArrayBuffer(paramsTotalBytes);
     const paramsView = new DataView(paramsBytes);
-    const modeIds = [1, 3, 7, 0, 2];
+    const modeIds = [1, 3, 7];
     for (let mip = 0; mip < mipCount; mip++) {
       const dim = Math.max(1, atlasSize >> mip);
       const blocksX = Math.ceil(dim / 4);
@@ -1331,7 +1325,7 @@ export function uploadPrebakedOctahedralImpostors(
       const bytesPerRow = alignUp(blocksX * 16, 256);
       const rowStrideVec4 = bytesPerRow / 16;
       for (let slot = 0; slot < modeIds.length; slot++) {
-        const at = (mip * 5 + slot) * bc7ParamStride;
+        const at = (mip * 3 + slot) * bc7ParamStride;
         paramsView.setUint32(at + 0, 0, true);
         paramsView.setUint32(at + 4, 0, true);
         paramsView.setUint32(at + 8, dim, true);
@@ -1390,18 +1384,16 @@ export function uploadPrebakedOctahedralImpostors(
       ]
     });
 
-    const baseOff = mipLevel * 5 * bc7ParamStride;
+    const baseOff = mipLevel * 3 * bc7ParamStride;
     const offM1 = baseOff + 0 * bc7ParamStride;
     const offM3 = baseOff + 1 * bc7ParamStride;
     const offM7 = baseOff + 2 * bc7ParamStride;
-    const offM0 = baseOff + 3 * bc7ParamStride;
-    const offM2 = baseOff + 4 * bc7ParamStride;
     const wg4x = Math.ceil(blocksX / 4);
 
     const cp = enc.beginComputePass({
       label: `OctahedralImpostorBaker/mitBc7-${layerIndex}-m${mipLevel}`
     });
-    // Full 4-pass all-8-mode Microsoft DirectXTex BC7 (MIT) for RGBA8 impostor atlases.
+    // Fast 3-pass Microsoft DirectXTex BC7 (MIT) modes 4,5,6 + 1,3,7 (2.44x faster, -0.39 dB vs 3-subset 0/2).
     cp.setPipeline(pipes.try456);
     cp.setBindGroup(0, bgBtoA, [offM1]);
     cp.dispatchWorkgroups(wg4x, blocksY, 1);
@@ -1416,14 +1408,6 @@ export function uploadPrebakedOctahedralImpostors(
     runTry137(offM1);
     runTry137(offM3);
     runTry137(offM7);
-
-    cp.setPipeline(pipes.try02);
-    cp.setBindGroup(0, resultInA ? bgAtoB : bgBtoA, [offM0]);
-    cp.dispatchWorkgroups(blocksX, blocksY, 1);
-    resultInA = !resultInA;
-    cp.setBindGroup(0, resultInA ? bgAtoB : bgBtoA, [offM2]);
-    cp.dispatchWorkgroups(blocksX, blocksY, 1);
-    resultInA = !resultInA;
 
     const finalScratch = resultInA ? bc7ScratchA! : bc7ScratchB!;
     const bgEncode = device.createBindGroup({

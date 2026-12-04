@@ -417,7 +417,7 @@ MeshSdfAssetV1 BuildMeshSdfAssetV1(
         return true;
     };
 
-    // Fast O(1) power-of-two jump for large assets (UE5 Lumen adaptive resolution cap <= 48 brixels/axis).
+    // Fast O(1) power-of-two jump for large assets (UE5 Lumen adaptive resolution cap <= 96 brixels/axis).
     // Standard 1 m assets stay <= 10 brixels and keep `brixelSize` bit-exact.
     float effectiveBrixel = brixelSize;
     for (;;) {
