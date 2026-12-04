@@ -9,6 +9,10 @@ const abi = await import("../../.test-dist/gpu/GpuLocalVsmAbi.js");
 const finalPixel = await import("../../.test-dist/gpu/FinalPixelAbi.js");
 const directorMod = await import("../../.test-dist/render/vsm/LocalVsmDirector.js");
 const vsmSettingsMod = await import("../../.test-dist/render/vsm/VsmSettings.js");
+const vsmGenerationMod = await import("../../.test-dist/render/vsm/VsmGeneration.js");
+const vsmAllocateMod = await import("../../.test-dist/render/vsm/VsmAllocatePagesPass.js");
+const vsmProjectionMod = await import("../../.test-dist/render/vsm/VsmProjection.js");
+const vsmProjectionAbi = await import("../../.test-dist/gpu/GpuVsmProjectionAbi.js");
 const nativeSurfaceMod = await import("../../.test-dist/shaders/native/native_surface.js");
 const { PointLight } = await import("../../.test-dist/light/PointLight.js");
 const { SpotLight } = await import("../../.test-dist/light/SpotLight.js");
@@ -241,4 +245,87 @@ test("VsmSettings validates local shadow fields and NativeSurface layout obeys s
   assert.equal(withLocal[1].some((e) => e.binding === 10 && e.texture?.sampleType === "depth"), true);
   const totalSampled = withLocal.reduce((acc, g) => acc + g.filter((e) => e.texture !== undefined).length, 0);
   assert.ok(totalSampled <= 16, `VT + Local VSM sampled textures ${totalSampled} must fit within 16 Core`);
+});
+
+test("Sun VSM partitionEpoch transitions bump projectionEpoch atomically across allocation and projection", () => {
+  const gen = new vsmGenerationMod.VsmGeneration();
+  const sceneObj = {};
+  const baseInput = {
+    deviceEpoch: 1,
+    partitionEpoch: 0,
+    scene: sceneObj,
+    sceneRevision: 1,
+    casterRevision: 1,
+    sunDirection: [0.3, 0.8, 0.5],
+    cameraCut: false,
+    clipOriginExtent: [[0, 0, 16, 1]],
+    width: 1280,
+    height: 720
+  };
+  const s1 = gen.prepare(baseInput);
+  gen.commit(s1);
+
+  // Steady frame with identical partitionEpoch stays incremental
+  const s2 = gen.prepare(baseInput);
+  assert.equal(s2.fullInvalidate, false);
+  assert.equal(s2.projectionEpoch, s1.projectionEpoch);
+  gen.commit(s2);
+
+  // Local VSM activation bumps partitionEpoch -> must fullInvalidate and bump projectionEpoch; abort rolls back
+  const sAbort = gen.prepare({ ...baseInput, partitionEpoch: 1 });
+  assert.equal(sAbort.fullInvalidate, true);
+  assert.equal(sAbort.projectionEpoch, s1.projectionEpoch + 1);
+  gen.abort();
+
+  const s3 = gen.prepare({ ...baseInput, partitionEpoch: 1 });
+  assert.equal(s3.fullInvalidate, true);
+  assert.equal(s3.projectionEpoch, s1.projectionEpoch + 1);
+  gen.commit(s3);
+
+  // Allocation constants MUST stamp the exact same projectionEpoch as VsmProjection / VsmAtlasRasterPass
+  const fakeResources = {
+    namespace: 7,
+    capabilities: {
+      demandCapacity: 1024,
+      clipLevels: 10,
+      virtualPagesPerAxis: 64,
+      pageSize: 64,
+      border: 4,
+      atlasPagesPerAxis: 56,
+      atlasDimension: 4096,
+      virtualEntryCount: 10 * (64 * 64 + 4),
+      coarseReservedSlots: 40,
+      residentSlots: 3136,
+      sunSlotsWhenLocalActive: 2112
+    },
+    activeSunSlots: 2112,
+    partitionEpoch: 1
+  };
+  const fakeFrame = vsmProjectionMod.buildVsmDirectionalFrameConstants(
+    [0.3, 0.8, 0.5],
+    [0, 2, 10],
+    200,
+    fakeResources,
+    s3.generation,
+    s3.projectionEpoch,
+    vsmSettingsMod.VSM_DEFAULT_SETTINGS
+  );
+  const allocWords = new Uint32Array(
+    vsmAllocateMod.packVsmResidencyConstants({
+      demand: 0,
+      priority: 0,
+      resources: fakeResources,
+      generation: s3.generation,
+      frameSerial: s3.frameSerial,
+      contentVersion: 0,
+      frame: fakeFrame
+    })
+  );
+  const projWords = new Uint32Array(vsmProjectionMod.packVsmProjection(fakeFrame));
+  assert.equal(allocWords[8], s3.projectionEpoch, "VsmAllocatePagesPass must write frame.projectionEpoch");
+  assert.equal(
+    projWords[vsmProjectionAbi.VSM_IDENTITY_BYTE_OFFSET / 4],
+    allocWords[8],
+    "VsmProjection identity.x must match VsmAllocatePagesPass identity.x when partitionEpoch > 0"
+  );
 });

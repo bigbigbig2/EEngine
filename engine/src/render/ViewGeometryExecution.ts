@@ -975,7 +975,7 @@ export class ViewGeometryExecution {
     );
     const hzbEnabled = this.raster && this.role === "opaque";
     let rejectionWords = hzbEnabled ? Math.ceil(batchCount / 4) * 4 : 4;
-    const maximumWords = (32 * 1024 ** 2) / 4;
+    const maximumWords = (16 * 1024 ** 2) / 4;
     const recordBudget = hzbEnabled ? Math.floor((maximumWords - rejectionWords) / 8) : 0;
     // Batches hold root seeds only (review 10.20), so their node bound is no
     // longer a queue bound: share the whole reject arena by seed count.

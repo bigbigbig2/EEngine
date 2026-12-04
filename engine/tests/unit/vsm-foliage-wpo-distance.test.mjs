@@ -222,3 +222,75 @@ test("packVsmDirtyPageBudgets separates static-dirty and dynamic-only dirty budg
   assert.equal(packVsmDirtyPageBudgets(4096, 300, true), 300);
   assert.equal(packVsmDirtyPageBudgets(16, 32, true), 32);
 });
+
+test("R3 VsmSettings validates alphaTestedShadowMaxDistance and alphaTestedLodErrorScale bounds", () => {
+  assert.equal(VSM_DEFAULT_SETTINGS.alphaTestedShadowMaxDistance, 0);
+  assert.equal(VSM_DEFAULT_SETTINGS.alphaTestedLodErrorScale, 1);
+
+  const tiered = resolveVsmSettings(VSM_DEFAULT_SETTINGS, {
+    alphaTestedShadowMaxDistance: 85,
+    alphaTestedLodErrorScale: 3.5
+  });
+  assert.equal(tiered.alphaTestedShadowMaxDistance, 85);
+  assert.equal(tiered.alphaTestedLodErrorScale, 3.5);
+
+  for (const bad of [
+    { alphaTestedShadowMaxDistance: -1 },
+    { alphaTestedShadowMaxDistance: 2049 },
+    { alphaTestedShadowMaxDistance: NaN },
+    { alphaTestedLodErrorScale: 0.9 },
+    { alphaTestedLodErrorScale: 16.5 },
+    { alphaTestedLodErrorScale: Infinity }
+  ]) {
+    assert.throws(() => resolveVsmSettings(VSM_DEFAULT_SETTINGS, bad), RangeError);
+  }
+});
+
+test("R3 vsmPreparedRasterShader emits vertex-interpolated fast path for UV-only foliage coverage", async () => {
+  const { vsmPreparedRasterShader, vsmCoverageAttributes, vsmAttributeLayout } = await import(
+    "../../.test-dist/shaders/vsm/vsm_prepared_raster.js"
+  );
+  const uvOnlyProgram = {
+    source: "fn eval_alpha(uv: vec2f) -> f32 { return 1.0; }",
+    inputs: [{ name: "uv0", domain: "vertex" }],
+    inputCount: 1,
+    constants: [],
+    instanceInputs: false,
+    outputs: { alpha: ["a"] },
+    cutoff: 0.5
+  };
+  const mask = vsmCoverageAttributes(uvOnlyProgram, false);
+  const attrs = vsmAttributeLayout(mask);
+  const fastShader = vsmPreparedRasterShader(uvOnlyProgram, [], attrs, 2, true, false, false);
+  const fragSplit = fastShader.source.split("@fragment");
+  assert.equal(fragSplit.length, 2);
+  assert.ok(
+    !fragSplit[1].includes("vsm_light_vertex"),
+    "R3 fast VSM coverage fragment must not re-fetch vertices or recompute light positions"
+  );
+  assert.ok(fragSplit[1].includes("fragment.uv01.xy"));
+  assert.equal(fastShader.groups[0][0].visibility, 1, "Group 0 bindings must be Vertex-only on fast path");
+
+  const normalProgram = {
+    ...uvOnlyProgram,
+    inputs: [{ name: "uv0", domain: "vertex" }, { name: "worldNormal", domain: "vertex" }],
+    inputCount: 2
+  };
+  const normMask = vsmCoverageAttributes(normalProgram, false);
+  const normAttrs = vsmAttributeLayout(normMask);
+  const fullShader = vsmPreparedRasterShader(normalProgram, [], normAttrs, 2, true, false, false);
+  assert.ok(fullShader.source.split("@fragment")[1].includes("vsm_light_vertex"));
+  assert.equal(fullShader.groups[0][0].visibility, 3);
+});
+
+test("R3 planVsmCompactGeometryChunks packs 1M shadow sources across 40 bins into <= 2 chunks within 48 MiB", async () => {
+  const { planVsmCompactGeometryChunks } = await import("../../.test-dist/gpu/GpuVsmGeometryAbi.js");
+  const { vsmTriangleStreamWgsl } = await import("../../.test-dist/shaders/vsm/vsm_geometry.js");
+  const compact = planVsmCompactGeometryChunks(1048576, 48, 46 * 1024 * 1024, 1, 40, 524288);
+  assert.equal(compact.chunkSize, 524288);
+  assert.equal(compact.chunkCount, 2);
+  assert.equal(compact.indexBytes, 524288 * 16);
+  const wgsl = vsmTriangleStreamWgsl(1, 2, true, false);
+  assert.ok(wgsl.includes("fn prefix_bins("), "R3 VSM geometry shader must include prefix_bins pass");
+  assert.ok(wgsl.includes("@workgroup_size(256)\nfn build_bins("), "R3 build_bins should scan 256 meshlets per workgroup");
+});

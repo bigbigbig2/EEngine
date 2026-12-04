@@ -29,7 +29,9 @@ struct ShadowTileDomain {
   control: vec4u,
   wpo_origin_dist: vec4f,
   wpo_control: vec4f,
-  padding: array<vec4u, ${(VSM_SHADOW_DOMAIN_HEADER_BYTES - 64 - VSM_MAX_CLIP_LEVELS * 16 - 48) / 16}>,
+  // x: alphaTestedShadowMaxDistance (0 = unlimited), y: alphaTestedLodErrorScale (>= 1.0)
+  foliage_policy: vec4f,
+  padding: array<vec4u, ${(VSM_SHADOW_DOMAIN_HEADER_BYTES - 64 - VSM_MAX_CLIP_LEVELS * 16 - 64) / 16}>,
   rows: array<u32>,
 }
 @group(2) @binding(15) var<storage, read> shadow_tiles: ShadowTileDomain;
@@ -42,6 +44,12 @@ fn shadow_wpo_weight(pivot_world: vec3f, instance_flags: u32) -> f32 {
     shadow_tiles.wpo_control.z,
     shadow_tiles.wpo_control.y
   );
+}
+fn shadow_alpha_tested_max_dist() -> f32 {
+  return max(shadow_tiles.foliage_policy.x, 0.0);
+}
+fn shadow_alpha_tested_lod_scale() -> f32 {
+  return max(shadow_tiles.foliage_policy.y, 1.0);
 }
 fn shadow_domain_separate_static_dynamic() -> bool {
   return shadow_tiles.wpo_control.x != 0.0;

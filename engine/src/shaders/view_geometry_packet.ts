@@ -42,13 +42,24 @@ var<workgroup> write_limit: u32;
 var<workgroup> task_valid: u32;
 var<workgroup> wg_clip: array<vec4f, 128>;
 var<workgroup> wg_survive: atomic<u32>;
+var<workgroup> wg_cluster: ResidentCluster;
+var<workgroup> wg_clip_mat: mat4x4f;
+var<workgroup> wg_bin: u32;
+var<workgroup> wg_triangles: u32;
+var<workgroup> wg_vertices: u32;
+var<workgroup> wg_alias_count: u32;
+var<workgroup> wg_flags: u32;
 
-fn packet_bin(cluster_ref: ViewClusterRef) -> u32 {
-  let instance = instances[cluster_ref.instance_slot];
-  if instance.generation != settings.capacity.w || instance.source.material_handle >= arrayLength(&materials) { return 0xffffffffu; }
-  let material = materials[instance.source.material_handle];
+fn packet_bin_for_slot(slot: u32) -> u32 {
+  let gen = instances[slot].generation;
+  let mat_handle = instances[slot].source.material_handle;
+  if gen != settings.capacity.w || mat_handle >= arrayLength(&materials) { return 0xffffffffu; }
+  let material = materials[mat_handle];
   if material.valid == 0u || material.raster_class >= settings.capacity.y / 2u { return 0xffffffffu; }
-  return material.raster_class * 2u + select(0u, 1u, (instance.source.flags & ${GPU_INSTANCE_FLAGS.DoubleSided}u) != 0u);
+  return material.raster_class * 2u + select(0u, 1u, (instances[slot].source.flags & ${GPU_INSTANCE_FLAGS.DoubleSided}u) != 0u);
+}
+fn packet_bin(cluster_ref: ViewClusterRef) -> u32 {
+  return packet_bin_for_slot(cluster_ref.instance_slot);
 }
 fn packet_alias_vertex(cluster: ResidentCluster, alias_index: u32) -> u32 {
   ${provoking ? "return resident_heap[cluster.topology + 2u + alias_index];" : "return alias_index;"}
@@ -135,7 +146,8 @@ fn prepare_packet_dispatch(@builtin(local_invocation_index) lane: u32) {
   dispatch_arguments[3] = x;
   dispatch_arguments[4] = (groups + max(x, 1u) - 1u) / max(x, 1u);
   dispatch_arguments[5] = 1u;
-  let emit_x = min(count, settings.capacity.z);
+  let emit_stride = min(settings.capacity.z, 4096u);
+  let emit_x = min(count, emit_stride);
   dispatch_arguments[7] = emit_x;
   dispatch_arguments[8] = (count + max(emit_x, 1u) - 1u) / max(emit_x, 1u);
   dispatch_arguments[9] = 1u;
@@ -154,10 +166,10 @@ fn count_packet_bins(@builtin(workgroup_id) group: vec3u,
   var triangles = 0u;
   if index < min(atomicLoad(&source.control.count), settings.capacity.x) && atomicLoad(&source.control.status) == 0u {
     let cluster_ref = source.refs[index];
-    let cluster = resident_cluster_read(&resident_heap, cluster_ref.descriptor_slot);
-    bin = packet_bin(cluster_ref);
-    let vertices = cluster.counts & 255u;
-    triangles = (cluster.counts >> 8u) & 255u;
+    let counts = resident_heap[cluster_ref.descriptor_slot * RESIDENT_CLUSTER_WORDS + 3u];
+    bin = packet_bin_for_slot(cluster_ref.instance_slot);
+    let vertices = counts & 255u;
+    triangles = (counts >> 8u) & 255u;
     if bin == 0xffffffffu {
       atomicOr(&control[0], 1u);
     } else if vertices < 1u || vertices > 128u || triangles < 1u || triangles > 128u {
@@ -230,39 +242,69 @@ fn emit_indexed_packet(@builtin(workgroup_id) group: vec3u,
   @builtin(num_workgroups) grid: vec3u, @builtin(local_invocation_index) lane: u32) {
   let index = group.x + group.y * grid.x;
   if lane == 0u {
-    task_valid = select(0u, 1u, index < min(atomicLoad(&source.control.count), settings.capacity.x) && atomicLoad(&control[0]) == 0u);
-    atomicStore(&wg_survive, 0u);
-  }
-  workgroupBarrier();
-  if workgroupUniformLoad(&task_valid) == 0u { return; }
-  let cluster_ref = source.refs[index];
-  let cluster = resident_cluster_read(&resident_heap, cluster_ref.descriptor_slot);
-  let instance = instances[cluster_ref.instance_slot];
-  let bin = packet_bin(cluster_ref);
-  let triangles = min((cluster.counts >> 8u) & 255u, 128u);
-  let vertices = cluster.counts & 255u;
-  let safe_vertices = min(vertices, 128u);
-  let vp_packed = settings.payload.z;
-  let vp_w = f32(vp_packed & 0xffffu);
-  let vp_h = f32(vp_packed >> 16u);
-  let micro_cull = vp_w > 0.0 && vp_h > 0.0 && bin != 0xffffffffu &&
-    (instance.source.flags & ${GPU_INSTANCE_FLAGS.WindAnimated}u) == 0u;
-  if micro_cull {
-    for (var v = lane; v < safe_vertices; v += 64u) {
-      wg_clip[v] = instance.object_to_clip * vec4f(resident_position(cluster, v), 1.0);
+    let valid_index = index < min(atomicLoad(&source.control.count), settings.capacity.x) && atomicLoad(&control[0]) == 0u;
+    if !valid_index {
+      task_valid = 0u;
+    } else {
+      let cluster_ref = source.refs[index];
+      let slot = cluster_ref.instance_slot;
+      let bin = packet_bin_for_slot(slot);
+      if bin == 0xffffffffu {
+        atomicOr(&control[0], 1u);
+        task_valid = 0u;
+      } else {
+        let cluster = resident_cluster_read(&resident_heap, cluster_ref.descriptor_slot);
+        let triangles = min((cluster.counts >> 8u) & 255u, 128u);
+        let vertices = cluster.counts & 255u;
+        let alias_count = ${provoking ? "resident_heap[cluster.topology]" : "vertices"};
+        let vp_packed = settings.payload.z;
+        let vp_w = f32(vp_packed & 0xffffu);
+        let vp_h = f32(vp_packed >> 16u);
+        let inst_flags = instances[slot].source.flags;
+        let micro_cull = vp_w > 0.0 && vp_h > 0.0 &&
+          (inst_flags & ${GPU_INSTANCE_FLAGS.WindAnimated}u) == 0u;
+        let mirror = instances[slot].normal_x.w < 0.0;
+        let double_sided = (bin & 1u) != 0u;
+        wg_cluster = cluster;
+        wg_bin = bin;
+        wg_triangles = triangles;
+        wg_vertices = vertices;
+        wg_alias_count = alias_count;
+        wg_flags = select(0u, 1u, micro_cull) | select(0u, 2u, mirror) | select(0u, 4u, double_sided);
+        if triangles == 0u {
+          task_valid = 0u;
+        } else if micro_cull {
+          wg_clip_mat = instances[slot].object_to_clip;
+          atomicStore(&wg_survive, 0u);
+          task_valid = 2u;
+        } else {
+          // R2 fast path (!micro_cull, including all wind foliage): reserve the exact
+          // cluster triangle span up front on lane 0, avoiding wg_clip transforms,
+          // 128x/cluster shared-memory atomics, and extra workgroup barriers.
+          let at = 16u + bin * 12u;
+          let offset = atomicAdd(&control[at + 5u], triangles);
+          let reserve = atomicLoad(&control[at + 1u]);
+          let writable = min(triangles, reserve - min(reserve, offset));
+          triangle_base = atomicLoad(&control[at + 3u]) + offset;
+          write_limit = writable;
+          if writable < triangles { atomicAdd(&control[6], triangles - writable); }
+          if writable != 0u { atomicAdd(&control[3], writable); }
+          task_valid = 1u;
+        }
+      }
     }
   }
-  workgroupBarrier();
-  let alias_count = ${provoking ? "resident_heap[cluster.topology]" : "vertices"};
-  let mirror = instance.normal_x.w < 0.0;
-  let double_sided = (bin & 1u) != 0u;
-  var keep0 = false;
-  var slot0 = 0u;
-  var out0 = vec3u(0u);
-  var keep1 = false;
-  var slot1 = 0u;
-  var out1 = vec3u(0u);
-  if bin != 0xffffffffu {
+  let mode = workgroupUniformLoad(&task_valid);
+  if mode == 0u { return; }
+  let cluster = wg_cluster;
+  let triangles = wg_triangles;
+  let vertices = wg_vertices;
+  let alias_count = wg_alias_count;
+  let flags = wg_flags;
+  let mirror = (flags & 2u) != 0u;
+  if mode == 1u {
+    let base = triangle_base;
+    let limit = write_limit;
     if lane < triangles {
       let aliases = packet_alias_triangle(cluster, lane);
       let v0 = packet_alias_vertex(cluster, aliases.x);
@@ -270,15 +312,14 @@ fn emit_indexed_packet(@builtin(workgroup_id) group: vec3u,
       let v2 = packet_alias_vertex(cluster, aliases.z);
       if any(aliases >= vec3u(alias_count)) || any(vec3u(v0, v1, v2) >= vec3u(vertices)) {
         atomicOr(&control[0], 8u);
-      } else {
-        let mv1 = select(v1, v2, mirror);
-        let mv2 = select(v2, v1, mirror);
-        keep0 = !micro_cull || packet_triangle_visible(wg_clip[v0], wg_clip[mv1], wg_clip[mv2], vp_w, vp_h, double_sided);
-        if keep0 {
-          slot0 = atomicAdd(&wg_survive, 1u);
-          let indices = vec3u(index << 8u) | aliases;
-          out0 = vec3u(indices.x, select(indices.y, indices.z, mirror), select(indices.z, indices.y, mirror));
-        }
+      } else if lane < limit {
+        let indices = vec3u(index << 8u) | aliases;
+        let destination = base + lane;
+        let at = settings.payload.x + destination * 3u;
+        packet[at] = indices.x;
+        packet[at + 1u] = select(indices.y, indices.z, mirror);
+        packet[at + 2u] = select(indices.z, indices.y, mirror);
+        ${provoking ? "" : "packet[settings.payload.y + destination] = lane;"}
       }
     }
     let p1 = lane + 64u;
@@ -289,48 +330,101 @@ fn emit_indexed_packet(@builtin(workgroup_id) group: vec3u,
       let v2 = packet_alias_vertex(cluster, aliases.z);
       if any(aliases >= vec3u(alias_count)) || any(vec3u(v0, v1, v2) >= vec3u(vertices)) {
         atomicOr(&control[0], 8u);
-      } else {
-        let mv1 = select(v1, v2, mirror);
-        let mv2 = select(v2, v1, mirror);
-        keep1 = !micro_cull || packet_triangle_visible(wg_clip[v0], wg_clip[mv1], wg_clip[mv2], vp_w, vp_h, double_sided);
-        if keep1 {
-          slot1 = atomicAdd(&wg_survive, 1u);
-          let indices = vec3u(index << 8u) | aliases;
-          out1 = vec3u(indices.x, select(indices.y, indices.z, mirror), select(indices.z, indices.y, mirror));
-        }
+      } else if p1 < limit {
+        let indices = vec3u(index << 8u) | aliases;
+        let destination = base + p1;
+        let at = settings.payload.x + destination * 3u;
+        packet[at] = indices.x;
+        packet[at + 1u] = select(indices.y, indices.z, mirror);
+        packet[at + 2u] = select(indices.z, indices.y, mirror);
+        ${provoking ? "" : "packet[settings.payload.y + destination] = p1;"}
+      }
+    }
+    return;
+  }
+  let safe_vertices = min(vertices, 128u);
+  let clip_mat = wg_clip_mat;
+  for (var v = lane; v < safe_vertices; v += 64u) {
+    wg_clip[v] = clip_mat * vec4f(resident_position(cluster, v), 1.0);
+  }
+  workgroupBarrier();
+  let vp_packed = settings.payload.z;
+  let vp_w = f32(vp_packed & 0xffffu);
+  let vp_h = f32(vp_packed >> 16u);
+  let double_sided = (flags & 4u) != 0u;
+  var keep0 = false;
+  var out0 = vec3u(0u);
+  var keep1 = false;
+  var out1 = vec3u(0u);
+  if lane < triangles {
+    let aliases = packet_alias_triangle(cluster, lane);
+    let v0 = packet_alias_vertex(cluster, aliases.x);
+    let v1 = packet_alias_vertex(cluster, aliases.y);
+    let v2 = packet_alias_vertex(cluster, aliases.z);
+    if any(aliases >= vec3u(alias_count)) || any(vec3u(v0, v1, v2) >= vec3u(vertices)) {
+      atomicOr(&control[0], 8u);
+    } else {
+      let mv1 = select(v1, v2, mirror);
+      let mv2 = select(v2, v1, mirror);
+      keep0 = packet_triangle_visible(wg_clip[v0], wg_clip[mv1], wg_clip[mv2], vp_w, vp_h, double_sided);
+      if keep0 {
+        let indices = vec3u(index << 8u) | aliases;
+        out0 = vec3u(indices.x, select(indices.y, indices.z, mirror), select(indices.z, indices.y, mirror));
       }
     }
   }
+  let p1 = lane + 64u;
+  if p1 < triangles {
+    let aliases = packet_alias_triangle(cluster, p1);
+    let v0 = packet_alias_vertex(cluster, aliases.x);
+    let v1 = packet_alias_vertex(cluster, aliases.y);
+    let v2 = packet_alias_vertex(cluster, aliases.z);
+    if any(aliases >= vec3u(alias_count)) || any(vec3u(v0, v1, v2) >= vec3u(vertices)) {
+      atomicOr(&control[0], 8u);
+    } else {
+      let mv1 = select(v1, v2, mirror);
+      let mv2 = select(v2, v1, mirror);
+      keep1 = packet_triangle_visible(wg_clip[v0], wg_clip[mv1], wg_clip[mv2], vp_w, vp_h, double_sided);
+      if keep1 {
+        let indices = vec3u(index << 8u) | aliases;
+        out1 = vec3u(indices.x, select(indices.y, indices.z, mirror), select(indices.z, indices.y, mirror));
+      }
+    }
+  }
+  // Compact surviving static triangles with at most 1 shared-memory atomic per
+  // lane (only when keeping 1 or 2 tris) and 1 barrier instead of a 13-barrier scan.
+  let k0 = select(0u, 1u, keep0);
+  let k1 = select(0u, 1u, keep1);
+  let lane_total = k0 + k1;
+  var slot0 = 0u;
+  if lane_total != 0u {
+    slot0 = atomicAdd(&wg_survive, lane_total);
+  }
+  let slot1 = slot0 + k0;
   workgroupBarrier();
   if lane == 0u {
-    if bin == 0xffffffffu {
-      atomicOr(&control[0], 1u);
+    let survived = atomicLoad(&wg_survive);
+    let culled = triangles - min(triangles, survived);
+    if culled != 0u && atomicLoad(&control[0]) == 0u { atomicAdd(&control[4], culled); }
+    if survived == 0u {
       task_valid = 0u;
     } else {
-      let survived = atomicLoad(&wg_survive);
-      let culled = triangles - min(triangles, survived);
-      if micro_cull && culled != 0u && atomicLoad(&control[0]) == 0u { atomicAdd(&control[4], culled); }
-      if survived == 0u {
-        task_valid = 0u;
-      } else {
-        let at = 16u + bin * 12u;
-        let offset = atomicAdd(&control[at + 5u], survived);
-        let reserve = atomicLoad(&control[at + 1u]);
-        // Write the prefix that fits so [base, base + reserve) stays complete;
-        // finalize clamps the draw to the reservation.
-        let writable = min(survived, reserve - min(reserve, offset));
-        triangle_base = atomicLoad(&control[at + 3u]) + offset;
-        write_limit = writable;
-        task_valid = select(0u, 1u, writable != 0u);
-        if writable < survived { atomicAdd(&control[6], survived - writable); }
-        if writable != 0u { atomicAdd(&control[3], writable); }
-      }
+      let at = 16u + wg_bin * 12u;
+      let offset = atomicAdd(&control[at + 5u], survived);
+      let reserve = atomicLoad(&control[at + 1u]);
+      // Write the prefix that fits so [base, base + reserve) stays complete;
+      // finalize clamps the draw to the reservation.
+      let writable = min(survived, reserve - min(reserve, offset));
+      triangle_base = atomicLoad(&control[at + 3u]) + offset;
+      write_limit = writable;
+      task_valid = select(0u, 1u, writable != 0u);
+      if writable < survived { atomicAdd(&control[6], survived - writable); }
+      if writable != 0u { atomicAdd(&control[3], writable); }
     }
   }
-  workgroupBarrier();
   if workgroupUniformLoad(&task_valid) == 0u { return; }
-  let base = workgroupUniformLoad(&triangle_base);
-  let limit = workgroupUniformLoad(&write_limit);
+  let base = triangle_base;
+  let limit = write_limit;
   if keep0 && slot0 < limit {
     let destination = base + slot0;
     let at = settings.payload.x + destination * 3u;

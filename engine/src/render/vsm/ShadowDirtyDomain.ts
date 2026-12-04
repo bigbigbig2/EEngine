@@ -50,7 +50,7 @@ export class ShadowDirtyDomain {
     try {
       this.constants = device.createBuffer({
         label: "VSM/selected dirty hierarchy constants",
-        size: 368,
+        size: 384,
         usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
       });
     } catch (error) {
@@ -83,10 +83,11 @@ export class ShadowDirtyDomain {
     const words = new Uint32Array(bytes);
     const floats = new Float32Array(bytes);
     words.set([0, VSM_VIRTUAL_PAGES_PER_AXIS, 0, 0], 80);
+    // Always publish camera/wpo origin in .xyz so distance-tiered foliage shadow culling works
+    // even when wpo.enabled is false (.w stays 0 so vsm_wpo_weight stays identically 0).
+    const origin = wpo.enabled ? wpo.origin : frame.cameraPosition;
     floats.set(
-      wpo.enabled
-        ? [wpo.origin[0], wpo.origin[1], wpo.origin[2], wpo.disableDistance]
-        : [0, 0, 0, 0],
+      [origin[0], origin[1], origin[2], wpo.enabled ? wpo.disableDistance : 0],
       84
     );
     floats.set(
@@ -95,8 +96,17 @@ export class ShadowDirtyDomain {
         : [0, wpo.fadeRatio, 0, 0],
       88
     );
-    command.writeBuffer(this.constants, 0, bytes, 0, 368);
-    command.copyBufferToBuffer(this.constants, 0, this.buffer, 0, 368);
+    floats.set(
+      [
+        frame.settings?.alphaTestedShadowMaxDistance ?? 0,
+        frame.settings?.alphaTestedLodErrorScale ?? 1,
+        0,
+        0
+      ],
+      92
+    );
+    command.writeBuffer(this.constants, 0, bytes, 0, 384);
+    command.copyBufferToBuffer(this.constants, 0, this.buffer, 0, 384);
     command.clearBuffer(this.buffer, VSM_SHADOW_DOMAIN_HEADER_BYTES);
     const program = pipeline(this.device).requirePrepared();
     let group = this.groups.get(allocation);

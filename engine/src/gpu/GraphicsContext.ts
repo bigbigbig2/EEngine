@@ -282,6 +282,22 @@ export class GraphicsContext {
     return this.textureResidencyValue;
   }
 
+  /** True when built-in MIT DirectXTex `bc7-rgba` GPU encoding is hardware-supported on this device. */
+  get can_encode_bc7_rgba(): boolean {
+    if (
+      !this.device.features.has("texture-compression-bc") ||
+      !this.device.features.has("core-features-and-limits")
+    ) {
+      return false;
+    }
+    const limits = this.device.limits;
+    return (
+      limits.maxComputeInvocationsPerWorkgroup >= 64 &&
+      limits.maxComputeWorkgroupSizeX >= 64 &&
+      limits.maxComputeWorkgroupStorageSize >= 8192
+    );
+  }
+
   prepareImageTranscoder(): Promise<ImageTextureTranscoder> {
     if (!this.imageTranscoderValue) {
       const pending = ImageTextureTranscoder.create(this.device, this.imageKernelSource).then(

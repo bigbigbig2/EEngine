@@ -351,7 +351,7 @@ ${windEnabled ? foliageWindConsumerWgsl(1, 2, 3, 4) : ""}
 @group(0) @binding(4) var<storage, read> allocation: VsmAllocation;
 @group(0) @binding(5) var<storage, read_write> status: VsmRasterStatus;
 @group(0) @binding(6) var<storage, read_write> records: array<VsmSourcePages>;
-@group(0) @binding(7) var<storage, read_write> states: array<vec4u>;
+@group(0) @binding(7) var<storage, read_write> states: array<atomic<u32>>;
 @group(0) @binding(8) var<storage, read_write> indices: array<VsmSourceRange>;
 @group(1) @binding(0) var<storage, read_write> indirect: array<vec4u>;
 @group(1) @binding(1) var<storage, read_write> draws: array<vec4u>;
@@ -362,7 +362,11 @@ ${vsmResidentPullWgsl(windEnabled)}
 ${VSM_TRIANGLE_PAGE_MATH_WGSL}
 var<workgroup> triangle_scan: array<u32, 128>;
 var<workgroup> source_pages: array<atomic<u32>, ${pageWords}>;
-var<workgroup> source_scan: array<vec2u, 64>;
+var<workgroup> source_scan: array<vec2u, 256>;
+var<workgroup> wg_block_hits: atomic<u32>;
+var<workgroup> wg_has_hits: u32;
+var<workgroup> wg_block_total: vec2u;
+var<workgroup> uniform_bin_active: u32;
 var<workgroup> uniform_chunk_count: u32;
 var<workgroup> uniform_triangle_count: u32;
 fn vsm_chunk_count() -> u32 {
@@ -404,6 +408,9 @@ fn begin_frame() {
     for (var bin = 0u; bin < settings.control.x; bin++) {
       draws[chunk * settings.control.x + bin] = vec4u(0u);
     }
+  }
+  for (var bin = 0u; bin < settings.control.x; bin++) {
+    atomicStore(&states[settings.control.x * 4u + bin], 0u);
   }
 }
 @compute @workgroup_size(128)
@@ -468,6 +475,9 @@ fn emit_triangles(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation
     records[meshlet] = record;
     let candidates = page_count * count.y;
     prepared[meshlet].reserved = candidates;
+    if candidates != 0u {
+      atomicAdd(&states[settings.control.x * 4u + prepared[meshlet].raster_bin], 1u);
+    }
     let previous_candidates = atomicAdd(&status.candidate_incidences, candidates);
     if previous_candidates > 0xffffffffu - candidates { atomicAdd(&status.candidate_high, 1u); }
     let total = triangle_scan[triangle];
@@ -482,39 +492,88 @@ fn emit_triangles(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation
     }
   }
 }
-@compute @workgroup_size(64)
+@compute @workgroup_size(1)
+fn prefix_bins(@builtin(workgroup_id) group: vec3u) {
+  if (group.x != 0u) {
+    return;
+  }
+  let bins = settings.control.x;
+  var offset = 0u;
+  for (var bin = 0u; bin < bins; bin++) {
+    let bin_active = atomicExchange(&states[bins * 4u + bin], 0u);
+    atomicStore(&states[bin * 4u + 1u], offset);
+    atomicStore(&states[bin * 4u + 2u], bin_active);
+    offset += bin_active;
+  }
+}
+@compute @workgroup_size(256)
 fn build_bins(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
   let bin = group.x;
-  let first = bin * settings.chunk.y;
-  if lane == 0u { uniform_chunk_count = vsm_chunk_count(); }
+  let first = atomicLoad(&states[bin * 4u + 1u]);
+  if (lane == 0u) {
+    uniform_bin_active = atomicLoad(&states[bin * 4u + 2u]);
+    uniform_chunk_count = vsm_chunk_count();
+    atomicStore(&wg_block_hits, 0u);
+  }
+  let bin_active = workgroupUniformLoad(&uniform_bin_active);
+  if (bin_active == 0u) {
+    if (lane == 0u) {
+      atomicStore(&states[bin * 4u + 0u], 0u);
+      atomicStore(&states[bin * 4u + 1u], first);
+      atomicStore(&states[bin * 4u + 2u], 0u);
+      atomicStore(&states[bin * 4u + 3u], 0u);
+      let chunk = settings.chunk.x / settings.chunk.y;
+      draws[chunk * settings.control.x + bin] = vec4u(0u);
+      if (bin == 0u) {
+        atomicAdd(&status.completed_chunks, 1u);
+      }
+    }
+    return;
+  }
   let count = workgroupUniformLoad(&uniform_chunk_count);
   var carry = vec2u(0u);
-  for (var base = 0u; base < count; base += 64u) {
+  for (var base = 0u; base < count; base += 256u) {
+    if (carry.y >= bin_active) {
+      break;
+    }
     let meshlet = base + lane;
     var item = vec2u(0u);
-    if meshlet < vsm_chunk_count() {
-      if prepared[meshlet].raster_bin == bin && prepared[meshlet].reserved != 0u {
+    if (meshlet < count) {
+      if (prepared[meshlet].raster_bin == bin && prepared[meshlet].reserved != 0u) {
         item = vec2u(prepared[meshlet].reserved, 1u);
+        atomicStore(&wg_block_hits, 1u);
       }
+    }
+    workgroupBarrier();
+    if (lane == 0u) {
+      wg_has_hits = atomicExchange(&wg_block_hits, 0u);
+    }
+    if (workgroupUniformLoad(&wg_has_hits) == 0u) {
+      continue;
     }
     source_scan[lane] = item;
     workgroupBarrier();
-    for (var offset = 1u; offset < 64u; offset <<= 1u) {
+    for (var offset = 1u; offset < 256u; offset <<= 1u) {
       var prior = vec2u(0u);
-      if lane >= offset { prior = source_scan[lane - offset]; }
+      if (lane >= offset) { prior = source_scan[lane - offset]; }
       workgroupBarrier();
       source_scan[lane] += prior;
       workgroupBarrier();
     }
     let inclusive = carry + source_scan[lane];
-    if item.y != 0u {
+    if (item.y != 0u) {
       indices[first + inclusive.y - 1u] = VsmSourceRange(meshlet, inclusive.x - item.x, inclusive.x, 0u);
     }
-    carry += source_scan[63];
-    workgroupBarrier();
+    if (lane == 255u) {
+      wg_block_total = source_scan[255];
+    }
+    carry += workgroupUniformLoad(&wg_block_total);
   }
   if lane == 0u {
-    states[bin] = vec4u(carry.x, first, carry.y, 0u);
+    atomicStore(&states[bin * 4u + 0u], carry.x);
+    atomicStore(&states[bin * 4u + 1u], first);
+    atomicStore(&states[bin * 4u + 2u], carry.y);
+    atomicStore(&states[bin * 4u + 3u], 0u);
     let chunk = settings.chunk.x / settings.chunk.y;
     draws[chunk * settings.control.x + bin] = vec4u(${clipDistances ? 3 : 15}u,
       select(carry.x, 0u, atomicLoad(&status.failure) != 0u), 0u, 0u);

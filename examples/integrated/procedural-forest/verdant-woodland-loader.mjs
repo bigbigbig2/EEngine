@@ -10,10 +10,14 @@
  * on grid-leaf photogrammetry trees and attribute-preserving `MeshoptSimplifier` on branchlets.
  */
 
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
+import {
+  decodePngAlphaMask,
+  optimizeFoliageCards
+} from "../../../engine/tools/foliage-cutout-optimizer.mjs";
 
 const require = createRequire(import.meta.url);
 const { MeshoptSimplifier } = require("../../../engine/node_modules/meshoptimizer");
@@ -136,237 +140,8 @@ function stripGroundSkirt(mesh, maxY = 0.055, minNormalY = 0.65, minRadius = 0.2
   return compactIndexedMesh(pos, norm, uv, Uint32Array.from(kept));
 }
 
-/**
- * Exact 4-triangle curved-card collapse for uniform 21-vertex / 24-triangle grid leaves
- * (`island_tree_01_leaves` and `island_tree_02_leaves`).
- * Preserves 100% of leaf count, UV rectangle coverage, and 3D longitudinal curvature while
- * reducing triangle count by 6x (`1.06M -> 176k`, `715k -> 119k`).
- */
-function collapseUniformGridLeaves(mesh, vertsPerLeaf = 21, trisPerLeaf = 24) {
-  const { pos, norm, uv, idx } = mesh;
-  const vCount = pos.length / 3;
-  const tCount = idx.length / 3;
-  if (vCount % vertsPerLeaf !== 0 || tCount % trisPerLeaf !== 0 || vCount / vertsPerLeaf !== tCount / trisPerLeaf) {
-    return null;
-  }
-  const leafCount = vCount / vertsPerLeaf;
-  const outPos = new Float32Array(leafCount * 6 * 3);
-  const outNorm = new Float32Array(leafCount * 6 * 3);
-  const outUv = new Float32Array(leafCount * 6 * 2);
-  const outIdx = new Uint32Array(leafCount * 4 * 3);
-
-  for (let li = 0; li < leafCount; li++) {
-    const v0 = li * vertsPerLeaf;
-    let minU = Infinity, maxU = -Infinity, minV = Infinity, maxV = -Infinity;
-    let avgNx = 0, avgNy = 0, avgNz = 0;
-    for (let k = 0; k < vertsPerLeaf; k++) {
-      const vi = v0 + k;
-      const u = uv[vi * 2], v = uv[vi * 2 + 1];
-      if (u < minU) minU = u;
-      if (u > maxU) maxU = u;
-      if (v < minV) minV = v;
-      if (v > maxV) maxV = v;
-      avgNx += norm[vi * 3];
-      avgNy += norm[vi * 3 + 1];
-      avgNz += norm[vi * 3 + 2];
-    }
-    const midV = 0.5 * (minV + maxV);
-    const targets = [
-      [minU, minV],
-      [maxU, minV],
-      [minU, midV],
-      [maxU, midV],
-      [minU, maxV],
-      [maxU, maxV]
-    ];
-    const picked = new Int32Array(6);
-    for (let ti = 0; ti < 6; ti++) {
-      const [tu, tv] = targets[ti];
-      let bestK = 0;
-      let bestD = Infinity;
-      for (let k = 0; k < vertsPerLeaf; k++) {
-        const vi = v0 + k;
-        const du = uv[vi * 2] - tu;
-        const dv = uv[vi * 2 + 1] - tv;
-        const d = du * du + dv * dv;
-        if (d < bestD) {
-          bestD = d;
-          bestK = k;
-        }
-      }
-      picked[ti] = v0 + bestK;
-    }
-
-    const dstV = li * 6;
-    for (let ti = 0; ti < 6; ti++) {
-      const srcV = picked[ti];
-      outPos[(dstV + ti) * 3 + 0] = pos[srcV * 3 + 0];
-      outPos[(dstV + ti) * 3 + 1] = pos[srcV * 3 + 1];
-      outPos[(dstV + ti) * 3 + 2] = pos[srcV * 3 + 2];
-      outNorm[(dstV + ti) * 3 + 0] = norm[srcV * 3 + 0];
-      outNorm[(dstV + ti) * 3 + 1] = norm[srcV * 3 + 1];
-      outNorm[(dstV + ti) * 3 + 2] = norm[srcV * 3 + 2];
-      outUv[(dstV + ti) * 2 + 0] = uv[srcV * 2 + 0];
-      outUv[(dstV + ti) * 2 + 1] = uv[srcV * 2 + 1];
-    }
-
-    // Check triangle winding against average leaf normal
-    const a = dstV * 3, b = (dstV + 1) * 3, c = (dstV + 3) * 3;
-    const e1x = outPos[b] - outPos[a], e1y = outPos[b + 1] - outPos[a + 1], e1z = outPos[b + 2] - outPos[a + 2];
-    const e2x = outPos[c] - outPos[a], e2y = outPos[c + 1] - outPos[a + 1], e2z = outPos[c + 2] - outPos[a + 2];
-    const cx = e1y * e2z - e1z * e2y;
-    const cy = e1z * e2x - e1x * e2z;
-    const cz = e1x * e2y - e1y * e2x;
-    const flip = cx * avgNx + cy * avgNy + cz * avgNz < 0;
-
-    const io = li * 12;
-    const quads = [
-      [dstV + 0, dstV + 1, dstV + 3, dstV + 2],
-      [dstV + 2, dstV + 3, dstV + 5, dstV + 4]
-    ];
-    let k = 0;
-    for (const [q0, q1, q2, q3] of quads) {
-      if (!flip) {
-        outIdx[io + k++] = q0; outIdx[io + k++] = q1; outIdx[io + k++] = q2;
-        outIdx[io + k++] = q0; outIdx[io + k++] = q2; outIdx[io + k++] = q3;
-      } else {
-        outIdx[io + k++] = q0; outIdx[io + k++] = q2; outIdx[io + k++] = q1;
-        outIdx[io + k++] = q0; outIdx[io + k++] = q3; outIdx[io + k++] = q2;
-      }
-    }
-  }
-  return { pos: outPos, norm: outNorm, uv: outUv, idx: outIdx };
-}
-
-/**
- * Collapses arbitrary disconnected over-tessellated leaf components (e.g. `jacaranda_tree`
- * 10–46 tri fronds) into crisp 4-vertex / 2-triangle UV-bounded quads, optionally thinning
- * uniformly to `maxComponents` while scaling each kept card around its centroid by
- * `cardScale` to preserve lush volumetric canopy fullness at a fraction of vertex/Cooker cost.
- */
-function collapseLeafComponentsToQuads(mesh, maxComponents, cardScale = 1.32) {
-  const { pos, norm, uv, idx } = mesh;
-  const vc = pos.length / 3;
-  const par = new Int32Array(vc);
-  for (let i = 0; i < vc; i++) par[i] = i;
-  const find = (x) => {
-    while (par[x] !== x) {
-      par[x] = par[par[x]];
-      x = par[x];
-    }
-    return x;
-  };
-  for (let i = 0; i < idx.length; i += 3) {
-    const a = find(idx[i]), b = find(idx[i + 1]), c = find(idx[i + 2]);
-    if (a !== b) par[b] = a;
-    if (a !== c) par[c] = a;
-  }
-  const compMap = new Map();
-  for (let v = 0; v < vc; v++) {
-    const r = find(v);
-    let arr = compMap.get(r);
-    if (!arr) {
-      arr = [];
-      compMap.set(r, arr);
-    }
-    arr.push(v);
-  }
-  const allComps = [...compMap.values()];
-  const total = allComps.length;
-  const keepCount = Math.min(total, maxComponents);
-  const keptComps = [];
-  if (keepCount >= total) {
-    keptComps.push(...allComps);
-  } else {
-    // Golden-ratio stride keeps spatially even distribution across the entire crown
-    const step = total / keepCount;
-    for (let i = 0; i < keepCount; i++) {
-      keptComps.push(allComps[Math.min(total - 1, Math.floor(i * step))]);
-    }
-  }
-
-  const outPos = new Float32Array(keptComps.length * 4 * 3);
-  const outNorm = new Float32Array(keptComps.length * 4 * 3);
-  const outUv = new Float32Array(keptComps.length * 4 * 2);
-  const outIdx = new Uint32Array(keptComps.length * 6);
-
-  for (let ci = 0; ci < keptComps.length; ci++) {
-    const verts = keptComps[ci];
-    let minU = Infinity, maxU = -Infinity, minV = Infinity, maxV = -Infinity;
-    let avgNx = 0, avgNy = 0, avgNz = 0;
-    for (const v of verts) {
-      const u = uv[v * 2], w = uv[v * 2 + 1];
-      if (u < minU) minU = u;
-      if (u > maxU) maxU = u;
-      if (w < minV) minV = w;
-      if (w > maxV) maxV = w;
-      avgNx += norm[v * 3];
-      avgNy += norm[v * 3 + 1];
-      avgNz += norm[v * 3 + 2];
-    }
-    const targets = [
-      [minU, minV],
-      [maxU, minV],
-      [minU, maxV],
-      [maxU, maxV]
-    ];
-    const pk = new Int32Array(4);
-    for (let ti = 0; ti < 4; ti++) {
-      const [tu, tv] = targets[ti];
-      let bestV = verts[0], bestD = Infinity;
-      for (const v of verts) {
-        const du = uv[v * 2] - tu, dv = uv[v * 2 + 1] - tv;
-        const d = du * du + dv * dv;
-        if (d < bestD) {
-          bestD = d;
-          bestV = v;
-        }
-      }
-      pk[ti] = bestV;
-    }
-
-    let cx = 0, cy = 0, cz = 0;
-    for (let ti = 0; ti < 4; ti++) {
-      const sv = pk[ti] * 3;
-      cx += pos[sv]; cy += pos[sv + 1]; cz += pos[sv + 2];
-    }
-    cx *= 0.25; cy *= 0.25; cz *= 0.25;
-
-    const dstV = ci * 4;
-    for (let ti = 0; ti < 4; ti++) {
-      const sv = pk[ti];
-      outPos[(dstV + ti) * 3 + 0] = cx + (pos[sv * 3 + 0] - cx) * cardScale;
-      outPos[(dstV + ti) * 3 + 1] = cy + (pos[sv * 3 + 1] - cy) * cardScale;
-      outPos[(dstV + ti) * 3 + 2] = cz + (pos[sv * 3 + 2] - cz) * cardScale;
-      outNorm[(dstV + ti) * 3 + 0] = norm[sv * 3 + 0];
-      outNorm[(dstV + ti) * 3 + 1] = norm[sv * 3 + 1];
-      outNorm[(dstV + ti) * 3 + 2] = norm[sv * 3 + 2];
-      outUv[(dstV + ti) * 2 + 0] = uv[sv * 2 + 0];
-      outUv[(dstV + ti) * 2 + 1] = uv[sv * 2 + 1];
-    }
-
-    const a = dstV * 3, b = (dstV + 1) * 3, c = (dstV + 3) * 3;
-    const e1x = outPos[b] - outPos[a], e1y = outPos[b + 1] - outPos[a + 1], e1z = outPos[b + 2] - outPos[a + 2];
-    const e2x = outPos[c] - outPos[a], e2y = outPos[c + 1] - outPos[a + 1], e2z = outPos[c + 2] - outPos[a + 2];
-    const crx = e1y * e2z - e1z * e2y;
-    const cry = e1z * e2x - e1x * e2z;
-    const crz = e1x * e2y - e1y * e2x;
-    const flip = crx * avgNx + cry * avgNy + crz * avgNz < 0;
-
-    const io = ci * 6;
-    if (!flip) {
-      outIdx[io + 0] = dstV + 0; outIdx[io + 1] = dstV + 1; outIdx[io + 2] = dstV + 3;
-      outIdx[io + 3] = dstV + 0; outIdx[io + 4] = dstV + 3; outIdx[io + 5] = dstV + 2;
-    } else {
-      outIdx[io + 0] = dstV + 0; outIdx[io + 1] = dstV + 3; outIdx[io + 2] = dstV + 1;
-      outIdx[io + 3] = dstV + 0; outIdx[io + 4] = dstV + 2; outIdx[io + 5] = dstV + 3;
-    }
-  }
-  return { pos: outPos, norm: outNorm, uv: outUv, idx: outIdx };
-}
-
-/** Uniformly scales each connected leaf island around its own centroid to preserve silhouette fullness after simplification. */
-function inflateLeafComponents(mesh, scale = 1.2) {
+/** Uniformly scales each connected leaf island around its own centroid to preserve 3D twig silhouette fullness. */
+function inflateLeafComponents(mesh, scale = 1.14) {
   const { pos, norm, uv, idx } = mesh;
   const vc = pos.length / 3;
   const par = new Int32Array(vc);
@@ -533,6 +308,28 @@ export async function loadVerdantWoodlandAssets(verdantDir) {
   const groundCoverMeshes = [];
 
   const tex = (id, file) => join(rootDir, id, "textures", file);
+  const alphaMaskCache = new Map();
+  const loadAlphaMask = (alphaPath) => {
+    let mask = alphaMaskCache.get(alphaPath);
+    if (!mask) {
+      mask = decodePngAlphaMask(readFileSync(alphaPath));
+      alphaMaskCache.set(alphaPath, mask);
+    }
+    return mask;
+  };
+  const optimizeCanopy = (rawMesh, alphaPath, opts) => {
+    const res = optimizeFoliageCards(rawMesh, {
+      alphaMask: loadAlphaMask(alphaPath),
+      padTexels: 2,
+      ...opts
+    });
+    console.log(
+      `[verdant-woodland/R1] ${opts.label}: cards ${res.stats.inputCards}->${res.stats.outputCards} ` +
+        `(empty=${res.stats.droppedEmptyCards}), tris ${res.stats.inputTriangles}->${res.stats.outputTriangles}, ` +
+        `trimArea=${(res.stats.avgTrimAreaRatio * 100).toFixed(1)}%, scale=${res.stats.cardScale}`
+    );
+    return res.mesh;
+  };
 
   // -------------------------------------------------------------------------
   // 1. Hero Emergent Broadleaf: Jacaranda Tree (scaled 0.86x -> ~16.6 m tall, ~20 m wide lush canopy!)
@@ -543,12 +340,21 @@ export async function loadVerdantWoodlandAssets(verdantDir) {
     const trunkRaw = extractMeshPrimitive(doc, binBuf, 0, (n) => /trunk/i.test(n))[0].mesh;
     const branchRaw = extractMeshPrimitive(doc, binBuf, 0, (n) => /branch/i.test(n))[0].mesh;
     const leafRaw = extractMeshPrimitive(doc, binBuf, 0, (n) => /leave/i.test(n))[0].mesh;
+    const leafAlpha = tex(id, "jacaranda_tree_leaves_alpha_2k.png");
 
     const woodMerged = mergePrimitives([
-      simplifyMesh(trunkRaw, 22000, { maxError: 0.05, permissive: true }),
-      simplifyMesh(branchRaw, 38000, { maxError: 0.06, permissive: false })
+      simplifyMesh(trunkRaw, 9000, { maxError: 0.05, permissive: true }),
+      simplifyMesh(branchRaw, 12000, { maxError: 0.06, permissive: false })
     ]);
-    const leafSim = collapseLeafComponentsToQuads(leafRaw, 58000, 1.36);
+    // 24k compound curved 4-tri fronds (2x fewer VG clusters, slightly fuller scale for rich silhouette)
+    const leafSim = optimizeCanopy(leafRaw, leafAlpha, {
+      label: "jacaranda_giant",
+      curved: true,
+      maxCards: 24000,
+      alphaCutoff: 0.24,
+      targetCoverage: 1.08,
+      maxCardScale: 1.48
+    });
     const centered = centerRootXZAndGroundY(woodMerged, leafSim);
     const scale = 0.86;
     const wood = transformMesh(centered.wood, scale);
@@ -565,7 +371,7 @@ export async function loadVerdantWoodlandAssets(verdantDir) {
     materials.jacaranda_leaves = {
       baseColor: tex(id, "jacaranda_tree_leaves_diff_2k.jpg"),
       normal: tex(id, "jacaranda_tree_leaves_nor_gl_2k.jpg"),
-      alpha: tex(id, "jacaranda_tree_leaves_alpha_2k.png"),
+      alpha: leafAlpha,
       isFoliage: true,
       baseColorFactor: [0.92, 1.0, 0.72, 1],
       roughnessFactor: 0.42,
@@ -595,12 +401,21 @@ export async function loadVerdantWoodlandAssets(verdantDir) {
     );
     const branchRaw = extractMeshPrimitive(doc, binBuf, 0, (n) => /branch/i.test(n))[0].mesh;
     const leafRaw = extractMeshPrimitive(doc, binBuf, 0, (n) => /leave/i.test(n))[0].mesh;
+    const leafAlpha = tex(id, "island_tree_01_leaves_alpha_2k.png");
 
     const woodMerged = mergePrimitives([
-      simplifyMesh(trunkRaw, 18000, { maxError: 0.04 }),
-      simplifyMesh(branchRaw, 26000, { maxError: 0.05 })
+      simplifyMesh(trunkRaw, 8000, { maxError: 0.05 }),
+      simplifyMesh(branchRaw, 10000, { maxError: 0.06 })
     ]);
-    const leafCards = collapseUniformGridLeaves(leafRaw, 21, 24) ?? simplifyMesh(leafRaw, 180000);
+    // 22k compound 4-tri curved oak cards (2x fewer VG clusters with fuller leaf clusters)
+    const leafCards = optimizeCanopy(leafRaw, leafAlpha, {
+      label: "broadleaf_oak_01",
+      curved: true,
+      maxCards: 22000,
+      alphaCutoff: 0.24,
+      targetCoverage: 1.08,
+      maxCardScale: 1.38
+    });
     const centered = centerRootXZAndGroundY(woodMerged, leafCards);
     const scale = 2.05;
     const wood = transformMesh(centered.wood, scale);
@@ -617,7 +432,7 @@ export async function loadVerdantWoodlandAssets(verdantDir) {
     materials.island_oak01_leaves = {
       baseColor: tex(id, "island_tree_01_leaves_diff_2k.jpg"),
       normal: tex(id, "island_tree_01_leaves_nor_gl_2k.jpg"),
-      alpha: tex(id, "island_tree_01_leaves_alpha_2k.png"),
+      alpha: leafAlpha,
       isFoliage: true,
       baseColorFactor: [0.88, 1.0, 0.74, 1],
       roughnessFactor: 0.40,
@@ -647,12 +462,21 @@ export async function loadVerdantWoodlandAssets(verdantDir) {
     );
     const branchRaw = extractMeshPrimitive(doc, binBuf, 0, (n) => /branch/i.test(n))[0].mesh;
     const leafRaw = extractMeshPrimitive(doc, binBuf, 0, (n) => /leave/i.test(n))[0].mesh;
+    const leafAlpha = tex(id, "island_tree_02_leaves_alpha_2k.png");
 
     const woodMerged = mergePrimitives([
-      simplifyMesh(trunkRaw, 16000, { maxError: 0.04 }),
-      simplifyMesh(branchRaw, 22000, { maxError: 0.05 })
+      simplifyMesh(trunkRaw, 7000, { maxError: 0.05 }),
+      simplifyMesh(branchRaw, 10000, { maxError: 0.06 })
     ]);
-    const leafCards = collapseUniformGridLeaves(leafRaw, 21, 24) ?? simplifyMesh(leafRaw, 140000);
+    // 17k compound 4-tri curved oak cards (nearly 2x fewer VG clusters with fuller leaf clusters)
+    const leafCards = optimizeCanopy(leafRaw, leafAlpha, {
+      label: "broadleaf_oak_02",
+      curved: true,
+      maxCards: 17000,
+      alphaCutoff: 0.24,
+      targetCoverage: 1.08,
+      maxCardScale: 1.32
+    });
     const centered = centerRootXZAndGroundY(woodMerged, leafCards);
     const scale = 2.35;
     const wood = transformMesh(centered.wood, scale);
@@ -669,7 +493,7 @@ export async function loadVerdantWoodlandAssets(verdantDir) {
     materials.island_oak02_leaves = {
       baseColor: tex(id, "island_tree_02_leaves_diff_2k.jpg"),
       normal: tex(id, "island_tree_02_leaves_nor_gl_2k.jpg"),
-      alpha: tex(id, "island_tree_02_leaves_alpha_2k.png"),
+      alpha: leafAlpha,
       isFoliage: true,
       baseColorFactor: [0.90, 1.0, 0.72, 1],
       roughnessFactor: 0.40,
@@ -697,15 +521,19 @@ export async function loadVerdantWoodlandAssets(verdantDir) {
     const trunkRaw = extractMeshPrimitive(doc, binBuf, 0, (n) => /trunk/i.test(n))[0].mesh;
     const branchRaw = extractMeshPrimitive(doc, binBuf, 0, (n) => /branch/i.test(n))[0].mesh;
     const leafRaw = extractMeshPrimitive(doc, binBuf, 0, (n) => /leave/i.test(n))[0].mesh;
+    const leafAlpha = tex(id, "tree_small_02_leaves_alpha_2k.png");
 
     const woodMerged = mergePrimitives([
-      simplifyMesh(trunkRaw, 16000, { maxError: 0.04 }),
-      simplifyMesh(branchRaw, 22000, { maxError: 0.04 })
+      simplifyMesh(trunkRaw, 7000, { maxError: 0.05 }),
+      simplifyMesh(branchRaw, 10000, { maxError: 0.055 })
     ]);
-    // Simplify to clean game-ready budget (~160k tris) and inflate kept leaf islands 1.22x to retain >= 88% canopy fullness
+    // Preserve 3D branched multi-leaf twigs at 78k tris (2x fewer VG clusters) + 1.18x island fullness
     const leafSim = inflateLeafComponents(
-      simplifyMesh(leafRaw, 160000, { maxError: 0.045, permissive: false }),
-      1.22
+      simplifyMesh(leafRaw, 78000, { maxError: 0.06, permissive: false }),
+      1.18
+    );
+    console.log(
+      `[verdant-woodland] woodland_beech_01: preserved 3D multi-leaf twigs (${leafRaw.idx.length / 3}->${leafSim.idx.length / 3} tris)`
     );
     const centered = centerRootXZAndGroundY(woodMerged, leafSim);
     const scale = 2.15;
@@ -723,7 +551,7 @@ export async function loadVerdantWoodlandAssets(verdantDir) {
     materials.woodland_beech_leaves = {
       baseColor: tex(id, "tree_small_02_leaves_diff_2k.jpg"),
       normal: tex(id, "tree_small_02_leaves_nor_gl_2k.jpg"),
-      alpha: tex(id, "tree_small_02_leaves_alpha_2k.png"),
+      alpha: leafAlpha,
       isFoliage: true,
       baseColorFactor: [0.92, 1.0, 0.76, 1],
       roughnessFactor: 0.42,
@@ -748,6 +576,7 @@ export async function loadVerdantWoodlandAssets(verdantDir) {
   {
     const id = "searsia_lucida";
     const { doc, binBuf } = await readGltfAsset(join(rootDir, id));
+    const leafAlpha = tex(id, "searsia_lucida_alpha_2k.png");
     materials.searsia_lucida_wood = {
       baseColor: tex(id, "searsia_lucida_diff_2k.jpg"),
       normal: tex(id, "searsia_lucida_nor_gl_2k.jpg"),
@@ -759,7 +588,7 @@ export async function loadVerdantWoodlandAssets(verdantDir) {
     materials.searsia_lucida_foliage = {
       baseColor: tex(id, "searsia_lucida_diff_2k.jpg"),
       normal: tex(id, "searsia_lucida_nor_gl_2k.jpg"),
-      alpha: tex(id, "searsia_lucida_alpha_2k.png"),
+      alpha: leafAlpha,
       isFoliage: true,
       baseColorFactor: [0.88, 1.0, 0.72, 1],
       roughnessFactor: 0.42,
@@ -774,9 +603,17 @@ export async function loadVerdantWoodlandAssets(verdantDir) {
     for (const sp of specs) {
       const trunkRaw = extractMeshPrimitive(doc, binBuf, sp.meshIdx, (n) => n === "searsia_lucida")[0].mesh;
       const leavesList = extractMeshPrimitive(doc, binBuf, sp.meshIdx, (n) => /leave|twig/i.test(n)).map((x) => x.mesh);
-      const woodSim = simplifyMesh(trunkRaw, 14000, { maxError: 0.04 });
+      const woodSim = simplifyMesh(trunkRaw, 4500, { maxError: 0.055 });
+      // Keep 3D curved leaves+twigs lean (13k vs 28k) across 965 understory shrub placements
       const leafMerged = mergePrimitives(leavesList);
-      const centered = centerRootXZAndGroundY(woodSim, leafMerged);
+      const leafOpt = inflateLeafComponents(
+        simplifyMesh(leafMerged, 13000, { maxError: 0.065, permissive: true }),
+        1.16
+      );
+      console.log(
+        `[verdant-woodland] ${sp.name}: preserved 3D leaves+twigs (${leafMerged.idx.length / 3}->${leafOpt.idx.length / 3} tris)`
+      );
+      const centered = centerRootXZAndGroundY(woodSim, leafOpt);
       treeSpecies.push({
         speciesName: sp.name,
         tier: "shrub",
@@ -796,6 +633,7 @@ export async function loadVerdantWoodlandAssets(verdantDir) {
   {
     const id = "searsia_burchellii";
     const { doc, binBuf } = await readGltfAsset(join(rootDir, id));
+    const leafAlpha = tex(id, "searsia_burchellii_alpha_2k.png");
     materials.searsia_burchellii_wood = {
       baseColor: tex(id, "searsia_burchellii_diff_2k.jpg"),
       normal: tex(id, "searsia_burchellii_nor_gl_2k.jpg"),
@@ -807,7 +645,7 @@ export async function loadVerdantWoodlandAssets(verdantDir) {
     materials.searsia_burchellii_foliage = {
       baseColor: tex(id, "searsia_burchellii_diff_2k.jpg"),
       normal: tex(id, "searsia_burchellii_nor_gl_2k.jpg"),
-      alpha: tex(id, "searsia_burchellii_alpha_2k.png"),
+      alpha: leafAlpha,
       isFoliage: true,
       baseColorFactor: [0.86, 1.0, 0.70, 1],
       roughnessFactor: 0.44,
@@ -823,10 +661,17 @@ export async function loadVerdantWoodlandAssets(verdantDir) {
       const twigsRaw = extractMeshPrimitive(doc, binBuf, sp.meshIdx, (n) => /twig/i.test(n)).map((x) => x.mesh);
       const leavesRaw = extractMeshPrimitive(doc, binBuf, sp.meshIdx, (n) => /leave/i.test(n)).map((x) => x.mesh);
       const woodSim = mergePrimitives([
-        simplifyMesh(trunkRaw, 14000, { maxError: 0.05 }),
-        ...twigsRaw.map((tw) => simplifyMesh(tw, 12000, { maxError: 0.05 }))
+        simplifyMesh(trunkRaw, 4500, { maxError: 0.06 }),
+        ...twigsRaw.map((tw) => simplifyMesh(tw, 4500, { maxError: 0.06 }))
       ]);
-      const leafSim = collapseLeafComponentsToQuads(mergePrimitives(leavesRaw), 26000, 1.24);
+      // 16k compound tight-trimmed cards (2x fewer shrub clusters with fuller card scale)
+      const leafSim = optimizeCanopy(mergePrimitives(leavesRaw), leafAlpha, {
+        label: sp.name,
+        maxCards: 16000,
+        alphaCutoff: 0.22,
+        targetCoverage: 1.06,
+        maxCardScale: 1.48
+      });
       const centered = centerRootXZAndGroundY(woodSim, leafSim);
       treeSpecies.push({
         speciesName: sp.name,
@@ -842,21 +687,28 @@ export async function loadVerdantWoodlandAssets(verdantDir) {
   }
 
   // -------------------------------------------------------------------------
-  // 7. Channel B Ground Cover Additions: Grass Medium 02 (2 dense clumps) + Shrub 04 + Shrub 01
+  // 7. Channel B Ground Cover Additions: Decimated 3D Grass Tufts & Woodland Herbs (320-520 tris/clump)
   // -------------------------------------------------------------------------
   {
     const id = "grass_medium_02";
     const { doc, binBuf } = await readGltfAsset(join(rootDir, id));
-    for (const [meshIdx, key] of [
-      [3, "meadow_tuft_a"],
-      [4, "meadow_tuft_b"]
+    for (const [meshIdx, key, targetTris] of [
+      [3, "meadow_tuft_a", 400],
+      [4, "meadow_tuft_b", 320]
     ]) {
       const raw = extractMeshPrimitive(doc, binBuf, meshIdx, () => true)[0].mesh;
+      const decimated = inflateLeafComponents(
+        simplifyMesh(raw, targetTris, { maxError: 0.09, permissive: true }),
+        1.14
+      );
+      console.log(
+        `[verdant-woodland/GC] ${key}: decimated ${raw.idx.length / 3}->${decimated.idx.length / 3} tris`
+      );
       groundCoverMeshes.push({
         key,
         name: `grass_medium_02_${meshIdx}`,
         material: "grass_medium_02",
-        mesh: raw,
+        mesh: decimated,
         baseColor: tex(id, "grass_medium_02_diff_2k.jpg"),
         normal: tex(id, "grass_medium_02_nor_gl_2k.jpg"),
         alpha: tex(id, "grass_medium_02_alpha_2k.png"),
@@ -868,8 +720,15 @@ export async function loadVerdantWoodlandAssets(verdantDir) {
     const id = "shrub_04";
     const { doc, binBuf } = await readGltfAsset(join(rootDir, id));
     const raw = extractMeshPrimitive(doc, binBuf, 0, () => true)[0].mesh;
-    // Extract the lush right-most stem cluster (x in [-0.14, 0.08]), centered at (0, 0, 0) & simplified cleanly
-    const stem = simplifyMesh(extractCenteredXCluster(raw, -0.14, 0.08), 3200, { maxError: 0.04 });
+    // Extract the lush right-most stem cluster (x in [-0.14, 0.08]), decimated 7x for fast Channel B scatter
+    const cluster = extractCenteredXCluster(raw, -0.14, 0.08);
+    const stem = inflateLeafComponents(
+      simplifyMesh(cluster, 460, { maxError: 0.09, permissive: true }),
+      1.16
+    );
+    console.log(
+      `[verdant-woodland/GC] woodland_sapling_04: decimated ${cluster.idx.length / 3}->${stem.idx.length / 3} tris`
+    );
     groundCoverMeshes.push({
       key: "woodland_sapling_04",
       name: "shrub_04_sapling",
@@ -885,8 +744,15 @@ export async function loadVerdantWoodlandAssets(verdantDir) {
     const id = "shrub_01";
     const { doc, binBuf } = await readGltfAsset(join(rootDir, id));
     const raw = extractMeshPrimitive(doc, binBuf, 0, () => true)[0].mesh;
-    // Extract one centered lush broadleaf herb stem (x in [-0.55, 0.15])
-    const stem = simplifyMesh(extractCenteredXCluster(raw, -0.55, 0.15), 4200, { maxError: 0.04 });
+    // Extract one centered lush broadleaf herb stem (x in [-0.55, 0.15]), decimated 8x for fast Channel B scatter
+    const cluster = extractCenteredXCluster(raw, -0.55, 0.15);
+    const stem = inflateLeafComponents(
+      simplifyMesh(cluster, 520, { maxError: 0.09, permissive: true }),
+      1.16
+    );
+    console.log(
+      `[verdant-woodland/GC] woodland_herb_01: decimated ${cluster.idx.length / 3}->${stem.idx.length / 3} tris`
+    );
     groundCoverMeshes.push({
       key: "woodland_herb_01",
       name: "shrub_01_herb",

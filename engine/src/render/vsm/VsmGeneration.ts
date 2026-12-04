@@ -11,6 +11,7 @@ export type VsmInvalidationReason =
   | "none";
 export interface VsmGenerationInput {
   readonly deviceEpoch: number;
+  readonly partitionEpoch?: number;
   readonly scene: object;
   readonly sceneRevision: number;
   readonly casterRevision: number;
@@ -97,6 +98,7 @@ export class VsmGeneration {
     }
     for (const value of [
       input.deviceEpoch,
+      input.partitionEpoch ?? 0,
       input.sceneRevision,
       input.casterRevision,
       input.instanceRevision ?? 0,
@@ -115,6 +117,8 @@ export class VsmGeneration {
     }
     const previous = this.previous;
     const deviceChanged = previous !== null && previous.deviceEpoch !== input.deviceEpoch;
+    const partitionChanged =
+      previous !== null && (previous.partitionEpoch ?? 0) !== (input.partitionEpoch ?? 0);
     const sceneChanged = previous !== null && previous.scene !== input.scene;
     const sunChanged =
       previous !== null &&
@@ -154,7 +158,13 @@ export class VsmGeneration {
       );
     const resized = previous !== null && (previous.width !== input.width || previous.height !== input.height);
     const fullInvalidate =
-      this.forced || previous === null || deviceChanged || sceneChanged || sunChanged || profileChanged;
+      this.forced ||
+      previous === null ||
+      deviceChanged ||
+      partitionChanged ||
+      sceneChanged ||
+      sunChanged ||
+      profileChanged;
     const reason: VsmInvalidationReason =
       this.forced || previous === null
         ? "initial"
@@ -162,7 +172,7 @@ export class VsmGeneration {
           ? "device-epoch"
           : sceneChanged
             ? "scene"
-            : sunChanged || profileChanged
+            : sunChanged || profileChanged || partitionChanged
               ? "sun"
               : casterChanged || windInvalidation
                 ? "caster-publication"

@@ -35,6 +35,7 @@ import { cookOfflineScene } from "../../../engine/tools/cook-offline-scene.mjs";
 import { publishScenePackage } from "../../../engine/tools/extreme-web-asset/scene-package.mjs";
 import { verifyAssetRelease } from "../../../engine/tools/offline-release-verifier.mjs";
 import { loadVerdantWoodlandAssets } from "./verdant-woodland-loader.mjs";
+import { buildConiferBoughCanopy, synthesizeFirBoughAtlas } from "./conifer-bough-builder.mjs";
 import {
   buildCanopyShadeField,
   clamp,
@@ -373,18 +374,44 @@ function synthesizeWaterRippleNormalRgba(size = 512) {
 }
 
 /**
- * Composites the 2K 5-layer WickedEngine procedural terrain albedo + 1K blended normal map
- * using verified CC0 Poly Haven ground PBR textures:
- * - Region 0 (Base Meadow): Lush sunlit green forest meadow turf
- * - Region 1 (Steep Slope): Earthy rocky forest embankment
- * - Region 2 (Low Alt / Brook Bank): Damp mossy dark brook soil
- * - Region 3 (High Alt / Ridge): Warm conifer pine-needle floor
- * - Spline Trail (WickedEngine Dirt Path): Warm sandy-tan packed earth footpath with subtle wheel ruts
+ * Computes the exact linear RGB mean of an sRGB RGBA8 buffer so the runtime
+ * Material Graph can apply energy-neutral high-pass detail modulation (`det / mean`).
  */
-async function buildProceduralTerrainMaps(manifest, terrain, canopyShade, albedoSize = 2048, normalSize = 1024) {
+function computeLinearRgbMean(rgba) {
+  let rSum = 0, gSum = 0, bSum = 0;
+  const px = rgba.length >> 2;
+  for (let i = 0; i < rgba.length; i += 4) {
+    rSum += Math.pow(rgba[i] / 255, 2.2);
+    gSum += Math.pow(rgba[i + 1] / 255, 2.2);
+    bSum += Math.pow(rgba[i + 2] / 255, 2.2);
+  }
+  const inv = 1 / Math.max(1, px);
+  return [
+    Math.max(0.02, rSum * inv),
+    Math.max(0.02, gSum * inv),
+    Math.max(0.02, bSum * inv)
+  ];
+}
+
+/**
+ * Composites Terrain Option C (3A standard):
+ * - 4K (4096x4096) Streaming Virtual Texture macro albedo (5.8 cm/texel, organic trail verge breakup)
+ * - 2K (2048x2048) Streaming Virtual Texture macro normal (11.7 cm/texel)
+ * - 512x512 linear RGB splat weight + macro roughness map (R=trail/rock, G=forest/moss, B=roughness)
+ * - 3x 1024x1024 tiled CC0 Poly Haven detail PBR sets (albedo + normal) for ~0.4 cm/texel near relief
+ */
+async function buildProceduralTerrainMaps(
+  manifest,
+  terrain,
+  canopyShade,
+  albedoSize = 4096,
+  normalSize = 1024,
+  splatSize = 512,
+  detailSize = 1024
+) {
   const matInfo = manifest.materials.main_terrain;
-  const albTileSize = 512;
-  const normTileSize = 256;
+  const albTileSize = detailSize;
+  const normTileSize = detailSize;
   const layerAlbUrls = [
     matInfo.baseColorLayers?.[0] ?? matInfo.baseColor,
     matInfo.baseColorLayers?.[1] ?? matInfo.baseColor,
@@ -421,17 +448,23 @@ async function buildProceduralTerrainMaps(manifest, terrain, canopyShade, albedo
     return lerp(lerp(arr[i00], arr[i10], tx), lerp(arr[i01], arr[i11], tx), tz);
   };
 
-  // 2K Albedo composite (240 m world / 28 repeats = ~8.6 m/tile -> crisp 73 px/tile leaf & grit detail)
+  // Multi-frequency organic breakup so the dirt trail edge merges naturally with encroaching turf & stones
+  const organicVergeNoise = (u, v) =>
+    0.50 * Math.sin(u * 137.0 + Math.cos(v * 119.0) * 1.8) +
+    0.32 * Math.cos(v * 223.0 - Math.sin(u * 191.0) * 1.5) +
+    0.18 * Math.sin((u + v) * 347.0);
+
+  // 4K Macro Albedo composite (SVT-streamed)
   const outAlb = new Uint8Array(albedoSize * albedoSize * 4);
-  const tileRepeat = 28.0;
+  const tileRepeat = 32.0;
   for (let py = 0; py < albedoSize; py++) {
     const v = py / (albedoSize - 1);
     const ty = Math.floor(((v * tileRepeat) % 1) * albTileSize);
-    const tyTrail = Math.floor(((v * 38.0) % 1) * albTileSize);
+    const tyTrail = Math.floor(((v * 44.0) % 1) * albTileSize);
     for (let px = 0; px < albedoSize; px++) {
       const u = px / (albedoSize - 1);
       const tx = Math.floor(((u * tileRepeat) % 1) * albTileSize);
-      const txTrail = Math.floor(((u * 38.0) % 1) * albTileSize);
+      const txTrail = Math.floor(((u * 44.0) % 1) * albTileSize);
       const to = (ty * albTileSize + tx) * 4;
       const toTrail = (tyTrail * albTileSize + txTrail) * 4;
 
@@ -442,60 +475,63 @@ async function buildProceduralTerrainMaps(manifest, terrain, canopyShade, albedo
         sampleBilerp(regions, u, v, 4, 3) / 255
       ];
       weightNorm4(r);
-      const trail = sampleBilerp(splineTrail, u, v, 1, 0) / 255;
+      const trailRaw = sampleBilerp(splineTrail, u, v, 1, 0) / 255;
+      const vergeJitter = organicVergeNoise(u, v) * 0.24;
+      const trail = trailRaw > 0.01 ? smoothstep(0.14, 0.86, trailRaw + vergeJitter * (1.0 - Math.abs(trailRaw * 2.0 - 1.0))) : 0;
       const brook = sampleBilerp(splineBrook, u, v, 1, 0) / 255;
       const shade = sampleBilerp(canopyShade, u, v, 1, 0) / 255;
 
-      // Macro tonal variation so large sunlit hillsides never show visible tiling
+      // Multi-scale macro tonal variation so hillsides never show visible tiling
       const macroVar =
-        0.90 +
+        0.88 +
         0.09 * Math.sin(u * 27.0 + Math.cos(v * 21.0) * 1.4) +
-        0.06 * Math.cos(v * 37.0 - u * 17.0);
+        0.06 * Math.cos(v * 37.0 - u * 17.0) +
+        0.04 * Math.sin(u * 71.0 + v * 53.0);
 
       // Region 0 (Meadow Grass Turf): deep lush temperate meadow moss-green ground hiding grass roots seamlessly
-      const meadowR = (alb1[to] * 0.68 + alb0[to] * 0.32) * 0.50;
-      const meadowG = (alb1[to + 1] * 0.68 + alb0[to + 1] * 0.32) * 0.84;
-      const meadowB = (alb1[to + 2] * 0.68 + alb0[to + 2] * 0.32) * 0.38;
+      const meadowR = (alb1[to] * 0.68 + alb0[to] * 0.32) * 0.48;
+      const meadowG = (alb1[to + 1] * 0.68 + alb0[to + 1] * 0.32) * 0.80;
+      const meadowB = (alb1[to + 2] * 0.68 + alb0[to + 2] * 0.32) * 0.35;
 
       // Region 1 (Steep Earthy/Rocky Bank): rich dark loamy soil + stone grit
-      const slopeR = alb2[to] * 0.62;
-      const slopeG = alb2[to + 1] * 0.58;
-      const slopeB = alb2[to + 2] * 0.46;
+      const slopeR = alb2[to] * 0.60;
+      const slopeG = alb2[to + 1] * 0.56;
+      const slopeB = alb2[to + 2] * 0.44;
 
       // Region 2 (Low Alt Brook Bank): deep damp emerald mossy dark earth
-      const lowR = alb1[to] * 0.38;
-      const lowG = alb1[to + 1] * 0.66;
-      const lowB = alb1[to + 2] * 0.32;
+      const lowR = alb1[to] * 0.36;
+      const lowG = alb1[to + 1] * 0.64;
+      const lowB = alb1[to + 2] * 0.30;
 
-      // Region 3 (High Alt Woodland Ridge): rich dark forest humus + lush mossy understory
-      const highR = (alb0[to] * 0.55 + alb1[to] * 0.45) * 0.54;
-      const highG = (alb0[to + 1] * 0.55 + alb1[to + 1] * 0.45) * 0.70;
-      const highB = (alb0[to + 2] * 0.55 + alb1[to + 2] * 0.45) * 0.40;
+      // Region 3 (High Alt Woodland Ridge): rich dark forest humus + pine-needle litter
+      const highR = (alb0[to] * 0.60 + alb1[to] * 0.40) * 0.52;
+      const highG = (alb0[to + 1] * 0.60 + alb1[to + 1] * 0.40) * 0.66;
+      const highB = (alb0[to + 2] * 0.60 + alb1[to + 2] * 0.40) * 0.36;
 
       let cr = meadowR * r[0] + slopeR * r[1] + lowR * r[2] + highR * r[3];
       let cg = meadowG * r[0] + slopeG * r[1] + lowG * r[2] + highG * r[3];
       let cb = meadowB * r[0] + slopeB * r[1] + lowB * r[2] + highB * r[3];
 
-      // Deep shaded broadleaf & conifer grove floor shifts toward damp leaf-mold & emerald moss
-      const groveFloor = smoothstep(0.24, 0.85, shade) * (1 - trail);
-      cr = lerp(cr, (alb0[to] * 0.62 + alb1[to] * 0.38) * 0.50, groveFloor * 0.50);
-      cg = lerp(cg, (alb0[to + 1] * 0.62 + alb1[to + 1] * 0.38) * 0.58, groveFloor * 0.50);
-      cb = lerp(cb, (alb0[to + 2] * 0.62 + alb1[to + 2] * 0.38) * 0.36, groveFloor * 0.50);
+      // Deep shaded broadleaf & conifer grove floor shifts toward rich damp leaf-mold & pine litter
+      const groveFloor = smoothstep(0.20, 0.84, shade) * (1 - trail);
+      cr = lerp(cr, (alb0[to] * 0.68 + alb1[to] * 0.32) * 0.48, groveFloor * 0.56);
+      cg = lerp(cg, (alb0[to + 1] * 0.68 + alb1[to + 1] * 0.32) * 0.54, groveFloor * 0.56);
+      cb = lerp(cb, (alb0[to + 2] * 0.68 + alb1[to + 2] * 0.32) * 0.32, groveFloor * 0.56);
 
-      // Damp brook bed darkening
+      // Damp brook bed & wet bank darkening
       if (brook > 0.01) {
-        cr = lerp(cr, alb2[to] * 0.36, brook * 0.85);
-        cg = lerp(cg, alb2[to + 1] * 0.40, brook * 0.85);
-        cb = lerp(cb, alb2[to + 2] * 0.34, brook * 0.85);
+        cr = lerp(cr, alb2[to] * 0.34, brook * 0.88);
+        cg = lerp(cg, alb2[to + 1] * 0.38, brook * 0.88);
+        cb = lerp(cb, alb2[to + 2] * 0.32, brook * 0.88);
       }
 
-      // WickedEngine Spline Dirt Trail: warm sunlit golden-tan forest path (matching wicked_steam_0.jpg!)
+      // Organic Dirt Trail: earthy packed soil + gravel shoulders + subtle compacted center ruts
       if (trail > 0.01) {
         const trackEdge = Math.sin(trail * Math.PI);
-        const rutTone = 1.0 - 0.12 * Math.pow(trackEdge, 2.0);
-        const pathR = (alb2[toTrail] * 0.62 + alb0[toTrail] * 0.38) * 1.16 * rutTone;
-        const pathG = (alb2[toTrail + 1] * 0.62 + alb0[toTrail + 1] * 0.38) * 0.96 * rutTone;
-        const pathB = (alb2[toTrail + 2] * 0.62 + alb0[toTrail + 2] * 0.38) * 0.66 * rutTone;
+        const rutTone = 1.0 - 0.16 * Math.pow(trackEdge, 1.8) - 0.08 * smoothstep(0.55, 0.95, trail);
+        const pathR = (alb2[toTrail] * 0.64 + alb0[toTrail] * 0.36) * 1.04 * rutTone;
+        const pathG = (alb2[toTrail + 1] * 0.64 + alb0[toTrail + 1] * 0.36) * 0.86 * rutTone;
+        const pathB = (alb2[toTrail + 2] * 0.64 + alb0[toTrail + 2] * 0.36) * 0.58 * rutTone;
         cr = lerp(cr, pathR, trail);
         cg = lerp(cg, pathG, trail);
         cb = lerp(cb, pathB, trail);
@@ -509,7 +545,7 @@ async function buildProceduralTerrainMaps(manifest, terrain, canopyShade, albedo
     }
   }
 
-  // 1K Normal map composite (encodes cleanly within resident AVIF single-item budget)
+  // 2K Macro Normal map composite (SVT-streamed)
   const outNorm = new Uint8Array(normalSize * normalSize * 4);
   for (let py = 0; py < normalSize; py++) {
     const v = py / (normalSize - 1);
@@ -528,7 +564,6 @@ async function buildProceduralTerrainMaps(manifest, terrain, canopyShade, albedo
       weightNorm4(r);
       const trail = sampleBilerp(splineTrail, u, v, 1, 0) / 255;
 
-      // Blend tangent-space XY slopes from the 3 CC0 ground normal maps
       const w0 = r[0] + r[3] * 0.7;
       const w1 = r[2] + r[3] * 0.3;
       const w2 = r[1] + trail * 1.4;
@@ -543,7 +578,7 @@ async function buildProceduralTerrainMaps(manifest, terrain, canopyShade, albedo
           ((norm1[to + 1] / 255) * 2 - 1) * w1 +
           ((norm2[to + 1] / 255) * 2 - 1) * w2) /
         wSum;
-      const damp = lerp(0.85, 0.55, trail); // packed dirt path is slightly smoother than rough forest floor
+      const damp = lerp(0.82, 0.58, trail);
       const sx = nx * damp;
       const sy = ny * damp;
       const sz = Math.sqrt(Math.max(0.05, 1 - sx * sx - sy * sy));
@@ -555,7 +590,58 @@ async function buildProceduralTerrainMaps(manifest, terrain, canopyShade, albedo
     }
   }
 
-  return { albedoRgba: outAlb, normalRgba: outNorm };
+  // 512x512 Linear RGB Splat Weight + Macro Roughness map (R=trail/gravel, G=forest/humus, B=macroRoughness)
+  const splatOrmRgba = new Uint8Array(splatSize * splatSize * 4);
+  for (let py = 0; py < splatSize; py++) {
+    const v = py / (splatSize - 1);
+    for (let px = 0; px < splatSize; px++) {
+      const u = px / (splatSize - 1);
+      const r = [
+        sampleBilerp(regions, u, v, 4, 0) / 255,
+        sampleBilerp(regions, u, v, 4, 1) / 255,
+        sampleBilerp(regions, u, v, 4, 2) / 255,
+        sampleBilerp(regions, u, v, 4, 3) / 255
+      ];
+      weightNorm4(r);
+      const trailRaw = sampleBilerp(splineTrail, u, v, 1, 0) / 255;
+      const vergeJitter = organicVergeNoise(u, v) * 0.22;
+      const trail = trailRaw > 0.01 ? smoothstep(0.14, 0.86, trailRaw + vergeJitter * (1.0 - Math.abs(trailRaw * 2.0 - 1.0))) : 0;
+      const brook = sampleBilerp(splineBrook, u, v, 1, 0) / 255;
+      const shade = sampleBilerp(canopyShade, u, v, 1, 0) / 255;
+
+      let wTrail = clamp(trail + r[1] * 0.78 * (1 - trail), 0, 1);
+      let wForest = clamp((r[3] * 0.85 + r[2] * 0.65 + smoothstep(0.22, 0.82, shade) * 0.72) * (1 - wTrail), 0, 1);
+      const sumTF = wTrail + wForest;
+      if (sumTF > 1.0) {
+        wTrail /= sumTF;
+        wForest /= sumTF;
+      }
+      const wMeadow = clamp(1.0 - wTrail - wForest, 0, 1);
+      let macroRough = wMeadow * 0.86 + wForest * 0.82 + wTrail * 0.93;
+      macroRough = lerp(macroRough, 0.60, smoothstep(0.15, 0.85, brook));
+
+      const o = (py * splatSize + px) * 4;
+      splatOrmRgba[o] = clamp(Math.round(wTrail * 255), 0, 255);
+      splatOrmRgba[o + 1] = clamp(Math.round(wForest * 255), 0, 255);
+      splatOrmRgba[o + 2] = clamp(Math.round(macroRough * 255), 0, 255);
+      splatOrmRgba[o + 3] = 255;
+    }
+  }
+
+  return {
+    albedoRgba: outAlb,
+    albedoSize,
+    normalRgba: outNorm,
+    normalSize,
+    splatOrmRgba,
+    splatSize,
+    detailSize,
+    detailLayers: {
+      meadow: { albedoRgba: alb1, normalRgba: norm1, linearMean: computeLinearRgbMean(alb1) },
+      forest: { albedoRgba: alb0, normalRgba: norm0, linearMean: computeLinearRgbMean(alb0) },
+      trail: { albedoRgba: alb2, normalRgba: norm2, linearMean: computeLinearRgbMean(alb2) }
+    }
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -845,6 +931,59 @@ async function main() {
       inlineMesh: sp.canopy
     });
   }
+
+  // Upgrade sparse microscopic single-needle conifer canopies into lush, real-world-scale
+  // 3D arched & crossed multi-needle Silver Fir boughs anchored along the scanned branches.
+  const firBoughAtlas = synthesizeFirBoughAtlas(1024, 7331);
+  const coniferCanopySpecs = [
+    {
+      name: "silver_fir_01_canopy",
+      cellSize: 0.25,
+      minNeedlesPerCell: 2,
+      doubleSprayThreshold: 4,
+      baseLength: 0.48,
+      tipLength: 0.26,
+      baseWidth: 0.36,
+      tipWidth: 0.20,
+      seed: 4109
+    },
+    {
+      name: "silver_fir_03_canopy",
+      cellSize: 0.24,
+      minNeedlesPerCell: 2,
+      doubleSprayThreshold: 4,
+      baseLength: 0.46,
+      tipLength: 0.25,
+      baseWidth: 0.35,
+      tipWidth: 0.20,
+      seed: 4217
+    },
+    {
+      name: "fir_sapling_medium_a_canopy",
+      cellSize: 0.18,
+      minNeedlesPerCell: 2,
+      doubleSprayThreshold: 5,
+      baseLength: 0.30,
+      tipLength: 0.16,
+      baseWidth: 0.23,
+      tipWidth: 0.14,
+      seed: 4327
+    }
+  ];
+  for (const spec of coniferCanopySpecs) {
+    const rawProto = protoByName.get(spec.name);
+    if (!rawProto) continue;
+    const rawPos = new Float32Array(geomBuf, rawProto.posOff, rawProto.posBytes / 4);
+    const rawIdx = new Uint32Array(geomBuf, rawProto.idxOff, rawProto.idxBytes / 4);
+    const boughMesh = buildConiferBoughCanopy(
+      { pos: rawPos, idx: rawIdx },
+      { ...spec, label: spec.name }
+    );
+    protoByName.set(spec.name, {
+      ...rawProto,
+      inlineMesh: boughMesh
+    });
+  }
   const selectedTreeSpecies = [
     ...verdant.treeSpecies.map((sp) => ({
       name: sp.speciesName,
@@ -1076,13 +1215,22 @@ async function main() {
       JSON.stringify(countByKind)
   );
 
-  // Build 2K 5-layer procedural terrain albedo + 1K normal + 512x512 Channel B root albedoMap
-  const { albedoRgba: terrainAlbedoRgba, normalRgba: terrainNormalRgba } =
-    await buildProceduralTerrainMaps(manifest, terrain, canopyShade, 2048, 1024);
+  // Build Terrain Option C: 4K SVT macro albedo + 2K SVT macro normal + 512px linear splat + 3x 1K tiled PBR details
+  const terrainMaps = await buildProceduralTerrainMaps(manifest, terrain, canopyShade, 4096, 1024, 512, 1024);
+  const {
+    albedoRgba: terrainAlbedoRgba,
+    albedoSize: terrainAlbedoSize,
+    normalRgba: terrainNormalRgba,
+    normalSize: terrainNormalSize,
+    splatOrmRgba: terrainSplatOrmRgba,
+    splatSize: terrainSplatSize,
+    detailSize: terrainDetailSize,
+    detailLayers: terrainDetailLayers
+  } = terrainMaps;
 
   const { data: alb512Buf } = await sharp(
     Buffer.from(terrainAlbedoRgba.buffer, terrainAlbedoRgba.byteOffset, terrainAlbedoRgba.byteLength),
-    { raw: { width: 2048, height: 2048, channels: 4 } }
+    { raw: { width: terrainAlbedoSize, height: terrainAlbedoSize, channels: 4 } }
   )
     .resize(512, 512, { fit: "fill" })
     .raw()
@@ -1152,38 +1300,61 @@ async function main() {
     let albedoFile = null;
     let normalFile = null;
 
-    if (info?.baseColor) {
-      const rgba = await loadCombinedRgba(info.baseColor, {
-        alphaUri: isFoliage ? info.alpha : null,
-        alphaInvert: Boolean(info.alphaInvert),
-        size: albedoSize,
-        isSrgb: true,
-        bleed: isFoliage && Boolean(info.alpha)
-      });
-      const png = await encodeRgbaPng(rgba, albedoSize, albedoSize);
-      const added = await addPngTexture(`mat_${matName}_albedo`, png, 0);
-      baseColorTexIndex = added.texIndex;
-      albedoFile = added.fileName;
-    }
-    if (info?.normal) {
-      const rgba = await decodeRgbaResized(info.normal, 512, { isSrgb: false });
-      const png = await encodeRgbaPng(rgba, 512, 512);
-      const added = await addPngTexture(`mat_${matName}_normal`, png, 0);
-      normalTexIndex = added.texIndex;
-      normalFile = added.fileName;
+    if (matName === "fir_twig") {
+      const pngAlb = await encodeRgbaPng(firBoughAtlas.albedoRgba, firBoughAtlas.width, firBoughAtlas.height);
+      const addedAlb = await addPngTexture(`mat_${matName}_albedo`, pngAlb, 0);
+      baseColorTexIndex = addedAlb.texIndex;
+      albedoFile = addedAlb.fileName;
+
+      const { data: norm512Buf } = await sharp(
+        Buffer.from(firBoughAtlas.normalRgba.buffer, firBoughAtlas.normalRgba.byteOffset, firBoughAtlas.normalRgba.byteLength),
+        { raw: { width: firBoughAtlas.width, height: firBoughAtlas.height, channels: 4 } }
+      )
+        .resize(512, 512, { fit: "fill", kernel: sharp.kernel.mitchell })
+        .raw()
+        .toBuffer({ resolveWithObject: true });
+      const pngNorm = await encodeRgbaPng(
+        new Uint8Array(norm512Buf.buffer, norm512Buf.byteOffset, norm512Buf.byteLength),
+        512,
+        512
+      );
+      const addedNorm = await addPngTexture(`mat_${matName}_normal`, pngNorm, 0);
+      normalTexIndex = addedNorm.texIndex;
+      normalFile = addedNorm.fileName;
+    } else {
+      if (info?.baseColor) {
+        const rgba = await loadCombinedRgba(info.baseColor, {
+          alphaUri: isFoliage ? info.alpha : null,
+          alphaInvert: Boolean(info.alphaInvert),
+          size: albedoSize,
+          isSrgb: true,
+          bleed: isFoliage && Boolean(info.alpha)
+        });
+        const png = await encodeRgbaPng(rgba, albedoSize, albedoSize);
+        const added = await addPngTexture(`mat_${matName}_albedo`, png, 0);
+        baseColorTexIndex = added.texIndex;
+        albedoFile = added.fileName;
+      }
+      if (info?.normal) {
+        const rgba = await decodeRgbaResized(info.normal, 512, { isSrgb: false });
+        const png = await encodeRgbaPng(rgba, 512, 512);
+        const added = await addPngTexture(`mat_${matName}_normal`, png, 0);
+        normalTexIndex = added.texIndex;
+        normalFile = added.fileName;
+      }
     }
 
     const baseColorFactor = info?.baseColorFactor
       ? info.baseColorFactor
       : isFoliage
         ? matName === "fir_twig"
-          ? [0.58, 0.78, 0.44, 1]
+          ? [0.95, 1.0, 0.90, 1]
           : [0.76, 0.88, 0.62, 1]
         : [1, 1, 1, 1];
     const roughnessFactor =
       info?.roughnessFactor ??
-      (isFoliage ? 0.44 : matName.startsWith("rock_moss") ? 0.78 : 0.88);
-    const alphaCutoff = info?.alphaCutoff ?? 0.28;
+      (matName === "fir_twig" ? 0.74 : isFoliage ? 0.44 : matName.startsWith("rock_moss") ? 0.78 : 0.88);
+    const alphaCutoff = matName === "fir_twig" ? 0.30 : (info?.alphaCutoff ?? 0.28);
     const translucencyWeight = info?.translucencyWeight ?? 0.58;
 
     const matIdx = materials.length;
@@ -1223,27 +1394,59 @@ async function main() {
     };
   }
 
-  // Terrain material (`main_terrain`)
+  // Terrain material (`main_terrain`: 4K SVT macro albedo + 2K SVT macro normal + 512px linear splat/roughness)
   {
-    const terrainAlbPng = await encodeRgbaPng(terrainAlbedoRgba, 2048, 2048);
+    const terrainAlbPng = await encodeRgbaPng(terrainAlbedoRgba, terrainAlbedoSize, terrainAlbedoSize);
     const addedAlb = await addPngTexture("mat_main_terrain_albedo", terrainAlbPng, 1);
-    const terrainNormPng = await encodeRgbaPng(terrainNormalRgba, 1024, 1024);
+    const terrainNormPng = await encodeRgbaPng(terrainNormalRgba, terrainNormalSize, terrainNormalSize);
     const addedNorm = await addPngTexture("mat_main_terrain_normal", terrainNormPng, 1);
+    const terrainSplatPng = await encodeRgbaPng(terrainSplatOrmRgba, terrainSplatSize, terrainSplatSize);
+    const addedSplat = await addPngTexture("mat_main_terrain_splat_orm", terrainSplatPng, 1);
     const matIdx = materials.length;
     materials.push({
       name: "main_terrain",
       pbrMetallicRoughness: {
-        baseColorFactor: [0.84, 0.84, 0.80, 1],
+        baseColorFactor: [0.86, 0.86, 0.82, 1],
         metallicFactor: 0.0,
         roughnessFactor: 0.90,
-        baseColorTexture: { index: addedAlb.texIndex }
+        baseColorTexture: { index: addedAlb.texIndex },
+        metallicRoughnessTexture: { index: addedSplat.texIndex }
       },
+      occlusionTexture: { index: addedSplat.texIndex, strength: 1.0 },
       normalTexture: { index: addedNorm.texIndex },
       doubleSided: false,
       alphaMode: "OPAQUE"
     });
     gltfMaterialIndexByName.set("main_terrain", matIdx);
     gltfMaterialNames.push("main_terrain");
+  }
+
+  // 3 tiled 1K CC0 Detail PBR carrier materials cooked into Schema6 Resident BC7/BC5 for the Terrain AppearanceGraph
+  const terrainDetailCarrierNames = [
+    ["terrain_detail_meadow", terrainDetailLayers.meadow],
+    ["terrain_detail_forest", terrainDetailLayers.forest],
+    ["terrain_detail_trail", terrainDetailLayers.trail]
+  ];
+  for (const [detName, detLayer] of terrainDetailCarrierNames) {
+    const detAlbPng = await encodeRgbaPng(detLayer.albedoRgba, terrainDetailSize, terrainDetailSize);
+    const addedDetAlb = await addPngTexture(`mat_${detName}_albedo`, detAlbPng, 0);
+    const detNormPng = await encodeRgbaPng(detLayer.normalRgba, terrainDetailSize, terrainDetailSize);
+    const addedDetNorm = await addPngTexture(`mat_${detName}_normal`, detNormPng, 0);
+    const matIdx = materials.length;
+    materials.push({
+      name: detName,
+      pbrMetallicRoughness: {
+        baseColorFactor: [1, 1, 1, 1],
+        metallicFactor: 0.0,
+        roughnessFactor: 0.88,
+        baseColorTexture: { index: addedDetAlb.texIndex }
+      },
+      normalTexture: { index: addedDetNorm.texIndex },
+      doubleSided: false,
+      alphaMode: "OPAQUE"
+    });
+    gltfMaterialIndexByName.set(detName, matIdx);
+    gltfMaterialNames.push(detName);
   }
 
   // Woodland brook water material (`woodland_brook_water`)
@@ -1326,13 +1529,11 @@ async function main() {
     totalUniqueTriangles += idx.length / 3;
   }
 
-  // Add procedural WickedEngine chunked terrain meshes (4x4 seamless 80m x 80m chunks, 41x41 verts each = 51,200 tris total)
-  // Chunking matches WickedEngine wiTerrain's native Chunk layout, keeps Mesh SDF assembly tiny,
-  // and dramatically improves frustum culling & VSM page locality at runtime!
+  // Add procedural WickedEngine chunked terrain meshes (4x4 seamless chunks, 65x65 verts each = 131,072 tris, 1.25 m grid)
   const terrainChunkMeshes = [];
   {
     const chunksPerAxis = 4;
-    const chunkVerts = 41; // 40 quads/side -> 2.0 m cell spacing, exact shared vertices along chunk seams
+    const chunkVerts = 65; // 64 quads/side -> ~0.94 m spacing, smooth trail ruts & brook banks
     const chunkWorldSize = WORLD_SIZE / chunksPerAxis;
     const step = chunkWorldSize / (chunkVerts - 1);
     const terrainMatIdx = gltfMaterialIndexByName.get("main_terrain");
@@ -1421,7 +1622,7 @@ async function main() {
         rotation: rot,
         scale: [pl.scale, pl.scale, pl.scale]
       };
-      if (treeSpec.tier === "small") {
+      if (treeSpec.tier === "small" || treeSpec.tier === "shrub") {
         canopyNode.extras = { castShadow: false, receiveShadow: true };
       }
       nodes.push(canopyNode);
@@ -1442,6 +1643,33 @@ async function main() {
     mesh: brookWaterMeshIdx,
     extras: { castShadow: false, receiveShadow: true }
   });
+  // 3 tiny underground 2cm carrier triangles placed under the hero trail sightline so all 3x 1K Detail PBR
+  // materials arrive in the initial frustum batch (zero duplicate shader recompile & zero glossy fallback flash).
+  const carrierAnchor = trailSpline.sampleAtFraction(0.52);
+  const carrierY = terrain.sampleSurface(carrierAnchor.x, carrierAnchor.z).y - 0.45;
+  for (const [detName] of terrainDetailCarrierNames) {
+    const carrierPos = new Float32Array([
+      carrierAnchor.x - 0.01, carrierY, carrierAnchor.z - 0.01,
+      carrierAnchor.x + 0.01, carrierY, carrierAnchor.z - 0.01,
+      carrierAnchor.x,        carrierY, carrierAnchor.z + 0.01
+    ]);
+    const carrierNorm = new Float32Array([0, 1, 0, 0, 1, 0, 0, 1, 0]);
+    const carrierUv = new Float32Array([0, 0, 1, 0, 0.5, 1]);
+    const carrierIdx = new Uint32Array([0, 2, 1]);
+    const carrierMeshIdx = addMeshPrimitive(
+      `${detName}_carrier`,
+      carrierPos,
+      carrierNorm,
+      carrierUv,
+      carrierIdx,
+      gltfMaterialIndexByName.get(detName)
+    );
+    nodes.push({
+      name: `${detName}_carrier`,
+      mesh: carrierMeshIdx,
+      extras: { castShadow: false, receiveShadow: false }
+    });
+  }
 
   const gltfDoc = {
     asset: { version: "2.0", generator: "eengine-procedural-forest-prepare-v1" },
@@ -1471,7 +1699,7 @@ async function main() {
   // =========================================================================
   const tStageB = performance.now();
   if (!flags.has("--skip-scene-cook") || !existsSync(join(cookOutDir, "release.json"))) {
-    console.log("[prepare:procedural-forest] Stage B: Running EEngine native offline cook (resident --fixed)...");
+    console.log("[prepare:procedural-forest] Stage B: Running EEngine native offline cook (main_terrain SVT + resident --fixed)...");
     await rm(cookOutDir, { recursive: true, force: true });
     await cookOfflineScene({
       input: glbPath,
@@ -1480,6 +1708,7 @@ async function main() {
       prepareConcurrency: 2,
       cookThreads: 4,
       tiled: false,
+      virtualMaterials: ["main_terrain"],
       cookMode: "fixed",
       assemblyBaseBytes: 1280 * 1024 * 1024,
       domainCapacityBytes: 1536 * 1024 * 1024,
@@ -1507,9 +1736,18 @@ async function main() {
   assert.equal(liveMaterials.length, materialProduct.instances.length);
   const gltfToCookedMaterial = new Map(liveMaterials.map((gltfMatIdx, slot) => [gltfMatIdx, slot]));
   const foliageMaterialIndices = [];
+  const firMaterialIndices = [];
+  const terrainMaterialIndices = {};
   for (let slot = 0; slot < liveMaterials.length; slot++) {
     const matName = gltfMaterialNames[liveMaterials[slot]];
-    if (preparedMaterialFiles[matName]?.isFoliage === true) foliageMaterialIndices.push(slot);
+    if (preparedMaterialFiles[matName]?.isFoliage === true) {
+      foliageMaterialIndices.push(slot);
+      if (/fir/i.test(matName)) firMaterialIndices.push(slot);
+    }
+    if (matName === "main_terrain") terrainMaterialIndices.main = slot;
+    else if (matName === "terrain_detail_meadow") terrainMaterialIndices.detailMeadow = slot;
+    else if (matName === "terrain_detail_forest") terrainMaterialIndices.detailForest = slot;
+    else if (matName === "terrain_detail_trail") terrainMaterialIndices.detailTrail = slot;
   }
 
   const meshToModelIndex = new Map();
@@ -2160,7 +2398,14 @@ Object.assign(window, { __runOfflineImpostorBake: runBake });
     releaseId: verifiedRelease.root.releaseId,
     glbSha256: glbHash,
     foliageMaterialIndices,
+    firMaterialIndices,
+    terrainMaterialIndices,
     impostorByModel,
+    terrainDetailMeans: {
+      meadow: terrainDetailLayers.meadow.linearMean,
+      forest: terrainDetailLayers.forest.linearMean,
+      trail: terrainDetailLayers.trail.linearMean
+    },
     viewpoints,
     stats: {
       worldSizeMeters: WORLD_SIZE,

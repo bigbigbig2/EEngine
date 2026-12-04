@@ -105,7 +105,12 @@ export class ShadowGeometryWork {
     );
     let bounds: ShadowMeshletBounds;
     try {
-      bounds = new ShadowMeshletBounds(this.graphics.device, execution, this.graphics.resource_accounting);
+      bounds = new ShadowMeshletBounds(
+        this.graphics.device,
+        execution,
+        this.graphics.resource_accounting,
+        existing?.bounds
+      );
     } catch (error) {
       execution.destroy();
       throw error;
