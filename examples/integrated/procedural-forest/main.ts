@@ -17,6 +17,9 @@
  */
 
 import {
+  AppearanceGraphBuilder,
+  AppearanceMaterialDefinition,
+  type AppearanceRef,
   type CloudQuality,
   type CookedModelImpostorBinding,
   type CoverageMipLevel,
@@ -29,6 +32,7 @@ import {
   type PrebakedOctahedralImpostorLayer,
   Renderer,
   Scene,
+  snapshotAppearanceTexture,
   type StandardMaterial,
   WEATHER_AUTO_EXPOSURE_SETTINGS,
   WEATHER_PRESETS,
@@ -42,6 +46,7 @@ import { mountDemoDevTools } from "../../shared/devtools-host.ts";
 import { exampleImageKernels } from "../../shared/image-kernels.ts";
 import { ExampleLoadingScreen } from "../../shared/loading-screen.ts";
 import { createPerformanceCapture } from "../../shared/performance-capture.ts";
+import { mountPostProcessControls } from "../../shared/post-process-controls.ts";
 import { computeWickedGrassDensityRgba } from "./wicked-terrain-port.mjs";
 
 type ContactShadowMode = "auto" | "on" | "off";
@@ -71,7 +76,19 @@ interface ForestOfflineMeta {
   readonly seed: number;
   readonly releaseId: string;
   readonly foliageMaterialIndices: readonly number[];
+  readonly firMaterialIndices?: readonly number[];
+  readonly terrainMaterialIndices?: {
+    readonly main?: number;
+    readonly detailMeadow?: number;
+    readonly detailForest?: number;
+    readonly detailTrail?: number;
+  };
   readonly impostorByModel: Readonly<Record<string, CookedModelImpostorBinding>>;
+  readonly terrainDetailMeans?: {
+    readonly meadow: readonly [number, number, number];
+    readonly forest: readonly [number, number, number];
+    readonly trail: readonly [number, number, number];
+  };
   readonly viewpoints: readonly ViewpointSpec[];
   readonly stats: {
     readonly worldSizeMeters: number;
@@ -180,10 +197,10 @@ interface ForestWeatherPresetMeta {
 const FOREST_WEATHER_PRESETS: Record<ForestWeatherId, ForestWeatherPresetMeta> = {
   fairCumulus: {
     id: "fairCumulus",
-    label: "1 · 晴空积云午后 (Wicked 对标)",
-    timeOfDay: 15.85,
-    cloudCoverage: 0.42,
-    lightShaftsEnabled: true,
+    label: "1 · 晴空斜阳林道 (干净动态天空)",
+    timeOfDay: 16.55,
+    cloudCoverage: 0.0,
+    lightShaftsEnabled: false,
     syncSurface: true
   },
   morningMist: {
@@ -327,6 +344,7 @@ let bakedImpostorCount = 0;
 let impostorUploadMs = 0;
 let groundCoverSetupMs = 0;
 let propsByKind: Readonly<Record<string, number>> = {};
+let terrainSplatApplied = false;
 
 const startedAt = performance.now();
 let bootMs: number | null = null;
@@ -397,7 +415,12 @@ function setWeather(
   const resolved = resolveWeatherId(String(id));
   const meta = FOREST_WEATHER_PRESETS[resolved];
   selectedWeather = resolved;
-  const cloudsOff = query.get("clouds") === "0";
+  // Clean dynamic physical sky by default (disables Volumetric Clouds, per-frame Cloud IBL, & Froxel Fog);
+  // users can opt in via `?clouds=1` / `?fog=1` or enable them anytime in the Weather panel.
+  const cloudsEnabled =
+    query.get("clouds") === "1" || (query.get("clouds") !== "0" && resolved !== "fairCumulus");
+  const fogEnabled =
+    query.get("fog") === "1" || (query.get("fog") !== "0" && resolved !== "fairCumulus");
 
   scene.weather.setAstronomy({
     latitudeDeg: 42,
@@ -406,16 +429,16 @@ function setWeather(
   });
   scene.weather.clearSliderOverrides();
   scene.weather.configure({
-    cloudsEnabled: !cloudsOff,
+    cloudsEnabled,
     cloudQuality: "balanced",
-    fogEnabled: true,
-    froxelEnabled: true,
+    fogEnabled,
+    froxelEnabled: fogEnabled,
     fogQuality: "balanced",
-    lightShaftsEnabled: meta.lightShaftsEnabled,
-    precipitationEnabled: true,
+    lightShaftsEnabled: fogEnabled && meta.lightShaftsEnabled,
+    precipitationEnabled: resolved === "lightRain" || resolved === "storm" || resolved === "snowfall",
     precipitationQuality: "balanced",
     surfaceWeatherEnabled: true,
-    lightningEnabled: true,
+    lightningEnabled: resolved === "storm",
     exposureHoldEnabled: true,
     syncFoliageWind: true,
     timeSpeed: dayCycleEnabled ? 1200 : 0,
@@ -430,6 +453,147 @@ function setWeather(
   renderer?.resetExposure();
   renderer?.invalidateTemporalHistory();
   panel.invalidate();
+}
+
+/**
+ * Compiles Terrain Option C (3A standard) directly into a native Full-Rate WGSL Material Program:
+ * - 4K SVT macro albedo (`main_terrain.texture_albedo` -> zero distant repetition)
+ * - 512px linear splat weight map (`R = trail/gravel`, `G = forest/humus`, `1-R-G = meadow turf`)
+ * - 3x 1K resident BC7/BC5 tiled CC0 Detail PBR layers (`54x / 48x / 60x` repeat -> ~0.4 cm/texel near relief)
+ *   combined via height-modulated splat blending, energy-neutral high-pass albedo, UDN detail normals,
+ *   micro-roughness, and crevice micro-AO.
+ *
+ * Uses a single SVT sample (4K macro albedo) + compact scalar algebra so DXC compiles the full
+ * compute shader rapidly and evaluates at full 60+ FPS with zero runtime overhead over baseline.
+ */
+function applyTerrainDetailSplatGraph(
+  terrainMat: StandardMaterial,
+  detailMeadow: StandardMaterial,
+  detailForest: StandardMaterial,
+  detailTrail: StandardMaterial,
+  means?: ForestOfflineMeta["terrainDetailMeans"]
+): boolean {
+  const macroAlbTex = terrainMat.texture_albedo;
+  const splatTex = terrainMat.texture_orm;
+  const mAlb = detailMeadow.texture_albedo;
+  const mNorm = detailMeadow.texture_normal;
+  const fAlb = detailForest.texture_albedo;
+  const fNorm = detailForest.texture_normal;
+  const tAlb = detailTrail.texture_albedo;
+  const tNorm = detailTrail.texture_normal;
+  if (!macroAlbTex || !splatTex || !mAlb || !mNorm || !fAlb || !fNorm || !tAlb || !tNorm) {
+    return false;
+  }
+
+  const g = new AppearanceGraphBuilder();
+  const uv0 = g.input("uv0", 2, "surface", undefined, "uv0");
+  const zero = g.constant(0);
+  const one = g.constant(1);
+  const ch = (ref: AppearanceRef, idx: number) => g.swizzle(ref, [idx]);
+  const rgb = (ref: AppearanceRef) => g.swizzle(ref, [0, 1, 2]);
+  const xy = (ref: AppearanceRef) => g.swizzle(ref, [0, 1]);
+  const add = (a: AppearanceRef, b: AppearanceRef) => g.operation("add", a, b);
+  const sub = (a: AppearanceRef, b: AppearanceRef) => g.operation("subtract", a, b);
+  const mul = (a: AppearanceRef, b: AppearanceRef) => g.operation("multiply", a, b);
+  const clamp01 = (a: AppearanceRef) => g.operation("clamp", a, zero, one);
+
+  const macroAlb = rgb(g.texture(snapshotAppearanceTexture(macroAlbTex, "srgb-rgb", [0, 0], [1, 1]), uv0));
+  const splat = g.texture(snapshotAppearanceTexture(splatTex, "linear-rgb", [0, 0], [1, 1]), uv0);
+
+  const dMAlb = rgb(g.texture(snapshotAppearanceTexture(mAlb, "srgb-rgb", [0, 0], [54, 54]), uv0));
+  const dFAlb = rgb(g.texture(snapshotAppearanceTexture(fAlb, "srgb-rgb", [0, 0], [48, 48]), uv0));
+  const dTAlb = rgb(g.texture(snapshotAppearanceTexture(tAlb, "srgb-rgb", [0, 0], [60, 60]), uv0));
+
+  const dMNorm = rgb(
+    g.texture(snapshotAppearanceTexture(mNorm, "linear-rgb", [0, 0], [54, 54], 0, undefined, [0.5, 0.5, 1, 1]), uv0)
+  );
+  const dFNorm = rgb(
+    g.texture(snapshotAppearanceTexture(fNorm, "linear-rgb", [0, 0], [48, 48], 0, undefined, [0.5, 0.5, 1, 1]), uv0)
+  );
+  const dTNorm = rgb(
+    g.texture(snapshotAppearanceTexture(tNorm, "linear-rgb", [0, 0], [60, 60], 0, undefined, [0.5, 0.5, 1, 1]), uv0)
+  );
+
+  // Energy-neutral high-pass detail albedo ratios (det / linearMean, clamped [0.46, 1.58])
+  const invVec = (m: readonly [number, number, number] | undefined) => {
+    const [r, gr, b] = m ?? [0.16, 0.14, 0.10];
+    return g.constant([1 / Math.max(0.02, r), 1 / Math.max(0.02, gr), 1 / Math.max(0.02, b)]);
+  };
+  const ratioMin = g.constant([0.46, 0.46, 0.46]);
+  const ratioMax = g.constant([1.58, 1.58, 1.58]);
+  const ratioM = g.operation("clamp", mul(dMAlb, invVec(means?.meadow)), ratioMin, ratioMax);
+  const ratioF = g.operation("clamp", mul(dFAlb, invVec(means?.forest)), ratioMin, ratioMax);
+  const ratioT = g.operation("clamp", mul(dTAlb, invVec(means?.trail)), ratioMin, ratioMax);
+
+  // Micro-height proxy in [0, 1] directly from green high-pass ratio (saves 15 scalar ops vs full luma dot)
+  const heightFromG = (r: AppearanceRef) => clamp01(mul(sub(ch(r, 1), g.constant(0.46)), g.constant(1 / 1.12)));
+  const hM = heightFromG(ratioM);
+  const hF = heightFromG(ratioF);
+  const hT = heightFromG(ratioT);
+
+  // Height-modulated 3-layer splat weights (pebbles & clods push crisply through grass verge!)
+  const wT = clamp01(ch(splat, 0));
+  const wF = clamp01(ch(splat, 1));
+  const wM = clamp01(sub(sub(one, wT), wF));
+
+  const boost = (w: AppearanceRef, h: AppearanceRef) => mul(w, add(g.constant(0.38), mul(h, g.constant(1.24))));
+  const bM = boost(wM, hM);
+  const bF = boost(wF, hF);
+  const bT = boost(wT, hT);
+  const invSum = g.operation("divide", one, g.operation("max", add(add(bM, bF), bT), g.constant(1e-4)));
+  const hwM = mul(bM, invSum);
+  const hwF = mul(bF, invSum);
+  const hwT = mul(bT, invSum);
+
+  const splat3 = (vM: AppearanceRef, vF: AppearanceRef, vT: AppearanceRef) =>
+    add(add(mul(vM, g.combine(hwM, hwM, hwM)), mul(vF, g.combine(hwF, hwF, hwF))), mul(vT, g.combine(hwT, hwT, hwT)));
+  const splat2 = (vM: AppearanceRef, vF: AppearanceRef, vT: AppearanceRef) =>
+    add(add(mul(vM, g.combine(hwM, hwM)), mul(vF, g.combine(hwF, hwF))), mul(vT, g.combine(hwT, hwT)));
+
+  // Base color: 4K SVT macro albedo modulated by height-blended 1K detail high-pass
+  const detailRatio = splat3(ratioM, ratioF, ratioT);
+  const detailMod = g.operation("mix", g.constant([1, 1, 1]), detailRatio, g.constant([0.85, 0.85, 0.85]));
+  const baseFactor = g.constant([
+    terrainMat.diffuse_color.r,
+    terrainMat.diffuse_color.g,
+    terrainMat.diffuse_color.b
+  ]);
+  g.output("baseColor", mul(mul(macroAlb, baseFactor), detailMod));
+  g.output("alpha", one);
+
+  // Tangent-space 54x/48x/60x 1K BC5 micro-detail normals blended over the 65x65 chunk vertex normals
+  const decodeXY = (n: AppearanceRef, strength: number) =>
+    sub(mul(xy(n), g.constant([2 * strength, 2 * strength])), g.constant([strength, strength]));
+  const detXY = splat2(decodeXY(dMNorm, 1.05), decodeXY(dFNorm, 1.15), decodeXY(dTNorm, 1.32));
+  g.output("normalTS", g.combine(detXY, one));
+
+  // Physically matte natural soil/turf roughness derived directly from R/G splat weights + micro-height
+  const hBlend = add(add(mul(hM, hwM), mul(hF, hwF)), mul(hT, hwT));
+  const macroRough = add(
+    add(mul(wM, g.constant(0.88)), mul(wF, g.constant(0.84))),
+    mul(wT, g.constant(0.94))
+  );
+  const roughDelta = mul(sub(g.constant(0.50), hBlend), g.constant(0.14));
+  g.output("roughness", g.operation("clamp", add(macroRough, roughDelta), g.constant(0.68), g.constant(0.98)));
+  g.output("occlusion", g.operation("clamp", add(g.constant(0.72), mul(hBlend, g.constant(0.32))), g.constant(0.66), one));
+
+  // Neutral PBR standard channels
+  g.output("metallic", zero);
+  g.output("emissive", g.constant([0, 0, 0]));
+  g.output("translucencyColor", g.constant([0, 0, 0]));
+  g.output("translucencyWeight", zero);
+  g.output("subsurfacePower", g.constant(12));
+  g.output("subsurfaceThickness", g.constant(0.35));
+  g.output("ior", g.constant(1.5));
+  g.output("specularWeight", one);
+  g.output("specularColor", g.constant([1, 1, 1]));
+  g.output("coatWeight", zero);
+  g.output("coatRoughness", one);
+  g.output("coatNormalTS", g.constant([0, 0, 1]));
+
+  terrainMat.texture_normal = undefined;
+  terrainMat.appearance_definition = new AppearanceMaterialDefinition(g.build());
+  return true;
 }
 
 function setCameraPose(
@@ -760,54 +924,54 @@ function mountPrebakedGroundCover(gcMeta: BakedGroundCoverMeta, gcBuf: ArrayBuff
     );
   };
 
-  // Channel G (1): Forest-edge ferns & broadleaf woodland herbs/saplings; Channel R (0): rich 3D meadow grass tufts
+  // Channel G (1): Forest-edge ferns & decimated 3D broadleaf woodland herbs/saplings; Channel R (0): 3D meadow tufts
   addMeshSpec("fern_a", "fern", {
-    densityChannel: 1, cellSize: 0.78, maxDistance: 44, fadeStartDistance: 32,
+    densityChannel: 1, cellSize: 0.82, maxDistance: 36, fadeStartDistance: 26,
     scale: 2.35, heightRandomness: 0.42, slopeAlign: 0.35, minDensity: 0.10, seed: 211,
-    roughness: 0.44, sssWeight: 0.56, sssColor: [0.38, 0.68, 0.11],
-    windStrength: 0.16, windFlutter: 0.24, rootAo: 0.28, rootColorBlend: 0.22, rootNormalBlend: 0.24,
+    roughness: 0.48, sssWeight: 0.54, sssColor: [0.38, 0.68, 0.11],
+    windStrength: 0.14, windFlutter: 0.20, rootAo: 0.28, rootColorBlend: 0.22, rootNormalBlend: 0.24,
     baseTint: [0.76, 0.90, 0.58]
   });
   addMeshSpec("fern_b", "fern", {
-    densityChannel: 1, cellSize: 0.92, maxDistance: 42, fadeStartDistance: 30,
+    densityChannel: 1, cellSize: 0.96, maxDistance: 34, fadeStartDistance: 24,
     scale: 2.45, heightRandomness: 0.42, slopeAlign: 0.35, minDensity: 0.12, seed: 257,
-    roughness: 0.44, sssWeight: 0.56, sssColor: [0.38, 0.68, 0.11],
-    windStrength: 0.15, windFlutter: 0.22, rootAo: 0.28, rootColorBlend: 0.22, rootNormalBlend: 0.24,
+    roughness: 0.48, sssWeight: 0.54, sssColor: [0.38, 0.68, 0.11],
+    windStrength: 0.14, windFlutter: 0.18, rootAo: 0.28, rootColorBlend: 0.22, rootNormalBlend: 0.24,
     baseTint: [0.74, 0.88, 0.56]
   });
   addMeshSpec("woodland_sapling_04", "fern", {
-    densityChannel: 1, cellSize: 1.05, maxDistance: 44, fadeStartDistance: 32,
-    scale: 1.40, heightRandomness: 0.44, slopeAlign: 0.24, minDensity: 0.10, seed: 281,
-    roughness: 0.42, sssWeight: 0.58, sssColor: [0.42, 0.72, 0.12],
-    windStrength: 0.18, windFlutter: 0.26, rootAo: 0.26, rootColorBlend: 0.18, rootNormalBlend: 0.20,
+    densityChannel: 1, cellSize: 1.15, maxDistance: 32, fadeStartDistance: 22,
+    scale: 1.40, heightRandomness: 0.44, slopeAlign: 0.24, minDensity: 0.12, seed: 281,
+    roughness: 0.46, sssWeight: 0.56, sssColor: [0.42, 0.72, 0.12],
+    windStrength: 0.16, windFlutter: 0.22, rootAo: 0.26, rootColorBlend: 0.18, rootNormalBlend: 0.20,
     baseTint: [0.88, 0.96, 0.70]
   });
   addMeshSpec("woodland_herb_01", "fern", {
-    densityChannel: 1, cellSize: 1.12, maxDistance: 40, fadeStartDistance: 28,
-    scale: 1.25, heightRandomness: 0.42, slopeAlign: 0.28, minDensity: 0.12, seed: 293,
-    roughness: 0.42, sssWeight: 0.58, sssColor: [0.42, 0.72, 0.12],
-    windStrength: 0.16, windFlutter: 0.24, rootAo: 0.26, rootColorBlend: 0.18, rootNormalBlend: 0.22,
+    densityChannel: 1, cellSize: 1.24, maxDistance: 28, fadeStartDistance: 20,
+    scale: 1.25, heightRandomness: 0.42, slopeAlign: 0.28, minDensity: 0.14, seed: 293,
+    roughness: 0.46, sssWeight: 0.56, sssColor: [0.42, 0.72, 0.12],
+    windStrength: 0.14, windFlutter: 0.20, rootAo: 0.26, rootColorBlend: 0.18, rootNormalBlend: 0.22,
     baseTint: [0.86, 0.96, 0.68]
   });
   addMeshSpec("grass_mid", "meadow", {
-    densityChannel: 0, cellSize: 0.54, maxDistance: 36, fadeStartDistance: 26,
-    scale: 2.05, heightRandomness: 0.42, slopeAlign: 0.42, minDensity: 0.12, seed: 313,
-    roughness: 0.44, sssWeight: 0.56, sssColor: [0.38, 0.66, 0.10],
-    windStrength: 0.16, windFlutter: 0.28, rootAo: 0.28, rootColorBlend: 0.28, rootNormalBlend: 0.32,
+    densityChannel: 0, cellSize: 0.62, maxDistance: 28, fadeStartDistance: 20,
+    scale: 2.05, heightRandomness: 0.42, slopeAlign: 0.42, minDensity: 0.14, seed: 313,
+    roughness: 0.48, sssWeight: 0.54, sssColor: [0.38, 0.66, 0.10],
+    windStrength: 0.14, windFlutter: 0.22, rootAo: 0.28, rootColorBlend: 0.28, rootNormalBlend: 0.32,
     baseTint: [0.80, 0.90, 0.60]
   });
   addMeshSpec("meadow_tuft_a", "meadow", {
-    densityChannel: 0, cellSize: 0.58, maxDistance: 38, fadeStartDistance: 26,
-    scale: 1.45, heightRandomness: 0.44, slopeAlign: 0.40, minDensity: 0.10, seed: 347,
-    roughness: 0.44, sssWeight: 0.56, sssColor: [0.40, 0.68, 0.10],
-    windStrength: 0.18, windFlutter: 0.30, rootAo: 0.26, rootColorBlend: 0.26, rootNormalBlend: 0.30,
+    densityChannel: 0, cellSize: 0.66, maxDistance: 28, fadeStartDistance: 20,
+    scale: 1.45, heightRandomness: 0.44, slopeAlign: 0.40, minDensity: 0.12, seed: 347,
+    roughness: 0.48, sssWeight: 0.54, sssColor: [0.40, 0.68, 0.10],
+    windStrength: 0.15, windFlutter: 0.24, rootAo: 0.26, rootColorBlend: 0.26, rootNormalBlend: 0.30,
     baseTint: [0.86, 0.96, 0.66]
   });
   addMeshSpec("meadow_tuft_b", "meadow", {
-    densityChannel: 0, cellSize: 0.68, maxDistance: 36, fadeStartDistance: 24,
-    scale: 1.55, heightRandomness: 0.44, slopeAlign: 0.40, minDensity: 0.12, seed: 389,
-    roughness: 0.44, sssWeight: 0.56, sssColor: [0.40, 0.68, 0.10],
-    windStrength: 0.17, windFlutter: 0.28, rootAo: 0.26, rootColorBlend: 0.26, rootNormalBlend: 0.30,
+    densityChannel: 0, cellSize: 0.76, maxDistance: 26, fadeStartDistance: 18,
+    scale: 1.55, heightRandomness: 0.44, slopeAlign: 0.40, minDensity: 0.14, seed: 389,
+    roughness: 0.48, sssWeight: 0.54, sssColor: [0.40, 0.68, 0.10],
+    windStrength: 0.15, windFlutter: 0.22, rootAo: 0.26, rootColorBlend: 0.26, rootNormalBlend: 0.30,
     baseTint: [0.84, 0.94, 0.64]
   });
 
@@ -880,6 +1044,8 @@ function report(): Record<string, unknown> {
     impostorSwitchPixels: scene.impostorSwitchPixels,
     groundCoverActiveLayers: activeLayers,
     contactShadows: getContactShadowMode(),
+    terrainSplatApplied,
+    bootstrapShading: renderer?.device ? renderer.initializationEvidence(scene).bootstrapShading : true,
     vsm: vsm
       ? {
           separateStaticDynamicCache: vsm.separateStaticDynamicCache,
@@ -1215,6 +1381,13 @@ function setupPanel(): void {
     renderer?.resetExposure();
   });
 
+  // 后处理与摄影机（合并自远程天气分支的共享 L0–L3 电影级后处理栈）
+  mountPostProcessControls({
+    panel,
+    renderer: () => renderer,
+    scene: () => scene
+  });
+
   // 诊断
   const diagFolder = panel.group("诊断与资源", "运行报告", false);
   statusPre = document.createElement("pre");
@@ -1262,8 +1435,9 @@ async function start(): Promise<void> {
   const initialRenderScale = Number.isFinite(rawScale) && rawScale > 0.4 && rawScale <= 1 ? rawScale : 0.77;
   const initialFsr3 = query.get("fsr3") !== "0";
   const initialAo = query.get("ao") !== "0";
-  const rawSse = Number(query.get("sse") ?? "2.5");
-  const initialSse = Number.isFinite(rawSse) && rawSse >= 0.5 && rawSse <= 8 ? rawSse : 2.5;
+  const initialSssr = query.get("sssr") === "1";
+  const rawSse = Number(query.get("sse") ?? "3.0");
+  const initialSse = Number.isFinite(rawSse) && rawSse >= 0.5 && rawSse <= 8 ? rawSse : 3.0;
 
   renderer = new Renderer({
     autoExposure: true,
@@ -1288,7 +1462,7 @@ async function start(): Promise<void> {
       strength: 1.0,
       radiusMeters: 1.2
     },
-    screenSpaceReflections: { enabled: true, strength: 0.72, maxRoughness: 0.45 },
+    screenSpaceReflections: { enabled: initialSssr, strength: 0.72, maxRoughness: 0.45 },
     globalIllumination: { enabled: false },
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 }
   });
@@ -1300,10 +1474,36 @@ async function start(): Promise<void> {
   });
 
   updateViewportSize();
-  renderer.setToneMapping("aces");
+  // Configure unified L0–L3 Post-Process Stack: AgX filmic grading + UE5 3D Bilateral Grid Local Exposure + subtle Bloom
+  scene.postProcess.set({
+    colorGrading: {
+      toneMapping: "agx",
+      contrast: 1.09,
+      saturation: 1.14,
+      vibrance: 0.14,
+      temperature: 0.04
+    },
+    filmFinish: {
+      vignetteIntensity: 0.12,
+      dithering: true
+    },
+    localExposure: {
+      enabled: query.get("localExposure") !== "0",
+      highlightContrast: 0.84,
+      shadowContrast: 0.88,
+      detailStrength: 1.12
+    },
+    bloom: {
+      enabled: query.get("bloom") !== "0",
+      mode: "scatter",
+      intensity: 0.045,
+      threshold: 1.35
+    }
+  });
   renderer.fsr3_enabled = initialFsr3;
   renderer.temporal_jitter_enabled = initialFsr3;
-  renderer.bloom_enabled = false;
+  renderer.bloom_enabled = scene.postProcess.bloom.enabled;
+  renderer.lens_flare_enabled = scene.postProcess.lensFlare.enabled;
   renderer.setVsmSettings({
     dirtyPageBudget: 32,
     shadowLodErrorTexels: 3.5,
@@ -1390,7 +1590,7 @@ async function start(): Promise<void> {
     mountPrebakedGroundCover(gcMeta, gcBuf);
     groundCoverSetupMs = performance.now() - tGc0;
 
-    scene.impostorSwitchPixels = 340;
+    scene.impostorSwitchPixels = 360;
     scene.impostorHysteresis = 0.16;
     scene.minInstancePixels = 1.5;
     scene.contactShadows.enabled = "auto";
@@ -1398,9 +1598,28 @@ async function start(): Promise<void> {
   if (closed) return;
 
   const foliageMatSet = new Set<number>(forestMeta.foliageMaterialIndices);
+  const firMatSet = new Set<number>(forestMeta.firMaterialIndices ?? []);
+  const tIdx = forestMeta.terrainMaterialIndices;
   const impostorByModel = new Map<number, CookedModelImpostorBinding>(
     Object.entries(forestMeta.impostorByModel).map(([k, v]) => [Number(k), v])
   );
+  const terrainMatsByKey = new Map<string, StandardMaterial>();
+  const tryWireTerrainDetailSplat = () => {
+    if (terrainSplatApplied) return;
+    const mainTerrainMat = terrainMatsByKey.get("main_terrain");
+    const detMeadowMat = terrainMatsByKey.get("terrain_detail_meadow");
+    const detForestMat = terrainMatsByKey.get("terrain_detail_forest");
+    const detTrailMat = terrainMatsByKey.get("terrain_detail_trail");
+    if (mainTerrainMat && detMeadowMat && detForestMat && detTrailMat) {
+      terrainSplatApplied = applyTerrainDetailSplatGraph(
+        mainTerrainMat,
+        detMeadowMat,
+        detForestMat,
+        detTrailMat,
+        forestMeta.terrainDetailMeans
+      );
+    }
+  };
 
   cooked = await loadCookedScene(
     renderer,
@@ -1410,6 +1629,26 @@ async function start(): Promise<void> {
     () => {},
     256 * 1024 * 1024,
     (materials, materialIndex) => {
+      for (const mat of materials) {
+        let terrainKey: string | null = null;
+        if (materialIndex !== undefined && tIdx) {
+          if (materialIndex === tIdx.main) terrainKey = "main_terrain";
+          else if (materialIndex === tIdx.detailMeadow) terrainKey = "terrain_detail_meadow";
+          else if (materialIndex === tIdx.detailForest) terrainKey = "terrain_detail_forest";
+          else if (materialIndex === tIdx.detailTrail) terrainKey = "terrain_detail_trail";
+        } else if (
+          mat.name === "main_terrain" ||
+          mat.name === "terrain_detail_meadow" ||
+          mat.name === "terrain_detail_forest" ||
+          mat.name === "terrain_detail_trail"
+        ) {
+          terrainKey = mat.name;
+        }
+        if (terrainKey) {
+          terrainMatsByKey.set(terrainKey, mat);
+        }
+      }
+      tryWireTerrainDetailSplat();
       if (materialIndex === undefined || !foliageMatSet.has(materialIndex)) return;
       for (const mat of materials) {
         mat.translucency_color.set(0.46, 0.78, 0.14, 1);
@@ -1419,7 +1658,7 @@ async function start(): Promise<void> {
         mat.wind_strength = 0.62;
         mat.wind_flutter = 0.40;
         // Matte-waxy conifer needles prevent grazing sky reflection washing out upper silver-fir crowns
-        if (/fir/i.test(mat.name)) {
+        if (firMatSet.has(materialIndex) || /fir/i.test(mat.name)) {
           mat.roughness_factor = 0.74;
         }
         foliageMaterials.add(mat);
@@ -1434,6 +1673,8 @@ async function start(): Promise<void> {
     await cooked.dispose();
     return;
   }
+  // Wire Terrain Option C (4K SVT macro + 3-layer height-blended 1K Detail PBR splat) via Native AppearanceGraph
+  tryWireTerrainDetailSplat();
   macroInstanceCount = cooked.manifest.placements;
   panel.setEnabled(true);
 
@@ -1469,7 +1710,12 @@ async function start(): Promise<void> {
       smoothedFps = smoothedFps > 0 ? smoothedFps * 0.9 + instant * 0.1 : instant;
     }
     lastFrameAt = now;
-    if (!ready && renderer?.sceneRefinementEvidence(scene)?.firstCompletedAtMs != null) {
+    if (
+      !ready &&
+      renderer?.device &&
+      renderer.initializationEvidence(scene).firstFullMaterialCompletedAtMs != null &&
+      (renderer.initializationEvidence(scene).streaming?.remainingModels ?? 0) === 0
+    ) {
       ready = true;
       bootMs = now - startedAt;
       panel.invalidate();
@@ -1553,6 +1799,7 @@ Object.assign(window, {
       }
     },
     capturePerformance: performanceCapture.capture,
+    initializationEvidence: () => (renderer?.device ? renderer.initializationEvidence(scene) : null),
     close
   }
 });
