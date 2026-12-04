@@ -10,6 +10,14 @@ import { RENDER_DEBUG_VIEW_OPTIONS } from "../../engine/src/debug/RenderDebugVie
 import type { ExampleDebugPanel } from "./debug-panel.ts";
 import type { ExampleControls } from "./example-controls.ts";
 import { mountEffectModules, type EffectModule } from "./panel-modules.ts";
+import {
+  mountPostProcessControls,
+  type PostProcessPanelController
+} from "./post-process-controls.ts";
+import {
+  mountWeatherControls,
+  type WeatherPanelController
+} from "./weather-controls.ts";
 import { downloadJson, photograph } from "./showcase-ui.ts";
 import { PhysicalSkyControls } from "./physical-sky-controls.ts";
 import { panelFrameControl, connectPanelFrameControl } from "./panel-frame-control.ts";
@@ -27,6 +35,21 @@ export type LibraryPanelOptions = {
   modules: readonly EffectModule[];
   physicalSky?: boolean;
   nativeBaseline?: boolean;
+  /** Mount the full-stack L0–L3 Post-Processing & Cinema Camera module under "后处理与摄影机"
+   * and suppress duplicate legacy Bloom / ToneMap controls in "画面输出 -> 输出设置". */
+  postProcess?:
+    | boolean
+    | {
+        onPostProcessChange?: () => void;
+        onControllerReady?: (ctrl: PostProcessPanelController) => void;
+      };
+  /** Mount the full Dynamic Sky & Weather module under "光照与环境". */
+  weather?:
+    | boolean
+    | {
+        onWeatherChange?: () => void;
+        onControllerReady?: (ctrl: WeatherPanelController) => void;
+      };
   resetCamera: () => void;
   release: () => void | Promise<void>;
   report?: () => unknown;
@@ -58,6 +81,27 @@ export function mountLibraryPanel(options: LibraryPanelOptions): void {
   if (!initialRenderer) throw new Error("共享面板必须在 Renderer 就绪后挂载");
   panel.element.dataset.example = options.id;
   mountEffectModules(panel, renderer, options.modules, ui);
+  const hasFullPostProcess = Boolean(options.postProcess);
+  if (hasFullPostProcess) {
+    const ppCfg = typeof options.postProcess === "object" ? options.postProcess : {};
+    const ppCtrl = mountPostProcessControls({
+      panel,
+      renderer,
+      scene: options.scene,
+      onPostProcessChange: ppCfg.onPostProcessChange
+    });
+    ppCfg.onControllerReady?.(ppCtrl);
+  }
+  if (options.weather) {
+    const wCfg = typeof options.weather === "object" ? options.weather : {};
+    const wCtrl = mountWeatherControls({
+      panel,
+      renderer,
+      scene: options.scene,
+      onWeatherChange: wCfg.onWeatherChange
+    });
+    wCfg.onControllerReady?.(wCtrl);
+  }
   const output = panel.group("画面输出", "输出设置");
   const exposure = panel.group("画面输出", "曝光");
   const navigation = panel.group("相机", "导航与机位");
@@ -146,15 +190,17 @@ export function mountLibraryPanel(options: LibraryPanelOptions): void {
       }),
     disabled: () => options.nativeBaseline || !renderer()?.fsr3_enabled
   });
-  panel.bind(output, {
-    label: "Bloom",
-    read: () => renderer()?.bloom_enabled ?? false,
-    write: (value) =>
-      edit("bloom", value, () => {
-        renderer()!.bloom_enabled = value;
-      }),
-    disabled: () => options.nativeBaseline ?? false
-  });
+  if (!hasFullPostProcess) {
+    panel.bind(output, {
+      label: "Bloom",
+      read: () => renderer()?.bloom_enabled ?? false,
+      write: (value) =>
+        edit("bloom", value, () => {
+          renderer()!.bloom_enabled = value;
+        }),
+      disabled: () => options.nativeBaseline ?? false
+    });
+  }
   const outputPreset = {
     scale: initialRenderer.internal_resolution_scale,
     fsr: initialRenderer.fsr3_enabled,
@@ -202,19 +248,21 @@ export function mountLibraryPanel(options: LibraryPanelOptions): void {
   });
   let tone = options.toneMapping ?? (ui?.value("tone-mapping") || "engine");
   const startupTone = tone;
-  panel.bind(output, {
-    label: "色调映射",
-    read: () => tone,
-    write: (value) => {
-      edit("tone-mapping", value, () =>
-        renderer()?.setToneMapping(value as "engine" | "neutral" | "aces" | "reinhard")
-      );
-      tone = value;
-    },
-    options: {
-      options: { "EEngine / GT7": "engine", Neutral: "neutral", "ACES Fitted (three.js)": "aces", Reinhard: "reinhard" }
-    }
-  });
+  if (!hasFullPostProcess) {
+    panel.bind(output, {
+      label: "色调映射",
+      read: () => tone,
+      write: (value) => {
+        edit("tone-mapping", value, () =>
+          renderer()?.setToneMapping(value as "engine" | "neutral" | "aces" | "reinhard")
+        );
+        tone = value;
+      },
+      options: {
+        options: { "EEngine / GT7": "engine", Neutral: "neutral", "ACES Fitted (three.js)": "aces", Reinhard: "reinhard" }
+      }
+    });
+  }
   panel.action(output, "恢复本示例输出预设", () => {
     edit(ui?.has("fsr3") ? "fsr3" : "temporal", outputPreset.fsr, () => {
       renderer()!.fsr3_enabled = outputPreset.fsr;
@@ -223,18 +271,22 @@ export function mountLibraryPanel(options: LibraryPanelOptions): void {
     edit("jitter", outputPreset.jitter, () => {
       renderer()!.temporal_jitter_enabled = outputPreset.jitter;
     });
-    edit("bloom", outputPreset.bloom, () => {
-      renderer()!.bloom_enabled = outputPreset.bloom;
-    });
+    if (!hasFullPostProcess) {
+      edit("bloom", outputPreset.bloom, () => {
+        renderer()!.bloom_enabled = outputPreset.bloom;
+      });
+    }
     edit(ui?.has("exposure") ? "exposure" : "fixed-exposure", outputPreset.exposure, () =>
       renderer()?.setFixedExposure(outputPreset.exposure)
     );
     edit("display-exposure", startupEv, () => renderer()?.setPresentationExposure(2 ** startupEv));
     presentationEv = startupEv;
-    edit("tone-mapping", startupTone, () =>
-      renderer()?.setToneMapping(startupTone as "engine" | "neutral" | "aces" | "reinhard")
-    );
-    tone = startupTone;
+    if (!hasFullPostProcess) {
+      edit("tone-mapping", startupTone, () =>
+        renderer()?.setToneMapping(startupTone as "engine" | "neutral" | "aces" | "reinhard")
+      );
+      tone = startupTone;
+    }
   });
   if (options.nativeBaseline) panel.note(output, "保留本示例原生输出基线：FSR3、抖动与 Bloom 锁定关闭。");
   panel.action(navigation, "恢复初始视角", options.resetCamera);

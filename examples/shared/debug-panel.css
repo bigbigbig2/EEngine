@@ -186,6 +186,58 @@ SOFTWARE.
   font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
+.example-panel-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 12px 9px;
+  padding: 0 8px;
+  min-height: 28px;
+  border: 1px solid #ffffff99;
+  border-radius: 7px;
+  background: #ffffff6e;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.example-panel-search:focus-within {
+  border-color: #2c8a6e88;
+  background: #ffffffcc;
+}
+.example-panel-search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: #24333d;
+  font: inherit;
+  font-size: 12px;
+  padding: 4px 0;
+}
+.example-panel-search input::placeholder {
+  color: #6b7d88;
+}
+.example-panel-search-clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: #24333d14;
+  color: #4a5e69;
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+}
+.example-panel-search-clear:hover {
+  background: #24333d28;
+  color: #1c2a33;
+}
+.example-debug-panel .example-search-hidden {
+  display: none !important;
+}
 .example-pane {
   padding: 0 8px;
 }

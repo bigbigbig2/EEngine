@@ -22,6 +22,13 @@ export class ExampleDebugPanel {
   private readonly error = document.createElement("p");
   private readonly actions = document.createElement("nav");
   private readonly metrics = document.createElement("div");
+  private readonly searchWrap = document.createElement("div");
+  private readonly searchInput = document.createElement("input");
+  private readonly searchClear = document.createElement("button");
+  private readonly searchItems: Array<{ element: HTMLElement; folder: FolderApi; text: string }> = [];
+  private readonly folderTitles = new Map<FolderApi, string>();
+  private readonly folderChildren = new Map<FolderApi, FolderApi[]>();
+  private preSearchExpanded: Map<FolderApi, boolean> | null = null;
   private readonly syncers = new Set<() => void>();
   private readonly parents = new WeakMap<FolderApi, FolderApi>();
   private readonly allFolders = new Set<FolderApi>();
@@ -59,12 +66,44 @@ export class ExampleDebugPanel {
     header.append(heading, this.toggle);
     this.actions.className = "example-panel-actions";
     this.metrics.className = "example-panel-metrics";
+    this.searchWrap.className = "example-panel-search";
+    this.searchInput.type = "text";
+    this.searchInput.placeholder = "搜索控件（如：雾、云、雨、景深、LUT）";
+    this.searchInput.setAttribute("aria-label", "搜索面板控件");
+    this.searchClear.type = "button";
+    this.searchClear.className = "example-panel-search-clear";
+    this.searchClear.textContent = "×";
+    this.searchClear.title = "清除搜索";
+    this.searchClear.hidden = true;
+    this.searchInput.addEventListener("input", () => this.applySearchFilter(this.searchInput.value), {
+      signal: this.abort.signal
+    });
+    this.searchInput.addEventListener(
+      "keydown",
+      (event) => {
+        if (event.key === "Escape") {
+          this.searchInput.value = "";
+          this.applySearchFilter("");
+        }
+      },
+      { signal: this.abort.signal }
+    );
+    this.searchClear.addEventListener(
+      "click",
+      () => {
+        this.searchInput.value = "";
+        this.applySearchFilter("");
+        this.searchInput.focus();
+      },
+      { signal: this.abort.signal }
+    );
+    this.searchWrap.append(this.searchInput, this.searchClear);
     this.body.className = "example-panel-body";
     const controls = document.createElement("div");
     controls.className = "example-pane";
     this.error.className = "example-panel-error";
     this.error.setAttribute("role", "alert");
-    this.body.append(this.actions, this.metrics, controls, this.error);
+    this.body.append(this.actions, this.metrics, this.searchWrap, controls, this.error);
     this.element.append(header, this.body);
     (options.container ?? document.body).append(this.element);
     this.pane = new Pane({ container: controls });
@@ -73,6 +112,9 @@ export class ExampleDebugPanel {
     for (const title of PANEL_DIRECTORIES) {
       const folder = this.createFolder(title, false, this.pane);
       folder.element.dataset.directory = title;
+      if (title === "后处理与摄影机") {
+        folder.element.hidden = true;
+      }
       this.directories.set(title, folder);
       this.groupNames.set(folder, title);
     }
@@ -219,6 +261,7 @@ export class ExampleDebugPanel {
 
   group(directory: PanelDirectory, title: string, expanded = false): FolderApi {
     const parent = this.directory(directory);
+    parent.element.hidden = false;
     if (title === directory) return parent;
     const key = `${directory}/${title}`;
     let folder = this.folders.get(key);
@@ -228,6 +271,85 @@ export class ExampleDebugPanel {
       this.groupNames.set(folder, `${directory}/${title}`);
     }
     return folder;
+  }
+
+  private applySearchFilter(rawQuery: string): void {
+    const query = rawQuery.trim().toLowerCase();
+    this.searchClear.hidden = query.length === 0;
+    if (query.length === 0) {
+      for (const item of this.searchItems) {
+        item.element.classList.remove("example-search-hidden");
+      }
+      for (const folder of this.allFolders) {
+        folder.element.classList.remove("example-search-hidden");
+      }
+      if (this.preSearchExpanded) {
+        for (const [folder, wasExpanded] of this.preSearchExpanded) {
+          folder.expanded = wasExpanded;
+        }
+        this.preSearchExpanded = null;
+      }
+      this.invalidate();
+      return;
+    }
+    if (!this.preSearchExpanded) {
+      this.preSearchExpanded = new Map();
+      for (const folder of this.allFolders) {
+        this.preSearchExpanded.set(folder, folder.expanded);
+      }
+    }
+    const tokens = query.split(/\s+/).filter(Boolean);
+    const matchesText = (haystack: string): boolean => tokens.every((tok) => haystack.includes(tok));
+    const folderTitleMatched = new Set<FolderApi>();
+    for (const [folder, title] of this.folderTitles) {
+      if (matchesText(title)) {
+        folderTitleMatched.add(folder);
+      }
+    }
+    const ancestorTitleMatched = (folder: FolderApi): boolean => {
+      let cur: FolderApi | undefined = folder;
+      while (cur && cur !== this.pane) {
+        if (folderTitleMatched.has(cur)) return true;
+        cur = this.parents.get(cur);
+      }
+      return false;
+    };
+    const visibleFolders = new Set<FolderApi>();
+    for (const item of this.searchItems) {
+      const hit = matchesText(item.text) || ancestorTitleMatched(item.folder);
+      item.element.classList.toggle("example-search-hidden", !hit);
+      if (hit) {
+        let cur: FolderApi | undefined = item.folder;
+        while (cur && cur !== this.pane) {
+          visibleFolders.add(cur);
+          cur = this.parents.get(cur);
+        }
+      }
+    }
+    for (const folder of folderTitleMatched) {
+      if (folder.element.hidden) continue;
+      let cur: FolderApi | undefined = folder;
+      while (cur && cur !== this.pane) {
+        visibleFolders.add(cur);
+        cur = this.parents.get(cur);
+      }
+      const stack = [...(this.folderChildren.get(folder) ?? [])];
+      while (stack.length > 0) {
+        const child = stack.pop()!;
+        visibleFolders.add(child);
+        for (const grand of this.folderChildren.get(child) ?? []) {
+          stack.push(grand);
+        }
+      }
+    }
+    for (const folder of this.allFolders) {
+      const show = visibleFolders.has(folder);
+      folder.element.classList.toggle("example-search-hidden", !show);
+      if (show) {
+        folder.expanded = true;
+      }
+    }
+    this.invalidate();
   }
 
   isOpen(folder: FolderApi): boolean {
@@ -246,6 +368,12 @@ export class ExampleDebugPanel {
   private createFolder(title: string, expanded: boolean, parent: FolderApi): FolderApi {
     const folder = parent.addFolder({ title, expanded });
     this.allFolders.add(folder);
+    this.folderTitles.set(folder, title.toLowerCase());
+    if (parent !== this.pane) {
+      const list = this.folderChildren.get(parent) ?? [];
+      list.push(folder);
+      this.folderChildren.set(parent, list);
+    }
     folder.element.classList.add(parent === this.pane ? "example-panel-section" : "example-panel-subsection");
     this.parents.set(folder, parent);
     folder.on("fold", () => this.invalidate());
@@ -352,6 +480,11 @@ export class ExampleDebugPanel {
       }
     );
     this.syncers.add(sync);
+    this.searchItems.push({
+      element: binding.element,
+      folder,
+      text: `${this.groupNames.get(folder) ?? ""} ${setting.label}`.toLowerCase()
+    });
     return binding;
   }
 
@@ -392,6 +525,11 @@ export class ExampleDebugPanel {
     disabled: () => boolean = () => false
   ): void {
     const button = folder.addButton({ title });
+    this.searchItems.push({
+      element: button.element,
+      folder,
+      text: `${this.groupNames.get(folder) ?? ""} ${title}`.toLowerCase()
+    });
     let pending = false;
     button.on("click", () => {
       if (!this.enabled || !this.active || !this.expanded(folder) || disabled() || pending) return;
