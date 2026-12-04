@@ -149,7 +149,7 @@ fn main(
     native_physical_sun.moon_direction_world.y > -0.15;
   let need_directional = vsm_constants.identity.z != 0u || (direct && (sun_active || moon_active));
   let need_vsm = vsm_constants.identity.z != 0u || vsm_constants.depth_range.w != 0.0;
-  let need_plane = need_directional && (need_vsm || ${clouds ? "cloud_parameters.control.x > 0.0" : "false"});
+  let need_plane = need_directional && (need_vsm || ${clouds ? "(sun_active && cloud_parameters.control.x > 0.0)" : "false"});
   let frame_ok = geometry_frame.control.status == 0u;
   var raw_key = EENGINE_VISIBILITY_KEY_EMPTY;
   var tile_broadcast = false;
@@ -214,6 +214,7 @@ fn main(
     var irradiance = vec3f(0.0);
     if (shadow != 0.0) {
       irradiance = atmosphere_sun_irradiance(view.camera.xyz, native_physical_sun, solar_transmittance, solar_sampler);
+      ${clouds ? "irradiance *= cloud_solar_world(view.camera.xyz);" : ""}
     }
     textureStore(output, vec2i(pixel), vec4f(clamp(irradiance, vec3f(-65504.0), vec3f(65504.0)), shadow));
     return;

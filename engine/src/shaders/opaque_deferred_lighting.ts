@@ -238,9 +238,10 @@ fn native_surface_occlusion(pixel: vec2u, normal: vec3f, material_visibility: f3
 }
 
 /**
- * Pass 2A: Dedicated high-occupancy Clustered Local Lights + Local VSM + Local Contact Shadows.
- * Zero VisBuffer, zero VT, zero Weather, zero GI, zero IBL. Accumulates directly into
- * deferred_surface[base + 1].zw and early-outs in ~0.02 ms when no local lights are active.
+ * Pass 2A: Dedicated high-occupancy Clustered / Direct Local Lights + Local VSM + Local
+ * Contact Shadows. Zero VisBuffer, zero VT, zero Weather, zero GI, zero IBL. Accumulates
+ * directly into deferred_surface[base + 1].zw, early-outs in ~0.02 ms when no local lights
+ * are active (daytime), and skips global DRAM writes when local_direct is zero.
  */
 export function opaqueDeferredLocalLightWgsl(profile: OpaqueDeferredLightingDescriptorProfile): string {
   const localLighting = nativeLocalLighting(true, profile.localShadows, profile.localContactShadows);
@@ -295,13 +296,13 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   }
 
   let pixel = id.xy;
+  let reverse_z = textureLoad(scene_depth, vec2i(pixel), 0);
+  if (!(reverse_z > 0.0 && reverse_z <= 1.0)) {
+    return;
+  }
   let base = (pixel.y * dims.x + pixel.x) * ${OPAQUE_DEFERRED_SURFACE_VEC4_STRIDE}u;
   let rec2 = deferred_surface[base + 2u];
   if ((rec2.w & ${OPAQUE_DEFERRED_FLAG_VALID}u) == 0u) {
-    return;
-  }
-  let reverse_z = textureLoad(scene_depth, vec2i(pixel), 0);
-  if (!(reverse_z > 0.0 && reverse_z <= 1.0)) {
     return;
   }
 
@@ -322,14 +323,16 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     occlusion
   ) * surface.canopy_atten;
 
-  let combined = clamp(surface.base_radiance + local_direct, vec3f(0.0), vec3f(65000.0));
-  let coat_factor = unpack2x16float(rec1.w).y;
-  deferred_surface[base + 1u] = vec4u(
-    rec1.x,
-    rec1.y,
-    pack2x16float(combined.rg),
-    pack2x16float(vec2f(combined.b, coat_factor))
-  );
+  if (any(local_direct != vec3f(0.0))) {
+    let combined = clamp(surface.base_radiance + local_direct, vec3f(0.0), vec3f(65000.0));
+    let coat_factor = unpack2x16float(rec1.w).y;
+    deferred_surface[base + 1u] = vec4u(
+      rec1.x,
+      rec1.y,
+      pack2x16float(combined.rg),
+      pack2x16float(vec2f(combined.b, coat_factor))
+    );
+  }
 }
 `;
 }
@@ -341,12 +344,13 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
  */
 export function opaqueDeferredEnvGiWgsl(
   profile: OpaqueDeferredLightingDescriptorProfile,
-  giDiffuseWgsl: string
+  giDiffuseWgsl: string,
+  useF16 = false
 ): string {
   const gi = profile.globalIllumination;
   const reflections = profile.reflections !== "off";
   const hasCoatSssr = profile.reflections === "base-coat";
-  return /* wgsl */ `
+  return /* wgsl */ `${useF16 ? "enable f16;\n" : ""}
 ${DEFERRED_SETTINGS_AND_VIEW_WGSL}
 fn saturate(value: f32) -> f32 {
   return clamp(value, 0.0, 1.0);
@@ -437,7 +441,73 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       : ""
   }
   if (lighting_mode != 1u && lighting_mode != 4u && lighting_mode != 5u && lighting_mode != 8u) {
-    var diffuse_direction = normal;
+    let ao = occlusion.effective_visibility;
+    let n_dot_v = saturate(dot(normal, direction));
+    let reflection = reflect(-direction, normal);
+    let dfg = sample_environment_dfg(environment_dfg, environment_sampler, n_dot_v, material.roughness);
+    let base_specular_ao = ${profile.ambientOcclusion === "directional" ? "eengine_specular_ao_cones(reflection, occlusion.bent_normal, ao, material.roughness)" : "eengine_specular_ao_lagarde(dot(normal, direction), ao, material.roughness)"};
+
+    ${
+      gi
+        ? `let gi_probe = native_gi_sample(pixel, view_depth, geometry_normal);
+    let gi_sky = f32(gi_probe.visibility.r);
+    let gi_far_fade = smoothstep(26.0, 31.0, view_depth);
+    let gi_weight = gi_probe.valid * (1.0 - gi_far_fade);
+    let gi_fallback_sky = mix(gi_sky, 1.0, gi_far_fade);
+    gi_reactive_val = NATIVE_GI_REACTIVE * f32(gi_probe.visibility.g);
+
+    // Zero-loss dead-IBL elimination: when gi_weight == 1.0 (>90% of pixels inside GI range),
+    // environment_diffuse and diffuse_ao are multiplied by 0.0 in the mix and skipped entirely.
+    var diffuse = vec3f(0.0);
+    if (gi_weight < 0.9999) {
+      var diffuse_direction = normal;
+      ${
+        profile.ambientOcclusion === "directional"
+          ? `if (occlusion.screen_visibility < 1.0) {
+        diffuse_direction = native_safe_normal(normal + occlusion.bent_normal, normal);
+      }`
+          : ""
+      }
+      let irradiance = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, diffuse_direction, 0u);
+      let diffuse_ao = native_diffuse_multi_bounce(ao, material.diffuse);
+      diffuse = irradiance * material.diffuse * RECIPROCAL_PI * diffuse_ao * gi_fallback_sky;
+    }
+    if (gi_weight > 0.0) {
+      let gi_diffuse_rgb = native_gi_eval_sh_l1(gi_probe, normal);
+      let contact_strength = saturate(bitcast<f32>(settings.source_payload.y));
+      let gi_contact = select(
+        vec3f(1.0),
+        mix(vec3f(1.0), native_diffuse_multi_bounce(occlusion.screen_visibility, material.diffuse), contact_strength),
+        contact_strength > 0.0
+      );
+      let gi_diffuse = gi_diffuse_rgb * material.diffuse * occlusion.material_visibility * gi_contact;
+      diffuse = select(mix(diffuse, gi_diffuse, gi_weight), gi_diffuse, gi_weight >= 0.9999);
+    }
+
+    // Zero-loss specular IBL / SH-L1 skip: evaluate Lagarde specular occlusion first so
+    // occluded pixels skip environment_specular (2 mip fetches) and unoccluded/far pixels skip SH-L1.
+    let gi_spec_conf = smoothstep(0.25, 0.70, saturate(gi_probe.visibility.a));
+    let gi_spec_raw_vis = saturate(gi_probe.visibility.r) * select(1.0, gi_spec_conf, gi_probe.valid > 0.0);
+    let gi_spec_vis = smoothstep(0.06, 0.30, gi_spec_raw_vis) * gi_spec_raw_vis;
+    let base_spec_occ = select(
+      gi_spec_vis,
+      saturate(pow(n_dot_v + gi_spec_vis, exp2(-16.0 * material.roughness - 1.0)) - 1.0 + gi_spec_vis),
+      gi_probe.valid > 0.0
+    );
+    var environment_radiance = vec3f(0.0);
+    if (gi_far_fade > 1.0e-4 || base_spec_occ > 1.0e-4) {
+      environment_radiance = sample_native_environment_atlas(environment_specular, environment_sampler, reflection, material.roughness);
+    }
+    var radiance = environment_radiance;
+    if (gi_far_fade < 0.9999) {
+      if (gi_probe.valid <= 0.0) {
+        radiance = mix(environment_radiance * gi_spec_vis, environment_radiance, gi_far_fade);
+      } else if (base_spec_occ < 0.999) {
+        let local_spec = native_gi_eval_sh_l1(gi_probe, reflection);
+        radiance = mix(mix(local_spec, environment_radiance, base_spec_occ), environment_radiance, gi_far_fade);
+      }
+    }`
+        : `var diffuse_direction = normal;
     ${
       profile.ambientOcclusion === "directional"
         ? `if (occlusion.screen_visibility < 1.0) {
@@ -446,59 +516,61 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         : ""
     }
     let irradiance = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, diffuse_direction, 0u);
-    ${
-      gi
-        ? `let gi_probe = native_gi_sample(pixel, view_depth, geometry_normal);
-    let gi = vec4f(select(vec3f(0.0), native_gi_eval_sh_l1(gi_probe, normal), gi_probe.valid > 0.0), gi_probe.valid);
-    let gi_sky = gi_probe.visibility.r;
-    let gi_far_fade = smoothstep(26.0, 31.0, view_depth);
-    gi_reactive_val = NATIVE_GI_REACTIVE * gi_probe.visibility.g;`
-        : ""
-    }
-    let reflection = reflect(-direction, normal);
-    let environment_radiance = sample_native_environment_atlas(environment_specular, environment_sampler, reflection, material.roughness);
-    let radiance = ${gi ? "mix(native_gi_specular(environment_radiance, gi_probe, reflection, saturate(dot(normal, direction)), material.roughness), environment_radiance, gi_far_fade)" : "environment_radiance"};
-    let dfg = sample_environment_dfg(environment_dfg, environment_sampler, saturate(dot(normal, direction)), material.roughness);
-    let ao = occlusion.effective_visibility;
     let diffuse_ao = native_diffuse_multi_bounce(ao, material.diffuse);
-    let base_specular_ao = ${profile.ambientOcclusion === "directional" ? "eengine_specular_ao_cones(reflection, occlusion.bent_normal, ao, material.roughness)" : "eengine_specular_ao_lagarde(dot(normal, direction), ao, material.roughness)"};
+    var diffuse = irradiance * material.diffuse * RECIPROCAL_PI * diffuse_ao;
+    let radiance = sample_native_environment_atlas(environment_specular, environment_sampler, reflection, material.roughness);`
+    }
 
     var base_attenuation = 1.0;
     var coat_radiance = vec3f(0.0);
     var coat_response = 0.0;
     var coat_specular_ao = 1.0;
     if (material.coatFactor > 0.0) {
-      let coat_fresnel = environment_clearcoat_fresnel(dot(material.coatNormal, direction), material.coatFactor);
+      let coat_n_dot_v = dot(material.coatNormal, direction);
+      let coat_fresnel = environment_clearcoat_fresnel(coat_n_dot_v, material.coatFactor);
       base_attenuation = 1.0 - coat_fresnel;
       coat_response = coat_fresnel;
       let coat_refl = reflect(-direction, material.coatNormal);
-      let coat_env = sample_native_environment_atlas(environment_specular, environment_sampler, coat_refl, material.coatRoughness);
-      coat_radiance = ${gi ? "mix(native_gi_specular(coat_env, gi_probe, coat_refl, saturate(dot(material.coatNormal, direction)), material.coatRoughness), coat_env, gi_far_fade)" : "coat_env"} * coat_fresnel;
-      coat_specular_ao = ${profile.ambientOcclusion === "directional" ? "eengine_specular_ao_cones(coat_refl, occlusion.bent_normal, ao, material.coatRoughness)" : "eengine_specular_ao_lagarde(dot(material.coatNormal, direction), ao, material.coatRoughness)"};
-    }
-
-    ${
-      gi
-        ? `let gi_contact = mix(vec3f(1.0), native_diffuse_multi_bounce(occlusion.screen_visibility, material.diffuse), saturate(bitcast<f32>(settings.source_payload.y)));
-    let gi_weight = gi.a * (1.0 - gi_far_fade);
-    let gi_fallback_sky = mix(gi_sky, 1.0, gi_far_fade);
-    var diffuse = mix(
-      irradiance * material.diffuse * RECIPROCAL_PI * diffuse_ao * gi_fallback_sky,
-      gi.rgb * material.diffuse * occlusion.material_visibility * gi_contact,
-      gi_weight
-    );`
-        : "var diffuse = irradiance * material.diffuse * RECIPROCAL_PI * diffuse_ao;"
-    }
-    if (material.translucencyWeight > 0.0) {
-      let back_env = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, -normal, 0u);
       ${
         gi
-          ? `let back_irradiance = mix(
+          ? `let coat_spec_occ = select(
+        gi_spec_vis,
+        saturate(pow(saturate(coat_n_dot_v) + gi_spec_vis, exp2(-16.0 * material.coatRoughness - 1.0)) - 1.0 + gi_spec_vis),
+        gi_probe.valid > 0.0
+      );
+      var coat_env = vec3f(0.0);
+      if (gi_far_fade > 1.0e-4 || coat_spec_occ > 1.0e-4) {
+        coat_env = sample_native_environment_atlas(environment_specular, environment_sampler, coat_refl, material.coatRoughness);
+      }
+      var coat_rad = coat_env;
+      if (gi_far_fade < 0.9999) {
+        if (gi_probe.valid <= 0.0) {
+          coat_rad = mix(coat_env * gi_spec_vis, coat_env, gi_far_fade);
+        } else if (coat_spec_occ < 0.999) {
+          let coat_local = native_gi_eval_sh_l1(gi_probe, coat_refl);
+          coat_rad = mix(mix(coat_local, coat_env, coat_spec_occ), coat_env, gi_far_fade);
+        }
+      }
+      coat_radiance = coat_rad * coat_fresnel;`
+          : `let coat_env = sample_native_environment_atlas(environment_specular, environment_sampler, coat_refl, material.coatRoughness);
+      coat_radiance = coat_env * coat_fresnel;`
+      }
+      coat_specular_ao = ${profile.ambientOcclusion === "directional" ? "eengine_specular_ao_cones(coat_refl, occlusion.bent_normal, ao, material.coatRoughness)" : "eengine_specular_ao_lagarde(coat_n_dot_v, ao, material.coatRoughness)"};
+    }
+
+    if (material.translucencyWeight > 0.0) {
+      ${
+        gi
+          ? `var back_env = vec3f(0.0);
+      if (gi_weight < 0.9999) {
+        back_env = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, -normal, 0u);
+      }
+      let back_irradiance = mix(
         back_env * gi_fallback_sky,
         select(vec3f(0.0), native_gi_eval_sh_l1(gi_probe, -normal) * PI, gi_probe.valid > 0.0),
         gi_weight
       );`
-          : "let back_irradiance = back_env;"
+          : `let back_irradiance = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, -normal, 0u);`
       }
       let back_roughness = saturate(material.roughness + saturate(material.subsurfaceThickness) * 0.5);
       let view_dependent = sample_native_environment_atlas(environment_specular, environment_sampler, -direction, back_roughness);

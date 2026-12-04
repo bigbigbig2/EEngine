@@ -1,7 +1,8 @@
 import { FSR3_UPSCALER_CONSTANTS_WGSL } from "./Fsr3UpscalerConstants.js";
 
 // Selected SDK 1.1.4 permutation: f32 arithmetic, HDR input, low-resolution
-// motion vectors, reference Lanczos2 history sampling, approximate-squared
+// motion vectors, bit-exact integer-texel history fast path + 12-tap AMD
+// approximate-squared Lanczos2 history resampling, and approximate-squared
 // Lanczos2 3x3 upsample. Source: accumulate/reproject/upsample/sample/common.
 export function fsr3AccumulateShader(foliage = false): string {
   return /* wgsl */ `
@@ -61,39 +62,47 @@ fn lanczos2_approx_sq(x_in: f32) -> f32 {
 fn history_sample(uv: vec2f) -> vec4f {
   let size = constants.previous_upscale_size;
   let sample = uv * vec2f(size) - vec2f(0.5);
+  // Bit-exact 1-tap fast path for zero-motion / integer-aligned reprojection:
+  // Lanczos2(0) == 1 and Lanczos2(+-1, +-2) == 0, so the 4x4 kernel and 2x2
+  // deringing clamp reduce identically to a single texel fetch.
+  let nearest = round(sample);
+  if (all(abs(sample - nearest) < vec2f(1.0e-4))) {
+    let exact_pixel = clamp(vec2i(nearest), vec2i(0), size - vec2i(1));
+    return textureLoad(previous_history, exact_pixel, 0);
+  }
   let fraction = fract(sample);
   let base = vec2i(floor(clamp(sample, vec2f(0.0), vec2f(size - vec2i(1)))));
-  var rows: array<vec4f, 4>;
   var min_center = vec4f(3.402823466e+38);
   var max_center = vec4f(-3.402823466e+38);
   var horizontal_weights: array<f32, 4>;
   var vertical_weights: array<f32, 4>;
   for (var tap = 0; tap < 4; tap++) {
-    horizontal_weights[tap] = lanczos2(f32(tap - 1) - fraction.x);
-    vertical_weights[tap] = lanczos2(f32(tap - 1) - fraction.y);
+    let dx = f32(tap - 1) - fraction.x;
+    let dy = f32(tap - 1) - fraction.y;
+    horizontal_weights[tap] = lanczos2_approx_sq(dx * dx);
+    vertical_weights[tap] = lanczos2_approx_sq(dy * dy);
   }
+  // 12-tap cross (AMD FSR3 / UE5 TSR): drops the 4 outer corners whose
+  // separable product weight is < 0.0036 while keeping all 4 center deringing taps.
+  var result = vec4f(0.0);
+  var weight_sum = 0.0;
   for (var row = 0; row < 4; row++) {
-    var weighted = vec4f(0.0);
-    var weight_sum = 0.0;
+    let wy = vertical_weights[row];
+    let outer_row = row == 0 || row == 3;
     for (var col = 0; col < 4; col++) {
+      if (outer_row && (col == 0 || col == 3)) {
+        continue;
+      }
       let pixel = clamp(base + vec2i(col - 1, row - 1), vec2i(0), size - vec2i(1));
       let color = textureLoad(previous_history, pixel, 0);
       if (row >= 1 && row <= 2 && col >= 1 && col <= 2) {
         min_center = min(min_center, color);
         max_center = max(max_center, color);
       }
-      let weight = horizontal_weights[col];
-      weighted += weight * color;
+      let weight = horizontal_weights[col] * wy;
+      result += weight * color;
       weight_sum += weight;
     }
-    rows[row] = weighted / weight_sum;
-  }
-  var result = vec4f(0.0);
-  var weight_sum = 0.0;
-  for (var row = 0; row < 4; row++) {
-    let weight = vertical_weights[row];
-    result += weight * rows[row];
-    weight_sum += weight;
   }
   return clamp(result / weight_sum, min_center, max_center);
 }

@@ -192,7 +192,7 @@ fn light_sphere_distance_attenuation(
     const MIN_RADIUS = 1.0e-2;
     let radius_effective = max(radius, MIN_RADIUS);
     let distance_effective = max(distance_to_center, radius_effective);
-    var attenuation = 1.0 / pow(distance_effective, 2.0);
+    var attenuation = 1.0 / (distance_effective * distance_effective);
     if (cutoff_distance > 0.0) {
         let surface_distance = max(0.0, distance_to_center - radius);
         attenuation *= light_pow2(saturate(1.0 - light_pow4(surface_distance / cutoff_distance)));
@@ -222,7 +222,15 @@ fn get_point_light_info(
 ) -> ${LIGHT_INCIDENT_TYPE.wgsl_ref} {
     let to_light = light.position - position_ws;
     var incident: ${LIGHT_INCIDENT_TYPE.wgsl_ref};
-    let center_distance = length(to_light);
+    let dist2 = dot(to_light, to_light);
+    if (light.distance > 0.0 && light.distance < 1.0e18) {
+        let bound = light.radius + light.distance;
+        if (dist2 >= bound * bound) {
+            incident.color = vec3<f32>(0.0);
+            return incident;
+        }
+    }
+    let center_distance = sqrt(dist2);
     // At the emitter center there is no incident direction; keep the BRDF finite.
     incident.direction = to_light / max(center_distance, 1.0e-7);
     let attenuation = light_sphere_distance_attenuation(center_distance, light.radius, light.distance);
@@ -238,7 +246,15 @@ fn get_spot_light_info(
 ) -> ${LIGHT_INCIDENT_TYPE.wgsl_ref} {
     var incident: ${LIGHT_INCIDENT_TYPE.wgsl_ref};
     let to_light = light.position - position_ws;
-    let center_distance = length(to_light);
+    let dist2 = dot(to_light, to_light);
+    if (light.distance > 0.0 && light.distance < 1.0e18) {
+        let bound = light.radius + light.distance;
+        if (dist2 >= bound * bound) {
+            incident.color = vec3<f32>(0.0);
+            return incident;
+        }
+    }
+    let center_distance = sqrt(dist2);
     incident.direction = to_light / max(center_distance, 1.0e-7);
     incident.distance = center_distance;
     incident.radius = light.radius / max(center_distance, max(light.radius, 1.0e-2));

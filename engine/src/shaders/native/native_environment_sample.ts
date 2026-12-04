@@ -27,12 +27,33 @@ fn sample_native_environment_atlas_mip(source: texture_2d<f32>, filtering: sampl
 }
 fn sample_native_environment_atlas(source: texture_2d<f32>, filtering: sampler,
   direction: vec3f, roughness: f32) -> vec3f {
-  let maximum = native_environment_max_mip(source);
+  let extent = textureDimensions(source);
+  if (extent.x == extent.y) {
+    return sample_native_environment(source, direction, roughness);
+  }
+  let base_size = extent.x - 2u;
+  let maximum = u32(floor(log2(f32(base_size))));
   let perceptual = clamp(roughness, 0.0, 1.0);
   let lod = perceptual * (2.0 - perceptual) * f32(maximum);
   let lower = u32(floor(lod));
-  return mix(sample_native_environment_atlas_mip(source, filtering, direction, lower),
-    sample_native_environment_atlas_mip(source, filtering, direction, min(lower + 1u, maximum)), fract(lod));
+  let frac = lod - f32(lower);
+  let oct = oct_encode(direction);
+  var origin = 0u;
+  for (var mip = 0u; mip < lower; mip++) {
+    origin += max(1u, base_size >> mip) + 2u;
+  }
+  let size0 = max(1u, base_size >> lower);
+  let inv_extent = vec2f(1.0) / vec2f(extent);
+  let coord0 = (oct * f32(size0) + vec2f(1.0, f32(origin + 1u))) * inv_extent;
+  let sample0 = textureSampleLevel(source, filtering, coord0, 0.0).rgb;
+  if (lower >= maximum || frac <= 1.0e-4) {
+    return sample0;
+  }
+  let origin1 = origin + size0 + 2u;
+  let size1 = max(1u, base_size >> (lower + 1u));
+  let coord1 = (oct * f32(size1) + vec2f(1.0, f32(origin1 + 1u))) * inv_extent;
+  let sample1 = textureSampleLevel(source, filtering, coord1, 0.0).rgb;
+  return mix(sample0, sample1, frac);
 }
 fn native_oct_neighbor(position: vec2i, size: i32) -> vec2i {
   let negative = position < vec2i(0);

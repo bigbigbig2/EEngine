@@ -131,9 +131,10 @@ fn thin_feature_confidence(pixel: vec2i) -> f32 {
   var samples: array<f32, 9>;
   var luma_min = 3.402823466e+38;
   var luma_max = 1.175494351e-38;
+  let exp_val = exposure();
   for (var i = 0; i < 9; i++) {
     let sample = clamp_load(pixel, offsets[i], constants.render_size);
-    samples[i] = textureLoad(current_luma, sample, 0).x * exposure();
+    samples[i] = textureLoad(current_luma, sample, 0).x * exp_val;
     luma_min = min(luma_min, samples[i]);
     luma_max = max(luma_max, samples[i]);
   }

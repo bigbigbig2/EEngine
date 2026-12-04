@@ -2459,6 +2459,7 @@ export class Renderer {
     };
     for (const feature of [
       "primitive-index",
+      "shader-f16",
       "subgroups",
       "timestamp-query",
       "float32-blendable",
@@ -4878,7 +4879,10 @@ export class Renderer {
           const cs = scene.contactShadows;
           const wanted = cs.enabled === true || (cs.enabled === "auto" && gcActive);
           if (!wanted) return false;
-          if (world.physical !== null) return true;
+          if (world.physical !== null) {
+            const pe = scene.physical_environment;
+            return pe.solarEnabled && pe.sunDirectionWorld[1] > -0.15;
+          }
           return scene.lights.elements.some((l) => (l as DirectionalLight).isDirectionalLight === true);
         })(),
         hasLocalBendSss: heroContactLights.length > 0,

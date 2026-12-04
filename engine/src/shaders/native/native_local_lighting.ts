@@ -24,8 +24,8 @@ export function nativeLocalLighting(
   const localShadowHelpers = finalPixel && localShadows ? VSM_LOCAL_SAMPLING_WGSL : "";
   const localShadowEval =
     finalPixel && localShadows
-      ? `if ((light_flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u && lighting_ranges.local_shadow_meta.w > 0u) {
-      shadow = vsm_sample_local_shadow(light_shadow_id, light_pos, geometry.position, geometry.geometric_normal, pixel);
+      ? `if (shadow > 0.0 && (light_flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u && lighting_ranges.local_shadow_meta.w > 0u) {
+      shadow = min(shadow, vsm_sample_local_shadow(light_shadow_id, light_pos, geometry.position, geometry.geometric_normal, pixel));
     }`
       : "";
   const localContactEval =
@@ -97,9 +97,11 @@ fn native_local_accumulate(tuple: u32, geometry: SurfaceGeometry, material: Stan
     if (!can_light) {
       return;
     }
+    // Evaluate cheap 1-tap half-res contact shadow before 14-tap Local VSM PCSS:
+    // min(contact, vsm) is commutative so fully contact-occluded pixels skip VSM entirely.
     var shadow = 1.0;
-    ${localShadowEval}
     ${localContactEval}
+    ${localShadowEval}
     if (shadow <= 0.0) {
       return;
     }

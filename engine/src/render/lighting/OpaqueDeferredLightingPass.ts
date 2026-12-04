@@ -3,7 +3,11 @@ import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import { createNativeTextureView } from "../../gpu/GPUTextureDescriptors.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { sssrReceiverStride } from "../reflections/SssrAbi.js";
-import { NATIVE_GI_DIFFUSE_WGSL, NATIVE_LOCAL_CONTACT_SHADOW_BINDING } from "../../shaders/native/native_surface.js";
+import {
+  NATIVE_GI_DIFFUSE_WGSL,
+  NATIVE_LOCAL_CONTACT_SHADOW_BINDING,
+  nativeGiDiffuseWgsl
+} from "../../shaders/native/native_surface.js";
 import {
   opaqueDeferredEnvGiWgsl,
   opaqueDeferredLocalLightWgsl
@@ -184,7 +188,12 @@ export class OpaqueDeferredLightingPass {
       this.device.createBindGroupLayout({ entries: envG0 }),
       this.device.createBindGroupLayout({ entries: envG1 })
     ];
-    const envSource = opaqueDeferredEnvGiWgsl(profile, NATIVE_GI_DIFFUSE_WGSL);
+    const useF16 = this.device.features.has("shader-f16");
+    const envSource = opaqueDeferredEnvGiWgsl(
+      profile,
+      useF16 ? nativeGiDiffuseWgsl(true) : NATIVE_GI_DIFFUSE_WGSL,
+      useF16
+    );
     return { localLayouts, localSource, envLayouts, envSource };
   }
 
