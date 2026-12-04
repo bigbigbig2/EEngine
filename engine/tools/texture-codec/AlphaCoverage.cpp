@@ -9,6 +9,13 @@
 #include <cstdlib>
 #include <limits>
 #include <vector>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <shellapi.h>
+#endif
 
 struct Image {
     uint32_t width, height;
@@ -125,6 +132,27 @@ static float scaleAlphaToCoverage(const Image& image, double desired, float cuto
 }
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
+    (void)argc;
+    (void)argv;
+    int wargc = 0;
+    LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+    if (!wargv) return 2;
+    auto freeArgs = [&]() { LocalFree(wargv); };
+    if (wargc != 9) {
+        freeArgs();
+        return 2;
+    }
+    const uint32_t width = std::wcstoul(wargv[1], nullptr, 10);
+    const uint32_t height = std::wcstoul(wargv[2], nullptr, 10);
+    const float cutoff = std::wcstof(wargv[3], nullptr);
+    const int wrapU = static_cast<int>(std::wcstol(wargv[4], nullptr, 10));
+    const int wrapV = static_cast<int>(std::wcstol(wargv[5], nullptr, 10));
+    const double desired = std::wcstod(wargv[6], nullptr);
+    const wchar_t* inputPath = wargv[7];
+    const wchar_t* outputPath = wargv[8];
+#else
+    auto freeArgs = []() {};
     if (argc != 9) {
         return 2;
     }
@@ -133,19 +161,29 @@ int main(int argc, char** argv) {
     const float cutoff = std::strtof(argv[3], nullptr);
     const int wrapU = std::atoi(argv[4]), wrapV = std::atoi(argv[5]);
     const double desired = std::strtod(argv[6], nullptr);
+    const char* inputPath = argv[7];
+    const char* outputPath = argv[8];
+#endif
     if (!width || !height || width > 16384 || height > 16384 || !std::isfinite(cutoff) ||
         cutoff < 0 || cutoff > 1 || !std::isfinite(desired) || desired < -1 || desired > 1 ||
         wrapU < 0 || wrapU > 2 || wrapV < 0 || wrapV > 2) {
+        freeArgs();
         return 2;
     }
     Image image{width, height, std::vector<uint8_t>(size_t(width) * height * 4)};
-    FILE* input = std::fopen(argv[7], "rb");
+#ifdef _WIN32
+    FILE* input = _wfopen(inputPath, L"rb");
+#else
+    FILE* input = std::fopen(inputPath, "rb");
+#endif
     if (!input) {
+        freeArgs();
         return 3;
     }
     const bool valid = std::fread(image.rgba.data(), 1, image.rgba.size(), input) == image.rgba.size() && std::fgetc(input) == EOF;
     std::fclose(input);
     if (!valid) {
+        freeArgs();
         return 4;
     }
     const double before = coverage(image, cutoff, 1.f, wrapU, wrapV, 16);
@@ -155,15 +193,22 @@ int main(int argc, char** argv) {
     }
     const double after = coverage(image, cutoff, 1.f, wrapU, wrapV, 16);
     if (desired >= 0) {
-        FILE* output = std::fopen(argv[8], "wb");
+#ifdef _WIN32
+        FILE* output = _wfopen(outputPath, L"wb");
+#else
+        FILE* output = std::fopen(outputPath, "wb");
+#endif
         if (!output) {
+            freeArgs();
             return 5;
         }
         const bool written = std::fwrite(image.rgba.data(), 1, image.rgba.size(), output) == image.rgba.size();
         if (std::fclose(output) != 0 || !written) {
+            freeArgs();
             return 6;
         }
     }
     std::printf("{\"before\":%.17g,\"after\":%.17g,\"scale\":%.9g}\n", before, after, scale);
+    freeArgs();
     return 0;
 }

@@ -15,6 +15,7 @@ import {
   meshSdfPageLayoutHints
 } from "./asset-package-planner.mjs";
 import { assignReleaseLocality } from "./repack-asset-release.mjs";
+import { buildReleaseStartupIndex } from "./release-startup-index.mjs";
 import { compileMaterialProduct, productBytes } from "../.test-dist/assets/MaterialProduct.js";
 import { writeInstanceProduct } from "../.test-dist/assets/InstanceProduct.js";
 import { readImageTextureDirectory } from "../.test-dist/assets/ImageTextureProduct.js";
@@ -43,6 +44,7 @@ export async function compileAssetRelease({
   shardBytes,
   trace = [],
   layout: packageLayout = "cost",
+  startupIndex = false,
   // Bounds page registration and verification. Physical publication uses the common
   // byte-bounded prepare/write/durability pipeline, not N random writers.
   publicationConcurrency = 1,
@@ -538,7 +540,7 @@ export async function compileAssetRelease({
     for (const blob of metadataSlices.values())
       store.registerSlice(metadataSource, blob.id, blob.bytes, blob.offset);
     const blobsById = new Map(blobs.map((blob) => [blob.id, blob]));
-    await assignReleaseLocality(blobs, scene, async (id, limit = 8 * 1024 ** 2) => {
+    const readMetadata = async (id, limit = 8 * 1024 ** 2) => {
       const blob = blobsById.get(id);
       if (!blob || blob.bytes > limit)
         throw new RangeError("Release locality dependency exceeds read budget");
@@ -553,7 +555,9 @@ export async function compileAssetRelease({
       }
       if (contentHash(bytes) !== id) throw new Error("Publication metadata changed before locality planning");
       return bytes;
-    });
+    };
+    await assignReleaseLocality(blobs, scene, readMetadata);
+    const startup = startupIndex ? await buildReleaseStartupIndex(scene, readMetadata) : undefined;
     const result = await planAssetRelease({
       output,
       store,
@@ -563,6 +567,7 @@ export async function compileAssetRelease({
       shardBytes,
       trace,
       layout: packageLayout,
+      startup,
       beforePublish: async () => {
         await catalog.assertSnapshot();
         await beforePublish?.();

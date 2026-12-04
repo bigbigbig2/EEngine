@@ -10,6 +10,12 @@
 #endif
 #include <windows.h>
 #include <shellapi.h>
+#ifdef near
+#undef near
+#endif
+#ifdef far
+#undef far
+#endif
 #ifndef WC_ERR_INVALID_CHARS
 #define WC_ERR_INVALID_CHARS 0x00000080u
 #endif

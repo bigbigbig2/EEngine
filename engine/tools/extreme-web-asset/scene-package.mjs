@@ -1,4 +1,4 @@
-import { readFile, mkdir, writeFile, rename, stat } from "node:fs/promises";
+import { readFile, mkdir, writeFile, rename, stat, readdir, unlink } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
 import { resolve, dirname, relative, isAbsolute } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -75,8 +75,11 @@ export async function scenePackageFiles(directory, { manifestName = "scene.oesce
 }
 
 /** Publish immutable dependencies first, then replace the only mutable root.
- * An interrupted copy leaves the previous manifest and complete closure intact. */
-export async function publishScenePackage(source, destination) {
+ * An interrupted copy leaves the previous manifest and complete closure intact.
+ * When `prune` is true, unreachable objects from older releases inside the
+ * deployment directory (`shards/`, `locators/`, `startup/`, `releases/`) are
+ * removed strictly after the new `release.json` has been atomically committed. */
+export async function publishScenePackage(source, destination, { prune = false } = {}) {
   const { root: manifest, files } = await verifyAssetRelease(source);
   const target = resolve(destination);
   for (const [uri, record] of files) {
@@ -119,10 +122,43 @@ export async function publishScenePackage(source, destination) {
   await verifyAssetRelease(target, manifest);
   await writeFile(pending, bytes, { flag: "wx" });
   await rename(pending, resolve(target, "release.json"));
+
+  let prunedFiles = 0;
+  let prunedBytes = 0;
+  if (prune) {
+    const liveUris = new Set(files.keys());
+    const ownedDirs = ["shards", "locators", "startup", "releases"];
+    for (const dirName of ownedDirs) {
+      const dirPath = resolve(target, dirName);
+      let entries;
+      try {
+        entries = await readdir(dirPath, { withFileTypes: true });
+      } catch (error) {
+        if (error.code === "ENOENT") continue;
+        throw error;
+      }
+      for (const entry of entries) {
+        if (!entry.isFile() || entry.name.endsWith(".partial")) continue;
+        const uri = `${dirName}/${entry.name}`;
+        if (liveUris.has(uri)) continue;
+        const fullPath = resolve(dirPath, entry.name);
+        try {
+          const info = await stat(fullPath);
+          await unlink(fullPath);
+          prunedFiles++;
+          prunedBytes += info.size;
+        } catch (error) {
+          if (error.code !== "ENOENT") throw error;
+        }
+      }
+    }
+  }
+
   return {
     products: manifest.blobCount,
     files: files.size + 1,
-    bytes: bytes.length + [...files.values()].reduce((sum, record) => sum + record.bytes, 0)
+    bytes: bytes.length + [...files.values()].reduce((sum, record) => sum + record.bytes, 0),
+    ...(prune ? { prunedFiles, prunedBytes } : {})
   };
 }
 

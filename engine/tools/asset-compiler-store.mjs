@@ -714,4 +714,59 @@ export class AssetCompilerStore {
       if (unlock && !lockTransferred) await unlock();
     }
   }
+
+  /**
+   * LRU capacity enforcement for the persistent CAS store (commits + segments).
+   * Removes oldest commit/segment pairs until total segment size fits `maxBytes`,
+   * never touching active locks or in-progress work directories.
+   */
+  async prune(maxBytes) {
+    if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) {
+      throw new RangeError("CAS prune maxBytes must be a non-negative integer");
+    }
+    const commitsDir = childPath(this.root, "commits");
+    const segmentsDir = childPath(this.root, "segments");
+    let names;
+    try {
+      names = await readdir(commitsDir);
+    } catch (error) {
+      if (error.code === "ENOENT") return { keptBytes: 0, prunedCommits: 0, prunedBytes: 0 };
+      throw error;
+    }
+    const records = [];
+    for (const name of names) {
+      if (!name.endsWith(".json")) continue;
+      const commitPath = join(commitsDir, name);
+      try {
+        const meta = JSON.parse(await readFile(commitPath, "utf8"));
+        const segName = meta.segment ?? name.replace(/\.json$/u, ".seg");
+        const segPath = join(segmentsDir, segName);
+        const segInfo = await stat(segPath).catch(() => null);
+        const commitInfo = await stat(commitPath);
+        records.push({
+          commitPath,
+          segPath,
+          bytes: segInfo?.size ?? 0,
+          mtimeMs: Math.max(commitInfo.mtimeMs, segInfo?.mtimeMs ?? 0)
+        });
+      } catch {
+        // Ignore malformed or concurrently removed commits during best-effort prune.
+      }
+    }
+    records.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    let keptBytes = 0;
+    let prunedCommits = 0;
+    let prunedBytes = 0;
+    for (const record of records) {
+      if (keptBytes + record.bytes <= maxBytes) {
+        keptBytes += record.bytes;
+        continue;
+      }
+      await rm(record.commitPath, { force: true });
+      await rm(record.segPath, { force: true });
+      prunedCommits++;
+      prunedBytes += record.bytes;
+    }
+    return { keptBytes, prunedCommits, prunedBytes };
+  }
 }

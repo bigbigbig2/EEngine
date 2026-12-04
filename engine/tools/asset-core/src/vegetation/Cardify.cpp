@@ -10,6 +10,7 @@
 // Fully covered triangles are kept unchanged, fully empty ones removed. With an optional
 // cap, an over-cap triangle is redone with a doubled tolerance, at most maxRetries times.
 #include "eengine_asset/Cardify.h"
+#include "eengine_asset/NativePath.h"
 
 #include "../ParallelFor.h"
 #include "clipper2/clipper.h"
@@ -411,7 +412,7 @@ void CheckImage(const CoverageImageV5& image) {
 }  // namespace
 
 CoverageImageV5 ReadCoverageImageV5(const std::string& path) {
-    std::ifstream file(path, std::ios::binary);
+    std::ifstream file(NativePath(path), std::ios::binary);
     if (!file) throw std::runtime_error("Cannot open coverage image: " + path);
     std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
     if (file.bad()) throw std::runtime_error("Cannot read coverage image: " + path);
@@ -454,7 +455,7 @@ void WriteCoverageImageV5(const std::string& path, const CoverageImageV5& image)
     std::memcpy(header + 24, &image.wrapV, 4);
     std::memcpy(header + 28, &image.cutoff, 4);
     std::memcpy(header + 32, image.affine, 24);
-    std::ofstream file(path, std::ios::binary);
+    std::ofstream file(NativePath(path), std::ios::binary);
     file.write(header, sizeof header);
     file.write(reinterpret_cast<const char*>(image.texels.data()), std::streamsize(image.texels.size()));
     if (!file) throw std::runtime_error("Cannot write coverage image: " + path);

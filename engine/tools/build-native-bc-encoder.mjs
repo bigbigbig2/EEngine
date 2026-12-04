@@ -2,7 +2,8 @@ import { NATIVE_BC_ENCODER_PATH } from "./native-tool-paths.mjs";
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { geometryZstdSources } from "./build-geometry-zstd.mjs";
@@ -56,26 +57,27 @@ for (const [relative, expected] of requiredBc7encHashes) {
 
 const zstd = await geometryZstdSources(true);
 await mkdir(dirname(output), { recursive: true });
-const buildTempParent = join(repoRoot, ".local", "build-temp");
-await mkdir(buildTempParent, { recursive: true });
-const scratch = await mkdtemp(join(buildTempParent, "eengine-bc-encoder-"));
+const scratch = await mkdtemp(join(tmpdir(), "eengine-bc-encoder-"));
 try {
+  const stagedIspcExe = join(scratch, process.platform === "win32" ? "ispc.exe" : "ispc");
+  await copyFile(ispcExe, stagedIspcExe);
+  await copyFile(join(bc7encRoot, "bc7e.ispc"), join(scratch, "bc7e.ispc"));
   const ispcBaseObj = join(scratch, "bc7e.o");
   const ispcHeader = join(scratch, "bc7e_ispc.h");
   const ispcArgs = [
     "-O2",
     "bc7e.ispc",
     "-o",
-    relative(bc7encRoot, ispcBaseObj),
+    "bc7e.o",
     "-h",
-    relative(bc7encRoot, ispcHeader),
+    "bc7e_ispc.h",
     "--target=sse2,sse4,avx,avx2",
     "--opt=fast-math",
     "--opt=disable-assertions"
   ];
-  const ispcResult = spawnSync(ispcExe, ispcArgs, { cwd: bc7encRoot, encoding: "utf8", windowsHide: true });
+  const ispcResult = spawnSync(stagedIspcExe, ispcArgs, { cwd: scratch, encoding: "utf8", windowsHide: true });
   if (ispcResult.status !== 0) {
-    throw new Error(`ISPC compile failed: ${ispcResult.stderr || ispcResult.stdout}`);
+    throw new Error(`ISPC compile failed (status=${ispcResult.status}): ${ispcResult.stderr || ispcResult.stdout}`);
   }
   const ispcObjects = ["bc7e.o", "bc7e_sse2.o", "bc7e_sse4.o", "bc7e_avx.o", "bc7e_avx2.o"].map((name) =>
     join(scratch, name)
@@ -170,7 +172,7 @@ try {
         bc7encRdoRevision: "b9438627eef73a1157e84201b6fa6eb2ffd6d9f0",
         zstdRevision: zstd.revision,
         compiler: spawnSync(compiler, ["--version"], { encoding: "utf8", windowsHide: true }).stdout.trim(),
-        ispc: spawnSync(ispcExe, ["--version"], { encoding: "utf8", windowsHide: true }).stdout.trim(),
+        ispc: spawnSync(stagedIspcExe, ["--version"], { encoding: "utf8", windowsHide: true }).stdout.trim(),
         binarySha256,
         inputs
       },

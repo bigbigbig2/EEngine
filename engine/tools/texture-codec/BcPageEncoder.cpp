@@ -91,6 +91,7 @@ struct JobSpec {
     std::uint32_t lookbackBytes = 128;
     std::uint32_t threads = 0;
     std::uint8_t perceptual = 0;
+    std::uint8_t zstdLevel = 9;
     std::int32_t constants[4] = {-1, -1, -1, -1};
     std::vector<MipInput> mips;
 };
@@ -270,6 +271,10 @@ JobSpec LoadJob(const std::string& jobPath) {
     spec.lookbackBytes = ReadU32(hdr + 32u);
     spec.threads = ReadU32(hdr + 36u);
     spec.perceptual = hdr[40];
+    spec.zstdLevel = hdr[41] == 0u ? 9u : hdr[41];
+    if (spec.zstdLevel != 255u && (spec.zstdLevel < 1u || spec.zstdLevel > 19u)) {
+        throw std::runtime_error("Invalid Zstd compression level");
+    }
     for (int i = 0; i < 4; ++i) {
         spec.constants[i] = ReadI32(hdr + 44u + i * 4u);
     }
@@ -766,12 +771,18 @@ struct ZstdCtxOwner {
 
 std::vector<std::uint8_t> CompressBestZstd(
     const std::vector<std::uint8_t>& raw,
+    std::uint8_t zstdLevel,
     std::uint8_t& outCodec,
     ZSTD_CCtx* ctx) {
 
     std::vector<std::uint8_t> best;
     std::vector<std::uint8_t> candidate(ZSTD_compressBound(raw.size()));
-    for (const int level : {9, 15, 19}) {
+    const std::array<int, 3> multiLevels = {9, 15, 19};
+    const int singleLevel = static_cast<int>(zstdLevel);
+    const int* begin = zstdLevel == 255u ? multiLevels.data() : &singleLevel;
+    const int* end = zstdLevel == 255u ? multiLevels.data() + multiLevels.size() : (&singleLevel + 1);
+    for (const int* lp = begin; lp != end; ++lp) {
+        const int level = *lp;
         for (const auto rc : {
                  ZSTD_CCtx_reset(ctx, ZSTD_reset_session_and_parameters),
                  ZSTD_CCtx_setParameter(ctx, ZSTD_c_compressionLevel, level),
@@ -900,7 +911,7 @@ int main(int argc, char** argv) {
                         const std::vector<std::uint8_t> raw = EncodePageRaw(spec, pageRgba.data(), bc7eParams, pageTiming);
                         const auto zstdStart = std::chrono::steady_clock::now();
                         std::uint8_t codec = 2u;
-                        const std::vector<std::uint8_t> blob = CompressBestZstd(raw, codec, zstdOwner.ctx);
+                        const std::vector<std::uint8_t> blob = CompressBestZstd(raw, spec.zstdLevel, codec, zstdOwner.ctx);
                         const eengine::asset::Hash256 digest = eengine::asset::Sha256(blob);
                         const std::string hex = eengine::asset::Hex(digest);
 

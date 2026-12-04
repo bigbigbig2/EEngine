@@ -18,12 +18,18 @@ if (!scene || !Object.hasOwn(recipes, scene)) {
 const extraFlags = [];
 for (let i = 3; i < process.argv.length; i++) {
   const arg = process.argv[i];
-  if (["--memory-mib", "--system-reserve-mib", "--geometry-concurrency"].includes(arg)) {
+  if (["--memory-mib", "--system-reserve-mib", "--geometry-concurrency", "--profile", "--layout"].includes(arg)) {
     if (!process.argv[i + 1]) throw new Error(`${arg} requires a value`);
     extraFlags.push(arg, process.argv[++i]);
+  } else if (["--startup-index"].includes(arg)) {
+    extraFlags.push(arg);
   } else {
     throw new Error(`Unsupported cook-scene option: ${arg}`);
   }
+}
+if (scene === "bistro") {
+  if (!extraFlags.includes("--layout")) extraFlags.push("--layout", "locality");
+  if (!extraFlags.includes("--startup-index")) extraFlags.push("--startup-index");
 }
 const paths = localAssetPaths(root, scene);
 await new Promise((accept, reject) => {
@@ -43,8 +49,4 @@ await new Promise((accept, reject) => {
   child.once("error", reject);
   child.once("exit", (code) => (code === 0 ? accept() : reject(new Error(`Cook ${scene}: exit ${code}`))));
 });
-console.log(JSON.stringify(await publishScenePackage(paths.cook, paths.root), null, 2));
-if (scene === "bistro") {
-  const { prepareBistroStartup } = await import("./prepare-bistro-startup.mjs");
-  console.log(JSON.stringify(await prepareBistroStartup(), null, 2));
-}
+console.log(JSON.stringify(await publishScenePackage(paths.cook, paths.root, { prune: true }), null, 2));
