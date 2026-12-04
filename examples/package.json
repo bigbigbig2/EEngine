@@ -4,6 +4,10 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
+    "prepare:emerald-square": "node integrated/emerald-square/prepare.mjs",
+    "demo:emerald-square": "vite --config integrated/emerald-square/vite.config.ts --host 127.0.0.1 --strictPort --open /integrated/emerald-square/index.html",
+    "typecheck:emerald-square": "tsc --noEmit -p integrated/emerald-square/tsconfig.json",
+    "build:emerald-square": "npm run typecheck:emerald-square && vite build --config integrated/emerald-square/vite.config.ts",
     "prepare:procedural-forest": "node integrated/procedural-forest/prepare.mjs",
     "demo:procedural-forest": "vite --config integrated/procedural-forest/vite.config.ts --host 127.0.0.1 --strictPort --open /integrated/procedural-forest/index.html",
     "typecheck:procedural-forest": "tsc --noEmit -p integrated/procedural-forest/tsconfig.json",
