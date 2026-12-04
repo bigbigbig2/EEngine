@@ -387,6 +387,10 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
     var crease_dc = vec3f(0.0);
     var crease_vis = vec4f(0.0);
     var best_crease_w = 0.0;
+    var sil_dc = vec3f(0.0);
+    var sil_vis = vec4f(0.0);
+    var sil_w = 0.0;
+    var sky_empty_cnt = 0u;
     let ring9 = array<vec2i, 9>(
       vec2i(0, 0),
       vec2i(-1, 0), vec2i(1, 0), vec2i(0, -1), vec2i(0, 1),
@@ -408,6 +412,12 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
         continue;
       }
       let pm = textureLoad(native_gi_meta, at, 0);
+      if !(pm.a > 0.0 && pm.b > 0.0) {
+        if pm.b <= 0.0 {
+          sky_empty_cnt += 1u;
+        }
+        continue;
+      }
       let weight = ring_w * native_gi_geometry_weight(pm, view_depth, guide_normal, has_normal);
       if weight > 1e-5 {
         let raw0 = textureLoad(native_gi_sh0, at, 0);
@@ -421,30 +431,36 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
         ring_total += weight;
         continue;
       }
-      if pm.a > 0.0 && pm.b > 0.0 {
-        let rel = abs(pm.b - view_depth) / max(view_depth, 1e-3);
-        if rel <= 0.32 {
-          var raw_nd = 1.0;
-          if has_normal {
-            raw_nd = dot(native_gi_oct_decode(pm.xy), guide_normal);
-          }
-          if raw_nd >= -0.25 {
-            let raw0 = textureLoad(native_gi_sh0, at, 0);
-            let raw1 = textureLoad(native_gi_sh1, at, 0);
-            let dc = max(vec3f(unpack2x16float(raw0.x).x, unpack2x16float(raw0.z).x, unpack2x16float(raw1.x).x), vec3f(0.0));
-            let dc_lum = dot(dc, vec3f(0.2126, 0.7152, 0.0722));
-            let lum_den = dc_lum + 0.0005;
-            let inv_lum = 1.0 / (lum_den * lum_den);
-            let nd_w = 0.15 + 0.85 * saturate((raw_nd + 0.25) * (1.0 / 1.25));
-            let cw = ring_w * smoothstep(0.32, 0.01, rel) * exp(-rel * 12.0) * nd_w * inv_lum;
-            if cw > 1e-9 {
-              let sky_conf = unpack2x16float(raw1.z);
-              let react_flags = unpack2x16float(raw1.w);
-              crease_dc += dc * (0.85 * cw);
-              crease_vis += vec4f(sky_conf.x * 0.5, react_flags.x, react_flags.y, sky_conf.y) * cw;
-              best_crease_w += cw;
-            }
-          }
+      let rel = abs(pm.b - view_depth) / max(view_depth, 1e-3);
+      var raw_nd = 1.0;
+      if has_normal {
+        raw_nd = dot(native_gi_oct_decode(pm.xy), guide_normal);
+      }
+      let raw0 = textureLoad(native_gi_sh0, at, 0);
+      let raw1 = textureLoad(native_gi_sh1, at, 0);
+      let dc = max(vec3f(unpack2x16float(raw0.x).x, unpack2x16float(raw0.z).x, unpack2x16float(raw1.x).x), vec3f(0.0));
+      let dc_lum = dot(dc, vec3f(0.2126, 0.7152, 0.0722));
+      let lum_den = dc_lum + 0.0005;
+      let inv_lum = 1.0 / (lum_den * lum_den);
+      let sky_conf = unpack2x16float(raw1.z);
+      let react_flags = unpack2x16float(raw1.w);
+      if rel <= 0.32 && raw_nd >= -0.25 {
+        let nd_w = 0.15 + 0.85 * saturate((raw_nd + 0.25) * (1.0 / 1.25));
+        let cw = ring_w * smoothstep(0.32, 0.01, rel) * exp(-rel * 12.0) * nd_w * inv_lum;
+        if cw > 1e-9 {
+          crease_dc += dc * (0.85 * cw);
+          crease_vis += vec4f(sky_conf.x * 0.5, react_flags.x, react_flags.y, sky_conf.y) * cw;
+          best_crease_w += cw;
+        }
+      } else {
+        // Thin-feature silhouette ambient healer (curbs, railings, wires, chair legs whose 1/4-res
+        // neighbors picked background geometry): inverse-luminance weighting keeps indoor dark
+        // corridors leak-proof while preventing outdoor thin features from strobing to 0.002 black.
+        let sw = ring_w * (1.0 / (1.0 + rel * 2.0)) * (0.25 + 0.75 * saturate(raw_nd * 0.5 + 0.5)) * inv_lum;
+        if sw > 1e-9 {
+          sil_dc += dc * sw;
+          sil_vis += vec4f(sky_conf.x, react_flags.x, react_flags.y, max(sky_conf.y, 0.55)) * sw;
+          sil_w += sw;
         }
       }
     }
@@ -477,6 +493,14 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
         sh_b = mix(cb, sh_b, ring_cover);
         vis = mix(cvis, vis, ring_cover);
       }
+    } else if !has_fb && sil_w > 1e-9 {
+      let inv_s = 1.0 / sil_w;
+      let dc = sil_dc * inv_s;
+      sh_r = vec4f(dc.r, 0.0, 0.0, 0.0);
+      sh_g = vec4f(dc.g, 0.0, 0.0, 0.0);
+      sh_b = vec4f(dc.b, 0.0, 0.0, 0.0);
+      vis = sil_vis * inv_s;
+      has_fb = true;
     }
     if has_fb {
       if has_c0 {
@@ -492,6 +516,10 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
         result.visibility = vis;
         result.valid = 1.0;
       }
+    } else if !has_c0 && sky_empty_cnt >= 3u {
+      // Thin outdoor wire/twig silhouetted purely against open sky: blend sky visibility smoothly
+      // toward unobstructed sky IBL x XeGTAO instead of dropping to 0.002 pitch black.
+      result.visibility.r = mix(NATIVE_GI_UNRESOLVED_SKY, 1.0, smoothstep(2.0, 5.0, f32(sky_empty_cnt)));
     }
   }
   native_gi_cached_reactive = result.visibility.g;
