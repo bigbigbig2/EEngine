@@ -82,6 +82,7 @@ import {
 import { LocalExposurePass } from "../post/LocalExposurePass.js";
 import { DiaphragmDofPass } from "../post/DiaphragmDofPass.js";
 import { MotionBlurPass } from "../post/MotionBlurPass.js";
+import { resolveEffectiveLensWeather } from "../post/PostProcessSettings.js";
 import { FINAL_PIXEL_CONTACT_SHADOW_UNUSED } from "../../gpu/FinalPixelAbi.js";
 import type { DirectionalLight } from "../../light/DirectionalLight.js";
 import {
@@ -671,6 +672,7 @@ export class Renderer {
   private _depthOfField!: DiaphragmDofPass;
   private _motionBlur!: MotionBlurPass;
   private _lastPostProcessTimestampMs = 0;
+  private _postProcessStartMs = 0;
   private _lastPostProcessFps = 60;
   private _renderDebugViewPass!: RenderDebugViewPass;
   private _instrumentation: RendererInstrumentation;
@@ -4693,6 +4695,9 @@ export class Renderer {
       const frameEnvironment = environmentView;
       const scenePost = scene.postProcess.snapshot;
       const nowPostMs = performance.now();
+      if (this._postProcessStartMs === 0) {
+        this._postProcessStartMs = nowPostMs;
+      }
       if (this._lastPostProcessTimestampMs > 0) {
         const dtSec = (nowPostMs - this._lastPostProcessTimestampMs) * 0.001;
         if (dtSec > 0.001 && dtSec < 0.25) {
@@ -4700,6 +4705,17 @@ export class Renderer {
         }
       }
       this._lastPostProcessTimestampMs = nowPostMs;
+      const lensWeatherTimeSeconds =
+        envSnap.timeSeconds > 0 ? envSnap.timeSeconds : (nowPostMs - this._postProcessStartMs) * 0.001;
+      const effectiveLensWeather = resolveEffectiveLensWeather(scenePost.lensWeather, {
+        precipitationType: weatherSnap.enabled && weatherSnap.controls.precipitationEnabled ? weatherSnap.precipitation.type : "none",
+        precipitationIntensity: weatherSnap.enabled && weatherSnap.controls.precipitationEnabled ? weatherSnap.precipitation.intensity : 0,
+        surfaceWetness: weatherSnap.enabled && weatherSnap.controls.surfaceWeatherEnabled ? weatherSnap.surface.wetness : 0,
+        surfaceSnow: weatherSnap.enabled && weatherSnap.controls.surfaceWeatherEnabled ? weatherSnap.surface.snowAccumulation : 0,
+        windXZ: envSnap.weather?.wind,
+        cameraViewMatrix: camera.viewMatrix,
+        timeSeconds: lensWeatherTimeSeconds
+      });
       const effectiveBloomEnabled = this.bloom_enabled && scenePost.bloom.enabled;
       const effectiveLensFlareEnabled =
         effectiveBloomEnabled && (this.lens_flare_enabled || scenePost.lensFlare.enabled);
@@ -4768,6 +4784,7 @@ export class Renderer {
         postProcess: effectivePostProcess,
         postProcessFrameIndex: this._frame_count,
         postProcessActualFps: this._lastPostProcessFps,
+        effectiveLensWeather,
         displayExposure: this.presentationExposure,
         heroContactLights,
         lightingEnvironmentRevision:

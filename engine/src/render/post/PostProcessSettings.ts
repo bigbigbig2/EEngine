@@ -117,6 +117,48 @@ export interface MotionBlurSettings {
   readonly targetFps: number;
 }
 
+export interface LensWeatherSettings {
+  /** Master toggle for screen-space camera-lens raindrops, humid condensation fog, and crystalline frost. */
+  readonly enabled: boolean;
+  /** Automatically link rain/frost/wind intensity to `scene.weather` / `PhysicalEnvironmentState` when true. */
+  readonly linkToWeather: boolean;
+  /** Manual or floor raindrop intensity in [0, 1]. */
+  readonly rainIntensity: number;
+  /** Humid glass condensation mist intensity in [0, 1] (wiped clear along sliding raindrop tracks). */
+  readonly fogIntensity: number;
+  /** Cold crystalline lens-rim frost / ice dendrite intensity in [0, 1]. */
+  readonly frostIntensity: number;
+  /** Droplet cell scale multiplier in [0.5, 2.0] (1.0 = balanced 35mm-50mm lens). */
+  readonly dropletScale: number;
+  /** Optical micro-lens Snell refraction distortion multiplier in [0, 2.0]. */
+  readonly refractionStrength: number;
+  /** Gravity sliding speed multiplier in [0.25, 3.0]. */
+  readonly slideSpeed: number;
+}
+
+export interface LensWeatherExternalState {
+  readonly precipitationType: "none" | "rain" | "snow";
+  readonly precipitationIntensity: number;
+  readonly surfaceWetness: number;
+  readonly surfaceSnow: number;
+  readonly windXZ?: readonly [number, number];
+  readonly cameraViewMatrix?: ArrayLike<number>;
+  readonly timeSeconds: number;
+}
+
+export interface EffectiveLensWeather {
+  readonly active: boolean;
+  readonly rainIntensity: number;
+  readonly fogIntensity: number;
+  readonly frostIntensity: number;
+  readonly dropletScale: number;
+  readonly refractionStrength: number;
+  readonly slideSpeed: number;
+  readonly windTiltX: number;
+  readonly pitchSlide: number;
+  readonly timeSeconds: number;
+}
+
 export interface PostProcessSettings {
   readonly colorGrading: ColorGradingSettings;
   readonly filmFinish: FilmFinishSettings;
@@ -125,6 +167,7 @@ export interface PostProcessSettings {
   readonly localExposure: LocalExposureSettings;
   readonly depthOfField: DepthOfFieldSettings;
   readonly motionBlur: MotionBlurSettings;
+  readonly lensWeather: LensWeatherSettings;
 }
 
 export interface PostProcessSettingsUpdate {
@@ -135,6 +178,7 @@ export interface PostProcessSettingsUpdate {
   readonly localExposure?: Partial<LocalExposureSettings>;
   readonly depthOfField?: Partial<DepthOfFieldSettings>;
   readonly motionBlur?: Partial<MotionBlurSettings>;
+  readonly lensWeather?: Partial<LensWeatherSettings>;
 }
 
 export type PostProcessPresetId = "default" | "filmic-agx" | "parisian-night" | "golden-cinema" | "noir";
@@ -219,6 +263,17 @@ export const DEFAULT_MOTION_BLUR_SETTINGS: Readonly<MotionBlurSettings> = Object
   targetFps: 60
 });
 
+export const DEFAULT_LENS_WEATHER_SETTINGS: Readonly<LensWeatherSettings> = Object.freeze({
+  enabled: false,
+  linkToWeather: true,
+  rainIntensity: 0,
+  fogIntensity: 0,
+  frostIntensity: 0,
+  dropletScale: 1.0,
+  refractionStrength: 1.0,
+  slideSpeed: 1.0
+});
+
 export const DEFAULT_POST_PROCESS_SETTINGS: Readonly<PostProcessSettings> = Object.freeze({
   colorGrading: DEFAULT_COLOR_GRADING_SETTINGS,
   filmFinish: DEFAULT_FILM_FINISH_SETTINGS,
@@ -226,7 +281,8 @@ export const DEFAULT_POST_PROCESS_SETTINGS: Readonly<PostProcessSettings> = Obje
   lensFlare: DEFAULT_LENS_FLARE_SETTINGS,
   localExposure: DEFAULT_LOCAL_EXPOSURE_SETTINGS,
   depthOfField: DEFAULT_DEPTH_OF_FIELD_SETTINGS,
-  motionBlur: DEFAULT_MOTION_BLUR_SETTINGS
+  motionBlur: DEFAULT_MOTION_BLUR_SETTINGS,
+  lensWeather: DEFAULT_LENS_WEATHER_SETTINGS
 });
 
 function clampFinite(value: number | undefined, fallback: number, min: number, max: number): number {
@@ -405,6 +461,105 @@ export function normalizeMotionBlurSettings(
   });
 }
 
+export function normalizeLensWeatherSettings(
+  current: Readonly<LensWeatherSettings>,
+  update?: Partial<LensWeatherSettings>
+): Readonly<LensWeatherSettings> {
+  if (!update) {
+    return current;
+  }
+  return Object.freeze({
+    enabled: update.enabled ?? current.enabled,
+    linkToWeather: update.linkToWeather ?? current.linkToWeather,
+    rainIntensity: clampFinite(update.rainIntensity, current.rainIntensity, 0, 1),
+    fogIntensity: clampFinite(update.fogIntensity, current.fogIntensity, 0, 1),
+    frostIntensity: clampFinite(update.frostIntensity, current.frostIntensity, 0, 1),
+    dropletScale: clampFinite(update.dropletScale, current.dropletScale, 0.5, 2.0),
+    refractionStrength: clampFinite(update.refractionStrength, current.refractionStrength, 0, 2.0),
+    slideSpeed: clampFinite(update.slideSpeed, current.slideSpeed, 0.25, 3.0)
+  });
+}
+
+/**
+ * Pure-CPU weather + camera-pitch linkage for Screen-Space Rain Drops & Lens Frost.
+ * Strictly returns `active: false` (0 GPU cost) when disabled or all intensities are zero.
+ */
+export function resolveEffectiveLensWeather(
+  settings: Readonly<LensWeatherSettings>,
+  external?: LensWeatherExternalState
+): Readonly<EffectiveLensWeather> {
+  if (!settings.enabled) {
+    return Object.freeze({
+      active: false,
+      rainIntensity: 0,
+      fogIntensity: 0,
+      frostIntensity: 0,
+      dropletScale: settings.dropletScale,
+      refractionStrength: settings.refractionStrength,
+      slideSpeed: settings.slideSpeed,
+      windTiltX: 0,
+      pitchSlide: 1,
+      timeSeconds: external?.timeSeconds ?? 0
+    });
+  }
+  let rain = settings.rainIntensity;
+  let fog = settings.fogIntensity;
+  let frost = settings.frostIntensity;
+  let windTiltX = 0;
+  let pitchSlide = 1.0;
+
+  if (external && settings.linkToWeather) {
+    const pInt = Math.max(0, Math.min(1, external.precipitationIntensity));
+    const wetness = Math.max(0, Math.min(1, external.surfaceWetness));
+    const snow = Math.max(0, Math.min(1, external.surfaceSnow));
+    if (external.precipitationType === "rain" && pInt > 1e-4) {
+      rain = Math.max(rain, pInt);
+      fog = Math.max(fog, pInt * 0.52);
+    } else if (wetness > 0.05) {
+      rain = Math.max(rain, wetness * 0.35);
+      fog = Math.max(fog, wetness * 0.2);
+    }
+    if (external.precipitationType === "snow" && pInt > 1e-4) {
+      frost = Math.max(frost, pInt * 0.85);
+      fog = Math.max(fog, pInt * 0.35);
+    } else if (snow > 0.05) {
+      frost = Math.max(frost, snow * 0.55);
+    }
+    if (external.windXZ) {
+      const wx = external.windXZ[0];
+      const wz = external.windXZ[1];
+      if (external.cameraViewMatrix && external.cameraViewMatrix.length >= 11) {
+        const vm = external.cameraViewMatrix;
+        // Camera right vector in world XZ is (vm[0], vm[8])
+        const lateral = wx * vm[0]! + wz * vm[8]!;
+        windTiltX = Math.max(-0.35, Math.min(0.35, lateral * 0.015));
+      } else {
+        windTiltX = Math.max(-0.35, Math.min(0.35, wx * 0.015));
+      }
+    }
+  }
+
+  if (external?.cameraViewMatrix && external.cameraViewMatrix.length >= 11) {
+    // Camera forward Y = -vm[6]: looking straight up (+1) slows downward sliding; looking down (-1) speeds it up.
+    const forwardY = Math.max(-1, Math.min(1, -external.cameraViewMatrix[6]!));
+    pitchSlide = Math.max(0.18, Math.min(1.35, 1.0 - forwardY * 0.72));
+  }
+
+  const active = rain > 1e-4 || fog > 1e-4 || frost > 1e-4;
+  return Object.freeze({
+    active,
+    rainIntensity: Math.max(0, Math.min(1, rain)),
+    fogIntensity: Math.max(0, Math.min(1, fog)),
+    frostIntensity: Math.max(0, Math.min(1, frost)),
+    dropletScale: settings.dropletScale,
+    refractionStrength: settings.refractionStrength,
+    slideSpeed: settings.slideSpeed,
+    windTiltX,
+    pitchSlide,
+    timeSeconds: Number.isFinite(external?.timeSeconds) ? external!.timeSeconds : 0
+  });
+}
+
 export function normalizePostProcessSettings(
   current: Readonly<PostProcessSettings>,
   update: PostProcessSettingsUpdate
@@ -416,7 +571,8 @@ export function normalizePostProcessSettings(
     lensFlare: update.lensFlare ? normalizeLensFlareSettings(current.lensFlare, update.lensFlare) : current.lensFlare,
     localExposure: normalizeLocalExposureSettings(current.localExposure, update.localExposure),
     depthOfField: normalizeDepthOfFieldSettings(current.depthOfField, update.depthOfField),
-    motionBlur: normalizeMotionBlurSettings(current.motionBlur, update.motionBlur)
+    motionBlur: normalizeMotionBlurSettings(current.motionBlur, update.motionBlur),
+    lensWeather: normalizeLensWeatherSettings(current.lensWeather, update.lensWeather)
   });
 }
 
@@ -591,6 +747,10 @@ export class PostProcessState {
     return this.current.motionBlur;
   }
 
+  get lensWeather(): Readonly<LensWeatherSettings> {
+    return this.current.lensWeather;
+  }
+
   set(update: PostProcessSettingsUpdate): Readonly<PostProcessSettings> {
     this.current = normalizePostProcessSettings(this.current, update);
     this.version++;
@@ -613,12 +773,13 @@ export class PostProcessState {
       this.current = DEFAULT_POST_PROCESS_SETTINGS;
     } else {
       const base = normalizePostProcessSettings(DEFAULT_POST_PROCESS_SETTINGS, getPostProcessPreset(id));
-      // Preserve L2/L3 toggles if already configured by the caller
+      // Preserve L2/L3/weather toggles if already configured by the caller
       this.current = Object.freeze({
         ...base,
         localExposure: this.current.localExposure,
         depthOfField: this.current.depthOfField,
-        motionBlur: this.current.motionBlur
+        motionBlur: this.current.motionBlur,
+        lensWeather: this.current.lensWeather
       });
     }
     this.version++;

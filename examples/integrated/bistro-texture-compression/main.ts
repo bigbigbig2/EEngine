@@ -33,7 +33,8 @@ import {
   type RenderDebugViewName,
   type ExposureDiagnostics,
   type PhysicalLightingDiagnostic,
-  Scene
+  Scene,
+  parseCubeLut
 } from "../../../engine/src/index.ts";
 import { globalIlluminationSettings } from "../../../engine/src/render/gi/GlobalIlluminationSettings.ts";
 import { materialTextureLeaves } from "../../../engine/src/assets/PcMaterialTextures.ts";
@@ -2026,42 +2027,154 @@ if (query.has("mbRadius")) {
     scene.postProcess.set({ motionBlur: { maxBlurRadiusPx: v } });
   }
 }
+if (query.has("lensWeather")) {
+  scene.postProcess.set({
+    lensWeather: { enabled: query.get("lensWeather") === "1" }
+  });
+}
+if (query.has("lwLink")) {
+  scene.postProcess.set({
+    lensWeather: { linkToWeather: query.get("lwLink") !== "0" }
+  });
+}
+if (query.has("lwRain")) {
+  const v = Number(query.get("lwRain"));
+  if (Number.isFinite(v)) {
+    scene.postProcess.set({ lensWeather: { enabled: true, rainIntensity: v } });
+  }
+}
+if (query.has("lwFog")) {
+  const v = Number(query.get("lwFog"));
+  if (Number.isFinite(v)) {
+    scene.postProcess.set({ lensWeather: { enabled: true, fogIntensity: v } });
+  }
+}
+if (query.has("lwFrost")) {
+  const v = Number(query.get("lwFrost"));
+  if (Number.isFinite(v)) {
+    scene.postProcess.set({ lensWeather: { enabled: true, frostIntensity: v } });
+  }
+}
+if (query.has("lwScale")) {
+  const v = Number(query.get("lwScale"));
+  if (Number.isFinite(v)) {
+    scene.postProcess.set({ lensWeather: { dropletScale: v } });
+  }
+}
+if (query.has("lwRefract")) {
+  const v = Number(query.get("lwRefract"));
+  if (Number.isFinite(v)) {
+    scene.postProcess.set({ lensWeather: { refractionStrength: v } });
+  }
+}
+if (query.has("lwSpeed")) {
+  const v = Number(query.get("lwSpeed"));
+  if (Number.isFinite(v)) {
+    scene.postProcess.set({ lensWeather: { slideSpeed: v } });
+  }
+}
+
+function applyBistroWeatherPreset(preset: string): void {
+  if (preset === "lightRain" || preset === "storm" || preset === "snowfall" || preset === "blizzard") {
+    scene.weather.enable(preset, { syncTimeOfDay: false });
+    scene.postProcess.set({
+      lensWeather: {
+        enabled: true,
+        linkToWeather: true
+      }
+    });
+  } else {
+    scene.weather.disable();
+  }
+}
+
+const initialWeatherPreset = query.get("weatherPreset");
+if (initialWeatherPreset) {
+  ui.set("pp-weather-preset", initialWeatherPreset);
+  applyBistroWeatherPreset(initialWeatherPreset);
+}
 
 function syncPostProcessUiFromScene(): void {
   const pp = scene.postProcess.snapshot;
   ui.set("pp-tonemap", pp.colorGrading.toneMapping);
+  ui.set("pp-ev", String(pp.colorGrading.exposureOffsetEv));
   ui.set("pp-temp", String(pp.colorGrading.temperature));
+  ui.set("pp-tint", String(pp.colorGrading.tint));
   ui.set("pp-contrast", String(pp.colorGrading.contrast));
+  ui.set("pp-vibrance", String(pp.colorGrading.vibrance));
   ui.set("pp-saturation", String(pp.colorGrading.saturation));
+  const shGain = (pp.colorGrading.shadows[0] + pp.colorGrading.shadows[1] + pp.colorGrading.shadows[2]) / 3;
+  const shWarm = (pp.colorGrading.shadows[0] - pp.colorGrading.shadows[2]) * 0.5;
+  const midGain = (pp.colorGrading.midtones[0] + pp.colorGrading.midtones[1] + pp.colorGrading.midtones[2]) / 3;
+  const hiGain = (pp.colorGrading.highlights[0] + pp.colorGrading.highlights[1] + pp.colorGrading.highlights[2]) / 3;
+  const hiWarm = (pp.colorGrading.highlights[0] - pp.colorGrading.highlights[2]) * 0.5;
+  const cdlPow = (pp.colorGrading.power[0] + pp.colorGrading.power[1] + pp.colorGrading.power[2]) / 3;
+  ui.set("pp-shadow-gain", String(Number(shGain.toFixed(2))));
+  ui.set("pp-shadow-warmth", String(Number(shWarm.toFixed(2))));
+  ui.set("pp-midtone-gain", String(Number(midGain.toFixed(2))));
+  ui.set("pp-highlight-gain", String(Number(hiGain.toFixed(2))));
+  ui.set("pp-highlight-warmth", String(Number(hiWarm.toFixed(2))));
+  ui.set("pp-cdl-power", String(Number(cdlPow.toFixed(2))));
+  ui.set("pp-lut-intensity", String(pp.colorGrading.lutIntensity));
+  ui.set("pp-lut-space", pp.colorGrading.lutSpace);
   ui.set("pp-bloom", pp.bloom.enabled);
   ui.set("pp-bloom-mode", pp.bloom.mode);
   ui.set("pp-bloom-intensity", String(pp.bloom.intensity));
   ui.set("pp-bloom-threshold", String(pp.bloom.threshold));
+  ui.set("pp-bloom-knee", String(pp.bloom.knee));
   ui.set("pp-bloom-radius", String(pp.bloom.radius));
+  ui.set("pp-bloom-cap", String(pp.bloom.maxLuminanceCap));
   ui.set("pp-lens-dirt", String(pp.bloom.lensDirtIntensity));
   ui.set("pp-lens-flare", pp.lensFlare.enabled);
+  ui.set("pp-flare-ghost", String(pp.lensFlare.ghostIntensity));
+  ui.set("pp-flare-halo", String(pp.lensFlare.haloIntensity));
+  ui.set("pp-flare-glare", String(pp.lensFlare.glareIntensity));
+  ui.set("pp-rcas", String(pp.filmFinish.rcasSharpness));
   ui.set("pp-vignette", String(pp.filmFinish.vignetteIntensity));
+  ui.set("pp-vignette-smooth", String(pp.filmFinish.vignetteSmoothness));
+  ui.set("pp-vignette-round", String(pp.filmFinish.vignetteRoundness));
   ui.set("pp-ca", String(pp.filmFinish.chromaticAberration));
   ui.set("pp-grain", String(pp.filmFinish.filmGrainIntensity));
+  ui.set("pp-grain-response", String(pp.filmFinish.filmGrainResponse));
   ui.set("pp-dither", pp.filmFinish.dithering);
   ui.set("pp-contact-shadows", scene.contactShadows.enabled === true);
   ui.set("pp-local-exposure", pp.localExposure.enabled);
   ui.set("pp-le-highlight", String(pp.localExposure.highlightContrast));
   ui.set("pp-le-shadow", String(pp.localExposure.shadowContrast));
   ui.set("pp-le-clarity", String(pp.localExposure.detailStrength));
+  ui.set("pp-le-spatial", String(pp.localExposure.spatialSigma));
+  ui.set("pp-le-range", String(pp.localExposure.rangeSigma));
   ui.set("pp-dof", pp.depthOfField.enabled);
+  ui.set("pp-dof-quality", pp.depthOfField.quality);
   ui.set("pp-dof-focus", String(pp.depthOfField.focusDistanceM));
   ui.set("pp-dof-fstop", String(pp.depthOfField.apertureFStop));
   ui.set("pp-dof-focal", String(pp.depthOfField.focalLengthMm));
+  ui.set("pp-dof-radius", String(pp.depthOfField.maxBokehRadiusPx));
   ui.set("pp-dof-blades", String(pp.depthOfField.bladeCount));
+  ui.set("pp-dof-curvature", String(pp.depthOfField.bladeCurvature));
   ui.set("pp-motion-blur", pp.motionBlur.enabled);
   ui.set("pp-mb-shutter", String(pp.motionBlur.shutterAngleRatio));
   ui.set("pp-mb-radius", String(pp.motionBlur.maxBlurRadiusPx));
+  ui.set("pp-mb-samples", String(pp.motionBlur.sampleCount));
+  ui.set("pp-lens-weather", pp.lensWeather.enabled);
+  ui.set("pp-lw-link", pp.lensWeather.linkToWeather);
+  ui.set("pp-lw-rain", String(pp.lensWeather.rainIntensity));
+  ui.set("pp-lw-fog", String(pp.lensWeather.fogIntensity));
+  ui.set("pp-lw-frost", String(pp.lensWeather.frostIntensity));
+  ui.set("pp-lw-scale", String(pp.lensWeather.dropletScale));
+  ui.set("pp-lw-refract", String(pp.lensWeather.refractionStrength));
+  ui.set("pp-lw-speed", String(pp.lensWeather.slideSpeed));
 }
 
 function applyBistroPostProcessFromUi(): void {
   const bloomOn = ui.flag("pp-bloom");
   const flareOn = ui.flag("pp-lens-flare");
+  const shGain = Number(ui.value("pp-shadow-gain"));
+  const shWarm = Number(ui.value("pp-shadow-warmth"));
+  const midGain = Number(ui.value("pp-midtone-gain"));
+  const hiGain = Number(ui.value("pp-highlight-gain"));
+  const hiWarm = Number(ui.value("pp-highlight-warmth"));
+  const cdlPow = Number(ui.value("pp-cdl-power"));
   scene.postProcess.set({
     colorGrading: {
       toneMapping: ui.value("pp-tonemap") as
@@ -2071,45 +2184,78 @@ function applyBistroPostProcessFromUi(): void {
         | "aces"
         | "neutral"
         | "reinhard",
+      exposureOffsetEv: Number(ui.value("pp-ev")),
       temperature: Number(ui.value("pp-temp")),
+      tint: Number(ui.value("pp-tint")),
       contrast: Number(ui.value("pp-contrast")),
-      saturation: Number(ui.value("pp-saturation"))
+      vibrance: Number(ui.value("pp-vibrance")),
+      saturation: Number(ui.value("pp-saturation")),
+      shadows: [shGain + shWarm, shGain, shGain - shWarm],
+      midtones: [midGain, midGain, midGain],
+      highlights: [hiGain + hiWarm, hiGain, hiGain - hiWarm],
+      power: [cdlPow, cdlPow, cdlPow],
+      lutIntensity: Number(ui.value("pp-lut-intensity")),
+      lutSpace: ui.value("pp-lut-space") as "srgb" | "logc"
     },
     bloom: {
       enabled: bloomOn,
       mode: ui.value("pp-bloom-mode") as "scatter" | "additive",
       intensity: Number(ui.value("pp-bloom-intensity")),
       threshold: Number(ui.value("pp-bloom-threshold")),
+      knee: Number(ui.value("pp-bloom-knee")),
       radius: Number(ui.value("pp-bloom-radius")),
+      maxLuminanceCap: Number(ui.value("pp-bloom-cap")),
       lensDirtIntensity: Number(ui.value("pp-lens-dirt"))
     },
     lensFlare: {
       enabled: flareOn,
-      glareIntensity: 0
+      ghostIntensity: Number(ui.value("pp-flare-ghost")),
+      haloIntensity: Number(ui.value("pp-flare-halo")),
+      glareIntensity: Number(ui.value("pp-flare-glare"))
     },
     filmFinish: {
+      rcasSharpness: Number(ui.value("pp-rcas")),
       vignetteIntensity: Number(ui.value("pp-vignette")),
+      vignetteSmoothness: Number(ui.value("pp-vignette-smooth")),
+      vignetteRoundness: Number(ui.value("pp-vignette-round")),
       chromaticAberration: Number(ui.value("pp-ca")),
       filmGrainIntensity: Number(ui.value("pp-grain")),
+      filmGrainResponse: Number(ui.value("pp-grain-response")),
       dithering: ui.flag("pp-dither")
     },
     localExposure: {
       enabled: ui.flag("pp-local-exposure"),
       highlightContrast: Number(ui.value("pp-le-highlight")),
       shadowContrast: Number(ui.value("pp-le-shadow")),
-      detailStrength: Number(ui.value("pp-le-clarity"))
+      detailStrength: Number(ui.value("pp-le-clarity")),
+      spatialSigma: Number(ui.value("pp-le-spatial")),
+      rangeSigma: Number(ui.value("pp-le-range"))
     },
     depthOfField: {
       enabled: ui.flag("pp-dof"),
+      quality: ui.value("pp-dof-quality") as "balanced" | "high",
       focusDistanceM: Number(ui.value("pp-dof-focus")),
       apertureFStop: Number(ui.value("pp-dof-fstop")),
       focalLengthMm: Number(ui.value("pp-dof-focal")),
-      bladeCount: Number(ui.value("pp-dof-blades"))
+      maxBokehRadiusPx: Number(ui.value("pp-dof-radius")),
+      bladeCount: Number(ui.value("pp-dof-blades")),
+      bladeCurvature: Number(ui.value("pp-dof-curvature"))
     },
     motionBlur: {
       enabled: ui.flag("pp-motion-blur"),
       shutterAngleRatio: Number(ui.value("pp-mb-shutter")),
-      maxBlurRadiusPx: Number(ui.value("pp-mb-radius"))
+      maxBlurRadiusPx: Number(ui.value("pp-mb-radius")),
+      sampleCount: Number(ui.value("pp-mb-samples")) === 23 ? 23 : 15
+    },
+    lensWeather: {
+      enabled: ui.flag("pp-lens-weather"),
+      linkToWeather: ui.flag("pp-lw-link"),
+      rainIntensity: Number(ui.value("pp-lw-rain")),
+      fogIntensity: Number(ui.value("pp-lw-fog")),
+      frostIntensity: Number(ui.value("pp-lw-frost")),
+      dropletScale: Number(ui.value("pp-lw-scale")),
+      refractionStrength: Number(ui.value("pp-lw-refract")),
+      slideSpeed: Number(ui.value("pp-lw-speed"))
     }
   });
   scene.contactShadows.enabled = ui.flag("pp-contact-shadows") ? true : "auto";
@@ -2136,35 +2282,104 @@ ui.onChange("pp-preset", () => {
   }
 });
 
+ui.onChange("pp-weather-preset", () => {
+  applyBistroWeatherPreset(ui.value("pp-weather-preset"));
+  syncPostProcessUiFromScene();
+});
+
+ui.onAction("pp-cube-load", () => {
+  const input = document.createElement("input");
+  input.type = "file";
+  input.accept = ".cube,text/plain";
+  input.onchange = async () => {
+    const file = input.files?.[0];
+    if (!file) {
+      return;
+    }
+    try {
+      const text = await file.text();
+      const lut = parseCubeLut(text);
+      scene.postProcess.setCubeLut(
+        lut,
+        Number(ui.value("pp-lut-intensity")),
+        ui.value("pp-lut-space") as "srgb" | "logc"
+      );
+      syncPostProcessUiFromScene();
+    } catch (err) {
+      console.error("Failed to parse .cube LUT:", err);
+    }
+  };
+  input.click();
+});
+
+ui.onAction("pp-cube-clear", () => {
+  scene.postProcess.setCubeLut(null);
+  syncPostProcessUiFromScene();
+});
+
 for (const key of [
   "pp-tonemap",
+  "pp-ev",
   "pp-temp",
+  "pp-tint",
   "pp-contrast",
+  "pp-vibrance",
   "pp-saturation",
+  "pp-shadow-gain",
+  "pp-shadow-warmth",
+  "pp-midtone-gain",
+  "pp-highlight-gain",
+  "pp-highlight-warmth",
+  "pp-cdl-power",
+  "pp-lut-intensity",
+  "pp-lut-space",
   "pp-bloom",
   "pp-bloom-mode",
   "pp-bloom-intensity",
   "pp-bloom-threshold",
+  "pp-bloom-knee",
   "pp-bloom-radius",
+  "pp-bloom-cap",
   "pp-lens-dirt",
   "pp-lens-flare",
+  "pp-flare-ghost",
+  "pp-flare-halo",
+  "pp-flare-glare",
+  "pp-rcas",
   "pp-vignette",
+  "pp-vignette-smooth",
+  "pp-vignette-round",
   "pp-ca",
   "pp-grain",
+  "pp-grain-response",
   "pp-dither",
   "pp-contact-shadows",
   "pp-local-exposure",
   "pp-le-highlight",
   "pp-le-shadow",
   "pp-le-clarity",
+  "pp-le-spatial",
+  "pp-le-range",
   "pp-dof",
+  "pp-dof-quality",
   "pp-dof-focus",
   "pp-dof-fstop",
   "pp-dof-focal",
+  "pp-dof-radius",
   "pp-dof-blades",
+  "pp-dof-curvature",
   "pp-motion-blur",
   "pp-mb-shutter",
-  "pp-mb-radius"
+  "pp-mb-radius",
+  "pp-mb-samples",
+  "pp-lens-weather",
+  "pp-lw-link",
+  "pp-lw-rain",
+  "pp-lw-fog",
+  "pp-lw-frost",
+  "pp-lw-scale",
+  "pp-lw-refract",
+  "pp-lw-speed"
 ] as const) {
   ui.onChange(key, applyBistroPostProcessFromUi);
 }

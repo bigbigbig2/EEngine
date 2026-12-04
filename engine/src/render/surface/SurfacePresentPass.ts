@@ -16,6 +16,7 @@ import {
   DEFAULT_LOCAL_EXPOSURE_SETTINGS,
   type BloomSettings,
   type ColorGradingSettings,
+  type EffectiveLensWeather,
   type FilmFinishSettings,
   type LocalExposureSettings,
   type ToneMappingMode
@@ -28,7 +29,7 @@ import {
   type SdrGradeOptions
 } from "./DisplayColorGrading.js";
 
-const PRESENT_UNIFORM_BYTES = 128;
+const PRESENT_UNIFORM_BYTES = 160;
 const PRESENT_UNIFORM_STRIDE = 256;
 const PRESENT_UNIFORM_SLOTS = 16;
 const FLAG_BLOOM_SCATTER = 1 << 0;
@@ -36,6 +37,7 @@ const FLAG_LOCAL_EXPOSURE = 1 << 1;
 const FLAG_HDR_OUTPUT = 1 << 2;
 const FLAG_LENS_DIRT = 1 << 3;
 const FLAG_BLOOM_THRESHOLDED = 1 << 4;
+const FLAG_LENS_WEATHER = 1 << 5;
 
 /** Maps user sharpness in [0, 1] to FsrRcasCon attenuation strength. */
 export function packPresentRcasStrength(sharpness: number): number {
@@ -71,9 +73,17 @@ struct PresentUniforms {
   bloom_tint: vec3f,
   le_log_min: f32,
   le_log_inv_span: f32,
+  lens_rain: f32,
+  lens_fog: f32,
+  lens_frost: f32,
+  lens_time: f32,
+  lens_droplet_scale: f32,
+  lens_refraction: f32,
+  lens_slide_speed: f32,
+  lens_wind_tilt: f32,
+  lens_pitch_slide: f32,
   pad0: f32,
   pad1: f32,
-  pad2: f32,
 }
 
 @group(0) @binding(0) var surface_radiance: texture_2d<f32>;
@@ -88,6 +98,7 @@ struct PresentUniforms {
 @group(0) @binding(9) var blue_noise: texture_2d<f32>;
 @group(0) @binding(10) var local_exposure_grid: texture_3d<f32>;
 
+override ENABLE_LENS_WEATHER: bool = false;
 const REC2020_LUMA: vec3f = vec3f(0.2627002, 0.6779981, 0.0593017);
 
 fn linear_to_logc(x: f32) -> f32 {
@@ -110,6 +121,266 @@ fn load_exposed_radiance(pixel: vec2i, max_coord: vec2i, scale: f32) -> vec3f {
 fn sample_exposed_radiance(uv: vec2f, scale: f32) -> vec3f {
   let clamped_uv = clamp(uv, vec2f(0.0), vec2f(1.0));
   return sanitize_hdr(textureSampleLevel(surface_radiance, linear_sampler, clamped_uv, 0.0).rgb * scale);
+}
+
+// --- Screen-Space Camera-Lens Rain Drops, Condensation Fog & Crystalline Frost ---
+fn lw_hash11(p_in: f32) -> f32 {
+  let p = fract(p_in * 0.1031);
+  let q = p * (p + 33.33);
+  return fract(q * (q + q));
+}
+
+fn lw_hash21(p_in: vec2f) -> f32 {
+  var p3 = fract(vec3f(p_in.x, p_in.y, p_in.x) * 0.1031);
+  p3 += dot(p3, p3.yzx + vec3f(33.33));
+  return fract((p3.x + p3.y) * p3.z);
+}
+
+fn lw_hash22(p_in: vec2f) -> vec2f {
+  var p3 = fract(vec3f(p_in.x, p_in.y, p_in.x) * vec3f(0.1031, 0.1030, 0.0973));
+  p3 += dot(p3, p3.yzx + vec3f(33.33));
+  return fract((p3.xx + p3.yz) * p3.zy);
+}
+
+fn lw_value_noise(p: vec2f) -> f32 {
+  let i = floor(p);
+  let f = fract(p);
+  let u = f * f * (vec2f(3.0) - 2.0 * f);
+  let a = lw_hash21(i);
+  let b = lw_hash21(i + vec2f(1.0, 0.0));
+  let c = lw_hash21(i + vec2f(0.0, 1.0));
+  let d = lw_hash21(i + vec2f(1.0, 1.0));
+  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+fn lw_fbm(p_in: vec2f) -> f32 {
+  var p = p_in;
+  var acc = 0.0;
+  var amp = 0.5;
+  for (var i = 0; i < 4; i = i + 1) {
+    acc += amp * lw_value_noise(p);
+    p = mat2x2f(1.62, 1.18, -1.18, 1.62) * p;
+    amp *= 0.5;
+  }
+  return acc;
+}
+
+// Multi-scale microscopic frost rime & crystalline glint returning (micro_glint, refract_nx, refract_ny).
+fn lw_frost_micro(p: vec2f) -> vec3f {
+  // Domain-warped anisotropic ice needles + fine granular rime (no coarse Voronoi tiles)
+  let warp = vec2f(
+    lw_fbm(p * 0.35 + vec2f(3.1, 7.4)),
+    lw_fbm(p * 0.35 + vec2f(11.7, 2.3))
+  );
+  let q = p + (warp - vec2f(0.5)) * 2.4;
+  let fine1 = lw_value_noise(q * 2.8);
+  let fine2 = lw_value_noise(mat2x2f(0.82, -0.57, 0.57, 0.82) * q * 6.4 + vec2f(5.2, 1.9));
+  let fine3 = lw_value_noise(q * 13.5 + vec2f(1.7, 9.3));
+
+  // Analytical finite-difference micro-facet normal for frosted-glass scatter
+  let eps = 0.08;
+  let h0 = fine1 * 0.55 + fine2 * 0.32 + fine3 * 0.13;
+  let hx = lw_value_noise((q + vec2f(eps, 0.0)) * 2.8) * 0.55 + lw_value_noise((q + vec2f(eps, 0.0)) * 6.4) * 0.45;
+  let hy = lw_value_noise((q + vec2f(0.0, eps)) * 2.8) * 0.55 + lw_value_noise((q + vec2f(0.0, eps)) * 6.4) * 0.45;
+  let normal = clamp(vec2f(h0 - hx, h0 - hy) * 4.5, vec2f(-1.0), vec2f(1.0));
+
+  // Delicate pinpoint ice-crystal glints (high-threshold micro-facets)
+  let ridge = 1.0 - abs(fine2 * 2.0 - 1.0);
+  let glint = pow(clamp(ridge * fine3 * 1.35, 0.0, 1.0), 4.5);
+  return vec3f(glint, normal.x, normal.y);
+}
+
+// Gravity-driven sliding raindrop layer returning (normal.x, normal.y, drop_mask, trail_wipe).
+fn lw_rain_layer(
+  lens_uv: vec2f,
+  time_s: f32,
+  grid_scale: f32,
+  density: f32,
+  pitch_slide: f32,
+  wind_tilt: f32
+) -> vec4f {
+  let tilted = vec2f(lens_uv.x + lens_uv.y * wind_tilt, lens_uv.y) * grid_scale;
+  let cell_aspect = vec2f(2.0, 1.0);
+  var st = tilted * cell_aspect;
+  let col_seed = lw_hash11(floor(st.x) * 19.37 + grid_scale * 7.1);
+  // Downward gravity scroll (+Y is down in WebGPU UV -> subtract from st.y)
+  let slide_t = time_s * pitch_slide;
+  st.y -= slide_t * 0.24;
+  st.y += col_seed * 6.2831853;
+
+  let cell_id = floor(st);
+  let gv = fract(st) - vec2f(0.5);
+  let cell_rand = lw_hash21(cell_id + vec2f(grid_scale * 3.7, 1.9));
+  if (cell_rand > density) {
+    return vec4f(0.0);
+  }
+
+  // Stick-slip gravity motion: gathers weight then slips rapidly downward (+Y)
+  let cycle = slide_t * 1.15 + cell_rand * 6.2831853;
+  let drop_y = sin(cycle - sin(cycle - 0.5 * sin(cycle))) * 0.40;
+  let base_x = (fract(cell_rand * 13.73) - 0.5) * 0.52;
+  let wiggle_amp = (0.45 - abs(base_x)) * 0.52;
+  // Evaluate lateral wiggle at droplet center Y so the droplet stays round (no diagonal shear),
+  // while the wiped trail above follows the exact sinuous path the droplet slid through.
+  let drop_world_y = (cell_id.y + 0.5 + drop_y) / cell_aspect.y;
+  let drop_x = base_x + sin(drop_world_y * 5.8 + col_seed * 17.0) * wiggle_amp;
+  let drop_pos = vec2f(drop_x, drop_y);
+
+  // Main tear-shaped convex water droplet (plumb-vertical under gravity, wider bottom bulge at +Y)
+  let d = (gv - drop_pos) / cell_aspect;
+  let tear_width = 1.0 + clamp(d.y * 2.2, -0.32, 0.24);
+  let d_tear = vec2f(d.x / max(tear_width, 0.58), d.y * 0.86);
+  let r_main = 0.084 * mix(0.74, 1.24, fract(cell_rand * 41.3));
+  let dist_main = length(d_tear);
+  let m_main = smoothstep(r_main, r_main * 0.50, dist_main);
+  let n_main = (d_tear / max(r_main, 1e-4)) * m_main;
+
+  // Wake above the falling drop (gv.y < drop_pos.y): trailing micro-beads + wiped fog track
+  let above_drop = smoothstep(drop_pos.y + 0.02, drop_pos.y - 0.05, gv.y);
+  let trail_fade = smoothstep(-0.5, drop_pos.y, gv.y);
+  let wake_world_y = (cell_id.y + 0.5 + gv.y) / cell_aspect.y;
+  let wake_center_x = base_x + sin(wake_world_y * 5.8 + col_seed * 17.0) * wiggle_amp;
+  let wake_x = abs(gv.x - wake_center_x) / cell_aspect.x;
+  let wipe = smoothstep(r_main * 1.15, r_main * 0.28, wake_x) * above_drop * trail_fade;
+
+  let trail_cell_y = (fract(gv.y * 7.5 + col_seed) - 0.5) / 7.5;
+  let d_trail = vec2f((gv.x - wake_center_x) / cell_aspect.x, trail_cell_y);
+  let r_trail = 0.036 * trail_fade;
+  let m_trail = smoothstep(r_trail, r_trail * 0.42, length(d_trail)) * above_drop * trail_fade * 0.85;
+  let n_trail = (d_trail / max(r_trail, 1e-4)) * m_trail * 0.72;
+
+  let drop_mask = clamp(max(m_main, m_trail), 0.0, 1.0);
+  let drop_normal = n_main + n_trail * (1.0 - m_main);
+  return vec4f(drop_normal, drop_mask, wipe);
+}
+
+// Fine static mist micro-beads returning (normal.x, normal.y, bead_mask).
+fn lw_static_beads(lens_uv: vec2f, grid_scale: f32, density: f32, time_s: f32) -> vec3f {
+  let st = lens_uv * grid_scale;
+  let cell_id = floor(st);
+  let gv = fract(st) - vec2f(0.5);
+  let rnd = lw_hash22(cell_id + vec2f(17.3, 41.7));
+  if (rnd.x > density) {
+    return vec3f(0.0);
+  }
+  let life = 0.58 + 0.42 * sin(time_s * 0.35 + rnd.y * 6.2831853);
+  let center = (rnd - vec2f(0.5)) * 0.56;
+  let d = gv - center;
+  let r = 0.145 * mix(0.55, 1.18, rnd.y) * life;
+  let m = smoothstep(r, r * 0.45, length(d));
+  return vec3f((d / max(r, 1e-4)) * m, m);
+}
+
+fn apply_lens_weather(
+  base_hdr: vec3f,
+  uv: vec2f,
+  aspect: f32,
+  exposure_scale: f32
+) -> vec3f {
+  let lens_uv = vec2f(uv.x * aspect, uv.y);
+  let scale = max(params.lens_droplet_scale, 0.4);
+  let rain = clamp(params.lens_rain, 0.0, 1.0);
+  let fog = clamp(params.lens_fog, 0.0, 1.0);
+  let frost = clamp(params.lens_frost, 0.0, 1.0);
+  let t = params.lens_time * params.lens_slide_speed;
+
+  var drop_normal = vec2f(0.0);
+  var drop_mask = 0.0;
+  var trail_wipe = 0.0;
+
+  if (rain > 1e-4) {
+    let density_main = clamp(0.22 + rain * 0.74, 0.0, 0.96);
+    let density_sub = clamp(rain * 0.85, 0.0, 0.92);
+    let layer1 = lw_rain_layer(lens_uv, t, 3.6 * scale, density_main, params.lens_pitch_slide, params.lens_wind_tilt);
+    let layer2 = lw_rain_layer(
+      lens_uv + vec2f(1.37, 0.63),
+      t * 0.82 + 4.1,
+      6.2 * scale,
+      density_sub,
+      params.lens_pitch_slide,
+      params.lens_wind_tilt
+    );
+    let beads = lw_static_beads(lens_uv + vec2f(2.1, 0.4), 15.0 * scale, clamp(rain * 0.72, 0.0, 0.78), t);
+
+    drop_mask = clamp(max(max(layer1.z, layer2.z * 0.9), beads.z * 0.72), 0.0, 1.0);
+    drop_normal = layer1.xy + layer2.xy * (1.0 - layer1.z) * 0.82 + beads.xy * (1.0 - max(layer1.z, layer2.z)) * 0.55;
+    trail_wipe = clamp(max(layer1.w, layer2.w * 0.85), 0.0, 1.0);
+  }
+
+  // Edge-weighted feathery crystalline frost & wiped humid condensation fog
+  var frost_mask = 0.0;
+  var frost_glint = 0.0;
+  var frost_normal = vec2f(0.0);
+  if (frost > 1e-4) {
+    let centered = (uv - vec2f(0.5)) * vec2f(mix(1.0, aspect, 0.25), 1.0) * 2.0;
+    let edge_r = length(centered);
+    let warp_n = lw_fbm(lens_uv * (2.6 * scale));
+    let feather_n = lw_fbm(lens_uv * (8.5 * scale) + vec2f(warp_n * 1.8, -warp_n * 1.4));
+    let growth = edge_r + (warp_n - 0.38) * 0.65 + (feather_n - 0.45) * 0.38;
+    let threshold = mix(1.42, 0.52, frost);
+    frost_mask = smoothstep(threshold, threshold + 0.42, growth) * frost;
+    if (frost_mask > 1e-4) {
+      let micro = lw_frost_micro(lens_uv * (14.0 * scale));
+      frost_glint = micro.x;
+      frost_normal = micro.yz;
+    }
+  }
+
+  let fog_mask = fog * (1.0 - clamp(trail_wipe * 1.2 + drop_mask, 0.0, 1.0));
+  let blur_mask = clamp(max(fog_mask * 0.88, frost_mask), 0.0, 1.0);
+
+  var out_hdr = base_hdr;
+
+  // Optical defocus blur through humid mist / frosted glass (12-tap rotated Vogel disk)
+  if (blur_mask > 0.005) {
+    let blur_uv = uv + frost_normal * (0.0085 * frost_mask * params.lens_refraction);
+    let blur_r = (0.003 + 0.015 * blur_mask) * vec2f(1.0 / aspect, 1.0);
+    let rot = lw_hash21(uv * vec2f(params.output_size)) * 6.2831853;
+    var acc = sample_exposed_radiance(blur_uv, exposure_scale);
+    for (var i = 0; i < 12; i = i + 1) {
+      let fi = f32(i) + 0.5;
+      let r = sqrt(fi / 12.0);
+      let a = fi * 2.3999632 + rot;
+      let off = vec2f(cos(a), sin(a)) * (r * blur_r);
+      acc += sample_exposed_radiance(blur_uv + off, exposure_scale);
+    }
+    let blurred_hdr = acc * (1.0 / 13.0);
+    out_hdr = mix(out_hdr, blurred_hdr, clamp(blur_mask * 0.92, 0.0, 1.0));
+
+    // Physical milky humid haze + cool-white crystalline frost scatter & pinpoint glints
+    let local_luma = max(dot(blurred_hdr, REC2020_LUMA), 0.015);
+    let humid_veil = vec3f(0.90, 0.93, 0.96) * (fog_mask * (0.008 + 0.035 * min(local_luma, 1.2)));
+    let frost_rime = frost_mask * (0.032 + 0.085 * frost_mask) * (0.28 + 0.72 * min(local_luma, 1.8));
+    let frost_spark = frost_mask * frost_glint * (0.14 + 0.55 * min(local_luma, 2.5));
+    let frost_veil = vec3f(0.84, 0.91, 1.0) * frost_rime + vec3f(0.95, 0.98, 1.0) * frost_spark;
+    out_hdr += humid_veil + frost_veil;
+  }
+
+  // Convex water-droplet Snell micro-lens refraction + subtle dispersion + meniscus shading
+  if (drop_mask > 0.005) {
+    let refr_scale = 0.052 * params.lens_refraction;
+    let refr_off = -drop_normal * vec2f(refr_scale / aspect, refr_scale);
+    let disp = refr_off * 0.035;
+    let r_c = sample_exposed_radiance(uv + refr_off + disp, exposure_scale).r;
+    let g_c = sample_exposed_radiance(uv + refr_off, exposure_scale).g;
+    let b_c = sample_exposed_radiance(uv + refr_off - disp, exposure_scale).b;
+    var refracted = vec3f(r_c, g_c, b_c);
+
+    // Physical meniscus shading: subtle dark total-internal-reflection rim + bright Fresnel & upper glint
+    let n_len2 = clamp(dot(drop_normal, drop_normal), 0.0, 1.0);
+    let n_z = sqrt(max(1.0 - n_len2, 0.01));
+    let fresnel = pow(1.0 - n_z, 3.2);
+    let edge_contact = smoothstep(0.55, 0.95, sqrt(n_len2)) * (1.0 - smoothstep(0.95, 1.0, sqrt(n_len2)));
+    let top_glint = pow(max(dot(normalize(vec3f(drop_normal, n_z)), normalize(vec3f(-0.20, -0.58, 0.79))), 0.0), 24.0);
+    let env_luma = max(dot(refracted, REC2020_LUMA), 0.03);
+    refracted *= (1.0 - 0.16 * edge_contact);
+    let rim_boost = refracted * (0.06 + 0.24 * fresnel) + vec3f(0.96, 0.98, 1.0) * (top_glint * (0.05 + 0.32 * min(env_luma, 3.0)));
+    refracted += rim_boost;
+
+    out_hdr = mix(out_hdr, refracted, drop_mask);
+  }
+
+  return out_hdr;
 }
 
 fn apply_local_exposure(hdr: vec3f, uv: vec2f) -> vec3f {
@@ -185,6 +456,14 @@ fn resolve_terminal_scene(position_xy: vec2f) -> vec3f {
     var lobe = max(-0.1875, min(max(ring_lobe.r, max(ring_lobe.g, ring_lobe.b)), 0.0)) * params.rcas_strength;
     lobe *= noise;
     hdr = max(vec3f(0.0), (lobe * (b + d + f + h) + e) / max(4.0 * lobe + 1.0, 0.25));
+  }
+
+  // Step 2.5: Screen-Space Camera-Lens Rain Drops, Condensation Fog & Crystalline Frost.
+  // Runs AFTER CA & RCAS so RGB channels stay strictly coherent and droplets never ring under RCAS,
+  // and BEFORE Local Exposure, Bloom, Vignette & Tone Mapping (0 VGPR / 0 cost when off).
+  if (ENABLE_LENS_WEATHER && (params.flags & 32u) != 0u) {
+    let aspect = f32(safe_out.x) / f32(safe_out.y);
+    hdr = apply_lens_weather(hdr, uv, aspect, exposure_scale);
   }
 
   // Step 3: UE5 3D Bilateral Grid Local Exposure & Clarity (bound in PP2; bypassed when flag clear).
@@ -341,6 +620,7 @@ export interface SurfacePresentDynamicState {
   readonly localExposure?: Readonly<LocalExposureSettings>;
   readonly localExposureLogMin?: number;
   readonly localExposureLogSpan?: number;
+  readonly lensWeather?: Readonly<EffectiveLensWeather>;
 }
 
 export interface SurfacePresentPostOptions extends SurfacePresentDynamicState {
@@ -353,6 +633,7 @@ export interface SurfacePresentPostOptions extends SurfacePresentDynamicState {
 export class SurfacePresentPass {
   private readonly layout: GPUBindGroupLayout;
   private readonly pipeline: PreparedRenderPipeline;
+  private readonly lensWeatherPipeline: PreparedRenderPipeline;
   private readonly debugLayout: GPUBindGroupLayout;
   private readonly debugPipeline: PreparedRenderPipeline;
   private overlayPipeline: PreparedRenderPipeline | null = null;
@@ -496,11 +777,30 @@ export class SurfacePresentPass {
       label: `Surface/present ${profile}`,
       code: profile === "hdr" ? SURFACE_PRESENT_HDR_WGSL : SURFACE_PRESENT_WGSL
     });
+    const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [this.layout] });
+    const fragEntry = profile === "hdr" ? "fs_hdr" : "fs";
     this.pipeline = new PreparedRenderPipeline(device, {
       label: `Surface/present ${profile}`,
-      layout: device.createPipelineLayout({ bindGroupLayouts: [this.layout] }),
+      layout: pipelineLayout,
       vertex: { module, entryPoint: "vs" },
-      fragment: { module, entryPoint: profile === "hdr" ? "fs_hdr" : "fs", targets: [{ format }] },
+      fragment: {
+        module,
+        entryPoint: fragEntry,
+        constants: { ENABLE_LENS_WEATHER: 0 },
+        targets: [{ format }]
+      },
+      primitive: { topology: "triangle-list" }
+    });
+    this.lensWeatherPipeline = new PreparedRenderPipeline(device, {
+      label: `Surface/present ${profile} lens-weather`,
+      layout: pipelineLayout,
+      vertex: { module, entryPoint: "vs" },
+      fragment: {
+        module,
+        entryPoint: fragEntry,
+        constants: { ENABLE_LENS_WEATHER: 1 },
+        targets: [{ format }]
+      },
       primitive: { topology: "triangle-list" }
     });
     this.debugLayout = device.createBindGroupLayout({
@@ -529,7 +829,7 @@ export class SurfacePresentPass {
 
   async preparePipelines(debug = false, overlay = false): Promise<void> {
     await Promise.all([
-      (debug ? this.debugPipeline : this.pipeline).prepare(),
+      ...(debug ? [this.debugPipeline.prepare()] : [this.pipeline.prepare(), this.lensWeatherPipeline.prepare()]),
       ...(overlay ? [this.prepareOverlay().prepare()] : [])
     ]);
   }
@@ -624,12 +924,14 @@ export class SurfacePresentPass {
     hasLocalExposure: boolean,
     localExposure: Readonly<LocalExposureSettings>,
     leLogMin: number,
-    leLogSpan: number
+    leLogSpan: number,
+    lensWeather?: Readonly<EffectiveLensWeather>
   ): number {
     const useScatter = hasGlow && bloomSettings.mode === "scatter";
     const bloomWeight = !hasGlow ? 0 : (bloomWeightOverride ?? bloomSettings.intensity);
     const bloomScatter = useScatter ? Math.min(1, Math.max(0, bloomWeight)) : 0;
     const dirtActive = hasGlow && bloomSettings.lensDirtIntensity > 1e-4;
+    const lensWeatherActive = Boolean(lensWeather?.active);
     let flags = 0;
     if (useScatter) {
       flags |= FLAG_BLOOM_SCATTER;
@@ -645,6 +947,9 @@ export class SurfacePresentPass {
     }
     if (useScatter && bloomSettings.threshold > 1e-4) {
       flags |= FLAG_BLOOM_THRESHOLDED;
+    }
+    if (lensWeatherActive) {
+      flags |= FLAG_LENS_WEATHER;
     }
     const ditherScale = !film.dithering
       ? 0
@@ -685,9 +990,17 @@ export class SurfacePresentPass {
     f32[26] = bloomSettings.tint[2];
     f32[27] = leLogMin;
     f32[28] = 1 / Math.max(leLogSpan, 1e-4);
-    f32[29] = 0;
-    f32[30] = 0;
-    f32[31] = 0;
+    f32[29] = lensWeatherActive ? lensWeather!.rainIntensity : 0;
+    f32[30] = lensWeatherActive ? lensWeather!.fogIntensity : 0;
+    f32[31] = lensWeatherActive ? lensWeather!.frostIntensity : 0;
+    f32[32] = lensWeatherActive ? lensWeather!.timeSeconds : 0;
+    f32[33] = lensWeatherActive ? lensWeather!.dropletScale : 1;
+    f32[34] = lensWeatherActive ? lensWeather!.refractionStrength : 1;
+    f32[35] = lensWeatherActive ? lensWeather!.slideSpeed : 1;
+    f32[36] = lensWeatherActive ? lensWeather!.windTiltX : 0;
+    f32[37] = lensWeatherActive ? lensWeather!.pitchSlide : 1;
+    f32[38] = 0;
+    f32[39] = 0;
 
     const slot = this.uniformSlot;
     this.uniformSlot = (this.uniformSlot + 1) % PRESENT_UNIFORM_SLOTS;
@@ -748,6 +1061,7 @@ export class SurfacePresentPass {
         const frameIndex = dynamic?.frameIndex ?? postOptions?.frameIndex ?? 0;
         const leLogMin = dynamic?.localExposureLogMin ?? postOptions?.localExposureLogMin ?? -10;
         const leLogSpan = dynamic?.localExposureLogSpan ?? postOptions?.localExposureLogSpan ?? 16;
+        const lensWeather = !debug ? (dynamic?.lensWeather ?? postOptions?.lensWeather) : undefined;
         const dynamicOffset = this.writeUniforms(
           width,
           height,
@@ -760,7 +1074,8 @@ export class SurfacePresentPass {
           hasLocalExposure,
           localExposure,
           leLogMin,
-          leLogSpan
+          leLogSpan,
+          lensWeather
         );
         const uniformEntry = {
           buffer: this.uniformBuffer,
@@ -814,7 +1129,12 @@ export class SurfacePresentPass {
             }
           ]
         });
-        pass.setPipeline((debug ? this.debugPipeline : this.pipeline).requirePrepared());
+        const activePipeline = debug
+          ? this.debugPipeline
+          : lensWeather?.active
+            ? this.lensWeatherPipeline
+            : this.pipeline;
+        pass.setPipeline(activePipeline.requirePrepared());
         pass.setBindGroup(0, bind, [dynamicOffset]);
         pass.draw(3);
         if (overlay !== undefined) {
