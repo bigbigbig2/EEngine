@@ -255,7 +255,9 @@ fn native_visibility_fragment(fragment: NativeVisibilityVertex${provoking ? "" :
   ${program === null ? "" : "let entry = native_directory[fragment.material];"}
   ${
     needsNormal
-      ? `let geometric = native_visibility_normal(cross(dpdx(fragment.world_position.xyz), dpdy(fragment.world_position.xyz)), vec3f(0.0, 0.0, 1.0));
+      ? `let pos_dx = dpdx(fragment.world_position.xyz);
+  let pos_dy = dpdy(fragment.world_position.xyz);
+  let geometric = native_visibility_normal(cross(pos_dx, pos_dy), vec3f(0.0, 0.0, 1.0));
   let unflipped = native_visibility_normal(fragment.normal.xyz, geometric);
   let flip = (fragment.flags & 16u) != 0u && dot(unflipped, view.camera_position.xyz - fragment.world_position.xyz) < 0.0;
   let normal = select(unflipped, -unflipped, flip);`
@@ -263,7 +265,9 @@ fn native_visibility_fragment(fragment: NativeVisibilityVertex${provoking ? "" :
   }
   ${
     needsTangent
-      ? `let fallback = native_visibility_normal(cross(select(vec3f(0.0, 0.0, 1.0), vec3f(0.0, 1.0, 0.0), abs(unflipped.z) > 0.99), unflipped), vec3f(1.0, 0.0, 0.0));
+      ? `let uv0_dx = dpdx(fragment.uv0);
+  let uv0_dy = dpdy(fragment.uv0);
+  let fallback = native_visibility_normal(cross(select(vec3f(0.0, 0.0, 1.0), vec3f(0.0, 1.0, 0.0), abs(unflipped.z) > 0.99), unflipped), vec3f(1.0, 0.0, 0.0));
   var unflipped_tangent = fallback;
   var tangent_w = 1.0;
   if (abs(fragment.tangent.w) >= 0.5) {
@@ -271,10 +275,10 @@ fn native_visibility_fragment(fragment: NativeVisibilityVertex${provoking ? "" :
     tangent_w = fragment.tangent.w;
   } else {
     let implicit_t = frame_implicit_tangent_from_edges_v5(
-      dpdx(fragment.world_position.xyz),
-      dpdy(fragment.world_position.xyz),
-      dpdx(fragment.uv0),
-      dpdy(fragment.uv0),
+      pos_dx,
+      pos_dy,
+      uv0_dx,
+      uv0_dy,
       unflipped
     );
     unflipped_tangent = implicit_t.xyz;
