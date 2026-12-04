@@ -1,6 +1,9 @@
 import type { ScopeDescriptor } from "./MetricCatalog.js";
 /** Static source call-site identities; labels and runtime strings never classify work. */
 export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
+  { id: 343, owner: "LocalVsmPass", name: "LocalVSM/raster", domain: "gpu", role: "production" },
+  { id: 342, owner: "LocalVsmPass", name: "LocalVSM/allocate", domain: "gpu", role: "production" },
+  { id: 341, owner: "LocalVsmPass", name: "LocalVSM/demand", domain: "gpu", role: "production" },
   { id: 340, owner: "LightningBoltPass", name: "Lightning/BoltRender", domain: "gpu", role: "production" },
   { id: 339, owner: "PrecipitationPass", name: "Precipitation/render", domain: "gpu", role: "production" },
   { id: 338, owner: "PrecipitationPass", name: "Precipitation/simulate", domain: "gpu", role: "production" },

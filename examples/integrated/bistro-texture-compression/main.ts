@@ -68,9 +68,9 @@ const initialGi = globalIlluminationSettings(
     ? { enabled: false }
     : { enabled: true, profile: query.get("gi") === "quality" ? "quality" : "performance" }
 );
-/** Default 0.75 internal scale with FSR3 + jitter, as in Sponza; `?renderScale=1`
- * starts native with TAA. */
-const BISTRO_DEFAULT_RENDER_SCALE = 0.75;
+/** Default 0.77 internal scale (AMD FSR3 Ultra Quality: 1478×831 → 1920×1080) with FSR3 + jitter;
+ * `?renderScale=1` starts native with TAA. */
+const BISTRO_DEFAULT_RENDER_SCALE = 0.77;
 const RENDER_SCALE = ((): number => {
   const value = query.get("renderScale");
   if (value === null) return BISTRO_DEFAULT_RENDER_SCALE;
@@ -1728,7 +1728,7 @@ const initialLocalFilter = (() => {
   if (raw === "point" || raw === "stable-pcf" || raw === "soft-pcss") {
     return raw;
   }
-  return "soft-pcss";
+  return initialQualityTier === "ultra" ? "soft-pcss" : "stable-pcf";
 })();
 
 const bistroLocalLights: { light: PointLight; baseIntensity: number; castsShadow: boolean }[] = [];
@@ -1754,21 +1754,21 @@ const BISTRO_LAMP_SPECS: readonly {
   castsShadow: boolean;
 }[] = [
   // 1. Left foreground tall Parisian cast-iron streetlamp (model 1166 exact lantern center, 12cm below iron cap)
-  { pos: [-6.93, 6.80, -6.70], rgb: [1.0, 0.81, 0.54], intensity: 52, distance: 28, radius: 0.16, nearClip: 0.56, castsShadow: true },
+  { pos: [-6.93, 6.80, -6.70], rgb: [1.0, 0.81, 0.54], intensity: 54, distance: 21, radius: 0.16, nearClip: 0.56, castsShadow: true },
   // 2. Middle archway-corner tall Parisian cast-iron streetlamp (model 1170 exact lantern center)
-  { pos: [-3.34, 6.81, 7.44], rgb: [1.0, 0.81, 0.54], intensity: 54, distance: 30, radius: 0.16, nearClip: 0.56, castsShadow: true },
+  { pos: [-3.34, 6.81, 7.44], rgb: [1.0, 0.81, 0.54], intensity: 56, distance: 22, radius: 0.16, nearClip: 0.56, castsShadow: true },
   // 3. Right boulevard tall Parisian cast-iron streetlamp (model 1171 exact lantern center)
-  { pos: [-2.81, 6.81, 16.06], rgb: [1.0, 0.80, 0.52], intensity: 48, distance: 28, radius: 0.15, nearClip: 0.56, castsShadow: true },
+  { pos: [-2.81, 6.81, 16.06], rgb: [1.0, 0.80, 0.52], intensity: 50, distance: 20, radius: 0.15, nearClip: 0.56, castsShadow: true },
   // 4. Right foreground-edge tall streetlamp illuminating foreground cobblestones & wet manhole (model 1169)
-  { pos: [-15.44, 6.81, 3.34], rgb: [1.0, 0.81, 0.54], intensity: 46, distance: 26, radius: 0.16, nearClip: 0.56, castsShadow: true },
-  // 5. Inside-archway tall streetlamp adding warm Parisian street depth through the stone arch (model 1172)
-  { pos: [12.50, 6.81, 13.85], rgb: [1.0, 0.79, 0.50], intensity: 56, distance: 28, radius: 0.16, nearClip: 0.56, castsShadow: true },
+  { pos: [-15.44, 6.81, 3.34], rgb: [1.0, 0.81, 0.54], intensity: 48, distance: 19, radius: 0.16, nearClip: 0.56, castsShadow: true },
+  // 5. Inside-archway tall streetlamp adding warm Parisian street depth through the stone arch (38m distant -> shadowless fill)
+  { pos: [12.50, 6.81, 13.85], rgb: [1.0, 0.79, 0.50], intensity: 58, distance: 21, radius: 0.16, nearClip: 0.56, castsShadow: false },
   // 6. Left red-awning hanging warm tungsten globe (model 1269 near corner, soft fill)
-  { pos: [-1.96, 3.85, -7.36], rgb: [1.0, 0.76, 0.46], intensity: 18, distance: 14, radius: 0.11, nearClip: 0.34, castsShadow: false },
+  { pos: [-1.96, 3.85, -7.36], rgb: [1.0, 0.76, 0.46], intensity: 18, distance: 11, radius: 0.11, nearClip: 0.34, castsShadow: false },
   // 7. Right red-awning hanging warm tungsten globe directly above the blue Vespa & tables (model 553, hero shadow caster)
-  { pos: [-0.72, 4.28, 1.19], rgb: [1.0, 0.78, 0.48], intensity: 24, distance: 16, radius: 0.12, nearClip: 0.34, castsShadow: true },
+  { pos: [-0.72, 4.28, 1.19], rgb: [1.0, 0.78, 0.48], intensity: 25, distance: 13, radius: 0.12, nearClip: 0.34, castsShadow: true },
   // 8. Corner cafe facade warm wall sconce globe (soft doorway fill)
-  { pos: [-2.88, 4.27, -3.58], rgb: [1.0, 0.75, 0.44], intensity: 9.5, distance: 12, radius: 0.11, nearClip: 0.34, castsShadow: false }
+  { pos: [-2.88, 4.27, -3.58], rgb: [1.0, 0.75, 0.44], intensity: 9.5, distance: 10, radius: 0.11, nearClip: 0.34, castsShadow: false }
 ];
 
 function ensureBistroLocalLightsMounted(): void {
@@ -1840,21 +1840,29 @@ function applyBistroQualityTier(tier: BistroQualityTier): void {
   }
   const isUltra = tier === "ultra";
   const allowGi = query.get("gi") !== "0";
-  const scale = query.has("renderScale") ? RENDER_SCALE : isUltra ? 1.0 : 0.85;
+  // Unified 0.77× FSR3 Ultra Quality (1478×831 → 1920×1080) across ALL presets & tiers for crisp AAA visuals + high FPS
+  const scale = query.has("renderScale") ? RENDER_SCALE : BISTRO_DEFAULT_RENDER_SCALE;
   const sse = isUltra ? 3.0 : 4.0;
+  const localFilter = isUltra ? "soft-pcss" : "stable-pcf";
   renderer.fsr3_enabled = scale < 1;
   renderer.temporal_jitter_enabled = scale < 1;
   renderer.setResolutionScale(scale);
-  // Keep engine-calibrated Virtual Geometry SSE (4.0px Balanced / 3.0px Ultra) for fast streaming convergence & high Local VSM FPS
+  ui.set("fsr3", scale < 1);
+  ui.set("jitter", scale < 1);
+  ui.set("render-scale", String(scale));
+  ui.text("render-scale-value", `${Math.round(scale * 100)}%`);
   renderer.packed_visibility_sse_threshold = sse;
   ui.set("sse", String(sse));
+  ui.set("local-shadow-filter", localFilter);
   renderer.setVsmSettings({
-    filterMode: "soft-pcss",
-    // Real solar angular penumbra (~0.53°): sharp contact shadows, natural soft distance penumbra, zero curb acne!
+    filterMode: isUltra ? "soft-pcss" : "stable-pcf",
+    localShadowFilterMode: localFilter,
     lightSize: 0.45,
     depthBiasTexels: 5.5,
     angularBiasTexels: 0.65,
-    dirtyPageBudget: isUltra ? 128 : 64
+    clipExtentScale: 0.25,
+    shadowLodErrorTexels: isUltra ? 2.0 : 4.0,
+    dirtyPageBudget: isUltra ? 32 : 16
   });
   renderer.setAmbientOcclusionSettings({
     enabled: true,
@@ -1997,12 +2005,12 @@ function applyBistroLightingMood(mood: BistroLightingMood): void {
       sunOverride: { sunAzimuthDeg: 322, sunElevationDeg: 39.0 },
       controls: {
         cloudsEnabled: true,
-        cloudQuality: "balanced",
+        cloudQuality: "performance",
         cloudCoverage: 0.24,
         cirrusCoverage: 0.28,
         fogEnabled: true,
         froxelEnabled: true,
-        fogQuality: "balanced",
+        fogQuality: "performance",
         fogDensity: 0.35,
         lightShaftsEnabled: false,
         precipitationEnabled: false,
@@ -2058,13 +2066,14 @@ function applyBistroLightingMood(mood: BistroLightingMood): void {
       sunOverride: { sunAzimuthDeg: 312, sunElevationDeg: -1.8 },
       controls: {
         cloudsEnabled: true,
-        cloudQuality: "balanced",
+        cloudQuality: "performance",
         cloudCoverage: 0.40,
         cirrusCoverage: 0.36,
         fogEnabled: true,
         froxelEnabled: true,
-        fogQuality: "balanced",
+        fogQuality: "performance",
         fogDensity: 0.22,
+        hazeTurbidity: 0.78,
         lightShaftsEnabled: false,
         precipitationEnabled: false,
         surfaceWeatherEnabled: true,
@@ -2076,7 +2085,6 @@ function applyBistroLightingMood(mood: BistroLightingMood): void {
       overrides: {
         sunStrength: 0.65,
         skyLuminanceScale: 0.92,
-        atmosphere: { rayleighScale: 1.35, ozoneScale: 2.1, hazeTurbidity: 0.78 },
         fog: {
           startDistance: 10,
           secondDensity: 0.18,
@@ -2122,14 +2130,14 @@ function applyBistroLightingMood(mood: BistroLightingMood): void {
       sunOverride: null,
       controls: {
         cloudsEnabled: true,
-        cloudQuality: "balanced",
+        cloudQuality: "performance",
         fogEnabled: true,
         froxelEnabled: true,
-        fogQuality: "balanced",
+        fogQuality: "performance",
         fogDensity: 0.20,
         lightShaftsEnabled: false,
         precipitationEnabled: true,
-        precipitationQuality: "balanced",
+        precipitationQuality: "performance",
         precipitationType: "rain",
         precipitationIntensity: 0.28,
         dropletSize: 0.50,
@@ -2188,14 +2196,14 @@ function applyBistroLightingMood(mood: BistroLightingMood): void {
       sunOverride: null,
       controls: {
         cloudsEnabled: true,
-        cloudQuality: "balanced",
+        cloudQuality: "performance",
         fogEnabled: true,
         froxelEnabled: true,
-        fogQuality: "balanced",
+        fogQuality: "performance",
         fogDensity: 0.28,
         lightShaftsEnabled: false,
         precipitationEnabled: true,
-        precipitationQuality: "quality",
+        precipitationQuality: "balanced",
         precipitationType: "rain",
         precipitationIntensity: 0.56,
         dropletSize: 0.55,
@@ -2255,14 +2263,14 @@ function applyBistroLightingMood(mood: BistroLightingMood): void {
       sunOverride: null,
       controls: {
         cloudsEnabled: true,
-        cloudQuality: "balanced",
+        cloudQuality: "performance",
         fogEnabled: true,
         froxelEnabled: true,
-        fogQuality: "balanced",
+        fogQuality: "performance",
         fogDensity: 0.18,
         lightShaftsEnabled: false,
         precipitationEnabled: true,
-        precipitationQuality: "balanced",
+        precipitationQuality: "performance",
         precipitationType: "snow",
         precipitationIntensity: 0.48,
         dropletSize: 0.62,

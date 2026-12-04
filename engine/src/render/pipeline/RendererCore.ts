@@ -322,13 +322,22 @@ export class Renderer {
     const ao = this._ambientOcclusionSettings;
     const aoEnabled =
       !bootstrap && native.hasOpaqueLit && ao.enabled && ao.strength > 0 && publication.bins.length > 0;
+    const sunAboveHorizon = scene.physical_environment.sunDirectionWorld[1]! > -0.01;
     const shadow =
       !bootstrap && lit &&
       world.physical !== null &&
       scene.physical_environment.solarEnabled &&
+      sunAboveHorizon &&
       this._shadowVisibilityEnabled &&
       world.vsm !== null &&
       world.vsm.profile !== "shadow-disabled";
+    const localShadowsReady =
+      !bootstrap &&
+      native.hasLit &&
+      this._vsmSettings.localShadowsEnabled &&
+      world.vsm !== null &&
+      world.vsm.profile !== "shadow-disabled" &&
+      world.vsm.capabilities.localReservedSlots > 0;
     const policy = frameTemporalPolicy({
       internalWidth: state.width,
       internalHeight: state.height,
@@ -532,9 +541,11 @@ export class Renderer {
           }),
           this._vsmAllocatePages.preparePipelines(),
           this._vsmAtlasRaster.preparePipelines(),
-          this._vsmInvalidation.preparePipelines(),
-          this._localVsmPass.preparePipelines()
+          this._vsmInvalidation.preparePipelines()
         );
+      }
+      if (shadow || localShadowsReady) {
+        jobs.push(this._localVsmPass.preparePipelines());
       }
       if (isSssrDebug(debug)) {
         jobs.push(this._sssrDebug.preparePipelines(sssrDebugPipeline(debug, reflectionEnabled)));
@@ -4138,10 +4149,12 @@ export class Renderer {
       const identityHistory = state.temporal.histories.state("identity");
       const colorHistory = state.temporal.histories.state("color");
       const sunDirection = scene.physical_environment.snapshot().sunDirectionWorld;
+      const sunAboveHorizon = sunDirection[1]! > -0.01;
       const vsmEnabled =
         !bootstrapShading && (hasLit || (scene.volumetrics.enabled && scene.volumetrics.heightFog.shadows)) &&
         world.physical !== null &&
         scene.physical_environment.solarEnabled &&
+        sunAboveHorizon &&
         this._shadowVisibilityEnabled &&
         world.vsm !== null &&
         world.vsm.profile !== "shadow-disabled";

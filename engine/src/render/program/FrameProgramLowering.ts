@@ -901,9 +901,9 @@ function compileSceneGraph(
           f.fog,
           f.environment,
           f.localLightWork,
-          vsmAtlasDepth !== null
+          vsmAtlasDepth !== null && vsmSamplingConstants !== null
             ? {
-                constants: resources.get(vsmSamplingConstants!) as GPUBuffer,
+                constants: resources.get(vsmSamplingConstants) as GPUBuffer,
                 descriptors: {
                   buffer: resources.get(finalLighting!) as GPUBuffer,
                   offset: f.finalPixelLighting!.plan.descriptorOffset,

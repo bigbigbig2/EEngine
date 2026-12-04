@@ -115,20 +115,16 @@ fn local_vsm_linearize_depth(rz_depth: f32, near_plane: f32, far_plane: f32) -> 
   return (near_plane * far_plane) / max(denom, 1e-6);
 }
 
-// 16-tap Vogel disk offsets for smooth rotated PCSS / PCF filtering.
-const LOCAL_VSM_POISSON_12: array<vec2f, 12> = array<vec2f, 12>(
-  vec2f(-0.326212, -0.405810),
-  vec2f(-0.840144, -0.073580),
-  vec2f(-0.695914,  0.457137),
-  vec2f(-0.203345,  0.620716),
-  vec2f( 0.962340, -0.194983),
-  vec2f( 0.473434, -0.480026),
-  vec2f( 0.519456,  0.767022),
-  vec2f( 0.185461, -0.893124),
-  vec2f( 0.507431,  0.064425),
-  vec2f( 0.896420,  0.412458),
-  vec2f(-0.321940, -0.932615),
-  vec2f(-0.791559, -0.597710)
+// 8-tap golden-angle Vogel disk offsets for fast IGN-rotated stochastic PCF / PCSS (resolved cleanly by TAA / FSR3).
+const LOCAL_VSM_VOGEL_8: array<vec2f, 8> = array<vec2f, 8>(
+  vec2f( 0.250000,  0.000000),
+  vec2f(-0.319874,  0.292371),
+  vec2f( 0.048477, -0.556934),
+  vec2f( 0.422098,  0.506784),
+  vec2f(-0.742921, -0.102344),
+  vec2f( 0.676302, -0.479679),
+  vec2f(-0.249628,  0.869191),
+  vec2f(-0.414397, -0.875185)
 );
 
 fn vsm_sample_local_shadow(
@@ -154,6 +150,12 @@ fn vsm_sample_local_shadow(
   let to_receiver = world_pos - light_pos;
   let dist = length(to_receiver);
   if (dist <= 1e-4 || dist >= header.params.y) {
+    return 1.0;
+  }
+  // Early-out backfacing surfaces BEFORE reading cubemap face matrix or scanning 5 mip descriptors.
+  let l_dir = -to_receiver / dist;
+  let ndl = dot(world_normal, l_dir);
+  if (ndl <= 0.005) {
     return 1.0;
   }
 
@@ -208,11 +210,6 @@ fn vsm_sample_local_shadow(
   let axis_f = f32(local_vsm_mip_axis(resolved_mip));
   let face_texels = axis_f * f32(LOCAL_VSM_PAGE_SIZE);
   let world_texel = (2.0 * base_clip.w / focal_scale) / face_texels;
-  let l_dir = -to_receiver / dist;
-  let ndl = dot(world_normal, l_dir);
-  if (ndl <= 0.005) {
-    return 1.0;
-  }
   let slope_scale = sqrt(max(1.0 - ndl * ndl, 0.0));
   let slope_tan = clamp(slope_scale / max(ndl, 0.22), 0.0, 3.2);
   let bias_world = world_texel * header.params.w * (0.6 + 0.95 * slope_tan);
@@ -258,8 +255,8 @@ fn vsm_sample_local_shadow(
 
     var blocker_sum = 0.0;
     var blocker_count = 0.0;
-    for (var b = 0u; b < 8u; b++) {
-      let off = rot * LOCAL_VSM_POISSON_12[b] * search_texels;
+    for (var b = 0u; b < 6u; b++) {
+      let off = rot * LOCAL_VSM_VOGEL_8[b] * search_texels;
       let sample_c = vec2i(clamp(center_texel + off, slot_min, slot_max));
       let d_map = textureLoad(vsm_atlas_depth, sample_c, 0);
       if (d_map > ref_depth) {
@@ -275,11 +272,23 @@ fn vsm_sample_local_shadow(
     filter_radius_texels = clamp(penumbra_world / max(world_texel, 1e-4), 0.75, 3.5);
   }
 
+  // Stochastic single-texel rotated Vogel PCF (4 taps in stable-pcf, 8 taps in soft-pcss; resolved cleanly by TAA / FSR3).
   var visibility = 0.0;
-  for (var t = 0u; t < 12u; t++) {
-    let off = rot * LOCAL_VSM_POISSON_12[t] * filter_radius_texels;
-    visibility += local_vsm_sample_depth_bilinear(center_texel + off, slot_min, slot_max, ref_depth);
+  let lo_i = vec2i(slot_min);
+  let hi_i = vec2i(slot_max);
+  if (filter_mode == 1u) {
+    for (var t = 0u; t < 4u; t++) {
+      let off = rot * LOCAL_VSM_VOGEL_8[t * 2u] * filter_radius_texels;
+      let sample_c = clamp(vec2i(floor(center_texel + off)), lo_i, hi_i);
+      visibility += select(0.0, 1.0, ref_depth >= textureLoad(vsm_atlas_depth, sample_c, 0));
+    }
+    return visibility * 0.25;
   }
-  return visibility * (1.0 / 12.0);
+  for (var t = 0u; t < 8u; t++) {
+    let off = rot * LOCAL_VSM_VOGEL_8[t] * filter_radius_texels;
+    let sample_c = clamp(vec2i(floor(center_texel + off)), lo_i, hi_i);
+    visibility += select(0.0, 1.0, ref_depth >= textureLoad(vsm_atlas_depth, sample_c, 0));
+  }
+  return visibility * (1.0 / 8.0);
 }
 `;

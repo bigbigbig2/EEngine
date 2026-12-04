@@ -43,9 +43,9 @@ import type { LocalVsmFramePlan } from "./LocalVsmDirector.js";
 import { LocalVsmResources } from "./LocalVsmResources.js";
 import type { VsmResources } from "./VsmResources.js";
 
-const SCOPE_LOCAL_VSM_DEMAND = 340;
-const SCOPE_LOCAL_VSM_ALLOCATE = 341;
-const SCOPE_LOCAL_VSM_RASTER = 342;
+const SCOPE_LOCAL_VSM_DEMAND = 341;
+const SCOPE_LOCAL_VSM_ALLOCATE = 342;
+const SCOPE_LOCAL_VSM_RASTER = 343;
 
 export interface LocalVsmEncodeInputs {
   readonly plan: LocalVsmFramePlan;
