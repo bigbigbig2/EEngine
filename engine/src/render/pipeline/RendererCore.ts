@@ -4275,6 +4275,7 @@ export class Renderer {
         });
         const generation = world.generation.prepare({
           deviceEpoch: this.deviceEpoch,
+          partitionEpoch: world.vsm?.partitionEpoch ?? 0,
           scene: runtime.instanceHandle,
           sceneRevision: runtime.shadingPublication.revision,
           casterRevision: world.casterRevision,

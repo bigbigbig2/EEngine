@@ -613,17 +613,25 @@ export class GpuNativeMaterialScene {
       }
       return true;
     }
+    const current = this.candidate ?? this.active!;
+    const reflectionMismatch =
+      (this.reflections === "off") !== (current.reflections === "off") &&
+      (current.hasOpaqueLit || current.reflections !== "off");
+    const aoMismatch = current.ambientOcclusion !== this.ambientOcclusion;
+    const structuralMismatch = reflectionMismatch || aoMismatch;
     if (this.refresh) {
-      return true;
+      return !structuralMismatch;
     }
-    if (!this.dirty) return (this.candidate ?? this.active!).ready;
+    if (!this.dirty) {
+      return current.ready && !structuralMismatch;
+    }
     if (this.budgetedPreparation) {
       if (!this.refresh) {
         this.refresh = this.refreshSnapshot().finally(() => {
           this.refresh = undefined;
         });
       }
-      return true;
+      return !structuralMismatch;
     }
     const next = this.snapshot(this.candidate ?? this.active!);
     this.dirty = false;

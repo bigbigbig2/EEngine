@@ -68,7 +68,7 @@ export function packVsmResidencyConstants(input: VsmAllocatePagesInputs): ArrayB
     profile.atlasPagesPerAxis,
     profile.virtualEntryCount,
     input.frameSerial,
-    (input.frame.projectionEpoch + input.resources.partitionEpoch) >>> 0,
+    input.frame.projectionEpoch,
     input.frame.namespace,
     profile.coarseReservedSlots,
     packVsmDirtyPageBudgets(
