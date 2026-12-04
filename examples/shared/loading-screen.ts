@@ -75,18 +75,20 @@ export class ExampleLoadingScreen {
     this.root.innerHTML = `<main class="els-center">
       <div class="els-heading">
         <div class="els-heading-main">
-          <div class="els-step-line">
-            <span class="els-dot" aria-hidden="true"></span>
-            <span class="els-index"></span>
-          </div>
+          <span class="els-index"></span>
           <strong class="els-title"></strong>
         </div>
         <span class="els-percent"></span>
       </div>
       <div class="els-track" role="progressbar" aria-label="当前任务正在进行"><span class="els-fill"></span></div>
+      <div class="els-info">
+        <div class="els-status-col">
+          <p class="els-detail" role="status" aria-live="polite"></p>
+          <p class="els-count"></p>
+        </div>
+        <span class="els-clock"></span>
+      </div>
       <div class="els-stages" aria-label="启动阶段"></div>
-      <p class="els-detail" role="status" aria-live="polite"></p>
-      <div class="els-meta"><p class="els-count"></p><span class="els-clock"></span></div>
       <div class="els-actions">
         <button class="els-choose" type="button" hidden>选择 GLB 模型</button>
         <button class="els-retry" type="button" hidden>重新加载示例</button>
@@ -118,22 +120,21 @@ export class ExampleLoadingScreen {
       .addEventListener("click", () => location.reload(), { signal: this.life.signal });
 
     const stagesHost = this.root.querySelector(".els-stages")!;
-    this.stages = LOADING_STAGES.map(([id, fullName]) => {
+    this.stages = LOADING_STAGES.map(([id, fullName], idx) => {
       const item = document.createElement("div");
       item.className = "els-stage";
-      const bar = document.createElement("span");
-      bar.className = "els-stage-bar";
-      bar.setAttribute("aria-hidden", "true");
+      const num = document.createElement("span");
+      num.className = "els-stage-num";
+      num.textContent = String(idx + 1).padStart(2, "0");
       const text = document.createElement("span");
       text.className = "els-stage-label";
       text.textContent = STAGE_SHORT_LABELS[id];
-      item.append(bar, text);
+      item.append(num, text);
       item.title = `${fullName} · 等待真实任务`;
       stagesHost.append(item);
       return item;
     });
 
-    // Sync live theme changes from ExampleDebugPanel.
     window.addEventListener(
       "eengine-panel-theme-change",
       (event) => {
@@ -145,9 +146,7 @@ export class ExampleLoadingScreen {
       { signal: this.life.signal }
     );
 
-    // Loading owns interaction until a real completed frame. Keep keyboard
-    // focus out of the still-initializing scene controls without hiding canvas
-    // or suspending the host's ordinary rendering work.
+    // Loading owns interaction until a real completed frame without drawing a viewport focus border.
     this.root.tabIndex = -1;
     this.root.addEventListener(
       "keydown",
@@ -239,7 +238,6 @@ export class ExampleLoadingScreen {
   }
 
   cancel(): void {
-    // A failed page may release its Renderer; keep the actual failure visible.
     if (!this.state.error) this.dispose();
   }
 
@@ -269,8 +267,6 @@ export class ExampleLoadingScreen {
       }
       const scene = this.options.scene();
       const refinement = scene ? renderer.sceneRefinementEvidence(scene) : null;
-      // Detailed startup reports copy compilation history and resource reports;
-      // stop reading them once startup has finished or the user enters a limited view.
       const startup = this.state.complete || this.entered ? null : renderer.initializationEvidence(scene);
       this.state.observe({
         firstCompleted:
@@ -304,12 +300,12 @@ export class ExampleLoadingScreen {
     if (this.detail.textContent !== state.detail) this.detail.textContent = state.detail;
     this.count.textContent = state.complete
       ? "首帧已就绪 · 后续细化继续在后台进行"
-      : state.count || `启动任务 ${state.completedStages} / ${state.requiredStages} 项完成`;
+      : state.count || `已完成 ${state.completedStages} / ${state.requiredStages} 项启动任务`;
     this.percentEl.textContent = `${state.progress}%`;
     this.root.style.setProperty("--els-progress", `${state.progress}%`);
     this.clock.textContent = state.waitingForInput
       ? "等待输入"
-      : `${((performance.now() - this.started) / 1000).toFixed(1)} s`;
+      : `${((performance.now() - this.started) / 1000).toFixed(1)}s`;
 
     const isWorking = !state.complete && !state.error && !state.waitingForInput;
     this.trackEl.classList.toggle("is-working", isWorking);
@@ -325,7 +321,7 @@ export class ExampleLoadingScreen {
           if (this.root.contains(document.activeElement))
             document.querySelector<HTMLCanvasElement>("#viewport")?.focus({ preventScroll: true });
         }
-      }, 240);
+      }, 220);
     }
     if (state.error) {
       const firstFailure = this.root.dataset.mode !== "failed";
@@ -361,10 +357,10 @@ export class ExampleLoadingScreen {
         status === "skipped"
           ? `${fullName} · 本次无需该任务`
           : status === "done"
-            ? `${fullName} · 本阶段任务已完成`
+            ? `${fullName} · 本阶段已完成`
             : status === "active"
               ? `${fullName} · 正在处理`
-              : `${fullName} · 等待实际任务`;
+              : `${fullName} · 等待`;
     });
 
     if (state.cancelled) {
