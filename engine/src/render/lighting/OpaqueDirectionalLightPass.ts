@@ -1,6 +1,7 @@
 import type { NativeSurfaceGeometry } from "../surface/NativeSurface.js";
 import type { VsmFilterMode } from "../../gpu/GpuVsmFilterAbi.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
+import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import {
   OPAQUE_DIRECTIONAL_VIEW_BYTES,
   opaqueDirectionalLightWgsl
@@ -59,14 +60,19 @@ export class OpaqueDirectionalLightPass {
     }
     void this.solarSampler;
     const { layouts, source } = this.createPipelineResources(filter, clouds, wind, bendSss);
+    const compileQueue = PipelineCompilationQueue.forDevice(this.device);
     const candidate: DirectionalPipeline = {
       layouts,
-      ready: this.device
-        .createComputePipelineAsync({
-          label: `Opaque directional/${key}`,
-          layout: this.device.createPipelineLayout({ bindGroupLayouts: layouts }),
-          compute: { module: this.device.createShaderModule({ code: source }), entryPoint: "main" }
-        })
+      ready: compileQueue
+        .run(
+          () =>
+            this.device.createComputePipelineAsync({
+              label: `Opaque directional/${key}`,
+              layout: this.device.createPipelineLayout({ bindGroupLayouts: layouts }),
+              compute: { module: this.device.createShaderModule({ code: source }), entryPoint: "main" }
+            }),
+          `Opaque directional/${key}`
+        )
         .then((pipeline) => {
           candidate.pipeline = pipeline;
         })

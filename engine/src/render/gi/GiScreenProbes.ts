@@ -1,5 +1,5 @@
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
-import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
+import { PipelineCompilationPriority, PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import type { PhysicalEnvironmentView } from "../environment/PhysicalEnvironmentRuntime.js";
 import type { GlobalWindBindings } from "../foliage/GlobalWindField.js";
@@ -75,19 +75,11 @@ export interface GiScreenProbeEncodeInput {
   readonly wind: GlobalWindBindings;
 }
 
-interface ScreenProbePipelines {
+interface ScreenProbeCorePipelines {
   readonly place: GPUComputePipeline;
-  readonly screenTrace4: GPUComputePipeline;
-  readonly screenTrace8: GPUComputePipeline;
   readonly prepare: GPUComputePipeline;
-  readonly worldTraceNonPhysical: GPUComputePipeline;
-  readonly worldTracePhysical: GPUComputePipeline;
   readonly screenResolve: GPUComputePipeline;
   readonly captureLit: GPUComputePipeline;
-  readonly octTemporal4: GPUComputePipeline;
-  readonly octTemporal8: GPUComputePipeline;
-  readonly octSpatialSh4: GPUComputePipeline;
-  readonly octSpatialSh8: GPUComputePipeline;
   readonly probeShSpatial2: GPUComputePipeline;
   readonly probeShSpatial3: GPUComputePipeline;
   readonly brickShInject: GPUComputePipeline;
@@ -97,59 +89,61 @@ interface ScreenProbePipelines {
   readonly pixelSpatial2: GPUComputePipeline;
 }
 
-const pipelineCache = new WeakMap<GPUDevice, Promise<ScreenProbePipelines>>();
+interface ScreenProbeOctPipelines {
+  readonly screenTrace: GPUComputePipeline;
+  readonly octTemporal: GPUComputePipeline;
+  readonly octSpatialSh: GPUComputePipeline;
+}
 
-async function compilePipelines(device: GPUDevice): Promise<ScreenProbePipelines> {
-  let pending = pipelineCache.get(device);
+const corePipelineCache = new WeakMap<GPUDevice, Promise<ScreenProbeCorePipelines>>();
+const octPipelineCache = new WeakMap<GPUDevice, Map<4 | 8, Promise<ScreenProbeOctPipelines>>>();
+const worldTracePipelineCache = new WeakMap<GPUDevice, Map<boolean, Promise<GPUComputePipeline>>>();
+
+function compileCompute(
+  device: GPUDevice,
+  label: string,
+  code: string,
+  entryPoint: string,
+  priority: PipelineCompilationPriority
+): Promise<GPUComputePipeline> {
+  const queue = PipelineCompilationQueue.forDevice(device);
+  const module = device.createShaderModule({ label, code });
+  return queue.run(
+    () =>
+      device.createComputePipelineAsync({
+        label,
+        layout: "auto",
+        compute: { module, entryPoint },
+      }),
+    label,
+    priority
+  );
+}
+
+function compileCorePipelines(
+  device: GPUDevice,
+  priority = PipelineCompilationPriority.Normal
+): Promise<ScreenProbeCorePipelines> {
+  let pending = corePipelineCache.get(device);
   if (pending === undefined) {
-    const subgroups = device.features.has("subgroups");
-    const queue = PipelineCompilationQueue.forDevice(device);
-    const make = (label: string, code: string, entryPoint: string) => {
-      const module = device.createShaderModule({ label, code });
-      return queue.run(
-        () =>
-          device.createComputePipelineAsync({
-            label,
-            layout: "auto",
-            compute: { module, entryPoint },
-          }),
-        label
-      );
-    };
     pending = Promise.all([
-      make("GI/screen probe place", giScreenProbePlaceWgsl(), "gi_screen_probe_place"),
-      make("GI/screen probe march 4x4", giScreenProbeScreenTraceWgsl(subgroups, 4), "gi_screen_probe_screen_trace"),
-      make("GI/screen probe march 8x8", giScreenProbeScreenTraceWgsl(subgroups, 8), "gi_screen_probe_screen_trace"),
-      make("GI/screen probe prepare", giScreenProbePrepareWgsl(), "gi_screen_probe_prepare"),
-      make("GI/screen probe world trace (authored)", giScreenProbeWorldTraceWgsl(false), "gi_screen_probe_world_trace"),
-      make("GI/screen probe world trace (physical)", giScreenProbeWorldTraceWgsl(true), "gi_screen_probe_world_trace"),
-      make("GI/screen probe hit resolve", giScreenProbeScreenResolveWgsl(), "gi_screen_probe_screen_resolve"),
-      make("GI/screen probe capture lit", giScreenProbeCaptureLitWgsl(), "gi_screen_probe_capture_lit"),
-      make("GI/screen probe oct temporal 4x4", giScreenProbeOctTemporalWgsl(4), "gi_screen_probe_oct_temporal"),
-      make("GI/screen probe oct temporal 8x8", giScreenProbeOctTemporalWgsl(8), "gi_screen_probe_oct_temporal"),
-      make("GI/screen probe oct spatial sh 4x4", giScreenProbeOctSpatialShWgsl(4), "gi_screen_probe_oct_spatial_sh"),
-      make("GI/screen probe oct spatial sh 8x8", giScreenProbeOctSpatialShWgsl(8), "gi_screen_probe_oct_spatial_sh"),
-      make("GI/screen probe sh spatial s2", giScreenProbeShSpatialWgsl(2), "gi_screen_probe_sh_spatial"),
-      make("GI/screen probe sh spatial s3", giScreenProbeShSpatialWgsl(3), "gi_screen_probe_sh_spatial"),
-      make("GI/world brick sh inject", giBrickShInjectWgsl(), "gi_brick_sh_inject"),
-      make("GI/world brick sh resolve", giBrickShResolveWgsl(), "gi_brick_sh_resolve"),
-      make("GI/pixel temporal resolve", giPixelTemporalResolveWgsl(), "gi_pixel_temporal_resolve"),
-      make("GI/pixel spatial atrous s1", giPixelSpatialFilterWgsl(1, false), "gi_pixel_spatial_filter"),
-      make("GI/pixel spatial atrous s2", giPixelSpatialFilterWgsl(2, true), "gi_pixel_spatial_filter"),
+      compileCompute(device, "GI/screen probe place", giScreenProbePlaceWgsl(), "gi_screen_probe_place", priority),
+      compileCompute(device, "GI/screen probe prepare", giScreenProbePrepareWgsl(), "gi_screen_probe_prepare", priority),
+      compileCompute(device, "GI/screen probe hit resolve", giScreenProbeScreenResolveWgsl(), "gi_screen_probe_screen_resolve", priority),
+      compileCompute(device, "GI/screen probe capture lit", giScreenProbeCaptureLitWgsl(), "gi_screen_probe_capture_lit", priority),
+      compileCompute(device, "GI/screen probe sh spatial s2", giScreenProbeShSpatialWgsl(2), "gi_screen_probe_sh_spatial", priority),
+      compileCompute(device, "GI/screen probe sh spatial s3", giScreenProbeShSpatialWgsl(3), "gi_screen_probe_sh_spatial", priority),
+      compileCompute(device, "GI/world brick sh inject", giBrickShInjectWgsl(), "gi_brick_sh_inject", priority),
+      compileCompute(device, "GI/world brick sh resolve", giBrickShResolveWgsl(), "gi_brick_sh_resolve", priority),
+      compileCompute(device, "GI/pixel temporal resolve", giPixelTemporalResolveWgsl(), "gi_pixel_temporal_resolve", priority),
+      compileCompute(device, "GI/pixel spatial atrous s1", giPixelSpatialFilterWgsl(1, false), "gi_pixel_spatial_filter", priority),
+      compileCompute(device, "GI/pixel spatial atrous s2", giPixelSpatialFilterWgsl(2, true), "gi_pixel_spatial_filter", priority),
     ]).then(
       ([
         place,
-        screenTrace4,
-        screenTrace8,
         prepare,
-        worldTraceNonPhysical,
-        worldTracePhysical,
         screenResolve,
         captureLit,
-        octTemporal4,
-        octTemporal8,
-        octSpatialSh4,
-        octSpatialSh8,
         probeShSpatial2,
         probeShSpatial3,
         brickShInject,
@@ -159,17 +153,9 @@ async function compilePipelines(device: GPUDevice): Promise<ScreenProbePipelines
         pixelSpatial2,
       ]) => ({
         place,
-        screenTrace4,
-        screenTrace8,
         prepare,
-        worldTraceNonPhysical,
-        worldTracePhysical,
         screenResolve,
         captureLit,
-        octTemporal4,
-        octTemporal8,
-        octSpatialSh4,
-        octSpatialSh8,
         probeShSpatial2,
         probeShSpatial3,
         brickShInject,
@@ -179,9 +165,62 @@ async function compilePipelines(device: GPUDevice): Promise<ScreenProbePipelines
         pixelSpatial2,
       })
     );
-    pipelineCache.set(device, pending);
+    corePipelineCache.set(device, pending);
     void pending.catch(() => {
-      pipelineCache.delete(device);
+      corePipelineCache.delete(device);
+    });
+  }
+  return pending;
+}
+
+function compileOctPipelines(
+  device: GPUDevice,
+  octSize: 4 | 8,
+  priority = PipelineCompilationPriority.Normal
+): Promise<ScreenProbeOctPipelines> {
+  let byOct = octPipelineCache.get(device);
+  if (byOct === undefined) {
+    byOct = new Map();
+    octPipelineCache.set(device, byOct);
+  }
+  let pending = byOct.get(octSize);
+  if (pending === undefined) {
+    const subgroups = device.features.has("subgroups");
+    const suffix = `${octSize}x${octSize}`;
+    pending = Promise.all([
+      compileCompute(device, `GI/screen probe march ${suffix}`, giScreenProbeScreenTraceWgsl(subgroups, octSize), "gi_screen_probe_screen_trace", priority),
+      compileCompute(device, `GI/screen probe oct temporal ${suffix}`, giScreenProbeOctTemporalWgsl(octSize), "gi_screen_probe_oct_temporal", priority),
+      compileCompute(device, `GI/screen probe oct spatial sh ${suffix}`, giScreenProbeOctSpatialShWgsl(octSize), "gi_screen_probe_oct_spatial_sh", priority),
+    ]).then(([screenTrace, octTemporal, octSpatialSh]) => ({
+      screenTrace,
+      octTemporal,
+      octSpatialSh,
+    }));
+    byOct.set(octSize, pending);
+    void pending.catch(() => {
+      byOct!.delete(octSize);
+    });
+  }
+  return pending;
+}
+
+function compileWorldTracePipeline(
+  device: GPUDevice,
+  physical: boolean,
+  priority = PipelineCompilationPriority.Normal
+): Promise<GPUComputePipeline> {
+  let byPhysical = worldTracePipelineCache.get(device);
+  if (byPhysical === undefined) {
+    byPhysical = new Map();
+    worldTracePipelineCache.set(device, byPhysical);
+  }
+  let pending = byPhysical.get(physical);
+  if (pending === undefined) {
+    const label = physical ? "GI/screen probe world trace (physical)" : "GI/screen probe world trace (authored)";
+    pending = compileCompute(device, label, giScreenProbeWorldTraceWgsl(physical), "gi_screen_probe_world_trace", priority);
+    byPhysical.set(physical, pending);
+    void pending.catch(() => {
+      byPhysical!.delete(physical);
     });
   }
   return pending;
@@ -248,7 +287,8 @@ interface ScreenProbeViewResources {
   readonly brickSh0: GPUBuffer;
   readonly brickSh1: GPUBuffer;
   readonly brickAccum: GPUBuffer;
-  cachedPipes: ScreenProbePipelines | null;
+  cachedPipes: ScreenProbeCorePipelines | null;
+  cachedOctPipes: ScreenProbeOctPipelines | null;
   screenTraceG1: GPUBindGroup | null;
   prepareG0: GPUBindGroup | null;
   screenResolveG0: GPUBindGroup | null;
@@ -303,8 +343,11 @@ export class GiScreenProbes {
   } | null = null;
   private noiseBuffer: GPUBuffer | null = null;
   private noiseHandle: ResourceHandle | null = null;
-  private pipelines: ScreenProbePipelines | null = null;
-  private pipelinesPending: Promise<void> | null = null;
+  private pipelines: ScreenProbeCorePipelines | null = null;
+  private readonly octPipelines = new Map<4 | 8, ScreenProbeOctPipelines>();
+  private readonly worldTracePipelines = new Map<boolean, GPUComputePipeline>();
+  private readonly pendingVariants = new Set<string>();
+  private readonly pendingJobs = new Set<Promise<void>>();
   private stopped = false;
 
   private constructor(device: GPUDevice, accounting: ResourceAccounting | undefined) {
@@ -345,17 +388,84 @@ export class GiScreenProbes {
       });
   }
 
-  static async create(device: GPUDevice, accounting?: ResourceAccounting): Promise<GiScreenProbes> {
+  static prewarm(
+    device: GPUDevice,
+    options: Readonly<{ octSize: 4 | 8; physical: boolean }>,
+    priority = PipelineCompilationPriority.Background
+  ): Promise<void> {
+    void loadSssrNoiseTables().catch(() => undefined);
+    return Promise.all([
+      compileCorePipelines(device, priority),
+      compileOctPipelines(device, options.octSize, priority),
+      compileWorldTracePipeline(device, options.physical, priority),
+    ]).then(() => undefined);
+  }
+
+  static async create(
+    device: GPUDevice,
+    accounting?: ResourceAccounting,
+    initial?: Readonly<{ octSize?: 4 | 8; physical?: boolean }>
+  ): Promise<GiScreenProbes> {
     const owner = new GiScreenProbes(device, accounting);
-    owner.pipelinesPending = compilePipelines(device)
+    const coreJob = compileCorePipelines(device).then((compiled) => {
+      if (owner.stopped) return;
+      owner.pipelines = compiled;
+    });
+    owner.trackJob(coreJob);
+    if (initial?.octSize !== undefined) {
+      owner.ensureOctVariant(initial.octSize);
+    } else {
+      owner.ensureOctVariant(4);
+      owner.ensureOctVariant(8);
+    }
+    if (initial?.physical !== undefined) {
+      owner.ensureWorldTraceVariant(initial.physical);
+    } else {
+      owner.ensureWorldTraceVariant(false);
+      owner.ensureWorldTraceVariant(true);
+    }
+    return owner;
+  }
+
+  private trackJob(job: Promise<void>): void {
+    const tracked = job.catch(() => undefined).finally(() => {
+      this.pendingJobs.delete(tracked);
+    });
+    this.pendingJobs.add(tracked);
+  }
+
+  private ensureOctVariant(octSize: 4 | 8): void {
+    const key = `oct:${octSize}`;
+    if (this.stopped || this.octPipelines.has(octSize) || this.pendingVariants.has(key)) {
+      return;
+    }
+    this.pendingVariants.add(key);
+    const job = compileOctPipelines(this.device, octSize)
       .then((compiled) => {
-        if (owner.stopped) return;
-        owner.pipelines = compiled;
+        if (this.stopped) return;
+        this.octPipelines.set(octSize, compiled);
       })
       .finally(() => {
-        owner.pipelinesPending = null;
+        this.pendingVariants.delete(key);
       });
-    return owner;
+    this.trackJob(job);
+  }
+
+  private ensureWorldTraceVariant(physical: boolean): void {
+    const key = `wt:${physical}`;
+    if (this.stopped || this.worldTracePipelines.has(physical) || this.pendingVariants.has(key)) {
+      return;
+    }
+    this.pendingVariants.add(key);
+    const job = compileWorldTracePipeline(this.device, physical)
+      .then((compiled) => {
+        if (this.stopped) return;
+        this.worldTracePipelines.set(physical, compiled);
+      })
+      .finally(() => {
+        this.pendingVariants.delete(key);
+      });
+    this.trackJob(job);
   }
 
   private getDummyEnvironment(): GPUTextureView {
@@ -403,7 +513,22 @@ export class GiScreenProbes {
   }
 
   get ready(): boolean {
-    return !this.stopped && this.pipelines !== null;
+    return (
+      !this.stopped &&
+      this.pipelines !== null &&
+      this.octPipelines.size > 0 &&
+      this.worldTracePipelines.size > 0
+    );
+  }
+
+  isReadyFor(profile: GlobalIlluminationProfile, physical: boolean): boolean {
+    if (this.stopped) return false;
+    const octSize = giScreenProbeOctSize(profile);
+    const octReady = this.octPipelines.has(octSize);
+    const wtReady = this.worldTracePipelines.has(physical);
+    if (!octReady) this.ensureOctVariant(octSize);
+    if (!wtReady) this.ensureWorldTraceVariant(physical);
+    return this.pipelines !== null && octReady && wtReady;
   }
 
   get viewCount(): number {
@@ -687,6 +812,7 @@ export class GiScreenProbes {
       brickSh1,
       brickAccum,
       cachedPipes: null,
+      cachedOctPipes: null,
       screenTraceG1: null,
       prepareG0: null,
       screenResolveG0: null,
@@ -709,14 +835,18 @@ export class GiScreenProbes {
     };
   }
 
-  private ensureViewBindGroups(state: ScreenProbeViewResources, pipes: ScreenProbePipelines): void {
-    if (state.cachedPipes === pipes) {
+  private ensureViewBindGroups(
+    state: ScreenProbeViewResources,
+    pipes: ScreenProbeCorePipelines,
+    octPipes: ScreenProbeOctPipelines
+  ): void {
+    if (state.cachedPipes === pipes && state.cachedOctPipes === octPipes) {
       return;
     }
     const device = this.device;
     state.screenTraceG1 = device.createBindGroup({
       label: "GI/screen march g1",
-      layout: (state.octSize === 4 ? pipes.screenTrace4 : pipes.screenTrace8).getBindGroupLayout(1),
+      layout: octPipes.screenTrace.getBindGroupLayout(1),
       entries: [
         { binding: 0, resource: { buffer: state.raySamples } },
         { binding: 1, resource: { buffer: state.rayDirs } },
@@ -747,7 +877,7 @@ export class GiScreenProbes {
       const prev: 0 | 1 = cur === 0 ? 1 : 0;
       return device.createBindGroup({
         label: `GI/screen oct temporal g0 (${cur})`,
-        layout: (state.octSize === 4 ? pipes.octTemporal4 : pipes.octTemporal8).getBindGroupLayout(0),
+        layout: octPipes.octTemporal.getBindGroupLayout(0),
         entries: [
           { binding: 0, resource: { buffer: state.paramsUniform } },
           { binding: 1, resource: { buffer: state.probeGeometry } },
@@ -765,7 +895,7 @@ export class GiScreenProbes {
     const makeOctSpatialSh = (cur: 0 | 1): GPUBindGroup =>
       device.createBindGroup({
         label: `GI/screen oct spatial sh g0 (${cur})`,
-        layout: (state.octSize === 4 ? pipes.octSpatialSh4 : pipes.octSpatialSh8).getBindGroupLayout(0),
+        layout: octPipes.octSpatialSh.getBindGroupLayout(0),
         entries: [
           { binding: 0, resource: { buffer: state.paramsUniform } },
           { binding: 1, resource: { buffer: state.probeGeometry } },
@@ -893,6 +1023,7 @@ export class GiScreenProbes {
     state.pixelSpatial1G0 = [makePixelSpatial1G0(0), makePixelSpatial1G0(1)];
     state.pixelSpatial2G0 = [makePixelSpatial2G0(0), makePixelSpatial2G0(1)];
     state.cachedPipes = pipes;
+    state.cachedOctPipes = octPipes;
   }
 
   private destroyViewResources(state: ScreenProbeViewResources): void {
@@ -945,8 +1076,16 @@ export class GiScreenProbes {
     if (this.stopped || pipes === null || state === undefined) {
       return;
     }
+    const physical = input.physical !== null;
+    const octPipes = this.octPipelines.get(state.octSize);
+    const worldTracePipe = this.worldTracePipelines.get(physical);
+    if (octPipes === undefined) this.ensureOctVariant(state.octSize);
+    if (worldTracePipe === undefined) this.ensureWorldTraceVariant(physical);
+    if (octPipes === undefined || worldTracePipe === undefined) {
+      return;
+    }
 
-    this.ensureViewBindGroups(state, pipes);
+    this.ensureViewBindGroups(state, pipes, octPipes);
 
     const rollbackPing = state.ping;
     const rollbackHasHistory = state.hasHistory;
@@ -1060,7 +1199,7 @@ export class GiScreenProbes {
     // Pass 2A: Structured 8x8 Octahedral Screen HiZ Trace + Bidirectional Compact (scope 232)
     {
       const g0 = this.device.createBindGroup({
-        layout: (state.octSize === 4 ? pipes.screenTrace4 : pipes.screenTrace8).getBindGroupLayout(0),
+        layout: octPipes.screenTrace.getBindGroupLayout(0),
         entries: [
           { binding: 0, resource: { buffer: input.camera } },
           { binding: 1, resource: { buffer: state.paramsUniform } },
@@ -1073,7 +1212,7 @@ export class GiScreenProbes {
         ],
       });
       const pass = command.beginComputePass({ label: "GI/screen march" }, 232);
-      pass.setPipeline(state.octSize === 4 ? pipes.screenTrace4 : pipes.screenTrace8);
+      pass.setPipeline(octPipes.screenTrace);
       pass.setBindGroup(0, g0);
       pass.setBindGroup(1, state.screenTraceG1!);
       pass.dispatchWorkgroups(Math.ceil(state.maxRays / 64));
@@ -1094,8 +1233,7 @@ export class GiScreenProbes {
 
     // Pass 2B1: Indirect World SDF Trace + Surface Cache (scope 242)
     {
-      const physical = input.physical !== null;
-      const pipe = physical ? pipes.worldTracePhysical : pipes.worldTraceNonPhysical;
+      const pipe = worldTracePipe;
       const g0 = this.device.createBindGroup({
         layout: pipe.getBindGroupLayout(0),
         entries: [
@@ -1186,7 +1324,7 @@ export class GiScreenProbes {
     // Pass 3A: 8x8 Octahedral Directional Temporal Update (1 WG = 1 probe, scope 237)
     {
       const pass = command.beginComputePass({ label: "GI/screen oct temporal" }, 237);
-      pass.setPipeline(state.octSize === 4 ? pipes.octTemporal4 : pipes.octTemporal8);
+      pass.setPipeline(octPipes.octTemporal);
       pass.setBindGroup(0, state.octTemporalG0![cur]);
       pass.dispatchWorkgroups(state.gridW, state.gridH);
       pass.end();
@@ -1195,7 +1333,7 @@ export class GiScreenProbes {
     // Pass 3B: Workgroup Shared-Memory 3x3 Parallax Directional Reuse + Direct SH-L1 Integrate (scope 234)
     {
       const pass = command.beginComputePass({ label: "GI/screen oct spatial sh" }, 234);
-      pass.setPipeline(state.octSize === 4 ? pipes.octSpatialSh4 : pipes.octSpatialSh8);
+      pass.setPipeline(octPipes.octSpatialSh);
       pass.setBindGroup(0, state.octSpatialShG0![cur]);
       pass.dispatchWorkgroups(state.gridW, state.gridH);
       pass.end();
@@ -1413,8 +1551,8 @@ export class GiScreenProbes {
   async retire(fence: Promise<void> = Promise.resolve()): Promise<void> {
     if (this.stopped) return;
     this.stopped = true;
-    if (this.pipelinesPending !== null) {
-      await this.pipelinesPending.catch(() => undefined);
+    if (this.pendingJobs.size > 0) {
+      await Promise.all([...this.pendingJobs]).catch(() => undefined);
     }
     await fence.catch(() => undefined);
     for (const state of this.views.values()) {

@@ -136,7 +136,8 @@ export async function prepareVsmGeometryProfile(
   publication: GpuNativeMaterialPublication,
   pageCapacity = 64,
   includeWindModes = false,
-  residentSlots = pageCapacity
+  residentSlots = pageCapacity,
+  activeMode?: VsmGeometryRasterMode
 ): Promise<void> {
   const clipDistances = graphics.device.features.has("clip-distances");
   const jobs: Promise<unknown>[] = [];
@@ -149,10 +150,18 @@ export async function prepareVsmGeometryProfile(
       ...profile.raster.map((descriptor) => graphics.render_pipelines.prepare(descriptor))
     );
   };
-  enqueue("unified", pageCapacity);
-  if (includeWindModes) {
-    enqueue("unified-wind", pageCapacity);
-    enqueue("separated", resolveVsmEffectivePageBudget(Math.max(residentSlots, pageCapacity), pageCapacity, true));
+  if (activeMode !== undefined) {
+    const cap =
+      activeMode === "separated"
+        ? resolveVsmEffectivePageBudget(Math.max(residentSlots, pageCapacity), pageCapacity, true)
+        : pageCapacity;
+    enqueue(activeMode, cap);
+  } else {
+    enqueue("unified", pageCapacity);
+    if (includeWindModes) {
+      enqueue("unified-wind", pageCapacity);
+      enqueue("separated", resolveVsmEffectivePageBudget(Math.max(residentSlots, pageCapacity), pageCapacity, true));
+    }
   }
   await Promise.all(jobs);
 }

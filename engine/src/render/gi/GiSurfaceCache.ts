@@ -1,5 +1,5 @@
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
-import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
+import { PipelineCompilationPriority, PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import type { ResourceAccounting } from "../../gpu/ResourceAccounting.js";
 import type { PhysicalEnvironmentView } from "../environment/PhysicalEnvironmentRuntime.js";
 import {
@@ -115,7 +115,11 @@ function environmentLayout(device: GPUDevice, physical: boolean): GPUBindGroupLa
   return device.createBindGroupLayout({ label: `GI surface cache group 2 (physical=${physical})`, entries });
 }
 
-async function compileOwner(device: GPUDevice, physical: boolean): Promise<OwnerPipelines> {
+async function compileOwner(
+  device: GPUDevice,
+  physical: boolean,
+  priority = PipelineCompilationPriority.Normal
+): Promise<OwnerPipelines> {
   const module = device.createShaderModule({ label: `GI surface cache (physical=${physical})`, code: giSurfaceCacheOwnerWgsl(physical) });
   const compile = PipelineCompilationQueue.forDevice(device);
   const { group0, group1, group3Decay, group3Birth, group3Update, empty } = sharedBufferLayouts(device);
@@ -127,7 +131,7 @@ async function compileOwner(device: GPUDevice, physical: boolean): Promise<Owner
   const updateLayout = device.createPipelineLayout({ label: `GI surface cache update layout (physical=${physical})`,
     bindGroupLayouts: [group0, group1, group2, group3Update] });
   const run = (entryPoint: string, layout: GPUPipelineLayout) => compile.run(() => device.createComputePipelineAsync({
-    label: `GI surface cache ${entryPoint}`, layout, compute: { module, entryPoint } }), `GI/surface cache ${entryPoint}`);
+    label: `GI surface cache ${entryPoint}`, layout, compute: { module, entryPoint } }), `GI/surface cache ${entryPoint}`, priority);
   const [resetQueues, decay, birthRays, birthApply, updateTrace, apply] = await Promise.all([
     run("gi_surface_cache_reset_queues", decayLayout),
     run("gi_surface_cache_decay", decayLayout),
@@ -139,7 +143,11 @@ async function compileOwner(device: GPUDevice, physical: boolean): Promise<Owner
   return { resetQueues, decay, birthRays, birthApply, updateTrace, apply };
 }
 
-async function compile(device: GPUDevice, physical: boolean): Promise<OwnerPipelines> {
+async function compile(
+  device: GPUDevice,
+  physical: boolean,
+  priority = PipelineCompilationPriority.Normal
+): Promise<OwnerPipelines> {
   let byPhysical = ownerPipelines.get(device);
   if (byPhysical === undefined) {
     byPhysical = new Map();
@@ -147,14 +155,17 @@ async function compile(device: GPUDevice, physical: boolean): Promise<OwnerPipel
   }
   let pending = byPhysical.get(physical);
   if (pending === undefined) {
-    pending = compileOwner(device, physical);
+    pending = compileOwner(device, physical, priority);
     byPhysical.set(physical, pending);
     void pending.catch(() => { byPhysical!.delete(physical); });
   }
   return pending;
 }
 
-async function compileClamp(device: GPUDevice): Promise<readonly [GPUComputePipeline, GPUComputePipeline]> {
+async function compileClamp(
+  device: GPUDevice,
+  priority = PipelineCompilationPriority.Normal
+): Promise<readonly [GPUComputePipeline, GPUComputePipeline]> {
   let pending = clampPipelines.get(device);
   if (pending === undefined) {
     const compile = PipelineCompilationQueue.forDevice(device);
@@ -163,10 +174,10 @@ async function compileClamp(device: GPUDevice): Promise<readonly [GPUComputePipe
     pending = Promise.all([
       compile.run(() => device.createComputePipelineAsync({ label: "GI surface cache clamp indirect", layout,
         compute: { module: device.createShaderModule({ code: GI_SURFACE_CACHE_CLAMP_WGSL }), entryPoint: "gi_surface_cache_clamp_indirect" } }),
-        "GI/surface cache clamp"),
+        "GI/surface cache clamp", priority),
       compile.run(() => device.createComputePipelineAsync({ label: "GI surface cache reset local", layout,
         compute: { module: device.createShaderModule({ code: GI_SURFACE_CACHE_RESET_LOCAL_WGSL }), entryPoint: "gi_surface_cache_reset_local" } }),
-        "GI/surface cache reset local"),
+        "GI/surface cache reset local", priority),
     ]);
     clampPipelines.set(device, pending);
     void pending.catch(() => { clampPipelines.delete(device); });
@@ -261,10 +272,11 @@ export class GiSurfaceCache extends GiGpuOwner {
   private readonly worldUniformU32 = new Uint32Array(this.worldUniformBuf);
   private readonly decayControlScratch = new Uint32Array(4);
   private readonly frameControlScratch = new Uint32Array(4);
-  private pipelinesByPhysical: Map<boolean, OwnerPipelines> | null = null;
+  private readonly pipelinesByPhysical = new Map<boolean, OwnerPipelines>();
+  private readonly pendingPhysical = new Set<boolean>();
+  private readonly pendingJobs = new Set<Promise<void>>();
   private clampPipeline: GPUComputePipeline | null = null;
   private resetLocalPipeline: GPUComputePipeline | null = null;
-  private pipelinesPending: Promise<void> | null = null;
   private cursor = 0;
   private stopped = false;
   tilesCleared = 0;
@@ -354,22 +366,96 @@ export class GiSurfaceCache extends GiGpuOwner {
     }
   }
 
-  static async create(device: GPUDevice, accounting?: ResourceAccounting): Promise<GiSurfaceCache> {
+  static prewarm(
+    device: GPUDevice,
+    physical: boolean,
+    priority = PipelineCompilationPriority.Background
+  ): Promise<void> {
+    return Promise.all([
+      GiExactTrace.prewarm(device, priority),
+      compile(device, physical, priority),
+      compileClamp(device, priority),
+    ]).then(() => undefined);
+  }
+
+  static async create(
+    device: GPUDevice,
+    accounting?: ResourceAccounting,
+    initialPhysical?: boolean
+  ): Promise<GiSurfaceCache> {
+    // Launch shader compilation in parallel with GiExactTrace instead of serializing behind it.
+    const clampPromise = compileClamp(device);
+    const initialVariants: readonly boolean[] =
+      initialPhysical !== undefined ? [initialPhysical] : [false, true];
+    const variantPromises = initialVariants.map((physical) => [physical, compile(device, physical)] as const);
     const exactTrace = await GiExactTrace.create(device, GI_SURFACE_CACHE_N_BIRTH, accounting);
     const owner = new GiSurfaceCache(device, accounting, exactTrace);
-    owner.pipelinesPending = Promise.all([compile(device, false), compile(device, true), compileClamp(device)]).then(
-      ([nonPhysical, physical, [clamp, resetLocal]]) => {
-        if (owner.stopped) return;
-        owner.pipelinesByPhysical = new Map([[false, nonPhysical], [true, physical]]);
-        owner.clampPipeline = clamp;
-        owner.resetLocalPipeline = resetLocal;
-      }, (error) => { console.error("GI/surface cache pipeline compile failed:", error); }).finally(() => { owner.pipelinesPending = null; });
+    owner.trackJob(
+      clampPromise.then(
+        ([clamp, resetLocal]) => {
+          if (owner.stopped) return;
+          owner.clampPipeline = clamp;
+          owner.resetLocalPipeline = resetLocal;
+        },
+        (error) => { console.error("GI/surface cache clamp pipeline compile failed:", error); }
+      )
+    );
+    for (const [physical, promise] of variantPromises) {
+      owner.pendingPhysical.add(physical);
+      owner.trackJob(
+        promise
+          .then(
+            (compiled) => {
+              if (owner.stopped) return;
+              owner.pipelinesByPhysical.set(physical, compiled);
+            },
+            (error) => { console.error("GI/surface cache pipeline compile failed:", error); }
+          )
+          .finally(() => {
+            owner.pendingPhysical.delete(physical);
+          })
+      );
+    }
     return owner;
+  }
+
+  private trackJob(job: Promise<void>): void {
+    const tracked = job.catch(() => undefined).finally(() => {
+      this.pendingJobs.delete(tracked);
+    });
+    this.pendingJobs.add(tracked);
+  }
+
+  private ensurePhysicalVariant(physical: boolean): void {
+    if (this.stopped || this.pipelinesByPhysical.has(physical) || this.pendingPhysical.has(physical)) {
+      return;
+    }
+    this.pendingPhysical.add(physical);
+    this.trackJob(
+      compile(this.device, physical)
+        .then(
+          (compiled) => {
+            if (this.stopped) return;
+            this.pipelinesByPhysical.set(physical, compiled);
+          },
+          (error) => { console.error("GI/surface cache pipeline compile failed:", error); }
+        )
+        .finally(() => {
+          this.pendingPhysical.delete(physical);
+        })
+    );
   }
 
   /** True once compute pipelines are compiled and ready to execute. */
   get ready(): boolean {
-    return !this.stopped && this.pipelinesByPhysical !== null;
+    return !this.stopped && this.clampPipeline !== null && this.pipelinesByPhysical.size > 0;
+  }
+
+  isReadyFor(physical: boolean): boolean {
+    if (this.stopped) return false;
+    const ready = this.pipelinesByPhysical.has(physical);
+    if (!ready) this.ensurePhysicalVariant(physical);
+    return this.clampPipeline !== null && ready;
   }
 
   get diagnostics() {
@@ -465,7 +551,8 @@ export class GiSurfaceCache extends GiGpuOwner {
    */
   step(command: GPUCommandContext, generation: GiSceneGeneration, input: GiSurfaceCacheStepInput): void {
     const physical = input.physical !== null;
-    const pipelines = this.pipelinesByPhysical?.get(physical);
+    const pipelines = this.pipelinesByPhysical.get(physical);
+    if (pipelines === undefined) this.ensurePhysicalVariant(physical);
     if (this.stopped || pipelines === undefined) {
       // Still compiling (or compile failed silently last attempt): nothing to encode this
       // serial. `prepareFrame`/`prepareOwners`-style lazy creation elsewhere already retries.
@@ -629,7 +716,7 @@ export class GiSurfaceCache extends GiGpuOwner {
   override async retire(): Promise<void> {
     if (this.stopped) return;
     this.stopped = true;
-    if (this.pipelinesPending !== null) await this.pipelinesPending.catch(() => undefined);
+    if (this.pendingJobs.size > 0) await Promise.all([...this.pendingJobs]).catch(() => undefined);
     await this.exactTrace.retire();
     this.destroy();
   }

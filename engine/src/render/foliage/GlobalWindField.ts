@@ -1,4 +1,5 @@
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
+import { PipelineCompilationPriority, PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import {
@@ -167,7 +168,9 @@ export class GlobalWindField {
   private prevView: GPUTextureView | undefined;
   private uniformBuffer: GPUBuffer | undefined;
   private sampler: GPUSampler | undefined;
+  private bindGroupLayout: GPUBindGroupLayout | undefined;
   private pipeline: GPUComputePipeline | undefined;
+  private preparePending: Promise<void> | null = null;
   private updateBindGroup: GPUBindGroup | undefined;
   private bindingsValue: GlobalWindBindings | undefined;
   private committed: GlobalWindCommittedState = {
@@ -189,8 +192,51 @@ export class GlobalWindField {
   }
 
   get bindings(): GlobalWindBindings {
-    this.ensureResources();
+    this.ensureStaticResources();
     return this.bindingsValue!;
+  }
+
+  preparePipelines(priority = PipelineCompilationPriority.Normal): Promise<void> {
+    if (this.destroyed || this.pipeline !== undefined) {
+      return Promise.resolve();
+    }
+    if (this.preparePending !== null) {
+      return this.preparePending;
+    }
+    this.ensureStaticResources();
+    const compileQueue = PipelineCompilationQueue.forDevice(this.device);
+    const module = this.device.createShaderModule({
+      label: "Foliage/global wind update shader",
+      code: WIND_FIELD_UPDATE_WGSL
+    });
+    const job = compileQueue
+      .run(
+        () =>
+          this.device.createComputePipelineAsync({
+            label: "Foliage/global wind update pipeline",
+            layout: this.device.createPipelineLayout({
+              label: "Foliage/global wind update pipeline layout",
+              bindGroupLayouts: [this.bindGroupLayout!]
+            }),
+            compute: {
+              module,
+              entryPoint: "wind_field_update"
+            }
+          }),
+        "Foliage/global wind update pipeline",
+        priority
+      )
+      .then((pipeline) => {
+        if (this.destroyed) return;
+        this.pipeline ??= pipeline;
+      });
+    this.preparePending = job;
+    void job.catch(() => {
+      if (this.preparePending === job) {
+        this.preparePending = null;
+      }
+    });
+    return job;
   }
 
   /** Read-only preview of the next wind transition plan without mutating GPU state. */
@@ -206,7 +252,7 @@ export class GlobalWindField {
     if (this.destroyed) {
       throw new Error("GlobalWindField is destroyed");
     }
-    this.ensureResources();
+    this.ensureStaticResources();
     const plan = planGlobalWindStep(this.committed, snapshot);
     if (plan.needsDispatch || this.lastUploadedFlags !== plan.flags) {
       writeWindUniformBuffer(this.uniformData, snapshot, plan);
@@ -215,6 +261,7 @@ export class GlobalWindField {
     }
 
     if (plan.needsDispatch) {
+      this.ensurePipelineSync();
       const encoder = command.gpu_encoder;
       if (plan.needsCopyPrev) {
         encoder.copyTextureToTexture(
@@ -271,7 +318,9 @@ export class GlobalWindField {
     this.prevView = undefined;
     this.uniformBuffer = undefined;
     this.sampler = undefined;
+    this.bindGroupLayout = undefined;
     this.pipeline = undefined;
+    this.preparePending = null;
     this.updateBindGroup = undefined;
     this.bindingsValue = undefined;
     this.committed = {
@@ -283,7 +332,29 @@ export class GlobalWindField {
     this.lastUploadedFlags = -1;
   }
 
-  private ensureResources(): void {
+  private ensurePipelineSync(): void {
+    if (this.pipeline !== undefined) {
+      return;
+    }
+    this.ensureStaticResources();
+    const module = this.device.createShaderModule({
+      label: "Foliage/global wind update shader",
+      code: WIND_FIELD_UPDATE_WGSL
+    });
+    this.pipeline = this.device.createComputePipeline({
+      label: "Foliage/global wind update pipeline",
+      layout: this.device.createPipelineLayout({
+        label: "Foliage/global wind update pipeline layout",
+        bindGroupLayouts: [this.bindGroupLayout!]
+      }),
+      compute: {
+        module,
+        entryPoint: "wind_field_update"
+      }
+    });
+  }
+
+  private ensureStaticResources(): void {
     if (this.destroyed) {
       throw new Error("GlobalWindField is destroyed");
     }
@@ -357,21 +428,6 @@ export class GlobalWindField {
         }
       ]
     });
-    const module = this.device.createShaderModule({
-      label: "Foliage/global wind update shader",
-      code: WIND_FIELD_UPDATE_WGSL
-    });
-    const pipeline = this.device.createComputePipeline({
-      label: "Foliage/global wind update pipeline",
-      layout: this.device.createPipelineLayout({
-        label: "Foliage/global wind update pipeline layout",
-        bindGroupLayouts: [bindGroupLayout]
-      }),
-      compute: {
-        module,
-        entryPoint: "wind_field_update"
-      }
-    });
     const updateBindGroup = this.device.createBindGroup({
       label: "Foliage/global wind update bind group",
       layout: bindGroupLayout,
@@ -421,7 +477,7 @@ export class GlobalWindField {
     this.prevView = prevView;
     this.uniformBuffer = uniformBuffer;
     this.sampler = sampler;
-    this.pipeline = pipeline;
+    this.bindGroupLayout = bindGroupLayout;
     this.updateBindGroup = updateBindGroup;
     this.bindingsValue = Object.freeze({
       uniformBuffer,

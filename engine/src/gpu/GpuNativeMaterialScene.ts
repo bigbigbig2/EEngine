@@ -1339,7 +1339,12 @@ export class GpuNativeMaterialScene {
     await this.prepareRasterProfile(snapshot);
   }
 
-  async prepareShadowPipelines(pageCapacity = 64, fullUpgrade = false, residentSlots = pageCapacity): Promise<void> {
+  async prepareShadowPipelines(
+    pageCapacity = 64,
+    fullUpgrade = false,
+    residentSlots = pageCapacity,
+    activeMode?: import("../render/vsm/VsmGeometryRaster.js").VsmGeometryRasterMode
+  ): Promise<void> {
     const snapshot = (fullUpgrade ? this.upgrade : null) ?? this.candidate ?? this.active;
     if (!snapshot || this.stopped) {
       throw new Error("Native shadow preparation requires a live scene");
@@ -1349,7 +1354,8 @@ export class GpuNativeMaterialScene {
       snapshot.publication,
       pageCapacity,
       this.hasWindAnimated,
-      residentSlots
+      residentSlots,
+      activeMode
     );
   }
 

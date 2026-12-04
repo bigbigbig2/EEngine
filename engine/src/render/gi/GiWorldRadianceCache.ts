@@ -1,5 +1,5 @@
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
-import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
+import { PipelineCompilationPriority, PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import type { PhysicalEnvironmentView } from "../environment/PhysicalEnvironmentRuntime.js";
 import {
@@ -48,45 +48,70 @@ export interface GiWrcStepInput {
   readonly nearRadius?: number;
 }
 
-interface WrcPipelines {
+interface WrcCorePipelines {
   readonly select: GPUComputePipeline;
-  readonly updateNonPhysical: GPUComputePipeline;
-  readonly updatePhysical: GPUComputePipeline;
   readonly commit: GPUComputePipeline;
 }
 
-const pipelineCache = new WeakMap<GPUDevice, Promise<WrcPipelines>>();
+const corePipelineCache = new WeakMap<GPUDevice, Promise<WrcCorePipelines>>();
+const updatePipelineCache = new WeakMap<GPUDevice, Map<boolean, Promise<GPUComputePipeline>>>();
 
-async function compilePipelines(device: GPUDevice): Promise<WrcPipelines> {
-  let pending = pipelineCache.get(device);
+function compileCompute(
+  device: GPUDevice,
+  label: string,
+  code: string,
+  entryPoint: string,
+  priority: PipelineCompilationPriority
+): Promise<GPUComputePipeline> {
+  const queue = PipelineCompilationQueue.forDevice(device);
+  const module = device.createShaderModule({ label, code });
+  return queue.run(
+    () =>
+      device.createComputePipelineAsync({
+        label,
+        layout: "auto",
+        compute: { module, entryPoint },
+      }),
+    label,
+    priority
+  );
+}
+
+function compileCorePipelines(
+  device: GPUDevice,
+  priority = PipelineCompilationPriority.Normal
+): Promise<WrcCorePipelines> {
+  let pending = corePipelineCache.get(device);
   if (pending === undefined) {
-    const queue = PipelineCompilationQueue.forDevice(device);
-    const make = (label: string, code: string, entryPoint: string) => {
-      const module = device.createShaderModule({ label, code });
-      return queue.run(
-        () =>
-          device.createComputePipelineAsync({
-            label,
-            layout: "auto",
-            compute: { module, entryPoint },
-          }),
-        label
-      );
-    };
     pending = Promise.all([
-      make("GI/WRC select", giWrcSelectWgsl(), "gi_wrc_select"),
-      make("GI/WRC update (authored)", giWrcUpdateWgsl(false), "gi_wrc_update"),
-      make("GI/WRC update (physical)", giWrcUpdateWgsl(true), "gi_wrc_update"),
-      make("GI/WRC commit", giWrcCommitWgsl(), "gi_wrc_commit"),
-    ]).then(([select, updateNonPhysical, updatePhysical, commit]) => ({
-      select,
-      updateNonPhysical,
-      updatePhysical,
-      commit,
-    }));
-    pipelineCache.set(device, pending);
+      compileCompute(device, "GI/WRC select", giWrcSelectWgsl(), "gi_wrc_select", priority),
+      compileCompute(device, "GI/WRC commit", giWrcCommitWgsl(), "gi_wrc_commit", priority),
+    ]).then(([select, commit]) => ({ select, commit }));
+    corePipelineCache.set(device, pending);
     void pending.catch(() => {
-      pipelineCache.delete(device);
+      corePipelineCache.delete(device);
+    });
+  }
+  return pending;
+}
+
+function compileUpdatePipeline(
+  device: GPUDevice,
+  physical: boolean,
+  priority = PipelineCompilationPriority.Normal
+): Promise<GPUComputePipeline> {
+  let byPhysical = updatePipelineCache.get(device);
+  if (byPhysical === undefined) {
+    byPhysical = new Map();
+    updatePipelineCache.set(device, byPhysical);
+  }
+  let pending = byPhysical.get(physical);
+  if (pending === undefined) {
+    const label = physical ? "GI/WRC update (physical)" : "GI/WRC update (authored)";
+    pending = compileCompute(device, label, giWrcUpdateWgsl(physical), "gi_wrc_update", priority);
+    byPhysical.set(physical, pending);
+    void pending.catch(() => {
+      byPhysical!.delete(physical);
     });
   }
   return pending;
@@ -117,8 +142,10 @@ export class GiWorldRadianceCache {
   private readonly paramsU32 = new Uint32Array(this.paramsBuf);
   private readonly paramsF32 = new Float32Array(this.paramsBuf);
   private readonly totalBytes: number;
-  private pipelines: WrcPipelines | null = null;
-  private pipelinesPending: Promise<void> | null = null;
+  private pipelines: WrcCorePipelines | null = null;
+  private readonly updatePipelines = new Map<boolean, GPUComputePipeline>();
+  private readonly pendingVariants = new Set<boolean>();
+  private readonly pendingJobs = new Set<Promise<void>>();
   private selectBindGroup: GPUBindGroup | null = null;
   private commitBindGroup: GPUBindGroup | null = null;
   private updateG3NonPhysical: GPUBindGroup | null = null;
@@ -211,21 +238,64 @@ export class GiWorldRadianceCache {
     this.totalBytes = bytes;
   }
 
-  static async create(device: GPUDevice, accounting?: ResourceAccounting): Promise<GiWorldRadianceCache> {
+  static prewarm(
+    device: GPUDevice,
+    physical: boolean,
+    priority = PipelineCompilationPriority.Background
+  ): Promise<void> {
+    return Promise.all([
+      compileCorePipelines(device, priority),
+      compileUpdatePipeline(device, physical, priority),
+    ]).then(() => undefined);
+  }
+
+  static async create(
+    device: GPUDevice,
+    accounting?: ResourceAccounting,
+    initialPhysical?: boolean
+  ): Promise<GiWorldRadianceCache> {
     const owner = new GiWorldRadianceCache(device, accounting);
-    owner.pipelinesPending = compilePipelines(device)
-      .then((compiled) => {
+    owner.trackJob(
+      compileCorePipelines(device).then((compiled) => {
         if (owner.stopped) return;
         owner.pipelines = compiled;
       })
-      .finally(() => {
-        owner.pipelinesPending = null;
-      });
+    );
+    if (initialPhysical !== undefined) {
+      owner.ensureUpdateVariant(initialPhysical);
+    } else {
+      owner.ensureUpdateVariant(false);
+      owner.ensureUpdateVariant(true);
+    }
     return owner;
   }
 
+  private trackJob(job: Promise<void>): void {
+    const tracked = job.catch(() => undefined).finally(() => {
+      this.pendingJobs.delete(tracked);
+    });
+    this.pendingJobs.add(tracked);
+  }
+
+  private ensureUpdateVariant(physical: boolean): void {
+    if (this.stopped || this.updatePipelines.has(physical) || this.pendingVariants.has(physical)) {
+      return;
+    }
+    this.pendingVariants.add(physical);
+    this.trackJob(
+      compileUpdatePipeline(this.device, physical)
+        .then((compiled) => {
+          if (this.stopped) return;
+          this.updatePipelines.set(physical, compiled);
+        })
+        .finally(() => {
+          this.pendingVariants.delete(physical);
+        })
+    );
+  }
+
   get ready(): boolean {
-    return !this.stopped && this.pipelines !== null;
+    return !this.stopped && this.pipelines !== null && this.updatePipelines.size > 0;
   }
 
   get byteLength(): number {
@@ -255,7 +325,7 @@ export class GiWorldRadianceCache {
     return this.dummyEnvView;
   }
 
-  private ensureStaticBindGroups(pipes: WrcPipelines): void {
+  private ensureStaticBindGroups(pipes: WrcCorePipelines): void {
     if (this.selectBindGroup === null) {
       this.selectBindGroup = this.device.createBindGroup({
         label: "GI/WRC select g0",
@@ -330,7 +400,10 @@ export class GiWorldRadianceCache {
   /** Encodes the 3-pass WRC update (select -> update -> commit) once per primary-View serial. */
   step(command: GPUCommandContext, input: GiWrcStepInput): void {
     const pipes = this.pipelines;
-    if (this.stopped || pipes === null) return;
+    const physical = input.physical !== null;
+    const updatePipe = this.updatePipelines.get(physical);
+    if (updatePipe === undefined) this.ensureUpdateVariant(physical);
+    if (this.stopped || pipes === null || updatePipe === undefined) return;
 
     const rollbackReset = this.resetPending;
     const rollbackSteps = this.steps;
@@ -378,8 +451,7 @@ export class GiWorldRadianceCache {
 
     // Pass 2: 64-direction full-sphere SDF + SurfaceCache trace per selected probe (scope 228)
     {
-      const physical = input.physical !== null;
-      const pipe = physical ? pipes.updatePhysical : pipes.updateNonPhysical;
+      const pipe = updatePipe;
       const traceRes = input.worldSdf.tracingResources;
       const cacheRes = input.surfaceCache.lookupResources;
       const g0 = this.device.createBindGroup({
@@ -481,8 +553,8 @@ export class GiWorldRadianceCache {
   async retire(): Promise<void> {
     if (this.stopped) return;
     this.stopped = true;
-    if (this.pipelinesPending !== null) {
-      await this.pipelinesPending.catch(() => undefined);
+    if (this.pendingJobs.size > 0) {
+      await Promise.all([...this.pendingJobs]).catch(() => undefined);
     }
     this.paramsUniform.destroy();
     this.meta.destroy();

@@ -1,5 +1,5 @@
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
-import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
+import { PipelineCompilationPriority, PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import type { ResourceAccounting } from "../../gpu/ResourceAccounting.js";
 import { GI_MASK_CONTINUATION_WGSL, GI_MASK_CONTINUATION_WORKGROUP } from "../../shaders/gi/gi_mask_continuation.js";
 import { GI_SCENE_MATERIAL_BYTES } from "../../shaders/gi/gi_scene_material.js";
@@ -37,21 +37,35 @@ export class GiExactTrace extends GiGpuOwner {
     }
   }
 
-  static async create(device: GPUDevice, capacity: number, accounting?: ResourceAccounting): Promise<GiExactTrace> {
-    if (!Number.isSafeInteger(capacity) || capacity < 1) {
-      throw new RangeError("GI exact trace capacity must be a positive integer");
-    }
+  static prewarm(
+    device: GPUDevice,
+    priority = PipelineCompilationPriority.Background
+  ): Promise<void> {
+    return GiExactTrace.compilePipelines(device, priority).then(() => undefined);
+  }
+
+  private static compilePipelines(
+    device: GPUDevice,
+    priority = PipelineCompilationPriority.Normal
+  ): Promise<Pipelines> {
     let pending = cache.get(device);
     if (pending === undefined) {
       const module = device.createShaderModule({ label: "GI MASK continuation", code: GI_MASK_CONTINUATION_WGSL });
       const compile = PipelineCompilationQueue.forDevice(device);
       const run = (entryPoint: string) => compile.run(() => device.createComputePipelineAsync({
-        label: entryPoint, layout: "auto", compute: { module, entryPoint } }), `GI/exact trace ${entryPoint}`);
+        label: entryPoint, layout: "auto", compute: { module, entryPoint } }), `GI/exact trace ${entryPoint}`, priority);
       pending = Promise.all([run("gi_continue_mask"), run("gi_resolve_mask")]);
       cache.set(device, pending);
       void pending.catch(() => { cache.delete(device); });
     }
-    return new GiExactTrace(device, await pending, capacity, accounting);
+    return pending;
+  }
+
+  static async create(device: GPUDevice, capacity: number, accounting?: ResourceAccounting): Promise<GiExactTrace> {
+    if (!Number.isSafeInteger(capacity) || capacity < 1) {
+      throw new RangeError("GI exact trace capacity must be a positive integer");
+    }
+    return new GiExactTrace(device, await GiExactTrace.compilePipelines(device), capacity, accounting);
   }
 
   /** Traces `count` rays of `rays` into `hits` (both indexed from 0). */

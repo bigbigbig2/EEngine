@@ -14,12 +14,14 @@ import { GiDynamicClassifier } from "./GiDynamicClassifier.js";
 import { GiLightGrid } from "./GiLightGrid.js";
 import { GiSceneLease, type GiSceneGeneration } from "./GiSceneLease.js";
 import { GiSceneMaterials } from "./GiSceneMaterials.js";
+import { GiSceneQuery } from "./GiSceneQuery.js";
 import { GiRoughSpecular } from "./GiRoughSpecular.js";
 import { GiScreenProbes } from "./GiScreenProbes.js";
 import { GiSurfaceCache } from "./GiSurfaceCache.js";
 import { GiWorldRadianceCache } from "./GiWorldRadianceCache.js";
 import { GiWorldSdf } from "./GiWorldSdf.js";
-import { giScreenProbeGrid } from "../../shaders/gi/gi_screen_probe.js";
+import { giScreenProbeGrid, giScreenProbeOctSize } from "../../shaders/gi/gi_screen_probe.js";
+import { PipelineCompilationPriority } from "../../gpu/PipelineCompilationQueue.js";
 
 export interface GiRendererFrameInput {
   readonly command: GPUCommandContext;
@@ -279,6 +281,27 @@ export class GiRenderer {
     return remaining > LIGHTING_RESPONSE_FRAMES - LIGHTING_RESPONSE_FAST_FRAMES ? 1 : 2;
   }
 
+  /** Speculatively pre-compiles fixed-function GI pipelines for the active profile and sky
+   * source at Background priority so they fill idle Dawn compiler threads during scene
+   * admission without ever delaying first-frame Normal/Material pipelines. */
+  static prewarmPipelines(
+    device: GPUDevice,
+    options: Readonly<{ profile: GlobalIlluminationSettings["profile"]; physical: boolean }>
+  ): Promise<void> {
+    const octSize = giScreenProbeOctSize(options.profile);
+    const priority = PipelineCompilationPriority.Background;
+    return Promise.all([
+      GiWorldSdf.prewarm(device, priority),
+      GiSurfaceCache.prewarm(device, options.physical, priority),
+      GiWorldRadianceCache.prewarm(device, options.physical, priority),
+      GiScreenProbes.prewarm(device, { octSize, physical: options.physical }, priority),
+      GiRoughSpecular.prewarm(device, options.physical, priority),
+      // Pre-warm the uncached direct-bank trace shader (large scenes like Bistro exceed
+      // the 48 MiB decoded triangle cache budget and select uncached tracing at lease build).
+      GiSceneQuery.prewarm(device, false, false, priority),
+    ]).then(() => undefined);
+  }
+
   /** Synchronous per-View frame binding; never waits for GI preparation. */
   prepareFrame(input: GiRendererFrameInput): GiRendererFrame {
     if (this.failure !== undefined) {
@@ -308,11 +331,12 @@ export class GiRenderer {
     const lightStage = this.lightingResponse(input);
     const response: 0 | 1 | 2 = lightStage !== 0 ? lightStage : worldStreaming ? 1 : 0;
     const override = this.oracleProbeOverride;
+    const physical = input.physical !== null;
     const worldReady =
       this.worldSdf !== null &&
       this.worldSdf.ready &&
       this.surfaceCache !== null &&
-      this.surfaceCache.ready &&
+      this.surfaceCache.isReadyFor(physical) &&
       this.materialsOwner !== null &&
       this.lease?.generation !== null &&
       this.worldSdf.instanceOverflowGenerations === 0;
@@ -325,7 +349,7 @@ export class GiRenderer {
       diffuse = override.diffuse;
       visibility = override.visibility;
       identity = override.identity;
-    } else if (worldReady && this.screenProbes !== null && this.screenProbes.ready) {
+    } else if (worldReady && this.screenProbes !== null && this.screenProbes.isReadyFor(this.settings.profile, physical)) {
       const output = this.screenProbes.prepareView(
         input.view,
         input.width,
@@ -359,6 +383,8 @@ export class GiRenderer {
   private prepareOwners(input: GiRendererFrameInput): void {
     const device = this.graphics.device;
     const accounting = this.graphics.resource_accounting;
+    const initialPhysical = input.physical !== null;
+    const initialOctSize = giScreenProbeOctSize(this.settings.profile);
     this.lease ??= new GiSceneLease(device, this.graphics.gpu_scene, accounting, this.streaming);
     if (this.worldSdf === null && this.worldSdfPending === null) {
       this.worldSdfPending = GiWorldSdf.create(device, accounting).then((owner) => {
@@ -367,25 +393,28 @@ export class GiRenderer {
       }, (error) => { this.failure = error; }).finally(() => { this.worldSdfPending = null; });
     }
     if (this.surfaceCache === null && this.surfaceCachePending === null) {
-      this.surfaceCachePending = GiSurfaceCache.create(device, accounting).then((owner) => {
+      this.surfaceCachePending = GiSurfaceCache.create(device, accounting, initialPhysical).then((owner) => {
         if (this.stopped) { void owner.retire(); return; }
         this.surfaceCache = owner;
       }, (error) => { this.failure = error; }).finally(() => { this.surfaceCachePending = null; });
     }
     if (this.worldRadianceCache === null && this.worldRadianceCachePending === null) {
-      this.worldRadianceCachePending = GiWorldRadianceCache.create(device, accounting).then((owner) => {
+      this.worldRadianceCachePending = GiWorldRadianceCache.create(device, accounting, initialPhysical).then((owner) => {
         if (this.stopped) { void owner.retire(); return; }
         this.worldRadianceCache = owner;
       }, (error) => { this.failure = error; }).finally(() => { this.worldRadianceCachePending = null; });
     }
     if (this.screenProbes === null && this.screenProbesPending === null) {
-      this.screenProbesPending = GiScreenProbes.create(device, accounting).then((owner) => {
+      this.screenProbesPending = GiScreenProbes.create(device, accounting, {
+        octSize: initialOctSize,
+        physical: initialPhysical,
+      }).then((owner) => {
         if (this.stopped) { void owner.retire(); return; }
         this.screenProbes = owner;
       }, (error) => { this.failure = error; }).finally(() => { this.screenProbesPending = null; });
     }
     if (this.roughSpecular === null && this.roughSpecularPending === null) {
-      this.roughSpecularPending = GiRoughSpecular.create(device, accounting).then((owner) => {
+      this.roughSpecularPending = GiRoughSpecular.create(device, accounting, initialPhysical).then((owner) => {
         if (this.stopped) { void owner.retire(); return; }
         this.roughSpecular = owner;
       }, (error) => { this.failure = error; }).finally(() => { this.roughSpecularPending = null; });

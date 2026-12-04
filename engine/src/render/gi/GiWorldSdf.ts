@@ -1,5 +1,5 @@
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
-import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
+import { PipelineCompilationPriority, PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import type { VirtualGeometryResidency } from "../../gpu/VirtualGeometryResidency.js";
 import {
@@ -118,13 +118,16 @@ interface Pipelines {
 }
 const pipelines = new WeakMap<GPUDevice, Promise<Pipelines>>();
 
-async function compile(device: GPUDevice): Promise<Pipelines> {
+async function compile(
+  device: GPUDevice,
+  priority = PipelineCompilationPriority.Normal
+): Promise<Pipelines> {
   let pending = pipelines.get(device);
   if (pending === undefined) {
     const module = device.createShaderModule({ label: "GI world SDF compose", code: giWorldSdfComposeWgsl() });
     const compileQueue = PipelineCompilationQueue.forDevice(device);
     pending = compileQueue.run(() => device.createComputePipelineAsync({ label: "GI world SDF compose", layout: "auto",
-      compute: { module, entryPoint: "gi_world_sdf_compose" } }), "GI/world SDF compose").then((compose) => ({ compose }));
+      compute: { module, entryPoint: "gi_world_sdf_compose" } }), "GI/world SDF compose", priority).then((compose) => ({ compose }));
     pipelines.set(device, pending);
     void pending.catch(() => { pipelines.delete(device); });
   }
@@ -221,6 +224,13 @@ export class GiWorldSdf {
     this.coarseTableLocal = new Uint32Array(GI_WORLD_SDF_TABLE_SLOTS).fill(GI_WORLD_SDF_PAGE_UNKNOWN);
     device.queue.writeBuffer(this.fineTable, 0, this.fineTableLocal);
     device.queue.writeBuffer(this.coarseTable, 0, this.coarseTableLocal);
+  }
+
+  static prewarm(
+    device: GPUDevice,
+    priority = PipelineCompilationPriority.Background
+  ): Promise<void> {
+    return compile(device, priority).then(() => undefined);
   }
 
   static async create(device: GPUDevice, accounting?: ResourceAccounting): Promise<GiWorldSdf> {

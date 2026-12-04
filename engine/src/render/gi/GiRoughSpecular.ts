@@ -1,4 +1,4 @@
-import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
+import { PipelineCompilationPriority, PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import type { PhysicalEnvironmentView } from "../environment/PhysicalEnvironmentRuntime.js";
 import type { GlobalIlluminationProfile } from "./GlobalIlluminationSettings.js";
@@ -19,15 +19,14 @@ import {
   giRoughSpecularTraceWgsl,
 } from "../../shaders/gi/gi_rough_specular.js";
 
-interface RoughSpecPipelines {
+interface RoughSpecCorePipelines {
   readonly classify: GPUComputePipeline;
   readonly prepare: GPUComputePipeline;
-  readonly traceNonPhysical: GPUComputePipeline;
-  readonly tracePhysical: GPUComputePipeline;
   readonly applySh: GPUComputePipeline;
 }
 
-const pipelineCache = new WeakMap<GPUDevice, Promise<RoughSpecPipelines>>();
+const corePipelineCache = new WeakMap<GPUDevice, Promise<RoughSpecCorePipelines>>();
+const tracePipelineCache = new WeakMap<GPUDevice, Map<boolean, Promise<GPUComputePipeline>>>();
 const dummyEnvCache = new WeakMap<GPUDevice, GPUTextureView>();
 
 function dummyEnv(device: GPUDevice): GPUTextureView {
@@ -45,36 +44,66 @@ function dummyEnv(device: GPUDevice): GPUTextureView {
   return view;
 }
 
-async function compilePipelines(device: GPUDevice): Promise<RoughSpecPipelines> {
-  let pending = pipelineCache.get(device);
+function compileCompute(
+  device: GPUDevice,
+  label: string,
+  code: string,
+  entryPoint: string,
+  priority: PipelineCompilationPriority
+): Promise<GPUComputePipeline> {
+  const queue = PipelineCompilationQueue.forDevice(device);
+  return queue.run(
+    () =>
+      device.createComputePipelineAsync({
+        label,
+        layout: "auto",
+        compute: { module: device.createShaderModule({ label, code }), entryPoint },
+      }),
+    label,
+    priority
+  );
+}
+
+function compileCorePipelines(
+  device: GPUDevice,
+  priority = PipelineCompilationPriority.Normal
+): Promise<RoughSpecCorePipelines> {
+  let pending = corePipelineCache.get(device);
   if (pending === undefined) {
-    const queue = PipelineCompilationQueue.forDevice(device);
-    const make = (label: string, code: string, entryPoint: string) =>
-      queue.run(
-        () =>
-          device.createComputePipelineAsync({
-            label,
-            layout: "auto",
-            compute: { module: device.createShaderModule({ label, code }), entryPoint },
-          }),
-        label
-      );
     pending = Promise.all([
-      make("GI/rough specular classify", giRoughSpecularClassifyWgsl(), "gi_rough_spec_classify"),
-      make("GI/rough specular prepare", giRoughSpecularPrepareWgsl(), "gi_rough_spec_prepare"),
-      make("GI/rough specular trace (authored)", giRoughSpecularTraceWgsl(false), "gi_rough_spec_trace"),
-      make("GI/rough specular trace (physical)", giRoughSpecularTraceWgsl(true), "gi_rough_spec_trace"),
-      make("GI/rough specular apply SH", giRoughSpecularApplyShWgsl(), "gi_rough_spec_apply_sh"),
-    ]).then(([classify, prepare, traceNonPhysical, tracePhysical, applySh]) => ({
+      compileCompute(device, "GI/rough specular classify", giRoughSpecularClassifyWgsl(), "gi_rough_spec_classify", priority),
+      compileCompute(device, "GI/rough specular prepare", giRoughSpecularPrepareWgsl(), "gi_rough_spec_prepare", priority),
+      compileCompute(device, "GI/rough specular apply SH", giRoughSpecularApplyShWgsl(), "gi_rough_spec_apply_sh", priority),
+    ]).then(([classify, prepare, applySh]) => ({
       classify,
       prepare,
-      traceNonPhysical,
-      tracePhysical,
       applySh,
     }));
-    pipelineCache.set(device, pending);
+    corePipelineCache.set(device, pending);
     void pending.catch(() => {
-      pipelineCache.delete(device);
+      corePipelineCache.delete(device);
+    });
+  }
+  return pending;
+}
+
+function compileTracePipeline(
+  device: GPUDevice,
+  physical: boolean,
+  priority = PipelineCompilationPriority.Normal
+): Promise<GPUComputePipeline> {
+  let byPhysical = tracePipelineCache.get(device);
+  if (byPhysical === undefined) {
+    byPhysical = new Map();
+    tracePipelineCache.set(device, byPhysical);
+  }
+  let pending = byPhysical.get(physical);
+  if (pending === undefined) {
+    const label = physical ? "GI/rough specular trace (physical)" : "GI/rough specular trace (authored)";
+    pending = compileCompute(device, label, giRoughSpecularTraceWgsl(physical), "gi_rough_spec_trace", priority);
+    byPhysical.set(physical, pending);
+    void pending.catch(() => {
+      byPhysical!.delete(physical);
     });
   }
   return pending;
@@ -115,8 +144,10 @@ export class GiRoughSpecular {
   private readonly shQueue: GPUBuffer;
   private readonly counters: GPUBuffer;
   private readonly indirectArgs: GPUBuffer;
-  private pipelines: RoughSpecPipelines | null = null;
-  private pipelinesPending: Promise<void> | null = null;
+  private pipelines: RoughSpecCorePipelines | null = null;
+  private readonly tracePipelines = new Map<boolean, GPUComputePipeline>();
+  private readonly pendingVariants = new Set<boolean>();
+  private readonly pendingJobs = new Set<Promise<void>>();
   private stopped = false;
   private uniformSlot = 0;
   dispatches = 0;
@@ -151,24 +182,64 @@ export class GiRoughSpecular {
     );
   }
 
-  static async create(device: GPUDevice, accounting?: ResourceAccounting): Promise<GiRoughSpecular> {
+  static prewarm(
+    device: GPUDevice,
+    physical: boolean,
+    priority = PipelineCompilationPriority.Background
+  ): Promise<void> {
+    return Promise.all([
+      compileCorePipelines(device, priority),
+      compileTracePipeline(device, physical, priority),
+    ]).then(() => undefined);
+  }
+
+  static async create(
+    device: GPUDevice,
+    accounting?: ResourceAccounting,
+    initialPhysical?: boolean
+  ): Promise<GiRoughSpecular> {
     const owner = new GiRoughSpecular(device, accounting);
-    owner.pipelinesPending = compilePipelines(device)
-      .then(
-        (compiled) => {
-          if (owner.stopped) return;
-          owner.pipelines = compiled;
-        },
-        () => undefined
-      )
-      .finally(() => {
-        owner.pipelinesPending = null;
-      });
+    owner.trackJob(
+      compileCorePipelines(device).then((compiled) => {
+        if (owner.stopped) return;
+        owner.pipelines = compiled;
+      })
+    );
+    if (initialPhysical !== undefined) {
+      owner.ensureTraceVariant(initialPhysical);
+    } else {
+      owner.ensureTraceVariant(false);
+      owner.ensureTraceVariant(true);
+    }
     return owner;
   }
 
+  private trackJob(job: Promise<void>): void {
+    const tracked = job.catch(() => undefined).finally(() => {
+      this.pendingJobs.delete(tracked);
+    });
+    this.pendingJobs.add(tracked);
+  }
+
+  private ensureTraceVariant(physical: boolean): void {
+    if (this.stopped || this.tracePipelines.has(physical) || this.pendingVariants.has(physical)) {
+      return;
+    }
+    this.pendingVariants.add(physical);
+    this.trackJob(
+      compileTracePipeline(this.device, physical)
+        .then((compiled) => {
+          if (this.stopped) return;
+          this.tracePipelines.set(physical, compiled);
+        })
+        .finally(() => {
+          this.pendingVariants.delete(physical);
+        })
+    );
+  }
+
   get ready(): boolean {
-    return !this.stopped && this.pipelines !== null;
+    return !this.stopped && this.pipelines !== null && this.tracePipelines.size > 0;
   }
 
   get byteLength(): number {
@@ -184,7 +255,10 @@ export class GiRoughSpecular {
 
   encode(encoder: GPUCommandEncoder, input: GiRoughSpecularEncodeInput): void {
     const pipes = this.pipelines;
-    if (this.stopped || pipes === null) return;
+    const physical = input.physical !== null;
+    const tracePipe = this.tracePipelines.get(physical);
+    if (tracePipe === undefined) this.ensureTraceVariant(physical);
+    if (this.stopped || pipes === null || tracePipe === undefined) return;
     if (!input.worldSdf.ready || !input.surfaceCache.ready) return;
 
     const maxRays =
@@ -265,8 +339,6 @@ export class GiRoughSpecular {
 
     // Pass 3: Tier 2 Compact Indirect World SDF Trace + Surface Cache Lookup
     {
-      const physical = input.physical !== null;
-      const tracePipe = physical ? pipes.tracePhysical : pipes.traceNonPhysical;
       const sdfRes = input.worldSdf.tracingResources;
       const cacheRes = input.surfaceCache.lookupResources;
       const g0 = this.device.createBindGroup({
@@ -354,7 +426,7 @@ export class GiRoughSpecular {
   async retire(): Promise<void> {
     if (this.stopped) return;
     this.stopped = true;
-    if (this.pipelinesPending !== null) await this.pipelinesPending.catch(() => undefined);
+    if (this.pendingJobs.size > 0) await Promise.all([...this.pendingJobs]).catch(() => undefined);
     this.paramsUniform.destroy();
     this.limitsUniform.destroy();
     this.traceQueue.destroy();

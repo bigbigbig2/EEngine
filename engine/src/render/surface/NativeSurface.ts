@@ -210,25 +210,33 @@ export class NativeSurface {
   get ready(): Promise<void> {
     return this.tiles.ready;
   }
-  async preparePipelines(background: boolean, publication?: GpuNativeMaterialPublication): Promise<void> {
+  async preparePipelines(
+    background: boolean,
+    publication?: GpuNativeMaterialPublication,
+    bendSss = false
+  ): Promise<void> {
+    const jobs: Promise<unknown>[] = [];
     if (background) {
-      await this.ready;
+      jobs.push(this.ready);
     }
     if (publication) {
-      await this.prepareDirectionalPipelines(publication);
+      jobs.push(this.prepareDirectionalPipelines(publication, bendSss));
     }
+    await Promise.all(jobs);
   }
-  private async prepareDirectionalPipelines(publication: GpuNativeMaterialPublication): Promise<void> {
+  private async prepareDirectionalPipelines(
+    publication: GpuNativeMaterialPublication,
+    bendSss = false
+  ): Promise<void> {
     const windEnabled = publication.rasterClasses.some((rc) => rc.wind === true);
+    const jobs: Promise<unknown>[] = [];
     for (const profile of publication.opaqueDirectionalProfiles) {
-      await this.directional.prepare(profile.filter, profile.clouds, false);
-      if (windEnabled) {
-        await this.directional.prepare(profile.filter, profile.clouds, true);
-      }
+      jobs.push(this.directional.prepare(profile.filter, profile.clouds, windEnabled, bendSss));
     }
     for (const profile of publication.deferredLightingProfiles) {
-      await this.deferredLighting.prepare(profile);
+      jobs.push(this.deferredLighting.prepare(profile));
     }
+    await Promise.all(jobs);
   }
   private neutralEntries: readonly GPUBindGroupEntry[] | null = null;
   private neutralEnvironmentEntries: readonly GPUBindGroupEntry[] | null = null;

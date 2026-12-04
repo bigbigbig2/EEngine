@@ -1,5 +1,5 @@
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
-import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
+import { PipelineCompilationPriority, PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import type { ResourceAccounting } from "../../gpu/ResourceAccounting.js";
 import type { GeometryQueryGeometryLease } from "../../gpu/VirtualGeometryResidency.js";
 import { GI_BUILD_TRIANGLES_WGSL, GI_CACHED_TRIANGLE_BYTES, GI_LBVH_MORTON_WGSL, GI_LBVH_RADIX_HISTOGRAM_WGSL,
@@ -37,11 +37,104 @@ interface LbvhPipelines {
   readonly writeLeaves: GPUComputePipeline;
   readonly refitLevel: GPUComputePipeline;
 }
-type QueryPipelines = readonly [GPUComputePipeline, GPUComputePipeline, GPUComputePipeline, LbvhPipelines];
+type BaseQueryPipelines = readonly [GPUComputePipeline, GPUComputePipeline, LbvhPipelines];
 type CachePipelines = readonly [GPUComputePipeline, GPUComputePipeline];
 /** Index 0: binary mesh trees; index 1: BVH4 mesh trees (validation-side wide-BVH comparison). */
-const pipelines = [new WeakMap<GPUDevice, Promise<QueryPipelines>>(), new WeakMap<GPUDevice, Promise<QueryPipelines>>()] as const;
+const basePipelines = [new WeakMap<GPUDevice, Promise<BaseQueryPipelines>>(), new WeakMap<GPUDevice, Promise<BaseQueryPipelines>>()] as const;
+const uncachedTracePipelines = [new WeakMap<GPUDevice, Promise<GPUComputePipeline>>(), new WeakMap<GPUDevice, Promise<GPUComputePipeline>>()] as const;
 const cachePipelines = [new WeakMap<GPUDevice, Promise<CachePipelines>>(), new WeakMap<GPUDevice, Promise<CachePipelines>>()] as const;
+
+function compileBasePipelines(
+  device: GPUDevice,
+  wide: boolean,
+  priority = PipelineCompilationPriority.Normal
+): Promise<BaseQueryPipelines> {
+  const variant = wide ? 1 : 0;
+  let pending = basePipelines[variant].get(device);
+  if (pending === undefined) {
+    const compile = PipelineCompilationQueue.forDevice(device);
+    const run = (descriptor: GPUComputePipelineDescriptor) =>
+      compile.run(() => device.createComputePipelineAsync(descriptor), descriptor.label, priority);
+    pending = Promise.all([
+      run({
+        label: "GI instance index", layout: "auto",
+        compute: { module: device.createShaderModule({ code: GI_SCENE_TOP_LEVEL_WGSL }), entryPoint: "gi_build_top" },
+      }),
+      run({
+        label: "GI leaf index refit", layout: "auto",
+        compute: { module: device.createShaderModule({ code: giSceneRefitWgsl(wide) }), entryPoint: "gi_refit_leaves" },
+      }),
+      Promise.all([
+        run({ label: "GI LBVH morton", layout: "auto", compute: { module: device.createShaderModule({ code: GI_LBVH_MORTON_WGSL }), entryPoint: "gi_lbvh_morton" } }),
+        run({ label: "GI LBVH hist", layout: "auto", compute: { module: device.createShaderModule({ code: GI_LBVH_RADIX_HISTOGRAM_WGSL }), entryPoint: "gi_lbvh_radix_histogram" } }),
+        run({ label: "GI LBVH prefix", layout: "auto", compute: { module: device.createShaderModule({ code: GI_LBVH_RADIX_PREFIX_WGSL }), entryPoint: "gi_lbvh_radix_prefix" } }),
+        run({ label: "GI LBVH scatter", layout: "auto", compute: { module: device.createShaderModule({ code: GI_LBVH_RADIX_SCATTER_WGSL }), entryPoint: "gi_lbvh_radix_scatter" } }),
+        run({ label: "GI LBVH leaves", layout: "auto", compute: { module: device.createShaderModule({ code: GI_LBVH_WRITE_LEAVES_WGSL }), entryPoint: "gi_lbvh_write_leaves" } }),
+        run({ label: "GI LBVH refit", layout: "auto", compute: { module: device.createShaderModule({ code: GI_LBVH_REFIT_LEVEL_WGSL }), entryPoint: "gi_lbvh_refit_level" } }),
+      ]).then(([morton, histogram, prefix, scatter, writeLeaves, refitLevel]): LbvhPipelines => ({
+        morton, histogram, prefix, scatter, writeLeaves, refitLevel
+      })),
+    ]);
+    basePipelines[variant].set(device, pending);
+    void pending.catch(() => { basePipelines[variant].delete(device); });
+  }
+  return pending;
+}
+
+function compileUncachedTracePipeline(
+  device: GPUDevice,
+  wide: boolean,
+  priority = PipelineCompilationPriority.Normal
+): Promise<GPUComputePipeline> {
+  const variant = wide ? 1 : 0;
+  let pending = uncachedTracePipelines[variant].get(device);
+  if (pending === undefined) {
+    const compile = PipelineCompilationQueue.forDevice(device);
+    pending = compile.run(
+      () => device.createComputePipelineAsync({
+        label: "GI scene query",
+        layout: "auto",
+        compute: { module: device.createShaderModule({ label: "GI scene query", code: giSceneQueryWgsl(false, wide) }), entryPoint: "gi_scene_trace" },
+      }),
+      "GI scene query",
+      priority
+    );
+    uncachedTracePipelines[variant].set(device, pending);
+    void pending.catch(() => { uncachedTracePipelines[variant].delete(device); });
+  }
+  return pending;
+}
+
+function compileCachePipelines(
+  device: GPUDevice,
+  wide: boolean,
+  priority = PipelineCompilationPriority.Normal
+): Promise<CachePipelines> {
+  const variant = wide ? 1 : 0;
+  let pending = cachePipelines[variant].get(device);
+  if (pending === undefined) {
+    const compile = PipelineCompilationQueue.forDevice(device);
+    const run = (descriptor: GPUComputePipelineDescriptor) =>
+      compile.run(() => device.createComputePipelineAsync(descriptor), descriptor.label, priority);
+    pending = Promise.all([
+      run({
+        label: "GI decode exact leaf positions", layout: "auto",
+        compute: { module: device.createShaderModule({ code: GI_BUILD_TRIANGLES_WGSL }), entryPoint: "gi_build_triangles" },
+      }),
+      run({
+        label: "GI cached triangle query", layout: "auto",
+        compute: { module: device.createShaderModule({ code: giSceneQueryWgsl(true, wide) }), entryPoint: "gi_scene_trace" },
+      }),
+    ]);
+    cachePipelines[variant].set(device, pending);
+    void pending.catch(() => { cachePipelines[variant].delete(device); });
+  }
+  return pending;
+}
+
+function alignedAllocBytes(bytes: number): number {
+  return Math.max(16, Math.ceil(bytes / 4) * 4);
+}
 
 export class GiSceneQuery extends GiGpuOwner {
   private readonly directories: GPUBuffer;
@@ -72,7 +165,7 @@ export class GiSceneQuery extends GiGpuOwner {
 
   private constructor(
     device: GPUDevice,
-    private readonly pipeline: GPUComputePipeline,
+    private readonly pipeline: GPUComputePipeline | undefined,
     private readonly buildTop: GPUComputePipeline,
     private readonly refit: GPUComputePipeline,
     private readonly lbvh: LbvhPipelines,
@@ -83,10 +176,11 @@ export class GiSceneQuery extends GiGpuOwner {
     accounting?: ResourceAccounting,
     private readonly cached?: CachePipelines,
     readonly wide = false,
-    readonly domain?: GiSceneQueryDomain
+    readonly domain?: GiSceneQueryDomain,
+    precomputedIndex?: ReturnType<typeof giSceneIndex>
   ) {
     super(device, "GI/query candidate", maximumBytes, accounting);
-    this.index = giSceneIndex(leases, maximumBytes, distance?.offsets, wide);
+    this.index = precomputedIndex ?? giSceneIndex(leases, maximumBytes, distance?.offsets, wide);
     try {
       const storage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
       const maximumBinding = device.limits.maxStorageBufferBindingSize;
@@ -149,7 +243,7 @@ export class GiSceneQuery extends GiGpuOwner {
       const canCache =
         cached !== undefined &&
         cacheBytes <= maximumBinding &&
-        this.byteLength + cacheBytes + buildUniformBytes <= maximumBytes;
+        this.byteLength + alignedAllocBytes(cacheBytes) + buildUniformBytes <= maximumBytes;
       this.triangleCache = canCache ? this.allocate("exact leaf positions", cacheBytes, GPUBufferUsage.STORAGE) : null;
       this.triangleBuild = !canCache ? [] : activeCopies.map((copy) => {
         const uniform = this.allocate("triangle build segment", 16, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
@@ -169,66 +263,65 @@ export class GiSceneQuery extends GiGpuOwner {
     }
   }
 
+  static prewarm(
+    device: GPUDevice,
+    cacheTriangles = true,
+    wide = false,
+    priority = PipelineCompilationPriority.Background
+  ): Promise<void> {
+    if (device.limits.maxStorageBuffersPerShaderStage < 14) {
+      return Promise.resolve();
+    }
+    const useCache = cacheTriangles && device.limits.maxStorageBuffersPerShaderStage >= 15;
+    return Promise.all([
+      compileBasePipelines(device, wide, priority),
+      useCache
+        ? compileCachePipelines(device, wide, priority)
+        : compileUncachedTracePipeline(device, wide, priority),
+    ]).then(() => undefined);
+  }
+
   static async create(device: GPUDevice, source: GiSceneQuerySource, leases: readonly GeometryQueryGeometryLease[],
     maximumBytes: number, distance?: GiSceneQueryDistance, accounting?: ResourceAccounting, cacheTriangles = true,
     wide = false, domain?: GiSceneQueryDomain): Promise<GiSceneQuery> {
-    const variant = wide ? 1 : 0;
     const banks = leases[0]?.banks;
     if (device.limits.maxStorageBuffersPerShaderStage < 14 || banks?.length !== 4 ||
       leases.some((lease) => !lease.valid || lease.banks.some((bank, index) => bank !== banks[index]))) {
       throw new Error("GI scene query requires four shared retained banks and 14 storage bindings");
     }
-    let pending = pipelines[variant].get(device);
-    if (pending === undefined) {
-      const compile = PipelineCompilationQueue.forDevice(device);
-      const run = (descriptor: GPUComputePipelineDescriptor) => compile.run(() => device.createComputePipelineAsync(descriptor), descriptor.label);
-      pending = Promise.all([
-        run({
-          label: "GI scene query",
-          layout: "auto",
-          compute: { module: device.createShaderModule({ label: "GI scene query", code: giSceneQueryWgsl(false, wide) }), entryPoint: "gi_scene_trace" },
-        }),
-        run({
-          label: "GI instance index", layout: "auto",
-          compute: { module: device.createShaderModule({ code: GI_SCENE_TOP_LEVEL_WGSL }), entryPoint: "gi_build_top" },
-        }),
-        run({
-          label: "GI leaf index refit", layout: "auto",
-          compute: { module: device.createShaderModule({ code: giSceneRefitWgsl(wide) }), entryPoint: "gi_refit_leaves" },
-        }),
-        Promise.all([
-          run({ label: "GI LBVH morton", layout: "auto", compute: { module: device.createShaderModule({ code: GI_LBVH_MORTON_WGSL }), entryPoint: "gi_lbvh_morton" } }),
-          run({ label: "GI LBVH hist", layout: "auto", compute: { module: device.createShaderModule({ code: GI_LBVH_RADIX_HISTOGRAM_WGSL }), entryPoint: "gi_lbvh_radix_histogram" } }),
-          run({ label: "GI LBVH prefix", layout: "auto", compute: { module: device.createShaderModule({ code: GI_LBVH_RADIX_PREFIX_WGSL }), entryPoint: "gi_lbvh_radix_prefix" } }),
-          run({ label: "GI LBVH scatter", layout: "auto", compute: { module: device.createShaderModule({ code: GI_LBVH_RADIX_SCATTER_WGSL }), entryPoint: "gi_lbvh_radix_scatter" } }),
-          run({ label: "GI LBVH leaves", layout: "auto", compute: { module: device.createShaderModule({ code: GI_LBVH_WRITE_LEAVES_WGSL }), entryPoint: "gi_lbvh_write_leaves" } }),
-          run({ label: "GI LBVH refit", layout: "auto", compute: { module: device.createShaderModule({ code: GI_LBVH_REFIT_LEVEL_WGSL }), entryPoint: "gi_lbvh_refit_level" } }),
-        ]).then(([morton, histogram, prefix, scatter, writeLeaves, refitLevel]): LbvhPipelines => ({
-          morton, histogram, prefix, scatter, writeLeaves, refitLevel
-        })),
-      ]);
-      pipelines[variant].set(device, pending);
-      void pending.catch(() => { pipelines[variant].delete(device); });
-    }
-    const [trace, top, refit, lbvh] = await pending;
-    let cached = cacheTriangles ? cachePipelines[variant].get(device) : undefined;
     if (cacheTriangles && device.limits.maxStorageBuffersPerShaderStage < 15) {
       throw new RangeError("GI exact triangle cache requires 15 storage bindings");
     }
-    if (cacheTriangles && cached === undefined) {
-      const compile = PipelineCompilationQueue.forDevice(device);
-      const run = (descriptor: GPUComputePipelineDescriptor) => compile.run(() => device.createComputePipelineAsync(descriptor), descriptor.label);
-      cached = Promise.all([run({
-        label: "GI decode exact leaf positions", layout: "auto",
-        compute: { module: device.createShaderModule({ code: GI_BUILD_TRIANGLES_WGSL }), entryPoint: "gi_build_triangles" },
-      }), run({
-        label: "GI cached triangle query", layout: "auto",
-        compute: { module: device.createShaderModule({ code: giSceneQueryWgsl(true, wide) }), entryPoint: "gi_scene_trace" },
-      })]);
-      cachePipelines[variant].set(device, cached);
-      void cached.catch(() => { cachePipelines[variant].delete(device); });
+    const index = giSceneIndex(leases, maximumBytes, distance?.offsets, wide);
+    const leafCount = 2 ** Math.ceil(Math.log2(Math.max(1, Math.min(GI_SCENE_INSTANCE_LIMIT, source.count))));
+    let baseBytes =
+      alignedAllocBytes(index.directoryBytes) +
+      alignedAllocBytes(index.nodeWords.byteLength) +
+      alignedAllocBytes(index.order.byteLength) +
+      alignedAllocBytes((1 + index.copies.length * 3) * 4) +
+      alignedAllocBytes(index.assetWords.byteLength) +
+      16 + // limits
+      32 + // domainBuffer
+      16 + // empty
+      alignedAllocBytes(leafCount * 64); // top
+    if (leafCount > GI_SCENE_FAST_TOP_LIMIT) {
+      const groupCount = Math.ceil(leafCount / 256);
+      baseBytes += 4 * alignedAllocBytes(leafCount * 4) + alignedAllocBytes(256 * groupCount * 4) + 4 * 16;
+      for (let first = leafCount >> 1; first > 0; first >>= 1) baseBytes += 16;
     }
-    return new GiSceneQuery(device, trace, top, refit, lbvh, source, leases, maximumBytes, distance, accounting, await cached, wide, domain);
+    const cacheBytes = index.primitives * GI_CACHED_TRIANGLE_BYTES;
+    const activeCopyCount = index.copies.reduce((n, copy) => n + (copy.rows > 0 ? 1 : 0), 0);
+    const maximumBinding = device.limits.maxStorageBufferBindingSize;
+    const willUseCache =
+      cacheTriangles &&
+      cacheBytes <= maximumBinding &&
+      baseBytes + alignedAllocBytes(cacheBytes) + activeCopyCount * 16 <= maximumBytes;
+    const [[top, refit, lbvh], trace, cached] = await Promise.all([
+      compileBasePipelines(device, wide),
+      willUseCache ? Promise.resolve(undefined) : compileUncachedTracePipeline(device, wide),
+      willUseCache ? compileCachePipelines(device, wide) : Promise.resolve(undefined),
+    ]);
+    return new GiSceneQuery(device, trace, top, refit, lbvh, source, leases, maximumBytes, distance, accounting, cached, wide, domain, index);
   }
 
   /** Instance records, transforms and world bounds this query traces (read-only; the World SDF
@@ -382,7 +475,7 @@ export class GiSceneQuery extends GiGpuOwner {
     this.ensureTopLevelBuilt(command);
     const buffers = [...this.leases[0]!.banks, this.directories, this.nodes, this.assets,
       this.source.sourceSnapshot, this.source.records, this.top];
-    const pipeline = useCache ? this.cached![1] : this.pipeline;
+    const pipeline = useCache ? this.cached![1] : this.pipeline!;
     const group = this.device.createBindGroup({
       layout: pipeline.getBindGroupLayout(0),
       entries: [

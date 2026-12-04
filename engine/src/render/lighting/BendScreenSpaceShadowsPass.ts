@@ -1,4 +1,5 @@
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
+import { PipelineCompilationPriority, PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import {
   BEND_SSS_LOCAL_FADE_OUT_SAMPLES,
@@ -167,6 +168,7 @@ export class BendScreenSpaceShadowsPass {
   private pipeline?: GPUComputePipeline;
   private localPipeline?: GPUComputePipeline;
   private downsamplePipeline?: GPUComputePipeline;
+  private preparePending: Promise<void> | null = null;
   private uniformBuffer?: GPUBuffer;
   private uniformHandle?: ResourceHandle;
   private halfDepthTexture?: GPUTexture;
@@ -186,12 +188,12 @@ export class BendScreenSpaceShadowsPass {
     this.outputFormat = device.features.has("texture-formats-tier1") ? "r8unorm" : "r32float";
   }
 
-  private ensurePipeline(): void {
-    if (this.pipeline) {
-      return;
-    }
+  private ensureLayoutsAndBuffers(): void {
     if (this.destroyed) {
       throw new Error("BendScreenSpaceShadowsPass is destroyed");
+    }
+    if (this.layout !== undefined) {
+      return;
     }
     this.layout = this.device.createBindGroupLayout({
       label: "BendSSS/layout",
@@ -248,38 +250,6 @@ export class BendScreenSpaceShadowsPass {
         }
       ]
     });
-    const module = this.device.createShaderModule({
-      label: `BendSSS/compute-${this.outputFormat}`,
-      code: bendSssComputeWgsl(this.outputFormat)
-    });
-    this.pipeline = this.device.createComputePipeline({
-      label: `BendSSS/pipeline-${this.outputFormat}`,
-      layout: this.device.createPipelineLayout({ bindGroupLayouts: [this.layout] }),
-      compute: { module, entryPoint: "main" }
-    });
-    const localModule = this.device.createShaderModule({
-      label: `BendSSS/local-compute-${this.outputFormat}`,
-      code: bendSssComputeWgsl(
-        this.outputFormat,
-        BEND_SSS_LOCAL_SAMPLE_COUNT,
-        BEND_SSS_LOCAL_FADE_OUT_SAMPLES,
-        "r32float"
-      )
-    });
-    this.localPipeline = this.device.createComputePipeline({
-      label: `BendSSS/local-pipeline-${this.outputFormat}`,
-      layout: this.device.createPipelineLayout({ bindGroupLayouts: [this.localLayout] }),
-      compute: { module: localModule, entryPoint: "main" }
-    });
-    const downsampleModule = this.device.createShaderModule({
-      label: "BendSSS/half-depth-downsample",
-      code: bendSssHalfDepthDownsampleWgsl()
-    });
-    this.downsamplePipeline = this.device.createComputePipeline({
-      label: "BendSSS/half-depth-pipeline",
-      layout: this.device.createPipelineLayout({ bindGroupLayouts: [this.downsampleLayout] }),
-      compute: { module: downsampleModule, entryPoint: "main" }
-    });
     const bufferBytes = UNIFORM_SLOTS_TOTAL * BEND_SSS_UNIFORM_STRIDE;
     this.uniformBuffer = this.device.createBuffer({
       label: "BendSSS/dispatchUniforms",
@@ -296,6 +266,126 @@ export class BendScreenSpaceShadowsPass {
       },
       this.uniformBuffer
     );
+  }
+
+  preparePipelines(priority = PipelineCompilationPriority.Normal): Promise<void> {
+    if (this.destroyed) {
+      return Promise.resolve();
+    }
+    if (this.pipeline && this.localPipeline && this.downsamplePipeline) {
+      return Promise.resolve();
+    }
+    if (this.preparePending !== null) {
+      return this.preparePending;
+    }
+    this.ensureLayoutsAndBuffers();
+    const compileQueue = PipelineCompilationQueue.forDevice(this.device);
+    const module = this.device.createShaderModule({
+      label: `BendSSS/compute-${this.outputFormat}`,
+      code: bendSssComputeWgsl(this.outputFormat)
+    });
+    const localModule = this.device.createShaderModule({
+      label: `BendSSS/local-compute-${this.outputFormat}`,
+      code: bendSssComputeWgsl(
+        this.outputFormat,
+        BEND_SSS_LOCAL_SAMPLE_COUNT,
+        BEND_SSS_LOCAL_FADE_OUT_SAMPLES,
+        "r32float"
+      )
+    });
+    const downsampleModule = this.device.createShaderModule({
+      label: "BendSSS/half-depth-downsample",
+      code: bendSssHalfDepthDownsampleWgsl()
+    });
+    const job = Promise.all([
+      compileQueue.run(
+        () =>
+          this.device.createComputePipelineAsync({
+            label: `BendSSS/pipeline-${this.outputFormat}`,
+            layout: this.device.createPipelineLayout({ bindGroupLayouts: [this.layout!] }),
+            compute: { module, entryPoint: "main" }
+          }),
+        `BendSSS/pipeline-${this.outputFormat}`,
+        priority
+      ),
+      compileQueue.run(
+        () =>
+          this.device.createComputePipelineAsync({
+            label: `BendSSS/local-pipeline-${this.outputFormat}`,
+            layout: this.device.createPipelineLayout({ bindGroupLayouts: [this.localLayout!] }),
+            compute: { module: localModule, entryPoint: "main" }
+          }),
+        `BendSSS/local-pipeline-${this.outputFormat}`,
+        priority
+      ),
+      compileQueue.run(
+        () =>
+          this.device.createComputePipelineAsync({
+            label: "BendSSS/half-depth-pipeline",
+            layout: this.device.createPipelineLayout({ bindGroupLayouts: [this.downsampleLayout!] }),
+            compute: { module: downsampleModule, entryPoint: "main" }
+          }),
+        "BendSSS/half-depth-pipeline",
+        priority
+      )
+    ]).then(([pipeline, localPipeline, downsamplePipeline]) => {
+      if (this.destroyed) return;
+      this.pipeline ??= pipeline;
+      this.localPipeline ??= localPipeline;
+      this.downsamplePipeline ??= downsamplePipeline;
+    });
+    this.preparePending = job;
+    void job.catch(() => {
+      if (this.preparePending === job) {
+        this.preparePending = null;
+      }
+    });
+    return job;
+  }
+
+  private ensurePipeline(): void {
+    if (this.pipeline && this.localPipeline && this.downsamplePipeline) {
+      return;
+    }
+    this.ensureLayoutsAndBuffers();
+    if (!this.pipeline) {
+      const module = this.device.createShaderModule({
+        label: `BendSSS/compute-${this.outputFormat}`,
+        code: bendSssComputeWgsl(this.outputFormat)
+      });
+      this.pipeline = this.device.createComputePipeline({
+        label: `BendSSS/pipeline-${this.outputFormat}`,
+        layout: this.device.createPipelineLayout({ bindGroupLayouts: [this.layout!] }),
+        compute: { module, entryPoint: "main" }
+      });
+    }
+    if (!this.localPipeline) {
+      const localModule = this.device.createShaderModule({
+        label: `BendSSS/local-compute-${this.outputFormat}`,
+        code: bendSssComputeWgsl(
+          this.outputFormat,
+          BEND_SSS_LOCAL_SAMPLE_COUNT,
+          BEND_SSS_LOCAL_FADE_OUT_SAMPLES,
+          "r32float"
+        )
+      });
+      this.localPipeline = this.device.createComputePipeline({
+        label: `BendSSS/local-pipeline-${this.outputFormat}`,
+        layout: this.device.createPipelineLayout({ bindGroupLayouts: [this.localLayout!] }),
+        compute: { module: localModule, entryPoint: "main" }
+      });
+    }
+    if (!this.downsamplePipeline) {
+      const downsampleModule = this.device.createShaderModule({
+        label: "BendSSS/half-depth-downsample",
+        code: bendSssHalfDepthDownsampleWgsl()
+      });
+      this.downsamplePipeline = this.device.createComputePipeline({
+        label: "BendSSS/half-depth-pipeline",
+        layout: this.device.createPipelineLayout({ bindGroupLayouts: [this.downsampleLayout!] }),
+        compute: { module: downsampleModule, entryPoint: "main" }
+      });
+    }
   }
 
   private ensureHalfDepthTexture(width: number, height: number): GPUTexture {

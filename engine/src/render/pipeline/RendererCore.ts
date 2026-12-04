@@ -68,7 +68,8 @@ import { XeGtaoFilterPass } from "../ao/XeGtaoFilterPass.js";
 import { SurfacePresentPass } from "../surface/SurfacePresentPass.js";
 import { NativeExecutionBins, planNativeExecutionBins } from "../surface/NativeExecutionBins.js";
 import { prepareAuthoredEnvironmentPipelines } from "../../gpu/GpuAuthoredEnvironment.js";
-import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
+import { PipelineCompilationPriority, PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
+import type { VsmGeometryRasterMode } from "../vsm/VsmGeometryRaster.js";
 import { localLightPublication, type LocalLightWorkFrame } from "../lighting/LocalLightWorkGenerator.js";
 import { EnvironmentResolvePass } from "../passes/EnvironmentResolvePass.js";
 import { OctahedralImpostorPass } from "../foliage/OctahedralImpostorPass.js";
@@ -374,7 +375,40 @@ export class Renderer {
     const precipOcclusionEnabled = !bootstrap && precipFlags.occlusionEnabled;
     const precipEnabled = !bootstrap && precipFlags.precipitationEnabled;
     const lightningBoltPrepare = !bootstrap && precipFlags.lightningBoltPrepare;
-    const key = `cloudgrid-${cloudsSnapshot.quality}/${cloudsSnapshot.viewDivisor ?? CLOUD_VIEW_DIVISOR_DEFAULT}/${cloudsSnapshot.viewPhaseStride ?? "auto"}/${cloudsEnabled}/${fogEnabled}/${lightShaftsEnabled}/${precipOcclusionEnabled}/${precipEnabled}/${lightningBoltPrepare}/${scene.volumetrics.heightFog.shadows}/${scene.volumetrics.heightFog.localLighting}/${scene.physical_environment.source}/${native.hasTransparency}/${this.weatherDiagnosticsEnabled()}/${world.identity}/${nativeProfile}/${state.format}/${state.width}x${state.height}/${lit}/${shadow}/${this._vsmSettings.dirtyPageBudget}/${aoEnabled ? `${ao.mode}` : "off"}/${policy}/${this.bloom_enabled}/${scene.postProcess.localExposure.enabled}/${scene.postProcess.depthOfField.enabled}/${scene.postProcess.motionBlur.enabled}/${debug}/${reflectionEnabled}/gi-${globalIllumination}/${compact}/${this.packed_visibility_hzb_enabled}/${this.packed_visibility_current_hzb_late_recheck_enabled}/${Boolean(scene.lights.environment)}/native/${lightRecords}/${localLightRecords}/visibility-${visibilityDiagnostics}`;
+    const windSnapshot = scene.wind.snapshot();
+    const windActive = isWindSnapshotActive(windSnapshot);
+    const windWpoActive =
+      shadow &&
+      native.hasWindAnimated &&
+      this._vsmSettings.wpoDisableDistance > 0 &&
+      windActive &&
+      windSnapshot.maxDisplacement > 0;
+    const vsmRasterMode: VsmGeometryRasterMode = !windWpoActive
+      ? "unified"
+      : this._vsmSettings.separateStaticDynamicCache
+        ? "separated"
+        : "unified-wind";
+    const hasBendSss = (() => {
+      if (!native.hasLit || bootstrap) return false;
+      const gcActive =
+        scene.groundCoverSurface !== null && scene.groundCoverLayers.some((l) => l.enabled);
+      const cs = scene.contactShadows;
+      const wanted = cs.enabled === true || (cs.enabled === "auto" && gcActive);
+      if (!wanted) return false;
+      if (world.physical !== null) {
+        const pe = scene.physical_environment;
+        return pe.solarEnabled && pe.sunDirectionWorld[1]! > -0.15;
+      }
+      return scene.lights.elements.some((l) => (l as DirectionalLight).isDirectionalLight === true);
+    })();
+    const prepareBendSss =
+      hasBendSss ||
+      (!bootstrap &&
+        native.hasLit &&
+        scene.contactShadows.enabled === true &&
+        scene.contactShadows.maxLocalLights > 0 &&
+        localLightRecords);
+    const key = `cloudgrid-${cloudsSnapshot.quality}/${cloudsSnapshot.viewDivisor ?? CLOUD_VIEW_DIVISOR_DEFAULT}/${cloudsSnapshot.viewPhaseStride ?? "auto"}/${cloudsEnabled}/${fogEnabled}/${lightShaftsEnabled}/${precipOcclusionEnabled}/${precipEnabled}/${lightningBoltPrepare}/${scene.volumetrics.heightFog.shadows}/${scene.volumetrics.heightFog.localLighting}/${scene.physical_environment.source}/${native.hasTransparency}/${this.weatherDiagnosticsEnabled()}/${world.identity}/${nativeProfile}/${state.format}/${state.width}x${state.height}/${lit}/${shadow}/${this._vsmSettings.dirtyPageBudget}/${vsmRasterMode}/${hasBendSss}/${prepareBendSss}/${aoEnabled ? `${ao.mode}` : "off"}/${policy}/${this.bloom_enabled}/${scene.postProcess.localExposure.enabled}/${scene.postProcess.depthOfField.enabled}/${scene.postProcess.motionBlur.enabled}/${debug}/${reflectionEnabled}/gi-${globalIllumination}/${compact}/${this.packed_visibility_hzb_enabled}/${this.packed_visibility_current_hzb_late_recheck_enabled}/${Boolean(scene.lights.environment)}/native/${lightRecords}/${localLightRecords}/visibility-${visibilityDiagnostics}`;
     const profileKey = `${bootstrap}/${runtime.hierarchyMaxDepth}/${key}`;
     let readiness = this.scenePipelineReadiness.get(state);
     if (!readiness) {
@@ -410,10 +444,16 @@ export class Renderer {
           this.packed_visibility_current_hzb_late_recheck_enabled,
           shadow
         ),
-        state.surface.preparePipelines(publication.bins.length === 0, publication),
+        state.surface.preparePipelines(publication.bins.length === 0, publication, hasBendSss),
         this.presentFor(state.format).preparePipelines(debug !== RenderDebugViewValue.None && !isNativeSurfaceOverlay(debug), isNativeSurfaceOverlay(debug)),
         state.exposure.preparePipelines()
       );
+      if (prepareBendSss) {
+        jobs.push(this._bendSssPass.preparePipelines());
+      }
+      if (windActive || native.hasWindAnimated) {
+        jobs.push(this._graphics.globalWind.preparePipelines());
+      }
       if (visibilityDiagnostics) {
         jobs.push(this._visibilityCounter.preparePipelines(this._graphics));
       }
@@ -505,7 +545,7 @@ export class Renderer {
         jobs.push(
           state.fog.prepare({
             shadows: shadow && scene.volumetrics.heightFog.shadows,
-            localLights: scene.volumetrics.heightFog.localLighting
+            localLights: scene.volumetrics.heightFog.localLighting && localLightRecords
           })
         );
       }
@@ -532,7 +572,8 @@ export class Renderer {
           native.prepareShadowPipelines(
             Math.min(world.vsm!.capabilities.residentSlots, Math.max(this._vsmSettings.dirtyPageBudget, 32)),
             fullUpgrade,
-            world.vsm!.capabilities.residentSlots
+            world.vsm!.capabilities.residentSlots,
+            vsmRasterMode
           ),
           world.depthBounds!.preparePipelines(),
           this._vsmReceiverDemand.preparePipelines({
@@ -1033,6 +1074,91 @@ export class Renderer {
     return prepared;
   }
 
+  /** Speculatively pre-compiles scene-profile fixed-function pipelines while
+   * publication admission downloads and decodes metadata/locators, eliminating
+   * the idle compiler gap between initialize() and nativeMaterials. GI pipelines
+   * run at Background priority so first-frame Material/Normal jobs always preempt. */
+  private startScenePipelinePrewarm(scene: Scene): void {
+    if (this._destroyed || this._deviceLost || !this.device) {
+      return;
+    }
+    const device = this.device;
+    const physical =
+      this._environmentRuntime !== null && scene.physical_environment.source === "physical";
+    const sunAboveHorizon = scene.physical_environment.sunDirectionWorld[1]! > -0.01;
+    const shadowEnabled =
+      physical &&
+      scene.physical_environment.solarEnabled &&
+      sunAboveHorizon &&
+      this._shadowVisibilityEnabled &&
+      this._vsm !== null &&
+      this._vsm.profile !== "shadow-disabled";
+    const localLights = this.sceneHasDirectLights(scene);
+    const jobs: Promise<unknown>[] = [];
+
+    if (this._globalIlluminationSettings.enabled) {
+      jobs.push(
+        GiRenderer.prewarmPipelines(device, {
+          profile: this._globalIlluminationSettings.profile,
+          physical
+        })
+      );
+    }
+    if (scene.contactShadows.enabled === true) {
+      jobs.push(this._bendSssPass.preparePipelines(PipelineCompilationPriority.Background));
+    }
+    if (isWindSnapshotActive(scene.wind.snapshot())) {
+      jobs.push(this._graphics.globalWind.preparePipelines(PipelineCompilationPriority.Background));
+    }
+    const ao = this._ambientOcclusionSettings;
+    if (ao.enabled && ao.strength > 0) {
+      jobs.push(
+        this._xeGtaoPreparation.preparePipelines(),
+        this._xeGtaoMain.preparePipelines(ao.mode),
+        this._xeGtaoFilter.preparePipelines(ao.mode)
+      );
+    }
+    if (this._screenSpaceReflectionsSettings.enabled || this._globalIlluminationSettings.enabled) {
+      jobs.push(prepareNearestDepthPipelines(device));
+    }
+    if (physical && this._environmentRuntime !== null) {
+      jobs.push(
+        this._environmentRuntime.preparePipelines(true),
+        this._defaultViewState.atmosphereView.preparePipelines()
+      );
+      if (scene.physical_environment.weather.snapshot().enabled) {
+        jobs.push(
+          this._environmentRuntime.clouds.prepare(),
+          this._environmentRuntime.ibl.prepareCloudPipelines(),
+          this._defaultViewState.clouds.prepare(this.weatherDiagnosticsEnabled())
+        );
+      }
+      if (scene.volumetrics.enabled) {
+        jobs.push(
+          this._defaultViewState.fog.prepare({
+            shadows: shadowEnabled && scene.volumetrics.heightFog.shadows,
+            localLights: scene.volumetrics.heightFog.localLighting && localLights
+          })
+        );
+      }
+      if (scene.volumetrics.lightShaftsEnabled) {
+        jobs.push(this._defaultViewState.lightShafts.preparePipelines());
+      }
+    }
+    if (shadowEnabled) {
+      jobs.push(
+        this._vsmDepthBounds.preparePipelines(),
+        this._vsmAllocatePages.preparePipelines(),
+        this._vsmAtlasRaster.preparePipelines(),
+        this._vsmInvalidation.preparePipelines(),
+        this._localVsmPass.preparePipelines()
+      );
+    }
+    if (jobs.length > 0) {
+      void Promise.allSettled(jobs);
+    }
+  }
+
   private async preparePublication(
     owner: ScenePublication,
     preload: boolean,
@@ -1043,6 +1169,7 @@ export class Renderer {
     const content = this._modelResidency!;
     const epoch = this.deviceEpoch;
     const admissionStarted = performance.now();
+    this.startScenePipelinePrewarm(owner.scene);
     const preparation = owner.prepare(true, preload, admission, maxModels);
     await this.serviceContentCapacityUntil(
       preparation,
@@ -1115,6 +1242,16 @@ export class Renderer {
           }, bootstrapFirstFrame
         );
         void geometryPipelinePreparation.catch(() => undefined);
+        if (
+          !bootstrapFirstFrame &&
+          this._screenSpaceReflectionsSettings.enabled &&
+          this._screenSpaceReflectionsSettings.strength > 0 &&
+          candidate.source.materials.some(
+            (material) => !material.is_unlit && materialCoverageMode(material) !== "transparent"
+          )
+        ) {
+          this.startReflectionPreparation(this._defaultViewState, owner.scene);
+        }
         const textureStarted = performance.now();
         await this.prepareTextureProducts(candidate.source.materials);
         this.startup.textureProductsMs ??= performance.now() - textureStarted;

@@ -97,6 +97,7 @@ const MAX_LOCAL_VOLUMES = 256;
 export class FogView {
   private readonly injectPipelines = new Map<string, PreparedComputePipeline>();
   private readonly preparedInjectKeys = new Set<string>();
+  private readonly pendingInjectKeys = new Set<string>();
   private readonly bindGroups = new GpuBindGroupCache();
   private readonly hzbMipViews = new WeakMap<GPUTexture, Map<number, GPUTextureView>>();
   private integratePipeline: PreparedComputePipeline | null = null;
@@ -260,19 +261,29 @@ export class FogView {
     return this.integratePipeline;
   }
 
-  async prepare(_options?: { shadows?: boolean; localLights?: boolean }): Promise<void> {
+  async prepare(options?: { shadows?: boolean; localLights?: boolean }): Promise<void> {
     if (this.destroyed) {
       return;
     }
-    // Prepare all 4 (shadows x localLights) Froxel inject permutations alongside Integrate
-    // whenever fog is active, so runtime toggles or 0<->N local light transitions never
-    // silently miss a pipeline key and drop Froxel fog.
-    const combos: readonly (readonly [boolean, boolean, string])[] = [
-      [false, false, "0/0"],
-      [false, true, "0/1"],
-      [true, false, "1/0"],
-      [true, true, "1/1"],
-    ];
+    // When caller specifies the active (shadows, localLights) combination, compile only that
+    // permutation + Integrate to avoid compiling 3 unused volumetric ray-march shaders at startup.
+    // Omit options (legacy oracles/tests) to prepare all 4 combinations. Runtime transitions
+    // also lazily prepare missing combinations asynchronously inside encode().
+    const combos: readonly (readonly [boolean, boolean, string])[] =
+      options !== undefined
+        ? [
+            [
+              Boolean(options.shadows),
+              Boolean(options.localLights),
+              `${options.shadows ? 1 : 0}/${options.localLights ? 1 : 0}`,
+            ],
+          ]
+        : [
+            [false, false, "0/0"],
+            [false, true, "0/1"],
+            [true, false, "1/0"],
+            [true, true, "1/1"],
+          ];
     await Promise.all([
       ...combos.map(([s, l]) => this.getInjectPipeline(s, l).prepare()),
       this.getIntegratePipeline().prepare(),
@@ -556,6 +567,14 @@ export class FogView {
 
     const key = `${withShadows ? 1 : 0}/${withLocalLights ? 1 : 0}`;
     if (!this.preparedInjectKeys.has(key) || !this.integratePrepared) {
+      if (!this.pendingInjectKeys.has(key)) {
+        this.pendingInjectKeys.add(key);
+        void this.prepare({ shadows: withShadows, localLights: withLocalLights })
+          .catch(() => undefined)
+          .finally(() => {
+            this.pendingInjectKeys.delete(key);
+          });
+      }
       return;
     }
     const injectPipe = this.getInjectPipeline(withShadows, withLocalLights).requirePrepared();

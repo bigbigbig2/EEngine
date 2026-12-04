@@ -43,6 +43,8 @@ export function pipelineCompilationConcurrency(
 }
 
 export enum PipelineCompilationPriority {
+  /** Speculative/post-first-frame pre-warming (e.g. GI) that fills idle compiler slots without delaying first-frame readiness. */
+  Background = -100,
   Normal = 0,
   /** Large material programs dominate first-frame readiness once published. */
   Material = 100
