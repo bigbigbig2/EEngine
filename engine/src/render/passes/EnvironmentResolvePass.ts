@@ -470,32 +470,37 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     ${
       useFog
         ? `if (fog_is_enabled(fog_params)) {
+      let op_raw_max = fog_params.height_range_and_flags.y;
+      let op_far_start = select(0.0, fog_froxel_far_ray_distance(direction, fog_params), fog_is_froxel_enabled(fog_params));
+      let op_far_end = select(min(opaque_ray_dist, op_raw_max), opaque_ray_dist, op_raw_max <= 0.0);
       var op_fog_cloud_vis = 1.0;
-      ${
-        clouds
-          ? `if ((fog_params.control_and_counts.x & FOG_FLAG_CLOUDS_BSM_BIT) != 0u) {
-        let op_far_start = select(0.0, fog_froxel_far_ray_distance(direction, fog_params), fog_is_froxel_enabled(fog_params));
-        let op_far_end = min(opaque_ray_dist, fog_params.height_range_and_flags.y);
-        if (op_far_end > op_far_start + 1e-3) {
+      var op_h_rad = vec3f(-1.0);
+      // Only evaluate far-segment cloud BSM and directional SkyView horizon radiance (including the
+      // 10-step lunar scattering integral at night) when the pixel actually extends past the Froxel
+      // range; opaque geometry inside Froxel range never enters fog_eval_analytic_height_raw.
+      if (op_far_end > op_far_start + 1e-3) {
+        ${
+          clouds
+            ? `if ((fog_params.control_and_counts.x & FOG_FLAG_CLOUDS_BSM_BIT) != 0u) {
           let seg_end = min(op_far_end, op_far_start + 5000.0);
           let v0 = cloud_solar_world(origin + direction * mix(op_far_start, seg_end, 0.15));
           let v1 = cloud_solar_world(origin + direction * mix(op_far_start, seg_end, 0.48));
           let v2 = cloud_solar_world(origin + direction * mix(op_far_start, seg_end, 0.82));
           op_fog_cloud_vis = mix(0.72, 1.0, (v0 + v1 + v2) * 0.33333334);
+        }`
+            : ""
         }
-      }`
-          : ""
+        let op_cam_pos = atmosphere_world_to_planet_radius(origin, environment.world_to_unit, environment.bottom_radius);
+        let op_h_dir = normalize(vec3f(direction.x, max(direction.y, 0.004), direction.z));
+        op_h_rad = atmosphere_sky_radiance_lut(
+          op_cam_pos,
+          op_h_dir,
+          environment,
+          transmittance,
+          sky_view,
+          lut_sampler
+        ) * environment.sky_luminance_scale;
       }
-      let op_cam_pos = atmosphere_world_to_planet_radius(origin, environment.world_to_unit, environment.bottom_radius);
-      let op_h_dir = normalize(vec3f(direction.x, max(direction.y, 0.004), direction.z));
-      let op_h_rad = atmosphere_sky_radiance_lut(
-        op_cam_pos,
-        op_h_dir,
-        environment,
-        transmittance,
-        sky_view,
-        lut_sampler
-      ) * environment.sky_luminance_scale;
       let fog_opt = fog_evaluate_unified_horizon_lit(
         uv,
         origin,
@@ -544,35 +549,44 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       // and hit mask (cd.w): distant peaks behind low cloud banks composite smoothly while foreground
       // buildings/silhouettes remain razor-sharp with zero cloud bleed.
       let dist_km = opaque_ray_dist * environment.world_to_unit;
-      let c_dims = vec2i(textureDimensions(cloud_l));
-      let center_c = clamp(vec2i(uv * vec2f(c_dims)), vec2i(0), c_dims - vec2i(1));
-      var c_sum_rad = vec3f(0.0);
-      var c_sum_t = 0.0;
-      var c_sum_blend = 0.0;
-      var c_sum_w = 0.0;
-      for (var oy = -1; oy <= 1; oy++) {
-        for (var ox = -1; ox <= 1; ox++) {
-          let coord = clamp(center_c + vec2i(ox, oy), vec2i(0), c_dims - vec2i(1));
-          let cd = textureLoad(cloud_t, coord, 0);
-          let n_ep = select(cd.z, 200.0, cd.z <= 1e-4);
-          let sw = cloud_upsample_gaussian(length(vec2f(f32(ox), f32(oy))), 0.5);
-          let rw = cloud_upsample_gaussian(abs(dist_km - n_ep), 1.0);
-          let w = sw * rw;
-          if (cd.w > 0.5 && cd.y > 0.05 && dist_km > cd.y + 0.15) {
-            let cl = textureLoad(cloud_l, coord, 0);
-            let db = smoothstep(cd.y + 0.15, cd.y + 0.85, dist_km);
-            c_sum_rad += max(cl.rgb, vec3f(0.0)) * (w * db);
-            c_sum_t += mix(1.0, clamp(cl.a, 0.0, 1.0), db) * w;
-            c_sum_blend += db * w;
-            c_sum_w += w;
+      // Frostbite / WickedEngine physical cloud shell early-out: skip the 9-tap bilateral
+      // cloud composite on foreground opaque geometry strictly closer than the cloud layer.
+      let cam_alt_m = max(origin.y, 0.0) * (cloud_parameters.control.w * 1000.0);
+      let min_cloud_dist_km = max(
+        max(cloud_parameters.shell_and_cirrus.x - cam_alt_m, cam_alt_m - cloud_parameters.shell_and_cirrus.y),
+        0.0
+      ) * 0.001;
+      if (dist_km > max(min_cloud_dist_km * 0.9, 0.15)) {
+        let c_dims = vec2i(textureDimensions(cloud_l));
+        let center_c = clamp(vec2i(uv * vec2f(c_dims)), vec2i(0), c_dims - vec2i(1));
+        var c_sum_rad = vec3f(0.0);
+        var c_sum_t = 0.0;
+        var c_sum_blend = 0.0;
+        var c_sum_w = 0.0;
+        for (var oy = -1; oy <= 1; oy++) {
+          for (var ox = -1; ox <= 1; ox++) {
+            let coord = clamp(center_c + vec2i(ox, oy), vec2i(0), c_dims - vec2i(1));
+            let cd = textureLoad(cloud_t, coord, 0);
+            let n_ep = select(cd.z, 200.0, cd.z <= 1e-4);
+            let sw = cloud_upsample_gaussian(length(vec2f(f32(ox), f32(oy))), 0.5);
+            let rw = cloud_upsample_gaussian(abs(dist_km - n_ep), 1.0);
+            let w = sw * rw;
+            if (cd.w > 0.5 && cd.y > 0.05 && dist_km > cd.y + 0.15) {
+              let cl = textureLoad(cloud_l, coord, 0);
+              let db = smoothstep(cd.y + 0.15, cd.y + 0.85, dist_km);
+              c_sum_rad += max(cl.rgb, vec3f(0.0)) * (w * db);
+              c_sum_t += mix(1.0, clamp(cl.a, 0.0, 1.0), db) * w;
+              c_sum_blend += db * w;
+              c_sum_w += w;
+            }
           }
         }
-      }
-      if (c_sum_w > 1e-4 && c_sum_blend > 1e-4) {
-        let ct = clamp(c_sum_t / c_sum_w, 0.0, 1.0);
-        let c_rad = eengine_linear_rec709_to_rec2020((c_sum_rad / c_sum_w) * environment.sky_luminance_scale * exposure);
-        result = result * ct + c_rad;
-        optical_t *= vec3f(ct);
+        if (c_sum_w > 1e-4 && c_sum_blend > 1e-4) {
+          let ct = clamp(c_sum_t / c_sum_w, 0.0, 1.0);
+          let c_rad = eengine_linear_rec709_to_rec2020((c_sum_rad / c_sum_w) * environment.sky_luminance_scale * exposure);
+          result = result * ct + c_rad;
+          optical_t *= vec3f(ct);
+        }
       }
     }`
         : ""

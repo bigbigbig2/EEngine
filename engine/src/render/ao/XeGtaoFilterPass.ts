@@ -1,4 +1,5 @@
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
+import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
@@ -15,6 +16,7 @@ import { xeGtaoFilterWgsl } from "../../shaders/xegtao/xegtao_filter.js";
 export class XeGtaoFilterPass {
   private readonly layouts = new Map<string, GPUBindGroupLayout>();
   private readonly pipelines = new Map<string, PreparedComputePipeline>();
+  private readonly bindGroups = new GpuBindGroupCache();
   constructor(private readonly device: GPUDevice) {
     if (device.limits.maxComputeWorkgroupStorageSize < 3200) {
       throw new RangeError("XeGTAO V3 filter needs 3200 bytes of shared workgroup storage");
@@ -139,7 +141,7 @@ export class XeGtaoFilterPass {
         `XeGTAO/${resolve ? "Resolve" : `Filter ${stage + 1}`}/${main.mode}`,
         {},
         (_data, resources, context) => {
-          const group = this.device.createBindGroup({
+          const group = this.bindGroups.create(this.device, {
             layout: this.layouts.get(key)!,
             entries: [
               { binding: 0, resource: { buffer: resources.get(prepared.constants) as GPUBuffer } },

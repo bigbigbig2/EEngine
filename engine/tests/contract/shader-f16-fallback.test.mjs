@@ -1,0 +1,81 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import "../webgpu-test-globals.mjs";
+import { fsr3AccumulateShader } from "../../.test-dist/render/passes/fsr3/Fsr3AccumulateShader.js";
+import { NATIVE_ENVIRONMENT_SAMPLE_WGSL } from "../../.test-dist/shaders/native/native_environment_sample.js";
+import {
+  NATIVE_GI_DIFFUSE_WGSL,
+  nativeGiDiffuseWgsl
+} from "../../.test-dist/shaders/native/native_surface.js";
+import { opaqueDirectionalLightWgsl } from "../../.test-dist/shaders/opaque_directional_light.js";
+import {
+  opaqueDeferredEnvGiWgsl,
+  opaqueDeferredLocalLightWgsl
+} from "../../.test-dist/shaders/opaque_deferred_lighting.js";
+
+const ENV_PROFILE = {
+  physicalSun: true,
+  globalIllumination: true,
+  localLights: true,
+  localShadows: true,
+  localContactShadows: true,
+  ambientOcclusion: "directional",
+  reflections: "base-coat"
+};
+
+test("M4: Pass 2B Env/GI emits clean f32 fallback, valid f16 SH-L1 path, and zero-loss dead-IBL skips", () => {
+  const f32Code = opaqueDeferredEnvGiWgsl(ENV_PROFILE, NATIVE_GI_DIFFUSE_WGSL, false);
+  const f16Code = opaqueDeferredEnvGiWgsl(ENV_PROFILE, nativeGiDiffuseWgsl(true), true);
+
+  assert.doesNotMatch(f32Code, /\benable\s+f16\s*;/);
+  assert.doesNotMatch(f32Code, /\bvec[234]<f16>|\bf16\b/);
+  assert.match(f16Code.trimStart(), /^enable\s+f16\s*;/);
+  assert.match(f16Code, /\bvec4<f16>/);
+  assert.doesNotMatch(f16Code, /vec[234]<f16>\(\s*unpack2x16float/);
+
+  for (const code of [f32Code, f16Code]) {
+    assert.match(code, /if\s*\(gi_weight < 0\.9999\)/);
+    assert.match(code, /if\s*\(gi_far_fade > 1\.0e-4 \|\| base_spec_occ > 1\.0e-4\)/);
+    assert.match(code, /if\s*\(gi_far_fade > 1\.0e-4 \|\| coat_spec_occ > 1\.0e-4\)/);
+  }
+});
+
+test("M4: Pass 2A evaluates 1-tap contact shadow before 14-tap Local VSM, fast-rejects out-of-range lights, and skips zero DRAM writes", () => {
+  const localCode = opaqueDeferredLocalLightWgsl(ENV_PROFILE);
+  const contactIdx = localCode.indexOf("local_contact_shadow_mask, cs_coord");
+  const vsmIdx = localCode.indexOf("shadow = min(shadow, vsm_sample_local_shadow(");
+  assert.ok(contactIdx > 0 && vsmIdx > 0, "both local contact shadow and Local VSM must be present");
+  assert.ok(contactIdx < vsmIdx, "1-tap local contact shadow must run before 14-tap Local VSM");
+  assert.match(localCode, /if\s*\(dist2 >= bound \* bound\)/);
+  assert.match(localCode, /1\.0 \/ \(distance_effective \* distance_effective\)/);
+  assert.match(localCode, /if\s*\(any\(local_direct != vec3f\(0\.0\)\)\)/);
+});
+
+test("M4: OpaqueDirectionalLight skips full VisBuffer plane decode at night when sun_active is false", () => {
+  const dirCode = opaqueDirectionalLightWgsl("pcf", true, false, false);
+  assert.match(dirCode, /need_plane = need_directional && \(need_vsm \|\| \(sun_active && cloud_parameters\.control\.x > 0\.0\)\);/);
+});
+
+test("M4: FSR3 Accumulate history_sample uses bit-exact 1-tap fast path & 12-tap polynomial Lanczos2", () => {
+  for (const foliage of [false, true]) {
+    const code = fsr3AccumulateShader(foliage);
+    const bodyMatch = code.match(/fn history_sample\(uv: vec2f\) -> vec4f \{[\s\S]*?\n\}/);
+    assert.ok(bodyMatch, "history_sample function must exist");
+    const body = bodyMatch[0];
+    assert.match(body, /let nearest = round\(sample\);/);
+    assert.match(body, /if\s*\(all\(abs\(sample - nearest\) < vec2f\(1\.0e-4\)\)\)/);
+    assert.match(body, /lanczos2_approx_sq\(/);
+    assert.match(body, /if\s*\(outer_row && \(col == 0 \|\| col == 3\)\)/);
+    assert.doesNotMatch(body, /\blanczos2\(/, "history_sample must not call trig lanczos2()");
+  }
+});
+
+test("M4: specular environment atlas computes oct_encode once and skips redundant integer mip fetch", () => {
+  const fnMatch = NATIVE_ENVIRONMENT_SAMPLE_WGSL.match(
+    /fn sample_native_environment_atlas\([\s\S]*?\n\}/
+  );
+  assert.ok(fnMatch, "sample_native_environment_atlas must exist");
+  const body = fnMatch[0];
+  assert.equal((body.match(/oct_encode\(/g) ?? []).length, 1);
+  assert.match(body, /if\s*\(lower >= maximum \|\| frac <= 1\.0e-4\)/);
+});

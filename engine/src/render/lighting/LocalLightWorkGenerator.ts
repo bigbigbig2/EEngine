@@ -31,19 +31,28 @@ import type { ResourceId } from "../../framegraph/ResourceHandle.js";
 import type { GPULightCollection } from "../../gpu/LightDatabase.js";
 import { POINT_LIGHT_DESCRIPTOR, SPOT_LIGHT_DESCRIPTOR } from "../../gpu/LightDatabase.js";
 
-/** LightDatabase publishes contiguous typed slots in its staged frame transaction. */
+/** LightDatabase publishes active non-zero typed slots in its staged frame transaction. */
 export function localLightPublication(lights: GPULightCollection): LocalLightPublication {
-  const points = lights.pointLights.count;
-  const spots = lights.spotLights.count;
-  if (points + spots > LOCAL_LIGHT_MAX_ADMITTED) {
-    throw new RangeError("Local light admission exceeds the complete-list profile");
-  }
-  const ids = new Uint32Array(points + spots);
-  for (let slot = 0; slot < points; slot++) {
-    ids[slot] = localLightId(slot, 0);
-  }
-  for (let slot = 0; slot < spots; slot++) {
-    ids[points + slot] = localLightId(slot, 1);
+  const active = lights.activeLocalLightIds;
+  let ids: Uint32Array;
+  if (active !== undefined) {
+    if (active.length > LOCAL_LIGHT_MAX_ADMITTED) {
+      throw new RangeError("Local light admission exceeds the complete-list profile");
+    }
+    ids = active;
+  } else {
+    const points = lights.pointLights.count;
+    const spots = lights.spotLights.count;
+    if (points + spots > LOCAL_LIGHT_MAX_ADMITTED) {
+      throw new RangeError("Local light admission exceeds the complete-list profile");
+    }
+    ids = new Uint32Array(points + spots);
+    for (let slot = 0; slot < points; slot++) {
+      ids[slot] = localLightId(slot, 0);
+    }
+    for (let slot = 0; slot < spots; slot++) {
+      ids[points + slot] = localLightId(slot, 1);
+    }
   }
   return {
     buffer: lights.buffer_data,

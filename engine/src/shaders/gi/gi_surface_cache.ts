@@ -56,10 +56,11 @@ export const GI_SURFACE_CACHE_CAPACITY_LOG2 = 18;
 export const GI_SURFACE_CACHE_CAPACITY = 1 << GI_SURFACE_CACHE_CAPACITY_LOG2; // 262144, ~12 MiB of cells
 export const GI_SURFACE_CACHE_S0 = 0.25;
 export const GI_SURFACE_CACHE_D0 = 4.0;
-export const GI_SURFACE_CACHE_LIFE = 240;
-/** Always the cold-start value (design table's parenthesized number): see simplification 3
- * above (no separate steady-state cap; every serial dispatches this many birth lanes). */
+export const GI_SURFACE_CACHE_LIFE = 2400;
+/** Cold-start birth queue capacity; steady-state frames throttle via decayControl.pad0[31:16]. */
 export const GI_SURFACE_CACHE_N_BIRTH = 2048;
+export const GI_SURFACE_CACHE_N_BIRTH_STEADY = 128;
+export const GI_SURFACE_CACHE_N_BIRTH_STATIONARY = 32;
 export const GI_SURFACE_CACHE_U_CELLS = 4096;
 export const GI_SURFACE_CACHE_UPDATE_WINDOW = GI_SURFACE_CACHE_U_CELLS;
 export const GI_SURFACE_CACHE_WORKGROUP = 64;
@@ -744,7 +745,10 @@ fn gi_surface_cache_decay(@builtin(global_invocation_id) id: vec3u) {
     return;
   }
 
-  let dirtyCount = gi_surface_cache_decay_control.pad0;
+  let dirtyCount = gi_surface_cache_decay_control.pad0 & 0xffffu;
+  let birthLimitRaw = gi_surface_cache_decay_control.pad0 >> 16u;
+  // Upper 16 bits encode (birthBudget + 1), with 0 meaning full GI_SURFACE_CACHE_N_BIRTH default.
+  let birthLimit = select(min(birthLimitRaw - 1u, GI_SURFACE_CACHE_N_BIRTH), GI_SURFACE_CACHE_N_BIRTH, birthLimitRaw == 0u);
   var forceRebirth = false;
   if dirtyCount > 0u {
     let cellPos = gi_surface_cache_read_geometry(i).position;
@@ -805,7 +809,7 @@ fn gi_surface_cache_decay(@builtin(global_invocation_id) id: vec3u) {
     if !atomicCompareExchangeWeak(&gi_surface_cache_life[i], old, newWord).exchanged { continue; }
     if nextState == GI_SURFACE_CACHE_STATE_NEW {
       let slot = atomicAdd(&gi_surface_cache_counters[0], 1u);
-      if slot < GI_SURFACE_CACHE_N_BIRTH {
+      if slot < birthLimit {
         gi_surface_cache_birth_queue[slot] = i;
         atomicMax(&gi_surface_cache_counters[4], (slot + 32u) / 32u);
         atomicMax(&gi_surface_cache_counters[8], slot + 1u);
@@ -871,14 +875,13 @@ fn gi_surface_cache_birth_rays_pass(@builtin(global_invocation_id) id: vec3u) {
     let geometry = gi_surface_cache_read_geometry(cellIndex);
     let distance = length(geometry.position - gi_surface_cache_world.referenceCamera.xyz);
     let s = gi_surface_cache_cell_size(distance);
-    ray.originNear = vec4f(geometry.position + geometry.normal * (2.0 * s), 0.0);
-    ray.directionFar = vec4f(-geometry.normal, 4.0 * s);
+    ray.originNear = vec4f(geometry.position + geometry.normal * (1.25 * s), 0.0);
+    ray.directionFar = vec4f(-geometry.normal, 2.5 * s);
+    // rules.x = 4u: enable 4-step per-asset SDF empty-space prefix skip before BLAS traversal
+    // (cuts uncached V5 bitstream traversal on dense overlapping foliage meshlets without changing hits).
     // rules.y bit 0: compute footprint attributes (needed for VT/UV-sampled materials).
-    // rules.z: footprint radius factor (clamped [1e-4, 0.25] by gi_query_attributes itself;
-    // picked near its own upper bound so birth averages over roughly the cell's own area,
-    // design §3.2 "相当于对 cell 区域取平均颜色"). rules.x = 0: no SDF empty-space skip
-    // (birth volume is small and bounded; the skip is a pure perf optimization, design §4.2).
-    ray.rules = vec4u(0u, 1u, bitcast<u32>(0.25), 0u);
+    // rules.z: footprint radius factor (clamped [1e-4, 0.25] by gi_query_attributes).
+    ray.rules = vec4u(4u, 1u, bitcast<u32>(0.25), 0u);
   }
   gi_surface_cache_birth_rays[i] = ray;
 }
@@ -902,7 +905,18 @@ fn gi_surface_cache_birth_apply(@builtin(global_invocation_id) id: vec3u) {
       gi_surface_cache_set_state(cellIndex, GI_SURFACE_CACHE_STATE_VOID, false);
     } else {
       let material = gi_surface_cache_birth_materials[i];
-      gi_surface_cache_write_material(cellIndex, material.diffuse.rgb, material.emission.rgb);
+      // UE5 Lumen sub-voxel emissive energy clamp using max(lum, peak*0.65) so pure blue/green/red
+      // 2 cm fairy bulbs cannot bypass Rec.709 luminance weighting and turn 25 cm voxels into neon lamps.
+      var cellEmission = max(material.emission.rgb, vec3f(0.0));
+      let emLum = dot(cellEmission, vec3f(0.2126, 0.7152, 0.0722));
+      let emPeak = max(cellEmission.r, max(cellEmission.g, cellEmission.b));
+      let emEnergy = max(emLum, emPeak * 0.65);
+      if emEnergy > 1.5 {
+        let excess = emEnergy - 1.5;
+        let compressed = 1.5 + 2.0 * (excess / (excess + 2.0));
+        cellEmission *= compressed / emEnergy;
+      }
+      gi_surface_cache_write_material(cellIndex, material.diffuse.rgb, cellEmission);
       // Seed newborn cell E_ind from an adjacent converged LOD (+1 coarser first, then -1 finer)
       // so walking across 4 m / 8 m LOD boundaries does not cold-start fresh cells at black.
       let existingInd = gi_surface_cache_read_indirect(cellIndex);

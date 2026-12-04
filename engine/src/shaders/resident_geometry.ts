@@ -52,7 +52,20 @@ fn resident_position(cluster: ResidentCluster, vertex: u32) -> vec3f {
 }
 fn resident_triangle(cluster: ResidentCluster, primitive: u32) -> vec3u {
   let at = cluster.triangle_byte + primitive * 3u;
-  return vec3u(resident_u8(cluster.bank, at), resident_u8(cluster.bank, at + 1u), resident_u8(cluster.bank, at + 2u));
+  let w = at >> 2u;
+  let rem = at & 3u;
+  let word0 = resident_bank_word(cluster.bank, w);
+  if rem == 0u {
+    return vec3u(word0 & 255u, (word0 >> 8u) & 255u, (word0 >> 16u) & 255u);
+  }
+  if rem == 1u {
+    return vec3u((word0 >> 8u) & 255u, (word0 >> 16u) & 255u, word0 >> 24u);
+  }
+  let word1 = resident_bank_word(cluster.bank, w + 1u);
+  if rem == 2u {
+    return vec3u((word0 >> 16u) & 255u, word0 >> 24u, word1 & 255u);
+  }
+  return vec3u(word0 >> 24u, word1 & 255u, (word1 >> 8u) & 255u);
 }
 fn resident_normal(cluster: ResidentCluster, vertex: u32) -> vec3f {
   resident_v5_bank = cluster.bank;

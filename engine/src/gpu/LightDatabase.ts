@@ -20,6 +20,7 @@ import type { SpotLight } from "../light/SpotLight.js";
 import type { SceneLights } from "../scene/Scene.js";
 import { GPUDatabase, GPUDatabaseDefinition, type GPUTypedTable } from "./GPUDatabase.js";
 import { GpuAuthoredEnvironment } from "./GpuAuthoredEnvironment.js";
+import { localLightId } from "./GpuLocalLightWorkAbi.js";
 import type { GraphicsContext } from "./GraphicsContext.js";
 import { assertDirectionalLightCapacity, MAX_DIRECTIONAL_LIGHTS } from "./LightCapacity.js";
 
@@ -191,7 +192,7 @@ fn light_sphere_distance_attenuation(
     const MIN_RADIUS = 1.0e-2;
     let radius_effective = max(radius, MIN_RADIUS);
     let distance_effective = max(distance_to_center, radius_effective);
-    var attenuation = 1.0 / pow(distance_effective, 2.0);
+    var attenuation = 1.0 / (distance_effective * distance_effective);
     if (cutoff_distance > 0.0) {
         let surface_distance = max(0.0, distance_to_center - radius);
         attenuation *= light_pow2(saturate(1.0 - light_pow4(surface_distance / cutoff_distance)));
@@ -221,7 +222,15 @@ fn get_point_light_info(
 ) -> ${LIGHT_INCIDENT_TYPE.wgsl_ref} {
     let to_light = light.position - position_ws;
     var incident: ${LIGHT_INCIDENT_TYPE.wgsl_ref};
-    let center_distance = length(to_light);
+    let dist2 = dot(to_light, to_light);
+    if (light.distance > 0.0 && light.distance < 1.0e18) {
+        let bound = light.radius + light.distance;
+        if (dist2 >= bound * bound) {
+            incident.color = vec3<f32>(0.0);
+            return incident;
+        }
+    }
+    let center_distance = sqrt(dist2);
     // At the emitter center there is no incident direction; keep the BRDF finite.
     incident.direction = to_light / max(center_distance, 1.0e-7);
     let attenuation = light_sphere_distance_attenuation(center_distance, light.radius, light.distance);
@@ -237,7 +246,15 @@ fn get_spot_light_info(
 ) -> ${LIGHT_INCIDENT_TYPE.wgsl_ref} {
     var incident: ${LIGHT_INCIDENT_TYPE.wgsl_ref};
     let to_light = light.position - position_ws;
-    let center_distance = length(to_light);
+    let dist2 = dot(to_light, to_light);
+    if (light.distance > 0.0 && light.distance < 1.0e18) {
+        let bound = light.radius + light.distance;
+        if (dist2 >= bound * bound) {
+            incident.color = vec3<f32>(0.0);
+            return incident;
+        }
+    }
+    let center_distance = sqrt(dist2);
     incident.direction = to_light / max(center_distance, 1.0e-7);
     incident.distance = center_distance;
     incident.radius = light.radius / max(center_distance, max(light.radius, 1.0e-2));
@@ -637,6 +654,12 @@ export class GPULightCollection {
   private previousPointCount = 0;
   private previousSpotCount = 0;
   private previousDirectionalCount = 0;
+  private activeLocalIds: Uint32Array = new Uint32Array(0);
+
+  /** Staged DB local-light tuples with positive packed radiance; zero-intensity lights are skipped. */
+  get activeLocalLightIds(): Uint32Array {
+    return this.activeLocalIds;
+  }
 
   constructor(graphics: GraphicsContext, source: SceneLights) {
     const device = graphics.device;
@@ -711,6 +734,7 @@ export class GPULightCollection {
       this.previousSpotCount,
       this.previousDirectionalCount,
     ] as const;
+    const previousActiveLocalIds = this.activeLocalIds;
     this.lightingRevision = (this.lightingRevision + 1) >>> 0;
     if (!this.publishingCommands.has(command)) {
       this.publishingCommands.add(command);
@@ -718,6 +742,7 @@ export class GPULightCollection {
         this.lightingRevision = previousRevision;
         this.lastSourceVersion = previousSourceVersion;
         [this.previousPointCount, this.previousSpotCount, this.previousDirectionalCount] = previousCounts;
+        this.activeLocalIds = previousActiveLocalIds;
         this.publishingCommands.delete(command);
       });
       command.onFinished.addOne(() => this.publishingCommands.delete(command));
@@ -729,6 +754,8 @@ export class GPULightCollection {
     let pointCount = 0;
     let spotCount = 0;
     let directionalCount = 0;
+    const activePointIds: number[] = [];
+    const activeSpotIds: number[] = [];
 
     let requestedDirectionalCount = 0;
     for (const light of lights) {
@@ -740,13 +767,32 @@ export class GPULightCollection {
 
     for (const light of lights) {
       if ((light as PointLight).isPointLight === true) {
-        pointTable.set(pointCount++, packPointLightRecord(light as PointLight));
+        const slot = pointCount++;
+        const record = packPointLightRecord(light as PointLight);
+        pointTable.set(slot, record);
+        if (record.color[0]! > 0 || record.color[1]! > 0 || record.color[2]! > 0) {
+          activePointIds.push(localLightId(slot, 0));
+        }
       } else if ((light as DirectionalLight).isDirectionalLight === true) {
         directionalTable.set(directionalCount++, packDirectionalLightRecord(light as DirectionalLight));
       } else if ((light as SpotLight).isSpotLight === true) {
-        spotTable.set(spotCount++, packSpotLightRecord(light as SpotLight));
+        const slot = spotCount++;
+        const record = packSpotLightRecord(light as SpotLight);
+        spotTable.set(slot, record);
+        if (record.color[0]! > 0 || record.color[1]! > 0 || record.color[2]! > 0) {
+          activeSpotIds.push(localLightId(slot, 1));
+        }
       }
     }
+
+    const nextActiveIds = new Uint32Array(activePointIds.length + activeSpotIds.length);
+    for (let i = 0; i < activePointIds.length; i++) {
+      nextActiveIds[i] = activePointIds[i]!;
+    }
+    for (let i = 0; i < activeSpotIds.length; i++) {
+      nextActiveIds[activePointIds.length + i] = activeSpotIds[i]!;
+    }
+    this.activeLocalIds = nextActiveIds;
 
     for (let i = pointCount; i < this.previousPointCount; i++) {
       pointTable.remove(i);

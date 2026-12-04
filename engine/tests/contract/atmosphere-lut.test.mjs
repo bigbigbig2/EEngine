@@ -204,6 +204,15 @@ test("split optical vs celestial dirty tracking updates only affected Hillaire L
   environment.commit(environment.record(h.encoder, diagSnapshot), Promise.resolve());
   assert.equal(lutDispatches().length, 4, "diagnostic/scale edit must not regenerate any LUT");
 
+  // Advancing only timeSeconds (weather/wind/cloud clock) must hit the environment cache
+  // so queryGeneration stays constant and GI does not trigger spurious lighting-event rebuilds.
+  const genBeforeTick = environment.queryGeneration;
+  const tickResult = environment.record(h.encoder, { ...diagSnapshot, timeSeconds: 12.5 });
+  assert.equal(tickResult, null, "advancing only timeSeconds must hit PhysicalEnvironmentRuntime cache");
+  assert.equal(environment.queryGeneration, genBeforeTick, "timeSeconds tick must keep queryGeneration stable");
+  assert.equal(lutDispatches().length, 4, "timeSeconds tick must not regenerate any LUT");
+  environment.commitViews(Promise.resolve());
+
   // Celestial / sun-direction edit: skips Transmittance & MultiScattering, updates only WorldSkyView & SkyIrradiance (2 dispatches).
   const beforeSun = lutDispatches().length;
   const sunEdited = {

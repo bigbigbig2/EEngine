@@ -433,7 +433,6 @@ function compileSceneGraph(
         bind("vsm-receiver-job", (bindings) => ({
           viewIdentity: bindings.view,
           viewState:
-            request.fog ||
             bindings.vsmAccumulateViews ||
             bindings.runtime.nativeMaterials?.viewDependentCoverage
               ? undefined
@@ -454,6 +453,8 @@ function compileSceneGraph(
                   bindings.runtime.materialPublicationRevision,
                   bindings.job.streamingRuntime?.contentRevision ?? 0,
                   bindings.job.sseThreshold,
+                  request.fog ? bindings.view.environment.scene.volumetrics.snapshot().revision : -1,
+                  request.hasTransparency ? 1 : 0,
                   ...bindings.camera.projectionMatrix,
                   ...vsmFrame.lightView,
                   ...vsmFrame.clipOriginExtent.flat(),
@@ -762,6 +763,9 @@ function compileSceneGraph(
             inverseViewProjection: f.localVsmCamera.inverseViewProjection,
             cameraPosition: f.localVsmCamera.position,
             tanHalfFovY: f.localVsmCamera.tanHalfFovY,
+            viewMatrix: f.camera.viewMatrix,
+            projectionMatrix: f.camera.projectionMatrix,
+            streamingContentRevision: f.job.streamingRuntime?.contentRevision ?? 0,
             demandFrameIndex: f.job.demandFrameIndex,
             lightingDirectory: f.finalPixelLighting
               ? { buffer: f.finalPixelLighting.buffer, plan: f.finalPixelLighting.plan }
@@ -896,14 +900,18 @@ function compileSceneGraph(
           return;
         }
         const command = context.encoder as GPUCommandContext;
+        const hzbRes =
+          builtHzb !== undefined
+            ? (resources.get(builtHzb) as GPUTexture & { gpu_texture?: GPUTexture })
+            : null;
         f.fogOwner.encode(
           command,
           f.fog,
           f.environment,
           f.localLightWork,
-          vsmAtlasDepth !== null
+          vsmAtlasDepth !== null && vsmSamplingConstants !== null
             ? {
-                constants: resources.get(vsmSamplingConstants!) as GPUBuffer,
+                constants: resources.get(vsmSamplingConstants) as GPUBuffer,
                 descriptors: {
                   buffer: resources.get(finalLighting!) as GPUBuffer,
                   offset: f.finalPixelLighting!.plan.descriptorOffset,
@@ -913,10 +921,14 @@ function compileSceneGraph(
                 sampler: owners.surface.neutralLightingEntries.find((e) => e.binding === 16)!
                   .resource as GPUSampler
               }
-            : undefined
+            : undefined,
+          hzbRes ? (hzbRes.gpu_texture ?? hzbRes) : null
         );
       }
     );
+    if (builtHzb !== undefined) {
+      fogNode.read(builtHzb);
+    }
     if (clusters) {
       fogNode.read(clusters.parameters);
       fogNode.read(clusters.data);

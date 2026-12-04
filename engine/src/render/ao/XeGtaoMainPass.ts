@@ -1,5 +1,6 @@
 import { XE_GTAO_WORK_GUIDE_FORMAT } from "./XeGtaoDirectionalAbi.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
+import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
@@ -33,6 +34,7 @@ export class XeGtaoMainPass {
 
   private readonly layouts: Record<AmbientOcclusionMode, GPUBindGroupLayout>;
   private readonly pipelines: Readonly<Record<AmbientOcclusionMode, PreparedComputePipeline>>;
+  private readonly bindGroups = new GpuBindGroupCache();
   private readonly hilbertLut: GPUTexture;
 
   constructor(private readonly device: GPUDevice) {
@@ -126,7 +128,7 @@ export class XeGtaoMainPass {
     );
     const pass = graph.add(`XeGTAO/Main ${mode}`, {}, (_data, resources, context) => {
       const prepared = input.prepared;
-      const group = this.device.createBindGroup({
+      const group = this.bindGroups.create(this.device, {
         label: `XeGTAO/Main ${mode} bindings`,
         layout: this.layouts[mode],
         entries: [
@@ -163,6 +165,7 @@ export class XeGtaoMainPass {
   }
 
   destroy(): void {
+    this.bindGroups.clear();
     this.hilbertLut.destroy();
   }
 }

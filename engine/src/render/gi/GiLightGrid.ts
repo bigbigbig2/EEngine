@@ -271,7 +271,12 @@ export function giExtractLightRecords(lights: GPULightCollection | undefined): G
     const id = typeof (el as { id?: number }).id === "number" ? (el as { id: number }).id : fallbackId++;
     const intensity = Math.max(0, Number((el as { intensity?: number }).intensity ?? 1));
     const col = (el as { color?: { r: number; g: number; b: number } }).color ?? { r: 1, g: 1, b: 1 };
-    const ci: [number, number, number] = [col.r * intensity, col.g * intensity, col.b * intensity];
+    // Match LightDatabase.writeLightColor luminance normalization so colored local lights
+    // inject identical physical radiometric power into GI SurfaceCache and direct lighting.
+    const colLum = lum709(col.r, col.g, col.b);
+    if (colLum <= 1e-6 || intensity <= 1e-6) continue;
+    const scale = intensity / colLum;
+    const ci: [number, number, number] = [col.r * scale, col.g * scale, col.b * scale];
     const lum = lum709(ci[0], ci[1], ci[2]);
     if (lum <= 1e-6) continue;
 

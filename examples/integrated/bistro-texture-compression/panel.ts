@@ -39,8 +39,8 @@ export const PANEL = {
           label: "画质档位",
           kind: "select",
           choices: [
-            { value: "ultra", label: "旗舰光追级 (1.0× · Quality GI · Full SSSR)" },
-            { value: "balanced", label: "流畅均衡 (0.75× FSR3 · Balanced)" }
+            { value: "ultra", label: "极清光追 (0.77× FSR3 · Quality GI · Full SSSR)" },
+            { value: "balanced", label: "流畅高帧 (0.77× FSR3 · 全特效高性能)" }
           ],
           value: "balanced"
         },

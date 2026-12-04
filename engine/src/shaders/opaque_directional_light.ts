@@ -60,16 +60,17 @@ struct DirectionalPlaneSetup {
 }
 
 fn opaque_directional_plane(
-  decoded: EEngineVisibilityKeyResolveResult,
-  instance: EEngineFrameInstanceRecord
+  decoded: EEngineVisibilityKeyResolveResult
 ) -> DirectionalPlaneSetup {
   var result: DirectionalPlaneSetup;
-  result.flags = instance.source.flags;
-  if (vsm_constants.identity.z == 0u && (result.flags & ${GPU_INSTANCE_FLAGS.Unlit}u) != 0u) {
+  let slot = decoded.instance_slot;
+  let flags = frame_instances[slot].source.flags;
+  result.flags = flags;
+  if (vsm_constants.identity.z == 0u && (flags & ${GPU_INSTANCE_FLAGS.Unlit}u) != 0u) {
     result.valid = true;
     return result;
   }
-  let work = geometry_resolve_work(decoded, instance);
+  let work = geometry_resolve_work_slot(decoded);
   let count = surface_source_load(work);
   if (decoded.local_primitive >= count.y) {
     return result;
@@ -78,28 +79,45 @@ fn opaque_directional_plane(
   if (any(vertices >= vec3u(count.x))) {
     return result;
   }
-  let transform = eengine_instance_current_object_to_world(instance.source);
-  let position0 = surface_source_vertex_position(vertices.x);
-  let position1 = surface_source_vertex_position(vertices.y);
-  let position2 = surface_source_vertex_position(vertices.z);
+  let a0 = frame_instances[slot].source.current_affine_0;
+  let a1 = frame_instances[slot].source.current_affine_1;
+  let a2 = frame_instances[slot].source.current_affine_2;
+  let transform = mat4x4f(
+    vec4f(a0.x, a1.x, a2.x, 0.0),
+    vec4f(a0.y, a1.y, a2.y, 0.0),
+    vec4f(a0.z, a1.z, a2.z, 0.0),
+    vec4f(a0.w, a1.w, a2.w, 1.0)
+  );
+  resident_v5_bank = surface_cluster.bank;
+  let v5_m = resident_v5_meshlet(surface_cluster);
+  let v5_f = resident_v5_format(surface_cluster);
+  let v5_scale = exp2(f32(v5_f.position_step_log2));
+  let position0 = frame_vertex_position_v5_scaled(surface_cluster.vertex_byte, v5_m, v5_f, v5_scale, vertices.x);
+  let position1 = frame_vertex_position_v5_scaled(surface_cluster.vertex_byte, v5_m, v5_f, v5_scale, vertices.y);
+  let position2 = frame_vertex_position_v5_scaled(surface_cluster.vertex_byte, v5_m, v5_f, v5_scale, vertices.z);
   var p0 = (transform * vec4f(position0, 1.0)).xyz;
-  var p1 = (transform * vec4f(position1, 1.0)).xyz;
-  var p2 = (transform * vec4f(position2, 1.0)).xyz;
+  var raw: vec3f;
   ${
     wind
-      ? `if ((instance.source.flags & ${GPU_INSTANCE_FLAGS.WindAnimated}u) != 0u && foliage_wind_is_active()) {
-    let has_vc = surface_source_has_vertex_color();
-    let wind_bits = eengine_instance_wind_params_bits(instance.source);
+      ? `if ((flags & ${GPU_INSTANCE_FLAGS.WindAnimated}u) != 0u && foliage_wind_is_active()) {
+    var p1 = (transform * vec4f(position1, 1.0)).xyz;
+    var p2 = (transform * vec4f(position2, 1.0)).xyz;
+    let has_vc = (v5_f.mask & 32u) != 0u;
+    let wind_bits = bitcast<u32>(frame_instances[slot].source.bounds_max.w);
     let pivot = transform[3].xyz;
-    let bmin = instance.source.bounds_min.xyz;
-    let bmax = instance.source.bounds_max.xyz;
-    p0 += foliage_wind_displace(position0, surface_source_vertex_normal(vertices.x).xyz, p0, pivot, bmin, bmax, has_vc, select(vec4f(1.0), surface_source_vertex_color(vertices.x), has_vc), wind_bits, false);
-    p1 += foliage_wind_displace(position1, surface_source_vertex_normal(vertices.y).xyz, p1, pivot, bmin, bmax, has_vc, select(vec4f(1.0), surface_source_vertex_color(vertices.y), has_vc), wind_bits, false);
-    p2 += foliage_wind_displace(position2, surface_source_vertex_normal(vertices.z).xyz, p2, pivot, bmin, bmax, has_vc, select(vec4f(1.0), surface_source_vertex_color(vertices.z), has_vc), wind_bits, false);
+    let bmin = frame_instances[slot].source.bounds_min.xyz;
+    let bmax = frame_instances[slot].source.bounds_max.xyz;
+    p0 += foliage_wind_displace(position0, frame_vertex_normal_v5(surface_cluster.vertex_byte, v5_m, v5_f, vertices.x), p0, pivot, bmin, bmax, has_vc, select(vec4f(1.0), frame_vertex_color_v5(surface_cluster.vertex_byte, v5_m, v5_f, vertices.x), has_vc), wind_bits, false);
+    p1 += foliage_wind_displace(position1, frame_vertex_normal_v5(surface_cluster.vertex_byte, v5_m, v5_f, vertices.y), p1, pivot, bmin, bmax, has_vc, select(vec4f(1.0), frame_vertex_color_v5(surface_cluster.vertex_byte, v5_m, v5_f, vertices.y), has_vc), wind_bits, false);
+    p2 += foliage_wind_displace(position2, frame_vertex_normal_v5(surface_cluster.vertex_byte, v5_m, v5_f, vertices.z), p2, pivot, bmin, bmax, has_vc, select(vec4f(1.0), frame_vertex_color_v5(surface_cluster.vertex_byte, v5_m, v5_f, vertices.z), has_vc), wind_bits, false);
+    raw = cross(p1 - p0, p2 - p0);
+  } else {
+    let rot = mat3x3f(transform[0].xyz, transform[1].xyz, transform[2].xyz);
+    raw = cross(rot * (position1 - position0), rot * (position2 - position0));
   }`
-      : ""
+      : `let rot = mat3x3f(transform[0].xyz, transform[1].xyz, transform[2].xyz);
+  raw = cross(rot * (position1 - position0), rot * (position2 - position0));`
   }
-  let raw = cross(p1 - p0, p2 - p0);
   let length2 = dot(raw, raw);
   var normal = vec3f(0.0, 0.0, 1.0);
   if (length2 > 1e-20) {
@@ -123,27 +141,37 @@ fn main(
 ) {
   let pixel = id.xy;
   let in_bounds = all(pixel < view.dimensions.xy);
+  let direct = view.dimensions.w == 0u || view.dimensions.w == 4u;
+  let sun_active = native_physical_sun.solar_disabled == 0u &&
+    any(native_physical_sun.sun_irradiance > vec3f(0.0)) &&
+    native_physical_sun.sun_direction_world.y > -0.15;
+  let moon_active = native_physical_sun.moon_intensity > 0.0 &&
+    native_physical_sun.moon_direction_world.y > -0.15;
+  let need_directional = vsm_constants.identity.z != 0u || (direct && (sun_active || moon_active));
+  let need_vsm = vsm_constants.identity.z != 0u || vsm_constants.depth_range.w != 0.0;
+  let need_plane = need_directional && (need_vsm || ${clouds ? "(sun_active && cloud_parameters.control.x > 0.0)" : "false"});
   let frame_ok = geometry_frame.control.status == 0u;
   var raw_key = EENGINE_VISIBILITY_KEY_EMPTY;
-  if (in_bounds && frame_ok) {
-    raw_key = textureLoad(visibility, vec2i(pixel), 0).xy;
-  }
-  wg_keys[lane] = raw_key;
-  if (lane == 0u) {
-    wg_valid = 0u;
-    atomicStore(&wg_mixed, 0u);
-  }
-  workgroupBarrier();
-  if (!in_bounds || !frame_ok || all(raw_key == EENGINE_VISIBILITY_KEY_EMPTY) || any(raw_key != wg_keys[0])) {
-    atomicOr(&wg_mixed, 1u);
-  }
-  workgroupBarrier();
-  if (lane == 0u && atomicLoad(&wg_mixed) == 0u) {
-    let rep_decoded = eengine_visibility_key_decode(raw_key);
-    if (geometry_key_in_range(rep_decoded)) {
-      let rep_instance = frame_instances[rep_decoded.instance_slot];
-      if (rep_instance.generation == geometry_frame.control.generation) {
-        let rep_plane = opaque_directional_plane(rep_decoded, rep_instance);
+  var tile_broadcast = false;
+  if (need_plane) {
+    if (in_bounds && frame_ok) {
+      raw_key = textureLoad(visibility, vec2i(pixel), 0).xy;
+    }
+    wg_keys[lane] = raw_key;
+    if (lane == 0u) {
+      wg_valid = 0u;
+      atomicStore(&wg_mixed, 0u);
+    }
+    workgroupBarrier();
+    if (!in_bounds || !frame_ok || all(raw_key == EENGINE_VISIBILITY_KEY_EMPTY) || any(raw_key != wg_keys[0])) {
+      atomicOr(&wg_mixed, 1u);
+    }
+    workgroupBarrier();
+    if (lane == 0u && atomicLoad(&wg_mixed) == 0u) {
+      let rep_decoded = eengine_visibility_key_decode(raw_key);
+      if (geometry_key_in_range(rep_decoded) &&
+          frame_instances[rep_decoded.instance_slot].generation == geometry_frame.control.generation) {
+        let rep_plane = opaque_directional_plane(rep_decoded);
         if (rep_plane.valid) {
           wg_plane = rep_plane.world_plane;
           wg_flags = rep_plane.flags;
@@ -151,9 +179,44 @@ fn main(
         }
       }
     }
+    tile_broadcast = workgroupUniformLoad(&wg_valid) != 0u;
   }
-  let tile_broadcast = workgroupUniformLoad(&wg_valid) != 0u;
   if (!in_bounds) {
+    return;
+  }
+  if (!need_directional) {
+    textureStore(output, vec2i(pixel), vec4f(0.0, 0.0, 0.0, 1.0));
+    return;
+  }
+  if (!need_plane) {
+    if (!frame_ok) {
+      textureStore(output, vec2i(pixel), vec4f(0.0, 0.0, 0.0, 1.0));
+      return;
+    }
+    raw_key = textureLoad(visibility, vec2i(pixel), 0).xy;
+    if (all(raw_key == EENGINE_VISIBILITY_KEY_EMPTY)) {
+      textureStore(output, vec2i(pixel), vec4f(0.0, 0.0, 0.0, 1.0));
+      return;
+    }
+    let decoded = eengine_visibility_key_decode(raw_key);
+    if (!geometry_key_in_range(decoded) ||
+        frame_instances[decoded.instance_slot].generation != geometry_frame.control.generation) {
+      textureStore(output, vec2i(pixel), vec4f(0.0, 0.0, 0.0, 1.0));
+      return;
+    }
+    let flags = frame_instances[decoded.instance_slot].source.flags;
+    if ((flags & ${GPU_INSTANCE_FLAGS.Unlit}u) != 0u) {
+      textureStore(output, vec2i(pixel), vec4f(0.0, 0.0, 0.0, 1.0));
+      return;
+    }
+    var shadow = 1.0;
+    ${bendSss ? `if ((flags & ${GPU_INSTANCE_FLAGS.ReceivesShadow}u) != 0u) { shadow = min(shadow, textureLoad(bend_sss_mask, vec2i(pixel), 0).r); }` : ""}
+    var irradiance = vec3f(0.0);
+    if (shadow != 0.0) {
+      irradiance = atmosphere_sun_irradiance(view.camera.xyz, native_physical_sun, solar_transmittance, solar_sampler);
+      ${clouds ? "irradiance *= cloud_solar_world(view.camera.xyz);" : ""}
+    }
+    textureStore(output, vec2i(pixel), vec4f(clamp(irradiance, vec3f(-65504.0), vec3f(65504.0)), shadow));
     return;
   }
   if (!frame_ok || all(raw_key == EENGINE_VISIBILITY_KEY_EMPTY)) {
@@ -167,16 +230,12 @@ fn main(
     flags = wg_flags;
   } else {
     let decoded = eengine_visibility_key_decode(raw_key);
-    if (!geometry_key_in_range(decoded)) {
+    if (!geometry_key_in_range(decoded) ||
+        frame_instances[decoded.instance_slot].generation != geometry_frame.control.generation) {
       textureStore(output, vec2i(pixel), vec4f(0.0, 0.0, 0.0, 1.0));
       return;
     }
-    let instance = frame_instances[decoded.instance_slot];
-    if (instance.generation != geometry_frame.control.generation) {
-      textureStore(output, vec2i(pixel), vec4f(0.0, 0.0, 0.0, 1.0));
-      return;
-    }
-    let plane_setup = opaque_directional_plane(decoded, instance);
+    let plane_setup = opaque_directional_plane(decoded);
     if (!plane_setup.valid) {
       textureStore(output, vec2i(pixel), vec4f(0.0, 0.0, 0.0, 1.0));
       return;
@@ -206,9 +265,8 @@ fn main(
   }
   if (!resolved_fast) {
     let decoded = eengine_visibility_key_decode(raw_key);
-    let instance = frame_instances[decoded.instance_slot];
-    let work = geometry_resolve_work(decoded, instance);
-    let fallback_setup = native_geometry_setup(decoded, work, instance);
+    let work = geometry_resolve_work_slot(decoded);
+    let fallback_setup = native_geometry_setup_slot(decoded, work);
     let interpolation = winner_interpolate(
       fallback_setup.coefficients,
       vec2f(pixel) + vec2f(0.5),
@@ -224,14 +282,15 @@ fn main(
   }
   let receives = (flags & ${GPU_INSTANCE_FLAGS.ReceivesShadow}u) != 0u;
   var shadow = 1.0;
-  let direct = view.dimensions.w == 0u || view.dimensions.w == 4u;
   if ((direct || vsm_constants.identity.z == 1u) && receives) {
-    let raw_face = native_safe_normal(world_plane.xyz, vec3f(0.0, 0.0, 1.0));
-    let face = select(raw_face, -raw_face, dot(raw_face, view.camera.xyz - position) < 0.0);
-    var incident: GpuPrimitiveTypeTable;
-    incident.direction = normalize(native_physical_sun.sun_direction_world);
-    incident.color = vec3f(1.0);
-    shadow = vsm_sample_directional(position, face, incident, pixel);
+    if (need_vsm) {
+      let raw_face = native_safe_normal(world_plane.xyz, vec3f(0.0, 0.0, 1.0));
+      let face = select(raw_face, -raw_face, dot(raw_face, view.camera.xyz - position) < 0.0);
+      var incident: GpuPrimitiveTypeTable;
+      incident.direction = normalize(native_physical_sun.sun_direction_world);
+      incident.color = vec3f(1.0);
+      shadow = vsm_sample_directional(position, face, incident, pixel);
+    }
     ${bendSss ? `if (vsm_constants.identity.z == 0u) { shadow = min(shadow, textureLoad(bend_sss_mask, vec2i(pixel), 0).r); }` : ""}
   }
   if (vsm_constants.identity.z != 0u) {

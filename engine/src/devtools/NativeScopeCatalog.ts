@@ -1,6 +1,9 @@
 import type { ScopeDescriptor } from "./MetricCatalog.js";
 /** Static source call-site identities; labels and runtime strings never classify work. */
 export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
+  { id: 343, owner: "LocalVsmPass", name: "LocalVSM/raster", domain: "gpu", role: "production" },
+  { id: 342, owner: "LocalVsmPass", name: "LocalVSM/allocate", domain: "gpu", role: "production" },
+  { id: 341, owner: "LocalVsmPass", name: "LocalVSM/demand", domain: "gpu", role: "production" },
   { id: 340, owner: "LightningBoltPass", name: "Lightning/BoltRender", domain: "gpu", role: "production" },
   { id: 339, owner: "PrecipitationPass", name: "Precipitation/render", domain: "gpu", role: "production" },
   { id: 338, owner: "PrecipitationPass", name: "Precipitation/simulate", domain: "gpu", role: "production" },
@@ -715,6 +718,10 @@ export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
   { id: 334, owner: "BendScreenSpaceShadowsPass", name: "Foliage/bend screen-space shadows", domain: "gpu", role: "production" },
   { id: 335, owner: "GroundCoverPass", name: "Foliage/ground cover deferred shade", domain: "gpu", role: "production" },
   { id: 336, owner: "VsmAtlasRasterPass", name: "VSM/static-layer page-confined raster", domain: "gpu", role: "production" },
+  { id: 344, owner: "OpaqueDeferredLightingPass", name: "Opaque deferred/local lights & VSM", domain: "gpu", role: "production" },
+  { id: 345, owner: "OpaqueDeferredLightingPass", name: "Opaque deferred/GI & environment", domain: "gpu", role: "production" },
+  { id: 346, owner: "FogView", name: "FogView/inject & scatter", domain: "gpu", role: "production" },
+  { id: 347, owner: "FogView", name: "FogView/integrate", domain: "gpu", role: "production" },
   { id: 291, owner: "Cloud", name: "Cloud/demand", domain: "gpu", role: "production" },
   {id:265,owner:"Fog",name:"Fog/source injection",domain:"gpu",role:"production"},
   {id:266,owner:"Fog",name:"Fog/media coefficients",domain:"gpu",role:"production"},

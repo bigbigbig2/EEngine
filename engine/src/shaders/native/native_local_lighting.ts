@@ -24,29 +24,31 @@ export function nativeLocalLighting(
   const localShadowHelpers = finalPixel && localShadows ? VSM_LOCAL_SAMPLING_WGSL : "";
   const localShadowEval =
     finalPixel && localShadows
-      ? `if ((light_flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u && lighting_ranges.local_shadow_meta.w > 0u) {
-      shadow = vsm_sample_local_shadow(light_shadow_id, geometry.position, geometry.geometric_normal, pixel);
+      ? `if (shadow > 0.0 && (light_flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u && lighting_ranges.local_shadow_meta.w > 0u) {
+      shadow = min(shadow, vsm_sample_local_shadow(light_shadow_id, light_pos, geometry.position, geometry.geometric_normal, pixel));
     }`
       : "";
   const localContactEval =
     finalPixel && localContactShadows
-      ? `let cs_channel = select(
-      select(
+      ? `if (shadow > 0.0) {
+      let cs_channel = select(
         select(
-          select(-1, 3, tuple == lighting_ranges.local_contact_tuples.w),
-          2,
-          tuple == lighting_ranges.local_contact_tuples.z
+          select(
+            select(-1, 3, tuple == lighting_ranges.local_contact_tuples.w),
+            2,
+            tuple == lighting_ranges.local_contact_tuples.z
+          ),
+          1,
+          tuple == lighting_ranges.local_contact_tuples.y
         ),
-        1,
-        tuple == lighting_ranges.local_contact_tuples.y
-      ),
-      0,
-      tuple == lighting_ranges.local_contact_tuples.x
-    );
-    if (cs_channel >= 0 && cs_channel < i32(textureNumLayers(local_contact_shadow_mask))) {
-      let cs_dims = vec2i(textureDimensions(local_contact_shadow_mask));
-      let cs_coord = clamp(vec2i(pixel) >> vec2u(1u), vec2i(0), cs_dims - vec2i(1));
-      shadow = min(shadow, textureLoad(local_contact_shadow_mask, cs_coord, cs_channel, 0).r);
+        0,
+        tuple == lighting_ranges.local_contact_tuples.x
+      );
+      if (cs_channel >= 0 && cs_channel < i32(textureNumLayers(local_contact_shadow_mask))) {
+        let cs_dims = vec2i(textureDimensions(local_contact_shadow_mask));
+        let cs_coord = clamp(vec2i(pixel) >> vec2u(1u), vec2i(0), cs_dims - vec2i(1));
+        shadow = min(shadow, textureLoad(local_contact_shadow_mask, cs_coord, cs_channel, 0).r);
+      }
     }`
       : "";
   return {
@@ -73,21 +75,36 @@ fn native_local_accumulate(tuple: u32, geometry: SurfaceGeometry, material: Stan
   var incident: GpuPrimitiveTypeTable;
   var light_flags = 0u;
   var light_shadow_id = 0u;
+  var light_pos = vec3f(0.0);
   if tuple >> 24u == 0u {
     let source = ${POINT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
     light_flags = source.flags;
     light_shadow_id = source.shadow_id;
+    light_pos = source.position;
     incident = get_point_light_info(source, geometry.position);
   } else {
     let source = ${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
     light_flags = source.flags;
     light_shadow_id = source.shadow_id;
+    light_pos = source.position;
     incident = get_spot_light_info(source, geometry.position);
   }
   if any(incident.color != vec3f(0.0)) {
+    let can_light =
+      dot(geometry.shading_normal, incident.direction) > 0.0 ||
+      material.translucencyWeight > 0.0 ||
+      (material.coatFactor > 0.0 && dot(material.coatNormal, incident.direction) > 0.0);
+    if (!can_light) {
+      return;
+    }
+    // Evaluate cheap 1-tap half-res contact shadow before 14-tap Local VSM PCSS:
+    // min(contact, vsm) is commutative so fully contact-occluded pixels skip VSM entirely.
     var shadow = 1.0;
-    ${localShadowEval}
     ${localContactEval}
+    ${localShadowEval}
+    if (shadow <= 0.0) {
+      return;
+    }
     incident.color *= native_light_visibility(shadow, native_micro_visibility(incident.direction, occlusion));
     re_direct_physical(incident, geometry, material, reflected);
   }

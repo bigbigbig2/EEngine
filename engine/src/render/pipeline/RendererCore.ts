@@ -323,13 +323,22 @@ export class Renderer {
     const ao = this._ambientOcclusionSettings;
     const aoEnabled =
       !bootstrap && native.hasOpaqueLit && ao.enabled && ao.strength > 0 && publication.bins.length > 0;
+    const sunAboveHorizon = scene.physical_environment.sunDirectionWorld[1]! > -0.01;
     const shadow =
       !bootstrap && lit &&
       world.physical !== null &&
       scene.physical_environment.solarEnabled &&
+      sunAboveHorizon &&
       this._shadowVisibilityEnabled &&
       world.vsm !== null &&
       world.vsm.profile !== "shadow-disabled";
+    const localShadowsReady =
+      !bootstrap &&
+      native.hasLit &&
+      this._vsmSettings.localShadowsEnabled &&
+      world.vsm !== null &&
+      world.vsm.profile !== "shadow-disabled" &&
+      world.vsm.capabilities.localReservedSlots > 0;
     const policy = frameTemporalPolicy({
       internalWidth: state.width,
       internalHeight: state.height,
@@ -533,9 +542,11 @@ export class Renderer {
           }),
           this._vsmAllocatePages.preparePipelines(),
           this._vsmAtlasRaster.preparePipelines(),
-          this._vsmInvalidation.preparePipelines(),
-          this._localVsmPass.preparePipelines()
+          this._vsmInvalidation.preparePipelines()
         );
+      }
+      if (shadow || localShadowsReady) {
+        jobs.push(this._localVsmPass.preparePipelines());
       }
       if (isSssrDebug(debug)) {
         jobs.push(this._sssrDebug.preparePipelines(sssrDebugPipeline(debug, reflectionEnabled)));
@@ -2452,6 +2463,7 @@ export class Renderer {
     };
     for (const feature of [
       "primitive-index",
+      "shader-f16",
       "subgroups",
       "timestamp-query",
       "float32-blendable",
@@ -4122,7 +4134,10 @@ export class Renderer {
           sunDirection: sunDirNorm,
           sunIrradiance: giSunIrradiance,
           lightEpoch: environment.lights.publicationRevision,
-          environmentEpoch: environmentGeneration ?? 0,
+          environmentEpoch:
+            environmentSource === "authored"
+              ? (environment.lights.authoredIbl.publicationRevision | 0x80000000) >>> 0
+              : (environmentGeneration ?? world.physical?.queryGeneration ?? 0),
           resetHistory: cameraCut || cameraChanged,
           // Prepared transactions join this frame's submit and run their pre-finish work after GI.
           trailingTransactions: this._frameCoordinator.hasPendingTransactions
@@ -4142,10 +4157,12 @@ export class Renderer {
       const identityHistory = state.temporal.histories.state("identity");
       const colorHistory = state.temporal.histories.state("color");
       const sunDirection = scene.physical_environment.snapshot().sunDirectionWorld;
+      const sunAboveHorizon = sunDirection[1]! > -0.01;
       const vsmEnabled =
         !bootstrapShading && (hasLit || (scene.volumetrics.enabled && scene.volumetrics.heightFog.shadows)) &&
         world.physical !== null &&
         scene.physical_environment.solarEnabled &&
+        sunAboveHorizon &&
         this._shadowVisibilityEnabled &&
         world.vsm !== null &&
         world.vsm.profile !== "shadow-disabled";
@@ -4543,8 +4560,12 @@ export class Renderer {
       }
       if ((!bootstrapShading && hasLit) || scene.volumetrics.enabled) {
         const publication = localLightPublication(environment.lights);
+        // Frostbite / id Tech 7 small-light direct threshold: <= 16 lights skip the 8-pass 3D
+        // cluster build (LOCAL_LIGHT_MODE.DIRECT = 1) and run range-culled direct loops in shaders.
+        const lightCount = publication.ids.length;
+        const localLightMode: 0 | 1 | 2 = lightCount === 0 ? 0 : lightCount <= 16 ? 1 : 2;
         const lookupCount =
-          publication.ids.length === 0 ? 1 : Math.ceil(width / 32) * Math.ceil(height / 32) * 24;
+          localLightMode === 2 ? Math.ceil(width / 32) * Math.ceil(height / 32) * 24 : 1;
         const descriptorCount = vsmEnabled
           ? vsmSamplingDescriptorCount(
               world.vsm!.capabilities.virtualPagesPerAxis,
@@ -4598,7 +4619,7 @@ export class Renderer {
           },
           frameIndex,
           deviceEpoch: this.deviceEpoch,
-          mode: publication.ids.length === 0 ? 0 : 2,
+          mode: localLightMode,
           media: scene.volumetrics.enabled
         });
       }
@@ -4862,7 +4883,10 @@ export class Renderer {
           const cs = scene.contactShadows;
           const wanted = cs.enabled === true || (cs.enabled === "auto" && gcActive);
           if (!wanted) return false;
-          if (world.physical !== null) return true;
+          if (world.physical !== null) {
+            const pe = scene.physical_environment;
+            return pe.solarEnabled && pe.sunDirectionWorld[1] > -0.15;
+          }
           return scene.lights.elements.some((l) => (l as DirectionalLight).isDirectionalLight === true);
         })(),
         hasLocalBendSss: heroContactLights.length > 0,

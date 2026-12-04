@@ -457,6 +457,35 @@ fn gi_screen_probe_place(@builtin(global_invocation_id) id: vec3u) {
       if !centerMatchesWinner {
         receiver = cands[bestIdx];
       }
+      // UE5 Lumen foliage / high-frequency canopy stabilization: when >= 5 samples in a 16x16 tile
+      // share tight depth (<= 8%) yet have no >= 3 coplanar cluster (bestSupport <= 2), the tile is
+      // dense micro-leaf foliage/hedge. Anchor the probe on the shallowest outer-shell leaf with
+      // the outward-averaged macro canopy normal so rays trace out of the canopy instead of
+      // self-intersecting interior leaves (eliminates 16x16 black/white polka-dot boiling).
+      if validCnt >= 5u && bestSupport <= 2u {
+        let camPos = gi_view_camera.view_matrix_inverse[3].xyz;
+        var sameDepthCnt = 0u;
+        var outerIdx = bestIdx;
+        var outerDepth = cands[bestIdx].positionDepth.w;
+        var avgN = vec3f(0.0);
+        for (var i = 0u; i < validCnt; i++) {
+          let di = cands[i].positionDepth.w;
+          if abs(di - bestDepth) / max(bestDepth, 0.1) <= 0.08 {
+            sameDepthCnt += 1u;
+            let toCam = camPos - cands[i].positionDepth.xyz;
+            let ni = select(-norms[i], norms[i], dot(norms[i], toCam) >= 0.0);
+            avgN += ni;
+            if di < outerDepth {
+              outerDepth = di;
+              outerIdx = i;
+            }
+          }
+        }
+        if sameDepthCnt >= 4u && dot(avgN, avgN) > 1e-4 {
+          receiver = cands[outerIdx];
+          receiver.normalPlane = vec4f(normalize(avgN), receiver.normalPlane.w);
+        }
+      }
     }
   }
 
@@ -1143,6 +1172,9 @@ fn gi_screen_probe_capture_lit(@builtin(global_invocation_id) id: vec3u) {
   let invPreExp = 1.0 / preExp;
   var loSum = vec3f(0.0);
   var coverage = 0u;
+  var pixCount = 0u;
+  var maxPixRgb = vec3f(0.0);
+  var maxPixLum = 0.0;
   var gradient = vec2f(0.0);
   var firstOffset = vec2f(0.0);
   var firstRise = 0.0;
@@ -1151,22 +1183,45 @@ fn gi_screen_probe_capture_lit(@builtin(global_invocation_id) id: vec3u) {
   for (var row = first.y; row < end.y; row++) {
     for (var column = first.x; column < end.x; column++) {
       let pixel = vec2i(i32(column), i32(row));
-      if any(textureLoad(gi_cap_visibility, pixel, 0).xy != anchorKey) {
+      let visKey = textureLoad(gi_cap_visibility, pixel, 0).xy;
+      if !eengine_visibility_key_is_valid(visKey) {
         continue;
       }
       let reverseZ = textureLoad(gi_cap_depth, pixel, 0);
       if !(reverseZ > 0.0 && reverseZ <= 1.0) {
         continue;
       }
-      var rgb = max(eengine_linear_rec2020_to_rec709(textureLoad(gi_cap_hdr, pixel, 0).rgb * invPreExp), vec3f(0.0));
-      let lum = dot(rgb, vec3f(0.2126, 0.7152, 0.0722));
-      if !(lum >= 0.0 && lum < 1e20) {
+      // Accept micro-triangles on the same continuous surface plane (<= 2.5% reverse-Z delta)
+      // in addition to exact anchorKey matches so high-density VG meshes maintain full 4x4 coverage
+      // without mixing foreground silhouettes and background walls.
+      let sameTri = all(visKey == anchorKey);
+      if !sameTri && abs(reverseZ - anchorZ) > anchorZ * 0.025 {
         continue;
       }
-      if lum > 16.0 {
-        rgb *= 16.0 / lum;
+      var rgb = max(eengine_linear_rec2020_to_rec709(textureLoad(gi_cap_hdr, pixel, 0).rgb * invPreExp), vec3f(0.0));
+      let lum = dot(rgb, vec3f(0.2126, 0.7152, 0.0722));
+      let peak = max(rgb.r, max(rgb.g, rgb.b));
+      let energy = max(lum, peak * 0.65);
+      if !(energy >= 0.0 && energy < 1e20) {
+        continue;
+      }
+      // UE5 Lumen-style C1 soft-knee firefly compression using max(lum, peak*0.65):
+      // leaves physical diffuse bounce (<= 3.0) 100% linear while compressing both white glints
+      // and highly saturated blue/green/red emissive bulbs (which otherwise evade Rec.709 lum by 14x).
+      let knee = 3.0;
+      let cap = 6.0;
+      var cEnergy = energy;
+      if energy > knee {
+        let excess = energy - knee;
+        cEnergy = knee + (cap - knee) * (excess / (excess + (cap - knee)));
+        rgb *= cEnergy / energy;
+      }
+      if cEnergy > maxPixLum {
+        maxPixLum = cEnergy;
+        maxPixRgb = rgb;
       }
       loSum += rgb;
+      pixCount += 1u;
       coverage |= gi_lit_footprint_bit(vec2u(column, row) - first);
       if !hasPlane && any(pixel != anchor) {
         let offset = vec2f(pixel - anchor);
@@ -1187,7 +1242,17 @@ fn gi_screen_probe_capture_lit(@builtin(global_invocation_id) id: vec3u) {
       }
     }
   }
-  let radiance = loSum / f32(max(countOneBits(coverage), 1u));
+  // Reject an isolated 1-pixel specular/emissive spike (> 4x remaining mean) inside a >= 4 px cell.
+  var outCount = max(pixCount, 1u);
+  if pixCount >= 4u {
+    let remMean = max(loSum - maxPixRgb, vec3f(0.0)) / f32(pixCount - 1u);
+    let remMeanEnergy = max(dot(remMean, vec3f(0.2126, 0.7152, 0.0722)), max(remMean.r, max(remMean.g, remMean.b)) * 0.65);
+    if maxPixLum > remMeanEnergy * 4.0 + 0.5 {
+      loSum = max(loSum - maxPixRgb, vec3f(0.0));
+      outCount = pixCount - 1u;
+    }
+  }
+  let radiance = loSum / f32(outCount);
   textureStore(gi_cap_out, id.xy, vec4u(
     pack2x16float(radiance.rg), pack2x16float(vec2f(radiance.b, 0.0)) | (coverage << 16u),
     bitcast<u32>(anchorZ), pack2x16float(gradient)));
@@ -1585,6 +1650,7 @@ var<workgroup> wg_nbr_norm: array<vec3f, 9>;
 var<workgroup> wg_nbr_t: array<vec3f, 9>;
 var<workgroup> wg_nbr_b: array<vec3f, 9>;
 var<workgroup> wg_nbr_weight: array<f32, 9>;
+var<workgroup> wg_nbr_iso_weight: array<f32, 9>;
 var<workgroup> wg_nbr_coord: array<vec2i, 9>;
 var<workgroup> wg_center_hist: f32;
 var<workgroup> wg_center_stale: f32;
@@ -1633,6 +1699,7 @@ fn gi_screen_probe_oct_spatial_sh(
     wg_nbr_pos[lid] = vec3f(0.0);
     wg_nbr_norm[lid] = vec3f(0.0, 1.0, 0.0);
     wg_nbr_weight[lid] = 0.0;
+    wg_nbr_iso_weight[lid] = 0.0;
     if cGeom.normalValid.w > 0.5 && all(at >= vec2i(0)) && all(at < vec2i(grid)) {
       let nIdx = u32(at.y) * grid.x + u32(at.x);
       let nGeom = gi_probe_geometry[nIdx];
@@ -1655,9 +1722,9 @@ fn gi_screen_probe_oct_spatial_sh(
           // Plane-distance gate preserves grazing coplanar walls while blocking 0.22 m thin walls & steps.
           let planeDist = abs(dot(nPos - cPos, cN));
           let maxPlane = max(0.12, cDepth * 0.025);
+          let d2 = f32(off.x * off.x + off.y * off.y);
+          let spatial = exp(-d2 * 0.12);
           if nDot >= 0.78 && relD <= 0.22 && planeDist <= maxPlane {
-            let d2 = f32(off.x * off.x + off.y * off.y);
-            let spatial = exp(-d2 * 0.12);
             let w = spatial * exp(-planeDist / max(maxPlane * 0.5, 0.04)) * pow(nDot, 6.0);
             let nb = gi_probe_basis(nN);
             wg_nbr_pos[lid] = nPos;
@@ -1666,6 +1733,16 @@ fn gi_screen_probe_oct_spatial_sh(
             wg_nbr_b[lid] = nb[1];
             wg_nbr_weight[lid] = w;
             atomicAdd(&wg_coplanar_cnt, 1u);
+          } else if relD <= 0.075 && length(nPos - cPos) <= max(0.45, cDepth * 0.06) {
+            // UE5 Lumen foliage / high-frequency micro-geometry fallback: share hemisphere radiance
+            // across same-depth leaf/railing clusters ONLY when strict coplanar neighbors < 2.
+            let isoW = spatial * exp(-relD * 28.0) * (0.20 + 0.80 * max(nDot, 0.0));
+            let nb = gi_probe_basis(nN);
+            wg_nbr_pos[lid] = nPos;
+            wg_nbr_norm[lid] = nN;
+            wg_nbr_t[lid] = nb[0];
+            wg_nbr_b[lid] = nb[1];
+            wg_nbr_iso_weight[lid] = isoW;
           }
         }
       }
@@ -1704,9 +1781,13 @@ fn gi_screen_probe_oct_spatial_sh(
     var maxTapSky = select(0.0, select(0.0, 1.0, cIsSky), cValid);
     var maxTapW = select(0.0, 1.0, cValid);
 
-    // Parallax-corrected directional gather across 3x3 coplanar neighbors.
+    // Parallax-corrected directional gather across 3x3 coplanar neighbors (plus same-depth foliage
+    // isotropic reuse when coplanarNbrs < 2 to eliminate 16x16 polka-dot boiling on hedges/leaves).
+    let useIsoReuse = atomicLoad(&wg_coplanar_cnt) < 2u;
     for (var k = 1u; k < 9u; k++) {
-      let nw = wg_nbr_weight[k];
+      let strictW = wg_nbr_weight[k];
+      let isIsoNbr = strictW <= 1e-4;
+      let nw = select(strictW, select(0.0, wg_nbr_iso_weight[k] * 0.75, useIsoReuse), isIsoNbr);
       if nw <= 1e-4 {
         continue;
       }
@@ -1783,15 +1864,19 @@ fn gi_screen_probe_oct_spatial_sh(
         let pHitN = nPos + dFromNbr * nVal.a;
         let fromCenter = pHitN - cPos;
         let fcLen = length(fromCenter);
-        if fcLen <= 0.03 || dot(fromCenter, cN) <= 0.0 {
+        if !isIsoNbr {
+          if fcLen <= 0.03 || dot(fromCenter, cN) <= 0.0 {
+            continue;
+          }
+          let cosAng = dot(fromCenter / fcLen, dCenter);
+          if cosAng < 0.80 {
+            continue;
+          }
+          let angNorm = saturate((cosAng - 0.80) * 5.0);
+          parallaxW = angNorm * angNorm;
+        } else if fcLen <= 0.08 {
           continue;
         }
-        let cosAng = dot(fromCenter / fcLen, dCenter);
-        if cosAng < 0.80 {
-          continue;
-        }
-        let angNorm = saturate((cosAng - 0.80) * 5.0);
-        parallaxW = angNorm * angNorm;
       }
 
       let w = nw * parallaxW;
@@ -2808,7 +2893,7 @@ fn gi_pixel_temporal_resolve(@builtin(global_invocation_id) id: vec3u) {
     out_g = mix(prev_g, cur_g, alpha);
     out_b = mix(prev_b, cur_b, alpha);
     outSky = mix(prevSky, curSky, alpha);
-    outConf = select(max(curConf, saturate(outHist / 3.0)), curConf, usedWorldFallback);
+    outConf = select(max(curConf, saturate(outHist / 3.0)), max(curConf, saturate(outHist / 5.0) * 0.85), usedWorldFallback);
     reactivity = select(select(0.0, 0.45, lightingResponse), 0.35, usedWorldFallback);
   } else if hasCur {
     outHist = 1.0;
@@ -2967,6 +3052,15 @@ fn gi_pixel_spatial_filter(@builtin(global_invocation_id) id: vec3u) {
 
   let phiLum = max(4.0 * sigmaLum, cLum * 0.35) + 1e-4;
 
+  var soft_r = vec4f(0.0);
+  var soft_g = vec4f(0.0);
+  var soft_b = vec4f(0.0);
+  var softSky = 0.0;
+  var softConf = 0.0;
+  var softReact = 0.0;
+  var softHist = 0.0;
+  var softW = 0.0;
+
   // 2. 3x3 B3-spline À-Trous edge-preserving filter (step = ${stepI}).
   let stepI = ${stepI};
   for (var dy = -1; dy <= 1; dy++) {
@@ -2977,8 +3071,10 @@ fn gi_pixel_spatial_filter(@builtin(global_invocation_id) id: vec3u) {
       let m = textureLoad(gi_in_meta, p, 0);
       if m.a <= 0.0 || m.b <= 0.0 { continue; }
       let relD = abs(m.b - cDepth) * invDepth;
+      if relD >= 0.045 { continue; }
       let nDot = max(dot(gi_probe_oct_decode(m.xy), cN), 0.0);
-      if relD >= 0.045 || nDot <= 0.82 { continue; }
+      let isStrict = nDot > 0.82;
+      if !isStrict && (relD >= 0.032 || nDot <= 0.25) { continue; }
       let r1 = textureLoad(gi_in_sh1, p, 0);
       let sc = unpack2x16float(r1.z);
       if sc.y <= 1e-4 { continue; }
@@ -2988,22 +3084,48 @@ fn gi_pixel_spatial_filter(@builtin(global_invocation_id) id: vec3u) {
       let nb = vec4f(unpack2x16float(r1.x), unpack2x16float(r1.y));
       let nLum = dot(max(vec3f(nr.x, ng.x, nb.x), vec3f(0.0)), vec3f(0.2126, 0.7152, 0.0722)) * GI_PROBE_INTERNAL_INV_SCALE;
       let kSpatial = select(0.25, 0.50, dx == 0 || dy == 0);
-      let geoW = smoothstep(0.045, 0.008, relD) * exp(-relD * 32.0) * pow(nDot, 8.0);
       let lumW = select(1.0, exp(-abs(cLum - nLum) / phiLum), totalW > 0.5);
-      let w = kSpatial * geoW * lumW;
-      if w <= 1e-5 { continue; }
       let rh = unpack2x16float(r1.w);
-      let nVar = max(textureLoad(gi_in_moments, p, 0).z, 0.0);
-      sh_r += nr * w;
-      sh_g += ng * w;
-      sh_b += nb * w;
-      skyAcc += sc.x * w;
-      confAcc += sc.y * w;
-      reactAcc += rh.x * w;
-      histAcc += rh.y * w;
-      varAcc += nVar * w * w;
-      totalW += w;
+      if isStrict {
+        let geoW = smoothstep(0.045, 0.008, relD) * exp(-relD * 32.0) * pow(nDot, 8.0);
+        let w = kSpatial * geoW * lumW;
+        if w <= 1e-5 { continue; }
+        let nVar = max(textureLoad(gi_in_moments, p, 0).z, 0.0);
+        sh_r += nr * w;
+        sh_g += ng * w;
+        sh_b += nb * w;
+        skyAcc += sc.x * w;
+        confAcc += sc.y * w;
+        reactAcc += rh.x * w;
+        histAcc += rh.y * w;
+        varAcc += nVar * w * w;
+        totalW += w;
+      } else {
+        // Isolated foliage / curved micro-feature same-depth backup (only blended when strict support < 1.35).
+        let sw = kSpatial * smoothstep(0.032, 0.004, relD) * exp(-relD * 36.0) * (0.25 + 0.75 * nDot) * lumW;
+        if sw <= 1e-5 { continue; }
+        soft_r += nr * sw;
+        soft_g += ng * sw;
+        soft_b += nb * sw;
+        softSky += sc.x * sw;
+        softConf += sc.y * sw;
+        softReact += rh.x * sw;
+        softHist += rh.y * sw;
+        softW += sw;
+      }
     }
+  }
+  if totalW < 1.35 && softW > 1e-4 {
+    let blendW = saturate((1.35 - totalW) * (1.0 / 0.35)) * 0.65;
+    let invSoft = blendW / softW;
+    sh_r += soft_r * invSoft;
+    sh_g += soft_g * invSoft;
+    sh_b += soft_b * invSoft;
+    skyAcc += softSky * invSoft;
+    confAcc += softConf * invSoft;
+    reactAcc += softReact * invSoft;
+    histAcc += softHist * invSoft;
+    totalW += blendW;
   }
 
   if totalW > 1e-5 {

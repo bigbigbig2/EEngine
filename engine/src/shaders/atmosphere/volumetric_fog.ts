@@ -249,6 +249,7 @@ ${vsmBlock}
 @group(0) @binding(9) var repeat_sampler: sampler;
 @group(0) @binding(10) var output_scatter: texture_storage_3d<rgba16float, write>;
 @group(0) @binding(13) var sky_view_lut: texture_2d<f32>;
+@group(0) @binding(14) var hzb_depth: texture_2d<f32>;
 ${localLightBindings}
 
 // Godot 4 volumetric_fog_process.glsl (MIT, rev 40be60ed): 16-frame 3D Halton map + integer hash3f.
@@ -298,6 +299,34 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let history_valid = (fog.control_and_counts.x & FOG_FLAG_HISTORY_VALID_BIT) != 0u;
 
   let center_uv = (vec2f(id.xy) + 0.5) / dims_f.xy;
+  // Frostbite 2015 / UE5 Volumetric Fog conservative HZB occlusion early-out:
+  // HZB.r stores the conservative minimum Reverse-Z (farthest opaque surface; 0.0 = sky).
+  // Scanning the 3x3 HZB neighborhood with a 1.5-slice Z margin guarantees zero silhouette seams
+  // across trilinear sampling & 5-tap XY spatial filtering; alpha = -1.0 invalidates history on disocclusion.
+  let hzb_dims = vec2i(textureDimensions(hzb_depth));
+  if (hzb_dims.x > 1 && hzb_dims.y > 1 && id.z >= 2u) {
+    let hzb_center = clamp(vec2i(center_uv * vec2f(hzb_dims)), vec2i(0), hzb_dims - vec2i(1));
+    var min_rz = 1.0;
+    for (var hy = -1; hy <= 1; hy++) {
+      for (var hx = -1; hx <= 1; hx++) {
+        let hc = clamp(hzb_center + vec2i(hx, hy), vec2i(0), hzb_dims - vec2i(1));
+        min_rz = min(min_rz, textureLoad(hzb_depth, hc, 0).x);
+      }
+    }
+    if (min_rz > 0.0) {
+      let occ_clip = fog.inv_view_proj[2] * min_rz + fog.inv_view_proj[3];
+      if (occ_clip.w > 1e-6) {
+        let occ_world = occ_clip.xyz / occ_clip.w;
+        let cam_fwd = normalize(fog.camera_forward_and_start.xyz);
+        let max_occ_z = dot(occ_world - camera_world, cam_fwd);
+        let safe_slice_z = fog_froxel_slice_to_depth(max(f32(id.z) - 1.5, 0.0) / dims_f.z, near_m, far_m);
+        if (max_occ_z > 0.0 && safe_slice_z > max_occ_z) {
+          textureStore(output_scatter, id, vec4f(0.0, 0.0, 0.0, -1.0));
+          return;
+        }
+      }
+    }
+  }
   let center_slice = (f32(id.z) + 0.5) / dims_f.z;
   let center_depth = fog_froxel_slice_to_depth(center_slice, near_m, far_m);
   let center_world = fog_world_pos_from_uv_depth(center_uv, center_depth, fog.inv_view_proj, camera_world);
@@ -662,27 +691,30 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 
     if (ds > 1e-6) {
       let iz = i32(z);
-      var sample_val = fog_sanitize_vec4(textureLoad(scatter_volume, vec3i(cx, cy, iz), 0));
-      if (filter_strength > 0.001) {
-        let nl = fog_sanitize_vec4(textureLoad(scatter_volume, vec3i(xl, cy, iz), 0));
-        let nr = fog_sanitize_vec4(textureLoad(scatter_volume, vec3i(xr, cy, iz), 0));
-        let nd = fog_sanitize_vec4(textureLoad(scatter_volume, vec3i(cx, yd, iz), 0));
-        let nu = fog_sanitize_vec4(textureLoad(scatter_volume, vec3i(cx, yu, iz), 0));
-        let filtered = sample_val * 0.5 + (nl + nr + nd + nu) * 0.125;
-        sample_val = mix(sample_val, filtered, filter_strength);
-      }
-      let in_scat = sample_val.rgb;
-      let extinction = sample_val.a;
+      let raw_sample = textureLoad(scatter_volume, vec3i(cx, cy, iz), 0);
+      if (raw_sample.a >= 0.0) {
+        var sample_val = fog_sanitize_vec4(raw_sample);
+        if (filter_strength > 0.001) {
+          let nl = fog_sanitize_vec4(textureLoad(scatter_volume, vec3i(xl, cy, iz), 0));
+          let nr = fog_sanitize_vec4(textureLoad(scatter_volume, vec3i(xr, cy, iz), 0));
+          let nd = fog_sanitize_vec4(textureLoad(scatter_volume, vec3i(cx, yd, iz), 0));
+          let nu = fog_sanitize_vec4(textureLoad(scatter_volume, vec3i(cx, yu, iz), 0));
+          let filtered = sample_val * 0.5 + (nl + nr + nd + nu) * 0.125;
+          sample_val = mix(sample_val, filtered, filter_strength);
+        }
+        let in_scat = sample_val.rgb;
+        let extinction = sample_val.a;
 
-      // Energy-conserving analytical step (Hillaire SIGGRAPH 2015 Eq. 11).
-      let sample_t = exp(-min(extinction * ds, 60.0));
-      let s_int = select(
-        in_scat * ds,
-        (in_scat - in_scat * sample_t) / extinction,
-        extinction > 1e-5
-      );
-      accum_l += accum_t * s_int;
-      accum_t *= sample_t;
+        // Energy-conserving analytical step (Hillaire SIGGRAPH 2015 Eq. 11).
+        let sample_t = exp(-min(extinction * ds, 60.0));
+        let s_int = select(
+          in_scat * ds,
+          (in_scat - in_scat * sample_t) / extinction,
+          extinction > 1e-5
+        );
+        accum_l += accum_t * s_int;
+        accum_t *= sample_t;
+      }
     }
 
     textureStore(
