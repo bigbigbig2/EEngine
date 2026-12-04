@@ -1,5 +1,6 @@
 import {
   loadAssetRelease,
+  type AssetReleaseScene,
   type AssetReleaseSceneOptions,
   type CookedModelImpostorBinding
 } from "../../engine/src/loaders/loadAssetRelease.ts";
@@ -18,12 +19,18 @@ export async function loadCookedScene(
   onFraming?: (framing: { center: [number, number, number]; radius: number }) => void,
   camera?: PerspectiveCamera,
   impostorByModel?: ReadonlyMap<number, CookedModelImpostorBinding>,
-  releaseOptions?: AssetReleaseSceneOptions
+  releaseOptions?: AssetReleaseSceneOptions,
+  preloadedRelease?: Promise<AssetReleaseScene>
 ) {
   const started = performance.now();
   phase("Reading immutable asset release");
   const loader = loadingFor(renderer);
-  const read = () => loadAssetRelease(new URL("release.json", base).href, signal, undefined, releaseOptions);
+  const read = () =>
+    preloadedRelease ??
+    loadAssetRelease(new URL("release.json", base).href, signal, undefined, {
+      rangeConcurrency: 8,
+      ...releaseOptions
+    });
   const source = await (loader ? loader.task("assets", "读取并核验离线场景目录", read) : read());
   const catalogReady = performance.now();
   const manifest = source.product as typeof source.product & {

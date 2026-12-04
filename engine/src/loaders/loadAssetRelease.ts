@@ -164,6 +164,7 @@ export class AssetReleaseScene {
   #closed = false;
   #startup: ReleaseStartupPlan | undefined;
   #startupPlanning = false;
+  #prewarmed: { readonly key: string; readonly promise: Promise<ReleaseStartupPlan> } | undefined;
   #onMaterial?: (material: StandardMaterial, materialIndex: number) => void;
   #impostorByModel?: ReadonlyMap<number, CookedModelImpostorBinding>;
   private constructor(
@@ -175,6 +176,35 @@ export class AssetReleaseScene {
   ) {}
   get materials(): readonly StandardMaterial[] {
     return [...this.#materialInstances].sort(([a], [b]) => a - b).map(([, material]) => material);
+  }
+
+  /** Overlaps startup index parsing, locator installation, and startup dependency
+   * prefetch with caller-side GPU initialization. Adopted transparently by
+   * `attachForRendering()` when called with the same frustum. */
+  prewarmStartup(
+    frustum: readonly number[],
+    marginMeters = 2,
+    signal?: AbortSignal
+  ): Promise<ReleaseStartupPlan> {
+    if (this.#closed || !this.release.root.startup) {
+      return Promise.reject(new Error("Startup prewarm requires a live release scene with startup index"));
+    }
+    const key = `${marginMeters}:${frustum.join(",")}`;
+    if (this.#prewarmed !== undefined && this.#prewarmed.key === key) {
+      return this.#prewarmed.promise;
+    }
+    const promise = (async (): Promise<ReleaseStartupPlan> => {
+      const plan = await this.prepareStartup(frustum, marginMeters, signal);
+      await this.release.prefetchStartup(plan.dependencies, signal);
+      return plan;
+    })();
+    this.#prewarmed = { key, promise };
+    void promise.catch(() => {
+      if (this.#prewarmed?.promise === promise) {
+        this.#prewarmed = undefined;
+      }
+    });
+    return promise;
   }
 
   /** Opt-in immutable startup index. Hash, parsing and conservative block selection run
@@ -240,6 +270,8 @@ export class AssetReleaseScene {
       locatorCacheBytes: options.locatorCacheBytes,
       rangeConcurrency: options.rangeConcurrency
     });
+    // Begin downloading the 2.8 MB startup index in parallel with scene/material JSON.
+    release.prefetchStartupIndex();
     try {
       const scene = await release.json<SceneProduct>(release.root.scene, 8 * 1024 ** 2, signal);
       if (
@@ -279,46 +311,48 @@ export class AssetReleaseScene {
           throw new Error("Material references an undeclared scene image");
         for (const id of ids) this.#imageUsers.set(id, (this.#imageUsers.get(id) ?? 0) + 1);
         try {
-          for (const id of ids) {
-            let image = this.#imageLoads.get(id);
-            if (!image) {
-              image = (async () => {
-                const location = await this.release.location(id, this.#abort.signal);
-                const charge = location.bytes * 12;
-                if (this.#imageMetadataBytes + charge > 64 * 1024 ** 2)
-                  throw new RangeError(
-                    "Release Image CPU metadata exceeds 64MiB; reduce active image working set"
-                  );
-                this.#imageMetadataBytes += charge;
-                this.#imageCharges.set(id, charge);
-                try {
-                  const directory = readImageTextureDirectory(
-                    await this.release.read(id, 8 * 1024 ** 2, this.#abort.signal)
-                  );
-                  const locations = await this.release.locations(
-                    directory.items.map((item) => item.sha256),
-                    this.#abort.signal
-                  );
-                  this.#abort.signal.throwIfAborted();
-                  const source = ImageTextureSource.fromDirectory(id, this.release.url, directory, locations);
-                  if (this.#startup) source.setRangeReader(this.release.readRange);
-                  if (this.release.observeAccess) source.observeAccess(this.release.observeAccess);
-                  this.#images.set(id, source);
-                  return source;
-                } catch (error) {
-                  this.#imageMetadataBytes -= charge;
-                  this.#imageCharges.delete(id);
-                  throw error;
-                }
-              })();
-              this.#imageLoads.set(id, image);
-              const owned = image;
-              void image.catch(() => {
-                if (this.#imageLoads.get(id) === owned) this.#imageLoads.delete(id);
-              });
-            }
-            await image;
-          }
+          await Promise.all(
+            ids.map((id) => {
+              let image = this.#imageLoads.get(id);
+              if (!image) {
+                image = (async () => {
+                  const location = await this.release.location(id, this.#abort.signal);
+                  const charge = location.bytes * 12;
+                  if (this.#imageMetadataBytes + charge > 64 * 1024 ** 2)
+                    throw new RangeError(
+                      "Release Image CPU metadata exceeds 64MiB; reduce active image working set"
+                    );
+                  this.#imageMetadataBytes += charge;
+                  this.#imageCharges.set(id, charge);
+                  try {
+                    const directory = readImageTextureDirectory(
+                      await this.release.read(id, 8 * 1024 ** 2, this.#abort.signal)
+                    );
+                    const locations = await this.release.locations(
+                      directory.items.map((item) => item.sha256),
+                      this.#abort.signal
+                    );
+                    this.#abort.signal.throwIfAborted();
+                    const source = ImageTextureSource.fromDirectory(id, this.release.url, directory, locations);
+                    if (this.#startup) source.setRangeReader(this.release.readRange);
+                    if (this.release.observeAccess) source.observeAccess(this.release.observeAccess);
+                    this.#images.set(id, source);
+                    return source;
+                  } catch (error) {
+                    this.#imageMetadataBytes -= charge;
+                    this.#imageCharges.delete(id);
+                    throw error;
+                  }
+                })();
+                this.#imageLoads.set(id, image);
+                const owned = image;
+                void image.catch(() => {
+                  if (this.#imageLoads.get(id) === owned) this.#imageLoads.delete(id);
+                });
+              }
+              return image;
+            })
+          );
           const material = instantiateMaterialProduct(this.materialProduct, this.#images, [index])[0]!;
           this.#onMaterial?.(material, index);
           this.#materialInstances.set(index, material);
@@ -866,7 +900,15 @@ export class AssetReleaseScene {
         }
       };
     }
-    const plan = await this.prepareStartup(frustum, 2, signal);
+    let plan: ReleaseStartupPlan;
+    let prefetched = false;
+    if (this.#prewarmed !== undefined) {
+      plan = await this.#prewarmed.promise;
+      signal.throwIfAborted();
+      prefetched = true;
+    } else {
+      plan = await this.prepareStartup(frustum, 2, signal);
+    }
     const attached: string[] = [];
     const remaining: { cell: CellEntry; blocks: number[]; next: number }[] = [];
     let startupDemandActive = true;
@@ -879,7 +921,9 @@ export class AssetReleaseScene {
       }
     };
     try {
-      await this.release.prefetchStartup(plan.dependencies, signal);
+      if (!prefetched) {
+        await this.release.prefetchStartup(plan.dependencies, signal);
+      }
       const selections = new Map(plan.selected.map(({ cell, blocks }) => [cell, blocks]));
       for (const [index, cell] of plan.cells.entries()) {
         const entry = { key: cell.key, count: cell.count, blob: cell.blob, bounds: [...cell.bounds] };
@@ -902,10 +946,10 @@ export class AssetReleaseScene {
           }
         },
         advance: async () => {
-          // Attach up to 128 remaining off-screen blocks per advance (4 x 32-block chunks)
-          // instead of 8 blocks/call, avoiding 60+ sequential GpuScene mutations that
-          // repeatedly full-invalidate VSM and abandon GiSceneLease during startup.
-          let budget = 128;
+          // Attach up to 512 remaining off-screen blocks per advance (16 x 32-block chunks)
+          // so post-first-frame off-screen membership lands in a single GpuScene mutation
+          // rather than 4+ sequential waves that repeatedly full-invalidate VSM and GiWorldSdf.
+          let budget = 512;
           while (budget > 0 && remaining.length > 0) {
             const batch = remaining[0]!;
             const take = Math.min(32, budget, batch.blocks.length - batch.next);

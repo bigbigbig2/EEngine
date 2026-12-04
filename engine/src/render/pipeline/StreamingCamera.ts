@@ -53,12 +53,12 @@ export function streamingCameraState(
 }
 
 /** Main-thread page staging budget per completed frame, by streaming phase. */
-export const STARTUP_STAGING_BUDGET_MS = 2;
+export const STARTUP_STAGING_BUDGET_MS = 6;
 export const MOVING_STAGING_BUDGET_MS = 3;
 export const STABLE_STAGING_BUDGET_MS = 8;
 
 /** Coarse models admitted per streaming publication once the world draws. */
-export const STREAMING_PUBLICATION_MODELS = 32;
+export const STREAMING_PUBLICATION_MODELS = 512;
 
 export function createPackedHierarchyView(camera: PerspectiveCamera, viewportHeight: number): GeometryHierarchyView {
   const matrix = camera.worldMatrix;

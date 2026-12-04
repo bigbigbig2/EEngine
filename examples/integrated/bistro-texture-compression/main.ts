@@ -43,6 +43,7 @@ import { TransparencyMode } from "../../../engine/src/material/enums.ts";
 import { geometryProductGpuBudgetEvidence } from "../../../engine/src/gpu/GeometryProductGpuBudget.ts";
 
 import { loadCookedScene } from "../../lib/cooked-scene.ts";
+import { loadAssetRelease } from "../../../engine/src/loaders/loadAssetRelease.ts";
 import { VSM_DEMO_PRESET, setupVsmControls } from "../../shared/vsm-controls.ts";
 import { setupAoControls } from "../../shared/ao-controls.ts";
 import { setupSssrControls } from "../../shared/sssr-controls.ts";
@@ -815,6 +816,32 @@ async function start(): Promise<void> {
     if (!head.ok) throw new Error(`Local GLB unavailable: HTTP ${head.status}`);
     sourceBytes = Number(head.headers.get("content-length"));
   }
+  // Overlap cooked release metadata + startup index + dependency prefetch directly
+  // with WebGPU adapter/device initialization (~3.0 s) so zero IO/CPU time sits idle.
+  const preloadedRelease = cookedMode
+    ? loadAssetRelease(new URL("release.json", cookedBase).href, abort.signal, undefined, {
+        rangeConcurrency: 8
+      }).then((source) => {
+        if (!closing && !abort.signal.aborted) {
+          const manifest = source.product as typeof source.product & {
+            framing?: { center: [number, number, number]; radius: number };
+          };
+          const bounds = source.product.bounds;
+          const center = [0, 1, 2].map((axis) => (bounds[axis]! + bounds[axis + 3]!) / 2) as [number, number, number];
+          const earlyFraming = manifest.framing ?? {
+            center,
+            radius: Math.hypot(...[0, 1, 2].map((axis) => (bounds[axis + 3]! - bounds[axis]!) / 2))
+          };
+          framing = earlyFraming;
+          camera.aspect = Math.max(1, window.innerWidth) / Math.max(1, window.innerHeight);
+          applyTavernFrontView(earlyFraming);
+          camera.update();
+          void source.prewarmStartup(Array.from(camera.frustum), 2, abort.signal).catch(() => undefined);
+        }
+        return source;
+      })
+    : undefined;
+  void preloadedRelease?.catch(() => undefined);
   renderer = new Renderer({
     geometryProducts: {
       metadataBytes: 128 * MiB,
@@ -857,7 +884,10 @@ async function start(): Promise<void> {
     renderScale: RENDER_SCALE
   });
   await loader.initialize(renderer, { context });
-  if (closing) return;
+  if (closing) {
+    void preloadedRelease?.then((source) => source.close(), () => undefined);
+    return;
+  }
   renderer.setVsmSettings(VSM_DEMO_PRESET);
   vsmControls.sync();
   for (const [id, set] of effectSwitches) set(renderer, ui.flag(id));
@@ -885,7 +915,10 @@ async function start(): Promise<void> {
         framing = value;
         applyTavernFrontView(value);
       },
-      camera
+      camera,
+      undefined,
+      undefined,
+      preloadedRelease
     ).then((value) => {
       cooked = value;
       sourceBytes = value.manifest.source.bytes;

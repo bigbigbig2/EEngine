@@ -58,10 +58,13 @@ export class PipelineCompilationQueue {
   private readonly waiting: CompileJob[] = [];
   private readonly activeRejections = new Set<(reason: Error) => void>();
   private active = 0;
+  private activeBackground = 0;
   private activeLabel: string | null = null;
   private activeSince = 0;
   /** Bounded startup credits shared by material and fixed-function owners. */
   private readonly concurrency = pipelineCompilationConcurrency();
+  /** Reserve half the compiler slots for Normal/Material first-frame jobs and asset decode workers. */
+  private readonly backgroundConcurrency = Math.max(2, Math.floor(this.concurrency / 2));
   private completed = 0;
   private failed = 0;
   private queueMs = 0;
@@ -111,6 +114,8 @@ export class PipelineCompilationQueue {
           const startedAt = performance.now();
           this.queueMs += startedAt - queuedAt;
           this.active++;
+          const isBackground = priority < PipelineCompilationPriority.Normal;
+          if (isBackground) this.activeBackground++;
           this.activeLabel = label;
           this.activeSince = startedAt;
           this.activeRejections.add(cancel);
@@ -159,6 +164,7 @@ export class PipelineCompilationQueue {
                 if (this.compilations.length > COMPILATION_HISTORY_LIMIT) this.compilations.shift();
               }
               this.active--;
+              if (isBackground) this.activeBackground--;
               this.activeLabel = null;
               this.activeSince = 0;
               this.activeRejections.delete(cancel);
@@ -194,11 +200,21 @@ export class PipelineCompilationQueue {
 
   private pump(): void {
     while (!this.failure && this.active < this.concurrency && this.waiting.length) {
-      let selected = 0;
-      for (let index = 1; index < this.waiting.length; index++) {
-        if (this.waiting[index]!.priority > this.waiting[selected]!.priority) {
+      let selected = -1;
+      for (let index = 0; index < this.waiting.length; index++) {
+        const job = this.waiting[index]!;
+        if (
+          job.priority < PipelineCompilationPriority.Normal &&
+          this.activeBackground >= this.backgroundConcurrency
+        ) {
+          continue;
+        }
+        if (selected === -1 || job.priority > this.waiting[selected]!.priority) {
           selected = index;
         }
+      }
+      if (selected === -1) {
+        break;
       }
       this.waiting.splice(selected, 1)[0]!.start();
     }

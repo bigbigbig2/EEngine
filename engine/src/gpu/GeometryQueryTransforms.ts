@@ -9,6 +9,32 @@ import { geometryQueryTransformsWgsl } from "../shaders/geometry_query_instances
  * Addressing is the captured world's compact ordinal; immutable lineage keeps
  * logical identity independent from physical slots. Neither visibility nor CPU object walks
  * participate in selection. Lifetime belongs to the immutable query scene. */
+const transformPipelineCache = new WeakMap<GPUDevice, Promise<GPUComputePipeline>>();
+
+function compileTransformPipeline(device: GPUDevice): Promise<GPUComputePipeline> {
+  let pending = transformPipelineCache.get(device);
+  if (pending === undefined) {
+    const module = device.createShaderModule({
+      label: "Geometry/shared query transforms",
+      code: geometryQueryTransformsWgsl()
+    });
+    pending = PipelineCompilationQueue.forDevice(device).run(
+      () =>
+        device.createComputePipelineAsync({
+          label: "Geometry/shared query transforms",
+          layout: "auto",
+          compute: { module, entryPoint: "main" }
+        }),
+      "Geometry/shared query transforms"
+    );
+    transformPipelineCache.set(device, pending);
+    void pending.catch(() => {
+      transformPipelineCache.delete(device);
+    });
+  }
+  return pending;
+}
+
 export class GeometryQueryTransforms {
   private encoded = false;
   private destroyed = false;
@@ -54,17 +80,7 @@ export class GeometryQueryTransforms {
     ) {
       throw new RangeError("Shared query transforms exceed the complete scene capacity");
     }
-    const module = device.createShaderModule({
-      label: "Geometry/shared query transforms",
-      code: geometryQueryTransformsWgsl()
-    });
-    const pipeline = await PipelineCompilationQueue.forDevice(device).run(() =>
-      device.createComputePipelineAsync({
-        label: "Geometry/shared query transforms",
-        layout: "auto",
-        compute: { module, entryPoint: "main" }
-      }), "Geometry/shared query transforms"
-    );
+    const pipeline = await compileTransformPipeline(device);
     const buffers: GPUBuffer[] = [];
     try {
       const records = device.createBuffer({

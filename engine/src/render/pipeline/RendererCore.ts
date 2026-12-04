@@ -4334,7 +4334,14 @@ export class Renderer {
             ]),
             scene.changeRevision,
             scene.lights.version,
-            scene.physical_environment.revision,
+            // Track structural environment/lighting changes (source, optics, sun/celestial)
+            // rather than `physical_environment.revision`, which ticks every frame on timeSeconds
+            // and would otherwise reset SceneRefinement indefinitely and prevent view-settled.
+            scene.physical_environment.source,
+            scene.physical_environment.opticalRevision,
+            scene.physical_environment.celestialRevision,
+            scene.physical_environment.solarEnabled,
+            ...scene.physical_environment.sunDirectionWorld,
             runtime.shadingPublication.revision,
             world.generation.currentGeneration,
             this._vsmSettings,

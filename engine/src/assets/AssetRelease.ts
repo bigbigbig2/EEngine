@@ -66,6 +66,8 @@ export class AssetRelease {
   #scheduler?: AssetRangeScheduler;
   readonly #startupLocations = new Map<string, ReleaseBlobLocation>();
   readonly #startupBytes = new Map<string, Uint8Array<ArrayBuffer>>();
+  readonly #resolvedUriCache = new Map<string, string>();
+  #startupIndexPrefetch: Promise<Uint8Array<ArrayBuffer>> | null = null;
   #startupRetainedBytes = 0;
   #startupPrefetching = false;
   #startupInstalling = false;
@@ -196,12 +198,26 @@ export class AssetRelease {
     return pending;
   }
 
+  #resolveRelativeUri(uri: string): string {
+    let resolved = this.#resolvedUriCache.get(uri);
+    if (resolved === undefined) {
+      resolved = new URL(relativeUri(uri), this.url).href;
+      this.#resolvedUriCache.set(uri, resolved);
+    }
+    return resolved;
+  }
+
   #resolveLocator(page: ReleaseLocatorPage, id: string): ReleaseBlobLocation {
     const location = page.get(id);
     if (!location) {
       throw new Error("Release dependency blob is missing");
     }
-    return Object.freeze({ ...location, uri: new URL(location.uri, this.url).href });
+    let uri = this.#resolvedUriCache.get(location.uri);
+    if (uri === undefined) {
+      uri = new URL(location.uri, this.url).href;
+      this.#resolvedUriCache.set(location.uri, uri);
+    }
+    return Object.freeze({ ...location, uri });
   }
 
   /**
@@ -214,7 +230,13 @@ export class AssetRelease {
       return startup;
     }
     const location = this.#pages.get(id.slice(0, 2))?.get(id);
-    return location ? Object.freeze({ ...location, uri: new URL(location.uri, this.url).href }) : undefined;
+    if (!location) return undefined;
+    let uri = this.#resolvedUriCache.get(location.uri);
+    if (uri === undefined) {
+      uri = new URL(location.uri, this.url).href;
+      this.#resolvedUriCache.set(location.uri, uri);
+    }
+    return Object.freeze({ ...location, uri });
   }
 
   async location(id: string, signal?: AbortSignal): Promise<ReleaseBlobLocation> {
@@ -474,6 +496,7 @@ export class AssetRelease {
   close(reason = new Error("Asset release source closed")): void {
     this.#abort.abort(reason);
     this.#scheduler?.close();
+    this.#startupIndexPrefetch = null;
     this.#startupBytes.clear();
     this.#startupLocations.clear();
     this.#startupRetainedBytes = 0;
@@ -486,12 +509,42 @@ export class AssetRelease {
       ? this.#scheduler.read(url, offset, bytes, signal, priority)
       : new HttpRangeReadablePackV6(url).read(offset, bytes, signal, rangeFetchPriority(priority));
 
+  /** Speculatively begins fetching the immutable startup index so it overlaps with GPU init. */
+  prefetchStartupIndex(): void {
+    if (this.#abort.signal.aborted || this.#startupIndexPrefetch !== null) return;
+    const entry = this.root.startup;
+    if (!entry || !Number.isSafeInteger(entry.bytes) || entry.bytes < 1 || entry.bytes > 8 * 1024 ** 2) {
+      return;
+    }
+    try {
+      checkedImageHash(entry.id);
+      const url = new URL(relativeUri(entry.uri), this.url);
+      const pending = (async (): Promise<Uint8Array<ArrayBuffer>> => {
+        const response = await fetch(url, { signal: this.#abort.signal });
+        return new Uint8Array(await boundedResponse(response, entry.bytes, entry.bytes));
+      })();
+      this.#startupIndexPrefetch = pending;
+      void pending.catch(() => {
+        if (this.#startupIndexPrefetch === pending) {
+          this.#startupIndexPrefetch = null;
+        }
+      });
+    } catch {
+      // Let explicit startupIndexBytes() surface any malformed manifest entry.
+    }
+  }
+
   async startupIndexBytes(signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>> {
     const entry = this.root.startup;
     if (!entry || !Number.isSafeInteger(entry.bytes) || entry.bytes < 1 || entry.bytes > 8 * 1024 ** 2) {
       throw new Error("Release has no bounded startup index; repack with --startup-index");
     }
     checkedImageHash(entry.id);
+    if (this.#startupIndexPrefetch !== null) {
+      const prefetched = this.#startupIndexPrefetch;
+      this.#startupIndexPrefetch = null;
+      return signal ? waitFor(prefetched, signal) : prefetched;
+    }
     const response = await fetch(new URL(relativeUri(entry.uri), this.url), {
       signal: AbortSignal.any([this.#abort.signal, ...(signal ? [signal] : [])])
     });
@@ -507,7 +560,7 @@ export class AssetRelease {
       const installed = new Map<string, ReleaseBlobLocation>();
       let sliceAt = performance.now();
       for (const location of locations) {
-        if (performance.now() - sliceAt >= 3) {
+        if (performance.now() - sliceAt >= 8) {
           await new Promise<void>((resolve) => setTimeout(resolve, 0));
           this.#abort.signal.throwIfAborted();
           sliceAt = performance.now();
@@ -527,7 +580,7 @@ export class AssetRelease {
         }
         installed.set(
           location.id,
-          Object.freeze({ ...location, uri: new URL(relativeUri(location.uri), this.url).href })
+          Object.freeze({ ...location, uri: this.#resolveRelativeUri(location.uri) })
         );
       }
       for (const [id, location] of installed) this.#startupLocations.set(id, location);
@@ -574,10 +627,11 @@ export class AssetRelease {
               ? 1
               : 0)
       );
+      let sliceAt = performance.now();
       for (let first = 0; first < locations.length;) {
         const batch: string[] = [];
         let bytes = 0;
-        while (first < locations.length && batch.length < 32) {
+        while (first < locations.length && batch.length < 64) {
           const location = locations[first]!;
           if (bytes + location.bytes > 8 * 1024 ** 2) break;
           batch.push(location.id);
@@ -591,7 +645,10 @@ export class AssetRelease {
           this.#startupBytes.set(id, bytes);
           this.#startupRetainedBytes += bytes.byteLength;
         }
-        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        if (performance.now() - sliceAt >= 8) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 0));
+          sliceAt = performance.now();
+        }
       }
     } finally {
       this.#startupPrefetching = false;
