@@ -306,7 +306,8 @@ fn gc_eval_blade(
 
   let wind_str = layer.wind_and_size.x;
   let flutter_str = layer.wind_and_size.y;
-  let flutter = sin(wind_time * 4.8 + seed * GC_TWO_PI + root.x * 1.67 + root.z * 1.31) * (0.12 * flutter_str);
+  // Spatially coherent wind waves eliminate per-blade sub-pixel high-frequency buzzing under FSR3/TAA
+  let flutter = sin(wind_time * 2.3 + root.x * 0.85 + root.z * 0.72 + seed * 1.25) * (0.075 * flutter_str);
   let wind_bend = vec3f(wind_vec.x, 0.0, wind_vec.y) * (0.55 * wind_str);
   let lean_vec = fwd_dir * (base_lean + flutter) + wind_bend;
   let lean_len = length(lean_vec);
@@ -1017,8 +1018,8 @@ fn cs_ground_cover_shade(@builtin(global_invocation_id) id: vec3u) {
     return;
   }
   // Authored 3D mesh ground-cover pixels are shaded with 1x zero-overdraw in the
-  // equal-depth PBR render pass; here we only emit exact TemporalSeed/identity when TAA is active.
-  if (packed == GC_VIS_MESH_PIXEL) {
+  // equal-depth PBR render pass; here we emit exact dual-frame wind TemporalSeed and stable identity.
+  if ((packed & 0x7ffffu) == GC_VIS_MESH_PIXEL) {
     ${
       useTemporal
         ? `{
@@ -1028,9 +1029,33 @@ fn cs_ground_cover_shade(@builtin(global_invocation_id) id: vec3u) {
       let clip_w = gc_view.inverse_view_projection * vec4f(ndc, depth_z, 1.0);
       if (abs(clip_w.w) > 1e-6 && depth_z > 0.0) {
         let p_world = clip_w.xyz / clip_w.w;
+        var prev_world = p_world;
+        let mesh_layer_idx = (packed >> 19u) & 0xfu;
+        let mesh_y_norm = f32((packed >> 23u) & 0xffu) * (1.0 / 255.0);
+        let mesh_bend_w = pow(mesh_y_norm, 1.55);
+        if (mesh_layer_idx < arrayLength(&layers) && mesh_bend_w > 1e-4) {
+          let mesh_layer = layers[mesh_layer_idx];
+          let mesh_wind_str = mesh_layer.wind_and_size.x;
+          let mesh_scale = mesh_layer.wind_and_size.w;
+          let mesh_height = max(mesh_layer.shape_params.z, 0.05);
+          if (mesh_wind_str > 0.0) {
+            var mw_curr = vec2f(0.0);
+            var mw_prev = vec2f(0.0);
+            ${
+              useWind
+                ? `if (foliage_wind_is_active()) {
+              mw_curr = foliage_wind_sample_2d(p_world.xz, false);
+              mw_prev = foliage_wind_sample_2d(p_world.xz, true);
+            }`
+                : ""
+            }
+            let delta_wind = (mw_prev - mw_curr) * (0.28 * mesh_wind_str * mesh_height * mesh_scale * mesh_bend_w);
+            prev_world += vec3f(delta_wind.x, 0.0, delta_wind.y);
+          }
+        }
         let pm = primary_surface_motion(
           p_world,
-          p_world,
+          prev_world,
           id.xy,
           extent,
           gc_view.view_matrix,
@@ -1041,7 +1066,7 @@ fn cs_ground_cover_shade(@builtin(global_invocation_id) id: vec3u) {
         let packed_seed = pack_temporal_seed(select(vec2f(0.0), pm.motion, pm.valid), pm.expected_depth);
         textureStore(out_seed, pixel_i, vec4u(packed_seed, 0u, 0u));
         textureStore(out_response, pixel_i, vec4f(0.0, select(0.0, 1.0, pm.valid), 1.0, select(16.0 / 255.0, 0.0, pm.valid)));
-        textureStore(out_identity, pixel_i, vec4u(GC_IDENTITY_SENTINEL, 0xffffu, 0u, 1u));
+        textureStore(out_identity, pixel_i, vec4u(GC_IDENTITY_SENTINEL, 1u, 0u, 1u));
       }
     }`
         : ""
@@ -1116,8 +1141,11 @@ fn cs_ground_cover_shade(@builtin(global_invocation_id) id: vec3u) {
   if (!is_front) {
     albedo *= vec3f(1.14, 1.12, 1.20);
   }
+  let dist_cam = length(cam_pos - p_world);
   let base_r_gc = clamp(layer.base_color_roughness.w, 0.14, 1.0);
-  let roughness = select(mix(base_r_gc, 0.84, 0.55), base_r_gc, is_front);
+  // Distance-aware Specular AA prevents sub-pixel mid/far meadow blades from firing single-pixel specular fireflies
+  let spec_aa_r = mix(base_r_gc, max(base_r_gc, 0.78), smoothstep(3.0, 18.0, dist_cam));
+  let roughness = select(mix(spec_aa_r, 0.88, 0.55), spec_aa_r, is_front);
   let spec_f0 = select(vec3f(0.012), vec3f(0.036), is_front);
 
   let bend_shadow = ${useBend ? "textureLoad(bend_sss_tex, pixel_i, 0).r" : "1.0"};
@@ -1237,7 +1265,9 @@ fn cs_ground_cover_shade(@builtin(global_invocation_id) id: vec3u) {
     let packed_seed = pack_temporal_seed(select(vec2f(0.0), pm.motion, pm.valid), pm.expected_depth);
     textureStore(out_seed, pixel_i, vec4u(packed_seed, 0u, 0u));
     textureStore(out_response, pixel_i, vec4f(0.0, select(0.0, 1.0, pm.valid), 1.0, select(16.0 / 255.0, 0.0, pm.valid)));
-    textureStore(out_identity, pixel_i, vec4u(GC_IDENTITY_SENTINEL, inst_idx, (packed >> 19u), 1u));
+    // Write deterministic cross-frame stable identity: non-deterministic atomicAdd inst_idx and
+    // jitter-varying packed t/u previously forced NativeTemporalSeed hard-reset every frame!
+    textureStore(out_identity, pixel_i, vec4u(GC_IDENTITY_SENTINEL, 1u, 0u, 1u));
   }`
       : ""
   }
@@ -1294,8 +1324,8 @@ fn gc_eval_mesh_vertex(
   let flutter_str = layer.wind_and_size.y;
   if (bend_w > 1e-4 && (wind_str > 0.0 || flutter_str > 0.0)) {
     let bend = vec3f(wind_vec.x, 0.0, wind_vec.y) * (0.28 * wind_str * height_m * scale * bend_w);
-    let phase = wind_t * 4.2 + seed * GC_TWO_PI + (root.x + offset.x) * 2.1 + (root.z + offset.z) * 1.9;
-    let flut = (right * sin(phase) + up * (cos(phase * 1.37) * 0.45)) * (0.018 * flutter_str * scale * bend_w);
+    let phase = wind_t * 2.2 + (root.x + offset.x) * 1.1 + (root.z + offset.z) * 0.95 + seed * 1.2;
+    let flut = (right * sin(phase) + up * (cos(phase * 1.37) * 0.45)) * (0.012 * flutter_str * scale * bend_w);
     offset += bend + flut;
   }
 
@@ -1326,6 +1356,8 @@ ${windEnabled ? foliageWindConsumerWgsl(2, 0, 1, 2) : ""}
 struct MeshPrepassOut {
   @invariant @builtin(position) clip_pos: vec4f,
   @location(0) uv: vec2f,
+  @location(1) @interpolate(flat) layer_idx: u32,
+  @location(2) y_norm: f32,
 }
 
 @vertex
@@ -1354,6 +1386,8 @@ fn vs_ground_cover_mesh_prepass(
   var out: MeshPrepassOut;
   out.clip_pos = gc_view.view_projection * vec4f(ev.world_pos, 1.0);
   out.uv = uv;
+  out.layer_idx = ev.layer_idx;
+  out.y_norm = ev.y_norm;
   return out;
 }
 
@@ -1366,7 +1400,8 @@ fn fs_ground_cover_mesh_prepass(in: MeshPrepassOut) -> @location(0) u32 {
       discard;
     }
   }
-  return GC_VIS_MESH_PIXEL;
+  let y8 = u32(round(saturate(in.y_norm) * 255.0)) & 0xffu;
+  return GC_VIS_MESH_PIXEL | ((in.layer_idx & 0xfu) << 19u) | (y8 << 23u);
 }
 `;
 }

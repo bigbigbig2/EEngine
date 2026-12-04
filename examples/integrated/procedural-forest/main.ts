@@ -432,13 +432,14 @@ function setWeather(
   panel.invalidate();
 }
 
-function setViewpoint(id: ViewpointId): void {
-  const spec = viewpoints.find((v) => v.id === id) ?? viewpoints[0];
-  if (!spec) return;
-  selectedViewpoint = spec.id;
-  camera.fovDegrees = spec.fov;
-  camera.position.set(spec.eye[0], spec.eye[1], spec.eye[2]);
-  orbit.target.set(spec.target[0], spec.target[1], spec.target[2]);
+function setCameraPose(
+  eye: readonly [number, number, number],
+  target: readonly [number, number, number],
+  fov?: number
+): void {
+  if (fov !== undefined) camera.fovDegrees = fov;
+  camera.position.set(eye[0], eye[1], eye[2]);
+  orbit.target.set(target[0], target[1], target[2]);
   camera.lookAt(orbit.target);
   camera.update();
   orbit.reset();
@@ -446,6 +447,13 @@ function setViewpoint(id: ViewpointId): void {
   walk.stop();
   renderer?.invalidateTemporalHistory();
   panel.invalidate();
+}
+
+function setViewpoint(id: ViewpointId): void {
+  const spec = viewpoints.find((v) => v.id === id) ?? viewpoints[0];
+  if (!spec) return;
+  selectedViewpoint = spec.id;
+  setCameraPose(spec.eye, spec.target, spec.fov);
 }
 
 function setNavMode(mode: NavMode): void {
@@ -593,7 +601,7 @@ function mountPrebakedGroundCover(gcMeta: BakedGroundCoverMeta, gcBuf: ArrayBuff
       maxDistance: 36,
       fadeStartDistance: 24,
       lodDistance: 14,
-      bladeWidth: 0.018,
+      bladeWidth: 0.024,
       bladeHeight: 0.48,
       heightRandomness: 0.46,
       leanMin: 0.14,
@@ -601,7 +609,7 @@ function mountPrebakedGroundCover(gcMeta: BakedGroundCoverMeta, gcBuf: ArrayBuff
       curveFactor: 0.68,
       clumpScale: 2.0,
       clumpStrength: 0.64,
-      distanceWidening: 1.75,
+      distanceWidening: 1.90,
       minSlopeCos: 0.42,
       minDensity: 0.06,
       seed: 101,
@@ -612,9 +620,9 @@ function mountPrebakedGroundCover(gcMeta: BakedGroundCoverMeta, gcBuf: ArrayBuff
       subsurfaceWeight: 0.42,
       subsurfacePower: 7.5,
       subsurfaceThickness: 0.30,
-      roughness: 0.46,
+      roughness: 0.48,
       windStrength: 0.10,
-      windFlutter: 0.34,
+      windFlutter: 0.20,
       rootAo: 0.22,
       rootColorBlend: 0.32,
       rootNormalBlend: 0.52
@@ -632,7 +640,7 @@ function mountPrebakedGroundCover(gcMeta: BakedGroundCoverMeta, gcBuf: ArrayBuff
       maxDistance: 26,
       fadeStartDistance: 18,
       lodDistance: 12,
-      bladeWidth: 0.016,
+      bladeWidth: 0.022,
       bladeHeight: 0.24,
       heightRandomness: 0.44,
       leanMin: 0.12,
@@ -640,7 +648,7 @@ function mountPrebakedGroundCover(gcMeta: BakedGroundCoverMeta, gcBuf: ArrayBuff
       curveFactor: 0.58,
       clumpScale: 1.5,
       clumpStrength: 0.50,
-      distanceWidening: 1.55,
+      distanceWidening: 1.70,
       minSlopeCos: 0.30,
       minDensity: 0.03,
       seed: 193,
@@ -651,9 +659,9 @@ function mountPrebakedGroundCover(gcMeta: BakedGroundCoverMeta, gcBuf: ArrayBuff
       subsurfaceWeight: 0.38,
       subsurfacePower: 8.0,
       subsurfaceThickness: 0.32,
-      roughness: 0.50,
+      roughness: 0.52,
       windStrength: 0.08,
-      windFlutter: 0.26,
+      windFlutter: 0.16,
       rootAo: 0.26,
       rootColorBlend: 0.40,
       rootNormalBlend: 0.58
@@ -1254,6 +1262,8 @@ async function start(): Promise<void> {
   const initialRenderScale = Number.isFinite(rawScale) && rawScale > 0.4 && rawScale <= 1 ? rawScale : 0.77;
   const initialFsr3 = query.get("fsr3") !== "0";
   const initialAo = query.get("ao") !== "0";
+  const rawSse = Number(query.get("sse") ?? "2.5");
+  const initialSse = Number.isFinite(rawSse) && rawSse >= 0.5 && rawSse <= 8 ? rawSse : 2.5;
 
   renderer = new Renderer({
     autoExposure: true,
@@ -1303,6 +1313,9 @@ async function start(): Promise<void> {
     alphaTestedShadowMaxDistance: 85,
     alphaTestedLodErrorScale: 3.5
   });
+  // Crisp near-field VG LOD threshold (default 4.0 px dropped close-up foliage to coarse dilated LODs)
+  renderer.packed_visibility_sse_threshold = initialSse;
+  renderer.packed_visibility_motion_sse_scale = 1.4;
 
   disposeDevTools = await mountDemoDevTools(renderer);
 
@@ -1377,7 +1390,7 @@ async function start(): Promise<void> {
     mountPrebakedGroundCover(gcMeta, gcBuf);
     groundCoverSetupMs = performance.now() - tGc0;
 
-    scene.impostorSwitchPixels = 260;
+    scene.impostorSwitchPixels = 340;
     scene.impostorHysteresis = 0.16;
     scene.minInstancePixels = 1.5;
     scene.contactShadows.enabled = "auto";
@@ -1405,6 +1418,10 @@ async function start(): Promise<void> {
         mat.subsurface_thickness = 0.28;
         mat.wind_strength = 0.62;
         mat.wind_flutter = 0.40;
+        // Matte-waxy conifer needles prevent grazing sky reflection washing out upper silver-fir crowns
+        if (/fir/i.test(mat.name)) {
+          mat.roughness_factor = 0.74;
+        }
         foliageMaterials.add(mat);
       }
     },
@@ -1498,7 +1515,12 @@ Object.assign(window, {
   __proceduralForest: {
     report,
     setViewpoint,
+    setCamera: setCameraPose,
     setWeather,
+    setWeatherPlaying: (playing: boolean) => {
+      weatherPlaying = playing;
+      panel.invalidate();
+    },
     setTimeOfDay: (hours: number) => {
       scene.weather.setTimeOfDay(hours);
       panel.invalidate();
@@ -1524,6 +1546,11 @@ Object.assign(window, {
     setImpostorSwitchPixels: (px: number) => {
       scene.impostorSwitchPixels = px;
       renderer?.invalidateTemporalHistory();
+    },
+    setSseThreshold: (px: number) => {
+      if (renderer && Number.isFinite(px) && px >= 0.5 && px <= 8) {
+        renderer.packed_visibility_sse_threshold = px;
+      }
     },
     capturePerformance: performanceCapture.capture,
     close

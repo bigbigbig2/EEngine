@@ -27,6 +27,7 @@ import { ENVIRONMENT_BRDF_WGSL } from "../native/native_environment_brdf.js";
 import { NATIVE_ENVIRONMENT_SAMPLE_WGSL } from "../native/native_environment_sample.js";
 import { nativeLightingCoreWgsl } from "../native/native_local_lighting.js";
 import { PRIMARY_SURFACE_MOTION_WGSL } from "../primary_surface_motion.js";
+import { SPECULAR_AMBIENT_OCCLUSION_WGSL } from "../specular_ambient_occlusion.js";
 import { vsmSamplingWgsl } from "../vsm/vsm_sampling.js";
 import { LINEAR_REC709_TO_REC2020_WGSL } from "../working_color.js";
 import {
@@ -300,13 +301,21 @@ fn fs_bake(in: BakeVsOut, @builtin(front_facing) front_facing: bool) -> BakeFsOu
   if (bake.flags.z > 0.5 && alpha < bake.flags.x) {
     discard;
   }
+  let is_foliage = bake.orm_sss.w > 0.0 || bake.flags.z > 0.5;
   var n = normalize(in.obj_normal);
-  if (!front_facing) {
+  if (is_foliage) {
+    // Double-sided foliage cards frequently carry spherical/dome transferred vertex normals
+    // that already point toward the orthographic bake camera even when an arched card's
+    // triangle is geometrically back-facing. Aligning into the bake camera hemisphere avoids
+    // inverting transferred crown normals downward into the ground.
+    if (dot(n, bake.cam_dir.xyz) < 0.0) {
+      n = -n;
+    }
+  } else if (!front_facing) {
     n = -n;
   }
   // Botanical abaxial leaf underside lift during bake so undersides in the atlas
   // match near 3D mesh optics seamlessly.
-  let is_foliage = bake.orm_sss.w > 0.0 || bake.flags.z > 0.5;
   if (!front_facing && is_foliage) {
     albedo *= vec3f(1.16, 1.14, 1.22);
   }
@@ -1247,6 +1256,7 @@ ${FOLIAGE_OPTICS_COMMON_WGSL}
 ${lightingCore}
 ${NATIVE_ENVIRONMENT_SAMPLE_WGSL}
 ${ENVIRONMENT_BRDF_WGSL}
+${SPECULAR_AMBIENT_OCCLUSION_WGSL}
 ${LINEAR_REC709_TO_REC2020_WGSL}
 ${useTemporal ? `${PRIMARY_SURFACE_MOTION_WGSL}\n${TEMPORAL_SEED_CODEC_WGSL}` : ""}
 ${useVsm ? `${FINAL_PIXEL_LIGHTING_DIRECTORY_WGSL}\n${vsmSamplingWgsl(true, options.vsmFilter!)}` : ""}
@@ -1491,10 +1501,28 @@ fn cs_impostor_shade(@builtin(global_invocation_id) id: vec3u) {
   let normal_spread = clamp(canopy_vis.z, 0.18, 1.0);
   let bent_up = saturate(canopy_vis.w);
 
-  let roughness = clamp(orm.y, 0.08, 1.0);
+  let raw_roughness = clamp(orm.y, 0.08, 1.0);
   let metallic = saturate(orm.z);
   let trans_weight = saturate(orm.w * imp_meta.subsurface_color.w);
   let is_foliage = trans_weight > 0.01;
+
+  // Front-hemisphere normal safety for double-sided foliage prevents inverted/grazing
+  // crown texels from triggering F90 mirror sky-reflection whiteouts.
+  let raw_ndv = dot(world_normal, view_dir);
+  let shade_normal = select(world_normal, -world_normal, is_foliage && raw_ndv < -0.25);
+  let shade_ndv = dot(shade_normal, view_dir);
+  let refl_normal = select(
+    shade_normal,
+    normalize(shade_normal + view_dir * max(0.0, 0.14 - shade_ndv)),
+    is_foliage && shade_ndv < 0.14
+  );
+
+  // Aggregate canopy microflake roughness (Toksvig / SGGX normal-variance broadening):
+  // each impostor texel integrates dozens of randomly oriented 3D leaves and undersides,
+  // preventing smooth dome-averaged crowns from blasting white plastic GGX sun glint.
+  let spread_var = (1.0 - normal_spread) * 0.65 + 0.28;
+  let canopy_roughness = sqrt(clamp(raw_roughness * raw_roughness + spread_var, 0.56, 0.88));
+  let roughness = select(raw_roughness, canopy_roughness, is_foliage);
 
   // Per-tree botanical color variation keyed to quantized root XZ (bit-exact with NativeSurface).
   if (is_foliage) {
@@ -1502,13 +1530,14 @@ fn cs_impostor_shade(@builtin(global_invocation_id) id: vec3u) {
     albedo *= foliage_instance_tint(tree_seed);
   }
 
-  // Combine baked 64-ray canopy AO & upward sky visibility identically to NativeSurface.
-  let ao = saturate(select(orm.x, orm.x * mix(0.32, 1.0, sky_vis), is_foliage));
+  // Combine baked 64-ray canopy AO & upward sky visibility to match NativeSurface + XeGTAO depth.
+  let foliage_ao = orm.x * mix(0.24, 0.86, sky_vis) * mix(0.68, 1.0, canopy_ao);
+  let ao = saturate(select(orm.x, foliage_ao, is_foliage));
   let diffuse_color = albedo * (1.0 - metallic);
-  let dielectric_f0 = select(0.04, 0.036, is_foliage);
+  let dielectric_f0 = select(0.04, 0.022, is_foliage);
   let spec_f0 = mix(vec3f(dielectric_f0), albedo, metallic);
 
-  let no_v = saturate(dot(world_normal, view_dir));
+  let no_v = select(saturate(shade_ndv), max(shade_ndv, 0.14), is_foliage);
   let dfg = sample_environment_dfg(environment_dfg, environment_sampler, no_v, roughness);
 
   var mat: StandardMaterial;
@@ -1516,7 +1545,7 @@ fn cs_impostor_shade(@builtin(global_invocation_id) id: vec3u) {
   mat.roughness = roughness;
   mat.occlusion = ao;
   mat.specularF0 = spec_f0;
-  mat.specularF90 = select(1.0, 0.90, is_foliage);
+  mat.specularF90 = select(1.0, 0.32, is_foliage);
   mat.energyCompensation = vec3f(1.0);
   mat.emissive = vec3f(0.0);
   mat.translucency = albedo * imp_meta.subsurface_color.rgb;
@@ -1524,14 +1553,14 @@ fn cs_impostor_shade(@builtin(global_invocation_id) id: vec3u) {
   mat.subsurfacePower = max(imp_meta.subsurface_params.x, 0.5);
   mat.subsurfaceThickness = saturate(imp_meta.subsurface_params.y);
   mat.opacity = 1.0;
-  mat.coatNormal = world_normal;
+  mat.coatNormal = shade_normal;
   mat.coatRoughness = 0.04;
   mat.coatFactor = 0.0;
 
   var geom: SurfaceGeometry;
   geom.position = p_world;
-  geom.shading_normal = world_normal;
-  geom.geometric_normal = world_normal;
+  geom.shading_normal = shade_normal;
+  geom.geometric_normal = shade_normal;
   geom.view_direction = view_dir;
 
   var reflected = ReflectedLight(vec3f(0.0), vec3f(0.0));
@@ -1565,30 +1594,30 @@ fn cs_impostor_shade(@builtin(global_invocation_id) id: vec3u) {
         inc.color = vec3f(1.0);
         inc.radius = 0.0;
         inc.distance = 0.0;
-        let bias_dir = normalize(world_normal + sun_dir + vec3f(1e-5));
+        let bias_dir = normalize(shade_normal + sun_dir + vec3f(1e-5));
         let shadow_pos = p_world + bias_dir * min(world_radius * 0.08, 0.45);
-        sun_vis = vsm_sample_directional(shadow_pos, world_normal, inc, id.xy);
+        sun_vis = vsm_sample_directional(shadow_pos, shade_normal, inc, id.xy);
       }`
           : ""
       }
       if (ao < 0.999) {
         // Match NativeSurface micro-shadowing + true 64-ray crown internal self-shadowing.
         let micro_aperture = inverseSqrt(1.0000001 - ao);
-        let micro_vis = clamp((saturate(dot(world_normal, sun_dir)) + 0.1) * micro_aperture, 0.0, 1.0);
-        let crown_self_vis = select(1.0, mix(0.28, 1.0, canopy_ao), is_foliage);
+        let micro_vis = clamp((saturate(dot(shade_normal, sun_dir)) + 0.1) * micro_aperture, 0.0, 1.0);
+        let crown_self_vis = select(1.0, mix(0.22, 0.92, canopy_ao * canopy_ao), is_foliage);
         sun_vis = min(sun_vis, micro_vis) * crown_self_vis;
       }
       apply_direct_physical_visible(sun_irr, sun_vis, response, &reflected);
       if (is_foliage) {
         // Normal-spread diffuse softening for sub-pixel foliage clusters (SmartImposter/SGGX):
         // applies strictly to the Lambertian diffuse lobe so GGX V_Smith stays exact & finite!
-        let ndl_raw = dot(world_normal, sun_dir);
+        let ndl_raw = dot(shade_normal, sun_dir);
         let ndl_soft = foliage_spread_ndl(ndl_raw, normal_spread);
         let diff_delta = (ndl_soft - response.no_l) * sun_vis * RECIPROCAL_PI;
         reflected.diffuse = max(reflected.diffuse + sun_irr * mat.diffuse * diff_delta, vec3f(0.0));
-        // Subtle grazing crown cuticle Fresnel sheen on sunlit outer foliage tips.
-        let sheen = foliage_crown_fresnel_sheen(world_normal, view_dir, sun_dir, roughness, dielectric_f0);
-        reflected.specular += sun_irr * sun_vis * canopy_ao * sheen * mix(vec3f(0.85), albedo * 1.6, 0.45);
+        // Subtle albedo-tinted grazing crown rim sheen (broadened roughness prevents white glare).
+        let sheen = foliage_crown_fresnel_sheen(shade_normal, view_dir, sun_dir, roughness, dielectric_f0);
+        reflected.specular += sun_irr * sun_vis * canopy_ao * sheen * (albedo * 0.45);
       }
     }
   }`
@@ -1597,22 +1626,28 @@ fn cs_impostor_shade(@builtin(global_invocation_id) id: vec3u) {
 
   // Bent vertical sky bias lifts diffuse IBL lookup slightly toward unobstructed zenith sky.
   let ibl_dir = select(
-    world_normal,
-    normalize(mix(world_normal, vec3f(0.0, 1.0, 0.0), bent_up * (1.0 - normal_spread) * 0.45)),
+    shade_normal,
+    normalize(mix(shade_normal, vec3f(0.0, 1.0, 0.0), bent_up * (1.0 - normal_spread) * 0.45)),
     is_foliage
   );
   let irr_env = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, ibl_dir, 0u);
-  let refl_dir = reflect(-view_dir, world_normal);
+  let refl_dir = reflect(-view_dir, refl_normal);
   let rad_env = sample_native_environment_atlas(environment_specular, environment_sampler, refl_dir, roughness);
   var indirect_diffuse = irr_env * diffuse_color * RECIPROCAL_PI * ao;
   if (trans_weight > 0.0) {
-    let back_env = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, -world_normal, 0u);
+    let back_env = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, -shade_normal, 0u);
     let back_rough = saturate(roughness + mat.subsurfaceThickness * 0.5);
     let view_dep = sample_native_environment_atlas(environment_specular, environment_sampler, -view_dir, back_rough);
     let sss_att = (1.0 - mat.subsurfaceThickness) * (0.5 * RECIPROCAL_PI);
     indirect_diffuse += mat.translucency * trans_weight * (back_env + view_dep) * sss_att * ao;
   }
-  let indirect_specular = rad_env * environment_dfg_single_scatter(dfg, spec_f0) * ao;
+  let spec_ao = eengine_specular_ao_lagarde(no_v, ao, roughness);
+  let spec_dfg = select(
+    environment_dfg_single_scatter(dfg, spec_f0),
+    spec_f0 * dfg.y + (vec3f(mat.specularF90) - spec_f0) * dfg.x,
+    is_foliage
+  );
+  let indirect_specular = rad_env * spec_dfg * spec_ao;
   let linear_rgb = reflected.diffuse + reflected.specular + indirect_diffuse + indirect_specular;
   let rec2020 = eengine_linear_rec709_to_rec2020(max(linear_rgb, vec3f(0.0))) * imp_view.camera_pos_exposure.w;
 

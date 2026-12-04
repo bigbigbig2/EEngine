@@ -140,6 +140,49 @@ function stripGroundSkirt(mesh, maxY = 0.055, minNormalY = 0.65, minRadius = 0.2
   return compactIndexedMesh(pos, norm, uv, Uint32Array.from(kept));
 }
 
+/** Uniformly scales each connected leaf island around its own centroid to preserve 3D twig silhouette fullness. */
+function inflateLeafComponents(mesh, scale = 1.14) {
+  const { pos, norm, uv, idx } = mesh;
+  const vc = pos.length / 3;
+  const par = new Int32Array(vc);
+  for (let i = 0; i < vc; i++) par[i] = i;
+  const find = (x) => {
+    while (par[x] !== x) {
+      par[x] = par[par[x]];
+      x = par[x];
+    }
+    return x;
+  };
+  for (let i = 0; i < idx.length; i += 3) {
+    const a = find(idx[i]), b = find(idx[i + 1]), c = find(idx[i + 2]);
+    if (a !== b) par[b] = a;
+    if (a !== c) par[c] = a;
+  }
+  const sumX = new Float64Array(vc);
+  const sumY = new Float64Array(vc);
+  const sumZ = new Float64Array(vc);
+  const cnt = new Int32Array(vc);
+  for (let v = 0; v < vc; v++) {
+    const r = find(v);
+    sumX[r] += pos[v * 3];
+    sumY[r] += pos[v * 3 + 1];
+    sumZ[r] += pos[v * 3 + 2];
+    cnt[r]++;
+  }
+  const outPos = new Float32Array(pos.length);
+  for (let v = 0; v < vc; v++) {
+    const r = find(v);
+    const inv = 1 / Math.max(1, cnt[r]);
+    const cx = sumX[r] * inv;
+    const cy = sumY[r] * inv;
+    const cz = sumZ[r] * inv;
+    outPos[v * 3 + 0] = cx + (pos[v * 3 + 0] - cx) * scale;
+    outPos[v * 3 + 1] = cy + (pos[v * 3 + 1] - cy) * scale;
+    outPos[v * 3 + 2] = cz + (pos[v * 3 + 2] - cz) * scale;
+  }
+  return { pos: outPos, norm, uv, idx };
+}
+
 function simplifyMesh(mesh, targetTris, { maxError = 0.04, permissive = false } = {}) {
   const origTris = mesh.idx.length / 3;
   if (origTris <= targetTris * 1.05) {
@@ -300,15 +343,17 @@ export async function loadVerdantWoodlandAssets(verdantDir) {
     const leafAlpha = tex(id, "jacaranda_tree_leaves_alpha_2k.png");
 
     const woodMerged = mergePrimitives([
-      simplifyMesh(trunkRaw, 10000, { maxError: 0.05, permissive: true }),
-      simplifyMesh(branchRaw, 14000, { maxError: 0.06, permissive: false })
+      simplifyMesh(trunkRaw, 14000, { maxError: 0.045, permissive: true }),
+      simplifyMesh(branchRaw, 20000, { maxError: 0.05, permissive: false })
     ]);
+    // Keep 48k curved 4-tri tight-trimmed pinnate fronds (nearly 2x denser than flat R1 with true 3D arch)
     const leafSim = optimizeCanopy(leafRaw, leafAlpha, {
       label: "jacaranda_giant",
-      maxCards: 28000,
+      curved: true,
+      maxCards: 48000,
       alphaCutoff: 0.24,
-      targetCoverage: 0.98,
-      maxCardScale: 1.50
+      targetCoverage: 1.05,
+      maxCardScale: 1.32
     });
     const centered = centerRootXZAndGroundY(woodMerged, leafSim);
     const scale = 0.86;
@@ -359,15 +404,17 @@ export async function loadVerdantWoodlandAssets(verdantDir) {
     const leafAlpha = tex(id, "island_tree_01_leaves_alpha_2k.png");
 
     const woodMerged = mergePrimitives([
-      simplifyMesh(trunkRaw, 8000, { maxError: 0.045 }),
-      simplifyMesh(branchRaw, 10000, { maxError: 0.055 })
+      simplifyMesh(trunkRaw, 12000, { maxError: 0.04 }),
+      simplifyMesh(branchRaw, 16000, { maxError: 0.05 })
     ]);
+    // Preserve 91% of raw leaves as 4-tri curved ribbons with tight alpha cutout trim
     const leafCards = optimizeCanopy(leafRaw, leafAlpha, {
       label: "broadleaf_oak_01",
-      maxCards: 28000,
+      curved: true,
+      maxCards: 40000,
       alphaCutoff: 0.24,
-      targetCoverage: 1.16,
-      maxCardScale: 1.48
+      targetCoverage: 1.05,
+      maxCardScale: 1.15
     });
     const centered = centerRootXZAndGroundY(woodMerged, leafCards);
     const scale = 2.05;
@@ -418,15 +465,17 @@ export async function loadVerdantWoodlandAssets(verdantDir) {
     const leafAlpha = tex(id, "island_tree_02_leaves_alpha_2k.png");
 
     const woodMerged = mergePrimitives([
-      simplifyMesh(trunkRaw, 7000, { maxError: 0.045 }),
-      simplifyMesh(branchRaw, 9000, { maxError: 0.055 })
+      simplifyMesh(trunkRaw, 10000, { maxError: 0.04 }),
+      simplifyMesh(branchRaw, 14000, { maxError: 0.05 })
     ]);
+    // Keep 100% (29,781) curved 4-tri oak leaves with tight alpha cutout trim
     const leafCards = optimizeCanopy(leafRaw, leafAlpha, {
       label: "broadleaf_oak_02",
-      maxCards: 22000,
+      curved: true,
+      maxCards: 30000,
       alphaCutoff: 0.24,
-      targetCoverage: 1.16,
-      maxCardScale: 1.42
+      targetCoverage: 1.02,
+      maxCardScale: 1.08
     });
     const centered = centerRootXZAndGroundY(woodMerged, leafCards);
     const scale = 2.35;
@@ -475,18 +524,18 @@ export async function loadVerdantWoodlandAssets(verdantDir) {
     const leafAlpha = tex(id, "tree_small_02_leaves_alpha_2k.png");
 
     const woodMerged = mergePrimitives([
-      simplifyMesh(trunkRaw, 7000, { maxError: 0.045 }),
-      simplifyMesh(branchRaw, 9000, { maxError: 0.05 })
+      simplifyMesh(trunkRaw, 10000, { maxError: 0.04 }),
+      simplifyMesh(branchRaw, 14000, { maxError: 0.045 })
     ]);
-    // Keep lush beech leaf islands while collapsing 10-tri photogrammetry fronds to tight 2-tri cards
-    const leafSim = optimizeCanopy(leafRaw, leafAlpha, {
-      label: "woodland_beech_01",
-      maxCards: 22000,
-      alphaCutoff: 0.24,
-      targetCoverage: 1.18,
-      minCardScale: 1.18,
-      maxCardScale: 1.38
-    });
+    // tree_small_02 has 5,700+ 170-tri 3D branched multi-leaf twigs; NEVER flatten into single quads!
+    // Use attribute-preserving MeshoptSimplifier + gentle 1.14x island inflate to keep every 3D angled leaf intact.
+    const leafSim = inflateLeafComponents(
+      simplifyMesh(leafRaw, 145000, { maxError: 0.045, permissive: false }),
+      1.14
+    );
+    console.log(
+      `[verdant-woodland] woodland_beech_01: preserved 3D multi-leaf twigs (${leafRaw.idx.length / 3}->${leafSim.idx.length / 3} tris)`
+    );
     const centered = centerRootXZAndGroundY(woodMerged, leafSim);
     const scale = 2.15;
     const wood = transformMesh(centered.wood, scale);
@@ -555,15 +604,13 @@ export async function loadVerdantWoodlandAssets(verdantDir) {
     for (const sp of specs) {
       const trunkRaw = extractMeshPrimitive(doc, binBuf, sp.meshIdx, (n) => n === "searsia_lucida")[0].mesh;
       const leavesList = extractMeshPrimitive(doc, binBuf, sp.meshIdx, (n) => /leave|twig/i.test(n)).map((x) => x.mesh);
-      const woodSim = simplifyMesh(trunkRaw, 5500, { maxError: 0.05 });
-      const leafOpt = optimizeCanopy(mergePrimitives(leavesList), leafAlpha, {
-        label: sp.name,
-        maxCards: 6500,
-        alphaCutoff: 0.22,
-        targetCoverage: 1.0,
-        minCardScale: 1.08,
-        maxCardScale: 1.24
-      });
+      const woodSim = simplifyMesh(trunkRaw, 8000, { maxError: 0.045 });
+      // Preserve 3D 6-tri curved leaves + branched twigs intact (shrubs castShadow=false -> zero VSM cost)
+      const leafMerged = mergePrimitives(leavesList);
+      const leafOpt = simplifyMesh(leafMerged, 28000, { maxError: 0.045 });
+      console.log(
+        `[verdant-woodland] ${sp.name}: preserved 3D leaves+twigs (${leafMerged.idx.length / 3}->${leafOpt.idx.length / 3} tris)`
+      );
       const centered = centerRootXZAndGroundY(woodSim, leafOpt);
       treeSpecies.push({
         speciesName: sp.name,
@@ -612,15 +659,16 @@ export async function loadVerdantWoodlandAssets(verdantDir) {
       const twigsRaw = extractMeshPrimitive(doc, binBuf, sp.meshIdx, (n) => /twig/i.test(n)).map((x) => x.mesh);
       const leavesRaw = extractMeshPrimitive(doc, binBuf, sp.meshIdx, (n) => /leave/i.test(n)).map((x) => x.mesh);
       const woodSim = mergePrimitives([
-        simplifyMesh(trunkRaw, 5000, { maxError: 0.055 }),
-        ...twigsRaw.map((tw) => simplifyMesh(tw, 4500, { maxError: 0.055 }))
+        simplifyMesh(trunkRaw, 7000, { maxError: 0.05 }),
+        ...twigsRaw.map((tw) => simplifyMesh(tw, 7000, { maxError: 0.05 }))
       ]);
+      // Restore dense understory shrub fullness (34k tight-trimmed leaves, 2.4x denser than R1; castShadow=false)
       const leafSim = optimizeCanopy(mergePrimitives(leavesRaw), leafAlpha, {
         label: sp.name,
-        maxCards: 14000,
+        maxCards: 34000,
         alphaCutoff: 0.22,
-        targetCoverage: 0.98,
-        maxCardScale: 1.45
+        targetCoverage: 1.02,
+        maxCardScale: 1.28
       });
       const centered = centerRootXZAndGroundY(woodSim, leafSim);
       treeSpecies.push({

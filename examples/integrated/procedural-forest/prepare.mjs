@@ -35,6 +35,7 @@ import { cookOfflineScene } from "../../../engine/tools/cook-offline-scene.mjs";
 import { publishScenePackage } from "../../../engine/tools/extreme-web-asset/scene-package.mjs";
 import { verifyAssetRelease } from "../../../engine/tools/offline-release-verifier.mjs";
 import { loadVerdantWoodlandAssets } from "./verdant-woodland-loader.mjs";
+import { buildConiferBoughCanopy, synthesizeFirBoughAtlas } from "./conifer-bough-builder.mjs";
 import {
   buildCanopyShadeField,
   clamp,
@@ -845,6 +846,59 @@ async function main() {
       inlineMesh: sp.canopy
     });
   }
+
+  // Upgrade sparse microscopic single-needle conifer canopies into lush, real-world-scale
+  // 3D arched & crossed multi-needle Silver Fir boughs anchored along the scanned branches.
+  const firBoughAtlas = synthesizeFirBoughAtlas(1024, 7331);
+  const coniferCanopySpecs = [
+    {
+      name: "silver_fir_01_canopy",
+      cellSize: 0.25,
+      minNeedlesPerCell: 2,
+      doubleSprayThreshold: 4,
+      baseLength: 0.48,
+      tipLength: 0.26,
+      baseWidth: 0.36,
+      tipWidth: 0.20,
+      seed: 4109
+    },
+    {
+      name: "silver_fir_03_canopy",
+      cellSize: 0.24,
+      minNeedlesPerCell: 2,
+      doubleSprayThreshold: 4,
+      baseLength: 0.46,
+      tipLength: 0.25,
+      baseWidth: 0.35,
+      tipWidth: 0.20,
+      seed: 4217
+    },
+    {
+      name: "fir_sapling_medium_a_canopy",
+      cellSize: 0.14,
+      minNeedlesPerCell: 2,
+      doubleSprayThreshold: 4,
+      baseLength: 0.26,
+      tipLength: 0.14,
+      baseWidth: 0.20,
+      tipWidth: 0.12,
+      seed: 4327
+    }
+  ];
+  for (const spec of coniferCanopySpecs) {
+    const rawProto = protoByName.get(spec.name);
+    if (!rawProto) continue;
+    const rawPos = new Float32Array(geomBuf, rawProto.posOff, rawProto.posBytes / 4);
+    const rawIdx = new Uint32Array(geomBuf, rawProto.idxOff, rawProto.idxBytes / 4);
+    const boughMesh = buildConiferBoughCanopy(
+      { pos: rawPos, idx: rawIdx },
+      { ...spec, label: spec.name }
+    );
+    protoByName.set(spec.name, {
+      ...rawProto,
+      inlineMesh: boughMesh
+    });
+  }
   const selectedTreeSpecies = [
     ...verdant.treeSpecies.map((sp) => ({
       name: sp.speciesName,
@@ -1152,38 +1206,61 @@ async function main() {
     let albedoFile = null;
     let normalFile = null;
 
-    if (info?.baseColor) {
-      const rgba = await loadCombinedRgba(info.baseColor, {
-        alphaUri: isFoliage ? info.alpha : null,
-        alphaInvert: Boolean(info.alphaInvert),
-        size: albedoSize,
-        isSrgb: true,
-        bleed: isFoliage && Boolean(info.alpha)
-      });
-      const png = await encodeRgbaPng(rgba, albedoSize, albedoSize);
-      const added = await addPngTexture(`mat_${matName}_albedo`, png, 0);
-      baseColorTexIndex = added.texIndex;
-      albedoFile = added.fileName;
-    }
-    if (info?.normal) {
-      const rgba = await decodeRgbaResized(info.normal, 512, { isSrgb: false });
-      const png = await encodeRgbaPng(rgba, 512, 512);
-      const added = await addPngTexture(`mat_${matName}_normal`, png, 0);
-      normalTexIndex = added.texIndex;
-      normalFile = added.fileName;
+    if (matName === "fir_twig") {
+      const pngAlb = await encodeRgbaPng(firBoughAtlas.albedoRgba, firBoughAtlas.width, firBoughAtlas.height);
+      const addedAlb = await addPngTexture(`mat_${matName}_albedo`, pngAlb, 0);
+      baseColorTexIndex = addedAlb.texIndex;
+      albedoFile = addedAlb.fileName;
+
+      const { data: norm512Buf } = await sharp(
+        Buffer.from(firBoughAtlas.normalRgba.buffer, firBoughAtlas.normalRgba.byteOffset, firBoughAtlas.normalRgba.byteLength),
+        { raw: { width: firBoughAtlas.width, height: firBoughAtlas.height, channels: 4 } }
+      )
+        .resize(512, 512, { fit: "fill", kernel: sharp.kernel.mitchell })
+        .raw()
+        .toBuffer({ resolveWithObject: true });
+      const pngNorm = await encodeRgbaPng(
+        new Uint8Array(norm512Buf.buffer, norm512Buf.byteOffset, norm512Buf.byteLength),
+        512,
+        512
+      );
+      const addedNorm = await addPngTexture(`mat_${matName}_normal`, pngNorm, 0);
+      normalTexIndex = addedNorm.texIndex;
+      normalFile = addedNorm.fileName;
+    } else {
+      if (info?.baseColor) {
+        const rgba = await loadCombinedRgba(info.baseColor, {
+          alphaUri: isFoliage ? info.alpha : null,
+          alphaInvert: Boolean(info.alphaInvert),
+          size: albedoSize,
+          isSrgb: true,
+          bleed: isFoliage && Boolean(info.alpha)
+        });
+        const png = await encodeRgbaPng(rgba, albedoSize, albedoSize);
+        const added = await addPngTexture(`mat_${matName}_albedo`, png, 0);
+        baseColorTexIndex = added.texIndex;
+        albedoFile = added.fileName;
+      }
+      if (info?.normal) {
+        const rgba = await decodeRgbaResized(info.normal, 512, { isSrgb: false });
+        const png = await encodeRgbaPng(rgba, 512, 512);
+        const added = await addPngTexture(`mat_${matName}_normal`, png, 0);
+        normalTexIndex = added.texIndex;
+        normalFile = added.fileName;
+      }
     }
 
     const baseColorFactor = info?.baseColorFactor
       ? info.baseColorFactor
       : isFoliage
         ? matName === "fir_twig"
-          ? [0.58, 0.78, 0.44, 1]
+          ? [0.95, 1.0, 0.90, 1]
           : [0.76, 0.88, 0.62, 1]
         : [1, 1, 1, 1];
     const roughnessFactor =
       info?.roughnessFactor ??
-      (isFoliage ? 0.44 : matName.startsWith("rock_moss") ? 0.78 : 0.88);
-    const alphaCutoff = info?.alphaCutoff ?? 0.28;
+      (matName === "fir_twig" ? 0.74 : isFoliage ? 0.44 : matName.startsWith("rock_moss") ? 0.78 : 0.88);
+    const alphaCutoff = matName === "fir_twig" ? 0.30 : (info?.alphaCutoff ?? 0.28);
     const translucencyWeight = info?.translucencyWeight ?? 0.58;
 
     const matIdx = materials.length;

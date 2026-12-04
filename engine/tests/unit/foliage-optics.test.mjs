@@ -19,6 +19,7 @@ const {
   packCanopyVoxelPairCpu
 } = await import("../../.test-dist/shaders/foliage/foliage_optics.js");
 const {
+  IMPOSTOR_BAKE_WGSL,
   IMPOSTOR_RAYTRACE_AO_WGSL,
   IMPOSTOR_CANOPY_VOLUME_WGSL,
   IMPOSTOR_VISIBILITY_RASTER_WGSL,
@@ -149,8 +150,11 @@ test("P0+P1 WGSL modules emit volumetric depth-shell ray-marching, 64-ray AO, 16
   assert.ok(shadeWgsl.includes("@group(2) @binding(8) var impostor_canopy_vis"));
   assert.ok(!shadeWgsl.includes("fn impostor_march_sphere"), "R4: Scope 331 must reconstruct depth without duplicate ray-marching");
   assert.ok(shadeWgsl.includes("textureLoad(impostor_depth, pixel_i, 0)"));
+  assert.ok(IMPOSTOR_BAKE_WGSL.includes("dot(n, bake.cam_dir.xyz) < 0.0"), "Bake must align foliage normals into camera hemisphere");
   assert.ok(shadeWgsl.includes("foliage_spread_ndl"));
   assert.ok(shadeWgsl.includes("foliage_crown_fresnel_sheen"));
+  assert.ok(shadeWgsl.includes("eengine_specular_ao_lagarde"), "Impostor shade must apply Lagarde Specular AO");
+  assert.ok(shadeWgsl.includes("canopy_roughness"), "Impostor shade must broaden foliage roughness via normal spread");
   assert.ok(nativeVolWgsl.includes("fn native_canopy_read_x_lerp"), "R4: Canopy volume must use fused X-pair lookup");
 });
 

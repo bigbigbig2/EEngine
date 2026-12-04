@@ -237,10 +237,26 @@ describe("M3 Channel B Ground-Cover ABI & Math", () => {
       prepassWind.includes("vs_ground_cover_mesh_prepass") &&
       prepassWind.includes("fs_ground_cover_mesh_prepass") &&
       prepassWind.includes("GC_VIS_MESH_PIXEL") &&
-      prepassWind.includes("foliage_wind_sample_2d")
+      prepassWind.includes("foliage_wind_sample_2d") &&
+      prepassWind.includes("y8 << 23u")
     );
     const prepassStatic = groundCoverMeshPrepassWgsl(false);
     assert.ok(!prepassStatic.includes("foliage_wind_sample_2d"));
+
+    // Temporal ground-cover shade must emit cross-frame stable identity (never random atomicAdd inst_idx)
+    // and real dual-frame wind motion for 3D ground-cover meshes.
+    const shadeTemporal = groundCoverShadeWgsl({
+      vsmFilter: "stable-pcf",
+      temporal: true,
+      physicalSun: true,
+      hasLights: true,
+      windEnabled: true,
+      bendSss: true
+    });
+    assert.ok(shadeTemporal.includes("textureStore(out_identity, pixel_i, vec4u(GC_IDENTITY_SENTINEL, 1u, 0u, 1u))"));
+    assert.ok(!shadeTemporal.includes("vec4u(GC_IDENTITY_SENTINEL, inst_idx"));
+    assert.ok(shadeTemporal.includes("if ((packed & 0x7ffffu) == GC_VIS_MESH_PIXEL)"));
+    assert.ok(shadeTemporal.includes("let delta_wind = (mw_prev - mw_curr)"));
 
     const meshShade = groundCoverMeshShadeWgsl({
       vsmFilter: "stable-pcf",

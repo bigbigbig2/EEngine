@@ -149,4 +149,21 @@ test("R1 optimizeFoliageCards collapses multi-tri cards, trims UVs & positions, 
   for (let i = 0; i < res.mesh.uv.length; i++) {
     assert.ok(res.mesh.uv[i] >= 0.2 && res.mesh.uv[i] <= 0.8, `expected trimmed UV in [0.2..0.8], got ${res.mesh.uv[i]}`);
   }
+
+  // Curved 4-triangle mode preserves 3D mid-rib arch while still trimming transparent UV borders
+  const curvedRes = optimizeFoliageCards(mesh, {
+    maxCards: 4,
+    curved: true,
+    alphaMask: mask,
+    alphaCutoff: 0.3,
+    padTexels: 1,
+    targetCoverage: 1.0,
+    maxCardScale: 1.15
+  });
+  assert.equal(curvedRes.stats.outputCards, 4);
+  assert.equal(curvedRes.stats.outputTriangles, 16);
+  // Mid-row vertices (index 2, 3 of each 6-vertex ribbon) must preserve positive Z arch > corner Z!
+  const cornerZ = curvedRes.mesh.pos[0 * 3 + 2];
+  const midZ = curvedRes.mesh.pos[2 * 3 + 2];
+  assert.ok(midZ > cornerZ + 0.015, `expected curved 4-tri ribbon midZ (${midZ}) > cornerZ (${cornerZ})`);
 });

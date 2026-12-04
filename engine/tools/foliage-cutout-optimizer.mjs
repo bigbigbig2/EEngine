@@ -206,12 +206,14 @@ function bilinearSample3(p00, p10, p01, p11, u, v, out, outOff) {
 }
 
 /**
- * Optimizes disconnected leaf cards into tight alpha-cutout 2-triangle quads with
- * coverage-preserving centroid scaling.
+ * Optimizes disconnected leaf cards into tight alpha-cutout 2-triangle quads or
+ * 4-triangle longitudinally-curved ribbons (`curved: true`) with coverage-preserving
+ * centroid scaling.
  *
  * @param {{ pos: Float32Array, norm: Float32Array, uv: Float32Array, idx: Uint32Array }} mesh
  * @param {{
  *   maxCards: number,
+ *   curved?: boolean,
  *   alphaMask?: { width: number, height: number, alpha: Uint8Array } | null,
  *   alphaCutoff?: number,
  *   padTexels?: number,
@@ -224,6 +226,7 @@ function bilinearSample3(p00, p10, p01, p11, u, v, out, outOff) {
 export function optimizeFoliageCards(mesh, options) {
   const {
     maxCards,
+    curved = false,
     alphaMask = null,
     alphaCutoff = 0.25,
     padTexels = 2,
@@ -321,26 +324,50 @@ export function optimizeFoliageCards(mesh, options) {
       ? cardScaleOverride
       : Math.max(minCardScale, Math.min(maxCardScale, Math.sqrt(targetCoverage / Math.max(0.05, keepRatio))));
 
-  const outPos = new Float32Array(kept.length * 4 * 3);
-  const outNorm = new Float32Array(kept.length * 4 * 3);
-  const outUv = new Float32Array(kept.length * 4 * 2);
-  const outIdx = new Uint32Array(kept.length * 6);
+  const vertsPerCard = curved ? 6 : 4;
+  const idxPerCard = curved ? 12 : 6;
+  const outPos = new Float32Array(kept.length * vertsPerCard * 3);
+  const outNorm = new Float32Array(kept.length * vertsPerCard * 3);
+  const outUv = new Float32Array(kept.length * vertsPerCard * 2);
+  const outIdx = new Uint32Array(kept.length * idxPerCard);
 
-  const cPos = [new Float32Array(3), new Float32Array(3), new Float32Array(3), new Float32Array(3)];
-  const cNorm = [new Float32Array(3), new Float32Array(3), new Float32Array(3), new Float32Array(3)];
-  const tmpPos = new Float32Array(12);
-  const tmpNorm = new Float32Array(12);
+  const cPos = Array.from({ length: 6 }, () => new Float32Array(3));
+  const cNorm = Array.from({ length: 6 }, () => new Float32Array(3));
+  const tmpPos = new Float32Array(vertsPerCard * 3);
+  const tmpNorm = new Float32Array(vertsPerCard * 3);
+
+  const samplePiecewise3 = (rows, su, sv, out, outOff) => {
+    if (!curved) {
+      bilinearSample3(rows[0], rows[1], rows[2], rows[3], su, sv, out, outOff);
+      return;
+    }
+    if (sv <= 0.5) {
+      bilinearSample3(rows[0], rows[1], rows[2], rows[3], su, sv * 2.0, out, outOff);
+    } else {
+      bilinearSample3(rows[2], rows[3], rows[4], rows[5], su, (sv - 0.5) * 2.0, out, outOff);
+    }
+  };
 
   for (let ci = 0; ci < kept.length; ci++) {
     const card = kept[ci];
     const { verts, minU, maxU, minV, maxV, avgNx, avgNy, avgNz, trim } = card;
-    const targets = [
-      [minU, minV],
-      [maxU, minV],
-      [minU, maxV],
-      [maxU, maxV]
-    ];
-    for (let ti = 0; ti < 4; ti++) {
+    const midV = 0.5 * (minV + maxV);
+    const targets = curved
+      ? [
+          [minU, minV],
+          [maxU, minV],
+          [minU, midV],
+          [maxU, midV],
+          [minU, maxV],
+          [maxU, maxV]
+        ]
+      : [
+          [minU, minV],
+          [maxU, minV],
+          [minU, maxV],
+          [maxU, maxV]
+        ];
+    for (let ti = 0; ti < vertsPerCard; ti++) {
       const [tu, tv] = targets[ti];
       let bestV = verts[0];
       let bestD = Infinity;
@@ -367,29 +394,41 @@ export function optimizeFoliageCards(mesh, options) {
     const s1 = Math.max(s0, Math.min(1, (trim.tMaxU - minU) / spanU));
     const t0 = Math.max(0, Math.min(1, (trim.tMinV - minV) / spanV));
     const t1 = Math.max(t0, Math.min(1, (trim.tMaxV - minV) / spanV));
+    const tMid = 0.5 * (t0 + t1);
+    const trimMidV = 0.5 * (trim.tMinV + trim.tMaxV);
 
-    const trimmedCorners = [
-      [s0, t0, trim.tMinU, trim.tMinV],
-      [s1, t0, trim.tMaxU, trim.tMinV],
-      [s0, t1, trim.tMinU, trim.tMaxV],
-      [s1, t1, trim.tMaxU, trim.tMaxV]
-    ];
+    const trimmedCorners = curved
+      ? [
+          [s0, t0, trim.tMinU, trim.tMinV],
+          [s1, t0, trim.tMaxU, trim.tMinV],
+          [s0, tMid, trim.tMinU, trimMidV],
+          [s1, tMid, trim.tMaxU, trimMidV],
+          [s0, t1, trim.tMinU, trim.tMaxV],
+          [s1, t1, trim.tMaxU, trim.tMaxV]
+        ]
+      : [
+          [s0, t0, trim.tMinU, trim.tMinV],
+          [s1, t0, trim.tMaxU, trim.tMinV],
+          [s0, t1, trim.tMinU, trim.tMaxV],
+          [s1, t1, trim.tMaxU, trim.tMaxV]
+        ];
 
     let cx = 0, cy = 0, cz = 0;
-    for (let ti = 0; ti < 4; ti++) {
+    for (let ti = 0; ti < vertsPerCard; ti++) {
       const [su, sv] = trimmedCorners[ti];
-      bilinearSample3(cPos[0], cPos[1], cPos[2], cPos[3], su, sv, tmpPos, ti * 3);
-      bilinearSample3(cNorm[0], cNorm[1], cNorm[2], cNorm[3], su, sv, tmpNorm, ti * 3);
+      samplePiecewise3(cPos, su, sv, tmpPos, ti * 3);
+      samplePiecewise3(cNorm, su, sv, tmpNorm, ti * 3);
       cx += tmpPos[ti * 3 + 0];
       cy += tmpPos[ti * 3 + 1];
       cz += tmpPos[ti * 3 + 2];
     }
-    cx *= 0.25;
-    cy *= 0.25;
-    cz *= 0.25;
+    const invN = 1 / vertsPerCard;
+    cx *= invN;
+    cy *= invN;
+    cz *= invN;
 
-    const dstV = ci * 4;
-    for (let ti = 0; ti < 4; ti++) {
+    const dstV = ci * vertsPerCard;
+    for (let ti = 0; ti < vertsPerCard; ti++) {
       outPos[(dstV + ti) * 3 + 0] = cx + (tmpPos[ti * 3 + 0] - cx) * cardScale;
       outPos[(dstV + ti) * 3 + 1] = cy + (tmpPos[ti * 3 + 1] - cy) * cardScale;
       outPos[(dstV + ti) * 3 + 2] = cz + (tmpPos[ti * 3 + 2] - cz) * cardScale;
@@ -414,13 +453,25 @@ export function optimizeFoliageCards(mesh, options) {
     const crz = e1x * e2y - e1y * e2x;
     const flip = crx * avgNx + cry * avgNy + crz * avgNz < 0;
 
-    const io = ci * 6;
-    if (!flip) {
+    const io = ci * idxPerCard;
+    if (!curved) {
+      if (!flip) {
+        outIdx[io + 0] = dstV + 0; outIdx[io + 1] = dstV + 1; outIdx[io + 2] = dstV + 3;
+        outIdx[io + 3] = dstV + 0; outIdx[io + 4] = dstV + 3; outIdx[io + 5] = dstV + 2;
+      } else {
+        outIdx[io + 0] = dstV + 0; outIdx[io + 1] = dstV + 3; outIdx[io + 2] = dstV + 1;
+        outIdx[io + 3] = dstV + 0; outIdx[io + 4] = dstV + 2; outIdx[io + 5] = dstV + 3;
+      }
+    } else if (!flip) {
       outIdx[io + 0] = dstV + 0; outIdx[io + 1] = dstV + 1; outIdx[io + 2] = dstV + 3;
       outIdx[io + 3] = dstV + 0; outIdx[io + 4] = dstV + 3; outIdx[io + 5] = dstV + 2;
+      outIdx[io + 6] = dstV + 2; outIdx[io + 7] = dstV + 3; outIdx[io + 8] = dstV + 5;
+      outIdx[io + 9] = dstV + 2; outIdx[io + 10] = dstV + 5; outIdx[io + 11] = dstV + 4;
     } else {
       outIdx[io + 0] = dstV + 0; outIdx[io + 1] = dstV + 3; outIdx[io + 2] = dstV + 1;
       outIdx[io + 3] = dstV + 0; outIdx[io + 4] = dstV + 2; outIdx[io + 5] = dstV + 3;
+      outIdx[io + 6] = dstV + 2; outIdx[io + 7] = dstV + 5; outIdx[io + 8] = dstV + 3;
+      outIdx[io + 9] = dstV + 2; outIdx[io + 10] = dstV + 4; outIdx[io + 11] = dstV + 5;
     }
   }
 
@@ -431,7 +482,7 @@ export function optimizeFoliageCards(mesh, options) {
       droppedEmptyCards,
       outputCards: kept.length,
       inputTriangles: idx.length / 3,
-      outputTriangles: kept.length * 2,
+      outputTriangles: kept.length * (curved ? 4 : 2),
       cardScale: Number(cardScale.toFixed(3)),
       avgTrimAreaRatio: Number((trimAreaSum / Math.max(1, totalValid)).toFixed(3)),
       avgCardOpacity: Number((opacitySum / Math.max(1, totalValid)).toFixed(3))
