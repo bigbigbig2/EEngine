@@ -44,11 +44,23 @@ fn geometry_v5_u8(byte: u32) -> u32 {
   return (geometry_v5_word(byte >> 2u) >> ((byte & 3u) * 8u)) & 0xffu;
 }
 fn geometry_v5_u16(byte: u32) -> u32 {
-  return geometry_v5_u8(byte) | (geometry_v5_u8(byte + 1u) << 8u);
+  let w = byte >> 2u;
+  let rem = byte & 3u;
+  let word0 = geometry_v5_word(w);
+  if rem <= 2u {
+    return (word0 >> (rem * 8u)) & 0xffffu;
+  }
+  return (word0 >> 24u) | ((geometry_v5_word(w + 1u) & 0xffu) << 8u);
 }
 fn geometry_v5_u32(byte: u32) -> u32 {
-  if (byte & 3u) == 0u { return geometry_v5_word(byte >> 2u); }
-  return geometry_v5_u16(byte) | (geometry_v5_u16(byte + 2u) << 16u);
+  let w = byte >> 2u;
+  let rem = byte & 3u;
+  let word0 = geometry_v5_word(w);
+  if rem == 0u {
+    return word0;
+  }
+  let shift = rem * 8u;
+  return (word0 >> shift) | (geometry_v5_word(w + 1u) << (32u - shift));
 }
 /** Reads the ${L.meshletHeaderBytes}-byte V5 meshlet header at byte address at. */
 fn geometry_v5_meshlet_header(at: u32) -> GeometryV5Meshlet {
@@ -82,17 +94,33 @@ fn geometry_v5_format(at: u32) -> GeometryV5Format {
   f.position_z_offset = ${V.optionalStreamBegin}u + ${V.optionalStreamWidth}u * countOneBits(f.mask & 60u);
   return f;
 }
-/** base: absolute byte address of the meshlet's vertex block. */
-fn frame_vertex_position_v5(base: u32, m: GeometryV5Meshlet, f: GeometryV5Format, vertex: u32) -> vec3f {
+/** base: absolute byte address of the meshlet's vertex block (pre-scaled fast path). */
+fn frame_vertex_position_v5_scaled(
+  base: u32,
+  m: GeometryV5Meshlet,
+  f: GeometryV5Format,
+  pos_scale: f32,
+  vertex: u32
+) -> vec3f {
   let n = m.vertex_count;
   let xy = base + ${V.positionXyOffset}u * n + vertex * 4u;
-  var offset = vec3u(geometry_v5_u16(xy), geometry_v5_u16(xy + 2u), geometry_v5_u16(base + f.position_z_offset * n + vertex * 2u));
+  let xy_word = geometry_v5_u32(xy);
+  var offset = vec3u(
+    xy_word & 0xffffu,
+    xy_word >> 16u,
+    geometry_v5_u16(base + f.position_z_offset * n + vertex * 2u)
+  );
   if (m.flags & ${F.widePosition}u) != 0u {
     let high = base + geometry_v5_high_offset(n, f) + vertex * ${V.positionHighWidth}u;
-    offset |= vec3u(geometry_v5_u16(high), geometry_v5_u16(high + 2u), geometry_v5_u16(high + 4u)) << vec3u(16u);
+    let high_xy = geometry_v5_u32(high);
+    offset |= vec3u(high_xy & 0xffffu, high_xy >> 16u, geometry_v5_u16(high + 4u)) << vec3u(16u);
   }
   // Integer add (|origin + offset| < 2^24, exact), then an exact power-of-two scale.
-  return vec3f(m.position_origin + bitcast<vec3i>(offset)) * exp2(f32(f.position_step_log2));
+  return vec3f(m.position_origin + bitcast<vec3i>(offset)) * pos_scale;
+}
+/** base: absolute byte address of the meshlet's vertex block. */
+fn frame_vertex_position_v5(base: u32, m: GeometryV5Meshlet, f: GeometryV5Format, vertex: u32) -> vec3f {
+  return frame_vertex_position_v5_scaled(base, m, f, exp2(f32(f.position_step_log2)), vertex);
 }
 fn geometry_v5_high_offset(n: u32, f: GeometryV5Format) -> u32 {
   return n * f.stride + select(0u, (n + 7u) / 8u, f.tangent_sign_encoding == 1u);

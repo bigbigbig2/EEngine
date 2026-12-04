@@ -104,18 +104,29 @@ fn seed_store_deferred_meta(pixel: vec2u, clip: vec4f, expected_depth: f32, curr
   textureStore(temporal_identity, vec2i(pixel), identity);
   return select(0u, 1u, valid) | ((coverage_code & 3u) << 1u);
 }
-fn seed_surface_with_previous_deferred_meta(pixel: vec2u, position: vec3f, previous_world: vec3f, current_view: mat4x4f,
-  instance: EEngineInstanceRecord, work: EEngineResolvedGeometryWork,
-  entry: NativeMaterialDirectoryEntry, coverage_code: u32) -> u32 {
+fn seed_surface_deferred_meta_fields(
+  pixel: vec2u,
+  position: vec3f,
+  previous_world: vec3f,
+  current_view: mat4x4f,
+  motion_valid: bool,
+  lifetime_generation: u32,
+  geometry_generation: u32,
+  material_handle: u32,
+  instance_flags: u32,
+  work: EEngineResolvedGeometryWork,
+  entry: NativeMaterialDirectoryEntry,
+  coverage_code: u32
+) -> u32 {
   let view = seed_view();
   let primary_motion = primary_surface_motion(position, previous_world, pixel, view.control.xy,
-    current_view, view.previous_view, view.previous_projection, eengine_instance_motion_valid(instance));
+    current_view, view.previous_view, view.previous_projection, motion_valid);
   let clip = primary_motion.previous_clip;
-  var geometry_signature = seed_hash(2166136261u, instance.instance_lifetime_generation);
-  geometry_signature = seed_hash(geometry_signature, eengine_instance_geometry_generation(instance));
+  var geometry_signature = seed_hash(2166136261u, lifetime_generation);
+  geometry_signature = seed_hash(geometry_signature, geometry_generation);
   geometry_signature = seed_hash(geometry_signature, work.geometry_slot);
-  var material_signature = seed_hash(2166136261u, instance.material_handle);
-  material_signature = seed_hash(material_signature, instance.flags);
+  var material_signature = seed_hash(2166136261u, material_handle);
+  material_signature = seed_hash(material_signature, instance_flags);
   material_signature = seed_hash(material_signature, work.material_slot_or_range);
   material_signature = seed_hash(material_signature, entry.signature);
   material_signature = seed_hash(material_signature, entry.value_revision);
@@ -124,6 +135,24 @@ fn seed_surface_with_previous_deferred_meta(pixel: vec2u, position: vec3f, previ
   return seed_store_deferred_meta(pixel, clip, primary_motion.expected_depth,
     primary_motion.current_depth, identity,
     primary_motion.valid && entry.value_revision != 0u, coverage_code);
+}
+fn seed_surface_with_previous_deferred_meta(pixel: vec2u, position: vec3f, previous_world: vec3f, current_view: mat4x4f,
+  instance: EEngineInstanceRecord, work: EEngineResolvedGeometryWork,
+  entry: NativeMaterialDirectoryEntry, coverage_code: u32) -> u32 {
+  return seed_surface_deferred_meta_fields(
+    pixel,
+    position,
+    previous_world,
+    current_view,
+    eengine_instance_motion_valid(instance),
+    instance.instance_lifetime_generation,
+    eengine_instance_geometry_generation(instance),
+    instance.material_handle,
+    instance.flags,
+    work,
+    entry,
+    coverage_code
+  );
 }
 fn seed_surface_deferred_meta(pixel: vec2u, position: vec3f, current_view: mat4x4f,
   instance: EEngineInstanceRecord, work: EEngineResolvedGeometryWork,

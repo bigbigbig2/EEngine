@@ -14,6 +14,21 @@ ${RESIDENT_GEOMETRY_WGSL}
 ${RESIDENT_WINNER_WORK_WGSL}
 var<private> surface_cluster: ResidentCluster;
 var<private> surface_cluster_slot: u32 = 0xffffffffu;
+
+fn geometry_resolve_work_slot(decoded: EEngineVisibilityKeyResolveResult) -> EEngineResolvedGeometryWork {
+  let descriptor = resident_cluster_read(&source_heap, decoded.descriptor_slot);
+  surface_cluster = descriptor;
+  surface_cluster_slot = decoded.descriptor_slot;
+  let slot = decoded.instance_slot;
+  return EEngineResolvedGeometryWork(
+    slot,
+    frame_instances[slot].source.geometry_record_index,
+    descriptor.cluster,
+    frame_instances[slot].source.material_handle,
+    frame_instances[slot].source.flags,
+    decoded.descriptor_slot
+  );
+}
 fn geometry_resolve_work(decoded: EEngineVisibilityKeyResolveResult,
   instance: EEngineFrameInstanceRecord) -> EEngineResolvedGeometryWork {
   let descriptor = resident_cluster_read(&source_heap, decoded.descriptor_slot);

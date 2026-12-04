@@ -1711,11 +1711,34 @@ ${normalDecl}${tangentDecl}${material}
   const deferredSeedBlock =
     deferred && profile.finalPixel
       ? streamed && profile.wind
-        ? /* wgsl */ `let wind_previous_world = native_wind_previous_world(resolved, instance_source, interpolation.weights, resolved_position);
+        ? /* wgsl */ `let instance_source = frame_instances[work.instance_slot].source;
+    let wind_previous_world = native_wind_previous_world(resolved, instance_source, interpolation.weights, resolved_position);
     let deferred_cov_code = select(select(0u, 2u, (raster_flags & 1u) != 0u), 1u, (raster_flags & ${NATIVE_MATERIAL_HASHED_ALPHA_FLAG}u) != 0u);
     deferred_seed_meta = seed_surface_with_previous_deferred_meta(pixel, resolved_position, wind_previous_world, settings.view_matrix, instance_source, work, entry, deferred_cov_code);`
-        : /* wgsl */ `let deferred_cov_code = select(select(0u, 2u, (raster_flags & 1u) != 0u), 1u, (raster_flags & ${NATIVE_MATERIAL_HASHED_ALPHA_FLAG}u) != 0u);
-    deferred_seed_meta = seed_surface_deferred_meta(pixel, resolved_position, settings.view_matrix, instance_source, work, entry, deferred_cov_code);`
+        : /* wgsl */ `let s_slot = work.instance_slot;
+    let p0 = frame_instances[s_slot].source.previous_from_current_affine_0;
+    let p1 = frame_instances[s_slot].source.previous_from_current_affine_1;
+    let p2 = frame_instances[s_slot].source.previous_from_current_affine_2;
+    let prev_world = vec3f(
+      dot(p0.xyz, resolved_position) + p0.w,
+      dot(p1.xyz, resolved_position) + p1.w,
+      dot(p2.xyz, resolved_position) + p2.w
+    );
+    let deferred_cov_code = select(select(0u, 2u, (raster_flags & 1u) != 0u), 1u, (raster_flags & ${NATIVE_MATERIAL_HASHED_ALPHA_FLAG}u) != 0u);
+    deferred_seed_meta = seed_surface_deferred_meta_fields(
+      pixel,
+      resolved_position,
+      prev_world,
+      settings.view_matrix,
+      (frame_instances[s_slot].source.motion_flags & ${GPU_INSTANCE_FLAGS.MotionInvalid}u) == 0u,
+      frame_instances[s_slot].source.instance_lifetime_generation,
+      bitcast<u32>(frame_instances[s_slot].source.bounds_min.w),
+      frame_instances[s_slot].source.material_handle,
+      frame_instances[s_slot].source.flags,
+      work,
+      entry,
+      deferred_cov_code
+    );`
       : "";
   const source = /* wgsl */ `
 // Native cost slice: ${costSlice}
@@ -1818,8 +1841,12 @@ fn native_recover_winner(key: vec2u) -> NativeWinner {
   if (frame_instances[decoded.instance_slot].generation != settings.dimensions.w) {
     return result;
   }
-  let instance = frame_instances[decoded.instance_slot];
-  let work = geometry_resolve_work(decoded, instance);
+  ${
+    streamed
+      ? `let work = geometry_resolve_work_slot(decoded);`
+      : `let instance = frame_instances[decoded.instance_slot];
+  let work = geometry_resolve_work(decoded, instance);`
+  }
   if (work.instance_slot >= arrayLength(&frame_instances)) {
     return result;
   }
@@ -1833,7 +1860,7 @@ fn native_recover_winner(key: vec2u) -> NativeWinner {
   }
   result.work = work;
   result.entry = entry;
-  ${streamed ? "result.setup = native_geometry_setup(decoded, work, instance);" : "result.instance_source = instance.source;\n  result.corners = geometry_complete_resolved(decoded, work, instance);"}
+  ${streamed ? "result.setup = native_geometry_setup_slot(decoded, work);" : "result.instance_source = instance.source;\n  result.corners = geometry_complete_resolved(decoded, work, instance);"}
   result.valid = true;
   return result;
 }
@@ -1896,7 +1923,6 @@ ${
     deferred
       ? `var deferred_seed_meta = 0u;
   {
-    let instance_source = frame_instances[work.instance_slot].source;
     ${deferredSeedBlock}
   }`
       : streamed && profile.finalPixel && !gi
@@ -1934,7 +1960,7 @@ ${
 }
 ${
   program.virtualTextures
-    ? `  ${fastSurfaceVt ? "native_vt_pixel = pixel;\n  " : ""}native_vt_feedback_active = ((pixel.x ^ settings.dimensions.z) & 1u) == 0u && ((pixel.y ^ (settings.dimensions.z >> 1u)) & 1u) == 0u;
+    ? `  ${fastSurfaceVt ? "native_vt_pixel = pixel;\n  native_vt_feedback_active = ((pixel.x ^ settings.dimensions.z) & 7u) == 0u && ((pixel.y ^ (settings.dimensions.z >> 3u)) & 7u) == 0u;\n  native_vt_miss_active = ((pixel.x ^ settings.dimensions.z) & 1u) == 0u && ((pixel.y ^ (settings.dimensions.z >> 1u)) & 1u) == 0u;" : "native_vt_feedback_active = ((pixel.x ^ settings.dimensions.z) & 1u) == 0u && ((pixel.y ^ (settings.dimensions.z >> 1u)) & 1u) == 0u;\n  native_vt_miss_active = native_vt_feedback_active;"}
   ${program.virtualTextureScreenPriority ? "native_vt_important = all(abs(vec2f(pixel) + vec2f(0.5) - vec2f(settings.dimensions.xy) * 0.5) < vec2f(settings.dimensions.xy) * 0.25);" : ""}\n`
     : ""
 }

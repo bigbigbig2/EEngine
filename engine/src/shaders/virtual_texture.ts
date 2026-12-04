@@ -177,17 +177,19 @@ fn native_vt_lookup(
 fn native_vt_physical(atlas: texture_2d_array<f32>, filtering: sampler,
     hit: NativeVtLookup, dx: vec2f, dy: vec2f, linear: bool) -> vec4f {
   if hit.generation == 0u { return vec4f(0.0); }
-  let slot = hit.slot % 256u;
-  let offset = vec2f(f32(slot % 16u), f32(slot / 16u)) * 144.0;
-  let coordinate = (offset + hit.local) / ${VT_ATLAS_SIZE}.0;
-  let layer = i32(hit.slot / 256u);
+  let inv_atlas = ${1 / VT_ATLAS_SIZE};
+  let slot = hit.slot & 255u;
+  let offset = vec2f(f32(slot & 15u), f32(slot >> 4u)) * 144.0;
+  let coordinate = (offset + hit.local) * inv_atlas;
+  let layer = i32(hit.slot >> 8u);
   // A 1x1 virtual level has a constant cooked gutter. Arbitrarily large
   // derivatives at this terminal mip must not escape into adjacent tail cells.
   if !linear || all(hit.extent == vec2f(1.0)) {
     return textureSampleLevel(atlas, filtering, coordinate, layer, 0.0);
   }
+  let grad_scale = hit.extent * inv_atlas;
   return textureSampleGrad(atlas, filtering, coordinate, layer,
-    dx * hit.extent / ${VT_ATLAS_SIZE}.0, dy * hit.extent / ${VT_ATLAS_SIZE}.0);
+    dx * grad_scale, dy * grad_scale);
 }
 fn native_vt_coord(
   extent: vec2f,
@@ -431,6 +433,7 @@ export const VIRTUAL_TEXTURE_SAMPLE_WGSL = virtualTextureSampleWgsl();
 export const VIRTUAL_TEXTURE_FEEDBACK_WGSL = /* wgsl */ `
 @group(2) @binding(1) var<storage, read_write> native_vt_feedback: array<atomic<u32>>;
 var<private> native_vt_feedback_active: bool = true;
+var<private> native_vt_miss_active: bool = true;
 var<private> native_vt_important: bool = false;
 // Direct-mapped workgroup mailbox, zero-initialized by WebGPU. Every occupied
 // key owns a global record operation in this dispatch. Collisions only replace
@@ -439,7 +442,7 @@ var<private> native_vt_important: bool = false;
 var<workgroup> native_vt_mailbox: array<atomic<u32>, ${VT_FEEDBACK_MAILBOX_WORDS}>;
 fn native_vt_record(page: u32, kind: u32) {
   // Reject out-of-domain IDs before forming a nonzero, nonwrapping key.
-  if !native_vt_feedback_active || page >= ${VT_PAGE_CAPACITY}u { return; }
+  if !(native_vt_feedback_active || native_vt_miss_active) || page >= ${VT_PAGE_CAPACITY}u { return; }
   let key = page * 8u + select(1u, 3u, kind == 2u) + select(0u, 1u, kind == 1u && native_vt_important);
   let bucket = (page ^ (page >> 8u) ^ (page >> 16u)) & 127u;
   let cell = bucket * 2u + select(0u, 1u, kind == 2u);
