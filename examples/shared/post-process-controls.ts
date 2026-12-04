@@ -14,6 +14,8 @@ export interface PostProcessPanelOptions {
   renderer: () => Renderer | undefined;
   scene: () => Scene | undefined;
   onPostProcessChange?: () => void;
+  /** Hide redundant sub-preset selector when host panel provides a single top-level Director Preset. */
+  hidePresetDropdown?: boolean;
 }
 
 export interface PostProcessPanelController {
@@ -36,35 +38,37 @@ export function mountPostProcessControls(options: PostProcessPanelOptions): Post
     panel.invalidate();
   };
 
-  // --- 1. 电影风格、调色与 .cube 3D LUT ---
-  const gradeFolder = panel.group("后处理与摄影机", "电影风格、调色与 .cube 3D LUT", false);
+  // --- 1. 调色、色调映射与 .cube 3D LUT ---
+  const gradeFolder = panel.group("后处理与摄影机", "调色、色调映射与 .cube 3D LUT", false);
 
-  panel.bind(gradeFolder, {
-    label: "电影风格预设",
-    read: () => activePreset,
-    write: (value) => {
-      const s = scene();
-      if (!s) return;
-      const id = value as PostProcessPresetId;
-      activePreset = id;
-      s.postProcess.applyPreset(id);
-      const r = renderer();
-      if (r) {
-        r.bloom_enabled = s.postProcess.bloom.enabled;
-        r.lens_flare_enabled = s.postProcess.lensFlare.enabled;
-      }
-      notify();
-    },
-    options: {
+  if (!options.hidePresetDropdown) {
+    panel.bind(gradeFolder, {
+      label: "电影风格预设",
+      read: () => activePreset,
+      write: (value) => {
+        const s = scene();
+        if (!s) return;
+        const id = value as PostProcessPresetId;
+        activePreset = id;
+        s.postProcess.applyPreset(id);
+        const r = renderer();
+        if (r) {
+          r.bloom_enabled = s.postProcess.bloom.enabled;
+          r.lens_flare_enabled = s.postProcess.lensFlare.enabled;
+        }
+        notify();
+      },
       options: {
-        "默认标准 (Default)": "default",
-        "巴黎夜景 (Parisian Night · AgX)": "parisian-night",
-        "电影胶片 (Filmic AgX)": "filmic-agx",
-        "黄金电影 (Golden Cinema)": "golden-cinema",
-        "黑白胶片 (Noir)": "noir"
+        options: {
+          "默认标准 (Default)": "default",
+          "巴黎夜景 (Parisian Night · AgX)": "parisian-night",
+          "电影胶片 (Filmic AgX)": "filmic-agx",
+          "黄金电影 (Golden Cinema)": "golden-cinema",
+          "黑白胶片 (Noir)": "noir"
+        }
       }
-    }
-  });
+    });
+  }
 
   panel.bind(gradeFolder, {
     label: "色调映射 (ToneMap)",

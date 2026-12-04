@@ -18,13 +18,48 @@ export interface WeatherPanelOptions {
   renderer: () => Renderer | undefined;
   scene: () => Scene | undefined;
   onWeatherChange?: () => void;
+  /** Hide redundant weather-preset dropdown when host provides a single top-level Director Preset. */
+  hidePresetDropdown?: boolean;
 }
 
 export interface WeatherPanelController {
   tick(dtSeconds: number): void;
-  applyPreset(preset: WeatherPresetId, options?: { syncTimeOfDay?: boolean; timeOfDay?: number }): void;
+  applyPreset(
+    preset: WeatherPresetId,
+    options?: {
+      syncTimeOfDay?: boolean;
+      timeOfDay?: number;
+      sunOverride?: { sunAzimuthDeg?: number; sunElevationDeg?: number } | null;
+      northAzimuthDeg?: number;
+      controls?: Partial<{
+        cloudsEnabled: boolean;
+        cloudQuality: CloudQuality;
+        fogEnabled: boolean;
+        froxelEnabled: boolean;
+        fogQuality: FroxelFogQuality;
+        lightShaftsEnabled: boolean;
+        precipitationEnabled: boolean;
+        precipitationQuality: PrecipitationQuality;
+        precipitationType: PrecipitationType;
+        precipitationIntensity: number;
+        surfaceWeatherEnabled: boolean;
+        lightningEnabled: boolean;
+        exposureHoldEnabled: boolean;
+        cloudCoverage: number;
+        cloudType: number;
+        cirrusCoverage: number;
+        windSpeed: number;
+        windDirectionDeg: number;
+        hazeTurbidity: number;
+      }>;
+      surface?: Partial<{ wetness: number; puddleLevel: number; snowAccumulation: number }>;
+      overrides?: WeatherPhysicalOverrides;
+    }
+  ): void;
   disableWeather(): void;
   setDayCycle(enabled: boolean): void;
+  isDayCycle(): boolean;
+  setTimeOfDay(hour: number): void;
 }
 
 interface MutableOverrides {
@@ -134,10 +169,7 @@ export function mountWeatherControls(options: WeatherPanelOptions): WeatherPanel
     publishOverrides();
   };
 
-  const applyPreset = (
-    preset: WeatherPresetId,
-    opts?: { syncTimeOfDay?: boolean; timeOfDay?: number }
-  ): void => {
+  const applyPreset: WeatherPanelController["applyPreset"] = (preset, opts) => {
     const s = scene();
     if (!s) return;
     overrides = emptyOverrides();
@@ -145,6 +177,10 @@ export function mountWeatherControls(options: WeatherPanelOptions): WeatherPanel
     fogVisKmOverride = undefined;
     s.weather.clearSliderOverrides();
     s.weather.setOverrides(null);
+    s.weather.setAstronomy({
+      ...(opts?.northAzimuthDeg !== undefined ? { northAzimuthDeg: opts.northAzimuthDeg } : {}),
+      override: opts?.sunOverride ?? null
+    });
     s.weather.configure({
       cloudsEnabled: true,
       fogEnabled: true,
@@ -153,7 +189,8 @@ export function mountWeatherControls(options: WeatherPanelOptions): WeatherPanel
       precipitationEnabled: true,
       surfaceWeatherEnabled: true,
       lightningEnabled: true,
-      exposureHoldEnabled: true
+      exposureHoldEnabled: true,
+      ...(opts?.controls ?? {})
     });
     s.weather.resetLightning();
     if (!s.weather.snapshot().enabled) {
@@ -163,6 +200,22 @@ export function mountWeatherControls(options: WeatherPanelOptions): WeatherPanel
     }
     if (opts?.timeOfDay !== undefined) {
       s.weather.setTimeOfDay(opts.timeOfDay);
+    }
+    if (opts?.surface) {
+      s.weather.setInertiaState(opts.surface);
+    }
+    if (opts?.overrides) {
+      if (opts.overrides.atmosphere) Object.assign(overrides.atmosphere, opts.overrides.atmosphere);
+      if (opts.overrides.clouds) Object.assign(overrides.clouds, opts.overrides.clouds);
+      if (opts.overrides.fog) Object.assign(overrides.fog, opts.overrides.fog);
+      if (opts.overrides.lightShafts) Object.assign(overrides.lightShafts, opts.overrides.lightShafts);
+      if (opts.overrides.wind) Object.assign(overrides.wind, opts.overrides.wind);
+      if (opts.overrides.surface) Object.assign(overrides.surface, opts.overrides.surface);
+      if (opts.overrides.sunStrength !== undefined) overrides.sunStrength = opts.overrides.sunStrength;
+      if (opts.overrides.skyLuminanceScale !== undefined) {
+        overrides.skyLuminanceScale = opts.overrides.skyLuminanceScale;
+      }
+      s.weather.setOverrides(opts.overrides);
     }
     renderer()?.invalidateTemporalHistory();
     onWeatherChange?.();
@@ -184,8 +237,8 @@ export function mountWeatherControls(options: WeatherPanelOptions): WeatherPanel
     panel.invalidate();
   };
 
-  // --- 1. 天气状态机与昼夜 ---
-  const stateFolder = panel.group("光照与环境", "天气状态机与昼夜", false);
+  // --- 1. 天气总控与昼夜 ---
+  const stateFolder = panel.group("光照与环境", "天气总控与昼夜", false);
 
   panel.bind(stateFolder, {
     label: "启用动态天气系统",
@@ -201,28 +254,30 @@ export function mountWeatherControls(options: WeatherPanelOptions): WeatherPanel
     }
   });
 
-  panel.bind(stateFolder, {
-    label: "天气预设",
-    read: () => scene()?.weather.snapshot().preset ?? "partlyCloudy",
-    write: (v) => {
-      applyPreset(v as WeatherPresetId, { syncTimeOfDay: true });
-    },
-    options: {
+  if (!options.hidePresetDropdown) {
+    panel.bind(stateFolder, {
+      label: "天气预设",
+      read: () => scene()?.weather.snapshot().preset ?? "partlyCloudy",
+      write: (v) => {
+        applyPreset(v as WeatherPresetId, { syncTimeOfDay: true });
+      },
       options: {
-        "银边云海 · 晴间多云": "partlyCloudy",
-        "午后 · 蓬松积云": "fairCumulus",
-        "清晨 · 晨雾体积光": "morningMist",
-        "黄昏 · 柱廊体积光": "goldenDusk",
-        厚云阴天: "overcast",
-        "月夜 · 繁星流云": "moonlitNight",
-        细雨蒙蒙: "lightRain",
-        雷暴大雨: "storm",
-        静谧降雪: "snowfall",
-        暴风雪: "blizzard",
-        晴空万里: "clear"
+        options: {
+          "银边云海 · 晴间多云": "partlyCloudy",
+          "午后 · 蓬松积云": "fairCumulus",
+          "清晨 · 晨雾体积光": "morningMist",
+          "黄昏 · 柱廊体积光": "goldenDusk",
+          厚云阴天: "overcast",
+          "月夜 · 繁星流云": "moonlitNight",
+          细雨蒙蒙: "lightRain",
+          雷暴大雨: "storm",
+          静谧降雪: "snowfall",
+          暴风雪: "blizzard",
+          晴空万里: "clear"
+        }
       }
-    }
-  });
+    });
+  }
 
   panel.bind(stateFolder, {
     label: "时间 (0–24h)",
@@ -230,6 +285,7 @@ export function mountWeatherControls(options: WeatherPanelOptions): WeatherPanel
     write: (v) => {
       const s = ensureEnabled();
       if (!s) return;
+      s.weather.setAstronomy({ override: null });
       s.weather.setTimeOfDay(v);
       onWeatherChange?.();
       panel.invalidate();
@@ -241,24 +297,50 @@ export function mountWeatherControls(options: WeatherPanelOptions): WeatherPanel
     label: "24h 自动昼夜循环",
     read: () => dayCycle,
     write: (v) => {
-      if (v) ensureEnabled();
+      if (v) {
+        const s = ensureEnabled();
+        s?.weather.setAstronomy({ override: null });
+      }
       dayCycle = v;
       panel.invalidate();
     }
   });
 
-  panel.action(stateFolder, "恢复当前天气预设默认", () => {
-    const s = scene();
-    if (!s) return;
-    applyPreset(s.weather.snapshot().preset, { syncTimeOfDay: true });
-  });
+  if (!options.hidePresetDropdown) {
+    panel.action(stateFolder, "恢复当前天气预设默认", () => {
+      const s = scene();
+      if (!s) return;
+      applyPreset(s.weather.snapshot().preset, { syncTimeOfDay: true });
+    });
+  }
 
   panel.action(stateFolder, "A5 一键关闭全部天气 (0 MiB)", () => {
     disableWeather();
   });
 
-  // --- 2. 大气光学 ---
-  const atmoFolder = panel.group("光照与环境", "大气光学", false);
+  // --- 2. 大气光学与 IBL ---
+  const atmoFolder = panel.group("光照与环境", "大气光学与天空 IBL", false);
+
+  panel.bind(atmoFolder, {
+    label: "天空 IBL 强度",
+    read: () => Number((scene()?.physical_environment.skyIblScale ?? 1).toFixed(2)),
+    write: (v) => {
+      scene()?.physical_environment.setSkyIblScale(v);
+      panel.invalidate();
+    },
+    options: { min: 0, max: 3, step: 0.05 }
+  });
+
+  panel.bind(atmoFolder, {
+    label: "空气透视",
+    read: () => scene()?.physical_environment.aerialPerspectiveEnabled ?? true,
+    write: (v) => {
+      const env = scene()?.physical_environment;
+      if (!env) return;
+      env.setLightingDiagnostic(env.lightingDiagnostic, v);
+      panel.invalidate();
+    }
+  });
 
   panel.bind(atmoFolder, {
     label: "Rayleigh 瑞利散射",
@@ -1011,7 +1093,7 @@ export function mountWeatherControls(options: WeatherPanelOptions): WeatherPanel
       const snap = s.weather.snapshot();
       if (!snap.enabled) return;
       if (dayCycle) {
-        const nextHour = (snap.astronomy.timeOfDay + dtSeconds * 0.65) % 24;
+        const nextHour = (snap.astronomy.timeOfDay + dtSeconds * 0.45) % 24;
         s.weather.setTimeOfDay(nextHour);
         onWeatherChange?.();
       }
@@ -1020,7 +1102,22 @@ export function mountWeatherControls(options: WeatherPanelOptions): WeatherPanel
     applyPreset,
     disableWeather,
     setDayCycle(enabled: boolean) {
+      if (enabled) {
+        const s = ensureEnabled();
+        s?.weather.setAstronomy({ override: null });
+      }
       dayCycle = enabled;
+      panel.invalidate();
+    },
+    isDayCycle() {
+      return dayCycle;
+    },
+    setTimeOfDay(hour: number) {
+      const s = ensureEnabled();
+      if (!s) return;
+      s.weather.setAstronomy({ override: null });
+      s.weather.setTimeOfDay(hour);
+      onWeatherChange?.();
       panel.invalidate();
     }
   };

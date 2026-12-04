@@ -43,13 +43,15 @@ export type LibraryPanelOptions = {
         onPostProcessChange?: () => void;
         onControllerReady?: (ctrl: PostProcessPanelController) => void;
       };
-  /** Mount the full Dynamic Sky & Weather module under "光照与环境". */
+  /** Mount the full Dynamic Sky & Weather module under "光照与环境" (replaces legacy Sun/Sky folder). */
   weather?:
     | boolean
     | {
         onWeatherChange?: () => void;
         onControllerReady?: (ctrl: WeatherPanelController) => void;
       };
+  /** Suppress redundant per-module preset dropdowns and module reset buttons when host owns one Director Preset. */
+  singleDirectorPreset?: boolean;
   resetCamera: () => void;
   release: () => void | Promise<void>;
   report?: () => unknown;
@@ -80,7 +82,8 @@ export function mountLibraryPanel(options: LibraryPanelOptions): void {
   const initialRenderer = renderer();
   if (!initialRenderer) throw new Error("共享面板必须在 Renderer 就绪后挂载");
   panel.element.dataset.example = options.id;
-  mountEffectModules(panel, renderer, options.modules, ui);
+  const singlePreset = Boolean(options.singleDirectorPreset);
+  mountEffectModules(panel, renderer, options.modules, ui, { hideModuleReset: singlePreset });
   const hasFullPostProcess = Boolean(options.postProcess);
   if (hasFullPostProcess) {
     const ppCfg = typeof options.postProcess === "object" ? options.postProcess : {};
@@ -88,7 +91,8 @@ export function mountLibraryPanel(options: LibraryPanelOptions): void {
       panel,
       renderer,
       scene: options.scene,
-      onPostProcessChange: ppCfg.onPostProcessChange
+      onPostProcessChange: ppCfg.onPostProcessChange,
+      hidePresetDropdown: singlePreset
     });
     ppCfg.onControllerReady?.(ppCtrl);
   }
@@ -98,7 +102,8 @@ export function mountLibraryPanel(options: LibraryPanelOptions): void {
       panel,
       renderer,
       scene: options.scene,
-      onWeatherChange: wCfg.onWeatherChange
+      onWeatherChange: wCfg.onWeatherChange,
+      hidePresetDropdown: singlePreset
     });
     wCfg.onControllerReady?.(wCtrl);
   }
@@ -419,8 +424,8 @@ export function mountLibraryPanel(options: LibraryPanelOptions): void {
         });
     });
   }
-  if (options.physicalSky) mountSky(options);
-  else
+  if (options.physicalSky && !options.weather) mountSky(options);
+  else if (!options.weather)
     panel.note(
       panel.directory("光照与环境"),
       options.id === "hello-hdr-gltf"
