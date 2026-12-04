@@ -254,6 +254,11 @@ fn vsm_sample_local_shadow(
     let avg_blocker = blocker_sum / blocker_count;
     let penumbra_world = light_radius * max(receiver_lin - avg_blocker, 0.0) / max(avg_blocker, near_p);
     filter_radius_texels = clamp(penumbra_world / max(world_texel, 1e-4), 0.75, 3.5);
+    // UE5/Frostbite PCSS umbra early-out: when all 6 blocker taps across the wider search disk
+    // are occluded and the computed penumbra fits strictly inside that search disk, skip all 8 PCF taps.
+    if (blocker_count >= 5.5 && filter_radius_texels <= search_texels * 0.85) {
+      return 0.0;
+    }
   }
 
   // Stochastic single-texel rotated Vogel PCF (4 taps in stable-pcf, 8 taps in soft-pcss; resolved cleanly by TAA / FSR3).

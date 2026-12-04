@@ -140,109 +140,121 @@ export function nativeSurfaceAttributeWgsl(
     { name: "x", kinds: neighborKinds, weights: "interpolation.weights + interpolation.dx" },
     { name: "y", kinds: neighborKinds, weights: "interpolation.weights + interpolation.dy" }
   ];
-  const statements: string[] = [];
   const needs = (kinds: ReadonlySet<number>, candidates: readonly number[]): boolean =>
     candidates.some((kind) => kinds.has(kind));
   const weighted = (point: (typeof points)[number], attribute: string): string =>
     `${attribute}0 * weights_${point.name}.x + ${attribute}1 * weights_${point.name}.y + ${attribute}2 * weights_${point.name}.z`;
-  for (const point of points) {
-    statements.push(`  let weights_${point.name} = ${point.weights};`);
-    if (needs(point.kinds, [5, 6, 7, 8, 10, 11, 12, 13, 14])) {
-      statements.push(`  let position_${point.name} = setup.position.p0 * weights_${point.name}.x +
-    setup.position.p1 * weights_${point.name}.y + setup.position.p2 * weights_${point.name}.z;`);
-    }
-  }
   const allKinds = new Set([...centerKinds, ...neighborKinds]);
   const needNormal = needs(allKinds, [5, 6, 8, 11, 12, 14]);
   const needTangent = needs(allKinds, [6, 12]);
-  if (needNormal) {
-    statements.push(`  var center_normal = vec4f(0.0);
+  const buildAttributeBody = (instanceRef: string): string => {
+    const body: string[] = [];
+    for (const point of points) {
+      body.push(`  let weights_${point.name} = ${point.weights};`);
+      if (needs(point.kinds, [5, 6, 7, 8, 10, 11, 12, 13, 14])) {
+        body.push(`  let position_${point.name} = setup.position.p0 * weights_${point.name}.x +
+    setup.position.p1 * weights_${point.name}.y + setup.position.p2 * weights_${point.name}.z;`);
+      }
+    }
+    if (needNormal) {
+      body.push(`  var center_normal = vec4f(0.0);
   var x_normal = vec4f(0.0);
   var y_normal = vec4f(0.0);
   {
-    let normals = mat3x3f(instance.normal_x.xyz, instance.normal_y, instance.normal_z.xyz) * sign(instance.normal_x.w);
+    let n_sign = sign(${instanceRef}.normal_x.w);
+    let normals = mat3x3f(${instanceRef}.normal_x.xyz, ${instanceRef}.normal_y, ${instanceRef}.normal_z.xyz) * n_sign;
     let normal0 = vec4f(normals * surface_source_vertex_normal(setup.vertices.x).xyz, 0.0);
     let normal1 = vec4f(normals * surface_source_vertex_normal(setup.vertices.y).xyz, 0.0);
     let normal2 = vec4f(normals * surface_source_vertex_normal(setup.vertices.z).xyz, 0.0);`);
-    for (const point of points) {
-      if (needs(point.kinds, [5, 6, 8, 11, 12, 14])) {
-        statements.push(`    ${point.name}_normal = ${weighted(point, "normal")};`);
+      for (const point of points) {
+        if (needs(point.kinds, [5, 6, 8, 11, 12, 14])) {
+          body.push(`    ${point.name}_normal = ${weighted(point, "normal")};`);
+        }
       }
-    }
-    statements.push("  }");
-    for (const point of points) {
-      if (needs(point.kinds, [5, 6, 8, 11, 12, 14])) {
-        statements.push(`  let unflipped_${point.name} = native_safe_normal(${point.name}_normal.xyz, geometric);
+      body.push("  }");
+      for (const point of points) {
+        if (needs(point.kinds, [5, 6, 8, 11, 12, 14])) {
+          body.push(`  let unflipped_${point.name} = native_safe_normal(${point.name}_normal.xyz, geometric);
   let flip_${point.name} = (setup.flags & 16u) != 0u &&
     dot(unflipped_${point.name}, settings.camera_position_exposure.xyz - position_${point.name}.xyz) < 0.0;
   let normal_${point.name} = select(unflipped_${point.name}, -unflipped_${point.name}, flip_${point.name});`);
+        }
       }
     }
-  }
-  if (needTangent) {
-    statements.push(`  {
-    let transform = eengine_instance_current_object_to_world(instance.source);
+    if (needTangent) {
+      body.push(`  {
+    let n_sign = sign(${instanceRef}.normal_x.w);
+    let a0 = ${instanceRef}.source.current_affine_0;
+    let a1 = ${instanceRef}.source.current_affine_1;
+    let a2 = ${instanceRef}.source.current_affine_2;
+    let transform = mat3x3f(
+      vec3f(a0.x, a1.x, a2.x),
+      vec3f(a0.y, a1.y, a2.y),
+      vec3f(a0.z, a1.z, a2.z)
+    );
     let authored0 = surface_source_vertex_tangent(setup.vertices.x);
     let authored1 = surface_source_vertex_tangent(setup.vertices.y);
     let authored2 = surface_source_vertex_tangent(setup.vertices.z);
-    let tangent0 = vec4f((transform * vec4f(authored0.xyz, 0.0)).xyz, authored0.w * sign(instance.normal_x.w));
-    let tangent1 = vec4f((transform * vec4f(authored1.xyz, 0.0)).xyz, authored1.w * sign(instance.normal_x.w));
-    let tangent2 = vec4f((transform * vec4f(authored2.xyz, 0.0)).xyz, authored2.w * sign(instance.normal_x.w));`);
-    for (const point of points) {
-      if (!needs(point.kinds, [6, 12])) {
-        continue;
-      }
-      statements.push(`    {
+    let tangent0 = vec4f(transform * authored0.xyz, authored0.w * n_sign);
+    let tangent1 = vec4f(transform * authored1.xyz, authored1.w * n_sign);
+    let tangent2 = vec4f(transform * authored2.xyz, authored2.w * n_sign);`);
+      for (const point of points) {
+        if (!needs(point.kinds, [6, 12])) {
+          continue;
+        }
+        body.push(`    {
       let raw = ${weighted(point, "tangent")};
       let unflipped = unflipped_${point.name};
       let fallback = native_safe_normal(cross(select(vec3f(0.0, 0.0, 1.0),
         vec3f(0.0, 1.0, 0.0), abs(unflipped.z) > 0.99), unflipped), vec3f(1.0, 0.0, 0.0));
       let tangent = native_safe_normal(raw.xyz - unflipped * dot(unflipped, raw.xyz), fallback);
       let value = vec4f(select(tangent, -tangent, flip_${point.name}), raw.w);`);
-      for (const kind of [6, 12]) {
-        if (point.kinds.has(kind)) {
-          statements.push(`      result.${point.name}.input_${kind} = value;`);
+        for (const kind of [6, 12]) {
+          if (point.kinds.has(kind)) {
+            body.push(`      result.${point.name}.input_${kind} = value;`);
+          }
         }
+        body.push("    }");
       }
-      statements.push("    }");
+      body.push("  }");
     }
-    statements.push("  }");
-  }
-  for (const kind of [1, 2, 3, 4]) {
-    if (!allKinds.has(kind)) {
-      continue;
-    }
-    const expression = kind === 4 ? "surface_source_vertex_color" : "surface_source_vertex_uv";
-    const load = (vertex: string): string =>
-      kind === 4 ? `${expression}(${vertex})` : `vec4f(${expression}(${vertex}, ${kind - 1}u), 0.0, 0.0)`;
-    statements.push(`  {
+    for (const kind of [1, 2, 3, 4]) {
+      if (!allKinds.has(kind)) {
+        continue;
+      }
+      const expression = kind === 4 ? "surface_source_vertex_color" : "surface_source_vertex_uv";
+      const load = (vertex: string): string =>
+        kind === 4 ? `${expression}(${vertex})` : `vec4f(${expression}(${vertex}, ${kind - 1}u), 0.0, 0.0)`;
+      body.push(`  {
     let attribute0 = ${load("setup.vertices.x")};
     let attribute1 = ${load("setup.vertices.y")};
     let attribute2 = ${load("setup.vertices.z")};`);
+      for (const point of points) {
+        if (point.kinds.has(kind)) {
+          body.push(`    result.${point.name}.input_${kind} = ${weighted(point, "attribute")};`);
+        }
+      }
+      body.push("  }");
+    }
     for (const point of points) {
-      if (point.kinds.has(kind)) {
-        statements.push(`    result.${point.name}.input_${kind} = ${weighted(point, "attribute")};`);
+      const expressions: Record<number, string> = {
+        5: `vec4f(normal_${point.name}, ${point.name}_normal.w)`,
+        7: `position_${point.name}`,
+        8: `vec4f(native_safe_normal(settings.camera_position_exposure.xyz - position_${point.name}.xyz, normal_${point.name}), 0.0)`,
+        9: "vec4f(settings.camera_position_exposure.xyz, 1.0)",
+        10: `position_${point.name}`,
+        11: `vec4f(normal_${point.name}, ${point.name}_normal.w)`,
+        13: `settings.view_matrix * position_${point.name}`,
+        14: `vec4f((settings.view_matrix * vec4f(normal_${point.name}, 0.0)).xyz, ${point.name}_normal.w)`
+      };
+      for (const kind of point.kinds) {
+        if (expressions[kind]) {
+          body.push(`  result.${point.name}.input_${kind} = ${expressions[kind]};`);
+        }
       }
     }
-    statements.push("  }");
-  }
-  for (const point of points) {
-    const expressions: Record<number, string> = {
-      5: `vec4f(normal_${point.name}, ${point.name}_normal.w)`,
-      7: `position_${point.name}`,
-      8: `vec4f(native_safe_normal(settings.camera_position_exposure.xyz - position_${point.name}.xyz, normal_${point.name}), 0.0)`,
-      9: "vec4f(settings.camera_position_exposure.xyz, 1.0)",
-      10: `position_${point.name}`,
-      11: `vec4f(normal_${point.name}, ${point.name}_normal.w)`,
-      13: `settings.view_matrix * position_${point.name}`,
-      14: `vec4f((settings.view_matrix * vec4f(normal_${point.name}, 0.0)).xyz, ${point.name}_normal.w)`
-    };
-    for (const kind of point.kinds) {
-      if (expressions[kind]) {
-        statements.push(`  result.${point.name}.input_${kind} = ${expressions[kind]};`);
-      }
-    }
-  }
+    return body.join("\n");
+  };
   const centerFields = centerKinds.size ? fields(centerKinds) : "  unused: u32,";
   const neighborFields = neighborKinds.size ? fields(neighborKinds) : "  unused: u32,";
   return /* wgsl */ `
@@ -261,12 +273,15 @@ fn native_surface_attributes_resolved(setup: NativeGeometrySetup, instance: EEng
   interpolation: WinnerInterpolation) -> NativeSurfaceAttributes {
   var result: NativeSurfaceAttributes;
   let geometric = native_safe_normal(setup.world_plane.xyz, vec3f(0.0, 0.0, 1.0));
-${statements.join("\n")}
+${buildAttributeBody("instance")}
   return result;
 }
 fn native_surface_attributes(setup: NativeGeometrySetup, instance_slot: u32,
   interpolation: WinnerInterpolation) -> NativeSurfaceAttributes {
-  return native_surface_attributes_resolved(setup, frame_instances[instance_slot], interpolation);
+  var result: NativeSurfaceAttributes;
+  let geometric = native_safe_normal(setup.world_plane.xyz, vec3f(0.0, 0.0, 1.0));
+${buildAttributeBody("frame_instances[instance_slot]")}
+  return result;
 }
 `;
 }

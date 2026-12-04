@@ -59,6 +59,12 @@ struct NativeVtCoord {
   pmax: f32,
   pmin: f32,
 }
+struct NativeVtPage {
+  page: u32,
+  at: u32,
+  extent: vec2f,
+  tile: vec2u,
+}
 fn native_vt_origin(packed: u32) -> vec2f {
   return vec2f(f32(packed & 255u), f32(packed >> 8u));
 }
@@ -68,31 +74,27 @@ fn native_vt_page_at(
   tail: u32,
   level: u32,
   uv: vec2f
-) -> vec2u {
+) -> NativeVtPage {
   let at = metadata + level * ${VT_MIP_WORDS}u;
   let extent = vec2f(native_material_constant(material, at), native_material_constant(material, at + 1u));
   let grid_dims = (vec2u(extent) + vec2u(127u)) >> vec2u(7u);
   let tile = min(vec2u(floor(uv * extent * (1.0 / 128.0))), grid_dims - vec2u(1u));
   let base = u32(native_material_constant(material, at + 2u));
   let page = base + select(tile.y * grid_dims.x + tile.x, 0u, level >= tail);
-  return vec2u(page, at);
+  return NativeVtPage(page, at, extent, tile);
 }
 fn native_vt_build_lookup(
   material: u32,
-  at: u32,
+  used: NativeVtPage,
   level: u32,
   tail: u32,
-  page: u32,
   slot: u32,
   generation: u32,
   uv: vec2f
 ) -> NativeVtLookup {
-  let extent = vec2f(native_material_constant(material, at), native_material_constant(material, at + 1u));
-  let grid_dims = (vec2u(extent) + vec2u(127u)) >> vec2u(7u);
-  let tile = min(vec2u(floor(uv * extent * (1.0 / 128.0))), grid_dims - vec2u(1u));
-  let origin = native_vt_origin(u32(native_material_constant(material, at + 3u)));
-  let local = uv * extent - select(vec2f(tile) * 128.0, vec2f(0.0), level >= tail) + origin + 8.0;
-  return NativeVtLookup(slot, generation, level, page, local, extent);
+  let origin = native_vt_origin(u32(native_material_constant(material, used.at + 3u)));
+  let local = uv * used.extent - select(vec2f(used.tile) * 128.0, vec2f(0.0), level >= tail) + origin + 8.0;
+  return NativeVtLookup(slot, generation, level, used.page, local, used.extent);
 }
 fn native_vt_lookup(
   table: texture_2d_array<u32>,
@@ -104,11 +106,10 @@ fn native_vt_lookup(
   uv: vec2f
 ) -> NativeVtLookup {
   // Resolve the resident level first, then record feedback and build the
-  // lookup once. Every helper keeps one call site, so the compiler expands it
-  // once per lookup; each path records the same pages and kinds as before.
+  // lookup once, reusing extent/tile from native_vt_page_at (zero duplicate constant reads).
   var level = target_level;
-  var target_page = 0u;
-  var target_at = 0u;
+  var target_info = NativeVtPage(0u, 0u, vec2f(1.0), vec2u(0u));
+  var found_info = NativeVtPage(0u, 0u, vec2f(1.0), vec2u(0u));
   var found = false;
   var slot = 0u;
   var generation = 0u;
@@ -116,19 +117,19 @@ fn native_vt_lookup(
   loop {
     let info = native_vt_page_at(material, metadata, tail, level, uv);
     if level == target_level {
-      target_page = info.x;
-      target_at = info.y;
-      ${useFastSurface ? "" : "native_vt_record(target_page, 1u);"}
+      target_info = info;
+      ${useFastSurface ? "" : "native_vt_record(target_info.page, 1u);"}
     }
     let entry = textureLoad(
       table,
-      vec2i(i32(info.x % ${VT_TABLE_WIDTH}u), i32(info.x / ${VT_TABLE_WIDTH}u)),
+      vec2i(i32(info.page % ${VT_TABLE_WIDTH}u), i32(info.page / ${VT_TABLE_WIDTH}u)),
       0,
       0
     ).rg;
     let straddle = (entry.y & 0x80000000u) != 0u;
     if entry.x != 0xffffffffu && entry.y != 0u && !straddle {
       found = true;
+      found_info = info;
       slot = entry.x;
       generation = entry.y & 0x00ffffffu;
       resident_level = (entry.y >> 24u) & 0x7fu;
@@ -142,6 +143,7 @@ fn native_vt_lookup(
   // The requested page itself serves the sample: it is resident at the wanted
   // level, or the protected tail serves every tail level from one page.
   let hit = found && level == target_level && (target_level >= tail || resident_level == target_level);
+  let target_page = target_info.page;
   ${
     useFastSurface
       ? `if hit {
@@ -155,18 +157,22 @@ fn native_vt_lookup(
     return NativeVtLookup(0u, 0u, target_level, 0u, vec2f(0.0), vec2f(1.0));
   }
   let used_level = select(resident_level, target_level, hit);
-  var used = vec2u(target_page, target_at);
+  var used = target_info;
   if !hit {
-    used = native_vt_page_at(material, metadata, tail, used_level, uv);
+    if used_level == level {
+      used = found_info;
+    } else {
+      used = native_vt_page_at(material, metadata, tail, used_level, uv);
+    }
   }
   ${
     useFastSurface
       ? `if !hit {
-    native_vt_record(used.x, 2u);
+    native_vt_record(used.page, 2u);
   }`
-      : "native_vt_record(used.x, 2u);"
+      : "native_vt_record(used.page, 2u);"
   }
-  return native_vt_build_lookup(material, used.y, used_level, tail, used.x, slot, generation, uv);
+  return native_vt_build_lookup(material, used, used_level, tail, slot, generation, uv);
 }
 fn native_vt_physical(atlas: texture_2d_array<f32>, filtering: sampler,
     hit: NativeVtLookup, dx: vec2f, dy: vec2f, linear: bool) -> vec4f {
@@ -361,7 +367,9 @@ fn native_vt_sample_color_coord(
   var two_levels = false;
   if (!linear) {
     level_a = u32(floor(lambda + 0.5));
-  } else if (settings.source.w != 0u && lambda >= 2.0) {
+  } else if (settings.source.w != 0u) {
+    // UE5 RVT / WickedEngine stochastic single-mip IGN trilinear under TAA / FSR3:
+    // halves foreground BaseColor VT page-table loads & anisotropic atlas fetches with zero shimmer.
     let dither = native_vt_ign(native_vt_pixel, settings.dimensions.z) - 0.5;
     level_a = u32(clamp(floor(lambda + 0.5 + dither), 0.0, f32(levels - 1u)));
   } else {

@@ -1177,31 +1177,50 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
   var mapped_normal = ${hasBaseNormal ? `select(normal, native_safe_normal(basis * ${vector("normalTS", "vec3f(0.0, 0.0, 1.0)")}, normal), ${scalar("normalTSValidity", "1.0")} > 0.5)` : "normal"};
   ${
     surfaceWeather
-      ? `let foliage_view_dir = native_safe_normal(settings.camera_position_exposure.xyz - position, normal);
-  let foliage_inst = ${!["A", "B0", "B", "C"].includes(costSlice) ? "instance.source" : "instance_source"};
-  let foliage_canopy = native_apply_foliage_optics(
-    &material,
-    position,
-    resolved.world_plane.xyz,
-    foliage_view_dir,
-    resolved.flags,
-    foliage_inst.geometry_record_index,
-    foliage_inst.current_affine_0,
-    foliage_inst.current_affine_1,
-    foliage_inst.current_affine_2
-  );
-  let weather_meters_per_world = ${profile.physicalSun ? "max(native_physical_sun.world_to_unit * 1000.0, 1.0e-4)" : "1.0"};
-  let weather_sun_dir = ${profile.physicalSun ? "normalize(native_physical_sun.sun_direction_world)" : "normalize(vec3f(0.35, 0.78, 0.52))"};
-  native_apply_surface_weather(
-    &material,
-    &mapped_normal,
-    normal,
-    position * weather_meters_per_world,
-    settings.camera_position_exposure.xyz * weather_meters_per_world,
-    weather_sun_dir,
-    resolved.flags,
-    metallic
-  );`
+      ? `var foliage_canopy = NativeCanopySample(1.0, 1.0, 0.0);
+  if ((resolved.flags & ${GPU_INSTANCE_FLAGS.WindAnimated | GPU_INSTANCE_FLAGS.AlphaTested | GPU_INSTANCE_FLAGS.DoubleSided | GPU_INSTANCE_FLAGS.HasImpostor}u) != 0u) {
+    let foliage_view_dir = native_safe_normal(settings.camera_position_exposure.xyz - position, normal);
+    ${
+      !["A", "B0", "B", "C"].includes(costSlice)
+        ? `let foliage_slot = work.instance_slot;
+    foliage_canopy = native_apply_foliage_optics(
+      &material,
+      position,
+      resolved.world_plane.xyz,
+      foliage_view_dir,
+      resolved.flags,
+      frame_instances[foliage_slot].source.geometry_record_index,
+      frame_instances[foliage_slot].source.current_affine_0,
+      frame_instances[foliage_slot].source.current_affine_1,
+      frame_instances[foliage_slot].source.current_affine_2
+    );`
+        : `foliage_canopy = native_apply_foliage_optics(
+      &material,
+      position,
+      resolved.world_plane.xyz,
+      foliage_view_dir,
+      resolved.flags,
+      instance_source.geometry_record_index,
+      instance_source.current_affine_0,
+      instance_source.current_affine_1,
+      instance_source.current_affine_2
+    );`
+    }
+  }
+  if (surface_weather.params.x > 1.0e-4 || surface_weather.params.y > 1.0e-4 || surface_weather.params.z > 1.0e-4) {
+    let weather_meters_per_world = ${profile.physicalSun ? "max(native_physical_sun.world_to_unit * 1000.0, 1.0e-4)" : "1.0"};
+    let weather_sun_dir = ${profile.physicalSun ? "normalize(native_physical_sun.sun_direction_world)" : "normalize(vec3f(0.35, 0.78, 0.52))"};
+    native_apply_surface_weather(
+      &material,
+      &mapped_normal,
+      normal,
+      position * weather_meters_per_world,
+      settings.camera_position_exposure.xyz * weather_meters_per_world,
+      weather_sun_dir,
+      resolved.flags,
+      metallic
+    );
+  }`
       : ""
   }
   ${
@@ -1296,7 +1315,7 @@ export function nativeSurfaceWgsl(
   const geometrySample = nativeGeometryUsesSample(centerGeometryKinds);
   const neighborGeometrySample = nativeGeometryUsesSample(geometryKinds);
   const geometrySampleDeclarations = streamed
-    ? "  let attributes = native_surface_attributes_resolved(setup, instance, interpolation);"
+    ? "  let attributes = native_surface_attributes(setup, work.instance_slot, interpolation);"
     : [
         ...(geometrySample
           ? ["  let geometry_center = native_geometry_sample(corners, interpolation.weights);"]
@@ -1643,11 +1662,12 @@ fn native_recover_winner(key: vec2u) -> NativeWinner {
   if (!geometry_key_in_range(decoded)) {
     return result;
   }
-  let work = geometry_resolve_work(decoded, frame_instances[decoded.instance_slot]);
-  if (work.instance_slot >= arrayLength(&frame_instances)) {
+  if (frame_instances[decoded.instance_slot].generation != settings.dimensions.w) {
     return result;
   }
-  if (frame_instances[work.instance_slot].generation != settings.dimensions.w) {
+  let instance = frame_instances[decoded.instance_slot];
+  let work = geometry_resolve_work(decoded, instance);
+  if (work.instance_slot >= arrayLength(&frame_instances)) {
     return result;
   }
   let slot = work.material_slot_or_range;
@@ -1658,7 +1678,6 @@ fn native_recover_winner(key: vec2u) -> NativeWinner {
   if (entry.execution_bin != route.x${profile.finalPixel ? " || entry.program_index == 0xffffffffu" : ""}) {
     return result;
   }
-  let instance = frame_instances[work.instance_slot];
   result.work = work;
   result.entry = entry;
   ${streamed ? "result.setup = native_geometry_setup(decoded, work, instance);" : "result.instance_source = instance.source;\n  result.corners = geometry_complete_resolved(decoded, work, instance);"}
@@ -1706,8 +1725,7 @@ ${pixelSelection}
   native_init_constant_offset();
   ${
     streamed
-      ? `let resolved = setup;
-  let instance = frame_instances[work.instance_slot];`
+      ? "let resolved = setup;"
       : "let resolved = corners;"
   }
 ${
@@ -1724,7 +1742,7 @@ ${
   ${
     streamed && profile.finalPixel && !gi
       ? `{
-    let instance_source = instance.source;
+    let instance_source = frame_instances[work.instance_slot].source;
     ${seedSurfaceBlock}
   }`
       : ""
@@ -1780,7 +1798,7 @@ ${vsmDebug}
   textureStore(hdr, vec2i(pixel), vec4f(output_radiance, diagnostic_alpha));`
       : "textureStore(hdr, vec2i(pixel), vec4f(output_radiance, 1.0));"
   }
-  ${streamed ? (profile.finalPixel && gi ? `{\n    let instance_source = instance.source;\n    ${seedSurfaceBlock}\n  }` : "") : seedSurfaceBlock}
+  ${streamed ? (profile.finalPixel && gi ? `{\n    let instance_source = frame_instances[work.instance_slot].source;\n    ${seedSurfaceBlock}\n  }` : "") : seedSurfaceBlock}
   ${reactiveWrite}
 }
 `;
