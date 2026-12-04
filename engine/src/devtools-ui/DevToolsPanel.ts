@@ -16,103 +16,112 @@ const STYLE = `
 :host([hidden]) { display: none !important; }
 
 :host {
-  /* 基础模式：高级浅色毛玻璃 (Apple / Linear 质感) */
-  --bg-panel: rgba(255, 255, 255, 0.85);
-  --bg-surface: rgba(255, 255, 255, 0.92);
-  --bg-card: rgba(255, 255, 255, 0.96);
+  /* 暖白工作室主题（与 ExampleDebugPanel alabaster 保持一致） */
+  --bg-panel: rgba(246, 246, 241, 0.90);
+  --bg-surface: rgba(236, 236, 229, 0.78);
+  --bg-card: rgba(255, 255, 255, 0.68);
   --bg-elevated: #ffffff;
-  --bg-canvas-inner: #f8fafc;
-  --bg-hover: rgba(15, 23, 42, 0.04);
-  --bg-active: rgba(15, 23, 42, 0.08);
+  --bg-canvas-inner: rgba(240, 240, 234, 0.92);
+  --bg-hover: rgba(31, 39, 33, 0.055);
+  --bg-active: rgba(31, 39, 33, 0.10);
 
-  --border-glass: rgba(255, 255, 255, 0.9);
-  --border-subtle: rgba(15, 23, 42, 0.08);
-  --border-medium: rgba(15, 23, 42, 0.14);
-  --border-focus: #059669;
+  --border-glass: rgba(30, 38, 32, 0.13);
+  --border-subtle: rgba(30, 38, 32, 0.085);
+  --border-medium: rgba(30, 38, 32, 0.16);
+  --border-focus: #3a5d46;
 
-  --text-main: #0f172a;
-  --text-muted: #475569;
-  --text-subtle: #94a3b8;
+  --text-main: #1d251f;
+  --text-muted: #556159;
+  --text-subtle: #7f8b83;
 
   /* 渲染管线语义色彩 */
-  --color-primary: #059669;
-  --color-primary-bg: rgba(5, 150, 105, 0.12);
-  --color-primary-glow: rgba(5, 150, 105, 0.25);
+  --color-primary: #3a5d46;
+  --color-primary-bg: rgba(58, 93, 70, 0.12);
+  --color-primary-glow: rgba(58, 93, 70, 0.24);
   
   --color-geometry: #2563eb;
   --color-visibility: #0891b2;
   --color-surface: #ea580c;
   --color-shadow: #9333ea;
   --color-post: #16a34a;
-  --color-danger: #e11d48;
-  --color-warning: #d97706;
+  --color-danger: #d63c32;
+  --color-warning: #c87b16;
 
-  --shadow-panel: 0 24px 60px -12px rgba(15, 23, 42, 0.22), 0 0 0 1px rgba(255, 255, 255, 0.9);
-  --shadow-card: 0 4px 16px rgba(15, 23, 42, 0.04), 0 1px 2px rgba(15, 23, 42, 0.03);
-  --shadow-inset: inset 0 1px 0 rgba(255, 255, 255, 0.95);
+  --shadow-panel: 0 22px 56px rgba(16, 24, 18, 0.22), 0 4px 14px rgba(16, 24, 18, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.92);
+  --shadow-card: 0 2px 10px rgba(16, 24, 18, 0.05);
+  --shadow-inset: inset 0 1px 0 rgba(255, 255, 255, 0.90);
 
-  --scrollbar-thumb: rgba(15, 23, 42, 0.18);
-  --scrollbar-thumb-hover: rgba(15, 23, 42, 0.38);
+  --scrollbar-thumb: rgba(31, 39, 33, 0.18);
+  --scrollbar-thumb-hover: rgba(31, 39, 33, 0.34);
 
   display: flex;
   flex-direction: column;
   color: var(--text-main);
   background: var(--bg-panel);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
+  backdrop-filter: blur(22px) saturate(1.35);
+  -webkit-backdrop-filter: blur(22px) saturate(1.35);
   border: 1px solid var(--border-glass);
-  border-radius: 8px;
+  border-radius: 20px;
   box-shadow: var(--shadow-panel);
-  font-family: "Segoe UI", sans-serif;
+  font-family: "Inter", "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
   font-size: 13px;
   line-height: 1.45;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
-  width: min(1100px, calc(100vw - 32px));
+  width: min(1040px, calc(100vw - 456px));
   max-width: calc(100vw - 32px);
-  min-width: min(320px, calc(100vw - 32px));
-  height: min(780px, calc(100vh - 48px));
-  max-height: calc(100vh - 48px);
+  min-width: min(360px, calc(100vw - 32px));
+  height: calc(100dvh - 32px);
+  max-height: calc(100dvh - 32px);
   overflow: hidden;
-  transition: width 0.25s ease, height 0.25s ease, background 0.3s ease;
+  transition: width 0.24s cubic-bezier(0.22, 1, 0.36, 1), height 0.24s ease, background 0.22s ease, border-color 0.22s ease;
+}
+
+@media (max-width: 1100px) {
+  :host {
+    width: calc(100vw - 104px);
+  }
 }
 
 :host([data-theme="dark"]) {
-  --bg-panel: rgba(18, 21, 27, 0.92);
-  --bg-surface: rgba(24, 29, 38, 0.85);
-  --bg-card: rgba(24, 29, 38, 0.95);
-  --bg-elevated: #1f2530;
-  --bg-canvas-inner: #0d1015;
-  --bg-hover: rgba(255, 255, 255, 0.06);
-  --bg-active: rgba(255, 255, 255, 0.1);
+  /* 烟熏暗玻璃主题（与 ExampleDebugPanel smoked 保持完全一致） */
+  --bg-panel: rgba(16, 20, 22, 0.72);
+  --bg-surface: rgba(10, 14, 16, 0.56);
+  --bg-card: rgba(255, 255, 255, 0.048);
+  --bg-elevated: rgba(255, 255, 255, 0.085);
+  --bg-canvas-inner: rgba(8, 11, 13, 0.78);
+  --bg-hover: rgba(255, 255, 255, 0.11);
+  --bg-active: rgba(255, 255, 255, 0.16);
 
-  --border-glass: rgba(255, 255, 255, 0.12);
-  --border-subtle: rgba(255, 255, 255, 0.08);
-  --border-medium: rgba(255, 255, 255, 0.16);
-  --border-focus: #00f2c3;
+  --border-glass: rgba(255, 255, 255, 0.14);
+  --border-subtle: rgba(255, 255, 255, 0.085);
+  --border-medium: rgba(255, 255, 255, 0.18);
+  --border-focus: #7ee2c4;
 
-  --text-main: #f1f5f9;
-  --text-muted: #94a3b8;
-  --text-subtle: #64748b;
+  --text-main: rgba(246, 249, 250, 0.96);
+  --text-muted: rgba(226, 234, 238, 0.66);
+  --text-subtle: rgba(210, 222, 228, 0.46);
 
-  --color-primary: #00f2c3;
-  --color-primary-bg: rgba(0, 242, 195, 0.15);
-  --color-primary-glow: rgba(0, 242, 195, 0.35);
+  --color-primary: #7ee2c4;
+  --color-primary-bg: rgba(126, 226, 196, 0.16);
+  --color-primary-glow: rgba(126, 226, 196, 0.32);
 
-  --color-geometry: #38bdf8;
-  --color-visibility: #06b6d4;
-  --color-surface: #fb923c;
+  --color-geometry: #60a5fa;
+  --color-visibility: #22d3ee;
+  --color-surface: #f5b971;
   --color-shadow: #c084fc;
-  --color-post: #4ade80;
-  --color-danger: #f43f5e;
-  --color-warning: #eab308;
+  --color-post: #7ee2c4;
+  --color-danger: #ff7b72;
+  --color-warning: #f5b971;
 
-  --shadow-panel: 0 24px 60px -12px rgba(0, 0, 0, 0.75), 0 0 0 1px rgba(255, 255, 255, 0.1);
-  --shadow-card: 0 4px 16px rgba(0, 0, 0, 0.25);
+  --shadow-panel: 0 24px 64px rgba(0, 0, 0, 0.52), 0 4px 16px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+  --shadow-card: 0 4px 14px rgba(0, 0, 0, 0.22);
   --shadow-inset: inset 0 1px 0 rgba(255, 255, 255, 0.12);
 
-  --scrollbar-thumb: rgba(255, 255, 255, 0.18);
-  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.35);
+  --scrollbar-thumb: rgba(255, 255, 255, 0.16);
+  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.30);
+  backdrop-filter: blur(22px) saturate(1.48) brightness(0.97);
+  -webkit-backdrop-filter: blur(22px) saturate(1.48) brightness(0.97);
 }
 
 /* 全局极窄半透明药丸滚动条 */
@@ -139,18 +148,17 @@ const STYLE = `
 
 /* 顶部工具栏 */
 header {
-  padding: 8px 16px;
+  padding: 10px 16px;
   border-bottom: 1px solid var(--border-subtle);
-  background: rgba(255, 255, 255, 0.45);
+  background: var(--bg-surface);
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
   flex-shrink: 0;
-  backdrop-filter: blur(12px);
 }
 :host([data-theme="dark"]) header {
-  background: rgba(18, 21, 27, 0.6);
+  background: rgba(8, 11, 13, 0.42);
 }
 
 .brand {
@@ -218,23 +226,35 @@ button:disabled {
   box-shadow: none;
 }
 button.primary {
-  background: var(--color-primary);
-  border-color: var(--color-primary);
-  color: #ffffff;
+  background: #3a5d46;
+  border-color: transparent;
+  color: #f4fffb;
   box-shadow: 0 2px 10px var(--color-primary-glow);
+}
+:host([data-theme="dark"]) button.primary {
+  background: #3d9274;
+  color: #f4fffb;
 }
 button.primary:hover:not(:disabled) {
   filter: brightness(1.08);
 }
 
 select, input {
-  background: var(--bg-elevated);
+  background: rgba(31, 39, 33, 0.055);
   border: 1px solid var(--border-subtle);
   color: var(--text-main);
-  border-radius: 8px;
-  padding: 5px 8px;
+  border-radius: 9px;
+  padding: 5px 9px;
   outline: none;
   font-weight: 500;
+}
+:host([data-theme="dark"]) select,
+:host([data-theme="dark"]) input {
+  background: rgba(0, 0, 0, 0.30);
+}
+:host([data-theme="dark"]) select option {
+  background: #14191c;
+  color: #eef4f6;
 }
 select:focus, input:focus {
   border-color: var(--color-primary);
@@ -243,7 +263,7 @@ select:focus, input:focus {
 /* 宏观帧时间直方图 (Tracy Style Frame Scrubber) */
 .macro-frame-strip {
   height: 84px;
-  background: rgba(255, 255, 255, 0.4);
+  background: var(--bg-surface);
   border-bottom: 1px solid var(--border-subtle);
   display: flex;
   flex-direction: column;
@@ -252,7 +272,7 @@ select:focus, input:focus {
   overflow: hidden;
 }
 :host([data-theme="dark"]) .macro-frame-strip {
-  background: rgba(14, 17, 22, 0.75);
+  background: rgba(8, 11, 13, 0.48);
 }
 
 .strip-meta {

@@ -1,4 +1,4 @@
-/** Canonical 7-category library navigation. Each module owns its child section, never a root. */
+/** Canonical 8-category library navigation. Each module owns its child section, never a root. */
 export const PANEL_DIRECTORIES = [
   "场景",
   "相机",
@@ -6,6 +6,7 @@ export const PANEL_DIRECTORIES = [
   "光照",
   "后处理",
   "几何",
+  "性能",
   "诊断"
 ] as const;
 
@@ -18,7 +19,8 @@ export const PANEL_DIRECTORY_META: Record<PanelDirectory, { subtitle: string }> 
   光照: { subtitle: "VSM 阴影、Surfel GI、SSSR 与 XeGTAO" },
   后处理: { subtitle: "曝光调色、泛光景深、FSR3 超分与画面输出" },
   几何: { subtitle: "虚拟几何裁剪、植被代理与 LOD 策略" },
-  诊断: { subtitle: "调试视图、虚拟纹理分析、显存与生命周期" }
+  性能: { subtitle: "实时帧率曲线、显存分布与状态遥测（2 Hz 低开销）" },
+  诊断: { subtitle: "调试视图、EEngine DevTools 与生命周期控制" }
 };
 
 export function sectionLocation(title: string): { directory: PanelDirectory; title: string } {

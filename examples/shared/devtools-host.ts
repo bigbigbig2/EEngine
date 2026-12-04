@@ -6,6 +6,7 @@ import {
   type CaptureConditions
 } from "../../engine/src/devtools.ts";
 import type { Renderer, RendererConfig, ScreenSpaceReflectionResolution } from "../../engine/src/index.ts";
+import { notifyDevToolsChange, registerDevToolsController } from "./devtools-bridge.ts";
 
 export const DEMO_CAPTURE_BUDGET = Object.freeze({
   ...DEFAULT_RENDERER_DEVTOOLS_BUDGET,
@@ -13,28 +14,37 @@ export const DEMO_CAPTURE_BUDGET = Object.freeze({
   maxBytes: 512 * 1024 * 1024
 });
 
-/** Shared launcher for manual examples and automation hosts. */
+function resolveDevToolsTheme(): "dark" | "light" {
+  return document.documentElement.dataset.eenginePanelTheme === "alabaster" ? "light" : "dark";
+}
+
+/** Shared DevTools mount: no floating corner launcher button; controlled from the「诊断」tab or ` hotkey. */
 function createDemoDevToolsUi(renderer: Renderer) {
   const host = document.createElement("div");
   host.className = "example-devtools-launcher";
-  const toggle = document.createElement("button");
-  toggle.type = "button";
-  toggle.className = "example-devtools-toggle";
-  toggle.textContent = "EEngine DevTools";
-  toggle.setAttribute("aria-label", "Open EEngine DevTools");
-  toggle.setAttribute("aria-expanded", "false");
-  host.append(toggle);
   document.body.append(host);
   const panel = mountDevTools(host, renderer.devtoolsPort);
   panel.element.style.pointerEvents = "auto";
+  panel.element.setAttribute("data-theme", resolveDevToolsTheme());
   panel.setVisible(false);
-  panel.onVisibilityChange = (visible) => {
-    toggle.hidden = visible;
-    toggle.style.display = visible ? "none" : "inline-flex";
-    toggle.setAttribute("aria-expanded", String(visible));
-    if (!visible) toggle.focus({ preventScroll: true });
+
+  const syncTheme = () => {
+    panel.element.setAttribute("data-theme", resolveDevToolsTheme());
   };
-  toggle.onclick = () => panel.setVisible(true);
+  window.addEventListener("eengine-panel-theme-change", syncTheme);
+
+  panel.onVisibilityChange = () => {
+    notifyDevToolsChange();
+  };
+
+  const unregister = registerDevToolsController({
+    isVisible: () => !panel.element.hidden,
+    setVisible: (visible) => {
+      syncTheme();
+      panel.setVisible(visible);
+    }
+  });
+
   const keyHandler = (event: KeyboardEvent) => {
     if (
       event.key === "`" &&
@@ -44,6 +54,7 @@ function createDemoDevToolsUi(renderer: Renderer) {
       (event.target === document.body || (event.target as HTMLElement)?.tagName === "CANVAS")
     ) {
       event.preventDefault();
+      syncTheme();
       panel.setVisible(panel.element.hidden);
     }
   };
@@ -51,6 +62,8 @@ function createDemoDevToolsUi(renderer: Renderer) {
   return {
     panel,
     dispose() {
+      unregister();
+      window.removeEventListener("eengine-panel-theme-change", syncTheme);
       window.removeEventListener("keydown", keyHandler);
       panel.dispose();
       host.remove();
@@ -115,7 +128,9 @@ export function createDevToolsHost(options: {
         uiBinding = createDemoDevToolsUi(renderer);
         panel = uiBinding.panel;
       }
+      panel.element.setAttribute("data-theme", resolveDevToolsTheme());
       panel.setVisible(visible);
+      notifyDevToolsChange();
       return panel.viewStats;
     },
     uiStats() {

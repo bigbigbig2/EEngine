@@ -5,6 +5,8 @@ import {
   sectionLocation,
   type PanelDirectory
 } from "./panel-layout.ts";
+import { getDevToolsController, onDevToolsControllerChange } from "./devtools-bridge.ts";
+import { PanelTelemetryView, type EngineTelemetrySnapshot } from "./panel-telemetry.ts";
 
 export type PanelTheme = "smoked" | "alabaster";
 export type SettingValue = string | number | boolean;
@@ -58,8 +60,12 @@ const DIRECTORY_ICONS: Record<PanelDirectory, string> = {
   光照: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>`,
   后处理: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/><circle cx="9" cy="6" r="2.2" fill="currentColor"/><circle cx="16" cy="12" r="2.2" fill="currentColor"/><circle cx="11" cy="18" r="2.2" fill="currentColor"/></svg>`,
   几何: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M12 2L3 7l9 5 9-5-9-5z"/><path d="M3 17l9 5 9-5"/><path d="M3 12l9 5 9-5"/></svg>`,
+  性能: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M12 14l4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/><circle cx="12" cy="14" r="1.6" fill="currentColor"/></svg>`,
   诊断: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg>`
 };
+
+const ICON_SUN = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2.5 12h2M19.5 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>`;
+const ICON_MOON = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M20.2 14.4A8.5 8.5 0 0 1 9.6 3.8a8.5 8.5 0 1 0 10.6 10.6Z"/></svg>`;
 
 const ICON_COLLAPSE_LEFT = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><rect x="3" y="4" width="18" height="16" rx="3"/><line x1="9" y1="4" x2="9" y2="20"/></svg>`;
 const ICON_SEARCH = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>`;
@@ -230,7 +236,10 @@ type ActiveDropdownState = {
  * domain owners. One visible-only 500ms timer reads only the active tab's open controls. */
 export class ExampleDebugPanel {
   readonly element = document.createElement("aside");
-  private readonly hud = document.createElement("div");
+  private readonly telemetry = new PanelTelemetryView();
+  private readonly devtoolsCard = document.createElement("section");
+  private readonly devtoolsSwitch = document.createElement("input");
+  private readonly devtoolsSubEl = document.createElement("span");
   private readonly rail = document.createElement("nav");
   private readonly railTabsWrap = document.createElement("div");
   private readonly railButtons = new Map<PanelDirectory, HTMLButtonElement>();
@@ -333,20 +342,23 @@ export class ExampleDebugPanel {
     subtitle.textContent = options.subtitle;
     titleWrap.append(title, subtitle);
 
-    // Dual-theme pill switch (Smoked Dark Glass <-> Warm Alabaster Studio)
+    // Compact icon-only Sun / Moon pill switch (no text; saves header room)
     const themePill = document.createElement("div");
     themePill.className = "example-theme-pill";
     themePill.setAttribute("role", "group");
     themePill.setAttribute("aria-label", "主题切换");
-    for (const [id, label] of [
-      ["smoked", "烟熏暗玻璃"],
-      ["alabaster", "暖白工作室"]
+    for (const [id, titleText, iconSvg] of [
+      ["alabaster", "切换至暖白工作室主题", ICON_SUN],
+      ["smoked", "切换至烟熏暗玻璃主题", ICON_MOON]
     ] as const) {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "example-theme-opt" + (this.theme === id ? " is-active" : "");
-      btn.textContent = label;
+      btn.title = titleText;
+      btn.setAttribute("aria-label", titleText);
+      btn.setAttribute("aria-pressed", String(this.theme === id));
       btn.dataset.theme = id;
+      btn.innerHTML = iconSvg;
       btn.addEventListener("click", () => this.setTheme(id), { signal: this.abort.signal });
       this.themeButtons.set(id, btn);
       themePill.append(btn);
@@ -419,27 +431,72 @@ export class ExampleDebugPanel {
       this.body.append(rootFolder.element);
     }
 
+    // Mount dedicated high-performance Telemetry dashboard inside「性能」
+    const perfDir = this.directories.get("性能")!;
+    perfDir.body.append(this.telemetry.element);
+    this.syncers.add(() => {
+      if (this.activeDirectory === "性能" && !this.searching) {
+        this.telemetry.refresh(this.theme);
+      }
+    });
+
+    // Mount integrated EEngine DevTools switch card at the top of「诊断」
+    const diagDir = this.directories.get("诊断")!;
+    this.devtoolsCard.className = "example-devtools-card";
+    this.devtoolsCard.hidden = true;
+    const dtLeft = document.createElement("div");
+    dtLeft.className = "example-devtools-card-text";
+    const dtTitle = document.createElement("strong");
+    dtTitle.textContent = "EEngine DevTools";
+    this.devtoolsSubEl.textContent = "帧时间轴与 GPU 抓取分析（快捷键 `）";
+    dtLeft.append(dtTitle, this.devtoolsSubEl);
+
+    const dtToggleLabel = document.createElement("label");
+    dtToggleLabel.className = "example-toggle";
+    this.devtoolsSwitch.type = "checkbox";
+    this.devtoolsSwitch.setAttribute("aria-label", "EEngine DevTools");
+    const dtTrack = document.createElement("span");
+    dtTrack.className = "example-toggle-track";
+    dtToggleLabel.append(this.devtoolsSwitch, dtTrack);
+
+    this.devtoolsSwitch.addEventListener(
+      "change",
+      () => {
+        const ctrl = getDevToolsController();
+        if (!ctrl) return;
+        void Promise.resolve(ctrl.setVisible(this.devtoolsSwitch.checked)).catch((err) => {
+          this.showError(err);
+        });
+      },
+      { signal: this.abort.signal }
+    );
+    this.devtoolsCard.append(dtLeft, dtToggleLabel);
+    diagDir.body.prepend(this.devtoolsCard);
+
+    const syncDevToolsCard = () => {
+      const ctrl = getDevToolsController();
+      this.devtoolsCard.hidden = !ctrl;
+      if (ctrl) {
+        this.markDirectoryPopulated("诊断");
+        const open = ctrl.isVisible();
+        this.devtoolsSwitch.checked = open;
+        this.devtoolsCard.classList.toggle("is-open", open);
+        this.devtoolsSubEl.textContent = open
+          ? "已展开 · 点击开关或按 ` 收起"
+          : "帧时间轴与 GPU 抓取分析（快捷键 `）";
+      }
+    };
+    const unsubscribeDevTools = onDevToolsControllerChange(syncDevToolsCard);
+    this.cleanups.push(unsubscribeDevTools);
+    syncDevToolsCard();
+
     this.error.className = "example-panel-error";
     this.error.setAttribute("role", "alert");
 
     this.main.append(header, this.body, this.error);
     this.element.append(this.rail, this.main);
 
-    // ── Top-Right Floating Telemetry HUD Pill ──
-    this.hud.className = "example-hud-telemetry";
-    this.hud.title = "点击跳转到「诊断」面板";
-    this.hud.addEventListener(
-      "click",
-      () => {
-        if (this.populatedDirectories.has("诊断")) {
-          this.selectDirectory("诊断");
-          if (this.collapsed) this.setCollapsed(false);
-        }
-      },
-      { signal: this.abort.signal }
-    );
-
-    mountParent.append(this.element, this.hud);
+    mountParent.append(this.element);
 
     // Stop camera controls outside the panel from reacting to panel input.
     for (const name of ["keydown", "keyup"] as const) {
@@ -527,7 +584,10 @@ export class ExampleDebugPanel {
     this.applyThemeDom(theme);
     for (const [id, btn] of this.themeButtons) {
       btn.classList.toggle("is-active", id === theme);
+      btn.setAttribute("aria-pressed", String(id === theme));
     }
+    this.telemetry.syncTheme(theme);
+    window.dispatchEvent(new CustomEvent("eengine-panel-theme-change", { detail: { theme } }));
     try {
       globalThis.localStorage?.setItem(THEME_STORAGE_KEY, theme);
     } catch {
@@ -610,7 +670,6 @@ export class ExampleDebugPanel {
   setVisible(visible: boolean): void {
     this.closeDropdown();
     this.element.hidden = !visible;
-    this.hud.hidden = !visible;
     this.updateScheduler();
   }
 
@@ -1416,18 +1475,13 @@ export class ExampleDebugPanel {
   }
 
   metric(label: string, read: () => string): void {
-    const cell = document.createElement("div");
-    cell.className = "example-hud-metric";
-    const name = document.createElement("span");
-    name.textContent = label;
-    const value = document.createElement("strong");
-    value.textContent = "--";
-    cell.append(name, value);
-    this.hud.append(cell);
-    this.syncers.add(() => {
-      const next = read();
-      if (value.textContent !== next) value.textContent = next;
-    });
+    this.telemetry.addMetric(label, read);
+    this.markDirectoryPopulated("性能");
+  }
+
+  setEngineTelemetry(reader: () => EngineTelemetrySnapshot | null): void {
+    this.telemetry.setEngineTelemetry(reader);
+    this.markDirectoryPopulated("性能");
   }
 
   action(
@@ -1534,7 +1588,6 @@ export class ExampleDebugPanel {
     this.directories.clear();
     this.populatedDirectories.clear();
     this.element.remove();
-    this.hud.remove();
     if (failures.length) throw new AggregateError(failures, "Example panel cleanup failed");
   }
 }

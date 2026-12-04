@@ -6,8 +6,8 @@ The host/theme/binding is independent of scene choice. Engine DevTools
 remains a separate diagnostics/Views UI; this module adds no effect controls to it.
 
 All 16 runtime pages use this zero-dependency native DOM host. `panel-layout.ts`
-owns the seven ordered orthogonal categories: 场景 / 相机 / 环境 / 光照 / 后处理 /
-几何 / 诊断 (rendered as a left-side vertical icon rail, auto-hiding empty categories).
+owns the eight ordered orthogonal categories: 场景 / 相机 / 环境 / 光照 / 后处理 /
+几何 / 性能 / 诊断 (rendered as a left-side vertical icon rail, auto-hiding empty categories).
 Local `panel.ts` declarations retain scene operations and startup editing values;
 imperative labs compose the same directories. Mount `mountLibraryPanel` **after**
 applying the scene's startup preset. It does not write settings while mounting or
@@ -54,11 +54,14 @@ selection and seven roots were inspected without loading a new 100k model.
 These asset/run limitations are not passing renderer or performance evidence.
 
 The shared panel uses a 416px left-docked floating smoked-glass host (collapsible
-to its 68px vertical icon rail) with a live dual-theme switcher (`烟熏暗玻璃` /
-`暖白工作室`, persisted in `localStorage`), custom body-portaled frosted-glass
-dropdown popovers with auto-flip & keyboard navigation, precision sliders with
-label-drag scrubbing and dirty-value reset, and a top-right floating telemetry HUD
-pill. `contain: layout style` and `blur(22px)` keep compositing bounded.
+to its 68px vertical icon rail) with an icon-only Sun/Moon dual-theme toggle
+(`烟熏暗玻璃` / `暖白工作室`, persisted in `localStorage` and synced live with
+`DevToolsPanel`), custom body-portaled frosted-glass dropdown popovers with
+auto-flip & keyboard navigation, precision sliders with label-drag scrubbing and
+dirty-value reset, a dedicated zero-rAF `性能` telemetry monitor (2 Hz FPS area
+sparkline, GPU/subsystem VRAM stacked charts and categorized status KPIs), and an
+integrated `EEngine DevTools` toggle inside `诊断` (no floating corner button).
+`contain: layout style` and `blur(22px)` keep compositing bounded.
 
 `bind` supports scalar string/number/boolean drafts. `read` returns an actual
 domain value; `write` validates/applies one changed field through its existing

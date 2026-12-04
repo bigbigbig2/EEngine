@@ -481,6 +481,49 @@ export function mountLibraryPanel(options: LibraryPanelOptions): void {
     document.body.append(terminal);
   });
   panel.note(resources, "详细 GPU 采集使用本示例既有采集入口或 EEngine DevTools；缺失时间戳不视为 0 ms。");
+  panel.setEngineTelemetry(() => {
+    const r = renderer();
+    if (!r) return null;
+    const res = r.resolutionEvidence();
+    const mem = r.memoryEvidence();
+    const owners = mem.owners;
+    const vtBytes = owners.virtualTextures?.allocatedBytes ?? 0;
+    const matBytes = owners.materials?.allocatedBytes ?? 0;
+    const geoBytes = (owners.geometryProducts?.allocatedBytes ?? 0) + (owners.assets?.allocatedBytes ?? 0);
+    const sceneBytes =
+      (owners.scene?.allocatedBytes ?? 0) +
+      (owners.appearance?.allocatedBytes ?? 0) +
+      (owners.staticAppearance?.allocatedBytes ?? 0);
+    const workBytes =
+      (owners.nativeSurfaceScratch?.allocatedBytes ?? 0) +
+      (owners.localLightWork?.allocatedBytes ?? 0) +
+      (owners.finalPixelLighting?.allocatedBytes ?? 0) +
+      (owners.imageEncoding?.allocatedBytes ?? 0);
+    const transientBytes = mem.transientPoolBytes ?? 0;
+    return {
+      outputWidth: res.output[0] ?? canvas.width,
+      outputHeight: res.output[1] ?? canvas.height,
+      internalWidth: res.internal[0] ?? canvas.width,
+      internalHeight: res.internal[1] ?? canvas.height,
+      renderScale: res.renderScale ?? r.internal_resolution_scale,
+      pixelRatio: r.pixel_ratio,
+      status: r.deviceLost ? "设备丢失" : frameControl.paused ? "渲染暂停" : "运行",
+      memory: {
+        totalBytes: mem.allocatedBytes,
+        residentBytes: mem.residentLogicalBytes,
+        transientBytes,
+        reclaimableBytes: mem.reclaimableBytes,
+        segments: [
+          { label: "虚拟纹理 (VT)", bytes: vtBytes, color: "#7ee2c4" },
+          { label: "材质与常驻纹理", bytes: matBytes, color: "#60a5fa" },
+          { label: "几何与资产缓冲", bytes: geoBytes, color: "#a78bfa" },
+          { label: "场景与外观缓存", bytes: sceneBytes, color: "#f5b971" },
+          { label: "表面与光影工作区", bytes: workBytes, color: "#f472b6" },
+          { label: "帧瞬态池", bytes: transientBytes, color: "#94a3b8" }
+        ]
+      }
+    };
+  });
   panel.metric("输出", () => `${canvas.width} × ${canvas.height}`);
   panel.metric("状态", () =>
     renderer()?.deviceLost ? "设备丢失" : frameControl.paused ? "渲染暂停" : "运行"

@@ -223,17 +223,14 @@ body.clean .masthead,
 body.clean .caption,
 body.clean .preset-dock,
 body.clean .example-debug-panel,
-body.clean .example-hud-telemetry,
 body.clean .example-devtools-launcher {
   display: none !important;
 }
 /* H restores the UI. Clean capture deliberately contains no hint or watermark. */
-/* Showcase pages render a top masthead; offset left glass panel below it and keep #stats in masthead. */
-.example-debug-panel {
+/* Showcase pages render a top masthead; offset left glass panel & right DevTools below it. */
+.example-debug-panel,
+.example-devtools-launcher {
   top: 76px;
-}
-.example-hud-telemetry {
-  display: none;
 }
 pre {
   font:
