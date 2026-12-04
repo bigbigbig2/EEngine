@@ -216,7 +216,12 @@ export class GeometryProductBytePool {
     }
     this.#lastFailure = nodesExhausted ? "nodes" : "bytes-or-fragmentation";
     if (!nodesExhausted) {
-      this.requestGrowth(Math.max(bytes, Math.ceil((this.#active.bankBytes * 1.5) / 16) * 16));
+      const growthMin = Math.min(this.profile.bankBytes, 4 * 1024 * 1024);
+      const nextBankBytes = Math.min(
+        this.profile.bankBytes,
+        Math.max(bytes, growthMin, Math.ceil((this.#active.bankBytes * 2) / 16) * 16)
+      );
+      this.requestGrowth(nextBankBytes);
     }
     return undefined;
   }

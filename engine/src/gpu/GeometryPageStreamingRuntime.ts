@@ -949,17 +949,20 @@ export class GeometryPageStreamingRuntimeV1 {
         }
       }
     }
+    // Multiplicity/triangle damage predicts VSM dirty-page re-rasterization,
+    // not physical geometry transfer or the normal main-view cut. On a stationary
+    // camera with a decoded page backlog (cold-start fill or post-cut catch-up),
+    // drain staged geometry at physical GPU transfer limits (128 pages / 8 MiB per
+    // frame) instead of choking to costScale=0.125 (~2.5 pages/batch across 1,000+
+    // frames), while keeping full VSM damage pacing whenever the camera is moving.
+    const moving = this.#scheduler.cameraState === "moving";
+    const stationaryBacklogBurst =
+      !moving && (!this.#shadowValid || this.#scheduler.stagedCount >= 8);
     const opportunity =
+      stationaryBacklogBurst ||
       directExpired ||
       nowMs - this.#lastPublicationAt >= this.#publicationIntervalMs ||
       this.#scheduler.publicationUrgent(nowMs, this.#maxPublicationWaitMs);
-    // Multiplicity/triangle damage predicts VSM dirty-page re-rasterization,
-    // not physical geometry transfer or the normal main-view cut. Applying it
-    // without that consumer leaves decoded pages waiting for hundreds of frames.
-    // Main-only publications retain the same page and upload-byte bounds.
-    // A publication costs GPU time in the frame that commits it. While the
-    // camera moves, publish half-size batches so streaming keeps the frame rate.
-    const moving = this.#scheduler.cameraState === "moving";
     const movingScale = 0.5 * this.#publicationScale;
     const batchPages = moving
       ? Math.max(1, Math.floor(this.#publicationBatchPages * movingScale))
@@ -969,6 +972,7 @@ export class GeometryPageStreamingRuntimeV1 {
       : this.#publicationPayloadBytes;
     let shadowCost = false;
     for (const context of this.#contexts.values()) shadowCost ||= context.shadow;
+    const applyShadowDamageCap = shadowCost && !stationaryBacklogBurst;
     const batches = opportunity
       ? this.#scheduler.selectPublicationCandidates(batchPages, {
           nowMs,
@@ -976,8 +980,8 @@ export class GeometryPageStreamingRuntimeV1 {
           maxPayloadBytes: batchPayloadBytes,
           maxMetadataBytes: this.#publicationMetadataBytes,
           maxMetadataRegions: this.#publicationMetadataRegions,
-          maxDamageUnits: shadowCost ? Math.max(1, 64 * this.#costScale) : undefined,
-          maxTriangleWork: shadowCost ? Math.max(1, 2_000_000 * this.#costScale) : undefined,
+          maxDamageUnits: applyShadowDamageCap ? Math.max(1, 64 * this.#costScale) : undefined,
+          maxTriangleWork: applyShadowDamageCap ? Math.max(1, 2_000_000 * this.#costScale) : undefined,
           hint: (generation, pageId) => {
             const residency = this.#residencies.get(generation);
             if (!residency) throw new Error("Geometry publication source disappeared");

@@ -18,6 +18,7 @@ export class WorldRenderState {
   sceneEpoch = 0;
   vsmWpoOrigin: readonly [number, number, number] | null = null;
   lastVsmWindRevision = -1;
+  vsmInitialConverged = false;
   runtime: GpuRenderWorldRuntime | null = null;
   lastFence: Promise<void> = Promise.resolve();
 

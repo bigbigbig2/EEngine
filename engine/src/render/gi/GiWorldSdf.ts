@@ -158,6 +158,8 @@ export class GiWorldSdf {
   private readonly coarseTableLocal: Uint32Array<ArrayBuffer>;
   private directory: GiWorldSdfAssetDirectory | null = null;
   private directoryGeneration = -1;
+  private directoryKey = "";
+  private directoryContentRevision = -1;
   private directoryPending: Promise<void> | null = null;
   private previousOrigin: readonly [GiWorldSdfPageCoord | null, GiWorldSdfPageCoord | null] = [null, null];
   private readonly backlog: GiWorldSdfRequest[] = [];
@@ -342,24 +344,54 @@ export class GiWorldSdf {
       // was current when that generation's window was opened. A length mismatch (the
       // products list changed shape since) skips the rebuild this frame rather than guess.
       if (products.length === generation.leases.length) {
-        const paired = products.map((product, index) => ({ product, lease: generation.leases[index]! }));
-        this.directoryPending = giBuildWorldSdfAssetDirectory(this.device, paired, 48 * 1024 * 1024, undefined, this.accounting).then((directory) => {
-          if (this.stopped) { directory.destroy(); return; }
-          this.directory?.destroy();
-          this.directory = directory;
+        const nextKeyParts: string[] = [];
+        for (const lease of generation.leases) {
+          let activeMask = "";
+          for (const [local, demand] of lease.cut.assets.entries()) {
+            if (demand.active && demand.domain === null) {
+              activeMask += `${local},`;
+            }
+          }
+          nextKeyParts.push(`${lease.productTableSlot}:${lease.productGeneration}:${lease.assetReferenceBegin}:[${activeMask}]`);
+        }
+        const nextKey = nextKeyParts.join("|");
+        const nextRevision = generation.source.currentContentRevision;
+        if (this.directory !== null && this.directoryKey === nextKey) {
           this.directoryGeneration = generation.serial;
-          // A new generation's geometry may differ from what the ring tables already hold:
-          // clear stale backlog/tables and force a full re-request of both windows next frame
-          // (conservative, matches G1's "G1 已知局限": any content change clears).
-          this.backlog.length = 0;
-          this.initialComposeDone = false;
-          this.fineTableLocal.fill(GI_WORLD_SDF_PAGE_UNKNOWN);
-          this.coarseTableLocal.fill(GI_WORLD_SDF_PAGE_UNKNOWN);
-          this.device.queue.writeBuffer(this.fineTable, 0, this.fineTableLocal);
-          this.device.queue.writeBuffer(this.coarseTable, 0, this.coarseTableLocal);
-          this.device.queue.writeBuffer(this.windowUniform, 0, new Int32Array(8));
-          this.previousOrigin = [null, null];
-        }, () => undefined).finally(() => { this.directoryPending = null; });
+          if (this.directoryContentRevision !== nextRevision) {
+            this.directoryContentRevision = nextRevision;
+            this.backlog.length = 0;
+            this.initialComposeDone = false;
+            this.fineTableLocal.fill(GI_WORLD_SDF_PAGE_UNKNOWN);
+            this.coarseTableLocal.fill(GI_WORLD_SDF_PAGE_UNKNOWN);
+            this.device.queue.writeBuffer(this.fineTable, 0, this.fineTableLocal);
+            this.device.queue.writeBuffer(this.coarseTable, 0, this.coarseTableLocal);
+            this.device.queue.writeBuffer(this.windowUniform, 0, new Int32Array(8));
+            this.previousOrigin = [null, null];
+          }
+        } else {
+          const paired = products.map((product, index) => ({ product, lease: generation.leases[index]! }));
+          const builtSerial = generation.serial;
+          this.directoryPending = giBuildWorldSdfAssetDirectory(this.device, paired, 48 * 1024 * 1024, undefined, this.accounting).then((directory) => {
+            if (this.stopped) { directory.destroy(); return; }
+            this.directory?.destroy();
+            this.directory = directory;
+            this.directoryGeneration = builtSerial;
+            this.directoryKey = nextKey;
+            this.directoryContentRevision = nextRevision;
+            // A new generation's geometry may differ from what the ring tables already hold:
+            // clear stale backlog/tables and force a full re-request of both windows next frame
+            // (conservative, matches G1's "G1 已知局限": any content change clears).
+            this.backlog.length = 0;
+            this.initialComposeDone = false;
+            this.fineTableLocal.fill(GI_WORLD_SDF_PAGE_UNKNOWN);
+            this.coarseTableLocal.fill(GI_WORLD_SDF_PAGE_UNKNOWN);
+            this.device.queue.writeBuffer(this.fineTable, 0, this.fineTableLocal);
+            this.device.queue.writeBuffer(this.coarseTable, 0, this.coarseTableLocal);
+            this.device.queue.writeBuffer(this.windowUniform, 0, new Int32Array(8));
+            this.previousOrigin = [null, null];
+          }, () => undefined).finally(() => { this.directoryPending = null; });
+        }
       }
     }
     if (this.directory === null || this.pipeline === null) return;

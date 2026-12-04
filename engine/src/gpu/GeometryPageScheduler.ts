@@ -1552,6 +1552,10 @@ export class GeometryPageSchedulerV1 {
     return this.#lastPressure.cameraState;
   }
 
+  get stagedCount(): number {
+    return this.#staged;
+  }
+
   get preparingPages(): boolean {
     return this.#staged > 0 || this.#inFlight.size > 0 || this.#verifiedBytes > 0;
   }

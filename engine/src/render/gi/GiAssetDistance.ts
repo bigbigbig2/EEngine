@@ -53,13 +53,19 @@ export async function giBuildWorldSdfAssetDirectory(device: GPUDevice,
   const sourcePages = new Map<GeometryMeshSdfSourceV1, Set<number>>();
   let indexBytes = 0;
   let pageBytes = 0;
+  const openedResults = await Promise.all(
+    products.map(async ({ product, lease }) => {
+      signal?.throwIfAborted();
+      const source = await product.openMeshSdf(signal);
+      return source !== null ? { source, lease } : null;
+    })
+  );
+  signal?.throwIfAborted();
   const opened: { source: GeometryMeshSdfSourceV1; lease: GeometryQueryGeometryLease }[] = [];
-  for (const { product, lease } of products) {
-    signal?.throwIfAborted();
-    const source = await product.openMeshSdf(signal);
-    if (source !== null) {
-      opened.push({ source, lease });
-      if (!sourcePages.has(source)) sourcePages.set(source, new Set());
+  for (const item of openedResults) {
+    if (item !== null) {
+      opened.push(item);
+      if (!sourcePages.has(item.source)) sourcePages.set(item.source, new Set());
     }
   }
   const take = (source: GeometryMeshSdfSourceV1, local: number, mip: 0 | 2): MipRef => {
@@ -165,16 +171,30 @@ export async function giBuildWorldSdfAssetDirectory(device: GPUDevice,
   };
   try {
     device.queue.writeBuffer(directory, 0, directoryWords);
-    let at = 0;
-    for (const values of indices) {
-      device.queue.writeBuffer(index, at, values);
-      at += values.byteLength;
+    if (indexBytes > 0) {
+      const mergedIndex = new Uint32Array(indexBytes / 4);
+      let wordOffset = 0;
+      for (const values of indices) {
+        mergedIndex.set(values, wordOffset);
+        wordOffset += values.length;
+      }
+      device.queue.writeBuffer(index, 0, mergedIndex);
     }
-    for (const upload of pageUploads) {
-      signal?.throwIfAborted();
-      const payload = await upload.source.readPage(upload.page, signal);
-      device.queue.writeBuffer(pages, upload.byteOffset, payload.slice());
-    }
+    const maxConcurrency = Math.min(16, Math.max(1, pageUploads.length));
+    let nextUpload = 0;
+    const workers = Array.from({ length: maxConcurrency }, async () => {
+      while (true) {
+        const idx = nextUpload++;
+        if (idx >= pageUploads.length) return;
+        signal?.throwIfAborted();
+        const upload = pageUploads[idx]!;
+        const payload = await upload.source.readPage(upload.page, signal);
+        signal?.throwIfAborted();
+        if (destroyed) return;
+        device.queue.writeBuffer(pages, upload.byteOffset, payload.slice());
+      }
+    });
+    await Promise.all(workers);
     return { directory, index, pages, rows: rows.length, mip0FallbackRows, bytes: directory.size + index.size + pages.size,
       destroy: release };
   } catch (error) {

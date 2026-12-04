@@ -530,7 +530,7 @@ export class Renderer {
       if (shadow) {
         jobs.push(
           native.prepareShadowPipelines(
-            Math.min(world.vsm!.capabilities.residentSlots, this._vsmSettings.dirtyPageBudget),
+            Math.min(world.vsm!.capabilities.residentSlots, Math.max(this._vsmSettings.dirtyPageBudget, 32)),
             fullUpgrade,
             world.vsm!.capabilities.residentSlots
           ),
@@ -3806,6 +3806,7 @@ export class Renderer {
     state.historyRuntime = runtime;
     if (world.runtime?.instanceHandle !== runtime.instanceHandle) {
       world.sceneEpoch++;
+      world.vsmInitialConverged = false;
     }
     world.runtime = runtime;
     const frameIndex = this._frame_count;
@@ -4225,6 +4226,19 @@ export class Renderer {
             )
         )
       );
+      if (!world.vsmInitialConverged && vsmEnabled && streaming) {
+        const pub = streaming.evidence().publication;
+        if (pub.shadowValid && pub.shadowStatus?.pendingPages === 0 && world.generation.currentGeneration > 0) {
+          world.vsmInitialConverged = true;
+        }
+      }
+      // During initial VSM fill (before first shadow convergence), boost dirtyPageBudget up to 32
+      // (same 1-word VsmGeometryRaster shader bucket as 16 -> 0 shader recompile) so cold-start
+      // shadow rasterization finishes 2x faster, then revert to the configured steady-state budget.
+      const effectiveVsmSettings =
+        !world.vsmInitialConverged && this._vsmSettings.dirtyPageBudget < 32
+          ? { ...this._vsmSettings, dirtyPageBudget: 32 }
+          : this._vsmSettings;
       const vsmPreview = vsmEnabled
         ? buildVsmDirectionalFrameConstants(
             sunDirection,
@@ -4233,7 +4247,7 @@ export class Renderer {
             world.vsm!,
             world.generation.currentGeneration,
             world.generation.currentProjectionEpoch,
-            this._vsmSettings
+            effectiveVsmSettings
           )
         : null;
       const vsmSourceRevision = streaming?.contentRevision ?? 0;

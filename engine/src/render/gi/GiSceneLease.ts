@@ -18,6 +18,7 @@ export interface GiLeaseWindow {
 /** One complete, current scene query generation (approved B1 production, option 2). */
 export interface GiSceneGeneration {
   readonly serial: number;
+  readonly tier: "coarse" | "fine";
   readonly domain: GiSceneQueryDomain;
   readonly source: GeometryQueryInstanceSnapshot;
   readonly transforms: GeometryQueryTransforms;
@@ -26,6 +27,7 @@ export interface GiSceneGeneration {
 }
 
 interface Pending {
+  readonly tier: "coarse" | "fine";
   readonly window: GiLeaseWindow;
   readonly source: GeometryQueryInstanceSnapshot;
   sets: readonly { product: VirtualGeometryResidency; set: GeometryQueryWorkingSet }[];
@@ -121,12 +123,17 @@ export class GiSceneLease {
       this.current.query.invalidateTopLevel();
       stale = false;
     }
-    if ((stale || outside) && this.pending === null && input.products.length > 0) {
+    const needsFineUpgrade = this.current !== null && this.current.tier === "coarse";
+    if ((stale || outside || needsFineUpgrade) && this.pending === null && input.products.length > 0) {
       // A trailing transaction may still mutate GpuScene before this command finishes; the
       // capture would then fail its own currentness guard. Drop this frame's demand and
       // capture on the next frame, after the transaction committed.
       if (!input.trailingTransactions) {
-        this.begin(command, input);
+        // Cold-start progressive readiness: build Gen 1 immediately from already-resident
+        // coarse pages so GI lights up right away, then seamlessly upgrade to the exact
+        // fine clipmap cut in the background while Gen 1 stays live.
+        const tier: "coarse" | "fine" = this.current === null ? "coarse" : "fine";
+        this.begin(command, input, tier);
       }
       return;
     }
@@ -144,7 +151,11 @@ export class GiSceneLease {
     })).then(() => this.tryBuild(pending), (error) => { this.failure = error; });
   }
 
-  private begin(command: GPUCommandContext, input: Parameters<GiSceneLease["frame"]>[2]): void {
+  private begin(
+    command: GPUCommandContext,
+    input: Parameters<GiSceneLease["frame"]>[2],
+    tier: "coarse" | "fine"
+  ): void {
     const { center, half } = input.window;
     const extent = half * 1.5;
     const window = { center, half: extent };
@@ -153,18 +164,18 @@ export class GiSceneLease {
     const mutation = this.scene.queryBindingsReadable() ? undefined : command;
     const source = new GeometryQueryInstanceSnapshot(this.device, this.scene, input.world, this.accounting, mutation);
     source.encode(command);
-    const pending: Pending = { window, source, sets: [], cuts: input.products.map(() => undefined), building: true };
+    const pending: Pending = { tier, window, source, sets: [], cuts: input.products.map(() => undefined), building: true };
     this.pending = pending;
     const domain = { min: [center[0] - extent, center[1] - extent, center[2] - extent] as [number, number, number],
       max: [center[0] + extent, center[1] + extent, center[2] + extent] as [number, number, number] };
     void Promise.all(input.products.map(async (product) => ({ product, set: await GeometryQueryWorkingSet.create(
       this.device, source, product, { domain, voxelSize: half / 8, errorFraction: 0, receiver: [...center] as [number, number, number],
         angularFootprint: 0, maximumBytes: 64 * 1024 * 1024,
-        // Two-tier lease (B1 production): assets the clipmap domain touches stay exact; every
-        // other asset is present at a coarse coverage-error cut, so far occluders still block
-        // sky and sun and no ray leaves the leased geometry into missing space.
+        // Two-tier lease (B1 production): Gen 1 ("coarse") uses coarse coverage-error cuts
+        // so cold-start GI lights up immediately from resident coarse geometry; Gen 2 ("fine")
+        // upgrades assets inside the clipmap domain to exact finest pages seamlessly.
         selectCut: (descriptor, demands) => geometryQueryCut(descriptor, demands.map((demand) =>
-          ({ active: true, domain: null, maximumError: demand.active ? 0 : FAR_ERROR })), "coverage-error") }) }))).then((sets) => {
+          ({ active: true, domain: null, maximumError: tier === "coarse" ? FAR_ERROR : (demand.active ? 0 : FAR_ERROR) })), "coverage-error") }) }))).then((sets) => {
       if (this.pending !== pending || this.stopped) {
         for (const { set } of sets) set.retire();
         return;
@@ -200,7 +211,7 @@ export class GiSceneLease {
         return;
       }
       const previous = this.current;
-      this.current = Object.freeze({ serial: ++this.serial, domain, source: pending.source, transforms, query, leases });
+      this.current = Object.freeze({ serial: ++this.serial, tier: pending.tier, domain, source: pending.source, transforms, query, leases });
       this.pending = null;
       for (const { set } of pending.sets) set.retire();
       // The previous generation may still be read by an in-flight frame.

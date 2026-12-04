@@ -902,14 +902,26 @@ export class AssetReleaseScene {
           }
         },
         advance: async () => {
-          const batch = remaining[0];
-          if (!batch) {
-            return;
-          }
-          attached.push(await this.activateCellBlocks(batch.cell, batch.blocks.slice(batch.next, batch.next + 8), scene, signal));
-          batch.next += 8;
-          if (batch.next >= batch.blocks.length) {
-            remaining.shift();
+          // Attach up to 128 remaining off-screen blocks per advance (4 x 32-block chunks)
+          // instead of 8 blocks/call, avoiding 60+ sequential GpuScene mutations that
+          // repeatedly full-invalidate VSM and abandon GiSceneLease during startup.
+          let budget = 128;
+          while (budget > 0 && remaining.length > 0) {
+            const batch = remaining[0]!;
+            const take = Math.min(32, budget, batch.blocks.length - batch.next);
+            attached.push(
+              await this.activateCellBlocks(
+                batch.cell,
+                batch.blocks.slice(batch.next, batch.next + take),
+                scene,
+                signal
+              )
+            );
+            batch.next += take;
+            budget -= take;
+            if (batch.next >= batch.blocks.length) {
+              remaining.shift();
+            }
           }
         },
         detach
