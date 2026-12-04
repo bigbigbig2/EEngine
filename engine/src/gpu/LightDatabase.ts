@@ -695,10 +695,10 @@ export class GPULightCollection {
   }
 
   build(command: GPUCommandContext): void {
-    // The current production shadow provider owns only the Physical Sun, not
-    // any authored LightDatabase shadow ID. Reject before publication mutation.
+    // Directional authored shadows remain owned by Physical Sun VSM;
+    // Point and Spot shadow IDs are owned and assigned by LocalVsmDirector.
     for (const light of this.source.elements) {
-      if (hasShadow(light)) {
+      if (hasShadow(light) && (light as DirectionalLight).isDirectionalLight) {
         throw new Error(
           `Unsupported authored shadow reference for ${light.type}: ${light._gpu_shadowmap_id}`,
         );

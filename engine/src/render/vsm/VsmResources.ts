@@ -78,10 +78,47 @@ export class VsmResources {
   readonly atlasDepthView: GPUTextureView | null;
   private _staticAtlasDepth: GPUTexture | null = null;
   private _staticAtlasDepthView: GPUTextureView | null = null;
+  private _localShadowActive = false;
+  private _partitionEpoch = 0;
   private readonly buffers = new Map<VsmBufferKey, GPUBuffer>();
   private destroyed = false;
   private readonly demandReuse = new WeakMap<object, boolean>();
   private readonly spatialUpdates = new WeakSet<object>();
+
+  /** Toggle shared-atlas physical slot partitioning between Sun VSM and Local VSM.
+   * Returns true when the partition transitioned and callers should bump projectionEpoch. */
+  setLocalShadowActive(active: boolean): boolean {
+    const next = active && this.capabilities.localReservedSlots > 0;
+    if (this._localShadowActive === next) {
+      return false;
+    }
+    this._localShadowActive = next;
+    this._partitionEpoch = (this._partitionEpoch + 1) >>> 0;
+    return true;
+  }
+
+  get localShadowActive(): boolean {
+    return this._localShadowActive;
+  }
+
+  get partitionEpoch(): number {
+    return this._partitionEpoch;
+  }
+
+  /** Effective physical slot count available to Directional Sun VSM on the current frame. */
+  get activeSunSlots(): number {
+    if (this._localShadowActive && this.capabilities.localReservedSlots > 0) {
+      return this.capabilities.sunSlotsWhenLocalActive;
+    }
+    return this.capabilities.residentSlots;
+  }
+
+  /** Disjoint physical slot slice [base, base + count) exclusively owned by Local Light VSM. */
+  get localSlotRange(): Readonly<{ base: number; count: number }> {
+    const count = this.capabilities.localReservedSlots;
+    const base = this.capabilities.sunSlotsWhenLocalActive;
+    return { base, count };
+  }
 
   noteSpatialUpdate(command: object): void { this.spatialUpdates.add(command); }
   spatialUpdated(command: object): boolean { return this.spatialUpdates.has(command); }

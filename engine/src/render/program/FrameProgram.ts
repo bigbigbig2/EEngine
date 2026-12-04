@@ -126,8 +126,10 @@ export type FrameProgramRequest = FrameProgramBase &
         hasImpostors?: boolean;
         /** True when Channel B procedural GPU ground-cover layers are active for this scene. */
         hasGroundCover?: boolean;
-        /** True when Bend Studio wavefront screen-space contact shadows are active. */
+        /** True when Bend Studio wavefront screen-space contact shadows are active for directional sun. */
         hasBendSss?: boolean;
+        /** True when Bend Studio wavefront screen-space contact shadows are active for 1..4 Hero Local Lights. */
+        hasLocalBendSss?: boolean;
         /** Scheme S GI profile; absent means no `indirect-diffuse` producer. */
         globalIllumination?: GlobalIlluminationProfile;
         reflectionProfile?: SssrProfile;
@@ -135,6 +137,8 @@ export type FrameProgramRequest = FrameProgramBase &
         reflectionDebugLobe?: 0 | 1;
         aoProfile?: FrameAoProfile;
         shadowProfile?: FrameVsmProfile;
+        /** Scheme A Local Light VSM (PointLight 6-face + SpotLight 1-face). */
+        localShadows?: boolean;
         physicalEnvironment: boolean;
         clouds?: boolean;
         fog?: boolean;
@@ -149,6 +153,12 @@ export type FrameProgramRequest = FrameProgramBase &
         bloomEnabled?: boolean;
         /** Optional Takram-style optical lens flare (halo, glare, ghosts) chained onto Bloom/up0. */
         lensFlareEnabled?: boolean;
+        /** Optional UE5 64x36x32 3D Bilateral Grid Local Exposure & Clarity fused into Uber Present. */
+        localExposureEnabled?: boolean;
+        /** Optional Post-FSR3 UE5 Diaphragm Depth of Field (output domain). */
+        depthOfFieldEnabled?: boolean;
+        /** Optional Post-FSR3 McGuire 2012/2014 Velocity Motion Blur (output domain). */
+        motionBlurEnabled?: boolean;
         /** Optional final debug resolve. `none` keeps the production presentation. */
         debugView?: RenderDebugView;
       }>
@@ -861,6 +871,9 @@ function normalizeRequest(request: FrameProgramRequest): FrameProgramRequest {
     fsr3Enabled: request.fsr3Enabled !== false,
     bloomEnabled: request.bloomEnabled !== false,
     lensFlareEnabled: request.lensFlareEnabled === true,
+    localExposureEnabled: request.localExposureEnabled === true,
+    depthOfFieldEnabled: request.depthOfFieldEnabled === true,
+    motionBlurEnabled: request.motionBlurEnabled === true,
     debugView,
   });
 }
@@ -896,12 +909,14 @@ function structuralKey(request: FrameProgramRequest): string {
     !!request.hasImpostors,
     !!request.hasGroundCover,
     !!request.hasBendSss,
+    !!request.hasLocalBendSss,
     request.globalIllumination ?? "off",
     request.reflectionProfile ?? "off",
     request.reflectionResolution ?? "low-rate",
     request.reflectionProfile === "base" && request.reflectionDebugLobe === 1,
     request.aoProfile ?? "off",
     request.shadowProfile ?? "off",
+    !!request.localShadows,
     request.physicalEnvironment,
     !!request.clouds,
     !!request.fog,
@@ -913,6 +928,9 @@ function structuralKey(request: FrameProgramRequest): string {
     request.fsr3Enabled !== false,
     request.bloomEnabled !== false,
     request.lensFlareEnabled === true,
+    request.localExposureEnabled === true,
+    request.depthOfFieldEnabled === true,
+    request.motionBlurEnabled === true,
     request.debugView ?? RenderDebugViewValue.None,
   ]);
 }
@@ -1253,9 +1271,10 @@ function createProgram(request: FrameProgramRequest, key: string): FrameProgram 
     ...(request.precipitationOcclusion ? ["precipitation-occlusion" as const] : []),
     ...(buildHzb ? ["hzb" as const] : []),
     ...(directLighting ? ["local-light-work" as const] : []),
-    ...(request.shadowProfile !== undefined &&
+    ...((request.shadowProfile !== undefined &&
     request.shadowProfile !== "off" &&
-    request.shadowProfile !== "shadow-disabled"
+    request.shadowProfile !== "shadow-disabled") ||
+    request.localShadows
       ? ["vsm" as const]
       : []),
     ...(request.aoProfile !== "off" ? ["xe-gtao" as const] : []),

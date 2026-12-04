@@ -29,7 +29,7 @@ export interface EmptySceneFrameContext {
   readonly deviceEpoch: number;
   readonly authoredBackgroundExposure: number;
   readonly authoredBackgroundBlur: number;
-  readonly displayToneMapping: "engine" | "neutral" | "aces" | "reinhard";
+  readonly displayToneMapping: import("../post/PostProcessSettings.js").ToneMappingMode;
   observationOutput(observation: ViewObservation, batch: ViewFrameBatch): GPUTexture;
   presentFor(format: GPUTextureFormat): SurfacePresentPass;
   retireReflections(fence: Promise<void>, state: ViewRenderState): void;

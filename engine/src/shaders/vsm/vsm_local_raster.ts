@@ -1,0 +1,427 @@
+/**
+ * Local Light VSM Clear, Meshlet-to-DirtyPage Culling, and Perspective Page Rasterization WGSL.
+ * Draws directly from ViewClusterQueueRead (Mesh + VG) via GPU drawIndirect(384, binInstanceCount),
+ * clipped to each 72x72 physical page slot with exact homogeneous projective viewport remapping.
+ */
+import { LOCAL_VSM_ABI_WGSL, LOCAL_VSM_MAX_DRAW_ITEMS } from "../../gpu/GpuLocalVsmAbi.js";
+import { GPU_INSTANCE_FLAGS, GPU_INSTANCE_RECORD_WGSL } from "../../gpu/GpuInstanceAbi.js";
+import { GPU_FRAME_INSTANCE_WGSL } from "../../gpu/GpuFrameInstanceAbi.js";
+import { GPU_VISIBILITY_KEY_WGSL } from "../../gpu/GpuVisibilityKeyAbi.js";
+import { NATIVE_RASTER_DIRECTORY_WGSL } from "../../gpu/GpuNativeMaterialPublication.js";
+import { RESIDENT_GEOMETRY_WGSL, residentGeometryBanks } from "../resident_geometry.js";
+
+export const LOCAL_VSM_HALF_DRAW_ITEMS = Math.floor(LOCAL_VSM_MAX_DRAW_ITEMS / 2);
+
+/** Indirect per-dirty-page clear pass on shared VsmResources.atlasDepth (Reverse-Z far = 0.0). */
+export const VSM_LOCAL_CLEAR_WGSL = /* wgsl */ `
+${LOCAL_VSM_ABI_WGSL}
+
+struct LocalVsmConstants {
+  inverse_view_proj: mat4x4f,
+  camera_pos_fov: vec4f,
+  viewport_and_lights: vec4u,
+  atlas_and_frame: vec4u,
+  partition_and_flags: vec4u, // atlasDimension, staticSceneVersion, dirtyBudget, flags
+}
+
+struct DirtyPagesRead {
+  dirty_count: u32,
+  static_dirty_count: u32,
+  dynamic_only_count: u32,
+  overflow_count: u32,
+  works: array<LocalVsmDirtyWork>,
+}
+
+@group(0) @binding(0) var<uniform> constants: LocalVsmConstants;
+@group(0) @binding(1) var<storage, read> dirty_pages: DirtyPagesRead;
+
+@vertex
+fn clear_vs(
+  @builtin(vertex_index) vid: u32,
+  @builtin(instance_index) iid: u32
+) -> @builtin(position) vec4f {
+  if (iid >= dirty_pages.dirty_count) {
+    return vec4f(0.0, 0.0, 0.0, 0.0);
+  }
+  let work = dirty_pages.works[iid];
+  let slot_x = f32(work.slot_xy & 0xffffu);
+  let slot_y = f32(work.slot_xy >> 16u);
+  let stride = f32(LOCAL_VSM_SLOT_STRIDE);
+  let inv_dim = 1.0 / max(f32(constants.partition_and_flags.x), 1.0);
+
+  let x0 = (slot_x * stride) * inv_dim * 2.0 - 1.0;
+  let x1 = ((slot_x + 1.0) * stride) * inv_dim * 2.0 - 1.0;
+  let y0 = 1.0 - (slot_y * stride) * inv_dim * 2.0;
+  let y1 = 1.0 - ((slot_y + 1.0) * stride) * inv_dim * 2.0;
+
+  var pos = vec2f(x0, y0);
+  switch vid {
+    case 0u: { pos = vec2f(x0, y0); }
+    case 1u: { pos = vec2f(x0, y1); }
+    case 2u: { pos = vec2f(x1, y0); }
+    case 3u: { pos = vec2f(x1, y0); }
+    case 4u: { pos = vec2f(x0, y1); }
+    default: { pos = vec2f(x1, y1); }
+  }
+  // Reverse-Z far clear = 0.0
+  return vec4f(pos, 0.0, 1.0);
+}
+
+@fragment
+fn clear_fs() {}
+`;
+
+/** Compute pass: culls resident Mesh + VG clusters against active dirty local faces & pages,
+ * emitting compact (meshlet_index, dirty_page_index) pairs into back-culled / double-sided bins. */
+export const VSM_LOCAL_CULL_WGSL = /* wgsl */ `
+${LOCAL_VSM_ABI_WGSL}
+${GPU_INSTANCE_RECORD_WGSL}
+${GPU_FRAME_INSTANCE_WGSL}
+${GPU_VISIBILITY_KEY_WGSL}
+${NATIVE_RASTER_DIRECTORY_WGSL}
+${residentGeometryBanks(0, 4, 4)}
+${RESIDENT_GEOMETRY_WGSL}
+
+struct LocalVsmConstants {
+  inverse_view_proj: mat4x4f,
+  camera_pos_fov: vec4f,
+  viewport_and_lights: vec4u,
+  atlas_and_frame: vec4u,
+  partition_and_flags: vec4u,
+}
+
+struct DirtyPagesRead {
+  dirty_count: u32,
+  static_dirty_count: u32,
+  dynamic_only_count: u32,
+  overflow_count: u32,
+  works: array<LocalVsmDirtyWork>,
+}
+
+const DIRTY_FACE_HEAD_BASE: u32 = 128u;
+const DIRTY_FACE_NEXT_BASE: u32 = 256u + LOCAL_VSM_MAX_FACES * LOCAL_VSM_FACE_BITSET_WORDS;
+const BIN_BACK_OFFSET: u32 = 0u;
+const BIN_NONE_OFFSET: u32 = ${LOCAL_VSM_HALF_DRAW_ITEMS}u;
+const BIN_CAPACITY: u32 = ${LOCAL_VSM_HALF_DRAW_ITEMS}u;
+const CASTER_REQUIRED_FLAGS: u32 = ${GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.CastsShadow}u;
+const CASTER_MASK_FLAGS: u32 = ${GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.CastsShadow | GPU_INSTANCE_FLAGS.Transparent | GPU_INSTANCE_FLAGS.GeometryPending}u;
+
+@group(0) @binding(0) var<uniform> constants: LocalVsmConstants;
+@group(0) @binding(1) var<storage, read> frame_instances: array<EEngineFrameInstanceRecord>;
+@group(0) @binding(2) var<storage, read> queue: ViewClusterQueueRead;
+@group(0) @binding(3) var<storage, read> source_heap: array<u32>;
+
+@group(1) @binding(0) var<storage, read> face_projections: array<LocalVsmFaceProjection>;
+@group(1) @binding(1) var<storage, read> dirty_pages: DirtyPagesRead;
+@group(1) @binding(2) var<storage, read> dirty_face_mask: array<u32>;
+@group(1) @binding(3) var<storage, read> raster_directory: array<NativeRasterDirectoryEntry>;
+@group(1) @binding(4) var<storage, read_write> draw_items: array<LocalVsmDrawItem>;
+@group(1) @binding(5) var<storage, read_write> indirect_args: array<atomic<u32>>;
+@group(1) @binding(6) var<storage, read_write> diagnostics: array<atomic<u32>>;
+
+fn project_sphere_uv_bounds(
+  vp: mat4x4f,
+  center: vec3f,
+  radius: f32
+) -> vec4f {
+  var u_min = 2.0;
+  var v_min = 2.0;
+  var u_max = -1.0;
+  var v_max = -1.0;
+  var any_in_front = false;
+  var straddles_near = false;
+
+  for (var corner = 0u; corner < 8u; corner++) {
+    let sx = select(-radius, radius, (corner & 1u) != 0u);
+    let sy = select(-radius, radius, (corner & 2u) != 0u);
+    let sz = select(-radius, radius, (corner & 4u) != 0u);
+    let p = center + vec3f(sx, sy, sz);
+    let clip = vp * vec4f(p, 1.0);
+    if (clip.w <= 1e-4) {
+      straddles_near = true;
+    } else {
+      any_in_front = true;
+      let inv_w = 1.0 / clip.w;
+      let u = clip.x * inv_w * 0.5 + 0.5;
+      let v = 0.5 - clip.y * inv_w * 0.5;
+      u_min = min(u_min, u);
+      v_min = min(v_min, v);
+      u_max = max(u_max, u);
+      v_max = max(v_max, v);
+    }
+  }
+
+  if (!any_in_front) {
+    return vec4f(-1.0, -1.0, -2.0, -2.0);
+  }
+  if (straddles_near) {
+    return vec4f(0.0, 0.0, 1.0, 1.0);
+  }
+  if (u_max < -0.05 || v_max < -0.05 || u_min > 1.05 || v_min > 1.05) {
+    return vec4f(-1.0, -1.0, -2.0, -2.0);
+  }
+  return vec4f(clamp(u_min, 0.0, 1.0), clamp(v_min, 0.0, 1.0), clamp(u_max, 0.0, 1.0), clamp(v_max, 0.0, 1.0));
+}
+
+@compute @workgroup_size(1)
+fn prepare_cull_dispatch() {
+  let dirty = dirty_pages.dirty_count;
+  let active_face_count = dirty_face_mask[0];
+  let meshlets = queue.control.count;
+  let groups = select(0u, (meshlets + 63u) / 64u, dirty > 0u && active_face_count > 0u && meshlets > 0u);
+  atomicStore(&indirect_args[0], groups);
+  atomicStore(&indirect_args[1], 1u);
+  atomicStore(&indirect_args[2], 1u);
+  // Reset per-batch draw indirect instance counts in draw_indirect buffer (binding 6 -> diagnostics[12] unused; reset done via clear_batch_indirect)
+}
+
+@compute @workgroup_size(64)
+fn cull_and_bin(@builtin(global_invocation_id) gid: vec3u) {
+  let active_faces = min(dirty_face_mask[0], LOCAL_VSM_MAX_FACES);
+  if (active_faces == 0u || dirty_pages.dirty_count == 0u) {
+    return;
+  }
+  let meshlet_idx = gid.x;
+  let total_meshlets = queue.control.count;
+  if (meshlet_idx >= total_meshlets) {
+    return;
+  }
+
+  let rec = queue.refs[meshlet_idx];
+  let inst_slot = rec.instance_slot;
+  if (inst_slot >= arrayLength(&frame_instances)) {
+    return;
+  }
+  let instance = frame_instances[inst_slot].source;
+  if ((instance.flags & CASTER_MASK_FLAGS) != CASTER_REQUIRED_FLAGS) {
+    return;
+  }
+  let cluster = resident_cluster_read(&source_heap, rec.descriptor_slot);
+  let vert_count = cluster.counts & 255u;
+  let tri_count = (cluster.counts >> 8u) & 255u;
+  if (tri_count == 0u || vert_count == 0u) {
+    return;
+  }
+
+  let local_center = 0.5 * (cluster.bounds_min + cluster.bounds_max);
+  let local_radius = length(0.5 * (cluster.bounds_max - cluster.bounds_min));
+  let transform = eengine_instance_current_object_to_world(instance);
+  let center_w = (transform * vec4f(local_center, 1.0)).xyz;
+  let sx = length(transform[0].xyz);
+  let sy = length(transform[1].xyz);
+  let sz = length(transform[2].xyz);
+  let radius_w = max(local_radius * max(sx, max(sy, sz)), 0.01);
+
+  var double_sided = false;
+  let mat_slot = cluster.material;
+  if (mat_slot < arrayLength(&raster_directory)) {
+    let mat_entry = raster_directory[mat_slot];
+    double_sided = mat_entry.valid != 0u && ((mat_entry.flags & 16u) != 0u || mat_entry.raster_class != 0u);
+  }
+
+  for (var fi = 0u; fi < active_faces; fi++) {
+    let face = dirty_face_mask[1u + fi];
+    if (face >= constants.viewport_and_lights.w) {
+      continue;
+    }
+    let proj = face_projections[face];
+    let to_center = center_w - proj.light_pos_and_range.xyz;
+    let max_dist = proj.light_pos_and_range.w + radius_w;
+    if (dot(to_center, to_center) > max_dist * max_dist) {
+      continue;
+    }
+    let uv_bounds = project_sphere_uv_bounds(proj.light_view_proj, center_w, radius_w);
+    if (uv_bounds.z < uv_bounds.x) {
+      continue;
+    }
+
+    var dirty_idx = dirty_face_mask[DIRTY_FACE_HEAD_BASE + face];
+    var guard = 0u;
+    while (dirty_idx != 0xffffffffu && dirty_idx < dirty_pages.dirty_count && guard < 1024u) {
+      guard += 1u;
+      let work = dirty_pages.works[dirty_idx];
+      let axis = f32(local_vsm_mip_axis(work.mip));
+      let inv_axis = 1.0 / axis;
+      let px = f32(work.page_xy & 0xffffu);
+      let py = f32(work.page_xy >> 16u);
+      let border_uv = (f32(LOCAL_VSM_BORDER) / f32(LOCAL_VSM_PAGE_SIZE)) * inv_axis;
+      let page_u0 = px * inv_axis - border_uv;
+      let page_v0 = py * inv_axis - border_uv;
+      let page_u1 = (px + 1.0) * inv_axis + border_uv;
+      let page_v1 = (py + 1.0) * inv_axis + border_uv;
+
+      if (uv_bounds.z >= page_u0 && uv_bounds.x <= page_u1 && uv_bounds.w >= page_v0 && uv_bounds.y <= page_v1) {
+        if (double_sided) {
+          let dst = atomicAdd(&indirect_args[9], 1u);
+          if (dst < BIN_CAPACITY) {
+            draw_items[BIN_NONE_OFFSET + dst] = LocalVsmDrawItem(meshlet_idx, dirty_idx);
+            atomicAdd(&diagnostics[7], 1u);
+            atomicAdd(&diagnostics[9], 1u);
+          }
+        } else {
+          let dst = atomicAdd(&indirect_args[5], 1u);
+          if (dst < BIN_CAPACITY) {
+            draw_items[BIN_BACK_OFFSET + dst] = LocalVsmDrawItem(meshlet_idx, dirty_idx);
+            atomicAdd(&diagnostics[7], 1u);
+            atomicAdd(&diagnostics[8], 1u);
+          }
+        }
+      }
+      dirty_idx = dirty_face_mask[DIRTY_FACE_NEXT_BASE + dirty_idx];
+    }
+  }
+}
+`;
+
+/** Perspective hardware-clipped page rasterization shader (Mesh + VG, Reverse-Z depth32float). */
+export function vsmLocalRasterWgsl(clipDistances: boolean, binOffset: number): string {
+  const enableClip = clipDistances ? "enable clip_distances;\n" : "";
+  const vsOut = clipDistances
+    ? /* wgsl */ `
+struct RasterOut {
+  @builtin(position) position: vec4f,
+  @builtin(clip_distances) clip_dist: array<f32, 4>,
+}
+`
+    : /* wgsl */ `
+struct RasterOut {
+  @builtin(position) position: vec4f,
+  @location(0) @interpolate(flat) slot_bounds_px: vec4f,
+}
+`;
+  const fsBlock = clipDistances
+    ? ""
+    : /* wgsl */ `
+@fragment
+fn fs(in: RasterOut) {
+  if (
+    in.position.x < in.slot_bounds_px.x ||
+    in.position.x >= in.slot_bounds_px.z ||
+    in.position.y < in.slot_bounds_px.y ||
+    in.position.y >= in.slot_bounds_px.w
+  ) {
+    discard;
+  }
+}
+`;
+  const fillOut = clipDistances
+    ? /* wgsl */ `
+  let x_min = (slot_x * stride) * inv_dim * 2.0 - 1.0;
+  let x_max = ((slot_x + 1.0) * stride) * inv_dim * 2.0 - 1.0;
+  let y_max = 1.0 - (slot_y * stride) * inv_dim * 2.0;
+  let y_min = 1.0 - ((slot_y + 1.0) * stride) * inv_dim * 2.0;
+  out.position = clip_out;
+  out.clip_dist = array<f32, 4>(
+    clip_out.x - x_min * clip_out.w,
+    x_max * clip_out.w - clip_out.x,
+    clip_out.y - y_min * clip_out.w,
+    y_max * clip_out.w - clip_out.y
+  );
+  return out;
+`
+    : /* wgsl */ `
+  out.position = clip_out;
+  out.slot_bounds_px = vec4f(
+    slot_x * stride,
+    slot_y * stride,
+    (slot_x + 1.0) * stride,
+    (slot_y + 1.0) * stride
+  );
+  return out;
+`;
+
+  return /* wgsl */ `${enableClip}
+${LOCAL_VSM_ABI_WGSL}
+${GPU_INSTANCE_RECORD_WGSL}
+${GPU_FRAME_INSTANCE_WGSL}
+${GPU_VISIBILITY_KEY_WGSL}
+${residentGeometryBanks(0, 4, 4)}
+${RESIDENT_GEOMETRY_WGSL}
+
+struct LocalVsmConstants {
+  inverse_view_proj: mat4x4f,
+  camera_pos_fov: vec4f,
+  viewport_and_lights: vec4u,
+  atlas_and_frame: vec4u,
+  partition_and_flags: vec4u,
+}
+
+struct DirtyPagesRead {
+  dirty_count: u32,
+  static_dirty_count: u32,
+  dynamic_only_count: u32,
+  overflow_count: u32,
+  works: array<LocalVsmDirtyWork>,
+}
+
+@group(0) @binding(0) var<uniform> constants: LocalVsmConstants;
+@group(0) @binding(1) var<storage, read> frame_instances: array<EEngineFrameInstanceRecord>;
+@group(0) @binding(2) var<storage, read> queue: ViewClusterQueueRead;
+@group(0) @binding(3) var<storage, read> source_heap: array<u32>;
+
+@group(1) @binding(0) var<storage, read> face_projections: array<LocalVsmFaceProjection>;
+@group(1) @binding(1) var<storage, read> dirty_pages: DirtyPagesRead;
+@group(1) @binding(2) var<storage, read> draw_items: array<LocalVsmDrawItem>;
+
+${vsOut}
+
+@vertex
+fn vs(
+  @builtin(vertex_index) vid: u32,
+  @builtin(instance_index) iid: u32
+) -> RasterOut {
+  var out: RasterOut;
+  let item_idx = ${binOffset}u + iid;
+  if (item_idx >= arrayLength(&draw_items)) {
+    out.position = vec4f(0.0, 0.0, 0.0, 0.0);
+    return out;
+  }
+  let item = draw_items[item_idx];
+  let rec = queue.refs[item.meshlet_index];
+  let cluster = resident_cluster_read(&source_heap, rec.descriptor_slot);
+  let tri_count = (cluster.counts >> 8u) & 255u;
+  let tri_idx = vid / 3u;
+  if (tri_idx >= tri_count) {
+    out.position = vec4f(0.0, 0.0, 0.0, 0.0);
+    return out;
+  }
+
+  let frame_inst = frame_instances[rec.instance_slot];
+  var tri = resident_triangle(cluster, tri_idx);
+  if (frame_inst.normal_x.w < 0.0) {
+    tri = tri.xzy;
+  }
+  let corner = vid - tri_idx * 3u;
+  let vert_id = select(select(tri.z, tri.y, corner == 1u), tri.x, corner == 0u);
+  let local_pos = resident_position(cluster, vert_id);
+  let transform = eengine_instance_current_object_to_world(frame_inst.source);
+  let world_pos = (transform * vec4f(local_pos, 1.0)).xyz;
+
+  let work = dirty_pages.works[item.dirty_page_index];
+  let proj = face_projections[work.face];
+  let clip = proj.light_view_proj * vec4f(world_pos, 1.0);
+
+  let axis = f32(local_vsm_mip_axis(work.mip));
+  let px = f32(work.page_xy & 0xffffu);
+  let py = f32(work.page_xy >> 16u);
+  let slot_x = f32(work.slot_xy & 0xffffu);
+  let slot_y = f32(work.slot_xy >> 16u);
+  let stride = f32(LOCAL_VSM_SLOT_STRIDE);
+  let page_size = f32(LOCAL_VSM_PAGE_SIZE);
+  let border = f32(LOCAL_VSM_BORDER);
+  let inv_dim = 1.0 / max(f32(constants.partition_and_flags.x), 1.0);
+
+  // Exact homogeneous projective viewport transform onto the physical page slot (preserves perspective depth).
+  let origin_x = slot_x * stride + border;
+  let origin_y = slot_y * stride + border;
+  let sx = axis * page_size * inv_dim;
+  let sy = axis * page_size * inv_dim;
+  let ox = 2.0 * (origin_x + (0.5 * axis - px) * page_size) * inv_dim - 1.0;
+  let oy = 1.0 - 2.0 * (origin_y + (0.5 * axis - py) * page_size) * inv_dim;
+  let clip_out = vec4f(sx * clip.x + ox * clip.w, sy * clip.y + oy * clip.w, clip.z, clip.w);
+
+${fillOut}
+}
+${fsBlock}
+`;
+}

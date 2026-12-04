@@ -156,7 +156,8 @@ export function mountEffectModules(
   panel: ExampleDebugPanel,
   renderer: () => Renderer | undefined,
   modules: readonly EffectModule[],
-  ui?: ExampleControls
+  ui?: ExampleControls,
+  options: { hideModuleReset?: boolean } = {}
 ) {
   const folders = new Map<EffectModule, ReturnType<ExampleDebugPanel["folder"]>>();
   for (const module of modules) {
@@ -267,10 +268,12 @@ export function mountEffectModules(
         { folder }
       );
     }
-    panel.action(folder, "恢复本示例模块预设", () => {
-      const { debug, debugView, ...preset } = startup as Record<string, ControlValue>;
-      apply(preset);
-    });
+    if (!options.hideModuleReset) {
+      panel.action(folder, "恢复本示例模块预设", () => {
+        const { debug, debugView, ...preset } = startup as Record<string, ControlValue>;
+        apply(preset);
+      });
+    }
   }
   if (!modules.length)
     panel.note(panel.directory("渲染效果"), "本示例保留原有展示条件，未接入 VSM / AO / SSSR / GI 调参。");

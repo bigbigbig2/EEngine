@@ -34,7 +34,7 @@ export function lowerZeroGeometryEnvironment(
     physical: PhysicalEnvironmentRuntime | null;
     bloom: boolean;
     lensFlare?: boolean;
-    toneMapping: "engine" | "neutral" | "aces" | "reinhard";
+    toneMapping: import("../post/PostProcessSettings.js").ToneMappingMode;
   },
   owners: { environmentResolve: EnvironmentResolvePass; bloom: BloomPass; present: SurfacePresentPass }
 ): CompiledFrameGraph {

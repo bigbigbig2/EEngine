@@ -1641,6 +1641,49 @@ entry: "runPineMaterialGpu",
       "W6 hard gate: 4-way thunderstorm lightning (CloudView intra-cloud point light + FogView/height_fog flash + sky/IBL flash + Post-FSR3 1.0x forked bolt with Reverse-Z foreground occlusion), Anchor A7 GpuRadiometryPass anti-blackout contrast (< 2% drop protected vs > 10% drop unprotected), 1080p real GPU timestamp budget (<= 0.15 ms), and A5 0 Pass / 0 B silent release."
   }),
   Object.freeze({
+    name: "local-vsm",
+    file: "engine/tests/oracle/local-vsm-gpu.mjs",
+    entry: "runLocalVsmGpuOracle",
+    requiredFeatures: ["timestamp-query", "texture-formats-tier1", "texture-compression-bc"],
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    allowPrefixes: [
+      ".local/extreme-web-asset/",
+      "engine/src/render/assets/",
+      "engine/.test-dist/render/assets/",
+      "engine/src/assets/web-cook/wasm/vendor/"
+    ],
+    timeoutMs: 240000,
+    description:
+      "LV1 hard gate: Scheme A Local Light VSM (PointLight 6-face cube + SpotLight 1-face perspective sharing VsmResources.atlasDepth), umbra darkening & +X/+Z cube seam continuity, 100% static page cache hit rate (0 dirty pages / 0 draw items), partial dynamic light invalidation, A5 0 B idle release, and 1080p real GPUQuerySet(timestamp) steady (<= 0.35 ms) & dynamic (<= 1.40 ms) budgets."
+  }),
+  Object.freeze({
+    name: "post-process-l0-l1",
+    file: "engine/tests/oracle/post-process-l0-l1-gpu.mjs",
+    entry: "runPostProcessL0L1GpuOracle",
+    requiredFeatures: ["timestamp-query"],
+    timeoutMs: 120000,
+    description:
+      "PP1 hard gate: L0 Uber SurfacePresentPass (CA, anti-double-sharpening RCAS, Scatter Bloom + Lens Dirt, cos^4 Vignette, 32^3 LUT + AgX + .cube tetrahedral bake, Film Grain, Blue-Noise Triangular-PDF Dithering) and L1 Jimenez 2014 13-tap Karis-averaged anti-flicker Bloom + optical bokeh Lens Flare (default 0 starbursts), 1080p GPU timestamp budgets (Uber Present <= 0.35 ms, Bloom <= 0.32 ms, Bloom+Flare <= 0.48 ms), and A5 0 Pass / 0 B idle."
+  }),
+  Object.freeze({
+    name: "post-process-l3",
+    file: "engine/tests/oracle/post-process-l3-gpu.mjs",
+    entry: "runPostProcessL3GpuOracle",
+    requiredFeatures: ["timestamp-query"],
+    timeoutMs: 120000,
+    description:
+      "PP2 hard gate: L3 Multi-Light BendSSS Contact Shadows (Directional Sun + Top 4 Hero Local Lights, smooth distance fade) and L3 UE5 64x36x32 3D Bilateral Grid Local Exposure & Clarity (400:1 doorway lift/compress, zero haloing, zero-copy Present fusion), A5 0 Pass / 0 B idle, and 1080p GPU timestamp budgets."
+  }),
+  Object.freeze({
+    name: "post-process-l2",
+    file: "engine/tests/oracle/post-process-l2-gpu.mjs",
+    entry: "runPostProcessL2GpuOracle",
+    requiredFeatures: ["timestamp-query"],
+    timeoutMs: 120000,
+    description:
+      "PP3 hard gate: Post-FSR3 L2 UE5 Diaphragm DoF (thin-lens CoC, >=48 dB in-focus PSNR, <1% background bleed into sharp foreground, natural near bleed, 6-blade hexagonal bokeh) and L2 McGuire 2012/2014 Velocity Motion Blur (reusing NativeTemporalSeed, zero background bleed onto static pillar, static tile early-out), A5 0 Pass / 0 B idle, and 1080p GPU timestamp budgets."
+  }),
+  Object.freeze({
     name: "self-test-wrong-kernel",
     file: "tools/gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",
     url: "/__gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",

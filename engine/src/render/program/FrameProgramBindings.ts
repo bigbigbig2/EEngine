@@ -66,7 +66,12 @@ export type SceneFrameBindings = Readonly<{
     blur: number;
     timeSeconds?: number;
   }>;
-  displayToneMapping?: "engine" | "neutral" | "aces" | "reinhard";
+  displayToneMapping?: import("../post/PostProcessSettings.js").ToneMappingMode;
+  postProcess?: Readonly<import("../post/PostProcessSettings.js").PostProcessSettings>;
+  postProcessFrameIndex?: number;
+  postProcessActualFps?: number;
+  displayExposure?: number;
+  heroContactLights?: readonly import("../lighting/BendScreenSpaceShadowsPass.js").SelectedHeroContactLight[];
   lightingEnvironmentRevision: number;
   /** GPU light collection publication revision; independent from sky/IBL revision. */
   lightingLightRevision: number;
@@ -95,6 +100,13 @@ export type SceneFrameBindings = Readonly<{
   vsmGeneration: VsmGenerationState;
   /** M4 foliage WPO distance cutoff and static/dynamic page caching state. */
   vsmWpo?: import("../../shaders/vsm/vsm_foliage_wpo.js").VsmFoliageWpoFrame;
+  localVsm?: import("../vsm/LocalVsmDirector.js").LocalVsmFramePlan | null;
+  localVsmOwner?: import("../vsm/LocalVsmPass.js").LocalVsmPass;
+  localVsmCamera?: Readonly<{
+    inverseViewProjection: ArrayLike<number>;
+    position: readonly [number, number, number];
+    tanHalfFovY: number;
+  }>;
   vsmFirstView: boolean;
   vsmAccumulateViews: boolean;
   finalizeVirtualTexture: boolean;

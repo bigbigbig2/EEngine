@@ -19,8 +19,10 @@
 
 export const BEND_SSS_WAVE_SIZE = 64;
 export const BEND_SSS_SAMPLE_COUNT = 60;
+export const BEND_SSS_LOCAL_SAMPLE_COUNT = 24;
 export const BEND_SSS_HARD_SHADOW_SAMPLES = 4;
 export const BEND_SSS_FADE_OUT_SAMPLES = 8;
+export const BEND_SSS_LOCAL_FADE_OUT_SAMPLES = 8;
 export const BEND_SSS_READ_COUNT = Math.floor(BEND_SSS_SAMPLE_COUNT / BEND_SSS_WAVE_SIZE) + 2; // 2
 export const BEND_SSS_MAX_DISPATCHES = 8;
 export const BEND_SSS_UNIFORM_STRIDE = 256;
@@ -44,6 +46,8 @@ export interface BendSssParameters {
   readonly bilinearSamplingOffsetMode: boolean;
   readonly useEarlyOut: boolean;
   readonly depthBounds: readonly [number, number];
+  /** Optional smooth Reverse-Z depth fade band above depthBounds[0] for local lights (0 = disabled). */
+  readonly fadeBandDepth?: number;
   readonly farDepthValue: number;
   readonly nearDepthValue: number;
   readonly debugMode?: 0 | 1 | 2 | 3; // 0=off, 1=edgeMask, 2=threadIndex, 3=waveIndex
@@ -147,9 +151,15 @@ export function buildBendSssDispatchList(
       dispatches.push(disp);
 
       let axisDelta = biasedBounds0 - biasedBounds1;
-      if (q === 1) axisDelta = biasedBounds2 + biasedBounds1;
-      if (q === 2) axisDelta = -biasedBounds0 - biasedBounds3;
-      if (q === 3) axisDelta = -biasedBounds2 + biasedBounds3;
+      if (q === 1) {
+        axisDelta = biasedBounds2 + biasedBounds1;
+      }
+      if (q === 2) {
+        axisDelta = -biasedBounds0 - biasedBounds3;
+      }
+      if (q === 3) {
+        axisDelta = -biasedBounds2 + biasedBounds3;
+      }
 
       axisDelta = Math.trunc((axisDelta + inWaveSize - 1) / inWaveSize);
 
@@ -214,16 +224,61 @@ export function buildBendSssDispatchList(
 }
 
 /**
- * Generates the Bend SSS wavefront compute shader for the negotiated storage format.
+ * Packs a contiguous half-res `r32float` depth buffer from full-res `depth32float` so up to 4
+ * Hero Local Lights sample an L2-resident (~2 MiB @ 1080p) depth field instead of striding across
+ * an 8 MiB full-res depth texture four times.
  */
-export function bendSssComputeWgsl(outputFormat: "r8unorm" | "r32float"): string {
+export function bendSssHalfDepthDownsampleWgsl(): string {
+  return /* wgsl */ `
+@group(0) @binding(0) var src_depth: texture_depth_2d;
+@group(0) @binding(1) var dst_depth: texture_storage_2d<r32float, write>;
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  let dst_dims = textureDimensions(dst_depth);
+  if (gid.x >= dst_dims.x || gid.y >= dst_dims.y) {
+    return;
+  }
+  let src_dims = vec2i(textureDimensions(src_depth));
+  let p = min(vec2i(gid.xy) * 2, src_dims - vec2i(1));
+  let d = textureLoad(src_depth, p, 0);
+  textureStore(dst_depth, vec2i(gid.xy), vec4f(d, 0.0, 0.0, 0.0));
+}
+`;
+}
+
+/**
+ * Generates the Bend SSS wavefront compute shader for the negotiated storage format.
+ * Directional Sun uses `BEND_SSS_SAMPLE_COUNT` (60) over full-res `texture_depth_2d`;
+ * Hero Local Lights use `BEND_SSS_LOCAL_SAMPLE_COUNT` (24) over contiguous half-res `r32float`
+ * (`48` full-res px reach) for tight micro-contact grounding right before Local VSM takes over.
+ */
+export function bendSssComputeWgsl(
+  outputFormat: "r8unorm" | "r32float",
+  sampleCount: number = BEND_SSS_SAMPLE_COUNT,
+  fadeOutSamples: number = BEND_SSS_FADE_OUT_SAMPLES,
+  depthSource: "depth2d" | "r32float" = "depth2d"
+): string {
+  // Align counts to multiples of 4 so the 4-lane anti-aliasing reduction compiles to branchless register ops.
+  const clampedSamples = Math.max(BEND_SSS_HARD_SHADOW_SAMPLES + 4, Math.min(BEND_SSS_WAVE_SIZE - 4, sampleCount));
+  const safeSamples = Math.floor(clampedSamples / 4) * 4;
+  const clampedFade = Math.max(4, Math.min(safeSamples - BEND_SSS_HARD_SHADOW_SAMPLES, fadeOutSamples));
+  const safeFade = Math.floor(clampedFade / 4) * 4;
+  const isFullResDepth = depthSource === "depth2d";
+  const depthBindingDecl = isFullResDepth
+    ? "@group(0) @binding(1) var depth_tex: texture_depth_2d;"
+    : "@group(0) @binding(1) var depth_tex: texture_2d<f32>;";
+  const depthLoadExpr = isFullResDepth
+    ? "textureLoad(depth_tex, p, 0)"
+    : "textureLoad(depth_tex, p, 0).x";
   return /* wgsl */ `
 const WAVE_SIZE: u32 = ${BEND_SSS_WAVE_SIZE}u;
 const WAVE_SIZE_F: f32 = ${BEND_SSS_WAVE_SIZE}.0;
-const SAMPLE_COUNT: u32 = ${BEND_SSS_SAMPLE_COUNT}u;
+const SAMPLE_COUNT: u32 = ${safeSamples}u;
 const HARD_SHADOW_SAMPLES: u32 = ${BEND_SSS_HARD_SHADOW_SAMPLES}u;
-const FADE_OUT_SAMPLES: u32 = ${BEND_SSS_FADE_OUT_SAMPLES}u;
+const FADE_OUT_SAMPLES: u32 = ${safeFade}u;
 const READ_COUNT: u32 = ${BEND_SSS_READ_COUNT}u;
+const FULL_RES_EDGE_FILTER: bool = ${isFullResDepth ? "true" : "false"};
 
 struct BendSssUniforms {
   // 0..15: LightCoordinate_Shader (x_px, y_px, z_ndc, w_sign)
@@ -232,25 +287,23 @@ struct BendSssUniforms {
   wave_and_viewport: vec4i,
   // 32..47: surface_thickness, bilinear_threshold, shadow_contrast, far_depth_value
   tuning: vec4f,
-  // 48..63: near_depth_value, depth_bounds_min, depth_bounds_max, reserved
+  // 48..63: near_depth_value, depth_bounds_min, depth_bounds_max, fade_band_depth
   depth_params: vec4f,
   // 64..79: flags_mask (bit0=ignoreEdge, bit1=precisionOffset, bit2=bilinearOffsetMode, bit3=useEarlyOut), debug_mode, 0, 0
   flags: vec4u,
 }
 
 @group(0) @binding(0) var<uniform> params: BendSssUniforms;
-@group(0) @binding(1) var depth_tex: texture_depth_2d;
+${depthBindingDecl}
 @group(0) @binding(2) var output_tex: texture_storage_2d<${outputFormat}, write>;
 
 var<workgroup> lds_depth: array<f32, ${BEND_SSS_READ_COUNT * BEND_SSS_WAVE_SIZE}>;
-var<workgroup> lds_active_atomic: atomic<u32>;
-var<workgroup> lds_active_uniform: u32;
 
 fn sample_depth_border(p: vec2i, dims: vec2i, far_depth: f32) -> f32 {
   if (p.x < 0 || p.y < 0 || p.x >= dims.x || p.y >= dims.y) {
     return far_depth;
   }
-  return textureLoad(depth_tex, p, 0);
+  return ${depthLoadExpr};
 }
 
 fn early_out_pixel(depth: f32) -> bool {
@@ -326,13 +379,11 @@ fn main(
   let ignore_edge = (params.flags.x & 1u) != 0u;
   let use_precision_offset = (params.flags.x & 2u) != 0u;
   let bilinear_offset_mode = (params.flags.x & 4u) != 0u;
-  let use_early_out = (params.flags.x & 8u) != 0u;
   let debug_mode = params.flags.y;
 
-  var sampling_depth: array<f32, ${BEND_SSS_READ_COUNT}>;
-  var shadowing_depth: array<f32, ${BEND_SSS_READ_COUNT}>;
-  var depth_thickness_scale: array<f32, ${BEND_SSS_READ_COUNT}>;
-  var sample_distance: array<f32, ${BEND_SSS_READ_COUNT}>;
+  var sampling_depth0 = far_depth;
+  var depth_thickness_scale0 = 0.0;
+  var sample_distance0 = ext.pixel_distance;
 
   var pixel_xy = ext.pixel_xy;
   let write_xy = vec2i(floor(pixel_xy));
@@ -342,80 +393,72 @@ fn main(
   let edge_skip = 1e20;
 
   for (var i = 0u; i < READ_COUNT; i = i + 1u) {
+    let dist_i = ext.pixel_distance + f32(WAVE_SIZE * i) * direction;
+    // Only lanes 0..(SAMPLE_COUNT - 1) populate the second LDS tile read by the wavefront.
+    if (i > 0u && thread_id >= SAMPLE_COUNT) {
+      lds_depth[i * WAVE_SIZE + thread_id] = 1e10;
+      pixel_xy += ext.delta_xy * direction;
+      continue;
+    }
     let read_xy_i = vec2i(floor(pixel_xy));
-    let minor_axis = select(pixel_xy.x, pixel_xy.y, ext.x_axis_major);
-    var bilinear = fract(minor_axis) - 0.5;
-    let bias = select(-1, 1, bilinear > 0.0);
-    let offset_xy = vec2i(select(bias, 0, ext.x_axis_major), select(0, bias, ext.x_axis_major));
-
     let dx = sample_depth_border(read_xy_i, dims, far_depth);
-    let dy = sample_depth_border(read_xy_i + offset_xy, dims, far_depth);
+    let thickness_scale_i = abs(far_depth - dx);
 
-    depth_thickness_scale[i] = abs(far_depth - dx);
-    let use_point_filter = abs(dx - dy) > depth_thickness_scale[i] * params.tuning.y;
+    var sample_d = dx;
+    var shadow_d = dx;
+    if (FULL_RES_EDGE_FILTER) {
+      let minor_axis = select(pixel_xy.x, pixel_xy.y, ext.x_axis_major);
+      var bilinear = fract(minor_axis) - 0.5;
+      let bias = select(-1, 1, bilinear > 0.0);
+      let offset_xy = vec2i(select(bias, 0, ext.x_axis_major), select(0, bias, ext.x_axis_major));
+      let dy = sample_depth_border(read_xy_i + offset_xy, dims, far_depth);
+      let use_point_filter = abs(dx - dy) > thickness_scale_i * params.tuning.y;
+      if (i == 0u) {
+        is_edge = use_point_filter;
+      }
+      if (bilinear_offset_mode) {
+        bilinear = select(bilinear, 0.0, use_point_filter);
+        let s = mix(dx, dy, abs(bilinear));
+        sample_d = s;
+        shadow_d = select(s, edge_skip, ignore_edge && use_point_filter);
+      } else {
+        let edge_depth = select(dx, edge_skip, ignore_edge);
+        let s_depth = dx + abs(dx - dy) * z_sign;
+        shadow_d = select(s_depth, edge_depth, use_point_filter);
+      }
+    }
 
     if (i == 0u) {
-      is_edge = use_point_filter;
+      sampling_depth0 = sample_d;
+      depth_thickness_scale0 = thickness_scale_i;
+      sample_distance0 = dist_i;
     }
 
-    if (bilinear_offset_mode) {
-      bilinear = select(bilinear, 0.0, use_point_filter);
-      let s = mix(dx, dy, abs(bilinear));
-      sampling_depth[i] = s;
-      shadowing_depth[i] = select(s, edge_skip, ignore_edge && use_point_filter);
-    } else {
-      sampling_depth[i] = dx;
-      let edge_depth = select(dx, edge_skip, ignore_edge);
-      let shadow_depth = dx + abs(dx - dy) * z_sign;
-      shadowing_depth[i] = select(shadow_depth, edge_depth, use_point_filter);
-    }
-
-    sample_distance[i] = ext.pixel_distance + f32(WAVE_SIZE * i) * direction;
-    pixel_xy += ext.delta_xy * direction;
-  }
-
-  var skip_pixel = !write_in_bounds || (debug_mode == 0u && early_out_pixel(sampling_depth[0]));
-  if (write_in_bounds && debug_mode == 0u && early_out_pixel(sampling_depth[0])) {
-    textureStore(output_tex, write_xy, vec4f(1.0, 0.0, 0.0, 1.0));
-  }
-  if (use_early_out && debug_mode == 0u) {
-    if (thread_id == 0u) {
-      atomicStore(&lds_active_atomic, 0u);
-    }
-    workgroupBarrier();
-    if (!skip_pixel) {
-      atomicOr(&lds_active_atomic, 1u);
-    }
-    workgroupBarrier();
-    if (thread_id == 0u) {
-      lds_active_uniform = atomicLoad(&lds_active_atomic);
-    }
-    if (workgroupUniformLoad(&lds_active_uniform) == 0u) {
-      return;
-    }
-  }
-
-  for (var i = 0u; i < READ_COUNT; i = i + 1u) {
-    let dist_i = sample_distance[i];
     let safe_dist_i = select(dist_i, 1e-4, abs(dist_i) < 1e-4);
-    var stored_depth = (shadowing_depth[i] - params.light_coordinate.z) / safe_dist_i;
+    var stored_depth = (shadow_d - params.light_coordinate.z) / safe_dist_i;
     if (i != 0u) {
       stored_depth = select(1e10, stored_depth, dist_i > 0.0);
     }
     lds_depth[i * WAVE_SIZE + thread_id] = stored_depth;
+    pixel_xy += ext.delta_xy * direction;
   }
 
   workgroupBarrier();
 
-  if (skip_pixel) {
+  let is_early_out = debug_mode == 0u && early_out_pixel(sampling_depth0);
+  if (!write_in_bounds) {
+    return;
+  }
+  if (is_early_out) {
+    textureStore(output_tex, write_xy, vec4f(1.0, 0.0, 0.0, 1.0));
     return;
   }
 
-  var start_depth = sampling_depth[0];
+  var start_depth = sampling_depth0;
   if (use_precision_offset) {
     start_depth = mix(start_depth, far_depth, -1.0 / 65535.0);
   }
-  let dist0 = sample_distance[0];
+  let dist0 = sample_distance0;
   let safe_dist0 = select(dist0, 1e-4, abs(dist0) < 1e-4);
   start_depth = (start_depth - params.light_coordinate.z) / safe_dist0;
 
@@ -424,29 +467,43 @@ fn main(
   var hard_shadow = 1.0;
 
   let inv_thickness = 1.0 / max(params.tuning.x, 1e-5);
-  let safe_scale0 = max(depth_thickness_scale[0], 1e-6);
+  let safe_scale0 = max(depth_thickness_scale0, 1e-6);
   let depth_scale = min(dist0 + direction, inv_thickness) * safe_dist0 / safe_scale0;
   start_depth = start_depth * depth_scale - z_sign;
 
-  // Hard shadow samples near receiver for tight contact grounding
-  for (var i = 0u; i < HARD_SHADOW_SAMPLES; i = i + 1u) {
-    let depth_delta = abs(start_depth - lds_depth[sample_index + i] * depth_scale);
-    hard_shadow = min(hard_shadow, depth_delta);
+  // Hard shadow samples near receiver for tight contact grounding (unrolled 4-tap)
+  let h0 = abs(start_depth - lds_depth[sample_index + 0u] * depth_scale);
+  let h1 = abs(start_depth - lds_depth[sample_index + 1u] * depth_scale);
+  let h2 = abs(start_depth - lds_depth[sample_index + 2u] * depth_scale);
+  let h3 = abs(start_depth - lds_depth[sample_index + 3u] * depth_scale);
+  hard_shadow = min(min(hard_shadow, min(h0, h1)), min(h2, h3));
+
+  // Main samples reduced across 4 register lanes (zero dynamic indexing)
+  for (var i = HARD_SHADOW_SAMPLES; i < SAMPLE_COUNT - FADE_OUT_SAMPLES; i = i + 4u) {
+    let base_idx = sample_index + i;
+    let d4 = vec4f(
+      lds_depth[base_idx + 0u],
+      lds_depth[base_idx + 1u],
+      lds_depth[base_idx + 2u],
+      lds_depth[base_idx + 3u]
+    );
+    shadow_value = min(shadow_value, abs(vec4f(start_depth) - d4 * depth_scale));
   }
 
-  // Main samples averaged across 4 lanes to suppress single-pixel depth aliasing
-  for (var i = HARD_SHADOW_SAMPLES; i < SAMPLE_COUNT - FADE_OUT_SAMPLES; i = i + 1u) {
-    let depth_delta = abs(start_depth - lds_depth[sample_index + i] * depth_scale);
-    let lane = i & 3u;
-    shadow_value[lane] = min(shadow_value[lane], depth_delta);
-  }
-
-  // Soft fade-out at end of ray range
-  for (var i = SAMPLE_COUNT - FADE_OUT_SAMPLES; i < SAMPLE_COUNT; i = i + 1u) {
-    let depth_delta = abs(start_depth - lds_depth[sample_index + i] * depth_scale);
-    let fade_out = f32(i + 1u - (SAMPLE_COUNT - FADE_OUT_SAMPLES)) / f32(FADE_OUT_SAMPLES + 1u) * 0.75;
-    let lane = i & 3u;
-    shadow_value[lane] = min(shadow_value[lane], depth_delta + fade_out);
+  // Soft fade-out at end of ray range (4-lane branchless)
+  let fade_step = 0.75 / f32(FADE_OUT_SAMPLES + 1u);
+  let fade_start = SAMPLE_COUNT - FADE_OUT_SAMPLES;
+  for (var i = fade_start; i < SAMPLE_COUNT; i = i + 4u) {
+    let base_idx = sample_index + i;
+    let d4 = vec4f(
+      lds_depth[base_idx + 0u],
+      lds_depth[base_idx + 1u],
+      lds_depth[base_idx + 2u],
+      lds_depth[base_idx + 3u]
+    );
+    let step_base = f32(i - fade_start);
+    let fade4 = (vec4f(1.0, 2.0, 3.0, 4.0) + step_base) * fade_step;
+    shadow_value = min(shadow_value, abs(vec4f(start_depth) - d4 * depth_scale) + fade4);
   }
 
   let contrast = params.tuning.z;
@@ -454,6 +511,14 @@ fn main(
   hard_shadow = saturate(hard_shadow * contrast + (1.0 - contrast));
 
   var result = min(hard_shadow, dot(shadow_value, vec4f(0.25)));
+  if (params.depth_params.w > 0.0) {
+    let dist_fade = smoothstep(
+      params.depth_params.y,
+      params.depth_params.y + params.depth_params.w,
+      sampling_depth0
+    );
+    result = mix(1.0, result, dist_fade);
+  }
 
   if (debug_mode == 1u) {
     result = select(0.0, 1.0, is_edge);

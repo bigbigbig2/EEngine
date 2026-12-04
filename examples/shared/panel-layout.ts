@@ -1,10 +1,11 @@
 /** Stable library navigation. A module owns its child folder, never a root. */
 export const PANEL_DIRECTORIES = [
   "场景",
-  "相机",
-  "画面输出",
   "光照与环境",
   "渲染效果",
+  "后处理与摄影机",
+  "画面输出",
+  "相机",
   "几何与可见性",
   "诊断与资源"
 ] as const;

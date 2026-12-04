@@ -26,8 +26,9 @@ import {
 import {
   createDefaultBendContactShadowSettings,
   type BendContactShadowSettings
-} from "../render/foliage/BendScreenSpaceShadowsPass.js";
+} from "../render/lighting/BendScreenSpaceShadowsPass.js";
 import { WeatherController } from "../render/environment/WeatherController.js";
+import { PostProcessState } from "../render/post/PostProcessSettings.js";
 
 function max2(e: number, t: number): number {
   return fmax(e, t);
@@ -1291,6 +1292,8 @@ export class Scene {
   wind = new FoliageWindInput();
   /** Unified high-level weather state machine (W4); opt-in by default (enabled = false). */
   readonly weather = new WeatherController(this.physical_environment, this.volumetrics, this.wind);
+  /** Unified declarative post-processing stack (L0 grading/finish, L1 bloom/flare, L2 DoF/MB, L3 local exposure). */
+  readonly postProcess = new PostProcessState();
   private _impostorSwitchPixels = 48;
   private _impostorHysteresis = 0.15;
   private _minInstancePixels = 0;

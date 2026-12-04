@@ -10,6 +10,7 @@ import {
   vsmScanBytes
 } from "./VsmPageState.js";
 import { VSM_BORDER, VSM_MAX_CLIP_LEVELS, VSM_PAGE_SIZE, VSM_PROJECTION_CONSTANT_BYTES } from "../../gpu/GpuVsmProjectionAbi.js";
+import { localVsmSlotQuota } from "../../gpu/GpuLocalVsmAbi.js";
 
 export { VSM_BORDER, VSM_PAGE_SIZE } from "../../gpu/GpuVsmProjectionAbi.js";
 
@@ -26,6 +27,8 @@ export interface VsmCapabilities {
   readonly atlasDimension: number;
   readonly atlasPagesPerAxis: number;
   readonly residentSlots: number;
+  readonly localReservedSlots: number;
+  readonly sunSlotsWhenLocalActive: number;
   readonly demandCapacity: number;
   readonly pageTableBytes: number;
   readonly metaTableBytes: number;
@@ -86,6 +89,8 @@ function makeCapabilities(
 ): VsmCapabilities {
   const atlasPagesPerAxis = Math.floor(atlasDimension / (VSM_PAGE_SIZE + VSM_BORDER * 2));
   const residentSlots = atlasPagesPerAxis * atlasPagesPerAxis;
+  const localReservedSlots = localVsmSlotQuota(residentSlots);
+  const sunSlotsWhenLocalActive = Math.max(0, residentSlots - localReservedSlots);
   const virtualEntryCount = clipLevels * vsmEntriesPerClipLevel(VSM_VIRTUAL_PAGES_PER_AXIS);
   const pageTableBytes = virtualEntryCount * VSM_PAGE_ENTRY_WORDS * 4;
   const metaTableBytes = Math.max(256, residentSlots * 32);
@@ -111,6 +116,8 @@ function makeCapabilities(
     atlasDimension,
     atlasPagesPerAxis,
     residentSlots,
+    localReservedSlots,
+    sunSlotsWhenLocalActive,
     demandCapacity,
     pageTableBytes,
     metaTableBytes,

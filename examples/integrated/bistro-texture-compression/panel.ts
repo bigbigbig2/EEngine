@@ -6,6 +6,91 @@ export const PANEL = {
   title: "Bistro Exterior",
   sections: diagnosticChoices([
     {
+      title: "场景 / 导演台",
+      expanded: true,
+      controls: [
+        {
+          key: "bistro-lighting",
+          label: "电影级动态预设",
+          kind: "select",
+          choices: [
+            { value: "golden-afternoon", label: "✨ 黄金斜阳 · 巴黎午后" },
+            { value: "twilight-magic", label: "🌆 蓝调时刻 · 华灯初上" },
+            { value: "wet-night", label: "🌧️ 雨夜巴黎 · 光追级镜面" },
+            { value: "storm-cinema", label: "⛈️ 雷暴夜街 · 电影大片" },
+            { value: "winter-snow", label: "❄️ 冬夜初雪 · 温暖酒馆" }
+          ],
+          value: "golden-afternoon"
+        },
+        {
+          key: "bistro-viewpoint",
+          label: "精选观景机位",
+          kind: "select",
+          choices: [
+            { value: "front", label: "1 · 经典转角 Vespa 主视角" },
+            { value: "vespa-close", label: "2 · Vespa 近景特写（景深 / 漆面）" },
+            { value: "puddle-low", label: "3 · 低机位湿滑石板（倒影 / SSSR）" },
+            { value: "alley-depth", label: "4 · 右侧街巷纵深（体积光 / 街灯）" }
+          ],
+          value: "front"
+        },
+        {
+          key: "bistro-quality",
+          label: "画质档位",
+          kind: "select",
+          choices: [
+            { value: "ultra", label: "旗舰光追级 (1.0× · Quality GI · Full SSSR)" },
+            { value: "balanced", label: "流畅均衡 (0.75× FSR3 · Balanced)" }
+          ],
+          value: "balanced"
+        },
+        { key: "quick-time", label: "时间 (0–24h)", kind: "number", min: 0, max: 23.95, step: 0.05, value: 16.6 },
+        { key: "quick-daycycle", label: "自动昼夜流转", kind: "boolean", value: false },
+        { key: "quick-clouds", label: "动态体积云", kind: "boolean", value: true },
+        { key: "quick-volumetric-fog", label: "3D 体积雾光束", kind: "boolean", value: true },
+        { key: "quick-wetness", label: "雨后湿滑反光", kind: "boolean", value: true },
+        { key: "quick-dof", label: "物理浅景深 (DoF)", kind: "boolean", value: false }
+      ]
+    },
+    {
+      title: "光照与环境 / 街灯局部光与 VSM 阴影",
+      expanded: false,
+      controls: [
+        {
+          key: "street-light-mode",
+          label: "街灯开关策略",
+          kind: "select",
+          choices: [
+            { value: "auto", label: "自动随昼夜点亮" },
+            { value: "on", label: "常开 (On)" },
+            { value: "off", label: "常关 (Off)" }
+          ],
+          value: "auto"
+        },
+        { key: "local-shadows", label: "局部光 VSM 阴影", kind: "boolean", value: true },
+        {
+          key: "local-shadow-filter",
+          label: "局部阴影滤波",
+          kind: "select",
+          choices: [
+            { value: "soft-pcss", label: "物理 PCSS 软阴影" },
+            { value: "stable-pcf", label: "稳定 PCF" },
+            { value: "point", label: "硬阴影 (Point)" }
+          ],
+          value: "soft-pcss"
+        },
+        {
+          key: "local-shadow-bias",
+          label: "法线偏移 (texel)",
+          kind: "number",
+          min: 0.25,
+          max: 4.0,
+          step: 0.05,
+          value: 1.35
+        }
+      ]
+    },
+    {
       title: "Scene",
       expanded: false,
       controls: [
@@ -16,7 +101,7 @@ export const PANEL = {
         control("export")
       ]
     },
-    { title: "Display", expanded: true, controls: [control("debug-view")] },
+    { title: "Display", expanded: false, controls: [control("debug-view")] },
     {
       title: "VSM",
       expanded: false,
@@ -77,7 +162,6 @@ export const PANEL = {
         control("view-screen-space-reflection-reprojection-reason")
       ]
     },
-    { title: "Bloom", expanded: false, controls: [control("bloom")] },
     {
       title: "FSR3",
       expanded: false,
@@ -87,22 +171,6 @@ export const PANEL = {
       title: "Geometry / visibility",
       expanded: false,
       controls: [control("hzb"), control("sse")]
-    },
-    {
-      title: "Sun / sky",
-      expanded: false,
-      controls: [
-        control("sun-calendar"),
-        // Bistro default: day 100 (early April), 13:00, 35° N, 0° E.
-        control("sun-day", { value: 100 }),
-        control("sun-time", { value: 13 }),
-        control("sun-latitude", { value: 35 }),
-        control("sun-longitude", { value: 0 }),
-        control("sun"),
-        control("sky"),
-        control("lighting-contribution"),
-        control("aerial-perspective")
-      ]
     },
     {
       title: "GI",

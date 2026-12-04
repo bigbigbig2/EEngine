@@ -73,7 +73,16 @@ import { localLightPublication, type LocalLightWorkFrame } from "../lighting/Loc
 import { EnvironmentResolvePass } from "../passes/EnvironmentResolvePass.js";
 import { OctahedralImpostorPass } from "../foliage/OctahedralImpostorPass.js";
 import { GroundCoverPass } from "../foliage/GroundCoverPass.js";
-import { BendScreenSpaceShadowsPass } from "../foliage/BendScreenSpaceShadowsPass.js";
+import {
+  BendScreenSpaceShadowsPass,
+  selectHeroContactShadowLights,
+  type HeroContactShadowLightCandidate,
+  type SelectedHeroContactLight
+} from "../lighting/BendScreenSpaceShadowsPass.js";
+import { LocalExposurePass } from "../post/LocalExposurePass.js";
+import { DiaphragmDofPass } from "../post/DiaphragmDofPass.js";
+import { MotionBlurPass } from "../post/MotionBlurPass.js";
+import { FINAL_PIXEL_CONTACT_SHADOW_UNUSED } from "../../gpu/FinalPixelAbi.js";
 import type { DirectionalLight } from "../../light/DirectionalLight.js";
 import {
   bakeOctahedralImpostor,
@@ -160,6 +169,10 @@ import { buildVsmDirectionalFrameConstants, VsmReceiverDemandPass } from "../vsm
 import { VSM_DEFAULT_SETTINGS, resolveVsmSettings, type VsmSettings } from "../vsm/VsmSettings.js";
 import { VsmAllocatePagesPass } from "../vsm/VsmAllocatePagesPass.js";
 import { VsmAtlasRasterPass } from "../vsm/VsmAtlasRasterPass.js";
+import { LocalVsmDirector, type LocalVsmFramePlan } from "../vsm/LocalVsmDirector.js";
+import { LocalVsmPass } from "../vsm/LocalVsmPass.js";
+import { LOCAL_VSM_BORDER, LOCAL_VSM_SLOT_STRIDE } from "../../gpu/GpuLocalVsmAbi.js";
+import { VSM_FILTER_NOISE_PHASES } from "../../gpu/GpuVsmFilterAbi.js";
 import { vsmSamplingDescriptorCount } from "../vsm/VsmSamplingPublicationPass.js";
 import { VsmInvalidationPass } from "../vsm/VsmInvalidationPass.js";
 import { STREAMING_CAMERA_WORDS, STREAMING_CUT_TRANSLATION, STREAMING_CUT_ROTATION, STREAMING_CUT_PROJECTION, streamingCameraState, STARTUP_STAGING_BUDGET_MS, MOVING_STAGING_BUDGET_MS, STABLE_STAGING_BUDGET_MS, STREAMING_PUBLICATION_MODELS, createPackedHierarchyView, packedPreviousHzb } from "./StreamingCamera.js";
@@ -189,6 +202,7 @@ export interface ViewObservation {
   readonly environmentRevision: number;
   readonly sourceRevision: number;
   readonly weatherRevision: number;
+  readonly postProcessRevision: number;
   readonly sources: readonly (readonly [object, number, number])[];
 }
 export interface ViewFrameBatch {
@@ -352,7 +366,7 @@ export class Renderer {
     const precipOcclusionEnabled = !bootstrap && precipFlags.occlusionEnabled;
     const precipEnabled = !bootstrap && precipFlags.precipitationEnabled;
     const lightningBoltPrepare = !bootstrap && precipFlags.lightningBoltPrepare;
-    const key = `cloudgrid-${cloudsSnapshot.quality}/${cloudsSnapshot.viewDivisor ?? CLOUD_VIEW_DIVISOR_DEFAULT}/${cloudsSnapshot.viewPhaseStride ?? "auto"}/${cloudsEnabled}/${fogEnabled}/${lightShaftsEnabled}/${precipOcclusionEnabled}/${precipEnabled}/${lightningBoltPrepare}/${scene.volumetrics.heightFog.shadows}/${scene.volumetrics.heightFog.localLighting}/${scene.physical_environment.source}/${native.hasTransparency}/${this.weatherDiagnosticsEnabled()}/${world.identity}/${nativeProfile}/${state.format}/${state.width}x${state.height}/${lit}/${shadow}/${this._vsmSettings.dirtyPageBudget}/${aoEnabled ? `${ao.mode}` : "off"}/${policy}/${this.bloom_enabled}/${debug}/${reflectionEnabled}/gi-${globalIllumination}/${compact}/${this.packed_visibility_hzb_enabled}/${this.packed_visibility_current_hzb_late_recheck_enabled}/${Boolean(scene.lights.environment)}/native/${lightRecords}/${localLightRecords}/visibility-${visibilityDiagnostics}`;
+    const key = `cloudgrid-${cloudsSnapshot.quality}/${cloudsSnapshot.viewDivisor ?? CLOUD_VIEW_DIVISOR_DEFAULT}/${cloudsSnapshot.viewPhaseStride ?? "auto"}/${cloudsEnabled}/${fogEnabled}/${lightShaftsEnabled}/${precipOcclusionEnabled}/${precipEnabled}/${lightningBoltPrepare}/${scene.volumetrics.heightFog.shadows}/${scene.volumetrics.heightFog.localLighting}/${scene.physical_environment.source}/${native.hasTransparency}/${this.weatherDiagnosticsEnabled()}/${world.identity}/${nativeProfile}/${state.format}/${state.width}x${state.height}/${lit}/${shadow}/${this._vsmSettings.dirtyPageBudget}/${aoEnabled ? `${ao.mode}` : "off"}/${policy}/${this.bloom_enabled}/${scene.postProcess.localExposure.enabled}/${scene.postProcess.depthOfField.enabled}/${scene.postProcess.motionBlur.enabled}/${debug}/${reflectionEnabled}/gi-${globalIllumination}/${compact}/${this.packed_visibility_hzb_enabled}/${this.packed_visibility_current_hzb_late_recheck_enabled}/${Boolean(scene.lights.environment)}/native/${lightRecords}/${localLightRecords}/visibility-${visibilityDiagnostics}`;
     const profileKey = `${bootstrap}/${runtime.hierarchyMaxDepth}/${key}`;
     let readiness = this.scenePipelineReadiness.get(state);
     if (!readiness) {
@@ -440,6 +454,15 @@ export class Renderer {
       if (this.bloom_enabled) {
         jobs.push(this._bloom.preparePipelines());
       }
+      if (scene.postProcess.localExposure.enabled) {
+        jobs.push(this._localExposure.preparePipelines());
+      }
+      if (scene.postProcess.depthOfField.enabled) {
+        jobs.push(this._depthOfField.preparePipelines());
+      }
+      if (scene.postProcess.motionBlur.enabled) {
+        jobs.push(this._motionBlur.preparePipelines());
+      }
       jobs.push(
         this._environmentResolve.preparePipelines({
           physical: world.physical !== null,
@@ -510,7 +533,8 @@ export class Renderer {
           }),
           this._vsmAllocatePages.preparePipelines(),
           this._vsmAtlasRaster.preparePipelines(),
-          this._vsmInvalidation.preparePipelines()
+          this._vsmInvalidation.preparePipelines(),
+          this._localVsmPass.preparePipelines()
         );
       }
       if (isSssrDebug(debug)) {
@@ -631,7 +655,8 @@ export class Renderer {
   private _authoredBackgroundBlur = 0;
   private presentationExposure = 1;
   private defaultFixedExposure: number | undefined;
-  private _displayToneMapping: "engine" | "neutral" | "aces" | "reinhard" = "engine";
+  private _displayToneMapping: import("../post/PostProcessSettings.js").ToneMappingMode = "engine";
+  private _displayToneMappingExplicit = false;
   private _present!: SurfacePresentPass;
   private _sssrDebug!: SssrDebug;
   private _screenSpaceReflectionsSettings = SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS;
@@ -643,6 +668,11 @@ export class Renderer {
   private _physicalClearSkyProbeVerticalStepMeters =
     DEFAULT_CLEAR_SKY_PROBE_VERTICAL_STEP_METERS;
   private _bloom!: BloomPass;
+  private _localExposure!: LocalExposurePass;
+  private _depthOfField!: DiaphragmDofPass;
+  private _motionBlur!: MotionBlurPass;
+  private _lastPostProcessTimestampMs = 0;
+  private _lastPostProcessFps = 60;
   private _renderDebugViewPass!: RenderDebugViewPass;
   private _instrumentation: RendererInstrumentation;
   private readonly diagnosticContext = {
@@ -1162,8 +1192,10 @@ export class Renderer {
         candidate.commit(command, retirement);
         if (previous) {
           this._visibilityFeature.publicationChanged(previous, command);
-          if (previous.nativeMaterials !== staged.nativeMaterials)
+          if (previous.nativeMaterials !== staged.nativeMaterials) {
             this._vsmAtlasRaster?.release(previous, command);
+          }
+          this._localVsmPass?.releaseForRuntime(previous, command);
         }
         if (!frameOwned) command.finish();
         else
@@ -1515,6 +1547,9 @@ export class Renderer {
   private _vsmAllocatePages!: VsmAllocatePagesPass;
   private _vsmAtlasRaster!: VsmAtlasRasterPass;
   private _vsmInvalidation!: VsmInvalidationPass;
+  private readonly _localVsmDirector = new LocalVsmDirector();
+  private _localVsmPass!: LocalVsmPass;
+  private _lastLocalVsmPlan: LocalVsmFramePlan | null = null;
 
   private _vsmSettings: Readonly<VsmSettings> = VSM_DEFAULT_SETTINGS;
   private _shadowVisibilityEnabled = true;
@@ -1750,6 +1785,27 @@ export class Renderer {
   get vsmSettings(): Readonly<VsmSettings> {
     return this._vsmSettings;
   }
+
+  /** Live Local Light VSM stats (resident buffer bytes, active light/face counts, GPU diagnostics buffer). */
+  get localVsmStats(): Readonly<{
+    active: boolean;
+    lightCount: number;
+    faceCount: number;
+    allocatedBytes: number;
+    diagnosticsBuffer: GPUBuffer | null;
+  }> {
+    const plan = this._lastLocalVsmPlan;
+    const allocatedBytes = this._localVsmPass?.resources.allocatedBytes ?? 0;
+    const diagnosticsBuffer =
+      this._localVsmPass?.resources.isAllocated ? this._localVsmPass.resources.getBuffer("diagnostics") : null;
+    return {
+      active: Boolean(plan?.active),
+      lightCount: plan?.lightCount ?? 0,
+      faceCount: plan?.faceCount ?? 0,
+      allocatedBytes,
+      diagnosticsBuffer
+    };
+  }
   /** Applies atomically on the next frame; no submit, readback or resource resize. */
   setVsmSettings(patch: Partial<VsmSettings>): void {
     const next = resolveVsmSettings(this._vsmSettings, patch);
@@ -1915,8 +1971,9 @@ export class Renderer {
     this._authoredBackgroundExposure = exposure;
     this._authoredBackgroundBlur = blur;
   }
-  setToneMapping(mode: "engine" | "neutral" | "aces" | "reinhard"): void {
+  setToneMapping(mode: import("../post/PostProcessSettings.js").ToneMappingMode): void {
     this._displayToneMapping = mode;
+    this._displayToneMappingExplicit = true;
     for (const present of this.presents.values()) {
       present.setToneMapping(mode);
     }
@@ -2122,7 +2179,8 @@ export class Renderer {
             this._vsmReceiverDemand.preparePipelines(vsmPreparation),
             this._vsmAllocatePages.preparePipelines(),
             this._vsmAtlasRaster.preparePipelines(),
-            this._vsmInvalidation.preparePipelines()
+            this._vsmInvalidation.preparePipelines(),
+            this._localVsmPass.preparePipelines()
           ]
         : [])
     ]);
@@ -2281,6 +2339,7 @@ export class Renderer {
         try {
           this._visibilityFeature.release(runtime, command);
           this._vsmAtlasRaster?.release(runtime, command);
+          this._localVsmPass?.releaseForRuntime(runtime, command);
           this._graphics.render_world.release(scene, command);
           this._views.releaseScene(scene, command);
           this._environments.release(scene, command);
@@ -2384,7 +2443,7 @@ export class Renderer {
       maxStorageBufferBindingSize: Number(adapter.limits.maxStorageBufferBindingSize),
       maxBufferSize: Number(adapter.limits.maxBufferSize),
       maxStorageTexturesPerShaderStage: Number(adapter.limits.maxStorageTexturesPerShaderStage),
-      maxSampledTexturesPerShaderStage: Math.min(19, Number(adapter.limits.maxSampledTexturesPerShaderStage)),
+      maxSampledTexturesPerShaderStage: Math.min(20, Number(adapter.limits.maxSampledTexturesPerShaderStage)),
       ...(config.requiredLimits?.maxColorAttachmentBytesPerSample === undefined
         ? {}
         : {
@@ -2500,6 +2559,7 @@ export class Renderer {
       this._vsmAllocatePages = new VsmAllocatePagesPass(device);
       this._vsmAtlasRaster = new VsmAtlasRasterPass(this._graphics);
       this._vsmInvalidation = new VsmInvalidationPass(device);
+      this._localVsmPass = new LocalVsmPass(this._graphics);
     }
     this._frameCoordinator = new FrameCoordinator(this._graphics);
     this._frameCoordinator.onFrameAvailable.add(() => this.frameAvailable.send0());
@@ -2552,6 +2612,9 @@ export class Renderer {
     this._sssrDebug = new SssrDebug(device);
     this._bloom = new BloomPass(device);
     this._bloom.setLensFlare(this._lensFlareSettings);
+    this._localExposure = new LocalExposurePass(device);
+    this._depthOfField = new DiaphragmDofPass(device);
+    this._motionBlur = new MotionBlurPass(device);
     this._renderDebugViewPass = new RenderDebugViewPass(this._graphics);
 
     // The pinned Takram LUT profile is device-local and recorded into the
@@ -2749,7 +2812,10 @@ export class Renderer {
       transparency: state.transparency,
       sssrDebug: this._sssrDebug,
       radiometry: state.exposure,
+      depthOfField: this._depthOfField,
+      motionBlur: this._motionBlur,
       bloom: this._bloom,
+      localExposure: this._localExposure,
       debug: this._renderDebugViewPass,
       xeGtaoPreparation: this._xeGtaoPreparation,
       xeGtaoMain: this._xeGtaoMain,
@@ -3182,6 +3248,7 @@ export class Renderer {
       environmentRevision: view.scene.physical_environment.revision,
       sourceRevision: view.scene.renderSourceRevision,
       weatherRevision: view.scene.physical_environment.weather.snapshot().revision,
+      postProcessRevision: view.scene.postProcess.revision,
       sources: view.scene.sources.map((source) => [source, source.generation, source.revision] as const)
     };
   }
@@ -3305,6 +3372,7 @@ export class Renderer {
         o.scene.lights.version === o.lightRevision &&
         o.scene.physical_environment.revision === o.environmentRevision &&
         o.scene.physical_environment.weather.snapshot().revision === o.weatherRevision &&
+        o.scene.postProcess.revision === o.postProcessRevision &&
         !o.scene.disposed &&
         o.sourceRevision === o.scene.renderSourceRevision
       );
@@ -3927,11 +3995,43 @@ export class Renderer {
       const environment = this._environments.obtain(scene);
       const { activeSets, textureBankMask } = this.obtainShadingFacts(runtime);
       const hasLit = runtime.nativeMaterials!.hasLit;
+      let localVsmPlan: LocalVsmFramePlan | null = null;
+      let localVsmShadowIdsChanged = false;
+      if (firstWorldView) {
+        const localVsmAllowed =
+          !bootstrapShading &&
+          hasLit &&
+          this._vsmSettings.localShadowsEnabled &&
+          world.vsm !== null &&
+          world.vsm.profile !== "shadow-disabled" &&
+          world.vsm.capabilities.localReservedSlots > 0;
+        const localVsmPrepared = this._localVsmDirector.prepare(
+          scene.lights,
+          [camera.worldMatrix[12]!, camera.worldMatrix[13]!, camera.worldMatrix[14]!],
+          world.casterRevision >>> 0,
+          {
+            enabled: localVsmAllowed,
+            filterMode: this._vsmSettings.localShadowFilterMode,
+            normalBias: this._vsmSettings.localShadowNormalBias
+          }
+        );
+        localVsmPlan = localVsmPrepared.plan;
+        localVsmShadowIdsChanged = localVsmPrepared.shadowIdsChanged;
+        this._lastLocalVsmPlan = localVsmPlan;
+        if (world.vsm !== null) {
+          world.vsm.setLocalShadowActive(localVsmPlan.active);
+        }
+        if (!localVsmPlan.active && this._localVsmPass?.resources.isAllocated) {
+          this._localVsmPass.releaseForIdle(command);
+        }
+      } else {
+        localVsmPlan = this._lastLocalVsmPlan;
+      }
       if (
         (!bootstrapShading && (hasLit || scene.volumetrics.enabled || scene.physical_environment.source === "authored")) &&
         firstWorldView
       ) {
-        environment.lights.update(command, false, environmentSource === "authored");
+        environment.lights.update(command, localVsmShadowIdsChanged, environmentSource === "authored");
       }
       if (scenePrepare) command.diagnostics!.endCpu(scenePrepare);
       viewPrepare = command.diagnostics?.beginCpu(11);
@@ -4378,6 +4478,69 @@ export class Renderer {
       };
       let finalPixelLighting:
         import("../lighting/FinalPixelLightingPublication.js").FinalPixelLightingFrame | null = null;
+      let heroContactLights: readonly SelectedHeroContactLight[] = [];
+      let localContactTuples: readonly [number, number, number, number] = [
+        FINAL_PIXEL_CONTACT_SHADOW_UNUSED,
+        FINAL_PIXEL_CONTACT_SHADOW_UNUSED,
+        FINAL_PIXEL_CONTACT_SHADOW_UNUSED,
+        FINAL_PIXEL_CONTACT_SHADOW_UNUSED
+      ];
+      if (!bootstrapShading && hasLit) {
+        const cs = scene.contactShadows;
+        const gcActive =
+          scene.groundCoverSurface !== null && scene.groundCoverLayers.some((l) => l.enabled);
+        const localContactWanted =
+          (cs.enabled === true || (cs.enabled === "auto" && gcActive)) && cs.maxLocalLights > 0;
+        if (localContactWanted) {
+          const candidates: HeroContactShadowLightCandidate[] = [];
+          let pointSlot = 0;
+          let spotSlot = 0;
+          for (const light of scene.lights.elements) {
+            const asPoint = light as import("../../light/PointLight.js").PointLight;
+            const asSpot = light as import("../../light/SpotLight.js").SpotLight;
+            if (asPoint.isPointLight) {
+              const slot = pointSlot++;
+              if (light.intensity > 0) {
+                candidates.push({
+                  tuple: slot >>> 0,
+                  position: [light.worldMatrix[12]!, light.worldMatrix[13]!, light.worldMatrix[14]!],
+                  intensity: light.intensity,
+                  distance: asPoint.distance,
+                  castsShadow: Boolean(light.casts_shadow)
+                });
+              }
+            } else if (asSpot.isSpotLight) {
+              const slot = spotSlot++;
+              if (light.intensity > 0) {
+                candidates.push({
+                  tuple: ((1 << 24) | slot) >>> 0,
+                  position: [light.worldMatrix[12]!, light.worldMatrix[13]!, light.worldMatrix[14]!],
+                  intensity: light.intensity,
+                  distance: asSpot.distance,
+                  castsShadow: Boolean(light.casts_shadow)
+                });
+              }
+            }
+          }
+          heroContactLights = selectHeroContactShadowLights(
+            candidates,
+            [camera.worldMatrix[12]!, camera.worldMatrix[13]!, camera.worldMatrix[14]!],
+            cs.maxLocalLights,
+            cs.localMaxDistance
+          );
+          if (heroContactLights.length > 0) {
+            localContactTuples = [
+              heroContactLights[0]?.tuple ?? FINAL_PIXEL_CONTACT_SHADOW_UNUSED,
+              heroContactLights[1]?.tuple ?? FINAL_PIXEL_CONTACT_SHADOW_UNUSED,
+              heroContactLights[2]?.tuple ?? FINAL_PIXEL_CONTACT_SHADOW_UNUSED,
+              heroContactLights[3]?.tuple ?? FINAL_PIXEL_CONTACT_SHADOW_UNUSED
+            ];
+          }
+        }
+      }
+      if (heroContactLights.length === 0) {
+        this._bendSssPass.releaseLocalResources();
+      }
       if ((!bootstrapShading && hasLit) || scene.volumetrics.enabled) {
         const publication = localLightPublication(environment.lights);
         const lookupCount =
@@ -4388,7 +4551,25 @@ export class Renderer {
               world.vsm!.capabilities.clipLevels
             )
           : 1;
-        finalPixelLighting = state.lighting.prepare(lookupCount, descriptorCount, command, undefined);
+        const localShadowSegment =
+          localVsmPlan?.active && world.vsm?.atlasDepth
+            ? {
+                lightCount: localVsmPlan.lightCount,
+                faceCount: localVsmPlan.faceCount,
+                atlasDimension: world.vsm.capabilities.atlasDimension,
+                slotStride: LOCAL_VSM_SLOT_STRIDE,
+                border: LOCAL_VSM_BORDER,
+                temporalPhase: temporalPolicy !== "bypass" ? frameIndex % VSM_FILTER_NOISE_PHASES : 0
+              }
+            : undefined;
+        finalPixelLighting = state.lighting.prepare(
+          lookupCount,
+          descriptorCount,
+          command,
+          undefined,
+          localShadowSegment,
+          localContactTuples
+        );
         localLightWork = state.localLights.prepare({
           publication,
           lookupTarget: {
@@ -4514,6 +4695,39 @@ export class Renderer {
         : null;
       batch.aborts.push(() => state.lightningBolt.abort());
       const frameEnvironment = environmentView;
+      const scenePost = scene.postProcess.snapshot;
+      const nowPostMs = performance.now();
+      if (this._lastPostProcessTimestampMs > 0) {
+        const dtSec = (nowPostMs - this._lastPostProcessTimestampMs) * 0.001;
+        if (dtSec > 0.001 && dtSec < 0.25) {
+          this._lastPostProcessFps = Math.max(15, Math.min(240, 1 / dtSec));
+        }
+      }
+      this._lastPostProcessTimestampMs = nowPostMs;
+      const effectiveBloomEnabled = this.bloom_enabled && scenePost.bloom.enabled;
+      const effectiveLensFlareEnabled =
+        effectiveBloomEnabled && (this.lens_flare_enabled || scenePost.lensFlare.enabled);
+      const effectiveToneMapping =
+        scene.postProcess.revision > 1
+          ? scenePost.colorGrading.toneMapping
+          : this._displayToneMappingExplicit
+            ? this._displayToneMapping
+            : scenePost.colorGrading.toneMapping;
+      const effectivePostProcess =
+        effectiveToneMapping === scenePost.colorGrading.toneMapping &&
+        (!this.lens_flare_enabled || scenePost.lensFlare.enabled)
+          ? scenePost
+          : Object.freeze({
+              ...scenePost,
+              colorGrading: Object.freeze({
+                ...scenePost.colorGrading,
+                toneMapping: effectiveToneMapping
+              }),
+              lensFlare:
+                this.lens_flare_enabled && !scenePost.lensFlare.enabled
+                  ? this._lensFlareSettings
+                  : scenePost.lensFlare
+            });
       const graphBindings: SceneFrameBindings = {
         kind: "scene",
         diagnosticsCounterBuffer: this._instrumentation.counterBuffer ?? runtime.counterSink,
@@ -4554,7 +4768,12 @@ export class Renderer {
           blur: this._authoredBackgroundBlur,
           timeSeconds: scene.physical_environment.timeSeconds
         }),
-        displayToneMapping: this._displayToneMapping,
+        displayToneMapping: effectiveToneMapping,
+        postProcess: effectivePostProcess,
+        postProcessFrameIndex: this._frame_count,
+        postProcessActualFps: this._lastPostProcessFps,
+        displayExposure: this.presentationExposure,
+        heroContactLights,
         lightingEnvironmentRevision:
           environmentSource === "authored"
             ? (environment.lights.authoredIbl.publicationRevision | 0x80000000) >>> 0
@@ -4588,6 +4807,13 @@ export class Renderer {
               },
         vsmGeneration,
         vsmWpo,
+        localVsm: localVsmPlan,
+        localVsmOwner: this._localVsmPass,
+        localVsmCamera: {
+          inverseViewProjection: view.gpu_camera_state.view_projection_matrix_inverse,
+          position: [camera.worldMatrix[12]!, camera.worldMatrix[13]!, camera.worldMatrix[14]!],
+          tanHalfFovY: Math.tan(camera.fovRadians * 0.5)
+        },
         finalizeVirtualTexture: this.isLastVirtualTextureView(observation, batch),
         vsmFirstView: firstWorldView,
         vsmAccumulateViews: family.length > 1
@@ -4639,6 +4865,7 @@ export class Renderer {
           if (world.physical !== null) return true;
           return scene.lights.elements.some((l) => (l as DirectionalLight).isDirectionalLight === true);
         })(),
+        hasLocalBendSss: heroContactLights.length > 0,
         ...(giFrame === null ? {} : { globalIllumination: giFrame.owner.profile }),
         reflectionProfile,
         reflectionResolution: reflectionSettings.reflectionResolution,
@@ -4651,6 +4878,7 @@ export class Renderer {
             ? ambientOcclusion.mode
             : "off",
         shadowProfile: vsmEnabled ? world.vsm!.profile : hasLit ? "shadow-disabled" : "off",
+        localShadows: Boolean(localVsmPlan?.active && world.vsm?.atlasDepth),
         physicalEnvironment: world.physical !== null,
         clouds: cloudsEnabled,
         fog: fogEnabled,
@@ -4660,8 +4888,11 @@ export class Renderer {
         lightningBolt: lightningBoltEnabled,
         environmentSource,
         fsr3Enabled: this.fsr3_enabled && descriptor.options.temporal !== false,
-        bloomEnabled: this.bloom_enabled,
-        lensFlareEnabled: this.bloom_enabled && this.lens_flare_enabled,
+        bloomEnabled: effectiveBloomEnabled,
+        lensFlareEnabled: effectiveLensFlareEnabled,
+        localExposureEnabled: effectivePostProcess.localExposure.enabled,
+        depthOfFieldEnabled: effectivePostProcess.depthOfField.enabled,
+        motionBlurEnabled: effectivePostProcess.motionBlur.enabled,
         debugView: this._render_debug_view
       });
       assertFrameProgramBindings(program, graphBindings);
@@ -5250,6 +5481,9 @@ export class Renderer {
     this._bendSssPass?.destroy();
     this._sssrDebug?.releaseBindings();
     this._bloom?.destroy();
+    this._localExposure?.destroy();
+    this._depthOfField?.destroy();
+    this._motionBlur?.destroy();
     this._renderDebugViewPass?.destroy();
     this._vsm?.destroy();
     this._vsm = null;
@@ -5258,6 +5492,7 @@ export class Renderer {
     this._vsmReceiverDemand?.destroy();
     this._vsmAllocatePages?.destroy();
     this._vsmAtlasRaster?.destroy();
+    this._localVsmPass?.destroy();
     this._views?.destroy();
     this._environments?.destroy();
     this._environmentRuntime?.destroy();

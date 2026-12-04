@@ -1,6 +1,8 @@
 import { ExampleLoadingScreen } from "../../shared/loading-screen.ts";
 import { allowPanelFrame } from "../../shared/panel-frame-control.ts";
 import { mountLibraryPanel } from "../../shared/panel-runtime.ts";
+import type { PostProcessPanelController } from "../../shared/post-process-controls.ts";
+import type { WeatherPanelController } from "../../shared/weather-controls.ts";
 import { observeRendererControls } from "../../shared/renderer-control-observation.ts";
 import { PANEL } from "./panel.ts";
 import { ExampleControls } from "../../shared/example-controls.ts";
@@ -26,11 +28,14 @@ import {
   type ModelInstance,
   FirstPersonControls,
   PerspectiveCamera,
+  PointLight,
+  SpotLight,
   Renderer,
   RenderDebugView,
   type RenderDebugViewName,
   type ExposureDiagnostics,
   type PhysicalLightingDiagnostic,
+  type WeatherPresetId,
   Scene
 } from "../../../engine/src/index.ts";
 import { globalIlluminationSettings } from "../../../engine/src/render/gi/GlobalIlluminationSettings.ts";
@@ -45,12 +50,7 @@ import { setupSssrControls } from "../../shared/sssr-controls.ts";
 import { SSSR_KITCHEN_PRESET } from "../../shared/sssr-preset.ts";
 import { AO_DEMO_PRESET } from "../../shared/ao-preset.ts";
 import { demoExposureFromQuery, setupExposureControls } from "../../shared/auto-exposure.ts";
-import {
-  calendarSunDirection,
-  formatSunDay,
-  formatSunTime,
-  SUN_CALENDAR_YEAR
-} from "../../shared/sun-calendar.ts";
+import { SUN_CALENDAR_YEAR } from "../../shared/sun-calendar.ts";
 
 const loader = new ExampleLoadingScreen({
   name: document.title,
@@ -429,10 +429,29 @@ function snapshot() {
       view: renderer?.render_debug_view ?? "none",
       vsm: renderer?.shadowVisibilityEnabled ?? false,
       vsmSettings: renderer?.vsmSettings ?? null,
+      localVsm: renderer
+        ? {
+            active: renderer.localVsmStats.active,
+            lightCount: renderer.localVsmStats.lightCount,
+            faceCount: renderer.localVsmStats.faceCount,
+            allocatedBytes: renderer.localVsmStats.allocatedBytes
+          }
+        : null,
       gtao: renderer?.ambientOcclusionSettings.enabled ?? false,
       ambientOcclusionSettings: renderer?.ambientOcclusionSettings ?? null,
       fsr3: renderer?.fsr3_enabled ?? false,
       bloom: renderer?.bloom_enabled ?? false,
+      postProcess: {
+        toneMapping: scene.postProcess.colorGrading.toneMapping,
+        bloomMode: scene.postProcess.bloom.mode,
+        bloomIntensity: scene.postProcess.bloom.intensity,
+        lensDirtIntensity: scene.postProcess.bloom.lensDirtIntensity,
+        lensFlareEnabled: scene.postProcess.lensFlare.enabled,
+        vignetteIntensity: scene.postProcess.filmFinish.vignetteIntensity,
+        chromaticAberration: scene.postProcess.filmFinish.chromaticAberration,
+        filmGrainIntensity: scene.postProcess.filmFinish.filmGrainIntensity,
+        dithering: scene.postProcess.filmFinish.dithering
+      },
       jitter: renderer?.temporalJitterActive ?? false,
       hzb: renderer?.packed_visibility_hzb_enabled ?? false,
       sse: renderer?.packed_visibility_sse_threshold ?? null,
@@ -455,9 +474,12 @@ function snapshot() {
       },
       environment: scene.physical_environment.snapshot(),
       sunCalendar: {
-        enabled: ui.flag("sun-calendar"),
+        enabled: scene.weather.snapshot().enabled,
         year: SUN_CALENDAR_YEAR,
-        ...readSunCalendar()
+        dayOfYear: 100,
+        timeOfDay: Number(scene.weather.snapshot().astronomy.timeOfDay.toFixed(2)),
+        latitude: 35,
+        longitude: 0
       },
       authoredLights: 0,
       authoredHdr: false,
@@ -844,8 +866,11 @@ async function start(): Promise<void> {
   sssrControls.apply();
   renderer.devtools.setMode("off");
   if (query.get("devtools") === "1") await devtoolsHost?.ui(true);
-  applySunControls();
-  scene.physical_environment.setSkyLuminanceScale(Number(ui.value("sky")));
+  applyBistroQualityTier(initialQualityTier);
+  applyBistroLocalVsmControls();
+  applyBistroLightingMood(initialLightingMood);
+  renderer.bloom_enabled = scene.postProcess.bloom.enabled;
+  renderer.lens_flare_enabled = scene.postProcess.lensFlare.enabled;
   setPhase("Reading / parsing GLB range catalog");
   ui.panel.onRefresh(refresh, { intervalMs: 500 });
   if (cookedMode) {
@@ -956,10 +981,12 @@ async function start(): Promise<void> {
         return;
       }
       const begin = performance.now();
-      controls?.update(Math.min(0.1, interval / 1000));
+      const dtSec = Math.min(0.1, interval / 1000);
+      controls?.update(dtSec);
       camera.update();
+      weatherPanelCtrl?.tick(dtSec);
       const beforeFrame = renderer.frame_count;
-      if (allowPanelFrame(renderer)) renderer.render(scene, camera, Math.min(0.1, interval / 1000));
+      if (allowPanelFrame(renderer)) renderer.render(scene, camera, dtSec);
       const submitted = renderer.frame_count > beforeFrame;
       if (submitted && !settled && firstUsefulMs !== null) {
         const at = performance.now();
@@ -1059,6 +1086,35 @@ async function start(): Promise<void> {
     modules: ["vsm", "ao", "sssr", "gi"],
     physicalSky: true,
     nativeBaseline: false,
+    singleDirectorPreset: true,
+    postProcess: {
+      onPostProcessChange: () => {
+        syncQuickDirectorUi();
+        resetFrameSamples();
+      },
+      onControllerReady: (ctrl) => {
+        postProcessPanelCtrl = ctrl;
+        ctrl.setPresetId(activePostPresetId);
+      }
+    },
+    weather: {
+      onWeatherChange: () => {
+        syncBistroStreetLightsWithWeather();
+        syncQuickDirectorUi();
+        resetFrameSamples();
+      },
+      onControllerReady: (ctrl) => {
+        weatherPanelCtrl = ctrl;
+        if (initialWeatherPreset) {
+          ctrl.applyPreset(initialWeatherPreset, { syncTimeOfDay: false });
+          syncBistroStreetLightsWithWeather();
+        } else {
+          // Re-apply initial mood through weatherPanelCtrl so WeatherPanel overrides stay synced
+          applyBistroLightingMood(initialLightingMood);
+        }
+        syncQuickDirectorUi();
+      }
+    },
     resetCamera: frameTavernFront,
     release: release,
     report: report,
@@ -1067,6 +1123,13 @@ async function start(): Promise<void> {
       sunDirection = [...direction];
     }
   });
+  // Keep ONLY the top "场景 -> 导演台" open on startup so the entire panel stays crisp & clean
+  for (const dir of ["光照与环境", "渲染效果", "后处理与摄影机", "画面输出", "相机", "几何与可见性", "诊断与资源"] as const) {
+    ui.panel.directory(dir).expanded = false;
+  }
+  ui.panel.directory("场景").expanded = true;
+  const directorFolder = ui.panel.group("场景", "导演台", true);
+  directorFolder.expanded = true;
   if (!cookedMode) {
     await loader.task("geometry", "生成模型几何产品并准备材质", () => asset?.whenContentReady());
     if (closing || !renderer) return;
@@ -1112,8 +1175,12 @@ function configureSceneCamera(value = framing): number | null {
 
 function applyTavernFrontView(value = framing): void {
   if (configureSceneCamera(value) === null) return;
-  camera.position.set(9, 2.020384117508198, 17);
-  camera.lookAt({ x: 5, y: 2.020384117508198, z: 3 });
+  // Iconic Bistro Hero Corner Angle: full left streetlamp & bakery, blue Vespa clear of bollards, Le Petit Coin corner & receding right alley
+  camera.fovDegrees = 50;
+  ui.set("fov", "50");
+  ui.text("fov-value", "50 deg");
+  camera.position.set(-20.4, 2.75, -4.6);
+  camera.lookAt({ x: -5.5, y: 3.65, z: 2.2 });
   controls?.setOrientation();
   controls?.saveState();
   camera.update();
@@ -1312,8 +1379,12 @@ function compareGi(mode: "all" | "direct-only"): void {
     renderer.setGlobalIlluminationSettings({ enabled: true });
     renderer.render_debug_view = "none";
   }
-  ui.set("lighting-contribution", mode);
-  applyLightingDiagnostic();
+  scene.physical_environment.setLightingDiagnostic(
+    mode,
+    scene.physical_environment.aerialPerspectiveEnabled
+  );
+  renderer?.invalidateTemporalHistory();
+  resetFrameSamples();
 }
 ui.onAction("gi-compare-final", () => compareGi("all"));
 ui.onAction("gi-compare-direct", () => compareGi("direct-only"));
@@ -1323,16 +1394,6 @@ if (RENDER_SCALE < 1) {
   ui.set("render-scale", String(RENDER_SCALE));
   ui.text("render-scale-value", `${Math.round(RENDER_SCALE * 100)}%`);
 }
-function applyLightingDiagnostic(): void {
-  scene.physical_environment.setLightingDiagnostic(
-    ui.value("lighting-contribution") as PhysicalLightingDiagnostic,
-    ui.flag("aerial-perspective")
-  );
-  renderer?.invalidateTemporalHistory();
-  resetFrameSamples();
-}
-ui.onChange("lighting-contribution", applyLightingDiagnostic);
-ui.onChange("aerial-perspective", applyLightingDiagnostic);
 ui.onAction("read-exposure", async () => {
   const active = renderer;
   if (!active) return;
@@ -1494,77 +1555,7 @@ ui.onChange("sse", () => {
   renderer.invalidateTemporalHistory();
   resetFrameSamples();
 });
-function readSunCalendar() {
-  return {
-    dayOfYear: Number(ui.value("sun-day")),
-    timeOfDay: Number(ui.value("sun-time")),
-    latitude: Number(ui.value("sun-latitude")),
-    longitude: Number(ui.value("sun-longitude"))
-  };
-}
-function applySunControls(): void {
-  const enabled = ui.flag("sun-calendar");
-  if (enabled) {
-    const invalid = ["sun-day", "sun-time", "sun-latitude", "sun-longitude"].find((id) => !ui.validate(id));
-    if (invalid) {
-      return;
-    }
-  }
-  const parameters = readSunCalendar();
-  ui.text("sun-day-value", formatSunDay(parameters.dayOfYear));
-  ui.text("sun-time-value", formatSunTime(parameters.timeOfDay));
-  const position = enabled ? calendarSunDirection(parameters) : null;
-  ui.text("sun-altitude-value", position ? `${position.altitudeDegrees.toFixed(1)}°` : "--");
-  const intensity = Number(ui.value("sun"));
-  scene.physical_environment.setSun(
-    position?.direction ?? sunDirection,
-    sunIrradiance.map((value) => value * intensity) as [number, number, number]
-  );
-}
-ui.onChange("sun-calendar", () => {
-  applySunControls();
-  renderer?.invalidateTemporalHistory();
-  resetFrameSamples();
-});
-for (const id of ["sun-day", "sun-time", "sun-latitude", "sun-longitude"] as const) {
-  ui.onChange(id, () => {
-    if (!ui.validate(id)) {
-      return;
-    }
-    if (id === "sun-day") {
-      ui.text("sun-day-value", formatSunDay(Number(ui.value(id))));
-    }
-    if (id === "sun-time") {
-      ui.text("sun-time-value", formatSunTime(Number(ui.value(id))));
-    }
-  });
-  // Commit on release, like the intensity controls. Dragging does not repeatedly
-  // regenerate the physical sky IBL or restart temporal history each frame.
-  ui.onChange(id, () => {
-    const valid = ["sun-day", "sun-time", "sun-latitude", "sun-longitude"].every((parameter) =>
-      ui.validate(parameter)
-    );
-    if (!valid) {
-      return;
-    }
-    applySunControls();
-    renderer?.invalidateTemporalHistory();
-    resetFrameSamples();
-  });
-}
-for (const id of ["sun", "sky"] as const) {
-  ui.onChange(id, () => {
-    ui.text(`${id}-value`, Number(ui.value(id)).toFixed(2));
-  });
-  ui.onChange(id, () => {
-    const value = Number(ui.value(id));
-    if (id === "sun") applySunControls();
-    else scene.physical_environment.setSkyLuminanceScale(value);
-    ui.text(`${id}-value`, value.toFixed(2));
-    renderer?.invalidateTemporalHistory();
-    resetFrameSamples();
-  });
-}
+// Legacy Sun/Sky panel handlers removed — unified WeatherController owns Sun, Sky, Clouds, Fog & Day-Cycle.
 ui.onChange("pause", () => {
   paused = ui.flag("pause");
   ui.disable("step", !paused);
@@ -1611,8 +1602,32 @@ ui.onAction("export", () => {
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 });
+function setDemoCamera(
+  position: readonly [number, number, number],
+  target: readonly [number, number, number],
+  cut = false
+): void {
+  controls?.stop();
+  camera.position.set(...position);
+  if (controls) {
+    controls.lookAt(...target);
+  } else {
+    camera.lookAt({ x: target[0], y: target[1], z: target[2] });
+  }
+  camera.update();
+  if (cut) {
+    renderer?.invalidateTemporalHistory();
+  }
+}
 // Read-only browser inspection and the same lifecycle action as the Release button.
-Object.assign(window, { bistroDemo: { report, release } });
+Object.assign(window, {
+  bistroDemo: {
+    report,
+    release,
+    setCamera: setDemoCamera,
+    cameraPosition: () => [camera.position.x, camera.position.y, camera.position.z]
+  }
+});
 
 if (query.get("devtools") !== "0") {
   const host = createDevToolsHost({
@@ -1654,6 +1669,769 @@ if (query.get("devtools") !== "0") {
   devtoolsHost = host;
   Object.assign(window, { rendererDevTools: host });
 }
+type BistroLightingMood =
+  | "golden-afternoon"
+  | "twilight-magic"
+  | "wet-night"
+  | "storm-cinema"
+  | "winter-snow";
+
+type BistroViewpointId = "front" | "vespa-close" | "puddle-low" | "alley-depth";
+type BistroQualityTier = "ultra" | "balanced";
+type BistroStreetLightMode = "auto" | "on" | "off";
+
+let postProcessPanelCtrl: PostProcessPanelController | undefined;
+let weatherPanelCtrl: WeatherPanelController | undefined;
+let bistroStreetLightScale = 0;
+let activePostPresetId: "default" | "parisian-night" | "filmic-agx" | "golden-cinema" | "noir" = "filmic-agx";
+let syncingQuickUi = false;
+
+const initialLightingMood: BistroLightingMood = (() => {
+  const raw = query.get("mood") ?? query.get("lighting");
+  if (raw === "golden-afternoon" || raw === "day" || raw === "partly-cloudy") return "golden-afternoon";
+  if (raw === "twilight-magic" || raw === "dusk") return "twilight-magic";
+  if (raw === "wet-night" || raw === "night" || raw === "rainy-night") return "wet-night";
+  if (raw === "storm-cinema" || raw === "storm-night") return "storm-cinema";
+  if (raw === "winter-snow" || raw === "snowy-night") return "winter-snow";
+  return "golden-afternoon";
+})();
+
+const initialQualityTier: BistroQualityTier = (() => {
+  const raw = query.get("quality");
+  if (raw === "ultra") return "ultra";
+  if (raw === "balanced") return "balanced";
+  return query.get("renderScale") === "1" ? "ultra" : "balanced";
+})();
+
+const initialWeatherPreset: WeatherPresetId | null = (() => {
+  const raw = query.get("weatherPreset");
+  if (
+    raw === "clear" ||
+    raw === "partlyCloudy" ||
+    raw === "fairCumulus" ||
+    raw === "morningMist" ||
+    raw === "goldenDusk" ||
+    raw === "overcast" ||
+    raw === "moonlitNight" ||
+    raw === "lightRain" ||
+    raw === "storm" ||
+    raw === "snowfall" ||
+    raw === "blizzard"
+  ) {
+    return raw;
+  }
+  return null;
+})();
+
+const initialLocalShadows = query.get("localShadows") !== "0";
+const initialLocalFilter = (() => {
+  const raw = query.get("localFilter");
+  if (raw === "point" || raw === "stable-pcf" || raw === "soft-pcss") {
+    return raw;
+  }
+  return "soft-pcss";
+})();
+
+const bistroLocalLights: (PointLight | SpotLight)[] = [];
+
+function clearBistroLocalLights(): void {
+  for (const light of bistroLocalLights) {
+    scene.remove(light);
+  }
+  bistroLocalLights.length = 0;
+  bistroStreetLightScale = 0;
+}
+
+/**
+ * 8 real shadow-casting PCSS local lights aligned directly to the glowing Parisian streetlamps,
+ * awning globes & blue Vespa corner visible in the Bistro Hero Corner View!
+ */
+function populateBistroLocalLights(intensityScale: number): void {
+  if (Math.abs(bistroStreetLightScale - intensityScale) < 1e-3 && (intensityScale <= 0 || bistroLocalLights.length > 0)) {
+    return;
+  }
+  clearBistroLocalLights();
+  if (intensityScale <= 0) {
+    return;
+  }
+  bistroStreetLightScale = intensityScale;
+  const pointSpecs: readonly {
+    pos: readonly [number, number, number];
+    rgb: readonly [number, number, number];
+    intensity: number;
+    distance: number;
+    radius: number;
+  }[] = [
+    // 1. Left tall Parisian cast-iron streetlamp lantern glass
+    { pos: [-12.3, 5.25, -5.5], rgb: [1.0, 0.74, 0.36], intensity: 46, distance: 25, radius: 0.14 },
+    // 2. Right archway corner Parisian cast-iron streetlamp lantern glass
+    { pos: [-8.2, 4.95, 5.1], rgb: [1.0, 0.72, 0.34], intensity: 46, distance: 25, radius: 0.14 },
+    // 3. Left awning warm globe #1
+    { pos: [-8.9, 2.85, -3.8], rgb: [1.0, 0.65, 0.28], intensity: 18, distance: 15, radius: 0.11 },
+    // 4. Left awning warm globe #2
+    { pos: [-10.0, 2.85, -6.8], rgb: [1.0, 0.65, 0.28], intensity: 16, distance: 14, radius: 0.11 },
+    // 5. Right awning warm globe #1
+    { pos: [-6.6, 2.85, 2.6], rgb: [1.0, 0.65, 0.28], intensity: 18, distance: 15, radius: 0.11 },
+    // 6. Right awning warm globe #2
+    { pos: [-4.9, 2.85, 5.1], rgb: [1.0, 0.66, 0.30], intensity: 18, distance: 15, radius: 0.11 },
+    // 7. Right boulevard streetlamp lantern glass framing the receding Parisian lane
+    { pos: [-10.6, 5.05, 8.2], rgb: [1.0, 0.70, 0.34], intensity: 40, distance: 24, radius: 0.13 }
+  ];
+  for (const spec of pointSpecs) {
+    const light = new PointLight();
+    light.position.set(spec.pos[0], spec.pos[1], spec.pos[2]);
+    light.color.setRGB(spec.rgb[0], spec.rgb[1], spec.rgb[2]);
+    light.intensity = spec.intensity * intensityScale;
+    light.distance = spec.distance;
+    light.radius = spec.radius;
+    light.near_clip_distance = 0.08;
+    light.casts_shadow = true;
+    light.updateMatrices();
+    light.notifyChanged();
+    scene.add(light);
+    bistroLocalLights.push(light);
+  }
+  // 8. Corner doorway canopy warm wash casting crisp PCSS shadow from the iconic blue Vespa
+  const vespaSpot = new SpotLight();
+  vespaSpot.position.set(-8.6, 3.15, 0.65);
+  vespaSpot.lookAt({ x: -10.3, y: 0.45, z: 1.05 });
+  vespaSpot.color.setRGB(1.0, 0.78, 0.48);
+  vespaSpot.intensity = 40 * intensityScale;
+  vespaSpot.distance = 15;
+  vespaSpot.angle = 0.85;
+  vespaSpot.penumbra = 0.45;
+  vespaSpot.radius = 0.12;
+  vespaSpot.near_clip_distance = 0.08;
+  vespaSpot.casts_shadow = true;
+  vespaSpot.updateMatrices();
+  vespaSpot.notifyChanged();
+  scene.add(vespaSpot);
+  bistroLocalLights.push(vespaSpot);
+}
+
+function applyBistroLocalVsmControls(): void {
+  if (!renderer) {
+    return;
+  }
+  const enabled = ui.flag("local-shadows");
+  const filterMode = ui.value("local-shadow-filter") as "point" | "stable-pcf" | "soft-pcss";
+  const normalBias = Number(ui.value("local-shadow-bias"));
+  renderer.setVsmSettings({
+    localShadowsEnabled: enabled,
+    localShadowFilterMode: filterMode,
+    localShadowNormalBias: Number.isFinite(normalBias) ? normalBias : 1.35
+  });
+}
+
+function applyBistroQualityTier(tier: BistroQualityTier): void {
+  ui.set("bistro-quality", tier);
+  if (!renderer) {
+    return;
+  }
+  const isUltra = tier === "ultra";
+  const allowGi = query.get("gi") !== "0";
+  const scale = query.has("renderScale") ? RENDER_SCALE : isUltra ? 1.0 : 0.75;
+  renderer.fsr3_enabled = scale < 1;
+  renderer.temporal_jitter_enabled = scale < 1;
+  renderer.setResolutionScale(scale);
+  renderer.setVsmSettings({
+    filterMode: "soft-pcss",
+    lightSize: 2.2,
+    depthBiasTexels: 2.2,
+    angularBiasTexels: 0.45,
+    dirtyPageBudget: isUltra ? 128 : 64
+  });
+  renderer.setAmbientOcclusionSettings({
+    enabled: true,
+    mode: "directional",
+    radiusMeters: 0.75,
+    strength: 1.0,
+    finalValuePower: 1.45
+  });
+  renderer.setScreenSpaceReflectionsSettings({
+    enabled: true,
+    reflectionResolution: isUltra ? "full-rate" : "low-rate",
+    maxRoughness: 0.65,
+    roughnessFadeEnd: 0.58,
+    strength: 1.0,
+    thicknessMeters: 0.25,
+    temporalStability: 0.78
+  });
+  renderer.setGlobalIlluminationSettings({
+    enabled: allowGi,
+    profile: isUltra ? "quality" : "performance",
+    contactOcclusion: 0.65
+  });
+  scene.contactShadows.enabled = true;
+  renderer.invalidateTemporalHistory();
+  resetFrameSamples();
+  ui.panel.invalidate();
+}
+
+function syncBistroStreetLightsWithWeather(): void {
+  const mode = (ui.value("street-light-mode") || "auto") as BistroStreetLightMode;
+  if (mode === "off") {
+    clearBistroLocalLights();
+    return;
+  }
+  if (mode === "on") {
+    populateBistroLocalLights(0.75);
+    return;
+  }
+  const snap = scene.weather.snapshot();
+  if (!snap.enabled) {
+    return;
+  }
+  const elev = snap.astronomy.sunElevationDeg;
+  if (elev < 2) {
+    populateBistroLocalLights(0.82);
+  } else if (elev < 10) {
+    populateBistroLocalLights(0.65);
+  } else if (elev < 24) {
+    populateBistroLocalLights(0.28);
+  } else {
+    clearBistroLocalLights();
+  }
+}
+
+function syncQuickDirectorUi(): void {
+  if (syncingQuickUi) return;
+  syncingQuickUi = true;
+  try {
+    const wSnap = scene.weather.snapshot();
+    const pp = scene.postProcess.snapshot;
+    ui.edit("quick-time", Number(wSnap.astronomy.timeOfDay.toFixed(2)));
+    ui.edit("quick-daycycle", weatherPanelCtrl?.isDayCycle() ?? false);
+    ui.edit("quick-clouds", wSnap.enabled && wSnap.controls.cloudsEnabled);
+    ui.edit("quick-volumetric-fog", wSnap.enabled && wSnap.controls.fogEnabled && wSnap.controls.froxelEnabled);
+    ui.edit("quick-wetness", wSnap.enabled && wSnap.controls.surfaceWeatherEnabled && wSnap.surface.wetness > 0.08);
+    ui.edit("quick-dof", pp.depthOfField.enabled);
+  } finally {
+    syncingQuickUi = false;
+  }
+}
+
+function applyBistroViewpoint(viewId: BistroViewpointId): void {
+  ui.set("bistro-viewpoint", viewId);
+  if (viewId === "front") {
+    frameTavernFront();
+    return;
+  }
+  const poses: Record<
+    Exclude<BistroViewpointId, "front">,
+    { pos: readonly [number, number, number]; target: readonly [number, number, number]; fov: number }
+  > = {
+    "vespa-close": { pos: [-14.8, 1.75, 2.0], target: [-8.2, 1.45, 0.4], fov: 42 },
+    "puddle-low": { pos: [-18.2, 0.78, 4.8], target: [-6.5, 2.1, -0.5], fov: 46 },
+    "alley-depth": { pos: [-12.5, 2.2, 8.2], target: [4.5, 2.8, 3.2], fov: 46 }
+  };
+  const p = poses[viewId];
+  camera.fovDegrees = p.fov;
+  camera.position.set(p.pos[0], p.pos[1], p.pos[2]);
+  camera.lookAt({ x: p.target[0], y: p.target[1], z: p.target[2] });
+  camera.update();
+  renderer?.invalidateTemporalHistory();
+  resetFrameSamples();
+}
+
+function applyBistroLightingMood(mood: BistroLightingMood): void {
+  ui.set("bistro-lighting", mood);
+  const streetMode = (ui.value("street-light-mode") || "auto") as BistroStreetLightMode;
+  const setStreet = (scale: number) => {
+    if (streetMode === "off") clearBistroLocalLights();
+    else if (streetMode === "on") populateBistroLocalLights(Math.max(scale, 0.65));
+    else populateBistroLocalLights(scale);
+  };
+  const applyPost = (
+    presetId: "default" | "parisian-night" | "filmic-agx" | "golden-cinema" | "noir",
+    extra?: Parameters<typeof scene.postProcess.set>[0]
+  ) => {
+    activePostPresetId = presetId;
+    scene.postProcess.applyPreset(presetId);
+    if (extra) {
+      scene.postProcess.set(extra);
+    }
+    postProcessPanelCtrl?.setPresetId(presetId);
+    if (renderer) {
+      renderer.bloom_enabled = scene.postProcess.bloom.enabled;
+      renderer.lens_flare_enabled = scene.postProcess.lensFlare.enabled;
+    }
+  };
+  const applyWeather = (
+    preset: WeatherPresetId,
+    opts: Parameters<WeatherPanelController["applyPreset"]>[1]
+  ) => {
+    if (weatherPanelCtrl) {
+      weatherPanelCtrl.applyPreset(preset, opts);
+    } else {
+      scene.weather.enable(preset, { syncTimeOfDay: opts?.syncTimeOfDay ?? false });
+      scene.weather.setAstronomy({ override: opts?.sunOverride ?? null });
+      if (opts?.controls) scene.weather.configure(opts.controls);
+      if (opts?.timeOfDay !== undefined) scene.weather.setTimeOfDay(opts.timeOfDay);
+      if (opts?.surface) scene.weather.setInertiaState(opts.surface);
+      if (opts?.overrides) scene.weather.setOverrides(opts.overrides);
+    }
+  };
+
+  if (mood === "golden-afternoon") {
+    // 1. ✨ 黄金斜阳 · 巴黎午后：从开阔路口斜切入 Vespa、拐角红遮阳篷与石板路的暖金阳光 + 6:1 电影光比 + 动态体积云与空气光束
+    applyWeather("partlyCloudy", {
+      syncTimeOfDay: false,
+      timeOfDay: 16.5,
+      sunOverride: { sunAzimuthDeg: 312, sunElevationDeg: 28.0 },
+      controls: {
+        cloudsEnabled: true,
+        cloudQuality: "balanced",
+        cloudCoverage: 0.44,
+        cirrusCoverage: 0.34,
+        fogEnabled: true,
+        froxelEnabled: true,
+        fogQuality: "balanced",
+        lightShaftsEnabled: true,
+        precipitationEnabled: false,
+        surfaceWeatherEnabled: true,
+        lightningEnabled: false,
+        windSpeed: 6.5,
+        windDirectionDeg: 48
+      },
+      surface: { wetness: 0.28, puddleLevel: 0.14, snowAccumulation: 0 },
+      overrides: {
+        sunStrength: 3.8,
+        skyLuminanceScale: 1.0,
+        fog: {
+          froxelMaxDistance: 140,
+          shadows: true,
+          localLighting: true,
+          noiseStrength: 0.14
+        }
+      }
+    });
+    scene.physical_environment.setSkyIblScale(0.55);
+    setStreet(0.32);
+    applyPost("filmic-agx", {
+      colorGrading: { toneMapping: "agx-punchy", temperature: 0.09, contrast: 1.09, vibrance: 1.14, saturation: 1.05 },
+      bloom: { enabled: true, mode: "scatter", intensity: 0.09, threshold: 1.1, lensDirtIntensity: 0.18 },
+      lensFlare: { enabled: false },
+      filmFinish: { vignetteIntensity: 0.20, chromaticAberration: 0.035, filmGrainIntensity: 0.022, dithering: true },
+      localExposure: { enabled: true, highlightContrast: 0.82, shadowContrast: 0.90, detailStrength: 1.24 }
+    });
+  } else if (mood === "twilight-magic") {
+    // 2. 🌆 蓝调时刻 · 华灯初上：低角度琥珀余晖 + 深蓝冷调天空 + 8 盏街灯/吊灯 PCSS 全亮 + 微潮路面 SSSR 暖灯倒影
+    applyWeather("goldenDusk", {
+      syncTimeOfDay: false,
+      timeOfDay: 17.85,
+      sunOverride: { sunAzimuthDeg: 316, sunElevationDeg: 11.5 },
+      controls: {
+        cloudsEnabled: true,
+        cloudQuality: "balanced",
+        cloudCoverage: 0.50,
+        cirrusCoverage: 0.42,
+        fogEnabled: true,
+        froxelEnabled: true,
+        fogQuality: "balanced",
+        lightShaftsEnabled: true,
+        precipitationEnabled: false,
+        surfaceWeatherEnabled: true,
+        lightningEnabled: false,
+        windSpeed: 5.2,
+        windDirectionDeg: 55
+      },
+      surface: { wetness: 0.50, puddleLevel: 0.30, snowAccumulation: 0 },
+      overrides: {
+        sunStrength: 2.8,
+        skyLuminanceScale: 0.65,
+        fog: {
+          froxelMaxDistance: 120,
+          shadows: true,
+          localLighting: true,
+          noiseStrength: 0.18
+        }
+      }
+    });
+    scene.physical_environment.setSkyIblScale(0.48);
+    setStreet(1.08);
+    applyPost("golden-cinema", {
+      colorGrading: { toneMapping: "agx-punchy", temperature: 0.05, contrast: 1.10, vibrance: 1.12 },
+      bloom: { enabled: true, mode: "scatter", intensity: 0.14, threshold: 0.9, lensDirtIntensity: 0.26 },
+      lensFlare: { enabled: true, ghostIntensity: 0.24, haloIntensity: 0.18, glareIntensity: 0 },
+      filmFinish: { vignetteIntensity: 0.25, chromaticAberration: 0.055, filmGrainIntensity: 0.032, dithering: true },
+      localExposure: { enabled: true, highlightContrast: 0.78, shadowContrast: 0.88, detailStrength: 1.22 }
+    });
+  } else if (mood === "wet-night") {
+    // 3. 🌧️ 雨夜巴黎 · 光追级镜面街景：深蓝墨夜 + 3D 细雨 + 镜面水洼动态涟漪 + SSSR 实时倒映 Vespa 与暖琥珀街灯
+    applyWeather("lightRain", {
+      syncTimeOfDay: false,
+      timeOfDay: 20.5,
+      sunOverride: null,
+      controls: {
+        cloudsEnabled: true,
+        cloudQuality: "balanced",
+        fogEnabled: true,
+        froxelEnabled: true,
+        fogQuality: "balanced",
+        lightShaftsEnabled: false,
+        precipitationEnabled: true,
+        precipitationQuality: "balanced",
+        precipitationType: "rain",
+        precipitationIntensity: 0.45,
+        surfaceWeatherEnabled: true,
+        lightningEnabled: false,
+        windSpeed: 7.5,
+        windDirectionDeg: 40
+      },
+      surface: { wetness: 0.94, puddleLevel: 0.76, snowAccumulation: 0 },
+      overrides: {
+        skyLuminanceScale: 0.38,
+        fog: {
+          froxelMaxDistance: 105,
+          shadows: true,
+          localLighting: true,
+          noiseStrength: 0.22
+        },
+        surface: { rippleIntensity: 0.82 }
+      }
+    });
+    scene.physical_environment.setSkyIblScale(0.36);
+    setStreet(1.45);
+    applyPost("parisian-night", {
+      colorGrading: { toneMapping: "agx-punchy", contrast: 1.10, vibrance: 1.12 },
+      bloom: { enabled: true, mode: "scatter", intensity: 0.16, threshold: 0.85, lensDirtIntensity: 0.30 },
+      lensFlare: { enabled: true, ghostIntensity: 0.22, haloIntensity: 0.18, glareIntensity: 0 },
+      filmFinish: { vignetteIntensity: 0.28, chromaticAberration: 0.075, filmGrainIntensity: 0.038, dithering: true },
+      localExposure: { enabled: true, highlightContrast: 0.76, shadowContrast: 0.86, detailStrength: 1.25 }
+    });
+  } else if (mood === "storm-cinema") {
+    // 4. ⛈️ 雷暴夜街 · 电影大片：强风倾盆 3D 暴雨 + 雷暴闪电（A7 防黑屏）+ 满街镜面水洼强涟漪
+    applyWeather("storm", {
+      syncTimeOfDay: false,
+      timeOfDay: 21.0,
+      sunOverride: null,
+      controls: {
+        cloudsEnabled: true,
+        cloudQuality: "balanced",
+        fogEnabled: true,
+        froxelEnabled: true,
+        fogQuality: "balanced",
+        lightShaftsEnabled: false,
+        precipitationEnabled: true,
+        precipitationQuality: "quality",
+        precipitationType: "rain",
+        precipitationIntensity: 0.90,
+        surfaceWeatherEnabled: true,
+        lightningEnabled: true,
+        exposureHoldEnabled: true,
+        windSpeed: 15.0,
+        windDirectionDeg: 35
+      },
+      surface: { wetness: 1.0, puddleLevel: 0.90, snowAccumulation: 0 },
+      overrides: {
+        skyLuminanceScale: 0.28,
+        fog: {
+          froxelMaxDistance: 95,
+          shadows: true,
+          localLighting: true,
+          noiseStrength: 0.30
+        },
+        surface: { rippleIntensity: 0.96 }
+      }
+    });
+    scene.physical_environment.setSkyIblScale(0.28);
+    setStreet(1.55);
+    applyPost("parisian-night", {
+      colorGrading: { toneMapping: "agx-punchy", temperature: -0.04, contrast: 1.14, vibrance: 1.08 },
+      bloom: { enabled: true, mode: "scatter", intensity: 0.17, threshold: 0.85, lensDirtIntensity: 0.35 },
+      lensFlare: { enabled: true, ghostIntensity: 0.20, haloIntensity: 0.16, glareIntensity: 0 },
+      filmFinish: { vignetteIntensity: 0.32, chromaticAberration: 0.085, filmGrainIntensity: 0.045, dithering: true },
+      localExposure: { enabled: true, highlightContrast: 0.74, shadowContrast: 0.85, detailStrength: 1.26 }
+    });
+  } else {
+    // 5. ❄️ 冬夜初雪 · 温暖酒馆：静谧 3D 飘雪 + 坡度积雪冰晶闪点 + 冰蓝雪夜与暖橘酒馆灯火极致对比
+    applyWeather("snowfall", {
+      syncTimeOfDay: false,
+      timeOfDay: 20.2,
+      sunOverride: null,
+      controls: {
+        cloudsEnabled: true,
+        cloudQuality: "balanced",
+        fogEnabled: true,
+        froxelEnabled: true,
+        fogQuality: "balanced",
+        lightShaftsEnabled: false,
+        precipitationEnabled: true,
+        precipitationQuality: "balanced",
+        precipitationType: "snow",
+        precipitationIntensity: 0.68,
+        surfaceWeatherEnabled: true,
+        lightningEnabled: false,
+        windSpeed: 4.5,
+        windDirectionDeg: 62
+      },
+      surface: { wetness: 0.0, puddleLevel: 0.0, snowAccumulation: 0.72 },
+      overrides: {
+        skyLuminanceScale: 0.52,
+        fog: {
+          froxelMaxDistance: 115,
+          shadows: true,
+          localLighting: true,
+          noiseStrength: 0.20
+        },
+        surface: { snowSlopeThreshold: 0.58, sparkleIntensity: 0.90 }
+      }
+    });
+    scene.physical_environment.setSkyIblScale(0.45);
+    setStreet(1.38);
+    applyPost("filmic-agx", {
+      colorGrading: { toneMapping: "agx-punchy", temperature: -0.07, contrast: 1.08, vibrance: 1.12 },
+      bloom: { enabled: true, mode: "scatter", intensity: 0.15, threshold: 0.88, lensDirtIntensity: 0.24 },
+      lensFlare: { enabled: true, ghostIntensity: 0.16, haloIntensity: 0.15, glareIntensity: 0 },
+      filmFinish: { vignetteIntensity: 0.24, chromaticAberration: 0.05, filmGrainIntensity: 0.028, dithering: true },
+      localExposure: { enabled: true, highlightContrast: 0.78, shadowContrast: 0.88, detailStrength: 1.20 }
+    });
+  }
+  scene.contactShadows.enabled = true;
+  renderer?.invalidateTemporalHistory();
+  resetFrameSamples();
+  syncQuickDirectorUi();
+  ui.panel.invalidate();
+}
+
+ui.set("bistro-lighting", initialLightingMood);
+ui.set("bistro-viewpoint", "front");
+ui.set("bistro-quality", initialQualityTier);
+ui.set("street-light-mode", "auto");
+ui.set("local-shadows", initialLocalShadows);
+ui.set("local-shadow-filter", initialLocalFilter);
+ui.set("local-shadow-bias", "1.35");
+
+ui.onChange("bistro-lighting", () => {
+  applyBistroLightingMood(ui.value("bistro-lighting") as BistroLightingMood);
+});
+ui.onChange("bistro-viewpoint", () => {
+  applyBistroViewpoint(ui.value("bistro-viewpoint") as BistroViewpointId);
+});
+ui.onChange("bistro-quality", () => {
+  applyBistroQualityTier(ui.value("bistro-quality") as BistroQualityTier);
+});
+ui.onChange("quick-time", () => {
+  if (syncingQuickUi) return;
+  const h = Number(ui.value("quick-time"));
+  if (Number.isFinite(h)) {
+    weatherPanelCtrl?.setTimeOfDay(h);
+  }
+});
+ui.onChange("quick-daycycle", () => {
+  if (syncingQuickUi) return;
+  weatherPanelCtrl?.setDayCycle(ui.flag("quick-daycycle"));
+});
+ui.onChange("quick-clouds", () => {
+  if (syncingQuickUi) return;
+  if (!scene.weather.snapshot().enabled) {
+    scene.weather.enable(scene.weather.snapshot().preset, { syncTimeOfDay: false });
+  }
+  scene.weather.configure({ cloudsEnabled: ui.flag("quick-clouds") });
+  renderer?.invalidateTemporalHistory();
+});
+ui.onChange("quick-volumetric-fog", () => {
+  if (syncingQuickUi) return;
+  const on = ui.flag("quick-volumetric-fog");
+  if (!scene.weather.snapshot().enabled && on) {
+    scene.weather.enable(scene.weather.snapshot().preset, { syncTimeOfDay: false });
+  }
+  scene.weather.configure({ fogEnabled: on, froxelEnabled: on });
+  renderer?.invalidateTemporalHistory();
+});
+ui.onChange("quick-wetness", () => {
+  if (syncingQuickUi) return;
+  const on = ui.flag("quick-wetness");
+  if (!scene.weather.snapshot().enabled && on) {
+    scene.weather.enable(scene.weather.snapshot().preset, { syncTimeOfDay: false });
+  }
+  scene.weather.configure({ surfaceWeatherEnabled: on });
+  scene.weather.setInertiaState(on ? { wetness: 0.72, puddleLevel: 0.45 } : { wetness: 0, puddleLevel: 0 });
+  renderer?.invalidateTemporalHistory();
+});
+ui.onChange("quick-dof", () => {
+  if (syncingQuickUi) return;
+  const on = ui.flag("quick-dof");
+  scene.postProcess.set({
+    depthOfField: {
+      enabled: on,
+      focusDistanceM: 10.2,
+      apertureFStop: 2.0,
+      focalLengthMm: 50,
+      maxBokehRadiusPx: 18,
+      bladeCount: 7
+    }
+  });
+});
+ui.onChange("street-light-mode", () => {
+  const mode = ui.value("street-light-mode") as BistroStreetLightMode;
+  if (mode === "on") {
+    populateBistroLocalLights(0.75);
+  } else if (mode === "off") {
+    clearBistroLocalLights();
+  } else if (scene.weather.snapshot().enabled) {
+    syncBistroStreetLightsWithWeather();
+  } else {
+    populateBistroLocalLights(0.32);
+  }
+  renderer?.invalidateTemporalHistory();
+  resetFrameSamples();
+});
+ui.onChange("local-shadows", () => {
+  applyBistroLocalVsmControls();
+  renderer?.invalidateTemporalHistory();
+  resetFrameSamples();
+});
+ui.onChange("local-shadow-filter", () => {
+  applyBistroLocalVsmControls();
+  resetFrameSamples();
+});
+ui.onChange("local-shadow-bias", () => {
+  applyBistroLocalVsmControls();
+});
+
+const initialPpPreset = query.get("ppPreset") as
+  | "default"
+  | "parisian-night"
+  | "filmic-agx"
+  | "golden-cinema"
+  | "noir"
+  | null;
+if (
+  initialPpPreset === "parisian-night" ||
+  initialPpPreset === "filmic-agx" ||
+  initialPpPreset === "golden-cinema" ||
+  initialPpPreset === "noir"
+) {
+  activePostPresetId = initialPpPreset;
+  scene.postProcess.applyPreset(initialPpPreset);
+}
+const queryToneMap = query.get("toneMapping");
+if (
+  queryToneMap === "engine" ||
+  queryToneMap === "agx" ||
+  queryToneMap === "agx-punchy" ||
+  queryToneMap === "aces" ||
+  queryToneMap === "neutral" ||
+  queryToneMap === "reinhard"
+) {
+  scene.postProcess.set({ colorGrading: { toneMapping: queryToneMap } });
+}
+if (query.has("bloom")) {
+  scene.postProcess.set({ bloom: { enabled: query.get("bloom") !== "0" } });
+}
+if (query.has("lensFlare")) {
+  scene.postProcess.set({
+    lensFlare: { enabled: query.get("lensFlare") === "1", glareIntensity: 0 }
+  });
+}
+if (query.has("lensDirt")) {
+  const dirt = Number(query.get("lensDirt"));
+  if (Number.isFinite(dirt)) {
+    scene.postProcess.set({ bloom: { lensDirtIntensity: dirt } });
+  }
+}
+if (query.has("vignette")) {
+  const vig = Number(query.get("vignette"));
+  if (Number.isFinite(vig)) {
+    scene.postProcess.set({ filmFinish: { vignetteIntensity: vig } });
+  }
+}
+if (query.has("ca")) {
+  const ca = Number(query.get("ca"));
+  if (Number.isFinite(ca)) {
+    scene.postProcess.set({ filmFinish: { chromaticAberration: ca } });
+  }
+}
+if (query.has("grain")) {
+  const grain = Number(query.get("grain"));
+  if (Number.isFinite(grain)) {
+    scene.postProcess.set({ filmFinish: { filmGrainIntensity: grain } });
+  }
+}
+if (query.has("dither")) {
+  scene.postProcess.set({ filmFinish: { dithering: query.get("dither") !== "0" } });
+}
+if (query.has("contactShadows")) {
+  scene.contactShadows.enabled = query.get("contactShadows") === "1";
+}
+if (query.has("localExposure")) {
+  scene.postProcess.set({
+    localExposure: { enabled: query.get("localExposure") === "1" }
+  });
+}
+if (query.has("leHighlight")) {
+  const v = Number(query.get("leHighlight"));
+  if (Number.isFinite(v)) {
+    scene.postProcess.set({ localExposure: { highlightContrast: v } });
+  }
+}
+if (query.has("leShadow")) {
+  const v = Number(query.get("leShadow"));
+  if (Number.isFinite(v)) {
+    scene.postProcess.set({ localExposure: { shadowContrast: v } });
+  }
+}
+if (query.has("leClarity")) {
+  const v = Number(query.get("leClarity"));
+  if (Number.isFinite(v)) {
+    scene.postProcess.set({ localExposure: { detailStrength: v } });
+  }
+}
+if (query.has("dof")) {
+  scene.postProcess.set({
+    depthOfField: { enabled: query.get("dof") === "1" }
+  });
+}
+if (query.has("dofFocus")) {
+  const v = Number(query.get("dofFocus"));
+  if (Number.isFinite(v)) {
+    scene.postProcess.set({ depthOfField: { focusDistanceM: v } });
+  }
+}
+if (query.has("dofFStop")) {
+  const v = Number(query.get("dofFStop"));
+  if (Number.isFinite(v)) {
+    scene.postProcess.set({ depthOfField: { apertureFStop: v } });
+  }
+}
+if (query.has("dofFocal")) {
+  const v = Number(query.get("dofFocal"));
+  if (Number.isFinite(v)) {
+    scene.postProcess.set({ depthOfField: { focalLengthMm: v } });
+  }
+}
+if (query.has("dofBlades")) {
+  const v = Number(query.get("dofBlades"));
+  if (Number.isFinite(v)) {
+    scene.postProcess.set({ depthOfField: { bladeCount: v } });
+  }
+}
+if (query.has("dofRadius")) {
+  const v = Number(query.get("dofRadius"));
+  if (Number.isFinite(v)) {
+    scene.postProcess.set({ depthOfField: { maxBokehRadiusPx: v } });
+  }
+}
+if (query.has("motionBlur")) {
+  scene.postProcess.set({
+    motionBlur: { enabled: query.get("motionBlur") === "1" }
+  });
+}
+if (query.has("shutter")) {
+  const v = Number(query.get("shutter"));
+  if (Number.isFinite(v)) {
+    scene.postProcess.set({ motionBlur: { shutterAngleRatio: v } });
+  }
+}
+if (query.has("mbRadius")) {
+  const v = Number(query.get("mbRadius"));
+  if (Number.isFinite(v)) {
+    scene.postProcess.set({ motionBlur: { maxBlurRadiusPx: v } });
+  }
+}
+
 window.addEventListener("pagehide", () => {
   void release().catch(failCleanup);
 });

@@ -46,6 +46,12 @@ export interface VsmSettings {
   /** Multiplier applied to `shadowLodErrorTexels` for AlphaTested shadow casters
    * so distant masked foliage selects coarser shadow clusters (1.0 = identical to opaque). */
   readonly alphaTestedLodErrorScale: number;
+  /** Enable Scheme A Local Light Virtual Shadow Maps (PointLight 6-face + SpotLight 1-face). */
+  readonly localShadowsEnabled: boolean;
+  /** Filter mode for Local Light VSM sampling ("point" | "stable-pcf" | "soft-pcss"). */
+  readonly localShadowFilterMode: VsmFilterMode;
+  /** World-space normal offset bias multiplier (in resolved virtual texels) for local lights. */
+  readonly localShadowNormalBias: number;
 }
 
 export const VSM_DEFAULT_SETTINGS: Readonly<VsmSettings> = Object.freeze({
@@ -63,7 +69,10 @@ export const VSM_DEFAULT_SETTINGS: Readonly<VsmSettings> = Object.freeze({
   wpoDisableDistance: VSM_WPO_DEFAULT_DISABLE_DISTANCE,
   separateStaticDynamicCache: true,
   alphaTestedShadowMaxDistance: 0,
-  alphaTestedLodErrorScale: 1
+  alphaTestedLodErrorScale: 1,
+  localShadowsEnabled: true,
+  localShadowFilterMode: "soft-pcss",
+  localShadowNormalBias: 1.5
 });
 
 /** Return the active filter profile. */
@@ -149,6 +158,19 @@ export function resolveVsmSettings(current: VsmSettings, patch: Partial<VsmSetti
     next.alphaTestedLodErrorScale > 16
   ) {
     throw new RangeError("VSM alphaTestedLodErrorScale must be finite in [1, 16]");
+  }
+  if (typeof next.localShadowsEnabled !== "boolean") {
+    throw new RangeError("VSM localShadowsEnabled must be a boolean");
+  }
+  if (!Object.prototype.hasOwnProperty.call(VSM_FILTER_MODES, next.localShadowFilterMode)) {
+    throw new RangeError("VSM localShadowFilterMode must be point, stable-pcf or soft-pcss");
+  }
+  if (
+    !Number.isFinite(next.localShadowNormalBias) ||
+    next.localShadowNormalBias < 0 ||
+    next.localShadowNormalBias > 8
+  ) {
+    throw new RangeError("VSM localShadowNormalBias must be finite in [0, 8] shadow texels");
   }
   return Object.freeze(next);
 }
