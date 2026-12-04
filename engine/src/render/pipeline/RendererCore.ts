@@ -4555,8 +4555,12 @@ export class Renderer {
       }
       if ((!bootstrapShading && hasLit) || scene.volumetrics.enabled) {
         const publication = localLightPublication(environment.lights);
+        // Frostbite / id Tech 7 small-light direct threshold: <= 16 lights skip the 8-pass 3D
+        // cluster build (LOCAL_LIGHT_MODE.DIRECT = 1) and run range-culled direct loops in shaders.
+        const lightCount = publication.ids.length;
+        const localLightMode: 0 | 1 | 2 = lightCount === 0 ? 0 : lightCount <= 16 ? 1 : 2;
         const lookupCount =
-          publication.ids.length === 0 ? 1 : Math.ceil(width / 32) * Math.ceil(height / 32) * 24;
+          localLightMode === 2 ? Math.ceil(width / 32) * Math.ceil(height / 32) * 24 : 1;
         const descriptorCount = vsmEnabled
           ? vsmSamplingDescriptorCount(
               world.vsm!.capabilities.virtualPagesPerAxis,
@@ -4610,7 +4614,7 @@ export class Renderer {
           },
           frameIndex,
           deviceEpoch: this.deviceEpoch,
-          mode: publication.ids.length === 0 ? 0 : 2,
+          mode: localLightMode,
           media: scene.volumetrics.enabled
         });
       }

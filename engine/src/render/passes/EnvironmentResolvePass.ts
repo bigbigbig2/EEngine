@@ -544,35 +544,44 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       // and hit mask (cd.w): distant peaks behind low cloud banks composite smoothly while foreground
       // buildings/silhouettes remain razor-sharp with zero cloud bleed.
       let dist_km = opaque_ray_dist * environment.world_to_unit;
-      let c_dims = vec2i(textureDimensions(cloud_l));
-      let center_c = clamp(vec2i(uv * vec2f(c_dims)), vec2i(0), c_dims - vec2i(1));
-      var c_sum_rad = vec3f(0.0);
-      var c_sum_t = 0.0;
-      var c_sum_blend = 0.0;
-      var c_sum_w = 0.0;
-      for (var oy = -1; oy <= 1; oy++) {
-        for (var ox = -1; ox <= 1; ox++) {
-          let coord = clamp(center_c + vec2i(ox, oy), vec2i(0), c_dims - vec2i(1));
-          let cd = textureLoad(cloud_t, coord, 0);
-          let n_ep = select(cd.z, 200.0, cd.z <= 1e-4);
-          let sw = cloud_upsample_gaussian(length(vec2f(f32(ox), f32(oy))), 0.5);
-          let rw = cloud_upsample_gaussian(abs(dist_km - n_ep), 1.0);
-          let w = sw * rw;
-          if (cd.w > 0.5 && cd.y > 0.05 && dist_km > cd.y + 0.15) {
-            let cl = textureLoad(cloud_l, coord, 0);
-            let db = smoothstep(cd.y + 0.15, cd.y + 0.85, dist_km);
-            c_sum_rad += max(cl.rgb, vec3f(0.0)) * (w * db);
-            c_sum_t += mix(1.0, clamp(cl.a, 0.0, 1.0), db) * w;
-            c_sum_blend += db * w;
-            c_sum_w += w;
+      // Frostbite / WickedEngine physical cloud shell early-out: skip the 9-tap bilateral
+      // cloud composite on foreground opaque geometry strictly closer than the cloud layer.
+      let cam_alt_m = max(origin.y, 0.0) * (cloud_parameters.control.w * 1000.0);
+      let min_cloud_dist_km = max(
+        max(cloud_parameters.shell_and_cirrus.x - cam_alt_m, cam_alt_m - cloud_parameters.shell_and_cirrus.y),
+        0.0
+      ) * 0.001;
+      if (dist_km > max(min_cloud_dist_km * 0.9, 0.15)) {
+        let c_dims = vec2i(textureDimensions(cloud_l));
+        let center_c = clamp(vec2i(uv * vec2f(c_dims)), vec2i(0), c_dims - vec2i(1));
+        var c_sum_rad = vec3f(0.0);
+        var c_sum_t = 0.0;
+        var c_sum_blend = 0.0;
+        var c_sum_w = 0.0;
+        for (var oy = -1; oy <= 1; oy++) {
+          for (var ox = -1; ox <= 1; ox++) {
+            let coord = clamp(center_c + vec2i(ox, oy), vec2i(0), c_dims - vec2i(1));
+            let cd = textureLoad(cloud_t, coord, 0);
+            let n_ep = select(cd.z, 200.0, cd.z <= 1e-4);
+            let sw = cloud_upsample_gaussian(length(vec2f(f32(ox), f32(oy))), 0.5);
+            let rw = cloud_upsample_gaussian(abs(dist_km - n_ep), 1.0);
+            let w = sw * rw;
+            if (cd.w > 0.5 && cd.y > 0.05 && dist_km > cd.y + 0.15) {
+              let cl = textureLoad(cloud_l, coord, 0);
+              let db = smoothstep(cd.y + 0.15, cd.y + 0.85, dist_km);
+              c_sum_rad += max(cl.rgb, vec3f(0.0)) * (w * db);
+              c_sum_t += mix(1.0, clamp(cl.a, 0.0, 1.0), db) * w;
+              c_sum_blend += db * w;
+              c_sum_w += w;
+            }
           }
         }
-      }
-      if (c_sum_w > 1e-4 && c_sum_blend > 1e-4) {
-        let ct = clamp(c_sum_t / c_sum_w, 0.0, 1.0);
-        let c_rad = eengine_linear_rec709_to_rec2020((c_sum_rad / c_sum_w) * environment.sky_luminance_scale * exposure);
-        result = result * ct + c_rad;
-        optical_t *= vec3f(ct);
+        if (c_sum_w > 1e-4 && c_sum_blend > 1e-4) {
+          let ct = clamp(c_sum_t / c_sum_w, 0.0, 1.0);
+          let c_rad = eengine_linear_rec709_to_rec2020((c_sum_rad / c_sum_w) * environment.sky_luminance_scale * exposure);
+          result = result * ct + c_rad;
+          optical_t *= vec3f(ct);
+        }
       }
     }`
         : ""

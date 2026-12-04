@@ -2,6 +2,7 @@ import type { PerspectiveCamera } from "../../camera/PerspectiveCamera.js";
 import { mat4Invert } from "../../core/math/Mat4.js";
 import { beginNativeComputePass, recordNativeFact } from "../../devtools/NativeScopes.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
+import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import type { FroxelFogQuality, Scene } from "../../scene/Scene.js";
@@ -96,6 +97,8 @@ const MAX_LOCAL_VOLUMES = 256;
 export class FogView {
   private readonly injectPipelines = new Map<string, PreparedComputePipeline>();
   private readonly preparedInjectKeys = new Set<string>();
+  private readonly bindGroups = new GpuBindGroupCache();
+  private readonly hzbMipViews = new WeakMap<GPUTexture, Map<number, GPUTextureView>>();
   private integratePipeline: PreparedComputePipeline | null = null;
   private integratePrepared = false;
 
@@ -107,6 +110,8 @@ export class FogView {
   private readonly dummyCloudParams: GPUBuffer;
   private readonly dummyCloudBsmTex: GPUTexture;
   private readonly dummyCloudBsmView: GPUTextureView;
+  private readonly dummyHzbTex: GPUTexture;
+  private readonly dummyHzbView: GPUTextureView;
 
   private volumeSet: FroxelTextureSet | null = null;
   private retiredSets: FroxelTextureSet[] = [];
@@ -163,6 +168,34 @@ export class FogView {
       usage: GPUTextureUsage.TEXTURE_BINDING,
     });
     this.dummyCloudBsmView = this.dummyCloudBsmTex.createView({ dimension: "2d-array" });
+    this.dummyHzbTex = device.createTexture({
+      label: "FogView/dummy HZB",
+      size: [1, 1],
+      format: "rg16float",
+      usage: GPUTextureUsage.TEXTURE_BINDING,
+    });
+    this.dummyHzbView = this.dummyHzbTex.createView({ dimension: "2d" });
+  }
+
+  private obtainHzbView(hzb: GPUTexture | null | undefined, gx: number): GPUTextureView {
+    if (!hzb || hzb.width <= 1 || hzb.height <= 1) {
+      return this.dummyHzbView;
+    }
+    const mip = Math.min(
+      Math.max(0, hzb.mipLevelCount - 1),
+      Math.max(0, Math.floor(Math.log2(Math.max(1, hzb.width / gx))))
+    );
+    let perTex = this.hzbMipViews.get(hzb);
+    if (perTex === undefined) {
+      perTex = new Map();
+      this.hzbMipViews.set(hzb, perTex);
+    }
+    let view = perTex.get(mip);
+    if (view === undefined) {
+      view = hzb.createView({ dimension: "2d", baseMipLevel: mip, mipLevelCount: 1 });
+      perTex.set(mip, view);
+    }
+    return view;
   }
 
   get parameters(): GPUBuffer {
@@ -262,6 +295,7 @@ export class FogView {
       this.retiredSets.push(this.volumeSet);
       this.volumeSet = null;
       this.historyValid = false;
+      this.bindGroups.clear();
     }
     const dims = FROXEL_QUALITY_DIMS[quality];
     const [w, h, d] = dims;
@@ -506,7 +540,8 @@ export class FogView {
     frame: FogFrame,
     environment: PhysicalEnvironmentView,
     localLightWork: LocalLightWorkFrame | null = null,
-    vsm?: FogVsmInputs
+    vsm?: FogVsmInputs,
+    hzb: GPUTexture | null = null
   ): void {
     if (this.destroyed || !frame.enabled || !frame.froxelEnabled || this.volumeSet === null) {
       return;
@@ -530,8 +565,9 @@ export class FogView {
     const readHistoryView = this.historyIndex === 0 ? set.scatterAView : set.scatterBView;
     const writeCurrentView = this.historyIndex === 0 ? set.scatterBView : set.scatterAView;
     const [gx, gy, gz] = set.dims;
+    const hzbView = this.obtainHzbView(hzb, gx);
 
-    const group0 = this.device.createBindGroup({
+    const group0 = this.bindGroups.create(this.device, {
       layout: injectPipe.getBindGroupLayout(0),
       entries: [
         { binding: 0, resource: { buffer: this.parametersBuffer } },
@@ -551,10 +587,11 @@ export class FogView {
           binding: 13,
           resource: environment.atmosphereView?.skyView ?? environment.luts.views.worldSkyView,
         },
+        { binding: 14, resource: hzbView },
       ],
     });
 
-    const injectPass = beginNativeComputePass(command.gpu_encoder, 136, {
+    const injectPass = beginNativeComputePass(command.gpu_encoder, 346, {
       label: "FogView/InjectAndScatter",
     });
     injectPass.setPipeline(injectPipe);
@@ -584,7 +621,7 @@ export class FogView {
           { binding: 7, resource: localLightWork.lookupBinding }
         );
       }
-      const group1 = this.device.createBindGroup({
+      const group1 = this.bindGroups.create(this.device, {
         layout: injectPipe.getBindGroupLayout(1),
         entries: group1Entries,
       });
@@ -594,7 +631,7 @@ export class FogView {
     injectPass.dispatchWorkgroups(Math.ceil(gx / 4), Math.ceil(gy / 4), Math.ceil(gz / 4));
     injectPass.end();
 
-    const integrateGroup = this.device.createBindGroup({
+    const integrateGroup = this.bindGroups.create(this.device, {
       layout: integratePipe.getBindGroupLayout(0),
       entries: [
         { binding: 0, resource: { buffer: this.parametersBuffer } },
@@ -602,7 +639,7 @@ export class FogView {
         { binding: 2, resource: set.integratedView },
       ],
     });
-    const integratePass = beginNativeComputePass(command.gpu_encoder, 136, {
+    const integratePass = beginNativeComputePass(command.gpu_encoder, 347, {
       label: "FogView/Integrate",
     });
     integratePass.setPipeline(integratePipe);
@@ -660,6 +697,7 @@ export class FogView {
       this.retiredSets.push(this.volumeSet);
       this.volumeSet = null;
       this.historyValid = false;
+      this.bindGroups.clear();
     }
     const retired = this.retiredSets.splice(0);
     if (retired.length > 0) {
@@ -690,11 +728,13 @@ export class FogView {
       this.destroySet(set);
     }
     this.retiredSets = [];
+    this.bindGroups.clear();
     this.parametersBuffer.destroy();
     this.volumesBuffer.destroy();
     this.dummyVolumeTex.destroy();
     this.dummyCloudParams.destroy();
     this.dummyCloudBsmTex.destroy();
+    this.dummyHzbTex.destroy();
   }
 }
 

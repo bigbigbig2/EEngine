@@ -896,6 +896,10 @@ function compileSceneGraph(
           return;
         }
         const command = context.encoder as GPUCommandContext;
+        const hzbRes =
+          builtHzb !== undefined
+            ? (resources.get(builtHzb) as GPUTexture & { gpu_texture?: GPUTexture })
+            : null;
         f.fogOwner.encode(
           command,
           f.fog,
@@ -913,10 +917,14 @@ function compileSceneGraph(
                 sampler: owners.surface.neutralLightingEntries.find((e) => e.binding === 16)!
                   .resource as GPUSampler
               }
-            : undefined
+            : undefined,
+          hzbRes ? (hzbRes.gpu_texture ?? hzbRes) : null
         );
       }
     );
+    if (builtHzb !== undefined) {
+      fogNode.read(builtHzb);
+    }
     if (clusters) {
       fogNode.read(clusters.parameters);
       fogNode.read(clusters.data);
