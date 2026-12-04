@@ -591,21 +591,31 @@ fn gi_query_attributes(directory: u32, row: u32, primitive: u32, barycentrics: v
   if dot(rawNormal, rawNormal) > 1.0e-20 {
     normal = normalize(select(rawNormal, -rawNormal, dot(rawNormal, geometric) < 0.0));
   }
-  let tangent0 = frame_vertex_tangent_v5(vertex, meshlet, format, corners.x);
-  let tangent1 = frame_vertex_tangent_v5(vertex, meshlet, format, corners.y);
-  let tangent2 = frame_vertex_tangent_v5(vertex, meshlet, format, corners.z);
-  let authored = tangent0 * weights.x + tangent1 * weights.y + tangent2 * weights.z;
-  let worldTangent = gi_leaf_affine(transform.objectToWorld, authored.xyz, 0.0);
-  let orthogonal = worldTangent - normal * dot(normal, worldTangent);
-  var tangent = normalize(cross(select(vec3f(0, 0, 1), vec3f(0, 1, 0), abs(normal.z) > 0.9), normal));
-  if dot(orthogonal, orthogonal) > 1.0e-20 {
-    tangent = normalize(orthogonal);
+  var finalTangent: vec4f;
+  if (format.mask & 4u) != 0u {
+    let tangent0 = frame_vertex_tangent_v5(vertex, meshlet, format, corners.x);
+    let tangent1 = frame_vertex_tangent_v5(vertex, meshlet, format, corners.y);
+    let tangent2 = frame_vertex_tangent_v5(vertex, meshlet, format, corners.z);
+    let authored = tangent0 * weights.x + tangent1 * weights.y + tangent2 * weights.z;
+    let worldTangent = gi_leaf_affine(transform.objectToWorld, authored.xyz, 0.0);
+    let orthogonal = worldTangent - normal * dot(normal, worldTangent);
+    var tangent = normalize(cross(select(vec3f(0, 0, 1), vec3f(0, 1, 0), abs(normal.z) > 0.9), normal));
+    if dot(orthogonal, orthogonal) > 1.0e-20 {
+      tangent = normalize(orthogonal);
+    }
+    let determinant = dot(vec3f(inverse[0], inverse[1], inverse[2]),
+      cross(vec3f(inverse[4], inverse[5], inverse[6]), vec3f(inverse[8], inverse[9], inverse[10])));
+    finalTangent = vec4f(tangent, select(-1.0, 1.0, authored.w * determinant >= 0.0));
+  } else {
+    let impUvSet = select(1u, 0u, (format.mask & 8u) != 0u);
+    let tUv0 = frame_vertex_uv_v5(vertex, meshlet, format, corners.x, impUvSet);
+    let tUv1 = frame_vertex_uv_v5(vertex, meshlet, format, corners.y, impUvSet);
+    let tUv2 = frame_vertex_uv_v5(vertex, meshlet, format, corners.z, impUvSet);
+    finalTangent = frame_implicit_tangent_from_edges_v5(first, second, tUv1 - tUv0, tUv2 - tUv0, normal);
   }
-  let determinant = dot(vec3f(inverse[0], inverse[1], inverse[2]),
-    cross(vec3f(inverse[4], inverse[5], inverse[6]), vec3f(inverse[8], inverse[9], inverse[10])));
   attributes.geometric = vec4f(geometric, 1.0);
   attributes.normal = vec4f(normal, 0.0);
-  attributes.tangent = vec4f(tangent, select(-1.0, 1.0, authored.w * determinant >= 0.0));
+  attributes.tangent = finalTangent;
   attributes.color = frame_vertex_color_v5(vertex, meshlet, format, corners.x) * weights.x +
     frame_vertex_color_v5(vertex, meshlet, format, corners.y) * weights.y +
     frame_vertex_color_v5(vertex, meshlet, format, corners.z) * weights.z;

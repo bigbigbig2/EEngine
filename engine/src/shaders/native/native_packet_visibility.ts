@@ -72,8 +72,8 @@ export function nativePacketVisibilityShader(
   const expressions: Record<string, string> = {
     normal: "vec4f(normal, fragment.normal.w)",
     worldNormal: "vec4f(normal, fragment.normal.w)",
-    tangent: "vec4f(tangent, fragment.tangent.w)",
-    worldTangent: "vec4f(tangent, fragment.tangent.w)",
+    tangent: "vec4f(tangent, tangent_w)",
+    worldTangent: "vec4f(tangent, tangent_w)",
     position: "fragment.world_position",
     worldPosition: "fragment.world_position",
     viewDirection:
@@ -83,12 +83,15 @@ export function nativePacketVisibilityShader(
     viewNormal: "view.view_matrix * vec4f(normal, 0.0)"
   };
   for (const [index, name] of ["uv0", "uv1", "uv2"].entries()) {
-    if (!dependencies.has(name)) {
+    const implicitUv0 = index === 0 && needsTangent;
+    if (!dependencies.has(name) && !implicitUv0) {
       continue;
     }
     fields.push(`@location(${3 + index}) ${name}: vec2f,`);
     vertexInputs.push(`output.${name} = surface_source_vertex_uv(local_vertex, ${index}u);`);
-    expressions[name] = `vec4f(fragment.${name}, 0.0, 0.0)`;
+    if (dependencies.has(name)) {
+      expressions[name] = `vec4f(fragment.${name}, 0.0, 0.0)`;
+    }
   }
   if (dependencies.has("vertexColor")) {
     fields.push("@location(6) color: vec4f,");
@@ -107,9 +110,13 @@ export function nativePacketVisibilityShader(
   }
   if (needsTangent) {
     fields.push("@location(9) tangent: vec4f,");
-    vertexInputs.push(`let authored_tangent = surface_source_vertex_tangent(local_vertex);
-    output.tangent = vec4f((transform * vec4f(authored_tangent.xyz, 0.0)).xyz,
-      authored_tangent.w * sign(instance.normal_x.w));`);
+    vertexInputs.push(`if ((resident_v5_format(raster_cluster).mask & 4u) != 0u) {
+      let authored_tangent = surface_source_vertex_tangent(local_vertex);
+      output.tangent = vec4f((transform * vec4f(authored_tangent.xyz, 0.0)).xyz,
+        authored_tangent.w * sign(instance.normal_x.w));
+    } else {
+      output.tangent = vec4f(0.0, 0.0, 0.0, 0.0);
+    }`);
   }
   if (hashed) {
     fields.push("@location(11) object_position: vec3f,", "@location(12) @interpolate(flat) hash_seed: u32,");
@@ -257,7 +264,22 @@ fn native_visibility_fragment(fragment: NativeVisibilityVertex${provoking ? "" :
   ${
     needsTangent
       ? `let fallback = native_visibility_normal(cross(select(vec3f(0.0, 0.0, 1.0), vec3f(0.0, 1.0, 0.0), abs(unflipped.z) > 0.99), unflipped), vec3f(1.0, 0.0, 0.0));
-  let unflipped_tangent = native_visibility_normal(fragment.tangent.xyz - unflipped * dot(unflipped, fragment.tangent.xyz), fallback);
+  var unflipped_tangent = fallback;
+  var tangent_w = 1.0;
+  if (abs(fragment.tangent.w) >= 0.5) {
+    unflipped_tangent = native_visibility_normal(fragment.tangent.xyz - unflipped * dot(unflipped, fragment.tangent.xyz), fallback);
+    tangent_w = fragment.tangent.w;
+  } else {
+    let implicit_t = frame_implicit_tangent_from_edges_v5(
+      dpdx(fragment.world_position.xyz),
+      dpdy(fragment.world_position.xyz),
+      dpdx(fragment.uv0),
+      dpdy(fragment.uv0),
+      unflipped
+    );
+    unflipped_tangent = implicit_t.xyz;
+    tangent_w = implicit_t.w;
+  }
   let tangent = select(unflipped_tangent, -unflipped_tangent, flip);`
       : ""
   }

@@ -82,6 +82,22 @@ export function offlineMaterialInputs(document) {
         normalUvSet: basis, attributeMask: usages[index].geometry.attributeMask | 4 | (basis === 0 ? 8 : 16) } };
     }
   }
+  // Nanite (SIGGRAPH 2021) implicit tangent space: when a material has UV0/UV1
+  // coordinates, derive exact per-triangle tangents analytically in WGSL instead
+  // of storing 4 B/vertex explicit tangent + sign streams (~20% geometry savings).
+  // Set EENGINE_EXPLICIT_TANGENTS=1 to keep explicit authored tangents.
+  if (process.env.EENGINE_EXPLICIT_TANGENTS !== "1") {
+    for (let index = 0; index < usages.length; index++) {
+      const geom = usages[index].geometry;
+      const normalUvBit = geom.normalUvSet === 1 ? 16 : 8;
+      if ((geom.attributeMask & 4) !== 0 && (geom.attributeMask & (normalUvBit | 8)) !== 0) {
+        usages[index] = {
+          ...usages[index],
+          geometry: { ...geom, attributeMask: geom.attributeMask & ~4 }
+        };
+      }
+    }
+  }
   const compatibility = sourceMaterials.map((material, index) => ({
     alphaMode: material.alphaMode ?? "OPAQUE",
     twoSided: material.doubleSided === true,

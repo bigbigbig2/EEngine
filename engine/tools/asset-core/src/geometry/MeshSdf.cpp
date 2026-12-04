@@ -364,12 +364,26 @@ MeshSdfAssetV1 BuildMeshSdfAssetV1(
     Vec3 boundsMin{std::numeric_limits<double>::max(), std::numeric_limits<double>::max(), std::numeric_limits<double>::max()};
     Vec3 boundsMax{-std::numeric_limits<double>::max(), -std::numeric_limits<double>::max(), -std::numeric_limits<double>::max()};
     double maxTriangleArea = 0.0;
+    double totalTriangleArea = 0.0;
     for (const Triangle& triangle : triangles) {
         boundsMin = {std::min(boundsMin.x, triangle.boundsMin.x), std::min(boundsMin.y, triangle.boundsMin.y), std::min(boundsMin.z, triangle.boundsMin.z)};
         boundsMax = {std::max(boundsMax.x, triangle.boundsMax.x), std::max(boundsMax.y, triangle.boundsMax.y), std::max(boundsMax.z, triangle.boundsMax.z)};
         if (!triangle.degenerate) {
-            maxTriangleArea = std::max(maxTriangleArea, 0.5 * std::sqrt(Length2(Cross(triangle.ab, triangle.ac))));
+            const double area = 0.5 * std::sqrt(Length2(Cross(triangle.ab, triangle.ac)));
+            maxTriangleArea = std::max(maxTriangleArea, area);
+            totalTriangleArea += area;
         }
+    }
+
+    const double maxAssetExtent = std::max({boundsMax.x - boundsMin.x, boundsMax.y - boundsMin.y, boundsMax.z - boundsMin.z});
+    const double worldScale = double(kMeshSdfBrixelMetresV1) / double(brixelSize);
+    const double maxWorldExtent = maxAssetExtent * worldScale;
+    const double totalWorldArea = totalTriangleArea * worldScale * worldScale;
+    // Skip tiny props (< 20 cm extent and < 0.02 m^2 total area) that contribute negligible GI occlusion
+    // while keeping standard 1 m test fixtures and architectural geometry completely intact.
+    if (maxWorldExtent < kMeshSdfMinWorldExtentMetresV1 && totalWorldArea < kMeshSdfMinWorldAreaMetres2V1) {
+        result.stats.wallMilliseconds = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+        return result;
     }
 
     auto computeMipDims = [&](float candidateBrixel, std::uint32_t mip, std::array<float, 3>& originOut,
@@ -403,17 +417,17 @@ MeshSdfAssetV1 BuildMeshSdfAssetV1(
         return true;
     };
 
-    // Fast O(1) power-of-two jump for oversized assets (e.g. multi-km terrain/ground planes)
-    // using a conservative single-triangle surface lower bound and grid-dimension limits.
-    // Normal-sized assets never trigger this and keep `brixelSize` bit-exact.
+    // Fast O(1) power-of-two jump for large assets (UE5 Lumen adaptive resolution cap <= 48 brixels/axis).
+    // Standard 1 m assets stay <= 10 brixels and keep `brixelSize` bit-exact.
     float effectiveBrixel = brixelSize;
     for (;;) {
         std::array<float, 3> probeOrigin{};
         std::array<std::uint32_t, 3> probeDims{};
         const double span0 = double(effectiveBrixel) * kMeshSdfBrickSpanV1;
         const bool dimsOk = computeMipDims(effectiveBrixel, 0u, probeOrigin, probeDims);
+        const bool axisCapOk = maxAssetExtent <= double(effectiveBrixel) * kMeshSdfTargetMaxAxisBrixelsV1;
         const bool areaOk = maxTriangleArea <= double(kMeshSdfTargetAssetBricksV1) * 2.0 * span0 * span0;
-        if (dimsOk && areaOk) {
+        if (dimsOk && axisCapOk && areaOk) {
             break;
         }
         const float next = effectiveBrixel * 2.0f;

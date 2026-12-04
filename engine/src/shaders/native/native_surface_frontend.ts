@@ -261,48 +261,7 @@ export function nativeSurfaceAttributeWgsl(
   let normal_${point.name} = select(unflipped_${point.name}, -unflipped_${point.name}, flip_${point.name});`);
       }
     }
-    if (needTangent) {
-      const tangentPoints = points.filter((point) => needs(point.kinds, [6, 12]));
-      body.push(`  {
-    let n_sign = sign(${instanceRef}.normal_x.w);
-    let a0 = ${instanceRef}.source.current_affine_0;
-    let a1 = ${instanceRef}.source.current_affine_1;
-    let a2 = ${instanceRef}.source.current_affine_2;
-    let transform = mat3x3f(
-      vec3f(a0.x, a1.x, a2.x),
-      vec3f(a0.y, a1.y, a2.y),
-      vec3f(a0.z, a1.z, a2.z)
-    );
-    let authored0 = frame_vertex_tangent_v5(surface_cluster.vertex_byte, v5_m, v5_f, setup.vertices.x);
-    let authored1 = frame_vertex_tangent_v5(surface_cluster.vertex_byte, v5_m, v5_f, setup.vertices.y);
-    let authored2 = frame_vertex_tangent_v5(surface_cluster.vertex_byte, v5_m, v5_f, setup.vertices.z);`);
-      if (tangentPoints.length > 1) {
-        body.push(`    let tangent0 = vec4f(transform * authored0.xyz, authored0.w * n_sign);
-    let tangent1 = vec4f(transform * authored1.xyz, authored1.w * n_sign);
-    let tangent2 = vec4f(transform * authored2.xyz, authored2.w * n_sign);`);
-      }
-      for (const point of tangentPoints) {
-        const rawExpr =
-          tangentPoints.length === 1
-            ? `let raw_obj = authored0 * weights_${point.name}.x + authored1 * weights_${point.name}.y + authored2 * weights_${point.name}.z;
-      let raw = vec4f(transform * raw_obj.xyz, raw_obj.w * n_sign);`
-            : `let raw = ${weighted(point, "tangent")};`;
-        body.push(`    {
-      ${rawExpr}
-      let unflipped = unflipped_${point.name};
-      let fallback = native_safe_normal(cross(select(vec3f(0.0, 0.0, 1.0),
-        vec3f(0.0, 1.0, 0.0), abs(unflipped.z) > 0.99), unflipped), vec3f(1.0, 0.0, 0.0));
-      let tangent = native_safe_normal(raw.xyz - unflipped * dot(unflipped, raw.xyz), fallback);
-      let value = vec4f(select(tangent, -tangent, flip_${point.name}), raw.w);`);
-        for (const kind of [6, 12]) {
-          if (point.kinds.has(kind)) {
-            body.push(`      result.${point.name}.input_${kind} = value;`);
-          }
-        }
-        body.push("    }");
-      }
-      body.push("  }");
-    }
+    const hasUv0 = allKinds.has(1);
     for (const kind of [1, 2, 3, 4]) {
       if (!allKinds.has(kind)) {
         continue;
@@ -321,20 +280,120 @@ export function nativeSurfaceAttributeWgsl(
       } else {
         // Interpolate UV sets as vec2f (halves FMAs and VGPRs vs vec4f), computing x/y analytically from center + dBary.
         const uvSet = kind - 1;
-        body.push(`  {
+        if (kind === 1 && needTangent) {
+          body.push(`  let uv0_set0 = frame_vertex_uv_v5(surface_cluster.vertex_byte, v5_m, v5_f, setup.vertices.x, 0u);
+  let uv1_set0 = frame_vertex_uv_v5(surface_cluster.vertex_byte, v5_m, v5_f, setup.vertices.y, 0u);
+  let uv2_set0 = frame_vertex_uv_v5(surface_cluster.vertex_byte, v5_m, v5_f, setup.vertices.z, 0u);
+  {
+    let uv_c = uv0_set0 * weights_center.x + uv1_set0 * weights_center.y + uv2_set0 * weights_center.z;`);
+          if (centerKinds.has(kind)) {
+            body.push(`    result.center.input_${kind} = vec4f(uv_c, 0.0, 0.0);`);
+          }
+          if (neighborKinds.has(kind)) {
+            body.push(`    result.x.input_${kind} = vec4f(uv_c + uv0_set0 * interpolation.dx.x + uv1_set0 * interpolation.dx.y + uv2_set0 * interpolation.dx.z, 0.0, 0.0);`);
+            body.push(`    result.y.input_${kind} = vec4f(uv_c + uv0_set0 * interpolation.dy.x + uv1_set0 * interpolation.dy.y + uv2_set0 * interpolation.dy.z, 0.0, 0.0);`);
+          }
+          body.push("  }");
+        } else {
+          body.push(`  {
     let uv0 = frame_vertex_uv_v5(surface_cluster.vertex_byte, v5_m, v5_f, setup.vertices.x, ${uvSet}u);
     let uv1 = frame_vertex_uv_v5(surface_cluster.vertex_byte, v5_m, v5_f, setup.vertices.y, ${uvSet}u);
     let uv2 = frame_vertex_uv_v5(surface_cluster.vertex_byte, v5_m, v5_f, setup.vertices.z, ${uvSet}u);
     let uv_c = uv0 * weights_center.x + uv1 * weights_center.y + uv2 * weights_center.z;`);
-        if (centerKinds.has(kind)) {
-          body.push(`    result.center.input_${kind} = vec4f(uv_c, 0.0, 0.0);`);
+          if (centerKinds.has(kind)) {
+            body.push(`    result.center.input_${kind} = vec4f(uv_c, 0.0, 0.0);`);
+          }
+          if (neighborKinds.has(kind)) {
+            body.push(`    result.x.input_${kind} = vec4f(uv_c + uv0 * interpolation.dx.x + uv1 * interpolation.dx.y + uv2 * interpolation.dx.z, 0.0, 0.0);`);
+            body.push(`    result.y.input_${kind} = vec4f(uv_c + uv0 * interpolation.dy.x + uv1 * interpolation.dy.y + uv2 * interpolation.dy.z, 0.0, 0.0);`);
+          }
+          body.push("  }");
         }
-        if (neighborKinds.has(kind)) {
-          body.push(`    result.x.input_${kind} = vec4f(uv_c + uv0 * interpolation.dx.x + uv1 * interpolation.dx.y + uv2 * interpolation.dx.z, 0.0, 0.0);`);
-          body.push(`    result.y.input_${kind} = vec4f(uv_c + uv0 * interpolation.dy.x + uv1 * interpolation.dy.y + uv2 * interpolation.dy.z, 0.0, 0.0);`);
-        }
-        body.push("  }");
       }
+    }
+    if (needTangent) {
+      const tangentPoints = points.filter((point) => needs(point.kinds, [6, 12]));
+      body.push("  {");
+      for (const point of tangentPoints) {
+        body.push(`    var raw_tangent_${point.name} = vec4f(0.0, 0.0, 0.0, 1.0);`);
+      }
+      body.push(`    let has_authored_tangent = (v5_f.mask & 4u) != 0u;
+    if (has_authored_tangent) {
+      let n_sign = sign(${instanceRef}.normal_x.w);
+      let a0 = ${instanceRef}.source.current_affine_0;
+      let a1 = ${instanceRef}.source.current_affine_1;
+      let a2 = ${instanceRef}.source.current_affine_2;
+      let transform = mat3x3f(
+        vec3f(a0.x, a1.x, a2.x),
+        vec3f(a0.y, a1.y, a2.y),
+        vec3f(a0.z, a1.z, a2.z)
+      );
+      let authored0 = frame_vertex_tangent_v5(surface_cluster.vertex_byte, v5_m, v5_f, setup.vertices.x);
+      let authored1 = frame_vertex_tangent_v5(surface_cluster.vertex_byte, v5_m, v5_f, setup.vertices.y);
+      let authored2 = frame_vertex_tangent_v5(surface_cluster.vertex_byte, v5_m, v5_f, setup.vertices.z);`);
+      if (tangentPoints.length > 1) {
+        body.push(`      let tangent0 = vec4f(transform * authored0.xyz, authored0.w * n_sign);
+      let tangent1 = vec4f(transform * authored1.xyz, authored1.w * n_sign);
+      let tangent2 = vec4f(transform * authored2.xyz, authored2.w * n_sign);`);
+      }
+      for (const point of tangentPoints) {
+        if (tangentPoints.length === 1) {
+          body.push(`      let raw_obj = authored0 * weights_${point.name}.x + authored1 * weights_${point.name}.y + authored2 * weights_${point.name}.z;
+      raw_tangent_${point.name} = vec4f(transform * raw_obj.xyz, raw_obj.w * n_sign);`);
+        } else {
+          body.push(`      raw_tangent_${point.name} = ${weighted(point, "tangent")};`);
+        }
+      }
+      if (hasUv0) {
+        body.push(`    } else {
+      var imp_uv0 = uv0_set0;
+      var imp_uv1 = uv1_set0;
+      var imp_uv2 = uv2_set0;
+      if ((v5_f.mask & 8u) == 0u) {
+        imp_uv0 = frame_vertex_uv_v5(surface_cluster.vertex_byte, v5_m, v5_f, setup.vertices.x, 1u);
+        imp_uv1 = frame_vertex_uv_v5(surface_cluster.vertex_byte, v5_m, v5_f, setup.vertices.y, 1u);
+        imp_uv2 = frame_vertex_uv_v5(surface_cluster.vertex_byte, v5_m, v5_f, setup.vertices.z, 1u);
+      }`);
+      } else {
+        body.push(`    } else {
+      let imp_uv_set = select(1u, 0u, (v5_f.mask & 8u) != 0u);
+      let imp_uv0 = frame_vertex_uv_v5(surface_cluster.vertex_byte, v5_m, v5_f, setup.vertices.x, imp_uv_set);
+      let imp_uv1 = frame_vertex_uv_v5(surface_cluster.vertex_byte, v5_m, v5_f, setup.vertices.y, imp_uv_set);
+      let imp_uv2 = frame_vertex_uv_v5(surface_cluster.vertex_byte, v5_m, v5_f, setup.vertices.z, imp_uv_set);`);
+      }
+      body.push(`      let imp_e1 = setup.position.p1.xyz - setup.position.p0.xyz;
+      let imp_e2 = setup.position.p2.xyz - setup.position.p0.xyz;
+      let imp_duv1 = imp_uv1 - imp_uv0;
+      let imp_duv2 = imp_uv2 - imp_uv0;
+      let imp_det = imp_duv1.x * imp_duv2.y - imp_duv1.y * imp_duv2.x;
+      let imp_valid = abs(imp_det) > 1e-12;
+      let imp_sign = select(-1.0, 1.0, imp_det >= 0.0);
+      let imp_t = select(vec3f(0.0), (imp_e1 * imp_duv2.y - imp_e2 * imp_duv1.y) * imp_sign, imp_valid);
+      let imp_geo = cross(imp_e1, imp_e2);`);
+      for (const point of tangentPoints) {
+        body.push(`      raw_tangent_${point.name} = vec4f(imp_t, select(1.0, select(-1.0, 1.0, imp_det * dot(unflipped_${point.name}, imp_geo) >= 0.0), imp_valid));`);
+      }
+      body.push("    }");
+      for (const point of tangentPoints) {
+        body.push(`    {
+      let raw = raw_tangent_${point.name};
+      let unflipped = unflipped_${point.name};
+      let fallback = native_safe_normal(cross(select(vec3f(0.0, 0.0, 1.0),
+        vec3f(0.0, 1.0, 0.0), abs(unflipped.z) > 0.99), unflipped), vec3f(1.0, 0.0, 0.0));
+      let proj = raw.xyz - unflipped * dot(unflipped, raw.xyz);
+      let proj_len2 = dot(proj, proj);
+      let valid_t = proj_len2 > 1e-20;
+      let tangent = select(fallback, proj * inverseSqrt(proj_len2), valid_t);
+      let t_w = select(1.0, raw.w, valid_t || has_authored_tangent);
+      let value = vec4f(select(tangent, -tangent, flip_${point.name}), t_w);`);
+        for (const kind of [6, 12]) {
+          if (point.kinds.has(kind)) {
+            body.push(`      result.${point.name}.input_${kind} = value;`);
+          }
+        }
+        body.push("    }");
+      }
+      body.push("  }");
     }
     for (const point of points) {
       const expressions: Record<number, string> = {

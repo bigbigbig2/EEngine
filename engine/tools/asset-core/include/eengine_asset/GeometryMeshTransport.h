@@ -36,10 +36,22 @@ inline std::vector<unsigned char> EncodeGeometryMeshTransport(const std::vector<
         const auto headers = Word(header, 48u), triangleBegin = Word(header, 52u);
         const auto vertexBegin = Word(header, 56u), payload = Word(header, 60u);
         if (!meshlets || meshlets > 128u || payload < 64u || payload > decoded.size() - group ||
-            payload % 16u || headers < 64u || std::uint64_t(headers) + meshlets * 44ull > triangleBegin ||
-            triangleBegin > vertexBegin || vertexBegin > payload) return {};
+            payload % 16u || headers < 64u || triangleBegin > vertexBegin || vertexBegin > payload) return {};
+        // Support both V4 (44 B) and OEGPACK 7 V5 (56 B) meshlet headers.
+        // V4 and V5 share identical offsets for vertexCount (0), triangleCount (1) and triangleByteOffset (8).
+        const std::uint64_t headerSpan = triangleBegin >= headers ? (triangleBegin - headers) : 0ull;
+        const std::uint64_t v5Span = std::uint64_t(meshlets) * 56ull;
+        const std::uint64_t v4Span = std::uint64_t(meshlets) * 44ull;
+        std::size_t meshletStride = 0u;
+        if (headerSpan >= v5Span && headerSpan - v5Span < 16ull) {
+            meshletStride = 56u;
+        } else if (headerSpan >= v4Span && headerSpan - v4Span < 16ull) {
+            meshletStride = 44u;
+        } else {
+            return {};
+        }
         for (std::size_t local = 0u; local < meshlets; ++local) {
-            const auto* meshlet = header + headers + local * 44u;
+            const auto* meshlet = header + headers + local * meshletStride;
             const auto vertices = meshlet[0], triangles = meshlet[1];
             const auto at = Word(meshlet, 8u);
             if (!vertices || vertices > 128u || !triangles || triangles > 128u ||

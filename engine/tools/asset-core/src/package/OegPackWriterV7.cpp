@@ -443,7 +443,8 @@ OegPackV7Summary ValidateOegPackV7File(const std::string& path, bool verifyPages
             page.firstGroup >= groups.size() || page.groupCount == 0u) throw std::runtime_error("Invalid geometry page record");
         const auto* geometryBlock = bytes.data() + blockOffset + std::size_t(pageId) * 128u;
         if (pageId == bootstrapPrefix) skipPartInstanceBlob();
-        if (Word(geometryBlock,48u) > 1u || Word(geometryBlock + 64u,48u) > 1u) throw std::runtime_error("OEGPACK 7 blocks admit raw / Zstd only");
+        if (Word(geometryBlock,48u) > 2u || Word(geometryBlock + 64u,48u) > 1u)
+            throw std::runtime_error("OEGPACK 7 geometry blocks admit codec 0..2 and query blocks admit raw / Zstd only");
         auto decoded = DecodeBlock(input, fileBytes, geometryBlock, 0u, pageId, cursor, verifyPages);
         auto queryPage = DecodeBlock(input, fileBytes, geometryBlock + 64u, 1u, pageId, cursor, verifyPages);
         if (pageId < bootstrapPrefix) firstFrameEnd = cursor;

@@ -424,7 +424,7 @@ export async function openOegPackV7(source: RangeReadablePack, options: OegPackV
     if ((page.flags & ~GROUP_BOOTSTRAP) !== 0 || page.decodedBytes === 0 || page.decodedBytes > 262144 || page.firstGroup >= groupCount || page.groupCount === 0)
       fail("Invalid geometry page record");
     const at = blockOffset + p * 128;
-    if (w(at + 48) > 1 || w(at + 64 + 48) > 1) fail("OEGPACK 7 blocks admit raw / Zstd only");
+    if (w(at + 48) > 2 || w(at + 64 + 48) > 1) fail("OEGPACK 7 geometry blocks admit codec 0..2 and query blocks admit raw / Zstd only");
     let geometry: AssetBlock, query: AssetBlock;
     try {
       geometry = readAssetBlock(view, at);

@@ -266,7 +266,7 @@ test("OEGPACK 7 oracle: C++ and TS agree on species + cell packs and reject §3.
     },
     "PART_PROXY 带 bootstrap": (b, l) => setGroupFlags(b, l, proxyGroups[0], l.groupFlags(proxyGroups[0]) | BOOT),
     "普通资产 0 bootstrap 页": (b, l) => l.v.setUint32(part.at + 100, 0, true),
-    "codec 2 几何块": (b, l) => l.v.setUint32(l.blocks + 48, 2, true),
+    "codec 2 查询块": (b, l) => l.v.setUint32(l.blocks + 64 + 48, 2, true),
     "非 bootstrap 页块偏移落进首帧范围": (b, l) => {
       const p = ts.bootstrapPageCount;
       assert.ok(p < l.pageCount, "no non-bootstrap page");
@@ -280,7 +280,7 @@ test("OEGPACK 7 oracle: C++ and TS agree on species + cell packs and reject §3.
     "首帧范围违例（非前缀页标 bootstrap）": /bootstrap pages are not a page-id prefix/,
     "PART_PROXY 带 bootstrap": /PART_PROXY group must be an unpaged, non-bootstrap header/,
     "普通资产 0 bootstrap 页": /asset bootstrap cut is incomplete/,
-    "codec 2 几何块": /OEGPACK 7 blocks admit raw \/ Zstd only/,
+    "codec 2 查询块": /OEGPACK 7 geometry blocks admit codec 0\.\.2 and query blocks admit raw \/ Zstd only/,
     "非 bootstrap 页块偏移落进首帧范围": /asset block (extent|coverage)/
   };
   let rejected = 0;

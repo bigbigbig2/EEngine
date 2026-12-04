@@ -833,6 +833,7 @@ DomainProduct CookDomain(const MaterialDomain& source, const GeometryCookRecipeV
     config.max_vertices = recipe.meshletMaxVertices; config.min_triangles = recipe.meshletMinTriangles;
     config.partition_size = recipe.groupTargetMeshlets; config.cluster_split_factor = recipe.clusterSplitFactor;
     config.partition_sort = true;
+    config.optimize_clusters_level = 3;
     config.simplify_ratio = recipe.simplifyTargetRatio; config.simplify_threshold = recipe.simplifyFailureRatio;
     config.simplify_permissive = recipe.simplifyPermissive;
     config.simplify_error_merge_previous = 1.0f;
@@ -1217,6 +1218,7 @@ void BuildCoarseClusterLodV5(const CoarseLodInputV5& input, const GeometryCookRe
     config.max_vertices = recipe.meshletMaxVertices; config.min_triangles = recipe.meshletMinTriangles;
     config.partition_size = recipe.groupTargetMeshlets; config.cluster_split_factor = recipe.clusterSplitFactor;
     config.partition_sort = true;
+    config.optimize_clusters_level = 3;
     config.simplify_ratio = recipe.simplifyTargetRatio; config.simplify_threshold = recipe.simplifyFailureRatio;
     config.simplify_permissive = recipe.simplifyPermissive;
     config.simplify_error_merge_previous = 1.0f;

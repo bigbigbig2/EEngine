@@ -1,13 +1,10 @@
-import { openOegPackV7 } from "../.test-dist/assets/OegPackV7.js";
+import { openOegPackV7, decodeOegPackV7Page } from "../.test-dist/assets/OegPackV7.js";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { realpathSync } from "node:fs";
 import { relative } from "node:path";
 import { fileURLToPath } from "node:url";
-import {
-  MemoryRangeReadablePackV6,
-  decodeOegPackPageV5
-} from "../.test-dist/assets/OegPackV6.js";
+import { MemoryRangeReadablePackV6 } from "../.test-dist/assets/OegPackV6.js";
 import { descriptorFromOegPack } from "../.test-dist/assets/geometry-product/OegPackProductProvider.js";
 import { prepareProductResidentAttributes } from "../.test-dist/assets/geometry-product/GeometryProductResidentAttributes.js";
 import {
@@ -51,7 +48,7 @@ export async function verifyGeometryProduct(product, read, onProgress) {
   for (let pageId = 0; pageId < pack.pages.length; pageId++) {
     const entry = pack.pages[pageId],
       refs = product.pages[pageId];
-    const decoded = await decodeOegPackPageV5(
+    const decoded = await decodeOegPackV7Page(
       pageId,
       await read(refs.geometry, 512 * 1024),
       await read(refs.query, 512 * 1024),

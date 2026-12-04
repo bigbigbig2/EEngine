@@ -194,7 +194,7 @@ BuiltOegPackV7 BuildOegPackV7(std::vector<CookedAssetV5> assets, const Hash256& 
         ParallelFor(count, std::max(1u, workerCount), [&](std::size_t local) {
             const std::size_t page = first + local;
             // Mesh transport (codec 2) parses 44-byte V4 meshlet headers; V5 pages stay on Zstd (decision M1-8 (7)).
-            blocks[page * 2u] = EncodeBlock(product.pages[page].bytes, 0u, std::uint32_t(page), false);
+            blocks[page * 2u] = EncodeBlock(product.pages[page].bytes, 0u, std::uint32_t(page), true);
             blocks[page * 2u + 1u] = EncodeBlock(product.queryPages[page], 1u, std::uint32_t(page), false);
         });
         for (std::size_t index = first * 2u; index < (first + count) * 2u; ++index) {

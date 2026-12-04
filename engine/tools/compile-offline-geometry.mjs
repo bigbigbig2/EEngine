@@ -138,7 +138,8 @@ export async function compileOfflineGeometry(options) {
       throw new Error(
         "assemblyPilot is retired; choose bounded assemblyConcurrency for the dependency pipeline"
       );
-    const assemblyConcurrency = options.assemblyConcurrency ?? 1;
+    const assemblyConcurrency =
+      options.assemblyConcurrency ?? Math.min(4, Math.max(1, Math.floor(availableParallelism() / 3)));
     const compressionConcurrency =
       options.compressionConcurrency ??
       Math.max(1, Math.min(4, Math.floor(availableParallelism() / assemblyConcurrency)));

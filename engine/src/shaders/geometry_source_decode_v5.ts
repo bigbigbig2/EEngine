@@ -158,4 +158,42 @@ fn frame_vertex_color_v5(base: u32, m: GeometryV5Meshlet, f: GeometryV5Format, v
   if (f.mask & 32u) == 0u { return vec4f(1.0); }
   return unpack4x8unorm(geometry_v5_u32(base + f.color_offset * m.vertex_count + vertex * 4u));
 }
+/**
+ * Nanite (SIGGRAPH 2021, Karis et al., Slide 134) analytic per-triangle implicit tangent frame.
+ * Computes exact tangent + handedness directly from world/object triangle edges and UV deltas
+ * without relying on 2x2 screen-space quad derivatives (eliminating edge/quad seams).
+ */
+fn frame_implicit_tangent_from_edges_v5(
+  edge1: vec3f,
+  edge2: vec3f,
+  duv1: vec2f,
+  duv2: vec2f,
+  normal: vec3f
+) -> vec4f {
+  let det = duv1.x * duv2.y - duv1.y * duv2.x;
+  let det_sign = select(-1.0, 1.0, det >= 0.0);
+  let raw_t = (edge1 * duv2.y - edge2 * duv1.y) * det_sign;
+  let raw_b = (edge2 * duv1.x - edge1 * duv2.x) * det_sign;
+  let t_proj = raw_t - normal * dot(normal, raw_t);
+  let t_len2 = dot(t_proj, t_proj);
+  let ref_axis = select(vec3f(0.0, 0.0, 1.0), vec3f(0.0, 1.0, 0.0), abs(normal.z) > 0.99);
+  let fb_raw = cross(ref_axis, normal);
+  let fb_len2 = dot(fb_raw, fb_raw);
+  let fallback = select(vec3f(1.0, 0.0, 0.0), fb_raw * inverseSqrt(fb_len2), fb_len2 > 1e-20);
+  let valid = abs(det) > 1e-12 && t_len2 > 1e-20;
+  let tangent = select(fallback, t_proj * inverseSqrt(t_len2), valid);
+  let handedness = select(1.0, select(-1.0, 1.0, dot(cross(normal, tangent), raw_b) >= 0.0), valid);
+  return vec4f(tangent, handedness);
+}
+fn frame_implicit_tangent_v5(
+  p0: vec3f,
+  p1: vec3f,
+  p2: vec3f,
+  uv0: vec2f,
+  uv1: vec2f,
+  uv2: vec2f,
+  normal: vec3f
+) -> vec4f {
+  return frame_implicit_tangent_from_edges_v5(p1 - p0, p2 - p0, uv1 - uv0, uv2 - uv0, normal);
+}
 `;

@@ -44,8 +44,13 @@ inline constexpr float kMeshSdfBrixelMetresV1 = 0.1f;
 inline constexpr std::uint32_t kMeshSdfMaxAssetBricksV1 = 1u << 20u;
 /** Bound on triangle-brick candidate pairs of one asset and mip (1 GiB of scratch). */
 inline constexpr std::uint64_t kMeshSdfMaxBrickPairsV1 = 1ull << 26u;
-/** Per-asset auto-coarsening budget: oversized assets double brixelSize until they fit (16 MiB decoded). */
-inline constexpr std::uint32_t kMeshSdfTargetAssetBricksV1 = 32768u;
+/** Per-asset auto-coarsening budget (UE5 Lumen sparse SDF policy): oversized assets double
+ * brixelSize until they fit 1024 bricks (512 KiB decoded / asset) and <= 48 brixels on max axis. */
+inline constexpr std::uint32_t kMeshSdfTargetAssetBricksV1 = 1024u;
+inline constexpr double kMeshSdfTargetMaxAxisBrixelsV1 = 48.0;
+/** Tiny decorative props below 20 cm world extent and 0.02 m^2 surface area skip per-asset SDF bricks. */
+inline constexpr double kMeshSdfMinWorldExtentMetresV1 = 0.20;
+inline constexpr double kMeshSdfMinWorldAreaMetres2V1 = 0.02;
 /** Scratch pair budget for auto-coarsening (64 MiB) before doubling brixelSize. */
 inline constexpr std::uint64_t kMeshSdfTargetBrickPairsV1 = 1ull << 22u;
 
