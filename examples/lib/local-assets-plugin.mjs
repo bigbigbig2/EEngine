@@ -12,6 +12,8 @@ import { localAssetPaths, localAssetScenes } from "./local-asset-paths.mjs";
 const MAX_OPEN_FILES = 512;
 /** Ranges up to this size are read into memory and sent in one write. */
 const MAX_BUFFERED_RANGE = 32 * 1024 * 1024;
+/** Content-addressed release artifacts (64-hex SHA-256 basename) are immutable once published. */
+const IMMUTABLE_CAS_FILE = /[\\/][0-9a-f]{64}\.[a-z0-9]+$/iu;
 
 const isWithin = (root, path) => {
   const name = relative(root, path);
@@ -104,14 +106,18 @@ export function localAssetMounts(name, mounts) {
           return;
         }
         try {
+          const isImmutable = !mount.file && IMMUTABLE_CAS_FILE.test(source);
           // Also reject symlinks/junctions escaping a mount's physical root.
-          if (!mount.file && !isWithin(await cachedRealpath(mount.root), await cachedRealpath(source))) {
-            response.writeHead(403).end("Invalid local asset path");
-            return;
+          if (!mount.file) {
+            const resolvedSource = isImmutable ? await cachedRealpath(source) : await realpath(source);
+            if (!isWithin(await cachedRealpath(mount.root), resolvedSource)) {
+              response.writeHead(403).end("Invalid local asset path");
+              return;
+            }
           }
-          // Single-file mounts (release.json, scene-info.json) may be rewritten
-          // by a re-cook; only immutable directory mounts reuse handles.
-          const shared = mount.file ? undefined : await openShared(source);
+          // Non-CAS files (release.json, *-meta.json, scene-info.json, etc.) may be rewritten
+          // by a re-cook; only immutable content-addressed shard/locator/startup files reuse handles.
+          const shared = isImmutable ? await openShared(source) : undefined;
           const info = shared ?? (await stat(source));
           const isFile = shared ? shared.isFile : info.isFile();
           if (!isFile) {
