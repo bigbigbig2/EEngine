@@ -7,7 +7,12 @@ import { GeometryQueryWorkingSet } from "../../gpu/GeometryQueryWorkingSet.js";
 import type { GpuScene, InstanceSetHandle } from "../../gpu/GpuScene.js";
 import type { ResourceAccounting } from "../../gpu/ResourceAccounting.js";
 import type { GeometryQueryGeometryLease, VirtualGeometryResidency } from "../../gpu/VirtualGeometryResidency.js";
+import {
+  GEOMETRY_QUERY_DIRECTORY_CLUSTER_BYTES,
+  GEOMETRY_QUERY_DIRECTORY_HEADER_BYTES
+} from "../../gpu/GeometryQueryDirectory.js";
 import { GiSceneQuery, type GiSceneQueryDomain } from "./GiSceneQuery.js";
+import { GI_SCENE_ASSET_BYTES, GI_SCENE_NODE_BYTES } from "./GiSceneIndex.js";
 
 /** Domain box: half extent around the camera and the inner box that keeps it. */
 export interface GiLeaseWindow {
@@ -28,18 +33,44 @@ export interface GiSceneGeneration {
 
 interface Pending {
   readonly tier: "coarse" | "fine";
+  readonly reason: "refresh" | "upgrade";
   readonly window: GiLeaseWindow;
+  readonly queryBytes: number;
+  readonly fineErrorIndex: number;
   readonly source: GeometryQueryInstanceSnapshot;
   sets: readonly { product: VirtualGeometryResidency; set: GeometryQueryWorkingSet }[];
   readonly cuts: (GeometryQueryCut | undefined)[];
+  readonly selectedErrors: number[];
+  readonly requested: boolean[];
   building: boolean;
 }
 
 export const GI_LEASE_MAX_BYTES_PERFORMANCE = 64 * 1024 * 1024;
 export const GI_LEASE_MAX_BYTES_QUALITY = 128 * 1024 * 1024;
-const QUERY_BYTES = 48 * 1024 * 1024;
 /** Object-space coverage error admitted for assets outside the clipmap domain (far tier). */
 const FAR_ERROR = 0.25;
+/** Progressive object-space coverage-error ladder for fine-tier GI cuts when a scene's
+ * full exact-leaf cut exceeds the admitted query metadata budget (0 = exact leaves,
+ * unchanged for normal scenes; coarser steps remain finer than the 0.10 m World SDF voxel). */
+const FINE_ERROR_LADDER: readonly number[] = Object.freeze([0, 0.01, 0.03, 0.08, FAR_ERROR]);
+
+function estimateTopReserveBytes(instanceCount: number): number {
+  const leafCount = 2 ** Math.ceil(Math.log2(Math.max(1, instanceCount)));
+  return leafCount * 64 + 2 * 1024 * 1024;
+}
+
+function estimateCutIndexBytes(cut: GeometryQueryCut): number {
+  const directoryBytes =
+    GEOMETRY_QUERY_DIRECTORY_HEADER_BYTES +
+    cut.clusters.length * (GEOMETRY_QUERY_DIRECTORY_CLUSTER_BYTES + 4) +
+    4 +
+    cut.primitiveCount * 4;
+  return (
+    directoryBytes +
+    cut.assets.length * GI_SCENE_ASSET_BYTES +
+    cut.clusters.length * 2 * GI_SCENE_NODE_BYTES
+  );
+}
 
 /**
  * Clipmap-domain geometry leases for the B1 World field. Per Product a GPU working set
@@ -55,6 +86,9 @@ export class GiSceneLease {
   private serial = 0;
   private stopped = false;
   private failure: unknown;
+  private fineErrorIndex = 0;
+  private coarseSufficient = false;
+  private lastQueryBytes = 0;
   private readonly retiring = new Set<Promise<void>>();
 
   constructor(
@@ -100,15 +134,31 @@ export class GiSceneLease {
     readonly trailingTransactions: boolean;
     /** When true (G3a non-structural patch), attempt in-place snapshot/transform refresh instead of lease rebuild. */
     readonly allowInPlaceRefresh?: boolean;
+    /** Admitted GPU byte budget for GiSceneQuery metadata + BVH + optional triangle cache. */
+    readonly maxQueryBytes?: number;
   }): void {
-    if (this.stopped) return;
+    if (this.stopped) {
+      return;
+    }
     if (this.failure !== undefined) {
       const error = this.failure;
       this.failure = undefined;
       throw error;
     }
+    const maxBindingBudget = Math.floor(this.device.limits.maxStorageBufferBindingSize * 0.75);
+    const queryBytes = Math.max(
+      16 * 1024 * 1024,
+      Math.min(input.maxQueryBytes ?? GI_LEASE_MAX_BYTES_PERFORMANCE, maxBindingBudget)
+    );
+    if (queryBytes > this.lastQueryBytes) {
+      this.fineErrorIndex = 0;
+      this.coarseSufficient = false;
+    }
+    this.lastQueryBytes = queryBytes;
     // Another command's uncommitted GpuScene mutation: nothing can be captured this frame.
-    if (!this.scene.queryBindingsReadable(command)) return;
+    if (!this.scene.queryBindingsReadable(command)) {
+      return;
+    }
     let stale = this.current !== null && !this.current.source.isCurrent(command);
     const outside = this.current === null || !this.contains(input.window);
     if (
@@ -123,7 +173,10 @@ export class GiSceneLease {
       this.current.query.invalidateTopLevel();
       stale = false;
     }
-    const needsFineUpgrade = this.current !== null && this.current.tier === "coarse";
+    const needsFineUpgrade =
+      this.current !== null &&
+      this.current.tier === "coarse" &&
+      !this.coarseSufficient;
     if ((stale || outside || needsFineUpgrade) && this.pending === null && input.products.length > 0) {
       // A trailing transaction may still mutate GpuScene before this command finishes; the
       // capture would then fail its own currentness guard. Drop this frame's demand and
@@ -132,92 +185,328 @@ export class GiSceneLease {
         // Cold-start progressive readiness: build Gen 1 immediately from already-resident
         // coarse pages so GI lights up right away, then seamlessly upgrade to the exact
         // fine clipmap cut in the background while Gen 1 stays live.
-        const tier: "coarse" | "fine" = this.current === null ? "coarse" : "fine";
-        this.begin(command, input, tier);
+        const reason: "refresh" | "upgrade" = this.current === null || stale || outside ? "refresh" : "upgrade";
+        const tier: "coarse" | "fine" =
+          this.current === null || (reason === "refresh" && this.coarseSufficient) ? "coarse" : "fine";
+        this.begin(command, input, tier, reason, queryBytes);
       }
       return;
     }
     const pending = this.pending;
-    if (pending === null || pending.building) return;
+    if (pending === null || pending.building) {
+      return;
+    }
     if (!pending.source.isCurrent(command)) {
       this.abandon(pending);
       return;
     }
-    for (const { set } of pending.sets) set.encode(command, frameIndex);
     const streaming = this.streaming();
-    void Promise.all(pending.sets.map(async ({ set }, index) => {
-      const cut = await set.consumeCompleted(frameIndex - 2, streaming);
-      if (cut !== undefined) pending.cuts[index] = cut;
-    })).then(() => this.tryBuild(pending), (error) => { this.failure = error; });
+    let missingCuts = false;
+    for (let index = 0; index < pending.sets.length; index++) {
+      const entry = pending.sets[index]!;
+      const existingCut = pending.cuts[index];
+      if (existingCut === undefined) {
+        entry.set.encode(command, frameIndex);
+        missingCuts = true;
+      } else if (!pending.requested[index] && streaming !== undefined) {
+        streaming.requestQueryCut(entry.product, existingCut, performance.now(), entry.set);
+        pending.requested[index] = true;
+      }
+    }
+    if (!missingCuts) {
+      command.observeSubmission({
+        submitted: () => {
+          queueMicrotask(() => {
+            try {
+              this.tryBuild(pending);
+            } catch (error) {
+              this.failure = error;
+            }
+          });
+        },
+        aborted: () => {},
+        failed: () => {}
+      });
+      return;
+    }
+    void Promise.all(
+      pending.sets.map(async ({ set }, index) => {
+        if (pending.cuts[index] !== undefined) {
+          return;
+        }
+        const cut = await set.consumeCompleted(frameIndex - 2, streaming);
+        if (cut !== undefined) {
+          pending.cuts[index] = cut;
+          if (streaming !== undefined) {
+            pending.requested[index] = true;
+          }
+        }
+      })
+    ).then(
+      () => this.tryBuild(pending),
+      (error) => {
+        this.failure = error;
+      }
+    );
   }
 
   private begin(
     command: GPUCommandContext,
     input: Parameters<GiSceneLease["frame"]>[2],
-    tier: "coarse" | "fine"
+    tier: "coarse" | "fine",
+    reason: "refresh" | "upgrade",
+    queryBytes: number
   ): void {
     const { center, half } = input.window;
     const extent = half * 1.5;
     const window = { center, half: extent };
+    const fineErrorIndex = this.fineErrorIndex;
     // The frame's own field patch may hold GpuScene's pending mutation (encoded before GI);
     // the snapshot then captures that candidate inside this same command.
     const mutation = this.scene.queryBindingsReadable() ? undefined : command;
     const source = new GeometryQueryInstanceSnapshot(this.device, this.scene, input.world, this.accounting, mutation);
     source.encode(command);
-    const pending: Pending = { tier, window, source, sets: [], cuts: input.products.map(() => undefined), building: true };
+    const availableIndexBytes = Math.max(4 * 1024 * 1024, queryBytes - estimateTopReserveBytes(source.count));
+    const pending: Pending = {
+      tier,
+      reason,
+      window,
+      queryBytes,
+      fineErrorIndex,
+      source,
+      sets: [],
+      cuts: input.products.map(() => undefined),
+      selectedErrors: input.products.map(() => (tier === "coarse" ? FAR_ERROR : FINE_ERROR_LADDER[fineErrorIndex] ?? FAR_ERROR)),
+      requested: input.products.map(() => false),
+      building: true
+    };
     this.pending = pending;
-    const domain = { min: [center[0] - extent, center[1] - extent, center[2] - extent] as [number, number, number],
-      max: [center[0] + extent, center[1] + extent, center[2] + extent] as [number, number, number] };
-    void Promise.all(input.products.map(async (product) => ({ product, set: await GeometryQueryWorkingSet.create(
-      this.device, source, product, { domain, voxelSize: half / 8, errorFraction: 0, receiver: [...center] as [number, number, number],
-        angularFootprint: 0, maximumBytes: 64 * 1024 * 1024,
-        // Two-tier lease (B1 production): Gen 1 ("coarse") uses coarse coverage-error cuts
-        // so cold-start GI lights up immediately from resident coarse geometry; Gen 2 ("fine")
-        // upgrades assets inside the clipmap domain to exact finest pages seamlessly.
-        selectCut: (descriptor, demands) => geometryQueryCut(descriptor, demands.map((demand) =>
-          ({ active: true, domain: null, maximumError: tier === "coarse" ? FAR_ERROR : (demand.active ? 0 : FAR_ERROR) })), "coverage-error") }) }))).then((sets) => {
-      if (this.pending !== pending || this.stopped) {
-        for (const { set } of sets) set.retire();
-        return;
+    const domain = {
+      min: [center[0] - extent, center[1] - extent, center[2] - extent] as [number, number, number],
+      max: [center[0] + extent, center[1] + extent, center[2] + extent] as [number, number, number]
+    };
+    void Promise.all(
+      input.products.map(async (product, productIndex) => ({
+        product,
+        set: await GeometryQueryWorkingSet.create(this.device, source, product, {
+          domain,
+          voxelSize: half / 8,
+          errorFraction: 0,
+          receiver: [...center] as [number, number, number],
+          angularFootprint: 0,
+          maximumBytes: Math.max(64 * 1024 * 1024, queryBytes),
+          // Two-tier lease (B1 production): Gen 1 ("coarse") uses coarse coverage-error cuts
+          // so cold-start GI lights up immediately from resident coarse geometry; Gen 2 ("fine")
+          // picks the finest ladder error whose directory + BVH fits queryBytes BEFORE requesting
+          // query pages from streaming, preventing bank-pool pollution from unbuildable cuts.
+          selectCut: (descriptor, demands) => {
+            if (tier === "coarse") {
+              pending.selectedErrors[productIndex] = FAR_ERROR;
+              return geometryQueryCut(
+                descriptor,
+                demands.map(() => ({
+                  active: true,
+                  domain: null,
+                  maximumError: FAR_ERROR
+                })),
+                "coverage-error"
+              );
+            }
+            let selected = geometryQueryCut(
+              descriptor,
+              demands.map((demand) => ({
+                active: true,
+                domain: null,
+                maximumError: demand.active ? FINE_ERROR_LADDER[fineErrorIndex] ?? FAR_ERROR : FAR_ERROR
+              })),
+              "coverage-error"
+            );
+            let selectedError = FINE_ERROR_LADDER[fineErrorIndex] ?? FAR_ERROR;
+            for (let step = fineErrorIndex; step < FINE_ERROR_LADDER.length; step++) {
+              const candidateError = FINE_ERROR_LADDER[step] ?? FAR_ERROR;
+              const candidate =
+                step === fineErrorIndex
+                  ? selected
+                  : geometryQueryCut(
+                      descriptor,
+                      demands.map((demand) => ({
+                        active: true,
+                        domain: null,
+                        maximumError: demand.active ? candidateError : FAR_ERROR
+                      })),
+                      "coverage-error"
+                    );
+              selected = candidate;
+              selectedError = candidateError;
+              if (estimateCutIndexBytes(candidate) <= availableIndexBytes) {
+                break;
+              }
+            }
+            pending.selectedErrors[productIndex] = selectedError;
+            return selected;
+          }
+        })
+      }))
+    ).then(
+      (sets) => {
+        if (this.pending !== pending || this.stopped) {
+          for (const { set } of sets) {
+            set.retire();
+          }
+          return;
+        }
+        pending.sets = sets;
+        pending.building = false;
+      },
+      (error) => {
+        this.failure = error;
       }
-      pending.sets = sets;
-      pending.building = false;
-    }, (error) => { this.failure = error; });
+    );
+  }
+
+  private stepDownFineCut(pending: Pending): boolean {
+    if (pending.tier !== "fine") {
+      return false;
+    }
+    let currentIndex = pending.fineErrorIndex;
+    for (const error of pending.selectedErrors) {
+      const idx = FINE_ERROR_LADDER.indexOf(error);
+      if (idx > currentIndex) {
+        currentIndex = idx;
+      }
+    }
+    const nextIndex = currentIndex + 1;
+    if (nextIndex >= FINE_ERROR_LADDER.length) {
+      this.coarseSufficient = true;
+      return true;
+    }
+    if ((FINE_ERROR_LADDER[nextIndex] ?? FAR_ERROR) >= FAR_ERROR) {
+      this.coarseSufficient = true;
+    }
+    this.fineErrorIndex = nextIndex;
+    return true;
   }
 
   private tryBuild(pending: Pending): void {
-    if (this.pending !== pending || pending.building || this.stopped) return;
+    if (this.pending !== pending || pending.building || this.stopped) {
+      return;
+    }
     const cuts = pending.cuts;
-    if (cuts.some((cut) => cut === undefined)) return;
-    const ready = pending.sets.every(({ product }, index) => cuts[index]!.pages.every((page) =>
-      product.queryPageReady(page) && product.pageLocation(page) !== undefined));
-    if (!ready) return;
+    if (cuts.some((cut) => cut === undefined)) {
+      return;
+    }
+    const allCoarse = pending.selectedErrors.every((error) => error >= FAR_ERROR);
+    if (
+      pending.reason === "upgrade" &&
+      pending.tier === "fine" &&
+      this.current?.tier === "coarse" &&
+      allCoarse
+    ) {
+      this.coarseSufficient = true;
+      this.abandon(pending);
+      return;
+    }
+    const topReserveBytes = estimateTopReserveBytes(pending.source.count);
+    const estimatedTotalBytes = cuts.reduce((total, cut) => total + estimateCutIndexBytes(cut!), 0);
+    if (estimatedTotalBytes + topReserveBytes > pending.queryBytes && this.stepDownFineCut(pending)) {
+      this.abandon(pending);
+      return;
+    }
+    const ready = pending.sets.every(({ product }, index) =>
+      cuts[index]!.pages.every((page) => product.queryPageReady(page) && product.pageLocation(page) !== undefined)
+    );
+    if (!ready) {
+      return;
+    }
+    if (pending.tier === "fine" && allCoarse) {
+      this.coarseSufficient = true;
+    }
+    const publishedTier: "coarse" | "fine" = pending.tier === "fine" && !allCoarse ? "fine" : "coarse";
     pending.building = true;
     const leases = pending.sets.map(({ product }, index) => product.retainQueryGeometry(undefined, undefined, cuts[index]!));
+    const minimumIndexBytes = leases.reduce(
+      (total, lease) =>
+        total +
+        lease.metadataByteLength +
+        lease.cut.assets.length * GI_SCENE_ASSET_BYTES +
+        lease.cut.clusters.length * 2 * GI_SCENE_NODE_BYTES,
+      0
+    );
+    if (minimumIndexBytes + topReserveBytes > pending.queryBytes && this.stepDownFineCut(pending)) {
+      for (const lease of leases) {
+        lease.release();
+      }
+      this.abandon(pending);
+      return;
+    }
     const extent = pending.window.half;
     const center = pending.window.center;
-    const domain: GiSceneQueryDomain = { low: [center[0] - extent, center[1] - extent, center[2] - extent],
-      high: [center[0] + extent, center[1] + extent, center[2] + extent] };
+    const domain: GiSceneQueryDomain = {
+      low: [center[0] - extent, center[1] - extent, center[2] - extent],
+      high: [center[0] + extent, center[1] + extent, center[2] + extent]
+    };
     void (async () => {
       const transforms = await GeometryQueryTransforms.create(this.device, pending.source, this.accounting);
-      const query = await GiSceneQuery.create(this.device, { sourceSnapshot: pending.source.sourceSnapshot,
-        count: pending.source.count, records: transforms.records, bounds: transforms.bounds }, leases, QUERY_BYTES,
-        // Two-tier lease covers every asset: no domain-exit Unknown (the far tier is present).
-        undefined, this.accounting, true, false, undefined);
+      let query: GiSceneQuery;
+      try {
+        query = await GiSceneQuery.create(
+          this.device,
+          {
+            sourceSnapshot: pending.source.sourceSnapshot,
+            count: pending.source.count,
+            records: transforms.records,
+            bounds: transforms.bounds
+          },
+          leases,
+          pending.queryBytes,
+          // Two-tier lease covers every asset: no domain-exit Unknown (the far tier is present).
+          undefined,
+          this.accounting,
+          true,
+          false,
+          undefined
+        );
+      } catch (error) {
+        transforms.destroy();
+        if (error instanceof RangeError && this.pending === pending && this.stepDownFineCut(pending)) {
+          for (const lease of leases) {
+            lease.release();
+          }
+          this.abandon(pending);
+          return;
+        }
+        throw error;
+      }
       if (this.pending !== pending || this.stopped) {
         await query.retire();
         transforms.destroy();
-        for (const lease of leases) lease.release();
+        for (const lease of leases) {
+          lease.release();
+        }
         return;
       }
       const previous = this.current;
-      this.current = Object.freeze({ serial: ++this.serial, tier: pending.tier, domain, source: pending.source, transforms, query, leases });
+      this.current = Object.freeze({
+        serial: ++this.serial,
+        tier: publishedTier,
+        domain,
+        source: pending.source,
+        transforms,
+        query,
+        leases
+      });
       this.pending = null;
-      for (const { set } of pending.sets) set.retire();
+      for (const { set } of pending.sets) {
+        set.retire();
+      }
       // The previous generation may still be read by an in-flight frame.
-      if (previous !== null) this.release(previous, this.lastFence);
+      if (previous !== null) {
+        this.release(previous, this.lastFence);
+      }
     })().catch((error) => {
-      for (const lease of leases) lease.release();
+      for (const lease of leases) {
+        lease.release();
+      }
       this.failure = error;
     });
   }

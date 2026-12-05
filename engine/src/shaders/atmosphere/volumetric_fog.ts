@@ -16,7 +16,9 @@
 import { LOCAL_LIGHT_TYPES_WGSL } from "../../gpu/GpuLocalLightWorkAbi.js";
 import {
   LIGHT_DATABASE_READ_CHUNK,
+  LIGHT_FLAG_TWO_SIDED,
   POINT_LIGHT_DESCRIPTOR,
+  RECT_AREA_LIGHT_DESCRIPTOR,
   SPOT_LIGHT_DESCRIPTOR,
 } from "../../gpu/LightDatabase.js";
 import { vsmSamplingWgsl } from "../vsm/vsm_sampling.js";
@@ -183,16 +185,18 @@ fn fog_eval_local_light(
   effective_g: f32
 ) -> vec3f {
   let slot = tuple & 0xffffffu;
+  let kind = tuple >> 24u;
   var l_pos = vec3f(0.0);
   var l_color = vec3f(0.0);
   var l_cutoff = 0.0;
   var l_atten = 1.0;
-  if ((tuple >> 24u) == 0u) {
+  var l_min_dist2 = 0.04;
+  if (kind == 0u) {
     let l = ${POINT_LIGHT_DESCRIPTOR.marshalling_method_read}(&light_database, slot);
     l_pos = l.position;
     l_color = l.color;
     l_cutoff = l.distance;
-  } else {
+  } else if (kind == 1u) {
     let l = ${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&light_database, slot);
     l_pos = l.position;
     l_color = l.color;
@@ -201,10 +205,27 @@ fn fog_eval_local_light(
     let d_len = max(length(to_sample), 1e-4);
     let cos_spot = dot(to_sample / d_len, normalize(l.direction));
     l_atten = smoothstep(l.coneCos, l.penumbraCos, cos_spot);
+  } else {
+    let l = ${RECT_AREA_LIGHT_DESCRIPTOR.marshalling_method_read}(&light_database, slot);
+    let to_sample = sample_world - l.position;
+    let rx = max(dot(l.right_half, l.right_half), 1e-8);
+    let ry = max(dot(l.up_half, l.up_half), 1e-8);
+    let u = clamp(dot(to_sample, l.right_half) / rx, -1.0, 1.0);
+    let v = clamp(dot(to_sample, l.up_half) / ry, -1.0, 1.0);
+    l_pos = l.position + l.right_half * u + l.up_half * v;
+    let area = 4.0 * sqrt(rx * ry);
+    l_color = l.color * area;
+    l_cutoff = l.distance;
+    l_min_dist2 = max(0.04, area * 0.25);
+    let from_rect = sample_world - l_pos;
+    let d_len = max(length(from_rect), 1e-4);
+    let raw_cos = dot(from_rect / d_len, l.direction);
+    let two_sided = (l.flags & ${LIGHT_FLAG_TWO_SIDED}u) != 0u;
+    l_atten = select(max(raw_cos, 0.0), abs(raw_cos), two_sided);
   }
   let delta = l_pos - sample_world;
   let dist2 = dot(delta, delta);
-  if (l_cutoff > 0.0 && dist2 >= l_cutoff * l_cutoff) {
+  if (l_cutoff > 0.0 && l_cutoff < 1e18 && dist2 >= l_cutoff * l_cutoff) {
     return vec3f(0.0);
   }
   if (l_atten <= 1e-5) {
@@ -213,13 +234,13 @@ fn fog_eval_local_light(
   let dist = sqrt(max(dist2, 1e-4));
   let l_dir_to = delta / dist;
   var range_window = 1.0;
-  if (l_cutoff > 0.0) {
+  if (l_cutoff > 0.0 && l_cutoff < 1e18) {
     let ratio = dist / l_cutoff;
     let r2 = ratio * ratio;
     let w = max(1.0 - r2 * r2, 0.0);
     range_window = w * w;
   }
-  let falloff = range_window / max(dist2, 0.04);
+  let falloff = range_window / max(dist2, l_min_dist2);
   let phase = fog_hg_phase(clamp(effective_g, -0.92, 0.85), dot(view_dir, l_dir_to));
   return scattering * l_color * (falloff * l_atten * phase);
 }`

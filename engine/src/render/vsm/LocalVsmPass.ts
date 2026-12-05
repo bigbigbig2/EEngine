@@ -333,9 +333,22 @@ export class LocalVsmPass {
     this.rasterNonePipeline = makeRaster("none", LOCAL_VSM_HALF_DRAW_ITEMS, "LocalVSM/raster_none");
   }
 
+  private pipelinesPrepared = false;
+  private prepareJob: Promise<void> | null = null;
+
+  get pipelinesReady(): boolean {
+    return this.pipelinesPrepared;
+  }
+
   async preparePipelines(): Promise<void> {
+    if (this.pipelinesPrepared) {
+      return;
+    }
+    if (this.prepareJob !== null) {
+      return this.prepareJob;
+    }
     this.ensurePipelines();
-    await Promise.all([
+    this.prepareJob = Promise.all([
       this.demandPipeline!.prepare(),
       this.clearFramePipeline!.prepare(),
       this.invalidatePipeline!.prepare(),
@@ -348,7 +361,14 @@ export class LocalVsmPass {
       this.clearAtlasPipeline!.prepare(),
       this.rasterBackPipeline!.prepare(),
       this.rasterNonePipeline!.prepare(),
-    ]);
+    ])
+      .then(() => {
+        this.pipelinesPrepared = true;
+      })
+      .finally(() => {
+        this.prepareJob = null;
+      });
+    return this.prepareJob;
   }
 
   private ensureGeometryExecution(

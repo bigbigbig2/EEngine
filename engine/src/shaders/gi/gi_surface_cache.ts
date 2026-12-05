@@ -960,39 +960,122 @@ fn gi_surface_cache_cosine_sample(normal: vec3f, xi: vec2f) -> vec3f {
   return normalize(r * cos(phi) * tangent + r * sin(phi) * bitangent + localZ * normal);
 }
 
-fn gi_eval_local_light_irradiance(rec: GiLightRecord, pos: vec3f, normal: vec3f) -> vec4f {
+struct GiLocalLightEval {
+  irradiance: vec3f,
+  direction: vec3f,
+  distance: f32,
+}
+
+fn gi_eval_local_light_irradiance(
+  rec: GiLightRecord,
+  pos: vec3f,
+  normal: vec3f,
+  xi: vec2f
+) -> GiLocalLightEval {
+  var result: GiLocalLightEval;
+  result.irradiance = vec3f(0.0);
+  result.direction = vec3f(0.0, 1.0, 0.0);
+  result.distance = 0.0;
   let ltype = u32(rec.posOrDirType.w + 0.5);
-  if ltype == 2u {
+  if (ltype == 2u) {
     let toLight = normalize(rec.posOrDirType.xyz);
     let ndl = max(dot(normal, toLight), 0.0);
-    if ndl <= 0.0 { return vec4f(0.0); }
-    return vec4f(rec.colorRange.xyz * ndl, GI_SURFACE_CACHE_RAY_T_MAX);
+    if (ndl <= 0.0) {
+      return result;
+    }
+    result.irradiance = rec.colorRange.xyz * ndl;
+    result.direction = toLight;
+    result.distance = GI_SURFACE_CACHE_RAY_T_MAX;
+    return result;
+  }
+  if (ltype == 3u) {
+    let dir = rec.spotDirCone.xyz;
+    let twoSided = rec.spotDirCone.w < 0.0;
+    let halfW = abs(rec.spotDirCone.w);
+    let halfH = rec.penumbraRadius.w;
+    let right = rec.penumbraRadius.xyz;
+    let up = cross(dir, right);
+    let toPoint = pos - rec.posOrDirType.xyz;
+    if (!twoSided && dot(toPoint, dir) <= 0.0) {
+      return result;
+    }
+    let range = rec.colorRange.w;
+    var rangeWin = 1.0;
+    if (range > 0.0 && range < 1.0e18) {
+      let cu = clamp(dot(toPoint, right), -halfW, halfW);
+      let cv = clamp(dot(toPoint, up), -halfH, halfH);
+      let closest = rec.posOrDirType.xyz + right * cu + up * cv;
+      let distToRect = length(closest - pos);
+      if (distToRect >= range) {
+        return result;
+      }
+      let ratio = distToRect / range;
+      let r2 = ratio * ratio;
+      let win = max(1.0 - r2 * r2, 0.0);
+      rangeWin = win * win;
+    }
+    let samplePos = rec.posOrDirType.xyz +
+      right * ((xi.x * 2.0 - 1.0) * halfW) +
+      up * ((xi.y * 2.0 - 1.0) * halfH);
+    let delta = samplePos - pos;
+    let dist2 = dot(delta, delta);
+    if (dist2 <= 1e-6) {
+      return result;
+    }
+    let dist = sqrt(dist2);
+    let toLight = delta / dist;
+    let ndl = max(dot(normal, toLight), 0.0);
+    if (ndl <= 0.0) {
+      return result;
+    }
+    let rawCosL = dot(-toLight, dir);
+    let cosL = select(max(rawCosL, 0.0), abs(rawCosL), twoSided);
+    if (cosL <= 0.0) {
+      return result;
+    }
+    let sides = select(1.0, 2.0, twoSided);
+    let atten = (cosL * ndl * rangeWin) / (GI_SURFACE_CACHE_PI * sides * max(dist2, 0.04));
+    result.irradiance = rec.colorRange.xyz * atten;
+    result.direction = toLight;
+    result.distance = dist;
+    return result;
   }
   let delta = rec.posOrDirType.xyz - pos;
   let dist2 = dot(delta, delta);
-  if dist2 <= 1e-6 { return vec4f(0.0); }
+  if (dist2 <= 1e-6) {
+    return result;
+  }
   let dist = sqrt(dist2);
   let range = rec.colorRange.w;
-  if range > 0.0 && dist >= range { return vec4f(0.0); }
+  if (range > 0.0 && range < 1.0e18 && dist >= range) {
+    return result;
+  }
   let toLight = delta / dist;
   let ndl = max(dot(normal, toLight), 0.0);
-  if ndl <= 0.0 { return vec4f(0.0); }
+  if (ndl <= 0.0) {
+    return result;
+  }
   var atten = 1.0 / max(dist2, 0.01);
-  if range > 0.0 {
+  if (range > 0.0 && range < 1.0e18) {
     let ratio = dist / range;
     let r2 = ratio * ratio;
     let win = max(1.0 - r2 * r2, 0.0);
     atten *= win * win;
   }
-  if ltype == 1u {
+  if (ltype == 1u) {
     let spotCos = dot(-toLight, rec.spotDirCone.xyz);
     let coneCos = rec.spotDirCone.w;
     let penCos = rec.penumbraRadius.x;
-    if spotCos <= coneCos { return vec4f(0.0); }
+    if (spotCos <= coneCos) {
+      return result;
+    }
     let t = clamp((spotCos - coneCos) / max(penCos - coneCos, 1e-4), 0.0, 1.0);
     atten *= t * t * (3.0 - 2.0 * t);
   }
-  return vec4f(rec.colorRange.xyz * (atten * ndl), dist);
+  result.irradiance = rec.colorRange.xyz * (atten * ndl);
+  result.direction = toLight;
+  result.distance = dist;
+  return result;
 }
 
 @compute @workgroup_size(${GI_SURFACE_CACHE_WORKGROUP})
@@ -1007,7 +1090,11 @@ fn gi_surface_cache_update_trace(@builtin(global_invocation_id) id: vec3u) {
   }
   let geometry = gi_surface_cache_read_geometry(cellIndex);
   let material = gi_surface_cache_read_material(cellIndex);
-  let origin = geometry.position + geometry.normal * GI_SURFACE_CACHE_RAY_BIAS;
+  let cellDist = length(geometry.position - gi_surface_cache_world.referenceCamera.xyz);
+  // Coarse World SDF (outside the ~7.3 m fine clipmap) uses 0.4 m voxels with a 0.24 m hit threshold;
+  // biasing coarse-zone ray origins to 0.32 m prevents floor/wall cells from self-intersecting on step 0.
+  let rayBias = select(GI_SURFACE_CACHE_RAY_BIAS, 0.32, cellDist > 7.2);
+  let origin = geometry.position + geometry.normal * rayBias;
   var flags = 0u;
   var bounceRadiance = vec3f(0.0);
   var localIrradiance = vec3f(0.0);
@@ -1068,8 +1155,8 @@ fn gi_surface_cache_update_trace(@builtin(global_invocation_id) id: vec3u) {
     if candTotal > 0u {
       let draws = min(candTotal, 4u);
       var wSum = 0.0;
-      var chosenIdx = 0u;
       var chosenIrr = vec3f(0.0);
+      var chosenDir = vec3f(0.0, 1.0, 0.0);
       var chosenDist = 0.0;
       var chosenW = 0.0;
       var rng = seed ^ 0x517cc1b7u;
@@ -1083,25 +1170,30 @@ fn gi_surface_cache_update_trace(@builtin(global_invocation_id) id: vec3u) {
           lightIdx = gi_light_grid_data[pick - pageCount];
         }
         let rec = gi_light_records[lightIdx];
-        let eval4 = gi_eval_local_light_irradiance(rec, geometry.position, geometry.normal);
-        let targetPdf = dot(eval4.xyz, vec3f(0.2126, 0.7152, 0.0722));
+        let lightXi = vec2f(
+          f32(gi_surface_cache_mix32(rng ^ 0x68bc21ebu)) * (1.0 / 4294967295.0),
+          f32(gi_surface_cache_mix32(rng ^ 0x02e5be93u)) * (1.0 / 4294967295.0)
+        );
+        let evalRes = gi_eval_local_light_irradiance(rec, geometry.position, geometry.normal, lightXi);
+        let targetPdf = dot(evalRes.irradiance, vec3f(0.2126, 0.7152, 0.0722));
         let weight = targetPdf * f32(candTotal);
         wSum += weight;
         let u = f32(gi_surface_cache_mix32(rng ^ 0x2c1b3c6du)) * (1.0 / 4294967295.0);
         if weight > 0.0 && u * wSum < weight {
-          chosenIdx = lightIdx;
-          chosenIrr = eval4.xyz;
-          chosenDist = eval4.w;
+          chosenIrr = evalRes.irradiance;
+          chosenDir = evalRes.direction;
+          chosenDist = evalRes.distance;
           chosenW = targetPdf;
         }
       }
       if wSum > 0.0 && chosenW > 0.0 {
-        let rec = gi_light_records[chosenIdx];
-        let ltype = u32(rec.posOrDirType.w + 0.5);
-        let toLight = select(normalize(rec.posOrDirType.xyz - geometry.position), normalize(rec.posOrDirType.xyz), ltype == 2u);
-        let tMax = max(chosenDist - GI_SURFACE_CACHE_RAY_BIAS, 0.02);
-        let lHit = gi_world_trace(origin, toLight, tMax);
-        if lHit.kind == ${1}u {
+        let tMax = max(chosenDist - rayBias, 0.02);
+        let lHit = gi_world_trace(origin, chosenDir, tMax);
+        // gi_world_trace returns Escape (kind 1) on clipmap exit and Unknown (kind 2) with
+        // hit.t >= tMax when a finite shadow ray cleanly reaches tMax through valid resident space
+        // without hitting any obstacle or encountering any UNKNOWN page (which always returns hit.t < tMax).
+        let lightClear = lHit.kind == ${1}u || (lHit.kind == ${2}u && lHit.t >= tMax);
+        if lightClear {
           flags |= GI_SURFACE_CACHE_LOCAL_VALID;
           localIrradiance = chosenIrr * ((wSum / f32(draws)) / max(chosenW, 1e-7));
         } else if lHit.kind == ${0}u {

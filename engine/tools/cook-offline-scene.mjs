@@ -475,6 +475,7 @@ export async function cookOfflineScene(options) {
     cas: options.cas,
     layout: options.layout,
     startupIndex,
+    spatialCellSize: options.spatialCellSize,
     publicationConcurrency: options.publicationConcurrency,
     onProgress: options.onProgress,
     output,

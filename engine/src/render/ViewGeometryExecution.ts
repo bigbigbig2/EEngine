@@ -561,35 +561,64 @@ export class ViewGeometryExecution {
         ? publication.transparentRoutes.length
         : publication.rasterClasses.length) * 2;
     const members = graphics.gpu_scene.geometryTraversalMembers(runtime.instanceHandle);
+    const initialRecords = graphics.gpu_scene.geometryTraversalRecords(runtime.instanceHandle);
+    const initialRequiredFlags = (role === "transparent" ? GPU_INSTANCE_FLAGS.Transparent : 0) >>> 0;
+    const initialExcludedFlags = (role === "transparent" ? 0 : GPU_INSTANCE_FLAGS.Transparent) >>> 0;
+    const maxBindingNodes = Math.max(
+      131072,
+      Math.floor((Number(device.limits.maxStorageBufferBindingSize) - 4 * 1024 * 1024) / 48)
+    );
+    const effectiveMaxNodeCapacity = Math.min(
+      VIEW_GEOMETRY_NODE_CAPACITY,
+      1 << Math.floor(Math.log2(maxBindingNodes))
+    );
     this.#planInputs = [];
     const traversalAssets = new Map<number, GeometryTraversalAsset>();
-    let potentialRefs = 0,
-      potentialNodes = 0,
-      potentialTriangles = 0;
+    let potentialRefs = 0;
+    let potentialNodes = 0;
+    let potentialTriangles = 0;
     for (const member of members) {
       let asset = traversalAssets.get(member.geometry);
       if (!asset) {
         asset = product.traversalAsset(member.geometry);
-        if (asset) traversalAssets.set(member.geometry, asset);
+        if (asset) {
+          traversalAssets.set(member.geometry, asset);
+        }
       }
-      if (!asset) throw new Error("Admitted instance is missing G5 traversal metadata");
+      if (!asset) {
+        throw new Error("Admitted instance is missing G5 traversal metadata");
+      }
+      const flags = initialRecords.getUint32(
+        member.ordinal * GPU_INSTANCE_RECORD_STRIDE + GPU_INSTANCE_RECORD_OFFSETS.flags,
+        true
+      );
+      const roleMismatch =
+        (flags & initialRequiredFlags) !== initialRequiredFlags ||
+        (flags & initialExcludedFlags) !== 0;
+      const roleExcluded = (flags & GPU_INSTANCE_FLAGS.Active) === 0 || roleMismatch;
       this.#planInputs.push({
         ...member,
-        asset
+        asset,
+        roleExcluded
       });
-      if (potentialRefs < VIEW_GEOMETRY_REF_QUEUE_CAPACITY) {
-        potentialRefs += geometryTraversalClusterUpperBound(asset);
+      if (!roleMismatch) {
+        if (potentialRefs < VIEW_GEOMETRY_REF_QUEUE_CAPACITY) {
+          potentialRefs += geometryTraversalClusterUpperBound(asset);
+        }
+        if (potentialNodes < effectiveMaxNodeCapacity) {
+          potentialNodes += geometryTraversalNodeUpperBound(asset);
+        }
+        potentialTriangles += geometryTraversalTriangleUpperBound(asset);
       }
-      if (potentialNodes < VIEW_GEOMETRY_NODE_CAPACITY)
-        potentialNodes += geometryTraversalNodeUpperBound(asset);
-      potentialTriangles += geometryTraversalTriangleUpperBound(asset);
     }
     const boundedCapacity = (needed: number, maximum: number) => {
       let value = 128;
-      while (value < needed && value < maximum) value *= 2;
+      while (value < needed && value < maximum) {
+        value *= 2;
+      }
       return value;
     };
-    this.#nodeCapacity = boundedCapacity(potentialNodes, VIEW_GEOMETRY_NODE_CAPACITY);
+    this.#nodeCapacity = boundedCapacity(potentialNodes, effectiveMaxNodeCapacity);
     const maxBufferLimit = Math.min(
       maxPacketBytes,
       Number(device.limits.maxBufferSize),
@@ -609,7 +638,7 @@ export class ViewGeometryExecution {
       boundedCapacity(potentialRefs, VIEW_GEOMETRY_REF_QUEUE_CAPACITY),
       bins,
       provoking,
-      Math.min(budgetTriangles, this.#planInputs.length > 0 ? potentialTriangles : Infinity)
+      Math.min(budgetTriangles, potentialTriangles > 0 ? potentialTriangles : Infinity)
     );
     this.#directRefs = potentialRefs <= this.capacity.refs && potentialNodes <= this.#nodeCapacity;
     // Small pages keep a view-envelope rebuild proportional to the instances
@@ -1737,8 +1766,9 @@ export class ViewGeometryExecution {
     const frame = this.#frame;
     if (!frame || this.#destroyed) throw new Error("View geometry is not frozen for this frame");
     const encoder = command.gpu_encoder;
+    const cacheableSingleBatch = this.#directRefs || this.#batches.length <= 1;
     if (
-      this.#directRefs &&
+      cacheableSingleBatch &&
       this.role === "transparent" &&
       !recovery &&
       this.#selectedEncoder === encoder &&
@@ -1787,7 +1817,7 @@ export class ViewGeometryExecution {
       consume(first);
       first = false;
     }
-    if (this.#directRefs && this.role === "transparent" && !recovery) {
+    if (cacheableSingleBatch && this.role === "transparent" && !recovery) {
       this.#selectedEncoder = encoder;
       this.#selectedGeneration = frame.generation;
     }
@@ -1801,8 +1831,9 @@ export class ViewGeometryExecution {
     }
     const frame = this.#frame;
     const encoder = command.gpu_encoder;
+    const cacheableSingleBatch = this.#directRefs || this.#batches.length <= 1;
     if (
-      this.#directRefs &&
+      cacheableSingleBatch &&
       frame &&
       this.#packetEncoder === encoder &&
       this.#packetGeneration === frame.generation
@@ -1817,7 +1848,7 @@ export class ViewGeometryExecution {
         consume(first);
       }
     );
-    if (this.#directRefs && frame) {
+    if (cacheableSingleBatch && frame) {
       this.#packetEncoder = encoder;
       this.#packetGeneration = frame.generation;
     }

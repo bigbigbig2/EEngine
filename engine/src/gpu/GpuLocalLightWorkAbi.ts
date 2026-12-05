@@ -18,7 +18,7 @@ export const LOCAL_LIGHT_FLAGS = {
 } as const;
 
 export function localLightId(slot: number, type: number): number {
-  if (!Number.isInteger(slot) || slot < 0 || slot > 0xffffff || (type !== 0 && type !== 1)) {
+  if (!Number.isInteger(slot) || slot < 0 || slot > 0xffffff || (type !== 0 && type !== 1 && type !== 2)) {
     throw new RangeError("Local light identity cannot be represented");
   }
   return (slot | (type << 24)) >>> 0;

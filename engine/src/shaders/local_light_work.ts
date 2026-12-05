@@ -6,6 +6,7 @@ import { VIEW_GEOMETRY_WGSL } from "../gpu/ViewGeometryAbi.js";
 import {
   LIGHT_DATABASE_READ_CHUNK,
   POINT_LIGHT_DESCRIPTOR,
+  RECT_AREA_LIGHT_DESCRIPTOR,
   SPOT_LIGHT_DESCRIPTOR
 } from "../gpu/LightDatabase.js";
 import { LOCAL_LIGHT_TYPES_WGSL } from "../gpu/GpuLocalLightWorkAbi.js";
@@ -118,23 +119,30 @@ fn finite(value: f32) -> bool {
 }
 fn light_sphere(tuple: u32) -> vec4f {
   let slot = tuple & 0xffffffu;
+  let kind = tuple >> 24u;
   var position: vec3f;
   var cutoff: f32;
   var radius: f32;
-  if tuple >> 24u == 0u {
+  if (kind == 0u) {
     let light = ${POINT_LIGHT_DESCRIPTOR.marshalling_method_read}(&database, slot);
     position = light.position;
     cutoff = light.distance;
     radius = light.radius;
-  } else {
+  } else if (kind == 1u) {
     let light = ${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&database, slot);
     position = light.position;
     cutoff = light.distance;
     radius = light.radius;
+  } else {
+    let light = ${RECT_AREA_LIGHT_DESCRIPTOR.marshalling_method_read}(&database, slot);
+    position = light.position;
+    cutoff = light.distance;
+    radius = length(light.right_half) + length(light.up_half);
   }
   let center = (parameters.view * vec4f(position, 1.0)).xyz;
-  // Non-positive cutoff has infinite support; finite support includes the emitter radius.
-  let support = select(-1.0, (cutoff + max(radius, 0.0)) * 1.000002 + 1e-5, cutoff > 0.0);
+  // Non-positive or unbounded cutoff has infinite support; finite support includes emitter radius.
+  let has_finite_cutoff = cutoff > 0.0 && cutoff < 1.0e18;
+  let support = select(-1.0, (cutoff + max(radius, 0.0)) * 1.000002 + 1e-5, has_finite_cutoff);
   return vec4f(center, support);
 }
 
@@ -146,20 +154,27 @@ fn bounds(@builtin(global_invocation_id) id: vec3u) {
   }
   let tuple = atomicLoad(&output[32u + light]);
   let slot = tuple & 0xffffffu;
+  let kind = tuple >> 24u;
   var address = 0xffffffffu;
   var bitmap = 0u;
   var bit = 0u;
-  if tuple >> 24u == 0u {
+  if (kind == 0u) {
     bit = (slot % POINT_LIGHTS_ELEMENTS_PER_PAGE) % 32u;
     address = point_lights_page_address(&database, slot / POINT_LIGHTS_ELEMENTS_PER_PAGE);
-    if address != 0xffffffffu {
+    if (address != 0xffffffffu) {
       bitmap = point_lights_page_bitmap_word(&database, address, (slot % POINT_LIGHTS_ELEMENTS_PER_PAGE) / 32u);
     }
-  } else {
+  } else if (kind == 1u) {
     bit = (slot % SPOT_LIGHTS_ELEMENTS_PER_PAGE) % 32u;
     address = spot_lights_page_address(&database, slot / SPOT_LIGHTS_ELEMENTS_PER_PAGE);
-    if address != 0xffffffffu {
+    if (address != 0xffffffffu) {
       bitmap = spot_lights_page_bitmap_word(&database, address, (slot % SPOT_LIGHTS_ELEMENTS_PER_PAGE) / 32u);
+    }
+  } else {
+    bit = (slot % RECT_AREA_LIGHTS_ELEMENTS_PER_PAGE) % 32u;
+    address = rect_area_lights_page_address(&database, slot / RECT_AREA_LIGHTS_ELEMENTS_PER_PAGE);
+    if (address != 0xffffffffu) {
+      bitmap = rect_area_lights_page_bitmap_word(&database, address, (slot % RECT_AREA_LIGHTS_ELEMENTS_PER_PAGE) / 32u);
     }
   }
   if address == 0xffffffffu || (bitmap & (1u << bit)) == 0u {

@@ -640,7 +640,8 @@ export class Renderer {
       (light) =>
         (light as import("../../light/DirectionalLight.js").DirectionalLight).isDirectionalLight ||
         (light as import("../../light/PointLight.js").PointLight).isPointLight ||
-        (light as import("../../light/SpotLight.js").SpotLight).isSpotLight
+        (light as import("../../light/SpotLight.js").SpotLight).isSpotLight ||
+        (light as import("../../light/RectAreaLight.js").RectAreaLight).isRectAreaLight
     );
   }
 
@@ -1389,8 +1390,10 @@ export class Renderer {
       () => undefined,
       () => undefined
     );
-    if (!(await publish))
+    if (!(await publish)) {
+      await this._graphics.texture_residency_if_created?.virtualTextures?.awaitPendingRetirements();
       await this.preparePublication(owner, preload, frameOwned, admission, maxModels);
+    }
   }
 
   private async prepareContentCapacity(
@@ -4152,10 +4155,25 @@ export class Renderer {
       let localVsmPlan: LocalVsmFramePlan | null = null;
       let localVsmShadowIdsChanged = false;
       if (firstWorldView) {
+        let localVsmPipelinesReady = true;
+        if (
+          !bootstrapShading &&
+          hasLit &&
+          this._vsmSettings.localShadowsEnabled &&
+          this._localVsmPass &&
+          !this._localVsmPass.pipelinesReady
+        ) {
+          localVsmPipelinesReady = false;
+          void this._localVsmPass
+            .preparePipelines()
+            .then(() => this._frameCoordinator.onFrameAvailable.send0())
+            .catch(() => undefined);
+        }
         const localVsmAllowed =
           !bootstrapShading &&
           hasLit &&
           this._vsmSettings.localShadowsEnabled &&
+          localVsmPipelinesReady &&
           world.vsm !== null &&
           world.vsm.profile !== "shadow-disabled" &&
           world.vsm.capabilities.localReservedSlots > 0;
@@ -4675,9 +4693,11 @@ export class Renderer {
           const candidates: HeroContactShadowLightCandidate[] = [];
           let pointSlot = 0;
           let spotSlot = 0;
+          let rectSlot = 0;
           for (const light of scene.lights.elements) {
             const asPoint = light as import("../../light/PointLight.js").PointLight;
             const asSpot = light as import("../../light/SpotLight.js").SpotLight;
+            const asRect = light as import("../../light/RectAreaLight.js").RectAreaLight;
             if (asPoint.isPointLight) {
               const slot = pointSlot++;
               if (light.intensity > 0) {
@@ -4697,6 +4717,17 @@ export class Renderer {
                   position: [light.worldMatrix[12]!, light.worldMatrix[13]!, light.worldMatrix[14]!],
                   intensity: light.intensity,
                   distance: asSpot.distance,
+                  castsShadow: Boolean(light.casts_shadow)
+                });
+              }
+            } else if (asRect.isRectAreaLight) {
+              const slot = rectSlot++;
+              if (light.intensity > 0) {
+                candidates.push({
+                  tuple: ((2 << 24) | slot) >>> 0,
+                  position: [light.worldMatrix[12]!, light.worldMatrix[13]!, light.worldMatrix[14]!],
+                  intensity: light.intensity,
+                  distance: asRect.distance,
                   castsShadow: Boolean(light.casts_shadow)
                 });
               }

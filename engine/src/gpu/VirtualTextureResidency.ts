@@ -1807,6 +1807,18 @@ export class VirtualTextureResidency {
     if (!record) return;
     await this.retire(record, completion);
   }
+  /** Waits for any cancelled/retiring sources to finish removing before a superseded publication retries. */
+  async awaitPendingRetirements(): Promise<void> {
+    const pending: Promise<void>[] = [];
+    for (const record of this.sources.values()) {
+      if (record.retirement !== null) {
+        pending.push(record.retirement);
+      }
+    }
+    if (pending.length > 0) {
+      await Promise.allSettled(pending);
+    }
+  }
   private retire(record: Source, completion: Promise<void>): Promise<void> {
     if (record.retirement) {
       return record.retirement;

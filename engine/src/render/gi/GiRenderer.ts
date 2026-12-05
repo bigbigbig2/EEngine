@@ -12,7 +12,12 @@ import type { GlobalIlluminationSettings } from "./GlobalIlluminationSettings.js
 import { GiChangeSources, type GiChangeCounters } from "./GiChangeSources.js";
 import { GiDynamicClassifier } from "./GiDynamicClassifier.js";
 import { GiLightGrid } from "./GiLightGrid.js";
-import { GiSceneLease, type GiSceneGeneration } from "./GiSceneLease.js";
+import {
+  GI_LEASE_MAX_BYTES_PERFORMANCE,
+  GI_LEASE_MAX_BYTES_QUALITY,
+  GiSceneLease,
+  type GiSceneGeneration
+} from "./GiSceneLease.js";
 import { GiSceneMaterials } from "./GiSceneMaterials.js";
 import { GiSceneQuery } from "./GiSceneQuery.js";
 import { GiRoughSpecular } from "./GiRoughSpecular.js";
@@ -530,7 +535,11 @@ export class GiRenderer {
         products: input.products,
         window: { center: view?.camera ?? [0, 0, 0], half: COARSE_HALF[this.settings.profile] },
         trailingTransactions: input.trailingTransactions,
-        allowInPlaceRefresh: !g3aStep.requiresFullClear && g3aStep.needsInPlaceRefresh
+        allowInPlaceRefresh: !g3aStep.requiresFullClear && g3aStep.needsInPlaceRefresh,
+        maxQueryBytes:
+          this.settings.profile === "quality"
+            ? GI_LEASE_MAX_BYTES_QUALITY
+            : GI_LEASE_MAX_BYTES_PERFORMANCE
       });
       const generation = lease.generation;
       if (generation !== null) {

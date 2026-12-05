@@ -45,6 +45,7 @@ export async function compileAssetRelease({
   trace = [],
   layout: packageLayout = "cost",
   startupIndex = false,
+  spatialCellSize = 64,
   // Bounds page registration and verification. Physical publication uses the common
   // byte-bounded prepare/write/durability pipeline, not N random writers.
   publicationConcurrency = 1,
@@ -60,6 +61,8 @@ export async function compileAssetRelease({
   let imagePreparation;
   if (!Number.isInteger(publicationConcurrency) || publicationConcurrency < 1 || publicationConcurrency > 13)
     throw new Error("Invalid publication concurrency");
+  if (!Number.isFinite(spatialCellSize) || spatialCellSize < 16 || spatialCellSize > 4096)
+    throw new RangeError("Invalid spatial cell size");
   await mkdir(output, { recursive: true });
   // Build-owned spool, not a CAS receipt. Independent Blob identities survive;
   // the consuming shard writer hashes every slice before publishing its root.
@@ -419,7 +422,7 @@ export async function compileAssetRelease({
       const modelIndex = prototypeModels[instance.prototype],
         { localBounds } = modelPrototypes[instance.prototype];
       // Spatial partition affects directory/locality only, never source matrix bits.
-      const coords = instance.transform.slice(12, 15).map((value) => Math.floor(value / 64));
+      const coords = instance.transform.slice(12, 15).map((value) => Math.floor(value / spatialCellSize));
       const cell = coords.every((value) => Number.isSafeInteger(value) && Math.abs(value) < 2 ** 20)
         ? coords.join(",")
         : "global";

@@ -42,6 +42,9 @@ var<workgroup> write_limit: u32;
 var<workgroup> task_valid: u32;
 var<workgroup> wg_clip: array<vec4f, 128>;
 var<workgroup> wg_survive: atomic<u32>;
+var<workgroup> wg_fin_written: atomic<u32>;
+var<workgroup> wg_fin_survived: atomic<u32>;
+var<workgroup> wg_fin_dropped: atomic<u32>;
 var<workgroup> wg_cluster: ResidentCluster;
 var<workgroup> wg_clip_mat: mat4x4f;
 var<workgroup> wg_bin: u32;
@@ -75,29 +78,26 @@ fn packet_alias_triangle(cluster: ResidentCluster, primitive: u32) -> vec3u {
     (b >> (((corner + 1u) & 1u) * 16u)) & 65535u,
     (c >> (((corner + 2u) & 1u) * 16u)) & 65535u);` : "return resident_triangle(cluster, primitive);"}
 }
+// Pre-projected vertex record in wg_clip[v]:
+//  - Non-finite vertex: w >= 3.402823466e38 (keeps triangle conservatively)
+//  - Near-plane / behind-camera vertex: w <= 1e-6 (raw clip coords; kept if any w > 0)
+//  - Ordinary vertex (1e-6 < w < 3.4e38): xy = precomputed framebuffer (px, py), z = clip.z, w = clip.w
 fn packet_triangle_visible(c0: vec4f, c1: vec4f, c2: vec4f, vp_w: f32, vp_h: f32, double_sided: bool) -> bool {
-  if any(c0 != c0) || any(c1 != c1) || any(c2 != c2) ||
-      any(abs(c0) >= vec4f(3.402823466e38)) || any(abs(c1) >= vec4f(3.402823466e38)) || any(abs(c2) >= vec4f(3.402823466e38)) {
+  if c0.w >= 3.402823466e38 || c1.w >= 3.402823466e38 || c2.w >= 3.402823466e38 {
     return true;
   }
   if c0.w <= 0.0 && c1.w <= 0.0 && c2.w <= 0.0 { return false; }
-  let w_scale = max(1.0, max(abs(c0.w), max(abs(c1.w), abs(c2.w))));
+  // Triangles straddling the camera plane w <= 1e-6 keep full hardware clipping.
+  if c0.w <= 1e-6 || c1.w <= 1e-6 || c2.w <= 1e-6 { return true; }
+  let w_scale = max(1.0, max(c0.w, max(c1.w, c2.w)));
   let eps = 1e-5 * w_scale;
-  if (c0.x < -c0.w - eps && c1.x < -c1.w - eps && c2.x < -c2.w - eps) ||
-      (c0.x > c0.w + eps && c1.x > c1.w + eps && c2.x > c2.w + eps) ||
-      (c0.y < -c0.w - eps && c1.y < -c1.w - eps && c2.y < -c2.w - eps) ||
-      (c0.y > c0.w + eps && c1.y > c1.w + eps && c2.y > c2.w + eps) ||
-      (c0.z < -eps && c1.z < -eps && c2.z < -eps) ||
+  if (c0.z < -eps && c1.z < -eps && c2.z < -eps) ||
       (c0.z > c0.w + eps && c1.z > c1.w + eps && c2.z > c2.w + eps) {
     return false;
   }
-  // Triangles straddling the camera plane w <= 0 keep full hardware clipping.
-  if c0.w <= 1e-6 || c1.w <= 1e-6 || c2.w <= 1e-6 { return true; }
-  let half_vp = vec2f(vp_w, vp_h) * 0.5;
-  let scale_vp = vec2f(half_vp.x, -half_vp.y);
-  let p0 = (c0.xy / c0.w) * scale_vp + half_vp;
-  let p1 = (c1.xy / c1.w) * scale_vp + half_vp;
-  let p2 = (c2.xy / c2.w) * scale_vp + half_vp;
+  let p0 = c0.xy;
+  let p1 = c1.xy;
+  let p2 = c2.xy;
   let e1 = p1 - p0;
   let e2 = p2 - p0;
   let det_fb = e1.x * e2.y - e2.x * e1.y;
@@ -233,6 +233,9 @@ fn prefix_packet_bins() {
     atomicStore(&control[at + 11u], 0u);
   }
   atomicStore(&control[5], scaled);
+  // Save total pre-cull triangle demand in header word 7 so finalize_packet derives exact
+  // culled / emitted / dropped counts without 10k-workgroup global atomic contention.
+  atomicStore(&control[7], total);
   if atomicLoad(&source.control.count) > settings.capacity.x || atomicLoad(&source.control.status) != 0u {
     atomicOr(&control[0], atomicLoad(&source.control.status) | 2u);
   }
@@ -287,8 +290,6 @@ fn emit_indexed_packet(@builtin(workgroup_id) group: vec3u,
           let writable = min(triangles, reserve - min(reserve, offset));
           triangle_base = atomicLoad(&control[at + 3u]) + offset;
           write_limit = writable;
-          if writable < triangles { atomicAdd(&control[6], triangles - writable); }
-          if writable != 0u { atomicAdd(&control[3], writable); }
           task_valid = 1u;
         }
       }
@@ -344,13 +345,23 @@ fn emit_indexed_packet(@builtin(workgroup_id) group: vec3u,
   }
   let safe_vertices = min(vertices, 128u);
   let clip_mat = wg_clip_mat;
-  for (var v = lane; v < safe_vertices; v += 64u) {
-    wg_clip[v] = clip_mat * vec4f(resident_position(cluster, v), 1.0);
-  }
-  workgroupBarrier();
   let vp_packed = settings.payload.z;
   let vp_w = f32(vp_packed & 0xffffu);
   let vp_h = f32(vp_packed >> 16u);
+  let half_vp = vec2f(vp_w, vp_h) * 0.5;
+  let scale_vp = vec2f(half_vp.x, -half_vp.y);
+  for (var v = lane; v < safe_vertices; v += 64u) {
+    let c = clip_mat * vec4f(resident_position(cluster, v), 1.0);
+    if !all(abs(c) < vec4f(3.402823466e38)) {
+      wg_clip[v] = vec4f(0.0, 0.0, 0.0, 3.402823466e38);
+    } else if c.w > 1e-6 {
+      let inv_w = 1.0 / c.w;
+      wg_clip[v] = vec4f(c.xy * inv_w * scale_vp + half_vp, c.z, c.w);
+    } else {
+      wg_clip[v] = c;
+    }
+  }
+  workgroupBarrier();
   let double_sided = (flags & 4u) != 0u;
   var keep0 = false;
   var out0 = vec3u(0u);
@@ -404,8 +415,6 @@ fn emit_indexed_packet(@builtin(workgroup_id) group: vec3u,
   workgroupBarrier();
   if lane == 0u {
     let survived = atomicLoad(&wg_survive);
-    let culled = triangles - min(triangles, survived);
-    if culled != 0u && atomicLoad(&control[0]) == 0u { atomicAdd(&control[4], culled); }
     if survived == 0u {
       task_valid = 0u;
     } else {
@@ -413,13 +422,11 @@ fn emit_indexed_packet(@builtin(workgroup_id) group: vec3u,
       let offset = atomicAdd(&control[at + 5u], survived);
       let reserve = atomicLoad(&control[at + 1u]);
       // Write the prefix that fits so [base, base + reserve) stays complete;
-      // finalize clamps the draw to the reservation.
+      // finalize clamps the draw to the reservation and aggregates exact totals.
       let writable = min(survived, reserve - min(reserve, offset));
       triangle_base = atomicLoad(&control[at + 3u]) + offset;
       write_limit = writable;
       task_valid = select(0u, 1u, writable != 0u);
-      if writable < survived { atomicAdd(&control[6], survived - writable); }
-      if writable != 0u { atomicAdd(&control[3], writable); }
     }
   }
   if workgroupUniformLoad(&task_valid) == 0u { return; }
@@ -443,21 +450,47 @@ fn emit_indexed_packet(@builtin(workgroup_id) group: vec3u,
   }
 }
 @compute @workgroup_size(64)
-fn finalize_packet(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups) grid: vec3u) {
+fn finalize_packet(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups) grid: vec3u, @builtin(local_invocation_index) lane: u32) {
+  if lane == 0u {
+    atomicStore(&wg_fin_written, 0u);
+    atomicStore(&wg_fin_survived, 0u);
+    atomicStore(&wg_fin_dropped, 0u);
+  }
+  workgroupBarrier();
+  let valid = atomicLoad(&control[0]) == 0u && atomicLoad(&source.control.status) == 0u;
+  var local_written = 0u;
+  var local_survived = 0u;
+  var local_dropped = 0u;
+  for (var bin = id.x; bin < settings.capacity.y; bin += grid.x * 64u) {
+    let at = 16u + bin * 12u;
+    let survived_bin = atomicLoad(&control[at + 5u]);
+    let reserve_bin = atomicLoad(&control[at + 1u]);
+    let written_bin = min(survived_bin, reserve_bin);
+    atomicStore(&control[at + 6u], select(0u, written_bin * 3u, valid));
+    local_written += written_bin;
+    local_survived += survived_bin;
+    local_dropped += survived_bin - written_bin;
+  }
+  if local_written != 0u { atomicAdd(&wg_fin_written, local_written); }
+  if local_survived != 0u { atomicAdd(&wg_fin_survived, local_survived); }
+  if local_dropped != 0u { atomicAdd(&wg_fin_dropped, local_dropped); }
+  workgroupBarrier();
   if id.x == 0u {
+    let total_written = atomicLoad(&wg_fin_written);
+    let total_survived = atomicLoad(&wg_fin_survived);
+    let total_dropped = atomicLoad(&wg_fin_dropped);
+    let pre_cull = atomicLoad(&control[7]);
+    let total_culled = select(0u, pre_cull - min(pre_cull, total_survived), valid);
+    atomicStore(&control[3], total_written);
+    atomicStore(&control[4], total_culled);
+    atomicStore(&control[6], total_dropped);
     atomicOr(&source.control.status, atomicLoad(&control[0]));
     ${viewGeometryWideCounterAdd("source", "transformed_vertices", "atomicLoad(&control[1])")}
     ${viewGeometryWideCounterAdd("source", "emitted_vertices", "atomicLoad(&control[2])")}
-    ${viewGeometryWideCounterAdd("source", "emitted_triangles", "atomicLoad(&control[3])")}
-    atomicAdd(&source.control.culled_triangles, atomicLoad(&control[4]));
+    ${viewGeometryWideCounterAdd("source", "emitted_triangles", "total_written")}
+    atomicAdd(&source.control.culled_triangles, total_culled);
     atomicAdd(&source.control.packet_scaled_bins, atomicLoad(&control[5]));
-    atomicAdd(&source.control.packet_dropped_triangles, atomicLoad(&control[6]));
-  }
-  let valid = atomicLoad(&control[0]) == 0u && atomicLoad(&source.control.status) == 0u;
-  for (var bin = id.x; bin < settings.capacity.y; bin += grid.x * 64u) {
-    let at = 16u + bin * 12u;
-    let written = min(atomicLoad(&control[at + 5u]), atomicLoad(&control[at + 1u]));
-    atomicStore(&control[at + 6u], select(0u, written * 3u, valid));
+    atomicAdd(&source.control.packet_dropped_triangles, total_dropped);
   }
 }
 `;

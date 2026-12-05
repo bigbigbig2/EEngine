@@ -183,10 +183,11 @@ test("compiled LightWork recipe late-binds every frame, buffer and command witho
 
 test("typed IDs reject identity truncation and log-depth end slices are unbounded", () => {
   assert.equal(localLightId(0xffffff, 1), 0x1ffffff);
+  assert.equal(localLightId(0xffffff, 2), 0x2ffffff);
   for (const [slot, type] of [
     [0x1000000, 0],
     [-1, 0],
-    [0, 2],
+    [0, 3],
     [1.5, 1],
   ])
     assert.throws(() => localLightId(slot, type));

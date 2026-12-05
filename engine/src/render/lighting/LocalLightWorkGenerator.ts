@@ -29,7 +29,11 @@ import type { ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
 import type { GPULightCollection } from "../../gpu/LightDatabase.js";
-import { POINT_LIGHT_DESCRIPTOR, SPOT_LIGHT_DESCRIPTOR } from "../../gpu/LightDatabase.js";
+import {
+  POINT_LIGHT_DESCRIPTOR,
+  RECT_AREA_LIGHT_DESCRIPTOR,
+  SPOT_LIGHT_DESCRIPTOR
+} from "../../gpu/LightDatabase.js";
 
 /** LightDatabase publishes active non-zero typed slots in its staged frame transaction. */
 export function localLightPublication(lights: GPULightCollection): LocalLightPublication {
@@ -43,15 +47,19 @@ export function localLightPublication(lights: GPULightCollection): LocalLightPub
   } else {
     const points = lights.pointLights.count;
     const spots = lights.spotLights.count;
-    if (points + spots > LOCAL_LIGHT_MAX_ADMITTED) {
+    const rects = lights.rectAreaLights?.count ?? 0;
+    if (points + spots + rects > LOCAL_LIGHT_MAX_ADMITTED) {
       throw new RangeError("Local light admission exceeds the complete-list profile");
     }
-    ids = new Uint32Array(points + spots);
+    ids = new Uint32Array(points + spots + rects);
     for (let slot = 0; slot < points; slot++) {
       ids[slot] = localLightId(slot, 0);
     }
     for (let slot = 0; slot < spots; slot++) {
       ids[points + slot] = localLightId(slot, 1);
+    }
+    for (let slot = 0; slot < rects; slot++) {
+      ids[points + spots + slot] = localLightId(slot, 2);
     }
   }
   return {
@@ -893,8 +901,14 @@ export class LocalLightWorkGenerator {
     }
     const seen = new Set<number>();
     for (const tuple of publication.ids) {
-      localLightId(tuple & 0xffffff, tuple >>> 24);
-      const descriptor = tuple >>> 24 === 0 ? POINT_LIGHT_DESCRIPTOR : SPOT_LIGHT_DESCRIPTOR;
+      const kind = tuple >>> 24;
+      localLightId(tuple & 0xffffff, kind);
+      const descriptor =
+        kind === 0
+          ? POINT_LIGHT_DESCRIPTOR
+          : kind === 1
+            ? SPOT_LIGHT_DESCRIPTOR
+            : RECT_AREA_LIGHT_DESCRIPTOR;
       if ((tuple & 0xffffff) >= descriptor.page_limit * descriptor.elements_per_page) {
         throw new RangeError("Local light slot exceeds the actual typed database table");
       }

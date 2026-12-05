@@ -16,6 +16,7 @@ import { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import type { DirectionalLight } from "../light/DirectionalLight.js";
 import type { Light } from "../light/Light.js";
 import type { PointLight } from "../light/PointLight.js";
+import type { RectAreaLight } from "../light/RectAreaLight.js";
 import type { SpotLight } from "../light/SpotLight.js";
 import type { SceneLights } from "../scene/Scene.js";
 import { GPUDatabase, GPUDatabaseDefinition, type GPUTypedTable } from "./GPUDatabase.js";
@@ -26,6 +27,7 @@ import { assertDirectionalLightCapacity, MAX_DIRECTIONAL_LIGHTS } from "./LightC
 
 export { assertDirectionalLightCapacity, MAX_DIRECTIONAL_LIGHTS } from "./LightCapacity.js";
 export const LIGHT_FLAG_CASTS_SHADOW = 1;
+export const LIGHT_FLAG_TWO_SIDED = 2;
 
 export type DirectionalLightRecord = {
   direction: ArrayLike<number>;
@@ -50,6 +52,18 @@ export type SpotLightRecord = PointLightRecord & {
   direction: ArrayLike<number>;
   coneCos: number;
   penumbraCos: number;
+};
+
+export type RectAreaLightRecord = {
+  position: ArrayLike<number>;
+  direction: ArrayLike<number>;
+  right_half: ArrayLike<number>;
+  up_half: ArrayLike<number>;
+  color: ArrayLike<number>;
+  distance: number;
+  flags: number;
+  near_clip_distance: number;
+  shadow_id: number;
 };
 
 export type ShadowSpotRecord = {
@@ -95,6 +109,18 @@ export const SPOT_LIGHT_RECORD_TYPE = StructType.from({
   shadow_id: WGSL_u32,
 }).pack();
 
+export const RECT_AREA_LIGHT_RECORD_TYPE = StructType.from({
+  position: WGSL_vec3f,
+  direction: WGSL_vec3f,
+  right_half: WGSL_vec3f,
+  up_half: WGSL_vec3f,
+  color: WGSL_vec3f,
+  distance: WGSL_f32,
+  flags: WGSL_u32,
+  near_clip_distance: WGSL_f32,
+  shadow_id: WGSL_u32,
+}).pack();
+
 export const SHADOW_SPOT_RECORD_TYPE = StructType.from(
   {
     atlas: WGSL_vec4f,
@@ -119,6 +145,7 @@ export const LIGHT_DATABASE_DEFINITION = GPUDatabaseDefinition.from({
   light_point: POINT_LIGHT_RECORD_TYPE,
   light_directional: DIRECTIONAL_LIGHT_RECORD_TYPE,
   light_spot: SPOT_LIGHT_RECORD_TYPE,
+  light_rect_area: RECT_AREA_LIGHT_RECORD_TYPE,
   shadow_point: WGSL_vec4f,
   shadow_spot: SHADOW_SPOT_RECORD_TYPE,
   shadow_directional: SHADOW_DIRECTIONAL_RECORD_TYPE,
@@ -127,6 +154,7 @@ export const LIGHT_DATABASE_DEFINITION = GPUDatabaseDefinition.from({
 export const POINT_LIGHT_DESCRIPTOR = LIGHT_DATABASE_DEFINITION.get("light_point")!;
 export const DIRECTIONAL_LIGHT_DESCRIPTOR = LIGHT_DATABASE_DEFINITION.get("light_directional")!;
 export const SPOT_LIGHT_DESCRIPTOR = LIGHT_DATABASE_DEFINITION.get("light_spot")!;
+export const RECT_AREA_LIGHT_DESCRIPTOR = LIGHT_DATABASE_DEFINITION.get("light_rect_area")!;
 export const SHADOW_POINT_DESCRIPTOR = LIGHT_DATABASE_DEFINITION.get("shadow_point")!;
 export const SHADOW_SPOT_DESCRIPTOR = LIGHT_DATABASE_DEFINITION.get("shadow_spot")!;
 export const SHADOW_DIRECTIONAL_DESCRIPTOR = LIGHT_DATABASE_DEFINITION.get("shadow_directional")!;
@@ -170,6 +198,22 @@ fn spot_lights_page_bitmap_word(database: ptr<storage, array<u32>, read>, page_a
 
 fn spot_lights_slot_to_index(page_index: u32, slot: u32) -> u32 {
     return page_index * ${SPOT_LIGHT_DESCRIPTOR.elements_per_page}u + slot;
+}
+
+const RECT_AREA_LIGHTS_PAGE_LIMIT: u32 = ${RECT_AREA_LIGHT_DESCRIPTOR.page_limit}u;
+const RECT_AREA_LIGHTS_OCCUPANCY_BITMAP_WORDS: u32 = ${RECT_AREA_LIGHT_DESCRIPTOR.occupancy_bitmap_words}u;
+const RECT_AREA_LIGHTS_ELEMENTS_PER_PAGE: u32 = ${RECT_AREA_LIGHT_DESCRIPTOR.elements_per_page}u;
+
+fn rect_area_lights_page_address(database: ptr<storage, array<u32>, read>, page_index: u32) -> u32 {
+    return (*database)[page_index + ${RECT_AREA_LIGHT_DESCRIPTOR.page_lookup_address}u];
+}
+
+fn rect_area_lights_page_bitmap_word(database: ptr<storage, array<u32>, read>, page_address: u32, bitmap_word: u32) -> u32 {
+    return (*database)[page_address + 1u + bitmap_word];
+}
+
+fn rect_area_lights_slot_to_index(page_index: u32, slot: u32) -> u32 {
+    return page_index * ${RECT_AREA_LIGHT_DESCRIPTOR.elements_per_page}u + slot;
 }
 `);
 
@@ -288,6 +332,7 @@ fn get_spot_light_info_by_index(database: ptr<storage, array<u32>>, index: u32, 
     DIRECTIONAL_LIGHT_DESCRIPTOR.chunk_read,
     POINT_LIGHT_DESCRIPTOR.chunk_read,
     SPOT_LIGHT_DESCRIPTOR.chunk_read,
+    RECT_AREA_LIGHT_DESCRIPTOR.chunk_read,
     LIGHT_INCIDENT_TYPE.declaration_chunk,
   ],
 );
@@ -579,6 +624,11 @@ const pointColorScratch = new Float32Array(3);
 const spotPositionScratch = new Float32Array(3);
 const spotDirectionScratch = new Float32Array(3);
 const spotColorScratch = new Float32Array(3);
+const rectPositionScratch = new Float32Array(3);
+const rectDirectionScratch = new Float32Array(3);
+const rectRightHalfScratch = new Float32Array(3);
+const rectUpHalfScratch = new Float32Array(3);
+const rectColorScratch = new Float32Array(3);
 
 export function packDirectionalLightRecord(light: DirectionalLight): DirectionalLightRecord {
   const direction = light.forward;
@@ -640,6 +690,92 @@ export function packSpotLightRecord(light: SpotLight): SpotLightRecord {
   };
 }
 
+export function packRectAreaLightRecord(light: RectAreaLight): RectAreaLightRecord {
+  const world = light.worldMatrix;
+  rectPositionScratch[0] = world[12]!;
+  rectPositionScratch[1] = world[13]!;
+  rectPositionScratch[2] = world[14]!;
+
+  // Emission normal = normalized +Z column (matching SpotLight.forward).
+  let dx = world[8]!;
+  let dy = world[9]!;
+  let dz = world[10]!;
+  const dLen = Math.hypot(dx, dy, dz);
+  if (dLen > 1e-6) {
+    dx /= dLen;
+    dy /= dLen;
+    dz /= dLen;
+  } else {
+    dx = 0;
+    dy = -1;
+    dz = 0;
+  }
+  rectDirectionScratch[0] = dx;
+  rectDirectionScratch[1] = dy;
+  rectDirectionScratch[2] = dz;
+
+  // Orthonormalize local +X right axis against emission normal, then up = cross(dir, right).
+  let rx = world[0]!;
+  let ry = world[1]!;
+  let rz = world[2]!;
+  const rDotD = rx * dx + ry * dy + rz * dz;
+  rx -= dx * rDotD;
+  ry -= dy * rDotD;
+  rz -= dz * rDotD;
+  let rLen = Math.hypot(rx, ry, rz);
+  if (rLen <= 1e-6) {
+    if (Math.abs(dx) < 0.9) {
+      rx = 1 - dx * dx;
+      ry = -dx * dy;
+      rz = -dx * dz;
+    } else {
+      rx = -dy * dx;
+      ry = 1 - dy * dy;
+      rz = -dy * dz;
+    }
+    rLen = Math.hypot(rx, ry, rz) || 1;
+  }
+  rx /= rLen;
+  ry /= rLen;
+  rz /= rLen;
+
+  const ux = dy * rz - dz * ry;
+  const uy = dz * rx - dx * rz;
+  const uz = dx * ry - dy * rx;
+
+  const halfWidth = Math.max(1e-4, light.width * 0.5);
+  const halfHeight = Math.max(1e-4, light.height * 0.5);
+  rectRightHalfScratch[0] = rx * halfWidth;
+  rectRightHalfScratch[1] = ry * halfWidth;
+  rectRightHalfScratch[2] = rz * halfWidth;
+  rectUpHalfScratch[0] = ux * halfHeight;
+  rectUpHalfScratch[1] = uy * halfHeight;
+  rectUpHalfScratch[2] = uz * halfHeight;
+
+  // Convert total radiant flux (intensity) into uniform Lambertian surface radiance L = Phi / (pi * sides * A).
+  writeLightColor(rectColorScratch, light);
+  const area = 4 * halfWidth * halfHeight;
+  const sides = light.twoSided ? 2 : 1;
+  const invPiArea = 1 / (Math.PI * sides * area);
+  rectColorScratch[0] = rectColorScratch[0]! * invPiArea;
+  rectColorScratch[1] = rectColorScratch[1]! * invPiArea;
+  rectColorScratch[2] = rectColorScratch[2]! * invPiArea;
+
+  const castsShadow = hasShadow(light);
+  const flags = lightFlags(castsShadow) | (light.twoSided ? LIGHT_FLAG_TWO_SIDED : 0);
+  return {
+    position: rectPositionScratch,
+    direction: rectDirectionScratch,
+    right_half: rectRightHalfScratch,
+    up_half: rectUpHalfScratch,
+    color: rectColorScratch,
+    distance: light.distance,
+    flags,
+    near_clip_distance: light.near_clip_distance,
+    shadow_id: castsShadow ? light._gpu_shadowmap_id : 0,
+  };
+}
+
 export class GPULightCollection {
   readonly source: SceneLights;
   readonly database: GPUDatabase;
@@ -653,6 +789,7 @@ export class GPULightCollection {
   }
   private previousPointCount = 0;
   private previousSpotCount = 0;
+  private previousRectAreaCount = 0;
   private previousDirectionalCount = 0;
   private activeLocalIds: Uint32Array = new Uint32Array(0);
 
@@ -687,6 +824,10 @@ export class GPULightCollection {
 
   get spotLights(): GPUTypedTable<SpotLightRecord> {
     return this.database.get("light_spot") as GPUTypedTable<SpotLightRecord>;
+  }
+
+  get rectAreaLights(): GPUTypedTable<RectAreaLightRecord> {
+    return this.database.get("light_rect_area") as GPUTypedTable<RectAreaLightRecord>;
   }
 
   get directionalLights(): GPUTypedTable<DirectionalLightRecord> {
@@ -732,6 +873,7 @@ export class GPULightCollection {
     const previousCounts = [
       this.previousPointCount,
       this.previousSpotCount,
+      this.previousRectAreaCount,
       this.previousDirectionalCount,
     ] as const;
     const previousActiveLocalIds = this.activeLocalIds;
@@ -741,7 +883,12 @@ export class GPULightCollection {
       command.onAborted.addOne(() => {
         this.lightingRevision = previousRevision;
         this.lastSourceVersion = previousSourceVersion;
-        [this.previousPointCount, this.previousSpotCount, this.previousDirectionalCount] = previousCounts;
+        [
+          this.previousPointCount,
+          this.previousSpotCount,
+          this.previousRectAreaCount,
+          this.previousDirectionalCount,
+        ] = previousCounts;
         this.activeLocalIds = previousActiveLocalIds;
         this.publishingCommands.delete(command);
       });
@@ -749,13 +896,16 @@ export class GPULightCollection {
     }
     const pointTable = this.pointLights;
     const spotTable = this.spotLights;
+    const rectAreaTable = this.rectAreaLights;
     const directionalTable = this.directionalLights;
     const lights = this.source.elements;
     let pointCount = 0;
     let spotCount = 0;
+    let rectAreaCount = 0;
     let directionalCount = 0;
     const activePointIds: number[] = [];
     const activeSpotIds: number[] = [];
+    const activeRectAreaIds: number[] = [];
 
     let requestedDirectionalCount = 0;
     for (const light of lights) {
@@ -782,15 +932,29 @@ export class GPULightCollection {
         if (record.color[0]! > 0 || record.color[1]! > 0 || record.color[2]! > 0) {
           activeSpotIds.push(localLightId(slot, 1));
         }
+      } else if ((light as RectAreaLight).isRectAreaLight === true) {
+        const slot = rectAreaCount++;
+        const record = packRectAreaLightRecord(light as RectAreaLight);
+        rectAreaTable.set(slot, record);
+        if (record.color[0]! > 0 || record.color[1]! > 0 || record.color[2]! > 0) {
+          activeRectAreaIds.push(localLightId(slot, 2));
+        }
       }
     }
 
-    const nextActiveIds = new Uint32Array(activePointIds.length + activeSpotIds.length);
+    const nextActiveIds = new Uint32Array(
+      activePointIds.length + activeSpotIds.length + activeRectAreaIds.length,
+    );
     for (let i = 0; i < activePointIds.length; i++) {
       nextActiveIds[i] = activePointIds[i]!;
     }
+    const spotOffset = activePointIds.length;
     for (let i = 0; i < activeSpotIds.length; i++) {
-      nextActiveIds[activePointIds.length + i] = activeSpotIds[i]!;
+      nextActiveIds[spotOffset + i] = activeSpotIds[i]!;
+    }
+    const rectOffset = spotOffset + activeSpotIds.length;
+    for (let i = 0; i < activeRectAreaIds.length; i++) {
+      nextActiveIds[rectOffset + i] = activeRectAreaIds[i]!;
     }
     this.activeLocalIds = nextActiveIds;
 
@@ -800,12 +964,16 @@ export class GPULightCollection {
     for (let i = spotCount; i < this.previousSpotCount; i++) {
       spotTable.remove(i);
     }
+    for (let i = rectAreaCount; i < this.previousRectAreaCount; i++) {
+      rectAreaTable.remove(i);
+    }
     for (let i = directionalCount; i < this.previousDirectionalCount; i++) {
       directionalTable.remove(i);
     }
 
     this.previousPointCount = pointCount;
     this.previousSpotCount = spotCount;
+    this.previousRectAreaCount = rectAreaCount;
     this.previousDirectionalCount = directionalCount;
     this.database.update(command, true);
     this.lastSourceVersion = this.source.version;

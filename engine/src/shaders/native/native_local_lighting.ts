@@ -2,11 +2,14 @@ import {
   DIRECTIONAL_LIGHT_DESCRIPTOR,
   LIGHT_DATABASE_READ_CHUNK,
   LIGHT_FLAG_CASTS_SHADOW,
+  LIGHT_FLAG_TWO_SIDED,
   POINT_LIGHT_DESCRIPTOR,
+  RECT_AREA_LIGHT_DESCRIPTOR,
   SPOT_LIGHT_DESCRIPTOR
 } from "../../gpu/LightDatabase.js";
 import { LOCAL_LIGHT_TYPES_WGSL } from "../../gpu/GpuLocalLightWorkAbi.js";
 import { LIGHTING_BRDF_MATH_WGSL, LIGHTING_BRDF_TYPES_WGSL } from "../lighting_brdf.js";
+import { LTC_GGX_WGSL } from "../ltc_ggx.js";
 import { VSM_LOCAL_SAMPLING_WGSL } from "../vsm/vsm_local_sampling.js";
 
 /** New local-light consumer. Reads only finalized products; never owns work generation. */
@@ -69,14 +72,79 @@ fn saturate(value: f32) -> f32 {
 ${LIGHT_DATABASE_READ_CHUNK.compile().text}
 ${LIGHTING_BRDF_TYPES_WGSL}
 ${LIGHTING_BRDF_MATH_WGSL}
+${LTC_GGX_WGSL}
 ${localShadowHelpers}
-fn native_local_accumulate(tuple: u32, geometry: SurfaceGeometry, material: StandardMaterial, occlusion: NativeSurfaceOcclusion, pixel: vec2f, reflected: ptr<function, ReflectedLight>) {
+fn native_local_accumulate(tuple: u32, geometry: SurfaceGeometry, material: StandardMaterial, occlusion: NativeSurfaceOcclusion, pixel: vec2f, ltc_ctx: ptr<function, LtcPixelContext>, reflected: ptr<function, ReflectedLight>) {
   let slot = tuple & 0xffffffu;
+  let kind = tuple >> 24u;
+  if (kind == 2u) {
+    let source = ${RECT_AREA_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
+    if (!any(source.color != vec3f(0.0))) {
+      return;
+    }
+    let two_sided = (source.flags & ${LIGHT_FLAG_TWO_SIDED}u) != 0u;
+    let to_point = geometry.position - source.position;
+    if (!two_sided && dot(to_point, source.direction) <= 0.0) {
+      return;
+    }
+    let rx = max(dot(source.right_half, source.right_half), 1.0e-8);
+    let ry = max(dot(source.up_half, source.up_half), 1.0e-8);
+    let u = clamp(dot(to_point, source.right_half) / rx, -1.0, 1.0);
+    let v = clamp(dot(to_point, source.up_half) / ry, -1.0, 1.0);
+    let closest = source.position + source.right_half * u + source.up_half * v;
+    let to_closest_vec = closest - geometry.position;
+    let dist_to_rect = length(to_closest_vec);
+    var range_window = 1.0;
+    if (source.distance > 0.0 && source.distance < 1.0e18) {
+      if (dist_to_rect >= source.distance) {
+        return;
+      }
+      let ratio = dist_to_rect / source.distance;
+      let r2 = ratio * ratio;
+      let w = saturate(1.0 - r2 * r2);
+      range_window = w * w;
+    }
+    // Cheap upper-hemisphere culling before shadows or LTC work: if the farthest corner along N
+    // is below the surface horizon (and below coatNormal when coated), the rect is invisible.
+    let n = geometry.shading_normal;
+    let max_z_n =
+      dot(source.position - geometry.position, n) +
+      abs(dot(source.right_half, n)) +
+      abs(dot(source.up_half, n));
+    if (max_z_n <= 0.0 && material.coatFactor <= 0.0) {
+      return;
+    }
+    let to_closest_dir = select(-source.direction, to_closest_vec / dist_to_rect, dist_to_rect > 1.0e-5);
+    let light_flags = source.flags;
+    let light_shadow_id = source.shadow_id;
+    let light_pos = source.position;
+    var shadow = 1.0;
+    ${localContactEval}
+    ${localShadowEval}
+    if (shadow <= 0.0) {
+      return;
+    }
+    if (!(*ltc_ctx).ready) {
+      *ltc_ctx = ltc_prepare_pixel(geometry, material);
+    }
+    let visibility = native_light_visibility(shadow, native_micro_visibility(to_closest_dir, occlusion));
+    re_direct_rect_area_prepared(
+      source.position,
+      source.right_half,
+      source.up_half,
+      source.color * (visibility * range_window),
+      geometry,
+      material,
+      *ltc_ctx,
+      reflected
+    );
+    return;
+  }
   var incident: GpuPrimitiveTypeTable;
   var light_flags = 0u;
   var light_shadow_id = 0u;
   var light_pos = vec3f(0.0);
-  if tuple >> 24u == 0u {
+  if (kind == 0u) {
     let source = ${POINT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
     light_flags = source.flags;
     light_shadow_id = source.shadow_id;
@@ -126,17 +194,19 @@ fn shade_standard_material_direct(material: StandardMaterial, geometry: SurfaceG
   if local_data.abi != 1u || local_data.epoch != local_parameters.context.x || local_data.frame != local_parameters.context.y || local_data.frame != shading_view.frame_index || local_parameters.grid.x != shading_view.width || local_parameters.grid.y != shading_view.height || local_data.publication != local_parameters.context.z || local_data.admitted != local_parameters.context.w || (local_data.flags & 12u) != 0u {
     return vec3f(3.402823e38);
   }
+  var ltc_ctx: LtcPixelContext;
+  ltc_ctx.ready = false;
   if local_data.mode == 1u {
     for (var i = 0u; i < local_data.admitted; i++) {
-      native_local_accumulate(local_data.ids[local_data.all_offset + i], geometry, material, occlusion, pixel, &reflected);
+      native_local_accumulate(local_data.ids[local_data.all_offset + i], geometry, material, occlusion, pixel, &ltc_ctx, &reflected);
     }
   } else if local_data.mode == 2u {
     let range = ${lookup};
     for (var i = 0u; i < range.count; i++) {
-      native_local_accumulate(local_data.ids[local_data.indices_offset + range.offset + i], geometry, material, occlusion, pixel, &reflected);
+      native_local_accumulate(local_data.ids[local_data.indices_offset + range.offset + i], geometry, material, occlusion, pixel, &ltc_ctx, &reflected);
     }
     for (var i = 0u; i < local_data.global_count; i++) {
-      native_local_accumulate(local_data.ids[local_data.global_offset + i], geometry, material, occlusion, pixel, &reflected);
+      native_local_accumulate(local_data.ids[local_data.global_offset + i], geometry, material, occlusion, pixel, &ltc_ctx, &reflected);
     }
   }
   // Direct-only diagnostics exclude emission without subtractive cancellation.

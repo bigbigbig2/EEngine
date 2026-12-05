@@ -23,6 +23,7 @@ export type {
 export { OrbitControls } from "./camera/OrbitControls.js";
 export { PerspectiveCamera } from "./camera/PerspectiveCamera.js";
 export { PointLight } from "./light/PointLight.js";
+export { RectAreaLight } from "./light/RectAreaLight.js";
 export { ProjectionMappingType } from "./loaders/ProjectionMappingType.js";
 export { View } from "./render/View.js";
 export type { ViewOptions, ViewTarget } from "./render/View.js";

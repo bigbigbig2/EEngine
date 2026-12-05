@@ -89,8 +89,9 @@ fn finite_f32(value: f32) -> bool {
   return value == value && abs(value) <= 3.402823e38;
 }
 
-fn prepare_direct_physical(
+fn prepare_direct_physical_sphere(
   light_direction: vec3f,
+  angular_radius: f32,
   geometry: SurfaceGeometry,
   material: StandardMaterial
 ) -> DirectPhysicalResponse {
@@ -102,7 +103,13 @@ fn prepare_direct_physical(
   let no_v = saturate(dot(n, v));
   let vo_h = saturate(dot(v, h));
   let no_h = saturate(dot(n, h));
-  let alpha = max(material.roughness * material.roughness, 0.002);
+  let base_alpha = max(material.roughness * material.roughness, 0.002);
+  let radius_clamped = clamp(angular_radius, 0.0, 0.95);
+  // Karis (SIGGRAPH 2013) sphere/disk light specular roughness broadening + energy normalization.
+  // Bit-for-bit identical to point evaluation when angular_radius <= 0.
+  let spec_alpha = select(base_alpha, clamp(base_alpha + 0.5 * radius_clamped, 0.002, 1.0), radius_clamped > 0.0);
+  let alpha_ratio = select(1.0, base_alpha / spec_alpha, radius_clamped > 0.0);
+  let spec_norm = alpha_ratio * alpha_ratio;
   let specular = BRDF_GGX(
     no_l,
     no_v,
@@ -110,8 +117,8 @@ fn prepare_direct_physical(
     vo_h,
     material.specularF0,
     material.specularF90,
-    alpha
-  ) * material.energyCompensation;
+    spec_alpha
+  ) * material.energyCompensation * spec_norm;
   // Filament Standard profile uses Lambert for the direct diffuse lobe.
   let diffuse = material.diffuse;
   let translucency = material.translucency * material.translucencyWeight;
@@ -130,18 +137,28 @@ fn prepare_direct_physical(
   var base_attenuation = 1.0;
   var coat_no_l = 0.0;
   var coat_brdf = 0.0;
-  if material.coatFactor > 0.0 {
+  if (material.coatFactor > 0.0) {
     // Filament clearCoatLobe: GGX D, Kelemen V and fixed 1.5-IOR F0.
     let coat_no_h = saturate(dot(material.coatNormal, h));
     coat_no_l = saturate(dot(material.coatNormal, l));
-    let coat_alpha = max(material.coatRoughness * material.coatRoughness, 0.002);
+    let base_coat_alpha = max(material.coatRoughness * material.coatRoughness, 0.002);
+    let coat_alpha = select(base_coat_alpha, clamp(base_coat_alpha + 0.5 * radius_clamped, 0.002, 1.0), radius_clamped > 0.0);
+    let coat_ratio = select(1.0, base_coat_alpha / coat_alpha, radius_clamped > 0.0);
     let coat_fresnel = (0.04 + 0.96 * pow(1.0 - vo_h, 5.0)) * material.coatFactor;
     coat_brdf = D_GGX(coat_alpha * coat_alpha, coat_no_h * coat_no_h) *
-      (0.25 / max(vo_h * vo_h, 0.0000039)) * coat_fresnel;
+      (0.25 / max(vo_h * vo_h, 0.0000039)) * coat_fresnel * (coat_ratio * coat_ratio);
     base_attenuation = 1.0 - coat_fresnel;
   }
   return DirectPhysicalResponse(diffuse, specular, no_l, base_attenuation,
     coat_no_l, coat_brdf, translucency, subsurface, thickness, has_subsurface, material.coatFactor > 0.0);
+}
+
+fn prepare_direct_physical(
+  light_direction: vec3f,
+  geometry: SurfaceGeometry,
+  material: StandardMaterial
+) -> DirectPhysicalResponse {
+  return prepare_direct_physical_sphere(light_direction, 0.0, geometry, material);
 }
 
 fn direct_physical_can_contribute(response: DirectPhysicalResponse) -> bool {
@@ -203,7 +220,7 @@ fn re_direct_physical(
   material: StandardMaterial,
   reflected: ptr<function, ReflectedLight>
 ) {
-  let response = prepare_direct_physical(incident.direction, geometry, material);
+  let response = prepare_direct_physical_sphere(incident.direction, incident.radius, geometry, material);
   apply_direct_physical(incident.color, response, reflected);
 }
 

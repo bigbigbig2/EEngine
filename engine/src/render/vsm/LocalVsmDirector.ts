@@ -5,6 +5,7 @@
  */
 import type { Light } from "../../light/Light.js";
 import type { PointLight } from "../../light/PointLight.js";
+import type { RectAreaLight } from "../../light/RectAreaLight.js";
 import type { SpotLight } from "../../light/SpotLight.js";
 import type { SceneLights } from "../../scene/Scene.js";
 import {
@@ -74,6 +75,10 @@ function isSpotLight(light: Light): light is SpotLight {
   return (light as SpotLight).isSpotLight === true;
 }
 
+function isRectAreaLight(light: Light): light is RectAreaLight {
+  return (light as RectAreaLight).isRectAreaLight === true;
+}
+
 function hasPositiveRadiance(light: Light): boolean {
   return (
     Number.isFinite(light.intensity) &&
@@ -82,12 +87,12 @@ function hasPositiveRadiance(light: Light): boolean {
   );
 }
 
-function effectiveFarDistance(light: PointLight | SpotLight): number {
+function effectiveFarDistance(light: PointLight | SpotLight | RectAreaLight): number {
   const raw = light.distance;
   if (!Number.isFinite(raw) || raw <= 0) {
     return 0;
   }
-  // SpotLight default distance is ~3.4e38; cap shadow far plane to a sane physical range
+  // SpotLight/RectAreaLight default distance is ~3.4e38; cap shadow far plane to a sane physical range
   // so Reverse-Z depth precision stays high while preserving explicit scene ranges.
   return Math.min(raw, 250.0);
 }
@@ -147,7 +152,7 @@ export class LocalVsmDirector {
     const maxFaces = Math.min(LOCAL_VSM_MAX_FACES, Math.max(0, settings.maxFaces ?? LOCAL_VSM_MAX_FACES));
 
     interface Candidate {
-      light: PointLight | SpotLight;
+      light: PointLight | SpotLight | RectAreaLight;
       type: "point" | "spot";
       faceCount: number;
       pos: readonly [number, number, number];
@@ -169,7 +174,8 @@ export class LocalVsmDirector {
         }
         const point = isPointLight(light);
         const spot = !point && isSpotLight(light);
-        if (!point && !spot) {
+        const rect = !point && !spot && isRectAreaLight(light) && !light.twoSided;
+        if (!point && !spot && !rect) {
           continue;
         }
         const far = effectiveFarDistance(light);
@@ -189,8 +195,12 @@ export class LocalVsmDirector {
         const dist2 = Math.max(0.25, dx * dx + dy * dy + dz * dz);
         const lum = Math.max(0.01, light.intensity);
         const score = (lum * Math.min(far, 40.0)) / dist2;
-        const fwd = spot ? light.forward : null;
+        const fwd = spot || rect ? light.forward : null;
         const near = Math.max(0.05, Math.min(far * 0.25, light.near_clip_distance > 0 ? light.near_clip_distance : 0.08));
+        const shadowAngle = spot ? light.angle : rect ? Math.min(Math.PI * 0.45, 1.38) : Math.PI * 0.5;
+        const shadowRadius = rect
+          ? Math.max(light.radius, 0.22 * Math.min(light.width, light.height))
+          : Math.max(0.02, light.radius);
         candidates.push({
           light,
           type: point ? "point" : "spot",
@@ -199,8 +209,8 @@ export class LocalVsmDirector {
           dir: fwd ? [fwd.x, fwd.y, fwd.z] : [0, -1, 0],
           near,
           far,
-          angle: spot ? light.angle : Math.PI * 0.5,
-          radius: Math.max(0.02, light.radius),
+          angle: shadowAngle,
+          radius: shadowRadius,
           score,
         });
       }
@@ -370,7 +380,7 @@ export class LocalVsmDirector {
 
     // Update `_gpu_shadowmap_id` on every local light deterministically before GPULightCollection.build().
     for (const light of lights.elements) {
-      if (!isPointLight(light) && !isSpotLight(light)) {
+      if (!isPointLight(light) && !isSpotLight(light) && !isRectAreaLight(light)) {
         continue;
       }
       const entry = admitted.get(light);

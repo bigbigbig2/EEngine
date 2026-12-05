@@ -2,6 +2,7 @@ import type { GPULightCollection } from "../../gpu/LightDatabase.js";
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import type { DirectionalLight } from "../../light/DirectionalLight.js";
 import type { PointLight } from "../../light/PointLight.js";
+import type { RectAreaLight } from "../../light/RectAreaLight.js";
 import type { SpotLight } from "../../light/SpotLight.js";
 import { GI_WORLD_SDF_TABLE_DIM, GI_WORLD_SDF_TABLE_SLOTS } from "../../shaders/gi/gi_world_sdf.js";
 import {
@@ -27,10 +28,15 @@ export const GI_LIGHT_GRID_RIS_CANDIDATES = 4;
 export const GI_LIGHT_TYPE_POINT = 0;
 export const GI_LIGHT_TYPE_SPOT = 1;
 export const GI_LIGHT_TYPE_DIRECTIONAL = 2;
+export const GI_LIGHT_TYPE_RECT_AREA = 3;
 
 export interface GiLightCpuRecord {
   readonly id: number;
-  readonly type: typeof GI_LIGHT_TYPE_POINT | typeof GI_LIGHT_TYPE_SPOT | typeof GI_LIGHT_TYPE_DIRECTIONAL;
+  readonly type:
+    | typeof GI_LIGHT_TYPE_POINT
+    | typeof GI_LIGHT_TYPE_SPOT
+    | typeof GI_LIGHT_TYPE_DIRECTIONAL
+    | typeof GI_LIGHT_TYPE_RECT_AREA;
   readonly posOrDir: readonly [number, number, number];
   readonly colorIntensity: readonly [number, number, number];
   readonly range: number;
@@ -38,6 +44,14 @@ export interface GiLightCpuRecord {
   readonly coneCos: number;
   readonly penumbraCos: number;
   readonly radius: number;
+  /** Unit right axis for GI_LIGHT_TYPE_RECT_AREA (up = cross(spotDir, rectRight)). */
+  readonly rectRight?: readonly [number, number, number];
+  /** Half-width in meters for GI_LIGHT_TYPE_RECT_AREA. */
+  readonly rectHalfW?: number;
+  /** Half-height in meters for GI_LIGHT_TYPE_RECT_AREA. */
+  readonly rectHalfH?: number;
+  /** Two-sided flag for GI_LIGHT_TYPE_RECT_AREA. */
+  readonly twoSided?: boolean;
   /** Sorting weight `luminance * max(range, 1)` used when a coarse page exceeds K_light. */
   readonly importance: number;
 }
@@ -104,18 +118,32 @@ export function giBuildLightGridCpu(
     recordData[o + 8] = l.spotDir[0];
     recordData[o + 9] = l.spotDir[1];
     recordData[o + 10] = l.spotDir[2];
-    recordData[o + 11] = l.coneCos;
-    recordData[o + 12] = l.penumbraCos;
-    recordData[o + 13] = l.radius;
-    recordData[o + 14] = 0;
-    recordData[o + 15] = 0;
+    if (l.type === GI_LIGHT_TYPE_RECT_AREA) {
+      const halfW = Math.max(1e-4, l.rectHalfW ?? 0.5);
+      const halfH = Math.max(1e-4, l.rectHalfH ?? 0.5);
+      const right = l.rectRight ?? [1, 0, 0];
+      recordData[o + 11] = l.twoSided ? -halfW : halfW;
+      recordData[o + 12] = right[0];
+      recordData[o + 13] = right[1];
+      recordData[o + 14] = right[2];
+      recordData[o + 15] = halfH;
+    } else {
+      recordData[o + 11] = l.coneCos;
+      recordData[o + 12] = l.penumbraCos;
+      recordData[o + 13] = l.radius;
+      recordData[o + 14] = 0;
+      recordData[o + 15] = 0;
+    }
 
-    if (l.type === GI_LIGHT_TYPE_DIRECTIONAL || !(l.range > 0)) {
+    if (l.type === GI_LIGHT_TYPE_DIRECTIONAL || !(l.range > 0) || l.range >= 1e18) {
       globalList.push({ idx: i, imp: l.importance });
       continue;
     }
 
-    const r = l.range;
+    const r =
+      l.type === GI_LIGHT_TYPE_RECT_AREA
+        ? l.range + Math.hypot(l.rectHalfW ?? 0.5, l.rectHalfH ?? 0.5)
+        : l.range;
     const p0x = Math.max(minPageX, Math.floor((l.posOrDir[0] - r) / span));
     const p1x = Math.min(maxPageX, Math.floor((l.posOrDir[0] + r) / span));
     const p0y = Math.max(minPageY, Math.floor((l.posOrDir[1] - r) / span));
@@ -188,8 +216,11 @@ export function giBuildLightGridCpu(
 }
 
 function lightAabb(l: GiLightCpuRecord): GiDirtyBox | null {
-  if (l.type === GI_LIGHT_TYPE_DIRECTIONAL || !(l.range > 0)) return null;
-  const r = l.range;
+  if (l.type === GI_LIGHT_TYPE_DIRECTIONAL || !(l.range > 0) || l.range >= 1e18) return null;
+  const r =
+    l.type === GI_LIGHT_TYPE_RECT_AREA
+      ? l.range + Math.hypot(l.rectHalfW ?? 0.5, l.rectHalfH ?? 0.5)
+      : l.range;
   return {
     min: [l.posOrDir[0] - r, l.posOrDir[1] - r, l.posOrDir[2] - r],
     max: [l.posOrDir[0] + r, l.posOrDir[1] + r, l.posOrDir[2] + r],
@@ -199,6 +230,8 @@ function lightAabb(l: GiLightCpuRecord): GiDirtyBox | null {
 }
 
 function sameLightRecord(a: GiLightCpuRecord, b: GiLightCpuRecord): boolean {
+  const ar = a.rectRight ?? [1, 0, 0];
+  const br = b.rectRight ?? [1, 0, 0];
   return (
     a.type === b.type &&
     Math.abs(a.posOrDir[0] - b.posOrDir[0]) <= 1e-4 &&
@@ -212,7 +245,13 @@ function sameLightRecord(a: GiLightCpuRecord, b: GiLightCpuRecord): boolean {
     Math.abs(a.spotDir[1] - b.spotDir[1]) <= 1e-4 &&
     Math.abs(a.spotDir[2] - b.spotDir[2]) <= 1e-4 &&
     Math.abs(a.coneCos - b.coneCos) <= 1e-4 &&
-    Math.abs(a.penumbraCos - b.penumbraCos) <= 1e-4
+    Math.abs(a.penumbraCos - b.penumbraCos) <= 1e-4 &&
+    Math.abs((a.rectHalfW ?? 0) - (b.rectHalfW ?? 0)) <= 1e-4 &&
+    Math.abs((a.rectHalfH ?? 0) - (b.rectHalfH ?? 0)) <= 1e-4 &&
+    Boolean(a.twoSided) === Boolean(b.twoSided) &&
+    Math.abs(ar[0] - br[0]) <= 1e-4 &&
+    Math.abs(ar[1] - br[1]) <= 1e-4 &&
+    Math.abs(ar[2] - br[2]) <= 1e-4
   );
 }
 
@@ -317,6 +356,68 @@ export function giExtractLightRecords(lights: GPULightCollection | undefined): G
         penumbraCos,
         radius: Math.max(0, Number((s as { radius?: number }).radius ?? 0)),
         importance: lum * Math.max(range, 1),
+      });
+    } else if ((el as RectAreaLight).isRectAreaLight === true) {
+      const r = el as RectAreaLight;
+      const wm = r.worldMatrix;
+      const px = wm ? wm[12]! : r.position.x;
+      const py = wm ? wm[13]! : r.position.y;
+      const pz = wm ? wm[14]! : r.position.z;
+      let dx = wm ? wm[8]! : 0;
+      let dy = wm ? wm[9]! : -1;
+      let dz = wm ? wm[10]! : 0;
+      const dLen = Math.hypot(dx, dy, dz);
+      if (dLen > 1e-6) {
+        dx /= dLen;
+        dy /= dLen;
+        dz /= dLen;
+      } else {
+        dx = 0;
+        dy = -1;
+        dz = 0;
+      }
+      let rx = wm ? wm[0]! : 1;
+      let ry = wm ? wm[1]! : 0;
+      let rz = wm ? wm[2]! : 0;
+      const rDotD = rx * dx + ry * dy + rz * dz;
+      rx -= dx * rDotD;
+      ry -= dy * rDotD;
+      rz -= dz * rDotD;
+      let rLen = Math.hypot(rx, ry, rz);
+      if (rLen <= 1e-6) {
+        if (Math.abs(dx) < 0.9) {
+          rx = 1 - dx * dx;
+          ry = -dx * dy;
+          rz = -dx * dz;
+        } else {
+          rx = -dy * dx;
+          ry = 1 - dy * dy;
+          rz = -dy * dz;
+        }
+        rLen = Math.hypot(rx, ry, rz) || 1;
+      }
+      rx /= rLen;
+      ry /= rLen;
+      rz /= rLen;
+      const rawDist = Number(r.distance ?? 0);
+      const range = !Number.isFinite(rawDist) || rawDist <= 0 || rawDist >= 1e18 ? 0 : rawDist;
+      const halfW = Math.max(1e-4, Number(r.width ?? 1) * 0.5);
+      const halfH = Math.max(1e-4, Number(r.height ?? 1) * 0.5);
+      out.push({
+        id,
+        type: GI_LIGHT_TYPE_RECT_AREA,
+        posOrDir: [px, py, pz],
+        colorIntensity: ci,
+        range,
+        spotDir: [dx, dy, dz],
+        coneCos: 0,
+        penumbraCos: 0,
+        radius: Math.hypot(halfW, halfH),
+        rectRight: [rx, ry, rz],
+        rectHalfW: halfW,
+        rectHalfH: halfH,
+        twoSided: Boolean(r.twoSided),
+        importance: lum * Math.max(range > 0 ? range : 25, 1),
       });
     } else if ((el as DirectionalLight).isDirectionalLight === true) {
       const d = el as DirectionalLight;

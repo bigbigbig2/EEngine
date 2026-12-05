@@ -16,9 +16,10 @@ export const VIEW_GEOMETRY_CONTROL_HIGH_OFFSETS = Object.freeze({
   emittedTriangles: 72,
   selectedVertices: 76
 });
-// Separate bounded control working set (~14MiB), not geometry vertex scratch.
-// Larger worlds retain complete batch splitting at these portable limits.
-export const VIEW_GEOMETRY_NODE_CAPACITY = 131072;
+// Separate bounded control working set (scales dynamically up to 24 MiB on mega-scenes,
+// while small scenes allocate only their power-of-2 demand). Larger worlds retain complete
+// batch splitting at these portable limits.
+export const VIEW_GEOMETRY_NODE_CAPACITY = 524288;
 export const VIEW_GEOMETRY_REF_QUEUE_CAPACITY = 1048576;
 export const VIEW_GEOMETRY_CONTROL_OFFSETS = Object.freeze({
   count: 0,
