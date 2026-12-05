@@ -132,7 +132,7 @@ export async function runXeGtaoTemporalGpu(device) {
   cameraData.set(identity, 96);
   const instanceCamera = buffer("instance camera", cameraData);
   const instanceSettings = buffer("instance settings", new Uint32Array([1, 1, 0, 0]));
-  const instanceSlots = buffer("instance slots", new Uint32Array([0]), GPUBufferUsage.STORAGE);
+  const instanceSlots = buffer("instance slots", new Uint32Array([1, 0]), GPUBufferUsage.STORAGE);
   const instancePipeline = await device.createComputePipelineAsync({ layout: "auto",
     compute: { module: device.createShaderModule({ code: VIEW_GEOMETRY_INSTANCES_WGSL }), entryPoint: "main" } });
   const instanceGroup = device.createBindGroup({ layout: instancePipeline.getBindGroupLayout(0),

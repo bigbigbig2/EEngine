@@ -104,15 +104,20 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       eengine_instance_motion_valid(instance) && instance.dynamic_revision == 0u && abs(determinant) > 1e-12 &&
       previous_clip.w > 1e-6 && previous_clip.z >= 0.0 && previous_clip.z <= previous_clip.w) {
     let uv = previous_clip.xy / previous_clip.w * vec2f(0.5, -0.5) + 0.5;
-    let prior_phase = (u32(xe.effect.w) + 3u) & 3u;
-    let prior_offset = vec2f(f32(prior_phase & 1u), f32(prior_phase >> 1u));
-    let coordinate = (uv * xe.viewport.xy - 0.5 - prior_offset) * 0.5;
-    let lower = vec2i(floor(coordinate)); let fraction = fract(coordinate);
+    let reproj_px = uv * xe.viewport.xy - 0.5;
+    let lower = vec2i(floor(reproj_px * 0.5));
     for (var tap = 0u; tap < 4u; tap++) {
       let at = lower + vec2i(i32(tap & 1u), i32(tap >> 1u));
       if (any(at < vec2i(0)) || any(at >= vec2i(size))) { continue; }
       let prior_guide = textureLoad(previous_guide, at, 0);
       if ((prior_guide.w & 256u) == 0u || any(textureLoad(previous_identity, at, 0) != lineage)) { continue; }
+      let prior_px = vec2f(f32(prior_guide.x % u32(xe.viewport.x)), f32(prior_guide.x / u32(xe.viewport.x)));
+      let dist = abs(reproj_px - prior_px) * 0.5;
+      let tent = max(vec2f(0.0), vec2f(1.0) - dist);
+      // Quadratic tent weight over exact stored prior pixel coords: locks 1:1 on static
+      // cameras (near-zero jitter diffusion) while staying C1-smooth under camera motion.
+      let weight = (tent.x * tent.x) * (tent.y * tent.y);
+      if (weight <= 1e-5) { continue; }
       let depth = bitcast<f32>(prior_guide.y);
       let prior_normal = xe_guide_normal(prior_guide.z);
       let prior_uv = xe_guide_uv(prior_guide);
@@ -120,24 +125,35 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       let prior_view_position = vec3f(ray.xy / max(abs(ray.z), 1e-8) * depth, -depth);
       let prior_world_position = temporal.previous_inverse_view * vec4f(prior_view_position, 1.0);
       let plane_error = abs(dot(previous_world.xyz - prior_world_position.xyz, prior_normal));
-      let tolerance = max(0.002 * xe.effect.x, -previous_view.z * 0.001);
-      if (plane_error > tolerance || dot(previous_normal, prior_normal) < 0.95) { continue; }
-      let weight = select(1.0 - fraction.x, fraction.x, (tap & 1u) != 0u) *
-        select(1.0 - fraction.y, fraction.y, (tap & 2u) != 0u);
+      let tolerance = max(0.015 * xe.effect.x, -previous_view.z * 0.005);
+      if (plane_error > tolerance || dot(previous_normal, prior_normal) < 0.85) { continue; }
       old += textureLoad(previous_signal, at, 0) * weight; sum += weight;
     }
   }
   var value = current; var second_moment = current * current; var count = 1.0;
   if (sum > 0.01) {
     old /= sum;
-    // Keep genuine accumulated sample variation inside a geometry-qualified
-    // envelope; reset the count when a dynamic occluder changes the local signal.
-    let lower = max(minimum - 0.1, local_mean - 3.0 * sigma - 0.05);
-    let upper = min(maximum + 0.1, local_mean + 3.0 * sigma + 0.05);
+    // Combine spatial neighborhood std-dev with accumulated temporal std-dev (old.y) so
+    // isolated thin edges (local_weight < 3 where spatial sigma == 0) never collapse the
+    // clamp envelope around single-frame raw noise and strobe indefinitely.
+    let hist_sigma = sqrt(max(0.0, old.y - old.x * old.x));
+    let sparse_floor = select(0.0, 0.14, local_weight < 3.0);
+    let eff_sigma = max(max(sigma, hist_sigma), sparse_floor);
+    let pad = select(0.06, 0.12, local_weight < 3.0);
+    let lower = select(
+      max(0.0, local_mean - 3.0 * eff_sigma - pad),
+      max(minimum - 0.12, local_mean - 3.0 * eff_sigma - pad),
+      local_weight >= 3.0
+    );
+    let upper = select(
+      min(1.0, local_mean + 3.0 * eff_sigma + pad),
+      min(maximum + 0.12, local_mean + 3.0 * eff_sigma + pad),
+      local_weight >= 3.0
+    );
     let clamped = clamp(old.x, lower, upper);
-    count = min(64.0, old.z + 1.0);
-    if (abs(clamped - old.x) > 0.05) { count = min(count, 4.0); }
-    let alpha = max(1.0 / count, 1.0 / 64.0);
+    count = min(24.0, old.z + 1.0);
+    if (local_weight >= 3.0 && abs(clamped - old.x) > 0.08) { count = min(count, 4.0); }
+    let alpha = max(1.0 / count, 1.0 / 24.0);
     value = mix(clamped, current, alpha);
     second_moment = mix(old.y, current * current, alpha);
   }
