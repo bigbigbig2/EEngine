@@ -41,9 +41,12 @@ import { OpaqueDirectionalLightPass } from "../lighting/OpaqueDirectionalLightPa
 import { OpaqueDeferredLightingPass } from "../lighting/OpaqueDeferredLightingPass.js";
 import { OPAQUE_DIRECTIONAL_VIEW_BYTES } from "../../shaders/opaque_directional_light.js";
 import {
+  NATIVE_GI_OCT_BINDING,
+  NATIVE_GI_PROBE_GEOM_BINDING,
   OPAQUE_DEFERRED_SURFACE_BINDING,
   OPAQUE_DEFERRED_SURFACE_STRIDE_BYTES
 } from "../../shaders/opaque_deferred_lighting.js";
+import { GI_SCREEN_PROBE_GEOMETRY_BYTES } from "../../shaders/gi/gi_screen_probe.js";
 import type { GlobalWindBindings } from "../foliage/GlobalWindField.js";
 import type {
   AppearanceProgramDescriptor,
@@ -250,6 +253,9 @@ export class NativeSurface {
   private neutralCanopyVolume: GPUBindGroupEntry | null = null;
   private neutralLocalContactTexture: GPUTexture | null = null;
   private neutralLocalContactEntry: GPUBindGroupEntry | null = null;
+  private neutralGiOctTexture: GPUTexture | null = null;
+  private neutralGiProbeGeomBuffer: GPUBuffer | null = null;
+  private neutralGiOctEntries: readonly GPUBindGroupEntry[] | null = null;
   private neutralBuffers: readonly GPUBuffer[] = [];
   private neutralTextures: readonly GPUTexture[] = [];
   private state: ExtentState | null = null;
@@ -445,6 +451,36 @@ export class NativeSurface {
     return this.neutralLocalContactEntry;
   }
 
+  /** Neutral 1x1 rgba16float + 32 B zero probe geometry for deferred Group 1 bindings 27/28. */
+  get neutralGiOctSpecularEntries(): readonly GPUBindGroupEntry[] {
+    if (this.destroyed) {
+      throw new Error("NativeSurface cannot allocate provider defaults after teardown");
+    }
+    if (this.neutralGiOctEntries !== null) {
+      return this.neutralGiOctEntries;
+    }
+    const octTex = this.device.createTexture({
+      label: "NativeSurface/neutral GI oct filtered",
+      size: [1, 1],
+      format: "rgba16float",
+      usage: GPUTextureUsage.TEXTURE_BINDING
+    });
+    const geomBuf = this.device.createBuffer({
+      label: "NativeSurface/neutral GI probe geometry",
+      size: GI_SCREEN_PROBE_GEOMETRY_BYTES,
+      usage: GPUBufferUsage.STORAGE
+    });
+    this.track(octTex, "texture", 8);
+    this.track(geomBuf, "buffer", geomBuf.size);
+    this.neutralGiOctTexture = octTex;
+    this.neutralGiProbeGeomBuffer = geomBuf;
+    this.neutralGiOctEntries = [
+      { binding: NATIVE_GI_OCT_BINDING, resource: createNativeTextureView(octTex) },
+      { binding: NATIVE_GI_PROBE_GEOM_BINDING, resource: { buffer: geomBuf } }
+    ];
+    return this.neutralGiOctEntries;
+  }
+
   /** Absent environment radiance contributes exactly zero to every IBL lobe.
    * The same zero texel supplies diffuse/specular/DFG; no convolution is needed. */
   get absentEnvironmentSpecular(): GPUTexture {
@@ -583,6 +619,17 @@ export class NativeSurface {
         ...frame,
         lightingEntries: [...frame.lightingEntries, this.neutralLocalContactShadowEntry]
       };
+    }
+    if (!hasSource(NATIVE_GI_OCT_BINDING) || !hasSource(NATIVE_GI_PROBE_GEOM_BINDING)) {
+      const additions = this.neutralGiOctSpecularEntries.filter(
+        (entry) => !frame.lightingEntries.some((existing) => existing.binding === entry.binding)
+      );
+      if (additions.length > 0) {
+        frame = {
+          ...frame,
+          lightingEntries: [...frame.lightingEntries, ...additions]
+        };
+      }
     }
     return frame;
   }
@@ -1817,6 +1864,15 @@ export class NativeSurface {
         this.neutralLocalContactTexture = null;
       }
       this.neutralLocalContactEntry = null;
+      if (this.neutralGiOctTexture !== null) {
+        this.releaseResource(this.neutralGiOctTexture);
+        this.neutralGiOctTexture = null;
+      }
+      if (this.neutralGiProbeGeomBuffer !== null) {
+        this.releaseResource(this.neutralGiProbeGeomBuffer);
+        this.neutralGiProbeGeomBuffer = null;
+      }
+      this.neutralGiOctEntries = null;
     };
     void this.lastCompletion.then(releaseNeutral, releaseNeutral);
     ++this.prepareEpoch;

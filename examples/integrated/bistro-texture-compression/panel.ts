@@ -11,28 +11,17 @@ export const PANEL = {
       controls: [
         {
           key: "bistro-lighting",
-          label: "电影级动态预设",
+          label: "场景预设",
           kind: "select",
           choices: [
-            { value: "golden-afternoon", label: "✨ 黄金斜阳 · 巴黎午后" },
-            { value: "twilight-magic", label: "🌆 蓝调时刻 · 华灯初上" },
-            { value: "wet-night", label: "🌧️ 雨夜巴黎 · 光追级镜面" },
-            { value: "storm-cinema", label: "⛈️ 雷暴夜街 · 电影大片" },
-            { value: "winter-snow", label: "❄️ 冬夜初雪 · 温暖酒馆" }
+            { value: "day", label: "白天" },
+            { value: "night", label: "晚上" },
+            { value: "rain-day", label: "雨天白天" },
+            { value: "rain-night", label: "雨天晚上" },
+            { value: "snow-day", label: "下雪白天" },
+            { value: "snow-night", label: "下雪晚上" }
           ],
-          value: "golden-afternoon"
-        },
-        {
-          key: "bistro-viewpoint",
-          label: "精选观景机位",
-          kind: "select",
-          choices: [
-            { value: "front", label: "1 · 经典转角 Vespa 主视角" },
-            { value: "vespa-close", label: "2 · Vespa 近景特写（景深 / 漆面）" },
-            { value: "puddle-low", label: "3 · 低机位湿滑石板（倒影 / SSSR）" },
-            { value: "alley-depth", label: "4 · 右侧街巷纵深（体积光 / 街灯）" }
-          ],
-          value: "front"
+          value: "day"
         },
         {
           key: "bistro-quality",
@@ -40,21 +29,15 @@ export const PANEL = {
           kind: "select",
           choices: [
             { value: "ultra", label: "极清光追 (0.77× FSR3 · Quality GI · Full SSSR)" },
-            { value: "balanced", label: "流畅高帧 (0.77× FSR3 · 全特效高性能)" }
+            { value: "balanced", label: "流畅高帧 (0.67× FSR3 Quality · 全特效高性能)" }
           ],
           value: "balanced"
-        },
-        { key: "quick-time", label: "时间 (0–24h)", kind: "number", min: 0, max: 23.95, step: 0.05, value: 16.6 },
-        { key: "quick-daycycle", label: "自动昼夜流转", kind: "boolean", value: false },
-        { key: "quick-clouds", label: "动态体积云", kind: "boolean", value: true },
-        { key: "quick-volumetric-fog", label: "3D 体积雾光束", kind: "boolean", value: true },
-        { key: "quick-wetness", label: "雨后湿滑反光", kind: "boolean", value: true },
-        { key: "quick-dof", label: "物理浅景深 (DoF)", kind: "boolean", value: false }
+        }
       ]
     },
     {
-      title: "光照 / 街灯局部光与 VSM 阴影",
-      expanded: false,
+      title: "光照 / 巴黎街灯局部光",
+      expanded: true,
       controls: [
         {
           key: "street-light-mode",
@@ -65,28 +48,16 @@ export const PANEL = {
             { value: "on", label: "常开 (On)" },
             { value: "off", label: "常关 (Off)" }
           ],
-          value: "auto"
-        },
-        { key: "local-shadows", label: "局部光 VSM 阴影", kind: "boolean", value: true },
-        {
-          key: "local-shadow-filter",
-          label: "局部阴影滤波",
-          kind: "select",
-          choices: [
-            { value: "soft-pcss", label: "物理 PCSS 软阴影" },
-            { value: "stable-pcf", label: "稳定 PCF" },
-            { value: "point", label: "硬阴影 (Point)" }
-          ],
-          value: "soft-pcss"
+          value: "off"
         },
         {
-          key: "local-shadow-bias",
-          label: "法线偏移 (texel)",
+          key: "street-light-intensity",
+          label: "街灯亮度倍率",
           kind: "number",
-          min: 0.25,
-          max: 4.0,
+          min: 0,
+          max: 3.0,
           step: 0.05,
-          value: 1.35
+          value: 1.0
         }
       ]
     },

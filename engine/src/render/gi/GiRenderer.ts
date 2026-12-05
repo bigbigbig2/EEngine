@@ -25,7 +25,11 @@ import { GiScreenProbes } from "./GiScreenProbes.js";
 import { GiSurfaceCache } from "./GiSurfaceCache.js";
 import { GiWorldRadianceCache } from "./GiWorldRadianceCache.js";
 import { GiWorldSdf } from "./GiWorldSdf.js";
-import { giScreenProbeGrid, giScreenProbeOctSize } from "../../shaders/gi/gi_screen_probe.js";
+import {
+  GI_SCREEN_PROBE_GEOMETRY_BYTES,
+  giScreenProbeGrid,
+  giScreenProbeOctSize
+} from "../../shaders/gi/gi_screen_probe.js";
 import { PipelineCompilationPriority } from "../../gpu/PipelineCompilationQueue.js";
 
 export interface GiRendererFrameInput {
@@ -64,6 +68,10 @@ export interface GiRendererFrame {
   readonly visibility: GPUTexture;
   /** Probe grid metadata: oct normal (rg), linear view depth (b), valid bit (a) (rgba16float, binding 19). */
   readonly identity: GPUTexture;
+  /** Spatially-filtered directional probe octahedral radiance (1024x linear Rec.709, a=skyVis or <0 Unknown, binding 27). */
+  readonly octFiltered: GPUTexture;
+  /** Screen probe geometry buffer (world position/depth + normal/valid, binding 28). */
+  readonly probeGeometry: GPUBuffer;
   readonly serial: number;
   readonly primary: boolean;
   readonly resetHistory: boolean;
@@ -180,6 +188,22 @@ export class GiRenderer {
     this.neutralSh0 = texture("GI/neutral probe SH0", "rgba32uint", 16);
     this.neutralSh1 = texture("GI/neutral probe SH1", "rgba32uint", 16);
     this.neutralMeta = texture("GI/neutral probe meta", "rgba16float", 8);
+    this.neutralOctFiltered = texture("GI/neutral probe oct filtered", "rgba16float", 8);
+    this.neutralProbeGeometry = device.createBuffer({
+      label: "GI/neutral probe geometry",
+      size: GI_SCREEN_PROBE_GEOMETRY_BYTES,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+    });
+    this.handles.push(graphics.resource_accounting.created(
+      {
+        kind: "buffer",
+        category: "resident",
+        owner: "GI/neutral",
+        label: "GI/neutral probe geometry",
+        bytes: GI_SCREEN_PROBE_GEOMETRY_BYTES
+      },
+      this.neutralProbeGeometry
+    ));
     const weak = new WeakRef(this);
     void device.lost.then(() => weak.deref()?.retire(Promise.resolve()));
   }
@@ -187,6 +211,8 @@ export class GiRenderer {
   private readonly neutralSh0: GPUTexture;
   private readonly neutralSh1: GPUTexture;
   private readonly neutralMeta: GPUTexture;
+  private readonly neutralOctFiltered: GPUTexture;
+  private readonly neutralProbeGeometry: GPUBuffer;
   private oracleProbeOverride: {
     readonly diffuse: GPUTexture;
     readonly visibility: GPUTexture;
@@ -349,6 +375,8 @@ export class GiRenderer {
     let diffuse = this.neutralSh0;
     let visibility = this.neutralSh1;
     let identity = this.neutralMeta;
+    let octFiltered = this.neutralOctFiltered;
+    let probeGeometry = this.neutralProbeGeometry;
     if (override !== null) {
       active = true;
       diffuse = override.diffuse;
@@ -366,6 +394,8 @@ export class GiRenderer {
       diffuse = output.diffuse;
       visibility = output.visibility;
       identity = output.identity;
+      octFiltered = output.octFiltered;
+      probeGeometry = output.probeGeometry;
     }
     return Object.freeze({
       owner: this,
@@ -374,6 +404,8 @@ export class GiRenderer {
       diffuse,
       visibility,
       identity,
+      octFiltered,
+      probeGeometry,
       serial: input.frameIndex,
       primary,
       resetHistory: input.resetHistory,
@@ -753,6 +785,7 @@ export class GiRenderer {
       probeMeta: frame.identity,
       worldSdf: this.worldSdf!,
       surfaceCache: this.surfaceCache!,
+      worldRadianceCache: this.worldRadianceCache,
       physical: frame.input.physical,
       authoredEnvironment: frame.input.authoredEnvironment,
     });
@@ -913,6 +946,8 @@ export class GiRenderer {
       this.neutralSh0.destroy();
       this.neutralSh1.destroy();
       this.neutralMeta.destroy();
+      this.neutralOctFiltered.destroy();
+      this.neutralProbeGeometry.destroy();
       for (const handle of this.handles) this.graphics.resource_accounting.destroyed(handle);
     };
     this.retirement = fence.then(destroy, destroy).then(() => undefined, () => undefined);

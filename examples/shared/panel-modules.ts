@@ -63,7 +63,9 @@ export const EFFECT_FIELDS: Record<EffectModule, readonly EffectFieldSpec[]> = {
   ],
   gi: [
     ["profile", "档位", { options: { 性能: "performance", 质量: "quality" } }],
-    ["contactOcclusion", "接触 AO 权重（XeGTAO→GI）", { min: 0, max: 1, step: 0.05 }]
+    ["contactOcclusion", "接触 AO 权重（XeGTAO→GI）", { min: 0, max: 1, step: 0.05 }],
+    ["shortRangeAoRadiusMeters", "短程 AO 半径上限（m，0=关）", { min: 0, max: 1.5, step: 0.05 }],
+    ["sssrMaxRoughness", "GI 协同 SSSR 粗糙度上限（0=关）", { min: 0, max: 1, step: 0.01 }]
   ]
 };
 
@@ -183,6 +185,13 @@ const sharedKeys = new Set([
   "exposure",
   "fixed-exposure",
   "display-exposure",
+  "apply-exposure",
+  "read-exposure",
+  "reset-exposure",
+  "export",
+  "profile",
+  "gi-compare-direct",
+  "gi-compare-final",
   "hzb",
   "sse",
   "sun-azimuth",
@@ -196,7 +205,12 @@ const sharedKeys = new Set([
 ]);
 
 export function isSharedModuleField(key: string): boolean {
-  return sharedKeys.has(key) || key.startsWith("view-") || key.startsWith("ao-view-");
+  return (
+    sharedKeys.has(key) ||
+    key.startsWith("view-") ||
+    key.startsWith("ao-view-") ||
+    key.startsWith("exposure-")
+  );
 }
 
 function defaultFieldValue(property: string): ControlValue {

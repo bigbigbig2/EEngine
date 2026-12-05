@@ -372,8 +372,8 @@ export function mountPostProcessControls(options: PostProcessPanelOptions): Post
     options: { min: 0.4, max: 3.0, step: 0.05 }
   });
 
-  // --- 3. 泛光与光学镜头光晕 ---
-  const bloomFolder = panel.group("后处理", "泛光与光学镜头光晕", false);
+  // --- 3. Bloom 泛光与镜头光晕 ---
+  const bloomFolder = panel.group("后处理", "Bloom 泛光与镜头光晕", false);
   const isBloomEffective = () => Boolean((renderer()?.bloom_enabled ?? true) && readPp().bloom.enabled);
   const isFlareEffective = () =>
     isBloomEffective() && Boolean(readPp().lensFlare.enabled || renderer()?.lens_flare_enabled);
@@ -387,7 +387,7 @@ export function mountPostProcessControls(options: PostProcessPanelOptions): Post
   panel.onRefresh(syncBloomBadge, { folder: postDir });
 
   panel.bind(bloomFolder, {
-    label: "Jimenez 13-tap 物理泛光",
+    label: "启用 Bloom 泛光 (Jimenez 13-tap)",
     read: () => isBloomEffective(),
     write: (v) => {
       scene()?.postProcess.set({ bloom: { enabled: v } });

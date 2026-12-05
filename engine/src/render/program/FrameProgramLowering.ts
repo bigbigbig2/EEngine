@@ -27,6 +27,10 @@ import {
 } from "../reflections/SssrDebug.js";
 import { VSM_FILTER_NOISE_PHASES } from "../../gpu/GpuVsmFilterAbi.js";
 import { OPAQUE_DIRECTIONAL_VIEW_BYTES } from "../../shaders/opaque_directional_light.js";
+import {
+  NATIVE_GI_OCT_BINDING,
+  NATIVE_GI_PROBE_GEOM_BINDING
+} from "../../shaders/opaque_deferred_lighting.js";
 import { nativeWinnerGeometry } from "../ResidentWinnerGeometry.js";
 import { nativeSurfacePhysicalSunEntries } from "../../shaders/native/native_surface_lighting.js";
 import { FrameGraph, FrameGraphBindingLayout, type CompiledFrameGraph } from "../../framegraph/FrameGraph.js";
@@ -1088,6 +1092,7 @@ function compileSceneGraph(
               frame: bind("xe-gtao-frame", (bindings) => ({
                 camera: bindings.view.gpu_camera_state,
                 radiusMeters: bindings.ambientOcclusion.radiusMeters,
+                farRadiusMeters: bindings.ambientOcclusionFarRadiusMeters,
                 metersPerWorldUnit: bindings.ambientOcclusion.metersPerWorldUnit,
                 strength: bindings.ambientOcclusion.strength,
                 finalValuePower: bindings.ambientOcclusion.finalValuePower,
@@ -1249,6 +1254,8 @@ function compileSceneGraph(
   let giField: ResourceId | undefined;
   let giVisibility: ResourceId | undefined;
   let giMeta: ResourceId | undefined;
+  let giOctFiltered: ResourceId | undefined;
+  let giProbeGeom: ResourceId | undefined;
   if (request.globalIllumination !== undefined) {
     const gi = graph.withStage("global-illumination", "GI", () =>
       graph.add("GI/world compose and screen probes", nativeFrame, (data, resources, context) => {
@@ -1296,6 +1303,20 @@ function compileSceneGraph(
         "GI/probe metadata",
         { kind: "imported" },
         bind("gi-identity", (bindings) => bindings.gi!.identity)
+      )
+    );
+    giOctFiltered = gi.write(
+      graph.import_resource(
+        "GI/probe octahedral filtered",
+        { kind: "imported" },
+        bind("gi-oct-filtered", (bindings) => bindings.gi!.octFiltered)
+      )
+    );
+    giProbeGeom = gi.write(
+      graph.import_resource(
+        "GI/probe geometry",
+        { kind: "imported" },
+        bind("gi-probe-geom", (bindings) => bindings.gi!.probeGeometry)
       )
     );
   }
@@ -1382,6 +1403,12 @@ function compileSceneGraph(
           { binding: 18, resource: resolveTextureView(resources.get(giVisibility)) },
           { binding: 19, resource: resolveTextureView(resources.get(giMeta)) }
         );
+        if (giOctFiltered !== undefined && giProbeGeom !== undefined) {
+          entries.push(
+            { binding: NATIVE_GI_OCT_BINDING, resource: resolveTextureView(resources.get(giOctFiltered)) },
+            { binding: NATIVE_GI_PROBE_GEOM_BINDING, resource: { buffer: resources.get(giProbeGeom) as GPUBuffer } }
+          );
+        }
       } else if (material.giConsumed) {
         // No GI producer this frame (GI off, or not live yet): every Final Pixel
         // program consumes bindings 17/18/19 (design §3.4); the neutral 1x1 meta
@@ -1790,6 +1817,8 @@ function compileSceneGraph(
     giField,
     giVisibility,
     giMeta,
+    giOctFiltered,
+    giProbeGeom,
     physicalEnvironmentSun,
     atmosphereEnvironment,
     windField,
@@ -2204,7 +2233,7 @@ function compileSceneGraph(
         reflectionPass.read(optical);
       }
     }
-    for (const giRes of [giField, giVisibility, giMeta]) {
+    for (const giRes of [giField, giVisibility, giMeta, giOctFiltered, giProbeGeom]) {
       if (giRes !== undefined) {
         reflectionPass.read(giRes);
       }

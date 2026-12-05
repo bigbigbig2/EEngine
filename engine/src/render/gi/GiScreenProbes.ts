@@ -49,6 +49,8 @@ export interface GiScreenProbeOutput {
   readonly diffuse: GPUTexture;
   readonly visibility: GPUTexture;
   readonly identity: GPUTexture;
+  readonly octFiltered: GPUTexture;
+  readonly probeGeometry: GPUBuffer;
 }
 
 export interface GiScreenProbeEncodeInput {
@@ -242,6 +244,8 @@ interface ScreenProbeViewResources {
   readonly handles: ResourceHandle[];
   readonly octHistory: readonly [GPUTexture, GPUTexture];
   readonly octHistoryView: readonly [GPUTextureView, GPUTextureView];
+  readonly octFiltered: GPUTexture;
+  readonly octFilteredView: GPUTextureView;
   readonly tempMeta: readonly [GPUTexture, GPUTexture];
   readonly tempMetaView: readonly [GPUTextureView, GPUTextureView];
   readonly probeAge: readonly [GPUTexture, GPUTexture];
@@ -620,6 +624,8 @@ export class GiScreenProbes {
       diffuse: state.outSh0,
       visibility: state.outSh1,
       identity: state.outMeta,
+      octFiltered: state.octFiltered,
+      probeGeometry: state.probeGeometry,
     };
   }
 
@@ -680,6 +686,7 @@ export class GiScreenProbes {
       makeOctTex("GI/screen probe oct atlas A"),
       makeOctTex("GI/screen probe oct atlas B"),
     ];
+    const octFiltered = makeOctTex("GI/screen probe oct filtered");
     const tempMeta: readonly [GPUTexture, GPUTexture] = [
       makeTex("GI/screen probe temp meta A", "rgba16float", 8),
       makeTex("GI/screen probe temp meta B", "rgba16float", 8),
@@ -766,6 +773,8 @@ export class GiScreenProbes {
       handles,
       octHistory,
       octHistoryView: [octHistory[0].createView(), octHistory[1].createView()],
+      octFiltered,
+      octFilteredView: octFiltered.createView(),
       tempMeta,
       tempMetaView: [tempMeta[0].createView(), tempMeta[1].createView()],
       probeAge,
@@ -905,6 +914,7 @@ export class GiScreenProbes {
           { binding: 5, resource: state.probeSh0View },
           { binding: 6, resource: state.probeSh1View },
           { binding: 7, resource: state.probeFiltMetaView },
+          { binding: 8, resource: state.octFilteredView },
         ],
       });
     state.octSpatialShG0 = [makeOctSpatialSh(0), makeOctSpatialSh(1)];
@@ -1029,6 +1039,7 @@ export class GiScreenProbes {
   private destroyViewResources(state: ScreenProbeViewResources): void {
     state.octHistory[0].destroy();
     state.octHistory[1].destroy();
+    state.octFiltered.destroy();
     state.tempMeta[0].destroy();
     state.tempMeta[1].destroy();
     state.probeAge[0].destroy();

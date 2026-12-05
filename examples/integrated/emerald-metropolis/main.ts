@@ -855,6 +855,7 @@ async function start(): Promise<void> {
   if (closed) return;
   settled = true;
   settledMs = performance.now() - bootStartedAt;
+  panel.captureBaseline();
   panel.invalidate();
 
   window.addEventListener("keydown", (e) => {

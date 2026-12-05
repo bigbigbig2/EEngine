@@ -24,7 +24,10 @@ import {
   Scene,
   type StandardMaterial
 } from "../../../engine/src/index.ts";
-import { globalIlluminationSettings } from "../../../engine/src/render/gi/GlobalIlluminationSettings.ts";
+import {
+  GLOBAL_ILLUMINATION_DEFAULTS,
+  globalIlluminationSettings
+} from "../../../engine/src/render/gi/GlobalIlluminationSettings.ts";
 import type { ScreenSpaceReflectionResolution } from "../../../engine/src/render/reflections/ScreenSpaceReflectionsSettings.ts";
 import { loadAssetRelease } from "../../../engine/src/loaders/loadAssetRelease.ts";
 import { loadCookedScene } from "../../lib/cooked-scene.ts";
@@ -197,7 +200,11 @@ let navMode: NavMode = "orbit";
 // Real-time Scheme S GI enabled by default (profile-budgeted GiSceneLease supports 20M+ unique tris).
 let giEnabled = query.get("gi") !== "0";
 let giProfile: "performance" | "quality" = query.get("gi") === "quality" ? "quality" : "performance";
-let giContactOcclusion = Number(query.get("giAo") ?? "0.42");
+// Align with Modular Lumen Short-Range AO coupling (0.35 m near crevices / 1.05 m far handoff).
+let giContactOcclusion = Number(query.get("giAo") ?? String(GLOBAL_ILLUMINATION_DEFAULTS.contactOcclusion));
+let giShortRangeAoRadius = Number(
+  query.get("giAoRadius") ?? String(GLOBAL_ILLUMINATION_DEFAULTS.shortRangeAoRadiusMeters)
+);
 let localLightsEnabled = query.get("localLights") !== "0";
 let localShadowsEnabled = query.get("localShadows") === "1";
 let contactShadowsEnabled = query.get("contactShadows") !== "0";
@@ -633,6 +640,7 @@ function report() {
     giEnabled,
     giProfile,
     giContactOcclusion,
+    giShortRangeAoRadius,
     giEvidence: renderer?.globalIlluminationEvidence(scene) ?? null,
     localLightsEnabled,
     localShadowsEnabled,
@@ -760,16 +768,23 @@ function setupPanel(): void {
   });
 
   const rtFolder = panel.group("光照", "光追级效果 · GI · 局部 VSM · BendSSS · SSSR · AO", true);
+  const currentGiSettings = () =>
+    globalIlluminationSettings(
+      giEnabled
+        ? {
+            enabled: true,
+            profile: giProfile,
+            contactOcclusion: giContactOcclusion,
+            shortRangeAoRadiusMeters: giShortRangeAoRadius
+          }
+        : { enabled: false }
+    );
   panel.bind(rtFolder, {
     label: "Scheme S 实时 GI",
     read: () => giEnabled,
     write: (v) => {
       giEnabled = v;
-      renderer?.setGlobalIlluminationSettings(
-        globalIlluminationSettings(
-          v ? { enabled: true, profile: giProfile, contactOcclusion: giContactOcclusion } : { enabled: false }
-        )
-      );
+      renderer?.setGlobalIlluminationSettings(currentGiSettings());
     }
   });
   panel.bind(rtFolder, {
@@ -778,9 +793,7 @@ function setupPanel(): void {
     write: (v) => {
       giProfile = v as "performance" | "quality";
       if (giEnabled) {
-        renderer?.setGlobalIlluminationSettings(
-          globalIlluminationSettings({ enabled: true, profile: giProfile, contactOcclusion: giContactOcclusion })
-        );
+        renderer?.setGlobalIlluminationSettings(currentGiSettings());
       }
     },
     options: { options: { "高性能 (Performance)": "performance", "高画质 (Quality)": "quality" } }
@@ -791,12 +804,21 @@ function setupPanel(): void {
     write: (v) => {
       giContactOcclusion = v;
       if (giEnabled) {
-        renderer?.setGlobalIlluminationSettings(
-          globalIlluminationSettings({ enabled: true, profile: giProfile, contactOcclusion: giContactOcclusion })
-        );
+        renderer?.setGlobalIlluminationSettings(currentGiSettings());
       }
     },
     options: { min: 0, max: 1, step: 0.05 }
+  });
+  panel.bind(rtFolder, {
+    label: "短程 AO 半径上限 (m，0=关)",
+    read: () => giShortRangeAoRadius,
+    write: (v) => {
+      giShortRangeAoRadius = v;
+      if (giEnabled) {
+        renderer?.setGlobalIlluminationSettings(currentGiSettings());
+      }
+    },
+    options: { min: 0, max: 1.5, step: 0.05 }
   });
   panel.bind(rtFolder, {
     label: "主高棚灯 Local VSM 软阴影（4 路）",
@@ -1040,7 +1062,12 @@ async function start(): Promise<void> {
     },
     globalIllumination: globalIlluminationSettings(
       giEnabled
-        ? { enabled: true, profile: giProfile, contactOcclusion: giContactOcclusion }
+        ? {
+            enabled: true,
+            profile: giProfile,
+            contactOcclusion: giContactOcclusion,
+            shortRangeAoRadiusMeters: giShortRangeAoRadius
+          }
         : { enabled: false }
     ),
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 }
@@ -1273,12 +1300,22 @@ async function start(): Promise<void> {
       setExposureKey: (keyValue: number) => {
         renderer?.setExposureSettings({ keyValue });
       },
-      setGi: (enabled: boolean, profile: "performance" | "quality" = "performance", contactOcclusion = giContactOcclusion) => {
+      setGi: (
+        enabled: boolean,
+        profile: "performance" | "quality" = "performance",
+        contactOcclusion = giContactOcclusion,
+        shortRangeAoRadiusMeters = giShortRangeAoRadius
+      ) => {
         giEnabled = enabled;
         giProfile = profile;
         giContactOcclusion = contactOcclusion;
+        giShortRangeAoRadius = shortRangeAoRadiusMeters;
         renderer?.setGlobalIlluminationSettings(
-          globalIlluminationSettings(enabled ? { enabled: true, profile, contactOcclusion } : { enabled: false })
+          globalIlluminationSettings(
+            enabled
+              ? { enabled: true, profile, contactOcclusion, shortRangeAoRadiusMeters }
+              : { enabled: false }
+          )
         );
       },
       setSssr: (patch: Parameters<Renderer["setScreenSpaceReflectionsSettings"]>[0]) => {
@@ -1326,6 +1363,7 @@ async function start(): Promise<void> {
   if (closed) return;
   settled = true;
   settledMs = performance.now() - bootStartedAt;
+  panel.captureBaseline();
   panel.invalidate();
 
   window.addEventListener("keydown", (e) => {

@@ -15,6 +15,7 @@ import {
   giDiffLightSnapshots,
   giExtractLightRecords,
 } from "../../.test-dist/render/gi/GiLightGrid.js";
+import { volumetricFogInjectScatterWgsl } from "../../.test-dist/shaders/atmosphere/volumetric_fog.js";
 
 test("RectAreaLight photometry, copy, and typed localLightId", () => {
   const light = new RectAreaLight();
@@ -122,4 +123,13 @@ test("GiLightGrid extracts, packs, bins, and diffs RectAreaLight records", () =>
   const diff = giDiffLightSnapshots(extracted, nextExtracted);
   assert.equal(diff.fullReset, false);
   assert.ok(diff.dirtyBoxes.length > 0);
+});
+
+test("volumetric fog local-light kernel fuses RectAreaLight area floor with finite-froxel kernel", () => {
+  const wgsl = volumetricFogInjectScatterWgsl(false, true);
+  assert.match(wgsl, /froxel_dz:\s*f32/);
+  assert.match(wgsl, /l_min_dist2\s*=\s*max\(0\.04,\s*area\s*\*\s*0\.25\)/);
+  assert.match(wgsl, /dist2\s*\+\s*max\(cell_r\s*\*\s*cell_r,\s*l_min_dist2\)/);
+  assert.match(wgsl, /l_cutoff\s*<\s*1e18/);
+  assert.match(wgsl, /mix\(FOG_INV_4PI,\s*fog_hg_phase\(local_g/);
 });

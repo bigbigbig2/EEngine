@@ -3,7 +3,9 @@ import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccou
 import type { PhysicalEnvironmentView } from "../environment/PhysicalEnvironmentRuntime.js";
 import type { GlobalIlluminationProfile } from "./GlobalIlluminationSettings.js";
 import type { GiSurfaceCache } from "./GiSurfaceCache.js";
+import type { GiWorldRadianceCache } from "./GiWorldRadianceCache.js";
 import type { GiWorldSdf } from "./GiWorldSdf.js";
+import { GI_WRC_META_BYTES, GI_WRC_PARAMS_BYTES } from "../../shaders/gi/gi_world_radiance_cache.js";
 import {
   GI_ROUGH_SPEC_MAX_RAYS_PERF,
   GI_ROUGH_SPEC_MAX_RAYS_QUALITY,
@@ -128,13 +130,14 @@ export interface GiRoughSpecularEncodeInput {
   readonly probeMeta: GPUTexture;
   readonly worldSdf: GiWorldSdf;
   readonly surfaceCache: GiSurfaceCache;
+  readonly worldRadianceCache?: GiWorldRadianceCache | null;
   readonly physical: PhysicalEnvironmentView | null;
   readonly authoredEnvironment: GPUTextureView | null;
 }
 
 /**
- * G4a GPU owner: SSSR miss 3-tier rough specular fallback (design §6.5).
- * Bounded scratch (~0.8 MiB), zero per-frame allocations, zero changes to `sssr_intersect.ts`.
+ * Modular Lumen G4a-v2 GPU owner: SSSR miss full-roughness off-screen specular fallback.
+ * Bounded scratch (~0.95 MiB), zero per-frame allocations, zero changes to `sssr_intersect.ts`.
  */
 export class GiRoughSpecular {
   private readonly handles: ResourceHandle[] = [];
@@ -144,6 +147,12 @@ export class GiRoughSpecular {
   private readonly shQueue: GPUBuffer;
   private readonly counters: GPUBuffer;
   private readonly indirectArgs: GPUBuffer;
+  private dummyWrc: {
+    readonly params: GPUBuffer;
+    readonly meta: GPUBuffer;
+    readonly atlas: GPUTexture;
+    readonly atlasView: GPUTextureView;
+  } | null = null;
   private pipelines: RoughSpecCorePipelines | null = null;
   private readonly tracePipelines = new Map<boolean, GPUComputePipeline>();
   private readonly pendingVariants = new Set<boolean>();
@@ -236,6 +245,38 @@ export class GiRoughSpecular {
           this.pendingVariants.delete(physical);
         })
     );
+  }
+
+  private getDummyWrc(): {
+    readonly params: GPUBuffer;
+    readonly meta: GPUBuffer;
+    readonly atlasView: GPUTextureView;
+  } {
+    if (this.dummyWrc === null) {
+      const params = this.device.createBuffer({
+        label: "GI rough spec dummy WRC params",
+        size: GI_WRC_PARAMS_BYTES,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+      });
+      const meta = this.device.createBuffer({
+        label: "GI rough spec dummy WRC meta",
+        size: GI_WRC_META_BYTES,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      });
+      const atlas = this.device.createTexture({
+        label: "GI rough spec dummy WRC atlas",
+        size: [1, 1],
+        format: "rgba16float",
+        usage: GPUTextureUsage.TEXTURE_BINDING,
+      });
+      this.dummyWrc = {
+        params,
+        meta,
+        atlas,
+        atlasView: atlas.createView(),
+      };
+    }
+    return this.dummyWrc;
   }
 
   get ready(): boolean {
@@ -382,6 +423,12 @@ export class GiRoughSpecular {
             layout: tracePipe.getBindGroupLayout(2),
             entries: [{ binding: 2, resource: input.authoredEnvironment ?? dummyEnv(this.device) }],
           });
+      const wrcRes =
+        input.worldRadianceCache !== undefined &&
+        input.worldRadianceCache !== null &&
+        input.worldRadianceCache.ready
+          ? input.worldRadianceCache.lookupResources
+          : this.getDummyWrc();
       const g3 = this.device.createBindGroup({
         layout: tracePipe.getBindGroupLayout(3),
         entries: [
@@ -391,6 +438,9 @@ export class GiRoughSpecular {
           { binding: 3, resource: { buffer: input.currentExposure } },
           { binding: 4, resource: input.rawTexture.createView() },
           { binding: 5, resource: input.rayLengthTexture.createView() },
+          { binding: 6, resource: { buffer: wrcRes.params } },
+          { binding: 7, resource: { buffer: wrcRes.meta } },
+          { binding: 8, resource: wrcRes.atlasView },
         ],
       });
       const pass = encoder.beginComputePass({ label: "GI/rough specular trace" });
@@ -433,6 +483,12 @@ export class GiRoughSpecular {
     this.shQueue.destroy();
     this.counters.destroy();
     this.indirectArgs.destroy();
+    if (this.dummyWrc !== null) {
+      this.dummyWrc.params.destroy();
+      this.dummyWrc.meta.destroy();
+      this.dummyWrc.atlas.destroy();
+      this.dummyWrc = null;
+    }
     if (this.accounting !== undefined) {
       for (const h of this.handles) this.accounting.destroyed(h);
     }

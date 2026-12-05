@@ -841,7 +841,9 @@ export class WeatherController {
     const haze = ctrl.hazeTurbidity ?? resolved.atmosphere.hazeTurbidity;
     const ray = resolved.atmosphere.rayleighScale;
     const oz = resolved.atmosphere.ozoneScale;
-    const snow = this.surfaceState.snowAccumulation;
+    // Quantize snow inertia to 5% steps for atmosphere groundAlbedo so gradual snowfall does not
+    // bump opticalRevision (and rebuild World 4-LUTs / Sky IBL / GI sky probes) every single frame (A1).
+    const snow = Math.round(this.surfaceState.snowAccumulation * 20) / 20;
     const baseAlb = resolved.atmosphere.groundAlbedo;
     const groundAlbedo: Vec3Tuple = [
       baseAlb[0] + (SNOW_GROUND_ALBEDO[0] - baseAlb[0]) * snow,
@@ -885,7 +887,9 @@ export class WeatherController {
 
     // 3. Celestial (moon + stars + W6 lightning sky/IBL flash; strictly does NOT bump opticalRevision)
     const lightningState = ctrl.lightningEnabled ? this.lightningDirector.state() : null;
-    const skyFlash = lightningState?.skyFlash ?? 0;
+    const rawSkyFlash = lightningState?.skyFlash ?? 0;
+    // Normalize sky flash when skyLuminanceScale > 1.5 (e.g. overcast low-sun presets) so flash stays physical
+    const skyFlash = skyScale > 1.5 ? rawSkyFlash / (skyScale / 1.5) : rawSkyFlash;
     const celestialRec: Record<string, unknown> = {
       moonDirectionWorld: astro.moonDirectionWorld,
       moonIntensity: astro.moonIntensity,

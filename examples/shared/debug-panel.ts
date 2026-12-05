@@ -7,6 +7,13 @@ import {
 } from "./panel-layout.ts";
 import { getDevToolsController, onDevToolsControllerChange } from "./devtools-bridge.ts";
 import { PanelTelemetryView, type EngineTelemetrySnapshot } from "./panel-telemetry.ts";
+import {
+  collectPanelSettingsSnapshot,
+  formatPresetFilename,
+  type BoundSettingEntry,
+  type PanelSettingsSnapshot
+} from "./panel-preset-export.ts";
+import { downloadJson } from "./showcase-ui.ts";
 
 export type PanelTheme = "smoked" | "alabaster";
 export type SettingValue = string | number | boolean;
@@ -76,6 +83,9 @@ const ICON_SEARCH = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" 
 const ICON_CHEVRON = `<svg class="example-section-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>`;
 const ICON_DD_CHEVRON = `<svg class="example-dd-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>`;
 const ICON_CHECK = `<svg class="example-dd-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="20 6 9 17 4 12"/></svg>`;
+const ICON_EXPORT = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 19h14"/></svg>`;
+const ICON_COPY = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`;
+const ICON_DONE = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>`;
 
 function readSavedTheme(): PanelTheme {
   try {
@@ -270,14 +280,21 @@ export class ExampleDebugPanel {
   private readonly pageSubtitle = document.createElement("span");
   private readonly emptySearch = document.createElement("div");
   private readonly error = document.createElement("p");
+  private readonly footer = document.createElement("footer");
+  private readonly exportBtn = document.createElement("button");
+  private readonly copyBtn = document.createElement("button");
   private readonly actions = document.createElement("nav");
   private readonly searchWrap = document.createElement("div");
   private readonly searchInput = document.createElement("input");
   private readonly searchClear = document.createElement("button");
   private readonly toggle = document.createElement("button");
   private readonly themeButtons = new Map<PanelTheme, HTMLButtonElement>();
+  private readonly panelTitle: string;
 
   private readonly searchItems: Array<{ element: HTMLElement; folder: NativeFolder; text: string }> = [];
+  private readonly boundSettings: BoundSettingEntry[] = [];
+  private presetExporter: (() => { filename: string; payload: unknown }) | null = null;
+  private readonly feedbackTimers = new Map<HTMLButtonElement, ReturnType<typeof setTimeout>>();
   private readonly folderTitles = new Map<NativeFolder, string>();
   private readonly folderChildren = new Map<NativeFolder, NativeFolder[]>();
   private preSearchExpanded: Map<NativeFolder, boolean> | null = null;
@@ -306,6 +323,7 @@ export class ExampleDebugPanel {
 
   constructor(options: { title: string; subtitle: string; container?: HTMLElement }) {
     const mountParent = options.container ?? document.body;
+    this.panelTitle = options.title;
 
     this.element.className = "example-debug-panel";
     this.element.setAttribute("aria-label", `${options.title} controls`);
@@ -391,7 +409,7 @@ export class ExampleDebugPanel {
     this.searchWrap.className = "example-panel-search";
     this.searchWrap.innerHTML = ICON_SEARCH;
     this.searchInput.type = "text";
-    this.searchInput.placeholder = "搜索参数（VSM / 云 / 曝光 / 景深）";
+    this.searchInput.placeholder = "搜索参数（太阳 / Bloom / 曝光 / VSM / 云）";
     this.searchInput.setAttribute("aria-label", "搜索面板控件");
     this.searchClear.type = "button";
     this.searchClear.className = "example-panel-search-clear";
@@ -513,7 +531,32 @@ export class ExampleDebugPanel {
     this.error.className = "example-panel-error";
     this.error.setAttribute("role", "alert");
 
-    this.main.append(header, this.body, this.error);
+    this.footer.className = "example-panel-footer";
+    this.exportBtn.type = "button";
+    this.exportBtn.className = "example-footer-btn example-footer-btn-primary";
+    this.exportBtn.dataset.action = "export-preset";
+    this.exportBtn.title = "导出当前场景全部调试参数、相机视角与修改摘要为 JSON 文件";
+    this.exportBtn.innerHTML = `${ICON_EXPORT}<span>导出调试参数</span>`;
+    this.exportBtn.addEventListener(
+      "click",
+      () => this.runPresetExport("download"),
+      { signal: this.abort.signal }
+    );
+
+    this.copyBtn.type = "button";
+    this.copyBtn.className = "example-footer-btn";
+    this.copyBtn.dataset.action = "copy-preset";
+    this.copyBtn.title = "复制完整调试参数 JSON 到剪贴板";
+    this.copyBtn.innerHTML = `${ICON_COPY}<span>复制 JSON</span>`;
+    this.copyBtn.addEventListener(
+      "click",
+      () => this.runPresetExport("copy"),
+      { signal: this.abort.signal }
+    );
+
+    this.footer.append(this.exportBtn, this.copyBtn);
+
+    this.main.append(header, this.body, this.error, this.footer);
     this.element.append(this.rail, this.main);
 
     mountParent.append(this.element);
@@ -1066,6 +1109,13 @@ export class ExampleDebugPanel {
     if (this.groupNames.has(folder)) this.settingKeys.add(key);
 
     const initialValue = setting.read();
+    this.boundSettings.push({
+      directory: folder.directory,
+      groupPath: this.groupNames.get(folder) ?? folder.directory,
+      label: setting.label,
+      initialValue,
+      read: setting.read
+    });
     let lastRead: T = initialValue;
     let needsRead = false;
     let editing = false;
@@ -1592,11 +1642,110 @@ export class ExampleDebugPanel {
     );
   }
 
+  snapshotSettings(): PanelSettingsSnapshot {
+    return collectPanelSettingsSnapshot(this.boundSettings);
+  }
+
+  /** Re-snapshot initial values after startup presets finish mounting so `changed` only lists user edits. */
+  captureBaseline(): void {
+    for (const entry of this.boundSettings) {
+      try {
+        entry.initialValue = entry.read();
+      } catch {
+        // Keep prior initial value if owner is temporarily unavailable.
+      }
+    }
+  }
+
+  setPresetExporter(exporter: (() => { filename: string; payload: unknown }) | null): void {
+    this.presetExporter = exporter;
+  }
+
+  exportPresetData(): { filename: string; payload: unknown } {
+    if (this.presetExporter) return this.presetExporter();
+    const snap = this.snapshotSettings();
+    return {
+      filename: formatPresetFilename(this.element.dataset.example ?? this.panelTitle),
+      payload: {
+        schema: "eengine-scene-preset-v1",
+        example: this.element.dataset.example ?? this.panelTitle,
+        title: this.panelTitle,
+        exportedAt: new Date().toISOString(),
+        changedCount: snap.changedCount,
+        changed: snap.changed,
+        panel: snap.panel
+      }
+    };
+  }
+
+  private flashButtonFeedback(
+    button: HTMLButtonElement,
+    doneLabel: string,
+    restoreHtml: string
+  ): void {
+    const prior = this.feedbackTimers.get(button);
+    if (prior !== undefined) clearTimeout(prior);
+    button.classList.add("is-done");
+    button.innerHTML = `${ICON_DONE}<span>${doneLabel}</span>`;
+    const timer = setTimeout(() => {
+      this.feedbackTimers.delete(button);
+      if (this.stopped) return;
+      button.classList.remove("is-done");
+      button.innerHTML = restoreHtml;
+    }, 1800);
+    this.feedbackTimers.set(button, timer);
+  }
+
+  private async runPresetExport(mode: "download" | "copy"): Promise<void> {
+    if (this.stopped) return;
+    try {
+      const { filename, payload } = this.exportPresetData();
+      this.error.textContent = "";
+      if (mode === "download") {
+        downloadJson(payload, filename);
+        const changedCount =
+          typeof payload === "object" && payload !== null && "changedCount" in payload
+            ? Number((payload as { changedCount?: unknown }).changedCount ?? 0)
+            : 0;
+        this.flashButtonFeedback(
+          this.exportBtn,
+          changedCount > 0 ? `已导出 (${changedCount} 项修改)` : "已导出 JSON",
+          `${ICON_EXPORT}<span>导出调试参数</span>`
+        );
+        return;
+      }
+      const text = JSON.stringify(payload, null, 2);
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const area = document.createElement("textarea");
+        area.value = text;
+        area.setAttribute("readonly", "");
+        area.style.position = "fixed";
+        area.style.opacity = "0";
+        area.style.pointerEvents = "none";
+        document.body.append(area);
+        area.select();
+        document.execCommand("copy");
+        area.remove();
+      }
+      this.flashButtonFeedback(
+        this.copyBtn,
+        "已复制",
+        `${ICON_COPY}<span>复制 JSON</span>`
+      );
+    } catch (error) {
+      this.showError(error);
+    }
+  }
+
   dispose(): void {
     if (this.stopped) return;
     this.stopped = true;
     this.closeDropdown();
     this.abort.abort();
+    for (const timer of this.feedbackTimers.values()) clearTimeout(timer);
+    this.feedbackTimers.clear();
     if (this.timer !== undefined) clearInterval(this.timer);
     this.timer = undefined;
     cancelAnimationFrame(this.refreshFrame);
@@ -1610,6 +1759,8 @@ export class ExampleDebugPanel {
       }
     }
     this.cleanups.length = 0;
+    this.boundSettings.length = 0;
+    this.presetExporter = null;
     this.syncers.clear();
     this.settingKeys.clear();
     this.folders.clear();

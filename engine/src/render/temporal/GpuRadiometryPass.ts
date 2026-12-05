@@ -270,7 +270,19 @@ export class GpuRadiometryPass {
   private policy: Readonly<ExposureSettings>;
   /** Policy snapshot of the prepared frame; both passes of one frame see the same one. */
   private active: Readonly<ExposureSettings>;
+  private _autoExposure: boolean;
+  private _fixedExposure: number;
   private readonly initialState: Float32Array<ArrayBuffer>;
+
+  /** Current automatic exposure mode (runtime-toggleable with setAutoExposure). */
+  get autoExposure(): boolean {
+    return this._autoExposure;
+  }
+
+  /** Current fixed exposure value used when autoExposure is false. */
+  get fixedExposure(): number {
+    return this._fixedExposure;
+  }
 
   /** Current metering policy (runtime-adjustable with setSettings). */
   get settings(): Readonly<ExposureSettings> {
@@ -279,14 +291,16 @@ export class GpuRadiometryPass {
 
   constructor(
     private readonly device: GPUDevice,
-    private readonly autoExposure = true,
-    private readonly fixedExposure = 1,
+    autoExposure = true,
+    fixedExposure = 1,
     settings: Partial<ExposureSettings> = {},
     programs?: GpuRadiometryPass
   ) {
     if (!Number.isFinite(fixedExposure) || fixedExposure < 1e-6 || fixedExposure > 64) {
       throw new RangeError("GPU radiometry fixed exposure must be in [1e-6, 64]");
     }
+    this._autoExposure = Boolean(autoExposure);
+    this._fixedExposure = fixedExposure;
     if (
       device.limits.maxStorageBuffersPerShaderStage < 3 ||
       device.limits.maxComputeInvocationsPerWorkgroup < 256 ||
@@ -400,8 +414,41 @@ export class GpuRadiometryPass {
     return this.policy;
   }
 
+  /** Runtime switch between GPU auto-exposure metering and fixed manual exposure.
+   * Reuses the already-allocated pipelines and ping-pong buffers with zero reallocation. */
+  setAutoExposure(enabled: boolean, fixedExposure?: number): void {
+    if (this.prepared || this.destroyed) {
+      throw new Error("Cannot change exposure mode during a prepared frame or after destruction");
+    }
+    if (fixedExposure !== undefined) {
+      if (!Number.isFinite(fixedExposure) || fixedExposure < 1e-6 || fixedExposure > 64) {
+        throw new RangeError("GPU radiometry fixed exposure must be in [1e-6, 64]");
+      }
+      this._fixedExposure = fixedExposure;
+    }
+    const next = Boolean(enabled);
+    const luminance = this.policy.keyValue / this._fixedExposure;
+    this.initialState.set([
+      this._fixedExposure,
+      luminance,
+      luminance,
+      Math.log2(luminance),
+      Math.log2(luminance)
+    ]);
+    this._autoExposure = next;
+    this.historyValid = false;
+    if (!next) {
+      for (const buffer of this.buffers) {
+        this.device.queue.writeBuffer(buffer, 0, this.initialState);
+      }
+      this.resetPending = false;
+    } else {
+      this.resetPending = true;
+    }
+  }
+
   setFixedExposure(value: number): void {
-    if (this.autoExposure) {
+    if (this._autoExposure) {
       throw new Error("Runtime fixed exposure is unavailable while automatic exposure is enabled");
     }
     if (this.prepared || this.destroyed) {
@@ -410,6 +457,7 @@ export class GpuRadiometryPass {
     if (!Number.isFinite(value) || value < 1e-6 || value > 64) {
       throw new RangeError("GPU radiometry fixed exposure must be in [1e-6, 64]");
     }
+    this._fixedExposure = value;
     const luminance = this.settings.keyValue / value;
     this.initialState.set([value, luminance, luminance, Math.log2(luminance), Math.log2(luminance)]);
     for (const buffer of this.buffers) {

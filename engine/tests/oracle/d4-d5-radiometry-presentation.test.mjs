@@ -168,6 +168,26 @@ test("Exposure owner publishes roles on submit, preserves abort and resets expli
   live.abort();
   assert.throws(() => live.setSettings({ compensationCurve: [[0, 0], [0, 1]] }), /invalid/);
   assert.equal(live.settings.minAdaptedLogLuminance, -9, "rejected patch leaves the policy unchanged");
+
+  // Runtime auto <-> fixed exposure hot-switching without buffer reallocation.
+  const writesBeforeSwitch = writes.length;
+  assert.equal(live.autoExposure, true);
+  live.setAutoExposure(false, 2.5);
+  assert.equal(live.autoExposure, false);
+  assert.equal(live.fixedExposure, 2.5);
+  assert.equal(writes.length, writesBeforeSwitch + 2, "switching to fixed seeds both ping-pong slots");
+  const fixedSlot = live.readBuffer();
+  live.prepareFrame();
+  live.commit(Promise.resolve());
+  assert.equal(live.readBuffer(), fixedSlot, "fixed mode keeps read slot constant");
+  live.setFixedExposure(4.0);
+  assert.equal(live.fixedExposure, 4.0);
+  live.setAutoExposure(true);
+  assert.equal(live.autoExposure, true);
+  live.prepareFrame();
+  assert.throws(() => live.setAutoExposure(false), /prepared/);
+  live.commit(Promise.resolve());
+  assert.notEqual(live.readBuffer(), fixedSlot, "re-enabling auto exposure resumes ping-pong swap");
   live.destroy();
 });
 

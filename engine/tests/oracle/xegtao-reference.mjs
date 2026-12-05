@@ -138,7 +138,7 @@ export function sourceMain({
       const screenRadius = radius / (centre[2] * c[8] * c[2]);
       const noise =
         mode === "fast" || mode === "performance"
-          ? scalarSampleSequence(Math.floor(x / 2), Math.floor(y / 2), noiseIndex)
+          ? sourceNoise(Math.floor(x / 2), Math.floor(y / 2), noiseIndex)
           : sourceNoise(x, y, noiseIndex);
       let visibility = clamp((10 - screenRadius) / 100) * 0.5;
       let bent = [0, 0, 0];
@@ -221,14 +221,8 @@ export function sourceMain({
     workDirectional = new Uint32Array(raw.length);
   for (let wy = 0; wy < workHeight; wy++)
     for (let wx = 0; wx < workWidth; wx++) {
-      let px = Math.min(
-          width - 1,
-          wx * rate + (mode === "fast" || mode === "performance" ? noiseIndex & 1 : 0)
-        ),
-        py = Math.min(
-          height - 1,
-          wy * rate + (mode === "fast" || mode === "performance" ? (noiseIndex >> 1) & 1 : 0)
-        );
+      let px = Math.min(width - 1, wx * rate),
+        py = Math.min(height - 1, wy * rate);
       let selected = py * width + px;
       for (let y = 0; y < rate; y++)
         for (let x = 0; x < rate; x++) {
