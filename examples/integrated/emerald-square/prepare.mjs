@@ -6,7 +6,7 @@
  *   npm --prefix examples run prepare:emerald-square
  *   node examples/integrated/emerald-square/prepare.mjs [--skip-blender] [--skip-scene-cook] [--skip-impostors]
  *
- * Pipeline (1B + 2A + 3A: AVIF high q=80 + Spark BC7/BC5/BC4 + lazy GI MeshSDF + 2 Central Park blocks):
+ * Pipeline (1B + 2A + 3A: AVIF high q=80 + MIT GPU BC7/BC5/BC4 + lazy GI MeshSDF + 2 Central Park blocks):
  *   Stage A1: Blender 5.2 LTS headless -> deduplicate 222->111 materials & 159->71 meshes, remove
  *             1.62M-tri Grass_HighPoly_24, decimate bloated street props, assemble exact 6x6 city
  *             (36 blocks + 24 EndCap + 4 EndCapCorner = 537.25 m x 537.25 m) via glTF instancing.
@@ -31,7 +31,6 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawn } from "node:child_process";
 import { gzipSync } from "node:zlib";
 import { cookOfflineScene } from "../../../engine/tools/cook-offline-scene.mjs";
-import { repackAssetRelease } from "../../../engine/tools/repack-asset-release.mjs";
 import { publishScenePackage } from "../../../engine/tools/extreme-web-asset/scene-package.mjs";
 import { verifyAssetRelease } from "../../../engine/tools/offline-release-verifier.mjs";
 
@@ -53,7 +52,6 @@ const rawMetaPath = join(workDir, "emerald-raw-meta.json");
 const preparedTexDir = join(workDir, "prepared-textures");
 const texturedGlbPath = join(workDir, "emerald-square-6x6.glb");
 const cookOutDir = join(workDir, "release-raw");
-const repackOutDir = join(workDir, "release-startup");
 
 const BLENDER_BIN = process.env.BLENDER_BIN ?? "D:\\blender\\blender.exe";
 const IMAGE_QUALITY = process.env.EENGINE_IMAGE_QUALITY ?? "high"; // 1B: high (q=80)
@@ -843,13 +841,16 @@ async function main() {
   );
 
   // =========================================================================
-  // STAGE B: Native EEngine Offline Cook (1B AVIF high + 2A lazy MeshSDF)
-  //          + Locality Repack & Frustum Startup Index
+  // STAGE B: Native EEngine Offline Cook (P0 ship one-step locality+startupIndex,
+  //          P1 V5 codec 2 + analytical tangents + adaptive sparse MeshSDF,
+  //          P2 AVIF high + MIT GPU BC7/BC5/BC4)
   // =========================================================================
   const tStageB = performance.now();
   process.env.EENGINE_IMAGE_QUALITY = IMAGE_QUALITY;
   if (!flags.has("--skip-scene-cook") || !existsSync(join(cookOutDir, "release.json"))) {
-    console.log(`[prepare:emerald-square] Stage B: Running cookOfflineScene (resident AVIF ${IMAGE_QUALITY}, Spark GPU BC7/BC5/BC4, OEGPACK V7)...`);
+    console.log(
+      `[prepare:emerald-square] Stage B: Running cookOfflineScene (AVIF ${IMAGE_QUALITY} ship, MIT GPU BC7/BC5/BC4, OEGPACK V7 codec 2, locality + startupIndex)...`
+    );
     await rm(cookOutDir, { recursive: true, force: true });
     await cookOfflineScene({
       input: texturedGlbPath,
@@ -859,6 +860,9 @@ async function main() {
       cookThreads: 4,
       tiled: false,
       cookMode: "fixed",
+      profile: "ship",
+      layout: "locality",
+      startupIndex: true,
       assemblyBaseBytes: 1280 * 1024 * 1024,
       domainCapacityBytes: 1536 * 1024 * 1024,
       memoryLimit: 4096 * 1024 * 1024,
@@ -868,20 +872,10 @@ async function main() {
     console.log("[prepare:emerald-square] Stage B: Reusing existing scene cook (--skip-scene-cook).");
   }
 
-  console.log("[prepare:emerald-square] Stage B2: Repacking with locality layout + frustum startupIndex...");
-  await rm(repackOutDir, { recursive: true, force: true });
-  const repackResult = await repackAssetRelease(cookOutDir, repackOutDir, {
-    startupIndex: true,
-    layout: "locality"
-  });
-
-  await Promise.all([
-    rm(join(cookedDir, "shards"), { recursive: true, force: true }),
-    rm(join(cookedDir, "locators"), { recursive: true, force: true }),
-    rm(join(cookedDir, "startup"), { recursive: true, force: true }),
-    rm(join(cookedDir, "release.json"), { force: true })
-  ]);
-  await publishScenePackage(repackOutDir, cookedDir);
+  console.log("[prepare:emerald-square] Stage B2: Atomic publish with GC prune...");
+  await publishScenePackage(cookOutDir, cookedDir, { prune: true });
+  const tStageBMs = performance.now() - tStageB;
+  console.log(`[prepare:emerald-square] Stage B complete in ${(tStageBMs / 1000).toFixed(1)}s`);
 
   const geometryCook = JSON.parse(await readFile(join(cookOutDir, "geometry-cook.json"), "utf8"));
   const sizeAccounting = JSON.parse(await readFile(join(cookOutDir, "size-accounting.json"), "utf8"));
@@ -929,10 +923,11 @@ async function main() {
   }
   assert.equal(modelKeyToIndex.size, sceneProduct.models.length);
 
+  const shardCount = [...verifiedRelease.files.keys()].filter((uri) => uri.startsWith("shards/")).length;
   console.log(
     `[prepare:emerald-square] Stage B done in ${((performance.now() - tStageB) / 1000).toFixed(1)}s: ` +
       `releaseId=${verifiedRelease.root.releaseId.slice(0, 12)}..., ${sceneProduct.models.length} models, ` +
-      `${sceneProduct.placements} placements, ${repackResult.shards.length} shards, ` +
+      `${sceneProduct.placements} placements, ${shardCount} shards, ` +
       `startupIndex=${(verifiedRelease.root.startup.bytes / 1024).toFixed(1)} KiB`
   );
 
@@ -1448,7 +1443,7 @@ Object.assign(window, { __runOfflineImpostorBake: runBake });
       cookedModels: sceneProduct.models.length,
       cookedPlacements: sceneProduct.placements,
       cookedImages: images.length,
-      shards: repackResult.shards.length,
+      shards: [...verifiedRelease.files.keys()].filter((uri) => uri.startsWith("shards/")).length,
       startupIndexBytes: verifiedRelease.root.startup.bytes,
       geoPagesBytes,
       bootstrapGeoBytes,

@@ -11,7 +11,7 @@ function resolveCookedDir(examplesRoot: string): string {
 
 /**
  * Pure offline cooked asset mount for the 6x6 NVIDIA ORCA Emerald Square online showcase.
- * Serves the immutable AssetRelease (OEGPACK V7 + 10-bit AVIF high -> Spark GPU BC7/BC5/BC4
+ * Serves the immutable AssetRelease (OEGPACK V7 + 10-bit AVIF high -> MIT GPU BC7/BC5/BC4
  * + locality-repacked shards + frustum startup index + lazy GI Mesh SDF), pre-baked
  * Japanese_Maple Octahedral Impostor atlas, and Central Park GPU GroundCover bundle.
  */
