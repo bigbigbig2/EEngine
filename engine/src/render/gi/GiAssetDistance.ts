@@ -44,15 +44,25 @@ export interface GiWorldSdfAssetDirectory {
 export async function giBuildWorldSdfAssetDirectory(device: GPUDevice,
   products: readonly { product: VirtualGeometryResidency; lease: GeometryQueryGeometryLease }[], maximumBytes: number,
   signal?: AbortSignal, accounting?: ResourceAccounting): Promise<GiWorldSdfAssetDirectory> {
-  type MipRef = { readonly indexWord: number; readonly source: GeometryMeshSdfSourceV1; readonly firstPage: number } | null;
+  type CompactedMip = {
+    readonly indexWord: number;
+    readonly pageWord: number;
+  };
+  type BrickCopy = {
+    readonly srcByteOffset: number;
+    readonly dstByteOffset: number;
+    readonly byteLength: number;
+  };
   const indices: Uint32Array<ArrayBuffer>[] = [];
-  // Deduplicate shared 64 KiB pages per GeometryMeshSdfSourceV1 (within one OEGPACK,
-  // adjacent assets and mip0/mip2 share boundary pages; uploading each required page once
-  // in ascending page-ID order preserves contiguity for every asset's [firstPage..lastPage]
-  // range while saving ~5-8 MiB on Sponza).
-  const sourcePages = new Map<GeometryMeshSdfSourceV1, Set<number>>();
+  // Compact only admitted asset-mip bricks (512 B each) contiguously into the GPU pages buffer
+  // instead of uploading raw 64 KiB mixed-mip OEGPACK pages (eliminates ~5-6x page fragmentation
+  // bloat where mip0/mip1/mip2 share 128-brick pages). Each referenced source page is still read
+  // at most once and scattered into its admitted compacted brick ranges.
+  const sourcePageCopies = new Map<GeometryMeshSdfSourceV1, Map<number, BrickCopy[]>>();
+  const sourceMinBrixel = new Map<GeometryMeshSdfSourceV1, number>();
+  const bindingLimit = device.limits.maxStorageBufferBindingSize;
   let indexBytes = 0;
-  let pageBytes = 0;
+  let brickBytes = 0;
   const openedResults = await Promise.all(
     products.map(async ({ product, lease }) => {
       signal?.throwIfAborted();
@@ -65,82 +75,162 @@ export async function giBuildWorldSdfAssetDirectory(device: GPUDevice,
   for (const item of openedResults) {
     if (item !== null) {
       opened.push(item);
-      if (!sourcePages.has(item.source)) sourcePages.set(item.source, new Set());
+      if (!sourcePageCopies.has(item.source)) {
+        sourcePageCopies.set(item.source, new Map());
+        let minH = Infinity;
+        for (const asset of item.source.section.assets) {
+          if (
+            (asset.flags &
+              (MESH_SDF_ASSET_FLAGS.maskExcluded |
+                MESH_SDF_ASSET_FLAGS.maskCoverage |
+                MESH_SDF_ASSET_FLAGS.blendExcluded)) === 0 &&
+            (asset.brickCount[0]! > 0 || asset.brickCount[2]! > 0) &&
+            asset.brixelSize > 0
+          ) {
+            if (asset.brixelSize < minH) {
+              minH = asset.brixelSize;
+            }
+          }
+        }
+        sourceMinBrixel.set(item.source, Number.isFinite(minH) ? minH : 1);
+      }
     }
   }
-  const take = (source: GeometryMeshSdfSourceV1, local: number, mip: 0 | 2): MipRef => {
-    const remaining = maximumBytes - indexBytes - pageBytes;
-    if (remaining <= 0) {
+  const takeCompacted = (
+    source: GeometryMeshSdfSourceV1,
+    local: number,
+    mip: 0 | 2
+  ): CompactedMip | null => {
+    const { section } = source;
+    const asset = section.assets[local];
+    const count = asset?.brickCount[mip];
+    const first = asset?.firstBrick[mip];
+    const dimensions = asset?.gridBricks[mip];
+    if (asset === undefined || dimensions === undefined || count === undefined || first === undefined) {
+      throw new RangeError("GI distance mip is outside the Product");
+    }
+    if (
+      (asset.flags &
+        (MESH_SDF_ASSET_FLAGS.maskExcluded |
+          MESH_SDF_ASSET_FLAGS.maskCoverage |
+          MESH_SDF_ASSET_FLAGS.blendExcluded)) !== 0 ||
+      count === 0
+    ) {
       return null;
     }
-    const built = giAssetDistanceMip(source, local, mip, maximumBytes);
-    if (built === null) {
+    const volume = dimensions[0]! * dimensions[1]! * dimensions[2]!;
+    const addedIndexBytes = 32 + count * 8;
+    const addedBrickBytes = count * MESH_SDF_BRICK_BYTES_V1;
+    const remaining = maximumBytes - indexBytes - brickBytes;
+    if (
+      volume > 0xffffffff ||
+      addedIndexBytes + addedBrickBytes > remaining ||
+      indexBytes + addedIndexBytes > bindingLimit ||
+      brickBytes + addedBrickBytes > bindingLimit
+    ) {
       return null;
     }
-    const owned = sourcePages.get(source)!;
-    let addedPageBytes = 0;
-    for (const page of built.pages) {
-      if (!owned.has(page)) {
-        addedPageBytes += source.section.pages[page]!.decodedBytes;
-      }
-    }
-    if (built.index.byteLength + addedPageBytes > remaining) {
-      return null;
+    const index = new Uint32Array(addedIndexBytes / 4);
+    new Float32Array(index.buffer).set([...asset.origin, meshSdfMipBrixelMetresV1(asset.brixelSize, mip)]);
+    index.set([...dimensions, count], 4);
+    for (let i = 0; i < count; i++) {
+      const brick = first + i;
+      const coord = brick * 3;
+      index[8 + i * 2] =
+        (section.brickCoords[coord + 2]! * dimensions[1]! + section.brickCoords[coord + 1]!) *
+          dimensions[0]! +
+        section.brickCoords[coord]!;
+      index[9 + i * 2] = i * MESH_SDF_BRICK_BYTES_V1;
     }
     const indexWord = indexBytes / 4;
-    indices.push(built.index);
-    indexBytes += built.index.byteLength;
-    for (const page of built.pages) {
-      if (!owned.has(page)) {
-        owned.add(page);
-        pageBytes += source.section.pages[page]!.decodedBytes;
+    const dstBaseByte = brickBytes;
+    const pageWord = dstBaseByte / 4;
+    indices.push(index);
+    indexBytes += addedIndexBytes;
+    brickBytes += addedBrickBytes;
+
+    const pageMap = sourcePageCopies.get(source)!;
+    let cursor = 0;
+    while (cursor < count) {
+      const brick = first + cursor;
+      const page = Math.floor(brick / MESH_SDF_BRICKS_PER_PAGE_V1);
+      const inPageStart = brick - page * MESH_SDF_BRICKS_PER_PAGE_V1;
+      const runBricks = Math.min(count - cursor, MESH_SDF_BRICKS_PER_PAGE_V1 - inPageStart);
+      let copies = pageMap.get(page);
+      if (copies === undefined) {
+        copies = [];
+        pageMap.set(page, copies);
       }
+      copies.push({
+        srcByteOffset: inPageStart * MESH_SDF_BRICK_BYTES_V1,
+        dstByteOffset: dstBaseByte + cursor * MESH_SDF_BRICK_BYTES_V1,
+        byteLength: runBricks * MESH_SDF_BRICK_BYTES_V1
+      });
+      cursor += runBricks;
     }
-    return { indexWord, source, firstPage: built.pages[0]! };
+    return { indexWord, pageWord };
   };
-  // Budget mip 2 (coarse) first across all assets so coarse coverage never starves, then
-  // let mip 0 (fine) consume the remaining budget up to maximumBytes.
-  const staged: { key: readonly [number, number, number]; source: GeometryMeshSdfSourceV1; local: number; mip2: MipRef }[] = [];
+  // Phase 1: admit mip 2 (coarse) across all active assets first so coarse coverage never starves.
+  const staged: {
+    key: readonly [number, number, number];
+    source: GeometryMeshSdfSourceV1;
+    local: number;
+    coarsenRatio: number;
+    mip2: CompactedMip | null;
+    mip0: CompactedMip | null;
+  }[] = [];
   for (const { source, lease } of opened) {
+    const minH = sourceMinBrixel.get(source) ?? 1;
     for (const [local, demand] of lease.cut.assets.entries()) {
       if (!demand.active || demand.domain !== null) {
         continue;
       }
+      const asset = source.section.assets[local];
+      const coarsenRatio = asset && minH > 0 ? asset.brixelSize / minH : 1;
       staged.push({
         key: [lease.productTableSlot, lease.productGeneration, lease.assetReferenceBegin + local],
-        source, local, mip2: take(source, local, 2),
+        source,
+        local,
+        coarsenRatio,
+        mip2: takeCompacted(source, local, 2),
+        mip0: null
       });
     }
   }
-  const stagedFull: { key: readonly [number, number, number]; mip0: MipRef; mip2: MipRef }[] = [];
+  // Phase 2: admit mip 0 (fine) prioritizing auto-coarsened architectural assets (whose mip 2 is
+  // 4x coarser than world voxelSize) before un-coarsened props (whose mip 2 already matches 0.4m).
+  const mip0Order = staged.map((_, idx) => idx);
+  mip0Order.sort((a, b) => {
+    const ca = staged[a]!.coarsenRatio > 1.25 ? staged[a]!.coarsenRatio : 0;
+    const cb = staged[b]!.coarsenRatio > 1.25 ? staged[b]!.coarsenRatio : 0;
+    return cb - ca || a - b;
+  });
   let mip0FallbackRows = 0;
-  for (const entry of staged) {
-    const mip0 = take(entry.source, entry.local, 0);
+  for (const idx of mip0Order) {
+    const entry = staged[idx]!;
+    const mip0 = takeCompacted(entry.source, entry.local, 0);
+    entry.mip0 = mip0;
     if (mip0 === null && entry.mip2 !== null) {
       mip0FallbackRows++;
     }
-    stagedFull.push({ key: entry.key, mip0, mip2: entry.mip2 });
   }
-  // Lay out each source's deduplicated pages in ascending page-ID order so every asset's
-  // [firstPage..lastPage] range remains contiguous in the shared pages buffer.
-  const pageWordOffsets = new Map<GeometryMeshSdfSourceV1, Map<number, number>>();
-  const pageUploads: { source: GeometryMeshSdfSourceV1; page: number; byteOffset: number }[] = [];
-  let pageCursor = 0;
-  for (const [source, pageSet] of sourcePages.entries()) {
-    const sorted = Array.from(pageSet).sort((a, b) => a - b);
-    const offsets = new Map<number, number>();
-    for (const page of sorted) {
-      offsets.set(page, pageCursor / 4);
-      pageUploads.push({ source, page, byteOffset: pageCursor });
-      pageCursor += source.section.pages[page]!.decodedBytes;
+  const pageTasks: {
+    readonly source: GeometryMeshSdfSourceV1;
+    readonly page: number;
+    readonly copies: readonly BrickCopy[];
+  }[] = [];
+  for (const [source, pageMap] of sourcePageCopies.entries()) {
+    const sortedPages = Array.from(pageMap.keys()).sort((a, b) => a - b);
+    for (const page of sortedPages) {
+      pageTasks.push({ source, page, copies: pageMap.get(page)! });
     }
-    pageWordOffsets.set(source, offsets);
   }
-  const resolveRef = (ref: MipRef): readonly [number, number] =>
-    ref === null ? [GI_WORLD_SDF_NO_INDEX, GI_WORLD_SDF_NO_INDEX]
-      : [ref.indexWord, pageWordOffsets.get(ref.source)!.get(ref.firstPage)!];
-  const rows = stagedFull.map((entry) => ({
-    key: entry.key, mip0: resolveRef(entry.mip0), mip2: resolveRef(entry.mip2),
+  const resolveRef = (ref: CompactedMip | null): readonly [number, number] =>
+    ref === null ? [GI_WORLD_SDF_NO_INDEX, GI_WORLD_SDF_NO_INDEX] : [ref.indexWord, ref.pageWord];
+  const rows = staged.map((entry) => ({
+    key: entry.key,
+    mip0: resolveRef(entry.mip0),
+    mip2: resolveRef(entry.mip2)
   }));
   rows.sort((left, right) => left.key[0]! - right.key[0]! || left.key[1]! - right.key[1]! || left.key[2]! - right.key[2]!);
   const directoryWords = new Uint32Array(Math.max(1, rows.length) * GI_WORLD_SDF_ASSET_ENTRY_WORDS);
@@ -150,7 +240,7 @@ export async function giBuildWorldSdfAssetDirectory(device: GPUDevice,
   const usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
   const directory = device.createBuffer({ label: "GI world SDF asset directory", size: Math.max(16, directoryWords.byteLength), usage });
   const index = device.createBuffer({ label: "GI world SDF asset index", size: Math.max(16, indexBytes), usage });
-  const pages = device.createBuffer({ label: "GI world SDF asset pages", size: Math.max(16, pageBytes), usage });
+  const pages = device.createBuffer({ label: "GI world SDF asset pages", size: Math.max(16, brickBytes), usage });
   const handles: ResourceHandle[] = [];
   if (accounting !== undefined) {
     handles.push(
@@ -180,18 +270,28 @@ export async function giBuildWorldSdfAssetDirectory(device: GPUDevice,
       }
       device.queue.writeBuffer(index, 0, mergedIndex);
     }
-    const maxConcurrency = Math.min(16, Math.max(1, pageUploads.length));
-    let nextUpload = 0;
+    const maxConcurrency = Math.min(16, Math.max(1, pageTasks.length));
+    let nextTask = 0;
     const workers = Array.from({ length: maxConcurrency }, async () => {
       while (true) {
-        const idx = nextUpload++;
-        if (idx >= pageUploads.length) return;
+        const idx = nextTask++;
+        if (idx >= pageTasks.length) {
+          return;
+        }
         signal?.throwIfAborted();
-        const upload = pageUploads[idx]!;
-        const payload = await upload.source.readPage(upload.page, signal);
+        const task = pageTasks[idx]!;
+        const payload = await task.source.readPage(task.page, signal);
         signal?.throwIfAborted();
-        if (destroyed) return;
-        device.queue.writeBuffer(pages, upload.byteOffset, payload.slice());
+        if (destroyed) {
+          return;
+        }
+        for (const copy of task.copies) {
+          device.queue.writeBuffer(
+            pages,
+            copy.dstByteOffset,
+            payload.slice(copy.srcByteOffset, copy.srcByteOffset + copy.byteLength)
+          );
+        }
       }
     });
     await Promise.all(workers);

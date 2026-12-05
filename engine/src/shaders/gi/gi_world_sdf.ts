@@ -431,7 +431,14 @@ fn gi_world_sdf_compose(@builtin(workgroup_id) tile: vec3u, @builtin(local_invoc
         let row = gi_world_sdf_asset(vec3u(source.product_table_slot, generation, source.geometry_record_index));
         let local3 = gi_world_sdf_affine(transform.worldToObject, worldPosition, 1.0);
         var worldDistance = -1.0;
-        if fine && row.mip0.x != 0xffffffffu {
+        var tryMip0 = fine;
+        if !fine && row.mip0.x != 0xffffffffu {
+          // Coarsened architectural assets already have mip 0 world spacing >= 0.2m;
+          // sample mip 0 before falling back to 4x-coarser mip 2 during coarse compose.
+          let mip0HWorld = bitcast<f32>(gi_world_sdf_index[row.mip0.x + 3u]) * gi_world_sdf_minimum_scale(transform.objectToWorld);
+          tryMip0 = mip0HWorld >= voxelSize * 0.45;
+        }
+        if tryMip0 && row.mip0.x != 0xffffffffu {
           worldDistance = gi_world_sdf_asset_world_distance(local3, row.mip0.x, row.mip0.y, transform, source.bounds_min.xyz, source.bounds_max.xyz);
         }
         // Design §3.1: when mip 0 is absent (over budget) OR saturated outside mip 0's band
