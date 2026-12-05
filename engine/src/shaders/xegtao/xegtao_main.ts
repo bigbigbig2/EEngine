@@ -88,30 +88,6 @@ fn xe_rotate_bent(local: vec3f, view: vec3f) -> vec3f {
     : ""
 }
 
-// PBRT-v4 FastOwenScrambler (Apache-2.0), with two Sobol dimensions.
-// No Latin tile or per-frame white noise. Each work pixel has independent
-// scrambled low-discrepancy prefixes over the fixed 64-frame sequence.
-fn xe_scramble(input: u32, seed: u32) -> u32 {
-  var v = reverseBits(input);
-  v ^= v * 0x3d20adeau;
-  v += seed;
-  v *= (seed >> 16u) | 1u;
-  v ^= v * 0x05526c56u;
-  v ^= v * 0x53a22864u;
-  return reverseBits(v);
-}
-fn xe_sample_sequence(pixel: vec2u, frame: u32) -> vec2f {
-  let seed = (pixel.x * 1597334677u) ^ (pixel.y * 3812015801u) ^ 0x68bc21ebu;
-  var sobol = 0u;
-  var direction = 0x80000000u;
-  for (var bit = 0u; bit < 6u; bit++) {
-    if ((frame & (1u << bit)) != 0u) { sobol ^= direction; }
-    direction ^= direction >> 1u;
-  }
-  return (vec2f(vec2u(xe_scramble(reverseBits(frame), seed),
-    xe_scramble(sobol, seed ^ 0x02e5be93u)) >> vec2u(8u)) + 0.5) / 16777216.0;
-}
-
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) id: vec3u) {
   let work_size = (vec2u(xe.viewport.xy) + vec2u(${rate - 1}u)) / ${rate}u;
@@ -119,10 +95,10 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     return;
   }
   let first = id.xy * ${rate}u;
-  // Fixed four-frame subpixel coverage. Selection never adds work; background
-  // falls through to a valid candidate in the same bounded cell.
-  let phase = u32(xe.effect.w) & 3u;
-  let preferred = min(first + ${directional ? "vec2u(0u)" : "vec2u(phase & 1u, phase >> 1u)"}, vec2u(xe.viewport.xy) - vec2u(1u));
+  // Fixed top-left cell representative across all modes: avoids 4-phase subpixel hopping
+  // that causes recursive 50/50 bilinear diffusion on static cameras and edge history
+  // rejection across thin geometry; background still falls back to a valid cell pixel.
+  let preferred = min(first, vec2u(xe.viewport.xy) - vec2u(1u));
   var pixel = preferred;
   var selected_depth = xe_raw_depth(vec2i(preferred));
   // Fixed preferred sample; background picks the nearest valid alternative.
@@ -179,7 +155,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let pixel_size_at_z = view_z * xe.ndc_to_view.x * xe.viewport.z;
   let screen_radius = radius / pixel_size_at_z;
   let min_s = 1.3 / screen_radius;
-  let noise = ${directional ? "xe_noise(pixel)" : "xe_sample_sequence(id.xy, u32(xe.effect.w))"};
+  let noise = ${directional ? "xe_noise(pixel)" : "xe_noise(id.xy)"};
   var visibility = clamp((10.0 - screen_radius) / 100.0, 0.0, 1.0) * 0.5;
   ${directional ? "var bent_normal = vec3f(0.0);" : ""}
 

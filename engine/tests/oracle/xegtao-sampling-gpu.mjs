@@ -529,6 +529,32 @@ export async function runXeGtaoSamplingGpu(device) {
           (encodedNormal >>> 22) / 1023 * 2 - 1]);
         const position = (x, y, z) => [(constants.data[8] * (x + 0.5) / width + constants.data[10]) * z,
           (constants.data[9] * (y + 0.5) / height + constants.data[11]) * z, z];
+        const viewDepth = (rawVal) =>
+          Math.min(3.402823466e38, constants.data[5] / Math.max(rawVal + constants.data[4], 1e-30));
+        const calcEdges = (zc, l, r, t, b) => {
+          const d = [l - zc, r - zc, t - zc, b - zc];
+          const lr = (d[1] - d[0]) * 0.5, tb = (d[3] - d[2]) * 0.5;
+          const adj = [d[0] + lr, d[1] - lr, d[2] + tb, d[3] - tb];
+          const denom = Math.max(zc * 0.011, 1e-10);
+          return d.map((v, i) => Math.max(0, Math.min(1, 1.25 - Math.min(Math.abs(v), Math.abs(adj[i])) / denom)));
+        };
+        const edgeConnection = (a, b, dx, dy) => {
+          const ea = [(a >>> 6) & 3, (a >>> 4) & 3, (a >>> 2) & 3, a & 3].map((v) => v / 3);
+          const eb = [(b >>> 6) & 3, (b >>> 4) & 3, (b >>> 2) & 3, b & 3].map((v) => v / 3);
+          let w = 1;
+          if (dx < 0) w *= ea[0] * eb[1];
+          if (dx > 0) w *= ea[1] * eb[0];
+          if (dy < 0) w *= ea[2] * eb[3];
+          if (dy > 0) w *= ea[3] * eb[2];
+          return w;
+        };
+        const planeWeightFn = (a, b, n) => {
+          const err = Math.abs((b[0] - a[0]) * n[0] + (b[1] - a[1]) * n[1] + (b[2] - a[2]) * n[2]);
+          const tol = Math.max(0.002, a[2] * 0.002);
+          if (err > tol * 4) return 0;
+          const w = Math.max(0, 1 - (err / Math.max(tol, 1e-10)) * 0.25);
+          return w * w;
+        };
         for (let phase = 0; phase < 4; phase++) {
           const depths = new Float32Array(width * height);
           const values = new Float32Array(width * height);
@@ -546,8 +572,8 @@ export async function runXeGtaoSamplingGpu(device) {
           const currentGuides = guideData.slice();
           for (let y = 0; y < workHeight; y++) {
             for (let x = 0; x < workWidth; x++) {
-              const sourceX = Math.min(x * 2 + (phase & 1), width - 1);
-              const sourceY = Math.min(y * 2 + (phase >> 1), height - 1);
+              const sourceX = Math.min(x * 2, width - 1);
+              const sourceY = Math.min(y * 2, height - 1);
               const index = y * workWidth + x;
               const valid = values[sourceY * width + sourceX] > 0 && index !== 1;
               currentGuides.set([sourceY * width + sourceX, packed(depths[sourceY * width + sourceX]),
@@ -584,29 +610,45 @@ export async function runXeGtaoSamplingGpu(device) {
           device.queue.submit([encoder.finish()]);
           const actual = await decode();
           let error = 0;
+          const zAt = (sx, sy) => viewDepth(values[Math.max(0, Math.min(height - 1, sy)) * width + Math.max(0, Math.min(width - 1, sx))]);
           for (let y = 0; y < height; y++) {
             for (let x = 0; x < width; x++) {
-              const z = currentConstants[5] / Math.max(values[y * width + x] + currentConstants[4], 1e-30);
-              const center = position(x, y, z);
-              let total = 0, weights = 0;
-              for (let index = 0; index < workWidth * workHeight; index++) {
-                const guide = currentGuides.subarray(index * 4, index * 4 + 4);
-                if (!(guide[3] & 256)) continue;
-                const sourceX = guide[0] % width, sourceY = Math.floor(guide[0] / width);
-                const distanceX = (sourceX - x) / 2, distanceY = (sourceY - y) / 2;
-                const spatial = Math.max(0, 1 - Math.abs(distanceX)) * Math.max(0, 1 - Math.abs(distanceY));
-                const representative = position(sourceX, sourceY, unpacked(guide[1]));
-                const planeError = Math.abs(normal.reduce((sum, component, axis) =>
-                  sum + (center[axis] - representative[axis]) * component, 0));
-                const tolerance = Math.max(0.002, representative[2] * 0.002);
-                const planeWeight = Math.max(0, 1 - planeError / (4 * tolerance)) ** 2;
-                const horizontal = distanceX === 0 ? 1 : ((guide[3] >>> (distanceX > 0 ? 6 : 4)) & 3) / 3;
-                const vertical = distanceY === 0 ? 1 : ((guide[3] >>> (distanceY > 0 ? 2 : 0)) & 3) / 3;
-                const weight = spatial * planeWeight * (0.25 + 0.75 * horizontal * vertical);
-                weights += weight;
-                total += decodeFloat16(signalData[index]) * weight;
+              const rawV = values[y * width + x];
+              let visibility = 1;
+              if (rawV > 0) {
+                const z = viewDepth(rawV);
+                const center = position(x, y, z);
+                const zl = zAt(x - 1, y), zr = zAt(x + 1, y), zt = zAt(x, y - 1), zb = zAt(x, y + 1);
+                const fe = calcEdges(z, zl, zr, zt, zb);
+                const dxv = fe[1] >= fe[0]
+                  ? position(x + 1, y, zr).map((v, i) => v - center[i])
+                  : center.map((v, i) => v - position(x - 1, y, zl)[i]);
+                const dyv = fe[3] >= fe[2]
+                  ? position(x, y + 1, zb).map((v, i) => v - center[i])
+                  : center.map((v, i) => v - position(x, y - 1, zt)[i]);
+                const cn = [dxv[1] * dyv[2] - dxv[2] * dyv[1], dxv[2] * dyv[0] - dxv[0] * dyv[2], dxv[0] * dyv[1] - dxv[1] * dyv[0]];
+                const fn = safeNormal(cn);
+                const fbits = (Math.round(fe[0] * 2.9) << 6) | (Math.round(fe[1] * 2.9) << 4) | (Math.round(fe[2] * 2.9) << 2) | Math.round(fe[3] * 2.9);
+                let total = 0, weights = 0;
+                for (let index = 0; index < workWidth * workHeight; index++) {
+                  const guide = currentGuides.subarray(index * 4, index * 4 + 4);
+                  if (!(guide[3] & 256)) continue;
+                  const sourceX = guide[0] % width, sourceY = Math.floor(guide[0] / width);
+                  const distanceX = (sourceX - x) / 2, distanceY = (sourceY - y) / 2;
+                  const spatial = Math.max(0, 1 - Math.abs(distanceX)) * Math.max(0, 1 - Math.abs(distanceY));
+                  if (spatial <= 0) continue;
+                  const representative = position(sourceX, sourceY, unpacked(guide[1]));
+                  const sourcePlane = planeWeightFn(representative, center, normal);
+                  const targetPlane = planeWeightFn(center, representative, fn);
+                  const nd = Math.max(0, fn[0] * normal[0] + fn[1] * normal[1] + fn[2] * normal[2]);
+                  const normalWeight = nd ** 16;
+                  const conn = edgeConnection(fbits, guide[3], Math.sign(distanceX), Math.sign(distanceY));
+                  const weight = spatial * Math.min(targetPlane, sourcePlane) * normalWeight * (0.25 + 0.75 * conn);
+                  weights += weight;
+                  total += decodeFloat16(signalData[index]) * weight;
+                }
+                visibility = weights <= 1e-6 ? 1 : total / weights;
               }
-              const visibility = values[y * width + x] <= 0 || weights <= 1e-6 ? 1 : total / weights;
               const expected = Math.round(Math.max(0.03, Math.min(1, visibility) ** constants.data[18]) * 255);
               error = Math.max(error, Math.abs(expected - actual[y * width + x]));
             }
