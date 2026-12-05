@@ -16,6 +16,12 @@ import {
   giExtractLightRecords,
 } from "../../.test-dist/render/gi/GiLightGrid.js";
 import { volumetricFogInjectScatterWgsl } from "../../.test-dist/shaders/atmosphere/volumetric_fog.js";
+import {
+  createLtcGgxLutData,
+  LTC_GGX_LUT_BYTES,
+  LTC_GGX_WGSL,
+  NATIVE_LTC_LUT_BINDING
+} from "../../.test-dist/shaders/ltc_ggx.js";
 
 test("RectAreaLight photometry, copy, and typed localLightId", () => {
   const light = new RectAreaLight();
@@ -132,4 +138,24 @@ test("volumetric fog local-light kernel fuses RectAreaLight area floor with fini
   assert.match(wgsl, /dist2\s*\+\s*max\(cell_r\s*\*\s*cell_r,\s*l_min_dist2\)/);
   assert.match(wgsl, /l_cutoff\s*<\s*1e18/);
   assert.match(wgsl, /mix\(FOG_INV_4PI,\s*fog_hg_phase\(local_g/);
+});
+
+test("LTC GGX LUT uses 3,456-byte GPU uniform buffer at binding 29 with zero WGSL const arrays", () => {
+  assert.equal(NATIVE_LTC_LUT_BINDING, 29);
+  assert.equal(LTC_GGX_LUT_BYTES, 3456);
+  const data = createLtcGgxLutData();
+  assert.equal(data.byteLength, LTC_GGX_LUT_BYTES);
+  assert.equal(data.length, 864);
+  for (let i = 0; i < data.length; i++) {
+    assert.ok(Number.isFinite(data[i]), `non-finite float at index ${i}`);
+  }
+  // Sanity check first param (r=0.04, NoV=1) and first norm (1.0, 0.0)
+  assert.ok(Math.abs(data[0] - 0.0032) < 1e-5);
+  assert.ok(Math.abs(data[144 * 4] - 1.0) < 1e-5);
+  assert.ok(Math.abs(data[144 * 4 + 1] - 0.0) < 1e-5);
+  assert.match(LTC_GGX_WGSL, /@group\(1\)\s+@binding\(29\)\s+var<uniform>\s+ltc_ggx_lut:\s*LtcGgxLut;/);
+  assert.doesNotMatch(LTC_GGX_WGSL, /const\s+LTC_GGX_PARAMS/);
+  assert.doesNotMatch(LTC_GGX_WGSL, /const\s+LTC_GGX_NORM/);
+  assert.match(LTC_GGX_WGSL, /fn\s+ltc_sphere_cap_form_factor\(/);
+  assert.doesNotMatch(LTC_GGX_WGSL, /ltc_clip_quad_horizon|ltc_stream_clip_edge/);
 });

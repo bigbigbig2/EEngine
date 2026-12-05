@@ -13,24 +13,34 @@ import {
   opaqueDeferredEnvGiWgsl,
   opaqueDeferredLocalLightWgsl
 } from "../../shaders/opaque_deferred_lighting.js";
+import { NATIVE_LTC_LUT_BINDING } from "../../shaders/ltc_ggx.js";
 
-interface DeferredPipelineSet {
-  readonly localLayouts?: readonly GPUBindGroupLayout[];
-  readonly envLayouts: readonly GPUBindGroupLayout[];
+interface LocalPipelineEntry {
+  readonly layouts: readonly GPUBindGroupLayout[];
   readonly ready: Promise<void>;
-  localPipeline?: GPUComputePipeline;
-  envPipeline?: GPUComputePipeline;
+  pipeline?: GPUComputePipeline;
+}
+
+interface EnvPipelineEntry {
+  readonly layouts: readonly GPUBindGroupLayout[];
+  readonly ready: Promise<void>;
+  pipeline?: GPUComputePipeline;
 }
 
 const COMPUTE = GPUShaderStage.COMPUTE;
 
-function profileKey(profile: OpaqueDeferredLightingDescriptorProfile): string {
+function localProfileKey(profile: OpaqueDeferredLightingDescriptorProfile): string {
+  return [
+    Number(profile.localShadows),
+    Number(profile.localContactShadows),
+    profile.ambientOcclusion
+  ].join("/");
+}
+
+function envProfileKey(profile: OpaqueDeferredLightingDescriptorProfile): string {
   return [
     Number(profile.physicalSun),
     Number(profile.globalIllumination),
-    Number(profile.localLights),
-    Number(profile.localShadows),
-    Number(profile.localContactShadows),
     profile.ambientOcclusion,
     profile.reflections
   ].join("/");
@@ -40,9 +50,14 @@ function profileKey(profile: OpaqueDeferredLightingDescriptorProfile): string {
  * Owns the decoupled Pass 2A (Clustered Local Lights + Local VSM) and Pass 2B
  * (Physical Sun Direct + GI + IBL + XeGTAO + SSSR + HDR) compute pipelines for
  * NativeSurface's compact deferred path.
+ *
+ * Pass 2A and Pass 2B maintain independent pipeline caches so dynamically omitting
+ * unused Local VSM PCSS (when no local light casts shadows) or local contact shadows
+ * reduces Pass 2A VGPR pressure without touching Pass 2B.
  */
 export class OpaqueDeferredLightingPass {
-  private readonly pipelines = new Map<string, DeferredPipelineSet>();
+  private readonly localPipelines = new Map<string, LocalPipelineEntry>();
+  private readonly envPipelines = new Map<string, EnvPipelineEntry>();
   private readonly bindGroups = new GpuBindGroupCache();
   private paramsBuffer: GPUBuffer | null = null;
   private readonly paramsScratch = new Float32Array(4);
@@ -51,62 +66,72 @@ export class OpaqueDeferredLightingPass {
   constructor(private readonly device: GPUDevice) {}
 
   prepare(profile: OpaqueDeferredLightingDescriptorProfile): Promise<void> {
-    const key = profileKey(profile);
-    const existing = this.pipelines.get(key);
-    if (existing !== undefined) {
-      return existing.ready;
-    }
     if (this.destroyed) {
       throw new Error("Opaque deferred lighting owner is destroyed");
     }
-    const { localLayouts, localSource, envLayouts, envSource } = this.buildResources(profile);
-    const jobs: Promise<void>[] = [];
-    const entry: DeferredPipelineSet = {
-      localLayouts,
-      envLayouts,
+    const jobs: Promise<void>[] = [this.prepareEnv(profile)];
+    if (profile.localLights) {
+      jobs.push(this.prepareLocal(profile));
+      if (profile.localShadows) {
+        jobs.push(this.prepareLocal({ ...profile, localShadows: false }));
+      }
+    }
+    return Promise.all(jobs).then(() => undefined);
+  }
+
+  private prepareLocal(profile: OpaqueDeferredLightingDescriptorProfile): Promise<void> {
+    const key = localProfileKey(profile);
+    const existing = this.localPipelines.get(key);
+    if (existing !== undefined) {
+      return existing.ready;
+    }
+    const { layouts, source } = this.buildLocalResources(profile);
+    const entry: LocalPipelineEntry = {
+      layouts,
       ready: Promise.resolve()
     };
-    if (localLayouts !== undefined && localSource !== undefined) {
-      jobs.push(
-        this.device
-          .createComputePipelineAsync({
-            label: `Opaque deferred local/${key}`,
-            layout: this.device.createPipelineLayout({ bindGroupLayouts: localLayouts }),
-            compute: { module: this.device.createShaderModule({ code: localSource }), entryPoint: "main" }
-          })
-          .then((pipeline) => {
-            entry.localPipeline = pipeline;
-          })
-      );
-    }
-    jobs.push(
-      this.device
-        .createComputePipelineAsync({
-          label: `Opaque deferred env-gi/${key}`,
-          layout: this.device.createPipelineLayout({ bindGroupLayouts: envLayouts }),
-          compute: { module: this.device.createShaderModule({ code: envSource }), entryPoint: "main" }
-        })
-        .then((pipeline) => {
-          entry.envPipeline = pipeline;
-        })
-    );
-    const ready = Promise.all(jobs).then(() => undefined);
-    const finalized: DeferredPipelineSet = {
-      ...entry,
-      ready
-    };
-    // Keep object identity consistent so async `.then` populates the stored entry.
+    const ready = this.device
+      .createComputePipelineAsync({
+        label: `Opaque deferred local/${key}`,
+        layout: this.device.createPipelineLayout({ bindGroupLayouts: layouts }),
+        compute: { module: this.device.createShaderModule({ code: source }), entryPoint: "main" }
+      })
+      .then((pipeline) => {
+        entry.pipeline = pipeline;
+      });
     Object.assign(entry, { ready });
-    void finalized;
-    this.pipelines.set(key, entry);
+    this.localPipelines.set(key, entry);
     return ready;
   }
 
-  private buildResources(profile: OpaqueDeferredLightingDescriptorProfile): {
-    readonly localLayouts?: GPUBindGroupLayout[];
-    readonly localSource?: string;
-    readonly envLayouts: GPUBindGroupLayout[];
-    readonly envSource: string;
+  private prepareEnv(profile: OpaqueDeferredLightingDescriptorProfile): Promise<void> {
+    const key = envProfileKey(profile);
+    const existing = this.envPipelines.get(key);
+    if (existing !== undefined) {
+      return existing.ready;
+    }
+    const { layouts, source } = this.buildEnvResources(profile);
+    const entry: EnvPipelineEntry = {
+      layouts,
+      ready: Promise.resolve()
+    };
+    const ready = this.device
+      .createComputePipelineAsync({
+        label: `Opaque deferred env-gi/${key}`,
+        layout: this.device.createPipelineLayout({ bindGroupLayouts: layouts }),
+        compute: { module: this.device.createShaderModule({ code: source }), entryPoint: "main" }
+      })
+      .then((pipeline) => {
+        entry.pipeline = pipeline;
+      });
+    Object.assign(entry, { ready });
+    this.envPipelines.set(key, entry);
+    return ready;
+  }
+
+  private buildLocalResources(profile: OpaqueDeferredLightingDescriptorProfile): {
+    readonly layouts: GPUBindGroupLayout[];
+    readonly source: string;
   } {
     const uniform = (binding: number): GPUBindGroupLayoutEntry => ({
       binding,
@@ -128,41 +153,69 @@ export class OpaqueDeferredLightingPass {
       visibility: COMPUTE,
       texture: { sampleType }
     });
-
     const aoEntry: GPUBindGroupLayoutEntry[] =
       profile.ambientOcclusion === "off"
         ? []
         : [texture(11, profile.ambientOcclusion === "directional" ? "uint" : "float")];
 
-    let localLayouts: GPUBindGroupLayout[] | undefined;
-    let localSource: string | undefined;
-    if (profile.localLights) {
-      const localG0: GPUBindGroupLayoutEntry[] = [uniform(0), rw(1), texture(2, "depth")];
-      const localG1: GPUBindGroupLayoutEntry[] = [
-        read(0),
-        uniform(1),
-        rw(2),
-        read(3),
-        uniform(4),
-        uniform(9),
-        ...(profile.localShadows ? [texture(10, "depth")] : []),
-        ...aoEntry,
-        ...(profile.localContactShadows
-          ? [
-              {
-                binding: NATIVE_LOCAL_CONTACT_SHADOW_BINDING,
-                visibility: COMPUTE,
-                texture: { sampleType: "unfilterable-float" as const, viewDimension: "2d-array" as const }
-              }
-            ]
-          : [])
-      ];
-      localLayouts = [
+    const localG0: GPUBindGroupLayoutEntry[] = [uniform(0), rw(1), texture(2, "depth")];
+    const localG1: GPUBindGroupLayoutEntry[] = [
+      read(0),
+      uniform(1),
+      rw(2),
+      read(3),
+      uniform(4),
+      uniform(9),
+      uniform(NATIVE_LTC_LUT_BINDING),
+      ...(profile.localShadows ? [texture(10, "depth")] : []),
+      ...aoEntry,
+      ...(profile.localContactShadows
+        ? [
+            {
+              binding: NATIVE_LOCAL_CONTACT_SHADOW_BINDING,
+              visibility: COMPUTE,
+              texture: { sampleType: "unfilterable-float" as const, viewDimension: "2d-array" as const }
+            }
+          ]
+        : [])
+    ];
+    return {
+      layouts: [
         this.device.createBindGroupLayout({ entries: localG0 }),
         this.device.createBindGroupLayout({ entries: localG1 })
-      ];
-      localSource = opaqueDeferredLocalLightWgsl(profile);
-    }
+      ],
+      source: opaqueDeferredLocalLightWgsl(profile)
+    };
+  }
+
+  private buildEnvResources(profile: OpaqueDeferredLightingDescriptorProfile): {
+    readonly layouts: GPUBindGroupLayout[];
+    readonly source: string;
+  } {
+    const uniform = (binding: number): GPUBindGroupLayoutEntry => ({
+      binding,
+      visibility: COMPUTE,
+      buffer: { type: "uniform" }
+    });
+    const read = (binding: number): GPUBindGroupLayoutEntry => ({
+      binding,
+      visibility: COMPUTE,
+      buffer: { type: "read-only-storage" }
+    });
+    const rw = (binding: number): GPUBindGroupLayoutEntry => ({
+      binding,
+      visibility: COMPUTE,
+      buffer: { type: "storage" }
+    });
+    const texture = (binding: number, sampleType: GPUTextureSampleType): GPUBindGroupLayoutEntry => ({
+      binding,
+      visibility: COMPUTE,
+      texture: { sampleType }
+    });
+    const aoEntry: GPUBindGroupLayoutEntry[] =
+      profile.ambientOcclusion === "off"
+        ? []
+        : [texture(11, profile.ambientOcclusion === "directional" ? "uint" : "float")];
 
     const reflections = profile.reflections !== "off";
     const envG0: GPUBindGroupLayoutEntry[] = [
@@ -191,45 +244,57 @@ export class OpaqueDeferredLightingPass {
           ]
         : [])
     ];
-    const envLayouts = [
-      this.device.createBindGroupLayout({ entries: envG0 }),
-      this.device.createBindGroupLayout({ entries: envG1 })
-    ];
     // Keep SH-L1 accumulation and Geomerics/Sloan evaluation in f32: un-exposed physical
     // indirect irradiance in dark interiors (e.g. Sponza arcades ~1e-4..5e-4) underflows
     // f16 dot(l1, l1) (~1e-8) and sh*weight FTZ, and hits f16(1e-4) channel clipping.
-    const envSource = opaqueDeferredEnvGiWgsl(profile, NATIVE_GI_DIFFUSE_WGSL, false);
-    return { localLayouts, localSource, envLayouts, envSource };
+    return {
+      layouts: [
+        this.device.createBindGroupLayout({ entries: envG0 }),
+        this.device.createBindGroupLayout({ entries: envG1 })
+      ],
+      source: opaqueDeferredEnvGiWgsl(profile, NATIVE_GI_DIFFUSE_WGSL, false)
+    };
   }
 
-  private ensureSync(profile: OpaqueDeferredLightingDescriptorProfile): DeferredPipelineSet {
-    const key = profileKey(profile);
-    const existing = this.pipelines.get(key);
-    if (existing !== undefined && existing.envPipeline !== undefined && (!profile.localLights || existing.localPipeline !== undefined)) {
+  private ensureLocalSync(profile: OpaqueDeferredLightingDescriptorProfile): LocalPipelineEntry {
+    const key = localProfileKey(profile);
+    const existing = this.localPipelines.get(key);
+    if (existing !== undefined && existing.pipeline !== undefined) {
       return existing;
     }
-    const { localLayouts, localSource, envLayouts, envSource } = this.buildResources(profile);
-    const localPipeline =
-      localLayouts !== undefined && localSource !== undefined
-        ? this.device.createComputePipeline({
-            label: `Opaque deferred local/${key}`,
-            layout: this.device.createPipelineLayout({ bindGroupLayouts: localLayouts }),
-            compute: { module: this.device.createShaderModule({ code: localSource }), entryPoint: "main" }
-          })
-        : undefined;
-    const envPipeline = this.device.createComputePipeline({
-      label: `Opaque deferred env-gi/${key}`,
-      layout: this.device.createPipelineLayout({ bindGroupLayouts: envLayouts }),
-      compute: { module: this.device.createShaderModule({ code: envSource }), entryPoint: "main" }
+    const { layouts, source } = this.buildLocalResources(profile);
+    const pipeline = this.device.createComputePipeline({
+      label: `Opaque deferred local/${key}`,
+      layout: this.device.createPipelineLayout({ bindGroupLayouts: layouts }),
+      compute: { module: this.device.createShaderModule({ code: source }), entryPoint: "main" }
     });
-    const entry: DeferredPipelineSet = {
-      localLayouts,
-      envLayouts,
+    const entry: LocalPipelineEntry = {
+      layouts,
       ready: Promise.resolve(),
-      localPipeline,
-      envPipeline
+      pipeline
     };
-    this.pipelines.set(key, entry);
+    this.localPipelines.set(key, entry);
+    return entry;
+  }
+
+  private ensureEnvSync(profile: OpaqueDeferredLightingDescriptorProfile): EnvPipelineEntry {
+    const key = envProfileKey(profile);
+    const existing = this.envPipelines.get(key);
+    if (existing !== undefined && existing.pipeline !== undefined) {
+      return existing;
+    }
+    const { layouts, source } = this.buildEnvResources(profile);
+    const pipeline = this.device.createComputePipeline({
+      label: `Opaque deferred env-gi/${key}`,
+      layout: this.device.createPipelineLayout({ bindGroupLayouts: layouts }),
+      compute: { module: this.device.createShaderModule({ code: source }), entryPoint: "main" }
+    });
+    const entry: EnvPipelineEntry = {
+      layouts,
+      ready: Promise.resolve(),
+      pipeline
+    };
+    this.envPipelines.set(key, entry);
     return entry;
   }
 
@@ -256,30 +321,43 @@ export class OpaqueDeferredLightingPass {
       readonly hdr: GPUTexture;
       readonly reactive: GPUTexture;
       readonly lightingEntries: readonly GPUBindGroupEntry[];
+      readonly hasActiveLocalPassWork?: boolean;
+      readonly hasActiveLocalShadows?: boolean;
+      readonly hasActiveLocalContactShadows?: boolean;
       readonly reflectionReceivers?: GPUBuffer;
       readonly reflectionLobeCount?: 1 | 2;
       readonly reflectionMaxAlpha?: number;
     }
   ): void {
-    const compiled = this.ensureSync(frame.profile);
     const groupsX = Math.ceil(frame.width / 8);
     const groupsY = Math.ceil(frame.height / 8);
     const depthView = createNativeTextureView(frame.depth);
 
     // Pass 2A: Clustered Local Lights + Local VSM + Local Contact Shadows
-    if (frame.profile.localLights && compiled.localPipeline !== undefined && compiled.localLayouts !== undefined) {
-      const localG1Wanted = new Set<number>([0, 1, 2, 3, 4, 9]);
-      if (frame.profile.localShadows) {
+    // Skip dispatch completely (0.00 ms) when CPU scene state confirms zero active local/authored-directional lights.
+    // Omit dead Local VSM PCSS / local contact shadow codegen when inactive this frame to lower VGPR pressure.
+    if (frame.profile.localLights && frame.hasActiveLocalPassWork !== false) {
+      const localShadows = frame.profile.localShadows && frame.hasActiveLocalShadows !== false;
+      const localContactShadows =
+        frame.profile.localContactShadows && frame.hasActiveLocalContactShadows !== false;
+      const localProfile: OpaqueDeferredLightingDescriptorProfile =
+        localShadows === frame.profile.localShadows &&
+        localContactShadows === frame.profile.localContactShadows
+          ? frame.profile
+          : { ...frame.profile, localShadows, localContactShadows };
+      const compiledLocal = this.ensureLocalSync(localProfile);
+      const localG1Wanted = new Set<number>([0, 1, 2, 3, 4, 9, NATIVE_LTC_LUT_BINDING]);
+      if (localProfile.localShadows) {
         localG1Wanted.add(10);
       }
-      if (frame.profile.ambientOcclusion !== "off") {
+      if (localProfile.ambientOcclusion !== "off") {
         localG1Wanted.add(11);
       }
-      if (frame.profile.localContactShadows) {
+      if (localProfile.localContactShadows) {
         localG1Wanted.add(NATIVE_LOCAL_CONTACT_SHADOW_BINDING);
       }
       const g0 = this.bindGroups.create(this.device, {
-        layout: compiled.localLayouts[0]!,
+        layout: compiledLocal.layouts[0]!,
         entries: [
           { binding: 0, resource: { buffer: frame.settings } },
           { binding: 1, resource: { buffer: frame.deferredSurface } },
@@ -287,13 +365,13 @@ export class OpaqueDeferredLightingPass {
         ]
       });
       const g1 = this.bindGroups.create(this.device, {
-        layout: compiled.localLayouts[1]!,
+        layout: compiledLocal.layouts[1]!,
         entries: frame.lightingEntries.filter((entry) => localG1Wanted.has(entry.binding))
       });
       const pass = beginNativeComputePass(encoder, 344, {
         label: "Opaque deferred/local lights & VSM"
       });
-      pass.setPipeline(compiled.localPipeline);
+      pass.setPipeline(compiledLocal.pipeline!);
       pass.setBindGroup(0, g0);
       pass.setBindGroup(1, g1);
       pass.dispatchWorkgroups(groupsX, groupsY);
@@ -301,6 +379,7 @@ export class OpaqueDeferredLightingPass {
     }
 
     // Pass 2B: Physical Sun Direct + GI + IBL + XeGTAO + SSSR + HDR & Temporal response write
+    const compiledEnv = this.ensureEnvSync(frame.profile);
     const reflections = frame.profile.reflections !== "off" && frame.reflectionReceivers !== undefined;
     const envG0Entries: GPUBindGroupEntry[] = [
       { binding: 0, resource: { buffer: frame.settings } },
@@ -344,17 +423,17 @@ export class OpaqueDeferredLightingPass {
       envG1Wanted.add(NATIVE_GI_PROBE_GEOM_BINDING);
     }
     const envG0 = this.bindGroups.create(this.device, {
-      layout: compiled.envLayouts[0]!,
+      layout: compiledEnv.layouts[0]!,
       entries: envG0Entries
     });
     const envG1 = this.bindGroups.create(this.device, {
-      layout: compiled.envLayouts[1]!,
+      layout: compiledEnv.layouts[1]!,
       entries: frame.lightingEntries.filter((entry) => envG1Wanted.has(entry.binding))
     });
     const pass = beginNativeComputePass(encoder, 345, {
       label: "Opaque deferred/GI & environment"
     });
-    pass.setPipeline(compiled.envPipeline!);
+    pass.setPipeline(compiledEnv.pipeline!);
     pass.setBindGroup(0, envG0);
     pass.setBindGroup(1, envG1);
     pass.dispatchWorkgroups(groupsX, groupsY);
@@ -367,7 +446,8 @@ export class OpaqueDeferredLightingPass {
 
   destroy(): void {
     this.destroyed = true;
-    this.pipelines.clear();
+    this.localPipelines.clear();
+    this.envPipelines.clear();
     this.bindGroups.clear();
     this.paramsBuffer?.destroy();
     this.paramsBuffer = null;

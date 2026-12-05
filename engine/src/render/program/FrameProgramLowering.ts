@@ -1345,6 +1345,7 @@ function compileSceneGraph(
         },
         { binding: 9, resource: { buffer: resources.get(lightingRanges!) as GPUBuffer } },
         { binding: 3, resource: { buffer: resources.get(clusters!.data) as GPUBuffer } },
+        owners.surface.ltcGgxLutBindingEntry,
         ...(surfaceEnvironment === undefined
           ? owners.surface.absentEnvironmentEntries
           : [
@@ -1489,7 +1490,12 @@ function compileSceneGraph(
         publication: material.publication,
         routes: material.routes,
         lightingEntries: entries,
-        wind: frame.view.globalWind.bindings
+        wind: frame.view.globalWind.bindings,
+        hasActiveLocalLightWork:
+          frame.view.environment.lights.activeLocalLightIds.length > 0 ||
+          frame.view.environment.lights.directionalLights.count > 0,
+        hasActiveLocalShadows: Boolean(frame.localVsm?.active),
+        hasActiveLocalContactShadows: (frame.heroContactLights?.length ?? 0) > 0
       };
       owners.surface.prepareFrameNow(surfaceFrame);
       return surfaceFrame;

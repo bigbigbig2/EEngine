@@ -128,6 +128,13 @@ test("Stage C Pass 2A & 2B: decoupled LocalLight early-out and Env/GI/Sun single
   assert.doesNotMatch(localWgsl, /sample_native_environment_atlas/);
   assert.doesNotMatch(localWgsl, /textureStore\(hdr,/);
 
+  // Zero-VSM specialization keeps BendSSS local contact shadows while omitting 283-line VSM PCSS.
+  const localNoVsmWgsl = opaqueDeferredLocalLightWgsl({ ...deferredProfile, localShadows: false });
+  assert.match(localNoVsmWgsl, /shade_standard_material_direct\(/);
+  assert.match(localNoVsmWgsl, /local_contact_shadow_mask/);
+  assert.doesNotMatch(localNoVsmWgsl, /vsm_sample_local_shadow\(/);
+  assert.doesNotMatch(localNoVsmWgsl, /vsm_atlas_depth/);
+
   const envWgsl = opaqueDeferredEnvGiWgsl(deferredProfile, NATIVE_GI_DIFFUSE_WGSL);
   assert.match(envWgsl, /native_surface_product_sun\(/);
   assert.match(envWgsl, /native_gi_sample\(/);

@@ -46,6 +46,11 @@ import {
   OPAQUE_DEFERRED_SURFACE_BINDING,
   OPAQUE_DEFERRED_SURFACE_STRIDE_BYTES
 } from "../../shaders/opaque_deferred_lighting.js";
+import {
+  createLtcGgxLutData,
+  LTC_GGX_LUT_BYTES,
+  NATIVE_LTC_LUT_BINDING
+} from "../../shaders/ltc_ggx.js";
 import { GI_SCREEN_PROBE_GEOMETRY_BYTES } from "../../shaders/gi/gi_screen_probe.js";
 import type { GlobalWindBindings } from "../foliage/GlobalWindField.js";
 import type {
@@ -122,6 +127,12 @@ export interface NativeSurfaceFrame {
   };
   /** Global dual-frame wind field bindings consumed only by wind-animated bins. */
   readonly wind?: GlobalWindBindings;
+  /** CPU-known flag: false skips Pass 2A local-light dispatch completely (0.00 ms). */
+  readonly hasActiveLocalLightWork?: boolean;
+  /** CPU-known flag: false selects the zero-VSM Pass 2A pipeline (eliminates dead PCSS VGPR bloat). */
+  readonly hasActiveLocalShadows?: boolean;
+  /** CPU-known flag: false selects the zero-contact-shadow Pass 2A pipeline. */
+  readonly hasActiveLocalContactShadows?: boolean;
 }
 
 export interface NativeSurfaceGraphProducts {
@@ -210,6 +221,9 @@ export class NativeSurface {
   readonly deferredLighting: OpaqueDeferredLightingPass;
   private directionalEncoded = false;
   private currentReflectionMaxAlpha = 0;
+  private currentHasActiveLocalLightWork = true;
+  private currentHasActiveLocalShadows = true;
+  private currentHasActiveLocalContactShadows = true;
   get ready(): Promise<void> {
     return this.tiles.ready;
   }
@@ -256,6 +270,8 @@ export class NativeSurface {
   private neutralGiOctTexture: GPUTexture | null = null;
   private neutralGiProbeGeomBuffer: GPUBuffer | null = null;
   private neutralGiOctEntries: readonly GPUBindGroupEntry[] | null = null;
+  private ltcGgxLutBuffer: GPUBuffer | null = null;
+  private ltcGgxLutEntry: GPUBindGroupEntry | null = null;
   private neutralBuffers: readonly GPUBuffer[] = [];
   private neutralTextures: readonly GPUTexture[] = [];
   private state: ExtentState | null = null;
@@ -481,6 +497,28 @@ export class NativeSurface {
     return this.neutralGiOctEntries;
   }
 
+  /** Immutable 3,456-byte GPU uniform LUT for Heitz 2016 LTC GGX area lights (binding 29). */
+  get ltcGgxLutBindingEntry(): GPUBindGroupEntry {
+    if (this.destroyed) {
+      throw new Error("NativeSurface cannot allocate LTC LUT after teardown");
+    }
+    if (this.ltcGgxLutEntry !== null) {
+      return this.ltcGgxLutEntry;
+    }
+    const lutBuf = this.device.createBuffer({
+      label: "NativeSurface/LTC GGX LUT uniform",
+      size: LTC_GGX_LUT_BYTES,
+      usage: GPUBufferUsage.UNIFORM,
+      mappedAtCreation: true
+    });
+    new Float32Array(lutBuf.getMappedRange()).set(createLtcGgxLutData());
+    lutBuf.unmap();
+    this.track(lutBuf, "buffer", lutBuf.size);
+    this.ltcGgxLutBuffer = lutBuf;
+    this.ltcGgxLutEntry = { binding: NATIVE_LTC_LUT_BINDING, resource: { buffer: lutBuf } };
+    return this.ltcGgxLutEntry;
+  }
+
   /** Absent environment radiance contributes exactly zero to every IBL lobe.
    * The same zero texel supplies diffuse/specular/DFG; no convolution is needed. */
   get absentEnvironmentSpecular(): GPUTexture {
@@ -631,6 +669,12 @@ export class NativeSurface {
         };
       }
     }
+    if (!hasSource(NATIVE_LTC_LUT_BINDING)) {
+      frame = {
+        ...frame,
+        lightingEntries: [...frame.lightingEntries, this.ltcGgxLutBindingEntry]
+      };
+    }
     return frame;
   }
 
@@ -771,6 +815,9 @@ export class NativeSurface {
       );
       words[3] = Number(frame.temporalActive ?? false);
       this.currentReflectionMaxAlpha = frame.reflections?.maxAlpha ?? 0;
+      this.currentHasActiveLocalLightWork = frame.hasActiveLocalLightWork ?? true;
+      this.currentHasActiveLocalShadows = frame.hasActiveLocalShadows ?? true;
+      this.currentHasActiveLocalContactShadows = frame.hasActiveLocalContactShadows ?? true;
       floats[0] = frame.mipBias ?? 0;
       words[NATIVE_SURFACE_DEBUG_WORDS.borders] = Number(frame.diagnostic?.borders ?? false) | (Number(frame.giWorldCandidate === true) << 1);
       floats[5] = frame.giContactOcclusion ?? 0;
@@ -1637,6 +1684,9 @@ export class NativeSurface {
         hdr: state.hdr,
         reactive: state.reactive,
         lightingEntries: state.deferredLightingEntries,
+        hasActiveLocalPassWork: this.currentHasActiveLocalLightWork,
+        hasActiveLocalShadows: this.currentHasActiveLocalShadows,
+        hasActiveLocalContactShadows: this.currentHasActiveLocalContactShadows,
         reflectionReceivers: state.reflectionReceivers,
         reflectionLobeCount: state.reflectionLobeCount,
         reflectionMaxAlpha: this.currentReflectionMaxAlpha
@@ -1873,6 +1923,11 @@ export class NativeSurface {
         this.neutralGiProbeGeomBuffer = null;
       }
       this.neutralGiOctEntries = null;
+      if (this.ltcGgxLutBuffer !== null) {
+        this.releaseResource(this.ltcGgxLutBuffer);
+        this.ltcGgxLutBuffer = null;
+      }
+      this.ltcGgxLutEntry = null;
     };
     void this.lastCompletion.then(releaseNeutral, releaseNeutral);
     ++this.prepareEpoch;

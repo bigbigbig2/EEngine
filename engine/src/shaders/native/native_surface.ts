@@ -35,6 +35,7 @@ import {
   NATIVE_RESOLVED_POSITION_WEIGHTED_WGSL
 } from "./native_resolved_position.js";
 import { nativeLocalLighting, nativeLightingCoreWgsl } from "./native_local_lighting.js";
+import { NATIVE_LTC_LUT_BINDING } from "../ltc_ggx.js";
 import { LIGHTING_BRDF_TYPES_WGSL } from "../lighting_brdf.js";
 import {
   OPAQUE_DEFERRED_PACK_WGSL,
@@ -808,7 +809,8 @@ export function nativeSurfaceBindingGroups(
         read(0),
         uniform(1),
         profile.finalPixel ? { binding: 2, visibility: COMPUTE, buffer: { type: "storage" } } : read(2),
-        read(3)
+        read(3),
+        uniform(NATIVE_LTC_LUT_BINDING)
       );
     }
     lighting.push(
@@ -1029,7 +1031,11 @@ ${OPAQUE_DEFERRED_PACK_WGSL}
   material.coatNormal = ${hasCoatNormal ? `select(normal, native_safe_normal(basis * ${vector("coatNormalTS", "vec3f(0.0, 0.0, 1.0)")}, normal), ${scalar("coatNormalTSValidity", "1.0")} > 0.5)` : "normal"};
   var mapped_normal = ${hasBaseNormal ? `select(normal, native_safe_normal(basis * ${vector("normalTS", "vec3f(0.0, 0.0, 1.0)")}, normal), ${scalar("normalTSValidity", "1.0")} > 0.5)` : "normal"};
   var foliage_canopy = NativeCanopySample(1.0, 1.0, 0.0);
-  if ((resolved.flags & ${GPU_INSTANCE_FLAGS.WindAnimated | GPU_INSTANCE_FLAGS.AlphaTested | GPU_INSTANCE_FLAGS.DoubleSided | GPU_INSTANCE_FLAGS.HasImpostor}u) != 0u) {
+  if (
+    (resolved.flags & ${GPU_INSTANCE_FLAGS.HasImpostor}u) != 0u ||
+    (material.translucencyWeight > 0.01 &&
+      (resolved.flags & ${GPU_INSTANCE_FLAGS.WindAnimated | GPU_INSTANCE_FLAGS.AlphaTested | GPU_INSTANCE_FLAGS.DoubleSided}u) != 0u)
+  ) {
     let foliage_view_dir = native_safe_normal(settings.camera_position_exposure.xyz - position, normal);
     let foliage_slot = work.instance_slot;
     foliage_canopy = native_apply_foliage_optics(

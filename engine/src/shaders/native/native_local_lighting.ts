@@ -87,34 +87,37 @@ fn native_local_accumulate(tuple: u32, geometry: SurfaceGeometry, material: Stan
     if (!two_sided && dot(to_point, source.direction) <= 0.0) {
       return;
     }
+    // Cheap upper-hemisphere culling before closest-point divisions, distance window, shadows,
+    // or LTC work: if the farthest corner along N is below the surface horizon (and no clearcoat),
+    // the rect is invisible.
+    let n = geometry.shading_normal;
+    let max_z_n =
+      dot(-to_point, n) +
+      abs(dot(source.right_half, n)) +
+      abs(dot(source.up_half, n));
+    if (max_z_n <= 0.0 && material.coatFactor <= 0.0) {
+      return;
+    }
     let rx = max(dot(source.right_half, source.right_half), 1.0e-8);
     let ry = max(dot(source.up_half, source.up_half), 1.0e-8);
     let u = clamp(dot(to_point, source.right_half) / rx, -1.0, 1.0);
     let v = clamp(dot(to_point, source.up_half) / ry, -1.0, 1.0);
     let closest = source.position + source.right_half * u + source.up_half * v;
     let to_closest_vec = closest - geometry.position;
-    let dist_to_rect = length(to_closest_vec);
+    let dist2 = dot(to_closest_vec, to_closest_vec);
     var range_window = 1.0;
-    if (source.distance > 0.0 && source.distance < 1.0e18) {
-      if (dist_to_rect >= source.distance) {
-        return;
-      }
-      let ratio = dist_to_rect / source.distance;
+    let has_cutoff = source.distance > 0.0 && source.distance < 1.0e18;
+    if (has_cutoff && dist2 >= source.distance * source.distance) {
+      return;
+    }
+    let inv_dist = inverseSqrt(max(dist2, 1.0e-10));
+    if (has_cutoff) {
+      let ratio = (dist2 * inv_dist) / source.distance;
       let r2 = ratio * ratio;
       let w = saturate(1.0 - r2 * r2);
       range_window = w * w;
     }
-    // Cheap upper-hemisphere culling before shadows or LTC work: if the farthest corner along N
-    // is below the surface horizon (and below coatNormal when coated), the rect is invisible.
-    let n = geometry.shading_normal;
-    let max_z_n =
-      dot(source.position - geometry.position, n) +
-      abs(dot(source.right_half, n)) +
-      abs(dot(source.up_half, n));
-    if (max_z_n <= 0.0 && material.coatFactor <= 0.0) {
-      return;
-    }
-    let to_closest_dir = select(-source.direction, to_closest_vec / dist_to_rect, dist_to_rect > 1.0e-5);
+    let to_closest_dir = select(-source.direction, to_closest_vec * inv_dist, dist2 > 1.0e-10);
     let light_flags = source.flags;
     let light_shadow_id = source.shadow_id;
     let light_pos = source.position;
