@@ -27,8 +27,10 @@ body {
 
 .es-brand {
   position: fixed;
-  top: 24px;
-  left: 28px;
+  top: 22px;
+  right: 28px;
+  max-width: min(760px, calc(100vw - 468px));
+  text-align: right;
   pointer-events: none;
   text-shadow: 0 2px 20px rgba(0, 0, 0, 0.78);
   transition: opacity 0.2s ease;
@@ -59,13 +61,16 @@ body {
 
 .es-footer {
   position: fixed;
-  left: 162px;
+  right: 28px;
   bottom: 20px;
+  max-width: calc(100vw - 468px);
   display: flex;
   flex-wrap: wrap;
+  justify-content: flex-end;
   gap: 18px;
   font-size: 11px;
   color: #dce2ec;
+  text-align: right;
   text-shadow: 0 1px 10px rgba(0, 0, 0, 0.88);
   pointer-events: none;
   transition: opacity 0.2s ease;
@@ -95,13 +100,15 @@ body.es-hud-hidden .es-footer {
 @media (max-width: 760px) {
   .es-brand {
     top: 14px;
-    left: 16px;
+    right: 16px;
+    max-width: calc(100vw - 32px);
   }
   .es-brand h1 {
     font-size: 24px;
   }
   .es-footer {
-    left: 16px;
+    right: 16px;
     bottom: 12px;
+    max-width: calc(100vw - 32px);
   }
 }

@@ -8,7 +8,7 @@
  * - Frustum-first online streaming via `ReleaseStartupIndex` + locality-repacked HTTP Range shards:
  *   downloads only initial frustum coarse LODs + visible AVIF textures for fast first paint while
  *   streaming out-of-frustum blocks & high-LOD geometry pages silently in the background.
- * - 10-bit AVIF high (q=80) wire compression transcoded on the GPU by Spark Compute into hardware
+ * - 10-bit AVIF high (q=80) wire compression transcoded on the GPU by MIT DirectXTex/Betsy Compute into hardware
  *   BC7/BC5/BC4 VRAM textures (~220-270 MiB total texture VRAM for the entire 6x6 city).
  * - Lazy Scheme S GI Mesh SDF: 0 bytes downloaded at startup; toggle GI on to stream SDF on demand.
  * - Dynamic camera-nearest 12-light Local Light VSM pool over 1,549 city lamp fixtures, Central Park
@@ -34,6 +34,7 @@ import {
   type WeatherPresetId
 } from "../../../engine/src/index.ts";
 import { globalIlluminationSettings } from "../../../engine/src/render/gi/GlobalIlluminationSettings.ts";
+import { loadAssetRelease } from "../../../engine/src/loaders/loadAssetRelease.ts";
 import { loadCookedScene } from "../../lib/cooked-scene.ts";
 import { AO_DEMO_PRESET } from "../../shared/ao-preset.ts";
 import { ExampleDebugPanel } from "../../shared/debug-panel.ts";
@@ -196,8 +197,54 @@ const bootStartedAt = performance.now();
 let firstFrameMs: number | null = null;
 let settledMs: number | null = null;
 
+// Refined AAA showcase viewpoints (full Sheleg spire framing + low Park lawn close-up + full 6x6 aerial)
+const DEFAULT_VIEWPOINTS: readonly ViewpointSpec[] = [
+  {
+    id: "park-skyline-hero",
+    label: "中央公园 · 摩天大楼天际线",
+    eye: [30.0, 5.2, 74.0],
+    target: [-14.0, 26.0, -28.0],
+    fov: 54
+  },
+  {
+    id: "downtown-avenue",
+    label: "中轴大道 · 商业街景",
+    eye: [0.0, 3.4, 118.0],
+    target: [0.0, 14.0, -45.0],
+    fov: 50
+  },
+  {
+    id: "park-walkway",
+    label: "翡翠草坪 · 公园近景",
+    eye: [-56.0, 1.45, 58.0],
+    target: [-32.0, 2.2, 34.0],
+    fov: 52
+  },
+  {
+    id: "sheleg-canyon",
+    label: "高楼峡谷 · 街角仰视",
+    eye: [-76.75, 2.8, 12.0],
+    target: [-32.0, 36.0, -38.0],
+    fov: 54
+  },
+  {
+    id: "skyline-aerial",
+    label: "全城鸟瞰 · 6×6 开放世界",
+    eye: [195.0, 108.0, 205.0],
+    target: [-5.0, 16.0, -10.0],
+    fov: 48
+  },
+  {
+    id: "intersection-night",
+    label: "十字路口 · 霓虹雨夜视角",
+    eye: [76.75, 2.5, 6.0],
+    target: [28.0, 6.5, -26.0],
+    fov: 52
+  }
+];
+
 let cityMeta: EmeraldOfflineMeta | null = null;
-let viewpoints: readonly ViewpointSpec[] = [];
+const viewpoints: readonly ViewpointSpec[] = DEFAULT_VIEWPOINTS;
 let selectedViewpoint: ViewpointId = "park-skyline-hero";
 let selectedMood: CityMoodId = "golden-dusk";
 let navMode: NavMode = "orbit";
@@ -927,6 +974,50 @@ async function start(): Promise<void> {
   const initialAo = query.get("ao") !== "0";
   const initialSssr = query.get("sssr") === "1";
 
+  // Position initial camera before GPU init so ReleaseStartupIndex prewarm uses the exact startup frustum.
+  const initialCamera = (query.get("camera") as ViewpointId | null) ?? "park-skyline-hero";
+  camera.aspect = Math.max(1, Math.round(window.innerWidth)) / Math.max(1, Math.round(window.innerHeight));
+  setViewpoint(viewpoints.some((v) => v.id === initialCamera) ? initialCamera : "park-skyline-hero");
+
+  // Overlap immutable release catalog + startup index + initial frustum prefetch and lightweight
+  // offline city/impostor/ground-cover fetches directly with WebGPU device initialization (~3.0 s).
+  const fetchJson = async <T>(file: string): Promise<T> => {
+    const res = await fetch(new URL(file, COOKED_BASE), { signal: abort.signal });
+    if (!res.ok) {
+      throw new Error(
+        `未找到离线资产 ${file} (HTTP ${res.status})，请先执行 npm --prefix examples run prepare:emerald-square`
+      );
+    }
+    return (await res.json()) as T;
+  };
+  const offlineAssetsPromise = Promise.all([
+    fetchJson<EmeraldOfflineMeta>("emerald-square-meta.json"),
+    fetchJson<PrebakedImpostorAtlasMeta>("impostors-meta.json"),
+    fetchGzipArrayBuffer(new URL("impostors-atlas.bin.gz", COOKED_BASE).href, abort.signal),
+    fetchJson<BakedGroundCoverMeta>("ground-cover-baked.json"),
+    fetchGzipArrayBuffer(new URL("ground-cover-baked.bin.gz", COOKED_BASE).href, abort.signal)
+  ]).then(([meta, impostorMeta, impostorBuf, gcMeta, gcBuf]) => ({
+    meta,
+    impostorMeta,
+    impostorBuf,
+    gcMeta,
+    gcBuf
+  }));
+  void offlineAssetsPromise.catch(() => undefined);
+
+  const preloadedRelease = loadAssetRelease(new URL("release.json", COOKED_BASE).href, abort.signal, undefined, {
+    rangeConcurrency: 8
+  }).then((source) => {
+    if (!closed && !abort.signal.aborted) {
+      void source.prewarmStartup(Array.from(camera.frustum), 2, abort.signal).catch(() => undefined);
+    }
+    return source;
+  });
+  void preloadedRelease.catch(() => undefined);
+  const closePreloadedRelease = () => {
+    void preloadedRelease.then((source) => source.close(), () => undefined);
+  };
+
   renderer = new Renderer({
     autoExposure: true,
     exposure: WEATHER_AUTO_EXPOSURE_SETTINGS,
@@ -958,6 +1049,10 @@ async function start(): Promise<void> {
   });
 
   await loader.initialize(renderer, { context });
+  if (closed) {
+    closePreloadedRelease();
+    return;
+  }
   renderer.device.addEventListener("uncapturederror", (e) => fail(e.error));
   void renderer.device.lost.then((info) => {
     if (!closed) fail(new Error(`WebGPU 设备丢失：${info.message}`));
@@ -999,85 +1094,25 @@ async function start(): Promise<void> {
   renderer.packed_visibility_motion_sse_scale = 1.6;
 
   disposeDevTools = await mountDemoDevTools(renderer);
+  if (closed) {
+    closePreloadedRelease();
+    return;
+  }
 
-  // Step 1: Fetch lightweight city metadata + Japanese_Maple impostor + Park GroundCover in parallel
+  // Step 1: Await already-in-flight city metadata + Japanese_Maple impostor + Park GroundCover fetches
   const offlineAssets = await loader.task(
     "assets",
     "拉取 6×6 都市元数据、行道树 Impostor 与中央公园地被包",
-    async () => {
-      const fetchJson = async <T>(file: string): Promise<T> => {
-        const res = await fetch(new URL(file, COOKED_BASE), { signal: abort.signal });
-        if (!res.ok) {
-          throw new Error(
-            `未找到离线资产 ${file} (HTTP ${res.status})，请先执行 npm --prefix examples run prepare:emerald-square`
-          );
-        }
-        return (await res.json()) as T;
-      };
-      const [meta, impostorMeta, impostorBuf, gcMeta, gcBuf] = await Promise.all([
-        fetchJson<EmeraldOfflineMeta>("emerald-square-meta.json"),
-        fetchJson<PrebakedImpostorAtlasMeta>("impostors-meta.json"),
-        fetchGzipArrayBuffer(new URL("impostors-atlas.bin.gz", COOKED_BASE).href, abort.signal),
-        fetchJson<BakedGroundCoverMeta>("ground-cover-baked.json"),
-        fetchGzipArrayBuffer(new URL("ground-cover-baked.bin.gz", COOKED_BASE).href, abort.signal)
-      ]);
-      return { meta, impostorMeta, impostorBuf, gcMeta, gcBuf };
-    }
+    () => offlineAssetsPromise
   );
-  if (closed) return;
+  if (closed) {
+    closePreloadedRelease();
+    return;
+  }
 
   cityMeta = offlineAssets.meta;
-  // Refined AAA showcase viewpoints (full Sheleg spire framing + low Park lawn close-up + full 6x6 aerial)
-  viewpoints = [
-    {
-      id: "park-skyline-hero",
-      label: "中央公园 · 摩天大楼天际线",
-      eye: [30.0, 5.2, 74.0],
-      target: [-14.0, 26.0, -28.0],
-      fov: 54
-    },
-    {
-      id: "downtown-avenue",
-      label: "中轴大道 · 商业街景",
-      eye: [0.0, 3.4, 118.0],
-      target: [0.0, 14.0, -45.0],
-      fov: 50
-    },
-    {
-      id: "park-walkway",
-      label: "翡翠草坪 · 公园近景",
-      eye: [-56.0, 1.45, 58.0],
-      target: [-32.0, 2.2, 34.0],
-      fov: 52
-    },
-    {
-      id: "sheleg-canyon",
-      label: "高楼峡谷 · 街角仰视",
-      eye: [-76.75, 2.8, 12.0],
-      target: [-32.0, 36.0, -38.0],
-      fov: 54
-    },
-    {
-      id: "skyline-aerial",
-      label: "全城鸟瞰 · 6×6 开放世界",
-      eye: [195.0, 108.0, 205.0],
-      target: [-5.0, 16.0, -10.0],
-      fov: 48
-    },
-    {
-      id: "intersection-night",
-      label: "十字路口 · 霓虹雨夜视角",
-      eye: [76.75, 2.5, 6.0],
-      target: [28.0, 6.5, -26.0],
-      fov: 52
-    }
-  ];
   lampAnchors = cityMeta.lampAnchors;
   initLocalLightPool();
-
-  // Set initial camera & mood BEFORE loadCookedScene so ReleaseStartupIndex prioritizes initial frustum!
-  const initialCamera = (query.get("camera") as ViewpointId | null) ?? "park-skyline-hero";
-  setViewpoint(viewpoints.some((v) => v.id === initialCamera) ? initialCamera : "park-skyline-hero");
   applyCityMood(resolveMoodId(query.get("mood")));
 
   await loader.task("materials", "上传行道树 8×8 Impostor 与中央公园 GPU 草坪", () => {
@@ -1114,7 +1149,10 @@ async function start(): Promise<void> {
     scene.contactShadows.enabled = "auto";
     scene.contactShadows.maxLocalLights = 0;
   });
-  if (closed) return;
+  if (closed) {
+    closePreloadedRelease();
+    return;
+  }
 
   const foliageSet = new Set<number>(cityMeta.foliageMaterialIndices);
   const emissiveSet = new Set<number>(cityMeta.emissiveMaterialIndices);
@@ -1122,7 +1160,7 @@ async function start(): Promise<void> {
     Object.entries(cityMeta.impostorByModel).map(([k, v]) => [Number(k), v])
   );
 
-  // Step 2: Open immutable Release & attach via frustum-first ReleaseStartupIndex
+  // Step 2: Open prewarmed immutable Release & attach via frustum-first ReleaseStartupIndex
   cooked = await loadCookedScene(
     renderer,
     scene,
@@ -1153,7 +1191,9 @@ async function start(): Promise<void> {
     },
     undefined,
     camera,
-    impostorByModel
+    impostorByModel,
+    undefined,
+    preloadedRelease
   );
   if (closed) return;
 

@@ -160,10 +160,116 @@ std::vector<Triangle> PrepareTriangles(const MeshSdfTriangleSoupV1& soup) {
     return triangles;
 }
 
-struct BrickTriangle {
-    std::uint64_t brick;
-    std::uint32_t triangle;
+struct BvhNode {
+    Vec3 boundsMin;
+    Vec3 boundsMax;
+    std::uint32_t leftOrFirst = 0u;
+    std::uint32_t right = 0u;
+    std::uint32_t count = 0u;
 };
+
+struct MeshSdfBvh {
+    std::vector<BvhNode> nodes;
+    std::vector<Triangle> triangles;
+};
+
+Vec3 TriangleCentroid(const Triangle& triangle) {
+    return {(triangle.boundsMin.x + triangle.boundsMax.x) * 0.5,
+            (triangle.boundsMin.y + triangle.boundsMax.y) * 0.5,
+            (triangle.boundsMin.z + triangle.boundsMax.z) * 0.5};
+}
+
+MeshSdfBvh BuildTriangleBvh(std::vector<Triangle> triangles) {
+    MeshSdfBvh bvh;
+    bvh.triangles = std::move(triangles);
+    if (bvh.triangles.empty()) {
+        return bvh;
+    }
+    bvh.nodes.reserve(bvh.triangles.size() * 2u);
+    auto buildNode = [&](auto&& self, std::uint32_t begin, std::uint32_t end, std::uint32_t depth) -> std::uint32_t {
+        const std::uint32_t nodeIndex = std::uint32_t(bvh.nodes.size());
+        bvh.nodes.push_back({});
+        Vec3 bmin{std::numeric_limits<double>::max(), std::numeric_limits<double>::max(), std::numeric_limits<double>::max()};
+        Vec3 bmax{-std::numeric_limits<double>::max(), -std::numeric_limits<double>::max(), -std::numeric_limits<double>::max()};
+        Vec3 cmin = bmin;
+        Vec3 cmax = bmax;
+        for (std::uint32_t i = begin; i < end; ++i) {
+            const Triangle& t = bvh.triangles[i];
+            bmin = {std::min(bmin.x, t.boundsMin.x), std::min(bmin.y, t.boundsMin.y), std::min(bmin.z, t.boundsMin.z)};
+            bmax = {std::max(bmax.x, t.boundsMax.x), std::max(bmax.y, t.boundsMax.y), std::max(bmax.z, t.boundsMax.z)};
+            const Vec3 c = TriangleCentroid(t);
+            cmin = {std::min(cmin.x, c.x), std::min(cmin.y, c.y), std::min(cmin.z, c.z)};
+            cmax = {std::max(cmax.x, c.x), std::max(cmax.y, c.y), std::max(cmax.z, c.z)};
+        }
+        const std::uint32_t count = end - begin;
+        constexpr std::uint32_t kLeafSize = 8u;
+        constexpr std::uint32_t kMaxDepth = 56u;
+        if (count <= kLeafSize || depth >= kMaxDepth) {
+            bvh.nodes[nodeIndex] = {bmin, bmax, begin, 0u, count};
+            return nodeIndex;
+        }
+        const double ex = cmax.x - cmin.x;
+        const double ey = cmax.y - cmin.y;
+        const double ez = cmax.z - cmin.z;
+        const std::uint32_t axis = (ex >= ey && ex >= ez) ? 0u : (ey >= ez ? 1u : 2u);
+        const std::uint32_t mid = begin + count / 2u;
+        std::nth_element(
+            bvh.triangles.begin() + begin,
+            bvh.triangles.begin() + mid,
+            bvh.triangles.begin() + end,
+            [axis](const Triangle& a, const Triangle& b) {
+                return Axis(TriangleCentroid(a), axis) < Axis(TriangleCentroid(b), axis);
+            });
+        const std::uint32_t left = self(self, begin, mid, depth + 1u);
+        const std::uint32_t right = self(self, mid, end, depth + 1u);
+        bvh.nodes[nodeIndex] = {bmin, bmax, left, right, 0u};
+        return nodeIndex;
+    };
+    buildNode(buildNode, 0u, std::uint32_t(bvh.triangles.size()), 0u);
+    return bvh;
+}
+
+double QueryBvhDistance2(const MeshSdfBvh& bvh, const Vec3& p, double best) {
+    if (bvh.nodes.empty() || PointBoxDistance2(p, bvh.nodes[0].boundsMin, bvh.nodes[0].boundsMax) >= best) {
+        return best;
+    }
+    std::uint32_t stack[64];
+    std::uint32_t sp = 0u;
+    stack[sp++] = 0u;
+    while (sp > 0u) {
+        const BvhNode& node = bvh.nodes[stack[--sp]];
+        if (node.count > 0u) {
+            for (std::uint32_t i = 0u; i < node.count; ++i) {
+                const Triangle& triangle = bvh.triangles[node.leftOrFirst + i];
+                if (PointBoxDistance2(p, triangle.boundsMin, triangle.boundsMax) >= best) {
+                    continue;
+                }
+                best = std::min(best, PointTriangleDistance2(p, triangle));
+            }
+        } else {
+            const BvhNode& leftNode = bvh.nodes[node.leftOrFirst];
+            const BvhNode& rightNode = bvh.nodes[node.right];
+            const double dl = PointBoxDistance2(p, leftNode.boundsMin, leftNode.boundsMax);
+            const double dr = PointBoxDistance2(p, rightNode.boundsMin, rightNode.boundsMax);
+            if (dl < dr) {
+                if (dr < best) {
+                    stack[sp++] = node.right;
+                }
+                if (dl < best) {
+                    stack[sp++] = node.leftOrFirst;
+                }
+            } else {
+                if (dl < best) {
+                    stack[sp++] = node.leftOrFirst;
+                }
+                if (dr < best) {
+                    stack[sp++] = node.right;
+                }
+            }
+        }
+    }
+    return best;
+}
 
 /** Candidate bricks evaluated per batch: bounds the sample scratch to 8 MiB for any asset size. */
 constexpr std::size_t kCandidateBatch = 16384u;
@@ -355,7 +461,7 @@ MeshSdfAssetV1 BuildMeshSdfAssetV1(
     MeshSdfAssetV1 result;
     result.record.flags = soup.flags;
     result.record.brixelSize = brixelSize;
-    const std::vector<Triangle> triangles = PrepareTriangles(soup);
+    std::vector<Triangle> triangles = PrepareTriangles(soup);
     if (triangles.empty()) {
         result.stats.wallMilliseconds = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
         return result;
@@ -417,6 +523,11 @@ MeshSdfAssetV1 BuildMeshSdfAssetV1(
         return true;
     };
 
+    // Build flat AABB BVH once per asset so each brixel evaluates exact distance in O(log T)
+    // instead of O(T_brick), eliminating quadratic blow-up when adaptive coarsening enlarges bricks.
+    const MeshSdfBvh bvh = BuildTriangleBvh(std::move(triangles));
+    const std::vector<Triangle>& bvhTriangles = bvh.triangles;
+
     // Fast O(1) power-of-two jump for large assets (UE5 Lumen adaptive resolution cap <= 96 brixels/axis).
     // Standard 1 m assets stay <= 10 brixels and keep `brixelSize` bit-exact.
     float effectiveBrixel = brixelSize;
@@ -466,77 +577,73 @@ MeshSdfAssetV1 BuildMeshSdfAssetV1(
                 attempt.record.gridBricks[mip][axis] = std::uint16_t(dims[axis]);
             }
 
-            // Bin every triangle into the bricks its band can reach. Every sample of a brick lies
-            // within the half-diagonal of the brick centre, so a brick whose centre is farther than
-            // band + half-diagonal from the triangle cannot hold a sample inside the band.
+            // Discover active bricks within triangle reach using a deduplicated visited bitset
+            // (eliminates O(T * B) BrickTriangle pair memory blow-up), then evaluate exact distance
+            // per brixel via the flat AABB BVH.
             const double halfDiagonal = 0.5 * span * std::sqrt(3.0);
             const double reach2 = (band + halfDiagonal) * (band + halfDiagonal);
-            const bool minimalGrid = dims[0] <= 2u && dims[1] <= 2u && dims[2] <= 2u;
-            const std::uint64_t pairBudget = minimalGrid ? kMeshSdfMaxBrickPairsV1 : kMeshSdfTargetBrickPairsV1;
-            std::vector<BrickTriangle> pairs;
-            for (std::uint32_t t = 0u; t < triangles.size() && !exceededBudget; ++t) {
+            const std::uint32_t minGridAxis = std::uint32_t(std::ceil((2.0 * coarsestBand) / span)) + 1u;
+            const bool minimalGrid =
+                dims[0] <= minGridAxis && dims[1] <= minGridAxis && dims[2] <= minGridAxis;
+            const std::uint64_t gridVolume =
+                std::uint64_t(dims[0]) * std::uint64_t(dims[1]) * std::uint64_t(dims[2]);
+            if (gridVolume > (1ull << 24u)) {
+                if (minimalGrid) {
+                    throw std::runtime_error("mesh SDF grid volume exceeds 2^24 bricks; check the instance scale");
+                }
+                exceededBudget = true;
+                break;
+            }
+            std::vector<std::uint64_t> visitedBits((gridVolume + 63ull) / 64ull, 0ull);
+            std::vector<std::uint64_t> candidateBricks;
+            for (std::uint32_t t = 0u; t < bvhTriangles.size(); ++t) {
+                const Triangle& triangle = bvhTriangles[t];
                 std::array<std::uint32_t, 3> low{};
                 std::array<std::uint32_t, 3> high{};
                 for (std::uint32_t axis = 0u; axis < 3u; ++axis) {
-                    const double lo = (Axis(triangles[t].boundsMin, axis) - band - Axis(originD, axis)) / span;
-                    const double hi = (Axis(triangles[t].boundsMax, axis) + band - Axis(originD, axis)) / span;
+                    const double lo = (Axis(triangle.boundsMin, axis) - band - Axis(originD, axis)) / span;
+                    const double hi = (Axis(triangle.boundsMax, axis) + band - Axis(originD, axis)) / span;
                     low[axis] = std::uint32_t(std::clamp(std::floor(lo) - 1.0, 0.0, double(dims[axis] - 1u)));
                     high[axis] = std::uint32_t(std::clamp(std::floor(hi), 0.0, double(dims[axis] - 1u)));
                 }
-                for (std::uint32_t z = low[2]; z <= high[2] && !exceededBudget; ++z) {
-                    for (std::uint32_t y = low[1]; y <= high[1] && !exceededBudget; ++y) {
+                for (std::uint32_t z = low[2]; z <= high[2]; ++z) {
+                    for (std::uint32_t y = low[1]; y <= high[1]; ++y) {
                         for (std::uint32_t x = low[0]; x <= high[0]; ++x) {
+                            const std::uint64_t key = (std::uint64_t(z) * dims[1] + y) * dims[0] + x;
+                            const std::uint64_t word = key >> 6u;
+                            const std::uint64_t bit = 1ull << (key & 63u);
+                            if ((visitedBits[word] & bit) != 0ull) {
+                                continue;
+                            }
                             const Vec3 centre{originD.x + (double(x) + 0.5) * span,
                                               originD.y + (double(y) + 0.5) * span,
                                               originD.z + (double(z) + 0.5) * span};
-                            if (PointTriangleDistance2(centre, triangles[t]) > reach2) {
+                            if (PointTriangleDistance2(centre, triangle) > reach2) {
                                 continue;
                             }
-                            if (pairs.size() >= pairBudget) {
-                                if (minimalGrid) {
-                                    throw std::runtime_error("mesh SDF candidate pairs exceed 2^26 for one asset; check the instance scale");
-                                }
-                                exceededBudget = true;
-                                break;
-                            }
-                            const std::uint64_t key = (std::uint64_t(z) * dims[1] + y) * dims[0] + x;
-                            pairs.push_back({key, t});
+                            visitedBits[word] |= bit;
+                            candidateBricks.push_back(key);
                         }
                     }
                 }
             }
-            if (exceededBudget) {
-                break;
-            }
-            std::sort(pairs.begin(), pairs.end(), [](const BrickTriangle& a, const BrickTriangle& b) {
-                return a.brick != b.brick ? a.brick < b.brick : a.triangle < b.triangle;
-            });
-            attempt.stats.triangleBrickPairs += pairs.size();
-
-            std::vector<std::size_t> candidateBegin;
-            for (std::size_t i = 0u; i < pairs.size(); ++i) {
-                if (i == 0u || pairs[i].brick != pairs[i - 1u].brick) {
-                    candidateBegin.push_back(i);
-                }
-            }
-            candidateBegin.push_back(pairs.size());
-            const std::size_t candidateCount = candidateBegin.size() - 1u;
+            std::sort(candidateBricks.begin(), candidateBricks.end());
+            const std::size_t candidateCount = candidateBricks.size();
+            attempt.stats.triangleBrickPairs += candidateCount;
             attempt.stats.candidateBricks += candidateCount;
 
             attempt.record.firstBrick[mip] = assetBrick;
             std::uint32_t stored = 0u;
             std::vector<std::uint8_t> samples(std::min(candidateCount, kCandidateBatch) * kMeshSdfBrickBytesV1);
             std::vector<std::uint8_t> keep(std::min(candidateCount, kCandidateBatch));
+            const double band2 = band * band;
             for (std::size_t batchBegin = 0u; batchBegin < candidateCount && !exceededBudget; batchBegin += kCandidateBatch) {
                 const std::size_t batchCount = std::min(kCandidateBatch, candidateCount - batchBegin);
                 ParallelFor(batchCount, std::max(1u, threads), [&](std::size_t local) {
-                    const std::size_t candidate = batchBegin + local;
-                    const std::uint64_t key = pairs[candidateBegin[candidate]].brick;
+                    const std::uint64_t key = candidateBricks[batchBegin + local];
                     const std::uint32_t bx = std::uint32_t(key % dims[0]);
                     const std::uint32_t by = std::uint32_t((key / dims[0]) % dims[1]);
                     const std::uint32_t bz = std::uint32_t(key / (std::uint64_t(dims[0]) * dims[1]));
-                    const std::size_t first = candidateBegin[candidate];
-                    const std::size_t last = candidateBegin[candidate + 1u];
                     std::uint8_t* out = samples.data() + local * kMeshSdfBrickBytesV1;
                     bool any = false;
                     for (std::uint32_t k = 0u; k < kMeshSdfBrickBrixelsV1; ++k) {
@@ -545,14 +652,7 @@ MeshSdfAssetV1 BuildMeshSdfAssetV1(
                                 const Vec3 p{originD.x + double(bx * kMeshSdfBrickSpanV1 + i) * h,
                                              originD.y + double(by * kMeshSdfBrickSpanV1 + j) * h,
                                              originD.z + double(bz * kMeshSdfBrickSpanV1 + k) * h};
-                                double best = band * band;
-                                for (std::size_t pair = first; pair < last; ++pair) {
-                                    const Triangle& triangle = triangles[pairs[pair].triangle];
-                                    if (PointBoxDistance2(p, triangle.boundsMin, triangle.boundsMax) >= best) {
-                                        continue;
-                                    }
-                                    best = std::min(best, PointTriangleDistance2(p, triangle));
-                                }
+                                const double best = QueryBvhDistance2(bvh, p, band2);
                                 const std::uint8_t value = QuantizeMeshSdfDistanceV1(std::sqrt(best), band);
                                 out[(k * kMeshSdfBrickBrixelsV1 + j) * kMeshSdfBrickBrixelsV1 + i] = value;
                                 any = any || value < 255u;
@@ -569,7 +669,7 @@ MeshSdfAssetV1 BuildMeshSdfAssetV1(
                         exceededBudget = true;
                         break;
                     }
-                    const std::uint64_t key = pairs[candidateBegin[batchBegin + local]].brick;
+                    const std::uint64_t key = candidateBricks[batchBegin + local];
                     MeshSdfBrickV1 brick{};
                     brick.coord[0] = std::uint16_t(key % dims[0]);
                     brick.coord[1] = std::uint16_t((key / dims[0]) % dims[1]);

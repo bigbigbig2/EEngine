@@ -24,9 +24,19 @@ export async function prepareAlphaCoverage() {
     await mkdir(resolve(executable, ".."), { recursive: true });
     const probe = compilerProbe();
     if (!probe.usable) throw new Error(probe.reason);
-    const result = spawnSync(probe.compiler, ["-std=c++17", "-O2", "-ffp-contract=off",
-      ...(process.platform === "win32" ? ["-static"] : []), source, "-o", executable],
-    { encoding: "utf8", windowsHide: true });
+    const msvcTarget =
+      process.platform === "win32" &&
+      /windows-msvc/u.test(spawnSync(probe.compiler, ["-dumpmachine"], { encoding: "utf8", windowsHide: true }).stdout ?? "");
+    const result = spawnSync(probe.compiler, [
+      "-std=c++17", "-O2", "-ffp-contract=off",
+      ...(process.platform === "win32" && !msvcTarget ? ["-static"] : []),
+      source, "-o", executable,
+      ...(process.platform === "win32"
+        ? msvcTarget
+          ? ["-Xlinker", "/defaultlib:shell32.lib"]
+          : ["-lshell32"]
+        : [])
+    ], { encoding: "utf8", windowsHide: true });
     if (result.status !== 0) throw new Error(result.error?.message ?? result.stderr);
     const identity = { sourceHash, binaryHash: contentHash(await readFile(executable)),
       revision: "aeddd65f81d36d8cb7b169b469ef25156666077e", profile: "nvtt-bilinear-coverage-v1" };
