@@ -259,6 +259,10 @@ export {
 export type { SssrMemorySettings } from "./render/reflections/SssrAbi.js";
 export {
   GLOBAL_ILLUMINATION_DEFAULTS,
+  GI_SHORT_RANGE_AO_FAR_START_METERS,
+  GI_SHORT_RANGE_AO_FAR_END_METERS,
+  giEffectiveAoRadiusMeters,
+  giEffectiveSssrSettings,
   globalIlluminationSettings,
   type GlobalIlluminationProfile,
   type GlobalIlluminationSettings,

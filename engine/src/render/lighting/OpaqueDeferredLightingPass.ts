@@ -8,6 +8,8 @@ import {
   NATIVE_LOCAL_CONTACT_SHADOW_BINDING
 } from "../../shaders/native/native_surface.js";
 import {
+  NATIVE_GI_OCT_BINDING,
+  NATIVE_GI_PROBE_GEOM_BINDING,
   opaqueDeferredEnvGiWgsl,
   opaqueDeferredLocalLightWgsl
 } from "../../shaders/opaque_deferred_lighting.js";
@@ -180,7 +182,13 @@ export class OpaqueDeferredLightingPass {
       ...(profile.physicalSun ? [uniform(12), texture(13, "unfilterable-float")] : []),
       { binding: 15, visibility: COMPUTE, sampler: { type: "filtering" } },
       ...(profile.globalIllumination
-        ? [texture(17, "uint"), texture(18, "uint"), texture(19, "unfilterable-float")]
+        ? [
+            texture(17, "uint"),
+            texture(18, "uint"),
+            texture(19, "unfilterable-float"),
+            texture(NATIVE_GI_OCT_BINDING, "float"),
+            read(NATIVE_GI_PROBE_GEOM_BINDING)
+          ]
         : [])
     ];
     const envLayouts = [
@@ -332,6 +340,8 @@ export class OpaqueDeferredLightingPass {
       envG1Wanted.add(17);
       envG1Wanted.add(18);
       envG1Wanted.add(19);
+      envG1Wanted.add(NATIVE_GI_OCT_BINDING);
+      envG1Wanted.add(NATIVE_GI_PROBE_GEOM_BINDING);
     }
     const envG0 = this.bindGroups.create(this.device, {
       layout: compiled.envLayouts[0]!,

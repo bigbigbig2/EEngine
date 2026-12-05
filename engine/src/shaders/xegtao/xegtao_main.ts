@@ -147,7 +147,12 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let uv = (vec2f(pixel) + vec2f(0.5)) * xe.viewport.zw;
   let center = xe_view_position(uv, view_z);
   let view_vec = normalize(-center);
-  let radius = xe.effect.x * xe.effect.z;
+  var effect_radius = xe.effect.x;
+  if (xe.output_control.y > effect_radius) {
+    let far_t = smoothstep(xe.output_control.z, xe.output_control.w, view_z);
+    effect_radius = mix(effect_radius, xe.output_control.y, far_t);
+  }
+  let radius = effect_radius * xe.effect.z;
   let falloff_range = xe.effect.y * radius;
   let falloff_from = radius * (1.0 - xe.effect.y);
   let falloff_mul = -1.0 / falloff_range;

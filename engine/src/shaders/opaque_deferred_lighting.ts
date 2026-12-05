@@ -36,6 +36,10 @@ export const OPAQUE_DEFERRED_SURFACE_VEC4_STRIDE = 3;
 export const OPAQUE_DEFERRED_SURFACE_BINDING = 10;
 /** Local contact shadow texture array binding inside Group 1 (shared with NativeSurface). */
 const DEFERRED_LOCAL_CONTACT_SHADOW_BINDING = 26;
+/** Spatially-filtered GI screen-probe octahedral radiance atlas binding inside Group 1 (deferred Pass 2B only). */
+export const NATIVE_GI_OCT_BINDING = 27;
+/** GI screen-probe geometry storage buffer binding inside Group 1 (deferred Pass 2B only). */
+export const NATIVE_GI_PROBE_GEOM_BINDING = 28;
 
 export const OPAQUE_DEFERRED_FLAG_VALID = 1;
 export const OPAQUE_DEFERRED_FLAG_TRANSLUCENT = 2;
@@ -390,6 +394,119 @@ ${deferredOcclusionFunctionWgsl(profile.ambientOcclusion)}
 ${profile.physicalSun ? "@group(1) @binding(13) var opaque_directional: texture_2d<f32>;" : ""}
 @group(1) @binding(15) var environment_sampler: sampler;
 ${gi ? giDiffuseWgsl : ""}
+${
+  gi
+    ? /* wgsl */ `
+struct DeferredGiProbeGeom {
+  positionDepth: vec4f,
+  normalValid: vec4f,
+}
+
+@group(1) @binding(${NATIVE_GI_OCT_BINDING}) var native_gi_oct: texture_2d<f32>;
+@group(1) @binding(${NATIVE_GI_PROBE_GEOM_BINDING}) var<storage, read> native_gi_probe_geom: array<DeferredGiProbeGeom>;
+
+fn deferred_gi_probe_basis(n: vec3f) -> mat3x3f {
+  let s = select(-1.0, 1.0, n.z >= 0.0);
+  let a = -1.0 / (s + n.z);
+  let b = n.x * n.y * a;
+  let t = vec3f(1.0 + s * n.x * n.x * a, s * b, -s * n.x);
+  let bit = vec3f(b, s + n.y * n.y * a, -n.y);
+  return mat3x3f(t, bit, n);
+}
+
+fn deferred_gi_hemi_oct_encode(v: vec3f) -> vec2f {
+  let vz = max(v.z, 0.0);
+  let p = v.xy / max(abs(v.x) + abs(v.y) + vz, 1e-7);
+  return vec2f(p.x + p.y, p.x - p.y);
+}
+
+/** Modular Lumen Step 3: zero-loop 1-probe IGN-dithered + 1-tap hardware bilinear octahedral
+ * directional specular lookup in the probe's Duff 2017 tangent frame (1 buffer load + 1 filtered
+ * textureSampleLevel total; falls back seamlessly to SH-L1 on silhouette edges or r >= 0.68). */
+fn deferred_gi_eval_specular(
+  gi_probe: NativeGiProbe,
+  pixel: vec2u,
+  dims: vec2u,
+  world_pos: vec3f,
+  view_depth: f32,
+  geometry_normal: vec3f,
+  reflection_dir: vec3f,
+  roughness: f32
+) -> vec3f {
+  let sh_spec = native_gi_eval_sh_l1(gi_probe, reflection_dir);
+  let oct_blend = 1.0 - smoothstep(0.40, 0.68, roughness);
+  if (oct_blend <= 1e-3) {
+    return sh_spec;
+  }
+  let probe_dims = (dims + vec2u(15u)) / 16u;
+  let oct_dims = textureDimensions(native_gi_oct, 0);
+  let probe_count = probe_dims.x * probe_dims.y;
+  if (
+    oct_dims.x <= 1u ||
+    probe_dims.x == 0u ||
+    probe_dims.y == 0u ||
+    oct_dims.x < probe_dims.x * 4u ||
+    arrayLength(&native_gi_probe_geom) < probe_count
+  ) {
+    return sh_spec;
+  }
+
+  let oct_size_f = f32(oct_dims.x / probe_dims.x);
+  let p_grid = (vec2f(pixel) - vec2f(8.0)) * (1.0 / 16.0);
+  let ign = fract(52.9829189 * fract(dot(vec2f(pixel) + vec2f(f32(shading_view.frame_index & 63u) * 5.588238), vec2f(0.06711056, 0.00583715))));
+  let jitter = vec2f(ign, fract(ign * 1.6180339));
+  let at = clamp(vec2i(floor(p_grid + jitter)), vec2i(0), vec2i(probe_dims) - vec2i(1));
+
+  let geom = native_gi_probe_geom[u32(at.y) * probe_dims.x + u32(at.x)];
+  if (geom.normalValid.w <= 0.5) {
+    return sh_spec;
+  }
+  let p_n = geom.normalValid.xyz;
+  let n_dot = dot(p_n, geometry_normal);
+  let rel_d = abs(geom.positionDepth.w - view_depth) / max(view_depth, 0.1);
+  let plane_d = abs(dot(world_pos - geom.positionDepth.xyz, geometry_normal));
+  if (n_dot < 0.65 || rel_d > 0.12 || plane_d > max(0.15, view_depth * 0.03)) {
+    return sh_spec;
+  }
+
+  let basis = deferred_gi_probe_basis(p_n);
+  let local_raw = vec3f(
+    dot(reflection_dir, basis[0]),
+    dot(reflection_dir, basis[1]),
+    max(dot(reflection_dir, p_n), 0.05)
+  );
+  let local_len2 = dot(local_raw, local_raw);
+  if (!(local_len2 > 1e-8)) {
+    return sh_spec;
+  }
+  let local_dir = local_raw * inverseSqrt(local_len2);
+  let oct_uv = deferred_gi_hemi_oct_encode(local_dir) * 0.5 + vec2f(0.5);
+  let cell_px = clamp(oct_uv * oct_size_f, vec2f(0.5), vec2f(oct_size_f - 0.5));
+  let atlas_uv = (vec2f(at) * oct_size_f + cell_px) / vec2f(oct_dims);
+  let oct_val = textureSampleLevel(native_gi_oct, environment_sampler, atlas_uv, 0.0);
+  if (oct_val.a < 0.0) {
+    return sh_spec;
+  }
+  let oct_rad = clamp(max(oct_val.rgb, vec3f(0.0)) * (1.0 / 1024.0), vec3f(0.0), vec3f(65000.0));
+  if (!all(oct_rad == oct_rad)) {
+    return sh_spec;
+  }
+  // Anchor single-frame spatially-filtered oct radiance to the temporally-converged,
+  // Brixelizer-stabilized SH-L1 energy envelope so 4-SPP dark-corridor spikes never flash
+  // 16x16 probe squares while preserving crisp directional specular contrast (0..2.2x).
+  let sh_lum = dot(max(sh_spec, vec3f(0.0)), vec3f(0.2126, 0.7152, 0.0722));
+  let oct_lum = dot(oct_rad, vec3f(0.2126, 0.7152, 0.0722));
+  let env_cap = max(sh_lum * 2.2, 1.0e-5);
+  var stable_oct = oct_rad;
+  if (oct_lum > env_cap) {
+    stable_oct *= env_cap / max(oct_lum, 1.0e-8);
+  }
+  let conv_w = smoothstep(0.35, 0.80, saturate(gi_probe.visibility.a));
+  return mix(sh_spec, stable_oct, oct_blend * conv_w);
+}
+`
+    : ""
+}
 
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) id: vec3u) {
@@ -503,7 +620,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       if (gi_probe.valid <= 0.0) {
         radiance = mix(environment_radiance * gi_spec_vis, environment_radiance, gi_far_fade);
       } else if (base_spec_occ < 0.999) {
-        let local_spec = native_gi_eval_sh_l1(gi_probe, reflection);
+        let local_spec = deferred_gi_eval_specular(
+          gi_probe, pixel, dims, position, view_depth, geometry_normal, reflection, material.roughness
+        );
         radiance = mix(mix(local_spec, environment_radiance, base_spec_occ), environment_radiance, gi_far_fade);
       }
     }`

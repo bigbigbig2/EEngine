@@ -1,6 +1,13 @@
+import type { ScreenSpaceReflectionsSettings } from "../reflections/ScreenSpaceReflectionsSettings.js";
+
 /** Public GI settings (scheme S). `performance` is the default and the only
  * profile measured for production; `quality` exists for comparison only. */
 export type GlobalIlluminationProfile = "performance" | "quality";
+
+/** Distance band (metres) where GI-coupled Short-Range AO smoothly widens back to the
+ * user's full XeGTAO radius, aligned with NativeSurface `gi_far_fade = smoothstep(26, 31, z)`. */
+export const GI_SHORT_RANGE_AO_FAR_START_METERS = 24;
+export const GI_SHORT_RANGE_AO_FAR_END_METERS = 31;
 
 export interface GlobalIlluminationSettings {
   readonly enabled: boolean;
@@ -8,16 +15,25 @@ export interface GlobalIlluminationSettings {
   /** 0..1 weight of screen AO (XeGTAO, multi-bounce) applied on top of GI
    * diffuse, restoring contact occlusion finer than the GI voxels / probe
    * spacing (cf. Lumen short-range AO). 0 = GI diffuse uses no screen AO.
-   * Screen AO already overlaps GI's own occlusion beyond ~a voxel, so full
-   * weight with a large AO radius double-darkens; a radius near the voxel
-   * scale is the aligned configuration. Shading-only: never rebuilds GI. */
+   * Shading-only: never rebuilds GI. */
   readonly contactOcclusion: number;
+  /** Near-field XeGTAO radius ceiling (metres) while GI is active, narrowing
+   * screen AO to sub-probe/sub-voxel micro-crevices (0.35 m default) so GI
+   * owns mid/far occlusion without double-darkening corners. Beyond 24..31 m
+   * XeGTAO smoothly widens back to the user's full radius. 0 disables narrowing. */
+  readonly shortRangeAoRadiusMeters: number;
+  /** Active SSSR perceptual roughness ceiling while GI is active (0.35 default).
+   * Surfaces rougher than this skip noisy redundant SSSR screen tracing and
+   * transition smoothly into GI octahedral/SH-L1 specular. 0 disables capping. */
+  readonly sssrMaxRoughness: number;
 }
 
 export const GLOBAL_ILLUMINATION_DEFAULTS: GlobalIlluminationSettings = Object.freeze({
   enabled: false,
   profile: "performance",
-  contactOcclusion: 0.5
+  contactOcclusion: 0.75,
+  shortRangeAoRadiusMeters: 0.35,
+  sssrMaxRoughness: 0.35
 });
 
 export function globalIlluminationSettings(
@@ -44,5 +60,60 @@ export function globalIlluminationSettings(
   ) {
     throw new RangeError("globalIllumination.contactOcclusion must be within [0, 1]");
   }
+  if (
+    typeof value.shortRangeAoRadiusMeters !== "number" ||
+    !Number.isFinite(value.shortRangeAoRadiusMeters) ||
+    value.shortRangeAoRadiusMeters < 0
+  ) {
+    throw new RangeError("globalIllumination.shortRangeAoRadiusMeters must be finite >= 0");
+  }
+  if (
+    typeof value.sssrMaxRoughness !== "number" ||
+    !Number.isFinite(value.sssrMaxRoughness) ||
+    value.sssrMaxRoughness < 0 ||
+    value.sssrMaxRoughness > 1
+  ) {
+    throw new RangeError("globalIllumination.sssrMaxRoughness must be within [0, 1]");
+  }
   return Object.freeze(value);
+}
+
+/** Computes effective near/far XeGTAO radii (metres) under active GI Short-Range AO coupling. */
+export function giEffectiveAoRadiusMeters(
+  userRadiusMeters: number,
+  giActive: boolean,
+  gi: GlobalIlluminationSettings
+): { readonly radiusMeters: number; readonly farRadiusMeters: number } {
+  if (
+    !giActive ||
+    gi.shortRangeAoRadiusMeters <= 0 ||
+    userRadiusMeters <= gi.shortRangeAoRadiusMeters
+  ) {
+    return { radiusMeters: userRadiusMeters, farRadiusMeters: 0 };
+  }
+  return {
+    radiusMeters: gi.shortRangeAoRadiusMeters,
+    farRadiusMeters: userRadiusMeters
+  };
+}
+
+/** Caps SSSR perceptual roughness ceiling when GI is active so rough surfaces route directly
+ * to GI directional specular without wasting SSSR tiles/rays. Returns `sssr` unchanged when idle. */
+export function giEffectiveSssrSettings(
+  sssr: Readonly<ScreenSpaceReflectionsSettings>,
+  giActive: boolean,
+  gi: GlobalIlluminationSettings
+): Readonly<ScreenSpaceReflectionsSettings> {
+  if (
+    !giActive ||
+    !sssr.enabled ||
+    gi.sssrMaxRoughness <= 0 ||
+    sssr.maxRoughness <= gi.sssrMaxRoughness
+  ) {
+    return sssr;
+  }
+  return Object.freeze({
+    ...sssr,
+    maxRoughness: gi.sssrMaxRoughness
+  });
 }

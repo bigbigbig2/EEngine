@@ -111,6 +111,41 @@ export async function runGiG4aRoughSpecularGpu() {
     await device.queue.onSubmittedWorkDone();
     const settled = renderer.globalIlluminationEvidence(scene);
 
+    // Sample rendered pixels across the 3 metallic roughness strips (all facing the off-screen
+    // sunlit red wall behind the camera under a blue sky):
+    //   - Left strip  (x ~ 22%): r = 0.08 (Step 2 glossy World SDF + WRC off-screen fallback)
+    //   - Center strip(x ~ 50%): r = 0.42 (Step 3 probe octahedral directional rough specular)
+    //   - Right strip (x ~ 78%): r = 0.78 (Step 3 probe SH-L1 rough specular)
+    const sampleCanvas = new OffscreenCanvas(WIDTH, HEIGHT);
+    const sampleCtx = sampleCanvas.getContext("2d");
+    sampleCtx.drawImage(canvas, 0, 0);
+    const imgData = sampleCtx.getImageData(0, 0, WIDTH, HEIGHT).data;
+    const meanStripRgb = (x0Frac, x1Frac) => {
+      const x0 = Math.floor(WIDTH * x0Frac);
+      const x1 = Math.floor(WIDTH * x1Frac);
+      const y0 = Math.floor(HEIGHT * 0.35);
+      const y1 = Math.floor(HEIGHT * 0.65);
+      let r = 0;
+      let g = 0;
+      let b = 0;
+      let n = 0;
+      for (let y = y0; y < y1; y++) {
+        for (let x = x0; x < x1; x++) {
+          const idx = (y * WIDTH + x) * 4;
+          r += imgData[idx];
+          g += imgData[idx + 1];
+          b += imgData[idx + 2];
+          n++;
+        }
+      }
+      return n > 0 ? [+(r / n).toFixed(2), +(g / n).toFixed(2), +(b / n).toFixed(2)] : [0, 0, 0];
+    };
+    const stripRgb = {
+      glossy008: meanStripRgb(0.16, 0.28),
+      midRough042: meanStripRgb(0.44, 0.56),
+      rough078: meanStripRgb(0.72, 0.84),
+    };
+
     // Toggle GI off -> on and verify G4a + GI recover cleanly without black/error
     renderer.setGlobalIlluminationSettings({ enabled: false, profile: "performance", contactOcclusion: 0 });
     for (let i = 0; i < 6; i++) await stepFrame();
@@ -140,6 +175,7 @@ export async function runGiG4aRoughSpecularGpu() {
       metrics: {
         settledRoughSpec: settled.roughSpecular,
         afterToggleRoughSpec: afterToggle?.roughSpecular ?? null,
+        stripRgb,
         errors,
       },
     };

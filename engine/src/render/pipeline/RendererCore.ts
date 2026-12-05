@@ -4,7 +4,12 @@ import { lowerZeroGeometryEnvironment } from "../program/ZeroGeometryEnvironment
 import { AO_PROFILES, ambientOcclusionConsumer } from "../ao/AmbientOcclusionSettings.js";
 import { RendererDevToolsPort } from "../../devtools/RendererDevToolsPort.js";
 import { GiRenderer, type GiRendererFrame } from "../gi/GiRenderer.js";
-import { globalIlluminationSettings, type GlobalIlluminationSettings } from "../gi/GlobalIlluminationSettings.js";
+import {
+  giEffectiveAoRadiusMeters,
+  giEffectiveSssrSettings,
+  globalIlluminationSettings,
+  type GlobalIlluminationSettings
+} from "../gi/GlobalIlluminationSettings.js";
 import { resolveExposureSettings, type ExposureSettings } from "../temporal/ExposureSettings.js";
 import { NearestDepthPyramid, prepareNearestDepthPipelines } from "../depth/NearestDepthPyramid.js";
 import { SssrRuntime } from "../reflections/SssrRuntime.js";
@@ -4034,13 +4039,6 @@ export class Renderer {
     const cameraCut = state.resetPending || state.worldBaseline !== world.motionRevision;
     const ambientOcclusion = bootstrapShading ? { ...this._ambientOcclusionSettings, enabled: false } : this._ambientOcclusionSettings;
     const ambientOcclusionKey = !bootstrapShading && runtime.nativeMaterials!.hasOpaqueLit ? this._ambientOcclusionKey : null;
-    const ambientOcclusionChanged = ambientOcclusionKey !== state.aoKey;
-    const reflectionColorKey = reflectionEnabled
-      ? JSON.stringify([
-          screenSpaceReflectionsHistoryKey(reflectionSettings),
-          Math.fround(reflectionSettings.strength)
-        ])
-      : null;
     let cameraChanged = false;
     let localLightWork: LocalLightWorkFrame | null = null;
     batch.aborts.push((cause) => {
@@ -4098,11 +4096,6 @@ export class Renderer {
       if (state.environmentSourceKey !== environmentSourceKey) {
         state.invalidate();
         state.reflection?.invalidate();
-      }
-      if (ambientOcclusionKey !== state.aoKey || reflectionColorKey !== state.reflectionColorKey) {
-        state.temporal.histories.invalidateNames(["color"], "explicit");
-        state.nativeTaa.invalidate();
-        state.fsr3.invalidate();
       }
       if (bootstrapShading !== state.bootstrapShading) {
         state.temporal.histories.invalidateNames(["color"], "explicit");
@@ -4319,6 +4312,43 @@ export class Renderer {
           // Prepared transactions join this frame's submit and run their pre-finish work after GI.
           trailingTransactions: this._frameCoordinator.hasPendingTransactions
         });
+      }
+      const giCouplingActive = giFrame !== null && giFrame.active;
+      const aoRadiusCoupling = giEffectiveAoRadiusMeters(
+        ambientOcclusion.radiusMeters,
+        giCouplingActive,
+        giSettings
+      );
+      const effectiveAmbientOcclusion =
+        aoRadiusCoupling.farRadiusMeters > 0
+          ? Object.freeze({ ...ambientOcclusion, radiusMeters: aoRadiusCoupling.radiusMeters })
+          : ambientOcclusion;
+      const effectiveAmbientOcclusionKey =
+        ambientOcclusionKey === null
+          ? null
+          : aoRadiusCoupling.farRadiusMeters > 0
+            ? JSON.stringify([
+                ambientOcclusionKey,
+                Math.fround(aoRadiusCoupling.radiusMeters / ambientOcclusion.metersPerWorldUnit),
+                Math.fround(aoRadiusCoupling.farRadiusMeters / ambientOcclusion.metersPerWorldUnit)
+              ])
+            : ambientOcclusionKey;
+      const effectiveAmbientOcclusionChanged = effectiveAmbientOcclusionKey !== state.aoKey;
+      const effectiveReflectionSettings = giEffectiveSssrSettings(
+        reflectionSettings,
+        giCouplingActive,
+        giSettings
+      );
+      const effectiveReflectionColorKey = reflectionEnabled
+        ? JSON.stringify([
+            screenSpaceReflectionsHistoryKey(effectiveReflectionSettings),
+            Math.fround(effectiveReflectionSettings.strength)
+          ])
+        : null;
+      if (effectiveAmbientOcclusionChanged || effectiveReflectionColorKey !== state.reflectionColorKey) {
+        state.temporal.histories.invalidateNames(["color"], "explicit");
+        state.nativeTaa.invalidate();
+        state.fsr3.invalidate();
       }
       const nearestDepthConsumers = giFrame !== null || isSssrProfile(reflectionProfile);
       if (nearestDepthConsumers) {
@@ -4583,13 +4613,13 @@ export class Renderer {
             ? "inline-taa"
             : "classification"
       );
-      const scalarAo = ambientOcclusionKey !== null && !AO_PROFILES[ambientOcclusion.mode].directional;
+      const scalarAo = effectiveAmbientOcclusionKey !== null && !AO_PROFILES[effectiveAmbientOcclusion.mode].directional;
       if (scalarAo) {
         state.ao.prepare(
           command,
           width,
           height,
-          ambientOcclusionChanged || cameraCut || cameraChanged || !state.seed.frame.previousValid,
+          effectiveAmbientOcclusionChanged || cameraCut || cameraChanged || !state.seed.frame.previousValid,
           state.seed.previousCamera.inverseProjection,
           state.seed.previousCamera.inverseView
         );
@@ -4953,14 +4983,15 @@ export class Renderer {
         gi: giFrame,
         nearestDepth: nearestDepthConsumers ? state.nearestDepth : null,
         virtualTextures,
-        ambientOcclusion,
-        screenSpaceReflections: reflectionSettings,
+        ambientOcclusion: effectiveAmbientOcclusion,
+        ambientOcclusionFarRadiusMeters: aoRadiusCoupling.farRadiusMeters,
+        screenSpaceReflections: effectiveReflectionSettings,
         reflections: state.reflection,
         reflectionReset:
           cameraCut ||
           cameraChanged ||
           !state.seed.frame.previousValid ||
-          (reflectionEnabled && ambientOcclusionChanged),
+          (reflectionEnabled && effectiveAmbientOcclusionChanged),
         reflectionDebugLobe: this._reflectionDebugLobe,
         deviceEpoch: this.deviceEpoch,
         frameIndex,
@@ -5192,8 +5223,8 @@ export class Renderer {
           : null;
       batch.commits.push((fence) => {
         state.resetPending = false;
-        state.aoKey = ambientOcclusionKey;
-        state.reflectionColorKey = reflectionColorKey;
+        state.aoKey = effectiveAmbientOcclusionKey;
+        state.reflectionColorKey = effectiveReflectionColorKey;
         state.bootstrapShading = bootstrapShading;
         if (firstWorldView && bootstrapShading) this.startFullSurfaceUpgrade(scene, runtime);
         const sourceAttachment = this.releaseAttachments.get(scene);
