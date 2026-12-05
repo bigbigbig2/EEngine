@@ -21,6 +21,7 @@ import {
   type WeatherPanelController
 } from "./weather-controls.ts";
 import type { PanelDirectory } from "./panel-layout.ts";
+import { buildScenePresetExport, formatPresetFilename } from "./panel-preset-export.ts";
 import { downloadJson, photograph } from "./showcase-ui.ts";
 import { PhysicalSkyControls } from "./physical-sky-controls.ts";
 import { panelFrameControl, connectPanelFrameControl } from "./panel-frame-control.ts";
@@ -154,9 +155,10 @@ export function mountLibraryPanel(options: LibraryPanelOptions): void {
     scene: options.nativeBaseline ? undefined : options.scene
   });
 
+  let weatherCtrl: WeatherPanelController | undefined;
   if (options.weather) {
     const wCfg = typeof options.weather === "object" ? options.weather : {};
-    const wCtrl = mountWeatherControls({
+    weatherCtrl = mountWeatherControls({
       panel,
       renderer,
       scene: options.scene,
@@ -167,10 +169,10 @@ export function mountLibraryPanel(options: LibraryPanelOptions): void {
       baseFogOverrides: wCfg.baseFogOverrides,
       hidePresetDropdown: singlePreset
     });
-    wCfg.onControllerReady?.(wCtrl);
+    wCfg.onControllerReady?.(weatherCtrl);
   }
 
-  const hasFullPostProcess = Boolean(options.postProcess);
+  const hasFullPostProcess = !options.nativeBaseline && Boolean(options.scene());
   const output = panel.group("后处理", "输出与重建", !hasFullPostProcess);
   const exposure = panel.group("后处理", "曝光与测光", false);
 
@@ -327,6 +329,7 @@ export function mountLibraryPanel(options: LibraryPanelOptions): void {
     fsr: initialRenderer.fsr3_enabled,
     jitter: initialRenderer.temporal_jitter_enabled,
     bloom: initialRenderer.bloom_enabled,
+    autoExposure: initialRenderer.autoExposureEnabled,
     exposure: initialRenderer.fixedExposure,
     exposureSettings: { ...initialRenderer.exposureSettings }
   };
@@ -336,120 +339,165 @@ export function mountLibraryPanel(options: LibraryPanelOptions): void {
     if (ui?.has(key))
       ui.connect(key, {
         read: () => renderer()?.fixedExposure ?? outputPreset.exposure,
-        write: (value) => renderer()?.setFixedExposure(Number(value))
+        write: (value) => {
+          const r = renderer();
+          if (!r) return;
+          if (r.autoExposureEnabled) r.setAutoExposure(false, Number(value));
+          else r.setFixedExposure(Number(value));
+        }
       });
 
-  // ── 后处理 → 曝光与测光 ──
-  const isAutoExposure = initialRenderer.autoExposureEnabled;
-  exposure.setBadge?.(isAutoExposure ? "自动" : "固定", isAutoExposure ? "auto" : "info");
+  // ── 后处理 → 曝光与测光（支持零重载运行时热切换自动 / 固定曝光） ──
+  const isAutoExposureNow = () => renderer()?.autoExposureEnabled ?? true;
+  const syncExposureBadge = () => {
+    const r = renderer();
+    if (!r) return;
+    if (r.autoExposureEnabled) {
+      exposure.setBadge?.("自动", "auto");
+    } else {
+      exposure.setBadge?.(`固定 ×${r.fixedExposure.toFixed(2)}`, "info");
+    }
+  };
+  syncExposureBadge();
+  panel.onRefresh(syncExposureBadge, { folder: postDir });
 
-  if (isAutoExposure) {
-    panel.note(exposure, "当前模式：GPU 自动曝光（Renderer 创建期固定；下方测光策略支持零开销实时调节）。");
-    panel.bind(exposure, {
-      label: "目标中灰 KeyValue",
-      read: () => renderer()?.exposureSettings.keyValue ?? 0.18,
-      write: (v) => {
-        renderer()?.setExposureSettings({ keyValue: v });
-      },
-      options: { min: 0.04, max: 0.5, step: 0.01 }
-    });
-    panel.bind(exposure, {
-      label: "亮部适应速度 (speedUp)",
-      read: () => renderer()?.exposureSettings.speedUp ?? 3,
-      write: (v) => {
-        renderer()?.setExposureSettings({ speedUp: v });
-      },
-      options: { min: 0.1, max: 16, step: 0.2 }
-    });
-    panel.bind(exposure, {
-      label: "暗部适应速度 (speedDown)",
-      read: () => renderer()?.exposureSettings.speedDown ?? 1,
-      write: (v) => {
-        renderer()?.setExposureSettings({ speedDown: v });
-      },
-      options: { min: 0.1, max: 16, step: 0.2 }
-    });
-    panel.bind(exposure, {
-      label: "中央加权测光",
-      read: () => renderer()?.exposureSettings.meteringCenterWeight ?? 0,
-      write: (v) => {
-        renderer()?.setExposureSettings({ meteringCenterWeight: v });
-      },
-      options: { min: 0, max: 1, step: 0.05 }
-    });
+  panel.bind(exposure, {
+    label: "启用 GPU 自动曝光",
+    read: () => isAutoExposureNow(),
+    write: (value) => {
+      renderer()?.setAutoExposure(value);
+      syncExposureBadge();
+      panel.invalidate();
+    }
+  });
 
-    const aeAdv = panel.folder("测光分位与高光保护", false, exposure);
-    panel.bind(aeAdv, {
-      label: "暗部分位点 (low)",
-      read: () => renderer()?.exposureSettings.lowPercentile ?? 0.6,
-      write: (v) => {
-        renderer()?.setExposureSettings({ lowPercentile: v });
-      },
-      options: { min: 0.05, max: 0.9, step: 0.02 }
-    });
-    panel.bind(aeAdv, {
-      label: "亮部分位点 (high)",
-      read: () => renderer()?.exposureSettings.highPercentile ?? 0.95,
-      write: (v) => {
-        renderer()?.setExposureSettings({ highPercentile: v });
-      },
-      options: { min: 0.5, max: 0.99, step: 0.01 }
-    });
-    panel.bind(aeAdv, {
-      label: "高光保护分位点",
-      read: () => renderer()?.exposureSettings.highlightPercentile ?? 0.98,
-      write: (v) => {
-        renderer()?.setExposureSettings({ highlightPercentile: v });
-      },
-      options: { min: 0.8, max: 1.0, step: 0.005 }
-    });
-    panel.bind(aeAdv, {
-      label: "高光保护裕度 (stops)",
-      read: () => renderer()?.exposureSettings.highlightHeadroom ?? 2,
-      write: (v) => {
-        renderer()?.setExposureSettings({ highlightHeadroom: v });
-      },
-      options: { min: 0, max: 8, step: 0.25 }
-    });
-    panel.bind(aeAdv, {
-      label: "高光统计带宽",
-      read: () => renderer()?.exposureSettings.highlightBand ?? 0,
-      write: (v) => {
-        renderer()?.setExposureSettings({ highlightBand: v });
-      },
-      options: { min: 0, max: 0.25, step: 0.01 }
-    });
-    panel.bind(aeAdv, {
-      label: "最低适应亮度 (EV)",
-      read: () => renderer()?.exposureSettings.minAdaptedLogLuminance ?? -12,
-      write: (v) => {
-        renderer()?.setExposureSettings({ minAdaptedLogLuminance: v });
-      },
-      options: { min: -12, max: 6, step: 0.5 }
-    });
-    panel.bind(aeAdv, {
-      label: "最高适应亮度 (EV)",
-      read: () => renderer()?.exposureSettings.maxAdaptedLogLuminance ?? 16,
-      write: (v) => {
-        renderer()?.setExposureSettings({ maxAdaptedLogLuminance: v });
-      },
-      options: { min: -2, max: 16, step: 0.5 }
-    });
+  panel.bind(exposure, {
+    label: "固定曝光倍率",
+    read: () => renderer()?.fixedExposure ?? 1,
+    write: (value) => {
+      edit(ui?.has("exposure") ? "exposure" : "fixed-exposure", value, () => {
+        const r = renderer();
+        if (!r) return;
+        if (r.autoExposureEnabled) r.setAutoExposure(false, value);
+        else r.setFixedExposure(value);
+      });
+      syncExposureBadge();
+    },
+    disabled: () => isAutoExposureNow(),
+    options: { min: 0.05, max: 16, step: 0.05 }
+  });
 
-    panel.action(exposure, "重置自动曝光适应", () => {
+  const aeDisabled = () => !isAutoExposureNow();
+  panel.bind(exposure, {
+    label: "目标中灰 KeyValue",
+    read: () => renderer()?.exposureSettings.keyValue ?? 0.18,
+    write: (v) => {
+      renderer()?.setExposureSettings({ keyValue: v });
+    },
+    disabled: aeDisabled,
+    options: { min: 0.04, max: 0.5, step: 0.01 }
+  });
+  panel.bind(exposure, {
+    label: "亮部适应速度 (speedUp)",
+    read: () => renderer()?.exposureSettings.speedUp ?? 3,
+    write: (v) => {
+      renderer()?.setExposureSettings({ speedUp: v });
+    },
+    disabled: aeDisabled,
+    options: { min: 0.1, max: 16, step: 0.2 }
+  });
+  panel.bind(exposure, {
+    label: "暗部适应速度 (speedDown)",
+    read: () => renderer()?.exposureSettings.speedDown ?? 1,
+    write: (v) => {
+      renderer()?.setExposureSettings({ speedDown: v });
+    },
+    disabled: aeDisabled,
+    options: { min: 0.1, max: 16, step: 0.2 }
+  });
+  panel.bind(exposure, {
+    label: "中央加权测光",
+    read: () => renderer()?.exposureSettings.meteringCenterWeight ?? 0,
+    write: (v) => {
+      renderer()?.setExposureSettings({ meteringCenterWeight: v });
+    },
+    disabled: aeDisabled,
+    options: { min: 0, max: 1, step: 0.05 }
+  });
+
+  const aeAdv = panel.folder("测光分位与高光保护", false, exposure);
+  panel.bind(aeAdv, {
+    label: "暗部分位点 (low)",
+    read: () => renderer()?.exposureSettings.lowPercentile ?? 0.6,
+    write: (v) => {
+      renderer()?.setExposureSettings({ lowPercentile: v });
+    },
+    disabled: aeDisabled,
+    options: { min: 0.05, max: 0.9, step: 0.02 }
+  });
+  panel.bind(aeAdv, {
+    label: "亮部分位点 (high)",
+    read: () => renderer()?.exposureSettings.highPercentile ?? 0.95,
+    write: (v) => {
+      renderer()?.setExposureSettings({ highPercentile: v });
+    },
+    disabled: aeDisabled,
+    options: { min: 0.5, max: 0.99, step: 0.01 }
+  });
+  panel.bind(aeAdv, {
+    label: "高光保护分位点",
+    read: () => renderer()?.exposureSettings.highlightPercentile ?? 0.98,
+    write: (v) => {
+      renderer()?.setExposureSettings({ highlightPercentile: v });
+    },
+    disabled: aeDisabled,
+    options: { min: 0.8, max: 1.0, step: 0.005 }
+  });
+  panel.bind(aeAdv, {
+    label: "高光保护裕度 (stops)",
+    read: () => renderer()?.exposureSettings.highlightHeadroom ?? 2,
+    write: (v) => {
+      renderer()?.setExposureSettings({ highlightHeadroom: v });
+    },
+    disabled: aeDisabled,
+    options: { min: 0, max: 8, step: 0.25 }
+  });
+  panel.bind(aeAdv, {
+    label: "高光统计带宽",
+    read: () => renderer()?.exposureSettings.highlightBand ?? 0,
+    write: (v) => {
+      renderer()?.setExposureSettings({ highlightBand: v });
+    },
+    disabled: aeDisabled,
+    options: { min: 0, max: 0.25, step: 0.01 }
+  });
+  panel.bind(aeAdv, {
+    label: "最低适应亮度 (EV)",
+    read: () => renderer()?.exposureSettings.minAdaptedLogLuminance ?? -12,
+    write: (v) => {
+      renderer()?.setExposureSettings({ minAdaptedLogLuminance: v });
+    },
+    disabled: aeDisabled,
+    options: { min: -12, max: 6, step: 0.5 }
+  });
+  panel.bind(aeAdv, {
+    label: "最高适应亮度 (EV)",
+    read: () => renderer()?.exposureSettings.maxAdaptedLogLuminance ?? 16,
+    write: (v) => {
+      renderer()?.setExposureSettings({ maxAdaptedLogLuminance: v });
+    },
+    disabled: aeDisabled,
+    options: { min: -2, max: 16, step: 0.5 }
+  });
+
+  panel.action(
+    exposure,
+    "重置自动曝光适应",
+    () => {
       renderer()?.resetExposure();
-    });
-  } else {
-    panel.bind(exposure, {
-      label: "固定曝光倍率",
-      read: () => renderer()?.fixedExposure ?? 1,
-      write: (value) =>
-        edit(ui?.has("exposure") ? "exposure" : "fixed-exposure", value, () =>
-          renderer()?.setFixedExposure(value)
-        ),
-      options: { min: 0.05, max: 16, step: 0.05 }
-    });
-  }
+    },
+    aeDisabled
+  );
 
   let presentationEv = ui?.has("display-exposure") ? ui.number("display-exposure") : 0;
   const startupEv = presentationEv;
@@ -492,14 +540,14 @@ export function mountLibraryPanel(options: LibraryPanelOptions): void {
         renderer()!.bloom_enabled = outputPreset.bloom;
       });
     }
-    if (isAutoExposure) {
+    renderer()?.setAutoExposure(outputPreset.autoExposure, outputPreset.exposure);
+    if (outputPreset.autoExposure) {
       renderer()?.setExposureSettings(outputPreset.exposureSettings);
       renderer()?.resetExposure();
-    } else {
-      edit(ui?.has("exposure") ? "exposure" : "fixed-exposure", outputPreset.exposure, () =>
-        renderer()?.setFixedExposure(outputPreset.exposure)
-      );
+    } else if (ui?.has("exposure") || ui?.has("fixed-exposure")) {
+      ui.set(ui.has("exposure") ? "exposure" : "fixed-exposure", outputPreset.exposure);
     }
+    syncExposureBadge();
     if (!hasFullPostProcess) {
       edit("display-exposure", startupEv, () => renderer()?.setPresentationExposure(2 ** startupEv));
       presentationEv = startupEv;
@@ -719,23 +767,35 @@ export function mountLibraryPanel(options: LibraryPanelOptions): void {
     );
   }
 
+  // ── 全量预设导出（左下角常驻导出栏 + 诊断折叠栏共用同一真源） ──
+  const createPresetExport = () => {
+    const now = new Date();
+    const payload = buildScenePresetExport({
+      example: options.id,
+      title: document.title || options.id,
+      url: `${location.pathname}${location.search}`,
+      now,
+      camera,
+      controls: options.controls(),
+      renderer: renderer(),
+      scene: options.scene(),
+      toneMapping: hasFullPostProcess ? options.scene()?.postProcess.colorGrading.toneMapping : tone,
+      presentationExposureEv: hasFullPostProcess
+        ? options.scene()?.postProcess.colorGrading.exposureOffsetEv
+        : presentationEv,
+      weatherOverrides: weatherCtrl?.snapshotOverrides(),
+      uiControls: ui?.snapshot(),
+      panelSnapshot: panel.snapshotSettings()
+    });
+    return { filename: formatPresetFilename(options.id, now), payload };
+  };
+  panel.setPresetExporter(createPresetExport);
+
   // ── 诊断 → 帧控与生命周期 ──
-  panel.action(resources, "导出参数 JSON", () =>
-    downloadJson(
-      {
-        example: options.id,
-        controls: ui?.snapshot(),
-        vsm: renderer()?.vsmSettings,
-        ao: renderer()?.ambientOcclusionSettings,
-        sssr: renderer()?.screenSpaceReflectionsSettings,
-        gi: renderer()?.globalIlluminationSettings,
-        exposure: renderer()?.exposureSettings,
-        postProcess: options.scene()?.postProcess.snapshot,
-        contactShadows: options.scene()?.contactShadows
-      },
-      `${options.id}-settings.json`
-    )
-  );
+  panel.action(resources, "导出参数 JSON", () => {
+    const { filename, payload } = createPresetExport();
+    downloadJson(payload, filename);
+  });
   panel.action(resources, "导出诊断 JSON", () =>
     downloadJson(
       options.report?.() ?? {
@@ -836,6 +896,7 @@ export function mountLibraryPanel(options: LibraryPanelOptions): void {
       )
     );
   }
+  panel.captureBaseline();
   panel.invalidate();
 }
 

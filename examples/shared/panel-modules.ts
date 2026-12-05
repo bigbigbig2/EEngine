@@ -183,6 +183,13 @@ const sharedKeys = new Set([
   "exposure",
   "fixed-exposure",
   "display-exposure",
+  "apply-exposure",
+  "read-exposure",
+  "reset-exposure",
+  "export",
+  "profile",
+  "gi-compare-direct",
+  "gi-compare-final",
   "hzb",
   "sse",
   "sun-azimuth",
@@ -196,7 +203,12 @@ const sharedKeys = new Set([
 ]);
 
 export function isSharedModuleField(key: string): boolean {
-  return sharedKeys.has(key) || key.startsWith("view-") || key.startsWith("ao-view-");
+  return (
+    sharedKeys.has(key) ||
+    key.startsWith("view-") ||
+    key.startsWith("ao-view-") ||
+    key.startsWith("exposure-")
+  );
 }
 
 function defaultFieldValue(property: string): ControlValue {

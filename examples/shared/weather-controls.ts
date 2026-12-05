@@ -56,6 +56,7 @@ export interface WeatherPanelController {
         streakLength: number;
         surfaceWeatherEnabled: boolean;
         lightningEnabled: boolean;
+        lightningFrequency: number;
         exposureHoldEnabled: boolean;
         cloudCoverage: number;
         cloudType: number;
@@ -84,6 +85,13 @@ export interface WeatherPanelController {
   setDayCycle(enabled: boolean): void;
   isDayCycle(): boolean;
   setTimeOfDay(hour: number): void;
+  /** Read-only snapshot of active panel weather overrides for preset export. */
+  snapshotOverrides(): {
+    dayCycle: boolean;
+    overrides: WeatherPhysicalOverrides;
+    fogVisibilityKm?: number;
+    fogColor?: readonly [number, number, number];
+  };
 }
 
 type Mutable<T> = { -readonly [K in keyof T]: T[K] };
@@ -375,8 +383,100 @@ export function mountWeatherControls(options: WeatherPanelOptions): WeatherPanel
   }
   panel.note(stateFolder, "关闭总开关时严格执行 A5 零开销，立即释放云/Froxel/光束/降水显存。");
 
-  // --- 2. 天文与大气光学 ---
-  const atmoFolder = panel.group("环境", "天文与大气光学", false);
+  // --- 2. 太阳与大气光学 ---
+  const atmoFolder = panel.group("环境", "太阳与大气光学", true);
+  const syncSunBadge = () => {
+    const s = scene();
+    if (!s) return;
+    if (!s.physical_environment.solarEnabled) {
+      atmoFolder.setBadge?.("关", "off");
+      return;
+    }
+    const snap = s.weather.snapshot();
+    const az = Math.round(snap.astronomy.sunAzimuthDeg);
+    const el = Math.round(snap.astronomy.sunElevationDeg);
+    const isManual = s.weather.astronomyConfigSnapshot.override !== null;
+    atmoFolder.setBadge?.(isManual ? `手动 ${az}° / ${el}°` : `天文 ${az}° / ${el}°`, isManual ? "auto" : "on");
+  };
+  syncSunBadge();
+  panel.onRefresh(syncSunBadge, { folder: envDir });
+
+  panel.bind(atmoFolder, {
+    label: "启用物理太阳",
+    read: () => scene()?.physical_environment.solarEnabled ?? true,
+    write: (v) => {
+      const s = scene();
+      if (!s) return;
+      s.physical_environment.setSolarEnabled(v);
+      syncSunBadge();
+      renderer()?.invalidateTemporalHistory();
+      onWeatherChange?.();
+      panel.invalidate();
+    }
+  });
+
+  panel.bind(atmoFolder, {
+    label: "太阳方位角 (°)",
+    read: () => {
+      const snap = scene()?.weather.snapshot();
+      return snap ? Number(snap.astronomy.sunAzimuthDeg.toFixed(1)) : 180;
+    },
+    write: (v) => {
+      const s = ensureEnabled();
+      if (!s) return;
+      dayCycle = false;
+      const snap = s.weather.snapshot();
+      const prev = s.weather.astronomyConfigSnapshot.override;
+      s.weather.setAstronomy({
+        override: {
+          ...(prev ?? {}),
+          sunAzimuthDeg: v,
+          sunElevationDeg: prev?.sunElevationDeg ?? snap.astronomy.sunElevationDeg
+        }
+      });
+      syncSunBadge();
+      publishOverrides(false);
+    },
+    options: { min: 0, max: 360, step: 1 }
+  });
+
+  panel.bind(atmoFolder, {
+    label: "太阳高度角 (°)",
+    read: () => {
+      const snap = scene()?.weather.snapshot();
+      return snap ? Number(snap.astronomy.sunElevationDeg.toFixed(1)) : 30;
+    },
+    write: (v) => {
+      const s = ensureEnabled();
+      if (!s) return;
+      dayCycle = false;
+      const snap = s.weather.snapshot();
+      const prev = s.weather.astronomyConfigSnapshot.override;
+      s.weather.setAstronomy({
+        override: {
+          ...(prev ?? {}),
+          sunAzimuthDeg: prev?.sunAzimuthDeg ?? snap.astronomy.sunAzimuthDeg,
+          sunElevationDeg: v
+        }
+      });
+      syncSunBadge();
+      publishOverrides(false);
+    },
+    options: { min: -20, max: 90, step: 0.5 }
+  });
+
+  panel.action(
+    atmoFolder,
+    "切回天文历法太阳方向",
+    () => {
+      const s = ensureEnabled();
+      if (!s) return;
+      s.weather.setAstronomy({ override: null });
+      syncSunBadge();
+      publishOverrides(false);
+    },
+    () => scene()?.weather.astronomyConfigSnapshot.override === null
+  );
 
   panel.bind(atmoFolder, {
     label: "太阳辐照强度",
@@ -388,7 +488,7 @@ export function mountWeatherControls(options: WeatherPanelOptions): WeatherPanel
       overrides.sunStrength = v;
       publishOverrides();
     },
-    options: { min: 0.2, max: 4.0, step: 0.05 }
+    options: { min: 0, max: 8.0, step: 0.05 }
   });
 
   panel.bind(atmoFolder, {
@@ -401,7 +501,7 @@ export function mountWeatherControls(options: WeatherPanelOptions): WeatherPanel
       overrides.skyLuminanceScale = v;
       publishOverrides();
     },
-    options: { min: 0.2, max: 4.0, step: 0.05 }
+    options: { min: 0, max: 20.0, step: 0.05 }
   });
 
   panel.bind(atmoFolder, {
@@ -1566,6 +1666,27 @@ export function mountWeatherControls(options: WeatherPanelOptions): WeatherPanel
       s.weather.setAstronomy({ override: null });
       s.weather.setTimeOfDay(hour);
       publishOverrides(false);
+    },
+    snapshotOverrides() {
+      return {
+        dayCycle,
+        overrides: {
+          atmosphere: { ...overrides.atmosphere },
+          clouds: { ...overrides.clouds },
+          fog: { ...overrides.fog },
+          lightShafts: { ...overrides.lightShafts },
+          wind: { ...overrides.wind },
+          surface: { ...overrides.surface },
+          ...(overrides.sunStrength !== undefined ? { sunStrength: overrides.sunStrength } : {}),
+          ...(overrides.skyLuminanceScale !== undefined
+            ? { skyLuminanceScale: overrides.skyLuminanceScale }
+            : {})
+        },
+        ...(fogVisKmOverride !== undefined ? { fogVisibilityKm: fogVisKmOverride } : {}),
+        ...(fogColorOverride !== undefined
+          ? { fogColor: [...fogColorOverride] as readonly [number, number, number] }
+          : {})
+      };
     }
   };
 }
