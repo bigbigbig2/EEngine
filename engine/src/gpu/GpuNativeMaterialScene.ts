@@ -827,10 +827,18 @@ export class GpuNativeMaterialScene {
         this.materialProfiles[sourceIndex]!.unlit,
         this.materialProfiles[sourceIndex]!.transparent
       );
+      const deferredLighting =
+        !bootstrap &&
+        !this.surfaceDiagnostic &&
+        !this.materialProfiles[sourceIndex]!.unlit &&
+        !this.materialProfiles[sourceIndex]!.transparent &&
+        (this.graphics.diagnosticExperiment.nativeCostSlice ?? "G") === "G" &&
+        !this.graphics.diagnosticExperiment.nativeVtProbe;
       const groups = nativeSurfaceBindingGroups([], {
         compact: true,
         reactive: true,
         finalPixel: true,
+        deferredLighting,
         unlit: this.materialProfiles[sourceIndex]!.unlit,
         physicalSun: this.physicalSun && !this.materialProfiles[sourceIndex]!.unlit,
         forward: this.materialProfiles[sourceIndex]!.transparent,

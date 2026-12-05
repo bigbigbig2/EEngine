@@ -190,12 +190,9 @@ ${bankTextures.map((texture, slot) => `    case ${slot}u: { return image_texture
 }`);
     return name;
   };
-  // This plan belongs to the immutable bound program, and its partition is in
-  // shader/key. Equal groups within each material instance must have equal
-  // dimensions, addressing, transformed UVs and C/X/Y query counts. No private
-  // invocation cache or cross-texture residency assumption is introduced.
-  const footprintGroups = new Map<string, number>();
-  const footprints = new Map<number, { leader: number; metadata: number; address: number }>();
+  // Keep VT footprint computation inside each sample callback using material-instance constants
+  // (mip-0 extent + sampler address mode), never baking width/height/UV-transform/wrap into WGSL
+  // or ProgramKey so identical material graphs share a single ExecutionBin (native-shading.md §2).
   graph.samples.forEach((sample, index) => {
     const binding = sample.binding;
     const sourceReference = source.textureRoutingRefs.get(binding.texture) ?? GPU_TEXTURE_REF_INVALID;
@@ -333,23 +330,11 @@ ${bankTextures.map((texture, slot) => `    case ${slot}u: { return image_texture
           constant(value);
         }
       }
-      const footprintKey = JSON.stringify([
-        sample.uv,
-        binding.offset,
-        binding.scale,
-        binding.rotation,
-        virtual.mips[0]!.width,
-        virtual.mips[0]!.height,
-        samplerClass.value & 15,
-        program.textureQueries[index],
-      ]);
-      const leader = footprintGroups.get(footprintKey) ?? index;
-      footprintGroups.set(footprintKey, leader);
-      footprints.set(index, { leader, metadata: offset + 2, address: samplerClass.value & 15 });
       const vtSampleFn = isColor ? "native_vt_sample_color_coord" : "native_vt_sample_data_coord";
       primarySample = `${vtSampleFn}(${table}, ${atlas}, ${atlasSampler}, material_base,
         ${offset + 2}u, u32(${levels}), u32(${tail}),
-        ${filter === "linear"}, ${maxAniso.toFixed(1)}, footprint)`;
+        ${filter === "linear"}, ${maxAniso.toFixed(1)},
+        native_vt_coord(vec2f(native_material_constant(material_base, ${offset + 2}u), native_material_constant(material_base, ${offset + 3}u)), u32(${samplerValue}) & 15u, uv, dx, dy))`;
     }
     let valueExpression = "eengine_texture_ref_apply_routing(reference, value)";
     if (virtual) {
@@ -374,7 +359,7 @@ ${bankTextures.map((texture, slot) => `    case ${slot}u: { return image_texture
   return ${valueExpression};`;
     }
     callbacks.push(/* wgsl */ `
-fn native_material_sample_${index}(material_base: u32, uv: vec2f, dx: vec2f, dy: vec2f${virtual ? ", footprint: NativeVtCoord" : ""}) -> vec4f {
+fn native_material_sample_${index}(material_base: u32, uv: vec2f, dx: vec2f, dy: vec2f) -> vec4f {
   let reference = u32(${low}) | (u32(${high}) << 16u);
   if ${virtual || (!needsColor && coverage) ? "false" : "reference == EENGINE_TEXTURE_REF_INVALID"} {
     return vec4f(${fallback.join(", ")});
@@ -510,21 +495,7 @@ ${GPU_TEXTURE_CLAMPED_SAMPLE_WGSL}
 ${IMAGE_TEXTURE_SAMPLE_WGSL}
 ${cappedSampling ? IMAGE_TEXTURE_CAPPED_SAMPLE_WGSL : ""}
 `;
-  const evaluator = program.source.replace(
-    /^(  let sample_(\d+)_(\d+) = native_material_sample_\d+\(material_base, (.+)\);)$/gm,
-    (line, _statement: string, indexText: string, point: string, args: string) => {
-      const index = Number(indexText);
-      const plan = footprints.get(index);
-      if (!plan) return line;
-      const name = `vt_footprint_${plan.leader}_${point}`;
-      const prefix =
-        plan.leader === index
-          ? `  let ${name} = native_vt_coord(vec2f(native_material_constant(material_base, ${plan.metadata}u), native_material_constant(material_base, ${plan.metadata + 1}u)), ${plan.address}u, ${args});\n`
-          : "";
-      return `${prefix}  let sample_${index}_${point} = native_material_sample_${index}(material_base, ${args}, ${name});`;
-    },
-  );
-  const shader = `${declarations.join("\n")}\n${sampling}\n${virtualTextures ? VIRTUAL_TEXTURE_SAMPLE_WGSL : ""}\n${packedProductHelpers}\n${callbacks.join("\n")}\n${evaluator}`;
+  const shader = `${declarations.join("\n")}\n${sampling}\n${virtualTextures ? VIRTUAL_TEXTURE_SAMPLE_WGSL : ""}\n${packedProductHelpers}\n${callbacks.join("\n")}\n${program.source}`;
   const boundProgram: NativeMaterialProgram = Object.freeze({
     ...program,
     virtualTextures,

@@ -80,3 +80,67 @@ test("material data provenance prevents numeric coincidences from creating per-i
   assert.ok(p.parameterSlots["base color 0"]);
   assert.ok(p.parameterSlots["specular color 0"]);
 });
+
+test("physically stored constant channels on multi-channel BC7 textures do not shatter ExecutionBins", () => {
+  const makeOrm = (constants) => {
+    const tex = Texture.fromImageSource({
+      identity: `orm-${constants.join(",")}`,
+      directory: {
+        width: 512,
+        height: 512,
+        logicalSemantic: "data-rgb",
+        channelMask: 7,
+        channelMap: [0, 1, 2, 3],
+        planes: [
+          {
+            semantic: "data-rgb",
+            target: "bc7-rgb",
+            mode: "virtual",
+            addressU: "repeat",
+            addressV: "repeat",
+            constants,
+          },
+        ],
+      },
+    });
+    const mat = new StandardMaterial();
+    mat.texture_orm = tex;
+    return lowerNativeMaterial(compileCanonicalMaterial(mat).appearance);
+  };
+  const allDynamic = makeOrm([null, null, null, 255]);
+  const constAoMetal = makeOrm([255, null, 0, 255]);
+  const constMetalDiffByte = makeOrm([204, null, 0, 255]);
+  assert.equal(allDynamic.key, constAoMetal.key, "ORM with constant R/B must share shader topology with full ORM");
+  assert.equal(allDynamic.key, constMetalDiffByte.key, "Different constant byte values must not create new ExecutionBins");
+
+  // Whole-plane constant RGB images also share one dataConstant topology regardless of color value.
+  const makeSolidAlbedo = (constants) => {
+    const tex = Texture.fromImageSource({
+      identity: `solid-${constants.join(",")}`,
+      directory: {
+        width: 64,
+        height: 64,
+        logicalSemantic: "color-rgb",
+        channelMask: 15,
+        channelMap: [0, 1, 2, 3],
+        planes: [
+          {
+            semantic: "color-rgb",
+            target: "bc7-rgb",
+            mode: "resident",
+            addressU: "repeat",
+            addressV: "repeat",
+            constants,
+          },
+        ],
+      },
+    });
+    const mat = new StandardMaterial();
+    mat.texture_albedo = tex;
+    return lowerNativeMaterial(compileCanonicalMaterial(mat).appearance);
+  };
+  const solidA = makeSolidAlbedo([64, 128, 192, 255]);
+  const solidB = makeSolidAlbedo([200, 100, 50, 255]);
+  assert.equal(solidA.key, solidB.key, "Solid-color constant RGB textures must share one ExecutionBin via dataConstant");
+  assert.notDeepEqual(solidA.constants, solidB.constants);
+});

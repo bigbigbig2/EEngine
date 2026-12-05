@@ -181,7 +181,7 @@ export function lowerNativeMaterial(program: CompiledAppearanceGraph): NativeMat
       // Literal graph constants are immutable code, unlike authored parameters.
       // Preserve directory slots while allowing native dead-code elimination.
       const literal = Object.is(node.value, -0) ? "-0.0" : `${node.value}`;
-      lines.push(`  let ${name}: f32 = ${node.kind === "constant" ? literal : stored};`);
+      lines.push(`  let ${name}: f32 = ${node.kind === "constant" && !node.dataConstant ? literal : stored};`);
       expressions.push([name]);
       continue;
     }

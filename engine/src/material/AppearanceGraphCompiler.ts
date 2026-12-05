@@ -13,6 +13,7 @@ import type {
   AppearanceTextureBinding
 } from "./AppearanceGraph.js";
 import type { AppearanceAssetPackage, AppearanceAssetField } from "../assets/AppearanceAssetPackage.js";
+import { imagePlaneConstant } from "../assets/ImageTextureProduct.js";
 
 export const APPEARANCE_DEPENDENCY = Object.freeze({
   Surface: 1,
@@ -35,6 +36,8 @@ export interface AppearanceInstruction {
   readonly kind: "constant" | "parameter" | "input" | "texture" | "operation" | "product" | "normal-product";
   readonly args: readonly number[];
   readonly value?: number;
+  /** True when a constant-folded image channel stores its value in material constants rather than a WGSL literal. */
+  readonly dataConstant?: boolean;
   readonly input?: string;
   readonly parameter?: string;
   readonly channel?: number;
@@ -181,6 +184,20 @@ export function compileAppearanceGraph(
       filter: "constant"
     });
   };
+  const dataConstant = (key: string, value: number): number => {
+    const rounded = Math.fround(value);
+    if (!Number.isFinite(rounded)) throw new RangeError("Appearance constant must be finite f32");
+    return append(key, {
+      kind: "constant",
+      args: [],
+      value: rounded,
+      dataConstant: true,
+      dependency: 0,
+      coordinateDomains: [],
+      range: { low: rounded, high: rounded },
+      filter: "constant"
+    });
+  };
   for (const id of order) {
     const node = graph.nodes[id]!;
     switch (node.kind) {
@@ -270,6 +287,17 @@ export function compileAppearanceGraph(
         const metadata = dependencies(uv, instructions);
         const image = binding.texture.image_source?.directory;
         const primary = image?.planes[0];
+        const primaryStoredChannels =
+          primary === undefined
+            ? 0
+            : primary.target === "r8" || primary.target === "bc4-r"
+              ? 1
+              : primary.target === "bc5-rg"
+                ? 2
+                : primary.target === "bc7-rgba"
+                  ? 4
+                  : 3;
+        const primaryAllConstant = primary !== undefined && imagePlaneConstant(primary);
         channels[id] = Array.from({ length: 4 }, (_, logicalChannel) => {
           const physical = image?.channelMap?.[logicalChannel] ?? logicalChannel;
           if (
@@ -292,6 +320,7 @@ export function compileAppearanceGraph(
           const exact =
             logicalChannel === 3 ? image?.planes.find((plane) => plane.semantic === "exact-r") : undefined;
           if (
+            primaryAllConstant &&
             primary?.semantic === "normal-xy" &&
             logicalChannel === 2 &&
             primary.constants[0] !== null &&
@@ -302,19 +331,31 @@ export function compileAppearanceGraph(
               y = f(f(primary.constants[1]! / 255) * 2 - 1);
             return constant(f(0.5 + f(0.5 * f(Math.sqrt(Math.max(0, f(1 - f(f(x * x) + f(y * y)))))))));
           }
+          // Only fold constant channels when it avoids a real texture fetch (whole plane constant,
+          // separate exact-r coverage plane, alpha-only coverage DCE, or a channel not physically
+          // stored in r8/bc4/bc5). Folding single channels of an already-sampled multi-channel
+          // plane (e.g. ORM R=255 or B=0 in BC7) saves zero fetches while baking per-image byte
+          // literals into WGSL and shattering identical material graphs into extra ExecutionBins.
+          const shouldFoldPrimary =
+            primaryAllConstant || logicalChannel === 3 || physical >= primaryStoredChannels;
           const byte =
             primary?.semantic === "normal-xy" && logicalChannel === 2
               ? null
               : exact
                 ? exact.constants[0]
-                : primary?.constants[physical];
+                : shouldFoldPrimary
+                  ? primary?.constants[physical]
+                  : null;
           if (byte !== undefined && byte !== null) {
             const value = byte / 255;
-            return constant(
+            const decoded =
               binding.decode === "srgb-rgb" && logicalChannel < 3
                 ? Color.from_sRGB_to_linear([value, value, value]).r
-                : value
-            );
+                : value;
+            if (primaryAllConstant && logicalChannel < 3 && primary?.semantic !== "normal-xy") {
+              return dataConstant(`data-constant:${sample}:${logicalChannel}`, decoded);
+            }
+            return constant(decoded);
           }
           const instruction = append(`texture:${sample}:${physical}`, {
             kind: "texture",
@@ -340,7 +381,7 @@ export function compileAppearanceGraph(
           // literal ancestors. JS-double folding is not a GPU math oracle.
           if (
             !["sin", "cos", "pow", "sqrt", "mix"].includes(node.op) &&
-            operands.every((arg) => arg.kind === "constant")
+            operands.every((arg) => arg.kind === "constant" && !arg.dataConstant)
           ) {
             const value = evaluateAppearanceOperation(
               node.op,
