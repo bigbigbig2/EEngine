@@ -35,7 +35,7 @@ import { AO_DEMO_PRESET } from "../../shared/ao-preset.ts";
 import { DEMO_AUTO_EXPOSURE } from "../../shared/auto-exposure.ts";
 import { ExampleDebugPanel } from "../../shared/debug-panel.ts";
 import { ExampleFramePacing } from "../../shared/frame-pacing.ts";
-import { mountDemoDevTools } from "../../shared/devtools-host.ts";
+import { demoDiagnosticExperiment, mountDemoDevTools } from "../../shared/devtools-host.ts";
 import { exampleImageKernels } from "../../shared/image-kernels.ts";
 import { ExampleLoadingScreen } from "../../shared/loading-screen.ts";
 import { createPerformanceCapture } from "../../shared/performance-capture.ts";
@@ -1017,6 +1017,7 @@ async function start(): Promise<void> {
   };
 
   renderer = new Renderer({
+    diagnosticExperiment: demoDiagnosticExperiment(query),
     autoExposure: query.get("exposure") !== "fixed",
     exposure: warehouseExposure,
     renderScale: initialRenderScale,
@@ -1042,7 +1043,7 @@ async function start(): Promise<void> {
     ambientOcclusion: {
       ...AO_DEMO_PRESET,
       enabled: initialAo,
-      mode: "directional",
+      mode: (query.get("aoMode") as "performance" | "fast" | "directional" | "reference" | null) ?? "fast",
       radiusMeters: 1.05,
       strength: 0.65,
       finalValuePower: 1.45
@@ -1095,7 +1096,7 @@ async function start(): Promise<void> {
     localShadowFilterMode: "soft-pcss",
     localShadowNormalBias: 1.25
   });
-  renderer.packed_visibility_sse_threshold = Number(query.get("sse") ?? "1.75");
+  renderer.packed_visibility_sse_threshold = Number(query.get("sse") ?? "2.0");
   renderer.packed_visibility_motion_sse_scale = 1.0;
 
   disposeDevTools = await mountDemoDevTools(renderer);
@@ -1258,9 +1259,11 @@ async function start(): Promise<void> {
         floorClearcoat?: number;
         floorClearcoatRoughness?: number;
         emissiveScale?: number;
+        localLights?: boolean;
         localShadows?: boolean;
         contactShadows?: boolean;
       }) => {
+        if (patch.localLights !== undefined) localLightsEnabled = patch.localLights;
         if (patch.highbayScale !== undefined) highbayIntensityScale = patch.highbayScale;
         if (patch.trussFillScale !== undefined) trussFillScale = patch.trussFillScale;
         if (patch.ceilingBounceScale !== undefined) ceilingBounceScale = patch.ceilingBounceScale;
@@ -1321,6 +1324,16 @@ async function start(): Promise<void> {
       setSssr: (patch: Parameters<Renderer["setScreenSpaceReflectionsSettings"]>[0]) => {
         renderer?.setScreenSpaceReflectionsSettings(patch);
       },
+      setAoMode: (mode: "performance" | "fast" | "directional" | "reference") => {
+        renderer?.setAmbientOcclusionSettings({ mode });
+      },
+      setSse: (sse: number) => {
+        if (renderer) renderer.packed_visibility_sse_threshold = sse;
+      },
+      setContactShadowLights: (maxLocalLights: number) => {
+        scene.contactShadows.maxLocalLights = maxLocalLights;
+      },
+      devtoolsFrames: () => perfCapture.frames(),
       setScale: (scale: number) => renderer?.setResolutionScale(scale),
       setDebugView: (view: string) => {
         if (renderer) (renderer as { render_debug_view: string }).render_debug_view = view;

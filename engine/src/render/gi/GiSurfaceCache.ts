@@ -682,19 +682,24 @@ export class GiSurfaceCache extends GiGpuOwner {
 
     dispatchDecay(pipelines.resetQueues, "GI surface cache reset queues", RESET_GROUPS, 318);
     dispatchDecay(pipelines.decay, "GI surface cache decay", DECAY_GROUPS, 319);
-    dispatchBirth(pipelines.birthRays, "GI surface cache birth rays", BIRTH_GROUPS, 321);
+    // When birthBudget === 0 (7/8 stationary frames & odd steady frames), decay sets birthLimit = 0u
+    // so birthQueue is guaranteed empty; skip the 4 empty birth passes (including multi-bin material
+    // evaluation) on CPU for exact 0.00 ms idle quiescence.
+    if (birthBudget > 0) {
+      dispatchBirth(pipelines.birthRays, "GI surface cache birth rays", BIRTH_GROUPS, 321);
 
-    this.exactTrace.trace(command, input.query, input.materials, this.birthRaysBuffer, this.birthHits, GI_SURFACE_CACHE_N_BIRTH,
-      undefined, "exact", this.counters, 16, 32);
-    if (input.materials.virtual && input.feedback !== undefined) {
-      input.materials.encode(command, this.birthHits, this.birthMaterials, false, input.feedback, GI_SURFACE_CACHE_N_BIRTH,
-        undefined, this.counters, 16);
-    } else {
-      input.materials.encode(command, this.birthHits, this.birthMaterials, false, undefined, GI_SURFACE_CACHE_N_BIRTH,
-        undefined, this.counters, 16);
+      this.exactTrace.trace(command, input.query, input.materials, this.birthRaysBuffer, this.birthHits, GI_SURFACE_CACHE_N_BIRTH,
+        undefined, "exact", this.counters, 16, 32);
+      if (input.materials.virtual && input.feedback !== undefined) {
+        input.materials.encode(command, this.birthHits, this.birthMaterials, false, input.feedback, GI_SURFACE_CACHE_N_BIRTH,
+          undefined, this.counters, 16);
+      } else {
+        input.materials.encode(command, this.birthHits, this.birthMaterials, false, undefined, GI_SURFACE_CACHE_N_BIRTH,
+          undefined, this.counters, 16);
+      }
+
+      dispatchBirth(pipelines.birthApply, "GI surface cache birth apply", BIRTH_GROUPS, 325);
     }
-
-    dispatchBirth(pipelines.birthApply, "GI surface cache birth apply", BIRTH_GROUPS, 325);
     dispatchUpdate(pipelines.updateTrace, "GI surface cache update trace", UPDATE_GROUPS, 326);
     dispatchUpdate(pipelines.apply, "GI surface cache apply", UPDATE_GROUPS, 327);
 
