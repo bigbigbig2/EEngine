@@ -1,43 +1,9 @@
 import { FOG_TYPES_AND_SAMPLING_WGSL } from "../fog.js";
 import { ATMOSPHERE_RUNTIME_WGSL } from "../atmosphere/runtime.js";
-import { SSSR_COMMON_WGSL } from "./sssr_common.js";
+import { SSSR_COMMON_WGSL, SSSR_VNDF_WGSL } from "./sssr_common.js";
 import { NATIVE_ENVIRONMENT_SAMPLE_WGSL } from "../native/native_environment_sample.js";
 
-// AMD MIT: ffx_sssr_intersect.h::SampleGGXVNDF (Heitz 2018).
-export const SSSR_VNDF_WGSL = /* wgsl */ `
-fn sssr_sample_ggx_vndf(view: vec3f, alpha: f32, random: vec2f) -> vec3f {
-  let vh = normalize(vec3f(alpha * view.xy, view.z));
-  let lensq = dot(vh.xy, vh.xy);
-  var t1 = vec3f(1.0, 0.0, 0.0);
-  if (lensq > 0.0) {
-    t1 = vec3f(-vh.y, vh.x, 0.0) * inverseSqrt(lensq);
-  }
-  let t2 = cross(vh, t1);
-  let radius = sqrt(random.x);
-  let phi = 6.283185307179586 * random.y;
-  let a = radius * cos(phi);
-  var b = radius * sin(phi);
-  let blend = 0.5 * (1.0 + vh.z);
-  b = (1.0 - blend) * sqrt(max(0.0, 1.0 - a * a)) + blend * b;
-  let nh = a * t1 + b * t2 + sqrt(max(0.0, 1.0 - a * a - b * b)) * vh;
-  return normalize(vec3f(alpha * nh.xy, max(0.0, nh.z)));
-}
-fn sssr_reflection(view: vec3f, normal: vec3f, alpha: f32, random: vec2f) -> vec3f {
-  var tangent: vec3f;
-  if (abs(normal.z) > 0.0) {
-    let k = sqrt(normal.y * normal.y + normal.z * normal.z);
-    tangent = vec3f(0.0, -normal.z / k, normal.y / k);
-  } else {
-    let k = sqrt(normal.x * normal.x + normal.y * normal.y);
-    tangent = vec3f(normal.y / k, -normal.x / k, 0.0);
-  }
-  let bitangent = cross(normal, tangent);
-  let local_view = vec3f(dot(tangent, -view), dot(bitangent, -view), dot(normal, -view));
-  let micro_normal = sssr_sample_ggx_vndf(local_view, alpha, random);
-  let reflected = reflect(-local_view, micro_normal);
-  return tangent * reflected.x + bitangent * reflected.y + normal * reflected.z;
-}
-`;
+export { SSSR_VNDF_WGSL };
 
 export function sssrIntersectWgsl(air = false, fog = false): string {
   return /* wgsl */ `

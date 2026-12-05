@@ -1644,6 +1644,7 @@ ${sharedStructsWgsl(octSize)}
 @group(0) @binding(5) var gi_out_sh0: texture_storage_2d<rgba32uint, write>;
 @group(0) @binding(6) var gi_out_sh1: texture_storage_2d<rgba32uint, write>;
 @group(0) @binding(7) var gi_out_meta: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(8) var gi_out_oct: texture_storage_2d<rgba16float, write>;
 
 var<workgroup> wg_nbr_pos: array<vec3f, 9>;
 var<workgroup> wg_nbr_norm: array<vec3f, 9>;
@@ -1756,6 +1757,10 @@ fn gi_screen_probe_oct_spatial_sh(
   wg_sh_g[lid] = vec4f(0.0);
   wg_sh_b[lid] = vec4f(0.0);
   wg_aux[lid] = vec2f(0.0);
+
+  let octOutCoord = probeCoord * i32(GI_OCT_SIZE) + vec2i(localId.xy);
+  var octOutVal = vec4f(0.0, 0.0, 0.0, GI_OCT_DIST_UNKNOWN);
+  var octCellHasVal = false;
 
   if probeValid {
     let cPos = cGeom.positionDepth.xyz;
@@ -1908,10 +1913,14 @@ fn gi_screen_probe_oct_spatial_sh(
       }
     }
 
-    // Write solid-angle-weighted SH-L1 cell contributions to shared memory.
+    // Write solid-angle-weighted SH-L1 cell contributions to shared memory,
+    // and stage spatially-filtered octahedral radiance (1024x linear Rec.709, a = skyVis)
+    // for downstream hardware-filtered directional specular consumers (0 extra rays).
     if wAcc > 1e-4 {
       let cellRad = radAcc / wAcc;
       let cellSky = skyAcc / wAcc;
+      octOutVal = vec4f(clamp(cellRad, vec3f(0.0), vec3f(65000.0)), clamp(cellSky, 0.0, 1.0));
+      octCellHasVal = true;
       wg_sh_r[lid] = vec4f(cellRad.r, cellRad.r * dCenter) * dOmega;
       wg_sh_g[lid] = vec4f(cellRad.g, cellRad.g * dCenter) * dOmega;
       wg_sh_b[lid] = vec4f(cellRad.b, cellRad.b * dCenter) * dOmega;
@@ -1930,6 +1939,17 @@ fn gi_screen_probe_oct_spatial_sh(
     }
     workgroupBarrier();
   }
+
+  // Publish hole-free probe octahedral tile: any sparse unknown cell on a valid probe is
+  // filled with the probe's reduced hemisphere mean so Pass 2B can use 1-tap hardware bilinear
+  // filtering clamped within each probe tile with zero black seams or cross-probe bleeding.
+  if probeValid && !octCellHasVal && wg_aux[0].y > 1e-4 && wg_center_hist > 0.0 {
+    let invMean = 1.0 / wg_aux[0].y;
+    let meanRad = vec3f(wg_sh_r[0].x, wg_sh_g[0].x, wg_sh_b[0].x) * invMean;
+    let meanSky = clamp(wg_aux[0].x * invMean, 0.0, 1.0);
+    octOutVal = vec4f(clamp(meanRad, vec3f(0.0), vec3f(65000.0)), meanSky);
+  }
+  textureStore(gi_out_oct, octOutCoord, octOutVal);
 
   if lid == 0u {
     let omegaSum = wg_aux[0].y;

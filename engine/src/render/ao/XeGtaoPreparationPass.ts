@@ -15,6 +15,9 @@ import {
 export interface XeGtaoPreparationFrame {
   readonly camera: GPUCameraState;
   readonly radiusMeters: number;
+  readonly farRadiusMeters?: number;
+  readonly farFadeStartMeters?: number;
+  readonly farFadeEndMeters?: number;
   readonly metersPerWorldUnit: number;
   readonly finalValuePower?: number;
   readonly noiseIndex?: number;
@@ -147,6 +150,9 @@ export class XeGtaoPreparationPass {
           height: input.height,
           projection: frame.camera.projectionMatrix,
           radiusMeters: frame.radiusMeters,
+          farRadiusMeters: frame.farRadiusMeters,
+          farFadeStartMeters: frame.farFadeStartMeters,
+          farFadeEndMeters: frame.farFadeEndMeters,
           metersPerWorldUnit: frame.metersPerWorldUnit,
           finalValuePower: frame.finalValuePower,
           noiseIndex: frame.noiseIndex,

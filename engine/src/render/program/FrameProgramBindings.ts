@@ -48,6 +48,8 @@ export type SceneFrameBindings = Readonly<{
   runtime: GpuRenderWorldRuntime;
   preExposure: PreExposureContract;
   ambientOcclusion: Readonly<AmbientOcclusionSettings>;
+  /** Full user XeGTAO radius (metres) restored beyond GI far handoff when Short-Range AO is active. */
+  ambientOcclusionFarRadiusMeters?: number;
   screenSpaceReflections: Readonly<ScreenSpaceReflectionsSettings>;
   reflections: SssrRuntime | null;
   reflectionReset: boolean;

@@ -35,7 +35,7 @@ struct XeGtaoPrep {
   ndc_to_view: vec4f,    // mul.xy, add.xy (includes jitter)
   effect: vec4f,         // world-unit radius, falloff, radius multiplier, noise index
   main: vec4f,           // sample distribution, thin compensation, final power, mip offset
-  output_control: vec4f, // EEngine strength, zero padding; donor prefix unchanged
+  output_control: vec4f, // x=strength, y=far world-unit radius (0=off), z=far fade start, w=far fade end
 };
 @group(0) @binding(0) var<uniform> xe: XeGtaoPrep;
 
@@ -64,6 +64,11 @@ export interface XeGtaoPreparationValues {
   /** The jittered projection uploaded to GPUCameraState for this frame. */
   readonly projection: ArrayLike<number>;
   readonly radiusMeters: number;
+  /** Optional far-field XeGTAO radius (metres) used beyond GI's far handoff when
+   * Short-Range AO narrows `radiusMeters` in the near field. 0 or <= radiusMeters disables. */
+  readonly farRadiusMeters?: number;
+  readonly farFadeStartMeters?: number;
+  readonly farFadeEndMeters?: number;
   readonly metersPerWorldUnit: number;
   readonly finalValuePower?: number;
   /** 0 until a temporal owner guarantees matching accumulation/history. */
@@ -119,13 +124,38 @@ export function packXeGtaoPreparation(input: XeGtaoPreparationValues): ArrayBuff
   ) {
     throw new RangeError("XeGTAO tuning or noise index is outside the source profile");
   }
+  const farRadiusMeters = input.farRadiusMeters ?? 0;
+  let farRadius = 0;
+  let farFadeStart = 0;
+  let farFadeEnd = 0;
+  if (farRadiusMeters > input.radiusMeters) {
+    if (!Number.isFinite(farRadiusMeters)) {
+      throw new RangeError("XeGTAO farRadiusMeters must be finite");
+    }
+    farRadius = farRadiusMeters / input.metersPerWorldUnit;
+    if (!xeGtaoRadiusIsRepresentable(farRadius, radiusMultiplier, falloffRange)) {
+      throw new RangeError("XeGTAO far radius exceeds normal f32 capacity");
+    }
+    const startMeters = input.farFadeStartMeters ?? 24;
+    const endMeters = input.farFadeEndMeters ?? 31;
+    if (
+      !Number.isFinite(startMeters) ||
+      !Number.isFinite(endMeters) ||
+      startMeters < 0 ||
+      endMeters <= startMeters
+    ) {
+      throw new RangeError("XeGTAO far fade range must satisfy 0 <= start < end");
+    }
+    farFadeStart = startMeters / input.metersPerWorldUnit;
+    farFadeEnd = endMeters / input.metersPerWorldUnit;
+  }
   const packed = new Float32Array(XE_GTAO_PREP_BYTES / 4);
   packed.set([width, height, 1 / width, 1 / height], 0);
   packed.set([p22, p32, 1 / p00, 1 / p11], 4);
   packed.set([2 / p00, -2 / p11, (p08 - 1) / p00, (p09 + 1) / p11], 8);
   packed.set([radius, falloffRange, radiusMultiplier, noiseIndex], 12);
   packed.set([distribution, thinCompensation, finalPower, mipOffset], 16);
-  packed.set([strength, 0, 0, 0], 20);
+  packed.set([strength, farRadius, farFadeStart, farFadeEnd], 20);
   return packed.buffer;
 }
 

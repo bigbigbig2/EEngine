@@ -63,7 +63,9 @@ export const EFFECT_FIELDS: Record<EffectModule, readonly EffectFieldSpec[]> = {
   ],
   gi: [
     ["profile", "档位", { options: { 性能: "performance", 质量: "quality" } }],
-    ["contactOcclusion", "接触 AO 权重（XeGTAO→GI）", { min: 0, max: 1, step: 0.05 }]
+    ["contactOcclusion", "接触 AO 权重（XeGTAO→GI）", { min: 0, max: 1, step: 0.05 }],
+    ["shortRangeAoRadiusMeters", "短程 AO 半径上限（m，0=关）", { min: 0, max: 1.5, step: 0.05 }],
+    ["sssrMaxRoughness", "GI 协同 SSSR 粗糙度上限（0=关）", { min: 0, max: 1, step: 0.01 }]
   ]
 };
 
