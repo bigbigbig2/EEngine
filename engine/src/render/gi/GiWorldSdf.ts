@@ -382,7 +382,11 @@ export class GiWorldSdf {
         } else {
           const paired = products.map((product, index) => ({ product, lease: generation.leases[index]! }));
           const builtSerial = generation.serial;
-          this.directoryPending = giBuildWorldSdfAssetDirectory(this.device, paired, 48 * 1024 * 1024, undefined, this.accounting).then((directory) => {
+          const maxDirectoryBytes = Math.min(
+            96 * 1024 * 1024,
+            Math.floor(this.device.limits.maxStorageBufferBindingSize * 0.75)
+          );
+          this.directoryPending = giBuildWorldSdfAssetDirectory(this.device, paired, maxDirectoryBytes, undefined, this.accounting).then((directory) => {
             if (this.stopped) { directory.destroy(); return; }
             this.directory?.destroy();
             this.directory = directory;

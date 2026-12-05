@@ -5,8 +5,7 @@ import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { sssrReceiverStride } from "../reflections/SssrAbi.js";
 import {
   NATIVE_GI_DIFFUSE_WGSL,
-  NATIVE_LOCAL_CONTACT_SHADOW_BINDING,
-  nativeGiDiffuseWgsl
+  NATIVE_LOCAL_CONTACT_SHADOW_BINDING
 } from "../../shaders/native/native_surface.js";
 import {
   opaqueDeferredEnvGiWgsl,
@@ -188,12 +187,10 @@ export class OpaqueDeferredLightingPass {
       this.device.createBindGroupLayout({ entries: envG0 }),
       this.device.createBindGroupLayout({ entries: envG1 })
     ];
-    const useF16 = this.device.features.has("shader-f16");
-    const envSource = opaqueDeferredEnvGiWgsl(
-      profile,
-      useF16 ? nativeGiDiffuseWgsl(true) : NATIVE_GI_DIFFUSE_WGSL,
-      useF16
-    );
+    // Keep SH-L1 accumulation and Geomerics/Sloan evaluation in f32: un-exposed physical
+    // indirect irradiance in dark interiors (e.g. Sponza arcades ~1e-4..5e-4) underflows
+    // f16 dot(l1, l1) (~1e-8) and sh*weight FTZ, and hits f16(1e-4) channel clipping.
+    const envSource = opaqueDeferredEnvGiWgsl(profile, NATIVE_GI_DIFFUSE_WGSL, false);
     return { localLayouts, localSource, envLayouts, envSource };
   }
 
