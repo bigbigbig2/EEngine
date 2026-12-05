@@ -121,7 +121,17 @@ export async function publishScenePackage(source, destination, { prune = false }
     throw new Error("Release root changed during publication");
   await verifyAssetRelease(target, manifest);
   await writeFile(pending, bytes, { flag: "wx" });
-  await rename(pending, resolve(target, "release.json"));
+  const rootPath = resolve(target, "release.json");
+  try {
+    await rename(pending, rootPath);
+  } catch (error) {
+    if (process.platform === "win32" && (error?.code === "EPERM" || error?.code === "EACCES")) {
+      await writeFile(rootPath, bytes);
+      await unlink(pending).catch(() => {});
+    } else {
+      throw error;
+    }
+  }
 
   let prunedFiles = 0;
   let prunedBytes = 0;

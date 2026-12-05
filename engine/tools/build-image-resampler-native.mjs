@@ -25,11 +25,18 @@ const sources = [
   resolve(root, "engine/tools/texture-codec/CanonicalResampleNative.cpp"),
   ...["basisu_resampler.cpp", "basisu_resample_filters.cpp"].map((name) => resolve(basis, "encoder", name))
 ];
+const msvcTarget =
+  process.platform === "win32" && /windows-msvc/u.test(run(probe.compiler, ["-dumpmachine"]));
 await mkdir(dirname(output), { recursive: true });
 run(probe.compiler, [
   "-std=c++17", "-O2", "-DNDEBUG", "-ffp-contract=off",
-  ...(process.platform === "win32" ? ["-static"] : []),
-  `-I${basis}/encoder`, ...sources, "-o", output
+  ...(process.platform === "win32" && !msvcTarget ? ["-static"] : []),
+  `-I${basis}/encoder`, ...sources, "-o", output,
+  ...(process.platform === "win32"
+    ? msvcTarget
+      ? ["-Xlinker", "/defaultlib:shell32.lib"]
+      : ["-lshell32"]
+    : [])
 ]);
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const inputs = {};
