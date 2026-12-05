@@ -2070,9 +2070,39 @@ export class Renderer {
     state.exposure.resetExposure();
   }
   private exposureSettingsPending: Readonly<ExposureSettings> | null = null;
-  /** Whether automatic GPU exposure metering is enabled (immutable for renderer lifetime). */
+  private autoExposureOverride: boolean | null = null;
+  /** Whether automatic GPU exposure metering is currently enabled for the default view. */
   get autoExposureEnabled(): boolean {
-    return this._rendererConfig.autoExposure !== false;
+    return (
+      this._defaultViewState?.exposure.autoExposure ??
+      this.autoExposureOverride ??
+      this._rendererConfig.autoExposure !== false
+    );
+  }
+  /** Runtime switch between GPU auto-exposure metering and fixed exposure without reloading or reallocating. */
+  setAutoExposure(enabled: boolean, fixedExposure?: number): void {
+    if (
+      fixedExposure !== undefined &&
+      (!Number.isFinite(fixedExposure) || fixedExposure < 1e-6 || fixedExposure > 64)
+    ) {
+      throw new RangeError("fixedExposure must be finite and in [1e-6, 64]");
+    }
+    const next = Boolean(enabled);
+    if (fixedExposure !== undefined) {
+      this.defaultFixedExposure = fixedExposure;
+    }
+    this.autoExposureOverride = next;
+    const effectiveFixed = fixedExposure ?? this.fixedExposure;
+    if (this._defaultViewState) {
+      this._defaultViewState.exposure.setAutoExposure(next, effectiveFixed);
+    }
+    for (const [view, state] of this.viewStates) {
+      if (state === this._defaultViewState) continue;
+      if (view.options.fixedExposure === undefined) {
+        state.exposure.setAutoExposure(next, effectiveFixed);
+      }
+    }
+    this.invalidateTemporalHistory();
   }
   /** Current HDR metering policy, shared by every View. */
   get exposureSettings(): Readonly<ExposureSettings> {
@@ -2109,7 +2139,9 @@ export class Renderer {
     }
     this._defaultViewState.exposure.setFixedExposure(value);
     this.defaultFixedExposure = value;
-    this.defaultView?.configure({ fixedExposure: value });
+    if (this.defaultView?.options.fixedExposure !== undefined) {
+      this.defaultView.configure({ fixedExposure: value });
+    }
   }
   setAuthoredBackgroundSettings(settings: { exposure?: number; blur?: number }): void {
     const exposure = settings.exposure ?? this._authoredBackgroundExposure;
@@ -2761,6 +2793,9 @@ export class Renderer {
       this.deviceEpoch
     );
     if (this.exposureSettingsPending) this._defaultViewState.exposure.setSettings(this.exposureSettingsPending);
+    if (this.autoExposureOverride !== null) {
+      this._defaultViewState.exposure.setAutoExposure(this.autoExposureOverride, this.fixedExposure);
+    }
     this.viewOutput = new ViewOutputPass(device);
     this._sssrDebug = new SssrDebug(device);
     this._bloom = new BloomPass(device);
@@ -5087,7 +5122,7 @@ export class Renderer {
       // Numeric edits remain late-bound; a replacement publication must never
       // reuse the previous owner's code buffers or liveness capacity.
       const visibilityDiagnostics = command.diagnostics?.visibilityDiagnostics ?? false;
-      const graphKey = `view:${descriptor.id}/${state.identity}|${program.key}|appearance:${materialPublication.identity}/${materialPublication.revision}|geometry:${runtime.virtualGeometry?.bindingEpoch ?? "none"}|diagnostics:${this.diagnosticLayoutKey(visibilityDiagnostics)}`;
+      const graphKey = `view:${descriptor.id}/${state.identity}|${program.key}|ae:${state.exposure.autoExposure ? 1 : 0}|appearance:${materialPublication.identity}/${materialPublication.revision}|geometry:${runtime.virtualGeometry?.bindingEpoch ?? "none"}|diagnostics:${this.diagnosticLayoutKey(visibilityDiagnostics)}`;
       const compiled = this._graphCache.getOrCreate(
         graphKey,
         () => {

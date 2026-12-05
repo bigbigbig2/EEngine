@@ -483,9 +483,9 @@ export class PrecipitationPass {
     const upX = wm[4]!;
     const upY = wm[5]!;
     const upZ = wm[6]!;
-    const fwdX = -wm[8]!;
-    const fwdY = -wm[9]!;
-    const fwdZ = -wm[10]!;
+    const fwdX = wm[8]!;
+    const fwdY = wm[9]!;
+    const fwdZ = wm[10]!;
 
     const distMoved = this.committedInitialized
       ? Math.hypot(
@@ -582,7 +582,8 @@ export class PrecipitationPass {
 
     // Compute physical primary light + sky ambient (linear Rec.709 physical luminance)
     const { lightDir, lightColor, skyAmbient, windVelXZ } = this.computeLightingAndWind(
-      input.environmentSnapshot
+      input.environmentSnapshot,
+      input.type === "rain"
     );
     const localCount = this.collectNearestLocalLights(
       input.scene,
@@ -1070,7 +1071,8 @@ export class PrecipitationPass {
   }
 
   private computeLightingAndWind(
-    env: Omit<PhysicalEnvironmentSnapshot, "generation"> | null
+    env: Omit<PhysicalEnvironmentSnapshot, "generation"> | null,
+    isRain = false
   ): {
     lightDir: [number, number, number];
     lightColor: [number, number, number];
@@ -1098,18 +1100,25 @@ export class PrecipitationPass {
 
     if (env.solarEnabled && sunEl > -0.02) {
       const groundSun = physicalGroundSunIrradiance(env.sunIrradiance, sunEl, profile);
-      // Reduce direct beam slightly under heavy overcast/storm cloud decks while preserving sky scatter
+      // Rain physically falls beneath overcast decks even when volumetric sky clouds are disabled for performance.
       const cloudAtten = env.weather?.enabled
         ? 1.0 - clamp(env.weather.coverage, 0, 1) * 0.55
-        : 1.0;
+        : isRain
+          ? 0.65
+          : 1.0;
       const dayFactor = clamp((sunEl + 0.02) / 0.25, 0.08, 1.0);
-      const ambBase = (0.36 + 0.64 * dayFactor) * skyScale * 0.42;
+      // Match Hillaire Sky LUT proportionality: sky radiance scales linearly with sunIrradiance * skyLuminanceScale,
+      // so overcast low-sun / high-skyScale presets keep rain ambient physically matched to the true sky dome!
+      const sunScale = clamp(env.sunIrradiance[1] / 1.8504, 0.02, 6.0);
+      const effectiveSky = skyScale * sunScale;
+      const ambBase = (0.36 + 0.64 * dayFactor) * effectiveSky * (isRain ? 0.72 : 0.42);
+      const beamScale = isRain ? 0.34 : 0.32;
       return {
         lightDir: [sunDir[0], sunDir[1], sunDir[2]],
         lightColor: [
-          groundSun[0] * 0.32 * cloudAtten,
-          groundSun[1] * 0.32 * cloudAtten,
-          groundSun[2] * 0.32 * cloudAtten,
+          groundSun[0] * beamScale * cloudAtten,
+          groundSun[1] * beamScale * cloudAtten,
+          groundSun[2] * beamScale * cloudAtten,
         ],
         skyAmbient: [ambBase * 0.88, ambBase * 0.95, ambBase * 1.08],
         windVelXZ,
@@ -1120,7 +1129,7 @@ export class PrecipitationPass {
     const celestial = resolveAtmosphereCelestialState(env);
     const moonDir = celestial.moonDirectionWorld;
     const moonVis = celestial.moonIntensity * clamp((moonDir[1] + 0.04) / 0.2, 0, 1);
-    const nightAmb = (0.014 + 0.038 * moonVis) * skyScale;
+    const nightAmb = (0.042 + 0.055 * moonVis) * skyScale;
     return {
       lightDir: [moonDir[0], Math.max(moonDir[1], 0.1), moonDir[2]],
       lightColor: [0.055 * moonVis, 0.068 * moonVis, 0.088 * moonVis],

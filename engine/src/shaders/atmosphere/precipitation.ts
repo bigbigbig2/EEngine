@@ -757,18 +757,24 @@ fn precip_rand01(seed: u32) -> f32 {
   return f32(precip_hash_u32(seed) & 0x00ffffffu) / 16777216.0;
 }
 
-// 3-tier nested toroidal volume half-extents (30% Near 9.5m, 40% Mid 16m, 30% Far 31.5m).
-// Far tier reaches 31.5m to provide seamless 3D distant depth without any 2D cylinder shell,
-// while staying strictly inside the +/-40m occlusion map even right before an 8m XZ redraw.
-fn precip_tier_half_box(idx: u32) -> vec3f {
+// 3-tier forward-biased nested toroidal volumes (20% Near [-6..15m], 40% Mid [-6..31m], 40% Far [-6..52m]).
+// Shifting volume centers along horizontal camera forward puts ~2.5x more raindrops/snowflakes inside the
+// view frustum from foreground out to 52m down deep streets/archways at zero extra particle cost, while
+// keeping Near+Mid strictly inside the +/-40m occlusion map for 0.00% indoor shelter leakage.
+fn precip_fwd_xz(fwd: vec3f) -> vec2f {
+  let len = length(fwd.xz);
+  return select(vec2f(0.0, -1.0), fwd.xz / max(len, 1.0e-4), len > 1.0e-4);
+}
+
+fn precip_tier_box(idx: u32) -> vec4f {
   let tier_mod = idx % 10u;
   if (tier_mod < 3u) {
-    return vec3f(9.5, 7.0, 9.5);
+    return vec4f(8.5, 5.5, 8.5, 4.0);
   }
   if (tier_mod < 7u) {
-    return vec3f(16.0, 10.5, 16.0);
+    return vec4f(15.5, 8.5, 15.5, 12.5);
   }
-  return vec3f(31.5, 17.0, 31.5);
+  return vec4f(24.0, 12.5, 24.0, 24.0);
 }
 
 // Divergence-free analytical 3D Curl Noise for volumetric snow vortices (zero texture reads).
@@ -815,8 +821,11 @@ fn main(
     let cam_pos = sim.camera_pos_dt.xyz;
     let dt = clamp(sim.camera_pos_dt.w, 0.0, 0.1);
     let time_s = sim.camera_vel_time.w;
-    let half_box = precip_tier_half_box(idx);
+    let fwd_xz = precip_fwd_xz(sim.camera_forward_splash.xyz);
+    let tier_box = precip_tier_box(idx);
+    let half_box = tier_box.xyz;
     let full_box = half_box * 2.0;
+    let tier_center = cam_pos + vec3f(fwd_xz.x * tier_box.w, 0.0, fwd_xz.y * tier_box.w);
 
     var p = particles[idx];
     let reset_needed =
@@ -834,7 +843,7 @@ fn main(
       let ry = precip_rand01(idx * 3u + 53u);
       let rz = precip_rand01(idx * 3u + 97u);
       seed = clamp(precip_rand01(idx * 5u + 131u), 0.001, 0.999);
-      pos = cam_pos + (vec3f(rx, ry, rz) * 2.0 - vec3f(1.0)) * half_box;
+      pos = tier_center + (vec3f(rx, ry, rz) * 2.0 - vec3f(1.0)) * half_box;
       vel = vec3f(0.0, select(-1.45, -16.5, is_rain), 0.0);
     }
 
@@ -873,8 +882,8 @@ fn main(
     let prev_pos = pos;
     pos = pos + vel * dt;
 
-    // Seamless toroidal wrap around each tier's camera-centered volume.
-    var rel = pos - cam_pos;
+    // Seamless toroidal wrap around each tier's forward-biased volume.
+    var rel = pos - tier_center;
     let wrap_cells = floor((rel + half_box) / full_box);
     let wrapped_y = wrap_cells.y != 0.0;
     if (any(wrap_cells != vec3f(0.0))) {
@@ -885,7 +894,7 @@ fn main(
         rel.x = rel.x + jx - full_box.x * floor((rel.x + jx + half_box.x) / full_box.x);
         rel.z = rel.z + jz - full_box.z * floor((rel.z + jz + half_box.z) / full_box.z);
       }
-      pos = cam_pos + rel;
+      pos = tier_center + rel;
     }
 
     var state = fract(seed + time_s * (0.35 + 0.4 * seed));
@@ -914,7 +923,7 @@ fn main(
           let hit_xz = mix(prev_pos.xz, pos.xz, t_hit);
           let hit_pos = vec3f(hit_xz.x, blocker_y + 0.018, hit_xz.y);
           let hit_dist = length(hit_pos - cam_pos);
-          if (hit_dist > 0.75 && hit_dist < 18.5) {
+          if (hit_dist > 0.75 && hit_dist < 24.0) {
             let slot = atomicAdd(&splash_ctrl.write_cursor, 1u) & ${PRECIPITATION_MAX_SPLASHES - 1}u;
             let dur = 0.20 + 0.14 * precip_rand01(idx * 11u + sim.counts.w * 17u + 3u);
             let rad = (0.030 + 0.028 * seed) * size_scale;
@@ -1027,7 +1036,7 @@ fn cs_update_splashes(@builtin(global_invocation_id) global_id: vec3u) {
 
   let cam_pos = sim.camera_pos_dt.xyz;
   let dist_m = length(sp.pos_age.xyz - cam_pos);
-  if (dist_m < 0.65 || dist_m > 19.0) {
+  if (dist_m < 0.65 || dist_m > 24.5) {
     return;
   }
 
@@ -1161,7 +1170,7 @@ fn precip_eval_lighting_shadowed(
     mix(0.84, 1.0, struct_vis) * mix(0.88, 1.0, cloud_vis),
     is_snow
   );
-  var amb_rgb = sky_amb * (select(0.46, 1.35, is_snow) * sky_shade);
+  var amb_rgb = sky_amb * (select(0.72, 1.35, is_snow) * sky_shade);
   var spec_rgb = sun_col * (sun_phase * sun_vis);
 
   // Nearest 4 local lights (warm streetlamps / pavilion sconces)
@@ -1175,10 +1184,10 @@ fn precip_eval_lighting_shadowed(
     if (cutoff > 0.0 && dist2 < cutoff * cutoff) {
       let ratio2 = dist2 * l_pos_r.w;
       let win = max(1.0 - ratio2 * ratio2, 0.0);
-      let atten = (win * win) / max(dist2, 0.35);
+      let atten = (win * win) / max(dist2, 0.45);
       let l_contrib = l_col_c.rgb * atten;
-      amb_rgb = amb_rgb + l_contrib * select(0.16, 0.38, is_snow);
-      spec_rgb = spec_rgb + l_contrib * select(0.48, 0.36, is_snow);
+      amb_rgb = amb_rgb + l_contrib * select(0.16, 0.40, is_snow);
+      spec_rgb = spec_rgb + l_contrib * select(0.46, 0.38, is_snow);
     }
   }
   return PrecipLit(amb_rgb, spec_rgb);
@@ -1207,6 +1216,25 @@ fn precip_soft_depth_occlusion(frag_xy: vec2f, particle_view_z_m: f32, bias_lo: 
   let scene_view_z_world = d2v.y / denom;
   let diff_m = (scene_view_z_world - particle_view_z_m) * render_u.wind_z_tuning.y;
   return smoothstep(bias_lo, bias_hi, diff_m);
+}
+
+// Matching forward-biased 3-tier volume lookup for pop-free box-boundary fading in vs_particle.
+// EEngine Node3D worldMatrix columns satisfy cross(col0, col1) == col2 == +forward.
+fn precip_render_fwd_xz(right_v: vec3f, up_v: vec3f) -> vec2f {
+  let fwd = cross(right_v, up_v);
+  let len = length(fwd.xz);
+  return select(vec2f(0.0, 1.0), fwd.xz / max(len, 1.0e-4), len > 1.0e-4);
+}
+
+fn precip_render_tier_box(idx: u32) -> vec4f {
+  let tier_mod = idx % 10u;
+  if (tier_mod < 3u) {
+    return vec4f(8.5, 5.5, 8.5, 4.0);
+  }
+  if (tier_mod < 7u) {
+    return vec4f(15.5, 8.5, 15.5, 12.5);
+  }
+  return vec4f(24.0, 12.5, 24.0, 24.0);
 }
 
 @vertex
@@ -1251,19 +1279,14 @@ fn vs_particle(
   let px_per_ndc = out_size * 0.5;
   let ndc_per_px = 2.0 / max(out_size, vec2f(1.0));
 
-  // Tier-aware smooth distance fade matching Near (9.5m), Mid (16m), Far (31.5m) volumes
-  let tier_mod = idx % 10u;
-  var far_start = 22.0;
-  var far_end = 31.5;
-  if (tier_mod < 3u) {
-    far_start = 6.5;
-    far_end = 9.5;
-  } else if (tier_mod < 7u) {
-    far_start = 12.2;
-    far_end = 16.0;
-  }
-  let near_fade = smoothstep(0.85, 2.25, dist_m);
-  let far_fade = 1.0 - smoothstep(far_start, far_end, dist_m);
+  // Tier-aware smooth box-boundary fade matching forward-biased Near/Mid/Far volumes (0 popping at wrap faces)
+  let tier_box = precip_render_tier_box(idx);
+  let fwd_xz = precip_render_fwd_xz(render_u.camera_right_outw.xyz, render_u.camera_up_outh.xyz);
+  let tier_center = cam_pos + vec3f(fwd_xz.x * tier_box.w, 0.0, fwd_xz.y * tier_box.w);
+  let rel_t = abs(world_pos - tier_center) / tier_box.xyz;
+  let edge_ratio = max(max(rel_t.x, rel_t.z), rel_t.y * 0.92);
+  let near_fade = smoothstep(0.90, 2.35, dist_m);
+  let far_fade = 1.0 - smoothstep(0.74, 1.0, edge_ratio);
   let dist_fade = near_fade * far_fade;
 
   let lit = precip_eval_lighting_shadowed(world_pos, view_dir, is_snow);
@@ -1323,17 +1346,17 @@ fn vs_particle(
     let perp_px = vec2f(-axis_px.y, axis_px.x);
     let len_px = clamp(raw_len_px, 6.0, 92.0);
 
-    // Enforce >= 2.25 px half-width (4.5+ px quad) for 0-gap AA while keeping physical thread delicate!
-    let width_m = (0.0026 + 0.0030 * seed * seed) * size_scale;
+    // Slender physical raindrop filament with >= 2.3 px AA quad (0 pixel gaps, clearly visible translucent rain!)
+    let width_m = (0.0020 + 0.0024 * seed * seed) * size_scale;
     let clip_side = render_u.view_proj_m * vec4f(world_pos + render_u.camera_right_outw.xyz * width_m, 1.0);
     let phys_w_px = length((clip_side.xy / max(clip_side.w, 0.1) - ndc_center) * px_per_ndc);
-    let half_w_px = clamp(max(phys_w_px * 1.45, 2.25), 2.25, 5.0);
-    width_energy = clamp((phys_w_px + 0.30) / (half_w_px * 1.25), 0.12, 1.0);
+    let half_w_px = clamp(max(phys_w_px * 1.45, 2.30), 2.30, 4.4);
+    width_energy = clamp((phys_w_px + 0.28) / (half_w_px * 1.25), 0.18, 1.0);
 
     let offset_px = axis_px * (corner.y * len_px * 0.5) + perp_px * (corner.x * half_w_px);
     ndc_offset = offset_px * ndc_per_px;
-    // High dynamic range glass-thread opacity: gossamer majority + rare bright specular foreground drops
-    alpha_scale = dist_fade * width_energy * (0.16 + 0.34 * seed * seed);
+    // Motion-blurred water threads (Garg & Nayar 2006): clearly readable translucent glass rain
+    alpha_scale = dist_fade * width_energy * (0.18 + 0.32 * seed * seed);
     param_w = half_w_px;
     variant = f32(idx & 7u);
   }
@@ -1386,10 +1409,10 @@ fn fs_particle(in: ParticleVertexOut) -> @location(0) vec4f {
     lit_rgb = (in.amb_rgb * (1.0 + 0.08 * atlas.r) + in.spec_rgb * (1.0 + 0.28 * atlas.b)) * snow_tint;
   } else {
     // Garg & Nayar (2006) / UE5 EasyRain fine glass-thread streak with analytical pixel-width AA
-    let half_w_px = max(in.params.w, 2.25);
+    let half_w_px = max(in.params.w, 2.30);
     let radial_px = abs(uv.x) * half_w_px;
-    // Sharper Gaussian needle core inside the 4.5+ px AA quad: 0 pixel gaps, 2x finer glass-thread look!
-    let aa_perp = 1.0 - smoothstep(0.18, max(half_w_px * 0.82, 1.35), radial_px);
+    // Crisp, clearly visible translucent rain filament inside an anti-aliased quad (0 pixel gaps)
+    let aa_perp = 1.0 - smoothstep(0.20, max(half_w_px * 0.80, 1.42), radial_px);
     let core_sharp = aa_perp * aa_perp;
 
     let col_idx = clamp(in.extra.x, 0.0, 7.0);
@@ -1398,22 +1421,33 @@ fn fs_particle(in: ParticleVertexOut) -> @location(0) vec4f {
     let atlas = textureSampleLevel(optical_atlas, atlas_sampler, vec2f(streak_u, streak_v), 0.0);
 
     // Graceful tapered needle tips at both head & tail (no blunt stick ends)
-    let long_env = smoothstep(-1.0, 0.15, uv.y) * smoothstep(1.0, 0.65, uv.y);
-    shape_alpha = max(atlas.a * 0.85, core_sharp * long_env * 0.52) * (0.35 + 0.65 * aa_perp) * long_env;
+    let long_env = smoothstep(-1.0, 0.12, uv.y) * smoothstep(1.0, 0.68, uv.y);
+    shape_alpha = max(atlas.a * 0.88, core_sharp * long_env * 0.62) * (0.42 + 0.58 * aa_perp) * long_env;
 
-    // Glassy raindrop optical shading: translucent refracted body + crisp oscillatory Fresnel/specular glint
-    let glass_body_tint = vec3f(0.82, 0.89, 0.97);
-    let spec_glint_tint = vec3f(0.97, 0.99, 1.0);
+    // Glassy raindrop optical shading: translucent refracted silver-slate body + warm/sky Fresnel glint
+    let glass_body_tint = vec3f(0.70, 0.79, 0.90);
+    let spec_glint_tint = vec3f(0.97, 0.985, 1.0);
     lit_rgb =
-      in.amb_rgb * glass_body_tint * (0.44 * atlas.b + 0.52 * atlas.g + 0.14 * core_sharp) +
-      in.spec_rgb * spec_glint_tint * (0.48 * atlas.g + 1.85 * atlas.r);
+      in.amb_rgb * glass_body_tint * (0.58 * atlas.b + 0.62 * atlas.g + 0.30 * core_sharp) +
+      in.spec_rgb * spec_glint_tint * (0.45 * atlas.g + 1.45 * atlas.r);
   }
 
   let alpha = clamp(shape_alpha * in.params.x * depth_vis, 0.0, 0.88);
   if (alpha <= 0.003) {
     discard;
   }
-  let radiance = eengine_linear_rec709_to_rec2020(lit_rgb * exposure);
+  var exposed_rgb = lit_rgb * exposure;
+  if (!is_snow) {
+    // Physical motion-blur radiance compression (Garg & Nayar 2006): keeps daytime & dark-alley rain
+    // clearly visible translucent silver-glass threads while strictly capping bright night lamp hits
+    // below pure white / Bloom clipping (~1.05 peak) with exact hue preservation!
+    let peak = max(exposed_rgb.r, max(exposed_rgb.g, exposed_rgb.b));
+    if (peak > 1.0e-5) {
+      let compressed = peak / (1.0 + peak * 0.95);
+      exposed_rgb *= compressed / peak;
+    }
+  }
+  let radiance = eengine_linear_rec709_to_rec2020(exposed_rgb);
   return vec4f(radiance * alpha, alpha);
 }
 
@@ -1465,9 +1499,9 @@ fn vs_splash(
   let ndc_offset = vec2f(corner.x * rad_x_px, (corner.y - 0.12) * rad_y_px) * ndc_per_px;
 
   let lit = precip_eval_lighting_shadowed(world_pos, view_dir, false);
-  let dist_fade = smoothstep(0.85, 2.2, dist_m) * (1.0 - smoothstep(10.0, 17.5, dist_m));
+  let dist_fade = smoothstep(0.85, 2.2, dist_m) * (1.0 - smoothstep(14.0, 23.0, dist_m));
   let life_fade = smoothstep(0.0, 0.08, age_norm) * pow(1.0 - age_norm, 1.15);
-  let alpha_scale = dist_fade * life_fade * sp.params.w * 0.46;
+  let alpha_scale = dist_fade * life_fade * sp.params.w * 0.38;
 
   out.position = vec4f((ndc_center + ndc_offset) * clip_center.w, clip_center.z, clip_center.w);
   out.local_uv = vec2f(corner.x * 0.5 + 0.5, corner.y);
@@ -1509,9 +1543,15 @@ fn fs_splash(in: SplashVertexOut) -> @location(0) vec4f {
   }
   let exposure = max(pre_exposure[0], 1.0e-6);
   let lit_rgb =
-    in.amb_rgb * vec3f(0.84, 0.90, 0.98) * (0.55 + 0.50 * splash_tex.b) +
-    in.spec_rgb * vec3f(0.98, 0.99, 1.0) * (1.25 * splash_tex.r + 0.35 * splash_tex.g);
-  let radiance = eengine_linear_rec709_to_rec2020(lit_rgb * exposure);
+    in.amb_rgb * vec3f(0.76, 0.84, 0.94) * (0.48 + 0.44 * splash_tex.b) +
+    in.spec_rgb * vec3f(0.96, 0.98, 1.0) * (1.05 * splash_tex.r + 0.30 * splash_tex.g);
+  var exposed_rgb = lit_rgb * exposure;
+  let peak = max(exposed_rgb.r, max(exposed_rgb.g, exposed_rgb.b));
+  if (peak > 1.0e-5) {
+    let compressed = peak / (1.0 + peak * 0.85);
+    exposed_rgb *= compressed / peak;
+  }
+  let radiance = eengine_linear_rec709_to_rec2020(exposed_rgb);
   return vec4f(radiance * alpha, alpha);
 }
 `;

@@ -180,7 +180,8 @@ fn fog_eval_local_light(
   sample_world: vec3f,
   view_dir: vec3f,
   scattering: vec3f,
-  effective_g: f32
+  effective_g: f32,
+  froxel_dz: f32
 ) -> vec3f {
   let slot = tuple & 0xffffffu;
   var l_pos = vec3f(0.0);
@@ -219,8 +220,13 @@ fn fog_eval_local_light(
     let w = max(1.0 - r2 * r2, 0.0);
     range_window = w * w;
   }
-  let falloff = range_window / max(dist2, 0.04);
-  let phase = fog_hg_phase(clamp(effective_g, -0.92, 0.85), dot(view_dir, l_dir_to));
+  // Frostbite/UE5 finite-froxel kernel + energy-conserving isotropic-blended phase:
+  // eliminates 16-frame Halton Z-jitter core strobing and the 100x front/back phase cliff
+  // on omnidirectional point lights while rendering smooth 360-deg volumetric streetlamp halos.
+  let cell_r = max(0.65, froxel_dz * 0.75);
+  let falloff = range_window / (dist2 + cell_r * cell_r);
+  let local_g = clamp(effective_g * 0.40, -0.35, 0.35);
+  let phase = mix(FOG_INV_4PI, fog_hg_phase(local_g, dot(view_dir, l_dir_to)), 0.55);
   return scattering * l_color * (falloff * l_atten * phase);
 }`
     : "";
@@ -560,6 +566,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     ${
       withLocalLights
         ? `if ((fog.control_and_counts.x & FOG_FLAG_LOCAL_LIGHTS_BIT) != 0u) {
+      let z0_d = fog_froxel_slice_to_depth(f32(id.z) / dims_f.z, near_m, far_m);
+      let z1_d = fog_froxel_slice_to_depth(f32(id.z + 1u) / dims_f.z, near_m, far_m);
+      let froxel_dz = max(z1_d - z0_d, 0.05);
       if (local_light_work.mode == 2u) {
         let view_depth = max(-(local_light_params.view * vec4f(sample_world, 1.0)).z, local_light_params.depth.x);
         let pixel = min(
@@ -571,18 +580,18 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
           let range = local_light_lookup[cluster_idx];
           for (var li = 0u; li < range.count; li++) {
             let tuple = local_light_work.ids[local_light_work.indices_offset + range.offset + li];
-            in_scattering += fog_eval_local_light(tuple, sample_world, view_dir, scattering, effective_g);
+            in_scattering += fog_eval_local_light(tuple, sample_world, view_dir, scattering, effective_g, froxel_dz);
           }
         }
         for (var gi = 0u; gi < local_light_work.global_count; gi++) {
           let tuple = local_light_work.ids[local_light_work.global_offset + gi];
-          in_scattering += fog_eval_local_light(tuple, sample_world, view_dir, scattering, effective_g);
+          in_scattering += fog_eval_local_light(tuple, sample_world, view_dir, scattering, effective_g, froxel_dz);
         }
       } else if (local_light_work.mode == 1u) {
         let light_count = min(local_light_work.admitted, fog.control_and_counts.w);
         for (var li = 0u; li < light_count; li++) {
           let tuple = local_light_work.ids[local_light_work.all_offset + li];
-          in_scattering += fog_eval_local_light(tuple, sample_world, view_dir, scattering, effective_g);
+          in_scattering += fog_eval_local_light(tuple, sample_world, view_dir, scattering, effective_g, froxel_dz);
         }
       }
     }`
@@ -619,7 +628,13 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     }
     let luma_gap = abs(hist_luma - curr_luma) / max(max(hist_luma, curr_luma), 1e-4);
     let mismatch_decay = mix(1.0, 1.0 - luma_gap * 0.75, motion_t);
-    let effective_blend = clamp(reproject_amount * vel_decay * mismatch_decay, 0.0, 0.95);
+    // Transient W6 lightning flashes last 150-350 ms; bypass stale non-flash history during the pulse.
+    let flash_mag = max(
+      fog.lightning_flash_and_sky.r,
+      max(fog.lightning_flash_and_sky.g, fog.lightning_flash_and_sky.b)
+    );
+    let flash_decay = exp(-flash_mag * 3.5);
+    let effective_blend = clamp(reproject_amount * vel_decay * mismatch_decay * flash_decay, 0.0, 0.95);
     current = fog_sanitize_vec4(mix(current, clamped_hist, effective_blend));
   }
 

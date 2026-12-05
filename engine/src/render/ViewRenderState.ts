@@ -106,8 +106,10 @@ export class ViewRenderState {
     this.seed = new NativeTemporalSeed(device, graphics.resource_accounting, programs?.seed);
     this.exposure = new GpuRadiometryPass(
       device,
-      view?.options.fixedExposure === undefined ? config.autoExposure : false,
-      view?.options.fixedExposure ?? config.fixedExposure,
+      view?.options.fixedExposure === undefined
+        ? (programs?.exposure.autoExposure ?? config.autoExposure)
+        : false,
+      view?.options.fixedExposure ?? programs?.exposure.fixedExposure ?? config.fixedExposure,
       // Runtime metering policy (Renderer.setExposureSettings) survives into
       // new Views and device-epoch rebuilds through the source state.
       programs?.exposure.settings ?? config.exposure,

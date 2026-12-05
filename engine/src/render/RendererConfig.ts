@@ -69,7 +69,7 @@ export interface RendererConfig {
   readonly enableVsm?: boolean;
   /** Create physical sky and atmosphere resources. Disabled for geometry-only A-D runs. */
   readonly enablePhysicalEnvironment?: boolean;
-  /** Immutable for the renderer lifetime. False skips metering/adaptation and uses fixedExposure. Default true. */
+  /** Initial automatic GPU exposure mode (runtime-toggleable via Renderer.setAutoExposure). Default true. */
   readonly autoExposure?: boolean;
   /** Fixed scene exposure used when autoExposure is false. Defaults to 1. */
   readonly fixedExposure?: number;
