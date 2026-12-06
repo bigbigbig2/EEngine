@@ -1,6 +1,6 @@
 # EEngine 协作规则
 
-只使用本仓库 `.agents/skills/` 中的 skill。参考资料和工具可以按任务需要使用；**禁止使用子 agent**，所有工作由当前 agent 自行完成。
+只使用本仓库 `.agents/skills/` 中的 skill。参考资料、工具和子 agent 可以按任务需要使用。
 
 EEngine 追求 GPU-Driven、WebGPU Native、AAA 画质和可持续扩展。低内存设备按工作集和能力分档，4 GB 不构成复杂场景或全效果保证。**源码及其直接消费者是唯一最高事实源。**
 
@@ -14,11 +14,11 @@ EEngine 追求 GPU-Driven、WebGPU Native、AAA 画质和可持续扩展。低�
 4. **模块内自主决策。** 实测变差、方案选择、细节 bug、回滚换方案都自行处理。只在以下情况停下来问：要改模块卡范围外的核心系统或外部 ABI 契约；要改验收参数；同一问题 3 种方案仍不达标（附各方案数据）；会破坏 Native Shading 不变量。用户要求暂停则停；客观前置缺失时，先继续不受影响的工作，只在剩余工作确实无法继续时说明缺项，不把它当成完成。
 5. 超过 1 分钟的命令放后台执行；GPU 任务严格串行。
 6. **全库测试只在用户明确下令时运行。** 禁止自行运行 `npm test`（engine）、`npm run test:node`、`npm run check:unit`、`npm run test:infra`、`npm run test:bundle`、`test:distribution`，以及任何 `tests/**` 之类的通配测试选择。模块验证只跑与改动文件直接相关、逐个点名的测试文件（`node tools/test-node.mjs --strict <文件>`），运行前说明文件清单和预计耗时并设超时。
-7. **禁止使用子 agent。** 不得创建、委派、转交或唤醒任何子 agent（含 fork/后台 agent）；分析、实现、验证和长实验全部由当前 agent 自己完成。
+7. **合理使用子 agent。** 可按任务需要委派子 agent 处理独立调研、视觉素材生成或并行只读分析；涉及 GPU 的实验与验证仍须严格串行，避免争抢显卡资源。
 
 ## 命令、搜索与上下文
 
-- **长实验自行执行。** 预计超过几分钟、要反复「改 → 建 → 跑 → 解析」的 GPU 实验（oracle 扫参、实景计时、on/off A/B），由当前 agent 直接用后台任务执行，只汇总结论、关键数值和 `.local/validation/` 下的数据文件路径，不回传原始输出。GPU 串行：同一时刻只允许一个任务占用 GPU。
+- **长实验注意 GPU 串行。** 预计超过几分钟、要反复「改 → 建 → 跑 → 解析」的 GPU 实验（oracle 扫参、实景计时、on/off A/B），用后台任务或串行方式执行，只汇总结论、关键数值和 `.local/validation/` 下的数据文件路径，不回传原始输出。GPU 串行：同一时刻只允许一个任务占用 GPU。
 - **按需读取。** 先用 `rg -n` 定位，大文件只读相关行段；JSON 报告和日志在命令里先汇总，只打印需要的几行；搜索排除构建产物（`.test-dist`、打包文件、wasm 胶水代码）；输出过长时先收窄范围再读。
 - **交接先落盘。** 会话要中断或上下文接近上限时，先把未写入的关键证据、否决方案和未修缺陷记进工作线日志，再换新会话，从工作树和工作线文档恢复，不依赖会话摘要。
 - 工作区有 `.local/`（约 11 万文件、20 GB）和多处 `node_modules`，git 跟踪的只有约 2,600 个文件。**搜索只用 `rg`（遵守 `.gitignore`）或 `git grep`，列文件用 `rg --files` / `git ls-files`。** 不要在仓库根目录用 `Get-ChildItem -Recurse`、递归 `Select-String`、`dir /s`、`find .` 这类不认 ignore 的遍历。
