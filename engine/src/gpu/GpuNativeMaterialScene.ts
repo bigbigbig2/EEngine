@@ -191,6 +191,8 @@ export class GpuNativeMaterialScene {
     string,
     Map<string, ReturnType<typeof nativeSurfacePublicationDescriptors>>
   >();
+  private surfaceDescriptorBuilder = nativeSurfacePublicationDescriptors;
+  private transparencyDescriptorBuilder = nativeTransparencyDescriptor;
   private bindingBuilds = 0;
   private bindingReuses = 0;
   private descriptorBuilds = 0;
@@ -676,6 +678,189 @@ export class GpuNativeMaterialScene {
     return this.upgrade?.ready ? this.upgrade.revision : undefined;
   }
 
+  /**
+   * Dev-only transactional shader hot-swap (0 overhead when uncalled).
+   * Pre-validates every unique generated WGSL module via getCompilationInfo()
+   * BEFORE admitting to AppearanceProgramRegistry so syntax errors never poison
+   * the live scene or registry and roll back atomically.
+   */
+  async hotSwapShaderBuilders(overrides: {
+    readonly surfaceDescriptors?: typeof nativeSurfacePublicationDescriptors;
+    readonly transparencyDescriptor?: typeof nativeTransparencyDescriptor;
+  }): Promise<{ readonly recompiledBins: number; readonly revision: number; readonly bootstrap: boolean }> {
+    if (this.stopped || !this.resident || !this.active) {
+      throw new Error("Native material scene is not resident");
+    }
+    const prevSurface = this.surfaceDescriptorBuilder;
+    const prevTransparency = this.transparencyDescriptorBuilder;
+    const prevDescriptors = this.descriptors;
+    const bootstrap = this.active.bootstrap;
+    const previous = this.candidate ?? this.active;
+    const nextSurface = overrides.surfaceDescriptors ?? prevSurface;
+    const nextTransparency = overrides.transparencyDescriptor ?? prevTransparency;
+
+    // Step 1: Pre-flight WGSL compilation check on candidate descriptors without
+    // touching AppearanceProgramRegistry (which permanently halts on failure).
+    const preflightSources = new Set<string>();
+    const preflightDevice = this.graphics.device;
+    const prevDescriptorsSnap = new Map(this.descriptors);
+    this.surfaceDescriptorBuilder = nextSurface;
+    this.transparencyDescriptorBuilder = nextTransparency;
+    this.descriptors = new Map();
+
+    let snapshot: Snapshot | undefined;
+    try {
+      // Collect candidate WGSL sources by running the pure CPU descriptor builders
+      // on the currently published sources before creating any GPU publication.
+      const prevSources = previous.sources;
+      const preflightLimit = this.graphics.device.limits;
+      const seenKeys = new Set<string>();
+      for (let index = 0; index < prevSources.length; index++) {
+        const src = prevSources[index]!;
+        const profileMeta = this.materialProfiles[index];
+        const binding = this.materialBindings[index]?.bindings;
+        if (!profileMeta || !binding) {
+          continue;
+        }
+        if (profileMeta.transparent) {
+          const td = nextTransparency(src.program, binding.layoutEntries, {
+            provoking: !preflightDevice.features.has("primitive-index" as GPUFeatureName),
+            unlit: profileMeta.unlit,
+            physical: this.physicalSun,
+            vsmFilter: this.vsmFilter,
+            layers: "shade",
+            clouds: this.clouds,
+            fog: this.fog
+          });
+          preflightSources.add(td.source);
+          continue;
+        }
+        const materialTextureCount = binding.layoutEntries.filter((entry) => entry.texture !== undefined).length;
+        const deferredLighting =
+          !bootstrap &&
+          !this.surfaceDiagnostic &&
+          !profileMeta.unlit &&
+          (this.graphics.diagnosticExperiment.nativeCostSlice ?? "G") === "G" &&
+          !this.graphics.diagnosticExperiment.nativeVtProbe;
+        const localShadows =
+          !bootstrap &&
+          this.localLights &&
+          !profileMeta.unlit &&
+          (deferredLighting || 10 + materialTextureCount <= preflightLimit.maxSampledTexturesPerShaderStage);
+        const localContactShadows =
+          localShadows &&
+          (deferredLighting || 11 + materialTextureCount <= preflightLimit.maxSampledTexturesPerShaderStage);
+        const mat = this.materialSources[index]?.material;
+        const foliageOptics =
+          this.hasImpostors ||
+          ((profileMeta.wind || profileMeta.masked || profileMeta.sides === 2) &&
+            Boolean(
+              mat &&
+                (mat.translucency_weight > 0.01 ||
+                  mat.appearance_inputs.get("translucencyWeight") !== undefined)
+            ));
+        const shaderProfile: NativeSurfaceShaderProfile = {
+          diagnostic: this.surfaceDiagnostic,
+          bootstrap,
+          compact: previous.publication.bins.length > 1,
+          clouds: this.clouds,
+          reflections: this.reflections,
+          unlit: profileMeta.unlit,
+          reactive: true,
+          finalPixel: true,
+          deferredLighting,
+          surfaceWeather: this.surfaceWeather,
+          foliageOptics,
+          globalIllumination: !bootstrap,
+          localLights: this.localLights,
+          localShadows,
+          localContactShadows,
+          vsmFilter: this.vsmFilter,
+          ambientOcclusion: bootstrap ? "off" : this.ambientOcclusion,
+          physicalSun: this.physicalSun && !profileMeta.unlit,
+          wind: profileMeta.wind,
+          costSlice: this.graphics.diagnosticExperiment.nativeCostSlice,
+          ...(this.graphics.diagnosticExperiment.nativeVtProbe
+            ? { vtProbe: this.graphics.diagnosticExperiment.nativeVtProbe }
+            : {})
+        };
+        const dedupKey = `${src.program.key}|${JSON.stringify([binding.layoutEntries, shaderProfile])}`;
+        if (seenKeys.has(dedupKey)) {
+          continue;
+        }
+        seenKeys.add(dedupKey);
+        const built = nextSurface(src.program, binding.layoutEntries, shaderProfile, preflightLimit);
+        if (built.descriptor?.source) {
+          preflightSources.add(built.descriptor.source);
+        }
+      }
+
+      const preflightErrors: string[] = [];
+      for (const code of preflightSources) {
+        preflightDevice.pushErrorScope("validation");
+        const module = preflightDevice.createShaderModule({
+          label: "ECP/native-surface-hotswap-preflight",
+          code
+        });
+        const [info, scopeErr] = await Promise.all([
+          module.getCompilationInfo(),
+          preflightDevice.popErrorScope()
+        ]);
+        for (const msg of info.messages) {
+          if (msg.type === "error") {
+            const codeLines = code.split("\n");
+            const snippet = codeLines[msg.lineNum - 1]?.trim() ?? "";
+            preflightErrors.push(
+              `WGSL ${msg.lineNum}:${msg.linePos} ${msg.message}${snippet ? ` | ${snippet}` : ""}`
+            );
+          }
+        }
+        if (scopeErr !== null && preflightErrors.length === 0) {
+          preflightErrors.push(scopeErr.message);
+        }
+      }
+      if (preflightErrors.length > 0) {
+        throw new Error(`NativeSurface WGSL pre-flight failed:\n${preflightErrors.slice(0, 8).join("\n")}`);
+      }
+
+      // Step 2: Pre-flight passed; build and compile real transactional Snapshot.
+      const builtSnapshot = await this.buildSnapshot(bootstrap, previous);
+      if (!builtSnapshot) {
+        throw new Error("Native material scene cancelled during hot-swap");
+      }
+      snapshot = builtSnapshot;
+      await Promise.all([builtSnapshot.publication.ready, this.prepareRasterPrograms(builtSnapshot)]);
+      if (this.stopped) {
+        builtSnapshot.publication.abort();
+        throw new Error("Native material scene stopped during hot-swap");
+      }
+      this.candidate?.publication.abort();
+      builtSnapshot.ready = true;
+      this.candidate = builtSnapshot;
+      if (bootstrap && this.upgrade) {
+        this.upgrade.publication.abort();
+        this.upgrade = null;
+      }
+      this.dirty = false;
+      for (const listener of this.listeners) {
+        listener();
+      }
+      return {
+        recompiledBins: builtSnapshot.publication.bins.length,
+        revision: builtSnapshot.revision,
+        bootstrap
+      };
+    } catch (error) {
+      this.surfaceDescriptorBuilder = prevSurface;
+      this.transparencyDescriptorBuilder = prevTransparency;
+      this.descriptors = prevDescriptorsSnap.size > 0 ? prevDescriptorsSnap : prevDescriptors;
+      if (snapshot && !snapshot.ready) {
+        snapshot.publication.abort();
+      }
+      throw error;
+    }
+  }
+
   private async refreshSnapshot(): Promise<void> {
     let snapshot: Snapshot | undefined;
     this.dirty = false;
@@ -1133,7 +1318,7 @@ export class GpuNativeMaterialScene {
         complete.push({
           ...source,
           forward: {
-            descriptor: nativeTransparencyDescriptor(source.program, bindings[index]!.layoutEntries, {
+            descriptor: this.transparencyDescriptorBuilder(source.program, bindings[index]!.layoutEntries, {
               provoking: !this.graphics.device.features.has("primitive-index" as GPUFeatureName),
               unlit: this.materialProfiles[index]!.unlit,
               physical: this.physicalSun,
@@ -1142,14 +1327,14 @@ export class GpuNativeMaterialScene {
               clouds: this.clouds,
               fog: this.fog
             }),
-            insertion: nativeTransparencyDescriptor(source.program, bindings[index]!.layoutEntries, {
+            insertion: this.transparencyDescriptorBuilder(source.program, bindings[index]!.layoutEntries, {
               provoking: !this.graphics.device.features.has("primitive-index" as GPUFeatureName),
               unlit: true,
               physical: false,
               vsmFilter: this.vsmFilter,
               layers: "insert"
             }),
-            temporal: nativeTransparencyDescriptor(source.program, bindings[index]!.layoutEntries, {
+            temporal: this.transparencyDescriptorBuilder(source.program, bindings[index]!.layoutEntries, {
               provoking: !this.graphics.device.features.has("primitive-index" as GPUFeatureName),
               unlit: true,
               physical: false,
@@ -1220,7 +1405,7 @@ export class GpuNativeMaterialScene {
       }
       if (!descriptor) {
         this.descriptorBuilds++;
-        descriptor = nativeSurfacePublicationDescriptors(
+        descriptor = this.surfaceDescriptorBuilder(
           source.program,
           bindings[index]!.layoutEntries,
           profile,

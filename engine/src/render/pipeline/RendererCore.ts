@@ -137,6 +137,11 @@ import {
 } from "../../debug/EnvironmentManifest.js";
 import { HierarchicalZBuffer } from "../HierarchicalZBuffer.js";
 import type { PerspectiveCamera } from "../../camera/PerspectiveCamera.js";
+import type { XeGtaoTemporal } from "../ao/XeGtaoTemporal.js";
+import type { FogView } from "../environment/FogView.js";
+import type { LightShaftsPass } from "../environment/LightShaftsPass.js";
+import type { CloudView } from "../environment/CloudView.js";
+import type { AtmosphereView } from "../environment/AtmosphereView.js";
 import type { GeometryHierarchyView } from "../../geometry/GeometryHierarchy.js";
 import type { Scene } from "../../scene/Scene.js";
 import type {
@@ -1730,6 +1735,7 @@ export class Renderer {
   }> | null = null;
   private readonly _graphCache = new CompiledFrameGraphCache(8);
   private readonly _programCache = new FrameProgramCache(8);
+  private _hotSwapEpoch = 0;
   protected deviceEpoch = 1;
   packed_visibility_sse_threshold = 4;
   /**
@@ -2193,6 +2199,644 @@ export class Renderer {
   /** Cold diagnostic access to the latest prepared NativeSurface products. */
   inspectSurfaceProducts() {
     return this._defaultViewState?.surface.lastProducts ?? null;
+  }
+
+  /**
+   * Dev-only transactional pass and shader hot-swap (0 cost when uncalled).
+   * Pre-compiles and validates candidate passes/shaders inside a WebGPU
+   * validation error scope BEFORE replacing live references; failures roll
+   * back atomically without touching resident scene geometry or VT textures.
+   */
+  async hotSwapPasses(
+    requests: readonly Readonly<{
+      id: string;
+      module: Readonly<Record<string, unknown>>;
+      exportName?: string;
+    }>[]
+  ): Promise<{
+    readonly ok: boolean;
+    readonly rolledBack: boolean;
+    readonly results: readonly Readonly<{
+      id: string;
+      ok: boolean;
+      rolledBack: boolean;
+      durationMs: number;
+      details?: Record<string, unknown>;
+      error?: string;
+    }>[];
+  }> {
+    if (this._destroyed || this._deviceLost || !this.device) {
+      throw new Error("Renderer is not active for hot-swap");
+    }
+
+    const viewStates = [...new Set([this._defaultViewState, ...this.viewStates.values()])].filter(
+      (state): state is ViewRenderState => Boolean(state && !state.stopped)
+    );
+    const results: Array<{
+      id: string;
+      ok: boolean;
+      rolledBack: boolean;
+      durationMs: number;
+      details?: Record<string, unknown>;
+      error?: string;
+    }> = [];
+
+    const runValidated = async (fn: () => Promise<void>): Promise<void> => {
+      this.device.pushErrorScope("validation");
+      let thrown: unknown = null;
+      try {
+        await fn();
+      } catch (error) {
+        thrown = error;
+      }
+      const gpuErr = await this.device.popErrorScope();
+      if (thrown !== null) {
+        throw thrown;
+      }
+      if (gpuErr !== null) {
+        throw new Error(gpuErr.message);
+      }
+    };
+
+    const clearPipelineReadiness = (): void => {
+      for (const state of viewStates) {
+        this.scenePipelineReadiness.get(state)?.clear();
+      }
+    };
+
+    const retireLater = (destroyables: readonly { destroy?: () => void }[]): void => {
+      this._hotSwapEpoch++;
+      clearPipelineReadiness();
+      const release = () => {
+        for (const item of destroyables) {
+          try {
+            item.destroy?.();
+          } catch {
+            // Best-effort cleanup after GPU fence.
+          }
+        }
+      };
+      void this.device.queue.onSubmittedWorkDone().then(release, release);
+    };
+
+    const resolveExport = <T>(
+      req: Readonly<{ id: string; module: Readonly<Record<string, unknown>>; exportName?: string }>,
+      defaultName: string
+    ): T => {
+      const name = req.exportName ?? defaultName;
+      const value = req.module[name];
+      if (value === undefined) {
+        throw new Error(`Hot-swap target '${req.id}' missing export '${name}'`);
+      }
+      return value as T;
+    };
+
+    // Group native material shader builder updates into one transactional rebuild.
+    let surfaceDescriptorsOverride:
+      | typeof import("../../shaders/native/native_surface.js").nativeSurfacePublicationDescriptors
+      | undefined;
+    let transparencyDescriptorOverride:
+      | typeof import("../../shaders/native/native_transparency.js").nativeTransparencyDescriptor
+      | undefined;
+    const nativeShaderIds: string[] = [];
+
+    // Group NativeSurface lighting pass replacements so both swap together.
+    let directionalCtor:
+      | typeof import("../lighting/OpaqueDirectionalLightPass.js").OpaqueDirectionalLightPass
+      | undefined;
+    let deferredCtor:
+      | typeof import("../lighting/OpaqueDeferredLightingPass.js").OpaqueDeferredLightingPass
+      | undefined;
+    const lightingPassIds: string[] = [];
+
+    for (const req of requests) {
+      if (req.id === "native-surface-shaders") {
+        surfaceDescriptorsOverride = resolveExport(req, "nativeSurfacePublicationDescriptors");
+        nativeShaderIds.push(req.id);
+        continue;
+      }
+      if (req.id === "native-transparency-shaders") {
+        transparencyDescriptorOverride = resolveExport(req, "nativeTransparencyDescriptor");
+        nativeShaderIds.push(req.id);
+        continue;
+      }
+      if (req.id === "opaque-directional") {
+        directionalCtor = resolveExport(req, "OpaqueDirectionalLightPass");
+        lightingPassIds.push(req.id);
+        continue;
+      }
+      if (req.id === "opaque-deferred") {
+        deferredCtor = resolveExport(req, "OpaqueDeferredLightingPass");
+        lightingPassIds.push(req.id);
+        continue;
+      }
+
+      const t0 = performance.now();
+      try {
+        switch (req.id) {
+          case "surface-present": {
+            const Ctor = resolveExport<typeof SurfacePresentPass>(req, "SurfacePresentPass");
+            const formats = [...this.presents.keys()];
+            if (formats.length === 0) {
+              formats.push(this._format);
+            }
+            const debug =
+              this._render_debug_view !== RenderDebugViewValue.None &&
+              !isNativeSurfaceOverlay(this._render_debug_view);
+            const overlay = isNativeSurfaceOverlay(this._render_debug_view);
+            const candidates = new Map<GPUTextureFormat, SurfacePresentPass>();
+            try {
+              await runValidated(async () => {
+                const jobs: Promise<void>[] = [];
+                for (const fmt of formats) {
+                  const profile = fmt === "rgba16float" ? this._displayProfile : "sdr";
+                  const next = new Ctor(this.device, fmt, profile);
+                  next.setToneMapping(this._displayToneMapping);
+                  next.setExposure(this.presentationExposure);
+                  candidates.set(fmt, next);
+                  jobs.push(next.preparePipelines(debug, overlay));
+                }
+                await Promise.all(jobs);
+              });
+            } catch (error) {
+              for (const candidate of candidates.values()) {
+                candidate.destroy();
+              }
+              throw error;
+            }
+            const oldPresents = [...this.presents.values()];
+            this.presents.clear();
+            for (const [fmt, next] of candidates) {
+              this.presents.set(fmt, next);
+            }
+            this._present = candidates.get(this._format) ?? [...candidates.values()][0]!;
+            retireLater(oldPresents);
+            results.push({
+              id: req.id,
+              ok: true,
+              rolledBack: false,
+              durationMs: Math.round((performance.now() - t0) * 100) / 100,
+              details: { formats }
+            });
+            break;
+          }
+          case "bloom": {
+            const Ctor = resolveExport<typeof BloomPass>(req, "BloomPass");
+            const next = new Ctor(this.device);
+            next.setLensFlare(this._lensFlareSettings);
+            try {
+              await runValidated(() => next.preparePipelines());
+            } catch (error) {
+              next.destroy();
+              throw error;
+            }
+            const old = this._bloom;
+            this._bloom = next;
+            retireLater([old]);
+            results.push({
+              id: req.id,
+              ok: true,
+              rolledBack: false,
+              durationMs: Math.round((performance.now() - t0) * 100) / 100
+            });
+            break;
+          }
+          case "local-exposure": {
+            const Ctor = resolveExport<typeof LocalExposurePass>(req, "LocalExposurePass");
+            const next = new Ctor(this.device);
+            try {
+              await runValidated(() => next.preparePipelines());
+            } catch (error) {
+              next.destroy();
+              throw error;
+            }
+            const old = this._localExposure;
+            this._localExposure = next;
+            retireLater([old]);
+            results.push({
+              id: req.id,
+              ok: true,
+              rolledBack: false,
+              durationMs: Math.round((performance.now() - t0) * 100) / 100
+            });
+            break;
+          }
+          case "dof": {
+            const Ctor = resolveExport<typeof DiaphragmDofPass>(req, "DiaphragmDofPass");
+            const next = new Ctor(this.device);
+            try {
+              await runValidated(() => next.preparePipelines());
+            } catch (error) {
+              next.destroy();
+              throw error;
+            }
+            const old = this._depthOfField;
+            this._depthOfField = next;
+            retireLater([old]);
+            results.push({
+              id: req.id,
+              ok: true,
+              rolledBack: false,
+              durationMs: Math.round((performance.now() - t0) * 100) / 100
+            });
+            break;
+          }
+          case "motion-blur": {
+            const Ctor = resolveExport<typeof MotionBlurPass>(req, "MotionBlurPass");
+            const next = new Ctor(this.device);
+            try {
+              await runValidated(() => next.preparePipelines());
+            } catch (error) {
+              next.destroy();
+              throw error;
+            }
+            const old = this._motionBlur;
+            this._motionBlur = next;
+            retireLater([old]);
+            results.push({
+              id: req.id,
+              ok: true,
+              rolledBack: false,
+              durationMs: Math.round((performance.now() - t0) * 100) / 100
+            });
+            break;
+          }
+          case "environment-resolve": {
+            const Ctor = resolveExport<typeof EnvironmentResolvePass>(req, "EnvironmentResolvePass");
+            const next = new Ctor(this.device);
+            try {
+              await runValidated(() => next.preparePipelines());
+            } catch (error) {
+              next.destroy();
+              throw error;
+            }
+            const old = this._environmentResolve;
+            this._environmentResolve = next;
+            retireLater([old]);
+            results.push({
+              id: req.id,
+              ok: true,
+              rolledBack: false,
+              durationMs: Math.round((performance.now() - t0) * 100) / 100
+            });
+            break;
+          }
+          case "render-debug-view": {
+            const Ctor = resolveExport<typeof RenderDebugViewPass>(req, "RenderDebugViewPass");
+            const next = new Ctor(this._graphics);
+            const testView =
+              this._render_debug_view !== RenderDebugViewValue.None
+                ? this._render_debug_view
+                : RenderDebugViewValue.BaseColor;
+            try {
+              await runValidated(() =>
+                next.preparePipelines(
+                  testView,
+                  this._ambientOcclusionSettings.enabled,
+                  ambientOcclusionConsumer(this._ambientOcclusionSettings)
+                )
+              );
+            } catch (error) {
+              next.destroy();
+              throw error;
+            }
+            const old = this._renderDebugViewPass;
+            this._renderDebugViewPass = next;
+            retireLater([old]);
+            results.push({
+              id: req.id,
+              ok: true,
+              rolledBack: false,
+              durationMs: Math.round((performance.now() - t0) * 100) / 100
+            });
+            break;
+          }
+          case "bend-sss": {
+            const Ctor = resolveExport<typeof BendScreenSpaceShadowsPass>(req, "BendScreenSpaceShadowsPass");
+            const next = new Ctor(this.device, this._graphics.resource_accounting);
+            try {
+              await runValidated(() => next.preparePipelines());
+            } catch (error) {
+              next.destroy();
+              throw error;
+            }
+            const old = this._bendSssPass;
+            this._bendSssPass = next;
+            retireLater([old]);
+            results.push({
+              id: req.id,
+              ok: true,
+              rolledBack: false,
+              durationMs: Math.round((performance.now() - t0) * 100) / 100
+            });
+            break;
+          }
+          case "xegtao-prep": {
+            const Ctor = resolveExport<typeof XeGtaoPreparationPass>(req, "XeGtaoPreparationPass");
+            const next = new Ctor(this.device);
+            try {
+              await runValidated(() => next.preparePipelines());
+            } catch (error) {
+              next.destroy();
+              throw error;
+            }
+            const old = this._xeGtaoPreparation;
+            this._xeGtaoPreparation = next;
+            retireLater([old]);
+            results.push({
+              id: req.id,
+              ok: true,
+              rolledBack: false,
+              durationMs: Math.round((performance.now() - t0) * 100) / 100
+            });
+            break;
+          }
+          case "xegtao-main": {
+            const Ctor = resolveExport<typeof XeGtaoMainPass>(req, "XeGtaoMainPass");
+            const next = new Ctor(this.device);
+            try {
+              await runValidated(() => next.preparePipelines(this._ambientOcclusionSettings.mode));
+            } catch (error) {
+              next.destroy();
+              throw error;
+            }
+            const old = this._xeGtaoMain;
+            this._xeGtaoMain = next;
+            retireLater([old]);
+            results.push({
+              id: req.id,
+              ok: true,
+              rolledBack: false,
+              durationMs: Math.round((performance.now() - t0) * 100) / 100
+            });
+            break;
+          }
+          case "xegtao-filter": {
+            const Ctor = resolveExport<typeof XeGtaoFilterPass>(req, "XeGtaoFilterPass");
+            const next = new Ctor(this.device);
+            await runValidated(() => next.preparePipelines(this._ambientOcclusionSettings.mode));
+            this._xeGtaoFilter = next;
+            results.push({
+              id: req.id,
+              ok: true,
+              rolledBack: false,
+              durationMs: Math.round((performance.now() - t0) * 100) / 100
+            });
+            break;
+          }
+          case "xegtao-temporal": {
+            const Ctor = resolveExport<typeof XeGtaoTemporal>(req, "XeGtaoTemporal");
+            const replacements: Array<{ state: ViewRenderState; next: XeGtaoTemporal; old: XeGtaoTemporal }> = [];
+            try {
+              await runValidated(async () => {
+                let firstNext: XeGtaoTemporal | undefined;
+                for (const state of viewStates) {
+                  const next = new Ctor(this.device, this._graphics.resource_accounting, firstNext);
+                  firstNext ??= next;
+                  await next.preparePipelines();
+                  replacements.push({ state, next, old: state.ao });
+                }
+              });
+            } catch (error) {
+              for (const item of replacements) {
+                item.next.destroy();
+              }
+              throw error;
+            }
+            for (const item of replacements) {
+              item.state.ao = item.next;
+              item.state.aoKey = null;
+            }
+            retireLater(replacements.map((item) => item.old));
+            results.push({
+              id: req.id,
+              ok: true,
+              rolledBack: false,
+              durationMs: Math.round((performance.now() - t0) * 100) / 100,
+              details: { views: replacements.length }
+            });
+            break;
+          }
+          case "fog": {
+            const Ctor = resolveExport<typeof FogView>(req, "FogView");
+            const replacements: Array<{ state: ViewRenderState; next: FogView; old: FogView }> = [];
+            try {
+              await runValidated(async () => {
+                for (const state of viewStates) {
+                  const next = new Ctor(this.device, this._graphics.resource_accounting);
+                  await next.prepare();
+                  replacements.push({ state, next, old: state.fog });
+                }
+              });
+            } catch (error) {
+              for (const item of replacements) {
+                item.next.destroy();
+              }
+              throw error;
+            }
+            for (const item of replacements) {
+              item.state.fog = item.next;
+            }
+            retireLater(replacements.map((item) => item.old));
+            results.push({
+              id: req.id,
+              ok: true,
+              rolledBack: false,
+              durationMs: Math.round((performance.now() - t0) * 100) / 100,
+              details: { views: replacements.length }
+            });
+            break;
+          }
+          case "light-shafts": {
+            const Ctor = resolveExport<typeof LightShaftsPass>(req, "LightShaftsPass");
+            const replacements: Array<{ state: ViewRenderState; next: LightShaftsPass; old: LightShaftsPass }> = [];
+            try {
+              await runValidated(async () => {
+                for (const state of viewStates) {
+                  const next = new Ctor(this.device, this._graphics.resource_accounting);
+                  await next.preparePipelines();
+                  replacements.push({ state, next, old: state.lightShafts });
+                }
+              });
+            } catch (error) {
+              for (const item of replacements) {
+                item.next.destroy();
+              }
+              throw error;
+            }
+            for (const item of replacements) {
+              item.state.lightShafts = item.next;
+            }
+            retireLater(replacements.map((item) => item.old));
+            results.push({
+              id: req.id,
+              ok: true,
+              rolledBack: false,
+              durationMs: Math.round((performance.now() - t0) * 100) / 100,
+              details: { views: replacements.length }
+            });
+            break;
+          }
+          case "clouds": {
+            const Ctor = resolveExport<typeof CloudView>(req, "CloudView");
+            const replacements: Array<{ state: ViewRenderState; next: CloudView; old: CloudView }> = [];
+            try {
+              await runValidated(async () => {
+                for (const state of viewStates) {
+                  const next = new Ctor(this.device);
+                  await next.prepare(this.weatherDiagnosticsEnabled());
+                  replacements.push({ state, next, old: state.clouds });
+                }
+              });
+            } catch (error) {
+              for (const item of replacements) {
+                item.next.destroy();
+              }
+              throw error;
+            }
+            for (const item of replacements) {
+              item.state.clouds = item.next;
+            }
+            retireLater(replacements.map((item) => item.old));
+            results.push({
+              id: req.id,
+              ok: true,
+              rolledBack: false,
+              durationMs: Math.round((performance.now() - t0) * 100) / 100,
+              details: { views: replacements.length }
+            });
+            break;
+          }
+          case "atmosphere-view": {
+            const Ctor = resolveExport<typeof AtmosphereView>(req, "AtmosphereView");
+            const replacements: Array<{ state: ViewRenderState; next: AtmosphereView; old: AtmosphereView }> = [];
+            try {
+              await runValidated(async () => {
+                for (const state of viewStates) {
+                  const next = new Ctor(this.device);
+                  await next.preparePipelines();
+                  replacements.push({ state, next, old: state.atmosphereView });
+                }
+              });
+            } catch (error) {
+              for (const item of replacements) {
+                item.next.destroy();
+              }
+              throw error;
+            }
+            for (const item of replacements) {
+              item.state.atmosphereView = item.next;
+            }
+            retireLater(replacements.map((item) => item.old));
+            results.push({
+              id: req.id,
+              ok: true,
+              rolledBack: false,
+              durationMs: Math.round((performance.now() - t0) * 100) / 100,
+              details: { views: replacements.length }
+            });
+            break;
+          }
+          default:
+            throw new Error(`Unknown renderer hot-swap target '${req.id}'`);
+        }
+      } catch (error) {
+        results.push({
+          id: req.id,
+          ok: false,
+          rolledBack: true,
+          durationMs: Math.round((performance.now() - t0) * 100) / 100,
+          error: error instanceof Error ? error.message : String(error)
+        });
+      }
+    }
+
+    if (lightingPassIds.length > 0) {
+      const t0 = performance.now();
+      try {
+        const bendSssActive = [...this.worldStates.keys()].some(
+          (worldScene) => worldScene.contactShadows.enabled === true
+        );
+        let swappedViews = 0;
+        for (const state of viewStates) {
+          await state.surface.hotSwapLightingPasses({
+            DirectionalCtor: directionalCtor,
+            DeferredCtor: deferredCtor,
+            bendSss: bendSssActive
+          });
+          swappedViews++;
+        }
+        const elapsed = Math.round((performance.now() - t0) * 100) / 100;
+        for (const id of lightingPassIds) {
+          results.push({
+            id,
+            ok: true,
+            rolledBack: false,
+            durationMs: elapsed,
+            details: { views: swappedViews }
+          });
+        }
+      } catch (error) {
+        const elapsed = Math.round((performance.now() - t0) * 100) / 100;
+        const message = error instanceof Error ? error.message : String(error);
+        for (const id of lightingPassIds) {
+          results.push({
+            id,
+            ok: false,
+            rolledBack: true,
+            durationMs: elapsed,
+            error: message
+          });
+        }
+      }
+    }
+
+    if (nativeShaderIds.length > 0) {
+      const t0 = performance.now();
+      const nativeScenes = this._graphics.render_world_if_created?.activeNativeMaterialScenes() ?? [];
+      try {
+        const sceneStats: Array<{ recompiledBins: number; revision: number; bootstrap: boolean }> = [];
+        for (const nativeScene of nativeScenes) {
+          sceneStats.push(
+            await nativeScene.hotSwapShaderBuilders({
+              surfaceDescriptors: surfaceDescriptorsOverride,
+              transparencyDescriptor: transparencyDescriptorOverride
+            })
+          );
+        }
+        const elapsed = Math.round((performance.now() - t0) * 100) / 100;
+        for (const id of nativeShaderIds) {
+          results.push({
+            id,
+            ok: true,
+            rolledBack: false,
+            durationMs: elapsed,
+            details: { scenes: sceneStats.length, sceneStats }
+          });
+        }
+      } catch (error) {
+        const elapsed = Math.round((performance.now() - t0) * 100) / 100;
+        const message = error instanceof Error ? error.message : String(error);
+        for (const id of nativeShaderIds) {
+          results.push({
+            id,
+            ok: false,
+            rolledBack: true,
+            durationMs: elapsed,
+            error: message
+          });
+        }
+      }
+    }
+
+    const ok = results.every((r) => r.ok);
+    const rolledBack = results.some((r) => r.rolledBack);
+    if (results.some((r) => r.ok)) {
+      this._hotSwapEpoch++;
+      clearPipelineReadiness();
+      this._frameCoordinator.onFrameAvailable.send0();
+    }
+    return { ok, rolledBack, results };
   }
   setPresentationExposure(value: number): void {
     if (!Number.isFinite(value) || value < 0 || value > 16) {
@@ -5219,7 +5863,7 @@ export class Renderer {
       // Numeric edits remain late-bound; a replacement publication must never
       // reuse the previous owner's code buffers or liveness capacity.
       const visibilityDiagnostics = command.diagnostics?.visibilityDiagnostics ?? false;
-      const graphKey = `view:${descriptor.id}/${state.identity}|${program.key}|ae:${state.exposure.autoExposure ? 1 : 0}|appearance:${materialPublication.identity}/${materialPublication.revision}|geometry:${runtime.virtualGeometry?.bindingEpoch ?? "none"}|diagnostics:${this.diagnosticLayoutKey(visibilityDiagnostics)}`;
+      const graphKey = `view:${descriptor.id}/${state.identity}|${program.key}|ae:${state.exposure.autoExposure ? 1 : 0}|appearance:${materialPublication.identity}/${materialPublication.revision}|geometry:${runtime.virtualGeometry?.bindingEpoch ?? "none"}|diagnostics:${this.diagnosticLayoutKey(visibilityDiagnostics)}|hs:${this._hotSwapEpoch}`;
       const compiled = this._graphCache.getOrCreate(
         graphKey,
         () => {

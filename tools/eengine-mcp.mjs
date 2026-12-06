@@ -132,6 +132,24 @@ const MCP_TOOLS = [
     }
   },
   {
+    name: "ecp_hotswap",
+    description:
+      "Fast in-place hot-swap for Tier 1 WGSL shaders and Tier 2 independent effect passes (~0.15-1.2s, preserves resident geometry/VT cache) with automatic safe state-preserving full-reload fallback for Tier 3/4 core/ABI edits and atomic rollback on WGSL syntax errors.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        files: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional explicit repo-relative modified file paths (auto-detected from Vite moduleGraph when omitted)"
+        },
+        fallbackReload: { type: "boolean", description: "Auto-fallback to state-preserving session.reload for core/ABI edits (default true)" },
+        forceReload: { type: "boolean", description: "Force full state-preserving reload (default false)" },
+        settleFrames: { type: "number", description: "Rendered frames to wait after in-place swap (default 2)" }
+      }
+    }
+  },
+  {
     name: "ecp_call",
     description:
       "Progressive-disclosure universal dispatcher for any ECP domain/action (pass domain='session', action='toolsets' to discover all actions; also supports pipeline.cook and visual.sweep_capture).",
@@ -232,6 +250,10 @@ async function dispatchTool(name, args = {}) {
     case "ecp_perf": {
       const timeoutMs = args.action === "abba" ? 300000 : 180000;
       const res = await daemonRpc("perf", args.action, args.args || {}, { timeoutMs });
+      return makeToolResult(res);
+    }
+    case "ecp_hotswap": {
+      const res = await daemonRpc("dev", "hot_swap", args);
       return makeToolResult(res);
     }
     case "ecp_call": {

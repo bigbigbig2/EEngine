@@ -38,5 +38,7 @@ description: Use when authoring, lighting, lookdev-tuning, visually auditing, or
 ## 工作流 2：日常渲染 / Shader 调试
 
 1. `node tools/ecp.mjs open <example>` 启动常驻 Chrome + Vite（`--headed` 可显示窗口）。
-2. 修改 `engine/src/**`（TS/WGSL）后，执行 `node tools/ecp.mjs reload`——自动导出 `Preset v2` → 热重载最新 Shader/TS → 还原机位、打光与调试视图。
+2. 修改 `engine/src/**`（TS/WGSL）后，优先执行 `node tools/ecp.mjs hotswap`（或 MCP `ecp_hotswap`）：
+   - **第 1 层 WGSL / 第 2 层独立 Pass（Present / ColorGrading / Bloom / LocalExposure / DoF / MotionBlur / AO / Fog / Clouds / LightShafts / Atmosphere / NativeSurface & Deferred 光照）**：不刷新页面、不动已驻留的场景几何与 VT 贴图，亚秒级原地重编替换（WGSL 语法错误自动回滚保留旧管线并返回精确行号）。
+   - **第 3/4 层核心调度 / GPU ABI / 显存驻留**：根据 Vite 真实依赖图自动安全降级为带 `Preset v2` 状态保留的整页重载（也可用 `reload` 或 `hotswap --full-reload` 手动触发）。
 3. 用 `pixel u v` 检查精确线性 HDR 数值（定位 NaN/Inf/负值与曝光异常），用 `sweep` 验证相机运动期时域稳定性，用 `abba` 在同机位同热态下做严格串行 `A → B → B → A` 性能归因。

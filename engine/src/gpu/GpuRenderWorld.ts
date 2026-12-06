@@ -695,6 +695,17 @@ export class GpuRenderWorld {
     return runtime ? (this.publicationSources.get(runtime) ?? null) : null;
   }
 
+  /** Cold diagnostic access to all resident native material scenes for dev shader hot-swap. */
+  activeNativeMaterialScenes(): GpuNativeMaterialScene[] {
+    const scenes: GpuNativeMaterialScene[] = [];
+    for (const runtime of this.byScene.values()) {
+      if (runtime.nativeMaterials !== null) {
+        scenes.push(runtime.nativeMaterials);
+      }
+    }
+    return scenes;
+  }
+
   transparentInstanceCount(scene: Scene): number {
     return this.byScene.get(scene)?.transparentInstanceCount ?? 0;
   }

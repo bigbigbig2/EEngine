@@ -20,6 +20,7 @@ Usage:
   node tools/ecp.mjs examples
   node tools/ecp.mjs open <example|url> [--width N] [--height N] [--query k=v] [--show-ui] [--wait-frames N] [--no-wait-surface] [--wait-settled] [--timeout-ms N]
   node tools/ecp.mjs reload [--no-preserve] [--wait-frames N] [--no-wait-surface] [--wait-settled] [--timeout-ms N]
+  node tools/ecp.mjs hotswap [file1 file2 ...] [--no-fallback] [--full-reload] [--frames N]
   node tools/ecp.mjs logs [--clear] [--limit N]
   node tools/ecp.mjs capture [--out file.png] [--view <debugView>] [--frames N] [--wait-vsm] [--show-ui]
   node tools/ecp.mjs contact-sheet [--views a,b,c,d] [--out file.png] [--columns N] [--tile-width N]
@@ -201,6 +202,17 @@ async function main() {
         waitSurface: flags["no-wait-surface"] ? false : true,
         waitSettled: Boolean(flags["wait-settled"]),
         timeoutMs: flags["timeout-ms"] ? Number(flags["timeout-ms"]) : undefined
+      });
+      printJson(result);
+      return;
+    }
+    case "hotswap": {
+      const result = await daemonRpc("dev", "hot_swap", {
+        files: positionals.length > 0 ? positionals : undefined,
+        fallbackReload: flags["no-fallback"] ? false : true,
+        forceReload: Boolean(flags["full-reload"]),
+        settleFrames: flags.frames ? Number(flags.frames) : undefined,
+        preserveState: !flags["no-preserve"]
       });
       printJson(result);
       return;

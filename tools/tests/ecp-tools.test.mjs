@@ -114,8 +114,8 @@ test("PNG codec round-trips bit-identically and analyzePng/diffPngs/composeConta
   assert.equal(sheetDecoded.height, sheet.height);
 });
 
-test("MCP server exposes concise 8-tool progressive disclosure catalog", () => {
-  assert.equal(MCP_TOOLS.length, 8);
+test("MCP server exposes concise 9-tool progressive disclosure catalog", () => {
+  assert.equal(MCP_TOOLS.length, 9);
   const names = MCP_TOOLS.map((t) => t.name);
   assert.deepEqual(names, [
     "ecp_session",
@@ -125,6 +125,7 @@ test("MCP server exposes concise 8-tool progressive disclosure catalog", () => {
     "ecp_inspect_pixel",
     "ecp_lookdev",
     "ecp_perf",
+    "ecp_hotswap",
     "ecp_call"
   ]);
   for (const tool of MCP_TOOLS) {

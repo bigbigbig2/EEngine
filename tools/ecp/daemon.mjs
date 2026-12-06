@@ -6,6 +6,11 @@ import { spawn } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import { acquireGpuLock, releaseGpuLock } from "./gpu-lock.mjs";
 import { analyzePng, composeContactSheet, diffPngs } from "./image-analysis.mjs";
+import {
+  HOTSWAP_BOUNDARIES,
+  normalizeRepoRelPath,
+  planHotSwap
+} from "./hotswap-planner.mjs";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "../..");
 const ECP_DIR = path.join(REPO_ROOT, ".local", "ecp");
@@ -358,6 +363,119 @@ async function main() {
     let activeUrl = null;
     let viewport = { width: opts.width, height: opts.height };
     let queueTail = Promise.resolve();
+    let lastHotSwapTimestamp = 0;
+    const moduleFingerprints = new Map();
+    const watcherDirtyFiles = new Set();
+
+    const getClientModuleGraph = () =>
+      viteServer?.environments?.client?.moduleGraph ?? viteServer?.moduleGraph ?? null;
+
+    const statFingerprint = (absPath) => {
+      try {
+        const st = fs.statSync(absPath);
+        return `${Math.trunc(st.mtimeMs)}:${st.size}`;
+      } catch {
+        return null;
+      }
+    };
+
+    const snapshotLoadedModules = () => {
+      moduleFingerprints.clear();
+      watcherDirtyFiles.clear();
+      const graph = getClientModuleGraph();
+      if (!graph?.fileToModulesMap) {
+        return;
+      }
+      for (const filePath of graph.fileToModulesMap.keys()) {
+        const rel = normalizeRepoRelPath(filePath, REPO_ROOT);
+        if (!rel || rel.includes("node_modules/")) {
+          continue;
+        }
+        const fp = statFingerprint(filePath);
+        if (fp) {
+          moduleFingerprints.set(rel.toLowerCase(), { rel, absPath: filePath, fp });
+        }
+      }
+    };
+
+    const detectChangedLoadedFiles = () => {
+      const changed = new Map();
+      const graph = getClientModuleGraph();
+      if (graph?.fileToModulesMap) {
+        for (const filePath of graph.fileToModulesMap.keys()) {
+          const rel = normalizeRepoRelPath(filePath, REPO_ROOT);
+          if (!rel || rel.includes("node_modules/")) {
+            continue;
+          }
+          const key = rel.toLowerCase();
+          const fp = statFingerprint(filePath);
+          const prev = moduleFingerprints.get(key);
+          if (!prev) {
+            if (fp) {
+              moduleFingerprints.set(key, { rel, absPath: filePath, fp });
+            }
+          } else if (fp && fp !== prev.fp) {
+            changed.set(key, rel);
+          }
+        }
+      }
+      for (const rel of watcherDirtyFiles) {
+        const key = rel.toLowerCase();
+        if (moduleFingerprints.has(key)) {
+          changed.set(key, rel);
+        }
+      }
+      return [...changed.values()];
+    };
+
+    const buildRelToModulesMap = () => {
+      const graph = getClientModuleGraph();
+      const byRel = new Map();
+      if (!graph?.fileToModulesMap) {
+        return byRel;
+      }
+      for (const [filePath, modSet] of graph.fileToModulesMap.entries()) {
+        const rel = normalizeRepoRelPath(filePath, REPO_ROOT);
+        if (!rel) {
+          continue;
+        }
+        const key = rel.toLowerCase();
+        let list = byRel.get(key);
+        if (!list) {
+          list = [];
+          byRel.set(key, list);
+        }
+        for (const mod of modSet) {
+          list.push(mod);
+        }
+      }
+      return byRel;
+    };
+
+    const buildBrowserModuleUrl = (relPath, relToMods, timestamp) => {
+      const mods = relToMods.get(relPath.toLowerCase());
+      let rawUrl = null;
+      if (mods && mods.length > 0) {
+        const preferred = mods.find((m) => m.url && !m.url.includes("?")) ?? mods[0];
+        rawUrl = preferred?.url ?? null;
+      }
+      if (!rawUrl) {
+        const abs = path.resolve(REPO_ROOT, relPath).replaceAll("\\", "/");
+        rawUrl = `/@fs/${abs.startsWith("/") ? abs.slice(1) : abs}`;
+      }
+      const parsed = new URL(rawUrl, viteOrigin);
+      parsed.searchParams.set("t", String(timestamp));
+      return parsed.href;
+    };
+
+    if (viteServer.watcher) {
+      viteServer.watcher.on("change", (changedAbs) => {
+        const rel = normalizeRepoRelPath(changedAbs, REPO_ROOT);
+        if (rel && !rel.includes("node_modules/")) {
+          watcherDirtyFiles.add(rel);
+        }
+      });
+    }
 
     const runExclusive = (fn) => {
       const next = queueTail.then(fn, fn);
@@ -511,6 +629,7 @@ async function main() {
         const status = await callBridge("session", "status", {});
         const health = await callBridge("session", "health", {});
         const uiAndHealthMs = Date.now() - tUi;
+        snapshotLoadedModules();
         writeStateFile();
         return {
           opened: true,
@@ -574,6 +693,7 @@ async function main() {
         const status = await callBridge("session", "status", {});
         const health = await callBridge("session", "health", {});
         const uiAndHealthMs = Date.now() - tUi;
+        snapshotLoadedModules();
         return {
           reloaded: true,
           preservedState: Boolean(savedPreset),
@@ -605,6 +725,8 @@ async function main() {
             "session.open",
             "session.reload",
             "session.logs",
+            "dev.hot_swap",
+            "dev.hot_swap_targets",
             "visual.capture",
             "visual.contact_sheet",
             "visual.diff",
@@ -973,6 +1095,202 @@ async function main() {
           elapsedMs: Date.now() - t0,
           cookLogTail: cookResult.stdout.trim(),
           mounted
+        };
+      }
+
+      // ── Daemon-level Dev Hot-Swap (Tier 1 WGSL + Tier 2 Pass + Tier 3/4 Auto-Fallback) ──
+      if (domain === "dev" && action === "hot_swap_targets") {
+        return {
+          targets: HOTSWAP_BOUNDARIES
+        };
+      }
+      if (domain === "dev" && action === "hot_swap") {
+        if (!activeUrl) {
+          throw new Error("No scene is currently open. Call session.open first.");
+        }
+        const totalStart = Date.now();
+        const tDetect = Date.now();
+        const explicitFiles = Array.isArray(args.files)
+          ? args.files.filter((f) => typeof f === "string" && f.trim().length > 0)
+          : [];
+        const detectedFiles = explicitFiles.length > 0 ? explicitFiles : detectChangedLoadedFiles();
+        const detectMs = Date.now() - tDetect;
+
+        if (args.forceReload === true) {
+          const reloadResult = await handleRpc("session", "reload", {
+            preserveState: args.preserveState !== false,
+            waitFrames: args.waitFrames,
+            waitSurface: args.waitSurface,
+            waitSettled: args.waitSettled,
+            timeoutMs: args.timeoutMs
+          });
+          return {
+            ok: true,
+            mode: "full-reload",
+            tier: 3,
+            changedFiles: detectedFiles,
+            fallbackReason: "Explicit full reload requested (--full-reload)",
+            leaks: [],
+            reloadResult,
+            timings: {
+              detectMs,
+              totalMs: Date.now() - totalStart
+            }
+          };
+        }
+
+        const tPlan = Date.now();
+        const relToMods = buildRelToModulesMap();
+        const plan = planHotSwap({
+          changedFiles: detectedFiles,
+          repoRoot: REPO_ROOT,
+          getImporters: (relPath) => {
+            const mods = relToMods.get(relPath.toLowerCase());
+            if (!mods) {
+              return [];
+            }
+            const out = [];
+            for (const mod of mods) {
+              for (const imp of mod.importers ?? []) {
+                if (imp?.file) {
+                  out.push(imp.file);
+                }
+              }
+            }
+            return out;
+          }
+        });
+        const planMs = Date.now() - tPlan;
+
+        if (plan.mode === "noop") {
+          return {
+            ok: true,
+            mode: "noop",
+            tier: 0,
+            changedFiles: [],
+            targets: [],
+            message: "No loaded engine modules changed since last open/reload/hot-swap.",
+            timings: {
+              detectMs,
+              planMs,
+              totalMs: Date.now() - totalStart
+            }
+          };
+        }
+
+        if (plan.mode === "full-reload") {
+          if (args.fallbackReload === false) {
+            return {
+              ok: false,
+              mode: "fallback-required",
+              tier: plan.tier,
+              changedFiles: plan.changedFiles,
+              targets: plan.targets.map((t) => t.id),
+              leaks: plan.leaks,
+              fallbackReason: plan.fallbackReason,
+              timings: {
+                detectMs,
+                planMs,
+                totalMs: Date.now() - totalStart
+              }
+            };
+          }
+          const reloadResult = await handleRpc("session", "reload", {
+            preserveState: args.preserveState !== false,
+            waitFrames: args.waitFrames,
+            waitSurface: args.waitSurface,
+            waitSettled: args.waitSettled,
+            timeoutMs: args.timeoutMs
+          });
+          return {
+            ok: true,
+            mode: "full-reload",
+            tier: plan.tier,
+            changedFiles: plan.changedFiles,
+            leaks: plan.leaks,
+            fallbackReason: plan.fallbackReason,
+            reloadResult,
+            timings: {
+              detectMs,
+              planMs,
+              reloadMs: reloadResult.reloadMs,
+              totalMs: Date.now() - totalStart
+            }
+          };
+        }
+
+        // Execute Tier 1 / Tier 2 in-place hot-swap without page reload or scene asset rebuild.
+        const tInvalidate = Date.now();
+        const timestamp = Math.max(Date.now(), lastHotSwapTimestamp + 1);
+        lastHotSwapTimestamp = timestamp;
+        const graph = getClientModuleGraph();
+        if (graph) {
+          const seen = new Set();
+          for (const rel of plan.invalidateFiles) {
+            const mods = relToMods.get(rel.toLowerCase());
+            if (!mods) {
+              continue;
+            }
+            for (const mod of mods) {
+              graph.invalidateModule(mod, seen, timestamp, true);
+              mod.lastHMRTimestamp = timestamp;
+            }
+          }
+        }
+        const bridgeTargets = plan.targets.map((target) => ({
+          id: target.id,
+          exportName: target.exportName,
+          moduleUrl: buildBrowserModuleUrl(target.relPath, relToMods, timestamp)
+        }));
+        const invalidateMs = Date.now() - tInvalidate;
+
+        const tSwap = Date.now();
+        const swapReport = await callBridge("dev", "hot_swap", {
+          targets: bridgeTargets,
+          settleFrames: args.settleFrames ?? 2
+        });
+        const swapWallMs = Date.now() - tSwap;
+
+        if (swapReport.ok) {
+          // Commit updated file fingerprints only after hot-swap succeeds;
+          // rolled-back edits remain dirty so the next fixed edit is detected cleanly.
+          for (const rel of plan.changedFiles) {
+            const key = rel.toLowerCase();
+            const absPath = path.resolve(REPO_ROOT, rel);
+            const fp = statFingerprint(absPath);
+            if (fp) {
+              moduleFingerprints.set(key, { rel, absPath, fp });
+            }
+            for (const dirty of [...watcherDirtyFiles]) {
+              if (dirty.toLowerCase() === key) {
+                watcherDirtyFiles.delete(dirty);
+              }
+            }
+          }
+        }
+
+        return {
+          ok: swapReport.ok,
+          rolledBack: swapReport.rolledBack,
+          mode: "hot-swap",
+          tier: plan.tier,
+          changedFiles: plan.changedFiles,
+          invalidatedCount: plan.invalidateFiles.length,
+          targets: plan.targets.map((t) => ({ id: t.id, tier: t.tier, relPath: t.relPath })),
+          results: swapReport.results,
+          timings: {
+            detectMs,
+            planMs,
+            invalidateMs,
+            importMs: swapReport.timings?.importMs ?? null,
+            swapMs: swapReport.timings?.swapMs ?? null,
+            settleMs: swapReport.timings?.settleMs ?? null,
+            swapWallMs,
+            totalMs: Date.now() - totalStart
+          },
+          status: swapReport.status,
+          health: swapReport.health,
+          recentErrors: pageLogs.filter((l) => l.kind !== "console.warning").slice(-10)
         };
       }
 

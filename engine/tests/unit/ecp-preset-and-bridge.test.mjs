@@ -176,7 +176,8 @@ test("EngineAgentBridge supports camera, scene, lights, materials, and checkpoin
   bridge.bindFrame(null, scene, camera);
 
   assert.equal(bridge.toolsets(), ECP_TOOLSETS);
-  assert.equal(ECP_TOOLSETS.length, 6);
+  assert.equal(ECP_TOOLSETS.length, 7);
+  assert.ok(ECP_TOOLSETS.some((t) => t.domain === "dev"));
 
   await bridge.invoke("scene", "checkpoint_save", { name: "initial" });
   const added = await bridge.invoke("scene", "upsert_light", {

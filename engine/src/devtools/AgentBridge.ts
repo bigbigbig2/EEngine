@@ -146,6 +146,14 @@ export const ECP_TOOLSETS: readonly EcpToolsetSpec[] = Object.freeze([
       { action: "set_effects", summary: "Toggle AO/SSSR/GI/shadows/bloom/temporal/HZB/renderScale and invalidate history" },
       { action: "compare", summary: "Run canonical CaptureCompare between two CaptureDocuments", params: { baseline: "CaptureDocument", candidate: "CaptureDocument" } }
     ]
+  },
+  {
+    domain: "dev",
+    description: "In-place Tier 1 WGSL shader and Tier 2 independent pass hot-swap without reloading scene assets",
+    actions: [
+      { action: "hot_swap", summary: "Dynamically load fresh Vite modules and transactionally replace target passes/shaders in place", params: { targets: "Array<{id,moduleUrl,exportName?}>", settleFrames: "number?" } },
+      { action: "hot_swap_targets", summary: "List engine-supported in-place hot-swap target IDs" }
+    ]
   }
 ]);
 
@@ -413,6 +421,8 @@ export class EngineAgentBridge {
         return this.handleVisual(action, args);
       case "perf":
         return this.handlePerf(action, args);
+      case "dev":
+        return this.handleDev(action, args);
       default:
         throw new Error(`Unknown ECP domain '${domain}'. Call toolsets() to inspect available domains.`);
     }
@@ -1866,6 +1876,101 @@ export class EngineAgentBridge {
       vsmBudget: renderer.vsmSettings.dirtyPageBudget,
       sseThreshold: roundNum(renderer.packed_visibility_sse_threshold, 3)
     };
+  }
+
+  // ── Domain 7: dev (Tier 1 WGSL + Tier 2 Pass hot-swap) ──────────────────
+
+  private async handleDev(action: string, args: Record<string, unknown>): Promise<unknown> {
+    const renderer = this.requireRenderer();
+    switch (action) {
+      case "hot_swap_targets": {
+        return {
+          targets: [
+            "surface-present",
+            "bloom",
+            "local-exposure",
+            "dof",
+            "motion-blur",
+            "environment-resolve",
+            "render-debug-view",
+            "bend-sss",
+            "xegtao-prep",
+            "xegtao-main",
+            "xegtao-filter",
+            "xegtao-temporal",
+            "fog",
+            "light-shafts",
+            "clouds",
+            "atmosphere-view",
+            "opaque-directional",
+            "opaque-deferred",
+            "native-surface-shaders",
+            "native-transparency-shaders"
+          ]
+        };
+      }
+      case "hot_swap": {
+        const rawTargets = args.targets;
+        if (!Array.isArray(rawTargets) || rawTargets.length === 0) {
+          throw new Error("dev.hot_swap requires a non-empty targets array");
+        }
+        const tImport = performance.now();
+        const loaded: Array<{
+          id: string;
+          module: Record<string, unknown>;
+          exportName?: string;
+        }> = [];
+        for (const raw of rawTargets) {
+          if (!raw || typeof raw !== "object") {
+            throw new Error("Invalid hot_swap target descriptor");
+          }
+          const entry = raw as Record<string, unknown>;
+          const id = typeof entry.id === "string" ? entry.id : "";
+          const moduleUrl = typeof entry.moduleUrl === "string" ? entry.moduleUrl : "";
+          const exportName = typeof entry.exportName === "string" ? entry.exportName : undefined;
+          if (!id || !moduleUrl) {
+            throw new Error("Each hot_swap target requires non-empty id and moduleUrl");
+          }
+          const mod = (await import(/* @vite-ignore */ moduleUrl)) as Record<string, unknown>;
+          loaded.push({ id, module: mod, exportName });
+        }
+        const importMs = Math.round((performance.now() - tImport) * 100) / 100;
+
+        const tSwap = performance.now();
+        const report = await renderer.hotSwapPasses(loaded);
+        const swapMs = Math.round((performance.now() - tSwap) * 100) / 100;
+
+        const settleFrames =
+          typeof args.settleFrames === "number" && Number.isFinite(args.settleFrames)
+            ? Math.max(0, Math.min(30, Math.floor(args.settleFrames)))
+            : 2;
+        const tSettle = performance.now();
+        if (report.ok && settleFrames > 0) {
+          const startFrame = renderer.frame_count;
+          const deadline = performance.now() + 8000;
+          while (renderer.frame_count < startFrame + settleFrames && performance.now() < deadline) {
+            await nextAnimationFrame();
+          }
+          await renderer.device.queue.onSubmittedWorkDone();
+        }
+        const settleMs = Math.round((performance.now() - tSettle) * 100) / 100;
+
+        return {
+          ok: report.ok,
+          rolledBack: report.rolledBack,
+          results: report.results,
+          timings: {
+            importMs,
+            swapMs,
+            settleMs
+          },
+          status: this.sessionStatus(),
+          health: this.sessionHealth()
+        };
+      }
+      default:
+        throw new Error(`Unknown dev action '${action}'`);
+    }
   }
 }
 

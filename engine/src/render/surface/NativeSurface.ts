@@ -234,8 +234,8 @@ interface ExtentAllocation {
 export class NativeSurface {
   private readonly bindGroups = new GpuBindGroupCache();
   readonly tiles: NativeExecutionTiles;
-  readonly directional: OpaqueDirectionalLightPass;
-  readonly deferredLighting: OpaqueDeferredLightingPass;
+  directional: OpaqueDirectionalLightPass;
+  deferredLighting: OpaqueDeferredLightingPass;
   private directionalEncoded = false;
   private currentFrameIndex = -1;
   private currentReflectionMaxAlpha = 0;
@@ -274,6 +274,100 @@ export class NativeSurface {
       jobs.push(this.deferredLighting.prepare(profile));
     }
     await Promise.all(jobs);
+  }
+
+  /**
+   * Dev-only transactional hot-swap for OpaqueDirectionalLightPass /
+   * OpaqueDeferredLightingPass. Compiles and validates candidate pipelines
+   * against active profiles before replacing live owners; rolls back cleanly on error.
+   */
+  async hotSwapLightingPasses(overrides: {
+    readonly DirectionalCtor?: typeof OpaqueDirectionalLightPass;
+    readonly DeferredCtor?: typeof OpaqueDeferredLightingPass;
+    readonly bendSss?: boolean;
+  }): Promise<{ readonly directional: boolean; readonly deferred: boolean }> {
+    if (this.destroyed) {
+      throw new Error("NativeSurface is destroyed");
+    }
+    const activeState = this.state ?? this.preparedState;
+    const publication = activeState?.publication ?? null;
+    const windEnabled = publication ? publication.rasterClasses.some((rc) => rc.wind === true) : false;
+    const bendSss = overrides.bendSss === true;
+
+    let nextDirectional: OpaqueDirectionalLightPass | null = null;
+    let nextDeferred: OpaqueDeferredLightingPass | null = null;
+
+    this.device.pushErrorScope("validation");
+    let compileError: unknown = null;
+    try {
+      const jobs: Promise<void>[] = [];
+      if (overrides.DirectionalCtor) {
+        nextDirectional = new overrides.DirectionalCtor(this.device);
+        if (publication && publication.opaqueDirectionalProfiles.length > 0) {
+          for (const profile of publication.opaqueDirectionalProfiles) {
+            jobs.push(nextDirectional.prepare(profile.filter, profile.clouds, windEnabled, bendSss));
+          }
+        } else if (activeState?.directionalProfile) {
+          const p = activeState.directionalProfile;
+          jobs.push(nextDirectional.prepare(p.filter, p.clouds, p.windEnabled, bendSss));
+        } else {
+          jobs.push(nextDirectional.prepare("stable-pcf", false, false, false));
+        }
+      }
+      if (overrides.DeferredCtor) {
+        nextDeferred = new overrides.DeferredCtor(this.device);
+        if (publication && publication.deferredLightingProfiles.length > 0) {
+          for (const profile of publication.deferredLightingProfiles) {
+            jobs.push(nextDeferred.prepare(profile));
+          }
+        } else if (activeState?.deferredProfile) {
+          jobs.push(nextDeferred.prepare(activeState.deferredProfile));
+        } else {
+          jobs.push(
+            nextDeferred.prepare({
+              physicalSun: true,
+              globalIllumination: false,
+              localLights: true,
+              localShadows: false,
+              localContactShadows: false,
+              ambientOcclusion: "scalar",
+              reflections: "off"
+            })
+          );
+        }
+      }
+      await Promise.all(jobs);
+    } catch (error) {
+      compileError = error;
+    }
+    const validationErr = await this.device.popErrorScope();
+    if (compileError !== null || validationErr !== null) {
+      nextDirectional?.destroy();
+      nextDeferred?.destroy();
+      throw compileError ?? new Error(validationErr!.message);
+    }
+
+    const oldDirectional = nextDirectional ? this.directional : null;
+    const oldDeferred = nextDeferred ? this.deferredLighting : null;
+    if (nextDirectional) {
+      this.directional = nextDirectional;
+    }
+    if (nextDeferred) {
+      this.deferredLighting = nextDeferred;
+    }
+    this.bindGroups.clear();
+
+    if (oldDirectional || oldDeferred) {
+      const retire = () => {
+        oldDirectional?.destroy();
+        oldDeferred?.destroy();
+      };
+      void this.lastCompletion.then(retire, retire);
+    }
+    return {
+      directional: Boolean(nextDirectional),
+      deferred: Boolean(nextDeferred)
+    };
   }
   private neutralEntries: readonly GPUBindGroupEntry[] | null = null;
   private neutralEnvironmentEntries: readonly GPUBindGroupEntry[] | null = null;

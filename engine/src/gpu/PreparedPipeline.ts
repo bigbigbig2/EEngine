@@ -85,6 +85,28 @@ export class PreparedRenderPipeline {
         this.queue.assertAlive();
         this.pipeline = pipeline;
       })
+      .catch(async (cause: unknown) => {
+        const modules = new Set<GPUShaderModule>([this.descriptor.vertex.module]);
+        if (this.descriptor.fragment) {
+          modules.add(this.descriptor.fragment.module);
+        }
+        const lines: string[] = [];
+        for (const module of modules) {
+          const info = await module.getCompilationInfo();
+          for (const message of info.messages) {
+            if (message.type === "error") {
+              lines.push(`${message.lineNum}:${message.linePos} ${message.message}`);
+            }
+          }
+        }
+        if (lines.length === 0) {
+          throw cause;
+        }
+        throw new Error(
+          `${this.descriptor.label ?? "Render pipeline"}: ${lines.join("\n")}`,
+          { cause }
+        );
+      })
       .finally(() => {
         this.pending = null;
       }));
