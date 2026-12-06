@@ -746,4 +746,19 @@ export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
     domain: "gpu" as const,
     role: "production" as const,
   })),
+  { id: 350, owner: "LightShaftsPass", name: "LightShafts/clear", domain: "gpu", role: "production" },
+  { id: 351, owner: "LightShaftsPass", name: "LightShafts/occlusion", domain: "gpu", role: "production" },
+  { id: 352, owner: "LightShaftsPass", name: "LightShafts/radial blur", domain: "gpu", role: "production" },
+  { id: 353, owner: "LocalExposurePass", name: "LocalExposure/splat", domain: "gpu", role: "production" },
+  { id: 354, owner: "LocalExposurePass", name: "LocalExposure/blur", domain: "gpu", role: "production" },
+  {
+    id: 355,
+    owner: "ViewGeometryExecution",
+    name: "Geometry/empty visibility clear",
+    domain: "gpu",
+    role: "production"
+  },
+  { id: 356, owner: "ViewOutputPass", name: "View/viewport output", domain: "gpu", role: "production" },
+  { id: 357, owner: "GI", name: "GI/LBVH build & refit", domain: "gpu", role: "production" },
+  { id: 358, owner: "GI", name: "GI/world trace", domain: "gpu", role: "production" },
 ];

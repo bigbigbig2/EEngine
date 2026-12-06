@@ -1,4 +1,5 @@
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
+import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import { GI_WORLD_TRACE_HIT_BYTES, GI_WORLD_TRACE_RAY_BYTES, GI_WORLD_TRACE_WGSL,
   GI_WORLD_TRACE_WORKGROUP } from "../../shaders/gi/gi_world_trace.js";
@@ -70,7 +71,7 @@ export class GiWorldTrace {
         { binding: 6, resource: { buffer: hits, size: count * GI_WORLD_TRACE_HIT_BYTES } },
       ],
     });
-    const pass = command.gpu_encoder.beginComputePass({ label: "GI world trace batch" });
+    const pass = beginNativeComputePass(command, 358, { label: "GI world trace batch" });
     pass.setPipeline(this.pipeline);
     pass.setBindGroup(0, group);
     pass.dispatchWorkgroups(Math.ceil(count / GI_WORLD_TRACE_WORKGROUP));

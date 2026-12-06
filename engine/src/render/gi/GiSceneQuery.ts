@@ -1,4 +1,5 @@
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
+import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { PipelineCompilationPriority, PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import type { ResourceAccounting } from "../../gpu/ResourceAccounting.js";
 import type { GeometryQueryGeometryLease } from "../../gpu/VirtualGeometryResidency.js";
@@ -350,7 +351,7 @@ export class GiSceneQuery extends GiGpuOwner {
 
   private encodeTopLevelBuild(command: GPUCommandContext): void {
     if (this.lbvhScratch === null) {
-      const pass = command.gpu_encoder.beginComputePass({ label: "GI build instance index" });
+      const pass = beginNativeComputePass(command, 357, { label: "GI build instance index" });
       pass.setPipeline(this.buildTop);
       pass.setBindGroup(0, this.topResources);
       pass.dispatchWorkgroups(1);
@@ -360,7 +361,7 @@ export class GiSceneQuery extends GiGpuOwner {
     // G3c: multi-dispatch 32-bit Morton + 4-pass 8-bit Radix Sort + Leaf Write + Level Refit
     const s = this.lbvhScratch;
     const groups = Math.ceil(this.leafCount / 256);
-    const pass = command.gpu_encoder.beginComputePass({ label: "GI LBVH top-level build" });
+    const pass = beginNativeComputePass(command, 357, { label: "GI LBVH top-level build" });
     pass.setPipeline(this.lbvh.morton);
     pass.setBindGroup(0, this.device.createBindGroup({
       layout: this.lbvh.morton.getBindGroupLayout(0),
@@ -435,13 +436,13 @@ export class GiSceneQuery extends GiGpuOwner {
     }
     this.encodeTopLevelBuild(command);
     if (initialBuild) {
-      const pass = command.gpu_encoder.beginComputePass({ label: "GI leaf index refit" });
+      const pass = beginNativeComputePass(command, 357, { label: "GI leaf index refit" });
       pass.setPipeline(this.refit);
       pass.setBindGroup(0, this.refitResources);
       pass.dispatchWorkgroups(1);
       pass.end();
       if (this.triangleCache !== null && this.cached !== undefined) {
-        const build = command.gpu_encoder.beginComputePass({ label: "GI decode retained leaf positions" });
+        const build = beginNativeComputePass(command, 357, { label: "GI decode retained leaf positions" });
         build.setPipeline(this.cached[0]);
         for (const segment of this.triangleBuild) {
           build.setBindGroup(0, segment.group);

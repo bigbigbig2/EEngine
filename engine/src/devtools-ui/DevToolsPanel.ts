@@ -1841,12 +1841,15 @@ export class DevToolsPanel {
 
       if (this.tab === "Overview") {
         this.timeline(frame);
+        if (this.scopeOwner) {
+          this.metrics(frame, null);
+        }
       }
 
       const groups: Record<string, string[]> = {
         Geometry: ["geometry"],
         Visibility: ["visibility"],
-        Surface: ["surface", "lighting", "gi", "temporal"],
+        Surface: ["surface", "lighting", "gi", "temporal", "fog", "transparency"],
         VSM: ["vsm"]
       };
       if (groups[this.tab]) {
@@ -2030,9 +2033,10 @@ export class DevToolsPanel {
     const rect = this.canvas.getBoundingClientRect();
     if (rect.width === 0 || rect.height === 0) return;
 
-    this.canvas.width = rect.width * window.devicePixelRatio;
-    this.canvas.height = rect.height * window.devicePixelRatio;
-    ctx.scale(window.devicePixelRatio, window.devicePixelRatio);
+    const dpr = window.devicePixelRatio || 1;
+    this.canvas.width = Math.round(rect.width * dpr);
+    this.canvas.height = Math.round(rect.height * dpr);
+    ctx.scale(dpr, dpr);
 
     const w = rect.width;
     const h = rect.height;
@@ -2071,7 +2075,7 @@ export class DevToolsPanel {
     ctx.fillText("0.00 ms", this.timelinePanX + 16, 16);
     ctx.fillText(
       totalDuration.toFixed(3) + (summary.commandMs === null ? " ms (observed only)" : " ms (command)"),
-      this.timelinePanX + availableW - 70,
+      Math.max(this.timelinePanX + 86, this.timelinePanX + availableW - 92),
       16,
     );
 
@@ -2166,8 +2170,9 @@ export class DevToolsPanel {
 
     sorted.forEach((timing, idx) => {
       const scope = this.port.read.catalog.scope(timing.scopeId);
-      const percent =
-        totalDuration > 0 ? (((timing.durationMs ?? 0) / totalDuration) * 100).toFixed(1) : "0.0";
+      const rawPercent = totalDuration > 0 ? ((timing.durationMs ?? 0) / totalDuration) * 100 : 0;
+      const percent = rawPercent.toFixed(1);
+      const barWidthPct = Math.max(0, Math.min(100, rawPercent)).toFixed(1);
       const item = this.node("div");
       item.className = "ranking-item";
 
@@ -2179,7 +2184,7 @@ export class DevToolsPanel {
         color = "var(--color-post)";
 
       item.innerHTML = `
-        <div class="ranking-bar-bg" style="width: ${percent}%; background: ${color};"></div>
+        <div class="ranking-bar-bg" style="width: ${barWidthPct}%; background: ${color};"></div>
         <span class="ranking-order">0${idx + 1}</span>
         <span class="ranking-name" title="${scope.name}">${scope.name}</span>
         <span class="ranking-duration">${this.ms(timing.durationMs)}</span>

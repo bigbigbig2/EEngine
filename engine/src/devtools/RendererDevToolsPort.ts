@@ -18,6 +18,8 @@ import type {
 
 // These existing debug products require the actual XeGTAO intermediate owner.
 const AO_INTERMEDIATE_VIEWS: readonly RenderDebugView[] = [
+  DebugView.AoSpatial,
+  DebugView.AoTemporal,
   DebugView.AoRaw,
   DebugView.AoEdges,
   DebugView.AoNormal,

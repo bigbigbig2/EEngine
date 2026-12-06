@@ -1,4 +1,4 @@
-import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
+import { beginNativeComputePass, beginNativeRenderPass } from "../../devtools/NativeScopes.js";
 import { PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
@@ -1071,19 +1071,17 @@ export class SssrRuntime {
       }
       const captureTemporal = input.capture?.lobe === lobe && input.capture.mode === "reprojected";
       if (captureTemporal) {
-        encoder
-          .beginRenderPass({
-            label: "SSSR/clear temporal capture",
-            colorAttachments: [
-              {
-                view: this.view(set.temporal),
-                loadOp: "clear",
-                storeOp: "store",
-                clearValue: { r: 0, g: 0, b: 0, a: 0 }
-              }
-            ]
-          })
-          .end();
+        beginNativeRenderPass(encoder, 183, {
+          label: "SSSR/clear temporal capture",
+          colorAttachments: [
+            {
+              view: this.view(set.temporal),
+              loadOp: "clear",
+              storeOp: "store",
+              clearValue: { r: 0, g: 0, b: 0, a: 0 }
+            }
+          ]
+        }).end();
       }
       this.dispatchCommon(
         encoder,

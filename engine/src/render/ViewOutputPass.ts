@@ -1,5 +1,6 @@
 import { PreparedRenderPipeline } from "../gpu/PreparedPipeline.js";
 import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
+import { beginNativeRenderPass } from "../devtools/NativeScopes.js";
 
 const SOURCE = /* wgsl */ `
 @group(0) @binding(0) var image: texture_2d<f32>;
@@ -59,7 +60,7 @@ export class ViewOutputPass {
         { binding: 1, resource: { buffer: this.origins } }
       ]
     });
-    const pass = command.gpu_encoder.beginRenderPass({
+    const pass = beginNativeRenderPass(command, 356, {
       label: "View/viewport output",
       colorAttachments: [{ view: target.createView(), loadOp: "load", storeOp: "store" }]
     });

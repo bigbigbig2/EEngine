@@ -434,7 +434,7 @@ export class LocalExposurePass {
           layout: this.clearLayout!,
           entries: [{ binding: 0, resource: { buffer: splatBuf } }]
         });
-        const pClear = beginNativeComputePass(command, 167, { label: "LocalExposure/clear_splat" });
+        const pClear = beginNativeComputePass(command, 353, { label: "LocalExposure/clear_splat" });
         pClear.setPipeline(this.clearPipeline!.requirePrepared());
         pClear.setBindGroup(0, clearBg);
         pClear.dispatchWorkgroups(Math.ceil(LOCAL_EXPOSURE_VOXEL_COUNT / 256));
@@ -451,7 +451,7 @@ export class LocalExposurePass {
             { binding: 4, resource: { buffer: splatBuf } }
           ]
         });
-        const pSplat = beginNativeComputePass(command, 167, { label: "LocalExposure/splat" });
+        const pSplat = beginNativeComputePass(command, 353, { label: "LocalExposure/splat" });
         pSplat.setPipeline(this.splatPipeline!.requirePrepared());
         pSplat.setBindGroup(0, splatBg, [dynOff]);
         pSplat.dispatchWorkgroups(Math.ceil(splatWidth / 8), Math.ceil(splatHeight / 8));
@@ -470,7 +470,7 @@ export class LocalExposurePass {
             { binding: 2, resource: uboEntry }
           ]
         });
-        const pX = beginNativeComputePass(command, 168, { label: "LocalExposure/blur_x" });
+        const pX = beginNativeComputePass(command, 354, { label: "LocalExposure/blur_x" });
         pX.setPipeline(this.blurXPipeline!.requirePrepared());
         pX.setBindGroup(0, blurXBg, [dynOff]);
         pX.dispatchWorkgroups(gx, gy, gz);
@@ -485,7 +485,7 @@ export class LocalExposurePass {
             { binding: 2, resource: uboEntry }
           ]
         });
-        const pY = beginNativeComputePass(command, 168, { label: "LocalExposure/blur_y" });
+        const pY = beginNativeComputePass(command, 354, { label: "LocalExposure/blur_y" });
         pY.setPipeline(this.blurYPipeline!.requirePrepared());
         pY.setBindGroup(0, blurYBg, [dynOff]);
         pY.dispatchWorkgroups(gx, gy, gz);
@@ -500,7 +500,7 @@ export class LocalExposurePass {
             { binding: 2, resource: uboEntry }
           ]
         });
-        const pZ = beginNativeComputePass(command, 169, { label: "LocalExposure/blur_z" });
+        const pZ = beginNativeComputePass(command, 354, { label: "LocalExposure/blur_z" });
         pZ.setPipeline(this.blurZPipeline!.requirePrepared());
         pZ.setBindGroup(0, blurZBg, [dynOff]);
         pZ.dispatchWorkgroups(gx, gy, gz);

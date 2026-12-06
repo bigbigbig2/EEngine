@@ -132,7 +132,7 @@ export class GlobalWindField {
         layout: pipeline.getBindGroupLayout(0),
         entries: [{ binding: 0, resource: this.gustView }],
       });
-      const pass = beginNativeComputePass(encoder, 135, { label: "GlobalWind/GustBake" });
+      const pass = beginNativeComputePass(encoder, 328, { label: "GlobalWind/GustBake" });
       pass.setPipeline(pipeline);
       pass.setBindGroup(0, this.bakeGroup);
       pass.dispatchWorkgroups(GLOBAL_WIND_GUST_SIZE / 8, GLOBAL_WIND_GUST_SIZE / 8, 1);

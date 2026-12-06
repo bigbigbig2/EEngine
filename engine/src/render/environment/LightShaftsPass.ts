@@ -227,7 +227,7 @@ export class LightShaftsPass {
             { binding: 3, resource: this.shaftsView! },
           ],
         });
-        const clearPass = beginNativeComputePass(command.gpu_encoder, 136, { label: "LightShafts/Clear" });
+        const clearPass = beginNativeComputePass(command.gpu_encoder, 350, { label: "LightShafts/Clear" });
         clearPass.setPipeline(blurPipe);
         clearPass.setBindGroup(0, clearGroup);
         clearPass.dispatchWorkgroups(Math.ceil(qWidth / 8), Math.ceil(qHeight / 8), 1);
@@ -278,7 +278,7 @@ export class LightShaftsPass {
         { binding: 4, resource: this.occlusionView! },
       ],
     });
-    const occPass = beginNativeComputePass(command.gpu_encoder, 136, { label: "LightShafts/Occlusion" });
+    const occPass = beginNativeComputePass(command.gpu_encoder, 351, { label: "LightShafts/Occlusion" });
     occPass.setPipeline(occPipe);
     occPass.setBindGroup(0, occGroup);
     occPass.dispatchWorkgroups(Math.ceil(qWidth / 8), Math.ceil(qHeight / 8), 1);
@@ -293,7 +293,7 @@ export class LightShaftsPass {
         { binding: 3, resource: this.shaftsView! },
       ],
     });
-    const blurPass = beginNativeComputePass(command.gpu_encoder, 136, { label: "LightShafts/RadialBlur" });
+    const blurPass = beginNativeComputePass(command.gpu_encoder, 352, { label: "LightShafts/RadialBlur" });
     blurPass.setPipeline(blurPipe);
     blurPass.setBindGroup(0, blurGroup);
     blurPass.dispatchWorkgroups(Math.ceil(qWidth / 8), Math.ceil(qHeight / 8), 1);

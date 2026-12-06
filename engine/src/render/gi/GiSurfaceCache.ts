@@ -1,4 +1,5 @@
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
+import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { PipelineCompilationPriority, PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import type { ResourceAccounting } from "../../gpu/ResourceAccounting.js";
 import type { PhysicalEnvironmentView } from "../environment/PhysicalEnvironmentRuntime.js";
@@ -507,7 +508,7 @@ export class GiSurfaceCache extends GiGpuOwner {
   invalidateEnvironment(command: GPUCommandContext): void {
     if (this.clampPipeline === null) return; // not compiled yet; next environment change retries
     this.observe(command);
-    const pass = command.gpu_encoder.beginComputePass({ label: "GI surface cache clamp indirect" });
+    const pass = beginNativeComputePass(command, 318, { label: "GI surface cache clamp indirect" });
     pass.setPipeline(this.clampPipeline);
     pass.setBindGroup(0, this.emptyGroup);
     pass.setBindGroup(1, this.cacheGroup1);
@@ -520,7 +521,7 @@ export class GiSurfaceCache extends GiGpuOwner {
   invalidateLocalLightsFull(command: GPUCommandContext): void {
     if (this.resetLocalPipeline === null) return;
     this.observe(command);
-    const pass = command.gpu_encoder.beginComputePass({ label: "GI surface cache reset local lights" });
+    const pass = beginNativeComputePass(command, 318, { label: "GI surface cache reset local lights" });
     pass.setPipeline(this.resetLocalPipeline);
     pass.setBindGroup(0, this.emptyGroup);
     pass.setBindGroup(1, this.cacheGroup1);

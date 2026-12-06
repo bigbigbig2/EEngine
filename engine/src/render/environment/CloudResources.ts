@@ -836,7 +836,7 @@ export class CloudResources {
     );
 
     const bsmPipe = this.bsmPipe!.requirePrepared();
-    const pass = beginNativeComputePass(command, 255, { label: "Cloud/BSM 2-Cascade" });
+    const pass = beginNativeComputePass(command, 288, { label: "Cloud/BSM 2-Cascade" });
     pass.setPipeline(bsmPipe);
     pass.setBindGroup(
       0,

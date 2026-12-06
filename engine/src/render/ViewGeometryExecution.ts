@@ -1734,7 +1734,8 @@ export class ViewGeometryExecution {
       currentHzb
     );
     if (first && !recovery) {
-      const clear = command.gpu_encoder.beginRenderPass({
+      const clear = beginNativeRenderPass(command, 355, {
+        label: "Geometry/empty visibility clear",
         colorAttachments: [
           {
             view: visibility,

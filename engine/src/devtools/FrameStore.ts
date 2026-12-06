@@ -743,7 +743,7 @@ export class FrameStore {
       let commandMs: number | null = null;
       let sum = 0,
         count = 0,
-        complete = true;
+        complete = this.get(slot, H.Dropped) === 0 && this.frameReasons[slot] === null;
       for (let index = 0; index < this.get(slot, H.TimingCount); index++) {
         const sample = this.timingOffset(slot, index),
           base = sample * T.Count;
