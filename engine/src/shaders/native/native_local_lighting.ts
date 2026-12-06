@@ -95,8 +95,17 @@ fn native_local_accumulate(tuple: u32, geometry: SurfaceGeometry, material: Stan
       dot(-to_point, n) +
       abs(dot(source.right_half, n)) +
       abs(dot(source.up_half, n));
-    if (max_z_n <= 0.0 && material.coatFactor <= 0.0) {
-      return;
+    if (max_z_n <= 0.0) {
+      let max_z_coat = select(
+        -1.0,
+        dot(-to_point, material.coatNormal) +
+          abs(dot(source.right_half, material.coatNormal)) +
+          abs(dot(source.up_half, material.coatNormal)),
+        material.coatFactor > 0.0
+      );
+      if (max_z_coat <= 0.0) {
+        return;
+      }
     }
     let rx = max(dot(source.right_half, source.right_half), 1.0e-8);
     let ry = max(dot(source.up_half, source.up_half), 1.0e-8);

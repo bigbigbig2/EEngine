@@ -5,6 +5,7 @@ import { GPU_FRAME_INSTANCE_WGSL } from "../gpu/GpuFrameInstanceAbi.js";
 import { VIEW_GEOMETRY_WGSL } from "../gpu/ViewGeometryAbi.js";
 import {
   LIGHT_DATABASE_READ_CHUNK,
+  LIGHT_FLAG_TWO_SIDED,
   POINT_LIGHT_DESCRIPTOR,
   RECT_AREA_LIGHT_DESCRIPTOR,
   SPOT_LIGHT_DESCRIPTOR
@@ -137,13 +138,46 @@ fn light_sphere(tuple: u32) -> vec4f {
     let light = ${RECT_AREA_LIGHT_DESCRIPTOR.marshalling_method_read}(&database, slot);
     position = light.position;
     cutoff = light.distance;
-    radius = length(light.right_half) + length(light.up_half);
+    // Exact conservative half-diagonal bound for an arbitrary affine rectangle (tighter than |r|+|u|).
+    radius = sqrt(
+      dot(light.right_half, light.right_half) +
+      dot(light.up_half, light.up_half) +
+      2.0 * abs(dot(light.right_half, light.up_half))
+    );
   }
   let center = (parameters.view * vec4f(position, 1.0)).xyz;
   // Non-positive or unbounded cutoff has infinite support; finite support includes emitter radius.
   let has_finite_cutoff = cutoff > 0.0 && cutoff < 1.0e18;
   let support = select(-1.0, (cutoff + max(radius, 0.0)) * 1.000002 + 1e-5, has_finite_cutoff);
   return vec4f(center, support);
+}
+// Optional view-space half-space emitting plane (xyz = unit view-space normal, w = dot(center, normal))
+// for 1-sided RectAreaLights and narrow (<90 deg) SpotLights; xyz = 0 disables plane culling.
+fn light_plane(tuple: u32, sphere: vec4f) -> vec4f {
+  let slot = tuple & 0xffffffu;
+  let kind = tuple >> 24u;
+  if (kind == 2u) {
+    let light = ${RECT_AREA_LIGHT_DESCRIPTOR.marshalling_method_read}(&database, slot);
+    if ((light.flags & ${LIGHT_FLAG_TWO_SIDED}u) == 0u) {
+      let dir_v = (parameters.view * vec4f(light.direction, 0.0)).xyz;
+      let len2 = dot(dir_v, dir_v);
+      if (len2 > 1.0e-12) {
+        let n = dir_v * inverseSqrt(len2);
+        return vec4f(n, dot(sphere.xyz, n));
+      }
+    }
+  } else if (kind == 1u) {
+    let light = ${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&database, slot);
+    if (light.coneCos >= 0.0) {
+      let dir_v = (parameters.view * vec4f(light.direction, 0.0)).xyz;
+      let len2 = dot(dir_v, dir_v);
+      if (len2 > 1.0e-12) {
+        let n = dir_v * inverseSqrt(len2);
+        return vec4f(n, dot(sphere.xyz, n) - max(light.radius, 0.0));
+      }
+    }
+  }
+  return vec4f(0.0);
 }
 
 @compute @workgroup_size(64)
@@ -281,7 +315,7 @@ fn schedule() {
   indirect[2] = 1u;
 }
 
-fn sphere_intersects_cluster(sphere: vec4f, cell: vec3u) -> bool {
+fn sphere_intersects_cluster(sphere: vec4f, plane: vec4f, cell: vec3u) -> bool {
   let scale = log2(parameters.depth.y / parameters.depth.x) / 23.0;
   let lo_z = select(0.0, parameters.depth.x * exp2(f32(cell.z) * scale), cell.z > 0u);
   let hi_z = select(parameters.depth.x * exp2(f32(cell.z + 1u) * scale), 3.402823e38, cell.z == 23u);
@@ -307,10 +341,26 @@ fn sphere_intersects_cluster(sphere: vec4f, cell: vec3u) -> bool {
   if hi.y * z - p.y < -sphere.w * sqrt(1.0 + hi.y * hi.y) {
     return false;
   }
+  // Exact conservative view-space AABB half-space cull for 1-sided RectAreaLights & <90 deg SpotLights.
+  if cell.z < 23u && dot(plane.xyz, plane.xyz) > 0.5 {
+    let x_min = min(lo.x * lo_z, lo.x * hi_z);
+    let x_max = max(hi.x * lo_z, hi.x * hi_z);
+    let y_min = min(-hi.y * lo_z, -hi.y * hi_z);
+    let y_max = max(-lo.y * lo_z, -lo.y * hi_z);
+    let p_max = vec3f(
+      select(x_min, x_max, plane.x > 0.0),
+      select(y_min, y_max, plane.y > 0.0),
+      select(-hi_z, -lo_z, plane.z > 0.0)
+    );
+    if dot(p_max, plane.xyz) < plane.w - 1.0e-3 {
+      return false;
+    }
+  }
   return true;
 }
 var<workgroup> task_light: u32;
 var<workgroup> task_sphere: vec4f;
+var<workgroup> task_plane: vec4f;
 fn pair_task(group: vec3u, lane: u32, scatter: bool) {
   let task = group.y * settings.indirect_width + group.x;
   if lane == 0u && task < atomicLoad(&output[14]) / 64u {
@@ -327,7 +377,10 @@ fn pair_task(group: vec3u, lane: u32, scatter: bool) {
       }
     }
     task_light = low - 1u;
-    task_sphere = light_sphere(atomicLoad(&scratch[settings.bounds + task_light * 8u + 6u]));
+    let task_tuple = atomicLoad(&scratch[settings.bounds + task_light * 8u + 6u]);
+    let s = light_sphere(task_tuple);
+    task_sphere = s;
+    task_plane = light_plane(task_tuple, s);
   }
   workgroupBarrier();
   if task >= atomicLoad(&output[14]) / 64u {
@@ -345,7 +398,7 @@ fn pair_task(group: vec3u, lane: u32, scatter: bool) {
   if (atomicLoad(&scratch[settings.occupancy + tile]) & (1u << cell.z)) == 0u {
     return;
   }
-  if !sphere_intersects_cluster(task_sphere, cell) {
+  if !sphere_intersects_cluster(task_sphere, task_plane, cell) {
     return;
   }
   let cluster = tile + cell.z * parameters.grid.z * parameters.grid.w;

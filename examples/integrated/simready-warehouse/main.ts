@@ -375,9 +375,9 @@ function initWarehouseLights(): void {
     rect.twoSided = false;
     rect.color.setRGB(1.0, 0.965, 0.91);
     rect.intensity = 620;
-    // Wide 42m smooth Frostbite cutoff preserves full foreground/midground linear LED reflections
-    // while culling opposite-end hall fixtures to save ~2ms of dual-lobe clearcoat LTC work.
-    rect.distance = 42.0;
+    // 26m smooth Frostbite cutoff (+ 4.08m rect half-diagonal = 60m diameter) covers >1.5 full
+    // warehouse bays in every direction while shrinking 3D cluster overlap volume by ~3.8x.
+    rect.distance = 26.0;
     rect.near_clip_distance = 0.25;
     rect.casts_shadow = localShadowsEnabled && HERO_SHADOW_RECT_INDICES.has(i);
     rect.updateMatrices();
