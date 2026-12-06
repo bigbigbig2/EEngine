@@ -335,14 +335,17 @@ fn main(
   }
 
   let center_facts = textureLoad(response_or_mask, pixel, 0);
-  var motion_valid = center_facts.y > 0.5;
+  let center_motion_valid = center_facts.y > 0.5;
+  var motion_valid = center_motion_valid;
   var reactive = clamp(center_facts.x, 0.0, 1.0);
   var hard_invalid = !motion_valid;
   var oit_overlay = false;
 
   if (params.has_transparent_receiver != 0u) {
     let foreground = textureLoad(transparent_receiver, pixel, 0);
-    if (abs(foreground.w) > 0.0 && foreground.z > nearest_depth) {
+    // Only let substantially opaque transparent layers (>= 0.5 coverage) take over primary
+    // motion; thin glass/windows must preserve the background opaque surface's motion vector.
+    if (abs(foreground.w) >= 0.5 && foreground.z > nearest_depth) {
       oit_overlay = true;
       dilated_motion = foreground.xy;
       motion_valid = foreground.w > 0.0;
@@ -371,7 +374,11 @@ fn main(
     foliage_bernoulli = clamp(4.0 * coverage * (1.0 - coverage), 0.0, 1.0);
   }
 
-  let motion_speed_px = length(dilated_motion * vec2f(params.resolution));
+  // previous_history lives on the unjittered output pixel grid. Compute unjittered motion
+  // BEFORE checking motion_speed_px so static subpixel jitter never trips disocclusion_activity.
+  let unjittered_motion = select(vec2f(0.0), dilated_motion - params.jitter_delta_uv, motion_valid);
+  let center_unjittered_motion = select(vec2f(0.0), center_seed.motion - params.jitter_delta_uv, center_motion_valid);
+  let motion_speed_px = length(unjittered_motion * vec2f(params.resolution));
   var disocclusion_activity = 0.0;
   if (params.inline_classify != 0u) {
     let curr_id = textureLoad(current_identity, pixel, 0);
@@ -422,13 +429,11 @@ fn main(
     }
   }
 
-  // previous_history lives on the unjittered output pixel grid.
-  let unjittered_motion = select(vec2f(0.0), dilated_motion - params.jitter_delta_uv, motion_valid);
   let history_uv = uv - unjittered_motion;
 
   if (params.history_valid == 0u || hard_invalid || !inside_unit_uv(history_uv)) {
     let reset_rgb = clamp(karis_untonemap(ycocg_to_rgb(filtered_ycocg)), vec3f(0.0), vec3f(65504.0));
-    textureStore(output_history, pixel, vec4f(reset_rgb, 1.0 / 16.0));
+    textureStore(output_history, pixel, vec4f(reset_rgb, 1.0 / 32.0));
     return;
   }
 
@@ -439,7 +444,7 @@ fn main(
   let history_sample = sample_history_catmull_rom(history_uv);
   let history_hdr = max(history_sample.rgb, vec3f(0.0)) * delta_pre_exposure;
   let history_ycocg = rgb_to_ycocg(karis_tonemap(history_hdr));
-  let prev_samples = clamp(history_sample.a, 0.0, 1.0) * 16.0;
+  let prev_samples = clamp(history_sample.a, 0.0, 1.0) * 32.0;
 
   let mean9 = moment1 * (1.0 / 9.0);
   let variance9 = abs(moment2 * (1.0 / 9.0) - mean9 * mean9);
@@ -447,17 +452,26 @@ fn main(
 
   // Foreground/background velocity divergence tightens variance clipping across
   // intra-instance self-disocclusion silhouettes without requiring atomic depth.
+  // Compare unjittered motions so static invalid-neighbor jitter never triggers false divergence.
   let motion_divergence = clamp(
-    length((dilated_motion - center_seed.motion) * vec2f(params.resolution)) * 0.5,
+    length((unjittered_motion - center_unjittered_motion) * vec2f(params.resolution)) * 0.5,
     0.0,
     1.0
   );
   let activity = max(max(reactive, transparency), max(motion_divergence, disocclusion_activity));
-  let base_gamma = mix(params.variance_gamma, 0.75, activity);
+  // UE5 TSR / FSR3 static convergence lock: once a stationary pixel has accumulated enough
+  // jittered subpixel samples with zero motion/reactivity, relax variance clipping toward box9
+  // and lower the blend floor so thin 1px geometry (trusses, cables) stops oscillating.
+  let static_lock =
+    (1.0 - smoothstep(0.02, 0.25, motion_speed_px)) *
+    (1.0 - activity) *
+    smoothstep(4.0, 14.0, prev_samples);
+  let base_gamma = mix(mix(params.variance_gamma, 2.25, static_lock), 0.75, activity);
   let gamma = mix(base_gamma, params.foliage_gamma_max, foliage_bernoulli);
 
-  let hull_min = mix(mix(box5_min, box9_min, 0.5), box9_min, foliage_bernoulli);
-  let hull_max = mix(mix(box5_max, box9_max, 0.5), box9_max, foliage_bernoulli);
+  let hull_blend = max(foliage_bernoulli, static_lock);
+  let hull_min = mix(mix(box5_min, box9_min, 0.5), box9_min, hull_blend);
+  let hull_max = mix(mix(box5_max, box9_max, 0.5), box9_max, hull_blend);
   let clip_min = max(hull_min, mean9 - gamma * sigma9);
   let clip_max = min(hull_max, mean9 + gamma * sigma9);
   let safe_min = min(clip_min, clip_max);
@@ -466,21 +480,23 @@ fn main(
   let clipped_history = clip_ycocg_to_box(safe_min, safe_max, filtered_ycocg, history_ycocg);
 
   let effective_prev = prev_samples * (1.0 - 0.85 * activity);
-  let curr_samples = clamp(effective_prev + 1.0, 1.0, 16.0);
-  let target_floor = mix(params.base_blend_alpha, 0.055, foliage_bernoulli);
-  var alpha = clamp(max(target_floor, 1.0 / curr_samples), 0.04, 1.0);
+  let curr_samples = clamp(effective_prev + 1.0, 1.0, 32.0);
+  let static_floor = mix(params.base_blend_alpha, 0.02, static_lock);
+  let target_floor = mix(static_floor, 0.055, foliage_bernoulli);
+  var alpha = clamp(max(target_floor, 1.0 / curr_samples), 0.02, 1.0);
   alpha = max(alpha, max(reactive, transparency) * 0.65);
 
-  // Lottes luminance contrast damping suppresses subpixel specular shimmer.
+  // Lottes luminance contrast damping suppresses subpixel specular & thin-edge shimmer.
   let luma_curr = max(filtered_ycocg.x, 0.0);
   let luma_hist = max(clipped_history.x, 0.0);
   let luma_diff = 1.0 - abs(luma_curr - luma_hist) / (0.002 + max(luma_curr, luma_hist));
   let flicker_weight = mix(luma_diff * luma_diff, 1.0, activity);
-  alpha = clamp(alpha * flicker_weight, 0.035, 1.0);
+  let min_alpha = mix(0.035, 0.008, static_lock);
+  alpha = clamp(alpha * flicker_weight, min_alpha, 1.0);
 
   let resolved_ycocg = mix(clipped_history, filtered_ycocg, alpha);
   let resolved_rgb = clamp(karis_untonemap(ycocg_to_rgb(resolved_ycocg)), vec3f(0.0), vec3f(65504.0));
-  textureStore(output_history, pixel, vec4f(resolved_rgb, curr_samples / 16.0));
+  textureStore(output_history, pixel, vec4f(resolved_rgb, curr_samples / 32.0));
 }
 `;
 

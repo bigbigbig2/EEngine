@@ -722,6 +722,8 @@ export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
   { id: 345, owner: "OpaqueDeferredLightingPass", name: "Opaque deferred/GI & environment", domain: "gpu", role: "production" },
   { id: 346, owner: "FogView", name: "FogView/inject & scatter", domain: "gpu", role: "production" },
   { id: 347, owner: "FogView", name: "FogView/integrate", domain: "gpu", role: "production" },
+  { id: 348, owner: "GI", name: "GI/rough specular", domain: "gpu", role: "production" },
+  { id: 349, owner: "Transparency", name: "Transparency/clear bounded layers", domain: "gpu", role: "production" },
   { id: 291, owner: "Cloud", name: "Cloud/demand", domain: "gpu", role: "production" },
   {id:265,owner:"Fog",name:"Fog/source injection",domain:"gpu",role:"production"},
   {id:266,owner:"Fog",name:"Fog/media coefficients",domain:"gpu",role:"production"},

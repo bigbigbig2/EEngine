@@ -13,7 +13,14 @@ import {
   opaqueDeferredEnvGiWgsl,
   opaqueDeferredLocalLightWgsl
 } from "../../shaders/opaque_deferred_lighting.js";
-import { NATIVE_LTC_LUT_BINDING } from "../../shaders/ltc_ggx.js";
+import {
+  createLtcGgxLutData,
+  LTC_GGX_TEX_DIM,
+  LTC_GGX_TEX_LAYERS,
+  NATIVE_LTC_LUT_BINDING,
+  NATIVE_LTC_LUT_SAMPLER_BINDING
+} from "../../shaders/ltc_ggx.js";
+import { NATIVE_LOCAL_VSM_SAMPLER_BINDING } from "../../shaders/vsm/vsm_local_sampling.js";
 
 interface LocalPipelineEntry {
   readonly layouts: readonly GPUBindGroupLayout[];
@@ -61,6 +68,9 @@ export class OpaqueDeferredLightingPass {
   private readonly bindGroups = new GpuBindGroupCache();
   private paramsBuffer: GPUBuffer | null = null;
   private readonly paramsScratch = new Float32Array(4);
+  private ltcLutTexture: GPUTexture | null = null;
+  private ltcLutEntries: readonly GPUBindGroupEntry[] | null = null;
+  private localVsmCompareEntry: GPUBindGroupEntry | null = null;
   private destroyed = false;
 
   constructor(private readonly device: GPUDevice) {}
@@ -166,8 +176,26 @@ export class OpaqueDeferredLightingPass {
       read(3),
       uniform(4),
       uniform(9),
-      uniform(NATIVE_LTC_LUT_BINDING),
-      ...(profile.localShadows ? [texture(10, "depth")] : []),
+      {
+        binding: NATIVE_LTC_LUT_BINDING,
+        visibility: COMPUTE,
+        texture: { sampleType: "float", viewDimension: "2d-array" }
+      },
+      {
+        binding: NATIVE_LTC_LUT_SAMPLER_BINDING,
+        visibility: COMPUTE,
+        sampler: { type: "filtering" }
+      },
+      ...(profile.localShadows
+        ? [
+            texture(10, "depth"),
+            {
+              binding: NATIVE_LOCAL_VSM_SAMPLER_BINDING,
+              visibility: COMPUTE,
+              sampler: { type: "comparison" as const }
+            }
+          ]
+        : []),
       ...aoEntry,
       ...(profile.localContactShadows
         ? [
@@ -309,6 +337,56 @@ export class OpaqueDeferredLightingPass {
     return this.paramsBuffer;
   }
 
+  private ensureLtcLutEntries(): readonly GPUBindGroupEntry[] {
+    if (this.ltcLutEntries !== null) {
+      return this.ltcLutEntries;
+    }
+    const lutTex = this.device.createTexture({
+      label: "Opaque deferred/LTC GGX LUT 2d-array",
+      size: [LTC_GGX_TEX_DIM, LTC_GGX_TEX_DIM, LTC_GGX_TEX_LAYERS],
+      format: "rgba16float",
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
+    });
+    this.device.queue.writeTexture(
+      { texture: lutTex },
+      createLtcGgxLutData(),
+      { bytesPerRow: LTC_GGX_TEX_DIM * 8, rowsPerImage: LTC_GGX_TEX_DIM },
+      [LTC_GGX_TEX_DIM, LTC_GGX_TEX_DIM, LTC_GGX_TEX_LAYERS]
+    );
+    const sampler = this.device.createSampler({
+      label: "Opaque deferred/LTC GGX LUT sampler",
+      minFilter: "linear",
+      magFilter: "linear",
+      addressModeU: "clamp-to-edge",
+      addressModeV: "clamp-to-edge"
+    });
+    this.ltcLutTexture = lutTex;
+    this.ltcLutEntries = [
+      {
+        binding: NATIVE_LTC_LUT_BINDING,
+        resource: lutTex.createView({ dimension: "2d-array", baseArrayLayer: 0, arrayLayerCount: LTC_GGX_TEX_LAYERS })
+      },
+      { binding: NATIVE_LTC_LUT_SAMPLER_BINDING, resource: sampler }
+    ];
+    return this.ltcLutEntries;
+  }
+
+  private ensureLocalVsmCompareEntry(): GPUBindGroupEntry {
+    if (this.localVsmCompareEntry !== null) {
+      return this.localVsmCompareEntry;
+    }
+    const sampler = this.device.createSampler({
+      label: "Opaque deferred/Local VSM compare sampler",
+      minFilter: "linear",
+      magFilter: "linear",
+      compare: "greater-equal",
+      addressModeU: "clamp-to-edge",
+      addressModeV: "clamp-to-edge"
+    });
+    this.localVsmCompareEntry = { binding: NATIVE_LOCAL_VSM_SAMPLER_BINDING, resource: sampler };
+    return this.localVsmCompareEntry;
+  }
+
   encode(
     encoder: GPUCommandEncoder,
     frame: {
@@ -346,7 +424,7 @@ export class OpaqueDeferredLightingPass {
           ? frame.profile
           : { ...frame.profile, localShadows, localContactShadows };
       const compiledLocal = this.ensureLocalSync(localProfile);
-      const localG1Wanted = new Set<number>([0, 1, 2, 3, 4, 9, NATIVE_LTC_LUT_BINDING]);
+      const localG1Wanted = new Set<number>([0, 1, 2, 3, 4, 9]);
       if (localProfile.localShadows) {
         localG1Wanted.add(10);
       }
@@ -364,9 +442,14 @@ export class OpaqueDeferredLightingPass {
           { binding: 2, resource: depthView }
         ]
       });
+      const g1Entries: GPUBindGroupEntry[] = [
+        ...frame.lightingEntries.filter((entry) => localG1Wanted.has(entry.binding)),
+        ...this.ensureLtcLutEntries(),
+        ...(localProfile.localShadows ? [this.ensureLocalVsmCompareEntry()] : [])
+      ];
       const g1 = this.bindGroups.create(this.device, {
         layout: compiledLocal.layouts[1]!,
-        entries: frame.lightingEntries.filter((entry) => localG1Wanted.has(entry.binding))
+        entries: g1Entries
       });
       const pass = beginNativeComputePass(encoder, 344, {
         label: "Opaque deferred/local lights & VSM"
@@ -451,5 +534,9 @@ export class OpaqueDeferredLightingPass {
     this.bindGroups.clear();
     this.paramsBuffer?.destroy();
     this.paramsBuffer = null;
+    this.ltcLutTexture?.destroy();
+    this.ltcLutTexture = null;
+    this.ltcLutEntries = null;
+    this.localVsmCompareEntry = null;
   }
 }

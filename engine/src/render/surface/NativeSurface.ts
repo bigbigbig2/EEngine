@@ -51,6 +51,7 @@ import {
   LTC_GGX_LUT_BYTES,
   NATIVE_LTC_LUT_BINDING
 } from "../../shaders/ltc_ggx.js";
+import { NATIVE_LOCAL_VSM_SAMPLER_BINDING } from "../../shaders/vsm/vsm_local_sampling.js";
 import { GI_SCREEN_PROBE_GEOMETRY_BYTES } from "../../shaders/gi/gi_screen_probe.js";
 import type { GlobalWindBindings } from "../foliage/GlobalWindField.js";
 import type {
@@ -203,6 +204,7 @@ interface ExtentAllocation {
   readonly resources: GPUBuffer[];
   readonly routeBuffers: ReadonlyArray<Readonly<{ constants: GPUBuffer; inputs: GPUBuffer }>>;
   readonly ownedHdr: GPUTexture | null;
+  lastDeferredFrameIndex: number;
   references: number;
 }
 
@@ -220,6 +222,7 @@ export class NativeSurface {
   readonly directional: OpaqueDirectionalLightPass;
   readonly deferredLighting: OpaqueDeferredLightingPass;
   private directionalEncoded = false;
+  private currentFrameIndex = -1;
   private currentReflectionMaxAlpha = 0;
   private currentHasActiveLocalLightWork = true;
   private currentHasActiveLocalShadows = true;
@@ -272,6 +275,7 @@ export class NativeSurface {
   private neutralGiOctEntries: readonly GPUBindGroupEntry[] | null = null;
   private ltcGgxLutBuffer: GPUBuffer | null = null;
   private ltcGgxLutEntry: GPUBindGroupEntry | null = null;
+  private localVsmCompareEntry: GPUBindGroupEntry | null = null;
   private neutralBuffers: readonly GPUBuffer[] = [];
   private neutralTextures: readonly GPUTexture[] = [];
   private state: ExtentState | null = null;
@@ -497,7 +501,7 @@ export class NativeSurface {
     return this.neutralGiOctEntries;
   }
 
-  /** Immutable 3,456-byte GPU uniform LUT for Heitz 2016 LTC GGX area lights (binding 29). */
+  /** Immutable 16 KiB pre-inverted `rgba16float` LTC GGX uniform LUT for fused/forward 16-texture-capped paths (binding 29). */
   get ltcGgxLutBindingEntry(): GPUBindGroupEntry {
     if (this.destroyed) {
       throw new Error("NativeSurface cannot allocate LTC LUT after teardown");
@@ -511,12 +515,32 @@ export class NativeSurface {
       usage: GPUBufferUsage.UNIFORM,
       mappedAtCreation: true
     });
-    new Float32Array(lutBuf.getMappedRange()).set(createLtcGgxLutData());
+    new Uint16Array(lutBuf.getMappedRange()).set(createLtcGgxLutData());
     lutBuf.unmap();
     this.track(lutBuf, "buffer", lutBuf.size);
     this.ltcGgxLutBuffer = lutBuf;
     this.ltcGgxLutEntry = { binding: NATIVE_LTC_LUT_BINDING, resource: { buffer: lutBuf } };
     return this.ltcGgxLutEntry;
+  }
+
+  /** Hardware Reverse-Z `greater-equal` linear comparison sampler for Local VSM PCF/PCSS (binding 31). */
+  get localVsmCompareSamplerEntry(): GPUBindGroupEntry {
+    if (this.destroyed) {
+      throw new Error("NativeSurface cannot allocate Local VSM compare sampler after teardown");
+    }
+    if (this.localVsmCompareEntry !== null) {
+      return this.localVsmCompareEntry;
+    }
+    const sampler = this.device.createSampler({
+      label: "NativeSurface/Local VSM compare sampler",
+      minFilter: "linear",
+      magFilter: "linear",
+      compare: "greater-equal",
+      addressModeU: "clamp-to-edge",
+      addressModeV: "clamp-to-edge"
+    });
+    this.localVsmCompareEntry = { binding: NATIVE_LOCAL_VSM_SAMPLER_BINDING, resource: sampler };
+    return this.localVsmCompareEntry;
   }
 
   /** Absent environment radiance contributes exactly zero to every IBL lobe.
@@ -673,6 +697,12 @@ export class NativeSurface {
       frame = {
         ...frame,
         lightingEntries: [...frame.lightingEntries, this.ltcGgxLutBindingEntry]
+      };
+    }
+    if (!hasSource(NATIVE_LOCAL_VSM_SAMPLER_BINDING)) {
+      frame = {
+        ...frame,
+        lightingEntries: [...frame.lightingEntries, this.localVsmCompareSamplerEntry]
       };
     }
     return frame;
@@ -840,6 +870,7 @@ export class NativeSurface {
       this.shadingViewWords[1] = frame.height;
       this.shadingViewWords[2] = frame.frameIndex;
       this.shadingViewWords[3] = diagnosticCode;
+      this.currentFrameIndex = frame.frameIndex;
       this.device.queue.writeBuffer(state.shadingView, 0, this.shadingViewWords);
       if (state.allocation.directionalSettings) {
         this.directionalWords[0] = frame.width;
@@ -1500,6 +1531,7 @@ export class NativeSurface {
         resources,
         routeBuffers: routes.map(({ constants, inputs }) => ({ constants, inputs })),
         ownedHdr: frame.output === undefined ? hdr : null,
+        lastDeferredFrameIndex: -1,
         references: 0
       };
       allocation.references++;
@@ -1587,15 +1619,26 @@ export class NativeSurface {
     if (state.directionalProfile && !this.directionalEncoded) {
       this.encodeDirectional(encoder);
     }
-    if (state.reflectionReceivers) {
+    if (state.reflectionReceivers && state.deferredSurface === undefined) {
+      // Production deferred Pass 2B writes fresh flags for every pixel (valid and sky/non-deferred),
+      // eliminating the 66 MB/frame clearBuffer. Keep the full clear only for fused/diagnostic paths.
       encoder.clearBuffer(state.reflectionReceivers, 0, state.reflectionBytes);
     }
     if (state.deferredSurface !== undefined) {
-      encoder.clearBuffer(
-        state.deferredSurface,
-        0,
-        state.width * state.height * OPAQUE_DEFERRED_SURFACE_STRIDE_BYTES
-      );
+      // Pass 1 stamps an 8-bit frame tag into rec2.w[24..31]; clear the 99 MB buffer only on
+      // fresh allocation, non-monotonic frame reset, or 256-frame epoch wraparound (99.6% skipped).
+      const last = state.allocation.lastDeferredFrameIndex;
+      const cur = this.currentFrameIndex;
+      const needsClear =
+        last < 0 || cur <= last || (cur >>> 8) !== (last >>> 8);
+      if (needsClear) {
+        encoder.clearBuffer(
+          state.deferredSurface,
+          0,
+          state.width * state.height * OPAQUE_DEFERRED_SURFACE_STRIDE_BYTES
+        );
+      }
+      state.allocation.lastDeferredFrameIndex = cur;
     }
     encoder.copyBufferToBuffer(state.preExposure, 0, state.settings, 60, 4);
     encoder.copyBufferToBuffer(
@@ -1778,8 +1821,11 @@ export class NativeSurface {
     if (!this.prepared) {
       return;
     }
-    if (this.preparedState !== null && this.preparedState !== this.state) {
-      this.release(this.preparedState);
+    if (this.preparedState !== null) {
+      this.preparedState.allocation.lastDeferredFrameIndex = -1;
+      if (this.preparedState !== this.state) {
+        this.release(this.preparedState);
+      }
     }
     this.preparedState = null;
     this.prepared = false;
@@ -1928,12 +1974,16 @@ export class NativeSurface {
         this.ltcGgxLutBuffer = null;
       }
       this.ltcGgxLutEntry = null;
+      this.localVsmCompareEntry = null;
     };
     void this.lastCompletion.then(releaseNeutral, releaseNeutral);
     ++this.prepareEpoch;
     this.prepared = false;
-    if (this.preparedState !== null && this.preparedState !== this.state) {
-      this.release(this.preparedState);
+    if (this.preparedState !== null) {
+      this.preparedState.allocation.lastDeferredFrameIndex = -1;
+      if (this.preparedState !== this.state) {
+        this.release(this.preparedState);
+      }
     }
     this.preparedState = null;
     if (this.state !== null) {

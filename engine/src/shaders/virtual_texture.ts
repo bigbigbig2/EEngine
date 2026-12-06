@@ -309,8 +309,9 @@ fn native_vt_sample_data_coord(
     min(ceil(coord.pmax / max(coord.pmin, 1e-30)), max_aniso),
     linear && max_aniso > 1.0
   );
-  // settings.source.x: LOD bias of the output pixel footprint under upscaling (0 at native).
-  let lambda = clamp(0.5 * log2(max(coord.pmax / max(anisotropy, 1.0), 1e-30)) + bitcast<f32>(settings.source.x), 0.0, f32(levels - 1u));
+  // Keep data maps (normal, roughness, metallic, AO) at mipBias = 0 under upscaling so
+  // negative LOD bias never injects high-frequency normal/specular aliasing into lighting.
+  let lambda = clamp(0.5 * log2(max(coord.pmax / max(anisotropy, 1.0), 1e-30)), 0.0, f32(levels - 1u));
   // Choose the level(s) first: one lookup and one physical sample call site per level.
   var level_a = 0u;
   var level_b = 0u;
@@ -319,8 +320,9 @@ fn native_vt_sample_data_coord(
   if (!linear) {
     level_a = u32(floor(lambda + 0.5));
   } else if (settings.source.w != 0u) {
-    let dither = native_vt_ign(native_vt_pixel, settings.dimensions.z) - 0.5;
-    level_a = u32(clamp(floor(lambda + 0.5 + dither), 0.0, f32(levels - 1u)));
+    // Keep data maps (normal, roughness, metallic, AO) deterministic under TAA/FSR3 so normal
+    // maps never pop between mips frame-to-frame and cause specular shimmer.
+    level_a = min(levels - 1u, u32(floor(lambda + 0.5)));
   } else {
     let base_level = u32(floor(lambda));
     blend = fract(lambda);
@@ -360,7 +362,8 @@ fn native_vt_sample_color_coord(
     min(ceil(coord.pmax / max(coord.pmin, 1e-30)), max_aniso),
     linear && max_aniso > 1.0
   );
-  // settings.source.x: LOD bias of the output pixel footprint under upscaling (0 at native).
+  // Apply negative upscaling mipBias only to color maps (baseColor/emissive) so textures stay crisp
+  // under FSR3/TAA while data maps remain at mipBias = 0.
   let lambda = clamp(0.5 * log2(max(coord.pmax / max(anisotropy, 1.0), 1e-30)) + bitcast<f32>(settings.source.x), 0.0, f32(levels - 1u));
   // Choose the level(s) first: one lookup and one physical sample call site per level.
   var level_a = 0u;

@@ -2914,10 +2914,12 @@ fn gi_pixel_temporal_resolve(@builtin(global_invocation_id) id: vec3u) {
     out_b = mix(prev_b, cur_b, alpha);
     outSky = mix(prevSky, curSky, alpha);
     outConf = select(max(curConf, saturate(outHist / 3.0)), max(curConf, saturate(outHist / 5.0) * 0.85), usedWorldFallback);
-    reactivity = select(select(0.0, 0.45, lightingResponse), 0.35, usedWorldFallback);
+    // Only inject FSR3/TAA reactivity during actual dynamic lighting transitions so steady-state
+    // probe discontinuities on thin geometry (trusses, racks) never break temporal AA locks.
+    reactivity = select(0.0, 0.45, lightingResponse);
   } else if hasCur {
     outHist = 1.0;
-    reactivity = 0.5;
+    reactivity = select(0.0, 0.35, lightingResponse);
   } else if hasPrev && lightingResponseStage != 1u {
     let rem = prevHist * 0.75 - 1.0;
     if rem >= 1.0 {
@@ -2927,7 +2929,7 @@ fn gi_pixel_temporal_resolve(@builtin(global_invocation_id) id: vec3u) {
       outSky = prevSky;
       outHist = rem;
       outConf = saturate(rem / 3.0) * 0.75;
-      reactivity = 0.25;
+      reactivity = 0.0;
     } else {
       outConf = 0.0;
     }

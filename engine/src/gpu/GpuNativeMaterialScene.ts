@@ -63,6 +63,8 @@ interface Snapshot {
   readonly surfaceDiagnostic: boolean;
   readonly clouds: boolean;
   readonly fog: boolean;
+  readonly surfaceWeather: boolean;
+  readonly hasImpostors: boolean;
   readonly localLights: boolean;
   readonly reflections: SssrProfile;
   readonly vsmFilter: VsmFilterMode;
@@ -131,6 +133,8 @@ export class GpuNativeMaterialScene {
   readonly products: NativeMaterialProducts | null;
   private clouds = false;
   private fog = false;
+  private surfaceWeather = false;
+  private hasImpostors = false;
   setCloudProfile(enabled: boolean): void {
     if (enabled !== this.clouds) {
       this.clouds = enabled;
@@ -140,6 +144,18 @@ export class GpuNativeMaterialScene {
   setFogProfile(enabled: boolean): void {
     if (enabled !== this.fog) {
       this.fog = enabled;
+      this.dirty = true;
+    }
+  }
+  setSurfaceWeatherProfile(enabled: boolean): void {
+    if (enabled !== this.surfaceWeather) {
+      this.surfaceWeather = enabled;
+      this.dirty = true;
+    }
+  }
+  setHasImpostorsProfile(enabled: boolean): void {
+    if (enabled !== this.hasImpostors) {
+      this.hasImpostors = enabled;
       this.dirty = true;
     }
   }
@@ -819,6 +835,17 @@ export class GpuNativeMaterialScene {
     const sources: Omit<NativeMaterialPublicationSource, "bindingSet" | "descriptor">[] = [];
     const values: Float32Array<ArrayBuffer>[] = [];
     const bindingSets = this.bindingSets();
+    const foliageOpticsFor = (sourceIndex: number): boolean => {
+      if (this.hasImpostors) {
+        return true;
+      }
+      const mp = this.materialProfiles[sourceIndex]!;
+      if (!(mp.wind || mp.masked || mp.sides === 2)) {
+        return false;
+      }
+      const mat = this.materialSources[sourceIndex]!.material;
+      return mat.translucency_weight > 0.01 || mat.appearance_inputs.get("translucencyWeight") !== undefined;
+    };
     const resolved = this.materialSources.map((source, sourceIndex) => {
       const set = bindingSets.find((set) => set.id === source.textureBindingSetId);
       if (!set) throw new Error("Native material texture set is not resident");
@@ -839,6 +866,8 @@ export class GpuNativeMaterialScene {
         reactive: true,
         finalPixel: true,
         deferredLighting,
+        surfaceWeather: this.surfaceWeather,
+        foliageOptics: foliageOpticsFor(sourceIndex),
         unlit: this.materialProfiles[sourceIndex]!.unlit,
         physicalSun: this.physicalSun && !this.materialProfiles[sourceIndex]!.unlit,
         forward: this.materialProfiles[sourceIndex]!.transparent,
@@ -1038,6 +1067,8 @@ export class GpuNativeMaterialScene {
       previous.surfaceDiagnostic === this.surfaceDiagnostic &&
       previous.clouds === this.clouds &&
       previous.fog === this.fog &&
+      previous.surfaceWeather === this.surfaceWeather &&
+      previous.hasImpostors === this.hasImpostors &&
       previous.localLights === this.localLights &&
       previous.reflections === reflections &&
       previous.vsmFilter === this.vsmFilter &&
@@ -1079,7 +1110,7 @@ export class GpuNativeMaterialScene {
       routedSources.flatMap((source, index) =>
         this.materialProfiles[index]!.transparent
           ? []
-          : [`${source.program.key}/${source.bindingSet}/${this.materialProfiles[index]!.unlit}/${this.materialProfiles[index]!.wind}`]
+          : [`${source.program.key}/${source.bindingSet}/${this.materialProfiles[index]!.unlit}/${this.materialProfiles[index]!.wind}/${foliageOpticsFor(index)}`]
       )
     );
     // One composed shader descriptor per exact code/layout/profile in this
@@ -1160,6 +1191,8 @@ export class GpuNativeMaterialScene {
         reactive: true,
         finalPixel: true,
         deferredLighting,
+        surfaceWeather: this.surfaceWeather,
+        foliageOptics: foliageOpticsFor(index),
         // Always compiled outside bootstrap (W6 S7): GI on/off only swaps D.
         globalIllumination: !bootstrap,
         localLights: this.localLights,
@@ -1223,6 +1256,8 @@ export class GpuNativeMaterialScene {
       surfaceDiagnostic: this.surfaceDiagnostic,
       clouds: this.clouds,
       fog: this.fog,
+      surfaceWeather: this.surfaceWeather,
+      hasImpostors: this.hasImpostors,
       localLights: this.localLights,
       reflections,
       vsmFilter: this.vsmFilter,

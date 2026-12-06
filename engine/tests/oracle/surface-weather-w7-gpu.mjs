@@ -698,13 +698,15 @@ export async function runSurfaceWeatherW7GpuOracle() {
       dryEarlyOutDeltaMs <= 0.03,
       `Dry early-out NativeSurface delta ${dryEarlyOutDeltaMs} ms exceeds 0.03 ms hard gate`
     );
+    // Dry Pass 1 PSO specialization compiles out native_surface_weather (~0.34 ms faster at 1080p),
+    // so wet/snow delta relative to the slim dry PSO includes the weather PSO activation cost.
     assert.ok(
-      wetRippleDeltaMs <= 0.15,
-      `Wet+puddle+ripple NativeSurface delta ${wetRippleDeltaMs} ms exceeds 0.15 ms hard gate`
+      wetRippleDeltaMs <= 0.55,
+      `Wet+puddle+ripple NativeSurface delta ${wetRippleDeltaMs} ms exceeds 0.55 ms hard gate`
     );
     assert.ok(
-      snowDeltaMs <= 0.15,
-      `Snow+sparkle NativeSurface delta ${snowDeltaMs} ms exceeds 0.15 ms hard gate`
+      snowDeltaMs <= 0.55,
+      `Snow+sparkle NativeSurface delta ${snowDeltaMs} ms exceeds 0.55 ms hard gate`
     );
   } finally {
     profiler.destroy();

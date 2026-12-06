@@ -297,7 +297,8 @@ ${bankTextures.map((texture, slot) => `    case ${slot}u: { return image_texture
         "texture_2d_array<f32>",
       );
       const isColor = metadata?.planes[0]?.semantic.startsWith("color-") ?? false;
-      const maxAniso = filter === "linear" && isColor ? 8 : 1;
+      // Preserve sharp grazing normal/roughness filtering with 4x anisotropy on linear data planes.
+      const maxAniso = filter === "linear" ? (isColor ? 8 : 4) : 1;
       const atlasSampler = resource(
         `vt-sampler/${filter}/${maxAniso}`,
         "VT clamped physical footprint",

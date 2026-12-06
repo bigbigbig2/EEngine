@@ -3829,6 +3829,17 @@ export class Renderer {
     // Resolve all requested profiles before allowing a material snapshot to prepare.
     runtime.nativeMaterials!.setSurfaceDiagnostic(nativeSurfaceDebugMode(this._render_debug_view) !== 0);
     runtime.nativeMaterials!.setCloudProfile(scene.physical_environment.weather.snapshot().enabled);
+    const surfaceWeatherSnap = scene.weather.snapshot();
+    runtime.nativeMaterials!.setSurfaceWeatherProfile(
+      surfaceWeatherSnap.enabled &&
+        surfaceWeatherSnap.controls.surfaceWeatherEnabled &&
+        (surfaceWeatherSnap.surface.wetness > 1e-4 ||
+          surfaceWeatherSnap.surface.puddleLevel > 1e-4 ||
+          surfaceWeatherSnap.surface.snowAccumulation > 1e-4)
+    );
+    runtime.nativeMaterials!.setHasImpostorsProfile(
+      runtime.hasImpostors && this._graphics.impostorAtlas.hasLayers
+    );
     runtime.nativeMaterials!.setFogProfile(scene.volumetrics.enabled);
     runtime.nativeMaterials!.setLocalLights(
       runtime.nativeMaterials!.hasLit && this.sceneHasDirectLights(scene)
@@ -4786,16 +4797,10 @@ export class Renderer {
                 });
               }
             } else if (asRect.isRectAreaLight) {
-              const slot = rectSlot++;
-              if (light.intensity > 0) {
-                candidates.push({
-                  tuple: ((2 << 24) | slot) >>> 0,
-                  position: [light.worldMatrix[12]!, light.worldMatrix[13]!, light.worldMatrix[14]!],
-                  intensity: light.intensity,
-                  distance: asRect.distance,
-                  castsShadow: Boolean(light.casts_shadow)
-                });
-              }
+              // Exclude large soft RectAreaLights from pinpoint screen-space BendSSS contact shadows:
+              // marching a single ray to the rect center creates hard charred shadow bands across
+              // nearby geometry instead of physically soft area-light penumbrae.
+              rectSlot++;
             }
           }
           heroContactLights = selectHeroContactShadowLights(
@@ -4819,10 +4824,10 @@ export class Renderer {
       }
       if ((!bootstrapShading && hasLit) || scene.volumetrics.enabled) {
         const publication = localLightPublication(environment.lights);
-        // Frostbite / id Tech 7 small-light direct threshold: <= 16 lights skip the 8-pass 3D
-        // cluster build (LOCAL_LIGHT_MODE.DIRECT = 1) and run range-culled direct loops in shaders.
+        // Use direct loop only for 1-2 lights; 3+ lights (especially LTC RectAreaLights)
+        // always build the 3D sparse cluster grid so pixels outside light ranges skip lighting.
         const lightCount = publication.ids.length;
-        const localLightMode: 0 | 1 | 2 = lightCount === 0 ? 0 : lightCount <= 16 ? 1 : 2;
+        const localLightMode: 0 | 1 | 2 = lightCount === 0 ? 0 : lightCount <= 2 ? 1 : 2;
         const lookupCount =
           localLightMode === 2 ? Math.ceil(width / 32) * Math.ceil(height / 32) * 24 : 1;
         const descriptorCount = vsmEnabled

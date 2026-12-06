@@ -1,3 +1,4 @@
+import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import { PipelineCompilationPriority, PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
@@ -449,7 +450,7 @@ export class GiRoughSpecular {
 
     // Coalesce classify -> prepare -> trace -> applySh into one compute pass (eliminates 3 pass
     // transitions/barriers per lobe; GPU-driven classifyIndirect skips zero-ray lobes at 0.00 ms).
-    const pass = encoder.beginComputePass({ label: "GI/rough specular" });
+    const pass = beginNativeComputePass(encoder, 348, { label: "GI/rough specular" });
     pass.setPipeline(pipes.classify);
     pass.setBindGroup(0, classifyG0);
     pass.setBindGroup(1, classifyG1);

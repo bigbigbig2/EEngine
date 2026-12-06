@@ -7,8 +7,11 @@
  */
 import { LOCAL_VSM_ABI_WGSL } from "../../gpu/GpuLocalVsmAbi.js";
 
+export const NATIVE_LOCAL_VSM_SAMPLER_BINDING = 31;
+
 export const VSM_LOCAL_SAMPLING_WGSL = /* wgsl */ `
 ${LOCAL_VSM_ABI_WGSL}
+@group(1) @binding(${NATIVE_LOCAL_VSM_SAMPLER_BINDING}) var vsm_local_compare_sampler: sampler_comparison;
 
 fn local_vsm_read_header(light_index: u32) -> LocalVsmLightHeader {
   let count = lighting_ranges.local_shadow_meta.y;
@@ -78,24 +81,12 @@ fn local_vsm_sample_depth_bilinear(
   atlas_texel: vec2f,
   slot_min: vec2f,
   slot_max: vec2f,
+  atlas_inv_size: vec2f,
   ref_depth: f32
 ) -> f32 {
-  let clamped = clamp(atlas_texel, slot_min, slot_max);
-  let base_f = floor(clamped - vec2f(0.5));
-  let frac = clamp(clamped - vec2f(0.5) - base_f, vec2f(0.0), vec2f(1.0));
-  let i0 = vec2i(base_f);
-  let lo = vec2i(slot_min);
-  let hi = vec2i(slot_max);
-  let c00 = clamp(i0, lo, hi);
-  let c10 = clamp(i0 + vec2i(1, 0), lo, hi);
-  let c01 = clamp(i0 + vec2i(0, 1), lo, hi);
-  let c11 = clamp(i0 + vec2i(1, 1), lo, hi);
-  // Reverse-Z: lit when receiver depth >= shadow map depth (closer to light = larger z).
-  let s00 = select(0.0, 1.0, ref_depth >= textureLoad(vsm_atlas_depth, c00, 0));
-  let s10 = select(0.0, 1.0, ref_depth >= textureLoad(vsm_atlas_depth, c10, 0));
-  let s01 = select(0.0, 1.0, ref_depth >= textureLoad(vsm_atlas_depth, c01, 0));
-  let s11 = select(0.0, 1.0, ref_depth >= textureLoad(vsm_atlas_depth, c11, 0));
-  return mix(mix(s00, s10, frac.x), mix(s01, s11, frac.x), frac.y);
+  // Hardware 2x2 bilinear depth comparison (Reverse-Z greater-equal: lit when ref_depth >= map_depth).
+  let uv = clamp(atlas_texel, slot_min, slot_max) * atlas_inv_size;
+  return textureSampleCompareLevel(vsm_atlas_depth, vsm_local_compare_sampler, uv, ref_depth);
 }
 
 fn local_vsm_linearize_depth(rz_depth: f32, near_plane: f32, far_plane: f32) -> f32 {
@@ -218,10 +209,11 @@ fn vsm_sample_local_shadow(
   let center_texel = origin + page_uv * page_size;
   let slot_min = vec2f(slot_x * stride + 0.5, slot_y * stride + 0.5);
   let slot_max = vec2f((slot_x + 1.0) * stride - 0.5, (slot_y + 1.0) * stride - 0.5);
+  let atlas_inv_size = vec2f(1.0) / max(vec2f(textureDimensions(vsm_atlas_depth)), vec2f(1.0));
 
   let filter_mode = header.info.z;
   if (filter_mode == 0u) {
-    return local_vsm_sample_depth_bilinear(center_texel, slot_min, slot_max, ref_depth);
+    return local_vsm_sample_depth_bilinear(center_texel, slot_min, slot_max, atlas_inv_size, ref_depth);
   }
 
   let phase = (lighting_ranges.local_shadow_desc.w >> 8u) & 0xffu;
@@ -239,8 +231,8 @@ fn vsm_sample_local_shadow(
 
     var blocker_sum = 0.0;
     var blocker_count = 0.0;
-    for (var b = 0u; b < 6u; b++) {
-      let off = rot * LOCAL_VSM_VOGEL_8[b] * search_texels;
+    for (var b = 0u; b < 4u; b++) {
+      let off = rot * LOCAL_VSM_VOGEL_8[b * 2u] * search_texels;
       let sample_c = vec2i(clamp(center_texel + off, slot_min, slot_max));
       let d_map = textureLoad(vsm_atlas_depth, sample_c, 0);
       if (d_map > ref_depth) {
@@ -254,30 +246,21 @@ fn vsm_sample_local_shadow(
     let avg_blocker = blocker_sum / blocker_count;
     let penumbra_world = light_radius * max(receiver_lin - avg_blocker, 0.0) / max(avg_blocker, near_p);
     filter_radius_texels = clamp(penumbra_world / max(world_texel, 1e-4), 0.75, 3.5);
-    // UE5/Frostbite PCSS umbra early-out: when all 6 blocker taps across the wider search disk
-    // are occluded and the computed penumbra fits strictly inside that search disk, skip all 8 PCF taps.
-    if (blocker_count >= 5.5 && filter_radius_texels <= search_texels * 0.85) {
+    // UE5/Frostbite PCSS umbra early-out: when all 4 blocker taps across the wider search disk
+    // are occluded and the computed penumbra fits strictly inside that search disk, skip PCF.
+    if (blocker_count >= 3.5 && filter_radius_texels <= search_texels * 0.85) {
       return 0.0;
     }
   }
 
-  // Stochastic single-texel rotated Vogel PCF (4 taps in stable-pcf, 8 taps in soft-pcss; resolved cleanly by TAA / FSR3).
+  // Hardware 2x2 bilinear-PCF rotated Vogel taps (4 taps = 16-sample effective bilinear PCF
+  // executed in dedicated TMU compare units, 2x smoother than 8-tap nearest-point textureLoad).
   var visibility = 0.0;
-  let lo_i = vec2i(slot_min);
-  let hi_i = vec2i(slot_max);
-  if (filter_mode == 1u) {
-    for (var t = 0u; t < 4u; t++) {
-      let off = rot * LOCAL_VSM_VOGEL_8[t * 2u] * filter_radius_texels;
-      let sample_c = clamp(vec2i(floor(center_texel + off)), lo_i, hi_i);
-      visibility += select(0.0, 1.0, ref_depth >= textureLoad(vsm_atlas_depth, sample_c, 0));
-    }
-    return visibility * 0.25;
+  for (var t = 0u; t < 4u; t++) {
+    let off = rot * LOCAL_VSM_VOGEL_8[t * 2u + select(0u, 1u, filter_mode == 2u)] * filter_radius_texels;
+    let uv = clamp(center_texel + off, slot_min, slot_max) * atlas_inv_size;
+    visibility += textureSampleCompareLevel(vsm_atlas_depth, vsm_local_compare_sampler, uv, ref_depth);
   }
-  for (var t = 0u; t < 8u; t++) {
-    let off = rot * LOCAL_VSM_VOGEL_8[t] * filter_radius_texels;
-    let sample_c = clamp(vec2i(floor(center_texel + off)), lo_i, hi_i);
-    visibility += select(0.0, 1.0, ref_depth >= textureLoad(vsm_atlas_depth, sample_c, 0));
-  }
-  return visibility * (1.0 / 8.0);
+  return visibility * 0.25;
 }
 `;

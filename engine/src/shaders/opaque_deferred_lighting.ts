@@ -128,7 +128,9 @@ fn deferred_surface_write(
   let has_coat = material.coatFactor > 0.0;
   let thick_u8 = u32(round(clamp(material.subsurfaceThickness, 0.0, 1.0) * 255.0));
   let power_u8 = u32(round(clamp((material.subsurfacePower - 0.5) * (1.0 / 63.5), 0.0, 1.0) * 255.0));
+  let frame_tag = (shading_view.frame_index & 0xffu) << 24u;
   let flags = ${OPAQUE_DEFERRED_FLAG_VALID}u |
+    frame_tag |
     select(0u, ${OPAQUE_DEFERRED_FLAG_TRANSLUCENT}u, has_translucency) |
     select(0u, ${OPAQUE_DEFERRED_FLAG_COAT}u, has_coat) |
     ((seed_meta & 7u) << 3u) |
@@ -187,7 +189,11 @@ fn deferred_surface_unpack(rec0: vec4u, rec1: vec4u, rec2: vec4u) -> DeferredSur
   mat.coatRoughness = coat_r_canopy.x;
   let mapped = deferred_oct_decode(unpack2x16snorm(rec1.x));
   let geom = deferred_oct_decode(unpack2x16snorm(rec1.y));
-  mat.coatNormal = select(mapped, deferred_oct_decode(unpack2x16snorm(rec2.y)), (flags & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u);
+  var coat_normal = mapped;
+  if ((flags & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u) {
+    coat_normal = deferred_oct_decode(unpack2x16snorm(rec2.y));
+  }
+  mat.coatNormal = coat_normal;
 
   out.material = mat;
   out.mapped_normal = mapped;
@@ -248,7 +254,7 @@ fn native_surface_occlusion(pixel: vec2u, normal: vec3f, material_visibility: f3
  * are active (daytime), and skips global DRAM writes when local_direct is zero.
  */
 export function opaqueDeferredLocalLightWgsl(profile: OpaqueDeferredLightingDescriptorProfile): string {
-  const localLighting = nativeLocalLighting(true, profile.localShadows, profile.localContactShadows);
+  const localLighting = nativeLocalLighting(true, profile.localShadows, profile.localContactShadows, true);
   const directoryDecl = FINAL_PIXEL_LIGHTING_DIRECTORY_WGSL.split("fn final_pixel_vsm_descriptor_count")[0]!.replace(
     "var<storage, read> lighting_directory",
     "var<storage, read_write> lighting_directory"
@@ -304,17 +310,31 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   if (!(reverse_z > 0.0 && reverse_z <= 1.0)) {
     return;
   }
+  let position = deferred_reconstruct_position(pixel, dims, reverse_z, settings.inverse_view_projection);
+  let view_depth = max(-(settings.view_matrix * vec4f(position, 1.0)).z, 1e-4);
+  // Pre-unpack 3D cluster early-out: skip 48 B deferred_surface + 4 B AO DRAM reads and
+  // octahedral normal decoding completely when the pixel's 32x32x24 cluster has zero lights.
+  if (
+    abi_ok &&
+    local_data.mode == 2u &&
+    local_data.global_count == 0u &&
+    directional_lights_iteration_mask(&node) == 0u
+  ) {
+    let pre_range = final_pixel_receiver_lookup(local_light_cluster(pixel, view_depth, local_parameters));
+    if (pre_range.count == 0u) {
+      return;
+    }
+  }
   let base = (pixel.y * dims.x + pixel.x) * ${OPAQUE_DEFERRED_SURFACE_VEC4_STRIDE}u;
   let rec2 = deferred_surface[base + 2u];
-  if ((rec2.w & ${OPAQUE_DEFERRED_FLAG_VALID}u) == 0u) {
+  let expected_flags = ${OPAQUE_DEFERRED_FLAG_VALID}u | ((shading_view.frame_index & 0xffu) << 24u);
+  if ((rec2.w & 0xff000001u) != expected_flags) {
     return;
   }
 
   let rec0 = deferred_surface[base + 0u];
   let rec1 = deferred_surface[base + 1u];
   let surface = deferred_surface_unpack(rec0, rec1, rec2);
-  let position = deferred_reconstruct_position(pixel, dims, reverse_z, settings.inverse_view_projection);
-  let view_depth = max(-(settings.view_matrix * vec4f(position, 1.0)).z, 1e-4);
   let direction = native_safe_normal(settings.camera_position_exposure.xyz - position, surface.mapped_normal);
   let geometry = SurfaceGeometry(surface.mapped_normal, surface.geometry_normal, position, direction);
   let occlusion = native_surface_occlusion(pixel, surface.mapped_normal, surface.material.occlusion);
@@ -515,13 +535,16 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     return;
   }
   let pixel = id.xy;
-  let base = (pixel.y * dims.x + pixel.x) * ${OPAQUE_DEFERRED_SURFACE_VEC4_STRIDE}u;
-  let rec2 = deferred_surface[base + 2u];
-  if ((rec2.w & ${OPAQUE_DEFERRED_FLAG_VALID}u) == 0u) {
-    return;
-  }
   let reverse_z = textureLoad(scene_depth, vec2i(pixel), 0);
   if (!(reverse_z > 0.0 && reverse_z <= 1.0)) {
+    ${reflections ? "sssr_clear_receiver_flags(pixel.y * dims.x + pixel.x);" : ""}
+    return;
+  }
+  let base = (pixel.y * dims.x + pixel.x) * ${OPAQUE_DEFERRED_SURFACE_VEC4_STRIDE}u;
+  let rec2 = deferred_surface[base + 2u];
+  let expected_flags = ${OPAQUE_DEFERRED_FLAG_VALID}u | ((shading_view.frame_index & 0xffu) << 24u);
+  if ((rec2.w & 0xff000001u) != expected_flags) {
+    ${reflections ? "sssr_clear_receiver_flags(pixel.y * dims.x + pixel.x);" : ""}
     return;
   }
 

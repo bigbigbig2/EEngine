@@ -36,6 +36,7 @@ import {
 } from "./native_resolved_position.js";
 import { nativeLocalLighting, nativeLightingCoreWgsl } from "./native_local_lighting.js";
 import { NATIVE_LTC_LUT_BINDING } from "../ltc_ggx.js";
+import { NATIVE_LOCAL_VSM_SAMPLER_BINDING } from "../vsm/vsm_local_sampling.js";
 import { LIGHTING_BRDF_TYPES_WGSL } from "../lighting_brdf.js";
 import {
   OPAQUE_DEFERRED_PACK_WGSL,
@@ -168,6 +169,10 @@ export interface NativeSurfaceShaderProfile {
   readonly wind?: boolean;
   /** Decouple LocalLights/LocalVSM/GI/IBL/SSSR into OpaqueDeferredLightingPass (Stage C). */
   readonly deferredLighting?: boolean;
+  /** Compile procedural rain/puddle/snow surface weather into Pass 1 (default true when omitted). */
+  readonly surfaceWeather?: boolean;
+  /** Compile botanical foliage optics & 3D canopy AO into Pass 1 (default true when omitted). */
+  readonly foliageOptics?: boolean;
 }
 
 export function isDeferredLightingProfile(profile: NativeSurfaceShaderProfile): boolean {
@@ -345,7 +350,9 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
     native_gi_probe_ready = true;
     return result;
   }
-  result.visibility = vec4f(NATIVE_GI_UNRESOLVED_SKY, 0.25, 0.0, 0.0);
+  // Keep unresolved GI probes at 0 reactivity so thin/distant edges do not continually
+  // invalidate temporal AA / FSR3 history during static or slow-panning views.
+  result.visibility = vec4f(NATIVE_GI_UNRESOLVED_SKY, 0.0, 0.0, 0.0);
   let size = vec2i(textureDimensions(native_gi_meta));
   let has_normal = dot(guide_normal, guide_normal) > 0.5;
   let dim = vec2f(settings.dimensions.xy);
@@ -785,12 +792,18 @@ export function nativeSurfaceBindingGroups(
   }
   const lighting: GPUBindGroupLayoutEntry[] = [];
   if (deferred) {
+    const surfaceWeather = profile.surfaceWeather !== false;
+    const foliageOptics = profile.foliageOptics !== false;
     lighting.push(uniform(4));
     if (profile.physicalSun) {
       lighting.push(...nativeSurfacePhysicalSunLayoutEntries());
     }
-    lighting.push(...nativeSurfaceWeatherLayoutEntries());
-    lighting.push(...nativeCanopyVolumeLayoutEntries());
+    if (surfaceWeather) {
+      lighting.push(...nativeSurfaceWeatherLayoutEntries());
+    }
+    if (foliageOptics) {
+      lighting.push(...nativeCanopyVolumeLayoutEntries());
+    }
     const material: GPUBindGroupLayoutEntry[] = [read(0), uniform(3), uniform(4)];
     if (profile.virtualTextures) {
       material.push({ binding: 1, visibility: COMPUTE, buffer: { type: "storage" } });
@@ -819,8 +832,32 @@ export function nativeSurfaceBindingGroups(
       texture(6, "float"),
       texture(7, "float"),
       ...(directionalProduct
-        ? [texture(13, "unfilterable-float"), ...(localShadows ? [texture(10, "depth")] : [])]
-        : [uniform(8), texture(10, "depth")]),
+        ? [
+            texture(13, "unfilterable-float"),
+            ...(localShadows
+              ? [
+                  texture(10, "depth"),
+                  {
+                    binding: NATIVE_LOCAL_VSM_SAMPLER_BINDING,
+                    visibility: COMPUTE,
+                    sampler: { type: "comparison" as const }
+                  }
+                ]
+              : [])
+          ]
+        : [
+            uniform(8),
+            texture(10, "depth"),
+            ...(localShadows
+              ? [
+                  {
+                    binding: NATIVE_LOCAL_VSM_SAMPLER_BINDING,
+                    visibility: COMPUTE,
+                    sampler: { type: "comparison" as const }
+                  }
+                ]
+              : [])
+          ]),
       ...(localContactShadows
         ? [{ binding: NATIVE_LOCAL_CONTACT_SHADOW_BINDING, visibility: COMPUTE, texture: { sampleType: "unfilterable-float" as const, viewDimension: "2d-array" as const } }]
         : []),
@@ -861,8 +898,12 @@ export function nativeSurfaceBindingGroups(
     }
   }
   if (!profile.unlit && !profile.forward && !profile.bootstrap) {
-    lighting.push(...nativeSurfaceWeatherLayoutEntries());
-    lighting.push(...nativeCanopyVolumeLayoutEntries());
+    if (profile.surfaceWeather !== false) {
+      lighting.push(...nativeSurfaceWeatherLayoutEntries());
+    }
+    if (profile.foliageOptics !== false) {
+      lighting.push(...nativeCanopyVolumeLayoutEntries());
+    }
   }
   if (profile.compact) {
     material.push(read(2));
@@ -990,6 +1031,9 @@ ${solar}
   if (isDeferredLightingProfile(profile)) {
     const hasCoatNormal = program.outputs.coatNormalTS !== undefined;
     const hasBaseNormal = program.outputs.normalTS !== undefined;
+    const surfaceWeather = profile.surfaceWeather !== false;
+    const foliageOptics = profile.foliageOptics !== false;
+    const specAaVarExpr = !["A", "B0", "B", "C"].includes(costSlice) ? "attributes.center.input_5.w" : "0.0";
     const deferredLighting = /* wgsl */ `
 ${LIGHTING_BRDF_TYPES_WGSL}
 ${
@@ -1005,16 +1049,18 @@ struct NativeShadingView {
   lighting_mode: u32,
 }
 @group(1) @binding(4) var<uniform> shading_view: NativeShadingView;
-${nativeSurfaceWeatherWgsl()}
-${nativeCanopyVolumeWgsl()}
+${surfaceWeather ? nativeSurfaceWeatherWgsl() : ""}
+${foliageOptics ? nativeCanopyVolumeWgsl() : ""}
 ${OPAQUE_DEFERRED_PACK_WGSL}
 `;
     const deferredMaterial = /* wgsl */ `
   let base = max(${vector("baseColor", "vec3f(1.0)")}, vec3f(0.0));
   let metallic = clamp(${scalar("metallic", "0.0")}, 0.0, 1.0);
+  let spec_aa_var = ${specAaVarExpr};
   var material: StandardMaterial;
   material.diffuse = base * (1.0 - metallic);
-  material.roughness = clamp(${scalar("roughness", "1.0")}, 0.04, 1.0);
+  let base_roughness = clamp(${scalar("roughness", "1.0")}, 0.04, 1.0);
+  material.roughness = clamp(sqrt(base_roughness * base_roughness + spec_aa_var), 0.04, 1.0);
   material.occlusion = clamp(${scalar("occlusion", "1.0")}, 0.0, 1.0);
   let ior = max(${scalar("ior", "1.5")}, 1.0);
   let f0 = (ior - 1.0) / (ior + 1.0);
@@ -1027,10 +1073,13 @@ ${OPAQUE_DEFERRED_PACK_WGSL}
   material.subsurfacePower = clamp(${scalar("subsurfacePower", "12.0")}, 0.5, 64.0);
   material.subsurfaceThickness = clamp(${scalar("subsurfaceThickness", "0.35")}, 0.0, 1.0);
   material.coatFactor = clamp(${scalar("coatWeight", "0.0")}, 0.0, 1.0);
-  material.coatRoughness = clamp(${scalar("coatRoughness", "1.0")}, 0.04, 1.0);
+  let base_coat_roughness = clamp(${scalar("coatRoughness", "1.0")}, 0.04, 1.0);
+  material.coatRoughness = clamp(sqrt(base_coat_roughness * base_coat_roughness + spec_aa_var), 0.04, 1.0);
   material.coatNormal = ${hasCoatNormal ? `select(normal, native_safe_normal(basis * ${vector("coatNormalTS", "vec3f(0.0, 0.0, 1.0)")}, normal), ${scalar("coatNormalTSValidity", "1.0")} > 0.5)` : "normal"};
   var mapped_normal = ${hasBaseNormal ? `select(normal, native_safe_normal(basis * ${vector("normalTS", "vec3f(0.0, 0.0, 1.0)")}, normal), ${scalar("normalTSValidity", "1.0")} > 0.5)` : "normal"};
-  var foliage_canopy = NativeCanopySample(1.0, 1.0, 0.0);
+  ${
+    foliageOptics
+      ? `var foliage_canopy = NativeCanopySample(1.0, 1.0, 0.0);
   if (
     (resolved.flags & ${GPU_INSTANCE_FLAGS.HasImpostor}u) != 0u ||
     (material.translucencyWeight > 0.01 &&
@@ -1049,8 +1098,12 @@ ${OPAQUE_DEFERRED_PACK_WGSL}
       frame_instances[foliage_slot].source.current_affine_1,
       frame_instances[foliage_slot].source.current_affine_2
     );
+  }`
+      : ""
   }
-  if (surface_weather.params.x > 1.0e-4 || surface_weather.params.y > 1.0e-4 || surface_weather.params.z > 1.0e-4) {
+  ${
+    surfaceWeather
+      ? `if (surface_weather.params.x > 1.0e-4 || surface_weather.params.y > 1.0e-4 || surface_weather.params.z > 1.0e-4) {
     let weather_meters_per_world = ${profile.physicalSun ? "max(native_physical_sun.world_to_unit * 1000.0, 1.0e-4)" : "1.0"};
     let weather_sun_dir = ${profile.physicalSun ? "normalize(native_physical_sun.sun_direction_world)" : "normalize(vec3f(0.35, 0.78, 0.52))"};
     native_apply_surface_weather(
@@ -1063,10 +1116,16 @@ ${OPAQUE_DEFERRED_PACK_WGSL}
       resolved.flags,
       metallic
     );
+  }`
+      : ""
   }
-  var canopy_atten = 1.0;
+  ${
+    foliageOptics
+      ? `var canopy_atten = 1.0;
   if (foliage_canopy.valid > 0.5 && material.translucencyWeight > 0.01) {
     canopy_atten = mix(0.32, 1.0, foliage_canopy.canopy_ao);
+  }`
+      : "let canopy_atten = 1.0;"
   }
   let base_radiance = select(vec3f(0.0), max(material.emissive, vec3f(0.0)), shading_view.lighting_mode == 0u || shading_view.lighting_mode == 8u);
   deferred_surface_write(pixel, settings.dimensions.x, material, mapped_normal, normal, base_radiance, canopy_atten, deferred_seed_meta);
@@ -1075,7 +1134,10 @@ ${OPAQUE_DEFERRED_PACK_WGSL}
   }
   const reflections = isSssrProfile(profile.reflections);
   const gi = !!profile.finalPixel && !!profile.globalIllumination && !profile.bootstrap && !profile.unlit;
-  const surfaceWeather = !profile.unlit && !profile.forward && !profile.bootstrap;
+  const surfaceWeather = !profile.unlit && !profile.forward && !profile.bootstrap && profile.surfaceWeather !== false;
+  const foliageOptics = !profile.unlit && !profile.forward && !profile.bootstrap && profile.foliageOptics !== false;
+  const specAaVarExpr =
+    !profile.forward && !["A", "B0", "B", "C"].includes(costSlice) ? "attributes.center.input_5.w" : "0.0";
   const hasCoat = program.outputs.coatWeight !== undefined;
   const hasCoatNormal = program.outputs.coatNormalTS !== undefined;
   const hasBaseNormal = program.outputs.normalTS !== undefined;
@@ -1129,7 +1191,7 @@ ${NATIVE_SURFACE_OCCLUSION_WGSL}
 ${gi ? NATIVE_GI_DIFFUSE_WGSL : ""}
 ${gi && profile.diagnostic ? NATIVE_GI_DEBUG_WGSL : ""}
 ${surfaceWeather ? nativeSurfaceWeatherWgsl() : ""}
-${surfaceWeather ? nativeCanopyVolumeWgsl() : ""}
+${foliageOptics ? nativeCanopyVolumeWgsl() : ""}
 ${localContactShadows ? `@group(1) @binding(${NATIVE_LOCAL_CONTACT_SHADOW_BINDING}) var local_contact_shadow_mask: texture_2d_array<f32>;` : ""}
 fn native_surface_occlusion(pixel: vec2u, normal: vec3f, material_visibility: f32) -> NativeSurfaceOcclusion {
   ${
@@ -1272,7 +1334,7 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
   let materialLighting = `${directionalProduct ? "  let directional_product = textureLoad(opaque_directional, vec2i(pixel), 0);\n" : ""}  var direct = vec3f(0.0);
   if (${directEnabled}) {
     direct = ${directLighting};
-    ${surfaceWeather ? "if (foliage_canopy.valid > 0.5 && material.translucencyWeight > 0.01) { direct *= mix(0.32, 1.0, foliage_canopy.canopy_ao); }" : ""}
+    ${foliageOptics ? "if (foliage_canopy.valid > 0.5 && material.translucencyWeight > 0.01) { direct *= mix(0.32, 1.0, foliage_canopy.canopy_ao); }" : ""}
   }
   if (shading_view.lighting_mode == 8u) {
     direct = material.emissive;
@@ -1317,9 +1379,11 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
     : /* wgsl */ `
   let base = max(${vector("baseColor", "vec3f(1.0)")}, vec3f(0.0));
   let metallic = clamp(${scalar("metallic", "0.0")}, 0.0, 1.0);
+  let spec_aa_var = ${specAaVarExpr};
   var material: StandardMaterial;
   material.diffuse = base * (1.0 - metallic);
-  material.roughness = clamp(${scalar("roughness", "1.0")}, 0.04, 1.0);
+  let base_roughness = clamp(${scalar("roughness", "1.0")}, 0.04, 1.0);
+  material.roughness = clamp(sqrt(base_roughness * base_roughness + spec_aa_var), 0.04, 1.0);
   material.occlusion = clamp(${scalar("occlusion", "1.0")}, 0.0, 1.0);
   let ior = max(${scalar("ior", "1.5")}, 1.0);
   let f0 = (ior - 1.0) / (ior + 1.0);
@@ -1333,11 +1397,12 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
   material.subsurfacePower = clamp(${scalar("subsurfacePower", "12.0")}, 0.5, 64.0);
   material.subsurfaceThickness = clamp(${scalar("subsurfaceThickness", "0.35")}, 0.0, 1.0);
   material.coatFactor = clamp(${scalar("coatWeight", "0.0")}, 0.0, 1.0);
-  material.coatRoughness = clamp(${scalar("coatRoughness", "1.0")}, 0.04, 1.0);
+  let base_coat_roughness = clamp(${scalar("coatRoughness", "1.0")}, 0.04, 1.0);
+  material.coatRoughness = clamp(sqrt(base_coat_roughness * base_coat_roughness + spec_aa_var), 0.04, 1.0);
   material.coatNormal = ${hasCoatNormal ? `select(normal, native_safe_normal(basis * ${vector("coatNormalTS", "vec3f(0.0, 0.0, 1.0)")}, normal), ${scalar("coatNormalTSValidity", "1.0")} > 0.5)` : "normal"};
   var mapped_normal = ${hasBaseNormal ? `select(normal, native_safe_normal(basis * ${vector("normalTS", "vec3f(0.0, 0.0, 1.0)")}, normal), ${scalar("normalTSValidity", "1.0")} > 0.5)` : "normal"};
   ${
-    surfaceWeather
+    foliageOptics
       ? `var foliage_canopy = NativeCanopySample(1.0, 1.0, 0.0);
   if ((resolved.flags & ${GPU_INSTANCE_FLAGS.WindAnimated | GPU_INSTANCE_FLAGS.AlphaTested | GPU_INSTANCE_FLAGS.DoubleSided | GPU_INSTANCE_FLAGS.HasImpostor}u) != 0u) {
     let foliage_view_dir = native_safe_normal(settings.camera_position_exposure.xyz - position, normal);
@@ -1367,8 +1432,12 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
       instance_source.current_affine_2
     );`
     }
+  }`
+      : ""
   }
-  if (surface_weather.params.x > 1.0e-4 || surface_weather.params.y > 1.0e-4 || surface_weather.params.z > 1.0e-4) {
+  ${
+    surfaceWeather
+      ? `if (surface_weather.params.x > 1.0e-4 || surface_weather.params.y > 1.0e-4 || surface_weather.params.z > 1.0e-4) {
     let weather_meters_per_world = ${profile.physicalSun ? "max(native_physical_sun.world_to_unit * 1000.0, 1.0e-4)" : "1.0"};
     let weather_sun_dir = ${profile.physicalSun ? "normalize(native_physical_sun.sun_direction_world)" : "normalize(vec3f(0.35, 0.78, 0.52))"};
     native_apply_surface_weather(

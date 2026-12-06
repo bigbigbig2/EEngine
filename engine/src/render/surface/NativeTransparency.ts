@@ -6,7 +6,7 @@ import type { NativeSurfaceGeometry } from "./NativeSurface.js";
 import type { ViewGeometryExecution } from "../ViewGeometryExecution.js";
 import { VIEW_GEOMETRY_BIN_WORDS } from "../../gpu/ViewGeometryAbi.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
-import { beginNativeRenderPass, recordNativeFact } from "../../devtools/NativeScopes.js";
+import { beginNativeComputePass, beginNativeRenderPass, recordNativeFact } from "../../devtools/NativeScopes.js";
 import type { ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import { NATIVE_OIT_LAYER_COUNT } from "../../shaders/native/native_transparency.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
@@ -161,7 +161,7 @@ export class NativeTransparency {
     encoder.copyBufferToBuffer(frame.camera, 384, state.view, 0, 64);
     encoder.copyBufferToBuffer(frame.camera, 128, state.view, 64, 64);
     encoder.copyBufferToBuffer(frame.camera, 240, state.view, 128, 12);
-    const clear = encoder.beginComputePass({ label: "Transparency/clear bounded layers" });
+    const clear = beginNativeComputePass(command, 349, { label: "Transparency/clear bounded layers" });
     const clearPipeline = this.clearLayers.requirePrepared();
     clear.setPipeline(clearPipeline);
     clear.setBindGroup(

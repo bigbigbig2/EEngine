@@ -5,15 +5,20 @@
  * Smith-correlated GGX BRDF (V_GGX_SmithCorrelated * D_GGX) via Heitz 2018 VNDF sampling and
  * unbiased balance-heuristic MIS L3 optimization (<= 0.86% white-furnace error across r in [0.04, 1]).
  *
- * Stored in a static immutable 3,456-byte GPU uniform buffer (`NATIVE_LTC_LUT_BINDING = 29`) rather
- * than WGSL module `const` arrays so Dawn/Tint -> DXC/NVIDIA Turing broadcasts via hardware constant
- * cache (`LDC`) with zero per-thread stack allocation / `lmem` spills and zero sampled texture slots.
+ * Stored in an immutable 16 KiB `32x32x2` `rgba16float` `texture_2d_array<f32>` pre-inverted
+ * LUT (`NATIVE_LTC_LUT_BINDING = 29`, linear clamp sampler at `NATIVE_LTC_LUT_SAMPLER_BINDING = 30`).
+ * Hardware TMU bilinear filtering replaces 8 divergent constant-cache loads, software bilinear
+ * interpolation, `sin/cos`, and per-pixel 2x2 matrix inversion with two single-cycle `textureSampleLevel` ops.
  */
+import { encodeFloat16 } from "../core/Float16.js";
 
 export const NATIVE_LTC_LUT_BINDING = 29;
+export const NATIVE_LTC_LUT_SAMPLER_BINDING = 30;
 export const LTC_GGX_DIM = 12;
-/** 144 x vec4f params (2,304 B) + 72 x vec4f packed norm pairs (1,152 B) = 3,456 bytes. */
-export const LTC_GGX_LUT_BYTES = (144 + 72) * 16;
+export const LTC_GGX_TEX_DIM = 32;
+export const LTC_GGX_TEX_LAYERS = 2;
+/** 32 x 32 x 2 layers x 4 channels x 2 bytes (rgba16float) = 16,384 bytes (256 B/row aligned). */
+export const LTC_GGX_LUT_BYTES = LTC_GGX_TEX_DIM * LTC_GGX_TEX_DIM * LTC_GGX_TEX_LAYERS * 4 * 2;
 
 // Packed (m1, m2, theta, relative_shear) indexed by j * 12 + i:
 //   i in [0..11]: perceptual roughness linear from 0.04 to 1.00
@@ -206,74 +211,171 @@ const LTC_GGX_NORM_DATA: readonly number[] = [
   0.87566, 0.07632, 0.87691, 0.05851, 0.87444, 0.04641, 0.86913, 0.03796
 ];
 
-/** Builds the immutable 3,456-byte Float32Array payload for `LtcGgxLut` uniform upload. */
-export function createLtcGgxLutData(): Float32Array {
-  const out = new Float32Array(LTC_GGX_LUT_BYTES / 4);
-  out.set(LTC_GGX_PARAMS_DATA, 0);
-  out.set(LTC_GGX_NORM_DATA, 144 * 4);
+/**
+ * Builds the immutable 16 KiB `32x32x2` `rgba16float` payload for `ltc_ggx_lut`:
+ *   - Layer 0: pre-inverted LTC matrix entries `(inv_m00, inv_m02, inv_m20, inv_m22)`
+ *   - Layer 1: Fresnel directional albedo norm `(t1, t2, 0, 0)`
+ */
+export function createLtcGgxLutData(): Uint16Array<ArrayBuffer> {
+  const out = new Uint16Array(new ArrayBuffer(LTC_GGX_LUT_BYTES));
+  const dim = LTC_GGX_TEX_DIM;
+  const layerStride = dim * dim * 4;
+  const maxSrc = LTC_GGX_DIM - 1;
+  const sampleParam = (u: number, v: number): [number, number, number, number] => {
+    const i0 = Math.min(Math.floor(u), LTC_GGX_DIM - 2);
+    const j0 = Math.min(Math.floor(v), LTC_GGX_DIM - 2);
+    const fu = u - i0;
+    const fv = v - j0;
+    const idx00 = (j0 * LTC_GGX_DIM + i0) * 4;
+    const idx10 = idx00 + 4;
+    const idx01 = idx00 + LTC_GGX_DIM * 4;
+    const idx11 = idx01 + 4;
+    const res: [number, number, number, number] = [0, 0, 0, 0];
+    for (let c = 0; c < 4; c++) {
+      const top = LTC_GGX_PARAMS_DATA[idx00 + c]! * (1 - fu) + LTC_GGX_PARAMS_DATA[idx10 + c]! * fu;
+      const bot = LTC_GGX_PARAMS_DATA[idx01 + c]! * (1 - fu) + LTC_GGX_PARAMS_DATA[idx11 + c]! * fu;
+      res[c] = top * (1 - fv) + bot * fv;
+    }
+    return res;
+  };
+  const sampleNorm = (u: number, v: number): [number, number] => {
+    const i0 = Math.min(Math.floor(u), LTC_GGX_DIM - 2);
+    const j0 = Math.min(Math.floor(v), LTC_GGX_DIM - 2);
+    const fu = u - i0;
+    const fv = v - j0;
+    const idx00 = (j0 * LTC_GGX_DIM + i0) * 2;
+    const idx10 = idx00 + 2;
+    const idx01 = idx00 + LTC_GGX_DIM * 2;
+    const idx11 = idx01 + 2;
+    const t1 =
+      (LTC_GGX_NORM_DATA[idx00]! * (1 - fu) + LTC_GGX_NORM_DATA[idx10]! * fu) * (1 - fv) +
+      (LTC_GGX_NORM_DATA[idx01]! * (1 - fu) + LTC_GGX_NORM_DATA[idx11]! * fu) * fv;
+    const t2 =
+      (LTC_GGX_NORM_DATA[idx00 + 1]! * (1 - fu) + LTC_GGX_NORM_DATA[idx10 + 1]! * fu) * (1 - fv) +
+      (LTC_GGX_NORM_DATA[idx01 + 1]! * (1 - fu) + LTC_GGX_NORM_DATA[idx11 + 1]! * fu) * fv;
+    return [t1, t2];
+  };
+  for (let y = 0; y < dim; y++) {
+    const v = (y / (dim - 1)) * maxSrc;
+    for (let x = 0; x < dim; x++) {
+      const u = (x / (dim - 1)) * maxSrc;
+      const [m1, m2, theta, relShear] = sampleParam(u, v);
+      const [t1, t2] = sampleNorm(u, v);
+      const ct = Math.cos(theta);
+      const st = Math.sin(theta);
+      const skew = m1 * relShear;
+      const m00 = ct * m1 + st * skew;
+      const m02 = st;
+      const m11 = Math.max(m2, 1e-4);
+      const m20 = -st * m1 + ct * skew;
+      const m22 = ct;
+      const detXz = m00 * m22 - m02 * m20;
+      const safeDet = detXz < 0 ? Math.min(detXz, -1e-6) : Math.max(detXz, 1e-6);
+      const scale = m11 / safeDet;
+
+      const base = (y * dim + x) * 4;
+      out[base + 0] = encodeFloat16(m22 * scale);
+      out[base + 1] = encodeFloat16(-m02 * scale);
+      out[base + 2] = encodeFloat16(-m20 * scale);
+      out[base + 3] = encodeFloat16(m00 * scale);
+
+      const normBase = layerStride + base;
+      out[normBase + 0] = encodeFloat16(t1);
+      out[normBase + 1] = encodeFloat16(t2);
+      out[normBase + 2] = 0;
+      out[normBase + 3] = 0;
+    }
+  }
   return out;
 }
 
-export const LTC_GGX_WGSL = /* wgsl */ `
-const LTC_GGX_DIM: u32 = 12u;
-const LTC_GGX_DIM_F: f32 = 11.0;
+/**
+ * Emits Heitz 2016 LTC GGX sampling & polygon form-factor WGSL.
+ * - `useTexture = true` (production deferred Pass 2A): hardware bilinear `texture_2d_array<f32>`
+ *   at `@group(1) @binding(29)` + filtering sampler at `@binding(30)` (2 `textureSampleLevel` ops).
+ * - `useTexture = false` (16-texture-constrained fused/forward paths): reads the exact same
+ *   pre-inverted 16 KiB `rgba16float` LUT via `@group(1) @binding(29)` uniform buffer (+0 textures).
+ */
+export function ltcGgxWgsl(useTexture = true): string {
+  const samplerSource = useTexture
+    ? /* wgsl */ `
 const LTC_GGX_R_MIN: f32 = 0.04;
 const LTC_GGX_INV_R_SPAN: f32 = 1.0 / 0.96;
+const LTC_GGX_LUT_SCALE: f32 = ${LTC_GGX_TEX_DIM - 1}.0 / ${LTC_GGX_TEX_DIM}.0;
+const LTC_GGX_LUT_BIAS: f32 = 0.5 / ${LTC_GGX_TEX_DIM}.0;
 const LTC_RECIPROCAL_PI: f32 = 0.318309886183790671537767526745028724;
 
-struct LtcGgxLut {
-  params: array<vec4f, 144>,
-  norm: array<vec4f, 72>,
-}
-
-@group(1) @binding(${NATIVE_LTC_LUT_BINDING}) var<uniform> ltc_ggx_lut: LtcGgxLut;
+@group(1) @binding(${NATIVE_LTC_LUT_BINDING}) var ltc_ggx_lut: texture_2d_array<f32>;
+@group(1) @binding(${NATIVE_LTC_LUT_SAMPLER_BINDING}) var ltc_ggx_sampler: sampler;
 
 struct LtcSample {
   inv_m: vec4f,
   norm: vec2f,
 }
 
+fn ltc_sample_ggx(roughness: f32, no_v: f32) -> LtcSample {
+  let u01 = clamp((roughness - LTC_GGX_R_MIN) * LTC_GGX_INV_R_SPAN, 0.0, 1.0);
+  let v01 = clamp(sqrt(max(0.0, 1.0 - clamp(no_v, 0.0, 1.0))), 0.0, 1.0);
+  let uv = vec2f(u01, v01) * LTC_GGX_LUT_SCALE + vec2f(LTC_GGX_LUT_BIAS);
+  let inv_m = textureSampleLevel(ltc_ggx_lut, ltc_ggx_sampler, uv, 0, 0.0);
+  let norm = textureSampleLevel(ltc_ggx_lut, ltc_ggx_sampler, uv, 1, 0.0).xy;
+  return LtcSample(inv_m, norm);
+}
+`
+    : /* wgsl */ `
+const LTC_GGX_TEX_DIM: u32 = ${LTC_GGX_TEX_DIM}u;
+const LTC_GGX_TEX_MAX_F: f32 = ${LTC_GGX_TEX_DIM - 1}.0;
+const LTC_GGX_R_MIN: f32 = 0.04;
+const LTC_GGX_INV_R_SPAN: f32 = 1.0 / 0.96;
+const LTC_RECIPROCAL_PI: f32 = 0.318309886183790671537767526745028724;
+
+@group(1) @binding(${NATIVE_LTC_LUT_BINDING}) var<uniform> ltc_ggx_lut: array<vec4u, ${(LTC_GGX_TEX_DIM * LTC_GGX_TEX_DIM * LTC_GGX_TEX_LAYERS) / 2}>;
+
+struct LtcSample {
+  inv_m: vec4f,
+  norm: vec2f,
+}
+
+fn ltc_read_inv_m(idx: u32) -> vec4f {
+  let packed = ltc_ggx_lut[idx >> 1u];
+  let pair = select(packed.xy, packed.zw, (idx & 1u) != 0u);
+  return vec4f(unpack2x16float(pair.x), unpack2x16float(pair.y));
+}
+
 fn ltc_read_norm(idx: u32) -> vec2f {
-  let packed = ltc_ggx_lut.norm[idx >> 1u];
-  return select(packed.xy, packed.zw, (idx & 1u) != 0u);
+  let packed = ltc_ggx_lut[${(LTC_GGX_TEX_DIM * LTC_GGX_TEX_DIM) / 2}u + (idx >> 1u)];
+  let word = select(packed.x, packed.z, (idx & 1u) != 0u);
+  return unpack2x16float(word);
 }
 
 fn ltc_sample_ggx(roughness: f32, no_v: f32) -> LtcSample {
-  let u = clamp((roughness - LTC_GGX_R_MIN) * LTC_GGX_INV_R_SPAN, 0.0, 1.0) * LTC_GGX_DIM_F;
-  let v = clamp(sqrt(max(0.0, 1.0 - clamp(no_v, 0.0, 1.0))), 0.0, 1.0) * LTC_GGX_DIM_F;
-  let i0 = min(u32(u), LTC_GGX_DIM - 2u);
-  let j0 = min(u32(v), LTC_GGX_DIM - 2u);
+  let u = clamp((roughness - LTC_GGX_R_MIN) * LTC_GGX_INV_R_SPAN, 0.0, 1.0) * LTC_GGX_TEX_MAX_F;
+  let v = clamp(sqrt(max(0.0, 1.0 - clamp(no_v, 0.0, 1.0))), 0.0, 1.0) * LTC_GGX_TEX_MAX_F;
+  let i0 = min(u32(u), LTC_GGX_TEX_DIM - 2u);
+  let j0 = min(u32(v), LTC_GGX_TEX_DIM - 2u);
   let fu = u - f32(i0);
   let fv = v - f32(j0);
-
-  let idx00 = j0 * LTC_GGX_DIM + i0;
+  let idx00 = j0 * LTC_GGX_TEX_DIM + i0;
   let idx10 = idx00 + 1u;
-  let idx01 = idx00 + LTC_GGX_DIM;
+  let idx01 = idx00 + LTC_GGX_TEX_DIM;
   let idx11 = idx01 + 1u;
-
-  let p0 = mix(ltc_ggx_lut.params[idx00], ltc_ggx_lut.params[idx10], fu);
-  let p1 = mix(ltc_ggx_lut.params[idx01], ltc_ggx_lut.params[idx11], fu);
-  let p = mix(p0, p1, fv);
-
-  let n0 = mix(ltc_read_norm(idx00), ltc_read_norm(idx10), fu);
-  let n1 = mix(ltc_read_norm(idx01), ltc_read_norm(idx11), fu);
-  let norm = mix(n0, n1, fv);
-
-  let ct = cos(p.z);
-  let st = sin(p.z);
-  let skew = p.x * p.w;
-  let m00 = ct * p.x + st * skew;
-  let m02 = st;
-  let m11 = max(p.y, 1.0e-4);
-  let m20 = -st * p.x + ct * skew;
-  let m22 = ct;
-  let det_xz = m00 * m22 - m02 * m20;
-  let safe_det = select(max(det_xz, 1.0e-6), min(det_xz, -1.0e-6), det_xz < 0.0);
-  let scale = m11 / safe_det;
-  let inv_m = vec4f(m22 * scale, -m02 * scale, -m20 * scale, m00 * scale);
+  let inv_m = mix(
+    mix(ltc_read_inv_m(idx00), ltc_read_inv_m(idx10), fu),
+    mix(ltc_read_inv_m(idx01), ltc_read_inv_m(idx11), fu),
+    fv
+  );
+  let norm = mix(
+    mix(ltc_read_norm(idx00), ltc_read_norm(idx10), fu),
+    mix(ltc_read_norm(idx01), ltc_read_norm(idx11), fu),
+    fv
+  );
   return LtcSample(inv_m, norm);
 }
+`;
+  return `${samplerSource}\n${LTC_GGX_COMMON_TAIL_WGSL}`;
+}
 
+const LTC_GGX_COMMON_TAIL_WGSL = /* wgsl */ `
 struct LtcPixelContext {
   ready: bool,
   t1: vec3f,
@@ -355,6 +457,14 @@ fn ltc_unit(p: vec3f) -> vec3f {
   return p * inverseSqrt(max(dot(p, p), 1.0e-12));
 }
 
+// Fast branchless Abramowitz & Stegun minimax acos approximation (max error < 7e-5 on [-1, 1]).
+fn ltc_fast_acos(x: f32) -> f32 {
+  let ax = abs(x);
+  let res = ((-0.0187293 * ax + 0.0742610) * ax - 0.2121144) * ax + 1.5707288;
+  let root = sqrt(max(1.0 - ax, 0.0)) * res;
+  return select(root, 3.14159265 - root, x < 0.0);
+}
+
 // Hill & Heitz (SIGGRAPH 2016) horizon-clip-free analytic sphere-cap form factor (Snyder 1996 /
 // Lagarde 2014 exact clipped disk irradiance). Completely eliminates the 16-case polygon clipper,
 // register-heavy 5-vertex structs, and per-edge warp divergence.
@@ -375,7 +485,7 @@ fn ltc_sphere_cap_form_factor(vsum: vec3f, behind: bool) -> f32 {
   let one_minus_z2 = max(1.0 - z * z, 1.0e-7);
   let c1 = clamp(-z * sqrt(one_minus_l) * inverseSqrt(max(cl * one_minus_z2, 1.0e-12)), -1.0, 1.0);
   let c2 = clamp(sqrt(one_minus_l / one_minus_z2), -1.0, 1.0);
-  let term = cl * z * acos(c1) + acos(c2) - sqrt(max(one_minus_l * (cl - z * z), 0.0));
+  let term = cl * z * ltc_fast_acos(c1) + ltc_fast_acos(c2) - sqrt(max(one_minus_l * (cl - z * z), 0.0));
   return max(0.0, term * LTC_RECIPROCAL_PI);
 }
 
@@ -446,7 +556,7 @@ fn re_direct_rect_area_prepared(
     let f_diff = ltc_eval_quad(p0, p1, p2, p3, behind);
     let max_spec_f = max(ctx.spec_fresnel.x, max(ctx.spec_fresnel.y, ctx.spec_fresnel.z));
     var f_spec = f_diff;
-    if (material.roughness < 0.88 || max_spec_f > 0.08) {
+    if (material.roughness < 0.78 || max_spec_f > 0.06) {
       f_spec = ltc_eval_spec_quad(p0, p1, p2, p3, ctx.inv_m, behind);
     }
     diff_radiance = eff_radiance * material.diffuse * f_diff;
@@ -527,3 +637,5 @@ fn re_direct_rect_area(
   );
 }
 `;
+
+export const LTC_GGX_WGSL = ltcGgxWgsl(true);

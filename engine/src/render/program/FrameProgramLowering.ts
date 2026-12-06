@@ -1346,6 +1346,7 @@ function compileSceneGraph(
         { binding: 9, resource: { buffer: resources.get(lightingRanges!) as GPUBuffer } },
         { binding: 3, resource: { buffer: resources.get(clusters!.data) as GPUBuffer } },
         owners.surface.ltcGgxLutBindingEntry,
+        owners.surface.localVsmCompareSamplerEntry,
         ...(surfaceEnvironment === undefined
           ? owners.surface.absentEnvironmentEntries
           : [

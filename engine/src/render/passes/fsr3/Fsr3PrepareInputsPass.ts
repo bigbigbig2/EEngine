@@ -36,7 +36,7 @@ fn receiver(pixel: vec2i) -> vec4f {
     textureLoad(input_validity, pixel, 0).y);
   let foreground = textureLoad(transparent_receiver, pixel, 0);
   return select(opaque, vec4f(foreground.xyz, select(0.0, 1.0, foreground.w > 0.0)),
-    abs(foreground.w) > 0.0 && foreground.z > opaque.z);
+    abs(foreground.w) >= 0.5 && foreground.z > opaque.z);
 }
 
 fn on_screen(p: vec2i) -> bool {

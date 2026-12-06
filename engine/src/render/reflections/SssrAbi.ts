@@ -317,5 +317,10 @@ fn sssr_write_receiver(index: u32, base: vec4f, coat: vec4f, response: vec4f, ba
   }
   reflection_receivers[baseline_offset + 1u] = pack2x16float(baseline.zw);
 }
+fn sssr_clear_receiver_flags(index: u32) {
+  let pixels = settings.dimensions.x * settings.dimensions.y;
+  let baseline_offset = pixels * ${(lobes + 1) * 2}u + index * 2u;
+  reflection_receivers[baseline_offset + 1u] = 0u;
+}
 `;
 }

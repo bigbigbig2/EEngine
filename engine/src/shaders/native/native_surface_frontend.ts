@@ -244,13 +244,30 @@ export function nativeSurfaceAttributeWgsl(
         body.push(
           `    let obj_interp = obj_n0 * weights_${only.name}.x + obj_n1 * weights_${only.name}.y + obj_n2 * weights_${only.name}.z;`
         );
-        body.push(`    ${only.name}_normal = vec4f(normals * obj_interp, 0.0);`);
+        body.push(`    let world_n_raw = normals * obj_interp;`);
+        if (only.name === "center") {
+          body.push(`    let obj_dn_dx = obj_n0 * interpolation.dx.x + obj_n1 * interpolation.dx.y + obj_n2 * interpolation.dx.z;
+    let obj_dn_dy = obj_n0 * interpolation.dy.x + obj_n1 * interpolation.dy.y + obj_n2 * interpolation.dy.z;
+    let inv_n_len = inverseSqrt(max(dot(world_n_raw, world_n_raw), 1.0e-12));
+    let world_dn_dx = (normals * obj_dn_dx) * inv_n_len;
+    let world_dn_dy = (normals * obj_dn_dy) * inv_n_len;
+    let spec_aa_var = min(0.18, 0.25 * (dot(world_dn_dx, world_dn_dx) + dot(world_dn_dy, world_dn_dy)));
+    center_normal = vec4f(world_n_raw, spec_aa_var);`);
+        } else {
+          body.push(`    ${only.name}_normal = vec4f(world_n_raw, 0.0);`);
+        }
       } else {
         body.push(`    let normal0 = vec4f(normals * obj_n0, 0.0);
     let normal1 = vec4f(normals * obj_n1, 0.0);
     let normal2 = vec4f(normals * obj_n2, 0.0);`);
         for (const point of normalPoints) {
           body.push(`    ${point.name}_normal = ${weighted(point, "normal")};`);
+        }
+        if (normalPoints.some((point) => point.name === "center")) {
+          body.push(`    let inv_n_len = inverseSqrt(max(dot(center_normal.xyz, center_normal.xyz), 1.0e-12));
+    let world_dn_dx = (normal0.xyz * interpolation.dx.x + normal1.xyz * interpolation.dx.y + normal2.xyz * interpolation.dx.z) * inv_n_len;
+    let world_dn_dy = (normal0.xyz * interpolation.dy.x + normal1.xyz * interpolation.dy.y + normal2.xyz * interpolation.dy.z) * inv_n_len;
+    center_normal.w = min(0.18, 0.25 * (dot(world_dn_dx, world_dn_dx) + dot(world_dn_dy, world_dn_dy)));`);
         }
       }
       body.push("  }");

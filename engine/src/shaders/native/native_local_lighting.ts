@@ -9,14 +9,15 @@ import {
 } from "../../gpu/LightDatabase.js";
 import { LOCAL_LIGHT_TYPES_WGSL } from "../../gpu/GpuLocalLightWorkAbi.js";
 import { LIGHTING_BRDF_MATH_WGSL, LIGHTING_BRDF_TYPES_WGSL } from "../lighting_brdf.js";
-import { LTC_GGX_WGSL } from "../ltc_ggx.js";
+import { ltcGgxWgsl } from "../ltc_ggx.js";
 import { VSM_LOCAL_SAMPLING_WGSL } from "../vsm/vsm_local_sampling.js";
 
 /** New local-light consumer. Reads only finalized products; never owns work generation. */
 export function nativeLocalLighting(
   finalPixel = false,
   localShadows = false,
-  localContactShadows = false
+  localContactShadows = false,
+  ltcTexture = false
 ): { declarations: string; source: string } {
   const lookupDeclaration = finalPixel
     ? ""
@@ -72,7 +73,7 @@ fn saturate(value: f32) -> f32 {
 ${LIGHT_DATABASE_READ_CHUNK.compile().text}
 ${LIGHTING_BRDF_TYPES_WGSL}
 ${LIGHTING_BRDF_MATH_WGSL}
-${LTC_GGX_WGSL}
+${ltcGgxWgsl(ltcTexture)}
 ${localShadowHelpers}
 fn native_local_accumulate(tuple: u32, geometry: SurfaceGeometry, material: StandardMaterial, occlusion: NativeSurfaceOcclusion, pixel: vec2f, ltc_ctx: ptr<function, LtcPixelContext>, reflected: ptr<function, ReflectedLight>) {
   let slot = tuple & 0xffffffu;

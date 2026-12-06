@@ -266,24 +266,28 @@ fn bounds(@builtin(global_invocation_id) id: vec3u) {
   atomicStore(&scratch[settings.task_counts + light], (regions + 63u) / 64u);
 }
 
-var<workgroup> masks: array<u32, 64>;
-@compute @workgroup_size(64)
+var<workgroup> masks: array<u32, 256>;
+@compute @workgroup_size(256)
 fn occupancy(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
   var mask = 0u;
-  for (var sample = lane; sample < 1024u; sample += 64u) {
-    let pixel = group.xy * 32u + vec2u(sample % 32u, sample / 32u);
+  let near_z = parameters.depth.x;
+  let inv_log_ratio = 23.0 / log2(parameters.depth.y / near_z);
+  let tile_origin = group.xy * 32u;
+  for (var sample = lane; sample < 1024u; sample += 256u) {
+    let pixel = tile_origin + vec2u(sample & 31u, sample >> 5u);
     if all(pixel < parameters.grid.xy) {
-      if textureLoad(winner, vec2i(pixel), 0).x != 0xffffffffu {
-        let d = textureLoad(depth, vec2i(pixel), 0);
+      let d = textureLoad(depth, vec2i(pixel), 0);
+      if (d > 0.0 && textureLoad(winner, vec2i(pixel), 0).x != 0xffffffffu) {
         let z = parameters.depth.w / (d + parameters.depth.z);
-        let slice = local_light_slice(z, parameters);
-        mask |= (1u << slice) | (1u << min(23u, slice + 1u)) | (1u << select(0u, slice - 1u, slice > 0u));
+        let slice = u32(clamp(floor(log2(max(z, near_z) / near_z) * inv_log_ratio), 0.0, 23.0));
+        mask |= 1u << slice;
       }
     }
   }
+  mask |= ((mask << 1u) & 0x00ffffffu) | (mask >> 1u);
   masks[lane] = mask;
   workgroupBarrier();
-  for (var step = 32u; step > 0u; step /= 2u) {
+  for (var step = 128u; step > 0u; step >>= 1u) {
     if lane < step {
       masks[lane] |= masks[lane + step];
     }
@@ -315,10 +319,9 @@ fn schedule() {
   indirect[2] = 1u;
 }
 
-fn sphere_intersects_cluster(sphere: vec4f, plane: vec4f, cell: vec3u) -> bool {
-  let scale = log2(parameters.depth.y / parameters.depth.x) / 23.0;
-  let lo_z = select(0.0, parameters.depth.x * exp2(f32(cell.z) * scale), cell.z > 0u);
-  let hi_z = select(parameters.depth.x * exp2(f32(cell.z + 1u) * scale), 3.402823e38, cell.z == 23u);
+fn sphere_intersects_cluster(sphere: vec4f, plane: vec4f, cell: vec3u, log_scale: f32) -> bool {
+  let lo_z = select(0.0, parameters.depth.x * exp2(f32(cell.z) * log_scale), cell.z > 0u);
+  let hi_z = select(parameters.depth.x * exp2(f32(cell.z + 1u) * log_scale), 3.402823e38, cell.z == 23u);
   let z = -sphere.z;
   if z + sphere.w < lo_z || z - sphere.w > hi_z {
     return false;
@@ -358,58 +361,79 @@ fn sphere_intersects_cluster(sphere: vec4f, plane: vec4f, cell: vec3u) -> bool {
   }
   return true;
 }
-var<workgroup> task_light: u32;
+var<workgroup> task_valid: u32;
 var<workgroup> task_sphere: vec4f;
 var<workgroup> task_plane: vec4f;
+var<workgroup> task_lower: vec3u;
+var<workgroup> task_extent: vec3u;
+var<workgroup> task_meta: vec4u; // region_base, regions, tuple, indices_offset
+var<workgroup> task_capacity: u32;
+var<workgroup> task_log_scale: f32;
 fn pair_task(group: vec3u, lane: u32, scatter: bool) {
   let task = group.y * settings.indirect_width + group.x;
-  if lane == 0u && task < atomicLoad(&output[14]) / 64u {
-    // upper_bound selects the non-empty range even with repeated zero prefixes.
-    var low = 0u;
-    var high = parameters.context.w;
-    while low < high {
-      let mid = (low + high) / 2u;
-      if atomicLoad(&scratch[settings.task_prefix + mid]) <= task {
-        low = mid + 1u;
+  if lane == 0u {
+    let total_tasks = atomicLoad(&output[14]) / 64u;
+    if task < total_tasks {
+      // upper_bound selects the non-empty range even with repeated zero prefixes.
+      var low = 0u;
+      var high = parameters.context.w;
+      while low < high {
+        let mid = (low + high) / 2u;
+        if atomicLoad(&scratch[settings.task_prefix + mid]) <= task {
+          low = mid + 1u;
+        } else {
+          high = mid;
+        }
       }
-      else {
-        high = mid;
-      }
+      let light = low - 1u;
+      let base = settings.bounds + light * 8u;
+      let lo = vec3u(atomicLoad(&scratch[base]), atomicLoad(&scratch[base + 1u]), atomicLoad(&scratch[base + 2u]));
+      let hi = vec3u(atomicLoad(&scratch[base + 3u]), atomicLoad(&scratch[base + 4u]), atomicLoad(&scratch[base + 5u]));
+      let task_tuple = atomicLoad(&scratch[base + 6u]);
+      let s = light_sphere(task_tuple);
+      task_sphere = s;
+      task_plane = light_plane(task_tuple, s);
+      task_lower = lo;
+      task_extent = hi - lo;
+      task_meta = vec4u(
+        (task - atomicLoad(&scratch[settings.task_prefix + light])) * 64u,
+        atomicLoad(&scratch[base + 7u]),
+        task_tuple,
+        atomicLoad(&output[12])
+      );
+      task_capacity = atomicLoad(&output[11]);
+      task_log_scale = log2(parameters.depth.y / parameters.depth.x) / 23.0;
+      task_valid = 1u;
+    } else {
+      task_valid = 0u;
     }
-    task_light = low - 1u;
-    let task_tuple = atomicLoad(&scratch[settings.bounds + task_light * 8u + 6u]);
-    let s = light_sphere(task_tuple);
-    task_sphere = s;
-    task_plane = light_plane(task_tuple, s);
   }
   workgroupBarrier();
-  if task >= atomicLoad(&output[14]) / 64u {
+  if task_valid == 0u {
     return;
   }
-  let base = settings.bounds + task_light * 8u;
-  let region = (task - atomicLoad(&scratch[settings.task_prefix + task_light])) * 64u + lane;
-  if region >= atomicLoad(&scratch[base + 7u]) {
+  let region = task_meta.x + lane;
+  if region >= task_meta.y {
     return;
   }
-  let lower = vec3u(atomicLoad(&scratch[base]), atomicLoad(&scratch[base + 1u]), atomicLoad(&scratch[base + 2u]));
-  let extent = vec3u(atomicLoad(&scratch[base + 3u]), atomicLoad(&scratch[base + 4u]), atomicLoad(&scratch[base + 5u])) - lower;
-  let cell = lower + vec3u(region % extent.x, (region / extent.x) % extent.y, region / (extent.x * extent.y));
+  let extent = task_extent;
+  let cell = task_lower + vec3u(region % extent.x, (region / extent.x) % extent.y, region / (extent.x * extent.y));
   let tile = cell.x + cell.y * parameters.grid.z;
   if (atomicLoad(&scratch[settings.occupancy + tile]) & (1u << cell.z)) == 0u {
     return;
   }
-  if !sphere_intersects_cluster(task_sphere, task_plane, cell) {
+  if !sphere_intersects_cluster(task_sphere, task_plane, cell, task_log_scale) {
     return;
   }
   let cluster = tile + cell.z * parameters.grid.z * parameters.grid.w;
   if scatter {
     let cursor = atomicAdd(&scratch[settings.cursors + cluster], 1u);
     let range = lookup[cluster];
-    if cursor >= range.count || range.offset + cursor >= atomicLoad(&output[11]) {
+    if cursor >= range.count || range.offset + cursor >= task_capacity {
       fail(4u);
       return;
     }
-    atomicStore(&output[32u + atomicLoad(&output[12]) + range.offset + cursor], atomicLoad(&scratch[base + 6u]));
+    atomicStore(&output[32u + task_meta.w + range.offset + cursor], task_meta.z);
   } else {
     atomicAdd(&scratch[settings.counts + cluster], 1u);
   }
