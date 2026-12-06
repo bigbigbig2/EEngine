@@ -1,37 +1,60 @@
 {
   "featured": [
     "sponza",
-    "sssr-kitchen"
+    "sssr-kitchen",
+    "xegtao-living-room"
   ],
   "hidden": [
-    "bistro-texture-compression"
+    "gi-cut-repro"
   ],
   "order": [
     "sponza",
-    "forest",
     "sssr-kitchen",
     "xegtao-living-room",
-    "sky-atmosphere",
-    "hello-hdr-gltf",
-    "dungeon-warkarma-texture-compression",
+    "bistro-texture-compression",
+    "zorah-virtual-geometry",
+    "vegetation-forest",
+    "procedural-forest",
+    "sky-weather-showcase",
+    "weather",
     "gi-lab",
-    "hello-cube",
-    "xegtao-lab"
+    "vsm-lab",
+    "virtual-texture-terrain",
+    "virtual-texture",
+    "transparency",
+    "sky-atmosphere",
+    "sea-island",
+    "forest",
+    "dungeon-warkarma-texture-compression",
+    "xegtao-lab",
+    "hello-hdr-gltf",
+    "hello-cube"
   ],
   "categories": {
     "integrated": [
       "sponza",
+      "bistro-texture-compression",
+      "zorah-virtual-geometry",
+      "vegetation-forest",
+      "procedural-forest",
       "dungeon-warkarma-texture-compression"
     ],
     "geometry": [
+      "zorah-virtual-geometry",
       "forest",
-      "hello-cube",
-      "hello-hdr-gltf"
+      "vegetation-forest",
+      "virtual-texture-terrain",
+      "virtual-texture",
+      "hello-hdr-gltf",
+      "hello-cube"
     ],
     "lighting": [
-      "sky-atmosphere",
+      "bistro-texture-compression",
+      "vsm-lab",
       "gi-lab",
-      "xegtao-living-room"
+      "xegtao-living-room",
+      "xegtao-lab",
+      "sky-atmosphere"
     ],
     "gi": [
       "sponza",
@@ -39,19 +62,28 @@
     ],
     "reflections": [
       "sssr-kitchen",
-      "sponza"
+      "sponza",
+      "transparency"
     ],
     "atmosphere": [
-      "sky-atmosphere"
+      "bistro-texture-compression",
+      "sky-weather-showcase",
+      "weather",
+      "sky-atmosphere",
+      "sea-island",
+      "procedural-forest"
     ],
     "temporal": [
-      "sky-atmosphere",
+      "sponza",
       "sssr-kitchen",
-      "xegtao-living-room"
+      "xegtao-living-room",
+      "sky-weather-showcase",
+      "sky-atmosphere"
     ],
     "basics": [
       "hello-cube",
-      "hello-hdr-gltf"
+      "hello-hdr-gltf",
+      "transparency"
     ]
   }
 }

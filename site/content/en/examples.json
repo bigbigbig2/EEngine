@@ -1,54 +1,90 @@
 {
-  "sponza": {
-    "title": "Sponza Integrated",
-    "description": "A complete offline scene combining native materials, virtual textures, VSM, XeGTAO, SSSR and experimental SCGI."
-  },
-  "forest": {
-    "title": "Forest / 100,000 placements",
-    "description": "One user-supplied tree model, ten regions and 100,000 placements. Inspect incremental movement, unload and reload."
-  },
-  "sssr-kitchen": {
-    "title": "SSSR / Reflection Gallery",
-    "description": "Roughness, metallic surfaces and clearcoat. A procedural stage for stochastic reflections and temporal behavior."
-  },
-  "xegtao-living-room": {
-    "title": "XeGTAO / Living Room",
-    "description": "An offline interior for inspecting ambient occlusion, authored materials, normals and free-camera motion."
-  },
-  "sky-atmosphere": {
-    "title": "Mesa Commons / Atmosphere",
-    "description": "Physical sky, aerial perspective, directional shadows and temporal reconstruction in a procedural outdoor scene."
-  },
-  "hello-hdr-gltf": {
-    "title": "Venice Mask / HDR",
-    "description": "A precompiled glTF model with authored HDR lighting and background. The offline release feeds the native renderer."
+  "bistro-texture-compression": {
+    "title": "Bistro · Dynamic Weather & Local VSM",
+    "description": "Six dynamic weather presets from clear sun to stormy rain and snow, pairing Local VSM, 3D Froxel fog, GPU BC7 transcoding, and virtual texturing."
   },
   "dungeon-warkarma-texture-compression": {
-    "title": "Dungeon / Asset Products",
-    "description": "A complete cooked dungeon and procedural playground with geometry streaming, image products and rendering controls."
+    "title": "Dungeon · Offline Asset Streaming",
+    "description": "Complete cooked dungeon environment exercising virtual geometry page streaming, MIT GPU BC7 compression, and multi-pass lighting controls."
+  },
+  "forest": {
+    "title": "Forest · 100,000 Shared Instances",
+    "description": "Places 100,000 shared model instances across ten spatial regions to inspect incremental movement, region eviction, and residency recovery."
+  },
+  "gi-cut-repro": {
+    "title": "GI Camera-Cut Convergence Check",
+    "description": "Diagnostic scene verifying Modular Lumen GI history resets and rapid convergence across abrupt camera cuts."
   },
   "gi-lab": {
-    "title": "GI Lab / Cornell & Dynamic GI",
-    "description": "Procedural Cornell hall and Scheme S GI verification lab covering multi-bounce color bleeding, dynamic shutter/object local invalidation (G3a), dark alcove local lights (G3b), rough specular handoff (G4a), and pillar/thin-wall stress geometry."
+    "title": "GI Lab · Cornell & Dynamic Global Illumination",
+    "description": "Procedural Cornell box and GI stress test covering multi-bounce color bleeding, dynamic skylights, local invalidation, and specular handoff."
   },
   "hello-cube": {
-    "title": "Hello Cube",
-    "description": "The smallest complete scene: a cube, a ground plane, one directional light and orbit controls."
+    "title": "Hello Cube · Minimal Scene",
+    "description": "Minimal native scene with a cube, ground plane, directional light, and orbit controls for getting started with the public API."
   },
-  "xegtao-lab": {
-    "title": "XeGTAO / Dungeon",
-    "description": "Inspect raw visibility, edges, reconstructed normals and depth pyramids in the complete dungeon."
+  "hello-hdr-gltf": {
+    "title": "Venetian Mask · HDR & glTF 2.0",
+    "description": "Cooked glTF 2.0 asset lit by an HDR environment map, showing an offline release flowing directly into the native shading pipeline."
   },
-  "surface-cache-gi-lab": {
-    "title": "Surface Cache GI / Lab",
-    "description": "Connected procedural rooms, off-screen occluders and bounded residual gathering. An experimental research surface."
-  },
-  "bistro-texture-compression": {
-    "title": "Bistro Exterior",
-    "description": "An optional local Bistro scene. Not part of the current curated gallery."
+  "procedural-forest": {
+    "title": "Procedural Woodland Trail & Meadow",
+    "description": "Procedural forest showcase combining physical atmosphere, global wind, GPU terrain-conformal ground cover, and dense woodland canopies."
   },
   "sea-island": {
-    "title": "Sea Island",
-    "description": "Procedural sea island starter: physical sky, three-layer volumetric clouds, height fog and VSM. Island, bamboo, water and moonlight are added in stages."
+    "title": "Sea Island · Atmosphere & Clouds",
+    "description": "Coastal island scene showcasing Hillaire physical sky, interleaved volumetric clouds, analytic height fog, and wide-range VSM."
+  },
+  "sky-atmosphere": {
+    "title": "Mesa Commons · Sky & Atmosphere",
+    "description": "Outdoor mesa demonstrating multi-scattering physical sky, aerial perspective, directional shadows, and temporal reconstruction."
+  },
+  "sky-weather-showcase": {
+    "title": "Dynamic Sky & Volumetric Cloud Gallery",
+    "description": "Focused showcase for interleaved volumetric cloud grids, temporal reprojection, solar calendar control, and atmospheric transitions."
+  },
+  "sponza": {
+    "title": "Sponza Atrium · Dynamic GI Integrated",
+    "description": "Complete architectural scene combining native compiled materials, virtual texturing, static/dynamic VSM, Modular Lumen GI, XeGTAO, and SSSR."
+  },
+  "sssr-kitchen": {
+    "title": "SSSR · Stochastic Reflections & Clearcoat",
+    "description": "Procedural gallery spanning roughness tiers, metals, glass, and dual-layer clearcoat with dual-history denoising and offscreen surface-cache reflections."
+  },
+  "transparency": {
+    "title": "Layered Transparency & WBOIT",
+    "description": "Demonstrates 4-layer ordered transparency combined with weighted blended OIT tail composition for overlapping glass and translucent media."
+  },
+  "vegetation-forest": {
+    "title": "Dual-Channel Pine Forest & Impostors",
+    "description": "Combines near-field geometric conifers, global wind animation, and far-field Octahedral Impostors for expansive forest rendering."
+  },
+  "virtual-texture": {
+    "title": "Virtual Texture · Demand-Driven Paging",
+    "description": "Exercises deferred GPU feedback paging, LRU tile atlas updates, and always-resident minimum mip fallback."
+  },
+  "virtual-texture-terrain": {
+    "title": "Virtual Texture · Large-Scale Terrain",
+    "description": "High-resolution aerial terrain exercising demand-driven virtual texture streaming across wide camera altitudes."
+  },
+  "vsm-lab": {
+    "title": "VSM Lab · Shadow Quality & Paging",
+    "description": "Dedicated testbed for static/dynamic VSM page allocation, local topology invalidation, adaptive PCF filtering, and Local VSM."
+  },
+  "weather": {
+    "title": "Atmospheric Valley · Weather & Storms",
+    "description": "Exercises the weather controller with rain, snow, precipitation occlusion under cover, lightning bolts, and 3D Froxel volumetric fog."
+  },
+  "xegtao-lab": {
+    "title": "XeGTAO · Directional AO Diagnostics",
+    "description": "Inspect raw visibility, reconstructed normals, depth pyramids, and edge-preserving full-resolution XeGTAO upsampling."
+  },
+  "xegtao-living-room": {
+    "title": "Modern Living Room · XeGTAO & Post",
+    "description": "Interior scene comparing directional ambient occlusion tiers, native compiled shading, auto exposure, and AgX / 3D LUT grading."
+  },
+  "zorah-virtual-geometry": {
+    "title": "Zorah · 1.62B Source-Triangle Streaming",
+    "description": "Billion-triangle virtual geometry benchmark exercising 64-tri meshlet streaming, 4-bank residency pools, and 2-pass HZB culling."
   }
 }

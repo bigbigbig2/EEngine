@@ -32,7 +32,13 @@ export function CodeSample({ html, locale }: { html: string; locale: Locale }) {
           {copied ? copy.copied : copy.copy}
         </Button>
       </div>
-      <div className="highlighted-code" dangerouslySetInnerHTML={{ __html: html }} />
+      <div
+        className="highlighted-code"
+        tabIndex={0}
+        role="region"
+        aria-label={copy.file}
+        dangerouslySetInnerHTML={{ __html: html }}
+      />
       {failed && (
         <p role="status">
           {locale === "en"

@@ -6,7 +6,7 @@ import { useState } from "react";
 import { ArrowUpRight, Menu, X } from "lucide-react";
 import { dictionary } from "@/lib/i18n/dictionaries";
 import { switchLocale, type Locale } from "@/lib/i18n/config";
-import { architectureUrl, docsUrl, githubUrl, publicApiUrl } from "@/lib/routes";
+import { architectureUrl, docsUrl, githubUrl } from "@/lib/routes";
 import { Button } from "@/components/ui/button";
 
 export function SiteHeader({ locale }: { locale: Locale }) {
@@ -16,10 +16,12 @@ export function SiteHeader({ locale }: { locale: Locale }) {
   const alternate = locale === "en" ? "zh-CN" : "en";
   const href = switchLocale(pathname, alternate);
   const navigation = [
-    { title: copy.features, href: `/${locale}#systems` },
+    { title: copy.compare, href: `/${locale}#comparison` },
+    { title: copy.architecture, href: `/${locale}#architecture` },
+    { title: copy.pipeline, href: `/${locale}#pipeline` },
+    { title: copy.features, href: `/${locale}#deep-dives` },
     { title: copy.examples, href: `/${locale}/examples` },
-    { title: copy.docs, href: docsUrl, external: true },
-    { title: copy.architecture, href: `/${locale}#pipeline` }
+    { title: copy.docs, href: docsUrl, external: true }
   ];
   return (
     <>
@@ -29,12 +31,8 @@ export function SiteHeader({ locale }: { locale: Locale }) {
       <header className="site-header">
         <div className="header-inner">
           <Link className="wordmark" href={`/${locale}`} aria-label="EEngine">
-            <span className="engine-mark" aria-hidden="true">
-              <i />
-              <i />
-              <i />
-            </span>
-            EEngine<span className="wordmark-period">.</span>
+            <span className="brand-dot" aria-hidden="true" />
+            <span>EEngine</span>
           </Link>
           <nav className="desktop-nav" aria-label={locale === "en" ? "Main navigation" : "主导航"}>
             {navigation.map((item) => (
@@ -64,10 +62,9 @@ export function SiteHeader({ locale }: { locale: Locale }) {
               GitHub <ArrowUpRight size={13} />
             </a>
             <Button asChild size="small" className="header-start">
-              <a href={publicApiUrl} target="_blank" rel="noreferrer">
+              <Link href={`/${locale}#quickstart`}>
                 {copy.start}
-                <ArrowUpRight size={14} />
-              </a>
+              </Link>
             </Button>
             <Button
               variant="ghost"
@@ -77,21 +74,26 @@ export function SiteHeader({ locale }: { locale: Locale }) {
               aria-controls="mobile-navigation"
               onClick={() => setOpen(!open)}
             >
-              {open ? <X size={20} /> : <Menu size={20} />}
+              {open ? <X size={19} /> : <Menu size={19} />}
             </Button>
           </div>
         </div>
         {open && (
           <nav id="mobile-navigation" className="mobile-nav" aria-label={copy.menu}>
             {navigation.map((item) => (
-              <Link key={item.title} href={item.href} onClick={() => setOpen(false)}>
+              <Link
+                key={item.title}
+                href={item.href}
+                onClick={() => setOpen(false)}
+                {...(item.external ? { target: "_blank", rel: "noreferrer" } : {})}
+              >
                 {item.title}
-                <ArrowUpRight size={16} />
+                <ArrowUpRight size={15} />
               </Link>
             ))}
             <a href={githubUrl} target="_blank" rel="noreferrer">
               GitHub
-              <ArrowUpRight size={16} />
+              <ArrowUpRight size={15} />
             </a>
           </nav>
         )}
@@ -103,33 +105,34 @@ export function SiteHeader({ locale }: { locale: Locale }) {
 export function SiteFooter({ locale }: { locale: Locale }) {
   const copy = dictionary(locale).footer;
   return (
-    <footer className="site-footer container">
-      <div className="footer-top">
-        <Link className="wordmark" href={`/${locale}`}>
-          EEngine.
-        </Link>
-        <p>{copy.tagline}</p>
-        <span className="mono status-label">{copy.status}</span>
-      </div>
-      <div className="footer-bottom">
-        <p>
-          {copy.notice}
-          <br />
-          <span>{copy.media}</span>
-        </p>
-        <div>
-          <a href={githubUrl}>
-            {copy.source}
-            <ArrowUpRight size={13} />
-          </a>
-          <a href={docsUrl}>
-            {copy.docs}
-            <ArrowUpRight size={13} />
-          </a>
-          <a href={architectureUrl}>
-            FrameProgram
-            <ArrowUpRight size={13} />
-          </a>
+    <footer className="site-footer">
+      <div className="container footer-inner">
+        <div className="footer-top">
+          <div className="footer-brand">
+            <Link className="wordmark" href={`/${locale}`}>
+              <span className="brand-dot" aria-hidden="true" />
+              <span>EEngine</span>
+            </Link>
+            <p>{copy.tagline}</p>
+          </div>
+          <span className="mono status-label">{copy.status}</span>
+        </div>
+        <div className="footer-bottom">
+          <p className="mono">{copy.copyright}</p>
+          <div className="footer-links">
+            <a href={githubUrl} target="_blank" rel="noreferrer">
+              {copy.source}
+              <ArrowUpRight size={13} />
+            </a>
+            <a href={docsUrl} target="_blank" rel="noreferrer">
+              {copy.docs}
+              <ArrowUpRight size={13} />
+            </a>
+            <a href={architectureUrl} target="_blank" rel="noreferrer">
+              {copy.architecture}
+              <ArrowUpRight size={13} />
+            </a>
+          </div>
         </div>
       </div>
     </footer>

@@ -73,7 +73,7 @@ export function ExampleGallery({
         <section className="gallery-featured" aria-labelledby="featured-title">
           <div className="catalog-heading">
             <h2 id="featured-title">{copy.captures}</h2>
-            <span className="mono">01 — 02</span>
+            <span className="mono">01 — {String(featuredIds.length).padStart(2, "0")}</span>
           </div>
           <div className="featured-grid">
             {examples

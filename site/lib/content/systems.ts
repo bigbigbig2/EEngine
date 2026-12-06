@@ -2,14 +2,15 @@ import type { Locale } from "@/lib/i18n/config";
 
 type Text = readonly [string, string];
 export const localText = (text: Text, locale: Locale) => text[locale === "en" ? 0 : 1];
+
 export const systems = [
   {
     id: "gpu-scene",
     group: 0,
-    title: ["GPU Scene", "GPU 场景"],
+    title: ["GPU Scene & Publication", "GPU 场景与增量发布"],
     text: [
-      "Compact render-world publication for GPU-owned execution, not per-object draw submission.",
-      "紧凑的渲染世界发布，围绕 GPU 执行组织，而非逐对象提交 Draw Call。"
+      "Compact render-world publication with shared 336B frame instances, not per-object CPU draw submission.",
+      "紧凑的渲染世界增量发布与跨视图共享实例表，彻底告别逐对象 CPU Draw Call 提交。"
     ],
     schematic: "publication",
     source: "engine/src/gpu/ScenePublication.ts"
@@ -17,21 +18,21 @@ export const systems = [
   {
     id: "residency",
     group: 0,
-    title: ["Residency & Streaming", "驻留与流送"],
+    title: ["4-Bank Residency & VT BC7", "4-Bank 驻留与 MIT GPU BC7"],
     text: [
-      "Geometry and image products move through explicit residency, publication and bounded streaming.",
-      "几何与图片产品通过显式驻留、发布与有界流送路径进入 GPU。"
+      "Atomic 4-bank virtual geometry pools and demand-driven virtual texturing backed by built-in MIT WebGPU BC7/BC5 compression.",
+      "设备共享 4-Bank 几何驻留池与按需虚拟纹理，内置纯 MIT WebGPU 实时 BC7/BC5 压图省 75% 显存。"
     ],
     schematic: "pages",
-    source: "engine/src/gpu/VirtualGeometryResidency.ts"
+    source: "engine/src/gpu/ImageTextureTranscoder.ts"
   },
   {
     id: "offline",
     group: 0,
-    title: ["Offline Asset Products", "离线资产产品"],
+    title: ["OpenUSD / glTF & Dual Cooker", "OpenUSD / glTF 与双端烘焙"],
     text: [
-      "Cook content into runtime-oriented products. Source GLB is an input, not the final GPU format.",
-      "将内容编译为面向运行时的产品。源 GLB 是输入，而非 GPU 最终格式。"
+      "Native OpenUSD and glTF 2.0 loaders paired with offline C++ and browser multi-threaded WASM geometry/SDF cookers.",
+      "原生加载 OpenUSD 与 glTF 2.0，配套离线 C++（MeshSDF BVH）与浏览器多线程 WASM 烘焙流送。"
     ],
     schematic: "product",
     source: "engine/tools/compile-asset-release.mjs"
@@ -39,10 +40,10 @@ export const systems = [
   {
     id: "virtual-geometry",
     group: 1,
-    title: ["Virtual Geometry", "虚拟几何"],
+    title: ["Virtual Geometry (1.62B)", "虚拟几何流送（1.62B）"],
     text: [
-      "Hierarchical geometry, meshlets, GPU LOD and screen-space error selection for dense scenes.",
-      "层次化几何、Meshlet、GPU LOD 与屏幕空间误差选择，共同支撑高密度场景。"
+      "64-triangle meshlet DAGs with GPU screen-space error LOD selection for billion-triangle scenes.",
+      "64 三角形层次化 Meshlet DAG 与全 GPU 屏幕误差 LOD 选择，验证 1.62B 源面流畅流送。"
     ],
     schematic: "hierarchy",
     source: "engine/src/gpu/VirtualGeometryResidency.ts"
@@ -50,32 +51,32 @@ export const systems = [
   {
     id: "visibility",
     group: 1,
-    title: ["GPU Culling & Work", "GPU 裁剪与工作生成"],
+    title: ["GPU Wave Cull & 2-Pass HZB", "GPU 波次剔除与双遍 HZB"],
     text: [
-      "Frustum, cone and HZB-driven visibility feed GPU-generated meshlet work.",
-      "视锥、锥体与 HZB 驱动的可见性，为 GPU Meshlet 工作生成提供输入。"
+      "Seedless wave traversal, normal-cone backface culling, 2048B LDS micro-triangle culling, and 2-pass HZB recheck.",
+      "无种子波次遍历、保守法线锥背面剔除、LDS 微三角剔除与双遍 HZB 保守深度复检。"
     ],
     schematic: "cull",
-    source: "engine/src/render/features/VisibilityFeature.ts"
+    source: "engine/src/render/ViewGeometryExecution.ts"
   },
   {
     id: "visibility-buffer",
     group: 1,
-    title: ["Visibility Buffer", "可见性缓冲"],
+    title: ["Packed Visibility Buffer", "紧凑可见性缓冲（8B/px）"],
     text: [
-      "Separate geometry visibility from material evaluation without a universal G-buffer.",
-      "将几何可见性与材质求值解耦，不构造通用的 G-buffer。"
+      "Replaces bulky 48 B/px G-Buffers with compact 8 B/px visibility keys and Reverse-Z FP32 depth.",
+      "以每像素 8B 可见性键与 Reverse-Z 深度取代 48B 巨型 G-Buffer，带宽直降 6 倍。"
     ],
     schematic: "visibility",
-    source: "engine/src/render/features/VisibilityFeature.ts"
+    source: "engine/src/render/passes/PackedVisibilityPass.ts"
   },
   {
     id: "native-material",
     group: 2,
-    title: ["Native Material", "原生材质"],
+    title: ["Material Graph → Native WGSL", "材质图直译原生 WGSL"],
     text: [
-      "Appearance Graph compiles into native GPU code, not a compatibility renderer or VM.",
-      "外观图编译为原生 GPU 代码，不依赖兼容渲染器或解释型 VM。"
+      "Appearance Graph compiles through typed IR and compile-time DCE directly into specialized ExecutionBin WGSL—zero VM fallback.",
+      "材质节点图经类型化 IR 与编译期死代码裁剪直译专用 WGSL，按拓扑分桶执行，零虚拟机开销。"
     ],
     schematic: "material",
     source: "engine/src/material/AppearanceGraphCompiler.ts"
@@ -83,10 +84,10 @@ export const systems = [
   {
     id: "vsm",
     group: 2,
-    title: ["Virtual Shadow Maps", "虚拟阴影贴图"],
+    title: ["VSM, Local VSM & LTC Lights", "VSM 阴影与 LTC 矩形面光"],
     text: [
-      "Explicit directional-shadow demand, allocation, geometry work and sampling.",
-      "显式组织方向光阴影需求、分配、几何工作与采样。"
+      "Static/dynamic split Virtual Shadow Maps, multi-light Local VSM, and linearly transformed cosine RectAreaLights.",
+      "静动分离虚拟阴影图、多路灯 Local VSM 软阴影，完整覆盖太阳/点/聚光与 LTC 矩形面光源。"
     ],
     schematic: "pages",
     source: "engine/src/render/vsm"
@@ -94,33 +95,32 @@ export const systems = [
   {
     id: "ao",
     group: 2,
-    title: ["XeGTAO", "XeGTAO 环境光遮蔽"],
+    title: ["XeGTAO Directional AO", "XeGTAO 方向性环境遮蔽"],
     text: [
-      "Directional screen-space ambient occlusion integrated into the native surface path.",
-      "方向性屏幕空间环境光遮蔽，接入原生表面主链。"
+      "Edge-preserving directional screen-space ambient occlusion that shrinks cleanly to near-field contact AO with GI enabled.",
+      "保边全分辨率方向性遮蔽，开启动态 GI 时自动收缩为近场接触遮蔽，杜绝暗部双重发黑。"
     ],
     schematic: "rays",
     source: "engine/src/render/ao"
   },
   {
-    id: "scgi",
+    id: "gi",
     group: 2,
-    title: ["Surface Cache GI", "表面缓存 GI"],
+    title: ["Modular Lumen Dynamic GI", "Modular Lumen 动态全局光"],
     text: [
-      "World-space directional diffuse research with bounded screen-space residual gathering.",
-      "基于世界空间方向性漫反射缓存及有界屏幕空间残差收集的研究路径。"
+      "Two-level sparse World SDF, world surface radiance cache, and screen probes delivering real-time multi-bounce GI without hardware RT.",
+      "两级稀疏 World SDF、世界表面辐亮度缓存与屏幕探针，免硬件光追与烘焙实现实时多弹动态 GI。"
     ],
-    experimental: true,
     schematic: "cache",
-    source: "engine/src/render/gi/ScgiRenderer.ts"
+    source: "engine/src/render/gi/GiRenderer.ts"
   },
   {
     id: "sssr",
     group: 2,
-    title: ["Stochastic Reflections", "随机屏幕空间反射"],
+    title: ["FidelityFX SSSR & Offscreen", "FidelityFX SSSR 双层反射"],
     text: [
-      "Screen-space reflections with temporal integration and explicit reflection products.",
-      "采用时域整合和显式反射产品的屏幕空间反射路径。"
+      "Stochastic screen-space reflections with separate Base/Clearcoat histories, empty-work gating, and surface-cache offscreen fallback.",
+      "Base/Clearcoat 双独立历史降噪、空工作零开销跳过，以及屏幕未命中时的表面缓存离屏反射补全。"
     ],
     schematic: "rays",
     source: "engine/src/render/reflections"
@@ -128,27 +128,39 @@ export const systems = [
   {
     id: "environment",
     group: 2,
-    title: ["Physical Environment", "物理环境"],
+    title: ["Weather, Foliage & Film Post", "物理气象、植被与电影后处理"],
     text: [
-      "Physical sky and aerial perspective as frame products, not a background-only effect.",
-      "物理天空和空气透视作为帧产品参与合成，而非仅作为背景。"
+      "Hillaire sky, 3D Froxel fog, volumetric clouds, rain/snow/lightning, GPU grass & impostors, DoF/Motion Blur, AgX LUT, and TAA/FSR3.",
+      "Hillaire 天空、Froxel 雾、体积云、雨雪雷电、GPU 草海与八面体森林，衔接景深/动模、AgX LUT 与 TAA/FSR3。"
     ],
     schematic: "atmosphere",
     source: "engine/src/render/environment"
   }
 ] as const;
 
-export const firstSceneCode = `import { Scene, PerspectiveCamera, Renderer, loadModel } from "eengine";
+export const firstSceneCode = `import {
+  Scene, PerspectiveCamera, Renderer,
+  DirectionalLight, loadAssetRelease
+} from "eengine";
+import { mountDevToolsPanel } from "eengine/devtools-ui";
 
 const renderer = new Renderer();
-await renderer.initialize({ context: canvas.getContext("webgpu")! });
+await renderer.initialize({
+  context: canvas.getContext("webgpu")!,
+  shadows: { mode: "vsm", localVsm: true },
+  globalIllumination: { enabled: true, profile: "quality" },
+  ambientOcclusion: { mode: "xegtao", quality: "directional" },
+  reflections: { mode: "sssr" },
+  upscaling: { mode: "auto" } // 1.0x Inline TAA / <1.0x FSR3
+});
 
 const scene = new Scene();
-const camera = new PerspectiveCamera();
-camera.position.z = 5;
+const camera = new PerspectiveCamera({ fov: 50, near: 0.1 });
+scene.add(new DirectionalLight({ intensity: 4.5 }));
 
-const model = await loadModel("/scene.glb");
-scene.add(model.instantiate());
+const release = await loadAssetRelease("/assets/sponza/release.json");
+scene.add(release.instantiate());
 
+mountDevToolsPanel(renderer.getDevToolsPort(), { theme: "dark", hotkey: "F9" });
 await renderer.prepare(scene);
-renderer.render(scene, camera); // Call each animation frame.`;
+renderer.render(scene, camera);`;

@@ -1,54 +1,90 @@
 {
-  "sponza": {
-    "title": "Sponza 综合渲染",
-    "description": "完整离线场景，结合原生材质、虚拟纹理、VSM、XeGTAO、SSSR 与实验性 SCGI。"
-  },
-  "forest": {
-    "title": "森林 / 十万个放置实例",
-    "description": "选择一个树木模型，在十个区域中放置十万个实例，观察增量移动、区域卸载与重新加载。"
-  },
-  "sssr-kitchen": {
-    "title": "SSSR / 反射展厅",
-    "description": "粗糙度、金属表面与清漆材质。用于观察随机屏幕空间反射和时域行为的程序化场景。"
-  },
-  "xegtao-living-room": {
-    "title": "XeGTAO / 客厅",
-    "description": "离线室内场景，用于观察环境光遮蔽、原始材质、法线及自由相机移动。"
-  },
-  "sky-atmosphere": {
-    "title": "Mesa Commons / 天空与大气",
-    "description": "程序化室外场景中的物理天空、空气透视、方向光阴影与时域重建。"
-  },
-  "hello-hdr-gltf": {
-    "title": "威尼斯面具 / HDR",
-    "description": "预编译 glTF 模型，采用 HDR 环境光照与背景。离线发布包直接进入原生渲染器。"
+  "bistro-texture-compression": {
+    "title": "Bistro 动态天气与街区光影",
+    "description": "晴天、多云、暴雨雷电与降雪六套天气预设，整合 Local VSM、3D Froxel 体积雾、GPU BC7 压图与虚拟纹理流送。"
   },
   "dungeon-warkarma-texture-compression": {
-    "title": "Dungeon / 离线资产产品",
-    "description": "完整离线地牢与程序化场地，包含几何流送、图片产品及各项渲染控制。"
+    "title": "Dungeon 地牢与离线资产流送",
+    "description": "完整离线地牢与程序化场地，验证几何页流送、MIT GPU BC7 压缩与多项光照后处理联动。"
+  },
+  "forest": {
+    "title": "十万级树木实例与增量驻留",
+    "description": "在十个空间区域中放置十万个共享模型实例，验证增量移动、区域卸载与跨帧驻留恢复。"
+  },
+  "gi-cut-repro": {
+    "title": "GI 相机切换收敛验证",
+    "description": "用于验证 Modular Lumen GI 在瞬时相机硬切与视角突变时的历史重置与快速收敛稳定性。"
   },
   "gi-lab": {
-    "title": "GI Lab / Cornell & 动态全局光照",
-    "description": "程序化 Cornell 展厅与 GI 压测实验台，涵盖多反弹色溢、动态天窗与局部失效（G3a）、暗室局部光（G3b）、粗糙镜面衔接（G4a）及细柱薄墙检查。"
+    "title": "GI Lab · Cornell 与动态全局光照",
+    "description": "程序化 Cornell 展厅与 GI 压测台，验证多弹色溢、动态天窗、局部失效、暗室局部光与离屏镜面衔接。"
   },
   "hello-cube": {
-    "title": "Hello Cube / 立方体",
-    "description": "最小完整场景：立方体、地面、一盏方向光与轨道相机控制。"
+    "title": "Hello Cube · 最小起步场景",
+    "description": "最简完整原生场景：立方体、地面、方向光与轨道相机控制，便于快速熟悉公开 API。"
   },
-  "xegtao-lab": {
-    "title": "XeGTAO / 地牢",
-    "description": "在完整地牢中观察原始可见性、边缘、重建法线与深度金字塔。"
+  "hello-hdr-gltf": {
+    "title": "威尼斯面具 · HDR 与 glTF 2.0",
+    "description": "预编译 glTF 2.0 模型与 HDR 环境光照明，展示离线发布包直入原生渲染主链的完整流程。"
   },
-  "surface-cache-gi-lab": {
-    "title": "表面缓存 GI / 实验屋",
-    "description": "程序化连通房间、离屏遮挡与有界残差收集，用于实验性研究与观察。"
-  },
-  "bistro-texture-compression": {
-    "title": "Bistro 室外场景",
-    "description": "可选本地 Bistro 模型，不属于当前精选画廊。"
+  "procedural-forest": {
+    "title": "程序化林间步道与草甸森林",
+    "description": "结合物理大气、全局风场、GPU 地形贴合草海与多层级树冠的综合程序化自然森林场景。"
   },
   "sea-island": {
-    "title": "Sea Island / 海岛",
-    "description": "程序化海岛空示例：物理天空、三层体积云、高度雾与 VSM；岛屿、竹林、水面与月夜按阶段接入。"
+    "title": "Sea Island · 物理海岛与体积云",
+    "description": "程序化海岛场景，呈现 Hillaire 物理天空、交错实时体积云、解析高度雾与大尺度 VSM 阴影。"
+  },
+  "sky-atmosphere": {
+    "title": "Mesa Commons · 物理天空与大气",
+    "description": "程序化室外高地场景中的 Hillaire 多散射物理天空、空气透视、方向光阴影与时域重建。"
+  },
+  "sky-weather-showcase": {
+    "title": "动态天空与体积云海展厅",
+    "description": "集中展示不同云层网格、交错步进时域重建、太阳日历角度与实时大气散射过渡。"
+  },
+  "sponza": {
+    "title": "Sponza 阳光中庭 · 动态 GI 综合场景",
+    "description": "完整建筑场景，整合原生编译材质、虚拟纹理、静动分离 VSM、Modular Lumen GI、XeGTAO 与 SSSR。"
+  },
+  "sssr-kitchen": {
+    "title": "SSSR · 随机镜面反射与清漆展厅",
+    "description": "涵盖全粗糙度金属、玻璃与双层 Clearcoat 清漆的程序化展厅，直观呈现双历史降噪与离屏反射衔接。"
+  },
+  "transparency": {
+    "title": "Layered Transparency · 多层半透明",
+    "description": "验证 4 近层有序透明与加权尾 WBOIT 混合渲染，展示多层玻璃与半透明介质的正确排序合成。"
+  },
+  "vegetation-forest": {
+    "title": "双通道写实松林与八面体替身",
+    "description": "展示近景精细几何松林、全局风场摆动与远景 Octahedral Impostor 八面体替身的无缝衔接。"
+  },
+  "virtual-texture": {
+    "title": "Virtual Texture · 虚拟纹理分页",
+    "description": "演示按屏幕像素需求驱动的虚拟纹理反馈闭环、LRU 图集分页替换与最低常驻 Mip 兜底。"
+  },
+  "virtual-texture-terrain": {
+    "title": "大尺度虚拟纹理地形与岩石",
+    "description": "面向广袤地形的高分辨率虚拟纹理实时分页流送与高空俯瞰细节保持验证。"
+  },
+  "vsm-lab": {
+    "title": "VSM Lab · 虚拟阴影精度与性能",
+    "description": "专项验证静动分离 VSM 物理页分配、局部拓扑失效、近景自适应软边滤波与多局部光源 Local VSM。"
+  },
+  "weather": {
+    "title": "Atmospheric Valley · 气象山谷",
+    "description": "展示物理天气控制器驱动的降雨、降雪、降水遮挡、动态雷电与 3D Froxel 体积雾光束。"
+  },
+  "xegtao-lab": {
+    "title": "XeGTAO · 方向遮蔽诊断实验室",
+    "description": "在复杂几何中对比原始可见性、重建法线、深度金字塔与保边全分辨率 XeGTAO 上采样效果。"
+  },
+  "xegtao-living-room": {
+    "title": "现代客厅 · XeGTAO 与电影后处理",
+    "description": "室内综合场景，呈现四档方向性环境光遮蔽、原生编译材质、自动曝光与 AgX / 3D LUT 电影调色。"
+  },
+  "zorah-virtual-geometry": {
+    "title": "Zorah · 1.62B 源面虚拟几何流送",
+    "description": "面向十亿级三角形复杂模型的 64-Tri Meshlet 层次化流送、4-Bank 驻留池与双遍 HZB 微三角剔除验证。"
   }
 }

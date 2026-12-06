@@ -133,12 +133,12 @@ export const pipelineNodes: PipelineNode[] = [
   node(
     "scgi",
     "surface",
-    ["SCGI / Gather", "表面缓存 GI / 收集"],
+    ["Modular Lumen GI", "Modular Lumen 动态 GI"],
     [
-      "Experimental indirect diffuse; not a production-completeness claim.",
-      "实验性间接漫反射，不声明生产完整性。"
+      "Two-level sparse World SDF, surface radiance cache, and screen probes.",
+      "两级稀疏 World SDF、世界表面辐亮度缓存与屏幕探针动态全局光。"
     ],
-    "engine/src/render/gi/ScgiRenderer.ts",
+    "engine/src/render/gi/GiRenderer.ts",
     true
   ),
   node(

@@ -110,22 +110,24 @@
     "source": "examples/modules/hello-hdr-gltf"
   },
   {
-    "id": "pine-forest",
-    "title": "Pine Forest · 松林植被场景",
-    "description": "Poly Haven 完整无水松林，共享枝叶原型、VT 与物理日光；默认关闭阴影和高级效果。",
+    "id": "procedural-forest",
+    "title": "Procedural Forest · WickedEngine 程序化林间步道与草甸森林",
+    "description": "忠实移植 WickedEngine wiTerrain（MIT）程序化地形、样条压路排斥、4 区域生态、各向异性树丛聚落与 pow8 草海算法，结合 CC0 写实树岩、10 树种整树 Impostor、通道 B 曲叶高草与 3D 地被、Takram 积云与 M4 静动分离 VSM。",
     "tags": [
       "integrated",
       "forest",
+      "procedural",
+      "wickedengine",
+      "vegetation",
       "foliage",
-      "instancing",
-      "offline-cook",
-      "virtual-geometry",
-      "vt",
-      "weather"
+      "impostor",
+      "ground-cover",
+      "vsm",
+      "clouds"
     ],
     "kind": "integrated",
-    "route": "/integrated/pine-forest/index.html",
-    "source": "examples/integrated/pine-forest"
+    "route": "/integrated/procedural-forest/index.html",
+    "source": "examples/integrated/procedural-forest"
   },
   {
     "id": "sea-island",
@@ -161,6 +163,24 @@
     "kind": "module",
     "route": "/modules/sky-atmosphere/index.html",
     "source": "examples/modules/sky-atmosphere"
+  },
+  {
+    "id": "sky-weather-showcase",
+    "title": "Dynamic Sky & Weather · 云海网格展厅",
+    "description": "动态天空与气象综合展厅：30 km Mesa 网格地面、中心建筑与 PBR 校准几何、Hillaire 2020 昼夜物理大气、WickedEngine 体积云与云影、三段统一雾及 24h 自动曝光。",
+    "tags": [
+      "module",
+      "webgpu",
+      "atmosphere",
+      "clouds",
+      "volumetric-fog",
+      "light-shafts",
+      "vsm",
+      "showcase"
+    ],
+    "kind": "module",
+    "route": "/modules/sky-weather-showcase/index.html",
+    "source": "examples/modules/sky-weather-showcase"
   },
   {
     "id": "sponza",
@@ -207,6 +227,25 @@
     "kind": "module",
     "route": "/modules/transparency/index.html",
     "source": "examples/modules/transparency"
+  },
+  {
+    "id": "vegetation-forest",
+    "title": "Vegetation Forest · 双通道写实松林",
+    "description": "原版 Poly Haven Pine Forest 双通道 AAA 实时植被示例：整株宏观树 + 46 树种实机烘焙 Octahedral Impostor + 15 万+ GPU 程序化草海 & Bend SSS 接触阴影 + M1 全局风场/Filament 次表面 + M4 VSM 静动分离。",
+    "tags": [
+      "integrated",
+      "forest",
+      "vegetation",
+      "foliage",
+      "impostor",
+      "ground-cover",
+      "vsm",
+      "wind",
+      "bend-sss"
+    ],
+    "kind": "integrated",
+    "route": "/integrated/vegetation-forest/index.html",
+    "source": "examples/integrated/vegetation-forest"
   },
   {
     "id": "virtual-texture",

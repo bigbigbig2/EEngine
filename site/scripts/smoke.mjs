@@ -111,7 +111,7 @@ try {
   await page.getByRole("searchbox").fill("no-such-example");
   await page.locator(".empty-state").getByRole("button", { name: "Clear filters", exact: true }).click();
   await page.getByRole("button", { name: "Reflections", exact: true }).click();
-  assert.equal(await page.locator(".gallery-catalog .example-card").count(), 2);
+  assert.equal(await page.locator(".gallery-catalog .example-card").count(), 3);
   await page.locator(".language-control").click();
   await page.waitForURL("**/zh-CN/examples");
   await page.setViewportSize({ width: 390, height: 844 });
@@ -120,8 +120,18 @@ try {
   await page.locator("#mobile-navigation").getByRole("link", { name: "Examples", exact: true }).click();
   await page.waitForURL("**/en/examples");
   await page.goto(origin + "/en");
-  await page.locator('[data-node="vsm"]').click();
-  assert.equal(await page.locator('[data-node="vsm"]').getAttribute("aria-pressed"), "true");
+  const canvasCount = await page.locator(".vector-canvas .vc-stage svg").count();
+  assert.equal(canvasCount, 6);
+  const firstCanvas = page.locator(".vector-canvas").first();
+  assert.equal((await firstCanvas.locator(".vc-zoom-readout").textContent())?.trim(), "100%");
+  await firstCanvas.getByRole("button", { name: "Zoom in vector canvas", exact: true }).click();
+  assert.equal((await firstCanvas.locator(".vc-zoom-readout").textContent())?.trim(), "125%");
+  await firstCanvas.getByRole("button", { name: "Reset view", exact: true }).click();
+  assert.equal((await firstCanvas.locator(".vc-zoom-readout").textContent())?.trim(), "100%");
+  await firstCanvas.getByRole("button", { name: "Fullscreen canvas", exact: true }).click();
+  assert(await page.getByRole("dialog").isVisible());
+  await page.keyboard.press("Escape");
+  assert.equal(await page.getByRole("dialog").count(), 0);
   await page.emulateMedia({ reducedMotion: "reduce" });
   assert.equal(await page.evaluate(() => getComputedStyle(document.documentElement).scrollBehavior), "auto");
   await page.evaluate(() => {
@@ -141,7 +151,7 @@ try {
   await noScript.goto(origin + "/en");
   assert(await noScript.locator("h1").isVisible());
   assert(await noScript.locator(".wordmark").first().isVisible());
-  assert(await noScript.getByRole("link", { name: "Explore examples", exact: true }).isVisible());
+  assert(await noScript.getByRole("link", { name: "Explore Live Worlds", exact: true }).isVisible());
   await noScript.close();
   assert.equal(errors.length, 0);
   assert(!requests.some((url) => url.includes(":5173") || /\.(glb|oepack|wasm)(\?|$)/.test(url)));

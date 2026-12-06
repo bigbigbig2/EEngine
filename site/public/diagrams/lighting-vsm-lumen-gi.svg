@@ -1,0 +1,94 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 760" width="1440" height="760" preserveAspectRatio="xMidYMid meet" role="img" aria-label="全物理光照、VSM 阴影与 Modular Lumen 动态 GI 三步联动架构图">
+  <title>全物理光照、VSM 阴影与 Modular Lumen 动态 GI 三步联动架构图</title>
+  <defs>
+    <pattern id="d4-dots" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="1" cy="1" r="0.8" fill="#e6e8f0" fill-opacity="0.055"/>
+    </pattern>
+    <radialGradient id="d4-topGlow" cx="50%" cy="0%" r="72%">
+      <stop offset="0%" stop-color="#f0685c" stop-opacity="0.065"/>
+      <stop offset="46%" stop-color="#d8c3c6" stop-opacity="0.018"/>
+      <stop offset="100%" stop-color="#08090d" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="d4-zoneStd" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#12141a"/>
+      <stop offset="100%" stop-color="#0b0c10"/>
+    </linearGradient>
+    <linearGradient id="d4-zoneCore" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#171216"/>
+      <stop offset="100%" stop-color="#0d0b0f"/>
+    </linearGradient>
+    <linearGradient id="d4-zoneInfra" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#101218"/>
+      <stop offset="100%" stop-color="#090a0e"/>
+    </linearGradient>
+    <linearGradient id="d4-cardStd" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#181a22"/>
+      <stop offset="100%" stop-color="#101218"/>
+    </linearGradient>
+    <linearGradient id="d4-cardCore" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#21161a"/>
+      <stop offset="100%" stop-color="#130f13"/>
+    </linearGradient>
+    <linearGradient id="d4-cardRadiance" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1d181c"/>
+      <stop offset="100%" stop-color="#121014"/>
+    </linearGradient>
+    <linearGradient id="d4-cardInfra" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#141720"/>
+      <stop offset="100%" stop-color="#0d0f15"/>
+    </linearGradient>
+    <marker id="d4-aCore" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1.4 L 8.6 5 L 0 8.6 z" fill="#f0685c"/>
+    </marker>
+    <marker id="d4-aRad" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1.4 L 8.6 5 L 0 8.6 z" fill="#dec6c9"/>
+    </marker>
+    <marker id="d4-aInf" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1.4 L 8.6 5 L 0 8.6 z" fill="#9299ad"/>
+    </marker>
+  </defs>
+  <rect width="1440" height="760" rx="18" fill="#08090d"/>
+  <rect width="1440" height="760" rx="18" fill="url(#d4-dots)"/>
+  <rect width="1440" height="760" rx="18" fill="url(#d4-topGlow)"/>
+  <rect x="0.5" y="0.5" width="1439" height="759" rx="17.5" fill="none" stroke="rgba(236,238,244,0.10)"/>
+  <text x="56" y="44" font-family="'IBM Plex Mono', 'JetBrains Mono', 'Cascadia Code', Consolas, monospace" font-size="12.5" font-weight="600" fill="#f58479" text-anchor="start" letter-spacing="0.14em">SUBSYSTEM 02 · LIGHTING, VSM &amp; MODULAR LUMEN GI SYNERGY</text>
+  <text x="56" y="84" font-family="'IBM Plex Sans', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI', system-ui, sans-serif" font-size="31" font-weight="700" fill="#f6f7fa" text-anchor="start">全物理光照、静动分离 VSM 与 GI · AO · SSSR 三步联动架构</text>
+  <rect x="1268" y="59" width="12" height="10" rx="3" fill="#f0685c"/><text x="1288" y="68" font-family="'IBM Plex Mono', 'JetBrains Mono', 'Cascadia Code', Consolas, monospace" font-size="12.5" font-weight="500" fill="#a2a7b5" text-anchor="start">能量守恒合成</text><rect x="1017" y="59" width="12" height="10" rx="3" fill="none" stroke="#dec6c9" stroke-width="1.6"/><text x="1037" y="68" font-family="'IBM Plex Mono', 'JetBrains Mono', 'Cascadia Code', Consolas, monospace" font-size="12.5" font-weight="500" fill="#a2a7b5" text-anchor="start">直接光 · 阴影 · 世界缓存</text>
+  <line x1="56" y1="104" x2="1384" y2="104" stroke="rgba(236,238,244,0.10)" stroke-width="1"/><rect x="56" y="126" width="404" height="586" rx="18" fill="url(#d4-zoneStd)" stroke="rgba(236,238,244,0.10)" stroke-width="1"/>
+  <text x="78" y="156" font-family="'IBM Plex Mono', 'JetBrains Mono', 'Cascadia Code', Consolas, monospace" font-size="12.5" font-weight="600" fill="#d2d6e0" text-anchor="start" letter-spacing="0.08em">01 · LIGHTS &amp; VSM</text>
+  <text x="438" y="156" font-family="'IBM Plex Mono', 'JetBrains Mono', 'Cascadia Code', Consolas, monospace" font-size="11.5" font-weight="500" fill="#828796" text-anchor="end">LTC + LOCAL</text><rect x="78" y="172" width="360" height="158" rx="13" fill="url(#d4-cardRadiance)" stroke="rgba(222,198,201,0.28)" stroke-width="1"/>
+  <line x1="91" y1="172.5" x2="425" y2="172.5" stroke="rgba(232,212,215,0.32)" stroke-width="1"/><text x="96" y="202" font-family="'IBM Plex Mono', 'JetBrains Mono', 'Cascadia Code', Consolas, monospace" font-size="10.5" font-weight="600" fill="#e4ced1" text-anchor="start">LIGHT DATABASE</text><text x="96" y="228" font-family="'IBM Plex Sans', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI', system-ui, sans-serif" font-size="17" font-weight="680" fill="#f4f5f8" text-anchor="start">全物理光源数据库</text><text x="96" y="256" font-family="'IBM Plex Sans', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI', system-ui, sans-serif" font-size="12.5" font-weight="400" fill="#c2c6d2" text-anchor="start">DirectionalLight（物理太阳与日历）</text>
+  <text x="96" y="278" font-family="'IBM Plex Sans', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI', system-ui, sans-serif" font-size="12.5" font-weight="400" fill="#c2c6d2" text-anchor="start">PointLight / SpotLight 稀疏分簇</text>
+  <text x="96" y="300" font-family="'IBM Plex Sans', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI', system-ui, sans-serif" font-size="12.5" font-weight="400" fill="#c2c6d2" text-anchor="start">RectAreaLight LTC 矩形面光源积分</text><rect x="78" y="352" width="360" height="158" rx="13" fill="url(#d4-cardRadiance)" stroke="rgba(222,198,201,0.28)" stroke-width="1"/>
+  <line x1="91" y1="352.5" x2="425" y2="352.5" stroke="rgba(232,212,215,0.32)" stroke-width="1"/><text x="96" y="382" font-family="'IBM Plex Mono', 'JetBrains Mono', 'Cascadia Code', Consolas, monospace" font-size="10.5" font-weight="600" fill="#e4ced1" text-anchor="start">VSM ATLAS</text><text x="96" y="408" font-family="'IBM Plex Sans', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI', system-ui, sans-serif" font-size="17" font-weight="680" fill="#f4f5f8" text-anchor="start">静动分离 VSM 虚拟阴影图</text><text x="96" y="436" font-family="'IBM Plex Sans', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI', system-ui, sans-serif" font-size="12.5" font-weight="400" fill="#c2c6d2" text-anchor="start">屏幕深度反推真实页需求（Wave Ballot）</text>
+  <text x="96" y="458" font-family="'IBM Plex Sans', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI', system-ui, sans-serif" font-size="12.5" font-weight="400" fill="#c2c6d2" text-anchor="start">静态几何帧间缓存复用 · 零重复光栅</text>
+  <text x="96" y="480" font-family="'IBM Plex Sans', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI', system-ui, sans-serif" font-size="12.5" font-weight="400" fill="#c2c6d2" text-anchor="start">动态物体与流送页触发局部拓扑失效</text><rect x="78" y="532" width="360" height="158" rx="13" fill="url(#d4-cardRadiance)" stroke="rgba(222,198,201,0.28)" stroke-width="1"/>
+  <line x1="91" y1="532.5" x2="425" y2="532.5" stroke="rgba(232,212,215,0.32)" stroke-width="1"/><text x="96" y="562" font-family="'IBM Plex Mono', 'JetBrains Mono', 'Cascadia Code', Consolas, monospace" font-size="10.5" font-weight="600" fill="#e4ced1" text-anchor="start">LOCAL VSM</text><text x="96" y="588" font-family="'IBM Plex Sans', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI', system-ui, sans-serif" font-size="17" font-weight="680" fill="#f4f5f8" text-anchor="start">多局部灯 Local VSM 与微阴影</text><text x="96" y="616" font-family="'IBM Plex Sans', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI', system-ui, sans-serif" font-size="12.5" font-weight="400" fill="#c2c6d2" text-anchor="start">街道多路灯与霓虹灯实时局部软阴影</text>
+  <text x="96" y="638" font-family="'IBM Plex Sans', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI', system-ui, sans-serif" font-size="12.5" font-weight="400" fill="#c2c6d2" text-anchor="start">结合 Bend 屏幕空间微细节接触阴影</text>
+  <text x="96" y="660" font-family="'IBM Plex Sans', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI', system-ui, sans-serif" font-size="12.5" font-weight="400" fill="#c2c6d2" text-anchor="start">OpaqueDirectional 8×8 平面广播滤波</text><rect x="496" y="126" width="888" height="586" rx="18" fill="url(#d4-zoneCore)" stroke="rgba(240,104,92,0.28)" stroke-width="1"/>
+  <text x="518" y="156" font-family="'IBM Plex Mono', 'JetBrains Mono', 'Cascadia Code', Consolas, monospace" font-size="12.5" font-weight="600" fill="#f78c82" text-anchor="start" letter-spacing="0.08em">02 · MODULAR LUMEN GI · XE-GTAO · FIDELITYFX SSSR 三步联动架构</text>
+  <text x="1362" y="156" font-family="'IBM Plex Mono', 'JetBrains Mono', 'Cascadia Code', Consolas, monospace" font-size="11.5" font-weight="500" fill="#828796" text-anchor="end">免硬件光追 · 免离线烘焙 · 能量守恒</text><rect x="522" y="172" width="406" height="140" rx="13" fill="url(#d4-cardRadiance)" stroke="rgba(222,198,201,0.28)" stroke-width="1"/>
+  <line x1="535" y1="172.5" x2="915" y2="172.5" stroke="rgba(232,212,215,0.32)" stroke-width="1"/><text x="540" y="200" font-family="'IBM Plex Mono', 'JetBrains Mono', 'Cascadia Code', Consolas, monospace" font-size="10.5" font-weight="600" fill="#e4ced1" text-anchor="start">WORLD LAYER · TRAILING ASYNC TX</text><text x="540" y="228" font-family="'IBM Plex Sans', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI', system-ui, sans-serif" font-size="17.5" font-weight="680" fill="#f4f5f8" text-anchor="start">两级环形稀疏 World SDF</text><text x="540" y="256" font-family="'IBM Plex Sans', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI', system-ui, sans-serif" font-size="12.5" font-weight="400" fill="#c2c6d2" text-anchor="start">离线 BVH 加速构建资产 MeshSDF</text>
+  <text x="540" y="278" font-family="'IBM Plex Sans', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI', system-ui, sans-serif" font-size="12.5" font-weight="400" fill="#c2c6d2" text-anchor="start">尾随事务平滑接入 · 开启 GI 不卡首帧</text><rect x="954" y="172" width="404" height="140" rx="13" fill="url(#d4-cardRadiance)" stroke="rgba(222,198,201,0.28)" stroke-width="1"/>
+  <line x1="967" y1="172.5" x2="1345" y2="172.5" stroke="rgba(232,212,215,0.32)" stroke-width="1"/><text x="972" y="200" font-family="'IBM Plex Mono', 'JetBrains Mono', 'Cascadia Code', Consolas, monospace" font-size="10.5" font-weight="600" fill="#e4ced1" text-anchor="start">RADIANCE CACHE · MULTI-BOUNCE</text><text x="972" y="228" font-family="'IBM Plex Sans', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI', system-ui, sans-serif" font-size="17.5" font-weight="680" fill="#f4f5f8" text-anchor="start">世界表面辐亮度缓存 (Surface Cache)</text><text x="972" y="256" font-family="'IBM Plex Sans', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI', system-ui, sans-serif" font-size="12.5" font-weight="400" fill="#c2c6d2" text-anchor="start">实时注入太阳/局部光照计算多弹漫反射</text>
+  <text x="972" y="278" font-family="'IBM Plex Sans', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI', system-ui, sans-serif" font-size="12.5" font-weight="400" fill="#c2c6d2" text-anchor="start">兼作 SSSR 离屏反射（G4a-v2）后备源</text><rect x="522" y="366" width="264" height="194" rx="13" fill="url(#d4-cardRadiance)" stroke="rgba(222,198,201,0.28)" stroke-width="1"/>
+  <line x1="535" y1="366.5" x2="773" y2="366.5" stroke="rgba(232,212,215,0.32)" stroke-width="1"/><text x="538" y="394" font-family="'IBM Plex Mono', 'JetBrains Mono', 'Cascadia Code', Consolas, monospace" font-size="10.5" font-weight="600" fill="#e4ced1" text-anchor="start">STEP 1 · 漫反射间接光</text><text x="538" y="422" font-family="'IBM Plex Sans', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI', system-ui, sans-serif" font-size="16.5" font-weight="680" fill="#f4f5f8" text-anchor="start">8×8 屏幕空间探针 GI</text><text x="538" y="452" font-family="'IBM Plex Sans', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI', system-ui, sans-serif" font-size="12.5" font-weight="400" fill="#c2c6d2" text-anchor="start">采样 World SDF 与表面缓存</text>
+  <text x="538" y="474" font-family="'IBM Plex Sans', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI', system-ui, sans-serif" font-size="12.5" font-weight="400" fill="#c2c6d2" text-anchor="start">实时呈现材质色溢与动态换光</text>
+  <text x="538" y="496" font-family="'IBM Plex Sans', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI', system-ui, sans-serif" font-size="12.5" font-weight="400" fill="#c2c6d2" text-anchor="start">能量替换 Diffuse IBL 杜绝过曝</text><rect x="808" y="366" width="264" height="194" rx="13" fill="url(#d4-cardCore)" stroke="rgba(240,104,92,0.38)" stroke-width="1"/>
+  <line x1="821" y1="366.5" x2="1059" y2="366.5" stroke="rgba(247,140,130,0.44)" stroke-width="1"/><text x="824" y="394" font-family="'IBM Plex Mono', 'JetBrains Mono', 'Cascadia Code', Consolas, monospace" font-size="10.5" font-weight="600" fill="#f78c82" text-anchor="start">STEP 2 · 方向性接触遮蔽</text><text x="824" y="422" font-family="'IBM Plex Sans', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI', system-ui, sans-serif" font-size="16.5" font-weight="680" fill="#f4f5f8" text-anchor="start">XeGTAO 18-Tap Bent</text><text x="824" y="452" font-family="'IBM Plex Sans', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI', system-ui, sans-serif" font-size="12.5" font-weight="400" fill="#c2c6d2" text-anchor="start">保边法线上采样根治糊边抖动</text>
+  <text x="824" y="474" font-family="'IBM Plex Sans', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI', system-ui, sans-serif" font-size="12.5" font-weight="400" fill="#c2c6d2" text-anchor="start">开 GI 自动收缩近场接触半径</text>
+  <text x="824" y="496" font-family="'IBM Plex Sans', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI', system-ui, sans-serif" font-size="12.5" font-weight="400" fill="#c2c6d2" text-anchor="start">彻底杜绝暗部角落双重发黑</text><rect x="1094" y="366" width="264" height="194" rx="13" fill="url(#d4-cardCore)" stroke="rgba(240,104,92,0.38)" stroke-width="1"/>
+  <line x1="1107" y1="366.5" x2="1345" y2="366.5" stroke="rgba(247,140,130,0.44)" stroke-width="1"/><text x="1110" y="394" font-family="'IBM Plex Mono', 'JetBrains Mono', 'Cascadia Code', Consolas, monospace" font-size="10.5" font-weight="600" fill="#f78c82" text-anchor="start">STEP 3 · 镜面与离屏反射</text><text x="1110" y="422" font-family="'IBM Plex Sans', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI', system-ui, sans-serif" font-size="16.5" font-weight="680" fill="#f4f5f8" text-anchor="start">FidelityFX SSSR + G4a</text><text x="1110" y="452" font-family="'IBM Plex Sans', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI', system-ui, sans-serif" font-size="12.5" font-weight="400" fill="#c2c6d2" text-anchor="start">Base / Clearcoat 双独立时域历史</text>
+  <text x="1110" y="474" font-family="'IBM Plex Sans', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI', system-ui, sans-serif" font-size="12.5" font-weight="400" fill="#c2c6d2" text-anchor="start">空工作闸门零开销跳过无反射帧</text>
+  <text x="1110" y="496" font-family="'IBM Plex Sans', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI', system-ui, sans-serif" font-size="12.5" font-weight="400" fill="#c2c6d2" text-anchor="start">屏幕未命中时回落表面缓存反射</text><rect x="522" y="608" width="836" height="78" rx="13" fill="url(#d4-cardCore)" stroke="rgba(240,104,92,0.38)" stroke-width="1"/>
+  <line x1="535" y1="608.5" x2="1345" y2="608.5" stroke="rgba(247,140,130,0.44)" stroke-width="1"/><text x="546" y="642" font-family="'IBM Plex Mono', 'JetBrains Mono', 'Cascadia Code', Consolas, monospace" font-size="15.5" font-weight="680" fill="#f78c82" text-anchor="start">Unified Physically-Based Radiance Composition → NativeSurface Rec.2020 HDR</text><text x="546" y="668" font-family="'IBM Plex Sans', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI', system-ui, sans-serif" font-size="12.5" font-weight="500" fill="#c8cdd8" text-anchor="start">直接光 + LTC 面光 + VSM 可见度 + 多弹漫反射 GI + 近场接触 AO + 双层镜面 SSSR（严格能量守恒，零重复叠加）</text><g fill="none">
+    <path d="M 460 416 L 518 416" stroke="#dec6c9" stroke-width="2" marker-end="url(#d4-aRad)"/>
+    <path d="M 725 312 L 725 340 L 654 340 L 654 362" stroke="#dec6c9" stroke-width="1.8" marker-end="url(#d4-aRad)"/>
+    <path d="M 1156 312 L 1156 340 L 1226 340 L 1226 362" stroke="#dec6c9" stroke-width="1.8" marker-end="url(#d4-aRad)"/>
+    <path d="M 954 242 L 932 242" stroke="#dec6c9" stroke-width="1.8"/>
+    <path d="M 654 560 L 654 604" stroke="#f0685c" stroke-width="1.8" marker-end="url(#d4-aCore)"/>
+    <path d="M 940 560 L 940 604" stroke="#f0685c" stroke-width="1.8" marker-end="url(#d4-aCore)"/>
+    <path d="M 1226 560 L 1226 604" stroke="#f0685c" stroke-width="1.8" marker-end="url(#d4-aCore)"/>
+  </g><text x="56" y="740" font-family="'IBM Plex Mono', 'JetBrains Mono', 'Cascadia Code', Consolas, monospace" font-size="11" font-weight="500" fill="#636874" text-anchor="start">EENGINE · LIGHTING, VSM &amp; MODULAR LUMEN GI SYNERGY</text>
+</svg>
