@@ -190,9 +190,48 @@ ${bankTextures.map((texture, slot) => `    case ${slot}u: { return image_texture
 }`);
     return name;
   };
-  // Keep VT footprint computation inside each sample callback using material-instance constants
-  // (mip-0 extent + sampler address mode), never baking width/height/UV-transform/wrap into WGSL
-  // or ProgramKey so identical material graphs share a single ExecutionBin (native-shading.md §2).
+  // Keep VT footprint sharing 100% data-driven via per-material runtime flags stored in the
+  // existing unused low-ref constant slot (0 extra constant bytes, 0 ExecutionBin/ProgramKey split).
+  interface VtSharePlan {
+    readonly index: number;
+    readonly uvKey: string;
+    readonly transformSlot: number;
+    readonly metadataSlot: number;
+    readonly samplerSlot: number;
+    readonly shareSlot: number;
+    readonly isColor: boolean;
+    readonly address: number;
+    readonly offset: readonly [number, number];
+    readonly scale: readonly [number, number];
+    readonly rotationCos: number;
+    readonly rotationSin: number;
+    readonly mips: readonly { readonly width: number; readonly height: number }[];
+    coordLeader: number;
+  }
+  const vtPlans = new Map<number, VtSharePlan>();
+  const vtCoordGroups = new Map<string, VtSharePlan[]>();
+  interface PendingSampleEmit {
+    readonly index: number;
+    readonly virtual: boolean;
+    readonly needsColor: boolean;
+    readonly hasCoverage: boolean;
+    readonly low: string;
+    readonly high: string;
+    readonly fallback: readonly string[];
+    readonly primarySample: string;
+    readonly table?: string;
+    readonly atlas?: string;
+    readonly atlasSampler?: string;
+    readonly metadataSlot?: number;
+    readonly levelsExpr?: string;
+    readonly tailExpr?: string;
+    readonly isColor?: boolean;
+    readonly linear?: boolean;
+    readonly maxAniso?: number;
+    readonly premultiplied: boolean;
+    readonly alphaSample: string;
+  }
+  const pendingSamples: PendingSampleEmit[] = [];
   graph.samples.forEach((sample, index) => {
     const binding = sample.binding;
     const sourceReference = source.textureRoutingRefs.get(binding.texture) ?? GPU_TEXTURE_REF_INVALID;
@@ -231,8 +270,10 @@ ${bankTextures.map((texture, slot) => `    case ${slot}u: { return image_texture
       publication?.currentRevision ?? publication?.revision ?? 0,
     );
     // Two exact u16 values avoid transporting a u32 as a lossy f32 or NaN payload.
+    const lowSlot = constants.length;
     const low = constant(reference & 0xffff);
     const high = constant(reference >>> 16);
+    const samplerSlot = constants.length;
     const samplerValue = constant(samplerClass.value);
     const fallback = binding.fallback.map(constant);
     const coverageSlot =
@@ -279,6 +320,15 @@ ${bankTextures.map((texture, slot) => `    case ${slot}u: { return image_texture
       needsColor && !virtual
         ? `${bankSample(sampler)}(reference, u32(${samplerValue}), uv, i32(eengine_texture_ref_layer(reference)), dx, dy, ${logical}, 8.0)`
         : "vec4f(1.0)";
+    let vtTable: string | undefined;
+    let vtAtlas: string | undefined;
+    let vtAtlasSampler: string | undefined;
+    let vtMetadataSlot: number | undefined;
+    let vtLevelsExpr: string | undefined;
+    let vtTailExpr: string | undefined;
+    let vtIsColor: boolean | undefined;
+    let vtLinear: boolean | undefined;
+    let vtMaxAniso: number | undefined;
     if (virtual) {
       virtualTextures = true;
       virtualTextureScreenPriority ||= virtual.screenPriority === true;
@@ -331,11 +381,41 @@ ${bankTextures.map((texture, slot) => `    case ${slot}u: { return image_texture
           constant(value);
         }
       }
+      vtTable = table;
+      vtAtlas = atlas;
+      vtAtlasSampler = atlasSampler;
+      vtMetadataSlot = offset + 2;
+      vtLevelsExpr = levels;
+      vtTailExpr = tail;
+      vtIsColor = isColor;
+      vtLinear = filter === "linear";
+      vtMaxAniso = maxAniso;
       const vtSampleFn = isColor ? "native_vt_sample_color_coord" : "native_vt_sample_data_coord";
       primarySample = `${vtSampleFn}(${table}, ${atlas}, ${atlasSampler}, material_base,
         ${offset + 2}u, u32(${levels}), u32(${tail}),
         ${filter === "linear"}, ${maxAniso.toFixed(1)},
         native_vt_coord(vec2f(native_material_constant(material_base, ${offset + 2}u), native_material_constant(material_base, ${offset + 3}u)), u32(${samplerValue}) & 15u, uv, dx, dy))`;
+      const transformSlot = program.sampleTransformSlots[index] ?? -1;
+      if (!needsAlpha && program.textureQueries[index] === 1 && transformSlot >= 0) {
+        const uvKey = `${sample.uv[0]},${sample.uv[1]}`;
+        const plan: VtSharePlan = {
+          index,
+          uvKey,
+          transformSlot,
+          metadataSlot: offset + 2,
+          samplerSlot,
+          shareSlot: lowSlot,
+          isColor,
+          address: samplerClass.value & 15,
+          offset: [Math.fround(binding.offset[0]!), Math.fround(binding.offset[1]!)],
+          scale: [Math.fround(binding.scale[0]!), Math.fround(binding.scale[1]!)],
+          rotationCos: Math.fround(Math.cos(binding.rotation)),
+          rotationSin: Math.fround(Math.sin(binding.rotation)),
+          mips: virtual.mips,
+          coordLeader: index,
+        };
+        vtPlans.set(index, plan);
+      }
     }
     let valueExpression = "eengine_texture_ref_apply_routing(reference, value)";
     if (virtual) {
@@ -359,25 +439,144 @@ ${bankTextures.map((texture, slot) => `    case ${slot}u: { return image_texture
   }
   return ${valueExpression};`;
     }
-    callbacks.push(/* wgsl */ `
-fn native_material_sample_${index}(material_base: u32, uv: vec2f, dx: vec2f, dy: vec2f) -> vec4f {
-  let reference = u32(${low}) | (u32(${high}) << 16u);
-  if ${virtual || (!needsColor && coverage) ? "false" : "reference == EENGINE_TEXTURE_REF_INVALID"} {
-    return vec4f(${fallback.join(", ")});
+    pendingSamples.push({
+      index,
+      virtual: !!virtual,
+      needsColor,
+      hasCoverage: !!coverage,
+      low,
+      high,
+      fallback,
+      primarySample,
+      table: vtTable,
+      atlas: vtAtlas,
+      atlasSampler: vtAtlasSampler,
+      metadataSlot: vtMetadataSlot,
+      levelsExpr: vtLevelsExpr,
+      tailExpr: vtTailExpr,
+      isColor: vtIsColor,
+      linear: vtLinear,
+      maxAniso: vtMaxAniso,
+      premultiplied: needsColor && metadata?.colorEncoding === "premultiplied-linear-v1",
+      alphaSample,
+    });
+  });
+  const sampleEmitOrder = [...program.source.matchAll(/^  let sample_(\d+)_0 =/gm)].map((m) => Number(m[1]));
+  for (const idx of sampleEmitOrder) {
+    const plan = vtPlans.get(idx);
+    if (!plan) {
+      continue;
+    }
+    let group = vtCoordGroups.get(plan.uvKey);
+    if (!group) {
+      group = [];
+      vtCoordGroups.set(plan.uvKey, group);
+    }
+    group.push(plan);
   }
-  var value = ${primarySample};
-  ${
-    needsColor && metadata?.colorEncoding === "premultiplied-linear-v1"
+  // Share NativeVtCoord (8 VGPRs) across VT channels sharing the same structural UV pair.
+  const sharedCoordLeaders = new Set<number>();
+  for (const group of vtCoordGroups.values()) {
+    const leader = group[0]!;
+    if (group.length >= 2) {
+      sharedCoordLeaders.add(leader.index);
+    }
+    for (const plan of group) {
+      plan.coordLeader = leader.index;
+    }
+  }
+  const sameTransform = (a: VtSharePlan, b: VtSharePlan): boolean =>
+    Object.is(a.offset[0], b.offset[0]) &&
+    Object.is(a.offset[1], b.offset[1]) &&
+    Object.is(a.scale[0], b.scale[0]) &&
+    Object.is(a.scale[1], b.scale[1]) &&
+    Object.is(a.rotationCos, b.rotationCos) &&
+    Object.is(a.rotationSin, b.rotationSin);
+  for (const idx of sampleEmitOrder) {
+    const plan = vtPlans.get(idx);
+    if (!plan) {
+      continue;
+    }
+    let flags = 0;
+    const isIdentity =
+      plan.offset[0] === 0 &&
+      plan.offset[1] === 0 &&
+      plan.scale[0] === 1 &&
+      plan.scale[1] === 1 &&
+      plan.rotationCos === 1 &&
+      plan.rotationSin === 0;
+    if (isIdentity) {
+      flags |= 8;
+    }
+    if (plan.coordLeader !== plan.index) {
+      const leader = vtPlans.get(plan.coordLeader)!;
+      if (
+        sameTransform(plan, leader) &&
+        plan.address === leader.address &&
+        plan.mips[0]!.width === leader.mips[0]!.width &&
+        plan.mips[0]!.height === leader.mips[0]!.height
+      ) {
+        flags |= 1;
+      }
+    }
+    constants[plan.shareSlot] = flags;
+    revisions.push(flags);
+  }
+  for (const item of pendingSamples) {
+    const plan = vtPlans.get(item.index);
+    const premulBlock = item.premultiplied
       ? `if value.a > 0.0 {
     value = vec4f(value.rgb / value.a, value.a);
   } else {
     value = vec4f(0.0);
   }`
-      : ""
-  }
-  ${alphaSample}
+      : "";
+    if (plan) {
+      const directSampleFn = plan.isColor ? "native_vt_sample_color_coord" : "native_vt_sample_data_coord";
+      const hasCoordGroup = sharedCoordLeaders.has(plan.coordLeader);
+      if (hasCoordGroup && plan.coordLeader === plan.index) {
+        callbacks.push(/* wgsl */ `
+fn native_material_sample_${item.index}(material_base: u32, coord: NativeVtCoord) -> vec4f {
+  var value = ${directSampleFn}(${item.table!}, ${item.atlas!}, ${item.atlasSampler!}, material_base,
+        ${item.metadataSlot!}u, u32(${item.levelsExpr!}), u32(${item.tailExpr!}),
+        ${item.linear!}, ${item.maxAniso!.toFixed(1)}, coord);
+  ${premulBlock}
+  ${item.alphaSample}
 }`);
-  });
+      } else if (hasCoordGroup) {
+        callbacks.push(/* wgsl */ `
+fn native_material_sample_${item.index}(material_base: u32, c: vec2f, dx: vec2f, dy: vec2f, leader: NativeVtCoord) -> vec4f {
+  let coord = native_vt_shared_coord(material_base, ${plan.transformSlot}u, ${item.metadataSlot!}u, ${plan.samplerSlot}u, ${plan.shareSlot}u, c, dx, dy, leader);
+  var value = ${directSampleFn}(${item.table!}, ${item.atlas!}, ${item.atlasSampler!}, material_base,
+        ${item.metadataSlot!}u, u32(${item.levelsExpr!}), u32(${item.tailExpr!}),
+        ${item.linear!}, ${item.maxAniso!.toFixed(1)}, coord);
+  ${premulBlock}
+  ${item.alphaSample}
+}`);
+      } else {
+        callbacks.push(/* wgsl */ `
+fn native_material_sample_${item.index}(material_base: u32, c: vec2f, dx: vec2f, dy: vec2f) -> vec4f {
+  let coord = native_vt_transform_coord(material_base, ${plan.transformSlot}u, ${item.metadataSlot!}u, ${plan.samplerSlot}u, ${plan.shareSlot}u, c, dx, dy);
+  var value = ${directSampleFn}(${item.table!}, ${item.atlas!}, ${item.atlasSampler!}, material_base,
+        ${item.metadataSlot!}u, u32(${item.levelsExpr!}), u32(${item.tailExpr!}),
+        ${item.linear!}, ${item.maxAniso!.toFixed(1)}, coord);
+  ${premulBlock}
+  ${item.alphaSample}
+}`);
+      }
+    } else {
+      callbacks.push(/* wgsl */ `
+fn native_material_sample_${item.index}(material_base: u32, uv: vec2f, dx: vec2f, dy: vec2f) -> vec4f {
+  let reference = u32(${item.low}) | (u32(${item.high}) << 16u);
+  if ${item.virtual || (!item.needsColor && item.hasCoverage) ? "false" : "reference == EENGINE_TEXTURE_REF_INVALID"} {
+    return vec4f(${item.fallback.join(", ")});
+  }
+  var value = ${item.primarySample};
+  ${premulBlock}
+  ${item.alphaSample}
+}`);
+    }
+  }
   (graph.productReads ?? []).forEach((read, index) => {
     revisions.push(read.field.contentKey);
     if (read.field.constant !== undefined) {
@@ -496,7 +695,58 @@ ${GPU_TEXTURE_CLAMPED_SAMPLE_WGSL}
 ${IMAGE_TEXTURE_SAMPLE_WGSL}
 ${cappedSampling ? IMAGE_TEXTURE_CAPPED_SAMPLE_WGSL : ""}
 `;
-  const shader = `${declarations.join("\n")}\n${sampling}\n${virtualTextures ? VIRTUAL_TEXTURE_SAMPLE_WGSL : ""}\n${packedProductHelpers}\n${callbacks.join("\n")}\n${program.source}`;
+  let evaluatorSource = program.source;
+  if (vtPlans.size > 0) {
+    const outLines: string[] = [];
+    for (const line of program.source.split("\n")) {
+      const auxMatch = /^  let sample_(\d+)_(c|dx|dy|offset|scale|rotation) = /.exec(line);
+      if (auxMatch) {
+        const idx = Number(auxMatch[1]);
+        const kind = auxMatch[2]!;
+        const plan = vtPlans.get(idx);
+        if (plan) {
+          // Drop per-sample transform constants (moved into native_vt_transform_coord) and duplicate
+          // raw c/dx/dy for followers sharing the same structural UV pair as their coordLeader.
+          if (kind === "offset" || kind === "scale" || kind === "rotation") {
+            continue;
+          }
+          if (plan.coordLeader !== idx) {
+            continue;
+          }
+        }
+      }
+      const callMatch = /^  let sample_(\d+)_0 = native_material_sample_\d+\(material_base, .+\);$/.exec(line);
+      if (callMatch) {
+        const idx = Number(callMatch[1]);
+        const plan = vtPlans.get(idx);
+        if (plan) {
+          const base = `sample_${plan.coordLeader}`;
+          const hasCoordGroup = sharedCoordLeaders.has(plan.coordLeader);
+          if (hasCoordGroup) {
+            const leaderCoordVar = `vt_coord_${plan.coordLeader}_0`;
+            if (plan.coordLeader === idx) {
+              outLines.push(
+                `  let ${leaderCoordVar} = native_vt_transform_coord(material_base, ${plan.transformSlot}u, ${plan.metadataSlot}u, ${plan.samplerSlot}u, ${plan.shareSlot}u, ${base}_c, ${base}_dx, ${base}_dy);`,
+              );
+              outLines.push(`  let sample_${idx}_0 = native_material_sample_${idx}(material_base, ${leaderCoordVar});`);
+            } else {
+              outLines.push(
+                `  let sample_${idx}_0 = native_material_sample_${idx}(material_base, ${base}_c, ${base}_dx, ${base}_dy, ${leaderCoordVar});`,
+              );
+            }
+          } else {
+            outLines.push(
+              `  let sample_${idx}_0 = native_material_sample_${idx}(material_base, ${base}_c, ${base}_dx, ${base}_dy);`,
+            );
+          }
+          continue;
+        }
+      }
+      outLines.push(line);
+    }
+    evaluatorSource = outLines.join("\n");
+  }
+  const shader = `${declarations.join("\n")}\n${sampling}\n${virtualTextures ? VIRTUAL_TEXTURE_SAMPLE_WGSL : ""}\n${packedProductHelpers}\n${callbacks.join("\n")}\n${evaluatorSource}`;
   const boundProgram: NativeMaterialProgram = Object.freeze({
     ...program,
     virtualTextures,

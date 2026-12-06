@@ -11,6 +11,7 @@ import { nativeTransparencyDescriptor } from "../../.test-dist/shaders/native/na
 import { GpuNativeMaterialPublication } from "../../.test-dist/gpu/GpuNativeMaterialPublication.js";
 import { transparentActivationSource } from "../../.test-dist/gpu/GpuModelResidency.js";
 import { buildFrameProgram } from "../../.test-dist/render/program/FrameProgram.js";
+import { environmentResolveWgsl } from "../../.test-dist/render/passes/EnvironmentResolvePass.js";
 
 globalThis.GPUBufferUsage = { STORAGE: 128 };
 const deferred = () => {
@@ -313,4 +314,42 @@ test("FrameProgram has real OIT and final FSR products even without an environme
   const opaque = buildFrameProgram({ ...input, hasTransparency: false });
   assert.ok(!opaque.products.includes("transparency-accum"));
   assert.notEqual(program.key, opaque.key);
+});
+
+test("OIT insert uses depth-only targets, temporal omits oit_layers, and Resolve early-outs opaque pixels", () => {
+  const f = fixture();
+  assert.deepEqual(f.source.forward.insertion.targets, []);
+  assert.deepEqual(f.source.forward.temporal.targets, [{ format: "rgba32float" }]);
+  assert.equal(
+    f.source.forward.temporal.groups[0].some((entry) => entry.binding === 15),
+    false,
+    "temporal phase must not bind unused oit_layers",
+  );
+  assert.equal(f.source.forward.insertion.groups[3].length, 0, "constant-alpha insert drops material texture bindings");
+  assert.equal(f.source.forward.temporal.groups[3].length, 0, "constant-alpha temporal drops material texture bindings");
+  const physicalShade = nativeTransparencyDescriptor(f.source.program, [], {
+    unlit: false,
+    physical: true,
+    vsmFilter: "stable-pcf",
+    layers: "shade",
+  });
+  assert.match(physicalShade.source, /(?<!fn )atmosphere_aerial_lookup_offset\(/);
+  assert.doesNotMatch(physicalShade.source, /(?<!fn )atmosphere_segment_transport\(/);
+  assert.equal(
+    physicalShade.groups[1].some((entry) => entry.binding === 18),
+    false,
+    "physical shade must drop unused skyView binding 18",
+  );
+  assert.equal(
+    physicalShade.groups[1].find((entry) => entry.binding === 19)?.texture?.viewDimension,
+    "3d",
+    "physical shade must bind 3D aerial perspective LUT at binding 19",
+  );
+  const resolveWgsl = environmentResolveWgsl(false, true, true, false, false, false, false);
+  const revealIdx = resolveWgsl.indexOf("textureLoad(oit_reveal");
+  const guardIdx = resolveWgsl.indexOf("if (reveal < 1.0)");
+  const accumIdx = resolveWgsl.indexOf("textureLoad(oit_accum");
+  const layersIdx = resolveWgsl.indexOf("oit_layers[offset");
+  assert.ok(revealIdx > 0 && guardIdx > revealIdx && accumIdx > guardIdx && layersIdx > guardIdx);
+  f.registry.destroy();
 });

@@ -35,7 +35,7 @@ import {
   NATIVE_RESOLVED_POSITION_WEIGHTED_WGSL
 } from "./native_resolved_position.js";
 import { nativeLocalLighting, nativeLightingCoreWgsl } from "./native_local_lighting.js";
-import { NATIVE_LTC_LUT_BINDING } from "../ltc_ggx.js";
+import { NATIVE_LTC_LUT_BINDING, NATIVE_LTC_LUT_SAMPLER_BINDING } from "../ltc_ggx.js";
 import { NATIVE_LOCAL_VSM_SAMPLER_BINDING } from "../vsm/vsm_local_sampling.js";
 import { LIGHTING_BRDF_TYPES_WGSL } from "../lighting_brdf.js";
 import {
@@ -833,7 +833,20 @@ export function nativeSurfaceBindingGroups(
         uniform(1),
         profile.finalPixel ? { binding: 2, visibility: COMPUTE, buffer: { type: "storage" } } : read(2),
         read(3),
-        uniform(NATIVE_LTC_LUT_BINDING)
+        ...(profile.forward
+          ? [
+              {
+                binding: NATIVE_LTC_LUT_BINDING,
+                visibility: COMPUTE,
+                texture: { sampleType: "float" as const, viewDimension: "2d-array" as const }
+              },
+              {
+                binding: NATIVE_LTC_LUT_SAMPLER_BINDING,
+                visibility: COMPUTE,
+                sampler: { type: "filtering" as const }
+              }
+            ]
+          : [uniform(NATIVE_LTC_LUT_BINDING)])
       );
     }
     lighting.push(
@@ -1154,7 +1167,7 @@ ${OPAQUE_DEFERRED_PACK_WGSL}
   const localLighting =
     profile.localLights === false
       ? { declarations: "", source: nativeLightingCoreWgsl() }
-      : nativeLocalLighting(fusedSun, localShadows, localContactShadows);
+      : nativeLocalLighting(fusedSun, localShadows, localContactShadows, !!profile.forward);
   const lighting = profile.unlit
     ? profile.finalPixel
       ? FINAL_PIXEL_LIGHTING_DECLARATIONS_WGSL.replace(

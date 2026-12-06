@@ -54,21 +54,30 @@ function material({ offsets = [0, 0, 0], widths = [8192, 8192, 8192], screenPrio
   });
 }
 
-test("VT footprint equality partitions are program topology while equal instance values remain data", () => {
+test("VT footprint and grid sharing stay data-driven so equal and mismatched instances share one ExecutionBin", () => {
   const original = material(),
     moved = material({ offsets: [0.25, 0.25, 0.25] });
-  assert.equal(original.program.key, moved.program.key, "equal groups can vary their instance UV transform");
+  assert.equal(original.program.key, moved.program.key, "equal groups vary only their instance UV transform");
   assert.notDeepEqual(original.program.constants, moved.program.constants);
   const split = material({ offsets: [0, 0.25, 0] });
-  assert.notEqual(
+  assert.equal(
     original.program.key,
     split.program.key,
-    "unequal transforms cannot share a compiled equality assumption",
+    "mismatched UV transforms keep one ExecutionBin and toggle runtime sharing flags",
   );
+  assert.notDeepEqual(original.program.constants, split.program.constants);
   const resized = material({ widths: [4096, 4096, 4096] });
   assert.equal(original.program.key, resized.program.key, "equal dimensions remain instance data");
   const mixed = material({ widths: [8192, 4096, 8192] });
-  assert.notEqual(original.program.key, mixed.program.key, "dimension mismatch partitions footprint groups");
+  assert.equal(
+    original.program.key,
+    mixed.program.key,
+    "dimension mismatch keeps one ExecutionBin and disables runtime sharing via instance flags",
+  );
+  assert.notDeepEqual(original.program.constants, mixed.program.constants);
+  assert.match(original.program.source, /native_vt_transform_coord\(/);
+  assert.match(original.program.source, /native_vt_shared_coord\(/);
+  assert.match(original.program.source, /native_vt_lookup_miss\(/);
   const prioritized = material({ screenPriority: true });
   assert.equal(original.program.virtualTextureScreenPriority, false);
   assert.equal(prioritized.program.virtualTextureScreenPriority, true);

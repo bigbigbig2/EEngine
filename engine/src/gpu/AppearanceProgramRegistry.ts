@@ -312,8 +312,8 @@ export class AppearanceProgramRegistry {
       !this.device.features.has("float32-blendable") ||
       limits.maxColorAttachments < value.targets.length ||
       (value.depthWrite === true && value.targets.some((target) => target.blend !== undefined)) ||
-      limits.maxColorAttachmentBytesPerSample < (value.targets.length === 3 ? 32 : 20) ||
-      value.targets.length < 1 ||
+      limits.maxColorAttachmentBytesPerSample <
+        (value.targets.length === 3 ? 32 : value.targets.length === 0 ? 0 : 20) ||
       value.targets.length > 3 ||
       new TextEncoder().encode(value.source).byteLength > this.budget.maxSourceBytes ||
       value.groups.length > limits.maxBindGroups

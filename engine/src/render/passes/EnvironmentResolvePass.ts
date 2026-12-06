@@ -634,22 +634,31 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   ${
     oit
       ? `
-  let accumulation = textureLoad(oit_accum, pixel, 0);
+  // Load r32float reveal first; skip 40 B/px (accum + near + layers) reads on opaque pixels (reveal >= 1.0).
   let reveal = clamp(textureLoad(oit_reveal, pixel, 0).r, 0.0, 1.0);
   let coverage = 1.0 - reveal;
-  let offset = (id.y * size.x + id.x) * NATIVE_OIT_LAYERS;
-  var transmission = 1.0;
-  for (var i = 0u; i < NATIVE_OIT_LAYERS; i++) {
-    let layer = oit_layers[offset + i];
-    if layer != 0xffffffffu { transmission *= native_oit_transmission(layer); }
+  if (reveal < 1.0) {
+    let accumulation = textureLoad(oit_accum, pixel, 0);
+    let offset = (id.y * size.x + id.x) * NATIVE_OIT_LAYERS;
+    var transmission = 1.0;
+    for (var i = 0u; i < NATIVE_OIT_LAYERS; i++) {
+      let layer = oit_layers[offset + i];
+      if (layer != 0xffffffffu) {
+        transmission *= native_oit_transmission(layer);
+      }
+    }
+    let near = textureLoad(oit_near, pixel, 0);
+    let tail_coverage = select(0.0, max(0.0, transmission - reveal), accumulation.a > 0.0);
+    var contribution = near.rgb;
+    if (accumulation.a > 0.0) {
+      contribution += tail_coverage * accumulation.rgb / accumulation.a;
+    }
+    let weight_sum = near.a + tail_coverage;
+    result = reveal * result;
+    if (weight_sum > 0.0) {
+      result += coverage * contribution / weight_sum;
+    }
   }
-  let near = textureLoad(oit_near, pixel, 0);
-  let tail_coverage = select(0.0, max(0.0, transmission - reveal), accumulation.a > 0.0);
-  var contribution = near.rgb;
-  if accumulation.a > 0.0 { contribution += tail_coverage * accumulation.rgb / accumulation.a; }
-  let weight_sum = near.a + tail_coverage;
-  result = reveal * result;
-  if weight_sum > 0.0 { result += coverage * contribution / weight_sum; }
 
   ${
     masks

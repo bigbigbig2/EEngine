@@ -883,7 +883,7 @@ export class GpuNativeMaterialScene {
           16,
           this.graphics.device.limits.maxSampledTexturesPerShaderStage -
             providers -
-            (this.materialProfiles[sourceIndex]!.transparent && this.physicalSun ? 3 : 0) -
+            (this.materialProfiles[sourceIndex]!.transparent && this.physicalSun ? 2 : 0) -
             (this.fog && this.materialProfiles[sourceIndex]!.transparent ? 2 : 0) -
             productTextures -
             nativeMaterialVirtualTextures(graph, this.texturePublications).length

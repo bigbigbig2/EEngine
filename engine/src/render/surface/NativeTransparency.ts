@@ -40,6 +40,9 @@ interface Allocation {
   readonly view: GPUBuffer;
   readonly parameters: GPUBuffer;
   readonly shadingView: GPUBuffer;
+  readonly clearParams: GPUBuffer;
+  readonly clearState: GPUBuffer;
+  readonly clearIndirect: GPUBuffer;
   readonly routes: readonly GPUBuffer[];
   readonly inputs: readonly GPUBuffer[];
   readonly handles: readonly ResourceHandle[];
@@ -57,22 +60,64 @@ export class NativeTransparency {
   private stopped = false;
 
   readonly airSampler: GPUSampler;
+  private readonly prepareClearLayers: PreparedComputePipeline;
   private readonly clearLayers: PreparedComputePipeline;
   constructor(private readonly graphics: GraphicsContext) {
     this.airSampler = graphics.samplers.obtain({ minFilter: "linear", magFilter: "linear" });
+    const prepareLayout = graphics.device.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: 4, buffer: { type: "read-only-storage" } },
+        { binding: 1, visibility: 4, buffer: { type: "uniform", minBindingSize: 16 } },
+        { binding: 2, visibility: 4, buffer: { type: "storage" } },
+        { binding: 3, visibility: 4, buffer: { type: "storage" } }
+      ]
+    });
+    this.prepareClearLayers = new PreparedComputePipeline(graphics.device, {
+      label: "Transparency/prepare conditional layer clear",
+      layout: graphics.device.createPipelineLayout({ bindGroupLayouts: [prepareLayout] }),
+      compute: {
+        entryPoint: "main",
+        module: graphics.device.createShaderModule({
+          code: /* wgsl */ `
+@group(0) @binding(0) var<storage, read> packet_control: array<u32>;
+@group(0) @binding(1) var<uniform> clear_params: vec4u; // total_vec4_groups, max_x, 0, 0
+@group(0) @binding(2) var<storage, read_write> clear_state: array<u32>;
+@group(0) @binding(3) var<storage, read_write> indirect_args: array<u32>;
+@compute @workgroup_size(1) fn main() {
+  if (packet_control[3u] != 0u && clear_state[0u] == 0u) {
+    clear_state[0u] = 1u;
+    let groups = clear_params.x;
+    let max_x = max(clear_params.y, 1u);
+    let x = min(groups, max_x);
+    let y = (groups + max_x - 1u) / max_x;
+    indirect_args[0u] = x;
+    indirect_args[1u] = y;
+    indirect_args[2u] = 1u;
+  } else {
+    indirect_args[0u] = 0u;
+    indirect_args[1u] = 0u;
+    indirect_args[2u] = 0u;
+  }
+}`
+        })
+      }
+    });
     const layout = graphics.device.createBindGroupLayout({
       entries: [{ binding: 0, visibility: 4, buffer: { type: "storage" } }]
     });
     this.clearLayers = new PreparedComputePipeline(graphics.device, {
+      label: "Transparency/clear bounded layers vec4",
       layout: graphics.device.createPipelineLayout({ bindGroupLayouts: [layout] }),
       compute: {
         entryPoint: "main",
         module: graphics.device.createShaderModule({
-          code: `
-@group(0) @binding(0) var<storage, read_write> layers: array<u32>;
+          code: /* wgsl */ `
+@group(0) @binding(0) var<storage, read_write> layers: array<vec4u>;
 @compute @workgroup_size(256) fn main(@builtin(global_invocation_id) id: vec3u) {
   let index = id.y * 65535u * 256u + id.x;
-  if index < arrayLength(&layers) { layers[index] = 0xffffffffu; }
+  if (index < arrayLength(&layers)) {
+    layers[index] = vec4u(0xffffffffu);
+  }
 }`
         })
       }
@@ -80,7 +125,7 @@ export class NativeTransparency {
   }
 
   async preparePipelines(): Promise<void> {
-    await this.clearLayers.prepare();
+    await Promise.all([this.prepareClearLayers.prepare(), this.clearLayers.prepare()]);
   }
 
   encode(command: GPUCommandContext, frame: NativeTransparencyFrame): void {
@@ -157,29 +202,57 @@ export class NativeTransparency {
       0,
       16
     );
+    const vec4Groups = Math.ceil(frame.layers.size / 16 / 256);
+    command.writeBuffer(state.clearParams, 0, new Uint32Array([vec4Groups, 65535, 0, 0]).buffer, 0, 16);
+    encoder.clearBuffer(state.clearState, 0, 4);
     encoder.copyBufferToBuffer(frame.preExposure, 0, state.parameters, 0, 4);
     encoder.copyBufferToBuffer(frame.camera, 384, state.view, 0, 64);
     encoder.copyBufferToBuffer(frame.camera, 128, state.view, 64, 64);
     encoder.copyBufferToBuffer(frame.camera, 240, state.view, 128, 12);
-    const clear = beginNativeComputePass(command, 349, { label: "Transparency/clear bounded layers" });
+    const prepareClearPipeline = this.prepareClearLayers.requirePrepared();
     const clearPipeline = this.clearLayers.requirePrepared();
-    clear.setPipeline(clearPipeline);
-    clear.setBindGroup(
-      0,
-      this.groups.create(device, {
-        layout: clearPipeline.getBindGroupLayout(0),
-        entries: [{ binding: 0, resource: { buffer: frame.layers } }]
-      })
-    );
-    const groups = Math.ceil(frame.layers.size / 4 / 256);
-    clear.dispatchWorkgroups(Math.min(groups, 65535), Math.ceil(groups / 65535));
-    clear.end();
     let indirectDraws = 0;
     const phases = frame.temporal ? ["insert", "shade", "temporal"] : ["insert", "shade"];
     for (const phase of phases) {
       const insertion = phase === "insert";
       const temporal = phase === "temporal";
       frame.execution.encodePackets(command, (first) => {
+        if (insertion) {
+          // GPU-gated conditional clear: skips the 33 MiB layer clear completely when 0 transparent
+          // triangles survive culling, and clears at most once with 128-bit vec4u stores otherwise.
+          const prepPass = beginNativeComputePass(command, 349, {
+            label: "Transparency/prepare conditional layer clear"
+          });
+          prepPass.setPipeline(prepareClearPipeline);
+          prepPass.setBindGroup(
+            0,
+            this.groups.create(device, {
+              layout: prepareClearPipeline.getBindGroupLayout(0),
+              entries: [
+                { binding: 0, resource: { buffer: frame.execution.packetControl } },
+                { binding: 1, resource: { buffer: state.clearParams } },
+                { binding: 2, resource: { buffer: state.clearState } },
+                { binding: 3, resource: { buffer: state.clearIndirect } }
+              ]
+            })
+          );
+          prepPass.dispatchWorkgroups(1);
+          prepPass.end();
+
+          const clear = beginNativeComputePass(command, 349, {
+            label: "Transparency/clear bounded layers"
+          });
+          clear.setPipeline(clearPipeline);
+          clear.setBindGroup(
+            0,
+            this.groups.create(device, {
+              layout: clearPipeline.getBindGroupLayout(0),
+              entries: [{ binding: 0, resource: { buffer: frame.layers } }]
+            })
+          );
+          clear.dispatchWorkgroupsIndirect(state.clearIndirect, 0);
+          clear.end();
+        }
         const pass = beginNativeRenderPass(command, 287, {
           label: temporal ? "Transparency/temporal receiver" : insertion ? "Transparency/near layer insertion" : "Transparency/native layered shading",
           ...(temporal
@@ -193,14 +266,7 @@ export class NativeTransparency {
               }
             : insertion
             ? {
-                colorAttachments: [
-                  {
-                    view: createNativeTextureView(frame.nearColor),
-                    loadOp: first ? ("clear" as const) : ("load" as const),
-                    storeOp: "discard" as const,
-                    clearValue: [0, 0, 0, 0]
-                  }
-                ]
+                colorAttachments: []
               }
             : {
                 colorAttachments: [
@@ -253,6 +319,7 @@ export class NativeTransparency {
             1,
             this.groups.create(device, { layout: compiled.layouts[1]!, entries: lighting })
           );
+          const needsFeedback = descriptor.groups[2]!.some((entry) => entry.binding === 1);
           pass.setBindGroup(
             2,
             this.groups.create(device, {
@@ -261,16 +328,19 @@ export class NativeTransparency {
                 { binding: 0, resource: { buffer: frame.publication.data } },
                 { binding: 5, resource: { buffer: frame.publication.transparentDirectory } },
                 { binding: 4, resource: { buffer: state.inputs[bin]! } },
-                ...(route.program.virtualTextures
+                ...(needsFeedback
                   ? [{ binding: 1, resource: { buffer: frame.virtualFeedback! } }]
                   : [])
               ]
             })
           );
+          const phaseMaterialEntries =
+            descriptor.groups[3]!.length > 0 ? route.materialEntries : [];
           pass.setBindGroup(
             3,
-            this.groups.create(device, { layout: compiled.layouts[3]!, entries: route.materialEntries })
+            this.groups.create(device, { layout: compiled.layouts[3]!, entries: phaseMaterialEntries })
           );
+          const needsLayers = descriptor.groups[0]!.some((entry) => entry.binding === 15);
           for (let partition = 0; partition < 2; partition++) {
             pass.setPipeline(compiled.pipelines[partition & 1]!);
             const geometry = frame.geometry;
@@ -286,7 +356,7 @@ export class NativeTransparency {
               ...geometry.banks.map((buffer, bank) => ({ binding: 7 + bank, resource: { buffer } })),
               { binding: 13, resource: createNativeTextureView(frame.depth) },
               { binding: 14, resource: { buffer: state.parameters } },
-              { binding: 15, resource: { buffer: frame.layers } },
+              ...(needsLayers ? [{ binding: 15, resource: { buffer: frame.layers } }] : []),
               ...(temporal ? [{ binding: 16, resource: { buffer: frame.temporal!.viewBuffer } }] : [])
             ];
             pass.setBindGroup(0, this.groups.create(device, { layout: compiled.layouts[0]!, entries }));
@@ -345,6 +415,23 @@ export class NativeTransparency {
       );
       return buffer;
     };
+    const makeStorage = (label: string, size: number, usage: GPUBufferUsageFlags): GPUBuffer => {
+      const buffer = device.createBuffer({ label, size, usage });
+      buffers.push(buffer);
+      handles.push(
+        this.graphics.resource_accounting.created(
+          {
+            kind: "buffer",
+            category: "transient",
+            owner: "NativeTransparency",
+            bytes: buffer.size,
+            label: buffer.label
+          },
+          buffer
+        )
+      );
+      return buffer;
+    };
     const geometry = frame.geometry;
 
     try {
@@ -356,6 +443,17 @@ export class NativeTransparency {
         view: make(view),
         parameters: make(new Float32Array(4)),
         shadingView: make(new Uint32Array(4)),
+        clearParams: make(new Uint32Array(4)),
+        clearState: makeStorage(
+          "Transparency/clear state",
+          16,
+          GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+        ),
+        clearIndirect: makeStorage(
+          "Transparency/clear indirect args",
+          16,
+          GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT
+        ),
         routes: frame.publication.transparentRoutes.flatMap((_route, bin) =>
           [0, 1].map((side) => make(new Uint32Array([bin, bin * 2 + side, 0, 0])))
         ),
@@ -377,9 +475,16 @@ export class NativeTransparency {
     } else {
       return;
     }
-    [state.view, state.parameters, state.shadingView, ...state.routes, ...state.inputs].forEach((buffer) =>
-      buffer.destroy()
-    );
+    [
+      state.view,
+      state.parameters,
+      state.shadingView,
+      state.clearParams,
+      state.clearState,
+      state.clearIndirect,
+      ...state.routes,
+      ...state.inputs
+    ].forEach((buffer) => buffer.destroy());
     state.handles.forEach((handle) => this.graphics.resource_accounting.destroyed(handle));
     this.retired.delete(state);
   }

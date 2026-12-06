@@ -1,5 +1,5 @@
 import { FOG_TYPES_AND_SAMPLING_WGSL } from "../fog.js";
-import type { NativeMaterialProgram } from "./native_material.js";
+import { projectNativeMaterial, type NativeMaterialProgram } from "./native_material.js";
 import { nativePacketVisibilityShader } from "./native_packet_visibility.js";
 import { nativeSurfaceBindingGroups, nativeSurfaceShadingWgsl } from "./native_surface.js";
 import { NATIVE_DIFFUSE_AO_WGSL } from "../ambient_occlusion_composition.js";
@@ -82,6 +82,29 @@ export function nativeTransparencyDescriptor(
     provoking?: boolean;
   }
 ): AppearanceRenderDescriptor {
+  const isAlphaOnlyPhase = profile.layers === "insert" || profile.layers === "temporal";
+  // Project insert and temporal phases to alpha only so non-alpha VT/PBR textures,
+  // normals, tangents and feedback atomics are eliminated while keeping the exact constant ABI.
+  const projectedProgram = isAlphaOnlyPhase
+    ? projectNativeMaterial(program, program.outputs.alpha ? ["alpha"] : [])
+    : program;
+  const evalStart = projectedProgram.source.indexOf("fn native_material_evaluate(");
+  const evalBody = evalStart >= 0 ? projectedProgram.source.slice(evalStart) : projectedProgram.source;
+  const phaseUsesSamples =
+    profile.layers === "shade" ||
+    /native_material_(sample|product)_\d+\(/.test(evalBody);
+  const rotateStart = projectedProgram.source.indexOf("fn native_material_rotate(");
+  const effectiveProgram =
+    isAlphaOnlyPhase && !phaseUsesSamples && rotateStart > 0
+      ? Object.freeze({
+          ...projectedProgram,
+          virtualTextures: false,
+          source: projectedProgram.source.slice(rotateStart),
+          key: `${projectedProgram.key}/scalar-alpha`
+        })
+      : projectedProgram;
+  const phaseNeedsFeedback = !!program.virtualTextures && phaseUsesSamples;
+  const phaseMaterialLayout = phaseUsesSamples ? materialLayout : [];
   const shading = {
     compact: false,
     unlit: profile.unlit,
@@ -97,32 +120,47 @@ export function nativeTransparencyDescriptor(
   };
   // Explicit forward specialization reuses eager Sun and complete material math,
   // without compute diagnostic, screen AO/GI, SSSR or temporal side effects.
-  const shared = nativeSurfaceShadingWgsl(program, { ...shading, forward: true });
-  const layout = nativeSurfaceBindingGroups([], shading)[1]!
-    .filter((entry) => entry.binding !== 14 && entry.binding !== 20)
-    .map((entry) => ({
-      ...entry,
-      visibility: GPUShaderStage.FRAGMENT,
-      ...(entry.buffer?.type === "storage"
-        ? { buffer: { ...entry.buffer, type: "read-only-storage" as const } }
-        : {})
-    }));
-  const physicalBindings: GPUBindGroupLayoutEntry[] = profile.physical
-    ? [
-        ...[14, 18, 19].map((binding) => ({
-          binding,
-          visibility: 2,
-          texture: {
-            sampleType: "float" as const,
-            viewDimension: "2d" as const
-          }
-        })),
-        { binding: 20, visibility: 2, sampler: { type: "filtering" } },
-        ...(profile.unlit ? [{ binding: 12, visibility: 2, buffer: { type: "uniform" as const } }] : [])
-      ]
-    : [];
+  const shared =
+    profile.layers === "shade"
+      ? nativeSurfaceShadingWgsl(effectiveProgram, { ...shading, forward: true })
+      : { lighting: "", material: "" };
+  const layout =
+    profile.layers === "shade"
+      ? nativeSurfaceBindingGroups([], shading)[1]!
+          .filter((entry) => entry.binding !== 14 && entry.binding !== 20)
+          .map((entry) => ({
+            ...entry,
+            visibility: GPUShaderStage.FRAGMENT,
+            ...(entry.buffer?.type === "storage"
+              ? { buffer: { ...entry.buffer, type: "read-only-storage" as const } }
+              : {})
+          }))
+      : [];
+  const physicalBindings: GPUBindGroupLayoutEntry[] =
+    profile.layers === "shade" && profile.physical
+      ? [
+          {
+            binding: 14,
+            visibility: 2,
+            texture: {
+              sampleType: "float" as const,
+              viewDimension: "2d" as const
+            }
+          },
+          {
+            binding: 19,
+            visibility: 2,
+            texture: {
+              sampleType: "float" as const,
+              viewDimension: "3d" as const
+            }
+          },
+          { binding: 20, visibility: 2, sampler: { type: "filtering" } },
+          ...(profile.unlit ? [{ binding: 12, visibility: 2, buffer: { type: "uniform" as const } }] : [])
+        ]
+      : [];
   const fogBindings: GPUBindGroupLayoutEntry[] =
-    profile.physical && profile.fog
+    profile.layers === "shade" && profile.physical && profile.fog
       ? [
           { binding: 23, visibility: 2, buffer: { type: "uniform" as const } },
           { binding: 24, visibility: 2, texture: { sampleType: "float" as const, viewDimension: "3d" as const } },
@@ -130,10 +168,12 @@ export function nativeTransparencyDescriptor(
         ]
       : [];
   const scalar = (name: string, fallback: string): string =>
-    program.outputs[name] ? `values[${program.outputs[name]![0]}u]` : fallback;
-  const shader = nativePacketVisibilityShader(program, materialLayout, 4, profile.provoking ?? true, {
+    effectiveProgram.outputs[name] ? `values[${effectiveProgram.outputs[name]![0]}u]` : fallback;
+  const shader = nativePacketVisibilityShader(effectiveProgram, phaseMaterialLayout, 4, profile.provoking ?? true, {
     lit: profile.layers === "shade" && !profile.unlit,
-    feedback: !!program.virtualTextures,
+    feedback: phaseNeedsFeedback,
+    voidOutput: profile.layers === "insert",
+    needsWorldPosition: profile.layers !== "insert",
     lightingLayout: [
       ...layout,
       ...physicalBindings,
@@ -144,16 +184,15 @@ export function nativeTransparencyDescriptor(
       { binding: 14, visibility: 2, buffer: { type: "uniform", minBindingSize: 16 } },
       ...(profile.layers === "temporal"
         ? [{ binding: 16, visibility: 2, buffer: { type: "uniform" as const } }]
-        : []),
-      ...[
-        {
-          binding: 15,
-          visibility: 2,
-          buffer: {
-            type: profile.layers === "insert" ? ("storage" as const) : ("read-only-storage" as const)
-          }
-        }
-      ]
+        : [
+            {
+              binding: 15,
+              visibility: 2,
+              buffer: {
+                type: profile.layers === "insert" ? ("storage" as const) : ("read-only-storage" as const)
+              }
+            }
+          ])
     ],
     declarations: /* wgsl */ `
 struct NativeForwardSettings { camera_position_exposure: vec4f, view_matrix: mat4x4f }
@@ -161,59 +200,73 @@ var<private> settings: NativeForwardSettings;
 @group(0) @binding(13) var opaque_depth: texture_depth_2d;
 @group(0) @binding(14) var<uniform> forward_parameters: vec4f; // P, km/world, frame, diagnostic
 ${
-  profile.physical && profile.layers !== "insert"
+  profile.physical && profile.layers === "shade"
     ? `
 ${profile.unlit ? ATMOSPHERE_RUNTIME_WGSL + "@group(1) @binding(12) var<uniform> native_physical_sun: PhysicalEnvironmentParameters;" : ""}
 ${profile.unlit ? "@group(1) @binding(14) var air_transmittance: texture_2d<f32>;" : ""}
-@group(1) @binding(19) var air_multi_scat: texture_2d<f32>;
+@group(1) @binding(19) var air_aerial_perspective: texture_3d<f32>;
 ${profile.unlit ? "@group(1) @binding(20) var air_sampler: sampler;" : ""}
 `
     : ""
 }
-${profile.layers === "insert" ? "" : shared.lighting}
+${profile.layers === "shade" ? shared.lighting : ""}
 ${
-  profile.physical && profile.fog && profile.layers !== "insert"
+  profile.physical && profile.fog && profile.layers === "shade"
     ? `${FOG_TYPES_AND_SAMPLING_WGSL}
 @group(1) @binding(23) var<uniform> fog_params: FogParameters;
 @group(1) @binding(24) var fog_integrated: texture_3d<f32>;
 @group(1) @binding(25) var fog_sky_irradiance: texture_2d<f32>;`
     : ""
 }
-${profile.layers === "insert" ? "" : NATIVE_DIFFUSE_AO_WGSL}
-${OPTICAL_TRANSPORT_WGSL}
-${program.virtualTextures ? VIRTUAL_TEXTURE_FRAGMENT_FEEDBACK_WGSL : ""}
-${NATIVE_OIT_WEIGHT_WGSL}
+${profile.layers === "shade" ? NATIVE_DIFFUSE_AO_WGSL : ""}
+${profile.layers === "shade" ? OPTICAL_TRANSPORT_WGSL : ""}
+${phaseNeedsFeedback ? VIRTUAL_TEXTURE_FRAGMENT_FEEDBACK_WGSL : ""}
+${profile.layers === "shade" ? NATIVE_OIT_WEIGHT_WGSL : ""}
 ${
-  NATIVE_LAYERED_OIT_WGSL +
-  (profile.layers === "insert"
-    ? "@group(0) @binding(15) var<storage, read_write> oit_layers: array<atomic<u32>>;"
-    : "@group(0) @binding(15) var<storage, read> oit_layers: array<u32>;")
+  profile.layers === "temporal"
+    ? ""
+    : NATIVE_LAYERED_OIT_WGSL +
+      (profile.layers === "insert"
+        ? "@group(0) @binding(15) var<storage, read_write> oit_layers: array<atomic<u32>>;"
+        : "@group(0) @binding(15) var<storage, read> oit_layers: array<u32>;")
 }
-fn native_safe_normal(value: vec3f, fallback: vec3f) -> vec3f {
+${
+  profile.layers === "shade"
+    ? `fn native_safe_normal(value: vec3f, fallback: vec3f) -> vec3f {
   let squared = dot(value, value);
-  if squared > 1e-20 { return value * inverseSqrt(squared); }
+  if (squared > 1e-20) { return value * inverseSqrt(squared); }
   return fallback;
+}`
+    : ""
 }
 ${profile.layers === "temporal" ? NATIVE_TEMPORAL_SEED_VIEW_WGSL + "\n@group(0) @binding(16) var<uniform> temporal_view: NativeTemporalSeedView;" : ""}
-${profile.layers !== "shade" ? "alias NativeOitOutput = vec4f;" : `struct NativeOitOutput { @location(0) accumulation: vec4f, @location(1) reveal: f32, @location(2) near_color: vec4f }`}
+${profile.layers === "temporal" ? "alias NativeOitOutput = vec4f;" : profile.layers === "shade" ? "struct NativeOitOutput { @location(0) accumulation: vec4f, @location(1) reveal: f32, @location(2) near_color: vec4f }" : ""}
 `,
     body: /* wgsl */ `
   // All C/X/Y derivatives above precede discard. Reject occluded fragments
-  // before evaluating material/VT, since writable feedback disables early-Z.
+  // before evaluating material/VT when writable storage or separate depth disables hardware early-Z.
   let pixel = vec2u(fragment.position.xy);
-  if fragment.position.z <= textureLoad(opaque_depth, vec2i(pixel), 0) { discard; }
   ${
-    program.virtualTextures
+    profile.layers === "shade" && !phaseNeedsFeedback
+      ? ""
+      : "if (fragment.position.z <= textureLoad(opaque_depth, vec2i(pixel), 0)) { discard; }"
+  }
+  ${
+    phaseNeedsFeedback
       ? `let vt_frame = u32(forward_parameters.z);
   native_vt_feedback_active = ((pixel.x ^ vt_frame) & 1u) == 0u && ((pixel.y ^ (vt_frame >> 1u)) & 1u) == 0u;
   ${program.virtualTextureScreenPriority ? "native_vt_important = all(abs(vec2f(pixel) + vec2f(0.5) - vec2f(textureDimensions(opaque_depth)) * 0.5) < vec2f(textureDimensions(opaque_depth)) * 0.25);" : ""}`
       : ""
   }
-  settings.camera_position_exposure = vec4f(view.camera_position.xyz, forward_parameters.x);
-  settings.view_matrix = view.view_matrix;
+  ${
+    profile.layers === "shade"
+      ? `settings.camera_position_exposure = vec4f(view.camera_position.xyz, forward_parameters.x);
+  settings.view_matrix = view.view_matrix;`
+      : ""
+  }
   let values = native_material_evaluate(entry.constant_base, inputs);
   let alpha = clamp(${scalar("alpha", "1.0")}, 0.0, 1.0);
-  if alpha == 0.0 { discard; }
+  if (alpha == 0.0) { discard; }
 ${
   profile.layers === "temporal"
     ? `
@@ -236,11 +289,10 @@ ${
     var layer = native_oit_pack(fragment.position.z, alpha);
     for (var i = 0u; i < NATIVE_OIT_LAYERS; i++) {
       let original = atomicMin(&oit_layers[offset + i], layer);
-      if original == 0xffffffffu || original == layer { break; }
+      if (original == 0xffffffffu || original == layer) { break; }
       layer = max(layer, original);
     }
   }
-  return vec4f(0.0);
 `
       : `
   let position = fragment.world_position.xyz;
@@ -254,7 +306,7 @@ ${
   var sun_visibility = 1.0;
   ${
     profile.physical
-      ? `if (fragment.flags & 4u) != 0u {
+      ? `if (native_physical_sun.solar_disabled == 0u && vsm_constants.depth_range.w != 0.0 && (fragment.flags & 4u) != 0u) {
     var incident: GpuPrimitiveTypeTable;
     incident.direction = normalize(native_physical_sun.sun_direction_world);
     incident.color = vec3f(1.0);
@@ -274,13 +326,12 @@ ${shared.material}
     let cam_pos = view.camera_position.xyz;
     let delta_world = position - cam_pos;
     let ray_dist = length(delta_world);
-    let ray_dir = delta_world / max(ray_dist, 1e-5);
-    var air_start_m = 0.0;
+    let screen_uv = fragment.position.xy / max(vec2f(textureDimensions(opaque_depth)), vec2f(1.0));
+    let linear_depth = max(-(view.view_matrix * vec4f(position, 1.0)).z, 0.0);
     ${
       profile.fog
         ? `if (fog_is_enabled(fog_params)) {
-      let screen_uv = fragment.position.xy / max(vec2f(textureDimensions(opaque_depth)), vec2f(1.0));
-      let linear_depth = max(-(view.view_matrix * vec4f(position, 1.0)).z, 0.0);
+      let ray_dir = delta_world / max(ray_dist, 1e-5);
       let fog_opt = fog_evaluate_unified(
         screen_uv,
         cam_pos,
@@ -297,22 +348,21 @@ ${shared.material}
       );
       seg_inscatter = fog_opt.inscattering;
       seg_trans = fog_opt.transmittance;
-      if (fog_is_froxel_enabled(fog_params)) {
-        air_start_m = fog_froxel_far_ray_distance(ray_dir, fog_params);
-      }
     }`
         : ""
     }
     if (native_physical_sun.aerial_disabled == 0u &&
-      (native_physical_sun.diagnostic_mode == 0u || native_physical_sun.diagnostic_mode == 5u) &&
-      ray_dist > air_start_m + 1e-3) {
-      let air_origin = cam_pos + ray_dir * air_start_m;
-      let transport = atmosphere_segment_transport(
-        atmosphere_world_to_planet_radius(air_origin, native_physical_sun.world_to_unit, native_physical_sun.bottom_radius),
+      (native_physical_sun.diagnostic_mode == 0u || native_physical_sun.diagnostic_mode == 5u)) {
+      let cos_view_ap = max(linear_depth / max(ray_dist, 1e-4), 0.1);
+      let aerial_start_km = native_physical_sun.aerial_start_distance_km / cos_view_ap;
+      let transport = atmosphere_aerial_lookup_offset(
+        screen_uv,
+        atmosphere_world_to_planet_radius(cam_pos, native_physical_sun.world_to_unit, native_physical_sun.bottom_radius),
         atmosphere_world_to_planet_radius(position, native_physical_sun.world_to_unit, native_physical_sun.bottom_radius),
+        aerial_start_km,
         native_physical_sun,
         air_transmittance,
-        air_multi_scat,
+        air_aerial_perspective,
         air_sampler
       );
       seg_inscatter += seg_trans * transport.inscattering * native_physical_sun.sky_luminance_scale;
@@ -345,10 +395,9 @@ ${shared.material}
   });
   return {
     source:
-      shader.source.replace(
-        "-> NativeOitOutput {",
-        profile.layers !== "shade" ? "-> @location(0) NativeOitOutput {" : "-> NativeOitOutput {"
-      ) +
+      (profile.layers === "temporal"
+        ? shader.source.replace("-> NativeOitOutput {", "-> @location(0) NativeOitOutput {")
+        : shader.source) +
       `
 struct NativeForwardReceiver { flags: u32, world_plane: vec4f, }
 `,
@@ -360,7 +409,7 @@ struct NativeForwardReceiver { flags: u32, world_plane: vec4f, }
       profile.layers === "temporal"
         ? [{ format: "rgba32float" }]
         : profile.layers === "insert"
-          ? [{ format: "rgba16float", writeMask: 0 }]
+          ? []
           : NATIVE_LAYERED_OIT_TARGETS
   };
 }

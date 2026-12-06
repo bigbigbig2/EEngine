@@ -17,6 +17,8 @@ export interface NativePacketForwardFragment {
   readonly lightingLayout: readonly GPUBindGroupLayoutEntry[];
   readonly geometryLayout: readonly GPUBindGroupLayoutEntry[];
   readonly feedback: boolean;
+  readonly voidOutput?: boolean;
+  readonly needsWorldPosition?: boolean;
 }
 export interface NativePacketVisibilityShader {
   readonly source: string;
@@ -54,7 +56,12 @@ export function nativePacketVisibilityShader(
   }
   const dependencies = new Set(
     program?.inputs
-      .filter((input) => input.domain !== "dynamic" && input.domain !== "nonlocal")
+      .filter(
+        (input, slot) =>
+          (forward === undefined || (program.inputPointCounts[slot] ?? 1) > 0) &&
+          input.domain !== "dynamic" &&
+          input.domain !== "nonlocal"
+      )
       .map((input) => input.name)
   );
   const needsNormal =
@@ -64,7 +71,7 @@ export function nativePacketVisibilityShader(
     );
   const needsTangent = !!forward?.lit || dependencies.has("tangent") || dependencies.has("worldTangent");
   const needsPosition =
-    !!forward ||
+    (forward !== undefined && forward.needsWorldPosition !== false) ||
     needsNormal ||
     ["position", "worldPosition", "viewPosition"].some((name) => dependencies.has(name));
   const fields: string[] = [];
@@ -126,6 +133,10 @@ export function nativePacketVisibilityShader(
   const inputs =
     program?.inputs
       .map((input, slot) => {
+        const pointCount = forward === undefined ? 3 : (program.inputPointCounts[slot] ?? 1);
+        if (pointCount === 0) {
+          return "";
+        }
         const uniform = input.domain === "dynamic" || input.domain === "nonlocal";
         const uniformValue = program.instanceInputs
           ? `vec4f(${Array.from({ length: 4 }, (_, channel) => `native_material_constant(entry.constant_base, ${program.constants.length + 2 + slot * 4 + channel}u)`).join(", ")})`
@@ -134,11 +145,16 @@ export function nativePacketVisibilityShader(
         if (expression === undefined) {
           throw new RangeError(`Native coverage input '${input.name}' requires a geometry semantic`);
         }
+        if (pointCount === 1) {
+          return `let input_${slot} = ${expression};
+    inputs.center[${slot}u] = input_${slot};`;
+        }
         return `let input_${slot} = ${expression};
     inputs.center[${slot}u] = input_${slot};
     inputs.x[${slot}u] = input_${slot}${uniform ? "" : ` + dpdx(input_${slot})`};
     inputs.y[${slot}u] = input_${slot}${uniform ? "" : ` + dpdy(input_${slot})`};`;
       })
+      .filter((line) => line.length > 0)
       .join("\n") ?? "";
   const source = /* wgsl */ `
 ${provoking ? "" : "enable primitive_index;"}
@@ -251,7 +267,7 @@ ${
     : ""
 }
 @fragment
-fn native_visibility_fragment(fragment: NativeVisibilityVertex${provoking ? "" : ", @builtin(primitive_index) primitive_index: u32"}) -> ${forward ? "NativeOitOutput" : "@location(0) vec2u"} {
+fn native_visibility_fragment(fragment: NativeVisibilityVertex${provoking ? "" : ", @builtin(primitive_index) primitive_index: u32"})${forward?.voidOutput ? "" : ` -> ${forward ? "NativeOitOutput" : "@location(0) vec2u"}`} {
   ${program === null ? "" : "let entry = native_directory[fragment.material];"}
   ${
     needsNormal

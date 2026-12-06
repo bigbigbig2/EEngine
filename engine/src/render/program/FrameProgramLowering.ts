@@ -2231,8 +2231,7 @@ function compileSceneGraph(
     for (const optical of [
       physicalEnvironmentSun,
       atmosphereEnvironment,
-      opticalSkyView,
-      opticalMultiScat,
+      opticalAerial,
       opticalSkyIrradiance,
       fogParamsResource
     ]) {
@@ -2303,18 +2302,16 @@ function compileSceneGraph(
           return value.gpu_texture ?? value;
         };
         const entries = nativeLightingEntries(frame, resources, { includeAo: false }).filter(
-          (entry) => ![11, 14, 20].includes(entry.binding)
+          (entry) => ![11, 14, 20, 29, 30].includes(entry.binding)
         );
+        if (request.hasLit) {
+          entries.push(...owners.surface.ltcGgxLutHardwareEntries);
+        }
         if (frame.environment) {
           const sampler = owners.transparency.airSampler;
           entries.push(
             { binding: 14, resource: frame.environment.luts.views.transmittance },
-            {
-              binding: 18,
-              resource:
-                frame.environment.atmosphereView?.skyView ?? frame.environment.luts.views.worldSkyView
-            },
-            { binding: 19, resource: frame.environment.luts.views.multiScattering },
+            { binding: 19, resource: frame.environment.atmosphereView!.aerialPerspective },
             { binding: 20, resource: sampler }
           );
           if (!request.hasLit) {
@@ -2414,8 +2411,7 @@ function compileSceneGraph(
       vsmContentVersion,
       physicalEnvironmentSun,
       atmosphereEnvironment,
-      opticalSkyView,
-      opticalMultiScat,
+      opticalAerial,
       opticalSkyIrradiance,
       virtualMetadata,
       ...(virtualBanks ?? []),

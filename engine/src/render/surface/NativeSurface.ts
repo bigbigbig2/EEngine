@@ -51,7 +51,10 @@ import {
 import {
   createLtcGgxLutData,
   LTC_GGX_LUT_BYTES,
-  NATIVE_LTC_LUT_BINDING
+  LTC_GGX_TEX_DIM,
+  LTC_GGX_TEX_LAYERS,
+  NATIVE_LTC_LUT_BINDING,
+  NATIVE_LTC_LUT_SAMPLER_BINDING
 } from "../../shaders/ltc_ggx.js";
 import { NATIVE_LOCAL_VSM_SAMPLER_BINDING } from "../../shaders/vsm/vsm_local_sampling.js";
 import { GI_SCREEN_PROBE_GEOMETRY_BYTES } from "../../shaders/gi/gi_screen_probe.js";
@@ -283,6 +286,8 @@ export class NativeSurface {
   private neutralGiOctEntries: readonly GPUBindGroupEntry[] | null = null;
   private ltcGgxLutBuffer: GPUBuffer | null = null;
   private ltcGgxLutEntry: GPUBindGroupEntry | null = null;
+  private ltcGgxLutTexture: GPUTexture | null = null;
+  private ltcGgxLutHardwareBindEntries: readonly GPUBindGroupEntry[] | null = null;
   private localVsmCompareEntry: GPUBindGroupEntry | null = null;
   private neutralBuffers: readonly GPUBuffer[] = [];
   private neutralTextures: readonly GPUTexture[] = [];
@@ -529,6 +534,49 @@ export class NativeSurface {
     this.ltcGgxLutBuffer = lutBuf;
     this.ltcGgxLutEntry = { binding: NATIVE_LTC_LUT_BINDING, resource: { buffer: lutBuf } };
     return this.ltcGgxLutEntry;
+  }
+
+  /** Immutable 16 KiB hardware-filtered `rgba16float` 2D-array LTC GGX LUT + linear clamp sampler (bindings 29 & 30). */
+  get ltcGgxLutHardwareEntries(): readonly GPUBindGroupEntry[] {
+    if (this.destroyed) {
+      throw new Error("NativeSurface cannot allocate hardware LTC LUT after teardown");
+    }
+    if (this.ltcGgxLutHardwareBindEntries !== null) {
+      return this.ltcGgxLutHardwareBindEntries;
+    }
+    const lutTex = this.device.createTexture({
+      label: "NativeSurface/LTC GGX LUT 2d-array",
+      size: [LTC_GGX_TEX_DIM, LTC_GGX_TEX_DIM, LTC_GGX_TEX_LAYERS],
+      format: "rgba16float",
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
+    });
+    this.device.queue.writeTexture(
+      { texture: lutTex },
+      createLtcGgxLutData(),
+      { bytesPerRow: LTC_GGX_TEX_DIM * 8, rowsPerImage: LTC_GGX_TEX_DIM },
+      [LTC_GGX_TEX_DIM, LTC_GGX_TEX_DIM, LTC_GGX_TEX_LAYERS]
+    );
+    const sampler = this.device.createSampler({
+      label: "NativeSurface/LTC GGX LUT sampler",
+      minFilter: "linear",
+      magFilter: "linear",
+      addressModeU: "clamp-to-edge",
+      addressModeV: "clamp-to-edge"
+    });
+    this.track(lutTex, "texture", LTC_GGX_LUT_BYTES);
+    this.ltcGgxLutTexture = lutTex;
+    this.ltcGgxLutHardwareBindEntries = [
+      {
+        binding: NATIVE_LTC_LUT_BINDING,
+        resource: lutTex.createView({
+          dimension: "2d-array",
+          baseArrayLayer: 0,
+          arrayLayerCount: LTC_GGX_TEX_LAYERS
+        })
+      },
+      { binding: NATIVE_LTC_LUT_SAMPLER_BINDING, resource: sampler }
+    ];
+    return this.ltcGgxLutHardwareBindEntries;
   }
 
   /** Hardware Reverse-Z `greater-equal` linear comparison sampler for Local VSM PCF/PCSS (binding 31). */
@@ -2043,6 +2091,11 @@ export class NativeSurface {
         this.ltcGgxLutBuffer = null;
       }
       this.ltcGgxLutEntry = null;
+      if (this.ltcGgxLutTexture !== null) {
+        this.releaseResource(this.ltcGgxLutTexture);
+        this.ltcGgxLutTexture = null;
+      }
+      this.ltcGgxLutHardwareBindEntries = null;
       this.localVsmCompareEntry = null;
     };
     void this.lastCompletion.then(releaseNeutral, releaseNeutral);

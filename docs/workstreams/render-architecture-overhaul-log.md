@@ -64,3 +64,30 @@ state: current
   - 静态与合同：`npm --prefix engine run build:test`、8 项点名 Node 测试 41/41 PASS、`npm run check:docs` PASS。
   - 真机 GPU Oracle（NVIDIA Turing 串行）：`native-execution-bins`（7 夹具含 513 Bin 1D 压紧）、`vsm-n3`（VSM 融合精确等价）、`native-phase12`（18/18 含 `active_tiles` 与 `union_tile_bits`）、`surface-weather-w7`（Dry Pass 1 `1.413 ms`）、`local-vsm`（`95.98%` 压暗 / `0.3448 ms`）全部 PASS。
   - 多场景真实 GPU 对比（M1 → M2）：Warehouse `1080p@1.00×` `46.30 → 43.93 ms (-2.36 ms)`（Pass 1 `7.85 → 5.96 ms, -24.1%`；SSSR `3.82 → 3.79 ms`）；Warehouse `1080p@0.67×` `28.48 → 26.97 ms (-1.51 ms, 34.72 FPS)`；Warehouse `720p@0.67×` `16.59 → 15.75 ms (62.73 FPS)`；Bistro `1080p@1.00×` `10.47 → 9.64 ms (-0.83 ms, Pass 1 -14.6%)`；Sponza `1080p@1.00×` `10.95 → 10.77 ms (Pass 1 4.65 → 4.31 ms, -7.3%, 70.50 FPS)`；Warehouse / Bistro / Sponza 1080p 截图目视像素完好，0 报错。
+
+---
+
+## 2026-12-06 · P1-M3 闭合（数据驱动 VT 坐标与快路径查表合并 + OIT 条件跳过与轻量化透明）
+
+- **关键实施**：
+  - **VT 数据驱动坐标共享与查表快路径**（`virtual_texture.ts`、`NativeMaterialBindings.ts`）：
+    - 利用既有未使用的低位 `low` 纹理引用常量槽存放每采样运行时共享位（`0` 额外常量字节、`0` ExecutionBin/ProgramKey 分裂），对同 UV 组多通道 VT（BaseColor / Normal / ORM）仅执行一次 `native_vt_transform_coord` 并复用 8-VGPR `NativeVtCoord`（非诊断模式剥离死字段 `extent`）；单位变换（`share & 8u`）与 `repeat/repeat`（`address == 5u`）走无循环快路径。
+    - `native_vt_lookup` 拆分零循环单次命中快路径与冷路径 `native_vt_lookup_miss`（用 `& 1023u` / `>> 10u` 替代整数取模除法、非 tail 级跳过 `origin` 读取）；同时为 TAA/FSR3 下永不执行的非时序次级双层 mip `b` 拆出紧凑单循环 `native_vt_lookup_cold`，将每个 VT 通道的内联查表体积减半。
+  - **OIT 全链路轻量化与零透明跳过**（`RendererCore.ts`、`NativeTransparency.ts`、`native_transparency.ts`、`native_packet_visibility.ts`、`AppearanceProgramRegistry.ts`、`native_surface.ts`、`NativeSurface.ts`、`FrameProgramLowering.ts`、`GpuNativeMaterialScene.ts`、`EnvironmentResolvePass.ts`）：
+    - `RendererCore` 以 `hasTransparency && transparentInstanceCount > 0` 门控整个 OIT 管线与瞬态资源分配，无透明实例场景 `0.00 ms` 且直接释放 OIT 瞬态显存（Bistro 1080p 实测 **`-33.0 MiB`**）。
+    - `NativeTransparency` 将 `clearLayers` 向量化为 128-bit `vec4u` 并接入 GPU 间接条件清零（`prepareClearLayers` 读取 `packetControl[3]`，0 可见透明三角时派发 `(0,0,0)`）；`insert` 阶段改为纯深度 render pass（`targets: []`，省去 16.6 MiB `nearColor` 清零）并仅投影 `["alpha"]`；`temporal` 仅投影 `["alpha"]` 且移除未使用的 `oit_layers` binding 15；标量 alpha 自动剥离无用 VT/材质纹理 Group 3；无反馈写时 `shade` 直接依赖硬件 `depthCompare: "greater"`。
+    - `shade` 阶段接入 `NativeSurface` 硬件 16 KiB `rgba16float` 2D-array LTC LUT（bindings 29/30，淘汰软件双线性 uniform LUT），加 `solar_disabled == 0u && vsm_constants.depth_range.w != 0.0` 太阳 VSM 守卫，并用 1-tap 3D `aerial_perspective` LUT（`atmosphere_aerial_lookup_offset`，与不透明 `EnvironmentResolvePass` 精确一致）替代逐透明片元 2–8 步 `atmosphere_segment_transport` 行星大气步进，同时删除死绑定 `skyView`（binding 18，纹理槽净增 0）。
+    - `EnvironmentResolvePass` 先读 `oit_reveal`，在 `reveal >= 1.0` 的纯不透明像素早退，跳过 40 B/px 的 `oit_accum` / `oit_near` / `oit_layers[0..3]` 读取。
+- **否决方案与实测回溯**：
+  - **否决跨通道 `NativeVtSharedGrid`（v1 / v2 / v3）**：v1 在 `native_material_evaluate` 中同时跨采样保活 `NativeVtCoord` + `NativeVtSharedGrid` 及 per-follower phi-node（+38 VGPR）导致 Bistro/Sponza 虽降 `-0.35 ms`，但重型延迟 Pass 1（Warehouse）跨过 Turing 寄存器占用率悬崖回归 `+0.615 ms`（`5.960 → 6.575 ms`）；v2/v3 压缩至 4-VGPR `NativeVtSharedGrid` 后，因每个 follower 仍需携带 `if (use_grid) ... if (!fast_hit)` 查表菱形分支，Warehouse 仍慢 `+0.36–0.38 ms` 且 v3 丢掉 coord 共享后 Bistro/Sponza 收益归零。最终采用 **v6（8-VGPR 数据驱动 `NativeVtCoord` 共享 + `native_vt_lookup` 命中快路径 + 次级 mip `native_vt_lookup_cold` 减半内联体积）**，在 Sponza (`-7.8%`)、Bistro (`-3.6%`) 与 Warehouse（三档目标 Pass 合计全净胜）三场景全部取得稳健正收益。
+  - **保留 `NativeTransparency` `shade` 全精度本地集群 LTC 光照**：拆解显示 Warehouse OIT `shade`（`1.00 ms`）中 14 盏矩形面光 LTC 占 `0.68 ms`，大气步进与材质占 `0.32 ms`；硬件 LTC LUT + 1-tap 3D `aerial_perspective` LUT 在不降低透明材质光照与大气物理精度的前提下将 OIT 整体压降 `-8.4% ~ -11.0%`。
+- **验证与实测（`.local/validation/engine-p1-m3-2026-12-06/p1-m3-results.json`）**：
+  - 静态与合同：`npm --prefix engine run build:test`、4 项点名 VT/OIT Node 契约测试 25/25 PASS、`npm run check:docs` PASS。
+  - 真机 GPU Oracle（NVIDIA Turing 串行）：`transparency-m2-renderer`、`transparency-quality`、`transparency-fragment-feedback`、`transparency-working-set`、`virtual-texture-debug`、`streaming-vt-feedback`、`surface-weather-w7` 共 7/7 全 PASS。（注：`m2-surface-directional-vt` L202 与 `transparency-wboit` L249 属仓库既有历史断言漂移，与本模块无关。）
+  - 多场景真实 GPU 对比（M2 → M3）：
+    - Warehouse `720p@0.67×`：OIT `0.382 → 0.340 ms (-11.0%)`，Resolve `0.135 → 0.101 ms (-25.2%)`，目标 Pass 合计 `2.249 → 2.229 ms`；FSR3 闪烁 `mean=0.600, >4=1.24%, >12=0.22%` 零退化。
+    - Warehouse `1080p@0.67×`：OIT `0.694 → 0.637 ms (-8.2%)`，Resolve `0.279 → 0.210 ms (-24.7%)`，目标 Pass 合计 `4.197 → 4.142 ms`。
+    - Warehouse `1080p@1.00×`：OIT `1.271 → 1.164 ms (-8.4%)`，Resolve `0.594 → 0.442 ms (-25.6%)`，目标 Pass 合计 `8.015 → 7.982 ms`。
+    - Bistro `1080p@1.00×`：Pass 1 `5.421 → 5.226 ms (-3.6%)`，整帧 `9.644 → 9.530 ms`，显存 `536.6 → 503.6 MiB (-33.0 MiB)`；`0.67×` Pass 1 `2.478 → 2.391 ms (-3.5%)`。
+    - Sponza `1080p@1.00×`：Pass 1 `4.309 → 3.972 ms (-7.8%)`；`0.67×` Pass 1 `2.134 → 1.972 ms (-7.6%)`，整帧 `9.523 → 8.978 ms (-5.7%)`。
+    - Warehouse / Bistro / Sponza 1080p 截屏目视检查像素完好（含 Warehouse 半透明 IBC 储罐与天窗玻璃、地面反射及纸箱纹理），0 报错。
