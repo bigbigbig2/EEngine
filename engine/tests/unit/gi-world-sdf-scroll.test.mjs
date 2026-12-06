@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { giWorldSdfCompactRequests, giWorldSdfPageCoord, giWorldSdfRingSlot, giWorldSdfScrollRequests } from "../../.test-dist/render/gi/GiWorldSdf.js";
+import { giWorldSdfCompactRequests, giWorldSdfPageCoord, giWorldSdfRingSlot, giWorldSdfScrollRequests, giWorldSdfStableOrigin } from "../../.test-dist/render/gi/GiWorldSdf.js";
 
 // G1 step 2 (world SDF composition): pure CPU ring/page-coordinate logic, no GPU involved.
 
@@ -65,4 +65,20 @@ test("a reversal drops stale fine pages rather than overwriting the same slots a
   const pending = [current, ...returning, coarse, ...outbound];
   giWorldSdfCompactRequests(pending, [origin, origin], dim, new Uint8Array(2 * dim ** 3));
   assert.deepEqual(pending, [current, ...returning.filter((request) => request !== current), coarse]);
+});
+
+test("giWorldSdfStableOrigin: Schmitt hysteresis prevents boundary chatter during small camera orbits", () => {
+  // Cold start uses exact page coord.
+  const start = giWorldSdfStableOrigin(null, [0.35, 0.35, 0.35], 0);
+  assert.deepEqual(start, [0, 0, 0]);
+  // Moving 1.5m (< (2 + 0.5) * 0.7 = 1.75m from cell center 0.35m) holds origin steady.
+  assert.deepEqual(giWorldSdfStableOrigin(start, [1.9, 0.35, 0.35], 0), [0, 0, 0]);
+  assert.deepEqual(giWorldSdfStableOrigin(start, [-1.2, 0.35, 0.35], 0), [0, 0, 0]);
+  // Moving beyond 1.75m from center (0.35 + 1.8 = 2.15m -> page 3) advances cleanly.
+  assert.deepEqual(giWorldSdfStableOrigin(start, [2.15, 0.35, 0.35], 0), [3, 0, 0]);
+  // Coarse (2.8m span, hysteresis=1 -> threshold 4.2m from center 1.4m): holds at 5.2m, scrolls at 5.7m.
+  const c0 = giWorldSdfStableOrigin(null, [1.4, 0, 0], 1);
+  assert.deepEqual(c0, [0, 0, 0]);
+  assert.deepEqual(giWorldSdfStableOrigin(c0, [5.2, 0, 0], 1), [0, 0, 0]);
+  assert.deepEqual(giWorldSdfStableOrigin(c0, [5.7, 0, 0], 1), [2, 0, 0]);
 });

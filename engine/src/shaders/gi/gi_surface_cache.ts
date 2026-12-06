@@ -59,8 +59,8 @@ export const GI_SURFACE_CACHE_D0 = 4.0;
 export const GI_SURFACE_CACHE_LIFE = 2400;
 /** Cold-start birth queue capacity; steady-state frames throttle via decayControl.pad0[31:16]. */
 export const GI_SURFACE_CACHE_N_BIRTH = 2048;
-export const GI_SURFACE_CACHE_N_BIRTH_STEADY = 128;
-export const GI_SURFACE_CACHE_N_BIRTH_STATIONARY = 32;
+export const GI_SURFACE_CACHE_N_BIRTH_STEADY = 64;
+export const GI_SURFACE_CACHE_N_BIRTH_STATIONARY = 16;
 export const GI_SURFACE_CACHE_U_CELLS = 4096;
 export const GI_SURFACE_CACHE_UPDATE_WINDOW = GI_SURFACE_CACHE_U_CELLS;
 export const GI_SURFACE_CACHE_WORKGROUP = 64;

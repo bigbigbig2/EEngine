@@ -18,6 +18,9 @@ ${GI_SCENE_MATERIAL_WGSL}
 @group(0) @binding(2) var<storage, read> coverage: array<GiSceneMaterial>;
 @group(0) @binding(3) var<storage, read_write> nextRays: array<GiSceneRay>;
 @group(0) @binding(4) var<storage, read> nextHits: array<GiSceneHit>;
+// [0..2] = indirect dispatch args (groups32, 1, 1) for wg=32 continuation passes (offset 0 B);
+// [4..6] = indirect dispatch args (maxRayId, 1, 1) for wg=1 uncached continuation query (offset 16 B).
+@group(0) @binding(5) var<storage, read_write> continuationDispatch: array<atomic<u32>>;
 fn gi_needs_coverage(hit: GiSceneHit) -> bool {
   return hit.identity.x == 1u && (hit.identity.w & ${GPU_INSTANCE_FLAGS.AlphaTested}u) != 0u;
 }
@@ -32,6 +35,8 @@ fn gi_continue_mask(@builtin(global_invocation_id) id: vec3u) {
     ray.originNear.w = hit.surface.x;
     ray.rules.x = (ray.rules.x & 15u) | ((hit.identity.y + 1u) << 4u);
     ray.rules.w = hit.geometry.z;
+    atomicMax(&continuationDispatch[0], (id.x / ${GI_MASK_CONTINUATION_WORKGROUP}u) + 1u);
+    atomicMax(&continuationDispatch[4], id.x + 1u);
   } else if gi_needs_coverage(hit) && coverage[id.x].emission.w != 2.0 {
     hits[id.x].identity.x = 2u;
   }

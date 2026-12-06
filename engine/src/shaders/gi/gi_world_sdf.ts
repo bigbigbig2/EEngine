@@ -189,7 +189,7 @@ fn gi_world_sdf_minimum_scale(matrix: array<f32, 12>) -> f32 {
  * point as outside this asset's band without shrinking a saturated 4*h ceiling by minScale
  * into a phantom solid wall. */
 fn gi_world_sdf_asset_world_distance(local: vec3f, indexBase: u32, pageBase: u32,
-  transform: GeometryQueryInstance, boundsMin: vec3f, boundsMax: vec3f) -> f32 {
+  transform: GeometryQueryInstance, minScale: f32, obbWorldDist: f32) -> f32 {
   let word = indexBase;
   let center = bitcast<vec3f>(vec3u(gi_world_sdf_index[word], gi_world_sdf_index[word + 1u], gi_world_sdf_index[word + 2u]));
   let h = bitcast<f32>(gi_world_sdf_index[word + 3u]);
@@ -252,7 +252,6 @@ fn gi_world_sdf_asset_world_distance(local: vec3f, indexBase: u32, pageBase: u32
                mix(corners[6] - corners[2], corners[7] - corners[3], f.x), f.y);
   let gObj = vec3f(gx, gy, gz);
   let gLen2 = dot(gObj, gObj);
-  let minScale = gi_world_sdf_minimum_scale(transform.objectToWorld);
   var scale = select(1.0, minScale, minScale > 0.0);
   if gLen2 > 1.0e-8 {
     let nObj = gObj * inverseSqrt(gLen2);
@@ -267,33 +266,12 @@ fn gi_world_sdf_asset_world_distance(local: vec3f, indexBase: u32, pageBase: u32
       scale = 1.0 / nWorldLen;
     }
   }
-  var worldDistance = objectDistance * scale;
-  // Exact conservative OBB lower bound for points outside [boundsMin, boundsMax]: when the
-  // instance's linear columns are orthogonal (any rigid + non-uniform/mirrored scale without
-  // shear), the mesh lies strictly inside M([boundsMin, boundsMax]), so ||M * (local - clamp)||
-  // is a guaranteed lower bound that eliminates invT's corner shrinkage (e.g. window frames)
-  // while remaining 0 inside the box (zero leakage on thin sealed walls).
-  let c0col = vec3f(transform.objectToWorld[0], transform.objectToWorld[1], transform.objectToWorld[2]);
-  let c1col = vec3f(transform.objectToWorld[4], transform.objectToWorld[5], transform.objectToWorld[6]);
-  let c2col = vec3f(transform.objectToWorld[8], transform.objectToWorld[9], transform.objectToWorld[10]);
-  let l0 = max(length(c0col), 1.0e-12);
-  let l1 = max(length(c1col), 1.0e-12);
-  let l2 = max(length(c2col), 1.0e-12);
-  let orthogonal = abs(dot(c0col, c1col)) <= 1.0e-3 * l0 * l1 &&
-                   abs(dot(c0col, c2col)) <= 1.0e-3 * l0 * l2 &&
-                   abs(dot(c1col, c2col)) <= 1.0e-3 * l1 * l2;
-  if orthogonal {
-    let clamped = clamp(local, boundsMin, boundsMax);
-    let outsideObj = local - clamped;
-    if dot(outsideObj, outsideObj) > 0.0 {
-      let obbWorldDist = length(gi_world_sdf_affine(transform.objectToWorld, outsideObj, 0.0));
-      worldDistance = max(worldDistance, obbWorldDist);
-    }
-  }
-  return worldDistance;
+  return max(objectDistance * scale, obbWorldDist);
 }
 
 var<workgroup> gi_world_sdf_candidates: array<u32, ${GI_WORLD_SDF_K_COMPOSE}>;
+var<workgroup> gi_world_sdf_cand_rows: array<vec4u, ${GI_WORLD_SDF_K_COMPOSE}>;
+var<workgroup> gi_world_sdf_cand_meta: array<vec2f, ${GI_WORLD_SDF_K_COMPOSE}>;
 var<workgroup> gi_world_sdf_candidate_count: atomic<u32>;
 var<workgroup> gi_world_sdf_overflow: atomic<u32>;
 var<workgroup> gi_world_sdf_tile_occupied: atomic<u32>;
@@ -406,57 +384,124 @@ fn gi_world_sdf_compose(@builtin(workgroup_id) tile: vec3u, @builtin(local_invoc
 
   let overflow = atomicLoad(&gi_world_sdf_overflow);
   let candidates = min(atomicLoad(&gi_world_sdf_candidate_count), ${GI_WORLD_SDF_K_COMPOSE}u);
+  // Cooperatively pre-resolve per-candidate asset directory binary searches, minScale,
+  // orthogonality, and tryMip0 once across the workgroup (eliminates 512x redundant work/tile).
+  if overflow == 0u && flat < candidates {
+    let instanceIndex = gi_world_sdf_candidates[flat];
+    let source = gi_world_sdf_instances[instanceIndex];
+    let transform = gi_world_sdf_transforms[instanceIndex];
+    let generation = eengine_instance_geometry_generation(source);
+    let row = gi_world_sdf_asset(vec3u(source.product_table_slot, generation, source.geometry_record_index));
+    let c0col = vec3f(transform.objectToWorld[0], transform.objectToWorld[1], transform.objectToWorld[2]);
+    let c1col = vec3f(transform.objectToWorld[4], transform.objectToWorld[5], transform.objectToWorld[6]);
+    let c2col = vec3f(transform.objectToWorld[8], transform.objectToWorld[9], transform.objectToWorld[10]);
+    let l0 = length(c0col);
+    let l1 = length(c1col);
+    let l2 = length(c2col);
+    let minScale = min(l0, min(l1, l2));
+    let ml0 = max(l0, 1.0e-12);
+    let ml1 = max(l1, 1.0e-12);
+    let ml2 = max(l2, 1.0e-12);
+    let orthogonal = abs(dot(c0col, c1col)) <= 1.0e-3 * ml0 * ml1 &&
+                     abs(dot(c0col, c2col)) <= 1.0e-3 * ml0 * ml2 &&
+                     abs(dot(c1col, c2col)) <= 1.0e-3 * ml1 * ml2;
+    var tryMip0 = fine;
+    if !fine && row.mip0.x != 0xffffffffu {
+      let mip0HWorld = bitcast<f32>(gi_world_sdf_index[row.mip0.x + 3u]) * minScale;
+      tryMip0 = mip0HWorld >= voxelSize * 0.45;
+    }
+    let flags = select(0u, 1u, tryMip0) | select(0u, 2u, orthogonal);
+    gi_world_sdf_cand_rows[flat] = vec4u(row.mip0, row.mip2);
+    gi_world_sdf_cand_meta[flat] = vec2f(minScale, bitcast<f32>(flags));
+  }
+  workgroupBarrier();
+
   let packedOrigin = vec3u(
     (request.slot % ${GI_WORLD_SDF_ATLAS_GRID}u) * ${GI_WORLD_SDF_TILE_PACKED_X}u,
     ((request.slot / ${GI_WORLD_SDF_ATLAS_GRID}u) % ${GI_WORLD_SDF_ATLAS_GRID}u) * ${GI_WORLD_SDF_TILE_BRIXELS}u,
     (request.slot / (${GI_WORLD_SDF_ATLAS_GRID}u * ${GI_WORLD_SDF_ATLAS_GRID}u)) * ${GI_WORLD_SDF_TILE_BRIXELS}u
   );
 
-  // Workgroup Z is halved (256, not 512, invocations/tile -- see GI_WORLD_SDF_WORKGROUP_Z's
-  // doc comment): each invocation computes both z-halves into shared memory so the workgroup
-  // can reduce proven-empty status (all 512 voxels == 255 -> write 0xffffffffu) and pack 4
-  // consecutive X voxels per r32uint texel (non-empty tiles clamp to 254 so 0xffffffffu is
-  // exclusively the proven-empty sentinel, cutting 3D atlas VRAM 4x from 48 MiB to 12 MiB).
-  for (var half = 0u; half < 2u; half++) {
-    let localZ = local.z + half * ${GI_WORLD_SDF_WORKGROUP_Z}u;
-    let localFull = vec3u(local.x, local.y, localZ);
-    let worldPosition = pageOrigin + vec3f(localFull) * voxelSize;
-    var nearest = bandWorld;
-    if overflow == 0u {
-      for (var c = 0u; c < candidates; c++) {
-        let instanceIndex = gi_world_sdf_candidates[c];
-        let source = gi_world_sdf_instances[instanceIndex];
-        let transform = gi_world_sdf_transforms[instanceIndex];
-        let generation = eengine_instance_geometry_generation(source);
-        let row = gi_world_sdf_asset(vec3u(source.product_table_slot, generation, source.geometry_record_index));
-        let local3 = gi_world_sdf_affine(transform.worldToObject, worldPosition, 1.0);
-        var worldDistance = -1.0;
-        var tryMip0 = fine;
-        if !fine && row.mip0.x != 0xffffffffu {
-          // Coarsened architectural assets already have mip 0 world spacing >= 0.2m;
-          // sample mip 0 before falling back to 4x-coarser mip 2 during coarse compose.
-          let mip0HWorld = bitcast<f32>(gi_world_sdf_index[row.mip0.x + 3u]) * gi_world_sdf_minimum_scale(transform.objectToWorld);
-          tryMip0 = mip0HWorld >= voxelSize * 0.45;
+  // Evaluate both z-halves (z and z+4) per candidate while source/transform/row stay hot in registers,
+  // using exact OBB lower-bound early-out before brick table search & 8-corner SDF sampling.
+  let worldPos0 = pageOrigin + vec3f(f32(local.x), f32(local.y), f32(local.z)) * voxelSize;
+  let zStepWorld = f32(${GI_WORLD_SDF_WORKGROUP_Z}) * voxelSize;
+  var nearest0 = bandWorld;
+  var nearest1 = bandWorld;
+  if overflow == 0u {
+    for (var c = 0u; c < candidates; c++) {
+      let row = gi_world_sdf_cand_rows[c];
+      if row.x == 0xffffffffu && row.z == 0xffffffffu { continue; }
+      let candMeta = gi_world_sdf_cand_meta[c];
+      let minScale = candMeta.x;
+      let flags = bitcast<u32>(candMeta.y);
+      let tryMip0 = (flags & 1u) != 0u;
+      let orthogonal = (flags & 2u) != 0u;
+      let instanceIndex = gi_world_sdf_candidates[c];
+      let source = gi_world_sdf_instances[instanceIndex];
+      let transform = gi_world_sdf_transforms[instanceIndex];
+      let boundsMin = source.bounds_min.xyz;
+      let boundsMax = source.bounds_max.xyz;
+      let local0 = gi_world_sdf_affine(transform.worldToObject, worldPos0, 1.0);
+      let local1 = local0 + vec3f(transform.worldToObject[8], transform.worldToObject[9], transform.worldToObject[10]) * zStepWorld;
+
+      // Half 0 (local.z)
+      {
+        var obbDist0 = 0.0;
+        var skip0 = false;
+        if orthogonal {
+          let outside0 = local0 - clamp(local0, boundsMin, boundsMax);
+          if dot(outside0, outside0) > 0.0 {
+            obbDist0 = length(gi_world_sdf_affine(transform.objectToWorld, outside0, 0.0));
+            skip0 = obbDist0 >= nearest0;
+          }
         }
-        if tryMip0 && row.mip0.x != 0xffffffffu {
-          worldDistance = gi_world_sdf_asset_world_distance(local3, row.mip0.x, row.mip0.y, transform, source.bounds_min.xyz, source.bounds_max.xyz);
+        if !skip0 {
+          var wd0 = -1.0;
+          if tryMip0 && row.x != 0xffffffffu {
+            wd0 = gi_world_sdf_asset_world_distance(local0, row.x, row.y, transform, minScale, obbDist0);
+          }
+          if wd0 < 0.0 && row.z != 0xffffffffu {
+            wd0 = gi_world_sdf_asset_world_distance(local0, row.z, row.w, transform, minScale, obbDist0);
+          }
+          if wd0 >= 0.0 {
+            nearest0 = min(nearest0, wd0);
+          }
         }
-        // Design §3.1: when mip 0 is absent (over budget) OR saturated outside mip 0's band
-        // (e.g. short axis of a non-uniformly scaled instance), fall back to mip 2 (4x band).
-        if worldDistance < 0.0 && row.mip2.x != 0xffffffffu {
-          worldDistance = gi_world_sdf_asset_world_distance(local3, row.mip2.x, row.mip2.y, transform, source.bounds_min.xyz, source.bounds_max.xyz);
+      }
+
+      // Half 1 (local.z + 4)
+      {
+        var obbDist1 = 0.0;
+        var skip1 = false;
+        if orthogonal {
+          let outside1 = local1 - clamp(local1, boundsMin, boundsMax);
+          if dot(outside1, outside1) > 0.0 {
+            obbDist1 = length(gi_world_sdf_affine(transform.objectToWorld, outside1, 0.0));
+            skip1 = obbDist1 >= nearest1;
+          }
         }
-        if worldDistance < 0.0 {
-          continue;
+        if !skip1 {
+          var wd1 = -1.0;
+          if tryMip0 && row.x != 0xffffffffu {
+            wd1 = gi_world_sdf_asset_world_distance(local1, row.x, row.y, transform, minScale, obbDist1);
+          }
+          if wd1 < 0.0 && row.z != 0xffffffffu {
+            wd1 = gi_world_sdf_asset_world_distance(local1, row.z, row.w, transform, minScale, obbDist1);
+          }
+          if wd1 >= 0.0 {
+            nearest1 = min(nearest1, wd1);
+          }
         }
-        nearest = min(nearest, worldDistance);
       }
     }
-    let quantized = u32(round(clamp(nearest / bandWorld, 0.0, 1.0) * 255.0));
-    gi_world_sdf_tile_voxels[(localZ * ${GI_WORLD_SDF_TILE_BRIXELS}u + local.y) * ${GI_WORLD_SDF_TILE_BRIXELS}u + local.x] = quantized;
-    if quantized < 255u {
-      atomicStore(&gi_world_sdf_tile_occupied, 1u);
-    }
+  }
+  let q0 = u32(round(clamp(nearest0 / bandWorld, 0.0, 1.0) * 255.0));
+  let q1 = u32(round(clamp(nearest1 / bandWorld, 0.0, 1.0) * 255.0));
+  gi_world_sdf_tile_voxels[(local.z * ${GI_WORLD_SDF_TILE_BRIXELS}u + local.y) * ${GI_WORLD_SDF_TILE_BRIXELS}u + local.x] = q0;
+  gi_world_sdf_tile_voxels[((local.z + ${GI_WORLD_SDF_WORKGROUP_Z}u) * ${GI_WORLD_SDF_TILE_BRIXELS}u + local.y) * ${GI_WORLD_SDF_TILE_BRIXELS}u + local.x] = q1;
+  if q0 < 255u || q1 < 255u {
+    atomicStore(&gi_world_sdf_tile_occupied, 1u);
   }
   workgroupBarrier();
   let tileEmpty = overflow == 0u && atomicLoad(&gi_world_sdf_tile_occupied) == 0u;

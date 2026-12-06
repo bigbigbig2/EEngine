@@ -22,6 +22,8 @@ export class GiExactTrace extends GiGpuOwner {
   private readonly continuation: GPUBuffer;
   private readonly continuedHits: GPUBuffer;
   private readonly coverage: GPUBuffer;
+  private readonly continuationReset: GPUBuffer;
+  private readonly continuationIndirect: GPUBuffer;
 
   private constructor(device: GPUDevice, private readonly pipelines: Pipelines, readonly capacity: number,
     accounting?: ResourceAccounting) {
@@ -31,6 +33,13 @@ export class GiExactTrace extends GiGpuOwner {
       this.continuation = this.allocate("MASK continuation rays", capacity * GI_SCENE_RAY_BYTES, storage);
       this.continuedHits = this.allocate("MASK continuation hits", capacity * GI_SCENE_HIT_BYTES, storage);
       this.coverage = this.allocate("MASK coverage", capacity * GI_SCENE_MATERIAL_BYTES, storage | GPUBufferUsage.COPY_DST);
+      this.continuationReset = this.allocate("MASK continuation reset", 32, GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST);
+      this.continuationIndirect = this.allocate(
+        "MASK continuation indirect",
+        32,
+        GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST
+      );
+      device.queue.writeBuffer(this.continuationReset, 0, new Uint32Array([0, 1, 1, 0, 0, 1, 1, 0]));
     } catch (error) {
       this.destroy();
       throw error;
@@ -89,14 +98,17 @@ export class GiExactTrace extends GiGpuOwner {
     const hitBytes = count * GI_SCENE_HIT_BYTES;
     command.clearBuffer(this.coverage, 0, coverageBytes);
     materials.encode(command, hits, this.coverage, true, undefined, count, timings?.(`${stage} coverage`), indirectDispatch, indirectOffset);
+    command.copyBufferToBuffer(this.continuationReset, 0, this.continuationIndirect, 0, 32);
     this.pass(command, 0, count, [[0, rays, rayBytes], [1, hits, hitBytes], [2, this.coverage, coverageBytes],
-      [3, this.continuation, rayBytes]], timings?.(`${stage} mask`), indirectDispatch, indirectOffset);
+      [3, this.continuation, rayBytes], [5, this.continuationIndirect, 32]], timings?.(`${stage} mask`), indirectDispatch, indirectOffset);
+    // GPU-driven skip: when zero rays hit a rejected MASK cutout, continuationIndirect holds
+    // (0, 1, 1) so the continuation trace, second coverage, and resolve execute 0 workgroups.
     query.encode(command, this.continuation, this.continuedHits, count, 0, 0, timings?.(`${stage} continuation`),
-      indirectDispatch, indirectOffset, uncachedQueryIndirectOffset);
+      this.continuationIndirect, 0, 16);
     command.clearBuffer(this.coverage, 0, coverageBytes);
-    materials.encode(command, this.continuedHits, this.coverage, true, undefined, count, timings?.(`${stage} second coverage`), indirectDispatch, indirectOffset);
+    materials.encode(command, this.continuedHits, this.coverage, true, undefined, count, timings?.(`${stage} second coverage`), this.continuationIndirect, 0);
     this.pass(command, 1, count, [[1, hits, hitBytes], [2, this.coverage, coverageBytes], [3, this.continuation, rayBytes],
-      [4, this.continuedHits, hitBytes]], timings?.(`${stage} mask`), indirectDispatch, indirectOffset);
+      [4, this.continuedHits, hitBytes]], timings?.(`${stage} mask`), this.continuationIndirect, 0);
   }
 
   private pass(command: GPUCommandContext, stage: 0 | 1, count: number,

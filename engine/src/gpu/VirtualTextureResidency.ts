@@ -951,15 +951,25 @@ export class VirtualTextureResidency {
       bytes += layout.stagingBytes;
     }
     if (decodedOrder.length > 0 && this.transcoder) {
+      // Budget by decoded pixel area: allow 2 small coarse-mip Super-Tiles per frame for fast
+      // mip-chain fallback, but cap large high-res Super-Tiles (e.g. 528x528 / 1024x1024) to 1/frame
+      // so synchronous copyExternalImageToTexture + GPU BC7 encode never burst multi-ms stalls.
       const maxDecodedSuperTiles = 2;
+      const maxDecodedSuperTilePixels = 300_000;
       const maxDecodedPages = Math.min(maxPages - selected.length, 16);
       let decodedTilesRecorded = 0;
       let superTilesRecorded = 0;
+      let superTilePixelsRecorded = 0;
       for (const bitmap of decodedOrder) {
         if (superTilesRecorded >= maxDecodedSuperTiles || decodedTilesRecorded >= maxDecodedPages) {
           break;
         }
         const rawGroup = decodedGroups.get(bitmap)!;
+        const nextItem = rawGroup[0]?.lease.item;
+        const nextPixels = nextItem ? nextItem.width * nextItem.height : 0;
+        if (superTilesRecorded > 0 && superTilePixelsRecorded + nextPixels > maxDecodedSuperTilePixels) {
+          continue;
+        }
         const groupUploads: Upload[] = [];
         const regions: ImageEncodeRegion[] = [];
         for (const { page, lease } of rawGroup) {
@@ -1009,6 +1019,7 @@ export class VirtualTextureResidency {
         }
         decodedTilesRecorded += groupUploads.length;
         superTilesRecorded++;
+        superTilePixelsRecorded += nextPixels;
       }
     }
     if (selected.length !== 0) {

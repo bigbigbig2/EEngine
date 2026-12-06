@@ -593,16 +593,16 @@ export class GiSurfaceCache extends GiGpuOwner {
     } else {
       this.stationarySteps++;
     }
-    // Cold start (first 48 steps) runs full 2048 births/frame; moving camera runs 128 on even frames;
-    // stationary settled camera (AMD GI-1.0 idle quiescence) runs a 32-ray maintenance trickle every
-    // 8th frame and dispatches 0 workgroups (0.00 ms) on the other 7 frames.
+    // Cold start (first 48 steps) runs full 2048 births/frame; moving camera runs 64 on even frames;
+    // stationary settled camera (AMD GI-1.0 idle quiescence) runs a 16-ray maintenance trickle every
+    // 32nd frame (~2 Hz) and skips all 4 birth passes on CPU (0.00 ms) on the other 31 frames.
     let birthBudget: number;
     if (this.stepsSinceClear < 48) {
       birthBudget = GI_SURFACE_CACHE_N_BIRTH;
     } else if (this.stationarySteps < 32) {
       birthBudget = (this.stepsSinceClear & 1) === 0 ? GI_SURFACE_CACHE_N_BIRTH_STEADY : 0;
     } else {
-      birthBudget = (this.stationarySteps & 7) === 0 ? GI_SURFACE_CACHE_N_BIRTH_STATIONARY : 0;
+      birthBudget = (this.stationarySteps & 31) === 0 ? GI_SURFACE_CACHE_N_BIRTH_STATIONARY : 0;
     }
     for (let sub = 0; sub < totalSubSteps; sub++) {
       const windowSize = sub === 0 ? GI_SURFACE_CACHE_UPDATE_WINDOW : GI_SURFACE_CACHE_CAPACITY;
