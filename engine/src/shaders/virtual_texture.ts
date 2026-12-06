@@ -522,9 +522,9 @@ fn native_vt_sample_color_coord(
   if (!linear) {
     level_a = u32(floor(lambda + 0.5));
   } else if (settings.source.w != 0u) {
-    // UE5 RVT / WickedEngine stochastic single-mip IGN trilinear under TAA / FSR3:
-    // halves foreground BaseColor VT page-table loads & anisotropic atlas fetches with zero shimmer.
-    let dither = native_vt_ign(native_vt_pixel, settings.dimensions.z) - 0.5;
+    // Spatial single-mip IGN trilinear under TAA / NativeTSR (temporally deterministic so static
+    // views never mip-pop at 60 Hz or trickle delayed mip-0 VT feedback misses across 64 frames).
+    let dither = native_vt_ign(native_vt_pixel, 0u) - 0.5;
     level_a = u32(clamp(floor(lambda + 0.5 + dither), 0.0, f32(levels - 1u)));
   } else {
     let first = u32(floor(lambda));

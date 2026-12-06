@@ -15,7 +15,6 @@ import {
   type GlobalIlluminationSettings
 } from "../gi/GlobalIlluminationSettings.js";
 import { resolveExposureSettings, type ExposureSettings } from "../temporal/ExposureSettings.js";
-import { NearestDepthPyramid, prepareNearestDepthPipelines } from "../depth/NearestDepthPyramid.js";
 import { SssrRuntime } from "../reflections/SssrRuntime.js";
 import { SceneRefinement } from "../SceneRefinement.js";
 import { GeometryProductBytePool } from "../../gpu/GeometryProductBytePool.js";
@@ -71,9 +70,7 @@ import {
   VSM_WPO_FADE_RATIO,
   type VsmFoliageWpoFrame
 } from "../../shaders/vsm/vsm_foliage_wpo.js";
-import { XeGtaoPreparationPass } from "../ao/XeGtaoPreparationPass.js";
-import { XeGtaoMainPass } from "../ao/XeGtaoMainPass.js";
-import { XeGtaoFilterPass } from "../ao/XeGtaoFilterPass.js";
+import { ContactAoPass } from "../ao/ContactAoPass.js";
 import { SurfacePresentPass } from "../surface/SurfacePresentPass.js";
 import { NativeExecutionBins, planNativeExecutionBins } from "../surface/NativeExecutionBins.js";
 import { prepareAuthoredEnvironmentPipelines } from "../../gpu/GpuAuthoredEnvironment.js";
@@ -137,7 +134,6 @@ import {
 } from "../../debug/EnvironmentManifest.js";
 import { HierarchicalZBuffer } from "../HierarchicalZBuffer.js";
 import type { PerspectiveCamera } from "../../camera/PerspectiveCamera.js";
-import type { XeGtaoTemporal } from "../ao/XeGtaoTemporal.js";
 import type { FogView } from "../environment/FogView.js";
 import type { LightShaftsPass } from "../environment/LightShaftsPass.js";
 import type { CloudView } from "../environment/CloudView.js";
@@ -381,7 +377,7 @@ export class Renderer {
     // the identity of every streamed material directory. VSM retains its
     // actual publication dependency because it prepares caster classes here.
     const revision = fullUpgrade ? native.fullUpgradeRevision ?? native.revision : native.revision;
-    const nativeProfile = `${shadow ? `${native.identity}/${revision}` : String(publication.bins.length === 0)}/${publication.opaqueDirectionalProfiles.map((profile) => `${profile.filter}/${profile.clouds}`).join(",")}`;
+    const nativeProfile = `${shadow ? `${native.identity}/${revision}` : String(publication.bins.length === 0)}/${publication.deferredLightingProfiles.map((profile) => `${profile.vsmFilter ?? "stable-pcf"}/${Boolean(profile.clouds)}`).join(",")}`;
     const cloudsSnapshot = scene.physical_environment.weather.snapshot();
     const cloudsEnabled = cloudsSnapshot.enabled;
     const fogEnabled = scene.volumetrics.enabled;
@@ -404,7 +400,7 @@ export class Renderer {
         ? "separated"
         : "unified-wind";
     const hasBendSss = (() => {
-      if (!native.hasLit || bootstrap) return false;
+      if (!native.hasLit || bootstrap || !this._shadowVisibilityEnabled) return false;
       const gcActive =
         scene.groundCoverSurface !== null && scene.groundCoverLayers.some((l) => l.enabled);
       const cs = scene.contactShadows;
@@ -460,7 +456,7 @@ export class Renderer {
           this.packed_visibility_current_hzb_late_recheck_enabled,
           shadow
         ),
-        state.surface.preparePipelines(publication.bins.length === 0, publication, hasBendSss),
+        state.surface.preparePipelines(publication.bins.length === 0, publication, hasBendSss, shadow),
         this.presentFor(state.format).preparePipelines(debug !== RenderDebugViewValue.None && !isNativeSurfaceOverlay(debug), isNativeSurfaceOverlay(debug)),
         state.exposure.preparePipelines()
       );
@@ -473,7 +469,13 @@ export class Renderer {
       if (visibilityDiagnostics) {
         jobs.push(this._visibilityCounter.preparePipelines(this._graphics));
       }
-      if (this.packed_visibility_hzb_enabled || this.packed_visibility_current_hzb_late_recheck_enabled) {
+      if (
+        this.packed_visibility_hzb_enabled ||
+        this.packed_visibility_current_hzb_late_recheck_enabled ||
+        globalIllumination ||
+        reflectionEnabled ||
+        aoEnabled
+      ) {
         jobs.push(HierarchicalZBuffer.preparePipelines(this._graphics));
       }
       if (compact) {
@@ -496,21 +498,11 @@ export class Renderer {
           )
         );
       }
-      if (reflectionEnabled || globalIllumination) {
-        jobs.push(prepareNearestDepthPipelines(this.device));
-      }
       if (aoEnabled) {
-        jobs.push(
-          this._xeGtaoPreparation.preparePipelines(),
-          this._xeGtaoMain.preparePipelines(ao.mode),
-          this._xeGtaoFilter.preparePipelines(ao.mode),
-          ...(!AO_PROFILES[ao.mode].directional ? [state.ao.preparePipelines()] : [])
-        );
+        jobs.push(this._contactAo.preparePipelines(ao.mode));
       }
-      if (policy === "native") {
-        jobs.push(state.nativeTaa.preparePipelines());
-      } else if (policy === "upscale") {
-        jobs.push(state.fsr3.preparePipelines(state.width, state.height));
+      if (policy !== "bypass") {
+        jobs.push(state.nativeTaa.preparePipelines(policy === "upscale"));
       }
       if (policy !== "bypass" || temporalDebug) {
         jobs.push(state.seed.preparePipelines());
@@ -712,9 +704,7 @@ export class Renderer {
   private _views!: ViewManager;
   private _visibilityFeature!: VisibilityFeature;
   private _visibilityCounter!: VisibilityCounterPass;
-  private _xeGtaoPreparation!: XeGtaoPreparationPass;
-  private _xeGtaoMain!: XeGtaoMainPass;
-  private _xeGtaoFilter!: XeGtaoFilterPass;
+  private _contactAo!: ContactAoPass;
   private _environmentResolve!: EnvironmentResolvePass;
   private _impostorPass!: OctahedralImpostorPass;
   private _groundCoverPass!: GroundCoverPass;
@@ -1140,14 +1130,14 @@ export class Renderer {
     }
     const ao = this._ambientOcclusionSettings;
     if (ao.enabled && ao.strength > 0) {
-      jobs.push(
-        this._xeGtaoPreparation.preparePipelines(),
-        this._xeGtaoMain.preparePipelines(ao.mode),
-        this._xeGtaoFilter.preparePipelines(ao.mode)
-      );
+      jobs.push(this._contactAo.preparePipelines(ao.mode));
     }
-    if (this._screenSpaceReflectionsSettings.enabled || this._globalIlluminationSettings.enabled) {
-      jobs.push(prepareNearestDepthPipelines(device));
+    if (
+      this._screenSpaceReflectionsSettings.enabled ||
+      this._globalIlluminationSettings.enabled ||
+      (ao.enabled && ao.strength > 0)
+    ) {
+      jobs.push(HierarchicalZBuffer.preparePipelines(this._graphics));
     }
     if (physical && this._environmentRuntime !== null) {
       jobs.push(
@@ -2300,10 +2290,7 @@ export class Renderer {
       | undefined;
     const nativeShaderIds: string[] = [];
 
-    // Group NativeSurface lighting pass replacements so both swap together.
-    let directionalCtor:
-      | typeof import("../lighting/OpaqueDirectionalLightPass.js").OpaqueDirectionalLightPass
-      | undefined;
+    // NativeSurface deferred lighting pass replacement.
     let deferredCtor:
       | typeof import("../lighting/OpaqueDeferredLightingPass.js").OpaqueDeferredLightingPass
       | undefined;
@@ -2318,11 +2305,6 @@ export class Renderer {
       if (req.id === "native-transparency-shaders") {
         transparencyDescriptorOverride = resolveExport(req, "nativeTransparencyDescriptor");
         nativeShaderIds.push(req.id);
-        continue;
-      }
-      if (req.id === "opaque-directional") {
-        directionalCtor = resolveExport(req, "OpaqueDirectionalLightPass");
-        lightingPassIds.push(req.id);
         continue;
       }
       if (req.id === "opaque-deferred") {
@@ -2531,28 +2513,8 @@ export class Renderer {
             });
             break;
           }
-          case "xegtao-prep": {
-            const Ctor = resolveExport<typeof XeGtaoPreparationPass>(req, "XeGtaoPreparationPass");
-            const next = new Ctor(this.device);
-            try {
-              await runValidated(() => next.preparePipelines());
-            } catch (error) {
-              next.destroy();
-              throw error;
-            }
-            const old = this._xeGtaoPreparation;
-            this._xeGtaoPreparation = next;
-            retireLater([old]);
-            results.push({
-              id: req.id,
-              ok: true,
-              rolledBack: false,
-              durationMs: Math.round((performance.now() - t0) * 100) / 100
-            });
-            break;
-          }
-          case "xegtao-main": {
-            const Ctor = resolveExport<typeof XeGtaoMainPass>(req, "XeGtaoMainPass");
+          case "contact-ao": {
+            const Ctor = resolveExport<typeof ContactAoPass>(req, "ContactAoPass");
             const next = new Ctor(this.device);
             try {
               await runValidated(() => next.preparePipelines(this._ambientOcclusionSettings.mode));
@@ -2560,60 +2522,14 @@ export class Renderer {
               next.destroy();
               throw error;
             }
-            const old = this._xeGtaoMain;
-            this._xeGtaoMain = next;
+            const old = this._contactAo;
+            this._contactAo = next;
             retireLater([old]);
             results.push({
               id: req.id,
               ok: true,
               rolledBack: false,
               durationMs: Math.round((performance.now() - t0) * 100) / 100
-            });
-            break;
-          }
-          case "xegtao-filter": {
-            const Ctor = resolveExport<typeof XeGtaoFilterPass>(req, "XeGtaoFilterPass");
-            const next = new Ctor(this.device);
-            await runValidated(() => next.preparePipelines(this._ambientOcclusionSettings.mode));
-            this._xeGtaoFilter = next;
-            results.push({
-              id: req.id,
-              ok: true,
-              rolledBack: false,
-              durationMs: Math.round((performance.now() - t0) * 100) / 100
-            });
-            break;
-          }
-          case "xegtao-temporal": {
-            const Ctor = resolveExport<typeof XeGtaoTemporal>(req, "XeGtaoTemporal");
-            const replacements: Array<{ state: ViewRenderState; next: XeGtaoTemporal; old: XeGtaoTemporal }> = [];
-            try {
-              await runValidated(async () => {
-                let firstNext: XeGtaoTemporal | undefined;
-                for (const state of viewStates) {
-                  const next = new Ctor(this.device, this._graphics.resource_accounting, firstNext);
-                  firstNext ??= next;
-                  await next.preparePipelines();
-                  replacements.push({ state, next, old: state.ao });
-                }
-              });
-            } catch (error) {
-              for (const item of replacements) {
-                item.next.destroy();
-              }
-              throw error;
-            }
-            for (const item of replacements) {
-              item.state.ao = item.next;
-              item.state.aoKey = null;
-            }
-            retireLater(replacements.map((item) => item.old));
-            results.push({
-              id: req.id,
-              ok: true,
-              rolledBack: false,
-              durationMs: Math.round((performance.now() - t0) * 100) / 100,
-              details: { views: replacements.length }
             });
             break;
           }
@@ -2760,7 +2676,6 @@ export class Renderer {
         let swappedViews = 0;
         for (const state of viewStates) {
           await state.surface.hotSwapLightingPasses({
-            DirectionalCtor: directionalCtor,
             DeferredCtor: deferredCtor,
             bendSss: bendSssActive
           });
@@ -2867,24 +2782,18 @@ export class Renderer {
       color: state.temporal.histories.state("color"),
       identity: state.temporal.histories.state("identity"),
       nativeTaaGeneration: state.nativeTaa?.generation ?? 0,
-      fsr3Generation:
-        state.temporalPolicy === "native"
-          ? (state.nativeTaa?.generation ?? 0)
-          : (state.fsr3?.generation ?? 0),
-      ao: state.ao.evidence(),
+      fsr3Generation: state.nativeTaa?.generation ?? 0,
+      ao: Object.freeze({ valid: false, allocatedBytes: 0, generation: 0 }),
       seedAllocatedBytes: state.seed?.allocatedBytes ?? 0,
       nativeTaaAllocatedBytes: state.nativeTaa?.allocatedBytes ?? 0,
-      fsr3AllocatedBytes: state.fsr3?.allocatedBytes ?? 0,
+      fsr3AllocatedBytes: 0,
       reconstruction: !this.fsr3_enabled
         ? "off"
         : state.temporalPolicy === "upscale"
-          ? "fsr3"
+          ? "native-tsr"
           : "native-taa",
       temporalPolicy: state.temporalPolicy,
-      jitter:
-        state.temporalPolicy === "native"
-          ? (state.nativeTaa?.jitterEvidence() ?? null)
-          : (state.fsr3?.jitterEvidence() ?? null),
+      jitter: state.nativeTaa?.jitterEvidence() ?? null,
       phaseIndex: Math.max(0, state.frameCount - 1) % state.temporal.jitter.jitter_sequence_size
     });
   }
@@ -3452,9 +3361,7 @@ export class Renderer {
         // The SDR configure in resize is the fallback on unsupported devices.
       }
     }
-    this._xeGtaoPreparation = new XeGtaoPreparationPass(device);
-    this._xeGtaoMain = new XeGtaoMainPass(device);
-    this._xeGtaoFilter = new XeGtaoFilterPass(device);
+    this._contactAo = new ContactAoPass(device);
     this._present = new SurfacePresentPass(device, this._format, this._displayProfile);
     this.presents.set(this._format, this._present);
     this._environmentResolve = new EnvironmentResolvePass(device);
@@ -3514,20 +3421,12 @@ export class Renderer {
       ...(this._environmentRuntime
         ? [this._environmentRuntime.preparePipelines(false)]
         : []),
-      ...(initialPolicy === "native"
+      ...(initialPolicy !== "bypass"
         ? [
-            this._defaultViewState.nativeTaa.preparePipelines(),
+            this._defaultViewState.nativeTaa.preparePipelines(initialPolicy === "upscale"),
             this._defaultViewState.seed.preparePipelines()
           ]
-        : initialPolicy === "upscale"
-          ? [
-              this._defaultViewState.fsr3.preparePipelines(
-                this._render_resolution.x,
-                this._render_resolution.y
-              ),
-              this._defaultViewState.seed.preparePipelines()
-            ]
-          : [])
+        : [])
     ]);
     void this.initialPipelinePreparation.catch(() => undefined);
     this.startup.initializeReadyAtMs = performance.now();
@@ -3681,9 +3580,7 @@ export class Renderer {
       bloom: this._bloom,
       localExposure: this._localExposure,
       debug: this._renderDebugViewPass,
-      xeGtaoPreparation: this._xeGtaoPreparation,
-      xeGtaoMain: this._xeGtaoMain,
-      xeGtaoFilter: this._xeGtaoFilter,
+      contactAo: this._contactAo,
       present: this.presentFor(state.format),
       environmentResolve: this._environmentResolve,
       localLightWork: state.localLights,
@@ -4019,9 +3916,7 @@ export class Renderer {
       // Incompatible pixel histories cannot be used at the new extent. Retire
       // them before replacement allocation, while retaining the GI world.
       state.nativeTaa.releaseHistory();
-      state.fsr3.releaseHistory();
       state.seed.releaseHistory();
-      state.ao.releaseHistory();
       state.surface.releaseFrameResources();
       state.transparency.releaseFrameResources(state.lastFence);
       state.clouds.release(state.lastFence);
@@ -4475,11 +4370,8 @@ export class Renderer {
           jobs.push(prepareAuthoredEnvironmentPipelines(this._graphics));
         }
         if (this.fsr3_enabled && observation.view.options.temporal !== false) {
-          if (state.width === state.outputWidth && state.height === state.outputHeight) {
-            jobs.push(state.nativeTaa.preparePipelines());
-          } else {
-            jobs.push(state.fsr3.preparePipelines(state.width, state.height));
-          }
+          const upscale = state.width !== state.outputWidth || state.height !== state.outputHeight;
+          jobs.push(state.nativeTaa.preparePipelines(upscale));
         }
         if (this.bloom_enabled) {
           jobs.push(this._bloom.preparePipelines());
@@ -4739,8 +4631,6 @@ export class Renderer {
       }
       activeHzb?.invalidate("explicit");
       state.nativeTaa.abort();
-      state.fsr3.abort();
-      state.ao.abort();
       state.seed.abort();
       state.surface.abort();
       if (localLightWork !== null) {
@@ -4786,17 +4676,18 @@ export class Renderer {
       if (bootstrapShading !== state.bootstrapShading) {
         state.temporal.histories.invalidateNames(["color"], "explicit");
         state.nativeTaa.invalidate();
-        state.fsr3.invalidate();
         state.reflection?.invalidate();
       }
       const scenePrepare = command.diagnostics?.beginCpu(10);
       const canRetainColor =
         temporalPolicy === state.temporalPolicy &&
-        (temporalPolicy === "native"
-          ? state.nativeTaa.canRetainHistory(state.width, state.height)
-          : temporalPolicy === "upscale"
-            ? state.fsr3.canRetainHistory(state.width, state.height, state.outputWidth, state.outputHeight)
-            : false);
+        temporalPolicy !== "bypass" &&
+        state.nativeTaa.canRetainHistory(
+          state.width,
+          state.height,
+          state.outputWidth,
+          state.outputHeight
+        );
       const preExposure: PreExposureContract = state.radiometry.beginFrame(
         world.physical === null ? 0 : scene.physical_environment.revision + 1
       );
@@ -5049,12 +4940,6 @@ export class Renderer {
       if (effectiveAmbientOcclusionChanged || effectiveReflectionColorKey !== state.reflectionColorKey) {
         state.temporal.histories.invalidateNames(["color"], "explicit");
         state.nativeTaa.invalidate();
-        state.fsr3.invalidate();
-      }
-      const nearestDepthConsumers = giFrame !== null || isSssrProfile(reflectionProfile);
-      if (nearestDepthConsumers) {
-        state.nearestDepth ??= new NearestDepthPyramid(this.device, this._graphics.resource_accounting);
-        state.nearestDepth.prepare(width, height, state.lastFence);
       }
       const hzb = view.hierarchical_z_buffer;
       activeHzb = hzb;
@@ -5315,44 +5200,17 @@ export class Renderer {
             ? "inline-taa"
             : "classification"
       );
-      const scalarAo = effectiveAmbientOcclusionKey !== null && !AO_PROFILES[effectiveAmbientOcclusion.mode].directional;
-      if (scalarAo) {
-        state.ao.prepare(
-          command,
-          width,
-          height,
-          effectiveAmbientOcclusionChanged || cameraCut || cameraChanged || !state.seed.frame.previousValid,
-          state.seed.previousCamera.inverseProjection,
-          state.seed.previousCamera.inverseView
-        );
-      } else {
-        state.ao.releaseHistory();
-      }
-      if (temporalPolicy === "native") {
+      if (temporalPolicy !== "bypass") {
         state.nativeTaa.prepareFrame(command, {
           width,
           height,
+          outputWidth: state.outputWidth,
+          outputHeight: state.outputHeight,
           jitter: frameJitter,
           reset: !colorHistory.readValid || !state.seed.frame.previousValid,
           inlineClassify: inlineTemporalClassify,
           hasTransparentReceiver: hasTransparency,
           hasTransparencyMask: hasTransparency || hasClouds,
-          historyReadIndex: state.seed.frame.historyReadIndex
-        });
-      } else if (temporalPolicy === "upscale") {
-        state.fsr3.prepareFrame(command, {
-          renderWidth: width,
-          renderHeight: height,
-          outputWidth: state.outputWidth,
-          outputHeight: state.outputHeight,
-          jitter: frameJitter,
-          cameraNear: camera.near,
-          cameraFar: camera.far,
-          cameraFovY: camera.fovRadians,
-          cameraInfiniteFar: camera.isInfiniteFar,
-          frameTimeMs: Math.max(0, timeDeltaSeconds * 1000),
-          reset: !colorHistory.readValid || !state.seed.frame.previousValid,
-          foliage: runtime.nativeMaterials!.publication.rasterClasses.some((route) => route.hashed),
           historyReadIndex: state.seed.frame.historyReadIndex
         });
       }
@@ -5390,10 +5248,7 @@ export class Renderer {
         streamingRuntime: streaming ?? undefined,
         demandFrameIndex: frameIndex,
         coverageTemporal: temporalPolicy !== "bypass" && this.temporal_jitter_enabled,
-        coverageFrameIndex:
-          temporalPolicy === "native"
-            ? state.nativeTaa.preparedFrameIndex
-            : state.fsr3.preparedFrameIndex,
+        coverageFrameIndex: state.nativeTaa.preparedFrameIndex,
         currentHzbLateRecheck:
           this.packed_visibility_current_hzb_late_recheck_enabled && runtime.virtualGeometry !== null
             ? {
@@ -5690,7 +5545,6 @@ export class Renderer {
         kind: "scene",
         diagnosticsCounterBuffer: this._instrumentation.counterBuffer ?? runtime.counterSink,
         gi: giFrame,
-        nearestDepth: nearestDepthConsumers ? state.nearestDepth : null,
         virtualTextures,
         ambientOcclusion: effectiveAmbientOcclusion,
         ambientOcclusionFarRadiusMeters: aoRadiusCoupling.farRadiusMeters,
@@ -5716,9 +5570,7 @@ export class Renderer {
         runtime,
         preExposure,
         nativeTaa: state.nativeTaa,
-        fsr3: state.fsr3,
         temporalSeed: state.seed,
-        aoTemporal: state.ao,
         aoSampleIndex: sampleIndex,
         radiometry: state.exposure,
         authoredBackground: Object.freeze({
@@ -5816,7 +5668,7 @@ export class Renderer {
           scene.groundCoverLayers.some((l) => l.enabled) &&
           !bootstrapShading,
         hasBendSss: (() => {
-          if (!hasLit || bootstrapShading) return false;
+          if (!hasLit || bootstrapShading || !this._shadowVisibilityEnabled) return false;
           const gcActive =
             scene.groundCoverSurface !== null && scene.groundCoverLayers.some((l) => l.enabled);
           const cs = scene.contactShadows;
@@ -5983,15 +5835,10 @@ export class Renderer {
         }
         // Domain retirement happens only after the replacement command submits.
         // Abort leaves the previous domain and its exact committed role intact.
-        if (temporalPolicy === "native") {
+        if (temporalPolicy !== "bypass") {
           state.nativeTaa.commit(command.gpuDone);
-          state.fsr3.releaseHistory();
-        } else if (temporalPolicy === "upscale") {
-          state.fsr3.commit(command.gpuDone);
-          state.nativeTaa.releaseHistory();
         } else {
           state.nativeTaa.releaseHistory();
-          state.fsr3.releaseHistory();
         }
         state.temporalPolicy = temporalPolicy;
         state.surface.commit(command.gpuDone);
@@ -6436,8 +6283,7 @@ export class Renderer {
     this.presents.clear();
     this.configuredTargets = new WeakSet();
     this._visibilityFeature?.destroy();
-    this._xeGtaoMain?.destroy();
-    this._xeGtaoPreparation?.destroy();
+    this._contactAo?.destroy();
     this._environmentResolve?.destroy();
     this._impostorPass?.destroy();
     this._groundCoverPass?.destroy();

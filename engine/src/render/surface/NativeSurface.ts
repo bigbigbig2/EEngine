@@ -37,9 +37,7 @@ import {
 import { PACKED_CAMERA_TYPE } from "../../shaders/packed_camera.js";
 import { NativeExecutionBins } from "./NativeExecutionBins.js";
 import { NativeExecutionTiles, type NativeExecutionTileFrame } from "./NativeExecutionTiles.js";
-import { OpaqueDirectionalLightPass } from "../lighting/OpaqueDirectionalLightPass.js";
 import { OpaqueDeferredLightingPass } from "../lighting/OpaqueDeferredLightingPass.js";
-import { OPAQUE_DIRECTIONAL_VIEW_BYTES } from "../../shaders/opaque_directional_light.js";
 import {
   NATIVE_GI_OCT_BINDING,
   NATIVE_GI_PROBE_GEOM_BINDING,
@@ -60,7 +58,6 @@ import { NATIVE_LOCAL_VSM_SAMPLER_BINDING } from "../../shaders/vsm/vsm_local_sa
 import { GI_SCREEN_PROBE_GEOMETRY_BYTES } from "../../shaders/gi/gi_screen_probe.js";
 import type { GlobalWindBindings } from "../foliage/GlobalWindField.js";
 import type {
-  AppearanceProgramDescriptor,
   OpaqueDeferredLightingDescriptorProfile
 } from "../../gpu/AppearanceProgramRegistry.js";
 
@@ -107,9 +104,14 @@ export interface NativeSurfaceFrame {
   readonly camera: GPUBuffer;
   /** Optional FrameGraph-owned final HDR. Surface never destroys a borrowed output. */
   readonly output?: GPUTexture;
-  readonly directional?: GPUTexture;
   readonly visibility: GPUTexture;
   readonly depth: GPUTexture;
+  /** Shared UnifiedDepthPyramid (`rg32float`) for half-res ContactAO bilateral upsample in Pass 2B. */
+  readonly depthPyramid?: GPUTexture;
+  /** Optional sun BendSSS screen-space shadow mask consumed in Pass 2B. */
+  readonly bendSssMask?: GPUTexture;
+  /** True when directional VSM sun shadows are active for this frame. */
+  readonly hasActiveSunShadows?: boolean;
   /** Optional provider-owned pre-exposed HDR initialization image. Default is black. */
   readonly background?: GPUTexture;
   readonly geometry: NativeSurfaceGeometry;
@@ -145,6 +147,19 @@ export interface NativeSurfaceFrame {
   readonly hasActiveRectAreaLights?: boolean;
 }
 
+export interface NativeSurfaceDeferredResolveInput {
+  readonly lightingEntries?: readonly GPUBindGroupEntry[];
+  readonly depthPyramid?: GPUTexture;
+  readonly bendSssMask?: GPUTexture;
+  readonly hasActiveSunShadows?: boolean;
+  readonly hasActiveLocalLightWork?: boolean;
+  readonly hasActiveLocalShadows?: boolean;
+  readonly hasActiveLocalContactShadows?: boolean;
+  readonly reflectionReceivers?: GPUBuffer;
+  readonly reflectionLobeCount?: SssrLobeCount;
+  readonly reflectionMaxAlpha?: number;
+}
+
 export interface NativeSurfaceGraphProducts {
   readonly hdr: ResourceId;
   /** Written resource version, suitable for the subsequent Temporal read. */
@@ -165,11 +180,6 @@ interface ExtentState {
   readonly geometry: NativeSurfaceGeometry;
   readonly visibility: GPUTexture;
   readonly depth: GPUTexture;
-  readonly directional?: GPUTexture;
-  readonly directionalProfile?: Readonly<
-    NonNullable<AppearanceProgramDescriptor["opaqueDirectional"]> & { readonly windEnabled: boolean }
-  >;
-  readonly directionalLighting: readonly GPUBindGroupEntry[];
   readonly deferredProfile?: OpaqueDeferredLightingDescriptorProfile;
   readonly deferredGbuf?: GPUTexture;
   readonly deferredGbufView?: GPUTextureView;
@@ -202,9 +212,6 @@ interface ExtentState {
 /** Storage depends on extent/code, while frame products are late-bound. References
  * include submitted binding snapshots until their actual completion fences. */
 interface ExtentAllocation {
-  readonly borrowedDirectional: boolean;
-  readonly directionalSettings?: GPUBuffer;
-  readonly ownedDirectional?: GPUTexture;
   readonly deferredGbuf?: GPUTexture;
   readonly deferredGbufView?: GPUTextureView;
   readonly deferredGbufLayer0View?: GPUTextureView;
@@ -234,11 +241,13 @@ interface ExtentAllocation {
 export class NativeSurface {
   private readonly bindGroups = new GpuBindGroupCache();
   readonly tiles: NativeExecutionTiles;
-  directional: OpaqueDirectionalLightPass;
   deferredLighting: OpaqueDeferredLightingPass;
-  private directionalEncoded = false;
+  private gbufferEncoded = false;
   private currentFrameIndex = -1;
   private currentReflectionMaxAlpha = 0;
+  private currentHasActiveSunShadows = false;
+  private currentDepthPyramid: GPUTexture | undefined;
+  private currentBendSssMask: GPUTexture | undefined;
   private currentHasActiveLocalLightWork = true;
   private currentHasActiveLocalShadows = true;
   private currentHasActiveLocalContactShadows = true;
@@ -247,85 +256,85 @@ export class NativeSurface {
   get ready(): Promise<void> {
     return this.tiles.ready;
   }
+  get solarSampler(): GPUSampler {
+    return this.deferredLighting.solarSampler;
+  }
+  get preparedDeferredGbuf(): GPUTexture | undefined {
+    return this.preparedState?.deferredGbuf;
+  }
+  get preparedDeferredGbufView(): GPUTextureView | undefined {
+    return this.preparedState?.deferredGbufView;
+  }
   async preparePipelines(
     background: boolean,
     publication?: GpuNativeMaterialPublication,
-    bendSss = false
+    bendSss = false,
+    sunShadows = true
   ): Promise<void> {
     const jobs: Promise<unknown>[] = [];
     if (background) {
       jobs.push(this.ready);
     }
     if (publication) {
-      jobs.push(this.prepareDirectionalPipelines(publication, bendSss));
+      jobs.push(this.prepareDeferredPipelines(publication, bendSss, sunShadows));
     }
     await Promise.all(jobs);
   }
-  private async prepareDirectionalPipelines(
+  private async prepareDeferredPipelines(
     publication: GpuNativeMaterialPublication,
-    bendSss = false
+    bendSss = false,
+    sunShadows = true
   ): Promise<void> {
-    const windEnabled = publication.rasterClasses.some((rc) => rc.wind === true);
     const jobs: Promise<unknown>[] = [];
-    for (const profile of publication.opaqueDirectionalProfiles) {
-      jobs.push(this.directional.prepare(profile.filter, profile.clouds, windEnabled, bendSss));
-    }
     for (const profile of publication.deferredLightingProfiles) {
-      jobs.push(this.deferredLighting.prepare(profile));
+      jobs.push(
+        this.deferredLighting.prepare({
+          ...profile,
+          sunShadows: profile.physicalSun && sunShadows,
+          bendSss: profile.physicalSun && bendSss
+        })
+      );
     }
     await Promise.all(jobs);
   }
 
   /**
-   * Dev-only transactional hot-swap for OpaqueDirectionalLightPass /
-   * OpaqueDeferredLightingPass. Compiles and validates candidate pipelines
-   * against active profiles before replacing live owners; rolls back cleanly on error.
+   * Dev-only transactional hot-swap for OpaqueDeferredLightingPass.
+   * Compiles and validates candidate pipelines against active profiles before
+   * replacing the live owner; rolls back cleanly on error.
    */
   async hotSwapLightingPasses(overrides: {
-    readonly DirectionalCtor?: typeof OpaqueDirectionalLightPass;
     readonly DeferredCtor?: typeof OpaqueDeferredLightingPass;
     readonly bendSss?: boolean;
-  }): Promise<{ readonly directional: boolean; readonly deferred: boolean }> {
+  }): Promise<{ readonly deferred: boolean }> {
     if (this.destroyed) {
       throw new Error("NativeSurface is destroyed");
     }
     const activeState = this.state ?? this.preparedState;
     const publication = activeState?.publication ?? null;
-    const windEnabled = publication ? publication.rasterClasses.some((rc) => rc.wind === true) : false;
     const bendSss = overrides.bendSss === true;
 
-    let nextDirectional: OpaqueDirectionalLightPass | null = null;
     let nextDeferred: OpaqueDeferredLightingPass | null = null;
 
     this.device.pushErrorScope("validation");
     let compileError: unknown = null;
     try {
       const jobs: Promise<void>[] = [];
-      if (overrides.DirectionalCtor) {
-        nextDirectional = new overrides.DirectionalCtor(this.device);
-        if (publication && publication.opaqueDirectionalProfiles.length > 0) {
-          for (const profile of publication.opaqueDirectionalProfiles) {
-            jobs.push(nextDirectional.prepare(profile.filter, profile.clouds, windEnabled, bendSss));
-          }
-        } else if (activeState?.directionalProfile) {
-          const p = activeState.directionalProfile;
-          jobs.push(nextDirectional.prepare(p.filter, p.clouds, p.windEnabled, bendSss));
-        } else {
-          jobs.push(nextDirectional.prepare("stable-pcf", false, false, false));
-        }
-      }
       if (overrides.DeferredCtor) {
         nextDeferred = new overrides.DeferredCtor(this.device);
         if (publication && publication.deferredLightingProfiles.length > 0) {
           for (const profile of publication.deferredLightingProfiles) {
-            jobs.push(nextDeferred.prepare(profile));
+            jobs.push(nextDeferred.prepare({ ...profile, bendSss: profile.physicalSun && bendSss }));
           }
         } else if (activeState?.deferredProfile) {
-          jobs.push(nextDeferred.prepare(activeState.deferredProfile));
+          jobs.push(nextDeferred.prepare({ ...activeState.deferredProfile, bendSss: activeState.deferredProfile.physicalSun && bendSss }));
         } else {
           jobs.push(
             nextDeferred.prepare({
               physicalSun: true,
+              sunShadows: false,
+              clouds: false,
+              bendSss,
               globalIllumination: false,
               localLights: true,
               localShadows: false,
@@ -342,30 +351,23 @@ export class NativeSurface {
     }
     const validationErr = await this.device.popErrorScope();
     if (compileError !== null || validationErr !== null) {
-      nextDirectional?.destroy();
       nextDeferred?.destroy();
       throw compileError ?? new Error(validationErr!.message);
     }
 
-    const oldDirectional = nextDirectional ? this.directional : null;
     const oldDeferred = nextDeferred ? this.deferredLighting : null;
-    if (nextDirectional) {
-      this.directional = nextDirectional;
-    }
     if (nextDeferred) {
       this.deferredLighting = nextDeferred;
     }
     this.bindGroups.clear();
 
-    if (oldDirectional || oldDeferred) {
+    if (oldDeferred) {
       const retire = () => {
-        oldDirectional?.destroy();
-        oldDeferred?.destroy();
+        oldDeferred.destroy();
       };
       void this.lastCompletion.then(retire, retire);
     }
     return {
-      directional: Boolean(nextDirectional),
       deferred: Boolean(nextDeferred)
     };
   }
@@ -408,9 +410,6 @@ export class NativeSurface {
   private readonly settingsWords = new Uint32Array(this.settingsData);
   private readonly settingsFloats = new Float32Array(this.settingsData);
   private readonly shadingViewWords = new Uint32Array(4);
-  private readonly directionalData = new ArrayBuffer(96);
-  private readonly directionalWords = new Uint32Array(this.directionalData);
-  private readonly directionalFloats = new Float32Array(this.directionalData);
   private readonly routeMaxAlpha = new Float32Array(1);
   private readonly routeZeroOffset = new Uint32Array(2);
 
@@ -428,7 +427,6 @@ export class NativeSurface {
       }
     }
     this.tiles = new NativeExecutionTiles(device, finalPixel, graphics, programs?.tiles);
-    this.directional = new OpaqueDirectionalLightPass(device);
     this.deferredLighting = new OpaqueDeferredLightingPass(device);
     void device.lost.then(() => this.destroy());
   }
@@ -793,7 +791,8 @@ export class NativeSurface {
       (this.neutralGiTextures === null ? 0 : 40);
     for (const allocation of allocations) {
       total += allocation.width * allocation.height * Number(allocation.ownedHdr !== null) * 8;
-      total += allocation.ownedDirectional ? allocation.width * allocation.height * 8 : 0;
+      total += allocation.deferredGbuf ? allocation.width * allocation.height * OPAQUE_DEFERRED_SURFACE_STRIDE_BYTES : 0;
+      total += allocation.deferredLocalDirect ? allocation.width * allocation.height * OPAQUE_DEFERRED_LOCAL_DIRECT_BYTES : 0;
       total += allocation.resources.reduce((bytes, buffer) => bytes + buffer.size, 0);
     }
     return total + this.tiles.allocatedBytes;
@@ -896,7 +895,7 @@ export class NativeSurface {
     try {
       await this.ready;
       await frame.publication.ready;
-      await this.prepareDirectionalPipelines(frame.publication);
+      await this.prepareDeferredPipelines(frame.publication, frame.bendSssMask !== undefined, frame.hasActiveSunShadows ?? true);
       await this.tiles.prepare(this.executionFrame(frame));
       if (this.destroyed || epoch !== this.prepareEpoch) {
         throw new Error("NativeSurface prepare was superseded");
@@ -955,7 +954,6 @@ export class NativeSurface {
         frame.width,
         frame.height,
         frame.output,
-        frame.directional,
         frame.reflections?.receivers,
         frame.publication,
         frame.visibility,
@@ -1022,6 +1020,9 @@ export class NativeSurface {
       );
       words[3] = Number(frame.temporalActive ?? false);
       this.currentReflectionMaxAlpha = frame.reflections?.maxAlpha ?? 0;
+      this.currentHasActiveSunShadows = frame.hasActiveSunShadows ?? true;
+      this.currentDepthPyramid = frame.depthPyramid;
+      this.currentBendSssMask = frame.bendSssMask;
       this.currentHasActiveLocalLightWork = frame.hasActiveLocalLightWork ?? true;
       this.currentHasActiveLocalShadows = frame.hasActiveLocalShadows ?? true;
       this.currentHasActiveLocalContactShadows = frame.hasActiveLocalContactShadows ?? true;
@@ -1051,17 +1052,6 @@ export class NativeSurface {
       this.shadingViewWords[3] = diagnosticCode;
       this.currentFrameIndex = frame.frameIndex;
       this.device.queue.writeBuffer(state.shadingView, 0, this.shadingViewWords);
-      if (state.allocation.directionalSettings) {
-        this.directionalWords[0] = frame.width;
-        this.directionalWords[1] = frame.height;
-        this.directionalWords[2] = frame.frameIndex;
-        this.directionalWords[3] = diagnosticCode;
-        this.directionalFloats[4] = frame.cameraPosition[0];
-        this.directionalFloats[5] = frame.cameraPosition[1];
-        this.directionalFloats[6] = frame.cameraPosition[2];
-        this.directionalFloats[7] = 0;
-        this.device.queue.writeBuffer(state.allocation.directionalSettings, 0, this.directionalData);
-      }
       state.routes.forEach((route, index) => {
         if (frame.reflections) {
           this.routeMaxAlpha[0] = frame.reflections.maxAlpha;
@@ -1077,7 +1067,7 @@ export class NativeSurface {
       candidate = null;
       this.prepared = true;
       this.encoded = false;
-      this.directionalEncoded = frame.directional !== undefined;
+      this.gbufferEncoded = false;
     } catch (error) {
       if (candidate !== null) {
         this.release(candidate);
@@ -1089,13 +1079,6 @@ export class NativeSurface {
   }
 
   private validate(frame: NativeSurfaceFrame): void {
-    if (frame.directional && (
-      frame.directional.format !== "rgba16float" || frame.directional.width !== frame.width ||
-      frame.directional.height !== frame.height || frame.directional.depthOrArrayLayers !== 1 ||
-      (frame.directional.usage & GPUTextureUsage.TEXTURE_BINDING) === 0
-    )) {
-      throw new RangeError("Native Surface directional product must cover the complete native extent");
-    }
     if (frame.output !== undefined) {
       const required =
         GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT;
@@ -1422,9 +1405,9 @@ export class NativeSurface {
         throw new RangeError("NativeSurface frame inputs must cover the compiled dynamic input profile");
       }
       this.validateEntries(
-        lighting.filter((entry) => entry.binding !== 4 && !(descriptor.opaqueDirectional && entry.binding === 13)),
+        lighting.filter((entry) => entry.binding !== 4),
         frame.lightingEntries.filter(
-          (entry) => entry.binding !== 4 && entry.binding !== 13 && lighting.some((expected) => expected.binding === entry.binding)
+          (entry) => entry.binding !== 4 && lighting.some((expected) => expected.binding === entry.binding)
         )
       );
       this.validateEntries(descriptor.groups[3]!, route.materialEntries);
@@ -1496,7 +1479,6 @@ export class NativeSurface {
       allocation.bins.plan.windowTiles[0] === Math.ceil(frame.width / 8) &&
       allocation.bins.plan.windowTiles[1] === Math.ceil(frame.height / 8) &&
       allocation.publication === frame.publication &&
-      allocation.borrowedDirectional === (frame.directional !== undefined) &&
       allocation.borrowedOutput === (frame.output !== undefined) &&
       (allocation.deferredGbuf !== undefined) === needDeferred &&
       (allocation.deferredLocalDirect !== undefined) === needLocalDirect
@@ -1512,7 +1494,6 @@ export class NativeSurface {
     const resources: GPUBuffer[] = previous?.resources ?? [];
     let allocation: ExtentAllocation | null = previous;
     let hdr: GPUTexture | null = null;
-    let ownedDirectional: GPUTexture | undefined;
     let deferredGbuf: GPUTexture | undefined;
     let deferredLocalDirect: GPUTexture | undefined;
     const buffer = (size: number, values?: Uint32Array): GPUBuffer => {
@@ -1535,30 +1516,6 @@ export class NativeSurface {
         previous?.settings ??
         buffer(NATIVE_SURFACE_SETTINGS_BYTES);
       const shadingView = previous?.shadingView ?? buffer(16);
-      const baseDirectionalProfile = frame.routes
-        .map((route) => frame.publication.descriptor(route.programIndex).opaqueDirectional)
-        .find((profile) => profile !== undefined);
-      const directionalProfile =
-        baseDirectionalProfile !== undefined
-          ? {
-              ...baseDirectionalProfile,
-              windEnabled: frame.publication.rasterClasses.some((rc) => rc.wind === true)
-            }
-          : undefined;
-      const directionalSettings =
-        previous?.directionalSettings ??
-        (directionalProfile && !frame.directional ? buffer(OPAQUE_DIRECTIONAL_VIEW_BYTES) : undefined);
-      ownedDirectional = previous?.ownedDirectional;
-      if (directionalProfile && !frame.directional && !ownedDirectional) {
-        ownedDirectional = this.device.createTexture({
-          label: "NativeSurface/opaque directional product",
-          size: [frame.width, frame.height],
-          format: "rgba16float",
-          usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC
-        });
-        this.track(ownedDirectional, "texture", frame.width * frame.height * 8);
-      }
-      const directional = frame.directional ?? ownedDirectional;
       const deferredProfile = frame.routes
         .map((route) => frame.publication.descriptor(route.programIndex).deferredLighting)
         .find((profile) => profile !== undefined);
@@ -1653,9 +1610,8 @@ export class NativeSurface {
         });
       }
       const lightingEntries = [
-        ...frame.lightingEntries.filter((entry) => entry.binding !== 4 && !(directional && entry.binding === 13)),
-        { binding: 4, resource: { buffer: shadingView } },
-        ...(directional ? [{ binding: 13, resource: createNativeTextureView(directional) }] : [])
+        ...frame.lightingEntries.filter((entry) => entry.binding !== 4),
+        { binding: 4, resource: { buffer: shadingView } }
       ];
       const routes: RouteState[] = [];
       frame.routes.forEach((route, bin) => {
@@ -1725,9 +1681,6 @@ export class NativeSurface {
         });
       });
       allocation ??= {
-        borrowedDirectional: frame.directional !== undefined,
-        directionalSettings,
-        ownedDirectional,
         deferredGbuf,
         deferredGbufView,
         deferredGbufLayer0View,
@@ -1750,9 +1703,6 @@ export class NativeSurface {
         geometry: frame.geometry,
         visibility: frame.visibility,
         depth: frame.depth,
-        directional,
-        directionalProfile,
-        directionalLighting: frame.lightingEntries,
         deferredProfile,
         deferredGbuf,
         deferredGbufView,
@@ -1793,9 +1743,6 @@ export class NativeSurface {
         }
       }
       resources.forEach((resource) => this.releaseResource(resource));
-      if (ownedDirectional) {
-        this.releaseResource(ownedDirectional);
-      }
       if (deferredGbuf !== undefined) {
         this.releaseResource(deferredGbuf);
       }
@@ -1806,51 +1753,25 @@ export class NativeSurface {
     }
   }
 
-  encodeDirectional(encoder: GPUCommandEncoder): void {
-    const state = this.preparedState;
-    if (!this.prepared || !state || this.directionalEncoded) {
-      throw new Error("Opaque directional requires one encoding of a prepared frame");
-    }
-    if (state.directional && state.directionalProfile) {
-      const wind = state.wind ?? this.graphics?.globalWind.bindings;
-      if (state.directionalProfile.windEnabled && wind === undefined) {
-        throw new Error("Opaque directional pass requires GlobalWindField bindings");
-      }
-      this.directional.encode(encoder, {
-        ...state.directionalProfile,
-        settings: state.allocation.directionalSettings!,
-        camera: state.camera,
-        geometry: state.geometry,
-        visibility: state.visibility,
-        output: state.directional,
-        lighting: state.directionalLighting,
-        wind
-      });
-    }
-    this.directionalEncoded = true;
-  }
-
-  encode(encoder: GPUCommandEncoder): void {
-    if (!this.prepared || this.encoded || this.preparedState === null) {
-      throw new Error("NativeSurface requires one encoding of a prepared frame");
+  /** Pass 1 (G-Buffer-First): initialize targets and shade material bins into `deferred_gbuf` (or direct HDR for unlit/diagnostic). */
+  encodeGBuffer(encoder: GPUCommandEncoder): void {
+    if (!this.prepared || this.gbufferEncoded || this.encoded || this.preparedState === null) {
+      throw new Error("NativeSurface.encodeGBuffer requires one encoding of a prepared frame");
     }
     const state = this.preparedState;
     this.tiles.assertEncoded();
-    if (state.directionalProfile && !this.directionalEncoded) {
-      this.encodeDirectional(encoder);
-    }
     if (state.reflectionReceivers && state.deferredGbuf === undefined) {
       // Production deferred Pass 2B writes fresh flags for every pixel (valid and sky/non-deferred),
       // eliminating the full-buffer clearBuffer. Keep the full clear only for fused/diagnostic paths.
       encoder.clearBuffer(state.reflectionReceivers, 0, state.reflectionBytes);
     }
     if (state.deferredGbufLayer0View !== undefined) {
-      // Pass 1 stamps an 8-bit frame tag into Layer 0 w[24..31]; hardware-clear Layer 0 only on
-      // fresh allocation, non-monotonic frame reset, or 256-frame epoch wraparound (99.6% skipped).
+      // Pass 1 stamps a 7-bit frame tag into Layer 0 w[25..31] (bit 24 is ReceivesShadow);
+      // hardware-clear Layer 0 only on fresh allocation, reset, or 128-frame epoch wraparound (99.2% skipped).
       const last = state.allocation.lastDeferredFrameIndex;
       const cur = this.currentFrameIndex;
       const needsClear =
-        last < 0 || cur <= last || (cur >>> 8) !== (last >>> 8);
+        last < 0 || cur <= last || (cur >>> 7) !== (last >>> 7);
       if (needsClear) {
         const clearGbuf = beginNativeRenderPass(encoder, 192, {
           label: "NativeSurface/deferred G-Buffer tag epoch clear",
@@ -1921,8 +1842,6 @@ export class NativeSurface {
       });
       initialize.end();
     }
-    // Diagnostic (RendererDiagnosticExperiment.nativeSurfaceBinTiming): one pass per
-    // execution bin, so scope 193 occurrence k times bin k alone.
     const perBin = this.graphics?.diagnosticExperiment.nativeSurfaceBinTiming === true && state.routes.length > 1;
     let pass: GPUComputePassEncoder | null = null;
     for (const [bin, route] of state.routes.entries()) {
@@ -1939,11 +1858,57 @@ export class NativeSurface {
       }
     }
     (pass ?? beginNativeComputePass(encoder, 193, { label: "NativeSurface/native winner shading" })).end();
-    if (
-      state.deferredProfile !== undefined &&
-      state.deferredGbufView !== undefined &&
-      state.reactive !== undefined
-    ) {
+    this.gbufferEncoded = true;
+    if (state.deferredProfile === undefined) {
+      this.encoded = true;
+      recordNativeFact(encoder, "surface.programRoutes", state.routes.length);
+      recordNativeFact(encoder, "surface.dispatchCommands", state.routes.length);
+    }
+  }
+
+  /** Pass 2 (DeferredResolve): evaluate LocalLights + Sun/VSM + GI + IBL + ContactAO -> HDR/Reactive/SSSR. */
+  encodeDeferredResolve(
+    encoder: GPUCommandEncoder,
+    resolve?: NativeSurfaceDeferredResolveInput
+  ): void {
+    if (!this.prepared || !this.gbufferEncoded || this.preparedState === null) {
+      throw new Error("NativeSurface.encodeDeferredResolve requires encodeGBuffer first");
+    }
+    const state = this.preparedState;
+    if (state.deferredProfile === undefined) {
+      // Non-deferred (unlit/diagnostic/bootstrap): already completed in encodeGBuffer.
+      this.encoded = true;
+      return;
+    }
+    if (this.encoded) {
+      throw new Error("NativeSurface.encodeDeferredResolve already encoded for this frame");
+    }
+    if (state.deferredGbufView !== undefined && state.reactive !== undefined) {
+      let lightingEntries: readonly GPUBindGroupEntry[];
+      if (resolve?.lightingEntries !== undefined) {
+        const merged = [
+          ...resolve.lightingEntries.filter((entry) => entry.binding !== 4),
+          { binding: 4, resource: { buffer: state.shadingView } }
+        ];
+        const has = (binding: number) => merged.some((entry) => entry.binding === binding);
+        if (!has(NATIVE_LOCAL_CONTACT_SHADOW_BINDING)) {
+          merged.push(this.neutralLocalContactShadowEntry);
+        }
+        if (!has(NATIVE_GI_OCT_BINDING) || !has(NATIVE_GI_PROBE_GEOM_BINDING)) {
+          for (const entry of this.neutralGiOctSpecularEntries) {
+            if (!has(entry.binding)) merged.push(entry);
+          }
+        }
+        if (!has(NATIVE_LTC_LUT_BINDING)) {
+          merged.push(this.ltcGgxLutBindingEntry);
+        }
+        if (!has(NATIVE_LOCAL_VSM_SAMPLER_BINDING)) {
+          merged.push(this.localVsmCompareSamplerEntry);
+        }
+        lightingEntries = merged;
+      } else {
+        lightingEntries = state.deferredLightingEntries;
+      }
       this.deferredLighting.encode(encoder, {
         profile: state.deferredProfile,
         width: state.width,
@@ -1952,22 +1917,31 @@ export class NativeSurface {
         deferredGbufView: state.deferredGbufView,
         deferredLocalDirect: state.deferredLocalDirect,
         depth: state.depth,
+        depthPyramid: resolve?.depthPyramid ?? this.currentDepthPyramid,
+        bendSssMask: resolve?.bendSssMask ?? this.currentBendSssMask,
         hdr: state.hdr,
         reactive: state.reactive,
-        lightingEntries: state.deferredLightingEntries,
-        hasActiveLocalPassWork: this.currentHasActiveLocalLightWork,
-        hasActiveLocalShadows: this.currentHasActiveLocalShadows,
-        hasActiveLocalContactShadows: this.currentHasActiveLocalContactShadows,
-        hasActivePunctualLights: this.currentHasActivePunctualLights,
-        hasActiveRectAreaLights: this.currentHasActiveRectAreaLights,
-        reflectionReceivers: state.reflectionReceivers,
-        reflectionLobeCount: state.reflectionLobeCount,
-        reflectionMaxAlpha: this.currentReflectionMaxAlpha
+        lightingEntries,
+        hasActiveSunShadows: resolve?.hasActiveSunShadows ?? this.currentHasActiveSunShadows,
+        hasActiveLocalPassWork: resolve?.hasActiveLocalLightWork ?? this.currentHasActiveLocalLightWork,
+        hasActiveLocalShadows: resolve?.hasActiveLocalShadows ?? this.currentHasActiveLocalShadows,
+        hasActiveLocalContactShadows:
+          resolve?.hasActiveLocalContactShadows ?? this.currentHasActiveLocalContactShadows,
+        reflectionReceivers: resolve?.reflectionReceivers ?? state.reflectionReceivers,
+        reflectionLobeCount: resolve?.reflectionLobeCount ?? state.reflectionLobeCount,
+        reflectionMaxAlpha: resolve?.reflectionMaxAlpha ?? this.currentReflectionMaxAlpha
       });
     }
     this.encoded = true;
     recordNativeFact(encoder, "surface.programRoutes", state.routes.length);
     recordNativeFact(encoder, "surface.dispatchCommands", state.routes.length);
+  }
+
+  encode(encoder: GPUCommandEncoder): void {
+    this.encodeGBuffer(encoder);
+    if (!this.encoded) {
+      this.encodeDeferredResolve(encoder);
+    }
   }
 
   /** Macro dependency seam; callers declare every upstream product, including provider writes. */
@@ -2040,6 +2014,7 @@ export class NativeSurface {
     this.preparedState = null;
     this.prepared = false;
     this.encoded = false;
+    this.gbufferEncoded = false;
   }
 
   abort(): void {
@@ -2060,6 +2035,7 @@ export class NativeSurface {
     this.preparedState = null;
     this.prepared = false;
     this.encoded = false;
+    this.gbufferEncoded = false;
   }
 
   invalidate(): void {
@@ -2076,7 +2052,6 @@ export class NativeSurface {
       throw new Error("NativeSurface release requires a live frame boundary");
     }
     this.bindGroups.clear();
-    this.directional.releaseFrameResources();
     this.deferredLighting.releaseFrameResources();
     this.tiles.releaseFrameResources();
     for (const state of this.roleStates.splice(0)) {
@@ -2115,9 +2090,6 @@ export class NativeSurface {
       if (allocation.ownedHdr !== null) {
         this.releaseResource(allocation.ownedHdr);
       }
-      if (allocation.ownedDirectional) {
-        this.releaseResource(allocation.ownedDirectional);
-      }
       if (allocation.deferredGbuf !== undefined) {
         this.releaseResource(allocation.deferredGbuf);
       }
@@ -2133,9 +2105,6 @@ export class NativeSurface {
     const resources: (GPUBuffer | GPUTexture)[] = [...state.resources];
     if (state.ownsHdr) {
       resources.push(state.hdr);
-    }
-    if (state.allocation.ownedDirectional) {
-      resources.push(state.allocation.ownedDirectional);
     }
     if (state.allocation.deferredGbuf !== undefined) {
       resources.push(state.allocation.deferredGbuf);
@@ -2164,7 +2133,6 @@ export class NativeSurface {
   destroy(): void {
     this.bindGroups.clear();
     this.tiles.destroy();
-    this.directional.destroy();
     this.deferredLighting.destroy();
     for (const state of this.roleStates.splice(0)) {
       this.release(state);

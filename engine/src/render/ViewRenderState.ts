@@ -4,10 +4,8 @@ import { AtmosphereView } from "./environment/AtmosphereView.js";
 import { PrecipitationOcclusionPass } from "./environment/PrecipitationOcclusionPass.js";
 import { PrecipitationPass } from "./environment/PrecipitationPass.js";
 import { LightningBoltPass } from "./environment/LightningBoltPass.js";
-import { NearestDepthPyramid } from "./depth/NearestDepthPyramid.js";
 import { CloudView } from "./environment/CloudView.js";
 import { NativeTransparency } from "./surface/NativeTransparency.js";
-import { XeGtaoTemporal } from "./ao/XeGtaoTemporal.js";
 import { FinalPixelLightingPublication } from "./lighting/FinalPixelLightingPublication.js";
 import { LocalLightWorkGenerator } from "./lighting/LocalLightWorkGenerator.js";
 import { PerspectiveCamera } from "../camera/PerspectiveCamera.js";
@@ -25,7 +23,6 @@ import { RenderTargets } from "./RenderTargets.js";
 import { NativeTemporalSeed } from "./temporal/NativeTemporalSeed.js";
 import { NativeTaaRuntime } from "./temporal/NativeTaaRuntime.js";
 import { GpuRadiometryPass } from "./temporal/GpuRadiometryPass.js";
-import { Fsr3UpscalerRuntime } from "./passes/fsr3/Fsr3UpscalerRuntime.js";
 import { NativeSurface } from "./surface/NativeSurface.js";
 import type { SssrRuntime } from "./reflections/SssrRuntime.js";
 import type { View } from "./View.js";
@@ -41,10 +38,8 @@ export class ViewRenderState {
   readonly radiometry = new RadiometryRuntime();
   readonly targets = new RenderTargets();
   readonly seed: NativeTemporalSeed;
-  ao: XeGtaoTemporal;
   readonly exposure: GpuRadiometryPass;
   readonly nativeTaa: NativeTaaRuntime;
-  readonly fsr3: Fsr3UpscalerRuntime;
   readonly surface: NativeSurface;
   readonly transparency: NativeTransparency;
   clouds: CloudView;
@@ -57,8 +52,6 @@ export class ViewRenderState {
   readonly lighting: FinalPixelLightingPublication;
   readonly localLights: LocalLightWorkGenerator;
   reflection: SssrRuntime | null = null;
-  /** Shared `nearest-depth` producer for SSSR and GI screen probes. */
-  nearestDepth: NearestDepthPyramid | null = null;
   reflectionReady: Promise<void> | null = null;
   reflectionInitialization = 0;
   reflectionRetirement: Promise<void> | null = null;
@@ -102,7 +95,6 @@ export class ViewRenderState {
   ) {
     const device = graphics.device!;
     this.accounting = graphics.resource_accounting;
-    this.ao = new XeGtaoTemporal(device, graphics.resource_accounting, programs?.ao);
     this.seed = new NativeTemporalSeed(device, graphics.resource_accounting, programs?.seed);
     this.exposure = new GpuRadiometryPass(
       device,
@@ -116,8 +108,6 @@ export class ViewRenderState {
       programs?.exposure,
     );
     this.nativeTaa = new NativeTaaRuntime(device, graphics.resource_accounting, programs?.nativeTaa);
-    this.fsr3 = new Fsr3UpscalerRuntime(device, graphics.resource_accounting, programs?.fsr3,
-      graphics.foliage.historyProtection);
     this.surface = new NativeSurface(device, true, graphics, true, programs?.surface);
     this.transparency = new NativeTransparency(graphics);
     this.clouds = new CloudView(device);
@@ -136,9 +126,7 @@ export class ViewRenderState {
     this.resetPending = true;
     this.temporal.invalidate();
     this.nativeTaa.invalidate();
-    this.fsr3.invalidate();
     this.seed.invalidate();
-    this.ao.invalidate();
     this.precipitationOcclusion.invalidate();
     this.precipitation.invalidate();
     this.lightningBolt.invalidate();
@@ -178,9 +166,7 @@ export class ViewRenderState {
     }
     this.stopped = true;
     this.nativeTaa.destroy();
-    this.fsr3.destroy();
     this.seed.destroy();
-    this.ao.destroy();
     this.surface.destroy();
     this.transparency.destroy();
     this.clouds.destroy();
@@ -194,8 +180,6 @@ export class ViewRenderState {
     this.lighting.destroy();
     this.localLights.destroy();
     this.reflection?.destroy();
-    this.nearestDepth?.retire(this.lastFence);
-    this.nearestDepth = null;
     this.targets.destroy();
     for (const output of this.retiredOutputs) {
       this.destroyOutput(output);

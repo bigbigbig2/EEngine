@@ -257,7 +257,7 @@ export function lowerZeroGeometryEnvironment(
     height: state.height,
     settings: bind("settings", (bindings) => bindings.settings)
   });
-  if (policy === "native") {
+  if (policy === "native" || policy === "upscale") {
     color = state.nativeTaa.addToGraph(
       graph,
       {
@@ -272,30 +272,13 @@ export function lowerZeroGeometryEnvironment(
         priorExposure: prior,
         width: state.width,
         height: state.height,
+        outputWidth: state.outputWidth,
+        outputHeight: state.outputHeight,
         inlineClassify,
         temporalSeed: state.seed,
         bindSeed
       },
       (name, resolve) => bind(`native-taa/${name}`, () => resolve(state.nativeTaa))
-    );
-  } else if (policy === "upscale") {
-    color = state.fsr3.addToGraph(
-      graph,
-      {
-        color,
-        depth,
-        motion: products.seed,
-        reactiveMask: temporal?.output ?? mask!,
-        validityMask: temporal?.output ?? mask!,
-        transparencyMask: temporal?.transparency ?? null,
-        preExposure: exposure,
-        priorExposure: prior,
-        width: state.width,
-        height: state.height,
-        outputWidth: state.outputWidth,
-        outputHeight: state.outputHeight
-      },
-      (name, resolve) => bind(`fsr/${name}`, () => resolve(state.fsr3))
     );
   }
   const radiometry = state.exposure.addToGraph(

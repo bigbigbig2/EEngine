@@ -110,12 +110,11 @@ export function renderEmptySceneFrame(
     state.atmosphereView.abort();
     state.fog.abort();
     state.nativeTaa.abort();
-    state.fsr3.abort();
     state.seed.abort();
     state.exposure.abort();
   });
   const zeroClouds = cloudsEnabled;
-  const zeroInlineClassify = policy === "native" && !zeroClouds;
+  const zeroInlineClassify = policy !== "bypass" && !zeroClouds;
   state.seed.prepare(
     state.width,
     state.height,
@@ -134,29 +133,16 @@ export function renderEmptySceneFrame(
     command,
     policy === "bypass" ? "surface-writer" : zeroInlineClassify ? "inline-taa" : "classification"
   );
-  if (policy === "native") {
+  if (policy !== "bypass") {
     state.nativeTaa.prepareFrame(command, {
       width: state.width,
       height: state.height,
+      outputWidth: state.outputWidth,
+      outputHeight: state.outputHeight,
       jitter: [0, 0],
       reset: state.resetPending || !state.seed.frame.previousValid,
       inlineClassify: zeroInlineClassify,
       hasTransparencyMask: zeroClouds,
-      historyReadIndex: state.seed.frame.historyReadIndex
-    });
-  } else if (policy === "upscale") {
-    state.fsr3.prepareFrame(command, {
-      renderWidth: state.width,
-      renderHeight: state.height,
-      outputWidth: state.outputWidth,
-      outputHeight: state.outputHeight,
-      jitter: [0, 0],
-      cameraNear: state.camera.near,
-      cameraFar: state.camera.far,
-      cameraFovY: state.camera.fovRadians,
-      cameraInfiniteFar: state.camera.isInfiniteFar,
-      frameTimeMs: deltaSeconds * 1000,
-      reset: state.resetPending || !state.seed.frame.previousValid,
       historyReadIndex: state.seed.frame.historyReadIndex
     });
   }
@@ -252,15 +238,10 @@ export function renderEmptySceneFrame(
   command.encodeCompiledGraph(compiled, zeroBindings);
   batch.commits.push((fence) => {
     state.atmosphereView.commit();
-    if (policy === "native") {
+    if (policy !== "bypass") {
       state.nativeTaa.commit(fence);
-      state.fsr3.releaseHistory();
-    } else if (policy === "upscale") {
-      state.fsr3.commit(fence);
-      state.nativeTaa.releaseHistory();
     } else {
       state.nativeTaa.releaseHistory();
-      state.fsr3.releaseHistory();
     }
     state.exposure.commit(fence);
     state.historyRuntime = null;
@@ -270,7 +251,6 @@ export function renderEmptySceneFrame(
     state.aoKey = null;
     state.reflectionColorKey = null;
     state.bootstrapShading = false;
-    state.ao.releaseHistory();
     state.surface.releaseFrameResources();
     state.transparency.releaseFrameResources(fence);
     if (!cloudsEnabled) {

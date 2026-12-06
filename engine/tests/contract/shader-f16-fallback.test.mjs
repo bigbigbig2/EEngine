@@ -7,10 +7,10 @@ import {
   NATIVE_GI_DIFFUSE_WGSL,
   nativeGiDiffuseWgsl
 } from "../../.test-dist/shaders/native/native_surface.js";
-import { opaqueDirectionalLightWgsl } from "../../.test-dist/shaders/opaque_directional_light.js";
 import {
   opaqueDeferredEnvGiWgsl,
-  opaqueDeferredLocalLightWgsl
+  opaqueDeferredLocalLightWgsl,
+  opaqueDeferredSunShadowWgsl
 } from "../../.test-dist/shaders/opaque_deferred_lighting.js";
 
 const ENV_PROFILE = {
@@ -48,12 +48,20 @@ test("M4: Pass 2A evaluates 1-tap contact shadow before 14-tap Local VSM, fast-r
   assert.ok(contactIdx < vsmIdx, "1-tap local contact shadow must run before 14-tap Local VSM");
   assert.match(localCode, /if\s*\(dist2 >= bound \* bound\)/);
   assert.match(localCode, /1\.0 \/ \(distance_effective \* distance_effective\)/);
-  assert.match(localCode, /if\s*\(any\(local_direct != vec3f\(0\.0\)\)\)/);
+  assert.match(localCode, /if\s*\(pre_range\.count == 0u\)/);
+  assert.match(localCode, /textureStore\(local_direct_out,/);
 });
 
-test("M4: OpaqueDirectionalLight skips full VisBuffer plane decode at night when sun_active is false", () => {
-  const dirCode = opaqueDirectionalLightWgsl("pcf", true, false, false);
-  assert.match(dirCode, /need_plane = need_directional && \(need_vsm \|\| \(sun_active && cloud_parameters\.control\.x > 0\.0\)\);/);
+test("M4: Pass 2B isolates VSM VGPRs into zero-V5 Sun Shadow Pass and gates Sun VSM at night when sun_active is false", () => {
+  const noShadowCode = opaqueDeferredEnvGiWgsl({ ...ENV_PROFILE, sunShadows: false, clouds: false }, NATIVE_GI_DIFFUSE_WGSL, false);
+  assert.doesNotMatch(noShadowCode, /vsm_sample_directional\(/);
+  assert.doesNotMatch(noShadowCode, /sun_shadow_mask/);
+  const shadowPass2B = opaqueDeferredEnvGiWgsl({ ...ENV_PROFILE, sunShadows: true, vsmFilter: "pcf", clouds: true }, NATIVE_GI_DIFFUSE_WGSL, false);
+  assert.doesNotMatch(shadowPass2B, /vsm_sample_directional\(/);
+  assert.match(shadowPass2B, /sun_shadow_mask/);
+  const sunShadowCode = opaqueDeferredSunShadowWgsl("pcf", true);
+  assert.match(sunShadowCode, /vsm_sample_directional\(/);
+  assert.match(sunShadowCode, /sun_active/);
 });
 
 test("M4: FSR3 Accumulate history_sample uses bit-exact 1-tap fast path & 12-tap polynomial Lanczos2", () => {

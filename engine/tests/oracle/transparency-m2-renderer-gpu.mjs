@@ -300,7 +300,7 @@ export async function runTransparencyM2RendererGpu() {
     renderer.setAmbientOcclusionSettings({ enabled: true });
     await draw(2);
     assert.ok(!renderer.mainFrameGraphEvidence().program.stages.includes("sssr"));
-    assert.ok(!renderer.mainFrameGraphEvidence().program.stages.includes("xe-gtao"));
+    assert.ok(!renderer.mainFrameGraphEvidence().program.stages.includes("contact-ao"));
     renderer.setScreenSpaceReflectionsSettings({ enabled: false });
     renderer.setAmbientOcclusionSettings({ enabled: false });
     // Single layer with known alpha; inspect real attachments at the encoder

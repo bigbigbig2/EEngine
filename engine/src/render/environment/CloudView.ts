@@ -594,7 +594,7 @@ export class CloudView {
           visibility: STAGE_COMPUTE,
           storageTexture: { access: "write-only", format: "rgba16float", viewDimension: "2d" },
         },
-        { binding: 11, visibility: STAGE_COMPUTE, texture: { sampleType: "float", viewDimension: "2d" } },
+        { binding: 11, visibility: STAGE_COMPUTE, texture: { sampleType: "unfilterable-float", viewDimension: "2d" } },
       ],
     });
     this.raymarchPipe = new PreparedComputePipeline(this.device, {
@@ -631,7 +631,7 @@ export class CloudView {
           visibility: STAGE_COMPUTE,
           storageTexture: { access: "write-only", format: "rgba16float", viewDimension: "2d" },
         },
-        { binding: 12, visibility: STAGE_COMPUTE, texture: { sampleType: "float", viewDimension: "2d" } },
+        { binding: 12, visibility: STAGE_COMPUTE, texture: { sampleType: "unfilterable-float", viewDimension: "2d" } },
       ],
     });
     this.resolvePipe = new PreparedComputePipeline(this.device, {

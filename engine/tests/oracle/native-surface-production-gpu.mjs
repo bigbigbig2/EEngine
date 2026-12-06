@@ -196,7 +196,7 @@ export async function runFinalPixelFeatureDemandGpuOracle() {
         const program = renderer._lastFrameGraph.program;
         check(program.stages.includes("vsm") === physicalSun, "VSM stage has no Physical Sun consumer");
         check(program.products.includes("shadow-sampling") === physicalSun, "Shadow product demand mismatch");
-        check(program.stages.includes(scale === 1 ? "native-taa" : "fsr3"), "Temporal domain mismatch");
+        check(program.stages.includes("native-taa"), "Temporal domain mismatch");
         domains.push({ scale, stages: program.stages });
       }
       // Pause/step belongs to the caller's render loop: no render call must
@@ -1152,12 +1152,13 @@ export async function runNativeSurfaceProductionGpuOracle(
     renderer.setResolutionScale(0.75);
     await tick();
     check(
-      renderer._defaultViewState.fsr3.policy === "fsr3" &&
-        renderer._defaultViewState.nativeTaa.histories === null,
-      "Actual upscale frame used the native-only filter or retained native histories"
+      renderer._defaultViewState.temporalPolicy === "upscale" &&
+        renderer._defaultViewState.nativeTaa.histories !== null &&
+        renderer._defaultViewState.nativeTaa.generation > nativePolicyGeneration,
+      "Actual upscale frame did not transition unified NativeTaa/TSR domain cleanly"
     );
     check(!("_nativeTemporal" in renderer), "Retired Native owner survived unification");
-    const upscalePolicyGeneration = renderer._defaultViewState.fsr3.generation;
+    const upscalePolicyGeneration = renderer._defaultViewState.nativeTaa.generation;
     const upscaled = await inspect();
     renderer.setResolutionScale(1);
     await tick();
@@ -1166,10 +1167,9 @@ export async function runNativeSurfaceProductionGpuOracle(
       "Native policy was not restored after upscale"
     );
     check(
-      renderer._defaultViewState.nativeTaa.generation > nativePolicyGeneration &&
-        renderer._defaultViewState.nativeTaa.policy === "native-taa" &&
-        renderer._defaultViewState.fsr3.histories === null,
-      "Native return reused inactive histories or retained upscale histories"
+      renderer._defaultViewState.nativeTaa.generation > upscalePolicyGeneration &&
+        renderer._defaultViewState.nativeTaa.policy === "native-taa",
+      "Native return reused upscale histories"
     );
     const nativeGraph = renderer._lastFrameGraph.compiled.dump();
     check(
@@ -1196,9 +1196,7 @@ export async function runNativeSurfaceProductionGpuOracle(
       "Bypass published phantom color history"
     );
     check(
-      renderer._defaultViewState.nativeTaa.histories === null &&
-        renderer._defaultViewState.fsr3.histories === null &&
-        renderer._defaultViewState.fsr3.policy === null,
+      renderer._defaultViewState.nativeTaa.histories === null,
       "Bypass retained active color domains"
     );
     check(
@@ -1266,9 +1264,7 @@ export async function runNativeSurfaceProductionGpuOracle(
     await tick(new Scene());
     check(
       renderer._defaultViewState.temporalPolicy === null &&
-        renderer._defaultViewState.nativeTaa.histories === null &&
-        renderer._defaultViewState.fsr3.histories === null &&
-        renderer._defaultViewState.fsr3.policy === null,
+        renderer._defaultViewState.nativeTaa.histories === null,
       "Empty scene retained active Temporal color domains"
     );
     check(
@@ -1369,14 +1365,13 @@ export async function runNativeSurfaceProductionGpuOracle(
       const dump = renderer._lastFrameGraph.compiled.dump();
       const stages = renderer._lastFrameGraph.program.stages;
       check(stages.includes("vsm") === shadow, "Feature graph ignored VSM demand");
-      check(stages.includes("xe-gtao") === ao, "Feature graph ignored AO demand");
+      check(stages.includes("contact-ao") === ao, "Feature graph ignored AO demand");
       check(dump.passes.some((p) => /Bloom\//.test(p.name)) === bloom, "Feature graph ignored Bloom demand");
       check(
         renderer._defaultViewState.temporalPolicy === (scale === 1 ? "native" : "upscale"),
         "Noninteger domain used wrong Temporal owner"
       );
-      const activeTemporalOwner =
-        scale === 1 ? renderer._defaultViewState.nativeTaa : renderer._defaultViewState.fsr3;
+      const activeTemporalOwner = renderer._defaultViewState.nativeTaa;
       check(
         renderer._defaultViewState.seed.readIndex === activeTemporalOwner.readIndex,
         "Feature combination published divergent Temporal roles"
@@ -1529,7 +1524,8 @@ export async function runNativeSurfaceProductionGpuOracle(
     );
     const dump = renderer.mainFrameGraphEvidence();
     check(
-      JSON.stringify(dump).includes("NativeSurface/native opaque"),
+      JSON.stringify(dump).includes("NativeSurface/GBuffer") ||
+        JSON.stringify(dump).includes("NativeSurface/native opaque"),
       "Production FrameProgram did not use NativeSurface"
     );
     check(
@@ -1607,7 +1603,7 @@ export async function runNativeSurfaceProductionGpuOracle(
       "LocalLightWork",
       "FinalPixelLighting"
     ];
-    const temporalOwners = ["NativeTemporalSeed", "NativeTaaRuntime", "Fsr3UpscalerRuntime"];
+    const temporalOwners = ["NativeTemporalSeed", "NativeTaaRuntime"];
     const beforeDestroy = ledger.snapshot();
     check(
       nativeOwners.every((owner) => (beforeDestroy.owners[owner]?.buffer ?? 0) > 0),
@@ -1616,8 +1612,7 @@ export async function runNativeSurfaceProductionGpuOracle(
     const memory = renderer.graphics.memoryEvidence();
     for (const [name, owner] of [
       ["NativeTemporalSeed", renderer._defaultViewState.seed],
-      ["NativeTaaRuntime", renderer._defaultViewState.nativeTaa],
-      ["Fsr3UpscalerRuntime", renderer._defaultViewState.fsr3]
+      ["NativeTaaRuntime", renderer._defaultViewState.nativeTaa]
     ]) {
       const bytes = beforeDestroy.owners[name];
       check(

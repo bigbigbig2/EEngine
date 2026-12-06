@@ -27,12 +27,11 @@ export type FrameProduct =
   | "final-transparency-mask"
   | "environment-resolved-hdr"
   | "reflection-surface"
-  | "nearest-depth"
+  | "deferred-gbuf"
   | "indirect-diffuse"
   | "indirect-specular"
   | "opaque-reflected-radiance"
   | "surface-radiance"
-  | "opaque-directional"
   | "temporal-response"
   | "ao-preview-radiance"
   | "debug-color"
@@ -56,18 +55,17 @@ export type FrameProgramStage =
   | "precipitation-occlusion"
   | "hzb"
   | "local-light-work"
-  | "xe-gtao"
   | "vsm"
-  | "nearest-depth"
-  | "global-illumination"
-  | "sssr"
-  | "surface"
   | "clouds"
+  | "surface-gbuffer"
+  | "contact-ao"
+  | "global-illumination"
+  | "surface"
+  | "temporal-classification"
+  | "sssr"
   | "transparency"
   | "environment-resolve"
-  | "temporal-classification"
   | "native-taa"
-  | "fsr3"
   | "temporal-bypass"
   | "precipitation"
   | "lightning-bolt"
@@ -226,7 +224,7 @@ const PRODUCT_SPEC: Readonly<
     version: "frame",
   },
   "reconstructed-color": {
-    producer: "fsr3",
+    producer: "native-taa",
     domain: "output-full",
     format: "rgba16float",
     value: "working-linear pre-exposed",
@@ -333,13 +331,13 @@ const PRODUCT_SPEC: Readonly<
     invalid: "zero invalid record",
     version: "frame",
   },
-  "nearest-depth": {
-    producer: "nearest-depth",
+  "deferred-gbuf": {
+    producer: "surface-gbuffer",
     domain: "internal-full",
-    format: "r32float",
-    value: "full precision nearest reverse depth pyramid",
-    coverage: "logical mip0 borrows final depth; owned nearest mips1..6",
-    invalid: "zero reverse depth",
+    format: "rgba32uint",
+    value: "compact dual-layer deferred G-Buffer",
+    coverage: "full internal lit opaque winners",
+    invalid: "invalid frame tag",
     version: "frame",
   },
   "indirect-specular": {
@@ -367,15 +365,6 @@ const PRODUCT_SPEC: Readonly<
     value: "working-linear pre-exposed",
     coverage: "full internal",
     invalid: "clear color",
-    version: "frame",
-  },
-  "opaque-directional": {
-    producer: "surface",
-    domain: "internal-full",
-    format: "rgba16float",
-    value: "unexposed Rec709 solar irradiance and VSM visibility",
-    coverage: "full internal opaque winners",
-    invalid: "zero irradiance and unit visibility",
     version: "frame",
   },
   "ao-preview-radiance": {
@@ -442,10 +431,10 @@ const PRODUCT_SPEC: Readonly<
     version: "frame",
   },
   "indirect-visibility": {
-    producer: "xe-gtao",
-    domain: "internal-full",
-    format: "r8unorm",
-    value: "profile-specific scalar R8 or packed directional R32 unexposed visibility",
+    producer: "contact-ao",
+    domain: "internal-half",
+    format: "rg16float",
+    value: "profile-specific scalar RG16F [ao, reverseZ] or packed directional R32 unexposed visibility",
     coverage: "visible opaque surface",
     invalid: "visibility one",
     version: "frame",
@@ -516,8 +505,8 @@ const PRODUCT_SPEC: Readonly<
   hzb: {
     producer: "hzb",
     domain: "internal-half",
-    format: "rg16float",
-    value: "hierarchical depth range",
+    format: "rg32float",
+    value: "unified min/max reverse depth pyramid",
     coverage: "full internal pyramid",
     invalid: "history invalid",
     version: "history-role",
@@ -561,10 +550,14 @@ const INPUT_CONTRACTS: Readonly<
   "reflection-surface": {
     "surface-radiance": { domain: "internal-full", value: "working-linear pre-exposed" },
   },
-  "nearest-depth": { depth: { domain: "internal-full", value: "reverse depth" } },
+  "deferred-gbuf": {
+    visibility: { domain: "internal-full", value: "packed VisibilityKey" },
+    "meshlet-work": { domain: "gpu-work", value: "bounded GPU MeshletWork" },
+    depth: { domain: "internal-full", value: "reverse depth" },
+  },
   "indirect-specular": {
     "reflection-surface": { domain: "internal-full", value: "packed Native base/coat receiver and baseline" },
-    "nearest-depth": { domain: "internal-full", value: "full precision nearest reverse depth pyramid" },
+    hzb: { domain: "internal-half", value: "unified min/max reverse depth pyramid" },
     "surface-radiance": { domain: "internal-full", value: "working-linear pre-exposed" },
     "temporal-seed": {
       domain: "internal-full",
@@ -632,8 +625,8 @@ const INPUT_CONTRACTS: Readonly<
   "ao-preview-radiance": {
     depth: { domain: "internal-full", value: "reverse depth" },
     "indirect-visibility": {
-      domain: "internal-full",
-      value: "profile-specific scalar R8 or packed directional R32 unexposed visibility",
+      domain: "internal-half",
+      value: "profile-specific scalar RG16F [ao, reverseZ] or packed directional R32 unexposed visibility",
     },
   },
   "debug-color": {
@@ -647,8 +640,8 @@ const INPUT_CONTRACTS: Readonly<
     depth: { domain: "internal-full", value: "reverse depth" },
     "meshlet-work": { domain: "gpu-work", value: "bounded GPU MeshletWork" },
     "indirect-visibility": {
-      domain: "internal-full",
-      value: "profile-specific scalar R8 or packed directional R32 unexposed visibility",
+      domain: "internal-half",
+      value: "profile-specific scalar RG16F [ao, reverseZ] or packed directional R32 unexposed visibility",
     },
   },
   "bloom-hdr": { "reconstructed-color": { domain: "output-full", value: "working-linear pre-exposed" } },
@@ -660,7 +653,7 @@ const INPUT_CONTRACTS: Readonly<
   },
   "indirect-diffuse": {
     depth: { domain: "internal-full", value: "reverse depth" },
-    "nearest-depth": { domain: "internal-full", value: "full precision nearest reverse depth pyramid" },
+    hzb: { domain: "internal-half", value: "unified min/max reverse depth pyramid" },
     "shadow-sampling": { domain: "gpu-work", value: "post-content VSM sampling contract" },
   },
   "temporal-response": { visibility: { domain: "internal-full", value: "packed VisibilityKey" } },
@@ -706,7 +699,7 @@ const INPUT_CONTRACTS: Readonly<
     depth: { domain: "internal-full", value: "reverse depth" },
   },
   "surface-radiance": {
-    "opaque-directional": { domain: "internal-full", value: "unexposed Rec709 solar irradiance and VSM visibility" },
+    "deferred-gbuf": { domain: "internal-full", value: "compact dual-layer deferred G-Buffer" },
     // Native bilaterally upsamples a half-extent D (quality profile: full).
     "indirect-diffuse": {
       domain: "internal-half",
@@ -716,21 +709,17 @@ const INPUT_CONTRACTS: Readonly<
     "meshlet-work": { domain: "gpu-work", value: "bounded GPU MeshletWork" },
     "local-light-work": { domain: "gpu-work", value: "finalized bounded local-light work" },
     "indirect-visibility": {
-      domain: "internal-full",
-      value: "profile-specific scalar R8 or packed directional R32 unexposed visibility",
+      domain: "internal-half",
+      value: "profile-specific scalar RG16F [ao, reverseZ] or packed directional R32 unexposed visibility",
     },
+    hzb: { domain: "internal-half", value: "unified min/max reverse depth pyramid" },
     "shadow-sampling": { domain: "gpu-work", value: "post-content VSM sampling contract" },
     depth: { domain: "internal-full", value: "reverse depth" },
   },
   "indirect-visibility": {
-    "meshlet-work": { domain: "gpu-work", value: "bounded GPU MeshletWork" },
-    visibility: { domain: "internal-full", value: "packed VisibilityKey" },
+    "deferred-gbuf": { domain: "internal-full", value: "compact dual-layer deferred G-Buffer" },
+    hzb: { domain: "internal-half", value: "unified min/max reverse depth pyramid" },
     depth: { domain: "internal-full", value: "reverse depth" },
-  },
-  "opaque-directional": {
-    visibility: { domain: "internal-full", value: "packed VisibilityKey" },
-    "meshlet-work": { domain: "gpu-work", value: "bounded GPU MeshletWork" },
-    "shadow-sampling": { domain: "gpu-work", value: "post-content VSM sampling contract" },
   },
   "shadow-sampling": {
     "shadow-geometry-work": {
@@ -945,7 +934,7 @@ function dependencies(product: FrameProduct, request: FrameProgramRequest): read
     case "indirect-diffuse":
       return [
         "depth",
-        "nearest-depth",
+        "hzb",
         ...(request.physicalEnvironment &&
         (request.shadowProfile === "vsm-directional-high" || request.shadowProfile === "vsm-directional-bounded")
           ? ["shadow-sampling" as const]
@@ -953,12 +942,12 @@ function dependencies(product: FrameProduct, request: FrameProgramRequest): read
       ];
     case "reflection-surface":
       return ["surface-radiance"];
-    case "nearest-depth":
-      return ["depth"];
+    case "deferred-gbuf":
+      return ["visibility", "meshlet-work", "depth"];
     case "indirect-specular":
       return [
         "reflection-surface",
-        "nearest-depth",
+        "hzb",
         "surface-radiance",
         "temporal-seed",
         "temporal-response",
@@ -1093,12 +1082,13 @@ function dependencies(product: FrameProduct, request: FrameProgramRequest): read
       ];
     case "temporal-response":
       return ["visibility"];
-    case "surface-radiance":
+    case "surface-radiance": {
+      const usesDeferred = frameUsesDeferredGBuffer(request);
       return [
         "visibility",
         "meshlet-work",
         "depth",
-        ...(request.physicalEnvironment && !request.bootstrapShading && (request.hasOpaqueLit ?? request.hasLit) ? ["opaque-directional" as const] : []),
+        ...(usesDeferred ? ["deferred-gbuf" as const] : []),
         ...((request.hasLit && !request.bootstrapShading) || request.fog ? ["local-light-work" as const] : []),
         ...(request.globalIllumination !== undefined ? ["indirect-diffuse" as const] : []),
         ...(request.physicalEnvironment &&
@@ -1106,12 +1096,13 @@ function dependencies(product: FrameProduct, request: FrameProgramRequest): read
           request.shadowProfile === "vsm-directional-bounded")
           ? ["shadow-sampling" as const]
           : []),
-        ...(request.aoProfile !== "off" ? ["indirect-visibility" as const] : []),
+        ...(request.aoProfile !== "off" ? ["indirect-visibility" as const, "hzb" as const] : []),
       ];
-    case "indirect-visibility":
-      return ["visibility", "depth", "meshlet-work"];
-    case "opaque-directional":
-      return ["visibility", "meshlet-work", ...(request.shadowProfile === "vsm-directional-high" || request.shadowProfile === "vsm-directional-bounded" ? ["shadow-sampling" as const] : [])];
+    }
+    case "indirect-visibility": {
+      const usesDeferred = frameUsesDeferredGBuffer(request);
+      return ["depth", "hzb", ...(usesDeferred ? ["deferred-gbuf" as const] : [])];
+    }
     case "shadow-demand":
       return [];
     case "shadow-allocation":
@@ -1150,7 +1141,24 @@ export function frameTemporalPolicy(request: {
   return native ? "native" : "upscale";
 }
 
-/** True when Native 1.0 TAA consumes Seed/response/identity inline without a separate mask pass. */
+/** True when scene uses G-Buffer-First split (`NativeSurface/GBuffer` -> AO/GI -> `DeferredResolve`). */
+export function frameUsesDeferredGBuffer(request: {
+  hasLit: boolean;
+  bootstrapShading?: boolean;
+  hasOpaqueLit?: boolean;
+  activeSets: readonly number[];
+  debugView?: RenderDebugView;
+}): boolean {
+  return (
+    request.hasLit &&
+    !request.bootstrapShading &&
+    (request.hasOpaqueLit ?? request.hasLit) &&
+    request.activeSets.length > 0 &&
+    nativeSurfaceDebugMode(request.debugView) === 0
+  );
+}
+
+/** True when Native TAA / Native TSR consumes Seed/response/identity inline without a separate mask pass. */
 export function frameUsesInlineTemporalClassification(request: {
   internalWidth: number;
   internalHeight: number;
@@ -1166,7 +1174,7 @@ export function frameUsesInlineTemporalClassification(request: {
     request.debugView === RenderDebugViewValue.Velocity ||
     request.debugView === RenderDebugViewValue.HistoryValidity ||
     request.debugView === RenderDebugViewValue.Reactive;
-  return policy === "native" && !request.hasTransparency && !request.clouds && !temporalDebug;
+  return policy !== "bypass" && !request.hasTransparency && !request.clouds && !temporalDebug;
 }
 
 function productSpec(product: FrameProduct, request: Extract<FrameProgramRequest, { kind: "scene" }>) {
@@ -1176,14 +1184,18 @@ function productSpec(product: FrameProduct, request: Extract<FrameProgramRequest
   }
   if (product === "indirect-visibility") {
     const mode = request.aoProfile === "off" ? "fast" : (request.aoProfile ?? "fast");
-    return { ...spec, format: AO_PROFILES[mode].format };
+    return {
+      ...spec,
+      domain: AO_PROFILES[mode].rate === 1 ? ("internal-full" as const) : ("internal-half" as const),
+      format: AO_PROFILES[mode].format,
+    };
   }
   if (product !== "reconstructed-color") {
     return spec;
   }
   const policy = frameTemporalPolicy(request);
   const producer: FrameProgramStage =
-    policy === "bypass" ? "temporal-bypass" : policy === "native" ? "native-taa" : "fsr3";
+    policy === "bypass" ? "temporal-bypass" : "native-taa";
   return { ...spec, producer, version: policy === "bypass" ? ("frame" as const) : ("history-role" as const) };
 }
 
@@ -1209,7 +1221,13 @@ function createProgram(request: FrameProgramRequest, key: string): FrameProgram 
     });
   }
   const directLighting = (request.hasLit && !request.bootstrapShading) || !!request.fog;
-  const buildHzb = request.previousHzb || request.currentHzbLateRecheck;
+  const usesDeferred = frameUsesDeferredGBuffer(request);
+  const buildHzb =
+    request.previousHzb ||
+    request.currentHzbLateRecheck ||
+    request.globalIllumination !== undefined ||
+    isSssrProfile(request.reflectionProfile) ||
+    request.aoProfile !== "off";
   const visiting = new Set<FrameProduct>();
   const visited = new Set<FrameProduct>();
   const ordered: FrameProduct[] = [];
@@ -1220,9 +1238,9 @@ function createProgram(request: FrameProgramRequest, key: string): FrameProgram 
     visiting.add(product);
     for (const dependency of dependencies(product, request)) {
       const declared = INPUT_CONTRACTS[product][dependency];
-      // D's extent follows the GI profile; Native's bilateral consumer accepts both.
+      // D and indirect-visibility extents follow their profile; bilateral consumers accept both.
       const expected =
-        declared !== undefined && dependency === "indirect-diffuse"
+        declared !== undefined && (dependency === "indirect-diffuse" || dependency === "indirect-visibility")
           ? { ...declared, domain: productSpec(dependency, request).domain }
           : declared;
       const actual = productSpec(dependency, request);
@@ -1277,12 +1295,10 @@ function createProgram(request: FrameProgramRequest, key: string): FrameProgram 
     request.localShadows
       ? ["vsm" as const]
       : []),
-    ...(request.aoProfile !== "off" ? ["xe-gtao" as const] : []),
-    ...(request.globalIllumination !== undefined || isSssrProfile(request.reflectionProfile)
-      ? ["nearest-depth" as const]
-      : []),
-    ...(request.globalIllumination !== undefined ? ["global-illumination" as const] : []),
     ...(request.clouds ? ["clouds" as const] : []),
+    ...(usesDeferred ? ["surface-gbuffer" as const] : []),
+    ...(request.aoProfile !== "off" ? ["contact-ao" as const] : []),
+    ...(request.globalIllumination !== undefined ? ["global-illumination" as const] : []),
     "surface",
     ...(needTemporalMask ? ["temporal-classification" as const] : []),
     ...(isSssrProfile(request.reflectionProfile) ? ["sssr" as const] : []),
@@ -1290,7 +1306,7 @@ function createProgram(request: FrameProgramRequest, key: string): FrameProgram 
     ...(request.hasTransparency || request.physicalEnvironment || request.environmentSource !== "none"
       ? ["environment-resolve" as const]
       : []),
-    policy === "bypass" ? "temporal-bypass" : policy === "native" ? "native-taa" : "fsr3",
+    policy === "bypass" ? "temporal-bypass" : "native-taa",
     ...(request.precipitation && request.debugView !== RenderDebugViewValue.AmbientOcclusionTemporal
       ? ["precipitation" as const]
       : []),
@@ -1346,11 +1362,7 @@ function createProgram(request: FrameProgramRequest, key: string): FrameProgram 
       ...(directLighting ? ["local-light-work"] : []),
       "depth",
       "swapchain",
-      ...(policy === "native"
-        ? ["native-taa-history", "native-taa-constants"]
-        : policy === "upscale"
-          ? ["fsr3-history", "fsr3-constants"]
-          : []),
+      ...(policy !== "bypass" ? ["native-taa-history", "native-taa-constants"] : []),
       "temporal-seed-history",
       ...(isSssrProfile(request.reflectionProfile) ? ["sssr-owner-history", "sssr-settings"] : []),
       ...(buildHzb ? ["hzb"] : []),

@@ -106,6 +106,7 @@ export class FogView {
   private readonly parametersBuffer: GPUBuffer;
   private readonly volumesBuffer: GPUBuffer;
   private readonly linearSampler: GPUSampler;
+  private readonly nonFilteringSampler: GPUSampler;
   private readonly dummyVolumeTex: GPUTexture;
   private readonly dummyVolumeView: GPUTextureView;
   private readonly dummyCloudParams: GPUBuffer;
@@ -149,6 +150,11 @@ export class FogView {
       addressModeV: "clamp-to-edge",
       addressModeW: "clamp-to-edge",
     });
+    this.nonFilteringSampler = device.createSampler({
+      label: "FogView/vsm non-filtering",
+      minFilter: "nearest",
+      magFilter: "nearest",
+    });
     this.dummyVolumeTex = device.createTexture({
       label: "FogView/dummy 1x1x1",
       size: [1, 1, 1],
@@ -172,7 +178,7 @@ export class FogView {
     this.dummyHzbTex = device.createTexture({
       label: "FogView/dummy HZB",
       size: [1, 1],
-      format: "rg16float",
+      format: "rg32float",
       usage: GPUTextureUsage.TEXTURE_BINDING,
     });
     this.dummyHzbView = this.dummyHzbTex.createView({ dimension: "2d" });
@@ -232,9 +238,63 @@ export class FogView {
     const key = `${withShadows}/${withLocalLights}`;
     let pipeline = this.injectPipelines.get(key);
     if (pipeline === undefined) {
+      const group0Layout = this.device.createBindGroupLayout({
+        label: `FogView/InjectGroup0 ${key}`,
+        entries: [
+          { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+          { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+          { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+          { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+          { binding: 4, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float", viewDimension: "2d" } },
+          { binding: 5, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float", viewDimension: "2d" } },
+          { binding: 6, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float", viewDimension: "2d" } },
+          { binding: 7, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float", viewDimension: "3d" } },
+          { binding: 8, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } },
+          { binding: 9, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } },
+          {
+            binding: 10,
+            visibility: GPUShaderStage.COMPUTE,
+            storageTexture: { access: "write-only", format: "rgba16float", viewDimension: "3d" },
+          },
+          { binding: 11, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+          { binding: 12, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float", viewDimension: "2d-array" } },
+          { binding: 13, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float", viewDimension: "2d" } },
+          {
+            binding: 14,
+            visibility: GPUShaderStage.COMPUTE,
+            texture: { sampleType: "unfilterable-float", viewDimension: "2d" },
+          },
+        ],
+      });
+      const bindGroupLayouts: GPUBindGroupLayout[] = [group0Layout];
+      if (withShadows || withLocalLights) {
+        const group1Entries: GPUBindGroupLayoutEntry[] = [];
+        if (withShadows) {
+          group1Entries.push(
+            { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+            { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+            { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "depth", viewDimension: "2d" } },
+            { binding: 3, visibility: GPUShaderStage.COMPUTE, sampler: { type: "non-filtering" } }
+          );
+        }
+        if (withLocalLights) {
+          group1Entries.push(
+            { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+            { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+            { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+            { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } }
+          );
+        }
+        bindGroupLayouts.push(
+          this.device.createBindGroupLayout({
+            label: `FogView/InjectGroup1 ${key}`,
+            entries: group1Entries,
+          })
+        );
+      }
       pipeline = new PreparedComputePipeline(this.device, {
         label: `FogView/InjectAndScatter ${key}`,
-        layout: "auto",
+        layout: this.device.createPipelineLayout({ bindGroupLayouts }),
         compute: {
           module: this.device.createShaderModule({
             code: volumetricFogInjectScatterWgsl(withShadows, withLocalLights),
@@ -629,7 +689,8 @@ export class FogView {
               size: vsm.descriptors.size,
             },
           },
-          { binding: 2, resource: vsm.atlas }
+          { binding: 2, resource: vsm.atlas },
+          { binding: 3, resource: this.nonFilteringSampler }
         );
       }
       if (withLocalLights && localLightWork !== null) {

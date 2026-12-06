@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import "../webgpu-test-globals.mjs";
 import { buildFrameProgram, FrameProgramCache } from "../../.test-dist/render/program/FrameProgram.js";
 import { lowerFrameProgram } from "../../.test-dist/render/program/FrameProgramLowering.js";
 import { assertFrameProgramBindings } from "../../.test-dist/render/program/FrameProgramBindings.js";
@@ -43,14 +44,14 @@ test("VT FrameGraph admits the complete image format set and rejects impossible 
   }
 });
 
-test("explicit bootstrap omits shadow/directional/AO/reflection products without changing full demand", () => {
+test("explicit bootstrap omits shadow/AO/reflection products without changing full demand", () => {
   const bootstrap = buildFrameProgram({ ...scene, bootstrapShading: true, aoProfile: "off",
     reflectionProfile: "off", shadowProfile: "shadow-disabled" });
-  for (const product of ["opaque-directional", "shadow-demand", "shadow-sampling"]) {
+  for (const product of ["shadow-demand", "shadow-sampling"]) {
     assert.equal(bootstrap.products.includes(product), false);
   }
   const full = buildFrameProgram({ ...scene, shadowProfile: "vsm-directional-high" });
-  assert.ok(full.products.includes("opaque-directional"));
+  assert.ok(full.products.includes("deferred-gbuf"));
   assert.ok(full.products.includes("shadow-demand"));
   assert.notEqual(bootstrap.key, full.key);
 });
@@ -64,11 +65,12 @@ test("native material and VT diagnostics consume the actual Surface before recon
   }
 });
 
-test("GI is the single indirect-diffuse producer after VSM and before Surface", () => {
+test("GI is the single indirect-diffuse producer after VSM, unified HZB, and G-Buffer, before DeferredResolve", () => {
   const program = buildFrameProgram({ ...scene, globalIllumination: "performance", shadowProfile: "vsm-directional-high" });
   const stages = program.stages;
   assert.ok(stages.indexOf("vsm") < stages.indexOf("global-illumination"));
-  assert.ok(stages.indexOf("nearest-depth") < stages.indexOf("global-illumination"));
+  assert.ok(stages.indexOf("hzb") < stages.indexOf("global-illumination"));
+  assert.ok(stages.indexOf("surface-gbuffer") < stages.indexOf("global-illumination"));
   assert.ok(stages.indexOf("global-illumination") < stages.indexOf("surface"));
   const diffuse = program.facts.find((fact) => fact.product === "indirect-diffuse");
   assert.equal(diffuse.producer, "global-illumination");
@@ -77,23 +79,32 @@ test("GI is the single indirect-diffuse producer after VSM and before Surface", 
   assert.deepEqual(diffuse.consumers, ["surface"]);
   // Performance D is half extent; Native bilaterally upsamples.
   assert.deepEqual(diffuse.extent, [320, 180]);
-  const nearest = program.facts.find((fact) => fact.product === "nearest-depth");
-  assert.equal(nearest.producer, "nearest-depth");
-  assert.deepEqual(nearest.consumers, ["global-illumination"]);
+  const hzb = program.facts.find((fact) => fact.product === "hzb");
+  assert.equal(hzb.producer, "hzb");
+  assert.equal(hzb.format, "rg32float");
+  assert.ok(hzb.consumers.includes("global-illumination"));
   const quality = buildFrameProgram({ ...scene, globalIllumination: "quality" });
   assert.deepEqual(quality.facts.find((fact) => fact.product === "indirect-diffuse").extent, [640, 360]);
   assert.notEqual(quality.key, program.key);
   assert.equal(program.facts.some((fact) => /residual|gi-source|surfel/.test(fact.product)), false);
 });
 
-test("nearest depth has one producer shared by GI and SSSR", () => {
-  const program = buildFrameProgram({ ...scene, globalIllumination: "performance", reflectionProfile: "base-coat" });
-  const nearest = program.facts.filter((fact) => fact.product === "nearest-depth");
-  assert.equal(nearest.length, 1);
-  assert.deepEqual([...nearest[0].consumers].sort(), ["global-illumination", "sssr"]);
-  assert.equal(program.stages.filter((stage) => stage === "nearest-depth").length, 1);
-  const off = buildFrameProgram(scene);
-  assert.equal(off.products.includes("nearest-depth"), false);
+test("unified rg32float HZB pyramid has one producer shared by GI, SSSR, and ContactAO", () => {
+  const program = buildFrameProgram({
+    ...scene,
+    previousHzb: false,
+    currentHzbLateRecheck: false,
+    globalIllumination: "performance",
+    reflectionProfile: "base-coat",
+    aoProfile: "fast",
+  });
+  const hzb = program.facts.filter((fact) => fact.product === "hzb");
+  assert.equal(hzb.length, 1);
+  assert.equal(hzb[0].format, "rg32float");
+  assert.deepEqual([...hzb[0].consumers].sort(), ["contact-ao", "global-illumination", "sssr", "surface"]);
+  assert.equal(program.stages.filter((stage) => stage === "hzb").length, 1);
+  const off = buildFrameProgram({ ...scene, previousHzb: false, currentHzbLateRecheck: false });
+  assert.equal(off.products.includes("hzb"), false);
   assert.equal(off.products.includes("indirect-diffuse"), false);
 });
 
@@ -172,8 +183,7 @@ test("Frame Program closes the current scene product demand with a structural ke
   const unlit = buildFrameProgram({ ...scene, hasLit: false });
   assert.ok(!unlit.products.includes("local-light-work"));
   assert.deepEqual(first.facts.find((fact) => fact.product === "temporal-seed").consumers, [
-    "temporal-classification",
-    "fsr3",
+    "native-taa",
   ]);
   assert.ok(!first.products.includes("shading-work"));
   assert.deepEqual(first.facts.find((fact) => fact.product === "visibility").extent, [640, 360]);
@@ -188,14 +198,15 @@ test("local-light occupancy depends on raw winner/depth and cannot force Geometr
   assert.ok(program.bindingRoles.includes("local-light-work"));
 });
 
-test("lit scalar AO closes a same-frame producer while off and unlit omit it", () => {
+test("lit ContactAO runs after surface-gbuffer and before surface while off and unlit omit it", () => {
   const high = buildFrameProgram({ ...scene, aoProfile: "directional" });
   const off = buildFrameProgram({ ...scene, aoProfile: "off" });
-  assert.ok(high.stages.includes("xe-gtao"));
+  assert.ok(high.stages.includes("contact-ao"));
   assert.ok(high.products.includes("indirect-visibility"));
   assert.deepEqual(high.facts.find((fact) => fact.product === "indirect-visibility").consumers, ["surface"]);
-  assert.ok(high.stages.indexOf("xe-gtao") < high.stages.indexOf("surface"));
-  assert.ok(!off.stages.includes("xe-gtao"));
+  assert.ok(high.stages.indexOf("surface-gbuffer") < high.stages.indexOf("contact-ao"));
+  assert.ok(high.stages.indexOf("contact-ao") < high.stages.indexOf("surface"));
+  assert.ok(!off.stages.includes("contact-ao"));
   assert.ok(!off.products.includes("indirect-visibility"));
   assert.notEqual(high.key, off.key);
   assert.throws(
@@ -203,14 +214,15 @@ test("lit scalar AO closes a same-frame producer while off and unlit omit it", (
     /lit Surface consumer/u,
   );
   const unlit = buildFrameProgram({ ...scene, hasLit: false, aoProfile: "off" });
-  assert.ok(!unlit.stages.includes("xe-gtao"));
+  assert.ok(!unlit.stages.includes("contact-ao"));
 });
 
-test("manual AO profiles select strict full output formats and structural identities", () => {
+test("manual AO profiles select strict half-res output formats and structural identities", () => {
   const fast = buildFrameProgram({ ...scene, aoProfile: "fast" });
   const reference = buildFrameProgram({ ...scene, aoProfile: "reference" });
   assert.notEqual(fast.key, reference.key);
-  assert.equal(fast.facts.find((fact) => fact.product === "indirect-visibility").format, "r8unorm");
+  assert.equal(fast.facts.find((fact) => fact.product === "indirect-visibility").format, "rg16float");
+  assert.deepEqual(fast.facts.find((fact) => fact.product === "indirect-visibility").extent, [320, 180]);
   assert.equal(reference.facts.find((fact) => fact.product === "indirect-visibility").format, "r32uint");
   assert.throws(() => buildFrameProgram({ ...scene, aoProfile: "adaptive" }), /manual fixed profile/);
 });
@@ -362,20 +374,21 @@ test("Frame Program lowering wires owner resource contracts through Present", ()
       throw new Error("feature-off HZB was accessed");
     },
   };
-  const fsr3 = {
+  const nativeTaa = {
     assertPreparedFrame() {},
     addToGraph(graph, input, bind) {
       const history = graph.import_resource(
-        "test/FSR3 history",
+        "test/NativeTSR history",
         { kind: "imported" },
         bind("history", (runtime) => runtime.history),
       );
-      const pass = graph.add("test/FSR3", {}, () => {});
+      const pass = graph.add("test/NativeTSR", {}, () => {});
       pass.read(input.color);
       pass.read(input.depth);
-      pass.read(input.motion);
-      pass.read(input.reactiveMask);
-      pass.read(input.validityMask);
+      if (input.seed !== undefined) pass.read(input.seed);
+      if (input.identity !== undefined) pass.read(input.identity);
+      if (input.previousIdentity !== undefined) pass.read(input.previousIdentity);
+      if (input.temporalMask !== undefined) pass.read(input.temporalMask);
       pass.read(history);
       pass.read(input.preExposure);
       pass.read(input.priorExposure);
@@ -462,7 +475,7 @@ test("Frame Program lowering wires owner resource contracts through Present", ()
     localLightWork: null,
     finalPixelLighting: null,
     localLightCounters: resource,
-    fsr3,
+    nativeTaa,
     temporalSeed,
     vsm: null,
     vsmFrame: null,
@@ -624,8 +637,8 @@ test("Frame Program lowering wires owner resource contracts through Present", ()
       }),
     /texture bank 0:0 publication/,
   );
-  const currentHzb = { width: 320, height: 180, format: "rg16float" };
-  const previousHzb = { width: 320, height: 180, format: "rg16float" };
+  const currentHzb = { width: 320, height: 180, format: "rg32float" };
+  const previousHzb = { width: 320, height: 180, format: "rg32float" };
   const validHzb = {
     width: 320,
     height: 180,
@@ -658,8 +671,7 @@ test("Frame Program lowering wires owner resource contracts through Present", ()
       "test/Visibility",
       "NativeExecutionTiles/classify and publish",
       "NativeSurface/native opaque",
-      "test/Seed classification",
-      "test/FSR3",
+      "test/NativeTSR",
       "test/Radiometry",
       "test/Bloom",
       "test/Present",
@@ -670,12 +682,10 @@ test("Frame Program lowering wires owner resource contracts through Present", ()
   assert.ok(
     !dump.resources.some((entry) => /material-versions|previous-camera|geometry-metadata/.test(entry.name)),
   );
-  assert.ok(!pass("test/Seed classification").reads.includes(producedFrameInstances));
   for (const [producer, consumer] of [
     ["test/Visibility", "NativeSurface/native opaque"],
-    ["NativeSurface/native opaque", "test/Seed classification"],
-    ["test/Seed classification", "test/FSR3"],
-    ["test/FSR3", "test/Radiometry"],
+    ["NativeSurface/native opaque", "test/NativeTSR"],
+    ["test/NativeTSR", "test/Radiometry"],
     ["test/Bloom", "test/Present"],
   ]) {
     assert.ok(pass(consumer).dependencies.includes(pass(producer).id), `${producer} -> ${consumer}`);
@@ -688,7 +698,7 @@ test("Frame Program lowering wires owner resource contracts through Present", ()
         entry.name.startsWith("Lighting/"),
     ),
   );
-  assert.equal(dump.resources.find((entry) => entry.name === "test/FSR3 history").binding, "fsr3/history");
+  assert.equal(dump.resources.find((entry) => entry.name === "test/NativeTSR history").binding, "native-taa/history");
   const lut = { transmittance: {}, multiScattering: {}, worldSkyView: {}, irradiance: {} };
   const environment = {
     parameters: { size: 176 },
@@ -720,9 +730,8 @@ test("Frame Program lowering wires owner resource contracts through Present", ()
       "test/Visibility",
       "NativeExecutionTiles/classify and publish",
       "NativeSurface/native opaque",
-      "test/Seed classification",
       "test/Environment Resolve",
-      "test/FSR3",
+      "test/NativeTSR",
       "test/Radiometry",
       "test/Bloom",
       "test/Present",
@@ -845,12 +854,14 @@ test("SSSR declares finite opaque correction and selected debug dependencies", (
   assert.notEqual(on.key, off.key);
   for (const product of [
     "reflection-surface",
-    "nearest-depth",
+    "hzb",
     "indirect-specular",
     "opaque-reflected-radiance",
   ]) {
     assert.ok(on.products.includes(product));
-    assert.ok(!off.products.includes(product));
+    if (product !== "hzb") {
+      assert.ok(!off.products.includes(product));
+    }
   }
   assert.ok(on.stages.indexOf("surface") < on.stages.indexOf("sssr"));
   assert.ok(on.stages.indexOf("sssr") < on.stages.indexOf("environment-resolve"));
@@ -873,12 +884,11 @@ test("AO temporal preview declares an internal color producer before reconstruct
   for (const internalWidth of [1280, 640]) {
     const request = { ...scene, internalWidth, internalHeight: internalWidth * 9 / 16, aoProfile: "directional" };
     const preview = buildFrameProgram({ ...request, debugView: "ambient-occlusion-temporal" });
-    const expectedTemporalStage = internalWidth === 1280 ? "native-taa" : "fsr3";
     assert.ok(preview.products.includes("ao-preview-radiance"));
     assert.deepEqual(preview.facts.find((f) => f.product === "ao-preview-radiance").extent,
       [request.internalWidth, request.internalHeight]);
-    assert.deepEqual(preview.facts.find((f) => f.product === "ao-preview-radiance").consumers, [expectedTemporalStage]);
-    assert.equal(preview.products.includes("temporal-mask"), internalWidth !== 1280);
+    assert.deepEqual(preview.facts.find((f) => f.product === "ao-preview-radiance").consumers, ["native-taa"]);
+    assert.equal(preview.products.includes("temporal-mask"), false);
     assert.ok(preview.facts.find((f) => f.product === "environment-resolved-hdr").consumers.includes("radiometry"));
     assert.ok(!preview.facts.find((f) => f.product === "reconstructed-color").consumers.includes("radiometry"));
     const raw = buildFrameProgram({ ...request, debugView: "ambient-occlusion" });

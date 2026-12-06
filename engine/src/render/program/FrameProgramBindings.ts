@@ -1,7 +1,5 @@
-import type { XeGtaoTemporal } from "../ao/XeGtaoTemporal.js";
 import { ambientOcclusionConsumer } from "../ao/AmbientOcclusionSettings.js";
 import type { GiRendererFrame } from "../gi/GiRenderer.js";
-import type { NearestDepthPyramid } from "../depth/NearestDepthPyramid.js";
 import type { ScreenSpaceReflectionsSettings } from "../reflections/ScreenSpaceReflectionsSettings.js";
 import type { SssrRuntime } from "../reflections/SssrRuntime.js";
 import type { FinalPixelLightingFrame } from "../lighting/FinalPixelLightingPublication.js";
@@ -11,7 +9,6 @@ import type { GpuRenderWorldRuntime } from "../../gpu/GpuRenderWorld.js";
 import type { HierarchicalZBuffer } from "../HierarchicalZBuffer.js";
 import type { GPUViewContext } from "../ViewContext.js";
 import type { PackedVisibilityJob } from "../features/VisibilityFeature.js";
-import type { Fsr3UpscalerRuntime } from "../passes/fsr3/Fsr3UpscalerRuntime.js";
 import type { NativeTaaRuntime } from "../temporal/NativeTaaRuntime.js";
 import type { NativeTemporalSeed } from "../temporal/NativeTemporalSeed.js";
 import type { GpuRadiometryPass } from "../temporal/GpuRadiometryPass.js";
@@ -30,8 +27,6 @@ export type SceneFrameBindings = Readonly<{
   kind: "scene";
   /** The only `indirect-diffuse` producer (scheme S GI) of this View. */
   gi?: GiRendererFrame | null;
-  /** Per-View owner of the shared `nearest-depth` product. */
-  nearestDepth?: NearestDepthPyramid | null;
   virtualTextures?: VirtualTextureResidency | null;
   deviceEpoch: number;
   diagnosticsCounterBuffer?: GPUBuffer;
@@ -55,9 +50,7 @@ export type SceneFrameBindings = Readonly<{
   reflectionReset: boolean;
   reflectionDebugLobe: 0 | 1;
   nativeTaa: NativeTaaRuntime;
-  fsr3: Fsr3UpscalerRuntime;
   temporalSeed: NativeTemporalSeed;
-  aoTemporal: XeGtaoTemporal;
   /** Successful submissions for this View, independent of other View renders. */
   aoSampleIndex: number;
   radiometry: GpuRadiometryPass;
@@ -140,12 +133,6 @@ export function assertFrameProgramBindings(plan: FrameProgram, bindings: FramePr
   if ((request.globalIllumination !== undefined) !== (bindings.gi != null)) {
     throw new Error("FrameProgram GI producer and consumer are not atomically ready");
   }
-  if (
-    (request.globalIllumination !== undefined || (request.reflectionProfile ?? "off") !== "off") &&
-    bindings.nearestDepth == null
-  ) {
-    throw new Error("FrameProgram nearest depth consumers require its View owner");
-  }
   if (!!request.hasTransparency !== (bindings.runtime.nativeMaterials?.hasTransparency ?? false)) {
     throw new Error("Frame Program transparency publication changed");
   }
@@ -227,7 +214,7 @@ export function assertFrameProgramBindings(plan: FrameProgram, bindings: FramePr
       bindings.hzb.height !== height ||
       current.width !== width ||
       current.height !== height ||
-      current.format !== "rg16float"
+      current.format !== "rg32float"
     ) {
       throw new Error("Frame Program current HZB descriptor changed");
     }
@@ -236,7 +223,7 @@ export function assertFrameProgramBindings(plan: FrameProgram, bindings: FramePr
       if (
         previous.width !== width ||
         previous.height !== height ||
-        previous.format !== "rg16float" ||
+        previous.format !== "rg32float" ||
         previous === current
       ) {
         throw new Error("Frame Program previous HZB descriptor changed or aliases current");
@@ -372,10 +359,8 @@ export function assertFrameProgramBindings(plan: FrameProgram, bindings: FramePr
     }
   }
   const temporalPolicy = frameTemporalPolicy(request);
-  if (temporalPolicy === "native") {
-    bindings.nativeTaa.assertPreparedFrame(request.internalWidth, request.internalHeight);
-  } else if (temporalPolicy === "upscale") {
-    bindings.fsr3.assertPreparedFrame(
+  if (temporalPolicy === "native" || temporalPolicy === "upscale") {
+    bindings.nativeTaa.assertPreparedFrame(
       request.internalWidth,
       request.internalHeight,
       request.outputWidth,

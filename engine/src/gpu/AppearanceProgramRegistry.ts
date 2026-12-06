@@ -6,6 +6,10 @@ import {
 
 export interface OpaqueDeferredLightingDescriptorProfile {
   readonly physicalSun: boolean;
+  readonly sunShadows?: boolean;
+  readonly vsmFilter?: "point" | "stable-pcf" | "soft-pcss";
+  readonly clouds?: boolean;
+  readonly bendSss?: boolean;
   readonly globalIllumination: boolean;
   readonly localLights: boolean;
   readonly localShadows: boolean;
@@ -16,10 +20,6 @@ export interface OpaqueDeferredLightingDescriptorProfile {
 
 /** Explicit compute resource profile; no implicit/auto pipeline layouts. */
 export interface AppearanceProgramDescriptor {
-  readonly opaqueDirectional?: {
-    readonly filter: "point" | "stable-pcf" | "soft-pcss";
-    readonly clouds: boolean;
-  };
   readonly deferredLighting?: OpaqueDeferredLightingDescriptorProfile;
   readonly source: string;
   readonly entryPoint: string;
@@ -550,7 +550,6 @@ function snapshotDescriptor(value: AppearanceProgramDescriptor): AppearanceProgr
   );
   return Object.freeze({
     source: value.source,
-    ...(value.opaqueDirectional ? { opaqueDirectional: Object.freeze({ ...value.opaqueDirectional }) } : {}),
     ...(value.deferredLighting ? { deferredLighting: Object.freeze({ ...value.deferredLighting }) } : {}),
     entryPoint: value.entryPoint,
     workgroupSize: value.workgroupSize,

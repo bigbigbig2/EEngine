@@ -435,32 +435,33 @@ export async function runM1NativeTaaPostSkyGpu(sharedDevice) {
     // 7. Policy transitions & mutual history retirement (native -> upscale -> native -> bypass)
     const evNative1 = renderer.temporalHistoryEvidence(view);
     assert.equal(evNative1.temporalPolicy, "native");
-    assert.ok(evNative1.nativeTaaAllocatedBytes > 84);
+    assert.ok(evNative1.nativeTaaAllocatedBytes > 116);
     assert.ok(evNative1.fsr3AllocatedBytes < 1024, `FSR3 history leaked on native: ${evNative1.fsr3AllocatedBytes}`);
 
     view.configure({ renderScale: 0.67 });
     await stepFrames(2);
     const evUpscale = renderer.temporalHistoryEvidence(view);
     assert.equal(evUpscale.temporalPolicy, "upscale");
-    assert.ok(evUpscale.fsr3AllocatedBytes > 10000);
+    assert.equal(evUpscale.reconstruction, "native-tsr");
+    assert.ok(evUpscale.nativeTaaAllocatedBytes > 10000);
     assert.equal(
-      evUpscale.nativeTaaAllocatedBytes,
-      84,
-      `NativeTaa history leaked on upscale: ${evUpscale.nativeTaaAllocatedBytes}`,
+      evUpscale.fsr3AllocatedBytes,
+      0,
+      `Retired FSR3 history leaked on upscale: ${evUpscale.fsr3AllocatedBytes}`,
     );
 
     view.configure({ renderScale: 1 });
     await stepFrames(2);
     const evNative2 = renderer.temporalHistoryEvidence(view);
     assert.equal(evNative2.temporalPolicy, "native");
-    assert.ok(evNative2.nativeTaaAllocatedBytes > 84);
+    assert.ok(evNative2.nativeTaaAllocatedBytes > 116);
     assert.ok(evNative2.fsr3AllocatedBytes < 1024, `FSR3 history leaked after upscale->native: ${evNative2.fsr3AllocatedBytes}`);
 
     renderer.fsr3_enabled = false;
     await stepFrames(2);
     const evBypass = renderer.temporalHistoryEvidence(view);
     assert.equal(evBypass.temporalPolicy, "bypass");
-    assert.equal(evBypass.nativeTaaAllocatedBytes, 84);
+    assert.equal(evBypass.nativeTaaAllocatedBytes, 116);
     assert.ok(evBypass.fsr3AllocatedBytes < 1024);
     renderer.fsr3_enabled = true;
     await stepFrames(2);

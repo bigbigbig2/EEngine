@@ -137,7 +137,7 @@ fn sssr_depth_at_mip(pixel: vec2i, mip: i32) -> f32 {
   if (mip == 0) {
     return textureLoad(final_depth, pixel, 0);
   }
-  return textureLoad(depth_hierarchy, pixel, mip - 1).x;
+  return textureLoad(depth_hierarchy, pixel, mip - 1).y;
 }
 fn sssr_uv(pixel: vec2i) -> vec2f {
   return (vec2f(pixel) + vec2f(0.5)) / vec2f(frame.dimensions.xy);

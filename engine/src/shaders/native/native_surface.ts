@@ -710,6 +710,10 @@ export function nativeSurfaceDescriptor(
   const deferredProfile = deferred
     ? {
         physicalSun: !!profile.physicalSun,
+        sunShadows: !!profile.physicalSun,
+        vsmFilter: profile.vsmFilter ?? ("stable-pcf" as const),
+        clouds: !!profile.clouds,
+        bendSss: false,
         globalIllumination: !!profile.globalIllumination,
         localLights: profile.localLights !== false,
         localShadows: !!profile.localShadows && profile.localLights !== false,
@@ -719,9 +723,6 @@ export function nativeSurfaceDescriptor(
       }
     : undefined;
   return {
-    ...(profile.finalPixel && profile.physicalSun && !profile.unlit && !profile.forward && !profile.bootstrap
-      ? { opaqueDirectional: { filter: profile.vsmFilter ?? "stable-pcf", clouds: !!profile.clouds } }
-      : {}),
     ...(deferredProfile ? { deferredLighting: deferredProfile } : {}),
     source,
     entryPoint: "main",
@@ -747,7 +748,7 @@ export function nativeSurfaceBindingGroups(
 ): readonly (readonly GPUBindGroupLayoutEntry[])[] {
   const fusedSun = true;
   const deferred = isDeferredLightingProfile(profile);
-  const directionalProduct = !!profile.finalPixel && !!profile.physicalSun && !profile.forward && !profile.bootstrap;
+  const directionalProduct = false;
   const localShadows = !!profile.localShadows && !!profile.finalPixel && !profile.unlit && profile.localLights !== false;
   const localContactShadows =
     !!profile.localContactShadows && !!profile.finalPixel && !profile.unlit && profile.localLights !== false;
@@ -886,7 +887,7 @@ export function nativeSurfaceBindingGroups(
         : []),
       ...((profile.ambientOcclusion ?? "off") === "off"
         ? []
-        : [texture(11, profile.ambientOcclusion === "directional" ? "uint" : "float")])
+        : [texture(11, profile.ambientOcclusion === "directional" ? "uint" : "unfilterable-float")])
     );
     if (profile.finalPixel && profile.globalIllumination) {
       lighting.push(texture(17, "uint"), texture(18, "uint"), texture(19, "unfilterable-float"));
@@ -986,7 +987,7 @@ export function nativeSurfaceShadingWgsl(
 ): { lighting: string; material: string } {
   const costSlice = profile.costSlice ?? "G";
   const fusedSun = true;
-  const directionalProduct = !!profile.finalPixel && !!profile.physicalSun && !profile.forward && !profile.bootstrap;
+  const directionalProduct = false;
   const localShadows = !!profile.localShadows && !!profile.finalPixel && !profile.unlit && profile.localLights !== false;
   const localContactShadows =
     !!profile.localContactShadows && !!profile.finalPixel && !profile.unlit && profile.localLights !== false;
@@ -1151,7 +1152,8 @@ ${OPAQUE_DEFERRED_PACK_WGSL}
       : "let canopy_atten = 1.0;"
   }
   let base_radiance = select(vec3f(0.0), max(material.emissive, vec3f(0.0)), shading_view.lighting_mode == 0u || shading_view.lighting_mode == 8u);
-  deferred_surface_write(pixel, material, mapped_normal, normal, base_radiance, canopy_atten, deferred_seed_meta);
+  let receives_shadow = (resolved.flags & ${GPU_INSTANCE_FLAGS.ReceivesShadow}u) != 0u;
+  deferred_surface_write(pixel, material, mapped_normal, normal, base_radiance, canopy_atten, deferred_seed_meta, receives_shadow);
 `;
     return { lighting: deferredLighting, material: deferredMaterial };
   }
@@ -1221,10 +1223,14 @@ fn native_surface_occlusion(pixel: vec2u, normal: vec3f, material_visibility: f3
     (profile.ambientOcclusion ?? "off") === "off"
       ? `return NativeSurfaceOcclusion(1.0, material_visibility, material_visibility, normal, normal);`
       : profile.ambientOcclusion !== "directional"
-        ? `let at = vec2i(min(pixel, textureDimensions(ambient_occlusion) - vec2u(1u)));
+        ? `let ao_dims = textureDimensions(ambient_occlusion, 0);
+  let scaled = vec2i((vec2f(pixel) + vec2f(0.5)) * (vec2f(ao_dims) / max(vec2f(settings.dimensions.xy), vec2f(1.0))));
+  let at = clamp(scaled, vec2i(0), vec2i(ao_dims) - vec2i(1));
   let visibility = textureLoad(ambient_occlusion, at, 0).x;
   return NativeSurfaceOcclusion(visibility, material_visibility, min(visibility, material_visibility), normal, normal);`
-        : `let at = vec2i(min(pixel, textureDimensions(ambient_occlusion) - vec2u(1u)));
+        : `let ao_dims = textureDimensions(ambient_occlusion, 0);
+  let scaled = vec2i((vec2f(pixel) + vec2f(0.5)) * (vec2f(ao_dims) / max(vec2f(settings.dimensions.xy), vec2f(1.0))));
+  let at = clamp(scaled, vec2i(0), vec2i(ao_dims) - vec2i(1));
   let decoded = xe_decode_directional(textureLoad(ambient_occlusion, at, 0).x);
   var bent_normal = normal;
   if (decoded.w < 1.0) {
@@ -1511,7 +1517,7 @@ export function nativeSurfaceWgsl(
 ): string {
   const costSlice = profile.costSlice ?? "G";
   const fusedSun = true;
-  const directionalProduct = !!profile.finalPixel && !!profile.physicalSun && !profile.forward && !profile.bootstrap;
+  const directionalProduct = false;
   const localShadows = !!profile.localShadows && !!profile.finalPixel && !profile.unlit && profile.localLights !== false;
   const localContactShadows =
     !!profile.localContactShadows && !!profile.finalPixel && !profile.unlit && profile.localLights !== false;

@@ -26,7 +26,6 @@ import {
   type SssrDebug
 } from "../reflections/SssrDebug.js";
 import { VSM_FILTER_NOISE_PHASES } from "../../gpu/GpuVsmFilterAbi.js";
-import { OPAQUE_DIRECTIONAL_VIEW_BYTES } from "../../shaders/opaque_directional_light.js";
 import {
   NATIVE_GI_OCT_BINDING,
   NATIVE_GI_PROBE_GEOM_BINDING
@@ -49,9 +48,7 @@ import type { BloomPass } from "../passes/BloomPass.js";
 import type { LocalLightWorkGenerator } from "../lighting/LocalLightWorkGenerator.js";
 import type { VisibilityCounterPass } from "../passes/VisibilityCounterPass.js";
 import type { EnvironmentResolvePass } from "../passes/EnvironmentResolvePass.js";
-import type { XeGtaoPreparationPass } from "../ao/XeGtaoPreparationPass.js";
-import type { XeGtaoMainPass } from "../ao/XeGtaoMainPass.js";
-import type { XeGtaoFilterPass } from "../ao/XeGtaoFilterPass.js";
+import type { ContactAoPass } from "../ao/ContactAoPass.js";
 import { xeGtaoNoiseIndex } from "../ao/XeGtaoNoise.js";
 import type { VsmDepthBoundsPass } from "../vsm/VsmDepthBoundsPass.js";
 import type { VsmReceiverDemandPass } from "../vsm/VsmReceiverDemandPass.js";
@@ -62,6 +59,7 @@ import type { VsmAllocationFrame } from "../vsm/VsmResidency.js";
 import type { EmptyFrameBindings, FrameProgramBindings, SceneFrameBindings } from "./FrameProgramBindings.js";
 import {
   frameTemporalPolicy,
+  frameUsesDeferredGBuffer,
   frameUsesInlineTemporalClassification,
   type FrameProgram,
   type FrameProduct
@@ -89,9 +87,7 @@ export type FrameProgramOwners = Readonly<{
   debug: RenderDebugViewPass;
   environmentResolve: EnvironmentResolvePass;
   localLightWork: LocalLightWorkGenerator;
-  xeGtaoPreparation: XeGtaoPreparationPass;
-  xeGtaoMain: XeGtaoMainPass;
-  xeGtaoFilter: XeGtaoFilterPass;
+  contactAo: ContactAoPass;
   vsmDepthBounds: VsmDepthBoundsPass;
   vsmReceiverDemand: VsmReceiverDemandPass;
   vsmAllocatePages: VsmAllocatePagesPass;
@@ -478,7 +474,7 @@ function compileSceneGraph(
             ...bindings.view.gpu_camera_state.viewProjectionMatrix,
             bindings.runtime.nativeMaterials?.publication.rasterClasses.some((route) => route.hashed) &&
             temporalFilterEnabled
-              ? bindings.fsr3.preparedFrameIndex % 16
+              ? bindings.nativeTaa.preparedFrameIndex % 16
               : 0
           ],
           media:
@@ -1078,68 +1074,7 @@ function compileSceneGraph(
     (request.debugView === undefined ||
       request.debugView === RenderDebugViewValue.None ||
       request.debugView === RenderDebugViewValue.AmbientOcclusionTemporal);
-  const aoProducts =
-    request.aoProfile !== "off"
-      ? (() => {
-          if (!plan.stages.includes("xe-gtao") || !plan.products.includes("indirect-visibility")) {
-            throw new Error("Frame Program omitted the requested XeGTAO producer");
-          }
-          const prepared = graph.withStage("xe-gtao", "xeGtaoPreparation", () =>
-            owners.xeGtaoPreparation.addToGraph(graph, {
-              width: result.frame.domain.width,
-              height: result.frame.domain.height,
-              depth: result.frame.depth,
-              frame: bind("xe-gtao-frame", (bindings) => ({
-                camera: bindings.view.gpu_camera_state,
-                radiusMeters: bindings.ambientOcclusion.radiusMeters,
-                farRadiusMeters: bindings.ambientOcclusionFarRadiusMeters,
-                metersPerWorldUnit: bindings.ambientOcclusion.metersPerWorldUnit,
-                strength: bindings.ambientOcclusion.strength,
-                finalValuePower: bindings.ambientOcclusion.finalValuePower,
-                noiseIndex: xeGtaoNoiseIndex(
-                  bindings.aoSampleIndex,
-                  temporalAoConsumer,
-                  bindings.ambientOcclusion.mode
-                )
-              }))
-            })
-          );
-          const main = graph.withStage("xe-gtao", "xeGtaoMain", () =>
-            owners.xeGtaoMain.addToGraph(graph, {
-              prepared,
-              mode: request.aoProfile === "off" ? "fast" : (request.aoProfile ?? "fast")
-            })
-          );
-          const visibility = graph.withStage("xe-gtao", "xeGtaoFilter", () =>
-            owners.xeGtaoFilter.addToGraph(graph, {
-              prepared,
-              main,
-              temporal: !AO_PROFILES[main.mode].directional
-                ? {
-                    owner: initial.aoTemporal,
-                    bind: (name, resolve) =>
-                      bind(`ao-history/${name}`, (bindings) => resolve(bindings.aoTemporal)),
-                    visibility: result.frame.visibilityKey,
-                    instances: frameInstancesAfterShadow,
-                    work: result.frame.meshletWork.records,
-                    seedView
-                  }
-                : undefined
-            })
-          );
-          const descriptor = graph.getDescriptor(visibility.texture);
-          if (
-            descriptor?.kind !== "transient_texture" ||
-            descriptor.format !== AO_PROFILES[main.mode].format ||
-            visibility.width !== result.frame.domain.width ||
-            visibility.height !== result.frame.domain.height
-          ) {
-            throw new Error("XeGTAO final visibility has an invalid directional texture shape");
-          }
-          return { prepared, main, visibility };
-        })()
-      : undefined;
-  const directionalAo = aoProducts?.visibility.texture;
+  const usesDeferred = frameUsesDeferredGBuffer(request);
   const bindRadiometry = (
     name: string,
     resolve: (runtime: import("../temporal/GpuRadiometryPass.js").GpuRadiometryPass) => GPUBuffer
@@ -1209,6 +1144,16 @@ function compileSceneGraph(
   let reactive = -1;
   let seed = -1;
   let identity = -1;
+  let directionalAo: ResourceId | undefined;
+  let giField: ResourceId | undefined;
+  let giVisibility: ResourceId | undefined;
+  let giMeta: ResourceId | undefined;
+  let giOctFiltered: ResourceId | undefined;
+  let giProbeGeom: ResourceId | undefined;
+  let groundCoverVis: ResourceId | undefined;
+  let groundCoverDepth: ResourceId | undefined;
+  let bendSssMask: ResourceId | undefined;
+  let localBendSssMask: ResourceId | undefined;
   const vtResources: ResourceId[] = [];
   let vtFeedback: ResourceId | undefined;
   if (request.virtualTextureBanks) {
@@ -1230,93 +1175,6 @@ function compileSceneGraph(
         "VT/feedback",
         { kind: "imported" },
         bind("vt-feedback", (bindings) => bindings.virtualTextures!.frameFeedback)
-      )
-    );
-  }
-  // Shared nearest reverse-Z pyramid: one producer, read by GI and SSSR.
-  let nearestDepth: ResourceId | undefined;
-  if (request.globalIllumination !== undefined || isSssrProfile(request.reflectionProfile)) {
-    const nearest = graph.withStage("nearest-depth", "NearestDepth", () =>
-      graph.add("NearestDepth/reverse-Z mips 1..6", nativeFrame, (data, resources, context) => {
-        const depth = resources.get(result.frame.depth) as GPUTexture & { gpu_texture?: GPUTexture };
-        data.bindings.nearestDepth!.encode(context.encoder as GPUCommandContext, depth.gpu_texture ?? depth);
-      })
-    );
-    nearest.read(result.frame.depth);
-    nearestDepth = nearest.write(
-      graph.import_resource(
-        "NearestDepth/pyramid",
-        { kind: "imported" },
-        bind("nearest-depth", (bindings) => bindings.nearestDepth!.texture)
-      )
-    );
-  }
-  let giField: ResourceId | undefined;
-  let giVisibility: ResourceId | undefined;
-  let giMeta: ResourceId | undefined;
-  let giOctFiltered: ResourceId | undefined;
-  let giProbeGeom: ResourceId | undefined;
-  if (request.globalIllumination !== undefined) {
-    const gi = graph.withStage("global-illumination", "GI", () =>
-      graph.add("GI/world compose and screen probes", nativeFrame, (data, resources, context) => {
-        const frame = data.bindings;
-        const texture = (id: ResourceId): GPUTexture => {
-          const value = resources.get(id) as GPUTexture & { gpu_texture?: GPUTexture };
-          return value.gpu_texture ?? value;
-        };
-        frame.gi!.owner.encode(frame.gi!, {
-          depth: texture(result.frame.depth),
-          nearest: texture(nearestDepth!),
-          // B1 View gather reads the frame's winner surfaces directly (no G-buffer).
-          camera: frame.view.gpu_camera_state.buffer,
-          geometry: nativeWinnerGeometry(frame.job.prepared.execution, frame.runtime),
-          visibility: texture(result.frame.visibilityKey)
-        });
-      })
-    );
-    gi.read(result.frame.visibilityKey);
-    gi.read(windField);
-    for (const id of [result.frame.depth, nearestDepth, ...vtResources]) {
-      if (id !== undefined && id !== null) {
-        gi.read(id);
-      }
-    }
-    if (vtFeedback !== undefined) {
-      vtFeedback = gi.write(vtFeedback);
-    }
-    giField = gi.write(
-      graph.import_resource(
-        "GI/indirect diffuse D",
-        { kind: "imported" },
-        bind("gi-diffuse", (bindings) => bindings.gi!.diffuse)
-      )
-    );
-    giVisibility = gi.write(
-      graph.import_resource(
-        "GI/sky visibility",
-        { kind: "imported" },
-        bind("gi-visibility", (bindings) => bindings.gi!.visibility)
-      )
-    );
-    giMeta = gi.write(
-      graph.import_resource(
-        "GI/probe metadata",
-        { kind: "imported" },
-        bind("gi-identity", (bindings) => bindings.gi!.identity)
-      )
-    );
-    giOctFiltered = gi.write(
-      graph.import_resource(
-        "GI/probe octahedral filtered",
-        { kind: "imported" },
-        bind("gi-oct-filtered", (bindings) => bindings.gi!.octFiltered)
-      )
-    );
-    giProbeGeom = gi.write(
-      graph.import_resource(
-        "GI/probe geometry",
-        { kind: "imported" },
-        bind("gi-probe-geom", (bindings) => bindings.gi!.probeGeometry)
       )
     );
   }
@@ -1377,7 +1235,7 @@ function compileSceneGraph(
       if (frame.environment !== null) {
         entries.push(
           { binding: 14, resource: frame.environment.luts.views.transmittance },
-          { binding: 20, resource: owners.surface.directional.solarSampler },
+          { binding: 20, resource: owners.surface.solarSampler },
           ...nativeSurfacePhysicalSunEntries({
             parameters: frame.environment.parameters
           })
@@ -1387,36 +1245,33 @@ function compileSceneGraph(
     }
     return entries;
   };
-  let directional: ResourceId | undefined;
-  const prepareNative = (
-    data: { bindings: SceneFrameBindings },
-    resources: { get(id: ResourceId): unknown }
-  ): NativeSurfaceFrame => {
-      const frame = data.bindings;
-      const material = frame.runtime.nativeMaterials!;
-      const texture = (id: ResourceId): GPUTexture => {
-        const resource = resources.get(id) as GPUTexture & { gpu_texture?: GPUTexture };
-        return resource.gpu_texture ?? resource;
-      };
-      const entries = nativeLightingEntries(frame, resources);
-      if (giField !== undefined && giVisibility !== undefined && giMeta !== undefined) {
+  const appendLateResolveLightingEntries = (
+    frame: SceneFrameBindings,
+    resources: { get(id: ResourceId): unknown },
+    entries: GPUBindGroupEntry[],
+    includeSurfaceWeather = true
+  ): void => {
+    const material = frame.runtime.nativeMaterials!;
+    const texture = (id: ResourceId): GPUTexture => {
+      const resource = resources.get(id) as GPUTexture & { gpu_texture?: GPUTexture };
+      return resource.gpu_texture ?? resource;
+    };
+    if (giField !== undefined && giVisibility !== undefined && giMeta !== undefined) {
+      entries.push(
+        { binding: 17, resource: resolveTextureView(resources.get(giField)) },
+        { binding: 18, resource: resolveTextureView(resources.get(giVisibility)) },
+        { binding: 19, resource: resolveTextureView(resources.get(giMeta)) }
+      );
+      if (giOctFiltered !== undefined && giProbeGeom !== undefined) {
         entries.push(
-          { binding: 17, resource: resolveTextureView(resources.get(giField)) },
-          { binding: 18, resource: resolveTextureView(resources.get(giVisibility)) },
-          { binding: 19, resource: resolveTextureView(resources.get(giMeta)) }
+          { binding: NATIVE_GI_OCT_BINDING, resource: resolveTextureView(resources.get(giOctFiltered)) },
+          { binding: NATIVE_GI_PROBE_GEOM_BINDING, resource: { buffer: resources.get(giProbeGeom) as GPUBuffer } }
         );
-        if (giOctFiltered !== undefined && giProbeGeom !== undefined) {
-          entries.push(
-            { binding: NATIVE_GI_OCT_BINDING, resource: resolveTextureView(resources.get(giOctFiltered)) },
-            { binding: NATIVE_GI_PROBE_GEOM_BINDING, resource: { buffer: resources.get(giProbeGeom) as GPUBuffer } }
-          );
-        }
-      } else if (material.giConsumed) {
-        // No GI producer this frame (GI off, or not live yet): every Final Pixel
-        // program consumes bindings 17/18/19 (design §3.4); the neutral 1x1 meta
-        // (a = 0) keeps diffuse/specular IBL exactly without shader recompilation.
-        entries.push(...owners.surface.neutralGiEntries);
       }
+    } else if (material.giConsumed) {
+      entries.push(...owners.surface.neutralGiEntries);
+    }
+    if (includeSurfaceWeather) {
       if (surfaceWeatherUniform !== undefined && precipitationOcclusionPacked !== undefined) {
         entries.push(
           { binding: 23, resource: { buffer: resources.get(surfaceWeatherUniform) as GPUBuffer } },
@@ -1431,80 +1286,306 @@ function compileSceneGraph(
       } else {
         entries.push(owners.surface.neutralCanopyVolumeEntry);
       }
-      if (localBendSssMask !== undefined) {
-        entries.push({
-          binding: NATIVE_LOCAL_CONTACT_SHADOW_BINDING,
-          resource: texture(localBendSssMask).createView({
-            dimension: "2d-array",
-            baseArrayLayer: 0,
-            arrayLayerCount: BEND_SSS_MAX_LOCAL_LIGHTS
-          })
-        });
-      } else {
-        entries.push(owners.surface.neutralLocalContactShadowEntry);
-      }
-      const surfaceFrame: NativeSurfaceFrame = {
-        diagnostic: {
-          mode: nativeSurfaceDebugMode(request.debugView),
-          source: frame.virtualTextures?.debugSelection.source ?? 0xffffffff,
-          borders: frame.virtualTextures?.debugSelection.borders ?? false
-        },
-        virtualFeedback: frame.virtualTextures?.frameFeedback,
-        width: request.internalWidth,
-        height: request.internalHeight,
-        generation: 1,
-        generationSource: frame.job.prepared.execution.refs,
-        frameIndex: frame.frameIndex,
-        lightingDiagnostic: frame.view.environment.scene.physical_environment.lightingDiagnostic,
-        giContactOcclusion: giField !== undefined ? (frame.gi?.owner.contactOcclusion ?? 0) : 0,
-        giWorldCandidate: frame.gi?.active === true,
-        cameraPosition: [
-          frame.camera.worldMatrix[12]!,
-          frame.camera.worldMatrix[13]!,
-          frame.camera.worldMatrix[14]!
-        ],
-        preExposure: resources.get(gpuPreviousExposure) as GPUBuffer,
-        viewMatrix: frame.camera.viewMatrix,
-        camera: frame.view.gpu_camera_state.buffer,
-        output: texture(nativeHdr),
-        directional: directional === undefined ? undefined : texture(directional),
-        reflections:
-          reflectionSurface < 0
-            ? undefined
-            : {
-                receivers: resources.get(reflectionSurface) as GPUBuffer,
-                maxAlpha: screenSpaceReflectionsMaxAlpha(frame.screenSpaceReflections),
-                lobeCount: request.reflectionProfile === "base" ? 1 : 2
-              },
-        visibility: texture(result.frame.visibilityKey),
-        depth: frame.depth.gpu_texture,
-        reactive: texture(reactive),
-        temporalActive: frameTemporalPolicy(request) !== "bypass",
-        mipBias:
-          request.internalWidth < request.outputWidth ? Math.log2(request.internalWidth / request.outputWidth) : 0,
-        temporal: {
-          seed: texture(seed),
-          identity: texture(identity),
-          viewBuffer: resources.get(seedView) as GPUBuffer
-        },
-        geometry: nativeWinnerGeometry(frame.job.prepared.execution, frame.runtime),
-        publication: material.publication,
-        routes: material.routes,
-        lightingEntries: entries,
-        wind: frame.view.globalWind.bindings,
-        hasActiveLocalLightWork:
-          frame.view.environment.lights.activeLocalLightIds.length > 0 ||
-          frame.view.environment.lights.directionalLights.count > 0,
-        hasActiveLocalShadows: Boolean(frame.localVsm?.active),
-        hasActiveLocalContactShadows: (frame.heroContactLights?.length ?? 0) > 0
-      };
-      owners.surface.prepareFrameNow(surfaceFrame);
-      return surfaceFrame;
+    }
+    if (localBendSssMask !== undefined) {
+      entries.push({
+        binding: NATIVE_LOCAL_CONTACT_SHADOW_BINDING,
+        resource: texture(localBendSssMask).createView({
+          dimension: "2d-array",
+          baseArrayLayer: 0,
+          arrayLayerCount: BEND_SSS_MAX_LOCAL_LIGHTS
+        })
+      });
+    } else {
+      entries.push(owners.surface.neutralLocalContactShadowEntry);
+    }
   };
-  let groundCoverVis: ResourceId | undefined;
-  let groundCoverDepth: ResourceId | undefined;
-  let bendSssMask: ResourceId | undefined;
-  let localBendSssMask: ResourceId | undefined;
+  const prepareNative = (
+    data: { bindings: SceneFrameBindings },
+    resources: { get(id: ResourceId): unknown },
+    includeLateLighting = true
+  ): NativeSurfaceFrame => {
+    const frame = data.bindings;
+    const material = frame.runtime.nativeMaterials!;
+    const texture = (id: ResourceId): GPUTexture => {
+      const resource = resources.get(id) as GPUTexture & { gpu_texture?: GPUTexture };
+      return resource.gpu_texture ?? resource;
+    };
+    const entries = nativeLightingEntries(frame, resources, { includeAo: includeLateLighting });
+    if (includeLateLighting) {
+      appendLateResolveLightingEntries(frame, resources, entries);
+    } else {
+      // Pass 1 (GBuffer) only needs surface weather + canopy volume; AO/GI/BendSSS bind in DeferredResolve.
+      if (surfaceWeatherUniform !== undefined && precipitationOcclusionPacked !== undefined) {
+        entries.push(
+          { binding: 23, resource: { buffer: resources.get(surfaceWeatherUniform) as GPUBuffer } },
+          { binding: 24, resource: { buffer: resources.get(precipitationOcclusionPacked) as GPUBuffer } }
+        );
+      } else {
+        entries.push(...owners.surface.neutralSurfaceWeatherEntries);
+      }
+      const canopyVolBuf = frame.view.impostorAtlas.canopyVolumeBuffer;
+      if (canopyVolBuf !== null) {
+        entries.push({ binding: 25, resource: { buffer: canopyVolBuf } });
+      } else {
+        entries.push(owners.surface.neutralCanopyVolumeEntry);
+      }
+    }
+    const surfaceFrame: NativeSurfaceFrame = {
+      diagnostic: {
+        mode: nativeSurfaceDebugMode(request.debugView),
+        source: frame.virtualTextures?.debugSelection.source ?? 0xffffffff,
+        borders: frame.virtualTextures?.debugSelection.borders ?? false
+      },
+      virtualFeedback: frame.virtualTextures?.frameFeedback,
+      width: request.internalWidth,
+      height: request.internalHeight,
+      generation: 1,
+      generationSource: frame.job.prepared.execution.refs,
+      frameIndex: frame.frameIndex,
+      lightingDiagnostic: frame.view.environment.scene.physical_environment.lightingDiagnostic,
+      giContactOcclusion: request.globalIllumination !== undefined ? (frame.gi?.owner.contactOcclusion ?? 0) : 0,
+      giWorldCandidate: frame.gi?.active === true,
+      cameraPosition: [
+        frame.camera.worldMatrix[12]!,
+        frame.camera.worldMatrix[13]!,
+        frame.camera.worldMatrix[14]!
+      ],
+      preExposure: resources.get(gpuPreviousExposure) as GPUBuffer,
+      viewMatrix: frame.camera.viewMatrix,
+      camera: frame.view.gpu_camera_state.buffer,
+      output: texture(nativeHdr),
+      depthPyramid: includeLateLighting && builtHzb !== undefined ? texture(builtHzb) : undefined,
+      bendSssMask: includeLateLighting && bendSssMask !== undefined ? texture(bendSssMask) : undefined,
+      hasActiveSunShadows: vsmSamplingConstants !== null && vsmAtlasDepth !== null,
+      reflections:
+        reflectionSurface < 0
+          ? undefined
+          : {
+              receivers: resources.get(reflectionSurface) as GPUBuffer,
+              maxAlpha: screenSpaceReflectionsMaxAlpha(frame.screenSpaceReflections),
+              lobeCount: request.reflectionProfile === "base" ? 1 : 2
+            },
+      visibility: texture(result.frame.visibilityKey),
+      depth: frame.depth.gpu_texture,
+      reactive: texture(reactive),
+      temporalActive: frameTemporalPolicy(request) !== "bypass",
+      mipBias:
+        request.internalWidth < request.outputWidth ? Math.log2(request.internalWidth / request.outputWidth) : 0,
+      temporal: {
+        seed: texture(seed),
+        identity: texture(identity),
+        viewBuffer: resources.get(seedView) as GPUBuffer
+      },
+      geometry: nativeWinnerGeometry(frame.job.prepared.execution, frame.runtime),
+      publication: material.publication,
+      routes: material.routes,
+      lightingEntries: entries,
+      wind: frame.view.globalWind.bindings,
+      hasActiveLocalLightWork:
+        frame.view.environment.lights.activeLocalLightIds.length > 0 ||
+        frame.view.environment.lights.directionalLights.count > 0,
+      hasActiveLocalShadows: Boolean(frame.localVsm?.active),
+      hasActiveLocalContactShadows: (frame.heroContactLights?.length ?? 0) > 0
+    };
+    owners.surface.prepareFrameNow(surfaceFrame);
+    return surfaceFrame;
+  };
+
+  // G-Buffer-First (Wave 1): Pass 1 `NativeSurface/GBuffer` runs BEFORE ContactAO & GI so
+  // ContactAO reads real normal-mapped G-Buffer normals with zero depth-normal reconstruction artifacts.
+  let deferredGbufToken: ResourceId | undefined;
+  if (usesDeferred) {
+    const gbufImport = graph.import_resource(
+      "NativeSurface/deferred G-Buffer",
+      { kind: "imported", domain: "internal-full" },
+      bind("native-deferred-gbuf", () => owners.surface)
+    );
+    const gbufferNode = graph.withStage("surface-gbuffer", "NativeSurface", () =>
+      graph.add("NativeSurface/GBuffer", nativeFrame, (data, resources, context) => {
+        prepareNative(data, resources, false);
+        const command = context.encoder as GPUCommandContext;
+        owners.surface.encodeGBuffer(command.gpu_encoder);
+      })
+    );
+    for (const resource of vtResources) {
+      gbufferNode.read(resource);
+    }
+    if (vtFeedback !== undefined) {
+      vtFeedback = gbufferNode.write(vtFeedback);
+    }
+    for (const id of [
+      cameraBuffer,
+      result.frame.visibilityKey,
+      result.frame.depth,
+      result.frame.meshletWork.records,
+      frameInstancesAfterShadow,
+      result.frame.frameGeometry,
+      vertexPayload,
+      gpuPreviousExposure,
+      lightRecords,
+      clusters?.parameters,
+      clusters?.lookup,
+      clusters?.data,
+      finalLighting,
+      lightingRanges,
+      surfaceEnvironment?.diffuse,
+      surfaceEnvironment?.specular,
+      surfaceEnvironment?.dfg,
+      vsmSamplingConstants,
+      vsmAtlasDepth,
+      vsmContentVersion,
+      physicalEnvironmentSun,
+      atmosphereEnvironment,
+      windField,
+      surfaceWeatherUniform,
+      precipitationOcclusionPacked,
+      virtualMetadata,
+      ...(virtualBanks ?? [])
+    ]) {
+      if (id !== undefined && id !== null) {
+        gbufferNode.read(id);
+      }
+    }
+    nativeHdr = gbufferNode.create("NativeSurface/HDR", {
+      kind: "transient_texture",
+      width: request.internalWidth,
+      height: request.internalHeight,
+      format: "rgba16float",
+      domain: "internal-full",
+      usage:
+        GPUTextureUsage.STORAGE_BINDING |
+        GPUTextureUsage.TEXTURE_BINDING |
+        GPUTextureUsage.RENDER_ATTACHMENT |
+        GPUTextureUsage.COPY_SRC |
+        GPUTextureUsage.COPY_DST
+    });
+    if (isSssrProfile(request.reflectionProfile)) {
+      reflectionSurface = gbufferNode.create("SSSR/Native receiver", {
+        kind: "transient_buffer",
+        size:
+          request.internalWidth *
+          request.internalHeight *
+          sssrReceiverStride(request.reflectionProfile === "base" ? 1 : 2),
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
+      });
+    }
+    gbufferNode.read(tileSeed);
+    gbufferNode.read(seedView);
+    gbufferNode.read(tileResponse);
+    gbufferNode.read(tileIdentity);
+    reactive = gbufferNode.write(tileResponse);
+    seed = gbufferNode.write(tileSeed);
+    identity = gbufferNode.write(tileIdentity);
+    deferredGbufToken = gbufferNode.write(gbufImport);
+  }
+
+  // Single-Pass Half-Res Horizon Contact AO (replaces 6-pass XeGTAO & 80 B/px AO history).
+  if (request.aoProfile !== "off") {
+    if (!plan.stages.includes("contact-ao") || !plan.products.includes("indirect-visibility")) {
+      throw new Error("Frame Program omitted the requested ContactAO producer");
+    }
+    if (builtHzb === undefined) {
+      throw new Error("ContactAO requires the shared UnifiedDepthPyramid (hzb)");
+    }
+    const mode = request.aoProfile ?? "fast";
+    const contactAo = graph.withStage("contact-ao", "ContactAO", () =>
+      owners.contactAo.addToGraph(graph, {
+        width: result.frame.domain.width,
+        height: result.frame.domain.height,
+        mode,
+        depth: result.frame.depth,
+        depthPyramid: builtHzb,
+        deferredGbuf: deferredGbufToken,
+        frame: bind("contact-ao-frame", (bindings) => ({
+          projection: bindings.view.gpu_camera_state.projectionMatrix,
+          viewMatrix: bindings.camera.viewMatrix,
+          radiusMeters: bindings.ambientOcclusion.radiusMeters,
+          farRadiusMeters: bindings.ambientOcclusionFarRadiusMeters,
+          metersPerWorldUnit: bindings.ambientOcclusion.metersPerWorldUnit,
+          strength: bindings.ambientOcclusion.strength,
+          finalValuePower: bindings.ambientOcclusion.finalValuePower,
+          noiseIndex: xeGtaoNoiseIndex(
+            bindings.aoSampleIndex,
+            temporalAoConsumer,
+            bindings.ambientOcclusion.mode
+          ),
+          frameIndex: bindings.frameIndex,
+          deferredGbuf: owners.surface.preparedDeferredGbuf
+        }))
+      })
+    );
+    assertTextureProduct(plan, graph, "indirect-visibility", contactAo.texture);
+    directionalAo = contactAo.texture;
+  }
+
+  // Real-Time GI consumes the shared UnifiedDepthPyramid (`builtHzb`, `.y = maxReverseZ`).
+  if (request.globalIllumination !== undefined) {
+    if (builtHzb === undefined) {
+      throw new Error("GI requires the shared UnifiedDepthPyramid (hzb)");
+    }
+    const gi = graph.withStage("global-illumination", "GI", () =>
+      graph.add("GI/world compose and screen probes", nativeFrame, (data, resources, context) => {
+        const frame = data.bindings;
+        const texture = (id: ResourceId): GPUTexture => {
+          const value = resources.get(id) as GPUTexture & { gpu_texture?: GPUTexture };
+          return value.gpu_texture ?? value;
+        };
+        frame.gi!.owner.encode(frame.gi!, {
+          depth: texture(result.frame.depth),
+          nearest: texture(builtHzb),
+          camera: frame.view.gpu_camera_state.buffer,
+          geometry: nativeWinnerGeometry(frame.job.prepared.execution, frame.runtime),
+          visibility: texture(result.frame.visibilityKey)
+        });
+      })
+    );
+    gi.read(result.frame.visibilityKey);
+    gi.read(windField);
+    for (const id of [result.frame.depth, builtHzb, deferredGbufToken, ...vtResources]) {
+      if (id !== undefined && id !== null) {
+        gi.read(id);
+      }
+    }
+    if (vtFeedback !== undefined) {
+      vtFeedback = gi.write(vtFeedback);
+    }
+    giField = gi.write(
+      graph.import_resource(
+        "GI/indirect diffuse D",
+        { kind: "imported" },
+        bind("gi-diffuse", (bindings) => bindings.gi!.diffuse)
+      )
+    );
+    giVisibility = gi.write(
+      graph.import_resource(
+        "GI/sky visibility",
+        { kind: "imported" },
+        bind("gi-visibility", (bindings) => bindings.gi!.visibility)
+      )
+    );
+    giMeta = gi.write(
+      graph.import_resource(
+        "GI/probe metadata",
+        { kind: "imported" },
+        bind("gi-identity", (bindings) => bindings.gi!.identity)
+      )
+    );
+    giOctFiltered = gi.write(
+      graph.import_resource(
+        "GI/probe octahedral filtered",
+        { kind: "imported" },
+        bind("gi-oct-filtered", (bindings) => bindings.gi!.octFiltered)
+      )
+    );
+    giProbeGeom = gi.write(
+      graph.import_resource(
+        "GI/probe geometry",
+        { kind: "imported" },
+        bind("gi-probe-geom", (bindings) => bindings.gi!.probeGeometry)
+      )
+    );
+  }
   if (request.hasGroundCover && owners.groundCover !== undefined) {
     const gcOwner = owners.groundCover;
     const gcVisNode = graph.withStage("surface", "GroundCoverVisibility", () =>
@@ -1683,191 +1764,197 @@ function compileSceneGraph(
       usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
     });
   }
-  if (plan.products.includes("opaque-directional")) {
-    let directionalSettings = -1;
-    const directionalValues = new ArrayBuffer(OPAQUE_DIRECTIONAL_VIEW_BYTES);
-    const directionalUints = new Uint32Array(directionalValues);
-    const directionalFloats = new Float32Array(directionalValues);
-    const producer = graph.withStage("surface", "OpaqueDirectionalLight", () =>
-      graph.add("Opaque directional/position-only resolve", nativeFrame, (data, resources, context) => {
+
+  if (usesDeferred) {
+    const resolveNode = graph.withStage("surface", "NativeSurface", () =>
+      graph.add("NativeSurface/DeferredResolve", nativeFrame, (data, resources, context) => {
         const frame = data.bindings;
-        const settings = resources.get(directionalSettings) as GPUBuffer;
-        directionalUints[0] = request.internalWidth;
-        directionalUints[1] = request.internalHeight;
-        directionalUints[2] = frame.frameIndex;
-        directionalUints[3] =
-          PHYSICAL_LIGHTING_DIAGNOSTICS[frame.view.environment.scene.physical_environment.lightingDiagnostic];
-        directionalFloats[4] = frame.camera.worldMatrix[12]!;
-        directionalFloats[5] = frame.camera.worldMatrix[13]!;
-        directionalFloats[6] = frame.camera.worldMatrix[14]!;
-        directionalFloats[7] = 0;
+        const texture = (id: ResourceId): GPUTexture => {
+          const resource = resources.get(id) as GPUTexture & { gpu_texture?: GPUTexture };
+          return resource.gpu_texture ?? resource;
+        };
+        const entries = nativeLightingEntries(frame, resources, { includeAo: true });
+        appendLateResolveLightingEntries(frame, resources, entries, false);
         const command = context.encoder as GPUCommandContext;
-        command.device.queue.writeBuffer(settings, 0, directionalValues);
-        const output = resources.get(directional!) as GPUTexture & { gpu_texture?: GPUTexture };
-        const visibility = resources.get(result.frame.visibilityKey) as GPUTexture & { gpu_texture?: GPUTexture };
-        const publication = frame.runtime.nativeMaterials!.publication;
-        let profile: NonNullable<import("../../gpu/AppearanceProgramRegistry.js").AppearanceProgramDescriptor["opaqueDirectional"]> | undefined;
-        for (let index = 0; index < publication.bins.length; index++) {
-          const candidate = publication.descriptor(publication.bins[index]!.programIndex).opaqueDirectional;
-          if (candidate !== undefined) {
-            profile = candidate;
-            break;
-          }
-        }
-        if (!profile) {
-          throw new Error("Opaque directional demand requires a complete native publication profile");
-        }
-        const bendTex =
-          bendSssMask !== undefined
-            ? (() => {
-                const value = resources.get(bendSssMask) as GPUTexture & { gpu_texture?: GPUTexture };
-                return value.gpu_texture ?? value;
-              })()
-            : undefined;
-        const windEnabled = publication.rasterClasses.some((rc) => rc.wind === true);
-        owners.surface.directional.encode(command.gpu_encoder, {
-          filter: profile.filter,
-          clouds: !!request.clouds,
-          windEnabled,
-          settings,
-          camera: frame.view.gpu_camera_state.buffer,
-          geometry: nativeWinnerGeometry(frame.job.prepared.execution, frame.runtime),
-          visibility: visibility.gpu_texture ?? visibility,
-          output: output.gpu_texture ?? output,
-          lighting: nativeLightingEntries(frame, resources),
-          wind: frame.view.globalWind.bindings,
-          bendSss: bendTex
+        owners.surface.encodeDeferredResolve(command.gpu_encoder, {
+          lightingEntries: entries,
+          depthPyramid: builtHzb !== undefined ? texture(builtHzb) : undefined,
+          bendSssMask: bendSssMask !== undefined ? texture(bendSssMask) : undefined,
+          hasActiveSunShadows: vsmSamplingConstants !== null && vsmAtlasDepth !== null,
+          hasActiveLocalLightWork:
+            frame.view.environment.lights.activeLocalLightIds.length > 0 ||
+            frame.view.environment.lights.directionalLights.count > 0,
+          hasActiveLocalShadows: Boolean(frame.localVsm?.active),
+          hasActiveLocalContactShadows: (frame.heroContactLights?.length ?? 0) > 0,
+          reflectionReceivers:
+            reflectionSurface < 0 ? undefined : (resources.get(reflectionSurface) as GPUBuffer),
+          reflectionLobeCount:
+            reflectionSurface < 0 ? undefined : (request.reflectionProfile === "base" ? 1 : 2),
+          reflectionMaxAlpha:
+            reflectionSurface < 0 ? undefined : screenSpaceReflectionsMaxAlpha(frame.screenSpaceReflections)
         });
+        if (
+          frameTemporalPolicy(request) === "bypass" &&
+          !(request.hasGroundCover && owners.groundCover !== undefined) &&
+          !(request.hasImpostors && owners.impostors !== undefined)
+        ) {
+          frame.temporalSeed.acceptSurfaceWrite(command, {
+            seed: texture(seed),
+            response: texture(reactive),
+            identity: texture(identity)
+          });
+        }
       })
     );
-    for (const resource of [
-      cameraBuffer, windField, result.frame.visibilityKey, result.frame.meshletWork.records,
-      frameInstancesAfterShadow, result.frame.frameGeometry, vertexPayload,
-      vsmSamplingConstants, vsmAtlasDepth, vsmContentVersion, physicalEnvironmentSun,
-      atmosphereEnvironment, finalLighting, lightingRanges,
-      cloudProducts?.parameters, lightRecords, clusters?.parameters, clusters?.lookup,
-      clusters?.data, surfaceEnvironment?.diffuse, surfaceEnvironment?.specular,
-      surfaceEnvironment?.dfg, directionalAo, bendSssMask
+    for (const id of [
+      deferredGbufToken,
+      cameraBuffer,
+      result.frame.depth,
+      builtHzb,
+      gpuPreviousExposure,
+      lightRecords,
+      clusters?.parameters,
+      clusters?.lookup,
+      clusters?.data,
+      surfaceEnvironment?.diffuse,
+      surfaceEnvironment?.specular,
+      surfaceEnvironment?.dfg,
+      directionalAo,
+      bendSssMask,
+      localBendSssMask,
+      vsmSamplingConstants,
+      vsmAtlasDepth,
+      vsmContentVersion,
+      finalLighting,
+      lightingRanges,
+      giField,
+      giVisibility,
+      giMeta,
+      giOctFiltered,
+      giProbeGeom,
+      physicalEnvironmentSun,
+      atmosphereEnvironment,
+      cloudProducts?.parameters
     ]) {
-      if (resource !== undefined && resource !== null) {
-        producer.read(resource);
+      if (id !== undefined && id !== null) {
+        resolveNode.read(id);
       }
     }
-    directional = producer.create("Opaque directional/irradiance and visibility", {
+    resolveNode.read(nativeHdr);
+    resolveNode.read(reactive);
+    if (frameTemporalPolicy(request) === "bypass") {
+      resolveNode.read(seed);
+      resolveNode.read(identity);
+    }
+    nativeHdr = resolveNode.write(nativeHdr);
+    reactive = resolveNode.write(reactive);
+    if (reflectionSurface >= 0) {
+      resolveNode.read(reflectionSurface);
+      reflectionSurface = resolveNode.write(reflectionSurface);
+    }
+  } else {
+    const native = graph.withStage("surface", "NativeSurface", () =>
+      graph.add("NativeSurface/native opaque", nativeFrame, (data, resources, context) => {
+        const frame = data.bindings;
+        const texture = (id: ResourceId): GPUTexture => {
+          const resource = resources.get(id) as GPUTexture & { gpu_texture?: GPUTexture };
+          return resource.gpu_texture ?? resource;
+        };
+        prepareNative(data, resources, true);
+        const command = context.encoder as GPUCommandContext;
+        owners.surface.encode(command.gpu_encoder);
+        if (
+          frameTemporalPolicy(request) === "bypass" &&
+          !(request.hasGroundCover && owners.groundCover !== undefined) &&
+          !(request.hasImpostors && owners.impostors !== undefined)
+        ) {
+          frame.temporalSeed.acceptSurfaceWrite(command, {
+            seed: texture(seed),
+            response: texture(reactive),
+            identity: texture(identity)
+          });
+        }
+      })
+    );
+    for (const resource of vtResources) {
+      native.read(resource);
+    }
+    if (vtFeedback !== undefined) {
+      vtFeedback = native.write(vtFeedback);
+    }
+    for (const id of [
+      cameraBuffer,
+      result.frame.visibilityKey,
+      result.frame.depth,
+      builtHzb,
+      result.frame.meshletWork.records,
+      frameInstancesAfterShadow,
+      result.frame.frameGeometry,
+      vertexPayload,
+      gpuPreviousExposure,
+      lightRecords,
+      clusters?.parameters,
+      clusters?.lookup,
+      clusters?.data,
+      surfaceEnvironment?.diffuse,
+      surfaceEnvironment?.specular,
+      surfaceEnvironment?.dfg,
+      directionalAo,
+      bendSssMask,
+      localBendSssMask,
+      vsmSamplingConstants,
+      vsmAtlasDepth,
+      vsmContentVersion,
+      finalLighting,
+      lightingRanges,
+      giField,
+      giVisibility,
+      giMeta,
+      giOctFiltered,
+      giProbeGeom,
+      physicalEnvironmentSun,
+      atmosphereEnvironment,
+      windField,
+      surfaceWeatherUniform,
+      precipitationOcclusionPacked,
+      virtualMetadata,
+      ...(virtualBanks ?? [])
+    ]) {
+      if (id !== undefined && id !== null) {
+        native.read(id);
+      }
+    }
+    nativeHdr = native.create("NativeSurface/HDR", {
       kind: "transient_texture",
       width: request.internalWidth,
       height: request.internalHeight,
       format: "rgba16float",
       domain: "internal-full",
-      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC
+      usage:
+        GPUTextureUsage.STORAGE_BINDING |
+        GPUTextureUsage.TEXTURE_BINDING |
+        GPUTextureUsage.RENDER_ATTACHMENT |
+        GPUTextureUsage.COPY_SRC |
+        GPUTextureUsage.COPY_DST
     });
-    assertTextureProduct(plan, graph, "opaque-directional", directional);
-    directionalSettings = producer.create("Opaque directional/view", {
-      kind: "transient_buffer",
-      size: OPAQUE_DIRECTIONAL_VIEW_BYTES,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
-    });
-  }
-  const native = graph.withStage("surface", "NativeSurface", () =>
-    graph.add("NativeSurface/native opaque", nativeFrame, (data, resources, context) => {
-      const frame = data.bindings;
-      const texture = (id: ResourceId): GPUTexture => {
-        const resource = resources.get(id) as GPUTexture & { gpu_texture?: GPUTexture };
-        return resource.gpu_texture ?? resource;
-      };
-      prepareNative(data, resources);
-      const command = context.encoder as GPUCommandContext;
-      owners.surface.encode(command.gpu_encoder);
-      if (
-        frameTemporalPolicy(request) === "bypass" &&
-        !(request.hasGroundCover && owners.groundCover !== undefined) &&
-        !(request.hasImpostors && owners.impostors !== undefined)
-      ) {
-        frame.temporalSeed.acceptSurfaceWrite(command, {
-          seed: texture(seed),
-          response: texture(reactive),
-          identity: texture(identity)
-        });
-      }
-    })
-  );
-  for (const resource of vtResources) {
-    native.read(resource);
-  }
-  if (vtFeedback !== undefined) {
-    vtFeedback = native.write(vtFeedback);
-  }
-  for (const id of [
-    cameraBuffer,
-    result.frame.visibilityKey,
-    result.frame.depth,
-    result.frame.meshletWork.records,
-    frameInstancesAfterShadow,
-    result.frame.frameGeometry,
-    vertexPayload,
-    gpuPreviousExposure,
-    lightRecords,
-    clusters?.parameters,
-    clusters?.lookup,
-    clusters?.data,
-    surfaceEnvironment?.diffuse,
-    surfaceEnvironment?.specular,
-    surfaceEnvironment?.dfg,
-    directionalAo,
-    directional,
-    localBendSssMask,
-    vsmSamplingConstants,
-    vsmAtlasDepth,
-    vsmContentVersion,
-    finalLighting,
-    lightingRanges,
-    giField,
-    giVisibility,
-    giMeta,
-    giOctFiltered,
-    giProbeGeom,
-    physicalEnvironmentSun,
-    atmosphereEnvironment,
-    windField,
-    surfaceWeatherUniform,
-    precipitationOcclusionPacked,
-    virtualMetadata,
-    ...(virtualBanks ?? [])
-  ]) {
-    if (id !== undefined && id !== null) {
-      native.read(id);
+    if (isSssrProfile(request.reflectionProfile)) {
+      reflectionSurface = native.create("SSSR/Native receiver", {
+        kind: "transient_buffer",
+        size:
+          request.internalWidth *
+          request.internalHeight *
+          sssrReceiverStride(request.reflectionProfile === "base" ? 1 : 2),
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
+      });
     }
+    native.read(tileSeed);
+    native.read(seedView);
+    native.read(tileResponse);
+    native.read(tileIdentity);
+    reactive = native.write(tileResponse);
+    seed = native.write(tileSeed);
+    identity = native.write(tileIdentity);
   }
-  nativeHdr = native.create("NativeSurface/HDR", {
-    kind: "transient_texture",
-    width: request.internalWidth,
-    height: request.internalHeight,
-    format: "rgba16float",
-    domain: "internal-full",
-    usage:
-      GPUTextureUsage.STORAGE_BINDING |
-      GPUTextureUsage.TEXTURE_BINDING |
-      GPUTextureUsage.RENDER_ATTACHMENT |
-      GPUTextureUsage.COPY_SRC |
-      GPUTextureUsage.COPY_DST
-  });
-  if (isSssrProfile(request.reflectionProfile)) {
-    reflectionSurface = native.create("SSSR/Native receiver", {
-      kind: "transient_buffer",
-      size:
-        request.internalWidth *
-        request.internalHeight *
-        sssrReceiverStride(request.reflectionProfile === "base" ? 1 : 2),
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
-    });
-  }
-  native.read(tileSeed);
-  native.read(seedView);
-  native.read(tileResponse);
-  native.read(tileIdentity);
-  reactive = native.write(tileResponse);
-  seed = native.write(tileSeed);
-  identity = native.write(tileIdentity);
   let sceneDepth = result.frame.depth;
   if (
     request.hasGroundCover &&
@@ -2169,7 +2256,7 @@ function compileSceneGraph(
               output: texture(corrected),
               receivers: resources.get(reflectionSurface) as GPUBuffer,
               depth: texture(sceneDepth),
-              nearestDepth: texture(nearestDepth!),
+              nearestDepth: texture(builtHzb!),
               opaqueRadiance: texture(nativeHdr),
               environment: texture(reflectionEnvironment),
               atmosphere: frame.environment,
@@ -2217,7 +2304,7 @@ function compileSceneGraph(
       reflectionSurface,
       nativeHdr,
       sceneDepth,
-      nearestDepth!,
+      builtHzb!,
       seed,
       reactive,
       identity,
@@ -2554,7 +2641,7 @@ function compileSceneGraph(
     assertTextureProduct(plan, graph, "ao-preview-radiance", reconstructionInput);
   }
   let reconstructedRadiance = reconstructionInput;
-  if (temporalPolicy === "native") {
+  if (temporalPolicy === "native" || temporalPolicy === "upscale") {
     reconstructedRadiance = graph.withStage("native-taa", "NativeTaa", () =>
       initial.nativeTaa.addToGraph(
         graph,
@@ -2572,33 +2659,13 @@ function compileSceneGraph(
           priorExposure: reconstructionPriorExposure,
           width: result.frame.domain.width,
           height: result.frame.domain.height,
+          outputWidth: request.outputWidth,
+          outputHeight: request.outputHeight,
           inlineClassify: inlineTemporalClassify,
           temporalSeed: owners.temporalSeed,
           bindSeed
         },
         (name, resolve) => bind(`native-taa/${name}`, (bindings) => resolve(bindings.nativeTaa))
-      )
-    );
-  } else if (temporalPolicy === "upscale") {
-    reconstructedRadiance = graph.withStage("fsr3", "Fsr3", () =>
-      initial.fsr3.addToGraph(
-        graph,
-        {
-          color: reconstructionInput,
-          depth: sceneDepth,
-          motion: seed,
-          reactiveMask: finalTemporal?.output ?? temporalMask!,
-          validityMask: finalTemporal?.output ?? temporalMask!,
-          transparencyMask: finalTemporal?.transparency ?? null,
-          transparentReceiver: oit?.receiver,
-          preExposure: reconstructionExposure,
-          priorExposure: reconstructionPriorExposure,
-          width: result.frame.domain.width,
-          height: result.frame.domain.height,
-          outputWidth: request.outputWidth,
-          outputHeight: request.outputHeight
-        },
-        (name, resolve) => bind(`fsr3/${name}`, (bindings) => resolve(bindings.fsr3))
       )
     );
   }
@@ -2816,7 +2883,6 @@ function compileSceneGraph(
                   : AO_PROFILES[request.aoProfile ?? "fast"].directional
                     ? "directional"
                     : "scalar",
-              aoIntermediates: aoProducts,
               velocity: seed,
               gPbr: null,
               gNormal: null,
@@ -2834,7 +2900,7 @@ function compileSceneGraph(
         )
       : null);
   const fullDebugPresent = debugColor !== null && !isNativeSurfaceOverlay(request.debugView);
-  const allowPresentRcas = !fullDebugPresent && temporalPolicy === "native" && !aoTemporalPreview;
+  const allowPresentRcas = !fullDebugPresent && temporalPolicy !== "bypass" && !aoTemporalPreview;
   graph.withStage("present", "present", () =>
     owners.present.addToGraph(
       graph,

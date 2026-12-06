@@ -13,6 +13,8 @@ export function xeGtaoNoiseIndex(
   return !AO_PROFILES[mode].directional || temporalConsumer ? frameIndex % 64 : 0;
 }
 
+export const XE_GTAO_HILBERT_SIZE = 64;
+
 /** XeGTAO.h::HilbertIndex, fixed revision a5b1686c7ea37788eeb3576b5be47f7c03db532c. */
 export function buildXeGtaoHilbertLut(): Uint32Array {
   const table = new Uint32Array(64 * 64);

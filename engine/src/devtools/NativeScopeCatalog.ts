@@ -761,4 +761,8 @@ export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
   { id: 356, owner: "ViewOutputPass", name: "View/viewport output", domain: "gpu", role: "production" },
   { id: 357, owner: "GI", name: "GI/LBVH build & refit", domain: "gpu", role: "production" },
   { id: 358, owner: "GI", name: "GI/world trace", domain: "gpu", role: "production" },
+  { id: 359, owner: "ContactAoPass", name: "ContactAO/horizon & LDS bilateral", domain: "gpu", role: "production" },
+  { id: 360, owner: "NativeTaaRuntime", name: "Temporal/NativeTSR prepare", domain: "gpu", role: "production" },
+  { id: 361, owner: "NativeTaaRuntime", name: "Temporal/NativeTSR accumulate", domain: "gpu", role: "production" },
+  { id: 362, owner: "OpaqueDeferredLightingPass", name: "Opaque deferred/sun shadow mask", domain: "gpu", role: "production" },
 ];

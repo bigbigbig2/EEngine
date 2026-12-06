@@ -50,7 +50,7 @@ fn gi_screen_depth_at_mip(
   if mip == 0 {
     return textureLoad(fullDepth, cell, 0);
   }
-  return textureLoad(nearestDepth, cell, mip - 1).x;
+  return textureLoad(nearestDepth, cell, mip - 1).y;
 }
 
 /** Reconstructs a world-space geometric surface normal from the 4-neighbour depth

@@ -630,7 +630,7 @@ export class SssrRuntime {
       }
     }
     if (
-      input.nearestDepth.format !== "r32float" ||
+      input.nearestDepth.format !== "rg32float" ||
       input.nearestDepth.width !== Math.max(1, input.width >> 1) ||
       input.nearestDepth.height !== Math.max(1, input.height >> 1) ||
       input.nearestDepth.mipLevelCount < Math.max(1, capacity.mipCount - 1)

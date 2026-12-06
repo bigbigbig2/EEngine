@@ -1,15 +1,9 @@
 import assert from "node:assert/strict";
-import { HZB_REDUCE_COMPUTE_WGSL } from "../../.test-dist/shaders/hzb_reduce.js";
+import { HZB_REDUCE_COMPUTE_WGSL, HZB_SPD_PARAMS_BYTES, HZB_WORKGROUP_SIZE } from "../../.test-dist/shaders/hzb_reduce.js";
 import { HZB_FOOTPRINT_WGSL } from "../../.test-dist/shaders/hzb_footprint.js";
 import { buildHzbReference } from "../../.test-dist/render/HzbReference.js";
 
-function half(bits) {
-  const e = (bits >>> 10) & 31,
-    m = bits & 1023;
-  return e === 0 ? m * 2 ** -24 : (1 + m / 1024) * 2 ** (e - 15);
-}
-
-/** Exhaustive positive depth half-boundaries plus NPOT/clear-hole GPU queries. */
+/** Lossless rg32float 2-Pass SPD reduction bit-exact parity + NPOT/clear-hole GPU queries. */
 export async function runConservativeHzbGpuOracle(device) {
   const resources = [];
   const texture = (d) => {
@@ -23,68 +17,140 @@ export async function runConservativeHzbGpuOracle(device) {
     return b;
   };
   try {
-    const width = 256,
-      height = 64,
-      count = width * height;
-    const values = new Float32Array(count * 2);
-    for (let i = 0; i < count; i++) {
-      const bits = Math.min(i, 0x3bff);
-      const z = Math.fround((half(bits) + half(bits + 1)) * 0.5);
-      values[2 * i] = values[2 * i + 1] = i === count - 1 ? 1 : z;
+    // 1. Verify 2-Pass SPD rg32float reduction on odd NPOT resolution against HzbReference bit-for-bit.
+    const srcW = 131,
+      srcH = 97;
+    const rawDepth = new Float32Array(srcW * srcH);
+    for (let y = 0; y < srcH; y++) {
+      for (let x = 0; x < srcW; x++) {
+        const i = y * srcW + x;
+        rawDepth[i] = ((x * 37 + y * 53 + (x ^ y) * 11) % 997) / 997;
+      }
+    }
+    rawDepth[0] = 0;
+    rawDepth[srcW - 1] = 1;
+    rawDepth[(srcH - 1) * srcW + (srcW - 1)] = 0;
+    const refLevels = buildHzbReference(rawDepth, srcW, srcH);
+    const srcRg = new Float32Array(srcW * srcH * 2);
+    for (let i = 0; i < srcW * srcH; i++) {
+      srcRg[i * 2] = rawDepth[i];
+      srcRg[i * 2 + 1] = rawDepth[i];
     }
     const source = texture({
-      size: [width, height],
+      size: [srcW, srcH],
       format: "rg32float",
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
     });
-    const output = texture({
-      size: [width, height],
-      format: "rg16float",
-      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC,
+    device.queue.writeTexture({ texture: source }, srcRg, { bytesPerRow: srcW * 8 }, [srcW, srcH]);
+    const spdTarget = texture({
+      size: [refLevels[0].width, refLevels[0].height],
+      mipLevelCount: refLevels.length,
+      format: "rg32float",
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
     });
-    device.queue.writeTexture({ texture: source }, values, { bytesPerRow: width * 8 }, [width, height]);
+    const dummies = [0, 1, 2].map(() =>
+      texture({ size: [1, 1], format: "rg32float", usage: GPUTextureUsage.STORAGE_BINDING })
+    );
     const layout = device.createBindGroupLayout({
       entries: [
         { binding: 0, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
-        {
-          binding: 1,
-          visibility: GPUShaderStage.COMPUTE,
-          storageTexture: { access: "write-only", format: "rg16float" },
-        },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: "write-only", format: "rg32float" } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: "write-only", format: "rg32float" } },
+        { binding: 3, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: "write-only", format: "rg32float" } },
+        { binding: 4, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: "write-only", format: "rg32float" } },
+        { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
       ],
     });
     const pipeline = device.createComputePipeline({
       layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
       compute: { module: device.createShaderModule({ code: HZB_REDUCE_COMPUTE_WGSL }), entryPoint: "main" },
     });
-    const read = buffer({ size: count * 4, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
-    const encoder = device.createCommandEncoder(),
-      pass = encoder.beginComputePass();
-    pass.setPipeline(pipeline);
-    pass.setBindGroup(
-      0,
-      device.createBindGroup({
-        layout,
-        entries: [
-          { binding: 0, resource: source.createView() },
-          { binding: 1, resource: output.createView() },
-        ],
-      }),
-    );
-    pass.dispatchWorkgroups(width / 8, height / 8);
-    pass.end();
-    encoder.copyTextureToBuffer({ texture: output }, { buffer: read, bytesPerRow: width * 4 }, [
-      width,
-      height,
-    ]);
-    device.queue.submit([encoder.finish()]);
-    await read.mapAsync(GPUMapMode.READ);
-    const result = new Uint16Array(read.getMappedRange());
-    for (let i = 0; i < count; i++) {
-      assert.ok(half(result[i * 2]) <= values[i * 2], `minimum rounded inward at ${i}`);
-      assert.ok(half(result[i * 2 + 1]) >= values[i * 2 + 1], `maximum rounded inward at ${i}`);
+    const dispatchCount = Math.ceil(refLevels.length / 4);
+    const paramBuffers = [];
+    const encoder = device.createCommandEncoder();
+    for (let d = 0; d < dispatchCount; d++) {
+      const baseMip = d * 4;
+      const batchCount = Math.min(4, refLevels.length - baseMip);
+      const inW = d === 0 ? srcW : refLevels[baseMip - 1].width;
+      const inH = d === 0 ? srcH : refLevels[baseMip - 1].height;
+      const mip0W = refLevels[baseMip].width;
+      const mip0H = refLevels[baseMip].height;
+      const pb = buffer({ size: HZB_SPD_PARAMS_BYTES, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+      paramBuffers.push(pb);
+      device.queue.writeBuffer(pb, 0, new Uint32Array([0, 0, inW, inH, mip0W, mip0H, batchCount, 0]));
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(
+        0,
+        device.createBindGroup({
+          layout,
+          entries: [
+            {
+              binding: 0,
+              resource:
+                d === 0
+                  ? source.createView()
+                  : spdTarget.createView({ baseMipLevel: baseMip - 1, mipLevelCount: 1 }),
+            },
+            { binding: 1, resource: spdTarget.createView({ baseMipLevel: baseMip, mipLevelCount: 1 }) },
+            {
+              binding: 2,
+              resource:
+                batchCount > 1
+                  ? spdTarget.createView({ baseMipLevel: baseMip + 1, mipLevelCount: 1 })
+                  : dummies[0].createView(),
+            },
+            {
+              binding: 3,
+              resource:
+                batchCount > 2
+                  ? spdTarget.createView({ baseMipLevel: baseMip + 2, mipLevelCount: 1 })
+                  : dummies[1].createView(),
+            },
+            {
+              binding: 4,
+              resource:
+                batchCount > 3
+                  ? spdTarget.createView({ baseMipLevel: baseMip + 3, mipLevelCount: 1 })
+                  : dummies[2].createView(),
+            },
+            { binding: 5, resource: { buffer: pb } },
+          ],
+        })
+      );
+      pass.dispatchWorkgroups(Math.ceil(mip0W / HZB_WORKGROUP_SIZE), Math.ceil(mip0H / HZB_WORKGROUP_SIZE));
+      pass.end();
     }
-    read.unmap();
+    const readbacks = refLevels.map((lvl, mipLevel) => {
+      const bpr = Math.ceil((lvl.width * 8) / 256) * 256;
+      const rb = buffer({ size: bpr * lvl.height, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+      encoder.copyTextureToBuffer({ texture: spdTarget, mipLevel }, { buffer: rb, bytesPerRow: bpr }, [
+        lvl.width,
+        lvl.height,
+      ]);
+      return { lvl, bpr, rb, mipLevel };
+    });
+    device.queue.submit([encoder.finish()]);
+    let spdTexelsChecked = 0;
+    for (const { lvl, bpr, rb, mipLevel } of readbacks) {
+      await rb.mapAsync(GPUMapMode.READ);
+      const mapped = new Float32Array(rb.getMappedRange());
+      const rowFloats = bpr / 4;
+      for (let y = 0; y < lvl.height; y++) {
+        for (let x = 0; x < lvl.width; x++) {
+          const gotMin = mapped[y * rowFloats + x * 2];
+          const gotMax = mapped[y * rowFloats + x * 2 + 1];
+          const refIdx = (y * lvl.width + x) * 2;
+          const refMin = lvl.minMax[refIdx];
+          const refMax = lvl.minMax[refIdx + 1];
+          assert.equal(gotMin, refMin, `SPD mip ${mipLevel} (${x},${y}) min mismatch: ${gotMin} vs ${refMin}`);
+          assert.equal(gotMax, refMax, `SPD mip ${mipLevel} (${x},${y}) max mismatch: ${gotMax} vs ${refMax}`);
+          spdTexelsChecked++;
+        }
+      }
+      rb.unmap();
+    }
+    const count = spdTexelsChecked;
 
     const sw = 15,
       sh = 11,

@@ -125,7 +125,10 @@ ${active ? `@group(0) @binding(0) var visibility: texture_2d<${directional ? "u3
   ${
     active
       ? `if (textureLoad(depth, coordinate, 0) > 0.0) {
-    value = ${directional ? "f32(textureLoad(visibility, coordinate, 0).r >> 24u) / 255.0" : "textureLoad(visibility, coordinate, 0).r"};
+    let vis_size = textureDimensions(visibility);
+    let vis_coord = vec2i(min(
+      vec2u(position.xy) * vis_size / max(settings.xy, vec2u(1u)), vis_size - vec2u(1u)));
+    value = ${directional ? "f32(textureLoad(visibility, vis_coord, 0).r >> 24u) / 255.0" : "textureLoad(visibility, vis_coord, 0).r"};
   }`
       : ""
   }

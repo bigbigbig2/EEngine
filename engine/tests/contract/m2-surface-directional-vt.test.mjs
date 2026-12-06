@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import "../webgpu-test-globals.mjs";
 import { FrameProgramCache } from "../../.test-dist/render/program/FrameProgram.js";
-import { opaqueDirectionalLightWgsl } from "../../.test-dist/shaders/opaque_directional_light.js";
+import { opaqueDeferredEnvGiWgsl, opaqueDeferredSunShadowWgsl } from "../../.test-dist/shaders/opaque_deferred_lighting.js";
+import { OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW, OPAQUE_DEFERRED_FRAME_TAG_MASK } from "../../.test-dist/shaders/deferred_surface_read.js";
 import { vsmSamplingWgsl } from "../../.test-dist/shaders/vsm/vsm_sampling.js";
 import {
   nativeSurfaceDescriptor,
@@ -27,8 +28,9 @@ import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js"
 import { lowerNativeMaterial } from "../../.test-dist/shaders/native/native_material.js";
 import { authoredTexture, releaseFixtureTexture } from "../oracle/texture-fixture.mjs";
 
-test("U1: opaque-directional uses rgba16float single-write, uniform 8x8 plane broadcast and Unlit early-out", () => {
+test("U1: Pass 2B folds physical sun direct + conditional VSM directly from deferred_gbuf without opaque-directional", () => {
   assert.ok((GPU_INSTANCE_MATERIAL_CLASSIFICATION_MASK & GPU_INSTANCE_FLAGS.Unlit) !== 0);
+  assert.equal(OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW & OPAQUE_DEFERRED_FRAME_TAG_MASK, 0);
   const cache = new FrameProgramCache();
   const plan = cache.getOrCreate({
     kind: "scene",
@@ -50,24 +52,33 @@ test("U1: opaque-directional uses rgba16float single-write, uniform 8x8 plane br
     environmentSource: "physical",
     shadowProfile: "vsm-directional-high"
   });
-  const directional = plan.facts.find((fact) => fact.product === "opaque-directional");
-  assert.equal(directional?.format, "rgba16float");
+  assert.equal(plan.facts.some((fact) => fact.product === "opaque-directional"), false);
+  const gbuf = plan.facts.find((fact) => fact.product === "deferred-gbuf");
+  assert.equal(gbuf?.format, "rgba32uint");
 
-  const wgsl = opaqueDirectionalLightWgsl("stable-pcf", false);
-  assert.match(wgsl, /var output: texture_storage_2d<rgba16float, write>;/);
-  const mainBody = wgsl.slice(wgsl.indexOf("fn main("));
-  const lastBarrier = Math.max(
-    mainBody.lastIndexOf("workgroupBarrier();"),
-    mainBody.lastIndexOf("workgroupUniformLoad(&wg_valid)")
+  const sunShadowWgsl = opaqueDeferredSunShadowWgsl("stable-pcf", false);
+  assert.match(sunShadowWgsl, /vsm_sample_directional\(/);
+  assert.match(sunShadowWgsl, /receives_shadow/);
+  assert.doesNotMatch(sunShadowWgsl, /frame_vertex_position_v5|surface_source_load/);
+
+  const wgsl = opaqueDeferredEnvGiWgsl(
+    {
+      physicalSun: true,
+      sunShadows: true,
+      vsmFilter: "stable-pcf",
+      clouds: false,
+      bendSss: false,
+      globalIllumination: false,
+      localLights: true,
+      localShadows: false,
+      localContactShadows: false,
+      ambientOcclusion: "off",
+      reflections: "off"
+    },
+    ""
   );
-  const firstReturn = mainBody.indexOf("return;");
-  assert.ok(lastBarrier > 0 && firstReturn > lastBarrier, "all workgroup barriers must precede divergent returns");
-  assert.match(mainBody, new RegExp(`\\(flags & ${GPU_INSTANCE_FLAGS.Unlit}u\\) != 0u`));
-  assert.match(wgsl, /fn opaque_directional_plane\(/);
-  assert.doesNotMatch(
-    wgsl.slice(wgsl.indexOf("fn opaque_directional_plane("), wgsl.indexOf("var<workgroup> wg_keys")),
-    /object_to_clip|winner_build_coefficients/
-  );
+  assert.doesNotMatch(wgsl, /vsm_sample_directional\(/);
+  assert.match(wgsl, /sun_shadow_mask/);
 });
 
 test("U1: Castano 5-to-9 X-pattern completion and far-cascade 4-tap Tent preserve exact filter math", () => {
@@ -155,7 +166,7 @@ test("U2: NativeSurface DCEs tangent/coat when unused, broadcasts wg_cache_clust
   assert.doesNotMatch(flatDesc.source, /(coat_radiance|coat_env) = sample_native_environment_atlas/);
   assert.doesNotMatch(flatDesc.source, /_ = surface_source_load\(work\)/);
   assert.match(flatDesc.source, /var<workgroup> wg_cache_cluster: ResidentCluster;/);
-  assert.equal((flatDesc.source.match(/textureLoad\(opaque_directional/g) ?? []).length, 1);
+  assert.doesNotMatch(flatDesc.source, /textureLoad\(opaque_directional/);
 
   // W5: the GI V3 isolated guide variant is gone. The production Final Pixel
   // profile consumes scheme S `indirect-diffuse` once; GI must not revive the
@@ -205,7 +216,7 @@ test("U2: NativeSurface DCEs tangent/coat when unused, broadcasts wg_cache_clust
   assert.doesNotMatch(unlitWgsl, /(surface_source_vertex_normal|frame_vertex_normal_v5|surface_source_vertex_tangent|frame_vertex_tangent_v5)\([^)]*setup\.vertices/);
 
   const sssrWrite = sssrReceiverWriteWgsl(2);
-  assert.match(sssrWrite, /if \(\(u32\(baseline\.w\) & 6u\) != 0u\)/);
+  assert.match(sssrWrite, /if \(\(flags & 6u\) != 0u\)/);
 });
 
 test("U3 & U4: VT 4-word mip layout, color/data split, cached constant offset and interior image fast path", async () => {
@@ -257,7 +268,7 @@ test("U3 & U4: VT 4-word mip layout, color/data split, cached constant offset an
       physicalSun: true
     });
     assert.match(prodSurface, /native_init_constant_offset\(\);/);
-    assert.match(prodSurface, /native_vt_record_hit\(target_page\);/);
+    assert.match(prodSurface, /native_vt_record_hit\(target_info\.page\);/);
     assert.match(prodSurface, /native_vt_ign\(/);
     assert.doesNotMatch(prodSurface, /native_gi_material_valid/);
 
@@ -271,7 +282,7 @@ test("U3 & U4: VT 4-word mip layout, color/data split, cached constant offset an
       physicalSun: true,
       globalIllumination: true
     });
-    assert.match(giSurface, /native_vt_record_hit\(target_page\);/);
+    assert.match(giSurface, /native_vt_record_hit\(target_info\.page\);/);
     assert.match(giSurface, /native_vt_ign\(/);
     assert.match(giSurface, /native_gi_sample\(/);
     assert.doesNotMatch(giSurface, /native_gi_material_valid/);

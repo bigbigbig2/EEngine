@@ -3,15 +3,18 @@ import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import { createNativeTextureView } from "../../gpu/GPUTextureDescriptors.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { sssrReceiverStride } from "../reflections/SssrAbi.js";
+import { cloudLayoutEntries } from "../environment/CloudResources.js";
 import {
   NATIVE_GI_DIFFUSE_WGSL,
   NATIVE_LOCAL_CONTACT_SHADOW_BINDING
 } from "../../shaders/native/native_surface.js";
 import {
+  DEFERRED_SUN_BEND_SSS_BINDING,
   NATIVE_GI_OCT_BINDING,
   NATIVE_GI_PROBE_GEOM_BINDING,
   opaqueDeferredEnvGiWgsl,
-  opaqueDeferredLocalLightWgsl
+  opaqueDeferredLocalLightWgsl,
+  opaqueDeferredSunShadowWgsl
 } from "../../shaders/opaque_deferred_lighting.js";
 import {
   createLtcGgxLutData,
@@ -44,9 +47,22 @@ function localProfileKey(profile: OpaqueDeferredLightingDescriptorProfile): stri
   ].join("/");
 }
 
+function sunShadowProfileKey(
+  vsmFilter: "point" | "stable-pcf" | "soft-pcss",
+  bendSss: boolean
+): string {
+  return `${vsmFilter}/${Number(bendSss)}`;
+}
+
 function envProfileKey(profile: OpaqueDeferredLightingDescriptorProfile): string {
+  const sunShadows = profile.physicalSun && profile.sunShadows === true;
+  const clouds = profile.physicalSun && profile.clouds === true;
+  const bendSss = profile.physicalSun && !sunShadows && profile.bendSss === true;
   return [
     Number(profile.physicalSun),
+    Number(sunShadows),
+    Number(clouds),
+    Number(bendSss),
     Number(profile.globalIllumination),
     profile.ambientOcclusion,
     profile.reflections
@@ -55,33 +71,58 @@ function envProfileKey(profile: OpaqueDeferredLightingDescriptorProfile): string
 
 /**
  * Owns the decoupled Pass 2A (Clustered Local Lights + Local VSM) and Pass 2B
- * (Physical Sun Direct + GI + IBL + XeGTAO + SSSR + HDR) compute pipelines for
- * NativeSurface's compact deferred path.
- *
- * Pass 2A and Pass 2B maintain independent pipeline caches so dynamically omitting
- * unused Local VSM PCSS (when no local light casts shadows) or local contact shadows
- * reduces Pass 2A VGPR pressure without touching Pass 2B.
+ * (Physical Sun Direct + conditional Sun VSM/Clouds/BendSSS + GI + IBL + bilateral ContactAO
+ * + SSSR + HDR) compute pipelines for NativeSurface's G-Buffer-First deferred path.
  */
 export class OpaqueDeferredLightingPass {
   private readonly localPipelines = new Map<string, LocalPipelineEntry>();
+  private readonly sunShadowPipelines = new Map<string, LocalPipelineEntry>();
   private readonly envPipelines = new Map<string, EnvPipelineEntry>();
   private readonly bindGroups = new GpuBindGroupCache();
   private paramsBuffer: GPUBuffer | null = null;
   private readonly paramsScratch = new Float32Array(4);
+  private sunShadowMaskTexture: GPUTexture | null = null;
+  private sunShadowMaskView: GPUTextureView | null = null;
+  private sunShadowMaskSize: readonly [number, number] = [0, 0];
   private neutralLocalDirectTexture: GPUTexture | null = null;
   private neutralLocalDirectView: GPUTextureView | null = null;
+  private neutralDepthPyramidTexture: GPUTexture | null = null;
+  private neutralDepthPyramidView: GPUTextureView | null = null;
   private ltcLutTexture: GPUTexture | null = null;
   private ltcLutEntries: readonly GPUBindGroupEntry[] | null = null;
   private localVsmCompareEntry: GPUBindGroupEntry | null = null;
+  private solarLutSampler: GPUSampler | null = null;
   private destroyed = false;
 
   constructor(private readonly device: GPUDevice) {}
+
+  get solarSampler(): GPUSampler {
+    if (this.destroyed) {
+      throw new Error("Opaque deferred lighting owner is destroyed");
+    }
+    this.solarLutSampler ??= this.device.createSampler({
+      label: "Opaque deferred/solar transmittance LUT sampler",
+      minFilter: "linear",
+      magFilter: "linear"
+    });
+    return this.solarLutSampler;
+  }
 
   prepare(profile: OpaqueDeferredLightingDescriptorProfile): Promise<void> {
     if (this.destroyed) {
       throw new Error("Opaque deferred lighting owner is destroyed");
     }
     const jobs: Promise<void>[] = [this.prepareEnv(profile)];
+    if (profile.physicalSun && profile.sunShadows) {
+      const filter = profile.vsmFilter ?? "stable-pcf";
+      jobs.push(
+        this.prepareSunShadow(filter, profile.bendSss === true),
+        this.prepareEnv({ ...profile, sunShadows: false })
+      );
+      if (profile.bendSss) {
+        jobs.push(this.prepareSunShadow(filter, false));
+      }
+    }
     if (profile.localLights) {
       jobs.push(this.prepareLocal(profile));
       if (profile.localShadows) {
@@ -114,6 +155,120 @@ export class OpaqueDeferredLightingPass {
     Object.assign(entry, { ready });
     this.localPipelines.set(key, entry);
     return ready;
+  }
+
+  private prepareSunShadow(
+    vsmFilter: "point" | "stable-pcf" | "soft-pcss",
+    bendSss: boolean
+  ): Promise<void> {
+    const key = sunShadowProfileKey(vsmFilter, bendSss);
+    const existing = this.sunShadowPipelines.get(key);
+    if (existing !== undefined) {
+      return existing.ready;
+    }
+    const { layouts, source } = this.buildSunShadowResources(vsmFilter, bendSss);
+    const entry: LocalPipelineEntry = {
+      layouts,
+      ready: Promise.resolve()
+    };
+    const ready = this.device
+      .createComputePipelineAsync({
+        label: `Opaque deferred sun-shadow/${key}`,
+        layout: this.device.createPipelineLayout({ bindGroupLayouts: layouts }),
+        compute: { module: this.device.createShaderModule({ code: source }), entryPoint: "main" }
+      })
+      .then((pipeline) => {
+        entry.pipeline = pipeline;
+      });
+    Object.assign(entry, { ready });
+    this.sunShadowPipelines.set(key, entry);
+    return ready;
+  }
+
+  private buildSunShadowResources(
+    vsmFilter: "point" | "stable-pcf" | "soft-pcss",
+    bendSss: boolean
+  ): { layouts: GPUBindGroupLayout[]; source: string } {
+    const uniform = (binding: number): GPUBindGroupLayoutEntry => ({
+      binding,
+      visibility: COMPUTE,
+      buffer: { type: "uniform" }
+    });
+    const read = (binding: number): GPUBindGroupLayoutEntry => ({
+      binding,
+      visibility: COMPUTE,
+      buffer: { type: "read-only-storage" }
+    });
+    const texture = (binding: number, sampleType: GPUTextureSampleType): GPUBindGroupLayoutEntry => ({
+      binding,
+      visibility: COMPUTE,
+      texture: { sampleType }
+    });
+    const g0: GPUBindGroupLayoutEntry[] = [
+      uniform(0),
+      { binding: 1, visibility: COMPUTE, texture: { sampleType: "uint", viewDimension: "2d-array" } },
+      texture(2, "depth"),
+      { binding: 3, visibility: COMPUTE, storageTexture: { format: "rgba8unorm", access: "write-only" } }
+    ];
+    const g1: GPUBindGroupLayoutEntry[] = [
+      read(2),
+      uniform(4),
+      uniform(8),
+      uniform(9),
+      texture(10, "depth"),
+      uniform(12),
+      ...(bendSss ? [texture(DEFERRED_SUN_BEND_SSS_BINDING, "unfilterable-float")] : []),
+      { binding: 16, visibility: COMPUTE, sampler: { type: "non-filtering" as const } }
+    ];
+    return {
+      layouts: [
+        this.device.createBindGroupLayout({ entries: g0 }),
+        this.device.createBindGroupLayout({ entries: g1 })
+      ],
+      source: opaqueDeferredSunShadowWgsl(vsmFilter, bendSss)
+    };
+  }
+
+  private ensureSunShadowSync(
+    vsmFilter: "point" | "stable-pcf" | "soft-pcss",
+    bendSss: boolean
+  ): LocalPipelineEntry {
+    const key = sunShadowProfileKey(vsmFilter, bendSss);
+    const existing = this.sunShadowPipelines.get(key);
+    if (existing !== undefined && existing.pipeline !== undefined) {
+      return existing;
+    }
+    const { layouts, source } = this.buildSunShadowResources(vsmFilter, bendSss);
+    const pipeline = this.device.createComputePipeline({
+      label: `Opaque deferred sun-shadow/${key}`,
+      layout: this.device.createPipelineLayout({ bindGroupLayouts: layouts }),
+      compute: { module: this.device.createShaderModule({ code: source }), entryPoint: "main" }
+    });
+    const entry: LocalPipelineEntry = { layouts, ready: Promise.resolve(), pipeline };
+    this.sunShadowPipelines.set(key, entry);
+    return entry;
+  }
+
+  private ensureSunShadowMaskView(width: number, height: number): GPUTextureView {
+    if (
+      this.sunShadowMaskTexture !== null &&
+      this.sunShadowMaskView !== null &&
+      this.sunShadowMaskSize[0] === width &&
+      this.sunShadowMaskSize[1] === height
+    ) {
+      return this.sunShadowMaskView;
+    }
+    this.sunShadowMaskTexture?.destroy();
+    this.sunShadowMaskTexture = this.device.createTexture({
+      label: "Opaque deferred/sun shadow mask",
+      size: [width, height],
+      format: "rgba8unorm",
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
+    });
+    this.sunShadowMaskView = createNativeTextureView(this.sunShadowMaskTexture);
+    this.sunShadowMaskSize = [width, height];
+    this.bindGroups.clear();
+    return this.sunShadowMaskView;
   }
 
   private prepareEnv(profile: OpaqueDeferredLightingDescriptorProfile): Promise<void> {
@@ -168,7 +323,7 @@ export class OpaqueDeferredLightingPass {
     const aoEntry: GPUBindGroupLayoutEntry[] =
       profile.ambientOcclusion === "off"
         ? []
-        : [texture(11, profile.ambientOcclusion === "directional" ? "uint" : "float")];
+        : [texture(11, profile.ambientOcclusion === "directional" ? "uint" : "unfilterable-float")];
 
     const localG0: GPUBindGroupLayoutEntry[] = [
       uniform(0),
@@ -247,12 +402,16 @@ export class OpaqueDeferredLightingPass {
       visibility: COMPUTE,
       texture: { sampleType }
     });
-    const aoEntry: GPUBindGroupLayoutEntry[] =
-      profile.ambientOcclusion === "off"
-        ? []
-        : [texture(11, profile.ambientOcclusion === "directional" ? "uint" : "float")];
+    const hasAo = profile.ambientOcclusion !== "off";
+    const aoEntry: GPUBindGroupLayoutEntry[] = !hasAo
+      ? []
+      : [texture(11, profile.ambientOcclusion === "directional" ? "uint" : "unfilterable-float")];
+    const sunShadows = profile.physicalSun && profile.sunShadows === true;
+    const clouds = profile.physicalSun && profile.clouds === true;
+    const bendSss = profile.physicalSun && !sunShadows && profile.bendSss === true;
 
     const reflections = profile.reflections !== "off";
+    const needsDepthPyramid = profile.ambientOcclusion === "directional";
     const envG0: GPUBindGroupLayoutEntry[] = [
       uniform(0),
       { binding: 1, visibility: COMPUTE, texture: { sampleType: "uint", viewDimension: "2d-array" } },
@@ -260,7 +419,8 @@ export class OpaqueDeferredLightingPass {
       { binding: 3, visibility: COMPUTE, storageTexture: { format: "rgba16float", access: "write-only" } },
       { binding: 4, visibility: COMPUTE, storageTexture: { format: "rgba8unorm", access: "write-only" } },
       ...(reflections ? [rw(5), uniform(6)] : []),
-      texture(7, "unfilterable-float")
+      texture(7, "unfilterable-float"),
+      ...(needsDepthPyramid ? [texture(8, "unfilterable-float")] : [])
     ];
     const envG1: GPUBindGroupLayoutEntry[] = [
       uniform(4),
@@ -268,7 +428,15 @@ export class OpaqueDeferredLightingPass {
       texture(6, "float"),
       texture(7, "float"),
       ...aoEntry,
-      ...(profile.physicalSun ? [uniform(12), texture(13, "unfilterable-float")] : []),
+      ...(profile.physicalSun
+        ? [
+            uniform(12),
+            texture(14, "float"),
+            { binding: 20, visibility: COMPUTE, sampler: { type: "filtering" as const } },
+            ...(clouds ? cloudLayoutEntries(21, COMPUTE, true) : []),
+            ...(sunShadows || bendSss ? [texture(DEFERRED_SUN_BEND_SSS_BINDING, "unfilterable-float")] : [])
+          ]
+        : []),
       { binding: 15, visibility: COMPUTE, sampler: { type: "filtering" } },
       ...(profile.globalIllumination
         ? [
@@ -280,9 +448,6 @@ export class OpaqueDeferredLightingPass {
           ]
         : [])
     ];
-    // Keep SH-L1 accumulation and Geomerics/Sloan evaluation in f32: un-exposed physical
-    // indirect irradiance in dark interiors (e.g. Sponza arcades ~1e-4..5e-4) underflows
-    // f16 dot(l1, l1) (~1e-8) and sh*weight FTZ, and hits f16(1e-4) channel clipping.
     return {
       layouts: [
         this.device.createBindGroupLayout({ entries: envG0 }),
@@ -347,6 +512,21 @@ export class OpaqueDeferredLightingPass {
     this.neutralLocalDirectTexture = tex;
     this.neutralLocalDirectView = createNativeTextureView(tex);
     return this.neutralLocalDirectView;
+  }
+
+  private ensureNeutralDepthPyramidView(): GPUTextureView {
+    if (this.neutralDepthPyramidView !== null) {
+      return this.neutralDepthPyramidView;
+    }
+    const tex = this.device.createTexture({
+      label: "Opaque deferred/neutral depth pyramid",
+      size: [1, 1],
+      format: "rg32float",
+      usage: GPUTextureUsage.TEXTURE_BINDING
+    });
+    this.neutralDepthPyramidTexture = tex;
+    this.neutralDepthPyramidView = createNativeTextureView(tex);
+    return this.neutralDepthPyramidView;
   }
 
   private ensureParamsBuffer(): GPUBuffer {
@@ -420,9 +600,12 @@ export class OpaqueDeferredLightingPass {
       readonly deferredGbufView: GPUTextureView;
       readonly deferredLocalDirect?: GPUTexture;
       readonly depth: GPUTexture;
+      readonly depthPyramid?: GPUTexture;
+      readonly bendSssMask?: GPUTexture;
       readonly hdr: GPUTexture;
       readonly reactive: GPUTexture;
       readonly lightingEntries: readonly GPUBindGroupEntry[];
+      readonly hasActiveSunShadows?: boolean;
       readonly hasActiveLocalPassWork?: boolean;
       readonly hasActiveLocalShadows?: boolean;
       readonly hasActiveLocalContactShadows?: boolean;
@@ -490,9 +673,68 @@ export class OpaqueDeferredLightingPass {
       pass.end();
     }
 
-    // Pass 2B: Physical Sun Direct + GI + IBL + XeGTAO + SSSR + HDR & Temporal response write
-    const compiledEnv = this.ensureEnvSync(frame.profile);
-    const reflections = frame.profile.reflections !== "off" && frame.reflectionReceivers !== undefined;
+    // Pass 2S (Design §4.2 Turing VGPR contingency): Zero-V5-decode thin rgba8unorm Sun Shadow Pass.
+    // Runs ONLY when Sun VSM is active; 0.00 ms / 0 B when disabled.
+    const sunShadows =
+      frame.profile.physicalSun && (frame.hasActiveSunShadows ?? frame.profile.sunShadows === true);
+    const bendSss = frame.profile.physicalSun && frame.bendSssMask !== undefined;
+    const clouds =
+      frame.profile.physicalSun &&
+      frame.profile.clouds === true &&
+      frame.lightingEntries.some((entry) => entry.binding === 21);
+    let sunShadowMaskView: GPUTextureView | null = null;
+    if (sunShadows) {
+      const vsmFilter = frame.profile.vsmFilter ?? "stable-pcf";
+      const compiledSun = this.ensureSunShadowSync(vsmFilter, bendSss);
+      sunShadowMaskView = this.ensureSunShadowMaskView(frame.width, frame.height);
+      const sunG0 = this.bindGroups.create(this.device, {
+        layout: compiledSun.layouts[0]!,
+        entries: [
+          { binding: 0, resource: { buffer: frame.settings } },
+          { binding: 1, resource: frame.deferredGbufView },
+          { binding: 2, resource: depthView },
+          { binding: 3, resource: sunShadowMaskView }
+        ]
+      });
+      const sunG1Wanted = new Set<number>([2, 4, 8, 9, 10, 12, 16]);
+      const sunG1Entries: GPUBindGroupEntry[] = [
+        ...frame.lightingEntries.filter((entry) => sunG1Wanted.has(entry.binding)),
+        ...(bendSss
+          ? [{ binding: DEFERRED_SUN_BEND_SSS_BINDING, resource: createNativeTextureView(frame.bendSssMask!) }]
+          : [])
+      ];
+      const sunG1 = this.bindGroups.create(this.device, {
+        layout: compiledSun.layouts[1]!,
+        entries: sunG1Entries
+      });
+      const sunPass = beginNativeComputePass(encoder, 362, {
+        label: "Opaque deferred/sun shadow mask"
+      });
+      sunPass.setPipeline(compiledSun.pipeline!);
+      sunPass.setBindGroup(0, sunG0);
+      sunPass.setBindGroup(1, sunG1);
+      sunPass.dispatchWorkgroups(groupsX, groupsY);
+      sunPass.end();
+    } else if (this.sunShadowMaskTexture !== null) {
+      this.sunShadowMaskTexture.destroy();
+      this.sunShadowMaskTexture = null;
+      this.sunShadowMaskView = null;
+      this.sunShadowMaskSize = [0, 0];
+      this.bindGroups.clear();
+    }
+
+    // Pass 2B: Physical Sun Direct (1-tap precomputed Sun Shadow Mask) + GI + IBL + bilateral ContactAO + SSSR + HDR
+    const envBendSss = !sunShadows && bendSss;
+    const envProfile: OpaqueDeferredLightingDescriptorProfile =
+      sunShadows === (frame.profile.sunShadows === true) &&
+      envBendSss === (frame.profile.bendSss === true) &&
+      clouds === (frame.profile.clouds === true)
+        ? frame.profile
+        : { ...frame.profile, sunShadows, bendSss: envBendSss, clouds };
+    const compiledEnv = this.ensureEnvSync(envProfile);
+    const reflections = envProfile.reflections !== "off" && frame.reflectionReceivers !== undefined;
+    const hasAo = envProfile.ambientOcclusion !== "off";
+    const needsDepthPyramid = envProfile.ambientOcclusion === "directional";
     const envG0Entries: GPUBindGroupEntry[] = [
       { binding: 0, resource: { buffer: frame.settings } },
       { binding: 1, resource: frame.deferredGbufView },
@@ -506,6 +748,15 @@ export class OpaqueDeferredLightingPass {
           : this.ensureNeutralLocalDirectView()
       }
     ];
+    if (needsDepthPyramid) {
+      envG0Entries.push({
+        binding: 8,
+        resource:
+          frame.depthPyramid !== undefined
+            ? createNativeTextureView(frame.depthPyramid)
+            : this.ensureNeutralDepthPyramidView()
+      });
+    }
     if (reflections) {
       const paramsBuf = this.ensureParamsBuffer();
       this.paramsScratch[0] = frame.reflectionMaxAlpha ?? 0;
@@ -513,7 +764,7 @@ export class OpaqueDeferredLightingPass {
       this.paramsScratch[2] = 0;
       this.paramsScratch[3] = 0;
       this.device.queue.writeBuffer(paramsBuf, 0, this.paramsScratch);
-      const lobeCount = frame.reflectionLobeCount ?? (frame.profile.reflections === "base-coat" ? 2 : 1);
+      const lobeCount = frame.reflectionLobeCount ?? (envProfile.reflections === "base-coat" ? 2 : 1);
       envG0Entries.push(
         {
           binding: 5,
@@ -526,27 +777,40 @@ export class OpaqueDeferredLightingPass {
       );
     }
     const envG1Wanted = new Set<number>([4, 5, 6, 7, 15]);
-    if (frame.profile.ambientOcclusion !== "off") {
+    if (hasAo) {
       envG1Wanted.add(11);
     }
-    if (frame.profile.physicalSun) {
+    if (envProfile.physicalSun) {
       envG1Wanted.add(12);
-      envG1Wanted.add(13);
+      envG1Wanted.add(14);
+      envG1Wanted.add(20);
+      if (clouds) {
+        envG1Wanted.add(21);
+        envG1Wanted.add(22);
+      }
     }
-    if (frame.profile.globalIllumination) {
+    if (envProfile.globalIllumination) {
       envG1Wanted.add(17);
       envG1Wanted.add(18);
       envG1Wanted.add(19);
       envG1Wanted.add(NATIVE_GI_OCT_BINDING);
       envG1Wanted.add(NATIVE_GI_PROBE_GEOM_BINDING);
     }
+    const envG1Entries: GPUBindGroupEntry[] = [
+      ...frame.lightingEntries.filter((entry) => envG1Wanted.has(entry.binding)),
+      ...(sunShadowMaskView !== null
+        ? [{ binding: DEFERRED_SUN_BEND_SSS_BINDING, resource: sunShadowMaskView }]
+        : envBendSss
+          ? [{ binding: DEFERRED_SUN_BEND_SSS_BINDING, resource: createNativeTextureView(frame.bendSssMask!) }]
+          : [])
+    ];
     const envG0 = this.bindGroups.create(this.device, {
       layout: compiledEnv.layouts[0]!,
       entries: envG0Entries
     });
     const envG1 = this.bindGroups.create(this.device, {
       layout: compiledEnv.layouts[1]!,
-      entries: frame.lightingEntries.filter((entry) => envG1Wanted.has(entry.binding))
+      entries: envG1Entries
     });
     const pass = beginNativeComputePass(encoder, 345, {
       label: "Opaque deferred/GI & environment"
@@ -560,21 +824,34 @@ export class OpaqueDeferredLightingPass {
 
   releaseFrameResources(): void {
     this.bindGroups.clear();
+    this.sunShadowMaskTexture?.destroy();
+    this.sunShadowMaskTexture = null;
+    this.sunShadowMaskView = null;
+    this.sunShadowMaskSize = [0, 0];
   }
 
   destroy(): void {
     this.destroyed = true;
     this.localPipelines.clear();
+    this.sunShadowPipelines.clear();
     this.envPipelines.clear();
     this.bindGroups.clear();
+    this.sunShadowMaskTexture?.destroy();
+    this.sunShadowMaskTexture = null;
+    this.sunShadowMaskView = null;
+    this.sunShadowMaskSize = [0, 0];
     this.paramsBuffer?.destroy();
     this.paramsBuffer = null;
     this.neutralLocalDirectTexture?.destroy();
     this.neutralLocalDirectTexture = null;
     this.neutralLocalDirectView = null;
+    this.neutralDepthPyramidTexture?.destroy();
+    this.neutralDepthPyramidTexture = null;
+    this.neutralDepthPyramidView = null;
     this.ltcLutTexture?.destroy();
     this.ltcLutTexture = null;
     this.ltcLutEntries = null;
     this.localVsmCompareEntry = null;
+    this.solarLutSampler = null;
   }
 }

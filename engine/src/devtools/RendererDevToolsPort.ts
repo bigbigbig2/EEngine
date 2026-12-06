@@ -155,7 +155,7 @@ export class RendererDevToolsPort {
     return (
       row?.topologyId !== null &&
       row?.topologyId !== undefined &&
-      (this.renderer.devtools.topology(row.topologyId)?.passes.some((pass) => pass.owner === "xeGtaoMain") ??
+      (this.renderer.devtools.topology(row.topologyId)?.passes.some((pass) => pass.owner === "contactAo") ??
         false)
     );
   }

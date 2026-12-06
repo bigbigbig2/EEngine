@@ -80,6 +80,8 @@ interface Page {
   slot: number;
   generation: number;
   lastUsed: number;
+  evictedFrame: number;
+  evictedView: number;
   primaryWantedFrame: number;
   queryWantedFrame: number;
   importantFrame: number;
@@ -470,6 +472,8 @@ export class VirtualTextureResidency {
               slot: VT_MISSING,
               generation: 0,
               lastUsed: -1,
+              evictedFrame: -1,
+              evictedView: -1,
               primaryWantedFrame: -1,
               queryWantedFrame: -1,
               importantFrame: -1,
@@ -738,10 +742,13 @@ export class VirtualTextureResidency {
     if (key !== this.viewKey) {
       this.viewKey = key;
       this.view++;
-      for (const batch of this.batches) {
+      for (const batch of [...this.batches]) {
         for (const page of batch.pages) {
           this.discard(page);
         }
+      }
+      for (const page of [...this.readyPages]) {
+        this.discard(page);
       }
       this.clearWanted(false);
       this.clearWanted(true);
@@ -897,7 +904,7 @@ export class VirtualTextureResidency {
     const decodedOrder: ImageBitmap[] = [];
     const decodedGroups = new Map<ImageBitmap, Array<{ page: Page; lease: ImageTextureLease }>>();
     for (const page of readySorted) {
-      if (!page.source.live || !this.admitted.has(page)) {
+      if (!page.source.live || (!this.admitted.has(page) && (this.limited || page.pool.free.length === 0))) {
         this.discard(page);
         continue;
       }
@@ -951,12 +958,12 @@ export class VirtualTextureResidency {
       bytes += layout.stagingBytes;
     }
     if (decodedOrder.length > 0 && this.transcoder) {
-      // Budget by decoded pixel area: allow 2 small coarse-mip Super-Tiles per frame for fast
-      // mip-chain fallback, but cap large high-res Super-Tiles (e.g. 528x528 / 1024x1024) to 1/frame
-      // so synchronous copyExternalImageToTexture + GPU BC7 encode never burst multi-ms stalls.
-      const maxDecodedSuperTiles = 2;
-      const maxDecodedSuperTilePixels = 300_000;
-      const maxDecodedPages = Math.min(maxPages - selected.length, 16);
+      // Budget by decoded pixel area: allow up to 4 Super-Tiles (1.2M px, 32 tiles) per frame
+      // so 1080p scenes with 528x528 Super-Tiles converge quickly to 0.00 ms steady-state transcode
+      // without dragging initial warmup across hundreds of frames.
+      const maxDecodedSuperTiles = 4;
+      const maxDecodedSuperTilePixels = 1_200_000;
+      const maxDecodedPages = Math.min(maxPages - selected.length, 32);
       let decodedTilesRecorded = 0;
       let superTilesRecorded = 0;
       let superTilePixelsRecorded = 0;
@@ -1053,6 +1060,8 @@ export class VirtualTextureResidency {
           if (this.prefetched.delete(upload.victim)) this.prefetchUnused++;
           upload.victim.slot = VT_MISSING;
           upload.victim.generation = 0;
+          upload.victim.evictedFrame = this.observedFrame;
+          upload.victim.evictedView = this.view;
           this.resident.delete(upload.victim);
           this.evictions++;
         }
@@ -1404,8 +1413,9 @@ export class VirtualTextureResidency {
       this.desired.add(page);
     } else {
       this.desired.delete(page);
-      // Keep dispatched work admitted until publication, as before.
-      if (!page.pending) this.discard(page);
+      // Keep dispatched or already-decoded pages alive when pool has free backing so
+      // 16-phase TAA jitter boundary tiles finish uploading instead of decode/discard thrashing.
+      if (!page.pending && !(page.ready && !this.limited && page.pool.free.length > 0)) this.discard(page);
     }
   }
 
@@ -1438,10 +1448,11 @@ export class VirtualTextureResidency {
         changed = true;
       }
     }
+    const holdWindow = query ? 1 : this.limited ? 16 : 4;
     for (const page of wanted) {
-      // Primary feedback observes one rotating pixel of each 2x2 block.
-      // Keep a complete four-phase window; query feedback is not subsampled.
-      if (value.frame - page[stamp] < (query ? 1 : 4)) continue;
+      // Primary feedback observes one rotating pixel of each 2x2 block; under pool pressure
+      // hold across a full 16-phase Halton TAA jitter cycle so boundary mip tiles never thrash.
+      if (value.frame - page[stamp] < holdWindow) continue;
       wanted.delete(page);
       page[stamp] = -1;
       closure(page, -1);
@@ -1492,16 +1503,23 @@ export class VirtualTextureResidency {
       this.pump();
       return;
     }
+    const inReloadCooldown = (page: Page): boolean =>
+      page.slot === VT_MISSING &&
+      page.evictedView === this.view &&
+      page.evictedFrame >= 0 &&
+      this.observedFrame - page.evictedFrame < 120;
     const priority = [...this.desired]
       .filter((page) => !page.pinned)
       // Keep equal-mip resident/in-flight demand stable under pressure. TAA
-      // boundary changes must not discard and re-read unpublished tiles.
+      // boundary changes must not discard and re-read unpublished tiles; pages
+      // recently evicted on this same view stay cooled down to prevent ping-pong.
       // Coarse dependencies still precede every finer page.
       .sort(
         (a, b) =>
           b.level - a.level ||
           Number(b.slot !== VT_MISSING) - Number(a.slot !== VT_MISSING) ||
           Number(!!b.pending) - Number(!!a.pending) ||
+          Number(inReloadCooldown(a)) - Number(inReloadCooldown(b)) ||
           this.importance(b) - this.importance(a) ||
           ((a.id - this.queryCursor + VT_PAGE_CAPACITY) % VT_PAGE_CAPACITY) -
             ((b.id - this.queryCursor + VT_PAGE_CAPACITY) % VT_PAGE_CAPACITY),
@@ -1529,6 +1547,9 @@ export class VirtualTextureResidency {
             break;
           }
           if (page.pool !== pool || this.admitted.has(page) || !matches(page)) {
+            continue;
+          }
+          if (inReloadCooldown(page)) {
             continue;
           }
           this.admitted.add(page);
@@ -1752,7 +1773,7 @@ export class VirtualTextureResidency {
               const pageLease = assigned ? lease.retain() : lease;
               assigned = true;
               page.ready = [pageLease];
-              if (!this.admitted.has(page)) {
+              if (!this.admitted.has(page) && (this.limited || page.pool.free.length === 0)) {
                 this.discard(page);
                 continue;
               }
@@ -1786,10 +1807,11 @@ export class VirtualTextureResidency {
       });
   }
   private canEvict(page: Page): boolean {
+    const cooldown = this.limited ? 60 : 6;
     return (
       !page.pinned &&
       !this.admitted.has(page) &&
-      page.lastUsed < this.observedFrame - 6 &&
+      page.lastUsed < this.observedFrame - cooldown &&
       this.observedView === this.view
     );
   }
