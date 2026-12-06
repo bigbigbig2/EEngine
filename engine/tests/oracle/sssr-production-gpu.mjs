@@ -1,5 +1,6 @@
 import { decodeDirectional, encodeDirectional, sourceSpecularCone } from "./xegtao-reference.mjs";
 import { referenceSssrReceiver } from "./sssr-reference.mjs";
+import { sssrReceiverStride } from "../../.test-dist/render/reflections/SssrAbi.js";
 import { SssrRuntime } from "../../.test-dist/render/reflections/SssrRuntime.js";
 import { screenSpaceReflectionsMaxAlpha } from "../../.test-dist/render/reflections/ScreenSpaceReflectionsSettings.js";
 import { NativeSurface } from "../../.test-dist/render/surface/NativeSurface.js";
@@ -431,7 +432,9 @@ export async function runSssrProductionGpuOracle(options = {}) {
   };
   const receiver = async () => {
     const source = captured.reflections.receivers,
-      bytes = reflectionInput.width * reflectionInput.height * (16 + 8 * reflectionInput.lobeCount),
+      lobes = reflectionInput.lobeCount,
+      stride = sssrReceiverStride(lobes),
+      bytes = reflectionInput.width * reflectionInput.height * stride,
       staging = device.createBuffer({
         size: bytes,
         usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
@@ -442,8 +445,7 @@ export async function runSssrProductionGpuOracle(options = {}) {
     await staging.mapAsync(GPUMapMode.READ);
     const words = new Uint32Array(staging.getMappedRange()),
       out = [];
-    const lobes = reflectionInput.lobeCount;
-    const pixels = words.length / (4 + lobes * 2);
+    const pixels = words.length / (stride / 4);
     for (let pixel = 0; pixel < pixels; pixel++) {
       out.push(...referenceSssrReceiver(words, pixel, lobes));
     }
@@ -1207,10 +1209,10 @@ export async function runSssrProductionGpuOracle(options = {}) {
     );
     check(
       captured.reflections.lobeCount === 1 &&
-        captured.reflections.receivers.size >= reflectionInput.width * reflectionInput.height * 24 &&
+        captured.reflections.receivers.size >= reflectionInput.width * reflectionInput.height * 12 &&
         renderer._defaultViewState.reflection.active.capacity.receiverBytes ===
-          reflectionInput.width * reflectionInput.height * 24,
-      "base-only Native producer publishes the full 24P planar receiver"
+          reflectionInput.width * reflectionInput.height * 12,
+      "base-only Native producer publishes the full 12P planar receiver"
     );
     check(
       renderer._defaultViewState.reflection.active.lobes.length === 1 &&

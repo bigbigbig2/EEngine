@@ -43,6 +43,8 @@ import { OPAQUE_DIRECTIONAL_VIEW_BYTES } from "../../shaders/opaque_directional_
 import {
   NATIVE_GI_OCT_BINDING,
   NATIVE_GI_PROBE_GEOM_BINDING,
+  OPAQUE_DEFERRED_GBUF_LAYERS,
+  OPAQUE_DEFERRED_LOCAL_DIRECT_BYTES,
   OPAQUE_DEFERRED_SURFACE_BINDING,
   OPAQUE_DEFERRED_SURFACE_STRIDE_BYTES
 } from "../../shaders/opaque_deferred_lighting.js";
@@ -162,7 +164,10 @@ interface ExtentState {
   >;
   readonly directionalLighting: readonly GPUBindGroupEntry[];
   readonly deferredProfile?: OpaqueDeferredLightingDescriptorProfile;
-  readonly deferredSurface?: GPUBuffer;
+  readonly deferredGbuf?: GPUTexture;
+  readonly deferredGbufView?: GPUTextureView;
+  readonly deferredGbufLayer0View?: GPUTextureView;
+  readonly deferredLocalDirect?: GPUTexture;
   readonly deferredLightingEntries: readonly GPUBindGroupEntry[];
   readonly allocation: ExtentAllocation;
   readonly width: number;
@@ -193,7 +198,10 @@ interface ExtentAllocation {
   readonly borrowedDirectional: boolean;
   readonly directionalSettings?: GPUBuffer;
   readonly ownedDirectional?: GPUTexture;
-  readonly deferredSurface?: GPUBuffer;
+  readonly deferredGbuf?: GPUTexture;
+  readonly deferredGbufView?: GPUTextureView;
+  readonly deferredGbufLayer0View?: GPUTextureView;
+  readonly deferredLocalDirect?: GPUTexture;
   readonly width: number;
   readonly height: number;
   readonly publication: GpuNativeMaterialPublication;
@@ -841,7 +849,7 @@ export class NativeSurface {
         frame.background === undefined &&
           state.bins.queue === null &&
           state.routes.length > 0 &&
-          state.deferredSurface === undefined
+          state.deferredGbuf === undefined
       );
       words[3] = Number(frame.temporalActive ?? false);
       this.currentReflectionMaxAlpha = frame.reflections?.maxAlpha ?? 0;
@@ -1100,13 +1108,6 @@ export class NativeSurface {
         throw new Error("NativeSurface requires its complete four-group native shader profile");
       }
       const isDeferred = descriptor.deferredLighting !== undefined;
-      if (
-        isDeferred &&
-        frame.width * frame.height * OPAQUE_DEFERRED_SURFACE_STRIDE_BYTES >
-          Number(this.device.limits.maxStorageBufferBindingSize)
-      ) {
-        throw new RangeError("NativeSurface compact deferred surface exceeds negotiated storage buffer limits");
-      }
       const geometry = descriptor.groups[0]!;
       const lighting = descriptor.groups[1]!;
       const material = descriptor.groups[2]!;
@@ -1155,7 +1156,7 @@ export class NativeSurface {
       for (const [group, bindings, type] of [
         [geometry, [0], "uniform"],
         [geometry, [1, 2, 4, 11, 12, 13, 14], "read-only-storage"],
-        [geometry, isDeferred ? [OPAQUE_DEFERRED_SURFACE_BINDING] : frame.reflections ? [15] : [], "storage"],
+        [geometry, !isDeferred && frame.reflections ? [15] : [], "storage"],
         [material, [0, ...(compact ? [2] : [])], "read-only-storage"],
         [material, usesVt ? [1] : [], "storage"],
         [material, [3, 4, ...(usesWind ? [5] : [])], "uniform"]
@@ -1179,6 +1180,11 @@ export class NativeSurface {
       if (
         geometry.find((entry) => entry.binding === 5)?.texture?.sampleType !== "uint" ||
         (!isDeferred && geometry.find((entry) => entry.binding === 7)?.storageTexture?.format !== "rgba16float") ||
+        (isDeferred &&
+          (geometry.find((entry) => entry.binding === OPAQUE_DEFERRED_SURFACE_BINDING)?.storageTexture?.format !==
+            "rgba32uint" ||
+            geometry.find((entry) => entry.binding === OPAQUE_DEFERRED_SURFACE_BINDING)?.storageTexture
+              ?.viewDimension !== "2d-array")) ||
         (this.reactive &&
           geometry.find((entry) => entry.binding === 8)?.storageTexture?.format !== "rgba8unorm") ||
         (this.finalPixel &&
@@ -1307,9 +1313,11 @@ export class NativeSurface {
 
   private reusableAllocation(frame: NativeSurfaceFrame): ExtentAllocation | null {
     const allocation = this.state?.allocation;
-    const needDeferred = frame.routes.some(
-      (route) => frame.publication.descriptor(route.programIndex).deferredLighting !== undefined
-    );
+    const deferredProfile = frame.routes
+      .map((route) => frame.publication.descriptor(route.programIndex).deferredLighting)
+      .find((profile) => profile !== undefined);
+    const needDeferred = deferredProfile !== undefined;
+    const needLocalDirect = deferredProfile?.localLights === true;
     if (
       allocation !== undefined &&
       allocation.width === frame.width &&
@@ -1319,7 +1327,8 @@ export class NativeSurface {
       allocation.publication === frame.publication &&
       allocation.borrowedDirectional === (frame.directional !== undefined) &&
       allocation.borrowedOutput === (frame.output !== undefined) &&
-      (allocation.deferredSurface !== undefined) === needDeferred
+      (allocation.deferredGbuf !== undefined) === needDeferred &&
+      (allocation.deferredLocalDirect !== undefined) === needLocalDirect
     ) {
       return allocation;
     }
@@ -1333,6 +1342,8 @@ export class NativeSurface {
     let allocation: ExtentAllocation | null = previous;
     let hdr: GPUTexture | null = null;
     let ownedDirectional: GPUTexture | undefined;
+    let deferredGbuf: GPUTexture | undefined;
+    let deferredLocalDirect: GPUTexture | undefined;
     const buffer = (size: number, values?: Uint32Array): GPUBuffer => {
       const result = this.device.createBuffer({
         label: "NativeSurface/frame uniforms",
@@ -1380,16 +1391,42 @@ export class NativeSurface {
       const deferredProfile = frame.routes
         .map((route) => frame.publication.descriptor(route.programIndex).deferredLighting)
         .find((profile) => profile !== undefined);
-      let deferredSurface = previous?.deferredSurface;
-      if (deferredProfile !== undefined && deferredSurface === undefined) {
-        const deferredBytes = frame.width * frame.height * OPAQUE_DEFERRED_SURFACE_STRIDE_BYTES;
-        deferredSurface = this.device.createBuffer({
-          label: "NativeSurface/compact deferred surface",
-          size: deferredBytes,
-          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+      deferredGbuf = previous?.deferredGbuf;
+      let deferredGbufView = previous?.deferredGbufView;
+      let deferredGbufLayer0View = previous?.deferredGbufLayer0View;
+      if (deferredProfile !== undefined && deferredGbuf === undefined) {
+        const gbufBytes = frame.width * frame.height * OPAQUE_DEFERRED_SURFACE_STRIDE_BYTES;
+        deferredGbuf = this.device.createTexture({
+          label: "NativeSurface/compact deferred G-Buffer",
+          size: [frame.width, frame.height, OPAQUE_DEFERRED_GBUF_LAYERS],
+          format: "rgba32uint",
+          usage:
+            GPUTextureUsage.STORAGE_BINDING |
+            GPUTextureUsage.TEXTURE_BINDING |
+            GPUTextureUsage.RENDER_ATTACHMENT
         });
-        resources.push(deferredSurface);
-        this.track(deferredSurface, "buffer", deferredBytes);
+        deferredGbufView = deferredGbuf.createView({
+          dimension: "2d-array",
+          baseArrayLayer: 0,
+          arrayLayerCount: OPAQUE_DEFERRED_GBUF_LAYERS
+        });
+        deferredGbufLayer0View = deferredGbuf.createView({
+          dimension: "2d",
+          baseArrayLayer: 0,
+          arrayLayerCount: 1
+        });
+        this.track(deferredGbuf, "texture", gbufBytes);
+      }
+      deferredLocalDirect = previous?.deferredLocalDirect;
+      if (deferredProfile?.localLights && deferredLocalDirect === undefined) {
+        const localDirectBytes = frame.width * frame.height * OPAQUE_DEFERRED_LOCAL_DIRECT_BYTES;
+        deferredLocalDirect = this.device.createTexture({
+          label: "NativeSurface/deferred local direct FP16",
+          size: [frame.width, frame.height],
+          format: "rgba16float",
+          usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
+        });
+        this.track(deferredLocalDirect, "texture", localDirectBytes);
       }
       hdr =
         previous?.ownedHdr ??
@@ -1416,10 +1453,10 @@ export class NativeSurface {
         { binding: 5, resource: createNativeTextureView(frame.visibility) },
         { binding: 7, resource: createNativeTextureView(hdr) }
       ];
-      if (deferredSurface !== undefined) {
+      if (deferredGbufView !== undefined) {
         geometryEntries.push({
           binding: OPAQUE_DEFERRED_SURFACE_BINDING,
-          resource: { buffer: deferredSurface }
+          resource: deferredGbufView
         });
       }
       if (frame.reactive !== undefined) {
@@ -1520,7 +1557,10 @@ export class NativeSurface {
         borrowedDirectional: frame.directional !== undefined,
         directionalSettings,
         ownedDirectional,
-        deferredSurface,
+        deferredGbuf,
+        deferredGbufView,
+        deferredGbufLayer0View,
+        deferredLocalDirect,
         width: frame.width,
         height: frame.height,
         publication: frame.publication,
@@ -1543,7 +1583,10 @@ export class NativeSurface {
         directionalProfile,
         directionalLighting: frame.lightingEntries,
         deferredProfile,
-        deferredSurface,
+        deferredGbuf,
+        deferredGbufView,
+        deferredGbufLayer0View,
+        deferredLocalDirect,
         deferredLightingEntries: lightingEntries,
         allocation,
         width: frame.width,
@@ -1582,6 +1625,12 @@ export class NativeSurface {
       if (ownedDirectional) {
         this.releaseResource(ownedDirectional);
       }
+      if (deferredGbuf !== undefined) {
+        this.releaseResource(deferredGbuf);
+      }
+      if (deferredLocalDirect !== undefined) {
+        this.releaseResource(deferredLocalDirect);
+      }
       throw error;
     }
   }
@@ -1619,24 +1668,31 @@ export class NativeSurface {
     if (state.directionalProfile && !this.directionalEncoded) {
       this.encodeDirectional(encoder);
     }
-    if (state.reflectionReceivers && state.deferredSurface === undefined) {
+    if (state.reflectionReceivers && state.deferredGbuf === undefined) {
       // Production deferred Pass 2B writes fresh flags for every pixel (valid and sky/non-deferred),
-      // eliminating the 66 MB/frame clearBuffer. Keep the full clear only for fused/diagnostic paths.
+      // eliminating the full-buffer clearBuffer. Keep the full clear only for fused/diagnostic paths.
       encoder.clearBuffer(state.reflectionReceivers, 0, state.reflectionBytes);
     }
-    if (state.deferredSurface !== undefined) {
-      // Pass 1 stamps an 8-bit frame tag into rec2.w[24..31]; clear the 99 MB buffer only on
+    if (state.deferredGbufLayer0View !== undefined) {
+      // Pass 1 stamps an 8-bit frame tag into Layer 0 w[24..31]; hardware-clear Layer 0 only on
       // fresh allocation, non-monotonic frame reset, or 256-frame epoch wraparound (99.6% skipped).
       const last = state.allocation.lastDeferredFrameIndex;
       const cur = this.currentFrameIndex;
       const needsClear =
         last < 0 || cur <= last || (cur >>> 8) !== (last >>> 8);
       if (needsClear) {
-        encoder.clearBuffer(
-          state.deferredSurface,
-          0,
-          state.width * state.height * OPAQUE_DEFERRED_SURFACE_STRIDE_BYTES
-        );
+        const clearGbuf = beginNativeRenderPass(encoder, 192, {
+          label: "NativeSurface/deferred G-Buffer tag epoch clear",
+          colorAttachments: [
+            {
+              view: state.deferredGbufLayer0View,
+              loadOp: "clear",
+              storeOp: "store",
+              clearValue: { r: 0, g: 0, b: 0, a: 0 }
+            }
+          ]
+        });
+        clearGbuf.end();
       }
       state.allocation.lastDeferredFrameIndex = cur;
     }
@@ -1671,7 +1727,7 @@ export class NativeSurface {
         state.width,
         state.height
       ]);
-    } else if (state.bins.queue !== null || state.routes.length === 0 || state.deferredSurface !== undefined) {
+    } else if (state.bins.queue !== null || state.routes.length === 0 || state.deferredGbuf !== undefined) {
       attachments.push({
         view: createNativeTextureView(target),
         loadOp: "clear",
@@ -1714,7 +1770,7 @@ export class NativeSurface {
     (pass ?? beginNativeComputePass(encoder, 193, { label: "NativeSurface/native winner shading" })).end();
     if (
       state.deferredProfile !== undefined &&
-      state.deferredSurface !== undefined &&
+      state.deferredGbufView !== undefined &&
       state.reactive !== undefined
     ) {
       this.deferredLighting.encode(encoder, {
@@ -1722,7 +1778,8 @@ export class NativeSurface {
         width: state.width,
         height: state.height,
         settings: state.settings,
-        deferredSurface: state.deferredSurface,
+        deferredGbufView: state.deferredGbufView,
+        deferredLocalDirect: state.deferredLocalDirect,
         depth: state.depth,
         hdr: state.hdr,
         reactive: state.reactive,
@@ -1888,6 +1945,12 @@ export class NativeSurface {
       if (allocation.ownedDirectional) {
         this.releaseResource(allocation.ownedDirectional);
       }
+      if (allocation.deferredGbuf !== undefined) {
+        this.releaseResource(allocation.deferredGbuf);
+      }
+      if (allocation.deferredLocalDirect !== undefined) {
+        this.releaseResource(allocation.deferredLocalDirect);
+      }
       allocation.resources.forEach((resource) => this.releaseResource(resource));
     }
   }
@@ -1900,6 +1963,12 @@ export class NativeSurface {
     }
     if (state.allocation.ownedDirectional) {
       resources.push(state.allocation.ownedDirectional);
+    }
+    if (state.allocation.deferredGbuf !== undefined) {
+      resources.push(state.allocation.deferredGbuf);
+    }
+    if (state.allocation.deferredLocalDirect !== undefined) {
+      resources.push(state.allocation.deferredLocalDirect);
     }
     for (const resource of this.state?.allocation === state.allocation ? [] : resources) {
       const handle = this.accountingHandles.get(resource);

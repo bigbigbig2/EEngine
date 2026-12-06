@@ -3,7 +3,13 @@ import {
   SCREEN_SPACE_REFLECTIONS_DEFAULT_SETTINGS,
   resolveScreenSpaceReflectionsSettings
 } from "../../.test-dist/render/reflections/ScreenSpaceReflectionsSettings.js";
-import { packSssrReceiver, SSSR_COUNT_BYTES, SSSR_INDIRECT_ARGS_BYTES, SSSR_PREPARE_ARGS_OFFSET } from "../../.test-dist/render/reflections/SssrAbi.js";
+import {
+  packSssrReceiver,
+  sssrReceiverStride,
+  SSSR_COUNT_BYTES,
+  SSSR_INDIRECT_ARGS_BYTES,
+  SSSR_PREPARE_ARGS_OFFSET
+} from "../../.test-dist/render/reflections/SssrAbi.js";
 import { encodeFloat16, decodeFloat16 } from "../../.test-dist/core/Float16.js";
 import { SSSR_INTERSECT_WGSL } from "../../.test-dist/shaders/sssr/sssr_intersect.js";
 import { NATIVE_TEMPORAL_SEED_FORMAT, packTemporalSeedCpu } from "../../.test-dist/gpu/FinalPixelAbi.js";
@@ -113,7 +119,7 @@ export async function runSssrAlgorithmGpuOracle(device) {
   });
   const makeFixture = (width, height, exposure = 1, bothLobes = true, variation = false) => {
     const pixels = width * height;
-    const packet = new Uint32Array(pixels * 8);
+    const packet = new Uint32Array(pixels * (sssrReceiverStride(2) / 4));
     const env = [2, 1, 0.5];
     const response = [0.25, 0.2, 0.1, bothLobes ? 0.04 : 0];
     const baseline709 = env.map((v, c) => v * (response[c] + response[3]) * exposure);
@@ -700,7 +706,7 @@ fn function_main(@builtin(global_invocation_id) id: vec3u) {
     const packed = fixture.packet.slice();
     const empty = fixture.packet.slice();
     for (let pixel = 0; pixel < 323; pixel++) {
-      empty[323 * 6 + pixel * 2 + 1] &= 0xffff;
+      empty[323 * 3 + pixel] &= 0x1fffffff;
     }
     device.queue.writeBuffer(fixture.input.receivers, 0, empty);
     const inactive = await runFrame(fixture);
@@ -717,8 +723,8 @@ fn function_main(@builtin(global_invocation_id) id: vec3u) {
       "quarter-rate reentry rejects the empty history");
     const coatOnly = packed.slice();
     for (let pixel = 0; pixel < 323; pixel++) {
-      const at = 323 * 6 + pixel * 2 + 1;
-      coatOnly[at] = (coatOnly[at] & 0xffff) | (encodeFloat16(5) << 16);
+      const at = 323 * 3 + pixel;
+      coatOnly[at] = ((coatOnly[at] & 0x1fffffff) | (5 << 29)) >>> 0;
     }
     device.queue.writeBuffer(fixture.input.receivers, 0, coatOnly);
     const coatFrame = await runFrame(fixture);

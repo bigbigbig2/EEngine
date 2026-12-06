@@ -68,6 +68,8 @@ export class OpaqueDeferredLightingPass {
   private readonly bindGroups = new GpuBindGroupCache();
   private paramsBuffer: GPUBuffer | null = null;
   private readonly paramsScratch = new Float32Array(4);
+  private neutralLocalDirectTexture: GPUTexture | null = null;
+  private neutralLocalDirectView: GPUTextureView | null = null;
   private ltcLutTexture: GPUTexture | null = null;
   private ltcLutEntries: readonly GPUBindGroupEntry[] | null = null;
   private localVsmCompareEntry: GPUBindGroupEntry | null = null;
@@ -168,7 +170,12 @@ export class OpaqueDeferredLightingPass {
         ? []
         : [texture(11, profile.ambientOcclusion === "directional" ? "uint" : "float")];
 
-    const localG0: GPUBindGroupLayoutEntry[] = [uniform(0), rw(1), texture(2, "depth")];
+    const localG0: GPUBindGroupLayoutEntry[] = [
+      uniform(0),
+      { binding: 1, visibility: COMPUTE, texture: { sampleType: "uint", viewDimension: "2d-array" } },
+      texture(2, "depth"),
+      { binding: 3, visibility: COMPUTE, storageTexture: { format: "rgba16float", access: "write-only" } }
+    ];
     const localG1: GPUBindGroupLayoutEntry[] = [
       read(0),
       uniform(1),
@@ -248,11 +255,12 @@ export class OpaqueDeferredLightingPass {
     const reflections = profile.reflections !== "off";
     const envG0: GPUBindGroupLayoutEntry[] = [
       uniform(0),
-      read(1),
+      { binding: 1, visibility: COMPUTE, texture: { sampleType: "uint", viewDimension: "2d-array" } },
       texture(2, "depth"),
       { binding: 3, visibility: COMPUTE, storageTexture: { format: "rgba16float", access: "write-only" } },
       { binding: 4, visibility: COMPUTE, storageTexture: { format: "rgba8unorm", access: "write-only" } },
-      ...(reflections ? [rw(5), uniform(6)] : [])
+      ...(reflections ? [rw(5), uniform(6)] : []),
+      texture(7, "unfilterable-float")
     ];
     const envG1: GPUBindGroupLayoutEntry[] = [
       uniform(4),
@@ -326,6 +334,21 @@ export class OpaqueDeferredLightingPass {
     return entry;
   }
 
+  private ensureNeutralLocalDirectView(): GPUTextureView {
+    if (this.neutralLocalDirectView !== null) {
+      return this.neutralLocalDirectView;
+    }
+    const tex = this.device.createTexture({
+      label: "Opaque deferred/neutral local direct",
+      size: [1, 1],
+      format: "rgba16float",
+      usage: GPUTextureUsage.TEXTURE_BINDING
+    });
+    this.neutralLocalDirectTexture = tex;
+    this.neutralLocalDirectView = createNativeTextureView(tex);
+    return this.neutralLocalDirectView;
+  }
+
   private ensureParamsBuffer(): GPUBuffer {
     if (this.paramsBuffer === null) {
       this.paramsBuffer = this.device.createBuffer({
@@ -394,7 +417,8 @@ export class OpaqueDeferredLightingPass {
       readonly width: number;
       readonly height: number;
       readonly settings: GPUBuffer;
-      readonly deferredSurface: GPUBuffer;
+      readonly deferredGbufView: GPUTextureView;
+      readonly deferredLocalDirect?: GPUTexture;
       readonly depth: GPUTexture;
       readonly hdr: GPUTexture;
       readonly reactive: GPUTexture;
@@ -410,11 +434,15 @@ export class OpaqueDeferredLightingPass {
     const groupsX = Math.ceil(frame.width / 8);
     const groupsY = Math.ceil(frame.height / 8);
     const depthView = createNativeTextureView(frame.depth);
+    let ranLocalPass = false;
 
-    // Pass 2A: Clustered Local Lights + Local VSM + Local Contact Shadows
-    // Skip dispatch completely (0.00 ms) when CPU scene state confirms zero active local/authored-directional lights.
-    // Omit dead Local VSM PCSS / local contact shadow codegen when inactive this frame to lower VGPR pressure.
-    if (frame.profile.localLights && frame.hasActiveLocalPassWork !== false) {
+    // Pass 2A: Clustered Local Lights + Hardware LTC Texture LUT + Hardware Local VSM Compare
+    if (
+      frame.profile.localLights &&
+      frame.hasActiveLocalPassWork !== false &&
+      frame.deferredLocalDirect !== undefined
+    ) {
+      ranLocalPass = true;
       const localShadows = frame.profile.localShadows && frame.hasActiveLocalShadows !== false;
       const localContactShadows =
         frame.profile.localContactShadows && frame.hasActiveLocalContactShadows !== false;
@@ -438,8 +466,9 @@ export class OpaqueDeferredLightingPass {
         layout: compiledLocal.layouts[0]!,
         entries: [
           { binding: 0, resource: { buffer: frame.settings } },
-          { binding: 1, resource: { buffer: frame.deferredSurface } },
-          { binding: 2, resource: depthView }
+          { binding: 1, resource: frame.deferredGbufView },
+          { binding: 2, resource: depthView },
+          { binding: 3, resource: createNativeTextureView(frame.deferredLocalDirect) }
         ]
       });
       const g1Entries: GPUBindGroupEntry[] = [
@@ -466,10 +495,16 @@ export class OpaqueDeferredLightingPass {
     const reflections = frame.profile.reflections !== "off" && frame.reflectionReceivers !== undefined;
     const envG0Entries: GPUBindGroupEntry[] = [
       { binding: 0, resource: { buffer: frame.settings } },
-      { binding: 1, resource: { buffer: frame.deferredSurface } },
+      { binding: 1, resource: frame.deferredGbufView },
       { binding: 2, resource: depthView },
       { binding: 3, resource: createNativeTextureView(frame.hdr) },
-      { binding: 4, resource: createNativeTextureView(frame.reactive) }
+      { binding: 4, resource: createNativeTextureView(frame.reactive) },
+      {
+        binding: 7,
+        resource: ranLocalPass
+          ? createNativeTextureView(frame.deferredLocalDirect!)
+          : this.ensureNeutralLocalDirectView()
+      }
     ];
     if (reflections) {
       const paramsBuf = this.ensureParamsBuffer();
@@ -534,6 +569,9 @@ export class OpaqueDeferredLightingPass {
     this.bindGroups.clear();
     this.paramsBuffer?.destroy();
     this.paramsBuffer = null;
+    this.neutralLocalDirectTexture?.destroy();
+    this.neutralLocalDirectTexture = null;
+    this.neutralLocalDirectView = null;
     this.ltcLutTexture?.destroy();
     this.ltcLutTexture = null;
     this.ltcLutEntries = null;

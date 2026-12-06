@@ -114,8 +114,12 @@ fn sssr_validate(hit: SssrHit, origin_uv: vec2f, world_direction: vec3f) -> f32 
     return 0.0;
   }
   let pixel = vec2u(hit.position.xy * vec2f(frame.dimensions.xy));
-  let receiver = sssr_receiver(sssr_index(pixel));
-  if ((u32(receiver.baseline.w) & 1u) == 0u || dot(sssr_normalize(receiver.base.xyz), world_direction) > 0.0) {
+  let hit_index = sssr_index(pixel);
+  if ((sssr_receiver_flags(hit_index) & 1u) == 0u) {
+    return 0.0;
+  }
+  let hit_base = sssr_receiver_guide(hit_index, 0u);
+  if (dot(sssr_normalize(hit_base.xyz), world_direction) > 0.0) {
     return 0.0;
   }
   let z = sssr_depth(vec2i(pixel));
@@ -181,8 +185,7 @@ fn main(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: ve
   let pixel = vec2u(ray.x % frame.work.x, ray.x / frame.work.x);
   let surface = work_surface[ray.x];
   let full_pixel = sssr_work_pixel(surface);
-  let receiver = sssr_receiver(surface.pixel);
-  let lobe = sssr_lobe(receiver);
+  let lobe = sssr_work_guide(surface);
   let uv = sssr_uv(vec2i(full_pixel));
   let origin = vec3f(uv, surface.z);
   let view_origin = sssr_unproject(origin, frame.inv_projection);

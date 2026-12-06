@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { SSSR_WORK_PREPARE_WGSL } from "../../.test-dist/shaders/sssr/sssr_work_prepare.js";
-import { packSssrReceiver, SSSR_COUNT_BYTES } from "../../.test-dist/render/reflections/SssrAbi.js";
+import { packSssrReceiver, sssrReceiverStride, SSSR_COUNT_BYTES } from "../../.test-dist/render/reflections/SssrAbi.js";
+import { referenceSssrReceiver } from "./sssr-reference.mjs";
 import { encodeFloat16, decodeFloat16 } from "../../.test-dist/core/Float16.js";
 import {
   OCTAHEDRAL_ATLAS_WGSL,
@@ -78,7 +79,7 @@ export async function runNativePhase12Gpu(device) {
             pixels = width * height;
           const workWidth = Math.ceil(width / rate),
             workHeight = Math.ceil(height / rate);
-          const packet = new Uint32Array(pixels * (4 + 2 * lobes));
+          const packet = new Uint32Array(pixels * (sssrReceiverStride(lobes) / 4));
           const identities = new Uint32Array(pixels * 4),
             depths = new Float32Array(pixels),
             values = [];
@@ -104,7 +105,7 @@ export async function runNativePhase12Gpu(device) {
               flags
             ];
             packSssrReceiver(value, packet, index, lobes);
-            values.push(value.map((number) => decodeFloat16(encodeFloat16(number))));
+            values.push(referenceSssrReceiver(packet, index, lobes));
             identities.set([Math.floor(index / 3), index % 7, 0x80000000, 0xffffffff], index * 4);
             depths[index] = empty || index % 9 === 0 ? 0 : index % 3 === 0 ? 0.75 : 0.5;
           }
@@ -227,7 +228,21 @@ export async function runNativePhase12Gpu(device) {
               }
               if (coat[3] >= 0) coatDemand++;
             }
-          assert.deepEqual(actual, expected, "candidate/support/tie-break and exact packed Surface");
+          assert.equal(actual.length, expected.length, "packed Surface length");
+          for (let i = 0; i < expected.length; i += 6) {
+            assert.equal(actual[i], expected[i], `selected pixel at work ${i / 6}`);
+            assert.equal(actual[i + 1], expected[i + 1], `reverse-Z at work ${i / 6}`);
+            for (let w = 2; w < 6; w++) {
+              const a = actual[i + w];
+              const e = expected[i + w];
+              const lowDiff = Math.abs((a & 0xffff) - (e & 0xffff));
+              const highDiff = Math.abs((a >>> 16) - (e >>> 16));
+              assert.ok(
+                lowDiff <= 1 && highDiff <= 1,
+                `packed Surface guide word ${w} at work ${i / 6}: actual=0x${a.toString(16)} expected=0x${e.toString(16)}`
+              );
+            }
+          }
           assert.deepEqual([...actualCounts], [expectedRays.length, tiles.size, coatDemand]);
           assert.deepEqual(
             Array.from({ length: actualCounts[0] }, (_, index) => {

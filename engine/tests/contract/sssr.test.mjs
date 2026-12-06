@@ -114,10 +114,10 @@ test("SSSR settings are atomic, f32 safe and do not mix strength with signal his
 
 test("SSSR complete viewport capacities include both lobes and skinny mip chains", () => {
   const p = planSssrCapacity(1920, 1080, limits);
-  assert.equal(p.receiverBytes, 66355200);
+  assert.equal(p.receiverBytes, 33177600);
   const base = planSssrCapacity(1920, 1080, limits, {}, false, 1);
-  assert.equal(base.receiverBytes, 1920 * 1080 * 24);
-  assert.equal(p.activeBytes - base.activeBytes, 8 * p.pixels + 32 * p.workPixels + 544);
+  assert.equal(base.receiverBytes, 1920 * 1080 * 12);
+  assert.equal(p.activeBytes - base.activeBytes, 4 * p.pixels + 32 * p.workPixels + 544);
   assert.throws(() => planSssrCapacity(16, 16, limits, {}, false, 0), /lobes/);
   assert.equal(p.rayBytes, 4147200);
   assert.equal(p.workWidth, 960);
@@ -140,14 +140,17 @@ test("SSSR complete viewport capacities include both lobes and skinny mip chains
       planSssrCapacity(17, 19, limits).activeBytes,
     9 * 10 * 8
   );
-  assert.throws(() => planSssrCapacity(3840, 2160, limits), /binding capacity/);
+  assert.throws(
+    () => planSssrCapacity(3840, 2160, { ...limits, maxStorageBufferBindingSize: 64 * 1024 ** 2 }),
+    /binding capacity/
+  );
   const large = planSssrCapacity(
     3840,
     2160,
-    { ...limits, maxStorageBufferBindingSize: 256 * 1024 ** 2 },
+    limits,
     { maxBytes: 2 * 1024 ** 3, ownerMaxBytes: 3 * 1024 ** 3 }
   );
-  assert.equal(large.receiverBytes, 265420800);
+  assert.equal(large.receiverBytes, 132710400);
   assert.throws(() => planSssrCapacity(1920, 1080, limits, { maxBytes: 1024 ** 2 }), /memory ceiling/);
   assert.throws(
     () => planSssrCapacity(16, 16, { ...limits, maxStorageTexturesPerShaderStage: 1 }),
@@ -158,27 +161,54 @@ test("SSSR complete viewport capacities include both lobes and skinny mip chains
 
 test("SSSR record preserves all normals, responses, baseline and flags; failure does not partially write", () => {
   const values = [1, 0, 0, 0.0016, 0, 1, 0, 0.0625, 0.25, 0.5, 0.75, 0.04, 1, 2, 3, 7];
-  const words = new Uint32Array(24).fill(0xdeadbeef);
+  const words = new Uint32Array(12).fill(0xdeadbeef);
   packSssrReceiver(values, words, 1);
-  // IEEE binary16 independently decoded, not the production half codec.
-  const half = (value) => {
-    const e = (value >>> 10) & 31,
-      f = value & 1023;
-    return (value & 0x8000 ? -1 : 1) * (e ? (1 + f / 1024) * 2 ** (e - 15) : f * 2 ** -24);
-  };
-  const decoded = [];
-  const written = new Set();
-  for (let region = 0; region < 4; region++) {
-    for (let pair = 0; pair < 2; pair++) {
-      const index = region * 6 + 2 + pair;
-      const word = words[index];
-      written.add(index);
-      decoded.push(half(word & 65535), half(word >>> 16));
+  // Independent decoder for compact 16 B/px planar ABI (2x11-bit oct + 10-bit sqrt(alpha), RGBA8, RGB8E5 + 3-bit flags).
+  const unpackGuide = (word) => {
+    const ox = Math.max(-1, Math.min(1, (word & 2047) / 1023 - 1));
+    const oy = Math.max(-1, Math.min(1, ((word >>> 11) & 2047) / 1023 - 1));
+    let nx = ox;
+    let ny = oy;
+    const nz = 1 - Math.abs(ox) - Math.abs(oy);
+    if (nz < 0) {
+      nx = (1 - Math.abs(oy)) * (ox >= 0 ? 1 : -1);
+      ny = (1 - Math.abs(ox)) * (oy >= 0 ? 1 : -1);
     }
+    const inv = 1 / Math.hypot(nx, ny, nz);
+    const r = (word >>> 22) / 1023;
+    return [nx * inv, ny * inv, nz * inv, r * r];
+  };
+  const written = new Set([1, 4, 7, 10]);
+  const base = unpackGuide(words[1]);
+  const coat = unpackGuide(words[4]);
+  const respWord = words[7];
+  const response = [
+    (respWord & 255) / 255,
+    ((respWord >>> 8) & 255) / 255,
+    ((respWord >>> 16) & 255) / 255,
+    ((respWord >>> 24) & 255) / 255
+  ];
+  const baseWord = words[10];
+  const scale = 2 ** (((baseWord >>> 24) & 31) - 23);
+  const baseline = [
+    (baseWord & 255) * scale,
+    ((baseWord >>> 8) & 255) * scale,
+    ((baseWord >>> 16) & 255) * scale
+  ];
+  const flags = (baseWord >>> 29) & 7;
+  const decoded = [...base, ...coat, ...response, ...baseline, flags];
+  for (let i = 0; i < 3; i++) {
+    assert.ok(Math.abs(decoded[i] - values[i]) <= 1e-3, `base normal[${i}]`);
+    assert.ok(Math.abs(decoded[4 + i] - values[4 + i]) <= 1e-3, `coat normal[${i}]`);
   }
-  decoded.forEach((value, index) =>
-    assert.ok(Math.abs(value - values[index]) <= Math.max(2 ** -24, Math.abs(values[index]) / 1024))
-  );
+  assert.ok(Math.abs(decoded[3] - values[3]) <= 2e-4, "base alpha");
+  assert.ok(Math.abs(decoded[7] - values[7]) <= 3e-4, "coat alpha");
+  for (let i = 0; i < 4; i++) {
+    assert.ok(Math.abs(decoded[8 + i] - values[8 + i]) <= 1 / 255, `response[${i}]`);
+  }
+  for (let i = 0; i < 3; i++) {
+    assert.ok(Math.abs(decoded[12 + i] - values[12 + i]) <= Math.max(2 ** -23, Math.abs(values[12 + i]) / 128), `baseline[${i}]`);
+  }
   assert.equal(decoded[15], 7);
   words.forEach((word, index) => {
     if (!written.has(index)) assert.equal(word, 0xdeadbeef);

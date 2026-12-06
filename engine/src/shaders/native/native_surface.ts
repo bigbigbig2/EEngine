@@ -761,7 +761,17 @@ export function nativeSurfaceBindingGroups(
     read(4),
     texture(5, "uint"),
     ...(deferred
-      ? [{ binding: OPAQUE_DEFERRED_SURFACE_BINDING, visibility: COMPUTE, buffer: { type: "storage" as const } }]
+      ? [
+          {
+            binding: OPAQUE_DEFERRED_SURFACE_BINDING,
+            visibility: COMPUTE,
+            storageTexture: {
+              format: "rgba32uint" as const,
+              access: "write-only" as const,
+              viewDimension: "2d-array" as const
+            }
+          }
+        ]
       : [
           {
             binding: 7,
@@ -1128,7 +1138,7 @@ ${OPAQUE_DEFERRED_PACK_WGSL}
       : "let canopy_atten = 1.0;"
   }
   let base_radiance = select(vec3f(0.0), max(material.emissive, vec3f(0.0)), shading_view.lighting_mode == 0u || shading_view.lighting_mode == 8u);
-  deferred_surface_write(pixel, settings.dimensions.x, material, mapped_normal, normal, base_radiance, canopy_atten, deferred_seed_meta);
+  deferred_surface_write(pixel, material, mapped_normal, normal, base_radiance, canopy_atten, deferred_seed_meta);
 `;
     return { lighting: deferredLighting, material: deferredMaterial };
   }
@@ -1858,7 +1868,7 @@ struct NativeSurfaceSettings {
 @group(0) @binding(5) var visibility: texture_2d<u32>;
 ${
   deferred
-    ? `@group(0) @binding(${OPAQUE_DEFERRED_SURFACE_BINDING}) var<storage, read_write> deferred_surface: array<vec4u>;`
+    ? `@group(0) @binding(${OPAQUE_DEFERRED_SURFACE_BINDING}) var deferred_gbuf: texture_storage_2d_array<rgba32uint, write>;`
     : "@group(0) @binding(7) var hdr: texture_storage_2d<rgba16float, write>;"
 }
 ${

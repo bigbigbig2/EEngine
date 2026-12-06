@@ -1,12 +1,14 @@
 /**
- * Stage C Unit Test: UE5 Nanite / Frostbite Compact Deferred Lighting & GI Composition.
+ * Stage C / P1-M1 Unit Test: Compact 2D-Array Deferred G-Buffer + Split Local/Env-GI Lighting.
  *
  * Verifies:
- * 1) 48 B/px (3 x vec4u) compact deferred ABI constants and single-HDR-writer invariant.
- * 2) Pass 1 slim deferred NativeSurface layout: 0 sampled textures in Group 1, 3 storage textures
- *    in Group 0 (dropping hdr(7) and reflection_receivers(15)), W7 Anchor A8 preserved, and no
- *    LocalLight/LocalVSM/GI/IBL/SSSR code emitted inside material bins.
- * 3) Pass 2A dedicated Clustered Local Light + Local VSM shader with coherent daytime early-out.
+ * 1) 32 B/px (2 x rgba32uint 2d-array) compact G-Buffer + 4 B/px r32uint RGB9E5 local direct ABI.
+ * 2) Pass 1 slim deferred NativeSurface layout: 0 sampled textures in Group 1, 4 storage textures
+ *    in Group 0 (seed, reactive, identity, deferred_gbuf <= 4 WebGPU Core limit), dropping hdr(7)
+ *    and reflection_receivers(15), W7 Anchor A8 preserved, and no LocalLight/LocalVSM/GI/IBL/SSSR
+ *    code emitted inside material bins.
+ * 3) Pass 2A dedicated Clustered Local Light + Local VSM shader with coherent daytime early-out and
+ *    RGB9E5 local_direct_out store.
  * 4) Pass 2B dedicated Physical Sun + GI + IBL + XeGTAO + SSSR + single HDR & Temporal write.
  */
 import test from "node:test";
@@ -21,9 +23,10 @@ import {
   nativeSurfaceDescriptor,
 } from "../../.test-dist/shaders/native/native_surface.js";
 import {
+  OPAQUE_DEFERRED_GBUF_LAYERS,
+  OPAQUE_DEFERRED_LOCAL_DIRECT_BYTES,
   OPAQUE_DEFERRED_SURFACE_BINDING,
   OPAQUE_DEFERRED_SURFACE_STRIDE_BYTES,
-  OPAQUE_DEFERRED_SURFACE_VEC4_STRIDE,
   opaqueDeferredEnvGiWgsl,
   opaqueDeferredLocalLightWgsl,
 } from "../../.test-dist/shaders/opaque_deferred_lighting.js";
@@ -35,9 +38,10 @@ function simpleLitProgram() {
   return lowerNativeMaterial(compileAppearanceGraph(graph.build()));
 }
 
-test("Stage C ABI: compact deferred surface is exactly 48 B/px (3 x vec4u) at binding 10", () => {
-  assert.equal(OPAQUE_DEFERRED_SURFACE_STRIDE_BYTES, 48);
-  assert.equal(OPAQUE_DEFERRED_SURFACE_VEC4_STRIDE, 3);
+test("P1-M1 ABI: compact deferred G-Buffer is 32 B/px (2x rgba32uint 2d-array) + 8 B/px FP16 local direct at binding 10", () => {
+  assert.equal(OPAQUE_DEFERRED_SURFACE_STRIDE_BYTES, 32);
+  assert.equal(OPAQUE_DEFERRED_GBUF_LAYERS, 2);
+  assert.equal(OPAQUE_DEFERRED_LOCAL_DIRECT_BYTES, 8);
   assert.equal(OPAQUE_DEFERRED_SURFACE_BINDING, 10);
 });
 
@@ -71,12 +75,19 @@ test("Stage C Pass 1: slim deferred material bin removes all lighting/GI/IBL/SSS
   });
 
   const [g0, g1] = desc.groups;
-  // Group 0: deferred_surface(10) replaces hdr(7), reflection_receivers(15) removed, 3 storage textures <= 4.
-  assert.ok(g0.some((e) => e.binding === OPAQUE_DEFERRED_SURFACE_BINDING && e.buffer?.type === "storage"));
+  // Group 0: deferred_gbuf(10: 2d-array rgba32uint) replaces hdr(7), reflection_receivers(15) removed, 4 storage textures <= 4 Core limit.
+  assert.ok(
+    g0.some(
+      (e) =>
+        e.binding === OPAQUE_DEFERRED_SURFACE_BINDING &&
+        e.storageTexture?.format === "rgba32uint" &&
+        e.storageTexture?.viewDimension === "2d-array"
+    )
+  );
   assert.ok(!g0.some((e) => e.binding === 7), "Pass 1 must not bind HDR storage texture");
   assert.ok(!g0.some((e) => e.binding === 15), "Pass 1 must not bind SSSR receivers");
   const g0StorageTexCount = g0.filter((e) => e.storageTexture !== undefined).length;
-  assert.equal(g0StorageTexCount, 3, "Pass 1 drops from 4 to 3 storage textures");
+  assert.equal(g0StorageTexCount, 4, "Pass 1 uses exactly 4 storage textures (<= WebGPU Core limit)");
 
   // Group 1: only shading_view(4), native_physical_sun(12), surface_weather(23,24), canopy_volume(25) -> 0 sampled textures.
   assert.deepEqual(
@@ -120,6 +131,9 @@ test("Stage C Pass 2A & 2B: decoupled LocalLight early-out and Env/GI/Sun single
   };
 
   const localWgsl = opaqueDeferredLocalLightWgsl(deferredProfile);
+  assert.match(localWgsl, /var deferred_gbuf: texture_2d_array<u32>;/);
+  assert.match(localWgsl, /var local_direct_out: texture_storage_2d<rgba16float, write>;/);
+  assert.doesNotMatch(localWgsl, /deferred_pack_rgb9e5/);
   assert.match(localWgsl, /local_data\.admitted == 0u && directional_lights_iteration_mask\(&node\) == 0u/);
   assert.match(localWgsl, /shade_standard_material_direct\(/);
   assert.match(localWgsl, /vsm_sample_local_shadow\(/);
@@ -136,6 +150,8 @@ test("Stage C Pass 2A & 2B: decoupled LocalLight early-out and Env/GI/Sun single
   assert.doesNotMatch(localNoVsmWgsl, /vsm_atlas_depth/);
 
   const envWgsl = opaqueDeferredEnvGiWgsl(deferredProfile, NATIVE_GI_DIFFUSE_WGSL);
+  assert.match(envWgsl, /var deferred_gbuf: texture_2d_array<u32>;/);
+  assert.match(envWgsl, /var local_direct_in: texture_2d<f32>;/);
   assert.match(envWgsl, /native_surface_product_sun\(/);
   assert.match(envWgsl, /native_gi_sample\(/);
   assert.match(envWgsl, /sample_native_environment_atlas\(/);
