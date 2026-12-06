@@ -773,6 +773,7 @@ export class GiRenderer {
       readonly rayLengthTexture: GPUTexture;
       readonly workSurface: GPUBuffer;
       readonly currentExposure: GPUBuffer;
+      readonly classifyIndirect?: { readonly buffer: GPUBuffer; readonly offset: number };
     }
   ): void {
     if (!this.roughSpecularReady || !frame.active) return;

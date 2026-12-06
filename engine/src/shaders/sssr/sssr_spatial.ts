@@ -7,20 +7,44 @@ ${SSSR_COMMON_WGSL}
 @group(1) @binding(1) var statistics: texture_2d<f32>;
 @group(1) @binding(2) var filtered: texture_storage_2d<rgba16float, write>;
 var<workgroup> halo: array<vec4f, 100>;
+var<workgroup> tile_active: atomic<u32>;
+var<workgroup> tile_active_flag: u32;
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) id: vec3u, @builtin(workgroup_id) group: vec3u,
         @builtin(local_invocation_index) lane: u32) {
+  if (lane == 0u) {
+    atomicStore(&tile_active, 0u);
+  }
+  workgroupBarrier();
+  let valid = all(id.xy < frame.work.xy);
+  let pixel = vec2i(id.xy);
+  var center: SssrWorkSurface;
+  var guide = vec4f(0.0, 0.0, 0.0, -1.0);
+  if (valid) {
+    center = work_surface[sssr_work_index(id.xy)];
+    guide = sssr_work_guide(center);
+    if (guide.w >= 0.0) {
+      atomicStore(&tile_active, 1u);
+    }
+  }
+  workgroupBarrier();
+  if (lane == 0u) {
+    tile_active_flag = atomicLoad(&tile_active);
+  }
+  if (workgroupUniformLoad(&tile_active_flag) == 0u) {
+    if (valid) {
+      textureStore(filtered, pixel, vec4f(0.0));
+    }
+    return;
+  }
   let origin = vec2i(group.xy * 8u) - vec2i(1);
   for (var index = lane; index < 100u; index += 64u) {
     halo[index] = textureLoad(temporal, sssr_work_clamp(origin + vec2i(i32(index % 10u), i32(index / 10u))), 0);
   }
   workgroupBarrier();
-  if (any(id.xy >= frame.work.xy)) {
+  if (!valid) {
     return;
   }
-  let pixel = vec2i(id.xy);
-  let center = work_surface[sssr_work_index(id.xy)];
-  let guide = sssr_work_guide(center);
   let value = halo[(id.y % 8u + 1u) * 10u + id.x % 8u + 1u];
   var sum = value;
   var weight_sum = 1.0;

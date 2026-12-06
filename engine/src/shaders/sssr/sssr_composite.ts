@@ -84,12 +84,13 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     textureStore(output_radiance, pixel, hdr);
     return;
   }
-  let receiver = sssr_receiver(sssr_index(id.xy));
-  let flags = u32(receiver.baseline.w);
-  let base_needed = (flags & 3u) == 3u && receiver.base.w < frame.settings.x;
-  let coat_needed = frame.physical.z == 2.0 && (flags & 5u) == 5u && receiver.coat.w < frame.settings.x;
+  let rec_index = sssr_index(id.xy);
+  let flags = sssr_receiver_flags(rec_index);
+  let base_needed = (flags & 3u) == 3u && sssr_receiver_alpha(rec_index, 0u) < frame.settings.x;
+  let coat_needed = frame.physical.z == 2.0 && (flags & 5u) == 5u && sssr_receiver_alpha(rec_index, 1u) < frame.settings.x;
   var color = hdr.rgb;
   if (base_needed || coat_needed) {
+    let receiver = sssr_receiver(rec_index);
     let signal = reconstruct(id.xy, receiver);
     // Baseline is a combined Native product. If either demanded lobe lacks a
     // qualified sample, retain the original HDR exactly rather than subtracting

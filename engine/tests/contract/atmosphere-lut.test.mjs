@@ -388,6 +388,17 @@ test("AtmosphereView isolates per-View SkyView & AerialPerspective and skips red
   );
   viewA.commit();
   viewB.commit();
+  // Completely stationary frame on committed viewB must skip both SkyView and AerialPerspective.
+  h.dispatches.length = 0;
+  viewB.encode(h.command, {
+    parameters: params,
+    luts,
+    snapshot,
+    cameraPosition: [10, 2502, 0],
+    inverseViewProjection: invVP,
+    environmentGeneration: 1,
+  });
+  assert.deepEqual(h.dispatches, []);
   viewA.destroy();
   viewB.destroy();
   luts.destroy();

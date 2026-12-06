@@ -2902,11 +2902,21 @@ function lowerVisibility(
     { kind: "imported", label: "Foliage dual-frame wind field" },
     bind("foliage-wind-field", (bindings) => bindings.view.globalWind.bindings.texture)
   );
+  const hasGroundCover = plan.request.hasGroundCover === true;
   const windPass = graph.withStage("visibility", "GlobalWindField", () =>
     graph.add(
       "Foliage/global wind field update",
-      bind("foliage-wind-job", (bindings) => ({ view: bindings.view })),
+      bind("foliage-wind-job", (bindings) => ({
+        view: bindings.view,
+        hasConsumers:
+          hasGroundCover ||
+          bindings.vsmWpo?.enabled === true ||
+          bindings.runtime.nativeMaterials?.hasWindAnimated === true
+      })),
       (data, _resources, context) => {
+        if (!data.hasConsumers) {
+          return;
+        }
         data.view.globalWind.encode(
           context.encoder as GPUCommandContext,
           data.view.environment.scene.wind.snapshot()

@@ -58,6 +58,11 @@ export class AtmosphereView {
 
   private committedSkyKey: string | null = null;
   private stagedSkyKey: string | null = null;
+  private committedAerialGen: number | null = null;
+  private committedAerialData: Float32Array | null = null;
+  private stagedAerialGen: number | null = null;
+  private stagedAerialData: Float32Array | null = null;
+  private readonly aerialScratch = new Float32Array(20);
   private destroyed = false;
 
   constructor(private readonly device: GPUDevice) {
@@ -128,6 +133,8 @@ export class AtmosphereView {
       this.skyViewGroup = null;
       this.aerialGroup = null;
       this.committedSkyKey = null;
+      this.committedAerialGen = null;
+      this.committedAerialData = null;
       this.boundKey = {
         params: input.parameters,
         trans: views.transmittance,
@@ -178,7 +185,7 @@ export class AtmosphereView {
     }
 
     if (!input.skipAerial && input.snapshot.aerialPerspectiveEnabled) {
-      const aerialData = new Float32Array(20);
+      const aerialData = this.aerialScratch;
       for (let i = 0; i < 16; i++) {
         aerialData[i] = input.inverseViewProjection[i] ?? 0;
       }
@@ -186,25 +193,51 @@ export class AtmosphereView {
       aerialData[17] = input.cameraPosition[1];
       aerialData[18] = input.cameraPosition[2];
       aerialData[19] = 1.0;
-      command.writeBuffer(this.aerialUniform, 0, aerialData.buffer, 0, 80);
 
-      const aerialPipe = this.aerialPipeline.requirePrepared();
-      this.aerialGroup ??= this.device.createBindGroup({
-        layout: aerialPipe.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: { buffer: input.parameters } },
-          { binding: 1, resource: { buffer: this.aerialUniform } },
-          { binding: 2, resource: views.transmittance },
-          { binding: 3, resource: views.multiScattering },
-          { binding: 4, resource: sampler },
-          { binding: 5, resource: this.aerialPerspective },
-        ],
-      });
-      const pass = beginNativeComputePass(command, 135, { label: "AtmosphereView/AerialPerspective" });
-      pass.setPipeline(aerialPipe);
-      pass.setBindGroup(0, this.aerialGroup);
-      pass.dispatchWorkgroups(4, 8, 1);
-      pass.end();
+      let aerialDirty = this.committedAerialGen !== input.environmentGeneration || this.committedAerialData === null;
+      if (!aerialDirty) {
+        const prev = this.committedAerialData!;
+        // Tolerate sub-pixel TAA/FSR3 Halton camera jitter (32x32x32 LUT covers 32 km, so <0.1% invVP jitter is invisible).
+        for (let i = 0; i < 16; i++) {
+          if (Math.abs(prev[i]! - aerialData[i]!) > 2e-3 * Math.max(1, Math.abs(prev[i]!))) {
+            aerialDirty = true;
+            break;
+          }
+        }
+        if (!aerialDirty) {
+          for (let i = 16; i < 20; i++) {
+            if (Math.abs(prev[i]! - aerialData[i]!) > 1e-3) {
+              aerialDirty = true;
+              break;
+            }
+          }
+        }
+      }
+
+      if (aerialDirty) {
+        const stagedCopy = new Float32Array(aerialData);
+        command.writeBuffer(this.aerialUniform, 0, stagedCopy.buffer, 0, 80);
+
+        const aerialPipe = this.aerialPipeline.requirePrepared();
+        this.aerialGroup ??= this.device.createBindGroup({
+          layout: aerialPipe.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: input.parameters } },
+            { binding: 1, resource: { buffer: this.aerialUniform } },
+            { binding: 2, resource: views.transmittance },
+            { binding: 3, resource: views.multiScattering },
+            { binding: 4, resource: sampler },
+            { binding: 5, resource: this.aerialPerspective },
+          ],
+        });
+        const pass = beginNativeComputePass(command, 135, { label: "AtmosphereView/AerialPerspective" });
+        pass.setPipeline(aerialPipe);
+        pass.setBindGroup(0, this.aerialGroup);
+        pass.dispatchWorkgroups(4, 8, 1);
+        pass.end();
+        this.stagedAerialGen = input.environmentGeneration;
+        this.stagedAerialData = stagedCopy;
+      }
     }
   }
 
@@ -213,10 +246,18 @@ export class AtmosphereView {
       this.committedSkyKey = this.stagedSkyKey;
       this.stagedSkyKey = null;
     }
+    if (this.stagedAerialData !== null) {
+      this.committedAerialGen = this.stagedAerialGen;
+      this.committedAerialData = this.stagedAerialData;
+      this.stagedAerialGen = null;
+      this.stagedAerialData = null;
+    }
   }
 
   abort(): void {
     this.stagedSkyKey = null;
+    this.stagedAerialGen = null;
+    this.stagedAerialData = null;
   }
 
   destroy(): void {

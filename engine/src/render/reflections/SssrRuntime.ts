@@ -106,6 +106,7 @@ export interface SssrFrameInput {
       readonly rayLengthTexture: GPUTexture;
       readonly workSurface: GPUBuffer;
       readonly currentExposure: GPUBuffer;
+      readonly classifyIndirect?: { readonly buffer: GPUBuffer; readonly offset: number };
     }
   ) => void;
 }
@@ -1021,6 +1022,7 @@ export class SssrRuntime {
           rayLengthTexture: set.rayLength,
           workSurface: set.surfaces[write],
           currentExposure: input.currentExposure,
+          classifyIndirect: { buffer: set.args, offset: SSSR_TRACE_ARGS_BYTES },
         });
       }
       if (input.capture?.lobe === lobe && input.capture.mode === "raw") {

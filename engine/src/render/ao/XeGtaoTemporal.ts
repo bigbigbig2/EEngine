@@ -1,3 +1,4 @@
+import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
@@ -32,6 +33,7 @@ export class XeGtaoTemporal {
   private readonly layout: GPUBindGroupLayout;
   private readonly constants: GPUBuffer;
   private readonly constantHandle?: ResourceHandle;
+  private readonly bindGroups = new GpuBindGroupCache(8);
   private active: History | null = null;
   private fullExtent = "";
   private pendingExtent = "";
@@ -265,7 +267,7 @@ export class XeGtaoTemporal {
         label: "XeGTAO/Temporal"
       });
       compute.setPipeline(this.pipeline.requirePrepared());
-      compute.setBindGroup(0, this.device.createBindGroup({ layout: this.layout, entries }));
+      compute.setBindGroup(0, this.bindGroups.create(this.device, { layout: this.layout, entries }));
       compute.dispatchWorkgroups(Math.ceil(input.main.workWidth / 8), Math.ceil(input.main.workHeight / 8));
       compute.end();
     });

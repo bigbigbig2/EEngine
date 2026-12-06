@@ -1,3 +1,4 @@
+import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import { PipelineCompilationPriority, PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import type { PhysicalEnvironmentView } from "../environment/PhysicalEnvironmentRuntime.js";
@@ -133,6 +134,7 @@ export interface GiRoughSpecularEncodeInput {
   readonly worldRadianceCache?: GiWorldRadianceCache | null;
   readonly physical: PhysicalEnvironmentView | null;
   readonly authoredEnvironment: GPUTextureView | null;
+  readonly classifyIndirect?: { readonly buffer: GPUBuffer; readonly offset: number };
 }
 
 /**
@@ -157,6 +159,8 @@ export class GiRoughSpecular {
   private readonly tracePipelines = new Map<boolean, GPUComputePipeline>();
   private readonly pendingVariants = new Set<boolean>();
   private readonly pendingJobs = new Set<Promise<void>>();
+  private readonly views = new WeakMap<GPUTexture, GPUTextureView>();
+  private readonly bindGroups = new GpuBindGroupCache(32);
   private stopped = false;
   private uniformSlot = 0;
   dispatches = 0;
@@ -331,144 +335,142 @@ export class GiRoughSpecular {
     this.device.queue.writeBuffer(this.limitsUniform, uniformOffset, new Uint32Array([maxRays, maxSh, 0, 0]));
     encoder.clearBuffer(this.counters, 0, 16);
 
-    // Pass 1: Classify SSSR misses (Tier 1 skip / Tier 2 trace queue / Tier 3 SH queue)
-    {
-      const g0 = this.device.createBindGroup({
-        layout: pipes.classify.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: { buffer: this.paramsUniform, offset: uniformOffset, size: 192 } },
-          { binding: 1, resource: input.rawTexture.createView() },
-          { binding: 2, resource: { buffer: input.workSurface } },
-          { binding: 3, resource: { buffer: input.currentExposure } },
-          { binding: 4, resource: input.probeSh0.createView() },
-          { binding: 5, resource: input.probeSh1.createView() },
-          { binding: 6, resource: input.probeMeta.createView() },
-        ],
-      });
-      const g1 = this.device.createBindGroup({
-        layout: pipes.classify.getBindGroupLayout(1),
-        entries: [
-          { binding: 0, resource: { buffer: this.traceQueue } },
-          { binding: 1, resource: { buffer: this.shQueue } },
-          { binding: 2, resource: { buffer: this.counters } },
-        ],
-      });
-      const pass = encoder.beginComputePass({ label: "GI/rough specular classify" });
-      pass.setPipeline(pipes.classify);
-      pass.setBindGroup(0, g0);
-      pass.setBindGroup(1, g1);
+    const viewOf = (texture: GPUTexture): GPUTextureView => {
+      let cached = this.views.get(texture);
+      if (cached === undefined) {
+        cached = texture.createView();
+        this.views.set(texture, cached);
+      }
+      return cached;
+    };
+
+    const rawView = viewOf(input.rawTexture);
+    const rayLengthView = viewOf(input.rayLengthTexture);
+    const sdfRes = input.worldSdf.tracingResources;
+    const cacheRes = input.surfaceCache.lookupResources;
+    const wrcRes =
+      input.worldRadianceCache !== undefined &&
+      input.worldRadianceCache !== null &&
+      input.worldRadianceCache.ready
+        ? input.worldRadianceCache.lookupResources
+        : this.getDummyWrc();
+
+    const classifyG0 = this.bindGroups.create(this.device, {
+      layout: pipes.classify.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: this.paramsUniform, offset: uniformOffset, size: 192 } },
+        { binding: 1, resource: rawView },
+        { binding: 2, resource: { buffer: input.workSurface } },
+        { binding: 3, resource: { buffer: input.currentExposure } },
+        { binding: 4, resource: viewOf(input.probeSh0) },
+        { binding: 5, resource: viewOf(input.probeSh1) },
+        { binding: 6, resource: viewOf(input.probeMeta) },
+      ],
+    });
+    const classifyG1 = this.bindGroups.create(this.device, {
+      layout: pipes.classify.getBindGroupLayout(1),
+      entries: [
+        { binding: 0, resource: { buffer: this.traceQueue } },
+        { binding: 1, resource: { buffer: this.shQueue } },
+        { binding: 2, resource: { buffer: this.counters } },
+      ],
+    });
+    const prepareG0 = this.bindGroups.create(this.device, {
+      layout: pipes.prepare.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: this.counters } },
+        { binding: 1, resource: { buffer: this.indirectArgs } },
+        { binding: 2, resource: { buffer: this.limitsUniform, offset: uniformOffset, size: 16 } },
+      ],
+    });
+    const traceG0 = this.bindGroups.create(this.device, {
+      layout: tracePipe.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: sdfRes.fineTable } },
+        { binding: 1, resource: { buffer: sdfRes.coarseTable } },
+        { binding: 2, resource: viewOf(sdfRes.fineAtlas) },
+        { binding: 3, resource: viewOf(sdfRes.coarseAtlas) },
+        { binding: 4, resource: { buffer: sdfRes.window } },
+      ],
+    });
+    const traceG1 = this.bindGroups.create(this.device, {
+      layout: tracePipe.getBindGroupLayout(1),
+      entries: [
+        cacheRes.keys,
+        cacheRes.life,
+        cacheRes.geometry,
+        cacheRes.material,
+        cacheRes.indirect,
+        cacheRes.sun,
+        cacheRes.worldUniform,
+        cacheRes.local,
+      ].map((buffer, binding) => ({ binding, resource: { buffer } })),
+    });
+    const traceG2 = physical
+      ? this.bindGroups.create(this.device, {
+          layout: tracePipe.getBindGroupLayout(2),
+          entries: [
+            { binding: 3, resource: { buffer: input.physical!.parameters } },
+            { binding: 4, resource: input.physical!.luts.views.transmittance },
+            {
+              binding: 5,
+              resource:
+                input.physical!.atmosphereView?.skyView ?? input.physical!.luts.views.worldSkyView,
+            },
+            { binding: 7, resource: input.physical!.luts.sampler },
+          ],
+        })
+      : this.bindGroups.create(this.device, {
+          layout: tracePipe.getBindGroupLayout(2),
+          entries: [{ binding: 2, resource: input.authoredEnvironment ?? dummyEnv(this.device) }],
+        });
+    const traceG3 = this.bindGroups.create(this.device, {
+      layout: tracePipe.getBindGroupLayout(3),
+      entries: [
+        { binding: 0, resource: { buffer: this.paramsUniform, offset: uniformOffset, size: 192 } },
+        { binding: 1, resource: { buffer: this.traceQueue } },
+        { binding: 2, resource: { buffer: this.indirectArgs } },
+        { binding: 3, resource: { buffer: input.currentExposure } },
+        { binding: 4, resource: rawView },
+        { binding: 5, resource: rayLengthView },
+        { binding: 6, resource: { buffer: wrcRes.params } },
+        { binding: 7, resource: { buffer: wrcRes.meta } },
+        { binding: 8, resource: wrcRes.atlasView },
+      ],
+    });
+    const shG0 = this.bindGroups.create(this.device, {
+      layout: pipes.applySh.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: this.shQueue } },
+        { binding: 1, resource: { buffer: this.indirectArgs } },
+        { binding: 2, resource: rawView },
+      ],
+    });
+
+    // Coalesce classify -> prepare -> trace -> applySh into one compute pass (eliminates 3 pass
+    // transitions/barriers per lobe; GPU-driven classifyIndirect skips zero-ray lobes at 0.00 ms).
+    const pass = encoder.beginComputePass({ label: "GI/rough specular" });
+    pass.setPipeline(pipes.classify);
+    pass.setBindGroup(0, classifyG0);
+    pass.setBindGroup(1, classifyG1);
+    if (input.classifyIndirect !== undefined) {
+      pass.dispatchWorkgroupsIndirect(input.classifyIndirect.buffer, input.classifyIndirect.offset);
+    } else {
       pass.dispatchWorkgroups(Math.ceil(input.workWidth / 8), Math.ceil(input.workHeight / 8));
-      pass.end();
     }
-
-    // Pass 2: Prepare Indirect Dispatch Args
-    {
-      const g0 = this.device.createBindGroup({
-        layout: pipes.prepare.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: { buffer: this.counters } },
-          { binding: 1, resource: { buffer: this.indirectArgs } },
-          { binding: 2, resource: { buffer: this.limitsUniform, offset: uniformOffset, size: 16 } },
-        ],
-      });
-      const pass = encoder.beginComputePass({ label: "GI/rough specular prepare" });
-      pass.setPipeline(pipes.prepare);
-      pass.setBindGroup(0, g0);
-      pass.dispatchWorkgroups(1);
-      pass.end();
-    }
-
-    // Pass 3: Tier 2 Compact Indirect World SDF Trace + Surface Cache Lookup
-    {
-      const sdfRes = input.worldSdf.tracingResources;
-      const cacheRes = input.surfaceCache.lookupResources;
-      const g0 = this.device.createBindGroup({
-        layout: tracePipe.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: { buffer: sdfRes.fineTable } },
-          { binding: 1, resource: { buffer: sdfRes.coarseTable } },
-          { binding: 2, resource: sdfRes.fineAtlas.createView() },
-          { binding: 3, resource: sdfRes.coarseAtlas.createView() },
-          { binding: 4, resource: { buffer: sdfRes.window } },
-        ],
-      });
-      const g1 = this.device.createBindGroup({
-        layout: tracePipe.getBindGroupLayout(1),
-        entries: [
-          cacheRes.keys,
-          cacheRes.life,
-          cacheRes.geometry,
-          cacheRes.material,
-          cacheRes.indirect,
-          cacheRes.sun,
-          cacheRes.worldUniform,
-          cacheRes.local,
-        ].map((buffer, binding) => ({ binding, resource: { buffer } })),
-      });
-      const g2 = physical
-        ? this.device.createBindGroup({
-            layout: tracePipe.getBindGroupLayout(2),
-            entries: [
-              { binding: 3, resource: { buffer: input.physical!.parameters } },
-              { binding: 4, resource: input.physical!.luts.views.transmittance },
-              {
-                binding: 5,
-                resource:
-                  input.physical!.atmosphereView?.skyView ?? input.physical!.luts.views.worldSkyView,
-              },
-              { binding: 7, resource: input.physical!.luts.sampler },
-            ],
-          })
-        : this.device.createBindGroup({
-            layout: tracePipe.getBindGroupLayout(2),
-            entries: [{ binding: 2, resource: input.authoredEnvironment ?? dummyEnv(this.device) }],
-          });
-      const wrcRes =
-        input.worldRadianceCache !== undefined &&
-        input.worldRadianceCache !== null &&
-        input.worldRadianceCache.ready
-          ? input.worldRadianceCache.lookupResources
-          : this.getDummyWrc();
-      const g3 = this.device.createBindGroup({
-        layout: tracePipe.getBindGroupLayout(3),
-        entries: [
-          { binding: 0, resource: { buffer: this.paramsUniform, offset: uniformOffset, size: 192 } },
-          { binding: 1, resource: { buffer: this.traceQueue } },
-          { binding: 2, resource: { buffer: this.indirectArgs } },
-          { binding: 3, resource: { buffer: input.currentExposure } },
-          { binding: 4, resource: input.rawTexture.createView() },
-          { binding: 5, resource: input.rayLengthTexture.createView() },
-          { binding: 6, resource: { buffer: wrcRes.params } },
-          { binding: 7, resource: { buffer: wrcRes.meta } },
-          { binding: 8, resource: wrcRes.atlasView },
-        ],
-      });
-      const pass = encoder.beginComputePass({ label: "GI/rough specular trace" });
-      pass.setPipeline(tracePipe);
-      pass.setBindGroup(0, g0);
-      pass.setBindGroup(1, g1);
-      pass.setBindGroup(2, g2);
-      pass.setBindGroup(3, g3);
-      pass.dispatchWorkgroupsIndirect(this.indirectArgs, 0);
-      pass.end();
-    }
-
-    // Pass 4: Tier 3 Compact Indirect Probe-SH Writeback
-    {
-      const g0 = this.device.createBindGroup({
-        layout: pipes.applySh.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: { buffer: this.shQueue } },
-          { binding: 1, resource: { buffer: this.indirectArgs } },
-          { binding: 2, resource: input.rawTexture.createView() },
-        ],
-      });
-      const pass = encoder.beginComputePass({ label: "GI/rough specular apply SH" });
-      pass.setPipeline(pipes.applySh);
-      pass.setBindGroup(0, g0);
-      pass.dispatchWorkgroupsIndirect(this.indirectArgs, 16);
-      pass.end();
-    }
+    pass.setPipeline(pipes.prepare);
+    pass.setBindGroup(0, prepareG0);
+    pass.dispatchWorkgroups(1);
+    pass.setPipeline(tracePipe);
+    pass.setBindGroup(0, traceG0);
+    pass.setBindGroup(1, traceG1);
+    pass.setBindGroup(2, traceG2);
+    pass.setBindGroup(3, traceG3);
+    pass.dispatchWorkgroupsIndirect(this.indirectArgs, 0);
+    pass.setPipeline(pipes.applySh);
+    pass.setBindGroup(0, shG0);
+    pass.dispatchWorkgroupsIndirect(this.indirectArgs, 16);
+    pass.end();
 
     this.dispatches++;
   }
