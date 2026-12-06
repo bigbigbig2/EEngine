@@ -1,4 +1,9 @@
-import { vsmGeometryWgsl } from "../../gpu/GpuVsmGeometryAbi.js";
+import {
+  vsmGeometryWgsl,
+  VSM_ATTRIBUTE_OPAQUE_SW_BIT,
+  VSM_SW_RASTER_MAX_BBOX_AREA,
+  VSM_SW_RASTER_MAX_SPAN_TEXELS
+} from "../../gpu/GpuVsmGeometryAbi.js";
 import { GPU_INSTANCE_RECORD_WGSL, GPU_INSTANCE_FLAGS } from "../../gpu/GpuInstanceAbi.js";
 import { GPU_FRAME_INSTANCE_WGSL } from "../../gpu/GpuFrameInstanceAbi.js";
 import { GPU_VISIBILITY_KEY_WGSL } from "../../gpu/GpuVisibilityKeyAbi.js";
@@ -355,12 +360,26 @@ ${windEnabled ? foliageWindConsumerWgsl(1, 2, 3, 4) : ""}
 @group(0) @binding(8) var<storage, read_write> indices: array<VsmSourceRange>;
 @group(1) @binding(0) var<storage, read_write> indirect: array<vec4u>;
 @group(1) @binding(1) var<storage, read_write> draws: array<vec4u>;
+@group(1) @binding(5) var<storage, read_write> sw_depth: array<atomic<u32>>;
 @group(0) @binding(9) var<storage, read> frame_instances: array<EEngineFrameInstanceRecord>;
 @group(0) @binding(10) var<storage, read> source_heap: array<u32>;
 ${residentGeometryBanks(0, 11, 4)}
 ${vsmResidentPullWgsl(windEnabled)}
 ${VSM_TRIANGLE_PAGE_MATH_WGSL}
-var<workgroup> triangle_scan: array<u32, 128>;
+var<workgroup> wg_lx: array<f32, 256>;
+var<workgroup> wg_ly: array<f32, 256>;
+var<workgroup> wg_lz: array<f32, 256>;
+var<workgroup> wg_meshlet: VsmPreparedMeshlet;
+var<workgroup> wg_cluster: ResidentCluster;
+var<workgroup> wg_transform: mat4x4f;
+var<workgroup> wg_bounds_min: vec3f;
+var<workgroup> wg_bounds_max: vec3f;
+var<workgroup> wg_wind_bits: u32;
+var<workgroup> wg_wpo_w: f32;
+var<workgroup> wg_mirror: u32;
+var<workgroup> wg_sw_hits: atomic<u32>;
+var<workgroup> wg_hw_hits: atomic<u32>;
+var<workgroup> wg_rejected: atomic<u32>;
 var<workgroup> source_pages: array<atomic<u32>, ${pageWords}>;
 var<workgroup> source_scan: array<vec2u, 256>;
 var<workgroup> wg_block_hits: atomic<u32>;
@@ -372,6 +391,137 @@ var<workgroup> uniform_triangle_count: u32;
 fn vsm_chunk_count() -> u32 {
   return min(settings.chunk.y, status.source_count - min(settings.chunk.x, status.source_count));
 }
+
+// 24.8 fixed-point 32-bit atomicMax compute rasterizer for small opaque VSM triangles.
+// Returns true when handled completely on SW (including exact subpixel / depth-range culling),
+// or false when the triangle must fall back to the hardware raster path.
+fn vsm_sw_raster_triangle(
+  a_xy: vec2f,
+  b_xy: vec2f,
+  c_xy: vec2f,
+  z_tri: vec3f,
+  page_index: u32,
+  page: VsmPageWork,
+  double_sided: bool,
+  is_dynamic_layer: bool
+) -> bool {
+  if (page_index >= settings.source.x) {
+    return false;
+  }
+  if (page.generation != constants.control.x || (page.flags & 2u) == 0u ||
+      page.slot >= constants.control.w) {
+    return true;
+  }
+  let page_size = f32(constants.dimensions.y);
+  let border = f32(constants.dimensions.z);
+  let pitch_u = settings.source.z;
+  let pitch_i = i32(pitch_u);
+  let world_f = vec2f(page.world);
+  var p0 = (a_xy / page.cell - world_f) * page_size + vec2f(border);
+  var p1 = (b_xy / page.cell - world_f) * page_size + vec2f(border);
+  var p2 = (c_xy / page.cell - world_f) * page_size + vec2f(border);
+  let raw_min = min(p0, min(p1, p2));
+  let raw_max = max(p0, max(p1, p2));
+  let span = raw_max - raw_min;
+  // Unclamped span <= 32 texels guarantees 24.8 edge cross products <= 6.7e7 (zero i32 overflow).
+  if (max(span.x, span.y) > ${VSM_SW_RASTER_MAX_SPAN_TEXELS}.0) {
+    return false;
+  }
+  var z0 = z_tri.x;
+  var z1 = z_tri.y;
+  var z2 = z_tri.z;
+  if (max(z0, max(z1, z2)) <= 0.0 || min(z0, min(z1, z2)) > 1.0) {
+    return true;
+  }
+  var det_fb = (p1.x - p0.x) * (p2.y - p0.y) - (p1.y - p0.y) * (p2.x - p0.x);
+  if (det_fb >= 0.0) {
+    if (!double_sided || det_fb == 0.0) {
+      return true;
+    }
+    let tmp_p = p1;
+    p1 = p2;
+    p2 = tmp_p;
+    let tmp_z = z1;
+    z1 = z2;
+    z2 = tmp_z;
+    det_fb = -det_fb;
+  }
+  let q0 = vec2i(round(p0 * 256.0));
+  let q1 = vec2i(round(p1 * 256.0));
+  let q2 = vec2i(round(p2 * 256.0));
+  let qmin = min(q0, min(q1, q2));
+  let qmax = max(q0, max(q1, q2));
+  let min_x = max(0, (qmin.x + 127) >> 8u);
+  let min_y = max(0, (qmin.y + 127) >> 8u);
+  let max_x = min(pitch_i - 1, (qmax.x - 128) >> 8u);
+  let max_y = min(pitch_i - 1, (qmax.y - 128) >> 8u);
+  if (min_x > max_x || min_y > max_y) {
+    return true;
+  }
+  let bbox_area = (max_x - min_x + 1) * (max_y - min_y + 1);
+  if (bbox_area > ${VSM_SW_RASTER_MAX_BBOX_AREA}) {
+    return false;
+  }
+  let d0 = q2 - q1;
+  let d1 = q0 - q2;
+  let d2 = q1 - q0;
+  let area2 = (q0.x - q1.x) * d0.y - (q0.y - q1.y) * d0.x;
+  if (area2 <= 0) {
+    return true;
+  }
+  if (abs(det_fb) < 1e-6) {
+    return false;
+  }
+  // Canonical CW in Y-down framebuffer (det_fb < 0): left edge goes down (dy > 0),
+  // top horizontal edge goes left (dy == 0 && dx < 0).
+  let bias0 = select(-1, 0, d0.y > 0 || (d0.y == 0 && d0.x < 0));
+  let bias1 = select(-1, 0, d1.y > 0 || (d1.y == 0 && d1.x < 0));
+  let bias2 = select(-1, 0, d2.y > 0 || (d2.y == 0 && d2.x < 0));
+  let start_q = vec2i(min_x * 256 + 128, min_y * 256 + 128);
+  var row_e0 = (start_q.x - q1.x) * d0.y - (start_q.y - q1.y) * d0.x + bias0;
+  var row_e1 = (start_q.x - q2.x) * d1.y - (start_q.y - q2.y) * d1.x + bias1;
+  var row_e2 = (start_q.x - q0.x) * d2.y - (start_q.y - q0.y) * d2.x + bias2;
+  let step_x = vec3i(d0.y * 256, d1.y * 256, d2.y * 256);
+  let step_y = vec3i(-d0.x * 256, -d1.x * 256, -d2.x * 256);
+  let inv_det = 1.0 / det_fb;
+  let u1 = p1 - p0;
+  let u2 = p2 - p0;
+  let dz1 = z1 - z0;
+  let dz2 = z2 - z0;
+  let dz_dx = (dz1 * u2.y - dz2 * u1.y) * inv_det;
+  let dz_dy = (u1.x * dz2 - u2.x * dz1) * inv_det;
+  var row_z = z0 + dz_dx * (f32(min_x) + 0.5 - p0.x) + dz_dy * (f32(min_y) + 0.5 - p0.y);
+  let layer_base = select(0u, settings.source.w, is_dynamic_layer);
+  let page_base = layer_base + page_index * settings.source.y;
+  for (var y = min_y; y <= max_y; y++) {
+    var e0 = row_e0;
+    var e1 = row_e1;
+    var e2 = row_e2;
+    var z = row_z;
+    let row_offset = page_base + u32(y) * pitch_u;
+    for (var x = min_x; x <= max_x; x++) {
+      if ((e0 | e1 | e2) >= 0) {
+        if (z > 0.0 && z <= 1.0) {
+          let z_bits = bitcast<u32>(z);
+          let addr = row_offset + u32(x);
+          if (z_bits > atomicLoad(&sw_depth[addr])) {
+            atomicMax(&sw_depth[addr], z_bits);
+          }
+        }
+      }
+      e0 += step_x.x;
+      e1 += step_x.y;
+      e2 += step_x.z;
+      z += dz_dx;
+    }
+    row_e0 += step_y.x;
+    row_e1 += step_y.y;
+    row_e2 += step_y.z;
+    row_z += dz_dy;
+  }
+  return true;
+}
+
 @compute @workgroup_size(1)
 fn begin_frame() {
   status.generation = constants.control.x;
@@ -396,11 +546,23 @@ fn begin_frame() {
     source.control.count > arrayLength(&source.refs) || allocation.written > settings.chunk.z ||
     allocation.overflow != 0u || allocation.generation != constants.control.x ||
     source.control.generation == 0u { atomicOr(&status.failure, 32u); }
-  indirect[settings.control.w * 3u] = vec4u(6u, select(allocation.written, 0u, atomicLoad(&status.failure) != 0u), 0u, 0u);
+  let failed = atomicLoad(&status.failure) != 0u;
+  let valid_dirty = select(allocation.written, 0u, failed);
+  indirect[settings.control.w * 3u] = vec4u(6u, valid_dirty, 0u, 0u);
+  let sw_pages = min(valid_dirty, settings.source.x);
+  let sw_words_per_layer = sw_pages * settings.source.y;
+  let sw_groups_x = (sw_words_per_layer + 255u) / 256u;
+  let sw_layers = select(1u, 2u, settings.source.w != 0u);
+  indirect[settings.control.w * 3u + 1u] = vec4u(
+    sw_groups_x,
+    select(0u, sw_layers, sw_groups_x != 0u),
+    1u,
+    0u
+  );
   for (var chunk = 0u; chunk < settings.control.w; chunk++) {
     let first = chunk * settings.chunk.y;
     let count = min(settings.chunk.y, status.source_count - min(first, status.source_count));
-    let active_count = select(count, 0u, status.dirty_count == 0u || atomicLoad(&status.failure) != 0u);
+    let active_count = select(count, 0u, status.dirty_count == 0u || failed);
     let dimensions = vec4u(min(active_count, settings.control.z), (active_count + settings.control.z - 1u) / settings.control.z, 1u, 0u);
     indirect[chunk * 3u] = dimensions;
     indirect[chunk * 3u + 1u] = dimensions;
@@ -413,79 +575,200 @@ fn begin_frame() {
     atomicStore(&states[settings.control.x * 4u + bin], 0u);
   }
 }
+
+@compute @workgroup_size(256)
+fn clear_sw_depth(@builtin(global_invocation_id) id: vec3u) {
+  let words_per_layer = min(status.dirty_count, settings.source.x) * settings.source.y;
+  if (id.x >= words_per_layer) {
+    return;
+  }
+  let layer_base = select(0u, settings.source.w, id.y != 0u);
+  atomicStore(&sw_depth[layer_base + id.x], 0u);
+}
+
 @compute @workgroup_size(128)
 fn emit_triangles(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) triangle: u32) {
   let meshlet = group.y * settings.control.z + group.x;
-  if triangle == 0u { uniform_chunk_count = vsm_chunk_count(); }
-  if meshlet >= workgroupUniformLoad(&uniform_chunk_count) { return; }
-  if triangle == 0u { uniform_triangle_count = prepared[meshlet].counts.y; }
-  if workgroupUniformLoad(&uniform_triangle_count) == 0u { return; }
-  let count = prepared[meshlet].counts;
-  if triangle < ${pageWords}u { atomicStore(&source_pages[triangle], 0u); }
-  workgroupBarrier();
-  var hits = 0u;
-  if triangle < count.y {
-    let ids = vsm_triangle_ids(meshlet, triangle);
-    if all(ids < vec3u(count.x)) {
-      let a = vsm_light_vertex(meshlet, ids.x);
-      let b = vsm_light_vertex(meshlet, ids.y);
-      let c = vsm_light_vertex(meshlet, ids.z);
-      let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
-      let bin = prepared[meshlet].raster_bin;
-      let opaque_single_sided = select(
-        bin == 0u,
-        (bin % u32(constants.wpo_params.w)) == 0u,
-        constants.wpo_params.w >= 1.0
+  if (triangle == 0u) {
+    uniform_chunk_count = vsm_chunk_count();
+  }
+  if (meshlet >= workgroupUniformLoad(&uniform_chunk_count)) {
+    return;
+  }
+  if (triangle == 0u) {
+    let header = prepared[meshlet];
+    wg_meshlet = header;
+    uniform_triangle_count = header.counts.y;
+    atomicStore(&wg_sw_hits, 0u);
+    atomicStore(&wg_hw_hits, 0u);
+    atomicStore(&wg_rejected, 0u);
+    if (header.counts.y != 0u) {
+      let frame_inst = frame_instances[header.instance_slot];
+      let inst = frame_inst.source;
+      let transform = eengine_instance_current_object_to_world(inst);
+      wg_transform = transform;
+      wg_cluster = resident_cluster_read(&source_heap, header.descriptor_slot);
+      wg_mirror = select(0u, 1u, frame_inst.normal_x.w < 0.0);
+      ${
+        windEnabled
+          ? `wg_wpo_w = vsm_wpo_weight(
+        transform[3].xyz,
+        inst.flags,
+        constants.wpo_origin_dist,
+        constants.wpo_params.y,
+        constants.wpo_params.x
       );
-      if area != 0.0 && !(opaque_single_sided && area >= 0.0) {
-        for (var word = 0u; word < (status.dirty_count + 31u) / 32u; word++) {
+      wg_bounds_min = inst.bounds_min.xyz;
+      wg_bounds_max = inst.bounds_max.xyz;
+      wg_wind_bits = eengine_instance_wind_params_bits(inst);`
+          : `wg_wpo_w = 0.0;`
+      }
+    }
+  }
+  if (workgroupUniformLoad(&uniform_triangle_count) == 0u) {
+    return;
+  }
+  let header = wg_meshlet;
+  let count = header.counts;
+  let cluster = wg_cluster;
+  let transform = wg_transform;
+  if (triangle < ${pageWords}u) {
+    atomicStore(&source_pages[triangle], 0u);
+  }
+  // Cooperative LDS vertex transform: decode and transform each unique vertex once per meshlet.
+  let v_count = min(count.x, 256u);
+  ${windEnabled ? `let apply_wpo = wg_wpo_w > 0.0 && foliage_wind_is_active();` : ""}
+  for (var v = triangle; v < v_count; v += 128u) {
+    let local_pos = resident_position(cluster, v);
+    var world = (transform * vec4f(local_pos, 1.0)).xyz;
+    ${
+      windEnabled
+        ? `if (apply_wpo) {
+      let has_vc = resident_has_vertex_color(cluster);
+      world += foliage_wind_displace(
+        local_pos,
+        resident_normal(cluster, v),
+        world,
+        transform[3].xyz,
+        wg_bounds_min,
+        wg_bounds_max,
+        has_vc,
+        select(vec4f(1.0), resident_color(cluster, v), has_vc),
+        wg_wind_bits,
+        false
+      ) * wg_wpo_w;
+    }`
+        : ""
+    }
+    let light = (constants.light_view * vec4f(world, 1.0)).xyz;
+    wg_lx[v] = light.x;
+    wg_ly[v] = light.y;
+    wg_lz[v] = light.z;
+  }
+  workgroupBarrier();
+  var sw_hits = 0u;
+  var hw_hits = 0u;
+  let bin = header.raster_bin;
+  let separate = constants.wpo_params.z != 0.0;
+  let base_bins = u32(constants.wpo_params.w);
+  let is_dynamic_layer = separate && bin >= base_bins;
+  let is_opaque = (header.attributes & ${VSM_ATTRIBUTE_OPAQUE_SW_BIT}u) != 0u;
+  let double_sided = (bin & 1u) != 0u;
+  let opaque_single_sided = is_opaque && !double_sided;
+  let can_sw = is_opaque && settings.source.x > 0u;
+  if (triangle < count.y) {
+    var ids = resident_triangle(cluster, triangle);
+    if (wg_mirror != 0u) {
+      ids = ids.xzy;
+    }
+    if (all(ids < vec3u(v_count))) {
+      let a = vec3f(wg_lx[ids.x], wg_ly[ids.x], wg_lz[ids.x]);
+      let b = vec3f(wg_lx[ids.y], wg_ly[ids.y], wg_lz[ids.y]);
+      let c = vec3f(wg_lx[ids.z], wg_ly[ids.z], wg_lz[ids.z]);
+      let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+      if (area != 0.0 && !(opaque_single_sided && area >= 0.0)) {
+        let z_tri = (vec3f(constants.depth_range.y) - vec3f(a.z, b.z, c.z)) * constants.depth_range.z;
+        let dirty_words = (status.dirty_count + 31u) / 32u;
+        for (var word = 0u; word < dirty_words; word++) {
           var pages = records[meshlet].bits[word];
-          while pages != 0u {
+          while (pages != 0u) {
             let bit = firstTrailingBit(pages);
             pages &= pages - 1u;
             let page = word * 32u + bit;
-            if vsm_triangle_page(a.xy, b.xy, c.xy, vsm_page_rect(allocation.records[page])) {
-              atomicOr(&source_pages[word], 1u << bit);
-              hits++;
+            let page_work = allocation.records[page];
+            if (vsm_triangle_page(a.xy, b.xy, c.xy, vsm_page_rect(page_work))) {
+              var handled_sw = false;
+              if (can_sw) {
+                handled_sw = vsm_sw_raster_triangle(
+                  a.xy,
+                  b.xy,
+                  c.xy,
+                  z_tri,
+                  page,
+                  page_work,
+                  double_sided,
+                  is_dynamic_layer
+                );
+              }
+              if (handled_sw) {
+                sw_hits += 1u;
+              } else {
+                atomicOr(&source_pages[word], 1u << bit);
+                hw_hits += 1u;
+              }
             }
           }
         }
       }
     }
-    if hits == 0u { atomicAdd(&status.rejected_triangles, 1u); }
+    if (sw_hits == 0u && hw_hits == 0u) {
+      atomicAdd(&wg_rejected, 1u);
+    }
   }
-  triangle_scan[triangle] = hits;
+  if (sw_hits != 0u) {
+    atomicAdd(&wg_sw_hits, sw_hits);
+  }
+  if (hw_hits != 0u) {
+    atomicAdd(&wg_hw_hits, hw_hits);
+  }
   workgroupBarrier();
-  for (var offset = 1u; offset < 128u; offset <<= 1u) {
-    var prior = 0u;
-    if triangle >= offset { prior = triangle_scan[triangle - offset]; }
-    workgroupBarrier();
-    triangle_scan[triangle] += prior;
-    workgroupBarrier();
-  }
-  if triangle == 127u {
+  if (triangle == 0u) {
     var record: VsmSourcePages;
-    var page_count = 0u;
+    var hw_page_count = 0u;
     for (var word = 0u; word < ${pageWords}u; word++) {
       let bits = atomicLoad(&source_pages[word]);
       record.bits[word] = bits;
       record.nonempty_pairs |= select(0u, 1u << (word >> 1u), bits != 0u);
-      page_count += countOneBits(bits);
+      hw_page_count += countOneBits(bits);
     }
     records[meshlet] = record;
-    let candidates = page_count * count.y;
+    let candidates = hw_page_count * count.y;
     prepared[meshlet].reserved = candidates;
-    if candidates != 0u {
-      atomicAdd(&states[settings.control.x * 4u + prepared[meshlet].raster_bin], 1u);
+    if (candidates != 0u) {
+      atomicAdd(&states[settings.control.x * 4u + bin], 1u);
     }
     let previous_candidates = atomicAdd(&status.candidate_incidences, candidates);
-    if previous_candidates > 0xffffffffu - candidates { atomicAdd(&status.candidate_high, 1u); }
-    let total = triangle_scan[triangle];
+    if (previous_candidates > 0xffffffffu - candidates) {
+      atomicAdd(&status.candidate_high, 1u);
+    }
+    let rejected_total = atomicLoad(&wg_rejected);
+    if (rejected_total != 0u) {
+      atomicAdd(&status.rejected_triangles, rejected_total);
+    }
+    let sw_total = atomicLoad(&wg_sw_hits);
+    let hw_total = atomicLoad(&wg_hw_hits);
+    let total = sw_total + hw_total;
+    if (sw_total != 0u) {
+      atomicAdd(&status.sw_incidences, sw_total);
+    }
+    if (hw_total != 0u) {
+      atomicAdd(&status.hw_incidences, hw_total);
+    }
     let previous = atomicAdd(&status.incidences, total);
-    if previous > 0xffffffffu - total { atomicAdd(&status.incidence_high, 1u); }
-    let separate = constants.wpo_params.z != 0.0;
-    let base_bins = u32(constants.wpo_params.w);
-    if (separate && prepared[meshlet].raster_bin >= base_bins) {
+    if (previous > 0xffffffffu - total) {
+      atomicAdd(&status.incidence_high, 1u);
+    }
+    if (is_dynamic_layer) {
       atomicAdd(&status.dynamic_triangles, total);
     } else {
       atomicAdd(&status.static_triangles, total);

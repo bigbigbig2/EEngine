@@ -25,7 +25,8 @@ import { resolveTextureView } from "../RenderTargetViews.js";
 import {
   VSM_ATLAS_PAGE_CLEAR_WGSL,
   VSM_ATLAS_STATIC_PAGE_CLEAR_WGSL,
-  VSM_ATLAS_RESTORE_STATIC_WGSL
+  VSM_ATLAS_RESTORE_STATIC_WGSL,
+  VSM_ATLAS_RESTORE_STATIC_SW_WGSL
 } from "../../shaders/vsm/vsm_atlas_raster.js";
 import {
   resolveVsmEffectivePageBudget,
@@ -115,6 +116,8 @@ export class VsmAtlasRasterPass {
       this.staticClearPipeline.prepare(),
       this.restoreStaticAlwaysPipeline.prepare(),
       this.restoreStaticGreaterPipeline.prepare(),
+      this.restoreStaticSwAlwaysPipeline.prepare(),
+      this.restoreStaticSwGreaterPipeline.prepare(),
       this.commitPipeline.prepare(),
       this.contentPipeline.prepare(),
       this.samplingPublication.preparePipelines()
@@ -125,13 +128,19 @@ export class VsmAtlasRasterPass {
   private nativePass: VsmGeometryRaster | null = null;
   private readonly constants: GPUBuffer;
   private readonly commitConstants: GPUBuffer;
+  private readonly restoreSwParams: GPUBuffer;
+  private lastRestoreSwStride = -1;
+  private lastRestoreSwCapacity = -1;
   private readonly clearLayout: GPUBindGroupLayoutDescriptor;
   private readonly restoreStaticLayout: GPUBindGroupLayoutDescriptor;
+  private readonly restoreStaticSwLayout: GPUBindGroupLayoutDescriptor;
   private readonly commitLayout: GPUBindGroupLayoutDescriptor;
   private readonly clearPipeline: PreparedRenderPipeline;
   private readonly staticClearPipeline: PreparedRenderPipeline;
   private readonly restoreStaticAlwaysPipeline: PreparedRenderPipeline;
   private readonly restoreStaticGreaterPipeline: PreparedRenderPipeline;
+  private readonly restoreStaticSwAlwaysPipeline: PreparedRenderPipeline;
+  private readonly restoreStaticSwGreaterPipeline: PreparedRenderPipeline;
   private readonly commitPipeline: PreparedComputePipeline;
   private readonly contentPipeline: PreparedComputePipeline;
   private readonly contentLayout: GPUBindGroupLayoutDescriptor;
@@ -145,6 +154,11 @@ export class VsmAtlasRasterPass {
     });
     this.commitConstants = device.createBuffer({
       label: "VSM/content commit constants",
+      size: 16,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+    });
+    this.restoreSwParams = device.createBuffer({
+      label: "VSM/restore static sw params",
       size: 16,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
     });
@@ -162,6 +176,31 @@ export class VsmAtlasRasterPass {
           binding: 2,
           visibility: GPUShaderStage.FRAGMENT,
           texture: { sampleType: "depth", viewDimension: "2d" }
+        }
+      ]
+    };
+    this.restoreStaticSwLayout = {
+      entries: [
+        {
+          binding: 0,
+          visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+          buffer: { type: "uniform" }
+        },
+        { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
+        {
+          binding: 2,
+          visibility: GPUShaderStage.FRAGMENT,
+          texture: { sampleType: "depth", viewDimension: "2d" }
+        },
+        {
+          binding: 3,
+          visibility: GPUShaderStage.FRAGMENT,
+          buffer: { type: "read-only-storage" }
+        },
+        {
+          binding: 4,
+          visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+          buffer: { type: "uniform" }
         }
       ]
     };
@@ -211,6 +250,29 @@ export class VsmAtlasRasterPass {
       layout: restoreLayout,
       vertex: { module: restoreModule, entryPoint: "restore_page" },
       fragment: { module: restoreModule, entryPoint: "restore_depth", targets: [] },
+      primitive: { topology: "triangle-list", cullMode: "none" },
+      depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "greater" }
+    });
+    const restoreSwLayout = device.createPipelineLayout({
+      bindGroupLayouts: [device.createBindGroupLayout(this.restoreStaticSwLayout)]
+    });
+    const restoreSwModule = device.createShaderModule({
+      label: "VSM/restore-static-depth-sw",
+      code: VSM_ATLAS_RESTORE_STATIC_SW_WGSL
+    });
+    this.restoreStaticSwAlwaysPipeline = new PreparedRenderPipeline(device, {
+      label: "VSM/restore-static-depth-sw/always",
+      layout: restoreSwLayout,
+      vertex: { module: restoreSwModule, entryPoint: "restore_page" },
+      fragment: { module: restoreSwModule, entryPoint: "restore_depth", targets: [] },
+      primitive: { topology: "triangle-list", cullMode: "none" },
+      depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "always" }
+    });
+    this.restoreStaticSwGreaterPipeline = new PreparedRenderPipeline(device, {
+      label: "VSM/restore-static-depth-sw/greater",
+      layout: restoreSwLayout,
+      vertex: { module: restoreSwModule, entryPoint: "restore_page" },
+      fragment: { module: restoreSwModule, entryPoint: "restore_depth", targets: [] },
       primitive: { topology: "triangle-list", cullMode: "none" },
       depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "greater" }
     });
@@ -360,11 +422,38 @@ export class VsmAtlasRasterPass {
         entries: [{ buffer: this.constants }, { buffer: allocationBuffer }]
       });
       const staticAtlas = mode === "separated" ? data.resources.ensureStaticAtlas() : null;
+      const useRestoreSw = staticAtlas !== null && native.swPlan.enabled;
+      if (
+        useRestoreSw &&
+        (this.lastRestoreSwStride !== native.swPlan.layerStrideWords ||
+          this.lastRestoreSwCapacity !== native.swPlan.swPageCapacity)
+      ) {
+        this.lastRestoreSwStride = native.swPlan.layerStrideWords;
+        this.lastRestoreSwCapacity = native.swPlan.swPageCapacity;
+        command.writeBuffer(
+          this.restoreSwParams,
+          0,
+          new Uint32Array([native.swPlan.layerStrideWords, native.swPlan.swPageCapacity, 0, 0]).buffer,
+          0,
+          16
+        );
+      }
       const restoreGroup = staticAtlas
-        ? this.graphics.bind_groups.obtain({
-            layout: this.restoreStaticLayout,
-            entries: [{ buffer: this.constants }, { buffer: allocationBuffer }, staticAtlas.view]
-          })
+        ? useRestoreSw
+          ? this.graphics.bind_groups.obtain({
+              layout: this.restoreStaticSwLayout,
+              entries: [
+                { buffer: this.constants },
+                { buffer: allocationBuffer },
+                staticAtlas.view,
+                { buffer: native.swDepth },
+                { buffer: this.restoreSwParams }
+              ]
+            })
+          : this.graphics.bind_groups.obtain({
+              layout: this.restoreStaticLayout,
+              entries: [{ buffer: this.constants }, { buffer: allocationBuffer }, staticAtlas.view]
+            })
         : null;
       const separatedHooks =
         staticAtlas && restoreGroup
@@ -385,12 +474,22 @@ export class VsmAtlasRasterPass {
                 pass.drawIndirect(indirect, native!.plan.chunkCount * 48);
               },
               restoreStaticAlways: (pass: GPURenderPassEncoder, indirect: GPUBuffer) => {
-                pass.setPipeline(this.restoreStaticAlwaysPipeline.requirePrepared());
+                pass.setPipeline(
+                  (useRestoreSw
+                    ? this.restoreStaticSwAlwaysPipeline
+                    : this.restoreStaticAlwaysPipeline
+                  ).requirePrepared()
+                );
                 pass.setBindGroup(0, restoreGroup);
                 pass.drawIndirect(indirect, native!.plan.chunkCount * 48);
               },
               restoreStaticGreater: (pass: GPURenderPassEncoder, indirect: GPUBuffer) => {
-                pass.setPipeline(this.restoreStaticGreaterPipeline.requirePrepared());
+                pass.setPipeline(
+                  (useRestoreSw
+                    ? this.restoreStaticSwGreaterPipeline
+                    : this.restoreStaticGreaterPipeline
+                  ).requirePrepared()
+                );
                 pass.setBindGroup(0, restoreGroup);
                 pass.drawIndirect(indirect, native!.plan.chunkCount * 48);
               }
@@ -422,7 +521,8 @@ export class VsmAtlasRasterPass {
             pass.drawIndirect(indirect, native!.plan.chunkCount * 48);
           },
           first,
-          separatedHooks
+          separatedHooks,
+          true
         );
       });
       if (data.publication.streaming) {
@@ -583,6 +683,7 @@ export class VsmAtlasRasterPass {
     this.nativePass = null;
     this.constants.destroy();
     this.commitConstants.destroy();
+    this.restoreSwParams.destroy();
   }
 
   /** Borrowed Scene source/publication is retained only through its last GPU fence. */

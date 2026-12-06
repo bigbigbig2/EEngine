@@ -7,9 +7,19 @@ import type {
 import type { GpuNativeMaterialPublication } from "../../gpu/GpuNativeMaterialPublication.js";
 import type { NativeSurfaceGeometry } from "../surface/NativeSurface.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
-import { VSM_PROJECTION_CONSTANT_BYTES } from "../../gpu/GpuVsmProjectionAbi.js";
-import { planVsmCompactGeometryChunks } from "../../gpu/GpuVsmGeometryAbi.js";
+import {
+  VSM_BORDER,
+  VSM_PAGE_SIZE,
+  VSM_PROJECTION_CONSTANT_BYTES
+} from "../../gpu/GpuVsmProjectionAbi.js";
+import {
+  planVsmCompactGeometryChunks,
+  planVsmSwRasterCapacity,
+  VSM_ATTRIBUTE_OPAQUE_SW_BIT,
+  type VsmSwRasterPlan
+} from "../../gpu/GpuVsmGeometryAbi.js";
 import { vsmSourcePrepareWgsl, vsmTriangleStreamWgsl } from "../../shaders/vsm/vsm_geometry.js";
+import { VSM_ATLAS_SW_FLUSH_WGSL } from "../../shaders/vsm/vsm_atlas_raster.js";
 import {
   vsmCoverageAttributes,
   vsmAttributeLayout,
@@ -38,8 +48,14 @@ export function vsmGeometryProfile(
   pageWords: number,
   mode: VsmGeometryRasterMode = "unified"
 ) {
-  const flags = publication.rasterClasses.map((route) => vsmCoverageAttributes(route.program, route.hashed));
-  const attributes = vsmAttributeLayout(flags.reduce((all, mask) => all | mask, 0));
+  const coverageFlags = publication.rasterClasses.map((route) =>
+    vsmCoverageAttributes(route.program, route.hashed)
+  );
+  const flags = publication.rasterClasses.map(
+    (route, index) =>
+      (coverageFlags[index]! | (route.program === null ? VSM_ATTRIBUTE_OPAQUE_SW_BIT : 0)) >>> 0
+  );
+  const attributes = vsmAttributeLayout(coverageFlags.reduce((all, mask) => all | mask, 0));
   const streamWind = mode !== "unified";
   const sourceLayouts = [
     {
@@ -72,9 +88,11 @@ export function vsmGeometryProfile(
     },
     { entries: [storage(0, "storage")] }
   ];
+  const swStorageEntry = storage(5, "storage");
   const emitGroup1Entries = streamWind
-    ? foliageWindConsumerLayoutEntries(2, 3, 4, GPUShaderStage.COMPUTE)
-    : [];
+    ? [...foliageWindConsumerLayoutEntries(2, 3, 4, GPUShaderStage.COMPUTE), swStorageEntry]
+    : [swStorageEntry];
+  const clearSwGroup1Entries = [swStorageEntry];
   const sourceCode = vsmSourcePrepareWgsl(attributes, pageWords);
   const streamCode = vsmTriangleStreamWgsl(attributes.vectors, pageWords, clipDistances, streamWind);
   const compute = (entryPoint: string): CachedComputePipelineDescriptor => ({
@@ -87,12 +105,46 @@ export function vsmGeometryProfile(
               streamLayouts[0]!,
               entryPoint === "emit_triangles"
                 ? { entries: emitGroup1Entries }
-                : entryPoint === "build_bins" || entryPoint === "prefix_bins"
-                  ? { entries: [storage(1, "storage")] }
-                  : { entries: [...streamLayouts[1]!.entries, storage(1, "storage")] }
+                : entryPoint === "clear_sw_depth"
+                  ? { entries: clearSwGroup1Entries }
+                  : entryPoint === "build_bins" || entryPoint === "prefix_bins"
+                    ? { entries: [storage(1, "storage")] }
+                    : { entries: [...streamLayouts[1]!.entries, storage(1, "storage")] }
             ]
     },
     compute: { module: { code: entryPoint === "prepare_source" ? sourceCode : streamCode }, entryPoint }
+  });
+  const swFlushLayout = {
+    entries: [
+      {
+        binding: 0,
+        visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+        buffer: { type: "uniform" as const, minBindingSize: VSM_PROJECTION_CONSTANT_BYTES }
+      },
+      {
+        binding: 1,
+        visibility: GPUShaderStage.VERTEX,
+        buffer: { type: "read-only-storage" as const }
+      },
+      {
+        binding: 2,
+        visibility: GPUShaderStage.FRAGMENT,
+        buffer: { type: "read-only-storage" as const }
+      },
+      {
+        binding: 3,
+        visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+        buffer: { type: "uniform" as const, minBindingSize: 16 }
+      }
+    ]
+  };
+  const swFlush = (depthCompare: "always" | "greater"): CachedRenderPipelineDescriptor => ({
+    label: `VSM/sw-depth-flush/${depthCompare}`,
+    layout: { bindGroupLayouts: [swFlushLayout] },
+    vertex: { module: { code: VSM_ATLAS_SW_FLUSH_WGSL }, entryPoint: "flush_sw_page" },
+    fragment: { module: { code: VSM_ATLAS_SW_FLUSH_WGSL }, entryPoint: "flush_sw_depth", targets: [] },
+    primitive: { topology: "triangle-list", cullMode: "none" },
+    depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare }
   });
   const buildRaster = (windEnabled: boolean) =>
     publication.rasterClasses.flatMap((route) => {
@@ -128,7 +180,7 @@ export function vsmGeometryProfile(
     mode === "separated"
       ? [...buildRaster(false), ...buildRaster(true)]
       : buildRaster(mode === "unified-wind");
-  return { flags, attributes, compute, raster };
+  return { flags, attributes, compute, swFlush, raster };
 }
 
 export async function prepareVsmGeometryProfile(
@@ -144,9 +196,16 @@ export async function prepareVsmGeometryProfile(
   const enqueue = (mode: VsmGeometryRasterMode, cap: number) => {
     const profile = vsmGeometryProfile(publication, clipDistances, Math.ceil(cap / 32), mode);
     jobs.push(
-      ...["prepare_source", "begin_frame", "emit_triangles", "prefix_bins", "build_bins"].map(
-        (entry) => graphics.compute_pipelines.prepare(profile.compute(entry))
-      ),
+      ...[
+        "prepare_source",
+        "begin_frame",
+        "clear_sw_depth",
+        "emit_triangles",
+        "prefix_bins",
+        "build_bins"
+      ].map((entry) => graphics.compute_pipelines.prepare(profile.compute(entry))),
+      graphics.render_pipelines.prepare(profile.swFlush("always")),
+      graphics.render_pipelines.prepare(profile.swFlush("greater")),
       ...profile.raster.map((descriptor) => graphics.render_pipelines.prepare(descriptor))
     );
   };
@@ -186,6 +245,11 @@ export class VsmGeometryRaster {
   private readonly dynamicRasterBundles: readonly (readonly GPURenderBundle[])[] | null;
   private readonly mode: VsmGeometryRasterMode;
   private readonly compute: ReadonlyMap<string, GPUComputePipeline>;
+  private readonly swFlushAlwaysPipeline: GPURenderPipeline | null;
+  private readonly swFlushGreaterPipeline: GPURenderPipeline | null;
+  private readonly swFlushAlwaysGroup: GPUBindGroup | null;
+  private readonly swFlushGreaterGroup: GPUBindGroup | null;
+  private readonly swClearGroup: GPUBindGroup;
   private readonly sourceGroups: readonly GPUBindGroup[];
   private readonly streamGroups: readonly GPUBindGroup[];
   private readonly sourceAttributes: GPUBindGroup;
@@ -193,6 +257,8 @@ export class VsmGeometryRaster {
   private readonly binGroup: GPUBindGroup;
   private readonly passiveGroup: GPUBindGroup;
   private readonly coverageView: GPUBuffer;
+  readonly swDepth: GPUBuffer;
+  readonly swPlan: VsmSwRasterPlan;
   readonly indirect: GPUBuffer;
   readonly draws: GPUBuffer;
   readonly plan: ReturnType<typeof planVsmCompactGeometryChunks>;
@@ -231,7 +297,7 @@ export class VsmGeometryRaster {
     const maxGrid = device.limits.maxComputeWorkgroupsPerDimension;
     const gridStride = Math.min(maxGrid, 4096);
     const statesBytes = Math.ceil((bins * 5) / 4) * 16 + 16;
-    const fixedBytes =
+    const baseFixedBytes =
       statesBytes +
       Math.max(16, profile.flags.length * 4) +
       80 +
@@ -244,6 +310,21 @@ export class VsmGeometryRaster {
             : 0),
         0
       );
+    const swFlushParamsBytes = alignment * 2;
+    const swMaxBudget = Math.floor(
+      Math.max(0, input.maxBytes - baseFixedBytes - swFlushParamsBytes - 8192) * 0.5
+    );
+    const swPlan = planVsmSwRasterCapacity(
+      input.pageCapacity,
+      VSM_PAGE_SIZE,
+      VSM_BORDER,
+      mode === "separated",
+      swMaxBudget,
+      device.limits.maxStorageBufferBindingSize
+    );
+    this.swPlan = swPlan;
+    const fixedBytes =
+      baseFixedBytes + swPlan.bufferBytes + (swPlan.enabled ? swFlushParamsBytes : 0);
     let settingsBytes = alignment;
     let plan;
     const maxSourcesPerChunk = Math.min(input.workCapacity, 524288, gridStride * maxGrid);
@@ -256,7 +337,7 @@ export class VsmGeometryRaster {
         bins,
         maxSourcesPerChunk
       );
-      const required = plan.chunkCount * (alignment + (bins + 3) * 16) + 16;
+      const required = plan.chunkCount * (alignment + (bins + 3) * 16) + 32;
       if (required <= settingsBytes) {
         break;
       }
@@ -267,14 +348,14 @@ export class VsmGeometryRaster {
       Math.ceil(plan.chunkSize / gridStride) > maxGrid ||
       bins > maxGrid ||
       device.limits.maxStorageBuffersPerShaderStage < 15 ||
-      [plan.sourceBytes, plan.streamBytes, plan.indexBytes].some(
+      [plan.sourceBytes, plan.streamBytes, plan.indexBytes, swPlan.bufferBytes].some(
         (bytes) => bytes > device.limits.maxStorageBufferBindingSize || bytes > device.limits.maxBufferSize
       ) ||
       settingsBytes > device.limits.maxBufferSize
     ) {
       throw new RangeError("VSM shared geometry exceeds negotiated source/bin/dispatch limits");
     }
-    const scratchKey = `${plan.sourceBytes}/${plan.streamBytes}/${plan.indexBytes}/${bins}/${plan.chunkCount}`;
+    const scratchKey = `${plan.sourceBytes}/${plan.streamBytes}/${plan.indexBytes}/${bins}/${plan.chunkCount}/${swPlan.bufferBytes}`;
     const previous = reuse?.scratch;
     this.scratch =
       previous?.key === scratchKey && !reuse?.destroyed
@@ -342,9 +423,16 @@ export class VsmGeometryRaster {
       const records = buffer("source-page support", this.plan.streamBytes, undefined, undefined, true);
       const indices = buffer("triangle bin indices", this.plan.indexBytes, undefined, undefined, true);
       const states = buffer("triangle bin counts and prefixes", statesBytes, undefined, undefined, true);
+      this.swDepth = buffer(
+        "sw raster depth pages",
+        swPlan.bufferBytes,
+        GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+        undefined,
+        true
+      );
       this.indirect = buffer(
         "chunk dispatch and clear indirect",
-        this.plan.chunkCount * 48 + 16,
+        this.plan.chunkCount * 48 + 32,
         GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST,
         undefined,
         true
@@ -371,6 +459,10 @@ export class VsmGeometryRaster {
           word
         );
         chunkData.set(
+          [swPlan.swPageCapacity, swPlan.pageTexels, swPlan.pitch, swPlan.layerStrideWords],
+          word + 4
+        );
+        chunkData.set(
           [bins, input.workCapacity, gridStride, this.plan.chunkCount],
           word + 12
         );
@@ -386,9 +478,14 @@ export class VsmGeometryRaster {
       const makeGroup = (layout: GPUBindGroupLayout, bindings: GPUBindGroupEntry[]) =>
         device.createBindGroup({ layout, entries: bindings });
       this.compute = new Map(
-        ["prepare_source", "begin_frame", "emit_triangles", "prefix_bins", "build_bins"].map(
-          (entry) => [entry, graphics.compute_pipelines.requirePrepared(profile.compute(entry))]
-        )
+        [
+          "prepare_source",
+          "begin_frame",
+          "clear_sw_depth",
+          "emit_triangles",
+          "prefix_bins",
+          "build_bins"
+        ].map((entry) => [entry, graphics.compute_pipelines.requirePrepared(profile.compute(entry))])
       );
       const sourcePipeline = this.compute.get("prepare_source")!;
       const streamPipeline = this.compute.get("begin_frame")!;
@@ -412,6 +509,10 @@ export class VsmGeometryRaster {
         this.compute.get("build_bins")!.getBindGroupLayout(1),
         entries([[1, this.draws]])
       );
+      this.swClearGroup = makeGroup(
+        this.compute.get("clear_sw_depth")!.getBindGroupLayout(1),
+        entries([[5, this.swDepth]])
+      );
       const windBindings = mode === "unified" ? null : graphics.globalWind.bindings;
       this.passiveGroup = makeGroup(
         this.compute.get("emit_triangles")!.getBindGroupLayout(1),
@@ -419,10 +520,44 @@ export class VsmGeometryRaster {
           ? [
               { binding: 2, resource: { buffer: windBindings.uniformBuffer } },
               { binding: 3, resource: windBindings.textureView },
-              { binding: 4, resource: windBindings.sampler }
+              { binding: 4, resource: windBindings.sampler },
+              { binding: 5, resource: { buffer: this.swDepth } }
             ]
-          : []
+          : [{ binding: 5, resource: { buffer: this.swDepth } }]
       );
+      if (swPlan.enabled) {
+        const skipDynamicOnly = mode === "separated" ? 1 : 0;
+        const flushParamWords = new Uint32Array((swFlushParamsBytes) / 4);
+        flushParamWords.set([0, swPlan.swPageCapacity, skipDynamicOnly, 0], 0);
+        flushParamWords.set([0, swPlan.swPageCapacity, skipDynamicOnly, 1], alignment / 4);
+        const flushParamsBuffer = buffer(
+          "sw flush parameters",
+          flushParamWords.byteLength,
+          GPUBufferUsage.UNIFORM,
+          flushParamWords
+        );
+        const alwaysPipeline = graphics.render_pipelines.requirePrepared(profile.swFlush("always"));
+        const greaterPipeline = graphics.render_pipelines.requirePrepared(profile.swFlush("greater"));
+        this.swFlushAlwaysPipeline = alwaysPipeline;
+        this.swFlushGreaterPipeline = greaterPipeline;
+        this.swFlushAlwaysGroup = makeGroup(alwaysPipeline.getBindGroupLayout(0), [
+          { binding: 0, resource: { buffer: input.constants } },
+          { binding: 1, resource: { buffer: input.allocation } },
+          { binding: 2, resource: { buffer: this.swDepth } },
+          { binding: 3, resource: { buffer: flushParamsBuffer, offset: 0, size: 16 } }
+        ]);
+        this.swFlushGreaterGroup = makeGroup(greaterPipeline.getBindGroupLayout(0), [
+          { binding: 0, resource: { buffer: input.constants } },
+          { binding: 1, resource: { buffer: input.allocation } },
+          { binding: 2, resource: { buffer: this.swDepth } },
+          { binding: 3, resource: { buffer: flushParamsBuffer, offset: alignment, size: 16 } }
+        ]);
+      } else {
+        this.swFlushAlwaysPipeline = null;
+        this.swFlushGreaterPipeline = null;
+        this.swFlushAlwaysGroup = null;
+        this.swFlushGreaterGroup = null;
+      }
       this.sourceGroups = Array.from({ length: this.plan.chunkCount }, (_, chunk) =>
         makeGroup(sourcePipeline.getBindGroupLayout(0), [
           { binding: 0, resource: { buffer: chunks, offset: chunk * alignment, size: 64 } },
@@ -547,6 +682,17 @@ export class VsmGeometryRaster {
     }
   }
 
+  private encodeSwFlush(pass: GPURenderPassEncoder, always: boolean): void {
+    const pipeline = always ? this.swFlushAlwaysPipeline : this.swFlushGreaterPipeline;
+    const group = always ? this.swFlushAlwaysGroup : this.swFlushGreaterGroup;
+    if (!pipeline || !group) {
+      return;
+    }
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, group);
+    pass.drawIndirect(this.indirect, this.plan.chunkCount * 48);
+  }
+
   encode(
     command: GPUCommandContext,
     camera: GPUBuffer,
@@ -558,7 +704,8 @@ export class VsmGeometryRaster {
       clearStatic: (pass: GPURenderPassEncoder, indirect: GPUBuffer) => void;
       restoreStaticAlways: (pass: GPURenderPassEncoder, indirect: GPUBuffer) => void;
       restoreStaticGreater: (pass: GPURenderPassEncoder, indirect: GPUBuffer) => void;
-    }>
+    }>,
+    replaceClearWithSwFlush = false
   ): void {
     if (this.destroyed) {
       throw new Error("VSM geometry raster is destroyed");
@@ -585,9 +732,11 @@ export class VsmGeometryRaster {
           ? this.sourceAttributes
           : entry === "emit_triangles"
             ? this.passiveGroup
-            : entry === "build_bins" || entry === "prefix_bins"
-              ? this.binGroup
-              : this.dispatchGroup
+            : entry === "clear_sw_depth"
+              ? this.swClearGroup
+              : entry === "build_bins" || entry === "prefix_bins"
+                ? this.binGroup
+                : this.dispatchGroup
       );
       if (indirectOffset === undefined) {
         pass.dispatchWorkgroups(1);
@@ -596,6 +745,9 @@ export class VsmGeometryRaster {
       }
     };
     dispatch("begin_frame", 0);
+    if (firstBatch && this.swPlan.enabled) {
+      dispatch("clear_sw_depth", 0, this.plan.chunkCount * 48 + 16);
+    }
     computePass.end();
     for (let chunk = 0; chunk < this.plan.chunkCount; chunk++) {
       computePass = beginNativeComputePass(command, 206, {
@@ -608,7 +760,9 @@ export class VsmGeometryRaster {
       computePass.end();
       if (this.mode === "separated" && separated) {
         const staticPass = separated.beginStaticRaster();
-        if (firstBatch && chunk === 0) {
+        if (this.swPlan.enabled) {
+          this.encodeSwFlush(staticPass, firstBatch && chunk === 0);
+        } else if (firstBatch && chunk === 0) {
           separated.clearStatic(staticPass, this.indirect);
         }
         staticPass.executeBundles(this.staticRasterBundles![chunk]!);
@@ -624,7 +778,16 @@ export class VsmGeometryRaster {
       } else {
         const pass = beginRaster();
         if (firstBatch && chunk === 0) {
-          clear(pass, this.indirect);
+          if (this.swPlan.enabled && replaceClearWithSwFlush) {
+            this.encodeSwFlush(pass, true);
+          } else {
+            clear(pass, this.indirect);
+            if (this.swPlan.enabled) {
+              this.encodeSwFlush(pass, false);
+            }
+          }
+        } else if (this.swPlan.enabled) {
+          this.encodeSwFlush(pass, false);
         }
         pass.executeBundles(this.rasterBundles[chunk]!);
         pass.end();

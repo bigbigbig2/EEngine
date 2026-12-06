@@ -4,12 +4,20 @@ import { VSM_PAGE_WORK_WGSL } from "./GpuVsmAdmissionAbi.js";
 export const VSM_SOURCE_VERTICES = 256;
 export const VSM_SOURCE_TRIANGLES = 128;
 export const VSM_SOURCE_MESHLET_WORDS = 10;
+/** Bit 31 of per-raster-class attribute flags: program === null (opaque, SW-raster eligible). */
+export const VSM_ATTRIBUTE_OPAQUE_SW_BIT = 0x80000000;
+/** Unclamped page-local texel span cap for 24.8 fixed-point SW raster (guarantees zero i32 edge overflow). */
+export const VSM_SW_RASTER_MAX_SPAN_TEXELS = 32;
+/** Clamped texel bbox area cap per triangle in Compute SW raster to bound warp divergence. */
+export const VSM_SW_RASTER_MAX_BBOX_AREA = 256;
 export const VSM_RASTER_STATUS_BYTES = 256;
 export const VSM_RASTER_STATUS_LIVE_BYTES = 48;
 export const VSM_RASTER_STATUS_STATIC_DIRTY_PAGES_OFFSET = 56;
 export const VSM_RASTER_STATUS_DYNAMIC_ONLY_PAGES_OFFSET = 60;
 export const VSM_RASTER_STATUS_STATIC_TRIANGLES_OFFSET = 64;
 export const VSM_RASTER_STATUS_DYNAMIC_TRIANGLES_OFFSET = 68;
+export const VSM_RASTER_STATUS_SW_INCIDENCES_OFFSET = 72;
+export const VSM_RASTER_STATUS_HW_INCIDENCES_OFFSET = 76;
 export const VSM_CHUNK_SETTINGS_BYTES = 64;
 export const VSM_RASTER_STATUS_WGSL = /* wgsl */ `
 struct VsmRasterStatus {
@@ -31,6 +39,8 @@ struct VsmRasterStatus {
   dynamic_only_pages: u32,
   static_triangles: atomic<u32>,
   dynamic_triangles: atomic<u32>,
+  sw_incidences: atomic<u32>,
+  hw_incidences: atomic<u32>,
 }
 `;
 export const VSM_RASTER_COMPLETION_WGSL = VSM_RASTER_STATUS_WGSL.replaceAll("atomic<u32>", "u32");
@@ -139,6 +149,61 @@ export function planVsmCompactGeometryChunks(
     maskStride,
     streamBytes: chunkSize * maskStride,
     indexBytes: chunkSize * 16
+  });
+}
+
+export interface VsmSwRasterPlan {
+  readonly enabled: boolean;
+  readonly swPageCapacity: number;
+  readonly pitch: number;
+  readonly pageTexels: number;
+  readonly layers: number;
+  readonly layerStrideWords: number;
+  readonly bufferBytes: number;
+}
+
+/**
+ * Plans the transient L2-resident 32-bit atomicMax SW depth page pool inside
+ * the caller's bounded scratch budget. Dirty pages with index >= swPageCapacity
+ * (or when budget is too small to hold even one page) fall back cleanly to HW.
+ */
+export function planVsmSwRasterCapacity(
+  pageCapacity: number,
+  pageSize: number,
+  border: number,
+  separated: boolean,
+  maxSwBytes: number,
+  maxStorageBufferBindingSize: number
+): VsmSwRasterPlan {
+  const pitch = pageSize + border * 2;
+  const pageTexels = pitch * pitch;
+  const layers = separated ? 2 : 1;
+  const bytesPerPage = layers * pageTexels * 4;
+  const budget = Math.min(Math.max(0, maxSwBytes), maxStorageBufferBindingSize);
+  const swPageCapacity =
+    pageCapacity > 0 && bytesPerPage > 0
+      ? Math.min(pageCapacity, Math.floor(budget / bytesPerPage))
+      : 0;
+  if (swPageCapacity < 1) {
+    return Object.freeze({
+      enabled: false,
+      swPageCapacity: 0,
+      pitch,
+      pageTexels,
+      layers,
+      layerStrideWords: 0,
+      bufferBytes: 16
+    });
+  }
+  const layerStrideWords = separated ? swPageCapacity * pageTexels : 0;
+  return Object.freeze({
+    enabled: true,
+    swPageCapacity,
+    pitch,
+    pageTexels,
+    layers,
+    layerStrideWords,
+    bufferBytes: layers * swPageCapacity * pageTexels * 4
   });
 }
 

@@ -615,11 +615,405 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
           "Invalid frame replayed stale bundle draw arguments"
         );
         await run({ sourceCount: sourceCapacity, mixedBins: true });
+        // SW 32-bit atomicMax micro-triangle oracle: two shared-edge micro-triangles (12x12 texels)
+        // forming a tilted opaque quad + a closer 6x6 overlapping micro-triangle, verifying:
+        // (1) 100% Compute SW routing (sw_incidences > 0, hw_incidences == 0),
+        // (2) zero diagonal crack under 24.8 Top-Left fill rule,
+        // (3) atomicMax keeps closer reverse-Z depth, and
+        // (4) mirror & double-sided winding match CPU reference per texel.
+        raster.destroy();
+        raster = new VsmGeometryRaster(graphics, {
+          ...previous.input,
+          workCapacity: 4,
+          pageCapacity: 2,
+          maxBytes: 2 * 1024 * 1024
+        });
+        check(raster.swPlan.enabled && raster.swPlan.swPageCapacity === 2, "Expected SW raster enabled for 2 MiB budget");
+        {
+          // 6 vertices in [0.125, 0.375] world => [12, 28] bordered texels (16x16 texels, <= 32 span & <= 256 area):
+          // quad (0,2,1) & (1,2,3) at z = 0.4..0.2 (reverse-Z 0.6..0.8), plus closer tri (4,5,?) -> use 7 verts?
+          // Keep 6 vertices in existing 32-word V5 block:
+          // v0=(0.125, 0.125, 0.4), v1=(0.375, 0.125, 0.3), v2=(0.125, 0.375, 0.3), v3=(0.375, 0.375, 0.2)
+          // Two shared-edge CW-in-Y-down front-facing triangles: (0, 2, 1) and (1, 2, 3) -> full 16x16 square!
+          // Plus v4=(0.1875, 0.1875, 0.1), v5=(0.3125, 0.1875, 0.1), v6? Use (0, 2, 1), (1, 2, 3), and closer (4, 2, 5) -> 6 verts!
+          const swVerts = [
+            [0.125, 0.125, 0.4],
+            [0.375, 0.125, 0.3],
+            [0.125, 0.375, 0.3],
+            [0.375, 0.375, 0.2],
+            [0.1875, 0.1875, 0.1],
+            [0.3125, 0.1875, 0.1]
+          ].map((v) => v.map((val) => Math.round(val * 2 ** -positionStep) * 2 ** positionStep));
+          const swTris = [
+            [0, 2, 1],
+            [1, 2, 3],
+            [4, 2, 5]
+          ];
+          const writeSwCluster = (flipWinding) => {
+            const grid = swVerts.map((v) => v.map((val) => Math.round(val * 2 ** -positionStep)));
+            const origin = [0, 1, 2].map((axis) => Math.min(...grid.map((v) => v[axis])));
+            grid.forEach((v, idx) => {
+              payloadView.setUint16(idx * 4, v[0] - origin[0], true);
+              payloadView.setUint16(idx * 4 + 2, v[1] - origin[1], true);
+              payloadView.setUint16(72 + idx * 2, v[2] - origin[2], true);
+            });
+            origin.forEach((val, axis) => { residentWords[RESIDENT_CLUSTER_WORDS + 20 + axis] = val >>> 0; });
+            residentWords[RESIDENT_CLUSTER_WORDS + 23] = positionStep >>> 0;
+            residentWords[RESIDENT_CLUSTER_WORDS + 2] = 96;
+            residentWords[RESIDENT_CLUSTER_WORDS + 3] = 6 | (3 << 8);
+            residentFloats.set([0.125, 0.125, 0.1, 0.375, 0.375, 0.4], RESIDENT_CLUSTER_WORDS + 12);
+            const triBytes = [];
+            for (const [i0, i1, i2] of swTris) {
+              triBytes.push(i0, flipWinding ? i2 : i1, flipWinding ? i1 : i2);
+            }
+            payloadBytes.set(triBytes, 96);
+          };
+          const evalSwCpu = (x, y, mirror, backface, doubleSided) => {
+            let best = 0;
+            const pxq = x * 256 + 128;
+            const pyq = y * 256 + 128;
+            const px = x + 0.5;
+            const py = y + 0.5;
+            for (const [i0, i1, i2] of swTris) {
+              if (backface && !doubleSided) continue;
+              const j1 = mirror ? i2 : i1;
+              const j2 = mirror ? i1 : i2;
+              const mapPt = (v) => [((mirror ? 1 - v[0] : v[0]) * 64 + 4), v[1] * 64 + 4, v[2]];
+              let p0 = mapPt(swVerts[i0]);
+              let p1 = mapPt(swVerts[j1]);
+              let p2 = mapPt(swVerts[j2]);
+              let det = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0]);
+              if (det >= 0) {
+                if (!doubleSided || det === 0) continue;
+                const tmp = p1; p1 = p2; p2 = tmp;
+                det = -det;
+              }
+              const q0 = [Math.round(p0[0] * 256), Math.round(p0[1] * 256)];
+              const q1 = [Math.round(p1[0] * 256), Math.round(p1[1] * 256)];
+              const q2 = [Math.round(p2[0] * 256), Math.round(p2[1] * 256)];
+              const edge = (qa, qb) => {
+                const dx = qb[0] - qa[0], dy = qb[1] - qa[1];
+                const topLeft = dy > 0 || (dy === 0 && dx < 0);
+                return (pxq - qa[0]) * dy - (pyq - qa[1]) * dx + (topLeft ? 0 : -1);
+              };
+              if (edge(q1, q2) >= 0 && edge(q2, q0) >= 0 && edge(q0, q1) >= 0) {
+                const u1x = p1[0] - p0[0], u1y = p1[1] - p0[1];
+                const u2x = p2[0] - p0[0], u2y = p2[1] - p0[1];
+                const apx = px - p0[0], apy = py - p0[1];
+                const u = (apx * u2y - apy * u2x) / det;
+                const v = (u1x * apy - u1y * apx) / det;
+                const w = 1 - u - v;
+                const lz = p0[2] * w + p1[2] * u + p2[2] * v;
+                const rz = 1.0 - lz;
+                if (rz > best) best = rz;
+              }
+            }
+            return best;
+          };
+          const runSwCase = async ({ mirror = false, backface = false, doubleSided = false, fusedClear = true }) => {
+            writeSwCluster(backface);
+            const base = 0;
+            instanceWords[base + 1] = 0; // opaque raster_class 0
+            instanceWords[base + 2] = 3 | (doubleSided ? 16 : 0);
+            frameInstance.set([mirror ? -1 : 1, 0, 0, mirror ? 1 : 0, 0, 1, 0, 0, 0, 0, 1, 0], base + 16);
+            frameInstance.set([1, 0, 0, mirror ? -1 : 1], base + GPU_FRAME_INSTANCE_OFFSETS.normalX / 4);
+            frameInstance.set([0, 1, 0], base + GPU_FRAME_INSTANCE_OFFSETS.normalY / 4);
+            frameInstance.set([0, 0, 1, 0], base + GPU_FRAME_INSTANCE_OFFSETS.normalZ / 4);
+            instanceWords[base + GPU_FRAME_INSTANCE_OFFSETS.generation / 4] = 7;
+            workWords.set([1, 0, 7], 0);
+            workWords.set([0, 1], VIEW_GEOMETRY_CONTROL_BYTES / 4);
+            allocWords[0] = allocWords[1] = 2;
+            device.queue.writeBuffer(allocation, 0, allocWords);
+            device.queue.writeBuffer(resident, 0, residentWords);
+            device.queue.writeBuffer(work, 0, workWords);
+            device.queue.writeBuffer(bank, 0, payloadWords);
+            device.queue.writeBuffer(instances, 0, frameInstance);
+            const initEnc = device.createCommandEncoder();
+            initEnc.beginRenderPass({
+              colorAttachments: [],
+              depthStencilAttachment: {
+                view: atlas.createView(),
+                depthClearValue: 0.125,
+                depthLoadOp: "clear",
+                depthStoreOp: "store"
+              }
+            }).end();
+            device.queue.submit([initEnc.finish()]);
+            const cmd = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
+            bounds.encode(cmd, identity, allocation);
+            raster.encode(
+              cmd,
+              camera,
+              () => begin(cmd, false),
+              (pass, indirect) => {
+                pass.setPipeline(clearPipeline);
+                pass.setBindGroup(0, clearGroup);
+                pass.drawIndirect(indirect, raster.plan.chunkCount * 48);
+              },
+              true,
+              undefined,
+              fusedClear
+            );
+            cmd.finish();
+            await cmd.gpuDone;
+            const st = new Uint32Array(await read(status));
+            check(st[0] === 0, `SW micro-tri raster failed: ${[...st.slice(0, 20)]}`);
+            const expectedSw = backface && !doubleSided ? 0 : 3;
+            check(
+              st[18] === expectedSw && st[19] === 0,
+              `Expected sw_incidences=${expectedSw}, hw_incidences=0, got sw=${st[18]} hw=${st[19]}`
+            );
+            const staging = make(1280 * extent, GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ);
+            const enc = device.createCommandEncoder();
+            enc.copyTextureToBuffer(
+              { texture: atlas, aspect: "depth-only" },
+              { buffer: staging, bytesPerRow: 1280 },
+              [extent, extent]
+            );
+            device.queue.submit([enc.finish()]);
+            await staging.mapAsync(GPUMapMode.READ);
+            const depths = new Float32Array(staging.getMappedRange());
+            let coveredChecked = 0;
+            for (let y = 0; y < extent; y++) {
+              for (let x = 0; x < extent; x++) {
+                const slot = x < pitch && y < pitch ? 0 : x >= 3 * pitch && y < pitch ? 3 : -1;
+                const actual = depths[y * 320 + x];
+                if (slot < 0) {
+                  check(actual === 0.125, `SW touched untouched atlas slot at ${x},${y}: ${actual}`);
+                  continue;
+                }
+                if (slot === 3) {
+                  check(actual === 0, `SW leaked into non-overlapping page 3 at ${x},${y}: ${actual}`);
+                  continue;
+                }
+                const expected = evalSwCpu(x, y, mirror, backface, doubleSided);
+                if (expected > 0) {
+                  coveredChecked++;
+                  check(
+                    Math.abs(actual - expected) <= 2 ** -19,
+                    `SW depth mismatch (${JSON.stringify({ mirror, backface, doubleSided })}) at ${x},${y}: actual=${actual} expected=${expected}`
+                  );
+                } else {
+                  check(
+                    actual === 0,
+                    `SW unexpected fill (${JSON.stringify({ mirror, backface, doubleSided })}) at ${x},${y}: actual=${actual}`
+                  );
+                }
+              }
+            }
+            staging.unmap();
+            if (!(backface && !doubleSided)) {
+              check(coveredChecked >= 240, `Expected full 16x16 shared-edge quad coverage without cracks, got ${coveredChecked}`);
+            }
+          };
+          await runSwCase({ fusedClear: true });
+          await runSwCase({ fusedClear: false });
+          await runSwCase({ mirror: true, fusedClear: true });
+          await runSwCase({ backface: true, doubleSided: false, fusedClear: true });
+          await runSwCase({ backface: true, doubleSided: true, fusedClear: true });
+        }
+        let swMicroBench;
+        if (query) {
+          // Real-GPU end-to-end (Compute 205 + Compute 206 + Render 199) timing on
+          // 2,048 opaque meshlets x 128 micro-triangles = 262,144 triangles across 16 dirty pages.
+          const benchPages = 16;
+          const benchMeshlets = 2048;
+          const benchQuery = device.createQuerySet({ type: "timestamp", count: 8 });
+          const benchTsBuf = make(64, GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC);
+          const benchAllocWords = new Uint32Array(4 + benchPages * 8);
+          benchAllocWords.set([benchPages, benchPages, 0, 7]);
+          for (let p = 0; p < benchPages; p++) {
+            const sx = p % 4;
+            const sy = Math.floor(p / 4);
+            benchAllocWords.set(
+              [p, p, 0x3f800000, 7, 11, (sx * pitch + 4) | ((sy * pitch + 4) << 16), sx, sy],
+              4 + p * 8
+            );
+          }
+          const benchAlloc = make(benchAllocWords.byteLength, storage, benchAllocWords);
+          // Build an 81-vertex (9x9 grid), 128-triangle cluster in V5 format (mask 11: xy u16, normal, uv0, z u16)
+          // 81 verts: xy 324B, norm 324B, uv0 324B, z 162B -> pad to 1152B, tris 384B -> total 1536B (384 u32)
+          const buildGridCluster = (meshletWorldSize) => {
+            const words = new Uint32Array(384);
+            const dv = new DataView(words.buffer);
+            const bytes = new Uint8Array(words.buffer);
+            const step = -12;
+            const scale = 2 ** -step;
+            const coords = [];
+            for (let gy = 0; gy <= 8; gy++) {
+              for (let gx = 0; gx <= 8; gx++) {
+                coords.push([
+                  Math.round((gx / 8) * meshletWorldSize * scale),
+                  Math.round((gy / 8) * meshletWorldSize * scale),
+                  Math.round((0.2 + 0.05 * ((gx + gy) / 16)) * scale)
+                ]);
+              }
+            }
+            for (let i = 0; i < 81; i++) {
+              dv.setUint16(i * 4, coords[i][0], true);
+              dv.setUint16(i * 4 + 2, coords[i][1], true);
+              dv.setUint16(972 + i * 2, coords[i][2], true);
+            }
+            let tOff = 1152;
+            for (let gy = 0; gy < 8; gy++) {
+              for (let gx = 0; gx < 8; gx++) {
+                const v0 = gy * 9 + gx;
+                const v1 = v0 + 1;
+                const v2 = v0 + 9;
+                const v3 = v2 + 1;
+                // CW in Y-down light space (det < 0 => front-facing)
+                bytes[tOff++] = v0; bytes[tOff++] = v2; bytes[tOff++] = v1;
+                bytes[tOff++] = v1; bytes[tOff++] = v2; bytes[tOff++] = v3;
+              }
+            }
+            const res = new Uint32Array(RESIDENT_CLUSTER_WORDS * 2);
+            res[0] = 2;
+            res.set([0, 0, 1152, 81 | (128 << 8), 11], RESIDENT_CLUSTER_WORDS);
+            const rf = new Float32Array(res.buffer);
+            rf.set([0, 0, 0.2, meshletWorldSize, meshletWorldSize, 0.25], RESIDENT_CLUSTER_WORDS + 12);
+            res[RESIDENT_CLUSTER_WORDS + 20] = 0;
+            res[RESIDENT_CLUSTER_WORDS + 21] = 0;
+            res[RESIDENT_CLUSTER_WORDS + 22] = 0;
+            res[RESIDENT_CLUSTER_WORDS + 23] = step >>> 0;
+            return { words, res };
+          };
+          const benchInstFloats = new Float32Array((benchMeshlets * GPU_FRAME_INSTANCE_STRIDE) / 4);
+          const benchInstWords = new Uint32Array(benchInstFloats.buffer);
+          const benchWorkWords = new Uint32Array(VIEW_GEOMETRY_CONTROL_BYTES / 4 + benchMeshlets * 2);
+          benchWorkWords.set([benchMeshlets, 0, 7], 0);
+          for (let i = 0; i < benchMeshlets; i++) {
+            const p = i % benchPages;
+            const sx = p % 4;
+            const sy = Math.floor(p / 4);
+            const sub = Math.floor(i / benchPages);
+            const tx = sx + 0.05 + ((sub % 8) / 8) * 0.7;
+            const ty = sy + 0.05 + ((Math.floor(sub / 8) % 8) / 8) * 0.7;
+            const tz = (Math.floor(sub / 64) % 4) * 0.05;
+            const base = (i * GPU_FRAME_INSTANCE_STRIDE) / 4;
+            benchInstWords[base + 1] = 0;
+            benchInstWords[base + 2] = 3;
+            benchInstFloats.set([1, 0, 0, tx, 0, 1, 0, ty, 0, 0, 1, tz], base + 16);
+            benchInstFloats.set([1, 0, 0, 1], base + GPU_FRAME_INSTANCE_OFFSETS.normalX / 4);
+            benchInstFloats.set([0, 1, 0], base + GPU_FRAME_INSTANCE_OFFSETS.normalY / 4);
+            benchInstFloats.set([0, 0, 1, 0], base + GPU_FRAME_INSTANCE_OFFSETS.normalZ / 4);
+            benchInstWords[base + GPU_FRAME_INSTANCE_OFFSETS.generation / 4] = 7;
+            benchWorkWords.set([i, 1], VIEW_GEOMETRY_CONTROL_BYTES / 4 + i * 2);
+          }
+          const benchInstBuf = make(benchInstFloats.byteLength, storage, benchInstFloats);
+          const benchWorkBuf = make(benchWorkWords.byteLength, storage, benchWorkWords);
+          const benchBankBuf = make(384 * 4, storage);
+          const benchResBuf = make(RESIDENT_CLUSTER_WORDS * 2 * 4, storage);
+          const benchBounds = new ShadowMeshletBounds(device, {
+            refs: benchWorkBuf,
+            instances: benchInstBuf,
+            resident: benchResBuf,
+            capacity: { refs: benchMeshlets }
+          });
+          await benchBounds.preparePipelines();
+          await prepareVsmGeometryProfile(graphics, publication, benchPages);
+          const benchRaster = new VsmGeometryRaster(graphics, {
+            geometry: {
+              completion: benchWorkBuf,
+              instances: benchInstBuf,
+              residentClusters: benchResBuf,
+              banks: [benchBankBuf, benchBankBuf, benchBankBuf, benchBankBuf]
+            },
+            publication,
+            constants,
+            allocation: benchAlloc,
+            bounds: benchBounds.records,
+            status,
+            workCapacity: benchMeshlets,
+            pageCapacity: benchPages,
+            maxBytes: 48 * 1024 * 1024
+          });
+          swMicroBench = [];
+          try {
+            for (const [label, triTexels] of [
+              ["subpixel_0.5px", 0.5],
+              ["micro_2px", 2.0],
+              ["small_4px", 4.0]
+            ]) {
+              const { words: gw, res: gr } = buildGridCluster((triTexels * 8) / 64);
+              device.queue.writeBuffer(benchBankBuf, 0, gw);
+              device.queue.writeBuffer(benchResBuf, 0, gr);
+              const samples = [];
+              for (let iter = 0; iter < 16; iter++) {
+                const cmd = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
+                benchBounds.encode(cmd, identity, benchAlloc);
+                // Instrument every compute and render pass inside benchRaster.encode with hardware timestamps
+                let slotIdx = 0;
+                const origCompute = cmd.gpu_encoder.beginComputePass.bind(cmd.gpu_encoder);
+                cmd.gpu_encoder.beginComputePass = (desc) => {
+                  const idx = slotIdx;
+                  slotIdx += 2;
+                  return origCompute({
+                    ...desc,
+                    timestampWrites: { querySet: benchQuery, beginningOfPassWriteIndex: idx, endOfPassWriteIndex: idx + 1 }
+                  });
+                };
+                benchRaster.encode(
+                  cmd,
+                  camera,
+                  () => {
+                    const idx = slotIdx;
+                    slotIdx += 2;
+                    return cmd.gpu_encoder.beginRenderPass({
+                      colorAttachments: [],
+                      timestampWrites: { querySet: benchQuery, beginningOfPassWriteIndex: idx, endOfPassWriteIndex: idx + 1 },
+                      depthStencilAttachment: { view: atlas.createView(), depthLoadOp: "load", depthStoreOp: "store" }
+                    });
+                  },
+                  (pass, indirect) => {
+                    pass.setPipeline(clearPipeline);
+                    pass.setBindGroup(0, clearGroup);
+                    pass.drawIndirect(indirect, benchRaster.plan.chunkCount * 48);
+                  },
+                  true,
+                  undefined,
+                  true
+                );
+                cmd.gpu_encoder.beginComputePass = origCompute;
+                cmd.gpu_encoder.resolveQuerySet(benchQuery, 0, 6, benchTsBuf, 0);
+                cmd.finish();
+                await cmd.gpuDone;
+                if (iter >= 4) {
+                  const t = new BigUint64Array(await read(benchTsBuf));
+                  const c0 = Number(t[1] - t[0]) / 1e6;
+                  const c1 = Number(t[3] - t[2]) / 1e6;
+                  const r0 = Number(t[5] - t[4]) / 1e6;
+                  samples.push({ c0, c1, r0, total: c0 + c1 + r0 });
+                }
+              }
+              const st = new Uint32Array(await read(status));
+              const med = (arr) => {
+                const s = [...arr].sort((a, b) => a - b);
+                return Number(s[Math.floor(s.length / 2)].toFixed(4));
+              };
+              swMicroBench.push({
+                label,
+                swEnabled: benchRaster.swPlan.enabled,
+                swIncidences: st[18],
+                hwIncidences: st[19],
+                computeInitMs: med(samples.map((s) => s.c0)),
+                computeStreamSwMs: med(samples.map((s) => s.c1)),
+                renderPassMs: med(samples.map((s) => s.r0)),
+                totalGpuMs: med(samples.map((s) => s.total))
+              });
+            }
+          } finally {
+            benchRaster.destroy();
+            benchBounds.destroy();
+            benchQuery.destroy();
+          }
+        }
         results.push({
           clipDistances: device.features.has("clip-distances"),
           chunkCount,
           scratchBytes,
           opaqueMaskMirrorGutterLargeTriangle: true,
+          swAtomicMaxMicroTriangles: true,
+          ...(swMicroBench ? { swMicroBench } : {}),
           residentSource: true,
           coverageGradients: true,
           sharedScratchRetirement: true,
