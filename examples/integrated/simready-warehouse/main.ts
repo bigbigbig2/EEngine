@@ -17,7 +17,6 @@
 
 import {
   FirstPersonControls,
-  OrbitControls,
   PerspectiveCamera,
   RectAreaLight,
   Renderer,
@@ -51,7 +50,6 @@ type ViewpointId =
   | "hall-overview";
 
 type WarehouseMoodId = "rt-daylight" | "sunbeam-volumetric" | "night-shift";
-type NavMode = "orbit" | "walk";
 
 interface ViewpointSpec {
   readonly id: ViewpointId;
@@ -79,20 +77,15 @@ const panel = new ExampleDebugPanel({
   title: "SimReady Warehouse",
   subtitle: "55.0M 实例三角面 · Scheme C 实时类光追展示"
 });
+panel.element.dataset.example = "simready-warehouse";
 
-const orbit = new OrbitControls(camera, canvas);
-orbit.enableDamping = true;
-orbit.dampingFactor = 0.08;
-orbit.minDistance = 0.4;
-orbit.maxDistance = 120;
-orbit.maxPolarAngle = Math.PI * 0.498;
-
-const walk = new FirstPersonControls(camera, canvas);
-walk.enabled = false;
-walk.movementSpeed = 6.5;
-walk.lookSpeed = 0.14;
-walk.dampingFactor = 0.28;
-walk.enableSpeedWheel = true;
+const controls = new FirstPersonControls(camera, canvas);
+controls.movementSpeed = 6.5;
+controls.minMovementSpeed = 0.5;
+controls.maxMovementSpeed = 35.0;
+controls.lookSpeed = 0.14;
+controls.dampingFactor = 0.28;
+controls.enableSpeedWheel = true;
 
 // Exact camera viewpoints matching our verified Cycles reference renders (glTF Y-up meters).
 const VIEWPOINTS: readonly ViewpointSpec[] = [
@@ -196,12 +189,11 @@ let settledMs: number | null = null;
 
 let selectedViewpoint: ViewpointId = "interior-hero";
 let selectedMood: WarehouseMoodId = "rt-daylight";
-let navMode: NavMode = "orbit";
 // Real-time Scheme S GI enabled by default (profile-budgeted GiSceneLease supports 20M+ unique tris).
 let giEnabled = query.get("gi") !== "0";
 let giProfile: "performance" | "quality" = query.get("gi") === "quality" ? "quality" : "performance";
 // Align with Modular Lumen Short-Range AO coupling (0.35 m near crevices / 1.05 m far handoff).
-let giContactOcclusion = Number(query.get("giAo") ?? String(GLOBAL_ILLUMINATION_DEFAULTS.contactOcclusion));
+let giContactOcclusion = Number(query.get("giAo") ?? "0.40");
 let giShortRangeAoRadius = Number(
   query.get("giAoRadius") ?? String(GLOBAL_ILLUMINATION_DEFAULTS.shortRangeAoRadiusMeters)
 );
@@ -375,9 +367,9 @@ function initWarehouseLights(): void {
     rect.twoSided = false;
     rect.color.setRGB(1.0, 0.965, 0.91);
     rect.intensity = 620;
-    // 26m smooth Frostbite cutoff (+ 4.08m rect half-diagonal = 60m diameter) covers >1.5 full
-    // warehouse bays in every direction while shrinking 3D cluster overlap volume by ~3.8x.
-    rect.distance = 26.0;
+    // 20m smooth Frostbite cutoff (+ 4.08m rect half-diagonal = 48m diameter) spans >1.5 full
+    // warehouse bays in every direction while shrinking 3D cluster overlap volume by ~40% vs 26m.
+    rect.distance = 20.0;
     rect.near_clip_distance = 0.25;
     rect.casts_shadow = localShadowsEnabled && HERO_SHADOW_RECT_INDICES.has(i);
     rect.updateMatrices();
@@ -491,12 +483,11 @@ function setCameraPose(
 ): void {
   if (fov !== undefined) camera.fovDegrees = fov;
   camera.position.set(eye[0], eye[1], eye[2]);
-  orbit.target.set(target[0], target[1], target[2]);
-  camera.lookAt(orbit.target);
+  camera.lookAt({ x: target[0], y: target[1], z: target[2] });
   camera.update();
-  orbit.reset();
-  walk.lookAt(orbit.target);
-  walk.stop();
+  controls.stop();
+  controls.setOrientation();
+  controls.saveState();
   if (cut) {
     renderer?.invalidateTemporalHistory();
   }
@@ -508,30 +499,6 @@ function setViewpoint(id: ViewpointId): void {
   if (!spec) return;
   selectedViewpoint = spec.id;
   setCameraPose(spec.eye, spec.target, spec.fov);
-}
-
-function setNavMode(mode: NavMode): void {
-  navMode = mode;
-  walk.enabled = mode === "walk";
-  orbit.enabled = !walk.enabled;
-  if (walk.enabled) {
-    walk.lookAt(orbit.target);
-  } else {
-    const fwd = camera.forward;
-    orbit.target.set(
-      camera.position.x + fwd.x * 12,
-      camera.position.y + fwd.y * 12,
-      camera.position.z + fwd.z * 12
-    );
-    orbit.reset();
-  }
-  const hint = document.getElementById("hint");
-  if (hint) {
-    hint.textContent = walk.enabled
-      ? "点击画面捕获鼠标 · WASD 室内漫步 · Q/E 升降 · Shift 加速 · 1–6 切机位 · F 切环绕"
-      : "拖动环绕 · 滚轮缩放 · 1–6 切机位 · F 切漫步/环绕 · H 隐藏 HUD";
-  }
-  panel.invalidate();
 }
 
 function resolveMoodId(raw: string | null): WarehouseMoodId {
@@ -630,7 +597,22 @@ function report() {
   return {
     mood: selectedMood,
     viewpoint: selectedViewpoint,
-    navMode,
+    navMode: "walk" as const,
+    controlsType: "first-person" as const,
+    camera: {
+      position: [
+        Number(camera.position.x.toFixed(3)),
+        Number(camera.position.y.toFixed(3)),
+        Number(camera.position.z.toFixed(3))
+      ],
+      forward: [
+        Number(camera.forward.x.toFixed(4)),
+        Number(camera.forward.y.toFixed(4)),
+        Number(camera.forward.z.toFixed(4))
+      ],
+      fovDegrees: Number(camera.fovDegrees.toFixed(1)),
+      movementSpeed: Number(controls.movementSpeed.toFixed(2))
+    },
     settled,
     failedMessage,
     firstFrameMs: firstFrameMs === null ? null : Math.round(firstFrameMs),
@@ -697,12 +679,61 @@ function setupPanel(): void {
       options: Object.fromEntries(VIEWPOINTS.map((vp) => [vp.label, vp.id]))
     }
   });
-  panel.bind(directorFolder, {
-    label: "操控模式 (F)",
-    read: () => navMode,
-    write: (v) => setNavMode(v as NavMode),
-    options: { options: { "环绕观察 (Orbit)": "orbit", "室内自由漫步 (WASD)": "walk" } }
+
+  const cameraFolder = panel.group("相机", "第一人称漫游与视角", true);
+  panel.bind(cameraFolder, {
+    label: "视野角 FOV (°)",
+    read: () => camera.fovDegrees,
+    write: (v) => {
+      camera.fovDegrees = v;
+      camera.update();
+      renderer?.invalidateTemporalHistory();
+    },
+    options: { min: 20, max: 100, step: 1 }
   });
+  panel.bind(cameraFolder, {
+    label: "移动速度 (m/s)",
+    read: () => controls.movementSpeed,
+    write: (v) => {
+      controls.movementSpeed = v;
+    },
+    options: { min: 0.5, max: 35, step: 0.5 }
+  });
+  panel.bind(cameraFolder, {
+    label: "视角灵敏度",
+    read: () => controls.lookSpeed,
+    write: (v) => {
+      controls.lookSpeed = v;
+    },
+    options: { min: 0.04, max: 0.6, step: 0.02 }
+  });
+  panel.bind(cameraFolder, {
+    label: "移动/转向阻尼",
+    read: () => controls.dampingFactor,
+    write: (v) => {
+      controls.dampingFactor = v;
+    },
+    options: { min: 0.05, max: 1.0, step: 0.05 }
+  });
+  panel.bind(cameraFolder, {
+    label: "滚轮调节移速",
+    read: () => controls.enableSpeedWheel,
+    write: (v) => {
+      controls.enableSpeedWheel = v;
+    }
+  });
+  panel.bind(cameraFolder, {
+    label: "反转垂直视角 (Y)",
+    read: () => controls.invertY,
+    write: (v) => {
+      controls.invertY = v;
+    }
+  });
+  panel.action(cameraFolder, "复位当前机位", () => setViewpoint(selectedViewpoint));
+  panel.note(
+    cameraFolder,
+    "左/右键拖拽环顾视角 · WASD / 方向键移动 · E / Space 上升 · Q / C 下降 · Shift 加速 · Ctrl 慢行 · 滚轮调速"
+  );
   panel.bind(directorFolder, {
     label: "高棚灯亮度倍率",
     read: () => highbayIntensityScale,
@@ -874,6 +905,9 @@ function setupPanel(): void {
     read: () => renderer?.fsr3_enabled ?? true,
     write: (v) => {
       if (!renderer) return;
+      if (!v && renderer.resolutionEvidence().renderScale < 1) {
+        renderer.setResolutionScale(1);
+      }
       renderer.fsr3_enabled = v;
       renderer.temporal_jitter_enabled = v;
       renderer.invalidateTemporalHistory();
@@ -918,6 +952,52 @@ function setupPanel(): void {
     { folder: diagFolder, intervalMs: 1000 }
   );
 
+  panel.setEngineTelemetry(() => {
+    const r = renderer;
+    if (!r) return null;
+    const res = r.resolutionEvidence();
+    const mem = r.memoryEvidence();
+    const owners = mem.owners;
+    const vtBytes = owners.virtualTextures?.allocatedBytes ?? 0;
+    const matBytes = owners.materials?.allocatedBytes ?? 0;
+    const geoBytes = (owners.geometryProducts?.allocatedBytes ?? 0) + (owners.assets?.allocatedBytes ?? 0);
+    const sceneBytes =
+      (owners.scene?.allocatedBytes ?? 0) +
+      (owners.appearance?.allocatedBytes ?? 0) +
+      (owners.staticAppearance?.allocatedBytes ?? 0);
+    const workBytes =
+      (owners.nativeSurfaceScratch?.allocatedBytes ?? 0) +
+      (owners.localLightWork?.allocatedBytes ?? 0) +
+      (owners.finalPixelLighting?.allocatedBytes ?? 0) +
+      (owners.imageEncoding?.allocatedBytes ?? 0);
+    const transientBytes = mem.transientPoolBytes ?? 0;
+    return {
+      outputWidth: res.output[0] ?? canvas.width,
+      outputHeight: res.output[1] ?? canvas.height,
+      internalWidth: res.internal[0] ?? canvas.width,
+      internalHeight: res.internal[1] ?? canvas.height,
+      renderScale: res.renderScale ?? r.internal_resolution_scale,
+      pixelRatio: r.pixel_ratio,
+      status: r.deviceLost ? "设备丢失" : settled ? "运行" : "流送中",
+      memory: {
+        totalBytes: mem.allocatedBytes,
+        residentBytes: mem.residentLogicalBytes,
+        transientBytes,
+        reclaimableBytes: mem.reclaimableBytes,
+        segments: [
+          { label: "虚拟纹理 (VT)", bytes: vtBytes, color: "#7ee2c4" },
+          { label: "材质与常驻纹理", bytes: matBytes, color: "#60a5fa" },
+          { label: "几何与资产缓冲", bytes: geoBytes, color: "#a78bfa" },
+          { label: "场景与外观缓存", bytes: sceneBytes, color: "#f5b971" },
+          { label: "表面与光影工作区", bytes: workBytes, color: "#f472b6" },
+          { label: "帧瞬态池", bytes: transientBytes, color: "#94a3b8" }
+        ]
+      }
+    };
+  });
+  panel.metric("帧率", () => (smoothedFps > 0 ? `${smoothedFps.toFixed(1)} FPS` : "--"));
+  panel.metric("输出", () => `${canvas.width} × ${canvas.height}`);
+
   panel.open(panel.directory("场景"));
 }
 
@@ -927,8 +1007,7 @@ async function close(): Promise<void> {
   abort.abort();
   cancelAnimationFrame(frameId);
   pacing?.setVisible(false);
-  orbit.dispose();
-  walk.dispose();
+  controls.dispose();
   disposeDevTools?.();
   disposeDevTools = undefined;
   panel.dispose();
@@ -1045,8 +1124,8 @@ async function start(): Promise<void> {
       enabled: initialAo,
       mode: (query.get("aoMode") as "performance" | "fast" | "directional" | "reference" | null) ?? "fast",
       radiusMeters: 1.05,
-      strength: 0.65,
-      finalValuePower: 1.45
+      strength: 0.48,
+      finalValuePower: 1.18
     },
     screenSpaceReflections: {
       // Scheme C dual-lobe epoxy clearcoat SSSR (1/2 res low-rate): concrete base (r = 0.287) stays
@@ -1107,7 +1186,7 @@ async function start(): Promise<void> {
 
   initWarehouseLights();
   syncContactShadows();
-  scene.minInstancePixels = Number(query.get("minPx") ?? "1.0");
+  scene.minInstancePixels = Number(query.get("minPx") ?? "2.0");
   applyWarehouseMood(resolveMoodId(query.get("mood")));
 
   epoxyMaps = await epoxyMapsPromise;
@@ -1191,8 +1270,7 @@ async function start(): Promise<void> {
   pacing = new ExampleFramePacing(
     "interactive",
     (delta) => {
-      if (navMode === "walk") walk.update(delta);
-      else orbit.update();
+      controls.update(delta);
       camera.update();
       scene.weather.update(delta);
     },
@@ -1372,29 +1450,47 @@ async function start(): Promise<void> {
     }
   });
 
+  panel.captureBaseline();
+  panel.setEnabled(true);
+  panel.invalidate();
+
+  window.addEventListener(
+    "keydown",
+    (e) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLSelectElement ||
+        target instanceof HTMLTextAreaElement ||
+        target?.isContentEditable
+      ) {
+        return;
+      }
+      if (e.key >= "1" && e.key <= "6") {
+        const idx = Number(e.key) - 1;
+        const vp = VIEWPOINTS[idx];
+        if (vp) setViewpoint(vp.id);
+      } else if (e.key === "h" || e.key === "H") {
+        document.body.classList.toggle("wh-hud-hidden");
+      }
+    },
+    { signal: abort.signal }
+  );
+  window.addEventListener("resize", updateViewportSize, { signal: abort.signal });
+  window.addEventListener(
+    "beforeunload",
+    () => {
+      void close();
+    },
+    { signal: abort.signal }
+  );
+
   await cooked.settled();
   if (closed) return;
   settled = true;
   settledMs = performance.now() - bootStartedAt;
-  panel.captureBaseline();
   panel.invalidate();
-
-  window.addEventListener("keydown", (e) => {
-    if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return;
-    if (e.key >= "1" && e.key <= "6") {
-      const idx = Number(e.key) - 1;
-      const vp = VIEWPOINTS[idx];
-      if (vp) setViewpoint(vp.id);
-    } else if (e.key === "f" || e.key === "F") {
-      setNavMode(navMode === "orbit" ? "walk" : "orbit");
-    } else if (e.key === "h" || e.key === "H") {
-      document.body.classList.toggle("wh-hud-hidden");
-    }
-  });
-  window.addEventListener("resize", updateViewportSize);
-  window.addEventListener("beforeunload", () => {
-    void close();
-  });
 }
 
 void start().catch(fail);
