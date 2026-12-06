@@ -61,12 +61,11 @@ struct TraversalTasks {
 
 var<workgroup> node_prefix: array<vec2u, 64>;
 var<workgroup> node_base: vec2u;
-var<workgroup> keep: array<u32, 1024>;
-var<workgroup> rank: array<u32, 1024>;
 var<workgroup> local_count: atomic<u32>;
 var<workgroup> append_base: u32;
 var<workgroup> rejected_mask: array<atomic<u32>, 32>;
 var<workgroup> fail_open_group: array<u32, 8>;
+var<workgroup> group_recovered_mask: atomic<u32>;
 var<workgroup> task_valid: u32;
 
 fn selection_frontier_node(node: u32) -> bool {
@@ -81,14 +80,23 @@ fn selection_wind_pad(flags: u32) -> f32 {
   return max(bitcast<f32>(selection.tasks.y), 0.0);
 }
 
-fn selection_bounds_visible(low: vec3f, high: vec3f, transform: mat4x4f, wind_pad: f32, static_only: bool) -> bool {
+fn selection_bounds_visible_precomputed(
+  low: vec3f,
+  high: vec3f,
+  transform: mat4x4f,
+  abs_t0: vec3f,
+  abs_t1: vec3f,
+  abs_t2: vec3f,
+  abs_t3: vec3f,
+  wind_pad: f32,
+  static_only: bool
+) -> bool {
   let center = (low + high) * 0.5;
   let extent = (high - low) * 0.5;
   let world = (transform * vec4f(center, 1.0)).xyz;
-  let absolute = abs(transform[0].xyz) * abs(center.x) + abs(transform[1].xyz) * abs(center.y) +
-    abs(transform[2].xyz) * abs(center.z) + abs(transform[3].xyz);
-  let radius = abs(transform[0].xyz) * extent.x + abs(transform[1].xyz) * extent.y +
-    abs(transform[2].xyz) * extent.z + absolute * 0.0000019073486328125 + vec3f(wind_pad);
+  let absolute = abs_t0 * abs(center.x) + abs_t1 * abs(center.y) + abs_t2 * abs(center.z) + abs_t3;
+  let radius = abs_t0 * extent.x + abs_t1 * extent.y + abs_t2 * extent.z +
+    absolute * 0.0000019073486328125 + vec3f(wind_pad);
   if (view.orthographic.w != 0.0 && !hierarchy_shadow_requested_layer(EEngineWorldSphere(world, length(radius)), static_only)) {
     return false;
   }
@@ -98,6 +106,13 @@ fn selection_bounds_visible(low: vec3f, high: vec3f, transform: mat4x4f, wind_pa
     if dot(plane.xyz, world) + plane.w + dot(abs(plane.xyz), radius) < -guard { return false; }
   }
   return true;
+}
+fn selection_bounds_visible(low: vec3f, high: vec3f, transform: mat4x4f, wind_pad: f32, static_only: bool) -> bool {
+  return selection_bounds_visible_precomputed(
+    low, high, transform,
+    abs(transform[0].xyz), abs(transform[1].xyz), abs(transform[2].xyz), abs(transform[3].xyz),
+    wind_pad, static_only
+  );
 }
 fn selection_cone_occluded(low: vec3f, high: vec3f, cone: u32, eye_obj: vec3f) -> bool {
   let unpacked = unpack4x8snorm(cone);
@@ -109,33 +124,44 @@ fn selection_cone_occluded(low: vec3f, high: vec3f, cone: u32, eye_obj: vec3f) -
   let guard = (dist + radius + length(eye_obj)) * 1e-4;
   return dot(to_center, unpacked.xyz) >= unpacked.w * dist + radius + guard;
 }
-fn selection_occluded(low: vec3f, high: vec3f, instance: EEngineFrameInstanceRecord) -> bool {
-  if (selection_wind_pad(instance.source.flags) > 0.0) { return false; }
-  if selection.batch.w == 0u && !eengine_instance_motion_valid(instance.source) { return false; }
+fn selection_hzb_clip_matrix(instance: EEngineFrameInstanceRecord, transform: mat4x4f) -> mat4x4f {
+  if selection.batch.w != 0u {
+    return instance.object_to_clip;
+  }
+  var prev_model = transform;
+  if !eengine_instance_motion_identity(instance.source) {
+    prev_model = eengine_instance_previous_from_current(instance.source) * transform;
+  }
+  return selection.previous_world_to_clip * prev_model;
+}
+fn selection_occluded_clip(low: vec3f, high: vec3f, clip_mat: mat4x4f) -> bool {
+  let d = high - low;
+  let dx = clip_mat[0] * d.x;
+  let dy = clip_mat[1] * d.y;
+  let dz = clip_mat[2] * d.z;
+  let c000 = clip_mat * vec4f(low, 1.0);
   var uv_min = vec2f(1.0);
   var uv_max = vec2f(0.0);
   var nearest = 0.0;
-  var previous_model = mat4x4f();
-  if selection.batch.w == 0u {
-    previous_model = eengine_instance_previous_from_current(instance.source) *
-      eengine_instance_current_object_to_world(instance.source);
-  }
-  for (var corner = 0u; corner < 8u; corner++) {
-    let local = vec4f(select(low.x, high.x, (corner & 1u) != 0u),
-      select(low.y, high.y, (corner & 2u) != 0u), select(low.z, high.z, (corner & 4u) != 0u), 1.0);
-    var clip: vec4f;
-    if selection.batch.w == 0u {
-      clip = selection.previous_world_to_clip * (previous_model * local);
-    } else {
-      clip = instance.object_to_clip * local;
-    }
-    if any(abs(clip) >= vec4f(3.402823466e38)) || any(clip != clip) || clip.w <= 1e-6 || clip.z > clip.w || clip.z < 0.0 {
+  for (var zi = 0u; zi < 2u; zi++) {
+    let base = select(c000, c000 + dz, zi != 0u);
+    let c0 = base;
+    let c1 = base + dx;
+    let c2 = base + dy;
+    let c3 = c1 + dy;
+    if any(abs(c0) >= vec4f(3.402823466e38)) || any(c0 != c0) || c0.w <= 1e-6 || c0.z > c0.w || c0.z < 0.0 ||
+       any(abs(c1) >= vec4f(3.402823466e38)) || any(c1 != c1) || c1.w <= 1e-6 || c1.z > c1.w || c1.z < 0.0 ||
+       any(abs(c2) >= vec4f(3.402823466e38)) || any(c2 != c2) || c2.w <= 1e-6 || c2.z > c2.w || c2.z < 0.0 ||
+       any(abs(c3) >= vec4f(3.402823466e38)) || any(c3 != c3) || c3.w <= 1e-6 || c3.z > c3.w || c3.z < 0.0 {
       return false;
     }
-    let ndc = clip.xyz / clip.w;
-    let uv = ndc.xy * vec2f(0.5, -0.5) + vec2f(0.5);
-    uv_min = min(uv_min, uv); uv_max = max(uv_max, uv);
-    nearest = max(nearest, ndc.z);
+    let iw0 = 1.0 / c0.w; let uv0 = c0.xy * iw0 * vec2f(0.5, -0.5) + vec2f(0.5);
+    let iw1 = 1.0 / c1.w; let uv1 = c1.xy * iw1 * vec2f(0.5, -0.5) + vec2f(0.5);
+    let iw2 = 1.0 / c2.w; let uv2 = c2.xy * iw2 * vec2f(0.5, -0.5) + vec2f(0.5);
+    let iw3 = 1.0 / c3.w; let uv3 = c3.xy * iw3 * vec2f(0.5, -0.5) + vec2f(0.5);
+    uv_min = min(uv_min, min(min(uv0, uv1), min(uv2, uv3)));
+    uv_max = max(uv_max, max(max(uv0, uv1), max(uv2, uv3)));
+    nearest = max(nearest, max(max(c0.z * iw0, c1.z * iw1), max(c2.z * iw2, c3.z * iw3)));
   }
   // Bounds outside the viewport cannot borrow clamped edge occlusion.
   if any(uv_min < vec2f(0.0)) || any(uv_max > vec2f(1.0)) { return false; }
@@ -144,11 +170,14 @@ fn selection_occluded(low: vec3f, high: vec3f, instance: EEngineFrameInstanceRec
 fn selection_group_word(asset: EEngineGeometryProductResolvedAssetV1, global_group: u32) -> u32 {
   return asset.group_word_offset + (global_group - metadata[asset.asset_word_offset + 22u]) * 24u;
 }
-fn selection_group_error(asset: EEngineGeometryProductResolvedAssetV1, global_group: u32, transform: mat4x4f) -> f32 {
+fn selection_group_error_scaled(asset: EEngineGeometryProductResolvedAssetV1, global_group: u32, transform: mat4x4f, scale: f32) -> f32 {
   let at = selection_group_word(asset, global_group) + 4u;
   let sphere = bitcast<vec4f>(vec4u(metadata[at + 8u], metadata[at + 9u], metadata[at + 10u], metadata[at + 11u]));
   return hierarchy_projected_error_pixels(bitcast<f32>(metadata[at + 7u]),
-    hierarchy_transform_sphere(sphere, transform), hierarchy_conservative_scale(transform), &view);
+    hierarchy_transform_sphere(sphere, transform), scale, &view);
+}
+fn selection_group_error(asset: EEngineGeometryProductResolvedAssetV1, global_group: u32, transform: mat4x4f) -> f32 {
+  return selection_group_error_scaled(asset, global_group, transform, hierarchy_conservative_scale(transform));
 }
 fn selection_demand(asset: EEngineGeometryProductResolvedAssetV1, page: u32, usage: bool, error_pixels: f32) {
   let priority = eengine_geometry_demand_priority(error_pixels, view.sse.x, view.limits.z);
@@ -255,7 +284,10 @@ fn select_nodes(@builtin(workgroup_id) workgroup: vec3u, @builtin(num_workgroups
       (((instance.source.flags & 64u) != 0u) || hierarchy_projected_error_pixels(node.max_parent_error, hierarchy_transform_sphere(node.bounds_sphere, transform),
         hierarchy_conservative_scale(transform), &view) > effective_sse) {
       var visible = true;
-      if (selection.batch.w != 0u || selection.reject.w != 0u) && selection_occluded(node.bounds_min, node.bounds_max, instance) {
+      if (selection.batch.w != 0u || selection.reject.w != 0u) &&
+        selection_wind_pad(instance.source.flags) <= 0.0 &&
+        (selection.batch.w != 0u || eengine_instance_motion_valid(instance.source)) &&
+        selection_occluded_clip(node.bounds_min, node.bounds_max, selection_hzb_clip_matrix(instance, transform)) {
         if selection.batch.w != 0u { visible = false; }
         else { visible = !selection_reject(seed.x, seed.y, seed.z, vec4u(0xffffffffu), 0u); }
       }
@@ -346,6 +378,7 @@ fn select_groups(@builtin(workgroup_id) workgroup: vec3u, @builtin(num_workgroup
   if lane == 0u {
     task_valid = select(0u, 1u, tile * 8u < group_count);
     atomicStore(&local_count, 0u);
+    atomicStore(&group_recovered_mask, 0u);
   }
   if lane < 32u { atomicStore(&rejected_mask[lane], 0u); }
   workgroupBarrier();
@@ -396,23 +429,50 @@ fn select_groups(@builtin(workgroup_id) workgroup: vec3u, @builtin(num_workgroup
     ) / det;
   }
   let cluster_count = select(0u, min(count, 128u), group_live && group_valid);
+  let abs_t0 = abs(transform[0].xyz);
+  let abs_t1 = abs(transform[1].xyz);
+  let abs_t2 = abs(transform[2].xyz);
+  let abs_t3 = abs(transform[3].xyz);
+  let transform_scale = hierarchy_conservative_scale(transform);
+  let table_group_base = metadata[metadata[4u] + asset.product_table_slot * 16u + 8u];
+  let hzb_enabled = (selection.batch.w != 0u || selection.reject.w != 0u) &&
+    selection_wind_pad(instance.source.flags) <= 0.0 &&
+    (selection.batch.w != 0u || eengine_instance_motion_valid(instance.source));
+  var hzb_clip_mat = mat4x4f();
+  if hzb_enabled && cluster_count > 0u {
+    hzb_clip_mat = selection_hzb_clip_matrix(instance, transform);
+  }
   let mask_base = group_lane * 4u;
-  let cluster_base = group_lane * 128u;
+  var lane_keep_mask = 0u;
+  var lane_verts = 0u;
+  var lane_rej_mask = 0u;
+  var lane_rej_verts = 0u;
   for (var local = cluster_lane; local < cluster_count; local += 8u) {
+    let step = local >> 3u;
     var selected = group_live && group_valid && local < count;
     var vertices = 0u;
+    var rejected_here = false;
     if selected && seed.w != 0u {
       selected = (atomicLoad(&rejected[seed.w + 3u + local / 32u]) & (1u << (local & 31u))) != 0u;
     }
     if selected {
-      let cluster = resident_cluster_read(&resident_heap, first + local);
-      if cluster.generation != location.descriptor_generation || cluster.cluster != first_cluster + local {
+      let c_at = (first + local) * RESIDENT_CLUSTER_WORDS;
+      let c_gen = resident_heap[c_at + 10u];
+      let c_id = resident_heap[c_at + 8u];
+      if c_gen != location.descriptor_generation || c_id != first_cluster + local {
         atomicOr(&output.control.status, 4u); selected = false;
       } else {
-        vertices = cluster.counts & 255u;
-        selected = selection_bounds_visible(cluster.bounds_min, cluster.bounds_max, transform, group_wind_pad, group_static_only);
-        if selected && cone_enabled && cluster.cone != 0u {
-          selected = !selection_cone_occluded(cluster.bounds_min, cluster.bounds_max, cluster.cone, eye_obj);
+        let c_min = bitcast<vec3f>(vec3u(resident_heap[c_at + 12u], resident_heap[c_at + 13u], resident_heap[c_at + 14u]));
+        let c_max = bitcast<vec3f>(vec3u(resident_heap[c_at + 15u], resident_heap[c_at + 16u], resident_heap[c_at + 17u]));
+        selected = selection_bounds_visible_precomputed(
+          c_min, c_max, transform,
+          abs_t0, abs_t1, abs_t2, abs_t3, group_wind_pad, group_static_only
+        );
+        if selected && cone_enabled {
+          let c_cone = resident_heap[c_at + 18u];
+          if c_cone != 0u {
+            selected = !selection_cone_occluded(c_min, c_max, c_cone, eye_obj);
+          }
         }
         if selected {
           let header = location.byte_offset + group.offset_in_page + 64u + local * 56u; // V5 meshlet header (GEOMETRY_V5_MESHLET_HEADER_BYTES)
@@ -423,21 +483,33 @@ fn select_groups(@builtin(workgroup_id) workgroup: vec3u, @builtin(num_workgroup
             else {
               let fine_location = eengine_geometry_product_lookup_page_heap_v1(&metadata, asset, fine.page_id);
               if fine_location.valid && (fine.flags & EENGINE_VIRTUAL_GROUP_EFFECTIVE) != 0u {
-                let table = metadata[4u] + asset.product_table_slot * 16u;
-                selected = (instance.source.flags & 64u) == 0u && selection_group_error(asset, metadata[table + 8u] + fine_local, transform) <= effective_group_sse;
+                selected = (instance.source.flags & 64u) == 0u &&
+                  selection_group_error_scaled(asset, table_group_base + fine_local, transform, transform_scale) <= effective_group_sse;
               }
             }
           }
         }
         if selected && selection.batch.w != 0u { atomicAdd(&output.control.current_cluster_tests, 1u); }
-        if selected && (selection.batch.w != 0u || selection.reject.w != 0u) &&
-          selection_occluded(cluster.bounds_min, cluster.bounds_max, instance) {
-          if selection.batch.w == 0u { atomicOr(&rejected_mask[mask_base + local / 32u], 1u << (local & 31u)); }
-          selected = false;
+        if selected {
+          vertices = resident_heap[c_at + 3u] & 255u;
+          if hzb_enabled &&
+            selection_occluded_clip(c_min, c_max, hzb_clip_mat) {
+            if selection.batch.w == 0u {
+              atomicOr(&rejected_mask[mask_base + local / 32u], 1u << (local & 31u));
+              rejected_here = true;
+            }
+            selected = false;
+          }
         }
       }
     }
-    keep[cluster_base + local] = select(0u, 1u, selected) | (vertices << 1u);
+    if selected {
+      lane_keep_mask |= 1u << step;
+      lane_verts += vertices;
+    } else if rejected_here {
+      lane_rej_mask |= 1u << step;
+      lane_rej_verts += vertices;
+    }
   }
   workgroupBarrier();
   if cluster_lane == 0u {
@@ -453,40 +525,45 @@ fn select_groups(@builtin(workgroup_id) workgroup: vec3u, @builtin(num_workgroup
     }
   }
   workgroupBarrier();
-  for (var local = cluster_lane; local < cluster_count; local += 8u) {
-    let slot = cluster_base + local;
-    if fail_open_group[group_lane] != 0u && (atomicLoad(&rejected_mask[mask_base + local / 32u]) & (1u << (local & 31u))) != 0u {
-      keep[slot] |= 1u;
-    }
-    // Low11 bits count refs (at most1024); high bits sum descriptor vertices
-    // (at most131072). One shared reserve supplies both facts without a scan.
-    if (keep[slot] & 1u) != 0u {
-      rank[slot] = atomicAdd(&local_count, 1u | ((keep[slot] >> 1u) << 11u)) & 2047u;
+  if fail_open_group[group_lane] != 0u {
+    lane_keep_mask |= lane_rej_mask;
+    lane_verts += lane_rej_verts;
+  }
+  // Low 11 bits count refs (at most 1024); high bits sum descriptor vertices
+  // (at most 131072). One atomic per lane reserves a contiguous output range.
+  let lane_refs = countOneBits(lane_keep_mask);
+  var lane_rank = 0u;
+  if lane_refs != 0u {
+    lane_rank = atomicAdd(&local_count, lane_refs | (lane_verts << 11u)) & 2047u;
+    if selection.batch.w != 0u && group_live {
+      atomicOr(&group_recovered_mask, 1u << group_lane);
     }
   }
   workgroupBarrier();
-  if selection.batch.w != 0u && group_live && cluster_lane == 0u {
-    for (var local = 0u; local < cluster_count; local++) {
-      if (keep[cluster_base + local] & 1u) != 0u {
-        atomicAdd(&output.control.recovered_nodes, 1u);
-        break;
-      }
-    }
-  }
   if lane == 0u {
     let packed_count = atomicLoad(&local_count);
     let total = packed_count & 2047u;
     ${viewGeometryWideCounterAdd("output", "selected_vertices", "packed_count >> 11u")}
     append_base = atomicAdd(&output.control.count, total);
     atomicAdd(&output.control.selected_clusters, total);
+    if selection.batch.w != 0u {
+      let rec = countOneBits(atomicLoad(&group_recovered_mask));
+      if rec != 0u {
+        atomicAdd(&output.control.recovered_nodes, rec);
+      }
+    }
   }
   workgroupBarrier();
   let base = workgroupUniformLoad(&append_base);
-  for (var local = cluster_lane; local < cluster_count; local += 8u) {
-    let slot = cluster_base + local;
-    if (keep[slot] & 1u) != 0u && base + rank[slot] < selection.batch.z {
-      output.refs[base + rank[slot]] = ViewClusterRef(seed.x, first + local);
+  var out_idx = base + lane_rank;
+  var out_mask = lane_keep_mask;
+  while out_mask != 0u {
+    let step = countTrailingZeros(out_mask);
+    out_mask &= out_mask - 1u;
+    if out_idx < selection.batch.z {
+      output.refs[out_idx] = ViewClusterRef(seed.x, first + step * 8u + cluster_lane);
     }
+    out_idx += 1u;
   }
 }
 `;

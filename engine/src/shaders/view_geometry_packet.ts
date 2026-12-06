@@ -3,6 +3,7 @@ import { GPU_FRAME_INSTANCE_WGSL } from "../gpu/GpuFrameInstanceAbi.js";
 import { VIEW_GEOMETRY_WGSL, viewGeometryWideCounterAdd } from "../gpu/ViewGeometryAbi.js";
 import { RESIDENT_GEOMETRY_WGSL, residentGeometryBanks } from "./resident_geometry.js";
 import { NATIVE_RASTER_DIRECTORY_WGSL } from "../gpu/GpuNativeMaterialPublication.js";
+import { GEOMETRY_LAYOUT_V5 as L } from "../assets/GeometryLayoutV5.generated.js";
 
 /** Resident indexed pulling: compact triangle indices and exact primitive IDs.
  * No clip/owner output or per-triangle geometric culling. Native clipping and
@@ -52,6 +53,8 @@ var<workgroup> wg_triangles: u32;
 var<workgroup> wg_vertices: u32;
 var<workgroup> wg_alias_count: u32;
 var<workgroup> wg_flags: u32;
+var<workgroup> wg_pos_z_base: u32;
+var<workgroup> wg_pos_high_base: u32;
 
 fn packet_bin_for_slot(slot: u32) -> u32 {
   let gen = instances[slot].generation;
@@ -67,16 +70,16 @@ fn packet_bin(cluster_ref: ViewClusterRef) -> u32 {
 fn packet_alias_vertex(cluster: ResidentCluster, alias_index: u32) -> u32 {
   ${provoking ? "return resident_heap[cluster.topology + 2u + alias_index];" : "return alias_index;"}
 }
-fn packet_alias_triangle(cluster: ResidentCluster, primitive: u32) -> vec3u {
-  ${provoking ? `let alias_count = resident_heap[cluster.topology];
-  let index_base = cluster.topology + 2u + alias_count;
+fn packet_alias_triangle(cluster: ResidentCluster, alias_count: u32, primitive: u32) -> vec3u {
+  ${provoking ? `let index_base = cluster.topology + 2u + alias_count;
   let corner = primitive * 3u;
-  let a = resident_heap[index_base + corner / 2u];
-  let b = resident_heap[index_base + (corner + 1u) / 2u];
-  let c = resident_heap[index_base + (corner + 2u) / 2u];
-  return vec3u((a >> ((corner & 1u) * 16u)) & 65535u,
-    (b >> (((corner + 1u) & 1u) * 16u)) & 65535u,
-    (c >> (((corner + 2u) & 1u) * 16u)) & 65535u);` : "return resident_triangle(cluster, primitive);"}
+  let w = index_base + (corner >> 1u);
+  let w0 = resident_heap[w];
+  let w1 = resident_heap[w + 1u];
+  if (corner & 1u) == 0u {
+    return vec3u(w0 & 65535u, w0 >> 16u, w1 & 65535u);
+  }
+  return vec3u(w0 >> 16u, w1 & 65535u, w1 >> 16u);` : "return resident_triangle(cluster, primitive);"}
 }
 // Pre-projected vertex record in wg_clip[v]:
 //  - Non-finite vertex: w >= 3.402823466e38 (keeps triangle conservatively)
@@ -256,10 +259,17 @@ fn emit_indexed_packet(@builtin(workgroup_id) group: vec3u,
         atomicOr(&control[0], 1u);
         task_valid = 0u;
       } else {
-        let cluster = resident_cluster_read(&resident_heap, cluster_ref.descriptor_slot);
-        let triangles = min((cluster.counts >> 8u) & 255u, 128u);
-        let vertices = cluster.counts & 255u;
-        let alias_count = ${provoking ? "resident_heap[cluster.topology]" : "vertices"};
+        let c_at = cluster_ref.descriptor_slot * RESIDENT_CLUSTER_WORDS;
+        let c_bank = resident_heap[c_at];
+        let c_vertex_byte = resident_heap[c_at + 1u];
+        let c_triangle_byte = resident_heap[c_at + 2u];
+        let c_counts = resident_heap[c_at + 3u];
+        let c_format = resident_heap[c_at + 4u];
+        let c_flags = resident_heap[c_at + 11u];
+        let triangles = min((c_counts >> 8u) & 255u, 128u);
+        let vertices = c_counts & 255u;
+        let c_topology = ${provoking ? "resident_heap[c_at + 19u]" : "0u"};
+        let alias_count = ${provoking ? "resident_heap[c_topology]" : "vertices"};
         let vp_packed = settings.payload.z;
         let vp_w = f32(vp_packed & 0xffffu);
         let vp_h = f32(vp_packed >> 16u);
@@ -268,7 +278,13 @@ fn emit_indexed_packet(@builtin(workgroup_id) group: vec3u,
           (inst_flags & ${GPU_INSTANCE_FLAGS.WindAnimated}u) == 0u;
         let mirror = instances[slot].normal_x.w < 0.0;
         let double_sided = (bin & 1u) != 0u;
-        wg_cluster = cluster;
+        wg_cluster.bank = c_bank;
+        wg_cluster.vertex_byte = c_vertex_byte;
+        wg_cluster.triangle_byte = c_triangle_byte;
+        wg_cluster.counts = c_counts;
+        wg_cluster.format = c_format;
+        wg_cluster.flags = c_flags;
+        wg_cluster.topology = c_topology;
         wg_bin = bin;
         wg_triangles = triangles;
         wg_vertices = vertices;
@@ -277,7 +293,29 @@ fn emit_indexed_packet(@builtin(workgroup_id) group: vec3u,
         if triangles == 0u {
           task_valid = 0u;
         } else if micro_cull {
-          wg_clip_mat = instances[slot].object_to_clip;
+          wg_cluster.position_origin = bitcast<vec3i>(vec3u(
+            resident_heap[c_at + 20u],
+            resident_heap[c_at + 21u],
+            resident_heap[c_at + 22u]
+          ));
+          let c_step = bitcast<i32>(resident_heap[c_at + 23u]);
+          let raw_clip = instances[slot].object_to_clip;
+          let pos_scale = exp2(f32(c_step));
+          wg_clip_mat = mat4x4f(
+            raw_clip[0] * pos_scale,
+            raw_clip[1] * pos_scale,
+            raw_clip[2] * pos_scale,
+            raw_clip[3]
+          );
+          let z_off = ${L.vertex.optionalStreamBegin}u + ${L.vertex.optionalStreamWidth}u * countOneBits(c_format & 60u);
+          wg_pos_z_base = c_vertex_byte + z_off * vertices;
+          if (c_flags & ${L.meshletFlags.widePosition}u) != 0u {
+            let tse = (c_format >> 6u) & 3u;
+            let stride = z_off + ${L.vertex.positionZWidth}u + select(0u, 2u, tse == 2u);
+            wg_pos_high_base = c_vertex_byte + vertices * stride + select(0u, (vertices + 7u) / 8u, tse == 1u);
+          } else {
+            wg_pos_high_base = 0u;
+          }
           atomicStore(&wg_survive, 0u);
           task_valid = 2u;
         } else {
@@ -307,7 +345,7 @@ fn emit_indexed_packet(@builtin(workgroup_id) group: vec3u,
     let base = triangle_base;
     let limit = write_limit;
     if lane < triangles {
-      let aliases = packet_alias_triangle(cluster, lane);
+      let aliases = packet_alias_triangle(cluster, alias_count, lane);
       let v0 = packet_alias_vertex(cluster, aliases.x);
       let v1 = packet_alias_vertex(cluster, aliases.y);
       let v2 = packet_alias_vertex(cluster, aliases.z);
@@ -325,7 +363,7 @@ fn emit_indexed_packet(@builtin(workgroup_id) group: vec3u,
     }
     let p1 = lane + 64u;
     if p1 < triangles {
-      let aliases = packet_alias_triangle(cluster, p1);
+      let aliases = packet_alias_triangle(cluster, alias_count, p1);
       let v0 = packet_alias_vertex(cluster, aliases.x);
       let v1 = packet_alias_vertex(cluster, aliases.y);
       let v2 = packet_alias_vertex(cluster, aliases.z);
@@ -350,8 +388,25 @@ fn emit_indexed_packet(@builtin(workgroup_id) group: vec3u,
   let vp_h = f32(vp_packed >> 16u);
   let half_vp = vec2f(vp_w, vp_h) * 0.5;
   let scale_vp = vec2f(half_vp.x, -half_vp.y);
+  resident_v5_bank = cluster.bank;
+  let xy_base = cluster.vertex_byte + ${L.vertex.positionXyOffset}u * vertices;
+  let z_base = wg_pos_z_base;
+  let high_base = wg_pos_high_base;
+  let is_wide = (cluster.flags & ${L.meshletFlags.widePosition}u) != 0u;
   for (var v = lane; v < safe_vertices; v += 64u) {
-    let c = clip_mat * vec4f(resident_position(cluster, v), 1.0);
+    let xy_word = geometry_v5_u32(xy_base + v * 4u);
+    var offset = vec3u(
+      xy_word & 0xffffu,
+      xy_word >> 16u,
+      geometry_v5_u16(z_base + v * 2u)
+    );
+    if is_wide {
+      let high = high_base + v * ${L.vertex.positionHighWidth}u;
+      let high_xy = geometry_v5_u32(high);
+      offset |= vec3u(high_xy & 0xffffu, high_xy >> 16u, geometry_v5_u16(high + 4u)) << vec3u(16u);
+    }
+    let q = vec3f(cluster.position_origin + bitcast<vec3i>(offset));
+    let c = clip_mat[0] * q.x + clip_mat[1] * q.y + clip_mat[2] * q.z + clip_mat[3];
     if !all(abs(c) < vec4f(3.402823466e38)) {
       wg_clip[v] = vec4f(0.0, 0.0, 0.0, 3.402823466e38);
     } else if c.w > 1e-6 {
@@ -368,7 +423,7 @@ fn emit_indexed_packet(@builtin(workgroup_id) group: vec3u,
   var keep1 = false;
   var out1 = vec3u(0u);
   if lane < triangles {
-    let aliases = packet_alias_triangle(cluster, lane);
+    let aliases = packet_alias_triangle(cluster, alias_count, lane);
     let v0 = packet_alias_vertex(cluster, aliases.x);
     let v1 = packet_alias_vertex(cluster, aliases.y);
     let v2 = packet_alias_vertex(cluster, aliases.z);
@@ -386,7 +441,7 @@ fn emit_indexed_packet(@builtin(workgroup_id) group: vec3u,
   }
   let p1 = lane + 64u;
   if p1 < triangles {
-    let aliases = packet_alias_triangle(cluster, p1);
+    let aliases = packet_alias_triangle(cluster, alias_count, p1);
     let v0 = packet_alias_vertex(cluster, aliases.x);
     let v1 = packet_alias_vertex(cluster, aliases.y);
     let v2 = packet_alias_vertex(cluster, aliases.z);

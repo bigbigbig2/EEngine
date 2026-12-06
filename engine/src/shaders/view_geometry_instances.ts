@@ -37,11 +37,17 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups) grid:
   let y = cross(model[2].xyz, model[0].xyz);
   let z = cross(model[0].xyz, model[1].xyz);
   let determinant = dot(model[0].xyz, x);
-  let motion = eengine_instance_previous_from_current(instance);
-  let motion_x = cross(motion[1].xyz, motion[2].xyz);
-  let motion_y = cross(motion[2].xyz, motion[0].xyz);
-  let motion_z = cross(motion[0].xyz, motion[1].xyz);
-  let motion_determinant = dot(motion[0].xyz, motion_x);
+  var motion_x = vec3f(1.0, 0.0, 0.0);
+  var motion_y = vec3f(0.0, 1.0, 0.0);
+  var motion_z = vec3f(0.0, 0.0, 1.0);
+  var motion_determinant = 1.0;
+  if !eengine_instance_motion_identity(instance) {
+    let motion = eengine_instance_previous_from_current(instance);
+    motion_x = cross(motion[1].xyz, motion[2].xyz);
+    motion_y = cross(motion[2].xyz, motion[0].xyz);
+    motion_z = cross(motion[0].xyz, motion[1].xyz);
+    motion_determinant = dot(motion[0].xyz, motion_x);
+  }
   records[slot] = EEngineFrameInstanceRecord(
     instance,
     camera.view_projection_matrix * model,

@@ -48,7 +48,23 @@ fn resident_v5_format(cluster: ResidentCluster) -> GeometryV5Format {
 }
 fn resident_position(cluster: ResidentCluster, vertex: u32) -> vec3f {
   resident_v5_bank = cluster.bank;
-  return frame_vertex_position_v5(cluster.vertex_byte, resident_v5_meshlet(cluster), resident_v5_format(cluster), vertex);
+  let n = cluster.counts & 255u;
+  let z_off = ${L.vertex.optionalStreamBegin}u + ${L.vertex.optionalStreamWidth}u * countOneBits(cluster.format & 60u);
+  let xy = cluster.vertex_byte + ${L.vertex.positionXyOffset}u * n + vertex * 4u;
+  let xy_word = geometry_v5_u32(xy);
+  var offset = vec3u(
+    xy_word & 0xffffu,
+    xy_word >> 16u,
+    geometry_v5_u16(cluster.vertex_byte + z_off * n + vertex * 2u)
+  );
+  if (cluster.flags & ${L.meshletFlags.widePosition}u) != 0u {
+    let tse = (cluster.format >> 6u) & 3u;
+    let stride = z_off + ${L.vertex.positionZWidth}u + select(0u, 2u, tse == 2u);
+    let high = cluster.vertex_byte + n * stride + select(0u, (n + 7u) / 8u, tse == 1u) + vertex * ${L.vertex.positionHighWidth}u;
+    let high_xy = geometry_v5_u32(high);
+    offset |= vec3u(high_xy & 0xffffu, high_xy >> 16u, geometry_v5_u16(high + 4u)) << vec3u(16u);
+  }
+  return vec3f(cluster.position_origin + bitcast<vec3i>(offset)) * exp2(f32(cluster.position_step));
 }
 fn resident_triangle(cluster: ResidentCluster, primitive: u32) -> vec3u {
   let at = cluster.triangle_byte + primitive * 3u;

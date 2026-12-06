@@ -173,6 +173,12 @@ fn eengine_instance_motion_valid(instance: EEngineInstanceRecord) -> bool {
   return (instance.motion_flags & ${GPU_INSTANCE_FLAGS.MotionInvalid}u) == 0u;
 }
 
+fn eengine_instance_motion_identity(instance: EEngineInstanceRecord) -> bool {
+  return all(instance.previous_from_current_affine_0 == vec4f(1.0, 0.0, 0.0, 0.0)) &&
+    all(instance.previous_from_current_affine_1 == vec4f(0.0, 1.0, 0.0, 0.0)) &&
+    all(instance.previous_from_current_affine_2 == vec4f(0.0, 0.0, 1.0, 0.0));
+}
+
 fn eengine_instance_virtual_geometry(instance: EEngineInstanceRecord) -> bool {
   return (instance.flags & ${GPU_INSTANCE_FLAGS.VirtualGeometry}u) != 0u;
 }
