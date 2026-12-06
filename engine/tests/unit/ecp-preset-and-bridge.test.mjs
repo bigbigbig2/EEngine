@@ -210,6 +210,41 @@ test("EngineAgentBridge supports camera, scene, lights, materials, and checkpoin
   assert.ok(Math.abs(mat.roughness_factor - 0.7) < 1e-5);
   const camRestored = await bridge.invoke("camera", "get", {});
   assert.equal(camRestored.fovDegrees, 50);
+
+  // Automatic LIFO undo/redo stack across light + material + camera edits.
+  await bridge.invoke("scene", "upsert_light", {
+    name: "UndoRim",
+    kind: "spot",
+    position: [0, 5, -3],
+    target: [0, 0, 0],
+    intensity: 60
+  });
+  await bridge.invoke("scene", "patch_material", { name: "FloorStone", roughness_factor: 0.22 });
+  await bridge.invoke("camera", "set", { fovDegrees: 38 });
+  const hist = await bridge.invoke("scene", "history", {});
+  assert.ok(hist.undoDepth >= 3);
+  assert.equal(hist.redoDepth, 0);
+
+  // Undo camera -> fov back to 50
+  const u1 = await bridge.invoke("scene", "undo", {});
+  assert.equal(u1.undone, true);
+  assert.equal((await bridge.invoke("camera", "get", {})).fovDegrees, 50);
+  // Undo material -> roughness back to 0.7
+  const u2 = await bridge.invoke("scene", "undo", {});
+  assert.equal(u2.undone, true);
+  assert.ok(Math.abs(mat.roughness_factor - 0.7) < 1e-5);
+  // Undo light -> UndoRim removed
+  const u3 = await bridge.invoke("scene", "undo", {});
+  assert.equal(u3.undone, true);
+  assert.equal(scene.lights.elements.length, 0);
+
+  // Redo all three -> state cleanly re-applied
+  assert.equal((await bridge.invoke("scene", "redo", {})).redone, true);
+  assert.equal(scene.lights.elements.length, 1);
+  assert.equal((await bridge.invoke("scene", "redo", {})).redone, true);
+  assert.ok(Math.abs(mat.roughness_factor - 0.22) < 1e-5);
+  assert.equal((await bridge.invoke("scene", "redo", {})).redone, true);
+  assert.equal((await bridge.invoke("camera", "get", {})).fovDegrees, 38);
 });
 
 test("DevTools audit fixes: NATIVE_SCOPE_CATALOG uniqueness and FrameStore overview incomplete gating", () => {

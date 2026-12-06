@@ -122,19 +122,23 @@ export const ECP_TOOLSETS: readonly EcpToolsetSpec[] = Object.freeze([
       { action: "checkpoint_save", summary: "Save full ScenePresetV2 checkpoint in memory for instant rollback", params: { name: "string?" } },
       { action: "checkpoint_restore", summary: "Restore a named in-memory ScenePresetV2 checkpoint", params: { name: "string?" } },
       { action: "checkpoint_list", summary: "List saved in-memory checkpoint names and timestamps" },
+      { action: "undo", summary: "Undo the most recent mutating scene or camera edit from the in-memory undo stack" },
+      { action: "redo", summary: "Redo the most recently undone edit from the in-memory redo stack" },
+      { action: "history", summary: "Inspect in-memory undo/redo stack depth, labels, and named checkpoints" },
       { action: "preset_export", summary: "Export complete bidirectional ScenePresetV2 JSON" },
       { action: "preset_apply", summary: "Apply a ScenePresetV2 or ScenePresetV1 JSON payload", params: { preset: "ScenePresetV2" } }
     ]
   },
   {
     domain: "visual",
-    description: "Debug views, UI chrome hiding, warmup/settle barriers, and GPU HDR/NaN Pixel Inspector",
+    description: "Debug views, UI chrome hiding, warmup/settle barriers, GPU HDR/NaN Pixel Inspector, and full-frame HDR anomaly scanner",
     actions: [
       { action: "list_debug_views", summary: "List all RenderDebugView modes with real-time supported/unsupported status" },
       { action: "set_debug_view", summary: "Switch Renderer.render_debug_view with capability validation", params: { view: "RenderDebugView" } },
       { action: "set_ui_visible", summary: "Hide or show overlay panels, director chrome, and DevTools UI for clean captures", params: { visible: "boolean" } },
       { action: "wait_settle", summary: "Wait N rendered frames, GPU completion, and optional VSM/streaming quiescence", params: { frames: "number?", waitVsmClean: "boolean?", waitStreaming: "boolean?", timeoutMs: "number?" } },
-      { action: "inspect_pixel", summary: "Read exact linear HDR RGB (NaN/Inf/luminance), Reverse-Z depth, worldPos, normal, VisibilityKey, mesh & material at (u,v)", params: { u: "0..1", v: "0..1", x: "int?", y: "int?" } }
+      { action: "inspect_pixel", summary: "Read exact linear HDR RGB (NaN/Inf/luminance), Reverse-Z depth, worldPos, normal, VisibilityKey, mesh & material at (u,v)", params: { u: "0..1", v: "0..1", x: "int?", y: "int?" } },
+      { action: "scan_anomalies", summary: "Single-dispatch full-frame GPU compute scan over HDR radiance for NaN, Inf, negative RGB, and bright fireflies with resolved mesh/material", params: { fireflyThreshold: "number?" } }
     ]
   },
   {
@@ -218,6 +222,105 @@ fn main() {
   out_words[16] = u32(dims.y);
   out_words[17] = u32(center.x);
   out_words[18] = u32(center.y);
+}
+`;
+
+const HDR_ANOMALY_MAX_SAMPLES = 16;
+const HDR_ANOMALY_SAMPLE_WORDS = 8;
+const HDR_ANOMALY_HEADER_WORDS = 8;
+const HDR_ANOMALY_OUT_BYTES = (HDR_ANOMALY_HEADER_WORDS + HDR_ANOMALY_MAX_SAMPLES * HDR_ANOMALY_SAMPLE_WORDS) * 4;
+const MAX_UNDO_DEPTH = 32;
+
+const HDR_ANOMALY_SCAN_WGSL = /* wgsl */ `
+struct ScanParams {
+  width: u32,
+  height: u32,
+  firefly_threshold: f32,
+  pad0: u32,
+}
+
+struct AnomalyStats {
+  nan_count: atomic<u32>,
+  inf_count: atomic<u32>,
+  neg_count: atomic<u32>,
+  firefly_count: atomic<u32>,
+  max_luma_bits: atomic<u32>,
+  max_pixel_packed: atomic<u32>,
+  sample_count: atomic<u32>,
+  pad0: u32,
+  samples: array<u32, 128>,
+}
+
+@group(0) @binding(0) var hdr_tex: texture_2d<f32>;
+@group(0) @binding(1) var vis_tex: texture_2d<u32>;
+@group(0) @binding(2) var<uniform> params: ScanParams;
+@group(0) @binding(3) var<storage, read_write> stats: AnomalyStats;
+
+fn f32_is_nan(v: f32) -> bool {
+  let bits = bitcast<u32>(v);
+  return ((bits & 0x7f800000u) == 0x7f800000u) && ((bits & 0x007fffffu) != 0u);
+}
+
+fn f32_is_inf(v: f32) -> bool {
+  let bits = bitcast<u32>(v);
+  return ((bits & 0x7f800000u) == 0x7f800000u) && ((bits & 0x007fffffu) == 0u);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  if (gid.x >= params.width || gid.y >= params.height) {
+    return;
+  }
+  let coord = vec2i(i32(gid.x), i32(gid.y));
+  let h = textureLoad(hdr_tex, coord, 0);
+  let has_nan = f32_is_nan(h.r) || f32_is_nan(h.g) || f32_is_nan(h.b) || f32_is_nan(h.a);
+  let has_inf = !has_nan && (f32_is_inf(h.r) || f32_is_inf(h.g) || f32_is_inf(h.b) || f32_is_inf(h.a));
+  let has_neg = !has_nan && !has_inf && (h.r < 0.0 || h.g < 0.0 || h.b < 0.0);
+
+  var anomaly_kind = 0u;
+  if (has_nan) {
+    atomicAdd(&stats.nan_count, 1u);
+    anomaly_kind = 1u;
+  } else if (has_inf) {
+    atomicAdd(&stats.inf_count, 1u);
+    anomaly_kind = 2u;
+  } else {
+    if (has_neg) {
+      atomicAdd(&stats.neg_count, 1u);
+      anomaly_kind = 3u;
+    }
+    let luma = max(0.0, 0.2126 * h.r + 0.7152 * h.g + 0.0722 * h.b);
+    let luma_bits = bitcast<u32>(luma);
+    let prev_max = atomicMax(&stats.max_luma_bits, luma_bits);
+    if (luma_bits > prev_max) {
+      let packed = ((gid.y & 0xffffu) << 16u) | (gid.x & 0xffffu);
+      atomicStore(&stats.max_pixel_packed, packed);
+    }
+    if (luma > params.firefly_threshold) {
+      atomicAdd(&stats.firefly_count, 1u);
+      if (anomaly_kind == 0u) {
+        anomaly_kind = 4u;
+      }
+    }
+  }
+
+  if (anomaly_kind != 0u) {
+    let slot = atomicAdd(&stats.sample_count, 1u);
+    if (slot < 16u) {
+      let vis_dims = vec2i(textureDimensions(vis_tex));
+      let vis_c = clamp(coord, vec2i(0, 0), max(vis_dims - vec2i(1, 1), vec2i(0, 0)));
+      let vis = textureLoad(vis_tex, vis_c, 0);
+      let base = slot * 8u;
+      stats.samples[base + 0u] = anomaly_kind;
+      stats.samples[base + 1u] = gid.x;
+      stats.samples[base + 2u] = gid.y;
+      stats.samples[base + 3u] = bitcast<u32>(h.r);
+      stats.samples[base + 4u] = bitcast<u32>(h.g);
+      stats.samples[base + 5u] = bitcast<u32>(h.b);
+      stats.samples[base + 6u] = vis.x;
+      stats.samples[base + 7u] = vis.y;
+    }
+  }
 }
 `;
 
@@ -365,15 +468,20 @@ export class EngineAgentBridge {
   private enrichment: AgentBridgeEnrichment = {};
   private readonly uiToggleHandlers = new Set<(visible: boolean) => void>();
   private readonly checkpoints = new Map<string, { savedAt: string; preset: ScenePresetV2 }>();
+  private readonly undoStack: Array<{ label: string; savedAt: string; preset: ScenePresetV2 }> = [];
+  private readonly redoStack: Array<{ label: string; savedAt: string; preset: ScenePresetV2 }> = [];
   private readonly managedLights = new Set<string>();
   private readonly materialOverrides = new Map<string, MaterialOverrideV2>();
   private readonly materialBaselines = new Map<string, MaterialOverrideV2>();
   private uiVisible = true;
 
-  // Lazy GPU pixel probe resources (0 B until spatial.pick or visual.inspect_pixel is invoked).
+  // Lazy GPU pixel probe & HDR anomaly scan resources (0 B until invoked).
   private probeDevice: GPUDevice | null = null;
   private probePipeline: GPUComputePipeline | null = null;
   private probeLayout: GPUBindGroupLayout | null = null;
+  private scanDevice: GPUDevice | null = null;
+  private scanPipeline: GPUComputePipeline | null = null;
+  private scanLayout: GPUBindGroupLayout | null = null;
 
   bindFrame(renderer: Renderer, scene: Scene, camera: PerspectiveCamera): void {
     this.renderer = renderer;
@@ -637,6 +745,9 @@ export class EngineAgentBridge {
         const near = typeof args.near === "number" ? args.near : undefined;
         const far = typeof args.far === "number" ? args.far : undefined;
         const cut = args.cut !== false;
+        if (args.recordUndo !== false) {
+          this.pushUndoSnapshot("camera.set");
+        }
         applyCameraPose(camera, { position, target, fovDegrees, near, far }, controls, renderer, cut);
         return extractCameraPresetV2(camera, controls);
       }
@@ -653,6 +764,9 @@ export class EngineAgentBridge {
           throw new Error(
             `Unknown camera preset '${name}'. Available: ${choices.map((c) => c.value).join(", ")}`
           );
+        }
+        if (args.recordUndo !== false) {
+          this.pushUndoSnapshot(`camera.preset(${match.value})`);
         }
         this.enrichment.cameraPresets.write(match.value);
         renderer?.invalidateTemporalHistory();
@@ -694,13 +808,16 @@ export class EngineAgentBridge {
           target[1] + dist * Math.sin(pitchRad),
           target[2] + dist * cosPitch * Math.cos(yawRad)
         ];
+        if (args.recordUndo !== false) {
+          this.pushUndoSnapshot("camera.orbit");
+        }
         applyCameraPose(camera, { position: nextPos, target }, controls, renderer, args.cut !== false);
         return extractCameraPresetV2(camera, controls);
       }
       case "frame_bounds": {
         const scene = this.requireScene();
         const nodeFilter = typeof args.node === "string" ? args.node : undefined;
-        const bounds = computeSceneWorldBounds(scene, nodeFilter);
+        const bounds = computeSceneWorldBounds(scene, nodeFilter, renderer);
         if (!bounds) {
           throw new Error(
             nodeFilter ? `No mesh bounds found matching '${nodeFilter}'` : "No mesh bounds found in scene"
@@ -717,6 +834,9 @@ export class EngineAgentBridge {
           bounds.center[1] + dist * Math.sin(pitchRad),
           bounds.center[2] + dist * cosPitch * Math.cos(yawRad)
         ];
+        if (args.recordUndo !== false) {
+          this.pushUndoSnapshot("camera.frame_bounds");
+        }
         applyCameraPose(camera, { position: pos, target: bounds.center }, controls, renderer, true);
         return {
           bounds,
@@ -792,8 +912,16 @@ export class EngineAgentBridge {
 
   private resolveInstanceIdentity(instanceSlot: number): {
     localIndex: number;
-    mesh: { name: string; position: Vec3Tuple } | null;
-    material: { index: number; name: string; roughness: number; metallic: number; diffuse: readonly number[] } | null;
+    mesh: Record<string, unknown> | null;
+    material: {
+      index: number;
+      name: string;
+      roughness: number;
+      metallic: number;
+      diffuse: readonly number[];
+      emissive: readonly number[];
+      isUnlit: boolean;
+    } | null;
   } | null {
     const renderer = this.renderer;
     const scene = this.scene;
@@ -820,19 +948,80 @@ export class EngineAgentBridge {
     const source = renderWorld.publicationSource(scene);
     const meshObj = source?.meshes?.[localIndex] as Mesh | undefined;
     const matIdx = source?.materialIndices?.[localIndex];
-    const matObj = matIdx !== undefined ? runtime.materials[matIdx] : undefined;
+    const matObj =
+      matIdx !== undefined ? (source?.materials?.[matIdx] ?? runtime.materials[matIdx]) : undefined;
+
+    let meshInfo: Record<string, unknown> | null = null;
+    if (meshObj) {
+      meshInfo = {
+        source: "scene-graph",
+        name: meshObj.name || `Mesh#${localIndex}`,
+        localIndex,
+        instanceSlot,
+        position: [
+          roundNum(meshObj.worldMatrix[12] ?? 0, 4),
+          roundNum(meshObj.worldMatrix[13] ?? 0, 4),
+          roundNum(meshObj.worldMatrix[14] ?? 0, 4)
+        ]
+      };
+    } else if (source && localIndex < source.count) {
+      const mBase = localIndex * 16;
+      const position: Vec3Tuple =
+        source.currentTransforms.length >= mBase + 16
+          ? [
+              roundNum(source.currentTransforms[mBase + 12]!, 4),
+              roundNum(source.currentTransforms[mBase + 13]!, 4),
+              roundNum(source.currentTransforms[mBase + 14]!, 4)
+            ]
+          : [0, 0, 0];
+      const sBase = localIndex * 4;
+      const boundsCenter: Vec3Tuple | null =
+        source.boundsSpheres.length >= sBase + 4
+          ? [
+              roundNum(source.boundsSpheres[sBase]!, 4),
+              roundNum(source.boundsSpheres[sBase + 1]!, 4),
+              roundNum(source.boundsSpheres[sBase + 2]!, 4)
+            ]
+          : null;
+      const boundsRadius =
+        source.boundsSpheres.length >= sBase + 4
+          ? roundNum(source.boundsSpheres[sBase + 3]!, 4)
+          : null;
+      const bBase = localIndex * 3;
+      const boundsMin =
+        source.boundsMin && source.boundsMin.length >= bBase + 3
+          ? [
+              roundNum(source.boundsMin[bBase]!, 4),
+              roundNum(source.boundsMin[bBase + 1]!, 4),
+              roundNum(source.boundsMin[bBase + 2]!, 4)
+            ]
+          : null;
+      const boundsMax =
+        source.boundsMax && source.boundsMax.length >= bBase + 3
+          ? [
+              roundNum(source.boundsMax[bBase]!, 4),
+              roundNum(source.boundsMax[bBase + 1]!, 4),
+              roundNum(source.boundsMax[bBase + 2]!, 4)
+            ]
+          : null;
+      meshInfo = {
+        source: "cooked-virtual-geometry",
+        name: `CookedInstance#${localIndex}`,
+        localIndex,
+        instanceSlot,
+        geometryIndex: source.geometryIndices[localIndex] ?? null,
+        productSlot: source.productTableSlots?.[localIndex] ?? null,
+        debugId: source.debugIds?.[localIndex] ?? null,
+        position,
+        boundsCenter,
+        boundsRadius,
+        ...(boundsMin && boundsMax ? { boundsMin, boundsMax } : {})
+      };
+    }
+
     return {
       localIndex,
-      mesh: meshObj
-        ? {
-            name: meshObj.name || `Mesh#${localIndex}`,
-            position: [
-              roundNum(meshObj.worldMatrix[12] ?? 0, 4),
-              roundNum(meshObj.worldMatrix[13] ?? 0, 4),
-              roundNum(meshObj.worldMatrix[14] ?? 0, 4)
-            ]
-          }
-        : null,
+      mesh: meshInfo,
       material: matObj
         ? {
             index: matIdx!,
@@ -844,7 +1033,13 @@ export class EngineAgentBridge {
               roundNum(matObj.diffuse_color.g, 4),
               roundNum(matObj.diffuse_color.b, 4),
               roundNum(matObj.diffuse_color.a, 4)
-            ]
+            ],
+            emissive: [
+              roundNum(matObj.emissive_factor.x, 4),
+              roundNum(matObj.emissive_factor.y, 4),
+              roundNum(matObj.emissive_factor.z, 4)
+            ],
+            isUnlit: matObj.is_unlit
           }
         : null
     };
@@ -1054,14 +1249,19 @@ export class EngineAgentBridge {
         const limit = typeof args.limit === "number" && args.limit > 0 ? Math.min(500, Math.floor(args.limit)) : 100;
         const nodes: Array<Record<string, unknown>> = [];
         let totalNodes = 0;
+        let meshNodeCount = 0;
         const visit = (node: Node3D, depth: number): void => {
           totalNodes++;
+          const isMesh = (node as unknown as { isMesh?: boolean }).isMesh === true;
+          if (isMesh) {
+            meshNodeCount++;
+          }
           const matches = !filter || (node.name && node.name.toLowerCase().includes(filter));
           if (matches && nodes.length < limit) {
             nodes.push({
               name: node.name || `Node#${totalNodes}`,
               depth,
-              isMesh: (node as unknown as { isMesh?: boolean }).isMesh === true,
+              isMesh,
               visible: (node as unknown as { visible?: boolean }).visible ?? true,
               position: [
                 roundNum(node.position.x, 4),
@@ -1082,11 +1282,16 @@ export class EngineAgentBridge {
           serializeLightV2(light, index, this.managedLights)
         );
         const materials = collectSceneMaterials(scene, renderer)
-          .filter((m) => !filter || (m.name && m.name.toLowerCase().includes(filter)))
-          .slice(0, limit)
           .map((m, index) => ({
+            m,
             index,
-            name: m.name || `Material#${index}`,
+            canonicalName: m.name && m.name.trim().length > 0 ? m.name : `Material#${index}`
+          }))
+          .filter((row) => !filter || row.canonicalName.toLowerCase().includes(filter))
+          .slice(0, limit)
+          .map(({ m, index, canonicalName }) => ({
+            index,
+            name: canonicalName,
             diffuse_color: [
               roundNum(m.diffuse_color.r, 4),
               roundNum(m.diffuse_color.g, 4),
@@ -1103,12 +1308,45 @@ export class EngineAgentBridge {
             clearcoat_factor: roundNum(m.clearcoat_factor, 4),
             is_unlit: m.is_unlit
           }));
+        const pubSource = renderer?.graphics.render_world_if_created?.publicationSource(scene) ?? null;
+        const cookedInstanceCount = pubSource ? pubSource.count : 0;
+        const cookedInstances: Array<Record<string, unknown>> = [];
+        if (meshNodeCount === 0 && pubSource && pubSource.count > 0) {
+          for (let i = 0; i < pubSource.count && cookedInstances.length < limit; i++) {
+            const matIdx = pubSource.materialIndices[i];
+            const matName = matIdx !== undefined ? (pubSource.materials[matIdx]?.name || `Material#${matIdx}`) : "";
+            const instName = `CookedInstance#${i}`;
+            if (filter && !instName.toLowerCase().includes(filter) && !matName.toLowerCase().includes(filter)) {
+              continue;
+            }
+            const mBase = i * 16;
+            cookedInstances.push({
+              name: instName,
+              localIndex: i,
+              geometryIndex: pubSource.geometryIndices[i] ?? null,
+              materialIndex: matIdx ?? null,
+              materialName: matName || null,
+              position:
+                pubSource.currentTransforms.length >= mBase + 16
+                  ? [
+                      roundNum(pubSource.currentTransforms[mBase + 12]!, 4),
+                      roundNum(pubSource.currentTransforms[mBase + 13]!, 4),
+                      roundNum(pubSource.currentTransforms[mBase + 14]!, 4)
+                    ]
+                  : [0, 0, 0]
+            });
+          }
+        }
         return {
           totalNodes,
+          cookedInstanceCount,
           nodes,
+          ...(cookedInstances.length > 0 ? { cookedInstances } : {}),
           lights,
           materials,
-          bounds: computeSceneWorldBounds(scene),
+          bounds: computeSceneWorldBounds(scene, filter ?? undefined, renderer),
+          undoDepth: this.undoStack.length,
+          redoDepth: this.redoStack.length,
           environment: {
             source: scene.physical_environment.source,
             solarEnabled: scene.physical_environment.solarEnabled,
@@ -1127,6 +1365,9 @@ export class EngineAgentBridge {
         const node = findNodeByName(scene, name);
         if (!node) {
           throw new Error(`Node '${name}' not found in scene`);
+        }
+        if (args.recordUndo !== false) {
+          this.pushUndoSnapshot(`scene.mutate_node(${name})`);
         }
         if (args.position !== undefined) {
           const p = asVec3(args.position, "position");
@@ -1176,6 +1417,9 @@ export class EngineAgentBridge {
         if (!["directional", "point", "spot", "rectArea"].includes(kind)) {
           throw new Error(`Unsupported light kind '${kind}'`);
         }
+        if (args.recordUndo !== false) {
+          this.pushUndoSnapshot(`scene.upsert_light(${name})`);
+        }
         let light: Light | undefined = scene.lights.elements.find((l) => l.name === name);
         let created = false;
         if (light && classifyLightKind(light) !== kind) {
@@ -1224,6 +1468,9 @@ export class EngineAgentBridge {
         if (!target) {
           return { removed: false, name };
         }
+        if (args.recordUndo !== false) {
+          this.pushUndoSnapshot(`scene.remove_light(${name})`);
+        }
         scene.remove(target);
         this.managedLights.delete(name);
         renderer?.invalidateTemporalHistory();
@@ -1231,19 +1478,26 @@ export class EngineAgentBridge {
       }
       case "patch_material": {
         const materials = collectSceneMaterials(scene, renderer);
-        let targets: StandardMaterial[] = [];
+        const indexed = materials.map((mat, index) => ({
+          mat,
+          index,
+          canonicalName: mat.name && mat.name.trim().length > 0 ? mat.name : `Material#${index}`
+        }));
+        let targets: Array<{ mat: StandardMaterial; index: number; canonicalName: string }> = [];
         if (typeof args.index === "number" && Number.isInteger(args.index)) {
-          const mat = materials[args.index];
-          if (mat) {
-            targets = [mat];
+          const item = indexed[args.index];
+          if (item) {
+            targets = [item];
           }
         } else if (typeof args.name === "string" && args.name.length > 0) {
-          const exact = materials.filter((m) => m.name === args.name);
+          const exact = indexed.filter(
+            (item) => item.canonicalName === args.name || `Material#${item.index}` === args.name
+          );
           if (exact.length > 0) {
             targets = exact;
           } else {
             const lower = args.name.toLowerCase();
-            targets = materials.filter((m) => m.name && m.name.toLowerCase().includes(lower));
+            targets = indexed.filter((item) => item.canonicalName.toLowerCase().includes(lower));
           }
         } else {
           throw new Error("patch_material requires 'name' or 'index'");
@@ -1251,9 +1505,12 @@ export class EngineAgentBridge {
         if (targets.length === 0) {
           throw new Error(`No matching StandardMaterial found for ${JSON.stringify({ name: args.name, index: args.index })}`);
         }
+        if (args.recordUndo !== false) {
+          this.pushUndoSnapshot(`scene.patch_material(${String(args.name ?? args.index)})`);
+        }
         const patched: string[] = [];
-        for (const mat of targets) {
-          const matKey = mat.name || "unnamed";
+        for (const { mat, canonicalName } of targets) {
+          const matKey = canonicalName;
           if (!this.materialBaselines.has(matKey)) {
             this.materialBaselines.set(matKey, {
               name: matKey,
@@ -1296,6 +1553,9 @@ export class EngineAgentBridge {
         return { patchedCount: patched.length, materials: patched };
       }
       case "patch_lookdev": {
+        if (args.recordUndo !== false) {
+          this.pushUndoSnapshot("scene.patch_lookdev");
+        }
         return applyScenePresetV2(args, {
           renderer,
           scene,
@@ -1350,35 +1610,10 @@ export class EngineAgentBridge {
             `Checkpoint '${name}' not found. Available: ${[...this.checkpoints.keys()].join(", ") || "none"}`
           );
         }
-        const checkpointNames = new Set(
-          (entry.preset.materialOverrides ?? []).map((ov) => ov.name)
-        );
-        const revertOverrides: MaterialOverrideV2[] = [];
-        for (const [matName, baseline] of this.materialBaselines) {
-          if (!checkpointNames.has(matName) && this.materialOverrides.has(matName)) {
-            revertOverrides.push(baseline);
-            this.materialOverrides.delete(matName);
-          }
+        if (args.recordUndo !== false) {
+          this.pushUndoSnapshot(`scene.checkpoint_restore(${name})`);
         }
-        const presetToApply: ScenePresetV2 =
-          revertOverrides.length > 0
-            ? {
-                ...entry.preset,
-                materialOverrides: [...revertOverrides, ...(entry.preset.materialOverrides ?? [])]
-              }
-            : entry.preset;
-        const report = applyScenePresetV2(presetToApply, {
-          renderer,
-          scene,
-          camera,
-          controls,
-          managedLightNames: this.managedLights,
-          recordMaterialOverride: (ov) => {
-            if (checkpointNames.has(ov.name)) {
-              this.materialOverrides.set(ov.name, ov);
-            }
-          }
-        });
+        const report = this.restorePresetSnapshot(entry.preset);
         return { restored: name, savedAt: entry.savedAt, ...report };
       }
       case "checkpoint_list": {
@@ -1387,11 +1622,74 @@ export class EngineAgentBridge {
           savedAt: entry.savedAt
         }));
       }
+      case "undo": {
+        const entry = this.undoStack.pop();
+        if (!entry) {
+          return {
+            undone: false,
+            reason: "Undo stack is empty",
+            undoDepth: 0,
+            redoDepth: this.redoStack.length
+          };
+        }
+        const current = this.exportCurrentPreset();
+        this.redoStack.push({ label: entry.label, savedAt: current.exportedAt, preset: current });
+        if (this.redoStack.length > MAX_UNDO_DEPTH) {
+          this.redoStack.shift();
+        }
+        const report = this.restorePresetSnapshot(entry.preset);
+        return {
+          undone: true,
+          label: entry.label,
+          savedAt: entry.savedAt,
+          undoDepth: this.undoStack.length,
+          redoDepth: this.redoStack.length,
+          ...report
+        };
+      }
+      case "redo": {
+        const entry = this.redoStack.pop();
+        if (!entry) {
+          return {
+            redone: false,
+            reason: "Redo stack is empty",
+            undoDepth: this.undoStack.length,
+            redoDepth: 0
+          };
+        }
+        const current = this.exportCurrentPreset();
+        this.undoStack.push({ label: entry.label, savedAt: current.exportedAt, preset: current });
+        if (this.undoStack.length > MAX_UNDO_DEPTH) {
+          this.undoStack.shift();
+        }
+        const report = this.restorePresetSnapshot(entry.preset);
+        return {
+          redone: true,
+          label: entry.label,
+          savedAt: entry.savedAt,
+          undoDepth: this.undoStack.length,
+          redoDepth: this.redoStack.length,
+          ...report
+        };
+      }
+      case "history": {
+        return {
+          maxDepth: MAX_UNDO_DEPTH,
+          undoDepth: this.undoStack.length,
+          redoDepth: this.redoStack.length,
+          undoLabels: this.undoStack.map((e) => ({ label: e.label, savedAt: e.savedAt })),
+          redoLabels: this.redoStack.map((e) => ({ label: e.label, savedAt: e.savedAt })),
+          checkpoints: [...this.checkpoints.entries()].map(([name, e]) => ({ name, savedAt: e.savedAt }))
+        };
+      }
       case "preset_export": {
         return this.exportCurrentPreset();
       }
       case "preset_apply": {
         const payload = (args.preset ?? args) as Record<string, unknown>;
+        if (args.recordUndo !== false) {
+          this.pushUndoSnapshot("scene.preset_apply");
+        }
         return applyScenePresetV2(payload, {
           renderer,
           scene,
@@ -1404,6 +1702,45 @@ export class EngineAgentBridge {
       default:
         throw new Error(`Unknown scene action '${action}'`);
     }
+  }
+
+  private pushUndoSnapshot(label: string): void {
+    const preset = this.exportCurrentPreset();
+    this.undoStack.push({ label, savedAt: preset.exportedAt, preset });
+    if (this.undoStack.length > MAX_UNDO_DEPTH) {
+      this.undoStack.shift();
+    }
+    this.redoStack.length = 0;
+  }
+
+  private restorePresetSnapshot(targetPreset: ScenePresetV2): ReturnType<typeof applyScenePresetV2> {
+    const targetNames = new Set((targetPreset.materialOverrides ?? []).map((ov) => ov.name));
+    const revertOverrides: MaterialOverrideV2[] = [];
+    for (const [matName, baseline] of this.materialBaselines) {
+      if (!targetNames.has(matName) && this.materialOverrides.has(matName)) {
+        revertOverrides.push(baseline);
+        this.materialOverrides.delete(matName);
+      }
+    }
+    const presetToApply: ScenePresetV2 =
+      revertOverrides.length > 0
+        ? {
+            ...targetPreset,
+            materialOverrides: [...revertOverrides, ...(targetPreset.materialOverrides ?? [])]
+          }
+        : targetPreset;
+    return applyScenePresetV2(presetToApply, {
+      renderer: this.renderer ?? undefined,
+      scene: this.scene ?? undefined,
+      camera: this.camera ?? undefined,
+      controls: this.resolveControls(),
+      managedLightNames: this.managedLights,
+      recordMaterialOverride: (ov) => {
+        if (targetNames.has(ov.name)) {
+          this.materialOverrides.set(ov.name, ov);
+        }
+      }
+    });
   }
 
   private exportCurrentPreset(): ScenePresetV2 {
@@ -1497,8 +1834,173 @@ export class EngineAgentBridge {
       case "inspect_pixel": {
         return this.probeGpuPixel(args, true);
       }
+      case "scan_anomalies": {
+        return this.scanHdrAnomalies(args);
+      }
       default:
         throw new Error(`Unknown visual action '${action}'`);
+    }
+  }
+
+  private ensureAnomalyScanPipeline(device: GPUDevice): {
+    pipeline: GPUComputePipeline;
+    layout: GPUBindGroupLayout;
+  } {
+    if (this.scanDevice === device && this.scanPipeline && this.scanLayout) {
+      return { pipeline: this.scanPipeline, layout: this.scanLayout };
+    }
+    const layout = device.createBindGroupLayout({
+      label: "ECP/hdr-anomaly-scan-layout",
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+        { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }
+      ]
+    });
+    const module = device.createShaderModule({
+      label: "ECP/hdr-anomaly-scan-wgsl",
+      code: HDR_ANOMALY_SCAN_WGSL
+    });
+    const pipeline = device.createComputePipeline({
+      label: "ECP/hdr-anomaly-scan-pipeline",
+      layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
+      compute: { module, entryPoint: "main" }
+    });
+    this.scanDevice = device;
+    this.scanLayout = layout;
+    this.scanPipeline = pipeline;
+    return { pipeline, layout };
+  }
+
+  private async scanHdrAnomalies(args: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const renderer = this.requireRenderer();
+    const products = renderer.inspectSurfaceProducts();
+    if (!products) {
+      throw new Error("ECP: No prepared NativeSurface products yet (render at least one frame first)");
+    }
+    const device = renderer.device;
+    const width = products.hdr.width;
+    const height = products.hdr.height;
+    const fireflyThreshold =
+      typeof args.fireflyThreshold === "number" && Number.isFinite(args.fireflyThreshold) && args.fireflyThreshold > 0
+        ? args.fireflyThreshold
+        : 100.0;
+
+    const { pipeline, layout } = this.ensureAnomalyScanPipeline(device);
+    const paramBuf = device.createBuffer({
+      label: "ECP/hdr-anomaly-params",
+      size: 16,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+    });
+    const statsBuf = device.createBuffer({
+      label: "ECP/hdr-anomaly-stats",
+      size: HDR_ANOMALY_OUT_BYTES,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
+    });
+    const stagingBuf = device.createBuffer({
+      label: "ECP/hdr-anomaly-staging",
+      size: HDR_ANOMALY_OUT_BYTES,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
+    });
+
+    try {
+      const paramRaw = new ArrayBuffer(16);
+      const paramU32 = new Uint32Array(paramRaw);
+      const paramF32 = new Float32Array(paramRaw);
+      paramU32[0] = width;
+      paramU32[1] = height;
+      paramF32[2] = fireflyThreshold;
+      paramU32[3] = 0;
+      device.queue.writeBuffer(paramBuf, 0, paramRaw);
+      device.queue.writeBuffer(statsBuf, 0, new Uint32Array(HDR_ANOMALY_OUT_BYTES / 4));
+
+      const bindGroup = device.createBindGroup({
+        label: "ECP/hdr-anomaly-bg",
+        layout,
+        entries: [
+          { binding: 0, resource: products.hdr.createView() },
+          { binding: 1, resource: products.visibility.createView() },
+          { binding: 2, resource: { buffer: paramBuf } },
+          { binding: 3, resource: { buffer: statsBuf } }
+        ]
+      });
+
+      const t0 = performance.now();
+      const encoder = device.createCommandEncoder({ label: "ECP/hdr-anomaly-scan" });
+      const pass = encoder.beginComputePass({ label: "ECP/hdr-anomaly-scan-pass" });
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(0, bindGroup);
+      pass.dispatchWorkgroups(Math.ceil(width / 8), Math.ceil(height / 8), 1);
+      pass.end();
+      encoder.copyBufferToBuffer(statsBuf, 0, stagingBuf, 0, HDR_ANOMALY_OUT_BYTES);
+      device.queue.submit([encoder.finish()]);
+
+      await stagingBuf.mapAsync(GPUMapMode.READ, 0, HDR_ANOMALY_OUT_BYTES);
+      const mapped = stagingBuf.getMappedRange(0, HDR_ANOMALY_OUT_BYTES);
+      const u32 = new Uint32Array(mapped.slice(0));
+      const f32 = new Float32Array(u32.buffer);
+      stagingBuf.unmap();
+      const elapsedMs = roundNum(performance.now() - t0, 2);
+
+      const nanCount = u32[0]!;
+      const infCount = u32[1]!;
+      const negativeCount = u32[2]!;
+      const fireflyCount = u32[3]!;
+      const maxLuminance = f32[4]!;
+      const maxPacked = u32[5]!;
+      const maxX = maxPacked & 0xffff;
+      const maxY = (maxPacked >>> 16) & 0xffff;
+      const recordedCount = Math.min(HDR_ANOMALY_MAX_SAMPLES, u32[6]!);
+      const kindLabel = (k: number): string =>
+        k === 1 ? "nan" : k === 2 ? "inf" : k === 3 ? "negative" : "firefly";
+
+      const samples: Array<Record<string, unknown>> = [];
+      for (let i = 0; i < recordedCount; i++) {
+        const base = HDR_ANOMALY_HEADER_WORDS + i * HDR_ANOMALY_SAMPLE_WORDS;
+        const k = u32[base]!;
+        const sx = u32[base + 1]!;
+        const sy = u32[base + 2]!;
+        const sr = f32[base + 3]!;
+        const sg = f32[base + 4]!;
+        const sb = f32[base + 5]!;
+        const vis = decodeVisibilityKey([u32[base + 6]!, u32[base + 7]!]);
+        const identity = vis.kind === "valid" ? this.resolveInstanceIdentity(vis.instanceSlot) : null;
+        samples.push({
+          kind: kindLabel(k),
+          pixel: [sx, sy],
+          uv: [roundNum((sx + 0.5) / width, 5), roundNum((sy + 0.5) / height, 5)],
+          hdrRgb: [
+            Number.isFinite(sr) ? roundNum(sr, 6) : String(sr),
+            Number.isFinite(sg) ? roundNum(sg, 6) : String(sg),
+            Number.isFinite(sb) ? roundNum(sb, 6) : String(sb)
+          ],
+          visibility: vis,
+          mesh: identity?.mesh ?? null,
+          material: identity?.material ?? null
+        });
+      }
+
+      return {
+        clean: nanCount === 0 && infCount === 0 && negativeCount === 0,
+        resolution: [width, height],
+        totalPixels: width * height,
+        fireflyThreshold,
+        nanCount,
+        infCount,
+        negativeCount,
+        fireflyCount,
+        maxLuminance: Number.isFinite(maxLuminance) ? roundNum(maxLuminance, 4) : String(maxLuminance),
+        maxPixel: [maxX, maxY],
+        maxUv: [roundNum((maxX + 0.5) / width, 5), roundNum((maxY + 0.5) / height, 5)],
+        sampleCount: recordedCount,
+        samples,
+        elapsedMs
+      };
+    } finally {
+      paramBuf.destroy();
+      statsBuf.destroy();
+      stagingBuf.destroy();
     }
   }
 

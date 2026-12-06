@@ -11,6 +11,7 @@ import {
   normalizeRepoRelPath,
   planHotSwap
 } from "./hotswap-planner.mjs";
+import { generatePresetTypeScript } from "./preset-codegen.mjs";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "../..");
 const ECP_DIR = path.join(REPO_ROOT, ".local", "ecp");
@@ -725,6 +726,7 @@ async function main() {
             "session.open",
             "session.reload",
             "session.logs",
+            "scene.export_code",
             "dev.hot_swap",
             "dev.hot_swap_targets",
             "visual.capture",
@@ -1095,6 +1097,37 @@ async function main() {
           elapsedMs: Date.now() - t0,
           cookLogTail: cookResult.stdout.trim(),
           mounted
+        };
+      }
+
+      // ── Daemon-level Preset-to-TypeScript Codegen Write-Back ──
+      if (domain === "scene" && action === "export_code") {
+        const preset =
+          args.preset && typeof args.preset === "object"
+            ? args.preset
+            : await callBridge("scene", "preset_export", {});
+        const generated = generatePresetTypeScript(preset, {
+          mode: args.mode === "preset" ? "preset" : "standalone",
+          engineImportPath: typeof args.engineImportPath === "string" ? args.engineImportPath : undefined,
+          devtoolsImportPath: typeof args.devtoolsImportPath === "string" ? args.devtoolsImportPath : undefined,
+          functionName: typeof args.functionName === "string" ? args.functionName : undefined
+        });
+        let writtenPath = null;
+        if (typeof args.outPath === "string" && args.outPath.trim().length > 0) {
+          writtenPath = path.isAbsolute(args.outPath)
+            ? args.outPath
+            : path.resolve(REPO_ROOT, args.outPath);
+          fs.mkdirSync(path.dirname(writtenPath), { recursive: true });
+          fs.writeFileSync(writtenPath, generated.code, "utf8");
+        }
+        return {
+          exported: true,
+          mode: generated.mode,
+          example: preset.example ?? activeExample ?? "unknown",
+          path: writtenPath,
+          lineCount: generated.lineCount,
+          byteLength: generated.byteLength,
+          ...(writtenPath ? {} : { code: generated.code })
         };
       }
 

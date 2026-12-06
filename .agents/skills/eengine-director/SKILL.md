@@ -24,16 +24,17 @@ description: Use when authoring, lighting, lookdev-tuning, visually auditing, or
    node tools/ecp.mjs open sponza
    node tools/ecp.mjs cook path/to/scene.glb --mount --auto-frame
    ```
-3. **保存初始检查点**：先 `call scene checkpoint_save '{"name":"base"}'`，确保所有实验均可一键无损回退。
+3. **保存检查点 & 撤销栈**：先 `call scene checkpoint_save '{"name":"base"}'`，且所有相机/灯光/材质/Lookdev 修改自动记录内存撤销栈，可随时 `undo` / `redo` / `history` 无损回退。
 4. **空间拾取与精确布光**：
-   - 用 `pick 0.5 0.5` 或 `pixel 0.5 0.5` 读取 GPU 真实 Reverse-Z 深度、`worldPos`、几何法线、线形 HDR 亮度、VisibilityKey 及命中材质/网格。
+   - 用 `pick 0.5 0.5` 或 `pixel 0.5 0.5` 读取 GPU 真实 Reverse-Z 深度、`worldPos`、几何法线、线形 HDR 亮度、VisibilityKey 及命中材质/实例（同时兼容场景图与离线 cooked 虚拟几何场景）。
+   - 用 `scan-hdr [--threshold 100]` 单次 GPU Compute 扫全帧定位 NaN / Inf / 负值 / 过亮火萤像素及其对应网格与材质。
    - 基于真实世界坐标用 `call scene upsert_light` 布置 `rectArea` / `spot` / `point` / `directional` 光源，或用 `call scene patch_lookdev` 调太阳方位、大气/体积雾、天气、曝光与后处理。
 5. **四宫格诊断与基线对照**：
    - `contact-sheet --views none,base-color,shading-normal,roughness`（或 `none,gi-diffuse,ambient-occlusion,depth`）一次看清材质、法线、粗糙度、AO 与 GI。
    - 若有 Cycles 参考图或改前截图，用 `diff baseline.png` 直接输出 SSIM / PSNR / MAE 与差异热力图。
 6. **60 FPS 性能门禁与双向写回**：
    - 用 `perf --frames 32 --warmup 8` 或 `abba` 确认无硬件时间戳回退与超预算 Pass，用 `memory` 核查显存分布。
-   - 达标后 `preset-export scene-lookdev.preset.json` 导出 `eengine-scene-preset-v2` 落盘，作为版本化场景预设。
+   - 达标后 `preset-export scene-lookdev.preset.json` 导出 `eengine-scene-preset-v2` 落盘，或直接 `export-code scene-lookdev.ts [--mode standalone|preset]` 一键生成可直接嵌入源码的 TypeScript 代码。
 
 ## 工作流 2：日常渲染 / Shader 调试
 

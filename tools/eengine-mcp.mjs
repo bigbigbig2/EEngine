@@ -89,21 +89,23 @@ const MCP_TOOLS = [
   {
     name: "ecp_inspect_pixel",
     description:
-      "GPU Pixel Inspector & Spatial Pick at normalized (u,v) or pixel (x,y). Reads true Reverse-Z depth, worldPos, geometricNormal, linear HDR RGBA (with NaN/Inf detection), VisibilityKey, mesh & material.",
+      "GPU Pixel Inspector, Spatial Pick (compatible with both scene-graph & cooked virtual-geometry scenes), and full-frame HDR NaN/Inf/firefly scanner (set scanAnomalies=true).",
     inputSchema: {
       type: "object",
       properties: {
         u: { type: "number", description: "Normalized horizontal coordinate 0..1 (default 0.5)" },
         v: { type: "number", description: "Normalized vertical coordinate 0..1 (default 0.5)" },
         x: { type: "number", description: "Optional integer pixel X" },
-        y: { type: "number", description: "Optional integer pixel Y" }
+        y: { type: "number", description: "Optional integer pixel Y" },
+        scanAnomalies: { type: "boolean", description: "If true, runs single-dispatch full-frame GPU HDR NaN/Inf/negative/firefly scan instead of single-pixel probe" },
+        fireflyThreshold: { type: "number", description: "Luminance threshold for firefly detection when scanAnomalies=true (default 100)" }
       }
     }
   },
   {
     name: "ecp_lookdev",
     description:
-      "Authoring & Lookdev controls: camera placement/orbit/frame_bounds/preset, light upsert/remove, material patching, lookdev/weather/post-process patching, scene inspection, and Preset v2 checkpoints.",
+      "Authoring & Lookdev controls: camera placement/orbit/frame_bounds/preset, light upsert/remove, material patching, lookdev/weather/post-process patching, scene inspection, undo/redo/checkpoints, and Preset v2 JSON or TypeScript code export.",
     inputSchema: {
       type: "object",
       properties: {
@@ -111,7 +113,7 @@ const MCP_TOOLS = [
         action: {
           type: "string",
           description:
-            "camera: get|set|preset|orbit|frame_bounds|sweep_step; scene: inspect|mutate_node|upsert_light|remove_light|patch_material|patch_lookdev|mount_glb|checkpoint_save|checkpoint_restore|checkpoint_list|preset_export|preset_apply"
+            "camera: get|set|preset|orbit|frame_bounds|sweep_step; scene: inspect|mutate_node|upsert_light|remove_light|patch_material|patch_lookdev|mount_glb|checkpoint_save|checkpoint_restore|checkpoint_list|undo|redo|history|preset_export|preset_apply|export_code"
         },
         args: { type: "object", description: "Action-specific arguments" }
       },
@@ -240,6 +242,12 @@ async function dispatchTool(name, args = {}) {
       return makeToolResult(meta, base64 || null);
     }
     case "ecp_inspect_pixel": {
+      if (args.scanAnomalies === true) {
+        const res = await daemonRpc("visual", "scan_anomalies", {
+          fireflyThreshold: args.fireflyThreshold
+        });
+        return makeToolResult(res);
+      }
       const res = await daemonRpc("visual", "inspect_pixel", args);
       return makeToolResult(res);
     }

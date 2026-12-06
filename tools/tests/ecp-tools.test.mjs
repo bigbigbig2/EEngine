@@ -17,6 +17,7 @@ import {
   encodePng
 } from "../ecp/image-analysis.mjs";
 import { MCP_TOOLS } from "../eengine-mcp.mjs";
+import { generatePresetTypeScript } from "../ecp/preset-codegen.mjs";
 
 function makeGradientRgba(width, height, biasR = 0) {
   const rgba = new Uint8Array(width * height * 4);
@@ -132,4 +133,35 @@ test("MCP server exposes concise 9-tool progressive disclosure catalog", () => {
     assert.ok(tool.description.length > 20);
     assert.equal(tool.inputSchema.type, "object");
   }
+});
+
+test("preset-codegen emits valid standalone and preset TypeScript write-back modules", () => {
+  const samplePreset = {
+    schema: "eengine-scene-preset-v2",
+    example: "bistro-texture-compression",
+    exportedAt: "2026-12-06T18:00:00.000Z",
+    camera: { position: [1, 2, 3], target: [0, 1, 0], fovDegrees: 42, near: 0.1, far: 400 },
+    output: { internalResolutionScale: 0.75, toneMapping: "engine", presentationExposure: 1.15, bloomEnabled: true },
+    lighting: {
+      shadowVisibilityEnabled: true,
+      lights: [
+        { name: "HeroSoftbox", kind: "rectArea", position: [2, 3, -1], target: [0, 1, 0], color: [1, 0.9, 0.8], intensity: 45, width: 2.5, height: 1.5, twoSided: true },
+        { name: "RimPoint", kind: "point", position: [-2, 2, 1], color: [0.6, 0.8, 1], intensity: 12, distance: 10 }
+      ]
+    },
+    materialOverrides: [{ name: "WoodTable", roughness_factor: 0.18, metallic_factor: 0.05 }]
+  };
+
+  const standalone = generatePresetTypeScript(samplePreset, { mode: "standalone" });
+  assert.equal(standalone.mode, "standalone");
+  assert.ok(standalone.code.includes("new RectAreaLight()"));
+  assert.ok(standalone.code.includes("new PointLight()"));
+  assert.ok(standalone.code.includes("camera.position.set(1, 2, 3)"));
+  assert.ok(standalone.code.includes("renderer.setToneMapping(\"engine\")"));
+  assert.ok(standalone.code.includes("WoodTable"));
+
+  const presetMode = generatePresetTypeScript(samplePreset, { mode: "preset" });
+  assert.equal(presetMode.mode, "preset");
+  assert.ok(presetMode.code.includes("applyScenePresetV2"));
+  assert.ok(presetMode.code.includes("TUNED_SCENE_PRESET_V2"));
 });

@@ -10,6 +10,7 @@ import {
   stopDaemon
 } from "./ecp/client.mjs";
 import { readGpuLockStatus } from "./ecp/gpu-lock.mjs";
+import { generatePresetTypeScript } from "./ecp/preset-codegen.mjs";
 
 const USAGE = `EEngine Control Plane (ECP v1) CLI
 
@@ -28,11 +29,16 @@ Usage:
   node tools/ecp.mjs sweep --start-pos x,y,z --end-pos x,y,z --start-target x,y,z --end-target x,y,z [--steps 12] [--out file.png]
   node tools/ecp.mjs pick [u] [v] [--x px --y py]
   node tools/ecp.mjs pixel [u] [v] [--x px --y py]
+  node tools/ecp.mjs scan-hdr [--threshold 100]
+  node tools/ecp.mjs undo
+  node tools/ecp.mjs redo
+  node tools/ecp.mjs history
   node tools/ecp.mjs perf [--frames 32] [--warmup 8] [--profile daily|work|visibility]
   node tools/ecp.mjs abba <json-or-file.json>
   node tools/ecp.mjs memory
   node tools/ecp.mjs preset-export [out.json]
   node tools/ecp.mjs preset-apply <preset.json>
+  node tools/ecp.mjs export-code [out.ts] [--mode standalone|preset] [--from preset.json] [--import-path path] [--fn name]
   node tools/ecp.mjs cook <input.glb> [--out dir] [--mount] [--auto-frame]
   node tools/ecp.mjs toolsets
   node tools/ecp.mjs call <domain> <action> [json-or-@file.json]
@@ -295,6 +301,26 @@ async function main() {
       printJson(result);
       return;
     }
+    case "scan-hdr": {
+      printJson(
+        await daemonRpc("visual", "scan_anomalies", {
+          fireflyThreshold: flags.threshold ? Number(flags.threshold) : undefined
+        })
+      );
+      return;
+    }
+    case "undo": {
+      printJson(await daemonRpc("scene", "undo", {}));
+      return;
+    }
+    case "redo": {
+      printJson(await daemonRpc("scene", "redo", {}));
+      return;
+    }
+    case "history": {
+      printJson(await daemonRpc("scene", "history", {}));
+      return;
+    }
     case "perf": {
       const result = await daemonRpc("perf", "capture", {
         frames: flags.frames ? Number(flags.frames) : 32,
@@ -334,6 +360,53 @@ async function main() {
       }
       const preset = parseJsonOrFile(positionals[0]);
       printJson(await daemonRpc("scene", "preset_apply", { preset }));
+      return;
+    }
+    case "export-code": {
+      const mode = flags.mode === "preset" ? "preset" : "standalone";
+      const engineImportPath = typeof flags["import-path"] === "string" ? flags["import-path"] : undefined;
+      const devtoolsImportPath = typeof flags["devtools-import-path"] === "string" ? flags["devtools-import-path"] : undefined;
+      const functionName = typeof flags.fn === "string" ? flags.fn : undefined;
+      const outPath = positionals[0]
+        ? path.isAbsolute(positionals[0])
+          ? positionals[0]
+          : path.resolve(process.cwd(), positionals[0])
+        : null;
+      if (typeof flags.from === "string") {
+        const preset = parseJsonOrFile(flags.from);
+        const generated = generatePresetTypeScript(preset, {
+          mode,
+          engineImportPath,
+          devtoolsImportPath,
+          functionName
+        });
+        if (outPath) {
+          fs.mkdirSync(path.dirname(outPath), { recursive: true });
+          fs.writeFileSync(outPath, generated.code, "utf8");
+          printJson({
+            exported: true,
+            mode: generated.mode,
+            path: outPath,
+            lineCount: generated.lineCount,
+            byteLength: generated.byteLength
+          });
+        } else {
+          process.stdout.write(generated.code);
+        }
+        return;
+      }
+      const res = await daemonRpc("scene", "export_code", {
+        mode,
+        outPath: outPath ?? undefined,
+        engineImportPath,
+        devtoolsImportPath,
+        functionName
+      });
+      if (!outPath && typeof res.code === "string") {
+        process.stdout.write(res.code);
+      } else {
+        printJson(res);
+      }
       return;
     }
     case "cook": {

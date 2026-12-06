@@ -918,11 +918,17 @@ export function applyScenePresetV2(
   if (preset.materialOverrides && preset.materialOverrides.length > 0 && scene) {
     const materials = collectSceneMaterials(scene, renderer);
     const byName = new Map<string, StandardMaterial[]>();
-    for (const mat of materials) {
-      const key = mat.name || "";
-      const list = byName.get(key) ?? [];
+    for (let i = 0; i < materials.length; i++) {
+      const mat = materials[i]!;
+      const canonical = mat.name && mat.name.trim().length > 0 ? mat.name : `Material#${i}`;
+      const list = byName.get(canonical) ?? [];
       list.push(mat);
-      byName.set(key, list);
+      byName.set(canonical, list);
+      if (canonical !== `Material#${i}`) {
+        const idxList = byName.get(`Material#${i}`) ?? [];
+        idxList.push(mat);
+        byName.set(`Material#${i}`, idxList);
+      }
     }
     for (const override of preset.materialOverrides) {
       const matches = byName.get(override.name);
@@ -948,8 +954,9 @@ export function applyScenePresetV2(
 
 export function computeSceneWorldBounds(
   scene: Scene,
-  nodeFilter?: string
-): { min: Vec3Tuple; max: Vec3Tuple; center: Vec3Tuple; radius: number; meshCount: number } | null {
+  nodeFilter?: string,
+  renderer?: Renderer
+): { min: Vec3Tuple; max: Vec3Tuple; center: Vec3Tuple; radius: number; meshCount: number; source: "scene-graph" | "cooked-virtual-geometry" } | null {
   let minX = Infinity;
   let minY = Infinity;
   let minZ = Infinity;
@@ -996,6 +1003,61 @@ export function computeSceneWorldBounds(
   for (const root of scene.root.children) {
     visit(root as unknown as Parameters<typeof visit>[0]);
   }
+  let boundsSource: "scene-graph" | "cooked-virtual-geometry" = "scene-graph";
+  if (meshCount === 0 && renderer) {
+    const pubSource = renderer.graphics.render_world_if_created?.publicationSource(scene);
+    if (pubSource && pubSource.count > 0) {
+      boundsSource = "cooked-virtual-geometry";
+      const hasAabb =
+        pubSource.boundsMin !== undefined &&
+        pubSource.boundsMax !== undefined &&
+        pubSource.boundsMin.length >= pubSource.count * 3 &&
+        pubSource.boundsMax.length >= pubSource.count * 3;
+      for (let i = 0; i < pubSource.count; i++) {
+        if (filterLower) {
+          const matIdx = pubSource.materialIndices[i];
+          const matName = matIdx !== undefined ? (pubSource.materials[matIdx]?.name ?? "") : "";
+          const instName = `cookedinstance#${i}`;
+          if (!instName.includes(filterLower) && !matName.toLowerCase().includes(filterLower)) {
+            continue;
+          }
+        }
+        if (hasAabb) {
+          const o = i * 3;
+          const x0 = pubSource.boundsMin![o]!;
+          const y0 = pubSource.boundsMin![o + 1]!;
+          const z0 = pubSource.boundsMin![o + 2]!;
+          const x1 = pubSource.boundsMax![o]!;
+          const y1 = pubSource.boundsMax![o + 1]!;
+          const z1 = pubSource.boundsMax![o + 2]!;
+          if (Number.isFinite(x0) && Number.isFinite(x1)) {
+            minX = Math.min(minX, x0);
+            minY = Math.min(minY, y0);
+            minZ = Math.min(minZ, z0);
+            maxX = Math.max(maxX, x1);
+            maxY = Math.max(maxY, y1);
+            maxZ = Math.max(maxZ, z1);
+            meshCount++;
+          }
+        } else if (pubSource.boundsSpheres.length >= (i + 1) * 4) {
+          const o = i * 4;
+          const sx = pubSource.boundsSpheres[o]!;
+          const sy = pubSource.boundsSpheres[o + 1]!;
+          const sz = pubSource.boundsSpheres[o + 2]!;
+          const sr = Math.max(0, pubSource.boundsSpheres[o + 3]!);
+          if (Number.isFinite(sx) && Number.isFinite(sr)) {
+            minX = Math.min(minX, sx - sr);
+            minY = Math.min(minY, sy - sr);
+            minZ = Math.min(minZ, sz - sr);
+            maxX = Math.max(maxX, sx + sr);
+            maxY = Math.max(maxY, sy + sr);
+            maxZ = Math.max(maxZ, sz + sr);
+            meshCount++;
+          }
+        }
+      }
+    }
+  }
   if (meshCount === 0 || !Number.isFinite(minX)) {
     return null;
   }
@@ -1008,6 +1070,7 @@ export function computeSceneWorldBounds(
     max: roundVec3(maxX, maxY, maxZ, 4),
     center: roundVec3(cx, cy, cz, 4),
     radius: roundNum(radius, 4),
-    meshCount
+    meshCount,
+    source: boundsSource
   };
 }
