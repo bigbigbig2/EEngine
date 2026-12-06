@@ -23,6 +23,7 @@ import { prepareRendererProfile } from "./RendererInstrumentation.js";
 import { summarizeSeries } from "./Statistics.js";
 import type { ScreenSpaceReflectionResolution } from "../render/reflections/ScreenSpaceReflectionsSettings.js";
 import { loadModel } from "../loaders/loadModel.js";
+import { loadAssetRelease, type AssetReleaseScene } from "../loaders/loadAssetRelease.js";
 import {
   applyCameraPose,
   applyLightSpecToInstance,
@@ -119,6 +120,7 @@ export const ECP_TOOLSETS: readonly EcpToolsetSpec[] = Object.freeze([
       { action: "patch_material", summary: "Patch PBR parameters on named/indexed StandardMaterial(s)", params: { name: "string?", index: "number?", diffuse_color: "[r,g,b,a]?", roughness_factor: "number?", metallic_factor: "number?" } },
       { action: "patch_lookdev", summary: "Apply a partial ScenePresetV2 patch (output, lighting, exposure, postProcess, environment, weather)" },
       { action: "mount_glb", summary: "Load and mount a glTF/GLB URL into the live scene and prepare GPU residency", params: { url: "string", name: "string?", position: "[x,y,z]?", scale: "number?", autoFrame: "boolean?" } },
+      { action: "mount_cooked", summary: "Load and attach an immutable offline-cooked AssetRelease (release.json) directly into the live scene", params: { url: "string", autoFrame: "boolean?", replaceScene: "boolean?" } },
       { action: "checkpoint_save", summary: "Save full ScenePresetV2 checkpoint in memory for instant rollback", params: { name: "string?" } },
       { action: "checkpoint_restore", summary: "Restore a named in-memory ScenePresetV2 checkpoint", params: { name: "string?" } },
       { action: "checkpoint_list", summary: "List saved in-memory checkpoint names and timestamps" },
@@ -473,6 +475,7 @@ export class EngineAgentBridge {
   private readonly managedLights = new Set<string>();
   private readonly materialOverrides = new Map<string, MaterialOverrideV2>();
   private readonly materialBaselines = new Map<string, MaterialOverrideV2>();
+  private mountedRelease: AssetReleaseScene | null = null;
   private uiVisible = true;
 
   // Lazy GPU pixel probe & HDR anomaly scan resources (0 B until invoked).
@@ -1594,6 +1597,112 @@ export class EngineAgentBridge {
           framed = this.handleCamera("frame_bounds", { node: mountName });
         }
         return { mounted: true, name: mountName, url, framed };
+      }
+      case "mount_cooked": {
+        const url = typeof args.url === "string" ? args.url : "";
+        if (!url) {
+          throw new Error("mount_cooked requires a 'url' pointing to release.json");
+        }
+        const activeRenderer = this.requireRenderer();
+        const replaceScene = args.replaceScene !== false;
+        // Fetch and verify release metadata BEFORE releasing the active scene so
+        // requestAnimationFrame cannot re-prepare an empty CPU scene in the gap.
+        const source = await loadAssetRelease(url, undefined, undefined, { rangeConcurrency: 8 });
+        try {
+          if (replaceScene) {
+            if (activeRenderer.graphics.render_world_if_created?.runtime(scene)) {
+              await activeRenderer.releaseScene(scene);
+            }
+            if (this.mountedRelease) {
+              await this.mountedRelease.close();
+              this.mountedRelease = null;
+            }
+            for (const child of [...scene.root.children]) {
+              const isLight = (child as unknown as { isLight?: boolean }).isLight === true;
+              if (!isLight) {
+                scene.remove(child);
+              }
+            }
+          }
+          this.mountedRelease = source;
+          const b = source.product.bounds;
+          const center: Vec3Tuple = [
+            roundNum((b[0]! + b[3]!) * 0.5, 4),
+            roundNum((b[1]! + b[4]!) * 0.5, 4),
+            roundNum((b[2]! + b[5]!) * 0.5, 4)
+          ];
+          const radius = roundNum(
+            Math.max(1e-3, Math.hypot(b[3]! - b[0]!, b[4]! - b[1]!, b[5]! - b[2]!) * 0.5),
+            4
+          );
+          let framed: unknown = null;
+          if (args.autoFrame !== false && camera) {
+            const halfFov = Math.max(0.1, camera.fovRadians * 0.5);
+            const dist = (radius / Math.sin(halfFov)) * 1.35;
+            const yawRad =
+              typeof args.yawDeg === "number" && Number.isFinite(args.yawDeg)
+                ? (args.yawDeg * Math.PI) / 180
+                : (35 * Math.PI) / 180;
+            const pitchRad =
+              typeof args.pitchDeg === "number" && Number.isFinite(args.pitchDeg)
+                ? (args.pitchDeg * Math.PI) / 180
+                : (20 * Math.PI) / 180;
+            const pos: Vec3Tuple = [
+              center[0] + dist * Math.cos(pitchRad) * Math.sin(yawRad),
+              center[1] + dist * Math.sin(pitchRad),
+              center[2] + dist * Math.cos(pitchRad) * Math.cos(yawRad)
+            ];
+            const orbitCtrl = controls as { maxDistance?: number } | undefined;
+            if (orbitCtrl && typeof orbitCtrl.maxDistance === "number" && orbitCtrl.maxDistance < dist * 3) {
+              orbitCtrl.maxDistance = dist * 4;
+            }
+            applyCameraPose(camera, { position: pos, target: center }, controls, activeRenderer, true);
+            framed = extractCameraPresetV2(camera, controls);
+          }
+          await activeRenderer.attachAssetRelease(scene, source, { camera });
+          activeRenderer.invalidateTemporalHistory();
+          // Wait until cooked geometry/materials finish initial streaming & render live frames.
+          const settleAbort = new AbortController();
+          const settleTimer = setTimeout(() => settleAbort.abort(), 15000);
+          try {
+            await activeRenderer.whenSceneSettled(scene, settleAbort.signal);
+          } catch {
+            // Bounded wait: proceed if view refinement is still streaming beyond 15s.
+          } finally {
+            clearTimeout(settleTimer);
+          }
+          const startFrame = activeRenderer.frame_count;
+          const deadline = performance.now() + 8000;
+          while (
+            (activeRenderer.frame_count < startFrame + 4 ||
+              activeRenderer.inspectSurfaceProducts() === null) &&
+            performance.now() < deadline
+          ) {
+            await nextAnimationFrame();
+          }
+          await activeRenderer.device.queue.onSubmittedWorkDone();
+          return {
+            mounted: true,
+            mode: "cooked",
+            releaseId: source.release.root.releaseId,
+            url,
+            materialCount: source.materials.length,
+            imageCount: source.product.images.length,
+            bounds: {
+              min: [roundNum(b[0]!, 4), roundNum(b[1]!, 4), roundNum(b[2]!, 4)],
+              max: [roundNum(b[3]!, 4), roundNum(b[4]!, 4), roundNum(b[5]!, 4)],
+              center,
+              radius
+            },
+            framed
+          };
+        } catch (error) {
+          if (this.mountedRelease === source) {
+            this.mountedRelease = null;
+          }
+          await source.close().catch(() => {});
+          throw error;
+        }
       }
       case "checkpoint_save": {
         const name = typeof args.name === "string" && args.name.trim().length > 0 ? args.name.trim() : "default";

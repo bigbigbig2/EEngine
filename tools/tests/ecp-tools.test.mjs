@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -164,4 +165,64 @@ test("preset-codegen emits valid standalone and preset TypeScript write-back mod
   assert.equal(presetMode.mode, "preset");
   assert.ok(presetMode.code.includes("applyScenePresetV2"));
   assert.ok(presetMode.code.includes("TUNED_SCENE_PRESET_V2"));
+});
+
+test("MCP stdio server completes JSON-RPC 2.0 initialize and tools/list handshake over real pipes", async () => {
+  const mcpScript = path.resolve(import.meta.dirname, "../eengine-mcp.mjs");
+  const child = spawn(process.execPath, [mcpScript], {
+    stdio: ["pipe", "pipe", "pipe"],
+    windowsHide: true
+  });
+  try {
+    const responses = [];
+    let buffer = "";
+    const waitForCount = (n) =>
+      new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`Timed out waiting for ${n} MCP responses (got ${responses.length})`)), 8000);
+        const check = () => {
+          if (responses.length >= n) {
+            clearTimeout(timer);
+            resolve();
+          }
+        };
+        child.stdout.on("data", (chunk) => {
+          buffer += chunk.toString("utf8");
+          let nl;
+          while ((nl = buffer.indexOf("\n")) >= 0) {
+            const line = buffer.slice(0, nl).trim();
+            buffer = buffer.slice(nl + 1);
+            if (line) {
+              responses.push(JSON.parse(line));
+              check();
+            }
+          }
+        });
+        child.once("error", (err) => {
+          clearTimeout(timer);
+          reject(err);
+        });
+      });
+
+    const waitTwo = waitForCount(2);
+    child.stdin.write(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "unit-test", version: "1.0" } }
+      }) + "\n"
+    );
+    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
+    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }) + "\n");
+
+    await waitTwo;
+    assert.equal(responses[0].id, 1);
+    assert.equal(responses[0].result.serverInfo.name, "eengine-ecp");
+    assert.equal(responses[1].id, 2);
+    assert.equal(responses[1].result.tools.length, 9);
+    assert.ok(responses[1].result.tools.some((t) => t.name === "ecp_hotswap"));
+  } finally {
+    child.stdin.end();
+    child.kill();
+  }
 });

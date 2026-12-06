@@ -23,6 +23,8 @@ description: Use when authoring, lighting, lookdev-tuning, visually auditing, or
    ```bash
    node tools/ecp.mjs open sponza
    node tools/ecp.mjs cook path/to/scene.glb --mount --auto-frame
+   # 或直接挂载已有离线烹饪产物（release.json 目录）
+   node tools/ecp.mjs mount-cooked path/to/cooked-release/
    ```
 3. **保存检查点 & 撤销栈**：先 `call scene checkpoint_save '{"name":"base"}'`，且所有相机/灯光/材质/Lookdev 修改自动记录内存撤销栈，可随时 `undo` / `redo` / `history` 无损回退。
 4. **空间拾取与精确布光**：

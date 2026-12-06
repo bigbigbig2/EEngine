@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import http from "node:http";
 import crypto from "node:crypto";
@@ -181,14 +182,31 @@ function createEcpLocalAssetsPlugin(mountedFiles) {
     configureServer(server) {
       server.middlewares.use("/ecp-local", (req, res, next) => {
         const cleanUrl = (req.url || "").split("?")[0];
-        const parts = cleanUrl.replace(/^\/+/, "").split("/");
+        const parts = cleanUrl.replace(/^\/+/, "").split("/").filter(Boolean);
         const mountId = parts[0];
-        const filePath = mountId ? mountedFiles.get(mountId) : null;
-        if (!filePath || !fs.existsSync(filePath)) {
+        const mountedTarget = mountId ? mountedFiles.get(mountId) : null;
+        if (!mountedTarget || !fs.existsSync(mountedTarget)) {
           next();
           return;
         }
+        let filePath = mountedTarget;
+        const rootStat = fs.statSync(mountedTarget);
+        if (rootStat.isDirectory()) {
+          const relParts = parts.slice(1).map((seg) => decodeURIComponent(seg));
+          const resolvedRoot = path.resolve(mountedTarget);
+          const candidate = path.resolve(resolvedRoot, ...relParts);
+          const relCheck = path.relative(resolvedRoot, candidate);
+          if (relCheck.startsWith("..") || path.isAbsolute(relCheck) || !fs.existsSync(candidate)) {
+            next();
+            return;
+          }
+          filePath = candidate;
+        }
         const stat = fs.statSync(filePath);
+        if (stat.isDirectory()) {
+          next();
+          return;
+        }
         const ext = path.extname(filePath).toLowerCase();
         const mime =
           ext === ".glb"
@@ -930,7 +948,7 @@ async function main() {
 
         const applyLeg = async (legPatch, legEffects) => {
           if (legPatch && Object.keys(legPatch).length > 0) {
-            await callBridge("scene", "patch_lookdev", legPatch);
+            await callBridge("scene", "patch_lookdev", { ...legPatch, recordUndo: false });
           }
           if (legEffects && Object.keys(legEffects).length > 0) {
             await callBridge("perf", "set_effects", legEffects);
@@ -949,12 +967,51 @@ async function main() {
           return { legId, cap };
         };
 
+        // Snapshot full ScenePresetV2 before ABBA so we restore exact original state in finally.
+        let savedPreset = null;
+        try {
+          savedPreset = await callBridge("scene", "preset_export", {});
+        } catch {
+          savedPreset = null;
+        }
+
         // Strict serial A1 -> B1 -> B2 -> A2 protocol to detect and cancel thermal drift.
         const legs = [];
-        legs.push(await runLeg(`${labelA}#1`, args.patchA, args.effectsA));
-        legs.push(await runLeg(`${labelB}#1`, args.patchB, args.effectsB));
-        legs.push(await runLeg(`${labelB}#2`, args.patchB, args.effectsB));
-        legs.push(await runLeg(`${labelA}#2`, args.patchA, args.effectsA));
+        let canonicalCompare = null;
+        try {
+          legs.push(await runLeg(`${labelA}#1`, args.patchA, args.effectsA));
+          legs.push(await runLeg(`${labelB}#1`, args.patchB, args.effectsB));
+          legs.push(await runLeg(`${labelB}#2`, args.patchB, args.effectsB));
+          legs.push(await runLeg(`${labelA}#2`, args.patchA, args.effectsA));
+          if (legs[0]?.cap?.document && legs[1]?.cap?.document) {
+            try {
+              const rawCmp = await callBridge("perf", "compare", {
+                baseline: legs[0].cap.document,
+                candidate: legs[1].cap.document
+              });
+              canonicalCompare = {
+                comparable: rawCmp.comparable,
+                note: rawCmp.note,
+                rowCount: Array.isArray(rawCmp.rows) ? rawCmp.rows.length : 0,
+                compatibleRowCount: Array.isArray(rawCmp.rows)
+                  ? rawCmp.rows.filter((r) => r.compatible).length
+                  : 0,
+                differentConditions: Array.isArray(rawCmp.conditions)
+                  ? rawCmp.conditions.filter((c) => c.status !== "equal").map((c) => c.name)
+                  : []
+              };
+            } catch (cmpErr) {
+              canonicalCompare = { error: cmpErr instanceof Error ? cmpErr.message : String(cmpErr) };
+            }
+          }
+        } finally {
+          if (savedPreset) {
+            try {
+              await callBridge("scene", "preset_apply", { preset: savedPreset, recordUndo: false });
+              await callBridge("visual", "wait_settle", { frames: 2 });
+            } catch {}
+          }
+        }
 
         const a1 = legs[0].cap;
         const b1 = legs[1].cap;
@@ -1028,11 +1085,13 @@ async function main() {
             stable: (aDriftPct ?? 0) <= 5 && (bDriftPct ?? 0) <= 5
           },
           scopeDeltas,
+          canonicalCompare,
+          restoredState: Boolean(savedPreset),
           legs: legs.map((l) => ({ legId: l.legId, ...stripDoc(l.cap) }))
         };
       }
 
-      // ── Daemon-level Offline Asset Cook & Local Mount ──
+      // ── Daemon-level Offline Asset Cook & Local Cooked Release Mount ──
       if (domain === "pipeline" && action === "cook") {
         if (!args.input) {
           throw new Error("pipeline.cook requires 'input' (.glb file path)");
@@ -1044,23 +1103,69 @@ async function main() {
           throw new Error(`Input file not found: ${inputPath}`);
         }
         const baseName = path.basename(inputPath, path.extname(inputPath));
-        const outputDir = args.outputDir
+        const releaseDir = args.outputDir
           ? path.isAbsolute(args.outputDir)
             ? args.outputDir
             : path.resolve(REPO_ROOT, args.outputDir)
           : path.join(ECP_DIR, "cooked", baseName);
-        fs.mkdirSync(outputDir, { recursive: true });
+        const cookScratchDir = path.join(releaseDir, ".cook");
+        fs.mkdirSync(cookScratchDir, { recursive: true });
 
         const cookerScript = path.join(REPO_ROOT, "engine", "tools", "cook-offline-scene.mjs");
-        const cliArgs = [cookerScript, "--input", inputPath, "--output", outputDir];
-        if (typeof args.workers === "number" && args.workers > 0) {
-          cliArgs.push("--workers", String(Math.floor(args.workers)));
+        const workers =
+          typeof args.workers === "number" && Number.isInteger(args.workers) && args.workers >= 1 && args.workers <= 8
+            ? args.workers
+            : 4;
+        const cliArgs = [cookerScript, inputPath, cookScratchDir, String(workers)];
+        if (args.vt !== false) {
+          cliArgs.push("--vt");
+        }
+        if (args.fixed !== false) {
+          cliArgs.push("--fixed");
+        }
+        if (typeof args.profile === "string" && args.profile.length > 0) {
+          cliArgs.push("--profile", args.profile);
         }
 
         const t0 = Date.now();
+        // On Windows, native tools inside a repo directory can fail with 0xC0000142 / ACL error 5;
+        // automatically reuse or stage %LOCALAPPDATA%\EEngine\native-tools when EENGINE_NATIVE_TOOL_DIR is unset.
+        const cookEnv = { ...process.env };
+        if (!cookEnv.EENGINE_NATIVE_TOOL_DIR) {
+          const defaultToolDir = process.env.LOCALAPPDATA
+            ? path.join(process.env.LOCALAPPDATA, "EEngine", "native-tools")
+            : path.join(os.homedir(), ".cache", "eengine", "native-tools");
+          const expectedExe = path.join(
+            defaultToolDir,
+            process.platform === "win32" ? "eengine-asset-cooker.exe" : "eengine-asset-cooker"
+          );
+          if (!fs.existsSync(expectedExe)) {
+            const stageScript = path.join(REPO_ROOT, "engine", "tools", "stage-native-tools.mjs");
+            if (fs.existsSync(stageScript)) {
+              await new Promise((resolve, reject) => {
+                const stager = spawn(process.execPath, [stageScript, defaultToolDir], {
+                  cwd: REPO_ROOT,
+                  windowsHide: true,
+                  stdio: ["ignore", "pipe", "pipe"]
+                });
+                let err = "";
+                stager.stderr.on("data", (d) => (err += d.toString()));
+                stager.on("error", reject);
+                stager.on("close", (code) =>
+                  code === 0 ? resolve() : reject(new Error(`stage-native-tools exited ${code}: ${err}`))
+                );
+              });
+            }
+          }
+          if (fs.existsSync(expectedExe)) {
+            cookEnv.EENGINE_NATIVE_TOOL_DIR = defaultToolDir;
+          }
+        }
         const cookResult = await new Promise((resolve, reject) => {
           const child = spawn(process.execPath, cliArgs, {
             cwd: REPO_ROOT,
+            env: cookEnv,
+            windowsHide: true,
             stdio: ["ignore", "pipe", "pipe"]
           });
           let stdout = "";
@@ -1077,23 +1182,43 @@ async function main() {
           });
         });
 
+        // Publish immutable AssetRelease package (release.json + locators/ + shards/ + startup/)
+        const { publishScenePackage } = await import(
+          pathToFileURL(path.join(REPO_ROOT, "engine", "tools", "extreme-web-asset", "scene-package.mjs")).href
+        );
+        const published = await publishScenePackage(cookScratchDir, releaseDir, { prune: true });
+        const releaseJsonPath = path.join(releaseDir, "release.json");
+
         let mounted = null;
         if (args.mount === true && activeUrl) {
-          const mountId = crypto.randomBytes(8).toString("hex");
-          mountedFiles.set(mountId, inputPath);
-          const localUrl = `${viteOrigin}/ecp-local/${mountId}/${encodeURIComponent(path.basename(inputPath))}`;
-          mounted = await callBridge("scene", "mount_glb", {
-            url: localUrl,
-            name: args.name || baseName,
-            position: args.position,
-            scale: args.scale,
-            autoFrame: args.autoFrame
-          });
+          if (args.mountMode === "glb") {
+            const mountId = crypto.randomBytes(8).toString("hex");
+            mountedFiles.set(mountId, inputPath);
+            const localUrl = `${viteOrigin}/ecp-local/${mountId}/${encodeURIComponent(path.basename(inputPath))}`;
+            mounted = await callBridge("scene", "mount_glb", {
+              url: localUrl,
+              name: args.name || baseName,
+              position: args.position,
+              scale: args.scale,
+              autoFrame: args.autoFrame
+            });
+          } else {
+            const mountId = crypto.randomBytes(8).toString("hex");
+            mountedFiles.set(mountId, releaseDir);
+            const releaseUrl = `${viteOrigin}/ecp-local/${mountId}/release.json`;
+            mounted = await callBridge("scene", "mount_cooked", {
+              url: releaseUrl,
+              autoFrame: args.autoFrame !== false,
+              replaceScene: args.replaceScene !== false
+            });
+          }
         }
         return {
           cooked: true,
           input: inputPath,
-          outputDir,
+          outputDir: releaseDir,
+          releaseJson: releaseJsonPath,
+          published,
           elapsedMs: Date.now() - t0,
           cookLogTail: cookResult.stdout.trim(),
           mounted
@@ -1335,6 +1460,22 @@ async function main() {
           mountedFiles.set(mountId, localPath);
           const servedUrl = `${viteOrigin}/ecp-local/${mountId}/${encodeURIComponent(path.basename(localPath))}`;
           return await callBridge("scene", "mount_glb", { ...args, url: servedUrl });
+        }
+      }
+
+      // Local directory / release.json helper for scene.mount_cooked.
+      if (domain === "scene" && action === "mount_cooked" && typeof args.url === "string" && !/^https?:\/\//i.test(args.url)) {
+        const localPath = path.isAbsolute(args.url) ? args.url : path.resolve(REPO_ROOT, args.url);
+        const releaseDir =
+          fs.existsSync(localPath) && fs.statSync(localPath).isDirectory()
+            ? localPath
+            : path.dirname(localPath);
+        const releaseFile = path.join(releaseDir, "release.json");
+        if (fs.existsSync(releaseFile)) {
+          const mountId = crypto.randomBytes(8).toString("hex");
+          mountedFiles.set(mountId, releaseDir);
+          const servedUrl = `${viteOrigin}/ecp-local/${mountId}/release.json`;
+          return await callBridge("scene", "mount_cooked", { ...args, url: servedUrl });
         }
       }
 

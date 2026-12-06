@@ -39,7 +39,8 @@ Usage:
   node tools/ecp.mjs preset-export [out.json]
   node tools/ecp.mjs preset-apply <preset.json>
   node tools/ecp.mjs export-code [out.ts] [--mode standalone|preset] [--from preset.json] [--import-path path] [--fn name]
-  node tools/ecp.mjs cook <input.glb> [--out dir] [--mount] [--auto-frame]
+  node tools/ecp.mjs cook <input.glb> [--out dir] [--workers N] [--mount] [--mount-raw] [--auto-frame]
+  node tools/ecp.mjs mount-cooked <release-dir|release.json> [--no-frame]
   node tools/ecp.mjs toolsets
   node tools/ecp.mjs call <domain> <action> [json-or-@file.json]
 `;
@@ -411,7 +412,7 @@ async function main() {
     }
     case "cook": {
       if (!positionals[0]) {
-        throw new Error("Usage: node tools/ecp.mjs cook <input.glb> [--out dir] [--mount] [--auto-frame]");
+        throw new Error("Usage: node tools/ecp.mjs cook <input.glb> [--out dir] [--workers N] [--mount] [--mount-raw] [--auto-frame]");
       }
       const result = await daemonRpc(
         "pipeline",
@@ -421,10 +422,22 @@ async function main() {
           outputDir: typeof flags.out === "string" ? flags.out : undefined,
           workers: flags.workers ? Number(flags.workers) : undefined,
           mount: Boolean(flags.mount),
-          autoFrame: Boolean(flags["auto-frame"])
+          mountMode: flags["mount-raw"] ? "glb" : "cooked",
+          autoFrame: flags["auto-frame"] !== undefined ? Boolean(flags["auto-frame"]) : true
         },
         { timeoutMs: 600000 }
       );
+      printJson(result);
+      return;
+    }
+    case "mount-cooked": {
+      if (!positionals[0]) {
+        throw new Error("Usage: node tools/ecp.mjs mount-cooked <release-dir|release.json> [--no-frame]");
+      }
+      const result = await daemonRpc("scene", "mount_cooked", {
+        url: positionals[0],
+        autoFrame: !flags["no-frame"]
+      });
       printJson(result);
       return;
     }
