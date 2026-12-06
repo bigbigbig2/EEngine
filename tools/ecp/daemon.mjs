@@ -380,8 +380,19 @@ async function main() {
       );
     };
 
-    const waitForBridgeReady = async (minFrames = 3, timeoutMs = 45000) => {
-      const deadline = Date.now() + timeoutMs;
+    const waitForBridgeReady = async (
+      minFrames = 3,
+      timeoutMs = 90000,
+      options = {}
+    ) => {
+      const waitSurface = options.waitSurface !== false;
+      const waitSettled = options.waitSettled === true;
+      const startAt = Date.now();
+      const deadline = startAt + timeoutMs;
+      let bridgeReadyMs = null;
+      let surfaceReadyMs = null;
+      let settledMs = null;
+      let lastStatus = null;
       while (Date.now() < deadline) {
         const status = await page.evaluate(() => {
           const bridge = globalThis.__EENGINE_ECP__;
@@ -394,14 +405,47 @@ async function main() {
             return null;
           }
         });
+        if (status) {
+          lastStatus = status;
+        }
         if (status && status.ready && status.frameCount >= minFrames) {
-          return status;
+          if (bridgeReadyMs === null) {
+            bridgeReadyMs = Date.now() - startAt;
+          }
+          const refPhase = status.sceneRefinement?.phase ?? null;
+          const isRefining =
+            status.bootstrapShading === true ||
+            (refPhase !== null && refPhase !== "view-settled" && refPhase !== "limited" && refPhase !== "failed" && refPhase !== "cancelled");
+          const surfaceOk =
+            !waitSurface ||
+            status.hasSurfaceProducts === true ||
+            (!isRefining && refPhase === null && status.frameCount >= minFrames + 8);
+          if (surfaceOk && surfaceReadyMs === null) {
+            surfaceReadyMs = Date.now() - startAt;
+          }
+          const settledOk =
+            !waitSettled ||
+            (!status.bootstrapShading &&
+              (refPhase === null || refPhase === "view-settled" || refPhase === "limited"));
+          if (surfaceOk && settledOk) {
+            if (settledMs === null) {
+              settledMs = Date.now() - startAt;
+            }
+            return {
+              status,
+              timings: {
+                bridgeReadyMs,
+                surfaceReadyMs,
+                ...(waitSettled ? { settledMs } : {})
+              }
+            };
+          }
         }
         await new Promise((r) => setTimeout(r, 80));
       }
       const recentErrors = pageLogs.slice(-10);
       throw new Error(
-        `Timed out after ${timeoutMs} ms waiting for EEngine ECP bridge to render >= ${minFrames} frames. Recent page logs: ${JSON.stringify(recentErrors)}`
+        `Timed out after ${timeoutMs} ms waiting for EEngine ECP bridge (minFrames=${minFrames}, waitSurface=${waitSurface}, waitSettled=${waitSettled}). Last status: ${JSON.stringify(lastStatus)}. Recent page logs: ${JSON.stringify(recentErrors)}`
       );
     };
 
@@ -449,15 +493,24 @@ async function main() {
         }
         const { url, exampleId } = resolveTargetUrl(target, viteOrigin, args.query);
         pageLogs.length = 0;
+        const timeoutMs = args.timeoutMs ?? 90000;
         const t0 = Date.now();
-        await page.goto(url, { waitUntil: "domcontentloaded", timeout: args.timeoutMs ?? 60000 });
+        await page.goto(url, { waitUntil: "domcontentloaded", timeout: timeoutMs });
+        const gotoDomMs = Date.now() - t0;
         activeExample = exampleId || target;
         activeUrl = url;
-        const status = await waitForBridgeReady(args.waitFrames ?? 4, args.timeoutMs ?? 60000);
-        if (args.hideUi !== false) {
+        const ready = await waitForBridgeReady(args.waitFrames ?? 4, timeoutMs, {
+          waitSurface: args.waitSurface !== false,
+          waitSettled: args.waitSettled === true
+        });
+        const tUi = Date.now();
+        if (args.hideUi !== false && ready.status.uiVisible !== false) {
           await callBridge("visual", "set_ui_visible", { visible: false });
+          await callBridge("visual", "wait_settle", { frames: 2 });
         }
+        const status = await callBridge("session", "status", {});
         const health = await callBridge("session", "health", {});
+        const uiAndHealthMs = Date.now() - tUi;
         writeStateFile();
         return {
           opened: true,
@@ -465,6 +518,14 @@ async function main() {
           exampleId: activeExample,
           url,
           loadMs: Date.now() - t0,
+          timings: {
+            gotoDomMs,
+            bridgeReadyMs: ready.timings.bridgeReadyMs,
+            surfaceReadyMs: ready.timings.surfaceReadyMs,
+            ...(ready.timings.settledMs !== undefined ? { settledMs: ready.timings.settledMs } : {}),
+            uiAndHealthMs,
+            totalMs: Date.now() - t0
+          },
           status,
           health,
           recentErrors: pageLogs.filter((l) => l.kind !== "console.warning").slice(-10)
@@ -475,6 +536,8 @@ async function main() {
           throw new Error("No scene is currently open. Call session.open first.");
         }
         const preserveState = args.preserveState !== false;
+        const timeoutMs = args.timeoutMs ?? 90000;
+        const tExport = Date.now();
         let savedPreset = null;
         if (preserveState) {
           try {
@@ -483,25 +546,50 @@ async function main() {
             savedPreset = null;
           }
         }
+        const presetExportMs = Date.now() - tExport;
         pageLogs.length = 0;
         const t0 = Date.now();
-        await page.reload({ waitUntil: "domcontentloaded", timeout: args.timeoutMs ?? 60000 });
-        await waitForBridgeReady(args.waitFrames ?? 3, args.timeoutMs ?? 60000);
+        await page.reload({ waitUntil: "domcontentloaded", timeout: timeoutMs });
+        const pageReloadDomMs = Date.now() - t0;
+        const ready = await waitForBridgeReady(args.waitFrames ?? 3, timeoutMs, {
+          waitSurface: args.waitSurface !== false,
+          waitSettled: args.waitSettled === true
+        });
         let applyReport = null;
+        let presetApplyMs = 0;
+        let settleMs = 0;
         if (savedPreset) {
+          const tApply = Date.now();
           applyReport = await callBridge("scene", "preset_apply", { preset: savedPreset });
+          presetApplyMs = Date.now() - tApply;
+          const tSettle = Date.now();
           await callBridge("visual", "wait_settle", { frames: args.settleFrames ?? 4 });
+          settleMs = Date.now() - tSettle;
         }
-        if (args.hideUi !== false) {
+        const tUi = Date.now();
+        if (args.hideUi !== false && ready.status.uiVisible !== false) {
           await callBridge("visual", "set_ui_visible", { visible: false });
+          await callBridge("visual", "wait_settle", { frames: 2 });
         }
         const status = await callBridge("session", "status", {});
         const health = await callBridge("session", "health", {});
+        const uiAndHealthMs = Date.now() - tUi;
         return {
           reloaded: true,
           preservedState: Boolean(savedPreset),
           applyReport,
           reloadMs: Date.now() - t0,
+          timings: {
+            presetExportMs,
+            pageReloadDomMs,
+            bridgeReadyMs: ready.timings.bridgeReadyMs,
+            surfaceReadyMs: ready.timings.surfaceReadyMs,
+            ...(ready.timings.settledMs !== undefined ? { settledMs: ready.timings.settledMs } : {}),
+            presetApplyMs,
+            settleMs,
+            uiAndHealthMs,
+            totalMs: Date.now() - t0 + presetExportMs
+          },
           status,
           health,
           recentErrors: pageLogs.filter((l) => l.kind !== "console.warning").slice(-10)

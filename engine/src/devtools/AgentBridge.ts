@@ -516,6 +516,19 @@ export class EngineAgentBridge {
       cameraPresets: this.enrichment.cameraPresets?.choices.map((c) => c.value) ?? [],
       checkpoints: [...this.checkpoints.keys()],
       hasSurfaceProducts: renderer.inspectSurfaceProducts() !== null,
+      bootstrapShading: this.scene ? renderer.sceneUsesBootstrapShading(this.scene) : false,
+      sceneRefinement: (() => {
+        const ref = this.scene ? renderer.sceneRefinementEvidence(this.scene) : null;
+        return ref
+          ? {
+              phase: ref.phase,
+              texturesFull: ref.texturesFull,
+              geometryTarget: ref.geometryTarget,
+              vsmValid: ref.vsmValid,
+              error: ref.error
+            }
+          : null;
+      })(),
       uiVisible: this.uiVisible,
       paused: this.enrichment.frameControl?.isPaused() ?? false
     };
@@ -561,8 +574,17 @@ export class EngineAgentBridge {
     if (renderer.devtoolsFailure) {
       warnings.push(`DevTools failure: ${renderer.devtoolsFailure}`);
     }
-    const vsm = renderer.shadowVisibilityEnabled ? renderer.vsmDiagnostics() : null;
-    const acct = renderer.graphics.resource_accounting.snapshot(false);
+    const rawVsm = renderer.shadowVisibilityEnabled ? renderer.vsmDiagnostics() : null;
+    const vsm = rawVsm
+      ? {
+          atlasPixels: rawVsm.atlasPixels,
+          staticAtlasBytes: rawVsm.staticAtlasBytes,
+          fineCapacity: rawVsm.admission?.fineCapacity ?? null,
+          samplingFallback: rawVsm.samplingFallback,
+          overflowMask: rawVsm.overflowMask
+        }
+      : null;
+    const acct = renderer.graphics.resource_accounting.snapshot(true);
     const liveCount = acct.resources.reduce((acc, row) => acc + row.liveCount, 0);
     const retiredCount = acct.resources.reduce((acc, row) => acc + row.retiredCount, 0);
     return {

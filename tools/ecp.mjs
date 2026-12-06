@@ -18,8 +18,8 @@ Usage:
   node tools/ecp.mjs status
   node tools/ecp.mjs stop
   node tools/ecp.mjs examples
-  node tools/ecp.mjs open <example|url> [--width N] [--height N] [--query k=v] [--show-ui] [--wait-frames N]
-  node tools/ecp.mjs reload [--no-preserve] [--wait-frames N]
+  node tools/ecp.mjs open <example|url> [--width N] [--height N] [--query k=v] [--show-ui] [--wait-frames N] [--no-wait-surface] [--wait-settled] [--timeout-ms N]
+  node tools/ecp.mjs reload [--no-preserve] [--wait-frames N] [--no-wait-surface] [--wait-settled] [--timeout-ms N]
   node tools/ecp.mjs logs [--clear] [--limit N]
   node tools/ecp.mjs capture [--out file.png] [--view <debugView>] [--frames N] [--wait-vsm] [--show-ui]
   node tools/ecp.mjs contact-sheet [--views a,b,c,d] [--out file.png] [--columns N] [--tile-width N]
@@ -186,7 +186,10 @@ async function main() {
         height: flags.height ? Number(flags.height) : undefined,
         query: parseQueryFlag(flags.query),
         hideUi: flags["show-ui"] ? false : true,
-        waitFrames: flags["wait-frames"] ? Number(flags["wait-frames"]) : undefined
+        waitFrames: flags["wait-frames"] ? Number(flags["wait-frames"]) : undefined,
+        waitSurface: flags["no-wait-surface"] ? false : true,
+        waitSettled: Boolean(flags["wait-settled"]),
+        timeoutMs: flags["timeout-ms"] ? Number(flags["timeout-ms"]) : undefined
       });
       printJson(result);
       return;
@@ -194,7 +197,10 @@ async function main() {
     case "reload": {
       const result = await daemonRpc("session", "reload", {
         preserveState: !flags["no-preserve"],
-        waitFrames: flags["wait-frames"] ? Number(flags["wait-frames"]) : undefined
+        waitFrames: flags["wait-frames"] ? Number(flags["wait-frames"]) : undefined,
+        waitSurface: flags["no-wait-surface"] ? false : true,
+        waitSettled: Boolean(flags["wait-settled"]),
+        timeoutMs: flags["timeout-ms"] ? Number(flags["timeout-ms"]) : undefined
       });
       printJson(result);
       return;
