@@ -7,7 +7,7 @@ verifies:
     - engine/src/render/program/FrameProgramLowering.ts
     - engine/src/framegraph/FrameGraph.ts
     - engine/src/render/surface/NativeSurface.ts
-    - engine/src/render/lighting/OpaqueDirectionalLightPass.ts
+    - engine/src/render/lighting/OpaqueDeferredLightingPass.ts
     - engine/src/gpu/GPUDescriptorCaches.ts
     - engine/src/gpu/PipelineCompilationQueue.ts
     - engine/src/gpu/GpuNativeMaterialPublication.ts

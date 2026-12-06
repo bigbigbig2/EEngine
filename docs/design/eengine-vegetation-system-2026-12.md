@@ -16,7 +16,7 @@ verifies:
     - engine/src/render/foliage/FoliageSettings.ts
     - engine/src/render/foliage/FoliageNoise.ts
     - engine/src/render/passes/fsr3/Fsr3FoliagePass.ts
-    - engine/src/render/lighting/OpaqueDirectionalLightPass.ts
+    - engine/src/render/lighting/OpaqueDeferredLightingPass.ts
     - engine/src/render/gi/GiScreenProbes.ts
     - engine/src/render/surface/NativeSurface.ts
     - engine/src/render/ViewGeometryExecution.ts
@@ -24,7 +24,7 @@ verifies:
     - engine/src/shaders/view_geometry_cull.ts
     - engine/src/shaders/view_geometry_selection.ts
     - engine/src/shaders/view_geometry_packet.ts
-    - engine/src/shaders/opaque_directional_light.ts
+    - engine/src/shaders/opaque_deferred_lighting.ts
     - engine/src/shaders/gi/gi_view_receiver.ts
     - engine/src/shaders/native/native_packet_visibility.ts
     - engine/src/shaders/native/native_surface_frontend.ts

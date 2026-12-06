@@ -34,7 +34,7 @@ verifies:
     - engine/src/shaders/clouds.ts
     - engine/src/shaders/fog.ts
     - engine/src/shaders/physical_sky_ibl.ts
-    - engine/src/shaders/opaque_directional_light.ts
+    - engine/src/shaders/opaque_deferred_lighting.ts
     - engine/src/shaders/native/native_surface.ts
     - engine/src/shaders/native/native_transparency.ts
     - engine/src/shaders/sssr/sssr_intersect.ts
@@ -96,7 +96,7 @@ verifies:
 
 1. **大气（World 拥有，静态写死）**：`AtmosphereLutResources`（[AtmosphereLutResources.ts:5-13](../../engine/src/render/environment/AtmosphereLutResources.ts#L5-L13)）原分配 5 张 `rgba16float` LUT（`transmittance 256×64`、`multipleScattering 64×64`、`scattering 256×128×32`、`higherOrderScattering 256×128×32`、`irradiance 64×16`，合计 **16.05 MiB**），由已退役的 `engine/src/shaders/atmosphere/lut.ts`（Three.js TSL 编译产物）一次性生成，物理常量硬编码于旧 `runtime.ts`。
 2. **大气全部现役直接消费者（共 10 处）**：
-   - 仅读 `transmittance`（2D）：[opaque_directional_light.ts:42](../../engine/src/shaders/opaque_directional_light.ts#L42)、[native_surface.ts](../../engine/src/shaders/native/native_surface.ts)（经 `native_surface_lighting.ts`）。
+   - 仅读 `transmittance`（2D）：[opaque_deferred_lighting.ts](../../engine/src/shaders/opaque_deferred_lighting.ts)、[native_surface.ts](../../engine/src/shaders/native/native_surface.ts)（经 `native_surface_lighting.ts`）。
    - 读 `transmittance + scattering + higher_order`（2D + 2×3D）：
      - World 级：[PhysicalSkyIblResources.ts:395](../../engine/src/render/environment/PhysicalSkyIblResources.ts#L395)（[physical_sky_ibl.ts:38](../../engine/src/shaders/physical_sky_ibl.ts#L38)）、[gi_world_environment.ts:25-33](../../engine/src/shaders/gi/gi_world_environment.ts#L25-L33)（同时被 `GiSurfaceCache.ts:447`、`GiWorldRadianceCache.ts:415`、`GiScreenProbes.ts:1093`、`GiRoughSpecular.ts:302` 共享绑定）。
      - View 级：[EnvironmentResolvePass.ts:57-59](../../engine/src/render/passes/EnvironmentResolvePass.ts#L57-L59)、[SssrRuntime.ts:1003](../../engine/src/render/reflections/SssrRuntime.ts#L1003)（[sssr_intersect.ts:67](../../engine/src/shaders/sssr/sssr_intersect.ts#L67)）、[FogView.ts](../../engine/src/render/environment/FogView.ts)、[CloudView.ts](../../engine/src/render/environment/CloudView.ts)、`WeatherEndpoints.ts`（W2 已退役删除）、[native_transparency.ts:15](../../engine/src/shaders/native/native_transparency.ts#L15)。

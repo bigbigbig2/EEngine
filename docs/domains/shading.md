@@ -3,13 +3,14 @@ id: domains/shading
 state: current
 verifies:
   files:
-    - engine/src/render/lighting/OpaqueDirectionalLightPass.ts
-    - engine/src/shaders/opaque_directional_light.ts
+    - engine/src/render/lighting/OpaqueDeferredLightingPass.ts
+    - engine/src/shaders/opaque_deferred_lighting.ts
+    - engine/src/shaders/deferred_surface_read.ts
     - engine/src/render/surface/NativeSurface.ts
     - engine/src/render/surface/NativeExecutionTiles.ts
     - engine/src/shaders/native/native_surface.ts
     - engine/src/render/lighting/LocalLightWorkGenerator.ts
-    - engine/src/render/ao/XeGtaoMainPass.ts
+    - engine/src/render/ao/ContactAoPass.ts
     - engine/src/render/reflections/SssrRuntime.ts
     - engine/src/render/surface/NativeTransparency.ts
     - engine/src/render/passes/EnvironmentResolvePass.ts
@@ -18,7 +19,7 @@ verifies:
     - engine/src/render/gi/GiRenderer.ts
     - engine/src/render/gi/GiWorldSdf.ts
     - engine/src/render/gi/GiSurfaceCache.ts
-    - engine/src/render/depth/NearestDepthPyramid.ts
+    - engine/src/render/HierarchicalZBuffer.ts
     - engine/src/render/gi/GlobalIlluminationSettings.ts
 ---
 

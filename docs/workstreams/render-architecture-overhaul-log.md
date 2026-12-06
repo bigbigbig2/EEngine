@@ -91,3 +91,35 @@ state: current
     - Bistro `1080p@1.00×`：Pass 1 `5.421 → 5.226 ms (-3.6%)`，整帧 `9.644 → 9.530 ms`，显存 `536.6 → 503.6 MiB (-33.0 MiB)`；`0.67×` Pass 1 `2.478 → 2.391 ms (-3.5%)`。
     - Sponza `1080p@1.00×`：Pass 1 `4.309 → 3.972 ms (-7.8%)`；`0.67×` Pass 1 `2.134 → 1.972 ms (-7.6%)`，整帧 `9.523 → 8.978 ms (-5.7%)`。
     - Warehouse / Bistro / Sponza 1080p 截屏目视检查像素完好（含 Warehouse 半透明 IBC 储罐与天窗玻璃、地面反射及纸箱纹理），0 报错。
+
+---
+
+## 2026-12-07 · 波次 1 闭合（`ca120f23` · G-Buffer-First 帧序反转、统一 2-Pass SPD 深度金字塔、单趟 Horizon ContactAO、统一 Native TSR 与 VT 稳态归零）
+
+- **关键实施（完整架构闭环，旧生产路径原子退役）**：
+  1. **G-Buffer-First 帧序反转与唯一解包契约**（`deferred_surface_read.ts`、`NativeSurface.ts`、`native_surface.ts`、`OpaqueDeferredLightingPass.ts`、`opaque_deferred_lighting.ts`、`FrameProgram*.ts`、`RendererCore.ts`）：
+     - 在 FrameGraph 将 `NativeSurface` 拆分为 `NativeSurface/GBuffer`（Pass 1，提前至 ContactAO / GI / BendSSS 之前）与 `NativeSurface/DeferredResolve`（Pass 2A+2S+2B），新建唯一共享 G-Buffer 解包头 `deferred_surface_read.ts`（`g0.w` bit 24 携带 `receives_shadow`，bits 25..31 为 7-bit 帧标签）。
+     - 彻底删除 `OpaqueDirectionalLightPass.ts` 与 `opaque_directional_light.ts`；在 `RendererCore` 以 `_shadowVisibilityEnabled` 门控太阳 `BendScreenSpaceShadows`（`rt-daylight` 下彻底跳过 `-0.414 ms`）。
+     - 经 `sunbeam-volumetric` 真机验证启用设计 §4.2 预设护栏：新增零 V5 解码超薄 `rgba8unorm` `Opaque deferred/sun shadow mask`（Scope 362，无太阳阴影时严格 `0 B / 0.00 ms`，VSM 调试色无损保留），使 Pass 2B 零 VSM 绑定且免受 Turing 寄存器溢写。
+  2. **统一 2-Pass SPD `rg32float` 深度金字塔**（`hzb_reduce.ts`、`HierarchicalZBuffer.ts`、`CloudView.ts`、`FogView.ts`、`volumetric_fog.ts`、`gi_screen_trace.ts`、`sssr_common.ts`、`SssrRuntime.ts`）：
+     - 忠实移植 FidelityFX SPD（`c6efa6bf` · MIT）4-mip/dispatch LDS 核输出统一 `rg32float`（`.r = minReverseZ`，`.g = maxReverseZ`），新增偶数 2×2 无除法快路径与 1080p Pass 0 三级无 Halo 切分（1080p 仅 `0.194 ms`，比旧 `r32float` 10-Pass HZB 更省 `-0.105 ms`），同步删除 `NearestDepthPyramid.ts` 与 `nearest_depth.ts`。
+  3. **1-Pass 半分辨率 Horizon `ContactAoPass`**（`contact_ao.ts`、`ContactAoPass.ts`、`AmbientOcclusionSettings.ts`、`XeGtaoNoise.ts`）：
+     - 忠实移植 Intel XeGTAO（`a5b1686c` · MIT）地平线积分与 Algorithm 2 Bent-Normal，直读 `deferred_gbuf` 贴图法线与共享 `UnifiedDepthPyramid`，`16×16` WG 融合 `3×3` LDS 深度+法线双边滤波；标量档输出 `rg16float` 打包 `[ao, center_reverse_z]` 供 Pass 2B 4-tap 无深度金字塔双边上采样；静态 `noiseIndex = 0` Hilbert 旋转根除 60 Hz 沸腾；彻底替换 6-Pass `XeGTAO` 生产路径（1080p `2.017 → 0.453 ms`、0.67× `0.949 → 0.205 ms`，提速 **4.5×**）。
+  4. **统一 `NativeTaa`（1.00×）+ 2-Pass `NativeTSR`（0.50×..0.99×）**（`NativeTaaRuntime.ts`、`RendererCore.ts`）：
+     - 在 `NativeTaaRuntime` 融合 FidelityFX FSR3（`c6efa6bf` · MIT）抖动感知对称居中 3×3 Lanczos2 + 椭球方差裁剪 + Filament（`41f996de` · Apache-2.0）5-tap Catmull-Rom + 128-bit Identity 反遮挡 + 3×3 跨度静态锁（含静态微弱 GI reactive 死区）+ 复用 `SurfacePresentPass` 内联 RCAS，全面替代 14-Pass `Fsr3UpscalerRuntime` 生产路径（1080p@0.67× `1.157 ms` vs FSR3 `2.64 ms`，静态闪烁 **`0.50%`** 优于 FSR3 `1.24%` 2.5 倍）。
+  5. **VT 稳态零转码修复**（`VirtualTextureResidency.ts`、`virtual_texture.ts`）：
+     - BaseColor VT 单 Mip IGN 抖动改为时间确定性的空间 IGN（`frame = 0u`），消除 60 Hz 贴图 Mip 抖动与 64 帧延迟 Mip-0 反馈长尾；`VirtualTextureResidency` 增加池压滞回冷却（`holdWindow=16` / `canEvict=60` / `reloadCooldown=120`）并在空闲池充足时保活已解码 `readyPages` 避免 16 相 Halton 抖动周期内被提前丢弃重解码。
+- **否决方案与实测回溯**：
+  - **否决将 Castano-13 Sun VSM 直接内联进 Pass 2B**：首轮 `sunbeam-volumetric` 真机实测 Pass 2B 从 `5.310` 飙升至 `7.885 ms`（`+2.575 ms` Turing VGPR 溢写悬崖，远超设计 §4.2 `+0.35 ms` 触发阈）；切至零 V5 解码超薄 `rgba8unorm` Sun Shadow Pass（Scope 362）后，Pass 2B 回落 `5.602 ms`、SunShadowPass `1.290 ms`（合计净快 `-0.99 ms`，且无阴影场景严格 `0.00 ms / 0 B`）。
+  - **否决在 ContactAO 使用每帧旋转 `noiseIndex = frame % 64`**：在无独立时域 AO 历史下，每帧旋转噪点使 `NativeTaa` 1.00× 静态闪烁恶化至 `4.95%`；切换静态 `64×64` Hilbert 蓝噪 + 3×3 LDS 深度法线双边滤波后，1.00× 闪烁立刻降至 **`0.27%`**。
+  - **否决旧 `flip_col/flip_row` 非对称 3×3 TSR 窗口与未归一化 `shading_delta`**：旧窗口在 `base_offset > +0.5` 时遗漏最近样本，叠加 GI 微弱 reactive 击穿静态锁导致 0.67× 细桁架闪烁达 `3.42%`（全屏 `1.28%`）；修正为对称居中 `nearest_input = floor(source_position + jitter_offset)` + 3×3 跨度归一化静态锁与静态 reactive 死区后，1080p@0.67× 闪烁降至 **`0.50%`**（桁架 `1.35%`，`mean = 0.200`）。
+- **验证与实测（`.local/validation/engine-wave1-2026-12-07/wave1-results.json`，NVIDIA Turing 串行）**：
+  - 静态与合约：`npm --prefix engine run build:test`、`tsc --noEmit`、`npm run check:docs`（213 files / 773 links / 782 verifies）全 PASS；6 项点名合约测试（`wave1-pipeline-overhaul`、`frame-program`、`m2-surface-directional-vt`、`shader-f16-fallback`、`ambient-occlusion-settings`、`virtual-texture-residency`）**48/48 PASS**。
+  - 真机 GPU Oracle（严格串行）：`hzb-conservative`（4,143 NPOT 用例位精确）、`bend-sss-contact`、`m1-native-taa-post-sky`、`native-phase12`、`local-vsm`、`surface-weather-w7`、`streaming-vt-feedback`、`transparency-m2-renderer` 共 **8/8 PASS**。
+  - 多场景真实 GPU 对比（P1-M3 `32c9c908` → 波次 1）：
+    - `warehouse_720p_0.67x`：`16.028 → 14.752 ms`（**`-1.28 ms` / `61.82 → 67.42 FPS`**，闪烁 `>4=0.52% / mean=0.192`，`ContactAO = 0.099 ms`，`NativeTSR = 0.515 ms`）。
+    - `warehouse_1080p_0.67x`：`27.526 → 24.850 ms`（**`-2.68 ms` / `34.03 → 40.14 FPS (+18.0%)`**，闪烁 `>4=0.50% / >12=0.15% / mean=0.200`，`ContactAO = 0.205 ms`，`NativeTSR = 1.157 ms`，活跃 Scope 行数 `65 → 48` / GPU 派发数 `-34+`）。
+    - `warehouse_1080p_1.00x`：`44.491 → 42.226 ms`（**`-2.27 ms` / `21.56 → 23.57 FPS`**，闪烁 `>4=0.27% / >12=0.05%`，`ContactAO = 0.453 ms`，`HZB SPD = 0.194 ms`；`sunbeam-volumetric` 太阳阴影 `53.377 ms`、`SunShadowPass = 1.290 ms`、`Pass 2B = 5.602 ms`）。
+    - `bistro_1080p_1.00x`：`9.530 → 8.509 ms`（**`-1.02 ms`**，`0.67×`: `8.837 → 7.306 ms`）。
+    - `sponza_1080p_1.00x`：`10.869 → 7.250 ms`（**`-3.62 ms`**，`0.67×`: `8.978 → 5.065 ms`）。
+    - 全 3 场景全档位稳态 `ImageTextureTranscoder = 0.000 ms`、`rt-daylight BendSSS = 0.000 ms`、`OpaqueDirectional = 0.000 ms`；Warehouse（`rt-daylight` + `sunbeam-volumetric`）/ Bistro / Sponza 截屏目视检查完好（托盘/纸箱接地锐利、桁架光影清晰、环氧反射干净），0 报错。

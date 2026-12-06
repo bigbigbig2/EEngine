@@ -5,67 +5,244 @@ verifies:
   files:
     - docs/design/eengine-render-architecture-overhaul-2026-12.md
     - docs/workstreams/render-architecture-overhaul-log.md
-    - engine/src/shaders/opaque_deferred_lighting.ts
+    - docs/WEBGPU.md
+    - engine/src/render/program/FrameProgramLowering.ts
+    - engine/src/render/HierarchicalZBuffer.ts
     - engine/src/render/lighting/OpaqueDeferredLightingPass.ts
+    - engine/src/render/ao/ContactAoPass.ts
+    - engine/src/shaders/deferred_surface_read.ts
+    - engine/src/shaders/ao/contact_ao.ts
+    - engine/src/render/lighting/BendScreenSpaceShadowsPass.ts
     - engine/src/render/surface/NativeSurface.ts
-    - engine/src/shaders/native/native_surface.ts
-    - engine/src/render/reflections/SssrAbi.ts
-    - engine/src/render/temporal/NativeTaaRuntime.ts
-    - engine/src/shaders/local_light_work.ts
-    - engine/src/shaders/ltc_ggx.ts
-    - engine/src/shaders/vsm/vsm_local_sampling.ts
-    - engine/src/shaders/virtual_texture.ts
-    - engine/src/gpu/NativeMaterialBindings.ts
+    - engine/src/render/surface/SurfacePresentPass.ts
     - engine/src/render/surface/NativeTransparency.ts
-    - engine/src/shaders/native/native_transparency.ts
-    - engine/src/render/passes/EnvironmentResolvePass.ts
+    - engine/src/shaders/opaque_deferred_lighting.ts
+    - engine/src/render/ao/XeGtaoPreparationPass.ts
+    - engine/src/render/ao/XeGtaoFilterPass.ts
+    - engine/src/render/ao/XeGtaoTemporal.ts
+    - engine/src/render/temporal/NativeTaaRuntime.ts
+    - engine/src/render/passes/fsr3/Fsr3UpscalerRuntime.ts
+    - engine/src/gpu/VirtualTextureResidency.ts
+    - engine/src/gpu/TextureResidency.ts
+    - engine/src/gpu/GpuFrameInstanceAbi.ts
+    - engine/src/gpu/ResidentClusterAbi.ts
+    - engine/src/gpu/LightDatabase.ts
+    - engine/src/render/gi/GiWorldSdf.ts
+    - engine/src/render/gi/GiSurfaceCache.ts
+    - engine/src/render/gi/GiWorldRadianceCache.ts
+    - engine/src/render/gi/GiScreenProbes.ts
+    - engine/src/render/gi/GiRoughSpecular.ts
+    - engine/src/render/reflections/SssrRuntime.ts
+    - engine/src/render/ViewGeometryExecution.ts
 ---
 
-# 引擎全局性能与画质架构升级工作线（P0 / P1 / P2）
+# EEngine AAA 级渲染管线大重构工作线（全 5 波次换代）
 
-[唯一设计](../design/eengine-render-architecture-overhaul-2026-12.md) · [日志](render-architecture-overhaul-log.md) · [Native Shading 不变量](../architecture/native-shading.md) · [验证规则](../VALIDATION.md)
-
----
-
-## 状态（2026-12-06）
-
-- **当前进度**：**阶段一（P0）与阶段二（P1-M1 / P1-M2 / P1-M3）已全部闭合**（P0：`0edcab18` + `d1e7c4a5`；P1-M1：`9c01b06f`；P1-M2：`13c7076a`；P1-M3 已验收提交），待授权开工阶段三 **P2-M1（`EEngineFrameInstanceRecord` 128 B 热 / 208 B 冷拆分）**。
-- **出发点基线（NVIDIA Turing · 2026-12-06，`.local/validation/engine-global-audit-2026-12-06/`）**：
-  - `warehouse_720p_0.67x`：`17.59 ms / 52.4 FPS`（Surface `2.50 ms`、Local `1.82 ms`、GI&Env `1.14 ms`、SSSR `0.93 ms`）；`1.00× NativeTaa` 静态闪烁 `>4/255` 达 **`13.57%`**（桁架 **`26.25%`**），托盘纸箱大面积发黑带。
-  - `warehouse_1080p_0.67x`：`36.43 ms / 20.8 FPS`；`warehouse_1080p_1.00x`：`51.97 ms / 18.3 FPS`（Surface `9.17 ms`、Local `8.95 ms`、GI&Env `5.51 ms`、SSSR `3.97 ms`）。
-  - `bistro_1080p_1.00x`：`11.15 ms`；`sponza_1080p_1.00x`：`9.98 ms`。
-- **累计实测进展（P1-M3 闭合，`.local/validation/engine-p1-m3-2026-12-06/p1-m3-results.json`）**：
-  - **`warehouse_1080p_1.00x`**：`Transparency/layered OIT` **`1.271 → 1.164 ms (-8.4%)`**，`EnvironmentResolvePass` **`0.594 → 0.442 ms (-25.6%)`**（两项合计 **`-0.259 ms`**；`Pass 1 + OIT + Clear + Resolve` 三档分辨率全线净胜 M2：`720p@0.67× 2.249→2.229 ms`、`1080p@0.67× 4.197→4.142 ms`、`1080p@1.00× 8.015→7.982 ms`）；累计相对起点 Pass 1 降幅 **`-32.6%`**，整帧 `51.97 → 44.49 ms`；`FSR3` 闪烁稳定 **`1.24%`**（`>12/255` `0.22%`）。
-  - **`bistro_1080p_1.00x`**：`11.15 → 9.64 (M2) →` **`9.53 ms (M3, 累计 -1.62 ms)`**，Pass 1 **`6.35 → 5.42 (M2) → 5.23 ms (-3.6% vs M2)`**（`0.67×` `2.478 → 2.391 ms / -3.5%`）；无透明实例 OIT 跳过额外释放 **`-33.0 MiB` 显存**（`536.6 → 503.6 MiB`）。
-  - **`sponza_1080p_1.00x`**：Pass 1 **`4.65 → 4.31 (M2) → 3.97 ms (-7.8% vs M2)`**；`sponza_1080p_0.67x` Pass 1 **`2.134 → 1.972 ms (-7.6%)`**，整帧 **`9.52 → 8.98 ms (-5.7%)`**。
-  - **显存与扩展性**：1080p 延迟/SSSR 瞬态显存 `-49.8~66.4 MiB`、无透明实例场景 OIT 瞬态显存 `-33.0 MiB`；`NativeExecutionBins` 队列固定 `O(pixels)`（`12.44 MiB`）；VT 共享全程数据驱动（`0` 额外常量字节、`0` ExecutionBin 分裂）。
-  - **真机验证**：4 项点名 VT/OIT Node 契约测试 25/25 PASS，7 项真机 WebGPU VT/OIT Oracle（`transparency-m2-renderer`、`transparency-quality`、`transparency-fragment-feedback`、`transparency-working-set`、`virtual-texture-debug`、`streaming-vt-feedback`、`surface-weather-w7`）全 PASS，三场景 1080p 截屏目视完好，0 报错。
-
----
-
-## 模块表
-
-| 模块 | 目标与设计链接 | 验收口径 | 状态 / 实测链接 | 提交 |
-| :--- | :--- | :--- | :--- | :--- |
-| **P0（已完成）** | 时序 AA 根治 + 拆 Pass 1 死代码 PSO + 删 166 MB 清零 + 强制 3D 聚类/硬件 LTC & VSM · [设计](../design/eengine-render-architecture-overhaul-2026-12.md) | 4 项真机 Oracle PASS + 多场景提速 + 闪烁与黑带消除 | 已完成 · [日志](render-architecture-overhaul-log.md) · `720p 60.4 FPS` / `1080p@0.67× +60%` | `0edcab18` · `d1e7c4a5` |
-| **P1-M1（已完成）** | 2D 双层 `rgba32uint` 紧凑 G-Buffer（快路径 16 B/px）+ 按需 FP16 `local_direct` + 16/12 B/px 紧凑 SSSR Receiver 与死写跳过 · [设计 P1-M1](../design/eengine-render-architecture-overhaul-2026-12.md) | 点名 Node + 真机 Oracle + 多场景耗时/显存与目视验收 | 已完成 · [日志](render-architecture-overhaul-log.md) · 1080p VRAM `-49.8~66.4 MiB`、4 项核心 Pass 全降 | `9c01b06f` |
-| **P1-M2（已完成）** | Pass 1 双区对齐 1D 有效像素压紧 + SSSR Active Tile-List 稀疏派发与 1 KiB `unionTileBits` 位图 · [设计 P1-M2](../design/eengine-render-architecture-overhaul-2026-12.md) | 点名 Node + 5 项真机 Oracle + 三场景全提速与零画质偏差 | 已完成 · [日志](render-architecture-overhaul-log.md) · Warehouse Pass 1 `-24.1%`、Bistro `9.64 ms`、Sponza `-7.3%` | `13c7076a` |
-| **P1-M3（已完成）** | 数据驱动 VT 坐标/快路径查表合并 + OIT 零透明跳过/GPU 条件清零/轻量化前向着色与 Resolve 早退 · [设计 P1-M3](../design/eengine-render-architecture-overhaul-2026-12.md) | 点名 Node + 7 项真机 VT/OIT Oracle + 三场景实测与截屏 | 已完成 · [日志](render-architecture-overhaul-log.md) · Sponza Pass 1 `-7.8%`、Bistro `-3.6% / -33 MiB`、Warehouse OIT `-8.4%` & Resolve `-25.6%` | 本次提交 |
-| **P2-M1（待开工）** | `EEngineFrameInstanceRecord` 128 B 热 / 208 B 冷拆分 · [设计 P2-M1](../design/eengine-render-architecture-overhaul-2026-12.md) | 见 [P2-M1 集中验收](#p2-m1-集中验收) | 待开工 | — |
-| **P2-M2（待开工）** | 主视图 2-Pass Compute 微三角软件光栅（Core 32-bit 原子） · [设计 P2-M2](../design/eengine-render-architecture-overhaul-2026-12.md) | 高密微三角光栅显著提速、深度与可见性精确一致 | 待开工 | — |
+[唯一主设计](../design/eengine-render-architecture-overhaul-2026-12.md) · [日志](render-architecture-overhaul-log.md) · [WebGPU 2026 能力合同](../WEBGPU.md) · [Native Shading 不变量](../architecture/native-shading.md) · [来源账本](../porting/README.md) · [验证规则](../VALIDATION.md)
 
 ---
 
-## 下一模块卡（待授权开工）
+## 状态（2026-12-07）
 
-### P2-M1：`EEngineFrameInstanceRecord` 128 B 热 / 208 B 冷拆分
+- **当前状态（波次 1 已完成真机验收与落库，正连续推进波次 2）**：
+  - **波次 1 已闭合**（证据：`.local/validation/engine-wave1-2026-12-07/wave1-results.json`）：
+    - `warehouse_720p_0.67x`：`16.03 → 14.75 ms`（**`-1.28 ms` / 67.42 FPS**，闪烁 **`0.52%`**）；
+    - `warehouse_1080p_0.67x`：`27.53 → 24.85 ms`（**`-2.68 ms` / 40.14 FPS (+18.0%)**，闪烁 **`0.50%`**，`ContactAO = 0.205 ms`，`NativeTSR = 1.157 ms`，活跃 Scope 行数 `65 → 48` / 实际 GPU Pass 派发数 `-34+`）；
+    - `warehouse_1080p_1.00x`：`44.49 → 42.23 ms`（**`-2.27 ms` / 23.57 FPS**，闪烁 **`0.27%`**，`ContactAO = 0.453 ms`，`HZB SPD = 0.194 ms`；`sunbeam-volumetric` 启用设计 §4.2 超薄 `rgba8unorm` Sun Shadow Pass 消除 Pass 2B `+2.575 ms` Turing VGPR 悬崖）；
+    - `bistro_1080p_1.00x`：`9.53 → 8.51 ms`（`-1.02 ms`，达标 `<= 8.6 ms`）；`sponza_1080p_1.00x`：`10.87 → 7.25 ms`（`-3.62 ms`，达标 `<= 8.2 ms`）；三场景全分辨率档 `ImageTextureTranscoder` 稳态均为 **`0.000 ms`**；
+    - 8/8 真机 WebGPU Oracle（`hzb-conservative`、`bend-sss-contact`、`m1-native-taa-post-sky`、`native-phase12`、`local-vsm`、`surface-weather-w7`、`streaming-vt-feedback`、`transparency-m2-renderer`）与 6 项点名合约测试（`48/48`）全 PASS，0 WebGPU/控制台报错。
+  - **“活设计 + 分层弹性门槛”执行约定**：
+    - 实施期如在真机剖析中发现更优方案、硬件编译器寄存器差异或需对远期波次内部细节微调，**允许按真机实测更新设计并同步登记至下方「决策记录」与主设计文档**；
+    - 每张施工卡均明确区分 **「红线硬门槛」** 与 **「性能目标区间与弹性校准阀位」**。
+  - **历史已提交基线（`HEAD = 32c9c908`，P0 + P1-M1~M3）**：
+    - `warehouse_720p_0.67x`：`16.03 ms / 61.82 FPS`（闪烁 `1.24%`）
+    - `warehouse_1080p_0.67x`：`27.53 ms / 34.03 FPS`
+    - `warehouse_1080p_1.00x`：`44.49 ms / 21.56 FPS`（56–65+ Pass）
+    - `bistro_1080p_1.00x`：`9.53 ms` · `sponza_1080p_1.00x`：`10.87 ms`（含 `2.63 ms` VT 转码）
+  - **红队物理校准最终目标（5 波次完成后，同一 Turing ~170 GB/s 卡，零画质妥协）**：
+    - `warehouse_1080p_0.67x`：**`9.08 ~ 12.51 ms` GPU（`73 ~ 99 FPS`）**
+    - `warehouse_1080p_1.00x`：**`14.85 ~ 20.25 ms` GPU（`47 ~ 63 FPS`）**
+    - `warehouse_720p_0.67x`：**`5.62 ~ 7.76 ms` GPU（`126 ~ 172 FPS`）**
+    - `bistro / sponza 1080p@1.00x`：**`~3.2 ~ 4.8 ms` GPU** · 活跃 GPU Pass 数 **`56–65+ → ~18–22`**
 
-- **整卡交付**：
-  1. 将现有单条 336 B 的 `EEngineFrameInstanceRecord` 按访问热度拆分为 **128 B 热记录**（当前世界变换/包围盒/几何索引/可见性与 LOD 标志，供视锥/HZB 遍历与间接包打包热循环连续读取，缓存行命中率提升 2.6×）与 **208 B 冷记录**（历史帧矩阵、材质槽、皮肤/自定义数据，仅在着色彩光与运动矢量消费端按需读取）。
-  2. 一次切换全部生产 producer、ABI 布局与所有直接 WGSL/TS 消费者（Geometry 遍历/打包、Visibility 光栅、NativeSurface、NativeTransparency、Temporal Motion、VSM），不留旧布局 adapter 或双轨回退。
-- **范围**：`GpuFrameInstanceAbi.ts`、`GpuRenderWorld.ts`、`GeometryWork*`、`native_surface.ts`、`native_packet_visibility.ts`、`native_transparency.ts`、`vsm_*` 及对应单元/Oracle。
+---
 
-#### P2-M1 集中验收
-- **静态与合同**：`npm --prefix engine run build:test`、`npm run check:docs`、点名几何/实例 ABI/可见性/透明测试全 PASS。
-- **真机 GPU Oracle（串行）**：Geometry / Visibility / VSM / Transparency / Temporal 核心 Oracle 全 PASS。
-- **多场景实测**：Warehouse（22,067 实例 / 55M 实例三角，主目标压降 `Geometry/first traversal` `1.31 ms` 与 `Geometry/packet arguments` `2.42 ms`）、Bistro、Sponza 实测净提速，运动矢量/阴影/截屏零退化。
+## 模块表（全 5 波次序列）
+
+> 历史已完成前置基线：`P0`（`0edcab18` · `d1e7c4a5`）、`P1-M1`（`9c01b06f`）、`P1-M2`（`13c7076a`）、`P1-M3`（`32c9c908`），详见 [日志](render-architecture-overhaul-log.md)。
+
+| 波次 | 完整架构闭环与主设计章节 | 红队校准单波净省 (`1080p` / `0.67×`) | 施工卡链接 | 状态 | 提交 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **波次 1** | G-Buffer-First 帧序反转 + 统一 2-Pass SPD 深度金字塔 + 退 `OpaqueDirectional` & 零死功 + 1-Pass Horizon AO + 2–3 Pass Native TSR + VT 稳态修复 · [设计第 4 节](../design/eengine-render-architecture-overhaul-2026-12.md#4-波次-1-设计g-buffer-first-帧序反转统一深度金字塔单趟-horizon-ao-与-native-tsr) | **`-3.0 ~ -3.5 ms`** / **`-3.0 ~ -3.6 ms`**（实测 `-2.27` / **`-2.68 ms`**，砍 34+ Pass） | [波次 1 施工卡](#波次-1-施工卡g-buffer-first-帧序反转统一深度金字塔单趟-horizon-ao-与-native-tsr) | **已完成** | `ca120f23` |
+| **波次 2** | Pass 1 方案 2B（大三角 Early-Z + 16 B/32 B Split MRT + 微三角 VisBuffer）+ 零重烘焙 VT 修复/可选 `<=1K` 常驻 + V5 AoS 统一缓冲 + `64 B` 热实例/`32 B` 热集群 + 剥离静态 `seed/identity` · [设计第 5 节](../design/eengine-render-architecture-overhaul-2026-12.md#5-波次-2-设计pass-1-方案-2b-混合硬件-mrt--微三角-visbuffer--零重烘焙-vt-修复--v5-aos--热记录瘦身) | **`-4.2 ~ -5.2 ms`** / **`-2.1 ~ -2.6 ms`**（Pass 1 腰斩） | [波次 2 施工卡](#波次-2-施工卡pass-1-方案-2b-混合硬件-mrtvt-修复与-v5-热记录瘦身) | **进行中** | — |
+| **波次 3** | GI 5→2 缓存（退 Brick SH / 退 WRC / 1-Pass LDS 边缘稳定 / 硬件 `r8unorm` 3D SDF / 3 Scopes 合批 / 封顶 48-Pass 尖刺）+ 反射 3→1 单瓣半分辨率混合反射 · [设计第 6 节](../design/eengine-render-architecture-overhaul-2026-12.md#6-波次-3-设计2-缓存实时-gi--硬件三线性-r8unorm-3d-sdf--统一单瓣半分辨率混合反射) | **`-5.5 ~ -7.0 ms`** / **`-2.8 ~ -3.6 ms`**（砍 ~25 Pass & ~93 MiB） | [波次 3 施工卡](#波次-3-施工卡2-缓存实时-gi硬件-3d-sdf-与统一单瓣混合反射) | 蓝图已就绪（待波次 2 后授权） | — |
+| **波次 4** | 几何前端 Hybrid SW+HW（`<=32 px` SW 软光栅：`atomic-vec2u-min-max` 单趟 64b / Core 2-Pass 32b `SwSurvivingTri32B`；`>32 px` 非索引 `drawIndirect(384)`）+ 2 级 LDS BVH8 + 任意宽 `subgroups` 扫描 · [设计第 7 节](../design/eengine-render-architecture-overhaul-2026-12.md#7-波次-4-设计几何前端-hybrid-swhw-微三角软光栅全引擎每顶点单次变换与-2-级-subgroup-遍历) | **`-3.0 ~ -3.8 ms`** / **`-2.6 ~ -3.4 ms`**（省 ~139 MiB） | [波次 4 施工卡](#波次-4-施工卡几何前端-hybrid-swhw-微三角软光栅与-2-级-subgroup-遍历) | 蓝图已就绪（待波次 3 后授权） | — |
+| **波次 5** | 宏观反弹面光解析折叠进 Pass 2B + `bevy_solari` ReSTIR DI `O(1)`（含 `r < 0.30` 镜面 Top-2 确定性 LTC 护栏）+ Post-TSR 单趟 Separate Translucency（按需 OIT） · [设计第 8 节](../design/eengine-render-architecture-overhaul-2026-12.md#8-波次-5-设计解析反弹面光折叠bevy-bevy_solari-restir-di-o1-护栏与-post-tsr-separate-translucency) | **`-4.0 ~ -5.0 ms`** / **`-2.0 ~ -2.5 ms`**（OIT 常规 `0 B`） | [波次 5 施工卡](#波次-5-施工卡解析反弹面光restir-di-与-post-tsr-separate-translucency) | 蓝图已就绪（待波次 4 后授权） | — |
+
+---
+
+## 波次 1 施工卡：G-Buffer-First 帧序反转、统一深度金字塔、单趟 Horizon AO 与 Native TSR
+
+- **整卡交付**：开工即连续完成以下 6 项耦合改造的编码、集成、旧路径彻底删除与集中验收（内部按依赖推进，不拆小卡、不中途停等审批）：
+  1. 在 FrameGraph 将 `NativeSurface` 拆分为 `NativeSurface/GBuffer`（Pass 1，提前至 GI / AO / 太阳阴影之前，挂唯一共享解包头 `deferred_surface_read.ts`）与 `NativeSurface/DeferredResolve`（Pass 2A+2B），`deferred_gbuf` 纳入 FrameGraph 瞬态生命周期；
+  2. 将 `HierarchicalZBuffer` 升级为 **2-Pass 统一 SPD `rg32float` 深度金字塔**（Core 兜底 `2 × r32float`，共享供 HZB / SSSR / GI / ContactAO / NativeTSR 消费），彻底退役 6-Pass `NearestDepthPyramid` 与 `XeGtaoPreparationPass` 5-mip 私有深度；
+  3. 彻底退役 `OpaqueDirectionalLightPass` 与 `opaque_directional`，太阳直接光 + Sun VSM 迁入 `DeferredResolve`（遵循 Turing VGPR 护栏），`shadowVisibilityEnabled === false` 时跳过太阳 `BendScreenSpaceShadows`；
+  4. 新建 **1-Pass 半分辨率 Horizon `ContactAoPass`**（直读 `deferred_gbuf` 真实贴图法线 + 统一深度金字塔 + IGN 旋转 + 3×3 LDS 双边滤波，Pass 2B 内 4-tap 双边上采样），彻底退役 6-Pass `XeGTAO` 生产路径与 80 B/半像素历史缓冲；
+  5. 将 `NativeTaaRuntime` 升级为支持 `0.5×–1.0×` 的 **2–3 Pass Native TSR**（3×3 最近深度速度膨胀 + Lanczos2/Blackman-Harris + 5-tap Catmull-Rom + 128-bit 精确 Identity 反遮挡 + Karis YCoCg 裁剪 + 复用 `SurfacePresentPass` 融合 RCAS），全面替换 14-Pass `Fsr3UpscalerRuntime` 生产路径；
+  6. 修复 `VirtualTextureResidency` 1080p 静态稳态物理池驱逐抖动导致的每帧 BC7 转码。
+- **范围与退役**：
+  - **可改 Owner**：`FrameProgramLowering.ts`、`FrameProgramPlan.ts`、`NativeSurface.ts`、`OpaqueDeferredLightingPass.ts`、`opaque_deferred_lighting.ts`、`HierarchicalZBuffer.ts`、`ContactAoPass`、`NativeTaaRuntime.ts`、`VirtualTextureResidency.ts`、`RendererCore.ts`、`NativeScopeCatalog.ts` 及直接相关单元测试。
+  - **立即退役**：`NearestDepthPyramid.ts`、`OpaqueDirectionalLightPass.ts`、`XeGtaoPreparationPass`/`MainPass`/`FilterPass`/`Temporal`、`Fsr3UpscalerRuntime` 的生产调度与缓冲。
+  - **非目标**：不动 Pass 1 2B 硬件 MRT / V5 AoS（波次 2）、不拆 GI 内部 5 缓存与 SSSR 双瓣（波次 3）、不改几何前端（波次 4）、不改面光 ReSTIR 与 OIT（波次 5）。
+- **前置与移植纪律**：
+  - 获准开工时先清理旧 R0 9 个未提交文件回干净 `HEAD = 32c9c908`。
+  - **上游 MIT/Apache 本地原版核已就绪**：`.local/upstream/FidelityFX-SDK`（`c6efa6bf`：`ffx_spd.h` / `ffx_spd_downsample.h` + `ffx_fsr3upscaler_*.h`）、`.local/xegtao-v3-sources/XeGTAO.hlsli`（`a5b1686c`）、`.local/upstream/filament`（`41f996de`：`taa.mat`）与仓内 `WickedEngine` `10×10` LDS 预取——完工后同步登记 [来源账本](../porting/renderer.md)。
+- **分层验收门槛（对比基线：`HEAD = 32c9c908` `p1-m3-results.json`，同一 Turing GPU）**：
+  - **A. 红线硬门槛（不可妥协）**：
+    1. `build:test`、`tsc --noEmit`、`npm run check:docs` 全 PASS；逐个点名运行波次 1 直接相关 Node 单元测试（严禁全库测试）。
+    2. 串行真机 WebGPU Oracle：`native-phase12`、`local-vsm`、`surface-weather-w7`、`streaming-vt-feedback`、`transparency-m2-renderer` 全 PASS。
+    3. 零死功核验：`ImageTextureTranscoder/#recordInputs/compute-5 = 0.00 ms`、`Foliage/bend screen-space shadows`（`rt-daylight`）`= 0.00 ms`、`Opaque directional = 0.00 ms`；活跃 GPU Pass 数较基线减少 **`>= 18`**。
+    4. 画质与稳定性：Warehouse `1080p@0.67×` / `1.00×` 60 帧静态闪烁 `>4/255` **`<= 1.0%`**（优于基线 `1.24%`）；动态旋转细桁架鬼影不高于 FSR3；Warehouse（`rt-daylight` + `sunbeam-volumetric` 太阳阴影开启对照）、Bistro、Sponza 截屏目视检查通过（托盘/纸箱接地锐利无发飘、环氧地坪清晰、太阳阴影正确、0 控制台/WebGPU 报错）。
+  - **B. 性能目标区间与弹性校准阀位**：
+    - **理想目标区间**：`warehouse_1080p_0.67x` 净降 **`3.0 ~ 3.6 ms`**（`<= 24.5 ms`）；`warehouse_1080p_1.00x` 净降 **`3.0 ~ 3.5 ms`**（`<= 41.5 ms`）；`bistro_1080p <= 8.6 ms`；`sponza_1080p <= 8.2 ms`；`ContactAO <= 0.50 ms`（1080p）/ `<= 0.28 ms`（0.67×）；`NativeTSR <= 1.35 ms`（1080p@0.67×）。
+    - **弹性达标阀位与触发动作**：单波净降底线 **`>= 2.6 ms`**（1080p / 0.67× 任一实测落于 `2.6 ~ 2.9 ms` 但无单子系统回归且全部红线通过时，记录真机剖析放行，不硬耗调参）；若 Sun VSM 合并进 Pass 2B 触发 Turing VGPR 悬崖（增幅 `> 0.35 ms`）或 `half_ao` 上采样增幅 `> 0.15 ms`，立即启用设计 4.2 预设的无 V5 解码超薄 `r8unorm` 太阳阴影 Pass 护栏。
+- **退出**：落盘 `.local/validation/engine-wave1-*/`，追加 [日志](render-architecture-overhaul-log.md)，1–3 个中文提交落库并停等 **波次 2** 授权。
+
+---
+
+## 波次 2 施工卡：Pass 1 方案 2B 混合硬件 MRT、VT 修复与 V5 热记录瘦身
+
+- **整卡交付**：连续完成以下 6 项耦合改造，彻底消灭 Pass 1 软件模拟税并为波次 3/4/5 奠定最终 G-Buffer 与热几何 ABI：
+  1. 原子切换 `deferred_gbuf` 至 **Split Unified MRT**（`RT0 rgba8unorm sqrt(diffuse)` + `RT1 rgba8unorm sqrt(F0)+r` + `RT2 rg32uint oct16+flags+oct8GeoN+epoch` = `16 B Fast`；按需 `RT3 rgba32uint` = `32 B Extended`），统一 `deferred_pack_surface` / `deferred_surface_read.ts` 双路径打包解包；
+  2. 落地 **方案 2B 大三角硬件 MRT 管线**（集群 `> 32 px` / `masked` / `wind` / `near` 走 Step 1a Depth+`instance_id` Prepass → Step 1b 微三角 VisBuffer+`instance_id` → Step 2a/2b `depthCompare:"equal"` `@invariant` Fast/Extended MRT；微三角 `<= 32 px` 走 Step 3 VisBuffer Compute 且 `micro == 0` 时 GPU 间接 `0.00 ms` 自动跳过）；同步把 `VsmReceiverDemandPass`、`LocalLightWorkGenerator`、`GiViewReceivers` 切换为直读 `scene_depth + RT2 + instance_id_tex`；
+  3. 落地 **`HotFrameInstance (64 B)`** + **`HotRasterCluster (32 B)` / `HotCullCluster (32 B)` / `ColdClusterMeta (16 B)`** 三流拆分 + Desktop 单一 **`geometry_pool`** 与加载期 off-thread Worker **V5 AoS 重排（零 `.ee*` 重烘焙）**，全库 14 处直接消费者一次迁移；
+  4. 零重烘焙 VT 彻底修复：**1-in-64-Tile 无原子反馈**（删 1 KiB LDS `native_vt_mailbox` 与全局原子）+ **`16 B` VT 元数据**（删 `272 B` 17-mip 表）+ **`rgba16uint` 三通道共享页表**；
+  5. 可选加载期 **`<= 1K` 贴图常驻 `texture_2d_array` 提升**（硬上限 `<= 256 MiB` 按体积升序录取且总段数 + 4 VT `<= 16` 防分箱爆炸，零重烘焙直裁 8 px gutter）；
+  6. 剥离 Pass 1 静态 `temporal_seed` / `temporal_identity` 写出：切换为 **`instance_id_tex (r32uint, 4 B/px)` + `curr/prev_instance_rev_table (345 KiB)`** 无损等价身份 + 静态解析重投影 + 稀疏 `dynamic_velocity`（静态场景 `0 B / 0.00 ms`）。
+- **范围与退役**：
+  - **可改 Owner**：`NativeSurface.ts`、`NativeExecutionBins.ts`、`ViewGeometryExecution.ts`、`GpuNativeMaterialScene.ts`、`NativeMaterialBindings.ts`、`VirtualTextureResidency.ts`、`VirtualTextureFeedback.ts`、`TextureResidency.ts`、`GpuFrameInstanceAbi.ts`、`ResidentClusterAbi.ts`、`ResidentClusterHeap.ts`、`GeometryProductBytePool.ts`、`VirtualGeometryResidency.ts`、`ResidentClusterPage.ts`、`OpaqueDeferredLightingPass.ts`、`NativeTaaRuntime.ts` 及 14 处直接消费着色器。
+  - **立即退役**：`2 × rgba32uint` `deferred_gbuf` `2d-array`；Desktop 4-Bank `product_bank_0..3`；非对齐 V5 SoA 解码与 4 分支 `resident_triangle`；`96 B ResidentCluster` 与 `336 B EEngineFrameInstanceRecord`；`native_vt_mailbox[256]`、Pass 1 全局原子 VT 反馈与 `272 B` VT 常量表；Pass 1 `temporal_seed/identity` 写出与 `vsmExecutionTilesWgsl` 融合。
+- **跨波次前置与移植纪律**：
+  - 依赖波次 1 已落库（G-Buffer-First 边界与 `deferred_surface_read.ts`）。开工前先快速实测 Warehouse/Bistro/Sponza `<= 1K` 常驻提升的段数与显存峰值以校准默认开关。
+  - 参考已登记的 `Timberdoodle`（`aa7f3548` · `Apache-2.0`）、`The-Forge`（`Apache-2.0`）、`WickedEngine`（`MIT`）、`LibVT`（`464397d9` · `MIT`）。
+- **分层验收门槛（对比基线：波次 1 落库基线，同一 Turing GPU）**：
+  - **A. 红线硬门槛（不可妥协）**：
+    1. `build:test`、`tsc --noEmit`、`check:docs` + 逐个点名 Node 单元测试（64 B 热实例、32 B 热集群、V5 AoS 重排位等价、Split MRT 精度 `F0=0.04` 零误差 / 暗部 `<0.0005` / oct16 `<0.01°`、16 B VT 元数据、无损 `r32uint+revTable` 身份等价、0 微三角跳过）。
+    2. 串行真机 WebGPU Oracle：`native-phase12`、`native-execution-bins`、`local-vsm`、`surface-weather-w7`、`streaming-vt-feedback`、`virtual-texture-debug`、`transparency-m2-renderer` + **新建 `2B Depth-Equal Zero-Hole Parity` Oracle**（solid/masked/double-sided/wind/大↔微接缝 **0 缺像素**）。
+    3. 资源与绑定红线：Warehouse HW MRT 分箱 **`<= 24`**；关闭常驻提升时显存净减 **`>= 55 MiB`**，开启 `<= 1K` 提升总增量严格 **`<= +256 MiB`**；Pass 2B 严格 **`<= 16`** 采样纹理（Core，预计算 `solar_transmittance`）；`ImageTextureTranscoder` 稳态 = **`0.00 ms`**；全大三角场景微三角 Compute = **`0.00 ms`**。
+    4. 画质红线：Warehouse 60 帧闪烁 `>4/255` **`<= 1.0%`**；掠射角 8× 各向异性清晰度不低于且目视优于波次 1；大小三角接缝 0 裂隙；GI 在大三角区域 0 黑块；0 WebGPU 报错。
+  - **B. 性能目标区间与弹性校准阀位**：
+    - **理想目标区间**：Pass 1 总耗时 `warehouse_1080p_1.00x` **`2.00 ~ 2.90 ms`**（波次 2 净省 `4.2 ~ 5.2 ms`）、`warehouse_1080p_0.67x` **`1.05 ~ 1.50 ms`**（净省 `2.1 ~ 2.6 ms`）、`warehouse_720p_0.67x` **`0.60 ~ 0.85 ms`**、`bistro_1080p` **`1.40 ~ 2.20 ms`**、`sponza_1080p` **`0.90 ~ 1.50 ms`**。
+    - **弹性达标阀位与触发动作**：单波净降底线 `warehouse_1080p >= 3.5 ms` / `0.67x >= 1.8 ms` 且三场景 Pass 1 均严快于波次 1、Pass 2A/2B/AO/GI/TSR 零回归；若 `<= 1K` 常驻提升在某场景导致显存压力或分箱 `> 20`，可按预算阀位自动退至 `512` 档或仅靠修复后的 3 通道共享页表 VT（记录实测对比入决策记录）。
+- **退出**：落盘 `.local/validation/engine-wave2-*/`，追加日志，1–3 个中文提交落库并停等 **波次 3** 授权。
+
+---
+
+## 波次 3 施工卡：2 缓存实时 GI、硬件 3D SDF 与统一单瓣混合反射
+
+- **整卡交付**：连续完成 GI 与反射的彻底合并重构，砍掉 ~25 个 GPU Pass 与 ~93 MiB 显存：
+  1. 升级 `GiWorldSdf` 为 **`[256, 256, 96]` `r8unorm` 硬件三线性 3D 纹理（`±0 MiB` VRAM）** + GPU-Owned `fineTable/coarseTable`（`EMPTY`/`UNKNOWN` 迁出图集，空气 0 次 3D 纹理读）+ 4-Tap 砖内四面体法线 + 粗层扩至 `0.50 m`（`±40.25 m`）；忠实移植 `FidelityFX-SDK c6efa6bf` `FfxBrixelizerTraverseRaw`；
+  2. 将实时 GI 从 5 缓存收拢为 **2 缓存（`SurfaceCache` + `ScreenProbes`）**：彻底退役 `41,472` 槽 `World Brick SH-L1`（以 Probe Setup `1/4` 节流 `SurfaceCache` 预热替代）与 `GiWorldRadianceCache`（以 `±40.25 m` HW-SDF + 自适应 Screen HiZ + LOD 3/4 屏幕注入 + 天空可见度感知远场过渡替代）；
+  3. 重写 `Probe Setup`（仅读 `RT2 + scene_depth`，0 V5 解码）并以 **1-Pass `GI/edge stabilize`（`16×16` WG / `10.2 KiB` LDS / `UnifiedDepthPyramid` 平整快路径 / `polishW = saturate((6-outHist)/5)` 去遮挡双边抛光）** 替换 3-Pass 像素降噪（Ping-Pong 直接输出 Anchor A6）；
+  4. 将 GI 合批为 **3 个 Compute Pass Scopes**（`GI/World`、`GI/ScreenProbes`、`GI/CaptureLit` 产出共享 `prev_lit_hdr_half` `3.96 MiB`），三大 GI Owner 全面接入 `GpuBindGroupCache`（`0/帧` 分配），并将 `lightingResponse` 封顶 `totalSubSteps = 1` + `U_CELLS_RESPONSE = 8,192` 消除 48-Pass 尖刺；
+  5. 落地 **2-Pass 统一单瓣半分辨率混合反射**（清漆优先、基底回退，直读 Split MRT `RT1+RT2[+RT3]`）：`Refl/Trace`（16 B `work_surface` + 48 步 HiZ + 共享 `prev_lit_hdr_half` + 1-Tap `AerialPerspective` 3D LUT + `r >= 0.15` 内联 GI `octFiltered` + `r < 0.15` `4×2` 镜面队列走硬件 SDF）+ `Refl/Denoise`（`10×10` LDS 粗糙度自适应预滤波 `r < 0.08` 旁路 + FFX 双运动与无损 Identity 时序累积），采用 **Option A 在 Pass 2B 内联 4-Tap 双边合成（Pass 2B 净降 `-14 VGPRs`）**。
+- **范围与退役**：
+  - **可改 Owner**：`GiWorldSdf.ts`、`gi_world_sdf.ts`、`gi_world_trace.ts`、`GiSurfaceCache.ts`、`gi_surface_cache.ts`、`GiScreenProbes.ts`、`gi_screen_probe.ts`、`GiRenderer.ts`、`SssrRuntime.ts`、`sssr_intersect.ts`、`sssr_temporal.ts`、`OpaqueDeferredLightingPass.ts`、`opaque_deferred_lighting.ts`、`FrameProgramLowering.ts`。
+  - **立即退役**：`GiWorldRadianceCache.ts` & `gi_world_radiance_cache.ts`；`World Brick SH-L1` 全套；3-Pass 像素降噪与 5 张中间纹理；`gi_view_receiver.ts`；`GiRoughSpecular.ts` & `gi_rough_specular.ts`；`r32uint` SDF 位打包；`GiSurfaceCache` 12-substep 循环；`reflection_receivers`（33.2 MiB）、双瓣 `LobeResources[1]`、`sssr_classify/spatial/composite`、`SSSR/corrected opaque`（16.6 MiB）、`SSSR/noise`、反射内逐像素大气/雾步进与 Pass 2B `deferred_gi_eval_specular`。
+- **跨波次前置与移植纪律**：
+  - 依赖波次 1（`UnifiedDepthPyramid`）与波次 2（Split Unified MRT 与无损 `instance_id_tex`）。
+  - **上游 MIT 原版核已锁定并拉至本地**：`AMD GPUOpen Capsaicin`（`914b91596cd119eda85fbc1d3c7ee6ac391b1452` · `MIT`，`.local/upstream/Capsaicin/src/core/src/render_techniques/gi1/{hash_grid_cache,screen_probes,gi_denoiser}.hlsl`）、`FidelityFX-SDK` Brixelizer（`c6efa6bf`，`.local/gi-v3-research/brixelizer`）与 SSSR（`.local/sssr-v4-sources`），逐核移植并登记 [来源账本](../porting/renderer.md)。
+- **分层验收门槛（对比基线：波次 2 落库基线，同一 Turing GPU）**：
+  - **A. 红线硬门槛（不可妥协）**：
+    1. `build:test`、`tsc --noEmit`、`check:docs` + 点名运行 GI/SSSR/Deferred 单元测试（`gi-world-sdf-scroll`, `gi-surface-cache-key`, `gi-screen-probe`, `gi-modular-lumen`, `opaque-deferred-lighting`, `sssr`, `gi-g3-dynamic-invalidation`, `gi-g3-light-grid`）。
+    2. 串行真机 WebGPU Oracle：`gi-sdf-trace`（命中分类 `>= 95%`、`|Δt| <= 1.5` 体素 `>= 95%`、**0 `Unknown → Escape`**）、`gi-surface-cache`、`gi-screen-probe`、`gi-g2-sponza`（3 机位 **0 黑块**、Static CV `<= 0.05`、Dolly/Pan `<= 0.04`）、`gi-g3a-local-invalidation`、`gi-g3b-local-lights`、`gi-light-change`（`<= 3.0 s` 收敛且 `P99` 尖刺 `<= +1.5 ms`）、`gi-toggle`、`multi-view`、迁移后的单瓣 `sssr-production` / `sssr-algorithm` / `surface-weather-w7`（`sssrWetDelta` 保持）。
+    3. 资源与 Pass 红线：活跃 GPU Pass 数净减 **`>= 22`**（GI = `3` Scopes、反射 = `2` Scopes）；GI+反射总显存净减 **`>= 85 MiB`**（1080p perf）；稳态每帧 GI/反射 `createBindGroup()` = **`0`**。
+    4. 画质红线（Warehouse / Bistro / Sponza 1080p 截屏）：托架/桁架 **0 `16×16` 块状漏光**；Warehouse 31–60 m 长通道 **0 远景黑崖与室内天空泄亮**；环氧地坪清漆与镀铬货架反射刀锋锐利无退化；60 帧闪烁 `<= 1.0%`；0 WebGPU 报错。
+  - **B. 性能目标区间与弹性校准阀位**：
+    - **理想目标区间**：波次 3 净省 **`5.5 ~ 7.0 ms`** @ `1080p@1.00×` / **`2.8 ~ 3.6 ms`** @ `1080p@0.67×`；子系统目标：`Real-Time GI <= 3.00 ms`（1080p）/ `<= 1.70 ms`（0.67×）/ `<= 1.05 ms`（720p），`GI/edge stabilize <= 0.35 ms`，`GI/world trace <= 90 ns/ray`（`>= 2.2×` 提速）；`Unified Reflections <= 1.85 ms`（1080p）/ `<= 0.90 ms`（0.67×）/ `<= 0.50 ms`（720p）。
+    - **弹性达标阀位与触发动作**：若实机某单子项超出理想上限 `<= 10%`（例如高光满屏机位下镜面 SDF 队列打满使反射落到 `1.95 ms`），但波次 3 总净省仍达 **`>= 4.8 ms` @ 1080p / `>= 2.4 ms` @ 0.67×** 且全部红线通过，可按校准阀位微调 `mirrorMissQueue` 预算（`4,096 ↔ 6,144`）或放行记录；若 `> 40 m` 极远场景出现明显远场回弹欠曝，仅按需触发设计 6.2 预设的单层 `6 m` 远场补探针，不恢复全量 WRC。
+- **退出**：落盘 `.local/validation/engine-wave3-*/`，追加日志，1–3 个中文提交落库并停等 **波次 4** 授权。
+
+---
+
+## 波次 4 施工卡：几何前端 Hybrid SW+HW 微三角软光栅与 2 级 Subgroup 遍历
+
+- **整卡交付**：连续完成几何前端换代，实现全引擎每顶点仅变换 1 次、彻底退掉 `128 MiB payload` 与 `28 MiB` 顶点别名，并把 720p/1080p 几何固定税砍半：
+  1. 在 `select_and_route_clusters` 按统一谓词（`SW_CLUSTER_MAX_EXTENT_PX = 32.0`）将集群直分至 **SW 微三角队列** 与 **HW 大三角队列**，彻底删除 `view_geometry_packet.ts` 与 `128 MiB payload`；HW 队列（及 `NativeTransparency`）全面改用非索引实例化 **`drawIndirect(384, bin_hw_cluster_count)`**，消除全设备顶点别名与 `28 MiB` 拓扑半堆；
+  2. 落地主视口 **Compute SW 微三角软光栅双特化**（`@workgroup_size(128)`、1 WG = 1 簇、仅 1 次 `workgroupBarrier()`、8×8 分块 `16.59 MiB` 缓冲、HW Depth Prepass 免费 Early-Z）：
+     - **Spec A（`atomic-vec2u-min-max`）**：单趟 64-bit `atomicStoreMax(&sw_vis_depth[idx], vec2u(vis32, z_bits))`；
+     - **Spec B（WebGPU Core 通用兜底）**：2-Pass 32-bit `atomicMax(&sw_depth_32)` + `SwSurvivingTri32B`（定界 `16 MiB` + 溢出保险丝，**0 二次 V5 解码**）→ `atomicMax(&sw_vis_32)`，与 Spec A 达成 **Bit-Exact 等价**；
+  3. 落地 1 三角 fullscreen **`SW Merge`** Pass（`discard` 75%+ 空像素，支持 `fragment_depth` `@builtin(frag_depth, greater)`，展开 `vis_payload_32` 回 ABI5 `visibilityKey` + `instance_id_tex`），并在 Recovery 趟 `HW Depth Prepass` 绑定 `[visibilityKey, instance_id]` 清除陈旧 SW 键；
+  4. 以 **2 级有界本地 LDS BVH8 遍历**（`wg_queue[256]` 严格 `<= 4` 步本地 BFS + `overflow_nodes` 间接第 2 级，99% 场景第 2 级 `0.00 ms` 跳过）替换 `maxDepth` 串行波次循环；
+  5. 以 **任意宽度 `subgroups`（`4..128`，`subgroup_id` + `subgroup_uniformity`，附 2-barrier Core 兜底）** 替换 `view_geometry_cull/selection` 与 `vsm_geometry` 全部 12–16 屏障 Hillis-Steele 扫描及 `@workgroup_size(1)` `prefix_packet_bins`，并让 Sun/Local VSM 与 Precipitation 直接共享 `HotFrameInstance (64 B)` 与 2 级 Subgroup 遍历。
+- **范围与退役**：
+  - **可改 Owner**：`ViewGeometryExecution.ts`、`view_geometry_cull.ts`、`view_geometry_selection.ts`、`native_packet_visibility.ts`、`vsm_geometry.ts`、`NativeTransparency.ts`（迁非索引 `drawIndirect(384)`）、`ResidentClusterHeap.ts`、`ResidentClusterPage.ts`、`RendererCore.ts`（协商 `atomic-vec2u-min-max`、`immediate_address_space`）、`WebGpuCapabilityRecord.ts`。
+  - **立即退役**：`view_geometry_packet.ts` 全部 5 核；`128 MiB` `ViewGeometryExecution.payload`；`emit_visible_seeds` 独立 Dispatch；`maxDepth` 串行波次循环与核；全部 12–16 屏障 Hillis-Steele 扫描与单线程 `prefix_*_bins`；`28 MiB` 顶点别名拓扑半堆与 `geometryProvokingTopology` WASM。
+- **跨波次前置与移植纪律**：
+  - 依赖波次 2 的 `HotFrameInstance (64 B)`、`HotCullCluster (32 B)`、`HotRasterCluster (32 B)`、单一 `geometry_pool` 与 2B 混合 MRT 路由。
+  - **上游 MIT/Apache 原版核已锁定并拉至本地**：`bevyengine/bevy`（`c7627bd5f31bad130988b8643dbdf64cb1762970` · `MIT OR Apache-2.0`，`.local/upstream/bevy/crates/bevy_pbr/src/meshlet/{cull_bvh,cull_clusters,visibility_buffer_software_raster,visibility_buffer_hardware_raster,remap_1d_to_2d_dispatch}.wesl`），结合本地 VSM 24.8 光栅 `94f2f154` 忠实移植并更新 [visibility.md](../porting/visibility.md)。严禁参考/复制任何 UE5 Nanite 或 Kooch `976eab60` 代码。
+- **分层验收门槛（对比基线：波次 3 落库基线，同一 Turing GPU）**：
+  - **A. 红线硬门槛（不可妥协）**：
+    1. `build:test`、`tsc --noEmit`、`check:docs` + 能力组合单元测试（`subgroups: true/false` 且任意宽 `4..64`、`primitive-index: true/false`、`indirect-first-instance: true/false`、`atomic-vec2u-min-max: Spec A/Spec B`）。
+    2. 串行真机 WebGPU Oracle：既有 `m3-virtual-geometry-culling`、`native-phase12`、`vsm-resident-raster`、`vsm-foliage-static-dynamic`、`local-vsm`、`transparency-m2-renderer`、`surface-weather-w7` 全 PASS + **新建 `main-sw-raster-parity` GPU Oracle**（① 共享对角微三角 0 裂隙 0 重写；② SW `<=32px` 与 HW `>32px` 相邻接缝 0 裂隙；③ **Spec A vs Spec B 深度与 `VisibilityKey` 100% Bit-Exact 一致（含等深平局）**；④ Recovery 趟 HW 覆写清除陈旧 SW 键；⑤ `SwSurvivingTri32B` 容量=1 强制溢出保险丝 0 丢面）。
+    3. 资源与 Pass 红线：几何+深度金字塔 Pass 数降至 **`3–4`**；净显存释放 **`>= 120 MiB`**（约 `-139 MiB`）；Warehouse/Bistro/Sponza 桁架/货架/树叶 0 裂隙、静态闪烁 `<= 1.0%`、0 WebGPU 报错。
+  - **B. 性能目标区间与弹性校准阀位**：
+    - **理想目标区间**：Geometry Frontend + 统一深度金字塔总耗时：
+      - `warehouse_1080p_1.00x`：**`<= 3.00 ms`**（Spec B）/ **`<= 2.65 ms`**（Spec A）（波次 4 净省 `3.0 ~ 3.8 ms`）；
+      - `warehouse_1080p_0.67x`：**`<= 2.60 ms`**（Spec B）/ **`<= 2.25 ms`**（Spec A）（波次 4 净省 `2.6 ~ 3.4 ms`）；
+      - `warehouse_720p_0.67x`：**`<= 2.25 ms`**（Spec B）/ **`<= 1.95 ms`**（Spec A）。
+    - **弹性达标阀位与触发动作**：视本机 Chrome/Dawn 是否已开放 `atomic-vec2u-min-max` 自动按 Spec A 或 Spec B 对应区间验收（若尚未开放，Spec A 需通过 WGSL 静态校验+特性开关单测，真机主测 Spec B）；若 `SW_CLUSTER_MAX_EXTENT_PX` 在真机剖析中 `24.0` 或 `28.0` 比 `32.0` 更省 `>= 0.15 ms`（且恒 `<= 32.0` 保持 24.8 防溢出数学证明），允许微调该阀位并记入决策记录。
+- **退出**：落盘 `.local/validation/engine-wave4-*/`，追加日志，1–3 个中文提交落库并停等 **波次 5** 授权。
+
+---
+
+## 波次 5 施工卡：解析反弹面光、ReSTIR DI 与 Post-TSR Separate Translucency
+
+- **整卡交付**：连续完成直接面光 `O(1)` 化与透明管线革命，完成全 5 波次 AAA 架构收官：
+  1. **宏观反弹面光解析折叠**：`RectAreaLight` 新增 `areaRole: "auto" | "direct" | "ambientFill"`，`GPULightCollection` 自动识别无阴影、无限距、`min(w,h) >= 16m && area >= 400 m²` 的宏观反弹面光（上限 4 盏）打进 `272 B AmbientFillUniform`，在 Pass 2B 同时求值可分离平面覆盖率漫反射与射线-平面 GGX 镜面/清漆掠射光泽（`~0.05 ms`，`local_data.global_count 2 → 0` 重启 Pass 2A 集群早退）；
+  2. **Whole-Light 离散 Analytic-LTC ReSTIR DI（忠实移植 `bevy_solari` MIT/Apache WGSL）**：
+     - `16 B/px` 自包含 `rgba32uint` 2D 蓄水池（内嵌 `linear_depth_f16`、`oct8_normal`、`id_tag10` — 0 `prev_gbuf`、0 邻居 G-Buffer 读）；
+     - **Mode A**（`!localShadows && K <= 16`）：1-Pass 精确集群 IGN-CDF RIS（`0 B` 蓄水池显存）；
+     - **Mode B**（`localShadows || K > 16`）：2-Pass 时空 ReSTIR DI（GRIS Pairwise MIS、`M <= 20/30`、可见性反馈、`publication_topology_rev` 重置保护、`O(1)` 扩展至 16,380 灯）；
+     - **强制视觉护栏**：C¹ `[0.25, 0.35]` 能量守恒分流，低粗糙度（`r < 0.30` 环氧清漆/抛光金属）强制走反射对齐 Karis MRP **确定性 Top-2 精确 `ltc_eval_spec_rect`**，彻底杜绝灯条倒影沸腾；
+     - **Turing VGPR 分合门禁**：默认保持 Pass 2A 与 Pass 2B 解耦，仅在实测无阴影 Mode A 合并净赢 `>= 0.25 ms` @ 1080p 且不超 Core 16 纹理/8 SB 时才开启合并特化；
+  3. **Post-TSR 单趟 Separate Translucency + 按需 Layered OIT**：`StandardMaterial` 新增 `transparency_order: "separate" | "oit" = "separate"`；`oitInstanceCount === 0` 时分配 **`0 B` OIT 显存（直省 `132.7 MB`）**、`NativeTSR` 移除 `transparent_receiver` 劫持；`DrawSide.Double` 单 Pass 内 `front → back` 自排序；Post-TSR 无抖动投影 + 无噪确定性着色（`AmbientFill` + Top-2 LTC + 多极漫反）；`renderScale == 1.0` 直混 `reconstructedRadiance`（`0 B` 离屏 + Early-Z），`renderScale < 1.0` 走内部分辨率 `rgba16float`（Early-Z）→ 零拷贝硬件混合全屏合成（`T >= 0.999` `discard`）。
+- **范围与退役**：
+  - **可改 Owner**：`RectAreaLight.ts`、`LightDatabase.ts`、`OpaqueDeferredLightingPass.ts`、`opaque_deferred_lighting.ts`、`ltc_ggx.ts`、`native_local_lighting.ts`、`NativeTransparency.ts`、`StandardMaterial.ts`、`GpuNativeMaterialPublication.ts`、`EnvironmentResolvePass.ts`、`NativeTaaRuntime.ts`、`FrameProgramLowering.ts`。
+  - **立即退役**：`opaqueDeferredLocalLightWgsl` 无条件 `O(N)` 全灯循环（仅 `N <= 2` 夹具保留直算）；宏观反弹面光移出 `activeLocalLightIds` / `global_list`；常规单层透明默认 3-Pass `132.7 MB` Layered OIT 与 `NativeTSR` `transparent_receiver` 劫持（OIT 仅在 `oitInstanceCount > 0` 按需激活）。
+- **跨波次前置与移植纪律**：
+  - 依赖波次 1（Native TSR）、波次 2（Split MRT + `instance_id_tex`）与波次 3（精简 Pass 2B）。
+  - **上游 MIT/Apache 原版核已锁定并拉至本地**：`bevyengine/bevy`（`c7627bd5f31bad130988b8643dbdf64cb1762970` · `MIT OR Apache-2.0`，`.local/upstream/bevy/crates/bevy_solari/src/{realtime/restir.wesl,realtime/presample_light_tiles.wesl,scene/sampling.wesl}`）与 `Capsaicin`（`914b9159` · `MIT`，`.local/upstream/Capsaicin/src/core/src/{lights/reservoir.hlsl,components/light_sampler_grid_stream/light_sampler_grid_stream.hlsl}`），对照本地 Heitz LTC GGX（`MIT`）逐函数移植并登记 [renderer.md](../porting/renderer.md)。严禁复制任何专有许可 NVIDIA RTXDI / NRD 代码。
+- **分层验收门槛（对比基线：波次 4 落库基线 + 初始 `HEAD = 32c9c908` 终极总账，同一 Turing GPU）**：
+  - **A. 红线硬门槛（不可妥协）**：
+    1. `build:test`、`tsc --noEmit`、`check:docs` + 点名运行单元测试（`ambient-fill-folding`, `restir-di-abi`, `separate-translucency-routing`, `opaque-deferred-lighting`, `rect-area-light`, `local-vsm`, `local-light-work`）：解析反弹误差 `<= 3%`（中心）/ `<= 5%`（边缘）、Warehouse `global_count == 0`、GRIS Pairwise MIS 10k 次蒙特卡洛偏差 `< 0.5%`、`[0.25, 0.35]` 权重和 `= 1.0000`、`oitInstanceCount == 0` 分配 `0 B` OIT。
+    2. 串行真机 WebGPU Oracle：`local-light-work`、`local-vsm`、`native-phase12`、`transparency-m2-renderer`、`transparency-quality`（显式 `"oit"` 路径）、`transparency-fragment-feedback`、`transparency-working-set` 全 PASS + **新建 `restir-di-parity-gpu`**（32 帧均值偏差 vs 暴力 LTC `<= 2.5%`、环氧清漆 60 帧闪烁 `<= 0.5%`、64 灯耗时 `<= 1.35×` 12 灯）+ **新建 `separate-translucency-gpu`**（`0 B` OIT、移动玻璃后背景边缘差 `<= 1/255`、`1.00×`/`0.67×` 深度裁切无误）。
+    3. 画质与资源红线：Warehouse 全屏 60 帧闪烁 `<= 1.0%`、环氧地坪 ROI `<= 0.5%`；高棚灯条倒影锐利无沸腾、屋顶奶油掠射光泽保持；天窗与 IBC 桶玻璃清晰零相机旋转拉丝；`?localShadows=1` 软阴影干净无漏边；常规场景 OIT 显存 **`0 B`（`-132.7 MB`）**；0 WebGPU 报错。
+  - **B. 性能目标区间与弹性校准阀位（含全 5 波次总收官目标）**：
+    - **本波理想区间**：Pass 2A（ReSTIR DI + Glossy Top-2）**`<= 2.70 ms`** @ `1080p@1.00×`（Mode A `1.5–1.9 ms`）/ **`<= 1.30 ms`** @ `0.67×` / **`<= 0.65 ms`** @ `720p`；Pass 2B AmbientFill 增量 `<= +0.08 ms`；Separate Translucency **`<= 0.65 ms`**（1080p）/ **`<= 0.38 ms`**（0.67×）/ **`<= 0.22 ms`**（720p）；波次 5 净省 **`4.0 ~ 5.0 ms`**（1080p）/ **`2.0 ~ 2.5 ms`**（0.67×）。
+    - **全 5 波次总收官红队校准目标区间**：
+      - `warehouse_1080p_1.00x`：**`14.85 ~ 20.25 ms` GPU（`47 ~ 63 FPS`）**（vs 基线 `44.49 ms / 21.6 FPS`）；
+      - `warehouse_1080p_0.67x`：**`9.08 ~ 12.51 ms` GPU（`73 ~ 99 FPS`）**（vs 基线 `27.53 ms / 34.0 FPS`）；
+      - `warehouse_720p_0.67x`：**`5.62 ~ 7.76 ms` GPU（`126 ~ 172 FPS`）**（vs 基线 `16.03 ms / 61.8 FPS`）；
+      - `bistro / sponza 1080p@1.00x`：**`~3.2 ~ 4.8 ms` GPU** · 活跃 Pass 数 **`~18–22`**。
+    - **弹性校准阀位**：允许按真机噪声-性能曲线微调 `glossy` 过渡带（`[0.22, 0.32]` ↔ `[0.28, 0.38]`）、Vogel-disk 空间邻居数（`3 ↔ 4`）及 Mode A/B 切换阈值（`K = 12..16`），以真机画面零沸腾与 5 波次总帧落入校准目标区间为最终判据。
+- **退出**：落盘 `.local/validation/engine-wave5-final-*/`，输出完整 5 波次前后对照收官报告并追加 [日志](render-architecture-overhaul-log.md)，1–3 个中文提交落库并结项本工作线。
+
+---
+
+## 决策记录
+
+- `2026-12-07` / 全局换代 / 放弃在旧倒置骨架内做小步微调（原 R1–R4），正式切换为 5 波次 AAA 级架构换代（G-Buffer-First + 方案 2B 混合硬件 MRT/VisBuffer + 2 缓存 GI & 硬件 `r8unorm` 3D SDF + 单瓣混合反射 + Hybrid SW+HW 几何前端 + `bevy_solari` ReSTIR DI + Post-TSR Separate Translucency），并以 Turing ~170 GB/s 红队物理模型校准预期 / [主设计第 1 节](../design/eengine-render-architecture-overhaul-2026-12.md#1-产品合同设计原则与红队物理总账)
+- `2026-12-07` / WebGPU 能力基线 / 对照 W3C GPUWeb 与 Chrome 140–157 官方实况更新 `docs/WEBGPU.md`，补充 `atomic-vec2u-min-max`（单趟 64-bit 软光栅）、`texture-formats-tier2`、`buffer_view`/`fragment_depth`/`subgroup_uniformity`/`immediate_address_space` 及桌面 Limits 协商原则 / [WEBGPU.md](../WEBGPU.md)
+- `2026-12-07` / 移植防手撸纪律 / 锁定全 5 波次上游 MIT / Apache-2.0 忠实移植映射矩阵（FidelityFX SPD / Brixelizer / SSSR / FSR Accumulate、Capsaicin GI-1.0、Intel XeGTAO、Google Filament、WickedEngine、Bevy `meshlet` & `bevy_solari`），明确排除闭源/专有许可（UE5、NVIDIA RTXDI/NRD、Kooch）代码复制 / [主设计第 9 节](../design/eengine-render-architecture-overhaul-2026-12.md#9-全-5-波次上游-mit--apache-20-忠实移植矩阵与防手撸硬纪律)
+- `2026-12-07` / 全 5 波次源码级蓝图与跨波次 ABI 对齐 / 一次对齐全 5 波次 5 项共享契约（Wave 1→2 分阶段 Split Unified MRT、Wave 2↔4 共享 `64 B` 热实例 + `32 B/32 B/16 B` 三流集群与 `SW_CLUSTER_MAX_EXTENT_PX = 32.0` 谓词、Wave 2 无损 `r32uint+345KiB revTable` 身份与解析静态重投影、Wave 1/3 共享 `rg32float` SPD 深度金字塔与 `prev_lit_hdr_half`），并确立“活设计 + 分层弹性验收阀位”机制 / [主设计第 2 节](../design/eengine-render-architecture-overhaul-2026-12.md#2-跨波次统一-abi-与所有权契约waves-15-零返工对齐)
+- `2026-12-07` / 波次 1 真机校准（Turing VGPR 护栏 + ContactAO `rg16float` + 静态 Hilbert + SPD 3-Mip Pass 0） / ① `sunbeam-volumetric` 实测内联 Sun VSM 触发 Pass 2B `+2.575 ms`（`5.310 → 7.885 ms`）Turing VGPR 溢写悬崖，触发设计 §4.2 预设护栏，启用零 V5 解码超薄 `rgba8unorm` `Opaque deferred/sun shadow mask`（Scope 362，关闭太阳阴影 0 B / 0.00 ms），Pass 2B 立刻回落至 `5.602 ms`（总降 `-0.99 ms`）；② `ContactAoPass` 标量档改为 `rg16float` 打包 `[ao, center_reverse_z]` + 静态 `noiseIndex = 0`（Pass 2B 4-tap 双边上采样 0 次读深度金字塔，ContactAO 1080p 降至 `0.453 ms`、0.67× 降至 `0.205 ms`，60 Hz 沸腾归零）；③ `HierarchicalZBuffer` SPD 增设偶数 2×2 无除法快路径与 1080p Pass 0 三级无 Halo 切分，1080p SPD 从 `0.428` 骤降至 `0.194 ms`（较旧 `r32float` 10-Pass HZB 更省 `-0.105 ms`），同时记录 `rg32float` 纹理足迹对 `Geometry/first traversal` 带来的 `+0.18 ms` 影响（将在波次 4 几何前端统一解决）；④ BaseColor VT 空间 IGN 去时域化 + `VirtualTextureResidency` 空闲池保活 `readyPages` 实现全场景 `0.000 ms` 稳态转码；⑤ `NativeTSR` 对称居中 3×3 抖动窗口 + 3×3 跨度静态锁 + GI 静态微弱 reactive 死区将 1080p@0.67× 静态闪烁从 `10.77%` 压至 **`0.50%`**（优于 FSR3 `1.24%` 2.5 倍）。 / [日志](render-architecture-overhaul-log.md)
+
+---
+
+## 待验证问题
+
+- **波次 1 内部验证（已闭环）**：Pass 2B 内嵌 4-tap 半分辨率 `rg16float` `half_ao` 双边上采样达标（`ContactAO = 0.453 / 0.205 ms`）；有太阳场景 Sun VSM 实测触发 Turing VGPR 悬崖（`+2.575 ms`），已启用设计 §4.2 预设的无 V5 解码 `rgba8unorm` 太阳阴影 Pass 护栏（Scope 362）。
+- **波次 2 进入前验证**：Warehouse（713 贴图）/ Bistro / Sponza 在加载期对 `<= 1K` 贴图做常驻 `texture_2d_array` 提升的实际显存峰值与材质分箱数（波次 2 启动时测量，不阻塞波次 1）。
+- **波次 4 进入前验证**：本机目标 Chrome/Dawn 版本是否已暴露 `atomic-vec2u-min-max`（决定真机默认走 Spec A 单趟 64-bit 还是 Spec B 2-Pass 32-bit，两条路径均按 Bit-Exact 合同交付）。
+- **波次 5 进入前验证**：在 Turing 真机上实测无阴影 Mode A 是否触发 Pass 2A+2B 合并门禁（需净快 `>= 0.25 ms` @ 1080p）。

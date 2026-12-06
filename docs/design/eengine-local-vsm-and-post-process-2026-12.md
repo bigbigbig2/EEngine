@@ -10,7 +10,7 @@ verifies:
     - engine/src/render/vsm/VsmResources.ts
     - engine/src/render/vsm/VsmAtlasRasterPass.ts
     - engine/src/render/lighting/FinalPixelLightingPublication.ts
-    - engine/src/render/lighting/OpaqueDirectionalLightPass.ts
+    - engine/src/render/lighting/OpaqueDeferredLightingPass.ts
     - engine/src/render/lighting/BendScreenSpaceShadowsPass.ts
     - engine/src/shaders/foliage/bend_sss.ts
     - engine/src/shaders/native/native_local_lighting.ts
