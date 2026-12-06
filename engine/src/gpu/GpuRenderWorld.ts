@@ -689,6 +689,12 @@ export class GpuRenderWorld {
     return this.byScene.get(scene) ?? null;
   }
 
+  /** Cold diagnostic lookup: maps a scene to its published CPU geometry/material source. */
+  publicationSource(scene: Scene): VirtualGeometrySceneSource | null {
+    const runtime = this.byScene.get(scene);
+    return runtime ? (this.publicationSources.get(runtime) ?? null) : null;
+  }
+
   transparentInstanceCount(scene: Scene): number {
     return this.byScene.get(scene)?.transparentInstanceCount ?? 0;
   }

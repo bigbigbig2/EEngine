@@ -11,7 +11,17 @@ export {
   parseCaptureJson,
   validateCaptureDocument,
   compareCaptures,
-  exportCaptureTraces
+  exportCaptureTraces,
+  exportScenePresetV2,
+  applyScenePresetV2,
+  ECP_PROTOCOL_VERSION,
+  ECP_TOOLSETS,
+  EngineAgentBridge,
+  attachAgentBridge,
+  enrichAgentBridgeIfActive,
+  getAgentBridge,
+  shouldAutoAttachAgentBridge,
+  unprojectReverseZPixel
 } from "./devtools/index.js";
 export type {
   FrameContext,
@@ -58,7 +68,18 @@ export type {
   RuntimeFrame,
   GpuNativeScope,
   GpuMetricField,
-  GpuMetricReadbackOptions
+  GpuMetricReadbackOptions,
+  ScenePresetV2,
+  ScenePresetV2ApplyReport,
+  ScenePresetV2ApplyTarget,
+  ScenePresetV2ExportInput,
+  CameraPresetV2,
+  LightPresetV2,
+  MaterialOverrideV2,
+  AgentBridgeEnrichment,
+  EcpToolsetSpec,
+  EcpToolsetActionSpec,
+  UnprojectedPixelResult
 } from "./devtools/index.js";
 export { summarizeMetricCoverage } from "./devtools/Statistics.js";
 export { mountDevTools, DevToolsPanel } from "./devtools-ui/index.js";

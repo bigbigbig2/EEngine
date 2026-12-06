@@ -60,3 +60,46 @@ export type {
   CapturedTopology,
   SourceRef
 } from "./CaptureSchema.js";
+export {
+  exportScenePresetV2,
+  applyScenePresetV2,
+  applyCameraPose,
+  applyLightSpecToInstance,
+  applyMaterialOverrideToMaterial,
+  classifyLightKind,
+  collectSceneMaterials,
+  computeSceneWorldBounds,
+  extractCameraPresetV2,
+  serializeLightV2
+} from "./ScenePresetV2.js";
+export type {
+  CameraControlsLike,
+  CameraPresetV2,
+  FirstPersonControlsLike,
+  LightKindV2,
+  LightPresetV2,
+  MaterialOverrideV2,
+  OrbitControlsLike,
+  ScenePresetV2,
+  ScenePresetV2ApplyReport,
+  ScenePresetV2ApplyTarget,
+  ScenePresetV2ExportInput,
+  Vec3Tuple
+} from "./ScenePresetV2.js";
+export {
+  ECP_PROTOCOL_VERSION,
+  ECP_TOOLSETS,
+  EngineAgentBridge,
+  attachAgentBridge,
+  enrichAgentBridgeIfActive,
+  getAgentBridge,
+  notifyAgentBridgeFrame,
+  shouldAutoAttachAgentBridge,
+  unprojectReverseZPixel
+} from "./AgentBridge.js";
+export type {
+  AgentBridgeEnrichment,
+  EcpToolsetActionSpec,
+  EcpToolsetSpec,
+  UnprojectedPixelResult
+} from "./AgentBridge.js";

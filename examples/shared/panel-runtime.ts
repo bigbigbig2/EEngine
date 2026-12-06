@@ -9,6 +9,7 @@ import type {
   WeatherPresetId
 } from "../../engine/src/index.ts";
 import { RENDER_DEBUG_VIEW_OPTIONS } from "../../engine/src/debug/RenderDebugView.ts";
+import { enrichAgentBridgeIfActive } from "../../engine/src/devtools.ts";
 import type { ExampleDebugPanel, PanelOptionEntry } from "./debug-panel.ts";
 import type { ExampleControls } from "./example-controls.ts";
 import { ALL_EFFECT_MODULES, mountEffectModules, type EffectModule } from "./panel-modules.ts";
@@ -195,6 +196,28 @@ export function mountLibraryPanel(options: LibraryPanelOptions): void {
 
   const frameControl = panelFrameControl(initialRenderer);
   panel.onDispose(connectPanelFrameControl(initialRenderer));
+  panel.onDispose(
+    enrichAgentBridgeIfActive({
+      exampleId: options.id,
+      controls: options.controls,
+      cameraPresets: options.cameraPresets,
+      setUiVisible: (visible) => {
+        panel.setVisible(visible);
+      },
+      frameControl: {
+        isPaused: () => frameControl.paused,
+        setPaused: (paused) => {
+          frameControl.paused = paused;
+          frameControl.stepFrom = null;
+          frameControl.awaiting = false;
+        },
+        stepFrame: () => {
+          frameControl.stepFrom = initialRenderer.frame_count;
+          frameControl.awaiting = false;
+        }
+      }
+    })
+  );
   panel.bind(resources, {
     label: "暂停渲染",
     read: () => frameControl.paused,

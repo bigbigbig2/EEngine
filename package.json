@@ -8,6 +8,8 @@
     "format:check": "node tools/format.mjs --check",
     "style": "node tools/style-guard.mjs",
     "gpu-oracle": "node tools/gpu-oracle.mjs",
+    "ecp": "node tools/ecp.mjs",
+    "ecp:mcp": "node tools/eengine-mcp.mjs",
     "check:docs": "node tools/check-docs.mjs",
     "check:quick": "node tools/check-quick.mjs",
     "check:unit": "npm --prefix engine run build:test && node tools/test-node.mjs \"engine/tests/unit/**/*.test.mjs\"",

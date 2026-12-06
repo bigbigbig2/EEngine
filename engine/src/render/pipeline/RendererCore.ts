@@ -3,6 +3,10 @@ import { resolveAtmosphereOpticalProfile } from "../environment/PhysicalEnvironm
 import { lowerZeroGeometryEnvironment } from "../program/ZeroGeometryEnvironment.js";
 import { AO_PROFILES, ambientOcclusionConsumer } from "../ao/AmbientOcclusionSettings.js";
 import { RendererDevToolsPort } from "../../devtools/RendererDevToolsPort.js";
+import {
+  notifyAgentBridgeFrame,
+  shouldAutoAttachAgentBridge
+} from "../../devtools/AgentBridge.js";
 import { GiRenderer, type GiRendererFrame } from "../gi/GiRenderer.js";
 import {
   giEffectiveAoRadiusMeters,
@@ -804,6 +808,12 @@ export class Renderer {
             id: "experiment",
             value: JSON.stringify(this._rendererConfig.diagnosticExperiment ?? {}),
             status: "available"
+          },
+          { id: "shadows", value: this._shadowVisibilityEnabled, status: "available" },
+          {
+            id: "lateHzb",
+            value: this.packed_visibility_current_hzb_late_recheck_enabled,
+            status: "available"
           }
         );
         this.diagnosticSettings = settings;
@@ -811,6 +821,8 @@ export class Renderer {
       input.values[4]!.value = this.bloom_enabled;
       input.values[5]!.value = this.packed_visibility_hzb_enabled;
       input.values[6]!.value = this._displayToneMapping;
+      input.values[8]!.value = this._shadowVisibilityEnabled;
+      input.values[9]!.value = this.packed_visibility_current_hzb_late_recheck_enabled;
       const experiment = this._rendererConfig.diagnosticExperiment;
       const alteredShader =
         Boolean(experiment?.nativeCostSlice && experiment.nativeCostSlice !== "G") ||
@@ -1875,6 +1887,7 @@ export class Renderer {
     return this._graphics;
   }
   private _devtoolsPort: RendererDevToolsPort | null = null;
+  private readonly _ecpAutoAttach = shouldAutoAttachAgentBridge();
   get devtoolsPort() {
     return (this._devtoolsPort ??= new RendererDevToolsPort(this)).port;
   }
@@ -2170,6 +2183,16 @@ export class Renderer {
     for (const present of this.presents.values()) {
       present.setToneMapping(mode);
     }
+  }
+  get displayToneMapping(): import("../post/PostProcessSettings.js").ToneMappingMode {
+    return this._displayToneMapping;
+  }
+  get displayExposure(): number {
+    return this.presentationExposure;
+  }
+  /** Cold diagnostic access to the latest prepared NativeSurface products. */
+  inspectSurfaceProducts() {
+    return this._defaultViewState?.surface.lastProducts ?? null;
   }
   setPresentationExposure(value: number): void {
     if (!Number.isFinite(value) || value < 0 || value > 16) {
@@ -3629,6 +3652,10 @@ export class Renderer {
     }
     if (views.length === 0) {
       return true;
+    }
+    if (this._ecpAutoAttach) {
+      const primary = views[0]!;
+      notifyAgentBridgeFrame(this, primary.scene, primary.camera);
     }
     if (new Set(views).size !== views.length) {
       throw new Error("A View cannot occur twice in one frame");

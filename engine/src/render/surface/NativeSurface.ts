@@ -139,6 +139,10 @@ export interface NativeSurfaceFrame {
   readonly hasActiveLocalShadows?: boolean;
   /** CPU-known flag: false selects the zero-contact-shadow Pass 2A pipeline. */
   readonly hasActiveLocalContactShadows?: boolean;
+  /** CPU-known flag: false omits Point/Spot/Directional BRDF code from Pass 2A. */
+  readonly hasActivePunctualLights?: boolean;
+  /** CPU-known flag: false omits RectAreaLight LTC code and LUT bindings from Pass 2A. */
+  readonly hasActiveRectAreaLights?: boolean;
 }
 
 export interface NativeSurfaceGraphProducts {
@@ -238,6 +242,8 @@ export class NativeSurface {
   private currentHasActiveLocalLightWork = true;
   private currentHasActiveLocalShadows = true;
   private currentHasActiveLocalContactShadows = true;
+  private currentHasActivePunctualLights = true;
+  private currentHasActiveRectAreaLights = true;
   get ready(): Promise<void> {
     return this.tiles.ready;
   }
@@ -644,6 +650,27 @@ export class NativeSurface {
     return this.preparedState.hdr;
   }
 
+  /** Readonly view of the most recent prepared surface textures for cold diagnostic readbacks. */
+  get lastProducts(): Readonly<{
+    hdr: GPUTexture;
+    visibility: GPUTexture;
+    depth: GPUTexture;
+    width: number;
+    height: number;
+  }> | null {
+    const current = this.state ?? this.preparedState;
+    if (current === null) {
+      return null;
+    }
+    return {
+      hdr: current.hdr,
+      visibility: current.visibility,
+      depth: current.depth,
+      width: current.width,
+      height: current.height
+    };
+  }
+
   get executionBins(): NativeExecutionBins {
     if (!this.prepared || this.preparedState === null) {
       throw new Error("NativeSurface has no prepared execution bins");
@@ -904,6 +931,8 @@ export class NativeSurface {
       this.currentHasActiveLocalLightWork = frame.hasActiveLocalLightWork ?? true;
       this.currentHasActiveLocalShadows = frame.hasActiveLocalShadows ?? true;
       this.currentHasActiveLocalContactShadows = frame.hasActiveLocalContactShadows ?? true;
+      this.currentHasActivePunctualLights = frame.hasActivePunctualLights ?? true;
+      this.currentHasActiveRectAreaLights = frame.hasActiveRectAreaLights ?? true;
       floats[0] = frame.mipBias ?? 0;
       words[NATIVE_SURFACE_DEBUG_WORDS.borders] = Number(frame.diagnostic?.borders ?? false) | (Number(frame.giWorldCandidate === true) << 1);
       floats[5] = frame.giContactOcclusion ?? 0;
@@ -1835,6 +1864,8 @@ export class NativeSurface {
         hasActiveLocalPassWork: this.currentHasActiveLocalLightWork,
         hasActiveLocalShadows: this.currentHasActiveLocalShadows,
         hasActiveLocalContactShadows: this.currentHasActiveLocalContactShadows,
+        hasActivePunctualLights: this.currentHasActivePunctualLights,
+        hasActiveRectAreaLights: this.currentHasActiveRectAreaLights,
         reflectionReceivers: state.reflectionReceivers,
         reflectionLobeCount: state.reflectionLobeCount,
         reflectionMaxAlpha: this.currentReflectionMaxAlpha
