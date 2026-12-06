@@ -1637,44 +1637,34 @@ export function nativeSurfaceWgsl(
   const pixelSelection = profile.compact
     ? /* wgsl */ `
   let record = (route.x + route.z) * 8u;
-  let work_index = group.y * groups.x + group.x;
-  let valid_group = work_index < native_tiles[record + 1u];
-  let address = select(0u, native_tiles[record] + work_index * 3u, valid_group);
-  let raw_tile = select(0u, native_tiles[address], valid_group);
-  let low_mask = select(0u, native_tiles[address + 1u], valid_group);
-  let high_mask = select(0u, native_tiles[address + 2u], valid_group);
-  let tile = native_tiles[address] & 0x7fffffffu;
-  let tiles_x = (settings.dimensions.x + 7u) / 8u;
+  let pixel_count = native_tiles[record + 1u];
+  let work_index = (group.y * groups.x + group.x) * 64u + lane;
+  let lane_active = work_index < pixel_count;
+  let packed_xy = select(0u, native_tiles[native_tiles[record] + work_index], lane_active);
+  let pixel = vec2u(packed_xy & 0x7fffu, (packed_xy >> 16u) & 0x7fffu);
 
-  if lane == 0u {
+  if (lane == 0u) {
     wg_tile_broadcast = 0u;
-    if valid_group && (raw_tile & 0x80000000u) != 0u && (low_mask | high_mask) != 0u &&
-        geometry_frame.control.generation == settings.dimensions.w {
-      let rep_lane = select(32u + firstTrailingBit(high_mask), firstTrailingBit(low_mask), low_mask != 0u);
-      let rep_pixel = vec2u((tile % tiles_x) * 8u + rep_lane % 8u, (tile / tiles_x) * 8u + rep_lane / 8u);
-      if all(rep_pixel < settings.dimensions.xy) {
-        let rep_key = textureLoad(visibility, vec2i(rep_pixel), 0).xy;
-        let rep_decoded = eengine_visibility_key_decode(rep_key);
-        if rep_decoded.valid != 0u &&
-            geometry_key_in_range(rep_decoded) {
-          let rep_work = geometry_resolve_work(rep_decoded, frame_instances[rep_decoded.instance_slot]);
-          if rep_work.instance_slot < arrayLength(&frame_instances) &&
-              frame_instances[rep_work.instance_slot].generation == settings.dimensions.w &&
-              rep_work.material_slot_or_range < native_material_count() {
-            let rep_entry = native_material_entry(rep_work.material_slot_or_range);
-            if rep_entry.execution_bin == route.x${profile.finalPixel ? " && rep_entry.program_index != 0xffffffffu" : ""} {
-              wg_representative_key = rep_key;
-              wg_tile_broadcast = 1u;
-            }
+    if (lane_active && (packed_xy & 0x80000000u) != 0u && geometry_frame.control.generation == settings.dimensions.w) {
+      let rep_key = textureLoad(visibility, vec2i(pixel), 0).xy;
+      let rep_decoded = eengine_visibility_key_decode(rep_key);
+      if (rep_decoded.valid != 0u && geometry_key_in_range(rep_decoded)) {
+        let rep_work = geometry_resolve_work(rep_decoded, frame_instances[rep_decoded.instance_slot]);
+        if (
+          rep_work.instance_slot < arrayLength(&frame_instances) &&
+          frame_instances[rep_work.instance_slot].generation == settings.dimensions.w &&
+          rep_work.material_slot_or_range < native_material_count()
+        ) {
+          let rep_entry = native_material_entry(rep_work.material_slot_or_range);
+          if (rep_entry.execution_bin == route.x${profile.finalPixel ? " && rep_entry.program_index != 0xffffffffu" : ""}) {
+            wg_representative_key = rep_key;
+            wg_tile_broadcast = 1u;
           }
         }
       }
     }
   }
   let tile_broadcast = workgroupUniformLoad(&wg_tile_broadcast) != 0u;
-  let mask = select(0u, native_tiles[address + 1u + lane / 32u], valid_group);
-  let pixel = vec2u((tile % tiles_x) * 8u + lane % 8u, (tile / tiles_x) * 8u + lane / 8u);
-  let lane_active = valid_group && ((mask & (1u << (lane % 32u))) != 0u) && all(pixel < settings.dimensions.xy);
   var lane_key = EENGINE_VISIBILITY_KEY_EMPTY;
   if (!tile_broadcast && lane_active) {
     lane_key = textureLoad(visibility, vec2i(pixel), 0).xy;
@@ -1686,28 +1676,28 @@ ${sharedCachePopulate}
   let pixel = id.xy + vec2u(route.y & 65535u, route.y >> 16u);
   let in_bounds = all(pixel < settings.dimensions.xy);
   let dense_key = select(EENGINE_VISIBILITY_KEY_EMPTY, textureLoad(visibility, vec2i(pixel), 0).xy, in_bounds);
-  wg_dense_keys[lane] = dense_key;
 
-  if lane == 0u {
+  if (lane == 0u) {
     wg_tile_broadcast = 0u;
-    atomicStore(&wg_dense_mixed, 0u);
+    atomicStore(&wg_group_mixed, 0u);
+    wg_representative_key = dense_key;
   }
   workgroupBarrier();
-  if !in_bounds || all(dense_key == EENGINE_VISIBILITY_KEY_EMPTY) || any(dense_key != wg_dense_keys[0]) {
-    atomicOr(&wg_dense_mixed, 1u);
+  if (!in_bounds || all(dense_key == EENGINE_VISIBILITY_KEY_EMPTY) || any(dense_key != wg_representative_key)) {
+    atomicOr(&wg_group_mixed, 1u);
   }
   workgroupBarrier();
-  if lane == 0u && atomicLoad(&wg_dense_mixed) == 0u && geometry_frame.control.generation == settings.dimensions.w {
+  if (lane == 0u && atomicLoad(&wg_group_mixed) == 0u && geometry_frame.control.generation == settings.dimensions.w) {
     let rep_decoded = eengine_visibility_key_decode(dense_key);
-    if rep_decoded.valid != 0u &&
-        geometry_key_in_range(rep_decoded) {
+    if (rep_decoded.valid != 0u && geometry_key_in_range(rep_decoded)) {
       let rep_work = geometry_resolve_work(rep_decoded, frame_instances[rep_decoded.instance_slot]);
-      if rep_work.instance_slot < arrayLength(&frame_instances) &&
-          frame_instances[rep_work.instance_slot].generation == settings.dimensions.w &&
-          rep_work.material_slot_or_range < native_material_count() {
+      if (
+        rep_work.instance_slot < arrayLength(&frame_instances) &&
+        frame_instances[rep_work.instance_slot].generation == settings.dimensions.w &&
+        rep_work.material_slot_or_range < native_material_count()
+      ) {
         let rep_entry = native_material_entry(rep_work.material_slot_or_range);
-        if rep_entry.execution_bin == route.x${profile.finalPixel ? " && rep_entry.program_index != 0xffffffffu" : ""} {
-          wg_representative_key = dense_key;
+        if (rep_entry.execution_bin == route.x${profile.finalPixel ? " && rep_entry.program_index != 0xffffffffu" : ""}) {
           wg_tile_broadcast = 1u;
         }
       }
@@ -1905,6 +1895,7 @@ ${
 }
 var<workgroup> wg_tile_broadcast: u32;
 var<workgroup> wg_representative_key: vec2u;
+var<workgroup> wg_group_mixed: atomic<u32>;
 var<workgroup> wg_cache_work: array<EEngineResolvedGeometryWork, 1>;
 var<workgroup> wg_cache_entry: array<NativeMaterialDirectoryEntry, 1>;
 ${
@@ -1913,12 +1904,6 @@ ${
 var<workgroup> wg_cache_cluster: ResidentCluster;`
     : `var<workgroup> wg_cache_instance_source: array<EEngineInstanceRecord, 1>;
 var<workgroup> wg_cache_corners: array<GeometryCompletion, 1>;`
-}
-${
-  profile.compact
-    ? ""
-    : `var<workgroup> wg_dense_keys: array<vec2u, 64>;
-var<workgroup> wg_dense_mixed: atomic<u32>;`
 }
 
 struct NativeWinner {

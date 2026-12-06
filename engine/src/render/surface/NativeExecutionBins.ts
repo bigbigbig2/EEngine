@@ -3,11 +3,13 @@ import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
 import {
+  NATIVE_EXECUTION_BIN_MAP_WORDS_PER_TILE,
   NATIVE_EXECUTION_BIN_STRIDE,
   NATIVE_EXECUTION_BIN_WORDS,
+  NATIVE_EXECUTION_MAX_BINS,
   nativeExecutionClassifyWgsl,
   NATIVE_EXECUTION_FINALIZE_WGSL,
-  NATIVE_EXECUTION_TILE_WORDS,
+  NATIVE_EXECUTION_SCATTER_WGSL,
   NATIVE_EXECUTION_SHARED_BYTES,
   NATIVE_EXECUTION_WORKGROUP_SIZE,
 } from "../../shaders/native/native_execution_bins.js";
@@ -70,8 +72,15 @@ export function executionLayouts(device: GPUDevice, finalPixel: boolean) {
       { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
     ],
   };
+  const scatterDescriptor: GPUBindGroupLayoutDescriptor = {
+    entries: [
+      { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+      { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+      { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+    ],
+  };
 
-  return { classifyDescriptor, finalizeDescriptor };
+  return { classifyDescriptor, finalizeDescriptor, scatterDescriptor };
 }
 
 export interface NativeExecutionBin {
@@ -164,6 +173,9 @@ export function planNativeExecutionBins(
   }
   const bins = options.bins.length;
   uint(bins, "Bin count");
+  if (bins > NATIVE_EXECUTION_MAX_BINS) {
+    throw new RangeError("Queue word count exceeds 16-bit compact execution bin capacity");
+  }
   const unique = new Set<string>();
   for (const bin of options.bins) {
     uint(bin.programIndex, "Program index");
@@ -213,11 +225,12 @@ export function planNativeExecutionBins(
       "Native execution bins require 64-lane tile classification and six storage bindings",
     );
   }
-  const queueWords =
-    windows * bins * (NATIVE_EXECUTION_BIN_WORDS + bankCapacity * NATIVE_EXECUTION_TILE_WORDS);
+  const metadataWords = bins * NATIVE_EXECUTION_BIN_WORDS;
+  const binMapWords = tileCapacity * NATIVE_EXECUTION_BIN_MAP_WORDS_PER_TILE;
+  const queueWords = metadataWords + pixels + binMapWords;
   uint(queueWords, "Queue word count", true);
-  const words = 4 + bins * windows;
-  nativeExecutionDispatch(Math.ceil((bins * windows) / NATIVE_EXECUTION_WORKGROUP_SIZE), maxGroups);
+  const words = 4 + bins * 4;
+  nativeExecutionDispatch(Math.ceil(pixels / NATIVE_EXECUTION_WORKGROUP_SIZE), maxGroups);
   const maximum = Math.min(Number(limits.maxBufferSize), Number(limits.maxStorageBufferBindingSize));
   if (queueWords * 4 > maximum || words * 4 > maximum || bins * 8 > maximum) {
     throw new RangeError("Complete native execution working set exceeds negotiated buffer limits");
@@ -231,7 +244,7 @@ export function planNativeExecutionBins(
     tileCapacity,
     maxGroups,
     tiles,
-    dispatches: 2,
+    dispatches: 3,
   });
 }
 
@@ -252,7 +265,10 @@ export interface NativeExecutionBinsBindings {
  */
 export class NativeExecutionBins {
   static async preparePipelines(graphics: GraphicsContext, finalPixel: boolean): Promise<void> {
-    const { classifyDescriptor, finalizeDescriptor } = executionLayouts(graphics.device, finalPixel);
+    const { classifyDescriptor, finalizeDescriptor, scatterDescriptor } = executionLayouts(
+      graphics.device,
+      finalPixel,
+    );
     await Promise.all([
       graphics.compute_pipelines.prepare({
         layout: { bindGroupLayouts: [classifyDescriptor] },
@@ -262,6 +278,10 @@ export class NativeExecutionBins {
         layout: { bindGroupLayouts: [finalizeDescriptor] },
         compute: { module: { code: NATIVE_EXECUTION_FINALIZE_WGSL }, entryPoint: "finalize" },
       }),
+      graphics.compute_pipelines.prepare({
+        layout: { bindGroupLayouts: [scatterDescriptor] },
+        compute: { module: { code: NATIVE_EXECUTION_SCATTER_WGSL }, entryPoint: "scatter" },
+      }),
     ]);
   }
 
@@ -269,7 +289,7 @@ export class NativeExecutionBins {
   readonly plan: NativeExecutionBinsPlan;
   readonly bins: readonly NativeExecutionBin[];
   readonly queue: GPUBuffer | null = null;
-  /** words 0/1: malformed winner / tile capacity invariant failure; must be zero. */
+  /** words 0/1: malformed winner / pixel compaction invariant failure; must be zero. */
   readonly scratch: GPUBuffer | null = null;
   private readonly baseAllocatedBytes: number;
   readonly ready: Promise<void>;
@@ -282,6 +302,8 @@ export class NativeExecutionBins {
   private countPipeline: GPUComputePipeline | null = null;
   private finalizePipeline: GPUComputePipeline | null = null;
   private finalizeGroup: GPUBindGroup | null = null;
+  private scatterPipeline: GPUComputePipeline | null = null;
+  private scatterGroup: GPUBindGroup | null = null;
   private knownBins: GPUBuffer | null = null;
   private state: "preparing" | "ready" | "retiring" | "destroyed" = "preparing";
   private readonly width: number;
@@ -313,21 +335,27 @@ export class NativeExecutionBins {
       const known = new Uint32Array(this.bins.length * 2);
       this.bins.forEach((bin, index) => known.set([bin.programIndex, bin.bindingSet], index * 2));
       this.knownBins = this.buffer("known bins", known.byteLength, GPUBufferUsage.STORAGE, known);
-      const { classifyDescriptor, finalizeDescriptor } = executionLayouts(device, this.finalPixel);
+      const { classifyDescriptor, finalizeDescriptor, scatterDescriptor } = executionLayouts(
+        device,
+        this.finalPixel,
+      );
       this.classifyLayout = device.createBindGroupLayout(classifyDescriptor);
       const finalizeLayout = device.createBindGroupLayout(finalizeDescriptor);
+      const scatterLayout = device.createBindGroupLayout(scatterDescriptor);
+      const metadataWords = this.bins.length * NATIVE_EXECUTION_BIN_WORDS;
+      const binMapOffset = metadataWords + this.plan.pixels;
       const settings = this.buffer(
         "finalize settings",
         32,
         GPUBufferUsage.UNIFORM,
         new Uint32Array([
           this.bins.length,
-          this.plan.bankCapacity,
-          this.bins.length * this.plan.windows * NATIVE_EXECUTION_BIN_WORDS,
+          this.plan.pixels,
+          metadataWords,
           this.plan.maxGroups,
-          this.plan.windows,
-          0,
-          0,
+          this.plan.tileCapacity,
+          Math.ceil(this.width / 8),
+          binMapOffset,
           0,
         ]),
       );
@@ -338,6 +366,14 @@ export class NativeExecutionBins {
           { binding: 1, resource: { buffer: this.scratch } },
           { binding: 2, resource: { buffer: this.knownBins } },
           { binding: 3, resource: { buffer: this.queue } },
+        ],
+      });
+      this.scatterGroup = this.bindGroups.create(device, {
+        layout: scatterLayout,
+        entries: [
+          { binding: 0, resource: { buffer: settings } },
+          { binding: 1, resource: { buffer: this.scratch } },
+          { binding: 2, resource: { buffer: this.queue } },
         ],
       });
       if (options.graphics !== undefined) {
@@ -356,6 +392,7 @@ export class NativeExecutionBins {
           classifyDescriptor,
         );
         this.finalizePipeline = pipeline(NATIVE_EXECUTION_FINALIZE_WGSL, "finalize", finalizeDescriptor);
+        this.scatterPipeline = pipeline(NATIVE_EXECUTION_SCATTER_WGSL, "scatter", scatterDescriptor);
         this.state = "ready";
         this.ready = Promise.resolve();
       } else {
@@ -367,10 +404,15 @@ export class NativeExecutionBins {
           label: "NativeSurface/bins finalize",
           code: NATIVE_EXECUTION_FINALIZE_WGSL,
         });
+        const scatter = device.createShaderModule({
+          label: "NativeSurface/bins scatter",
+          code: NATIVE_EXECUTION_SCATTER_WGSL,
+        });
         const classifyPipelineLayout = device.createPipelineLayout({
           bindGroupLayouts: [this.classifyLayout],
         });
         const finalizePipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [finalizeLayout] });
+        const scatterPipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [scatterLayout] });
         this.ready = Promise.all([
           device.createComputePipelineAsync({
             layout: classifyPipelineLayout,
@@ -380,13 +422,18 @@ export class NativeExecutionBins {
             layout: finalizePipelineLayout,
             compute: { module: finalize, entryPoint: "finalize" },
           }),
+          device.createComputePipelineAsync({
+            layout: scatterPipelineLayout,
+            compute: { module: scatter, entryPoint: "scatter" },
+          }),
         ])
-          .then(([classify, finalize]) => {
+          .then(([classify, finalize, scatter]) => {
             if (this.state !== "preparing") {
               throw new Error("Native execution bins were cancelled before readiness");
             }
             this.countPipeline = classify;
             this.finalizePipeline = finalize;
+            this.scatterPipeline = scatter;
             this.state = "ready";
           })
           .catch((error: unknown) => {
@@ -468,6 +515,7 @@ export class NativeExecutionBins {
         mappedAtCreation: true,
       });
     if (reusedSettings === undefined) {
+      const metadataWords = this.bins.length * NATIVE_EXECUTION_BIN_WORDS;
       new Uint32Array(settings.getMappedRange()).set([
         this.width,
         this.height,
@@ -475,12 +523,12 @@ export class NativeExecutionBins {
         this.plan.tileCapacity,
         inputs.generation,
         Math.ceil(this.width / 8),
-        this.bins.length * this.plan.windows * NATIVE_EXECUTION_BIN_WORDS,
-        this.plan.windows,
-        this.plan.windowTiles[0],
-        this.plan.windowTiles[1],
-        this.plan.windowsX,
-        this.plan.bankCapacity,
+        metadataWords,
+        metadataWords + this.plan.pixels,
+        this.plan.pixels,
+        this.plan.maxGroups,
+        0,
+        0,
       ]);
       settings.unmap();
       this.track(settings);
@@ -590,15 +638,14 @@ export class NativeExecutionBins {
     } else {
       dispatch(this.countPipeline!, bindings.group, this.plan.tiles, "classify");
     }
-    dispatch(
-      this.finalizePipeline!,
-      this.finalizeGroup!,
-      nativeExecutionDispatch(
-        Math.ceil((this.bins.length * this.plan.windows) / NATIVE_EXECUTION_WORKGROUP_SIZE),
-        this.plan.maxGroups,
-      ),
-      "finalize",
-    );
+    const compactPass = beginNativeComputePass(encoder, 186, { label: "NativeSurface/bins finalize and scatter" });
+    compactPass.setPipeline(this.finalizePipeline!);
+    compactPass.setBindGroup(0, this.finalizeGroup!);
+    compactPass.dispatchWorkgroups(1, 1);
+    compactPass.setPipeline(this.scatterPipeline!);
+    compactPass.setBindGroup(0, this.scatterGroup!);
+    compactPass.dispatchWorkgroups(...this.plan.tiles);
+    compactPass.end();
   }
 
   indirectOffset(bin: number, window = 0): number {

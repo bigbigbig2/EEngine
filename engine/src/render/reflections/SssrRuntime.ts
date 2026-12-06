@@ -26,6 +26,7 @@ import {
   SSSR_INDIRECT_ARGS_BYTES,
   SSSR_NOISE_BYTES,
   SSSR_PREPARE_ARGS_OFFSET,
+  SSSR_SPARSE_DENOISE_ARGS_OFFSET,
   SSSR_TRACE_ARGS_BYTES,
   SSSR_UNIFORM_BYTES,
   SSSR_WORK_SURFACE_BYTES,
@@ -142,6 +143,8 @@ interface Workset {
   readonly temporal: GPUTexture;
   readonly rayLength: GPUTexture;
   readonly rays: GPUBuffer;
+  readonly activeTiles: GPUBuffer;
+  readonly unionTileBits: GPUBuffer;
   readonly counts: GPUBuffer;
   readonly args: GPUBuffer;
   readonly output: GPUTexture | undefined;
@@ -330,7 +333,9 @@ export class SssrRuntime {
           output(8, "r32float"),
           storage(9, true),
           output(10, "rgba16float"),
-          output(11, "rgba16float")
+          output(11, "rgba16float"),
+          storage(12, true),
+          storage(13, true)
         ],
         false
       ],
@@ -344,7 +349,8 @@ export class SssrRuntime {
           output(3, "r32float"),
           storage(4, true),
           output(5, "rgba16float"),
-          output(6, "rgba16float")
+          output(6, "rgba16float"),
+          storage(7, true)
         ],
         true
       ],
@@ -422,15 +428,30 @@ export class SssrRuntime {
           sampled(7, "uint"),
           output(8, "rgba16float"),
           output(9, "rgba16float"),
-          storage(10, true)
+          storage(10, true),
+          storage(11, false),
+          storage(12, false)
         ],
         true
       ],
-      ["spatial", SSSR_SPATIAL_WGSL, [sampled(0), sampled(1), output(2, "rgba16float")], true],
+      [
+        "spatial",
+        SSSR_SPATIAL_WGSL,
+        [sampled(0), sampled(1), output(2, "rgba16float"), storage(3, false), storage(4, false)],
+        true
+      ],
       [
         "finish",
         SSSR_FINISH_WGSL,
-        [sampled(0), sampled(1), sampled(2), output(3, "rgba16float"), sampled(4, "uint"), storage(5, false)],
+        [
+          sampled(0),
+          sampled(1),
+          sampled(2),
+          output(3, "rgba16float"),
+          sampled(4, "uint"),
+          storage(5, false),
+          storage(6, false)
+        ],
         true
       ]
     ];
@@ -781,7 +802,7 @@ export class SssrRuntime {
           GPUTextureUsage.STORAGE_BINDING |
           GPUTextureUsage.TEXTURE_BINDING |
           GPUTextureUsage.COPY_SRC |
-          (format === "rgba16float" ? GPUTextureUsage.COPY_DST : 0)
+          (format === "rgba16float" ? GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT : 0)
       });
       textures.push(resource);
       this.track(
@@ -831,8 +852,18 @@ export class SssrRuntime {
         capacity.rayBytes,
         GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
       );
+      const activeTiles = buffer(
+        "active work tile list",
+        capacity.tiles * 4,
+        GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
+      );
+      const unionTileBits = buffer(
+        "union active work tile bitmask",
+        Math.max(1, Math.ceil(capacity.tiles / 32)) * 4,
+        GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
+      );
       const counts = buffer(
-        "ray, active tile and coat demand counters",
+        "ray, active tile, coat demand and union tile counters",
         SSSR_COUNT_BYTES,
         GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
       );
@@ -867,6 +898,8 @@ export class SssrRuntime {
         temporal,
         rayLength,
         rays,
+        activeTiles,
+        unionTileBits,
         counts,
         args,
         output: outputTexture
@@ -912,6 +945,7 @@ export class SssrRuntime {
     const diagnostic = input.diagnostic?.buffer ?? this.dummyDiagnostic;
     const debug = { buffer: diagnostic, size: input.diagnostic ? set.capacity.pixels * 4 : 4 };
     encoder.clearBuffer(set.counts);
+    encoder.clearBuffer(set.unionTileBits);
     this.dispatch(
       encoder,
       "workPrepare",
@@ -927,7 +961,9 @@ export class SssrRuntime {
         this.view(set.rayLength),
         debug,
         this.view(set.lobes[0]!.radiance[write]),
-        this.view(set.lobes[0]!.statistics[write])
+        this.view(set.lobes[0]!.statistics[write]),
+        { buffer: set.activeTiles },
+        { buffer: set.unionTileBits }
       ],
       set.capacity.workWidth,
       set.capacity.workHeight
@@ -936,7 +972,8 @@ export class SssrRuntime {
       const resources = set.lobes[lobe]!;
       const common = this.commonGroup(set, input, lobe);
       if (lobe !== 0) {
-        encoder.clearBuffer(set.counts);
+        // Clear only lobe counters [0..2] (12 B), preserving counts[3] = union active tile count.
+        encoder.clearBuffer(set.counts, 0, 12);
         this.dispatchCommon(
           encoder,
           "classify",
@@ -948,7 +985,8 @@ export class SssrRuntime {
             [3, this.view(set.rayLength)],
             [4, debug],
             [5, this.view(resources.radiance[write])],
-            [6, this.view(resources.statistics[write])]
+            [6, this.view(resources.statistics[write])],
+            [7, { buffer: set.activeTiles }]
           ],
           set.capacity.tilesX,
           set.capacity.tilesY
@@ -1032,6 +1070,21 @@ export class SssrRuntime {
         ]);
       }
       const captureTemporal = input.capture?.lobe === lobe && input.capture.mode === "reprojected";
+      if (captureTemporal) {
+        encoder
+          .beginRenderPass({
+            label: "SSSR/clear temporal capture",
+            colorAttachments: [
+              {
+                view: this.view(set.temporal),
+                loadOp: "clear",
+                storeOp: "store",
+                clearValue: { r: 0, g: 0, b: 0, a: 0 }
+              }
+            ]
+          })
+          .end();
+      }
       this.dispatchCommon(
         encoder,
         "temporal",
@@ -1047,12 +1100,14 @@ export class SssrRuntime {
           [7, this.view(input.previousIdentity)],
           [8, this.view(set.temporal)],
           [9, this.view(resources.statistics[write])],
-          [10, debug]
+          [10, debug],
+          [11, { buffer: set.activeTiles }],
+          [12, { buffer: set.args }]
         ],
-        set.capacity.tilesX,
-        set.capacity.tilesY,
-        captureTemporal ? undefined : set.args,
-        SSSR_TRACE_ARGS_BYTES
+        0,
+        0,
+        set.args,
+        SSSR_SPARSE_DENOISE_ARGS_OFFSET
       );
       if (captureTemporal) {
         encoder.copyTextureToTexture({ texture: set.temporal }, { texture: input.capture!.texture }, [
@@ -1067,14 +1122,17 @@ export class SssrRuntime {
         [
           [0, this.view(set.temporal)],
           [1, this.view(resources.statistics[write])],
-          [2, this.view(resources.radiance[write])]
+          [2, this.view(resources.radiance[write])],
+          [3, { buffer: set.activeTiles }],
+          [4, { buffer: set.args }]
         ],
-        set.capacity.tilesX,
-        set.capacity.tilesY,
+        0,
+        0,
         set.args,
-        SSSR_TRACE_ARGS_BYTES
+        SSSR_SPARSE_DENOISE_ARGS_OFFSET
       );
     }
+    const output = input.output ?? set.output!;
     this.dispatchCommon(
       encoder,
       "finish",
@@ -1083,15 +1141,16 @@ export class SssrRuntime {
         [0, this.view(input.opaqueRadiance)],
         [1, this.view(set.lobes[0]!.radiance[write])],
         [2, this.view((set.lobes[1] ?? set.lobes[0]!).radiance[write])],
-        [3, this.view(input.output ?? set.output!)],
+        [3, this.view(output)],
         [4, this.view(input.identity)],
-        [5, { buffer: set.args }]
+        [5, { buffer: set.args }],
+        [6, { buffer: set.unionTileBits }]
       ],
       Math.ceil(input.width / 8),
       Math.ceil(input.height / 8)
     );
     pending.encoded = true;
-    return input.output ?? set.output!;
+    return output;
   }
 
   private commonGroup(set: Workset, input: SssrFrameInput, lobe: number): GPUBindGroup {

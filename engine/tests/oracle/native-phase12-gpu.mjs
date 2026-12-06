@@ -125,9 +125,14 @@ export async function runNativePhase12Gpu(device) {
             width,
             height
           ]);
+          const tileCountX = Math.ceil(workWidth / 8);
+          const tileCount = tileCountX * Math.ceil(workHeight / 8);
+          const unionBitWords = Math.max(1, Math.ceil(tileCount / 32));
           const surface = storage(workWidth * workHeight * 24),
             rays = storage(workWidth * workHeight * 8),
-            counts = storage(SSSR_COUNT_BYTES);
+            counts = storage(SSSR_COUNT_BYTES),
+            activeTiles = storage(tileCount * 4),
+            unionTileBitsBuf = storage(unionBitWords * 4);
           const raw = texture([workWidth, workHeight], "rgba16float"),
             length = texture([workWidth, workHeight], "r32float");
           const history = texture([workWidth, workHeight], "rgba16float");
@@ -149,21 +154,28 @@ export async function runNativePhase12Gpu(device) {
               length.createView(),
               { buffer: debug },
               history.createView(),
-              statistics.createView()
+              statistics.createView(),
+              { buffer: activeTiles },
+              { buffer: unionTileBitsBuf }
             ],
             Math.ceil(workWidth / 8),
             Math.ceil(workHeight / 8)
           );
           const surfaceRead = read(encoder, surface),
             raysRead = read(encoder, rays),
-            countsRead = read(encoder, counts);
+            countsRead = read(encoder, counts),
+            activeTilesRead = read(encoder, activeTiles),
+            unionTileBitsRead = read(encoder, unionTileBitsBuf);
           device.queue.submit([encoder.finish()]);
           const actual = new Uint32Array(await surfaceRead()),
             actualRays = new Uint32Array(await raysRead());
           const actualCounts = new Uint32Array(await countsRead()),
+            actualActiveTiles = new Uint32Array(await activeTilesRead()),
+            actualUnionBits = new Uint32Array(await unionTileBitsRead()),
             expected = new Uint32Array(actual.length),
             expectedRays = [];
           const tiles = new Set();
+          const unionTiles = new Set();
           let coatDemand = 0;
           const pack = (low, high) => (encodeFloat16(low) | (encodeFloat16(high) << 16)) >>> 0;
           for (let wy = 0; wy < workHeight; wy++)
@@ -224,9 +236,13 @@ export async function runNativePhase12Gpu(device) {
               );
               if (base[3] >= 0) {
                 expectedRays.push(index);
-                tiles.add(`${wx >> 3},${wy >> 3}`);
+                tiles.add((wx >> 3) | ((wy >> 3) << 16));
+                unionTiles.add((wx >> 3) | ((wy >> 3) << 16));
               }
-              if (coat[3] >= 0) coatDemand++;
+              if (coat[3] >= 0) {
+                coatDemand++;
+                unionTiles.add((wx >> 3) | ((wy >> 3) << 16));
+              }
             }
           assert.equal(actual.length, expected.length, "packed Surface length");
           for (let i = 0; i < expected.length; i += 6) {
@@ -243,7 +259,20 @@ export async function runNativePhase12Gpu(device) {
               );
             }
           }
-          assert.deepEqual([...actualCounts], [expectedRays.length, tiles.size, coatDemand]);
+          assert.deepEqual([...actualCounts], [expectedRays.length, tiles.size, coatDemand, unionTiles.size]);
+          assert.deepEqual(
+            Array.from({ length: actualCounts[1] }, (_, i) => actualActiveTiles[i]).sort((a, b) => a - b),
+            [...tiles].sort((a, b) => a - b),
+            "active tile list exact match"
+          );
+          const expectedUnionBits = new Uint32Array(unionBitWords);
+          for (const packed of unionTiles) {
+            const tx = packed & 0xffff;
+            const ty = packed >>> 16;
+            const flat = ty * tileCountX + tx;
+            expectedUnionBits[flat >>> 5] |= 1 << (flat & 31);
+          }
+          assert.deepEqual([...actualUnionBits], [...expectedUnionBits], "union tile bitmask exact match");
           assert.deepEqual(
             Array.from({ length: actualCounts[0] }, (_, index) => {
               assert.equal(actualRays[index * 2 + 1], 0);

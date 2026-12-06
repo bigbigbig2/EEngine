@@ -1,11 +1,11 @@
 import { SSSR_COMMON_WGSL } from "./sssr_common.js";
+import { SSSR_INDIRECT_LAYOUT_WGSL } from "../../render/reflections/SssrAbi.js";
 import { TEMPORAL_SEED_CODEC_WGSL } from "../../gpu/FinalPixelAbi.js";
 
-// V4 local fixed-cost temporal algorithm. AMD's surface/virtual-hit candidates,
-// geometry-first qualification and exposure contract are retained as principles;
-// this is not the retired FidelityFX Reflections Denoiser profile.
+// V4 local fixed-cost temporal algorithm, dispatched sparsely over active 8x8 work tiles.
 export const SSSR_TEMPORAL_WGSL = /* wgsl */ `
 ${SSSR_COMMON_WGSL}
+${SSSR_INDIRECT_LAYOUT_WGSL}
 ${TEMPORAL_SEED_CODEC_WGSL}
 @group(1) @binding(0) var raw: texture_2d<f32>;
 @group(1) @binding(1) var history_signal: texture_2d<f32>;
@@ -18,9 +18,9 @@ ${TEMPORAL_SEED_CODEC_WGSL}
 @group(1) @binding(8) var temporal: texture_storage_2d<rgba16float, write>;
 @group(1) @binding(9) var statistics: texture_storage_2d<rgba16float, write>;
 @group(1) @binding(10) var<storage, read_write> debug_values: array<f32>;
+@group(1) @binding(11) var<storage, read> active_tiles: array<u32>;
+@group(1) @binding(12) var<storage, read> work_args: SssrIndirectWork;
 var<workgroup> halo: array<vec4f, 100>;
-var<workgroup> tile_active: atomic<u32>;
-var<workgroup> tile_active_flag: u32;
 struct Candidate {
   color: vec3f,
   statistics: vec4f,
@@ -75,37 +75,29 @@ fn candidate(uv: vec2f, surface: SssrWorkSurface, guide: vec4f, expected_depth: 
   return result;
 }
 @compute @workgroup_size(8, 8)
-fn main(@builtin(global_invocation_id) id: vec3u,
-        @builtin(workgroup_id) group: vec3u,
-        @builtin(local_invocation_index) lane: u32) {
-  if (lane == 0u) {
-    atomicStore(&tile_active, 0u);
+fn main(
+  @builtin(workgroup_id) group: vec3u,
+  @builtin(num_workgroups) groups: vec3u,
+  @builtin(local_invocation_id) local_id: vec3u,
+  @builtin(local_invocation_index) lane: u32
+) {
+  let tile_idx = group.y * groups.x + group.x;
+  if (tile_idx >= work_args.active_tile_count) {
+    return;
   }
-  workgroupBarrier();
-  let valid = all(id.xy < frame.work.xy);
-  let pixel = vec2i(id.xy);
-  let index = sssr_work_index(id.xy);
+  let packed_tile = active_tiles[tile_idx];
+  let tile_xy = vec2u(packed_tile & 0xffffu, packed_tile >> 16u);
+  let work_xy = tile_xy * 8u + local_id.xy;
+  let valid = all(work_xy < frame.work.xy);
+  let pixel = vec2i(work_xy);
+  let index = sssr_work_index(work_xy);
   var surface: SssrWorkSurface;
   var guide = vec4f(0.0, 0.0, 0.0, -1.0);
   if (valid) {
     surface = work_surface[index];
     guide = sssr_work_guide(surface);
-    if (guide.w >= 0.0) {
-      atomicStore(&tile_active, 1u);
-    }
   }
-  workgroupBarrier();
-  if (lane == 0u) {
-    tile_active_flag = atomicLoad(&tile_active);
-  }
-  if (workgroupUniformLoad(&tile_active_flag) == 0u && frame.state.w == 0u) {
-    if (valid) {
-      textureStore(temporal, pixel, vec4f(0.0));
-      textureStore(statistics, pixel, vec4f(0.0));
-    }
-    return;
-  }
-  let origin = vec2i(group.xy * 8u) - vec2i(1);
+  let origin = vec2i(tile_xy * 8u) - vec2i(1);
   for (var halo_index = lane; halo_index < 100u; halo_index += 64u) {
     halo[halo_index] = textureLoad(raw, sssr_work_clamp(origin + vec2i(i32(halo_index % 10u), i32(halo_index / 10u))), 0);
   }
@@ -113,7 +105,7 @@ fn main(@builtin(global_invocation_id) id: vec3u,
   if (!valid) {
     return;
   }
-  let current = halo[(id.y % 8u + 1u) * 10u + id.x % 8u + 1u];
+  let current = halo[(local_id.y + 1u) * 10u + local_id.x + 1u];
   var result = current.rgb;
   var confidence = saturate(current.a);
   var stats = vec4f(0.0);
@@ -134,7 +126,7 @@ fn main(@builtin(global_invocation_id) id: vec3u,
         let other_guide = sssr_work_guide(other);
         if (all(sssr_work_identity(other) == sssr_work_identity(surface)) && other_guide.w >= 0.0 &&
             dot(sssr_normalize(guide.xyz), sssr_normalize(other_guide.xyz)) > 0.9) {
-          let value = halo[(id.y % 8u + y) * 10u + id.x % 8u + x].rgb;
+          let value = halo[(local_id.y + y) * 10u + local_id.x + x].rgb;
           other_mean += value;
           other_second += value * value;
           other_total += 1.0;

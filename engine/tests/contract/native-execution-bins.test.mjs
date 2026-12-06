@@ -32,17 +32,20 @@ test("one known bin bypasses all management resources, dispatches and pipelines"
   assert.throws(() => owner.encode({}), /not ready/);
 });
 
-test("tile banks cover every tile in every bin without a pixel queue or scan", () => {
+test("1D pixel compaction queue scales O(pixels) independent of bin count", () => {
   const plan = planNativeExecutionBins(limits, options(7));
-  assert.equal(plan.tileCapacity, 240 * 135);
-  assert.equal(plan.queueBytes, 7 * (240 * 135 * 12 + 32));
-  assert.equal(plan.scratchBytes, (4 + 7) * 4);
-  assert.equal(plan.dispatches, 2);
-  assert.throws(() => planNativeExecutionBins(limits, options(400)), /working set/);
+  const pixels = 1920 * 1080;
+  const tiles = 240 * 135;
+  assert.equal(plan.tileCapacity, tiles);
+  assert.equal(plan.queueBytes, (7 * 8 + pixels + tiles * 32) * 4);
+  assert.equal(plan.scratchBytes, (4 + 7 * 4) * 4);
+  assert.equal(plan.dispatches, 3);
+  const fourHundred = planNativeExecutionBins(limits, options(400));
+  assert.equal(fourHundred.queueBytes, (400 * 8 + pixels + tiles * 32) * 4);
   assert.throws(() => planNativeExecutionBins(limits, options(65537)), /Queue word count/);
   const many = planNativeExecutionBins(limits, options(513, { width: 37, height: 21 }));
   assert.equal(many.tileCapacity, 15);
-  assert.equal(many.dispatches, 2);
+  assert.equal(many.dispatches, 3);
 });
 
 test("preflight rejects incomplete capacity and capability before resource creation", () => {
@@ -169,7 +172,7 @@ test("replay resets scratch and readiness, input snapshot and fence retirement a
   owner.encode(encoder, bindings);
   owner.encode(encoder, bindings);
   assert.equal(clears, 2);
-  assert.equal(dispatches, 4);
+  assert.equal(dispatches, 6);
   assert.equal(owner.indirectOffset(2), 72);
   assert.throws(() => owner.indirectOffset(3), /no indirect/);
   let release;

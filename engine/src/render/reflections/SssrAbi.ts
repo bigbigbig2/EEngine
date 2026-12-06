@@ -22,11 +22,13 @@ export const SSSR_UNIFORM_BYTES = 544;
  * Exact identity is borrowed from current/previous full Native identity at the mapped pixel. */
 export const SSSR_WORK_SURFACE_BYTES = 24;
 export const SSSR_RAY_BYTES = 8;
-export const SSSR_COUNT_BYTES = 12;
+export const SSSR_COUNT_BYTES = 16;
 export const SSSR_TRACE_ARGS_BYTES = 12;
 export const SSSR_MAX_DEPTH_MIPS = 7;
 export const SSSR_PREPARE_ARGS_OFFSET = SSSR_TRACE_ARGS_BYTES * 2 + 4;
-export const SSSR_INDIRECT_ARGS_BYTES = SSSR_PREPARE_ARGS_OFFSET + SSSR_MAX_DEPTH_MIPS * SSSR_TRACE_ARGS_BYTES;
+export const SSSR_SPARSE_DENOISE_ARGS_OFFSET =
+  SSSR_PREPARE_ARGS_OFFSET + SSSR_MAX_DEPTH_MIPS * SSSR_TRACE_ARGS_BYTES;
+export const SSSR_INDIRECT_ARGS_BYTES = SSSR_SPARSE_DENOISE_ARGS_OFFSET + SSSR_TRACE_ARGS_BYTES + 4;
 export const SSSR_INDIRECT_LAYOUT_WGSL = /* wgsl */ `
 struct SssrIndirectGrid {
   x: u32,
@@ -38,6 +40,8 @@ struct SssrIndirectWork {
   denoise: SssrIndirectGrid,
   total_rays: u32,
   prepare: array<SssrIndirectGrid, ${SSSR_MAX_DEPTH_MIPS}>,
+  sparse_denoise: SssrIndirectGrid,
+  active_tile_count: u32,
 }
 `;
 export const SSSR_NOISE_BYTES = 819200;
@@ -147,7 +151,7 @@ export function planSssrCapacity(
   }
   if (
     limits.maxStorageTexturesPerShaderStage < 4 ||
-    limits.maxStorageBuffersPerShaderStage < 7 ||
+    limits.maxStorageBuffersPerShaderStage < 8 ||
     limits.maxSampledTexturesPerShaderStage < 10 ||
     limits.maxComputeWorkgroupStorageSize < 1600 ||
     limits.maxComputeInvocationsPerWorkgroup < 64 ||
@@ -157,7 +161,7 @@ export function planSssrCapacity(
     limits.maxTextureDimension2D < 128
   ) {
     throw new RangeError(
-      "SSSR complete profile requires four storage textures, seven buffers, ten sampled textures and 1600 B shared memory"
+      "SSSR complete profile requires four storage textures, eight buffers, ten sampled textures and 1600 B shared memory"
     );
   }
   const mipCount = Math.min(SSSR_MAX_DEPTH_MIPS, Math.floor(Math.log2(Math.max(width, height))) + 1);
@@ -165,13 +169,17 @@ export function planSssrCapacity(
   for (let mip = 1; mip < mipCount; mip++) {
     depthBytes += 4 * Math.max(1, width >> mip) * Math.max(1, height >> mip);
   }
+  const unionBitBytes = Math.max(1, Math.ceil(tiles / 32)) * 4;
   // Per lobe: two RGBA16F radiance + two RGBA16F statistics histories (32B/work).
-  // Shared: two 24B work surfaces, raw+temporal RGBA16F (16), ray length (4), rays (8).
+  // Shared: two 24B work surfaces, raw+temporal RGBA16F (16), ray length (4), rays (8),
+  // active_tiles list (4B/tile) and 1-bit/tile union_tile_bits mask.
   // Output stays full rate. No tile averages, full-rate geometry history or radiance copies.
   // The nearest depth pyramid (depthBytes) is the shared NearestDepth product, not owned here.
   const ownedBytes =
     (32 * lobeCount + 76) * workPixels +
     8 * pixels +
+    4 * tiles +
+    unionBitBytes +
     SSSR_NOISE_BYTES +
     SSSR_UNIFORM_BYTES * lobeCount +
     SSSR_COUNT_BYTES + SSSR_INDIRECT_ARGS_BYTES;

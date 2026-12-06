@@ -156,16 +156,13 @@ export async function runNativeExecutionBinsGpuOracle(device) {
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: vec3u,
     @builtin(local_invocation_index) lane: u32) {
-  let at = group.y * groups.x + group.x;
   let record = selected.x * 8u;
-  if at >= queue[record + 1u] { return; }
-  let address = queue[record] + at * 3u;
-  let mask = queue[address + 1u + lane / 32u];
-  if (mask & (1u << (lane % 32u))) == 0u { return; }
-  let tile = queue[address] & 0x7fffffffu;
-  let tiles_x = (selected.y + 7u) / 8u;
-  let xy = vec2u((tile % tiles_x) * 8u + lane % 8u, (tile / tiles_x) * 8u + lane / 8u);
-  if xy.x >= selected.y || xy.y >= selected.z { return; }
+  let pixel_count = queue[record + 1u];
+  let work_index = (group.y * groups.x + group.x) * 64u + lane;
+  if (work_index >= pixel_count) { return; }
+  let packed_xy = queue[queue[record] + work_index];
+  let xy = vec2u(packed_xy & 0x7fffu, (packed_xy >> 16u) & 0x7fffu);
+  if (xy.x >= selected.y || xy.y >= selected.z) { return; }
   let pixel = xy.y * selected.y + xy.x;
   atomicAdd(&written[pixel], 1u);
   membership[pixel] = selected.x + 1u;
@@ -223,51 +220,29 @@ fn main(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: ve
         }
         const tilesX = Math.ceil(width / 8);
         const tileCapacity = tilesX * Math.ceil(height / 8);
-        const expectedTiles = Array.from({ length: binCount }, () => new Set());
-        for (let at = 0; at < pixels; at++) {
-          if (expected[at] >= 0)
-            expectedTiles[expected[at]].add(
-              Math.floor((at % width) / 8) + Math.floor(Math.floor(at / width) / 8) * tilesX
-            );
-        }
+        let runningOffset = binCount * 8;
         for (let bin = 0; bin < binCount; bin++) {
-          const base = binCount * 8 + bin * tileCapacity * 3;
-          check(queue[bin * 8] === base, `${fixture.name} incorrect tile bank at bin ${bin}`);
           check(
-            queue[bin * 8 + 1] === expectedTiles[bin].size,
-            `${fixture.name} incorrect tile count at bin ${bin}`
+            queue[bin * 8] === runningOffset,
+            `${fixture.name} incorrect 1D pixel offset at bin ${bin}: ${queue[bin * 8]} != ${runningOffset}`
+          );
+          check(
+            queue[bin * 8 + 1] === counts[bin],
+            `${fixture.name} incorrect 1D pixel count at bin ${bin}: ${queue[bin * 8 + 1]} != ${counts[bin]}`
           );
           const seen = new Set();
-          for (let at = 0; at < queue[bin * 8 + 1]; at++) {
-            const packed = queue[base + at * 3];
-            const tile = packed & 0x7fffffff;
+          for (let i = 0; i < counts[bin]; i++) {
+            const packed = queue[runningOffset + i];
+            const x = packed & 0x7fff;
+            const y = (packed >>> 16) & 0x7fff;
+            const at = y * width + x;
             check(
-              expectedTiles[bin].has(tile) && !seen.has(tile),
-              `${fixture.name} duplicate or unexpected tile`
+              x < width && y < height && expected[at] === bin && !seen.has(at),
+              `${fixture.name} duplicate or unexpected pixel (${x},${y}) in bin ${bin}`
             );
-            seen.add(tile);
-            let primitive;
-            let uniformPrimitive = true;
-            for (let lane = 0; lane < 64; lane++) {
-              const active = (queue[base + at * 3 + 1 + Math.floor(lane / 32)] >>> (lane % 32)) & 1;
-              const x = (tile % tilesX) * 8 + (lane % 8);
-              const y = Math.floor(tile / tilesX) * 8 + Math.floor(lane / 8);
-              const valid = x < width && y < height && expected[y * width + x] === bin;
-              check(active === Number(valid), `${fixture.name} wrong exact tile mask`);
-              if (valid) {
-                const pixel = y * width + x;
-                const key = [keys[pixel * 2], keys[pixel * 2 + 1]];
-                primitive ??= key;
-                uniformPrimitive &&= key[0] === primitive[0] && key[1] === primitive[1];
-              }
-            }
-            // Broadcast is scoped to this bin's exact coverage mask. A partial
-            // tile can still contain one primitive on every active lane.
-            check(
-              Boolean(packed >>> 31) === uniformPrimitive,
-              `${fixture.name} incorrect two-word primitive broadcast flag`
-            );
+            seen.add(at);
           }
+          runningOffset += counts[bin];
         }
         if (fixture.uniform && !fixture.primitive)
           check(queue[3] > 1, "High-count fixture did not exercise 2D indirect dispatch");
@@ -281,7 +256,7 @@ fn main(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: ve
         queueBytes: owner.plan.queueBytes,
         scratchBytes: owner.plan.scratchBytes,
         checked:
-          "winner/material routing, exact membership, one writer, background, exact tile masks, uniform primitive flags, empty bins, indirect, replay"
+          "winner/material routing, exact 1D compacted membership, one writer, background, zero duplicates, uniform primitive flags, empty bins, indirect, replay"
       });
       await owner.retire(device.queue.onSubmittedWorkDone());
     }

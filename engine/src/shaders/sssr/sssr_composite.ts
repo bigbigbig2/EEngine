@@ -10,6 +10,7 @@ ${SSSR_INDIRECT_LAYOUT_WGSL}
 @group(1) @binding(3) var output_radiance: texture_storage_2d<rgba16float, write>;
 @group(1) @binding(4) var identity: texture_2d<u32>;
 @group(1) @binding(5) var<storage, read> work_args: SssrIndirectWork;
+@group(1) @binding(6) var<storage, read> union_tile_bits: array<u32>;
 struct Reconstruction {
   // Confidence-premultiplied hit radiance per lobe and its reconstructed confidence.
   base: vec3f,
@@ -79,17 +80,22 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     return;
   }
   let pixel = vec2i(id.xy);
-  let hdr = textureLoad(opaque_radiance, pixel, 0);
-  if (work_args.total_rays == 0u || textureLoad(identity, pixel, 0).x >= 0xfffffffdu) {
-    textureStore(output_radiance, pixel, hdr);
+  let tiles_x = (frame.work.x + 7u) / 8u;
+  let work_tile = (id.xy / frame.work.z) >> vec2u(3u);
+  let tile_flat = work_tile.y * tiles_x + work_tile.x;
+  let tile_active = work_args.total_rays != 0u &&
+    ((union_tile_bits[tile_flat >> 5u] & (1u << (tile_flat & 31u))) != 0u);
+  if (!tile_active) {
+    textureStore(output_radiance, pixel, textureLoad(opaque_radiance, pixel, 0));
     return;
   }
   let rec_index = sssr_index(id.xy);
   let flags = sssr_receiver_flags(rec_index);
   let base_needed = (flags & 3u) == 3u && sssr_receiver_alpha(rec_index, 0u) < frame.settings.x;
   let coat_needed = frame.physical.z == 2.0 && (flags & 5u) == 5u && sssr_receiver_alpha(rec_index, 1u) < frame.settings.x;
+  let hdr = textureLoad(opaque_radiance, pixel, 0);
   var color = hdr.rgb;
-  if (base_needed || coat_needed) {
+  if ((base_needed || coat_needed) && textureLoad(identity, pixel, 0).x < 0xfffffffdu) {
     let receiver = sssr_receiver(rec_index);
     let signal = reconstruct(id.xy, receiver);
     // Baseline is a combined Native product. If either demanded lobe lacks a

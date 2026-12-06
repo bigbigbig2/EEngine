@@ -47,10 +47,15 @@ ${SSSR_COMMON_WGSL}
 @group(1) @binding(4) var<storage, read_write> debug_values: array<f32>;
 @group(1) @binding(5) var history_signal: texture_storage_2d<rgba16float, write>;
 @group(1) @binding(6) var history_statistics: texture_storage_2d<rgba16float, write>;
+@group(1) @binding(7) var<storage, read_write> active_tiles: array<u32>;
 ${subgroups ? "" : "var<workgroup> prefix: array<u32, 64>;\nvar<workgroup> ray_base: u32;"}
 var<workgroup> tile_count: atomic<u32>;
 @compute @workgroup_size(8, 8)
-fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_index) lane: u32) {
+fn main(
+  @builtin(global_invocation_id) id: vec3u,
+  @builtin(workgroup_id) group: vec3u,
+  @builtin(local_invocation_index) lane: u32
+) {
   if (lane == 0u) {
     atomicStore(&tile_count, 0u);
   }
@@ -81,7 +86,8 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
   }
   workgroupBarrier();
   if (lane == 0u && atomicLoad(&tile_count) > 0u) {
-    atomicAdd(&counts[1], 1u);
+    let tile_slot = atomicAdd(&counts[1], 1u);
+    active_tiles[tile_slot] = (group.x & 0xffffu) | (group.y << 16u);
   }
 ${reserve}
 }

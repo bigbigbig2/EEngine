@@ -44,3 +44,23 @@ state: current
   - 静态与合同：`npm --prefix engine run build:test`、7 项点名 Node 测试 34/34 PASS（`opaque-deferred-lighting`、`sssr`、`rect-area-light`、`gi-modular-lumen`、`local-vsm`、`surface-weather-w7`、`foliage-optics`）、`npm run check:docs` PASS。
   - 真机 GPU Oracle（NVIDIA Turing 串行）：`native-phase12`（18/18）、`local-vsm`（`95.99%` 压暗 / `0.0089%` 接缝）、`surface-weather-w7`（1080p Dry Pass 1 `1.417 ms` / `sssrWetDelta 0.4536` / `occBytesAfter 0`）、`m1-native-taa-post-sky`（62 帧全检）全部 PASS。备注：既有 `sssr-algorithm`（缺共享 `nearestDepth` 夹具字段）与 `sssr-production` 的 `inspectEnergy()`（未同步早先 `fe215898` 的 confidence-weighted baseline 公式）属仓库既有未同步夹具，本次未越界改动；其中 `sssr-production` 的队列覆盖、子群与混合 Base/Coat/Unlit/Background 紧凑接收器检查均已通过。
   - 多场景真实 GPU 对比（P0 → P1-M1）：`warehouse_1080p_1.00x` `46.85 → 46.30 ms (-0.55 ms)`（Pass 1 `7.97→7.85`、Pass 2A `7.56→7.51`、Pass 2B `5.31→5.07`、SSSR `3.89→3.82`）；`warehouse_1080p_0.67x` `28.56 → 28.48 ms (33.40 FPS)`；`sponza_1080p_0.67x` `8.78 → 8.72 ms (71.15 FPS)`；1080p 延迟/SSSR 瞬态显存 `-49.76 MiB`（`-30%`，无局部光 `-66.36 MiB / -40%`）；Warehouse / Bistro / Sponza 1080p 截图目视无条带、无接缝、环氧清漆反射与阴影完整，0 报错。
+
+---
+
+## 2026-12-06 · P1-M2 闭合（Pass 1 双区对齐 1D 像素压紧 + SSSR Active Tile-List 稀疏派发）
+
+- **关键实施**：
+  - 将 `NativeExecutionBins`（`native_execution_bins.ts` / `NativeExecutionBins.ts` / `native_surface.ts`）从每 Bin 固定全屏 8×8 Tile Bank（`O(bins × tiles × 12 B)`）升级为 **三阶段双区对齐 1D 有效像素压紧队列**（`classify` → `finalize` 64 通道块级前缀和 → `scatter`，队列内存固定为 `O(pixels)` = 1080p `12.44 MiB`、支持至 `32,766` 个 Bin 永不超 128 MiB）：
+    - 每个 Bin 队列前半区将均匀 8×8 Tile 固定排在 64 像素对齐边界，保留 2D 空间局部性并用 `packed_xy` bit 31 携带均匀图元标志，使 `native_surface.ts` 恢复 `tile_broadcast`（63/64 线程跳过 `visibility` 读取、零 `atomicOr` 与零多余屏障）；
+    - 后半区将全部混合材质 8×8 Tile 碎片像素紧邻压紧为 100% 满载 64 线程 Warp，消除多材质边界 60–80% 空转线程，且与 `vsmExecutionTilesWgsl` 融合路径 100% 零改动兼容。
+  - 将 `SssrRuntime`（`SssrAbi.ts` / `SssrRuntime.ts` / `sssr_work_prepare.ts` / `sssr_classify.ts` / `sssr_prepare.ts` / `sssr_temporal.ts` / `sssr_spatial.ts` / `sssr_composite.ts`）升级为 Active Tile-List 稀疏派发：
+    - `sssr_work_prepare` 与 `sssr_classify` 捕获活跃 8×8 工作 Tile 列表 `active_tiles` 与 1-bit/Tile 并集位图 `union_tile_bits`（1080p 仅 `1 KiB`，常驻 L1）；
+    - `sssr_temporal` 与 `sssr_spatial` 通过 `args.sparse_denoise` 仅对活跃 Tile 间接派发，删除工作组内 `tile_active` 原子探测与双屏障；
+    - `sssr_composite`（`finish`）以 `1 KiB` `union_tile_bits` 整 Tile 早退并将 `identity` 读取延后至反射像素（省去 85% 非反射像素 `16 B/px` 读取）。
+- **否决方案与实测回溯**：
+  - **否决首版单区非对齐 1D 压紧**：首版将均匀 8×8 Tile 与混合碎片混入同一原子游标，虽让 Warehouse Pass 1 大降 `-1.73 ms`、Bistro 降 `-0.77 ms`，但导致 Sponza（大面积均匀石墙）因均匀 8×8 Tile 跨 Workgroup 切碎、失去 `tile_broadcast` 而回归 `+0.281 ms`（`4.65 → 4.93 ms`）；升级为「均匀 Tile 64 像素对齐前置 + 混合像素 1D 压紧后置 + bit 31 广播标志」后，Sponza 立刻反超 M1 降至 **`4.31 ms`（-0.34 ms vs M1，-0.62 ms vs 首版）**，Warehouse Pass 1 再降 `-0.16 ms` 至 **`5.96 ms`**，Bistro 再降 `-0.16 ms` 至 **`5.42 ms`**。
+  - **否决首版 `copyTextureToTexture` + 稀疏 `finish`**：在反射覆盖率较高的场景（如 Warehouse 环氧地面 + 金属桁架/货架占 ~80% 工作 Tile），全屏 `copyTextureToTexture` 引入了 compute→copy→compute 管线冲刷并对反射像素双写（导致 720p SSSR 反而增加 `+0.078 ms`）；改用零传输屏障的 `1 KiB` L1 `union_tile_bits` 位图 + 延迟 `identity` 读取后，消除管线冲刷且 Warehouse `1080p@1.00×` SSSR 优于 M1（`3.82 → 3.79 ms`），同时在稀疏反射场景大幅跳过 `temporal`/`spatial` 与 `finish` 负载。
+- **验证与实测（`.local/validation/engine-p1-m2-2026-12-06/p1-m2-results.json`）**：
+  - 静态与合同：`npm --prefix engine run build:test`、8 项点名 Node 测试 41/41 PASS、`npm run check:docs` PASS。
+  - 真机 GPU Oracle（NVIDIA Turing 串行）：`native-execution-bins`（7 夹具含 513 Bin 1D 压紧）、`vsm-n3`（VSM 融合精确等价）、`native-phase12`（18/18 含 `active_tiles` 与 `union_tile_bits`）、`surface-weather-w7`（Dry Pass 1 `1.413 ms`）、`local-vsm`（`95.98%` 压暗 / `0.3448 ms`）全部 PASS。
+  - 多场景真实 GPU 对比（M1 → M2）：Warehouse `1080p@1.00×` `46.30 → 43.93 ms (-2.36 ms)`（Pass 1 `7.85 → 5.96 ms, -24.1%`；SSSR `3.82 → 3.79 ms`）；Warehouse `1080p@0.67×` `28.48 → 26.97 ms (-1.51 ms, 34.72 FPS)`；Warehouse `720p@0.67×` `16.59 → 15.75 ms (62.73 FPS)`；Bistro `1080p@1.00×` `10.47 → 9.64 ms (-0.83 ms, Pass 1 -14.6%)`；Sponza `1080p@1.00×` `10.95 → 10.77 ms (Pass 1 4.65 → 4.31 ms, -7.3%, 70.50 FPS)`；Warehouse / Bistro / Sponza 1080p 截图目视像素完好，0 报错。

@@ -34,6 +34,11 @@ fn main() {
   let ray_y = (ray_groups + max(ray_x, 1u) - 1u) / max(ray_x, 1u);
   args.trace = SssrIndirectGrid(ray_x, ray_y, 1u);
   args.denoise = SssrIndirectGrid(select(0u, frame.capacity.x, ray_groups > 0u), (frame.work.y + 7u) / 8u, 1u);
+  let active_tile_count = counts[1];
+  args.active_tile_count = active_tile_count;
+  let dt_x = min(active_tile_count, frame.capacity.y);
+  let dt_y = select(0u, (active_tile_count + max(dt_x, 1u) - 1u) / max(dt_x, 1u), active_tile_count != 0u);
+  args.sparse_denoise = SssrIndirectGrid(dt_x, dt_y, select(0u, 1u, active_tile_count != 0u));
   if (frame.dimensions.w == 0u) {
     let total = counts[0] + counts[2];
     args.total_rays = total;

@@ -18,6 +18,8 @@ ${SSSR_RECEIVER_WGSL}
 @group(0) @binding(9) var<storage, read_write> debug_values: array<f32>;
 @group(0) @binding(10) var history_signal: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(11) var history_statistics: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(12) var<storage, read_write> active_tiles: array<u32>;
+@group(0) @binding(13) var<storage, read_write> union_tile_bits: array<atomic<u32>>;
 var<workgroup> prefix: array<u32, 64>;
 var<workgroup> ray_base: u32;
 struct SssrCandidate {
@@ -112,7 +114,11 @@ fn prepare_surface(coordinate: vec2u) -> SssrWorkSurface {
   return SssrWorkSurface(index, nearest, base, coat);
 }
 @compute @workgroup_size(8, 8)
-fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_index) lane: u32) {
+fn main(
+  @builtin(global_invocation_id) id: vec3u,
+  @builtin(workgroup_id) group: vec3u,
+  @builtin(local_invocation_index) lane: u32
+) {
   let valid = all(id.xy < frame.work.xy);
   let index = id.y * frame.work.x + id.x;
   var eligible = false;
@@ -146,12 +152,20 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
   if (lane == 0u) {
     let base_count = prefix[63] & 127u;
     let coat_count = prefix[63] >> 7u;
+    let packed_tile = (group.x & 0xffffu) | (group.y << 16u);
     if (base_count > 0u) {
       ray_base = atomicAdd(&counts[0], base_count);
-      atomicAdd(&counts[1], 1u);
+      let tile_slot = atomicAdd(&counts[1], 1u);
+      active_tiles[tile_slot] = packed_tile;
     }
     if (coat_count > 0u) {
       atomicAdd(&counts[2], coat_count);
+    }
+    if (base_count > 0u || coat_count > 0u) {
+      atomicAdd(&counts[3], 1u);
+      let tiles_x = (frame.work.x + 7u) / 8u;
+      let tile_flat = group.y * tiles_x + group.x;
+      atomicOr(&union_tile_bits[tile_flat >> 5u], 1u << (tile_flat & 31u));
     }
   }
   workgroupBarrier();
