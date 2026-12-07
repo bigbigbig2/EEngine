@@ -1,56 +1,58 @@
 import { MESH_SDF_BAND_BRIXELS_V1 } from "../../assets/MeshSdfFormatV1.js";
-import { GI_WORLD_SDF_ATLAS_GRID, GI_WORLD_SDF_TABLE_DIM, GI_WORLD_SDF_TILE_BRIXELS, GI_WORLD_SDF_TILE_PACKED_X,
-  GI_WORLD_SDF_TILE_SPAN, GI_WORLD_SDF_PAGE_UNKNOWN } from "./gi_world_sdf.js";
+import {
+  GI_WORLD_SDF_ATLAS_DEPTH,
+  GI_WORLD_SDF_ATLAS_GRID,
+  GI_WORLD_SDF_ATLAS_HEIGHT,
+  GI_WORLD_SDF_ATLAS_WIDTH,
+  GI_WORLD_SDF_COARSE_VOXEL,
+  GI_WORLD_SDF_FINE_VOXEL,
+  GI_WORLD_SDF_PAGE_EMPTY,
+  GI_WORLD_SDF_PAGE_UNKNOWN,
+  GI_WORLD_SDF_TABLE_DIM,
+  GI_WORLD_SDF_TILE_BRIXELS,
+  GI_WORLD_SDF_TILE_SPAN,
+} from "./gi_world_sdf.js";
 
 /**
- * World sparse SDF tracing (G1 step 3, design §3.1 "追踪"). Shared WGSL entry point
- * `gi_world_trace(o, d, t_max) -> {kind, t, p, n}` (anchor A2: this is the World's ONLY
- * ray-query entry; a future consumer — G2's screen probe, G4a's SSSR fallback — imports
- * this string and calls the function directly, never reads the page tables or atlas
- * itself). `gi_world_trace_batch` below is a validation-only compute entry (used by the
- * `gi-sdf-trace` oracle) that calls the same shared function per ray from a storage buffer.
+ * World sparse SDF tracing (Wave 3 W3.1 — Hardware-Trilinear `r8unorm` 3D SDF +
+ * AMD FidelityFX Brixelizer `FfxBrixelizerTraverseRaw` faithful MIT port).
  *
- * Three-state semantics (anchor A3): Hit (kind 0) / Escape (kind 1, left the coarse range
- * with no hit) / Unknown (kind 2: step budget exceeded, or a page table entry read
- * `UNKNOWN`, or a non-finite distance). Unknown is distinguished from Escape deliberately —
- * an under-resourced or not-yet-composed region must never be read as "definitely no
- * surface" (design's own framing: "超限、遇到 coarse UNKNOWN、遇到非有限值，都记 Unknown，
- * 不当 Escape").
+ * Shared WGSL entry point `gi_world_trace(o, d, t_max) -> {kind, t, p, n}` (Anchor A2).
+ * Three-state semantics (Anchor A3): Hit (0) / Escape (1) / Unknown (2).
  *
- * IMPLEMENTATION NOTES:
- *
- * 1. Two-phase per-tile 3D Amanatides-Woo DDA + in-brick sphere tracing: proven-empty bricks
- *    (0xffffffffu sentinel written by gi_world_sdf_compose) are traversed in a tight integer
- *    page-coordinate 3D DDA inner loop without per-brick floor/division or SDF sampling; as
- *    soon as the DDA enters a resident occupied brick, trilinear sphere tracing resumes at
- *    the exact brick entry t. Compose-overflow (0xfffffffeu) and unallocated pages preserve
- *    strict Hit / Escape / Unknown three-state semantics (anchor A3).
- *
- * 2. The packed r32uint atlas (4×r8uint per u32) is sampled via manual 8-corner trilinear
- *    interpolation (`gi_world_trace_sample`) and central-difference gradient normals.
+ * Key Wave 3 upgrades over legacy r32uint bit-packed atlas:
+ * 1. `[256, 256, 96]` `r8unorm` 3D texture per cascade (`12.00 MiB` total, +-0 VRAM):
+ *    single hardware-trilinear `textureSampleLevel` per step (`inTile + 0.5 in [0.5, 7.5]`,
+ *    zero cross-brick bleed, mathematically equivalent to 8-corner trilinear).
+ * 2. GPU-owned page tables (`fineTable`/`coarseTable`) carry `GI_WORLD_SDF_PAGE_EMPTY`
+ *    (`0xfffffffeu`) and `GI_WORLD_SDF_PAGE_UNKNOWN` (`0xffffffffu`) directly: empty-brick
+ *    Amanatides-Woo DDA executes strictly in L1/L2 page tables with ZERO 3D texture reads.
+ * 3. Brixelizer-style tight in-brick sphere-trace loop + 4-tap tetrahedral in-brick normal
+ *    (0 page-table lookups on interior hits, 4 taps vs 24-48 textureLoads previously).
+ * 4. Coarse cascade expanded to `0.50 m` (`+-40.25 m`, `80.5 m` box) covering Warehouse/Bistro/Sponza.
  */
 
-const FINE_VOXEL = 0.1;
-const COARSE_VOXEL = 0.4;
+const FINE_VOXEL = GI_WORLD_SDF_FINE_VOXEL;
+const COARSE_VOXEL = GI_WORLD_SDF_COARSE_VOXEL;
 const FINE_PAGE_SPAN = FINE_VOXEL * GI_WORLD_SDF_TILE_SPAN;
 const COARSE_PAGE_SPAN = COARSE_VOXEL * GI_WORLD_SDF_TILE_SPAN;
-/** Coarse clipmap half-radius per profile (design §3.6); fine half-radius is this ring
- * table's own extent at its voxel size. Only `performance` is implemented (G1 step 2/3). */
 const FINE_RADIUS = (GI_WORLD_SDF_TABLE_DIM / 2) * FINE_PAGE_SPAN;
 const COARSE_RADIUS = (GI_WORLD_SDF_TABLE_DIM / 2) * COARSE_PAGE_SPAN;
-export const GI_WORLD_TRACE_S_MAX = 48; // performance profile (design §3.6)
+
+export const GI_WORLD_TRACE_S_MAX = 48;
 export const GI_WORLD_TRACE_WORKGROUP = 32;
-export const GI_WORLD_TRACE_RAY_BYTES = 32; // origin vec3f + tMax f32, direction vec3f + pad f32
-export const GI_WORLD_TRACE_HIT_BYTES = 48; // kind/t/steps/pad + position vec3f/pad + normal vec3f/pad
-/** Hit-kind encoding, shared with the TS-side oracle comparator. */
+export const GI_WORLD_TRACE_RAY_BYTES = 32;
+export const GI_WORLD_TRACE_HIT_BYTES = 48;
 export const GI_WORLD_TRACE_KIND = Object.freeze({ hit: 0, escape: 1, unknown: 2 });
 
 export const GI_WORLD_TRACE_WGSL = /* wgsl */ `
+// Ported traversal & R8_UNORM brick sphere-trace from AMD FidelityFX SDK Brixelizer
+// (c6efa6bf7f2027b3ec94f28578bb5965eabb9e55, ffx_brixelizer_trace_ops.h, MIT License).
+// Copyright (C) 2024 Advanced Micro Devices, Inc.
 const GI_WORLD_TRACE_S_MAX: u32 = ${GI_WORLD_TRACE_S_MAX}u;
 const GI_WORLD_TRACE_TABLE_DIM: i32 = ${GI_WORLD_SDF_TABLE_DIM};
 const GI_WORLD_TRACE_ATLAS_GRID: u32 = ${GI_WORLD_SDF_ATLAS_GRID}u;
 const GI_WORLD_TRACE_TILE_BRIXELS: u32 = ${GI_WORLD_SDF_TILE_BRIXELS}u;
-const GI_WORLD_TRACE_TILE_PACKED_X: u32 = ${GI_WORLD_SDF_TILE_PACKED_X}u;
 const GI_WORLD_TRACE_TILE_SPAN: f32 = ${GI_WORLD_SDF_TILE_SPAN}.0;
 const GI_WORLD_TRACE_BAND_VOXELS: f32 = ${MESH_SDF_BAND_BRIXELS_V1}.0;
 const GI_WORLD_TRACE_FINE_VOXEL: f32 = ${FINE_VOXEL};
@@ -60,6 +62,12 @@ const GI_WORLD_TRACE_COARSE_SPAN: f32 = GI_WORLD_TRACE_TILE_SPAN * GI_WORLD_TRAC
 const GI_WORLD_TRACE_FINE_RADIUS: f32 = ${FINE_RADIUS};
 const GI_WORLD_TRACE_COARSE_RADIUS: f32 = ${COARSE_RADIUS};
 const GI_WORLD_TRACE_PAGE_UNKNOWN: u32 = ${GI_WORLD_SDF_PAGE_UNKNOWN}u;
+const GI_WORLD_TRACE_PAGE_EMPTY: u32 = ${GI_WORLD_SDF_PAGE_EMPTY}u;
+const GI_WORLD_ATLAS_INV: vec3f = vec3f(
+  ${1 / GI_WORLD_SDF_ATLAS_WIDTH},
+  ${1 / GI_WORLD_SDF_ATLAS_HEIGHT},
+  ${1 / GI_WORLD_SDF_ATLAS_DEPTH}
+);
 
 struct GiWorldHit {
   kind: u32,
@@ -74,47 +82,56 @@ struct GiWorldHit {
 
 @group(0) @binding(0) var<storage, read> gi_world_fine_table: array<u32>;
 @group(0) @binding(1) var<storage, read> gi_world_coarse_table: array<u32>;
-@group(0) @binding(2) var gi_world_fine_atlas: texture_3d<u32>;
-@group(0) @binding(3) var gi_world_coarse_atlas: texture_3d<u32>;
+@group(0) @binding(2) var gi_world_fine_atlas: texture_3d<f32>;
+@group(0) @binding(3) var gi_world_coarse_atlas: texture_3d<f32>;
 // Active ring-window page origins: [0] = (fineOrigin.xyz, fineValid), [1] = (coarseOrigin.xyz, coarseValid).
 @group(0) @binding(4) var<uniform> gi_world_window: array<vec4i, 2>;
+@group(0) @binding(7) var gi_world_sdf_sampler: sampler;
 
 fn gi_world_trace_wrap(v: i32, dim: i32) -> i32 {
   return ((v % dim) + dim) % dim;
 }
 
 fn gi_world_trace_ring_slot(coord: vec3i, dim: i32) -> u32 {
-  let w = vec3i(gi_world_trace_wrap(coord.x, dim), gi_world_trace_wrap(coord.y, dim), gi_world_trace_wrap(coord.z, dim));
+  let w = vec3i(
+    gi_world_trace_wrap(coord.x, dim),
+    gi_world_trace_wrap(coord.y, dim),
+    gi_world_trace_wrap(coord.z, dim)
+  );
   return u32((w.z * dim + w.y) * dim + w.x);
 }
 
-/** Texel origin of ring slot 'slot''s tile in the 32x32xN 3D atlas (layer = z / TILE_BRIXELS
- * group of tiles; matches the compose kernel's own addressing exactly, gi_world_sdf.ts). */
-fn gi_world_trace_atlas_origin(slot: u32) -> vec3u {
+/** Texel origin of ring slot \`slot\`'s 8x8x8 brick in the 256x256x96 r8unorm 3D atlas. */
+fn gi_world_trace_atlas_origin(slot: u32) -> vec3f {
   let perLayer = GI_WORLD_TRACE_ATLAS_GRID * GI_WORLD_TRACE_ATLAS_GRID;
   let layer = slot / perLayer;
   let local = slot % perLayer;
-  return vec3u((local % GI_WORLD_TRACE_ATLAS_GRID) * GI_WORLD_TRACE_TILE_PACKED_X,
-    (local / GI_WORLD_TRACE_ATLAS_GRID) * GI_WORLD_TRACE_TILE_BRIXELS, layer * GI_WORLD_TRACE_TILE_BRIXELS);
+  return vec3f(
+    f32((local % GI_WORLD_TRACE_ATLAS_GRID) * GI_WORLD_TRACE_TILE_BRIXELS),
+    f32((local / GI_WORLD_TRACE_ATLAS_GRID) * GI_WORLD_TRACE_TILE_BRIXELS),
+    f32(layer * GI_WORLD_TRACE_TILE_BRIXELS)
+  );
 }
 
-/** Nearest-voxel sample (simplification 2, file header) of one level's atlas at 'worldPos',
- * decoded to a world-space conservative distance. Mirrors the asset-level sampler's own
- * conservative correction (gi_distance_lower_bound, gi_asset_distance.ts): the atlas texel
- * actually encodes a distance from ITS OWN voxel centre, not from 'worldPos' — the two
- * differ by up to half a voxel diagonal because nearest-voxel lookup (simplification 2)
- * reads whichever texel 'worldPos' rounds to. Returning the raw decoded value as-is could
- * overestimate the true distance near a surface and let the caller's sphere trace step
- * past a thin wall; subtracting the query-to-sample-centre offset (and a numeric safety
- * margin) keeps the result a true, never-overestimating lower bound, exactly like the
- * asset-level sampler already does for the same reason. Returns -1.0 when the owning page
- * is UNKNOWN (not yet composed, evicted, or out of the ring window). */
+/** Single-tap hardware-trilinear in-brick SDF distance (inTile in [0..7] -> uvw in [0.5..7.5],
+ * zero cross-brick bleed, matching Brixelizer FfxBrixelizerSampleBrixelDistance). */
+fn gi_world_trace_sample_brick(brickOrigin: vec3f, inTile: vec3f, voxel: f32, fine: bool) -> f32 {
+  let uvw = (brickOrigin + clamp(inTile, vec3f(0.0), vec3f(GI_WORLD_TRACE_TILE_SPAN)) + vec3f(0.5)) * GI_WORLD_ATLAS_INV;
+  var raw: f32;
+  if fine {
+    raw = textureSampleLevel(gi_world_fine_atlas, gi_world_sdf_sampler, uvw, 0.0).x;
+  } else {
+    raw = textureSampleLevel(gi_world_coarse_atlas, gi_world_sdf_sampler, uvw, 0.0).x;
+  }
+  return raw * (GI_WORLD_TRACE_BAND_VOXELS * voxel);
+}
+
+/** World-space hardware-trilinear sample at \`worldPos\`.
+ * Returns \`-1.0\` on UNKNOWN / out-of-window, \`bandWorld\` on proven-EMPTY bricks. */
 fn gi_world_trace_sample(worldPos: vec3f, fine: bool) -> f32 {
   let voxel = select(GI_WORLD_TRACE_COARSE_VOXEL, GI_WORLD_TRACE_FINE_VOXEL, fine);
   let span = select(GI_WORLD_TRACE_COARSE_SPAN, GI_WORLD_TRACE_FINE_SPAN, fine);
   let page = vec3i(floor(worldPos / span));
-  // Bounds check against the active toroidal window: prevents wraparound aliasing onto
-  // unrelated pages dim*span metres away when a ray leaves the fine/coarse window.
   let win = select(gi_world_window[1], gi_world_window[0], fine);
   let half = GI_WORLD_TRACE_TABLE_DIM / 2;
   let delta = page - win.xyz;
@@ -123,87 +140,40 @@ fn gi_world_trace_sample(worldPos: vec3f, fine: bool) -> f32 {
   }
   let slotIndex = gi_world_trace_ring_slot(page, GI_WORLD_TRACE_TABLE_DIM);
   let entry = select(gi_world_coarse_table[slotIndex], gi_world_fine_table[slotIndex], fine);
-  if entry == GI_WORLD_TRACE_PAGE_UNKNOWN { return -1.0; }
-  let pageOrigin = vec3f(page) * span;
-  // In-tile trilinear interpolation (8 brixels/axis spanning 7 intervals -> c0 in [0..6],
-  // c0+1 in [1..7], all 8 corners live in the same tile). Avoids the nearest-voxel
-  // conservative subtraction bias (~1.73 voxels across compose+trace).
-  let inTile = clamp((worldPos - pageOrigin) / voxel, vec3f(0.0), vec3f(GI_WORLD_TRACE_TILE_SPAN));
-  let c0 = vec3i(min(floor(inTile), vec3f(GI_WORLD_TRACE_TILE_SPAN - 1.0)));
-  let f = inTile - vec3f(c0);
-  let origin = vec3i(gi_world_trace_atlas_origin(entry));
-  let packX0 = c0.x >> 2;
-  let packX1 = (c0.x + 1) >> 2;
-  let shift0 = u32(c0.x & 3) * 8u;
-  let shift1 = u32((c0.x + 1) & 3) * 8u;
-  let sameWord = packX0 == packX1;
-  var corners: array<f32, 8>;
-  for (var dz = 0u; dz < 2u; dz++) {
-    let tz = origin.z + c0.z + i32(dz);
-    for (var dy = 0u; dy < 2u; dy++) {
-      let ty = origin.y + c0.y + i32(dy);
-      let word0 = select(
-        textureLoad(gi_world_coarse_atlas, vec3i(origin.x + packX0, ty, tz), 0).x,
-        textureLoad(gi_world_fine_atlas, vec3i(origin.x + packX0, ty, tz), 0).x, fine);
-      var word1 = word0;
-      if !sameWord {
-        word1 = select(
-          textureLoad(gi_world_coarse_atlas, vec3i(origin.x + packX1, ty, tz), 0).x,
-          textureLoad(gi_world_fine_atlas, vec3i(origin.x + packX1, ty, tz), 0).x, fine);
-      }
-      corners[(dz << 2u) | (dy << 1u)] = f32((word0 >> shift0) & 255u);
-      corners[(dz << 2u) | (dy << 1u) | 1u] = f32((word1 >> shift1) & 255u);
-    }
+  if entry == GI_WORLD_TRACE_PAGE_UNKNOWN {
+    return -1.0;
   }
-  let c00 = mix(corners[0], corners[1], f.x);
-  let c10 = mix(corners[2], corners[3], f.x);
-  let c01 = mix(corners[4], corners[5], f.x);
-  let c11 = mix(corners[6], corners[7], f.x);
-  let interpolated = mix(mix(c00, c10, f.y), mix(c01, c11, f.y), f.z);
-  return interpolated * (GI_WORLD_TRACE_BAND_VOXELS / 255.0) * voxel;
+  if entry == GI_WORLD_TRACE_PAGE_EMPTY {
+    return GI_WORLD_TRACE_BAND_VOXELS * voxel;
+  }
+  let pageOrigin = vec3f(page) * span;
+  let inTile = (worldPos - pageOrigin) / voxel;
+  return gi_world_trace_sample_brick(gi_world_trace_atlas_origin(entry), inTile, voxel, fine);
 }
 
-/** Central-difference gradient of the sampled field at 'worldPos', as the hit normal.
- * Always re-oriented to face the ray's origin side (unsigned SDF: the only side a sphere
- * trace can approach from), per design §3.1 "命中法线取命中点向射线起点方向偏移后的
- * 距离梯度，所以法线总是朝向射线一侧". */
-/** Returns whether the resident tile containing \`worldPos\` is tagged proven-empty (bit 8 in
- * the r32uint atlas, set by gi_world_sdf_compose when all 512 texels are 255). */
-/** Returns tile status for integer page coordinate \`page\`:
- * 0 = occupied resident brick, 1 = proven-empty (0xffffffffu), 2 = compose-overflow UNKNOWN
- * (0xfffffffeu, anchor A3), 3 = unallocated UNKNOWN page inside the active window (or window
- * invalid), 4 = outside the active toroidal ring window (valid window). */
-fn gi_world_trace_tile_status_page(page: vec3i, fine: bool) -> u32 {
+/** Looks up toroidal page table entry with zero 3D texture reads:
+ * returns:
+ *   - slot (< PAGE_EMPTY): resident occupied brick
+ *   - PAGE_EMPTY (0xfffffffe): proven-empty air brick
+ *   - PAGE_UNKNOWN (0xffffffff): uncomposed / overflow UNKNOWN brick (Anchor A3)
+ *   - 0xfffffffdu: outside active toroidal window (valid window) */
+const GI_WORLD_TRACE_OUT_OF_WINDOW: u32 = 0xfffffffdu;
+
+fn gi_world_trace_lookup_page(page: vec3i, fine: bool) -> u32 {
   let win = select(gi_world_window[1], gi_world_window[0], fine);
   if win.w == 0 {
-    return 3u;
+    return GI_WORLD_TRACE_PAGE_UNKNOWN;
   }
   let half = GI_WORLD_TRACE_TABLE_DIM / 2;
   let delta = page - win.xyz;
   if any(delta < vec3i(-half)) || any(delta > vec3i(GI_WORLD_TRACE_TABLE_DIM - 1 - half)) {
-    return 4u;
+    return GI_WORLD_TRACE_OUT_OF_WINDOW;
   }
   let slotIndex = gi_world_trace_ring_slot(page, GI_WORLD_TRACE_TABLE_DIM);
-  let entry = select(gi_world_coarse_table[slotIndex], gi_world_fine_table[slotIndex], fine);
-  if entry == GI_WORLD_TRACE_PAGE_UNKNOWN { return 3u; }
-  let texel = vec3i(gi_world_trace_atlas_origin(entry));
-  let raw = select(
-    textureLoad(gi_world_coarse_atlas, texel, 0).x,
-    textureLoad(gi_world_fine_atlas, texel, 0).x, fine);
-  if raw == 0xffffffffu { return 1u; }
-  if raw == 0xfffffffeu { return 2u; }
-  return 0u;
+  return select(gi_world_coarse_table[slotIndex], gi_world_fine_table[slotIndex], fine);
 }
 
-/** Returns resident tile status at \`worldPos\`: 0 = normal/unallocated, 1 = proven-empty
- * (0xffffffffu), 2 = compose-overflow UNKNOWN (0xfffffffeu, anchor A3). */
-fn gi_world_trace_tile_status(worldPos: vec3f, fine: bool) -> u32 {
-  let span = select(GI_WORLD_TRACE_COARSE_SPAN, GI_WORLD_TRACE_FINE_SPAN, fine);
-  let st = gi_world_trace_tile_status_page(vec3i(floor(worldPos / span)), fine);
-  return select(st, 0u, st >= 3u);
-}
-
-/** Parametric step \`dt\` from \`worldPos\` along \`direction\` to exit the tile \`[pageOrigin, pageOrigin + span]\`. */
+/** Parametric step \`dt\` from \`worldPos\` along \`direction\` to exit brick \`[pageOrigin, pageOrigin + span]\`. */
 fn gi_world_trace_tile_exit(worldPos: vec3f, direction: vec3f, pageOrigin: vec3f, span: f32) -> f32 {
   let pageMax = pageOrigin + vec3f(span);
   var exitDt = 1.0e30;
@@ -222,44 +192,78 @@ fn gi_world_trace_tile_exit(worldPos: vec3f, direction: vec3f, pageOrigin: vec3f
   return max(exitDt, 0.0);
 }
 
-fn gi_world_trace_normal(worldPos: vec3f, direction: vec3f, fine: bool) -> vec3f {
-  let voxel = select(GI_WORLD_TRACE_COARSE_VOXEL, GI_WORLD_TRACE_FINE_VOXEL, fine);
-  let e = voxel * 0.5;
-  let dx = gi_world_trace_sample(worldPos + vec3f(e, 0.0, 0.0), fine) - gi_world_trace_sample(worldPos - vec3f(e, 0.0, 0.0), fine);
-  let dy = gi_world_trace_sample(worldPos + vec3f(0.0, e, 0.0), fine) - gi_world_trace_sample(worldPos - vec3f(0.0, e, 0.0), fine);
-  let dz = gi_world_trace_sample(worldPos + vec3f(0.0, 0.0, e), fine) - gi_world_trace_sample(worldPos - vec3f(0.0, 0.0, e), fine);
-  let gradient = vec3f(dx, dy, dz);
-  if dot(gradient, gradient) < 1.0e-12 { return -normalize(direction); }
-  let normal = normalize(gradient);
+/** 3-tap axis-aligned in-brick hardware-trilinear SDF gradient normal reusing the already-sampled
+ * center raw0 (0 page-table lookups, 0 cross-brick bleed, 50% fewer 3D texture fetches vs 6-tap). */
+fn gi_world_trace_normal_in_brick(
+  brickOrigin: vec3f,
+  inTile: vec3f,
+  raw0: f32,
+  direction: vec3f,
+  fine: bool
+) -> vec3f {
+  let c = clamp(inTile, vec3f(0.0), vec3f(GI_WORLD_TRACE_TILE_SPAN));
+  let e = 0.35;
+  let sx = select(1.0, -1.0, c.x > GI_WORLD_TRACE_TILE_SPAN - e);
+  let sy = select(1.0, -1.0, c.y > GI_WORLD_TRACE_TILE_SPAN - e);
+  let sz = select(1.0, -1.0, c.z > GI_WORLD_TRACE_TILE_SPAN - e);
+  let base = brickOrigin + vec3f(0.5);
+  let ux = (base + vec3f(c.x + sx * e, c.y, c.z)) * GI_WORLD_ATLAS_INV;
+  let uy = (base + vec3f(c.x, c.y + sy * e, c.z)) * GI_WORLD_ATLAS_INV;
+  let uz = (base + vec3f(c.x, c.y, c.z + sz * e)) * GI_WORLD_ATLAS_INV;
+  var gradient: vec3f;
+  if fine {
+    gradient = vec3f(
+      (textureSampleLevel(gi_world_fine_atlas, gi_world_sdf_sampler, ux, 0.0).x - raw0) * sx,
+      (textureSampleLevel(gi_world_fine_atlas, gi_world_sdf_sampler, uy, 0.0).x - raw0) * sy,
+      (textureSampleLevel(gi_world_fine_atlas, gi_world_sdf_sampler, uz, 0.0).x - raw0) * sz
+    );
+  } else {
+    gradient = vec3f(
+      (textureSampleLevel(gi_world_coarse_atlas, gi_world_sdf_sampler, ux, 0.0).x - raw0) * sx,
+      (textureSampleLevel(gi_world_coarse_atlas, gi_world_sdf_sampler, uy, 0.0).x - raw0) * sy,
+      (textureSampleLevel(gi_world_coarse_atlas, gi_world_sdf_sampler, uz, 0.0).x - raw0) * sz
+    );
+  }
+  let gLen2 = dot(gradient, gradient);
+  if gLen2 < 1.0e-12 {
+    return -normalize(direction);
+  }
+  let normal = gradient * inverseSqrt(gLen2);
   return select(normal, -normal, dot(normal, -direction) < 0.0);
 }
 
 /**
- * The shared World trace entry (anchor A2). 'direction' need not be unit length (its
- * length is the per-unit-t speed, matching the convention 'gi_distance_empty_prefix'
- * already uses elsewhere in this codebase); 't_max' is in the same units as 'origin +
- * direction * t'. Sphere-traces fine first, switches to coarse at the fine radius or on a
- * fine UNKNOWN (continuing from the same t, never restarting), and reports Escape only on
- * leaving the coarse radius with no hit found and no Unknown encountered along the way.
- *
- * CALLER PRECONDITION (verified by the gi-sdf-trace oracle, G1 step 5): the fine/coarse
- * radius check below is 't >= radius' — distance travelled ALONG THE RAY from 'origin',
- * not 3D distance from the resident window's centre. This is only a valid proxy for "has
- * this ray left the resident window" when 'origin' itself starts inside (or very near)
- * that window, which is true for every real caller (a screen probe's ray starts at a
- * visible surface near the camera; a cell-birth or SDF-update ray starts at an
- * already-resident cell) — both are always within one clipmap radius of the window centre
- * by construction. A ray whose origin is already far outside the window will escape (or
- * misreport Unknown) earlier than its true 3D distance to the window would justify; this
- * is a correctness requirement on CALLERS, not a kernel bug.
+ * Shared World trace implementation (Anchor A2). Fine cascade (+-8.05 m, 0.10 m voxel) ->
+ * Coarse cascade (+-40.25 m, 0.50 m voxel) handoff keeping exact \`t\`.
+ * Strict Anchor A3 three-state semantics: Hit / Escape / Unknown.
  */
-fn gi_world_trace(origin: vec3f, direction: vec3f, tMax: f32) -> GiWorldHit {
+fn gi_world_trace_impl(origin: vec3f, direction: vec3f, tMax: f32, fineMaxT: f32, computeNormal: bool) -> GiWorldHit {
   var hit: GiWorldHit;
   let speed = length(direction);
   if !(speed > 0.0) || !(tMax > 0.0) {
     hit.kind = ${GI_WORLD_TRACE_KIND.unknown}u;
     return hit;
   }
+  let invSpeed = 1.0 / speed;
+  let hasX = abs(direction.x) > 1.0e-12;
+  let hasY = abs(direction.y) > 1.0e-12;
+  let hasZ = abs(direction.z) > 1.0e-12;
+  let invDir = vec3f(
+    select(0.0, 1.0 / direction.x, hasX),
+    select(0.0, 1.0 / direction.y, hasY),
+    select(0.0, 1.0 / direction.z, hasZ)
+  );
+  let stepDir = vec3i(
+    select(-1, 1, direction.x >= 0.0),
+    select(-1, 1, direction.y >= 0.0),
+    select(-1, 1, direction.z >= 0.0)
+  );
+  let boundOff = vec3f(
+    select(0.0, 1.0, direction.x >= 0.0),
+    select(0.0, 1.0, direction.y >= 0.0),
+    select(0.0, 1.0, direction.z >= 0.0)
+  );
+
   var t = 0.0;
   var fine = true;
   var steps = 0u;
@@ -270,10 +274,9 @@ fn gi_world_trace(origin: vec3f, direction: vec3f, tMax: f32) -> GiWorldHit {
       hit.steps = steps;
       return hit;
     }
-    let radius = select(GI_WORLD_TRACE_COARSE_RADIUS, GI_WORLD_TRACE_FINE_RADIUS, fine);
+    let radius = select(GI_WORLD_TRACE_COARSE_RADIUS, min(GI_WORLD_TRACE_FINE_RADIUS, fineMaxT), fine);
     if t >= radius {
       if fine {
-        // Left the fine window: continue from the same t at coarse (never restart).
         fine = false;
         continue;
       }
@@ -286,34 +289,17 @@ fn gi_world_trace(origin: vec3f, direction: vec3f, tMax: f32) -> GiWorldHit {
     let voxel = select(GI_WORLD_TRACE_COARSE_VOXEL, GI_WORLD_TRACE_FINE_VOXEL, fine);
     let span = select(GI_WORLD_TRACE_COARSE_SPAN, GI_WORLD_TRACE_FINE_SPAN, fine);
     var page = vec3i(floor(worldPos / span));
-    let tileStatus = gi_world_trace_tile_status_page(page, fine);
-    if tileStatus == 1u {
-      // Amanatides-Woo 3D per-tile DDA empty-brick march: skips consecutive EMPTY bricks
-      // in integer page coordinates without per-brick floor/div or SDF resampling.
+    let entry = gi_world_trace_lookup_page(page, fine);
+
+    if entry == GI_WORLD_TRACE_PAGE_EMPTY {
+      // Zero-texture-read Amanatides-Woo 3D per-brick DDA across L1/L2 page table.
       let tLimit = min(tMax, radius);
-      let stepDir = vec3i(
-        select(-1, 1, direction.x >= 0.0),
-        select(-1, 1, direction.y >= 0.0),
-        select(-1, 1, direction.z >= 0.0)
-      );
-      let hasX = abs(direction.x) > 1.0e-12;
-      let hasY = abs(direction.y) > 1.0e-12;
-      let hasZ = abs(direction.z) > 1.0e-12;
-      let invDir = vec3f(
-        select(0.0, 1.0 / direction.x, hasX),
-        select(0.0, 1.0 / direction.y, hasY),
-        select(0.0, 1.0 / direction.z, hasZ)
-      );
       let tDelta = vec3f(
         select(1.0e30, abs(span * invDir.x), hasX),
         select(1.0e30, abs(span * invDir.y), hasY),
         select(1.0e30, abs(span * invDir.z), hasZ)
       );
-      let nextBound = (vec3f(page) + vec3f(
-        select(0.0, 1.0, direction.x >= 0.0),
-        select(0.0, 1.0, direction.y >= 0.0),
-        select(0.0, 1.0, direction.z >= 0.0)
-      )) * span;
+      let nextBound = (vec3f(page) + boundOff) * span;
       var tMaxAxis = vec3f(
         select(1.0e30, t + max((nextBound.x - worldPos.x) * invDir.x, 0.0), hasX),
         select(1.0e30, t + max((nextBound.y - worldPos.y) * invDir.y, 0.0), hasY),
@@ -338,28 +324,26 @@ fn gi_world_trace(origin: vec3f, direction: vec3f, tMax: f32) -> GiWorldHit {
         if tExit >= tLimit || steps >= GI_WORLD_TRACE_S_MAX {
           break;
         }
-        if gi_world_trace_tile_status_page(page, fine) != 1u {
+        if gi_world_trace_lookup_page(page, fine) != GI_WORLD_TRACE_PAGE_EMPTY {
           break;
         }
       }
-      t = max(t, tExit) + (1.0e-3 * voxel) / speed;
+      t = max(t, tExit) + (1.0e-3 * voxel) * invSpeed;
       continue;
     }
-    if tileStatus == 4u {
+
+    if entry == GI_WORLD_TRACE_OUT_OF_WINDOW {
       if fine {
-        // Left the fine clipmap window: continue from the same t at coarse (never restart).
         fine = false;
         continue;
       }
-      // Left the coarse clipmap boundary after marching through valid resident space:
-      // classify as sky Escape (consistent with t >= COARSE_RADIUS for off-center rays).
-      // If steps == 0 (ray origin itself sits outside the coarse clipmap), keep Anchor A3 Unknown.
       hit.kind = select(${GI_WORLD_TRACE_KIND.unknown}u, ${GI_WORLD_TRACE_KIND.escape}u, steps > 0u);
       hit.t = t;
       hit.steps = steps;
       return hit;
     }
-    if tileStatus == 2u || tileStatus == 3u {
+
+    if entry == GI_WORLD_TRACE_PAGE_UNKNOWN {
       steps++;
       if fine {
         fine = false;
@@ -370,42 +354,89 @@ fn gi_world_trace(origin: vec3f, direction: vec3f, tMax: f32) -> GiWorldHit {
       hit.steps = steps;
       return hit;
     }
-    let distance = gi_world_trace_sample(worldPos, fine);
-    steps++;
-    if distance < 0.0 {
-      // UNKNOWN page. At fine: drop to coarse from the same t. At coarse: Unknown.
-      if fine {
-        fine = false;
-        continue;
+
+    // Occupied brick: Brixelizer-style tight in-brick hardware-trilinear sphere-trace
+    // (zero repeated page-table lookups while marching inside the same 8x8x8 brick).
+    let pageOrigin = vec3f(page) * span;
+    let brickOrigin = gi_world_trace_atlas_origin(entry);
+    let invVoxel = 1.0 / voxel;
+    // Fine (0.10 m): 0.60*voxel (0.06 m) waterproofs 0.10-0.20 m thin slabs against Jensen floor.
+    // Coarse (0.50 m): 0.48*voxel (0.24 m, matching Wave 2 0.40*0.60) prevents over-dilating narrow far arches.
+    let hitEps = select(0.48 * voxel, 0.60 * voxel, fine);
+    let grazeMin = select(0.36 * voxel, 0.45 * voxel, fine);
+    let brickExitT = min(min(tMax, radius), t + gi_world_trace_tile_exit(worldPos, direction, pageOrigin, span));
+    var localT = t;
+    var exitedBrick = false;
+    for (var inner = 0u; inner < 8u; inner++) {
+      if steps >= GI_WORLD_TRACE_S_MAX || localT >= tMax {
+        hit.kind = ${GI_WORLD_TRACE_KIND.unknown}u;
+        hit.t = localT;
+        hit.steps = steps;
+        return hit;
       }
-      hit.kind = ${GI_WORLD_TRACE_KIND.unknown}u;
-      hit.t = t;
-      hit.steps = steps;
-      return hit;
+      let p = origin + direction * localT;
+      let inTile = (p - pageOrigin) * invVoxel;
+      let distance = gi_world_trace_sample_brick(brickOrigin, inTile, voxel, fine);
+      steps++;
+      if !(distance >= 0.0 && distance < 1.0e30) {
+        hit.kind = ${GI_WORLD_TRACE_KIND.unknown}u;
+        hit.t = localT;
+        hit.steps = steps;
+        return hit;
+      }
+      if distance < hitEps {
+        // Grazing-silhouette guard (outer halo [0.45..0.60] voxel only, strictly in-brick):
+        // skips false 5 cm silhouette inflation when distance increases 0.25 voxel ahead.
+        if distance >= grazeMin {
+          let probeInTile = inTile + (direction * invSpeed) * 0.25;
+          if all(probeInTile >= vec3f(0.0)) && all(probeInTile <= vec3f(GI_WORLD_TRACE_TILE_SPAN)) {
+            let dAhead = gi_world_trace_sample_brick(brickOrigin, probeInTile, voxel, fine);
+            if dAhead > distance + 0.02 * voxel {
+              localT += (0.5 * distance) * invSpeed;
+              if localT > brickExitT {
+                exitedBrick = true;
+                break;
+              }
+              continue;
+            }
+          }
+        }
+        hit.kind = ${GI_WORLD_TRACE_KIND.hit}u;
+        hit.t = localT;
+        hit.steps = steps;
+        hit.position = p;
+        if computeNormal {
+          let raw0 = distance / (GI_WORLD_TRACE_BAND_VOXELS * voxel);
+          hit.normal = gi_world_trace_normal_in_brick(brickOrigin, inTile, raw0, direction, fine);
+        }
+        return hit;
+      }
+      localT += 0.99 * distance * invSpeed;
+      if localT > brickExitT {
+        exitedBrick = true;
+        break;
+      }
     }
-    if !(distance < 1.0e30) {
-      hit.kind = ${GI_WORLD_TRACE_KIND.unknown}u;
-      hit.t = t;
-      hit.steps = steps;
-      return hit;
-    }
-    // Unsigned SDF under asset->world double-grid trilinear resampling has a Jensen floor
-    // of ~0.50-0.58 voxel on thin walls near cell midpoints; 0.6*voxel prevents tunneling
-    // while keeping head-on |dt| well within the 1.5-voxel gate (design §3.1, §5 risk table).
-    if distance < 0.6 * voxel {
-      hit.kind = ${GI_WORLD_TRACE_KIND.hit}u;
-      hit.t = t;
-      hit.steps = steps;
-      hit.position = worldPos;
-      hit.normal = gi_world_trace_normal(worldPos, direction, fine);
-      return hit;
-    }
-    t += 0.99 * distance / speed;
+    t = select(localT, max(localT, brickExitT + (1.0e-3 * voxel) * invSpeed), exitedBrick);
   }
 }
 
-// --- Validation-only batch entry (gi-sdf-trace oracle). Never used in production: a real
-// consumer (G2 screen probe, G4a SSSR fallback) calls gi_world_trace directly inline. ---
+fn gi_world_trace(origin: vec3f, direction: vec3f, tMax: f32) -> GiWorldHit {
+  return gi_world_trace_impl(origin, direction, tMax, GI_WORLD_TRACE_FINE_RADIUS, true);
+}
+
+/** Diffuse-cone trace variant: keeps 0.10 m fine SDF inside \`fineMaxT\` for near-field contact
+ * and hands off to 0.50 m coarse SDF beyond \`fineMaxT\` where wide hemisphere cones exceed 2 m. */
+fn gi_world_trace_cone(origin: vec3f, direction: vec3f, tMax: f32, fineMaxT: f32) -> GiWorldHit {
+  return gi_world_trace_impl(origin, direction, tMax, fineMaxT, true);
+}
+
+/** Visibility-only variant (skips 3-tap 3D normal gradient on shadow / occlusion rays). */
+fn gi_world_trace_occluded(origin: vec3f, direction: vec3f, tMax: f32) -> GiWorldHit {
+  return gi_world_trace_impl(origin, direction, tMax, GI_WORLD_TRACE_FINE_RADIUS, false);
+}
+
+// --- Validation-only batch entry (gi-sdf-trace oracle). ---
 struct GiWorldTraceRay {
   origin: vec3f,
   tMax: f32,

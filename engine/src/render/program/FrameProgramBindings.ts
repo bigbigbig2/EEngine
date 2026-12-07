@@ -1,5 +1,6 @@
 import { ambientOcclusionConsumer } from "../ao/AmbientOcclusionSettings.js";
 import type { GiRendererFrame } from "../gi/GiRenderer.js";
+import type { PrevLitHistory } from "../PrevLitHistory.js";
 import type { ScreenSpaceReflectionsSettings } from "../reflections/ScreenSpaceReflectionsSettings.js";
 import type { SssrRuntime } from "../reflections/SssrRuntime.js";
 import type { FinalPixelLightingFrame } from "../lighting/FinalPixelLightingPublication.js";
@@ -27,6 +28,8 @@ export type SceneFrameBindings = Readonly<{
   kind: "scene";
   /** The only `indirect-diffuse` producer (scheme S GI) of this View. */
   gi?: GiRendererFrame | null;
+  /** Shared half-res previous-frame lit HDR + depth history consumed by GI & Reflections. */
+  prevLit?: PrevLitHistory | null;
   virtualTextures?: VirtualTextureResidency | null;
   deviceEpoch: number;
   diagnosticsCounterBuffer?: GPUBuffer;

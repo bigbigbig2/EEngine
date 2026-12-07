@@ -25,7 +25,6 @@ verifies:
     - engine/src/shaders/view_geometry_selection.ts
     - engine/src/shaders/view_geometry_packet.ts
     - engine/src/shaders/opaque_deferred_lighting.ts
-    - engine/src/shaders/gi/gi_view_receiver.ts
     - engine/src/shaders/native/native_packet_visibility.ts
     - engine/src/shaders/native/native_surface_frontend.ts
     - engine/src/shaders/native/native_surface_lighting.ts

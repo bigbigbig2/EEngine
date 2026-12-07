@@ -122,7 +122,7 @@ test("G6-P screen probe WGSL passes preserve 3-stage Compact Indirect isolation,
   const worldPhysical = giScreenProbeWorldTraceWgsl(true);
   assert.match(worldAuthored, /gi_world_trace\(/);
   assert.match(worldAuthored, /gi_world_radiance\(/);
-  assert.match(worldPhysical, /atmosphere_sky\(/);
+  assert.match(worldPhysical, /atmosphere_sky_radiance_lut\(/);
 
   const hitResolve = giScreenProbeScreenResolveWgsl();
   assert.match(hitResolve, /gi_world_radiance\(/);

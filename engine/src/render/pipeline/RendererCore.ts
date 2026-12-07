@@ -5592,6 +5592,7 @@ export class Renderer {
         kind: "scene",
         diagnosticsCounterBuffer: this._instrumentation.counterBuffer ?? runtime.counterSink,
         gi: giFrame,
+        prevLit: state.prevLit,
         virtualTextures,
         ambientOcclusion: effectiveAmbientOcclusion,
         ambientOcclusionFarRadiusMeters: aoRadiusCoupling.farRadiusMeters,

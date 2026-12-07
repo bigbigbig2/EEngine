@@ -53,14 +53,17 @@ import { GEOMETRY_QUERY_INSTANCE_WGSL } from "../../gpu/GeometryQueryInstanceAbi
 export const GI_WORLD_SDF_TILE_BRIXELS = MESH_SDF_BRICK_BRIXELS_V1; // 8 voxels / axis / tile
 export const GI_WORLD_SDF_TILE_SPAN = MESH_SDF_BRICK_SPAN_V1; // 7 sample intervals / tile
 export const GI_WORLD_SDF_BAND_VOXELS = MESH_SDF_BAND_BRIXELS_V1; // encoded distance band, in voxels
-export const GI_WORLD_SDF_ATLAS_GRID = 32; // tiles / atlas axis (32x32xN layout, design §3.1)
-/** Four 8-bit quantized voxels packed along X into each core-writable r32uint texel (4x VRAM reduction: 48 MiB -> 12 MiB). */
-export const GI_WORLD_SDF_ATLAS_PACK_X = 4;
-export const GI_WORLD_SDF_TILE_PACKED_X = GI_WORLD_SDF_TILE_BRIXELS / GI_WORLD_SDF_ATLAS_PACK_X; // 2 r32uint texels / tile along X
-/** Performance-profile ring table dimension (pages / axis), both levels. Quality profile
- * (35^3 fine / 29^3 coarse) is not implemented this step. */
+export const GI_WORLD_SDF_FINE_VOXEL = 0.1; // fine cascade voxel size (0.7 m page span, +-8.05 m)
+export const GI_WORLD_SDF_COARSE_VOXEL = 0.5; // coarse cascade voxel size (3.5 m page span, +-40.25 m)
+export const GI_WORLD_SDF_ATLAS_GRID = 32; // tiles / atlas axis (32x32xN layout -> 256x256x96 r8unorm 3D)
+/** Performance-profile ring table dimension (pages / axis), both levels. */
 export const GI_WORLD_SDF_TABLE_DIM = 23;
 export const GI_WORLD_SDF_TABLE_SLOTS = GI_WORLD_SDF_TABLE_DIM ** 3;
+export const GI_WORLD_SDF_ATLAS_WIDTH = GI_WORLD_SDF_ATLAS_GRID * GI_WORLD_SDF_TILE_BRIXELS; // 256
+export const GI_WORLD_SDF_ATLAS_HEIGHT = GI_WORLD_SDF_ATLAS_GRID * GI_WORLD_SDF_TILE_BRIXELS; // 256
+export const GI_WORLD_SDF_ATLAS_DEPTH =
+  Math.ceil(GI_WORLD_SDF_TABLE_SLOTS / (GI_WORLD_SDF_ATLAS_GRID * GI_WORLD_SDF_ATLAS_GRID)) *
+  GI_WORLD_SDF_TILE_BRIXELS; // 96
 export const GI_WORLD_SDF_K_COMPOSE = 128;
 export const GI_WORLD_SDF_B_COMPOSE = 512;
 // G1 step 5 fix (real-hardware Sponza run): a full 8x8x8=512-invocation workgroup exceeds
@@ -156,9 +159,11 @@ struct GiWorldSdfTopNode {
 @group(0) @binding(5) var<uniform> gi_world_sdf_limits: vec4u;
 @group(0) @binding(6) var<storage, read> gi_world_sdf_instances: array<EEngineInstanceRecord>;
 @group(0) @binding(7) var<storage, read> gi_world_sdf_transforms: array<GeometryQueryInstance>;
-@group(0) @binding(8) var gi_world_sdf_fine_atlas: texture_storage_3d<r32uint, write>;
-@group(0) @binding(9) var gi_world_sdf_coarse_atlas: texture_storage_3d<r32uint, write>;
+@group(0) @binding(8) var gi_world_sdf_fine_atlas: texture_storage_3d<r8unorm, write>;
+@group(0) @binding(9) var gi_world_sdf_coarse_atlas: texture_storage_3d<r8unorm, write>;
 @group(0) @binding(10) var<storage, read> gi_world_sdf_dynamic_mask: array<u32>;
+@group(0) @binding(11) var<storage, read_write> gi_world_sdf_fine_table: array<u32>;
+@group(0) @binding(12) var<storage, read_write> gi_world_sdf_coarse_table: array<u32>;
 
 fn gi_world_sdf_affine(matrix: array<f32, 12>, point: vec3f, weight: f32) -> vec3f {
   return vec3f(matrix[0], matrix[1], matrix[2]) * point.x +
@@ -275,7 +280,6 @@ var<workgroup> gi_world_sdf_cand_meta: array<vec2f, ${GI_WORLD_SDF_K_COMPOSE}>;
 var<workgroup> gi_world_sdf_candidate_count: atomic<u32>;
 var<workgroup> gi_world_sdf_overflow: atomic<u32>;
 var<workgroup> gi_world_sdf_tile_occupied: atomic<u32>;
-var<workgroup> gi_world_sdf_tile_voxels: array<u32, 512>;
 
 /** Gathers up to K_COMPOSE non-deformable instances (anchor A8) whose world AABB overlaps
  * \`low\`..\`high\`, by walking the shared top-level BVH (design's "现有实例顶层索引"; the
@@ -366,7 +370,7 @@ fn gi_world_sdf_compose(@builtin(workgroup_id) tile: vec3u, @builtin(local_invoc
   @builtin(local_invocation_index) flat: u32) {
   let request = gi_world_sdf_requests[tile.x];
   let fine = request.level == 0u;
-  let voxelSize = select(0.4, 0.1, fine);
+  let voxelSize = select(${GI_WORLD_SDF_COARSE_VOXEL}, ${GI_WORLD_SDF_FINE_VOXEL}, fine);
   let pageOrigin = vec3f(request.page) * f32(${MESH_SDF_BRICK_SPAN_V1}) * voxelSize;
   let bandWorld = f32(${GI_WORLD_SDF_BAND_VOXELS}) * voxelSize;
 
@@ -416,8 +420,8 @@ fn gi_world_sdf_compose(@builtin(workgroup_id) tile: vec3u, @builtin(local_invoc
   }
   workgroupBarrier();
 
-  let packedOrigin = vec3u(
-    (request.slot % ${GI_WORLD_SDF_ATLAS_GRID}u) * ${GI_WORLD_SDF_TILE_PACKED_X}u,
+  let tileOrigin = vec3u(
+    (request.slot % ${GI_WORLD_SDF_ATLAS_GRID}u) * ${GI_WORLD_SDF_TILE_BRIXELS}u,
     ((request.slot / ${GI_WORLD_SDF_ATLAS_GRID}u) % ${GI_WORLD_SDF_ATLAS_GRID}u) * ${GI_WORLD_SDF_TILE_BRIXELS}u,
     (request.slot / (${GI_WORLD_SDF_ATLAS_GRID}u * ${GI_WORLD_SDF_ATLAS_GRID}u)) * ${GI_WORLD_SDF_TILE_BRIXELS}u
   );
@@ -498,36 +502,63 @@ fn gi_world_sdf_compose(@builtin(workgroup_id) tile: vec3u, @builtin(local_invoc
   }
   let q0 = u32(round(clamp(nearest0 / bandWorld, 0.0, 1.0) * 255.0));
   let q1 = u32(round(clamp(nearest1 / bandWorld, 0.0, 1.0) * 255.0));
-  gi_world_sdf_tile_voxels[(local.z * ${GI_WORLD_SDF_TILE_BRIXELS}u + local.y) * ${GI_WORLD_SDF_TILE_BRIXELS}u + local.x] = q0;
-  gi_world_sdf_tile_voxels[((local.z + ${GI_WORLD_SDF_WORKGROUP_Z}u) * ${GI_WORLD_SDF_TILE_BRIXELS}u + local.y) * ${GI_WORLD_SDF_TILE_BRIXELS}u + local.x] = q1;
   if q0 < 255u || q1 < 255u {
     atomicStore(&gi_world_sdf_tile_occupied, 1u);
   }
   workgroupBarrier();
   let tileEmpty = overflow == 0u && atomicLoad(&gi_world_sdf_tile_occupied) == 0u;
-  if (local.x & 3u) == 0u {
-    for (var half = 0u; half < 2u; half++) {
-      let localZ = local.z + half * ${GI_WORLD_SDF_WORKGROUP_Z}u;
-      let rowBase = (localZ * ${GI_WORLD_SDF_TILE_BRIXELS}u + local.y) * ${GI_WORLD_SDF_TILE_BRIXELS}u + local.x;
-      var packed = 0xffffffffu;
-      if overflow != 0u {
-        // Anchor A3: overflowed tiles (>K_COMPOSE) must NEVER become hollow 254 air;
-        // tag 0xfffffffeu so gi_world_trace reports UNKNOWN instead of false sky Escape.
-        packed = 0xfffffffeu;
-      } else if !tileEmpty {
-        let v0 = min(gi_world_sdf_tile_voxels[rowBase], 254u);
-        let v1 = min(gi_world_sdf_tile_voxels[rowBase + 1u], 254u);
-        let v2 = min(gi_world_sdf_tile_voxels[rowBase + 2u], 254u);
-        let v3 = min(gi_world_sdf_tile_voxels[rowBase + 3u], 254u);
-        packed = v0 | (v1 << 8u) | (v2 << 16u) | (v3 << 24u);
-      }
-      let texel = packedOrigin + vec3u(local.x >> 2u, local.y, localZ);
-      if fine {
-        textureStore(gi_world_sdf_fine_atlas, texel, vec4u(packed));
-      } else {
-        textureStore(gi_world_sdf_coarse_atlas, texel, vec4u(packed));
-      }
+  // GPU-owned page table: EMPTY and UNKNOWN live directly in fineTable/coarseTable so
+  // empty-brick DDA skips air with 0 3D texture reads, and empty/overflow tiles skip all
+  // 512 textureStore writes into the r8unorm 3D atlas (Anchor A3 preserved).
+  if flat == 0u {
+    let entry = select(
+      select(request.slot, ${GI_WORLD_SDF_PAGE_EMPTY}u, tileEmpty),
+      ${GI_WORLD_SDF_PAGE_UNKNOWN}u,
+      overflow != 0u
+    );
+    if fine {
+      gi_world_sdf_fine_table[request.slot] = entry;
+    } else {
+      gi_world_sdf_coarse_table[request.slot] = entry;
     }
+  }
+  if overflow == 0u && !tileEmpty {
+    let d0 = f32(q0) * (1.0 / 255.0);
+    let d1 = f32(q1) * (1.0 / 255.0);
+    let t0 = tileOrigin + local;
+    let t1 = tileOrigin + vec3u(local.x, local.y, local.z + ${GI_WORLD_SDF_WORKGROUP_Z}u);
+    if fine {
+      textureStore(gi_world_sdf_fine_atlas, t0, vec4f(d0, 0.0, 0.0, 1.0));
+      textureStore(gi_world_sdf_fine_atlas, t1, vec4f(d1, 0.0, 0.0, 1.0));
+    } else {
+      textureStore(gi_world_sdf_coarse_atlas, t0, vec4f(d0, 0.0, 0.0, 1.0));
+      textureStore(gi_world_sdf_coarse_atlas, t1, vec4f(d1, 0.0, 0.0, 1.0));
+    }
+  }
+}
+`;
+}
+
+/** Tiny prologue kernel that resets scrolled-in or invalidated toroidal page-table slots to UNKNOWN
+ * on GPU without CPU overwriting GPU-written EMPTY sentinels on untouched slots. */
+export function giWorldSdfTablePatchWgsl(): string {
+  return /* wgsl */ `
+@group(0) @binding(0) var<storage, read> gi_world_sdf_patch_slots: array<u32>;
+@group(0) @binding(1) var<uniform> gi_world_sdf_patch_count: vec4u;
+@group(0) @binding(2) var<storage, read_write> gi_world_sdf_fine_table: array<u32>;
+@group(0) @binding(3) var<storage, read_write> gi_world_sdf_coarse_table: array<u32>;
+
+@compute @workgroup_size(64)
+fn gi_world_sdf_table_patch(@builtin(global_invocation_id) id: vec3u) {
+  if id.x >= gi_world_sdf_patch_count.x {
+    return;
+  }
+  let packed = gi_world_sdf_patch_slots[id.x];
+  let slot = packed & 0x7fffffffu;
+  if (packed & 0x80000000u) == 0u {
+    gi_world_sdf_fine_table[slot] = ${GI_WORLD_SDF_PAGE_UNKNOWN}u;
+  } else {
+    gi_world_sdf_coarse_table[slot] = ${GI_WORLD_SDF_PAGE_UNKNOWN}u;
   }
 }
 `;

@@ -19,12 +19,8 @@ import {
   resolveScreenSpaceReflectionsSettings
 } from "../../.test-dist/render/reflections/ScreenSpaceReflectionsSettings.js";
 import { giScreenProbeOctSpatialShWgsl } from "../../.test-dist/shaders/gi/gi_screen_probe.js";
-import {
-  NATIVE_GI_OCT_BINDING,
-  NATIVE_GI_PROBE_GEOM_BINDING,
-  opaqueDeferredEnvGiWgsl
-} from "../../.test-dist/shaders/opaque_deferred_lighting.js";
-import { giRoughSpecularTraceWgsl } from "../../.test-dist/shaders/gi/gi_rough_specular.js";
+import { opaqueDeferredEnvGiWgsl } from "../../.test-dist/shaders/opaque_deferred_lighting.js";
+import { reflMirrorSdfTraceWgsl, reflTraceHizWgsl } from "../../.test-dist/shaders/sssr/sssr_intersect.js";
 
 const GI_DIFFUSE_BINDINGS_STUB = /* wgsl */ `
 @group(1) @binding(17) var native_gi_sh0: texture_2d<u32>;
@@ -131,8 +127,8 @@ test("Modular Lumen Step 1B: GI caps active SSSR maxRoughness to avoid redundant
   assert.equal(GLOBAL_ILLUMINATION_DEFAULTS.contactOcclusion, 0.75);
 });
 
-test("Modular Lumen Step 2 & 3: WGSL bindings stay within WebGPU core limits and wire oct specular cleanly", () => {
-  // Pass 3B (gi_screen_probe_oct_spatial_sh) adds binding 8 gi_out_oct -> 4 <= 4 storage textures.
+test("Wave 3 Modular Lumen + Unified Reflections: WGSL bindings stay within WebGPU core limits", () => {
+  // Pass 3B (gi_screen_probe_oct_spatial_sh) outputs binding 8 gi_out_oct -> 4 <= 4 storage textures.
   for (const octSize of [4, 8]) {
     const code = giScreenProbeOctSpatialShWgsl(octSize);
     assert.match(code, /@group\(0\) @binding\(8\) var gi_out_oct: texture_storage_2d<rgba16float, write>;/);
@@ -141,17 +137,28 @@ test("Modular Lumen Step 2 & 3: WGSL bindings stay within WebGPU core limits and
     assert.ok(storageTexs <= 4, `octSpatialSh(${octSize}) storage textures ${storageTexs} > 4`);
   }
 
-  // Pass 3 (gi_rough_spec_trace) adds WRC lookup -> 13 <= 16 storage buffers, 2 <= 4 storage textures.
-  const tracePhys = giRoughSpecularTraceWgsl(true);
-  const traceStorageBufs = (tracePhys.match(/var<storage\b/g) ?? []).length;
-  const traceStorageTexs = (tracePhys.match(/texture_storage_/g) ?? []).length;
-  assert.ok(traceStorageBufs <= 16, `roughSpecTrace storage buffers ${traceStorageBufs} > 16`);
-  assert.ok(traceStorageTexs <= 4, `roughSpecTrace storage textures ${traceStorageTexs} > 4`);
+  // Wave 3 Unified Reflections Trace consumes GI octFiltered inline for rough misses (r >= 0.15)
+  // and dispatches Mirror SDF Trace (r < 0.15) within WebGPU Core limits.
+  const reflTrace = reflTraceHizWgsl(true, true, false);
+  assert.match(reflTrace, /fn refl_sample_gi_oct\(/);
+  assert.match(reflTrace, /atmosphere_aerial_lookup_offset\(/);
+  assert.match(reflTrace, /fog_sample_froxel\(/);
+  assert.ok((reflTrace.match(/var<storage\b/g) ?? []).length <= 8, "reflTrace storage buffers <= 8");
+  assert.ok((reflTrace.match(/texture_storage_/g) ?? []).length <= 4, "reflTrace storage textures <= 4");
 
-  // Deferred Pass 2B adds binding 27 native_gi_oct + binding 28 native_gi_probe_geom -> 10 <= 16 sampled textures, 3 <= 8 storage buffers.
+  const mirrorPhys = reflMirrorSdfTraceWgsl(true, false);
+  assert.match(mirrorPhys, /gi_world_trace\(/);
+  assert.match(mirrorPhys, /gi_world_radiance\(/);
+  assert.ok((mirrorPhys.match(/var<storage\b/g) ?? []).length <= 16, "mirrorSdf storage buffers <= 16");
+  assert.ok((mirrorPhys.match(/texture_storage_/g) ?? []).length <= 4, "mirrorSdf storage textures <= 4");
+
+  // Deferred Pass 2B composites refl_resolved inline (Option A) with <= 16 sampled textures, <= 8 storage buffers.
   const envGi = opaqueDeferredEnvGiWgsl(
     {
       physicalSun: true,
+      sunShadows: true,
+      clouds: true,
+      bendSss: false,
       globalIllumination: true,
       localLights: true,
       localShadows: true,
@@ -162,12 +169,9 @@ test("Modular Lumen Step 2 & 3: WGSL bindings stay within WebGPU core limits and
     GI_DIFFUSE_BINDINGS_STUB,
     false
   );
-  assert.equal(NATIVE_GI_OCT_BINDING, 27);
-  assert.equal(NATIVE_GI_PROBE_GEOM_BINDING, 28);
-  assert.match(envGi, /@group\(1\) @binding\(27\) var native_gi_oct: texture_2d<f32>;/);
-  assert.match(envGi, /@group\(1\) @binding\(28\) var<storage, read> native_gi_probe_geom: array<DeferredGiProbeGeom>;/);
-  assert.match(envGi, /fn deferred_gi_eval_specular\(/);
-  assert.match(envGi, /let oct_blend = 1\.0 - smoothstep\(0\.40, 0\.68, roughness\);/);
+  assert.match(envGi, /var refl_resolved: texture_2d<f32>;/);
+  assert.match(envGi, /fn deferred_sample_reflection\(/);
+  assert.doesNotMatch(envGi, /deferred_gi_eval_specular/);
   const sampledTexs = (envGi.match(/var [a-zA-Z0-9_]+: texture_(2d|depth_2d|3d|cube|2d_array)/g) ?? []).length;
   const storageBufs = (envGi.match(/var<storage\b/g) ?? []).length;
   assert.ok(sampledTexs <= 16, `deferred env-gi sampled textures ${sampledTexs} > 16`);

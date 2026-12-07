@@ -3,7 +3,7 @@ import test from "node:test";
 import { GiChangeSources } from "../../.test-dist/render/gi/GiChangeSources.js";
 import { GiDynamicClassifier } from "../../.test-dist/render/gi/GiDynamicClassifier.js";
 import { GiLightGrid } from "../../.test-dist/render/gi/GiLightGrid.js";
-import { GiRoughSpecular } from "../../.test-dist/render/gi/GiRoughSpecular.js";
+import { PrevLitHistory } from "../../.test-dist/render/PrevLitHistory.js";
 import { giWorldSdfPageCoord, giWorldSdfScrollRequests } from "../../.test-dist/render/gi/GiWorldSdf.js";
 
 // Ensure WebGPU usage bitmask constants exist under Node CPU simulation.
@@ -217,79 +217,58 @@ test("CPU-GPU Sim 2 (G3 Blocker #1): center-out GiWorldSdf scroll composes camer
   }
 });
 
-test("CPU-GPU Sim 3 (G4a): GiRoughSpecular mock-GPU lifecycle, 4-pass indirect encode, and zero-leak retire", async () => {
+test("CPU-GPU Sim 3 (Wave 3): PrevLitHistory mock-GPU half-res lifecycle, abort rollback, and zero-leak destroy", async () => {
   const gpu = createMockGpu();
-  const rs = await GiRoughSpecular.create(gpu.device, gpu.accounting);
-  // Wait for async pipeline compilation microtasks
+  const prevLit = new PrevLitHistory(gpu.device, gpu.accounting);
   await new Promise((r) => setTimeout(r, 10));
 
-  assert.equal(rs.ready, true);
-  assert.ok(rs.byteLength > 700_000 && rs.byteLength < 900_000, `bounded scratch ~0.75 MiB, got ${rs.byteLength}`);
-  assert.equal(gpu.activeHandles, 6);
+  const dummyBuf = gpu.device.createBuffer({ label: "exp", size: 4, usage: GPUBufferUsage.STORAGE });
+  const dummyTex = gpu.device.createTexture({ label: "hdr", size: [1920, 1080] });
+  dummyTex.width = 1920;
+  dummyTex.height = 1080;
 
-  const dummyBuf = gpu.device.createBuffer({ label: "dummy", size: 64, usage: GPUBufferUsage.STORAGE });
-  const dummyTex = gpu.device.createTexture({ label: "tex", size: [64, 64] });
-  const enc = gpu.device.createCommandEncoder();
+  let abortCb = null;
+  let submitCb = null;
+  let dispatchCount = 0;
+  const mockCommand = {
+    beginComputePass() {
+      return {
+        setPipeline() {},
+        setBindGroup() {},
+        dispatchWorkgroups() { dispatchCount++; },
+        end() {},
+      };
+    },
+    observeSubmission(obs) {
+      abortCb = obs.aborted;
+      submitCb = obs.submitted;
+    },
+  };
 
-  rs.encode(enc, {
-    fullWidth: 1920,
-    fullHeight: 1080,
-    workWidth: 960,
-    workHeight: 540,
-    lobe: 0,
-    frameIndex: 42,
-    profile: "performance",
-    invViewProjection: new Float32Array(16),
-    invView: new Float32Array(16),
-    rawTexture: dummyTex,
-    rayLengthTexture: dummyTex,
-    workSurface: dummyBuf,
-    currentExposure: dummyBuf,
-    probeSh0: dummyTex,
-    probeSh1: dummyTex,
-    probeMeta: dummyTex,
-    worldSdf: {
-      ready: true,
-      tracingResources: {
-        fineTable: dummyBuf,
-        coarseTable: dummyBuf,
-        fineAtlas: dummyTex,
-        coarseAtlas: dummyTex,
-        window: dummyBuf,
-      },
-    },
-    surfaceCache: {
-      ready: true,
-      lookupResources: {
-        keys: dummyBuf,
-        life: dummyBuf,
-        geometry: dummyBuf,
-        material: dummyBuf,
-        indirect: dummyBuf,
-        sun: dummyBuf,
-        worldUniform: dummyBuf,
-        local: dummyBuf,
-        counters: dummyBuf,
-      },
-    },
-    physical: null,
-    authoredEnvironment: null,
+  assert.equal(prevLit.snapshot(1, false, 1920, 1080).valid, false);
+  assert.equal(gpu.activeHandles, 2, "half-res rgba16float + r32float tracked");
+
+  prevLit.encodeCapture(mockCommand, {
+    viewFrameIndex: 1,
+    viewProjection: new Float32Array(16),
+    source: { litColor: dummyTex, depth: dummyTex, instanceId: dummyTex, preExposure: dummyBuf },
   });
+  assert.equal(dispatchCount, 1);
+  assert.equal(prevLit.snapshot(2, false).valid, true);
+  abortCb();
+  assert.equal(prevLit.snapshot(2, false).valid, false, "aborted submit must roll back captured frame");
 
-  assert.equal(rs.dispatches, 1);
-  assert.equal(gpu.clears.length, 1);
-  assert.equal(gpu.dispatches.length, 2, "classify + prepare direct dispatches");
-  assert.equal(gpu.dispatches[0].entryPoint, "gi_rough_spec_classify");
-  assert.equal(gpu.dispatches[1].entryPoint, "gi_rough_spec_prepare");
-  assert.equal(gpu.indirectDispatches.length, 2, "trace + apply_sh indirect dispatches");
-  assert.equal(gpu.indirectDispatches[0].entryPoint, "gi_rough_spec_trace");
-  assert.equal(gpu.indirectDispatches[0].offset, 0);
-  assert.equal(gpu.indirectDispatches[1].entryPoint, "gi_rough_spec_apply_sh");
-  assert.equal(gpu.indirectDispatches[1].offset, 16);
+  prevLit.encodeCapture(mockCommand, {
+    viewFrameIndex: 2,
+    viewProjection: new Float32Array(16),
+    source: { litColor: dummyTex, depth: dummyTex, instanceId: dummyTex, preExposure: dummyBuf },
+  });
+  submitCb(Promise.resolve());
+  assert.equal(prevLit.snapshot(3, false).valid, true);
 
-  await rs.retire();
-  assert.equal(rs.ready, false);
-  assert.equal(gpu.activeHandles, 0, "all GiRoughSpecular ResourceAccounting handles must be released");
+  prevLit.destroy();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(gpu.activeHandles, 0, "all PrevLitHistory ResourceAccounting handles must be released");
 });
 
 test("CPU-GPU Sim 4 (G3b): GiLightGrid mock-GPU sync, finite move diff, and zero-leak destroy", () => {

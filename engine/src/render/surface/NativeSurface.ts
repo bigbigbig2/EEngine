@@ -6,7 +6,7 @@ import {
 } from "../environment/PhysicalEnvironmentState.js";
 import { VSM_PROJECTION_CONSTANT_BYTES } from "../../gpu/GpuVsmProjectionAbi.js";
 import { createNativeTextureView } from "../../gpu/GPUTextureDescriptors.js";
-import { sssrReceiverStride, type SssrLobeCount } from "../reflections/SssrAbi.js";
+import type { SssrResolvedProduct } from "../reflections/SssrRuntime.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import type { ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import type { GraphicsContext } from "../../gpu/GraphicsContext.js";
@@ -35,8 +35,6 @@ import { NativeExecutionBins, type NativeMicroDispatchArgs } from "./NativeExecu
 import { NativeExecutionTiles, type NativeExecutionTileFrame } from "./NativeExecutionTiles.js";
 import { OpaqueDeferredLightingPass } from "../lighting/OpaqueDeferredLightingPass.js";
 import {
-  NATIVE_GI_OCT_BINDING,
-  NATIVE_GI_PROBE_GEOM_BINDING,
   OPAQUE_DEFERRED_EXT_STRIDE_BYTES,
   OPAQUE_DEFERRED_FAST_STRIDE_BYTES,
   OPAQUE_DEFERRED_LOCAL_DIRECT_BYTES,
@@ -58,7 +56,6 @@ import {
   NATIVE_LTC_LUT_SAMPLER_BINDING
 } from "../../shaders/ltc_ggx.js";
 import { NATIVE_LOCAL_VSM_SAMPLER_BINDING } from "../../shaders/vsm/vsm_local_sampling.js";
-import { GI_SCREEN_PROBE_GEOMETRY_BYTES } from "../../shaders/gi/gi_screen_probe.js";
 import type { GlobalWindBindings } from "../foliage/GlobalWindField.js";
 import type {
   OpaqueDeferredLightingDescriptorProfile
@@ -84,11 +81,6 @@ export interface NativeSurfaceRoute {
 export interface NativeSurfaceFrame {
   readonly diagnostic?: { readonly mode: number; readonly source: number; readonly borders: boolean };
   readonly virtualFeedback?: GPUBuffer;
-  readonly reflections?: {
-    readonly receivers: GPUBuffer;
-    readonly maxAlpha: number;
-    readonly lobeCount: SssrLobeCount;
-  };
   readonly width: number;
   readonly height: number;
   readonly generation: number;
@@ -163,9 +155,7 @@ export interface NativeSurfaceDeferredResolveInput {
   readonly hasActiveLocalLightWork?: boolean;
   readonly hasActiveLocalShadows?: boolean;
   readonly hasActiveLocalContactShadows?: boolean;
-  readonly reflectionReceivers?: GPUBuffer;
-  readonly reflectionLobeCount?: SssrLobeCount;
-  readonly reflectionMaxAlpha?: number;
+  readonly reflectionResolved?: SssrResolvedProduct;
 }
 
 export interface NativeSurfaceGraphProducts {
@@ -189,6 +179,7 @@ export interface DeferredGbufSet {
   readonly rt1: GPUTexture;
   readonly rt2: GPUTexture;
   readonly rt3: GPUTexture | null;
+  readonly rt3Texture: GPUTexture;
   readonly rt0View: GPUTextureView;
   readonly rt1View: GPUTextureView;
   readonly rt2View: GPUTextureView;
@@ -220,9 +211,6 @@ interface ExtentState {
   readonly identity: readonly unknown[];
   readonly background: GPUTexture | undefined;
   readonly reactive: GPUTexture | undefined;
-  readonly reflectionReceivers?: GPUBuffer;
-  readonly reflectionBytes: number;
-  readonly reflectionLobeCount?: SssrLobeCount;
   /** When false, skip allocating the 16 B/px RT3 extended attachment (bind 1x1 dummy). Defaults to true. */
   readonly hasDeferredExtended?: boolean;
   readonly wind?: GlobalWindBindings;
@@ -261,7 +249,6 @@ export class NativeSurface {
   deferredLighting: OpaqueDeferredLightingPass;
   private gbufferEncoded = false;
   private currentFrameIndex = -1;
-  private currentReflectionMaxAlpha = 0;
   private currentHasActiveSunShadows = false;
   private currentDepthPyramid: GPUTexture | undefined;
   private currentBendSssMask: GPUTexture | undefined;
@@ -342,15 +329,17 @@ export class NativeSurface {
     if (rt3 !== null) {
       this.track(rt3, "texture", width * height * OPAQUE_DEFERRED_EXT_STRIDE_BYTES);
     }
+    const rt3View = rt3 !== null ? createNativeTextureView(rt3) : this.obtainDummyDeferredRt3View();
     return {
       rt0,
       rt1,
       rt2,
       rt3,
+      rt3Texture: rt3 ?? this.dummyDeferredRt3!,
       rt0View: createNativeTextureView(rt0),
       rt1View: createNativeTextureView(rt1),
       rt2View: createNativeTextureView(rt2),
-      rt3View: rt3 !== null ? createNativeTextureView(rt3) : this.obtainDummyDeferredRt3View()
+      rt3View
     };
   }
   private releaseDeferredGbufSet(gbuf: DeferredGbufSet): void {
@@ -537,9 +526,6 @@ export class NativeSurface {
   private neutralCanopyVolume: GPUBindGroupEntry | null = null;
   private neutralLocalContactTexture: GPUTexture | null = null;
   private neutralLocalContactEntry: GPUBindGroupEntry | null = null;
-  private neutralGiOctTexture: GPUTexture | null = null;
-  private neutralGiProbeGeomBuffer: GPUBuffer | null = null;
-  private neutralGiOctEntries: readonly GPUBindGroupEntry[] | null = null;
   private ltcGgxLutBuffer: GPUBuffer | null = null;
   private ltcGgxLutEntry: GPUBindGroupEntry | null = null;
   private ltcGgxLutTexture: GPUTexture | null = null;
@@ -564,7 +550,6 @@ export class NativeSurface {
   private readonly settingsWords = new Uint32Array(this.settingsData);
   private readonly settingsFloats = new Float32Array(this.settingsData);
   private readonly shadingViewWords = new Uint32Array(4);
-  private readonly routeMaxAlpha = new Float32Array(1);
   private readonly routeZeroOffset = new Uint32Array(2);
 
   constructor(
@@ -734,36 +719,6 @@ export class NativeSurface {
       resource: tex.createView({ dimension: "2d-array", baseArrayLayer: 0, arrayLayerCount: 1 })
     };
     return this.neutralLocalContactEntry;
-  }
-
-  /** Neutral 1x1 rgba16float + 32 B zero probe geometry for deferred Group 1 bindings 27/28. */
-  get neutralGiOctSpecularEntries(): readonly GPUBindGroupEntry[] {
-    if (this.destroyed) {
-      throw new Error("NativeSurface cannot allocate provider defaults after teardown");
-    }
-    if (this.neutralGiOctEntries !== null) {
-      return this.neutralGiOctEntries;
-    }
-    const octTex = this.device.createTexture({
-      label: "NativeSurface/neutral GI oct filtered",
-      size: [1, 1],
-      format: "rgba16float",
-      usage: GPUTextureUsage.TEXTURE_BINDING
-    });
-    const geomBuf = this.device.createBuffer({
-      label: "NativeSurface/neutral GI probe geometry",
-      size: GI_SCREEN_PROBE_GEOMETRY_BYTES,
-      usage: GPUBufferUsage.STORAGE
-    });
-    this.track(octTex, "texture", 8);
-    this.track(geomBuf, "buffer", geomBuf.size);
-    this.neutralGiOctTexture = octTex;
-    this.neutralGiProbeGeomBuffer = geomBuf;
-    this.neutralGiOctEntries = [
-      { binding: NATIVE_GI_OCT_BINDING, resource: createNativeTextureView(octTex) },
-      { binding: NATIVE_GI_PROBE_GEOM_BINDING, resource: { buffer: geomBuf } }
-    ];
-    return this.neutralGiOctEntries;
   }
 
   /** Immutable 16 KiB pre-inverted `rgba16float` LTC GGX uniform LUT for fused/forward 16-texture-capped paths (binding 29). */
@@ -1024,17 +979,6 @@ export class NativeSurface {
         lightingEntries: [...frame.lightingEntries, this.neutralLocalContactShadowEntry]
       };
     }
-    if (!hasSource(NATIVE_GI_OCT_BINDING) || !hasSource(NATIVE_GI_PROBE_GEOM_BINDING)) {
-      const additions = this.neutralGiOctSpecularEntries.filter(
-        (entry) => !frame.lightingEntries.some((existing) => existing.binding === entry.binding)
-      );
-      if (additions.length > 0) {
-        frame = {
-          ...frame,
-          lightingEntries: [...frame.lightingEntries, ...additions]
-        };
-      }
-    }
     if (!hasSource(NATIVE_LTC_LUT_BINDING)) {
       frame = {
         ...frame,
@@ -1120,7 +1064,6 @@ export class NativeSurface {
         frame.width,
         frame.height,
         frame.output,
-        frame.reflections?.receivers,
         frame.publication,
         frame.visibility,
         frame.depth,
@@ -1182,7 +1125,6 @@ export class NativeSurface {
           state.deferredGbuf === undefined
       );
       words[3] = Number(frame.temporalActive ?? false);
-      this.currentReflectionMaxAlpha = frame.reflections?.maxAlpha ?? 0;
       this.currentHasActiveSunShadows = frame.hasActiveSunShadows ?? true;
       this.currentDepthPyramid = frame.depthPyramid;
       this.currentBendSssMask = frame.bendSssMask;
@@ -1217,10 +1159,6 @@ export class NativeSurface {
       this.currentFrameIndex = frame.frameIndex;
       this.device.queue.writeBuffer(state.shadingView, 0, this.shadingViewWords);
       state.routes.forEach((route, index) => {
-        if (frame.reflections) {
-          this.routeMaxAlpha[0] = frame.reflections.maxAlpha;
-          this.device.queue.writeBuffer(route.constants, 12, this.routeMaxAlpha);
-        }
         this.device.queue.writeBuffer(route.constants, 4, this.routeZeroOffset);
         const values = frame.routes[index]!.frameInputs;
         this.device.queue.writeBuffer(route.inputs, 0, values);
@@ -1371,20 +1309,6 @@ export class NativeSurface {
 
   /** Verify the compiled physical profile before allocating an extent candidate. */
   private validateProfiles(frame: NativeSurfaceFrame): void {
-    if (
-      frame.reflections &&
-      (!Number.isFinite(frame.reflections.maxAlpha) ||
-        frame.reflections.maxAlpha <= 0 ||
-        frame.reflections.maxAlpha > 1 ||
-        frame.reflections.receivers.size <
-          frame.width * frame.height * sssrReceiverStride(frame.reflections.lobeCount) ||
-        frame.width * frame.height * sssrReceiverStride(frame.reflections.lobeCount) >
-          this.device.limits.maxStorageBufferBindingSize ||
-        (frame.reflections.receivers.usage & (GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST)) !==
-          (GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST))
-    ) {
-      throw new RangeError("Native reflection receiver requires the complete writable viewport");
-    }
     const compact = frame.publication.bins.length > 1;
     const settingsBytes = NATIVE_SURFACE_SETTINGS_BYTES;
     if (
@@ -1427,7 +1351,6 @@ export class NativeSurface {
           : [7]),
         ...(this.reactive && !isDeferred ? [8] : []),
         ...bankBindings,
-        ...(!isDeferred && frame.reflections ? [15] : []),
         ...(usesColdInstances ? [16] : [])
       ];
       const usesVt = frame.publication.entries.some(
@@ -1460,7 +1383,6 @@ export class NativeSurface {
       for (const [group, bindings, type] of [
         [geometry, [0], "uniform"],
         [geometry, [1, 2, 4, ...bankBindings, ...(usesColdInstances ? [16] : [])], "read-only-storage"],
-        [geometry, !isDeferred && frame.reflections ? [15] : [], "storage"],
         [material, [0, ...(compact ? [2] : [])], "read-only-storage"],
         [material, usesVt ? [1] : [], "storage"],
         [material, [3, 4, ...(usesWind ? [5] : [])], "uniform"]
@@ -1741,15 +1663,6 @@ export class NativeSurface {
       if (frame.geometry.sourceInstances !== undefined) {
         geometryEntries.push({ binding: 16, resource: { buffer: frame.geometry.sourceInstances } });
       }
-      if (frame.reflections) {
-        geometryEntries.push({
-          binding: 15,
-          resource: {
-            buffer: frame.reflections.receivers,
-            size: frame.width * frame.height * sssrReceiverStride(frame.reflections.lobeCount)
-          }
-        });
-      }
       const lightingEntries = [
         ...frame.lightingEntries.filter((entry) => entry.binding !== 4),
         { binding: 4, resource: { buffer: shadingView } }
@@ -1862,11 +1775,6 @@ export class NativeSurface {
         routes,
         identity,
         background: frame.background,
-        reflectionReceivers: frame.reflections?.receivers,
-        reflectionBytes: frame.reflections
-          ? frame.width * frame.height * sssrReceiverStride(frame.reflections.lobeCount)
-          : 0,
-        reflectionLobeCount: frame.reflections?.lobeCount,
         reactive: frame.reactive,
         wind: frame.wind ?? this.graphics?.globalWind.bindings
       };
@@ -1902,11 +1810,6 @@ export class NativeSurface {
     }
     const state = this.preparedState;
     this.tiles.assertEncoded();
-    if (state.reflectionReceivers && state.deferredGbuf === undefined) {
-      // Production deferred Pass 2B writes fresh flags for every pixel (valid and sky/non-deferred),
-      // eliminating the full-buffer clearBuffer. Keep the full clear only for fused/diagnostic paths.
-      encoder.clearBuffer(state.reflectionReceivers, 0, state.reflectionBytes);
-    }
     if (state.deferredGbuf !== undefined) {
       // Pass 1 stamps a 7-bit frame tag into RT2.y[25..31] (bit 24 is ReceivesShadow);
       // hardware-clear 8 B/px RT2 only on fresh allocation, reset, or 128-frame epoch wraparound (99.2% skipped).
@@ -2042,11 +1945,6 @@ export class NativeSurface {
         if (!has(NATIVE_LOCAL_CONTACT_SHADOW_BINDING)) {
           merged.push(this.neutralLocalContactShadowEntry);
         }
-        if (!has(NATIVE_GI_OCT_BINDING) || !has(NATIVE_GI_PROBE_GEOM_BINDING)) {
-          for (const entry of this.neutralGiOctSpecularEntries) {
-            if (!has(entry.binding)) merged.push(entry);
-          }
-        }
         if (!has(NATIVE_LTC_LUT_BINDING)) {
           merged.push(this.ltcGgxLutBindingEntry);
         }
@@ -2075,9 +1973,7 @@ export class NativeSurface {
         hasActiveLocalShadows: resolve?.hasActiveLocalShadows ?? this.currentHasActiveLocalShadows,
         hasActiveLocalContactShadows:
           resolve?.hasActiveLocalContactShadows ?? this.currentHasActiveLocalContactShadows,
-        reflectionReceivers: resolve?.reflectionReceivers ?? state.reflectionReceivers,
-        reflectionLobeCount: resolve?.reflectionLobeCount ?? state.reflectionLobeCount,
-        reflectionMaxAlpha: resolve?.reflectionMaxAlpha ?? this.currentReflectionMaxAlpha
+        reflectionResolved: resolve?.reflectionResolved
       });
     }
     this.encoded = true;
@@ -2342,15 +2238,6 @@ export class NativeSurface {
         this.neutralLocalContactTexture = null;
       }
       this.neutralLocalContactEntry = null;
-      if (this.neutralGiOctTexture !== null) {
-        this.releaseResource(this.neutralGiOctTexture);
-        this.neutralGiOctTexture = null;
-      }
-      if (this.neutralGiProbeGeomBuffer !== null) {
-        this.releaseResource(this.neutralGiProbeGeomBuffer);
-        this.neutralGiProbeGeomBuffer = null;
-      }
-      this.neutralGiOctEntries = null;
       if (this.ltcGgxLutBuffer !== null) {
         this.releaseResource(this.ltcGgxLutBuffer);
         this.ltcGgxLutBuffer = null;

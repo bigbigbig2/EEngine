@@ -1,44 +1,102 @@
 import { FOG_TYPES_AND_SAMPLING_WGSL } from "../fog.js";
 import { ATMOSPHERE_RUNTIME_WGSL } from "../atmosphere/runtime.js";
-import { SSSR_COMMON_WGSL, SSSR_VNDF_WGSL } from "./sssr_common.js";
-import { NATIVE_ENVIRONMENT_SAMPLE_WGSL } from "../native/native_environment_sample.js";
+import {
+  OPAQUE_DEFERRED_FLAG_COAT,
+} from "../deferred_surface_read.js";
+import {
+  SSSR_INDIRECT_LAYOUT_WGSL,
+  SSSR_MIRROR_ITEM_WGSL,
+} from "../../render/reflections/SssrAbi.js";
+import { SSSR_COLOR_WGSL, SSSR_FRAME_WGSL, SSSR_MATH_WGSL, SSSR_VNDF_WGSL } from "./sssr_common.js";
+import { GI_WORLD_TRACE_KIND, GI_WORLD_TRACE_WGSL } from "../gi/gi_world_trace.js";
+import { GI_SURFACE_CACHE_LOOKUP_WGSL } from "../gi/gi_surface_cache.js";
+import { giWorldEnvironmentWgsl } from "../gi/gi_world_environment.js";
 
 export { SSSR_VNDF_WGSL };
 
-export function sssrIntersectWgsl(air = false, fog = false): string {
-  return /* wgsl */ `
-${SSSR_COMMON_WGSL}
-${NATIVE_ENVIRONMENT_SAMPLE_WGSL}
+/**
+ * Pass Scope 1A (`Refl/Trace`): Unified Single-Lobe Half-Res Work-Prepare + 48-Step HiZ March +
+ * Shared `prev_lit_hdr_half` Reprojection + 1-Tap Aerial/Froxel LUT + Inline GI `octFiltered` (r >= 0.15) +
+ * 4x2 Subtile Mirror-Miss Queue Emission (r < 0.15).
+ *
+ * Reads Wave 2 Split Unified MRT (`RT1/RT2/RT3`) directly — zero `reflection_receivers`, zero `SSSR/noise` pass.
+ */
+export function reflTraceHizWgsl(
+  air = false,
+  fog = false,
+  requireTier1Directive = false
+): string {
+  const tier1 = requireTier1Directive ? "requires texture_formats_tier1;\n" : "";
+  return /* wgsl */ `${tier1}
+${SSSR_FRAME_WGSL}
+${SSSR_MATH_WGSL}
+${SSSR_MIRROR_ITEM_WGSL}
 ${SSSR_VNDF_WGSL}
 ${air ? ATMOSPHERE_RUNTIME_WGSL : ""}
-${
-  fog && air
-    ? `${FOG_TYPES_AND_SAMPLING_WGSL}
-@group(1) @binding(13) var<uniform> fog_params: FogParameters;
-@group(1) @binding(14) var fog_sky_irradiance: texture_2d<f32>;`
-    : ""
+${fog && air ? FOG_TYPES_AND_SAMPLING_WGSL : ""}
+
+struct ReflGiProbeGeom {
+  positionDepth: vec4f,
+  normalValid: vec4f,
 }
-@group(1) @binding(0) var<storage, read> rays: array<vec2u>;
-@group(1) @binding(1) var<storage, read> counts: array<u32>;
-@group(1) @binding(2) var blue_noise: texture_2d<f32>;
-@group(1) @binding(3) var opaque_radiance: texture_2d<f32>;
-@group(1) @binding(4) var environment: texture_2d<f32>;
-@group(1) @binding(5) var raw: texture_storage_2d<rgba16float, write>;
-@group(1) @binding(6) var ray_length: texture_storage_2d<r32float, write>;
-@group(1) @binding(7) var<storage, read_write> debug_values: array<f32>;
-@group(1) @binding(20) var environment_sampler: sampler;
+
+@group(0) @binding(0) var<uniform> frame: SssrFrame;
+@group(0) @binding(1) var gbuf_rt1: texture_2d<f32>;
+@group(0) @binding(2) var gbuf_rt2: texture_2d<u32>;
+@group(0) @binding(3) var gbuf_rt3: texture_2d<u32>;
+@group(0) @binding(4) var final_depth: texture_depth_2d;
+@group(0) @binding(5) var depth_hierarchy: texture_2d<f32>;
+@group(0) @binding(6) var work_identity: texture_2d<u32>;
+@group(0) @binding(7) var<storage, read> current_exposure: array<f32>;
+
+@group(1) @binding(0) var<storage, read_write> work_surface_out: array<SssrWorkSurface>;
+@group(1) @binding(1) var<storage, read_write> active_tiles_out: array<u32>;
+@group(1) @binding(2) var<storage, read_write> mirror_queue_out: array<SssrMirrorItem>;
+@group(1) @binding(3) var<storage, read_write> counts: array<atomic<u32>>;
+@group(1) @binding(4) var<storage, read> noise_tables: array<u32>;
+@group(1) @binding(5) var prev_lit_hdr: texture_2d<f32>;
+@group(1) @binding(6) var prev_lit_depth: texture_2d<f32>;
+@group(1) @binding(7) var raw_out: texture_storage_2d<rgba16float, write>;
+@group(1) @binding(8) var ray_length_out: texture_storage_2d<r16float, write>;
+@group(1) @binding(9) var history_rad_clear: texture_storage_2d<rgba16float, write>;
+@group(1) @binding(10) var history_stat_clear: texture_storage_2d<rgba16float, write>;
+@group(1) @binding(11) var<storage, read_write> debug_values: array<f32>;
+
+@group(2) @binding(0) var gi_oct_filtered: texture_2d<f32>;
+@group(2) @binding(1) var<storage, read> gi_probe_geom: array<ReflGiProbeGeom>;
+@group(2) @binding(2) var linear_sampler: sampler;
 ${
   air
     ? `
-@group(1) @binding(8) var<uniform> atmosphere: PhysicalEnvironmentParameters;
-@group(1) @binding(9) var air_transmittance: texture_2d<f32>;
-@group(1) @binding(10) var air_scattering: texture_2d<f32>;
-@group(1) @binding(11) var air_higher: texture_2d<f32>;
-@group(1) @binding(12) var air_sampler: sampler;
+@group(2) @binding(3) var<uniform> atmosphere: PhysicalEnvironmentParameters;
+@group(2) @binding(4) var air_transmittance: texture_2d<f32>;
+@group(2) @binding(5) var air_aerial_lut: texture_3d<f32>;
+@group(2) @binding(6) var air_sampler: sampler;
+`
+    : ""
+}
+${
+  fog && air
+    ? `
+@group(2) @binding(7) var<uniform> fog_params: FogParameters;
+@group(2) @binding(8) var fog_froxel_lut: texture_3d<f32>;
 `
     : ""
 }
 
+var<workgroup> wg_tile_active: atomic<u32>;
+var<workgroup> wg_mirror_mask: array<atomic<u32>, 8>;
+var<workgroup> wg_mirror_rep: array<atomic<u32>, 8>;
+
+struct SssrCandidate {
+  normal: vec3f,
+  alpha: f32,
+  lobe: u32,
+  motion_valid: bool,
+  eligible: bool,
+  identity: u32,
+  z: f32,
+}
 
 struct SssrHit {
   position: vec3f,
@@ -46,8 +104,79 @@ struct SssrHit {
   endpoint_valid: u32,
 }
 
-// Same half-box progression as the source, with actual NPOT mip dimensions.
-// Occupancy cutoff is the declared source option zero: no divergent wave ops.
+// AMD MIT: prepare_blue_noise_texture.h::SampleRandomNumber/Vector2D (inline, 0 texture pass).
+fn sssr_blue_noise(pixel: vec2u, phase: u32) -> vec2f {
+  let p = pixel & vec2u(127u);
+  let index = (p.x + p.y * 128u) * 8u;
+  let rotation = f32(phase & 255u) * 1.61803398875;
+  let a = (f32(noise_tables[0] ^ noise_tables[65536u + index]) + 0.5) * (1.0 / 256.0);
+  let b = (f32(noise_tables[1] ^ noise_tables[65537u + index]) + 0.5) * (1.0 / 256.0);
+  return fract(vec2f(a, b) + rotation);
+}
+
+fn sssr_read_mrt_candidate(pixel: vec2u) -> SssrCandidate {
+  var c: SssrCandidate;
+  let z = textureLoad(final_depth, vec2i(pixel), 0);
+  if (!(z > 0.0 && z <= 1.0)) {
+    return c;
+  }
+  let id = textureLoad(work_identity, vec2i(pixel), 0).x;
+  if (id >= 0xfffffffdu) {
+    return c;
+  }
+  let rt2 = textureLoad(gbuf_rt2, vec2i(pixel), 0).xy;
+  if (!deferred_is_valid_pixel(rt2.y, frame.dimensions.w)) {
+    return c;
+  }
+  let max_alpha = frame.settings.x;
+  let motion_valid = (rt2.y & 8u) != 0u;
+  let allow_coat = frame.physical.y > 0.5;
+  // Clearcoat priority: if coatFactor > 0.02 and coatAlpha < max_alpha, select coat lobe (lobe = 1).
+  if (allow_coat && (rt2.y & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u) {
+    let rt3 = textureLoad(gbuf_rt3, vec2i(pixel), 0);
+    let ext_w = unpack4x8unorm(rt3.w);
+    if (ext_w.x > 0.02) {
+      let coat_r = max(ext_w.y, 0.04);
+      let coat_alpha = coat_r * coat_r;
+      if (coat_alpha < max_alpha) {
+        c.normal = deferred_oct_decode(unpack2x16snorm(rt3.y));
+        c.alpha = coat_alpha;
+        c.lobe = 1u;
+        c.motion_valid = motion_valid;
+        c.eligible = true;
+        c.identity = id;
+        c.z = z;
+        return c;
+      }
+    }
+  }
+  // Base fallback: roughness from RT1.a, mapped normal from RT2.x.
+  let base_r = max(textureLoad(gbuf_rt1, vec2i(pixel), 0).a, 0.04);
+  let base_alpha = base_r * base_r;
+  if (base_alpha < max_alpha) {
+    c.normal = deferred_oct_decode(unpack2x16snorm(rt2.x));
+    c.alpha = base_alpha;
+    c.lobe = 0u;
+    c.motion_valid = motion_valid;
+    c.eligible = true;
+    c.identity = id;
+    c.z = z;
+  }
+  return c;
+}
+
+fn sssr_depth_extent(mip: i32) -> vec2u {
+  return max(vec2u(1u), frame.dimensions.xy >> vec2u(u32(mip)));
+}
+
+fn sssr_depth_at_mip(pixel: vec2i, mip: i32) -> f32 {
+  if (mip == 0) {
+    return textureLoad(final_depth, pixel, 0);
+  }
+  return textureLoad(depth_hierarchy, pixel, mip - 1).y;
+}
+
+// AMD MIT: ffx_sssr_intersect.h::FFX_SSSR_HierarchicalRaymarch (48-step cap).
 fn sssr_march(origin: vec3f, direction: vec3f) -> SssrHit {
   var position = origin;
   if (!sssr_finite3(direction) || all(direction.xy == vec2f(0.0))) {
@@ -68,7 +197,8 @@ fn sssr_march(origin: vec3f, direction: vec3f) -> SssrHit {
   var distance = min(initial_t.x, initial_t.y);
   position = origin + distance * direction;
   var mip = 0;
-  for (var iteration = 0u; iteration < frame.capacity.z; iteration++) {
+  let max_steps = frame.capacity.z;
+  for (var iteration = 0u; iteration < max_steps; iteration++) {
     if (!sssr_finite3(position) || !sssr_inside(position.xy) || position.z < 0.0 || position.z > 1.0) {
       return SssrHit(position, 0u, select(0u, 1u, sssr_finite3(position)));
     }
@@ -105,6 +235,7 @@ fn sssr_march(origin: vec3f, direction: vec3f) -> SssrHit {
   return SssrHit(position, 0u, select(0u, 1u, sssr_finite3(position)));
 }
 
+// Validate HiZ hit directly against Split MRT RT2 (accepts unlit Pass 1 emitters where z > 0 & RT2 invalid).
 fn sssr_validate(hit: SssrHit, origin_uv: vec2f, world_direction: vec3f) -> f32 {
   if (hit.valid == 0u || !sssr_finite3(hit.position) || !sssr_inside(hit.position.xy) || hit.position.z < 0.0 || hit.position.z > 1.0) {
     return 0.0;
@@ -113,18 +244,17 @@ fn sssr_validate(hit: SssrHit, origin_uv: vec2f, world_direction: vec3f) -> f32 
   if (all(delta < 2.0 / vec2f(frame.dimensions.xy))) {
     return 0.0;
   }
-  let pixel = vec2u(hit.position.xy * vec2f(frame.dimensions.xy));
-  let hit_index = sssr_index(pixel);
-  if ((sssr_receiver_flags(hit_index) & 1u) == 0u) {
+  let pixel = vec2i(sssr_clamp(vec2i(hit.position.xy * vec2f(frame.dimensions.xy))));
+  let z = textureLoad(final_depth, pixel, 0);
+  if (!(z > 0.0 && z <= 1.0)) {
     return 0.0;
   }
-  let hit_base = sssr_receiver_guide(hit_index, 0u);
-  if (dot(sssr_normalize(hit_base.xyz), world_direction) > 0.0) {
-    return 0.0;
-  }
-  let z = sssr_depth(vec2i(pixel));
-  if (z == 0.0) {
-    return 0.0;
+  let rt2 = textureLoad(gbuf_rt2, pixel, 0).xy;
+  if (deferred_is_valid_pixel(rt2.y, frame.dimensions.w)) {
+    let hit_normal = deferred_oct_decode(unpack2x16snorm(rt2.x));
+    if (dot(hit_normal, world_direction) > 0.0) {
+      return 0.0;
+    }
   }
   let surface = sssr_unproject(vec3f(hit.position.xy, z), frame.inv_projection);
   let ray_hit = sssr_unproject(hit.position, frame.inv_projection);
@@ -136,7 +266,6 @@ fn sssr_validate(hit: SssrHit, origin_uv: vec2f, world_direction: vec3f) -> f32 
   return border.x * border.y * confidence * confidence;
 }
 
-// Confidence authorizes screen radiance, not endpoint/parallax history.
 fn sssr_endpoint_length(hit: SssrHit, view_origin: vec3f) -> f32 {
   if (hit.endpoint_valid == 0u || !sssr_finite3(hit.position)) {
     return -1.0;
@@ -152,113 +281,440 @@ fn sssr_endpoint_length(hit: SssrHit, view_origin: vec3f) -> f32 {
   if (!(distance >= 0.0) || !(distance <= 3.402823466e38)) {
     return -1.0;
   }
-  return distance;
+  return min(distance, 65000.0);
 }
 
-fn sssr_store_ray(pixel: vec2u, radiance: vec3f, distance: f32, confidence: f32) {
-  if (any(pixel >= frame.work.xy)) {
-    return;
-  }
-  textureStore(raw, vec2i(pixel), vec4f(clamp(sssr_to2020(radiance), vec3f(-65504.0), vec3f(65504.0)), confidence));
-  textureStore(ray_length, vec2i(pixel), vec4f(distance));
-  if (frame.state.w == 1u && frame.capacity.w == frame.dimensions.w) {
-    debug_values[sssr_work_index(pixel)] = confidence;
-  }
-  if (frame.state.w == 5u && frame.capacity.w == frame.dimensions.w) {
-    debug_values[sssr_work_index(pixel)] = distance;
-  }
+fn refl_gi_probe_basis(n: vec3f) -> mat3x3f {
+  let s = select(-1.0, 1.0, n.z >= 0.0);
+  let a = -1.0 / (s + n.z);
+  let b = n.x * n.y * a;
+  let t = vec3f(1.0 + s * n.x * n.x * a, s * b, -s * n.x);
+  let bit = vec3f(b, s + n.y * n.y * a, -n.y);
+  return mat3x3f(t, bit, n);
 }
 
-@compute @workgroup_size(64)
-fn main(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: vec3u,
-        @builtin(local_invocation_index) lane: u32) {
-  let group_index = group.y * groups.x + group.x;
-  let ray_groups = counts[0] / 64u + select(0u, 1u, counts[0] % 64u != 0u);
-  if (group_index >= ray_groups) {
-    return;
+fn refl_gi_hemi_oct_encode(v: vec3f) -> vec2f {
+  let vz = max(v.z, 0.0);
+  let p = v.xy / max(abs(v.x) + abs(v.y) + vz, 1e-7);
+  return vec2f(p.x + p.y, p.x - p.y);
+}
+
+// Inline GI octFiltered lookup for rough misses (r >= 0.15): 1 hardware-bilinear tap, 0 extra passes.
+fn refl_sample_gi_oct(
+  full_pixel: vec2u,
+  world_pos: vec3f,
+  view_depth: f32,
+  surface_normal: vec3f,
+  reflection_dir: vec3f
+) -> vec4f {
+  let probe_dims = (frame.dimensions.xy + vec2u(15u)) / 16u;
+  let oct_dims = textureDimensions(gi_oct_filtered, 0);
+  let probe_count = probe_dims.x * probe_dims.y;
+  if (
+    oct_dims.x <= 1u ||
+    probe_dims.x == 0u ||
+    probe_dims.y == 0u ||
+    oct_dims.x < probe_dims.x * 4u ||
+    arrayLength(&gi_probe_geom) < probe_count
+  ) {
+    return vec4f(0.0);
   }
-  let index = group_index * 64u + lane;
-  if (index >= counts[0]) {
-    return;
+  let oct_size_f = f32(oct_dims.x / probe_dims.x);
+  let p_grid = (vec2f(full_pixel) - vec2f(8.0)) * (1.0 / 16.0);
+  let ign = fract(52.9829189 * fract(dot(vec2f(full_pixel) + vec2f(f32(frame.state.x & 63u) * 5.588238), vec2f(0.06711056, 0.00583715))));
+  let jitter = vec2f(ign, fract(ign * 1.6180339));
+  let at = clamp(vec2i(floor(p_grid + jitter)), vec2i(0), vec2i(probe_dims) - vec2i(1));
+  let geom = gi_probe_geom[u32(at.y) * probe_dims.x + u32(at.x)];
+  if (geom.normalValid.w <= 0.5) {
+    return vec4f(0.0);
   }
-  let ray = rays[index];
-  let pixel = vec2u(ray.x % frame.work.x, ray.x / frame.work.x);
-  let surface = work_surface[ray.x];
-  let full_pixel = sssr_work_pixel(surface);
-  let lobe = sssr_work_guide(surface);
-  let uv = sssr_uv(vec2i(full_pixel));
-  let origin = vec3f(uv, surface.z);
-  let view_origin = sssr_unproject(origin, frame.inv_projection);
-  let view_normal = sssr_normalize((frame.view * vec4f(lobe.xyz, 0.0)).xyz);
-  let random = textureLoad(blue_noise, vec2i(pixel & vec2u(127u)), 0).xy;
-  let reflected = sssr_reflection(normalize(view_origin), view_normal, lobe.w, random);
-  let direction = sssr_project(view_origin + reflected, frame.projection) - origin;
-  let world_direction = sssr_normalize((frame.inv_view * vec4f(reflected, 0.0)).xyz);
-  let hit = sssr_march(origin, direction);
-  var confidence = sssr_validate(hit, uv, world_direction);
-  let distance = sssr_endpoint_length(hit, view_origin);
-  var hit_radiance = vec3f(0.0);
-  // AMD stores endpoint length independently of ValidateHit confidence. A
-  // finite miss endpoint is useful for history, but never authorizes a color
-  // fetch. Reject a noninvertible endpoint instead of inventing a zero length.
-  if (distance < 0.0) {
-    confidence = 0.0;
+  let p_n = geom.normalValid.xyz;
+  let n_dot = dot(p_n, surface_normal);
+  let rel_d = abs(geom.positionDepth.w - view_depth) / max(view_depth, 0.1);
+  let plane_d = abs(dot(world_pos - geom.positionDepth.xyz, surface_normal));
+  if (n_dot < 0.60 || rel_d > 0.16 || plane_d > max(0.18, view_depth * 0.04)) {
+    return vec4f(0.0);
   }
-  if (confidence > 0.0) {
-    hit_radiance = sssr_to709(textureLoad(opaque_radiance,
-      vec2i(hit.position.xy * vec2f(frame.dimensions.xy)), 0).rgb);
-    ${
-      air
-        ? `if (atmosphere.aerial_disabled == 0u && atmosphere.diagnostic_mode == 0u) {
-      let start = (frame.inv_view * vec4f(view_origin, 1.0)).xyz;
-      let endpoint = frame.inv_view_projection * vec4f(
-        hit.position.xy * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0), hit.position.z, 1.0);
-      let end_world = endpoint.xyz / endpoint.w;
-      let transport = atmosphere_segment_transport(
-        atmosphere_world_to_planet_radius(start, atmosphere.world_to_unit, atmosphere.bottom_radius),
-        atmosphere_world_to_planet_radius(end_world, atmosphere.world_to_unit, atmosphere.bottom_radius),
-        atmosphere, air_transmittance, air_higher, air_sampler);
-      var seg_inscatter = transport.inscattering * atmosphere.sky_luminance_scale;
-      var seg_trans = transport.transmittance;
-      ${
-        fog
-          ? `if (fog_is_enabled(fog_params)) {
-        let seg_delta = end_world - start;
-        let seg_len = length(seg_delta);
-        if (seg_len > 1e-4) {
-          let fog_opt = fog_eval_analytic_height(
-            start,
-            seg_delta / seg_len,
-            0.0,
-            min(seg_len, fog_params.height_range_and_flags.y),
-            fog_params,
-            atmosphere,
-            air_transmittance,
-            fog_sky_irradiance,
-            air_sampler
-          );
-          seg_inscatter = fog_opt.inscattering + fog_opt.transmittance * seg_inscatter;
-          seg_trans *= fog_opt.transmittance;
+  let basis = refl_gi_probe_basis(p_n);
+  let local_raw = vec3f(
+    dot(reflection_dir, basis[0]),
+    dot(reflection_dir, basis[1]),
+    max(dot(reflection_dir, p_n), 0.05)
+  );
+  let local_len2 = dot(local_raw, local_raw);
+  if (!(local_len2 > 1e-8)) {
+    return vec4f(0.0);
+  }
+  let local_dir = local_raw * inverseSqrt(local_len2);
+  let oct_uv = refl_gi_hemi_oct_encode(local_dir) * 0.5 + vec2f(0.5);
+  let cell_px = clamp(oct_uv * oct_size_f, vec2f(0.5), vec2f(oct_size_f - 0.5));
+  let atlas_uv = (vec2f(at) * oct_size_f + cell_px) / vec2f(oct_dims);
+  let oct_val = textureSampleLevel(gi_oct_filtered, linear_sampler, atlas_uv, 0.0);
+  if (oct_val.a < 0.0) {
+    return vec4f(0.0);
+  }
+  let rad709 = clamp(max(oct_val.rgb, vec3f(0.0)) * (1.0 / 1024.0), vec3f(0.0), vec3f(65000.0));
+  if (!sssr_finite3(rad709)) {
+    return vec4f(0.0);
+  }
+  return vec4f(rad709, 1.0);
+}
+
+@compute @workgroup_size(8, 8)
+fn main(
+  @builtin(workgroup_id) group: vec3u,
+  @builtin(local_invocation_id) local_id: vec3u,
+  @builtin(local_invocation_index) lane: u32
+) {
+  if (lane == 0u) {
+    atomicStore(&wg_tile_active, 0u);
+  }
+  if (lane < 8u) {
+    atomicStore(&wg_mirror_mask[lane], 0u);
+    atomicStore(&wg_mirror_rep[lane], 0u);
+  }
+  workgroupBarrier();
+
+  let work_xy = group.xy * 8u + local_id.xy;
+  let in_bounds = all(work_xy < frame.work.xy);
+  let work_idx = select(0u, sssr_work_index(work_xy), in_bounds);
+  let scale = frame.work.z;
+
+  var chosen_pixel = vec2u(0u);
+  var chosen: SssrCandidate;
+
+  if (in_bounds) {
+    let base_px = work_xy * scale;
+    chosen_pixel = min(base_px, frame.dimensions.xy - vec2u(1u));
+    if (scale == 1u) {
+      chosen = sssr_read_mrt_candidate(chosen_pixel);
+    } else {
+      // 2x2 representative selection: identity + normal majority, nearest reverse-Z tie-break.
+      var cands: array<SssrCandidate, 4>;
+      var pixels: array<vec2u, 4>;
+      var valid_count = 0u;
+      for (var oy = 0u; oy < 2u; oy++) {
+        for (var ox = 0u; ox < 2u; ox++) {
+          let px = base_px + vec2u(ox, oy);
+          let idx = oy * 2u + ox;
+          pixels[idx] = min(px, frame.dimensions.xy - vec2u(1u));
+          if (all(px < frame.dimensions.xy)) {
+            cands[idx] = sssr_read_mrt_candidate(px);
+            if (cands[idx].eligible) {
+              valid_count++;
+            }
+          }
         }
-      }`
-          : ""
       }
-      hit_radiance = seg_inscatter * current_exposure[0] + seg_trans * hit_radiance;
-    }`
-        : ""
+      if (valid_count > 0u) {
+        var best_idx = 0u;
+        var best_score = 0u;
+        var best_z = -1.0;
+        for (var i = 0u; i < 4u; i++) {
+          if (!cands[i].eligible) {
+            continue;
+          }
+          var score = 1u;
+          for (var j = 0u; j < 4u; j++) {
+            if (i != j && cands[j].eligible &&
+                cands[j].identity == cands[i].identity &&
+                cands[j].lobe == cands[i].lobe &&
+                dot(cands[j].normal, cands[i].normal) > 0.9) {
+              score++;
+            }
+          }
+          if (score > best_score || (score == best_score && cands[i].z > best_z)) {
+            best_score = score;
+            best_z = cands[i].z;
+            best_idx = i;
+          }
+        }
+        chosen = cands[best_idx];
+        chosen_pixel = pixels[best_idx];
+      }
     }
 
+    let packed_n = select(0u, pack2x16snorm(deferred_oct_encode(chosen.normal)), chosen.eligible);
+    let packed_m = sssr_pack_work_meta(chosen.alpha, chosen.lobe, chosen.motion_valid, chosen.eligible);
+    work_surface_out[work_idx] = SssrWorkSurface(
+      chosen_pixel.y * frame.dimensions.x + chosen_pixel.x,
+      chosen.z,
+      packed_n,
+      packed_m
+    );
   }
-  // Confidence-premultiplied hit signal (alpha = confidence). A miss contributes
-  // nothing: composite keeps the Native baseline for the unconfident fraction,
-  // which already carries GI sky visibility and IBL occlusion. Substituting the
-  // unoccluded environment atlas for misses leaked full sky into enclosed spaces
-  // (Sponza arcade: white speckles, mirror-like floor, crushed walls). The
-  // environment/fog bindings stay declared; the explicit layout keeps them bound.
-  let radiance = hit_radiance * confidence;
-  sssr_store_ray(pixel, radiance, distance, confidence);
+
+  var need_mirror = false;
+  var mirror_origin = vec3f(0.0);
+  var mirror_dir = vec3f(0.0, 1.0, 0.0);
+  let sub_idx = (local_id.y >> 1u) * 2u + (local_id.x >> 2u);
+  let sub_bit = ((local_id.y & 1u) << 2u) | (local_id.x & 3u);
+
+  if (in_bounds) {
+    if (!chosen.eligible) {
+      textureStore(raw_out, vec2i(work_xy), vec4f(0.0));
+      textureStore(ray_length_out, vec2i(work_xy), vec4f(-1.0, 0.0, 0.0, 0.0));
+      textureStore(history_rad_clear, vec2i(work_xy), vec4f(0.0));
+      textureStore(history_stat_clear, vec2i(work_xy), vec4f(0.0));
+      if (frame.state.w == 3u) {
+        debug_values[work_idx] = 1.0;
+      }
+    } else {
+      atomicOr(&wg_tile_active, 1u);
+      let uv = sssr_uv(vec2i(chosen_pixel));
+      let origin = vec3f(uv, chosen.z);
+      let view_origin = sssr_unproject(origin, frame.inv_projection);
+      let world_origin = (frame.inv_view * vec4f(view_origin, 1.0)).xyz;
+      let view_normal = sssr_normalize((frame.view * vec4f(chosen.normal, 0.0)).xyz);
+      let raw_rnd = sssr_blue_noise(work_xy, frame.state.x);
+      // Trim GGX VNDF tail on rough surfaces (r > 0.15) to suppress grazing fireflies; keep mirror untrimmed.
+      let trim = select(1.0, 0.70, chosen.alpha > 0.0225);
+      let rnd = vec2f(raw_rnd.x * trim, raw_rnd.y);
+      let reflected_view = sssr_reflection(normalize(view_origin), view_normal, chosen.alpha, rnd);
+      let ray_dir_ss = sssr_project(view_origin + reflected_view, frame.projection) - origin;
+      let world_dir = sssr_normalize((frame.inv_view * vec4f(reflected_view, 0.0)).xyz);
+
+      let hit = sssr_march(origin, ray_dir_ss);
+      var confidence = sssr_validate(hit, uv, world_dir);
+      var distance = sssr_endpoint_length(hit, view_origin);
+      if (distance < 0.0) {
+        confidence = 0.0;
+      }
+
+      var hit_rad709 = vec3f(0.0);
+      let exp_cur = current_exposure[0];
+      if (confidence > 0.0 && frame.state.y != 0u) {
+        let hit_clip_inv = frame.inv_view_projection * vec4f(
+          hit.position.xy * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0), hit.position.z, 1.0);
+        let hit_world = hit_clip_inv.xyz / hit_clip_inv.w;
+        let prev_clip = frame.prev_lit_view_projection * vec4f(hit_world, 1.0);
+        if (prev_clip.w > 0.05) {
+          let prev_ndc = prev_clip.xyz / prev_clip.w;
+          let prev_uv = vec2f(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
+          if (all(prev_uv >= vec2f(0.0)) && all(prev_uv < vec2f(1.0)) && prev_ndc.z > 0.0 && prev_ndc.z <= 1.0) {
+            let lit_dims = textureDimensions(prev_lit_hdr, 0);
+            let lit_cell = min(vec2u(prev_uv * vec2f(lit_dims)), lit_dims - vec2u(1u));
+            let prev_z = textureLoad(prev_lit_depth, vec2i(lit_cell), 0).x;
+            if (prev_z > 0.0) {
+              let rel_err = abs(prev_z - prev_ndc.z) / max(prev_z, prev_ndc.z);
+              let tol = clamp(prev_clip.w * 0.003, 0.025, 0.075);
+              if (rel_err * prev_clip.w <= tol) {
+                let sample = textureLoad(prev_lit_hdr, vec2i(lit_cell), 0);
+                if (sample.a > 0.5) {
+                  hit_rad709 = max(sample.rgb, vec3f(0.0)) * exp_cur;
+                  ${
+                    air
+                      ? `if (atmosphere.aerial_disabled == 0u && atmosphere.diagnostic_mode == 0u) {
+                    let start_km = atmosphere_world_to_planet_radius(world_origin, atmosphere.world_to_unit, atmosphere.bottom_radius);
+                    let end_km = atmosphere_world_to_planet_radius(hit_world, atmosphere.world_to_unit, atmosphere.bottom_radius);
+                    let transport = atmosphere_aerial_lookup_offset(
+                      hit.position.xy,
+                      start_km,
+                      end_km,
+                      atmosphere.aerial_start_distance_km,
+                      atmosphere,
+                      air_transmittance,
+                      air_aerial_lut,
+                      air_sampler
+                    );
+                    var seg_inscatter = transport.inscattering * atmosphere.sky_luminance_scale;
+                    var seg_trans = transport.transmittance;
+                    ${
+                      fog
+                        ? `if (frame.work.w != 0u && fog_is_froxel_enabled(fog_params)) {
+                      let hit_view_d = abs(sssr_unproject(hit.position, frame.inv_projection).z) * frame.physical.x;
+                      let fog_opt = fog_sample_froxel(hit.position.xy, hit_view_d, fog_params, fog_froxel_lut, air_sampler);
+                      seg_inscatter = fog_opt.inscattering + fog_opt.transmittance * seg_inscatter;
+                      seg_trans *= fog_opt.transmittance;
+                    }`
+                        : ""
+                    }
+                    hit_rad709 = seg_inscatter * exp_cur + seg_trans * hit_rad709;
+                  }`
+                      : ""
+                  }
+                } else {
+                  confidence = 0.0;
+                }
+              } else {
+                confidence = 0.0;
+              }
+            } else {
+              confidence = 0.0;
+            }
+          } else {
+            confidence = 0.0;
+          }
+        } else {
+          confidence = 0.0;
+        }
+      } else if (confidence > 0.0) {
+        confidence = 0.0;
+      }
+
+      var final_rad709_premul = hit_rad709 * confidence;
+      var final_conf = confidence;
+
+      // Miss fallback: GI octFiltered for rough (r >= 0.15); 4x2 subtile HW-SDF queue for mirrors (r < 0.15).
+      if (final_conf < 0.05 && frame.physical.z > 0.5) {
+        if (chosen.alpha >= 0.0225) {
+          let gi_oct = refl_sample_gi_oct(chosen_pixel, world_origin, abs(view_origin.z), chosen.normal, world_dir);
+          if (gi_oct.a > 0.5) {
+            final_rad709_premul = gi_oct.rgb * exp_cur;
+            final_conf = 1.0;
+            if (distance < 0.0) {
+              distance = 6.0;
+            }
+          }
+        } else if (frame.physical.w > 0.5) {
+          need_mirror = true;
+          mirror_origin = world_origin + chosen.normal * 0.095 + world_dir * 0.025;
+          mirror_dir = world_dir;
+          atomicOr(&wg_mirror_mask[sub_idx], 1u << sub_bit);
+          atomicMax(&wg_mirror_rep[sub_idx], sub_bit + 1u);
+        }
+      }
+
+      textureStore(
+        raw_out,
+        vec2i(work_xy),
+        vec4f(clamp(sssr_to2020(final_rad709_premul), vec3f(-65504.0), vec3f(65504.0)), final_conf)
+      );
+      textureStore(ray_length_out, vec2i(work_xy), vec4f(clamp(distance, -1.0, 65000.0), 0.0, 0.0, 0.0));
+      if (frame.state.w == 1u) {
+        debug_values[work_idx] = final_conf;
+      } else if (frame.state.w == 3u) {
+        debug_values[work_idx] = select(2.0, 4.0, chosen.lobe == 1u);
+      } else if (frame.state.w == 5u) {
+        debug_values[work_idx] = distance;
+      }
+    }
+  }
+
+  workgroupBarrier();
+
+  if (lane == 0u && atomicLoad(&wg_tile_active) != 0u) {
+    let slot = atomicAdd(&counts[0], 1u);
+    if (slot < arrayLength(&active_tiles_out)) {
+      active_tiles_out[slot] = (group.x & 0xffffu) | ((group.y & 0xffffu) << 16u);
+    }
+  }
+  if (need_mirror) {
+    let elected = atomicLoad(&wg_mirror_rep[sub_idx]);
+    if (elected == sub_bit + 1u) {
+      let mask = atomicLoad(&wg_mirror_mask[sub_idx]) & 0xffu;
+      let q_cap = min(frame.capacity.w, arrayLength(&mirror_queue_out));
+      let m_slot = atomicAdd(&counts[1], 1u);
+      if (m_slot < q_cap) {
+        let sub_base_x = group.x * 8u + (local_id.x & ~3u);
+        let sub_base_y = group.y * 8u + (local_id.y & ~1u);
+        let packed_tile = (sub_base_x & 0xffffu) | ((sub_base_y & 0xffffu) << 16u);
+        let alpha16 = pack2x16float(vec2f(chosen.alpha, 0.0)) & 0xffffu;
+        mirror_queue_out[m_slot] = SssrMirrorItem(
+          mirror_origin,
+          packed_tile,
+          mirror_dir,
+          mask | (alpha16 << 16u)
+        );
+      }
+    }
+  }
 }
 `;
 }
 
-export const SSSR_INTERSECT_WGSL = sssrIntersectWgsl();
+/** Pass Scope 1B (`Refl/PrepareIndirect`, 1 workgroup inside Pass Scope 1). */
+export function reflPrepareIndirectWgsl(): string {
+  return /* wgsl */ `
+${SSSR_FRAME_WGSL}
+${SSSR_INDIRECT_LAYOUT_WGSL}
+
+@group(0) @binding(0) var<uniform> frame: SssrFrame;
+@group(0) @binding(1) var<storage, read> counts: array<u32>;
+@group(0) @binding(2) var<storage, read_write> args: SssrIndirectWork;
+
+@compute @workgroup_size(1)
+fn main() {
+  let active_tiles = counts[0];
+  let mirror_count = min(counts[1], frame.capacity.w);
+  let mirror_groups = (mirror_count + 63u) / 64u;
+  args.mirror_trace = SssrIndirectGrid(mirror_groups, select(0u, 1u, mirror_groups > 0u), select(0u, 1u, mirror_groups > 0u));
+  args.mirror_count = mirror_count;
+
+  let max_x = max(frame.capacity.y, 1u);
+  let dt_x = min(active_tiles, max_x);
+  let dt_y = select(0u, (active_tiles + max(dt_x, 1u) - 1u) / max(dt_x, 1u), active_tiles != 0u);
+  args.sparse_denoise = SssrIndirectGrid(dt_x, dt_y, select(0u, 1u, active_tiles != 0u));
+  args.active_tile_count = active_tiles;
+}
+`;
+}
+
+/** Pass Scope 1C (`Refl/MirrorSdfTrace`, indirect inside Pass Scope 1):
+ * Traces 1 HW-trilinear r8unorm 3D SDF ray per 4x2 mirror-miss subtile (r < 0.15) -> SurfaceCache / Sky
+ * (preserving Anchor A3: Unknown leaves raw untouched so Pass 2B keeps GI/IBL baseline). */
+export function reflMirrorSdfTraceWgsl(
+  physical: boolean,
+  requireTier1Directive = false
+): string {
+  const tier1 = requireTier1Directive ? "requires texture_formats_tier1;\n" : "";
+  return /* wgsl */ `${tier1}
+${GI_WORLD_TRACE_WGSL}
+${GI_SURFACE_CACHE_LOOKUP_WGSL}
+${giWorldEnvironmentWgsl(physical)}
+${SSSR_FRAME_WGSL}
+${SSSR_COLOR_WGSL}
+${SSSR_MIRROR_ITEM_WGSL}
+${SSSR_INDIRECT_LAYOUT_WGSL}
+
+@group(3) @binding(0) var<storage, read> mirror_queue: array<SssrMirrorItem>;
+@group(3) @binding(1) var<uniform> work_args: SssrIndirectWork;
+@group(3) @binding(2) var<storage, read> current_exposure: array<f32>;
+@group(3) @binding(3) var<uniform> frame: SssrFrame;
+@group(3) @binding(4) var raw_out: texture_storage_2d<rgba16float, write>;
+@group(3) @binding(5) var ray_length_out: texture_storage_2d<r16float, write>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+  let count = work_args.mirror_count;
+  if (id.x >= count || id.x >= arrayLength(&mirror_queue)) {
+    return;
+  }
+  let item = mirror_queue[id.x];
+  let hit = gi_world_trace(item.origin, item.direction, 64.0);
+  var rad709 = vec3f(0.0);
+  var dist = -1.0;
+  var valid = false;
+  if (hit.kind == ${GI_WORLD_TRACE_KIND.hit}u) {
+    let sc = gi_world_radiance(hit.position, hit.normal);
+    if (sc.ready) {
+      rad709 = max(sc.Lo, vec3f(0.0));
+      dist = min(max(hit.t, 0.0), 65000.0);
+      valid = true;
+    }
+  } else if (hit.kind == ${GI_WORLD_TRACE_KIND.escape}u) {
+    rad709 = max(gi_environment(item.origin, item.direction), vec3f(0.0));
+    dist = 512.0;
+    valid = true;
+  }
+  if (!valid) {
+    return;
+  }
+  let rad2020 = clamp(sssr_to2020(rad709 * current_exposure[0]), vec3f(-65504.0), vec3f(65504.0));
+  let base_x = item.packed_tile & 0xffffu;
+  let base_y = item.packed_tile >> 16u;
+  let mask = item.mask_alpha & 0xffu;
+  for (var b = 0u; b < 8u; b++) {
+    if ((mask & (1u << b)) != 0u) {
+      let px = vec2u(base_x + (b & 3u), base_y + (b >> 2u));
+      if (all(px < frame.work.xy)) {
+        textureStore(raw_out, vec2i(px), vec4f(rad2020, 1.0));
+        textureStore(ray_length_out, vec2i(px), vec4f(dist, 0.0, 0.0, 0.0));
+      }
+    }
+  }
+}
+`;
+}
+
+export const SSSR_INTERSECT_WGSL = reflTraceHizWgsl();

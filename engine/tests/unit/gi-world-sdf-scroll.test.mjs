@@ -4,13 +4,13 @@ import { giWorldSdfCompactRequests, giWorldSdfPageCoord, giWorldSdfRingSlot, giW
 
 // G1 step 2 (world SDF composition): pure CPU ring/page-coordinate logic, no GPU involved.
 
-test("giWorldSdfPageCoord: fine (0.1 m voxel, 0.7 m page span) and coarse (0.4 m voxel, 2.8 m page span)", () => {
+test("giWorldSdfPageCoord: fine (0.1 m voxel, 0.7 m page span) and coarse (0.5 m voxel, 3.5 m page span)", () => {
   assert.deepEqual(giWorldSdfPageCoord([0, 0, 0], 0), [0, 0, 0]);
   assert.deepEqual(giWorldSdfPageCoord([0.69, 0, 0], 0), [0, 0, 0]);
   assert.deepEqual(giWorldSdfPageCoord([0.71, 0, 0], 0), [1, 0, 0]);
   assert.deepEqual(giWorldSdfPageCoord([-0.01, 0, 0], 0), [-1, 0, 0], "floor division toward negative infinity");
-  assert.deepEqual(giWorldSdfPageCoord([2.79, 0, 0], 1), [0, 0, 0]);
-  assert.deepEqual(giWorldSdfPageCoord([2.81, 0, 0], 1), [1, 0, 0]);
+  assert.deepEqual(giWorldSdfPageCoord([3.49, 0, 0], 1), [0, 0, 0]);
+  assert.deepEqual(giWorldSdfPageCoord([3.51, 0, 0], 1), [1, 0, 0]);
 });
 
 test("giWorldSdfRingSlot: wraps toroidally and is always within [0, dim^3)", () => {
@@ -76,9 +76,9 @@ test("giWorldSdfStableOrigin: Schmitt hysteresis prevents boundary chatter durin
   assert.deepEqual(giWorldSdfStableOrigin(start, [-1.2, 0.35, 0.35], 0), [0, 0, 0]);
   // Moving beyond 1.75m from center (0.35 + 1.8 = 2.15m -> page 3) advances cleanly.
   assert.deepEqual(giWorldSdfStableOrigin(start, [2.15, 0.35, 0.35], 0), [3, 0, 0]);
-  // Coarse (2.8m span, hysteresis=1 -> threshold 4.2m from center 1.4m): holds at 5.2m, scrolls at 5.7m.
-  const c0 = giWorldSdfStableOrigin(null, [1.4, 0, 0], 1);
+  // Coarse (3.5m span, hysteresis=1 -> threshold 5.25m from center 1.75m): holds at 6.9m, scrolls at 7.1m.
+  const c0 = giWorldSdfStableOrigin(null, [1.75, 0, 0], 1);
   assert.deepEqual(c0, [0, 0, 0]);
-  assert.deepEqual(giWorldSdfStableOrigin(c0, [5.2, 0, 0], 1), [0, 0, 0]);
-  assert.deepEqual(giWorldSdfStableOrigin(c0, [5.7, 0, 0], 1), [2, 0, 0]);
+  assert.deepEqual(giWorldSdfStableOrigin(c0, [6.9, 0, 0], 1), [0, 0, 0]);
+  assert.deepEqual(giWorldSdfStableOrigin(c0, [7.1, 0, 0], 1), [2, 0, 0]);
 });

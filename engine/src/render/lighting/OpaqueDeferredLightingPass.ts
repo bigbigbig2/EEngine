@@ -2,7 +2,8 @@ import type { OpaqueDeferredLightingDescriptorProfile } from "../../gpu/Appearan
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import { createNativeTextureView } from "../../gpu/GPUTextureDescriptors.js";
 import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
-import { sssrReceiverStride } from "../reflections/SssrAbi.js";
+import type { SssrResolvedProduct } from "../reflections/SssrRuntime.js";
+import { SSSR_WORK_SURFACE_BYTES } from "../reflections/SssrAbi.js";
 import { cloudLayoutEntries } from "../environment/CloudResources.js";
 import {
   NATIVE_GI_DIFFUSE_WGSL,
@@ -10,8 +11,6 @@ import {
 } from "../../shaders/native/native_surface.js";
 import {
   DEFERRED_SUN_BEND_SSS_BINDING,
-  NATIVE_GI_OCT_BINDING,
-  NATIVE_GI_PROBE_GEOM_BINDING,
   opaqueDeferredEnvGiWgsl,
   opaqueDeferredLocalLightWgsl,
   opaqueDeferredSunShadowWgsl
@@ -80,7 +79,9 @@ export class OpaqueDeferredLightingPass {
   private readonly envPipelines = new Map<string, EnvPipelineEntry>();
   private readonly bindGroups = new GpuBindGroupCache();
   private paramsBuffer: GPUBuffer | null = null;
-  private readonly paramsScratch = new Float32Array(4);
+  private readonly paramsData = new ArrayBuffer(32);
+  private readonly paramsFloats = new Float32Array(this.paramsData, 0, 4);
+  private readonly paramsUints = new Uint32Array(this.paramsData, 16, 4);
   private sunShadowMaskTexture: GPUTexture | null = null;
   private sunShadowMaskView: GPUTextureView | null = null;
   private sunShadowMaskSize: readonly [number, number] = [0, 0];
@@ -418,7 +419,7 @@ export class OpaqueDeferredLightingPass {
       texture(2, "depth"),
       { binding: 3, visibility: COMPUTE, storageTexture: { format: "rgba16float", access: "write-only" } },
       { binding: 4, visibility: COMPUTE, storageTexture: { format: "rgba8unorm", access: "write-only" } },
-      ...(reflections ? [rw(5), uniform(6)] : []),
+      ...(reflections ? [texture(5, "unfilterable-float"), uniform(6), read(11)] : []),
       texture(7, "unfilterable-float"),
       texture(8, "unfilterable-float"),
       texture(9, "uint"),
@@ -442,9 +443,7 @@ export class OpaqueDeferredLightingPass {
         ? [
             texture(17, "uint"),
             texture(18, "uint"),
-            texture(19, "unfilterable-float"),
-            texture(NATIVE_GI_OCT_BINDING, "float"),
-            read(NATIVE_GI_PROBE_GEOM_BINDING)
+            texture(19, "unfilterable-float")
           ]
         : [])
     ];
@@ -517,8 +516,8 @@ export class OpaqueDeferredLightingPass {
   private ensureParamsBuffer(): GPUBuffer {
     if (this.paramsBuffer === null) {
       this.paramsBuffer = this.device.createBuffer({
-        label: "Opaque deferred/params",
-        size: 16,
+        label: "Opaque deferred/reflection params",
+        size: 32,
         usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
       });
     }
@@ -599,9 +598,7 @@ export class OpaqueDeferredLightingPass {
       readonly hasActiveLocalPassWork?: boolean;
       readonly hasActiveLocalShadows?: boolean;
       readonly hasActiveLocalContactShadows?: boolean;
-      readonly reflectionReceivers?: GPUBuffer;
-      readonly reflectionLobeCount?: 1 | 2;
-      readonly reflectionMaxAlpha?: number;
+      readonly reflectionResolved?: SssrResolvedProduct;
     }
   ): void {
     const groupsX = Math.ceil(frame.width / 8);
@@ -716,16 +713,27 @@ export class OpaqueDeferredLightingPass {
       this.bindGroups.clear();
     }
 
-    // Pass 2B: Physical Sun Direct (1-tap precomputed Sun Shadow Mask) + GI + IBL + bilateral ContactAO + SSSR + HDR
+    // Pass 2B: Physical Sun Direct (1-tap precomputed Sun Shadow Mask) + GI + IBL + bilateral ContactAO + Option A inline Reflections + HDR
     const envBendSss = !sunShadows && bendSss;
+    const effectiveReflections =
+      frame.profile.reflections !== "off" && frame.reflectionResolved !== undefined
+        ? frame.profile.reflections
+        : ("off" as const);
     const envProfile: OpaqueDeferredLightingDescriptorProfile =
       sunShadows === (frame.profile.sunShadows === true) &&
       envBendSss === (frame.profile.bendSss === true) &&
-      clouds === (frame.profile.clouds === true)
+      clouds === (frame.profile.clouds === true) &&
+      effectiveReflections === frame.profile.reflections
         ? frame.profile
-        : { ...frame.profile, sunShadows, bendSss: envBendSss, clouds };
+        : {
+            ...frame.profile,
+            sunShadows,
+            bendSss: envBendSss,
+            clouds,
+            reflections: effectiveReflections
+          };
     const compiledEnv = this.ensureEnvSync(envProfile);
-    const reflections = envProfile.reflections !== "off" && frame.reflectionReceivers !== undefined;
+    const reflections = effectiveReflections !== "off" && frame.reflectionResolved !== undefined;
     const hasAo = envProfile.ambientOcclusion !== "off";
     const envG0Entries: GPUBindGroupEntry[] = [
       { binding: 0, resource: { buffer: frame.settings } },
@@ -744,22 +752,27 @@ export class OpaqueDeferredLightingPass {
       { binding: 10, resource: frame.deferredGbuf.rt3View }
     ];
     if (reflections) {
+      const refl = frame.reflectionResolved!;
       const paramsBuf = this.ensureParamsBuffer();
-      this.paramsScratch[0] = frame.reflectionMaxAlpha ?? 0;
-      this.paramsScratch[1] = 0;
-      this.paramsScratch[2] = 0;
-      this.paramsScratch[3] = 0;
-      this.device.queue.writeBuffer(paramsBuf, 0, this.paramsScratch);
-      const lobeCount = frame.reflectionLobeCount ?? (envProfile.reflections === "base-coat" ? 2 : 1);
+      this.paramsFloats[0] = refl.maxAlpha;
+      this.paramsFloats[1] = refl.strength;
+      this.paramsFloats[2] = refl.workWidth;
+      this.paramsFloats[3] = refl.workHeight;
+      this.paramsUints[0] = refl.allowCoat ? 1 : 0;
+      this.paramsUints[1] = refl.rate;
+      this.paramsUints[2] = refl.workWidth;
+      this.paramsUints[3] = refl.workHeight;
+      this.device.queue.writeBuffer(paramsBuf, 0, this.paramsData);
       envG0Entries.push(
+        { binding: 5, resource: createNativeTextureView(refl.radiance) },
+        { binding: 6, resource: { buffer: paramsBuf } },
         {
-          binding: 5,
+          binding: 11,
           resource: {
-            buffer: frame.reflectionReceivers!,
-            size: frame.width * frame.height * sssrReceiverStride(lobeCount)
+            buffer: refl.workSurface,
+            size: refl.workWidth * refl.workHeight * SSSR_WORK_SURFACE_BYTES
           }
-        },
-        { binding: 6, resource: { buffer: paramsBuf } }
+        }
       );
     }
     const envG1Wanted = new Set<number>([4, 5, 6, 7, 15]);
@@ -777,8 +790,6 @@ export class OpaqueDeferredLightingPass {
       envG1Wanted.add(17);
       envG1Wanted.add(18);
       envG1Wanted.add(19);
-      envG1Wanted.add(NATIVE_GI_OCT_BINDING);
-      envG1Wanted.add(NATIVE_GI_PROBE_GEOM_BINDING);
     }
     const envG1Entries: GPUBindGroupEntry[] = [
       ...frame.lightingEntries.filter((entry) => envG1Wanted.has(entry.binding)),

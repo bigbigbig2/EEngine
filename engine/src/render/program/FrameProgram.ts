@@ -26,11 +26,9 @@ export type FrameProduct =
   | "final-temporal-mask"
   | "final-transparency-mask"
   | "environment-resolved-hdr"
-  | "reflection-surface"
   | "deferred-gbuf"
   | "indirect-diffuse"
   | "indirect-specular"
-  | "opaque-reflected-radiance"
   | "surface-radiance"
   | "temporal-response"
   | "ao-preview-radiance"
@@ -322,15 +320,6 @@ const PRODUCT_SPEC: Readonly<
     invalid: "alpha zero: consumer keeps diffuse IBL",
     version: "history-role",
   },
-  "reflection-surface": {
-    producer: "surface",
-    domain: "internal-full",
-    format: "structured-buffer",
-    value: "packed Native base/coat receiver and baseline",
-    coverage: "full internal",
-    invalid: "zero invalid record",
-    version: "frame",
-  },
   "deferred-gbuf": {
     producer: "surface-gbuffer",
     domain: "internal-full",
@@ -342,21 +331,12 @@ const PRODUCT_SPEC: Readonly<
   },
   "indirect-specular": {
     producer: "sssr",
-    domain: "internal-full",
+    domain: "internal-half",
     format: "rgba16float",
-    value: "two lobe incident radiance in pre-exposed working color",
-    coverage: "full internal",
+    value: "single-lobe half-res incident radiance in pre-exposed working color",
+    coverage: "half internal",
     invalid: "environment miss",
     version: "history-role",
-  },
-  "opaque-reflected-radiance": {
-    producer: "sssr",
-    domain: "internal-full",
-    format: "rgba16float",
-    value: "working-linear pre-exposed",
-    coverage: "full internal",
-    invalid: "Native baseline",
-    version: "frame",
   },
   "surface-radiance": {
     producer: "surface",
@@ -547,37 +527,27 @@ const INPUT_CONTRACTS: Readonly<
     "transparency-reveal": { domain: "internal-full", value: "product of one minus fragment alpha" },
     "cloud-optics": { domain: "internal-half", value: "unexposed joint cloud air L and T" },
   },
-  "reflection-surface": {
-    "surface-radiance": { domain: "internal-full", value: "working-linear pre-exposed" },
-  },
   "deferred-gbuf": {
     visibility: { domain: "internal-full", value: "packed VisibilityKey" },
     "meshlet-work": { domain: "gpu-work", value: "bounded GPU MeshletWork" },
     depth: { domain: "internal-full", value: "reverse depth" },
   },
   "indirect-specular": {
-    "reflection-surface": { domain: "internal-full", value: "packed Native base/coat receiver and baseline" },
+    "deferred-gbuf": { domain: "internal-full", value: "compact dual-layer deferred G-Buffer" },
+    depth: { domain: "internal-full", value: "reverse depth" },
     hzb: { domain: "internal-half", value: "unified min/max reverse depth pyramid" },
-    "surface-radiance": { domain: "internal-full", value: "working-linear pre-exposed" },
     "temporal-seed": {
       domain: "internal-full",
       value: "packed 21-bit signed jittered current-minus-previous UV motion and 22-bit expected previous view depth",
-    },
-    "temporal-response": {
-      domain: "internal-full",
-      value: "native reactive, motion validity, coverage, invalid byte",
     },
     "temporal-identity": {
       domain: "internal-full",
       value: "instance slot+1, geometry change signature, material change signature, material slot+1",
     },
-  },
-  "opaque-reflected-radiance": {
-    "indirect-specular": {
-      domain: "internal-full",
-      value: "two lobe incident radiance in pre-exposed working color",
+    "indirect-diffuse": {
+      domain: "internal-half",
+      value: "unexposed linear Rec709 diffuse irradiance over pi with linear view depth",
     },
-    "surface-radiance": { domain: "internal-full", value: "working-linear pre-exposed" },
   },
   swapchain: {
     "display-color": { domain: "output-full", value: "tone-mapped display color" },
@@ -595,7 +565,6 @@ const INPUT_CONTRACTS: Readonly<
       domain: "internal-full",
       value: "linear diagnostic visibility at unit exposure",
     },
-    "opaque-reflected-radiance": { domain: "internal-full", value: "working-linear pre-exposed" },
     "environment-resolved-hdr": { domain: "internal-full", value: "working-linear pre-exposed" },
     "surface-radiance": { domain: "internal-full", value: "working-linear pre-exposed" },
     depth: { domain: "internal-full", value: "reverse depth" },
@@ -633,8 +602,8 @@ const INPUT_CONTRACTS: Readonly<
     "reconstructed-color": { domain: "output-full", value: "working-linear pre-exposed" },
     "surface-radiance": { domain: "internal-full", value: "working-linear pre-exposed" },
     "indirect-specular": {
-      domain: "internal-full",
-      value: "two lobe incident radiance in pre-exposed working color",
+      domain: "internal-half",
+      value: "single-lobe half-res incident radiance in pre-exposed working color",
     },
     visibility: { domain: "internal-full", value: "packed VisibilityKey" },
     depth: { domain: "internal-full", value: "reverse depth" },
@@ -647,7 +616,6 @@ const INPUT_CONTRACTS: Readonly<
   "bloom-hdr": { "reconstructed-color": { domain: "output-full", value: "working-linear pre-exposed" } },
   "adapted-exposure": {
     "reconstructed-color": { domain: "output-full", value: "working-linear pre-exposed" },
-    "opaque-reflected-radiance": { domain: "internal-full", value: "working-linear pre-exposed" },
     "environment-resolved-hdr": { domain: "internal-full", value: "working-linear pre-exposed" },
     "surface-radiance": { domain: "internal-full", value: "working-linear pre-exposed" },
   },
@@ -694,7 +662,6 @@ const INPUT_CONTRACTS: Readonly<
       domain: "internal-full",
       value: "four packed near depth and transmission layers",
     },
-    "opaque-reflected-radiance": { domain: "internal-full", value: "working-linear pre-exposed" },
     "surface-radiance": { domain: "internal-full", value: "working-linear pre-exposed" },
     depth: { domain: "internal-full", value: "reverse depth" },
   },
@@ -704,6 +671,10 @@ const INPUT_CONTRACTS: Readonly<
     "indirect-diffuse": {
       domain: "internal-half",
       value: "unexposed linear Rec709 diffuse irradiance over pi with linear view depth",
+    },
+    "indirect-specular": {
+      domain: "internal-half",
+      value: "single-lobe half-res incident radiance in pre-exposed working color",
     },
     visibility: { domain: "internal-full", value: "packed VisibilityKey" },
     "meshlet-work": { domain: "gpu-work", value: "bounded GPU MeshletWork" },
@@ -940,21 +911,17 @@ function dependencies(product: FrameProduct, request: FrameProgramRequest): read
           ? ["shadow-sampling" as const]
           : []),
       ];
-    case "reflection-surface":
-      return ["surface-radiance"];
     case "deferred-gbuf":
       return ["visibility", "meshlet-work", "depth"];
     case "indirect-specular":
       return [
-        "reflection-surface",
+        "deferred-gbuf",
+        "depth",
         "hzb",
-        "surface-radiance",
         "temporal-seed",
-        "temporal-response",
         "temporal-identity",
+        ...(request.globalIllumination !== undefined ? ["indirect-diffuse" as const] : []),
       ];
-    case "opaque-reflected-radiance":
-      return ["indirect-specular", "surface-radiance"];
     case "swapchain":
       return ["display-color"];
     case "display-color": {
@@ -986,7 +953,8 @@ function dependencies(product: FrameProduct, request: FrameProgramRequest): read
         ...(request.debugView === RenderDebugViewValue.AmbientOcclusion && request.aoProfile !== "off"
           ? ["indirect-visibility" as const]
           : []),
-        ...(isSssrProfile(request.reflectionProfile) &&
+        ...(frameUsesDeferredGBuffer(request) &&
+        isSssrProfile(request.reflectionProfile) &&
         request.debugView?.startsWith("screen-space-reflection-")
           ? ["indirect-specular" as const]
           : []),
@@ -997,9 +965,7 @@ function dependencies(product: FrameProduct, request: FrameProgramRequest): read
         return [
           request.hasTransparency || request.physicalEnvironment || request.environmentSource !== "none"
             ? "environment-resolved-hdr"
-            : isSssrProfile(request.reflectionProfile)
-              ? "opaque-reflected-radiance"
-              : "surface-radiance",
+            : "surface-radiance",
         ];
       }
       return ["reconstructed-color"];
@@ -1009,9 +975,7 @@ function dependencies(product: FrameProduct, request: FrameProgramRequest): read
           ? "ao-preview-radiance"
           : request.hasTransparency || request.physicalEnvironment || request.environmentSource !== "none"
             ? "environment-resolved-hdr"
-            : isSssrProfile(request.reflectionProfile)
-              ? "opaque-reflected-radiance"
-              : "surface-radiance";
+            : "surface-radiance";
       const policy = frameTemporalPolicy(request);
       if (policy === "bypass") {
         return [radiance];
@@ -1068,7 +1032,7 @@ function dependencies(product: FrameProduct, request: FrameProgramRequest): read
       return ["visibility", "meshlet-work", "depth"];
     case "environment-resolved-hdr":
       return [
-        isSssrProfile(request.reflectionProfile) ? "opaque-reflected-radiance" : "surface-radiance",
+        "surface-radiance",
         "depth",
         ...(request.clouds ? ["cloud-optics" as const, "cloud-prefix" as const] : []),
         ...(request.hasTransparency
@@ -1091,6 +1055,7 @@ function dependencies(product: FrameProduct, request: FrameProgramRequest): read
         ...(usesDeferred ? ["deferred-gbuf" as const] : []),
         ...((request.hasLit && !request.bootstrapShading) || request.fog ? ["local-light-work" as const] : []),
         ...(request.globalIllumination !== undefined ? ["indirect-diffuse" as const] : []),
+        ...(usesDeferred && isSssrProfile(request.reflectionProfile) ? ["indirect-specular" as const] : []),
         ...(request.physicalEnvironment &&
         (request.shadowProfile === "vsm-directional-high" ||
           request.shadowProfile === "vsm-directional-bounded")
@@ -1299,9 +1264,9 @@ function createProgram(request: FrameProgramRequest, key: string): FrameProgram 
     ...(usesDeferred ? ["surface-gbuffer" as const] : []),
     ...(request.aoProfile !== "off" ? ["contact-ao" as const] : []),
     ...(request.globalIllumination !== undefined ? ["global-illumination" as const] : []),
+    ...(usesDeferred && isSssrProfile(request.reflectionProfile) ? ["sssr" as const] : []),
     "surface",
     ...(needTemporalMask ? ["temporal-classification" as const] : []),
-    ...(isSssrProfile(request.reflectionProfile) ? ["sssr" as const] : []),
     ...(request.hasTransparency ? ["transparency" as const] : []),
     ...(request.hasTransparency || request.physicalEnvironment || request.environmentSource !== "none"
       ? ["environment-resolve" as const]

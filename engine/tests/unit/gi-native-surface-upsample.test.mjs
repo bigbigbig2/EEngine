@@ -41,8 +41,8 @@ test("native_gi_sample requires resolved probes and one geometry gate for biline
     globalIllumination: true
   }).source;
 
-  assert.match(shader, /let gi_weight = gi\.a;/);
-  assert.match(shader, /result\.visibility = vec4f\(NATIVE_GI_UNRESOLVED_SKY, 0\.25, 0\.0, 0\.0\);/);
+  assert.match(shader, /let gi_weight = gi\.a \* \(1\.0 - gi_far_fade\);/);
+  assert.match(shader, /result\.visibility = vec4f\(NATIVE_GI_UNRESOLVED_SKY, 0\.0, 0\.0, 0\.0\);/);
   assert.match(shader, /if !\(probe_meta\.a > 0\.0 && probe_meta\.b > 0\.0\)/);
   assert.match(shader, /if relative > 0\.15/);
   assert.match(shader, /if normal_dot < 0\.65/);
@@ -89,17 +89,18 @@ test("VSM receiver plane gradient clamps grazing slopes to [-8, 8] while preserv
   assert.ok(Math.abs(grazing[0]) <= 0.0801, `grazing bevel bounded: ${grazing[0]}`);
 });
 
-test("G4a bilateral rough specular, SDF overflow UNKNOWN, relaxed same-depth crease fallback & trimmed prefilter", () => {
-  const rsSrc = readFileSync(new URL("../../src/shaders/gi/gi_rough_specular.ts", import.meta.url), "utf8");
-  assert.match(rsSrc, /let isTile16 =/, "G4a Tier 3 must use 16-px bilateral probe gather");
-  assert.match(rsSrc, /let checker = \(\(id\.x \+ id\.y \+ gi_rs_params\.budget\.w\) & 1u\) == 0u;/);
-  assert.match(rsSrc, /let indoorOccluded = !probeValid \|\| bSkyVis < 0\.08;/);
+test("Wave 3 Unified Reflections inline GI oct, HW-trilinear r8unorm SDF EMPTY/UNKNOWN, and relaxed crease fallback", () => {
+  const reflSrc = readFileSync(new URL("../../src/shaders/sssr/sssr_intersect.ts", import.meta.url), "utf8");
+  assert.match(reflSrc, /fn refl_sample_gi_oct\(/, "Unified Reflections must sample GI octFiltered inline for rough misses");
+  assert.match(reflSrc, /mirror_queue_out\[m_slot\]/, "Mirror misses (r < 0.15) must emit 4x2 subtile SDF queue");
 
   const wsSrc = readFileSync(new URL("../../src/shaders/gi/gi_world_sdf.ts", import.meta.url), "utf8");
   const wtSrc = readFileSync(new URL("../../src/shaders/gi/gi_world_trace.ts", import.meta.url), "utf8");
   assert.match(wsSrc, /export const GI_WORLD_SDF_K_COMPOSE = 128;/);
-  assert.match(wsSrc, /packed = 0xfffffffeu;/);
-  assert.match(wtSrc, /if raw == 0xfffffffeu \{ return 2u; \}/);
+  assert.match(wsSrc, /GI_WORLD_SDF_PAGE_EMPTY = 0xfffffffe/);
+  assert.match(wsSrc, /GI_WORLD_SDF_PAGE_UNKNOWN = 0xffffffff/);
+  assert.match(wtSrc, /GI_WORLD_TRACE_PAGE_EMPTY/);
+  assert.match(wtSrc, /GI_WORLD_TRACE_PAGE_UNKNOWN/);
 
   const nsSrc = readFileSync(new URL("../../src/shaders/native/native_surface.ts", import.meta.url), "utf8");
   assert.match(nsSrc, /var best_crease_w = 0\.0;/, "8-ring must keep depth-guarded crease fallback");

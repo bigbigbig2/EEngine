@@ -5,12 +5,8 @@ verifies:
   files:
     - engine/src/render/reflections/ScreenSpaceReflectionsSettings.ts
     - engine/src/render/assets/sssr/source.json
-    - engine/src/shaders/sssr/sssr_work_prepare.ts
-    - engine/src/shaders/sssr/sssr_classify.ts
     - engine/src/shaders/sssr/sssr_intersect.ts
     - engine/src/shaders/sssr/sssr_temporal.ts
-    - engine/src/shaders/sssr/sssr_spatial.ts
-    - engine/src/shaders/sssr/sssr_composite.ts
     - engine/src/render/program/FrameProgram.ts
     - engine/src/render/pipeline/RendererCore.ts
 ---

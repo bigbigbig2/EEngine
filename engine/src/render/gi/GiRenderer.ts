@@ -6,6 +6,7 @@ import type { GeometryPageStreamingRuntimeV1 } from "../../gpu/GeometryPageStrea
 import type { ResourceHandle } from "../../gpu/ResourceAccounting.js";
 import type { VirtualGeometryResidency } from "../../gpu/VirtualGeometryResidency.js";
 import type { PhysicalEnvironmentView } from "../environment/PhysicalEnvironmentRuntime.js";
+import type { PrevLitHistorySnapshot } from "../PrevLitHistory.js";
 import type { NativeSurfaceGeometry } from "../surface/NativeSurface.js";
 import type { GPUViewContext } from "../ViewContext.js";
 import type { GlobalIlluminationSettings } from "./GlobalIlluminationSettings.js";
@@ -20,10 +21,8 @@ import {
 } from "./GiSceneLease.js";
 import { GiSceneMaterials } from "./GiSceneMaterials.js";
 import { GiSceneQuery } from "./GiSceneQuery.js";
-import { GiRoughSpecular } from "./GiRoughSpecular.js";
 import { GiScreenProbes } from "./GiScreenProbes.js";
 import { GiSurfaceCache } from "./GiSurfaceCache.js";
-import { GiWorldRadianceCache } from "./GiWorldRadianceCache.js";
 import { GiWorldSdf } from "./GiWorldSdf.js";
 import {
   GI_SCREEN_PROBE_GEOMETRY_BYTES,
@@ -91,10 +90,9 @@ const LIGHTING_EVENT_LUMINANCE = 0.2;
  * multi-bounce SurfaceCache + WRC + screen-probe updates before handing off to steady EMA (stage 2). */
 const LIGHTING_RESPONSE_FAST_FRAMES = 10;
 const LIGHTING_RESPONSE_FRAMES = 36;
-/** Coarse SDF clipmap half-radius per profile (design §3.6 docking table); also sizes the
- * GiSceneLease geometry window until G1's World SDF compose reads this itself. */
+/** Coarse SDF clipmap half-radius per profile (Wave 3: 0.50 m coarse voxel -> +-40.25 m). */
 const COARSE_HALF: Readonly<Record<GlobalIlluminationSettings["profile"], number>> =
-  Object.freeze({ performance: 32, quality: 40 });
+  Object.freeze({ performance: 42, quality: 42 });
 
 /**
  * Production GI owner for one scene world and device epoch: the only producer of
@@ -138,12 +136,8 @@ export class GiRenderer {
    * joint responsibility), not a step 4 gap. */
   private surfaceCache: GiSurfaceCache | null = null;
   private surfaceCachePending: Promise<void> | null = null;
-  private worldRadianceCache: GiWorldRadianceCache | null = null;
-  private worldRadianceCachePending: Promise<void> | null = null;
   private screenProbes: GiScreenProbes | null = null;
   private screenProbesPending: Promise<void> | null = null;
-  private roughSpecular: GiRoughSpecular | null = null;
-  private roughSpecularPending: Promise<void> | null = null;
   private lightGrid: GiLightGrid | null = null;
   private readonly dynamicClassifier = new GiDynamicClassifier();
   private lastSceneRevision = -1;
@@ -327,9 +321,7 @@ export class GiRenderer {
     return Promise.all([
       GiWorldSdf.prewarm(device, priority),
       GiSurfaceCache.prewarm(device, options.physical, priority),
-      GiWorldRadianceCache.prewarm(device, options.physical, priority),
       GiScreenProbes.prewarm(device, { octSize, physical: options.physical }, priority),
-      GiRoughSpecular.prewarm(device, options.physical, priority),
       // Pre-warm the uncached direct-bank trace shader (large scenes like Bistro exceed
       // the 48 MiB decoded triangle cache budget and select uncached tracing at lease build).
       GiSceneQuery.prewarm(device, false, false, priority),
@@ -438,12 +430,6 @@ export class GiRenderer {
         this.surfaceCache = owner;
       }, (error) => { this.failure = error; }).finally(() => { this.surfaceCachePending = null; });
     }
-    if (this.worldRadianceCache === null && this.worldRadianceCachePending === null) {
-      this.worldRadianceCachePending = GiWorldRadianceCache.create(device, accounting, initialPhysical).then((owner) => {
-        if (this.stopped) { void owner.retire(); return; }
-        this.worldRadianceCache = owner;
-      }, (error) => { this.failure = error; }).finally(() => { this.worldRadianceCachePending = null; });
-    }
     if (this.screenProbes === null && this.screenProbesPending === null) {
       this.screenProbesPending = GiScreenProbes.create(device, accounting, {
         octSize: initialOctSize,
@@ -452,12 +438,6 @@ export class GiRenderer {
         if (this.stopped) { void owner.retire(); return; }
         this.screenProbes = owner;
       }, (error) => { this.failure = error; }).finally(() => { this.screenProbesPending = null; });
-    }
-    if (this.roughSpecular === null && this.roughSpecularPending === null) {
-      this.roughSpecularPending = GiRoughSpecular.create(device, accounting, initialPhysical).then((owner) => {
-        if (this.stopped) { void owner.retire(); return; }
-        this.roughSpecular = owner;
-      }, (error) => { this.failure = error; }).finally(() => { this.roughSpecularPending = null; });
     }
     if (this.lightGrid === null) {
       this.lightGrid = new GiLightGrid(device, accounting);
@@ -527,6 +507,7 @@ export class GiRenderer {
     readonly instanceId?: GPUTexture;
     readonly gbufRt2?: GPUTexture;
     readonly gbufFrameIndex?: number;
+    readonly prevLit?: PrevLitHistorySnapshot | null;
   }): void {
     void resources;
     const command = frame.command;
@@ -609,15 +590,13 @@ export class GiRenderer {
         if (!events.clear && g3aStep.dirtyBoxes.length > 0) {
           worldSdf?.invalidateBoxes(g3aStep.dirtyBoxes);
         }
-        worldSdf?.compose(command, generation, input.products, refCam, view?.forward);
 
         const lightSync = this.lightGrid?.sync(input.lights, refCam) ?? { changed: false, fullReset: false, dirtyBoxes: [] };
 
         if (surfaceCache !== null && worldSdf !== null && materials !== null) {
-          const wrc = this.worldRadianceCache;
+          generation.query.ensureTopLevelBuilt(command);
           if (events.clear) {
             surfaceCache.invalidateFull(command);
-            wrc?.invalidateFull(command);
           } else {
             if (events.environment || events.sunDirection || events.sunIntensity) {
               surfaceCache.invalidateEnvironment(command);
@@ -633,9 +612,6 @@ export class GiRenderer {
                   : lightSync.dirtyBoxes;
             if (combinedBoxes.length > 0) {
               surfaceCache.setDirtyBoxes(combinedBoxes);
-              wrc?.setDirtyBoxes(combinedBoxes);
-            } else {
-              wrc?.setDirtyBoxes([]);
             }
           }
           let feedback: GPUBuffer | undefined;
@@ -653,6 +629,9 @@ export class GiRenderer {
           const worldLightingResponse: 0 | 1 | 2 = input.frameIndex < this.responseUntil
             ? (this.responseUntil - input.frameIndex > LIGHTING_RESPONSE_FRAMES - LIGHTING_RESPONSE_FAST_FRAMES ? 1 : 2)
             : 0;
+          // Wave 3: coalesce World SDF compose + Surface Cache step into 1 Compute Pass Scope (`GI/World`).
+          const worldPass = command.beginComputePass({ label: "GI/World" }, 326);
+          worldSdf.compose(command, generation, input.products, refCam, view?.forward, worldPass);
           surfaceCache.step(command, generation, {
             query: generation.query,
             materials,
@@ -667,18 +646,9 @@ export class GiRenderer {
             lightingResponse: worldLightingResponse,
             lightGrid: this.lightGrid?.resources,
             feedback
-          });
-          if (wrc !== null && wrc.ready) {
-            wrc.step(command, {
-              worldSdf,
-              surfaceCache,
-              referenceCamera: refCam,
-              physical: input.physical,
-              authoredEnvironment: input.authoredEnvironment,
-              frameIndex: frame.serial,
-              lightingResponse: worldLightingResponse,
-            });
-          }
+          }, worldPass);
+        } else {
+          worldSdf?.compose(command, generation, input.products, refCam, view?.forward);
         }
         if (this.oracleEncodeHook !== null && worldSdf !== null && surfaceCache !== null) {
           this.oracleEncodeHook(command, {
@@ -727,9 +697,9 @@ export class GiRenderer {
         instanceId: resources.instanceId,
         gbufRt2: resources.gbufRt2,
         gbufFrameIndex: resources.gbufFrameIndex,
+        prevLit: resources.prevLit ?? null,
         worldSdf: this.worldSdf,
         surfaceCache: this.surfaceCache,
-        worldRadianceCache: this.worldRadianceCache,
         physical: input.physical,
         authoredEnvironment: input.authoredEnvironment,
         wind: this.graphics.globalWind.bindings,
@@ -737,72 +707,18 @@ export class GiRenderer {
     }
   }
 
-  /** Captures post-NativeSurface HDR lit color for next frame's Pass 2B2 screen-hit shading. */
-  encodeCaptureLit(
-    frame: GiRendererFrame,
-    resources: {
-      readonly litColor: GPUTexture;
-      readonly depth: GPUTexture;
-      readonly instanceId?: GPUTexture;
-      readonly visibility?: GPUTexture;
-      readonly preExposure: GPUBuffer;
-    } | null
-  ): void {
-    if (!frame.active || this.oracleProbeOverride !== null || this.screenProbes === null) {
-      return;
+  /** Read-only World SDF + Surface Cache handles for Wave 3 Unified Reflections mirror (`r < 0.15`) fallback. */
+  get reflectionWorldFallback(): { readonly worldSdf: GiWorldSdf; readonly surfaceCache: GiSurfaceCache } | null {
+    if (
+      this.stopped ||
+      this.worldSdf === null ||
+      !this.worldSdf.ready ||
+      this.surfaceCache === null ||
+      !this.surfaceCache.ready
+    ) {
+      return null;
     }
-    this.screenProbes.encodeCaptureLit(frame.command, {
-      view: frame.input.view,
-      source: resources,
-    });
-  }
-
-  /** True when G4a rough-specular fallback pipelines and World GI owners are live. */
-  get roughSpecularReady(): boolean {
-    return (
-      !this.stopped &&
-      this.roughSpecular !== null &&
-      this.roughSpecular.ready &&
-      this.worldSdf !== null &&
-      this.worldSdf.ready &&
-      this.surfaceCache !== null &&
-      this.surfaceCache.ready
-    );
-  }
-
-  /** G4a: encodes SSSR-miss rough-specular fallback between SSSR intersect and temporal. */
-  encodeRoughSpecularFallback(
-    encoder: GPUCommandEncoder,
-    frame: GiRendererFrame,
-    params: {
-      readonly fullWidth: number;
-      readonly fullHeight: number;
-      readonly workWidth: number;
-      readonly workHeight: number;
-      readonly lobe: number;
-      readonly invViewProjection: ArrayLike<number>;
-      readonly invView: ArrayLike<number>;
-      readonly rawTexture: GPUTexture;
-      readonly rayLengthTexture: GPUTexture;
-      readonly workSurface: GPUBuffer;
-      readonly currentExposure: GPUBuffer;
-      readonly classifyIndirect?: { readonly buffer: GPUBuffer; readonly offset: number };
-    }
-  ): void {
-    if (!this.roughSpecularReady || !frame.active) return;
-    this.roughSpecular!.encode(encoder, {
-      ...params,
-      frameIndex: frame.serial,
-      profile: this.settings.profile,
-      probeSh0: frame.diffuse,
-      probeSh1: frame.visibility,
-      probeMeta: frame.identity,
-      worldSdf: this.worldSdf!,
-      surfaceCache: this.surfaceCache!,
-      worldRadianceCache: this.worldRadianceCache,
-      physical: frame.input.physical,
-      authoredEnvironment: frame.input.authoredEnvironment,
-    });
+    return { worldSdf: this.worldSdf, surfaceCache: this.surfaceCache };
   }
 
   /** Test-only oracle hook setter (no production code path calls this). */
@@ -833,7 +749,7 @@ export class GiRenderer {
    * World SDF owner's tracing resources (fine/coarse page tables + atlases), once both
    * exist. No production code path reads this getter. */
   get oracleWorldState(): { readonly generation: GiSceneGeneration; readonly worldSdf: GiWorldSdf;
-    readonly surfaceCache: GiSurfaceCache | null; readonly worldRadianceCache: GiWorldRadianceCache | null;
+    readonly surfaceCache: GiSurfaceCache | null;
     readonly materials: GiSceneMaterials | null;
     readonly screenProbes: GiScreenProbes | null;
     readonly vtFeedback: { readonly attempted: number; readonly succeeded: number; readonly threw: number;
@@ -844,7 +760,6 @@ export class GiRenderer {
       generation,
       worldSdf: this.worldSdf,
       surfaceCache: this.surfaceCache,
-      worldRadianceCache: this.worldRadianceCache,
       materials: this.materialsOwner,
       screenProbes: this.screenProbes,
       vtFeedback: { ...this.vtFeedbackStats }
@@ -872,8 +787,7 @@ export class GiRenderer {
       worldBytes:
         (generation?.query.byteLength ?? 0) +
         (this.materialsOwner?.byteLength ?? 0) +
-        (this.worldSdf?.byteLength ?? 0) +
-        (this.worldRadianceCache?.byteLength ?? 0),
+        (this.worldSdf?.byteLength ?? 0),
       screenBytes: this.screenProbes?.byteLength ?? 0,
       buildBacklog: this.worldSdf?.diagnostics.backlog ?? null,
       leaseGeneration: generation?.serial ?? 0,
@@ -884,15 +798,9 @@ export class GiRenderer {
       probesPerUpdate: this.screenProbes?.ready ? giScreenProbeGrid(1920, 1080).count : 0,
       viewSnapshot: false,
       viewSerial: -1,
-      // Anchor A1 change-source counters (diagnostics; no GI consumer yet).
       changeCounters: this.lastChangeCounters,
-      // G1 step 2 diagnostics (world SDF composition; see GiWorldSdf.diagnostics for detail).
       worldSdf: this.worldSdf?.diagnostics ?? null,
-      // G1 step 4 diagnostics (surface cache birth/update/invalidate counters).
       surfaceCache: this.surfaceCache?.diagnostics ?? null,
-      // G6-W diagnostics (sparse World Radiance Cache).
-      worldRadianceCache: this.worldRadianceCache?.diagnostics ?? null,
-      // G3a / G3b diagnostics (dynamic classification & World local light grid).
       dynamicClassifier: Object.freeze({
         dynamicCount: this.dynamicClassifier.dynamicCount,
         promotions: this.dynamicClassifier.promotions,
@@ -906,11 +814,6 @@ export class GiRenderer {
         globalOverflows: this.lightGrid.globalOverflows,
         rebuilds: this.lightGrid.rebuilds,
       }),
-      roughSpecular: this.roughSpecular === null ? null : Object.freeze({
-        ready: this.roughSpecular.ready,
-        dispatches: this.roughSpecular.dispatches,
-        bytes: this.roughSpecular.byteLength,
-      })
     });
   }
 
@@ -926,17 +829,15 @@ export class GiRenderer {
     this.stopped = true;
     for (const view of [...this.views.keys()]) this.retireView(view);
     const lease = this.lease, materials = this.materialsOwner, materialLease = this.materialLease, worldSdf = this.worldSdf,
-      surfaceCache = this.surfaceCache, worldRadianceCache = this.worldRadianceCache,
-      screenProbes = this.screenProbes, lightGrid = this.lightGrid, roughSpecular = this.roughSpecular;
+      surfaceCache = this.surfaceCache,
+      screenProbes = this.screenProbes, lightGrid = this.lightGrid;
     this.lease = null;
     this.materialsOwner = null;
     this.materialLease = null;
     this.worldSdf = null;
     this.surfaceCache = null;
-    this.worldRadianceCache = null;
     this.screenProbes = null;
     this.lightGrid = null;
-    this.roughSpecular = null;
     const releaseQueryDemand = this.releaseQueryDemand;
     this.releaseQueryDemand = null;
     // Owners replaced but not yet released go with the owner, after the same fence.
@@ -951,9 +852,7 @@ export class GiRenderer {
       await lease?.retire();
       await materials?.retire();
       materialLease?.release();
-      await roughSpecular?.retire();
       await screenProbes?.retire();
-      await worldRadianceCache?.retire();
       await worldSdf?.retire();
       await surfaceCache?.retire();
       lightGrid?.destroy();

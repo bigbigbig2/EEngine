@@ -14,7 +14,7 @@ import {
   virtualTextureSampleWgsl
 } from "../virtual_texture.js";
 import type { NativeMaterialProgram } from "./native_material.js";
-import { isSssrProfile, sssrReceiverWriteWgsl, type SssrProfile } from "../../render/reflections/SssrAbi.js";
+import { type SssrProfile } from "../../render/reflections/SssrAbi.js";
 import { GPU_INSTANCE_FLAGS, GPU_INSTANCE_RECORD_STRIDE } from "../../gpu/GpuInstanceAbi.js";
 import {
   selectAppearanceProductProgram,
@@ -513,11 +513,11 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
           crease_vis += vec4f(sky_conf.x * 0.5, react_flags.x, react_flags.y, sky_conf.y) * cw;
           best_crease_w += cw;
         }
-      } else {
-        // Thin-feature silhouette ambient healer (curbs, railings, wires, chair legs whose 1/4-res
-        // neighbors picked background geometry): inverse-luminance weighting keeps indoor dark
-        // corridors leak-proof while preventing outdoor thin features from strobing to 0.002 black.
-        let sw = ring_w * (1.0 / (1.0 + rel * 2.0)) * (0.25 + 0.75 * saturate(raw_nd * 0.5 + 0.5)) * inv_lum;
+      } else if rel <= 0.65 && raw_nd >= 0.0 {
+        // Thin-feature silhouette ambient healer (curbs, railings, wires bordering open sky):
+        // bounded to rel <= 0.65 & same-facing normals + sky-border gate below so far background
+        // behind a foreground silhouette can never contaminate foreground GI.
+        let sw = ring_w * (1.0 / (1.0 + rel * 2.0)) * (0.25 + 0.75 * saturate(raw_nd)) * inv_lum;
         if sw > 1e-9 {
           sil_dc += dc * sw;
           sil_vis += vec4f(sky_conf.x, react_flags.x, react_flags.y, max(sky_conf.y, 0.55)) * sw;
@@ -556,7 +556,7 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
         sh_b = mix(cb, sh_b, ring_cover);
         vis = mix(cvis, vis, ring_cover_f);
       }
-    } else if !has_fb && sil_w > 1e-9 {
+    } else if !has_fb && sky_empty_cnt >= 2u && sil_w > 1e-9 {
       let inv_s = 1.0 / sil_w;
       let dc = sil_dc * inv_s;
       sh_r = ${H4}(${H}(dc.r), 0.0, 0.0, 0.0);
@@ -825,9 +825,6 @@ export function nativeSurfaceBindingGroups(
   for (let binding = 11; binding < 11 + bankCount; binding++) {
     geometry.push(read(binding));
   }
-  if (!deferred && isSssrProfile(profile.reflections)) {
-    geometry.push({ binding: 15, visibility: COMPUTE, buffer: { type: "storage" } });
-  }
   if (nativeSurfaceNeedsColdInstances(profile)) {
     geometry.push(read(16));
   }
@@ -1072,12 +1069,6 @@ const BOOTSTRAP_RECIPROCAL_PI: f32 = 0.31830988618379067154;
   let emissive = max(${vector("emissive", "vec3f(0.0)")}, vec3f(0.0));
 ${solar}
   let color = base * (solar + vec3f(0.035)) + emissive;
-  ${
-    isSssrProfile(profile.reflections)
-      ? `let reflection_face = native_face_normal(resolved.world_plane.xyz, resolved_position);
-  sssr_write_receiver(pixel.y * settings.dimensions.x + pixel.x, vec4f(reflection_face, 1.0), vec4f(reflection_face, 1.0), vec4f(0.0), vec4f(0.0, 0.0, 0.0, 1.0));`
-      : ""
-  }
 `;
     }
     return { lighting: solarDeclarations, material: bootstrapMaterial };
@@ -1189,7 +1180,6 @@ ${OPAQUE_DEFERRED_PACK_WGSL}
 `;
     return { lighting: deferredLighting, material: deferredMaterial };
   }
-  const reflections = isSssrProfile(profile.reflections);
   const gi = !!profile.finalPixel && !!profile.globalIllumination && !profile.bootstrap && !profile.unlit;
   const surfaceWeather = !profile.unlit && !profile.forward && !profile.bootstrap && profile.surfaceWeather !== false;
   const foliageOptics = !profile.unlit && !profile.forward && !profile.bootstrap && profile.foliageOptics !== false;
@@ -1344,26 +1334,6 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
   }
   let specular = radiance * environment_dfg_single_scatter(dfg, material.specularF0) * base_specular_ao;
   ${
-    reflections
-      ? `let alpha = unpack2x16float(pack2x16float(vec2f(material.roughness * material.roughness, material.coatRoughness * material.coatRoughness)));
-  let selected_base = alpha.x < bitcast<f32>(route.w) && lighting_mode != 7u;
-  let selected_coat = ${profile.reflections === "base-coat" ? "true" : "false"} && alpha.y < bitcast<f32>(route.w) && material.coatFactor > 0.0 && lighting_mode != 6u;
-  let base_response = environment_dfg_single_scatter(dfg, material.specularF0) * base_attenuation * base_specular_ao;
-  let coat_response_ao = coat_response * coat_specular_ao;
-  let coat_radiance_ao = coat_radiance * coat_specular_ao;
-  let base_route_weight = sssr_roughness_weight(alpha.x, bitcast<f32>(route.w));
-  let coat_route_weight = sssr_roughness_weight(alpha.y, bitcast<f32>(route.w));
-  reflection_response = vec4f(select(vec3f(0.0), base_response * base_route_weight, selected_base), select(0.0, coat_response_ao * coat_route_weight, selected_coat));
-  reflection_baseline = select(vec3f(0.0), radiance * base_response * base_route_weight, selected_base) + select(vec3f(0.0), coat_radiance_ao * coat_route_weight, selected_coat);
-  reflection_flags = 1u | select(0u, 2u, selected_base) | select(0u, 4u, selected_coat);
-  if (lighting_mode == 2u) {
-    reflection_response = vec4f(0.0);
-    reflection_baseline = vec3f(0.0);
-    reflection_flags = 1u;
-  }`
-      : ""
-  }
-  ${
     gi && profile.diagnostic
       ? "native_gi_debug(irradiance * RECIPROCAL_PI * diffuse_ao, gi, gi_visibility, occlusion.material_visibility * gi_contact, pixel, saturate(dot(normal, direction)), gi_far_fade);"
       : ""
@@ -1428,12 +1398,6 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
       ? `native_surface_debug_rgb = color;
   if settings.source_payload.z == ${NATIVE_SURFACE_DEBUG_MODE.normal}u { native_surface_debug_rgb = normal * 0.5 + 0.5; }
   if settings.source_payload.z == ${NATIVE_SURFACE_DEBUG_MODE.roughness}u { native_surface_debug_rgb = vec3f(0.0); }`
-      : ""
-  }
-  ${
-    reflections
-      ? `let reflection_face = native_face_normal(resolved.world_plane.xyz, resolved_position);
-  sssr_write_receiver(pixel.y * settings.dimensions.x + pixel.x, vec4f(reflection_face, 1.0), vec4f(reflection_face, 1.0), vec4f(0.0), vec4f(0.0, 0.0, 0.0, 1.0));`
       : ""
   }
 `
@@ -1530,14 +1494,6 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
   let view_depth = max(-(settings.view_matrix * vec4f(position, 1.0)).z, 1e-4);
   let occlusion = native_surface_occlusion(pixel, mapped_normal, material.occlusion);
 ${materialLighting}
-  ${
-    reflections
-      ? `let reflection_alpha = unpack2x16float(pack2x16float(vec2f(material.roughness * material.roughness, material.coatRoughness * material.coatRoughness)));
-  sssr_write_receiver(pixel.y * settings.dimensions.x + pixel.x,
-    vec4f(mapped_normal, reflection_alpha.x), vec4f(material.coatNormal, reflection_alpha.y), reflection_response,
-    vec4f(eengine_linear_rec709_to_rec2020(reflection_baseline) * settings.camera_position_exposure.w, f32(reflection_flags)));`
-      : ""
-  }
 `;
   return { lighting, material };
 }
@@ -1653,7 +1609,6 @@ export function nativeSurfaceWgsl(
     needs |= (1 << 5) | (1 << 7);
   }
   const deferred = isDeferredLightingProfile(profile);
-  const reflections = !deferred && isSssrProfile(profile.reflections);
   // Unlit and bootstrap shading return before the GI helpers are emitted
   // (nativeSurfaceShadingWgsl); they receive no GI, so no GI reactivity either.
   const gi = !deferred && !!profile.finalPixel && !!profile.globalIllumination && !profile.bootstrap && !profile.unlit;
@@ -1891,15 +1846,6 @@ ${
 @group(0) @binding(${OPAQUE_DEFERRED_RT2_BINDING}) var deferred_rt2: texture_storage_2d<${OPAQUE_DEFERRED_RT2_FORMAT}, write>;
 @group(0) @binding(${OPAQUE_DEFERRED_RT3_BINDING}) var deferred_rt3: texture_storage_2d<${OPAQUE_DEFERRED_RT3_FORMAT}, write>;`
     : "@group(0) @binding(7) var hdr: texture_storage_2d<rgba16float, write>;"
-}
-${
-  reflections
-    ? `@group(0) @binding(15) var<storage, read_write> reflection_receivers: array<u32>;
-${sssrReceiverWriteWgsl(profile.reflections === "base-coat" ? 2 : 1)}
-var<private> reflection_response: vec4f;
-var<private> reflection_baseline: vec3f;
-var<private> reflection_flags: u32 = 1u;`
-    : ""
 }
 
 ${reactiveDeclaration}

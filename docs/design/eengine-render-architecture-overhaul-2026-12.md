@@ -41,9 +41,8 @@ verifies:
     - engine/src/assets/geometry-product/ResidentClusterPage.ts
     - engine/src/render/gi/GiWorldSdf.ts
     - engine/src/render/gi/GiSurfaceCache.ts
-    - engine/src/render/gi/GiWorldRadianceCache.ts
     - engine/src/render/gi/GiScreenProbes.ts
-    - engine/src/render/gi/GiRoughSpecular.ts
+    - engine/src/render/PrevLitHistory.ts
     - engine/src/shaders/gi/gi_world_sdf.ts
     - engine/src/shaders/gi/gi_screen_probe.ts
     - engine/src/render/reflections/SssrRuntime.ts

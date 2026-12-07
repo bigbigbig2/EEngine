@@ -844,7 +844,7 @@ test("Temporal policy publishes one demanded Native/upscale/bypass graph", () =>
   assert.throws(() => buildFrameProgram({ ...scene, fsr3Enabled: false }), /equal internal and output/);
 });
 
-test("SSSR declares finite opaque correction and selected debug dependencies", () => {
+test("Wave 3 Unified Reflections run before Pass 2B (Option A) and expose half-res indirect-specular", () => {
   const off = buildFrameProgram(scene);
   const on = buildFrameProgram({ ...scene, reflectionProfile: "base-coat" });
   const base = buildFrameProgram({ ...scene, reflectionProfile: "base" });
@@ -852,19 +852,17 @@ test("SSSR declares finite opaque correction and selected debug dependencies", (
   assert.deepEqual(base.products, on.products);
   assert.notEqual(base.key, buildFrameProgram({ ...scene, reflectionProfile: "base", reflectionDebugLobe: 1 }).key);
   assert.notEqual(on.key, off.key);
-  for (const product of [
-    "reflection-surface",
-    "hzb",
-    "indirect-specular",
-    "opaque-reflected-radiance",
-  ]) {
+  for (const product of ["deferred-gbuf", "hzb", "indirect-specular"]) {
     assert.ok(on.products.includes(product));
-    if (product !== "hzb") {
+    if (product === "indirect-specular") {
       assert.ok(!off.products.includes(product));
     }
   }
-  assert.ok(on.stages.indexOf("surface") < on.stages.indexOf("sssr"));
-  assert.ok(on.stages.indexOf("sssr") < on.stages.indexOf("environment-resolve"));
+  assert.ok(!on.products.includes("reflection-surface"), "retired reflection-surface must not exist");
+  assert.ok(!on.products.includes("opaque-reflected-radiance"), "retired full-res HDR copy must not exist");
+  assert.ok(on.stages.indexOf("surface-gbuffer") < on.stages.indexOf("sssr"));
+  assert.ok(on.stages.indexOf("sssr") < on.stages.indexOf("surface"));
+  assert.ok(on.facts.find((f) => f.product === "indirect-specular").consumers.includes("surface"));
   const debug = buildFrameProgram({
     ...scene,
     reflectionProfile: "base-coat",

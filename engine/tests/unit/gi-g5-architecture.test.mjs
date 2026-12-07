@@ -3,10 +3,9 @@ import assert from "node:assert/strict";
 import {
   GI_SCREEN_PROBE_OCT_SIZE,
   GI_SCREEN_PROBE_TILE,
+  giEdgeStabilizeWgsl,
   giPixelDenoiseDiv,
   giPixelDenoiseGrid,
-  giPixelSpatialFilterWgsl,
-  giPixelTemporalResolveWgsl,
   giScreenProbeGrid,
   giScreenProbeOctSpatialShWgsl,
   giScreenProbeOctTemporalWgsl,
@@ -77,26 +76,14 @@ test("G6-P Pass 1/2A/3A/3B/5A/5B WGSL contracts & layout:auto Group 1 exact stat
   assert.match(octSpat, /if fcLen <= 0\.03 \|\| dot\(fromCenter, cN\) <= 0\.0/);
   assert.match(octSpat, /let invOmega = 0\.5 \/ omegaSum;/);
 
-  const pxTemp = giPixelTemporalResolveWgsl();
-  assert.match(pxTemp, /fn gi_pixel_temporal_resolve\(/);
-  assert.match(pxTemp, /gi_world_irradiance\(worldPos, geoN\)/);
-  assert.match(pxTemp, /let wDc = worldIrr\.diffuse \* GI_PROBE_INTERNAL_SCALE;/);
-  assert.match(pxTemp, /let sigmaL = sqrt\(varL\)/);
-  // Confirm Pass 5A entry point does NOT call gi_world_radiance (which would pull in unused bindings 2/3/5)
-  const pxEntry = pxTemp.slice(pxTemp.indexOf("fn gi_pixel_temporal_resolve("));
-  assert.doesNotMatch(pxEntry, /gi_world_radiance\(/);
-  assert.doesNotMatch(pxEntry, /gi_surface_cache_read_material|gi_surface_cache_read_geometry|gi_surface_cache_sun/);
-
-  const pxSpat1 = giPixelSpatialFilterWgsl(1, false);
-  const pxSpat2 = giPixelSpatialFilterWgsl(2, true);
-  assert.match(pxSpat1, /fn gi_pixel_spatial_filter\(/);
-  assert.match(pxSpat1, /let stepI = 1;/);
-  assert.match(pxSpat1, /gi_out_moments/);
-  assert.match(pxSpat1, /let phiLum = max\(4\.0 \* sigmaLum, cLum \* 0\.35\) \+ 1e-4;/);
-  assert.match(pxSpat1, /let lumW =/);
-  assert.match(pxSpat2, /let stepI = 2;/);
-  assert.match(pxSpat2, /gi_out_meta/);
-  assert.match(pxSpat2, /GI_PROBE_INTERNAL_INV_SCALE/);
+  const edgeStab = giEdgeStabilizeWgsl();
+  assert.match(edgeStab, /fn gi_edge_stabilize\(/);
+  assert.match(edgeStab, /gi_world_irradiance\(worldPos, geoN\)/);
+  assert.match(edgeStab, /let polishW = select\(1\.0, saturate\(\(6\.0 - cHist\) \/ 5\.0\), cValid\);/);
+  // Confirm Edge Stabilizer entry point does NOT call gi_world_radiance (read-only lookup only)
+  const stabEntry = edgeStab.slice(edgeStab.indexOf("fn gi_edge_stabilize("));
+  assert.doesNotMatch(stabEntry, /gi_world_radiance\(/);
+  assert.doesNotMatch(stabEntry, /gi_surface_cache_read_material|gi_surface_cache_read_geometry|gi_surface_cache_sun/);
 
   const probeShS2 = giScreenProbeShSpatialWgsl(2);
   assert.match(probeShS2, /fn gi_screen_probe_sh_spatial\(/);
@@ -111,7 +98,7 @@ if (typeof globalThis.GPUTextureUsage === "undefined") {
   globalThis.GPUTextureUsage = { COPY_SRC: 1, COPY_DST: 2, TEXTURE_BINDING: 4, STORAGE_BINDING: 8 };
 }
 
-test("G6-P GiScreenProbes mock-GPU lifecycle: 9 passes (no À-Trous), div=4/2 outputs, abort rollback, VRAM <= 30 MiB @1080p perf", async () => {
+test("Wave 3 GiScreenProbes mock-GPU lifecycle: 1 coalesced Compute Pass Scope, div=4/2 outputs, abort rollback, VRAM <= 24 MiB @1080p perf", async () => {
   const destroyed = { tex: 0, buf: 0 };
   const created = { tex: 0, buf: 0 };
   const passLabels = [];
@@ -120,7 +107,7 @@ test("G6-P GiScreenProbes mock-GPU lifecycle: 9 passes (no À-Trous), div=4/2 ou
   const mockDevice = {
     features: new Set(["subgroups"]),
     lost: new Promise(() => {}),
-    queue: { writeBuffer() {} },
+    queue: { writeBuffer() {}, writeTexture() {} },
     createShaderModule({ label, code }) {
       return { label, code };
     },
@@ -149,7 +136,7 @@ test("G6-P GiScreenProbes mock-GPU lifecycle: 9 passes (no À-Trous), div=4/2 ou
       };
     },
     createBindGroup({ layout, entries }) {
-      if (layout.label === "GI/pixel temporal resolve" && layout.group === 1) {
+      if (layout.label === "GI/edge stabilize" && layout.group === 1) {
         g1BindingSets.push(entries.map((e) => e.binding).sort((a, b) => a - b));
       }
       return { layout, entries };
@@ -203,7 +190,18 @@ test("G6-P GiScreenProbes mock-GPU lifecycle: 9 passes (no À-Trous), div=4/2 ou
     camera: dummyBuf,
     geometry: { instances: dummyBuf, residentClusters: dummyBuf, banks: [dummyBuf, dummyBuf, dummyBuf, dummyBuf] },
     visibility: dummyTex,
-    worldSdf: { tracingResources: { fineTable: dummyBuf, coarseTable: dummyBuf, fineAtlas: dummyTex, coarseAtlas: dummyTex, window: dummyBuf } },
+    worldSdf: {
+      tracingResources: {
+        fineTable: dummyBuf,
+        coarseTable: dummyBuf,
+        fineAtlas: dummyTex,
+        coarseAtlas: dummyTex,
+        fineAtlasView: {},
+        coarseAtlasView: {},
+        window: dummyBuf,
+        linearSampler: {},
+      },
+    },
     surfaceCache: {
       lookupResources: {
         keys: dummyBuf, life: dummyBuf, geometry: dummyBuf, material: dummyBuf,
@@ -215,22 +213,7 @@ test("G6-P GiScreenProbes mock-GPU lifecycle: 9 passes (no À-Trous), div=4/2 ou
   };
 
   probes.encode(mockCommand, encodeInput);
-  assert.deepEqual(passLabels, [
-    "GI/screen probe setup",
-    "GI/screen march",
-    "GI/screen march prepare",
-    "GI/screen world resolve",
-    "GI/screen hit resolve",
-    "GI/screen oct temporal",
-    "GI/screen oct spatial sh",
-    "GI/screen probe sh spatial s2",
-    "GI/screen probe sh spatial s3",
-    "GI/world brick sh inject",
-    "GI/world brick sh resolve",
-    "GI/pixel temporal resolve",
-    "GI/pixel spatial atrous s1",
-    "GI/pixel spatial atrous s2",
-  ]);
+  assert.deepEqual(passLabels, ["GI/ScreenProbes"]);
   assert.deepEqual(g1BindingSets, [[0, 1, 4, 6]]);
 
   assert.equal(typeof abortCb, "function");

@@ -201,7 +201,7 @@ export async function runGiSdfTraceSponzaGpu() {
         return Math.abs(outside + inside);
       };
       const levels = [{ fine: true, voxel: 0.1, table: xvalTracing.fineTable, atlas: xvalTracing.fineAtlas, band: 0.4 },
-        { fine: false, voxel: 0.4, table: xvalTracing.coarseTable, atlas: xvalTracing.coarseAtlas, band: 1.6 }];
+        { fine: false, voxel: 0.5, table: xvalTracing.coarseTable, atlas: xvalTracing.coarseAtlas, band: 2.0 }];
       const tableCache = new Map();
       const readWholeTable = async (buffer) => {
         if (tableCache.has(buffer)) return tableCache.get(buffer);
@@ -227,17 +227,20 @@ export async function runGiSdfTraceSponzaGpu() {
             const table = await readWholeTable(level.table);
             const entry = table[slot];
             const row = { box: box.name, offset, point, trueDistance, fine: level.fine, page, slot, entry };
-            if (entry !== 0xffffffff) {
+            if (entry === 0xfffffffe) {
+              row.quantized = 255;
+              row.decodedDistance = level.band;
+              row.agreement = trueDistance >= level.band * 0.8 ? "ok (empty brick)" : "MISMATCH";
+            } else if (entry !== 0xffffffff) {
               const atlasGrid = 32, tileBrixels = 8;
               const perLayer = atlasGrid * atlasGrid;
               const layer = Math.floor(entry / perLayer);
               const local = entry % perLayer;
-              const packedTileX = tileBrixels / 4;
-              const originX = (local % atlasGrid) * packedTileX, originY = Math.floor(local / atlasGrid) * tileBrixels, originZ = layer * tileBrixels;
+              const originX = (local % atlasGrid) * tileBrixels, originY = Math.floor(local / atlasGrid) * tileBrixels, originZ = layer * tileBrixels;
               const span = level.voxel * 7;
               const pageOrigin = page.map((v) => v * span);
               const nearest = [0, 1, 2].map((axis) => Math.min(7, Math.max(0, Math.round((point[axis] - pageOrigin[axis]) / level.voxel))));
-              const texel = [originX + (nearest[0] >> 2), originY + nearest[1], originZ + nearest[2]];
+              const texel = [originX + nearest[0], originY + nearest[1], originZ + nearest[2]];
               const readback = device.createBuffer({ label: "xval atlas readback", size: 256, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
               const encoder = device.createCommandEncoder();
               encoder.copyTextureToBuffer({ texture: level.atlas, origin: { x: texel[0], y: texel[1], z: texel[2] } },
@@ -245,7 +248,7 @@ export async function runGiSdfTraceSponzaGpu() {
               device.queue.submit([encoder.finish()]);
               await device.queue.onSubmittedWorkDone();
               await readback.mapAsync(GPUMapMode.READ);
-              const quantized = (new Uint32Array(readback.getMappedRange())[0] >>> ((nearest[0] & 3) * 8)) & 255;
+              const quantized = new Uint8Array(readback.getMappedRange())[0];
               readback.unmap(); readback.destroy();
               const samplePosition = [0, 1, 2].map((axis) => pageOrigin[axis] + nearest[axis] * level.voxel);
               const sampleDistance = Math.hypot(...point.map((v, axis) => v - samplePosition[axis]));
@@ -390,6 +393,7 @@ export async function runGiSdfTraceSponzaGpu() {
       { binding: 4, resource: { buffer: tracing.window } },
       { binding: 5, resource: { buffer: traceRayBuffer } },
       { binding: 6, resource: { buffer: traceHitBuffer } },
+      { binding: 7, resource: tracing.linearSampler },
     ] });
     {
       const encoder = device.createCommandEncoder();

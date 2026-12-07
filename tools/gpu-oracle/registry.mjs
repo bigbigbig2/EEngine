@@ -98,16 +98,6 @@ const entries = [
     description: "G3c hard gate #4: >512 instance multi-dispatch LBVH (30-bit Morton + 4-pass 8-bit Radix Sort + bottom-up refit) and SDF composition at 600 & 2,048 instances.",
   }),
   Object.freeze({
-    name: "gi-g4a-rough-specular",
-    file: "engine/tests/oracle/gi-g4a-rough-specular-gpu.mjs",
-    entry: "runGiG4aRoughSpecularGpu",
-    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
-    requiredFeatures: ["texture-formats-tier1"],
-    allowPrefixes: ["engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/", ".local/extreme-web-asset/"],
-    timeoutMs: 240000,
-    description: "G4a hard gate: SSSR miss 3-tier rough-specular fallback (Tier 1 baseline / Tier 2 Compact Indirect World SDF / Tier 3 Probe SH) + GI off->on recovery.",
-  }),
-  Object.freeze({
     name: "gi-g2-prep-oracle",
     file: "engine/tests/oracle/gi-g2-prep-oracle-gpu.mjs",
     entry: "runGiG2PrepOracleGpu",
@@ -131,13 +121,6 @@ const entries = [
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
     allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/"],
     description: "Same cross-Product exact query judgments with BVH4 mesh trees (wide-BVH comparison)."
-  }),
-  Object.freeze({
-    name: "gi-b1-view-receiver",
-    file: "engine/tests/oracle/gi-b1-view-receiver-gpu.mjs",
-    entry: "runGiB1ViewReceiverGpu",
-    allowPrefixes: ["engine/src/assets/web-cook/wasm/vendor/", "engine/src/render/assets/"],
-    description: "GI candidate 2×2 receiver recovery over actual renderer VisibilityKey, Depth, packed camera and resident geometry."
   }),
   Object.freeze({
     name: "gi-b1-product-budget",
@@ -310,7 +293,7 @@ entry: "runPineMaterialGpu",
   Object.freeze({ name: "vsm-resident-raster-timing", file: "engine/tests/oracle/vsm-geometry-fixture.mjs",entry: "runVsmRasterTimingGpu", requiredFeatures: ["clip-distances", "timestamp-query"], requiredLimits: { maxStorageBuffersPerShaderStage: 16 }, description: "Fixed source, MASK routes and atlas pages with raster-only timestamps and per-texel oracle." }),
   Object.freeze({ name: "native-surface-frontend-production", file: "engine/tests/oracle/native-surface-production-gpu.mjs",entry: "runNativeSurfaceFrontendProductionGpuOracle", requiredLimits: { maxStorageBuffersPerShaderStage: 16 }, allowPrefixes: ["engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/", "validation/tools/dungeon-gpu-audit.mjs", ".local/extreme-web-asset/", ".local/surface-p0102-2026-11-14/"], description: "Short physical Sun/VSM, textured native winners, early Seed abort/retry, view motion and NPOT resize." }),
   Object.freeze({ name: "native-surface-frontend", file: "engine/tests/oracle/native-surface-frontend-gpu.mjs",entry: "runNativeSurfaceFrontendGpu", requiredLimits: { maxStorageBuffersPerShaderStage: 16 }, description: "Position setup and streaming attributes against complete original CXY geometry, mirrored and projective inputs." }),
-  Object.freeze({ name: "sssr-phase12-production", file: "engine/tests/oracle/sssr-production-gpu.mjs",entry: "runSssrPhase12ProductionGpuOracle", allowPrefixes: ["engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/"], requiredLimits: { maxStorageBuffersPerShaderStage: 16 }, description: "Short real Renderer Base/Coat queues, HDR replacement and zero-Coat publication/abort/retry/resize." }),
+  Object.freeze({ name: "sssr-phase12-production", file: "engine/tests/oracle/sssr-production-gpu.mjs",entry: "runSssrPhase12ProductionGpuOracle", allowPrefixes: ["engine/src/render/assets/", "engine/src/assets/web-cook/wasm/vendor/"], requiredFeatures: ["texture-compression-bc", "texture-formats-tier1"], requiredLimits: { maxStorageBuffersPerShaderStage: 16 }, description: "Short real Renderer Wave 3 unified single-lobe reflection, Option A Pass 2B composite, and GI synergy." }),
   Object.freeze({
     name: "native-phase12",
     file: "engine/tests/oracle/native-phase12-gpu.mjs",
@@ -958,8 +941,8 @@ entry: "runPineMaterialGpu",
     entry: "runSssrAlgorithmGpuOracle",
     allowPrefixes: ["engine/src/render/assets/sssr/"],
     requiredFeatures: ["texture-formats-tier1"],
-    requiredLimits: { maxStorageBuffersPerShaderStage: 8 },
-    description: "Fixed-rate SSSR V4, dual-lobe energy, identity, exposure and transactional rate history.",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    description: "Wave 3 2-Pass unified single-lobe half-res reflections: MRT ingestion, clearcoat priority, HiZ hit, bilateral/temporal denoise, exposure & lifecycle.",
     timeoutMs: 180000
   }),
   Object.freeze({

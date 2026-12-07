@@ -64,11 +64,12 @@ export class GiWorldTrace {
       entries: [
         { binding: 0, resource: { buffer: resources.fineTable } },
         { binding: 1, resource: { buffer: resources.coarseTable } },
-        { binding: 2, resource: resources.fineAtlas.createView() },
-        { binding: 3, resource: resources.coarseAtlas.createView() },
+        { binding: 2, resource: resources.fineAtlasView },
+        { binding: 3, resource: resources.coarseAtlasView },
         { binding: 4, resource: { buffer: resources.window } },
         { binding: 5, resource: { buffer: rays, size: count * GI_WORLD_TRACE_RAY_BYTES } },
         { binding: 6, resource: { buffer: hits, size: count * GI_WORLD_TRACE_HIT_BYTES } },
+        { binding: 7, resource: resources.linearSampler },
       ],
     });
     const pass = beginNativeComputePass(command, 358, { label: "GI world trace batch" });

@@ -10,11 +10,20 @@ import {
   GI_WORLD_TRACE_WGSL, GI_WORLD_TRACE_RAY_BYTES, GI_WORLD_TRACE_HIT_BYTES, GI_WORLD_TRACE_KIND, GI_WORLD_TRACE_WORKGROUP,
 } from "../../.test-dist/shaders/gi/gi_world_trace.js";
 import {
-  GI_WORLD_SDF_TABLE_DIM, GI_WORLD_SDF_ATLAS_GRID, GI_WORLD_SDF_TILE_BRIXELS, GI_WORLD_SDF_PAGE_UNKNOWN,
+  GI_WORLD_SDF_TABLE_DIM,
+  GI_WORLD_SDF_ATLAS_GRID,
+  GI_WORLD_SDF_ATLAS_WIDTH,
+  GI_WORLD_SDF_ATLAS_HEIGHT,
+  GI_WORLD_SDF_ATLAS_DEPTH,
+  GI_WORLD_SDF_TILE_BRIXELS,
+  GI_WORLD_SDF_FINE_VOXEL,
+  GI_WORLD_SDF_COARSE_VOXEL,
+  GI_WORLD_SDF_PAGE_EMPTY,
+  GI_WORLD_SDF_PAGE_UNKNOWN,
 } from "../../.test-dist/shaders/gi/gi_world_sdf.js";
 
-const FINE_VOXEL = 0.1;
-const COARSE_VOXEL = 0.4;
+const FINE_VOXEL = GI_WORLD_SDF_FINE_VOXEL;
+const COARSE_VOXEL = GI_WORLD_SDF_COARSE_VOXEL;
 const TILE_SPAN = 7;
 const BAND_VOXELS = 4; // MESH_SDF_BAND_BRIXELS_V1
 
@@ -59,7 +68,7 @@ function fillBoxField(device, table, atlas, dim, voxel, half, atlasSlots) {
   const span = voxel * TILE_SPAN;
   const bandWorld = BAND_VOXELS * voxel;
   const tableWords = new Uint32Array(dim * dim * dim).fill(GI_WORLD_SDF_PAGE_UNKNOWN);
-  const atlasWords = new Uint32Array(atlasSlots.width * atlasSlots.height * atlasSlots.depth);
+  const atlasBytes = new Uint8Array(atlasSlots.width * atlasSlots.height * atlasSlots.depth);
   const half0 = Math.floor(dim / 2);
   let nextSlot = 0;
   for (let pz = -half0; pz <= dim - 1 - half0; pz++) {
@@ -68,10 +77,8 @@ function fillBoxField(device, table, atlas, dim, voxel, half, atlasSlots) {
         const wrap = (v) => ((v % dim) + dim) % dim;
         const slotIndex = (wrap(pz) * dim + wrap(py)) * dim + wrap(px);
         const slot = nextSlot++;
-        tableWords[slotIndex] = slot;
         const pageOrigin = [px * span, py * span, pz * span];
-        const packedTileX = GI_WORLD_SDF_TILE_BRIXELS / 4;
-        const originX = (slot % GI_WORLD_SDF_ATLAS_GRID) * packedTileX;
+        const originX = (slot % GI_WORLD_SDF_ATLAS_GRID) * GI_WORLD_SDF_TILE_BRIXELS;
         const originY = (Math.floor(slot / GI_WORLD_SDF_ATLAS_GRID) % GI_WORLD_SDF_ATLAS_GRID) * GI_WORLD_SDF_TILE_BRIXELS;
         const originZ = Math.floor(slot / (GI_WORLD_SDF_ATLAS_GRID * GI_WORLD_SDF_ATLAS_GRID)) * GI_WORLD_SDF_TILE_BRIXELS;
         const tileVoxels = new Uint8Array(GI_WORLD_SDF_TILE_BRIXELS ** 3);
@@ -87,20 +94,15 @@ function fillBoxField(device, table, atlas, dim, voxel, half, atlasSlots) {
             }
           }
         }
-        for (let lz = 0; lz < GI_WORLD_SDF_TILE_BRIXELS; lz++) {
-          for (let ly = 0; ly < GI_WORLD_SDF_TILE_BRIXELS; ly++) {
-            for (let px4 = 0; px4 < packedTileX; px4++) {
-              let packed = 0xffffffff;
-              if (!tileEmpty) {
-                const base = (lz * GI_WORLD_SDF_TILE_BRIXELS + ly) * GI_WORLD_SDF_TILE_BRIXELS + px4 * 4;
-                const v0 = Math.min(tileVoxels[base], 254);
-                const v1 = Math.min(tileVoxels[base + 1], 254);
-                const v2 = Math.min(tileVoxels[base + 2], 254);
-                const v3 = Math.min(tileVoxels[base + 3], 254);
-                packed = (v0 | (v1 << 8) | (v2 << 16) | (v3 << 24)) >>> 0;
+        tableWords[slotIndex] = tileEmpty ? GI_WORLD_SDF_PAGE_EMPTY : slot;
+        if (!tileEmpty) {
+          for (let lz = 0; lz < GI_WORLD_SDF_TILE_BRIXELS; lz++) {
+            for (let ly = 0; ly < GI_WORLD_SDF_TILE_BRIXELS; ly++) {
+              for (let lx = 0; lx < GI_WORLD_SDF_TILE_BRIXELS; lx++) {
+                const base = (lz * GI_WORLD_SDF_TILE_BRIXELS + ly) * GI_WORLD_SDF_TILE_BRIXELS + lx;
+                const at = ((originZ + lz) * atlasSlots.height + (originY + ly)) * atlasSlots.width + (originX + lx);
+                atlasBytes[at] = Math.min(tileVoxels[base], 254);
               }
-              const at = ((originZ + lz) * atlasSlots.height + (originY + ly)) * atlasSlots.width + (originX + px4);
-              atlasWords[at] = packed;
             }
           }
         }
@@ -108,51 +110,42 @@ function fillBoxField(device, table, atlas, dim, voxel, half, atlasSlots) {
     }
   }
   device.queue.writeBuffer(table, 0, tableWords);
-  device.queue.writeTexture({ texture: atlas }, atlasWords,
-    { bytesPerRow: atlasSlots.width * 4, rowsPerImage: atlasSlots.height },
+  device.queue.writeTexture({ texture: atlas }, atlasBytes,
+    { bytesPerRow: atlasSlots.width, rowsPerImage: atlasSlots.height },
     { width: atlasSlots.width, height: atlasSlots.height, depthOrArrayLayers: atlasSlots.depth });
 }
 
-function atlasDims(dim) {
-  const slots = dim ** 3;
-  const perLayer = GI_WORLD_SDF_ATLAS_GRID * GI_WORLD_SDF_ATLAS_GRID;
-  const depth = Math.ceil(slots / perLayer) * GI_WORLD_SDF_TILE_BRIXELS;
-  return { width: GI_WORLD_SDF_ATLAS_GRID * (GI_WORLD_SDF_TILE_BRIXELS / 4), height: GI_WORLD_SDF_ATLAS_GRID * GI_WORLD_SDF_TILE_BRIXELS, depth };
+function atlasDims() {
+  return { width: GI_WORLD_SDF_ATLAS_WIDTH, height: GI_WORLD_SDF_ATLAS_HEIGHT, depth: GI_WORLD_SDF_ATLAS_DEPTH };
 }
 
 export async function runGiSdfTraceGpu(device) {
   const half = [1.0, 1.0, 1.0]; // 2m solid box
-  const dims = atlasDims(GI_WORLD_SDF_TABLE_DIM);
+  const dims = atlasDims();
   const usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
   const fineTable = device.createBuffer({ label: "fine table", size: GI_WORLD_SDF_TABLE_DIM ** 3 * 4, usage });
   const coarseTable = device.createBuffer({ label: "coarse table", size: GI_WORLD_SDF_TABLE_DIM ** 3 * 4, usage });
-  const textureUsage = GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST;
-  const fineAtlas = device.createTexture({ label: "fine atlas", size: [dims.width, dims.height, dims.depth], format: "r32uint",
+  const textureUsage = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST;
+  const fineAtlas = device.createTexture({ label: "fine atlas", size: [dims.width, dims.height, dims.depth], format: "r8unorm",
     dimension: "3d", usage: textureUsage });
-  const coarseAtlas = device.createTexture({ label: "coarse atlas", size: [dims.width, dims.height, dims.depth], format: "r32uint",
+  const coarseAtlas = device.createTexture({ label: "coarse atlas", size: [dims.width, dims.height, dims.depth], format: "r8unorm",
     dimension: "3d", usage: textureUsage });
+  const linearSampler = device.createSampler({
+    minFilter: "linear", magFilter: "linear",
+    addressModeU: "clamp-to-edge", addressModeV: "clamp-to-edge", addressModeW: "clamp-to-edge",
+  });
   fillBoxField(device, fineTable, fineAtlas, GI_WORLD_SDF_TABLE_DIM, FINE_VOXEL, half, dims);
   fillBoxField(device, coarseTable, coarseAtlas, GI_WORLD_SDF_TABLE_DIM, COARSE_VOXEL, half, dims);
   const windowBuffer = device.createBuffer({ label: "ring window", size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   device.queue.writeBuffer(windowBuffer, 0, new Int32Array([0, 0, 0, 1, 0, 0, 0, 1]));
 
-  // Rays: solid hits from several directions/offsets (within the fine radius, so the
-  // quantisation band matches FINE_VOXEL exactly for a tight tolerance), a ray that starts
-  // inside the box (immediate hit), and a ray aimed well clear of the box (must Escape:
-  // never Unknown, since every page here is resident — anchor A3's "proven absence" case).
-  // The escape ray's radius check (gi_world_trace_wgsl) is t-based from the RAY's own
-  // origin, matching the design's implicit precondition that a World ray starts near the
-  // resident window's centre (screen probes near the camera, cell-birth rays near an
-  // already-resident cell) — so it is placed inside the fully-resident test field, at
-  // y=5,z=5 (always outside the 1x1x1 box regardless of x) and given enough tMax to clear
-  // both the fine and coarse radii while never approaching the box.
   const rays = [
     { origin: [-3, 0, 0], direction: [1, 0, 0], tMax: 10, kind: "hit", voxel: FINE_VOXEL, boxHalf: half },
     { origin: [0, -3, 0.3], direction: [0, 1, 0], tMax: 10, kind: "hit", voxel: FINE_VOXEL, boxHalf: half },
     { origin: [0, 0.2, -3], direction: [0, 0, 1], tMax: 10, kind: "hit", voxel: FINE_VOXEL, boxHalf: half },
     { origin: [-2.5, 0.5, 0.5], direction: [1, 0, 0], tMax: 10, kind: "hit", voxel: FINE_VOXEL, boxHalf: half },
     { origin: [0, 0, 0], direction: [1, 0, 0], tMax: 10, kind: "hit", voxel: FINE_VOXEL, boxHalf: half }, // starts inside
-    { origin: [0, 5, 5], direction: [1, 0, 0], tMax: 50, kind: "escape" },
+    { origin: [0, 5, 5], direction: [1, 0, 0], tMax: 60, kind: "escape" },
   ];
   const traceBatch = async (batchRays, fineTbl = fineTable, coarseTbl = coarseTable,
     fineAtl = fineAtlas, coarseAtl = coarseAtlas) => {
@@ -177,6 +170,7 @@ export async function runGiSdfTraceGpu(device) {
       { binding: 4, resource: { buffer: windowBuffer } },
       { binding: 5, resource: { buffer: rayBuffer } },
       { binding: 6, resource: { buffer: hitBuffer } },
+      { binding: 7, resource: linearSampler },
     ] });
     const encoder = device.createCommandEncoder();
     const pass = encoder.beginComputePass();
@@ -278,17 +272,16 @@ export async function runGiSdfTraceGpu(device) {
   const budgetTable = new Uint32Array(budgetSlots).fill(0);
   const perLayer = GI_WORLD_SDF_ATLAS_GRID * GI_WORLD_SDF_ATLAS_GRID;
   const fineQ = Math.min(254, Math.round((0.075 / (BAND_VOXELS * FINE_VOXEL)) * 255));
-  const coarseQ = Math.min(254, Math.round((0.3 / (BAND_VOXELS * COARSE_VOXEL)) * 255));
-  const pack4 = (q) => ((q | (q << 8) | (q << 16) | (q << 24)) >>> 0);
-  const budgetAtlas = new Uint32Array(dims.width * dims.height * dims.depth).fill(pack4(fineQ));
-  const coarseBudgetAtlas = new Uint32Array(dims.width * dims.height * dims.depth).fill(pack4(coarseQ));
+  const coarseQ = Math.min(254, Math.round((0.375 / (BAND_VOXELS * COARSE_VOXEL)) * 255));
+  const budgetAtlas = new Uint8Array(dims.width * dims.height * dims.depth).fill(fineQ);
+  const coarseBudgetAtlas = new Uint8Array(dims.width * dims.height * dims.depth).fill(coarseQ);
   void perLayer;
   device.queue.writeBuffer(fineTable, 0, budgetTable);
   device.queue.writeBuffer(coarseTable, 0, budgetTable);
   device.queue.writeTexture({ texture: fineAtlas }, budgetAtlas,
-    { bytesPerRow: dims.width * 4, rowsPerImage: dims.height }, { width: dims.width, height: dims.height, depthOrArrayLayers: dims.depth });
+    { bytesPerRow: dims.width, rowsPerImage: dims.height }, { width: dims.width, height: dims.height, depthOrArrayLayers: dims.depth });
   device.queue.writeTexture({ texture: coarseAtlas }, coarseBudgetAtlas,
-    { bytesPerRow: dims.width * 4, rowsPerImage: dims.height }, { width: dims.width, height: dims.height, depthOrArrayLayers: dims.depth });
+    { bytesPerRow: dims.width, rowsPerImage: dims.height }, { width: dims.width, height: dims.height, depthOrArrayLayers: dims.depth });
   const budgetRays = [
     { origin: [0, 0, 0], direction: [1, 0, 0], tMax: 50 },
     { origin: [0, 0, 0], direction: [0, 1, 0], tMax: 50 },

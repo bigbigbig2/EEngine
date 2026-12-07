@@ -1,14 +1,12 @@
 import type { GlobalIlluminationProfile } from "../../render/gi/GlobalIlluminationSettings.js";
 import { PACKED_CAMERA_TYPE } from "../packed_camera.js";
-import { LINEAR_REC2020_TO_REC709_WGSL } from "../working_color.js";
+import {
+  DEFERRED_OCT_CODEC_WGSL,
+  DEFERRED_RECONSTRUCT_POSITION_WGSL,
+} from "../deferred_surface_read.js";
 import { GI_SCREEN_TRACE_WGSL } from "./gi_screen_trace.js";
 import { GI_SURFACE_CACHE_LOOKUP_WGSL } from "./gi_surface_cache.js";
-import { GI_VIEW_GBUF_READER_WGSL } from "./gi_view_receiver.js";
 import { giWorldEnvironmentWgsl } from "./gi_world_environment.js";
-import {
-  giWorldRadianceCacheMarkWgsl,
-  giWorldRadianceCacheSampleWgsl,
-} from "./gi_world_radiance_cache.js";
 import { GI_WORLD_TRACE_KIND, GI_WORLD_TRACE_WGSL } from "./gi_world_trace.js";
 
 /** G6-P screen probe tile size in internal pixels (16x16 grid, 120x68 at 1080p, no checkerboard holes). */
@@ -22,51 +20,111 @@ export const GI_SCREEN_PROBE_RAY_DIR_BYTES = 4; // u32: low 6b octCell, bit6 val
 export const GI_SCREEN_PROBE_QUEUE_ITEM_BYTES = 32; // pos/origin vec3f + rayIndex u32, dir/normal vec3f + flags u32
 export const GI_SCREEN_PROBE_PARAMS_BYTES = 192; // dims, cfg, flags, prevDims + two mat4x4f reprojection matrices
 export const GI_PIXEL_DENOISE_PARAMS_BYTES = 128;
-export const GI_SCREEN_PROBE_LIT_MAX_FOOTPRINT = 4;
 
-/** G7 Layer 1 (Brixelizer GI-style 6-Face Oriented Near-Field World-Space Brick SH-L1 Cache):
- * 24x12x24 toroidal clipmap x 6 principal-axis faces (+-X/+-Y/+-Z) at 0.75 m spacing = 18 x 9 x 18 m
- * around camera (6,912 bricks x 6 faces = 41,472 face-slots, 4.11 MiB total). Orthogonal corbels,
- * doorframes, and arch ribs never get overwritten by adjacent flat corridor wall normals. */
-export const GI_BRICK_SH_DIM_X = 24;
-export const GI_BRICK_SH_DIM_Y = 12;
-export const GI_BRICK_SH_DIM_Z = 24;
-export const GI_BRICK_SH_FACES = 6;
-export const GI_BRICK_SH_CELLS = GI_BRICK_SH_DIM_X * GI_BRICK_SH_DIM_Y * GI_BRICK_SH_DIM_Z;
-export const GI_BRICK_SH_SLOTS = GI_BRICK_SH_CELLS * GI_BRICK_SH_FACES;
-export const GI_BRICK_SH_SPACING = 0.75;
-export const GI_BRICK_SH_PARAMS_BYTES = 32; // origin vec4i + cfg vec4u
-export const GI_BRICK_SH_ACCUM_WORDS = 14;  // 12 SH-L1 i32 + 1 skyVis i32 + 1 weightSum i32
+/** Zero-V5-decode Split Unified MRT RT2 + Depth receiver reader (Wave 3: replaces gi_view_receiver.ts). */
+const GI_VIEW_GBUF_READER_WGSL = /* wgsl */ `
+${DEFERRED_OCT_CODEC_WGSL}
+${DEFERRED_RECONSTRUCT_POSITION_WGSL}
 
-/** Pure CPU mirror of WGSL `gi_brick_axis` (6-way dominant axis: 0=+X, 1=-X, 2=+Y, 3=-Y, 4=+Z, 5=-Z). */
-export function giBrickShAxis(normal: readonly [number, number, number]): number {
-  const [x, y, z] = normal;
-  const ax = Math.abs(x), ay = Math.abs(y), az = Math.abs(z);
-  if (ax >= ay && ax >= az) return x >= 0 ? 0 : 1;
-  if (ay >= az) return y >= 0 ? 2 : 3;
-  return z >= 0 ? 4 : 5;
+struct GiViewReceiver {
+  positionDepth: vec4f,
+  normalPlane: vec4f,
+  key: vec2u,
+  pixel: vec2u,
 }
 
-/** Pure CPU mirror of WGSL `gi_brick_face_slot` (toroidal 24x12x24x6 face-slot index). */
-export function giBrickShFaceSlot(coord: readonly [number, number, number], axis: number): number {
-  const rx = ((coord[0] % GI_BRICK_SH_DIM_X) + GI_BRICK_SH_DIM_X) % GI_BRICK_SH_DIM_X;
-  const ry = ((coord[1] % GI_BRICK_SH_DIM_Y) + GI_BRICK_SH_DIM_Y) % GI_BRICK_SH_DIM_Y;
-  const rz = ((coord[2] % GI_BRICK_SH_DIM_Z) + GI_BRICK_SH_DIM_Z) % GI_BRICK_SH_DIM_Z;
-  return ((rz * GI_BRICK_SH_DIM_Y + ry) * GI_BRICK_SH_DIM_X + rx) * GI_BRICK_SH_FACES + (axis % GI_BRICK_SH_FACES);
+${PACKED_CAMERA_TYPE.wgsl_declaration}
+@group(0) @binding(0) var<uniform> gi_view_camera: CommandEncoder;
+@group(0) @binding(1) var gi_view_gbuf_rt2: texture_2d<u32>;
+@group(0) @binding(2) var gi_view_depth: texture_depth_2d;
+@group(0) @binding(3) var gi_view_instance_id: texture_2d<u32>;
+@group(0) @binding(4) var<uniform> gi_view_gbuf_ctrl: vec4u; // x=gbufFrameIndex, y=hasGbufRt2, z=0, w=0
+
+fn gi_view_finite3(v: vec3f) -> bool {
+  return all(v == v) && all(abs(v) < vec3f(1e20));
 }
 
-/** Pure CPU mirror of Pass 5A Ambient-Cube 6-face basis weights (`geoN^2`, sum === 1.0 for unit normal). */
-export function giBrickShAmbientCubeWeights(
-  normal: readonly [number, number, number]
-): readonly { readonly axis: number; readonly weight: number }[] {
-  const [nx, ny, nz] = normal;
-  const candidates = [
-    { axis: nx >= 0 ? 0 : 1, weight: nx * nx },
-    { axis: ny >= 0 ? 2 : 3, weight: ny * ny },
-    { axis: nz >= 0 ? 4 : 5, weight: nz * nz },
-  ];
-  return candidates.filter((c) => c.weight >= 0.02);
+fn gi_view_fast_key(pixel: vec2u) -> vec2u {
+  let id = textureLoad(gi_view_instance_id, vec2i(pixel), 0).x;
+  if (gi_view_gbuf_ctrl.y != 0u) {
+    let rt2 = textureLoad(gi_view_gbuf_rt2, vec2i(pixel), 0).xy;
+    if (deferred_is_valid_pixel(rt2.y, gi_view_gbuf_ctrl.x)) {
+      return vec2u(id, (rt2.y >> 8u) & 0xffffu);
+    }
+  }
+  return vec2u(id, 0xffffffffu);
 }
+
+fn gi_view_depth_normal_fallback(pixel: vec2u, extent: vec2u, centerPos: vec3f, centerDepth: f32) -> vec3f {
+  let maxP = vec2i(extent) - vec2i(1);
+  let ip = vec2i(pixel);
+  let pL = vec2u(clamp(ip + vec2i(-1, 0), vec2i(0), maxP));
+  let pR = vec2u(clamp(ip + vec2i(1, 0), vec2i(0), maxP));
+  let pU = vec2u(clamp(ip + vec2i(0, -1), vec2i(0), maxP));
+  let pD = vec2u(clamp(ip + vec2i(0, 1), vec2i(0), maxP));
+  let dL = textureLoad(gi_view_depth, vec2i(pL), 0);
+  let dR = textureLoad(gi_view_depth, vec2i(pR), 0);
+  let dU = textureLoad(gi_view_depth, vec2i(pU), 0);
+  let dD = textureLoad(gi_view_depth, vec2i(pD), 0);
+  let useR = (dR > 0.0) && (!(dL > 0.0) || abs(dR - centerDepth) < abs(dL - centerDepth));
+  let useD = (dD > 0.0) && (!(dU > 0.0) || abs(dD - centerDepth) < abs(dU - centerDepth));
+  let invVp = gi_view_camera.view_projection_matrix_inverse;
+  var dx = vec3f(0.0);
+  if (useR && dR > 0.0) {
+    dx = deferred_reconstruct_position(pR, extent, dR, invVp) - centerPos;
+  } else if (dL > 0.0) {
+    dx = centerPos - deferred_reconstruct_position(pL, extent, dL, invVp);
+  }
+  var dy = vec3f(0.0);
+  if (useD && dD > 0.0) {
+    dy = deferred_reconstruct_position(pD, extent, dD, invVp) - centerPos;
+  } else if (dU > 0.0) {
+    dy = centerPos - deferred_reconstruct_position(pU, extent, dU, invVp);
+  }
+  let nRaw = cross(dy, dx);
+  let len2 = dot(nRaw, nRaw);
+  if (len2 > 1.0e-12) {
+    return nRaw * inverseSqrt(len2);
+  }
+  let toCam = gi_view_camera.view_matrix_inverse[3].xyz - centerPos;
+  let camLen2 = dot(toCam, toCam);
+  return select(vec3f(0.0, 1.0, 0.0), toCam * inverseSqrt(camLen2), camLen2 > 1.0e-12);
+}
+
+fn gi_view_read_winner(pixel: vec2u) -> GiViewReceiver {
+  var invalid: GiViewReceiver;
+  let extent = textureDimensions(gi_view_depth);
+  if any(pixel >= extent) {
+    return invalid;
+  }
+  let depth = textureLoad(gi_view_depth, vec2i(pixel), 0);
+  if !(depth > 0.0 && depth <= 1.0) {
+    return invalid;
+  }
+  let instId = textureLoad(gi_view_instance_id, vec2i(pixel), 0).x;
+  let position = deferred_reconstruct_position(pixel, extent, depth, gi_view_camera.view_projection_matrix_inverse);
+  let viewDepth = -(gi_view_camera.view_matrix * vec4f(position, 1.0)).z;
+  if !gi_view_finite3(position) || !(viewDepth > 0.0 && viewDepth < 1.0e12) {
+    return invalid;
+  }
+  var geomN = vec3f(0.0);
+  var keyNorm = 0xffffffffu;
+  if (gi_view_gbuf_ctrl.y != 0u) {
+    let rt2 = textureLoad(gi_view_gbuf_rt2, vec2i(pixel), 0).xy;
+    if (deferred_is_valid_pixel(rt2.y, gi_view_gbuf_ctrl.x)) {
+      keyNorm = (rt2.y >> 8u) & 0xffffu;
+      geomN = deferred_unpack_oct8(keyNorm);
+    }
+  }
+  if (dot(geomN, geomN) < 0.5) {
+    geomN = gi_view_depth_normal_fallback(pixel, extent, position, depth);
+  }
+  let camPos = gi_view_camera.view_matrix_inverse[3].xyz;
+  let n = select(geomN, -geomN, dot(geomN, camPos - position) < 0.0);
+  let plane = vec4f(n, -dot(n, position));
+  return GiViewReceiver(vec4f(position, viewDepth), plane, vec2u(instId, keyNorm), pixel);
+}
+`;
 
 /** Encoded hitDist thresholds in raySamples & octHistory.a (f16-exact). */
 export const GI_OCT_DIST_UNKNOWN = -1.0;
@@ -320,11 +378,11 @@ export function giScreenProbePlaceWgsl(): string {
   return /* wgsl */ `
 ${GI_VIEW_GBUF_READER_WGSL}
 ${SHARED_STRUCTS_WGSL}
-${giWorldRadianceCacheMarkWgsl(1, 3)}
 
 @group(1) @binding(0) var<uniform> gi_probe_params: GiScreenProbeParams;
 @group(1) @binding(1) var<storage, read_write> gi_probe_geometry: array<GiScreenProbeGeometry>;
 @group(1) @binding(2) var gi_probe_meta_out: texture_storage_2d<rgba16float, write>;
+@group(1) @binding(3) var<storage, read_write> gi_probe_counters: array<u32>;
 
 fn gi_probe_dominant_axis(n: vec3f) -> u32 {
   let a = abs(n);
@@ -374,6 +432,12 @@ fn gi_probe_surface_smooth(px: vec2u, ext: vec2u, center: GiViewReceiver) -> boo
 
 @compute @workgroup_size(8, 8)
 fn gi_screen_probe_place(@builtin(global_invocation_id) id: vec3u) {
+  if id.x == 0u && id.y == 0u {
+    gi_probe_counters[0] = 0u;
+    gi_probe_counters[1] = 0u;
+    gi_probe_counters[2] = 0u;
+    gi_probe_counters[3] = 0u;
+  }
   let grid = gi_probe_params.dims.zw;
   if any(id.xy >= grid) {
     return;
@@ -504,11 +568,6 @@ fn gi_screen_probe_place(@builtin(global_invocation_id) id: vec3u) {
     let encodedSub = f32(1 + subPx.y * 16 + subPx.x);
     gi_probe_geometry[probeIdx] = GiScreenProbeGeometry(receiver.positionDepth, vec4f(n, encodedSub));
     textureStore(gi_probe_meta_out, vec2i(id.xy), vec4f(gi_probe_oct_encode(n), receiver.positionDepth.w, encodedSub));
-    // Demand-mark surrounding 2x2x2 WRC probes ~2 m in front of visible surfaces (throttled
-    // 1/4 per frame across 16-px probes so Pass 1 stays lean while keeping WRC warm).
-    if (((id.x + id.y * 3u + frame) & 3u) == 0u) {
-      gi_wrc_mark_point(receiver.positionDepth.xyz + n * 2.0);
-    }
   } else {
     gi_probe_geometry[probeIdx] = GiScreenProbeGeometry(vec4f(0.0), vec4f(0.0));
     textureStore(gi_probe_meta_out, vec2i(id.xy), vec4f(0.0));
@@ -911,7 +970,7 @@ fn gi_screen_probe_screen_trace(
       let hit = gi_screen_trace(
         screenOrigin,
         rayDir,
-        32.0,
+        48.0,
         gi_probe_params.dims.xy,
         i32(gi_probe_params.cfg.w),
         gi_cam.view_matrix,
@@ -939,8 +998,13 @@ fn gi_screen_probe_screen_trace(
       } else {
         let screenAdvanced = length(hit.safeWorldOrigin - screenOrigin) > 0.06;
         let handoffNormalDist = dot(hit.safeWorldOrigin - geom.positionDepth.xyz, n);
-        let clearSafeOrigin = hit.safeWorldOrigin + n * max(0.0, 0.085 - handoffNormalDist);
-        safeOrigin = select(geom.positionDepth.xyz + n * 0.095 + rayDir * 0.025, clearSafeOrigin, screenAdvanced);
+        // Inside fine SDF (+-8.05 m, 0.10 m voxel, hitEps=0.06 m): tight 0.095 m bias avoids thin-corner punch.
+        // Outside fine SDF (> 7.5 m, coarse 0.50 m voxel, hitEps=0.24 m): 0.30 m bias prevents step-0 self-intersection.
+        let outsideFine = geom.positionDepth.w > 7.5;
+        let clearBias = select(0.085, 0.28, outsideFine);
+        let minBias = select(0.095, 0.30, outsideFine);
+        let clearSafeOrigin = hit.safeWorldOrigin + n * max(0.0, clearBias - handoffNormalDist);
+        safeOrigin = select(geom.positionDepth.xyz + n * minBias + rayDir * 0.025, clearSafeOrigin, screenAdvanced);
         missReason = hit.missReason;
         startT = min(length(safeOrigin - geom.positionDepth.xyz), GI_OCT_DIST_MAX_HIT);
         isMiss = true;
@@ -980,17 +1044,14 @@ fn gi_screen_probe_prepare() {
 `;
 }
 
-/** Pass 2B1: Indirect World SDF Trace + WRC Far-Field Truncation + Surface Cache Lookup (scope 242).
- * Only dispatched for screen-miss rays; traces near-field SDF up to `wrcNear` (8.5 m), queries
- * `gi_wrc_sample` O(1) beyond `R_near`, and falls back to continuing SDF trace when WRC corners
- * are unready or wall-occluded (strict Anchor A2/A3 semantics). */
+/** Pass 2B1: Indirect World SDF Trace (HW-trilinear r8unorm, +-40.25 m coarse) + Surface Cache Lookup (scope 242).
+ * Wave 3: WRC completely retired; fine (+-8.05 m) + coarse (+-40.25 m) HW-SDF resolves all off-screen rays. */
 export function giScreenProbeWorldTraceWgsl(physical: boolean): string {
   return /* wgsl */ `
 ${GI_WORLD_TRACE_WGSL}
 ${GI_SURFACE_CACHE_LOOKUP_WGSL}
 ${giWorldEnvironmentWgsl(physical)}
 ${SHARED_STRUCTS_WGSL}
-${giWorldRadianceCacheSampleWgsl(3, 3)}
 
 @group(3) @binding(0) var<storage, read> gi_probe_ray_queue: array<GiScreenProbeQueueItem>;
 @group(3) @binding(1) var<storage, read> gi_probe_counters: array<u32>;
@@ -1003,36 +1064,13 @@ fn gi_screen_probe_world_trace(@builtin(global_invocation_id) id: vec3u) {
     return;
   }
   let item = gi_probe_ray_queue[id.x];
-  // Check upfront whether WRC is ready at R_near (kept active across lighting-change events too:
-  // WRC refreshes nearby L0 probes with 64 rays on frame 0 so radiance transitions monotonically
-  // with zero bypass dip). Near-wall corners that fail WRC visibility fall back to continuing SDF.
-  let wrcActive = gi_wrc_params.origin0.w != 0;
-  let wrcNear = max(gi_wrc_params.cfg.z, 1.0);
-  let wrcPos = item.point + item.vector * wrcNear;
-  let useWrc = wrcActive && gi_wrc_has_ready(wrcPos);
-  let traceMax = select(64.0, wrcNear, useWrc);
-  var hit = gi_world_trace(item.point, item.vector, traceMax);
-  var distOffset = 0.0;
-  if useWrc && hit.kind == ${GI_WORLD_TRACE_KIND.unknown}u && hit.t >= wrcNear - 0.01 {
-    let wrc = gi_wrc_sample(wrcPos, item.vector);
-    if wrc.ready {
-      let outDist = select(
-        min(hit.t + wrc.hitDist, GI_OCT_DIST_MAX_HIT),
-        GI_OCT_DIST_SKY_VALUE,
-        wrc.skyFrac >= 0.5
-      );
-      gi_probe_ray_samples[item.rayIndex] = gi_probe_pack_ray_sample(wrc.radiance, outDist);
-      return;
-    }
-    distOffset = hit.t;
-    hit = gi_world_trace(wrcPos, item.vector, max(64.0 - distOffset, 0.1));
-  }
+  let hit = gi_world_trace(item.point, item.vector, 42.0);
   if hit.kind == ${GI_WORLD_TRACE_KIND.hit}u {
     let rad = gi_world_radiance(hit.position, hit.normal);
     if rad.ready {
       gi_probe_ray_samples[item.rayIndex] = gi_probe_pack_ray_sample(
         rad.Lo,
-        min(max(distOffset + hit.t, 0.0), GI_OCT_DIST_MAX_HIT)
+        min(max(hit.t, 0.0), GI_OCT_DIST_MAX_HIT)
       );
     } else {
       gi_probe_ray_samples[item.rayIndex] = gi_probe_pack_unknown_sample();
@@ -1047,43 +1085,34 @@ fn gi_screen_probe_world_trace(@builtin(global_invocation_id) id: vec3u) {
 `;
 }
 
-const GI_LIT_HISTORY_WGSL = /* wgsl */ `
-const GI_LIT_FOOTPRINT_ROW: u32 = ${GI_SCREEN_PROBE_LIT_MAX_FOOTPRINT}u;
-
-fn gi_lit_footprint_start(coord: vec2u, fullDims: vec2u, historyDims: vec2u) -> vec2u {
-  return coord * fullDims / historyDims;
-}
-
-fn gi_lit_footprint_bit(offset: vec2u) -> u32 {
-  return 1u << (offset.y * GI_LIT_FOOTPRINT_ROW + offset.x);
-}
-
-fn gi_lit_history_matches(record: vec4u, bit: u32, offset: vec2f, clipW: f32, reverseDepth: f32) -> bool {
-  if ((record.y >> 16u) & bit) == 0u || reverseDepth <= 0.0 || reverseDepth > 1.0 {
-    return false;
-  }
-  let anchorZ = bitcast<f32>(record.z);
-  let gradient = unpack2x16float(record.w);
-  let historyZ = anchorZ * (1.0 + dot(gradient, offset));
-  let relativeDepthError = abs(historyZ - reverseDepth) / max(historyZ, reverseDepth);
-  let tolerance = clamp(clipW * 0.002, 0.015, 0.04);
-  return historyZ > 0.0 && relativeDepthError * clipW <= tolerance;
-}
-`;
-
-/** Pass 2B2: reproject a screen hit into the previous lit footprint. Its triangle coverage
- * and reverse-depth plane must support the hit; otherwise use the world Surface Cache. */
+/** Pass 2B2: Reproject screen hits into shared prev_lit_hdr_half + prev_depth_half with inline
+ * Lumen C1 soft-knee firefly compression and far-field (dist > 32 m) SurfaceCache LOD 3/4 injection. */
 export function giScreenProbeScreenResolveWgsl(): string {
   return /* wgsl */ `
 ${GI_SURFACE_CACHE_LOOKUP_WGSL}
 ${SHARED_STRUCTS_WGSL}
-${GI_LIT_HISTORY_WGSL}
 
 @group(0) @binding(0) var<storage, read> gi_probe_ray_queue: array<GiScreenProbeQueueItem>;
 @group(0) @binding(1) var<storage, read> gi_probe_counters: array<u32>;
 @group(0) @binding(2) var<storage, read_write> gi_probe_ray_samples: array<vec2u>;
 @group(0) @binding(3) var<uniform> gi_probe_params: GiScreenProbeParams;
-@group(0) @binding(4) var gi_prev_lit: texture_2d<u32>;
+@group(0) @binding(4) var gi_prev_lit_hdr: texture_2d<f32>;
+@group(0) @binding(5) var gi_prev_lit_depth: texture_2d<f32>;
+
+fn gi_lumen_soft_knee(rgb_in: vec3f) -> vec3f {
+  var rgb = max(rgb_in, vec3f(0.0));
+  let lum = dot(rgb, vec3f(0.2126, 0.7152, 0.0722));
+  let peak = max(rgb.r, max(rgb.g, rgb.b));
+  let energy = max(lum, peak * 0.65);
+  let knee = 3.0;
+  let cap = 6.0;
+  if energy > knee {
+    let excess = energy - knee;
+    let cEnergy = knee + (cap - knee) * (excess / (excess + (cap - knee)));
+    rgb *= cEnergy / max(energy, 1e-6);
+  }
+  return rgb;
+}
 
 @compute @workgroup_size(64)
 fn gi_screen_probe_screen_resolve(@builtin(global_invocation_id) id: vec3u) {
@@ -1101,153 +1130,36 @@ fn gi_screen_probe_screen_resolve(@builtin(global_invocation_id) id: vec3u) {
     if prevClip.w > 0.05 {
       let prevNdc = prevClip.xyz / prevClip.w;
       let prevUv = vec2f(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
-      if all(prevUv >= vec2f(0.0)) && all(prevUv < vec2f(1.0)) {
-        let fullDims = gi_probe_params.dims.xy;
-        let litDims = textureDimensions(gi_prev_lit, 0);
-        let prevPxF = prevUv * vec2f(fullDims);
-        let prevPx = min(vec2u(prevPxF), fullDims - 1u);
-        let cell = ((prevPx + 1u) * litDims - 1u) / fullDims;
-        let first = gi_lit_footprint_start(cell, fullDims, litDims);
-        let end = gi_lit_footprint_start(cell + 1u, fullDims, litDims);
-        let anchor = (first + end) / 2u;
-        let record = textureLoad(gi_prev_lit, vec2i(cell), 0);
-        let bit = gi_lit_footprint_bit(prevPx - first);
-        let offset = prevPxF - (vec2f(anchor) + 0.5);
-        if gi_lit_history_matches(record, bit, offset, prevClip.w, prevNdc.z) {
-          let radiance = vec3f(unpack2x16float(record.x), unpack2x16float(record.y & 0xffffu).x);
-          gi_probe_ray_samples[item.rayIndex] = gi_probe_pack_ray_sample(radiance, dist);
-          return;
+      if all(prevUv >= vec2f(0.0)) && all(prevUv < vec2f(1.0)) && prevNdc.z > 0.0 && prevNdc.z <= 1.0 {
+        let litDims = textureDimensions(gi_prev_lit_hdr, 0);
+        let cell = min(vec2u(prevUv * vec2f(litDims)), litDims - vec2u(1u));
+        let prevZ = textureLoad(gi_prev_lit_depth, vec2i(cell), 0).x;
+        if prevZ > 0.0 {
+          let relErr = abs(prevZ - prevNdc.z) / max(prevZ, prevNdc.z);
+          let tol = clamp(prevClip.w * 0.0025, 0.02, 0.055);
+          if relErr * prevClip.w <= tol {
+            let sample = textureLoad(gi_prev_lit_hdr, vec2i(cell), 0);
+            if sample.a > 0.5 {
+              let radiance = gi_lumen_soft_knee(sample.rgb);
+              if dist > 32.0 {
+                gi_surface_cache_inject_far_hit(item.point, item.vector, radiance);
+              }
+              gi_probe_ray_samples[item.rayIndex] = gi_probe_pack_ray_sample(radiance, dist);
+              return;
+            }
+          }
         }
       }
     }
   }
 
-  // 2. Fallback path: off-screen in previous frame, disoccluded, or cold-start -> Surface Cache.
+  // Fallback path: off-screen in previous frame, disoccluded, or cold-start -> Surface Cache.
   let rad = gi_world_radiance(item.point, item.vector);
   if rad.ready {
     gi_probe_ray_samples[item.rayIndex] = gi_probe_pack_ray_sample(rad.Lo, dist);
   } else {
     gi_probe_ray_samples[item.rayIndex] = gi_probe_pack_unknown_sample();
   }
-}
-`;
-}
-
-/** Post-NativeSurface capture: downsamples lit HDR radiance with instance+depth continuity (zero VisBuffer dependency). */
-export function giScreenProbeCaptureLitWgsl(): string {
-  return /* wgsl */ `
-${LINEAR_REC2020_TO_REC709_WGSL}
-${GI_LIT_HISTORY_WGSL}
-
-@group(0) @binding(0) var gi_cap_instance_id: texture_2d<u32>;
-@group(0) @binding(1) var gi_cap_hdr: texture_2d<f32>;
-@group(0) @binding(2) var gi_cap_depth: texture_depth_2d;
-@group(0) @binding(3) var<storage, read> gi_cap_pre_exposure: array<f32>;
-@group(0) @binding(4) var gi_cap_out: texture_storage_2d<rgba32uint, write>;
-
-@compute @workgroup_size(8, 8)
-fn gi_screen_probe_capture_lit(@builtin(global_invocation_id) id: vec3u) {
-  let outDims = textureDimensions(gi_cap_out);
-  if any(id.xy >= outDims) {
-    return;
-  }
-  let inDims = textureDimensions(gi_cap_hdr, 0);
-  let first = gi_lit_footprint_start(id.xy, inDims, outDims);
-  let end = gi_lit_footprint_start(id.xy + 1u, inDims, outDims);
-  let anchor = vec2i((first + end) / 2u);
-  let anchorId = textureLoad(gi_cap_instance_id, anchor, 0).x;
-  let anchorZ = textureLoad(gi_cap_depth, anchor, 0);
-  if anchorId == 0xffffffffu || !(anchorZ > 0.0 && anchorZ <= 1.0) {
-    textureStore(gi_cap_out, id.xy, vec4u(0u));
-    return;
-  }
-  let preExp = max(gi_cap_pre_exposure[0], 1e-4);
-  let invPreExp = 1.0 / preExp;
-  var loSum = vec3f(0.0);
-  var coverage = 0u;
-  var pixCount = 0u;
-  var maxPixRgb = vec3f(0.0);
-  var maxPixLum = 0.0;
-  var gradient = vec2f(0.0);
-  var firstOffset = vec2f(0.0);
-  var firstRise = 0.0;
-  var hasDirection = false;
-  var hasPlane = false;
-  for (var row = first.y; row < end.y; row++) {
-    for (var column = first.x; column < end.x; column++) {
-      let pixel = vec2i(i32(column), i32(row));
-      let instId = textureLoad(gi_cap_instance_id, pixel, 0).x;
-      if instId == 0xffffffffu {
-        continue;
-      }
-      let reverseZ = textureLoad(gi_cap_depth, pixel, 0);
-      if !(reverseZ > 0.0 && reverseZ <= 1.0) {
-        continue;
-      }
-      // Accept same-instance surfaces within 2.5% reverse-Z so high-density VG micro-triangles
-      // and HW MRT large-tris maintain full 4x4 coverage without bleeding across distinct instances
-      // or depth silhouettes.
-      if instId != anchorId || abs(reverseZ - anchorZ) > anchorZ * 0.025 {
-        continue;
-      }
-      var rgb = max(eengine_linear_rec2020_to_rec709(textureLoad(gi_cap_hdr, pixel, 0).rgb * invPreExp), vec3f(0.0));
-      let lum = dot(rgb, vec3f(0.2126, 0.7152, 0.0722));
-      let peak = max(rgb.r, max(rgb.g, rgb.b));
-      let energy = max(lum, peak * 0.65);
-      if !(energy >= 0.0 && energy < 1e20) {
-        continue;
-      }
-      // UE5 Lumen-style C1 soft-knee firefly compression using max(lum, peak*0.65):
-      // leaves physical diffuse bounce (<= 3.0) 100% linear while compressing both white glints
-      // and highly saturated blue/green/red emissive bulbs (which otherwise evade Rec.709 lum by 14x).
-      let knee = 3.0;
-      let cap = 6.0;
-      var cEnergy = energy;
-      if energy > knee {
-        let excess = energy - knee;
-        cEnergy = knee + (cap - knee) * (excess / (excess + (cap - knee)));
-        rgb *= cEnergy / energy;
-      }
-      if cEnergy > maxPixLum {
-        maxPixLum = cEnergy;
-        maxPixRgb = rgb;
-      }
-      loSum += rgb;
-      pixCount += 1u;
-      coverage |= gi_lit_footprint_bit(vec2u(column, row) - first);
-      if !hasPlane && any(pixel != anchor) {
-        let offset = vec2f(pixel - anchor);
-        let rise = (reverseZ - anchorZ) / anchorZ;
-        if !hasDirection {
-          firstOffset = offset;
-          firstRise = rise;
-          gradient = rise * offset / dot(offset, offset);
-          hasDirection = true;
-        } else {
-          let determinant = firstOffset.x * offset.y - firstOffset.y * offset.x;
-          if abs(determinant) >= 1.0 {
-            gradient = vec2f(firstRise * offset.y - rise * firstOffset.y,
-              firstOffset.x * rise - offset.x * firstRise) / determinant;
-            hasPlane = true;
-          }
-        }
-      }
-    }
-  }
-  // Reject an isolated 1-pixel specular/emissive spike (> 4x remaining mean) inside a >= 4 px cell.
-  var outCount = max(pixCount, 1u);
-  if pixCount >= 4u {
-    let remMean = max(loSum - maxPixRgb, vec3f(0.0)) / f32(pixCount - 1u);
-    let remMeanEnergy = max(dot(remMean, vec3f(0.2126, 0.7152, 0.0722)), max(remMean.r, max(remMean.g, remMean.b)) * 0.65);
-    if maxPixLum > remMeanEnergy * 4.0 + 0.5 {
-      loSum = max(loSum - maxPixRgb, vec3f(0.0));
-      outCount = pixCount - 1u;
-    }
-  }
-  let radiance = loSum / f32(outCount);
-  textureStore(gi_cap_out, id.xy, vec4u(
-    pack2x16float(radiance.rg), pack2x16float(vec2f(radiance.b, 0.0)) | (coverage << 16u),
-    bitcast<u32>(anchorZ), pack2x16float(gradient)));
 }
 `;
 }
@@ -2155,214 +2067,18 @@ fn gi_screen_probe_sh_spatial(@builtin(global_invocation_id) id: vec3u) {
 `;
 }
 
-/** Pass 5A: Lightweight Pixel-Level Edge Resolve + Short Temporal Stabilization + World Cache Fallback.
- * Consumes Pass 3B's clean directional-reused 16x16 SH-L1 probes directly (no 64 px À-Trous blur),
- * preserves sub-16px thin pillars/creases via exact receiver depth/normal bilateral upsampling,
- * and falls back to read-only 2x2 tangent-plane `gi_world_irradiance` only on true coverage gaps. */
-const GI_BRICK_SH_COMMON_WGSL = /* wgsl */ `
-struct GiBrickShParams {
-  origin: vec4i, // xyz = floor(camPos / spacing), w = validFlag
-  cfg: vec4u,    // x = lightingResponse, y = resetHistory, z = probeGridW, w = probeGridH
-}
-
-const GI_BRICK_DIM_X: i32 = ${GI_BRICK_SH_DIM_X};
-const GI_BRICK_DIM_Y: i32 = ${GI_BRICK_SH_DIM_Y};
-const GI_BRICK_DIM_Z: i32 = ${GI_BRICK_SH_DIM_Z};
-const GI_BRICK_FACES: u32 = ${GI_BRICK_SH_FACES}u;
-const GI_BRICK_SLOTS: u32 = ${GI_BRICK_SH_SLOTS}u;
-const GI_BRICK_SPACING: f32 = ${GI_BRICK_SH_SPACING};
-const GI_BRICK_ACCUM_WORDS: u32 = ${GI_BRICK_SH_ACCUM_WORDS}u;
-
-fn gi_brick_axis(n: vec3f) -> u32 {
-  let a = abs(n);
-  if a.x >= a.y && a.x >= a.z { return select(1u, 0u, n.x >= 0.0); }
-  if a.y >= a.z { return select(3u, 2u, n.y >= 0.0); }
-  return select(5u, 4u, n.z >= 0.0);
-}
-
-fn gi_brick_face_slot(c: vec3i, axis: u32) -> u32 {
-  let rx = u32(((c.x % GI_BRICK_DIM_X) + GI_BRICK_DIM_X) % GI_BRICK_DIM_X);
-  let ry = u32(((c.y % GI_BRICK_DIM_Y) + GI_BRICK_DIM_Y) % GI_BRICK_DIM_Y);
-  let rz = u32(((c.z % GI_BRICK_DIM_Z) + GI_BRICK_DIM_Z) % GI_BRICK_DIM_Z);
-  let cellSlot = (rz * u32(GI_BRICK_DIM_Y) + ry) * u32(GI_BRICK_DIM_X) + rx;
-  return cellSlot * GI_BRICK_FACES + axis;
-}
-
-fn gi_brick_in_window(c: vec3i, origin: vec3i) -> bool {
-  let d = c - origin;
-  return d.x >= -(GI_BRICK_DIM_X / 2) && d.x < (GI_BRICK_DIM_X / 2) &&
-         d.y >= -(GI_BRICK_DIM_Y / 2) && d.y < (GI_BRICK_DIM_Y / 2) &&
-         d.z >= -(GI_BRICK_DIM_Z / 2) && d.z < (GI_BRICK_DIM_Z / 2);
-}
-`;
-
-/** Pass 3E1: Inject converged screen-probe SH-L1 into near-field world-space toroidal bricks
- * (Brixelizer GI Emit Irradiance Cache). Race-free signed i32 fixed-point atomic accumulation. */
-export function giBrickShInjectWgsl(): string {
-  return /* wgsl */ `
-${SHARED_STRUCTS_WGSL}
-${GI_BRICK_SH_COMMON_WGSL}
-
-@group(0) @binding(0) var<uniform> gi_brick_params: GiBrickShParams;
-@group(0) @binding(1) var<storage, read> gi_probe_geometry: array<GiScreenProbeGeometry>;
-@group(0) @binding(2) var gi_probe_sh0: texture_2d<u32>;
-@group(0) @binding(3) var gi_probe_sh1: texture_2d<u32>;
-@group(0) @binding(4) var gi_probe_meta: texture_2d<f32>;
-@group(0) @binding(5) var<storage, read_write> gi_brick_accum: array<atomic<i32>>;
-
-@compute @workgroup_size(8, 8)
-fn gi_brick_sh_inject(@builtin(global_invocation_id) id: vec3u) {
-  let grid = gi_brick_params.cfg.zw;
-  if gi_brick_params.origin.w == 0 || any(id.xy >= grid) {
-    return;
-  }
-  let pCoord = vec2i(id.xy);
-  let pm = textureLoad(gi_probe_meta, pCoord, 0);
-  if pm.a <= 0.0 || pm.b <= 0.0 {
-    return;
-  }
-  let raw1 = textureLoad(gi_probe_sh1, pCoord, 0);
-  let sc = unpack2x16float(raw1.z);
-  let rh = unpack2x16float(raw1.w);
-  if sc.y < 0.35 || rh.y < 0.01 {
-    return;
-  }
-  let probeIdx = id.y * grid.x + id.x;
-  let geom = gi_probe_geometry[probeIdx];
-  if geom.normalValid.w <= 0.5 {
-    return;
-  }
-  let gn = geom.normalValid.xyz;
-  let worldPos = geom.positionDepth.xyz + gn * 0.12;
-  let bCoord = vec3i(floor(worldPos / GI_BRICK_SPACING));
-  if !gi_brick_in_window(bCoord, gi_brick_params.origin.xyz) {
-    return;
-  }
-  let raw0 = textureLoad(gi_probe_sh0, pCoord, 0);
-  // Clamp SH to [-4096, 4096] (= 4.0 linear indirect irradiance) with max wInt=16 and
-  // scale=64*wF -> max per-probe atomic add is 4,194,304 (> 511 saturated probes/face-slot
-  // without signed i32 overflow) while preserving 32x finer dark-corridor quantization (~4.8e-7).
-  let sh_r = clamp(vec4f(unpack2x16float(raw0.x), unpack2x16float(raw0.y)), vec4f(-4096.0), vec4f(4096.0));
-  let sh_g = clamp(vec4f(unpack2x16float(raw0.z), unpack2x16float(raw0.w)), vec4f(-4096.0), vec4f(4096.0));
-  let sh_b = clamp(vec4f(unpack2x16float(raw1.x), unpack2x16float(raw1.y)), vec4f(-4096.0), vec4f(4096.0));
-
-  let axis = gi_brick_axis(gn);
-  let slot = gi_brick_face_slot(bCoord, axis);
-  let base = slot * GI_BRICK_ACCUM_WORDS;
-  let isConverged = sc.y >= 0.45 && rh.y >= 0.03;
-  let wInt = select(1, clamp(i32(round(sc.y * saturate(rh.y * 16.0) * 16.0)), 2, 16), isConverged);
-  let wF = f32(wInt);
-  let scale = 64.0 * wF;
-  atomicAdd(&gi_brick_accum[base + 0u], i32(round(sh_r.x * scale)));
-  atomicAdd(&gi_brick_accum[base + 1u], i32(round(sh_r.y * scale)));
-  atomicAdd(&gi_brick_accum[base + 2u], i32(round(sh_r.z * scale)));
-  atomicAdd(&gi_brick_accum[base + 3u], i32(round(sh_r.w * scale)));
-  atomicAdd(&gi_brick_accum[base + 4u], i32(round(sh_g.x * scale)));
-  atomicAdd(&gi_brick_accum[base + 5u], i32(round(sh_g.y * scale)));
-  atomicAdd(&gi_brick_accum[base + 6u], i32(round(sh_g.z * scale)));
-  atomicAdd(&gi_brick_accum[base + 7u], i32(round(sh_g.w * scale)));
-  atomicAdd(&gi_brick_accum[base + 8u], i32(round(sh_b.x * scale)));
-  atomicAdd(&gi_brick_accum[base + 9u], i32(round(sh_b.y * scale)));
-  atomicAdd(&gi_brick_accum[base + 10u], i32(round(sh_b.z * scale)));
-  atomicAdd(&gi_brick_accum[base + 11u], i32(round(sh_b.w * scale)));
-  atomicAdd(&gi_brick_accum[base + 12u], i32(round(clamp(sc.x, 0.0, 1.0) * 1024.0 * wF)));
-  atomicAdd(&gi_brick_accum[base + 13u], wInt);
-}
-`;
-}
-
-/** Pass 3E2: Resolve atomic brick SH-L1 sums into resident toroidal clipmap with EMA stabilization. */
-export function giBrickShResolveWgsl(): string {
-  return /* wgsl */ `
-${SHARED_STRUCTS_WGSL}
-${GI_BRICK_SH_COMMON_WGSL}
-
-@group(0) @binding(0) var<uniform> gi_brick_params: GiBrickShParams;
-@group(0) @binding(1) var<storage, read> gi_brick_accum: array<i32>;
-@group(0) @binding(2) var<storage, read_write> gi_brick_meta: array<vec4i>;
-@group(0) @binding(3) var<storage, read_write> gi_brick_sh0: array<vec4u>;
-@group(0) @binding(4) var<storage, read_write> gi_brick_sh1: array<vec4u>;
-
-@compute @workgroup_size(64)
-fn gi_brick_sh_resolve(@builtin(global_invocation_id) id: vec3u) {
-  let slot = id.x;
-  if slot >= GI_BRICK_SLOTS || gi_brick_params.origin.w == 0 {
-    return;
-  }
-  let base = slot * GI_BRICK_ACCUM_WORDS;
-  let cnt = gi_brick_accum[base + 13u];
-  if cnt <= 0 {
-    if gi_brick_params.cfg.y != 0u {
-      gi_brick_meta[slot] = vec4i(0);
-    }
-    return;
-  }
-
-  let cellSlot = slot / GI_BRICK_FACES;
-  let rx = i32(cellSlot % u32(GI_BRICK_DIM_X));
-  let ry = i32((cellSlot / u32(GI_BRICK_DIM_X)) % u32(GI_BRICK_DIM_Y));
-  let rz = i32(cellSlot / u32(GI_BRICK_DIM_X * GI_BRICK_DIM_Y));
-  let minC = gi_brick_params.origin.xyz - vec3i(GI_BRICK_DIM_X / 2, GI_BRICK_DIM_Y / 2, GI_BRICK_DIM_Z / 2);
-  let dx = (((rx - minC.x) % GI_BRICK_DIM_X) + GI_BRICK_DIM_X) % GI_BRICK_DIM_X;
-  let dy = (((ry - minC.y) % GI_BRICK_DIM_Y) + GI_BRICK_DIM_Y) % GI_BRICK_DIM_Y;
-  let dz = (((rz - minC.z) % GI_BRICK_DIM_Z) + GI_BRICK_DIM_Z) % GI_BRICK_DIM_Z;
-  let bCoord = minC + vec3i(dx, dy, dz);
-
-  let invScale = 1.0 / (f32(cnt) * 64.0);
-  let new_r = vec4f(
-    f32(gi_brick_accum[base + 0u]),
-    f32(gi_brick_accum[base + 1u]),
-    f32(gi_brick_accum[base + 2u]),
-    f32(gi_brick_accum[base + 3u])
-  ) * invScale;
-  let new_g = vec4f(
-    f32(gi_brick_accum[base + 4u]),
-    f32(gi_brick_accum[base + 5u]),
-    f32(gi_brick_accum[base + 6u]),
-    f32(gi_brick_accum[base + 7u])
-  ) * invScale;
-  let new_b = vec4f(
-    f32(gi_brick_accum[base + 8u]),
-    f32(gi_brick_accum[base + 9u]),
-    f32(gi_brick_accum[base + 10u]),
-    f32(gi_brick_accum[base + 11u])
-  ) * invScale;
-  let newSky = clamp(f32(gi_brick_accum[base + 12u]) / (f32(cnt) * 1024.0), 0.0, 1.0);
-
-  let prevMeta = gi_brick_meta[slot];
-  let sameBrick = prevMeta.w > 0 && all(prevMeta.xyz == bCoord) && gi_brick_params.cfg.y == 0u;
-  var out_r = new_r;
-  var out_g = new_g;
-  var out_b = new_b;
-  var outSky = newSky;
-  var outAge = 1;
-  if sameBrick {
-    let p0 = gi_brick_sh0[slot];
-    let p1 = gi_brick_sh1[slot];
-    let prev_r = vec4f(unpack2x16float(p0.x), unpack2x16float(p0.y));
-    let prev_g = vec4f(unpack2x16float(p0.z), unpack2x16float(p0.w));
-    let prev_b = vec4f(unpack2x16float(p1.x), unpack2x16float(p1.y));
-    let prevSky = unpack2x16float(p1.z).x;
-    let alpha = select(0.16, 0.70, gi_brick_params.cfg.x != 0u);
-    out_r = mix(prev_r, new_r, alpha);
-    out_g = mix(prev_g, new_g, alpha);
-    out_b = mix(prev_b, new_b, alpha);
-    outSky = mix(prevSky, newSky, alpha);
-    outAge = min(prevMeta.w + 1, 64);
-  }
-  gi_brick_sh0[slot] = gi_probe_pack_sh0(out_r, out_g);
-  gi_brick_sh1[slot] = vec4u(
-    pack2x16float(clamp(out_b.xy, vec2f(-65000.0), vec2f(65000.0))),
-    pack2x16float(clamp(out_b.zw, vec2f(-65000.0), vec2f(65000.0))),
-    pack2x16float(vec2f(clamp(outSky, 0.0, 1.0), 1.0)),
-    0u
-  );
-  gi_brick_meta[slot] = vec4i(bCoord, outAge);
-}
-`;
-}
-
-export function giPixelTemporalResolveWgsl(): string {
+/** Pass 5 (Wave 3): 1-Pass Zero-V5-Decode Edge Stabilizer (16x16 WG = 256 threads, 14x14 interior,
+ * 10,240 B LDS <= 16 KiB Core). Replaces retired World Brick SH-L1 + 3-Pass SVGF Pixel Denoiser.
+ *
+ * Adapted from AMD GPUOpen Capsaicin GI-1.0 (`914b9159`, MIT) disocclusion-only spatial polish:
+ *   1) O(1) UnifiedDepthPyramid (`rg32float` minZ/maxZ) sky & flat-cell fast path;
+ *   2) C1 3x3 tangent-plane screen-probe gather + read-only `SurfaceCache` `gi_world_irradiance`
+ *      disocclusion anchor (0 atomics, 0.25-0.50 m near-field);
+ *   3) Short-window temporal reprojection directly against previous Anchor A6 `outSh0/1/Meta`;
+ *   4) In-LDS 3x3 bilateral polish gated strictly by `polishW = saturate((6.0 - outHist) / 5.0)`
+ *      so converged pixels (`outHist >= 6`) accumulate zero multi-frame blur while newly
+ *      disoccluded edges heal in 1 frame with zero 16x16 blocky leaks. */
+export function giEdgeStabilizeWgsl(): string {
   return /* wgsl */ `
 ${GI_VIEW_GBUF_READER_WGSL}
 ${GI_SURFACE_CACHE_LOOKUP_WGSL}
@@ -2372,7 +2088,7 @@ struct GiPixelDenoiseParams {
   dims: vec4u,       // x=internalW, y=internalH, z=probeW, w=probeH
   pixelGrid: vec4u,  // x=pixelW, y=pixelH, z=div, w=probeTile
   flags: vec4u,      // x=resetHistory, y=lightingResponse, z=maxPixelHist, w=frameIndex
-  prevGrid: vec4u,   // x=prevPixelW, y=prevPixelH, z=0, w=0
+  prevGrid: vec4u,   // x=prevPixelW, y=prevPixelH, z=hasDepthPyramid, w=0
   prevViewProjection: mat4x4f,
 }
 
@@ -2380,19 +2096,25 @@ struct GiPixelDenoiseParams {
 @group(2) @binding(1) var gi_probe_sh0: texture_2d<u32>;
 @group(2) @binding(2) var gi_probe_sh1: texture_2d<u32>;
 @group(2) @binding(3) var gi_probe_meta: texture_2d<f32>;
-@group(2) @binding(4) var gi_prev_px_sh0: texture_2d<u32>;
-@group(2) @binding(5) var gi_prev_px_sh1: texture_2d<u32>;
-@group(2) @binding(6) var gi_prev_px_meta: texture_2d<f32>;
-@group(2) @binding(7) var gi_prev_px_moments: texture_2d<f32>;
-@group(2) @binding(8) var gi_cur_px_sh0: texture_storage_2d<rgba32uint, write>;
-@group(2) @binding(9) var gi_cur_px_sh1: texture_storage_2d<rgba32uint, write>;
-@group(2) @binding(10) var gi_cur_px_meta: texture_storage_2d<rgba16float, write>;
-@group(2) @binding(11) var gi_cur_px_moments: texture_storage_2d<rgba16float, write>;
-${GI_BRICK_SH_COMMON_WGSL}
-@group(2) @binding(12) var<uniform> gi_brick_params: GiBrickShParams;
-@group(2) @binding(13) var<storage, read> gi_brick_meta: array<vec4i>;
-@group(2) @binding(14) var<storage, read> gi_brick_sh0: array<vec4u>;
-@group(2) @binding(15) var<storage, read> gi_brick_sh1: array<vec4u>;
+@group(2) @binding(4) var gi_prev_out_sh0: texture_2d<u32>;
+@group(2) @binding(5) var gi_prev_out_sh1: texture_2d<u32>;
+@group(2) @binding(6) var gi_prev_out_meta: texture_2d<f32>;
+@group(2) @binding(7) var gi_depth_pyramid: texture_2d<f32>;
+@group(2) @binding(8) var gi_out_sh0: texture_storage_2d<rgba32uint, write>;
+@group(2) @binding(9) var gi_out_sh1: texture_storage_2d<rgba32uint, write>;
+@group(2) @binding(10) var gi_out_meta: texture_storage_2d<rgba16float, write>;
+
+// 256 threads * (16 + 16 + 8) B = 10,240 B LDS (<= 16,384 B WebGPU Core limit).
+var<workgroup> wg_sh0: array<vec4u, 256>;
+var<workgroup> wg_sh1: array<vec4u, 256>;
+var<workgroup> wg_meta: array<vec2u, 256>;
+
+fn gi_edge_axis(n: vec3f) -> u32 {
+  let a = abs(n);
+  if a.x >= a.y && a.x >= a.z { return select(1u, 0u, n.x >= 0.0); }
+  if a.y >= a.z { return select(3u, 2u, n.y >= 0.0); }
+  return select(5u, 4u, n.z >= 0.0);
+}
 
 fn gi_px_probe_full_px(probeTile: vec2i, pm: vec4f, tileU: u32, ext: vec2u) -> vec2f {
   let subCode = u32(max(i32(round(pm.a)) - 1, 0));
@@ -2410,755 +2132,556 @@ fn gi_px_reconstruct_probe_world_pos(pFullCenter: vec2f, pViewDepth: f32, ext: v
   return (gi_view_camera.view_matrix_inverse * vec4f(viewPos, 1.0)).xyz;
 }
 
-@compute @workgroup_size(8, 8)
-fn gi_pixel_temporal_resolve(@builtin(global_invocation_id) id: vec3u) {
+@compute @workgroup_size(16, 16)
+fn gi_edge_stabilize(
+  @builtin(workgroup_id) wgId: vec3u,
+  @builtin(local_invocation_id) localId: vec3u,
+  @builtin(local_invocation_index) lid: u32
+) {
   let pxGrid = gi_px_params.pixelGrid.xy;
-  if any(id.xy >= pxGrid) {
-    return;
-  }
-  let outCoord = vec2i(id.xy);
+  let pxGridI = vec2i(pxGrid);
+  let outCoord = vec2i(wgId.xy * 16u + localId.xy);
+  let inBounds = all(outCoord >= vec2i(0)) && all(outCoord < pxGridI);
+
   let ext = gi_px_params.dims.xy;
   let div = max(gi_px_params.pixelGrid.z, 1u);
-
-  // Symmetric 2x2 interior sub-block coplanar majority representative in rasterized pixel space
-  // (eliminates 4x4 single-pixel point-sampling aliasing on thin rims with zero .0 unjitter flips).
-  var receiver: GiViewReceiver;
-  if div >= 2u {
-    let basePx = id.xy * div;
-    let q0 = (div - 2u) / 2u;
-    let q1 = q0 + 1u;
-    let p0 = min(basePx + vec2u(q0, q0), ext - vec2u(1u));
-    let p1 = min(basePx + vec2u(q1, q0), ext - vec2u(1u));
-    let p2 = min(basePx + vec2u(q0, q1), ext - vec2u(1u));
-    let p3 = min(basePx + vec2u(q1, q1), ext - vec2u(1u));
-    let k0 = gi_view_fast_key(p0);
-    let k1 = gi_view_fast_key(p1);
-    let k2 = gi_view_fast_key(p2);
-    let k3 = gi_view_fast_key(p3);
-    let d0 = textureLoad(gi_view_depth, vec2i(p0), 0);
-    let d1 = textureLoad(gi_view_depth, vec2i(p1), 0);
-    let d2 = textureLoad(gi_view_depth, vec2i(p2), 0);
-    let d3 = textureLoad(gi_view_depth, vec2i(p3), 0);
-    let sameKey = k0.x != 0xffffffffu && k0.y != 0xffffffffu && all(k0 == k1) && all(k0 == k2) && all(k0 == k3);
-    let sameDepth = d0 > 0.0 && abs(d1 - d0) <= d0 * 0.02 && abs(d2 - d0) <= d0 * 0.02 && abs(d3 - d0) <= d0 * 0.02;
-    if (sameKey && sameDepth) {
-      receiver = gi_view_read_winner(p0);
-    } else {
-      let pArr = array<vec2u, 4>(p0, p1, p2, p3);
-      var rArr: array<GiViewReceiver, 4>;
-      var nArr: array<vec3f, 4>;
-      for (var m = 0u; m < 4u; m++) {
-        rArr[m] = gi_view_read_winner(pArr[m]);
-        if rArr[m].positionDepth.w > 0.0 {
-          nArr[m] = normalize(rArr[m].normalPlane.xyz);
-        }
-      }
-      var bestIdx = 0u;
-      var bestSup = 0u;
-      var bestDepth = 1e30;
-      var bestAxis = 7u;
-      for (var i = 0u; i < 4u; i++) {
-        if !(rArr[i].positionDepth.w > 0.0) {
-          continue;
-        }
-        let di = rArr[i].positionDepth.w;
-        let pi = rArr[i].positionDepth.xyz;
-        var sup = 0u;
-        for (var j = 0u; j < 4u; j++) {
-          if !(rArr[j].positionDepth.w > 0.0) {
-            continue;
-          }
-          let rel = abs(rArr[j].positionDepth.w - di) / max(di, 0.1);
-          let pDist = abs(dot(rArr[j].positionDepth.xyz - pi, nArr[i]));
-          if rel <= 0.06 && dot(nArr[j], nArr[i]) >= 0.88 && pDist <= max(0.04, di * 0.015) {
-            sup += 1u;
-          }
-        }
-        let ax = gi_brick_axis(nArr[i]);
-        let depthGap = abs(di - bestDepth) > 0.02 * min(di, bestDepth);
-        let tieWin = select(ax < bestAxis, di < bestDepth, depthGap);
-        if sup > bestSup || (sup == bestSup && tieWin) {
-          bestSup = sup;
-          bestDepth = di;
-          bestAxis = ax;
-          bestIdx = i;
-        }
-      }
-      if bestSup > 0u {
-        receiver = rArr[bestIdx];
-      }
-    }
-  } else {
-    receiver = gi_view_read_winner(min(id.xy, ext - vec2u(1u)));
-  }
-
-  if !(receiver.positionDepth.w > 0.0) {
-    textureStore(gi_cur_px_sh0, outCoord, vec4u(0u));
-    textureStore(gi_cur_px_sh1, outCoord, vec4u(0u));
-    textureStore(gi_cur_px_meta, outCoord, vec4f(0.0));
-    textureStore(gi_cur_px_moments, outCoord, vec4f(0.0));
-    return;
-  }
-
-  let fullPx = receiver.pixel;
-  let fullCenter = vec2f(fullPx) + vec2f(0.5);
-  let worldPos = receiver.positionDepth.xyz;
-  let viewDepth = receiver.positionDepth.w;
-  let geoN = normalize(receiver.normalPlane.xyz);
-  let outMeta = vec4f(gi_probe_oct_encode(geoN), viewDepth, 1.0);
-
-  // 1. Unified C1-continuous 3x3 3D tangent-plane gather (zero extra storage buffers) +
-  // outlier-immune inverse-luminance isotropic relief backup (eliminates 2x2->3x3 step jumps
-  // and 81.4-deg sunlit jamb leaks onto dark corridor pillars/corbels while keeping 0 magenta holes).
-  let probeGrid = vec2i(gi_px_params.dims.zw);
-  let tileU = max(gi_px_params.pixelGrid.w, 1u);
-  let tileF = f32(tileU);
-  let pCenter = clamp(vec2i(fullPx / tileU), vec2i(0), probeGrid - vec2i(1));
-  let maxPlane = max(0.06, viewDepth * 0.022);
-
-  var cur_r = vec4f(0.0);
-  var cur_g = vec4f(0.0);
-  var cur_b = vec4f(0.0);
-  var curSky = 0.0;
-  var curConf = 0.0;
-  var curHistNorm = 0.0;
-  var curW = 0.0;
-
-  var lumSum = 0.0;
-  var lumSqSum = 0.0;
-  var minTapL = 1e30;
-  var maxTapL = 0.0;
-  var statCnt = 0u;
-
-  var relDc = vec3f(0.0);
-  var relSky = 0.0;
-  var relConf = 0.0;
-  var relW = 0.0;
-
-  for (var dy = -1; dy <= 1; dy++) {
-    for (var dx = -1; dx <= 1; dx++) {
-      let at = pCenter + vec2i(dx, dy);
-      if any(at < vec2i(0)) || any(at >= probeGrid) {
-        continue;
-      }
-      let pm = textureLoad(gi_probe_meta, at, 0);
-      if pm.a <= 0.0 || pm.b <= 0.0 {
-        continue;
-      }
-      let relD = abs(pm.b - viewDepth) / max(viewDepth, 0.1);
-      if relD >= 0.18 {
-        continue;
-      }
-      let pFullCenter = gi_px_probe_full_px(at, pm, tileU, ext);
-      let absDeltaPx = abs(pFullCenter - fullCenter);
-      let dRel = absDeltaPx * (1.0 / (tileF * 1.95));
-      if any(dRel >= vec2f(1.0)) {
-        continue;
-      }
-      let tr2 = vec2f(1.0) - dRel;
-      let sr2 = tr2 * tr2 * (vec2f(3.0) - 2.0 * tr2);
-      let wRelSpat = sr2.x * sr2.y;
-
-      let raw1 = textureLoad(gi_probe_sh1, at, 0);
-      let skyConf = unpack2x16float(raw1.z);
-      if skyConf.y <= 1e-4 {
-        continue;
-      }
-      let raw0 = textureLoad(gi_probe_sh0, at, 0);
-      let pr = vec4f(unpack2x16float(raw0.x), unpack2x16float(raw0.y));
-      let pg = vec4f(unpack2x16float(raw0.z), unpack2x16float(raw0.w));
-      let pb = vec4f(unpack2x16float(raw1.x), unpack2x16float(raw1.y));
-
-      let pN = gi_probe_oct_decode(pm.xy);
-      let nDot = dot(pN, geoN);
-
-      // Same-depth quadratic-outlier-immune relief backup for split tiles & distant (>14 m)
-      // uncached carved shields/capitals/thin moldings: reaches adjacent tile probes (<= 1.95 * tile)
-      // so split edge tiles never drop to outMeta.a = 0 while rejecting isolated 250x sunlit jambs.
-      if relD < 0.18 && nDot > -0.20 {
-        let pDc = max(vec3f(pr.x, pg.x, pb.x), vec3f(0.0));
-        let pLumLin = dot(pDc, vec3f(0.2126, 0.7152, 0.0722)) * GI_PROBE_INTERNAL_INV_SCALE;
-        let lumDen = pLumLin + 0.0005;
-        let invLumW = 1.0 / (lumDen * lumDen);
-        let wRelD = smoothstep(0.18, 0.01, relD) * exp(-relD * 10.0);
-        let wRelN = 0.15 + 0.85 * saturate((nDot + 0.20) * (1.0 / 1.20));
-        let rw = wRelSpat * wRelD * wRelN * max(skyConf.y, 0.05) * invLumW;
-        relDc += pDc * (0.85 * rw);
-        relSky += skyConf.x * (0.5 * rw);
-        relConf += skyConf.y * rw;
-        relW += rw;
-      }
-
-      let dTile = absDeltaPx * (1.0 / (tileF * 1.32));
-      if any(dTile >= vec2f(1.0)) || nDot <= 0.60 || relD >= 0.14 {
-        continue;
-      }
-      let pWorldPos = gi_px_reconstruct_probe_world_pos(pFullCenter, pm.b, ext);
-      let deltaP = pWorldPos - worldPos;
-      let planeDist = max(abs(dot(deltaP, geoN)), abs(dot(deltaP, pN)));
-      if planeDist >= maxPlane {
-        continue;
-      }
-      let t2 = vec2f(1.0) - dTile;
-      let s2 = t2 * t2 * (vec2f(3.0) - 2.0 * t2);
-      let wSpat = s2.x * s2.y;
-      let wPlane = smoothstep(maxPlane, maxPlane * 0.15, planeDist);
-      let wDepth = smoothstep(0.14, 0.015, relD);
-      let tNorm = saturate((nDot - 0.60) * 2.5);
-      let wNorm = tNorm * tNorm * tNorm;
-      let geoQ = wSpat * wPlane * wDepth * wNorm;
-      let w = geoQ * max(skyConf.y, 0.05);
-      if w <= 1e-6 {
-        continue;
-      }
-
-      let probeRh = unpack2x16float(raw1.w);
-      cur_r += pr * w;
-      cur_g += pg * w;
-      cur_b += pb * w;
-      curSky += skyConf.x * w;
-      curConf += skyConf.y * w;
-      curHistNorm += probeRh.y * w;
-      curW += w;
-      if geoQ >= 0.05 {
-        let lum = dot(max(vec3f(pr.x, pg.x, pb.x), vec3f(0.0)), vec3f(0.2126, 0.7152, 0.0722));
-        lumSum += lum;
-        lumSqSum += lum * lum;
-        minTapL = min(minTapL, lum);
-        maxTapL = max(maxTapL, lum);
-        statCnt += 1u;
-      }
-    }
-  }
-
-  let probeCover = smoothstep(0.0, 0.12, curW);
-  var hasCur = curW > 1e-6;
-  if hasCur {
-    let inv = 1.0 / curW;
-    cur_r *= inv;
-    cur_g *= inv;
-    cur_b *= inv;
-    curSky *= inv;
-    curConf *= inv;
-    curHistNorm *= inv;
-  }
-
-  // 2. G7 Layer 1: 6-Face Oriented World-Space Brick SH-L1 Stabilizer (Ambient-Cube basis):
-  // Queries up to 3 same-sign principal faces weighted by geoN^2 (axis-aligned walls & corbels
-  // read only 1 face = 8 corners; 45-deg bevels blend smoothly across 2 faces with zero normal
-  // overwrite from orthogonal corridor walls).
-  var hasBrick = false;
-  var brick_r = vec4f(0.0);
-  var brick_g = vec4f(0.0);
-  var brick_b = vec4f(0.0);
-  var brickSky = 0.0;
-  if gi_brick_params.origin.w != 0 {
-    let bPosF = (worldPos + geoN * 0.12) / GI_BRICK_SPACING - vec3f(0.5);
-    let bBase = vec3i(floor(bPosF));
-    let bFrac = bPosF - vec3f(bBase);
-    let axisW = geoN * geoN;
-    let axes = array<u32, 3>(
-      select(1u, 0u, geoN.x >= 0.0),
-      select(3u, 2u, geoN.y >= 0.0),
-      select(5u, 4u, geoN.z >= 0.0)
-    );
-    var bwSum = 0.0;
-    for (var k = 0u; k < 3u; k++) {
-      let aw = axisW[k];
-      if aw < 0.02 {
-        continue;
-      }
-      let faceAxis = axes[k];
-      for (var c = 0u; c < 8u; c++) {
-        let dx = i32(c & 1u);
-        let dy = i32((c >> 1u) & 1u);
-        let dz = i32((c >> 2u) & 1u);
-        let coord = bBase + vec3i(dx, dy, dz);
-        if !gi_brick_in_window(coord, gi_brick_params.origin.xyz) {
-          continue;
-        }
-        let slot = gi_brick_face_slot(coord, faceAxis);
-        let bm = gi_brick_meta[slot];
-        if bm.w <= 0 || !all(bm.xyz == coord) {
-          continue;
-        }
-        let triW =
-          select(1.0 - bFrac.x, bFrac.x, dx == 1) *
-          select(1.0 - bFrac.y, bFrac.y, dy == 1) *
-          select(1.0 - bFrac.z, bFrac.z, dz == 1);
-        if triW <= 1e-5 {
-          continue;
-        }
-        let wBrick = triW * aw * min(f32(bm.w) * 0.25, 1.0);
-        if wBrick <= 1e-5 {
-          continue;
-        }
-        let b0 = gi_brick_sh0[slot];
-        let b1 = gi_brick_sh1[slot];
-        brick_r += vec4f(unpack2x16float(b0.x), unpack2x16float(b0.y)) * wBrick;
-        brick_g += vec4f(unpack2x16float(b0.z), unpack2x16float(b0.w)) * wBrick;
-        brick_b += vec4f(unpack2x16float(b1.x), unpack2x16float(b1.y)) * wBrick;
-        brickSky += unpack2x16float(b1.z).x * wBrick;
-        bwSum += wBrick;
-      }
-    }
-    if bwSum > 1e-4 {
-      let invB = 1.0 / bwSum;
-      brick_r *= invB;
-      brick_g *= invB;
-      brick_b *= invB;
-      brickSky *= invB;
-      hasBrick = true;
-    }
-  }
-
-  var usedWorldFallback = false;
-  if hasBrick {
-    if !hasCur {
-      cur_r = brick_r;
-      cur_g = brick_g;
-      cur_b = brick_b;
-      curSky = brickSky;
-      curConf = 0.60;
-      hasCur = true;
-    } else {
-      if gi_px_params.flags.y == 0u && (curHistNorm < 0.15 || curConf < 0.55) {
-        let brickLum = dot(max(vec3f(brick_r.x, brick_g.x, brick_b.x), vec3f(0.0)), vec3f(0.2126, 0.7152, 0.0722));
-        let curLum = dot(max(vec3f(cur_r.x, cur_g.x, cur_b.x), vec3f(0.0)), vec3f(0.2126, 0.7152, 0.0722));
-        let spikeCap = max(brickLum * 4.0, 0.002 * GI_PROBE_INTERNAL_SCALE);
-        if curLum > spikeCap {
-          let s = spikeCap / curLum;
-          cur_r *= s;
-          cur_g *= s;
-          cur_b *= s;
-        }
-        curSky = min(curSky, brickSky + 0.08);
-      }
-      // C1-continuous Brixelizer handoff: brickW -> 1.0 smoothly as probeCover -> 0 so crossing
-      // a 16x16 probe boundary never produces a step jump between screen probes and world bricks.
-      let probeConv = probeCover * saturate(curHistNorm * 10.0) * saturate((curConf - 0.20) / 0.65);
-      let brickW = select(mix(1.0, 0.12, probeConv), 0.15, gi_px_params.flags.y != 0u);
-      cur_r = mix(cur_r, brick_r, brickW);
-      cur_g = mix(cur_g, brick_g, brickW);
-      cur_b = mix(cur_b, brick_b, brickW);
-      curSky = mix(curSky, brickSky, brickW);
-      curConf = max(curConf, 0.55);
-    }
-  }
-
-  // 2b. Read-only bilinear world-space irradiance anchor for uncached / beyond-brick surfaces.
-  if !hasBrick && (!hasCur || probeCover < 0.85 || curConf < 0.25) {
-    let worldIrr = gi_world_irradiance(worldPos, geoN);
-    if worldIrr.ready {
-      let wDc = worldIrr.diffuse * GI_PROBE_INTERNAL_SCALE;
-      let wr = vec4f(wDc.r * 0.5, wDc.r * 0.25 * geoN);
-      let wg = vec4f(wDc.g * 0.5, wDc.g * 0.25 * geoN);
-      let wb = vec4f(wDc.b * 0.5, wDc.b * 0.25 * geoN);
-      if !hasCur {
-        cur_r = wr;
-        cur_g = wg;
-        cur_b = wb;
-        curSky = 0.0;
-        curConf = 0.45;
-        hasCur = true;
-        usedWorldFallback = true;
-      } else {
-        let wCover = 1.0 - probeCover * saturate(curConf / 0.25);
-        cur_r = mix(cur_r, wr, wCover);
-        cur_g = mix(cur_g, wg, wCover);
-        cur_b = mix(cur_b, wb, wCover);
-        curSky = mix(curSky, 0.0, wCover * 0.5);
-        curConf = max(curConf, 0.40 * wCover);
-      }
-    }
-  }
-
-  // 2c. Last-resort quadratic-outlier-immune relief healer for distant (>14 m) uncached carved reliefs.
-  if (!hasCur || probeCover < 0.65) && !hasBrick && !usedWorldFallback && relW > 1e-9 {
-    let invR = 1.0 / relW;
-    let dc = relDc * invR;
-    let rr = vec4f(dc.r, 0.0, 0.0, 0.0);
-    let rg = vec4f(dc.g, 0.0, 0.0, 0.0);
-    let rb = vec4f(dc.b, 0.0, 0.0, 0.0);
-    let rSky = relSky * invR;
-    let rConf = clamp((relConf * invR) * 0.65, 0.25, 0.65);
-    if !hasCur {
-      cur_r = rr;
-      cur_g = rg;
-      cur_b = rb;
-      curSky = rSky;
-      curConf = rConf;
-      hasCur = true;
-    } else {
-      let wRel = saturate((0.65 - probeCover) * (1.0 / 0.65));
-      cur_r = mix(cur_r, rr, wRel);
-      cur_g = mix(cur_g, rg, wRel);
-      cur_b = mix(cur_b, rb, wRel);
-      curSky = mix(curSky, rSky, wRel);
-      curConf = max(curConf, rConf * wRel);
-    }
-  }
-
-  // 3. Short-window pixel temporal stabilization with neighborhood variance clamping.
-  let resetHistory = gi_px_params.flags.x != 0u;
-  let lightingResponseStage = gi_px_params.flags.y;
-  let lightingResponse = lightingResponseStage != 0u;
   let maxHist = f32(max(gi_px_params.flags.z, 1u));
-  let prevGrid = gi_px_params.prevGrid.xy;
 
-  var prev_r = vec4f(0.0);
-  var prev_g = vec4f(0.0);
-  var prev_b = vec4f(0.0);
-  var prevSky = 0.0;
-  var prevHist = 0.0;
-  var prevMoments = vec2f(0.0);
-  var prevW = 0.0;
+  // Default invalid sentinel in LDS for OOB/sky lanes.
+  wg_sh0[lid] = vec4u(0u);
+  wg_sh1[lid] = vec4u(0u);
+  wg_meta[lid] = vec2u(0u);
 
-  if !resetHistory && prevGrid.x >= 1u && prevGrid.y >= 1u {
-    let prevClip = gi_px_params.prevViewProjection * vec4f(worldPos, 1.0);
-    if prevClip.w > 0.0 {
-      let prevNdc = prevClip.xyz / prevClip.w;
-      let prevUv = vec2f(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
-      if all(prevUv >= vec2f(0.0)) && all(prevUv <= vec2f(1.0)) {
-        var prevPxF = prevUv * vec2f(prevGrid) - vec2f(0.5);
-        if all(abs(prevPxF - vec2f(id.xy)) < vec2f(0.15)) {
-          prevPxF = vec2f(id.xy);
-        }
-        let pb = vec2i(floor(prevPxF));
-        let pf = prevPxF - floor(prevPxF);
-        let prevExpectedDepth = prevClip.w;
-        for (var dy = 0; dy <= 1; dy++) {
-          for (var dx = 0; dx <= 1; dx++) {
-            let bilin = select(1.0 - pf.x, pf.x, dx == 1) * select(1.0 - pf.y, pf.y, dy == 1);
-            if bilin <= 1e-4 {
-              continue;
+  var hasValidReceiver = false;
+  var receiver: GiViewReceiver;
+  var outOct = vec2f(0.0);
+  var outViewDepth = 0.0;
+
+  if inBounds {
+    let cellU = vec2u(outCoord);
+    var skipSky = false;
+    var flatCell = false;
+
+    // Stage 0: O(1) UnifiedDepthPyramid (rg32float: .r = minReverseZ, .g = maxReverseZ) fast path.
+    if gi_px_params.prevGrid.z != 0u && div >= 2u {
+      let maxMip = max(i32(textureNumLevels(gi_depth_pyramid)) - 1, 0);
+      let pyrMip = min(select(0, 1, div >= 4u), maxMip);
+      let pyrDims = vec2i(textureDimensions(gi_depth_pyramid, pyrMip));
+      let pyrCoord = clamp(outCoord, vec2i(0), max(pyrDims - vec2i(1), vec2i(0)));
+      let mm = textureLoad(gi_depth_pyramid, pyrCoord, pyrMip).xy;
+      if mm.y <= 0.0 {
+        skipSky = true;
+      } else if mm.x > 0.0 && (mm.y - mm.x) <= mm.y * 0.02 {
+        flatCell = true;
+      }
+    }
+
+    if !skipSky {
+      if div >= 2u {
+        let basePx = cellU * div;
+        let q0 = (div - 2u) / 2u;
+        let p0 = min(basePx + vec2u(q0, q0), ext - vec2u(1u));
+        if flatCell {
+          receiver = gi_view_read_winner(p0);
+        } else {
+          let q1 = q0 + 1u;
+          let p1 = min(basePx + vec2u(q1, q0), ext - vec2u(1u));
+          let p2 = min(basePx + vec2u(q0, q1), ext - vec2u(1u));
+          let p3 = min(basePx + vec2u(q1, q1), ext - vec2u(1u));
+          let k0 = gi_view_fast_key(p0);
+          let k1 = gi_view_fast_key(p1);
+          let k2 = gi_view_fast_key(p2);
+          let k3 = gi_view_fast_key(p3);
+          let d0 = textureLoad(gi_view_depth, vec2i(p0), 0);
+          let d1 = textureLoad(gi_view_depth, vec2i(p1), 0);
+          let d2 = textureLoad(gi_view_depth, vec2i(p2), 0);
+          let d3 = textureLoad(gi_view_depth, vec2i(p3), 0);
+          let sameKey = k0.x != 0xffffffffu && k0.y != 0xffffffffu && all(k0 == k1) && all(k0 == k2) && all(k0 == k3);
+          let sameDepth = d0 > 0.0 && abs(d1 - d0) <= d0 * 0.02 && abs(d2 - d0) <= d0 * 0.02 && abs(d3 - d0) <= d0 * 0.02;
+          if sameKey && sameDepth {
+            receiver = gi_view_read_winner(p0);
+          } else {
+            let pArr = array<vec2u, 4>(p0, p1, p2, p3);
+            var rArr: array<GiViewReceiver, 4>;
+            var nArr: array<vec3f, 4>;
+            for (var m = 0u; m < 4u; m++) {
+              rArr[m] = gi_view_read_winner(pArr[m]);
+              if rArr[m].positionDepth.w > 0.0 {
+                nArr[m] = normalize(rArr[m].normalPlane.xyz);
+              }
             }
-            let at = clamp(pb + vec2i(dx, dy), vec2i(0), vec2i(prevGrid) - vec2i(1));
-            let pm = textureLoad(gi_prev_px_meta, at, 0);
-            if pm.a <= 0.0 || pm.b <= 0.0 {
-              continue;
+            var bestIdx = 0u;
+            var bestSup = 0u;
+            var bestDepth = 1e30;
+            var bestAxis = 7u;
+            for (var i = 0u; i < 4u; i++) {
+              if !(rArr[i].positionDepth.w > 0.0) { continue; }
+              let di = rArr[i].positionDepth.w;
+              let pi = rArr[i].positionDepth.xyz;
+              var sup = 0u;
+              for (var j = 0u; j < 4u; j++) {
+                if !(rArr[j].positionDepth.w > 0.0) { continue; }
+                let rel = abs(rArr[j].positionDepth.w - di) / max(di, 0.1);
+                let pDist = abs(dot(rArr[j].positionDepth.xyz - pi, nArr[i]));
+                if rel <= 0.06 && dot(nArr[j], nArr[i]) >= 0.88 && pDist <= max(0.04, di * 0.015) {
+                  sup += 1u;
+                }
+              }
+              let ax = gi_edge_axis(nArr[i]);
+              let depthGap = abs(di - bestDepth) > 0.02 * min(di, bestDepth);
+              let tieWin = select(ax < bestAxis, di < bestDepth, depthGap);
+              if sup > bestSup || (sup == bestSup && tieWin) {
+                bestSup = sup;
+                bestDepth = di;
+                bestAxis = ax;
+                bestIdx = i;
+              }
             }
-            let nDot = dot(gi_probe_oct_decode(pm.xy), geoN);
-            let maxRel = select(0.06, 0.10, nDot >= 0.90);
-            let relD = abs(pm.b - prevExpectedDepth) / max(prevExpectedDepth, 0.1);
-            if relD > maxRel || nDot < 0.78 {
-              continue;
+            if bestSup > 0u {
+              receiver = rArr[bestIdx];
             }
-            let raw1 = textureLoad(gi_prev_px_sh1, at, 0);
-            let sc = unpack2x16float(raw1.z);
-            let rh = unpack2x16float(raw1.w);
-            if sc.y <= 0.0 && rh.y <= 0.0 {
-              continue;
-            }
-            let w = bilin * exp(-relD * 24.0) * pow(nDot, 6.0);
-            let raw0 = textureLoad(gi_prev_px_sh0, at, 0);
-            prev_r += vec4f(unpack2x16float(raw0.x), unpack2x16float(raw0.y)) * w;
-            prev_g += vec4f(unpack2x16float(raw0.z), unpack2x16float(raw0.w)) * w;
-            prev_b += vec4f(unpack2x16float(raw1.x), unpack2x16float(raw1.y)) * w;
-            let pmom = textureLoad(gi_prev_px_moments, at, 0);
-            prevSky += sc.x * w;
-            prevHist += (rh.y * maxHist) * w;
-            prevMoments += max(pmom.xy, vec2f(0.0)) * w;
-            prevW += w;
           }
         }
-        if prevW > 1e-4 {
-          let inv = 1.0 / prevW;
-          prev_r *= inv;
-          prev_g *= inv;
-          prev_b *= inv;
-          prevSky *= inv;
-          prevHist *= inv;
-          prevMoments *= inv;
+      } else {
+        receiver = gi_view_read_winner(min(cellU, ext - vec2u(1u)));
+      }
+    }
+
+    if receiver.positionDepth.w > 0.0 {
+      hasValidReceiver = true;
+      let fullPx = receiver.pixel;
+      let fullCenter = vec2f(fullPx) + vec2f(0.5);
+      let worldPos = receiver.positionDepth.xyz;
+      let viewDepth = receiver.positionDepth.w;
+      let geoN = normalize(receiver.normalPlane.xyz);
+      outOct = gi_probe_oct_encode(geoN);
+      outViewDepth = viewDepth;
+
+      // Stage 1: C1 3x3 3D tangent-plane gather over 16x16 Screen Probes + quadratic-outlier-immune relief backup.
+      let probeGrid = vec2i(gi_px_params.dims.zw);
+      let tileU = max(gi_px_params.pixelGrid.w, 1u);
+      let tileF = f32(tileU);
+      let pCenter = clamp(vec2i(fullPx / tileU), vec2i(0), probeGrid - vec2i(1));
+      let maxPlane = max(0.06, viewDepth * 0.022);
+
+      var cur_r = vec4f(0.0);
+      var cur_g = vec4f(0.0);
+      var cur_b = vec4f(0.0);
+      var curSky = 0.0;
+      var curConf = 0.0;
+      var curHistNorm = 0.0;
+      var curW = 0.0;
+
+      var lumSum = 0.0;
+      var lumSqSum = 0.0;
+      var minTapL = 1e30;
+      var maxTapL = 0.0;
+      var statCnt = 0u;
+
+      var relDc = vec3f(0.0);
+      var relSky = 0.0;
+      var relConf = 0.0;
+      var relW = 0.0;
+
+      for (var dy = -1; dy <= 1; dy++) {
+        for (var dx = -1; dx <= 1; dx++) {
+          let at = pCenter + vec2i(dx, dy);
+          if any(at < vec2i(0)) || any(at >= probeGrid) { continue; }
+          let pm = textureLoad(gi_probe_meta, at, 0);
+          if pm.a <= 0.0 || pm.b <= 0.0 { continue; }
+          let relD = abs(pm.b - viewDepth) / max(viewDepth, 0.1);
+          if relD >= 0.18 { continue; }
+          let pFullCenter = gi_px_probe_full_px(at, pm, tileU, ext);
+          let absDeltaPx = abs(pFullCenter - fullCenter);
+          let dRel = absDeltaPx * (1.0 / (tileF * 1.95));
+          if any(dRel >= vec2f(1.0)) { continue; }
+          let tr2 = vec2f(1.0) - dRel;
+          let sr2 = tr2 * tr2 * (vec2f(3.0) - 2.0 * tr2);
+          let wRelSpat = sr2.x * sr2.y;
+
+          let raw1 = textureLoad(gi_probe_sh1, at, 0);
+          let skyConf = unpack2x16float(raw1.z);
+          if skyConf.y <= 1e-4 { continue; }
+          let raw0 = textureLoad(gi_probe_sh0, at, 0);
+          let pr = vec4f(unpack2x16float(raw0.x), unpack2x16float(raw0.y));
+          let pg = vec4f(unpack2x16float(raw0.z), unpack2x16float(raw0.w));
+          let pb = vec4f(unpack2x16float(raw1.x), unpack2x16float(raw1.y));
+          let pN = gi_probe_oct_decode(pm.xy);
+          let nDot = dot(pN, geoN);
+
+          if relD < 0.18 && nDot > -0.20 {
+            let pDc = max(vec3f(pr.x, pg.x, pb.x), vec3f(0.0));
+            let pLumLin = dot(pDc, vec3f(0.2126, 0.7152, 0.0722)) * GI_PROBE_INTERNAL_INV_SCALE;
+            let lumDen = pLumLin + 0.0005;
+            let invLumW = 1.0 / (lumDen * lumDen);
+            let wRelD = smoothstep(0.18, 0.01, relD) * exp(-relD * 10.0);
+            let wRelN = 0.15 + 0.85 * saturate((nDot + 0.20) * (1.0 / 1.20));
+            let rw = wRelSpat * wRelD * wRelN * max(skyConf.y, 0.05) * invLumW;
+            relDc += pDc * (0.85 * rw);
+            relSky += skyConf.x * (0.5 * rw);
+            relConf += skyConf.y * rw;
+            relW += rw;
+          }
+
+          let dTile = absDeltaPx * (1.0 / (tileF * 1.32));
+          if any(dTile >= vec2f(1.0)) || nDot <= 0.60 || relD >= 0.14 { continue; }
+          let pWorldPos = gi_px_reconstruct_probe_world_pos(pFullCenter, pm.b, ext);
+          let deltaP = pWorldPos - worldPos;
+          let planeDist = max(abs(dot(deltaP, geoN)), abs(dot(deltaP, pN)));
+          if planeDist >= maxPlane { continue; }
+          let t2 = vec2f(1.0) - dTile;
+          let s2 = t2 * t2 * (vec2f(3.0) - 2.0 * t2);
+          let wSpat = s2.x * s2.y;
+          let wPlane = smoothstep(maxPlane, maxPlane * 0.15, planeDist);
+          let wDepth = smoothstep(0.14, 0.015, relD);
+          let tNorm = saturate((nDot - 0.60) * 2.5);
+          let wNorm = tNorm * tNorm * tNorm;
+          let geoQ = wSpat * wPlane * wDepth * wNorm;
+          let w = geoQ * max(skyConf.y, 0.05);
+          if w <= 1e-6 { continue; }
+
+          let probeRh = unpack2x16float(raw1.w);
+          cur_r += pr * w;
+          cur_g += pg * w;
+          cur_b += pb * w;
+          curSky += skyConf.x * w;
+          curConf += skyConf.y * w;
+          curHistNorm += probeRh.y * w;
+          curW += w;
+          if geoQ >= 0.05 {
+            let lum = dot(max(vec3f(pr.x, pg.x, pb.x), vec3f(0.0)), vec3f(0.2126, 0.7152, 0.0722));
+            lumSum += lum;
+            lumSqSum += lum * lum;
+            minTapL = min(minTapL, lum);
+            maxTapL = max(maxTapL, lum);
+            statCnt += 1u;
+          }
         }
       }
-    }
-  }
 
-  let hasPrev = prevW > 1e-4;
-  var out_r = cur_r;
-  var out_g = cur_g;
-  var out_b = cur_b;
-  var outSky = curSky;
-  var outHist = 0.0;
-  var outConf = curConf;
-  var reactivity = 0.0;
-
-  if hasCur && hasPrev {
-    // Preserve converged pixel temporal history across 16x16 probe-grid edge crossings when scene
-    // lighting is static: only apply wide anti-ghost bounds when full coplanar probe support settled.
-    if !lightingResponse && statCnt >= 4u && probeCover >= 0.80 && curHistNorm >= 0.25 {
-      let meanL = lumSum / f32(statCnt);
-      let varL = max(lumSqSum / f32(statCnt) - meanL * meanL, 0.0);
-      let sigmaL = sqrt(varL);
-      let loL = min(max(meanL - 2.5 * sigmaL, meanL * 0.35), minTapL * 0.65);
-      let hiL = max(meanL + 2.5 * sigmaL, maxTapL * 1.65 + 1e-3);
-      let prevL = dot(max(vec3f(prev_r.x, prev_g.x, prev_b.x), vec3f(0.0)), vec3f(0.2126, 0.7152, 0.0722));
-      if prevL > 1e-4 {
-        let clampedL = clamp(prevL, loL, hiL);
-        let s = clampedL / prevL;
-        prev_r *= s;
-        prev_g *= s;
-        prev_b *= s;
+      let probeCover = smoothstep(0.0, 0.12, curW);
+      var hasCur = curW > 1e-6;
+      if hasCur {
+        let inv = 1.0 / curW;
+        cur_r *= inv;
+        cur_g *= inv;
+        cur_b *= inv;
+        curSky *= inv;
+        curConf *= inv;
+        curHistNorm *= inv;
       }
-    }
-    let responseCap = select(1.5, 4.0, lightingResponseStage >= 2u);
-    let effPrevHist = select(prevHist, min(prevHist, responseCap), lightingResponse);
-    let histCap = select(maxHist, 2.0, usedWorldFallback && lightingResponse);
-    outHist = min(effPrevHist + 1.0, histCap);
-    let alpha = 1.0 / max(outHist, 1.0);
-    out_r = mix(prev_r, cur_r, alpha);
-    out_g = mix(prev_g, cur_g, alpha);
-    out_b = mix(prev_b, cur_b, alpha);
-    outSky = mix(prevSky, curSky, alpha);
-    outConf = select(max(curConf, saturate(outHist / 3.0)), max(curConf, saturate(outHist / 5.0) * 0.85), usedWorldFallback);
-    // Only inject FSR3/TAA reactivity during actual dynamic lighting transitions so steady-state
-    // probe discontinuities on thin geometry (trusses, racks) never break temporal AA locks.
-    reactivity = select(0.0, 0.45, lightingResponse);
-  } else if hasCur {
-    outHist = 1.0;
-    reactivity = select(0.0, 0.35, lightingResponse);
-  } else if hasPrev && lightingResponseStage != 1u {
-    let rem = prevHist * 0.75 - 1.0;
-    if rem >= 1.0 {
-      out_r = prev_r;
-      out_g = prev_g;
-      out_b = prev_b;
-      outSky = prevSky;
-      outHist = rem;
-      outConf = saturate(rem / 3.0) * 0.75;
-      reactivity = 0.0;
-    } else {
-      outConf = 0.0;
-    }
-  } else {
-    outConf = 0.0;
-  }
 
-  // SVGF temporal luminance moments (M1, M2) in linear radiance units (safe in rgba16float)
-  // plus disocclusion spatial variance boost when history < 4 frames.
-  let curLinearL = dot(max(vec3f(cur_r.x, cur_g.x, cur_b.x), vec3f(0.0)), vec3f(0.2126, 0.7152, 0.0722)) * GI_PROBE_INTERNAL_INV_SCALE;
-  let outLinearL = dot(max(vec3f(out_r.x, out_g.x, out_b.x), vec3f(0.0)), vec3f(0.2126, 0.7152, 0.0722)) * GI_PROBE_INTERNAL_INV_SCALE;
-  var outM1 = outLinearL;
-  var outM2 = outLinearL * outLinearL;
-  if hasCur && hasPrev {
-    let momAlpha = max(1.0 / max(outHist, 1.0), 0.20);
-    outM1 = mix(prevMoments.x, curLinearL, momAlpha);
-    outM2 = mix(prevMoments.y, curLinearL * curLinearL, momAlpha);
-  }
-  var outVar = max(outM2 - outM1 * outM1, 0.0);
-  if outHist < 4.0 {
-    var spatialVar = outLinearL * outLinearL * 0.25;
-    if statCnt >= 2u {
-      let m1s = (lumSum / f32(statCnt)) * GI_PROBE_INTERNAL_INV_SCALE;
-      let m2s = (lumSqSum / f32(statCnt)) * (GI_PROBE_INTERNAL_INV_SCALE * GI_PROBE_INTERNAL_INV_SCALE);
-      spatialVar = max(m2s - m1s * m1s, 0.0);
-    }
-    let disoccBoost = saturate((4.0 - outHist) / 4.0);
-    outVar = max(outVar, spatialVar * (1.0 + disoccBoost * 2.0));
-  }
+      // Stage 2: Read-only SurfaceCache disocclusion & coverage-gap anchor (replaces retired Brick SH-L1).
+      var usedWorldFallback = false;
+      if !hasCur || probeCover < 0.85 || curHistNorm < 0.15 || curConf < 0.45 {
+        let worldIrr = gi_world_irradiance(worldPos, geoN);
+        if worldIrr.ready {
+          let wDc = worldIrr.diffuse * GI_PROBE_INTERNAL_SCALE;
+          let wr = vec4f(wDc.r * 0.5, wDc.r * 0.25 * geoN);
+          let wg = vec4f(wDc.g * 0.5, wDc.g * 0.25 * geoN);
+          let wb = vec4f(wDc.b * 0.5, wDc.b * 0.25 * geoN);
+          if !hasCur {
+            cur_r = wr;
+            cur_g = wg;
+            cur_b = wb;
+            curSky = 0.0;
+            curConf = 0.50;
+            hasCur = true;
+            usedWorldFallback = true;
+          } else {
+            if gi_px_params.flags.y == 0u && (curHistNorm < 0.15 || curConf < 0.45) {
+              let worldLum = dot(max(vec3f(wr.x, wg.x, wb.x), vec3f(0.0)), vec3f(0.2126, 0.7152, 0.0722));
+              let curLum = dot(max(vec3f(cur_r.x, cur_g.x, cur_b.x), vec3f(0.0)), vec3f(0.2126, 0.7152, 0.0722));
+              let spikeCap = max(worldLum * 4.0, 0.002 * GI_PROBE_INTERNAL_SCALE);
+              if curLum > spikeCap {
+                let s = spikeCap / curLum;
+                cur_r *= s;
+                cur_g *= s;
+                cur_b *= s;
+              }
+            }
+            let probeConv = probeCover * saturate(curHistNorm * 10.0) * saturate((curConf - 0.15) / 0.55);
+            let wCover = select(1.0 - probeConv, (1.0 - probeCover) * 0.5, gi_px_params.flags.y != 0u);
+            if wCover > 1e-4 {
+              cur_r = mix(cur_r, wr, wCover);
+              cur_g = mix(cur_g, wg, wCover);
+              cur_b = mix(cur_b, wb, wCover);
+              curSky = mix(curSky, 0.0, wCover * 0.35);
+              curConf = max(curConf, 0.48 * wCover);
+            }
+          }
+        }
+      }
 
-  let histNorm = saturate(outHist / maxHist);
-  textureStore(gi_cur_px_sh0, outCoord, gi_probe_pack_sh0(out_r, out_g));
-  textureStore(gi_cur_px_sh1, outCoord, gi_probe_pack_sh1(out_b, outSky, outConf, reactivity, histNorm));
-  textureStore(gi_cur_px_meta, outCoord, select(vec4f(outMeta.xyz, 0.0), outMeta, outConf > 1e-4));
-  textureStore(gi_cur_px_moments, outCoord, vec4f(min(outM1, 250.0), min(outM2, 60000.0), min(outVar, 60000.0), outHist));
-}
-`;
-}
+      if (!hasCur || probeCover < 0.65) && !usedWorldFallback && relW > 1e-9 {
+        let invR = 1.0 / relW;
+        let dc = relDc * invR;
+        let rr = vec4f(dc.r, 0.0, 0.0, 0.0);
+        let rg = vec4f(dc.g, 0.0, 0.0, 0.0);
+        let rb = vec4f(dc.b, 0.0, 0.0, 0.0);
+        let rSky = relSky * invR;
+        let rConf = clamp((relConf * invR) * 0.65, 0.25, 0.65);
+        if !hasCur {
+          cur_r = rr;
+          cur_g = rg;
+          cur_b = rb;
+          curSky = rSky;
+          curConf = rConf;
+          hasCur = true;
+        } else {
+          let wRel = saturate((0.65 - probeCover) * (1.0 / 0.65));
+          cur_r = mix(cur_r, rr, wRel);
+          cur_g = mix(cur_g, rg, wRel);
+          cur_b = mix(cur_b, rb, wRel);
+          curSky = mix(curSky, rSky, wRel);
+          curConf = max(curConf, rConf * wRel);
+        }
+      }
 
-/** Pass 5B (step=1 intermediate, step=2 final): SVGF Variance-Guided 3x3 À-Trous Edge-Preserving
- * Spatial Filter. Uses 3x3 Gaussian-prefiltered temporal moments variance to adapt luminance
- * edge-stopping (`phi_l = 4*sigma + 0.02`) alongside strict depth/normal gates. On `finalPass=true`,
- * unscales internal 1024x SH-L1 and writes directly into Anchor A6 output bindings 17/18/19. */
-export function giPixelSpatialFilterWgsl(step: 1 | 2 = 2, finalPass: boolean = true): string {
-  const stepI = Math.max(1, Math.trunc(step));
-  const outAuxName = finalPass ? "gi_out_meta" : "gi_out_moments";
-  const scaleExpr = finalPass ? "inv * GI_PROBE_INTERNAL_INV_SCALE" : "inv";
-  const auxWriteValid = finalPass
-    ? "textureStore(gi_out_meta, center, cMeta);"
-    : "textureStore(gi_out_moments, center, vec4f(cMom.xy, min(varAcc * inv * inv, 60000.0), cMom.w));";
-  const auxWriteInvalid = finalPass
-    ? "textureStore(gi_out_meta, center, vec4f(cMeta.xyz, 0.0));"
-    : "textureStore(gi_out_moments, center, vec4f(0.0));";
-  return /* wgsl */ `
-${SHARED_STRUCTS_WGSL}
+      // Stage 3: Short-window temporal reprojection directly against previous Anchor A6 outSh0/1/Meta.
+      let resetHistory = gi_px_params.flags.x != 0u;
+      let lightingResponseStage = gi_px_params.flags.y;
+      let lightingResponse = lightingResponseStage != 0u;
+      let prevGrid = gi_px_params.prevGrid.xy;
 
-struct GiPixelDenoiseParams {
-  dims: vec4u,
-  pixelGrid: vec4u,
-  flags: vec4u,
-  prevGrid: vec4u,
-  prevViewProjection: mat4x4f,
-}
+      var prev_r = vec4f(0.0);
+      var prev_g = vec4f(0.0);
+      var prev_b = vec4f(0.0);
+      var prevSky = 0.0;
+      var prevHist = 0.0;
+      var prevW = 0.0;
 
-@group(0) @binding(0) var<uniform> gi_px_params: GiPixelDenoiseParams;
-@group(0) @binding(1) var gi_in_sh0: texture_2d<u32>;
-@group(0) @binding(2) var gi_in_sh1: texture_2d<u32>;
-@group(0) @binding(3) var gi_in_meta: texture_2d<f32>;
-@group(0) @binding(4) var gi_in_moments: texture_2d<f32>;
-@group(0) @binding(5) var gi_out_sh0: texture_storage_2d<rgba32uint, write>;
-@group(0) @binding(6) var gi_out_sh1: texture_storage_2d<rgba32uint, write>;
-@group(0) @binding(7) var ${outAuxName}: texture_storage_2d<rgba16float, write>;
+      if !resetHistory && prevGrid.x >= 1u && prevGrid.y >= 1u {
+        let prevClip = gi_px_params.prevViewProjection * vec4f(worldPos, 1.0);
+        if prevClip.w > 0.0 {
+          let prevNdc = prevClip.xyz / prevClip.w;
+          let prevUv = vec2f(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
+          if all(prevUv >= vec2f(0.0)) && all(prevUv <= vec2f(1.0)) {
+            var prevPxF = prevUv * vec2f(prevGrid) - vec2f(0.5);
+            if all(abs(prevPxF - vec2f(cellU)) < vec2f(0.15)) {
+              prevPxF = vec2f(cellU);
+            }
+            let pb = vec2i(floor(prevPxF));
+            let pf = prevPxF - floor(prevPxF);
+            let prevExpectedDepth = prevClip.w;
+            for (var dy = 0; dy <= 1; dy++) {
+              for (var dx = 0; dx <= 1; dx++) {
+                let bilin = select(1.0 - pf.x, pf.x, dx == 1) * select(1.0 - pf.y, pf.y, dy == 1);
+                if bilin <= 1e-4 { continue; }
+                let at = clamp(pb + vec2i(dx, dy), vec2i(0), vec2i(prevGrid) - vec2i(1));
+                let pm = textureLoad(gi_prev_out_meta, at, 0);
+                if pm.a <= 0.0 || pm.b <= 0.0 { continue; }
+                let nDot = dot(gi_probe_oct_decode(pm.xy), geoN);
+                let maxRel = select(0.06, 0.10, nDot >= 0.90);
+                let relD = abs(pm.b - prevExpectedDepth) / max(prevExpectedDepth, 0.1);
+                if relD > maxRel || nDot < 0.78 { continue; }
+                let raw1 = textureLoad(gi_prev_out_sh1, at, 0);
+                let sc = unpack2x16float(raw1.z);
+                let rh = unpack2x16float(raw1.w);
+                if sc.y <= 0.0 && rh.y <= 0.0 { continue; }
+                let w = bilin * exp(-relD * 24.0) * pow(nDot, 6.0);
+                let raw0 = textureLoad(gi_prev_out_sh0, at, 0);
+                prev_r += vec4f(unpack2x16float(raw0.x), unpack2x16float(raw0.y)) * (GI_PROBE_INTERNAL_SCALE * w);
+                prev_g += vec4f(unpack2x16float(raw0.z), unpack2x16float(raw0.w)) * (GI_PROBE_INTERNAL_SCALE * w);
+                prev_b += vec4f(unpack2x16float(raw1.x), unpack2x16float(raw1.y)) * (GI_PROBE_INTERNAL_SCALE * w);
+                prevSky += sc.x * w;
+                prevHist += (rh.y * maxHist) * w;
+                prevW += w;
+              }
+            }
+            if prevW > 1e-4 {
+              let inv = 1.0 / prevW;
+              prev_r *= inv;
+              prev_g *= inv;
+              prev_b *= inv;
+              prevSky *= inv;
+              prevHist *= inv;
+            }
+          }
+        }
+      }
 
-@compute @workgroup_size(8, 8)
-fn gi_pixel_spatial_filter(@builtin(global_invocation_id) id: vec3u) {
-  let grid = gi_px_params.pixelGrid.xy;
-  if any(id.xy >= grid) {
-    return;
-  }
-  let gridI = vec2i(grid);
-  let center = vec2i(id.xy);
-  let cMeta = textureLoad(gi_in_meta, center, 0);
-  if !(cMeta.a > 0.0 && cMeta.b > 0.0) {
-    textureStore(gi_out_sh0, center, vec4u(0u));
-    textureStore(gi_out_sh1, center, vec4u(0u));
-    ${auxWriteInvalid}
-    return;
-  }
+      let hasPrev = prevW > 1e-4;
+      var out_r = cur_r;
+      var out_g = cur_g;
+      var out_b = cur_b;
+      var outSky = curSky;
+      var outHist = 0.0;
+      var outConf = curConf;
+      var reactivity = 0.0;
 
-  let cN = gi_probe_oct_decode(cMeta.xy);
-  let cDepth = cMeta.b;
-  let invDepth = 1.0 / max(cDepth, 0.1);
-  let cMom = textureLoad(gi_in_moments, center, 0);
-
-  // 1. SVGF 3x3 Gaussian variance prefilter around center for stable luminance edge-stopping.
-  var filtVarSum = max(cMom.z, 0.0) * 0.25;
-  var filtVarW = 0.25;
-  for (var vy = -1; vy <= 1; vy++) {
-    for (var vx = -1; vx <= 1; vx++) {
-      if vx == 0 && vy == 0 { continue; }
-      let vp = center + vec2i(vx, vy);
-      if any(vp < vec2i(0)) || any(vp >= gridI) { continue; }
-      let vm = textureLoad(gi_in_meta, vp, 0);
-      if vm.a <= 0.0 || vm.b <= 0.0 { continue; }
-      let vRelD = abs(vm.b - cDepth) * invDepth;
-      if vRelD > 0.12 { continue; }
-      let gk = select(0.0625, 0.125, vx == 0 || vy == 0);
-      filtVarSum += max(textureLoad(gi_in_moments, vp, 0).z, 0.0) * gk;
-      filtVarW += gk;
-    }
-  }
-  let centerVar = filtVarSum / max(filtVarW, 1e-5);
-  let sigmaLum = sqrt(max(centerVar, 0.0));
-
-  var sh_r = vec4f(0.0);
-  var sh_g = vec4f(0.0);
-  var sh_b = vec4f(0.0);
-  var skyAcc = 0.0;
-  var confAcc = 0.0;
-  var reactAcc = 0.0;
-  var histAcc = 0.0;
-  var varAcc = 0.0;
-  var totalW = 0.0;
-  var cLum = 0.0;
-
-  let cr1 = textureLoad(gi_in_sh1, center, 0);
-  let csc = unpack2x16float(cr1.z);
-  if csc.y > 1e-4 {
-    let crh = unpack2x16float(cr1.w);
-    let cr0 = textureLoad(gi_in_sh0, center, 0);
-    sh_r = vec4f(unpack2x16float(cr0.x), unpack2x16float(cr0.y));
-    sh_g = vec4f(unpack2x16float(cr0.z), unpack2x16float(cr0.w));
-    sh_b = vec4f(unpack2x16float(cr1.x), unpack2x16float(cr1.y));
-    cLum = dot(max(vec3f(sh_r.x, sh_g.x, sh_b.x), vec3f(0.0)), vec3f(0.2126, 0.7152, 0.0722)) * GI_PROBE_INTERNAL_INV_SCALE;
-    skyAcc = csc.x;
-    confAcc = csc.y;
-    reactAcc = crh.x;
-    histAcc = crh.y;
-    varAcc = max(cMom.z, 0.0);
-    totalW = 1.0;
-  }
-
-  let phiLum = max(4.0 * sigmaLum, cLum * 0.35) + 1e-4;
-
-  var soft_r = vec4f(0.0);
-  var soft_g = vec4f(0.0);
-  var soft_b = vec4f(0.0);
-  var softSky = 0.0;
-  var softConf = 0.0;
-  var softReact = 0.0;
-  var softHist = 0.0;
-  var softW = 0.0;
-
-  // 2. 3x3 B3-spline À-Trous edge-preserving filter (step = ${stepI}).
-  let stepI = ${stepI};
-  for (var dy = -1; dy <= 1; dy++) {
-    for (var dx = -1; dx <= 1; dx++) {
-      if dx == 0 && dy == 0 { continue; }
-      let p = center + vec2i(dx * stepI, dy * stepI);
-      if any(p < vec2i(0)) || any(p >= gridI) { continue; }
-      let m = textureLoad(gi_in_meta, p, 0);
-      if m.a <= 0.0 || m.b <= 0.0 { continue; }
-      let relD = abs(m.b - cDepth) * invDepth;
-      if relD >= 0.045 { continue; }
-      let nDot = max(dot(gi_probe_oct_decode(m.xy), cN), 0.0);
-      let isStrict = nDot > 0.82;
-      if !isStrict && (relD >= 0.032 || nDot <= 0.25) { continue; }
-      let r1 = textureLoad(gi_in_sh1, p, 0);
-      let sc = unpack2x16float(r1.z);
-      if sc.y <= 1e-4 { continue; }
-      let r0 = textureLoad(gi_in_sh0, p, 0);
-      let nr = vec4f(unpack2x16float(r0.x), unpack2x16float(r0.y));
-      let ng = vec4f(unpack2x16float(r0.z), unpack2x16float(r0.w));
-      let nb = vec4f(unpack2x16float(r1.x), unpack2x16float(r1.y));
-      let nLum = dot(max(vec3f(nr.x, ng.x, nb.x), vec3f(0.0)), vec3f(0.2126, 0.7152, 0.0722)) * GI_PROBE_INTERNAL_INV_SCALE;
-      let kSpatial = select(0.25, 0.50, dx == 0 || dy == 0);
-      let lumW = select(1.0, exp(-abs(cLum - nLum) / phiLum), totalW > 0.5);
-      let rh = unpack2x16float(r1.w);
-      if isStrict {
-        let geoW = smoothstep(0.045, 0.008, relD) * exp(-relD * 32.0) * pow(nDot, 8.0);
-        let w = kSpatial * geoW * lumW;
-        if w <= 1e-5 { continue; }
-        let nVar = max(textureLoad(gi_in_moments, p, 0).z, 0.0);
-        sh_r += nr * w;
-        sh_g += ng * w;
-        sh_b += nb * w;
-        skyAcc += sc.x * w;
-        confAcc += sc.y * w;
-        reactAcc += rh.x * w;
-        histAcc += rh.y * w;
-        varAcc += nVar * w * w;
-        totalW += w;
+      if hasCur && hasPrev {
+        if !lightingResponse && statCnt >= 4u && probeCover >= 0.80 && curHistNorm >= 0.25 {
+          let meanL = lumSum / f32(statCnt);
+          let varL = max(lumSqSum / f32(statCnt) - meanL * meanL, 0.0);
+          let sigmaL = sqrt(varL);
+          let loL = min(max(meanL - 2.5 * sigmaL, meanL * 0.35), minTapL * 0.65);
+          let hiL = max(meanL + 2.5 * sigmaL, maxTapL * 1.65 + 1e-3);
+          let prevL = dot(max(vec3f(prev_r.x, prev_g.x, prev_b.x), vec3f(0.0)), vec3f(0.2126, 0.7152, 0.0722));
+          if prevL > 1e-4 {
+            let clampedL = clamp(prevL, loL, hiL);
+            let s = clampedL / prevL;
+            prev_r *= s;
+            prev_g *= s;
+            prev_b *= s;
+          }
+        }
+        let responseCap = select(1.5, 4.0, lightingResponseStage >= 2u);
+        let effPrevHist = select(prevHist, min(prevHist, responseCap), lightingResponse);
+        let histCap = select(maxHist, 2.0, usedWorldFallback && lightingResponse);
+        outHist = min(effPrevHist + 1.0, histCap);
+        let alpha = 1.0 / max(outHist, 1.0);
+        out_r = mix(prev_r, cur_r, alpha);
+        out_g = mix(prev_g, cur_g, alpha);
+        out_b = mix(prev_b, cur_b, alpha);
+        outSky = mix(prevSky, curSky, alpha);
+        outConf = select(max(curConf, saturate(outHist / 3.0)), max(curConf, saturate(outHist / 5.0) * 0.85), usedWorldFallback);
+        reactivity = select(0.0, 0.45, lightingResponse);
+      } else if hasCur {
+        outHist = 1.0;
+        reactivity = select(0.0, 0.35, lightingResponse);
+      } else if hasPrev && lightingResponseStage != 1u {
+        let rem = prevHist * 0.75 - 1.0;
+        if rem >= 1.0 {
+          out_r = prev_r;
+          out_g = prev_g;
+          out_b = prev_b;
+          outSky = prevSky;
+          outHist = rem;
+          outConf = saturate(rem / 3.0) * 0.75;
+        } else {
+          outConf = 0.0;
+        }
       } else {
-        // Isolated foliage / curved micro-feature same-depth backup (only blended when strict support < 1.35).
-        let sw = kSpatial * smoothstep(0.032, 0.004, relD) * exp(-relD * 36.0) * (0.25 + 0.75 * nDot) * lumW;
-        if sw <= 1e-5 { continue; }
-        soft_r += nr * sw;
-        soft_g += ng * sw;
-        soft_b += nb * sw;
-        softSky += sc.x * sw;
-        softConf += sc.y * sw;
-        softReact += rh.x * sw;
-        softHist += rh.y * sw;
-        softW += sw;
+        outConf = 0.0;
+      }
+
+      let histNorm = saturate(outHist / maxHist);
+      wg_sh0[lid] = gi_probe_pack_sh0(out_r, out_g);
+      wg_sh1[lid] = gi_probe_pack_sh1(out_b, outSky, outConf, reactivity, histNorm);
+      wg_meta[lid] = vec2u(
+        pack2x16snorm(clamp(outOct, vec2f(-1.0), vec2f(1.0))),
+        bitcast<u32>(select(0.0, viewDepth, outConf > 1e-4))
+      );
+    }
+  }
+
+  workgroupBarrier();
+
+  if !inBounds {
+    return;
+  }
+  if !hasValidReceiver {
+    textureStore(gi_out_sh0, outCoord, vec4u(0u));
+    textureStore(gi_out_sh1, outCoord, vec4u(0u));
+    textureStore(gi_out_meta, outCoord, vec4f(0.0));
+    return;
+  }
+
+  // Stage 4: Zero-Blur In-LDS 3x3 Disocclusion Bilateral Polish (Capsaicin GI-1.0 weighting).
+  // Converged pixels (outHist >= 6) have polishW = 0 -> zero multi-frame temporal blur!
+  // Newly disoccluded pixels (outHist < 6) get instant 3x3 bilateral healing with zero extra passes.
+  let c0 = wg_sh0[lid];
+  let c1 = wg_sh1[lid];
+  let cMeta = wg_meta[lid];
+  let cDepth = bitcast<f32>(cMeta.y);
+  let cSc = unpack2x16float(c1.z);
+  let cRh = unpack2x16float(c1.w);
+  let cHist = cRh.y * maxHist;
+  let cValid = cDepth > 0.0 && cSc.y > 1e-4;
+
+  var final_r = vec4f(unpack2x16float(c0.x), unpack2x16float(c0.y));
+  var final_g = vec4f(unpack2x16float(c0.z), unpack2x16float(c0.w));
+  var final_b = vec4f(unpack2x16float(c1.x), unpack2x16float(c1.y));
+  var finalSky = cSc.x;
+  var finalConf = cSc.y;
+  var finalReact = cRh.x;
+  var finalHistNorm = cRh.y;
+
+  let polishW = select(1.0, saturate((6.0 - cHist) / 5.0), cValid);
+  if polishW > 1e-3 {
+    let cN = gi_probe_oct_decode(outOct);
+    let invDepth = 1.0 / max(outViewDepth, 0.1);
+    var acc_r = select(vec4f(0.0), final_r, cValid);
+    var acc_g = select(vec4f(0.0), final_g, cValid);
+    var acc_b = select(vec4f(0.0), final_b, cValid);
+    var accSky = select(0.0, finalSky, cValid);
+    var accConf = select(0.0, finalConf, cValid);
+    var accW = select(0.0, 1.0, cValid);
+
+    for (var dy = -1; dy <= 1; dy++) {
+      for (var dx = -1; dx <= 1; dx++) {
+        if dx == 0 && dy == 0 { continue; }
+        let nx = i32(localId.x) + dx;
+        let ny = i32(localId.y) + dy;
+        if nx < 0 || nx > 15 || ny < 0 || ny > 15 { continue; }
+        let nIdx = u32(ny * 16 + nx);
+        let nm = wg_meta[nIdx];
+        let nDepth = bitcast<f32>(nm.y);
+        if nDepth <= 0.0 { continue; }
+        let relD = abs(nDepth - outViewDepth) * invDepth;
+        if relD >= 0.055 { continue; }
+        let nN = gi_probe_oct_decode(unpack2x16snorm(nm.x));
+        let nDot = dot(nN, cN);
+        if nDot < 0.80 { continue; }
+        let nr1 = wg_sh1[nIdx];
+        let nSc = unpack2x16float(nr1.z);
+        if nSc.y <= 1e-4 { continue; }
+        let nr0 = wg_sh0[nIdx];
+        let kSpat = select(0.35, 0.65, dx == 0 || dy == 0);
+        let geoW = smoothstep(0.055, 0.008, relD) * exp(-relD * 28.0) * pow(nDot, 8.0);
+        let w = kSpat * geoW * max(nSc.y, 0.1);
+        if w <= 1e-5 { continue; }
+        acc_r += vec4f(unpack2x16float(nr0.x), unpack2x16float(nr0.y)) * w;
+        acc_g += vec4f(unpack2x16float(nr0.z), unpack2x16float(nr0.w)) * w;
+        acc_b += vec4f(unpack2x16float(nr1.x), unpack2x16float(nr1.y)) * w;
+        accSky += nSc.x * w;
+        accConf += nSc.y * w;
+        accW += w;
+      }
+    }
+    if accW > 1e-5 {
+      let invA = 1.0 / accW;
+      if cValid {
+        final_r = mix(final_r, acc_r * invA, polishW);
+        final_g = mix(final_g, acc_g * invA, polishW);
+        final_b = mix(final_b, acc_b * invA, polishW);
+        finalSky = mix(finalSky, accSky * invA, polishW);
+        finalConf = max(finalConf, accConf * invA * polishW);
+      } else {
+        final_r = acc_r * invA;
+        final_g = acc_g * invA;
+        final_b = acc_b * invA;
+        finalSky = accSky * invA;
+        finalConf = accConf * invA * 0.75;
+        finalHistNorm = 1.0 / maxHist;
       }
     }
   }
-  if totalW < 1.35 && softW > 1e-4 {
-    let blendW = saturate((1.35 - totalW) * (1.0 / 0.35)) * 0.65;
-    let invSoft = blendW / softW;
-    sh_r += soft_r * invSoft;
-    sh_g += soft_g * invSoft;
-    sh_b += soft_b * invSoft;
-    skyAcc += softSky * invSoft;
-    confAcc += softConf * invSoft;
-    reactAcc += softReact * invSoft;
-    histAcc += softHist * invSoft;
-    totalW += blendW;
-  }
 
-  if totalW > 1e-5 {
-    let inv = 1.0 / totalW;
-    let invOut = ${scaleExpr};
-    textureStore(gi_out_sh0, center, gi_probe_pack_sh0(sh_r * invOut, sh_g * invOut));
-    textureStore(gi_out_sh1, center, gi_probe_pack_sh1(sh_b * invOut, skyAcc * inv, confAcc * inv, reactAcc * inv, histAcc * inv));
-    ${auxWriteValid}
-    return;
+  if finalConf > 1e-4 {
+    textureStore(
+      gi_out_sh0,
+      outCoord,
+      gi_probe_pack_sh0(final_r * GI_PROBE_INTERNAL_INV_SCALE, final_g * GI_PROBE_INTERNAL_INV_SCALE)
+    );
+    textureStore(
+      gi_out_sh1,
+      outCoord,
+      gi_probe_pack_sh1(
+        final_b * GI_PROBE_INTERNAL_INV_SCALE,
+        finalSky,
+        finalConf,
+        finalReact,
+        finalHistNorm
+      )
+    );
+    textureStore(gi_out_meta, outCoord, vec4f(outOct, outViewDepth, 1.0));
+  } else {
+    textureStore(gi_out_sh0, outCoord, vec4u(0u));
+    textureStore(gi_out_sh1, outCoord, vec4u(0u));
+    textureStore(gi_out_meta, outCoord, vec4f(outOct, outViewDepth, 0.0));
   }
-  textureStore(gi_out_sh0, center, vec4u(0u));
-  textureStore(gi_out_sh1, center, vec4u(0u));
-  ${auxWriteInvalid}
 }
 `;
 }

@@ -10,7 +10,6 @@ verifies:
     - engine/src/render/gi/GiSceneMaterials.ts
     - engine/src/render/gi/GiAssetDistance.ts
     - engine/src/assets/MeshSdfFormatV1.ts
-    - engine/src/shaders/gi/gi_view_receiver.ts
     - engine/src/shaders/sssr/sssr_intersect.ts
     - engine/src/render/HierarchicalZBuffer.ts
     - engine/src/shaders/native/native_surface.ts

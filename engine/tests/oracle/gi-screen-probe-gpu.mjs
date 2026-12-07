@@ -10,8 +10,9 @@ import {
   GI_OCT_DIST_SKY_THRESHOLD,
   GI_SCREEN_PROBE_GEOMETRY_BYTES, GI_SCREEN_PROBE_OCT_SIZE, GI_SCREEN_PROBE_PARAMS_BYTES,
   GI_SCREEN_PROBE_RAY_DIR_BYTES, GI_SCREEN_PROBE_RAY_SAMPLE_BYTES, GI_SCREEN_PROBE_TILE,
-  giScreenProbeCaptureLitWgsl, giScreenProbeOctEncode, giScreenProbeOctSpatialShWgsl, giScreenProbeOctTemporalWgsl
+  giScreenProbeOctEncode, giScreenProbeOctSpatialShWgsl, giScreenProbeOctTemporalWgsl
 } from "../../.test-dist/shaders/gi/gi_screen_probe.js";
+import { PREV_LIT_CAPTURE_WGSL } from "../../.test-dist/render/PrevLitHistory.js";
 import { evaluationImageKernels } from "./texture-fixture.mjs";
 import { boxMesh, constantEnvironment } from "./reference/gi-scene-reference.mjs";
 import { giB1BounceReference, giB1Box, luminance } from "./reference/gi-b1-bounce-reference.mjs";
@@ -124,7 +125,7 @@ function evalShChannel(l0, l1x, l1y, l1z, nx, ny, nz) {
 }
 
 async function readTexture2D(device, tex, format) {
-  const bpp = format === "rgba32uint" ? 16 : 8;
+  const bpp = format === "rgba32uint" ? 16 : format === "r32float" ? 4 : 8;
   const bytesPerRow = Math.ceil((tex.width * bpp) / 256) * 256;
   const buf = device.createBuffer({
     size: bytesPerRow * tex.height,
@@ -141,7 +142,8 @@ async function readTexture2D(device, tex, format) {
 }
 
 async function checkLitHistoryFootprint(device) {
-  const extent = [7, 5];
+  const extent = [8, 6];
+  const halfExtent = [4, 3];
   const resources = [];
   const texture = (format, size, usage) => {
     const output = device.createTexture({ label: `GI lit history fixture ${format}`, format, size, usage });
@@ -152,14 +154,16 @@ async function checkLitHistoryFootprint(device) {
   const instanceId = texture("r32uint", extent, textureInput);
   const hdr = texture("rgba16float", extent, textureInput);
   const depth = texture("depth32float", extent, GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT);
-  const history = texture("rgba32uint", [2, 2], GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC);
-  const verdict = texture("rgba32uint", [1, 1], GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC);
+  const halfHdr = texture("rgba16float", halfExtent, GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC);
+  const halfDepth = texture("r32float", halfExtent, GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC);
   const exposure = device.createBuffer({ label: "GI lit history fixture exposure", size: 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
   resources.push(exposure);
   try {
     const ids = new Uint32Array(extent[0] * extent[1]);
     const radiance = new Uint16Array(extent[0] * extent[1] * 4);
     for (let pixel = 0; pixel < extent[0] * extent[1]; pixel++) {
+      // Right half (x >= 5) is foreground (higher reverse-Z) shaded at 0.25; x <= 4 is bright 8.0 background.
+      // Half cell (2, 1) covers x in [4, 5], y in [2, 3] — straddling the instance boundary!
       const shaded = pixel % extent[0] >= 5;
       ids[pixel] = shaded ? 1 : 2;
       radiance.fill(encodeFloat16(shaded ? 0.25 : 8), pixel * 4, pixel * 4 + 4);
@@ -181,17 +185,21 @@ async function checkLitHistoryFootprint(device) {
       fragment: { module: depthShader, targets: [] },
       depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "always" },
     });
-    const module = device.createShaderModule({ label: "GI lit history capture and fixture resolve", code: `${giScreenProbeCaptureLitWgsl()}
-      @group(0) @binding(5) var captured: texture_2d<u32>;
-      @group(0) @binding(6) var verdict: texture_storage_2d<rgba32uint, write>;
-      @compute @workgroup_size(1) fn fixture_resolve() {
-        let record = textureLoad(captured, vec2i(1), 0);
-        let tilted = gi_lit_history_matches(record, gi_lit_footprint_bit(vec2u(3, 2)), vec2f(1.0), 5.0, 0.215);
-        let otherTriangle = gi_lit_history_matches(record, gi_lit_footprint_bit(vec2u(1, 1)), vec2f(-1.0, 0.0), 5.0, 0.208);
-        let disoccluded = gi_lit_history_matches(record, gi_lit_footprint_bit(vec2u(2, 1)), vec2f(0.0), 5.0, 0.175);
-        textureStore(verdict, vec2i(0), vec4u(u32(tilted), u32(otherTriangle), u32(disoccluded), record.y >> 16u));
-      }
-    ` });
+    const module = device.createShaderModule({ label: "PrevLitHistory half capture", code: PREV_LIT_CAPTURE_WGSL });
+    const pipeline = device.createComputePipeline({
+      label: "capture_prev_lit_half", layout: "auto", compute: { module, entryPoint: "capture_prev_lit_half" },
+    });
+    const group = device.createBindGroup({
+      layout: pipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: instanceId.createView() },
+        { binding: 1, resource: hdr.createView() },
+        { binding: 2, resource: depth.createView() },
+        { binding: 3, resource: { buffer: exposure } },
+        { binding: 4, resource: halfHdr.createView() },
+        { binding: 5, resource: halfDepth.createView() },
+      ],
+    });
     const commands = device.createCommandEncoder({ label: "GI lit history fixture" });
     const raster = commands.beginRenderPass({
       colorAttachments: [], depthStencilAttachment: { view: depth.createView(), depthClearValue: 0, depthLoadOp: "clear", depthStoreOp: "store" },
@@ -199,28 +207,25 @@ async function checkLitHistoryFootprint(device) {
     raster.setPipeline(drawDepth);
     raster.draw(3);
     raster.end();
-    const run = (entryPoint, bindings) => {
-      const pipeline = device.createComputePipeline({ label: entryPoint, layout: "auto", compute: { module, entryPoint } });
-      const group = device.createBindGroup({
-        layout: pipeline.getBindGroupLayout(0), entries: bindings.map(([binding, resource]) => ({ binding, resource })),
-      });
-      const pass = commands.beginComputePass({ label: entryPoint });
-      pass.setPipeline(pipeline);
-      pass.setBindGroup(0, group);
-      pass.dispatchWorkgroups(1);
-      pass.end();
-    };
-    run("gi_screen_probe_capture_lit", [[0, instanceId.createView()], [1, hdr.createView()], [2, depth.createView()],
-      [3, { buffer: exposure }], [4, history.createView()]]);
-    run("fixture_resolve", [[5, history.createView()], [6, verdict.createView()]]);
+    const pass = commands.beginComputePass({ label: "capture_prev_lit_half" });
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, group);
+    pass.dispatchWorkgroups(1, 1);
+    pass.end();
     device.queue.submit([commands.finish()]);
-    const result = new Uint32Array((await readTexture2D(device, verdict, "rgba32uint")).raw);
-    const captured = await readTexture2D(device, history, "rgba32uint");
-    const words = new Uint32Array(captured.raw, captured.bytesPerRow + 16, 4);
-    assert.deepEqual([...result.slice(0, 4)], [1, 0, 0, 0xccc]);
-    const capturedRed = decodeFloat16(words[0] & 0xffff);
-    assert.ok(Math.abs(capturedRed - 0.25) <= 0.00025, `bright neighboring triangle must not contribute: ${capturedRed}`);
-    return { tilted: true, otherTriangleRejected: true, disocclusionRejected: true, radiance: capturedRed };
+    const capturedHdr = await readTexture2D(device, halfHdr, "rgba16float");
+    const capturedDepth = await readTexture2D(device, halfDepth, "r32float");
+    // Boundary half-cell (2, 1) covers x=[4,5], y=[2,3]: nearest pixel is x=5 (id=1, radiance=0.25),
+    // so bright neighbor x=4 (id=2, radiance=8.0) must be rejected cleanly.
+    const hdrRow = new Uint16Array(capturedHdr.raw, capturedHdr.bytesPerRow * 1, halfExtent[0] * 4);
+    const depthRow = new Float32Array(capturedDepth.raw, capturedDepth.bytesPerRow * 1, halfExtent[0]);
+    const capturedRed = decodeFloat16(hdrRow[2 * 4]);
+    const capturedAlpha = decodeFloat16(hdrRow[2 * 4 + 3]);
+    const capturedZ = depthRow[2];
+    assert.ok(capturedAlpha > 0.5, `boundary half-cell must be marked valid: alpha=${capturedAlpha}`);
+    assert.ok(Math.abs(capturedRed - 0.25) <= 0.002, `bright neighboring instance must not bleed: ${capturedRed}`);
+    assert.ok(Math.abs(capturedZ - 0.21) < 0.01, `nearest reverse-Z anchor expected near 0.21, got ${capturedZ}`);
+    return { nearestAnchorValid: true, otherInstanceRejected: true, radiance: capturedRed, depth: capturedZ };
   } finally {
     for (const resource of resources) resource.destroy();
   }
@@ -264,7 +269,12 @@ async function checkProbeHistoryRetirement(device) {
     const octHistory = [makeTexture("rgba16float", [octSize, octSize]), makeTexture("rgba16float", [octSize, octSize])];
     const ageHistory = [makeTexture("r32uint"), makeTexture("r32uint")];
     const meta = makeTexture("rgba16float");
-    const output = [makeTexture("rgba32uint"), makeTexture("rgba32uint"), makeTexture("rgba16float")];
+    const output = [
+      makeTexture("rgba32uint"),
+      makeTexture("rgba32uint"),
+      makeTexture("rgba16float"),
+      makeTexture("rgba16float", [octSize, octSize]),
+    ];
 
     const paramsData = new ArrayBuffer(GI_SCREEN_PROBE_PARAMS_BYTES);
     new Uint32Array(paramsData).set([16, 16, 1, 1, 16, spp, 0, 1, 0, 0, 0, 24, 1, 1, 0, 0]);

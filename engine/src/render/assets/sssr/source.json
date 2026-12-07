@@ -81,27 +81,21 @@
     "sha256": "11b613c467f85e4ad558dc7d3e5b046f0fc3207c607dbb289623fdff922cf612",
     "encoding": "little-endian u32: 65536 Sobol values followed by 131072 scrambling values; ranking is unused in the selected 1spp profile"
   },
-  "profile": "V4 fixed low-rate/full-rate: retained FidelityFX GGX VNDF/Hi-Z/ValidateHit/blue-noise kernels; local fixed one-SPP classifier, temporal-first denoiser, nine-tap spatial filter and full-rate identity-qualified reconstruction. The FidelityFX Reflections Denoiser three-stage profile is retired.",
+  "profile": "Wave 3 unified single-lobe half-res hybrid reflections: 2 Pass Scopes (Refl/Trace + Refl/Denoise), retained FidelityFX GGX VNDF/Hi-Z/ValidateHit/pinned Sobol blue-noise + FFX dual-motion temporal reprojection, Split MRT direct read, shared PrevLitHistory, 1-tap Hillaire Aerial + Froxel Fog LUTs, inline GI octFiltered rough fallback, 4x2 subtile HW-trilinear r8unorm SDF mirror fallback, and Pass 2B inline 4-tap bilateral composite (Option A).",
   "v4": {
-    "classification": "Local fixed one ray per eligible work pixel; retained subgroup prefix/reservation primitive, no variance/copy/adaptive sampling.",
+    "classification": "Single-lobe clearcoat-priority half-res representative selection fused into Refl/Trace; 4x2 mirror-miss queue and sparse active_tiles list.",
     "retained": {
       "sssr_intersect.ts": [
         "SampleGGXVNDF",
         "FFX_SSSR_HierarchicalRaymarch",
         "FFX_SSSR_ValidateHit",
+        "pinned Sobol/scrambling inline blue-noise phase",
+        "bounded two-dimensional indirect arguments",
         "finite endpoint length independent of hit confidence"
-      ],
-      "sssr_prepare.ts": [
-        "pinned Sobol/scrambling",
-        "blue-noise phase",
-        "bounded two-dimensional indirect arguments"
       ]
     },
     "local": [
-      "sssr_work_prepare.ts",
       "sssr_temporal.ts",
-      "sssr_spatial.ts",
-      "sssr_composite.ts",
       "SssrRuntime.ts"
     ],
     "reviewedReference": {

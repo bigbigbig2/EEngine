@@ -10,7 +10,7 @@ import {
   nativeSurfaceMaterialGraph,
   nativeSurfaceWgsl
 } from "../../.test-dist/shaders/native/native_surface.js";
-import { sssrReceiverWriteWgsl } from "../../.test-dist/render/reflections/SssrAbi.js";
+import { SSSR_WORK_SURFACE_WGSL } from "../../.test-dist/render/reflections/SssrAbi.js";
 import { VT_COMPACT_WORDS, VT_MIP_WORDS, VT_MAX_MIP_LEVELS } from "../../.test-dist/gpu/VirtualTextureAbi.js";
 import { createNativeMaterialBindings } from "../../.test-dist/gpu/NativeMaterialBindings.js";
 import { IMAGE_TEXTURE_SAMPLE_WGSL } from "../../.test-dist/shaders/image_texture_sampling.js";
@@ -215,8 +215,7 @@ test("U2: NativeSurface DCEs tangent/coat when unused, broadcasts wg_cache_clust
   });
   assert.doesNotMatch(unlitWgsl, /(surface_source_vertex_normal|frame_vertex_normal_v5|surface_source_vertex_tangent|frame_vertex_tangent_v5)\([^)]*setup\.vertices/);
 
-  const sssrWrite = sssrReceiverWriteWgsl(2);
-  assert.match(sssrWrite, /if \(\(flags & 6u\) != 0u\)/);
+  assert.match(SSSR_WORK_SURFACE_WGSL, /fn sssr_pack_work_meta\(/);
 });
 
 test("U3 & U4: VT 4-word mip layout, color/data split, cached constant offset and interior image fast path", async () => {
