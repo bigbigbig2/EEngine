@@ -424,8 +424,11 @@ export class Renderer {
         scene.contactShadows.enabled === true &&
         scene.contactShadows.maxLocalLights > 0 &&
         localLightRecords);
-    const hasTransparency = native.hasTransparency && runtime.transparentInstanceCount > 0;
-    const key = `cloudgrid-${cloudsSnapshot.quality}/${cloudsSnapshot.viewDivisor ?? CLOUD_VIEW_DIVISOR_DEFAULT}/${cloudsSnapshot.viewPhaseStride ?? "auto"}/${cloudsEnabled}/${fogEnabled}/${lightShaftsEnabled}/${precipOcclusionEnabled}/${precipEnabled}/${lightningBoltPrepare}/${scene.volumetrics.heightFog.shadows}/${scene.volumetrics.heightFog.localLighting}/${scene.physical_environment.source}/${hasTransparency}/${this.weatherDiagnosticsEnabled()}/${world.identity}/${nativeProfile}/${state.format}/${state.width}x${state.height}/${lit}/${shadow}/${this._vsmSettings.dirtyPageBudget}/${vsmRasterMode}/${hasBendSss}/${prepareBendSss}/${aoEnabled ? `${ao.mode}` : "off"}/${policy}/${this.bloom_enabled}/${scene.postProcess.localExposure.enabled}/${scene.postProcess.depthOfField.enabled}/${scene.postProcess.motionBlur.enabled}/${debug}/${reflectionEnabled}/gi-${globalIllumination}/${compact}/${this.packed_visibility_hzb_enabled}/${this.packed_visibility_current_hzb_late_recheck_enabled}/${Boolean(scene.lights.environment)}/native/${lightRecords}/${localLightRecords}/visibility-${visibilityDiagnostics}`;
+    const hasOit = native.hasOit && runtime.oitInstanceCount > 0;
+    const hasSeparateTranslucency =
+      native.hasSeparateTranslucency && runtime.separateTranslucencyCount > 0;
+    const hasTransparency = hasOit || hasSeparateTranslucency;
+    const key = `cloudgrid-${cloudsSnapshot.quality}/${cloudsSnapshot.viewDivisor ?? CLOUD_VIEW_DIVISOR_DEFAULT}/${cloudsSnapshot.viewPhaseStride ?? "auto"}/${cloudsEnabled}/${fogEnabled}/${lightShaftsEnabled}/${precipOcclusionEnabled}/${precipEnabled}/${lightningBoltPrepare}/${scene.volumetrics.heightFog.shadows}/${scene.volumetrics.heightFog.localLighting}/${scene.physical_environment.source}/${hasTransparency}/${hasOit}/${hasSeparateTranslucency}/${this.weatherDiagnosticsEnabled()}/${world.identity}/${nativeProfile}/${state.format}/${state.width}x${state.height}/${lit}/${shadow}/${this._vsmSettings.dirtyPageBudget}/${vsmRasterMode}/${hasBendSss}/${prepareBendSss}/${aoEnabled ? `${ao.mode}` : "off"}/${policy}/${this.bloom_enabled}/${scene.postProcess.localExposure.enabled}/${scene.postProcess.depthOfField.enabled}/${scene.postProcess.motionBlur.enabled}/${debug}/${reflectionEnabled}/gi-${globalIllumination}/${compact}/${this.packed_visibility_hzb_enabled}/${this.packed_visibility_current_hzb_late_recheck_enabled}/${Boolean(scene.lights.environment)}/native/${lightRecords}/${localLightRecords}/visibility-${visibilityDiagnostics}`;
     const geometryBanks = activeGeometryBankCount(this._graphics.device);
     const profileKey = `${bootstrap}/${runtime.hierarchyMaxDepth}/${geometryBanks}/${key}`;
     let readiness = this.scenePipelineReadiness.get(state);
@@ -529,15 +532,15 @@ export class Renderer {
       jobs.push(
         this._environmentResolve.preparePipelines({
           physical: world.physical !== null,
-          oit: hasTransparency,
-          masks: policy !== "bypass" && (hasTransparency || cloudsEnabled),
+          oit: hasOit,
+          masks: policy !== "bypass" && (hasOit || cloudsEnabled),
           clouds: cloudsEnabled,
           fog: world.physical !== null && fogEnabled,
           lightShafts: lightShaftsEnabled,
           diagnostic: this.weatherDiagnosticsEnabled()
         })
       );
-      if (hasTransparency) {
+      if (hasOit) {
         const layerBytes = state.width * state.height * 16;
         if (
           layerBytes > this.device.limits.maxStorageBufferBindingSize ||
@@ -548,6 +551,8 @@ export class Renderer {
           );
         }
         jobs.push(state.transparency.preparePipelines());
+      } else if (hasSeparateTranslucency) {
+        jobs.push(state.transparency.prepareSeparatePipelines());
       }
       if (world.physical && cloudsEnabled) {
         jobs.push(
@@ -5218,8 +5223,12 @@ export class Renderer {
           hasDynamicVelocity
         }
       );
-      const hasTransparency =
-        (runtime.nativeMaterials?.hasTransparency ?? false) && runtime.transparentInstanceCount > 0;
+      const hasOit =
+        (runtime.nativeMaterials?.hasOit ?? false) && runtime.oitInstanceCount > 0;
+      const hasSeparateTranslucency =
+        (runtime.nativeMaterials?.hasSeparateTranslucency ?? false) &&
+        runtime.separateTranslucencyCount > 0;
+      const hasTransparency = hasOit || hasSeparateTranslucency;
       const hasClouds = cloudsEnabled;
       const inlineTemporalClassify = frameUsesInlineTemporalClassification({
         internalWidth: width,
@@ -5228,6 +5237,8 @@ export class Renderer {
         outputHeight: state.outputHeight,
         fsr3Enabled: temporalPolicy !== "bypass",
         hasTransparency,
+        hasOit,
+        hasSeparateTranslucency,
         clouds: hasClouds,
         debugView: this._render_debug_view
       });
@@ -5251,8 +5262,8 @@ export class Renderer {
           jitter: frameJitter,
           reset: !colorHistory.readValid || !state.seed.frame.previousValid,
           inlineClassify: inlineTemporalClassify,
-          hasTransparentReceiver: hasTransparency,
-          hasTransparencyMask: hasTransparency || hasClouds,
+          hasTransparentReceiver: hasOit,
+          hasTransparencyMask: hasOit || hasClouds,
           historyReadIndex: state.seed.frame.historyReadIndex
         });
       }
@@ -5639,6 +5650,28 @@ export class Renderer {
             ? (environment.lights.authoredIbl.publicationRevision | 0x80000000) >>> 0
             : (environmentGeneration ?? world.physical?.state.active?.snapshot.generation ?? 0),
         lightingLightRevision: environment.lights.publicationRevision,
+        lightingTopologyRevision: environment.lights.publicationTopologyRevision,
+        ambientFillUniform: environment.lights.ambientFillUniform,
+        restirReset: cameraCut || cameraChanged || !state.seed.frame.previousValid,
+        frameJitter,
+        unjitteredViewProj: (() => {
+          if (!hasSeparateTranslucency) return undefined;
+          const p = camera.projectionMatrix;
+          const v = camera.viewMatrix;
+          const out = new Float32Array(16);
+          for (let col = 0; col < 4; col++) {
+            const c = col * 4;
+            const v0 = v[c]!;
+            const v1 = v[c + 1]!;
+            const v2 = v[c + 2]!;
+            const v3 = v[c + 3]!;
+            out[c] = p[0]! * v0 + p[4]! * v1 + p[8]! * v2 + p[12]! * v3;
+            out[c + 1] = p[1]! * v0 + p[5]! * v1 + p[9]! * v2 + p[13]! * v3;
+            out[c + 2] = p[2]! * v0 + p[6]! * v1 + p[10]! * v2 + p[14]! * v3;
+            out[c + 3] = p[3]! * v0 + p[7]! * v1 + p[11]! * v2 + p[15]! * v3;
+          }
+          return out;
+        })(),
         localLightWork,
         finalPixelLighting,
         localLightCounters: runtime.counterSink,
@@ -5705,8 +5738,9 @@ export class Renderer {
         hasLit,
         bootstrapShading,
         hasOpaqueLit: runtime.nativeMaterials!.hasOpaqueLit,
-        hasTransparency:
-          (runtime.nativeMaterials?.hasTransparency ?? false) && runtime.transparentInstanceCount > 0,
+        hasTransparency,
+        hasOit,
+        hasSeparateTranslucency,
         hasImpostors:
           runtime.hasImpostors &&
           this._graphics.impostorAtlas.hasLayers &&

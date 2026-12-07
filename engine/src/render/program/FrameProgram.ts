@@ -65,6 +65,7 @@ export type FrameProgramStage =
   | "environment-resolve"
   | "native-taa"
   | "temporal-bypass"
+  | "separate-translucency"
   | "precipitation"
   | "lightning-bolt"
   | "radiometry"
@@ -118,6 +119,10 @@ export type FrameProgramRequest = FrameProgramBase &
         bootstrapShading?: boolean;
         hasOpaqueLit?: boolean;
         hasTransparency?: boolean;
+        /** True when at least one BLEND instance uses on-demand Layered OIT (`transparency_order === "oit"`). */
+        hasOit?: boolean;
+        /** True when at least one BLEND instance uses Post-TSR Separate Translucency (`transparency_order === "separate"`). */
+        hasSeparateTranslucency?: boolean;
         /** True when distant macro-tree Octahedral Impostors are active for this scene. */
         hasImpostors?: boolean;
         /** True when Channel B procedural GPU ground-cover layers are active for this scene. */
@@ -811,7 +816,10 @@ function normalizeRequest(request: FrameProgramRequest): FrameProgramRequest {
     throw new RangeError("Directional VSM requires a Physical Sun consumer");
   }
   const debugView = request.debugView ?? RenderDebugViewValue.None;
-  if (request.bootstrapShading && (request.environmentSource !== "physical" || request.hasTransparency ||
+  const hasOit = frameHasOit(request);
+  const hasSeparateTranslucency = frameHasSeparateTranslucency(request);
+  const hasTransparency = !!request.hasTransparency || hasOit || hasSeparateTranslucency;
+  if (request.bootstrapShading && (request.environmentSource !== "physical" || hasTransparency ||
       request.globalIllumination !== undefined || request.clouds || request.fog ||
       request.precipitationOcclusion || request.precipitation || request.lightningBolt ||
       reflectionProfile !== "off" || aoProfile !== "off" ||
@@ -823,6 +831,9 @@ function normalizeRequest(request: FrameProgramRequest): FrameProgramRequest {
   }
   return Object.freeze({
     ...request,
+    hasTransparency,
+    hasOit,
+    hasSeparateTranslucency,
     activeSets: Object.freeze(activeSets),
     textureBankMask: request.textureBankMask ?? 0xffff,
     reflectionProfile,
@@ -866,6 +877,8 @@ function structuralKey(request: FrameProgramRequest): string {
     request.bootstrapShading === true,
     request.hasOpaqueLit ?? request.hasLit,
     !!request.hasTransparency,
+    frameHasOit(request),
+    frameHasSeparateTranslucency(request),
     !!request.hasImpostors,
     !!request.hasGroundCover,
     !!request.hasBendSss,
@@ -963,17 +976,18 @@ function dependencies(product: FrameProduct, request: FrameProgramRequest): read
       if (request.debugView === RenderDebugViewValue.AmbientOcclusionTemporal) {
         // Preview is unit-exposure grayscale. Meter the actual scene instead.
         return [
-          request.hasTransparency || request.physicalEnvironment || request.environmentSource !== "none"
+          frameHasOit(request) || request.physicalEnvironment || request.environmentSource !== "none"
             ? "environment-resolved-hdr"
             : "surface-radiance",
         ];
       }
       return ["reconstructed-color"];
     case "reconstructed-color": {
+      const hasOit = frameHasOit(request);
       const radiance: FrameProduct =
         request.debugView === RenderDebugViewValue.AmbientOcclusionTemporal
           ? "ao-preview-radiance"
-          : request.hasTransparency || request.physicalEnvironment || request.environmentSource !== "none"
+          : hasOit || request.physicalEnvironment || request.environmentSource !== "none"
             ? "environment-resolved-hdr"
             : "surface-radiance";
       const policy = frameTemporalPolicy(request);
@@ -993,7 +1007,7 @@ function dependencies(product: FrameProduct, request: FrameProgramRequest): read
         radiance,
         "depth",
         "temporal-seed",
-        ...(request.hasTransparency || request.clouds
+        ...(hasOit || request.clouds
           ? ["final-temporal-mask" as const, "final-transparency-mask" as const]
           : ["temporal-mask" as const]),
       ];
@@ -1016,12 +1030,12 @@ function dependencies(product: FrameProduct, request: FrameProgramRequest): read
     case "final-temporal-mask":
       return [
         "temporal-mask",
-        ...(request.hasTransparency ? ["transparency-reveal" as const] : []),
+        ...(frameHasOit(request) ? ["transparency-reveal" as const] : []),
         ...(request.clouds ? ["cloud-optics" as const] : []),
       ];
     case "final-transparency-mask":
       return [
-        ...(request.hasTransparency ? ["transparency-reveal" as const] : []),
+        ...(frameHasOit(request) ? ["transparency-reveal" as const] : []),
         ...(request.clouds ? ["cloud-optics" as const] : []),
       ];
     case "temporal-seed":
@@ -1035,7 +1049,7 @@ function dependencies(product: FrameProduct, request: FrameProgramRequest): read
         "surface-radiance",
         "depth",
         ...(request.clouds ? ["cloud-optics" as const, "cloud-prefix" as const] : []),
-        ...(request.hasTransparency
+        ...(frameHasOit(request)
           ? [
               "transparency-accum" as const,
               "transparency-reveal" as const,
@@ -1123,6 +1137,21 @@ export function frameUsesDeferredGBuffer(request: {
   );
 }
 
+export function frameHasOit(request: {
+  hasTransparency?: boolean;
+  hasOit?: boolean;
+  hasSeparateTranslucency?: boolean;
+}): boolean {
+  if (request.hasOit !== undefined) return request.hasOit;
+  return !!request.hasTransparency && !request.hasSeparateTranslucency;
+}
+
+export function frameHasSeparateTranslucency(request: {
+  hasSeparateTranslucency?: boolean;
+}): boolean {
+  return request.hasSeparateTranslucency === true;
+}
+
 /** True when Native TAA / Native TSR consumes Seed/response/identity inline without a separate mask pass. */
 export function frameUsesInlineTemporalClassification(request: {
   internalWidth: number;
@@ -1131,6 +1160,8 @@ export function frameUsesInlineTemporalClassification(request: {
   outputHeight: number;
   fsr3Enabled?: boolean;
   hasTransparency?: boolean;
+  hasOit?: boolean;
+  hasSeparateTranslucency?: boolean;
   clouds?: boolean;
   debugView?: RenderDebugView;
 }): boolean {
@@ -1139,7 +1170,7 @@ export function frameUsesInlineTemporalClassification(request: {
     request.debugView === RenderDebugViewValue.Velocity ||
     request.debugView === RenderDebugViewValue.HistoryValidity ||
     request.debugView === RenderDebugViewValue.Reactive;
-  return policy !== "bypass" && !request.hasTransparency && !request.clouds && !temporalDebug;
+  return policy !== "bypass" && !frameHasOit(request) && !request.clouds && !temporalDebug;
 }
 
 function productSpec(product: FrameProduct, request: Extract<FrameProgramRequest, { kind: "scene" }>) {
@@ -1249,6 +1280,8 @@ function createProgram(request: FrameProgramRequest, key: string): FrameProgram 
   const bloomStageActive =
     request.bloomEnabled !== false &&
     request.debugView !== RenderDebugViewValue.AmbientOcclusionTemporal;
+  const hasOit = frameHasOit(request);
+  const hasSeparateTranslucency = frameHasSeparateTranslucency(request);
   const stages: FrameProgramStage[] = [
     "visibility",
     ...(request.precipitationOcclusion ? ["precipitation-occlusion" as const] : []),
@@ -1267,11 +1300,14 @@ function createProgram(request: FrameProgramRequest, key: string): FrameProgram 
     ...(usesDeferred && isSssrProfile(request.reflectionProfile) ? ["sssr" as const] : []),
     "surface",
     ...(needTemporalMask ? ["temporal-classification" as const] : []),
-    ...(request.hasTransparency ? ["transparency" as const] : []),
-    ...(request.hasTransparency || request.physicalEnvironment || request.environmentSource !== "none"
+    ...(hasOit ? ["transparency" as const] : []),
+    ...(hasOit || request.physicalEnvironment || request.environmentSource !== "none"
       ? ["environment-resolve" as const]
       : []),
     policy === "bypass" ? "temporal-bypass" : "native-taa",
+    ...(hasSeparateTranslucency && request.debugView !== RenderDebugViewValue.AmbientOcclusionTemporal
+      ? ["separate-translucency" as const]
+      : []),
     ...(request.precipitation && request.debugView !== RenderDebugViewValue.AmbientOcclusionTemporal
       ? ["precipitation" as const]
       : []),
@@ -1336,7 +1372,7 @@ function createProgram(request: FrameProgramRequest, key: string): FrameProgram 
       request.shadowProfile !== "shadow-disabled"
         ? ["vsm"]
         : []),
-      ...(request.hasTransparency || request.physicalEnvironment || request.environmentSource !== "none"
+      ...(hasOit || request.physicalEnvironment || request.environmentSource !== "none"
         ? ["environment"]
         : []),
     ]),

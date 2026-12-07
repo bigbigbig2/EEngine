@@ -3,7 +3,10 @@ import type { OctahedralImpostorPass } from "../foliage/OctahedralImpostorPass.j
 import type { GroundCoverPass } from "../foliage/GroundCoverPass.js";
 import type { BendScreenSpaceShadowsPass } from "../lighting/BendScreenSpaceShadowsPass.js";
 import { BEND_SSS_MAX_LOCAL_LIGHTS } from "../lighting/BendScreenSpaceShadowsPass.js";
-import { NATIVE_LOCAL_CONTACT_SHADOW_BINDING } from "../../gpu/FinalPixelAbi.js";
+import {
+  NATIVE_AMBIENT_FILL_BINDING,
+  NATIVE_LOCAL_CONTACT_SHADOW_BINDING
+} from "../../gpu/FinalPixelAbi.js";
 import { VIEW_GEOMETRY_DISPATCH_OFFSETS } from "../../gpu/ViewGeometryAbi.js";
 import {
   LOCAL_EXPOSURE_LOG_MIN,
@@ -59,6 +62,8 @@ import type { VsmInvalidationPass } from "../vsm/VsmInvalidationPass.js";
 import type { VsmAllocationFrame } from "../vsm/VsmResidency.js";
 import type { EmptyFrameBindings, FrameProgramBindings, SceneFrameBindings } from "./FrameProgramBindings.js";
 import {
+  frameHasOit,
+  frameHasSeparateTranslucency,
   frameTemporalPolicy,
   frameUsesDeferredGBuffer,
   frameUsesInlineTemporalClassification,
@@ -1404,6 +1409,12 @@ function compileSceneGraph(
     } else {
       entries.push(owners.surface.neutralLocalContactShadowEntry);
     }
+    if (frame.ambientFillUniform !== undefined) {
+      entries.push({
+        binding: NATIVE_AMBIENT_FILL_BINDING,
+        resource: { buffer: frame.ambientFillUniform }
+      });
+    }
   };
   const prepareNative = (
     data: { bindings: SceneFrameBindings },
@@ -1483,6 +1494,7 @@ function compileSceneGraph(
         material.hasDeferredExtended || frame.view.impostorAtlas.canopyVolumeBuffer !== null,
       hasDeferredCoat: material.hasDeferredCoat,
       hasDeferredTranslucency: material.hasDeferredTranslucency,
+      hasAmbientFill: frame.view.environment.lights.hasAmbientFill,
       microDispatch:
         scheme2bEnabledFor(frame) && frame.virtualTextures?.frameFeedback === undefined
           ? {
@@ -2053,6 +2065,12 @@ function compileSceneGraph(
             frame.view.environment.lights.directionalLights.count > 0,
           hasActiveLocalShadows: Boolean(frame.localVsm?.active),
           hasActiveLocalContactShadows: (frame.heroContactLights?.length ?? 0) > 0,
+          admittedLocalLightCount: frame.view.environment.lights.activeLocalLightIds.length,
+          lightTopologyRevision: frame.lightingTopologyRevision,
+          restirReset: frame.restirReset,
+          frameIndex: frame.frameIndex,
+          temporalSeedView: resources.get(seedView) as GPUBuffer,
+          temporalIdentity: texture(identity),
           reflectionResolved: reflectionsActive ? frame.reflections!.frame.resolved : undefined
         });
         if (
@@ -2105,9 +2123,10 @@ function compileSceneGraph(
     }
     resolveNode.read(nativeHdr);
     resolveNode.read(reactive);
+    resolveNode.read(seedView);
+    resolveNode.read(identity);
     if (frameTemporalPolicy(request) === "bypass") {
       resolveNode.read(seed);
-      resolveNode.read(identity);
     }
     nativeHdr = resolveNode.write(nativeHdr);
     reactive = resolveNode.write(reactive);
@@ -2460,7 +2479,45 @@ function compileSceneGraph(
         receiverDepth?: ResourceId;
       }
     | undefined;
-  if (request.hasTransparency) {
+  const hasOit = frameHasOit(request);
+  const hasSeparateTranslucency = frameHasSeparateTranslucency(request);
+  const buildTransparencyLightingEntries = (
+    frame: SceneFrameBindings,
+    resources: { get(id: ResourceId): unknown }
+  ): GPUBindGroupEntry[] => {
+    const entries = nativeLightingEntries(frame, resources, { includeAo: false }).filter(
+      (entry) => ![11, 14, 20, 29, 30].includes(entry.binding)
+    );
+    if (request.hasLit) {
+      entries.push(...owners.surface.ltcGgxLutHardwareEntries);
+    }
+    if (frame.ambientFillUniform !== undefined) {
+      entries.push({
+        binding: NATIVE_AMBIENT_FILL_BINDING,
+        resource: { buffer: frame.ambientFillUniform }
+      });
+    }
+    if (frame.environment) {
+      const sampler = owners.transparency.airSampler;
+      entries.push(
+        { binding: 14, resource: frame.environment.luts.views.transmittance },
+        { binding: 19, resource: frame.environment.atmosphereView!.aerialPerspective },
+        { binding: 20, resource: sampler }
+      );
+      if (!request.hasLit) {
+        entries.push({ binding: 12, resource: { buffer: frame.environment.parameters } });
+      }
+      if (frame.fogOwner !== undefined) {
+        entries.push(
+          { binding: 23, resource: { buffer: frame.fog?.parametersBuffer ?? frame.fogOwner.parameters } },
+          { binding: 24, resource: frame.fog?.integratedView ?? frame.fogOwner.integratedView },
+          { binding: 25, resource: frame.environment.luts.views.irradiance }
+        );
+      }
+    }
+    return entries;
+  };
+  if (hasOit) {
     const transparent = graph.withStage("transparency", "NativeTransparency", () =>
       graph.add("Transparency/native layered OIT", nativeFrame, (data, resources, context) => {
         const frame = data.bindings;
@@ -2468,30 +2525,7 @@ function compileSceneGraph(
           const value = resources.get(id) as GPUTexture & { gpu_texture?: GPUTexture };
           return value.gpu_texture ?? value;
         };
-        const entries = nativeLightingEntries(frame, resources, { includeAo: false }).filter(
-          (entry) => ![11, 14, 20, 29, 30].includes(entry.binding)
-        );
-        if (request.hasLit) {
-          entries.push(...owners.surface.ltcGgxLutHardwareEntries);
-        }
-        if (frame.environment) {
-          const sampler = owners.transparency.airSampler;
-          entries.push(
-            { binding: 14, resource: frame.environment.luts.views.transmittance },
-            { binding: 19, resource: frame.environment.atmosphereView!.aerialPerspective },
-            { binding: 20, resource: sampler }
-          );
-          if (!request.hasLit) {
-            entries.push({ binding: 12, resource: { buffer: frame.environment.parameters } });
-          }
-          if (frame.fogOwner !== undefined) {
-            entries.push(
-              { binding: 23, resource: { buffer: frame.fog?.parametersBuffer ?? frame.fogOwner.parameters } },
-              { binding: 24, resource: frame.fog?.integratedView ?? frame.fogOwner.integratedView },
-              { binding: 25, resource: frame.environment.luts.views.irradiance }
-            );
-          }
-        }
+        const entries = buildTransparencyLightingEntries(frame, resources);
         owners.transparency.encode(context.encoder as GPUCommandContext, {
           geometry: nativeWinnerGeometry(
             frame.job.prepared.execution.transparent ?? frame.job.prepared.execution,
@@ -2595,9 +2629,9 @@ function compileSceneGraph(
       vtFeedback = transparent.write(vtFeedback);
     }
   }
-  if (vtFeedback !== undefined) {
+  if (vtFeedback !== undefined && !hasSeparateTranslucency) {
     const finish = graph.withStage(
-      request.hasTransparency ? "transparency" : "surface",
+      hasOit ? "transparency" : "surface",
       "VirtualTexture",
       () =>
         graph.add("VT/feedback finalize and delayed readback", nativeFrame, (data, _resources, context) => {
@@ -2751,6 +2785,157 @@ function compileSceneGraph(
         (name, resolve) => bind(`native-taa/${name}`, (bindings) => resolve(bindings.nativeTaa))
       )
     );
+  }
+  if (hasSeparateTranslucency && !aoTemporalPreview) {
+    const separateOpaqueInput = reconstructedRadiance;
+    const isUpscaled =
+      request.internalWidth !== request.outputWidth || request.internalHeight !== request.outputHeight;
+    const preserveTaaHistory = temporalPolicy !== "bypass";
+    let separateTargetId = -1;
+    let postTranslucencyHdrId = -1;
+    const separateNode = graph.withStage("separate-translucency", "NativeTransparency", () =>
+      graph.add("Transparency/separate translucency", nativeFrame, (data, resources, context) => {
+        const frame = data.bindings;
+        const command = context.encoder as GPUCommandContext;
+        const texture = (id: ResourceId): GPUTexture => {
+          const value = resources.get(id) as GPUTexture & { gpu_texture?: GPUTexture };
+          return value.gpu_texture ?? value;
+        };
+        const opaqueHdr = texture(separateOpaqueInput);
+        const entries = buildTransparencyLightingEntries(frame, resources);
+        const targetTex = isUpscaled
+          ? texture(separateTargetId)
+          : preserveTaaHistory
+            ? texture(postTranslucencyHdrId)
+            : opaqueHdr;
+        if (!isUpscaled && preserveTaaHistory) {
+          // Copy immutable TAA history into a transient output HDR buffer (aliases dead FinalHDR -> 0 B net VRAM)
+          // so Post-TSR translucent glass NEVER contaminates next frame's TAA history.
+          command.gpu_encoder.copyTextureToTexture(
+            { texture: opaqueHdr },
+            { texture: targetTex },
+            [request.outputWidth, request.outputHeight, 1]
+          );
+        }
+        owners.transparency.encodeSeparateTranslucency(command, {
+          geometry: nativeWinnerGeometry(
+            frame.job.prepared.execution.transparent ?? frame.job.prepared.execution,
+            frame.runtime
+          ),
+          capacity: frame.job.prepared.execution.transparent!.capacity.refs,
+          execution: frame.job.prepared.execution.transparent!,
+          publication: frame.runtime.nativeMaterials!.publication,
+          camera: resources.get(cameraBuffer) as GPUBuffer,
+          unjitteredViewProj: !isUpscaled && preserveTaaHistory ? frame.unjitteredViewProj : undefined,
+          preExposure: resources.get(gpuPreviousExposure) as GPUBuffer,
+          frameIndex: frame.frameIndex,
+          lightingDiagnostic:
+            PHYSICAL_LIGHTING_DIAGNOSTICS[
+              frame.view.environment.scene.physical_environment.lightingDiagnostic
+            ],
+          worldToUnit: frame.view.environment.scene.physical_environment.worldToUnit,
+          depth: texture(sceneDepth),
+          colorTarget: targetTex,
+          clearTarget: isUpscaled,
+          lightingEntries: entries,
+          virtualFeedback: frame.virtualTextures?.frameFeedback
+        });
+        if (isUpscaled) {
+          const jitter = frame.frameJitter ?? [0, 0];
+          owners.transparency.encodeSeparateComposite(command, {
+            opaqueHdr,
+            separateHdr: targetTex,
+            outputHdr: texture(postTranslucencyHdrId),
+            jitterUv: [
+              jitter[0] / Math.max(1, request.internalWidth),
+              jitter[1] / Math.max(1, request.internalHeight)
+            ]
+          });
+        }
+      })
+    );
+    if (isUpscaled) {
+      separateTargetId = separateNode.create("Transparency/separate translucency buffer", {
+        kind: "transient_texture",
+        width: request.internalWidth,
+        height: request.internalHeight,
+        format: "rgba16float",
+        domain: "internal-full",
+        usage:
+          GPUTextureUsage.RENDER_ATTACHMENT |
+          GPUTextureUsage.TEXTURE_BINDING |
+          GPUTextureUsage.COPY_SRC
+      });
+    }
+    if (isUpscaled || preserveTaaHistory) {
+      postTranslucencyHdrId = separateNode.create("Transparency/post-translucency HDR", {
+        kind: "transient_texture",
+        width: request.outputWidth,
+        height: request.outputHeight,
+        format: "rgba16float",
+        domain: "output-full",
+        usage:
+          GPUTextureUsage.RENDER_ATTACHMENT |
+          GPUTextureUsage.TEXTURE_BINDING |
+          GPUTextureUsage.STORAGE_BINDING |
+          GPUTextureUsage.COPY_DST |
+          GPUTextureUsage.COPY_SRC
+      });
+    }
+    for (const id of [
+      separateOpaqueInput,
+      cameraBuffer,
+      sceneDepth,
+      result.frame.meshletWork.records,
+      frameInstancesAfterShadow,
+      result.frame.frameGeometry,
+      vertexPayload,
+      gpuPreviousExposure,
+      lightRecords,
+      clusters?.parameters,
+      clusters?.lookup,
+      clusters?.data,
+      lightingRanges,
+      surfaceEnvironment?.diffuse,
+      surfaceEnvironment?.specular,
+      surfaceEnvironment?.dfg,
+      vsmSamplingConstants,
+      vsmAtlasDepth,
+      vsmContentVersion,
+      physicalEnvironmentSun,
+      atmosphereEnvironment,
+      opticalAerial,
+      opticalSkyIrradiance,
+      virtualMetadata,
+      ...(virtualBanks ?? []),
+      ...vtResources,
+      ...transparentGeometryResourcesAfterShadow,
+      ...(fogParamsResource === undefined ? [] : [fogParamsResource]),
+      ...(fogIntegratedResource === undefined ? [] : [fogIntegratedResource])
+    ]) {
+      if (id !== undefined && id !== null) {
+        separateNode.read(id);
+      }
+    }
+    if (vtFeedback !== undefined) {
+      vtFeedback = separateNode.write(vtFeedback);
+    }
+    reconstructedRadiance =
+      isUpscaled || preserveTaaHistory
+        ? postTranslucencyHdrId
+        : separateNode.write(separateOpaqueInput);
+  }
+  if (vtFeedback !== undefined && hasSeparateTranslucency) {
+    const finish = graph.withStage("separate-translucency", "VirtualTexture", () =>
+      graph.add("VT/feedback finalize and delayed readback", nativeFrame, (data, _resources, context) => {
+        if (data.bindings.finalizeVirtualTexture) {
+          data.bindings.virtualTextures!.finishFeedback(context.encoder as GPUCommandContext);
+        }
+      })
+    );
+    for (const resource of vtResources) finish.read(resource);
+    finish.write(vtFeedback);
+    finish.make_side_effect();
   }
   if (request.precipitation && !aoTemporalPreview) {
     const reconstructedRadianceInput = reconstructedRadiance;

@@ -769,4 +769,8 @@ export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
   { id: 364, owner: "ViewGeometryExecution", name: "Geometry/2B Fast HW MRT", domain: "gpu", role: "production" },
   { id: 365, owner: "ViewGeometryExecution", name: "Geometry/2B Extended HW MRT", domain: "gpu", role: "production" },
   { id: 366, owner: "ViewGeometryExecution", name: "Geometry/2B Wind Velocity", domain: "gpu", role: "production" },
+  { id: 367, owner: "OpaqueDeferredLightingPass", name: "Opaque deferred/ReSTIR DI initial & temporal", domain: "gpu", role: "production" },
+  { id: 368, owner: "OpaqueDeferredLightingPass", name: "Opaque deferred/ReSTIR DI spatial & shade", domain: "gpu", role: "production" },
+  { id: 369, owner: "Transparency", name: "Transparency/separate translucency", domain: "gpu", role: "production" },
+  { id: 370, owner: "Transparency", name: "Transparency/separate composite", domain: "gpu", role: "production" },
 ];

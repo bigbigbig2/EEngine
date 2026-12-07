@@ -8,7 +8,11 @@ import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import type { CompiledAppearanceGraph } from "../material/AppearanceGraphCompiler.js";
 import { appearanceCoatIsAbsent } from "../material/AppearanceGraphCompiler.js";
 import { standardAppearanceParameters } from "../material/AppearanceRuntimeInputs.js";
-import { isMaterialWindAnimated, type StandardMaterial } from "../material/StandardMaterial.js";
+import {
+  isMaterialWindAnimated,
+  type StandardMaterial,
+  type TransparencyOrder
+} from "../material/StandardMaterial.js";
 import { observeNativeMaterial } from "../material/NativeMaterialMutation.js";
 import { DrawSide, TransparencyMode } from "../material/enums.js";
 import { materialCoverageMode } from "../material/CanonicalMaterial.js";
@@ -184,6 +188,7 @@ export class GpuNativeMaterialScene {
     unlit: boolean;
     masked: boolean;
     transparent: boolean;
+    transparencyOrder: TransparencyOrder;
     emissive: boolean;
     wind: boolean;
   }>[];
@@ -254,6 +259,7 @@ export class GpuNativeMaterialScene {
         unlit: material.is_unlit,
         masked: material.transparency_mode === TransparencyMode.AlphaTested,
         transparent: materialCoverageMode(material) === "transparent",
+        transparencyOrder: material.transparency_order,
         emissive: material.texture_emissive !== undefined,
         wind: isMaterialWindAnimated(material)
       })
@@ -521,6 +527,14 @@ export class GpuNativeMaterialScene {
   /** Lighting demand follows the same candidate/commit owner as native code. */
   get hasTransparency(): boolean {
     return ((this.prepared ?? this.candidate ?? this.active)?.publication.transparentRoutes.length ?? 0) > 0;
+  }
+
+  get hasOit(): boolean {
+    return (this.prepared ?? this.candidate ?? this.active)?.publication.hasOitRoutes ?? false;
+  }
+
+  get hasSeparateTranslucency(): boolean {
+    return (this.prepared ?? this.candidate ?? this.active)?.publication.hasSeparateTranslucencyRoutes ?? false;
   }
 
   get hasOpaqueLit(): boolean {
@@ -1437,39 +1451,62 @@ export class GpuNativeMaterialScene {
         const indirectFirstInstance = this.graphics.device.features.has(
           "indirect-first-instance" as GPUFeatureName
         );
-        complete.push({
-          ...source,
-          forward: {
-            descriptor: this.transparencyDescriptorBuilder(source.program, bindings[index]!.layoutEntries, {
-              indirectFirstInstance,
-              unlit: this.materialProfiles[index]!.unlit,
-              physical: this.physicalSun,
-              vsmFilter: this.vsmFilter,
-              layers: "shade",
-              clouds: this.clouds,
-              fog: this.fog,
-              bankCount: this.geometryBankCount
-            }),
-            insertion: this.transparencyDescriptorBuilder(source.program, bindings[index]!.layoutEntries, {
-              indirectFirstInstance,
-              unlit: true,
-              physical: false,
-              vsmFilter: this.vsmFilter,
-              layers: "insert",
-              bankCount: this.geometryBankCount
-            }),
-            temporal: this.transparencyDescriptorBuilder(source.program, bindings[index]!.layoutEntries, {
-              indirectFirstInstance,
-              unlit: true,
-              physical: false,
-              vsmFilter: this.vsmFilter,
-              layers: "temporal",
-              bankCount: this.geometryBankCount
-            }),
-            materialEntries: bindings[index]!.entries,
-            unlit: this.materialProfiles[index]!.unlit
-          }
-        });
+        const order = this.materialProfiles[index]!.transparencyOrder;
+        if (order === "oit") {
+          complete.push({
+            ...source,
+            forward: {
+              order: "oit",
+              descriptor: this.transparencyDescriptorBuilder(source.program, bindings[index]!.layoutEntries, {
+                indirectFirstInstance,
+                unlit: this.materialProfiles[index]!.unlit,
+                physical: this.physicalSun,
+                vsmFilter: this.vsmFilter,
+                layers: "shade",
+                clouds: this.clouds,
+                fog: this.fog,
+                bankCount: this.geometryBankCount
+              }),
+              insertion: this.transparencyDescriptorBuilder(source.program, bindings[index]!.layoutEntries, {
+                indirectFirstInstance,
+                unlit: true,
+                physical: false,
+                vsmFilter: this.vsmFilter,
+                layers: "insert",
+                bankCount: this.geometryBankCount
+              }),
+              temporal: this.transparencyDescriptorBuilder(source.program, bindings[index]!.layoutEntries, {
+                indirectFirstInstance,
+                unlit: true,
+                physical: false,
+                vsmFilter: this.vsmFilter,
+                layers: "temporal",
+                bankCount: this.geometryBankCount
+              }),
+              materialEntries: bindings[index]!.entries,
+              unlit: this.materialProfiles[index]!.unlit
+            }
+          });
+        } else {
+          complete.push({
+            ...source,
+            forward: {
+              order: "separate",
+              descriptor: this.transparencyDescriptorBuilder(source.program, bindings[index]!.layoutEntries, {
+                indirectFirstInstance,
+                unlit: this.materialProfiles[index]!.unlit,
+                physical: this.physicalSun,
+                vsmFilter: this.vsmFilter,
+                layers: "separate",
+                clouds: this.clouds,
+                fog: this.fog,
+                bankCount: this.geometryBankCount
+              }),
+              materialEntries: bindings[index]!.entries,
+              unlit: this.materialProfiles[index]!.unlit
+            }
+          });
+        }
         continue;
       }
       const materialTextureCount = bindings[index]!.layoutEntries.filter(

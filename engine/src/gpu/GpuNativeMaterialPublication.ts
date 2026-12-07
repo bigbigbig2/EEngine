@@ -1,4 +1,5 @@
 import { validateAlphaHash, type AlphaHashProfile } from "../material/AlphaHash.js";
+import type { TransparencyOrder } from "../material/StandardMaterial.js";
 import type { ResourceAccounting, ResourceHandle } from "./ResourceAccounting.js";
 import type { NativeMaterialProgram } from "../shaders/native/native_material.js";
 import { nativeMaterialParameters } from "../shaders/native/native_material.js";
@@ -28,9 +29,10 @@ export interface NativeMaterialPublicationSource {
   /** Full composed native shader and explicit resource layout, including route callbacks. */
   readonly descriptor?: AppearanceProgramDescriptor;
   readonly forward?: Readonly<{
+    order?: TransparencyOrder;
     descriptor: AppearanceRenderDescriptor;
-    insertion: AppearanceRenderDescriptor;
-    temporal: AppearanceRenderDescriptor;
+    insertion?: AppearanceRenderDescriptor;
+    temporal?: AppearanceRenderDescriptor;
     materialEntries: readonly GPUBindGroupEntry[];
     unlit: boolean;
   }>;
@@ -120,12 +122,13 @@ export const NATIVE_MRT_MAX_CLASSES = 24;
 
 export interface NativeTransparentRoute {
   readonly program: NativeMaterialProgram;
+  readonly order: TransparencyOrder;
   readonly descriptor: AppearanceRenderDescriptor;
   readonly materialEntries: readonly GPUBindGroupEntry[];
   readonly unlit: boolean;
   readonly lease: AppearanceRenderLease;
-  readonly insertion: AppearanceRenderDescriptor;
-  readonly temporal: AppearanceRenderDescriptor;
+  readonly insertion?: AppearanceRenderDescriptor;
+  readonly temporal?: AppearanceRenderDescriptor;
 }
 
 /** Pins immutable constants/programs while an already encoded query finishes.
@@ -166,6 +169,8 @@ export class GpuNativeMaterialPublication {
   readonly rasterClasses: readonly NativeRasterClass[];
   readonly mrtClasses: readonly NativeMrtClass[];
   readonly transparentRoutes: readonly NativeTransparentRoute[];
+  readonly hasOitRoutes: boolean;
+  readonly hasSeparateTranslucencyRoutes: boolean;
   readonly transparentDirectory: GPUBuffer;
   readonly rasterConstants: GPUBuffer;
   readonly rasterDirectory: GPUBuffer;
@@ -232,9 +237,15 @@ export class GpuNativeMaterialPublication {
         throw new RangeError("Native material binding set must be a finite u32 index");
       }
       if (source.forward) {
+        const order = source.forward.order ?? "oit";
         registry.preflightRender(source.forward.descriptor);
-        registry.preflightRender(source.forward.insertion);
-        registry.preflightRender(source.forward.temporal);
+        if (order === "oit") {
+          if (!source.forward.insertion || !source.forward.temporal) {
+            throw new Error("OIT transparency publication requires insertion and temporal descriptors");
+          }
+          registry.preflightRender(source.forward.insertion);
+          registry.preflightRender(source.forward.temporal);
+        }
       } else {
         if (!source.descriptor) {
           throw new Error("Opaque publication requires its compute descriptor");
@@ -514,8 +525,10 @@ export class GpuNativeMaterialPublication {
       sources.forEach((source, index) => {
         if (source.forward) {
           const forward = source.forward;
+          const order: TransparencyOrder = forward.order ?? "oit";
           let route = transparentRoutes.findIndex(
             (candidate) =>
+              candidate.order === order &&
               JSON.stringify(candidate.descriptor) === JSON.stringify(forward.descriptor) &&
               JSON.stringify(candidate.insertion) === JSON.stringify(forward.insertion) &&
               JSON.stringify(candidate.temporal) === JSON.stringify(forward.temporal) &&
@@ -532,16 +545,19 @@ export class GpuNativeMaterialPublication {
             const lease = registry.acquireRender(forward.descriptor);
             this.renderRouteIndices.push(this.renderLeases.length);
             this.renderLeases.push(lease);
-            this.renderLeases.push(registry.acquireRender(forward.insertion));
-            this.renderLeases.push(registry.acquireRender(forward.temporal));
+            if (order === "oit") {
+              this.renderLeases.push(registry.acquireRender(forward.insertion!));
+              this.renderLeases.push(registry.acquireRender(forward.temporal!));
+            }
             transparentRoutes.push(
               Object.freeze({
                 program: source.program,
-                ...forward,
+                order,
                 descriptor: structuredClone(forward.descriptor),
-                insertion: structuredClone(forward.insertion),
-                temporal: structuredClone(forward.temporal),
+                ...(forward.insertion ? { insertion: structuredClone(forward.insertion) } : {}),
+                ...(forward.temporal ? { temporal: structuredClone(forward.temporal) } : {}),
                 materialEntries: Object.freeze([...forward.materialEntries]),
+                unlit: forward.unlit,
                 lease
               })
             );
@@ -603,6 +619,8 @@ export class GpuNativeMaterialPublication {
       this.rasterClasses = Object.freeze(rasterClasses);
       this.mrtClasses = Object.freeze(mrtClasses);
       this.transparentRoutes = Object.freeze(transparentRoutes);
+      this.hasOitRoutes = transparentRoutes.some((route) => route.order === "oit");
+      this.hasSeparateTranslucencyRoutes = transparentRoutes.some((route) => route.order === "separate");
       this.rasterConstants = device.createBuffer({
         label: "Visibility/coverage constants",
         size: rasterConstantBytes,

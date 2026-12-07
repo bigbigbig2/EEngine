@@ -85,6 +85,7 @@ async function runQualityGpu(initializeOptions = {}) {
     m.is_unlit = true;
     m.draw_side = 1;
     m.transparency_mode = 2;
+    m.transparency_order = "oit";
     m.diffuse_color.set(
       ...[
         [1, 0, 0],

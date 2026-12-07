@@ -20,6 +20,8 @@ function refOrDeepEquals(a: unknown, b: unknown): boolean {
   return false;
 }
 
+export type TransparencyOrder = "separate" | "oit";
+
 export class StandardMaterial extends Material {
   declare readonly isStandardMaterial: boolean;
   /** Immutable graph/products; source publication observes replacements. No GPU ownership. */
@@ -30,6 +32,8 @@ export class StandardMaterial extends Material {
   texture_albedo: Texture | undefined = undefined;
   diffuse_color = new Color(1, 1, 1, 1);
   alpha_cutoff = 0.5;
+  /** Routing order for BLEND materials: "separate" (default Post-TSR single-pass) or "oit" (on-demand Layered OIT). */
+  transparency_order: TransparencyOrder = "separate";
   alpha_method: "threshold" | "hashed" = "threshold";
   alpha_hash_scale = 0.3;
   /** Alpha-only mip ceiling for authored foliage; 32 keeps the full chain.
@@ -143,6 +147,7 @@ export class StandardMaterial extends Material {
       "draw_side",
       "draw_mode",
       "transparency_mode",
+      "transparency_order",
       "is_unlit",
       "wind_strength",
       "wind_flutter",
@@ -258,6 +263,7 @@ export class StandardMaterial extends Material {
       hashOptional(this.texture_occlusion),
       hashOptional(this.texture_emissive),
       this.is_unlit ? 1 : 0,
+      this.transparency_order === "oit" ? 1 : 0,
       hashFloat(this.alpha_cutoff),
       this.alpha_method === "hashed" ? 1 : 0,
       hashFloat(this.alpha_hash_scale),
@@ -337,6 +343,7 @@ export class StandardMaterial extends Material {
       refOrDeepEquals(this.texture_clearcoat_roughness, other.texture_clearcoat_roughness) &&
       refOrDeepEquals(this.texture_clearcoat_normal, other.texture_clearcoat_normal) &&
       this.alpha_cutoff === other.alpha_cutoff &&
+      this.transparency_order === other.transparency_order &&
       this.alpha_method === other.alpha_method &&
       this.alpha_hash_scale === other.alpha_hash_scale &&
       this.alpha_hash_max_lod === other.alpha_hash_max_lod &&

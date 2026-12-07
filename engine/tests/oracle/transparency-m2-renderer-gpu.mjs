@@ -35,6 +35,7 @@ export async function runTransparencyM2RendererGpu() {
   let material = new StandardMaterial();
   material.is_unlit = true;
   material.transparency_mode = 2;
+  material.transparency_order = "oit";
   material.draw_side = 1;
   material.diffuse_color.set(1, 0.1, 0.05, 0.5);
   const box = Mesh.from(new BoxGeometry(), material);
@@ -222,6 +223,7 @@ export async function runTransparencyM2RendererGpu() {
       next.diffuse_color.set(1, 0.1, 0.05, 0.5);
       next.draw_side = 1;
       next.transparency_mode = 2;
+      next.transparency_order = "oit";
       next.clearcoat_factor = 0.8;
       next.clearcoat_roughness_factor = 0.2;
       return next;
@@ -319,6 +321,7 @@ export async function runTransparencyM2RendererGpu() {
     const single = new StandardMaterial();
     single.is_unlit = true;
     single.transparency_mode = 2;
+    single.transparency_order = "oit";
     single.diffuse_color.set(0.8, 0.2, 0.1, 0.25);
     const singleMesh = Mesh.from(triangle, single);
     scene.add(singleMesh);

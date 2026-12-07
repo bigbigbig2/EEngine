@@ -23,7 +23,7 @@ export type {
 export { OrbitControls } from "./camera/OrbitControls.js";
 export { PerspectiveCamera } from "./camera/PerspectiveCamera.js";
 export { PointLight } from "./light/PointLight.js";
-export { RectAreaLight } from "./light/RectAreaLight.js";
+export { RectAreaLight, type RectAreaLightRole } from "./light/RectAreaLight.js";
 export { ProjectionMappingType } from "./loaders/ProjectionMappingType.js";
 export { View } from "./render/View.js";
 export type { ViewOptions, ViewTarget } from "./render/View.js";
@@ -219,7 +219,7 @@ export { DataType, TextureImage } from "./texture/Texture.js";
 export type { DataTypeName } from "./texture/Texture.js";
 export { TextureFlags } from "./texture/TextureFlags.js";
 export { SpotLight } from "./light/SpotLight.js";
-export { StandardMaterial } from "./material/StandardMaterial.js";
+export { StandardMaterial, type TransparencyOrder } from "./material/StandardMaterial.js";
 export { AppearanceMaterialDefinition } from "./material/AppearanceMaterialDefinition.js";
 export { AppearanceGraphBuilder, snapshotAppearanceTexture } from "./material/AppearanceGraph.js";
 export type {

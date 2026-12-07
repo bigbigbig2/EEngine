@@ -18,6 +18,7 @@ export interface OpaqueDeferredLightingDescriptorProfile {
   readonly reflections: "off" | "base" | "base-coat";
   readonly hasCoat?: boolean;
   readonly hasTranslucency?: boolean;
+  readonly ambientFill?: boolean;
 }
 
 /** Explicit compute resource profile; no implicit/auto pipeline layouts. */
@@ -51,6 +52,8 @@ export interface AppearanceRenderDescriptor {
   readonly groups: readonly (readonly GPUBindGroupLayoutEntry[])[];
   readonly targets: readonly GPUColorTargetState[];
   readonly depthWrite?: boolean;
+  /** Optional [partition0, partition1] cull modes (defaults to ["back", "none"] for OIT; ["back", "front"] for Separate). */
+  readonly cullModes?: readonly [GPUCullMode, GPUCullMode];
 }
 export interface AppearanceRenderLease {
   readonly key: string;
@@ -257,7 +260,8 @@ export class AppearanceProgramRegistry {
           const layouts = snapshot.groups.map((entries) => this.device.createBindGroupLayout({ entries }));
           const layout = this.device.createPipelineLayout({ bindGroupLayouts: layouts });
           const pipelines: GPURenderPipeline[] = [];
-          for (const cullMode of ["back", "none"] as const) {
+          const cullModes = snapshot.cullModes ?? (["back", "none"] as const);
+          for (const cullMode of cullModes) {
             pipelines.push(
               await this.device.createRenderPipelineAsync({
                 label: "Native transparency",
@@ -310,17 +314,31 @@ export class AppearanceProgramRegistry {
       throw this.failure;
     }
     const limits = this.device.limits;
+    const needsFloat32Blend = value.targets.some(
+      (target) =>
+        target.format === "r32float" ||
+        target.format === "rg32float" ||
+        target.format === "rgba32float"
+    );
+    const bytesPerSample = value.targets.reduce((total, target) => {
+      if (target.format === "rgba32float") return total + 16;
+      if (target.format === "rgba16float" || target.format === "rg32float") return total + 8;
+      return total + 4;
+    }, 0);
     if (
-      !this.device.features.has("float32-blendable") ||
+      (needsFloat32Blend && !this.device.features.has("float32-blendable")) ||
       limits.maxColorAttachments < value.targets.length ||
       (value.depthWrite === true && value.targets.some((target) => target.blend !== undefined)) ||
-      limits.maxColorAttachmentBytesPerSample <
-        (value.targets.length === 3 ? 32 : value.targets.length === 0 ? 0 : 20) ||
+      limits.maxColorAttachmentBytesPerSample < bytesPerSample ||
       value.targets.length > 3 ||
       new TextEncoder().encode(value.source).byteLength > this.budget.maxSourceBytes ||
       value.groups.length > limits.maxBindGroups
     ) {
-      throw new RangeError("BLEND requires the complete FP32 transparency render profile before publication");
+      throw new RangeError(
+        needsFloat32Blend
+          ? "BLEND requires the complete FP32 transparency render profile before publication"
+          : "Separate translucency render profile exceeds negotiated WebGPU Core limits"
+      );
     }
     for (const stage of [GPUShaderStage.VERTEX, GPUShaderStage.FRAGMENT]) {
       let storage = 0,

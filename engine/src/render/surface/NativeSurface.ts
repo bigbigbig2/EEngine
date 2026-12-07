@@ -136,6 +136,8 @@ export interface NativeSurfaceFrame {
   readonly hasDeferredCoat?: boolean;
   /** When false, specialize Pass 2B without subsurface/translucency BRDF/IBL VGPRs. Defaults to true. */
   readonly hasDeferredTranslucency?: boolean;
+  /** When false, specialize Pass 2B without folded AmbientFill uniform code (0.00 ms on Bistro/Sponza). */
+  readonly hasAmbientFill?: boolean;
   readonly wind?: GlobalWindBindings;
   /** CPU-known flag: false skips Pass 2A local-light dispatch completely (0.00 ms). */
   readonly hasActiveLocalLightWork?: boolean;
@@ -159,6 +161,13 @@ export interface NativeSurfaceDeferredResolveInput {
   readonly hasActiveLocalLightWork?: boolean;
   readonly hasActiveLocalShadows?: boolean;
   readonly hasActiveLocalContactShadows?: boolean;
+  readonly admittedLocalLightCount?: number;
+  readonly lightTopologyRevision?: number;
+  readonly restirReset?: boolean;
+  readonly frameIndex?: number;
+  readonly preExposure?: number;
+  readonly temporalSeedView?: GPUBuffer;
+  readonly temporalIdentity?: GPUTexture;
   readonly reflectionResolved?: SssrResolvedProduct;
 }
 
@@ -256,6 +265,7 @@ export class NativeSurface {
   private currentHasActiveSunShadows = false;
   private currentHasDeferredCoat = true;
   private currentHasDeferredTranslucency = true;
+  private currentHasAmbientFill = false;
   private currentDepthPyramid: GPUTexture | undefined;
   private currentBendSssMask: GPUTexture | undefined;
   private currentHasActiveLocalLightWork = true;
@@ -278,6 +288,10 @@ export class NativeSurface {
   }
   get solarSampler(): GPUSampler {
     return this.deferredLighting.solarSampler;
+  }
+
+  get restirReservoirBytes(): number {
+    return this.deferredLighting.restirReservoirBytes;
   }
   /** Split Unified MRT `RT2` (`rg32uint`, 8 B/px: mapped normal + flags/geom_oct8/frame_tag) for ContactAO & GI. */
   get preparedDeferredGbuf(): GPUTexture | undefined {
@@ -1134,6 +1148,7 @@ export class NativeSurface {
       this.currentHasActiveSunShadows = frame.hasActiveSunShadows ?? true;
       this.currentHasDeferredCoat = frame.hasDeferredCoat ?? true;
       this.currentHasDeferredTranslucency = frame.hasDeferredTranslucency ?? true;
+      this.currentHasAmbientFill = frame.hasAmbientFill ?? false;
       this.currentDepthPyramid = frame.depthPyramid;
       this.currentBendSssMask = frame.bendSssMask;
       this.currentHasActiveLocalLightWork = frame.hasActiveLocalLightWork ?? true;
@@ -1981,8 +1996,16 @@ export class NativeSurface {
         hasActiveLocalShadows: resolve?.hasActiveLocalShadows ?? this.currentHasActiveLocalShadows,
         hasActiveLocalContactShadows:
           resolve?.hasActiveLocalContactShadows ?? this.currentHasActiveLocalContactShadows,
+        admittedLocalLightCount: resolve?.admittedLocalLightCount,
+        lightTopologyRevision: resolve?.lightTopologyRevision,
+        restirReset: resolve?.restirReset,
+        frameIndex: resolve?.frameIndex,
+        preExposure: resolve?.preExposure,
+        temporalSeedView: resolve?.temporalSeedView,
+        temporalIdentity: resolve?.temporalIdentity,
         hasCoat: state.deferredGbuf.rt3 !== null && this.currentHasDeferredCoat,
         hasTranslucency: state.deferredGbuf.rt3 !== null && this.currentHasDeferredTranslucency,
+        hasAmbientFill: this.currentHasAmbientFill,
         reflectionResolved: resolve?.reflectionResolved
       });
     }

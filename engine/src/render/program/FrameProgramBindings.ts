@@ -73,6 +73,16 @@ export type SceneFrameBindings = Readonly<{
   lightingEnvironmentRevision: number;
   /** GPU light collection publication revision; independent from sky/IBL revision. */
   lightingLightRevision: number;
+  /** Light topology revision (changes only on light add/remove/role switch; preserves ReSTIR history on intensity/position edits). */
+  lightingTopologyRevision?: number;
+  /** Wave 5.1 272 B AmbientFillUniform buffer containing folded macro bounce RectAreaLights. */
+  ambientFillUniform?: GPUBuffer;
+  /** Reset ReSTIR DI temporal reservoirs on camera cut / history invalidation. */
+  restirReset?: boolean;
+  /** Current frame sub-pixel jitter in internal pixels (used for < 1.00x Separate Translucency composite). */
+  frameJitter?: readonly [number, number];
+  /** Unjittered projection * view (column-major mat4x4f) for 1.00x Post-TSR Separate Translucency alignment. */
+  unjitteredViewProj?: Float32Array<ArrayBuffer>;
   localLightWork: LocalLightWorkFrame | null;
   finalPixelLighting: FinalPixelLightingFrame | null;
   localLightCounters: GPUBuffer;
@@ -136,7 +146,11 @@ export function assertFrameProgramBindings(plan: FrameProgram, bindings: FramePr
   if ((request.globalIllumination !== undefined) !== (bindings.gi != null)) {
     throw new Error("FrameProgram GI producer and consumer are not atomically ready");
   }
-  if (!!request.hasTransparency !== (bindings.runtime.nativeMaterials?.hasTransparency ?? false)) {
+  if (
+    (request.hasOit && !bindings.runtime.nativeMaterials?.hasOit) ||
+    (request.hasSeparateTranslucency && !bindings.runtime.nativeMaterials?.hasSeparateTranslucency) ||
+    (!!request.hasTransparency && !(bindings.runtime.nativeMaterials?.hasTransparency ?? false))
+  ) {
     throw new Error("Frame Program transparency publication changed");
   }
   if (request.hasOpaqueLit !== undefined && request.hasOpaqueLit !== bindings.runtime.nativeMaterials?.hasOpaqueLit) {

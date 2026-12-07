@@ -24,6 +24,14 @@ import { GpuAuthoredEnvironment } from "./GpuAuthoredEnvironment.js";
 import { localLightId } from "./GpuLocalLightWorkAbi.js";
 import type { GraphicsContext } from "./GraphicsContext.js";
 import { assertDirectionalLightCapacity, MAX_DIRECTIONAL_LIGHTS } from "./LightCapacity.js";
+import {
+  AMBIENT_FILL_UNIFORM_BYTES,
+  AMBIENT_FILL_UNIFORM_WORDS,
+  classifyRectAreaLightRole,
+  MAX_AMBIENT_FILL_LIGHTS,
+  packAmbientFillUniform,
+  type AmbientFillLightSpec
+} from "../shaders/ambient_fill.js";
 
 export { assertDirectionalLightCapacity, MAX_DIRECTIONAL_LIGHTS } from "./LightCapacity.js";
 export const LIGHT_FLAG_CASTS_SHADOW = 1;
@@ -781,11 +789,30 @@ export class GPULightCollection {
   readonly database: GPUDatabase;
 
   readonly authoredIbl: GpuAuthoredEnvironment;
+  private readonly device: GPUDevice;
+  private readonly ambientFillBuffer: GPUBuffer;
+  private readonly ambientFillWords = new Uint32Array(AMBIENT_FILL_UNIFORM_WORDS);
   private lastSourceVersion = -1;
   private lightingRevision = 0;
+  private topologyRevision = 0;
+  private lastTopologySignature = "";
+  private activeAmbientFillCount = 0;
   private readonly publishingCommands = new WeakSet<GPUCommandContext>();
   get publicationRevision(): number {
     return this.lightingRevision;
+  }
+  /** Increments only when active light topology/slot mapping or ambientFill partition changes (preserves ReSTIR history on intensity/position edits). */
+  get publicationTopologyRevision(): number {
+    return this.topologyRevision;
+  }
+  get ambientFillUniform(): GPUBuffer {
+    return this.ambientFillBuffer;
+  }
+  get ambientFillCount(): number {
+    return this.activeAmbientFillCount;
+  }
+  get hasAmbientFill(): boolean {
+    return this.activeAmbientFillCount > 0;
   }
   private previousPointCount = 0;
   private previousSpotCount = 0;
@@ -793,7 +820,7 @@ export class GPULightCollection {
   private previousDirectionalCount = 0;
   private activeLocalIds: Uint32Array = new Uint32Array(0);
 
-  /** Staged DB local-light tuples with positive packed radiance; zero-intensity lights are skipped. */
+  /** Staged DB local-light tuples with positive packed radiance; zero-intensity lights and folded AmbientFill planes are skipped. */
   get activeLocalLightIds(): Uint32Array {
     return this.activeLocalIds;
   }
@@ -803,10 +830,16 @@ export class GPULightCollection {
     if (device === null) {
       throw new Error("GPULightCollection: GraphicsContext has no device");
     }
+    this.device = device;
     this.source = source;
     this.database = new GPUDatabase({
       device,
       definition: LIGHT_DATABASE_DEFINITION,
+    });
+    this.ambientFillBuffer = device.createBuffer({
+      label: "Lights/AmbientFill uniform (272 B)",
+      size: AMBIENT_FILL_UNIFORM_BYTES,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
     this.authoredIbl = new GpuAuthoredEnvironment(graphics);
   }
@@ -815,7 +848,7 @@ export class GPULightCollection {
     return this.database.buffer;
   }
   get gpu_memory_usage(): number {
-    return this.authoredIbl.allocatedBytes + this.database.gpu_memory_usage;
+    return this.authoredIbl.allocatedBytes + this.database.gpu_memory_usage + AMBIENT_FILL_UNIFORM_BYTES;
   }
 
   get pointLights(): GPUTypedTable<PointLightRecord> {
@@ -869,6 +902,9 @@ export class GPULightCollection {
       }
     }
     const previousRevision = this.lightingRevision;
+    const previousTopologyRevision = this.topologyRevision;
+    const previousTopologySignature = this.lastTopologySignature;
+    const previousAmbientFillCount = this.activeAmbientFillCount;
     const previousSourceVersion = this.lastSourceVersion;
     const previousCounts = [
       this.previousPointCount,
@@ -882,6 +918,9 @@ export class GPULightCollection {
       this.publishingCommands.add(command);
       command.onAborted.addOne(() => {
         this.lightingRevision = previousRevision;
+        this.topologyRevision = previousTopologyRevision;
+        this.lastTopologySignature = previousTopologySignature;
+        this.activeAmbientFillCount = previousAmbientFillCount;
         this.lastSourceVersion = previousSourceVersion;
         [
           this.previousPointCount,
@@ -906,6 +945,7 @@ export class GPULightCollection {
     const activePointIds: number[] = [];
     const activeSpotIds: number[] = [];
     const activeRectAreaIds: number[] = [];
+    const ambientFillEntries: AmbientFillLightSpec[] = [];
 
     let requestedDirectionalCount = 0;
     for (const light of lights) {
@@ -933,10 +973,38 @@ export class GPULightCollection {
           activeSpotIds.push(localLightId(slot, 1));
         }
       } else if ((light as RectAreaLight).isRectAreaLight === true) {
+        const rectLight = light as RectAreaLight;
+        const record = packRectAreaLightRecord(rectLight);
+        const hasRadiance = record.color[0]! > 0 || record.color[1]! > 0 || record.color[2]! > 0;
+        const role = classifyRectAreaLightRole({
+          areaRole: rectLight.areaRole ?? "auto",
+          castsShadow: (record.flags & LIGHT_FLAG_CASTS_SHADOW) !== 0,
+          distance: record.distance,
+          width: rectLight.width,
+          height: rectLight.height,
+        });
+        if (role === "ambientFill" && ambientFillEntries.length < MAX_AMBIENT_FILL_LIGHTS) {
+          if (hasRadiance) {
+            const rx = record.right_half[0]!;
+            const ry = record.right_half[1]!;
+            const rz = record.right_half[2]!;
+            const hw = Math.hypot(rx, ry, rz) || 1e-4;
+            const hh = Math.hypot(record.up_half[0]!, record.up_half[1]!, record.up_half[2]!) || 1e-4;
+            ambientFillEntries.push({
+              position: [record.position[0]!, record.position[1]!, record.position[2]!],
+              direction: [record.direction[0]!, record.direction[1]!, record.direction[2]!],
+              rightUnit: [rx / hw, ry / hw, rz / hw],
+              halfWidth: hw,
+              halfHeight: hh,
+              radiance: [record.color[0]!, record.color[1]!, record.color[2]!],
+              twoSided: (record.flags & LIGHT_FLAG_TWO_SIDED) !== 0,
+            });
+          }
+          continue;
+        }
         const slot = rectAreaCount++;
-        const record = packRectAreaLightRecord(light as RectAreaLight);
         rectAreaTable.set(slot, record);
-        if (record.color[0]! > 0 || record.color[1]! > 0 || record.color[2]! > 0) {
+        if (hasRadiance) {
           activeRectAreaIds.push(localLightId(slot, 2));
         }
       }
@@ -957,6 +1025,15 @@ export class GPULightCollection {
       nextActiveIds[rectOffset + i] = activeRectAreaIds[i]!;
     }
     this.activeLocalIds = nextActiveIds;
+    this.activeAmbientFillCount = ambientFillEntries.length;
+    packAmbientFillUniform(ambientFillEntries, this.ambientFillWords);
+    this.device.queue.writeBuffer(this.ambientFillBuffer, 0, this.ambientFillWords);
+
+    const nextTopologySig = `${pointCount}:${spotCount}:${rectAreaCount}:${directionalCount}:${ambientFillEntries.length}:${nextActiveIds.join(",")}`;
+    if (nextTopologySig !== this.lastTopologySignature) {
+      this.lastTopologySignature = nextTopologySig;
+      this.topologyRevision = (this.topologyRevision + 1) >>> 0;
+    }
 
     for (let i = pointCount; i < this.previousPointCount; i++) {
       pointTable.remove(i);
@@ -981,6 +1058,7 @@ export class GPULightCollection {
 
   destroy(): void {
     this.database.destroy();
+    this.ambientFillBuffer.destroy();
     this.authoredIbl.destroy();
   }
 }

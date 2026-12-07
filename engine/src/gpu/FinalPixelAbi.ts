@@ -9,6 +9,7 @@ export const FINAL_PIXEL_DIRECTORY_WORDS = 8;
 export const FINAL_PIXEL_LIGHTING_RANGES_BYTES = 80;
 export const FINAL_PIXEL_CONTACT_SHADOW_UNUSED = 0xffffffff;
 export const NATIVE_LOCAL_CONTACT_SHADOW_BINDING = 26;
+export const NATIVE_AMBIENT_FILL_BINDING = 27;
 export const FINAL_PIXEL_DIRECTORY_WGSL = /* wgsl */ `
 struct NativeMaterialDirectoryEntry {
   constant_base: u32,

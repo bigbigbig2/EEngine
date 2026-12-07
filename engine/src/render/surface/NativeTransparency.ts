@@ -12,8 +12,13 @@ import {
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import { beginNativeComputePass, beginNativeRenderPass, recordNativeFact } from "../../devtools/NativeScopes.js";
 import type { ResourceHandle } from "../../gpu/ResourceAccounting.js";
-import { NATIVE_OIT_LAYER_COUNT } from "../../shaders/native/native_transparency.js";
+import {
+  NATIVE_OIT_LAYER_COUNT,
+  SEPARATE_TRANSLUCENCY_COMPOSITE_WGSL
+} from "../../shaders/native/native_transparency.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
+import { NATIVE_AMBIENT_FILL_BINDING } from "../../gpu/FinalPixelAbi.js";
+import { AMBIENT_FILL_UNIFORM_BYTES } from "../../shaders/ambient_fill.js";
 
 export interface NativeTransparencyFrame {
   readonly geometry: NativeSurfaceGeometry;
@@ -38,12 +43,43 @@ export interface NativeTransparencyFrame {
   readonly lightingEntries: readonly GPUBindGroupEntry[];
   readonly virtualFeedback?: GPUBuffer;
 }
+export interface NativeSeparateTranslucencyFrame {
+  readonly geometry: NativeSurfaceGeometry;
+  readonly publication: GpuNativeMaterialPublication;
+  readonly capacity: number;
+  readonly execution: ViewGeometryExecution;
+  readonly camera: GPUBuffer;
+  /** Optional unjittered projection * view (column-major mat4x4f) for 1.00x Post-TSR alignment. */
+  readonly unjitteredViewProj?: Float32Array<ArrayBuffer>;
+  readonly preExposure: GPUBuffer;
+  readonly frameIndex: number;
+  readonly lightingDiagnostic: number;
+  readonly worldToUnit: number;
+  readonly depth: GPUTexture;
+  readonly colorTarget: GPUTexture;
+  /** True for < 1.00x offscreen target (clears to [0,0,0,1]); false for 1.00x/bypass load-in-place. */
+  readonly clearTarget: boolean;
+  readonly lightingEntries: readonly GPUBindGroupEntry[];
+  readonly virtualFeedback?: GPUBuffer;
+}
+
+export interface NativeSeparateCompositeFrame {
+  readonly opaqueHdr: GPUTexture;
+  readonly separateHdr: GPUTexture;
+  readonly outputHdr: GPUTexture;
+  /** Jitter offset in internal-resolution UV units: [jitterX / internalWidth, jitterY / internalHeight]. */
+  readonly jitterUv: readonly [number, number];
+}
+
 interface Allocation {
   readonly geometry: NativeSurfaceGeometry;
   readonly publication: GpuNativeMaterialPublication;
   readonly view: GPUBuffer;
   readonly parameters: GPUBuffer;
   readonly shadingView: GPUBuffer;
+  readonly separateView: GPUBuffer;
+  readonly separateParameters: GPUBuffer;
+  readonly separateShadingView: GPUBuffer;
   readonly clearParams: GPUBuffer;
   readonly clearState: GPUBuffer;
   readonly clearIndirect: GPUBuffer;
@@ -66,6 +102,13 @@ export class NativeTransparency {
   readonly airSampler: GPUSampler;
   private readonly prepareClearLayers: PreparedComputePipeline;
   private readonly clearLayers: PreparedComputePipeline;
+  private neutralAmbientFillBuffer: GPUBuffer | null = null;
+  private neutralAmbientFillEntry: GPUBindGroupEntry | null = null;
+  private compositeLayout: GPUBindGroupLayout | null = null;
+  private compositePipeline: GPURenderPipeline | null = null;
+  private compositeReady: Promise<void> | null = null;
+  private compositeParamsBuffer: GPUBuffer | null = null;
+  private readonly compositeParamsData = new Float32Array(4);
   constructor(private readonly graphics: GraphicsContext) {
     this.airSampler = graphics.samplers.obtain({ minFilter: "linear", magFilter: "linear" });
     const prepareLayout = graphics.device.createBindGroupLayout({
@@ -129,7 +172,119 @@ export class NativeTransparency {
   }
 
   async preparePipelines(): Promise<void> {
-    await Promise.all([this.prepareClearLayers.prepare(), this.clearLayers.prepare()]);
+    await Promise.all([
+      this.prepareClearLayers.prepare(),
+      this.clearLayers.prepare(),
+      this.prepareSeparatePipelines()
+    ]);
+  }
+
+  async prepareSeparatePipelines(): Promise<void> {
+    if (this.compositeReady !== null) {
+      return this.compositeReady;
+    }
+    const device = this.graphics.device;
+    const layout = device.createBindGroupLayout({
+      label: "Transparency/separate composite layout",
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "unfilterable-float" } },
+        { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
+        { binding: 2, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
+        { binding: 3, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "uniform", minBindingSize: 16 } }
+      ]
+    });
+    this.compositeLayout = layout;
+    const module = device.createShaderModule({
+      label: "Transparency/separate composite shader",
+      code: SEPARATE_TRANSLUCENCY_COMPOSITE_WGSL
+    });
+    this.compositeReady = device
+      .createRenderPipelineAsync({
+        label: "Transparency/separate composite",
+        layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
+        vertex: { module, entryPoint: "vs_main" },
+        fragment: { module, entryPoint: "fs_main", targets: [{ format: "rgba16float" }] },
+        primitive: { topology: "triangle-list" }
+      })
+      .then((pipeline) => {
+        this.compositePipeline = pipeline;
+      });
+    return this.compositeReady;
+  }
+
+  private ensureCompositePipelineSync(): {
+    readonly layout: GPUBindGroupLayout;
+    readonly pipeline: GPURenderPipeline;
+  } {
+    if (this.compositePipeline !== null && this.compositeLayout !== null) {
+      return { layout: this.compositeLayout, pipeline: this.compositePipeline };
+    }
+    const device = this.graphics.device;
+    const layout =
+      this.compositeLayout ??
+      device.createBindGroupLayout({
+        label: "Transparency/separate composite layout",
+        entries: [
+          { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "unfilterable-float" } },
+          { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
+          { binding: 2, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
+          { binding: 3, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "uniform", minBindingSize: 16 } }
+        ]
+      });
+    this.compositeLayout = layout;
+    const module = device.createShaderModule({
+      label: "Transparency/separate composite shader",
+      code: SEPARATE_TRANSLUCENCY_COMPOSITE_WGSL
+    });
+    this.compositePipeline = device.createRenderPipeline({
+      label: "Transparency/separate composite",
+      layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
+      vertex: { module, entryPoint: "vs_main" },
+      fragment: { module, entryPoint: "fs_main", targets: [{ format: "rgba16float" }] },
+      primitive: { topology: "triangle-list" }
+    });
+    return { layout, pipeline: this.compositePipeline };
+  }
+
+  private ensureNeutralAmbientFillEntry(): GPUBindGroupEntry {
+    if (this.neutralAmbientFillEntry !== null) {
+      return this.neutralAmbientFillEntry;
+    }
+    this.neutralAmbientFillBuffer = this.graphics.device.createBuffer({
+      label: "Transparency/neutral AmbientFill uniform",
+      size: AMBIENT_FILL_UNIFORM_BYTES,
+      usage: GPUBufferUsage.UNIFORM
+    });
+    this.neutralAmbientFillEntry = {
+      binding: NATIVE_AMBIENT_FILL_BINDING,
+      resource: { buffer: this.neutralAmbientFillBuffer }
+    };
+    return this.neutralAmbientFillEntry;
+  }
+
+  private ensureAllocation(
+    geometry: NativeSurfaceGeometry,
+    publication: GpuNativeMaterialPublication
+  ): Allocation {
+    const previous = this.state;
+    if (
+      !previous ||
+      previous.publication !== publication ||
+      previous.geometry.completion !== geometry.completion ||
+      previous.geometry.residentClusters !== geometry.residentClusters ||
+      previous.geometry.instances !== geometry.instances ||
+      previous.geometry.sourceInstances !== geometry.sourceInstances ||
+      previous.geometry.banks.length !== geometry.banks.length ||
+      previous.geometry.banks.some((bank, index) => bank !== geometry.banks[index])
+    ) {
+      this.state = this.allocate(geometry, publication);
+      if (previous) {
+        this.retired.add(previous);
+        void this.lastFence.then(() => this.release(previous));
+      }
+      this.groups.clear();
+    }
+    return this.state!;
   }
 
   encode(command: GPUCommandContext, frame: NativeTransparencyFrame): void {
@@ -165,30 +320,14 @@ export class NativeTransparency {
       throw new RangeError("Native transparent receiver requires matched motion/depth domains");
     }
     if (
-      frame.publication.transparentRoutes.some((route) => route.program.virtualTextures) &&
+      frame.publication.transparentRoutes.some(
+        (route) => route.order === "oit" && route.program.virtualTextures
+      ) &&
       !frame.virtualFeedback
     ) {
       throw new Error("Native transparency requires the shared frame VT feedback writer");
     }
-    const previous = this.state;
-    if (
-      !previous ||
-      previous.publication !== frame.publication ||
-      previous.geometry.completion !== frame.geometry.completion ||
-      previous.geometry.residentClusters !== frame.geometry.residentClusters ||
-      previous.geometry.instances !== frame.geometry.instances ||
-      previous.geometry.sourceInstances !== frame.geometry.sourceInstances ||
-      previous.geometry.banks.length !== frame.geometry.banks.length ||
-      previous.geometry.banks.some((bank, index) => bank !== frame.geometry.banks[index])
-    ) {
-      this.state = this.allocate(frame);
-      if (previous) {
-        this.retired.add(previous);
-        void this.lastFence.then(() => this.release(previous));
-      }
-      this.groups.clear();
-    }
-    const state = this.state!;
+    const state = this.ensureAllocation(frame.geometry, frame.publication);
     const encoder = command.gpu_encoder;
     command.onFinished.addOne(() => {
       this.lastFence = command.gpuDone;
@@ -306,14 +445,21 @@ export class NativeTransparency {
             : { view: createNativeTextureView(frame.depth), depthReadOnly: true }
         });
         for (const [bin, route] of frame.publication.transparentRoutes.entries()) {
+          if (route.order !== "oit") {
+            continue;
+          }
           const compiled = temporal ? frame.publication.temporalPipeline(bin) : insertion
             ? frame.publication.insertionPipeline(bin)
             : frame.publication.forwardPipeline(bin);
+          const hasAmbientFill = frame.lightingEntries.some(
+            (entry) => entry.binding === NATIVE_AMBIENT_FILL_BINDING
+          );
           const lightingEntries = [
             ...frame.lightingEntries,
-            { binding: 4, resource: { buffer: state.shadingView } }
+            { binding: 4, resource: { buffer: state.shadingView } },
+            ...(hasAmbientFill ? [] : [this.ensureNeutralAmbientFillEntry()])
           ];
-          const descriptor = temporal ? route.temporal : insertion ? route.insertion : route.descriptor;
+          const descriptor = temporal ? route.temporal! : insertion ? route.insertion! : route.descriptor;
           const lighting = descriptor.groups[1]!.map((layout) => {
             const entry = lightingEntries.find((entry) => entry.binding === layout.binding);
             if (!entry) {
@@ -391,7 +537,249 @@ export class NativeTransparency {
     );
   }
 
-  private allocate(frame: NativeTransparencyFrame): Allocation {
+  /**
+   * Wave 5.3 Post-TSR Single-Pass Separate Translucency (`rgba16float`, 0 B OIT, 100% Early-Z).
+   * Single-sided bins draw with `cullMode: "back"`; double-sided bins self-sort hollow shells in
+   * the SAME RenderPass (`cullMode: "front"` inner backfaces -> `cullMode: "back"` outer frontfaces).
+   */
+  encodeSeparateTranslucency(
+    command: GPUCommandContext,
+    frame: NativeSeparateTranslucencyFrame
+  ): void {
+    if (this.stopped || command.closed || !frame.publication.hasSeparateTranslucencyRoutes) {
+      return;
+    }
+    const device = this.graphics.device;
+    if (
+      !Number.isFinite(frame.worldToUnit) ||
+      frame.worldToUnit <= 0 ||
+      frame.colorTarget.format !== "rgba16float" ||
+      frame.depth.format !== "depth32float" ||
+      frame.colorTarget.width !== frame.depth.width ||
+      frame.colorTarget.height !== frame.depth.height
+    ) {
+      throw new RangeError(
+        "Separate translucency requires matched rgba16float target, depth32float, and world scale"
+      );
+    }
+    if (
+      frame.publication.transparentRoutes.some(
+        (route) => route.order === "separate" && route.program.virtualTextures
+      ) &&
+      !frame.virtualFeedback
+    ) {
+      throw new Error("Separate translucency requires the shared frame VT feedback writer");
+    }
+    const state = this.ensureAllocation(frame.geometry, frame.publication);
+    const encoder = command.gpu_encoder;
+    command.onFinished.addOne(() => {
+      this.lastFence = command.gpuDone;
+    });
+    command.writeBuffer(
+      state.separateParameters,
+      0,
+      new Float32Array([1, frame.worldToUnit, frame.frameIndex, frame.lightingDiagnostic]).buffer,
+      0,
+      16
+    );
+    command.writeBuffer(
+      state.separateShadingView,
+      0,
+      new Uint32Array([frame.depth.width, frame.depth.height, frame.frameIndex, frame.lightingDiagnostic])
+        .buffer,
+      0,
+      16
+    );
+    encoder.copyBufferToBuffer(frame.preExposure, 0, state.separateParameters, 0, 4);
+    if (frame.unjitteredViewProj !== undefined) {
+      command.writeBuffer(
+        state.separateView,
+        0,
+        frame.unjitteredViewProj.buffer,
+        frame.unjitteredViewProj.byteOffset,
+        64
+      );
+    } else {
+      encoder.copyBufferToBuffer(frame.camera, 384, state.separateView, 0, 64);
+    }
+    encoder.copyBufferToBuffer(frame.camera, 128, state.separateView, 64, 64);
+    encoder.copyBufferToBuffer(frame.camera, 240, state.separateView, 128, 12);
+
+    const hasAmbientFill = frame.lightingEntries.some(
+      (entry) => entry.binding === NATIVE_AMBIENT_FILL_BINDING
+    );
+    const lightingEntries = [
+      ...frame.lightingEntries,
+      { binding: 4, resource: { buffer: state.separateShadingView } },
+      ...(hasAmbientFill ? [] : [this.ensureNeutralAmbientFillEntry()])
+    ];
+
+    let indirectDraws = 0;
+    let separateRoutes = 0;
+    frame.execution.encodePackets(command, (first) => {
+      const pass = beginNativeRenderPass(command, 369, {
+        label: "Transparency/separate translucency",
+        colorAttachments: [
+          {
+            view: createNativeTextureView(frame.colorTarget),
+            loadOp: first && frame.clearTarget ? "clear" : "load",
+            storeOp: "store",
+            clearValue: [0, 0, 0, 1]
+          }
+        ],
+        depthStencilAttachment: {
+          view: createNativeTextureView(frame.depth),
+          depthReadOnly: true
+        }
+      });
+      for (const [bin, route] of frame.publication.transparentRoutes.entries()) {
+        if (route.order !== "separate") {
+          continue;
+        }
+        if (first) {
+          separateRoutes++;
+        }
+        const compiled = frame.publication.forwardPipeline(bin);
+        const descriptor = route.descriptor;
+        const lighting = descriptor.groups[1]!.map((layout) => {
+          const entry = lightingEntries.find((candidate) => candidate.binding === layout.binding);
+          if (!entry) {
+            throw new Error(`Separate translucency missing lighting binding ${layout.binding}`);
+          }
+          return entry;
+        });
+        pass.setBindGroup(
+          1,
+          this.groups.create(device, { layout: compiled.layouts[1]!, entries: lighting })
+        );
+        const needsFeedback = descriptor.groups[2]!.some((entry) => entry.binding === 1);
+        pass.setBindGroup(
+          2,
+          this.groups.create(device, {
+            layout: compiled.layouts[2]!,
+            entries: [
+              { binding: 0, resource: { buffer: frame.publication.data } },
+              { binding: 5, resource: { buffer: frame.publication.transparentDirectory } },
+              { binding: 4, resource: { buffer: state.inputs[bin]! } },
+              ...(needsFeedback
+                ? [{ binding: 1, resource: { buffer: frame.virtualFeedback! } }]
+                : [])
+            ]
+          })
+        );
+        const phaseMaterialEntries = descriptor.groups[3]!.length > 0 ? route.materialEntries : [];
+        pass.setBindGroup(
+          3,
+          this.groups.create(device, { layout: compiled.layouts[3]!, entries: phaseMaterialEntries })
+        );
+        const needsRouteUniform = descriptor.groups[0]!.some((entry) => entry.binding === 5);
+        const needsBinControl = descriptor.groups[0]!.some((entry) => entry.binding === 6);
+        const geometry = frame.geometry;
+        for (let partition = 0; partition < 2; partition++) {
+          const packetBin = bin * 2 + partition;
+          const entries: GPUBindGroupEntry[] = [
+            { binding: 0, resource: { buffer: frame.execution.hwClusters } },
+            { binding: 2, resource: { buffer: geometry.residentClusters } },
+            { binding: 3, resource: { buffer: geometry.instances } },
+            { binding: 4, resource: { buffer: state.separateView } },
+            ...(needsRouteUniform ? [{ binding: 5, resource: { buffer: state.routes[packetBin]! } }] : []),
+            ...(needsBinControl ? [{ binding: 6, resource: { buffer: frame.execution.binControl } }] : []),
+            ...geometry.banks.map((buffer, bank) => ({ binding: 7 + bank, resource: { buffer } })),
+            { binding: 13, resource: createNativeTextureView(frame.depth) },
+            { binding: 14, resource: { buffer: state.separateParameters } }
+          ];
+          const g0 = this.groups.create(device, { layout: compiled.layouts[0]!, entries });
+          pass.setBindGroup(0, g0);
+          const indirectOffset =
+            (VIEW_GEOMETRY_BIN_HEADER_WORDS +
+              packetBin * VIEW_GEOMETRY_BIN_WORDS +
+              VIEW_GEOMETRY_BIN_DRAW_WORD_OFFSET) *
+            4;
+          if (partition === 0) {
+            // Single-sided bin: draw once with cullMode: "back".
+            pass.setPipeline(compiled.pipelines[0]!);
+            pass.drawIndirect(frame.execution.binControl, indirectOffset);
+            indirectDraws++;
+          } else {
+            // Double-sided hollow-shell self-sorting in 1 RenderPass:
+            // inner backfaces (cullMode: "front") first, then outer frontfaces (cullMode: "back").
+            pass.setPipeline(compiled.pipelines[1]!);
+            pass.drawIndirect(frame.execution.binControl, indirectOffset);
+            pass.setPipeline(compiled.pipelines[0]!);
+            pass.drawIndirect(frame.execution.binControl, indirectOffset);
+            indirectDraws += 2;
+          }
+        }
+      }
+      pass.end();
+    });
+    recordNativeFact(encoder, "transparency.routes", separateRoutes);
+    recordNativeFact(encoder, "transparency.indirectDraws", indirectDraws);
+    recordNativeFact(
+      encoder,
+      "transparency.attachmentBytes",
+      frame.clearTarget ? frame.colorTarget.width * frame.colorTarget.height * 8 : 0
+    );
+  }
+
+  /**
+   * Wave 5.3 Sub-pass 2 (`renderScale < 1.0`, Scope 370): fullscreen jitter-compensated composite
+   * of internal-res Separate Translucency over immutable Post-TSR `opaqueHdr` into transient `outputHdr`.
+   */
+  encodeSeparateComposite(
+    command: GPUCommandContext,
+    frame: NativeSeparateCompositeFrame
+  ): void {
+    if (this.stopped || command.closed) {
+      return;
+    }
+    const device = this.graphics.device;
+    const { layout, pipeline } = this.ensureCompositePipelineSync();
+    if (this.compositeParamsBuffer === null) {
+      this.compositeParamsBuffer = device.createBuffer({
+        label: "Transparency/separate composite params",
+        size: 16,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+      });
+    }
+    this.compositeParamsData[0] = frame.jitterUv[0];
+    this.compositeParamsData[1] = frame.jitterUv[1];
+    this.compositeParamsData[2] = 0;
+    this.compositeParamsData[3] = 0;
+    command.writeBuffer(this.compositeParamsBuffer, 0, this.compositeParamsData.buffer, 0, 16);
+
+    const pass = beginNativeRenderPass(command, 370, {
+      label: "Transparency/separate composite",
+      colorAttachments: [
+        {
+          view: createNativeTextureView(frame.outputHdr),
+          loadOp: "clear",
+          storeOp: "store",
+          clearValue: [0, 0, 0, 1]
+        }
+      ]
+    });
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(
+      0,
+      this.groups.create(device, {
+        layout,
+        entries: [
+          { binding: 0, resource: createNativeTextureView(frame.opaqueHdr) },
+          { binding: 1, resource: createNativeTextureView(frame.separateHdr) },
+          { binding: 2, resource: this.airSampler },
+          { binding: 3, resource: { buffer: this.compositeParamsBuffer } }
+        ]
+      })
+    );
+    pass.draw(3);
+    pass.end();
+  }
+
+  private allocate(
+    geometry: NativeSurfaceGeometry,
+    publication: GpuNativeMaterialPublication
+  ): Allocation {
     const device = this.graphics.device;
     const handles: ResourceHandle[] = [];
     const buffers: GPUBuffer[] = [];
@@ -438,16 +826,17 @@ export class NativeTransparency {
       );
       return buffer;
     };
-    const geometry = frame.geometry;
-
     try {
       const view = new Uint32Array(40);
       return {
         geometry,
-        publication: frame.publication,
+        publication,
         view: make(view),
         parameters: make(new Float32Array(4)),
         shadingView: make(new Uint32Array(4)),
+        separateView: make(new Uint32Array(40)),
+        separateParameters: make(new Float32Array(4)),
+        separateShadingView: make(new Uint32Array(4)),
         clearParams: make(new Uint32Array(4)),
         clearState: makeStorage(
           "Transparency/clear state",
@@ -459,10 +848,10 @@ export class NativeTransparency {
           16,
           GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT
         ),
-        routes: frame.publication.transparentRoutes.flatMap((_route, bin) =>
+        routes: publication.transparentRoutes.flatMap((_route, bin) =>
           [0, 1].map((side) => make(new Uint32Array([bin, bin * 2 + side, 0, 0])))
         ),
-        inputs: frame.publication.transparentRoutes.map((route) =>
+        inputs: publication.transparentRoutes.map((route) =>
           make(new Float32Array(Math.max(1, route.program.inputCount) * 4))
         ),
         handles
@@ -484,6 +873,9 @@ export class NativeTransparency {
       state.view,
       state.parameters,
       state.shadingView,
+      state.separateView,
+      state.separateParameters,
+      state.separateShadingView,
       state.clearParams,
       state.clearState,
       state.clearIndirect,
@@ -518,5 +910,13 @@ export class NativeTransparency {
     for (const state of this.retired) {
       this.release(state);
     }
+    this.neutralAmbientFillBuffer?.destroy();
+    this.neutralAmbientFillBuffer = null;
+    this.neutralAmbientFillEntry = null;
+    this.compositeParamsBuffer?.destroy();
+    this.compositeParamsBuffer = null;
+    this.compositePipeline = null;
+    this.compositeLayout = null;
+    this.compositeReady = null;
   }
 }

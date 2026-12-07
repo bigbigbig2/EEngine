@@ -168,6 +168,10 @@ export interface GpuRenderWorldRuntime {
   readonly instanceCount: number;
   /** Number of resident instances whose current material class is BLEND. */
   readonly transparentInstanceCount: number;
+  /** Number of resident BLEND instances requesting on-demand Layered OIT (`transparency_order === "oit"`). */
+  readonly oitInstanceCount: number;
+  /** Number of resident BLEND instances routed to Post-TSR Separate Translucency (`transparency_order === "separate"`). */
+  readonly separateTranslucencyCount: number;
   /** True when at least one published instance maps to a baked Octahedral Impostor layer. */
   readonly hasImpostors: boolean;
   /** Incremental possible-bin truth; it never contains per-view visible counts. */
@@ -203,6 +207,8 @@ interface PackedSceneClassificationState {
   readonly materialBindingSetIds: readonly number[];
   readonly geometryProfiles: readonly Readonly<GpuShadingGeometryProfile>[];
   transparentInstanceCount: number;
+  oitInstanceCount: number;
+  separateTranslucencyCount: number;
   opaqueLitReceiverCount: number;
   opaqueUnlitReceiverCount: number;
   transparentLitReceiverCount: number;
@@ -551,6 +557,12 @@ export class GpuRenderWorld {
       get transparentInstanceCount() {
         return classification.transparentInstanceCount;
       },
+      get oitInstanceCount() {
+        return classification.oitInstanceCount;
+      },
+      get separateTranslucencyCount() {
+        return classification.separateTranslucencyCount;
+      },
       hasImpostors: (source.impostorLayers?.size ?? 0) > 0,
       get activeShadingSummary() {
         return requireShadingPublication(classification).summary;
@@ -711,6 +723,14 @@ export class GpuRenderWorld {
 
   transparentInstanceCount(scene: Scene): number {
     return this.byScene.get(scene)?.transparentInstanceCount ?? 0;
+  }
+
+  oitInstanceCount(scene: Scene): number {
+    return this.byScene.get(scene)?.oitInstanceCount ?? 0;
+  }
+
+  separateTranslucencyCount(scene: Scene): number {
+    return this.byScene.get(scene)?.separateTranslucencyCount ?? 0;
   }
 
   /**
@@ -917,6 +937,8 @@ function createPackedSceneClassificationState(
     materialBindingSetIds: Object.freeze([...materialBindingSetIds]),
     geometryProfiles: Object.freeze([...geometryProfiles]),
     transparentInstanceCount: 0,
+    oitInstanceCount: 0,
+    separateTranslucencyCount: 0,
     opaqueLitReceiverCount: 0,
     opaqueUnlitReceiverCount: 0,
     transparentLitReceiverCount: 0,
@@ -1224,6 +1246,8 @@ function applyClassificationPatch(
   const previousCoatedSetRefCounts = state.coatedSetRefCounts.slice();
   const previousDependencyRefCounts = state.dependencyRefCounts.slice();
   const previousTransparentInstanceCount = state.transparentInstanceCount;
+  const previousOitInstanceCount = state.oitInstanceCount;
+  const previousSeparateTranslucencyCount = state.separateTranslucencyCount;
   const previousOpaqueLitReceiverCount = state.opaqueLitReceiverCount;
   const previousOpaqueUnlitReceiverCount = state.opaqueUnlitReceiverCount;
   const previousTransparentLitReceiverCount = state.transparentLitReceiverCount;
@@ -1280,6 +1304,8 @@ function applyClassificationPatch(
     state.coatedSetRefCounts.set(previousCoatedSetRefCounts);
     state.dependencyRefCounts.set(previousDependencyRefCounts);
     state.transparentInstanceCount = previousTransparentInstanceCount;
+    state.oitInstanceCount = previousOitInstanceCount;
+    state.separateTranslucencyCount = previousSeparateTranslucencyCount;
     state.opaqueLitReceiverCount = previousOpaqueLitReceiverCount;
     state.opaqueUnlitReceiverCount = previousOpaqueUnlitReceiverCount;
     state.transparentLitReceiverCount = previousTransparentLitReceiverCount;
@@ -1374,11 +1400,20 @@ function addClassificationContribution(
   if (state.active[instanceIndex] === 0) return;
   const material = materials[state.materialIndices[instanceIndex]!]!;
   const transparent = isTransparentMaterial(material);
-  if (transparent)
+  if (transparent) {
     state.transparentInstanceCount = incrementU32(
       state.transparentInstanceCount,
       "Transparent instance count",
     );
+    if (material.transparency_order === "oit") {
+      state.oitInstanceCount = incrementU32(state.oitInstanceCount, "OIT instance count");
+    } else {
+      state.separateTranslucencyCount = incrementU32(
+        state.separateTranslucencyCount,
+        "Separate translucency instance count",
+      );
+    }
+  }
   const dependencyMask = state.dependencyMasks[instanceIndex]!;
   updateDependencyRefCounts(state.dependencyRefCounts, dependencyMask, 1);
   const lit = (dependencyMask & GPU_SHADING_DEPENDENCY.Lit) !== 0;
@@ -1415,11 +1450,20 @@ function removeClassificationContribution(
   if (records.active[instanceIndex] === 0) return;
   const material = materials[records.materialIndices[instanceIndex]!]!;
   const transparent = isTransparentMaterial(material);
-  if (transparent)
+  if (transparent) {
     state.transparentInstanceCount = decrementU32(
       state.transparentInstanceCount,
       "Transparent instance count",
     );
+    if (material.transparency_order === "oit") {
+      state.oitInstanceCount = decrementU32(state.oitInstanceCount, "OIT instance count");
+    } else {
+      state.separateTranslucencyCount = decrementU32(
+        state.separateTranslucencyCount,
+        "Separate translucency instance count",
+      );
+    }
+  }
   const dependencyMask = records.dependencyMasks[instanceIndex]!;
   updateDependencyRefCounts(state.dependencyRefCounts, dependencyMask, -1);
   const lit = (dependencyMask & GPU_SHADING_DEPENDENCY.Lit) !== 0;

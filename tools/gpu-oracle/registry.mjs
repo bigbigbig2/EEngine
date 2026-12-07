@@ -1699,6 +1699,23 @@ entry: "runPineMaterialGpu",
       "MIT WebGPU BC7 (DirectXTex all-8-mode) + BC5/BC4 (Godot Betsy) + Super-Tile recordRegions + NPOT runtime mips PSNR and validation oracle."
   }),
   Object.freeze({
+    name: "restir-di-parity",
+    file: "engine/tests/oracle/restir-di-parity-gpu.mjs",
+    entry: "runRestirDiParityGpu",
+    requiredFeatures: ["timestamp-query"],
+    timeoutMs: 120000,
+    description:
+      "Wave 5.2 hard gate: Whole-Light Discrete Analytic-LTC ReSTIR DI Mode A (0-B, <=2.5% 32-frame mean vs brute-force LTC), epoxy clearcoat <=0.5% 60-frame flicker with AmbientFill folding, and Mode B (64-light 16 B/px reservoir + Local VSM visibility feedback)."
+  }),
+  Object.freeze({
+    name: "separate-translucency",
+    file: "engine/tests/oracle/separate-translucency-gpu.mjs",
+    entry: "runSeparateTranslucencyGpu",
+    timeoutMs: 120000,
+    description:
+      "Wave 5.3 hard gate: Post-TSR Single-Pass Separate Translucency (0 B OIT, inline temporal classify unlocked, <=1/255 moving-glass vacated-background diff, 1.00x and 0.67x depth clipping & double-sided front->back self-sorting)."
+  }),
+  Object.freeze({
     name: "self-test-wrong-kernel",
     file: "tools/gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",
     url: "/__gpu-oracle/self-test/hzb-conservative-wrong-kernel.mjs",

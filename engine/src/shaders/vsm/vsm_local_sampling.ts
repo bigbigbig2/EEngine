@@ -106,12 +106,13 @@ const LOCAL_VSM_VOGEL_8: array<vec2f, 8> = array<vec2f, 8>(
   vec2f(-0.414397, -0.875185)
 );
 
-fn vsm_sample_local_shadow(
+fn vsm_sample_local_shadow_mode(
   shadow_id: u32,
   light_pos: vec3f,
   world_pos: vec3f,
   world_normal: vec3f,
-  pixel_xy: vec2f
+  pixel_xy: vec2f,
+  single_tap: bool
 ) -> f32 {
   let light_count = lighting_ranges.local_shadow_meta.y;
   let face_total = lighting_ranges.local_shadow_meta.w;
@@ -212,7 +213,7 @@ fn vsm_sample_local_shadow(
   let atlas_inv_size = vec2f(1.0) / max(vec2f(textureDimensions(vsm_atlas_depth)), vec2f(1.0));
 
   let filter_mode = header.info.z;
-  if (filter_mode == 0u) {
+  if (filter_mode == 0u || single_tap) {
     return local_vsm_sample_depth_bilinear(center_texel, slot_min, slot_max, atlas_inv_size, ref_depth);
   }
 
@@ -262,5 +263,15 @@ fn vsm_sample_local_shadow(
     visibility += textureSampleCompareLevel(vsm_atlas_depth, vsm_local_compare_sampler, uv, ref_depth);
   }
   return visibility * 0.25;
+}
+
+fn vsm_sample_local_shadow(
+  shadow_id: u32,
+  light_pos: vec3f,
+  world_pos: vec3f,
+  world_normal: vec3f,
+  pixel_xy: vec2f
+) -> f32 {
+  return vsm_sample_local_shadow_mode(shadow_id, light_pos, world_pos, world_normal, pixel_xy, false);
 }
 `;

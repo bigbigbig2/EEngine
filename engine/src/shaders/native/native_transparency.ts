@@ -8,7 +8,15 @@ import { ATMOSPHERE_RUNTIME_WGSL } from "../atmosphere/runtime.js";
 import { VIRTUAL_TEXTURE_FRAGMENT_FEEDBACK_WGSL } from "../virtual_texture.js";
 import type { VsmFilterMode } from "../../gpu/GpuVsmFilterAbi.js";
 import type { AppearanceRenderDescriptor } from "../../gpu/AppearanceProgramRegistry.js";
-import { NATIVE_TEMPORAL_SEED_VIEW_WGSL } from "../../gpu/FinalPixelAbi.js";
+import { NATIVE_AMBIENT_FILL_BINDING, NATIVE_TEMPORAL_SEED_VIEW_WGSL } from "../../gpu/FinalPixelAbi.js";
+import { AMBIENT_FILL_WGSL } from "../ambient_fill.js";
+import {
+  DIRECTIONAL_LIGHT_DESCRIPTOR,
+  LIGHT_FLAG_TWO_SIDED,
+  POINT_LIGHT_DESCRIPTOR,
+  RECT_AREA_LIGHT_DESCRIPTOR,
+  SPOT_LIGHT_DESCRIPTOR
+} from "../../gpu/LightDatabase.js";
 
 /** McGuire/Bavoil corrected 2014 paper, equations (6)/(9). Mathematical
  * expression, not copied listing code. worldToUnit converts world units to km. */
@@ -69,6 +77,323 @@ export const NATIVE_LAYERED_OIT_TARGETS: readonly GPUColorTargetState[] = [
   }
 ];
 
+/**
+ * Wave 5.3 Post-TSR Single-Pass Separate Translucency blend state (`rgba16float`, 100% WebGPU Core,
+ * zero `float32-blendable` dependency).
+ * Identical Porter-Duff Over math works BOTH for:
+ *   - `renderScale == 1.0`: direct blend onto `postTranslucencyHdr` loaded with opaque HDR
+ *   - `renderScale < 1.0`: offscreen clear `[0, 0, 0, 1]` -> accumulates `(L_premul, T = prod(1 - alpha))`
+ */
+export const NATIVE_SEPARATE_TRANSLUCENCY_TARGETS: readonly GPUColorTargetState[] = [
+  {
+    format: "rgba16float",
+    blend: {
+      color: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+      alpha: { srcFactor: "zero", dstFactor: "one-minus-src-alpha", operation: "add" }
+    }
+  }
+];
+
+/**
+ * Wave 5.3 Sub-pass 2 (`renderScale < 1.0`, Scope 370): fullscreen jitter-compensated composite
+ * reading immutable `reconstructedRadiance` (never mutates TAA history!) and internal-res
+ * `separate_translucency (L_premul, T)` into fresh transient `postTranslucencyHdr`.
+ */
+export const SEPARATE_TRANSLUCENCY_COMPOSITE_WGSL = /* wgsl */ `
+struct SeparateCompositeParams {
+  // xy: jitter_uv_internal = jitter_px / internal_dims, zw: reserved
+  jitter_uv: vec4f,
+}
+
+@group(0) @binding(0) var opaque_hdr: texture_2d<f32>;
+@group(0) @binding(1) var separate_hdr: texture_2d<f32>;
+@group(0) @binding(2) var linear_sampler: sampler;
+@group(0) @binding(3) var<uniform> params: SeparateCompositeParams;
+
+struct VsOut {
+  @builtin(position) pos: vec4f,
+  @location(0) uv: vec2f,
+}
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
+  let x = f32((vid & 1u) << 2u) - 1.0;
+  let y = f32((vid & 2u) << 1u) - 1.0;
+  var out: VsOut;
+  out.pos = vec4f(x, y, 0.0, 1.0);
+  out.uv = vec2f(x * 0.5 + 0.5, 0.5 - y * 0.5);
+  return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4f {
+  let pixel = vec2i(in.pos.xy);
+  let opaque = textureLoad(opaque_hdr, pixel, 0);
+  let sep_uv = clamp(in.uv + params.jitter_uv.xy, vec2f(0.0), vec2f(1.0));
+  let sep = textureSampleLevel(separate_hdr, linear_sampler, sep_uv, 0.0);
+  if (sep.a >= 0.999 && sep.r + sep.g + sep.b <= 1.0e-6) {
+    return opaque;
+  }
+  return vec4f(clamp(sep.rgb + sep.a * opaque.rgb, vec3f(0.0), vec3f(65504.0)), opaque.a);
+}
+`;
+
+function separateTranslucencyDirectWgsl(finalPixelLookup: boolean): string {
+  const clusterLookupExpr = finalPixelLookup
+    ? "final_pixel_receiver_lookup(local_light_cluster(vec2u(pixel), view_depth, local_parameters))"
+    : "local_lookup[local_light_cluster(vec2u(pixel), view_depth, local_parameters)]";
+  return /* wgsl */ `
+fn separate_luma(rgb: vec3f) -> f32 {
+  return dot(rgb, vec3f(0.2126, 0.7152, 0.0722));
+}
+
+fn separate_pixel_light_count(range_count: u32) -> u32 {
+  if (local_data.mode == 1u) {
+    return local_data.admitted;
+  }
+  if (local_data.mode == 2u) {
+    return range_count + local_data.global_count;
+  }
+  return 0u;
+}
+
+fn separate_pixel_light_tuple(index: u32, range_offset: u32, range_count: u32) -> u32 {
+  if (local_data.mode == 1u) {
+    return local_data.ids[local_data.all_offset + index];
+  }
+  if (index < range_count) {
+    return local_data.ids[local_data.indices_offset + range_offset + index];
+  }
+  return local_data.ids[local_data.global_offset + (index - range_count)];
+}
+
+struct SeparateLightEval {
+  mrp_score: f32,
+  fast_diff: vec3f,
+}
+
+// Single-read fused Karis 2013 MRP score + fast cornerless multipole diffuse (reads each light ONCE).
+fn separate_eval_light_once(
+  tuple: u32,
+  geometry: SurfaceGeometry,
+  material: StandardMaterial,
+  occlusion: NativeSurfaceOcclusion,
+  refl_n: vec3f,
+  refl_dir: vec3f,
+  alpha_min: f32,
+  want_diff: bool
+) -> SeparateLightEval {
+  var out = SeparateLightEval(0.0, vec3f(0.0));
+  let slot = tuple & 0xffffffu;
+  let kind = tuple >> 24u;
+  if (kind == 2u) {
+    let source = ${RECT_AREA_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
+    let lum = separate_luma(source.color);
+    if (!(lum > 0.0)) { return out; }
+    let two_sided = (source.flags & ${LIGHT_FLAG_TWO_SIDED}u) != 0u;
+    let to_point = geometry.position - source.position;
+    let emitter_cos_raw = dot(to_point, source.direction);
+    if (!two_sided && emitter_cos_raw <= 0.0) { return out; }
+    let max_z = dot(-to_point, refl_n) + abs(dot(source.right_half, refl_n)) + abs(dot(source.up_half, refl_n));
+    if (max_z <= 0.0) { return out; }
+    let rx = max(dot(source.right_half, source.right_half), 1.0e-8);
+    let ry = max(dot(source.up_half, source.up_half), 1.0e-8);
+    let inv_rx = 1.0 / rx;
+    let inv_ry = 1.0 / ry;
+    let uc = clamp(dot(to_point, source.right_half) * inv_rx, -1.0, 1.0);
+    let vc = clamp(dot(to_point, source.up_half) * inv_ry, -1.0, 1.0);
+    let closest = source.position + source.right_half * uc + source.up_half * vc;
+    let to_c = closest - geometry.position;
+    let dist2 = dot(to_c, to_c);
+    var range_window = 1.0;
+    let has_cutoff = source.distance > 0.0 && source.distance < 1.0e18;
+    if (has_cutoff && dist2 >= source.distance * source.distance) { return out; }
+    let inv_d = inverseSqrt(max(dist2, 1.0e-8));
+    if (has_cutoff) {
+      let ratio = (dist2 * inv_d) / source.distance;
+      let r2 = ratio * ratio;
+      let w = saturate(1.0 - r2 * r2);
+      range_window = w * w;
+    }
+    let area = 4.0 * sqrt(rx * ry);
+    let denom = dot(refl_dir, source.direction);
+    let t_plane = select(-1.0, dot(-to_point, source.direction) / denom, abs(denom) > 1.0e-4);
+    var mrp = closest;
+    if (t_plane > 0.0) {
+      let hit = geometry.position + refl_dir * t_plane - source.position;
+      mrp = source.position +
+        source.right_half * clamp(dot(hit, source.right_half) * inv_rx, -1.0, 1.0) +
+        source.up_half * clamp(dot(hit, source.up_half) * inv_ry, -1.0, 1.0);
+    }
+    let to_mrp = mrp - geometry.position;
+    let d_mrp2 = max(dot(to_mrp, to_mrp), 1.0e-6);
+    let inv_dmrp = inverseSqrt(d_mrp2);
+    let dir_mrp = to_mrp * inv_dmrp;
+    let r_dot_l = saturate(dot(refl_dir, dir_mrp));
+    let ang_r2 = clamp(area * RECIPROCAL_PI * (inv_dmrp * inv_dmrp), 0.0, 0.64);
+    let a_eff = max(alpha_min, 0.004) + 0.35 * ang_r2;
+    let k = a_eff / max(1.0 - r_dot_l + a_eff, 1.0e-4);
+    let solid = area / (area + PI * d_mrp2 + 1.0e-4);
+    out.mrp_score = lum * range_window * solid * (k * k) * max(dot(refl_n, dir_mrp), 0.05);
+    if (want_diff) {
+      let dir = select(-source.direction, to_c * inv_d, dist2 > 1.0e-8);
+      let no_l = saturate(dot(geometry.shading_normal, dir));
+      if (no_l > 0.0) {
+        let d_c2 = max(dot(to_point, to_point), 1.0e-6);
+        let inv_dc = inverseSqrt(d_c2);
+        let cos_l = select(saturate(emitter_cos_raw * inv_dc), abs(emitter_cos_raw) * inv_dc, two_sided);
+        let form_factor = (area * cos_l * no_l) / (area + PI * max(dist2, 0.35 * d_c2));
+        out.fast_diff = source.color * material.diffuse * (form_factor * range_window * native_micro_visibility(dir, occlusion));
+      }
+    }
+    return out;
+  }
+  var incident: GpuPrimitiveTypeTable;
+  if (kind == 0u) {
+    let source = ${POINT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
+    incident = get_point_light_info(source, geometry.position);
+  } else {
+    let source = ${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
+    incident = get_spot_light_info(source, geometry.position);
+  }
+  let lum = separate_luma(incident.color);
+  if (!(lum > 0.0)) { return out; }
+  let no_l = dot(refl_n, incident.direction);
+  if (no_l <= 0.0) { return out; }
+  let r_dot_l = saturate(dot(refl_dir, incident.direction));
+  let a_eff = max(alpha_min, 0.004) + incident.radius * incident.radius;
+  let k = a_eff / max(1.0 - r_dot_l + a_eff, 1.0e-4);
+  out.mrp_score = lum * (k * k) * max(no_l, 0.05);
+  if (want_diff) {
+    let diff_nol = saturate(dot(geometry.shading_normal, incident.direction));
+    if (diff_nol > 0.0) {
+      out.fast_diff = incident.color * material.diffuse * (diff_nol * RECIPROCAL_PI * native_micro_visibility(incident.direction, occlusion));
+    }
+  }
+  return out;
+}
+
+fn separate_translucency_ambient_fill(
+  material: StandardMaterial,
+  geometry: SurfaceGeometry,
+  occlusion: NativeSurfaceOcclusion
+) -> vec3f {
+  if (ambient_fill.header.x == 0u) {
+    return vec3f(0.0);
+  }
+  let no_v = saturate(dot(geometry.shading_normal, geometry.view_direction));
+  let dfg = sample_environment_dfg(environment_dfg, environment_sampler, no_v, material.roughness);
+  let spec_weight = environment_dfg_single_scatter(dfg, material.specularF0);
+  let has_coat = material.coatFactor > 0.0;
+  let coat_no_v = saturate(dot(material.coatNormal, geometry.view_direction));
+  let coat_fresnel = select(0.0, (0.04 + 0.96 * pow(1.0 - coat_no_v, 5.0)) * material.coatFactor, has_coat);
+  let diff_ao = native_diffuse_multi_bounce(occlusion.effective_visibility, material.diffuse);
+  return eval_ambient_fill_lighting(
+    geometry.position,
+    geometry.shading_normal,
+    geometry.view_direction,
+    material.diffuse,
+    spec_weight,
+    material.roughness,
+    diff_ao,
+    occlusion.effective_visibility,
+    has_coat,
+    material.coatNormal,
+    coat_fresnel,
+    material.coatRoughness,
+    occlusion.effective_visibility,
+    shading_view.lighting_mode
+  );
+}
+
+fn separate_translucency_direct(
+  material: StandardMaterial,
+  geometry: SurfaceGeometry,
+  pixel: vec2f,
+  view_depth: f32,
+  occlusion: NativeSurfaceOcclusion
+) -> vec3f {
+  var reflected: ReflectedLight;
+  var directional_mask = directional_lights_iteration_mask(&node);
+  while (directional_mask != 0u) {
+    let slot = countTrailingZeros(directional_mask);
+    directional_mask &= ~(1u << slot);
+    let source = ${DIRECTIONAL_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
+    var incident = get_directional_light_info(source);
+    incident.color *= native_light_visibility(1.0, native_micro_visibility(incident.direction, occlusion));
+    re_direct_physical(incident, geometry, material, &reflected);
+  }
+  let ambient_fill_rad = separate_translucency_ambient_fill(material, geometry, occlusion);
+  let abi_ok =
+    local_data.abi == 1u &&
+    local_data.epoch == local_parameters.context.x &&
+    local_data.frame == local_parameters.context.y &&
+    local_data.frame == shading_view.frame_index &&
+    local_parameters.grid.x == shading_view.width &&
+    local_parameters.grid.y == shading_view.height &&
+    local_data.publication == local_parameters.context.z &&
+    local_data.admitted == local_parameters.context.w &&
+    (local_data.flags & 12u) == 0u;
+  if (!abi_ok) {
+    return vec3f(3.402823e38);
+  }
+  var range = LocalLightLookup(0u, 0u);
+  if (local_data.mode == 2u) {
+    range = ${clusterLookupExpr};
+  }
+  let k_pix = separate_pixel_light_count(range.count);
+  var top0 = 0xffffffffu;
+  var top1 = 0xffffffffu;
+  if (k_pix == 1u) {
+    top0 = separate_pixel_light_tuple(0u, range.offset, range.count);
+  } else if (k_pix == 2u) {
+    top0 = separate_pixel_light_tuple(0u, range.offset, range.count);
+    top1 = separate_pixel_light_tuple(1u, range.offset, range.count);
+  } else if (k_pix > 2u) {
+    let refl_n = select(geometry.shading_normal, material.coatNormal, material.coatFactor > 0.0 && material.coatRoughness < material.roughness);
+    let refl_dir = reflect(-geometry.view_direction, refl_n);
+    let rough_min = select(material.roughness, min(material.roughness, material.coatRoughness), material.coatFactor > 0.0);
+    let alpha_min = rough_min * rough_min;
+    let want_diff = any(material.diffuse > vec3f(1.0e-4));
+    var top0_s = 0.0;
+    var top1_s = 0.0;
+    var top0_diff = vec3f(0.0);
+    var top1_diff = vec3f(0.0);
+    var total_fast_diff = vec3f(0.0);
+    let scan_n = min(k_pix, 32u);
+    for (var i = 0u; i < scan_n; i++) {
+      let tuple = separate_pixel_light_tuple(i, range.offset, range.count);
+      let ev = separate_eval_light_once(tuple, geometry, material, occlusion, refl_n, refl_dir, alpha_min, want_diff);
+      total_fast_diff += ev.fast_diff;
+      if (ev.mrp_score > top0_s) {
+        top1_s = top0_s;
+        top1 = top0;
+        top1_diff = top0_diff;
+        top0_s = ev.mrp_score;
+        top0 = tuple;
+        top0_diff = ev.fast_diff;
+      } else if (ev.mrp_score > top1_s) {
+        top1_s = ev.mrp_score;
+        top1 = tuple;
+        top1_diff = ev.fast_diff;
+      }
+    }
+    reflected.diffuse += max(total_fast_diff - top0_diff - top1_diff, vec3f(0.0));
+  }
+  // Single call site to native_local_accumulate (prevents 3x LTC inlining & fragment VGPR spill!).
+  var ltc_ctx: LtcPixelContext;
+  ltc_ctx.ready = false;
+  for (var si = 0u; si < 2u; si++) {
+    let cur = select(top1, top0, si == 0u);
+    if (cur == 0xffffffffu) { continue; }
+    native_local_accumulate(cur, geometry, material, occlusion, pixel, &ltc_ctx, &reflected);
+  }
+  let emissive = select(material.emissive, vec3f(0.0), shading_view.lighting_mode == 4u);
+  return reflected.diffuse + reflected.specular + ambient_fill_rad + emissive;
+}
+`;
+}
+
 export function nativeTransparencyDescriptor(
   program: NativeMaterialProgram,
   materialLayout: readonly GPUBindGroupLayoutEntry[],
@@ -76,13 +401,15 @@ export function nativeTransparencyDescriptor(
     unlit: boolean;
     physical: boolean;
     vsmFilter: VsmFilterMode;
-    layers: "insert" | "shade" | "temporal";
+    layers: "insert" | "shade" | "temporal" | "separate";
     clouds?: boolean;
     fog?: boolean;
     indirectFirstInstance?: boolean;
     bankCount?: number;
   }
 ): AppearanceRenderDescriptor {
+  const isSeparate = profile.layers === "separate";
+  const isShadingPhase = profile.layers === "shade" || isSeparate;
   const isAlphaOnlyPhase = profile.layers === "insert" || profile.layers === "temporal";
   // Project insert and temporal phases to alpha only so non-alpha VT/PBR textures,
   // normals, tangents and feedback atomics are eliminated while keeping the exact constant ABI.
@@ -92,7 +419,7 @@ export function nativeTransparencyDescriptor(
   const evalStart = projectedProgram.source.indexOf("fn native_material_evaluate(");
   const evalBody = evalStart >= 0 ? projectedProgram.source.slice(evalStart) : projectedProgram.source;
   const phaseUsesSamples =
-    profile.layers === "shade" ||
+    isShadingPhase ||
     /native_material_(sample|product)_\d+\(/.test(evalBody);
   const rotateStart = projectedProgram.source.indexOf("fn native_material_rotate(");
   const effectiveProgram =
@@ -121,24 +448,36 @@ export function nativeTransparencyDescriptor(
   };
   // Explicit forward specialization reuses eager Sun and complete material math,
   // without compute diagnostic, screen AO/GI, SSSR or temporal side effects.
+  const rawShared = isShadingPhase
+    ? nativeSurfaceShadingWgsl(effectiveProgram, { ...shading, forward: true })
+    : { lighting: "", material: "" };
   const shared =
-    profile.layers === "shade"
-      ? nativeSurfaceShadingWgsl(effectiveProgram, { ...shading, forward: true })
-      : { lighting: "", material: "" };
-  const layout =
-    profile.layers === "shade"
-      ? nativeSurfaceBindingGroups([], shading)[1]!
-          .filter((entry) => entry.binding !== 14 && entry.binding !== 20)
-          .map((entry) => ({
-            ...entry,
-            visibility: GPUShaderStage.FRAGMENT,
-            ...(entry.buffer?.type === "storage"
-              ? { buffer: { ...entry.buffer, type: "read-only-storage" as const } }
-              : {})
-          }))
+    isSeparate && !profile.unlit
+      ? {
+          lighting: rawShared.lighting,
+          material: rawShared.material.replace(
+            "shade_standard_material_direct(",
+            "separate_translucency_direct("
+          )
+        }
+      : rawShared;
+  const layout = isShadingPhase
+    ? nativeSurfaceBindingGroups([], shading)[1]!
+        .filter((entry) => entry.binding !== 14 && entry.binding !== 20)
+        .map((entry) => ({
+          ...entry,
+          visibility: GPUShaderStage.FRAGMENT,
+          ...(entry.buffer?.type === "storage"
+            ? { buffer: { ...entry.buffer, type: "read-only-storage" as const } }
+            : {})
+        }))
+    : [];
+  const ambientFillBindings: GPUBindGroupLayoutEntry[] =
+    isShadingPhase && !profile.unlit
+      ? [{ binding: NATIVE_AMBIENT_FILL_BINDING, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "uniform" as const } }]
       : [];
   const physicalBindings: GPUBindGroupLayoutEntry[] =
-    profile.layers === "shade" && profile.physical
+    isShadingPhase && profile.physical
       ? [
           {
             binding: 14,
@@ -161,7 +500,7 @@ export function nativeTransparencyDescriptor(
         ]
       : [];
   const fogBindings: GPUBindGroupLayoutEntry[] =
-    profile.layers === "shade" && profile.physical && profile.fog
+    isShadingPhase && profile.physical && profile.fog
       ? [
           { binding: 23, visibility: 2, buffer: { type: "uniform" as const } },
           { binding: 24, visibility: 2, texture: { sampleType: "float" as const, viewDimension: "3d" as const } },
@@ -180,12 +519,13 @@ export function nativeTransparencyDescriptor(
       indirectFirstInstance: profile.indirectFirstInstance ?? true
     },
     {
-    lit: profile.layers === "shade" && !profile.unlit,
+    lit: isShadingPhase && !profile.unlit,
     feedback: phaseNeedsFeedback,
     voidOutput: profile.layers === "insert",
     needsWorldPosition: profile.layers !== "insert",
     lightingLayout: [
       ...layout,
+      ...ambientFillBindings,
       ...physicalBindings,
       ...fogBindings
     ],
@@ -197,15 +537,17 @@ export function nativeTransparencyDescriptor(
             { binding: 16, visibility: 2, buffer: { type: "uniform" as const } },
             { binding: 17, visibility: 2, buffer: { type: "read-only-storage" as const } }
           ]
-        : [
-            {
-              binding: 15,
-              visibility: 2,
-              buffer: {
-                type: profile.layers === "insert" ? ("storage" as const) : ("read-only-storage" as const)
+        : isSeparate
+          ? []
+          : [
+              {
+                binding: 15,
+                visibility: 2,
+                buffer: {
+                  type: profile.layers === "insert" ? ("storage" as const) : ("read-only-storage" as const)
+                }
               }
-            }
-          ])
+            ])
     ],
     declarations: /* wgsl */ `
 struct NativeForwardSettings { camera_position_exposure: vec4f, view_matrix: mat4x4f }
@@ -213,7 +555,7 @@ var<private> settings: NativeForwardSettings;
 @group(0) @binding(13) var opaque_depth: texture_depth_2d;
 @group(0) @binding(14) var<uniform> forward_parameters: vec4f; // P, km/world, frame, diagnostic
 ${
-  profile.physical && profile.layers === "shade"
+  profile.physical && isShadingPhase
     ? `
 ${profile.unlit ? ATMOSPHERE_RUNTIME_WGSL + "@group(1) @binding(12) var<uniform> native_physical_sun: PhysicalEnvironmentParameters;" : ""}
 ${profile.unlit ? "@group(1) @binding(14) var air_transmittance: texture_2d<f32>;" : ""}
@@ -222,21 +564,28 @@ ${profile.unlit ? "@group(1) @binding(20) var air_sampler: sampler;" : ""}
 `
     : ""
 }
-${profile.layers === "shade" ? shared.lighting : ""}
+${isShadingPhase ? shared.lighting : ""}
 ${
-  profile.physical && profile.fog && profile.layers === "shade"
+  profile.physical && profile.fog && isShadingPhase
     ? `${FOG_TYPES_AND_SAMPLING_WGSL}
 @group(1) @binding(23) var<uniform> fog_params: FogParameters;
 @group(1) @binding(24) var fog_integrated: texture_3d<f32>;
 @group(1) @binding(25) var fog_sky_irradiance: texture_2d<f32>;`
     : ""
 }
-${profile.layers === "shade" ? NATIVE_DIFFUSE_AO_WGSL : ""}
-${profile.layers === "shade" ? OPTICAL_TRANSPORT_WGSL : ""}
+${isShadingPhase ? NATIVE_DIFFUSE_AO_WGSL : ""}
+${
+  isShadingPhase && !profile.unlit
+    ? `${AMBIENT_FILL_WGSL}
+@group(1) @binding(${NATIVE_AMBIENT_FILL_BINDING}) var<uniform> ambient_fill: AmbientFillUniform;
+${separateTranslucencyDirectWgsl(shading.physicalSun)}`
+    : ""
+}
+${isShadingPhase ? OPTICAL_TRANSPORT_WGSL : ""}
 ${phaseNeedsFeedback ? VIRTUAL_TEXTURE_FRAGMENT_FEEDBACK_WGSL : ""}
 ${profile.layers === "shade" ? NATIVE_OIT_WEIGHT_WGSL : ""}
 ${
-  profile.layers === "temporal"
+  profile.layers === "temporal" || isSeparate
     ? ""
     : NATIVE_LAYERED_OIT_WGSL +
       (profile.layers === "insert"
@@ -244,7 +593,7 @@ ${
         : "@group(0) @binding(15) var<storage, read> oit_layers: array<u32>;")
 }
 ${
-  profile.layers === "shade"
+  isShadingPhase
     ? `fn native_safe_normal(value: vec3f, fallback: vec3f) -> vec3f {
   let squared = dot(value, value);
   if (squared > 1e-20) { return value * inverseSqrt(squared); }
@@ -259,14 +608,14 @@ ${
 @group(0) @binding(17) var<storage, read> source_instances: array<EEngineInstanceRecord>;`
     : ""
 }
-${profile.layers === "temporal" ? "alias NativeOitOutput = vec4f;" : profile.layers === "shade" ? "struct NativeOitOutput { @location(0) accumulation: vec4f, @location(1) reveal: f32, @location(2) near_color: vec4f }" : ""}
+${profile.layers === "temporal" || isSeparate ? "alias NativeOitOutput = vec4f;" : profile.layers === "shade" ? "struct NativeOitOutput { @location(0) accumulation: vec4f, @location(1) reveal: f32, @location(2) near_color: vec4f }" : ""}
 `,
     body: /* wgsl */ `
   // All C/X/Y derivatives above precede discard. Reject occluded fragments
   // before evaluating material/VT when writable storage or separate depth disables hardware early-Z.
   let pixel = vec2u(fragment.position.xy);
   ${
-    profile.layers === "shade" && !phaseNeedsFeedback
+    isShadingPhase && !phaseNeedsFeedback
       ? ""
       : "if (fragment.position.z <= textureLoad(opaque_depth, vec2i(pixel), 0)) { discard; }"
   }
@@ -278,7 +627,7 @@ ${profile.layers === "temporal" ? "alias NativeOitOutput = vec4f;" : profile.lay
       : ""
   }
   ${
-    profile.layers === "shade"
+    isShadingPhase
       ? `settings.camera_position_exposure = vec4f(view.camera_position.xyz, forward_parameters.x);
   settings.view_matrix = view.view_matrix;`
       : ""
@@ -339,7 +688,12 @@ ${
   `
   }
 ${shared.material}
-  var radiance = eengine_linear_rec709_to_rec2020(color) * forward_parameters.x;
+  ${
+    !isSeparate && !profile.unlit
+      ? `let shaded_color = color + separate_translucency_ambient_fill(material, geometry, occlusion);`
+      : `let shaded_color = color;`
+  }
+  var radiance = eengine_linear_rec709_to_rec2020(shaded_color) * forward_parameters.x;
   ${
     profile.physical
       ? `{
@@ -394,7 +748,10 @@ ${shared.material}
   }`
       : ""
   }
-  let weight = native_oit_weight(alpha, (view.view_matrix * vec4f(position, 1.0)).z, forward_parameters.y);
+  ${
+    isSeparate
+      ? `return vec4f(clamp(radiance, vec3f(0.0), vec3f(65504.0)) * alpha, alpha);`
+      : `let weight = native_oit_weight(alpha, (view.view_matrix * vec4f(position, 1.0)).z, forward_parameters.y);
   let offset = (pixel.y * textureDimensions(opaque_depth).x + pixel.x) * NATIVE_OIT_LAYERS;
   let packed = native_oit_pack(fragment.position.z, alpha);
   var transmission = 1.0;
@@ -410,14 +767,15 @@ ${shared.material}
   if near_layer {
     return NativeOitOutput(vec4f(0.0), alpha, vec4f(radiance * alpha * transmission, alpha * transmission));
   }
-  return NativeOitOutput(vec4f(radiance * alpha, alpha) * weight, alpha, vec4f(0.0));
+  return NativeOitOutput(vec4f(radiance * alpha, alpha) * weight, alpha, vec4f(0.0));`
+  }
 `
 }
 `
   });
   return {
     source:
-      (profile.layers === "temporal"
+      (profile.layers === "temporal" || isSeparate
         ? shader.source.replace("-> NativeOitOutput {", "-> @location(0) NativeOitOutput {")
         : shader.source) +
       `
@@ -427,11 +785,14 @@ struct NativeForwardReceiver { flags: u32, world_plane: vec4f, }
     vertexEntryPoint: shader.vertexEntryPoint,
     fragmentEntryPoint: shader.fragmentEntryPoint,
     depthWrite: profile.layers === "temporal",
+    ...(isSeparate ? { cullModes: ["back", "front"] as const } : {}),
     targets:
       profile.layers === "temporal"
         ? [{ format: "rgba32float" }]
         : profile.layers === "insert"
           ? []
-          : NATIVE_LAYERED_OIT_TARGETS
+          : isSeparate
+            ? NATIVE_SEPARATE_TRANSLUCENCY_TARGETS
+            : NATIVE_LAYERED_OIT_TARGETS
   };
 }

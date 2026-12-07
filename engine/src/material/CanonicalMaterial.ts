@@ -114,6 +114,7 @@ function snapshotMaterialInputs(material: StandardMaterial): readonly unknown[] 
     material.appearance_definition,
     material.is_unlit,
     material.transparency_mode,
+    material.transparency_order,
     material.ior_factor,
     material.transmission_factor,
     material.specular_factor,
