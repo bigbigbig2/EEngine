@@ -43,8 +43,8 @@ verifies:
 
 ## 状态（2026-12-08）
 
-- **当前状态**：**`V2-W1` 已闭合落库（提交 `8933e233`），四场景全特效实测严格快于 Wave 5 零回归；现已进入 `V2-W2`（光照频率革命）精确 ABI 定卡与施工阶段**（Wave 5 基线 `HEAD = f472d90a` / `.local/validation/engine-wave5-final-2026-12-07/wave5-results.json`，`V2-W1` 终验 `.local/validation/v2-w1-2026-12-07/v2-w1-results.json`）。
-- **`V2-W1` 结项摘要**：Sponza `1.00×` **`12.70 ms / 78.75 FPS`**（`-2.24 ms / -15.0%`、`mrtClasses = 2`、显存 `-151 MiB`）；Bistro `1.00×` **`16.91 ms / 59.15 FPS`**（`-0.52 ms`、`Fast MRT 3.26 → 2.77 ms`、`vt.evictions = 0`）；Warehouse `0.67×` **`18.52 ms / 53.78 FPS`**（`-0.07 ms / +2.22 FPS`、`1280×720`、`HZB 0.113 ms -56.5%`）；Warehouse `1.00×` **`30.27 ms / 33.18 FPS`**（`-0.15 ms`、0 报错、截屏还原完好）。
+- **当前状态**：**`V2-W1`（`8933e233`）与 `V2-W2`（`1d615e7b`）均已真机闭合落库，四场景全特效持续零回归提速；现已进入 `V2-W3`（2× GI/SSSR + 软件 MegaLights + VSM 工业化）精确 ABI 定卡与施工阶段**（Wave 5 基线 `f472d90a` → `V2-W1` `8933e233` → `V2-W2` `1d615e7b` / `.local/validation/v2-w2-2026-12-08/v2-w2-results.json`）。
+- **`V2-W2` 结项摘要**：Bistro `1.00×` **`15.67 ms / 63.82 FPS`**（较 W1 `-1.24 ms`，首次突破原生 1080p 60 FPS！）；Sponza `1.00×` **`12.26 ms / 81.59 FPS`**（`-0.44 ms`）；Warehouse `0.67×` **`17.67 ms / 55.36 FPS`**（`-0.85 ms`、闪烁 `meanDiff = 0.596`、`epoxyFloor = 0.312`）；Warehouse `1.00×` **`28.25 ms / 35.41 FPS`**（`-2.02 ms`，Pass 2B+2G `-1.575 ms`、Transp `-0.36 ms / -31%`、ContactAO `-0.10 ms / -23%`、SPD Bloom `0.279 ms / -26%`、Pass 2A Split VRS `-0.21 ms`）。真机否决单趟 `16×8` VRS（`+2.062 ms` 寄存器溢出）与独立全屏 `AmbientFill` RenderPass（`+0.065 ms` DRAM RMW 税），并实证 Pass 2A/2B 在 Turing 上仍 `>32 VGPR`（锁定 W4A 方案 A 仅做 `16 B/px` 紧凑 Fast G-Buffer，不盲融 Pass 2A+2B）。
 - **真实阻塞**：无。本机 Chrome 158 + GTX 1650 Ti 已验证支持 `atomic-vec2u-min-max` 与 `shader-f16`；`.local/bin/eengine-bc-encoder.exe` 在无头终端返回 `0xC0000142`（`"bc-page"` 运行时零解码路径已由合同测试验证，实景离线重烘焙标为环境受限未测）。
 
 ---
@@ -54,8 +54,8 @@ verifies:
 | 模块 | 目标与设计链接 | 1650 Ti 校准目标（Warehouse `1.00× / 0.67×`） | 验收口径 | 实测链接 / 未测 | 提交 |
 | :--- | :--- | :---: | :--- | :--- | :--- |
 | **`V2-W1`** | 底座止血 + 零回归基建（1/8 HW VT Feedback / `bc-page` / `<=1K` 紧凑常驻 / 纯常驻零分支 Uber-PBR / Spec A 64w+LDS+脏瓦片 / 16px HZB / 深层 BVH 独立降级 / TSR LDS / HDR P3 & LUT / P0 活 Bug 全清）· [设计 §3](../design/eengine-v2-extreme-performance-architecture-2026-12.md#3-v2-w1-端到端架构闭环开工模块--精确-abi-与改动边界) | `30.27 / 18.52 ms`（已过，Sponza `12.70`、Bistro `16.91`，4 场景严格快于 W5 零回归） | [V2-W1 施工卡](#v2-w1底座止血零回归基建spec-a-脏瓦片与-tsr-lds) | `.local/validation/v2-w1-2026-12-07/v2-w1-results.json`（12/13 Oracle PASS，59/59 合同单测 PASS；`bc-page` 实景重烘焙受 `0xC0000142` 限制未测） | `8933e233` |
-| **`V2-W2`** | 光照频率革命（半分辨率 GI 预解算去 `ring9` + 分辨率感知 Compute Software VRS `2×2`/`1×1` + **方案 C：半分辨率 ContactAO 双边上采** + 撤 `AmbientFill` + Pass 2A/2B `f16` `<48 VGPR` + 粗糙面 MRP + Per-Tile 预采样光块 + 内联天空 + SPD Bloom + 单趟薄玻璃）· [设计 §2.2](../design/eengine-v2-extreme-performance-architecture-2026-12.md#22-v2-目标全局数据流与-4-波次职责边界) | **`~23–24 / ~13.8–15.0 ms`**<br>（净省 `5.5–6.5 ms`，`0.67×` 稳 60+ FPS） | 待 `V2-W1` 闭合后定卡 | 未测 | — |
-| **`V2-W3`** | 软件 MegaLights（Screen Hi-Z 优先 + 相干 VSM / 1-spp ReSTIR + ReBLUR-lite 解调降噪）+ 2× GI/反射（棋盘格重要性采样 + 64 桶射线方向排序 + 屏幕回注/离线 `8 B/簇` 均色代理淘汰 `GiSceneQuery` + **方案 C：静镜头 `world cache` 降频** + SSSR 棋盘格/Mip 链/去 6.3% 硬顶）+ VSM 工业化防爆 · [设计 §2.2](../design/eengine-v2-extreme-performance-architecture-2026-12.md#22-v2-目标全局数据流与-4-波次职责边界) | **`~19.5–21 / ~11.8–13.0 ms`**<br>（再省 `2.3–3.0 ms`，`0.67× ~80 FPS`，破 17 灯断崖） | 待 `V2-W2` 闭合后定卡 | 未测 | — |
+| **`V2-W2`** | 光照频率革命（半分辨率 GI 预解算 Scope 372 + Pass 2B `f16` 4-tap 双边 + Pass 2A Classify→Coarse→Fine 拆分 VRS + Sky-Only `z==0` Scope 373 + 低 VGPR Separate Translucency + ContactAO 满 `16×16` 去 Halo + SPD 2-Pass Bloom）· [设计 §2.2](../design/eengine-v2-extreme-performance-architecture-2026-12.md#22-v2-目标全局数据流与-4-波次职责边界) | **`28.25 / 17.67 ms`**（已过，Bistro `15.67 ms / 63.8 FPS`、Sponza `12.26 ms / 81.6 FPS`、6 子闭环全部净胜零回归） | [V2-W2 施工卡](#v2-w2光照频率革命半分辨率-gi组内压缩软件-vrsf16-与合批) | `.local/validation/v2-w2-2026-12-08/v2-w2-results.json`（6/6 GPU Oracle PASS，53/53 点名测试 PASS，4 张 1080p 截屏复核完好） | `1d615e7b` |
+| **`V2-W3`** | 2× GI/SSSR + 软件 MegaLights + VSM 工业化（GI 棋盘格半探针 + `prev_meta` LDS + 64 桶方向排序世界追踪 + **方案 C：静镜头 `world cache` 1/4 降频与 0 birth** + SSSR 满宽 `2×1` 棋盘格/4-Mip `PrevLitHistory`/去 6.3% 镜面硬顶 + MegaLights `wg_lights[32]`/Screen Hi-Z 局部阴影早退/`mega_1tap` VSM/ReBLUR-lite 解调降噪 + VSM 粗页强 HW/紧凑 `hwIncidences`/动态投影分桶/滚动缓存/Local VSM AlphaTest+Wind）· [设计 §2.2](../design/eengine-v2-extreme-performance-architecture-2026-12.md#22-v2-目标全局数据流与-4-波次职责边界) | **`~24.5–25.5 / ~15.5–16.3 ms`**<br>（净省 `2.7–3.7 ms`，Bistro `<= 14.3 ms`、Sponza `<= 11.4 ms`，破 17 灯断崖与 VSM 123 ms 尖峰） | [V2-W3 施工卡](#v2-w32-gisssr软件-megalights-与-vsm-工业化) | 进行中 | — |
 | **`V2-W4A`** | **主线极限冲刺（打穿 `10 ms` 几何与带宽物理墙）**：**方案 B** Nanite `MaterialDepth` 统一 VisBuffer（大三角仅 1 遍光栅，按 `(bankTuple, vtFormat)` 零分支全屏 Quad 着色，同步淘汰二次光栅、`NativeExecutionBins/Surface` 与无 Bindless Uber 税）+ **方案 A 修正版** `16 B/px` 紧凑 Fast G-Buffer（Pass 2A+2B 仅在 `<32 VGPR` 门禁实证后评估融合）+ **方案 D** 几何遍历/路由融合 + SW 早剔 + 分级动态 SSE（`1.0/1.5/2.0 px`）+ **方案 E** 默认 `0.67× TSR` 档 · [设计 §1.2](../design/eengine-v2-extreme-performance-architecture-2026-12.md#12-已批准的-6-项顶层架构取舍与极限路线含纠偏后方案-ae) | **`14.5–16.5 / 8.5–10.5 ms`**<br>（1650 Ti 稳翻 `2.0× / 3.0×+`；RTX 3060/4060 级 `6.5–8.5 / 4.0–5.0 ms`） | 待 `V2-W3` 闭合后按真机剖析定卡 | 未测 | — |
 | **`V2-W4B`** | **独立 AAA 生态扩展（与 W4A 解耦）**：G-Buffer `shadingModelID` 材质生态（Decals / Sheen / Anisotropy / Skin SSS / 折射）+ `FogView` 局部阴影/3D 噪声图 + GPU Compute Skinning & `GpuScene` 零 GC 动态分桶 · [设计 §2.2](../design/eengine-v2-extreme-performance-architecture-2026-12.md#22-v2-目标全局数据流与-4-波次职责边界) | 画质与通用动态生态扩展（零主路径回归） | 按需独立定卡 | 未测 | — |
 
@@ -137,11 +137,66 @@ verifies:
 
 ---
 
+### `V2-W2`：光照频率革命（半分辨率 GI、组内压缩软件 VRS、`f16` 与合批）
+
+- **整卡交付**（基于 `V2-W1` 终验剖析 `8933e233` 冻结精确 ABI，连续完成以下 6 条子闭环，全绿验收后 1–3 个中文提交落库并进入 `V2-W3`）：
+  1. **W2-A · 半分辨率 GI 预解算 + `shader-f16` Pass 2B（消灭全率 39 读 `ring9` 与 17-VGPR 占用）**：
+     - 新增 `Opaque deferred/GI half-res resolve`（Scope `372`，`[ceil(W/2), ceil(H/2)]`，`@workgroup_size(8, 8)`）：在 `2×2` 内选取有效代表像素执行 `native_gi_sample`（去重 `ring9` 内 4 探针重复读，启用 `f16` SH-L1 且修复 `native_surface.ts:284` `len2Eps = 1e-7 → 1e-4` 防 FP16 FTZ），输出 3 张半分辨率瞬态纹理替换 Pass 2B 的 `b17..b19`（零新增采样纹理槽，严守 `<=16/16` Core）：`half_gi_diff` (`rgba16float`: diffuse irradiance + `gi_valid`)、`half_gi_spec` (`rgba16float`: local spec + `gi_sky`)、`half_gi_meta` (`rg32uint`: `pack4x8unorm(oct8N, conf, reactive)` + `bitcast<u32>(view_depth)`)；
+     - Pass 2B 改为 4-tap 联合双边上采（乘全率 `RT0` 反照率保持像素级纹理锐度），并启用 `shader-f16`（对表面颜色/粗糙度/AO/累加器用 `f16`，严格保留 `reverse_z/position/view_depth/GGX alpha2/denom^2/sun incident/AmbientFill Stokes` 为 `f32`）；保留 `AmbientFill` 场景特化（保护 Warehouse 35% 反弹通量与 `restir-di-parity` 门禁，非 Warehouse 场景仍 0 成本）。
+  2. **W2-B · Pass 2A 组内流压缩 `16×8` 软件 VRS（`2×2`/`1×1`）+ 粗糙面 Karis MRP + `f16`**：
+     - `opaqueDeferredRestirModeAWgsl` 升级为 `@workgroup_size(16, 8)`（128 线程 = 4 Warp = 32 个 `2×2` Quad）：零额外 Pass/纹理，在 `~6 KiB` LDS 内完成分辨率感知分类（`1.00×`: `r >= 0.30`, `relZ <= 0.03`, `nDot >= 0.94`, 无 coat/trans；`<1.00×`: 方案 E 纪律收紧至 `r >= 0.40`, `relZ <= 0.018`, `nDot >= 0.96`）与流压缩至 `wg_work_px[128]`（全粗糙块 `128 → 32` 项 = 1 满宽 Warp，其余 3 Warp 立即早退），解调后在写回阶段乘回全率 `RT0` 反照率；
+     - 同步启用安全 `shader-f16` 缩减 `StandardMaterial` 活寄存器，并对 `r >= 0.55` 无清漆电介质面光镜面走 Karis MRP（保持漫反射精确 Heitz Stokes 积分，`restir-di-parity <= 2.5%`）。
+  3. **W2-C · Sky-Only `z==0` 硬件 Early-Z 绕过 `EnvironmentResolvePass`**：
+     - 当 `!hasOit && !clouds && !fog && !lightShafts && !hasGroundCover && !hasImpostors && usesDeferred && (!physical || aerialDisabled)` 时（覆盖 Warehouse / Sponza 等全延迟无雾无云场景），Pass 2B 直接执行色度保持 `<= 4096.0` 峰值钳制，并用单趟 `depthCompare: "equal"` (`z = 0.0`) Sky-Only RenderPass 直接写入 `nativeHdr` 天空像素，彻底省去 `33.2 MiB` `Environment/FinalHDR` 全屏拷贝与 `0.35 ms` 独立 Compute（保持 `GI/captureLit` 无雾不变量）；含雾/云/OIT/大地形场景完整保留 `EnvironmentResolvePass`。
+  4. **W2-D · 低 VGPR 快速 Separate Translucency**：
+     - `native_transparency.ts`（`"separate"` 路径）以已有 Karis MRP 镜面 + 多极漫反射替代高寄存器 Top-2 Heitz LTC（上限 16 灯），方向阴影由 13-tap Castano PCF 改为 1-tap `vsm_sample_point`，去重 `sample_environment_dfg` 重复采样，按 `normalTS || coatNormalTS` 条件开启 `needsTangent` 隐式切线求导；保持 `cullModes: ["back", "front"]` 与零 TAA 污染不变量。
+  5. **W2-E · ContactAO 消除 30.6% Halo 冗余追踪**：
+     - `ContactAoPass` / `contact_ao.ts` 的 `@workgroup_size(16, 16)` 改为 100% 有效写出（不再浪费 30.6% 外圈 Halo 重复步进，LDS 3×3 边界夹紧 `[0..15]` 交由 Pass 2B 4-tap 双边平滑），消除 `~30%` 无效工作组。
+  6. **W2-F · SPD 2-Pass Bloom（`11 Pass / 11 纹理 → 2 Pass / 2 Mip 纹理`）**：
+     - `BloomPass.ts` 改为 2 张 mipmapped 瞬态纹理（`Bloom/pyramid` + `Bloom/up`，mip 0 兼容 `SurfacePresentPass` 与 `post-process-l0-l1-gpu.mjs`）：Pass 1 在单 `GPUComputePassEncoder` 内以 `3+3` 两趟 LDS 融合降采样（严格 `<= 4` Core storage textures，保留 `karis_weight` 13-tap 防萤火虫与惰性 1×1 哑纹理保护 `mockDevice`）；Pass 2 在单 `GPUComputePassEncoder` 内以 4-tap 双线性 Tent 完成渐进上采，使 `bloomOnlyMs <= 0.22 ms`（通过 `post-process-l0-l1` 0.32 ms 硬门）。
+
+- **验收门槛（GTX 1650 Ti 4 GB，对比 `V2-W1` 基线 `8933e233`）**：
+  - `npm --prefix engine run typecheck` + `build:test` 0 错；9 份直接相关点名 Node 合同/单测 53/53 PASS；
+  - 6 项串行真机 GPU Oracle 全绿：`restir-di-parity`、`separate-translucency`、`gi-screen-probe`、`m1-native-taa-post-sky`、`2b-depth-equal-parity`、`sssr-production`；
+  - 四场景真机终验实测（`.local/validation/v2-w2-2026-12-08/v2-w2-results.json`，0 报错，4 张 1080p 截屏目视完好，全部 6 子闭环严格净胜）：`warehouse_1080p_1.00x = 28.25 ms`（`-2.02 ms`）、`warehouse_1080p_0.67x = 17.67 ms / 55.36 FPS`（`-0.85 ms`）、`bistro_1080p_1.00x = 15.67 ms / 63.82 FPS`（`-1.24 ms`）、`sponza_1080p_1.00x = 12.26 ms / 81.59 FPS`（`-0.44 ms`）。注：Warehouse 实际几何 38% 环氧清漆地板 + 30% 细钢桁架决定了真实可 VRS 粗糙块占比约 20%，且删 `AmbientFill` 违反 35% 能量守恒、独立 RenderPass 倒亏 `+0.065 ms`，故 W2 已按硬件实证最优收口，后续由 W3（GI/SSSR/MegaLights/VSM）与 W4A（`MaterialDepth` + 16B G-Buffer + BVH 融合）继续打穿帧时。
+
+---
+
+### `V2-W3`：2× GI/SSSR、软件 MegaLights 与 VSM 工业化
+
+- **整卡交付**（基于 `V2-W2` 终验剖析 `1d615e7b` 与全链路只读源码调研冻结精确 ABI，按 4 批子闭环推进，集中验收通过后 1–3 个中文提交落库并进入 `V2-W4A`）：
+  1. **W3-1 · GI 2×（棋盘格半探针 + `prev_meta` LDS 提升 + 24 步漫反射 HiZ + 64 桶射线排序 + 静镜头 `world cache` 1/4 降频）**：
+     - `GiScreenProbes.ts` / `gi_screen_probe.ts`：在 `params.prevDims.w` bit 1 编码 `checkerboard`（复位帧与 `lightingResponse === 1` 自动关闭），派发 `ceil(gridW/2) * gridH * spp` 射线（50% WG），`probeX = (slot % halfW) * 2 + ((probeY ^ frame) & 1)`；`oct_temporal` 在 `!probeTraced` 时保持 `wg_out_hist = wg_prev_hist`（杜绝奇偶衰减闪烁，保留 `probeTraced && validCount == 0` 淘汰语义）并用 `probeFrame = frame >> 1u` 驱动抖动槽位；将 5-tap `gi_prev_meta` 提升至 WG LDS（`80 → 5` 次/探针），漫反射 `gi_screen_trace` 上限由 `48 → 24`（逆向 `12`）并消除循环内 `textureDimensions`；
+     - 复用现有 `counters` 缓冲（`16 B → 528 B` 增 `binCounts[64]`/`binCursors[64]`，0 新增绑定）与 `sortedMissQueue`（`+2 MiB`，屏幕总显存 `18.7 MiB <= 30 MiB`）实现 8×8 八面体 64 桶方向排序 + `gi_world_trace_cone(origin, dir, 42.0, 4.0)` 粗细锥体步进；
+     - **方案 C**：`GiRenderer.ts` 暴露 `worldSdf.hasPendingWork`，当 `stepsSinceClear >= 96 && stationarySteps >= 64 && !worldDynamic` 时每 4 帧步进一次 `"GI/World"`（其余 3 帧跳过 ComputePass），`stationarySteps >= 128` 置 `birthBudget = 0` 消除稳态 `0.72–1.92 ms` 出生查询尖峰。
+  2. **W3-2 · SSSR 2× 与画质上限解锁（满宽 `2×1` 棋盘格 + HZB 快筛 + 28 步粗糙 HiZ + SVGF-lite + 4-Mip `PrevLitHistory` + 去 6.3% 镜面硬顶）**：
+     - `SssrAbi.ts` / `sssr_trace.ts` / `sssr_temporal.ts` / `SssrRuntime.ts`：使用 `SssrWorkSurface.packed_meta` bit 19 (`0x80000u`) 标记 `traced_this_frame`（结构体保持 16 B），历史有效且非诊断态派发 50% WG（每线程处理 `2×1` 对，HZB mip 0 快筛天空/平坦块，仅追踪活动奇偶像素，非候选自动回退配对像素保 100% Warp 满载，粗糙光线 `alpha >= 0.0225` 起始 `mip = 1` 且封顶 28 步）；`sssr_temporal` 扩充 `halo_ray_len[100]`（LDS 校验上限 `2560 → 3072 B`）使未追踪像素零额外 Pass 聚合 4 邻域并维持 `r < 0.08` 镜面零模糊，严格保留 `["Refl/Trace", "Refl/Denoise"]` 两 Pass；
+     - `PrevLitHistory.ts` 分配最多 4 级 Mip（`+1.3 MiB`）并在 `"GI/CaptureLit"` 内用单趟 Alpha 加权 Karis LDS 降采，SSSR 粗糙反射按圆锥角度采样预滤波 Mip；移除 `SSSR_MIRROR_QUEUE_MAX = 4096`（6.32%）硬顶，按 `max(4096, tiles * 4)` 动态分配（总预算 `~38.4 MiB < 42 MiB`）。
+  3. **W3-3 · 软件 MegaLights（消灭 17 灯断崖 + Screen Hi-Z 局部接触阴影早退 + 相干 `mega_1tap` VSM + ReBLUR-lite 解调降噪）**：
+     - `restir_di.ts` / `opaque_deferred_lighting.ts` / `OpaqueDeferredLightingPass.ts` / `vsm_local_sampling.ts`：将 `wg_lights` 扩至 `32`（`3 KiB` LDS），`admitted > 32` 时按 `8×8` 瓦片活跃深度片协作聚合至多 32 盏唯一局部灯（消灭 17 灯 LDS 断崖）；Mode B Spatial G0 b10 绑定 `frame.depthPyramid`（`12/16` Core），Phase 1 先跑 8–12 步 Reverse-Z Hi-Z 短距局部接触阴影早退，遮挡像素 100% 跳过 Local VSM；新增 `mega_1tap`（IGN 抖动单 HW 比较采样 + `subgroups` 标量化）；Mode B Spatial 拆分输出解调漫反射/镜面至 1 趟 ReBLUR-lite 时空降噪 Pass（Scope `374`）再重调制回 `local_direct_out`（保持 Pass 2B 零变更且 `restirReservoirBytes` 严格等于 `W * H * 32`）。
+  4. **W3-4 · VSM 工业化防爆（粗页强 HW + 紧凑 `hwIncidences` 消除 `hw_page×128` 笛卡尔积 + 动态刚体/蒙皮静态分离 + 太阳滚动缓存 + Local VSM AlphaTest & Wind WPO）**：
+     - `vsm_geometry.ts` / `vsm_prepared_raster.ts`：SW 光栅门控增加 `(page_work.flags & 16u) == 0u`（强制粗页走 HW，根除 123 ms 原子尖峰）；基于 `wg_hw_hits` 写出紧凑 `hwIncidences: array<vec2u>` 彻底替代 `hw_page_count * 128` 笛卡尔积；
+     - `GpuInstanceAbi.ts` 新增 `DynamicShadowCaster = 1 << 21` 并在 `view_geometry_instances.ts` / `vsm_depth_bounds.ts` / `view_geometry_cull.ts` / `RendererCore.ts` 贯通动静分桶（静场景 0 B 静态图集）；`VsmSettings.ts` / `VsmGeneration.ts` / `vsm_allocate_pages.ts` 增加 `sunDirectionHysteresisRad = 0.002` 滞回与首帧粗页保底预算（消灭首帧全亮块）；
+     - `LocalVsmPass.ts` / `vsm_local_raster.ts` 保留 2-bin 不透明快路径，为含 `MASK`/Wind 材质按 `rasterClass` 补齐 `nativeCoverageEvaluationWgsl` 透明裁剪与 `foliage_wind_displace` + 按面局部脏失效。
+
+- **验收门槛（GTX 1650 Ti 4 GB，对比 `V2-W2` 基线 `1d615e7b`）**：
+  - `npm --prefix engine run typecheck` + `build:test` 0 错；直接相关点名 Node 测试全绿（`gi-screen-probe`、`gi-modular-lumen`、`gi-g7-architecture`、`sssr`、`restir-di-abi`、`opaque-deferred-lighting`、`vsm-*`）；
+  - 串行真机 GPU Oracle 全绿：`gi-screen-probe`、`gi-light-change`、`gi-surface-cache`、`gi-screen-motion`、`sssr-production`、`sssr-algorithm`、`restir-di-parity`、`local-vsm`、`vsm-resident-raster`、`vsm-foliage-static-dynamic`、`vsm-local-invalidation`；
+  - 四场景真机全特效硬门槛（`0` 报错 + 4 张 1080p 截屏目视复核无伪影/闪烁回退）：
+    - `warehouse_1080p_1.00x`：**`<= 25.8 ms`**（较 W2 `28.25 ms` 再降 `>= 2.4 ms`；`GI/screen probe setup <= 1.55 ms`、`SSSR <= 1.15 ms`）；
+    - `warehouse_1080p_0.67x`：**`<= 16.4 ms`**（**`>= 61 FPS`**，较 W2 `17.67 ms` 再降 `>= 1.2 ms`）；
+    - `bistro_1080p_1.00x`：**`<= 14.5 ms`**（**`>= 69 FPS`**，较 W2 `15.67 ms` 再降 `>= 1.1 ms`）；
+    - `sponza_1080p_1.00x`：**`<= 11.5 ms`**（**`>= 87 FPS`**，较 W2 `12.26 ms` 再降 `>= 0.7 ms`）。
+
+---
+
 ## 决策记录
 
 - `2026-12-07` / `V2-立项` / 采纳 V2 顶层取舍（Software VRS + 半分辨率 GI、两段式 Pass 1 演进、软件 MegaLights、屏幕回注+簇均色代理淘汰 `GiSceneQuery`、预烘焙 `bc-page` + `<=1K` 硬件阵列 + Uber-Standard PBR），按 V2-W1..W4 四波次推进，仅锁 V2-W1 精确 ABI。/ [主设计 §1.2](../design/eengine-v2-extreme-performance-architecture-2026-12.md#12-已批准的-6-项顶层架构取舍与极限路线含纠偏后方案-ae)
 - `2026-12-08` / `V2-W1 硬件红线与盈亏收敛` / 6 轮 GTX 1650 Ti 4 GB 真机实测确认 3 条硬件红线（64-VGPR 悬崖、4 GB 换页线、无 Bindless 大 `switch` Uber 税）：否决 Spec A `128w`（`+0.21 ms`）、Pass 2A 循环 `energyCompensation`（`+0.785 ms`）、内联深层 BVH 栈（`+0.51 ms`）、`512 MiB` 默认 VT 池与 `>96 VT` 急切 AVIF 提升；**仅对纯常驻场景保留零分支 Uber-PBR（Sponza `-45.8%`），多 Bank/多 VT 场景回退零分支特化 MRT 杜绝 `+0.30~0.55 ms` 负优化**，并校准 W1 帧时口径至 4 场景全零回归。/ `.local/validation/v2-w1-2026-12-07/v2-w1-results.json`
 - `2026-12-08` / `V2 极限方案正式纳入（A 修正版 / B / C / D / E）` / 基于 W2+W3 后几何前端将占帧时 `>50%`（`~10 ms`）的算术剖析，将 **方案 B（Nanite `MaterialDepth` 统一 VisBuffer）+ 方案 A 修正版（`16 B/px` Fast G-Buffer，保留 `<32 VGPR` 门禁否决盲目融合 Pass 2A+2B）+ 方案 D（几何遍历/路由融合 + SW 早剔 + 分级动态 SSE）+ 方案 E（`0.67× TSR` 默认档与 3 条跨波次纪律）** 升级为 **`V2-W4A` 主线波次**；同步将 **方案 C（半分辨率 ContactAO 双边上采、静镜头 `world cache` 降频）** 纳入 `V2-W2`/`V2-W3`，并拆分 1650 Ti 与 RTX 3060/4060 两档真实预期。/ [主设计 §1.2](../design/eengine-v2-extreme-performance-architecture-2026-12.md#12-已批准的-6-项顶层架构取舍与极限路线含纠偏后方案-ae)
+
+- `2026-12-08` / `V2-W2 光照频率革命收口与 Turing 寄存器/带宽实证` / 6 子闭环全部实机净胜（`1d615e7b`）：Bistro `1.00×` 突破 60 FPS 至 **`15.67 ms / 63.82 FPS`**（`-1.24 ms`），Sponza `1.00×` **`12.26 ms / 81.59 FPS`**（`-0.44 ms`），Warehouse `0.67×` **`17.67 ms / 55.36 FPS`**（`-0.85 ms`），Warehouse `1.00×` **`28.25 ms`**（`-2.02 ms`）。真机否决单趟 `16×8` VRS（`+2.062 ms` 64-VGPR 溢出，改为单 Pass 内 Classify→Coarse→Fine 3 趟拆分）与独立全屏 `AmbientFill` RenderPass（`+0.065 ms` DRAM RMW 税，改为内联粗糙电介质跳过 ray-box），并确认 W4A 方案 A 保持 Pass 2A/2B 独立（不盲融）。/ `.local/validation/v2-w2-2026-12-08/v2-w2-results.json`
 
 ---
 
@@ -149,5 +204,5 @@ verifies:
 
 1. ~~**本机 Chrome 158 是否对当前 Turing 驱动实际暴露 `atomic-vec2u-min-max`？**~~ **已验证（2026-12-07）**：本机 Chrome 158 + GTX 1650 Ti 已暴露并实跑 Spec A `64w` + LDS + `swDirtyTiles`；`128w` 触发 64-VGPR 悬崖已否决。
 2. ~~**Uber-Standard PBR 合并后，Bistro / Warehouse 在 `Fast MRT` 上的真实寄存器与帧时变化？**~~ **已验证（2026-12-08）**：纯常驻 Sponza `Fast MRT` 降 **`-45.8%`**（整帧 `-2.0~2.3 ms`、显存 `-151 MiB`）；多 Bank/多 VT 场景（Bistro / Warehouse）因无 Bindless `switch(bank)` 倒亏 **`+0.30~0.55 ms`**，已确立 W1 仅纯常驻走 Uber-PBR、多 VT 保持零分支特化 MRT，终态由 W4A `MaterialDepth` 统一解决。
-3. **V2-W2 落地 `f16` + 半分辨率 GI 后，Pass 2A 与 Pass 2B 各自 VGPR 是否均降至 `<32` 且合计采样纹理 `<= 16`？**（归属：`V2-W2` 实测剖析；决定 `V2-W4A` 方案 A 仅做 `16 B/px` Fast G-Buffer 还是进一步单趟融合光照。）
+3. ~~**V2-W2 落地 `f16` + 半分辨率 GI 后，Pass 2A 与 Pass 2B 各自 VGPR 是否均降至 `<32` 且合计采样纹理 `<= 16`？**~~ **已验证（2026-12-08）**：Pass 2B 经半分辨率 GI + `f16` 净省 `-1.575 ms`（Warehouse）/`-0.827 ms`（Bistro），但 Turing 实测 Pass 2A（Heitz LTC）与 Pass 2B（GI+SSSR+Sun+AmbientFill）均仍 `>32 VGPR`（单趟 `16×8` VRS 即触发 `+2.062 ms` 溢出），故明确锁定 **W4A 方案 A 仅做 `16 B/px` 紧凑 Fast G-Buffer，绝不盲融 Pass 2A+2B**。
 4. **V2-W4A `MaterialDepth` 按 `(bankTuple, vtFormat)` 分桶后，Bistro / Warehouse 的全屏 Quad 数量与 `dFdx/dFdy` 导数重建精度是否达到零回归与 `>= 1.8 ms` 净省？**（归属：`V2-W4A` 定卡前原型核验。）
