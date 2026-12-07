@@ -220,8 +220,6 @@ export class CookedAssetPreparation {
   #encodedBytes = 0;
   #ioMs = 0;
   #busyMs = 0;
-  /** Undefined until a renderer declares its device: the provoking variant serves all. */
-  #provokingRequired: boolean | undefined;
   #ranges = 0;
   #geometryFetchedBytes = 0;
   #geometryHttpRanges = 0;
@@ -431,14 +429,6 @@ export class CookedAssetPreparation {
     const current = RangeIoTransport.shared();
     this.#rangeIo ??= current;
     return current !== null && current === this.#rangeIo ? current : null;
-  }
-
-  /**
-   * A renderer declares whether its device needs provoking topology (no
-   * primitive-index). Once any device needs it, Workers keep deriving it.
-   */
-  declareResidentDrawDevice(provoking: boolean): void {
-    this.#provokingRequired = (this.#provokingRequired ?? false) || provoking;
   }
 
   /** Parse/verify packed metadata and derive all shared CPU directories off the
@@ -1969,7 +1959,6 @@ export class CookedAssetPreparation {
           version: COOKED_GEOMETRY_PROTOCOL_VERSION,
           kind: "geometry-batch",
           tasks: batch.map((entry) => entry.task),
-          drawProvoking: this.#provokingRequired ?? true,
           inputs,
         },
         registrations: [

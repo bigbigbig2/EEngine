@@ -3235,13 +3235,16 @@ export class Renderer {
     };
     for (const feature of [
       "primitive-index",
+      "atomic-vec2u-min-max",
       "shader-f16",
       "subgroups",
       "timestamp-query",
       "float32-blendable",
       ...(options.device === undefined ? ["clip-distances" as const] : [])
     ] as const) {
-      if ((options.device?.features ?? adapter.features).has(feature)) requiredFeatures.add(feature);
+      if ((options.device?.features ?? adapter.features).has(feature as GPUFeatureName)) {
+        requiredFeatures.add(feature as GPUFeatureName);
+      }
     }
     for (const feature of requiredFeatures) {
       if (!adapter.features.has(feature))
@@ -3266,8 +3269,6 @@ export class Renderer {
     preflightResidentSurfaceLimits(device.limits);
     this._ownsDevice = options.device === undefined;
     this.device = device;
-    // Cooked Workers derive provoking aliases only while some device needs them.
-    cookedAssetPreparation().declareResidentDrawDevice(!device.features.has("primitive-index" as GPUFeatureName));
     this.context = context;
     this._adapterInfo = captureGpuAdapterIdentity(adapter.info);
     this._capabilities = Object.freeze({

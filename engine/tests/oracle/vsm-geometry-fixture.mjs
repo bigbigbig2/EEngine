@@ -8,7 +8,14 @@ import {
 import { VSM_ATLAS_PAGE_CLEAR_WGSL } from "../../.test-dist/shaders/vsm/vsm_atlas_raster.js";
 import { ShadowMeshletBounds } from "../../.test-dist/render/ShadowMeshletBounds.js";
 import { GPU_FRAME_INSTANCE_STRIDE, GPU_FRAME_INSTANCE_OFFSETS } from "../../.test-dist/gpu/GpuFrameInstanceAbi.js";
-import { RESIDENT_CLUSTER_WORDS } from "../../.test-dist/gpu/ResidentClusterAbi.js";
+import { GPU_INSTANCE_FLAGS } from "../../.test-dist/gpu/GpuInstanceAbi.js";
+import { activeGeometryBankCount } from "../../.test-dist/gpu/GeometryProductBytePool.js";
+import {
+  HOT_CULL_CLUSTER_WORDS,
+  HOT_RASTER_CLUSTER_WORDS,
+  RESIDENT_AOS_STRIDE_8B,
+  packHotRasterCountsFormatFlags
+} from "../../.test-dist/gpu/ResidentClusterAbi.js";
 import { VIEW_GEOMETRY_CONTROL_BYTES } from "../../.test-dist/gpu/ViewGeometryAbi.js";
 import { AppearanceGraphBuilder } from "../../.test-dist/material/AppearanceGraph.js";
 import { compileAppearanceGraph } from "../../.test-dist/material/AppearanceGraphCompiler.js";
@@ -230,25 +237,41 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
       cameraWords.set(identity, 32);
       cameraWords.set([0, 0, 2], 60);
       const camera = make(256, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_SRC, cameraWords);
-      // Geometry ABI V5 positions: integer origin + u16 offsets at step 2^-8;
-      // the independent reference uses the same exactly representable values.
+      // Geometry ABI V5 aligned AoS (Wave 2/4 3-stream ResidentClusterHeap):
+      // Header (8 words): [capacity=2, cullBase=16, coldBase=32]
+      // HotRasterCluster[slot 1] @ word 8..15; HotCullCluster[slot 1] @ word 24..31; ColdClusterMeta[slot 1] @ word 36..39.
       const positionStep = -8;
+      const posScaleBits = new Uint32Array(new Float32Array([2 ** positionStep]).buffer)[0];
       const positions = [
         [-2.13, -1.91, 0.25],
         [5.27, -2.07, 0.25],
         [-2.09, 5.31, 0.25]
       ].map((vertex) => vertex.map((value) => Math.round(value * 2 ** -positionStep) * 2 ** positionStep));
-      const residentWords = new Uint32Array(RESIDENT_CLUSTER_WORDS * 2);
+      const RASTER_SLOT1 = HOT_RASTER_CLUSTER_WORDS; // word 8
+      const CULL_BASE = 2 * HOT_RASTER_CLUSTER_WORDS; // word 16
+      const CULL_SLOT1 = CULL_BASE + HOT_CULL_CLUSTER_WORDS; // word 24
+      const COLD_BASE = CULL_BASE + 2 * HOT_CULL_CLUSTER_WORDS; // word 32
+      const residentWords = new Uint32Array(COLD_BASE + 8);
       residentWords[0] = 2;
-      residentWords.set([0, 0, 120, 6 | (1 << 8), 11], RESIDENT_CLUSTER_WORDS);
+      residentWords[1] = CULL_BASE;
+      residentWords[2] = COLD_BASE;
+      residentWords.set(
+        [0, 12, 24, packHotRasterCountsFormatFlags(6, 1, 11, RESIDENT_AOS_STRIDE_8B, 0, false), 0, 0, 0, posScaleBits],
+        RASTER_SLOT1
+      );
       const residentFloats = new Float32Array(residentWords.buffer);
-      residentFloats.set([-2.13, -2.07, 0.25, 5.27, 5.31, 0.25], RESIDENT_CLUSTER_WORDS + 12);
+      residentFloats.set([-2.13, -2.07, 0.25], CULL_SLOT1);
+      residentWords[CULL_SLOT1 + 3] = 0; // cone sentinel
+      residentFloats.set([5.27, 5.31, 0.25], CULL_SLOT1 + 4);
+      residentWords[CULL_SLOT1 + 7] = 0xffffffff; // leaf refineGroupId
       const resident = make(residentWords.byteLength, storage, residentWords);
-      // V5 block (6 vertices, mask 11): u16 xy @0, oct normal @24, uv0 @48, u16 z @72.
+      // Repacked V5 AoS bank: pos (6*2 = 12 words @0), attr8B [norm, uv0] (6*2 = 12 words @12), tris (u32/tri @24).
       const payloadWords = new Uint32Array(32);
-      const payloadView = new DataView(payloadWords.buffer);
-      payloadWords.set([0, 0x00003c00, 0x3c000000, 0, 0x00003c00, 0x3c000000], 12);
-      const payloadBytes = new Uint8Array(payloadWords.buffer);
+      const uvHalfs = [0, 0x00003c00, 0x3c000000, 0, 0x00003c00, 0x3c000000];
+      for (let v = 0; v < 6; v++) {
+        payloadWords[12 + v * 2] = 0;
+        payloadWords[12 + v * 2 + 1] = uvHalfs[v];
+      }
       const writePositionsV5 = (shiftX) => {
         const grid = Array.from({ length: 6 }, (_, vertex) => positions[vertex % 3].map((value, axis) =>
           Math.round((value + (axis === 0 && vertex >= 3 ? shiftX : 0)) * 2 ** -positionStep)));
@@ -256,17 +279,22 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
         grid.forEach((vertex, index) => {
           const offset = vertex.map((value, axis) => value - origin[axis]);
           check(offset.every((value) => value >= 0 && value <= 0xffff), "V5 fixture offsets exceed u16");
-          payloadView.setUint16(index * 4, offset[0], true);
-          payloadView.setUint16(index * 4 + 2, offset[1], true);
-          payloadView.setUint16(72 + index * 2, offset[2], true);
+          payloadWords[index * 2] = (offset[0] | (offset[1] << 16)) >>> 0;
+          payloadWords[index * 2 + 1] = offset[2] >>> 0;
         });
-        origin.forEach((value, axis) => { residentWords[RESIDENT_CLUSTER_WORDS + 20 + axis] = value >>> 0; });
-        residentWords[RESIDENT_CLUSTER_WORDS + 23] = positionStep >>> 0;
+        origin.forEach((value, axis) => { residentWords[RASTER_SLOT1 + 4 + axis] = value >>> 0; });
+        residentWords[RASTER_SLOT1 + 7] = posScaleBits;
+      };
+      const writeTris = (tris) => {
+        for (let t = 0; t < tris.length; t++) {
+          const [i0, i1, i2] = tris[t];
+          payloadWords[24 + t] = (i0 | (i1 << 8) | (i2 << 16)) >>> 0;
+        }
       };
       writePositionsV5(0);
-      payloadBytes.set([0, 2, 1, 3, 5, 4], 120);
+      writeTris([[0, 2, 1], [3, 5, 4]]);
       const bank = make(payloadWords.byteLength, storage, payloadWords);
-      const banks = [bank, bank, bank, bank];
+      const banks = Array.from({ length: activeGeometryBankCount(device) }, () => bank);
       const frameInstance = new Float32Array(6 * GPU_FRAME_INSTANCE_STRIDE / 4),
         instanceWords = new Uint32Array(frameInstance.buffer);
       const instances = make(frameInstance.byteLength, storage, frameInstance);
@@ -335,20 +363,28 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
       } = {}) => {
         for (let slot = 0; slot < 6; slot++) {
           const base = slot * GPU_FRAME_INSTANCE_STRIDE / 4;
-          instanceWords[base + 1] = slot % 3;
-          instanceWords[base + 2] = 3 | (mask ? 8 : 0) | (mixedBins && slot % 2 ? 16 : 0);
-          frameInstance.set([mirror ? -1 : 1, 0, 0, (mirror ? 1 : 0) + (offpage ? 100 : 0),
-            0, 1, 0, 0, 0, 0, 1, 0], base + 16);
-          frameInstance.set([1, 0, 0, mirror ? -1 : 1], base + GPU_FRAME_INSTANCE_OFFSETS.normalX / 4);
-          frameInstance.set([0, 1, 0], base + GPU_FRAME_INSTANCE_OFFSETS.normalY / 4);
-          frameInstance.set([0, 0, 1, 0], base + GPU_FRAME_INSTANCE_OFFSETS.normalZ / 4);
+          frameInstance.set([
+            mirror ? -1 : 1, 0, 0, (mirror ? 1 : 0) + (offpage ? 100 : 0),
+            0, 1, 0, 0,
+            0, 0, 1, 0
+          ], base);
+          instanceWords[base + GPU_FRAME_INSTANCE_OFFSETS.materialAndBin / 4] = slot % 3;
+          instanceWords[base + GPU_FRAME_INSTANCE_OFFSETS.flags / 4] =
+            3 |
+            (mask ? GPU_INSTANCE_FLAGS.AlphaTested : 0) |
+            (mixedBins && slot % 2 ? GPU_INSTANCE_FLAGS.DoubleSided : 0) |
+            (mirror ? GPU_INSTANCE_FLAGS.MirrorHandedness : 0);
           instanceWords[base + GPU_FRAME_INSTANCE_OFFSETS.generation / 4] = 7;
+          frameInstance[base + GPU_FRAME_INSTANCE_OFFSETS.conservativeScale / 4] = 1;
         }
         for (let index = 0; index < sourceCount; index++) {
           const slot = mixedBins ? index % 6 : gradient ? 2 : mask ? 1 : 0;
           if (mixedBins) {
-            const at = slot * GPU_FRAME_INSTANCE_STRIDE / 4 + 2;
-            instanceWords[at] = 3 | (index % 2 ? 16 : 0);
+            const at = slot * GPU_FRAME_INSTANCE_STRIDE / 4 + GPU_FRAME_INSTANCE_OFFSETS.flags / 4;
+            instanceWords[at] =
+              3 |
+              (index % 2 ? GPU_INSTANCE_FLAGS.DoubleSided : 0) |
+              (mirror ? GPU_INSTANCE_FLAGS.MirrorHandedness : 0);
           }
           workWords.set([slot, 1], VIEW_GEOMETRY_CONTROL_BYTES / 4 + index * 2);
         }
@@ -357,10 +393,11 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
         device.queue.writeBuffer(allocation, 0, allocWords);
         // Light view is identity (+Z = travel = -sunDir), so sun-facing CCW
         // triangles have normal -Z ([0, 2, 1]) while +Z ([0, 1, 2]) is backfacing.
-        payloadBytes.set(backface ? [0, 1, 2, 3, 4, 5] : [0, 2, 1, 3, 5, 4], 120);
+        writeTris(backface ? [[0, 1, 2], [3, 4, 5]] : [[0, 2, 1], [3, 5, 4]]);
         writePositionsV5(disjoint ? 100 : 0);
-        residentWords[RESIDENT_CLUSTER_WORDS + 3] = 6 | (triangles << 8);
-        residentFloats[RESIDENT_CLUSTER_WORDS + 15] = disjoint ? 105.27 : 5.27;
+        residentWords[RASTER_SLOT1 + 3] = packHotRasterCountsFormatFlags(6, triangles, 11, RESIDENT_AOS_STRIDE_8B, 0, false);
+        residentFloats.set([-2.13, -2.07, 0.25], CULL_SLOT1);
+        residentFloats.set([disjoint ? 105.27 : 5.27, 5.31, 0.25], CULL_SLOT1 + 4);
         device.queue.writeBuffer(resident, 0, residentWords);
         device.queue.writeBuffer(work, 0, workWords);
         device.queue.writeBuffer(bank, 0, payloadWords);
@@ -653,20 +690,16 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
             const grid = swVerts.map((v) => v.map((val) => Math.round(val * 2 ** -positionStep)));
             const origin = [0, 1, 2].map((axis) => Math.min(...grid.map((v) => v[axis])));
             grid.forEach((v, idx) => {
-              payloadView.setUint16(idx * 4, v[0] - origin[0], true);
-              payloadView.setUint16(idx * 4 + 2, v[1] - origin[1], true);
-              payloadView.setUint16(72 + idx * 2, v[2] - origin[2], true);
+              payloadWords[idx * 2] = ((v[0] - origin[0]) | ((v[1] - origin[1]) << 16)) >>> 0;
+              payloadWords[idx * 2 + 1] = (v[2] - origin[2]) >>> 0;
             });
-            origin.forEach((val, axis) => { residentWords[RESIDENT_CLUSTER_WORDS + 20 + axis] = val >>> 0; });
-            residentWords[RESIDENT_CLUSTER_WORDS + 23] = positionStep >>> 0;
-            residentWords[RESIDENT_CLUSTER_WORDS + 2] = 96;
-            residentWords[RESIDENT_CLUSTER_WORDS + 3] = 6 | (3 << 8);
-            residentFloats.set([0.125, 0.125, 0.1, 0.375, 0.375, 0.4], RESIDENT_CLUSTER_WORDS + 12);
-            const triBytes = [];
-            for (const [i0, i1, i2] of swTris) {
-              triBytes.push(i0, flipWinding ? i2 : i1, flipWinding ? i1 : i2);
-            }
-            payloadBytes.set(triBytes, 96);
+            origin.forEach((val, axis) => { residentWords[RASTER_SLOT1 + 4 + axis] = val >>> 0; });
+            residentWords[RASTER_SLOT1 + 7] = posScaleBits;
+            residentWords[RASTER_SLOT1 + 2] = 24;
+            residentWords[RASTER_SLOT1 + 3] = packHotRasterCountsFormatFlags(6, 3, 11, RESIDENT_AOS_STRIDE_8B, 0, false);
+            residentFloats.set([0.125, 0.125, 0.1], CULL_SLOT1);
+            residentFloats.set([0.375, 0.375, 0.4], CULL_SLOT1 + 4);
+            writeTris(swTris.map(([i0, i1, i2]) => [i0, flipWinding ? i2 : i1, flipWinding ? i1 : i2]));
           };
           const evalSwCpu = (x, y, mirror, backface, doubleSided) => {
             let best = 0;
@@ -713,13 +746,14 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
           const runSwCase = async ({ mirror = false, backface = false, doubleSided = false, fusedClear = true }) => {
             writeSwCluster(backface);
             const base = 0;
-            instanceWords[base + 1] = 0; // opaque raster_class 0
-            instanceWords[base + 2] = 3 | (doubleSided ? 16 : 0);
-            frameInstance.set([mirror ? -1 : 1, 0, 0, mirror ? 1 : 0, 0, 1, 0, 0, 0, 0, 1, 0], base + 16);
-            frameInstance.set([1, 0, 0, mirror ? -1 : 1], base + GPU_FRAME_INSTANCE_OFFSETS.normalX / 4);
-            frameInstance.set([0, 1, 0], base + GPU_FRAME_INSTANCE_OFFSETS.normalY / 4);
-            frameInstance.set([0, 0, 1, 0], base + GPU_FRAME_INSTANCE_OFFSETS.normalZ / 4);
+            frameInstance.set([mirror ? -1 : 1, 0, 0, mirror ? 1 : 0, 0, 1, 0, 0, 0, 0, 1, 0], base);
+            instanceWords[base + GPU_FRAME_INSTANCE_OFFSETS.materialAndBin / 4] = 0; // opaque raster_class 0
+            instanceWords[base + GPU_FRAME_INSTANCE_OFFSETS.flags / 4] =
+              3 |
+              (doubleSided ? GPU_INSTANCE_FLAGS.DoubleSided : 0) |
+              (mirror ? GPU_INSTANCE_FLAGS.MirrorHandedness : 0);
             instanceWords[base + GPU_FRAME_INSTANCE_OFFSETS.generation / 4] = 7;
+            frameInstance[base + GPU_FRAME_INSTANCE_OFFSETS.conservativeScale / 4] = 1;
             workWords.set([1, 0, 7], 0);
             workWords.set([0, 1], VIEW_GEOMETRY_CONTROL_BYTES / 4);
             allocWords[0] = allocWords[1] = 2;

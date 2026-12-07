@@ -656,10 +656,10 @@ export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
   ...[
     [245, "Geometry/frozen instances"], [246, "Geometry/batch control"],
     [247, "Geometry/first traversal"], [248, "Geometry/HZB recovery traversal"],
-    [249, "Geometry/packet arguments"], [250, "Geometry/packet bin counts"],
-    [251, "Geometry/packet prefix"], [252, "Geometry/resident index output"],
+    [249, "Geometry/SW+HW cluster routing"], [250, "Geometry/packet bin counts"],
+    [251, "Geometry/SW micro-tri raster"], [252, "Geometry/SW micro-tri merge"],
     [253, "HZB/conditional final arguments"], [254, "Geometry/packet completion"],
-    [255, "Geometry/indexed raster"]
+    [255, "Geometry/HW instanced raster"]
   ].map(([id, name]) => ({ id: id as number, name: name as string,
     owner: "ViewGeometryExecution", domain: "gpu" as const, role: "production" as const })),
   { id: 227, owner: "Command", name: "Complete command GPU span", domain: "gpu", role: "instrumentation" },

@@ -1529,8 +1529,7 @@ export class VirtualGeometryResidency {
     if (!prepared.draw) throw new Error("Geometry replacement requires prepared descriptors");
     return {
       bytes: prepared.draw.repackedBytes.byteLength,
-      descriptors: prepared.draw.rasterRows.length / HOT_RASTER_CLUSTER_WORDS,
-      topologyWords: this.device.features.has("primitive-index" as GPUFeatureName) ? 0 : prepared.draw.topology.length
+      descriptors: prepared.draw.rasterRows.length / HOT_RASTER_CLUSTER_WORDS
     };
   }
 
@@ -1631,11 +1630,8 @@ export class VirtualGeometryResidency {
   }
   async preparePageForUpload(page: GeometryPageProductV1): Promise<void> {
     const prepared = this.#prepareResidentPage(page);
-    const provoking = !this.device.features.has("primitive-index" as GPUFeatureName);
-    // A draw page without provoking aliases is complete only on primitive-index
-    // devices; the provoking variant serves both.
-    if (prepared.draw && (prepared.draw.provoking || !provoking)) return;
-    const draw = await prepareResidentDrawPage(this.#descriptor, page.pageId, page.bytes, provoking);
+    if (prepared.draw) return;
+    const draw = await prepareResidentDrawPage(this.#descriptor, page.pageId, page.bytes);
     if (this.#destroyed || page.revision !== this.#descriptor.revision) {
       throw new Error("Resident draw preparation completed for an obsolete owner");
     }

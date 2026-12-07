@@ -266,8 +266,8 @@ export async function runM3VirtualGeometryCullingGpu() {
         const controlRead = makeBuffer(VIEW_GEOMETRY_CONTROL_BYTES, GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ);
 
         const origEncodeSurface = surface.encode.bind(surface);
-        surface.encode = (encoder) => {
-          origEncodeSurface(encoder);
+        const origEncodeGBuffer = surface.encodeGBuffer.bind(surface);
+        const captureAfterSurface = (encoder) => {
           if (capturedReads) return;
           const rp = encoder.beginRenderPass({
             colorAttachments: [{ view: refTex.createView(), loadOp: "clear", storeOp: "store" }],
@@ -317,6 +317,14 @@ export async function runM3VirtualGeometryCullingGpu() {
           encoder.copyBufferToBuffer(execution.refs, 0, controlRead, 0, VIEW_GEOMETRY_CONTROL_BYTES);
           capturedReads = { keyRead, depthRead, refRead, controlRead };
         };
+        surface.encode = (encoder) => {
+          origEncodeSurface(encoder);
+          captureAfterSurface(encoder);
+        };
+        surface.encodeGBuffer = (encoder) => {
+          origEncodeGBuffer(encoder);
+          captureAfterSurface(encoder);
+        };
 
         device.createCommandEncoder = (...encArgs) => {
           const enc = origCreateEncoder(...encArgs);
@@ -334,6 +342,7 @@ export async function runM3VirtualGeometryCullingGpu() {
         } finally {
           device.createCommandEncoder = origCreateEncoder;
           surface.encode = origEncodeSurface;
+          surface.encodeGBuffer = origEncodeGBuffer;
           execution.begin = origBegin;
         }
         assert.ok(capturedReads, "frame must capture visibility/depth/control buffers");
@@ -387,17 +396,14 @@ export async function runM3VirtualGeometryCullingGpu() {
       assert.ok(maxDepthDiff < 2e-5, `depth matches source raster within f32 precision (${maxDepthDiff})`);
       assert.equal(keyMismatches, 0, `cone culling preserves 100% identical VisibilityKey & depth at ${width}x${height}`);
 
-      // 2. Verify cluster cone culling AND compute LDS micro-culling actually culled geometry!
+      // 2. Verify cluster cone culling actually culled geometry and Wave 4 retired packet emission!
       assert.equal(withCone.control.status, 0);
       assert.equal(withCone.control.transformedVertices, 0);
       assert.equal(withCone.control.emittedVertices, 0);
       assert.ok(
-        withCone.control.selectedClusters < withoutCone.control.selectedClusters,
+        withCone.control.selectedClusters > 0 &&
+          withCone.control.selectedClusters < withoutCone.control.selectedClusters,
         `cluster cone culling must reduce selectedClusters (${withCone.control.selectedClusters} < ${withoutCone.control.selectedClusters})`
-      );
-      assert.ok(
-        withCone.control.culledTriangles > 0,
-        `compute LDS triangle micro-culling must cull backfacing/offscreen/subpixel triangles (${withCone.control.culledTriangles})`
       );
 
       // 3. Verify M3 multi-domain execution convergence invariants!

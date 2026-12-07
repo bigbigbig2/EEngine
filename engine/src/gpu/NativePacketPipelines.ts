@@ -17,11 +17,19 @@ import {
   nativeWindVelocityShader,
   type NativePacketVisibilityShader
 } from "../shaders/native/native_packet_visibility.js";
+import { detectWebGpuGeometryCapabilities } from "../shaders/subgroup_primitives.js";
+
+function packetPipelineLayout(shader: NativePacketVisibilityShader) {
+  return {
+    bindGroupLayouts: shader.groups.map((entries) => ({ entries })),
+    ...(shader.immediateSize !== undefined ? { immediateSize: shader.immediateSize } : {})
+  };
+}
 
 export function nativePacketPipelineDescriptor(shader: NativePacketVisibilityShader, cullMode: GPUCullMode) {
   const module = { code: shader.source };
   return {
-    layout: { bindGroupLayouts: shader.groups.map((entries) => ({ entries })) },
+    layout: packetPipelineLayout(shader),
     vertex: { module, entryPoint: shader.vertexEntryPoint },
     fragment: {
       module,
@@ -50,7 +58,7 @@ export function nativePacketDepthIdPipelineDescriptor(
 ) {
   const module = { code: shader.source };
   return {
-    layout: { bindGroupLayouts: shader.groups.map((entries) => ({ entries })) },
+    layout: packetPipelineLayout(shader),
     vertex: { module, entryPoint: shader.vertexEntryPoint },
     fragment: {
       module,
@@ -80,7 +88,7 @@ export function nativePacketMrtPipelineDescriptor(
 ) {
   const module = { code: shader.source };
   return {
-    layout: { bindGroupLayouts: shader.groups.map((entries) => ({ entries })) },
+    layout: packetPipelineLayout(shader),
     vertex: { module, entryPoint: shader.vertexEntryPoint },
     fragment: {
       module,
@@ -118,7 +126,7 @@ export function nativeWindVelocityPipelineDescriptor(
 ) {
   const module = { code: shader.source };
   return {
-    layout: { bindGroupLayouts: shader.groups.map((entries) => ({ entries })) },
+    layout: packetPipelineLayout(shader),
     vertex: { module, entryPoint: shader.vertexEntryPoint },
     fragment: {
       module,
@@ -144,11 +152,13 @@ export async function prepareNativePacketPipelines(
   banks = activeGeometryBankCount(graphics.device)
 ): Promise<void> {
   const jobs: Promise<unknown>[] = [];
-  const provoking = !graphics.device.features.has("primitive-index" as GPUFeatureName);
+  const rasterCaps = detectWebGpuGeometryCapabilities(graphics.device);
+  const mrtRasterCaps = { ...rasterCaps, indexedMrt: true };
   if (graphics.foliage.sampling === "fast" && publication.rasterClasses.some((route) => route.hashed)) {
     await graphics.foliageNoise.prepare();
   }
-  let windSides = 0;
+  let windVisSides = 0;
+  let windMrtSides = 0;
   const mrtDepthRasterSides = new Map<number, number>();
   for (const mrtClass of publication.mrtClasses) {
     mrtDepthRasterSides.set(
@@ -156,9 +166,9 @@ export async function prepareNativePacketPipelines(
       (mrtDepthRasterSides.get(mrtClass.rasterClass) ?? 0) | mrtClass.sides
     );
     if (mrtClass.wind) {
-      windSides |= mrtClass.sides;
+      windMrtSides |= mrtClass.sides;
     }
-    const mrtShader = nativePacketMrtShader(mrtClass, banks, provoking);
+    const mrtShader = nativePacketMrtShader(mrtClass, banks, mrtRasterCaps);
     for (const side of [0, 1] as const) {
       if ((mrtClass.sides & (1 << side)) === 0) continue;
       jobs.push(
@@ -171,13 +181,13 @@ export async function prepareNativePacketPipelines(
   for (let rasterIndex = 0; rasterIndex < publication.rasterClasses.length; rasterIndex++) {
     const route = publication.rasterClasses[rasterIndex]!;
     if (route.wind) {
-      windSides |= route.sides;
+      windVisSides |= route.sides;
     }
     const shader = nativePacketVisibilityShader(
       route.program,
       route.layoutEntries,
       banks,
-      provoking,
+      rasterCaps,
       undefined,
       route.hashed,
       graphics.foliage.sampling,
@@ -198,7 +208,7 @@ export async function prepareNativePacketPipelines(
         route.program,
         route.layoutEntries,
         banks,
-        provoking,
+        mrtRasterCaps,
         undefined,
         false,
         graphics.foliage.sampling,
@@ -216,13 +226,24 @@ export async function prepareNativePacketPipelines(
       }
     }
   }
-  if (windSides !== 0) {
-    const windShader = nativeWindVelocityShader(banks, provoking);
+  if (windVisSides !== 0) {
+    const windShader = nativeWindVelocityShader(banks, rasterCaps);
     for (const side of [0, 1] as const) {
-      if ((windSides & (1 << side)) === 0) continue;
+      if ((windVisSides & (1 << side)) === 0) continue;
       jobs.push(
         graphics.render_pipelines.prepare(
           nativeWindVelocityPipelineDescriptor(windShader, side ? "none" : "back")
+        )
+      );
+    }
+  }
+  if (windMrtSides !== 0) {
+    const windMrtShader = nativeWindVelocityShader(banks, mrtRasterCaps);
+    for (const side of [0, 1] as const) {
+      if ((windMrtSides & (1 << side)) === 0) continue;
+      jobs.push(
+        graphics.render_pipelines.prepare(
+          nativeWindVelocityPipelineDescriptor(windMrtShader, side ? "none" : "back")
         )
       );
     }

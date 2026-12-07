@@ -2,7 +2,11 @@ import { nativeCoverageEvaluationWgsl } from "./native_coverage.js";
 import type { NativeMaterialProgram } from "./native_material.js";
 import { GPU_INSTANCE_FLAGS, GPU_INSTANCE_RECORD_WGSL } from "../../gpu/GpuInstanceAbi.js";
 import { GPU_FRAME_INSTANCE_WGSL } from "../../gpu/GpuFrameInstanceAbi.js";
-import { VIEW_GEOMETRY_WGSL } from "../../gpu/ViewGeometryAbi.js";
+import {
+  VIEW_GEOMETRY_BIN_HEADER_WORDS,
+  VIEW_GEOMETRY_BIN_WORDS,
+  VIEW_GEOMETRY_WGSL
+} from "../../gpu/ViewGeometryAbi.js";
 import { RESIDENT_GEOMETRY_WGSL, residentGeometryBanks } from "../resident_geometry.js";
 import {
   NATIVE_RASTER_DIRECTORY_WGSL,
@@ -47,17 +51,25 @@ export interface NativePacketForwardFragment {
   readonly voidOutput?: boolean;
   readonly needsWorldPosition?: boolean;
 }
+export interface NativePacketRasterCapabilities {
+  readonly primitiveIndex?: boolean;
+  readonly indirectFirstInstance?: boolean;
+  readonly immediateData?: boolean;
+  /** Compact HW-MRT-only culled u32 index stream (`(hw_idx << 7) | local_v`) for GPU vertex-cache reuse. */
+  readonly indexedMrt?: boolean;
+}
 export interface NativePacketVisibilityShader {
   readonly source: string;
   readonly groups: readonly (readonly GPUBindGroupLayoutEntry[])[];
   readonly vertexEntryPoint: "native_visibility_vertex";
   readonly fragmentEntryPoint: "native_visibility_fragment";
+  readonly immediateSize?: number;
 }
 export function nativePacketVisibilityShader(
   program: NativeMaterialProgram | null,
   materialLayout: readonly GPUBindGroupLayoutEntry[],
   banks: number,
-  provoking: boolean,
+  capabilities: NativePacketRasterCapabilities = {},
   forward?: NativePacketForwardFragment,
   hashed = false,
   foliageSampling: FoliageSettings["sampling"] = "stratified",
@@ -69,7 +81,11 @@ export function nativePacketVisibilityShader(
 ): NativePacketVisibilityShader {
   const windEnabled = wind && vertexSpace === "instance" && forward === undefined;
   const needsColdInstances = windEnabled || hashed;
-  const needsPrimitive = !forward;
+  const indexedMrt = outputMode === "depth-id" && (capabilities.indexedMrt ?? false);
+  const needsPrimitive = !forward && !indexedMrt;
+  const usePrimitiveIndex = needsPrimitive && (capabilities.primitiveIndex ?? false);
+  const useFirstInstance = indexedMrt || (capabilities.indirectFirstInstance ?? true);
+  const useImmediateRoute = !useFirstInstance && (capabilities.immediateData ?? false) && !forward;
   if (program === null && materialLayout.length !== 0) {
     throw new RangeError("OPAQUE visibility cannot bind material textures");
   }
@@ -182,8 +198,7 @@ export function nativePacketVisibilityShader(
       .filter((line) => line.length > 0)
       .join("\n") ?? "";
   const source = /* wgsl */ `
-${provoking || !needsPrimitive ? "" : "enable primitive_index;"}
-${GPU_INSTANCE_RECORD_WGSL}
+${usePrimitiveIndex ? "enable primitive_index;\n" : ""}${useImmediateRoute ? "requires immediate_address_space;\n" : ""}${GPU_INSTANCE_RECORD_WGSL}
 ${GPU_FRAME_INSTANCE_WGSL}
 ${VIEW_GEOMETRY_WGSL}
 ${NATIVE_RASTER_DIRECTORY_WGSL}
@@ -193,17 +208,14 @@ struct NativeVisibilityView {
   clip_from_world: mat4x4f,
   view_matrix: mat4x4f,
   camera_position: vec4f,
-  // index/original primitive offsets, committed coverage phase, temporal enabled
+  // reserved, reserved, committed coverage phase, temporal enabled
   payload: vec4u,
 }
-@group(0) @binding(0) var<storage, read> packet: array<u32>;
-@group(0) @binding(1) var<storage, read> refs: ViewClusterQueueRead;
+@group(0) @binding(0) var<storage, read> hw_clusters: array<ViewClusterRef>;
 @group(0) @binding(2) var<storage, read> resident_heap: array<u32>;
 @group(0) @binding(3) var<storage, read> frame_instances: array<EEngineFrameInstanceRecord>;
 @group(0) @binding(4) var<uniform> view: NativeVisibilityView;
-@group(0) @binding(5) var<uniform> route: vec4u;
-@group(0) @binding(6) var<storage, read> packet_control: array<u32>;
-${hashed && foliageSampling === "fast" ? "@group(1) @binding(0) var foliage_noise: texture_2d_array<f32>;" : ""}
+${useFirstInstance ? "" : useImmediateRoute ? "var<immediate> route: vec4u;\n" : "@group(0) @binding(5) var<uniform> route: vec4u;\n"}${useFirstInstance ? "" : "@group(0) @binding(6) var<storage, read> hw_bin_control: array<u32>;\n"}${hashed && foliageSampling === "fast" ? "@group(1) @binding(0) var foliage_noise: texture_2d_array<f32>;" : ""}
 ${windEnabled ? foliageWindConsumerWgsl(1, 1, 2, 3) : ""}
 ${needsColdInstances ? "@group(1) @binding(4) var<storage, read> source_instances: array<EEngineInstanceRecord>;" : ""}
 @group(2) @binding(${forward ? 5 : 1}) var<storage, read> native_directory: array<NativeRasterDirectoryEntry>;
@@ -227,7 +239,7 @@ fn surface_source_vertex_color(vertex: u32) -> vec4f { return resident_color(ras
 struct NativeVisibilityVertex {
   @invariant @builtin(position) position: vec4f,
   @location(0) @interpolate(flat, first) identity: vec2u,
-  @location(1) @interpolate(flat, first) primitive: u32,
+  ${needsPrimitive && !usePrimitiveIndex ? "@location(1) @interpolate(flat, first) primitive: u32," : ""}
   ${program === null ? "" : "@location(2) @interpolate(flat, first) material: u32,"}
   ${fields.join("\n")}
 }
@@ -240,13 +252,34 @@ ${
 }`
 }
 @vertex
-fn native_visibility_vertex(@builtin(vertex_index) vertex: u32) -> NativeVisibilityVertex {
+fn native_visibility_vertex(
+  @builtin(vertex_index) vertex_index: u32${indexedMrt ? "" : ",\n  @builtin(instance_index) instance_index: u32"}
+) -> NativeVisibilityVertex {
   var output: NativeVisibilityVertex;
-  let alias_index = vertex & 255u;
-  let cluster_ref = refs.refs[vertex >> 8u];
-  let instance = frame_instances[cluster_ref.instance_slot];
+  ${
+    indexedMrt
+      ? `let cluster_idx = vertex_index >> 7u;
+  let local_vertex = vertex_index & 127u;
+  let cluster_ref = hw_clusters[cluster_idx];
   raster_cluster = hot_raster_cluster_read(&resident_heap, cluster_ref.descriptor_slot);
-  let local_vertex = ${provoking ? "resident_heap[cold_cluster_meta_read(&resident_heap, cluster_ref.descriptor_slot).topology + 2u + alias_index]" : "alias_index"};
+  let instance = frame_instances[cluster_ref.instance_slot];`
+      : `let cluster_idx = ${useFirstInstance ? "instance_index" : `hw_bin_control[${VIEW_GEOMETRY_BIN_HEADER_WORDS}u + route.y * ${VIEW_GEOMETRY_BIN_WORDS}u + 1u] + instance_index`};
+  let cluster_ref = hw_clusters[cluster_idx];
+  let tri_idx = vertex_index / 3u;
+  let counts_word = resident_heap[cluster_ref.descriptor_slot * HOT_RASTER_CLUSTER_WORDS + 3u];
+  if (tri_idx >= ((counts_word >> 8u) & 255u)) {
+    output.position = vec4f(bitcast<f32>(0x7fc00000u | (vertex_index & 0u)));
+    return output;
+  }
+  raster_cluster = hot_raster_cluster_read(&resident_heap, cluster_ref.descriptor_slot);
+  let instance = frame_instances[cluster_ref.instance_slot];
+  var tri = resident_triangle(raster_cluster, tri_idx);
+  if (hot_instance_mirrored(instance.flags)) {
+    tri = tri.xzy;
+  }
+  let corner = vertex_index - tri_idx * 3u;
+  let local_vertex = select(select(tri.z, tri.y, corner == 1u), tri.x, corner == 0u);`
+  }
   let local_position = resident_position(raster_cluster, local_vertex);
   ${
     windEnabled
@@ -273,7 +306,7 @@ fn native_visibility_vertex(@builtin(vertex_index) vertex: u32) -> NativeVisibil
   output.position = view.clip_from_world * vec4f(world_pos_xyz, 1.0);`
   }
   output.identity = vec2u(cluster_ref.instance_slot, cluster_ref.descriptor_slot);
-  output.primitive = alias_index;
+  ${needsPrimitive && !usePrimitiveIndex ? "output.primitive = tri_idx;" : ""}
   ${
     program === null
       ? ""
@@ -300,7 +333,7 @@ ${
     : ""
 }
 @fragment
-fn native_visibility_fragment(fragment: NativeVisibilityVertex${provoking || !needsPrimitive ? "" : ", @builtin(primitive_index) primitive_index: u32"})${forward?.voidOutput ? "" : ` -> ${forward ? "NativeOitOutput" : "NativeVisibilityOutput"}`} {
+fn native_visibility_fragment(fragment: NativeVisibilityVertex${usePrimitiveIndex ? ", @builtin(primitive_index) primitive_index: u32" : ""})${forward?.voidOutput ? "" : ` -> ${forward ? "NativeOitOutput" : "NativeVisibilityOutput"}`} {
   ${program === null ? "" : "let entry = native_directory[fragment.material];"}
   ${
     needsNormal
@@ -357,7 +390,7 @@ fn native_visibility_fragment(fragment: NativeVisibilityVertex${provoking || !ne
     ${foliageSampling === "fast" ? `if view.payload.w != 0u {
       // Separate overlapping surfaces, including leaves in the same instance.
       // This is a sampling phase, never a truncated visibility identity.
-      let primitive = ${provoking ? "fragment.primitive" : "packet[view.payload.y + packet_control[16u + route.y * 12u + 3u] + primitive_index]"};
+      let primitive = ${usePrimitiveIndex ? "primitive_index" : "fragment.primitive"};
       threshold = foliage_fast_threshold(vec2u(fragment.position.xy), fragment.hash_seed,
         fragment.identity.y, primitive, view.payload.z);
     } else {
@@ -377,7 +410,13 @@ fn native_visibility_fragment(fragment: NativeVisibilityVertex${provoking || !ne
   ${
     forward
       ? forward.body
-      : `let primitive = ${provoking ? "fragment.primitive" : "packet[view.payload.y + packet_control[16u + route.y * 12u + 3u] + primitive_index]"};
+      : indexedMrt
+        ? `let vis_key = view_geometry_key_encode(fragment.identity.x, fragment.identity.y, 0u);
+  return NativeVisibilityOutput(
+    vec2u(vis_key.x, vis_key.y | VIEW_GEOMETRY_KEY_MRT_BIT),
+    fragment.identity.x + 1u
+  );`
+        : `let primitive = ${usePrimitiveIndex ? "primitive_index" : "fragment.primitive"};
   let vis_key = view_geometry_key_encode(fragment.identity.x, fragment.identity.y, primitive);
   return NativeVisibilityOutput(
     ${outputMode === "depth-id" ? "vec2u(vis_key.x, vis_key.y | VIEW_GEOMETRY_KEY_MRT_BIT)" : "vis_key"},
@@ -397,13 +436,12 @@ fn native_visibility_fragment(fragment: NativeVisibilityVertex${provoking || !ne
     buffer: { type: "uniform", minBindingSize: size }
   });
   const geometry: GPUBindGroupLayoutEntry[] = [
-    read(0, provoking || !needsPrimitive ? 1 : 3),
-    read(1, 1),
+    read(0, 1),
     read(2, 1),
     read(3, forward ? 3 : 1),
     uniform(4, 3, 160),
-    uniform(5, 3, 16),
-    read(6, provoking || !needsPrimitive ? 1 : 3)
+    ...(!useFirstInstance && !useImmediateRoute ? [uniform(5, 1, 16)] : []),
+    ...(!useFirstInstance ? [read(6, 1)] : [])
   ];
   for (let bank = 0; bank < banks; bank++) geometry.push(read(7 + bank, 1));
   geometry.push(...(forward?.geometryLayout ?? []));
@@ -428,7 +466,8 @@ fn native_visibility_fragment(fragment: NativeVisibilityVertex${provoking || !ne
     source,
     groups: Object.freeze(groups),
     vertexEntryPoint: "native_visibility_vertex",
-    fragmentEntryPoint: "native_visibility_fragment"
+    fragmentEntryPoint: "native_visibility_fragment",
+    ...(useImmediateRoute ? { immediateSize: 16 } : {})
   });
 }
 
@@ -439,10 +478,13 @@ fn native_visibility_fragment(fragment: NativeVisibilityVertex${provoking || !ne
  */
 export function nativeWindVelocityShader(
   banks: number,
-  provoking: boolean
+  capabilities: NativePacketRasterCapabilities = {}
 ): NativePacketVisibilityShader {
+  const indexedMrt = capabilities.indexedMrt ?? false;
+  const useFirstInstance = indexedMrt || (capabilities.indirectFirstInstance ?? true);
+  const useImmediateRoute = !useFirstInstance && (capabilities.immediateData ?? false);
   const source = /* wgsl */ `
-${GPU_INSTANCE_RECORD_WGSL}
+${useImmediateRoute ? "requires immediate_address_space;\n" : ""}${GPU_INSTANCE_RECORD_WGSL}
 ${GPU_FRAME_INSTANCE_WGSL}
 ${VIEW_GEOMETRY_WGSL}
 ${residentGeometryBanks(0, 7, banks)}
@@ -458,14 +500,11 @@ struct NativeVisibilityView {
   payload: vec4u,
 }
 
-@group(0) @binding(0) var<storage, read> packet: array<u32>;
-@group(0) @binding(1) var<storage, read> refs: ViewClusterQueueRead;
+@group(0) @binding(0) var<storage, read> hw_clusters: array<ViewClusterRef>;
 @group(0) @binding(2) var<storage, read> resident_heap: array<u32>;
 @group(0) @binding(3) var<storage, read> frame_instances: array<EEngineFrameInstanceRecord>;
 @group(0) @binding(4) var<uniform> view: NativeVisibilityView;
-@group(0) @binding(5) var<uniform> route: vec4u;
-@group(0) @binding(6) var<storage, read> packet_control: array<u32>;
-${foliageWindConsumerWgsl(1, 1, 2, 3)}
+${useFirstInstance ? "" : useImmediateRoute ? "var<immediate> route: vec4u;\n" : "@group(0) @binding(5) var<uniform> route: vec4u;\n"}${useFirstInstance ? "" : "@group(0) @binding(6) var<storage, read> hw_bin_control: array<u32>;\n"}${foliageWindConsumerWgsl(1, 1, 2, 3)}
 @group(1) @binding(4) var<storage, read> source_instances: array<EEngineInstanceRecord>;
 @group(1) @binding(5) var<uniform> temporal_view: NativeTemporalSeedView;
 
@@ -478,13 +517,34 @@ struct NativeWindVelocityVertex {
 }
 
 @vertex
-fn native_visibility_vertex(@builtin(vertex_index) vertex: u32) -> NativeWindVelocityVertex {
+fn native_visibility_vertex(
+  @builtin(vertex_index) vertex_index: u32${indexedMrt ? "" : ",\n  @builtin(instance_index) instance_index: u32"}
+) -> NativeWindVelocityVertex {
   var output: NativeWindVelocityVertex;
-  let alias_index = vertex & 255u;
-  let cluster_ref = refs.refs[vertex >> 8u];
-  let instance = frame_instances[cluster_ref.instance_slot];
+  ${
+    indexedMrt
+      ? `let cluster_idx = vertex_index >> 7u;
+  let local_vertex = vertex_index & 127u;
+  let cluster_ref = hw_clusters[cluster_idx];
   raster_cluster = hot_raster_cluster_read(&resident_heap, cluster_ref.descriptor_slot);
-  let local_vertex = ${provoking ? "resident_heap[cold_cluster_meta_read(&resident_heap, cluster_ref.descriptor_slot).topology + 2u + alias_index]" : "alias_index"};
+  let instance = frame_instances[cluster_ref.instance_slot];`
+      : `let cluster_idx = ${useFirstInstance ? "instance_index" : `hw_bin_control[${VIEW_GEOMETRY_BIN_HEADER_WORDS}u + route.y * ${VIEW_GEOMETRY_BIN_WORDS}u + 1u] + instance_index`};
+  let cluster_ref = hw_clusters[cluster_idx];
+  let tri_idx = vertex_index / 3u;
+  let counts_word = resident_heap[cluster_ref.descriptor_slot * HOT_RASTER_CLUSTER_WORDS + 3u];
+  if (tri_idx >= ((counts_word >> 8u) & 255u)) {
+    output.position = vec4f(bitcast<f32>(0x7fc00000u | (vertex_index & 0u)));
+    return output;
+  }
+  raster_cluster = hot_raster_cluster_read(&resident_heap, cluster_ref.descriptor_slot);
+  let instance = frame_instances[cluster_ref.instance_slot];
+  var tri = resident_triangle(raster_cluster, tri_idx);
+  if (hot_instance_mirrored(instance.flags)) {
+    tri = tri.xzy;
+  }
+  let corner = vertex_index - tri_idx * 3u;
+  let local_vertex = select(select(tri.z, tri.y, corner == 1u), tri.x, corner == 0u);`
+  }
   let local_position = resident_position(raster_cluster, local_vertex);
   let rest_world = hot_instance_world_position(instance, local_position);
   let cold_inst = source_instances[cluster_ref.instance_slot];
@@ -579,13 +639,12 @@ fn native_visibility_fragment(fragment: NativeWindVelocityVertex) -> @location(0
     buffer: { type: "uniform", minBindingSize: size }
   });
   const group0: GPUBindGroupLayoutEntry[] = [
-    read(0, provoking ? 1 : 3),
-    read(1, 1),
+    read(0, 1),
     read(2, 1),
     read(3, 1),
     uniform(4, 3, 160),
-    uniform(5, 3, 16),
-    read(6, provoking ? 1 : 3)
+    ...(!useFirstInstance && !useImmediateRoute ? [uniform(5, 1, 16)] : []),
+    ...(!useFirstInstance ? [read(6, 1)] : [])
   ];
   for (let bank = 0; bank < banks; bank++) group0.push(read(7 + bank, 1));
   const group1: GPUBindGroupLayoutEntry[] = [
@@ -597,7 +656,8 @@ fn native_visibility_fragment(fragment: NativeWindVelocityVertex) -> @location(0
     source,
     groups: Object.freeze([group0, group1]),
     vertexEntryPoint: "native_visibility_vertex",
-    fragmentEntryPoint: "native_visibility_fragment"
+    fragmentEntryPoint: "native_visibility_fragment",
+    ...(useImmediateRoute ? { immediateSize: 16 } : {})
   });
 }
 
@@ -605,14 +665,17 @@ fn native_visibility_fragment(fragment: NativeWindVelocityVertex) -> @location(0
  * Scheme 2B Hardware Large-Tri MRT G-Buffer shader (`depthCompare: "equal"`, `depthWriteEnabled: false`,
  * `@invariant @builtin(position)` matching Step 1a Depth+ID Prepass bit-for-bit).
  * Shares `deferred_pack_mrt(...)` with Micro-Tri Compute Pass 1 for exact RT0/RT1/RT2[/RT3] parity,
- * uses free hardware `dpdx/dpdy` for Specular AA & implicit tangents, and uses atomic-free
- * 1-in-64-tile VT feedback (zero LDS, zero atomics, zero `primitive-index` dependency).
+ * uses free hardware `dpdx/dpdy` for Specular AA & implicit tangents, and stays 100% UAV-free for
+ * true D3D12/Vulkan/Metal hardware Early-Z.
  */
 export function nativePacketMrtShader(
   mrtClass: NativeMrtClass,
   banks: number,
-  provoking: boolean
+  capabilities: NativePacketRasterCapabilities = {}
 ): NativePacketVisibilityShader {
+  const indexedMrt = capabilities.indexedMrt ?? false;
+  const useFirstInstance = indexedMrt || (capabilities.indirectFirstInstance ?? true);
+  const useImmediateRoute = !useFirstInstance && (capabilities.immediateData ?? false);
   const { program, tier, masked, wind, surfaceWeather, foliageOptics, physicalSun } = mrtClass;
   const isExtended = tier === "extended";
   const usesVt = !!program.virtualTextures;
@@ -711,7 +774,7 @@ export function nativePacketMrtShader(
       )
     : program.source;
   const source = /* wgsl */ `
-${GPU_INSTANCE_RECORD_WGSL}
+${useImmediateRoute ? "requires immediate_address_space;\n" : ""}${GPU_INSTANCE_RECORD_WGSL}
 ${GPU_FRAME_INSTANCE_WGSL}
 ${VIEW_GEOMETRY_WGSL}
 ${FINAL_PIXEL_DIRECTORY_WGSL}
@@ -735,13 +798,11 @@ fn native_safe_normal(value: vec3f, fallback: vec3f) -> vec3f {
   if (squared > 1e-20) { return value * inverseSqrt(squared); }
   return fallback;
 }
-@group(0) @binding(0) var<storage, read> packet: array<u32>;
-@group(0) @binding(1) var<storage, read> refs: ViewClusterQueueRead;
+@group(0) @binding(0) var<storage, read> hw_clusters: array<ViewClusterRef>;
 @group(0) @binding(2) var<storage, read> resident_heap: array<u32>;
 @group(0) @binding(3) var<storage, read> frame_instances: array<EEngineFrameInstanceRecord>;
 @group(0) @binding(4) var<uniform> view: NativeMrtView;
-@group(0) @binding(5) var<uniform> route: vec4u;
-@group(0) @binding(6) var<storage, read> packet_control: array<u32>;
+${useFirstInstance ? "" : useImmediateRoute ? "var<immediate> route: vec4u;\n" : "@group(0) @binding(5) var<uniform> route: vec4u;\n"}${useFirstInstance ? "" : "@group(0) @binding(6) var<storage, read> hw_bin_control: array<u32>;\n"}
 ${wind ? foliageWindConsumerWgsl(1, 1, 2, 3) : ""}
 ${needsColdInstances ? "@group(1) @binding(4) var<storage, read> source_instances: array<EEngineInstanceRecord>;" : ""}
 ${
@@ -780,13 +841,34 @@ struct NativeMrtOutput {
   ${isExtended ? "@location(3) rt3: vec4u," : ""}
 }
 @vertex
-fn native_visibility_vertex(@builtin(vertex_index) vertex: u32) -> NativeMrtVertex {
+fn native_visibility_vertex(
+  @builtin(vertex_index) vertex_index: u32${indexedMrt ? "" : ",\n  @builtin(instance_index) instance_index: u32"}
+) -> NativeMrtVertex {
   var output: NativeMrtVertex;
-  let alias_index = vertex & 255u;
-  let cluster_ref = refs.refs[vertex >> 8u];
-  let instance = frame_instances[cluster_ref.instance_slot];
+  ${
+    indexedMrt
+      ? `let cluster_idx = vertex_index >> 7u;
+  let local_vertex = vertex_index & 127u;
+  let cluster_ref = hw_clusters[cluster_idx];
   raster_cluster = hot_raster_cluster_read(&resident_heap, cluster_ref.descriptor_slot);
-  let local_vertex = ${provoking ? "resident_heap[cold_cluster_meta_read(&resident_heap, cluster_ref.descriptor_slot).topology + 2u + alias_index]" : "alias_index"};
+  let instance = frame_instances[cluster_ref.instance_slot];`
+      : `let cluster_idx = ${useFirstInstance ? "instance_index" : `hw_bin_control[${VIEW_GEOMETRY_BIN_HEADER_WORDS}u + route.y * ${VIEW_GEOMETRY_BIN_WORDS}u + 1u] + instance_index`};
+  let cluster_ref = hw_clusters[cluster_idx];
+  let tri_idx = vertex_index / 3u;
+  let counts_word = resident_heap[cluster_ref.descriptor_slot * HOT_RASTER_CLUSTER_WORDS + 3u];
+  if (tri_idx >= ((counts_word >> 8u) & 255u)) {
+    output.position = vec4f(bitcast<f32>(0x7fc00000u | (vertex_index & 0u)));
+    return output;
+  }
+  raster_cluster = hot_raster_cluster_read(&resident_heap, cluster_ref.descriptor_slot);
+  let instance = frame_instances[cluster_ref.instance_slot];
+  var tri = resident_triangle(raster_cluster, tri_idx);
+  if (hot_instance_mirrored(instance.flags)) {
+    tri = tri.xzy;
+  }
+  let corner = vertex_index - tri_idx * 3u;
+  let local_vertex = select(select(tri.z, tri.y, corner == 1u), tri.x, corner == 0u);`
+  }
   let local_position = resident_position(raster_cluster, local_vertex);
   ${
     wind
@@ -977,12 +1059,11 @@ fn native_visibility_fragment(fragment: NativeMrtVertex) -> NativeMrtOutput {
   });
   const group0: GPUBindGroupLayoutEntry[] = [
     read(0, 1),
-    read(1, 1),
     read(2, 1),
     read(3, foliageOptics ? 3 : 1),
     uniform(4, 3, 176),
-    uniform(5, 3, 16),
-    read(6, 1)
+    ...(!useFirstInstance && !useImmediateRoute ? [uniform(5, 1, 16)] : []),
+    ...(!useFirstInstance ? [read(6, 1)] : [])
   ];
   for (let bank = 0; bank < banks; bank++) group0.push(read(7 + bank, 1));
   const group1: GPUBindGroupLayoutEntry[] = [
@@ -1006,6 +1087,7 @@ fn native_visibility_fragment(fragment: NativeMrtVertex) -> NativeMrtOutput {
     source,
     groups: Object.freeze([group0, group1, group2, group3]),
     vertexEntryPoint: "native_visibility_vertex",
-    fragmentEntryPoint: "native_visibility_fragment"
+    fragmentEntryPoint: "native_visibility_fragment",
+    ...(useImmediateRoute ? { immediateSize: 16 } : {})
   });
 }

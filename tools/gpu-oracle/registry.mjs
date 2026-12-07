@@ -235,6 +235,16 @@ const entries = [
       "V6 M2 rgba16float single-write directional + Unlit early-out + VSM 5-to-9/4-tap, NativeSurface tangent/coat DCE + wg_cache_cluster, VT 4-word mip + native_vt_record_hit + tiered sampling, and Transparency + XeGTAO coexistence."
   }),
   Object.freeze({
+    name: "main-sw-raster-parity",
+    file: "engine/tests/oracle/main-sw-raster-parity-gpu.mjs",
+    entry: "runMainSwRasterParityGpu",
+    requiredFeatures: ["atomic-vec2u-min-max", "subgroups", "primitive-index", "indirect-first-instance"],
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    timeoutMs: 120000,
+    description:
+      "Wave 4 main-viewport Compute SW rasterizer parity: shared-diagonal 0 cracks, SW<->HW seam 0 cracks, Spec A 64-bit vs Spec B 2-pass 32-bit bit-exact parity (incl. coplanar ties), Recovery HW MRT overwrite clearing stale SW keys, and capacity=1 overflow fuse 0 dropped faces."
+  }),
+  Object.freeze({
     name: "m3-virtual-geometry-culling",
     file: "engine/tests/oracle/m3-virtual-geometry-culling-gpu.mjs",
     entry: "runM3VirtualGeometryCullingGpu",

@@ -8,7 +8,12 @@ export interface WebGpuApiProbes {
 export interface WebGpuSpecializationRecord {
   readonly textureCompression: "bc" | "astc" | "etc2" | "rgba8";
   readonly subgroups: boolean;
+  readonly subgroupId: boolean;
+  readonly subgroupUniformity: boolean;
+  readonly atomicVec2uMinMax: boolean;
   readonly primitiveIndex: boolean;
+  readonly indirectFirstInstance: boolean;
+  readonly fragmentDepth: boolean;
   readonly shaderF16: boolean;
   readonly immediateData: boolean;
   readonly transientAttachments: boolean;
@@ -70,7 +75,12 @@ export function captureWebGpuCapabilityRecord(
   const specialization = Object.freeze({
     textureCompression,
     subgroups: has("subgroups"),
+    subgroupId: wgslLanguageFeatures.includes("subgroup_id"),
+    subgroupUniformity: wgslLanguageFeatures.includes("subgroup_uniformity"),
+    atomicVec2uMinMax: has("atomic-vec2u-min-max"),
     primitiveIndex: has("primitive-index"),
+    indirectFirstInstance: has("indirect-first-instance"),
+    fragmentDepth: wgslLanguageFeatures.includes("fragment_depth"),
     shaderF16: has("shader-f16"),
     immediateData: apiProbes.immediateData,
     transientAttachments: apiProbes.transientAttachments

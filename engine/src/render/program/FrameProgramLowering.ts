@@ -4,6 +4,7 @@ import type { GroundCoverPass } from "../foliage/GroundCoverPass.js";
 import type { BendScreenSpaceShadowsPass } from "../lighting/BendScreenSpaceShadowsPass.js";
 import { BEND_SSS_MAX_LOCAL_LIGHTS } from "../lighting/BendScreenSpaceShadowsPass.js";
 import { NATIVE_LOCAL_CONTACT_SHADOW_BINDING } from "../../gpu/FinalPixelAbi.js";
+import { VIEW_GEOMETRY_DISPATCH_OFFSETS } from "../../gpu/ViewGeometryAbi.js";
 import {
   LOCAL_EXPOSURE_LOG_MIN,
   LOCAL_EXPOSURE_LOG_SPAN,
@@ -454,8 +455,8 @@ function compileSceneGraph(
         scheme2bActive && !mrtVtProbeActive
           ? {
               buffer: frame.job.prepared.execution.microDispatchArgs,
-              tilesOffset: 40,
-              denseOffset: 52
+              tilesOffset: VIEW_GEOMETRY_DISPATCH_OFFSETS.microTiles,
+              denseOffset: VIEW_GEOMETRY_DISPATCH_OFFSETS.microDense
             }
           : undefined
     });
@@ -1486,8 +1487,8 @@ function compileSceneGraph(
         scheme2bEnabledFor(frame) && frame.virtualTextures?.frameFeedback === undefined
           ? {
               buffer: frame.job.prepared.execution.microDispatchArgs,
-              tilesOffset: 40,
-              denseOffset: 52
+              tilesOffset: VIEW_GEOMETRY_DISPATCH_OFFSETS.microTiles,
+              denseOffset: VIEW_GEOMETRY_DISPATCH_OFFSETS.microDense
             }
           : undefined
     };

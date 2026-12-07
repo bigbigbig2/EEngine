@@ -4,7 +4,11 @@ import type { GpuNativeMaterialPublication } from "../../gpu/GpuNativeMaterialPu
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { NativeSurfaceGeometry } from "./NativeSurface.js";
 import type { ViewGeometryExecution } from "../ViewGeometryExecution.js";
-import { VIEW_GEOMETRY_BIN_WORDS } from "../../gpu/ViewGeometryAbi.js";
+import {
+  VIEW_GEOMETRY_BIN_DRAW_WORD_OFFSET,
+  VIEW_GEOMETRY_BIN_HEADER_WORDS,
+  VIEW_GEOMETRY_BIN_WORDS
+} from "../../gpu/ViewGeometryAbi.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import { beginNativeComputePass, beginNativeRenderPass, recordNativeFact } from "../../devtools/NativeScopes.js";
 import type { ResourceHandle } from "../../gpu/ResourceAccounting.js";
@@ -79,12 +83,12 @@ export class NativeTransparency {
         entryPoint: "main",
         module: graphics.device.createShaderModule({
           code: /* wgsl */ `
-@group(0) @binding(0) var<storage, read> packet_control: array<u32>;
+@group(0) @binding(0) var<storage, read> bin_control: array<u32>;
 @group(0) @binding(1) var<uniform> clear_params: vec4u; // total_vec4_groups, max_x, 0, 0
 @group(0) @binding(2) var<storage, read_write> clear_state: array<u32>;
 @group(0) @binding(3) var<storage, read_write> indirect_args: array<u32>;
 @compute @workgroup_size(1) fn main() {
-  if (packet_control[3u] != 0u && clear_state[0u] == 0u) {
+  if (bin_control[2u] != 0u && bin_control[0u] == 0u && clear_state[0u] == 0u) {
     clear_state[0u] = 1u;
     let groups = clear_params.x;
     let max_x = max(clear_params.y, 1u);
@@ -231,7 +235,7 @@ export class NativeTransparency {
             this.groups.create(device, {
               layout: prepareClearPipeline.getBindGroupLayout(0),
               entries: [
-                { binding: 0, resource: { buffer: frame.execution.packetControl } },
+                { binding: 0, resource: { buffer: frame.execution.binControl } },
                 { binding: 1, resource: { buffer: state.clearParams } },
                 { binding: 2, resource: { buffer: state.clearState } },
                 { binding: 3, resource: { buffer: state.clearIndirect } }
@@ -343,18 +347,19 @@ export class NativeTransparency {
             this.groups.create(device, { layout: compiled.layouts[3]!, entries: phaseMaterialEntries })
           );
           const needsLayers = descriptor.groups[0]!.some((entry) => entry.binding === 15);
+          const needsRouteUniform = descriptor.groups[0]!.some((entry) => entry.binding === 5);
+          const needsBinControl = descriptor.groups[0]!.some((entry) => entry.binding === 6);
           for (let partition = 0; partition < 2; partition++) {
             pass.setPipeline(compiled.pipelines[partition & 1]!);
             const geometry = frame.geometry;
             const packetBin = bin * 2 + partition;
             const entries: GPUBindGroupEntry[] = [
-              { binding: 0, resource: { buffer: frame.execution.payload } },
-              { binding: 1, resource: { buffer: geometry.completion } },
+              { binding: 0, resource: { buffer: frame.execution.hwClusters } },
               { binding: 2, resource: { buffer: geometry.residentClusters } },
               { binding: 3, resource: { buffer: geometry.instances } },
               { binding: 4, resource: { buffer: state.view } },
-              { binding: 5, resource: { buffer: state.routes[packetBin]! } },
-              { binding: 6, resource: { buffer: frame.execution.packetControl } },
+              ...(needsRouteUniform ? [{ binding: 5, resource: { buffer: state.routes[packetBin]! } }] : []),
+              ...(needsBinControl ? [{ binding: 6, resource: { buffer: frame.execution.binControl } }] : []),
               ...geometry.banks.map((buffer, bank) => ({ binding: 7 + bank, resource: { buffer } })),
               { binding: 13, resource: createNativeTextureView(frame.depth) },
               { binding: 14, resource: { buffer: state.parameters } },
@@ -367,15 +372,9 @@ export class NativeTransparency {
                 : [])
             ];
             pass.setBindGroup(0, this.groups.create(device, { layout: compiled.layouts[0]!, entries }));
-            pass.setIndexBuffer(
-              frame.execution.payload,
-              "uint32",
-              frame.execution.capacity.indexWord * 4,
-              frame.execution.capacity.triangleCapacity * 12
-            );
-            pass.drawIndexedIndirect(
-              frame.execution.packetControl,
-              (16 + packetBin * VIEW_GEOMETRY_BIN_WORDS + 6) * 4
+            pass.drawIndirect(
+              frame.execution.binControl,
+              (VIEW_GEOMETRY_BIN_HEADER_WORDS + packetBin * VIEW_GEOMETRY_BIN_WORDS + VIEW_GEOMETRY_BIN_DRAW_WORD_OFFSET) * 4
             );
             indirectDraws++;
           }
@@ -443,7 +442,6 @@ export class NativeTransparency {
 
     try {
       const view = new Uint32Array(40);
-      view.set([frame.execution.capacity.indexWord, frame.execution.capacity.primitiveWord, 0, 0], 36);
       return {
         geometry,
         publication: frame.publication,

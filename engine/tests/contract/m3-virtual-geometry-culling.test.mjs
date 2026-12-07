@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  COLD_CLUSTER_META_WORDS,
+  HOT_CULL_CLUSTER_OFFSETS,
+  HOT_CULL_CLUSTER_WORDS,
+  HOT_RASTER_CLUSTER_OFFSETS,
+  HOT_RASTER_CLUSTER_WORDS,
   RESIDENT_CLUSTER_BYTES,
-  RESIDENT_CLUSTER_OFFSETS,
   RESIDENT_CLUSTER_WORDS,
   computeResidentClusterCone
 } from "../../.test-dist/gpu/ResidentClusterAbi.js";
@@ -29,17 +33,22 @@ function unpackSnorm4(word) {
   return [s8(0), s8(8), s8(16), s8(24)];
 }
 
-test("ResidentCluster cone ABI keeps 96-byte descriptor stride (V5 origin/step words) and encodes planar/degenerate cones", async () => {
-  assert.equal(RESIDENT_CLUSTER_WORDS, 24);
-  assert.equal(RESIDENT_CLUSTER_BYTES, 96);
-  assert.equal(RESIDENT_CLUSTER_OFFSETS.positionOrigin, 20);
-  assert.equal(RESIDENT_CLUSTER_OFFSETS.positionStep, 23);
-  assert.equal(RESIDENT_CLUSTER_OFFSETS.cone, 18);
+test("ResidentCluster 3-stream AoS cone ABI keeps 80-byte total stride (32+32+16 B) and encodes planar/degenerate cones", async () => {
+  assert.equal(HOT_RASTER_CLUSTER_WORDS, 8);
+  assert.equal(HOT_CULL_CLUSTER_WORDS, 8);
+  assert.equal(COLD_CLUSTER_META_WORDS, 4);
+  assert.equal(RESIDENT_CLUSTER_WORDS, 20);
+  assert.equal(RESIDENT_CLUSTER_BYTES, 80);
+  assert.equal(HOT_RASTER_CLUSTER_OFFSETS.positionOrigin, 4);
+  assert.equal(HOT_RASTER_CLUSTER_OFFSETS.posScale, 7);
+  assert.equal(HOT_CULL_CLUSTER_OFFSETS.cone, 3);
 
   const { descriptor, page } = triangleProductFixture();
-  const prepared = await prepareResidentClusterPage(descriptor, 0, page.buffer.slice(page.byteOffset, page.byteOffset + page.byteLength), false);
-  assert.equal(prepared.rows.length, 24);
-  const cone = prepared.rows[RESIDENT_CLUSTER_OFFSETS.cone];
+  const prepared = await prepareResidentClusterPage(descriptor, 0, page.buffer.slice(page.byteOffset, page.byteOffset + page.byteLength));
+  assert.equal(prepared.rasterRows.length, HOT_RASTER_CLUSTER_WORDS);
+  assert.equal(prepared.cullRows.length, HOT_CULL_CLUSTER_WORDS);
+  assert.equal(prepared.coldRows.length, COLD_CLUSTER_META_WORDS);
+  const cone = prepared.cullRows[HOT_CULL_CLUSTER_OFFSETS.cone];
   assert.notEqual(cone, 0, "planar triangle cluster must produce a valid normal cone");
   const [ax, ay, az, cutoff] = unpackSnorm4(cone);
   assert.ok(Math.abs(ax) < 0.02 && Math.abs(ay) < 0.02 && az > 0.99);
@@ -203,10 +212,9 @@ test("static complementary DAG cut bounds tighten cluster/triangle upper bounds 
     assert.notEqual(plan.seeds[i], 1, "excluded instance 1 must never emit seeds");
   }
 
-  const tightPacket = viewGeometryCapacity(32768, 8, false, 2_829_226);
-  const fullPacket = viewGeometryCapacity(32768, 8, false);
-  assert.equal(tightPacket.refs, 32768);
-  assert.equal(tightPacket.triangleCapacity, 2_829_226);
-  assert.equal(tightPacket.payloadBytes, 2_829_226 * 16);
-  assert.ok(tightPacket.payloadBytes < fullPacket.payloadBytes);
+  const queue = viewGeometryCapacity(32768, 8);
+  assert.equal(queue.refs, 32768);
+  assert.equal(queue.hwClustersBytes, 32768 * 8);
+  assert.equal(queue.swClustersBytes, 32768 * 8);
+  assert.equal(queue.binTagsBytes, 32768 * 4);
 });

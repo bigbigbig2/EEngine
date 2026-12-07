@@ -265,14 +265,14 @@ async function renderSceneMode(kernels, buildFn, disableScheme2B) {
       const lastExec = renderer._visibilityFeature?.lastExecution ?? null;
       const mrtClassCount = lastExec?.runtime?.nativeMaterials?.publication?.mrtClasses?.length ?? 0;
 
-      // Capture packetControl[8] (micro_written) and microDispatchArgs[10..15] from live execution
+      // Capture binControl[1] (sw_count) + binControl[4] (vis_hw_count) and Wave 4 microDispatchArgs (bytes 112 & 128)
       let microWritten = null;
       let microDispatch = null;
       if (lastExec) {
-        const ctrl = await readBufferU32(device, lastExec.packetControl, 32, 1);
-        const args = await readBufferU32(device, lastExec.microDispatchArgs, 40, 6);
-        microWritten = ctrl[0];
-        microDispatch = Array.from(args);
+        const ctrl = await readBufferU32(device, lastExec.binControl, 0, 5);
+        const args = await readBufferU32(device, lastExec.microDispatchArgs, 112, 7);
+        microWritten = ctrl[1] + ctrl[4];
+        microDispatch = [args[0], args[1], args[2], args[4], args[5], args[6]];
       }
 
       const valErr = await device.popErrorScope();

@@ -1,12 +1,31 @@
 export interface ViewGeometryBudget {
   readonly maxBytes: number;
 }
-// One indexed packet per traversal batch. The byte budget sizes its triangle
-// payload (128 MiB = 8.39M tris @ 16 B/tri or 11.18M @ 12 B/tri); callers can
-// raise frameGeometry.maxBytes if an extreme batch needs more.
+// Wave 4 eliminates the 128 MiB indexed triangle packet payload; this default
+// cap now bounds per-view cluster queues and SW raster scratch.
 export const DEFAULT_VIEW_GEOMETRY_MAX_BYTES = 128 * 1024 ** 2;
 export const DEFAULT_VIEW_GEOMETRY_OWNER_MAX_BYTES = 1024 * 1024 ** 2;
 export const VIEW_CLUSTER_REF_BYTES = 8;
+/** Spec B 32-bit 2-pass SW raster surviving triangle compact record (32 B / tri). */
+export const SW_SURVIVING_TRI_BYTES = 32;
+/** Default Spec B surviving triangle ring capacity (524,288 tris = 16 MiB; overflow fuse protects above cap). */
+export const SW_SURVIVING_TRI_DEFAULT_CAPACITY = 524288;
+/** Compact HW-MRT-only culled triangle index ceiling (2,097,152 tris @ 12 B/tri = 24 MiB max; replaces 128 MiB payload). */
+export const HW_MRT_INDEX_TRI_DEFAULT_CAPACITY = 2621440;
+/** Indirect dispatch byte offsets inside ViewGeometryExecution's 160 B dispatch buffer. */
+export const VIEW_GEOMETRY_DISPATCH_BYTES = 160;
+export const VIEW_GEOMETRY_DISPATCH_OFFSETS = Object.freeze({
+  traversal: 0,
+  selectGroups: 16,
+  routeScatter: 32,
+  swClear: 48,
+  swRaster: 64,
+  swVis32: 80,
+  swOverflow32: 96,
+  microTiles: 112,
+  microDense: 128,
+  hwCull: 144
+});
 // Control/queue addresses remain u32. Vertex/triangle diagnostics use carry
 // words so a conservative full-scene bound cannot reject otherwise legal work.
 export const VIEW_GEOMETRY_CONTROL_BYTES = 96;
@@ -66,10 +85,21 @@ export function viewGeometryControlSnapshot(bytes: ArrayBuffer): ViewGeometryCon
     )
   ) as ViewGeometryControlSnapshot;
 }
-// Packet-local ref indices are packed as (ref << 8) | corner in u32 indices,
-// so one packet admits up to 2^24 refs; the traversal ref queue (2^20) is the
-// practical ceiling and the byte budget bounds triangles, not refs.
+// Wave 4 hybrid SW+HW cluster binning ABI:
+// Header: 16 u32 words (64 B):
+//   [0]=status, [1]=sw_count, [2]=hw_count, [3]=total_clusters (0 on error),
+//   [4]=vis_hw_count, [5]=sw_dropped, [6]=hw_dropped, [7]=mrt_hw_count,
+//   [8..11]=SW Merge DrawIndirectArgs (vertexCount=0|3, instanceCount=1, 0, 0),
+//   [12]=total_tris, [13]=mrt_raw_tris, [14]=reserved, [15]=empty_flag.
+// Per-bin records at word 16 + bin * VIEW_GEOMETRY_BIN_WORDS (12 words = 48 B/bin):
+//   [+0]=count, [+1]=first_cluster, [+2]=write_cursor, [+3]=raw_tris,
+//   [+4..+8]=DrawIndirectArgs(384, count, 0, firstInstance) for VisBuffer/Transparency bins OR
+//            DrawIndexedIndirectArgs(indexCount, 1, firstIndex, 0, 0) for Scheme 2B HW MRT bins,
+//   [+9]=slice_tris (max surviving tris in hwIndices slice), [+10]=write_tris, [+11]=reserved.
+export const VIEW_GEOMETRY_BIN_HEADER_WORDS = 16;
 export const VIEW_GEOMETRY_BIN_WORDS = 12;
+export const VIEW_GEOMETRY_BIN_DRAW_WORD_OFFSET = 4;
+export const VIEW_GEOMETRY_SW_MERGE_DRAW_BYTE_OFFSET = 8 * 4;
 export const VIEW_GEOMETRY_KEY_FORMAT: GPUTextureFormat = "rg32uint";
 export const VIEW_GEOMETRY_KEY_BYTES = 8;
 export const VIEW_GEOMETRY_REJECT_BYTES = 32;
@@ -178,23 +208,19 @@ export function viewGeometryWideCounterAdd(owner: string, field: string, value: 
 export interface ViewGeometryCapacity {
   readonly refs: number;
   readonly bins: number;
-  readonly provoking: boolean;
-  readonly triangleCapacity: number;
-  readonly indexWord: number;
-  readonly primitiveWord: number;
-  readonly payloadBytes: number;
+  readonly hwClustersBytes: number;
+  readonly swClustersBytes: number;
+  readonly binTagsBytes: number;
   readonly controlBytes: number;
 }
 
-/** One reusable packet. All bins partition this one payload via GPU-counted
- * prefix ranges; they do not each reserve a full packet. The triangle payload
- * is a byte budget: when pre-cull demand exceeds it, bins reserve the same
- * fraction and any surviving remainder is dropped and reported. */
+/**
+ * Wave 4 cluster-queue capacity for non-indexed HW drawIndirect(384) + Compute SW micro-tri raster.
+ * Zero 128 MiB triangle index payload, zero provoking topology aliases.
+ */
 export function viewGeometryCapacity(
   refs: number,
-  bins: number,
-  provoking: boolean,
-  maxTriangles?: number
+  bins: number
 ): ViewGeometryCapacity {
   if (
     !Number.isInteger(refs) ||
@@ -204,23 +230,15 @@ export function viewGeometryCapacity(
     bins < 1 ||
     bins > 65535
   ) {
-    throw new RangeError("Geometry packet count/bin profile is invalid");
+    throw new RangeError("Geometry cluster queue/bin profile is invalid");
   }
-  const triangleCeiling = refs * 128;
-  const triangleCapacity =
-    maxTriangles !== undefined && Number.isFinite(maxTriangles)
-      ? Math.min(triangleCeiling, Math.max(128, Math.ceil(maxTriangles)))
-      : triangleCeiling;
-  const indexWord = 0;
-  const primitiveWord = indexWord + triangleCapacity * 3;
   return Object.freeze({
     refs,
     bins,
-    provoking,
-    triangleCapacity,
-    indexWord,
-    primitiveWord,
-    payloadBytes: (primitiveWord + (provoking ? 0 : triangleCapacity)) * 4,
-    controlBytes: Math.ceil((64 + bins * VIEW_GEOMETRY_BIN_WORDS * 4) / 256) * 256
+    hwClustersBytes: refs * VIEW_CLUSTER_REF_BYTES,
+    swClustersBytes: refs * VIEW_CLUSTER_REF_BYTES,
+    binTagsBytes: refs * 4,
+    controlBytes:
+      Math.ceil(((VIEW_GEOMETRY_BIN_HEADER_WORDS + bins * VIEW_GEOMETRY_BIN_WORDS) * 4) / 256) * 256
   });
 }

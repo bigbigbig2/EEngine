@@ -220,17 +220,14 @@ export class PackedVisibilityPass {
     // Only CPU facts are available here; the actual route/bank limits are
     // checked by ViewGeometryExecution before any of its resources are made.
     const bins = Math.max(1, runtime.materialDictionaryCount) * 2;
-    if (
-      viewGeometryCapacity(
-        128,
-        bins,
-        !this.graphics.device.features.has("primitive-index" as GPUFeatureName)
-      ).payloadBytes >
-      Math.min(
-        frameBudget?.maxBytes ?? 128 * 1024 ** 2,
-        Number(this.graphics.device.limits.maxStorageBufferBindingSize)
-      )
-    ) throw new RangeError("Geometry cannot fit one complete group packet");
+    const minCap = viewGeometryCapacity(128, bins);
+    const limit = Math.min(
+      frameBudget?.maxBytes ?? 128 * 1024 ** 2,
+      Number(this.graphics.device.limits.maxStorageBufferBindingSize)
+    );
+    if (minCap.hwClustersBytes > limit || minCap.controlBytes > limit) {
+      throw new RangeError("Geometry cannot fit one complete cluster bin queue");
+    }
   }
   prepareHierarchy(
     job: PackedVisibilityPrepareJob,
@@ -286,7 +283,7 @@ export class PackedVisibilityPass {
       keyCapacity: 0x00fffffe,
       adapterCapacity: execution.capacity.refs,
       effectiveCapacity: execution.capacity.refs,
-      effectiveByteLimit: execution.capacity.payloadBytes
+      effectiveByteLimit: execution.capacity.hwClustersBytes
     });
     return Object.freeze({
       execution,

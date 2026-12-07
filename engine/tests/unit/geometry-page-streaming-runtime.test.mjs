@@ -215,7 +215,7 @@ test("resident feedback causes no IO and cannot authorize eviction without a com
         return 262144;
       },
       allocationRequest() {
-        return { bytes: 262144, descriptors: 1, topologyWords: 0 };
+        return { bytes: 262144, descriptors: 1 };
       },
       descriptor: {
         productId: new Uint8Array(32),

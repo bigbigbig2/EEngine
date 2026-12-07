@@ -27,7 +27,6 @@ import {
   residentAosStrideWords,
   residentClusterFormat
 } from "../../gpu/ResidentClusterAbi.js";
-import { geometryProvokingTopology } from "../codec/GeometryZstd.js";
 
 /** decodeMeshletPositionsV5 yields interleaved xyz; the cone fit consumes SoA. */
 function residentSoAPositions(xyz: Float32Array, count: number): Float32Array {
@@ -53,11 +52,7 @@ export interface ResidentClusterPage {
   readonly repackedGroupOffsets: Uint32Array<ArrayBuffer>;
   /** Repacked byte length inside repackedBytes for each page-local group (for GiSceneQuery). */
   readonly repackedGroupBytes: Uint32Array<ArrayBuffer>;
-  /** One word per alias (original local vertex); then packed u16 draw indices (!primitive-index only). */
-  readonly topology: Uint32Array<ArrayBuffer>;
   readonly groupFirstCluster: Uint32Array<ArrayBuffer>;
-  /** True when topology holds provoking aliases; that variant serves every device. */
-  readonly provoking: boolean;
 }
 
 /** Deterministic pre-IO tight upper bound on repacked AoS payload bytes for activation-cut reservation. */
@@ -113,7 +108,7 @@ export function geometryPageRepackedBoundBytes(
   return Math.max(16, Math.min(1024 * 1024, Math.ceil(bytes / 16) * 16));
 }
 
-/** CPU/Worker ready credit includes 3-stream descriptors, repacked AoS bound, and optional topology. */
+/** CPU/Worker ready credit includes 3-stream descriptors and repacked AoS bound. */
 export function residentClusterPageByteBound(
   descriptor: GeometryProductDescriptorV1,
   pageId: number
@@ -125,14 +120,8 @@ export function residentClusterPageByteBound(
   let bytes = groups * 12 + geometryPageRepackedBoundBytes(descriptor, pageId);
   for (let group = first; group < first + groups; group++) {
     const at = control.groups + group * GEOMETRY_CONTROL_GROUP_BYTES;
-    const begin = control.view.getUint32(at + 8, true);
     const count = control.view.getUint32(at + 12, true);
-    for (let cluster = begin; cluster < begin + count; cluster++) {
-      const counts = control.view.getUint32(control.clusters + cluster * GEOMETRY_CONTROL_CLUSTER_BYTES + 4, true);
-      const vertices = counts >>> 16;
-      const triangles = counts & 65535;
-      bytes += RESIDENT_CLUSTER_BYTES + (2 + vertices + triangles + Math.ceil((triangles * 3) / 2)) * 4;
-    }
+    bytes += count * RESIDENT_CLUSTER_BYTES;
   }
   return bytes;
 }
@@ -150,8 +139,7 @@ export function residentClusterPageByteBound(
 export async function prepareResidentClusterPage(
   descriptor: GeometryProductDescriptorV1,
   pageId: number,
-  bytes: ArrayBuffer,
-  provoking: boolean
+  bytes: ArrayBuffer
 ): Promise<ResidentClusterPage> {
   const control = geometryControlIndex(descriptor);
   const directory = new DataView(
@@ -218,7 +206,6 @@ export async function prepareResidentClusterPage(
   const cullRows = new Uint32Array(count * HOT_CULL_CLUSTER_WORDS);
   const cullView = new DataView(cullRows.buffer);
   const coldRows = new Uint32Array(count * COLD_CLUSTER_META_WORDS);
-  const topology: number[] = [];
   let cursor = 0;
 
   // Pass 2: Repack vertices + indices into aligned AoS streams and populate 3-stream cluster rows.
@@ -380,19 +367,8 @@ export async function prepareResidentClusterPage(
       const mAt = cursor * COLD_CLUSTER_META_WORDS;
       coldRows[mAt] = 0; // generation patched on heap allocate
       coldRows[mAt + 1] = (clusterBegin + local) >>> 0;
-      coldRows[mAt + 2] = 0xffffffff; // topology offset patched on heap allocate when !primitive-index
+      coldRows[mAt + 2] = 0;
       coldRows[mAt + 3] = ((cluster.materialId & 0xffff) << 16) >>> 0; // low 16 bits product patched on allocate
-
-      if (provoking) {
-        const sourceTriangles = original ?? new Uint8Array(bytes, srcTriangleBase, tCount * 3);
-        const derived = await geometryProvokingTopology(sourceTriangles, n);
-        coldRows[mAt + 2] = topology.length;
-        topology.push(derived.reorder.length, tCount);
-        for (const vertex of derived.reorder) topology.push(vertex);
-        for (let corner = 0; corner < derived.indices.length; corner += 2) {
-          topology.push(derived.indices[corner]! | ((derived.indices[corner + 1] ?? 0) << 16));
-        }
-      }
     }
   }
 
@@ -403,8 +379,6 @@ export async function prepareResidentClusterPage(
     repackedBytes,
     repackedGroupOffsets,
     repackedGroupBytes,
-    groupFirstCluster,
-    topology: Uint32Array.from(topology),
-    provoking
+    groupFirstCluster
   });
 }

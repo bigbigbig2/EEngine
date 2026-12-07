@@ -1,11 +1,25 @@
 import { GPU_INSTANCE_FLAGS, GPU_INSTANCE_RECORD_WGSL } from "../gpu/GpuInstanceAbi.js";
 import { GPU_INSTANCE_GROUP_EMPTY_SLOT, GPU_INSTANCE_GROUP_WGSL } from "../gpu/GpuInstanceGroups.js";
-import { GEOMETRY_PRODUCT_GPU_WGSL_V1 } from "../gpu/GeometryProductGpuAbiV1.js";
 import { hierarchyShadowLodWgsl } from "./hierarchy_lod.js";
 import { SHADOW_TILE_QUERY_WGSL } from "./shadow_tile_domain.js";
+import {
+  subgroupDirectivesWgsl,
+  unorderedCompactBoolWgsl,
+  unorderedCompactLdsWgsl,
+  type WebGpuGeometryCapabilities
+} from "./subgroup_primitives.js";
 
 export const VIEW_CULL_SETTINGS_WORDS = 12;
 export const VIEW_CULL_SETTINGS_BYTES = VIEW_CULL_SETTINGS_WORDS * 4;
+
+const DEFAULT_CULL_CAPS: Pick<
+  WebGpuGeometryCapabilities,
+  "subgroups" | "subgroupId" | "subgroupUniformity"
+> = Object.freeze({
+  subgroups: false,
+  subgroupId: false,
+  subgroupUniformity: false
+});
 
 const CULL_SETTINGS_WGSL = /* wgsl */ `
 struct ViewCullSettings {
@@ -14,7 +28,7 @@ struct ViewCullSettings {
   // x: required_flags, y: excluded_flags, z: visible_groups_capacity, w: visible_slots_capacity
   flags: vec4u,
   // x: conservative world-space wind displacement pad (meters),
-  // y: reserved, z: impostor_switch_pixels (0 disables), w: impostor_hysteresis [0, 0.45]
+  // y: min_instance_pixels, z: impostor_switch_pixels (0 disables), w: impostor_hysteresis [0, 0.45]
   wind: vec4f,
 }
 
@@ -37,8 +51,8 @@ fn cull_write_dispatch_2d(
   let limit = max(max_dim, 1u);
   let x = min(groups, limit);
   (*out)[offset] = x;
-  (*out)[offset + 1u] = (groups + max(x, 1u) - 1u) / max(x, 1u);
-  (*out)[offset + 2u] = 1u;
+  (*out)[offset + 1u] = select(0u, (groups + max(x, 1u) - 1u) / max(x, 1u), groups != 0u);
+  (*out)[offset + 2u] = select(0u, 1u, groups != 0u);
   (*out)[offset + 3u] = 0u;
 }
 `;
@@ -68,10 +82,14 @@ fn cull_world_aabb_visible(
 
 /**
  * Coarse 64-instance spatial group frustum/shadow/flag pre-cull.
- * Shadow views short-circuit immediately when VSM selected 0 dirty pages.
+ * Wave 4: arbitrary-width `subgroups` 0-barrier compaction (2-barrier Core fallback),
+ * replacing the legacy 12-barrier Hillis-Steele scan.
  */
-export const VIEW_GEOMETRY_CULL_GROUPS_WGSL = /* wgsl */ `
-${GPU_INSTANCE_GROUP_WGSL}
+export function viewGeometryCullGroupsWgsl(
+  caps: Pick<WebGpuGeometryCapabilities, "subgroups" | "subgroupId" | "subgroupUniformity"> = DEFAULT_CULL_CAPS
+): string {
+  return /* wgsl */ `
+${subgroupDirectivesWgsl(caps)}${GPU_INSTANCE_GROUP_WGSL}
 ${hierarchyShadowLodWgsl()}
 ${SHADOW_TILE_QUERY_WGSL.replace("@group(2) @binding(15)", "@group(0) @binding(3)")}
 ${CULL_SETTINGS_WGSL}
@@ -83,8 +101,7 @@ ${FRUSTUM_AABB_TEST_WGSL}
 @group(0) @binding(4) var<storage, read_write> visible_groups: VisibleIndexList;
 
 var<workgroup> group_has_work: u32;
-var<workgroup> group_prefix: array<u32, 64>;
-var<workgroup> group_base: u32;
+${unorderedCompactLdsWgsl(caps, "grp_cmp")}
 
 @compute @workgroup_size(64)
 fn cull_groups(
@@ -96,13 +113,12 @@ fn cull_groups(
     let shadow_active = (cull.counts.w & 2u) == 0u || shadow_domain_any_selected();
     group_has_work = select(0u, 1u, shadow_active);
   }
-  workgroupBarrier();
   if (workgroupUniformLoad(&group_has_work) == 0u) {
     return;
   }
 
   let group_id = (workgroup.x + workgroup.y * grid.x) * 64u + lane;
-  var keep = 0u;
+  var keep = false;
   if (group_id < cull.counts.x && group_id < arrayLength(&groups)) {
     let group = groups[group_id];
     let count = eengine_instance_group_count(group);
@@ -128,41 +144,22 @@ fn cull_groups(
         eengine_instance_group_unbounded(group) ||
         cull_world_aabb_visible(group.aabb_min - vec3f(wind_pad), group.aabb_max + vec3f(wind_pad), &view, static_only)
       ) {
-        keep = 1u;
+        keep = true;
       }
     }
   }
 
-  group_prefix[lane] = keep;
-  workgroupBarrier();
-  for (var stride = 1u; stride < 64u; stride <<= 1u) {
-    var add = 0u;
-    if (lane >= stride) {
-      add = group_prefix[lane - stride];
-    }
-    workgroupBarrier();
-    group_prefix[lane] += add;
-    workgroupBarrier();
-  }
-
-  if (lane == 0u) {
-    let total = group_prefix[63u];
-    if (total != 0u) {
-      group_base = atomicAdd(&visible_groups.count, total);
-    } else {
-      group_base = 0u;
-    }
-  }
-  workgroupBarrier();
-
-  if (keep != 0u) {
-    let dst = group_base + group_prefix[lane] - 1u;
-    if (dst < cull.flags.z && dst < arrayLength(&visible_groups.items)) {
-      visible_groups.items[dst] = group_id;
+  ${unorderedCompactBoolWgsl(caps, "grp_cmp", "keep", "&visible_groups.count", "grp_dst")}
+  if (keep) {
+    if (grp_dst < cull.flags.z && grp_dst < arrayLength(&visible_groups.items)) {
+      visible_groups.items[grp_dst] = group_id;
     }
   }
 }
 `;
+}
+
+export const VIEW_GEOMETRY_CULL_GROUPS_WGSL = viewGeometryCullGroupsWgsl(DEFAULT_CULL_CAPS);
 
 /**
  * Translates GPU-compacted visible group / visible slot / patch slot counts into
@@ -196,10 +193,14 @@ fn prepare_snapshot_dispatch() {
 /**
  * Fine per-instance frustum/shadow/flag cull, dispatched indirectly with one
  * 64-lane workgroup per surviving spatial group. Populates `visible_bitmap`,
- * `visible_slots`, and (for shadow patch views) offscreen `patch_slots`.
+ * `visible_slots`, and (for shadow patch / impostor views) `patch_slots`.
+ * Wave 4: 0-barrier arbitrary-width `subgroups` compaction (2-barrier Core fallback).
  */
-export const VIEW_GEOMETRY_CULL_INSTANCES_WGSL = /* wgsl */ `
-${GPU_INSTANCE_RECORD_WGSL}
+export function viewGeometryCullInstancesWgsl(
+  caps: Pick<WebGpuGeometryCapabilities, "subgroups" | "subgroupId" | "subgroupUniformity"> = DEFAULT_CULL_CAPS
+): string {
+  return /* wgsl */ `
+${subgroupDirectivesWgsl(caps)}${GPU_INSTANCE_RECORD_WGSL}
 ${hierarchyShadowLodWgsl()}
 ${SHADOW_TILE_QUERY_WGSL.replace("@group(2) @binding(15)", "@group(0) @binding(4)")}
 ${CULL_SETTINGS_WGSL}
@@ -214,8 +215,10 @@ ${CULL_SETTINGS_WGSL}
 @group(0) @binding(8) var<storage, read_write> patch_slots: VisibleIndexList;
 @group(0) @binding(9) var<storage, read_write> visible_bitmap: array<atomic<u32>>;
 
-var<workgroup> instance_prefix: array<vec2u, 64>;
-var<workgroup> instance_base: vec2u;
+var<workgroup> wg_group_valid: u32;
+var<workgroup> wg_group_id: u32;
+${unorderedCompactLdsWgsl(caps, "vis_cmp")}
+${unorderedCompactLdsWgsl(caps, "pat_cmp")}
 
 fn cull_instance_bounds_visible(low: vec3f, high: vec3f, transform: mat4x4f, wind_pad: f32, static_only: bool) -> bool {
   if (any(low != low) || any(high != high) || any(high < low)) {
@@ -258,16 +261,21 @@ fn cull_instances(
   @builtin(local_invocation_index) lane: u32
 ) {
   let visible_index = workgroup.x + workgroup.y * grid.x;
-  let visible_group_count = min(visible_groups.count, cull.flags.z);
-  if (visible_index >= visible_group_count || visible_index >= arrayLength(&visible_groups.items)) {
+  if (lane == 0u) {
+    let visible_group_count = min(visible_groups.count, cull.flags.z);
+    let ok = visible_index < visible_group_count && visible_index < arrayLength(&visible_groups.items);
+    wg_group_valid = select(0u, 1u, ok);
+    wg_group_id = select(0u, visible_groups.items[visible_index], ok);
+  }
+  if (workgroupUniformLoad(&wg_group_valid) == 0u) {
     return;
   }
 
-  let group_id = visible_groups.items[visible_index];
+  let group_id = wg_group_id;
   let member_index = group_id * 64u + lane;
   var slot = ${GPU_INSTANCE_GROUP_EMPTY_SLOT}u;
-  var keep = 0u;
-  var needs_patch = 0u;
+  var keep = false;
+  var needs_patch = false;
 
   if (member_index < arrayLength(&group_members)) {
     slot = group_members[member_index];
@@ -325,196 +333,37 @@ fn cull_instances(
         }
         if (route_impostor) {
           if ((instance.flags & ${GPU_INSTANCE_FLAGS.ImpostorProxyFollower}u) == 0u) {
-            needs_patch = 1u;
+            needs_patch = true;
           }
         } else if (!small_culled) {
-          keep = 1u;
+          keep = true;
           if (word < arrayLength(&visible_bitmap)) {
             atomicOr(&visible_bitmap[word], bit);
           }
           if ((cull.counts.w & 1u) != 0u) {
             let already_main =
               word < arrayLength(&main_visible_bitmap) && (main_visible_bitmap[word] & bit) != 0u;
-            needs_patch = select(1u, 0u, already_main);
+            needs_patch = !already_main;
           }
         }
       }
     }
   }
 
-  instance_prefix[lane] = vec2u(keep, needs_patch);
-  workgroupBarrier();
-  for (var stride = 1u; stride < 64u; stride <<= 1u) {
-    var add = vec2u(0u);
-    if (lane >= stride) {
-      add = instance_prefix[lane - stride];
-    }
-    workgroupBarrier();
-    instance_prefix[lane] += add;
-    workgroupBarrier();
-  }
-
-  if (lane == 0u) {
-    let total = instance_prefix[63u];
-    var base_visible = 0u;
-    var base_patch = 0u;
-    if (total.x != 0u) {
-      base_visible = atomicAdd(&visible_slots.count, total.x);
-    }
-    if (total.y != 0u) {
-      base_patch = atomicAdd(&patch_slots.count, total.y);
-    }
-    instance_base = vec2u(base_visible, base_patch);
-  }
-  workgroupBarrier();
-
-  if (keep != 0u) {
-    let dst = instance_base.x + instance_prefix[lane].x - 1u;
-    if (dst < cull.flags.w && dst < arrayLength(&visible_slots.items)) {
-      visible_slots.items[dst] = slot;
+  ${unorderedCompactBoolWgsl(caps, "vis_cmp", "keep", "&visible_slots.count", "vis_dst")}
+  if (keep) {
+    if (vis_dst < cull.flags.w && vis_dst < arrayLength(&visible_slots.items)) {
+      visible_slots.items[vis_dst] = slot;
     }
   }
-  if (needs_patch != 0u) {
-    let dst = instance_base.y + instance_prefix[lane].y - 1u;
-    if (dst < cull.flags.w && dst < arrayLength(&patch_slots.items)) {
-      patch_slots.items[dst] = slot;
+  ${unorderedCompactBoolWgsl(caps, "pat_cmp", "needs_patch", "&patch_slots.count", "pat_dst")}
+  if (needs_patch) {
+    if (pat_dst < cull.flags.w && pat_dst < arrayLength(&patch_slots.items)) {
+      patch_slots.items[pat_dst] = slot;
     }
   }
 }
 `;
-
-/**
- * Direct GPU-driven Wave 0 root-seed emission from compacted `visible_slots[]`.
- * Dispatches O(N_visible) threads (0 workgroups when `visible_slots.count == 0`),
- * resolving each visible instance's relocated root node IDs directly from the
- * Geometry Product metadata heap. Single-batch views set `batch.x = 0xffffffff`
- * to skip per-slot batch filtering; multi-batch views match `slot_batch[slot]`.
- */
-export const VIEW_GEOMETRY_EMIT_SEEDS_WGSL = /* wgsl */ `
-${GPU_INSTANCE_RECORD_WGSL}
-${GEOMETRY_PRODUCT_GPU_WGSL_V1}
-
-struct SelectionSettings {
-  // x: batch_filter (0xffffffff = all visible slots), y: visible_slots_capacity, z: ref_capacity, w: mode
-  batch: vec4u,
-  reject: vec4u,
-  frame: vec4u,
-  previous_world_to_clip: mat4x4f,
-  // x: node_capacity, y: reserved, z: frontier_word_base, w: max_groups_per_dim
-  tasks: vec4u,
 }
 
-struct TraversalTasks {
-  header: array<atomic<u32>, 16>,
-  records: array<vec4u>,
-}
-
-struct VisibleIndexListRead {
-  count: u32,
-  items: array<u32>,
-}
-
-@group(0) @binding(0) var<uniform> selection: SelectionSettings;
-@group(0) @binding(1) var<storage, read> metadata: array<u32>;
-@group(0) @binding(2) var<storage, read> source: array<EEngineInstanceRecord>;
-@group(0) @binding(3) var<storage, read> visible_slots: VisibleIndexListRead;
-@group(0) @binding(4) var<storage, read> slot_batch: array<u32>;
-@group(0) @binding(5) var<storage, read_write> tasks: TraversalTasks;
-@group(1) @binding(0) var<storage, read_write> dispatch_arguments: array<u32>;
-
-var<workgroup> seed_prefix: array<u32, 64>;
-var<workgroup> seed_base: u32;
-
-@compute @workgroup_size(1)
-fn prepare_emit_seeds_dispatch() {
-  atomicStore(&tasks.header[0], 0u);
-  let slot_count = min(visible_slots.count, selection.batch.y);
-  let groups = (slot_count + 63u) / 64u;
-  let limit = max(selection.tasks.w, 1u);
-  let x = min(groups, limit);
-  dispatch_arguments[0] = x;
-  dispatch_arguments[1] = (groups + max(x, 1u) - 1u) / max(x, 1u);
-  dispatch_arguments[2] = 1u;
-  dispatch_arguments[3] = 0u;
-}
-
-@compute @workgroup_size(64)
-fn emit_visible_seeds(
-  @builtin(workgroup_id) workgroup: vec3u,
-  @builtin(num_workgroups) grid: vec3u,
-  @builtin(local_invocation_index) lane: u32
-) {
-  let at = (workgroup.x + workgroup.y * grid.x) * 64u + lane;
-  let slot_count = min(visible_slots.count, selection.batch.y);
-  var slot = 0u;
-  var geometry = 0u;
-  var root_word_offset = 0u;
-  var root_count = 0u;
-  var asset_valid = false;
-
-  if (at < slot_count && at < arrayLength(&visible_slots.items)) {
-    slot = visible_slots.items[at];
-    let in_batch =
-      selection.batch.x == 0xffffffffu ||
-      (slot < arrayLength(&slot_batch) && slot_batch[slot] == selection.batch.x);
-    if (in_batch && slot < arrayLength(&source)) {
-      let instance = source[slot];
-      geometry = instance.geometry_record_index;
-      let asset = eengine_geometry_product_resolve_asset_v1(
-        &metadata,
-        geometry,
-        eengine_instance_geometry_generation(instance)
-      );
-      if (
-        asset.valid &&
-        asset.root_word_offset <= arrayLength(&metadata) &&
-        asset.root_count <= arrayLength(&metadata) - asset.root_word_offset
-      ) {
-        asset_valid = true;
-        root_word_offset = asset.root_word_offset;
-        root_count = asset.root_count;
-      } else {
-        // Fail-closed sentinel so select_nodes records status |= 1u.
-        root_count = 1u;
-      }
-    }
-  }
-
-  seed_prefix[lane] = root_count;
-  workgroupBarrier();
-  for (var stride = 1u; stride < 64u; stride <<= 1u) {
-    var add = 0u;
-    if (lane >= stride) {
-      add = seed_prefix[lane - stride];
-    }
-    workgroupBarrier();
-    seed_prefix[lane] += add;
-    workgroupBarrier();
-  }
-
-  if (lane == 0u) {
-    let total = seed_prefix[63u];
-    if (total != 0u) {
-      seed_base = atomicAdd(&tasks.header[0], total);
-    } else {
-      seed_base = 0u;
-    }
-  }
-  workgroupBarrier();
-
-  if (root_count != 0u) {
-    let dst_base = seed_base + seed_prefix[lane] - root_count;
-    let max_records = min(selection.tasks.x, arrayLength(&tasks.records));
-    for (var root_index = 0u; root_index < root_count; root_index++) {
-      let dst = dst_base + root_index;
-      if (dst < max_records) {
-        var root_node = 0xffffffffu;
-        if (asset_valid) {
-          root_node = metadata[root_word_offset + root_index];
-        }
-        tasks.records[dst] = vec4u(slot, geometry, root_node, 0u);
-      }
-    }
-  }
-}
-`;
+export const VIEW_GEOMETRY_CULL_INSTANCES_WGSL = viewGeometryCullInstancesWgsl(DEFAULT_CULL_CAPS);

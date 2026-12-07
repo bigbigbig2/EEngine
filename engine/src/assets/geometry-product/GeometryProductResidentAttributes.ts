@@ -19,17 +19,18 @@ export { geometryQueryContentHash } from "./GeometryQueryProduct.js";
 
 const preparedPages = new WeakMap<GeometryPageProductV1, ProductResidentPage>();
 const pageCredits = new WeakMap<GeometryPageProductV1, () => void>();
-const drawPages = new WeakMap<ArrayBuffer, Map<boolean, Promise<ResidentClusterPage>>>();
+const drawPages = new WeakMap<ArrayBuffer, Promise<ResidentClusterPage>>();
 
-export function prepareResidentDrawPage(descriptor: GeometryProductDescriptorV1,
-  pageId: number, bytes: ArrayBuffer, provoking: boolean): Promise<ResidentClusterPage> {
-  let variants = drawPages.get(bytes);
-  if (!variants) { variants = new Map(); drawPages.set(bytes, variants); }
-  let pending = variants.get(provoking);
+export function prepareResidentDrawPage(
+  descriptor: GeometryProductDescriptorV1,
+  pageId: number,
+  bytes: ArrayBuffer
+): Promise<ResidentClusterPage> {
+  let pending = drawPages.get(bytes);
   if (!pending) {
-    pending = prepareResidentClusterPage(descriptor, pageId, bytes, provoking);
-    variants.set(provoking, pending);
-    void pending.catch(() => variants.delete(provoking));
+    pending = prepareResidentClusterPage(descriptor, pageId, bytes);
+    drawPages.set(bytes, pending);
+    void pending.catch(() => drawPages.delete(bytes));
   }
   return pending;
 }

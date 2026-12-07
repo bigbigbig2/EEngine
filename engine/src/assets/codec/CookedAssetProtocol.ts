@@ -86,8 +86,6 @@ export interface CookedGeometryBatch {
   readonly version: typeof COOKED_GEOMETRY_PROTOCOL_VERSION;
   readonly kind: "geometry-batch";
   readonly tasks: readonly CookedAssetTask[];
-  /** Derive provoking topology; false only when every known device has primitive-index. */
-  readonly drawProvoking: boolean;
   /** Already fetched under shared IO/encoded credit; views may share a range. */
   readonly inputs: readonly CookedGeometryBatchInput[];
   readonly registrations?: readonly {

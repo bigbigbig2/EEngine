@@ -43,7 +43,6 @@ export interface GeometryPageLease {
 export interface GeometryPageAllocationRequest {
   readonly bytes: number;
   readonly descriptors: number;
-  readonly topologyWords: number;
 }
 
 interface BankResource {
@@ -112,10 +111,9 @@ export class GeometryProductBytePool {
       () => new OffsetAllocator(profile.initialBankBytes / UNIT_BYTES, nodes)
     );
     this.#active = this.#createBanks(profile.initialBankBytes);
-    const provoking = !device.features.has("primitive-index" as GPUFeatureName);
-    const descriptorBytes = profile.residentDescriptorBytes ?? Math.max(4 * 1024 ** 2, Math.min(
-      provoking ? 128 * 1024 ** 2 : 64 * 1024 ** 2,
-      profile.capacityBytes / (provoking ? 2 : 16)));
+    const descriptorBytes =
+      profile.residentDescriptorBytes ??
+      Math.max(4 * 1024 ** 2, Math.min(64 * 1024 ** 2, profile.capacityBytes / 16));
     try {
       this.residentClusters = new ResidentClusterHeap(device, descriptorBytes);
     } catch (error) {
@@ -278,7 +276,7 @@ export class GeometryProductBytePool {
       Math.ceil(request.bytes / UNIT_BYTES),
       releases.filter(lease => lease.bankIndex === bank).map(lease => lease.allocation)
     ));
-    return payloadFits && this.residentClusters.canAllocateAfterFree(request.descriptors, request.topologyWords, clusters);
+    return payloadFits && this.residentClusters.canAllocateAfterFree(request.descriptors, clusters);
   }
 
   prepareClusters(lease: GeometryPageLease, page: ResidentClusterPage, product: number): ResidentClusterAllocation | undefined {
@@ -287,8 +285,7 @@ export class GeometryProductBytePool {
     if (!this.#leases.has(lease)) {
       throw new Error("Descriptor preparation requires a fresh payload lease");
     }
-    const allocation = this.residentClusters.allocate(page, product, lease.bankIndex, lease.byteOffset,
-      !this.device.features.has("primitive-index" as GPUFeatureName));
+    const allocation = this.residentClusters.allocate(page, product, lease.bankIndex, lease.byteOffset);
     if (allocation) this.#clusterAllocations.set(lease, allocation);
     else this.#lastFailure = "resident-descriptors";
     return allocation;

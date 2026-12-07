@@ -264,9 +264,10 @@ test("Cooked Worker batch validates, transfers, cancels, re-registers and releas
     assert.equal(requests.length, 1, "adjacent pages share one HTTP range");
     assert.ok(pages.every(isPageIntegrityPreverifiedV1));
     assert.equal(preparedResidentPage(pages[0]).triangleCount, 1);
-    // Two pages, each with two ready copies. Include the 80B resident row,
-    // V+T alias bound plus packed indices, group lookup and refine pair.
-    const onePage = 176 + 84 + 80 + (2 + 3 + 1 + 2) * 4 + 4 + 40 + 24 + 8;
+    // Two pages, each with two ready copies. Include the 80B 3-stream resident row,
+    // 192B repacked AoS payload bound, 12B group lookup/offsets, and refine pair
+    // (provoking topology retired in Wave 4).
+    const onePage = 176 + 84 + 80 + 12 + 192 + 40 + 24 + 8;
     assert.equal(preparation.evidence().credit.used.ready, 4 * onePage);
     pages.forEach(releasePreparedPage);
     assert.equal(preparation.evidence().credit.used.total, preparation.evidence().registeredBytes);

@@ -215,9 +215,6 @@ async function prepareBatch(batch: CookedGeometryBatch, staged: StagedInputs): P
   let error: unknown;
   try {
     if (!batch.tasks.length || batch.tasks.length > 16) throw new Error("Geometry batch capacity exceeded");
-    if (typeof batch.drawProvoking !== "boolean") {
-      throw new Error("Geometry batch draw variant is missing");
-    }
     for (const entry of batch.registrations ?? []) {
       if (registrations.has(entry.key)) throw new Error("Repeated immutable geometry registration");
       await verifyGeometryQueryIndexContent(validateGeometryQueryIndex(entry.value.descriptor));
@@ -273,7 +270,7 @@ async function prepareBatch(batch: CookedGeometryBatch, staged: StagedInputs): P
       });
       continue;
     }
-    const output = await prepare(task, inputs, batch.drawProvoking);
+    const output = await prepare(task, inputs);
     const result = output.result;
     results.push(result);
     for (const buffer of output.transfer) transfer.add(buffer);
@@ -299,7 +296,6 @@ async function prepareBatch(batch: CookedGeometryBatch, staged: StagedInputs): P
 async function prepare(
   task: CookedAssetTask,
   inputs: ReadonlyMap<string, Uint8Array<ArrayBuffer>>,
-  drawProvoking: boolean,
 ): Promise<{ result: CookedAssetResult; transfer: Set<ArrayBuffer> }> {
   const header = {
     version: task.version,
@@ -413,8 +409,7 @@ async function prepare(
         phaseMs.attributesSetup += attributeTiming.setupMs - attributeTiming.indexMs;
         phaseMs.attributes += performance.now() - phaseAt - attributeTiming.setupMs;
         phaseAt = performance.now();
-        // Provoking aliases are only consumed by devices without primitive-index.
-        const draw = await prepareResidentDrawPage(registration.descriptor, pageId, bytes, drawProvoking);
+        const draw = await prepareResidentDrawPage(registration.descriptor, pageId, bytes);
         phaseMs.draw += performance.now() - phaseAt;
         const prepared = Object.freeze({ ...numeric, draw });
         transfer.add(draw.rasterRows.buffer);
@@ -423,7 +418,6 @@ async function prepare(
         transfer.add(draw.repackedBytes);
         transfer.add(draw.repackedGroupOffsets.buffer);
         transfer.add(draw.repackedGroupBytes.buffer);
-        transfer.add(draw.topology.buffer);
         transfer.add(draw.groupFirstCluster.buffer);
         transfer.add(bytes);
         if (decoded.queryBytes !== undefined) transfer.add(decoded.queryBytes);

@@ -106,8 +106,6 @@ test("actual shared pool replacement preserves query, dependency, cooldown and r
     assert.equal(b.canAllocateAfterRetiring({ ...request,
       descriptors: a.evidence().residentClusters.descriptorCapacity }, [candidates[0].lease]), false,
       "freeing payload and a lease cannot bypass descriptor capacity");
-    assert.equal(b.canAllocateAfterRetiring({ ...request, topologyWords: 0x100000 }, [candidates[0].lease]), false,
-      "topology capacity is a separate allocation domain");
     assert.equal(planGeometryReplacement({ category: 3, priority: 39 }, candidates,
       pages => b.canAllocateAfterRetiring(request, pages.map(page => page.lease))), undefined);
     assert.equal(planGeometryReplacement({ category: 3, priority: 40 }, candidates,

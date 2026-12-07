@@ -25,9 +25,7 @@ const page = (count) => ({
   repackedBytes: new ArrayBuffer(16),
   repackedGroupOffsets: new Uint32Array(0),
   repackedGroupBytes: new Uint32Array(0),
-  topology: new Uint32Array(0),
-  groupFirstCluster: new Uint32Array(0),
-  provoking: false
+  groupFirstCluster: new Uint32Array(0)
 });
 
 test("resident descriptors negotiate independently of payload capacity and cannot exceed device limits", () => {
@@ -48,15 +46,15 @@ test("resident descriptors negotiate independently of payload capacity and canno
 
 test("descriptor exhaustion remains distinguishable from payload exhaustion, frees and retries without changing identity", () => {
   const gpu = device(), heap = new ResidentClusterHeap(gpu, MiB);
-  const first = heap.allocate(page(10000), 2, 1, 16, false);
+  const first = heap.allocate(page(10000), 2, 1, 16);
   assert.ok(first);
-  assert.equal(heap.allocate(page(5000), 2, 1, 16, false), undefined);
+  assert.equal(heap.allocate(page(5000), 2, 1, 16), undefined);
   assert.equal(heap.evidence().lastFailure, "descriptors");
   assert.equal(heap.evidence().allocationFailures, 1);
   assert.equal(heap.evidence().usedDescriptors, 10000);
   assert.throws(() => heap.destroy(), /page readers/);
   heap.release(first);
-  const next = heap.allocate(page(5000), 2, 1, 16, false);
+  const next = heap.allocate(page(5000), 2, 1, 16);
   assert.ok(next);
   assert.ok(next.generation > first.generation);
   assert.equal(heap.evidence().usedDescriptors, 5000);
@@ -64,6 +62,12 @@ test("descriptor exhaustion remains distinguishable from payload exhaustion, fre
   assert.equal(heap.evidence().usedDescriptors, 0);
   heap.destroy();
   assert.equal(geometryProductGpuBudgetEvidence(gpu).metadataBytes, 0);
+
+  // Wave 4: devices without primitive-index get the full descriptor heap (no 1/8th provoking split).
+  const portableGpu = { ...device(), features: new Set() };
+  const portableHeap = new ResidentClusterHeap(portableGpu, MiB);
+  assert.equal(portableHeap.descriptorCapacity, Math.floor((MiB - 64) / 80));
+  portableHeap.destroy();
 });
 
 test("page-pool diagnostics report a failed descriptor domain while payload storage is still available", () => {

@@ -6,7 +6,7 @@
  *   heap[0] = descriptorCapacity
  *   heap[1] = cullWordBase      (word offset of HotCullCluster[capacity])
  *   heap[2] = coldWordBase      (word offset of ColdClusterMeta[capacity])
- *   heap[3] = topologyWordBase  (word offset of optional !primitive-index topology words)
+ *   heap[3] = 0                 (reserved)
  *
  * Slot `s` (`1..cap-1`):
  *   - HotRasterCluster (32 B = 8 words, 2/cache-line): at word `s * 8` (0 base offset!)
@@ -23,8 +23,8 @@ export const RESIDENT_CLUSTER_WORDS = HOT_RASTER_CLUSTER_WORDS + HOT_CULL_CLUSTE
 export const RESIDENT_CLUSTER_BYTES = RESIDENT_CLUSTER_WORDS * 4; // 80 B total across 3 streams
 export const RESIDENT_CLUSTER_MAX_SLOT = 0x00fffffe;
 
-/** Unified Wave 2 <-> Wave 4 cluster routing threshold: <= 32 px goes Micro-VisBuffer (W2) / SW Compute (W4). */
-export const SW_CLUSTER_MAX_EXTENT_PX = 32.0;
+/** Unified Wave 2 <-> Wave 4 cluster routing threshold (calibrated 24.0 <= 32.0 px for 24.8 safety). */
+export const SW_CLUSTER_MAX_EXTENT_PX = 24.0;
 
 /** AoS attribute stride codes packed into HotRasterCluster.counts_format_flags bits 22..23. */
 export const RESIDENT_AOS_STRIDE_NONE = 0; // 0 u32: Position-only
@@ -51,7 +51,7 @@ export const HOT_CULL_CLUSTER_OFFSETS = Object.freeze({
 export const COLD_CLUSTER_META_OFFSETS = Object.freeze({
   generation: 0,
   clusterId: 1,
-  topology: 2,        // topology word offset or 0xffffffff when primitive-index enabled
+  reserved: 2,
   productMaterial: 3  // (product & 0xffff) | ((material & 0xffff) << 16)
 });
 
@@ -133,7 +133,7 @@ struct HotCullCluster {
 struct ColdClusterMeta {
   generation: u32,
   cluster_id: u32,
-  topology: u32,
+  reserved: u32,
   product_material: u32,
 }
 

@@ -79,7 +79,7 @@ export function nativeTransparencyDescriptor(
     layers: "insert" | "shade" | "temporal";
     clouds?: boolean;
     fog?: boolean;
-    provoking?: boolean;
+    indirectFirstInstance?: boolean;
     bankCount?: number;
   }
 ): AppearanceRenderDescriptor {
@@ -171,7 +171,15 @@ export function nativeTransparencyDescriptor(
   const scalar = (name: string, fallback: string): string =>
     effectiveProgram.outputs[name] ? `values[${effectiveProgram.outputs[name]![0]}u]` : fallback;
   const bankCount = profile.bankCount ?? 4;
-  const shader = nativePacketVisibilityShader(effectiveProgram, phaseMaterialLayout, bankCount, profile.provoking ?? true, {
+  const shader = nativePacketVisibilityShader(
+    effectiveProgram,
+    phaseMaterialLayout,
+    bankCount,
+    {
+      primitiveIndex: false,
+      indirectFirstInstance: profile.indirectFirstInstance ?? true
+    },
+    {
     lit: profile.layers === "shade" && !profile.unlit,
     feedback: phaseNeedsFeedback,
     voidOutput: profile.layers === "insert",

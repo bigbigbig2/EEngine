@@ -796,7 +796,7 @@ export class GpuNativeMaterialScene {
         }
         if (profileMeta.transparent) {
           const td = nextTransparency(src.program, binding.layoutEntries, {
-            provoking: !preflightDevice.features.has("primitive-index" as GPUFeatureName),
+            indirectFirstInstance: preflightDevice.features.has("indirect-first-instance" as GPUFeatureName),
             unlit: profileMeta.unlit,
             physical: this.physicalSun,
             vsmFilter: this.vsmFilter,
@@ -1434,11 +1434,14 @@ export class GpuNativeMaterialScene {
       }
       const source = routedSources[index]!;
       if (this.materialProfiles[index]!.transparent) {
+        const indirectFirstInstance = this.graphics.device.features.has(
+          "indirect-first-instance" as GPUFeatureName
+        );
         complete.push({
           ...source,
           forward: {
             descriptor: this.transparencyDescriptorBuilder(source.program, bindings[index]!.layoutEntries, {
-              provoking: !this.graphics.device.features.has("primitive-index" as GPUFeatureName),
+              indirectFirstInstance,
               unlit: this.materialProfiles[index]!.unlit,
               physical: this.physicalSun,
               vsmFilter: this.vsmFilter,
@@ -1448,7 +1451,7 @@ export class GpuNativeMaterialScene {
               bankCount: this.geometryBankCount
             }),
             insertion: this.transparencyDescriptorBuilder(source.program, bindings[index]!.layoutEntries, {
-              provoking: !this.graphics.device.features.has("primitive-index" as GPUFeatureName),
+              indirectFirstInstance,
               unlit: true,
               physical: false,
               vsmFilter: this.vsmFilter,
@@ -1456,7 +1459,7 @@ export class GpuNativeMaterialScene {
               bankCount: this.geometryBankCount
             }),
             temporal: this.transparencyDescriptorBuilder(source.program, bindings[index]!.layoutEntries, {
-              provoking: !this.graphics.device.features.has("primitive-index" as GPUFeatureName),
+              indirectFirstInstance,
               unlit: true,
               physical: false,
               vsmFilter: this.vsmFilter,
