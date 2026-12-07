@@ -1888,7 +1888,10 @@ export class NativeSurface {
         state.width,
         state.height
       ]);
-    } else if (state.bins.queue !== null || state.routes.length === 0 || state.deferredGbuf !== undefined) {
+    } else if (
+      state.deferredProfile === undefined &&
+      (state.bins.queue !== null || state.routes.length === 0 || state.deferredGbuf !== undefined)
+    ) {
       attachments.push({
         view: createNativeTextureView(target),
         loadOp: "clear",

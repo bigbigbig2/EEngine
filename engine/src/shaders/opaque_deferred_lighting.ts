@@ -333,6 +333,7 @@ export function opaqueDeferredLocalLightWgsl(profile: OpaqueDeferredLightingDesc
   );
   return /* wgsl */ `
 ${DEFERRED_SETTINGS_AND_VIEW_WGSL}
+${ENVIRONMENT_BRDF_WGSL}
 ${localLighting.source}
 ${XE_GTAO_DIRECTIONAL_WGSL}
 ${NATIVE_SURFACE_OCCLUSION_WGSL}
@@ -480,6 +481,7 @@ fn saturate(value: f32) -> f32 {
   return clamp(value, 0.0, 1.0);
 }
 ${LIGHT_DATABASE_READ_WGSL}
+${ENVIRONMENT_BRDF_WGSL}
 ${LIGHTING_BRDF_TYPES_WGSL}
 ${LIGHTING_BRDF_MATH_WGSL}
 ${ltcGgxWgsl(true)}
@@ -613,12 +615,13 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
   var coat_factor = 0.0;
   var coat_rough = 1.0;
   var coat_normal = mapped_normal;
+  let has_trans_p1 = (rt2.y & ${OPAQUE_DEFERRED_FLAG_TRANSLUCENT}u) != 0u;
   if (has_coat) {
     let ext_w = unpack4x8unorm(rt3.w);
     coat_factor = ext_w.x;
     if (coat_factor > 0.0) {
       coat_rough = max(ext_w.y, 0.04);
-      coat_normal = deferred_oct_decode(unpack2x16snorm(rt3.y));
+      coat_normal = deferred_unpack_coat_normal(rt3.y, has_trans_p1);
     }
   }
 
@@ -761,6 +764,7 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
       translucency_w = tz.a;
       if (has_coat) {
         sub_thick = ext_w.w;
+        sub_power = deferred_unpack_oct12_subpower(rt3.y);
       } else {
         let ty = unpack4x8unorm(rt3.y);
         sub_thick = ty.x;
@@ -1296,6 +1300,7 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
   let mapped_normal = deferred_oct_decode(unpack2x16snorm(rt2.x));
   let view_dir = native_safe_normal(settings.camera_position_exposure.xyz - position, mapped_normal);
   let has_coat = (rt2.y & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u;
+  let has_trans_m = (rt2.y & ${OPAQUE_DEFERRED_FLAG_TRANSLUCENT}u) != 0u;
   let roughness = max(textureLoad(deferred_rt1, vec2i(pixel), 0).a, 0.04);
   let glossy_w_base = restir_glossy_weight(roughness);
   var coat_rough = 1.0;
@@ -1306,7 +1311,7 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
     let ext_w = unpack4x8unorm(rt3.w);
     if (ext_w.x > 0.0) {
       coat_rough = max(ext_w.y, 0.04);
-      coat_normal = deferred_oct_decode(unpack2x16snorm(rt3.y));
+      coat_normal = deferred_unpack_coat_normal(rt3.y, has_trans_m);
       glossy_w_coat = restir_glossy_weight(coat_rough);
     }
   }
@@ -1772,6 +1777,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let pixel = id.xy;
   let reverse_z = textureLoad(scene_depth, vec2i(pixel), 0);
   if (!(reverse_z > 0.0 && reverse_z <= 1.0)) {
+    textureStore(hdr, vec2i(pixel), vec4f(0.0, 0.0, 0.0, 1.0));
     textureStore(temporal_response, vec2i(pixel), vec4f(0.0, 1.0, 0.0, 0.0));
     return;
   }
@@ -1869,7 +1875,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         let ext_w = unpack4x8unorm(rt3.w);
         let cf = ext_w.x;
         let cr = max(ext_w.y, 0.04);
-        let cn = deferred_oct_decode(unpack2x16snorm(rt3.y));
+        let cn = deferred_unpack_coat_normal(rt3.y, has_translucent);
         let coat_no_h = saturate(dot(cn, h));
         coat_no_l = saturate(dot(cn, sun_dir));
         let coat_a = max(cr * cr, 0.002);
@@ -1901,6 +1907,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
             sub_pow = max(0.5 + sub_p.y * 63.5, 0.5);
           } else {
             sub_thick = saturate(unpack4x8unorm(rt3.w).w);
+            sub_pow = max(deferred_unpack_oct12_subpower(rt3.y), 0.5);
           }
           let fwd = exp2(saturate(dot(direction, -sun_dir)) * sub_pow - sub_pow);
           let back = saturate(no_l_raw * sub_thick + (1.0 - sub_thick)) * 0.5;
@@ -1918,7 +1925,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
           var incident = atmosphere_sun_irradiance_uniform(position, native_physical_sun);
           ${clouds ? "incident *= cloud_solar_world(position);" : ""}
           let base_a = max(mat_roughness * mat_roughness, 0.002);
-          let spec_b = deferred_brdf_ggx(no_l, no_v, no_h, vo_h, mat_f0, base_a);
+          let sun_dfg = sample_environment_dfg(environment_dfg, environment_sampler, no_v, mat_roughness);
+          let spec_b = deferred_brdf_ggx(no_l, no_v, no_h, vo_h, mat_f0, base_a) *
+            environment_dfg_energy_compensation(sun_dfg, mat_f0);
           let diff_brdf = mat_diffuse * RECIPROCAL_PI;
           var diff_term = diff_brdf * (no_l * vis);
           var transmitted = vec3f(0.0);
@@ -2034,7 +2043,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       let ext_w = unpack4x8unorm(rt3.w);
       let coat_factor = ext_w.x;
       let coat_roughness = max(ext_w.y, 0.04);
-      let coat_normal = deferred_oct_decode(unpack2x16snorm(rt3.y));
+      let coat_normal = deferred_unpack_coat_normal(rt3.y, has_translucent);
       let coat_n_dot_v = dot(coat_normal, direction);
       let coat_fresnel = environment_clearcoat_fresnel(coat_n_dot_v, coat_factor);
       base_attenuation = 1.0 - coat_fresnel;
@@ -2126,7 +2135,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       let select_coat = allow_coat && has_coat && coat_w.x > 0.02 && coat_alpha < max_alpha && lighting_mode != 6u;
       let select_base = !select_coat && base_alpha < max_alpha && lighting_mode != 7u;
       if (select_coat || select_base) {
-        let target_n = select(normal, deferred_oct_decode(unpack2x16snorm(rt3.y)), select_coat);
+        let target_n = select(normal, deferred_unpack_coat_normal(rt3.y, has_translucent), select_coat);
         let gather = deferred_sample_reflection(pixel, reverse_z, target_n, select(0u, 1u, select_coat));
         let route_w = sssr_roughness_weight(select(base_alpha, coat_alpha, select_coat), max_alpha) * refl_strength;
         let inv_exp = 1.0 / max(settings.camera_position_exposure.w, 1.0e-20);
@@ -2146,7 +2155,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     let n_dot_v_p3 = saturate(dot(normal, direction));
     let dfg = sample_environment_dfg(environment_dfg, environment_sampler, n_dot_v_p3, mat_roughness);
     let base_specular_ao = ${directionalAo ? "eengine_specular_ao_cones(reflect(-direction, normal), bent_normal, ao_p3, mat_roughness)" : "eengine_specular_ao_lagarde(dot(normal, direction), ao_p3, mat_roughness)"};
-    let spec_weight_p3 = environment_dfg_single_scatter(dfg, mat_f0);
+    let spec_weight_p3 = environment_dfg_multi_scatter(dfg, mat_f0);
     let specular = radiance * spec_weight_p3 * base_specular_ao;
     if (lighting_mode == 2u) {
       env = diffuse * base_attenuation;
@@ -2171,7 +2180,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       ${
         allowCoat
           ? `if (has_coat) {
-        af_coat_n = deferred_oct_decode(unpack2x16snorm(rt3.y));
+        af_coat_n = deferred_unpack_coat_normal(rt3.y, has_translucent);
         af_coat_r = max(unpack4x8unorm(rt3.w).y, 0.04);
       }`
           : ""

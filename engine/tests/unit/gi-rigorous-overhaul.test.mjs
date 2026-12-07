@@ -43,8 +43,8 @@ test("Profile-adaptive 4x4 (perf) / 8x8 (quality) octahedral probes preserve exa
   const temp4 = giScreenProbeOctTemporalWgsl(4);
   const spat4 = giScreenProbeOctSpatialShWgsl(4);
   assert.ok(trace4.includes("const GI_OCT_SIZE: u32 = 4u;"));
-  assert.ok(temp4.includes("@compute @workgroup_size(4, 4)"));
-  assert.ok(spat4.includes("@compute @workgroup_size(4, 4)"));
+  assert.ok(temp4.includes("@compute @workgroup_size(4, 4, 4)"));
+  assert.ok(spat4.includes("@compute @workgroup_size(4, 4, 4)"));
   assert.ok(spat4.includes("for (var stride = 8u; stride > 0u; stride >>= 1u)"));
 });
 
@@ -67,8 +67,8 @@ test("Pass 3A uses 2x2 bilinear probe blend, 2x2 octahedral bilinear interpolati
   assert.ok(src.includes("var<workgroup> wg_prev_coords: array<vec2i, 4>;"));
   assert.ok(src.includes("var<workgroup> wg_prev_normals: array<vec3f, 4>;"));
   assert.ok(src.includes("var<workgroup> wg_prev_weights: array<f32, 4>;"));
-  assert.ok(src.includes("var<workgroup> wg_prev_count: u32;"));
-  assert.ok(src.includes("for (var k = 0u; k < wg_prev_count; k++)"));
+  assert.ok(src.includes("var<workgroup> wg_prev_count: array<u32, 1>;"));
+  assert.ok(src.includes("for (var k = 0u; k < pCnt; k++)"));
   assert.ok(src.includes("let fCoord = pOctUv * f32(GI_OCT_SIZE) - vec2f(0.5);"));
   assert.ok(!src.includes("softCap"));
   assert.ok(!/rg16float/.test(src));

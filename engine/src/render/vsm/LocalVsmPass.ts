@@ -551,29 +551,7 @@ export class LocalVsmPass {
     const totalWords = Math.ceil(totalEntries / 32);
     const clearWorkItems = Math.max(totalWords, plan.faceCount * 43, LOCAL_VSM_MAX_FACES);
 
-    // 1a. Clear per-frame scratch + invalidate stale slots (dedicated compute pass for strict storage visibility)
-    const clearPass = beginNativeComputePass(command, SCOPE_LOCAL_VSM_DEMAND, {
-      label: "LocalVSM/clear_and_invalidate",
-    });
-    clearPass.setPipeline(clearFramePipe);
-    clearPass.setBindGroup(
-      0,
-      makeAllocGroup(clearFramePipe, "LocalVSM/clear_frame", [0, 5, 7, 8, 9, 10, 11])
-    );
-    clearPass.dispatchWorkgroups(Math.ceil(clearWorkItems / 64));
-
-    clearPass.setPipeline(invalidatePipe);
-    clearPass.setBindGroup(
-      0,
-      makeAllocGroup(invalidatePipe, "LocalVSM/invalidate", [0, 1, 2, 3, 4])
-    );
-    clearPass.dispatchWorkgroups(Math.ceil(localSlotCount / 64));
-    clearPass.end();
-
-    // 1b. Receiver-driven half-res (2x2 stride) demand marking (lock-free read-before-atomicOr)
-    const demandPass = beginNativeComputePass(command, SCOPE_LOCAL_VSM_DEMAND, {
-      label: "LocalVSM/demand",
-    });
+    // V2-W1: Merge stages 1a-2c (clear/invalidate/demand/touch/collect/allocate/finalize) into ONE GPUComputePassEncoder.
     const demandGroup = this.bindGroups.create(this.device, {
       label: "LocalVSM/demand_bg",
       layout: demandPipe.getBindGroupLayout(0),
@@ -585,59 +563,58 @@ export class LocalVsmPass {
         { binding: 4, resource: { buffer: requestedBitsBuf } },
       ],
     });
-    demandPass.setPipeline(demandPipe);
-    demandPass.setBindGroup(0, demandGroup);
     const qW = Math.ceil(inputs.width / 4);
     const qH = Math.ceil(inputs.height / 4);
-    demandPass.dispatchWorkgroups(Math.ceil(qW / 8), Math.ceil(qH / 8));
-    demandPass.end();
 
-    // 2a. Cache-hit touch + free/LRU slot collection
-    const touchPass = beginNativeComputePass(command, SCOPE_LOCAL_VSM_ALLOCATE, {
-      label: "LocalVSM/touch_and_collect",
+    const allocPass = beginNativeComputePass(command, SCOPE_LOCAL_VSM_ALLOCATE, {
+      label: "LocalVSM/demand_and_allocate",
     });
-    touchPass.setPipeline(touchPipe);
-    touchPass.setBindGroup(
+    allocPass.setPipeline(clearFramePipe);
+    allocPass.setBindGroup(
+      0,
+      makeAllocGroup(clearFramePipe, "LocalVSM/clear_frame", [0, 5, 7, 8, 9, 10, 11])
+    );
+    allocPass.dispatchWorkgroups(Math.ceil(clearWorkItems / 64));
+
+    allocPass.setPipeline(invalidatePipe);
+    allocPass.setBindGroup(
+      0,
+      makeAllocGroup(invalidatePipe, "LocalVSM/invalidate", [0, 1, 2, 3, 4])
+    );
+    allocPass.dispatchWorkgroups(Math.ceil(localSlotCount / 64));
+
+    allocPass.setPipeline(demandPipe);
+    allocPass.setBindGroup(0, demandGroup);
+    allocPass.dispatchWorkgroups(Math.ceil(qW / 8), Math.ceil(qH / 8));
+
+    allocPass.setPipeline(touchPipe);
+    allocPass.setBindGroup(
       0,
       makeAllocGroup(touchPipe, "LocalVSM/touch", [0, 1, 2, 4, 5, 6, 9, 11])
     );
-    touchPass.dispatchWorkgroups(Math.ceil(totalWords / 64));
-    touchPass.end();
+    allocPass.dispatchWorkgroups(Math.ceil(totalWords / 64));
 
-    const collectPass = beginNativeComputePass(command, SCOPE_LOCAL_VSM_ALLOCATE, {
-      label: "LocalVSM/collect_free",
-    });
-    collectPass.setPipeline(collectFreePipe);
-    collectPass.setBindGroup(
+    allocPass.setPipeline(collectFreePipe);
+    allocPass.setBindGroup(
       0,
       makeAllocGroup(collectFreePipe, "LocalVSM/collect_free", [0, 4, 9])
     );
-    collectPass.dispatchWorkgroups(Math.ceil(localSlotCount / 64));
-    collectPass.end();
+    allocPass.dispatchWorkgroups(Math.ceil(localSlotCount / 64));
 
-    // 2b. Allocate misses & emit dirty work
-    const allocPass = beginNativeComputePass(command, SCOPE_LOCAL_VSM_ALLOCATE, {
-      label: "LocalVSM/allocate",
-    });
     allocPass.setPipeline(allocatePipe);
     allocPass.setBindGroup(
       0,
       makeAllocGroup(allocatePipe, "LocalVSM/allocate_misses", [0, 1, 2, 3, 4, 7, 8, 9, 11])
     );
     allocPass.dispatchWorkgroups(Math.ceil(localSlotCount / 64));
-    allocPass.end();
 
-    // 2c. Finalize indirect draw arguments
-    const finalizePass = beginNativeComputePass(command, SCOPE_LOCAL_VSM_ALLOCATE, {
-      label: "LocalVSM/finalize",
-    });
-    finalizePass.setPipeline(finalizePipe);
-    finalizePass.setBindGroup(
+    allocPass.setPipeline(finalizePipe);
+    allocPass.setBindGroup(
       0,
       makeAllocGroup(finalizePipe, "LocalVSM/finalize_indirect", [0, 7, 9, 10, 11])
     );
-    finalizePass.dispatchWorkgroups(1);
-    finalizePass.end();
+    allocPass.dispatchWorkgroups(1);
+    allocPass.end();
 
     // 3. Mesh + VG cluster culling against active dirty faces & dirty pages (0 workgroups when cached!)
     const winnerGeo = nativeWinnerGeometry(localExecution, inputs.runtime);
@@ -725,31 +702,23 @@ export class LocalVsmPass {
 
     let clearedDirty = false;
     localExecution.selectBatches(command, (first) => {
+      // V2-W1: Merge per-batch reset + prepCull + indirect cull into ONE GPUComputePassEncoder.
+      const cullPass = beginNativeComputePass(command, SCOPE_LOCAL_VSM_RASTER, {
+        label: "LocalVSM/prep_and_cull",
+      });
       if (!first) {
-        const resetPass = beginNativeComputePass(command, SCOPE_LOCAL_VSM_RASTER, {
-          label: "LocalVSM/reset_batch_indirect",
-        });
-        resetPass.setPipeline(finalizePipe);
-        resetPass.setBindGroup(
+        cullPass.setPipeline(finalizePipe);
+        cullPass.setBindGroup(
           0,
           makeAllocGroup(finalizePipe, "LocalVSM/finalize_indirect_batch", [0, 7, 9, 10, 11])
         );
-        resetPass.dispatchWorkgroups(1);
-        resetPass.end();
+        cullPass.dispatchWorkgroups(1);
       }
+      cullPass.setPipeline(prepCullPipe);
+      cullPass.setBindGroup(0, prepCullGroup0);
+      cullPass.setBindGroup(1, prepCullGroup1);
+      cullPass.dispatchWorkgroups(1);
 
-      const prepCullPass = beginNativeComputePass(command, SCOPE_LOCAL_VSM_RASTER, {
-        label: "LocalVSM/prep_cull",
-      });
-      prepCullPass.setPipeline(prepCullPipe);
-      prepCullPass.setBindGroup(0, prepCullGroup0);
-      prepCullPass.setBindGroup(1, prepCullGroup1);
-      prepCullPass.dispatchWorkgroups(1);
-      prepCullPass.end();
-
-      const cullPass = beginNativeComputePass(command, SCOPE_LOCAL_VSM_RASTER, {
-        label: "LocalVSM/cull_and_bin",
-      });
       cullPass.setPipeline(cullPipe);
       cullPass.setBindGroup(0, cullGroup0);
       cullPass.setBindGroup(1, cullGroup1);

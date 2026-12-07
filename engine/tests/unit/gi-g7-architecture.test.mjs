@@ -34,8 +34,8 @@ test("Wave 3 two-stage safe ray origin, coplanar probe attenuation, and confiden
   assert.ok(trace4.includes("let minBias = select(0.095, 0.30, outsideFine);"));
 
   const spat4 = giScreenProbeOctSpatialShWgsl(4);
-  assert.ok(spat4.includes("var<workgroup> wg_coplanar_cnt: atomic<u32>;"));
-  assert.ok(spat4.includes("let isolatedAtten = select(1.0, 0.55, coplanarNbrs < 2u && wg_center_hist < 4.0);"));
+  assert.ok(spat4.includes("var<workgroup> wg_coplanar_cnt: array<atomic<u32>, 4>;"));
+  assert.ok(spat4.includes("let isolatedAtten = select(1.0, 0.55, coplanarNbrs < 2u && wg_center_hist[pSlot] < 4.0);"));
 
   const nsSrc = readFileSync(new URL("../../src/shaders/native/native_surface.ts", import.meta.url), "utf8");
   assert.ok(nsSrc.includes("let conf_gate = smoothstep(0.25, 0.70, saturate(probe.visibility.a));"));

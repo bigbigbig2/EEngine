@@ -279,7 +279,60 @@ function compileSceneGraph(
     usesDeferred &&
     frame.job.prepared.execution.hasScheme2BMrtRoutes &&
     frame.job.prepared.execution.graphics.diagnosticExperiment.disableScheme2B !== true;
-  const vtFeedbackImportId = vtFeedback;
+  // Amortize 1/8 HW VT feedback & fold_hw_feedback to 1/4-rate in steady static views
+  // (still 6x faster than VirtualTextureResidency's 24-frame LRU holdWindow); run at full
+  // 60 Hz during warmup, camera motion, scene/instance changes, or while any VT page is pending.
+  let hwVtLastFrame = -1;
+  let hwVtLastActive = false;
+  let hwVtLastSceneRev = -1;
+  let hwVtLastInstRev = -1;
+  let hwVtLastViewProj: Float32Array | null = null;
+  const shouldRunHwVtFeedbackFor = (frame: SceneFrameBindings): boolean => {
+    if (
+      !scheme2bEnabledFor(frame) ||
+      frame.virtualTextures?.frameFeedback === undefined ||
+      !frame.job.prepared.execution.hasVtFeedbackRoutes
+    ) {
+      return false;
+    }
+    if (hwVtLastFrame === frame.frameIndex) {
+      return hwVtLastActive;
+    }
+    const mat = frame.job.worldToClipMatrix;
+    let moved = !mat || hwVtLastViewProj === null;
+    if (!moved && mat && hwVtLastViewProj) {
+      for (let i = 0; i < 16; i++) {
+        if (mat[i] !== hwVtLastViewProj[i]) {
+          moved = true;
+          break;
+        }
+      }
+    }
+    if (mat) {
+      if (!hwVtLastViewProj) {
+        hwVtLastViewProj = new Float32Array(16);
+      }
+      for (let i = 0; i < 16; i++) {
+        hwVtLastViewProj[i] = mat[i] ?? 0;
+      }
+    }
+    const changed =
+      moved ||
+      frame.sceneRevision !== hwVtLastSceneRev ||
+      frame.instanceRevision !== hwVtLastInstRev;
+    hwVtLastSceneRev = frame.sceneRevision;
+    hwVtLastInstRev = frame.instanceRevision;
+    const vtState = frame.virtualTextures.state();
+    const active =
+      changed ||
+      frame.frameIndex < 32 ||
+      !vtState.complete ||
+      vtState.pending > 0 ||
+      (frame.frameIndex & 3) === 0;
+    hwVtLastFrame = frame.frameIndex;
+    hwVtLastActive = active;
+    return active;
+  };
   const makeScheme2BContext = (
     currentDeferredGbuf: ResourceId | undefined,
     currentVtFeedback: ResourceId | undefined,
@@ -301,11 +354,10 @@ function compileSceneGraph(
                 PHYSICAL_LIGHTING_DIAGNOSTICS[
                   frame.view.environment.scene.physical_environment.lightingDiagnostic ?? "all"
                 ],
-              temporalActive: frameTemporalPolicy(request) !== "bypass",
-              vtFeedbackActive: frame.virtualTextures?.frameFeedback !== undefined
+              temporalActive: frameTemporalPolicy(request) !== "bypass"
             };
           },
-          resolveDraw: (resources, recovery) => {
+          resolveDraw: (resources, recovery, vtFeedbackTarget) => {
             const frame = nativeFrame.bindings;
             if (!scheme2bEnabledFor(frame)) return undefined;
             const material = frame.runtime.nativeMaterials!;
@@ -327,10 +379,7 @@ function compileSceneGraph(
               onRt2Cleared: !recovery
                 ? () => owners.surface.markDeferredRt2ClearedByScheme2B(frame.frameIndex)
                 : undefined,
-              vtFeedback:
-                vtFeedbackImportId !== undefined
-                  ? (resources.get(vtFeedbackImportId) as GPUBuffer)
-                  : frame.virtualTextures?.frameFeedback,
+              vtFeedbackTarget: shouldRunHwVtFeedbackFor(frame) ? vtFeedbackTarget : undefined,
               surfaceWeatherUniform:
                 swId !== undefined ? (resources.get(swId) as GPUBuffer) : undefined,
               precipitationOcclusionPacked:
@@ -377,6 +426,9 @@ function compileSceneGraph(
   if (result.vtFeedback !== undefined) {
     vtFeedback = result.vtFeedback;
   }
+  const hwVtFeedbackIds = result.vtFeedbackIds;
+  const hwVtFeedbackW = Math.max(1, Math.ceil(request.internalWidth / 8));
+  const hwVtFeedbackH = Math.max(1, Math.ceil(request.internalHeight / 8));
   const fogParamsResource: ResourceId | undefined = request.fog
     ? graph.import_resource(
         "Fog/parameters",
@@ -445,7 +497,6 @@ function compileSceneGraph(
   const prepareExecutionTiles = (data: { bindings: SceneFrameBindings }, resources: { get(id: ResourceId): unknown }) => {
     const frame = data.bindings;
     const scheme2bActive = scheme2bEnabledFor(frame);
-    const mrtVtProbeActive = scheme2bActive && frame.virtualTextures?.frameFeedback !== undefined;
     owners.surface.tiles.prepareNow({
       width: request.internalWidth,
       height: request.internalHeight,
@@ -455,15 +506,13 @@ function compileSceneGraph(
       instances: frame.job.prepared.execution.instances,
       generation: 1,
       generationSource: frame.job.prepared.execution.refs,
-      mrtVtPhase: mrtVtProbeActive ? frame.frameIndex & 31 : 0xffffffff,
-      microDispatch:
-        scheme2bActive && !mrtVtProbeActive
-          ? {
-              buffer: frame.job.prepared.execution.microDispatchArgs,
-              tilesOffset: VIEW_GEOMETRY_DISPATCH_OFFSETS.microTiles,
-              denseOffset: VIEW_GEOMETRY_DISPATCH_OFFSETS.microDense
-            }
-          : undefined
+      microDispatch: scheme2bActive
+        ? {
+            buffer: frame.job.prepared.execution.microDispatchArgs,
+            tilesOffset: VIEW_GEOMETRY_DISPATCH_OFFSETS.microTiles,
+            denseOffset: VIEW_GEOMETRY_DISPATCH_OFFSETS.microDense
+          }
+        : undefined
     });
   };
   const executionTilesImported = graph.import_resource(
@@ -1495,14 +1544,13 @@ function compileSceneGraph(
       hasDeferredCoat: material.hasDeferredCoat,
       hasDeferredTranslucency: material.hasDeferredTranslucency,
       hasAmbientFill: frame.view.environment.lights.hasAmbientFill,
-      microDispatch:
-        scheme2bEnabledFor(frame) && frame.virtualTextures?.frameFeedback === undefined
-          ? {
-              buffer: frame.job.prepared.execution.microDispatchArgs,
-              tilesOffset: VIEW_GEOMETRY_DISPATCH_OFFSETS.microTiles,
-              denseOffset: VIEW_GEOMETRY_DISPATCH_OFFSETS.microDense
-            }
-          : undefined
+      microDispatch: scheme2bEnabledFor(frame)
+        ? {
+            buffer: frame.job.prepared.execution.microDispatchArgs,
+            tilesOffset: VIEW_GEOMETRY_DISPATCH_OFFSETS.microTiles,
+            denseOffset: VIEW_GEOMETRY_DISPATCH_OFFSETS.microDense
+          }
+        : undefined
     };
     owners.surface.prepareFrameNow(surfaceFrame);
     return surfaceFrame;
@@ -2634,13 +2682,25 @@ function compileSceneGraph(
       hasOit ? "transparency" : "surface",
       "VirtualTexture",
       () =>
-        graph.add("VT/feedback finalize and delayed readback", nativeFrame, (data, _resources, context) => {
+        graph.add("VT/feedback finalize and delayed readback", nativeFrame, (data, resources, context) => {
           if (data.bindings.finalizeVirtualTexture) {
-            data.bindings.virtualTextures!.finishFeedback(context.encoder as GPUCommandContext);
+            const frame = data.bindings;
+            const useHwFold = hwVtFeedbackIds !== undefined && shouldRunHwVtFeedbackFor(frame);
+            frame.virtualTextures!.finishFeedback(
+              context.encoder as GPUCommandContext,
+              useHwFold
+                ? {
+                    idsView: resolveTextureView(resources.get(hwVtFeedbackIds)),
+                    width: hwVtFeedbackW,
+                    height: hwVtFeedbackH
+                  }
+                : undefined
+            );
           }
         })
     );
     for (const resource of vtResources) finish.read(resource);
+    if (hwVtFeedbackIds !== undefined) finish.read(hwVtFeedbackIds);
     finish.write(vtFeedback);
     finish.make_side_effect();
   }
@@ -2927,13 +2987,25 @@ function compileSceneGraph(
   }
   if (vtFeedback !== undefined && hasSeparateTranslucency) {
     const finish = graph.withStage("separate-translucency", "VirtualTexture", () =>
-      graph.add("VT/feedback finalize and delayed readback", nativeFrame, (data, _resources, context) => {
+      graph.add("VT/feedback finalize and delayed readback", nativeFrame, (data, resources, context) => {
         if (data.bindings.finalizeVirtualTexture) {
-          data.bindings.virtualTextures!.finishFeedback(context.encoder as GPUCommandContext);
+          const frame = data.bindings;
+          const useHwFold = hwVtFeedbackIds !== undefined && shouldRunHwVtFeedbackFor(frame);
+          frame.virtualTextures!.finishFeedback(
+            context.encoder as GPUCommandContext,
+            useHwFold
+              ? {
+                  idsView: resolveTextureView(resources.get(hwVtFeedbackIds)),
+                  width: hwVtFeedbackW,
+                  height: hwVtFeedbackH
+                }
+              : undefined
+          );
         }
       })
     );
     for (const resource of vtResources) finish.read(resource);
+    if (hwVtFeedbackIds !== undefined) finish.read(hwVtFeedbackIds);
     finish.write(vtFeedback);
     finish.make_side_effect();
   }
@@ -3175,6 +3247,9 @@ function compileSceneGraph(
         )
       : null);
   const fullDebugPresent = debugColor !== null && !isNativeSurfaceOverlay(request.debugView);
+  const isUpscaling =
+    request.internalWidth !== request.outputWidth ||
+    request.internalHeight !== request.outputHeight;
   const allowPresentRcas = !fullDebugPresent && temporalPolicy !== "bypass" && !aoTemporalPreview;
   graph.withStage("present", "present", () =>
     owners.present.addToGraph(
@@ -3193,13 +3268,14 @@ function compileSceneGraph(
         localExposureGrid: fullDebugPresent ? null : localExposureGrid,
         bindDynamic: bind("present-post", (bindings) => {
           const post = bindings.postProcess;
+          const rcasEnabled = allowPresentRcas && (isUpscaling || post?.filmFinish.rcasAtNative === true);
           return {
             bloomSettings: post?.bloom,
             filmFinish: post?.filmFinish,
             colorGrading: post?.colorGrading,
             toneMapping: post?.colorGrading.toneMapping ?? bindings.displayToneMapping ?? "engine",
-            // Anti-double-sharpening: FSR3 runs its own internal RCAS, so suppress Present RCAS when FSR3 is active.
-            rcasSharpness: allowPresentRcas ? (post?.filmFinish.rcasSharpness ?? 0.2) : null,
+            // 1:1 native disables Present RCAS by default (saves 4 full-res HDR taps & avoids oversharpening).
+            rcasSharpness: rcasEnabled ? (post?.filmFinish.rcasSharpness ?? 0.2) : null,
             frameIndex: bindings.postProcessFrameIndex ?? 0,
             localExposure: post?.localExposure,
             localExposureLogMin: LOCAL_EXPOSURE_LOG_MIN,
@@ -3422,6 +3498,8 @@ function lowerVisibility(
           depth: result.frame.depth,
           temporalView: temporal.temporalView,
           sourceFrame: result.frame,
+          vtFeedbackIds: result.vtFeedbackIds,
+          vtFeedbackDepth: result.vtFeedbackDepth,
           scheme2b: recoveryScheme2B
         }
       )

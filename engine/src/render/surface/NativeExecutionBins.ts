@@ -277,7 +277,6 @@ export class NativeExecutionBins {
   private readonly width: number;
   private readonly height: number;
   private readonly generationWord = new Uint32Array(1);
-  private readonly mrtVtPhaseWord = new Uint32Array(1);
   private readonly finalPixel: boolean;
 
   constructor(
@@ -536,15 +535,13 @@ export class NativeExecutionBins {
    * or aborted. Queue ordering preserves prior submitted reads. This is a small
    * CPU-authored frame context upload, never a GPU readback/control round trip.
    */
-  updateGeneration(bindings: NativeExecutionBinsBindings, generation: number, mrtVtPhase = 0xffffffff): void {
+  updateGeneration(bindings: NativeExecutionBinsBindings, generation: number): void {
     if (this.state !== "ready" || !this.bindings.has(bindings)) {
       throw new Error("Native execution generation update requires a live owner input snapshot");
     }
     this.validateGeneration(generation);
     this.generationWord[0] = generation;
     this.device.queue.writeBuffer(bindings.settings, 16, this.generationWord);
-    this.mrtVtPhaseWord[0] = mrtVtPhase >>> 0;
-    this.device.queue.writeBuffer(bindings.settings, 40, this.mrtVtPhaseWord);
   }
 
   /** Caller must ensure the last encoding that used this snapshot has retired. */

@@ -2915,6 +2915,18 @@ export class Renderer {
   private pixelRatioOverride: number | null = null;
   private appliedPixelRatio = 1;
   private resolutionScale = 1;
+  private alignScaledDimension(outputDim: number, scale: number): number {
+    if (scale >= 1) {
+      return Math.max(1, Math.floor(outputDim * scale));
+    }
+    const raw = Math.max(1, Math.floor(outputDim * scale));
+    if (outputDim < 16) {
+      return raw;
+    }
+    const aligned = Math.max(16, Math.round((outputDim * scale) / 16) * 16);
+    return Math.min(outputDim, aligned);
+  }
+
   setResolutionScale(scale: number): void {
     if (!Number.isFinite(scale) || scale <= 0 || scale > 1)
       throw new RangeError("internal scale must be in (0, 1]");
@@ -3491,8 +3503,8 @@ export class Renderer {
     this._height = nextHeight;
     this._output_resolution.set(outputWidth, outputHeight);
     this._render_resolution.set(
-      Math.max(1, Math.floor(outputWidth * this.resolutionScale)),
-      Math.max(1, Math.floor(outputHeight * this.resolutionScale))
+      this.alignScaledDimension(outputWidth, this.resolutionScale),
+      this.alignScaledDimension(outputHeight, this.resolutionScale)
     );
     this.prepareScratchExtent(
       this._defaultViewState,
@@ -3920,8 +3932,8 @@ export class Renderer {
       throw new RangeError("View viewport exceeds its target");
     }
     const scale = view === this.defaultView ? this.resolutionScale : (view.options.renderScale ?? 1);
-    const width = Math.max(1, Math.floor(viewport.width * scale));
-    const height = Math.max(1, Math.floor(viewport.height * scale));
+    const width = this.alignScaledDimension(viewport.width, scale);
+    const height = this.alignScaledDimension(viewport.height, scale);
     planNativeExecutionBins(this.device.limits, { width, height, bins: [] });
     planNativeExecutionBins(this.device.limits, { width: viewport.width, height: viewport.height, bins: [] });
     const format = context?.getConfiguration()?.format ?? target.format!;
@@ -5190,7 +5202,8 @@ export class Renderer {
           streaming ?? undefined
         );
       }
-      if (vsmGeneration.fullInvalidate) state.seed.invalidate();
+      // V2-W1: VSM fullInvalidate (e.g. moving sun) invalidates shadow pages only;
+      // never wipe NativeTemporalSeed (which would also reset TAA, SSSR, and ReSTIR histories every frame).
       state.exposure.prepareFrame(timeDeltaSeconds, precipFlags.exposureHold);
       const seedCamera = view.gpu_camera_state;
       const hasImpostorsDynamic =

@@ -2,6 +2,7 @@ import { FOG_TYPES_AND_SAMPLING_WGSL } from "../fog.js";
 import { ATMOSPHERE_RUNTIME_WGSL } from "../atmosphere/runtime.js";
 import {
   OPAQUE_DEFERRED_FLAG_COAT,
+  OPAQUE_DEFERRED_FLAG_TRANSLUCENT,
 } from "../deferred_surface_read.js";
 import {
   SSSR_INDIRECT_LAYOUT_WGSL,
@@ -139,7 +140,8 @@ fn sssr_read_mrt_candidate(pixel: vec2u) -> SssrCandidate {
       let coat_r = max(ext_w.y, 0.04);
       let coat_alpha = coat_r * coat_r;
       if (coat_alpha < max_alpha) {
-        c.normal = deferred_oct_decode(unpack2x16snorm(rt3.y));
+        let has_trans = (rt2.y & ${OPAQUE_DEFERRED_FLAG_TRANSLUCENT}u) != 0u;
+        c.normal = deferred_unpack_coat_normal(rt3.y, has_trans);
         c.alpha = coat_alpha;
         c.lobe = 1u;
         c.motion_valid = motion_valid;

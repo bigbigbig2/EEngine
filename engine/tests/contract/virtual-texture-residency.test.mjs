@@ -562,7 +562,7 @@ test("wanted differences preserve the complete ancestor oracle and reuse unchang
         used: [fine[1].id],
       });
       const expected = new Map();
-      const window = new Set(cases.slice(Math.max(0, index - 3), index + 1).flat());
+      const window = new Set(cases.slice(0, index + 1).flat());
       for (const page of window)
         for (const id of [page.id, ...page.parents]) expected.set(id, (expected.get(id) ?? 0) + 1);
       assert.deepEqual(
@@ -572,7 +572,7 @@ test("wanted differences preserve the complete ancestor oracle and reuse unchang
       assert.equal(fine[1].lastUsed, index + 1);
       if (index === 2) assert.equal(vt.evidence().demandReconciliations, before);
     }
-    vt.observe({ frame: 9, view: 0, snapshot: vt.snapshot, wanted: [], used: [] });
+    vt.observe({ frame: 35, view: 0, snapshot: vt.snapshot, wanted: [], used: [] });
     assert.equal(vt.primaryDemand.size, 0, "expired phases cannot retain stale demand forever");
   } finally {
     vt.destroy();
@@ -835,19 +835,19 @@ test("virtual r8 exactMode uses r8unorm staging, skips constant virtual planes, 
     up1.complete();
     await tick();
     assert.notEqual(fine[0].slot, 0xffffffff);
-    // Frame 4 is within the 6-frame protection window (lastUsed=2, observed=4 -> 2 < 4-6 false).
-    vt.observe({ frame: 4, view: 0, snapshot: vt.snapshot, wanted: [], used: [] });
+    // Frame 20 is within the 24-frame protection window (lastUsed=2, observed=20 -> 2 < 20-24 false).
+    vt.observe({ frame: 20, view: 0, snapshot: vt.snapshot, wanted: [], used: [] });
     assert.equal(vt.canEvict(fine[0]), false);
-    // Frame 10 expires protection (2 < 10 - 6 = 4).
-    vt.observe({ frame: 10, view: 0, snapshot: vt.snapshot, wanted: [], used: [] });
+    // Frame 30 expires 24-frame protection & holdWindow (2 < 30 - 24 = 6).
+    vt.observe({ frame: 30, view: 0, snapshot: vt.snapshot, wanted: [], used: [] });
     assert.equal(vt.canEvict(fine[0]), true);
     // Force eviction by exhausting free slots on the r8 pool.
     const pool = [...vt.pools.values()][0];
     const savedFree = pool.free.splice(0);
-    vt.observe({ frame: 11, view: 0, snapshot: vt.snapshot, wanted: [fine[1].id], used: [] });
+    vt.observe({ frame: 31, view: 0, snapshot: vt.snapshot, wanted: [fine[1].id], used: [] });
     await tick();
     const up2 = f.command();
-    vt.prepareFrame(up2, 12, "");
+    vt.prepareFrame(up2, 32, "");
     vt.encodeUploads(up2);
     up2.finish();
     up2.complete();
@@ -855,10 +855,10 @@ test("virtual r8 exactMode uses r8unorm staging, skips constant virtual planes, 
     assert.equal(vt.evidence().evictions, 1);
     assert.equal(fine[0].slot, 0xffffffff);
     pool.free.push(...savedFree);
-    vt.observe({ frame: 13, view: 0, snapshot: vt.snapshot, wanted: [fine[0].id], used: [] });
+    vt.observe({ frame: 33, view: 0, snapshot: vt.snapshot, wanted: [fine[0].id], used: [] });
     await tick();
     const up3 = f.command();
-    vt.prepareFrame(up3, 14, "");
+    vt.prepareFrame(up3, 34, "");
     vt.encodeUploads(up3);
     up3.finish();
     up3.complete();

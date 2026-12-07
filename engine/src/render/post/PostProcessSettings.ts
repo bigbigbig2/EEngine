@@ -41,11 +41,17 @@ export interface ColorGradingSettings {
   readonly cubeLut: CubeLut3D | null;
   readonly lutIntensity: number;
   readonly lutSpace: LutApplicationSpace;
+  /** HDR display peak luminance in nits (default 1000). */
+  readonly hdrPeakNits?: number;
+  /** HDR display paper-white luminance in nits (default 250). */
+  readonly hdrPaperWhiteNits?: number;
 }
 
 export interface FilmFinishSettings {
-  /** Present RCAS sharpening in [0, 1] (automatically suppressed when FSR3 internal RCAS is active). */
+  /** Present RCAS sharpening in [0, 1] (automatically suppressed at 1:1 native unless rcasAtNative is true). */
   readonly rcasSharpness: number;
+  /** Allow Present RCAS sharpening even at 1:1 native resolution (default false). */
+  readonly rcasAtNative?: boolean;
   /** Physical linear-space cos^4 vignette intensity in [0, 1]. */
   readonly vignetteIntensity: number;
   readonly vignetteSmoothness: number;
@@ -161,11 +167,14 @@ export const DEFAULT_COLOR_GRADING_SETTINGS: Readonly<ColorGradingSettings> = Ob
   ] as const),
   cubeLut: null,
   lutIntensity: 1,
-  lutSpace: "srgb"
+  lutSpace: "srgb",
+  hdrPeakNits: 1000,
+  hdrPaperWhiteNits: 250
 });
 
 export const DEFAULT_FILM_FINISH_SETTINGS: Readonly<FilmFinishSettings> = Object.freeze({
   rcasSharpness: 0.2,
+  rcasAtNative: false,
   vignetteIntensity: 0,
   vignetteSmoothness: 0.45,
   vignetteRoundness: 1.0,
@@ -302,7 +311,9 @@ export function normalizeColorGradingSettings(
     channelMixer,
     cubeLut: update.cubeLut !== undefined ? update.cubeLut : current.cubeLut,
     lutIntensity: clampFinite(update.lutIntensity, current.lutIntensity, 0, 1),
-    lutSpace: update.lutSpace === "logc" || update.lutSpace === "srgb" ? update.lutSpace : current.lutSpace
+    lutSpace: update.lutSpace === "logc" || update.lutSpace === "srgb" ? update.lutSpace : current.lutSpace,
+    hdrPeakNits: clampFinite(update.hdrPeakNits, current.hdrPeakNits ?? 1000, 250, 10000),
+    hdrPaperWhiteNits: clampFinite(update.hdrPaperWhiteNits, current.hdrPaperWhiteNits ?? 250, 80, 1000)
   });
 }
 
@@ -315,6 +326,7 @@ export function normalizeFilmFinishSettings(
   }
   return Object.freeze({
     rcasSharpness: clampFinite(update.rcasSharpness, current.rcasSharpness, 0, 1),
+    rcasAtNative: update.rcasAtNative ?? current.rcasAtNative ?? false,
     vignetteIntensity: clampFinite(update.vignetteIntensity, current.vignetteIntensity, 0, 1),
     vignetteSmoothness: clampFinite(update.vignetteSmoothness, current.vignetteSmoothness, 0.05, 1),
     vignetteRoundness: clampFinite(update.vignetteRoundness, current.vignetteRoundness, 0.25, 2),

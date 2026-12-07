@@ -1168,7 +1168,7 @@ fn gi_surface_cache_update_trace(@builtin(global_invocation_id) id: vec3u) {
     let kLight = gi_light_grid_uniform.counts.z;
     let globalCount = gi_light_grid_uniform.counts.y;
     let halfDim = i32(dim / 2u);
-    let cCoord = vec3i(floor(geometry.position / 2.8));
+    let cCoord = vec3i(floor(geometry.position / 3.5));
     let deltaC = cCoord - gi_light_grid_uniform.origin.xyz;
     var pageCount = 0u;
     var pageSlot = 0u;

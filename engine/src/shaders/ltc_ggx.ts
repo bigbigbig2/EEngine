@@ -411,7 +411,9 @@ fn ltc_prepare_pixel(geometry: SurfaceGeometry, material: StandardMaterial) -> L
   let no_v = clamp(dot(n, v), 0.001, 1.0);
   let ltc = ltc_sample_ggx(material.roughness, no_v);
   ctx.inv_m = ltc.inv_m;
-  ctx.spec_fresnel = (material.specularF0 * ltc.norm.x + vec3f(material.specularF90 * ltc.norm.y)) * material.energyCompensation;
+  let ltc_e = max(ltc.norm.x + ltc.norm.y, 1.0e-4);
+  let ltc_ms = vec3f(1.0) + material.specularF0 * (1.0 / ltc_e - 1.0);
+  ctx.spec_fresnel = (material.specularF0 * ltc.norm.x + vec3f(material.specularF90 * ltc.norm.y)) * material.energyCompensation * ltc_ms;
   ctx.has_coat = material.coatFactor > 0.0;
   ctx.same_coat_normal = true;
   ctx.base_attenuation = 1.0;

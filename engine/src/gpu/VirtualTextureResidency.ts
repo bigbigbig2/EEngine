@@ -271,6 +271,7 @@ export class VirtualTextureResidency {
   private reloads = 0;
   private rescued = 0;
   private limited = false;
+  private limitedReleaseFrames = 0;
   private failure: string | null = null;
   private feedbackBuffer: GPUBuffer;
   private encoded: GPUCommandContext | null = null;
@@ -311,13 +312,14 @@ export class VirtualTextureResidency {
   private readonly diagnosticDeviceEpoch: number;
   private mappingCandidate: { command: GPUCommandContext; generation: number } | null = null;
   private transcoder: ImageTextureTranscoder | null = null;
+  private readonly linearPoolDemandHint = new Map<GPUTextureFormat, number>();
 
   constructor(
     private readonly graphics: GraphicsContext,
     settings?: Partial<VirtualTextureSettings>,
   ) {
     this.diagnosticDeviceEpoch = graphics.instrumentation.runtime.deviceEpoch;
-    this.settings = virtualTextureSettings(settings);
+    this.settings = virtualTextureSettings(settings, graphics.device.limits);
     const device = graphics.device;
     if (
       !device.features.has("texture-compression-bc") ||
@@ -876,6 +878,7 @@ export class VirtualTextureResidency {
       this.clearWanted(true);
       this.reconcileDemand();
       this.limited = false;
+      this.limitedReleaseFrames = 0;
     }
     this.encoded = command;
     this.lastFrame = frame;
@@ -979,13 +982,21 @@ export class VirtualTextureResidency {
     return [this.table, ...[...this.pools.values()].map((pool) => pool.texture)];
   }
 
+  setLinearPoolDemandHint(demand: ReadonlyMap<GPUTextureFormat, number>): void {
+    for (const [format, weight] of demand) {
+      if (weight > 0) {
+        this.linearPoolDemandHint.set(format, (this.linearPoolDemandHint.get(format) ?? 0) + weight);
+      }
+    }
+  }
+
   encodeUploads(command: GPUCommandContext): void {
     if (this.encoded !== command) throw new Error("VT upload belongs to another frame");
     if (this.readyPages.size === 0) {
       return;
     }
     const selected: Upload[] = [];
-    const maxPages = Math.min(64, Math.floor(this.settings.copies * 0.75));
+    const maxPages = Math.min(192, Math.floor(this.settings.copies * 0.75));
     if (maxPages < 1) {
       return;
     }
@@ -1051,10 +1062,11 @@ export class VirtualTextureResidency {
         this.discard(page);
         throw new Error("Virtual exact page decoded byte extent mismatch");
       }
+      const maxLiveStaging = Math.max(16 * 1024 ** 2, this.settings.uploadBytes * 2);
       if (
         selected.length >= maxPages ||
         bytes + layout.stagingBytes > this.settings.uploadBytes ||
-        this.stagingBytes + bytes + layout.stagingBytes > 16 * 1024 ** 2
+        this.stagingBytes + bytes + layout.stagingBytes > maxLiveStaging
       ) {
         continue;
       }
@@ -1199,8 +1211,21 @@ export class VirtualTextureResidency {
       this.pump();
     });
   }
-  finishFeedback(command: GPUCommandContext): void {
-    this.feedback.end(command);
+  finishFeedback(
+    command: GPUCommandContext,
+    hwFeedback?: Readonly<{ idsView: GPUTextureView; width: number; height: number }>,
+  ): void {
+    this.feedback.end(
+      command,
+      hwFeedback
+        ? {
+            idsView: hwFeedback.idsView,
+            tableView: this.tableView,
+            width: hwFeedback.width,
+            height: hwFeedback.height,
+          }
+        : undefined,
+    );
     if (this.queryFeedbackCommand === command) {
       this.queryFeedback!.end(command);
     }
@@ -1355,6 +1380,25 @@ export class VirtualTextureResidency {
         page.lastUsed = Math.max(page.lastUsed, value.frame);
       }
     }
+    // For missing wanted pages (including 1/8 HW VT Feedback misses), mark their finest resident
+    // coarse ancestor as used so the eviction policy never reclaims an active fallback page.
+    const fallbackUsed: Page[] = [];
+    for (const id of value.wanted) {
+      for (const page of this.resolveSnapshotPages(value.snapshot, id, false)) {
+        if (page.slot !== VT_MISSING) continue;
+        for (const parents of page.parentLevels) {
+          let foundLevel = false;
+          for (const parent of parents) {
+            if (parent.slot !== VT_MISSING) {
+              parent.lastUsed = Math.max(parent.lastUsed, value.frame);
+              fallbackUsed.push(parent);
+              foundLevel = true;
+            }
+          }
+          if (foundLevel) break;
+        }
+      }
+    }
     if (value.frame <= (query ? this.queryObservedFrame : this.observedFrame) || value.view !== this.view)
       return;
     if (query) {
@@ -1394,6 +1438,9 @@ export class VirtualTextureResidency {
             this.debugUsed.add(page);
           }
         }
+        for (const page of fallbackUsed) {
+          this.debugUsed.add(page);
+        }
       }
       let missingCount = 0;
       for (const id of value.wanted) {
@@ -1403,10 +1450,13 @@ export class VirtualTextureResidency {
       }
       this.lastDemand = {
         wanted: value.wanted.length,
-        used: value.used.length,
+        used: value.used.length + fallbackUsed.length,
         missing: missingCount,
         targetMip: mipRange(value.wanted),
-        actualMip: mipRange(value.used),
+        actualMip:
+          fallbackUsed.length === 0
+            ? mipRange(value.used)
+            : mipRange([...value.used, ...fallbackUsed.map((page) => page.id)]),
       };
     }
     let priorityChanged = false;
@@ -1439,6 +1489,29 @@ export class VirtualTextureResidency {
       this.reconcileDemand();
     } else {
       this.unchangedFeedbacks++;
+      if (!query && this.limited) {
+        let allBelow = true;
+        for (const pool of this.pools.values()) {
+          const cap = Math.max(0, pool.generations.length - pool.pinned);
+          let count = 0;
+          for (const page of this.desired) {
+            if (!page.pinned && page.pool === pool) count++;
+          }
+          if (count > Math.floor(cap * 0.85)) {
+            allBelow = false;
+            break;
+          }
+        }
+        if (allBelow) {
+          this.limitedReleaseFrames++;
+          if (this.limitedReleaseFrames >= 64) {
+            this.limited = false;
+            this.limitedReleaseFrames = 0;
+          }
+        } else {
+          this.limitedReleaseFrames = 0;
+        }
+      }
       // Usage/age changes can make a physical slot reclaimable even when the
       // wanted set is identical. Keep IO admission progressing in that case.
       if (this.unstartedLoads || priorityChanged) {
@@ -1601,10 +1674,10 @@ export class VirtualTextureResidency {
         }
       }
     }
-    const holdWindow = query ? 1 : this.limited ? 16 : 4;
+    const holdWindow = query ? 1 : this.limited ? 48 : 24;
     for (const page of wanted) {
-      // Primary feedback observes one rotating pixel of each 2x2 block; under pool pressure
-      // hold across a full 16-phase Halton TAA jitter cycle so boundary mip tiles never thrash.
+      // Hold across 24+ frames (48 under pressure) so 64-frame Halton 1/8 HW VT Feedback and
+      // TAA jitter boundary oscillations never drop and re-request steady-state tiles.
       if (value.frame - page[stamp] < holdWindow) continue;
       wanted.delete(page);
       page[stamp] = -1;
@@ -1650,7 +1723,20 @@ export class VirtualTextureResidency {
     }
     if ([...needed].every(([pool, count]) => count <= capacity.get(pool)!)) {
       for (const page of this.desired) if (!page.pinned) this.admitted.add(page);
-      this.limited = false;
+      if (this.limited) {
+        const belowHysteresis = [...needed].every(
+          ([pool, count]) => count <= Math.floor(capacity.get(pool)! * 0.85),
+        );
+        if (belowHysteresis) {
+          this.limitedReleaseFrames++;
+          if (this.limitedReleaseFrames >= 64) {
+            this.limited = false;
+            this.limitedReleaseFrames = 0;
+          }
+        } else {
+          this.limitedReleaseFrames = 0;
+        }
+      }
       this.pumpDirty = true;
       this.unstartedLoads = true;
       this.pump();
@@ -1686,7 +1772,6 @@ export class VirtualTextureResidency {
           (this.lastQueryGrant.get(a) ?? -1) - (this.lastQueryGrant.get(b) ?? -1) ||
           a.id - b.id,
       );
-    this.limited = false;
     // Seven primary shares and one query share, with borrowing of unused
     // capacity. Coarse parents precede fine children inside each channel.
     // Query-only equal-mip demand rotates; newly visible demand cannot starve
@@ -1718,11 +1803,17 @@ export class VirtualTextureResidency {
       admit((page) => this.queryDemand.has(page), queryReserve, queryPriority);
       admit(() => true, total);
     }
+    let anyRejected = false;
     for (const page of priority) {
       if (!this.admitted.has(page)) {
+        anyRejected = true;
         this.limited = true;
+        this.limitedReleaseFrames = 0;
         this.discard(page);
       }
+    }
+    if (!anyRejected && this.limited) {
+      this.limitedReleaseFrames = 0;
     }
     // Abandon only an entirely unwanted IO batch; retained pages rescue it.
     for (const batch of this.batches) {
@@ -1734,7 +1825,7 @@ export class VirtualTextureResidency {
     this.pump();
   }
   private pump(): void {
-    if (this.stopped || this.failure || !this.pumpDirty || this.batches.size >= 8) {
+    if (this.stopped || this.failure || !this.pumpDirty || this.batches.size >= 24) {
       return;
     }
     this.pumpDirty = false;
@@ -1791,29 +1882,29 @@ export class VirtualTextureResidency {
     // Form physical batches FIRST. Sorting individual pages by importance
     // fragments ranges and can delay the very central pages it tries to help.
     // Central coverage chooses among these existing bounded IO opportunities.
-    const groups: { pages: Page[]; owners: Set<number>; important: number }[] = [];
+    const groups: { pages: Page[]; owners: Set<string>; important: number }[] = [];
     for (const page of pending) {
       let group = groups.at(-1);
-      const ownerId = page.plan.owners[0]!;
+      const ownerKey = `${page.source.generation}:${page.plan.owners[0]!}`;
       if (
         !group ||
         group.pages.length === 16 ||
-        (!group.owners.has(ownerId) && group.owners.size >= 6) ||
-        group.pages[0]!.source !== page.source ||
+        (!group.owners.has(ownerKey) && group.owners.size >= 6) ||
+        group.pages[0]!.pool !== page.pool ||
         group.pages[0]!.level !== page.level
       ) {
         group = { pages: [], owners: new Set(), important: 0 };
         groups.push(group);
       }
       group.pages.push(page);
-      group.owners.add(ownerId);
+      group.owners.add(ownerKey);
       group.important += this.importance(page);
     }
     if (this.settings.screenPriority)
       groups.sort((a, b) => b.pages[0]!.level - a.pages[0]!.level || b.important - a.important);
     let started = 0;
     for (const group of groups) {
-      if (this.batches.size >= 8) break;
+      if (this.batches.size >= 24) break;
       this.dispatchPages(group.pages, false);
       started += group.pages.length;
     }
@@ -1826,7 +1917,7 @@ export class VirtualTextureResidency {
       !this.settings.prefetch ||
       this.limited ||
       this.predicted.size === 0 ||
-      this.batches.size >= 8 ||
+      this.batches.size >= 24 ||
       this.prefetched.size >= 32 ||
       [...this.batches].some((batch) => batch.speculative)
     )
@@ -1875,23 +1966,28 @@ export class VirtualTextureResidency {
   }
 
   private dispatchPages(pages: Page[], speculative: boolean): void {
-    const first = pages[0]!;
-    const byOwner = new Map<number, Page[]>();
+    const bySource = new Map<Source, Map<number, Page[]>>();
+    let totalItemIds = 0;
     for (const page of pages) {
+      let byOwner = bySource.get(page.source);
+      if (!byOwner) {
+        byOwner = new Map();
+        bySource.set(page.source, byOwner);
+      }
       const ownerId = page.plan.owners[0]!;
       let list = byOwner.get(ownerId);
       if (!list) {
         list = [];
         byOwner.set(ownerId, list);
+        totalItemIds++;
       }
       list.push(page);
     }
-    const itemIds = [...byOwner.keys()];
     const batch: Batch = {
       view: this.view,
       controller: new AbortController(),
       pages,
-      receiving: itemIds.length,
+      receiving: totalItemIds,
       remaining: pages.length,
       speculative,
     };
@@ -1899,68 +1995,71 @@ export class VirtualTextureResidency {
     for (const page of pages) {
       page.pending = batch;
     }
-    const batchSource = first.source;
     const failed = (page: Page, error: unknown): void => {
       if (page.pending !== batch) return;
       const cancelled = batch.controller.signal.aborted;
       this.discard(page);
       if (!cancelled && page.source.live && ++page.attempts >= 3) this.fail(error);
     };
-    void batchSource.source
-      .readPages(
-        itemIds,
-        {
-          ready: (id, lease) => {
-            batch.receiving--;
-            const ownerPages = byOwner.get(id)!;
-            let assigned = false;
-            for (const page of ownerPages) {
-              if (
-                page.pending !== batch ||
-                this.stopped ||
-                batch.controller.signal.aborted ||
-                !batchSource.live
-              ) {
-                continue;
+    for (const [batchSource, byOwner] of bySource) {
+      const itemIds = [...byOwner.keys()];
+      const sourcePages = [...byOwner.values()].flat();
+      void batchSource.source
+        .readPages(
+          itemIds,
+          {
+            ready: (id, lease) => {
+              batch.receiving--;
+              const ownerPages = byOwner.get(id)!;
+              let assigned = false;
+              for (const page of ownerPages) {
+                if (
+                  page.pending !== batch ||
+                  this.stopped ||
+                  batch.controller.signal.aborted ||
+                  !batchSource.live
+                ) {
+                  continue;
+                }
+                const pageLease = assigned ? lease.retain() : lease;
+                assigned = true;
+                page.ready = [pageLease];
+                if (!this.admitted.has(page) && (this.limited || page.pool.free.length === 0)) {
+                  this.discard(page);
+                  continue;
+                }
+                this.receiptBytes += Math.round(page.plan.encodedBytes / ownerPages.length);
+                if (batch.speculative) {
+                  this.prefetchBytes += Math.round(page.plan.encodedBytes / ownerPages.length);
+                }
+                this.readyPages.add(page);
               }
-              const pageLease = assigned ? lease.retain() : lease;
-              assigned = true;
-              page.ready = [pageLease];
-              if (!this.admitted.has(page) && (this.limited || page.pool.free.length === 0)) {
-                this.discard(page);
-                continue;
+              if (!assigned) {
+                lease.close();
               }
-              this.receiptBytes += Math.round(page.plan.encodedBytes / ownerPages.length);
-              if (batch.speculative) {
-                this.prefetchBytes += Math.round(page.plan.encodedBytes / ownerPages.length);
+            },
+            failed: (id, error) => {
+              batch.receiving--;
+              for (const page of byOwner.get(id)!) {
+                failed(page, error);
               }
-              this.readyPages.add(page);
-            }
-            if (!assigned) {
-              lease.close();
-            }
+            },
           },
-          failed: (id, error) => {
-            batch.receiving--;
-            for (const page of byOwner.get(id)!) {
-              failed(page, error);
-            }
-          },
-        },
-        batch.controller.signal,
-        speculative ? 2 : 1,
-      )
-      .catch((error: unknown) => {
-        for (const page of pages) {
-          // Already delivered pages have independent ownership. A later
-          // sibling failure cannot discard their ready/uploaded results.
-          if (!page.ready) failed(page, error);
-        }
-        this.pumpDirty = true;
-      });
+          batch.controller.signal,
+          speculative ? 2 : 1,
+        )
+        .catch((error: unknown) => {
+          for (const page of sourcePages) {
+            // Already delivered pages have independent ownership. A later
+            // sibling failure cannot discard their ready/uploaded results.
+            if (!page.ready) failed(page, error);
+          }
+          this.pumpDirty = true;
+        });
+    }
   }
   private canEvict(page: Page): boolean {
-    const cooldown = this.limited ? 60 : 6;
+    const cooldown = this.limited ? 60 : 24;
     return (
       !page.pinned &&
       !this.admitted.has(page) &&
@@ -2012,7 +2111,10 @@ export class VirtualTextureResidency {
     record.live = false;
     record.abort.abort();
     for (const batch of this.batches) {
-      if (batch.pages[0]?.source === record) {
+      if (
+        batch.pages.some((page) => page.source === record) &&
+        !batch.pages.some((page) => page.pending === batch && page.source.live)
+      ) {
         batch.controller.abort();
       }
     }
@@ -2042,7 +2144,10 @@ export class VirtualTextureResidency {
     record.live = false;
     record.abort.abort();
     for (const batch of this.batches) {
-      if (batch.pages[0]?.source === record) {
+      if (
+        batch.pages.some((page) => page.source === record) &&
+        !batch.pages.some((page) => page.pending === batch && page.source.live)
+      ) {
         batch.controller.abort();
       }
     }
@@ -2124,11 +2229,32 @@ export class VirtualTextureResidency {
     for (const [otherFormat, pool] of this.pools) {
       if (category(otherFormat) === group) allocated += pool.bytes;
     }
-    // Share a class between its two formats, but a legal one-layer budget must
-    // still admit one atlas. Every allocation also checks actual aggregate use.
-    const share = group === "color" ? budget : Math.max(bytesPerLayer, Math.floor(budget / 2));
+    const remaining = Math.max(0, budget - allocated);
+    // Dynamically weight linear formats (bc5-rg-unorm vs bc7-rgba-unorm) by staged page demand
+    // so a single-format scene gets 100% of linearBytes and mixed scenes never starve normals or ORM.
+    let share: number;
+    if (group === "color") {
+      share = remaining;
+    } else if (group === "linear" && this.linearPoolDemandHint.size > 0) {
+      const ownWeight = Math.max(1, this.linearPoolDemandHint.get(format) ?? 0);
+      let otherWeight = 0;
+      for (const [otherFormat, weight] of this.linearPoolDemandHint) {
+        if (otherFormat !== format && category(otherFormat) === "linear" && !this.pools.has(otherFormat)) {
+          otherWeight += weight;
+        }
+      }
+      if (otherWeight === 0) {
+        share = remaining;
+      } else {
+        const minReserve = Math.min(2 * bytesPerLayer, Math.floor(remaining / 2));
+        const weighted = Math.round((remaining * ownWeight) / (ownWeight + otherWeight));
+        share = Math.max(bytesPerLayer, Math.min(remaining - minReserve, weighted));
+      }
+    } else {
+      share = Math.max(bytesPerLayer, Math.floor(budget / 2));
+    }
     const layers = Math.min(
-      Math.floor(Math.min(share, budget - allocated) / bytesPerLayer),
+      Math.floor(Math.min(share, remaining) / bytesPerLayer),
       this.graphics.device.limits.maxTextureArrayLayers,
     );
     if (layers < 1) throw new RangeError("VT physical format budget cannot hold one atlas layer");
@@ -2159,7 +2285,8 @@ export class VirtualTextureResidency {
   }
   private staging(command: GPUCommandContext, size: number): GPUBuffer {
     const maxSingleBuffer = Math.max(256 * 1024, this.settings.uploadBytes);
-    if (this.stagingBytes + size > 16 * 1024 ** 2 ||
+    const maxLiveStaging = Math.max(16 * 1024 ** 2, this.settings.uploadBytes * 2);
+    if (this.stagingBytes + size > maxLiveStaging ||
         size > Math.min(maxSingleBuffer, this.graphics.device.limits.maxBufferSize)) {
       throw new RangeError("VT upload staging exceeds its live/single-copy budget");
     }

@@ -129,13 +129,10 @@ fn classify(
     tile_x * 8u + (lane & 7u),
     tile_y * 8u + (lane >> 3u)
   );
-  let mrt_vt_probe_tile =
-    settings.reserved0 != 0xffffffffu &&
-    (settings.tile_capacity <= 256u || ((tile_x + tile_y * 5u + settings.reserved0) & 31u) == 0u);
   var key = vec2u(0xffffffffu);
   if (pixel.x < settings.width && pixel.y < settings.height) {
     key = textureLoad(visibility, vec2i(pixel), 0).xy;
-    if (view_geometry_key_is_mrt(key) && !mrt_vt_probe_tile) {
+    if (view_geometry_key_is_mrt(key)) {
       key = vec2u(0xffffffffu);
     }
   }

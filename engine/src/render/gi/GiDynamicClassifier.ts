@@ -6,8 +6,8 @@ export const GI_DYNAMIC_WINDOW_SERIALS = 60;
 export const GI_DYNAMIC_PATCH_THRESHOLD = 4;
 /** Maximum dirty world AABBs uploaded per World serial (anchor A7). */
 export const GI_DIRTY_BOX_LIMIT = 64;
-/** Influence radius outside a dirty box where indirect bounce count is clamped to <= 2 (1 coarse brick). */
-export const GI_CACHE_INFLUENCE_RADIUS_M = 2.8;
+/** Influence radius outside a dirty box where indirect bounce count is clamped to <= 2 (1 coarse brick = 7 * 0.5 m). */
+export const GI_CACHE_INFLUENCE_RADIUS_M = 3.5;
 /** Maximum instance slots tracked by the GPU dynamic bitset (matches G3c 2^16 instance limit). */
 export const GI_DYNAMIC_MASK_INSTANCES = 65536;
 export const GI_DYNAMIC_MASK_WORDS = GI_DYNAMIC_MASK_INSTANCES / 32; // 2048 u32 = 8 KiB

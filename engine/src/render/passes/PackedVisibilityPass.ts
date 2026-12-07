@@ -17,7 +17,8 @@ import { NATIVE_TEMPORAL_IDENTITY_FORMAT } from "../../gpu/FinalPixelAbi.js";
 import {
   ViewGeometryExecution,
   type ViewGeometryScheme2BFrame,
-  type ViewGeometryScheme2BOptions
+  type ViewGeometryScheme2BOptions,
+  type ViewGeometryVtFeedbackTarget
 } from "../ViewGeometryExecution.js";
 import { viewGeometryCapacity } from "../../gpu/ViewGeometryAbi.js";
 import { resolveDepthAttachmentView, resolveTextureView } from "../RenderTargetViews.js";
@@ -83,7 +84,8 @@ export interface PackedVisibilityScheme2BContext {
   readonly resolveBegin: () => ViewGeometryScheme2BFrame | undefined;
   readonly resolveDraw: (
     resources: { get(id: ResourceId): unknown },
-    recovery: boolean
+    recovery: boolean,
+    vtFeedbackTarget?: ViewGeometryVtFeedbackTarget
   ) => ViewGeometryScheme2BOptions | undefined;
   readonly vtResources?: readonly ResourceId[];
   readonly vtFeedback?: ResourceId;
@@ -123,6 +125,8 @@ export interface PackedVisibilityLateRecheckInputs {
   readonly dynamicVelocity?: ResourceId;
   readonly temporalView?: ResourceId;
   readonly sourceFrame: VisibilityFrame;
+  readonly vtFeedbackIds?: ResourceId;
+  readonly vtFeedbackDepth?: ResourceId;
   readonly scheme2b?: PackedVisibilityScheme2BContext;
 }
 export interface PackedVisibilityDebugBindings {
@@ -145,6 +149,8 @@ export interface PackedVisibilityOutputs {
   readonly frame: VisibilityFrame;
   readonly debugResolve: PackedVisibilityDebugSource;
   readonly vtFeedback?: ResourceId;
+  readonly vtFeedbackIds?: ResourceId;
+  readonly vtFeedbackDepth?: ResourceId;
   readonly deferredGbuf?: ResourceId;
 }
 export interface PackedVisibilityPreparationEvidence {
@@ -351,6 +357,8 @@ export class PackedVisibilityPass {
     let key = -1;
     let instanceId = -1;
     let dynamicVelocity: ResourceId | undefined;
+    let vtFeedbackIds: ResourceId | undefined;
+    let vtFeedbackDepth: ResourceId | undefined;
     const builder = graph.add("Geometry/select and draw indexed packets", job, (data, resources, context) => {
       const command = context.encoder as GPUCommandContext;
       const execution = data.prepared.execution;
@@ -364,7 +372,15 @@ export class PackedVisibilityPass {
               clearFirst: true
             }
           : undefined;
-      const scheme2bOptions = inputs.scheme2b?.resolveDraw(resources, false);
+      const vtFeedbackTarget =
+        vtFeedbackIds !== undefined && vtFeedbackDepth !== undefined
+          ? {
+              idsView: resolveTextureView(resources.get(vtFeedbackIds)),
+              depthView: resolveDepthAttachmentView(resources.get(vtFeedbackDepth)),
+              clearFirst: true
+            }
+          : undefined;
+      const scheme2bOptions = inputs.scheme2b?.resolveDraw(resources, false, vtFeedbackTarget);
       execution.encode(
         command,
         resolveTextureView(resources.get(key)),
@@ -403,6 +419,27 @@ export class PackedVisibilityPass {
     const counters = builder.write(inputs.counters);
     const outVtFeedback =
       inputs.scheme2b?.vtFeedback !== undefined ? builder.write(inputs.scheme2b.vtFeedback) : undefined;
+    if (inputs.scheme2b?.vtFeedback !== undefined) {
+      const fbW = Math.max(1, Math.ceil(job.width / 8));
+      const fbH = Math.max(1, Math.ceil(job.height / 8));
+      vtFeedbackIds = builder.create("Geometry 1/8 HW VT Feedback Ids", {
+        kind: "transient_texture" as const,
+        width: fbW,
+        height: fbH,
+        format: "rgba32uint" as GPUTextureFormat,
+        usage:
+          GPUTextureUsage.RENDER_ATTACHMENT |
+          GPUTextureUsage.TEXTURE_BINDING |
+          GPUTextureUsage.COPY_SRC
+      });
+      vtFeedbackDepth = builder.create("Geometry 1/8 HW VT Feedback Depth", {
+        kind: "transient_texture" as const,
+        width: fbW,
+        height: fbH,
+        format: "depth32float" as GPUTextureFormat,
+        usage: GPUTextureUsage.RENDER_ATTACHMENT
+      });
+    }
     const outDeferredGbuf =
       inputs.scheme2b?.deferredGbuf !== undefined ? builder.write(inputs.scheme2b.deferredGbuf) : undefined;
     key = builder.create(
@@ -447,6 +484,8 @@ export class PackedVisibilityPass {
       frame,
       debugResolve: this.debugSource(job),
       vtFeedback: outVtFeedback,
+      vtFeedbackIds,
+      vtFeedbackDepth,
       deferredGbuf: outDeferredGbuf
     });
   }
@@ -459,6 +498,8 @@ export class PackedVisibilityPass {
     let key = -1;
     let instanceId = -1;
     let dynamicVelocity: ResourceId | undefined;
+    let vtFeedbackIds: ResourceId | undefined;
+    let vtFeedbackDepth: ResourceId | undefined;
     const builder = graph.add("Geometry/select and draw indexed packets", job, (data, resources, context) => {
       const command = context.encoder as GPUCommandContext;
       this.beginExecution(data, command, inputs.scheme2b);
@@ -473,7 +514,15 @@ export class PackedVisibilityPass {
               clearFirst: true
             }
           : undefined;
-      const scheme2bOptions = inputs.scheme2b?.resolveDraw(resources, false);
+      const vtFeedbackTarget =
+        vtFeedbackIds !== undefined && vtFeedbackDepth !== undefined
+          ? {
+              idsView: resolveTextureView(resources.get(vtFeedbackIds)),
+              depthView: resolveDepthAttachmentView(resources.get(vtFeedbackDepth)),
+              clearFirst: true
+            }
+          : undefined;
+      const scheme2bOptions = inputs.scheme2b?.resolveDraw(resources, false, vtFeedbackTarget);
       execution.encode(
         command,
         resolveTextureView(resources.get(key)),
@@ -512,6 +561,27 @@ export class PackedVisibilityPass {
     const counters = builder.write(inputs.counters);
     const outVtFeedback =
       inputs.scheme2b?.vtFeedback !== undefined ? builder.write(inputs.scheme2b.vtFeedback) : undefined;
+    if (inputs.scheme2b?.vtFeedback !== undefined) {
+      const fbW = Math.max(1, Math.ceil(job.width / 8));
+      const fbH = Math.max(1, Math.ceil(job.height / 8));
+      vtFeedbackIds = builder.create("Geometry 1/8 HW VT Feedback Ids", {
+        kind: "transient_texture" as const,
+        width: fbW,
+        height: fbH,
+        format: "rgba32uint" as GPUTextureFormat,
+        usage:
+          GPUTextureUsage.RENDER_ATTACHMENT |
+          GPUTextureUsage.TEXTURE_BINDING |
+          GPUTextureUsage.COPY_SRC
+      });
+      vtFeedbackDepth = builder.create("Geometry 1/8 HW VT Feedback Depth", {
+        kind: "transient_texture" as const,
+        width: fbW,
+        height: fbH,
+        format: "depth32float" as GPUTextureFormat,
+        usage: GPUTextureUsage.RENDER_ATTACHMENT
+      });
+    }
     const outDeferredGbuf =
       inputs.scheme2b?.deferredGbuf !== undefined ? builder.write(inputs.scheme2b.deferredGbuf) : undefined;
     let instanceRevs: ResourceId | undefined;
@@ -560,6 +630,8 @@ export class PackedVisibilityPass {
       frame,
       debugResolve: this.debugSource(job),
       vtFeedback: outVtFeedback,
+      vtFeedbackIds,
+      vtFeedbackDepth,
       deferredGbuf: outDeferredGbuf
     });
   }
@@ -589,7 +661,15 @@ export class PackedVisibilityPass {
               clearFirst: false
             }
           : undefined;
-      const scheme2bOptions = inputs.scheme2b?.resolveDraw(resources, true);
+      const vtFeedbackTarget =
+        inputs.vtFeedbackIds !== undefined && inputs.vtFeedbackDepth !== undefined
+          ? {
+              idsView: resolveTextureView(resources.get(inputs.vtFeedbackIds)),
+              depthView: resolveDepthAttachmentView(resources.get(inputs.vtFeedbackDepth)),
+              clearFirst: false
+            }
+          : undefined;
+      const scheme2bOptions = inputs.scheme2b?.resolveDraw(resources, true, vtFeedbackTarget);
       execution.encode(
         command,
         resolveTextureView(resources.get(inputs.visibilityKey)),
@@ -630,6 +710,10 @@ export class PackedVisibilityPass {
     }
     const outVtFeedback =
       inputs.scheme2b?.vtFeedback !== undefined ? builder.write(inputs.scheme2b.vtFeedback) : undefined;
+    const outVtFeedbackIds =
+      inputs.vtFeedbackIds !== undefined ? builder.write(inputs.vtFeedbackIds) : undefined;
+    const outVtFeedbackDepth =
+      inputs.vtFeedbackDepth !== undefined ? builder.write(inputs.vtFeedbackDepth) : undefined;
     const outDeferredGbuf =
       inputs.scheme2b?.deferredGbuf !== undefined ? builder.write(inputs.scheme2b.deferredGbuf) : undefined;
     builder.make_side_effect();
@@ -651,6 +735,8 @@ export class PackedVisibilityPass {
       frame,
       debugResolve: this.debugSource(job),
       vtFeedback: outVtFeedback,
+      vtFeedbackIds: outVtFeedbackIds,
+      vtFeedbackDepth: outVtFeedbackDepth,
       deferredGbuf: outDeferredGbuf
     });
   }

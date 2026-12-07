@@ -429,18 +429,11 @@ export class LocalExposurePass {
         const gridBView = (res.get(gridBId) as GPUTexture).createView({ dimension: "3d" });
         const gridFinalView = (res.get(gridFinalId) as GPUTexture).createView({ dimension: "3d" });
 
-        // 1. Clear splat buffer
+        // V2-W1: Merge all 5 stages into a single GPUComputePassEncoder (per-dispatch usage scope).
         const clearBg = this.bindGroups.create(this.device, {
           layout: this.clearLayout!,
           entries: [{ binding: 0, resource: { buffer: splatBuf } }]
         });
-        const pClear = beginNativeComputePass(command, 353, { label: "LocalExposure/clear_splat" });
-        pClear.setPipeline(this.clearPipeline!.requirePrepared());
-        pClear.setBindGroup(0, clearBg);
-        pClear.dispatchWorkgroups(Math.ceil(LOCAL_EXPOSURE_VOXEL_COUNT / 256));
-        pClear.end();
-
-        // 2. Quarter-res atomic fixed-point splat into 64x36x32 bilateral grid
         const splatBg = this.bindGroups.create(this.device, {
           layout: this.splatLayout!,
           entries: [
@@ -451,17 +444,9 @@ export class LocalExposurePass {
             { binding: 4, resource: { buffer: splatBuf } }
           ]
         });
-        const pSplat = beginNativeComputePass(command, 353, { label: "LocalExposure/splat" });
-        pSplat.setPipeline(this.splatPipeline!.requirePrepared());
-        pSplat.setBindGroup(0, splatBg, [dynOff]);
-        pSplat.dispatchWorkgroups(Math.ceil(splatWidth / 8), Math.ceil(splatHeight / 8));
-        pSplat.end();
-
         const gx = Math.ceil(LOCAL_EXPOSURE_GRID_X / 4);
         const gy = Math.ceil(LOCAL_EXPOSURE_GRID_Y / 4);
         const gz = Math.ceil(LOCAL_EXPOSURE_GRID_Z / 4);
-
-        // 3. Separable X blur (splat u32 -> 3D rgba16float grid A)
         const blurXBg = this.bindGroups.create(this.device, {
           layout: this.blurXLayout!,
           entries: [
@@ -470,13 +455,6 @@ export class LocalExposurePass {
             { binding: 2, resource: uboEntry }
           ]
         });
-        const pX = beginNativeComputePass(command, 354, { label: "LocalExposure/blur_x" });
-        pX.setPipeline(this.blurXPipeline!.requirePrepared());
-        pX.setBindGroup(0, blurXBg, [dynOff]);
-        pX.dispatchWorkgroups(gx, gy, gz);
-        pX.end();
-
-        // 4. Separable Y blur (grid A -> grid B)
         const blurYBg = this.bindGroups.create(this.device, {
           layout: this.blurYZLayout!,
           entries: [
@@ -485,13 +463,6 @@ export class LocalExposurePass {
             { binding: 2, resource: uboEntry }
           ]
         });
-        const pY = beginNativeComputePass(command, 354, { label: "LocalExposure/blur_y" });
-        pY.setPipeline(this.blurYPipeline!.requirePrepared());
-        pY.setBindGroup(0, blurYBg, [dynOff]);
-        pY.dispatchWorkgroups(gx, gy, gz);
-        pY.end();
-
-        // 5. Separable Z bilateral range blur (grid B -> final 3D grid consumed by SurfacePresentPass)
         const blurZBg = this.bindGroups.create(this.device, {
           layout: this.blurYZLayout!,
           entries: [
@@ -500,11 +471,29 @@ export class LocalExposurePass {
             { binding: 2, resource: uboEntry }
           ]
         });
-        const pZ = beginNativeComputePass(command, 354, { label: "LocalExposure/blur_z" });
-        pZ.setPipeline(this.blurZPipeline!.requirePrepared());
-        pZ.setBindGroup(0, blurZBg, [dynOff]);
-        pZ.dispatchWorkgroups(gx, gy, gz);
-        pZ.end();
+
+        const pass = beginNativeComputePass(command, 353, { label: "LocalExposure/splat_and_blur" });
+        // 1. Clear splat buffer
+        pass.setPipeline(this.clearPipeline!.requirePrepared());
+        pass.setBindGroup(0, clearBg);
+        pass.dispatchWorkgroups(Math.ceil(LOCAL_EXPOSURE_VOXEL_COUNT / 256));
+        // 2. Quarter-res atomic fixed-point splat into 64x36x32 bilateral grid
+        pass.setPipeline(this.splatPipeline!.requirePrepared());
+        pass.setBindGroup(0, splatBg, [dynOff]);
+        pass.dispatchWorkgroups(Math.ceil(splatWidth / 8), Math.ceil(splatHeight / 8));
+        // 3. Separable X blur (splat u32 -> 3D rgba16float grid A)
+        pass.setPipeline(this.blurXPipeline!.requirePrepared());
+        pass.setBindGroup(0, blurXBg, [dynOff]);
+        pass.dispatchWorkgroups(gx, gy, gz);
+        // 4. Separable Y blur (grid A -> grid B)
+        pass.setPipeline(this.blurYPipeline!.requirePrepared());
+        pass.setBindGroup(0, blurYBg, [dynOff]);
+        pass.dispatchWorkgroups(gx, gy, gz);
+        // 5. Separable Z bilateral range blur (grid B -> final 3D grid consumed by SurfacePresentPass)
+        pass.setPipeline(this.blurZPipeline!.requirePrepared());
+        pass.setBindGroup(0, blurZBg, [dynOff]);
+        pass.dispatchWorkgroups(gx, gy, gz);
+        pass.end();
       }
     );
 

@@ -20,6 +20,7 @@ import {
   giPixelDenoiseDiv,
   giPixelDenoiseGrid,
   giScreenProbeGrid,
+  giScreenProbeOctProbesPerWg,
   giScreenProbeOctSize,
   giScreenProbeOctSpatialShWgsl,
   giScreenProbeOctTemporalWgsl,
@@ -1246,15 +1247,18 @@ export class GiScreenProbes {
     pass.setBindGroup(1, screenResolveG1);
     pass.dispatchWorkgroupsIndirect(state.indirectArgs, 16);
 
+    const octProbesPerWg = giScreenProbeOctProbesPerWg(state.octSize);
+    const octDispatchX = Math.ceil(state.gridW / octProbesPerWg);
+
     // 6. Octahedral Directional Temporal Update
     pass.setPipeline(octPipes.octTemporal);
     pass.setBindGroup(0, state.octTemporalG0![cur]);
-    pass.dispatchWorkgroups(state.gridW, state.gridH);
+    pass.dispatchWorkgroups(octDispatchX, state.gridH);
 
     // 7. Octahedral 3x3 Parallax Reuse + SH-L1 Integrate
     pass.setPipeline(octPipes.octSpatialSh);
     pass.setBindGroup(0, state.octSpatialShG0![cur]);
-    pass.dispatchWorkgroups(state.gridW, state.gridH);
+    pass.dispatchWorkgroups(octDispatchX, state.gridH);
 
     // 8 & 9. Coplanar Probe-Space SH-L1 Spatial Filter (s=2, s=3)
     pass.setPipeline(pipes.probeShSpatial2);

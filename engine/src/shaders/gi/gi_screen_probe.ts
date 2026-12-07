@@ -172,6 +172,11 @@ export function giScreenProbeOctSize(profile: GlobalIlluminationProfile): 4 | 8 
   return profile === "quality" ? 8 : 4;
 }
 
+/** Number of probes packed into one 64-thread workgroup for octahedral temporal/spatial passes. */
+export function giScreenProbeOctProbesPerWg(octSize: 4 | 8): 1 | 4 {
+  return octSize === 4 ? 4 : 1;
+}
+
 /** Active rays traced per frame (all probes active every frame; no checkerboard holes). */
 export function giScreenProbeRayBudget(
   internalWidth: number,
@@ -1171,6 +1176,8 @@ fn gi_screen_probe_screen_resolve(@builtin(global_invocation_id) id: vec3u) {
  * and retires stale probe history after consecutive unresolved frames. */
 export function giScreenProbeOctTemporalWgsl(octSize: 4 | 8 = GI_SCREEN_PROBE_OCT_SIZE): string {
   const octCells = octSize * octSize;
+  const probesPerWg = giScreenProbeOctProbesPerWg(octSize);
+  const totalCells = octCells * probesPerWg;
   const is4x4 = octSize === 4;
   return /* wgsl */ `
 ${sharedStructsWgsl(octSize)}
@@ -1185,79 +1192,85 @@ ${sharedStructsWgsl(octSize)}
 @group(0) @binding(7) var gi_oct_cur: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(8) var gi_cur_age: texture_storage_2d<r32uint, write>;
 
-var<workgroup> wg_new_rad: array<vec3f, ${octCells}>;
-var<workgroup> wg_new_dist: array<f32, ${octCells}>;
-var<workgroup> wg_new_prio: array<u32, ${octCells}>;
-var<workgroup> wg_valid_rays: atomic<u32>;
-var<workgroup> wg_prev_coords: array<vec2i, 4>;
-var<workgroup> wg_prev_normals: array<vec3f, 4>;
-var<workgroup> wg_prev_weights: array<f32, 4>;
-var<workgroup> wg_prev_count: u32;
-var<workgroup> wg_prev_valid: u32;
-var<workgroup> wg_prev_hist: f32;
-var<workgroup> wg_out_hist: f32;
-var<workgroup> wg_out_stale: f32;
-var<workgroup> wg_expire_all: u32;
+var<workgroup> wg_new_rad: array<vec3f, ${totalCells}>;
+var<workgroup> wg_new_dist: array<f32, ${totalCells}>;
+var<workgroup> wg_new_prio: array<u32, ${totalCells}>;
+var<workgroup> wg_valid_rays: array<atomic<u32>, ${probesPerWg}>;
+var<workgroup> wg_prev_coords: array<vec2i, ${probesPerWg * 4}>;
+var<workgroup> wg_prev_normals: array<vec3f, ${probesPerWg * 4}>;
+var<workgroup> wg_prev_weights: array<f32, ${probesPerWg * 4}>;
+var<workgroup> wg_prev_count: array<u32, ${probesPerWg}>;
+var<workgroup> wg_prev_valid: array<u32, ${probesPerWg}>;
+var<workgroup> wg_prev_hist: array<f32, ${probesPerWg}>;
+var<workgroup> wg_out_hist: array<f32, ${probesPerWg}>;
+var<workgroup> wg_out_stale: array<f32, ${probesPerWg}>;
+var<workgroup> wg_expire_all: array<u32, ${probesPerWg}>;
 
-@compute @workgroup_size(${octSize}, ${octSize})
+@compute @workgroup_size(${octSize}, ${octSize}, ${probesPerWg})
 fn gi_screen_probe_oct_temporal(
   @builtin(workgroup_id) wgId: vec3u,
-  @builtin(local_invocation_id) localId: vec3u,
-  @builtin(local_invocation_index) lid: u32
+  @builtin(local_invocation_id) localId: vec3u
 ) {
   let grid = gi_probe_params.dims.zw;
-  let probeCoord = wgId.xy;
-  if any(probeCoord >= grid) {
-    return;
-  }
-  let probeIdx = probeCoord.y * grid.x + probeCoord.x;
+  let pSlot = localId.z;
+  let cellLid = localId.y * ${octSize}u + localId.x;
+  let pBaseCell = pSlot * ${octCells}u;
+  let flatCell = pBaseCell + cellLid;
+  let pBase4 = pSlot * 4u;
+  let probeCoord = vec2u(wgId.x * ${probesPerWg}u + pSlot, wgId.y);
+  let inBounds = all(probeCoord < grid);
+  let probeIdx = select(0u, probeCoord.y * grid.x + probeCoord.x, inBounds);
   let geom = gi_probe_geometry[probeIdx];
   let octPixel = vec2i(probeCoord * GI_OCT_SIZE + localId.xy);
-  let probeValid = geom.normalValid.w > 0.5;
+  let probeValid = inBounds && geom.normalValid.w > 0.5;
 
   // 1. Initialize shared incoming-ray slots and ingest this frame's spp rays.
-  wg_new_rad[lid] = vec3f(0.0);
-  wg_new_dist[lid] = GI_OCT_DIST_UNKNOWN;
-  wg_new_prio[lid] = 0u;
-  if lid == 0u {
-    atomicStore(&wg_valid_rays, 0u);
-    wg_prev_valid = 0u;
-    wg_prev_count = 0u;
-    wg_prev_hist = 0.0;
-    wg_out_hist = 0.0;
-    wg_out_stale = 0.0;
-    wg_expire_all = 0u;
+  wg_new_rad[flatCell] = vec3f(0.0);
+  wg_new_dist[flatCell] = GI_OCT_DIST_UNKNOWN;
+  wg_new_prio[flatCell] = 0u;
+  if cellLid == 0u {
+    atomicStore(&wg_valid_rays[pSlot], 0u);
+    wg_prev_valid[pSlot] = 0u;
+    wg_prev_count[pSlot] = 0u;
+    wg_prev_hist[pSlot] = 0.0;
+    wg_out_hist[pSlot] = 0.0;
+    wg_out_stale[pSlot] = 0.0;
+    wg_expire_all[pSlot] = 0u;
   }
   workgroupBarrier();
 
   let spp = gi_probe_params.cfg.y;
   let baseRay = probeIdx * spp;
-  if probeValid && lid < spp {
-    let dirInfo = gi_probe_ray_dirs[baseRay + lid];
-    if (dirInfo & 64u) != 0u {
-      let cellIdx = dirInfo & 63u;
-      let startT = unpack2x16float(dirInfo).y;
-      let packed = gi_probe_ray_samples[baseRay + lid];
-      let rg = unpack2x16float(packed.x);
-      let bd = unpack2x16float(packed.y);
-      let rawDist = bd.y;
-      if rawDist >= 0.0 {
-        var rad = max(vec3f(rg.x, rg.y, bd.x), vec3f(0.0));
-        // Soft firefly luminance clamp in internal 1024x units (24.0 linear).
-        let rayLum = dot(rad, vec3f(0.2126, 0.7152, 0.0722));
-        let maxLum = 24.0 * GI_PROBE_INTERNAL_SCALE;
-        if rayLum > maxLum {
-          rad *= maxLum / rayLum;
+  if probeValid {
+    for (var rayIdx = cellLid; rayIdx < spp; rayIdx += ${octCells}u) {
+      let dirInfo = gi_probe_ray_dirs[baseRay + rayIdx];
+      if (dirInfo & 64u) != 0u {
+        let cellIdx = dirInfo & 63u;
+        if cellIdx < ${octCells}u {
+          let startT = unpack2x16float(dirInfo).y;
+          let packed = gi_probe_ray_samples[baseRay + rayIdx];
+          let rg = unpack2x16float(packed.x);
+          let bd = unpack2x16float(packed.y);
+          let rawDist = bd.y;
+          if rawDist >= 0.0 {
+            var rad = max(vec3f(rg.x, rg.y, bd.x), vec3f(0.0));
+            // Soft firefly luminance clamp in internal 1024x units (24.0 linear).
+            let rayLum = dot(rad, vec3f(0.2126, 0.7152, 0.0722));
+            let maxLum = 24.0 * GI_PROBE_INTERNAL_SCALE;
+            if rayLum > maxLum {
+              rad *= maxLum / rayLum;
+            }
+            let totalDist = select(
+              min(rawDist + startT, GI_OCT_DIST_MAX_HIT),
+              GI_OCT_DIST_SKY_VALUE,
+              rawDist >= GI_OCT_DIST_SKY_THRESHOLD
+            );
+            wg_new_rad[pBaseCell + cellIdx] = rad;
+            wg_new_dist[pBaseCell + cellIdx] = totalDist;
+            wg_new_prio[pBaseCell + cellIdx] = dirInfo & 384u;
+            atomicAdd(&wg_valid_rays[pSlot], 1u);
+          }
         }
-        let totalDist = select(
-          min(rawDist + startT, GI_OCT_DIST_MAX_HIT),
-          GI_OCT_DIST_SKY_VALUE,
-          rawDist >= GI_OCT_DIST_SKY_THRESHOLD
-        );
-        wg_new_rad[cellIdx] = rad;
-        wg_new_dist[cellIdx] = totalDist;
-        wg_new_prio[cellIdx] = dirInfo & 384u;
-        atomicAdd(&wg_valid_rays, 1u);
       }
     }
   }
@@ -1269,10 +1282,10 @@ fn gi_screen_probe_oct_temporal(
   let lightingResponse = lightingResponseStage != 0u;
   let maxHistory = f32(max(gi_probe_params.flags.w, 1u));
 
-  // 2. Thread 0 reprojects probe into previous frame's grid & computes history/retirement state.
-  if lid == 0u {
+  // 2. Lane 0 of each probe reprojects into previous frame's grid & computes history/retirement state.
+  if inBounds && cellLid == 0u {
     if !probeValid {
-      wg_expire_all = 1u;
+      wg_expire_all[pSlot] = 1u;
       textureStore(gi_cur_age, vec2i(probeCoord), vec4u(0u));
     } else {
       let prevGrid = gi_probe_params.prevDims.xy;
@@ -1308,9 +1321,9 @@ fn gi_screen_probe_oct_temporal(
                 let nd = dot(pn, curN);
                 let age = unpack2x16float(textureLoad(gi_prev_age, at, 0).x);
                 if relD <= 0.08 && nd >= 0.82 && age.x > 0.0 {
-                  wg_prev_coords[0] = at;
-                  wg_prev_normals[0] = pn;
-                  wg_prev_weights[0] = 1.0;
+                  wg_prev_coords[pBase4] = at;
+                  wg_prev_normals[pBase4] = pn;
+                  wg_prev_weights[pBase4] = 1.0;
                   cnt = 1u;
                   wSum = 1.0;
                   histSum = age.x;
@@ -1352,9 +1365,9 @@ fn gi_screen_probe_oct_temporal(
                   let tNorm = saturate((nd - 0.78) * (1.0 / 0.22));
                   let w = wDist * wDepth * (tNorm * tNorm) * pow(nd, 6.0);
                   if w > 1e-5 && cnt < 4u {
-                    wg_prev_coords[cnt] = rawAt;
-                    wg_prev_normals[cnt] = pn;
-                    wg_prev_weights[cnt] = w;
+                    wg_prev_coords[pBase4 + cnt] = rawAt;
+                    wg_prev_normals[pBase4 + cnt] = pn;
+                    wg_prev_weights[pBase4 + cnt] = w;
                     wSum += w;
                     histSum += age.x * w;
                     cnt += 1u;
@@ -1363,50 +1376,55 @@ fn gi_screen_probe_oct_temporal(
               }
             }
             if cnt > 0u && wSum > 1e-5 {
-              wg_prev_valid = 1u;
-              wg_prev_count = cnt;
-              wg_prev_hist = histSum / wSum;
+              wg_prev_valid[pSlot] = 1u;
+              wg_prev_count[pSlot] = cnt;
+              wg_prev_hist[pSlot] = histSum / wSum;
             }
           }
         }
       }
 
-      let validCount = atomicLoad(&wg_valid_rays);
-      let hasPrev = wg_prev_valid != 0u;
+      let validCount = atomicLoad(&wg_valid_rays[pSlot]);
+      let hasPrev = wg_prev_valid[pSlot] != 0u;
       if validCount > 0u {
         let responseCap = select(1.5, 6.0, lightingResponseStage >= 2u);
-        let effPrev = select(wg_prev_hist, min(wg_prev_hist, responseCap), lightingResponse);
-        wg_out_hist = min(select(0.0, effPrev, hasPrev) + 1.0, maxHistory);
-        wg_out_stale = 0.0;
+        let effPrev = select(wg_prev_hist[pSlot], min(wg_prev_hist[pSlot], responseCap), lightingResponse);
+        wg_out_hist[pSlot] = min(select(0.0, effPrev, hasPrev) + 1.0, maxHistory);
+        wg_out_stale[pSlot] = 0.0;
       } else if hasPrev && lightingResponseStage != 1u {
-        let rem = wg_prev_hist * 0.75 - 1.0;
+        let rem = wg_prev_hist[pSlot] * 0.75 - 1.0;
         if rem >= 1.0 {
-          wg_out_hist = rem;
-          wg_out_stale = 1.0;
+          wg_out_hist[pSlot] = rem;
+          wg_out_stale[pSlot] = 1.0;
         } else {
-          wg_out_hist = 0.0;
-          wg_out_stale = 0.0;
-          wg_expire_all = 1u;
+          wg_out_hist[pSlot] = 0.0;
+          wg_out_stale[pSlot] = 0.0;
+          wg_expire_all[pSlot] = 1u;
         }
       } else {
-        wg_out_hist = 0.0;
-        wg_out_stale = 0.0;
-        wg_expire_all = 1u;
+        wg_out_hist[pSlot] = 0.0;
+        wg_out_stale[pSlot] = 0.0;
+        wg_expire_all[pSlot] = 1u;
       }
-      textureStore(gi_cur_age, vec2i(probeCoord), vec4u(pack2x16float(vec2f(wg_out_hist, wg_out_stale)), 0u, 0u, 0u));
+      textureStore(gi_cur_age, vec2i(probeCoord), vec4u(pack2x16float(vec2f(wg_out_hist[pSlot], wg_out_stale[pSlot])), 0u, 0u, 0u));
     }
   }
   workgroupBarrier();
 
-  let octValid = probeValid && wg_expire_all == 0u;
+  if !inBounds {
+    return;
+  }
+
+  let octValid = probeValid && wg_expire_all[pSlot] == 0u;
   if !octValid {
     textureStore(gi_oct_cur, octPixel, vec4f(0.0, 0.0, 0.0, GI_OCT_DIST_UNKNOWN));
+    return;
   }
 
   // 3. Per-cell 2x2 probe bilinear + 2x2 valid-masked octahedral bilinear history gather.
   var prevRad = vec3f(0.0);
   var prevDist = GI_OCT_DIST_UNKNOWN;
-  if wg_prev_valid != 0u {
+  if wg_prev_valid[pSlot] != 0u {
     let cellE = ((vec2f(localId.xy) + vec2f(0.5)) / f32(GI_OCT_SIZE)) * 2.0 - vec2f(1.0);
     let curBasis = gi_probe_basis(curN);
     let worldDir = normalize(curBasis * gi_hemi_oct_decode(cellE));
@@ -1416,10 +1434,11 @@ fn gi_screen_probe_oct_temporal(
     var accFiniteW = 0.0;
     var accSkyW = 0.0;
     var accW = 0.0;
-    for (var k = 0u; k < wg_prev_count; k++) {
-      let pw = wg_prev_weights[k];
-      let pCoord = wg_prev_coords[k];
-      let prevN = wg_prev_normals[k];
+    let pCnt = wg_prev_count[pSlot];
+    for (var k = 0u; k < pCnt; k++) {
+      let pw = wg_prev_weights[pBase4 + k];
+      let pCoord = wg_prev_coords[pBase4 + k];
+      let prevN = wg_prev_normals[pBase4 + k];
       let baseTex = pCoord * i32(GI_OCT_SIZE);
       if dot(curN, prevN) >= 0.998 && ((curN.z >= 0.0) == (prevN.z >= 0.0)) {
         let pv = textureLoad(gi_oct_prev, baseTex + vec2i(localId.xy), 0);
@@ -1482,22 +1501,15 @@ fn gi_screen_probe_oct_temporal(
     }
   }
 
-  // Do NOT clamp a directional cell against other hemisphere directions (3x3 in 4x4 covers 56% of
-  // the hemisphere and exponentially crushes real arch/window openings down to 0.0001 linear!).
-  // Single-ray outliers are capped at 24.0 linear above and spatially trimmed across coplanar
-  // same-direction neighbor probes in Pass 3B without biasing directional openings.
   let hasPrevCell = prevDist >= 0.0;
-  let newRad = wg_new_rad[lid];
-  let newDist = wg_new_dist[lid];
+  let newRad = wg_new_rad[flatCell];
+  let newDist = wg_new_dist[flatCell];
   let hasNew = newDist >= 0.0;
 
   var outRad = vec3f(0.0);
   var outDist = GI_OCT_DIST_UNKNOWN;
   if hasNew && hasPrevCell {
-    // Match wall-clock EMA time constant (~25-80 frames) across priority (2/1-frame refresh),
-    // uniform (8/2-frame refresh), and background (10/7-frame refresh) cells -> low static variance
-    // with zero asymmetric EMA bias (disocclusion starts at alpha=1, lightingResponse overrides to 0.80/0.45).
-    let pMode = wg_new_prio[lid];
+    let pMode = wg_new_prio[flatCell];
     let prioPeriod = ${is4x4 ? "1.0" : "select(2.0, 1.0, spp >= 16u)"};
     let bgCells = ${is4x4 ? "12.0" : "select(56.0, 48.0, spp >= 16u)"};
     let bgRays = ${is4x4 ? "f32(max(spp - 4u, 1u))" : "select(f32(max(spp - 4u, 1u)), f32(max(spp - 16u, 1u)), spp >= 16u)"};
@@ -1507,7 +1519,7 @@ fn gi_screen_probe_oct_temporal(
       pMode == 256u
     );
     let minAlpha = clamp(cellPeriod / 40.0, 0.05, 0.15);
-    let cellHits = 1.0 + wg_out_hist / cellPeriod;
+    let cellHits = 1.0 + wg_out_hist[pSlot] / cellPeriod;
     let steadyAlpha = clamp(1.0 / cellHits, minAlpha, 1.0);
     let respAlpha = select(0.80, 0.45, lightingResponseStage >= 2u);
     let alpha = select(steadyAlpha, respAlpha, lightingResponse);
@@ -1522,20 +1534,17 @@ fn gi_screen_probe_oct_temporal(
     outDist = prevDist;
   }
 
-  if octValid {
-    textureStore(gi_oct_cur, octPixel, vec4f(clamp(outRad, vec3f(0.0), vec3f(65000.0)), outDist));
-  }
+  textureStore(gi_oct_cur, octPixel, vec4f(clamp(outRad, vec3f(0.0), vec3f(65000.0)), outDist));
 }
 `;
 }
 
 /** Pass 3B: Workgroup Shared-Memory 3x3 Parallax-Corrected Directional Reuse + Exact SH-L1 Integration (scope 234).
- * 1 workgroup (8x8 = 64 threads) = 1 probe. Each thread gathers its hemisphere octahedral direction
- * across 3x3 coplanar neighbors with hit-point parallax reprojection and back-face leak rejection,
- * then reduces all 64 solid-angle-weighted cells in shared memory directly into UnifSH-L1.
- * Eliminates the 64-px À-Trous scalar SH blur passes completely. */
+ * Always launches 64-thread workgroups: 4x4x4 (4 probes/WG) in performance, 8x8x1 (1 probe/WG) in quality. */
 export function giScreenProbeOctSpatialShWgsl(octSize: 4 | 8 = GI_SCREEN_PROBE_OCT_SIZE): string {
   const octCells = octSize * octSize;
+  const probesPerWg = giScreenProbeOctProbesPerWg(octSize);
+  const totalCells = octCells * probesPerWg;
   const reduceStart = octCells >> 1;
   return /* wgsl */ `
 ${sharedStructsWgsl(octSize)}
@@ -1550,72 +1559,82 @@ ${sharedStructsWgsl(octSize)}
 @group(0) @binding(7) var gi_out_meta: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(8) var gi_out_oct: texture_storage_2d<rgba16float, write>;
 
-var<workgroup> wg_nbr_pos: array<vec3f, 9>;
-var<workgroup> wg_nbr_norm: array<vec3f, 9>;
-var<workgroup> wg_nbr_t: array<vec3f, 9>;
-var<workgroup> wg_nbr_b: array<vec3f, 9>;
-var<workgroup> wg_nbr_weight: array<f32, 9>;
-var<workgroup> wg_nbr_iso_weight: array<f32, 9>;
-var<workgroup> wg_nbr_coord: array<vec2i, 9>;
-var<workgroup> wg_center_hist: f32;
-var<workgroup> wg_center_stale: f32;
-var<workgroup> wg_center_meta: vec4f;
-var<workgroup> wg_coplanar_cnt: atomic<u32>;
+var<workgroup> wg_nbr_pos: array<vec3f, ${probesPerWg * 9}>;
+var<workgroup> wg_nbr_norm: array<vec3f, ${probesPerWg * 9}>;
+var<workgroup> wg_nbr_t: array<vec3f, ${probesPerWg * 9}>;
+var<workgroup> wg_nbr_b: array<vec3f, ${probesPerWg * 9}>;
+var<workgroup> wg_nbr_weight: array<f32, ${probesPerWg * 9}>;
+var<workgroup> wg_nbr_iso_weight: array<f32, ${probesPerWg * 9}>;
+var<workgroup> wg_nbr_coord: array<vec2i, ${probesPerWg * 9}>;
+var<workgroup> wg_center_hist: array<f32, ${probesPerWg}>;
+var<workgroup> wg_center_stale: array<f32, ${probesPerWg}>;
+var<workgroup> wg_center_meta: array<vec4f, ${probesPerWg}>;
+var<workgroup> wg_coplanar_cnt: array<atomic<u32>, ${probesPerWg}>;
 
-var<workgroup> wg_sh_r: array<vec4f, ${octCells}>;
-var<workgroup> wg_sh_g: array<vec4f, ${octCells}>;
-var<workgroup> wg_sh_b: array<vec4f, ${octCells}>;
-var<workgroup> wg_aux: array<vec2f, ${octCells}>; // x=skyWeightedOmega, y=validOmega
+var<workgroup> wg_sh_r: array<vec4f, ${totalCells}>;
+var<workgroup> wg_sh_g: array<vec4f, ${totalCells}>;
+var<workgroup> wg_sh_b: array<vec4f, ${totalCells}>;
+var<workgroup> wg_aux: array<vec2f, ${totalCells}>; // x=skyWeightedOmega, y=validOmega
 
-// 3x3 coplanar directional gather footprint (+-16 px) paired with R2 QMC SurfaceCache & G6-W WRC.
+// 3x3 coplanar directional gather footprint (+-16 px) paired with R2 QMC SurfaceCache.
 const GI_OCT_REUSE_OFFS = array<vec2i, 9>(
   vec2i(0, 0),
   vec2i(-1, 0), vec2i(1, 0), vec2i(0, -1), vec2i(0, 1),
   vec2i(-1, -1), vec2i(1, -1), vec2i(-1, 1), vec2i(1, 1)
 );
 
-@compute @workgroup_size(${octSize}, ${octSize})
+@compute @workgroup_size(${octSize}, ${octSize}, ${probesPerWg})
 fn gi_screen_probe_oct_spatial_sh(
   @builtin(workgroup_id) wgId: vec3u,
-  @builtin(local_invocation_id) localId: vec3u,
-  @builtin(local_invocation_index) lid: u32
+  @builtin(local_invocation_id) localId: vec3u
 ) {
   let grid = gi_probe_params.dims.zw;
-  let probeCoord = vec2i(wgId.xy);
-  if any(wgId.xy >= grid) {
-    return;
-  }
-  let centerIdx = wgId.y * grid.x + wgId.x;
+  let pSlot = localId.z;
+  let cellLid = localId.y * ${octSize}u + localId.x;
+  let pBaseCell = pSlot * ${octCells}u;
+  let flatCell = pBaseCell + cellLid;
+  let pBase9 = pSlot * 9u;
+  let probeCoordU = vec2u(wgId.x * ${probesPerWg}u + pSlot, wgId.y);
+  let inBounds = all(probeCoordU < grid);
+  let probeCoord = vec2i(probeCoordU);
+  let centerIdx = select(0u, probeCoordU.y * grid.x + probeCoordU.x, inBounds);
   let cGeom = gi_probe_geometry[centerIdx];
 
-  // Threads 0..8 cooperatively load the 9-tap wide neighbor geometries with plane-distance & midpoint guards.
-  if lid == 0u {
-    atomicStore(&wg_coplanar_cnt, 0u);
-    wg_center_meta = textureLoad(gi_cur_meta, probeCoord, 0);
-    let age = unpack2x16float(textureLoad(gi_cur_age, probeCoord, 0).x);
-    wg_center_hist = age.x;
-    wg_center_stale = age.y;
+  // Lanes 0..8 of each probe cooperatively load the 9-tap neighbor geometries with plane-distance guards.
+  if cellLid == 0u {
+    atomicStore(&wg_coplanar_cnt[pSlot], 0u);
+    if inBounds {
+      wg_center_meta[pSlot] = textureLoad(gi_cur_meta, probeCoord, 0);
+      let age = unpack2x16float(textureLoad(gi_cur_age, probeCoord, 0).x);
+      wg_center_hist[pSlot] = age.x;
+      wg_center_stale[pSlot] = age.y;
+    } else {
+      wg_center_meta[pSlot] = vec4f(0.0);
+      wg_center_hist[pSlot] = 0.0;
+      wg_center_stale[pSlot] = 0.0;
+    }
   }
   workgroupBarrier();
-  if lid < 9u {
-    let off = GI_OCT_REUSE_OFFS[lid];
+  if cellLid < 9u {
+    let nSlot = pBase9 + cellLid;
+    let off = GI_OCT_REUSE_OFFS[cellLid];
     let at = probeCoord + off;
-    wg_nbr_coord[lid] = at;
-    wg_nbr_pos[lid] = vec3f(0.0);
-    wg_nbr_norm[lid] = vec3f(0.0, 1.0, 0.0);
-    wg_nbr_weight[lid] = 0.0;
-    wg_nbr_iso_weight[lid] = 0.0;
-    if cGeom.normalValid.w > 0.5 && all(at >= vec2i(0)) && all(at < vec2i(grid)) {
+    wg_nbr_coord[nSlot] = at;
+    wg_nbr_pos[nSlot] = vec3f(0.0);
+    wg_nbr_norm[nSlot] = vec3f(0.0, 1.0, 0.0);
+    wg_nbr_weight[nSlot] = 0.0;
+    wg_nbr_iso_weight[nSlot] = 0.0;
+    if inBounds && cGeom.normalValid.w > 0.5 && all(at >= vec2i(0)) && all(at < vec2i(grid)) {
       let nIdx = u32(at.y) * grid.x + u32(at.x);
       let nGeom = gi_probe_geometry[nIdx];
       if nGeom.normalValid.w > 0.5 {
-        if lid == 0u {
+        if cellLid == 0u {
           let cb = gi_probe_basis(nGeom.normalValid.xyz);
-          wg_nbr_pos[lid] = nGeom.positionDepth.xyz;
-          wg_nbr_norm[lid] = nGeom.normalValid.xyz;
-          wg_nbr_t[lid] = cb[0];
-          wg_nbr_b[lid] = cb[1];
-          wg_nbr_weight[lid] = 1.0;
+          wg_nbr_pos[nSlot] = nGeom.positionDepth.xyz;
+          wg_nbr_norm[nSlot] = nGeom.normalValid.xyz;
+          wg_nbr_t[nSlot] = cb[0];
+          wg_nbr_b[nSlot] = cb[1];
+          wg_nbr_weight[nSlot] = 1.0;
         } else {
           let cPos = cGeom.positionDepth.xyz;
           let cDepth = cGeom.positionDepth.w;
@@ -1624,7 +1643,6 @@ fn gi_screen_probe_oct_spatial_sh(
           let nN = nGeom.normalValid.xyz;
           let nDot = dot(nN, cN);
           let relD = abs(nGeom.positionDepth.w - cDepth) / max(cDepth, 0.1);
-          // Plane-distance gate preserves grazing coplanar walls while blocking 0.22 m thin walls & steps.
           let planeDist = abs(dot(nPos - cPos, cN));
           let maxPlane = max(0.12, cDepth * 0.025);
           let d2 = f32(off.x * off.x + off.y * off.y);
@@ -1632,22 +1650,20 @@ fn gi_screen_probe_oct_spatial_sh(
           if nDot >= 0.78 && relD <= 0.22 && planeDist <= maxPlane {
             let w = spatial * exp(-planeDist / max(maxPlane * 0.5, 0.04)) * pow(nDot, 6.0);
             let nb = gi_probe_basis(nN);
-            wg_nbr_pos[lid] = nPos;
-            wg_nbr_norm[lid] = nN;
-            wg_nbr_t[lid] = nb[0];
-            wg_nbr_b[lid] = nb[1];
-            wg_nbr_weight[lid] = w;
-            atomicAdd(&wg_coplanar_cnt, 1u);
+            wg_nbr_pos[nSlot] = nPos;
+            wg_nbr_norm[nSlot] = nN;
+            wg_nbr_t[nSlot] = nb[0];
+            wg_nbr_b[nSlot] = nb[1];
+            wg_nbr_weight[nSlot] = w;
+            atomicAdd(&wg_coplanar_cnt[pSlot], 1u);
           } else if relD <= 0.075 && length(nPos - cPos) <= max(0.45, cDepth * 0.06) {
-            // UE5 Lumen foliage / high-frequency micro-geometry fallback: share hemisphere radiance
-            // across same-depth leaf/railing clusters ONLY when strict coplanar neighbors < 2.
             let isoW = spatial * exp(-relD * 28.0) * (0.20 + 0.80 * max(nDot, 0.0));
             let nb = gi_probe_basis(nN);
-            wg_nbr_pos[lid] = nPos;
-            wg_nbr_norm[lid] = nN;
-            wg_nbr_t[lid] = nb[0];
-            wg_nbr_b[lid] = nb[1];
-            wg_nbr_iso_weight[lid] = isoW;
+            wg_nbr_pos[nSlot] = nPos;
+            wg_nbr_norm[nSlot] = nN;
+            wg_nbr_t[nSlot] = nb[0];
+            wg_nbr_b[nSlot] = nb[1];
+            wg_nbr_iso_weight[nSlot] = isoW;
           }
         }
       }
@@ -1655,12 +1671,12 @@ fn gi_screen_probe_oct_spatial_sh(
   }
   workgroupBarrier();
 
-  let probeValid = cGeom.normalValid.w > 0.5 && wg_center_meta.a > 0.0 && wg_center_meta.b > 0.0;
+  let probeValid = inBounds && cGeom.normalValid.w > 0.5 && wg_center_meta[pSlot].a > 0.0 && wg_center_meta[pSlot].b > 0.0;
 
-  wg_sh_r[lid] = vec4f(0.0);
-  wg_sh_g[lid] = vec4f(0.0);
-  wg_sh_b[lid] = vec4f(0.0);
-  wg_aux[lid] = vec2f(0.0);
+  wg_sh_r[flatCell] = vec4f(0.0);
+  wg_sh_g[flatCell] = vec4f(0.0);
+  wg_sh_b[flatCell] = vec4f(0.0);
+  wg_aux[flatCell] = vec2f(0.0);
 
   let octOutCoord = probeCoord * i32(GI_OCT_SIZE) + vec2i(localId.xy);
   var octOutVal = vec4f(0.0, 0.0, 0.0, GI_OCT_DIST_UNKNOWN);
@@ -1670,10 +1686,9 @@ fn gi_screen_probe_oct_spatial_sh(
     let cPos = cGeom.positionDepth.xyz;
     let cN = cGeom.normalValid.xyz;
 
-    // Direction & exact solid angle of this thread's hemisphere octahedral cell.
     let cellE = ((vec2f(localId.xy) + vec2f(0.5)) / f32(GI_OCT_SIZE)) * 2.0 - vec2f(1.0);
     let localDir = gi_hemi_oct_decode(cellE);
-    let dCenter = normalize(wg_nbr_t[0] * localDir.x + wg_nbr_b[0] * localDir.y + cN * localDir.z);
+    let dCenter = normalize(wg_nbr_t[pBase9] * localDir.x + wg_nbr_b[pBase9] * localDir.y + cN * localDir.z);
     let dOmega = gi_hemi_oct_cell_solid_angle(cellE);
 
     let cVal = textureLoad(gi_oct_cur, probeCoord * i32(GI_OCT_SIZE) + vec2i(localId.xy), 0);
@@ -1690,19 +1705,18 @@ fn gi_screen_probe_oct_spatial_sh(
     var maxTapSky = select(0.0, select(0.0, 1.0, cIsSky), cValid);
     var maxTapW = select(0.0, 1.0, cValid);
 
-    // Parallax-corrected directional gather across 3x3 coplanar neighbors (plus same-depth foliage
-    // isotropic reuse when coplanarNbrs < 2 to eliminate 16x16 polka-dot boiling on hedges/leaves).
-    let useIsoReuse = atomicLoad(&wg_coplanar_cnt) < 2u;
+    let useIsoReuse = atomicLoad(&wg_coplanar_cnt[pSlot]) < 2u;
     for (var k = 1u; k < 9u; k++) {
-      let strictW = wg_nbr_weight[k];
+      let nSlot = pBase9 + k;
+      let strictW = wg_nbr_weight[nSlot];
       let isIsoNbr = strictW <= 1e-4;
-      let nw = select(strictW, select(0.0, wg_nbr_iso_weight[k] * 0.75, useIsoReuse), isIsoNbr);
+      let nw = select(strictW, select(0.0, wg_nbr_iso_weight[nSlot] * 0.75, useIsoReuse), isIsoNbr);
       if nw <= 1e-4 {
         continue;
       }
-      let nPos = wg_nbr_pos[k];
-      let nN = wg_nbr_norm[k];
-      let nCoord = wg_nbr_coord[k];
+      let nPos = wg_nbr_pos[nSlot];
+      let nN = wg_nbr_norm[nSlot];
+      let nCoord = wg_nbr_coord[nSlot];
 
       var dFromNbr = dCenter;
       if cValid && !cIsSky && cHitDist > 0.05 {
@@ -1724,9 +1738,7 @@ fn gi_screen_probe_oct_spatial_sh(
       if sameFrame {
         nVal = textureLoad(gi_oct_cur, nBaseTex + vec2i(localId.xy), 0);
       } else {
-        // Valid-masked 2x2 bilinear octahedral lookup across parallax-reprojected neighbor probes
-        // (eliminates discrete cell snapping as normal/parallax angle shifts smoothly).
-        let nLocal = vec3f(dot(dFromNbr, wg_nbr_t[k]), dot(dFromNbr, wg_nbr_b[k]), dot(dFromNbr, nN));
+        let nLocal = vec3f(dot(dFromNbr, wg_nbr_t[nSlot]), dot(dFromNbr, wg_nbr_b[nSlot]), dot(dFromNbr, nN));
         if nLocal.z <= 0.01 {
           continue;
         }
@@ -1768,8 +1780,6 @@ fn gi_screen_probe_oct_spatial_sh(
       }
       var parallaxW = 1.0;
       if nVal.a < GI_OCT_DIST_SKY_THRESHOLD {
-        // Back-projection leak guard: verify neighbor's hit point lies in front of center's surface
-        // and agrees angularly with dCenter (isolates tight contact corners without leaking).
         let pHitN = nPos + dFromNbr * nVal.a;
         let fromCenter = pHitN - cPos;
         let fcLen = length(fromCenter);
@@ -1804,9 +1814,6 @@ fn gi_screen_probe_oct_spatial_sh(
       tapCount += 1u;
     }
 
-    // Single-outlier firefly trim: only reject an isolated 1-probe freak spike (> 6x of >= 4
-    // coplanar same-direction peers AND > 0.002 linear) so real arch openings and shadow
-    // boundaries are never eroded.
     if tapCount >= 5u && wAcc > maxTapW + 1e-4 {
       let remW = wAcc - maxTapW;
       let remMeanLum = dot(max(radAcc - maxTapRad * maxTapW, vec3f(0.0)), vec3f(0.2126, 0.7152, 0.0722)) / remW;
@@ -1817,70 +1824,65 @@ fn gi_screen_probe_oct_spatial_sh(
       }
     }
 
-    // Write solid-angle-weighted SH-L1 cell contributions to shared memory,
-    // and stage spatially-filtered octahedral radiance (1024x linear Rec.709, a = skyVis)
-    // for downstream hardware-filtered directional specular consumers (0 extra rays).
     if wAcc > 1e-4 {
       let cellRad = radAcc / wAcc;
       let cellSky = skyAcc / wAcc;
       octOutVal = vec4f(clamp(cellRad, vec3f(0.0), vec3f(65000.0)), clamp(cellSky, 0.0, 1.0));
       octCellHasVal = true;
-      wg_sh_r[lid] = vec4f(cellRad.r, cellRad.r * dCenter) * dOmega;
-      wg_sh_g[lid] = vec4f(cellRad.g, cellRad.g * dCenter) * dOmega;
-      wg_sh_b[lid] = vec4f(cellRad.b, cellRad.b * dCenter) * dOmega;
-      wg_aux[lid] = vec2f(cellSky * dOmega, dOmega);
+      wg_sh_r[flatCell] = vec4f(cellRad.r, cellRad.r * dCenter) * dOmega;
+      wg_sh_g[flatCell] = vec4f(cellRad.g, cellRad.g * dCenter) * dOmega;
+      wg_sh_b[flatCell] = vec4f(cellRad.b, cellRad.b * dCenter) * dOmega;
+      wg_aux[flatCell] = vec2f(cellSky * dOmega, dOmega);
     }
   }
   workgroupBarrier();
 
-  // 6-step parallel tree reduction (64 -> 1) inside workgroup shared memory.
+  // Parallel tree reduction per probe inside workgroup shared memory (16->1 or 64->1).
   for (var stride = ${reduceStart}u; stride > 0u; stride >>= 1u) {
-    if lid < stride {
-      wg_sh_r[lid] += wg_sh_r[lid + stride];
-      wg_sh_g[lid] += wg_sh_g[lid + stride];
-      wg_sh_b[lid] += wg_sh_b[lid + stride];
-      wg_aux[lid] += wg_aux[lid + stride];
+    if cellLid < stride {
+      wg_sh_r[flatCell] += wg_sh_r[flatCell + stride];
+      wg_sh_g[flatCell] += wg_sh_g[flatCell + stride];
+      wg_sh_b[flatCell] += wg_sh_b[flatCell + stride];
+      wg_aux[flatCell] += wg_aux[flatCell + stride];
     }
     workgroupBarrier();
   }
 
-  // Publish hole-free probe octahedral tile: any sparse unknown cell on a valid probe is
-  // filled with the probe's reduced hemisphere mean so Pass 2B can use 1-tap hardware bilinear
-  // filtering clamped within each probe tile with zero black seams or cross-probe bleeding.
-  if probeValid && !octCellHasVal && wg_aux[0].y > 1e-4 && wg_center_hist > 0.0 {
-    let invMean = 1.0 / wg_aux[0].y;
-    let meanRad = vec3f(wg_sh_r[0].x, wg_sh_g[0].x, wg_sh_b[0].x) * invMean;
-    let meanSky = clamp(wg_aux[0].x * invMean, 0.0, 1.0);
+  if !inBounds {
+    return;
+  }
+
+  if probeValid && !octCellHasVal && wg_aux[pBaseCell].y > 1e-4 && wg_center_hist[pSlot] > 0.0 {
+    let invMean = 1.0 / wg_aux[pBaseCell].y;
+    let meanRad = vec3f(wg_sh_r[pBaseCell].x, wg_sh_g[pBaseCell].x, wg_sh_b[pBaseCell].x) * invMean;
+    let meanSky = clamp(wg_aux[pBaseCell].x * invMean, 0.0, 1.0);
     octOutVal = vec4f(clamp(meanRad, vec3f(0.0), vec3f(65000.0)), meanSky);
   }
   textureStore(gi_out_oct, octOutCoord, octOutVal);
 
-  if lid == 0u {
-    let omegaSum = wg_aux[0].y;
-    if probeValid && omegaSum > 1e-4 && wg_center_hist > 0.0 {
+  if cellLid == 0u {
+    let omegaSum = wg_aux[pBaseCell].y;
+    if probeValid && omegaSum > 1e-4 && wg_center_hist[pSlot] > 0.0 {
       let invOmega = 0.5 / omegaSum;
-      let sh_r = wg_sh_r[0] * invOmega;
-      let sh_g = wg_sh_g[0] * invOmega;
-      let sh_b = wg_sh_b[0] * invOmega;
-      let skyVis = clamp(wg_aux[0].x / omegaSum, 0.0, 1.0);
+      let sh_r = wg_sh_r[pBaseCell] * invOmega;
+      let sh_g = wg_sh_g[pBaseCell] * invOmega;
+      let sh_b = wg_sh_b[pBaseCell] * invOmega;
+      let skyVis = clamp(wg_aux[pBaseCell].x / omegaSum, 0.0, 1.0);
       let coverage = saturate(omegaSum / 6.28318530718);
       let maxHistory = f32(max(gi_probe_params.flags.w, 1u));
-      let histNorm = saturate(wg_center_hist / maxHistory);
-      let staleAtten = select(1.0, 0.5, wg_center_stale > 0.5);
-      // G7 Layer 1: isolated thin-feature probes (< 2 coplanar neighbors & low history) carry
-      // reduced confidence (0.55x) so Pass 3E1 avoids polluting world bricks and Pass 5A anchors
-      // them strongly to the 6-face oriented world brick cache.
-      let coplanarNbrs = atomicLoad(&wg_coplanar_cnt);
-      let isolatedAtten = select(1.0, 0.55, coplanarNbrs < 2u && wg_center_hist < 4.0);
-      let confidence = saturate(coverage * max(saturate(wg_center_hist / 3.0), 0.50) * staleAtten * isolatedAtten);
+      let histNorm = saturate(wg_center_hist[pSlot] / maxHistory);
+      let staleAtten = select(1.0, 0.5, wg_center_stale[pSlot] > 0.5);
+      let coplanarNbrs = atomicLoad(&wg_coplanar_cnt[pSlot]);
+      let isolatedAtten = select(1.0, 0.55, coplanarNbrs < 2u && wg_center_hist[pSlot] < 4.0);
+      let confidence = saturate(coverage * max(saturate(wg_center_hist[pSlot] / 3.0), 0.50) * staleAtten * isolatedAtten);
       let reactivity = select(0.0, 0.5, gi_probe_params.flags.y != 0u);
       textureStore(gi_out_sh0, probeCoord, gi_probe_pack_sh0(sh_r, sh_g));
       textureStore(gi_out_sh1, probeCoord, gi_probe_pack_sh1(sh_b, skyVis, confidence, reactivity, histNorm));
-      textureStore(gi_out_meta, probeCoord, wg_center_meta);
+      textureStore(gi_out_meta, probeCoord, wg_center_meta[pSlot]);
     } else {
       textureStore(gi_out_sh0, probeCoord, vec4u(0u));
       textureStore(gi_out_sh1, probeCoord, vec4u(0u));
-      textureStore(gi_out_meta, probeCoord, vec4f(wg_center_meta.xyz, 0.0));
+      textureStore(gi_out_meta, probeCoord, vec4f(wg_center_meta[pSlot].xyz, 0.0));
     }
   }
 }
@@ -2609,32 +2611,51 @@ fn gi_edge_stabilize(
     var accConf = select(0.0, finalConf, cValid);
     var accW = select(0.0, 1.0, cValid);
 
+    let prevFallbackOk = gi_px_params.flags.x == 0u && all(gi_px_params.prevGrid.xy == pxGrid);
     for (var dy = -1; dy <= 1; dy++) {
       for (var dx = -1; dx <= 1; dx++) {
         if dx == 0 && dy == 0 { continue; }
         let nx = i32(localId.x) + dx;
         let ny = i32(localId.y) + dy;
-        if nx < 0 || nx > 15 || ny < 0 || ny > 15 { continue; }
-        let nIdx = u32(ny * 16 + nx);
-        let nm = wg_meta[nIdx];
-        let nDepth = bitcast<f32>(nm.y);
-        if nDepth <= 0.0 { continue; }
+        var nDepth = 0.0;
+        var nN = vec3f(0.0, 1.0, 0.0);
+        var nr0 = vec4u(0u);
+        var nr1 = vec4u(0u);
+        var nScale = 1.0;
+        if nx >= 0 && nx <= 15 && ny >= 0 && ny <= 15 {
+          let nIdx = u32(ny * 16 + nx);
+          let nm = wg_meta[nIdx];
+          nDepth = bitcast<f32>(nm.y);
+          if nDepth <= 0.0 { continue; }
+          nN = gi_probe_oct_decode(unpack2x16snorm(nm.x));
+          nr0 = wg_sh0[nIdx];
+          nr1 = wg_sh1[nIdx];
+        } else if prevFallbackOk {
+          let worldN = outCoord + vec2i(dx, dy);
+          if any(worldN < vec2i(0)) || any(worldN >= pxGridI) { continue; }
+          let pm = textureLoad(gi_prev_out_meta, worldN, 0);
+          if pm.a <= 0.5 || pm.b <= 0.0 { continue; }
+          nDepth = pm.b;
+          nN = gi_probe_oct_decode(pm.xy);
+          nr0 = textureLoad(gi_prev_out_sh0, worldN, 0);
+          nr1 = textureLoad(gi_prev_out_sh1, worldN, 0);
+          nScale = GI_PROBE_INTERNAL_SCALE;
+        } else {
+          continue;
+        }
         let relD = abs(nDepth - outViewDepth) * invDepth;
         if relD >= 0.055 { continue; }
-        let nN = gi_probe_oct_decode(unpack2x16snorm(nm.x));
         let nDot = dot(nN, cN);
         if nDot < 0.80 { continue; }
-        let nr1 = wg_sh1[nIdx];
         let nSc = unpack2x16float(nr1.z);
         if nSc.y <= 1e-4 { continue; }
-        let nr0 = wg_sh0[nIdx];
         let kSpat = select(0.35, 0.65, dx == 0 || dy == 0);
         let geoW = smoothstep(0.055, 0.008, relD) * exp(-relD * 28.0) * pow(nDot, 8.0);
         let w = kSpat * geoW * max(nSc.y, 0.1);
         if w <= 1e-5 { continue; }
-        acc_r += vec4f(unpack2x16float(nr0.x), unpack2x16float(nr0.y)) * w;
-        acc_g += vec4f(unpack2x16float(nr0.z), unpack2x16float(nr0.w)) * w;
-        acc_b += vec4f(unpack2x16float(nr1.x), unpack2x16float(nr1.y)) * w;
+        acc_r += vec4f(unpack2x16float(nr0.x), unpack2x16float(nr0.y)) * (w * nScale);
+        acc_g += vec4f(unpack2x16float(nr0.z), unpack2x16float(nr0.w)) * (w * nScale);
+        acc_b += vec4f(unpack2x16float(nr1.x), unpack2x16float(nr1.y)) * (w * nScale);
         accSky += nSc.x * w;
         accConf += nSc.y * w;
         accW += w;

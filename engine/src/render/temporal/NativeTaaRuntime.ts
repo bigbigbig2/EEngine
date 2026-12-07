@@ -217,6 +217,7 @@ const FLAG_THRESHOLD_MASK: u32 = 2u;
 
 var<workgroup> tile_ycocg_depth: array<vec4f, 100>;
 var<workgroup> tile_flags: array<u32, 100>;
+var<workgroup> tile_facts: array<vec4f, 100>;
 
 fn sample_history_catmull_rom(uv: vec2f) -> vec4f {
   let res = vec2f(params.output_resolution);
@@ -299,6 +300,7 @@ fn main(
 
     tile_ycocg_depth[idx] = vec4f(ycocg, depth);
     tile_flags[idx] = flags;
+    tile_facts[idx] = facts;
   }
   workgroupBarrier();
 
@@ -388,7 +390,7 @@ fn main(
     }
   }
 
-  let center_facts = textureLoad(response_or_mask, pixel, 0);
+  let center_facts = tile_facts[center_idx];
   let center_motion_valid = center_facts.y > 0.5 && center_reproj.valid;
   var motion_valid = center_motion_valid;
   var reactive = clamp(center_facts.x, 0.0, 1.0);
@@ -586,6 +588,7 @@ const FLAG_THRESHOLD_MASK: u32 = 2u;
 
 var<workgroup> tile_depth: array<f32, 100>;
 var<workgroup> tile_flags: array<u32, 100>;
+var<workgroup> tile_facts: array<vec4f, 100>;
 
 fn clamp_render_pixel(p: vec2i) -> vec2i {
   return clamp(p, vec2i(0), vec2i(params.resolution) - vec2i(1));
@@ -620,6 +623,7 @@ fn main(
     }
     tile_depth[idx] = depth;
     tile_flags[idx] = flags;
+    tile_facts[idx] = facts;
   }
   workgroupBarrier();
 
@@ -668,7 +672,7 @@ fn main(
     }
   }
 
-  let center_facts = textureLoad(response_or_mask, pixel, 0);
+  let center_facts = tile_facts[center_idx];
   let center_motion_valid = center_facts.y > 0.5 && center_reproj.valid;
   var motion_valid = center_motion_valid;
   var reactive = clamp(center_facts.x, 0.0, 1.0);
@@ -849,8 +853,39 @@ fn sample_history_catmull_rom(uv: vec2f) -> vec4f {
   return clamp(raw, ring_min, ring_max);
 }
 
+const TSR_LDS_MAX_DIM: u32 = 10u;
+const TSR_LDS_MAX_COUNT: u32 = 100u;
+
+// 1.6 KiB dynamic-bounds workgroup cache for Karis+YCoCg input samples + on-screen flag (.w).
+// Since 0 < downscale_factor <= 1.0, an 8x8 output tile spans at most 10x10 render pixels (<= 8x8 at 0.67x).
+var<workgroup> tsr_tile_ycocg: array<vec4f, 100>;
+
 @compute @workgroup_size(8, 8, 1)
-fn main(@builtin(global_invocation_id) global_id: vec3u) {
+fn main(
+  @builtin(global_invocation_id) global_id: vec3u,
+  @builtin(workgroup_id) group_id: vec3u,
+  @builtin(local_invocation_index) local_index: u32
+) {
+  let wg_min_dst = vec2f(group_id.xy * 8u) + vec2f(0.5);
+  let wg_max_dst = vec2f(group_id.xy * 8u + vec2u(7u)) + vec2f(0.5);
+  let wg_min_nearest = vec2i(floor(wg_min_dst * params.downscale_factor + params.jitter_offset));
+  let wg_max_nearest = vec2i(floor(wg_max_dst * params.downscale_factor + params.jitter_offset));
+  let tile_origin = wg_min_nearest - vec2i(1);
+  let raw_dim = max(wg_max_nearest - wg_min_nearest + vec2i(3), vec2i(1));
+  let tile_dim = min(vec2u(raw_dim), vec2u(TSR_LDS_MAX_DIM));
+  let tile_count = tile_dim.x * tile_dim.y;
+  let render_res = vec2i(params.resolution);
+
+  for (var idx = local_index; idx < tile_count; idx += 64u) {
+    let offset = vec2i(i32(idx % tile_dim.x), i32(idx / tile_dim.x));
+    let sample_pos = tile_origin + offset;
+    let on_screen = all(sample_pos >= vec2i(0)) && all(sample_pos < render_res);
+    let clamped_pos = clamp_render_pixel(sample_pos);
+    let s_ycocg = load_input_ycocg(clamped_pos);
+    tsr_tile_ycocg[idx] = vec4f(s_ycocg, select(0.0, 1.0, on_screen));
+  }
+  workgroupBarrier();
+
   if (any(global_id.xy >= params.output_resolution)) {
     return;
   }
@@ -861,11 +896,10 @@ fn main(@builtin(global_invocation_id) global_id: vec3u) {
 
   // Map output pixel into internal render domain (FidelityFX FSR3 ffx_fsr3upscaler_upsample.h).
   let source_position = destination * params.downscale_factor;
-  let input_position = vec2i(floor(source_position));
-  let clamped_input = clamp_render_pixel(input_position);
 
-  let unjittered_motion = textureLoad(dilated_velocity, clamped_input, 0).xy;
-  let tsr_info = textureLoad(tsr_meta, clamped_input, 0);
+  // Bilinearly filter dilated velocity and TSR metadata to avoid 1.5 px silhouette stairstepping.
+  let unjittered_motion = textureSampleLevel(dilated_velocity, linear_clamp, uv, 0.0).xy;
+  let tsr_info = textureSampleLevel(tsr_meta, linear_clamp, uv, 0.0);
   let activity = tsr_info.x;
   let foliage_bernoulli = tsr_info.y;
   let react_or_trans = tsr_info.z;
@@ -908,12 +942,24 @@ fn main(@builtin(global_invocation_id) global_id: vec3u) {
   var box9_min = vec3f(1e9);
   var box9_max = vec3f(-1e9);
 
+  let tile_dim_i = vec2i(tile_dim);
+  let local_base = nearest_input - tile_origin;
+
   for (var dy = -1; dy <= 1; dy++) {
     for (var dx = -1; dx <= 1; dx++) {
-      let sample_pos = nearest_input + vec2i(dx, dy);
-      let on_screen = all(sample_pos >= vec2i(0)) && all(sample_pos < vec2i(params.resolution));
-      let clamped_pos = clamp_render_pixel(sample_pos);
-      let s_ycocg = load_input_ycocg(clamped_pos);
+      let rel = local_base + vec2i(dx, dy);
+      var s_ycocg = vec3f(0.0);
+      var on_f = 0.0;
+      if (all(rel >= vec2i(0)) && all(rel < tile_dim_i)) {
+        let cached = tsr_tile_ycocg[u32(rel.y) * tile_dim.x + u32(rel.x)];
+        s_ycocg = cached.xyz;
+        on_f = cached.w;
+      } else {
+        let sample_pos = nearest_input + vec2i(dx, dy);
+        let on_screen = all(sample_pos >= vec2i(0)) && all(sample_pos < render_res);
+        s_ycocg = load_input_ycocg(clamp_render_pixel(sample_pos));
+        on_f = select(0.0, 1.0, on_screen);
+      }
 
       let sample_off = base_offset + vec2f(f32(dx), f32(dy));
       let off_sq = dot(sample_off, sample_off);
@@ -921,7 +967,6 @@ fn main(@builtin(global_invocation_id) global_id: vec3u) {
       box9_min = min(box9_min, s_ycocg);
       box9_max = max(box9_max, s_ycocg);
 
-      let on_f = select(0.0, 1.0, on_screen);
       // Fast rational approximation of exp(-2.3 * off_sq) (< 1% error on [0, 1.5], 0 SFU exp calls).
       let gw = (1.0 / (1.0 + (2.3 + 2.64 * off_sq) * off_sq)) * on_f;
       box_sum += s_ycocg * gw;
@@ -1165,8 +1210,8 @@ export class NativeTaaRuntime {
         entries: [
           { binding: 0, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
           { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float" } },
-          { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
-          { binding: 3, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
+          { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float" } },
+          { binding: 3, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float" } },
           { binding: 4, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } },
           {
             binding: 5,

@@ -341,6 +341,44 @@ export async function cookImageTexture(
         for (const item of results) items.push(item);
         return;
       }
+      if (sink.encodeBcPlane && targetPlane.target !== "r8") {
+        const encoded = await sink.encodeBcPlane({
+          width: base.width,
+          height: base.height,
+          mipCount: inputs.length,
+          tailFirst,
+          target: targetPlane.target,
+          addressU: targetPlane.addressU,
+          addressV: targetPlane.addressV,
+          quality: request.quality,
+          perceptual:
+            targetPlane.semantic === "color-rgb" || targetPlane.semantic === "color-rgba",
+          constants: targetPlane.constants,
+          inputs
+        });
+        if (items.length + encoded.length >= 65536) {
+          throw new RangeError("Cooked image item count exceeds capacity");
+        }
+        const baseId = items.length;
+        for (let i = 0; i < encoded.length; i++) {
+          const page = encoded[i]!;
+          items.push({
+            id: baseId + i,
+            plane: planeIndex,
+            mip: page.mip,
+            x: page.x,
+            y: page.y,
+            width: IMAGE_PAGE_SIZE,
+            height: IMAGE_PAGE_SIZE,
+            kind: "bc-page",
+            codec: page.codec,
+            bytes: page.bytes,
+            decodedBytes: page.decodedBytes,
+            sha256: page.sha256
+          });
+        }
+        return;
+      }
       if (!sink.encodeAvif) {
         throw new Error("Virtual super-tile cooking requires encodeAvif");
       }

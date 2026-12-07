@@ -713,7 +713,70 @@ export async function runSurfaceWeatherW7GpuOracle() {
   }
 
   // =========================================================================
-  // 5. ANCHOR A5 STRICT 0 B RELEASE
+  // 5. V2-W1 RT1 SNOW GLINT [0,1] & RT3.y WET FOLIAGE SUBSURFACE_POWER ROUNDTRIP
+  // =========================================================================
+  {
+    const { DEFERRED_OCT_CODEC_WGSL, DEFERRED_UNPACK_WGSL } = await import(
+      "../../.test-dist/shaders/deferred_surface_read.js"
+    );
+    const checkMod = device.createShaderModule({
+      code: /* wgsl */ `
+${DEFERRED_OCT_CODEC_WGSL}
+@group(0) @binding(0) var<storage, read_write> out_check: array<f32>;
+@compute @workgroup_size(1) fn main() {
+  // Pack wet foliage: has_coat && has_translucency with coat normal & subsurfacePower = 24.0
+  let cn = normalize(vec3f(0.18, 0.94, -0.29));
+  let sub_power_norm = clamp((24.0 - 0.5) / 63.5, 0.0, 1.0);
+  let rt3_y = deferred_pack_oct12_subpower(cn, sub_power_norm);
+  let unpacked_cn = deferred_unpack_oct12_normal(rt3_y);
+  let unpacked_sp = deferred_unpack_oct12_subpower(rt3_y);
+  out_check[0] = dot(cn, unpacked_cn);
+  out_check[1] = unpacked_sp;
+}
+      `,
+    });
+    const checkPipe = await device.createComputePipelineAsync({
+      layout: "auto",
+      compute: { module: checkMod, entryPoint: "main" },
+    });
+    const outBuf = device.createBuffer({
+      size: 16,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+    });
+    const readBuf = device.createBuffer({
+      size: 16,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    });
+    const enc = device.createCommandEncoder();
+    const p = enc.beginComputePass();
+    p.setPipeline(checkPipe);
+    p.setBindGroup(
+      0,
+      device.createBindGroup({
+        layout: checkPipe.getBindGroupLayout(0),
+        entries: [{ binding: 0, resource: { buffer: outBuf } }],
+      })
+    );
+    p.dispatchWorkgroups(1);
+    p.end();
+    enc.copyBufferToBuffer(outBuf, 0, readBuf, 0, 16);
+    device.queue.submit([enc.finish()]);
+    await readBuf.mapAsync(GPUMapMode.READ);
+    const vals = new Float32Array(readBuf.getMappedRange().slice(0));
+    readBuf.unmap();
+    outBuf.destroy();
+    readBuf.destroy();
+    assert.ok(vals[0] > 0.999, `V2-W1 RT3.y oct12 coat normal dot=${vals[0]} too low`);
+    assert.ok(
+      Math.abs(vals[1] - 24.0) < 0.5,
+      `V2-W1 RT3.y wet foliage subsurfacePower roundtrip mismatch: got ${vals[1]} vs 24.0`
+    );
+    assert.ok(DEFERRED_UNPACK_WGSL.includes("deferred_unpack_oct12_subpower"));
+    report.v2w1Rt3WetFoliageParity = { coatNormalDot: vals[0], subsurfacePower: vals[1] };
+  }
+
+  // =========================================================================
+  // 6. ANCHOR A5 STRICT 0 B RELEASE
   // =========================================================================
   scene.weather.disableWeatherEffects();
   await pumpFrames(renderer, view, scene, 3, 1 / 60);

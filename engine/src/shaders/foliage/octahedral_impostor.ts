@@ -1654,7 +1654,7 @@ fn cs_impostor_shade(@builtin(global_invocation_id) id: vec3u) {
   }
   let spec_ao = eengine_specular_ao_lagarde(no_v, ao, roughness);
   let spec_dfg = select(
-    environment_dfg_single_scatter(dfg, spec_f0),
+    environment_dfg_multi_scatter(dfg, spec_f0),
     spec_f0 * dfg.y + (vec3f(mat.specularF90) - spec_f0) * dfg.x,
     is_foliage
   );

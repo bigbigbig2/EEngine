@@ -19,6 +19,7 @@ import {
   agxToneMapRec2020,
   buildSdrDisplayLut,
   colorGradingFingerprint,
+  gradeHdrP3,
   gradeSdrRec2020
 } from "../../.test-dist/render/surface/DisplayColorGrading.js";
 import {
@@ -207,4 +208,45 @@ test("PostProcessState, default optical lens flare (zero artificial starbursts),
   assert.equal(graph.compile().dump().passes.length, 0);
   assert.equal(graph.resourceNodeCount, 2);
   bloom.destroy();
+});
+
+test("gradeHdrP3 honors toneMapping (AgX/ACES), configurable peak/paper-white nits, and sRGB .cube LUT without highlight clipping", () => {
+  const sample = [3.2, 1.4, 0.5];
+  const engineHdr = gradeHdrP3(sample, { toneMapping: "engine" });
+  const agxHdr = gradeHdrP3(sample, { toneMapping: "agx" });
+  const acesHdr = gradeHdrP3(sample, { toneMapping: "aces" });
+  assert.notDeepEqual(agxHdr, engineHdr, "HDR AgX must diverge from GT7 engine curve");
+  assert.notDeepEqual(acesHdr, engineHdr, "HDR ACES must diverge from GT7 engine curve");
+  assert.ok(agxHdr.every((c) => Number.isFinite(c) && c >= 0 && c <= 4.001));
+  assert.ok(acesHdr.every((c) => Number.isFinite(c) && c >= 0 && c <= 4.001));
+
+  // Custom peak (2000 nits) / paper white (200 nits) => headroom = 10.0
+  const brightPeak = gradeHdrP3([32, 32, 32], {
+    toneMapping: "engine",
+    hdrPeakNits: 2000,
+    hdrPaperWhiteNits: 200
+  });
+  assert.ok(brightPeak[0] > 7.5 && brightPeak[0] <= 10.01, `expected extended headroom up to 10x, got ${brightPeak[0]}`);
+
+  // Creative sRGB .cube LUT must visibly tint HDR highlights while preserving >1.0 headroom!
+  const warmCube = parseCubeLut(
+    generateCubeLutText("WarmHdr", 17, (r, g, b) => [
+      Math.min(1, r * 1.0),
+      g * 0.85,
+      b * 0.7
+    ])
+  );
+  const brightNoLut = gradeHdrP3([6, 6, 6], { toneMapping: "engine" });
+  const brightWithLut = gradeHdrP3([6, 6, 6], {
+    toneMapping: "engine",
+    cubeLut: warmCube,
+    lutSpace: "srgb",
+    lutIntensity: 1.0
+  });
+  assert.ok(brightWithLut[0] > 1.5, `HDR highlight headroom clipped by sRGB LUT: ${brightWithLut[0]}`);
+  assert.ok(
+    brightWithLut[0] > brightWithLut[1] && brightWithLut[1] > brightWithLut[2],
+    `Warm sRGB LUT did not tint HDR output: ${brightWithLut.join(",")}`
+  );
+  assert.notDeepEqual(brightWithLut, brightNoLut);
 });

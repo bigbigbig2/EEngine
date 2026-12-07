@@ -69,6 +69,8 @@ export interface SdrGradeOptions {
   readonly cubeLut?: CubeLut3D | null;
   readonly lutIntensity?: number;
   readonly lutSpace?: LutApplicationSpace;
+  readonly hdrPeakNits?: number;
+  readonly hdrPaperWhiteNits?: number;
 }
 
 const mul = (m: Mat3, v: Rgb): Rgb => [
@@ -423,11 +425,132 @@ function neutralToneMap(color: Rgb): Rgb {
   ];
 }
 
-/** Extended linear Display-P3 output; 1.0 denotes 250 nits paper white. */
+const P3_LUMA: Rgb = [0.2289746, 0.6917385, 0.0792869];
+
+function neutralToneMapHdr(color: Rgb, headroom: number): Rgb {
+  const result = [...color] as [number, number, number];
+  const minimum = Math.min(...result);
+  const offset = minimum < 0.08 ? minimum - 6.25 * minimum * minimum : 0.04;
+  for (let index = 0; index < 3; index++) {
+    result[index] = Math.max(0, result[index]! - offset);
+  }
+  const peak = Math.max(...result);
+  const knee = 0.76 * headroom;
+  if (peak < knee) {
+    return result;
+  }
+  const distance = 0.24 * headroom;
+  const mappedPeak = headroom - (distance * distance) / (peak + distance - knee);
+  const compression = mappedPeak / peak;
+  const desaturation = 1 - 1 / (0.15 * ((peak - mappedPeak) / Math.max(headroom, 1)) + 1);
+  const compressed = result.map((value) => value * compression) as [number, number, number];
+  return [
+    mix(compressed[0], mappedPeak, desaturation),
+    mix(compressed[1], mappedPeak, desaturation),
+    mix(compressed[2], mappedPeak, desaturation)
+  ];
+}
+
+function softGamutMapP3(p3: Rgb): Rgb {
+  const minC = Math.min(p3[0], p3[1], p3[2]);
+  if (minC >= 0) {
+    return p3;
+  }
+  const luma = Math.max(0, dot(p3, P3_LUMA));
+  if (luma <= 1e-6) {
+    return [Math.max(0, p3[0]), Math.max(0, p3[1]), Math.max(0, p3[2])];
+  }
+  const denom = luma - minC;
+  const t = denom > 1e-6 ? clamp01(luma / denom) : 0;
+  return [
+    Math.max(0, luma + (p3[0] - luma) * t),
+    Math.max(0, luma + (p3[1] - luma) * t),
+    Math.max(0, luma + (p3[2] - luma) * t)
+  ];
+}
+
+/**
+ * Extended linear Display-P3 output; 1.0 denotes `hdrPaperWhiteNits` (default 250 nits).
+ * Honors all `toneMapping` modes, configurable peak/paper-white nits, and both LogC and sRGB `.cube` LUTs.
+ */
 export function gradeHdrP3(input: Rgb, options: SdrGradeOptions = {}): Rgb {
-  return map(mul(REC2020_TO_P3, gt7Rec2020(gradeUntonedRec2020(input, options), 10)), (x) =>
-    Math.max(0, x / 2.5)
-  );
+  const peakNits = Math.max(250, Math.min(10000, options.hdrPeakNits ?? 1000));
+  const paperWhiteNits = Math.max(80, Math.min(peakNits, options.hdrPaperWhiteNits ?? 250));
+  const peakRel100 = peakNits / 100;
+  const paperRel100 = paperWhiteNits / 100;
+  const headroom = peakNits / paperWhiteNits;
+
+  const linear = gradeUntonedRec2020(input, options);
+  let extendedRec2020: Rgb;
+  switch (options.toneMapping ?? "engine") {
+    case "agx": {
+      const scaled = map(linear, (x) => x / headroom);
+      extendedRec2020 = map(agxToneMapRec2020(scaled, false), (x) => x * headroom);
+      break;
+    }
+    case "agx-punchy": {
+      const scaled = map(linear, (x) => x / headroom);
+      extendedRec2020 = map(agxToneMapRec2020(scaled, true), (x) => x * headroom);
+      break;
+    }
+    case "aces": {
+      const scaled = map(linear, (x) => x / headroom);
+      const srgbMapped = threeAcesToneMap(mul(REC2020_TO_SRGB, scaled));
+      extendedRec2020 = map(mul(SRGB_TO_REC2020, srgbMapped), (x) => Math.max(0, x) * headroom);
+      break;
+    }
+    case "neutral":
+      extendedRec2020 = neutralToneMapHdr(linear, headroom);
+      break;
+    case "reinhard":
+      extendedRec2020 = map(linear, (x) => x / (1 + x / headroom));
+      break;
+    default:
+      extendedRec2020 = map(gt7Rec2020(linear, peakRel100), (x) => x / paperRel100);
+      break;
+  }
+
+  // Apply creative sRGB `.cube` 3D LUT via headroom decomposition so HDR highlights > 1.0 are preserved.
+  if (options.cubeLut && (options.lutSpace ?? "srgb") === "srgb" && (options.lutIntensity ?? 1) > 0) {
+    const lutAmount = clamp01(options.lutIntensity ?? 1);
+    const peakChannel = Math.max(extendedRec2020[0], extendedRec2020[1], extendedRec2020[2]);
+    if (peakChannel > 1e-6) {
+      const hdrFactor = Math.max(1, peakChannel);
+      const baseRec2020: Rgb = [
+        extendedRec2020[0] / hdrFactor,
+        extendedRec2020[1] / hdrFactor,
+        extendedRec2020[2] / hdrFactor
+      ];
+      const srgbLinear = mul(REC2020_TO_SRGB, baseRec2020);
+      const srgbClamped: Rgb = [clamp01(srgbLinear[0]), clamp01(srgbLinear[1]), clamp01(srgbLinear[2])];
+      const clampedInRec2020 = mul(SRGB_TO_REC2020, srgbClamped);
+      const wideGamutDelta: Rgb = [
+        baseRec2020[0] - clampedInRec2020[0],
+        baseRec2020[1] - clampedInRec2020[1],
+        baseRec2020[2] - clampedInRec2020[2]
+      ];
+      const srgbEncoded: Rgb = [srgbOetf(srgbClamped[0]), srgbOetf(srgbClamped[1]), srgbOetf(srgbClamped[2])];
+      const sampled = sampleCubeLutTetrahedral(options.cubeLut, srgbEncoded);
+      const blendedEncoded: Rgb = [
+        mix(srgbEncoded[0], sampled[0], lutAmount),
+        mix(srgbEncoded[1], sampled[1], lutAmount),
+        mix(srgbEncoded[2], sampled[2], lutAmount)
+      ];
+      const gradedLinearSrgb: Rgb = [
+        srgbEotf(blendedEncoded[0]),
+        srgbEotf(blendedEncoded[1]),
+        srgbEotf(blendedEncoded[2])
+      ];
+      const gradedRec2020 = mul(SRGB_TO_REC2020, gradedLinearSrgb);
+      extendedRec2020 = [
+        Math.max(0, gradedRec2020[0] + wideGamutDelta[0]) * hdrFactor,
+        Math.max(0, gradedRec2020[1] + wideGamutDelta[1]) * hdrFactor,
+        Math.max(0, gradedRec2020[2] + wideGamutDelta[2]) * hdrFactor
+      ];
+    }
+  }
+
+  return softGamutMapP3(mul(REC2020_TO_P3, extendedRec2020));
 }
 
 export function colorGradingOptionsFromSettings(settings: Readonly<ColorGradingSettings>): SdrGradeOptions {
@@ -449,7 +572,9 @@ export function colorGradingOptionsFromSettings(settings: Readonly<ColorGradingS
     toneMapping: settings.toneMapping,
     cubeLut: settings.cubeLut,
     lutIntensity: settings.lutIntensity,
-    lutSpace: settings.lutSpace
+    lutSpace: settings.lutSpace,
+    hdrPeakNits: settings.hdrPeakNits,
+    hdrPaperWhiteNits: settings.hdrPaperWhiteNits
   };
 }
 
@@ -475,7 +600,8 @@ export function colorGradingFingerprint(options: SdrGradeOptions): string {
     rgb(options.highlights, [1, 1, 1]),
     `${f(ranges[0], 0)},${f(ranges[1], 0.333)},${f(ranges[2], 0.55)},${f(ranges[3], 1)}`,
     cm ? `${rgb(cm[0], [1, 0, 0])};${rgb(cm[1], [0, 1, 0])};${rgb(cm[2], [0, 0, 1])}` : "id",
-    options.cubeLut ? `${options.cubeLut.fingerprint}@${f(options.lutIntensity, 1)}:${options.lutSpace ?? "srgb"}` : "nolut"
+    options.cubeLut ? `${options.cubeLut.fingerprint}@${f(options.lutIntensity, 1)}:${options.lutSpace ?? "srgb"}` : "nolut",
+    `${f(options.hdrPeakNits, 1000)}/${f(options.hdrPaperWhiteNits, 250)}`
   ].join("|");
 }
 

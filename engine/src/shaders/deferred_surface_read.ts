@@ -98,6 +98,30 @@ fn deferred_unpack_oct8(packed16: u32) -> vec3f {
   return deferred_oct_decode(e);
 }
 
+// 24-bit signed oct12 (0.02 deg step) + 8-bit subsurfacePower for dual coat+translucent pixels (e.g. rain-wet foliage).
+fn deferred_pack_oct12_subpower(n: vec3f, sub_power_norm: f32) -> u32 {
+  let e = clamp(deferred_oct_encode(n), vec2f(-1.0), vec2f(1.0));
+  let q = vec2u(vec2i(round(e * 2047.0)) + vec2i(2047));
+  let sp = u32(round(clamp(sub_power_norm, 0.0, 1.0) * 255.0));
+  return (q.x & 4095u) | ((q.y & 4095u) << 12u) | ((sp & 255u) << 24u);
+}
+
+fn deferred_unpack_oct12_normal(packed: u32) -> vec3f {
+  let e = (vec2f(f32(packed & 4095u), f32((packed >> 12u) & 4095u)) - vec2f(2047.0)) * (1.0 / 2047.0);
+  return deferred_oct_decode(e);
+}
+
+fn deferred_unpack_oct12_subpower(packed: u32) -> f32 {
+  return 0.5 + f32((packed >> 24u) & 255u) * (63.5 / 255.0);
+}
+
+fn deferred_unpack_coat_normal(rt3_y: u32, has_translucent: bool) -> vec3f {
+  if (has_translucent) {
+    return deferred_unpack_oct12_normal(rt3_y);
+  }
+  return deferred_oct_decode(unpack2x16snorm(rt3_y));
+}
+
 fn deferred_expected_valid_flags(frame_index: u32) -> u32 {
   return ${OPAQUE_DEFERRED_FLAG_VALID}u | ((frame_index & ${OPAQUE_DEFERRED_FRAME_TAG_MASK}u) << ${OPAQUE_DEFERRED_FRAME_TAG_SHIFT}u);
 }
@@ -194,7 +218,11 @@ fn deferred_pack_mrt(
     let sub_power_norm = clamp((material.subsurfacePower - 0.5) * (1.0 / 63.5), 0.0, 1.0);
     let ext_y = select(
       pack4x8unorm(vec4f(sub_thick, sub_power_norm, clamp(canopy_atten, 0.0, 1.0), 0.0)),
-      pack2x16snorm(deferred_oct_encode(material.coatNormal)),
+      select(
+        pack2x16snorm(deferred_oct_encode(material.coatNormal)),
+        deferred_pack_oct12_subpower(material.coatNormal, sub_power_norm),
+        has_translucency
+      ),
       has_coat
     );
     let ext_z = pack4x8unorm(vec4f(
@@ -291,12 +319,13 @@ fn deferred_surface_unpack_local(pixel: vec2u, rt2: vec2u) -> DeferredLocalSurfa
       canopy_atten = ext_w.z;
     }
     let has_coat = (flags & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u;
+    let has_translucent = (flags & ${OPAQUE_DEFERRED_FLAG_TRANSLUCENT}u) != 0u;
     if (has_coat) {
       mat.coatFactor = ext_w.x;
       mat.coatRoughness = max(ext_w.y, 0.04);
-      mat.coatNormal = deferred_oct_decode(unpack2x16snorm(g1.y));
+      mat.coatNormal = deferred_unpack_coat_normal(g1.y, has_translucent);
     }
-    if ((flags & ${OPAQUE_DEFERRED_FLAG_TRANSLUCENT}u) != 0u) {
+    if (has_translucent) {
       let trans = unpack4x8unorm(g1.z);
       mat.translucency = trans.rgb;
       mat.translucencyWeight = trans.a;
@@ -306,6 +335,7 @@ fn deferred_surface_unpack_local(pixel: vec2u, rt2: vec2u) -> DeferredLocalSurfa
         mat.subsurfacePower = 0.5 + sub_p.y * 63.5;
       } else {
         mat.subsurfaceThickness = ext_w.w;
+        mat.subsurfacePower = deferred_unpack_oct12_subpower(g1.y);
       }
     }
   }
@@ -370,12 +400,13 @@ fn deferred_surface_unpack_at(pixel: vec2u, rt2: vec2u) -> DeferredSurfaceUnpack
       canopy_atten = ext_w.z;
     }
     let has_coat = (flags & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u;
+    let has_translucent = (flags & ${OPAQUE_DEFERRED_FLAG_TRANSLUCENT}u) != 0u;
     if (has_coat) {
       mat.coatFactor = ext_w.x;
       mat.coatRoughness = max(ext_w.y, 0.04);
-      mat.coatNormal = deferred_oct_decode(unpack2x16snorm(g1.y));
+      mat.coatNormal = deferred_unpack_coat_normal(g1.y, has_translucent);
     }
-    if ((flags & ${OPAQUE_DEFERRED_FLAG_TRANSLUCENT}u) != 0u) {
+    if (has_translucent) {
       let trans = unpack4x8unorm(g1.z);
       mat.translucency = trans.rgb;
       mat.translucencyWeight = trans.a;
@@ -385,6 +416,7 @@ fn deferred_surface_unpack_at(pixel: vec2u, rt2: vec2u) -> DeferredSurfaceUnpack
         mat.subsurfacePower = 0.5 + sub_p.y * 63.5;
       } else {
         mat.subsurfaceThickness = ext_w.w;
+        mat.subsurfacePower = deferred_unpack_oct12_subpower(g1.y);
       }
     }
   }

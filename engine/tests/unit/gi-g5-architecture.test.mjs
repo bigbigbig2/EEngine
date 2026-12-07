@@ -65,13 +65,13 @@ test("G6-P Pass 1/2A/3A/3B/5A/5B WGSL contracts & layout:auto Group 1 exact stat
   assert.match(trace, /gi_probe_ray_queue\[qLen - 1u - hitSlot\]/);
 
   const octTemp = giScreenProbeOctTemporalWgsl();
-  assert.match(octTemp, /@workgroup_size\(8, 8\)/);
+  assert.match(octTemp, /@workgroup_size\(8, 8, 1\)/);
   assert.match(octTemp, /var<workgroup> wg_new_rad: array<vec3f, 64>/);
   assert.match(octTemp, /all\(abs\(prevPx - curPxF\) < vec2f\(0\.75\)\);/);
-  assert.match(octTemp, /let rem = wg_prev_hist \* 0\.75 - 1\.0;/);
+  assert.match(octTemp, /let rem = wg_prev_hist\[pSlot\] \* 0\.75 - 1\.0;/);
 
   const octSpat = giScreenProbeOctSpatialShWgsl();
-  assert.match(octSpat, /@workgroup_size\(8, 8\)/);
+  assert.match(octSpat, /@workgroup_size\(8, 8, 1\)/);
   assert.match(octSpat, /let planeDist = abs\(dot\(nPos - cPos, cN\)\);/);
   assert.match(octSpat, /if fcLen <= 0\.03 \|\| dot\(fromCenter, cN\) <= 0\.0/);
   assert.match(octSpat, /let invOmega = 0\.5 \/ omegaSum;/);

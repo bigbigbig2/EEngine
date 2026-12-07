@@ -37,12 +37,15 @@ const FLAG_HDR_OUTPUT = 1 << 2;
 const FLAG_LENS_DIRT = 1 << 3;
 const FLAG_BLOOM_THRESHOLDED = 1 << 4;
 
-/** Maps user sharpness in [0, 1] to FsrRcasCon attenuation strength. */
+/** Maps user sharpness in [0, 1] continuously to RCAS strength in [0, 1] (zero at 0, 1 at 1). */
 export function packPresentRcasStrength(sharpness: number): number {
   if (!Number.isFinite(sharpness) || sharpness < 0 || sharpness > 1) {
     throw new RangeError("Presentation RCAS sharpness must be within [0, 1]");
   }
-  return Math.pow(2, -(2 - 2 * sharpness));
+  if (sharpness === 0) {
+    return 0;
+  }
+  return (Math.pow(2, 2 * sharpness) - 1) / 3;
 }
 
 const PRESENT_COMMON_WGSL = /* wgsl */ `
@@ -175,16 +178,23 @@ fn resolve_terminal_scene(position_xy: vec2f) -> vec3f {
 
     let bn = b / (vec3f(1.0) + b);
     let dn = d / (vec3f(1.0) + d);
+    let en = e / (vec3f(1.0) + e);
     let fn_val = f / (vec3f(1.0) + f);
     let hn = h / (vec3f(1.0) + h);
-    let ring_min = min(min(bn, dn), min(fn_val, hn));
-    let ring_max = max(max(bn, dn), max(fn_val, hn));
+    let ring_min = min(min(min(bn, dn), min(fn_val, hn)), en);
+    let ring_max = max(max(max(bn, dn), max(fn_val, hn)), en);
     let hit_min = ring_min / max(4.0 * ring_max, vec3f(1e-6));
     let hit_max = (vec3f(1.0) - ring_max) / min(4.0 * ring_min - vec3f(4.0), vec3f(-1e-6));
     let ring_lobe = max(-hit_min, hit_max);
     var lobe = max(-0.1875, min(max(ring_lobe.r, max(ring_lobe.g, ring_lobe.b)), 0.0)) * params.rcas_strength;
     lobe *= noise;
-    hdr = max(vec3f(0.0), (lobe * (b + d + f + h) + e) / max(4.0 * lobe + 1.0, 0.25));
+    // Apply RCAS strictly in tone-mapped [0, 1) domain, then inverse tone-map to eliminate HDR black halos.
+    let sharpened_tm = clamp(
+      (lobe * (bn + dn + fn_val + hn) + en) / max(4.0 * lobe + 1.0, 0.25),
+      vec3f(0.0),
+      vec3f(0.999985)
+    );
+    hdr = sharpened_tm / max(vec3f(1.0) - sharpened_tm, vec3f(1.5e-5));
   }
 
   // Step 3: UE5 3D Bilateral Grid Local Exposure & Clarity (bound in PP2; bypassed when flag clear).

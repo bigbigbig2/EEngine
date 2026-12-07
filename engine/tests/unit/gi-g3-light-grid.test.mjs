@@ -138,5 +138,36 @@ test("G3b RIS estimator math matches exact analytical multi-light irradiance sum
   const meanEst = acc / trials;
   const relErr = Math.abs(meanEst - trueSum) / trueSum;
   assert.ok(relErr < 0.02, `RIS estimator biased: mean=${meanEst.toFixed(4)} vs true=${trueSum.toFixed(4)} (err=${(relErr * 100).toFixed(2)}%)`);
-  assert.ok(GI_LIGHT_GRID_COARSE_SPAN > 2.79 && GI_LIGHT_GRID_COARSE_SPAN < 2.81);
+  assert.ok(GI_LIGHT_GRID_COARSE_SPAN > 3.49 && GI_LIGHT_GRID_COARSE_SPAN < 3.51);
+});
+
+test("G3b giBuildLightGridCpu: 200m camera drift preserves exact coarse page alignment (3.5m span)", () => {
+  const camPos = [200, 14, -180];
+  const origin = giWorldSdfPageCoord(camPos, 1);
+  const expectedPage = [
+    Math.floor(camPos[0] / GI_LIGHT_GRID_COARSE_SPAN),
+    Math.floor(camPos[1] / GI_LIGHT_GRID_COARSE_SPAN),
+    Math.floor(camPos[2] / GI_LIGHT_GRID_COARSE_SPAN),
+  ];
+  assert.deepEqual(origin, expectedPage);
+
+  // Place a finite point light at the center of that coarse page and verify exact ring-slot hit.
+  const lightPos = [
+    (origin[0] + 0.5) * GI_LIGHT_GRID_COARSE_SPAN,
+    (origin[1] + 0.5) * GI_LIGHT_GRID_COARSE_SPAN,
+    (origin[2] + 0.5) * GI_LIGHT_GRID_COARSE_SPAN,
+  ];
+  const res = giBuildLightGridCpu([makePoint(7, lightPos, [12, 10, 8], 1.2)], origin);
+  assert.equal(res.lightCount, 1);
+  const slot = giWorldSdfRingSlot(origin, 23);
+  assert.equal(res.pageCounts[slot], 1);
+  assert.equal(res.pageIndices[slot * GI_LIGHT_GRID_K_LIGHT], 0);
+});
+
+test("G3b giDiffLightSnapshots: light radius change invalidates local box", () => {
+  const a = [makePoint(1, [0, 2, 0], [5, 5, 5], 4)];
+  const b = [{ ...makePoint(1, [0, 2, 0], [5, 5, 5], 4), radius: 0.75 }];
+  const diff = giDiffLightSnapshots(a, b);
+  assert.equal(diff.fullReset, false);
+  assert.equal(diff.dirtyBoxes.length, 2);
 });

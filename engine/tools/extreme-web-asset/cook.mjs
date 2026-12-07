@@ -177,6 +177,16 @@ function parseBcResultBuffer(bytes) {
   return { encodeMs, outputs };
 }
 
+async function hasBcEncoderBinary() {
+  try {
+    await stat(NATIVE_BC_ENCODER_PATH);
+    await stat(NATIVE_BC_ENCODER_PATH + ".json");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function nativeCook(
   request,
   output,
@@ -186,6 +196,15 @@ export async function nativeCook(
   const cookProfile = execution.profile ?? "ship";
   candidate ??= { quality: qualityAnchors[request.quality], speed: avifSpeedForProfile(cookProfile) };
   const virtual = request.mode === "virtual" || request.exactMode === "virtual";
+  const requestedVirtualCodec =
+    execution.virtualCodec ?? process.env.EENGINE_VIRTUAL_CODEC ?? "auto";
+  if (!["auto", "bc-page", "avif"].includes(requestedVirtualCodec)) {
+    throw new RangeError(`Unsupported virtual codec: ${requestedVirtualCodec}`);
+  }
+  const useBcPage =
+    request.mode === "virtual" &&
+    (requestedVirtualCodec === "bc-page" ||
+      (requestedVirtualCodec === "auto" && (await hasBcEncoderBinary())));
   const normalized = {
     ...request,
     ...(virtual ? {
@@ -194,14 +213,24 @@ export async function nativeCook(
     } : {})
   };
   request = Object.fromEntries(Object.entries(normalized).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0));
-  const avifEncoder = await (encoderIdentity ??= prepareAvifEncoder());
+  const bcAnchor = useBcPage ? bcPageProfile(request.quality, cookProfile) : undefined;
+  const bcEncoder = useBcPage ? await (bcEncoderIdentity ??= prepareBcEncoder()) : undefined;
+  const avifEncoder = useBcPage ? undefined : await (encoderIdentity ??= prepareAvifEncoder());
   const toolHash = hash(
     Buffer.from(
-      JSON.stringify({
-        avif: avifEncoder.tools,
-        candidate,
-        superTileVt: true
-      })
+      JSON.stringify(
+        useBcPage
+          ? {
+              bc: bcEncoder.tools,
+              bcAnchor,
+              virtualCodec: "bc-page"
+            }
+          : {
+              avif: avifEncoder.tools,
+              candidate,
+              superTileVt: true
+            }
+      )
     )
   );
   await mkdir(output, { recursive: true });
@@ -226,6 +255,92 @@ export async function nativeCook(
       async encodeExact(input) {
         return encodeExactMask(input);
       },
+      ...(useBcPage
+        ? {
+            async encodeBcPlane(spec) {
+              const mipHashes = spec.inputs.map((mip) => hash(mip.rgba));
+              const action = await store.action(
+                {
+                  stage: "bc-page-plane-v1",
+                  tools: { bcEncoder: toolHash },
+                  target: spec.target,
+                  recipe: {
+                    width: spec.width,
+                    height: spec.height,
+                    mipCount: spec.mipCount,
+                    tailFirst: spec.tailFirst,
+                    addressU: spec.addressU,
+                    addressV: spec.addressV,
+                    perceptual: spec.perceptual,
+                    constants: spec.constants,
+                    bcAnchor
+                  },
+                  inputs: mipHashes,
+                  dependencies: []
+                },
+                async (work) => {
+                  const mipsPath = join(work, "mips.rgba");
+                  const jobPath = join(work, "job.bin");
+                  const resultPath = join(work, "result.bin");
+                  const offsets = [];
+                  let cursor = 0;
+                  const fh = await open(mipsPath, "w");
+                  try {
+                    for (const mip of spec.inputs) {
+                      offsets.push(cursor);
+                      await fh.write(mip.rgba, 0, mip.rgba.byteLength, cursor);
+                      cursor += mip.rgba.byteLength;
+                    }
+                  } finally {
+                    await fh.close();
+                  }
+                  const jobBuf = buildBcJobBuffer(spec, bcAnchor, mipsPath, offsets, workerThreadBudget);
+                  await writeFile(jobPath, jobBuf);
+                  const started = performance.now();
+                  const run = await runBoundedBinary(
+                    bcEncoder.encoder,
+                    [jobPath, work, resultPath],
+                    "Native BC Page"
+                  );
+                  const invocation = {
+                    argv: [bcEncoder.encoder, jobPath, work, resultPath],
+                    status: run.status,
+                    stdout: run.stdout,
+                    stderr: run.stderr,
+                    encoderMs: performance.now() - started
+                  };
+                  await writeFile(join(work, "command.json"), JSON.stringify(invocation, null, 2));
+                  if (run.status !== 0) {
+                    throw new Error(`Native BC Page failed: ${run.stderr}`);
+                  }
+                  const parsed = parseBcResultBuffer(await readFile(resultPath));
+                  return {
+                    files: ["result.bin", "pages.bin", "command.json"],
+                    value: { invocation, encodeMs: parsed.encodeMs }
+                  };
+                }
+              );
+              const resultOut = action.outputs.find((entry) => entry.name === "result.bin");
+              const pagesOut = action.outputs.find((entry) => entry.name === "pages.bin");
+              if (!resultOut || !pagesOut) {
+                throw new Error("Encoded BC page plane action is missing result or pages blob");
+              }
+              const resultBytes = await store.readBlob(resultOut.id, resultOut.bytes);
+              const pagesBytes = await store.readBlob(pagesOut.id, pagesOut.bytes);
+              const parsed = parseBcResultBuffer(Buffer.from(resultBytes));
+              const published = new Set();
+              for (const entry of parsed.outputs) {
+                if (published.has(entry.sha256)) continue;
+                published.add(entry.sha256);
+                await publishBlob(entry.sha256, async () =>
+                  pagesBytes.subarray(entry.offset, entry.offset + entry.bytes)
+                );
+              }
+              invocations.push({ ...action.value.invocation, cacheHit: action.reused });
+              return parsed.outputs.map(({ offset: _offset, ...page }) => page);
+            }
+          }
+        : {}),
       async encodeAvif(input, semantic, quality) {
         const { encoder } = await (encoderIdentity ??= prepareAvifEncoder());
         const key = hash(input.rgba);

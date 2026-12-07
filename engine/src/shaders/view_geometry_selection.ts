@@ -801,11 +801,95 @@ fn traverse_level2_bvh(
 }
 
 @compute @workgroup_size(1)
+fn prepare_deep_bvh_fallback() {
+  let node_cap = selection.tasks.x;
+  let pass_idx = atomicLoad(&tasks.header[4]);
+  let src = pass_idx & 1u;
+  let dst = src ^ 1u;
+  let raw_count = atomicLoad(&tasks.header[src]);
+  let count = min(raw_count, node_cap);
+  atomicStore(&tasks.header[dst], 0u);
+  atomicStore(&tasks.header[3], src);
+  atomicStore(&tasks.header[5], count);
+  atomicStore(&tasks.header[4], pass_idx + 1u);
+  // 0 workgroups (0.00 ms skipped) for all standard BVH trees with depth <= 12.
+  selection_dispatch(${wTrav}u, count, 64u);
+}
+
+// Isolated indirect deep-BVH fallback (>12 levels): keeps stk_cur[16]/stk_end[16] completely out
+// of traverse_level2_bvh's register file so normal trees pay 0 VGPR overhead while deep trees never blank.
+@compute @workgroup_size(64)
+fn traverse_deep_bvh_fallback(
+  @builtin(workgroup_id) workgroup: vec3u,
+  @builtin(num_workgroups) grid: vec3u,
+  @builtin(local_invocation_index) lane: u32
+) {
+  let node_cap = selection.tasks.x;
+  if (lane == 0u) {
+    wg_input_count = atomicLoad(&tasks.header[5]);
+    wg_src_phase = atomicLoad(&tasks.header[3]);
+    atomicStore(&wg_visited_sum, 0u);
+  }
+  let input_count = workgroupUniformLoad(&wg_input_count);
+  let src_phase = workgroupUniformLoad(&wg_src_phase);
+  let at = (workgroup.x + workgroup.y * grid.x) * 64u + lane;
+  if (at < input_count) {
+    let root_seed = tasks.records[src_phase * node_cap + at];
+    var stk_cur: array<u32, 16>;
+    var stk_end: array<u32, 16>;
+    stk_cur[0] = root_seed.z;
+    stk_end[0] = root_seed.z + 1u;
+    var sp = 1u;
+    var steps = 0u;
+    while (sp > 0u && steps < 256u) {
+      let top = sp - 1u;
+      let nid = stk_cur[top];
+      if (nid + 1u < stk_end[top]) {
+        stk_cur[top] = nid + 1u;
+      } else {
+        sp = top;
+      }
+      steps += 1u;
+      atomicAdd(&wg_visited_sum, 1u);
+      let cur = vec4u(root_seed.xy, nid, 0u);
+      let res = evaluate_bvh_node(cur);
+      if (res.z != 0u) {
+        let grp_dst = atomicAdd(&tasks.header[2], 1u);
+        if (grp_dst < node_cap) {
+          tasks.records[node_cap * 2u + grp_dst] = cur;
+        } else {
+          atomicAdd(&output.control.traversal_dropped, 1u);
+        }
+      } else if (res.x != 0u) {
+        if (sp < 16u) {
+          stk_cur[sp] = res.y;
+          stk_end[sp] = res.y + res.x;
+          sp += 1u;
+        } else {
+          atomicAdd(&output.control.traversal_dropped, res.x);
+        }
+      }
+    }
+    if (sp > 0u) {
+      atomicAdd(&output.control.traversal_dropped, sp);
+    }
+  }
+  workgroupBarrier();
+  if (lane == 0u) {
+    let visited = atomicLoad(&wg_visited_sum);
+    if (visited != 0u) {
+      atomicAdd(&output.control.visited_nodes, visited);
+    }
+  }
+}
+
+@compute @workgroup_size(1)
 fn prepare_select_groups() {
   let pass_idx = atomicLoad(&tasks.header[4]);
   let final_dst = pass_idx & 1u;
-  if (atomicLoad(&tasks.header[final_dst]) != 0u) {
-    atomicOr(&output.control.status, 2u);
+  let leftover = atomicLoad(&tasks.header[final_dst]);
+  if (leftover != 0u) {
+    atomicAdd(&output.control.traversal_dropped, leftover);
   }
   let group_count = min(atomicLoad(&tasks.header[2]), selection.tasks.x);
   atomicAdd(&output.control.group_tasks, group_count);

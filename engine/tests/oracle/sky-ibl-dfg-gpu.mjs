@@ -90,7 +90,9 @@ ${ENVIRONMENT_BRDF_WGSL}
 @compute @workgroup_size(1) fn main(@builtin(global_invocation_id) id: vec3u) {
   let c = cases[id.x];
   let dfg = sample_environment_dfg(lut, linear_clamp, c.x, c.y);
-  results[id.x] = vec4f(environment_dfg_single_scatter(dfg, vec3f(c.z)), environment_clearcoat_fresnel(c.x, 1.0));
+  let single = environment_dfg_single_scatter(dfg, vec3f(c.z)).x;
+  let multi = environment_dfg_multi_scatter(dfg, vec3f(c.z)).x;
+  results[id.x] = vec4f(single, multi, dfg.y, environment_clearcoat_fresnel(c.x, 1.0));
 }`,
       }),
     },
@@ -153,7 +155,14 @@ ${ENVIRONMENT_BRDF_WGSL}
         `DFG ${JSON.stringify(c)}: ${actual[i * 4]} vs ${expected}`,
       );
       check(Math.abs(actual[i * 4 + 3] - (0.04 + 0.96 * (1 - c.noV) ** 5)) < 1e-6, "coat Fresnel");
-      return { ...c, actual: actual[i * 4], expected };
+      if (c.f0 === 1 && c.noV >= 0.03) {
+        const multi = actual[i * 4 + 1];
+        check(
+          Math.abs(multi - 1.0) < 0.02,
+          `White furnace multi-scatter GGX energy error >= 2% for ${JSON.stringify(c)}: got ${multi}`,
+        );
+      }
+      return { ...c, actual: actual[i * 4], multiScatter: actual[i * 4 + 1], expected };
     });
     check(
       Math.abs(result[0].actual - 0.04) < 0.001,
@@ -164,6 +173,7 @@ ${ENVIRONMENT_BRDF_WGSL}
       producer: "PHYSICAL_SKY_DFG_WGSL",
       consumer: "ENVIRONMENT_BRDF_WGSL",
       singleScatter: true,
+      multiScatterWhiteFurnacePassed: true,
     };
   } finally {
     resources.forEach((r) => r.destroy());

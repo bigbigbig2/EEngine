@@ -522,10 +522,13 @@ fn native_apply_surface_weather(
         );
         if (glint > 0.012) {
           // Align rare crystal microfacet toward half_vec so real native_surface_physical_sun GGX
-          // fires a crisp 1-px sunlit diamond star (automatically zero in VSM/BSM shadows & overcast!)
-          *mapped_normal = native_safe_normal(mix(*mapped_normal, half_vec, clamp(glint * 0.82, 0.0, 0.82)), geometry_normal);
-          (*material).roughness = mix((*material).roughness, 0.045, clamp(glint * 0.94, 0.0, 0.94));
-          (*material).specularF0 = (*material).specularF0 + vec3f(1.85, 2.15, 2.75) * glint;
+          // fires a crisp 1-px sunlit diamond star (100% shadowed & overcast-free).
+          // Keep specularF0 inside [0, 1] with preserved blue-white chromatic ratio (0.673:0.782:1.0)
+          // and tighter roughness=0.04 so Split MRT RT1 (rgba8unorm) never clips or desaturates glints.
+          *mapped_normal = native_safe_normal(mix(*mapped_normal, half_vec, clamp(glint * 0.86, 0.0, 0.86)), geometry_normal);
+          (*material).roughness = mix((*material).roughness, 0.04, clamp(glint * 0.96, 0.0, 0.96));
+          let diamond_tint = vec3f(0.673, 0.782, 1.0);
+          (*material).specularF0 = mix((*material).specularF0, diamond_tint, clamp(glint, 0.0, 1.0));
         }
       }
     }

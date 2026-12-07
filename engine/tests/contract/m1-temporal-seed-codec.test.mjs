@@ -162,11 +162,13 @@ test("NativeTemporalSeed inline-taa transaction commits without standalone mask 
   }
 });
 
-test("SurfacePresentPass RCAS strength maps [0, 1] monotonically and rejects invalid values", () => {
-  assert.equal(packPresentRcasStrength(0), 0.25);
+test("SurfacePresentPass RCAS strength maps [0, 1] continuously and rejects invalid values", () => {
+  assert.equal(packPresentRcasStrength(0), 0);
   assert.equal(packPresentRcasStrength(1), 1.0);
+  const tiny = packPresentRcasStrength(0.001);
+  assert.ok(tiny > 0 && tiny < 0.01, `expected continuous 0+ strength, got ${tiny}`);
   const mid = packPresentRcasStrength(0.2);
-  assert.ok(mid > 0.25 && mid < 1.0);
+  assert.ok(mid > tiny && mid < 1.0);
   assert.throws(() => packPresentRcasStrength(-0.1), /\[0, 1\]/);
   assert.throws(() => packPresentRcasStrength(1.1), /\[0, 1\]/);
   assert.throws(() => packPresentRcasStrength(Number.NaN), /\[0, 1\]/);

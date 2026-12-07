@@ -113,7 +113,14 @@ fn sw_scanline_x_range_fast(e: vec3i, sx: vec3i, inv_sx: vec3f, span_x: i32) -> 
 }
 `;
 
-export const SW_RASTER_CLEAR_WGSL = /* wgsl */ `
+/**
+ * Dirty-tile-driven SW target clear (`@workgroup_size(32)`):
+ *   - 1 workgroup owns 1 `vec4u` of dirty bits (4 words = 128 8x8 tiles).
+ *   - Clean workgroups exit immediately after 1 16B read (~4 KiB total @ 1080p).
+ *   - Each dirty tile clears its 512 B in a single coalesced 32-lane `vec4u` transaction.
+ */
+export function swRasterClearWgsl(specA: boolean): string {
+  return /* wgsl */ `
 struct SwClearSettings {
   clip_from_world: mat4x4f,
   viewport: vec4u,
@@ -123,32 +130,85 @@ struct SwClearSettings {
 @group(0) @binding(0) var<uniform> settings: SwClearSettings;
 @group(0) @binding(1) var<storage, read_write> target_vec4: array<vec4u>;
 @group(0) @binding(2) var<storage, read_write> surviving_header: array<u32>;
+${specA ? "@group(0) @binding(3) var<storage, read_write> sw_dirty_vec4: array<vec4u>;" : ""}
 
-@compute @workgroup_size(64)
+var<workgroup> wg_dirty_words: vec4u;
+
+@compute @workgroup_size(32)
 fn clear_sw_target(
   @builtin(workgroup_id) group: vec3u,
   @builtin(num_workgroups) grid: vec3u,
   @builtin(local_invocation_index) lane: u32
 ) {
-  let idx = (group.x + group.y * grid.x) * 64u + lane;
-  if (idx == 0u) {
+  let g = group.x + group.y * grid.x;
+  if (g == 0u && lane == 0u) {
     surviving_header[0u] = 0u;
     surviving_header[1u] = 0u;
   }
-  let vec4_count = settings.viewport.w >> 1u;
-  if (idx < vec4_count && idx < arrayLength(&target_vec4)) {
-    target_vec4[idx] = vec4u(0u);
+  let tile_count = settings.viewport.w >> 6u;
+  let dirty_vec4_count = (tile_count + 127u) >> 7u;
+  if (g >= dirty_vec4_count) {
+    return;
+  }
+  if (lane == 0u) {
+    ${
+      specA
+        ? `var words = vec4u(0u);
+    if (g < arrayLength(&sw_dirty_vec4)) {
+      words = sw_dirty_vec4[g];
+      sw_dirty_vec4[g] = vec4u(0u);
+    }`
+        : `let dirty_idx = (settings.viewport.w >> 1u) + g;
+    var words = vec4u(0u);
+    if (dirty_idx < arrayLength(&target_vec4)) {
+      words = target_vec4[dirty_idx];
+      target_vec4[dirty_idx] = vec4u(0u);
+    }`
+    }
+    wg_dirty_words = words;
+  }
+  workgroupBarrier();
+  let words4 = wg_dirty_words;
+  if (all(words4 == vec4u(0u))) {
+    return;
+  }
+  let target_len = arrayLength(&target_vec4);
+  ${specA ? "" : "let vis_vec4_base = settings.viewport.w >> 2u;"}
+  for (var c = 0u; c < 4u; c++) {
+    var bits = words4[c];
+    let word_tile_base = (g * 4u + c) * 32u;
+    while (bits != 0u) {
+      let b = countTrailingZeros(bits);
+      bits &= bits - 1u;
+      let tile = word_tile_base + b;
+      if (tile < tile_count) {
+        ${
+          specA
+            ? `let dst = tile * 32u + lane;
+        if (dst < target_len) {
+          target_vec4[dst] = vec4u(0u);
+        }`
+            : `let dst = select(vis_vec4_base + tile * 16u + (lane - 16u), tile * 16u + lane, lane < 16u);
+        if (dst < target_len) {
+          target_vec4[dst] = vec4u(0u);
+        }`
+        }
+      }
+    }
   }
 }
 `;
+}
 
-/** Spec A single-pass 64-bit `atomicStoreMax(&sw_vis_depth[idx], vec2u(vis_payload_32, z_bits))`. */
+export const SW_RASTER_CLEAR_WGSL = swRasterClearWgsl(false);
+
+/** Spec A single-pass 64-bit `atomicStoreMax(&sw_vis_depth[idx], vec2u(vis_payload_32, z_bits))` at 64w + LDS hoist + dirty tiles. */
 export function swRasterSpecAWgsl(banks: number): string {
   return /* wgsl */ `
 enable atomic_vec2u_min_max;
 ${GPU_FRAME_INSTANCE_WGSL}
 ${VIEW_GEOMETRY_WGSL}
-${residentGeometryBanks(0, 7, banks)}
+${residentGeometryBanks(0, 8, banks)}
 ${RESIDENT_GEOMETRY_WGSL}
 ${SW_RASTER_COMMON_WGSL}
 
@@ -159,8 +219,20 @@ ${SW_RASTER_COMMON_WGSL}
 @group(0) @binding(4) var<storage, read> frame_instances: array<EEngineFrameInstanceRecord>;
 @group(0) @binding(5) var hw_depth: texture_depth_2d;
 @group(0) @binding(6) var<storage, read_write> sw_vis_depth: array<atomic<vec2u>>;
+@group(0) @binding(7) var<storage, read_write> sw_dirty_tiles: array<atomic<u32>>;
 
 var<workgroup> wg_pos_px: array<vec4f, 128>;
+var<workgroup> wg_active: u32;
+var<workgroup> wg_cluster: HotRasterCluster;
+var<workgroup> wg_inst: EEngineFrameInstanceRecord;
+
+fn sw_mark_dirty_tile_a(tile_id: u32) {
+  let word = tile_id >> 5u;
+  let bit = 1u << (tile_id & 31u);
+  if ((atomicLoad(&sw_dirty_tiles[word]) & bit) == 0u) {
+    atomicOr(&sw_dirty_tiles[word], bit);
+  }
+}
 
 @compute @workgroup_size(64)
 fn sw_raster_64(
@@ -169,39 +241,42 @@ fn sw_raster_64(
   @builtin(local_invocation_index) lane: u32
 ) {
   let sw_idx = group.x + group.y * grid.x;
-  let sw_count = min(bin_control[1u], settings.limits.x);
-  let ok = sw_idx < sw_count && bin_control[0u] == 0u;
-  var cluster = HotRasterCluster(0u, 0u, 0u, 0u, vec3i(0), 0.0);
-  var inst_flags = 0u;
-  var tri_count = 0u;
+  if (lane == 0u) {
+    let sw_count = min(bin_control[1u], settings.limits.x);
+    let ok = sw_idx < sw_count && bin_control[0u] == 0u;
+    if (ok) {
+      let cref = sw_clusters[sw_idx];
+      let inst = frame_instances[cref.instance_slot];
+      wg_cluster = hot_raster_cluster_read(&resident_heap, cref.descriptor_slot);
+      wg_inst = inst;
+    }
+    wg_active = select(0u, 1u, ok);
+  }
+  if (workgroupUniformLoad(&wg_active) == 0u) {
+    return;
+  }
+  let cluster = wg_cluster;
+  let inst = wg_inst;
+  let vert_count = min(hot_raster_vertex_count(cluster), 128u);
+  let tri_count = min(hot_raster_triangle_count(cluster), 128u);
   let vp_w = f32(settings.viewport.x);
   let vp_h = f32(settings.viewport.y);
 
-  if (ok) {
-    let cref = sw_clusters[sw_idx];
-    let inst = frame_instances[cref.instance_slot];
-    cluster = hot_raster_cluster_read(&resident_heap, cref.descriptor_slot);
-    inst_flags = inst.flags;
-    let vert_count = min(hot_raster_vertex_count(cluster), 128u);
-    tri_count = min(hot_raster_triangle_count(cluster), 128u);
-    for (var v = lane; v < vert_count; v += 64u) {
-      let world_pos = hot_instance_world_position(inst, resident_position(cluster, v));
-      let clip = settings.clip_from_world * vec4f(world_pos, 1.0);
-      if (clip.w > 1.0e-6 && all(abs(clip) < vec4f(3.402823466e38))) {
-        let inv_w = 1.0 / clip.w;
-        let px = (clip.x * inv_w * 0.5 + 0.5) * vp_w;
-        let py = (0.5 - clip.y * inv_w * 0.5) * vp_h;
-        wg_pos_px[v] = vec4f(px, py, clip.z * inv_w, 1.0);
-      } else {
-        wg_pos_px[v] = vec4f(0.0, 0.0, 0.0, 0.0);
-      }
+  for (var v = lane; v < vert_count; v += 64u) {
+    let world_pos = hot_instance_world_position(inst, resident_position(cluster, v));
+    let clip = settings.clip_from_world * vec4f(world_pos, 1.0);
+    if (clip.w > 1.0e-6 && all(abs(clip) < vec4f(3.402823466e38))) {
+      let inv_w = 1.0 / clip.w;
+      let px = (clip.x * inv_w * 0.5 + 0.5) * vp_w;
+      let py = (0.5 - clip.y * inv_w * 0.5) * vp_h;
+      wg_pos_px[v] = vec4f(px, py, clip.z * inv_w, 1.0);
+    } else {
+      wg_pos_px[v] = vec4f(0.0, 0.0, 0.0, 0.0);
     }
   }
   workgroupBarrier();
 
-  if (!ok) {
-    return;
-  }
+  let inst_flags = inst.flags;
   let mirrored = hot_instance_mirrored(inst_flags);
   let double_sided = (inst_flags & ${GPU_INSTANCE_FLAGS.DoubleSided}u) != 0u;
   let tiles_x = settings.viewport.z;
@@ -278,8 +353,10 @@ fn sw_raster_64(
         if (row_z > 0.0 && row_z <= 1.0) {
           let hw_z = textureLoad(hw_depth, vec2i(min_x, min_y), 0);
           if (row_z > hw_z) {
-            let tiled_idx = sw_tiled_index(u32(min_x), u32(min_y), tiles_x);
+            let tile_id = (u32(min_y) >> 3u) * tiles_x + (u32(min_x) >> 3u);
+            let tiled_idx = tile_id * 64u + ((u32(min_y) & 7u) << 3u) + (u32(min_x) & 7u);
             atomicStoreMax(&sw_vis_depth[tiled_idx], vec2u(vis_payload, bitcast<u32>(row_z)));
+            sw_mark_dirty_tile_a(tile_id);
           }
         }
       }
@@ -295,6 +372,7 @@ fn sw_raster_64(
     let dz_dx = (dz1 * f32(d1.y) + dz2 * f32(d2.y)) * (256.0 * inv_area2);
     let dz_dy = (dz1 * f32(-d1.x) + dz2 * f32(-d2.x)) * (256.0 * inv_area2);
     let span_x = max_x - min_x;
+    var last_dirty_tile = 0xffffffffu;
     if (span_x > 4) {
       let inv_sx = select(vec3f(0.0), 1.0 / vec3f(step_x), step_x != vec3i(0));
       for (var y = min_y; y <= max_y; y++) {
@@ -311,8 +389,13 @@ fn sw_raster_64(
             if ((e0 | e1 | e2) >= 0 && z > 0.0 && z <= 1.0) {
               let hw_z = textureLoad(hw_depth, vec2i(x, y), 0);
               if (z > hw_z) {
-                let tiled_idx = (tile_row + (u32(x) >> 3u)) * 64u + local_y + (u32(x) & 7u);
+                let tile_id = tile_row + (u32(x) >> 3u);
+                let tiled_idx = tile_id * 64u + local_y + (u32(x) & 7u);
                 atomicStoreMax(&sw_vis_depth[tiled_idx], vec2u(vis_payload, bitcast<u32>(z)));
+                if (tile_id != last_dirty_tile) {
+                  sw_mark_dirty_tile_a(tile_id);
+                  last_dirty_tile = tile_id;
+                }
               }
             }
             e0 += step_x.x;
@@ -338,8 +421,13 @@ fn sw_raster_64(
           if ((e0 | e1 | e2) >= 0 && z > 0.0 && z <= 1.0) {
             let hw_z = textureLoad(hw_depth, vec2i(x, y), 0);
             if (z > hw_z) {
-              let tiled_idx = (tile_row + (u32(x) >> 3u)) * 64u + local_y + (u32(x) & 7u);
+              let tile_id = tile_row + (u32(x) >> 3u);
+              let tiled_idx = tile_id * 64u + local_y + (u32(x) & 7u);
               atomicStoreMax(&sw_vis_depth[tiled_idx], vec2u(vis_payload, bitcast<u32>(z)));
+              if (tile_id != last_dirty_tile) {
+                sw_mark_dirty_tile_a(tile_id);
+                last_dirty_tile = tile_id;
+              }
             }
           }
           e0 += step_x.x;
@@ -516,7 +604,9 @@ fn sw_raster_depth_32(
               let init_row_z = z0 + (dz1 * f32(e1_nb) + dz2 * f32(e2_nb)) * inv_area2;
               var row_z = init_row_z;
               let tiles_x = settings.viewport.z;
+              let dirty_base_u32 = settings.viewport.w * 2u;
               let span_x = max_x - min_x;
+              var last_dirty_tile = 0xffffffffu;
               if (span_x > 4) {
                 let inv_sx = select(vec3f(0.0), 1.0 / vec3f(step_x), step_x != vec3i(0));
                 for (var y = min_y; y <= max_y; y++) {
@@ -533,12 +623,21 @@ fn sw_raster_depth_32(
                       if ((e0 | e1 | e2) >= 0 && z > 0.0 && z <= 1.0) {
                         let hw_z = textureLoad(hw_depth, vec2i(x, y), 0);
                         if (z > hw_z) {
-                          let tiled_idx = (tile_row + (u32(x) >> 3u)) * 64u + local_y + (u32(x) & 7u);
+                          let tile_id = tile_row + (u32(x) >> 3u);
+                          let tiled_idx = tile_id * 64u + local_y + (u32(x) & 7u);
                           let z_bits = bitcast<u32>(z);
                           if (z_bits >= atomicLoad(&sw_target_32[tiled_idx])) {
                             let prev = atomicMax(&sw_target_32[tiled_idx], z_bits);
                             if (z_bits >= prev) {
                               survived = true;
+                              if (tile_id != last_dirty_tile) {
+                                let dw = dirty_base_u32 + (tile_id >> 5u);
+                                let db = 1u << (tile_id & 31u);
+                                if ((atomicLoad(&sw_target_32[dw]) & db) == 0u) {
+                                  atomicOr(&sw_target_32[dw], db);
+                                }
+                                last_dirty_tile = tile_id;
+                              }
                             }
                           }
                         }
@@ -566,12 +665,21 @@ fn sw_raster_depth_32(
                     if ((e0 | e1 | e2) >= 0 && z > 0.0 && z <= 1.0) {
                       let hw_z = textureLoad(hw_depth, vec2i(x, y), 0);
                       if (z > hw_z) {
-                        let tiled_idx = (tile_row + (u32(x) >> 3u)) * 64u + local_y + (u32(x) & 7u);
+                        let tile_id = tile_row + (u32(x) >> 3u);
+                        let tiled_idx = tile_id * 64u + local_y + (u32(x) & 7u);
                         let z_bits = bitcast<u32>(z);
                         if (z_bits >= atomicLoad(&sw_target_32[tiled_idx])) {
                           let prev = atomicMax(&sw_target_32[tiled_idx], z_bits);
                           if (z_bits >= prev) {
                             survived = true;
+                            if (tile_id != last_dirty_tile) {
+                              let dw = dirty_base_u32 + (tile_id >> 5u);
+                              let db = 1u << (tile_id & 31u);
+                              if ((atomicLoad(&sw_target_32[dw]) & db) == 0u) {
+                                atomicOr(&sw_target_32[dw], db);
+                              }
+                              last_dirty_tile = tile_id;
+                            }
                           }
                         }
                       }
@@ -961,6 +1069,7 @@ struct SwMergeSettings {
 @group(0) @binding(0) var<uniform> settings: SwMergeSettings;
 @group(0) @binding(1) var<storage, read> sw_clusters: array<ViewClusterRef>;
 @group(0) @binding(2) var<storage, read> sw_target: array<${specA ? "vec2u" : "u32"}>;
+${specA ? "@group(0) @binding(3) var<storage, read> sw_dirty_tiles: array<u32>;" : ""}
 
 struct SwMergeOutput {
   @location(0) key: vec2u,
@@ -982,7 +1091,12 @@ fn sw_merge_fs(@builtin(position) pos: vec4f) -> SwMergeOutput {
   if (px >= settings.viewport.x || py >= settings.viewport.y) {
     discard;
   }
-  let tiled_idx = ((py >> 3u) * settings.viewport.z + (px >> 3u)) * 64u + ((py & 7u) << 3u) + (px & 7u);
+  let tile_id = (py >> 3u) * settings.viewport.z + (px >> 3u);
+  let dirty_word = ${specA ? "sw_dirty_tiles[tile_id >> 5u]" : "sw_target[settings.viewport.w * 2u + (tile_id >> 5u)]"};
+  if ((dirty_word & (1u << (tile_id & 31u))) == 0u) {
+    discard;
+  }
+  let tiled_idx = tile_id * 64u + ((py & 7u) << 3u) + (px & 7u);
   ${
     specA
       ? `let entry = sw_target[tiled_idx];

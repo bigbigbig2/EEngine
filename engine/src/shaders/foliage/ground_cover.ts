@@ -1242,7 +1242,7 @@ fn cs_ground_cover_shade(@builtin(global_invocation_id) id: vec3u) {
     let sss_att = (1.0 - mat.subsurfaceThickness) * (0.5 * RECIPROCAL_PI);
     indirect_diffuse += mat.translucency * trans_weight * (back_env + view_dep) * sss_att * ao;
   }
-  let indirect_specular = rad_env * environment_dfg_single_scatter(dfg, spec_f0) * ao;
+  let indirect_specular = rad_env * environment_dfg_multi_scatter(dfg, spec_f0) * ao;
   let linear_rgb = reflected.diffuse + reflected.specular + indirect_diffuse + indirect_specular;
   let rec2020 = eengine_linear_rec709_to_rec2020(max(linear_rgb, vec3f(0.0))) * gc_view.camera_pos_exposure.w;
 
@@ -1708,7 +1708,7 @@ fn fs_ground_cover_mesh_shade(
     let sss_att = (1.0 - mat.subsurfaceThickness) * (0.5 * RECIPROCAL_PI);
     indirect_diffuse += mat.translucency * trans_weight * (back_env + view_dep) * sss_att * ao;
   }
-  let indirect_specular = rad_env * environment_dfg_single_scatter(dfg, spec_f0) * ao;
+  let indirect_specular = rad_env * environment_dfg_multi_scatter(dfg, spec_f0) * ao;
   let linear_rgb = reflected.diffuse + reflected.specular + indirect_diffuse + indirect_specular;
   let rec2020 = eengine_linear_rec709_to_rec2020(max(linear_rgb, vec3f(0.0))) * gc_view.camera_pos_exposure.w;
   return vec4f(rec2020, 1.0);

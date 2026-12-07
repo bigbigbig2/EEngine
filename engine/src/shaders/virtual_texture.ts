@@ -611,7 +611,7 @@ fn native_vt_sample_data_coord(
     min(ceil(coord.pmax / max(coord.pmin, 1e-30)), max_aniso),
     linear && max_aniso > 1.0,
   );
-  let lambda = clamp(0.5 * log2(max(coord.pmax / max(anisotropy, 1.0), 1e-30)), 0.0, f32(vt_meta.levels - 1u));
+  let lambda = clamp(0.5 * log2(max(coord.pmax / max(anisotropy, 1.0), 1e-30)) + bitcast<f32>(settings.source.x), 0.0, f32(vt_meta.levels - 1u));
   var level_a = 0u;
   var level_b = 0u;
   var blend = 0.0;
@@ -619,15 +619,16 @@ fn native_vt_sample_data_coord(
   if (!linear) {
     level_a = u32(floor(lambda + 0.5));
   } else if (settings.source.w != 0u) {
-    level_a = min(vt_meta.levels - 1u, u32(floor(lambda + 0.5)));
+    let dither = native_vt_ign(native_vt_pixel, 0u) - 0.5;
+    level_a = u32(clamp(floor(lambda + 0.5 + dither), 0.0, f32(vt_meta.levels - 1u)));
   } else {
-    let base_level = u32(floor(lambda));
+    let first = u32(floor(lambda));
     blend = fract(lambda);
-    if (base_level + 1u >= vt_meta.levels || base_level >= 3u || blend <= 0.125 || blend >= 0.875) {
-      level_a = min(vt_meta.levels - 1u, u32(floor(lambda + 0.5)));
+    if (first + 1u >= vt_meta.levels || blend <= 0.03125 || blend >= 0.96875) {
+      level_a = min(vt_meta.levels - 1u, select(first, first + 1u, blend >= 0.96875));
     } else {
-      level_a = base_level;
-      level_b = base_level + 1u;
+      level_a = first;
+      level_b = first + 1u;
       two_levels = true;
     }
   }
@@ -707,7 +708,7 @@ fn native_vt_sample_data_group(
     min(ceil(coord.pmax / max(coord.pmin, 1e-30)), max_aniso),
     linear && max_aniso > 1.0,
   );
-  let lambda = clamp(0.5 * log2(max(coord.pmax / max(anisotropy, 1.0), 1e-30)), 0.0, f32(vt_meta.levels - 1u));
+  let lambda = clamp(0.5 * log2(max(coord.pmax / max(anisotropy, 1.0), 1e-30)) + bitcast<f32>(settings.source.x), 0.0, f32(vt_meta.levels - 1u));
   var level_a = 0u;
   var level_b = 0u;
   var blend = 0.0;
@@ -715,15 +716,16 @@ fn native_vt_sample_data_group(
   if (!linear) {
     level_a = u32(floor(lambda + 0.5));
   } else if (settings.source.w != 0u) {
-    level_a = min(vt_meta.levels - 1u, u32(floor(lambda + 0.5)));
+    let dither = native_vt_ign(native_vt_pixel, 0u) - 0.5;
+    level_a = u32(clamp(floor(lambda + 0.5 + dither), 0.0, f32(vt_meta.levels - 1u)));
   } else {
-    let base_level = u32(floor(lambda));
+    let first = u32(floor(lambda));
     blend = fract(lambda);
-    if (base_level + 1u >= vt_meta.levels || base_level >= 3u || blend <= 0.125 || blend >= 0.875) {
-      level_a = min(vt_meta.levels - 1u, u32(floor(lambda + 0.5)));
+    if (first + 1u >= vt_meta.levels || blend <= 0.03125 || blend >= 0.96875) {
+      level_a = min(vt_meta.levels - 1u, select(first, first + 1u, blend >= 0.96875));
     } else {
-      level_a = base_level;
-      level_b = base_level + 1u;
+      level_a = first;
+      level_b = first + 1u;
       two_levels = true;
     }
   }
@@ -843,6 +845,94 @@ fn native_vt_sample_color_group(
 ) -> vec4f {
   return native_vt_sample_coord(table, atlas, filtering, material, metadata, linear, max_aniso, coord);
 }`
+}
+struct NativeVtPair {
+  a: NativeVtLookup,
+  b: NativeVtLookup,
+  blend: f32,
+  two_levels: bool,
+}
+fn native_vt_resolve_pair(
+  table: texture_2d_array<u32>,
+  material: u32,
+  metadata: u32,
+  linear: bool,
+  max_aniso: f32,
+  coord: NativeVtCoord,
+  use_group: bool,
+  grp: ptr<function, NativeVtGroupLookup>,
+) -> NativeVtPair {
+  let vt_meta = native_vt_meta(material, metadata);
+  ${diagnostic ? "let extent = coord.extent;" : ""}
+  let anisotropy = select(
+    1.0,
+    min(ceil(coord.pmax / max(coord.pmin, 1e-30)), max_aniso),
+    linear && max_aniso > 1.0,
+  );
+  let lambda = clamp(
+    0.5 * log2(max(coord.pmax / max(anisotropy, 1.0), 1e-30))${useFastSurface ? " + bitcast<f32>(settings.source.x)" : ""},
+    0.0,
+    f32(vt_meta.levels - 1u),
+  );
+  var level_a = 0u;
+  var level_b = 0u;
+  var blend = 0.0;
+  var two_levels = false;
+${
+  useFastSurface
+    ? `  if (!linear) {
+    level_a = u32(floor(lambda + 0.5));
+  } else if (settings.source.w != 0u) {
+    let dither = native_vt_ign(native_vt_pixel, 0u) - 0.5;
+    level_a = u32(clamp(floor(lambda + 0.5 + dither), 0.0, f32(vt_meta.levels - 1u)));
+  } else {
+    let first = u32(floor(lambda));
+    blend = fract(lambda);
+    if (first + 1u >= vt_meta.levels || blend <= 0.03125 || blend >= 0.96875) {
+      level_a = min(vt_meta.levels - 1u, select(first, first + 1u, blend >= 0.96875));
+    } else {
+      level_a = first;
+      level_b = first + 1u;
+      two_levels = true;
+    }
+  }`
+    : `  level_a = u32(select(floor(lambda + 0.5), floor(lambda), linear));
+  blend = fract(lambda);
+  if (linear && level_a + 1u < vt_meta.levels && blend > 0.001) {
+    level_b = level_a + 1u;
+    two_levels = true;
+  }`
+}
+  var a: NativeVtLookup;
+  if (use_group) {
+    if ((*grp).generation == 0u || (*grp).base0 != vt_meta.base0 || (*grp).target_level != level_a) {
+      *grp = native_vt_lookup_group(table, vt_meta, level_a, coord.uv);
+    }
+    a = native_vt_extract_channel(*grp, vt_meta.channel);
+  } else {
+    a = native_vt_lookup(table, material, metadata, level_a, coord.uv);
+  }
+${
+  diagnostic
+    ? `  let capture = native_vt_debug_capture(material, metadata);
+  if (capture) {
+    native_vt_debug_value = native_vt_debug_hit(level_a, lambda, a, a, 0.0);
+    let mip_extent = max(floor(extent / exp2(f32(level_a))), vec2f(1.0));
+    let within = fract(coord.uv * mip_extent / 128.0) * 128.0;
+    let footprint = max((abs(coord.dx) + abs(coord.dy)) * mip_extent, vec2f(1e-5));
+    let distance = min(within, vec2f(128.0) - within) / footprint;
+    native_vt_debug_edge = level_a < vt_meta.tail && min(distance.x, distance.y) < 0.8;
+  }`
+    : ""
+}
+${trackGiMaterialValidity ? "  native_gi_material_valid = native_gi_material_valid && a.generation != 0u;\n" : ""}  var b = a;
+  if (two_levels) {
+    b = ${useFastSurface ? "native_vt_lookup_cold(table, vt_meta, level_b, coord.uv)" : "native_vt_lookup(table, material, metadata, level_b, coord.uv)"};
+${trackGiMaterialValidity ? "    native_gi_material_valid = native_gi_material_valid && b.generation != 0u;\n" : ""}${diagnostic ? "    if (capture) { native_vt_debug_value = native_vt_debug_hit(level_a, lambda, a, b, blend); }\n" : ""}    if (a.page == b.page && a.level == b.level) {
+      two_levels = false;
+    }
+  }
+  return NativeVtPair(a, b, blend, two_levels);
 }
 `;
 }
@@ -1077,5 +1167,114 @@ fn finalize(@builtin(global_invocation_id) id: vec3u) {
   let used = (atomicLoad(&data[atomicLoad(&data[7u]) + word]) & mask) != 0u;
   let important = atomicLoad(&data[11u]) != 0u && (atomicLoad(&data[atomicLoad(&data[10u]) + word]) & mask) != 0u;
   atomicStore(&data[index], page | select(0u, 0x40000000u, wanted) | select(0u, 0x80000000u, used) | select(0u, 0x20000000u, wanted && important));
+}
+`;
+
+/**
+ * Folds 1/8-resolution UAV-free HW VT Feedback texture (`rgba32uint`, clear `0xffffffffu`)
+ * into the existing feedback bitsets/queue inside Scope 112.
+ * Each non-empty channel packs: `[0..23] = page`, `[24..27] = target_level`,
+ * `bit 28 = is_tail`, `bit 29 = is_important`.
+ * Looks up `vt_table` so resident hits mark BOTH `wanted` & `used` while misses mark `wanted`.
+ */
+export const VIRTUAL_TEXTURE_HW_FEEDBACK_FOLD_WGSL = /* wgsl */ `
+@group(0) @binding(0) var<storage, read_write> data: array<atomic<u32>>;
+@group(0) @binding(1) var hw_ids: texture_2d<u32>;
+@group(0) @binding(2) var vt_table: texture_2d_array<u32>;
+
+var<workgroup> wg_hw_mbox: array<atomic<u32>, 64>;
+
+@compute @workgroup_size(8, 8)
+fn fold_hw_feedback(@builtin(global_invocation_id) gid: vec3u) {
+  let dims = textureDimensions(hw_ids);
+  if (gid.x >= dims.x || gid.y >= dims.y) {
+    return;
+  }
+  if (atomicLoad(&data[0u]) == 0u) {
+    return;
+  }
+  let pages = atomicLoad(&data[1u]);
+  if (pages == 0u) {
+    return;
+  }
+  let raw = textureLoad(hw_ids, vec2i(gid.xy), 0);
+  if (all(raw == vec4u(0xffffffffu))) {
+    return;
+  }
+  let capacity = atomicLoad(&data[3u]);
+  let wanted_off = atomicLoad(&data[6u]);
+  let used_off = atomicLoad(&data[7u]);
+  let union_off = atomicLoad(&data[8u]);
+  let queue_off = atomicLoad(&data[9u]);
+  let imp_off = atomicLoad(&data[10u]);
+  let imp_on = atomicLoad(&data[11u]) != 0u;
+
+  for (var c = 0u; c < 4u; c++) {
+    let packed = raw[c];
+    if (packed == 0xffffffffu) {
+      continue;
+    }
+    let page = packed & 0x00ffffffu;
+    if (page >= pages || page >= ${VT_PAGE_CAPACITY}u) {
+      continue;
+    }
+    let target_level = (packed >> 24u) & 15u;
+    let is_tail = (packed & 0x10000000u) != 0u;
+    let is_imp = (packed & 0x20000000u) != 0u;
+
+    let mkey = (page << 2u) | select(0u, 2u, is_imp) | 1u;
+    let cell = (page ^ (page >> 6u) ^ (page >> 12u)) & 63u;
+    let prev_key = atomicExchange(&wg_hw_mbox[cell], mkey);
+    if (prev_key == mkey || prev_key == ((page << 2u) | 3u)) {
+      continue;
+    }
+
+    let entry = textureLoad(
+      vt_table,
+      vec2i(i32(page & ${VT_TABLE_WIDTH - 1}u), i32(page >> 10u)),
+      0,
+      0
+    );
+    let gen = entry.w >> 5u;
+    let straddle = (entry.w & 16u) != 0u;
+    let res_level = entry.w & 15u;
+    let any_slot =
+      entry.x != ${VT_SLOT_MISSING}u ||
+      entry.y != ${VT_SLOT_MISSING}u ||
+      entry.z != ${VT_SLOT_MISSING}u;
+    let is_hit = any_slot && gen != 0u && !straddle && (is_tail || res_level == target_level);
+
+    let word = page >> 5u;
+    let mask = 1u << (page & 31u);
+    if (is_imp && imp_on) {
+      let prio = imp_off + word;
+      if ((atomicLoad(&data[prio]) & mask) == 0u) {
+        atomicOr(&data[prio], mask);
+      }
+    }
+    var added = false;
+    let wb = wanted_off + word;
+    if ((atomicLoad(&data[wb]) & mask) == 0u) {
+      added = (atomicOr(&data[wb], mask) & mask) == 0u;
+    }
+    if (is_hit) {
+      let ub = used_off + word;
+      if ((atomicLoad(&data[ub]) & mask) == 0u) {
+        added = ((atomicOr(&data[ub], mask) & mask) == 0u) || added;
+      }
+    }
+    if (!added) {
+      continue;
+    }
+    if ((atomicOr(&data[union_off + word], mask) & mask) != 0u) {
+      continue;
+    }
+    let at = atomicAdd(&data[4u], 1u);
+    if (at < capacity) {
+      atomicStore(&data[queue_off + at], page);
+    } else {
+      atomicStore(&data[5u], 1u);
+    }
+  }
 }
 `;

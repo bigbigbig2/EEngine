@@ -488,6 +488,29 @@ export async function runM1NativeTaaPostSkyGpu(sharedDevice) {
     await stepFrames(5);
     assert.equal(ibl.evidence.pending, 0, "6-stage clear-sky build completed after frame 6");
 
+    // 8b. V2-W1 Moving Sun 60-Frame Temporal Seed Preservation (0 VSM->seed.invalidate() resets!)
+    const viewStateForSun = renderer.viewStates.get(view);
+    await stepFrames(2);
+    assert.equal(viewStateForSun.seed.inputHistoryValid, true, "Temporal seed must be valid before sun motion");
+    let sunResets = 0;
+    for (let step = 0; step < 60; step++) {
+      const az = 0.2 + step * 0.015;
+      const el = 0.55;
+      scene.physical_environment.setSun(
+        [Math.sin(az) * Math.cos(el), Math.sin(el), Math.cos(az) * Math.cos(el)],
+        snap.sunIrradiance,
+      );
+      await stepFrames(1);
+      if (!viewStateForSun.seed.inputHistoryValid) {
+        sunResets++;
+      }
+    }
+    assert.equal(
+      sunResets,
+      0,
+      `V2-W1 moving sun must not invalidate NativeTemporalSeed across 60 frames; resets=${sunResets}`,
+    );
+
     // 9. Mid-frame abort/retry + device loss recovery
     const viewState = renderer.viewStates.get(view);
     const origCreate = viewState.nativeTaa.bindGroups.create.bind(viewState.nativeTaa.bindGroups);

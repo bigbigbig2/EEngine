@@ -1,7 +1,11 @@
 import type { CompiledAppearanceGraph } from "../material/AppearanceGraphCompiler.js";
 import { selectAppearanceProductProgram } from "../material/AppearanceGraphCompiler.js";
 import type { Texture } from "../texture/Texture.js";
-import { lowerNativeMaterial, type NativeMaterialProgram } from "../shaders/native/native_material.js";
+import {
+  lowerNativeMaterial,
+  type NativeMaterialProgram,
+  type NativeMaterialVtFeedbackSlot,
+} from "../shaders/native/native_material.js";
 import type { AppearanceStaticLease } from "./AppearanceStaticResidency.js";
 import type { NativeMaterialProducts } from "./NativeMaterialProducts.js";
 import { NATIVE_PACKED_PRODUCT_WGSL } from "../shaders/native/native_material_products.js";
@@ -230,6 +234,20 @@ ${bankTextures.map((texture, slot) => `    case ${slot}u: { return image_texture
     readonly alphaSample: string;
   }
   const pendingSamples: PendingSampleEmit[] = [];
+  const vtFeedbackSlots: NativeMaterialVtFeedbackSlot[] = [];
+  const resolveUvInput = (uv: readonly [number, number]): "uv0" | "uv1" | "uv2" => {
+    const uInst = graph.instructions[uv[0]];
+    const vInst = graph.instructions[uv[1]];
+    if (
+      uInst?.input === vInst?.input &&
+      uInst?.channel === 0 &&
+      vInst?.channel === 1 &&
+      (uInst.input === "uv0" || uInst.input === "uv1" || uInst.input === "uv2")
+    ) {
+      return uInst.input;
+    }
+    return "uv0";
+  };
   graph.samples.forEach((sample, index) => {
     const binding = sample.binding;
     const sourceReference = source.textureRoutingRefs.get(binding.texture) ?? GPU_TEXTURE_REF_INVALID;
@@ -343,8 +361,8 @@ ${bankTextures.map((texture, slot) => `    case ${slot}u: { return image_texture
         "texture_2d_array<f32>",
       );
       const isColor = metadata?.planes[0]?.semantic.startsWith("color-") ?? false;
-      // Preserve sharp grazing normal/roughness filtering with 4x anisotropy on linear data planes.
-      const maxAniso = filter === "linear" ? (isColor ? 8 : 4) : 1;
+      // Align Data & Color anisotropy (8x) so NativeVtGroupLookup shares one page-table fetch across BaseColor/Normal/ORM.
+      const maxAniso = filter === "linear" ? 8 : 1;
       const atlasSampler = resource(
         `vt-sampler/${filter}/${maxAniso}`,
         "VT clamped physical footprint",
@@ -392,7 +410,17 @@ ${bankTextures.map((texture, slot) => `    case ${slot}u: { return image_texture
         ${filter === "linear"}, ${maxAniso.toFixed(1)},
         native_vt_coord(vec2f(native_material_constant(material_base, ${offset}u), native_material_constant(material_base, ${offset + 1}u)), u32(${samplerValue}) & 15u, uv, dx, dy))`;
       const transformSlot = program.sampleTransformSlots[index] ?? -1;
-      if (!needsAlpha && program.textureQueries[index] === 1 && transformSlot >= 0) {
+      const hasVtPlan = !needsAlpha && program.textureQueries[index] === 1 && transformSlot >= 0;
+      vtFeedbackSlots.push({
+        uvInput: resolveUvInput(sample.uv),
+        transformSlot,
+        metadataSlot: offset,
+        samplerSlot,
+        shareSlot: hasVtPlan ? lowSlot : -1,
+        linear: filter === "linear",
+        maxAniso,
+      });
+      if (hasVtPlan) {
         const uvKey = `${sample.uv[0]},${sample.uv[1]}`;
         const plan: VtSharePlan = {
           index,
@@ -757,6 +785,7 @@ ${cappedSampling ? IMAGE_TEXTURE_CAPPED_SAMPLE_WGSL : ""}
     ...program,
     virtualTextures,
     virtualTextureScreenPriority,
+    ...(vtFeedbackSlots.length > 0 ? { vtFeedbackSlots: Object.freeze(vtFeedbackSlots) } : {}),
     source: shader,
     key: JSON.stringify([program.key, shader, layoutEntries, virtualTextureScreenPriority]),
     constants: Object.freeze(constants),

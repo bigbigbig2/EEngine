@@ -283,7 +283,7 @@ fn separate_translucency_ambient_fill(
   }
   let no_v = saturate(dot(geometry.shading_normal, geometry.view_direction));
   let dfg = sample_environment_dfg(environment_dfg, environment_sampler, no_v, material.roughness);
-  let spec_weight = environment_dfg_single_scatter(dfg, material.specularF0);
+  let spec_weight = environment_dfg_multi_scatter(dfg, material.specularF0);
   let has_coat = material.coatFactor > 0.0;
   let coat_no_v = saturate(dot(material.coatNormal, geometry.view_direction));
   let coat_fresnel = select(0.0, (0.04 + 0.96 * pow(1.0 - coat_no_v, 5.0)) * material.coatFactor, has_coat);

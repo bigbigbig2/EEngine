@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import {
-  SW_RASTER_CLEAR_WGSL,
+  swRasterClearWgsl,
   swRasterMergeWgsl,
   swRasterSpecAWgsl,
   swRasterSpecBWgsl
 } from "../../.test-dist/shaders/view_geometry_sw_raster.js";
+import { viewGeometrySelectionWgsl } from "../../.test-dist/shaders/view_geometry_selection.js";
 import { nativePacketVisibilityShader } from "../../.test-dist/shaders/native/native_packet_visibility.js";
 import { detectWebGpuGeometryCapabilities } from "../../.test-dist/shaders/subgroup_primitives.js";
 import {
@@ -14,7 +15,11 @@ import {
 import {
   GPU_FRAME_INSTANCE_WORDS
 } from "../../.test-dist/gpu/GpuFrameInstanceAbi.js";
-import { GPU_INSTANCE_FLAGS } from "../../.test-dist/gpu/GpuInstanceAbi.js";
+import { GPU_INSTANCE_FLAGS, GPU_INSTANCE_RECORD_OFFSETS } from "../../.test-dist/gpu/GpuInstanceAbi.js";
+import {
+  GEOMETRY_PRODUCT_GPU_ABI_VERSION_V1,
+  GEOMETRY_PRODUCT_TABLE_FLAG_ACTIVE_V1
+} from "../../.test-dist/gpu/GeometryProductGpuAbiV1.js";
 import {
   SW_SURVIVING_TRI_BYTES,
   VIEW_GEOMETRY_DISPATCH_BYTES,
@@ -25,7 +30,9 @@ const W = 128;
 const H = 128;
 const TILES_X = Math.ceil(W / 8);
 const TILES_Y = Math.ceil(H / 8);
-const PADDED_PIXELS = TILES_X * TILES_Y * 64;
+const TILE_COUNT = TILES_X * TILES_Y;
+const DIRTY_VEC4_COUNT = Math.max(1, Math.ceil(TILE_COUNT / 128));
+const PADDED_PIXELS = TILE_COUNT * 64;
 const VIEW_GEOMETRY_KEY_MRT_BIT = 0x80000000;
 const POS_SCALE = 1 / 16384;
 const POS_ORIGIN = -16384;
@@ -217,11 +224,16 @@ export async function runMainSwRasterParityGpu(device) {
   };
 
   try {
-    // Compile all production Wave 4 pipelines under test
-    const clearMod = device.createShaderModule({ code: SW_RASTER_CLEAR_WGSL });
-    const clearPipe = await device.createComputePipelineAsync({
+    // Compile all production Wave 4 + V2-W1 (128w Spec A + swDirtyTiles) pipelines under test
+    const clearSpecAMod = device.createShaderModule({ code: swRasterClearWgsl(true) });
+    const clearSpecAPipe = await device.createComputePipelineAsync({
       layout: "auto",
-      compute: { module: clearMod, entryPoint: "clear_sw_target" }
+      compute: { module: clearSpecAMod, entryPoint: "clear_sw_target" }
+    });
+    const clearSpecBMod = device.createShaderModule({ code: swRasterClearWgsl(false) });
+    const clearSpecBPipe = await device.createComputePipelineAsync({
+      layout: "auto",
+      compute: { module: clearSpecBMod, entryPoint: "clear_sw_target" }
     });
 
     const specAMod = device.createShaderModule({ code: swRasterSpecAWgsl(1) });
@@ -333,7 +345,11 @@ export async function runMainSwRasterParityGpu(device) {
     });
 
     const swTargetBuf = trackBuf({
-      size: PADDED_PIXELS * 8,
+      size: PADDED_PIXELS * 8 + DIRTY_VEC4_COUNT * 16,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
+    });
+    const swDirtyBuf = trackBuf({
+      size: DIRTY_VEC4_COUNT * 16,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
     });
     const survivingBuf = trackBuf({
@@ -356,7 +372,8 @@ export async function runMainSwRasterParityGpu(device) {
       swRefs = [],
       mode = "specA", // "hwOnly" | "specA" | "specB"
       survivingCap = 4096,
-      recoveryHwRefs = []
+      recoveryHwRefs = [],
+      fullResetTarget = true
     }) => {
       const bankBuf = trackBuf(
         { size: Math.max(16, builder.bankWords.length * 4), usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST },
@@ -450,7 +467,18 @@ export async function runMainSwRasterParityGpu(device) {
 
       // Pass 2: SW Compute Raster + SW Merge
       if (swRefs.length > 0 && mode !== "hwOnly") {
-        const clearGroups = Math.ceil((PADDED_PIXELS >>> 1) / 64);
+        if (fullResetTarget) {
+          enc.clearBuffer(swTargetBuf);
+          enc.clearBuffer(swDirtyBuf);
+        }
+        const isSpecA = mode === "specA";
+        const clearPipe = isSpecA ? clearSpecAPipe : clearSpecBPipe;
+        const clearEntries = [
+          { binding: 0, resource: { buffer: swSettingsBuf } },
+          { binding: 1, resource: { buffer: swTargetBuf } },
+          { binding: 2, resource: { buffer: survivingBuf } },
+          ...(isSpecA ? [{ binding: 3, resource: { buffer: swDirtyBuf } }] : [])
+        ];
         {
           const cp = enc.beginComputePass();
           cp.setPipeline(clearPipe);
@@ -458,16 +486,12 @@ export async function runMainSwRasterParityGpu(device) {
             0,
             device.createBindGroup({
               layout: clearPipe.getBindGroupLayout(0),
-              entries: [
-                { binding: 0, resource: { buffer: swSettingsBuf } },
-                { binding: 1, resource: { buffer: swTargetBuf } },
-                { binding: 2, resource: { buffer: survivingBuf } }
-              ]
+              entries: clearEntries
             })
           );
-          cp.dispatchWorkgroups(clearGroups, 1, 1);
+          cp.dispatchWorkgroups(DIRTY_VEC4_COUNT, 1, 1);
 
-          if (mode === "specA") {
+          if (isSpecA) {
             cp.setPipeline(specAPipe);
             cp.setBindGroup(
               0,
@@ -481,7 +505,8 @@ export async function runMainSwRasterParityGpu(device) {
                   { binding: 4, resource: { buffer: instBuf } },
                   { binding: 5, resource: targets.depth.createView() },
                   { binding: 6, resource: { buffer: swTargetBuf } },
-                  { binding: 7, resource: { buffer: bankBuf } }
+                  { binding: 7, resource: { buffer: swDirtyBuf } },
+                  { binding: 8, resource: { buffer: bankBuf } }
                 ]
               })
             );
@@ -585,7 +610,8 @@ export async function runMainSwRasterParityGpu(device) {
               entries: [
                 { binding: 0, resource: { buffer: swSettingsBuf } },
                 { binding: 1, resource: { buffer: swBuf } },
-                { binding: 2, resource: { buffer: swTargetBuf } }
+                { binding: 2, resource: { buffer: swTargetBuf } },
+                ...(isSpecA ? [{ binding: 3, resource: { buffer: swDirtyBuf } }] : [])
               ]
             })
           );
@@ -932,6 +958,279 @@ export async function runMainSwRasterParityGpu(device) {
     assert.equal(ovfDepthDiff, 0, `Subtest 5 overflow fuse vs Spec A depth mismatches: ${ovfDepthDiff}`);
     assert.equal(ovfIdDiff, 0, `Subtest 5 overflow fuse vs Spec A instanceId mismatches: ${ovfIdDiff}`);
 
+    // =========================================================================
+    // SUBTEST 6 (V2-W1): Dirty-Tile Clear & Early-Exit Bit-Exact Parity (Spec A & Spec B)
+    // =========================================================================
+    const b6 = new SyntheticGeometryBuilder();
+    const smallTriA = b6.addPixelCluster(
+      [
+        [10, 22, 0.55],
+        [22, 22, 0.55],
+        [16, 10, 0.55]
+      ],
+      [[0, 1, 2]]
+    );
+    const smallTriB = b6.addPixelCluster(
+      [
+        [84, 98, 0.65],
+        [98, 98, 0.65],
+        [91, 84, 0.65]
+      ],
+      [[0, 1, 2]]
+    );
+    const inst6 = makeFrameInstances([{}, {}]);
+    let dirtyTileParityDiff = 0;
+    for (const m of ["specA", "specB"]) {
+      // Frame 1 populates swTarget + swDirtyTiles with smallTriA
+      await runPipeline({ builder: b6, instances: inst6, swRefs: [[0, smallTriA]], mode: m, fullResetTarget: true });
+      // Frame 2 relies solely on swDirtyTiles-driven clear_sw_target (NO clearBuffer!) and draws smallTriB
+      const dirtyCleared = await runPipeline({
+        builder: b6,
+        instances: inst6,
+        swRefs: [[1, smallTriB]],
+        mode: m,
+        fullResetTarget: false
+      });
+      // Fresh reference with full clearBuffer
+      const fullCleared = await runPipeline({
+        builder: b6,
+        instances: inst6,
+        swRefs: [[1, smallTriB]],
+        mode: m,
+        fullResetTarget: true
+      });
+      const dDirty = new Uint32Array(dirtyCleared.depth.buffer);
+      const dFull = new Uint32Array(fullCleared.depth.buffer);
+      for (let i = 0; i < W * H; i++) {
+        if (
+          dirtyCleared.vis[i * 2] !== fullCleared.vis[i * 2] ||
+          dirtyCleared.vis[i * 2 + 1] !== fullCleared.vis[i * 2 + 1] ||
+          dDirty[i] !== dFull[i] ||
+          dirtyCleared.instId[i] !== fullCleared.instId[i]
+        ) {
+          dirtyTileParityDiff++;
+        }
+      }
+    }
+    assert.equal(
+      dirtyTileParityDiff,
+      0,
+      `Subtest 6 swDirtyTiles incremental clear vs full clear mismatches: ${dirtyTileParityDiff}`
+    );
+
+    // =========================================================================
+    // SUBTEST 7 (V2-W1): BVH Depth >12 Fallback Emits Leaf Without status |= 2u Blank-Screen
+    // =========================================================================
+    const travMod = device.createShaderModule({ code: viewGeometrySelectionWgsl() });
+    const travPipe = await device.createComputePipelineAsync({
+      layout: "auto",
+      compute: { module: travMod, entryPoint: "traverse_deep_bvh_fallback" }
+    });
+    // Build a valid GeometryProductMetadataHeaderV1 + 14-level deep binary BVH chain:
+    // nodes 0..12 internal -> node 13 leaf (is_group = 1, group_id = 0)
+    const DEEP_LEVELS = 14;
+    const PROD_OFF = 16;
+    const REF_OFF = 32;
+    const ASSET_OFF = 36;
+    const ROOT_OFF = 68;
+    const HIER_OFF = 72;
+    const GROUP_OFF = HIER_OFF + DEEP_LEVELS * 12; // 240
+    const LOC_OFF = GROUP_OFF + 24; // 264
+    const FMT_OFF = LOC_OFF + 8; // 272
+    const TOTAL_WORDS = FMT_OFF + 4; // 276
+    const metaWords = new Uint32Array(TOTAL_WORDS);
+    const metaFloats = new Float32Array(metaWords.buffer);
+    metaWords.set([
+      GEOMETRY_PRODUCT_GPU_ABI_VERSION_V1, 1, 1, TOTAL_WORDS,
+      PROD_OFF, REF_OFF, ASSET_OFF, ROOT_OFF, HIER_OFF, GROUP_OFF, LOC_OFF, FMT_OFF,
+      65536, 0, 0, 0
+    ], 0);
+    // Product table entry 0
+    metaWords.set([
+      1, GEOMETRY_PRODUCT_TABLE_FLAG_ACTIVE_V1,
+      0, 1, 0, 1, 0, DEEP_LEVELS, 0, 1, 0, 1, 0, 1, 0, 0
+    ], PROD_OFF);
+    // Geometry reference 0 -> product 0, gen 1, local_asset 0
+    metaWords.set([0, 1, 0, 0], REF_OFF);
+    // Asset 0 (32 words): root=[0,1], hierarchy=[0,DEEP_LEVELS], group=[0,1]
+    metaWords[ASSET_OFF + 18] = 0;
+    metaWords[ASSET_OFF + 19] = 1;
+    metaWords[ASSET_OFF + 20] = 0;
+    metaWords[ASSET_OFF + 21] = DEEP_LEVELS;
+    metaWords[ASSET_OFF + 22] = 0;
+    metaWords[ASSET_OFF + 23] = 1;
+    // Hierarchy nodes 0..13 (12 words each)
+    for (let lvl = 0; lvl < DEEP_LEVELS; lvl++) {
+      const b = HIER_OFF + lvl * 12;
+      metaFloats[b + 3] = 1.0; // sphere radius
+      metaFloats[b + 4] = -1.0; metaFloats[b + 5] = -1.0; metaFloats[b + 6] = -1.0; // bounds_min
+      metaFloats[b + 7] = 1.0; metaFloats[b + 8] = 1.0; metaFloats[b + 9] = 1.0; // bounds_max
+      metaFloats[b + 10] = 1e6; // huge parent_error -> forces descent
+      metaWords[b + 11] =
+        lvl < DEEP_LEVELS - 1
+          ? ((((lvl + 1) & 0x07ffffff) << 1) | (1 << 28)) >>> 0
+          : 1; // leaf group_id = 0
+    }
+    // Group 0 (valid effective group on page 0)
+    metaWords[GROUP_OFF + 0] = 0; // page_id
+    metaWords[GROUP_OFF + 1] = 0; // offset_in_page
+    metaWords[GROUP_OFF + 2] = 64; // payload_bytes >= header
+    metaWords[GROUP_OFF + 3] = 0x100; // GEOMETRY_GROUP_EFFECTIVE (0x100)
+    // Page 0 location (resident, offset=0, gen=1, payload=64, valid non-zero descriptor slice)
+    metaWords[LOC_OFF + 0] = 4; // flags bit 0 << 2
+    metaWords[LOC_OFF + 1] = 0; // byte_offset
+    metaWords[LOC_OFF + 2] = 1; // generation
+    metaWords[LOC_OFF + 3] = 64; // payload_bytes
+    metaWords[LOC_OFF + 4] = 1; // descriptor_first
+    metaWords[LOC_OFF + 5] = 1; // descriptor_count
+    metaWords[LOC_OFF + 6] = 1; // descriptor_generation
+    const metaBuf = trackBuf(
+      { size: metaWords.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST },
+      metaWords
+    );
+    const { packHierarchyViewUniform } = await import("../../.test-dist/render/GeometryViewUniform.js");
+    const viewUniformBytes = packHierarchyViewUniform(
+      {
+        kind: "perspective",
+        cameraPosition: [0, 0, 10],
+        frustumPlanes: [
+          [0, 0, 0, 100],
+          [0, 0, 0, 100],
+          [0, 0, 0, 100],
+          [0, 0, 0, 100],
+          [0, 0, 0, 100],
+          [0, 0, 0, 100]
+        ],
+        viewportHeight: 1080,
+        verticalFovRadians: Math.PI / 3,
+        nearPlane: 0.1
+      },
+      0.001,
+      1,
+      1,
+      1,
+      false,
+      65535,
+      { pageDemandMaskWordCount: 4 }
+    );
+    const viewUniformBuf = trackBuf(
+      { size: viewUniformBytes.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST },
+      viewUniformBytes
+    );
+    const nodeCap = 64;
+    const frontierWord = nodeCap * 12;
+    const selSettings = new Uint32Array(36);
+    selSettings[0] = 0xffffffff; // batch_filter
+    selSettings[1] = 1; // instance_count
+    selSettings[2] = 64; // ref_capacity
+    selSettings[3] = 0; // mode
+    selSettings[8] = 1; // generation
+    selSettings[28] = nodeCap; // node_capacity
+    selSettings[30] = frontierWord; // frontier_word
+    selSettings[31] = 65535; // max_groups_x
+    const selSettingsBuf = trackBuf(
+      { size: 144, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST },
+      selSettings
+    );
+    // Tasks buffer: header[16] + overflow_0[nodeCap*4] + overflow_1[nodeCap*4] + group_tasks[nodeCap*4] + frontier[4]
+    const tasksWords = new Uint32Array(16 + nodeCap * 12 + 16);
+    // Seed 1 node at pass 2 (wg_src_phase = header[3] = 0, wg_pass_idx = header[4] = 2, wg_input_count = header[5] = 1)
+    tasksWords[0] = 1; // ping buffer 0 count
+    tasksWords[2] = 0; // group_task_count
+    tasksWords[3] = 0; // wg_src_phase = 0
+    tasksWords[4] = 2; // wg_pass_idx = 2 (final level-2 pass -> enables fallback_descend_deep_bvh!)
+    tasksWords[5] = 1; // wg_input_count = 1
+    tasksWords[16 + 0] = 0; // instance_slot = 0
+    tasksWords[16 + 1] = 0; // reserved/flags = 0
+    tasksWords[16 + 2] = 0; // node_index = 0 (root of 14-deep chain)
+    tasksWords[16 + 3] = 0;
+    tasksWords[16 + frontierWord] = 0xffffffff; // mark all 14 nodes as active frontier
+    const tasksBuf = trackBuf(
+      { size: tasksWords.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC },
+      tasksWords
+    );
+    const outSelBuf = trackBuf({
+      size: 96 + 64 * 8,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
+    });
+    const rejBuf = trackBuf({ size: 64, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    const srcInstWords = new Uint32Array(44);
+    srcInstWords[GPU_INSTANCE_RECORD_OFFSETS.geometry_generation / 4] = 1;
+    const srcInstBuf = trackBuf(
+      { size: srcInstWords.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST },
+      srcInstWords
+    );
+    const visSlotsBuf = trackBuf({ size: 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    const frameInstOne = makeFrameInstances([{}]);
+    frameInstOne[13] |= 64; // force_finest so deep chain always descends to leaf 13
+    const frameInstBuf = trackBuf(
+      { size: frameInstOne.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST },
+      frameInstOne
+    );
+    const hzbTex = trackTex({
+      size: [1, 1],
+      format: "r32float",
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
+    });
+    const dummyDispatch = new Uint32Array(32);
+    // Pass 2 reads dispatch_arguments[27] = passIdx = 2!
+    dummyDispatch[27] = 2;
+    const dummyDispBuf = trackBuf(
+      { size: dummyDispatch.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST },
+      dummyDispatch
+    );
+    const dummyShadowBuf = trackBuf({ size: 528, usage: GPUBufferUsage.STORAGE });
+    const dummyDemandBuf = trackBuf({ size: 128, usage: GPUBufferUsage.STORAGE });
+    const dummyDemandMaskBuf = trackBuf({ size: 64, usage: GPUBufferUsage.STORAGE });
+    {
+      const enc = device.createCommandEncoder();
+      const cp = enc.beginComputePass();
+      cp.setPipeline(travPipe);
+      cp.setBindGroup(
+        0,
+        device.createBindGroup({
+          layout: travPipe.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: viewUniformBuf } },
+            { binding: 1, resource: { buffer: selSettingsBuf } },
+            { binding: 2, resource: { buffer: metaBuf } },
+            { binding: 4, resource: { buffer: frameInstBuf } },
+            { binding: 5, resource: { buffer: tasksBuf } },
+            { binding: 6, resource: { buffer: outSelBuf } },
+            { binding: 7, resource: { buffer: rejBuf } },
+            { binding: 8, resource: { buffer: srcInstBuf } }
+          ]
+        })
+      );
+      cp.setBindGroup(
+        1,
+        device.createBindGroup({
+          layout: travPipe.getBindGroupLayout(1),
+          entries: [
+            { binding: 0, resource: hzbTex.createView() },
+            { binding: 1, resource: { buffer: dummyDemandBuf } },
+            { binding: 2, resource: { buffer: dummyDemandMaskBuf } },
+            { binding: 3, resource: { buffer: dummyShadowBuf } }
+          ]
+        })
+      );
+      void dummyDispBuf;
+      cp.dispatchWorkgroups(1, 1, 1);
+      cp.end();
+      device.queue.submit([enc.finish()]);
+    }
+    const tasksAfter = await readBufferU32(device, tasksBuf, 0, 16);
+    const outCtrlAfter = await readBufferU32(device, outSelBuf, 0, 24);
+    assert.equal(outCtrlAfter[1], 0, `Subtest 7 deep BVH (>12) must not poison control.status: ${outCtrlAfter[1]}`);
+    assert.ok(
+      outCtrlAfter[4] >= DEEP_LEVELS,
+      `Subtest 7 deep BVH (>12) must traverse all ${DEEP_LEVELS} levels, got visited_nodes=${outCtrlAfter[4]}`
+    );
+    assert.ok(
+      tasksAfter[2] >= 1,
+      `Subtest 7 deep BVH (>12) fallback must emit leaf group task (>=1), got group_tasks=${tasksAfter[2]}`
+    );
+
     return {
       passed: true,
       capabilities: caps,
@@ -954,6 +1253,14 @@ export async function runMainSwRasterParityGpu(device) {
         visDiff: ovfVisDiff,
         depthDiff: ovfDepthDiff,
         idDiff: ovfIdDiff
+      },
+      subtest6_dirtyTileParity: { dirtyTileParityDiff },
+      subtest7_deepBvhFallback: {
+        levels: DEEP_LEVELS,
+        controlStatus: outCtrlAfter[1],
+        visitedNodes: outCtrlAfter[4],
+        emittedLeafGroupTasks: tasksAfter[2],
+        overflowRemaining: tasksAfter[1]
       }
     };
   } finally {

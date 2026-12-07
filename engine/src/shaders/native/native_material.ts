@@ -6,9 +6,24 @@ import { APPEARANCE_DEPENDENCY as DEPENDENCY } from "../../material/AppearanceGr
 import { operationWgsl } from "../appearance_operations.js";
 import { APPEARANCE_NORMAL_FILTER_WGSL } from "../appearance_normal_filter.js";
 
+export interface NativeMaterialVtFeedbackSlot {
+  readonly uvInput: "uv0" | "uv1" | "uv2";
+  /** Optional Uber-Standard slot flags constant offset storing (uv_set << 2) & 12. */
+  readonly uvSetSlot?: number;
+  /** Number of UV sets exposed when uvSetSlot is dynamic (1..3). */
+  readonly uvCount?: 1 | 2 | 3;
+  readonly transformSlot: number;
+  readonly metadataSlot: number;
+  readonly samplerSlot: number;
+  readonly shareSlot: number;
+  readonly linear: boolean;
+  readonly maxAniso: number;
+}
+
 export interface NativeMaterialProgram {
   readonly virtualTextures?: boolean;
   readonly virtualTextureScreenPriority?: boolean;
+  readonly vtFeedbackSlots?: readonly NativeMaterialVtFeedbackSlot[];
   readonly source: string;
   /** Complete structural key. Instance numbers, texture objects and content versions are data. */
   readonly key: string;

@@ -206,7 +206,7 @@ export class TextureResidency {
   ) {
     this.safeVirtualSettings =
       typeof virtualSettings === "object" && virtualSettings !== null ? virtualSettings : undefined;
-    this.vtSettings = virtualTextureSettings(this.safeVirtualSettings);
+    this.vtSettings = virtualTextureSettings(this.safeVirtualSettings, graphics.device.limits);
     this.onPublicationChanged.subscribe(() => this.advanceResidencySerial());
     if (!graphics.device.features.has("texture-compression-bc")) {
       throw new Error("PC TextureResidency requires texture-compression-bc");
@@ -245,12 +245,16 @@ export class TextureResidency {
     const owners = this.publicationOwners(materials);
     const entries = new Set(materials.flatMap((material) => owners.get(material)!.entries));
     if (entries.size === 0) return;
-    const nonConstantPlanes = [...entries].flatMap((entry) =>
-      entry.product.source.directory.planes.filter((plane) => !imagePlaneConstant(plane))
+    const transcoderPlanes = [...entries].flatMap((entry) =>
+      entry.product.source.directory.planes.filter((plane, planeIndex) => {
+        if (imagePlaneConstant(plane)) return false;
+        const planeItems = entry.product.source.directory.items.filter((it) => it.plane === planeIndex);
+        return !planeItems.every((it) => it.kind === "bc-page");
+      })
     );
-    if (nonConstantPlanes.length > 0) {
+    if (transcoderPlanes.length > 0) {
       await this.prepare();
-      await this.transcoder!.prepare(nonConstantPlanes);
+      await this.transcoder!.prepare(transcoderPlanes);
     }
     this.assertCommand(command);
     const abort = new AbortController();
@@ -336,18 +340,125 @@ export class TextureResidency {
                       }
                     });
                   }
-                  await batch((hidden) => {
-                    abort.signal.throwIfAborted();
-                    if (command.closed || this.destroyed) {
-                      throw new Error("Image bootstrap was cancelled before recording");
+                  if (item.kind === "bc-page") {
+                    if (lease.result.representation !== "exact-bytes") {
+                      throw new Error("Promoted bc-page item requires exact decoded BC blocks");
                     }
-                    const encodeLease = lease.retain();
-                    const status = this.transcoder!.recordRegions(hidden, encodeLease, regions);
-                    if (status === "needs-drain") {
-                      encodeLease.close();
+                    const blockBytes = profile.target === "bc4-r" ? 8 : 16;
+                    const srcRowBlocks = 36;
+                    const expectedBytes = srcRowBlocks * srcRowBlocks * blockBytes;
+                    if (lease.result.bytes.byteLength !== expectedBytes) {
+                      throw new Error("Promoted bc-page byte extent mismatch");
                     }
-                    return status;
-                  });
+                    const srcBytes = new Uint8Array(lease.result.bytes);
+                    const copies: Array<{
+                      readonly srcBlockX: number;
+                      readonly srcBlockY: number;
+                      readonly blocksX: number;
+                      readonly blocksY: number;
+                      readonly rowBytes: number;
+                      readonly pitch: number;
+                      readonly offset: number;
+                      readonly dstMip: number;
+                      readonly dstX: number;
+                      readonly dstY: number;
+                    }> = [];
+                    let totalStagingBytes = 0;
+                    for (const region of regions) {
+                      if (region.srcX % 4 !== 0 || region.srcY % 4 !== 0) {
+                        throw new Error("Promoted bc-page gutter crop must be 4px block aligned");
+                      }
+                      const blocksX = Math.ceil(region.width / 4);
+                      const blocksY = Math.ceil(region.height / 4);
+                      const rowBytes = blocksX * blockBytes;
+                      const pitch = Math.ceil(rowBytes / 256) * 256;
+                      const offset = Math.ceil(totalStagingBytes / 256) * 256;
+                      copies.push({
+                        srcBlockX: region.srcX / 4,
+                        srcBlockY: region.srcY / 4,
+                        blocksX,
+                        blocksY,
+                        rowBytes,
+                        pitch,
+                        offset,
+                        dstMip: region.destination.mip,
+                        dstX: region.destination.x,
+                        dstY: region.destination.y
+                      });
+                      totalStagingBytes = offset + pitch * blocksY;
+                    }
+                    const staging = this.graphics.device.createBuffer({
+                      label: "TextureResidency/promoted-bc-page",
+                      size: Math.max(256, totalStagingBytes),
+                      usage: GPUBufferUsage.COPY_SRC,
+                      mappedAtCreation: true
+                    });
+                    const dstBytes = new Uint8Array(staging.getMappedRange());
+                    for (const copy of copies) {
+                      for (let r = 0; r < copy.blocksY; r++) {
+                        const srcAt = ((copy.srcBlockY + r) * srcRowBlocks + copy.srcBlockX) * blockBytes;
+                        dstBytes.set(
+                          srcBytes.subarray(srcAt, srcAt + copy.rowBytes),
+                          copy.offset + r * copy.pitch
+                        );
+                      }
+                    }
+                    staging.unmap();
+                    let destroyed = false;
+                    const destroyStaging = () => {
+                      if (destroyed) return;
+                      destroyed = true;
+                      staging.destroy();
+                    };
+                    try {
+                      await batch((hidden) => {
+                        abort.signal.throwIfAborted();
+                        if (command.closed || this.destroyed) {
+                          throw new Error("Image bootstrap was cancelled before recording");
+                        }
+                        for (const copy of copies) {
+                          hidden.gpu_encoder.copyBufferToTexture(
+                            {
+                              buffer: staging,
+                              offset: copy.offset,
+                              bytesPerRow: copy.pitch,
+                              rowsPerImage: copy.blocksY
+                            },
+                            {
+                              texture: allocation.segment.texture!,
+                              mipLevel: copy.dstMip,
+                              origin: { x: copy.dstX, y: copy.dstY, z: allocation.layer }
+                            },
+                            { width: copy.blocksX * 4, height: copy.blocksY * 4 }
+                          );
+                        }
+                        hidden.observeSubmission({
+                          submitted: (completion) => {
+                            void completion.then(destroyStaging, destroyStaging);
+                          },
+                          aborted: destroyStaging,
+                          failed: destroyStaging
+                        });
+                        return "recorded";
+                      });
+                    } catch (error) {
+                      destroyStaging();
+                      throw error;
+                    }
+                  } else {
+                    await batch((hidden) => {
+                      abort.signal.throwIfAborted();
+                      if (command.closed || this.destroyed) {
+                        throw new Error("Image bootstrap was cancelled before recording");
+                      }
+                      const encodeLease = lease.retain();
+                      const status = this.transcoder!.recordRegions(hidden, encodeLease, regions);
+                      if (status === "needs-drain") {
+                        encodeLease.close();
+                      }
+                      return status;
+                    });
+                  }
                   this.mipUploads += regions.length;
                   const block = 4;
                   const blockBytes = profile.target === "bc4-r" ? 8 : 16;
@@ -487,15 +598,31 @@ export class TextureResidency {
     if (fresh.length > this.freeSlots.length) {
       throw new RangeError("Texture logical descriptor budget exhausted");
     }
-    // Optional zero-recook <=1K POT virtual -> resident 2D array promotion (W2.2.4).
+    // Zero-recook <=1K POT virtual -> resident 2D array promotion (V2-W1: supports zero-decode bc-page & image).
     const promotedLayouts = new Map<string, ImageTextureResidentLayout>();
     if (
       this.vtSettings.promoteSmallVirtualTextures &&
-      this.vtSettings.smallPromotionBudgetBytes > 0 &&
-      this.transcoder
+      this.vtSettings.smallPromotionBudgetBytes > 0
     ) {
       const unaligned = this.graphics.device.features.has("texture-compression-unaligned" as GPUFeatureName);
-      const candidates: Array<{ product: ResidentSource; layout: ImageTextureResidentLayout }> = [];
+      let freshVirtualCount = 0;
+      for (const product of fresh) {
+        const p0 = product.source.directory.planes[0];
+        if (p0 && p0.mode === "virtual" && !imagePlaneConstant(p0) && p0.target !== "r8") {
+          freshVirtualCount++;
+        }
+      }
+      // Zero-decode "bc-page" promotes up to 1024px across the full budget (256 MiB);
+      // legacy AVIF "image" promotes up to 1024px ONLY for compact scenes (<=96 VTs, e.g. Sponza,
+      // eliminating the entire 240 MiB VT pool & VT page-table cost) while large legacy AVIF scenes
+      // (>96 VTs, e.g. Bistro/Warehouse) stream lazily through VT so startup never stalls.
+      const allowLegacySmall = freshVirtualCount <= 96;
+      const candidates: Array<{
+        product: ResidentSource;
+        layout: ImageTextureResidentLayout;
+        key: string;
+        zeroDecode: boolean;
+      }> = [];
       for (const product of fresh) {
         const dir = product.source.directory;
         const p0 = dir.planes[0];
@@ -506,27 +633,64 @@ export class TextureResidency {
         const tailFirst = imageTailFirst(dir.width, dir.height);
         if (tailFirst >= dir.mipCount || dir.mipCount - tailFirst > IMAGE_TAIL_ORIGINS.length) continue;
         const p0Items = dir.items.filter((it) => it.plane === 0);
-        if (p0Items.length === 0 || !p0Items.every((it) => it.kind === "image")) continue;
+        if (p0Items.length === 0) continue;
+        const zeroDecode = p0Items.every((it) => it.kind === "bc-page");
+        if (!zeroDecode && !allowLegacySmall) continue;
         try {
           const layout = imageTextureResidentLayout(dir, 0, this.graphics.device.limits, unaligned, true);
-          candidates.push({ product, layout });
+          candidates.push({ product, layout, key: segmentKey(layout), zeroDecode });
         } catch {
           // Skip if device dimensions disallow.
         }
       }
-      candidates.sort(
-        (a, b) =>
-          a.layout.bytesPerLayer - b.layout.bytesPerLayer ||
-          Math.max(a.layout.width, a.layout.height) - Math.max(b.layout.width, b.layout.height) ||
-          a.product.identity.localeCompare(b.product.identity)
-      );
-      let budgetUsed = this.promotedBytes;
+      // Cap total distinct resident segment keys so promoted <=1K textures fit cleanly inside
+      // one unified Uber-Standard Group 3 profile (<= 10 resident banks + <= 5 VT textures <= 15).
+      const existingResidentKeys = new Set<string>();
+      for (const seg of this.segments) existingResidentKeys.add(seg.key);
+      for (const product of fresh) {
+        for (const pl of product.planes) existingResidentKeys.add(segmentKey(pl));
+      }
+      const maxSampled = Number(this.graphics.device.limits.maxSampledTexturesPerShaderStage);
+      const maxResidentSegments = Math.max(4, Math.min(10, maxSampled - 7));
+      const buckets = new Map<string, typeof candidates>();
       for (const candidate of candidates) {
-        if (budgetUsed + candidate.layout.bytesPerLayer > this.vtSettings.smallPromotionBudgetBytes) {
+        let bucket = buckets.get(candidate.key);
+        if (!bucket) {
+          bucket = [];
+          buckets.set(candidate.key, bucket);
+        }
+        bucket.push(candidate);
+      }
+      const orderedBuckets = [...buckets.entries()].sort((a, b) => {
+        const existingDelta =
+          Number(existingResidentKeys.has(b[0])) - Number(existingResidentKeys.has(a[0]));
+        if (existingDelta !== 0) return existingDelta;
+        if (b[1].length !== a[1].length) return b[1].length - a[1].length;
+        return a[1][0]!.layout.bytesPerLayer - b[1][0]!.layout.bytesPerLayer || a[0].localeCompare(b[0]);
+      });
+      const activeSegmentKeys = new Set(existingResidentKeys);
+      let budgetUsed = this.promotedBytes;
+      for (const [key, bucket] of orderedBuckets) {
+        if (!activeSegmentKeys.has(key) && activeSegmentKeys.size >= maxResidentSegments) {
           continue;
         }
-        promotedLayouts.set(candidate.product.identity, candidate.layout);
-        budgetUsed += candidate.layout.bytesPerLayer;
+        bucket.sort(
+          (a, b) =>
+            Number(b.zeroDecode) - Number(a.zeroDecode) ||
+            a.product.identity.localeCompare(b.product.identity)
+        );
+        let promotedInBucket = 0;
+        for (const candidate of bucket) {
+          if (budgetUsed + candidate.layout.bytesPerLayer > this.vtSettings.smallPromotionBudgetBytes) {
+            continue;
+          }
+          promotedLayouts.set(candidate.product.identity, candidate.layout);
+          budgetUsed += candidate.layout.bytesPerLayer;
+          promotedInBucket++;
+        }
+        if (promotedInBucket > 0) {
+          activeSegmentKeys.add(key);
+        }
       }
       // Guard per-material sampled-texture and 16-bank binding limits before allocation.
       if (promotedLayouts.size > 0) {
@@ -881,6 +1045,21 @@ export class TextureResidency {
           this.graphics,
           this.safeVirtualSettings
         ));
+        const linearDemand = new Map<GPUTextureFormat, number>();
+        for (const src of freshVirtualSet) {
+          const dir = src.directory;
+          const approxPages = Math.max(1, Math.ceil(dir.width / 128) * Math.ceil(dir.height / 128));
+          for (const pl of dir.planes) {
+            if (pl.mode !== "virtual" || imagePlaneConstant(pl)) continue;
+            const fmt = imageGpuFormat(pl.semantic);
+            if (fmt === "bc5-rg-unorm" || fmt === "bc7-rgba-unorm") {
+              linearDemand.set(fmt, (linearDemand.get(fmt) ?? 0) + approxPages);
+            }
+          }
+        }
+        if (linearDemand.size > 0) {
+          vt.setLinearPoolDemandHint(linearDemand);
+        }
         const grouped = new Set<ImageTextureSource>();
         for (const textures of leaves.values()) {
           const buckets = new Map<string, ImageTextureSource[]>();
@@ -925,7 +1104,11 @@ export class TextureResidency {
             throw new Error("Texture reservation changed after admission");
           }
         }
-        if (planes.length > 0 && !this.transcoder) {
+        const needsTranscoder = planes.some((p) => {
+          const planeItems = product.source.directory.items.filter((it) => it.plane === p.layout.plane);
+          return !planeItems.every((it) => it.kind === "bc-page");
+        });
+        if (needsTranscoder && !this.transcoder) {
           throw new Error("Prepare image pipelines before staging scene resources");
         }
         const promotedLayout = promotedLayouts.get(product.identity);

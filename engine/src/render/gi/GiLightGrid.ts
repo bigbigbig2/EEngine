@@ -14,8 +14,8 @@ import {
 } from "./GiDynamicClassifier.js";
 import { giWorldSdfPageCoord, giWorldSdfRingSlot, type GiWorldSdfPageCoord } from "./GiWorldSdf.js";
 
-/** Coarse page span in world metres (matches GiWorldSdf level 1: 7 * 0.4 m = 2.8 m). */
-export const GI_LIGHT_GRID_COARSE_SPAN = Math.fround(0.4 * 7);
+/** Coarse page span in world metres (matches GiWorldSdf level 1: 7 * 0.5 m = 3.5 m). */
+export const GI_LIGHT_GRID_COARSE_SPAN = Math.fround(0.5 * 7);
 /** Maximum local lights stored per coarse page (design §6.4.2, anchor A7). */
 export const GI_LIGHT_GRID_K_LIGHT = 32;
 /** Maximum infinite-range point/spot lights + non-sun directional lights in the global list. */
@@ -241,6 +241,7 @@ function sameLightRecord(a: GiLightCpuRecord, b: GiLightCpuRecord): boolean {
     Math.abs(a.colorIntensity[1] - b.colorIntensity[1]) <= 1e-4 &&
     Math.abs(a.colorIntensity[2] - b.colorIntensity[2]) <= 1e-4 &&
     Math.abs(a.range - b.range) <= 1e-4 &&
+    Math.abs((a.radius ?? 0) - (b.radius ?? 0)) <= 1e-4 &&
     Math.abs(a.spotDir[0] - b.spotDir[0]) <= 1e-4 &&
     Math.abs(a.spotDir[1] - b.spotDir[1]) <= 1e-4 &&
     Math.abs(a.spotDir[2] - b.spotDir[2]) <= 1e-4 &&
@@ -528,6 +529,7 @@ export class GiLightGrid {
         ? giDiffLightSnapshots(this.lastSnapshot, nextSnapshot)
         : { fullReset: false, dirtyBoxes: [] as readonly GiDirtyBox[] };
 
+    const prevLightCount = this.lightCount;
     const built = giBuildLightGridCpu(nextSnapshot, origin);
     this.lightCount = built.lightCount;
     this.globalCount = built.globalCount;
@@ -554,8 +556,12 @@ export class GiLightGrid {
     if (built.globalCount > 0) {
       this.device.queue.writeBuffer(this.gridData, GI_LIGHT_GRID_GLOBAL_OFFSET * 4, built.globalIndices.buffer as ArrayBuffer, built.globalIndices.byteOffset, built.globalCount * 4);
     }
-    this.device.queue.writeBuffer(this.gridData, GI_LIGHT_GRID_COUNTS_OFFSET * 4, built.pageCounts.buffer as ArrayBuffer, built.pageCounts.byteOffset, built.pageCounts.byteLength);
-    this.device.queue.writeBuffer(this.gridData, GI_LIGHT_GRID_INDICES_OFFSET * 4, built.pageIndices.buffer as ArrayBuffer, built.pageIndices.byteOffset, built.pageIndices.byteLength);
+    if (built.lightCount > 0 || prevLightCount > 0) {
+      this.device.queue.writeBuffer(this.gridData, GI_LIGHT_GRID_COUNTS_OFFSET * 4, built.pageCounts.buffer as ArrayBuffer, built.pageCounts.byteOffset, built.pageCounts.byteLength);
+      if (built.lightCount > 0) {
+        this.device.queue.writeBuffer(this.gridData, GI_LIGHT_GRID_INDICES_OFFSET * 4, built.pageIndices.buffer as ArrayBuffer, built.pageIndices.byteOffset, built.pageIndices.byteLength);
+      }
+    }
 
     this.lastRevision = rev;
     this.lastOrigin = origin;

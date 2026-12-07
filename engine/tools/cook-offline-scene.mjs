@@ -89,11 +89,16 @@ async function textureTask(taskPath) {
     result = fixed
       ? await nativeCook(request, dirname(task.output), undefined, {
           bcThreads: task.bcThreads,
-          profile: task.profile ?? "ship"
+          profile: task.profile ?? "ship",
+          ...(task.virtualCodec ? { virtualCodec: task.virtualCodec } : {})
         })
       : await optimizeImage(request, dirname(task.output), evaluator, {
           trace: task.trace ?? null,
-          execution: { bcThreads: task.bcThreads, profile: task.profile ?? "ship" },
+          execution: {
+            bcThreads: task.bcThreads,
+            profile: task.profile ?? "ship",
+            ...(task.virtualCodec ? { virtualCodec: task.virtualCodec } : {})
+          },
           onCandidate: (value) => log({ phase: "candidate", image: task.imageIndex, ...value })
         });
   } finally {
@@ -142,7 +147,7 @@ async function textureTask(taskPath) {
 export async function cookOfflineScene(options) {
   const input = resolve(options.input), output = resolve(options.output);
   const { workers = 4, tiled = false, virtualMaterials = null, publishOnly = false, cookMode = "search",
-    profile = "ship", startupIndex = false, signal, catalog: borrowedCatalog, ...geometryBudgets } = options;
+    profile = "ship", virtualCodec, startupIndex = false, signal, catalog: borrowedCatalog, ...geometryBudgets } = options;
   const virtualMaterialSet = virtualMaterials ? new Set(virtualMaterials) : null;
   if (!["fixed", "search"].includes(cookMode)) throw new Error("Offline image Cook mode must be fixed or search");
   if (!["dev", "ship"].includes(profile)) throw new Error("Offline cook profile must be dev or ship");
@@ -264,6 +269,7 @@ export async function cookOfflineScene(options) {
           quality: process.env.EENGINE_IMAGE_QUALITY ?? "high",
           cookMode,
           profile,
+          ...(virtualCodec ? { virtualCodec } : {}),
           bcThreads: budget.bcThreads,
           trace: demandTraces[key] ?? null
         });
@@ -604,6 +610,7 @@ try {
       return value;
     };
     const profile = stringOption("--profile") ?? "ship";
+    const virtualCodec = stringOption("--virtual-codec");
     const layout = stringOption("--layout");
     const startupIndex = process.argv.includes("--startup-index");
     if (!Number.isInteger(workers) || workers < 1 || workers > 8) throw new Error("Workers must be 1..8");
@@ -613,6 +620,7 @@ try {
     await cookOfflineScene({ input, output, workers,
       tiled: process.argv.includes("--vt"), publishOnly: process.argv.includes("--publish-only"),
       cookMode: process.argv.includes("--fixed") ? "fixed" : "search", profile,
+      ...(virtualCodec ? { virtualCodec } : {}),
       ...(layout ? { layout } : {}), startupIndex,
       signal: abort.signal,
       ...geometryBudgets });

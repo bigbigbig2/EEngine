@@ -487,18 +487,7 @@ export class VsmDepthBoundsPass {
           { binding: 10, resource: { buffer: remap?.ordinals ?? this.unusedInput } }
         ]
       });
-      const bounds = beginNativeComputePass(command, 202, { label: "VSM/complete caster bounds" });
-      bounds.setPipeline(this.boundsPipeline.requirePrepared());
-      bounds.setBindGroup(0, group);
-      bounds.dispatchWorkgroups(groups);
-      bounds.end();
-      if (rebuildRange) {
-        const publish = beginNativeComputePass(command, 203, { label: "VSM/publish stable depth" });
-        publish.setPipeline(this.publishPipeline.requirePrepared());
-        publish.setBindGroup(0, group);
-        publish.dispatchWorkgroups(1);
-        publish.end();
-      }
+      // V2-W1: Hoist all CPU buffer writes/clears ahead of compute encoding so all 2-5 stages share ONE GPUComputePassEncoder.
       const projection = packVsmProjection(data.frame);
       const caps = data.resources.capabilities;
       const projectionWords = new Uint32Array(projection);
@@ -512,6 +501,9 @@ export class VsmDepthBoundsPass {
       );
       projectionWords[VSM_IDENTITY_BYTE_OFFSET / 4 + 2] = wpo.separateStaticDynamic ? 1 : 0;
       command.writeBuffer(this.dirtyConstants, 0, projection, 0, projection.byteLength);
+
+      let spatialUniform: GPUBuffer | null = null;
+      let spatialCoverage: GPUBuffer | null = null;
       if (spatialChanged) {
         const spatialConstants = packVsmProjection(data.frame);
         const spatialWords = new Uint32Array(spatialConstants);
@@ -529,35 +521,42 @@ export class VsmDepthBoundsPass {
           wpo.enabled ? [wpo.maxDisplacement, wpo.fadeRatio, 0, 0] : [0, wpo.fadeRatio, 0, 0],
           VSM_DEPTH_RANGE_BYTE_OFFSET / 4
         );
-        const uniform = command.allocateTransientBuffer(GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, spatialConstants.byteLength);
-        command.writeBuffer(uniform, 0, spatialConstants, 0, spatialConstants.byteLength);
-        const coverage = resolved.get(spatial) as GPUBuffer;
-        command.clearBuffer(coverage);
-        const build = beginNativeComputePass(command, 202, { label: "VSM/build conservative spatial coverage" });
+        spatialUniform = command.allocateTransientBuffer(GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, spatialConstants.byteLength);
+        command.writeBuffer(spatialUniform, 0, spatialConstants, 0, spatialConstants.byteLength);
+        spatialCoverage = resolved.get(spatial) as GPUBuffer;
+        command.clearBuffer(spatialCoverage);
+      }
+
+      const pass = beginNativeComputePass(command, 202, { label: "VSM/caster bounds & dirty slots" });
+      pass.setPipeline(this.boundsPipeline.requirePrepared());
+      pass.setBindGroup(0, group);
+      pass.dispatchWorkgroups(groups);
+      if (rebuildRange) {
+        pass.setPipeline(this.publishPipeline.requirePrepared());
+        pass.setBindGroup(0, group);
+        pass.dispatchWorkgroups(1);
+      }
+      if (spatialChanged && spatialUniform !== null && spatialCoverage !== null) {
         const pipeline = this.spatialPipeline.requirePrepared();
-        build.setPipeline(pipeline);
-        build.setBindGroup(0, this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [
-          { binding: 0, resource: { buffer: uniform } },
+        pass.setPipeline(pipeline);
+        pass.setBindGroup(0, this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [
+          { binding: 0, resource: { buffer: spatialUniform } },
           { binding: 1, resource: { buffer: resolved.get(data.instances) as GPUBuffer } },
           { binding: 2, resource: { buffer: resolved.get(activeSlots) as GPUBuffer } },
-          { binding: 3, resource: { buffer: coverage } }
+          { binding: 3, resource: { buffer: spatialCoverage } }
         ] }));
-        build.dispatchWorkgroups(Math.max(1, Math.ceil(data.instanceCount / 64)));
-        build.end();
-        const finish = beginNativeComputePass(command, 203, { label: "VSM/publish conservative spatial coverage" });
+        pass.dispatchWorkgroups(Math.max(1, Math.ceil(data.instanceCount / 64)));
         const publication = this.spatialPublication.requirePrepared();
-        finish.setPipeline(publication);
-        finish.setBindGroup(0, this.device.createBindGroup({ layout: publication.getBindGroupLayout(0), entries: [
-          { binding: 0, resource: { buffer: uniform } }, { binding: 3, resource: { buffer: coverage } }
+        pass.setPipeline(publication);
+        pass.setBindGroup(0, this.device.createBindGroup({ layout: publication.getBindGroupLayout(0), entries: [
+          { binding: 0, resource: { buffer: spatialUniform } }, { binding: 3, resource: { buffer: spatialCoverage } }
         ] }));
-        finish.dispatchWorkgroups(Math.ceil(Math.ceil(caps.virtualEntryCount / 32) / 64));
-        finish.end();
+        pass.dispatchWorkgroups(Math.ceil(Math.ceil(caps.virtualEntryCount / 32) / 64));
         data.resources.noteSpatialUpdate(command);
         command.onFinished.addOne(() => { this.submittedSpatialKey = spatialKey; });
       }
-      const dirty = beginNativeComputePass(command, 204, { label: "VSM/dirty changed caster slots" });
-      dirty.setPipeline(this.dirtyPipeline.requirePrepared());
-      dirty.setBindGroup(
+      pass.setPipeline(this.dirtyPipeline.requirePrepared());
+      pass.setBindGroup(
         0,
         this.device.createBindGroup({
           layout: this.dirtyLayout,
@@ -573,8 +572,8 @@ export class VsmDepthBoundsPass {
           ]
         })
       );
-      dirty.dispatchWorkgroups(Math.ceil(caps.residentSlots / 64));
-      dirty.end();
+      pass.dispatchWorkgroups(Math.ceil(caps.residentSlots / 64));
+      pass.end();
       // Publication amplification numerator: pages invalidated by caster damage.
       // Caster invalidation writes word 3 of the damage header in this pass.
       command.diagnostics?.copyCounter("vsmDirtyPagesInvalidated", this.damages, 12);

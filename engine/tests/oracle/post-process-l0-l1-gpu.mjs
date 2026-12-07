@@ -810,6 +810,64 @@ export async function runPostProcessL0L1GpuOracle() {
 
   bloom.destroy();
   present.destroy();
+
+  // V2-W1 HDR DisplayColorGrading + SurfacePresentPass ("hdr" rgba16float) with AgX/ACES & sRGB .cube LUT
+  {
+    const { gradeHdrP3 } = await import("../../.test-dist/render/surface/DisplayColorGrading.js");
+    const lutText = generateCubeLutText("V2W1_HDR", 17, (r, g, b) => [
+      Math.min(1, r * 1.05),
+      g * 0.95,
+      Math.min(1, b * 1.1)
+    ]);
+    const lut = parseCubeLut(lutText);
+    const hdrOptsBase = {
+      ...DEFAULT_COLOR_GRADING_SETTINGS,
+      hdrPeakNits: 1000,
+      hdrPaperWhiteNits: 250,
+      cubeLut: lut,
+      lutSpace: "srgb",
+      lutIntensity: 1.0
+    };
+    const agxOut = gradeHdrP3([3.0, 1.5, 0.5], { ...hdrOptsBase, toneMapping: "agx" });
+    const acesOut = gradeHdrP3([3.0, 1.5, 0.5], { ...hdrOptsBase, toneMapping: "aces" });
+    const noLutOut = gradeHdrP3([3.0, 1.5, 0.5], { ...hdrOptsBase, toneMapping: "agx", lutIntensity: 0 });
+    const hdrPresent = new SurfacePresentPass(device, "rgba16float", "hdr");
+    await hdrPresent.preparePipelines(false, false);
+    const hdrIn = device.createTexture({
+      size: [16, 16],
+      format: "rgba16float",
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
+    });
+    const hdrOut = device.createTexture({
+      size: [16, 16],
+      format: "rgba16float",
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC
+    });
+    const gHdr = new FrameGraph();
+    const sId = gHdr.import_resource("scene", { kind: "imported", label: "scene" }, hdrIn);
+    const pId = gHdr.import_resource("pre", { kind: "imported", label: "pre" }, unitExposure);
+    const oId = gHdr.import_resource("out", { kind: "imported", label: "out" }, hdrOut);
+    hdrPresent.addToGraph(gHdr, sId, oId, pId, pId, 16, 16, false, "agx", undefined, {
+      colorGrading: { ...hdrOptsBase, toneMapping: "agx", lut },
+      frameIndex: 1
+    });
+    const compiledHdr = gHdr.compile();
+    const cmdHdr = GPUCommandContext.create(graphics, "Renderer/visibility-frame");
+    cmdHdr.encodeCompiledGraph(compiledHdr);
+    cmdHdr.finish();
+    await cmdHdr.gpuDone;
+    hdrPresent.destroy();
+    hdrIn.destroy();
+    hdrOut.destroy();
+    gates.v2w1HdrP3ToneMapAndCubeLut =
+      agxOut.every(Number.isFinite) &&
+      acesOut.every(Number.isFinite) &&
+      Math.max(...agxOut) > 1.0 &&
+      Math.max(...agxOut) <= 4.05 &&
+      Math.abs(agxOut[0] - acesOut[0]) > 1e-3 &&
+      Math.abs(agxOut[0] - noLutOut[0]) > 1e-3;
+  }
+
   unitExposure.destroy();
   graphics.destroy();
 

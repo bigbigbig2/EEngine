@@ -1690,6 +1690,22 @@ entry: "runPineMaterialGpu",
       "Wave 2.5 hard gate: Scheme 2B hybrid HW Large-Tri MRT + Micro-Tri VisBuffer depth-equal parity (0 missing pixels across Fast/Extended/AlphaMask/DoubleSided/Wind/MicroTri/Unlit), <=24 MRT classes, and all-large-tri auto-skip."
   }),
   Object.freeze({
+    name: "hw-vt-feedback-parity",
+    file: "engine/tests/oracle/hw-vt-feedback-parity-gpu.mjs",
+    entry: "runHwVtFeedbackParityGpu",
+    requiredLimits: { maxStorageBuffersPerShaderStage: 16 },
+    requiredFeatures: ["texture-compression-bc"],
+    allowPrefixes: [
+      "engine/src/assets/web-cook/wasm/vendor/",
+      "engine/src/assets/codec/vendor/",
+      "engine/src/render/assets/",
+      ".local/extreme-web-asset/"
+    ],
+    timeoutMs: 180000,
+    description:
+      "V2-W1 hard gate: 1/8-resolution UAV-free HW VT Feedback prim!=0 multi-triangle page/mip precision, fold_hw_feedback used fallback protection, 0-micro-tri auto-skip, and 60-frame steady-state 0 evictions / 0 ImageTextureTranscoder."
+  }),
+  Object.freeze({
     name: "mit-gpu-bc-encoder",
     file: "engine/tests/oracle/mit-gpu-bc-encoder-gpu.mjs",
     entry: "runMitGpuBcEncoderOracle",

@@ -15,7 +15,7 @@ import {
 } from "../material/StandardMaterial.js";
 import { observeNativeMaterial } from "../material/NativeMaterialMutation.js";
 import { DrawSide, TransparencyMode } from "../material/enums.js";
-import { materialCoverageMode } from "../material/CanonicalMaterial.js";
+import { compileCanonicalMaterial, materialCoverageMode, type CanonicalTextureSample } from "../material/CanonicalMaterial.js";
 import { NATIVE_MATERIAL_HASHED_ALPHA_FLAG, NATIVE_MATERIAL_WIND_FLAG } from "./NativePublicationAbi.js";
 import {
   lowerNativeMaterial,
@@ -44,6 +44,20 @@ import {
   nativeMaterialCoverageProgram,
   type NativeMaterialBindings
 } from "./NativeMaterialBindings.js";
+import {
+  buildUberStandardSceneProfile,
+  createUberStandardCoverageBindings,
+  createUberStandardMaterialBindings,
+  hasPaddedResidentBcSample,
+  isUberStandardMaterial,
+  uberStandardCoverageRequiredBanks,
+  uberStandardMaterialTier,
+  uberStandardMaterialUvCount,
+  uberStandardRequiredBanks,
+  uberStandardUsesVirtualTextures,
+  type UberStandardSceneProfile,
+  type UberStandardTier
+} from "./UberStandardMaterialBindings.js";
 import { NativeMaterialProducts } from "./NativeMaterialProducts.js";
 import { giHitMaterialBindings } from "../render/gi/GiHitMaterial.js";
 import type { TextureBindingSet, TextureQueryLease } from "./TextureResidency.js";
@@ -1118,6 +1132,45 @@ export class GpuNativeMaterialScene {
       const mat = this.materialSources[sourceIndex]!.material;
       return mat.translucency_weight > 0.01 || mat.appearance_inputs.get("translucencyWeight") !== undefined;
     };
+    const uberCandidates = this.materialSources.map((source, sourceIndex) => {
+      const mp = this.materialProfiles[sourceIndex]!;
+      const set = bindingSets.find((s) => s.id === source.textureBindingSetId);
+      if (!set) throw new Error("Native material texture set is not resident");
+      const baseEligible = isUberStandardMaterial(source.material, mp, source.graph);
+      const samples: readonly CanonicalTextureSample[] = baseEligible
+        ? compileCanonicalMaterial(source.material).samples
+        : [];
+      const tier: UberStandardTier = baseEligible
+        ? uberStandardMaterialTier(source.material, foliageOpticsFor(sourceIndex))
+        : "fast";
+      // V2-W1 hardware break-even gate: multi-VT / high-bank Uber-PBR pays a +0.30~0.55 ms
+      // no-Bindless dynamic-switch & VGPR tax on Turing. Keep Uber-PBR strictly for lean
+      // resident-only materials; VT / high-bank materials use zero-branch specialized MRT
+      // until W4A MaterialDepth unified VisBuffer replaces both.
+      const usesVt =
+        baseEligible && uberStandardUsesVirtualTextures(samples, tier, this.texturePublications);
+      const eligible =
+        baseEligible && !usesVt && !hasPaddedResidentBcSample(samples, this.texturePublications);
+      return { eligible, samples, tier, masked: mp.masked, bindingSet: set, textureRefs: source.textureRefs };
+    });
+    const uberSceneProfile = buildUberStandardSceneProfile(
+      uberCandidates.filter((c) => c.eligible),
+      this.mipRanges,
+      this.texturePublications,
+      (descriptor) => this.graphics.samplers.obtain(descriptor)
+    );
+    const uberMaxCoreBanks = Math.max(
+      0,
+      uberSceneProfile.roleSegments.get("base")?.size ?? 0,
+      uberSceneProfile.roleSegments.get("normal")?.size ?? 0,
+      uberSceneProfile.roleSegments.get("orm")?.size ?? 0
+    );
+    const uberResidentProfileFast =
+      uberMaxCoreBanks <= 4 && uberSceneProfile.residentSamplers.length <= 3;
+    const uberVtTextureCount =
+      uberSceneProfile.vtTable && uberSceneProfile.vtAtlases.length > 0
+        ? 1 + uberSceneProfile.vtAtlases.length
+        : 0;
     const resolved = this.materialSources.map((source, sourceIndex) => {
       const set = bindingSets.find((set) => set.id === source.textureBindingSetId);
       if (!set) throw new Error("Native material texture set is not resident");
@@ -1148,38 +1201,97 @@ export class GpuNativeMaterialScene {
         bankCount: this.geometryBankCount
       });
       const providers = groups.reduce((sum, group) => sum + group.filter((entry) => entry.texture).length, 0);
+      const providerSamplers = groups.reduce((sum, group) => sum + group.filter((entry) => entry.sampler).length, 0);
       const productTextures = graph.productReads?.some((read) => read.field.constant === undefined) ? 1 : 0;
+      const requiredBanks = nativeMaterialRequiredBanks(
+        graph,
+        set,
+        source.textureRefs,
+        this.texturePublications
+      );
+      const maxSampled = Number(this.graphics.device.limits.maxSampledTexturesPerShaderStage);
+      const maxSamplers = Number(this.graphics.device.limits.maxSamplersPerShaderStage);
+      const candidate = uberCandidates[sourceIndex]!;
+      const usesVt =
+        candidate.eligible &&
+        uberVtTextureCount > 0 &&
+        uberStandardUsesVirtualTextures(candidate.samples, candidate.tier, this.texturePublications);
+      const vtTexForThis = usesVt ? uberVtTextureCount : 0;
+      const samplerCountForThis =
+        uberSceneProfile.residentSamplers.length +
+        (vtTexForThis > 0 ? (uberSceneProfile.vtHasNearest ? 2 : 1) : 0);
+      const uberLimit = Math.min(16, maxSampled - providers - vtTexForThis);
+      const coverageGraph = candidate.masked ? nativeMaterialCoverageProgram(source.graph) : undefined;
+      const baseSample = candidate.eligible ? candidate.samples.find((s) => s.role === "base") : undefined;
+      const readsBaseAlpha = Boolean(
+        coverageGraph &&
+          baseSample &&
+          coverageGraph.samples.some((s) => s.binding.texture === baseSample.texture && (s.readMask & 8) !== 0)
+      );
+      const uberBanks = candidate.eligible
+        ? uberStandardRequiredBanks(
+            candidate.samples,
+            candidate.tier,
+            candidate.masked,
+            set,
+            source.textureRefs,
+            this.texturePublications
+          )
+        : [];
+      const useUber =
+        candidate.eligible &&
+        uberResidentProfileFast &&
+        uberLimit >= uberBanks.length &&
+        providerSamplers + samplerCountForThis <= maxSamplers &&
+        (!candidate.masked || uberSceneProfile.coverageSamplers.length <= maxSamplers);
       return {
         set,
         graph,
-        limit: Math.min(
-          16,
-          this.graphics.device.limits.maxSampledTexturesPerShaderStage -
-            providers -
-            (this.materialProfiles[sourceIndex]!.transparent && this.physicalSun ? 2 : 0) -
-            (this.fog && this.materialProfiles[sourceIndex]!.transparent ? 2 : 0) -
-            productTextures -
-            nativeMaterialVirtualTextures(graph, this.texturePublications).length
-        )
+        coverageGraph,
+        readsBaseAlpha,
+        requiredBanks,
+        uberBanks,
+        useUber,
+        uberUsesVt: usesVt,
+        uberTier: candidate.tier,
+        uberSamples: candidate.samples,
+        limit: useUber
+          ? uberLimit
+          : Math.min(
+              16,
+              maxSampled -
+                providers -
+                (this.materialProfiles[sourceIndex]!.transparent && this.physicalSun ? 2 : 0) -
+                (this.fog && this.materialProfiles[sourceIndex]!.transparent ? 2 : 0) -
+                productTextures -
+                nativeMaterialVirtualTextures(graph, this.texturePublications).length
+            )
       };
     });
     const profiles = planNativeMaterialPhysicalBanks(
-      resolved.map((entry, index) => ({
-        banks: nativeMaterialRequiredBanks(
-          entry.graph,
-          entry.set,
-          this.materialSources[index]!.textureRefs,
-          this.texturePublications
-        ),
+      resolved.map((entry) => ({
+        banks: entry.useUber ? entry.uberBanks : entry.requiredBanks,
         limit: entry.limit
       }))
     );
     const coverageProfiles = planNativeMaterialPhysicalBanks(
       resolved.map((entry, index) => {
         const source = this.materialSources[index]!;
-        const graph = this.materialProfiles[index]!.masked
-          ? nativeMaterialCoverageProgram(source.graph)
-          : undefined;
+        if (entry.useUber) {
+          return {
+            banks: this.materialProfiles[index]!.masked
+              ? uberStandardCoverageRequiredBanks(
+                  entry.uberSamples,
+                  entry.readsBaseAlpha,
+                  entry.set,
+                  source.textureRefs,
+                  this.texturePublications
+                )
+              : [],
+            limit: Math.min(16, this.graphics.device.limits.maxSampledTexturesPerShaderStage)
+          };
+        }
+        const graph = entry.coverageGraph;
         return {
           banks: graph
             ? nativeMaterialRequiredBanks(graph, entry.set, source.textureRefs, this.texturePublications)
@@ -1199,16 +1311,23 @@ export class GpuNativeMaterialScene {
         sliceAt = performance.now();
       }
       const source = this.materialSources[sourceIndex]!;
-      const set = bindingSets.find((set) => set.id === source.textureBindingSetId);
-      if (set === undefined) {
-        throw new Error("Native material texture set is not resident");
-      }
+      const entry = resolved[sourceIndex]!;
+      const set = entry.set;
       const bound = this.obtainMaterialBindings(
         sourceIndex,
         source,
         set,
         profiles[sourceIndex],
-        coverageProfiles[sourceIndex]
+        coverageProfiles[sourceIndex],
+        entry.useUber
+          ? {
+              tier: entry.uberTier,
+              samples: entry.uberSamples,
+              readsBaseAlpha: entry.readsBaseAlpha,
+              usesVt: entry.uberUsesVt,
+              sceneProfile: uberSceneProfile
+            }
+          : undefined
       );
       const program = bound.program;
       const standard = standardAppearanceParameters(source.material);
@@ -1638,7 +1757,14 @@ export class GpuNativeMaterialScene {
     source: NativeSceneMaterialSource,
     set: TextureBindingSet,
     physicalProfile?: NativeMaterialPhysicalBankProfile,
-    coverageProfile?: NativeMaterialPhysicalBankProfile
+    coverageProfile?: NativeMaterialPhysicalBankProfile,
+    uber?: Readonly<{
+      tier: UberStandardTier;
+      samples: readonly CanonicalTextureSample[];
+      readsBaseAlpha: boolean;
+      usesVt: boolean;
+      sceneProfile: UberStandardSceneProfile;
+    }>
   ): NativeMaterialBindings {
     // Compiled graph/Product contents are immutable until Scene resync. The
     // mutable residency inputs below are compared by exact values and physical
@@ -1651,29 +1777,85 @@ export class GpuNativeMaterialScene {
       source.material.alpha_method === "hashed" ? source.material.alpha_hash_max_lod : undefined,
       this.materialProfiles[index]!.transparent,
       this.materialProfiles[index]!.unlit,
-      ...(source.graph.samples.length || this.products ? [set.id, set.generation] : []),
+      ...(source.graph.samples.length || this.products || uber ? [set.id, set.generation] : []),
       this.products,
       ...(source.graph.samples.length ? set.textureBanks : []),
       ...(physicalProfile?.banks.flatMap((bank) => [bank.segment, bank.view]) ?? []),
       "coverage-profile",
       ...(coverageProfile?.banks.flatMap((bank) => [bank.segment, bank.view]) ?? [])
     ];
-    for (const sample of source.graph.samples) {
-      const texture = sample.binding.texture;
-      const mipRange = this.mipRanges.get(texture);
-      const publication = this.texturePublications.get(texture);
+    if (uber) {
       identity.push(
-        source.textureRefs.get(texture),
-        mipRange?.[0],
-        mipRange?.[1],
-        publication?.slot,
-        publication?.generation,
-        publication?.currentRevision ?? publication?.revision,
-        publication?.currentMinimumMip,
-        publication?.virtual,
-        texture.image_source?.directory.width,
-        texture.image_source?.directory.height
+        "uber",
+        uber.tier,
+        uber.readsBaseAlpha,
+        uber.usesVt,
+        uberStandardMaterialUvCount(uber.samples, uber.tier),
+        source.material.wind_vertex_color_weights,
+        uber.sceneProfile.uvCount,
+        uber.sceneProfile.vtScreenPriority,
+        uber.sceneProfile.vtHasNearest,
+        uber.sceneProfile.hasPartialMip,
+        uber.sceneProfile.hasExactAlpha,
+        uber.sceneProfile.vtTable?.view,
+        ...uber.sceneProfile.vtAtlases.flatMap((a) => [a.format, a.view]),
+        ...uber.sceneProfile.residentSamplers.flatMap((s) => [s.key, s.sampler]),
+        ...uber.sceneProfile.coverageSamplers.flatMap((s) => [s.key, s.sampler]),
+        ...uber.sceneProfile.vtFeedbackRoles,
+        ...[...uber.sceneProfile.roleSegments.entries()].flatMap(([r, segs]) => [r, ...[...segs].sort((a, b) => a - b)]),
+        ...[...uber.sceneProfile.roleResidentSamplers.entries()].flatMap(([r, idx]) => [r, ...idx]),
+        ...[...uber.sceneProfile.roleVtAtlases.entries()].flatMap(([r, idx]) => [r, ...idx]),
+        ...[...uber.sceneProfile.exactAlphaSegments].sort((a, b) => a - b),
+        ...uber.sceneProfile.exactAlphaSamplers
       );
+      for (const sample of uber.samples) {
+        const texture = sample.texture;
+        const mipRange = this.mipRanges.get(texture);
+        const publication = this.texturePublications.get(texture);
+        identity.push(
+          sample.role,
+          sample.uvSet,
+          sample.offset[0],
+          sample.offset[1],
+          sample.scale[0],
+          sample.scale[1],
+          sample.rotation,
+          texture.wrapS,
+          texture.wrapT,
+          texture.minFilter,
+          texture.magFilter,
+          source.textureRefs.get(texture),
+          mipRange?.[0],
+          mipRange?.[1],
+          publication?.slot,
+          publication?.generation,
+          publication?.currentRevision ?? publication?.revision,
+          publication?.currentMinimumMip,
+          publication?.virtual,
+          publication?.coverage?.segment,
+          publication?.coverage?.layer,
+          texture.image_source?.directory.width,
+          texture.image_source?.directory.height
+        );
+      }
+    } else {
+      for (const sample of source.graph.samples) {
+        const texture = sample.binding.texture;
+        const mipRange = this.mipRanges.get(texture);
+        const publication = this.texturePublications.get(texture);
+        identity.push(
+          source.textureRefs.get(texture),
+          mipRange?.[0],
+          mipRange?.[1],
+          publication?.slot,
+          publication?.generation,
+          publication?.currentRevision ?? publication?.revision,
+          publication?.currentMinimumMip,
+          publication?.virtual,
+          texture.image_source?.directory.width,
+          texture.image_source?.directory.height
+        );
+      }
     }
     const previous = this.materialBindings[index];
     if (
@@ -1685,31 +1867,64 @@ export class GpuNativeMaterialScene {
       return previous.bindings;
     }
     this.bindingBuilds++;
-    const bindingSource = {
-      graph: source.graph,
-      program: lowerNativeMaterial(source.graph),
-      bindingSet: set,
-      textureRoutingRefs: source.textureRefs,
-      textureMipRanges: this.mipRanges,
-      texturePublications: this.texturePublications,
-      alphaMaxLod: source.material.alpha_method === "hashed" ? source.material.alpha_hash_max_lod : undefined,
-      ...(this.products ? { packedProducts: this.products } : {}),
-      obtainSampler: (descriptor: GPUSamplerDescriptor) => this.graphics.samplers.obtain(descriptor)
-    };
-    const shadingGraph = nativeSurfaceMaterialGraph(
-      source.graph,
-      this.materialProfiles[index]!.unlit,
-      this.materialProfiles[index]!.transparent
-    );
-    const bound = createNativeMaterialBindings({
-      ...bindingSource,
-      graph: shadingGraph,
-      program: lowerNativeMaterial(shadingGraph),
-      physicalProfile
-    });
-    const coverage = mask
-      ? createNativeCoverageBindings({ ...bindingSource, physicalProfile: coverageProfile })
-      : undefined;
+    let bound: NativeMaterialBindings;
+    let coverage: NativeMaterialBindings | undefined;
+    if (uber && physicalProfile) {
+      bound = createUberStandardMaterialBindings({
+        material: source.material,
+        samples: uber.samples,
+        tier: uber.tier,
+        masked: mask,
+        usesVt: uber.usesVt,
+        bindingSet: set,
+        physicalProfile,
+        sceneProfile: uber.sceneProfile,
+        textureRoutingRefs: source.textureRefs,
+        textureMipRanges: this.mipRanges,
+        texturePublications: this.texturePublications,
+        obtainSampler: (descriptor: GPUSamplerDescriptor) => this.graphics.samplers.obtain(descriptor)
+      });
+      if (mask && coverageProfile) {
+        coverage = createUberStandardCoverageBindings({
+          material: source.material,
+          samples: uber.samples,
+          readsBaseAlpha: uber.readsBaseAlpha,
+          bindingSet: set,
+          physicalProfile: coverageProfile,
+          sceneProfile: uber.sceneProfile,
+          textureRoutingRefs: source.textureRefs,
+          textureMipRanges: this.mipRanges,
+          texturePublications: this.texturePublications,
+          obtainSampler: (descriptor: GPUSamplerDescriptor) => this.graphics.samplers.obtain(descriptor)
+        });
+      }
+    } else {
+      const bindingSource = {
+        graph: source.graph,
+        program: lowerNativeMaterial(source.graph),
+        bindingSet: set,
+        textureRoutingRefs: source.textureRefs,
+        textureMipRanges: this.mipRanges,
+        texturePublications: this.texturePublications,
+        alphaMaxLod: source.material.alpha_method === "hashed" ? source.material.alpha_hash_max_lod : undefined,
+        ...(this.products ? { packedProducts: this.products } : {}),
+        obtainSampler: (descriptor: GPUSamplerDescriptor) => this.graphics.samplers.obtain(descriptor)
+      };
+      const shadingGraph = nativeSurfaceMaterialGraph(
+        source.graph,
+        this.materialProfiles[index]!.unlit,
+        this.materialProfiles[index]!.transparent
+      );
+      bound = createNativeMaterialBindings({
+        ...bindingSource,
+        graph: shadingGraph,
+        program: lowerNativeMaterial(shadingGraph),
+        physicalProfile
+      });
+      coverage = mask
+        ? createNativeCoverageBindings({ ...bindingSource, physicalProfile: coverageProfile })
+        : undefined;
+    }
     const bindings = Object.freeze({
       ...bound,
       ...(coverage

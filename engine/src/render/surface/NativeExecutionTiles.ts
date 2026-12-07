@@ -18,7 +18,6 @@ export interface NativeExecutionTileFrame {
   readonly generation: number;
   readonly generationSource?: GPUBuffer;
   readonly microDispatch?: NativeMicroDispatchArgs;
-  readonly mrtVtPhase?: number;
 }
 
 interface TileAllocation {
@@ -166,7 +165,7 @@ export class NativeExecutionTiles {
             allocation.bins.releaseBindings(allocation.bindingsCache.shift()!.bindings);
           }
         }
-        allocation.bins.updateGeneration(bindings, frame.generation, frame.mrtVtPhase ?? 0xffffffff);
+        allocation.bins.updateGeneration(bindings, frame.generation);
       }
       allocation.references++;
       this.pending = { allocation, bindings, frame };

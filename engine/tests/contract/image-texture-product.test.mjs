@@ -352,3 +352,76 @@ test("provided XY and XYZ/moment inputs are never renormalized by the cooker", a
     [140, 145, 160, 255]
   ]);
 });
+test("virtual plane prefers encodeBcPlane when available and produces valid schema6 bc-page directory", async () => {
+  const inputs = [];
+  for (let size = 256; size >= 1; size /= 2) {
+    const rgba = new Uint8Array(size * size * 4);
+    for (let i = 0; i < rgba.length; i += 4) {
+      rgba[i] = (i * 3) & 255;
+      rgba[i + 1] = (i * 7) & 255;
+      rgba[i + 2] = (i * 11) & 255;
+      rgba[i + 3] = 255;
+    }
+    inputs.push({ width: size, height: size, rgba });
+  }
+  let avifCalls = 0;
+  let bcSpec = null;
+  const result = await cookImageTexture(
+    {
+      semantic: "color-rgb",
+      quality: "high",
+      mode: "virtual",
+      mips: "provided",
+      toolHash: hash,
+      addressU: "repeat",
+      addressV: "repeat",
+      inputs
+    },
+    {
+      async encodeAvif() {
+        avifCalls++;
+        return new Uint8Array([1]);
+      },
+      async encodeBcPlane(spec) {
+        bcSpec = spec;
+        const out = [];
+        for (let m = 0; m < spec.tailFirst; m++) {
+          const mw = spec.inputs[m].width;
+          const mh = spec.inputs[m].height;
+          for (let y = 0; y < mh; y += 128) {
+            for (let x = 0; x < mw; x += 128) {
+              out.push({
+                mip: m,
+                x,
+                y,
+                codec: "zstd",
+                bytes: 4096,
+                decodedBytes: 20736,
+                sha256: hash
+              });
+            }
+          }
+        }
+        out.push({
+          mip: spec.tailFirst,
+          x: 0,
+          y: 0,
+          codec: "raw",
+          bytes: 20736,
+          decodedBytes: 20736,
+          sha256: hash
+        });
+        return out;
+      },
+      async put(id) {
+        return `${id}.blob`;
+      }
+    }
+  );
+  assert.equal(avifCalls, 0, "bc-page path must bypass AVIF encoding");
+  assert.ok(bcSpec && bcSpec.target === "bc7-rgb" && bcSpec.perceptual === true);
+  validateImageTextureDirectory(result.directory);
+  assert.equal(result.directory.items.length, 6, "256x256: 4 mip0 + 1 mip1 + 1 tail = 6 bc-page items");
+  assert.ok(result.directory.items.every((it) => it.kind === "bc-page" && it.width === 144 && it.height === 144));
+  assert.deepEqual(readImageTextureDirectory(writeImageTextureDirectory(result.directory)), result.directory);
+});

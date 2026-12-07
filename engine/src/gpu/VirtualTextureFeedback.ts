@@ -10,8 +10,19 @@ import {
   VT_IMPORTANT,
   VT_PAGE_MASK,
 } from "./VirtualTextureAbi.js";
-import { VIRTUAL_TEXTURE_FINALIZE_WGSL } from "../shaders/virtual_texture.js";
+import {
+  VIRTUAL_TEXTURE_FINALIZE_WGSL,
+  VIRTUAL_TEXTURE_HW_FEEDBACK_FOLD_WGSL,
+} from "../shaders/virtual_texture.js";
+import { GpuBindGroupCache } from "./GpuBindGroupResourceCache.js";
 import type { ResourceAccounting, ResourceHandle } from "./ResourceAccounting.js";
+
+export interface VirtualTextureHwFeedbackInput {
+  readonly idsView: GPUTextureView;
+  readonly tableView: GPUTextureView;
+  readonly width: number;
+  readonly height: number;
+}
 
 interface Slot<T> {
   readonly gpu: GPUBuffer;
@@ -43,7 +54,10 @@ export class VirtualTextureFeedback<T> {
   readonly layout: ReturnType<typeof virtualTextureFeedbackLayout>;
   private readonly slots: Slot<T>[] = [];
   private readonly bindLayout: GPUBindGroupLayout;
+  private readonly hwFoldLayout: GPUBindGroupLayout;
+  private readonly hwFoldGroups = new GpuBindGroupCache();
   private foldTiles: GPUComputePipeline | null = null;
+  private foldHwFeedback: GPUComputePipeline | null = null;
   private prepare!: GPUComputePipeline;
   private finalize!: GPUComputePipeline;
   private stopped = false;
@@ -75,6 +89,14 @@ export class VirtualTextureFeedback<T> {
     this.bindLayout = device.createBindGroupLayout({
       label: "VT/feedback finalize layout",
       entries: [{ binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }],
+    });
+    this.hwFoldLayout = device.createBindGroupLayout({
+      label: "VT/feedback HW fold layout",
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint", viewDimension: "2d" } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint", viewDimension: "2d-array" } },
+      ],
     });
     this.disabled = device.createBuffer({
       label: "VT/disabled feedback",
@@ -146,9 +168,17 @@ export class VirtualTextureFeedback<T> {
       label: "VT/feedback finalize",
       code: VIRTUAL_TEXTURE_FINALIZE_WGSL,
     });
+    const hwFoldModule = device.createShaderModule({
+      label: "VT/feedback HW fold",
+      code: VIRTUAL_TEXTURE_HW_FEEDBACK_FOLD_WGSL,
+    });
     const layout = device.createPipelineLayout({
       label: "VT/feedback pipeline layout",
       bindGroupLayouts: [this.bindLayout],
+    });
+    const hwFoldPipelineLayout = device.createPipelineLayout({
+      label: "VT/feedback HW fold pipeline layout",
+      bindGroupLayouts: [this.hwFoldLayout],
     });
     this.ready = Promise.all([
       tileSlab
@@ -160,6 +190,13 @@ export class VirtualTextureFeedback<T> {
             }),
           )
         : Promise.resolve(null),
+      PipelineCompilationQueue.forDevice(device).run(() =>
+        device.createComputePipelineAsync({
+          label: "VT/feedback fold HW ids",
+          layout: hwFoldPipelineLayout,
+          compute: { module: hwFoldModule, entryPoint: "fold_hw_feedback" },
+        }),
+      ),
       PipelineCompilationQueue.forDevice(device).run(() =>
         device.createComputePipelineAsync({
           label: "VT/feedback arguments",
@@ -180,8 +217,15 @@ export class VirtualTextureFeedback<T> {
           throw new Error(errors.map((message) => message.message).join("\n"));
         }
       }),
-    ]).then(([foldTiles, prepare, finalize]) => {
+      hwFoldModule.getCompilationInfo().then((info) => {
+        const errors = info.messages.filter((message) => message.type === "error");
+        if (errors.length) {
+          throw new Error(errors.map((message) => message.message).join("\n"));
+        }
+      }),
+    ]).then(([foldTiles, foldHwFeedback, prepare, finalize]) => {
       this.foldTiles = foldTiles;
+      this.foldHwFeedback = foldHwFeedback;
       this.prepare = prepare;
       this.finalize = finalize;
     });
@@ -194,6 +238,7 @@ export class VirtualTextureFeedback<T> {
       !this.stopped &&
       this.prepare !== undefined &&
       this.finalize !== undefined &&
+      this.foldHwFeedback !== null &&
       (!this.tileSlab || this.foldTiles !== null)
     );
   }
@@ -274,7 +319,7 @@ export class VirtualTextureFeedback<T> {
     return slot.gpu;
   }
 
-  end(command: GPUCommandContext): void {
+  end(command: GPUCommandContext, hwFeedback?: VirtualTextureHwFeedbackInput): void {
     const slot = this.active;
     if (!slot) {
       return;
@@ -282,6 +327,20 @@ export class VirtualTextureFeedback<T> {
     const argumentsPass = beginNativeComputePass(command.gpu_encoder, 112, {
       label: "VT/feedback actual count",
     });
+    if (hwFeedback && this.foldHwFeedback && hwFeedback.width > 0 && hwFeedback.height > 0) {
+      const hwGroup = this.hwFoldGroups.create(this.device, {
+        label: "VT/feedback HW fold group",
+        layout: this.hwFoldLayout,
+        entries: [
+          { binding: 0, resource: { buffer: slot.gpu } },
+          { binding: 1, resource: hwFeedback.idsView },
+          { binding: 2, resource: hwFeedback.tableView },
+        ],
+      });
+      argumentsPass.setPipeline(this.foldHwFeedback);
+      argumentsPass.setBindGroup(0, hwGroup);
+      argumentsPass.dispatchWorkgroups(Math.ceil(hwFeedback.width / 8), Math.ceil(hwFeedback.height / 8), 1);
+    }
     if (this.tileSlab && this.foldTiles && this.layout.tileWords > 0) {
       argumentsPass.setPipeline(this.foldTiles);
       argumentsPass.setBindGroup(0, slot.group);

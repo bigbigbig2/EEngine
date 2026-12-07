@@ -14,6 +14,7 @@ import {
 import {
   nativePacketMrtShader,
   nativePacketVisibilityShader,
+  nativePacketVtFeedbackShader,
   nativeWindVelocityShader,
   type NativePacketVisibilityShader
 } from "../shaders/native/native_packet_visibility.js";
@@ -120,6 +121,33 @@ export function nativePacketMrtPipelineDescriptor(
   };
 }
 
+export function nativePacketVtFeedbackPipelineDescriptor(
+  shader: NativePacketVisibilityShader,
+  cullMode: GPUCullMode,
+  masked = false
+) {
+  const module = { code: shader.source };
+  return {
+    layout: packetPipelineLayout(shader),
+    vertex: { module, entryPoint: shader.vertexEntryPoint },
+    fragment: {
+      module,
+      entryPoint: shader.fragmentEntryPoint,
+      targets: [{ format: "rgba32uint" as GPUTextureFormat }]
+    },
+    primitive: {
+      topology: "triangle-list" as GPUPrimitiveTopology,
+      cullMode,
+      frontFace: "ccw" as GPUFrontFace
+    },
+    depthStencil: {
+      format: "depth32float" as GPUTextureFormat,
+      depthWriteEnabled: !masked,
+      depthCompare: "greater" as GPUCompareFunction
+    }
+  };
+}
+
 export function nativeWindVelocityPipelineDescriptor(
   shader: NativePacketVisibilityShader,
   cullMode: GPUCullMode
@@ -169,6 +197,8 @@ export async function prepareNativePacketPipelines(
       windMrtSides |= mrtClass.sides;
     }
     const mrtShader = nativePacketMrtShader(mrtClass, banks, mrtRasterCaps);
+    const hasVtFeedback = (mrtClass.program.vtFeedbackSlots?.length ?? 0) > 0;
+    const vtFbShader = hasVtFeedback ? nativePacketVtFeedbackShader(mrtClass, banks, mrtRasterCaps) : undefined;
     for (const side of [0, 1] as const) {
       if ((mrtClass.sides & (1 << side)) === 0) continue;
       jobs.push(
@@ -176,6 +206,13 @@ export async function prepareNativePacketPipelines(
           nativePacketMrtPipelineDescriptor(mrtShader, side ? "none" : "back", mrtClass.tier)
         )
       );
+      if (vtFbShader) {
+        jobs.push(
+          graphics.render_pipelines.prepare(
+            nativePacketVtFeedbackPipelineDescriptor(vtFbShader, side ? "none" : "back", mrtClass.masked)
+          )
+        );
+      }
     }
   }
   for (let rasterIndex = 0; rasterIndex < publication.rasterClasses.length; rasterIndex++) {

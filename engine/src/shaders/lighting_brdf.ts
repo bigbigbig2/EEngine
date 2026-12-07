@@ -110,6 +110,14 @@ fn prepare_direct_physical_sphere(
   let spec_alpha = select(base_alpha, clamp(base_alpha + 0.5 * radius_clamped, 0.002, 1.0), radius_clamped > 0.0);
   let alpha_ratio = select(1.0, base_alpha / spec_alpha, radius_clamped > 0.0);
   let spec_norm = alpha_ratio * alpha_ratio;
+  let ms_p = clamp(material.roughness, 0.04, 1.0);
+  let ms_p2 = ms_p * ms_p;
+  let ms_e = clamp(
+    1.0 - ms_p2 * (0.39976 + 0.24150 * no_v + 0.09411 * ms_p + 1.26988 * no_v * ms_p - 0.82848 * no_v * no_v - 0.46991 * ms_p2),
+    0.28,
+    1.0
+  );
+  let ms_comp = vec3f(1.0) + material.specularF0 * (1.0 / ms_e - 1.0);
   let specular = BRDF_GGX(
     no_l,
     no_v,
@@ -118,7 +126,7 @@ fn prepare_direct_physical_sphere(
     material.specularF0,
     material.specularF90,
     spec_alpha
-  ) * material.energyCompensation * spec_norm;
+  ) * material.energyCompensation * ms_comp * spec_norm;
   // Filament Standard profile uses Lambert for the direct diffuse lobe.
   let diffuse = material.diffuse;
   let translucency = material.translucency * material.translucencyWeight;

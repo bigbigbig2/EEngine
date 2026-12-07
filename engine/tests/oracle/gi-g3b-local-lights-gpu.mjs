@@ -37,22 +37,45 @@ function matte(albedo) {
   return mat;
 }
 
-async function readProbeAvgLuminance(device, renderer, scene) {
+async function readProbeAvgLuminance(device, renderer, scene, canvas) {
   const state = renderer.globalIlluminationEvidence(scene);
-  // Read back NativeSurface HDR or probe SH0 via Renderer's GI screen probes if exposed,
-  // otherwise use offscreen canvas / HDR texture readback from default view.
+  let tex = null;
+  let isRgba8 = false;
   const view = renderer.defaultView;
   const hdrTex = view?.nativeSurfaceState?.hdr ?? view?.hdrTexture ?? null;
-  if (!hdrTex) {
+  if (hdrTex) {
+    tex = hdrTex;
+  } else if (canvas) {
+    const bmp = await createImageBitmap(canvas);
+    const tmp = new OffscreenCanvas(bmp.width, bmp.height);
+    const ctx2d = tmp.getContext("2d");
+    ctx2d.drawImage(bmp, 0, 0);
+    bmp.close();
+    const img = ctx2d.getImageData(
+      Math.floor(WIDTH * 0.35),
+      Math.floor(HEIGHT * 0.35),
+      Math.floor(WIDTH * 0.3),
+      Math.floor(HEIGHT * 0.3),
+    ).data;
+    let sum = 0;
+    let count = 0;
+    for (let i = 0; i < img.length; i += 4) {
+      sum += (0.2126 * img[i] + 0.7152 * img[i + 1] + 0.0722 * img[i + 2]) / 255;
+      count++;
+    }
+    return { lum: count > 0 ? sum / count : 0, state };
+  }
+  if (!tex) {
     return { lum: null, state };
   }
-  const bytesPerRow = Math.ceil((hdrTex.width * 8) / 256) * 256;
+  void isRgba8;
+  const bytesPerRow = Math.ceil((tex.width * 8) / 256) * 256;
   const buf = device.createBuffer({
-    size: bytesPerRow * hdrTex.height,
+    size: bytesPerRow * tex.height,
     usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
   });
   const enc = device.createCommandEncoder();
-  enc.copyTextureToBuffer({ texture: hdrTex }, { buffer: buf, bytesPerRow }, [hdrTex.width, hdrTex.height]);
+  enc.copyTextureToBuffer({ texture: tex }, { buffer: buf, bytesPerRow }, [tex.width, tex.height]);
   device.queue.submit([enc.finish()]);
   await buf.mapAsync(GPUMapMode.READ);
   const raw = new Uint16Array(buf.getMappedRange().slice(0));
@@ -63,10 +86,10 @@ async function readProbeAvgLuminance(device, renderer, scene) {
   const rowU16 = bytesPerRow / 2;
   let sum = 0;
   let count = 0;
-  const x0 = Math.floor(hdrTex.width * 0.35);
-  const x1 = Math.floor(hdrTex.width * 0.65);
-  const y0 = Math.floor(hdrTex.height * 0.35);
-  const y1 = Math.floor(hdrTex.height * 0.65);
+  const x0 = Math.floor(tex.width * 0.35);
+  const x1 = Math.floor(tex.width * 0.65);
+  const y0 = Math.floor(tex.height * 0.35);
+  const y1 = Math.floor(tex.height * 0.65);
   for (let y = y0; y < y1; y += 2) {
     for (let x = x0; x < x1; x += 2) {
       const i = y * rowU16 + x * 4;
@@ -159,7 +182,7 @@ export async function runGiG3bLocalLightsGpu() {
     for (let i = 0; i < 90; i++) await stepFrame();
     await device.queue.onSubmittedWorkDone();
 
-    const onSample = await readProbeAvgLuminance(device, renderer, scene);
+    const onSample = await readProbeAvgLuminance(device, renderer, scene, canvas);
     const rebuilds0 = onSample.state.lightGrid?.rebuilds ?? 0;
     const clears0 = onSample.state.changeCounters.clears;
 
@@ -170,12 +193,30 @@ export async function runGiG3bLocalLightsGpu() {
     await device.queue.onSubmittedWorkDone();
     const afterMove = renderer.globalIlluminationEvidence(scene);
 
+    // V2-W1: Verify 200 m world-origin drift still populates GiLightGrid (3.5 m coarse span parity!)
+    const DRIFT_X = 200.0;
+    const farFloor = boxMesh(geometry, warmBounce, [DRIFT_X - 4, -0.2, -4], [DRIFT_X + 4, 0, 4]);
+    const farWall = boxMesh(geometry, grey, [DRIFT_X - 2.2, 0, -4], [DRIFT_X - 2.0, 2.8, 4]);
+    scene.add(farFloor);
+    scene.add(farWall);
+    point.position.set(DRIFT_X + 1.0, 1.4, 0.0);
+    point.notifyChanged();
+    camera.position.set(DRIFT_X + 0.6, 1.35, 0.0);
+    camera.lookAt({ x: DRIFT_X - 2.0, y: 1.2, z: 0.0 });
+    camera.update();
+    await renderer.prepare(scene);
+    for (let i = 0; i < 45; i++) await stepFrame();
+    await device.queue.onSubmittedWorkDone();
+    const farSample = await readProbeAvgLuminance(device, renderer, scene, canvas);
+
     const checks = {
       lightGridPopulated: (onSample.state.lightGrid?.lightCount ?? 0) >= 1,
       zeroPageOverflows: (onSample.state.lightGrid?.pageOverflows ?? -1) === 0,
       lightGridRebuiltOnMove: (afterMove.lightGrid?.rebuilds ?? 0) > rebuilds0,
       zeroFullClearsOnLightMove: afterMove.changeCounters.clears === clears0,
-      worldReady: afterMove.worldReady === true,
+      farDrift200mLightGridPopulated: (farSample.state.lightGrid?.lightCount ?? 0) >= 1,
+      farDrift200mLumNonZero: farSample.lum > 0.001,
+      worldReady: afterMove.worldReady === true && farSample.state.worldReady === true,
       zeroGpuErrors: errors.length === 0,
     };
 
@@ -185,8 +226,10 @@ export async function runGiG3bLocalLightsGpu() {
       checks,
       metrics: {
         hdrLumOn: onSample.lum,
+        farDrift200mLum: farSample.lum,
         lightGridBefore: onSample.state.lightGrid,
         lightGridAfter: afterMove.lightGrid,
+        lightGridFar200m: farSample.state.lightGrid,
         clears0,
         clearsAfter: afterMove.changeCounters.clears,
         errors,

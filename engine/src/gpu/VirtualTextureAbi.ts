@@ -41,17 +41,23 @@ export interface VirtualTextureSettings {
   /** Resident VRAM cap for promoted <=1K virtual textures (default 256 MiB). */
   readonly smallPromotionBudgetBytes: number;
 }
-export function virtualTextureSettings(input: Partial<VirtualTextureSettings> = {}): VirtualTextureSettings {
+export function virtualTextureSettings(
+  input: Partial<VirtualTextureSettings> = {},
+  limits?: Partial<Pick<GPUSupportedLimits, "maxStorageBufferBindingSize">>,
+): VirtualTextureSettings {
+  const desktopProfile =
+    limits === undefined ||
+    Number(limits.maxStorageBufferBindingSize ?? 512 * 1024 ** 2) >= 512 * 1024 ** 2;
   const result = {
-    colorBytes: 128 * 1024 ** 2,
-    linearBytes: 96 * 1024 ** 2,
-    scalarBytes: 32 * 1024 ** 2,
+    colorBytes: 112 * 1024 ** 2,
+    linearBytes: 112 * 1024 ** 2,
+    scalarBytes: 16 * 1024 ** 2,
     metadataBytes: 32 * 1024 ** 2,
-    uploadBytes: 4 * 1024 ** 2,
-    copies: 128,
+    uploadBytes: (desktopProfile ? 16 : 4) * 1024 ** 2,
+    copies: desktopProfile ? 256 : 128,
     prefetch: false,
     screenPriority: false,
-    promoteSmallVirtualTextures: false,
+    promoteSmallVirtualTextures: desktopProfile,
     smallPromotionBudgetBytes: 256 * 1024 ** 2,
     ...input,
   };
@@ -71,13 +77,13 @@ export function virtualTextureSettings(input: Partial<VirtualTextureSettings> = 
     }
   }
   if (
-    result.colorBytes + result.linearBytes + result.scalarBytes > 256 * 1024 ** 2 ||
+    result.colorBytes + result.linearBytes + result.scalarBytes > 1024 * 1024 ** 2 ||
     result.metadataBytes > 32 * 1024 ** 2 ||
-    result.uploadBytes > 4 * 1024 ** 2 ||
-    result.copies > 128 ||
+    result.uploadBytes > 32 * 1024 ** 2 ||
+    result.copies > 512 ||
     result.smallPromotionBudgetBytes > 512 * 1024 ** 2
   ) {
-    throw new RangeError("VT settings exceed the admitted v1 working set");
+    throw new RangeError("VT settings exceed the admitted v2 working set");
   }
   return Object.freeze(result);
 }

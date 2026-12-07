@@ -1189,9 +1189,7 @@ ${OPAQUE_DEFERRED_PACK_WGSL}
   }
   let base_radiance = select(vec3f(0.0), max(material.emissive, vec3f(0.0)), shading_view.lighting_mode == 0u || shading_view.lighting_mode == 8u);
   let receives_shadow = (resolved.flags & ${GPU_INSTANCE_FLAGS.ReceivesShadow}u) != 0u;
-  if (!is_mrt_vt_probe) {
-    deferred_surface_write(pixel, material, mapped_normal, normal, base_radiance, canopy_atten, deferred_seed_meta, receives_shadow);
-  }
+  deferred_surface_write(pixel, material, mapped_normal, normal, base_radiance, canopy_atten, deferred_seed_meta, receives_shadow);
 `;
     return { lighting: deferredLighting, material: deferredMaterial };
   }
@@ -1294,7 +1292,7 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
       : ""
   }
   let irradiance = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, diffuse_direction, 0u);
-  ${gi ? "let gi_probe = native_gi_sample(pixel, view_depth, geometry_normal);\n  let gi = vec4f(select(vec3f(0.0), native_gi_eval_sh_l1(gi_probe, normal), gi_probe.valid > 0.0), gi_probe.valid);\n  let gi_visibility = gi_probe.visibility;\n  let gi_sky = gi_visibility.r;\n  // Smoothly hand off distant outdoor surfaces beyond the coarse World SDF clipmap (~30.8 m)\n  // back to unobstructed Sky IBL x XeGTAO, while keeping <= 26 m indoor rooms 100% protected\n  // by NATIVE_GI_UNRESOLVED_SKY (0.002) with zero corridor sky leakage.\n  let gi_far_fade = smoothstep(26.0, 31.0, view_depth);" : ""}
+  ${gi ? "let gi_probe = native_gi_sample(pixel, view_depth, geometry_normal);\n  let gi = vec4f(select(vec3f(0.0), native_gi_eval_sh_l1(gi_probe, normal), gi_probe.valid > 0.0), gi_probe.valid);\n  let gi_visibility = gi_probe.visibility;\n  let gi_sky = gi_visibility.r;\n  // Smoothly hand off distant outdoor surfaces beyond the coarse World SDF clipmap (~40.25 m)\n  // back to unobstructed Sky IBL x AO, while keeping <= 34 m indoor rooms 100% protected.\n  let gi_far_fade = smoothstep(34.0, 40.0, view_depth);" : ""}
   let reflection = reflect(-direction, normal);
   let environment_radiance = sample_native_environment_atlas(environment_specular, environment_sampler, reflection, material.roughness);
   let radiance = ${gi ? "mix(native_gi_specular(environment_radiance, gi_probe, reflection, saturate(dot(normal, direction)), material.roughness), environment_radiance, gi_far_fade)" : "environment_radiance"};
@@ -1347,7 +1345,7 @@ fn native_environment(material: StandardMaterial, normal: vec3f, geometry_normal
     diffuse += material.translucency * material.translucencyWeight *
       (back_irradiance + view_dependent) * sss_attenuation * occlusion.material_visibility;
   }
-  let specular = radiance * environment_dfg_single_scatter(dfg, material.specularF0) * base_specular_ao;
+  let specular = radiance * environment_dfg_multi_scatter(dfg, material.specularF0) * base_specular_ao;
   ${
     gi && profile.diagnostic
       ? "native_gi_debug(irradiance * RECIPROCAL_PI * diffuse_ao, gi, gi_visibility, occlusion.material_visibility * gi_contact, pixel, saturate(dot(normal, direction)), gi_far_fade);"
@@ -1963,14 +1961,7 @@ ${pixelSelection}
   workgroupBarrier();
   if (!lane_active) { return; }
   let effective_key = select(lane_key, wg_representative_key, tile_broadcast);
-  let is_mrt_vt_probe = view_geometry_key_is_mrt(effective_key);
-  ${
-    deferred && program.virtualTextures
-      ? !profile.compact
-        ? `if (is_mrt_vt_probe && settings.dimensions.x * settings.dimensions.y > 16384u && (((pixel.x >> 3u) + (pixel.y >> 3u) * 5u + settings.dimensions.z) & 31u) != 0u) { return; }`
-        : ""
-      : "if (is_mrt_vt_probe) { return; }"
-  }
+  if (view_geometry_key_is_mrt(effective_key)) { return; }
   let cache_hit = cache_slot == 0u;
   var work = winner.work;
   var entry = winner.entry;
@@ -2046,7 +2037,7 @@ ${
 }
 ${
   program.virtualTextures
-    ? `  native_vt_pixel = pixel;\n  ${fastSurfaceVt ? "native_vt_feedback_active = select(((pixel.x ^ settings.dimensions.z) & 7u) == 0u && ((pixel.y ^ (settings.dimensions.z >> 3u)) & 7u) == 0u, ((pixel.x ^ pixel.y ^ settings.dimensions.z) & 1u) == 0u, is_mrt_vt_probe);\n  native_vt_miss_active = select(((pixel.x ^ settings.dimensions.z) & 1u) == 0u && ((pixel.y ^ (settings.dimensions.z >> 1u)) & 1u) == 0u, true, is_mrt_vt_probe);" : "native_vt_feedback_active = ((pixel.x ^ settings.dimensions.z) & 1u) == 0u && ((pixel.y ^ (settings.dimensions.z >> 1u)) & 1u) == 0u;\n  native_vt_miss_active = native_vt_feedback_active;"}
+    ? `  native_vt_pixel = pixel;\n  ${fastSurfaceVt ? "native_vt_feedback_active = ((pixel.x ^ settings.dimensions.z) & 7u) == 0u && ((pixel.y ^ (settings.dimensions.z >> 3u)) & 7u) == 0u;\n  native_vt_miss_active = ((pixel.x ^ settings.dimensions.z) & 1u) == 0u && ((pixel.y ^ (settings.dimensions.z >> 1u)) & 1u) == 0u;" : "native_vt_feedback_active = ((pixel.x ^ settings.dimensions.z) & 1u) == 0u && ((pixel.y ^ (settings.dimensions.z >> 1u)) & 1u) == 0u;\n  native_vt_miss_active = native_vt_feedback_active;"}
   ${program.virtualTextureScreenPriority ? "native_vt_important = all(abs(vec2f(pixel) + vec2f(0.5) - vec2f(settings.dimensions.xy) * 0.5) < vec2f(settings.dimensions.xy) * 0.25);" : ""}\n`
     : ""
 }
