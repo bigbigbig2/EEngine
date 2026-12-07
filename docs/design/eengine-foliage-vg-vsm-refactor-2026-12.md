@@ -12,7 +12,7 @@ verifies:
     - engine/src/render/vsm/VsmAtlasRasterPass.ts
     - engine/src/render/vsm/VsmGeometryRaster.ts
     - engine/src/render/ViewGeometryExecution.ts
-    - engine/src/shaders/view_geometry_packet.ts
+    - engine/src/shaders/view_geometry_route.ts
     - engine/src/gpu/ViewGeometryAbi.ts
     - engine/src/gpu/GeometryProductResidencyProfile.ts
     - engine/src/render/pipeline/RendererCore.ts

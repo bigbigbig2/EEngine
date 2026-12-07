@@ -4,8 +4,11 @@ state: current
 verifies:
   files:
     - engine/src/render/ViewGeometryExecution.ts
+    - engine/src/shaders/view_geometry_cull.ts
     - engine/src/shaders/view_geometry_selection.ts
-    - engine/src/shaders/view_geometry_packet.ts
+    - engine/src/shaders/view_geometry_route.ts
+    - engine/src/shaders/view_geometry_sw_raster.ts
+    - engine/src/shaders/subgroup_primitives.ts
     - engine/src/shaders/native/native_packet_visibility.ts
     - engine/src/geometry/GeometryHierarchy.ts
     - engine/src/gpu/GpuVisibilityKeyAbi.ts
@@ -15,17 +18,17 @@ verifies:
 
 当前生产 Owner 与职责以 [Visibility 领域文档](../domains/visibility.md) 为准；本页只记录来源、许可与适配边界。
 
-## VIS-VIEW-GEOMETRY · ViewGeometryExecution（V6 M3，`86350d9b` 起）
+## VIS-VIEW-GEOMETRY · ViewGeometryExecution（V6 M3 `86350d9b` → Wave 4 Hybrid SW+HW）
 
-- Local owner/source: `engine/src/render/ViewGeometryExecution.ts`、`engine/src/shaders/view_geometry_selection.ts`（wave 遍历 / SSE / HZB / page demand）、`view_geometry_packet.ts`（LDS 微三角剔除与 packet 生成）、`native_packet_visibility.ts`（光栅写 VisibilityKey）、`engine/src/geometry/GeometryHierarchy.ts`（层级与 SSE 常量）、`HierarchicalZBuffer.ts`。
-- Upstream: Bevy <https://github.com/bevyengine/bevy>；nanite-webgpu <https://github.com/Scthe/nanite-webgpu>；meshoptimizer <https://github.com/zeux/meshoptimizer>；Nyx DAGCull（见 [geometry](geometry.md) GEO-VIRTUAL-RUNTIME 与 `geometry-function-map.json`）。
-- Revision: Bevy `5f8270f2e049f90139a503d1e930070d926f9427`；nanite-webgpu `b9cd33f65bb3cdba0464717e0fa621d330d2116f`；meshoptimizer `73583c335e541c139821d0de2bf5f12960a04941`。
-- Upstream source: Bevy `meshlet_cull_shared.wgsl`（scale / nearest-distance，引用见 `GeometryHierarchy.ts`）、`cull_instances.wgsl`、`cull_bvh.wgsl`、`cull_clusters.wgsl` 仅作语义参考；nanite-webgpu `src/passes/cullInstances/*`、`cullMeshlets/*`；meshoptimizer 保守法线锥。
+- Local owner/source: `engine/src/render/ViewGeometryExecution.ts`、`engine/src/shaders/subgroup_primitives.ts`（任意宽度 `subgroups 4..128` + Core 2/3-barrier 兜底）、`engine/src/shaders/view_geometry_cull.ts`、`engine/src/shaders/view_geometry_selection.ts`（2 级有界 LDS BVH8 遍历 / SSE / HZB / page demand）、`engine/src/shaders/view_geometry_route.ts`（SW/HW 簇直分路由 + HW MRT 紧凑裁剪索引发射）、`engine/src/shaders/view_geometry_sw_raster.ts`（主视口 Spec A 64-bit / Spec B 32-bit 2-Pass 24.8 软光栅 + 全屏 `SW Merge`）、`native_packet_visibility.ts`（非索引 `drawIndirect(384)` VisBuffer/透明 与 紧凑索引 2B HW MRT）、`engine/src/geometry/GeometryHierarchy.ts`、`HierarchicalZBuffer.ts`。
+- Upstream: Bevy <https://github.com/bevyengine/bevy>；nanite-webgpu <https://github.com/Scthe/nanite-webgpu>；meshoptimizer <https://github.com/zeux/meshoptimizer>；Nyx DAGCull（见 [geometry](geometry.md) GEO-VIRTUAL-RUNTIME 与 `geometry-function-map.json`）；本地 VSM 24.8 定点光栅（`94f2f154`，`engine/src/shaders/vsm/vsm_geometry.ts`）。
+- Revision: Bevy `c7627bd5f31bad130988b8643dbdf64cb1762970`（主视口 Hybrid SW+HW Meshlet 架构，更新自早期 `5f8270f2e049f90139a503d1e930070d926f9427`）；nanite-webgpu `b9cd33f65bb3cdba0464717e0fa621d330d2116f`；meshoptimizer `73583c335e541c139821d0de2bf5f12960a04941`。
+- Upstream source: Bevy `crates/bevy_pbr/src/meshlet/{cull_bvh,cull_clusters,visibility_buffer_software_raster,visibility_buffer_hardware_raster,remap_1d_to_2d_dispatch}.wesl`（2D 间接派发、每簇 LDS 顶点缓存、无除法扫描线区间、SW/HW 分流与非索引硬件光栅）及 `meshlet_cull_shared.wgsl`；nanite-webgpu `src/passes/cullInstances/*`、`cullMeshlets/*`；meshoptimizer 保守法线锥；本地 `94f2f154` 24.8 整数 Top-Left 边方程。
 - License: Bevy MIT OR Apache-2.0（采用 MIT）；nanite-webgpu MIT；meshoptimizer MIT。
-- Adoption: traceable local reimplementation；没有复制上游表达性 Shader。Nyx DAGCull 映射在本次 owner 切换后状态为 `pending-native-adoption`，需按 `geometry-function-map.json` 的 `requiredValidation` 重新核验。
-- Retained invariants: GPU producer → GPU indirect consumer 闭合、本帧 GPU 计数不回读控制 CPU、保守 Frustum/HZB/法线锥、有界队列与显式 overflow、主视图 / 透明 / 阴影共享 `FrameInstances`（336 B/槽）。
-- engine/WebGPU differences: 无 `seed_tasks` 的 wave 遍历、2048 B LDS 唯一顶点预投影、单窗 `#directRefs` + `GPURenderBundle`；不使用 MDI、mesh shader、bindless 或 64-bit atomic。
-- Local validation: `node tools/gpu-oracle.mjs m3-virtual-geometry-culling`、`engine/tests/contract/m3-virtual-geometry-culling.test.mjs`、`view-geometry-products.test.mjs`。
+- Adoption: traceable local reimplementation；以 Bevy `c7627bd5` 的 Meshlet SW/HW 分流与 LDS 软光栅组织结合本地 24.8 Top-Left 整数边方程和任意宽度 Subgroup 原语在原生 WebGPU WGSL 中重建。Nyx DAGCull 映射按 `geometry-function-map.json` 的 `requiredValidation` 核验。
+- Retained invariants: GPU producer → GPU indirect consumer 闭合、本帧 GPU 计数不回读控制 CPU、保守 Frustum/HZB/法线锥、有界队列与显式 overflow（含 Spec B `SwSurvivingTri32B` 溢出保险丝）、Spec A ↔ Spec B Bit-Exact 等深平局一致、主视图 / 透明 / 阴影共享 `HotFrameInstance`（64 B/槽）。
+- engine/WebGPU differences: 2 级有界 `wg_queue[256]`（`<= 4` 步本地 BFS + 间接 Level-2，零持久自旋死锁）；SW 软光栅双特化（Spec A `atomic_vec2u_min_max` 单趟 64-bit `atomicStoreMax` / Spec B 32-bit 2-Pass 0 二次 V5 解码）；HW VisBuffer/透明采用非索引 `drawIndirect(384)`，2B HW MRT 采用紧凑裁剪 `u32` 索引缓冲（`<= 30 MiB`，0 顶点别名、保 GPU 后变换顶点缓存）；退役 `view_geometry_packet.ts`、`128 MiB payload` 与 `28–112 MiB` 顶点别名拓扑半堆。
+- Local validation: `node tools/gpu-oracle.mjs main-sw-raster-parity`、`2b-depth-equal-parity`、`m3-virtual-geometry-culling`、`engine/tests/unit/view-geometry-r2.test.mjs`、`engine/tests/contract/view-geometry-storage-limit.test.mjs`。
 
 ## VIS-KEY · Hardware VisibilityKey
 

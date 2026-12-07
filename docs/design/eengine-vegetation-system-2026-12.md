@@ -23,7 +23,7 @@ verifies:
     - engine/src/shaders/lighting_brdf.ts
     - engine/src/shaders/view_geometry_cull.ts
     - engine/src/shaders/view_geometry_selection.ts
-    - engine/src/shaders/view_geometry_packet.ts
+    - engine/src/shaders/view_geometry_route.ts
     - engine/src/shaders/opaque_deferred_lighting.ts
     - engine/src/shaders/native/native_packet_visibility.ts
     - engine/src/shaders/native/native_surface_frontend.ts

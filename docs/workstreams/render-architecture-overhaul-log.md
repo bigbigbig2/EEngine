@@ -223,3 +223,43 @@ state: current
     - `bistro_1080p_1.00x`：Pass 2B **`4.401 → 2.715 ms (-1.686 ms / -38.3%)`**，整帧 **`19.402 → 17.189 ms (-2.213 ms)`**（`50.41 → 57.64 FPS`）；
     - `sponza_1080p_1.00x`：Pass 2B **`3.409 → 1.847 ms (-1.562 ms / -45.8%)`**，整帧 **`15.915 → 14.528 ms (-1.387 ms)`**（`61.29 → 67.46 FPS`）；
     - 3 张 1080p 无 HUD 截屏目视与波次 3 完全一致，0 报错。
+
+
+---
+
+## 2026-12-07 · 波次 4 闭合（`8d2097a7` · Hybrid SW+HW 几何前端 + 主视口 Spec A/B 24.8 软光栅 + 2 级 LDS BVH8 + 任意宽度 `subgroups`）
+
+- **关键实施（完整架构闭环，旧链原子退役）**：
+  1. **任意宽度 `subgroups (4..128)` 原语库与能力协商**（新建 `subgroup_primitives.ts`，更新 `RendererCore.ts`、`WebGpuCapabilityRecord.ts`、`ViewGeometryExecution.ts`、`view_geometry_cull.ts`、`view_geometry_selection.ts`、`vsm_geometry.ts`、`VsmGeometryRaster.ts`）：
+     - 协商 `atomic-vec2u-min-max`、`primitive-index`、`indirect-first-instance`、`subgroups`（含 `subgroup_id` / `subgroup_uniformity`）、`immediate_address_space`（无硬编码 32/64 宽度假设，不依赖 `subgroup-size-control`），无 `subgroups` 设备自动回退 2-barrier 无序压实 / 3-barrier 2 级前缀和；彻底退役全库 12–16 屏障 Hillis-Steele 扫描与 `@workgroup_size(1)` `prefix_*_bins`。
+     - 因 Chrome 158 D3D12 DXC 在 `--enable-unsafe-webgpu` 下对 `@builtin(frag_depth, greater)` 报 `E_FAIL`，`detectWebGpuGeometryCapabilities` 默认关闭 `fragmentDepth`（保留可覆盖单测路径）。
+  2. **2 级有界 LDS BVH8 遍历与 `select_groups` 8× 读合并**（`view_geometry_selection.ts`、`ViewGeometryAbi.ts`）：
+     - 退役独立 `emit_visible_seeds` 与 `maxDepth` 串行波次循环，以 `prepare_level1_traversal` + `traverse_level1_bvh`（`wg_queue[256]` 严格 `<= 4` 步本地 BFS + 0 屏障 Subgroup 压实 + 单向溢出）+ 间接 `traverse_level2_bvh` 替代。
+     - `select_groups` 将每组元数据/实例/`eye_obj`/`hzb_clip_mat` 提升至 `cluster_lane == 0` 存入 `SelectGroupCtx[8]`（减少 8× 全局读与 4×4 矩阵乘），并将 `tasks.header[2]` 的 `atomicLoad` 收口至 `lane == 0`，Warehouse `first traversal` 从 `1.390 ms` 降至 **`0.940–1.216 ms`**（Bistro `0.67×` 降至 **`0.403 ms`**）。
+  3. **SW/HW 簇直分路由、退役 `view_geometry_packet.ts` 与紧凑 HW-MRT 索引裁剪**（删除 `view_geometry_packet.ts`，新建 `view_geometry_route.ts`，更新 `NativePacketPipelines.ts`、`native_packet_visibility.ts`、`NativeTransparency.ts`、`ResidentClusterHeap.ts`、`ResidentClusterPage.ts`）：
+     - 彻底退役 `128 MiB payload` 与 `28–112 MiB` 顶点别名拓扑半堆（`geometryProvokingTopology` WASM 仅保留兼容离线工具导出，运行期零分配）。
+     - 按 8 角点屏幕 AABB 投影（校准阀位 `SW_CLUSTER_MAX_EXTENT_PX = 24.0 <= 32.0`）直分 SW 微三角队列与 HW Bin；HW VisBuffer 与 `NativeTransparency` 全面切为非索引实例化 `drawIndirect(384, bin_count)`；2B HW MRT 使用 `@workgroup_size(64)` 单趟 `cull_hw_mrt_triangles`（`<= 30 MiB` 紧凑 `u32` 索引 `(hw_idx << 7) | local_v`，workgroup 级 Subgroup 归约 + 1 次全局原子 + `finalize_hw_cull_bins`），保留 GPU 后变换顶点缓存与背面/子像素剔除；`route_and_bin_clusters` / `scatter_hw_clusters` 消除 O(64) 双循环与全线程 `atomicLoad` 锁争用。
+  4. **主视口 Compute SW 微三角软光栅双特化与全屏 `SW Merge`**（新建 `view_geometry_sw_raster.ts`，参考 Bevy `c7627bd5` MIT/Apache-2.0 与本地 VSM 24.8 `94f2f154` 登记至 `docs/porting/visibility.md`）：
+     - **Spec A（`sw_raster_64`）**：`@workgroup_size(64)` 单屏障直变、1×1 像素快路径、无除法预计算浮点倒数扫描线区间、HW Depth Prepass 免费 Early-Z、8×8 分块 `16.59 MiB` 缓冲单趟 64-bit `atomicStoreMax(&sw_vis_depth[idx], vec2u(vis32, z_bits))`。
+     - **Spec B（WebGPU Core 通用兜底）**：2-Pass 32-bit `atomicMax` + `SwSurvivingTri32B`（0 二次 V5 解码）+ 容量=1 强制溢出保险丝 `sw_raster_vis_overflow_32`，与 Spec A 100% Bit-Exact（含等深平局与双面翻转）。
+     - **Fullscreen `SW Merge`**：1 三角 `drawIndirect`（`sw_count == 0` 零开销），`discard` 空像素并回写 ABI5 `VisibilityKey` + `instance_id_tex` + `depth32float`；Recovery 趟设 `allowSw = false` 由 HW Depth+ID 直接覆写陈旧 SW 键，跳过二次 16 MiB 清零与合并。
+- **否决方案与实测回溯**：
+  - **否决 2B HW MRT 全面改用纯非索引 `drawIndirect(384)`（v1 实验）**：Warehouse `24,548` HW 簇每趟强跑 `9.43M` 无缓存 VS 调用 × 2 趟，导致 `2B MRT` 从 `4.160 ms` 暴涨至 **`7.564 ms (+3.404 ms)`**；改为仅 2B HW MRT 走紧凑裁剪索引（`<= 30 MiB`，0 顶点别名）后立刻压回 `~4.1–4.3 ms`，净赢 `> 3 ms`。
+  - **否决 `cull_hw_mrt_triangles` 去掉背面/子像素裁剪改纯索引拷贝**：虽然 `routing` 降 `-0.55 ms`，但未裁剪三角形令 `2B MRT` 反弹 **`+1.50 ms`**（净亏 `+0.95 ms`），立即回退保留背面+视锥+子像素裁剪。
+  - **否决 `cull_hw_mrt_triangles` 全 64 线程同时 `atomicLoad(&bin_control[...])`**：D3D12/DXC 将 `atomicLoad` 编译为 `InterlockedOr(..., 0)` 引发 L2 锁争用，`routing` 飙升至 `6.605 ms (+5.15 ms)`；收口至 `lane == 0` 缓存进 LDS 后立即降至 **`0.961–0.986 ms`**。
+  - **否决 `sw_scanline_x_range` 扫描线内 6 次 32-bit 整数除法**：改为循环外预计算浮点倒数 + 保守区间 + 精确 24.8 整数内测，联合 `@workgroup_size(64)` 将 `swRaster` 再提速 `13%–17%` 且保持 0 ULP Bit-Exact。
+- **验证与实测（`.local/validation/engine-wave4-2026-12-07/wave4-results.json`，NVIDIA Turing 串行，0 控制台/页/GPU 报错）**：
+  - 静态与合同：`tsc --noEmit`（0 错）、`npm --prefix engine run build:test`、`npm run check:docs`（213 files / 763 links / 789 verifies，0 错）；12 份点名相关 Node 单测/合同（含 64 组能力矩阵与 `<= 10` 存储缓冲上限断言）**`77/77` PASS**（按规则未跑全库测试）。
+  - 串行真机 WebGPU Oracle（**9/9 全 PASS**）：
+    - 新建 **`main-sw-raster-parity`**（5/5 子项 PASS：① 共享对角 536 px 0 裂隙；② SW↔HW 接缝 1654+332 px 0 裂隙；③ Spec A vs Spec B 679 px 含 89 等深平局与 64 双面 0 差异；④ Recovery 覆写 312 px 0 陈旧 SW 键残留；⑤ 容量=1 溢出保险丝 `overflowFlag=1` 0 丢面 0 差异）；
+    - `2b-depth-equal-parity`（76,800 px `depthMismatch=0, meanL1=0, p99=0`）、`m3-virtual-geometry-culling`（512×288 & NPOT 479×271 `0` 漏画/多画/键错配）、`vsm-resident-raster`（`clipDistances: false/true`）、`vsm-foliage-static-dynamic`、`local-vsm`、`transparency-m2-renderer`、`surface-weather-w7`、`sssr-phase12-production` 全 PASS。
+  - **三场景真·全特效就绪 Turing 实测对比（vs 波次 3 `7aaf068a` / Pass 2B `fc9f6228`，`SW_CLUSTER_MAX_EXTENT_PX = 24.0`，0 报错）**：
+    - `warehouse_720p_0.67x`：**`11.697 ms / 73.61 FPS`**（vs W3 `12.169 ms` **`-0.472 ms`**，`GeomFront+HZB 3.880 → 3.238 ms`，闪烁 `>4=0.53% / >12=0.18%`，`viewGeometry = 42.06 MiB`）；
+    - `warehouse_1080p_0.67x`：**`19.794 ms / 48.08 FPS`**（vs W3 `21.239 ms` **`-1.445 ms`**，`GeomFront+HZB 4.286 → 3.873 ms`，闪烁 `>4=0.45% / >12=0.13%`，`viewGeometry = 42.06 MiB`）；
+    - `warehouse_1080p_1.00x`：**`32.997 ms / 30.05 FPS`**（vs W3 `34.963 ms` **`-1.966 ms`**，vs Pass 2B `32.633 ms` `+0.364 ms`；`GeomFront+HZB 4.543 → 4.380 ms`，闪烁 `>4=0.38% / >12=0.06%`，`viewGeometry = 42.06 MiB` 较前 `~173.65 MiB` 净释放 **`> 130 MiB`**）；
+    - `warehouse_1080p_1.00x_sunbeam`：**`44.321 ms / 13.74 FPS`**（vs W3 `45.971 ms` **`-1.650 ms`**）；
+    - `bistro_1080p_0.67x`：**`11.694 ms / 70.40 FPS`**（vs W3 `13.319 ms` **`-1.625 ms`**，`GeomFront+HZB 2.106 → 1.323 ms`，`viewGeometry 95.12 → 46.09 MiB (-49.03 MiB)`）；
+    - `bistro_1080p_1.00x`：**`17.505 ms / 56.20 FPS`**（vs W3 `19.402 ms` **`-1.897 ms`**，vs Pass 2B `17.189 ms` `+0.316 ms`，`viewGeometry 95.12 → 54.76 MiB (-40.36 MiB)`）；
+    - `sponza_1080p_0.67x`：**`8.753 ms / 71.85 FPS`**（vs W3 `9.478 ms` **`-0.725 ms`**）；
+    - `sponza_1080p_1.00x`：**`14.806 ms / 65.45 FPS`**（vs W3 `15.915 ms` **`-1.109 ms`**，vs Pass 2B `14.528 ms` `+0.278 ms`）。
+  - **视觉验收**：5 张 1080p 无 HUD 截屏（`wave4-warehouse-1080p-100-pallets.png`、`wave4-warehouse-1080p-067-pallets.png`、`wave4-warehouse-1080p-100-sunbeam.png`、`wave4-bistro-1080p-100-full.png`、`wave4-sponza-1080p-100-full.png`）逐张目视复核完好——Warehouse 屋顶钢桁架、货架托盘、环氧反光与光束阴影、Bistro 藤蔓/灯串/铁艺护栏/摩托车、Sponza 拱门光影均无裂隙、无丢面、无闪烁，0 报错。

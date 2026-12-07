@@ -13,7 +13,7 @@ verifies:
     - engine/src/gpu/GeometryPageScheduler.ts
     - engine/src/render/ViewGeometryExecution.ts
     - engine/src/shaders/view_geometry_selection.ts
-    - engine/src/shaders/view_geometry_packet.ts
+    - engine/src/shaders/view_geometry_route.ts
     - engine/tools/offline-geometry-checkpoint.mjs
     - engine/tools/compile-offline-geometry.mjs
     - validation/labs/geometry-error-profile/run.mjs

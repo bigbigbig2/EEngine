@@ -50,7 +50,9 @@ verifies:
     - engine/src/render/ViewGeometryExecution.ts
     - engine/src/shaders/view_geometry_cull.ts
     - engine/src/shaders/view_geometry_selection.ts
-    - engine/src/shaders/view_geometry_packet.ts
+    - engine/src/shaders/view_geometry_route.ts
+    - engine/src/shaders/view_geometry_sw_raster.ts
+    - engine/src/shaders/subgroup_primitives.ts
 ---
 
 # EEngine AAA 级渲染管线大重构设计：G-Buffer-First 统一架构与全 5 波次端到端蓝图
