@@ -1285,7 +1285,7 @@ fn restir_shade_preshadowed_split(
       if (eval_base_spec) {
         let max_spec_f = max(ctx.spec_fresnel.x, max(ctx.spec_fresnel.y, ctx.spec_fresnel.z));
         var f_spec = f_diff;
-        if (material.roughness < 0.78 || max_spec_f > 0.06 || !eval_diffuse) {
+        if (material.roughness < 0.58 || max_spec_f > 0.08 || !eval_diffuse) {
           f_spec = ltc_eval_spec_quad(p0, p1, p2, p3, ctx.inv_m, behind);
         }
         out.base_spec = eff_radiance * ctx.spec_fresnel * (f_spec * ctx.base_attenuation);

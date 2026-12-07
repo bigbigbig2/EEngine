@@ -1,13 +1,13 @@
 import { WEATHER_REDUCTION_WGSL, weatherWord } from "../../devtools/WeatherMetrics.js";
 import { cloudBindingsWgsl } from "../../shaders/clouds.js";
 import { cloudLayoutEntries, cloudEntries, type CloudSelection } from "../environment/CloudResources.js";
-import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
+import { beginNativeComputePass, beginNativeRenderPass } from "../../devtools/NativeScopes.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
 import { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
-import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
+import { PreparedComputePipeline, PreparedRenderPipeline } from "../../gpu/PreparedPipeline.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
-import { resolveTextureView } from "../RenderTargetViews.js";
+import { resolveDepthAttachmentView, resolveTextureView } from "../RenderTargetViews.js";
 import { PACKED_CAMERA_TYPE } from "../../shaders/packed_camera.js";
 import { ATMOSPHERE_RUNTIME_WGSL } from "../../shaders/atmosphere/runtime.js";
 import { atmosphereCelestialWgsl } from "../../shaders/atmosphere/celestial.js";
@@ -250,14 +250,24 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let uv = (vec2f(id.xy) + 0.5) / vec2f(size);
   let ndc = uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0);
   let origin = camera.transform[3].xyz;
-  // Near-plane point stays finite under infinite Reverse-Z (far w may be zero).
+  ${
+    useFog
+      ? `// Near-plane point stays finite under infinite Reverse-Z (far w may be zero).
   let near_point = camera.view_projection_matrix_inverse * vec4f(ndc, 1.0, 1.0);
-  let direction = normalize(near_point.xyz / near_point.w - origin);
+  let direction = normalize(near_point.xyz / near_point.w - origin);`
+      : ""
+  }
   let exposure = max(pre_exposure[0], 1e-6);
   var result = color.rgb;
   var optical_t = vec3f(1.0);
 
   if (z == 0.0) {
+    ${
+      useFog
+        ? ""
+        : `let near_point = camera.view_projection_matrix_inverse * vec4f(ndc, 1.0, 1.0);
+    let direction = normalize(near_point.xyz / near_point.w - origin);`
+    }
     if (settings.x == 2.0) {
       let roughness = clamp(settings.z, 0.0, 1.0);
       let lod = (1.0 - (1.0 - roughness) * (1.0 - roughness)) *
@@ -718,9 +728,141 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
   return source;
 }
 
+/**
+ * V2-W2 (W2-C, Scope 373): Sky-Only Hardware Early-Z RenderPass (`depthCompare: "equal"`, `z = 0.0`)
+ * targeting `input.scene` in-place (`loadOp: "load"`, `depthReadOnly: true`).
+ * Rejects 90-99.9% of opaque pixels in Hi-Z and eliminates the 16.6 MiB `Environment/FinalHDR` copy
+ * whenever `!oit && !clouds && !fog && !lightShafts && (!physical || !aerialPerspective)`.
+ */
+export function environmentSkyOnlyWgsl(physical: boolean): string {
+  return /* wgsl */ `
+${PACKED_CAMERA_TYPE.wgsl_declaration}
+${OPTICAL_TRANSPORT_WGSL}
+${NATIVE_ENVIRONMENT_SAMPLE_WGSL}
+${physical ? ATMOSPHERE_RUNTIME_WGSL + atmosphereCelestialWgsl(true) : ""}
+
+@group(0) @binding(0) var<uniform> camera: CommandEncoder;
+@group(0) @binding(1) var<uniform> settings: vec4f; // source, authored P, blur, timeSeconds
+@group(0) @binding(2) var<storage, read> pre_exposure: array<f32>;
+@group(0) @binding(3) var source_environment: texture_2d<f32>;
+@group(0) @binding(4) var lut_sampler: sampler;
+${
+  physical
+    ? `
+@group(0) @binding(5) var<uniform> environment: PhysicalEnvironmentParameters;
+@group(0) @binding(6) var transmittance: texture_2d<f32>;
+@group(0) @binding(7) var sky_view: texture_2d<f32>;
+`
+    : ""
+}
+
+struct SkyVsOut {
+  @builtin(position) pos: vec4f,
+  @location(0) ndc: vec2f,
+}
+
+@vertex
+fn vs_sky(@builtin(vertex_index) vid: u32) -> SkyVsOut {
+  let x = f32((vid & 1u) << 2u) - 1.0;
+  let y = f32((vid & 2u) << 1u) - 1.0;
+  return SkyVsOut(vec4f(x, y, 0.0, 1.0), vec2f(x, y));
+}
+
+@fragment
+fn fs_sky(in: SkyVsOut) -> @location(0) vec4f {
+  let origin = camera.transform[3].xyz;
+  let near_point = camera.view_projection_matrix_inverse * vec4f(in.ndc, 1.0, 1.0);
+  let direction = normalize(near_point.xyz / near_point.w - origin);
+  let dir_dx = dpdx(direction);
+  let dir_dy = dpdy(direction);
+  let exposure = max(pre_exposure[0], 1e-6);
+  var result = vec3f(0.0);
+
+  if (settings.x == 2.0) {
+    let roughness = clamp(settings.z, 0.0, 1.0);
+    let lod = (1.0 - (1.0 - roughness) * (1.0 - roughness)) *
+      f32(native_environment_max_mip(source_environment));
+    let low = u32(floor(lod));
+    let high = min(low + 1u, native_environment_max_mip(source_environment));
+    let radiance = mix(
+      sample_native_environment_atlas_mip(source_environment, lut_sampler, direction, low),
+      sample_native_environment_atlas_mip(source_environment, lut_sampler, direction, high),
+      fract(lod)
+    );
+    result = eengine_linear_rec709_to_rec2020(radiance * settings.y * exposure);
+  }
+  ${
+    physical
+      ? `else if (settings.x == 1.0 &&
+    (environment.diagnostic_mode == 0u || environment.diagnostic_mode == 1u)) {
+    let safe_origin = vec3f(origin.x, max(origin.y, 0.0), origin.z);
+    let position = atmosphere_world_to_planet_radius(safe_origin, environment.world_to_unit, environment.bottom_radius);
+    let sun = normalize(environment.sun_direction_world);
+    let moon = normalize(environment.moon_direction_world);
+    let sky = atmosphere_sky_transport_lut(
+      position,
+      direction,
+      environment,
+      transmittance,
+      sky_view,
+      lut_sampler
+    );
+    var disk = 0.0;
+    var moon_disk = vec3f(0.0);
+    let sun_chord = direction - sun;
+    let moon_chord = direction - moon;
+    let need_quad =
+      (dot(sun_chord, sun_chord) < ATMOSPHERE_SUN_CHORD_THRESHOLD && environment.solar_disabled == 0u) ||
+      (dot(moon_chord, moon_chord) < ATMOSPHERE_MOON_CHORD_THRESHOLD && environment.moon_intensity > 0.0);
+    if (need_quad) {
+      let neighbor_x = normalize(direction + dir_dx);
+      let neighbor_y = normalize(direction + dir_dy);
+      if (environment.solar_disabled == 0u) {
+        disk = atmosphere_sun_coverage(direction, sun, neighbor_x, neighbor_y);
+      }
+      moon_disk = atmosphere_moon_disk_radiance(
+        direction,
+        moon,
+        sun,
+        environment.moon_intensity,
+        neighbor_x,
+        neighbor_y
+      );
+    }
+    var solar_aureole = vec3f(0.0);
+    if (environment.solar_disabled == 0u && dot(direction, sun) > 0.96) {
+      let sun_dir_irr = atmosphere_sun_direct_irradiance(origin, environment, transmittance, lut_sampler);
+      solar_aureole = atmosphere_solar_aureole_radiance(
+        direction,
+        sun,
+        sun_dir_irr,
+        sky.transmittance,
+        environment.mie_scattering.x
+      );
+    }
+    let stars = atmosphere_starfield_radiance(direction, environment.star_intensity, sky.transmittance, settings.w);
+    let sky_radiance = sky.luminance * environment.sky_luminance_scale + solar_aureole +
+      (atmosphere_solar_luminance(environment.sun_irradiance) * disk + moon_disk) * sky.transmittance +
+      stars;
+    result = eengine_linear_rec709_to_rec2020(sky_radiance * exposure);
+  }`
+      : ""
+  }
+
+  var out_rgb = max(result, vec3f(0.0));
+  let peak_out = max(out_rgb.r, max(out_rgb.g, out_rgb.b));
+  if (peak_out > 4096.0) {
+    out_rgb *= 4096.0 / peak_out;
+  }
+  return vec4f(out_rgb, 1.0);
+}
+`;
+}
+
 export class EnvironmentResolvePass {
   private readonly groups = new GpuBindGroupCache();
   private readonly pipelines = new Map<string, PreparedComputePipeline>();
+  private readonly skyOnlyPipelines = new Map<boolean, PreparedRenderPipeline>();
   private readonly black: GPUTexture;
   private readonly blackView: GPUTextureView;
   private readonly sampler: GPUSampler;
@@ -837,6 +979,51 @@ export class EnvironmentResolvePass {
     return pipeline;
   }
 
+  private skyOnlyPipeline(physical: boolean): PreparedRenderPipeline {
+    let pipeline = this.skyOnlyPipelines.get(physical);
+    if (pipeline) {
+      return pipeline;
+    }
+    const FRAG = GPUShaderStage.FRAGMENT;
+    const entries: GPUBindGroupLayoutEntry[] = [
+      { binding: 0, visibility: FRAG, buffer: { type: "uniform" } },
+      { binding: 1, visibility: FRAG, buffer: { type: "uniform" } },
+      { binding: 2, visibility: FRAG, buffer: { type: "read-only-storage" } },
+      { binding: 3, visibility: FRAG, texture: { sampleType: "float" } },
+      { binding: 4, visibility: FRAG, sampler: { type: "filtering" } }
+    ];
+    if (physical) {
+      entries.push(
+        { binding: 5, visibility: FRAG, buffer: { type: "uniform" } },
+        { binding: 6, visibility: FRAG, texture: { sampleType: "float" } },
+        { binding: 7, visibility: FRAG, texture: { sampleType: "float" } }
+      );
+    }
+    const layout = this.device.createBindGroupLayout({ entries });
+    const module = this.device.createShaderModule({
+      label: `Environment/Sky-Only Early-Z ${physical ? "physical" : "authored"}`,
+      code: environmentSkyOnlyWgsl(physical)
+    });
+    pipeline = new PreparedRenderPipeline(this.device, {
+      label: `Environment/Sky-Only Early-Z ${physical ? "physical" : "authored"}`,
+      layout: this.device.createPipelineLayout({ bindGroupLayouts: [layout] }),
+      vertex: { module, entryPoint: "vs_sky" },
+      fragment: {
+        module,
+        entryPoint: "fs_sky",
+        targets: [{ format: "rgba16float" }]
+      },
+      primitive: { topology: "triangle-list" },
+      depthStencil: {
+        format: "depth32float",
+        depthWriteEnabled: false,
+        depthCompare: "equal"
+      }
+    });
+    this.skyOnlyPipelines.set(physical, pipeline);
+    return pipeline;
+  }
+
   async preparePipelines(profile?: {
     physical: boolean;
     oit: boolean;
@@ -848,13 +1035,22 @@ export class EnvironmentResolvePass {
   }): Promise<void> {
     if (profile) {
       const { physical, oit, masks, clouds, fog = false, lightShafts = false, diagnostic = false } = profile;
-      await this.pipeline(physical, oit, masks, clouds, fog, lightShafts, false).prepare();
-      if (diagnostic && clouds) {
-        await this.pipeline(physical, oit, masks, clouds, fog, lightShafts, true).prepare();
+      const jobs: Promise<unknown>[] = [
+        this.pipeline(physical, oit, masks, clouds, fog, lightShafts, false).prepare()
+      ];
+      if (!oit && !masks && !clouds && !fog && !lightShafts) {
+        jobs.push(this.skyOnlyPipeline(physical).prepare());
       }
+      if (diagnostic && clouds) {
+        jobs.push(this.pipeline(physical, oit, masks, clouds, fog, lightShafts, true).prepare());
+      }
+      await Promise.all(jobs);
       return;
     }
-    const jobs: Promise<unknown>[] = [];
+    const jobs: Promise<unknown>[] = [
+      this.skyOnlyPipeline(false).prepare(),
+      this.skyOnlyPipeline(true).prepare()
+    ];
     for (const physical of [false, true]) {
       for (const oit of [false, true]) {
         for (const masks of [false, true]) {
@@ -895,11 +1091,90 @@ export class EnvironmentResolvePass {
       width: number;
       height: number;
       settings: { source: EnvironmentSource; exposure: number; blur: number; timeSeconds?: number };
+      /** V2-W2 (W2-C): When true and no opaque post-composite work is active, run Sky-Only Early-Z in-place on `scene`. */
+      skyOnlyInPlace?: boolean;
     }
   ): ResourceId {
     const physical = input.environment !== undefined;
     const hasFog = physical && input.fog !== undefined;
     const hasLightShafts = input.lightShafts !== undefined;
+    if (
+      input.skyOnlyInPlace === true &&
+      !input.oit &&
+      !input.temporal &&
+      !input.clouds &&
+      !hasFog &&
+      !hasLightShafts
+    ) {
+      const skyPipe = this.skyOnlyPipeline(physical);
+      const node = graph.add("Environment/Sky-Only Early-Z", input, (data, resources, context) => {
+        const command = context.encoder as GPUCommandContext;
+        const settings = data.settings;
+        const values = new Float32Array([
+          settings.source === "physical" ? 1 : settings.source === "authored" ? 2 : 0,
+          settings.exposure,
+          settings.blur,
+          settings.timeSeconds ?? 0
+        ]);
+        const parameters = command.allocateTransientBufferAndLoad(values.buffer, GPUBufferUsage.UNIFORM);
+        const entries: GPUBindGroupEntry[] = [
+          { binding: 0, resource: { buffer: resources.get(data.camera) as GPUBuffer } },
+          { binding: 1, resource: { buffer: parameters } },
+          { binding: 2, resource: { buffer: resources.get(data.preExposure) as GPUBuffer } },
+          {
+            binding: 3,
+            resource:
+              data.source === undefined ? this.blackView : resolveTextureView(resources.get(data.source))
+          },
+          { binding: 4, resource: this.sampler }
+        ];
+        if (physical) {
+          entries.push(
+            { binding: 5, resource: { buffer: resources.get(data.environment!) as GPUBuffer } },
+            { binding: 6, resource: resolveTextureView(resources.get(data.transmittance!)) },
+            { binding: 7, resource: resolveTextureView(resources.get(data.skyView!)) }
+          );
+        }
+        const gpu = skyPipe.requirePrepared();
+        const group = this.groups.create(this.device, {
+          label: "Environment/Sky-Only Early-Z",
+          layout: gpu.getBindGroupLayout(0),
+          entries
+        });
+        const pass = beginNativeRenderPass(command, 373, {
+          label: "Environment/Sky-Only Early-Z",
+          colorAttachments: [
+            {
+              view: resolveTextureView(resources.get(data.scene)),
+              loadOp: "load",
+              storeOp: "store"
+            }
+          ],
+          depthStencilAttachment: {
+            view: resolveDepthAttachmentView(resources.get(data.depth)),
+            depthReadOnly: true
+          }
+        });
+        pass.setPipeline(gpu);
+        pass.setBindGroup(0, group);
+        pass.draw(3);
+        pass.end();
+      });
+      for (const resource of [
+        input.depth,
+        input.camera,
+        input.preExposure,
+        input.source,
+        input.environment,
+        input.transmittance,
+        input.skyView
+      ]) {
+        if (resource !== undefined) {
+          node.read(resource);
+        }
+      }
+      return node.write(input.scene);
+    }
     const pipeline = this.pipeline(
       physical,
       !!input.oit,

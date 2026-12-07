@@ -9,10 +9,22 @@ import type { BloomSettings } from "../post/PostProcessSettings.js";
 
 const UNIFORM_STRIDE = 256;
 const BLOOM_UNIFORM_BYTES = 32;
-const MAX_BLOOM_LEVELS = 6; // Mip 0 (1/2) .. Mip 5 (1/64) -> 12 passes max per view
+const MAX_BLOOM_LEVELS = 6; // Mip 0 (1/2) .. Mip 5 (1/64) -> 2 compute passes (SPD downsample + 4-tap tent upsample)
 const SLOTS_PER_FRAME = 16;
-const UNIFORM_RING_SLOTS = 64;
+const UNIFORM_RING_SLOTS = 256;
 const LENS_FLARE_UNIFORM_BYTES = 48;
+
+const BLOOM_MIP_VIEW_DESCS: readonly GPUTextureViewDescriptor[] = Array.from(
+  { length: MAX_BLOOM_LEVELS },
+  (_, mip) =>
+    Object.freeze({
+      dimension: "2d" as const,
+      baseMipLevel: mip,
+      mipLevelCount: 1,
+      baseArrayLayer: 0,
+      arrayLayerCount: 1
+    })
+);
 
 /**
  * Optical lens flare controls (UE5 / Jimenez / Takram-inspired camera-tracking optical ghosts & halo):
@@ -71,7 +83,7 @@ struct BloomParams {
   max_cap: f32,
   radius: f32,
   scatter_mode: u32,
-  pad0: u32,
+  mip_count: u32,
 };
 
 @group(0) @binding(0) var source: texture_2d<f32>;
@@ -79,6 +91,8 @@ struct BloomParams {
 @group(0) @binding(2) var<uniform> params: BloomParams;
 @group(0) @binding(3) var<storage, read> pre_exposure: array<f32>;
 @group(0) @binding(4) var bloom_sampler: sampler;
+@group(0) @binding(5) var output_mip1: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(6) var output_mip2: texture_storage_2d<rgba16float, write>;
 
 const REC2020_LUMA: vec3f = vec3f(0.2627002, 0.6779981, 0.0593017);
 
@@ -91,9 +105,20 @@ fn load_clamped(tex: texture_2d<f32>, p: vec2i) -> vec3f {
   return sanitize_rgb(textureLoad(tex, clamp(p, vec2i(0), d - vec2i(1)), 0).rgb);
 }
 
-fn bloom_prefilter(c: vec3f, pre: f32) -> vec3f {
+fn pack_rgb16(c: vec3f) -> vec2u {
+  let clamped = clamp(c, vec3f(0.0), vec3f(65000.0));
+  return vec2u(pack2x16float(clamped.xy), pack2x16float(vec2f(clamped.z, 0.0)));
+}
+
+fn unpack_rgb16(p: vec2u) -> vec3f {
+  let xy = unpack2x16float(p.x);
+  let zw = unpack2x16float(p.y);
+  return vec3f(xy.x, xy.y, zw.x);
+}
+
+fn bloom_prefilter_exposed(c: vec3f, inv_pre: f32) -> vec3f {
   let safe = sanitize_rgb(c);
-  let s = safe / pre;
+  let s = safe * inv_pre;
   let l = dot(s, REC2020_LUMA);
   if (l <= 1e-6) {
     return vec3f(0.0);
@@ -117,7 +142,7 @@ fn bloom_prefilter(c: vec3f, pre: f32) -> vec3f {
     let soft_l = shoulder + (over * shoulder) / (over + shoulder);
     mapped *= soft_l / max(mapped_l, 1e-6);
   }
-  return max(mapped, vec3f(0.0)) * pre;
+  return max(mapped, vec3f(0.0));
 }
 
 fn karis_weight(rgb: vec3f, pre: f32) -> f32 {
@@ -126,34 +151,39 @@ fn karis_weight(rgb: vec3f, pre: f32) -> f32 {
   return 1.0 / (1.0 + luma);
 }
 
-// Jimenez SIGGRAPH 2014 (Call of Duty: Advanced Warfare) 13-tap overlapping 5-box downsample + Karis Average.
+// V2-W2 (W2-F): Lean @workgroup_size(8, 8) SPD Jimenez 13-tap Karis extract + mip 0..2 fused LDS reduction.
+// Relies on hardware L1 texture cache for the 13 overlapping taps (zero pack/unpack ALU, 1 KiB LDS)
+// and emits mip 0 (8x8), mip 1 (4x4), mip 2 (2x2) in a single dispatch (<= 3 storage textures, WebGPU Core).
+var<workgroup> wg_extract: array<vec3f, 64>;
+
 @compute @workgroup_size(8, 8)
-fn extract(@builtin(global_invocation_id) id: vec3u) {
-  if (id.x >= params.width || id.y >= params.height) {
-    return;
-  }
+fn spd_extract_3(
+  @builtin(workgroup_id) group_id: vec3u,
+  @builtin(local_invocation_id) local_id: vec3u,
+  @builtin(global_invocation_id) id: vec3u
+) {
   let pre = max(pre_exposure[0], 1e-6);
-  let out_size = vec2f(f32(params.width), f32(params.height));
+  let inv_pre = 1.0 / pre;
+  let out_size = max(vec2f(f32(params.width), f32(params.height)), vec2f(1.0));
   let uv = (vec2f(id.xy) + vec2f(0.5)) / out_size;
   let d = 1.0 / max(vec2f(textureDimensions(source)), vec2f(1.0));
 
-  // 13 bilinear taps forming 5 overlapping 2x2 sub-blocks (a..m)
-  let a = bloom_prefilter(textureSampleLevel(source, bloom_sampler, uv + vec2f(-2.0 * d.x, -2.0 * d.y), 0.0).rgb, pre);
-  let b = bloom_prefilter(textureSampleLevel(source, bloom_sampler, uv + vec2f( 0.0,       -2.0 * d.y), 0.0).rgb, pre);
-  let c = bloom_prefilter(textureSampleLevel(source, bloom_sampler, uv + vec2f( 2.0 * d.x, -2.0 * d.y), 0.0).rgb, pre);
+  let a = bloom_prefilter_exposed(textureSampleLevel(source, bloom_sampler, uv + vec2f(-2.0 * d.x, -2.0 * d.y), 0.0).rgb, inv_pre);
+  let b = bloom_prefilter_exposed(textureSampleLevel(source, bloom_sampler, uv + vec2f( 0.0,       -2.0 * d.y), 0.0).rgb, inv_pre);
+  let c = bloom_prefilter_exposed(textureSampleLevel(source, bloom_sampler, uv + vec2f( 2.0 * d.x, -2.0 * d.y), 0.0).rgb, inv_pre);
 
-  let d0 = bloom_prefilter(textureSampleLevel(source, bloom_sampler, uv + vec2f(-2.0 * d.x,  0.0), 0.0).rgb, pre);
-  let e = bloom_prefilter(textureSampleLevel(source, bloom_sampler, uv, 0.0).rgb, pre);
-  let f = bloom_prefilter(textureSampleLevel(source, bloom_sampler, uv + vec2f( 2.0 * d.x,  0.0), 0.0).rgb, pre);
+  let d0 = bloom_prefilter_exposed(textureSampleLevel(source, bloom_sampler, uv + vec2f(-2.0 * d.x,  0.0), 0.0).rgb, inv_pre);
+  let e = bloom_prefilter_exposed(textureSampleLevel(source, bloom_sampler, uv, 0.0).rgb, inv_pre);
+  let f = bloom_prefilter_exposed(textureSampleLevel(source, bloom_sampler, uv + vec2f( 2.0 * d.x,  0.0), 0.0).rgb, inv_pre);
 
-  let g = bloom_prefilter(textureSampleLevel(source, bloom_sampler, uv + vec2f(-2.0 * d.x,  2.0 * d.y), 0.0).rgb, pre);
-  let h = bloom_prefilter(textureSampleLevel(source, bloom_sampler, uv + vec2f( 0.0,        2.0 * d.y), 0.0).rgb, pre);
-  let i = bloom_prefilter(textureSampleLevel(source, bloom_sampler, uv + vec2f( 2.0 * d.x,  2.0 * d.y), 0.0).rgb, pre);
+  let g = bloom_prefilter_exposed(textureSampleLevel(source, bloom_sampler, uv + vec2f(-2.0 * d.x,  2.0 * d.y), 0.0).rgb, inv_pre);
+  let h = bloom_prefilter_exposed(textureSampleLevel(source, bloom_sampler, uv + vec2f( 0.0,        2.0 * d.y), 0.0).rgb, inv_pre);
+  let i = bloom_prefilter_exposed(textureSampleLevel(source, bloom_sampler, uv + vec2f( 2.0 * d.x,  2.0 * d.y), 0.0).rgb, inv_pre);
 
-  let j = bloom_prefilter(textureSampleLevel(source, bloom_sampler, uv + vec2f(-d.x, -d.y), 0.0).rgb, pre);
-  let k = bloom_prefilter(textureSampleLevel(source, bloom_sampler, uv + vec2f( d.x, -d.y), 0.0).rgb, pre);
-  let l = bloom_prefilter(textureSampleLevel(source, bloom_sampler, uv + vec2f(-d.x,  d.y), 0.0).rgb, pre);
-  let m = bloom_prefilter(textureSampleLevel(source, bloom_sampler, uv + vec2f( d.x,  d.y), 0.0).rgb, pre);
+  let j = bloom_prefilter_exposed(textureSampleLevel(source, bloom_sampler, uv + vec2f(-d.x, -d.y), 0.0).rgb, inv_pre);
+  let k = bloom_prefilter_exposed(textureSampleLevel(source, bloom_sampler, uv + vec2f( d.x, -d.y), 0.0).rgb, inv_pre);
+  let l = bloom_prefilter_exposed(textureSampleLevel(source, bloom_sampler, uv + vec2f(-d.x,  d.y), 0.0).rgb, inv_pre);
+  let m = bloom_prefilter_exposed(textureSampleLevel(source, bloom_sampler, uv + vec2f( d.x,  d.y), 0.0).rgb, inv_pre);
 
   let g0 = (j + k + l + m) * 0.25;
   let g1 = (a + b + d0 + e) * 0.25;
@@ -161,15 +191,131 @@ fn extract(@builtin(global_invocation_id) id: vec3u) {
   let g3 = (d0 + e + g + h) * 0.25;
   let g4 = (e + f + h + i) * 0.25;
 
-  let kw0 = 0.5 * karis_weight(g0, pre);
-  let kw1 = 0.125 * karis_weight(g1, pre);
-  let kw2 = 0.125 * karis_weight(g2, pre);
-  let kw3 = 0.125 * karis_weight(g3, pre);
-  let kw4 = 0.125 * karis_weight(g4, pre);
+  let kw0 = 0.5 * karis_weight(g0, 1.0);
+  let kw1 = 0.125 * karis_weight(g1, 1.0);
+  let kw2 = 0.125 * karis_weight(g2, 1.0);
+  let kw3 = 0.125 * karis_weight(g3, 1.0);
+  let kw4 = 0.125 * karis_weight(g4, 1.0);
   let w_sum = max(kw0 + kw1 + kw2 + kw3 + kw4, 1e-6);
-  let result = (g0 * kw0 + g1 * kw1 + g2 * kw2 + g3 * kw3 + g4 * kw4) / w_sum;
+  let m0_val = max((g0 * kw0 + g1 * kw1 + g2 * kw2 + g3 * kw3 + g4 * kw4) / w_sum, vec3f(0.0)) * pre;
 
-  textureStore(output, vec2i(id.xy), vec4f(max(result, vec3f(0.0)), 1.0));
+  if (id.x < params.width && id.y < params.height) {
+    textureStore(output, vec2i(id.xy), vec4f(m0_val, 1.0));
+  }
+
+  let lidx = local_id.y * 8u + local_id.x;
+  wg_extract[lidx] = m0_val;
+  workgroupBarrier();
+
+  if (params.mip_count > 1u) {
+    var m1 = vec3f(0.0);
+    if (lidx < 16u) {
+      let x1 = lidx & 3u;
+      let y1 = lidx >> 2u;
+      let base = (y1 * 2u) * 8u + (x1 * 2u);
+      m1 = (wg_extract[base] + wg_extract[base + 1u] + wg_extract[base + 8u] + wg_extract[base + 9u]) * 0.25;
+      let p1 = group_id.xy * 4u + vec2u(x1, y1);
+      let m1_dims = max(vec2u(1u), vec2u(params.width, params.height) >> vec2u(1u));
+      if (p1.x < m1_dims.x && p1.y < m1_dims.y) {
+        textureStore(output_mip1, vec2i(p1), vec4f(m1, 1.0));
+      }
+    }
+    workgroupBarrier();
+    if (lidx < 16u) {
+      wg_extract[lidx] = m1;
+    }
+    workgroupBarrier();
+
+    if (params.mip_count > 2u && lidx < 4u) {
+      let x2 = lidx & 1u;
+      let y2 = lidx >> 1u;
+      let base = (y2 * 2u) * 4u + (x2 * 2u);
+      let m2 = (wg_extract[base] + wg_extract[base + 1u] + wg_extract[base + 4u] + wg_extract[base + 5u]) * 0.25;
+      let p2 = group_id.xy * 2u + vec2u(x2, y2);
+      let m2_dims = max(vec2u(1u), vec2u(params.width, params.height) >> vec2u(2u));
+      if (p2.x < m2_dims.x && p2.y < m2_dims.y) {
+        textureStore(output_mip2, vec2i(p2), vec4f(m2, 1.0));
+      }
+    }
+  }
+}
+
+var<workgroup> wg_down: array<vec3f, 64>;
+
+// SPD stage 2: Jimenez 13-tap downsample from mip 2 into mip 3 + LDS fused reduction to mip 4 & mip 5.
+@compute @workgroup_size(8, 8)
+fn spd_down_3(
+  @builtin(workgroup_id) group_id: vec3u,
+  @builtin(local_invocation_id) local_id: vec3u,
+  @builtin(global_invocation_id) id: vec3u
+) {
+  let source_size = max(vec2f(textureDimensions(source)), vec2f(1.0));
+  let uv = (vec2f(id.xy) + vec2f(0.5)) / max(vec2f(f32(params.width), f32(params.height)), vec2f(1.0));
+  let d = 1.0 / source_size;
+
+  let a = textureSampleLevel(source, bloom_sampler, uv + vec2f(-2.0 * d.x, -2.0 * d.y), 0.0).rgb;
+  let b = textureSampleLevel(source, bloom_sampler, uv + vec2f( 0.0,       -2.0 * d.y), 0.0).rgb;
+  let c = textureSampleLevel(source, bloom_sampler, uv + vec2f( 2.0 * d.x, -2.0 * d.y), 0.0).rgb;
+
+  let d0 = textureSampleLevel(source, bloom_sampler, uv + vec2f(-2.0 * d.x,  0.0), 0.0).rgb;
+  let e = textureSampleLevel(source, bloom_sampler, uv, 0.0).rgb;
+  let f = textureSampleLevel(source, bloom_sampler, uv + vec2f( 2.0 * d.x,  0.0), 0.0).rgb;
+
+  let g = textureSampleLevel(source, bloom_sampler, uv + vec2f(-2.0 * d.x,  2.0 * d.y), 0.0).rgb;
+  let h = textureSampleLevel(source, bloom_sampler, uv + vec2f( 0.0,        2.0 * d.y), 0.0).rgb;
+  let i = textureSampleLevel(source, bloom_sampler, uv + vec2f( 2.0 * d.x,  2.0 * d.y), 0.0).rgb;
+
+  let j = textureSampleLevel(source, bloom_sampler, uv + vec2f(-d.x, -d.y), 0.0).rgb;
+  let k = textureSampleLevel(source, bloom_sampler, uv + vec2f( d.x, -d.y), 0.0).rgb;
+  let l = textureSampleLevel(source, bloom_sampler, uv + vec2f(-d.x,  d.y), 0.0).rgb;
+  let m = textureSampleLevel(source, bloom_sampler, uv + vec2f( d.x,  d.y), 0.0).rgb;
+
+  let m3 = sanitize_rgb(
+    e * 0.125 +
+    (a + c + g + i) * 0.03125 +
+    (b + d0 + f + h) * 0.0625 +
+    (j + k + l + m) * 0.125
+  );
+
+  if (id.x < params.width && id.y < params.height) {
+    textureStore(output, vec2i(id.xy), vec4f(m3, 1.0));
+  }
+
+  let lidx = local_id.y * 8u + local_id.x;
+  wg_down[lidx] = m3;
+  workgroupBarrier();
+
+  if (params.mip_count > 1u) {
+    var m4 = vec3f(0.0);
+    if (lidx < 16u) {
+      let x1 = lidx & 3u;
+      let y1 = lidx >> 2u;
+      let base = (y1 * 2u) * 8u + (x1 * 2u);
+      m4 = (wg_down[base] + wg_down[base + 1u] + wg_down[base + 8u] + wg_down[base + 9u]) * 0.25;
+      let p1 = group_id.xy * 4u + vec2u(x1, y1);
+      let m1_dims = max(vec2u(1u), vec2u(params.width, params.height) >> vec2u(1u));
+      if (p1.x < m1_dims.x && p1.y < m1_dims.y) {
+        textureStore(output_mip1, vec2i(p1), vec4f(m4, 1.0));
+      }
+    }
+    workgroupBarrier();
+    if (lidx < 16u) {
+      wg_down[lidx] = m4;
+    }
+    workgroupBarrier();
+
+    if (params.mip_count > 2u && lidx < 4u) {
+      let x2 = lidx & 1u;
+      let y2 = lidx >> 1u;
+      let base = (y2 * 2u) * 4u + (x2 * 2u);
+      let m5 = (wg_down[base] + wg_down[base + 1u] + wg_down[base + 4u] + wg_down[base + 5u]) * 0.25;
+      let p2 = group_id.xy * 2u + vec2u(x2, y2);
+      let m2_dims = max(vec2u(1u), vec2u(params.width, params.height) >> vec2u(2u));
+      if (p2.x < m2_dims.x && p2.y < m2_dims.y) {
+        textureStore(output_mip2, vec2i(p2), vec4f(m5, 1.0));
+      }
+    }
+  }
 }
 
 fn lens_feature_sample(c: vec3f, p: f32) -> vec3f {
@@ -257,7 +403,8 @@ fn downsample(@builtin(global_invocation_id) id: vec3u) {
 @group(1) @binding(3) var<uniform> up_params: BloomParams;
 @group(1) @binding(4) var up_sampler: sampler;
 
-// Jimenez 2014 progressive 3x3 Tent filter upsample with configurable radius & scatter energy conservation.
+// V2-W2 (W2-F): 4-tap hardware-bilinear 3x3 tent filter upsample (mathematically exact [1 2 1; 2 4 2; 1 2 1]/16
+// at radius = 1.0 with 2.25x fewer texture fetches than 9-tap naive tent).
 @compute @workgroup_size(8, 8)
 fn upsample(@builtin(global_invocation_id) id: vec3u) {
   if (id.x >= up_params.width || id.y >= up_params.height) {
@@ -266,22 +413,14 @@ fn upsample(@builtin(global_invocation_id) id: vec3u) {
   let p = vec2i(id.xy);
   let h = load_clamped(high, p);
   let uv = (vec2f(p) + vec2f(0.5)) / vec2f(f32(up_params.width), f32(up_params.height));
-  let d = (1.0 / max(vec2f(textureDimensions(low)), vec2f(1.0))) * up_params.radius;
+  let d = (0.5 / max(vec2f(textureDimensions(low)), vec2f(1.0))) * up_params.radius;
 
-  let a = textureSampleLevel(low, up_sampler, uv + vec2f(-d.x, -d.y), 0.0).rgb;
-  let b = textureSampleLevel(low, up_sampler, uv + vec2f( 0.0, -d.y), 0.0).rgb;
-  let c = textureSampleLevel(low, up_sampler, uv + vec2f( d.x, -d.y), 0.0).rgb;
+  let t0 = textureSampleLevel(low, up_sampler, uv + vec2f(-d.x, -d.y), 0.0).rgb;
+  let t1 = textureSampleLevel(low, up_sampler, uv + vec2f( d.x, -d.y), 0.0).rgb;
+  let t2 = textureSampleLevel(low, up_sampler, uv + vec2f(-d.x,  d.y), 0.0).rgb;
+  let t3 = textureSampleLevel(low, up_sampler, uv + vec2f( d.x,  d.y), 0.0).rgb;
 
-  let d0 = textureSampleLevel(low, up_sampler, uv + vec2f(-d.x,  0.0), 0.0).rgb;
-  let e = textureSampleLevel(low, up_sampler, uv, 0.0).rgb;
-  let f = textureSampleLevel(low, up_sampler, uv + vec2f( d.x,  0.0), 0.0).rgb;
-
-  let g = textureSampleLevel(low, up_sampler, uv + vec2f(-d.x,  d.y), 0.0).rgb;
-  let h0 = textureSampleLevel(low, up_sampler, uv + vec2f( 0.0,  d.y), 0.0).rgb;
-  let i = textureSampleLevel(low, up_sampler, uv + vec2f( d.x,  d.y), 0.0).rgb;
-
-  let tent = (e * 4.0 + (b + d0 + f + h0) * 2.0 + (a + c + g + i)) * (1.0 / 16.0);
-  let safe_tent = sanitize_rgb(tent);
+  let safe_tent = sanitize_rgb((t0 + t1 + t2 + t3) * 0.25);
   let combined = select(h + safe_tent * 0.65, mix(h, safe_tent, 0.55), up_params.scatter_mode != 0u);
   textureStore(up_output, p, vec4f(max(combined, vec3f(0.0)), 1.0));
 }
@@ -478,15 +617,20 @@ const FALLBACK_BLOOM_PARAMS = {
 
 export class BloomPass {
   private readonly sampler: GPUSampler;
+  private readonly spdExtractLayout: GPUBindGroupLayout;
+  private readonly spdDownLayout: GPUBindGroupLayout;
   private readonly extractLayout: GPUBindGroupLayout;
   private readonly downLayout: GPUBindGroupLayout;
   private readonly upLayout: GPUBindGroupLayout;
   private readonly lensFlareLayout: GPUBindGroupLayout;
-  private readonly extractPipeline: PreparedComputePipeline;
+  private readonly spdExtractPipeline: PreparedComputePipeline;
+  private readonly spdDownPipeline: PreparedComputePipeline;
   private readonly downPipeline: PreparedComputePipeline;
   private readonly upPipeline: PreparedComputePipeline;
   private readonly lensFeaturePipeline: PreparedComputePipeline;
   private readonly lensFlarePipeline: PreparedComputePipeline;
+  private dummyStorageTex: GPUTexture | null = null;
+  private dummyStorageView: GPUTextureView | null = null;
   private uniformBuffer: GPUBuffer | null = null;
   private uniformSlotCursor = 0;
   private readonly uniformScratch = new ArrayBuffer(BLOOM_UNIFORM_BYTES);
@@ -507,7 +651,62 @@ export class BloomPass {
       addressModeU: "clamp-to-edge",
       addressModeV: "clamp-to-edge"
     });
-    const module = device.createShaderModule({ label: "Bloom Jimenez 13-tap core", code: WGSL });
+    const module = device.createShaderModule({ label: "Bloom SPD Jimenez core", code: WGSL });
+    this.spdExtractLayout = device.createBindGroupLayout({
+      label: "Bloom/SPD extract layout",
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float" } },
+        {
+          binding: 1,
+          visibility: GPUShaderStage.COMPUTE,
+          storageTexture: { access: "write-only", format: "rgba16float" }
+        },
+        {
+          binding: 2,
+          visibility: GPUShaderStage.COMPUTE,
+          buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: BLOOM_UNIFORM_BYTES }
+        },
+        { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 4, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } },
+        {
+          binding: 5,
+          visibility: GPUShaderStage.COMPUTE,
+          storageTexture: { access: "write-only", format: "rgba16float" }
+        },
+        {
+          binding: 6,
+          visibility: GPUShaderStage.COMPUTE,
+          storageTexture: { access: "write-only", format: "rgba16float" }
+        }
+      ]
+    });
+    this.spdDownLayout = device.createBindGroupLayout({
+      label: "Bloom/SPD down layout",
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float" } },
+        {
+          binding: 1,
+          visibility: GPUShaderStage.COMPUTE,
+          storageTexture: { access: "write-only", format: "rgba16float" }
+        },
+        {
+          binding: 2,
+          visibility: GPUShaderStage.COMPUTE,
+          buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: BLOOM_UNIFORM_BYTES }
+        },
+        { binding: 4, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } },
+        {
+          binding: 5,
+          visibility: GPUShaderStage.COMPUTE,
+          storageTexture: { access: "write-only", format: "rgba16float" }
+        },
+        {
+          binding: 6,
+          visibility: GPUShaderStage.COMPUTE,
+          storageTexture: { access: "write-only", format: "rgba16float" }
+        }
+      ]
+    });
     this.extractLayout = device.createBindGroupLayout({
       label: "Bloom/extract layout",
       entries: [
@@ -582,10 +781,15 @@ export class BloomPass {
         { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } }
       ]
     });
-    this.extractPipeline = new PreparedComputePipeline(device, {
-      label: "Bloom/extract 13-tap Karis",
-      layout: device.createPipelineLayout({ bindGroupLayouts: [this.extractLayout] }),
-      compute: { module, entryPoint: "extract" }
+    this.spdExtractPipeline = new PreparedComputePipeline(device, {
+      label: "Bloom/SPD extract 3-mip Karis",
+      layout: device.createPipelineLayout({ bindGroupLayouts: [this.spdExtractLayout] }),
+      compute: { module, entryPoint: "spd_extract_3" }
+    });
+    this.spdDownPipeline = new PreparedComputePipeline(device, {
+      label: "Bloom/SPD downsample 3-mip",
+      layout: device.createPipelineLayout({ bindGroupLayouts: [this.spdDownLayout] }),
+      compute: { module, entryPoint: "spd_down_3" }
     });
     this.downPipeline = new PreparedComputePipeline(device, {
       label: "Bloom/downsample 13-tap",
@@ -593,7 +797,7 @@ export class BloomPass {
       compute: { module, entryPoint: "downsample" }
     });
     this.upPipeline = new PreparedComputePipeline(device, {
-      label: "Bloom/upsample tent",
+      label: "Bloom/upsample 4-tap tent",
       layout: device.createPipelineLayout({ bindGroupLayouts: [emptyLayout, this.upLayout] }),
       compute: { module, entryPoint: "upsample" }
     });
@@ -622,12 +826,26 @@ export class BloomPass {
 
   async preparePipelines(): Promise<void> {
     await Promise.all([
-      this.extractPipeline.prepare(),
+      this.spdExtractPipeline.prepare(),
+      this.spdDownPipeline.prepare(),
       this.downPipeline.prepare(),
       this.upPipeline.prepare(),
       this.lensFeaturePipeline.prepare(),
       this.lensFlarePipeline.prepare()
     ]);
+  }
+
+  private obtainDummyStorageView(): GPUTextureView {
+    if (!this.dummyStorageView) {
+      this.dummyStorageTex = this.device.createTexture({
+        label: "Bloom/dummy 1x1 storage",
+        size: [1, 1],
+        format: "rgba16float",
+        usage: GPUTextureUsage.STORAGE_BINDING
+      });
+      this.dummyStorageView = this.dummyStorageTex.createView();
+    }
+    return this.dummyStorageView;
   }
 
   private obtainLensFlareUniform(): GPUBuffer {
@@ -659,7 +877,8 @@ export class BloomPass {
     knee: number,
     maxCap: number,
     radius: number,
-    scatterMode: boolean
+    scatterMode: boolean,
+    mipCount = 1
   ): { buffer: GPUBuffer; offset: number } {
     const buffer = this.obtainUniformBuffer();
     const slot = this.uniformSlotCursor;
@@ -672,29 +891,28 @@ export class BloomPass {
     this.uniformF32[4] = maxCap;
     this.uniformF32[5] = radius;
     this.uniformU32[6] = scatterMode ? 1 : 0;
-    this.uniformU32[7] = 0;
+    this.uniformU32[7] = mipCount >>> 0;
     this.device.queue.writeBuffer(buffer, offset, this.uniformScratch);
     return { buffer, offset };
   }
 
-  /** Produces half-resolution pre-exposed glow (`Bloom/up0`), or `null` when disabled (A5: 0 Pass / 0 B). */
+  /** Produces half-resolution pre-exposed glow (`Bloom/up`), or `null` when disabled (A5: 0 Pass / 0 B). */
   addToGraph(graph: FrameGraph, input: BloomGraphInput): ResourceId | null {
-    const settings = input.settings ?? FALLBACK_BLOOM_PARAMS;
     if (input.enabled === false || (input.settings !== undefined && !input.settings.enabled)) {
       return null;
     }
     const baseWidth = input.width;
     const baseHeight = input.height;
-    const levels: ResourceId[] = [];
     const extent = (level: number): readonly [number, number] => [
       Math.max(1, baseWidth >> level),
       Math.max(1, baseHeight >> level)
     ];
-    const make = (node: PassBuilder, label: string, level: number): ResourceId =>
+    const make = (node: PassBuilder, label: string, level: number, mipLevelCount = 1): ResourceId =>
       node.create(label, {
         kind: "transient_texture",
         width: extent(level)[0],
         height: extent(level)[1],
+        mipLevelCount,
         format: "rgba16float",
         domain: "output-full",
         usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
@@ -727,100 +945,122 @@ export class BloomPass {
       size: BLOOM_UNIFORM_BYTES
     });
 
-    let extract = -1;
-    const extractW = extent(1)[0];
-    const extractH = extent(1)[1];
-    const first = graph.add(
-      "Bloom/extract threshold",
+    const [mip0W, mip0H] = extent(1);
+    const [mip3W, mip3H] = extent(4);
+
+    // Pass 1 (W2-F): SPD 2-dispatch downsample pyramid (mip 0..2 + mip 3..5 in 1 compute pass, <= 3 storage textures/dispatch).
+    let pyramidId = -1;
+    const downNode = graph.add(
+      "Bloom/SPD downsample",
       input.bindDynamic ?? {},
       (data, res, ctx) => {
         const command = ctx.encoder as GPUCommandContext;
         const p = resolveParams(data);
-        const { buffer, offset: dynOff } = this.writeBloomUniformSlot(
-          extractW,
-          extractH,
+        const pyrRes = res.get(pyramidId);
+        const stage0Mips = Math.min(3, mipCount);
+        const { buffer: buf0, offset: off0 } = this.writeBloomUniformSlot(
+          mip0W,
+          mip0H,
           p.threshold,
           p.knee,
           p.maxCap,
           p.radius,
-          p.scatterMode
+          p.scatterMode,
+          stage0Mips
         );
-        const group = this.bindGroups.create(this.device, {
-          layout: this.extractLayout,
+        const mip0View = resolveTextureView(pyrRes, BLOOM_MIP_VIEW_DESCS[0]);
+        const mip1View =
+          mipCount > 1
+            ? resolveTextureView(pyrRes, BLOOM_MIP_VIEW_DESCS[1])
+            : this.obtainDummyStorageView();
+        const mip2View =
+          mipCount > 2
+            ? resolveTextureView(pyrRes, BLOOM_MIP_VIEW_DESCS[2])
+            : this.obtainDummyStorageView();
+        const group0 = this.bindGroups.create(this.device, {
+          layout: this.spdExtractLayout,
           entries: [
             { binding: 0, resource: resolveTextureView(res.get(input.scene)) },
-            { binding: 1, resource: resolveTextureView(res.get(extract)) },
-            { binding: 2, resource: makeUniformEntry(buffer) },
+            { binding: 1, resource: mip0View },
+            { binding: 2, resource: makeUniformEntry(buf0) },
             { binding: 3, resource: { buffer: res.get(input.preExposure) as GPUBuffer } },
-            { binding: 4, resource: this.sampler }
+            { binding: 4, resource: this.sampler },
+            { binding: 5, resource: mip1View },
+            { binding: 6, resource: mip2View }
           ]
         });
-        const pass = beginNativeComputePass(command, 167, { label: "Bloom/extract threshold" });
-        pass.setPipeline(this.extractPipeline.requirePrepared());
-        pass.setBindGroup(0, group, [dynOff]);
-        pass.dispatchWorkgroups(Math.ceil(extractW / 8), Math.ceil(extractH / 8));
-        pass.end();
-      }
-    );
-    extract = make(first, "Bloom/mip0", 1);
-    first.read(input.scene);
-    first.read(input.preExposure);
-    levels.push(extract);
 
-    for (let level = 2; level <= mipCount; level++) {
-      const source = levels[level - 2]!;
-      const [downW, downH] = extent(level);
-      let output = -1;
-      const node = graph.add(
-        `Bloom/downsample ${level - 1}`,
-        input.bindDynamic ?? {},
-        (data, res, ctx) => {
-          const command = ctx.encoder as GPUCommandContext;
-          const p = resolveParams(data);
-          const { buffer, offset: dynOff } = this.writeBloomUniformSlot(
-            downW,
-            downH,
+        let group1: GPUBindGroup | null = null;
+        let off1 = 0;
+        if (mipCount > 3) {
+          const stage1Mips = Math.min(3, mipCount - 3);
+          const { buffer: buf1, offset } = this.writeBloomUniformSlot(
+            mip3W,
+            mip3H,
             p.threshold,
             p.knee,
             p.maxCap,
             p.radius,
-            p.scatterMode
+            p.scatterMode,
+            stage1Mips
           );
-          const group = this.bindGroups.create(this.device, {
-            layout: this.downLayout,
+          off1 = offset;
+          const mip3View = resolveTextureView(pyrRes, BLOOM_MIP_VIEW_DESCS[3]);
+          const mip4View =
+            mipCount > 4
+              ? resolveTextureView(pyrRes, BLOOM_MIP_VIEW_DESCS[4])
+              : this.obtainDummyStorageView();
+          const mip5View =
+            mipCount > 5
+              ? resolveTextureView(pyrRes, BLOOM_MIP_VIEW_DESCS[5])
+              : this.obtainDummyStorageView();
+          group1 = this.bindGroups.create(this.device, {
+            layout: this.spdDownLayout,
             entries: [
-              { binding: 0, resource: resolveTextureView(res.get(source)) },
-              { binding: 1, resource: resolveTextureView(res.get(output)) },
-              { binding: 2, resource: makeUniformEntry(buffer) },
-              { binding: 4, resource: this.sampler }
+              { binding: 0, resource: mip2View },
+              { binding: 1, resource: mip3View },
+              { binding: 2, resource: makeUniformEntry(buf1) },
+              { binding: 4, resource: this.sampler },
+              { binding: 5, resource: mip4View },
+              { binding: 6, resource: mip5View }
             ]
           });
-          const pass = beginNativeComputePass(command, 168, {
-            label: `Bloom/downsample ${level - 1}`
-          });
-          pass.setPipeline(this.downPipeline.requirePrepared());
-          pass.setBindGroup(0, group, [dynOff]);
-          pass.dispatchWorkgroups(Math.ceil(downW / 8), Math.ceil(downH / 8));
-          pass.end();
         }
-      );
-      output = make(node, `Bloom/mip${level - 1}`, level);
-      node.read(source);
-      levels.push(output);
-    }
 
-    for (let level = mipCount - 2; level >= 0; level--) {
-      const low = levels[level + 1]!;
-      const high = levels[level]!;
-      const targetLevel = level + 1;
-      const [upW, upH] = extent(targetLevel);
-      let output = -1;
-      const node = graph.add(
-        `Bloom/upsample ${level}`,
-        input.bindDynamic ?? {},
-        (data, res, ctx) => {
-          const command = ctx.encoder as GPUCommandContext;
-          const p = resolveParams(data);
+        const pass = beginNativeComputePass(command, 167, { label: "Bloom/SPD downsample" });
+        pass.setPipeline(this.spdExtractPipeline.requirePrepared());
+        pass.setBindGroup(0, group0, [off0]);
+        pass.dispatchWorkgroups(Math.ceil(mip0W / 8), Math.ceil(mip0H / 8));
+        if (group1 !== null) {
+          pass.setPipeline(this.spdDownPipeline.requirePrepared());
+          pass.setBindGroup(0, group1, [off1]);
+          pass.dispatchWorkgroups(Math.ceil(mip3W / 8), Math.ceil(mip3H / 8));
+        }
+        pass.end();
+      }
+    );
+    pyramidId = make(downNode, "Bloom/pyramid", 1, mipCount);
+    downNode.read(input.scene);
+    downNode.read(input.preExposure);
+
+    // Pass 2 (W2-F): Single compute pass progressive 4-tap bilinear tent upsample (mipCount-2 .. 0).
+    let upTexId = -1;
+    const upNode = graph.add(
+      "Bloom/SPD upsample",
+      input.bindDynamic ?? {},
+      (data, res, ctx) => {
+        const command = ctx.encoder as GPUCommandContext;
+        const p = resolveParams(data);
+        const pyrRes = res.get(pyramidId);
+        const upRes = res.get(upTexId);
+        const dispatches: Array<{
+          group: GPUBindGroup;
+          dynOff: number;
+          gx: number;
+          gy: number;
+        }> = [];
+        for (let level = mipCount - 2; level >= 0; level--) {
+          const [upW, upH] = extent(level + 1);
           const { buffer, offset: dynOff } = this.writeBloomUniformSlot(
             upW,
             upH,
@@ -828,37 +1068,49 @@ export class BloomPass {
             p.knee,
             p.maxCap,
             p.radius,
-            p.scatterMode
+            p.scatterMode,
+            1
           );
+          const lowView =
+            level === mipCount - 2
+              ? resolveTextureView(pyrRes, BLOOM_MIP_VIEW_DESCS[level + 1])
+              : resolveTextureView(upRes, BLOOM_MIP_VIEW_DESCS[level + 1]);
+          const highView = resolveTextureView(pyrRes, BLOOM_MIP_VIEW_DESCS[level]);
+          const outView = resolveTextureView(upRes, BLOOM_MIP_VIEW_DESCS[level]);
           const group = this.bindGroups.create(this.device, {
             layout: this.upLayout,
             entries: [
-              { binding: 0, resource: resolveTextureView(res.get(low)) },
-              { binding: 1, resource: resolveTextureView(res.get(high)) },
-              { binding: 2, resource: resolveTextureView(res.get(output)) },
+              { binding: 0, resource: lowView },
+              { binding: 1, resource: highView },
+              { binding: 2, resource: outView },
               { binding: 3, resource: makeUniformEntry(buffer) },
               { binding: 4, resource: this.sampler }
             ]
           });
-          const pass = beginNativeComputePass(command, 169, {
-            label: `Bloom/upsample ${level}`
+          dispatches.push({
+            group,
+            dynOff,
+            gx: Math.ceil(upW / 8),
+            gy: Math.ceil(upH / 8)
           });
-          pass.setPipeline(this.upPipeline.requirePrepared());
-          pass.setBindGroup(1, group, [dynOff]);
-          pass.dispatchWorkgroups(Math.ceil(upW / 8), Math.ceil(upH / 8));
-          pass.end();
         }
-      );
-      output = make(node, `Bloom/up${level}`, targetLevel);
-      node.read(low);
-      node.read(high);
-      levels[level] = output;
-    }
+        const pass = beginNativeComputePass(command, 169, { label: "Bloom/SPD upsample" });
+        pass.setPipeline(this.upPipeline.requirePrepared());
+        for (let i = 0; i < dispatches.length; i++) {
+          const d = dispatches[i]!;
+          pass.setBindGroup(1, d.group, [d.dynOff]);
+          pass.dispatchWorkgroups(d.gx, d.gy);
+        }
+        pass.end();
+      }
+    );
+    upTexId = make(upNode, "Bloom/up0", 1, Math.max(1, mipCount - 1));
+    upNode.read(pyramidId);
 
     const initialLf = input.lensFlareSettings ?? this.lensFlareSettings;
     const flareActive = input.lensFlareEnabled === true || initialLf.enabled;
     if (flareActive) {
-      const bloomOut = levels[0]!;
+      const bloomOut = upTexId;
       const [feat1W, feat1H] = extent(2);
       const [feat2W, feat2H] = extent(3);
       const [lfW, lfH] = extent(1);
@@ -965,7 +1217,7 @@ export class BloomPass {
           const group = this.bindGroups.create(this.device, {
             layout: this.lensFlareLayout,
             entries: [
-              { binding: 0, resource: resolveTextureView(res.get(bloomOut)) },
+              { binding: 0, resource: resolveTextureView(res.get(bloomOut), BLOOM_MIP_VIEW_DESCS[0]) },
               { binding: 1, resource: resolveTextureView(res.get(lfFeat1)) },
               { binding: 2, resource: resolveTextureView(res.get(lfFeat2)) },
               { binding: 3, resource: resolveTextureView(res.get(flareOutput)) },
@@ -989,7 +1241,7 @@ export class BloomPass {
       return flareOutput;
     }
 
-    return levels[0]!;
+    return upTexId;
   }
 
   destroy(): void {
@@ -997,6 +1249,9 @@ export class BloomPass {
     this.uniformBuffer = null;
     this.lensFlareUniform?.destroy();
     this.lensFlareUniform = null;
+    this.dummyStorageTex?.destroy();
+    this.dummyStorageTex = null;
+    this.dummyStorageView = null;
     this.bindGroups.clear();
   }
 }

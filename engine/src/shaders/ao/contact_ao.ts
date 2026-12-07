@@ -27,7 +27,8 @@ import { XE_GTAO_NORMAL_MATH_WGSL } from "../xegtao/xegtao_preparation.js";
 
 export const CONTACT_AO_UNIFORM_BYTES = XE_GTAO_PREP_BYTES + 64; // 96 + 4*vec4 = 160 B
 export const CONTACT_AO_WG_SIZE = 16;
-export const CONTACT_AO_TILE_INTERIOR = 14;
+// V2-W2 (W2-E): Full 16x16 active tile with clamped 3x3 LDS bilateral (eliminates 30.6% wasted halo raymarching).
+export const CONTACT_AO_TILE_INTERIOR = 16;
 
 export function contactAoOutputExtent(
   width: number,
@@ -192,11 +193,7 @@ fn main(
 ) {
   let out_dims = params.extra.xy;
   let full_dims = vec2u(params.xe.viewport.xy);
-  let raw_coord = ${
-    doBilateral
-      ? `vec2i(group_id.xy * ${CONTACT_AO_TILE_INTERIOR}u) + vec2i(local_id.xy) - vec2i(1)`
-      : `vec2i(group_id.xy * ${CONTACT_AO_WG_SIZE}u + local_id.xy)`
-  };
+  let raw_coord = vec2i(group_id.xy * ${CONTACT_AO_WG_SIZE}u + local_id.xy);
   let coord = clamp(raw_coord, vec2i(0), vec2i(out_dims) - vec2i(1));
   let ucoord = vec2u(coord);
 
@@ -372,15 +369,8 @@ fn main(
   }
   workgroupBarrier();
 
-  // Interior 14x14 tile performs edge-preserving 3x3 LDS bilateral denoise (0 VRAM reads).
-  if (
-    local_id.x == 0u ||
-    local_id.y == 0u ||
-    local_id.x == ${CONTACT_AO_WG_SIZE - 1}u ||
-    local_id.y == ${CONTACT_AO_WG_SIZE - 1}u ||
-    any(raw_coord < vec2i(0)) ||
-    any(raw_coord >= vec2i(out_dims))
-  ) {
+  // Full 16x16 active tile performs edge-preserving 3x3 clamped LDS bilateral denoise (0 VRAM reads, 0 halo waste).
+  if (any(raw_coord < vec2i(0)) || any(raw_coord >= vec2i(out_dims))) {
     return;
   }
 
@@ -390,8 +380,10 @@ fn main(
     var wsum = 0.0;
     ${directional ? "var sum_val = vec4f(0.0);" : "var sum_vis = 0.0;"}
     for (var dy = -1; dy <= 1; dy++) {
+      let ny = u32(clamp(i32(local_id.y) + dy, 0, ${CONTACT_AO_WG_SIZE - 1}));
       for (var dx = -1; dx <= 1; dx++) {
-        let sidx = u32(i32(local_id.y) + dy) * ${CONTACT_AO_WG_SIZE}u + u32(i32(local_id.x) + dx);
+        let nx = u32(clamp(i32(local_id.x) + dx, 0, ${CONTACT_AO_WG_SIZE - 1}));
+        let sidx = ny * ${CONTACT_AO_WG_SIZE}u + nx;
         ${
           directional
             ? `let sz = wg_z[sidx];

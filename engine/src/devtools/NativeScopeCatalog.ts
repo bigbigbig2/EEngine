@@ -774,4 +774,6 @@ export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
   { id: 369, owner: "Transparency", name: "Transparency/separate translucency", domain: "gpu", role: "production" },
   { id: 370, owner: "Transparency", name: "Transparency/separate composite", domain: "gpu", role: "production" },
   { id: 371, owner: "ViewGeometryExecution", name: "Geometry/HW 1/8 VT Feedback", domain: "gpu", role: "production" },
+  { id: 372, owner: "OpaqueDeferredLightingPass", name: "Opaque deferred/GI half-res resolve", domain: "gpu", role: "production" },
+  { id: 373, owner: "EnvironmentResolvePass", name: "Environment/Sky-Only Early-Z", domain: "gpu", role: "production" },
 ];

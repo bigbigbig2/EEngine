@@ -133,15 +133,21 @@ test("Bloom upsamples each mip at its high input extent", () => {
     const preExposure = graph.import_resource("test/pre-exposure", { kind: "imported" }, {});
     const bloomResult = new BloomPass(device).addToGraph(graph, { scene: sceneColor, preExposure, width: 640, height: 360 });
     assert.ok(bloomResult !== null);
-    for (let level = 0; level < 4; level++) {
-      const node = Array.from({ length: graph.resourceNodeCount }, (_, id) => graph.getResourceNode(id)).find(
-        (node) => node.name === `Bloom/up${level}`,
-      );
-      assert.ok(node);
-      const descriptor = graph.getDescriptor(node.id);
-      assert.equal(descriptor.width, 640 >> (level + 1));
-      assert.equal(descriptor.height, 360 >> (level + 1));
-    }
+    const pyrNode = Array.from({ length: graph.resourceNodeCount }, (_, id) => graph.getResourceNode(id)).find(
+      (node) => node.name === "Bloom/pyramid",
+    );
+    const upNode = Array.from({ length: graph.resourceNodeCount }, (_, id) => graph.getResourceNode(id)).find(
+      (node) => node.name === "Bloom/up0",
+    );
+    assert.ok(pyrNode && upNode);
+    const pyrDesc = graph.getDescriptor(pyrNode.id);
+    const upDesc = graph.getDescriptor(upNode.id);
+    assert.equal(pyrDesc.width, 640 >> 1);
+    assert.equal(pyrDesc.height, 360 >> 1);
+    assert.equal(pyrDesc.mipLevelCount, 6);
+    assert.equal(upDesc.width, 640 >> 1);
+    assert.equal(upDesc.height, 360 >> 1);
+    assert.equal(upDesc.mipLevelCount, 5);
     assert.equal(
       Array.from({ length: graph.resourceNodeCount }, (_, id) => graph.getResourceNode(id)).some(
         (node) => node.name === "Bloom/bloom HDR",

@@ -5791,6 +5791,7 @@ export class Renderer {
         shadowProfile: vsmEnabled ? world.vsm!.profile : hasLit ? "shadow-disabled" : "off",
         localShadows: Boolean(localVsmPlan?.active && world.vsm?.atlasDepth),
         physicalEnvironment: world.physical !== null,
+        aerialPerspective: scene.physical_environment.aerialPerspectiveEnabled,
         clouds: cloudsEnabled,
         fog: fogEnabled,
         lightShafts: lightShaftsEnabled,

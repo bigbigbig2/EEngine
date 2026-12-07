@@ -26,6 +26,7 @@ import {
   OPAQUE_DEFERRED_RT3_FORMAT,
   OPAQUE_DEFERRED_SURFACE_STRIDE_BYTES,
   opaqueDeferredEnvGiWgsl,
+  opaqueDeferredHalfResGiWgsl,
   opaqueDeferredLocalLightWgsl,
 } from "../../.test-dist/shaders/opaque_deferred_lighting.js";
 
@@ -145,13 +146,20 @@ test("Pass 2A & 2B: Split MRT LocalLight early-out and Option A inline 4-tap bil
   assert.doesNotMatch(localNoVsmWgsl, /vsm_sample_local_shadow\(/);
   assert.doesNotMatch(localNoVsmWgsl, /vsm_atlas_depth/);
 
+  const halfGiWgsl = opaqueDeferredHalfResGiWgsl(NATIVE_GI_DIFFUSE_WGSL, false);
+  assert.match(halfGiWgsl, /native_gi_sample\(/);
+  assert.match(halfGiWgsl, /out_half_diff/);
+  assert.match(halfGiWgsl, /out_half_spec/);
+  assert.match(halfGiWgsl, /out_half_meta/);
+
   const envWgsl = opaqueDeferredEnvGiWgsl(deferredProfile, NATIVE_GI_DIFFUSE_WGSL);
   assert.match(envWgsl, /var deferred_rt0: texture_2d<f32>;/);
   assert.match(envWgsl, /var local_direct_in: texture_2d<f32>;/);
   assert.match(envWgsl, /var refl_resolved: texture_2d<f32>;/);
   assert.match(envWgsl, /var<storage, read> refl_work_surface: array<SssrWorkSurface>;/);
   assert.match(envWgsl, /fn deferred_sample_reflection\(/);
-  assert.match(envWgsl, /native_gi_sample\(/);
+  assert.match(envWgsl, /deferred_upsample_half_gi\(/);
+  assert.doesNotMatch(envWgsl, /native_gi_sample\(/);
   assert.match(envWgsl, /sample_native_environment_atlas\(/);
   assert.match(envWgsl, /smoothstep\(34\.0, 40\.0, view_depth\)/);
   assert.match(envWgsl, /textureStore\(hdr, vec2i\(pixel\), vec4f\(output_radiance, 1\.0\)\)/);

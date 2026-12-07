@@ -9,6 +9,7 @@ import {
 } from "../../.test-dist/shaders/native/native_surface.js";
 import {
   opaqueDeferredEnvGiWgsl,
+  opaqueDeferredHalfResGiWgsl,
   opaqueDeferredLocalLightWgsl,
   opaqueDeferredSunShadowWgsl
 } from "../../.test-dist/shaders/opaque_deferred_lighting.js";
@@ -23,17 +24,24 @@ const ENV_PROFILE = {
   reflections: "base-coat"
 };
 
-test("M4: Pass 2B Env/GI emits clean f32 fallback, valid f16 SH-L1 path, and zero-loss dead-IBL skips", () => {
+test("M4: Pass 2B Env/GI and Pass 2G Half-Res GI emit clean f32 fallback, valid f16 paths, and zero-loss dead-IBL skips", () => {
   const f32Code = opaqueDeferredEnvGiWgsl(ENV_PROFILE, NATIVE_GI_DIFFUSE_WGSL, false);
-  const f16Code = opaqueDeferredEnvGiWgsl(ENV_PROFILE, nativeGiDiffuseWgsl(true), true);
+  const f16Code = opaqueDeferredEnvGiWgsl(ENV_PROFILE, "", true);
+  const halfGiF32 = opaqueDeferredHalfResGiWgsl(NATIVE_GI_DIFFUSE_WGSL, false);
+  const halfGiF16 = opaqueDeferredHalfResGiWgsl(nativeGiDiffuseWgsl(true), true);
 
-  assert.doesNotMatch(f32Code, /\benable\s+f16\s*;/);
-  assert.doesNotMatch(f32Code, /\bvec[234]<f16>|\bf16\b/);
-  assert.match(f16Code.trimStart(), /^enable\s+f16\s*;/);
-  assert.match(f16Code, /\bvec4<f16>/);
-  assert.doesNotMatch(f16Code, /vec[234]<f16>\(\s*unpack2x16float/);
+  for (const code of [f32Code, halfGiF32]) {
+    assert.doesNotMatch(code, /\benable\s+f16\s*;/);
+    assert.doesNotMatch(code, /\bvec[234]<f16>|\bf16\b/);
+  }
+  for (const code of [f16Code, halfGiF16]) {
+    assert.match(code.trimStart(), /^enable\s+f16\s*;/);
+    assert.match(code, /\bvec4<f16>/);
+    assert.doesNotMatch(code, /vec[234]<f16>\(\s*unpack2x16float/);
+  }
 
   for (const code of [f32Code, f16Code]) {
+    assert.match(code, /deferred_upsample_half_gi\(/);
     assert.match(code, /if\s*\(gi_weight < 0\.9999\)/);
     assert.match(code, /if\s*\(gi_far_fade > 1\.0e-4 \|\| base_spec_occ > 1\.0e-4\)/);
     assert.match(code, /if\s*\(gi_far_fade > 1\.0e-4 \|\| coat_spec_occ > 1\.0e-4\)/);

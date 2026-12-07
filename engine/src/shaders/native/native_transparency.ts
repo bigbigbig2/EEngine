@@ -167,35 +167,51 @@ fn separate_pixel_light_tuple(index: u32, range_offset: u32, range_count: u32) -
   return local_data.ids[local_data.global_offset + (index - range_count)];
 }
 
-struct SeparateLightEval {
-  mrp_score: f32,
-  fast_diff: vec3f,
+fn separate_ggx_spec(n: vec3f, v: vec3f, l: vec3f, alpha: f32, f0: vec3f) -> vec3f {
+  let no_l = saturate(dot(n, l));
+  if (no_l <= 0.0) { return vec3f(0.0); }
+  let no_v = max(dot(n, v), 1.0e-4);
+  let h_raw = v + l;
+  let h_len2 = dot(h_raw, h_raw);
+  if (h_len2 <= 1.0e-10) { return vec3f(0.0); }
+  let h = h_raw * inverseSqrt(h_len2);
+  let no_h = saturate(dot(n, h));
+  let vo_h = saturate(dot(v, h));
+  let a2 = alpha * alpha;
+  let d_den = (no_h * no_h) * (a2 - 1.0) + 1.0;
+  let d = a2 / max(PI * d_den * d_den, 1.0e-8);
+  let gv = no_l * sqrt(no_v * no_v * (1.0 - a2) + a2);
+  let gl = no_v * sqrt(no_l * no_l * (1.0 - a2) + a2);
+  let vis = 0.5 / max(gv + gl, 1.0e-6);
+  let om = 1.0 - vo_h;
+  let om2 = om * om;
+  let f = f0 + (vec3f(1.0) - f0) * (om2 * om2 * om);
+  return f * (d * vis * no_l);
 }
 
-// Single-read fused Karis 2013 MRP score + fast cornerless multipole diffuse (reads each light ONCE).
-fn separate_eval_light_once(
+// V2-W2 (W2-D): Single-pass low-VGPR Karis MRP specular + fast multipole diffuse for Separate Translucency.
+// Avoids linking Heitz 4-edge LTC polygon clipping & local VSM into translucent fragment shaders.
+fn separate_accumulate_light(
   tuple: u32,
   geometry: SurfaceGeometry,
   material: StandardMaterial,
   occlusion: NativeSurfaceOcclusion,
   refl_n: vec3f,
   refl_dir: vec3f,
-  alpha_min: f32,
-  want_diff: bool
-) -> SeparateLightEval {
-  var out = SeparateLightEval(0.0, vec3f(0.0));
+  want_diff: bool,
+  reflected: ptr<function, ReflectedLight>
+) {
   let slot = tuple & 0xffffffu;
   let kind = tuple >> 24u;
   if (kind == 2u) {
     let source = ${RECT_AREA_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
-    let lum = separate_luma(source.color);
-    if (!(lum > 0.0)) { return out; }
+    if (!(separate_luma(source.color) > 0.0)) { return; }
     let two_sided = (source.flags & ${LIGHT_FLAG_TWO_SIDED}u) != 0u;
     let to_point = geometry.position - source.position;
     let emitter_cos_raw = dot(to_point, source.direction);
-    if (!two_sided && emitter_cos_raw <= 0.0) { return out; }
+    if (!two_sided && emitter_cos_raw <= 0.0) { return; }
     let max_z = dot(-to_point, refl_n) + abs(dot(source.right_half, refl_n)) + abs(dot(source.up_half, refl_n));
-    if (max_z <= 0.0) { return out; }
+    if (max_z <= 0.0) { return; }
     let rx = max(dot(source.right_half, source.right_half), 1.0e-8);
     let ry = max(dot(source.up_half, source.up_half), 1.0e-8);
     let inv_rx = 1.0 / rx;
@@ -207,7 +223,7 @@ fn separate_eval_light_once(
     let dist2 = dot(to_c, to_c);
     var range_window = 1.0;
     let has_cutoff = source.distance > 0.0 && source.distance < 1.0e18;
-    if (has_cutoff && dist2 >= source.distance * source.distance) { return out; }
+    if (has_cutoff && dist2 >= source.distance * source.distance) { return; }
     let inv_d = inverseSqrt(max(dist2, 1.0e-8));
     if (has_cutoff) {
       let ratio = (dist2 * inv_d) / source.distance;
@@ -227,26 +243,45 @@ fn separate_eval_light_once(
     }
     let to_mrp = mrp - geometry.position;
     let d_mrp2 = max(dot(to_mrp, to_mrp), 1.0e-6);
-    let inv_dmrp = inverseSqrt(d_mrp2);
-    let dir_mrp = to_mrp * inv_dmrp;
-    let r_dot_l = saturate(dot(refl_dir, dir_mrp));
-    let ang_r2 = clamp(area * RECIPROCAL_PI * (inv_dmrp * inv_dmrp), 0.0, 0.64);
-    let a_eff = max(alpha_min, 0.004) + 0.35 * ang_r2;
-    let k = a_eff / max(1.0 - r_dot_l + a_eff, 1.0e-4);
-    let solid = area / (area + PI * d_mrp2 + 1.0e-4);
-    out.mrp_score = lum * range_window * solid * (k * k) * max(dot(refl_n, dir_mrp), 0.05);
+    let dir_mrp = to_mrp * inverseSqrt(d_mrp2);
+    let d_c2 = max(dot(to_point, to_point), 1.0e-6);
+    let inv_dc = inverseSqrt(d_c2);
+    let cos_l = select(saturate(emitter_cos_raw * inv_dc), abs(emitter_cos_raw) * inv_dc, two_sided);
+    let omega_eff = (area * max(cos_l, 0.1)) / (area + d_mrp2);
+    let sin_theta = sqrt(clamp(omega_eff * RECIPROCAL_PI, 0.0, 1.0));
+    let alpha_s = clamp(material.roughness * material.roughness, 0.004, 1.0);
+    let alpha_p = clamp(alpha_s + 0.5 * sin_theta, 0.004, 1.0);
+    let spec_norm = (alpha_s / alpha_p) * (alpha_s / alpha_p);
+    let vis_mrp = native_micro_visibility(dir_mrp, occlusion);
+    var spec_out = separate_ggx_spec(
+      geometry.shading_normal,
+      geometry.view_direction,
+      dir_mrp,
+      alpha_s,
+      material.specularF0
+    ) * (source.color * (range_window * omega_eff * spec_norm * vis_mrp));
+    if (material.coatFactor > 0.0) {
+      let coat_a = clamp(material.coatRoughness * material.coatRoughness, 0.004, 1.0);
+      let coat_ap = clamp(coat_a + 0.5 * sin_theta, 0.004, 1.0);
+      let coat_norm = (coat_a / coat_ap) * (coat_a / coat_ap);
+      spec_out += separate_ggx_spec(
+        material.coatNormal,
+        geometry.view_direction,
+        dir_mrp,
+        coat_a,
+        vec3f(0.04)
+      ) * (source.color * (range_window * omega_eff * coat_norm * material.coatFactor * vis_mrp));
+    }
+    (*reflected).specular += spec_out;
     if (want_diff) {
       let dir = select(-source.direction, to_c * inv_d, dist2 > 1.0e-8);
       let no_l = saturate(dot(geometry.shading_normal, dir));
       if (no_l > 0.0) {
-        let d_c2 = max(dot(to_point, to_point), 1.0e-6);
-        let inv_dc = inverseSqrt(d_c2);
-        let cos_l = select(saturate(emitter_cos_raw * inv_dc), abs(emitter_cos_raw) * inv_dc, two_sided);
         let form_factor = (area * cos_l * no_l) / (area + PI * max(dist2, 0.35 * d_c2));
-        out.fast_diff = source.color * material.diffuse * (form_factor * range_window * native_micro_visibility(dir, occlusion));
+        (*reflected).diffuse += source.color * material.diffuse * (form_factor * range_window * native_micro_visibility(dir, occlusion));
       }
     }
-    return out;
+    return;
   }
   var incident: GpuPrimitiveTypeTable;
   if (kind == 0u) {
@@ -256,21 +291,9 @@ fn separate_eval_light_once(
     let source = ${SPOT_LIGHT_DESCRIPTOR.marshalling_method_read}(&node, slot);
     incident = get_spot_light_info(source, geometry.position);
   }
-  let lum = separate_luma(incident.color);
-  if (!(lum > 0.0)) { return out; }
-  let no_l = dot(refl_n, incident.direction);
-  if (no_l <= 0.0) { return out; }
-  let r_dot_l = saturate(dot(refl_dir, incident.direction));
-  let a_eff = max(alpha_min, 0.004) + incident.radius * incident.radius;
-  let k = a_eff / max(1.0 - r_dot_l + a_eff, 1.0e-4);
-  out.mrp_score = lum * (k * k) * max(no_l, 0.05);
-  if (want_diff) {
-    let diff_nol = saturate(dot(geometry.shading_normal, incident.direction));
-    if (diff_nol > 0.0) {
-      out.fast_diff = incident.color * material.diffuse * (diff_nol * RECIPROCAL_PI * native_micro_visibility(incident.direction, occlusion));
-    }
-  }
-  return out;
+  if (!(separate_luma(incident.color) > 0.0)) { return; }
+  incident.color *= native_micro_visibility(incident.direction, occlusion);
+  re_direct_physical(incident, geometry, material, reflected);
 }
 
 fn separate_translucency_ambient_fill(
@@ -342,51 +365,15 @@ fn separate_translucency_direct(
     range = ${clusterLookupExpr};
   }
   let k_pix = separate_pixel_light_count(range.count);
-  var top0 = 0xffffffffu;
-  var top1 = 0xffffffffu;
-  if (k_pix == 1u) {
-    top0 = separate_pixel_light_tuple(0u, range.offset, range.count);
-  } else if (k_pix == 2u) {
-    top0 = separate_pixel_light_tuple(0u, range.offset, range.count);
-    top1 = separate_pixel_light_tuple(1u, range.offset, range.count);
-  } else if (k_pix > 2u) {
+  if (k_pix > 0u) {
     let refl_n = select(geometry.shading_normal, material.coatNormal, material.coatFactor > 0.0 && material.coatRoughness < material.roughness);
     let refl_dir = reflect(-geometry.view_direction, refl_n);
-    let rough_min = select(material.roughness, min(material.roughness, material.coatRoughness), material.coatFactor > 0.0);
-    let alpha_min = rough_min * rough_min;
     let want_diff = any(material.diffuse > vec3f(1.0e-4));
-    var top0_s = 0.0;
-    var top1_s = 0.0;
-    var top0_diff = vec3f(0.0);
-    var top1_diff = vec3f(0.0);
-    var total_fast_diff = vec3f(0.0);
-    let scan_n = min(k_pix, 32u);
+    let scan_n = min(k_pix, 16u);
     for (var i = 0u; i < scan_n; i++) {
       let tuple = separate_pixel_light_tuple(i, range.offset, range.count);
-      let ev = separate_eval_light_once(tuple, geometry, material, occlusion, refl_n, refl_dir, alpha_min, want_diff);
-      total_fast_diff += ev.fast_diff;
-      if (ev.mrp_score > top0_s) {
-        top1_s = top0_s;
-        top1 = top0;
-        top1_diff = top0_diff;
-        top0_s = ev.mrp_score;
-        top0 = tuple;
-        top0_diff = ev.fast_diff;
-      } else if (ev.mrp_score > top1_s) {
-        top1_s = ev.mrp_score;
-        top1 = tuple;
-        top1_diff = ev.fast_diff;
-      }
+      separate_accumulate_light(tuple, geometry, material, occlusion, refl_n, refl_dir, want_diff, &reflected);
     }
-    reflected.diffuse += max(total_fast_diff - top0_diff - top1_diff, vec3f(0.0));
-  }
-  // Single call site to native_local_accumulate (prevents 3x LTC inlining & fragment VGPR spill!).
-  var ltc_ctx: LtcPixelContext;
-  ltc_ctx.ready = false;
-  for (var si = 0u; si < 2u; si++) {
-    let cur = select(top1, top0, si == 0u);
-    if (cur == 0xffffffffu) { continue; }
-    native_local_accumulate(cur, geometry, material, occlusion, pixel, &ltc_ctx, &reflected);
   }
   let emissive = select(material.emissive, vec3f(0.0), shading_view.lighting_mode == 4u);
   return reflected.diffuse + reflected.specular + ambient_fill_rad + emissive;
@@ -438,7 +425,7 @@ export function nativeTransparencyDescriptor(
     unlit: profile.unlit,
     reactive: false,
     finalPixel: false,
-    vsmFilter: profile.vsmFilter,
+    vsmFilter: isSeparate ? ("point" as const) : profile.vsmFilter,
     physicalSun: profile.physical && !profile.unlit,
     forward: true,
     clouds: profile.clouds,
@@ -446,6 +433,7 @@ export function nativeTransparencyDescriptor(
     reflections: "off" as const,
     costSlice: "G" as const
   };
+  const hasMappedNormal = Boolean(effectiveProgram.outputs.normalTS || effectiveProgram.outputs.coatNormalTS);
   // Explicit forward specialization reuses eager Sun and complete material math,
   // without compute diagnostic, screen AO/GI, SSSR or temporal side effects.
   const rawShared = isShadingPhase
@@ -523,6 +511,7 @@ export function nativeTransparencyDescriptor(
     feedback: phaseNeedsFeedback,
     voidOutput: profile.layers === "insert",
     needsWorldPosition: profile.layers !== "insert",
+    needsTangent: isShadingPhase && !profile.unlit && hasMappedNormal,
     lightingLayout: [
       ...layout,
       ...ambientFillBindings,
@@ -671,7 +660,7 @@ ${
     profile.unlit
       ? ""
       : `
-  let basis = mat3x3f(tangent, cross(normal, tangent) * tangent_w, normal);
+  ${hasMappedNormal ? "let basis = mat3x3f(tangent, cross(normal, tangent) * tangent_w, normal);" : ""}
   let resolved_position = position;
     let resolved = NativeForwardReceiver(fragment.flags, vec4f(geometric, 0.0));
   var sun_visibility = 1.0;

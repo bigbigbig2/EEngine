@@ -281,7 +281,7 @@ export function nativeGiDiffuseWgsl(useF16 = false): string {
   const H3 = useF16 ? "vec3<f16>" : "vec3f";
   const H4 = useF16 ? "vec4<f16>" : "vec4f";
   const l0Eps = useF16 ? "1e-4" : "1e-6";
-  const len2Eps = useF16 ? "1e-7" : "1e-20";
+  const len2Eps = useF16 ? "1e-4" : "1e-20";
   const rEps = useF16 ? "1e-3" : "1e-5";
   const qEps = useF16 ? "1e-4" : "1e-6";
   return /* wgsl */ `

@@ -375,7 +375,11 @@ fn eval_ambient_fill_lighting(
       contrib += mat_diffuse * diffuse_ao * diff_ff * base_atten;
     }
     if (include_base_spec) {
-      let spec_cov = ambient_fill_ray_box_cov(d, dir, right_u, up_u, hw, hh, h_abs, refl, mat_roughness, diff_ff);
+      let max_sf = max(spec_brdf_weight.x, max(spec_brdf_weight.y, spec_brdf_weight.z));
+      var spec_cov = diff_ff;
+      if (mat_roughness < 0.65 || max_sf > 0.08) {
+        spec_cov = ambient_fill_ray_box_cov(d, dir, right_u, up_u, hw, hh, h_abs, refl, mat_roughness, diff_ff);
+      }
       contrib += spec_brdf_weight * base_spec_ao * spec_cov * base_atten;
     }
     if (include_coat_spec) {

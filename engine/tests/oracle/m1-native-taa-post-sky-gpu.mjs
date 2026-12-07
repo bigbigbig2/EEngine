@@ -318,7 +318,10 @@ export async function runM1NativeTaaPostSkyGpu(sharedDevice) {
     await stepFrames(2);
     const graphWithBloom = renderer.mainFrameGraphEvidence();
     const activePassesBloom = graphWithBloom.dump.passes.filter((p) => !p.culled).map((p) => p.name);
-    assert.ok(activePassesBloom.includes("Bloom/upsample 0"), "Half-res Bloom/up0 produced");
+    assert.ok(
+      activePassesBloom.includes("Bloom/SPD upsample") || activePassesBloom.includes("Bloom/upsample 0"),
+      "Half-res Bloom/up0 produced",
+    );
     assert.ok(
       !activePassesBloom.includes("Bloom/composite HDR"),
       "Full-screen Bloom/composite HDR eliminated",

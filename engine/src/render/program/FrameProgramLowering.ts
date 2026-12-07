@@ -2756,7 +2756,17 @@ function compileSceneGraph(
             ? { ...cloudProducts, selection: bind("cloud-selection", (f) => f.environment!.clouds!) }
             : undefined,
           temporal: finalTemporal,
-          settings: bind("environment-resolve-settings", (bindings) => bindings.authoredBackground!)
+          settings: bind("environment-resolve-settings", (bindings) => bindings.authoredBackground!),
+          skyOnlyInPlace:
+            usesDeferred &&
+            !hasOit &&
+            !finalTemporal &&
+            !cloudProducts &&
+            !request.fog &&
+            lightShaftsResource === undefined &&
+            !request.hasGroundCover &&
+            !request.hasImpostors &&
+            (!request.physicalEnvironment || request.aerialPerspective === false)
         });
       });
   const aoTemporalPreview = request.debugView === RenderDebugViewValue.AmbientOcclusionTemporal;

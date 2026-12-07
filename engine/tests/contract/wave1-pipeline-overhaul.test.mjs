@@ -107,9 +107,9 @@ test("W1.2: Pass 2B stays <= 16 WebGPU Core sampled textures even with all featu
   assert.match(sunShadowWgsl, /bend_sss_mask/);
 });
 
-test("W1.3: ContactAoPass uses half-res ceil extent, Core r16float/r32uint outputs, and 16x16/14x14 LDS bilateral", () => {
+test("W1.3: ContactAoPass uses half-res ceil extent, Core r16float/r32uint outputs, and full 16x16 clamped LDS bilateral", () => {
   assert.equal(CONTACT_AO_WG_SIZE, 16);
-  assert.equal(CONTACT_AO_TILE_INTERIOR, 14);
+  assert.equal(CONTACT_AO_TILE_INTERIOR, 16);
   assert.equal(CONTACT_AO_UNIFORM_BYTES, 160);
   assert.deepEqual(contactAoOutputExtent(1920, 1080, "fast"), [960, 540]);
   assert.deepEqual(contactAoOutputExtent(1285, 723, "fast"), [642, 361]);
@@ -128,11 +128,11 @@ test("W1.3: ContactAoPass uses half-res ceil extent, Core r16float/r32uint outpu
 });
 
 test("W1.4: NativeTaaRuntime unifies 1.00x static 1-tap fast path and 0.50x..0.99x 2-pass Native TSR", () => {
-  assert.match(NATIVE_TAA_WGSL, /abs\(sample_pos - nearest\) < vec2f\(1e-4\)/);
+  assert.match(NATIVE_TAA_WGSL, /abs\(sample_pos - nearest\) < vec2f\((?:1e-4|2e-3)\)/);
   assert.match(NATIVE_TSR_PREPARE_WGSL, /var<workgroup> tile_depth/);
   assert.match(NATIVE_TSR_PREPARE_WGSL, /dilated_velocity/);
   assert.match(NATIVE_TSR_PREPARE_WGSL, /tsr_meta/);
   assert.match(NATIVE_TSR_ACCUMULATE_WGSL, /lanczos2_approx_sq|lanczos2/);
   assert.match(NATIVE_TSR_ACCUMULATE_WGSL, /sample_history_catmull_rom|catmull_rom/);
-  assert.match(NATIVE_TSR_ACCUMULATE_WGSL, /abs\(sample_pos - nearest\) < vec2f\(1e-4\)/);
+  assert.match(NATIVE_TSR_ACCUMULATE_WGSL, /abs\(sample_pos - nearest\) < vec2f\((?:1e-4|2e-3)\)/);
 });

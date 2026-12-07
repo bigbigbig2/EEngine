@@ -141,6 +141,7 @@ export type FrameProgramRequest = FrameProgramBase &
         /** Scheme A Local Light VSM (PointLight 6-face + SpotLight 1-face). */
         localShadows?: boolean;
         physicalEnvironment: boolean;
+        aerialPerspective?: boolean;
         clouds?: boolean;
         fog?: boolean;
         lightShafts?: boolean;
@@ -891,6 +892,7 @@ function structuralKey(request: FrameProgramRequest): string {
     request.shadowProfile ?? "off",
     !!request.localShadows,
     request.physicalEnvironment,
+    request.aerialPerspective !== false,
     !!request.clouds,
     !!request.fog,
     !!request.lightShafts,
