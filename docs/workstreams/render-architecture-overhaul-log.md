@@ -263,3 +263,42 @@ state: current
     - `sponza_1080p_0.67x`：**`8.753 ms / 71.85 FPS`**（vs W3 `9.478 ms` **`-0.725 ms`**）；
     - `sponza_1080p_1.00x`：**`14.806 ms / 65.45 FPS`**（vs W3 `15.915 ms` **`-1.109 ms`**，vs Pass 2B `14.528 ms` `+0.278 ms`）。
   - **视觉验收**：5 张 1080p 无 HUD 截屏（`wave4-warehouse-1080p-100-pallets.png`、`wave4-warehouse-1080p-067-pallets.png`、`wave4-warehouse-1080p-100-sunbeam.png`、`wave4-bistro-1080p-100-full.png`、`wave4-sponza-1080p-100-full.png`）逐张目视复核完好——Warehouse 屋顶钢桁架、货架托盘、环氧反光与光束阴影、Bistro 藤蔓/灯串/铁艺护栏/摩托车、Sponza 拱门光影均无裂隙、无丢面、无闪烁，0 报错。
+
+
+---
+
+## 2026-12-07 · 波次 5 闭合（`7cd7059e` · 全 5 波次收官 · 解析反弹面光折叠 + `bevy_solari` ReSTIR DI + Post-TSR 单趟 Separate Translucency）
+
+- **关键实施（完整架构闭环，旧链原子切换）**：
+  1. **W5.1 宏观反弹面光解析折叠**（新建 `ambient_fill.ts`，更新 `RectAreaLight.ts`、`index.ts`、`FinalPixelAbi.ts`、`LightDatabase.ts`、`FrameProgramBindings.ts`、`RendererCore.ts`、`FrameProgramLowering.ts`、`NativeSurface.ts`、`AppearanceProgramRegistry.ts`、`OpaqueDeferredLightingPass.ts`、`opaque_deferred_lighting.ts`）：
+     - `RectAreaLight` 新增 `areaRole: "auto" | "direct" | "ambientFill"`（默认 `"auto"`），`GPULightCollection` 自动将无阴影、无限距、建筑尺度（`min(w,h) >= 16 m && area >= 400 m²`）的宏观反弹面光（上限 4 盏，超限溢出回直算）折叠进 `272 B AmbientFillUniform`（`@binding(27)`），将 Warehouse `local_data.global_count` 从 `2 → 0` 并剔除出 ReSTIR 候选集；
+     - `AMBIENT_FILL_WGSL` 直接读取模块级 `ambient_fill` uniform（避免 272 B 按值局部栈溢写），以顺序 2 寄存器 Heitz & Hill 有理边 Stokes 矢量辐照度 + 零 `acos` Hermite 球冠地平线裁剪（全点位精度 `< 3.5%`）求值漫反射，叠加射线-平面 GGX 柔和覆盒求值基底与清漆掠射光泽；Pass 2B 增加 `ambientFill?: boolean` 场景特化（Bistro/Sponza `0.000 ms` 零开销）并在 Phase 3B 复用 DFG/SpecAO 避免与 GI `gi_probe` 寄存器重叠。
+  2. **W5.2 Whole-Light 离散 Analytic-LTC ReSTIR DI**（新建 `restir_di.ts`，更新 `NativeScopeCatalog.ts` Scope `367/368`、`vsm_local_sampling.ts`、`opaque_deferred_lighting.ts`、`OpaqueDeferredLightingPass.ts`、`NativeSurface.ts`、`FrameProgramLowering.ts`）：
+     - 忠实移植 `bevy_solari`（`c7627bd5f31bad130988b8643dbdf64cb1762970` · MIT/Apache-2.0）防御式 GRIS Pairwise MIS（`|J| === 1`）与 `Capsaicin`（`914b9159` · MIT）`M <= 20/30` 蓄水池，设计 `16 B/px rgba32uint` 自包含蓄水池（内嵌 `light_tuple`、IEEE-754 f32 `W`、`p_hat*preExp` f16、`linear_depth` f16、`M`、`vis_ok`、`id_tag10`、`oct8_normal`，0 `prev_gbuf` 与 0 邻居 G-Buffer 读）；
+     - **Mode A**（`!localShadows && 2 < K <= 16`，`0 B` 蓄水池显存）：1-Pass 精确集群 IGN-CDF RIS + `1.5 KiB` 协作 `var<workgroup> wg_lights[16]` 预解包缓存 + 无偏半粗糙金属反射峰 `p_hat` 增强 + 单调用点着色；
+     - **Mode B**（`localShadows || K > 16`，`2 × 16 B/px` 惰性蓄水池）：Pass 2A-1（仅读 RT2/Depth/InstanceID/PrevReservoir，0 RT0/RT1/LTC/VSM，`M <= 20` 三重拒绝）+ Pass 2A-2（3 邻域 Vogel-Disk 防御式 GRIS Pairwise MIS `M <= 30`、Phase 1 Local VSM + Top-2 镜面 1-Tap 硬件双线性对比 + 可见性反馈与 Phase 2 纯预阴影 LTC 寄存器分离、`publicationTopologyRevision` 自动重置）；
+     - 全模式内置 C¹ `[0.25, 0.35]` 能量守恒（`glossy_w + (1 - glossy_w) === 1.0`）Karis 2013 MRP Top-2 确定性精确 LTC 护栏，保留环氧清漆与抛光金属锐利无沸腾高光；`N <= 2` 夹具保留直算路径。
+  3. **W5.3 Post-TSR 单趟 Separate Translucency + 按需 Layered OIT**（更新 `StandardMaterial.ts`、`CanonicalMaterial.ts`、`index.ts`、`GpuRenderWorld.ts`、`AppearanceProgramRegistry.ts`、`GpuNativeMaterialPublication.ts`、`GpuNativeMaterialScene.ts`、`native_transparency.ts`、`NativeTransparency.ts`、`NativeScopeCatalog.ts` Scope `369/370`、`FrameProgram.ts`、`FrameProgramBindings.ts`、`FrameProgramLowering.ts`、`RendererCore.ts`）：
+     - `StandardMaterial` 新增 `transparency_order: "separate" | "oit"`（默认 `"separate"`），`GpuRenderWorld` O(1) 增量维护 `oitInstanceCount` 与 `separateTranslucencyCount`；
+     - 当 `oitInstanceCount === 0`（Warehouse/Bistro/Sponza 等常规场景）时彻底跳过 6 张 OIT 缓冲分配（**`0 B` OIT 显存，直省 `132.7 MiB`**）、解锁 `frameUsesInlineTemporalClassification`（`OIT=0 / EnvRes=0 / TClass=0`）并解除 `NativeTaaRuntime` `transparent_receiver` 劫持；
+     - Separate Translucency 位于 Post-TSR 阶段（先于 VT finalize / 降水 / 测光 / Bloom / Present）：`DrawSide.Double` 单 Pass 内 `front → back` 自排序、单次读融合 MRP Top-2 精确 LTC + 多极漫反 + `AmbientFillUniform`、`1.00×` 无抖动投影直混 `reconstructedRadiance`、`0.67×` 抖动补偿全屏硬件混合合成至 `postTranslucencyHdr`；`transparency_order = "oit"` 按需保留完整 Layered OIT 路径。
+- **否决方案与实测回溯**：
+  - **否决每像素直读 `GPUDatabase` + 3–6× 内联着色/VSM（首版实测）**：首版未缓存 `GPUDatabase` 且多调用点内联导致 Mode A 达 `7.13 ms`、Mode B 达 `11.33+2.03 ms`；改用 `1.5 KiB` 协作 LDS 预解包缓存 + 清除全部动态索引局部数组 + 单调用点着色/单点 VSM 后，Mode A 骤降至 **`4.164 ms`（较波次 4 暴力 `7.686 ms` 降 `-45.8%`）**。
+  - **否决 `eval_ambient_fill_lighting(af: AmbientFillUniform)` 按值传参**：272 B 结构体按值传参触发 DXC 每像素局部栈溢写，令 Pass 2B 暴涨至 `6.175 ms`、`SepTrans` 达 `1.490 ms`；改为直接读取模块级 `ambient_fill` uniform 并消除 Phase 3 重复 DFG/SpecAO 调用与 `acos` 后，Pass 2B 回降至 `5.215 ms`、`SepTrans` 降至 `1.181 ms`（0.67× `0.708 ms`、720p `0.436 ms`）。
+  - **否决 Pass 2A + Pass 2B 合并（§8.2 Turing VGPR 门禁）**：实测 Pass 2B 已紧贴 Turing 64-VGPR 占空比台阶，合并必引发寄存器溢写，故永久维持解耦。
+  - **修复 Mode A 半粗糙金属（`r ∈ [0.35, 0.55]`）单像素高光噪点**：首版漫反代理 `p_hat` 在右侧暗色货架边缘偶发白色噪点；在 Mode A 单像素 RIS `p_hat` 内加入无偏反射对齐镜面峰项（保持严格数学无偏）后 100% 根除。
+- **验证与实测（`.local/validation/engine-wave5-final-2026-12-07/wave5-results.json`，NVIDIA Turing 串行，0 控制台/页/GPU 报错）**：
+  - 静态与合同：`tsc --noEmit`（0 错）、`npm --prefix engine run build:test`、`npm run check:docs` PASS；点名运行波次 5 直接相关 7 份 Node 单测/合同（含新建 `ambient-fill-folding`、`restir-di-abi` 20k 次 GRIS 偏差 `< 0.5%`、`separate-translucency-routing`）**`36/36` PASS**（按规则未跑全库测试）。
+  - 串行真机 WebGPU Oracle（**7/7 全 PASS**）：
+    - 新建 **`restir-di-parity`**（Mode A 均值偏差 **`0.297% <= 2.5%`**、`0 B` 蓄水池、环氧清漆 60 帧闪烁 **`0.054% <= 0.5%`**、Mode B 64 灯 `1,572,864 B = 2 × 16 B/px` + 可见性反馈 PASS）；
+    - 新建 **`separate-translucency`**（`oitResourcesCount = 0`、`1.00×` & `0.67×` 移动玻璃后背景差 **`1/255 <= 1/255`**、双面自排序与深度裁切 PASS）；
+    - `local-vsm`（`95.988%` 暗化、`0.0089%` 接缝、`0.313 ms` 稳态、`0 B` 空闲）、`sssr-phase12-production`（5/5）、`transparency-m2-renderer`（显式 `"oit"`）、`transparency-fragment-feedback`、`transparency-working-set` 全 PASS。
+  - **三场景真·全特效就绪 Turing 实测对比（vs 波次 4 `8d2097a7` & 大重构前初始基线，0 报错）**：
+    - `warehouse_720p_0.67x`：**`10.834 ms / 73.53 FPS`**（vs W4 `11.697 ms` **`-0.863 ms`**；vs 初始 `17.59 ms / 52.4 FPS` **`-6.76 ms (-38.4%)`**；Pass 2A `1.577 → 0.830 ms (-47.4%)`，SepTrans `0.436 + 0.057 ms`，环氧闪烁 `0.19%`，OIT `0 B`）；
+    - `warehouse_1080p_0.67x`：**`18.589 ms / 51.56 FPS`**（vs W4 `19.794 ms / 48.08 FPS` **`-1.205 ms`**；vs 初始 `36.43 ms / 20.8 FPS` **`-17.84 ms (-49.0% / 2.48× FPS)`**；Pass 2A `3.479 → 1.877 ms (-46.0%)`，SepTrans `0.708 + 0.164 ms`，环氧闪烁 `0.18%`，OIT `0 B`）；
+    - `warehouse_1080p_1.00x`：**`30.425 ms / 32.75 FPS`**（vs W4 `32.997 ms / 30.05 FPS` **`-2.572 ms`**；vs 初始 `51.97 ms / 18.3 FPS` **`-21.55 ms (-41.5% / 1.79× FPS)`**；Pass 2A `7.686 → 4.164 ms (-45.8%)`，SepTrans `1.181 ms`，全屏闪烁 `>4 = 0.54% / >12 = 0.35%`，**环氧地面 `>4 = 0.11%`**，OIT `0 B` / ReSTIR `0 B`）；
+    - `warehouse_1080p_1.00x_sunbeam`：**`43.272 ms`**（vs W4 `44.321 ms` **`-1.049 ms`**）；
+    - `warehouse_1080p_1.00x_localShadows`（Mode B 2-Pass ReSTIR DI + Local VSM）：**`37.649 ms / 26.70 FPS`**（`2A-1 = 1.393 ms`, `2A-2 = 10.054 ms`, `restir = 63.28 MiB`, OIT `0 B`）；
+    - `bistro_1080p_1.00x`：**`17.422 ms / 55.62 FPS`**（vs W4 `17.505 ms` `-0.083 ms`，Pass 2B `2.685 ms`，OIT `0 B`）；`bistro_1080p_0.67x`：**`12.151 ms / 72.07 FPS`**；
+    - `sponza_1080p_0.67x`：**`8.598 ms`**（vs W4 `8.753 ms` `-0.155 ms`，Pass 2B `0.854 ms`，OIT `0 B`）；`sponza_1080p_1.00x`：**`14.935 ms / 65.49 FPS`**（Pass 2B `1.819 ms`，OIT `0 B`）。
+  - **视觉验收**：6 张 1080p 无 HUD 截屏（`wave5-warehouse-1080p-100-pallets.png`、`wave5-warehouse-1080p-067-pallets.png`、`wave5-warehouse-1080p-100-sunbeam.png`、`wave5-warehouse-1080p-100-localShadows.png`、`wave5-bistro-1080p-100-full.png`、`wave5-sponza-1080p-100-full.png`）逐张目视复核完好——环氧地坪高棚灯倒影锐利无沸腾、屋顶柔和漫反完整、货架无噪点、天窗与 IBC 桶透明清晰无拉丝、`?localShadows=1` 局部软阴影干净、Bistro 与 Sponza 零退化，0 报错。
