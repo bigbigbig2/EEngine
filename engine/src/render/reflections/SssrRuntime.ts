@@ -7,7 +7,12 @@ import {
   type ResourceAccounting,
   type ResourceHandle
 } from "../../gpu/ResourceAccounting.js";
-import { NATIVE_TEMPORAL_SEED_FORMAT } from "../../gpu/FinalPixelAbi.js";
+import {
+  NATIVE_TEMPORAL_IDENTITY_FORMAT,
+  NATIVE_TEMPORAL_SEED_FORMAT,
+  NATIVE_TEMPORAL_SEED_VIEW_BYTES
+} from "../../gpu/FinalPixelAbi.js";
+import { GPU_INSTANCE_RECORD_STRIDE } from "../../gpu/GpuInstanceAbi.js";
 import { sssrClassifyWgsl } from "../../shaders/sssr/sssr_classify.js";
 import { SSSR_INTERSECT_WGSL, sssrIntersectWgsl } from "../../shaders/sssr/sssr_intersect.js";
 import { SSSR_WORK_PREPARE_WGSL } from "../../shaders/sssr/sssr_work_prepare.js";
@@ -73,6 +78,9 @@ export interface SssrFrameInput {
   readonly response: GPUTexture;
   readonly identity: GPUTexture;
   readonly previousIdentity: GPUTexture;
+  readonly seedView?: GPUBuffer;
+  readonly instanceRevs?: GPUBuffer;
+  readonly sourceInstances?: GPUBuffer;
   readonly currentExposure: GPUBuffer;
   readonly previousExposure: GPUBuffer;
   readonly camera: SssrCamera;
@@ -167,6 +175,7 @@ interface PendingFrame {
  * prepare -> encode -> successful commit / abort is one scene-frame transaction. */
 interface SssrPrograms {
   readonly commonLayout: GPUBindGroupLayout;
+  readonly temporalCommonLayout: GPUBindGroupLayout;
   readonly stages: Map<Stage, GPUBindGroupLayout>;
   readonly pipelines: Record<Stage, GPUComputePipeline>;
   readonly preparation: Map<Stage, Promise<GPUComputePipeline>>;
@@ -180,8 +189,12 @@ export class SssrRuntime {
   private readonly noiseTables: GPUBuffer;
   private readonly noise: GPUTexture;
   private readonly dummyDiagnostic: GPUBuffer;
+  private readonly dummySeedView: GPUBuffer;
+  private readonly dummyInstanceRevs: GPUBuffer;
+  private readonly dummySourceInstances: GPUBuffer;
   private readonly environmentSampler: GPUSampler;
   private readonly commonLayout: GPUBindGroupLayout;
+  private readonly temporalCommonLayout: GPUBindGroupLayout;
   private readonly initializationFence: Promise<void>;
   private pipelines!: Record<Stage, GPUComputePipeline>;
   private readonly stageLayouts: Map<Stage, GPUBindGroupLayout>;
@@ -242,6 +255,19 @@ export class SssrRuntime {
           sampled(7, "depth")
         ]
       });
+    this.temporalCommonLayout =
+      programs?.temporalCommonLayout ??
+      device.createBindGroupLayout({
+        label: "SSSR/temporal frame products",
+        entries: [
+          uniform(0),
+          storage(3, false),
+          storage(4, false),
+          storage(5, false),
+          sampled(6, "uint"),
+          sampled(7, "depth")
+        ]
+      });
     this.noiseTables = device.createBuffer({
       label: "SSSR/pinned Sobol and scrambling",
       size: tables.byteLength,
@@ -263,6 +289,21 @@ export class SssrRuntime {
       usage: GPUBufferUsage.STORAGE
     });
     this.track(this.dummyDiagnostic, "buffer", 4);
+    this.dummySeedView = device.createBuffer({
+      label: "SSSR/dummy seed view",
+      size: NATIVE_TEMPORAL_SEED_VIEW_BYTES,
+      usage: GPUBufferUsage.UNIFORM
+    });
+    this.dummyInstanceRevs = device.createBuffer({
+      label: "SSSR/dummy instance revs",
+      size: 16,
+      usage: GPUBufferUsage.STORAGE
+    });
+    this.dummySourceInstances = device.createBuffer({
+      label: "SSSR/dummy source instances",
+      size: GPU_INSTANCE_RECORD_STRIDE,
+      usage: GPUBufferUsage.STORAGE
+    });
   }
 
   static async create(
@@ -294,6 +335,7 @@ export class SssrRuntime {
     if (!programs) {
       programs = runtime.initializePipelines(opticalProfile).then(() => ({
         commonLayout: runtime.commonLayout,
+        temporalCommonLayout: runtime.temporalCommonLayout,
         stages: runtime.stageLayouts,
         pipelines: runtime.pipelines,
         preparation: runtime.stagePreparation
@@ -430,7 +472,10 @@ export class SssrRuntime {
           output(9, "rgba16float"),
           storage(10, true),
           storage(11, false),
-          storage(12, false)
+          uniform(12),
+          uniform(13),
+          storage(14, false),
+          storage(15, false)
         ],
         true
       ],
@@ -475,7 +520,9 @@ export class SssrRuntime {
               this.device.createComputePipelineAsync({
                 label: `SSSR/${stage}`,
                 layout: this.device.createPipelineLayout({
-                  bindGroupLayouts: common ? [this.commonLayout, layout] : [layout]
+                  bindGroupLayouts: common
+                    ? [stage === "temporal" ? this.temporalCommonLayout : this.commonLayout, layout]
+                    : [layout]
                 }),
                 compute: {
                   module: this.device.createShaderModule({ label: `SSSR/${stage}`, code }),
@@ -612,10 +659,9 @@ export class SssrRuntime {
       ...(input.output ? [[input.output, "rgba16float"] as const] : []),
       [input.depth, "depth32float"],
       [input.opaqueRadiance, "rgba16float"],
-      [input.seed, NATIVE_TEMPORAL_SEED_FORMAT],
       [input.response, "rgba8unorm"],
-      [input.identity, "rgba32uint"],
-      [input.previousIdentity, "rgba32uint"]
+      [input.identity, NATIVE_TEMPORAL_IDENTITY_FORMAT],
+      [input.previousIdentity, NATIVE_TEMPORAL_IDENTITY_FORMAT]
     ];
     for (const [texture, format] of textures) {
       if (
@@ -628,6 +674,15 @@ export class SssrRuntime {
       ) {
         throw new RangeError(`SSSR input ${format} does not match the complete viewport/usage`);
       }
+    }
+    if (
+      input.seed.format !== NATIVE_TEMPORAL_SEED_FORMAT ||
+      input.seed.depthOrArrayLayers !== 1 ||
+      input.seed.sampleCount !== 1 ||
+      (input.seed.usage & GPUTextureUsage.TEXTURE_BINDING) === 0 ||
+      !((input.seed.width === input.width && input.seed.height === input.height) || (input.seed.width === 1 && input.seed.height === 1))
+    ) {
+      throw new RangeError(`SSSR input ${NATIVE_TEMPORAL_SEED_FORMAT} does not match dynamic velocity or 1x1 dummy contract`);
     }
     if (
       input.nearestDepth.format !== "rg32float" ||
@@ -870,7 +925,7 @@ export class SssrRuntime {
       const args = buffer(
         "indirect trace and filter",
         SSSR_INDIRECT_ARGS_BYTES,
-        GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_SRC
+        GPUBufferUsage.STORAGE | GPUBufferUsage.UNIFORM | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_SRC
       );
       const outputTexture = borrowedOutput ? undefined : texture("corrected opaque", "rgba16float");
       let gpuBytes = buffers.reduce((bytes, resource) => bytes + resource.size, 0);
@@ -1083,10 +1138,11 @@ export class SssrRuntime {
           ]
         }).end();
       }
+      const temporalCommon = this.temporalCommonGroup(set, input, lobe);
       this.dispatchCommon(
         encoder,
         "temporal",
-        common,
+        temporalCommon,
         [
           [0, this.view(set.raw)],
           [1, this.view(resources.radiance[this.readIndex])],
@@ -1100,7 +1156,10 @@ export class SssrRuntime {
           [9, this.view(resources.statistics[write])],
           [10, debug],
           [11, { buffer: set.activeTiles }],
-          [12, { buffer: set.args }]
+          [12, { buffer: set.args }],
+          [13, { buffer: input.seedView ?? this.dummySeedView, size: NATIVE_TEMPORAL_SEED_VIEW_BYTES }],
+          [14, { buffer: input.instanceRevs ?? this.dummyInstanceRevs }],
+          [15, { buffer: input.sourceInstances ?? this.dummySourceInstances }]
         ],
         0,
         0,
@@ -1158,6 +1217,20 @@ export class SssrRuntime {
         { binding: 0, resource: { buffer: set.uniforms[lobe]! } },
         { binding: 1, resource: { buffer: input.receivers, size: set.capacity.receiverBytes } },
         { binding: 2, resource: this.view(input.nearestDepth) },
+        { binding: 3, resource: { buffer: input.currentExposure, size: 4 } },
+        { binding: 4, resource: { buffer: input.previousExposure, size: 4 } },
+        { binding: 5, resource: { buffer: set.surfaces[this.requirePending().write] } },
+        { binding: 6, resource: this.view(input.identity) },
+        { binding: 7, resource: this.view(input.depth) }
+      ]
+    });
+  }
+
+  private temporalCommonGroup(set: Workset, input: SssrFrameInput, lobe: number): GPUBindGroup {
+    return this.groups.create(this.device, {
+      layout: this.temporalCommonLayout,
+      entries: [
+        { binding: 0, resource: { buffer: set.uniforms[lobe]! } },
         { binding: 3, resource: { buffer: input.currentExposure, size: 4 } },
         { binding: 4, resource: { buffer: input.previousExposure, size: 4 } },
         { binding: 5, resource: { buffer: set.surfaces[this.requirePending().write] } },
@@ -1408,6 +1481,9 @@ export class SssrRuntime {
       this.releaseResource(this.noiseTables);
       this.releaseResource(this.noise);
       this.releaseResource(this.dummyDiagnostic);
+      this.dummySeedView.destroy();
+      this.dummyInstanceRevs.destroy();
+      this.dummySourceInstances.destroy();
       this.globalsAlive = false;
     };
     void (this.lastFence ?? this.initializationFence).then(releaseGlobals, releaseGlobals);

@@ -45,8 +45,8 @@ fn transparent_occupancy(@builtin(global_invocation_id) id: vec3u) {
   if record.instance_slot >= arrayLength(&instances) { return; }
   let instance = instances[record.instance_slot];
   if instance.generation != work.control.generation { return; }
-  let transform = eengine_instance_current_object_to_world(instance.source);
-  let bound = transparent_receiver_bounds(record, instance.source);
+  let transform = hot_instance_object_to_world(instance);
+  let bound = transparent_receiver_bounds(record, vec3f(0.0), vec3f(0.0));
   let local_center = (bound.low + bound.high) * 0.5;
   let local_radius = length((bound.high - bound.low) * 0.5);
   let center = (parameters.view * transform * vec4f(local_center, 1.0)).xyz;
@@ -107,7 +107,6 @@ struct WorkSettings {
 @group(0) @binding(4) var<storage, read_write> scratch: array<atomic<u32>>;
 @group(0) @binding(5) var<storage, read_write> lookup: array<LocalLightLookup>;
 @group(0) @binding(6) var<storage, read_write> indirect: array<u32>;
-@group(0) @binding(7) var winner: texture_2d<u32>;
 @group(0) @binding(8) var depth: texture_depth_2d;
 
 fn fail(flag: u32) {
@@ -277,7 +276,7 @@ fn occupancy(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_inde
     let pixel = tile_origin + vec2u(sample & 31u, sample >> 5u);
     if all(pixel < parameters.grid.xy) {
       let d = textureLoad(depth, vec2i(pixel), 0);
-      if (d > 0.0 && textureLoad(winner, vec2i(pixel), 0).x != 0xffffffffu) {
+      if (d > 0.0) {
         let z = parameters.depth.w / (d + parameters.depth.z);
         let slice = u32(clamp(floor(log2(max(z, near_z) / near_z) * inv_log_ratio), 0.0, 23.0));
         mask |= 1u << slice;

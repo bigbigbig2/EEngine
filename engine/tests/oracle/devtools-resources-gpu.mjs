@@ -13,7 +13,7 @@ export async function runDevToolsResourcesGpu(device) {
     undefined,
     {},
     undefined,
-    undefined,
+    { promoteSmallVirtualTextures: false },
     await evaluationImageKernels()
   );
   const { runtime, observations } = graphics.instrumentation;

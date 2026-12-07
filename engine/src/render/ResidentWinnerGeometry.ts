@@ -12,6 +12,7 @@ export function nativeWinnerGeometry(execution: ViewGeometryExecution,
     completion: execution.refs,
     residentClusters: execution.resident,
     instances: execution.instances,
-    banks: product.banks as readonly [GPUBuffer, GPUBuffer, GPUBuffer, GPUBuffer]
+    sourceInstances: execution.scene.instances,
+    banks: product.banks
   };
 }

@@ -180,7 +180,7 @@ export class PhysicalEnvironmentRuntime {
       !sameVec3(active.sunIrradiance, snapshot.sunIrradiance) ||
       !sameCelestial(active, snapshot);
 
-    // Upload the 176 B uniform BEFORE dispatching LUT compute passes.
+    // Upload the 208 B uniform BEFORE dispatching LUT compute passes.
     if (writeBuffer !== undefined) {
       writeBuffer(this.parameters, packed);
       this.parametersUploadedInRecord = true;

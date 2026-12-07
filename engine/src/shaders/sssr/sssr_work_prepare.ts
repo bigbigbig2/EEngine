@@ -24,7 +24,7 @@ var<workgroup> prefix: array<u32, 64>;
 var<workgroup> ray_base: u32;
 struct SssrCandidate {
   base: vec4f,
-  identity: vec4u,
+  identity: u32,
 }
 fn candidate_demand(index: u32, flags: u32) -> bool {
   return (flags & 1u) != 0u &&
@@ -70,7 +70,7 @@ fn prepare_surface(coordinate: vec2u) -> SssrWorkSurface {
       let pixel = first + vec2u(candidate_index % 2u, candidate_index / 2u);
       if (all(pixel < frame.dimensions.xy)) {
         let index = pixel.y * frame.dimensions.x + pixel.x;
-        candidates[candidate_index] = SssrCandidate(sssr_receiver_guide(index, 0u), textureLoad(identity, vec2i(pixel), 0));
+        candidates[candidate_index] = SssrCandidate(sssr_receiver_guide(index, 0u), textureLoad(identity, vec2i(pixel), 0).x);
       }
     }
     for (var index = 0u; index < 4u; index++) {
@@ -84,7 +84,7 @@ fn prepare_surface(coordinate: vec2u) -> SssrWorkSurface {
           continue;
         }
         let candidate = candidates[other];
-        if (all(candidate.identity == receiver.identity) && dot(receiver.base.xyz, candidate.base.xyz) > 0.9) {
+        if (candidate.identity == receiver.identity && dot(receiver.base.xyz, candidate.base.xyz) > 0.9) {
           support++;
         }
       }

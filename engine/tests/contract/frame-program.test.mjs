@@ -223,7 +223,7 @@ test("manual AO profiles select strict half-res output formats and structural id
   assert.notEqual(fast.key, reference.key);
   assert.equal(fast.facts.find((fact) => fact.product === "indirect-visibility").format, "rg16float");
   assert.deepEqual(fast.facts.find((fact) => fact.product === "indirect-visibility").extent, [320, 180]);
-  assert.equal(reference.facts.find((fact) => fact.product === "indirect-visibility").format, "r32uint");
+  assert.equal(reference.facts.find((fact) => fact.product === "indirect-visibility").format, "rg32uint");
   assert.throws(() => buildFrameProgram({ ...scene, aoProfile: "adaptive" }), /manual fixed profile/);
 });
 
@@ -536,7 +536,7 @@ test("Frame Program lowering wires owner resource contracts through Present", ()
       },
     },
     visibilityCounters: { addToGraph() {} },
-    surface: { neutralLightingEntries: [], prepareFrameNow() {}, encode() {} },
+    surface: { tiles: { prepareNow() {}, encode() {} }, neutralLightingEntries: [], prepareFrameNow() {}, encode() {} },
     radiometry: {
       importPreviousExposure(_graph, bind) {
         return bind("previous-exposure", (runtime) => runtime.readBuffer());
@@ -701,7 +701,7 @@ test("Frame Program lowering wires owner resource contracts through Present", ()
   assert.equal(dump.resources.find((entry) => entry.name === "test/NativeTSR history").binding, "native-taa/history");
   const lut = { transmittance: {}, multiScattering: {}, worldSkyView: {}, irradiance: {} };
   const environment = {
-    parameters: { size: 176 },
+    parameters: { size: 208 },
     luts: { views: lut },
     atmosphereView: { skyView: {}, aerialPerspective: {} },
     ibl: { specularTexture: {}, views: { diffuse: {}, specular: {}, dfg: {} } },

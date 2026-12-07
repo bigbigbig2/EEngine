@@ -4,7 +4,7 @@ import { VIEW_GEOMETRY_WGSL, viewGeometryWideCounterAdd } from "../gpu/ViewGeome
 import { VIRTUAL_GEOMETRY_PRODUCT_WGSL } from "./virtual_geometry_product.js";
 import { hierarchyShadowLodWgsl } from "./hierarchy_lod.js";
 import { HZB_FOOTPRINT_WGSL } from "./hzb_footprint.js";
-import { RESIDENT_GEOMETRY_WGSL, residentGeometryBanks } from "./resident_geometry.js";
+import { RESIDENT_CLUSTER_WGSL } from "../gpu/ResidentClusterAbi.js";
 import { GEOMETRY_PAGE_DEMAND_WGSL } from "../gpu/GeometryPageDemandAbiV1.js";
 import { SHADOW_TILE_QUERY_WGSL } from "./shadow_tile_domain.js";
 
@@ -15,7 +15,7 @@ import { SHADOW_TILE_QUERY_WGSL } from "./shadow_tile_domain.js";
  * Queue capacity is a GPU fact (review 10.20): work a full node, group or ref
  * queue cannot hold is dropped and counted in traversal_dropped, never a
  * failed frame; the renderer widens SSE while drops continue. */
-export function viewGeometrySelectionWgsl(banks: number): string {
+export function viewGeometrySelectionWgsl(_banks = 1): string {
   return /* wgsl */ `
 ${GPU_INSTANCE_RECORD_WGSL}
 ${GPU_FRAME_INSTANCE_WGSL}
@@ -23,8 +23,7 @@ ${VIEW_GEOMETRY_WGSL}
 ${VIRTUAL_GEOMETRY_PRODUCT_WGSL}
 ${hierarchyShadowLodWgsl()}
 ${HZB_FOOTPRINT_WGSL}
-${residentGeometryBanks(0, 8, banks)}
-${RESIDENT_GEOMETRY_WGSL}
+${RESIDENT_CLUSTER_WGSL}
 ${GEOMETRY_PAGE_DEMAND_WGSL}
 ${SHADOW_TILE_QUERY_WGSL.replace("@group(2) @binding(15)", "@group(1) @binding(3)")}
 struct SelectionSettings {
@@ -52,6 +51,8 @@ struct TraversalTasks {
 @group(0) @binding(6) var<storage, read_write> output: ViewClusterQueue;
 // First words are per-batch atomic counts, followed by 8-word reject records.
 @group(0) @binding(7) var<storage, read_write> rejected: array<atomic<u32>>;
+// Cold immutable scene instances (0 bank bindings needed: refine_group_id lives in HotCullCluster!).
+@group(0) @binding(8) var<storage, read> source_instances: array<EEngineInstanceRecord>;
 @group(1) @binding(0) var hzb: texture_2d<f32>;
 @group(1) @binding(1) var<storage, read_write> demand: array<atomic<u32>>;
 @group(1) @binding(2) var<storage, read_write> demand_mask: EEngineGeometryPageDemandMaskV1;
@@ -124,13 +125,13 @@ fn selection_cone_occluded(low: vec3f, high: vec3f, cone: u32, eye_obj: vec3f) -
   let guard = (dist + radius + length(eye_obj)) * 1e-4;
   return dot(to_center, unpacked.xyz) >= unpacked.w * dist + radius + guard;
 }
-fn selection_hzb_clip_matrix(instance: EEngineFrameInstanceRecord, transform: mat4x4f) -> mat4x4f {
+fn selection_hzb_clip_matrix(slot: u32, instance: EEngineFrameInstanceRecord, transform: mat4x4f) -> mat4x4f {
   if selection.batch.w != 0u {
-    return instance.object_to_clip;
+    return view.world_to_clip * transform;
   }
   var prev_model = transform;
-  if !eengine_instance_motion_identity(instance.source) {
-    prev_model = eengine_instance_previous_from_current(instance.source) * transform;
+  if !hot_instance_motion_identity(instance) {
+    prev_model = eengine_instance_previous_from_current(source_instances[slot]) * transform;
   }
   return selection.previous_world_to_clip * prev_model;
 }
@@ -261,33 +262,34 @@ fn select_nodes(@builtin(workgroup_id) workgroup: vec3u, @builtin(num_workgroups
       seed = tasks.records[phase * selection.tasks.x + task];
     }
     let instance = instances[seed.x];
-    let transform = eengine_instance_current_object_to_world(instance.source);
-    let asset = eengine_geometry_product_resolve_asset_v1(&metadata, seed.y, eengine_instance_geometry_generation(instance.source));
+    let transform = hot_instance_object_to_world(instance);
+    let geom_gen = eengine_instance_geometry_generation(source_instances[seed.x]);
+    let asset = eengine_geometry_product_resolve_asset_v1(&metadata, seed.y, geom_gen);
     let node = eengine_virtual_hierarchy_node_v1(&metadata, asset, seed.z);
-    let valid = eengine_instance_active(instance.source) && instance.generation == selection.frame.x &&
-      (instance.source.flags & selection.frame.y) == selection.frame.y && (instance.source.flags & selection.frame.z) == 0u;
+    let valid = hot_instance_active(instance) && instance.generation == selection.frame.x &&
+      (instance.flags & selection.frame.y) == selection.frame.y && (instance.flags & selection.frame.z) == 0u;
     let shadow_mode = view.orthographic.w != 0.0;
     let effective_sse = select(
       view.sse.x,
       view.sse.x * shadow_alpha_tested_lod_scale(),
-      shadow_mode && (instance.source.flags & ${GPU_INSTANCE_FLAGS.AlphaTested}u) != 0u
+      shadow_mode && (instance.flags & ${GPU_INSTANCE_FLAGS.AlphaTested}u) != 0u
     );
-    var node_wind_pad = selection_wind_pad(instance.source.flags);
+    var node_wind_pad = selection_wind_pad(instance.flags);
     var node_static_only = false;
     if (shadow_mode) {
-      let node_shadow_wpo = shadow_wpo_weight(transform[3].xyz, instance.source.flags);
+      let node_shadow_wpo = shadow_wpo_weight(transform[3].xyz, instance.flags);
       node_wind_pad = max(shadow_tiles.wpo_control.z, 0.0) * node_shadow_wpo;
       node_static_only = node_shadow_wpo <= 0.0;
     }
     if !asset.valid || !node.valid { atomicOr(&output.control.status, 1u); }
     else if valid && selection_frontier_node(seed.z) && selection_bounds_visible(node.bounds_min, node.bounds_max, transform, node_wind_pad, node_static_only) &&
-      (((instance.source.flags & 64u) != 0u) || hierarchy_projected_error_pixels(node.max_parent_error, hierarchy_transform_sphere(node.bounds_sphere, transform),
-        hierarchy_conservative_scale(transform), &view) > effective_sse) {
+      (((instance.flags & 64u) != 0u) || hierarchy_projected_error_pixels(node.max_parent_error, hierarchy_transform_sphere(node.bounds_sphere, transform),
+        instance.conservative_scale, &view) > effective_sse) {
       var visible = true;
       if (selection.batch.w != 0u || selection.reject.w != 0u) &&
-        selection_wind_pad(instance.source.flags) <= 0.0 &&
-        (selection.batch.w != 0u || eengine_instance_motion_valid(instance.source)) &&
-        selection_occluded_clip(node.bounds_min, node.bounds_max, selection_hzb_clip_matrix(instance, transform)) {
+        selection_wind_pad(instance.flags) <= 0.0 &&
+        (selection.batch.w != 0u || hot_instance_motion_valid(instance)) &&
+        selection_occluded_clip(node.bounds_min, node.bounds_max, selection_hzb_clip_matrix(seed.x, instance, transform)) {
         if selection.batch.w != 0u { visible = false; }
         else { visible = !selection_reject(seed.x, seed.y, seed.z, vec4u(0xffffffffu), 0u); }
       }
@@ -297,8 +299,8 @@ fn select_nodes(@builtin(workgroup_id) workgroup: vec3u, @builtin(num_workgroups
           let group = eengine_virtual_group_v1(&metadata, asset, group_id);
           if !group.valid { atomicOr(&output.control.status, 1u); }
           else {
-            let error_pixels = select(selection_group_error(asset, group_id, transform),
-              3.402823466e38, (instance.source.flags & 64u) != 0u);
+            let error_pixels = select(selection_group_error_scaled(asset, group_id, transform, instance.conservative_scale),
+              3.402823466e38, (instance.flags & 64u) != 0u);
             if error_pixels > effective_sse {
               let location = eengine_geometry_product_lookup_page_heap_v1(&metadata, asset, group.page_id);
               if (group.flags & EENGINE_VIRTUAL_GROUP_EFFECTIVE) != 0u && location.valid {
@@ -387,8 +389,9 @@ fn select_groups(@builtin(workgroup_id) workgroup: vec3u, @builtin(num_workgroup
   // publish refs, demand, masks or counters for the repeated group.
   let seed = tasks.records[selection.tasks.x * 2u + min(task, group_count - 1u)];
   let instance = instances[seed.x];
-  let transform = eengine_instance_current_object_to_world(instance.source);
-  let asset = eengine_geometry_product_resolve_asset_v1(&metadata, seed.y, eengine_instance_geometry_generation(instance.source));
+  let transform = hot_instance_object_to_world(instance);
+  let geom_gen = eengine_instance_geometry_generation(source_instances[seed.x]);
+  let asset = eengine_geometry_product_resolve_asset_v1(&metadata, seed.y, geom_gen);
   let node = eengine_virtual_hierarchy_node_v1(&metadata, asset, seed.z);
   let global_group = eengine_virtual_node_group_id_v1(node);
   let group = eengine_virtual_group_v1(&metadata, asset, global_group);
@@ -403,44 +406,46 @@ fn select_groups(@builtin(workgroup_id) workgroup: vec3u, @builtin(num_workgroup
   // Do not initialize or scan the 128-cluster capacity tail for small foliage
   // groups. Invalid metadata still rejects the frame; inactive lanes still
   // participate in every workgroup barrier without publishing a repeated task.
-  let det = instance.normal_x.w;
+  let c0 = instance.affine_0.xyz;
+  let c1 = instance.affine_1.xyz;
+  let c2 = instance.affine_2.xyz;
+  let n0 = cross(c1, c2);
+  let det = dot(c0, n0);
   let shadow_mode = view.orthographic.w != 0.0;
   let effective_group_sse = select(
     view.sse.x,
     view.sse.x * shadow_alpha_tested_lod_scale(),
-    shadow_mode && (instance.source.flags & ${GPU_INSTANCE_FLAGS.AlphaTested}u) != 0u
+    shadow_mode && (instance.flags & ${GPU_INSTANCE_FLAGS.AlphaTested}u) != 0u
   );
-  var group_wind_pad = selection_wind_pad(instance.source.flags);
+  var group_wind_pad = selection_wind_pad(instance.flags);
   var group_static_only = false;
   if (shadow_mode) {
-    let group_shadow_wpo = shadow_wpo_weight(transform[3].xyz, instance.source.flags);
+    let group_shadow_wpo = shadow_wpo_weight(transform[3].xyz, instance.flags);
     group_wind_pad = max(shadow_tiles.wpo_control.z, 0.0) * group_shadow_wpo;
     group_static_only = group_shadow_wpo <= 0.0;
   }
   let cone_enabled = (view.hzb.w & 1u) != 0u && view.orthographic.y <= 0.5 &&
-    (instance.source.flags & (${GPU_INSTANCE_FLAGS.DoubleSided}u | ${GPU_INSTANCE_FLAGS.WindAnimated}u)) == 0u && abs(det) > 1e-12;
+    (instance.flags & (${GPU_INSTANCE_FLAGS.DoubleSided}u | ${GPU_INSTANCE_FLAGS.WindAnimated}u)) == 0u && abs(det) > 1e-12;
   var eye_obj = vec3f(0.0);
   if cone_enabled {
     let d_eye = view.camera_position.xyz - transform[3].xyz;
-    eye_obj = vec3f(
-      dot(instance.normal_x.xyz, d_eye),
-      dot(instance.normal_y, d_eye),
-      dot(instance.normal_z.xyz, d_eye)
-    ) / det;
+    let n1 = cross(c2, c0);
+    let n2 = cross(c0, c1);
+    eye_obj = vec3f(dot(n0, d_eye), dot(n1, d_eye), dot(n2, d_eye)) / det;
   }
   let cluster_count = select(0u, min(count, 128u), group_live && group_valid);
-  let abs_t0 = abs(transform[0].xyz);
-  let abs_t1 = abs(transform[1].xyz);
-  let abs_t2 = abs(transform[2].xyz);
+  let abs_t0 = abs(c0);
+  let abs_t1 = abs(c1);
+  let abs_t2 = abs(c2);
   let abs_t3 = abs(transform[3].xyz);
-  let transform_scale = hierarchy_conservative_scale(transform);
+  let transform_scale = instance.conservative_scale;
   let table_group_base = metadata[metadata[4u] + asset.product_table_slot * 16u + 8u];
   let hzb_enabled = (selection.batch.w != 0u || selection.reject.w != 0u) &&
-    selection_wind_pad(instance.source.flags) <= 0.0 &&
-    (selection.batch.w != 0u || eengine_instance_motion_valid(instance.source));
+    selection_wind_pad(instance.flags) <= 0.0 &&
+    (selection.batch.w != 0u || hot_instance_motion_valid(instance));
   var hzb_clip_mat = mat4x4f();
   if hzb_enabled && cluster_count > 0u {
-    hzb_clip_mat = selection_hzb_clip_matrix(instance, transform);
+    hzb_clip_mat = selection_hzb_clip_matrix(seed.x, instance, transform);
   }
   let mask_base = group_lane * 4u;
   var lane_keep_mask = 0u;
@@ -456,34 +461,30 @@ fn select_groups(@builtin(workgroup_id) workgroup: vec3u, @builtin(num_workgroup
       selected = (atomicLoad(&rejected[seed.w + 3u + local / 32u]) & (1u << (local & 31u))) != 0u;
     }
     if selected {
-      let c_at = (first + local) * RESIDENT_CLUSTER_WORDS;
-      let c_gen = resident_heap[c_at + 10u];
-      let c_id = resident_heap[c_at + 8u];
-      if c_gen != location.descriptor_generation || c_id != first_cluster + local {
+      let c_slot = first + local;
+      let c_meta = cold_cluster_meta_read(&resident_heap, c_slot);
+      if c_meta.generation != location.descriptor_generation || c_meta.cluster_id != first_cluster + local {
         atomicOr(&output.control.status, 4u); selected = false;
       } else {
-        let c_min = bitcast<vec3f>(vec3u(resident_heap[c_at + 12u], resident_heap[c_at + 13u], resident_heap[c_at + 14u]));
-        let c_max = bitcast<vec3f>(vec3u(resident_heap[c_at + 15u], resident_heap[c_at + 16u], resident_heap[c_at + 17u]));
+        let c_cull = hot_cull_cluster_read(&resident_heap, c_slot);
+        let c_min = c_cull.bounds_min;
+        let c_max = c_cull.bounds_max;
         selected = selection_bounds_visible_precomputed(
           c_min, c_max, transform,
           abs_t0, abs_t1, abs_t2, abs_t3, group_wind_pad, group_static_only
         );
-        if selected && cone_enabled {
-          let c_cone = resident_heap[c_at + 18u];
-          if c_cone != 0u {
-            selected = !selection_cone_occluded(c_min, c_max, c_cone, eye_obj);
-          }
+        if selected && cone_enabled && c_cull.cone != 0u {
+          selected = !selection_cone_occluded(c_min, c_max, c_cull.cone, eye_obj);
         }
         if selected {
-          let header = location.byte_offset + group.offset_in_page + 64u + local * 56u; // V5 meshlet header (GEOMETRY_V5_MESHLET_HEADER_BYTES)
-          let fine_local = resident_bank_word(location.bank_index, (header + 12u) / 4u);
+          let fine_local = c_cull.refine_group_id;
           if fine_local != 0xffffffffu {
             let fine = eengine_virtual_refine_group_v1(&metadata, asset, fine_local);
             if !fine.valid { atomicOr(&output.control.status, 1u); selected = false; }
             else {
               let fine_location = eengine_geometry_product_lookup_page_heap_v1(&metadata, asset, fine.page_id);
               if fine_location.valid && (fine.flags & EENGINE_VIRTUAL_GROUP_EFFECTIVE) != 0u {
-                selected = (instance.source.flags & 64u) == 0u &&
+                selected = (instance.flags & 64u) == 0u &&
                   selection_group_error_scaled(asset, table_group_base + fine_local, transform, transform_scale) <= effective_group_sse;
               }
             }
@@ -491,7 +492,7 @@ fn select_groups(@builtin(workgroup_id) workgroup: vec3u, @builtin(num_workgroup
         }
         if selected && selection.batch.w != 0u { atomicAdd(&output.control.current_cluster_tests, 1u); }
         if selected {
-          vertices = resident_heap[c_at + 3u] & 255u;
+          vertices = resident_heap[c_slot * HOT_RASTER_CLUSTER_WORDS + 3u] & 255u;
           if hzb_enabled &&
             selection_occluded_clip(c_min, c_max, hzb_clip_mat) {
             if selection.batch.w == 0u {

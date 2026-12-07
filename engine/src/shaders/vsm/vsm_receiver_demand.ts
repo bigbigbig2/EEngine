@@ -4,6 +4,8 @@ import { VSM_MAX_CLIP_LEVELS, VSM_SPATIAL_HEADER_WORDS } from "../../gpu/GpuVsmP
 import { VSM_FILTER_SUPPORT_WGSL } from "./vsm_filter_support.js";
 import { VSM_BLOCKER_OFFSETS_WGSL } from "../../gpu/GpuVsmFilterAbi.js";
 import { GPU_INSTANCE_FLAGS, GPU_INSTANCE_RECORD_WGSL } from "../../gpu/GpuInstanceAbi.js";
+import { GPU_FRAME_INSTANCE_WGSL } from "../../gpu/GpuFrameInstanceAbi.js";
+import { NATIVE_TEMPORAL_GROUND_COVER_SENTINEL } from "../../gpu/FinalPixelAbi.js";
 import { GPU_VISIBILITY_KEY_WGSL } from "../../gpu/GpuVisibilityKeyAbi.js";
 import { VSM_PAGE_TABLE_WGSL } from "./vsm_page_table.js";
 
@@ -62,6 +64,7 @@ ${VSM_PAGE_TABLE_WGSL}
 ${VSM_BLOCKER_OFFSETS_WGSL}
 ${VSM_FILTER_SUPPORT_WGSL}
 ${GPU_INSTANCE_RECORD_WGSL}
+${GPU_FRAME_INSTANCE_WGSL}
 ${GPU_VISIBILITY_KEY_WGSL}
 ${transparentReceiverBoundsWgsl(10)}
 
@@ -96,7 +99,7 @@ struct Constants {
 
 @group(0) @binding(0) var<uniform> camera: Camera;
 @group(0) @binding(1) var receiver_depth: texture_depth_2d;
-@group(0) @binding(2) var visibility_key: texture_2d<u32>;
+@group(0) @binding(2) var instance_id_tex: texture_2d<u32>;
 @group(0) @binding(3) var<uniform> constants: Constants;
 @group(0) @binding(4) var<storage, read_write> requested: array<atomic<u32>>;
 @group(0) @binding(5) var<storage, read> meshlet_work: ViewClusterQueueRead;
@@ -106,6 +109,7 @@ struct Constants {
 @group(0) @binding(11) var<storage, read_write> receiver_minimum_depth: array<atomic<u32>>;
 @group(0) @binding(12) var<storage, read> receiver_seeds: array<u32>;
 @group(0) @binding(13) var<storage, read> spatial_coverage: array<u32>;
+@group(0) @binding(14) var<storage, read> frame_instances: array<EEngineFrameInstanceRecord>;
 
 fn receiver_page_may_filter(page: u32) -> bool {
   let entries = constants.control.x * vsm_entries_per_clip_level(constants.dimensions.w);
@@ -163,16 +167,15 @@ fn receiver_pages(id: vec3u) -> vec2u {
   if (!(depth > 0.0 && depth <= 1.0)) {
     return vec2u(VSM_INVALID_SLOT);
   }
-  let key = textureLoad(visibility_key, pixel, 0).xy;
-  let decoded = eengine_visibility_key_decode(key);
-  if decoded.valid == 0u || meshlet_work.control.status != 0u || meshlet_work.control.generation == 0u {
+  let raw_id = textureLoad(instance_id_tex, pixel, 0).x;
+  if (raw_id == 0u || raw_id >= ${NATIVE_TEMPORAL_GROUND_COVER_SENTINEL}u) {
     return vec2u(VSM_INVALID_SLOT);
   }
-  let instance_slot = decoded.instance_slot;
-  if (instance_slot >= arrayLength(&instances)) {
+  let instance_slot = raw_id - 1u;
+  if (instance_slot >= arrayLength(&frame_instances)) {
     return vec2u(VSM_INVALID_SLOT);
   }
-  let flags = instances[instance_slot].flags;
+  let flags = frame_instances[instance_slot].flags;
   if ((flags & ${GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.ReceivesShadow}u) != ${GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.ReceivesShadow}u ||
       (flags & ${GPU_INSTANCE_FLAGS.Transparent}u) != 0u || eengine_instance_shading_bin_id(flags) < 4u) {
     return vec2u(VSM_INVALID_SLOT);
@@ -265,7 +268,7 @@ fn transparent_bounds(@builtin(global_invocation_id) id: vec3u) {
   if work.instance_slot >= arrayLength(&instances) { return; }
   let instance = instances[work.instance_slot];
   if (instance.flags & 5u) != 5u || eengine_instance_shading_bin_id(instance.flags) < 4u { return; }
-  let bound = transparent_receiver_bounds(work, instance);
+  let bound = transparent_receiver_bounds(work, instance.bounds_min.xyz, instance.bounds_max.xyz);
   let transform = constants.light_view * eengine_instance_current_object_to_world(instance);
   var minimum = vec2f(1e30);
   var maximum = vec2f(-1e30);

@@ -36,7 +36,7 @@ import {
 } from "../../shaders/atmosphere/precipitation.js";
 import { ViewGeometryExecution } from "../ViewGeometryExecution.js";
 
-const BANK_COUNT = 4;
+import { activeGeometryBankCount } from "../../gpu/GeometryProductBytePool.js";
 
 export interface PrecipitationOcclusionStageInput {
   readonly active: boolean;
@@ -120,10 +120,15 @@ interface SharedPipelines {
   readonly packPipeline: PreparedComputePipeline;
 }
 
-const pipelineCache = new WeakMap<GPUDevice, SharedPipelines>();
+const pipelineCache = new WeakMap<GPUDevice, Map<number, SharedPipelines>>();
 
-function obtainPipelines(device: GPUDevice): SharedPipelines {
-  const cached = pipelineCache.get(device);
+function obtainPipelines(device: GPUDevice, bankCount = activeGeometryBankCount(device)): SharedPipelines {
+  let byBank = pipelineCache.get(device);
+  if (!byBank) {
+    byBank = new Map();
+    pipelineCache.set(device, byBank);
+  }
+  const cached = byBank.get(bankCount);
   if (cached) {
     return cached;
   }
@@ -171,7 +176,7 @@ function obtainPipelines(device: GPUDevice): SharedPipelines {
       buffer: { type: "read-only-storage" },
     },
   ];
-  for (let bank = 0; bank < BANK_COUNT; bank++) {
+  for (let bank = 0; bank < bankCount; bank++) {
     depthEntries.push({
       binding: 4 + bank,
       visibility: GPUShaderStage.VERTEX,
@@ -195,7 +200,7 @@ function obtainPipelines(device: GPUDevice): SharedPipelines {
 
   const depthModule = device.createShaderModule({
     label: "PrecipitationOcclusion/DepthVertex",
-    code: precipitationOcclusionDepthWgsl(BANK_COUNT),
+    code: precipitationOcclusionDepthWgsl(bankCount),
   });
   const depthPipeline = new PreparedRenderPipeline(device, {
     label: "PrecipitationOcclusion/DepthOnly",
@@ -243,7 +248,7 @@ function obtainPipelines(device: GPUDevice): SharedPipelines {
     depthPipeline,
     packPipeline,
   };
-  pipelineCache.set(device, created);
+  byBank.set(bankCount, created);
   return created;
 }
 
@@ -538,9 +543,8 @@ export class PrecipitationOcclusionPass {
       { binding: 2, resource: { buffer: execution.resident } },
       { binding: 3, resource: { buffer: execution.instances } },
     ];
-    for (let bank = 0; bank < BANK_COUNT; bank++) {
-      const bankBuf = product.banks[bank] ?? product.banks[0]!;
-      depthEntries.push({ binding: 4 + bank, resource: { buffer: bankBuf } });
+    for (let bank = 0; bank < product.banks.length; bank++) {
+      depthEntries.push({ binding: 4 + bank, resource: { buffer: product.banks[bank]! } });
     }
     const depthGroup = this.device.createBindGroup({
       label: "PrecipitationOcclusion/Depth group",

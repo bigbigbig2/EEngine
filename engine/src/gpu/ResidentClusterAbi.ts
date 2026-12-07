@@ -1,30 +1,97 @@
-/** G5 immutable resident-cluster address product. Raw words avoid vec3 padding.
- * Slot zero is invalid; the 24-bit visibility namespace reserves its last slot. */
-export const RESIDENT_CLUSTER_WORDS = 24;
-export const RESIDENT_CLUSTER_BYTES = RESIDENT_CLUSTER_WORDS * 4;
+/**
+ * Wave 2 Three-Stream Split Resident Cluster ABI (32 B + 32 B + 16 B = 80 B < 96 B legacy).
+ *
+ * All three contiguous SoA sub-arrays live inside `ResidentClusterHeap.buffer` (0 extra storage
+ * buffer bindings) with slot 0 storing the 32 B heap header:
+ *   heap[0] = descriptorCapacity
+ *   heap[1] = cullWordBase      (word offset of HotCullCluster[capacity])
+ *   heap[2] = coldWordBase      (word offset of ColdClusterMeta[capacity])
+ *   heap[3] = topologyWordBase  (word offset of optional !primitive-index topology words)
+ *
+ * Slot `s` (`1..cap-1`):
+ *   - HotRasterCluster (32 B = 8 words, 2/cache-line): at word `s * 8` (0 base offset!)
+ *   - HotCullCluster   (32 B = 8 words, 2/cache-line): at word `heap[1] + s * 8`
+ *   - ColdClusterMeta  (16 B = 4 words, 4/cache-line): at word `heap[2] + s * 4`
+ */
+export const HOT_RASTER_CLUSTER_WORDS = 8;
+export const HOT_RASTER_CLUSTER_BYTES = HOT_RASTER_CLUSTER_WORDS * 4;
+export const HOT_CULL_CLUSTER_WORDS = 8;
+export const HOT_CULL_CLUSTER_BYTES = HOT_CULL_CLUSTER_WORDS * 4;
+export const COLD_CLUSTER_META_WORDS = 4;
+export const COLD_CLUSTER_META_BYTES = COLD_CLUSTER_META_WORDS * 4;
+export const RESIDENT_CLUSTER_WORDS = HOT_RASTER_CLUSTER_WORDS + HOT_CULL_CLUSTER_WORDS + COLD_CLUSTER_META_WORDS;
+export const RESIDENT_CLUSTER_BYTES = RESIDENT_CLUSTER_WORDS * 4; // 80 B total across 3 streams
 export const RESIDENT_CLUSTER_MAX_SLOT = 0x00fffffe;
-export const RESIDENT_CLUSTER_OFFSETS = Object.freeze({
-  bank: 0,
-  vertexByte: 1,
-  triangleByte: 2,
-  counts: 3,
-  format: 4,
-  product: 5,
-  asset: 6,
-  group: 7,
-  cluster: 8,
-  material: 9,
-  generation: 10,
-  flags: 11,
-  boundsMin: 12,
-  boundsMax: 15,
-  cone: 18,
-  topology: 19,
-  /** V5 cluster integer position origin (i32 x3, units of 2^positionStep). */
-  positionOrigin: 20,
-  /** V5 position step log2 (i32); wide offsets use flags bit widePosition. */
-  positionStep: 23
+
+/** Unified Wave 2 <-> Wave 4 cluster routing threshold: <= 32 px goes Micro-VisBuffer (W2) / SW Compute (W4). */
+export const SW_CLUSTER_MAX_EXTENT_PX = 32.0;
+
+/** AoS attribute stride codes packed into HotRasterCluster.counts_format_flags bits 22..23. */
+export const RESIDENT_AOS_STRIDE_NONE = 0; // 0 u32: Position-only
+export const RESIDENT_AOS_STRIDE_8B = 1;   // 2 u32: [normal, uv0] (no tangent/uv1/color -> 50% smaller!)
+export const RESIDENT_AOS_STRIDE_12B = 2;  // 3 u32: [normal, tangent, uv0] (tangent sign in !wide pos word1 bit16)
+export const RESIDENT_AOS_STRIDE_24B = 3;  // 6 u32: [normal, tangent, uv0, uv1, color, tangent_sign_bits]
+
+export const HOT_RASTER_CLUSTER_OFFSETS = Object.freeze({
+  posWord: 0,
+  attrWord: 1,
+  triWord: 2,
+  countsFormatFlags: 3, // v_cnt:8 | t_cnt:8 | attr_mask:6 | aos_stride:2 | bank:2 | wide_pos:1
+  positionOrigin: 4,    // 3 x i32 (words 4, 5, 6)
+  posScale: 7           // f32 = exp2(positionStepLog2)
 });
+
+export const HOT_CULL_CLUSTER_OFFSETS = Object.freeze({
+  boundsMin: 0,     // 3 x f32 (words 0, 1, 2)
+  cone: 3,          // snorm8x4 backface cone
+  boundsMax: 4,     // 3 x f32 (words 4, 5, 6)
+  refineGroupId: 7  // V5 refineGroupId inlined here (0xffffffff = leaf, 0 bank reads in culling!)
+});
+
+export const COLD_CLUSTER_META_OFFSETS = Object.freeze({
+  generation: 0,
+  clusterId: 1,
+  topology: 2,        // topology word offset or 0xffffffff when primitive-index enabled
+  productMaterial: 3  // (product & 0xffff) | ((material & 0xffff) << 16)
+});
+
+export function packHotRasterCountsFormatFlags(
+  vertexCount: number,
+  triangleCount: number,
+  attrMask: number,
+  aosStrideCode: number,
+  bankIndex: number,
+  widePosition: boolean
+): number {
+  return (
+    (vertexCount & 0xff) |
+    ((triangleCount & 0xff) << 8) |
+    ((attrMask & 0x3f) << 16) |
+    ((aosStrideCode & 0x3) << 22) |
+    ((bankIndex & 0x3) << 24) |
+    (widePosition ? 1 << 26 : 0)
+  ) >>> 0;
+}
+
+export function residentAosStrideCode(attrMask: number, wide = false): number {
+  if ((attrMask & 0x3e) === 0) {
+    return RESIDENT_AOS_STRIDE_NONE;
+  }
+  if ((attrMask & (16 | 32)) !== 0 || (wide && (attrMask & 4) !== 0)) {
+    return RESIDENT_AOS_STRIDE_24B;
+  }
+  if ((attrMask & 4) !== 0) {
+    return RESIDENT_AOS_STRIDE_12B;
+  }
+  return RESIDENT_AOS_STRIDE_8B;
+}
+
+export function residentAosStrideWords(strideCode: number): number {
+  if (strideCode === RESIDENT_AOS_STRIDE_8B) return 2;
+  if (strideCode === RESIDENT_AOS_STRIDE_12B) return 3;
+  if (strideCode === RESIDENT_AOS_STRIDE_24B) return 6;
+  return 0;
+}
 
 /** Invocation-local winner fields used by Surface and its Temporal writer. */
 export const RESIDENT_WINNER_WORK_WGSL = /* wgsl */ `
@@ -39,45 +106,84 @@ struct EEngineResolvedGeometryWork {
 `;
 
 export const RESIDENT_CLUSTER_WGSL = /* wgsl */ `
-const RESIDENT_CLUSTER_WORDS: u32 = ${RESIDENT_CLUSTER_WORDS}u;
-struct ResidentCluster {
-  bank: u32,
-  vertex_byte: u32,
-  triangle_byte: u32,
-  counts: u32,
-  format: u32,
-  product: u32,
-  asset: u32,
-  group: u32,
-  cluster: u32,
-  material: u32,
-  generation: u32,
-  flags: u32,
-  bounds_min: vec3f,
-  bounds_max: vec3f,
-  cone: u32,
-  topology: u32,
+const HOT_RASTER_CLUSTER_WORDS: u32 = ${HOT_RASTER_CLUSTER_WORDS}u;
+const HOT_CULL_CLUSTER_WORDS: u32 = ${HOT_CULL_CLUSTER_WORDS}u;
+const COLD_CLUSTER_META_WORDS: u32 = ${COLD_CLUSTER_META_WORDS}u;
+const RESIDENT_AOS_STRIDE_NONE: u32 = ${RESIDENT_AOS_STRIDE_NONE}u;
+const RESIDENT_AOS_STRIDE_8B: u32 = ${RESIDENT_AOS_STRIDE_8B}u;
+const RESIDENT_AOS_STRIDE_12B: u32 = ${RESIDENT_AOS_STRIDE_12B}u;
+const RESIDENT_AOS_STRIDE_24B: u32 = ${RESIDENT_AOS_STRIDE_24B}u;
+
+struct HotRasterCluster {
+  pos_word: u32,
+  attr_word: u32,
+  tri_word: u32,
+  counts_format_flags: u32,
   position_origin: vec3i,
-  position_step: i32,
+  pos_scale: f32,
 }
-fn resident_cluster_read(heap: ptr<storage, array<u32>, read>, slot: u32) -> ResidentCluster {
-  let at = slot * RESIDENT_CLUSTER_WORDS;
-  return ResidentCluster(
-    (*heap)[at], (*heap)[at + 1u], (*heap)[at + 2u], (*heap)[at + 3u], (*heap)[at + 4u],
-    (*heap)[at + 5u], (*heap)[at + 6u], (*heap)[at + 7u], (*heap)[at + 8u], (*heap)[at + 9u],
-    (*heap)[at + 10u], (*heap)[at + 11u],
-    bitcast<vec3f>(vec3u((*heap)[at + 12u], (*heap)[at + 13u], (*heap)[at + 14u])),
-    bitcast<vec3f>(vec3u((*heap)[at + 15u], (*heap)[at + 16u], (*heap)[at + 17u])),
-    (*heap)[at + 18u], (*heap)[at + 19u],
-    bitcast<vec3i>(vec3u((*heap)[at + 20u], (*heap)[at + 21u], (*heap)[at + 22u])),
-    bitcast<i32>((*heap)[at + 23u])
+
+struct HotCullCluster {
+  bounds_min: vec3f,
+  cone: u32,
+  bounds_max: vec3f,
+  refine_group_id: u32,
+}
+
+struct ColdClusterMeta {
+  generation: u32,
+  cluster_id: u32,
+  topology: u32,
+  product_material: u32,
+}
+
+fn hot_raster_vertex_count(c: HotRasterCluster) -> u32 { return c.counts_format_flags & 0xffu; }
+fn hot_raster_triangle_count(c: HotRasterCluster) -> u32 { return (c.counts_format_flags >> 8u) & 0xffu; }
+fn hot_raster_attr_mask(c: HotRasterCluster) -> u32 { return (c.counts_format_flags >> 16u) & 0x3fu; }
+fn hot_raster_aos_stride_code(c: HotRasterCluster) -> u32 { return (c.counts_format_flags >> 22u) & 0x3u; }
+fn hot_raster_aos_stride_words(c: HotRasterCluster) -> u32 {
+  let code = hot_raster_aos_stride_code(c);
+  return select(
+    select(0u, 2u, code == RESIDENT_AOS_STRIDE_8B),
+    select(3u, 6u, code == RESIDENT_AOS_STRIDE_24B),
+    code >= RESIDENT_AOS_STRIDE_12B
   );
+}
+fn hot_raster_bank(c: HotRasterCluster) -> u32 { return (c.counts_format_flags >> 24u) & 0x3u; }
+fn hot_raster_wide_position(c: HotRasterCluster) -> bool { return (c.counts_format_flags & (1u << 26u)) != 0u; }
+
+fn cold_cluster_product(m: ColdClusterMeta) -> u32 { return m.product_material & 0xffffu; }
+fn cold_cluster_material(m: ColdClusterMeta) -> u32 { return m.product_material >> 16u; }
+
+fn hot_raster_cluster_read(heap: ptr<storage, array<u32>, read>, slot: u32) -> HotRasterCluster {
+  let at = slot * HOT_RASTER_CLUSTER_WORDS;
+  return HotRasterCluster(
+    (*heap)[at],
+    (*heap)[at + 1u],
+    (*heap)[at + 2u],
+    (*heap)[at + 3u],
+    bitcast<vec3i>(vec3u((*heap)[at + 4u], (*heap)[at + 5u], (*heap)[at + 6u])),
+    bitcast<f32>((*heap)[at + 7u])
+  );
+}
+
+fn hot_cull_cluster_read(heap: ptr<storage, array<u32>, read>, slot: u32) -> HotCullCluster {
+  let at = (*heap)[1] + slot * HOT_CULL_CLUSTER_WORDS;
+  return HotCullCluster(
+    bitcast<vec3f>(vec3u((*heap)[at], (*heap)[at + 1u], (*heap)[at + 2u])),
+    (*heap)[at + 3u],
+    bitcast<vec3f>(vec3u((*heap)[at + 4u], (*heap)[at + 5u], (*heap)[at + 6u])),
+    (*heap)[at + 7u]
+  );
+}
+
+fn cold_cluster_meta_read(heap: ptr<storage, array<u32>, read>, slot: u32) -> ColdClusterMeta {
+  let at = (*heap)[2] + slot * COLD_CLUSTER_META_WORDS;
+  return ColdClusterMeta((*heap)[at], (*heap)[at + 1u], (*heap)[at + 2u], (*heap)[at + 3u]);
 }
 `;
 
-/** Device-independent packed format: mask in bits0..5, sign encoding6..7.
- * Vertex block is Geometry ABI V5 (quantized u16 positions + origin/step words);
- * stream offsets are derived from mask/sign exactly as geometryVertexFormatV5. */
+/** Device-independent packed format validator (kept for unit tests & AoS format checks). */
 export function residentClusterFormat(mask: number, tangentSignEncoding: number): number {
   if ((mask & 3) !== 3 || (mask & ~63) !== 0 || tangentSignEncoding < 0 || tangentSignEncoding > 2) {
     throw new RangeError("Resident cluster format is invalid");

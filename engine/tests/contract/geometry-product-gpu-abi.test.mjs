@@ -21,11 +21,11 @@ test("Geometry ABI6 exact byte ranges retain full generation and all banks", () 
 test("Geometry ABI6 rejects reserved bits, misalignment, overflow and stale generations", () => {
   const location = { bankIndex: 0, byteOffset: 16, payloadBytes: 176, productGeneration: 11, flags: 1 };
   for (const change of [{bankIndex: 4}, {byteOffset: 4}, {byteOffset: 0x3ffffff0},
-    {payloadBytes: 0}, {payloadBytes: 262148}, {payloadBytes: 175}, {flags: 2}, {flags: 5},
+    {payloadBytes: 0}, {payloadBytes: 1048580}, {payloadBytes: 175}, {flags: 2}, {flags: 5},
     {productGeneration: 0}, {productGeneration: 0xffffffff}]) {
     assert.throws(() => encodeGeometryProductGpuLocationV1({...location, ...change}));
   }
-  for (const [word, value] of [[0, 17], [1, 4], [2, 0], [3, 0], [3, 262148], [3, 175]]) {
+  for (const [word, value] of [[0, 17], [1, 4], [2, 0], [3, 0], [3, 1048580], [3, 175]]) {
     const bytes = encodeGeometryProductGpuLocationV1(location);
     new DataView(bytes.buffer).setUint32(word * 4, value, true);
     assert.equal(validateGeometryProductGpuLocationV1(bytes, 11).valid, false);

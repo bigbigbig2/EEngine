@@ -86,8 +86,6 @@ export class OpaqueDeferredLightingPass {
   private sunShadowMaskSize: readonly [number, number] = [0, 0];
   private neutralLocalDirectTexture: GPUTexture | null = null;
   private neutralLocalDirectView: GPUTextureView | null = null;
-  private neutralDepthPyramidTexture: GPUTexture | null = null;
-  private neutralDepthPyramidView: GPUTextureView | null = null;
   private ltcLutTexture: GPUTexture | null = null;
   private ltcLutEntries: readonly GPUBindGroupEntry[] | null = null;
   private localVsmCompareEntry: GPUBindGroupEntry | null = null;
@@ -206,7 +204,7 @@ export class OpaqueDeferredLightingPass {
     });
     const g0: GPUBindGroupLayoutEntry[] = [
       uniform(0),
-      { binding: 1, visibility: COMPUTE, texture: { sampleType: "uint", viewDimension: "2d-array" } },
+      texture(1, "uint"),
       texture(2, "depth"),
       { binding: 3, visibility: COMPUTE, storageTexture: { format: "rgba8unorm", access: "write-only" } }
     ];
@@ -327,9 +325,12 @@ export class OpaqueDeferredLightingPass {
 
     const localG0: GPUBindGroupLayoutEntry[] = [
       uniform(0),
-      { binding: 1, visibility: COMPUTE, texture: { sampleType: "uint", viewDimension: "2d-array" } },
+      texture(1, "unfilterable-float"),
       texture(2, "depth"),
-      { binding: 3, visibility: COMPUTE, storageTexture: { format: "rgba16float", access: "write-only" } }
+      { binding: 3, visibility: COMPUTE, storageTexture: { format: "rgba16float", access: "write-only" } },
+      texture(4, "unfilterable-float"),
+      texture(5, "uint"),
+      texture(6, "uint")
     ];
     const localG1: GPUBindGroupLayoutEntry[] = [
       read(0),
@@ -411,16 +412,17 @@ export class OpaqueDeferredLightingPass {
     const bendSss = profile.physicalSun && !sunShadows && profile.bendSss === true;
 
     const reflections = profile.reflections !== "off";
-    const needsDepthPyramid = profile.ambientOcclusion === "directional";
     const envG0: GPUBindGroupLayoutEntry[] = [
       uniform(0),
-      { binding: 1, visibility: COMPUTE, texture: { sampleType: "uint", viewDimension: "2d-array" } },
+      texture(1, "unfilterable-float"),
       texture(2, "depth"),
       { binding: 3, visibility: COMPUTE, storageTexture: { format: "rgba16float", access: "write-only" } },
       { binding: 4, visibility: COMPUTE, storageTexture: { format: "rgba8unorm", access: "write-only" } },
       ...(reflections ? [rw(5), uniform(6)] : []),
       texture(7, "unfilterable-float"),
-      ...(needsDepthPyramid ? [texture(8, "unfilterable-float")] : [])
+      texture(8, "unfilterable-float"),
+      texture(9, "uint"),
+      texture(10, "uint")
     ];
     const envG1: GPUBindGroupLayoutEntry[] = [
       uniform(4),
@@ -431,8 +433,6 @@ export class OpaqueDeferredLightingPass {
       ...(profile.physicalSun
         ? [
             uniform(12),
-            texture(14, "float"),
-            { binding: 20, visibility: COMPUTE, sampler: { type: "filtering" as const } },
             ...(clouds ? cloudLayoutEntries(21, COMPUTE, true) : []),
             ...(sunShadows || bendSss ? [texture(DEFERRED_SUN_BEND_SSS_BINDING, "unfilterable-float")] : [])
           ]
@@ -514,21 +514,6 @@ export class OpaqueDeferredLightingPass {
     return this.neutralLocalDirectView;
   }
 
-  private ensureNeutralDepthPyramidView(): GPUTextureView {
-    if (this.neutralDepthPyramidView !== null) {
-      return this.neutralDepthPyramidView;
-    }
-    const tex = this.device.createTexture({
-      label: "Opaque deferred/neutral depth pyramid",
-      size: [1, 1],
-      format: "rg32float",
-      usage: GPUTextureUsage.TEXTURE_BINDING
-    });
-    this.neutralDepthPyramidTexture = tex;
-    this.neutralDepthPyramidView = createNativeTextureView(tex);
-    return this.neutralDepthPyramidView;
-  }
-
   private ensureParamsBuffer(): GPUBuffer {
     if (this.paramsBuffer === null) {
       this.paramsBuffer = this.device.createBuffer({
@@ -597,7 +582,12 @@ export class OpaqueDeferredLightingPass {
       readonly width: number;
       readonly height: number;
       readonly settings: GPUBuffer;
-      readonly deferredGbufView: GPUTextureView;
+      readonly deferredGbuf: {
+        readonly rt0View: GPUTextureView;
+        readonly rt1View: GPUTextureView;
+        readonly rt2View: GPUTextureView;
+        readonly rt3View: GPUTextureView;
+      };
       readonly deferredLocalDirect?: GPUTexture;
       readonly depth: GPUTexture;
       readonly depthPyramid?: GPUTexture;
@@ -649,9 +639,12 @@ export class OpaqueDeferredLightingPass {
         layout: compiledLocal.layouts[0]!,
         entries: [
           { binding: 0, resource: { buffer: frame.settings } },
-          { binding: 1, resource: frame.deferredGbufView },
+          { binding: 1, resource: frame.deferredGbuf.rt0View },
           { binding: 2, resource: depthView },
-          { binding: 3, resource: createNativeTextureView(frame.deferredLocalDirect) }
+          { binding: 3, resource: createNativeTextureView(frame.deferredLocalDirect) },
+          { binding: 4, resource: frame.deferredGbuf.rt1View },
+          { binding: 5, resource: frame.deferredGbuf.rt2View },
+          { binding: 6, resource: frame.deferredGbuf.rt3View }
         ]
       });
       const g1Entries: GPUBindGroupEntry[] = [
@@ -691,7 +684,7 @@ export class OpaqueDeferredLightingPass {
         layout: compiledSun.layouts[0]!,
         entries: [
           { binding: 0, resource: { buffer: frame.settings } },
-          { binding: 1, resource: frame.deferredGbufView },
+          { binding: 1, resource: frame.deferredGbuf.rt2View },
           { binding: 2, resource: depthView },
           { binding: 3, resource: sunShadowMaskView }
         ]
@@ -734,10 +727,9 @@ export class OpaqueDeferredLightingPass {
     const compiledEnv = this.ensureEnvSync(envProfile);
     const reflections = envProfile.reflections !== "off" && frame.reflectionReceivers !== undefined;
     const hasAo = envProfile.ambientOcclusion !== "off";
-    const needsDepthPyramid = envProfile.ambientOcclusion === "directional";
     const envG0Entries: GPUBindGroupEntry[] = [
       { binding: 0, resource: { buffer: frame.settings } },
-      { binding: 1, resource: frame.deferredGbufView },
+      { binding: 1, resource: frame.deferredGbuf.rt0View },
       { binding: 2, resource: depthView },
       { binding: 3, resource: createNativeTextureView(frame.hdr) },
       { binding: 4, resource: createNativeTextureView(frame.reactive) },
@@ -746,17 +738,11 @@ export class OpaqueDeferredLightingPass {
         resource: ranLocalPass
           ? createNativeTextureView(frame.deferredLocalDirect!)
           : this.ensureNeutralLocalDirectView()
-      }
+      },
+      { binding: 8, resource: frame.deferredGbuf.rt1View },
+      { binding: 9, resource: frame.deferredGbuf.rt2View },
+      { binding: 10, resource: frame.deferredGbuf.rt3View }
     ];
-    if (needsDepthPyramid) {
-      envG0Entries.push({
-        binding: 8,
-        resource:
-          frame.depthPyramid !== undefined
-            ? createNativeTextureView(frame.depthPyramid)
-            : this.ensureNeutralDepthPyramidView()
-      });
-    }
     if (reflections) {
       const paramsBuf = this.ensureParamsBuffer();
       this.paramsScratch[0] = frame.reflectionMaxAlpha ?? 0;
@@ -782,8 +768,6 @@ export class OpaqueDeferredLightingPass {
     }
     if (envProfile.physicalSun) {
       envG1Wanted.add(12);
-      envG1Wanted.add(14);
-      envG1Wanted.add(20);
       if (clouds) {
         envG1Wanted.add(21);
         envG1Wanted.add(22);
@@ -845,9 +829,6 @@ export class OpaqueDeferredLightingPass {
     this.neutralLocalDirectTexture?.destroy();
     this.neutralLocalDirectTexture = null;
     this.neutralLocalDirectView = null;
-    this.neutralDepthPyramidTexture?.destroy();
-    this.neutralDepthPyramidTexture = null;
-    this.neutralDepthPyramidView = null;
     this.ltcLutTexture?.destroy();
     this.ltcLutTexture = null;
     this.ltcLutEntries = null;

@@ -23,6 +23,7 @@ import {
   VT_PAGE_CAPACITY,
   VT_TABLE_WIDTH,
   VT_MISSING,
+  VT_SLOT_MISSING,
   type VirtualTextureSettings,
   type VirtualTextureRoute,
   type VirtualTextureMipRoute,
@@ -41,10 +42,19 @@ interface Pool {
   readonly bytes: number;
   pinned: number;
 }
+interface SharedTableGroup {
+  readonly allocation: MeshletRangeAllocation;
+  readonly count: number;
+  readonly members: (Source | null)[];
+  readonly pagesByOffset: (Page | null)[][];
+  liveCount: number;
+}
 interface Source {
   readonly source: ImageTextureSource;
   readonly generation: number;
   readonly allocation: MeshletRangeAllocation;
+  readonly group: SharedTableGroup | null;
+  readonly channel: number;
   readonly pages: readonly Page[];
   readonly routes: ReadonlyMap<number, VirtualTextureRoute>;
   readonly cpuBytes: number;
@@ -63,6 +73,9 @@ interface Batch {
 }
 interface Page {
   readonly id: number;
+  readonly channel: number;
+  readonly localOffset: number;
+  readonly group: SharedTableGroup | null;
   readonly plan: ImagePagePlan;
   readonly hasTail: boolean;
   readonly source: Source;
@@ -79,6 +92,8 @@ interface Page {
   refs: number;
   slot: number;
   generation: number;
+  bootstrapSlot: number;
+  bootstrapGeneration: number;
   lastUsed: number;
   evictedFrame: number;
   evictedView: number;
@@ -229,7 +244,7 @@ export class VirtualTextureResidency {
   private readonly allocator = new MeshletRangeAllocator(VT_PAGE_CAPACITY, 8192);
   private readonly sources = new Map<ImageTextureSource, Source>();
   private readonly pools = new Map<GPUTextureFormat, Pool>();
-  private readonly tableShadow = new Uint32Array(VT_PAGE_CAPACITY * 2);
+  private readonly tableShadow = new Uint16Array(VT_PAGE_CAPACITY * 4);
   private snapshot: (Page | undefined)[] = [];
   private snapshotShared = false;
   private routeBytes = 0;
@@ -315,15 +330,17 @@ export class VirtualTextureResidency {
     this.table = device.createTexture({
       label: "VT/integer page table",
       size: [VT_TABLE_WIDTH, VT_PAGE_CAPACITY / VT_TABLE_WIDTH, 1],
-      format: "rg32uint",
+      format: "rgba16uint",
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
     });
     this.tableView = this.table.createView({ dimension: "2d-array" });
     this.account(this.table, VT_PAGE_CAPACITY * 8);
     // New, unpublished object only. Later validity changes are encoder copies.
     for (let i = 0; i < VT_PAGE_CAPACITY; i++) {
-      this.tableShadow[i * 2] = VT_MISSING;
-      this.tableShadow[i * 2 + 1] = 0;
+      this.tableShadow[i * 4] = VT_SLOT_MISSING;
+      this.tableShadow[i * 4 + 1] = VT_SLOT_MISSING;
+      this.tableShadow[i * 4 + 2] = VT_SLOT_MISSING;
+      this.tableShadow[i * 4 + 3] = 0;
     }
     device.queue.writeTexture(
       { texture: this.table },
@@ -340,6 +357,7 @@ export class VirtualTextureResidency {
       (error) => this.fail(error),
       graphics.resource_accounting,
       this.settings.screenPriority,
+      true,
     );
     this.feedbackBuffer = this.feedback.disabled;
     this.ready = this.feedback.ready;
@@ -367,212 +385,306 @@ export class VirtualTextureResidency {
   /** Cold source publication. Every profile has independent border identity;
    * the allocator provides contiguous mip domains without truncating IDs. */
   stage(source: ImageTextureSource, command: GPUCommandContext): ReadonlyMap<number, VirtualTextureRoute> {
-    const known = this.sources.get(source);
-    if (known) {
-      if (!known.live) {
-        throw new Error("VT source is still retiring after cancellation");
-      }
-      return known.routes;
+    return this.stageInternal([source], command).get(source)!;
+  }
+
+  /** Stages up to 3 compatible single-plane virtual PBR sources into one shared
+   * rgba16uint page-table row (.r/.g/.b), reducing Pass 1 textureLoad & feedback 3x. */
+  stageGroup(
+    sources: readonly ImageTextureSource[],
+    command: GPUCommandContext,
+  ): ReadonlyMap<ImageTextureSource, ReadonlyMap<number, VirtualTextureRoute>> {
+    if (sources.length < 1 || sources.length > 3) {
+      throw new RangeError("VT shared page-table group supports 1..3 sources");
     }
-    const profiles = source.directory.planes;
-    const tails = new Map(
-      profiles.flatMap((plane, index) =>
-        plane.mode === "virtual" && !imagePlaneConstant(plane)
-          ? [[index, source.pages.tail(index)] as const]
-          : [],
-      ),
-    );
-    let count = 0;
-    let routeBytes = 0;
-    let cpuBytes = 0;
-    for (const [index, tail] of tails) {
-      routeBytes += source.directory.mipCount * 7 * 4;
-      count++;
-      cpuBytes += 320 + source.directory.mipCount * 128;
-      for (let mip = 0; mip < tail.first; mip++) {
-        const width = Math.max(1, Math.floor(source.directory.width / 2 ** mip));
-        const height = Math.max(1, Math.floor(source.directory.height / 2 ** mip));
-        const pages = Math.ceil(width / 128) * Math.ceil(height / 128);
-        count += pages;
-        cpuBytes += pages * (640 + 32 * (tail.first - mip));
+    return this.stageInternal(sources, command);
+  }
+
+  private stageInternal(
+    sources: readonly ImageTextureSource[],
+    command: GPUCommandContext,
+  ): Map<ImageTextureSource, ReadonlyMap<number, VirtualTextureRoute>> {
+    if (sources.length === 1) {
+      const known = this.sources.get(sources[0]!);
+      if (known) {
+        if (!known.live) {
+          throw new Error("VT source is still retiring after cancellation");
+        }
+        return new Map([[sources[0]!, known.routes]]);
+      }
+    } else {
+      for (const s of sources) {
+        if (this.sources.has(s)) {
+          throw new Error("VT stageGroup requires fresh unstaged sources");
+        }
       }
     }
-    cpuBytes += routeBytes * 4;
+    const shared = sources.length > 1;
+    const refSource = sources[0]!;
+    const perSourcePlans: Array<{
+      source: ImageTextureSource;
+      tails: Map<number, ReturnType<ImageTextureSource["pages"]["tail"]>>;
+      count: number;
+      routeBytes: number;
+      cpuBytes: number;
+    }> = [];
+    let totalRouteBytes = 0;
+    let totalCpuBytes = 0;
+    for (const src of sources) {
+      const profiles = src.directory.planes;
+      const tails = new Map(
+        profiles.flatMap((plane, index) =>
+          plane.mode === "virtual" && !imagePlaneConstant(plane)
+            ? [[index, src.pages.tail(index)] as const]
+            : [],
+        ),
+      );
+      if (shared) {
+        if (
+          tails.size !== 1 ||
+          !tails.has(0) ||
+          src.directory.width !== refSource.directory.width ||
+          src.directory.height !== refSource.directory.height ||
+          src.directory.mipCount !== refSource.directory.mipCount ||
+          tails.get(0)!.first !== (perSourcePlans[0]?.tails.get(0)?.first ?? tails.get(0)!.first)
+        ) {
+          throw new RangeError("VT shared group members must have identical single-plane dimensions");
+        }
+      }
+      let count = 0;
+      let routeBytes = 0;
+      let cpuBytes = 0;
+      for (const [, tail] of tails) {
+        routeBytes += 16;
+        count++;
+        cpuBytes += 320 + src.directory.mipCount * 128;
+        for (let mip = 0; mip < tail.first; mip++) {
+          const width = Math.max(1, Math.floor(src.directory.width / 2 ** mip));
+          const height = Math.max(1, Math.floor(src.directory.height / 2 ** mip));
+          const pages = Math.ceil(width / 128) * Math.ceil(height / 128);
+          count += pages;
+          cpuBytes += pages * (640 + 32 * (tail.first - mip));
+        }
+      }
+      cpuBytes += routeBytes * 4;
+      totalRouteBytes += routeBytes;
+      totalCpuBytes += cpuBytes;
+      perSourcePlans.push({ source: src, tails, count, routeBytes, cpuBytes });
+    }
+    const tableCount = perSourcePlans[0]!.count;
     if (
       this.stopped ||
-      count < 1 ||
-      this.generation >= 0xffffffff ||
-      VT_PAGE_CAPACITY * 8 + this.routeBytes + routeBytes > this.settings.metadataBytes ||
-      this.cpuBytes + cpuBytes > 128 * 1024 ** 2
+      tableCount < 1 ||
+      this.generation + sources.length >= 0xffffffff ||
+      VT_PAGE_CAPACITY * 8 + this.routeBytes + totalRouteBytes > this.settings.metadataBytes ||
+      this.cpuBytes + totalCpuBytes > 128 * 1024 ** 2
     ) {
       throw new RangeError("VT source/metadata identity capacity exceeded");
     }
-    const allocation = this.allocator.allocate(count);
+    const allocation = this.allocator.allocate(tableCount);
     if (allocation.offset === INVALID_MESHLET_ALLOCATION)
       throw new RangeError("VT virtual page capacity exhausted");
-    const pages: Page[] = [];
-    const routes = new Map<number, VirtualTextureRoute>();
-    const record: Source = {
-      source,
-      generation: ++this.generation,
-      allocation,
-      pages,
-      routes,
-      cpuBytes,
-      abort: new AbortController(),
-      live: true,
-      bootstrap: null,
-      retirement: null,
-    };
-    let next = allocation.offset;
-    try {
-      for (const [index, profile] of profiles.entries()) {
-        if (profile.mode !== "virtual" || imagePlaneConstant(profile)) continue;
-        const pool = this.pool(imageGpuFormat(profile.semantic));
-        const mips: VirtualTextureMipRoute[] = [];
-        const tail = tails.get(index)!;
-        let tailId = -1;
-        for (let mip = 0; mip < source.directory.mipCount; mip++) {
-          const width = Math.max(1, Math.floor(source.directory.width / 2 ** mip));
-          const height = Math.max(1, Math.floor(source.directory.height / 2 ** mip));
-          const gridWidth = Math.ceil(width / 128);
-          if (mip > tail.first) {
-            mips.push({
-              width,
-              height,
-              gridWidth: 1,
-              base: tailId,
-              origin: tail.levels[mip - tail.first]!.origin,
-            });
-            continue;
-          }
-          const base = next;
-          const pinned = mip === tail.first;
-          if (pinned) tailId = base;
-          const pagesAtLevel = pinned ? 1 : gridWidth * Math.ceil(height / 128);
-          for (let tile = 0; tile < pagesAtLevel; tile++) {
-            const x = tile % gridWidth;
-            const y = Math.floor(tile / gridWidth);
-            pages.push({
-              id: next++,
-              plan: source.pages.page(index, mip, x, y),
-              hasTail: pinned,
-              source: record,
-              profile: index,
-              level: mip,
-              x,
-              y,
-              pool,
-              pinned,
-              parents: [],
-              parentLevels: [],
-              directChildren: [],
-              tailPage: null,
-              refs: 0,
-              slot: VT_MISSING,
-              generation: 0,
-              lastUsed: -1,
-              evictedFrame: -1,
-              evictedView: -1,
-              primaryWantedFrame: -1,
-              queryWantedFrame: -1,
-              importantFrame: -1,
-              attempts: 0,
-              everResident: false,
-            });
-          }
-          mips.push({ width, height, gridWidth, base, origin: [0, 0] });
+    const group: SharedTableGroup | null = shared
+      ? {
+          allocation,
+          count: tableCount,
+          members: new Array(sources.length).fill(null),
+          pagesByOffset: Array.from({ length: tableCount }, () => new Array(sources.length).fill(null)),
+          liveCount: sources.length,
         }
-        routes.set(
-          index,
-          Object.freeze({
-            table: this.table,
-            tableView: this.tableView,
-            atlas: pool.texture,
-            atlasView: pool.view,
-            tailFirst: tail.first,
-            screenPriority: this.settings.screenPriority,
-            mips: Object.freeze(mips),
-          }),
-        );
-      }
-      const pagesById = new Map<number, Page>();
-      for (const page of pages) {
-        pagesById.set(page.id, page);
-      }
-      for (const page of pages) {
-        if (page.pinned) continue;
-        const route = routes.get(page.profile)!;
-        const fine = route.mips[page.level]!;
-        const tailPage = pagesById.get(route.mips[route.tailFirst]!.base) ?? null;
-        page.tailPage = tailPage;
-        // A fine NPOT tile can overlap several coarse tiles. Keep every
-        // intersected parent, not simply x/y >> 1.
-        for (let level = page.level + 1; level <= route.tailFirst; level++) {
-          const coarse = route.mips[level]!;
-          const levelParents: Page[] = [];
-          if (level === route.tailFirst) {
-            const parent = pagesById.get(coarse.base)!;
-            page.parents.push(coarse.base);
-            levelParents.push(parent);
-            page.parentLevels.push(levelParents);
-            if (level === page.level + 1) {
-              parent.directChildren.push(page);
+      : null;
+    const createdRecords: Source[] = [];
+    const allPages: Page[] = [];
+    const result = new Map<ImageTextureSource, ReadonlyMap<number, VirtualTextureRoute>>();
+    try {
+      for (let channel = 0; channel < perSourcePlans.length; channel++) {
+        const plan = perSourcePlans[channel]!;
+        const source = plan.source;
+        const profiles = source.directory.planes;
+        const pages: Page[] = [];
+        const routes = new Map<number, VirtualTextureRoute>();
+        const record: Source = {
+          source,
+          generation: ++this.generation,
+          allocation,
+          group,
+          channel,
+          pages,
+          routes,
+          cpuBytes: plan.cpuBytes,
+          abort: new AbortController(),
+          live: true,
+          bootstrap: null,
+          retirement: null,
+        };
+        if (group) {
+          group.members[channel] = record;
+        }
+        let next = allocation.offset;
+        let localOffset = 0;
+        for (const [index, profile] of profiles.entries()) {
+          if (profile.mode !== "virtual" || imagePlaneConstant(profile)) continue;
+          const pool = this.pool(imageGpuFormat(profile.semantic));
+          const mips: VirtualTextureMipRoute[] = [];
+          const tail = plan.tails.get(index)!;
+          let tailId = -1;
+          for (let mip = 0; mip < source.directory.mipCount; mip++) {
+            const width = Math.max(1, Math.floor(source.directory.width / 2 ** mip));
+            const height = Math.max(1, Math.floor(source.directory.height / 2 ** mip));
+            const gridWidth = Math.ceil(width / 128);
+            if (mip > tail.first) {
+              mips.push({
+                width,
+                height,
+                gridWidth: 1,
+                base: tailId,
+                origin: tail.levels[mip - tail.first]!.origin,
+              });
+              continue;
             }
-            continue;
+            const base = next;
+            const pinned = mip === tail.first;
+            if (pinned) tailId = base;
+            const pagesAtLevel = pinned ? 1 : gridWidth * Math.ceil(height / 128);
+            for (let tile = 0; tile < pagesAtLevel; tile++) {
+              const x = tile % gridWidth;
+              const y = Math.floor(tile / gridWidth);
+              const pageObj: Page = {
+                id: next++,
+                channel,
+                localOffset,
+                group,
+                plan: source.pages.page(index, mip, x, y),
+                hasTail: pinned,
+                source: record,
+                profile: index,
+                level: mip,
+                x,
+                y,
+                pool,
+                pinned,
+                parents: [],
+                parentLevels: [],
+                directChildren: [],
+                tailPage: null,
+                refs: 0,
+                slot: VT_MISSING,
+                generation: 0,
+                bootstrapSlot: VT_MISSING,
+                bootstrapGeneration: 0,
+                lastUsed: -1,
+                evictedFrame: -1,
+                evictedView: -1,
+                primaryWantedFrame: -1,
+                queryWantedFrame: -1,
+                importantFrame: -1,
+                attempts: 0,
+                everResident: false,
+              };
+              pages.push(pageObj);
+              allPages.push(pageObj);
+              if (group) {
+                group.pagesByOffset[localOffset]![channel] = pageObj;
+              }
+              localOffset++;
+            }
+            mips.push({ width, height, gridWidth, base, origin: [0, 0] });
           }
-          const x0 = Math.floor((((page.x * 128) / fine.width) * coarse.width) / 128);
-          const y0 = Math.floor((((page.y * 128) / fine.height) * coarse.height) / 128);
-          const x1 = Math.min(
-            coarse.gridWidth,
-            Math.ceil(((Math.min((page.x + 1) * 128, fine.width) / fine.width) * coarse.width) / 128),
+          routes.set(
+            index,
+            Object.freeze({
+              table: this.table,
+              tableView: this.tableView,
+              atlas: pool.texture,
+              atlasView: pool.view,
+              tailFirst: tail.first,
+              screenPriority: this.settings.screenPriority,
+              channel,
+              mips: Object.freeze(mips),
+            }),
           );
-          const y1 = Math.min(
-            Math.ceil(coarse.height / 128),
-            Math.ceil(((Math.min((page.y + 1) * 128, fine.height) / fine.height) * coarse.height) / 128),
-          );
-          for (let y = y0; y < y1; y++)
-            for (let x = x0; x < x1; x++) {
-              const parentId = coarse.base + y * coarse.gridWidth + x;
-              const parent = pagesById.get(parentId)!;
-              page.parents.push(parentId);
+        }
+        const pagesById = new Map<number, Page>();
+        for (const page of pages) {
+          pagesById.set(page.id, page);
+        }
+        for (const page of pages) {
+          if (page.pinned) continue;
+          const route = routes.get(page.profile)!;
+          const fine = route.mips[page.level]!;
+          const tailPage = pagesById.get(route.mips[route.tailFirst]!.base) ?? null;
+          page.tailPage = tailPage;
+          for (let level = page.level + 1; level <= route.tailFirst; level++) {
+            const coarse = route.mips[level]!;
+            const levelParents: Page[] = [];
+            if (level === route.tailFirst) {
+              const parent = pagesById.get(coarse.base)!;
+              page.parents.push(coarse.base);
               levelParents.push(parent);
+              page.parentLevels.push(levelParents);
               if (level === page.level + 1) {
                 parent.directChildren.push(page);
               }
+              continue;
             }
-          page.parentLevels.push(levelParents);
+            const x0 = Math.floor((((page.x * 128) / fine.width) * coarse.width) / 128);
+            const y0 = Math.floor((((page.y * 128) / fine.height) * coarse.height) / 128);
+            const x1 = Math.min(
+              coarse.gridWidth,
+              Math.ceil(((Math.min((page.x + 1) * 128, fine.width) / fine.width) * coarse.width) / 128),
+            );
+            const y1 = Math.min(
+              Math.ceil(coarse.height / 128),
+              Math.ceil(((Math.min((page.y + 1) * 128, fine.height) / fine.height) * coarse.height) / 128),
+            );
+            for (let y = y0; y < y1; y++)
+              for (let x = x0; x < x1; x++) {
+                const parentId = coarse.base + y * coarse.gridWidth + x;
+                const parent = pagesById.get(parentId)!;
+                page.parents.push(parentId);
+                levelParents.push(parent);
+                if (level === page.level + 1) {
+                  parent.directChildren.push(page);
+                }
+              }
+            page.parentLevels.push(levelParents);
+          }
         }
+        for (const page of pages) {
+          if (!page.pinned) continue;
+          const slot = page.pool.free.pop();
+          if (slot === undefined) {
+            throw new RangeError("VT protected tails exceed physical pool capacity");
+          }
+          page.reserved = { slot, generation: 0 };
+          page.reserved.generation = this.nextGeneration(page.pool, slot);
+        }
+        createdRecords.push(record);
+        result.set(source, routes);
       }
-      // Reserve all pinned slots before initiating IO.
-      for (const page of pages) {
-        if (!page.pinned) {
-          continue;
-        }
-        const slot = page.pool.free.pop();
-        if (slot === undefined) {
-          throw new RangeError("VT protected tails exceed physical pool capacity");
-        }
-        page.reserved = { slot, generation: 0 };
-        page.reserved.generation = this.nextGeneration(page.pool, slot);
-      }
-      this.invalidateRange(allocation.offset, count, command);
-      this.sources.set(source, record);
+      this.invalidateRange(allocation.offset, tableCount, command);
       this.writeSnapshot();
-      for (const page of pages) {
-        this.snapshot[page.id] = page;
-        if (page.pinned) {
-          page.pool.pinned++;
+      for (const record of createdRecords) {
+        this.sources.set(record.source, record);
+        for (const page of record.pages) {
+          if (this.snapshot[page.id] === undefined || page.channel === 0) {
+            this.snapshot[page.id] = page;
+          }
+          if (page.pinned) {
+            page.pool.pinned++;
+          }
         }
       }
-      this.routeBytes += routeBytes;
-      this.cpuBytes += cpuBytes;
+      this.routeBytes += totalRouteBytes;
+      this.cpuBytes += totalCpuBytes;
       command.onAborted.addOne(() => {
-        void this.retire(record, Promise.resolve());
+        for (const record of createdRecords) {
+          void this.retire(record, Promise.resolve());
+        }
       });
-      return routes;
+      return result;
     } catch (error) {
-      for (const page of pages) {
+      for (const page of allPages) {
         if (page.reserved) {
           page.pool.free.push(page.reserved.slot);
         }
@@ -712,8 +824,16 @@ export class VirtualTextureResidency {
         }
         const overrides = new Map<Page, { slot: number; generation: number }>();
         for (const item of loaded) {
+          item.page.bootstrapSlot = item.slot;
+          item.page.bootstrapGeneration = item.generation;
           overrides.set(item.page, { slot: item.slot, generation: item.generation });
         }
+        publication.onAborted.addOne(() => {
+          for (const item of loaded) {
+            item.page.bootstrapSlot = VT_MISSING;
+            item.page.bootstrapGeneration = 0;
+          }
+        });
         this.propagateMappings(
           loaded.map((item) => item.page),
           publication,
@@ -721,6 +841,8 @@ export class VirtualTextureResidency {
         );
         publication.onFinished.addOne(() => {
           for (const item of loaded) {
+            item.page.bootstrapSlot = VT_MISSING;
+            item.page.bootstrapGeneration = 0;
             item.page.reserved = undefined;
             this.publishSlot(item.page, item.slot, item.generation, -1);
           }
@@ -898,7 +1020,8 @@ export class VirtualTextureResidency {
         Number(b.refs > 0) - Number(a.refs > 0) ||
         b.level - a.level ||
         this.importance(b) - this.importance(a) ||
-        a.id - b.id,
+        a.id - b.id ||
+        a.channel - b.channel,
     );
     const exactSelected: AtlasUpload[] = [];
     const decodedOrder: ImageBitmap[] = [];
@@ -1205,11 +1328,32 @@ export class VirtualTextureResidency {
     this.physicalCopyBytes +=
       format === "r8unorm" ? 144 * 144 : 36 * 36 * (format === "bc4-r-unorm" ? 8 : 16);
   }
+  private resolveSnapshotPages(
+    snapshot: readonly (Page | undefined)[],
+    id: number,
+    requireCurrent = true,
+  ): readonly Page[] {
+    const anchor = snapshot[id];
+    if (!anchor) return [];
+    if (!anchor.group) {
+      if (!anchor.source.live || (requireCurrent && this.snapshot[id] !== anchor)) return [];
+      return [anchor];
+    }
+    if (requireCurrent && this.snapshot[id]?.group !== anchor.group) return [];
+    const peers = anchor.group.pagesByOffset[anchor.localOffset];
+    if (!peers) return [];
+    const live: Page[] = [];
+    for (const peer of peers) {
+      if (peer && peer.source.live) live.push(peer);
+    }
+    return live;
+  }
   private observe(value: VirtualTextureObservation<readonly (Page | undefined)[]>, query = false): void {
     if (this.stopped) return;
     for (const id of value.used) {
-      const page = value.snapshot[id];
-      if (page?.source.live) page.lastUsed = Math.max(page.lastUsed, value.frame);
+      for (const page of this.resolveSnapshotPages(value.snapshot, id, false)) {
+        page.lastUsed = Math.max(page.lastUsed, value.frame);
+      }
     }
     if (value.frame <= (query ? this.queryObservedFrame : this.observedFrame) || value.view !== this.view)
       return;
@@ -1229,8 +1373,7 @@ export class VirtualTextureResidency {
       let min = Infinity,
         max = -1;
       for (const id of ids) {
-        const page = value.snapshot[id];
-        if (page?.source.live) {
+        for (const page of this.resolveSnapshotPages(value.snapshot, id, false)) {
           min = Math.min(min, page.level);
           max = Math.max(max, page.level);
         }
@@ -1242,18 +1385,26 @@ export class VirtualTextureResidency {
         this.debugWanted.clear();
         this.debugUsed.clear();
         for (const id of value.wanted) {
-          const page = value.snapshot[id];
-          if (page && this.snapshot[id] === page && page.source.live) this.debugWanted.add(page);
+          for (const page of this.resolveSnapshotPages(value.snapshot, id, true)) {
+            this.debugWanted.add(page);
+          }
         }
         for (const id of value.used) {
-          const page = value.snapshot[id];
-          if (page && this.snapshot[id] === page && page.source.live) this.debugUsed.add(page);
+          for (const page of this.resolveSnapshotPages(value.snapshot, id, true)) {
+            this.debugUsed.add(page);
+          }
+        }
+      }
+      let missingCount = 0;
+      for (const id of value.wanted) {
+        for (const page of this.resolveSnapshotPages(value.snapshot, id, false)) {
+          if (page.slot === VT_MISSING) missingCount++;
         }
       }
       this.lastDemand = {
         wanted: value.wanted.length,
         used: value.used.length,
-        missing: value.wanted.reduce((n, id) => n + (value.snapshot[id]?.slot === VT_MISSING ? 1 : 0), 0),
+        missing: missingCount,
         targetMip: mipRange(value.wanted),
         actualMip: mipRange(value.used),
       };
@@ -1261,26 +1412,24 @@ export class VirtualTextureResidency {
     let priorityChanged = false;
     if (!query)
       for (const id of value.important ?? []) {
-        const page = value.snapshot[id];
-        if (!page?.source.live || this.snapshot[id] !== page) continue;
-        priorityChanged ||= this.importance(page) === 0;
-        page.importantFrame = value.frame;
-        for (const parents of page.parentLevels)
-          for (const parent of parents) parent.importantFrame = value.frame;
+        for (const page of this.resolveSnapshotPages(value.snapshot, id, true)) {
+          priorityChanged ||= this.importance(page) === 0;
+          page.importantFrame = value.frame;
+          for (const parents of page.parentLevels)
+            for (const parent of parents) parent.importantFrame = value.frame;
+        }
       }
     const changed = this.updateWanted(value, query);
     if (!query) {
       if (this.prefetched.size)
         for (const id of value.wanted) {
-          const page = value.snapshot[id];
-          if (page && this.prefetched.delete(page)) {
-            if (page.slot !== VT_MISSING || page.ready) this.prefetchUseful++;
-            else {
-              this.prefetchLate++;
-              // A queued speculative read has priority 2. Re-admit an actual
-              // miss at priority 1 instead of letting it wait behind new
-              // foreground work indefinitely. Ready/resident hits stay intact.
-              if (page.pending?.speculative) this.discard(page);
+          for (const page of this.resolveSnapshotPages(value.snapshot, id, false)) {
+            if (this.prefetched.delete(page)) {
+              if (page.slot !== VT_MISSING || page.ready) this.prefetchUseful++;
+              else {
+                this.prefetchLate++;
+                if (page.pending?.speculative) this.discard(page);
+              }
             }
           }
         }
@@ -1383,7 +1532,11 @@ export class VirtualTextureResidency {
         if (plane.addressU === "repeat") nx = (nx + mip.gridWidth) % mip.gridWidth;
         if (plane.addressV === "repeat") ny = (ny + height) % height;
         if (nx < 0 || nx >= mip.gridWidth || ny < 0 || ny >= height) continue;
-        const candidate = this.snapshot[mip.base + ny * mip.gridWidth + nx];
+        const candidateId = mip.base + ny * mip.gridWidth + nx;
+        const candidateAnchor = this.snapshot[candidateId];
+        const candidate = candidateAnchor?.group
+          ? candidateAnchor.group.pagesByOffset[candidateAnchor.localOffset]?.[page.channel]
+          : candidateAnchor;
         if (
           candidate &&
           candidate.source === page.source &&
@@ -1439,13 +1592,13 @@ export class VirtualTextureResidency {
     };
     let changed = false;
     for (const id of value.wanted) {
-      const page = value.snapshot[id];
-      if (!page?.source.live || this.snapshot[id] !== page) continue;
-      page[stamp] = value.frame;
-      if (!wanted.has(page)) {
-        wanted.add(page);
-        closure(page, 1);
-        changed = true;
+      for (const page of this.resolveSnapshotPages(value.snapshot, id, true)) {
+        page[stamp] = value.frame;
+        if (!wanted.has(page)) {
+          wanted.add(page);
+          closure(page, 1);
+          changed = true;
+        }
       }
     }
     const holdWindow = query ? 1 : this.limited ? 16 : 4;
@@ -1923,17 +2076,35 @@ export class VirtualTextureResidency {
     this.sources.delete(record.source);
     for (const route of record.routes.values()) for (const mip of route.mips) this.prediction.delete(mip);
     this.cpuBytes -= record.cpuBytes;
-    this.allocator.free(record.allocation);
-    // Keep old snapshot objects alive for delayed feedback identity checks.
-    this.routeBytes -= [...record.routes.values()].reduce(
-      (bytes, route) => bytes + route.mips.length * 7 * 4,
-      0,
-    );
+    this.routeBytes -= record.routes.size * 16;
     this.writeSnapshot();
-    for (const page of record.pages) {
-      this.snapshot[page.id] = undefined;
-      this.tableShadow[page.id * 2] = VT_MISSING;
-      this.tableShadow[page.id * 2 + 1] = 0;
+    const group = record.group;
+    if (group) {
+      group.members[record.channel] = null;
+      group.liveCount--;
+      for (const page of record.pages) {
+        const peers = group.pagesByOffset[page.localOffset]!;
+        peers[record.channel] = null;
+        this.tableShadow[page.id * 4 + record.channel] = VT_SLOT_MISSING;
+        if (this.snapshot[page.id] === page) {
+          this.snapshot[page.id] = peers.find((p) => p !== null) ?? undefined;
+        }
+        if (group.liveCount === 0) {
+          this.tableShadow[page.id * 4 + 3] = 0;
+        }
+      }
+      if (group.liveCount === 0) {
+        this.allocator.free(group.allocation);
+      }
+    } else {
+      this.allocator.free(record.allocation);
+      for (const page of record.pages) {
+        this.snapshot[page.id] = undefined;
+        this.tableShadow[page.id * 4] = VT_SLOT_MISSING;
+        this.tableShadow[page.id * 4 + 1] = VT_SLOT_MISSING;
+        this.tableShadow[page.id * 4 + 2] = VT_SLOT_MISSING;
+        this.tableShadow[page.id * 4 + 3] = 0;
+      }
     }
   }
   private pool(format: GPUTextureFormat): Pool {
@@ -1982,10 +2153,9 @@ export class VirtualTextureResidency {
     return pool;
   }
   private nextGeneration(pool: Pool, slot: number): number {
-    const value = pool.generations[slot]!;
-    if (value >= 0x00ffffff)
-      throw new RangeError("VT physical generation exhausted; rebuild after epoch retirement");
-    return (pool.generations[slot] = value + 1);
+    const value = (pool.generations[slot]! % 2047) + 1;
+    pool.generations[slot] = value;
+    return value;
   }
   private staging(command: GPUCommandContext, size: number): GPUBuffer {
     const maxSingleBuffer = Math.max(256 * 1024, this.settings.uploadBytes);
@@ -2027,24 +2197,33 @@ export class VirtualTextureResidency {
     });
     return buffer;
   }
-  private desiredTableEntry(
+  private effectiveSlotGen(
     page: Page,
     overrides?: ReadonlyMap<Page, { slot: number; generation: number }>,
-  ): readonly [number, number] {
+  ): { slot: number; generation: number } {
     const own = overrides?.get(page);
-    const slot = own ? own.slot : page.slot;
-    const generation = own ? own.generation : page.generation;
-    if (slot !== VT_MISSING) {
-      return [slot, (((page.level & 0x7f) << 24) | (generation & 0x00ffffff)) >>> 0];
+    if (own) return own;
+    if (page.slot !== VT_MISSING) return { slot: page.slot, generation: page.generation };
+    return { slot: page.bootstrapSlot, generation: page.bootstrapGeneration };
+  }
+  private desiredChannelAtOrCoarser(
+    page: Page,
+    minLevel: number,
+    overrides?: ReadonlyMap<Page, { slot: number; generation: number }>,
+  ): { slot: number; level: number; straddle: boolean; generation: number } | null {
+    if (minLevel <= page.level) {
+      const own = this.effectiveSlotGen(page, overrides);
+      if (own.slot !== VT_MISSING) {
+        return { slot: own.slot, level: page.level, straddle: false, generation: own.generation };
+      }
     }
-    for (let i = 0; i < page.parentLevels.length; i++) {
+    const startIdx = Math.max(0, minLevel - page.level - 1);
+    for (let i = startIdx; i < page.parentLevels.length; i++) {
       const levelPages = page.parentLevels[i]!;
       let residentCount = 0;
       let residentParent: Page | undefined;
       for (const parent of levelPages) {
-        const parentOverride = overrides?.get(parent);
-        const parentSlot = parentOverride ? parentOverride.slot : parent.slot;
-        if (parentSlot !== VT_MISSING) {
+        if (this.effectiveSlotGen(parent, overrides).slot !== VT_MISSING) {
           residentCount++;
           residentParent = parent;
         }
@@ -2054,60 +2233,171 @@ export class VirtualTextureResidency {
       }
       const level = page.level + 1 + i;
       if (levelPages.length === 1 && residentParent) {
-        const parentOverride = overrides?.get(residentParent);
-        const parentSlot = parentOverride ? parentOverride.slot : residentParent.slot;
-        const parentGeneration = parentOverride ? parentOverride.generation : residentParent.generation;
-        return [parentSlot, (((level & 0x7f) << 24) | (parentGeneration & 0x00ffffff)) >>> 0];
+        const eff = this.effectiveSlotGen(residentParent, overrides);
+        return { slot: eff.slot, level, straddle: false, generation: eff.generation };
       }
       const tail = page.tailPage;
       if (tail) {
-        const tailOverride = overrides?.get(tail);
-        const tailSlot = tailOverride ? tailOverride.slot : tail.slot;
-        const tailGeneration = tailOverride ? tailOverride.generation : tail.generation;
-        if (tailSlot !== VT_MISSING) {
-          return [tailSlot, (0x80000000 | ((tail.level & 0x7f) << 24) | (tailGeneration & 0x00ffffff)) >>> 0];
+        const tailEff = this.effectiveSlotGen(tail, overrides);
+        if (tailEff.slot !== VT_MISSING) {
+          return { slot: tailEff.slot, level: tail.level, straddle: true, generation: tailEff.generation };
         }
       }
-      return [VT_MISSING, 0];
+      return null;
     }
-    return [VT_MISSING, 0];
+    return null;
+  }
+  private packTableMeta(level: number, straddle: boolean, generation: number): number {
+    return (((generation & 0x7ff) << 5) | (straddle ? 16 : 0) | (level & 0xf)) & 0xffff;
+  }
+  private desiredTableEntry(
+    page: Page,
+    overrides?: ReadonlyMap<Page, { slot: number; generation: number }>,
+  ): readonly [number, number, number, number] {
+    if (page.group === null) {
+      const entry = this.desiredChannelAtOrCoarser(page, page.level, overrides);
+      if (!entry) return [VT_SLOT_MISSING, VT_SLOT_MISSING, VT_SLOT_MISSING, 0];
+      return [
+        entry.slot & 0xffff,
+        VT_SLOT_MISSING,
+        VT_SLOT_MISSING,
+        this.packTableMeta(entry.level, entry.straddle, entry.generation),
+      ];
+    }
+    const peers = page.group.pagesByOffset[page.localOffset]!;
+    const livePeers: Page[] = [];
+    for (const peer of peers) {
+      if (peer && peer.source.live) livePeers.push(peer);
+    }
+    if (livePeers.length === 0) {
+      return [VT_SLOT_MISSING, VT_SLOT_MISSING, VT_SLOT_MISSING, 0];
+    }
+    let commonLevel = page.level;
+    let anyStraddle = false;
+    for (const peer of livePeers) {
+      const best = this.desiredChannelAtOrCoarser(peer, page.level, overrides);
+      if (!best) return [VT_SLOT_MISSING, VT_SLOT_MISSING, VT_SLOT_MISSING, 0];
+      if (best.level > commonLevel) commonLevel = best.level;
+      if (best.straddle) anyStraddle = true;
+    }
+    const slots: [number, number, number] = [VT_SLOT_MISSING, VT_SLOT_MISSING, VT_SLOT_MISSING];
+    let minGen = 2047;
+    if (anyStraddle) {
+      const tailLevel = livePeers[0]!.tailPage?.level ?? commonLevel;
+      commonLevel = tailLevel;
+      for (const peer of livePeers) {
+        const tail = peer.tailPage ?? peer;
+        const eff = this.effectiveSlotGen(tail, overrides);
+        if (eff.slot === VT_MISSING) return [VT_SLOT_MISSING, VT_SLOT_MISSING, VT_SLOT_MISSING, 0];
+        slots[peer.channel] = eff.slot & 0xffff;
+        if (eff.generation > 0) minGen = Math.min(minGen, eff.generation);
+      }
+      return [slots[0], slots[1], slots[2], this.packTableMeta(commonLevel, true, Math.max(1, minGen))];
+    }
+    let resolvedLevel = commonLevel;
+    for (let pass = 0; pass < 2; pass++) {
+      let escalated = false;
+      let straddled = false;
+      slots[0] = VT_SLOT_MISSING;
+      slots[1] = VT_SLOT_MISSING;
+      slots[2] = VT_SLOT_MISSING;
+      minGen = 2047;
+      for (const peer of livePeers) {
+        const res = this.desiredChannelAtOrCoarser(peer, resolvedLevel, overrides);
+        if (!res) return [VT_SLOT_MISSING, VT_SLOT_MISSING, VT_SLOT_MISSING, 0];
+        if (res.straddle) {
+          straddled = true;
+          resolvedLevel = peer.tailPage?.level ?? res.level;
+          escalated = true;
+          break;
+        }
+        if (res.level > resolvedLevel) {
+          resolvedLevel = res.level;
+          escalated = true;
+          break;
+        }
+        slots[peer.channel] = res.slot & 0xffff;
+        if (res.generation > 0) minGen = Math.min(minGen, res.generation);
+      }
+      if (!escalated) {
+        return [slots[0], slots[1], slots[2], this.packTableMeta(resolvedLevel, false, Math.max(1, minGen))];
+      }
+      if (straddled) {
+        slots[0] = VT_SLOT_MISSING;
+        slots[1] = VT_SLOT_MISSING;
+        slots[2] = VT_SLOT_MISSING;
+        minGen = 2047;
+        for (const peer of livePeers) {
+          const tail = peer.tailPage ?? peer;
+          const eff = this.effectiveSlotGen(tail, overrides);
+          if (eff.slot === VT_MISSING) return [VT_SLOT_MISSING, VT_SLOT_MISSING, VT_SLOT_MISSING, 0];
+          slots[peer.channel] = eff.slot & 0xffff;
+          if (eff.generation > 0) minGen = Math.min(minGen, eff.generation);
+        }
+        return [slots[0], slots[1], slots[2], this.packTableMeta(resolvedLevel, true, Math.max(1, minGen))];
+      }
+    }
+    return [slots[0], slots[1], slots[2], this.packTableMeta(resolvedLevel, false, Math.max(1, minGen))];
   }
   private propagateMappings(
     roots: readonly Page[],
     command: GPUCommandContext,
     overrides?: ReadonlyMap<Page, { slot: number; generation: number }>,
   ): void {
-    const rootSet = new Set(roots);
-    const visited = new Set<Page>();
+    const rootIds = new Set<number>();
+    const visitedIds = new Set<number>();
     const queue: Page[] = [];
     for (const root of roots) {
-      if (!visited.has(root)) {
-        visited.add(root);
+      rootIds.add(root.id);
+      if (!visitedIds.has(root.id)) {
+        visitedIds.add(root.id);
         queue.push(root);
       }
     }
-    const changes: Array<{ id: number; oldX: number; oldY: number; newX: number; newY: number }> = [];
+    const changes: Array<{
+      id: number;
+      o0: number;
+      o1: number;
+      o2: number;
+      o3: number;
+    }> = [];
     for (let head = 0; head < queue.length; head++) {
       const page = queue[head]!;
-      if (!rootSet.has(page)) {
-        const ownOverride = overrides?.get(page);
-        const effectiveSlot = ownOverride ? ownOverride.slot : page.slot;
-        if (effectiveSlot !== VT_MISSING) {
-          continue;
+      if (!rootIds.has(page.id)) {
+        if (page.group === null) {
+          if (this.effectiveSlotGen(page, overrides).slot !== VT_MISSING) {
+            continue;
+          }
+        } else {
+          const peers = page.group.pagesByOffset[page.localOffset]!;
+          let allOwnResident = true;
+          for (const peer of peers) {
+            if (peer && peer.source.live && this.effectiveSlotGen(peer, overrides).slot === VT_MISSING) {
+              allOwnResident = false;
+              break;
+            }
+          }
+          if (allOwnResident) {
+            continue;
+          }
         }
       }
-      const [newX, newY] = this.desiredTableEntry(page, overrides);
-      const wordAt = page.id * 2;
-      const oldX = this.tableShadow[wordAt]!;
-      const oldY = this.tableShadow[wordAt + 1]!;
-      if (newX !== oldX || newY !== oldY) {
-        changes.push({ id: page.id, oldX, oldY, newX, newY });
-        this.tableShadow[wordAt] = newX;
-        this.tableShadow[wordAt + 1] = newY;
+      const [n0, n1, n2, n3] = this.desiredTableEntry(page, overrides);
+      const wordAt = page.id * 4;
+      const o0 = this.tableShadow[wordAt]!;
+      const o1 = this.tableShadow[wordAt + 1]!;
+      const o2 = this.tableShadow[wordAt + 2]!;
+      const o3 = this.tableShadow[wordAt + 3]!;
+      if (n0 !== o0 || n1 !== o1 || n2 !== o2 || n3 !== o3) {
+        changes.push({ id: page.id, o0, o1, o2, o3 });
+        this.tableShadow[wordAt] = n0;
+        this.tableShadow[wordAt + 1] = n1;
+        this.tableShadow[wordAt + 2] = n2;
+        this.tableShadow[wordAt + 3] = n3;
       }
       for (const child of page.directChildren) {
-        if (!visited.has(child)) {
-          visited.add(child);
+        if (!visitedIds.has(child.id)) {
+          visitedIds.add(child.id);
           queue.push(child);
         }
       }
@@ -2117,8 +2407,11 @@ export class VirtualTextureResidency {
     }
     command.onAborted.addOne(() => {
       for (const change of changes) {
-        this.tableShadow[change.id * 2] = change.oldX;
-        this.tableShadow[change.id * 2 + 1] = change.oldY;
+        const at = change.id * 4;
+        this.tableShadow[at] = change.o0;
+        this.tableShadow[at + 1] = change.o1;
+        this.tableShadow[at + 2] = change.o2;
+        this.tableShadow[at + 3] = change.o3;
       }
     });
     changes.sort((a, b) => a.id - b.id);
@@ -2143,12 +2436,12 @@ export class VirtualTextureResidency {
         end++;
       }
       const buffer = this.staging(command, chunkBytes);
-      const words = new Uint32Array(buffer.getMappedRange());
+      const words = new Uint16Array(buffer.getMappedRange());
       let offset = 0;
       for (let i = start; i < end; i++) {
         const span = spans[i]!;
-        const srcAt = (span.row * VT_TABLE_WIDTH + span.col) * 2;
-        words.set(this.tableShadow.subarray(srcAt, srcAt + span.width * 2), offset / 4);
+        const srcAt = (span.row * VT_TABLE_WIDTH + span.col) * 4;
+        words.set(this.tableShadow.subarray(srcAt, srcAt + span.width * 4), offset / 2);
         offset += span.pitch;
       }
       buffer.unmap();
@@ -2166,13 +2459,15 @@ export class VirtualTextureResidency {
     }
   }
   private invalidateRange(first: number, count: number, command: GPUCommandContext): void {
-    const saved = this.tableShadow.slice(first * 2, (first + count) * 2);
+    const saved = this.tableShadow.slice(first * 4, (first + count) * 4);
     for (let i = first; i < first + count; i++) {
-      this.tableShadow[i * 2] = VT_MISSING;
-      this.tableShadow[i * 2 + 1] = 0;
+      this.tableShadow[i * 4] = VT_SLOT_MISSING;
+      this.tableShadow[i * 4 + 1] = VT_SLOT_MISSING;
+      this.tableShadow[i * 4 + 2] = VT_SLOT_MISSING;
+      this.tableShadow[i * 4 + 3] = 0;
     }
     command.onAborted.addOne(() => {
-      this.tableShadow.set(saved, first * 2);
+      this.tableShadow.set(saved, first * 4);
     });
     let page = first;
     const end = first + count;
@@ -2185,10 +2480,15 @@ export class VirtualTextureResidency {
         x === 0 && width === VT_TABLE_WIDTH ? Math.min(32, Math.floor((end - page) / VT_TABLE_WIDTH)) : 1;
       const pitch = Math.ceil((width * 8) / 256) * 256;
       const buffer = this.staging(command, pitch * rows);
-      const words = new Uint32Array(buffer.getMappedRange());
+      const words = new Uint16Array(buffer.getMappedRange());
       for (let y = 0; y < rows; y++) {
+        const rowBase = (y * pitch) / 2;
         for (let column = 0; column < width; column++) {
-          words[(y * pitch) / 4 + column * 2] = VT_MISSING;
+          const at = rowBase + column * 4;
+          words[at] = VT_SLOT_MISSING;
+          words[at + 1] = VT_SLOT_MISSING;
+          words[at + 2] = VT_SLOT_MISSING;
+          words[at + 3] = 0;
         }
       }
       buffer.unmap();
@@ -2248,7 +2548,7 @@ export class VirtualTextureResidency {
     return {
       ...this.state(),
       sources: this.sources.size,
-      pages: this.snapshot.filter(Boolean).length,
+      pages: [...this.sources.values()].reduce((sum, src) => sum + (src.live ? src.pages.length : 0), 0),
       resident: this.resident.size,
       pinned: [...this.resident].filter((page) => page.pinned).length,
       residentBytes,

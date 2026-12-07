@@ -527,7 +527,7 @@ export class OctahedralImpostorPass {
       g2Entries.push(
         { binding: 5, visibility: C, storageTexture: { access: "write-only", format: NATIVE_TEMPORAL_SEED_FORMAT } },
         { binding: 6, visibility: C, storageTexture: { access: "write-only", format: "rgba8unorm" } },
-        { binding: 7, visibility: C, storageTexture: { access: "write-only", format: "rgba32uint" } }
+        { binding: 7, visibility: C, storageTexture: { access: "write-only", format: "r32uint" } }
       );
     }
     const group2Layout = this.device.createBindGroupLayout({

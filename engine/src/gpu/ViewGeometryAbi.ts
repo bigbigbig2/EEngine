@@ -145,12 +145,17 @@ struct ViewGeometryKey {
   valid: bool,
   empty: bool,
 }
+const VIEW_GEOMETRY_KEY_MRT_BIT: u32 = 0x80000000u;
 fn view_geometry_key_encode(instance_slot: u32, descriptor_slot: u32, primitive: u32) -> vec2u {
   return vec2u(instance_slot, descriptor_slot | (primitive << 24u));
 }
+fn view_geometry_key_is_mrt(key: vec2u) -> bool {
+  return !all(key == vec2u(0xffffffffu)) && (key.y & VIEW_GEOMETRY_KEY_MRT_BIT) != 0u;
+}
 fn view_geometry_key_decode(key: vec2u) -> ViewGeometryKey {
-  let primitive = key.y >> 24u;
-  let descriptor = key.y & 0xffffffu;
+  let raw_y = key.y & 0x7fffffffu;
+  let primitive = raw_y >> 24u;
+  let descriptor = raw_y & 0xffffffu;
   let empty = all(key == vec2u(0xffffffffu));
   return ViewGeometryKey(key.x, descriptor, primitive,
     !empty && key.x != 0xffffffffu && descriptor != 0u && descriptor != 0xffffffu && primitive < 128u,

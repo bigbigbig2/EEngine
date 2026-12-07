@@ -4,8 +4,13 @@ import "../webgpu-test-globals.mjs";
 import {
   OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW,
   OPAQUE_DEFERRED_FRAME_TAG_MASK,
-  OPAQUE_DEFERRED_GBUF_LAYERS,
   OPAQUE_DEFERRED_FRAME_TAG_SHIFT,
+  OPAQUE_DEFERRED_FAST_STRIDE_BYTES,
+  OPAQUE_DEFERRED_EXT_STRIDE_BYTES,
+  OPAQUE_DEFERRED_RT0_FORMAT,
+  OPAQUE_DEFERRED_RT1_FORMAT,
+  OPAQUE_DEFERRED_RT2_FORMAT,
+  OPAQUE_DEFERRED_RT3_FORMAT,
   DEFERRED_SURFACE_READ_NORMAL_WGSL
 } from "../../.test-dist/shaders/deferred_surface_read.js";
 import {
@@ -53,8 +58,13 @@ test("W1.1: Unified SPD Depth Pyramid uses rg32float, 4 mips/dispatch, and conse
   }
 });
 
-test("W1.2: Shared G-Buffer reader reserves non-overlapping ReceivesShadow bit 24 and 7-bit frame_tag", () => {
-  assert.equal(OPAQUE_DEFERRED_GBUF_LAYERS, 2);
+test("W1.2 + W2.4: Split Unified MRT reserves non-overlapping ReceivesShadow bit 24 and 7-bit frame_tag", () => {
+  assert.equal(OPAQUE_DEFERRED_RT0_FORMAT, "rgba8unorm");
+  assert.equal(OPAQUE_DEFERRED_RT1_FORMAT, "rgba8unorm");
+  assert.equal(OPAQUE_DEFERRED_RT2_FORMAT, "rg32uint");
+  assert.equal(OPAQUE_DEFERRED_RT3_FORMAT, "rgba32uint");
+  assert.equal(OPAQUE_DEFERRED_FAST_STRIDE_BYTES, 16);
+  assert.equal(OPAQUE_DEFERRED_EXT_STRIDE_BYTES, 16);
   assert.equal(OPAQUE_DEFERRED_FRAME_TAG_SHIFT, 25);
   assert.equal(OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW, 0x01000000);
   assert.equal(OPAQUE_DEFERRED_FRAME_TAG_MASK, 0x7f);
@@ -90,7 +100,8 @@ test("W1.2: Pass 2B stays <= 16 WebGPU Core sampled textures even with all featu
   assert.doesNotMatch(wgsl, /vsm_sample_directional\(/);
   assert.match(wgsl, /sun_shadow_mask/);
   assert.match(wgsl, /cloud_sun_transmittance|cloud_parameters/);
-  assert.match(wgsl, /depth_pyramid/);
+  // W2.4: Directional ContactAO packs depth into rg32uint, removing depth_pyramid from Pass 2B!
+  assert.doesNotMatch(wgsl, /var depth_pyramid\b/);
   const sunShadowWgsl = opaqueDeferredSunShadowWgsl("stable-pcf", true);
   assert.match(sunShadowWgsl, /vsm_sample_directional\(/);
   assert.match(sunShadowWgsl, /bend_sss_mask/);
@@ -105,14 +116,14 @@ test("W1.3: ContactAoPass uses half-res ceil extent, Core r16float/r32uint outpu
   assert.deepEqual(contactAoOutputExtent(1285, 723, "reference"), [1285, 723]);
   assert.equal(AO_PROFILES.fast.format, "rg16float");
   assert.equal(AO_PROFILES.performance.format, "rg16float");
-  assert.equal(AO_PROFILES.directional.format, "r32uint");
+  assert.equal(AO_PROFILES.directional.format, "rg32uint");
 
   const scalarWgsl = contactAoWgsl("fast");
   const dirWgsl = contactAoWgsl("directional");
   assert.match(scalarWgsl, /texture_storage_2d<rg16float, write>/);
   assert.match(scalarWgsl, /deferred_read_mapped_normal\(/);
   assert.match(scalarWgsl, /var<workgroup> wg_ao_z/);
-  assert.match(dirWgsl, /texture_storage_2d<r32uint, write>/);
+  assert.match(dirWgsl, /texture_storage_2d<rg32uint, write>/);
   assert.match(dirWgsl, /var<workgroup> wg_ao_bent/);
 });
 

@@ -58,7 +58,7 @@ fn main(
         let other_pixel = sssr_work_clamp(pixel + offset);
         let other = work_surface[sssr_work_index(vec2u(other_pixel))];
         let other_guide = sssr_work_guide(other);
-        if (other_guide.w >= 0.0 && all(sssr_work_identity(center) == sssr_work_identity(other))) {
+        if (other_guide.w >= 0.0 && sssr_work_identity(center) == sssr_work_identity(other)) {
           let sample_value = halo[(local_id.y + y) * 10u + local_id.x + x];
           let other_position = sssr_unproject(vec3f(sssr_uv(vec2i(sssr_work_pixel(other))), other.z), frame.inv_projection);
           let plane_error = abs(dot(other_position - position, world_normal));

@@ -22,6 +22,12 @@ export interface VisibilityFrame {
   readonly visibilityKey: ResourceId;
   /** Same depth winner as VisibilityKey; background is the 0xff sentinel. */
   readonly depth: ResourceId;
+  /** Per-pixel r32uint instance_id_tex (slot+1, 0xffffffff = sky) written alongside VisibilityKey. */
+  readonly instanceId?: ResourceId;
+  /** Optional lazy rg32uint dynamic velocity written by sparse Early-Z wind pass when active. */
+  readonly dynamicVelocity?: ResourceId;
+  /** Optional per-instance temporal revision table stamped during instance build. */
+  readonly instanceRevs?: ResourceId;
   readonly meshletWork: MeshletWorkFrame;
   /** GPU-selected current clip/normal transforms; Scene remains authoritative. */
   readonly frameInstances: ResourceId;

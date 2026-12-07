@@ -14,7 +14,7 @@ test("view geometry storage buffer limit matches the widest pipeline layout", ()
       set.reduce((sum, entries) => sum + entries.filter(isStorage).length, 0)
     );
     assert.equal(viewGeometryStorageBuffersPerStage(banks), Math.max(...counts));
-    // selection (6 + banks) + hzb (3) + dispatch (1)
-    assert.equal(viewGeometryStorageBuffersPerStage(banks), banks + 10);
+    // W2.1: selection no longer binds geometry banks (7 + hzb 3 + dispatch 1 = 11); packet binds 6 + banks + dispatch 1.
+    assert.equal(viewGeometryStorageBuffersPerStage(banks), Math.max(11, banks + 7));
   }
 });

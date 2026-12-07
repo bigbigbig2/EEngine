@@ -190,29 +190,25 @@ async function readTextureRg32Uint(device, texture, width, height) {
   }
 }
 
-async function readTextureRgba32Uint(device, texture, width, height) {
-  const bytesPerRow = Math.ceil((width * 16) / 256) * 256;
+async function readTextureR32Uint(device, texture, width, height) {
+  const bytesPerRow = Math.ceil((width * 4) / 256) * 256;
   const staging = device.createBuffer({
-    label: "M2 oracle rgba32uint readback",
+    label: "M2 oracle r32uint readback",
     size: bytesPerRow * height,
     usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
   });
   try {
-    const encoder = device.createCommandEncoder({ label: "M2 oracle rgba32uint copy" });
+    const encoder = device.createCommandEncoder({ label: "M2 oracle r32uint copy" });
     encoder.copyTextureToBuffer({ texture }, { buffer: staging, bytesPerRow }, [width, height, 1]);
     device.queue.submit([encoder.finish()]);
     await staging.mapAsync(GPUMapMode.READ);
     const raw = new Uint8Array(staging.getMappedRange());
-    const out = new Uint32Array(width * height * 4);
+    const out = new Uint32Array(width * height);
     const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
     for (let y = 0; y < height; y++) {
       const rowOff = y * bytesPerRow;
       for (let x = 0; x < width; x++) {
-        const idx = (y * width + x) * 4;
-        out[idx] = view.getUint32(rowOff + x * 16, true);
-        out[idx + 1] = view.getUint32(rowOff + x * 16 + 4, true);
-        out[idx + 2] = view.getUint32(rowOff + x * 16 + 8, true);
-        out[idx + 3] = view.getUint32(rowOff + x * 16 + 12, true);
+        out[y * width + x] = view.getUint32(rowOff + x * 4, true);
       }
     }
     staging.unmap();
@@ -264,7 +260,7 @@ function countIdentityStats(idData, width, height, x0 = 0, y0 = 0, x1 = width, y
   let sky = 0;
   for (let y = y0; y < y1; y++) {
     for (let x = x0; x < x1; x++) {
-      const id0 = idData[(y * width + x) * 4];
+      const id0 = idData[y * width + x];
       if (id0 === 0xffffffff) sky++;
       else if (id0 === IMPOSTOR_IDENTITY_SENTINEL) impostor++;
       else if (id0 > 0) vg++;
@@ -282,7 +278,7 @@ function measureLumaOnImpostorHalf(pixels, idData, width, height, side) {
   for (let y = 0; y < height; y++) {
     for (let x = xStart; x < xEnd; x++) {
       const idx = y * width + x;
-      if (idData[idx * 4] === IMPOSTOR_IDENTITY_SENTINEL) {
+      if (idData[idx] === IMPOSTOR_IDENTITY_SENTINEL) {
         const r = pixels[idx * 4] / 255;
         const g = pixels[idx * 4 + 1] / 255;
         const b = pixels[idx * 4 + 2] / 255;
@@ -300,7 +296,7 @@ function measureRgbOnImpostor(pixels, idData, width, height) {
   let b = 0;
   let count = 0;
   for (let i = 0; i < width * height; i++) {
-    if (idData[i * 4] === IMPOSTOR_IDENTITY_SENTINEL) {
+    if (idData[i] === IMPOSTOR_IDENTITY_SENTINEL) {
       r += pixels[i * 4] / 255;
       g += pixels[i * 4 + 1] / 255;
       b += pixels[i * 4 + 2] / 255;
@@ -393,7 +389,7 @@ export async function runFoliageImpostorGpu() {
       const viewState = renderer.viewStates.get(view);
       const idTex = viewState?.seed?.oracleIdentityTexture();
       assert.ok(idTex, "Identity texture must exist");
-      const idData = await readTextureRgba32Uint(renderer.device, idTex, W, H);
+      const idData = await readTextureR32Uint(renderer.device, idTex, W, H);
       return { pixels, idData };
     };
 
@@ -519,7 +515,7 @@ export async function runFoliageImpostorGpu() {
       for (let y = 122; y < 144; y++) {
         for (let x = 110; x < 122; x++) {
           const idx = y * W + x;
-          const id0 = occ.idData[idx * 4];
+          const id0 = occ.idData[idx];
           if (id0 === IMPOSTOR_IDENTITY_SENTINEL) frontBoxImpLeak++;
           else if (id0 !== 0xffffffff && id0 > 0) frontBoxVgCount++;
         }
@@ -530,12 +526,12 @@ export async function runFoliageImpostorGpu() {
       for (let y = 110; y < 145; y++) {
         for (let x = 128; x < 142; x++) {
           const idx = y * W + x;
-          if (occ.idData[idx * 4] === IMPOSTOR_IDENTITY_SENTINEL) impOccludesRear++;
+          if (occ.idData[idx] === IMPOSTOR_IDENTITY_SENTINEL) impOccludesRear++;
         }
         // Outside canopy edge where blue rearBox pokes out
         for (let x = 152; x < 164; x++) {
           const idx = y * W + x;
-          const id0 = occ.idData[idx * 4];
+          const id0 = occ.idData[idx];
           if (id0 !== 0xffffffff && id0 !== IMPOSTOR_IDENTITY_SENTINEL && id0 > 0) {
             rearBoxVisibleOutside++;
           }
@@ -617,7 +613,7 @@ export async function runFoliageImpostorGpu() {
       const viewState = renderer.viewStates.get(view);
       const idTex = viewState?.seed?.oracleIdentityTexture();
       const seedTex = viewState?.seed?.oracleSeedTexture();
-      const idData = await readTextureRgba32Uint(renderer.device, idTex, W, H);
+      const idData = await readTextureR32Uint(renderer.device, idTex, W, H);
       const seedData = await readTextureRg32Uint(renderer.device, seedTex, W, H);
       return { pixels, idData, seedData };
     };
@@ -732,7 +728,7 @@ export async function runFoliageImpostorGpu() {
       for (let y = 0; y < H; y++) {
         for (let x = 0; x < W; x++) {
           const idx = y * W + x;
-          const id0 = moved.idData[idx * 4];
+          const id0 = moved.idData[idx];
           if (id0 === IMPOSTOR_IDENTITY_SENTINEL) {
             impMotionPixels++;
             const unpacked = unpackTemporalSeedCpu(moved.seedData[idx * 2], moved.seedData[idx * 2 + 1]);

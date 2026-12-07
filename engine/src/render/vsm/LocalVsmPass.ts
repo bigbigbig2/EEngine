@@ -40,6 +40,7 @@ import {
   VSM_LOCAL_CULL_WGSL,
   vsmLocalRasterWgsl,
 } from "../../shaders/vsm/vsm_local_raster.js";
+import { activeGeometryBankCount } from "../../gpu/GeometryProductBytePool.js";
 import { ViewGeometryExecution } from "../ViewGeometryExecution.js";
 import { nativeWinnerGeometry } from "../ResidentWinnerGeometry.js";
 import type { LocalVsmFramePlan } from "./LocalVsmDirector.js";
@@ -315,10 +316,11 @@ export class LocalVsmPass {
       depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "always" },
     });
 
-    const makeRaster = (cullMode: GPUCullMode, binOffset: number, label: string) => {
+    const defaultBanks = activeGeometryBankCount(this.device);
+    const makeRaster = (cullMode: GPUCullMode, binOffset: number, label: string, banks = defaultBanks) => {
       const mod = this.device.createShaderModule({
         label,
-        code: vsmLocalRasterWgsl(this.clipDistances, binOffset),
+        code: vsmLocalRasterWgsl(this.clipDistances, binOffset, banks),
       });
       return new PreparedRenderPipeline(this.device, {
         label,
@@ -329,9 +331,12 @@ export class LocalVsmPass {
         depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "greater" },
       });
     };
+    this.rasterBankCount = defaultBanks;
     this.rasterBackPipeline = makeRaster("back", 0, "LocalVSM/raster_back");
     this.rasterNonePipeline = makeRaster("none", LOCAL_VSM_HALF_DRAW_ITEMS, "LocalVSM/raster_none");
   }
+
+  private rasterBankCount = 1;
 
   private pipelinesPrepared = false;
   private prepareJob: Promise<void> | null = null;
@@ -638,10 +643,11 @@ export class LocalVsmPass {
     const winnerGeo = nativeWinnerGeometry(localExecution, inputs.runtime);
     const rasterDirBuf = inputs.runtime.nativeMaterials!.publication.rasterDirectory;
     const banks = winnerGeo.banks;
-    const bank0 = banks[0] ?? winnerGeo.residentClusters;
-    const bank1 = banks[1] ?? bank0;
-    const bank2 = banks[2] ?? bank0;
-    const bank3 = banks[3] ?? bank0;
+    if (banks.length !== this.rasterBankCount) {
+      throw new Error(
+        `LocalVsmPass bank count mismatch: compiled for ${this.rasterBankCount}, runtime has ${banks.length}`
+      );
+    }
 
     const prepCullGroup0 = this.bindGroups.create(this.device, {
       label: "LocalVSM/prep_cull_g0",
@@ -700,10 +706,7 @@ export class LocalVsmPass {
           { binding: 1, resource: { buffer: winnerGeo.instances } },
           { binding: 2, resource: { buffer: winnerGeo.completion } },
           { binding: 3, resource: { buffer: winnerGeo.residentClusters } },
-          { binding: 4, resource: { buffer: bank0 } },
-          { binding: 5, resource: { buffer: bank1 } },
-          { binding: 6, resource: { buffer: bank2 } },
-          { binding: 7, resource: { buffer: bank3 } },
+          ...banks.map((bank, i) => ({ binding: 4 + i, resource: { buffer: bank } })),
         ],
       }),
       this.bindGroups.create(this.device, {

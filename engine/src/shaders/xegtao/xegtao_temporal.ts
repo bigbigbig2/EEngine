@@ -35,6 +35,7 @@ struct AoTemporalView {
 @group(0) @binding(11) var output_guide: texture_storage_2d<rgba32uint, write>;
 @group(0) @binding(12) var output_identity: texture_storage_2d<rgba32uint, write>;
 @group(0) @binding(13) var<uniform> seed_view: NativeTemporalSeedView;
+@group(0) @binding(14) var<storage, read> source_instances: array<EEngineInstanceRecord>;
 fn ao_lineage(instance: EEngineInstanceRecord, instance_slot: u32) -> vec4u {
   return vec4u(instance_slot + 1u, instance.instance_lifetime_generation,
     eengine_instance_geometry_generation(instance), instance.geometry_record_index);
@@ -66,20 +67,23 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     textureStore(output_identity, pixel, vec4u(0u));
     return;
   }
-  let instance = frame_instance.source;
+  let instance = source_instances[decoded.instance_slot];
   let lineage = ao_lineage(instance, decoded.instance_slot);
   let position = xe_view_position(xe_guide_uv(guide), bitcast<f32>(guide.y));
   let current_world = seed_view.current_inverse_view * vec4f(position * vec3f(1.0, 1.0, -1.0), 1.0);
-  let previous_world = eengine_instance_previous_from_current(instance) * current_world;
+  let motion = eengine_instance_previous_from_current(instance);
+  let previous_world = motion * current_world;
   let previous_view = seed_view.previous_view * previous_world;
   let previous_clip = seed_view.previous_projection * previous_view;
   let normal = xe_guide_normal(guide.z);
   let world_normal = normalize((seed_view.current_inverse_view * vec4f(normal * vec3f(1.0, 1.0, -1.0), 0.0)).xyz);
   // For rigid/affine motion, plane normal maps by inverse-transpose. Reject
   // invalid deformation motion via the shared Instance ABI rather than camera-only motion.
-  let determinant = frame_instance.motion_normal_x.w;
-  let previous_normal = normalize((frame_instance.motion_normal_x.xyz * world_normal.x +
-    frame_instance.motion_normal_y.xyz * world_normal.y + frame_instance.motion_normal_z.xyz * world_normal.z) /
+  let mx = cross(motion[1].xyz, motion[2].xyz);
+  let my = cross(motion[2].xyz, motion[0].xyz);
+  let mz = cross(motion[0].xyz, motion[1].xyz);
+  let determinant = dot(motion[0].xyz, mx);
+  let previous_normal = normalize((mx * world_normal.x + my * world_normal.y + mz * world_normal.z) /
     select(1.0, determinant, abs(determinant) > 1e-12));
   let current = clamp(textureLoad(current_signal, pixel, 0).x, 0.0, 1.0);
   var minimum = current; var maximum = current;

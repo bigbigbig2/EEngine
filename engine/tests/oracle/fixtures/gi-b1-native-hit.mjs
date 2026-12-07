@@ -141,7 +141,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 
 export async function giB1NativeHit(device, geometryHits, rays, resultWords, lease, requests) {
   const graphics = new GraphicsContext(device, undefined, {}, undefined, undefined, await evaluationImageKernels());
-  const residency = new TextureResidency(graphics);
+  const residency = new TextureResidency(graphics, { promoteSmallVirtualTextures: false });
   const owned = [];
   let image;
   let releaseDemand;

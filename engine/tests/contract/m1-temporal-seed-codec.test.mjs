@@ -13,7 +13,7 @@ import { packPresentRcasStrength } from "../../.test-dist/render/surface/Surface
 test("NativeTemporalSeed rg32uint codec preserves zero, subpixel Halton motion, and expectedDepth", () => {
   assert.equal(NATIVE_TEMPORAL_SEED_FORMAT, "rg32uint");
   assert.equal(NATIVE_TEMPORAL_SEED_BYTES, 8);
-  assert.equal(NATIVE_TEMPORAL_ALLOCATION_BYTES, 44);
+  assert.equal(NATIVE_TEMPORAL_ALLOCATION_BYTES, 12);
 
   assert.deepEqual(packTemporalSeedCpu(0, 0, 0), [0, 0]);
   assert.deepEqual(unpackTemporalSeedCpu(0, 0), {
@@ -126,9 +126,9 @@ test("NativeTemporalSeed inline-taa transaction commits without standalone mask 
     };
 
     const owner = new NativeTemporalSeed(device);
-    const frame = owner.prepare(320, 180, "native", camera, false);
+    const frame = owner.prepare(320, 180, "native", camera, false, { hasDynamicVelocity: true });
     assert.equal(
-      createdTextures.find((t) => t.label === "Temporal Seed/frame").format,
+      createdTextures.find((t) => t.label === "Temporal Seed/dynamic velocity").format,
       "rg32uint",
     );
 

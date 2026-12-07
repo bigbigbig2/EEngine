@@ -765,4 +765,8 @@ export const NATIVE_SCOPE_CATALOG: readonly ScopeDescriptor[] = [
   { id: 360, owner: "NativeTaaRuntime", name: "Temporal/NativeTSR prepare", domain: "gpu", role: "production" },
   { id: 361, owner: "NativeTaaRuntime", name: "Temporal/NativeTSR accumulate", domain: "gpu", role: "production" },
   { id: 362, owner: "OpaqueDeferredLightingPass", name: "Opaque deferred/sun shadow mask", domain: "gpu", role: "production" },
+  { id: 363, owner: "ViewGeometryExecution", name: "Geometry/2B Depth+ID prepass", domain: "gpu", role: "production" },
+  { id: 364, owner: "ViewGeometryExecution", name: "Geometry/2B Fast HW MRT", domain: "gpu", role: "production" },
+  { id: 365, owner: "ViewGeometryExecution", name: "Geometry/2B Extended HW MRT", domain: "gpu", role: "production" },
+  { id: 366, owner: "ViewGeometryExecution", name: "Geometry/2B Wind Velocity", domain: "gpu", role: "production" },
 ];

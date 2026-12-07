@@ -91,8 +91,8 @@ function harness() {
     createPipelineLayout: () => ({}),
     createBuffer: (descriptor) => ({
       label: descriptor?.label ?? "buffer",
-      size: descriptor?.size ?? 176,
-      getMappedRange: () => new ArrayBuffer(descriptor?.size ?? 176),
+      size: descriptor?.size ?? 208,
+      getMappedRange: () => new ArrayBuffer(descriptor?.size ?? 208),
       unmap() {},
       destroy: () => destroyed++,
     }),
@@ -404,7 +404,7 @@ test("AtmosphereView isolates per-View SkyView & AerialPerspective and skips red
   luts.destroy();
 });
 
-test("packPhysicalAtmosphereUniform encodes 176 B with stable legacy words and dynamic optical/celestial fields", () => {
+test("packPhysicalAtmosphereUniform encodes 208 B with stable legacy words and dynamic optical/celestial/ground fields", () => {
   const buf = packPhysicalAtmosphereUniform(
     {
       lutGeneration: 3,
@@ -435,7 +435,7 @@ test("packPhysicalAtmosphereUniform encodes 176 B with stable legacy words and d
     },
     7,
   );
-  assert.equal(buf.byteLength, 176);
+  assert.equal(buf.byteLength, 208);
   const view = new DataView(buf);
   assert.ok(Math.abs(view.getFloat32(4, true) - 0.8) < 1e-6);
   assert.ok(Math.abs(view.getFloat32(12, true) - 0.001) < 1e-6);

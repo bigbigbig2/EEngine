@@ -350,7 +350,7 @@ export function assertFrameProgramBindings(plan: FrameProgram, bindings: FramePr
     throw new Error("Frame Program VSM generation facts are stale");
   }
   if (bindings.environment !== null) {
-    if (bindings.environment.parameters.size < 176) {
+    if (bindings.environment.parameters.size < 208) {
       throw new Error("Frame Program environment parameter descriptor changed");
     }
     const views = bindings.environment.luts.views;

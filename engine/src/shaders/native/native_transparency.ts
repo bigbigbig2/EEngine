@@ -80,6 +80,7 @@ export function nativeTransparencyDescriptor(
     clouds?: boolean;
     fog?: boolean;
     provoking?: boolean;
+    bankCount?: number;
   }
 ): AppearanceRenderDescriptor {
   const isAlphaOnlyPhase = profile.layers === "insert" || profile.layers === "temporal";
@@ -169,7 +170,8 @@ export function nativeTransparencyDescriptor(
       : [];
   const scalar = (name: string, fallback: string): string =>
     effectiveProgram.outputs[name] ? `values[${effectiveProgram.outputs[name]![0]}u]` : fallback;
-  const shader = nativePacketVisibilityShader(effectiveProgram, phaseMaterialLayout, 4, profile.provoking ?? true, {
+  const bankCount = profile.bankCount ?? 4;
+  const shader = nativePacketVisibilityShader(effectiveProgram, phaseMaterialLayout, bankCount, profile.provoking ?? true, {
     lit: profile.layers === "shade" && !profile.unlit,
     feedback: phaseNeedsFeedback,
     voidOutput: profile.layers === "insert",
@@ -183,7 +185,10 @@ export function nativeTransparencyDescriptor(
       { binding: 13, visibility: 2, texture: { sampleType: "depth" } },
       { binding: 14, visibility: 2, buffer: { type: "uniform", minBindingSize: 16 } },
       ...(profile.layers === "temporal"
-        ? [{ binding: 16, visibility: 2, buffer: { type: "uniform" as const } }]
+        ? [
+            { binding: 16, visibility: 2, buffer: { type: "uniform" as const } },
+            { binding: 17, visibility: 2, buffer: { type: "read-only-storage" as const } }
+          ]
         : [
             {
               binding: 15,
@@ -239,7 +244,13 @@ ${
 }`
     : ""
 }
-${profile.layers === "temporal" ? NATIVE_TEMPORAL_SEED_VIEW_WGSL + "\n@group(0) @binding(16) var<uniform> temporal_view: NativeTemporalSeedView;" : ""}
+${
+  profile.layers === "temporal"
+    ? `${NATIVE_TEMPORAL_SEED_VIEW_WGSL}
+@group(0) @binding(16) var<uniform> temporal_view: NativeTemporalSeedView;
+@group(0) @binding(17) var<storage, read> source_instances: array<EEngineInstanceRecord>;`
+    : ""
+}
 ${profile.layers === "temporal" ? "alias NativeOitOutput = vec4f;" : profile.layers === "shade" ? "struct NativeOitOutput { @location(0) accumulation: vec4f, @location(1) reveal: f32, @location(2) near_color: vec4f }" : ""}
 `,
     body: /* wgsl */ `
@@ -270,12 +281,15 @@ ${profile.layers === "temporal" ? "alias NativeOitOutput = vec4f;" : profile.lay
 ${
   profile.layers === "temporal"
     ? `
-  let instance = frame_instances[fragment.identity.x].source;
-  let previous_world = eengine_instance_previous_from_current(instance) * fragment.world_position;
+  let hot_inst = frame_instances[fragment.identity.x];
+  var previous_world = fragment.world_position;
+  if (!hot_instance_motion_identity(hot_inst)) {
+    previous_world = eengine_instance_previous_from_current(source_instances[fragment.identity.x]) * fragment.world_position;
+  }
   let previous_clip = temporal_view.previous_projection * temporal_view.previous_view * previous_world;
   let previous_uv = previous_clip.xy / previous_clip.w * vec2f(0.5, -0.5) + vec2f(0.5);
   let current_uv = fragment.position.xy / vec2f(temporal_view.control.xy);
-  let valid = temporal_view.control.z != 0u && eengine_instance_motion_valid(instance) &&
+  let valid = temporal_view.control.z != 0u && hot_instance_motion_valid(hot_inst) &&
     previous_clip.w > 1e-6 && previous_clip.z >= 0.0 && previous_clip.z <= previous_clip.w &&
     all(previous_uv >= vec2f(0.0)) && all(previous_uv < vec2f(1.0)) &&
     all(abs(previous_clip) < vec4f(3.402823466e38));

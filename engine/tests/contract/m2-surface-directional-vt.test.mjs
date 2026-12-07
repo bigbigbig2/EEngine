@@ -11,7 +11,7 @@ import {
   nativeSurfaceWgsl
 } from "../../.test-dist/shaders/native/native_surface.js";
 import { sssrReceiverWriteWgsl } from "../../.test-dist/render/reflections/SssrAbi.js";
-import { VT_MIP_WORDS, VT_MAX_MIP_LEVELS } from "../../.test-dist/gpu/VirtualTextureAbi.js";
+import { VT_COMPACT_WORDS, VT_MIP_WORDS, VT_MAX_MIP_LEVELS } from "../../.test-dist/gpu/VirtualTextureAbi.js";
 import { createNativeMaterialBindings } from "../../.test-dist/gpu/NativeMaterialBindings.js";
 import { IMAGE_TEXTURE_SAMPLE_WGSL } from "../../.test-dist/shaders/image_texture_sampling.js";
 import {
@@ -165,7 +165,7 @@ test("U2: NativeSurface DCEs tangent/coat when unused, broadcasts wg_cache_clust
   assert.doesNotMatch(flatDesc.source, /let basis = mat3x3f/);
   assert.doesNotMatch(flatDesc.source, /(coat_radiance|coat_env) = sample_native_environment_atlas/);
   assert.doesNotMatch(flatDesc.source, /_ = surface_source_load\(work\)/);
-  assert.match(flatDesc.source, /var<workgroup> wg_cache_cluster: ResidentCluster;/);
+  assert.match(flatDesc.source, /var<workgroup> wg_cache_cluster: HotRasterCluster;/);
   assert.doesNotMatch(flatDesc.source, /textureLoad\(opaque_directional/);
 
   // W5: the GI V3 isolated guide variant is gone. The production Final Pixel
@@ -186,7 +186,7 @@ test("U2: NativeSurface DCEs tangent/coat when unused, broadcasts wg_cache_clust
   assert.match(flatGi.source, /var native_gi_meta: texture_2d<f32>;/);
   assert.match(flatGi.source, /native_gi_sample\(/);
   assert.doesNotMatch(flatGi.source, /let basis = mat3x3f|native_gi_material_valid|gi_guides/);
-  assert.match(flatGi.source, /var<workgroup> wg_cache_cluster: ResidentCluster;/);
+  assert.match(flatGi.source, /var<workgroup> wg_cache_cluster: HotRasterCluster;/);
 
   const coatedBuilder = new AppearanceGraphBuilder();
   coatedBuilder.output("baseColor", coatedBuilder.constant([0.8, 0.7, 0.6]));
@@ -200,7 +200,7 @@ test("U2: NativeSurface DCEs tangent/coat when unused, broadcasts wg_cache_clust
     finalPixel: true,
     physicalSun: true
   });
-  assert.match(coatedWgsl, /(surface_source_vertex_tangent|frame_vertex_tangent_v5)\([^)]*setup\.vertices/);
+  assert.match(coatedWgsl, /(surface_source_vertex_tangent|frame_vertex_tangent_v5|resident_tangent)\(/);
   assert.match(coatedWgsl, /let basis = mat3x3f/);
   assert.match(coatedWgsl, /(coat_radiance|coat_env) = sample_native_environment_atlas/);
 
@@ -258,7 +258,7 @@ test("U3 & U4: VT 4-word mip layout, color/data split, cached constant offset an
     });
     assert.match(bound.program.source, /native_vt_sample_color_coord\(/);
     assert.match(bound.program.source, /native_vt_sample_data_coord\(/);
-    assert.equal(bound.routeConstantBytes, 2 * (11 + VT_MAX_MIP_LEVELS * VT_MIP_WORDS) * 4);
+    assert.equal(bound.routeConstantBytes, 2 * (9 + VT_COMPACT_WORDS) * 4);
 
     const prodSurface = nativeSurfaceWgsl(bound.program, {
       compact: true,

@@ -173,6 +173,8 @@ export class NativeTransparency {
       previous.geometry.completion !== frame.geometry.completion ||
       previous.geometry.residentClusters !== frame.geometry.residentClusters ||
       previous.geometry.instances !== frame.geometry.instances ||
+      previous.geometry.sourceInstances !== frame.geometry.sourceInstances ||
+      previous.geometry.banks.length !== frame.geometry.banks.length ||
       previous.geometry.banks.some((bank, index) => bank !== frame.geometry.banks[index])
     ) {
       this.state = this.allocate(frame);
@@ -357,7 +359,12 @@ export class NativeTransparency {
               { binding: 13, resource: createNativeTextureView(frame.depth) },
               { binding: 14, resource: { buffer: state.parameters } },
               ...(needsLayers ? [{ binding: 15, resource: { buffer: frame.layers } }] : []),
-              ...(temporal ? [{ binding: 16, resource: { buffer: frame.temporal!.viewBuffer } }] : [])
+              ...(temporal
+                ? [
+                    { binding: 16, resource: { buffer: frame.temporal!.viewBuffer } },
+                    { binding: 17, resource: { buffer: geometry.sourceInstances! } }
+                  ]
+                : [])
             ];
             pass.setBindGroup(0, this.groups.create(device, { layout: compiled.layouts[0]!, entries }));
             pass.setIndexBuffer(

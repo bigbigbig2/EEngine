@@ -94,31 +94,44 @@ fn geometry_v5_format(at: u32) -> GeometryV5Format {
   f.position_z_offset = ${V.optionalStreamBegin}u + ${V.optionalStreamWidth}u * countOneBits(f.mask & 60u);
   return f;
 }
-/** base: absolute byte address of the meshlet's vertex block (pre-scaled fast path). */
+/**
+ * Repacked V5 AoS helpers (4-byte aligned, 0 unaligned byte shifts, 100% bit-exact with V5):
+ *   - Position stream at base (word = base >> 2):
+ *       wide == 0: 8 B/v (2 words: [xy_u32, z16_u32])
+ *       wide == 1: 12 B/v (3 words: [x_u32, y_u32, z_u32])
+ *   - Attribute AoS stream at attr_word = (base >> 2) + n * select(2u, 3u, wide):
+ *       16 B/v (4 words, mask & 48 == 0): [normal, tangent, uv0, tangent_sign_f32_bits]
+ *       24 B/v (6 words, mask & 48 != 0): [normal, tangent, uv0, uv1, color, tangent_sign_f32_bits]
+ */
+fn geometry_v5_aos_attr_word(base: u32, m: GeometryV5Meshlet) -> u32 {
+  let is_wide = (m.flags & ${F.widePosition}u) != 0u;
+  return (base >> 2u) + m.vertex_count * select(2u, 3u, is_wide);
+}
+fn geometry_v5_aos_stride_words(mask: u32) -> u32 {
+  return select(4u, 6u, (mask & 48u) != 0u);
+}
+/** base: 4-byte aligned byte address of the meshlet's repacked position block (pre-scaled fast path). */
 fn frame_vertex_position_v5_scaled(
   base: u32,
   m: GeometryV5Meshlet,
-  f: GeometryV5Format,
+  _f: GeometryV5Format,
   pos_scale: f32,
   vertex: u32
 ) -> vec3f {
-  let n = m.vertex_count;
-  let xy = base + ${V.positionXyOffset}u * n + vertex * 4u;
-  let xy_word = geometry_v5_u32(xy);
-  var offset = vec3u(
-    xy_word & 0xffffu,
-    xy_word >> 16u,
-    geometry_v5_u16(base + f.position_z_offset * n + vertex * 2u)
-  );
-  if (m.flags & ${F.widePosition}u) != 0u {
-    let high = base + geometry_v5_high_offset(n, f) + vertex * ${V.positionHighWidth}u;
-    let high_xy = geometry_v5_u32(high);
-    offset |= vec3u(high_xy & 0xffffu, high_xy >> 16u, geometry_v5_u16(high + 4u)) << vec3u(16u);
+  let pos_word = base >> 2u;
+  var offset: vec3u;
+  if (m.flags & ${F.widePosition}u) == 0u {
+    let at = pos_word + vertex * 2u;
+    let xy = geometry_v5_word(at);
+    let z = geometry_v5_word(at + 1u);
+    offset = vec3u(xy & 0xffffu, xy >> 16u, z & 0xffffu);
+  } else {
+    let at = pos_word + vertex * 3u;
+    offset = vec3u(geometry_v5_word(at), geometry_v5_word(at + 1u), geometry_v5_word(at + 2u));
   }
-  // Integer add (|origin + offset| < 2^24, exact), then an exact power-of-two scale.
   return vec3f(m.position_origin + bitcast<vec3i>(offset)) * pos_scale;
 }
-/** base: absolute byte address of the meshlet's vertex block. */
+/** base: 4-byte aligned byte address of the meshlet's repacked position block. */
 fn frame_vertex_position_v5(base: u32, m: GeometryV5Meshlet, f: GeometryV5Format, vertex: u32) -> vec3f {
   return frame_vertex_position_v5_scaled(base, m, f, exp2(f32(f.position_step_log2)), vertex);
 }
@@ -132,31 +145,32 @@ fn geometry_v5_oct_decode(packed: u32) -> vec3f {
   return normalize(v);
 }
 fn frame_vertex_normal_v5(base: u32, m: GeometryV5Meshlet, f: GeometryV5Format, vertex: u32) -> vec3f {
-  return geometry_v5_oct_decode(geometry_v5_u32(base + f.normal_offset * m.vertex_count + vertex * 4u));
+  let at = geometry_v5_aos_attr_word(base, m) + vertex * geometry_v5_aos_stride_words(f.mask);
+  return geometry_v5_oct_decode(geometry_v5_word(at));
 }
 fn frame_vertex_tangent_v5(base: u32, m: GeometryV5Meshlet, f: GeometryV5Format, vertex: u32) -> vec4f {
   if (f.mask & 4u) == 0u { return vec4f(1.0, 0.0, 0.0, 1.0); }
-  let n = m.vertex_count;
-  let xyz = geometry_v5_oct_decode(geometry_v5_u32(base + f.tangent_offset * n + vertex * 4u));
-  var w = 1.0;
-  if f.tangent_sign_encoding == 1u {
-    let bits = base + n * f.stride;
-    w = select(1.0, -1.0, ((geometry_v5_u8(bits + vertex / 8u) >> (vertex & 7u)) & 1u) != 0u);
-  } else {
-    // Encoding 2: i16 snorm per vertex after the z stream.
-    let at = base + (f.position_z_offset + ${V.positionZWidth}u) * n + vertex * 2u;
-    w = max(-1.0, f32(bitcast<i32>(geometry_v5_u16(at) << 16u) >> 16u) / 32767.0);
-  }
+  let is_24b = (f.mask & 48u) != 0u;
+  let at = geometry_v5_aos_attr_word(base, m) + vertex * select(4u, 6u, is_24b);
+  let xyz = geometry_v5_oct_decode(geometry_v5_word(at + 1u));
+  let w = bitcast<f32>(geometry_v5_word(at + select(3u, 5u, is_24b)));
   return vec4f(xyz, w);
 }
 fn frame_vertex_uv_v5(base: u32, m: GeometryV5Meshlet, f: GeometryV5Format, vertex: u32, uv_set: u32) -> vec2f {
-  if uv_set == 0u && (f.mask & 8u) != 0u { return unpack2x16float(geometry_v5_u32(base + f.uv0_offset * m.vertex_count + vertex * 4u)); }
-  if uv_set == 1u && (f.mask & 16u) != 0u { return unpack2x16float(geometry_v5_u32(base + f.uv1_offset * m.vertex_count + vertex * 4u)); }
+  if uv_set == 0u && (f.mask & 8u) != 0u {
+    let at = geometry_v5_aos_attr_word(base, m) + vertex * geometry_v5_aos_stride_words(f.mask);
+    return unpack2x16float(geometry_v5_word(at + 2u));
+  }
+  if uv_set == 1u && (f.mask & 16u) != 0u {
+    let at = geometry_v5_aos_attr_word(base, m) + vertex * 6u;
+    return unpack2x16float(geometry_v5_word(at + 3u));
+  }
   return vec2f(0.0);
 }
 fn frame_vertex_color_v5(base: u32, m: GeometryV5Meshlet, f: GeometryV5Format, vertex: u32) -> vec4f {
   if (f.mask & 32u) == 0u { return vec4f(1.0); }
-  return unpack4x8unorm(geometry_v5_u32(base + f.color_offset * m.vertex_count + vertex * 4u));
+  let at = geometry_v5_aos_attr_word(base, m) + vertex * 6u;
+  return unpack4x8unorm(geometry_v5_word(at + 4u));
 }
 /**
  * Nanite (SIGGRAPH 2021, Karis et al., Slide 134) analytic per-triangle implicit tangent frame.

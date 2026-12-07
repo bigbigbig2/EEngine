@@ -44,8 +44,8 @@ export const AO_PROFILES = Object.freeze({
     steps: 3,
     filters: 1,
     directional: true,
-    rawFormat: "r32uint",
-    format: "r32uint"
+    rawFormat: "rg32uint",
+    format: "rg32uint"
   }),
   reference: Object.freeze({
     rate: 1,
@@ -53,8 +53,8 @@ export const AO_PROFILES = Object.freeze({
     steps: 3,
     filters: 3,
     directional: true,
-    rawFormat: "r32uint",
-    format: "r32uint"
+    rawFormat: "rg32uint",
+    format: "rg32uint"
   })
 } as const);
 export function ambientOcclusionConsumer(settings: AmbientOcclusionSettings): AmbientOcclusionConsumer {

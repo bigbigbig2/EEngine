@@ -143,8 +143,8 @@ async function readTextureRgba8(device, texture, width, height) {
   }
 }
 
-async function readTextureRgba32Uint(device, texture, width, height) {
-  const bytesPerRow = Math.ceil((width * 16) / 256) * 256;
+async function readTextureR32Uint(device, texture, width, height) {
+  const bytesPerRow = Math.ceil((width * 4) / 256) * 256;
   const staging = device.createBuffer({
     size: bytesPerRow * height,
     usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
@@ -155,16 +155,12 @@ async function readTextureRgba32Uint(device, texture, width, height) {
     device.queue.submit([enc.finish()]);
     await staging.mapAsync(GPUMapMode.READ);
     const raw = new Uint8Array(staging.getMappedRange());
-    const out = new Uint32Array(width * height * 4);
+    const out = new Uint32Array(width * height);
     const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
     for (let y = 0; y < height; y++) {
       const off = y * bytesPerRow;
       for (let x = 0; x < width; x++) {
-        const i = (y * width + x) * 4;
-        out[i] = dv.getUint32(off + x * 16, true);
-        out[i + 1] = dv.getUint32(off + x * 16 + 4, true);
-        out[i + 2] = dv.getUint32(off + x * 16 + 8, true);
-        out[i + 3] = dv.getUint32(off + x * 16 + 12, true);
+        out[y * width + x] = dv.getUint32(off + x * 4, true);
       }
     }
     staging.unmap();
@@ -265,7 +261,7 @@ function lumaStatsOnSentinel(pixels, idData, width, height, sentinel, x0 = 0, y0
   for (let y = y0; y < y1; y++) {
     for (let x = x0; x < x1; x++) {
       const idx = y * width + x;
-      if (idData[idx * 4] === sentinel) {
+      if (idData[idx] === sentinel) {
         const r = pixels[idx * 4] / 255;
         const g = pixels[idx * 4 + 1] / 255;
         const b = pixels[idx * 4 + 2] / 255;
@@ -440,7 +436,7 @@ export async function runFoliageGroundScatterGpu() {
     const idTex = viewState?.seed?.oracleIdentityTexture();
     const seedTex = viewState?.seed?.oracleSeedTexture();
     assert.ok(idTex && seedTex, "Identity and seed textures must exist");
-    const idData = await readTextureRgba32Uint(renderer.device, idTex, W, H);
+    const idData = await readTextureR32Uint(renderer.device, idTex, W, H);
     const seedData = await readTextureRg32Uint(renderer.device, seedTex, W, H);
     return { pixels, idData, seedData };
   };
@@ -468,7 +464,7 @@ export async function runFoliageGroundScatterGpu() {
         const idx = y * W + x;
         const r = main.pixels[idx * 4];
         const g = main.pixels[idx * 4 + 1];
-        const id0 = main.idData[idx * 4];
+        const id0 = main.idData[idx];
         if (r > g + 40) {
           if (id0 === GROUND_COVER_IDENTITY_SENTINEL) postGrassLeak++;
           else if (id0 > 0 && id0 !== 0xffffffff) postVgPx++;
@@ -540,7 +536,7 @@ export async function runFoliageGroundScatterGpu() {
     for (let y = Math.floor(H * 0.52); y < H - 4; y += 2) {
       for (let x = 8; x < W - 8; x += 2) {
         const idx = y * W + x;
-        if (moved.idData[idx * 4] !== GROUND_COVER_IDENTITY_SENTINEL) continue;
+        if (moved.idData[idx] !== GROUND_COVER_IDENTITY_SENTINEL) continue;
         const unpacked = unpackTemporalSeedCpu(moved.seedData[idx * 2], moved.seedData[idx * 2 + 1]);
         const dEye = unpacked.expectedDepth;
         if (!(dEye > 0.1)) continue;
@@ -569,7 +565,7 @@ export async function runFoliageGroundScatterGpu() {
       for (let y = Math.floor(H * 0.65); y < H - 4 && dbg.length < 400; y += 8) {
         for (let x = 64; x < W - 64 && dbg.length < 400; x += 32) {
           const idx = y * W + x;
-          if (moved.idData[idx * 4] !== GROUND_COVER_IDENTITY_SENTINEL) continue;
+          if (moved.idData[idx] !== GROUND_COVER_IDENTITY_SENTINEL) continue;
           const u0 = unpackTemporalSeedCpu(moved.seedData[idx * 2], moved.seedData[idx * 2 + 1]);
           const u = (x + 0.5) / W;
           const v = (y + 0.5) / H;
@@ -595,7 +591,7 @@ export async function runFoliageGroundScatterGpu() {
     let windMotionSum = 0;
     let windMotionSamples = 0;
     for (let i = 0; i < W * H; i += 4) {
-      if (windy.idData[i * 4] === GROUND_COVER_IDENTITY_SENTINEL) {
+      if (windy.idData[i] === GROUND_COVER_IDENTITY_SENTINEL) {
         const dec = unpackTemporalSeedCpu(windy.seedData[i * 2], windy.seedData[i * 2 + 1]);
         windMotionSum += Math.hypot(dec.motion[0] * W, dec.motion[1] * H);
         windMotionSamples++;

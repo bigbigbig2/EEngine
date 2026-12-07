@@ -13,7 +13,12 @@ import type { GeometryProductGpuBindingsV1 } from "../../gpu/VirtualGeometryResi
 import type { GeometryPageStreamingRuntimeV1 } from "../../gpu/GeometryPageStreamingRuntime.js";
 import type { OctahedralImpostorPass } from "../foliage/OctahedralImpostorPass.js";
 import type { ViewGeometryBudget } from "../../gpu/ViewGeometryAbi.js";
-import { ViewGeometryExecution } from "../ViewGeometryExecution.js";
+import { NATIVE_TEMPORAL_IDENTITY_FORMAT } from "../../gpu/FinalPixelAbi.js";
+import {
+  ViewGeometryExecution,
+  type ViewGeometryScheme2BFrame,
+  type ViewGeometryScheme2BOptions
+} from "../ViewGeometryExecution.js";
 import { viewGeometryCapacity } from "../../gpu/ViewGeometryAbi.js";
 import { resolveDepthAttachmentView, resolveTextureView } from "../RenderTargetViews.js";
 import {
@@ -62,9 +67,35 @@ export interface PackedVisibilityPrepareJob {
   readonly impostorHysteresis?: number;
   /** Lazy pass owner encoding Scope 330 indirect preparation when impostors are active. */
   readonly impostorPass?: OctahedralImpostorPass;
+  /** Optional ping-pong temporal revision table stamped by `view_geometry_instances`. */
+  readonly temporalRevs?: Readonly<{
+    buffer: GPUBuffer;
+    currBase: number;
+    capacity: number;
+  }>;
+  /** True when lazy dynamic_velocity is active for this frame (wind, ground cover, or impostors). */
+  readonly hasDynamicVelocity?: boolean;
 }
 export interface PackedVisibilityJob extends PackedVisibilityPrepareJob {
   readonly prepared: PreparedPackedVisibility;
+}
+export interface PackedVisibilityScheme2BContext {
+  readonly resolveBegin: () => ViewGeometryScheme2BFrame | undefined;
+  readonly resolveDraw: (
+    resources: { get(id: ResourceId): unknown },
+    recovery: boolean
+  ) => ViewGeometryScheme2BOptions | undefined;
+  readonly vtResources?: readonly ResourceId[];
+  readonly vtFeedback?: ResourceId;
+  readonly surfaceWeatherUniform?: ResourceId;
+  readonly precipitationOcclusionPacked?: ResourceId;
+  readonly physicalEnvironmentSun?: ResourceId;
+  readonly deferredGbuf?: ResourceId;
+}
+export interface PackedVisibilityBeginOutputs {
+  readonly frameInstances: ResourceId;
+  readonly meshletWorkRecords: ResourceId;
+  readonly instanceRevs?: ResourceId;
 }
 export interface PackedVisibilityInputs {
   readonly camera: ResourceId;
@@ -75,6 +106,11 @@ export interface PackedVisibilityInputs {
   readonly frameInstances: ResourceId;
   readonly frameGeometry: ResourceId;
   readonly depth: ResourceId;
+  readonly instanceId?: ResourceId;
+  readonly instanceRevs?: ResourceId;
+  readonly dynamicVelocity?: ResourceId;
+  readonly temporalView?: ResourceId;
+  readonly scheme2b?: PackedVisibilityScheme2BContext;
 }
 export interface PackedVisibilityLateRecheckInputs {
   readonly camera: ResourceId;
@@ -83,7 +119,11 @@ export interface PackedVisibilityLateRecheckInputs {
   readonly sourceMeshletWork: ResourceId;
   readonly visibilityKey: ResourceId;
   readonly depth: ResourceId;
+  readonly instanceId?: ResourceId;
+  readonly dynamicVelocity?: ResourceId;
+  readonly temporalView?: ResourceId;
   readonly sourceFrame: VisibilityFrame;
+  readonly scheme2b?: PackedVisibilityScheme2BContext;
 }
 export interface PackedVisibilityDebugBindings {
   readonly instances: GPUBuffer;
@@ -104,6 +144,8 @@ export interface PackedVisibilityOutputs {
   readonly counters: ResourceId;
   readonly frame: VisibilityFrame;
   readonly debugResolve: PackedVisibilityDebugSource;
+  readonly vtFeedback?: ResourceId;
+  readonly deferredGbuf?: ResourceId;
 }
 export interface PackedVisibilityPreparationEvidence {
   readonly requiredCapacity: number;
@@ -146,6 +188,7 @@ export class PackedVisibilityPass {
   lastVisibilityKeyAttachmentBytes = 0;
   readonly lastImplementation = "hierarchy" as const;
   lastPreparation: Readonly<PackedVisibilityPreparationEvidence> | null = null;
+  lastExecution: ViewGeometryExecution | null = null;
   readonly #views = new Map<
     GPUBuffer,
     {
@@ -162,12 +205,12 @@ export class PackedVisibilityPass {
   constructor(private readonly graphics: GraphicsContext) {}
 
   async preparePipelines(
-    runtime: Readonly<{ product: boolean; hierarchyMaxDepth: number }>,
+    runtime: Readonly<{ product: boolean; hierarchyMaxDepth: number; banks?: number }>,
     _previous: boolean,
     _late: boolean
   ): Promise<void> {
     if (!runtime.product) throw new Error("Renderer geometry inputs must be cooked into G5");
-    await ViewGeometryExecution.preparePipelines(this.graphics);
+    await ViewGeometryExecution.preparePipelines(this.graphics, runtime.banks);
   }
   validatePublication(
     runtime: GpuRenderWorldRuntime,
@@ -236,6 +279,7 @@ export class PackedVisibilityPass {
       }
     }
     this.lastMeshletWorkCapacity = execution.capacity.refs;
+    this.lastExecution = execution;
     this.lastPreparation = Object.freeze({
       requiredCapacity: execution.plan.clusterBound,
       requiredByteLength: execution.plan.clusterBound * 8,
@@ -256,58 +300,254 @@ export class PackedVisibilityPass {
     });
   }
 
+  private beginExecution(
+    data: PackedVisibilityJob,
+    command: GPUCommandContext,
+    scheme2b?: PackedVisibilityScheme2BContext
+  ): void {
+    if (this.#generation === 0xfffffffe) throw new RangeError("View frame generation exhausted");
+    const generation = ++this.#generation;
+    data.prepared.execution.begin(command, {
+      hierarchyView: data.hierarchyView,
+      viewportWidth: data.width,
+      worldToClipMatrix: data.worldToClipMatrix,
+      sse: data.sseThreshold,
+      generation,
+      feedbackFrame: data.demandFrameIndex ?? generation,
+      coverageTemporal: data.coverageTemporal,
+      coverageFrameIndex: data.coverageFrameIndex,
+      previousHzb: data.prepared.currentHzbLateRecheck ? data.previousHzb : null,
+      windMaxDisplacement: data.windMaxDisplacement,
+      minInstancePixels: data.minInstancePixels,
+      impostorSwitchPixels: data.impostorSwitchPixels,
+      impostorHysteresis: data.impostorHysteresis,
+      impostorPass: data.impostorPass,
+      temporalRevs: data.temporalRevs,
+      scheme2b: scheme2b?.resolveBegin()
+    });
+  }
+
+  addBeginToGraph(
+    graph: FrameGraph,
+    job: PackedVisibilityJob,
+    inputs: PackedVisibilityInputs
+  ): PackedVisibilityBeginOutputs {
+    const builder = graph.add("Geometry/prepare frozen instances", job, (data, _resources, context) => {
+      this.beginExecution(data, context.encoder as GPUCommandContext, inputs.scheme2b);
+    });
+    builder.read(inputs.camera);
+    if (inputs.previousHzb !== undefined) builder.read(inputs.previousHzb);
+    if (inputs.windField !== undefined) builder.read(inputs.windField);
+    const frameInstances = builder.write(inputs.frameInstances);
+    const meshletWorkRecords = builder.write(inputs.meshletWorkRecords);
+    const instanceRevs = inputs.instanceRevs !== undefined ? builder.write(inputs.instanceRevs) : undefined;
+    builder.make_side_effect();
+    return Object.freeze({ frameInstances, meshletWorkRecords, instanceRevs });
+  }
+
+  addMainDrawToGraph(
+    graph: FrameGraph,
+    job: PackedVisibilityJob,
+    begun: PackedVisibilityBeginOutputs,
+    inputs: PackedVisibilityInputs
+  ): PackedVisibilityOutputs {
+    let key = -1;
+    let instanceId = -1;
+    let dynamicVelocity: ResourceId | undefined;
+    const builder = graph.add("Geometry/select and draw indexed packets", job, (data, resources, context) => {
+      const command = context.encoder as GPUCommandContext;
+      const execution = data.prepared.execution;
+      const windVelocity =
+        data.hasDynamicVelocity &&
+        dynamicVelocity !== undefined &&
+        inputs.temporalView !== undefined
+          ? {
+              target: resolveTextureView(resources.get(dynamicVelocity)),
+              temporalView: resources.get(inputs.temporalView) as GPUBuffer,
+              clearFirst: true
+            }
+          : undefined;
+      const scheme2bOptions = inputs.scheme2b?.resolveDraw(resources, false);
+      execution.encode(
+        command,
+        resolveTextureView(resources.get(key)),
+        resolveDepthAttachmentView(resources.get(inputs.depth)),
+        false,
+        undefined,
+        resolveTextureView(resources.get(instanceId)),
+        windVelocity,
+        scheme2bOptions
+      );
+      if (!data.prepared.currentHzbLateRecheck) this.publishFeedback(data, command);
+      this.lastVisibilityKeyAttachmentBytes = data.width * data.height * 12;
+    });
+    builder.read(inputs.camera);
+    builder.read(inputs.counters);
+    builder.read(begun.frameInstances);
+    if (inputs.previousHzb !== undefined) builder.read(inputs.previousHzb);
+    if (inputs.windField !== undefined) builder.read(inputs.windField);
+    if (inputs.temporalView !== undefined) builder.read(inputs.temporalView);
+    for (const vt of inputs.scheme2b?.vtResources ?? []) builder.read(vt);
+    if (inputs.scheme2b?.surfaceWeatherUniform !== undefined) {
+      builder.read(inputs.scheme2b.surfaceWeatherUniform);
+    }
+    if (inputs.scheme2b?.precipitationOcclusionPacked !== undefined) {
+      builder.read(inputs.scheme2b.precipitationOcclusionPacked);
+    }
+    if (inputs.scheme2b?.physicalEnvironmentSun !== undefined) {
+      builder.read(inputs.scheme2b.physicalEnvironmentSun);
+    }
+    if (inputs.scheme2b?.deferredGbuf !== undefined) {
+      builder.read(inputs.scheme2b.deferredGbuf);
+    }
+    const depth = builder.write(inputs.depth);
+    const geometry = builder.write(inputs.frameGeometry);
+    const status = builder.write(begun.meshletWorkRecords);
+    const counters = builder.write(inputs.counters);
+    const outVtFeedback =
+      inputs.scheme2b?.vtFeedback !== undefined ? builder.write(inputs.scheme2b.vtFeedback) : undefined;
+    const outDeferredGbuf =
+      inputs.scheme2b?.deferredGbuf !== undefined ? builder.write(inputs.scheme2b.deferredGbuf) : undefined;
+    key = builder.create(
+      "Geometry ABI5 VisibilityKey",
+      packedVisibilityAttachmentDescriptor(job.width, job.height)
+    );
+    instanceId =
+      inputs.instanceId !== undefined
+        ? builder.write(inputs.instanceId)
+        : builder.create("Geometry r32uint InstanceId", {
+            kind: "transient_texture" as const,
+            width: job.width,
+            height: job.height,
+            format: NATIVE_TEMPORAL_IDENTITY_FORMAT as GPUTextureFormat,
+            usage:
+              GPUTextureUsage.RENDER_ATTACHMENT |
+              GPUTextureUsage.TEXTURE_BINDING |
+              GPUTextureUsage.COPY_SRC
+          });
+    if (inputs.dynamicVelocity !== undefined) {
+      dynamicVelocity = builder.write(inputs.dynamicVelocity);
+    }
+    builder.make_side_effect();
+    const frame = visibilityFrame({
+      visibilityKey: key,
+      depth,
+      instanceId,
+      dynamicVelocity,
+      instanceRevs: begun.instanceRevs,
+      frameInstances: begun.frameInstances,
+      frameGeometry: geometry,
+      meshletWork: meshletWorkFrame({
+        records: status,
+        capacity: job.prepared.execution.capacity.refs,
+        partition: 0,
+        generation: "queue-header"
+      }),
+      domain: textureDomain("internal-full", job.width, job.height, 1)
+    });
+    return Object.freeze({
+      counters,
+      frame,
+      debugResolve: this.debugSource(job),
+      vtFeedback: outVtFeedback,
+      deferredGbuf: outDeferredGbuf
+    });
+  }
+
   addToGraph(
     graph: FrameGraph,
     job: PackedVisibilityJob,
     inputs: PackedVisibilityInputs
   ): PackedVisibilityOutputs {
     let key = -1;
+    let instanceId = -1;
+    let dynamicVelocity: ResourceId | undefined;
     const builder = graph.add("Geometry/select and draw indexed packets", job, (data, resources, context) => {
       const command = context.encoder as GPUCommandContext;
-      if (this.#generation === 0xfffffffe) throw new RangeError("View frame generation exhausted");
-      const generation = ++this.#generation;
+      this.beginExecution(data, command, inputs.scheme2b);
       const execution = data.prepared.execution;
-      execution.begin(command, {
-        hierarchyView: data.hierarchyView,
-        viewportWidth: data.width,
-        worldToClipMatrix: data.worldToClipMatrix,
-        sse: data.sseThreshold,
-        generation,
-        feedbackFrame: data.demandFrameIndex ?? generation,
-        coverageTemporal: data.coverageTemporal,
-        coverageFrameIndex: data.coverageFrameIndex,
-        previousHzb: data.prepared.currentHzbLateRecheck ? data.previousHzb : null,
-        windMaxDisplacement: data.windMaxDisplacement,
-        minInstancePixels: data.minInstancePixels,
-        impostorSwitchPixels: data.impostorSwitchPixels,
-        impostorHysteresis: data.impostorHysteresis,
-        impostorPass: data.impostorPass
-      });
+      const windVelocity =
+        data.hasDynamicVelocity &&
+        dynamicVelocity !== undefined &&
+        inputs.temporalView !== undefined
+          ? {
+              target: resolveTextureView(resources.get(dynamicVelocity)),
+              temporalView: resources.get(inputs.temporalView) as GPUBuffer,
+              clearFirst: true
+            }
+          : undefined;
+      const scheme2bOptions = inputs.scheme2b?.resolveDraw(resources, false);
       execution.encode(
         command,
         resolveTextureView(resources.get(key)),
-        resolveDepthAttachmentView(resources.get(inputs.depth))
+        resolveDepthAttachmentView(resources.get(inputs.depth)),
+        false,
+        undefined,
+        resolveTextureView(resources.get(instanceId)),
+        windVelocity,
+        scheme2bOptions
       );
       if (!data.prepared.currentHzbLateRecheck) this.publishFeedback(data, command);
-      this.lastVisibilityKeyAttachmentBytes = data.width * data.height * 8;
+      this.lastVisibilityKeyAttachmentBytes = data.width * data.height * 12;
     });
     builder.read(inputs.camera);
     builder.read(inputs.counters);
     if (inputs.previousHzb !== undefined) builder.read(inputs.previousHzb);
     if (inputs.windField !== undefined) builder.read(inputs.windField);
+    if (inputs.temporalView !== undefined) builder.read(inputs.temporalView);
+    for (const vt of inputs.scheme2b?.vtResources ?? []) builder.read(vt);
+    if (inputs.scheme2b?.surfaceWeatherUniform !== undefined) {
+      builder.read(inputs.scheme2b.surfaceWeatherUniform);
+    }
+    if (inputs.scheme2b?.precipitationOcclusionPacked !== undefined) {
+      builder.read(inputs.scheme2b.precipitationOcclusionPacked);
+    }
+    if (inputs.scheme2b?.physicalEnvironmentSun !== undefined) {
+      builder.read(inputs.scheme2b.physicalEnvironmentSun);
+    }
+    if (inputs.scheme2b?.deferredGbuf !== undefined) {
+      builder.read(inputs.scheme2b.deferredGbuf);
+    }
     const depth = builder.write(inputs.depth),
       instances = builder.write(inputs.frameInstances);
     const geometry = builder.write(inputs.frameGeometry),
       status = builder.write(inputs.meshletWorkRecords);
     const counters = builder.write(inputs.counters);
+    const outVtFeedback =
+      inputs.scheme2b?.vtFeedback !== undefined ? builder.write(inputs.scheme2b.vtFeedback) : undefined;
+    const outDeferredGbuf =
+      inputs.scheme2b?.deferredGbuf !== undefined ? builder.write(inputs.scheme2b.deferredGbuf) : undefined;
+    let instanceRevs: ResourceId | undefined;
+    if (inputs.instanceRevs !== undefined) {
+      instanceRevs = builder.write(inputs.instanceRevs);
+    }
     key = builder.create(
       "Geometry ABI5 VisibilityKey",
       packedVisibilityAttachmentDescriptor(job.width, job.height)
     );
+    instanceId =
+      inputs.instanceId !== undefined
+        ? builder.write(inputs.instanceId)
+        : builder.create("Geometry r32uint InstanceId", {
+            kind: "transient_texture" as const,
+            width: job.width,
+            height: job.height,
+            format: NATIVE_TEMPORAL_IDENTITY_FORMAT as GPUTextureFormat,
+            usage:
+              GPUTextureUsage.RENDER_ATTACHMENT |
+              GPUTextureUsage.TEXTURE_BINDING |
+              GPUTextureUsage.COPY_SRC
+          });
+    if (inputs.dynamicVelocity !== undefined) {
+      dynamicVelocity = builder.write(inputs.dynamicVelocity);
+    }
     builder.make_side_effect();
     const frame = visibilityFrame({
       visibilityKey: key,
       depth,
+      instanceId,
+      dynamicVelocity,
+      instanceRevs,
       frameInstances: instances,
       frameGeometry: geometry,
       meshletWork: meshletWorkFrame({
@@ -318,7 +558,13 @@ export class PackedVisibilityPass {
       }),
       domain: textureDomain("internal-full", job.width, job.height, 1)
     });
-    return Object.freeze({ counters, frame, debugResolve: this.debugSource(job) });
+    return Object.freeze({
+      counters,
+      frame,
+      debugResolve: this.debugSource(job),
+      vtFeedback: outVtFeedback,
+      deferredGbuf: outDeferredGbuf
+    });
   }
 
   addCurrentHzbLateRecheckToGraph(
@@ -326,15 +572,36 @@ export class PackedVisibilityPass {
     job: PackedVisibilityJob,
     inputs: PackedVisibilityLateRecheckInputs
   ): PackedVisibilityOutputs {
+    const sourceInstanceId = inputs.instanceId ?? inputs.sourceFrame.instanceId;
+    if (sourceInstanceId === undefined) {
+      throw new Error("Late visibility recheck requires the r32uint instanceId attachment");
+    }
+    const sourceDynamicVelocity = inputs.dynamicVelocity ?? inputs.sourceFrame.dynamicVelocity;
+    let instanceId = -1;
+    let dynamicVelocity: ResourceId | undefined;
     const builder = graph.add("Geometry/current-HZB frontier recovery", job, (data, resources, context) => {
       const command = context.encoder as GPUCommandContext,
         execution = data.prepared.execution;
+      const windVelocity =
+        data.hasDynamicVelocity &&
+        dynamicVelocity !== undefined &&
+        inputs.temporalView !== undefined
+          ? {
+              target: resolveTextureView(resources.get(dynamicVelocity)),
+              temporalView: resources.get(inputs.temporalView) as GPUBuffer,
+              clearFirst: false
+            }
+          : undefined;
+      const scheme2bOptions = inputs.scheme2b?.resolveDraw(resources, true);
       execution.encode(
         command,
         resolveTextureView(resources.get(inputs.visibilityKey)),
         resolveDepthAttachmentView(resources.get(inputs.depth)),
         true,
-        resolveTextureView(resources.get(inputs.currentHzb))
+        resolveTextureView(resources.get(inputs.currentHzb)),
+        resolveTextureView(resources.get(instanceId)),
+        windVelocity,
+        scheme2bOptions
       );
       this.publishFeedback(data, command);
     });
@@ -342,15 +609,39 @@ export class PackedVisibilityPass {
     builder.read(inputs.currentHzb);
     builder.read(inputs.sourceFrame.frameInstances);
     builder.read(inputs.sourceFrame.frameGeometry);
+    if (inputs.temporalView !== undefined) builder.read(inputs.temporalView);
+    for (const vt of inputs.scheme2b?.vtResources ?? []) builder.read(vt);
+    if (inputs.scheme2b?.surfaceWeatherUniform !== undefined) {
+      builder.read(inputs.scheme2b.surfaceWeatherUniform);
+    }
+    if (inputs.scheme2b?.precipitationOcclusionPacked !== undefined) {
+      builder.read(inputs.scheme2b.precipitationOcclusionPacked);
+    }
+    if (inputs.scheme2b?.physicalEnvironmentSun !== undefined) {
+      builder.read(inputs.scheme2b.physicalEnvironmentSun);
+    }
+    if (inputs.scheme2b?.deferredGbuf !== undefined) {
+      builder.read(inputs.scheme2b.deferredGbuf);
+    }
     const status = builder.write(inputs.sourceMeshletWork),
       counters = builder.write(inputs.counters);
     const key = builder.write(inputs.visibilityKey),
       depth = builder.write(inputs.depth);
+    instanceId = builder.write(sourceInstanceId);
+    if (sourceDynamicVelocity !== undefined) {
+      dynamicVelocity = builder.write(sourceDynamicVelocity);
+    }
+    const outVtFeedback =
+      inputs.scheme2b?.vtFeedback !== undefined ? builder.write(inputs.scheme2b.vtFeedback) : undefined;
+    const outDeferredGbuf =
+      inputs.scheme2b?.deferredGbuf !== undefined ? builder.write(inputs.scheme2b.deferredGbuf) : undefined;
     builder.make_side_effect();
     const frame = visibilityFrame({
       ...inputs.sourceFrame,
       visibilityKey: key,
       depth,
+      instanceId,
+      dynamicVelocity,
       meshletWork: meshletWorkFrame({
         records: status,
         capacity: job.prepared.execution.capacity.refs,
@@ -358,7 +649,13 @@ export class PackedVisibilityPass {
         generation: "queue-header"
       })
     });
-    return Object.freeze({ counters, frame, debugResolve: this.debugSource(job) });
+    return Object.freeze({
+      counters,
+      frame,
+      debugResolve: this.debugSource(job),
+      vtFeedback: outVtFeedback,
+      deferredGbuf: outDeferredGbuf
+    });
   }
 
   private publishFeedback(job: PackedVisibilityJob, command: GPUCommandContext): void {

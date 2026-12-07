@@ -33,7 +33,12 @@ export function nativeSurfacePhysicalSunEntries(
  * Opaque consumes the full-rate directional product. World-space consumers
  * sample the original atmosphere LUT and retain their own VSM query.
  */
-export function nativeSurfacePhysicalSunWgsl(shadowed: boolean, clouds = false, directionalProduct = false): string {
+export function nativeSurfacePhysicalSunWgsl(
+  shadowed: boolean,
+  clouds = false,
+  directionalProduct = false,
+  uniformTransmittance = false
+): string {
   if (directionalProduct) {
     return /* wgsl */ `
 ${atmosphereRuntimeWgsl().split("fn atmosphere_sqrt_safe")[0]}
@@ -63,8 +68,12 @@ fn native_surface_product_sun(
   return /* wgsl */ `
 ${atmosphereRuntimeWgsl()}
 @group(1) @binding(12) var<uniform> native_physical_sun: PhysicalEnvironmentParameters;
-@group(1) @binding(14) var air_transmittance: texture_2d<f32>;
-@group(1) @binding(20) var air_sampler: sampler;
+${
+  uniformTransmittance
+    ? ""
+    : `@group(1) @binding(14) var air_transmittance: texture_2d<f32>;
+@group(1) @binding(20) var air_sampler: sampler;`
+}
 ${clouds ? cloudBindingsWgsl(1, 21, true) : ""}
 
 fn native_surface_physical_sun(response: DirectPhysicalResponse, position: vec3f, instance_flags: u32, sun_visibility: f32) -> vec3f {
@@ -80,7 +89,11 @@ fn native_surface_physical_sun(response: DirectPhysicalResponse, position: vec3f
   }`
       : ""
   }
-  var incident_color = atmosphere_sun_irradiance(position, native_physical_sun, air_transmittance, air_sampler);
+  var incident_color = ${
+    uniformTransmittance
+      ? "atmosphere_sun_irradiance_uniform(position, native_physical_sun)"
+      : "atmosphere_sun_irradiance(position, native_physical_sun, air_transmittance, air_sampler)"
+  };
   ${clouds ? "incident_color *= cloud_solar_world(position);" : ""}
   // The caller composes receiver-qualified geometric and micro visibility.
   // Micro visibility is material-local, not conditional on ReceivesShadow/VSM.

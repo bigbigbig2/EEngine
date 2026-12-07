@@ -55,6 +55,16 @@ export interface NativeMaterialPublicationSource {
     alphaMask: boolean;
     hasEmissiveTexture?: boolean;
     wind?: boolean;
+    unlit?: boolean;
+  }>;
+  /** Scheme 2B HW Large-Tri MRT descriptor (omitted for unlit / hashed / transparent / bootstrap). */
+  readonly mrt?: Readonly<{
+    tier: "fast" | "extended";
+    surfaceWeather: boolean;
+    foliageOptics: boolean;
+    physicalSun: boolean;
+    layoutEntries: readonly GPUBindGroupLayoutEntry[];
+    materialEntries: readonly GPUBindGroupEntry[];
   }>;
 }
 
@@ -84,6 +94,29 @@ export interface NativeRasterClass {
   readonly materialEntries: readonly GPUBindGroupEntry[];
   readonly frameInputs: Float32Array<ArrayBuffer>;
 }
+
+export interface NativeMrtClass {
+  readonly sides: number;
+  readonly tier: "fast" | "extended";
+  readonly masked: boolean;
+  readonly wind: boolean;
+  readonly rasterClass: number;
+  readonly surfaceWeather: boolean;
+  readonly foliageOptics: boolean;
+  readonly physicalSun: boolean;
+  readonly program: NativeMaterialProgram;
+  readonly layoutEntries: readonly GPUBindGroupLayoutEntry[];
+  readonly materialEntries: readonly GPUBindGroupEntry[];
+  readonly frameInputs: Float32Array<ArrayBuffer>;
+}
+
+export const NATIVE_RASTER_FLAG_MASK = 1;
+export const NATIVE_RASTER_FLAG_HASHED = 2;
+export const NATIVE_RASTER_FLAG_UNLIT = 4;
+export const NATIVE_RASTER_FLAG_WIND = 8;
+export const NATIVE_MRT_CLASS_SHIFT = 16;
+export const NATIVE_MRT_CLASS_NONE = 0xffff;
+export const NATIVE_MRT_MAX_CLASSES = 24;
 
 export interface NativeTransparentRoute {
   readonly program: NativeMaterialProgram;
@@ -131,6 +164,7 @@ export class GpuNativeMaterialPublication {
   readonly bins: readonly NativeMaterialExecutionBin[];
   readonly data: GPUBuffer;
   readonly rasterClasses: readonly NativeRasterClass[];
+  readonly mrtClasses: readonly NativeMrtClass[];
   readonly transparentRoutes: readonly NativeTransparentRoute[];
   readonly transparentDirectory: GPUBuffer;
   readonly rasterConstants: GPUBuffer;
@@ -174,6 +208,7 @@ export class GpuNativeMaterialPublication {
         frameInputs: new Float32Array(4)
       })
     ];
+    const mrtClasses: NativeMrtClass[] = [];
     const rasterEntries: number[][] = [];
     const checkedDescriptors = new Set<AppearanceProgramDescriptor>();
     const transparentEntries: number[][] = [];
@@ -355,7 +390,70 @@ export class GpuNativeMaterialPublication {
           }
         }
       }
-      rasterEntries.push([rasterBase, rasterClass, Number(source.raster?.alphaMask ?? false), 1]);
+      let mrtClass = NATIVE_MRT_CLASS_NONE;
+      const mrt = source.mrt;
+      if (mrt !== undefined && !source.forward && !alphaHash && !source.raster?.unlit) {
+        const mrtInputs =
+          source.inputs ?? new Float32Array(Math.max(1, source.program.inputCount) * 4);
+        const masked = !!source.raster?.alphaMask;
+        mrtClass = mrtClasses.findIndex(
+          (candidate) =>
+            candidate.tier === mrt.tier &&
+            candidate.masked === masked &&
+            candidate.wind === wind &&
+            candidate.rasterClass === rasterClass &&
+            candidate.surfaceWeather === mrt.surfaceWeather &&
+            candidate.foliageOptics === mrt.foliageOptics &&
+            candidate.physicalSun === mrt.physicalSun &&
+            candidate.program.key === source.program.key &&
+            candidate.materialEntries.length === mrt.materialEntries.length &&
+            candidate.materialEntries.every(
+              (entry, index) =>
+                entry.binding === mrt.materialEntries[index]!.binding &&
+                entry.resource === mrt.materialEntries[index]!.resource
+            ) &&
+            (source.program.instanceInputs ||
+              candidate.frameInputs.every((value, index) => Object.is(value, mrtInputs[index])))
+        );
+        if (mrtClass < 0) {
+          if (mrtClasses.length < NATIVE_MRT_MAX_CLASSES) {
+            mrtClass = mrtClasses.length;
+            mrtClasses.push(
+              Object.freeze({
+                sides,
+                tier: mrt.tier,
+                masked,
+                wind,
+                rasterClass,
+                surfaceWeather: mrt.surfaceWeather,
+                foliageOptics: mrt.foliageOptics,
+                physicalSun: mrt.physicalSun,
+                program: source.program,
+                layoutEntries: Object.freeze(
+                  mrt.layoutEntries.map((entry) => Object.freeze(structuredClone(entry)))
+                ),
+                materialEntries: Object.freeze([...mrt.materialEntries]),
+                frameInputs: mrtInputs.slice()
+              })
+            );
+          } else {
+            mrtClass = NATIVE_MRT_CLASS_NONE;
+          }
+        } else {
+          const existing = mrtClasses[mrtClass]!;
+          if ((existing.sides | sides) !== existing.sides) {
+            mrtClasses[mrtClass] = Object.freeze({ ...existing, sides: existing.sides | sides });
+          }
+        }
+      }
+      const rasterFlags =
+        ((source.raster?.alphaMask ? NATIVE_RASTER_FLAG_MASK : 0) |
+          (alphaHash ? NATIVE_RASTER_FLAG_HASHED : 0) |
+          (source.raster?.unlit ? NATIVE_RASTER_FLAG_UNLIT : 0) |
+          (wind ? NATIVE_RASTER_FLAG_WIND : 0) |
+          ((mrtClass & 0xffff) << NATIVE_MRT_CLASS_SHIFT)) >>>
+        0;
+      rasterEntries.push([rasterBase, rasterClass, rasterFlags, 1]);
       const bits = new Uint32Array(data.buffer, data.byteOffset, data.length);
       const coverageBits = new Uint32Array(Float32Array.from(rasterValues.slice(rasterBase)).buffer);
       // These hashes only reject temporal reuse after changes. They are not exact identity,
@@ -503,6 +601,7 @@ export class GpuNativeMaterialPublication {
       this.entries = Object.freeze(entries);
       this.bins = Object.freeze(bins);
       this.rasterClasses = Object.freeze(rasterClasses);
+      this.mrtClasses = Object.freeze(mrtClasses);
       this.transparentRoutes = Object.freeze(transparentRoutes);
       this.rasterConstants = device.createBuffer({
         label: "Visibility/coverage constants",

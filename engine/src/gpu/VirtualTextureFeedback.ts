@@ -43,6 +43,7 @@ export class VirtualTextureFeedback<T> {
   readonly layout: ReturnType<typeof virtualTextureFeedbackLayout>;
   private readonly slots: Slot<T>[] = [];
   private readonly bindLayout: GPUBindGroupLayout;
+  private foldTiles: GPUComputePipeline | null = null;
   private prepare!: GPUComputePipeline;
   private finalize!: GPUComputePipeline;
   private stopped = false;
@@ -64,8 +65,9 @@ export class VirtualTextureFeedback<T> {
     private readonly fail: (error: unknown) => void,
     private readonly accounting?: ResourceAccounting,
     private readonly importance = false,
+    private readonly tileSlab = false,
   ) {
-    this.layout = virtualTextureFeedbackLayout(VT_PAGE_CAPACITY, undefined, importance);
+    this.layout = virtualTextureFeedbackLayout(VT_PAGE_CAPACITY, undefined, importance, tileSlab);
     const maximum = Math.min(device.limits.maxBufferSize, device.limits.maxStorageBufferBindingSize);
     if (this.layout.bytes > maximum) {
       throw new RangeError("VT feedback exceeds negotiated buffer limits");
@@ -149,6 +151,15 @@ export class VirtualTextureFeedback<T> {
       bindGroupLayouts: [this.bindLayout],
     });
     this.ready = Promise.all([
+      tileSlab
+        ? PipelineCompilationQueue.forDevice(device).run(() =>
+            device.createComputePipelineAsync({
+              label: "VT/feedback fold tiles",
+              layout,
+              compute: { module, entryPoint: "fold_tiles" },
+            }),
+          )
+        : Promise.resolve(null),
       PipelineCompilationQueue.forDevice(device).run(() =>
         device.createComputePipelineAsync({
           label: "VT/feedback arguments",
@@ -169,7 +180,8 @@ export class VirtualTextureFeedback<T> {
           throw new Error(errors.map((message) => message.message).join("\n"));
         }
       }),
-    ]).then(([prepare, finalize]) => {
+    ]).then(([foldTiles, prepare, finalize]) => {
+      this.foldTiles = foldTiles;
       this.prepare = prepare;
       this.finalize = finalize;
     });
@@ -219,6 +231,9 @@ export class VirtualTextureFeedback<T> {
     const offsets = [this.layout.wanted, this.layout.used, this.layout.union];
     if (this.importance) offsets.push(this.layout.important);
     for (const offset of offsets) if (words) command.clearBuffer(slot.gpu, offset * 4, words * 4);
+    if (this.tileSlab && this.layout.tileWords > 0) {
+      command.clearBuffer(slot.gpu, this.layout.tileOffset * 4, this.layout.tileWords * 4);
+    }
     this.headerWords.fill(0);
     this.headerWords[0] = 1;
     this.headerWords[1] = pages;
@@ -230,6 +245,7 @@ export class VirtualTextureFeedback<T> {
     this.headerWords[9] = this.layout.queue;
     this.headerWords[10] = this.layout.important;
     this.headerWords[11] = Number(this.importance);
+    this.headerWords[15] = this.layout.tileOffset;
     this.device.queue.writeBuffer(slot.header, 0, this.headerWords);
     command.copyBufferToBuffer(slot.header, 0, slot.gpu, 0, slot.header.size);
     command.onAborted.addOne(() => {
@@ -253,6 +269,11 @@ export class VirtualTextureFeedback<T> {
     const argumentsPass = beginNativeComputePass(command.gpu_encoder, 112, {
       label: "VT/feedback actual count",
     });
+    if (this.tileSlab && this.foldTiles && this.layout.tileWords > 0) {
+      argumentsPass.setPipeline(this.foldTiles);
+      argumentsPass.setBindGroup(0, slot.group);
+      argumentsPass.dispatchWorkgroups(Math.ceil(this.layout.tileWords / 256));
+    }
     argumentsPass.setPipeline(this.prepare);
     argumentsPass.setBindGroup(0, slot.group);
     argumentsPass.dispatchWorkgroups(1);

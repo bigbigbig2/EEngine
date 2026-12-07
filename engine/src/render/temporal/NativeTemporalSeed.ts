@@ -5,16 +5,20 @@ import type { ResourceId } from "../../framegraph/ResourceHandle.js";
 import { resolveGpuEncoder } from "../../framegraph/FrameGraph.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
+import { GPU_INSTANCE_RECORD_STRIDE } from "../../gpu/GpuInstanceAbi.js";
 import {
   packNativeTemporalSeedView,
   NATIVE_TEMPORAL_ALLOCATION_BYTES,
+  NATIVE_TEMPORAL_IDENTITY_BYTES,
+  NATIVE_TEMPORAL_IDENTITY_FORMAT,
+  NATIVE_TEMPORAL_INSTANCE_REV_STRIDE,
   NATIVE_TEMPORAL_SEED_BYTES,
   NATIVE_TEMPORAL_SEED_FORMAT,
   NATIVE_TEMPORAL_SEED_VIEW_BYTES
 } from "../../gpu/FinalPixelAbi.js";
 import {
   NATIVE_TEMPORAL_SEED_CLASSIFY_WGSL,
-  nativeTemporalSeedWgsl
+  NATIVE_TEMPORAL_SKY_CLEAR_WGSL
 } from "../../shaders/native/native_temporal_seed.js";
 import { resolveTextureView } from "../RenderTargetViews.js";
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
@@ -28,20 +32,36 @@ export interface NativeTemporalSeedCamera {
   readonly preExposure: number;
 }
 
+export interface NativeTemporalSeedPrepareOptions {
+  /** High-water physical instance slot capacity for ping-pong revision table sizing. */
+  readonly instanceCapacity?: number;
+  /** True only when wind-animated geometry, ground cover, or impostors need dynamic_velocity. */
+  readonly hasDynamicVelocity?: boolean;
+}
+
 interface SeedAllocation {
   readonly width: number;
   readonly height: number;
-  readonly seed: GPUTexture;
   readonly response: GPUTexture;
   readonly identities: readonly [GPUTexture, GPUTexture];
-  readonly handles: readonly ResourceHandle[];
+  dynamicVelocity: GPUTexture | null;
+  readonly handles: ResourceHandle[];
 }
 
 export interface NativeTemporalSeedFrame {
+  /** Lazy dynamic_velocity (rg32uint, full-res when hasDynamicVelocity else 1x1 dummy). */
   readonly seed: GPUTexture;
+  readonly hasDynamicVelocity: boolean;
   readonly response: GPUTexture;
+  /** Current-frame r32uint instance_id_tex (4 B/px, written directly by Visibility Raster). */
   readonly identity: GPUTexture;
+  /** Previous-frame r32uint instance_id_tex (4 B/px). */
   readonly previousIdentity: GPUTexture;
+  /** Single ping-pong buffer holding [curr | prev] per-instance vec4u revision metadata (16 B/inst). */
+  readonly instanceRevs: GPUBuffer;
+  readonly currRevBase: number;
+  readonly prevRevBase: number;
+  readonly revCapacity: number;
   readonly view: Uint8Array<ArrayBuffer>;
   readonly viewBuffer: GPUBuffer;
   readonly previousValid: boolean;
@@ -56,14 +76,28 @@ export type NativeTemporalSeedGraphBinder = <T extends object>(
 
 export type NativeTemporalSeedConsumer = "classification" | "inline-taa" | "surface-writer";
 
-/** V5 Temporal owner shared by production Native and its direct consumers.
- * Seed/response are reusable frame scratch; identity is the exact existing
- * four-lane history format. No Surface, Scene or material ownership here.
- * One command owns identity role/camera/jitter publication. Physical P remains
- * with GPU Radiometry and FSR; this owner's CPU multiplier is not GPU exposure.
- * Queue-ordered reuse is
- * legal with three submitted frames; resize/destroy retire at last-use fence.
- * FSR3 consumes classification in Native AA and upscale modes on that command. */
+const MIN_INSTANCE_REV_CAPACITY = 1024;
+
+function nextPow2Capacity(needed: number): number {
+  let cap = MIN_INSTANCE_REV_CAPACITY;
+  while (cap < needed) {
+    cap *= 2;
+  }
+  return cap;
+}
+
+/**
+ * Lossless factorized Temporal owner shared by production Native and its direct consumers.
+ *
+ * Wave 2 (W2.3) Architecture:
+ * - Per-pixel identity factorized from 128-bit `rgba32uint` (32 B/px ping-pong) to 32-bit
+ *   `r32uint` `instance_id_tex` (8 B/px ping-pong, written directly by Visibility Raster) +
+ *   single ping-pong `instanceRevs` buffer (`2 * capacity * 16 B`, L2-resident) written in
+ *   `view_geometry_instances`. 100% bit-exact lossless 128-bit revision parity.
+ * - Analytic 4-FMA static reprojection (`prev_clip_from_curr_ndc` computed in Float64) +
+ *   on-the-fly rigid `source_instances` reprojection + lazy `dynamicVelocity` (`rg32uint`,
+ *   allocated ONLY when wind/groundCover/impostors are active; 0 B on static/rigid scenes).
+ */
 export class NativeTemporalSeed {
   async preparePipelines(): Promise<void> {
     await Promise.all([this.pipeline.prepare(), this.skyPipeline.prepare()]);
@@ -72,8 +106,15 @@ export class NativeTemporalSeed {
   private readonly pipeline: PreparedComputePipeline;
   private readonly skyPipeline: PreparedComputePipeline;
   private readonly groups = new GpuBindGroupCache();
+  private readonly dummyDynamicVelocity: GPUTexture;
+  private readonly dummyDynamicHandle?: ResourceHandle;
+  readonly dummySourceInstances: GPUBuffer;
+  private readonly dummySourceHandle?: ResourceHandle;
   private viewBuffer: GPUBuffer | null = null;
   private viewHandle?: ResourceHandle;
+  private instanceRevsBuffer: GPUBuffer | null = null;
+  private instanceRevsHandle?: ResourceHandle;
+  private revCapacity = 0;
   private active: SeedAllocation | null = null;
   private pending: SeedAllocation | null = null;
   private prepared: NativeTemporalSeedFrame | null = null;
@@ -99,10 +140,10 @@ export class NativeTemporalSeed {
 
   /** Read-only GPU texture handle for validation oracles (never allocates or submits). */
   oracleSeedTexture(): GPUTexture | null {
-    return this.active?.seed ?? null;
+    return this.active?.dynamicVelocity ?? this.dummyDynamicVelocity;
   }
 
-  /** Read-only GPU handle to the last committed identity texture for validation oracles. */
+  /** Read-only GPU handle to the last committed r32uint identity texture for validation oracles. */
   oracleIdentityTexture(): GPUTexture | null {
     return this.active?.identities[this.readIndex] ?? null;
   }
@@ -114,7 +155,7 @@ export class NativeTemporalSeed {
   ) {
     if (
       device.limits.maxStorageTexturesPerShaderStage < 4 ||
-      device.limits.maxSampledTexturesPerShaderStage < 4
+      device.limits.maxSampledTexturesPerShaderStage < 5
     ) {
       throw new RangeError("Native Seed requires the complete producer/consumer texture profile");
     }
@@ -128,7 +169,15 @@ export class NativeTemporalSeed {
           binding: 4,
           visibility: GPUShaderStage.COMPUTE,
           storageTexture: { format: "rgba8unorm", access: "write-only" }
-        }
+        },
+        { binding: 5, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "depth" } },
+        {
+          binding: 6,
+          visibility: GPUShaderStage.COMPUTE,
+          buffer: { type: "uniform", minBindingSize: NATIVE_TEMPORAL_SEED_VIEW_BYTES }
+        },
+        { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 8, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } }
       ]
     });
     this.pipeline =
@@ -149,20 +198,47 @@ export class NativeTemporalSeed {
         compute: {
           module: device.createShaderModule({
             label: "Temporal/empty sky Seed",
-            code: `
-${nativeTemporalSeedWgsl(0, 1, 2, 3, false)}
-@group(0) @binding(0) var<uniform> view: NativeTemporalSeedView;
-fn seed_view() -> NativeTemporalSeedView { return view; }
-@compute @workgroup_size(8, 8)
-fn main(@builtin(global_invocation_id) id: vec3u) {
-  if (any(id.xy >= view.control.xy)) { return; }
-  seed_unassigned(id.xy, true);
-}
-`
+            code: NATIVE_TEMPORAL_SKY_CLEAR_WGSL
           }),
           entryPoint: "main"
         }
       });
+    this.dummyDynamicVelocity = device.createTexture({
+      label: "Temporal Seed/dummy dynamic velocity",
+      size: [1, 1],
+      format: NATIVE_TEMPORAL_SEED_FORMAT,
+      usage:
+        GPUTextureUsage.TEXTURE_BINDING |
+        GPUTextureUsage.STORAGE_BINDING |
+        GPUTextureUsage.RENDER_ATTACHMENT |
+        GPUTextureUsage.COPY_SRC |
+        GPUTextureUsage.COPY_DST
+    });
+    this.dummyDynamicHandle = accounting?.created(
+      {
+        kind: "texture",
+        owner: "NativeTemporalSeed",
+        category: "history",
+        bytes: NATIVE_TEMPORAL_SEED_BYTES,
+        label: this.dummyDynamicVelocity.label
+      },
+      this.dummyDynamicVelocity
+    );
+    this.dummySourceInstances = device.createBuffer({
+      label: "Temporal Seed/dummy source instances",
+      size: GPU_INSTANCE_RECORD_STRIDE,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+    });
+    this.dummySourceHandle = accounting?.created(
+      {
+        kind: "buffer",
+        owner: "NativeTemporalSeed",
+        category: "history",
+        bytes: GPU_INSTANCE_RECORD_STRIDE,
+        label: this.dummySourceInstances.label
+      },
+      this.dummySourceInstances
+    );
     void device.lost.then(() => this.destroy());
   }
 
@@ -171,7 +247,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     height: number,
     policy: "native" | "upscale",
     camera: NativeTemporalSeedCamera,
-    cut = false
+    cut = false,
+    options?: NativeTemporalSeedPrepareOptions
   ): NativeTemporalSeedFrame {
     if (this.destroyed || this.pending) {
       throw new Error("Seed owner is stopped or already prepared");
@@ -210,12 +287,29 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       current.view,
       current.projection
     ]);
-    const reusable = this.active?.width === width && this.active.height === height && this.policy === policy;
+
+    const neededInstances = Math.max(1, options?.instanceCapacity ?? MIN_INSTANCE_REV_CAPACITY);
+    const revsGrew = this.ensureInstanceRevs(neededInstances);
+    const hasDynamicVelocity = options?.hasDynamicVelocity === true;
+
+    const reusable =
+      !revsGrew && this.active?.width === width && this.active.height === height && this.policy === policy;
     const previousValid = reusable && !this.invalid && !cut && this.previous !== null;
     const previous = previousValid ? this.previous! : current;
-    const view = packNativeTemporalSeedView(width, height, previousValid, [
-      current.inverseProjection, current.inverseView, previous.view, previous.projection
-    ]);
+    const currRevBase = this.writeIndex * this.revCapacity;
+    const prevRevBase = this.readIndex * this.revCapacity;
+    const view = packNativeTemporalSeedView(
+      width,
+      height,
+      previousValid,
+      [current.inverseProjection, current.inverseView, previous.view, previous.projection],
+      {
+        hasDynamicVelocity,
+        currRevBase,
+        prevRevBase,
+        revCapacity: this.revCapacity
+      }
+    );
     if (!this.viewBuffer) {
       this.viewBuffer = this.device.createBuffer({
         label: "Temporal Seed/shared view",
@@ -228,16 +322,27 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       );
     }
     this.device.queue.writeBuffer(this.viewBuffer, 0, view);
-    const allocation = reusable ? this.active! : this.allocate(width, height);
+    const allocation =
+      this.active?.width === width && this.active.height === height && this.policy === policy
+        ? this.active
+        : this.allocate(width, height, hasDynamicVelocity);
+    if (hasDynamicVelocity && allocation.dynamicVelocity === null) {
+      this.allocateDynamicVelocity(allocation);
+    }
     this.pending = allocation;
     this.current = current;
     this.pendingPolicy = policy;
     this.classified = false;
     this.prepared = Object.freeze({
-      seed: allocation.seed,
+      seed: hasDynamicVelocity ? allocation.dynamicVelocity! : this.dummyDynamicVelocity,
+      hasDynamicVelocity,
       response: allocation.response,
       identity: allocation.identities[this.writeIndex],
       previousIdentity: allocation.identities[this.readIndex],
+      instanceRevs: this.instanceRevsBuffer!,
+      currRevBase,
+      prevRevBase,
+      revCapacity: this.revCapacity,
       view,
       viewBuffer: this.viewBuffer,
       previousValid,
@@ -247,10 +352,89 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     return this.prepared;
   }
 
-  private allocate(width: number, height: number): SeedAllocation {
+  private ensureInstanceRevs(neededInstances: number): boolean {
+    if (this.instanceRevsBuffer !== null && neededInstances <= this.revCapacity) {
+      return false;
+    }
+    const nextCap = nextPow2Capacity(neededInstances);
+    const nextBytes = nextCap * 2 * NATIVE_TEMPORAL_INSTANCE_REV_STRIDE;
+    const nextBuffer = this.device.createBuffer({
+      label: "Temporal Seed/ping-pong instance revisions",
+      size: nextBytes,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
+    });
+    const nextHandle = this.accounting?.created(
+      {
+        kind: "buffer",
+        owner: "NativeTemporalSeed",
+        category: "history",
+        bytes: nextBytes,
+        label: nextBuffer.label
+      },
+      nextBuffer
+    );
+    const prevBuffer = this.instanceRevsBuffer;
+    const prevHandle = this.instanceRevsHandle;
+    this.instanceRevsBuffer = nextBuffer;
+    this.instanceRevsHandle = nextHandle;
+    this.revCapacity = nextCap;
+    if (prevBuffer !== null) {
+      const fence = this.lastFence;
+      const prevBytes = prevBuffer.size;
+      const release = (): void => {
+        prevBuffer.destroy();
+        if (prevHandle !== undefined) {
+          this.accounting?.destroyed(prevHandle);
+        }
+        if (fence) {
+          this.retiredBytes -= prevBytes;
+        }
+      };
+      if (fence) {
+        this.retiredBytes += prevBytes;
+        if (prevHandle !== undefined) {
+          this.accounting?.setRetired(prevHandle, true);
+        }
+        void fence.then(release, release);
+      } else {
+        release();
+      }
+    }
+    return true;
+  }
+
+  private allocateDynamicVelocity(allocation: SeedAllocation): void {
+    const texture = this.device.createTexture({
+      label: "Temporal Seed/dynamic velocity",
+      size: [allocation.width, allocation.height],
+      format: NATIVE_TEMPORAL_SEED_FORMAT,
+      usage:
+        GPUTextureUsage.TEXTURE_BINDING |
+        GPUTextureUsage.STORAGE_BINDING |
+        GPUTextureUsage.RENDER_ATTACHMENT |
+        GPUTextureUsage.COPY_SRC |
+        GPUTextureUsage.COPY_DST
+    });
+    const handle = this.accounting?.created(
+      {
+        kind: "texture",
+        category: "resident",
+        owner: "NativeTemporalSeed",
+        bytes: allocation.width * allocation.height * NATIVE_TEMPORAL_SEED_BYTES,
+        label: texture.label
+      },
+      texture
+    );
+    if (handle !== undefined) {
+      allocation.handles.push(handle);
+    }
+    allocation.dynamicVelocity = texture;
+  }
+
+  private allocate(width: number, height: number, hasDynamicVelocity: boolean): SeedAllocation {
     const textures: GPUTexture[] = [];
     const handles: ResourceHandle[] = [];
-    const create = (format: GPUTextureFormat, label: string): GPUTexture => {
+    const create = (format: GPUTextureFormat, label: string, bpp: number): GPUTexture => {
       const texture = this.device.createTexture({
         label: `Temporal Seed/${label}`,
         size: [width, height],
@@ -258,6 +442,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         usage:
           GPUTextureUsage.TEXTURE_BINDING |
           GPUTextureUsage.STORAGE_BINDING |
+          GPUTextureUsage.RENDER_ATTACHMENT |
           GPUTextureUsage.COPY_SRC |
           GPUTextureUsage.COPY_DST
       });
@@ -267,10 +452,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
           kind: "texture",
           category: "resident",
           owner: "NativeTemporalSeed",
-          bytes:
-            width *
-            height *
-            (format === "rgba8unorm" ? 4 : format === NATIVE_TEMPORAL_SEED_FORMAT ? NATIVE_TEMPORAL_SEED_BYTES : 16),
+          bytes: width * height * bpp,
           label: texture.label
         },
         texture
@@ -281,14 +463,21 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       return texture;
     };
     try {
-      return {
+      const allocation: SeedAllocation = {
         width,
         height,
-        seed: create(NATIVE_TEMPORAL_SEED_FORMAT, "frame"),
-        response: create("rgba8unorm", "response"),
-        identities: [create("rgba32uint", "identity 0"), create("rgba32uint", "identity 1")],
+        response: create("rgba8unorm", "response", 4),
+        identities: [
+          create(NATIVE_TEMPORAL_IDENTITY_FORMAT, "identity 0", NATIVE_TEMPORAL_IDENTITY_BYTES),
+          create(NATIVE_TEMPORAL_IDENTITY_FORMAT, "identity 1", NATIVE_TEMPORAL_IDENTITY_BYTES)
+        ],
+        dynamicVelocity: null,
         handles
       };
+      if (hasDynamicVelocity) {
+        this.allocateDynamicVelocity(allocation);
+      }
+      return allocation;
     } catch (error) {
       for (const texture of textures) {
         texture.destroy();
@@ -325,24 +514,26 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
    * No unused full-screen classification or color history is needed. */
   acceptSurfaceWrite(
     command: GPUCommandContext,
-    products: Pick<NativeTemporalSeedFrame, "seed" | "response" | "identity">
+    products: Pick<NativeTemporalSeedFrame, "response" | "identity"> &
+      Partial<Pick<NativeTemporalSeedFrame, "seed">>
   ): void {
     this.acceptProducts(command, products, "surface-writer");
   }
 
   /** With Native 1.0 inline TAA, the single reconstruction pass consumes
-   * seed/response/identity/previousIdentity directly without an extra mask pass. */
+   * response/identity/previousIdentity directly without an extra mask pass. */
   acceptInlineClassification(
     command: GPUCommandContext,
-    products: Pick<NativeTemporalSeedFrame, "seed" | "response" | "identity" | "previousIdentity">
+    products: Pick<NativeTemporalSeedFrame, "response" | "identity" | "previousIdentity"> &
+      Partial<Pick<NativeTemporalSeedFrame, "seed">>
   ): void {
     this.acceptProducts(command, products, "inline-taa");
   }
 
   private acceptProducts(
     command: GPUCommandContext,
-    products: Pick<NativeTemporalSeedFrame, "seed" | "response" | "identity"> &
-      Partial<Pick<NativeTemporalSeedFrame, "previousIdentity">>,
+    products: Pick<NativeTemporalSeedFrame, "response" | "identity"> &
+      Partial<Pick<NativeTemporalSeedFrame, "seed" | "previousIdentity">>,
     consumer: "surface-writer" | "inline-taa"
   ): void {
     if (
@@ -354,10 +545,13 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     ) {
       throw new Error("Seed publication requires the current complete command");
     }
-    for (const name of ["seed", "response", "identity"] as const) {
+    for (const name of ["response", "identity"] as const) {
       if (products[name] !== this.prepared[name]) {
         throw new Error("Seed publication consumed a stale or mismatched role");
       }
+    }
+    if (products.seed !== undefined && products.seed !== this.prepared.seed) {
+      throw new Error("Seed publication consumed a stale or mismatched dynamic velocity role");
     }
     if (consumer === "inline-taa" && products.previousIdentity !== this.prepared.previousIdentity) {
       throw new Error("Seed inline classification consumed a stale or mismatched previous identity");
@@ -389,7 +583,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   importProducts(
     graph: FrameGraph,
     bind: NativeTemporalSeedGraphBinder = (_name, resolve) => resolve(this)
-  ): { seed: ResourceId; response: ResourceId; identity: ResourceId } {
+  ): { seed: ResourceId; response: ResourceId; identity: ResourceId; instanceRevs: ResourceId } {
     if (!this.prepared) {
       throw new Error("Seed products require preparation");
     }
@@ -407,14 +601,19 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       identity: importTexture(
         "Temporal/current identity",
         bind("identity", (runtime) => runtime.frame.identity)
+      ),
+      instanceRevs: graph.import_resource(
+        "Temporal/instance revisions",
+        { kind: "imported" },
+        bind("instance-revs", (runtime) => runtime.frame.instanceRevs)
       )
     };
   }
 
-  /** Zero-geometry specialization of the existing sky-motion producer. */
+  /** Zero-geometry specialization: stamps sky identity (r32uint) & response. */
   addSkyToGraph(
     graph: FrameGraph,
-    products: { seed: ResourceId; response: ResourceId; identity: ResourceId },
+    products: { seed?: ResourceId; response: ResourceId; identity: ResourceId },
     bypass: boolean
   ): void {
     const pass = graph.add("Temporal/empty sky Seed", {}, (_data, resources, context) => {
@@ -424,9 +623,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         layout: pipeline.getBindGroupLayout(0),
         entries: [
           { binding: 0, resource: { buffer: this.frame.viewBuffer } },
-          { binding: 1, resource: resolveTextureView(resources.get(products.seed)) },
-          { binding: 2, resource: resolveTextureView(resources.get(products.response)) },
-          { binding: 3, resource: resolveTextureView(resources.get(products.identity)) }
+          { binding: 1, resource: resolveTextureView(resources.get(products.response)) },
+          { binding: 2, resource: resolveTextureView(resources.get(products.identity)) }
         ]
       });
       const compute = beginNativeComputePass(command, 196, { label: "Temporal/empty sky Seed" });
@@ -438,7 +636,6 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         this.acceptSurfaceWrite(command, this.frame);
       }
     });
-    pass.write(products.seed);
     pass.write(products.response);
     pass.write(products.identity);
     pass.make_side_effect();
@@ -451,6 +648,10 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       response: ResourceId;
       identity: ResourceId;
       previousIdentity?: ResourceId;
+      depth: ResourceId;
+      viewBuffer?: ResourceId;
+      instanceRevs?: ResourceId;
+      sourceInstances?: ResourceId;
     },
     bind: NativeTemporalSeedGraphBinder = (_name, resolve) => resolve(this),
     debugOnly = false
@@ -464,6 +665,20 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         "Temporal/previous identity",
         { kind: "imported", domain: "internal-full" },
         bind("previous-identity", (runtime) => runtime.frame.previousIdentity)
+      );
+    const viewBufferId =
+      products.viewBuffer ??
+      graph.import_resource(
+        "Temporal/classify Seed view",
+        { kind: "imported" },
+        bind("classify-view-buffer", (runtime) => runtime.frame.viewBuffer)
+      );
+    const instanceRevsId =
+      products.instanceRevs ??
+      graph.import_resource(
+        "Temporal/classify instance revisions",
+        { kind: "imported" },
+        bind("classify-instance-revs", (runtime) => runtime.frame.instanceRevs)
       );
     let output = -1;
     const pass = graph.add("Temporal/Seed classification", {}, (_data, resources, context) => {
@@ -483,7 +698,19 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
           { binding: 1, resource: resolveTextureView(resources.get(products.response)) },
           { binding: 2, resource: resolveTextureView(resources.get(products.identity)) },
           { binding: 3, resource: resolveTextureView(resources.get(previous)) },
-          { binding: 4, resource: resolveTextureView(resources.get(output)) }
+          { binding: 4, resource: resolveTextureView(resources.get(output)) },
+          { binding: 5, resource: resolveTextureView(resources.get(products.depth)) },
+          { binding: 6, resource: { buffer: resources.get(viewBufferId) as GPUBuffer } },
+          { binding: 7, resource: { buffer: resources.get(instanceRevsId) as GPUBuffer } },
+          {
+            binding: 8,
+            resource: {
+              buffer:
+                products.sourceInstances !== undefined
+                  ? (resources.get(products.sourceInstances) as GPUBuffer)
+                  : this.dummySourceInstances
+            }
+          }
         ]
       });
       const compute = beginNativeComputePass(encoder, 196, { label: "Temporal/Seed classification" });
@@ -499,6 +726,12 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     pass.read(products.response);
     pass.read(products.identity);
     pass.read(previous);
+    pass.read(products.depth);
+    pass.read(viewBufferId);
+    pass.read(instanceRevsId);
+    if (products.sourceInstances !== undefined) {
+      pass.read(products.sourceInstances);
+    }
     // Identity publication remains a successful scene-frame fact even with AA off.
     if (!debugOnly) {
       pass.make_side_effect();
@@ -559,11 +792,23 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     this.invalid = true;
   }
 
+  private allocationBytes(set: SeedAllocation | null): number {
+    if (!set) {
+      return 0;
+    }
+    const base = set.width * set.height * NATIVE_TEMPORAL_ALLOCATION_BYTES;
+    const dyn = set.dynamicVelocity ? set.width * set.height * NATIVE_TEMPORAL_SEED_BYTES : 0;
+    return base + dyn;
+  }
+
   get allocatedBytes(): number {
-    const bytes = (set: SeedAllocation | null): number =>
-      set ? set.width * set.height * NATIVE_TEMPORAL_ALLOCATION_BYTES : 0;
-    return this.retiredBytes + bytes(this.active) + (this.pending !== this.active ? bytes(this.pending) : 0) +
-      (this.viewBuffer?.size ?? 0);
+    return (
+      this.retiredBytes +
+      this.allocationBytes(this.active) +
+      (this.pending !== this.active ? this.allocationBytes(this.pending) : 0) +
+      (this.viewBuffer?.size ?? 0) +
+      (this.instanceRevsBuffer?.size ?? 0)
+    );
   }
 
   /** A successfully submitted empty frame has no Seed consumer. Keep the
@@ -574,6 +819,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     }
     this.retire(this.active, this.lastFence);
     this.retireViewBuffer();
+    this.retireInstanceRevsBuffer();
     this.active = null;
     this.previous = null;
     this.policy = null;
@@ -586,12 +832,12 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     if (!set) {
       return;
     }
-    const bytes = set.width * set.height * NATIVE_TEMPORAL_ALLOCATION_BYTES;
+    const bytes = this.allocationBytes(set);
     for (const handle of set.handles) {
       this.accounting?.setRetired(handle, fence !== null);
     }
     const release = (): void => {
-      set.seed.destroy();
+      set.dynamicVelocity?.destroy();
       set.response.destroy();
       for (const texture of set.identities) {
         texture.destroy();
@@ -640,6 +886,37 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     }
   }
 
+  private retireInstanceRevsBuffer(): void {
+    const buffer = this.instanceRevsBuffer;
+    const handle = this.instanceRevsHandle;
+    if (!buffer) {
+      return;
+    }
+    const fence = this.lastFence;
+    const bytes = buffer.size;
+    this.instanceRevsBuffer = null;
+    this.instanceRevsHandle = undefined;
+    this.revCapacity = 0;
+    const release = (): void => {
+      buffer.destroy();
+      if (handle) {
+        this.accounting?.destroyed(handle);
+      }
+      if (fence) {
+        this.retiredBytes -= bytes;
+      }
+    };
+    if (fence) {
+      this.retiredBytes += bytes;
+      if (handle) {
+        this.accounting?.setRetired(handle, true);
+      }
+      void fence.then(release, release);
+    } else {
+      release();
+    }
+  }
+
   destroy(): void {
     if (this.destroyed) {
       return;
@@ -647,6 +924,27 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     this.abort();
     this.retire(this.active, this.lastFence);
     this.retireViewBuffer();
+    this.retireInstanceRevsBuffer();
+    const fence = this.lastFence;
+    const dummyVel = this.dummyDynamicVelocity;
+    const dummyVelHandle = this.dummyDynamicHandle;
+    const dummySrc = this.dummySourceInstances;
+    const dummySrcHandle = this.dummySourceHandle;
+    const releaseDummies = (): void => {
+      dummyVel.destroy();
+      dummySrc.destroy();
+      if (dummyVelHandle) {
+        this.accounting?.destroyed(dummyVelHandle);
+      }
+      if (dummySrcHandle) {
+        this.accounting?.destroyed(dummySrcHandle);
+      }
+    };
+    if (fence) {
+      void fence.then(releaseDummies, releaseDummies);
+    } else {
+      releaseDummies();
+    }
     this.active = null;
     this.groups.clear();
     this.destroyed = true;

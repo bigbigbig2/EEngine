@@ -123,3 +123,35 @@ state: current
     - `bistro_1080p_1.00x`：`9.530 → 8.509 ms`（**`-1.02 ms`**，`0.67×`: `8.837 → 7.306 ms`）。
     - `sponza_1080p_1.00x`：`10.869 → 7.250 ms`（**`-3.62 ms`**，`0.67×`: `8.978 → 5.065 ms`）。
     - 全 3 场景全档位稳态 `ImageTextureTranscoder = 0.000 ms`、`rt-daylight BendSSS = 0.000 ms`、`OpaqueDirectional = 0.000 ms`；Warehouse（`rt-daylight` + `sunbeam-volumetric`）/ Bistro / Sponza 截屏目视检查完好（托盘/纸箱接地锐利、桁架光影清晰、环氧反射干净），0 报错。
+
+---
+
+## 2026-12-07 · 波次 2 闭合（Pass 1 方案 2B 混合硬件 MRT + 无 UAV Early-Z + 紧凑 V5 AoS / 热记录瘦身 + 88 KiB 无原子 VT 反馈 + 无损 `r32uint` 身份）
+
+- **关键实施（完整架构闭环，旧路径原子退役）**：
+  1. **Split Unified MRT 与 100% 无 UAV 方案 2B 混合硬件光栅**（`NativeSurface.ts`、`NativePacketPipelines.ts`、`native_packet_visibility.ts`、`ViewGeometryExecution.ts`、`NativeExecutionBins.ts`、`deferred_surface_read.ts`、`NativeScopeCatalog.ts`）：
+     - 将 `2 × rgba32uint` `2d-array` G-Buffer 替换为 Split Unified MRT（Fast `RT0 rgba8unorm + RT1 rgba8unorm + RT2 rg32uint` = `24 B <= 32 B Core`；Extended 按需叠加 `RT3 rgba32uint` = `40 B`，`RendererCore` 协商 `maxColorAttachmentBytesPerSample: min(64, adapter)`）。
+     - 落地四段式方案 2B（新增生产 Scope `363` `Geometry/2B Depth+ID prepass`、`364` `Geometry/2B Fast HW MRT`、`365` `Geometry/2B Extended HW MRT`、`366` `Geometry/2B Wind Velocity`）：大三角/masked/wind/near 走 Step 1a Depth+`instance_id` Prepass（用 `VisibilityKey.y` bit 31 `VIEW_GEOMETRY_KEY_MRT_BIT` 直接标记大三角像素，删除冗余 `depthIdClearVis`）→ Step 1b 微三角 VisBuffer+`instance_id` → Step 2a/2b **100% 无 UAV** `depthCompare: "equal"` `@invariant` 硬件 8× 各向异性 MRT → Step 3 仅微三角 Compute（加 1/32 轮换大三角 8×8 Tile 的零 G-Buffer 写 VT 反馈探针，`micro == 0` 间接跳过）。
+     - `VsmReceiverDemandPass`、`LocalLightWorkGenerator`、`GiViewReceivers` 全部迁为直读 `scene_depth + RT2 + instance_id_tex`；删除旧 `vsm_execution_tiles.ts`。
+  2. **热记录三流瘦身、Desktop 单一 `geometry_pool` 与 4 码紧凑对齐 V5 AoS 重排**（`GpuFrameInstanceAbi.ts`、`ResidentClusterAbi.ts`、`ResidentClusterHeap.ts`、`ResidentClusterPage.ts`、`GeometryProductBytePool.ts`、`VirtualGeometryResidency.ts`、`resident_geometry.ts` 及全库 14 处消费者）：
+     - 落地 `64 B HotFrameInstance` 与 `32 B HotRasterCluster` / `32 B HotCullCluster` / `16 B ColdClusterMeta` 三流拆分；Desktop 4-Bank 合并为单一 `geometry_pool`。
+     - 加载期 off-thread Worker 零 `.ee*` 重烘焙重排为 4 码对齐 V5 AoS：`NONE (0 B)`、`8B (2 words: [normal, uv0])`、`12B (3 words: [normal, tangent, uv0]`，非 wide 位置字 1 空闲 bit 16 打包精确 `tangentSign`，100% 兼容 `gi_exact_leaf`) 与 `24B (6 words)`。
+  3. **零重烘焙 VT 瘦身与 `88 KiB` 无原子哈希反馈**（`VirtualTextureAbi.ts`、`VirtualTextureFeedback.ts`、`VirtualTextureResidency.ts`、`virtual_texture.ts`）：
+     - 删除 `272 B` 17-mip VT 常量表、1 KiB LDS `native_vt_mailbox` 与 Pass 1 全局原子反馈；切换为 `16 B` 紧凑 VT 元数据 + `rgba16uint` 共享页表 + `88 KiB`（`22,528` words）非原子哈希反馈板（`4096×4` 相位轮换命中 + `4096` 缺失哈希 + `2048` 回退哈希），`VirtualTextureFeedback/end/compute-1` 降至 `0.065 ms`。
+  4. **无损 `r32uint instance_id_tex` + `curr/prev_instance_rev_table` 与零负载静态重投影**（`FinalPixelAbi.ts`、`NativeTemporalSeed.ts`、`NativeTaaRuntime.ts`、`MotionBlurPass.ts`）：
+     - 剥离 Pass 1 静态 `temporal_seed/identity` 写出；静态像素解析重投影并新增 `0-load` `temporal_reproject_static_motion`、外提 `temporal_identity_expand`（消除 4-tap 重复 `instance_revs` 聚集）、消除 `384 B` uniform 结构体拷贝并将 1-tap 静态 Catmull-Rom 阈值校准为 `2e-3` px（避免 1920px 下小于 1 ULP 失效）。
+- **否决方案与实测回溯**：
+  - **否决在 2B Hardware MRT Fragment 中直接绑定 `native_vt_feedback` UAV**：WGSL 缺乏 `[earlydepthstencil]`，Fragment UAV 迫使 D3D12 退化为 Late-Z，使 `Geometry/2B Fast HW MRT` 从 `2.07 ms` 暴涨至 `9.06 ms`（`4.4×`）。剥离全部 Fragment UAV 改走 1/32-Tile Compute 探针后回落至 **`2.012 ms`**，且 713/713 贴图全常驻无损。
+  - **否决 `16 B/v` 简单填充 V5 AoS**：`16 B/v` 使 Warehouse 阴影工作集逼近 `384 MiB` 池上限，引发 `sunbeam` 几何页淘汰抖动（`VsmDepthBoundsPass/compute-3` 飙至 `0.227 ms`）；改用 `8B/12B/24B` 紧凑编码省下 ~80–110 MiB 后回落 `0.011 ms`（`20×`），`sunbeam` 反超波次 1 `-4.85 ms`。
+  - **否决 `1.44 MiB`（`360,448` words）全屏网格非原子 VT 反馈板**：引发 `0.690 ms` 清零与 `1,408` WG 扫描回归；压缩 `16×` 至 `88 KiB` 哈希板后降至 **`0.065 ms`**（`10.6×`）。
+- **验证与实测（`.local/validation/engine-wave2-2026-12-07/wave2-results.json`，NVIDIA Turing 串行）**：
+  - 静态与合约：`tsc --noEmit`、`npm --prefix engine run build:test`、`npm run check:docs`（213 files / 773 links / 786 verifies）全 PASS；9 项波次 2 活跃合约/守卫测试全 PASS。
+  - 真机 GPU Oracle（严格串行）：新建 `2b-depth-equal-parity`（`depthMismatch: 0, meanL1: 0, p99: 0`）、`virtual-texture-debug`、`streaming-vt-feedback`、`native-temporal-identity`（`instancesBeyond4094: true, materialsBeyond63: true`）、`vsm-n3`（8/8）、`m2-surface-directional-vt`、`native-phase12`、`local-vsm`、`surface-weather-w7`、`transparency-m2-renderer`、`foliage-ground-scatter`、`foliage-impostor`、`gi-screen-probe`、`gi-g2-sponza`、`image-texture-demand`、`devtools-resources` 共 **16/16 PASS**。
+  - 多场景真实 GPU 对比（波次 1 → 波次 2，8/8 全档超额达标，0 报错）：
+    - `warehouse_720p_0.67x`：`14.752 → 13.029 ms`（**`-1.72 ms` / `67.42 → 74.14 FPS`**，闪烁 `0.46%`）。
+    - `warehouse_1080p_0.67x`：`24.850 → 21.883 ms`（**`-2.97 ms` / `40.14 → 44.28 FPS`**，超理想 `2.1–2.6 ms`；闪烁 `0.44%`）。
+    - `warehouse_1080p_1.00x`：`42.226 → 37.048 ms`（**`-5.18 ms` / `23.57 → 27.08 FPS`**，触顶理想 `4.2–5.2 ms`；闪烁 `0.26%`，`NativeSurface 6.244 → 0.999 ms`，`2B Fast MRT 2.012 ms`，`2B Ext MRT 0.831 ms`，`2B Depth+ID 1.293 ms`，`VT Feedback 0.065 ms`，`ImageTextureTranscoder 0.000 ms`）。
+    - `warehouse_1080p_1.00x_sunbeam`：`53.377 → 48.531 ms`（**`-4.85 ms` / `11.76 → 13.07 FPS`**）。
+    - `bistro_1080p_0.67x`：`7.306 → 6.665 ms`（`-0.64 ms`）；`bistro_1080p_1.00x`：`8.509 → 7.690 ms`（**`-0.82 ms`**，`NativeSurface 4.101 → 3.108 ms`）。
+    - `sponza_1080p_0.67x`：`5.065 → 4.600 ms`（`-0.47 ms`）；`sponza_1080p_1.00x`：`7.250 → 6.578 ms`（**`-0.67 ms`**，`NativeSurface 3.110 → 2.207 ms`）。
+    - Warehouse（`1080p@1.00×`、`sunbeam`、`0.67×`）/ Bistro / Sponza 5 张截屏目视检查通过：掠射角 8× 各向异性锐利、环氧反射与桁架阴影干净、大小三角接缝 0 裂隙 0 缺像素。

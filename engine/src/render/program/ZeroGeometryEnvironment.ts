@@ -228,7 +228,7 @@ export function lowerZeroGeometryEnvironment(
   state.seed.addSkyToGraph(graph, products, policy === "bypass");
   const mask =
     policy !== "bypass" && !inlineClassify
-      ? state.seed.addClassification(graph, products, bindSeed)
+      ? state.seed.addClassification(graph, { ...products, depth }, bindSeed)
       : null;
   const temporal = clouds && mask !== null ? { opaque: mask, output: -1, transparency: -1 } : undefined;
   let color = owners.environmentResolve.addToGraph(graph, {
@@ -265,7 +265,8 @@ export function lowerZeroGeometryEnvironment(
         depth,
         seed: products.seed,
         response: inlineClassify ? products.response : undefined,
-        identity: inlineClassify ? products.identity : undefined,
+        identity: products.identity,
+        instanceRevs: products.instanceRevs,
         reactiveMask: inlineClassify ? null : (temporal?.output ?? mask!),
         transparencyMask: temporal?.transparency ?? null,
         preExposure: exposure,

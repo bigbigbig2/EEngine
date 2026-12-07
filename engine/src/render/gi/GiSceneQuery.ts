@@ -3,7 +3,7 @@ import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import { PipelineCompilationPriority, PipelineCompilationQueue } from "../../gpu/PipelineCompilationQueue.js";
 import type { ResourceAccounting } from "../../gpu/ResourceAccounting.js";
 import type { GeometryQueryGeometryLease } from "../../gpu/VirtualGeometryResidency.js";
-import { GI_BUILD_TRIANGLES_WGSL, GI_CACHED_TRIANGLE_BYTES, GI_LBVH_MORTON_WGSL, GI_LBVH_RADIX_HISTOGRAM_WGSL,
+import { giBuildTrianglesWgsl, GI_CACHED_TRIANGLE_BYTES, GI_LBVH_MORTON_WGSL, GI_LBVH_RADIX_HISTOGRAM_WGSL,
   GI_LBVH_RADIX_PREFIX_WGSL, GI_LBVH_RADIX_SCATTER_WGSL, GI_LBVH_REFIT_LEVEL_WGSL, GI_LBVH_WRITE_LEAVES_WGSL,
   GI_SCENE_FAST_TOP_LIMIT, GI_SCENE_HIT_BYTES, GI_SCENE_INSTANCE_LIMIT,
   GI_SCENE_QUERY_UNCACHED_WORKGROUP, GI_SCENE_QUERY_WORKGROUP, GI_SCENE_RAY_BYTES, giSceneRefitWgsl,
@@ -42,8 +42,8 @@ type BaseQueryPipelines = readonly [GPUComputePipeline, GPUComputePipeline, Lbvh
 type CachePipelines = readonly [GPUComputePipeline, GPUComputePipeline];
 /** Index 0: binary mesh trees; index 1: BVH4 mesh trees (validation-side wide-BVH comparison). */
 const basePipelines = [new WeakMap<GPUDevice, Promise<BaseQueryPipelines>>(), new WeakMap<GPUDevice, Promise<BaseQueryPipelines>>()] as const;
-const uncachedTracePipelines = [new WeakMap<GPUDevice, Promise<GPUComputePipeline>>(), new WeakMap<GPUDevice, Promise<GPUComputePipeline>>()] as const;
-const cachePipelines = [new WeakMap<GPUDevice, Promise<CachePipelines>>(), new WeakMap<GPUDevice, Promise<CachePipelines>>()] as const;
+const uncachedTracePipelines = new WeakMap<GPUDevice, Map<string, Promise<GPUComputePipeline>>>();
+const cachePipelines = new WeakMap<GPUDevice, Map<string, Promise<CachePipelines>>>();
 
 function compileBasePipelines(
   device: GPUDevice,
@@ -85,23 +85,29 @@ function compileBasePipelines(
 function compileUncachedTracePipeline(
   device: GPUDevice,
   wide: boolean,
+  bankCount = 4,
   priority = PipelineCompilationPriority.Normal
 ): Promise<GPUComputePipeline> {
-  const variant = wide ? 1 : 0;
-  let pending = uncachedTracePipelines[variant].get(device);
+  const key = `${Number(wide)}/${bankCount}`;
+  let map = uncachedTracePipelines.get(device);
+  if (!map) {
+    map = new Map();
+    uncachedTracePipelines.set(device, map);
+  }
+  let pending = map.get(key);
   if (pending === undefined) {
     const compile = PipelineCompilationQueue.forDevice(device);
     pending = compile.run(
       () => device.createComputePipelineAsync({
-        label: "GI scene query",
+        label: `GI scene query (${bankCount}b)`,
         layout: "auto",
-        compute: { module: device.createShaderModule({ label: "GI scene query", code: giSceneQueryWgsl(false, wide) }), entryPoint: "gi_scene_trace" },
+        compute: { module: device.createShaderModule({ label: "GI scene query", code: giSceneQueryWgsl(false, wide, bankCount) }), entryPoint: "gi_scene_trace" },
       }),
       "GI scene query",
       priority
     );
-    uncachedTracePipelines[variant].set(device, pending);
-    void pending.catch(() => { uncachedTracePipelines[variant].delete(device); });
+    map.set(key, pending);
+    void pending.catch(() => { map!.delete(key); });
   }
   return pending;
 }
@@ -109,26 +115,32 @@ function compileUncachedTracePipeline(
 function compileCachePipelines(
   device: GPUDevice,
   wide: boolean,
+  bankCount = 4,
   priority = PipelineCompilationPriority.Normal
 ): Promise<CachePipelines> {
-  const variant = wide ? 1 : 0;
-  let pending = cachePipelines[variant].get(device);
+  const key = `${Number(wide)}/${bankCount}`;
+  let map = cachePipelines.get(device);
+  if (!map) {
+    map = new Map();
+    cachePipelines.set(device, map);
+  }
+  let pending = map.get(key);
   if (pending === undefined) {
     const compile = PipelineCompilationQueue.forDevice(device);
     const run = (descriptor: GPUComputePipelineDescriptor) =>
       compile.run(() => device.createComputePipelineAsync(descriptor), descriptor.label, priority);
     pending = Promise.all([
       run({
-        label: "GI decode exact leaf positions", layout: "auto",
-        compute: { module: device.createShaderModule({ code: GI_BUILD_TRIANGLES_WGSL }), entryPoint: "gi_build_triangles" },
+        label: `GI decode exact leaf positions (${bankCount}b)`, layout: "auto",
+        compute: { module: device.createShaderModule({ code: giBuildTrianglesWgsl(bankCount) }), entryPoint: "gi_build_triangles" },
       }),
       run({
-        label: "GI cached triangle query", layout: "auto",
-        compute: { module: device.createShaderModule({ code: giSceneQueryWgsl(true, wide) }), entryPoint: "gi_scene_trace" },
+        label: `GI cached triangle query (${bankCount}b)`, layout: "auto",
+        compute: { module: device.createShaderModule({ code: giSceneQueryWgsl(true, wide, bankCount) }), entryPoint: "gi_scene_trace" },
       }),
     ]);
-    cachePipelines[variant].set(device, pending);
-    void pending.catch(() => { cachePipelines[variant].delete(device); });
+    map.set(key, pending);
+    void pending.catch(() => { map!.delete(key); });
   }
   return pending;
 }
@@ -249,8 +261,16 @@ export class GiSceneQuery extends GiGpuOwner {
       this.triangleBuild = !canCache ? [] : activeCopies.map((copy) => {
         const uniform = this.allocate("triangle build segment", 16, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
         device.queue.writeBuffer(uniform, 0, Uint32Array.of(copy.offset / 4, 0, 0, 0));
-        const group = device.createBindGroup({ layout: cached[0].getBindGroupLayout(0), entries:
-          [...leases[0]!.banks, this.directories, this.triangleCache!, uniform].map((buffer, binding) => ({ binding, resource: { buffer } })) });
+        const bankEntries: GPUBindGroupEntry[] = leases[0]!.banks.map((buffer, binding) => ({ binding, resource: { buffer } }));
+        const group = device.createBindGroup({
+          layout: cached[0].getBindGroupLayout(0),
+          entries: [
+            ...bankEntries,
+            { binding: 4, resource: { buffer: this.directories } },
+            { binding: 5, resource: { buffer: this.triangleCache! } },
+            { binding: 6, resource: { buffer: uniform } }
+          ]
+        });
         return { group, rows: copy.rows };
       });
       device.queue.writeBuffer(this.nodes, 0, this.index.nodeWords);
@@ -268,17 +288,19 @@ export class GiSceneQuery extends GiGpuOwner {
     device: GPUDevice,
     cacheTriangles = true,
     wide = false,
-    priority = PipelineCompilationPriority.Background
+    priority = PipelineCompilationPriority.Background,
+    bankCount = 1
   ): Promise<void> {
-    if (device.limits.maxStorageBuffersPerShaderStage < 14) {
+    const minStorage = 10 + bankCount;
+    if (device.limits.maxStorageBuffersPerShaderStage < minStorage) {
       return Promise.resolve();
     }
-    const useCache = cacheTriangles && device.limits.maxStorageBuffersPerShaderStage >= 15;
+    const useCache = cacheTriangles && device.limits.maxStorageBuffersPerShaderStage >= minStorage + 1;
     return Promise.all([
       compileBasePipelines(device, wide, priority),
       useCache
-        ? compileCachePipelines(device, wide, priority)
-        : compileUncachedTracePipeline(device, wide, priority),
+        ? compileCachePipelines(device, wide, bankCount, priority)
+        : compileUncachedTracePipeline(device, wide, bankCount, priority),
     ]).then(() => undefined);
   }
 
@@ -286,12 +308,14 @@ export class GiSceneQuery extends GiGpuOwner {
     maximumBytes: number, distance?: GiSceneQueryDistance, accounting?: ResourceAccounting, cacheTriangles = true,
     wide = false, domain?: GiSceneQueryDomain): Promise<GiSceneQuery> {
     const banks = leases[0]?.banks;
-    if (device.limits.maxStorageBuffersPerShaderStage < 14 || banks?.length !== 4 ||
-      leases.some((lease) => !lease.valid || lease.banks.some((bank, index) => bank !== banks[index]))) {
-      throw new Error("GI scene query requires four shared retained banks and 14 storage bindings");
+    const bankCount = banks?.length ?? 0;
+    const minStorage = 10 + bankCount;
+    if (bankCount < 1 || bankCount > 4 || device.limits.maxStorageBuffersPerShaderStage < minStorage ||
+      leases.some((lease) => !lease.valid || lease.banks.length !== bankCount || lease.banks.some((bank, index) => bank !== banks![index]))) {
+      throw new Error("GI scene query requires shared retained geometry banks and sufficient storage bindings");
     }
-    if (cacheTriangles && device.limits.maxStorageBuffersPerShaderStage < 15) {
-      throw new RangeError("GI exact triangle cache requires 15 storage bindings");
+    if (cacheTriangles && device.limits.maxStorageBuffersPerShaderStage < minStorage + 1) {
+      throw new RangeError("GI exact triangle cache requires one additional storage binding");
     }
     const index = giSceneIndex(leases, maximumBytes, distance?.offsets, wide);
     const leafCount = 2 ** Math.ceil(Math.log2(Math.max(1, Math.min(GI_SCENE_INSTANCE_LIMIT, source.count))));
@@ -319,8 +343,8 @@ export class GiSceneQuery extends GiGpuOwner {
       baseBytes + alignedAllocBytes(cacheBytes) + activeCopyCount * 16 <= maximumBytes;
     const [[top, refit, lbvh], trace, cached] = await Promise.all([
       compileBasePipelines(device, wide),
-      willUseCache ? Promise.resolve(undefined) : compileUncachedTracePipeline(device, wide),
-      willUseCache ? compileCachePipelines(device, wide) : Promise.resolve(undefined),
+      willUseCache ? Promise.resolve(undefined) : compileUncachedTracePipeline(device, wide, bankCount),
+      willUseCache ? compileCachePipelines(device, wide, bankCount) : Promise.resolve(undefined),
     ]);
     return new GiSceneQuery(device, trace, top, refit, lbvh, source, leases, maximumBytes, distance, accounting, cached, wide, domain, index);
   }
@@ -474,13 +498,21 @@ export class GiSceneQuery extends GiGpuOwner {
     }
     this.observe(command);
     this.ensureTopLevelBuilt(command);
-    const buffers = [...this.leases[0]!.banks, this.directories, this.nodes, this.assets,
-      this.source.sourceSnapshot, this.source.records, this.top];
+    const bankEntries: GPUBindGroupEntry[] = this.leases[0]!.banks.map((buffer, binding) => ({
+      binding,
+      resource: { buffer }
+    }));
     const pipeline = useCache ? this.cached![1] : this.pipeline!;
     const group = this.device.createBindGroup({
       layout: pipeline.getBindGroupLayout(0),
       entries: [
-        ...buffers.map((buffer, binding) => ({ binding, resource: { buffer } })),
+        ...bankEntries,
+        { binding: 4, resource: { buffer: this.directories } },
+        { binding: 5, resource: { buffer: this.nodes } },
+        { binding: 6, resource: { buffer: this.assets } },
+        { binding: 7, resource: { buffer: this.source.sourceSnapshot } },
+        { binding: 8, resource: { buffer: this.source.records } },
+        { binding: 9, resource: { buffer: this.top } },
         { binding: 10, resource: { buffer: rays, offset: rayOffset, size: raySize } },
         { binding: 11, resource: { buffer: hits, offset: hitOffset, size: hitSize } },
         { binding: 12, resource: { buffer: this.distance?.index ?? this.empty } },

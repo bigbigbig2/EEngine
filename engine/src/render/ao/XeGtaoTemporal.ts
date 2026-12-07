@@ -87,7 +87,8 @@ export class XeGtaoTemporal {
           storage(10, "rgba16float"),
           storage(11, "rgba32uint"),
           storage(12, "rgba32uint"),
-          { binding: 13, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform", minBindingSize: NATIVE_TEMPORAL_SEED_VIEW_BYTES } }
+          { binding: 13, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform", minBindingSize: NATIVE_TEMPORAL_SEED_VIEW_BYTES } },
+          { binding: 14, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } }
         ]
       });
     this.pipeline =
@@ -215,6 +216,7 @@ export class XeGtaoTemporal {
       signal: ResourceId;
       visibility: ResourceId;
       instances: ResourceId;
+      sourceInstances?: ResourceId;
       work: ResourceId;
       seedView: ResourceId;
     },
@@ -254,12 +256,13 @@ export class XeGtaoTemporal {
         output,
         guide,
         identity,
-        input.seedView
+        input.seedView,
+        input.sourceInstances ?? input.instances
       ];
       const entries = ids.map((id, binding) => ({
         binding,
         resource:
-          binding === 0 || (binding >= 7 && binding <= 9) || binding === 13
+          binding === 0 || (binding >= 7 && binding <= 9) || binding === 13 || binding === 14
             ? { buffer: resources.get(id) as GPUBuffer }
             : resolveTextureView(resources.get(id))
       }));
@@ -280,6 +283,7 @@ export class XeGtaoTemporal {
       input.work,
       input.seedView,
       input.instances,
+      ...(input.sourceInstances !== undefined ? [input.sourceInstances] : []),
       constants
     ]) {
       pass.read(id);

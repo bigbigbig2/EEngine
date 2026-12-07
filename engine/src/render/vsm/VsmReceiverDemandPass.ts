@@ -34,18 +34,8 @@ import {
 } from "../../shaders/vsm/vsm_receiver_demand.js";
 import { VSM_DEFAULT_SETTINGS, VSM_DEBUG_VIEWS, effectiveVsmFilterMode } from "./VsmSettings.js";
 import { VSM_FILTER_MODES, packVsmTemporalControl } from "../../gpu/GpuVsmFilterAbi.js";
-import { executionLayouts } from "../surface/NativeExecutionBins.js";
-import { vsmExecutionTilesWgsl } from "../../shaders/vsm/vsm_execution_tiles.js";
-import type { NativeExecutionTiles } from "../surface/NativeExecutionTiles.js";
-import { NATIVE_EXECUTION_SHARED_BYTES } from "../../shaders/native/native_execution_bins.js";
 
 export interface VsmReceiverDemandInputs {
-  readonly executionTiles?: {
-    readonly owner: NativeExecutionTiles;
-    prepare(resources: { get(id: ResourceId): unknown }): void;
-    readonly dependencies: readonly ResourceId[];
-    readonly outputs: readonly ResourceId[];
-  };
   readonly viewIdentity?: object;
   readonly viewState?: readonly number[];
   readonly viewPhase?: readonly number[];
@@ -60,12 +50,15 @@ export interface VsmReceiverDemandInputs {
   readonly width: number;
   readonly height: number;
   readonly camera: ResourceId;
+  /** Source 336 B instances (used only by optional transparent receiver bounds). */
   readonly instances: ResourceId;
-  readonly meshletWork: ResourceId;
+  /** 64 B HotFrameInstance buffer read by opaque receiver demand (Scheme 2B ready). */
+  readonly frameInstances: ResourceId;
   readonly depthRange: ResourceId;
   readonly frame: VsmDirectionalFrameConstants;
   readonly depth: ResourceId;
-  readonly visibilityKey: ResourceId;
+  /** Per-pixel r32uint instance_id_tex (replaces visibilityKey dependency). */
+  readonly instanceId: ResourceId;
   readonly resources: VsmResources;
   readonly generation: number;
   readonly filterNoiseWordOffset?: number;
@@ -77,7 +70,6 @@ export interface VsmReceiverDemandInputs {
 }
 
 export interface VsmDemandFrame {
-  readonly executionOutputs?: readonly ResourceId[];
   readonly demand: ResourceId;
   readonly priority: ResourceId;
   readonly samplingConstants: ResourceId;
@@ -185,8 +177,7 @@ export class VsmReceiverDemandPass {
       this.resetPipeline.prepare(),
       this.resetScores.prepare(),
       this.mergeScores.prepare(),
-      this.compactPipeline.prepare(),
-      this.fusedPipeline.prepare()
+      this.compactPipeline.prepare()
     ];
     if (options.transparent ?? true) {
       jobs.push(this.transparentPrepare.prepare(), this.transparentPipeline.prepare());
@@ -198,7 +189,6 @@ export class VsmReceiverDemandPass {
   }
 
   private readonly mediaPipeline: PreparedComputePipeline;
-  private readonly fusedPipeline: PreparedComputePipeline;
   private readonly constants: GPUBuffer;
   private readonly layout: GPUBindGroupLayout;
   private readonly pipeline: PreparedComputePipeline;
@@ -220,9 +210,8 @@ export class VsmReceiverDemandPass {
     private readonly device: GPUDevice,
     private readonly demandDiagnostics = false
   ) {
-    if (device.limits.maxStorageBuffersPerShaderStage < 13 + Number(demandDiagnostics) ||
-      device.limits.maxComputeWorkgroupStorageSize < NATIVE_EXECUTION_SHARED_BYTES + 1024) {
-      throw new RangeError("VSM receiver/Tile fusion exceeds negotiated storage bindings");
+    if (device.limits.maxStorageBuffersPerShaderStage < 6 + Number(demandDiagnostics)) {
+      throw new RangeError("VSM receiver demand exceeds negotiated storage bindings");
     }
     this.constants = device.createBuffer({
       label: "VSM/receiver demand constants",
@@ -239,12 +228,11 @@ export class VsmReceiverDemandPass {
         { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } },
         { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
         { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-        { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-        { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
         { binding: 8, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
         { binding: 9, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
         { binding: 11, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
         { binding: 13, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 14, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
         ...(this.demandDiagnostics
           ? [{ binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" as const } }]
           : [])
@@ -259,12 +247,6 @@ export class VsmReceiverDemandPass {
         }),
         entryPoint: "main"
       }
-    });
-    const binLayout = device.createBindGroupLayout(executionLayouts(device, true).classifyDescriptor);
-    this.fusedPipeline = new PreparedComputePipeline(device, {
-      label: "VSM/opaque receivers and execution Tiles",
-      layout: device.createPipelineLayout({ bindGroupLayouts: [this.layout, binLayout] }),
-      compute: { module: device.createShaderModule({ code: vsmExecutionTilesWgsl() }), entryPoint: "classify" }
     });
     this.mediaPipeline = new PreparedComputePipeline(device, {
       layout: "auto",
@@ -504,13 +486,8 @@ export class VsmReceiverDemandPass {
         !this.demandDiagnostics && !input.resources.spatialUpdated(command);
       const unchanged = eligible && sameDomain && (knownPhase || priorDemand.phases.length < 32);
       const reusable = unchanged && knownPhase;
-      const tiles = input.executionTiles;
-      if (tiles) {
-        tiles.prepare(resources);
-      }
       input.resources.recordDemandReuse(command, reusable);
       if (reusable) {
-        tiles?.owner.encode(command.gpu_encoder);
         return;
       }
       if (effectiveVsmFilterMode(input.frame.settings ?? VSM_DEFAULT_SETTINGS) === "soft-pcss") {
@@ -557,34 +534,24 @@ export class VsmReceiverDemandPass {
         entries: [
           { binding: 0, resource: { buffer: resources.get(input.camera) as GPUBuffer } },
           { binding: 1, resource: resolveTextureView(resources.get(input.depth)) },
-          { binding: 2, resource: resolveTextureView(resources.get(input.visibilityKey)) },
+          { binding: 2, resource: resolveTextureView(resources.get(input.instanceId)) },
           { binding: 3, resource: { buffer: resources.get(currentConstants) as GPUBuffer } },
           { binding: 4, resource: { buffer: demandBuffer } },
-          { binding: 5, resource: { buffer: resources.get(input.meshletWork) as GPUBuffer } },
-          { binding: 6, resource: { buffer: resources.get(input.instances) as GPUBuffer } },
           { binding: 8, resource: { buffer: priorityBuffer } },
           { binding: 9, resource: { buffer: resources.get(activeWords) as GPUBuffer } },
           { binding: 11, resource: { buffer: resources.get(minimumDepth) as GPUBuffer } },
           { binding: 13, resource: { buffer: resources.get(spatialCoverage) as GPUBuffer } },
+          { binding: 14, resource: { buffer: resources.get(input.frameInstances) as GPUBuffer } },
           ...(diagnostic === undefined
             ? []
             : [{ binding: 7, resource: { buffer: resources.get(diagnostic) as GPUBuffer } }])
         ]
       });
-      let pass: GPUComputePassEncoder;
-      if (tiles && tiles.owner.bins.plan.mode === "compact" && !this.demandDiagnostics) {
-        tiles.owner.encode(command.gpu_encoder, {
-          pipeline: this.fusedPipeline.requirePrepared(),
-          receiver: group
-        });
-      } else {
-        tiles?.owner.encode(command.gpu_encoder);
-        pass = beginNativeComputePass(command, 209, { label: "VSM/receiver demand" });
-        pass.setPipeline(this.pipeline.requirePrepared());
-        pass.setBindGroup(0, group);
-        pass.dispatchWorkgroups(...vsmReceiverDispatch(input.width, input.height));
-        pass.end();
-      }
+      let pass = beginNativeComputePass(command, 209, { label: "VSM/receiver demand" });
+      pass.setPipeline(this.pipeline.requirePrepared());
+      pass.setBindGroup(0, group);
+      pass.dispatchWorkgroups(...vsmReceiverDispatch(input.width, input.height));
+      pass.end();
       if (input.transparentExecution) {
         const execution = input.transparentExecution;
         const geometry = input.transparentGeometry!;
@@ -730,13 +697,9 @@ export class VsmReceiverDemandPass {
     produce.read(spatialCoverage);
     produce.read(input.camera);
     produce.read(input.depth);
-    produce.read(input.visibilityKey);
-    produce.read(input.meshletWork);
+    produce.read(input.instanceId);
+    produce.read(input.frameInstances);
     produce.read(input.instances);
-    for (const dependency of input.executionTiles?.dependencies ?? []) {
-      produce.read(dependency);
-    }
-    const executionOutputs = input.executionTiles?.outputs.map((output) => produce.write(output));
     if (input.media !== undefined) {
       produce.read(input.media.parameters);
       produce.read(input.media.volumes);
@@ -756,7 +719,6 @@ export class VsmReceiverDemandPass {
     }
     produce.make_side_effect();
     return {
-      executionOutputs,
       demand: producedDemand,
       priority: producedPriority,
       samplingConstants,

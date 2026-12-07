@@ -30,8 +30,9 @@ export function giMortonCode30(x: number, y: number, z: number): number {
 }
 export const GI_CACHED_TRIANGLE_BYTES = 48;
 
-export const GI_BUILD_TRIANGLES_WGSL = /* wgsl */ `
-${giExactLeafWgsl(0, 0)}
+export function giBuildTrianglesWgsl(bankCount = 4): string {
+  return /* wgsl */ `
+${giExactLeafWgsl(0, 0, false, bankCount)}
 @group(0) @binding(5) var<storage, read_write> cachedTriangles: array<vec4f>;
 @group(0) @binding(6) var<uniform> buildRange: vec4u;
 @compute @workgroup_size(128)
@@ -45,14 +46,16 @@ fn gi_build_triangles(@builtin(workgroup_id) group: vec3u, @builtin(local_invoca
   let base = gi_leaf_word(at + 21u);
   let meshlet = geometry_v5_meshlet_header(base + ${OEGPACK_V4_GROUP_HEADER_BYTES}u + gi_leaf_word(at + 2u) * ${GEOMETRY_LAYOUT_V5.meshletHeaderBytes}u);
   let format = geometry_v5_format(GI_LEAF_FORMAT_ADDRESS);
-  let source = base + meshlet.triangle_byte_offset + lane * 3u;
+  let corners = gi_leaf_tri_indices(gi_leaf_bank, (base + meshlet.triangle_byte_offset) >> 2u, lane);
   let vertex = base + meshlet.vertex_byte_offset;
   let output = (gi_leaf_word(at + 19u) + lane) * 3u;
-  for (var corner = 0u; corner < 3u; corner++) {
-    cachedTriangles[output + corner] = vec4f(frame_vertex_position_v5(vertex, meshlet, format, geometry_v5_u8(source + corner)), 0.0);
-  }
+  cachedTriangles[output] = vec4f(frame_vertex_position_v5(vertex, meshlet, format, corners.x), 0.0);
+  cachedTriangles[output + 1u] = vec4f(frame_vertex_position_v5(vertex, meshlet, format, corners.y), 0.0);
+  cachedTriangles[output + 2u] = vec4f(frame_vertex_position_v5(vertex, meshlet, format, corners.z), 0.0);
 }
 `;
+}
+export const GI_BUILD_TRIANGLES_WGSL = giBuildTrianglesWgsl(4);
 
 export const giSceneRefitWgsl = (wide = false) => /* wgsl */ `
 const WIDE_REFIT: bool = ${wide};
@@ -463,11 +466,11 @@ struct GiSceneAttributes {
  * empty child `first == 0xffffffff`); a pending entry is a group index, or a leaf child's
  * node index with bit 31. Same Hit/Unknown contract as the binary walk.
  */
-export function giSceneQueryWgsl(cachedTriangles = false, wide = false): string {
+export function giSceneQueryWgsl(cachedTriangles = false, wide = false, bankCount = 4): string {
   return /* wgsl */ `
 ${GPU_INSTANCE_RECORD_WGSL}
 ${GEOMETRY_QUERY_INSTANCE_WGSL}
-${giExactLeafWgsl(0, 0, cachedTriangles)}
+${giExactLeafWgsl(0, 0, cachedTriangles, bankCount)}
 ${giAssetDistanceWgsl(0, 12)}
 ${GI_SCENE_RAY_WGSL}
 ${GI_HIT_FOOTPRINT_WGSL}
@@ -567,8 +570,7 @@ fn gi_query_attributes(directory: u32, row: u32, primitive: u32, barycentrics: v
   let meshlet = geometry_v5_meshlet_header(base + ${OEGPACK_V4_GROUP_HEADER_BYTES}u +
     gi_leaf_word(at + 2u) * ${GEOMETRY_LAYOUT_V5.meshletHeaderBytes}u);
   let format = geometry_v5_format(GI_LEAF_FORMAT_ADDRESS);
-  let index = base + meshlet.triangle_byte_offset + primitive * 3u;
-  let corners = vec3u(geometry_v5_u8(index), geometry_v5_u8(index + 1u), geometry_v5_u8(index + 2u));
+  let corners = gi_leaf_tri_indices(gi_leaf_bank, (base + meshlet.triangle_byte_offset) >> 2u, primitive);
   let vertex = base + meshlet.vertex_byte_offset;
   let point = frame_vertex_position_v5(vertex, meshlet, format, corners.x);
   let first = gi_leaf_affine(transform.objectToWorld, frame_vertex_position_v5(vertex, meshlet, format, corners.y) - point, 0.0);

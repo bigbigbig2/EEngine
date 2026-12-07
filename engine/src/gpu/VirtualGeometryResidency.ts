@@ -1,4 +1,5 @@
-import { RESIDENT_CLUSTER_WORDS } from "./ResidentClusterAbi.js";
+import { HOT_RASTER_CLUSTER_WORDS } from "./ResidentClusterAbi.js";
+import { geometryPageRepackedBoundBytes } from "../assets/geometry-product/ResidentClusterPage.js";
 import type { GeometryPageReadPurpose } from "../assets/geometry-product/GeometryProductV1.js";
 import type { GeometryMeshSdfSourceV1 } from "../assets/geometry-product/GeometryMeshSdfSourceV1.js";
 import { residentGroupDirectory } from "../assets/geometry-product/GeometryControlIndex.js";
@@ -103,6 +104,8 @@ export interface GeometryPageLocationV1 {
   readonly payloadBytes: number;
   readonly productGeneration: number;
   readonly flags: number;
+  readonly repackedGroupOffsets?: Uint32Array;
+  readonly repackedGroupBytes?: Uint32Array;
 }
 
 /** Immutable physical addresses for derived geometry consumers. The caller
@@ -648,7 +651,10 @@ export class VirtualGeometryResidency {
         ...this.#residencyProfile,
         initialBankBytes: Math.min(
           this.#residencyProfile.bankBytes,
-          Math.max(this.#residencyProfile.initialBankBytes, initialPageBankBytes(this.#descriptor, requested))
+          Math.max(
+            this.#residencyProfile.initialBankBytes,
+            initialPageBankBytes(this.#descriptor, requested, this.#residencyProfile.bankCount)
+          )
         )
       });
       if (this.#metadata !== undefined && !this.#removePoolListener)
@@ -673,7 +679,7 @@ export class VirtualGeometryResidency {
           }
         });
       const activation = await this.#bytePool.reserveActivation(
-        pages.map((pageId) => geometryPagePayloadBytes(this.#descriptor, pageId)),
+        pages.map((pageId) => geometryPageRepackedBoundBytes(this.#descriptor, pageId)),
         signal,
         (leases) => {
           for (let index = 0; index < pages.length; index++) {
@@ -1522,8 +1528,8 @@ export class VirtualGeometryResidency {
     const prepared = this.#prepareResidentPage(page);
     if (!prepared.draw) throw new Error("Geometry replacement requires prepared descriptors");
     return {
-      bytes: prepared.rawPayloadBytes,
-      descriptors: prepared.draw.rows.length / RESIDENT_CLUSTER_WORDS,
+      bytes: prepared.draw.repackedBytes.byteLength,
+      descriptors: prepared.draw.rasterRows.length / HOT_RASTER_CLUSTER_WORDS,
       topologyWords: this.device.features.has("primitive-index" as GPUFeatureName) ? 0 : prepared.draw.topology.length
     };
   }
@@ -1665,13 +1671,13 @@ export class VirtualGeometryResidency {
     }
     if (this.#activatingPages.has(page.pageId)) return false;
     const prepared = this.#prepareResidentPage(page);
-    const lease = this.#bytePool!.allocate(prepared.rawPayloadBytes);
+    if (!prepared.draw) {
+      throw new Error("Streaming page omitted descriptor preparation");
+    }
+    const uploadPayloadBytes = prepared.draw.repackedBytes.byteLength;
+    const lease = this.#bytePool!.allocate(uploadPayloadBytes);
     if (lease === undefined) {
       return false;
-    }
-    if (!prepared.draw) {
-      this.#bytePool!.release(lease);
-      throw new Error("Streaming page omitted descriptor preparation");
     }
     if (!this.#bytePool!.prepareClusters(lease, prepared.draw, this.#productTableSlot)) {
       this.#bytePool!.release(lease);
@@ -2290,17 +2296,21 @@ export class VirtualGeometryResidency {
     flags: number
   ): GeometryPageLocationV1 {
     const prepared = this.#prepareResidentPage(page);
+    if (!prepared.draw) {
+      throw new Error("Resident page descriptors were not prepared before upload admission");
+    }
+    const repackedBytes = prepared.draw.repackedBytes;
+    const uploadPayloadBytes = repackedBytes.byteLength;
     if (
       prepared.rawPayloadBytes !== geometryPagePayloadBytes(this.#descriptor, page.pageId) ||
-      prepared.rawPayloadBytes > lease.allocatedBytes
+      uploadPayloadBytes > lease.allocatedBytes
     ) {
-      throw new Error("Geometry prepared payload disagrees with its directory allocation");
+      throw new Error(
+        `Geometry prepared payload disagrees with its directory allocation (page=${page.pageId}, raw=${prepared.rawPayloadBytes}, dir=${geometryPagePayloadBytes(this.#descriptor, page.pageId)}, repacked=${uploadPayloadBytes}, lease=${lease.allocatedBytes})`
+      );
     }
     if (this.#bytePool!.frozen) {
       throw new Error("Geometry upload cannot write through an unsubmitted bank growth");
-    }
-    if (!prepared.draw) {
-      throw new Error("Resident page descriptors were not prepared before upload admission");
     }
     const clusters = this.#bytePool!.prepareClusters(lease, prepared.draw, this.#productTableSlot);
     if (!clusters) {
@@ -2313,24 +2323,26 @@ export class VirtualGeometryResidency {
       this.device.queue.writeBuffer(
         this.#bytePool!.banks[lease.bankIndex]!,
         lease.byteOffset,
-        new Uint8Array(page.bytes, 0, prepared.rawPayloadBytes)
+        new Uint8Array(repackedBytes)
       );
     } catch (error) {
       this.#releaseQueryPage(page.pageId);
       throw error;
     }
     this.#pageLeases.set(page.pageId, lease);
-    this.#pagePayloadBytes.set(page.pageId, prepared.rawPayloadBytes);
-    this.#uploadedBytes += prepared.rawPayloadBytes;
+    this.#pagePayloadBytes.set(page.pageId, uploadPayloadBytes);
+    this.#uploadedBytes += uploadPayloadBytes;
     return Object.freeze({
       bankIndex: lease.bankIndex,
       byteOffset: lease.byteOffset,
-      payloadBytes: prepared.rawPayloadBytes,
+      payloadBytes: uploadPayloadBytes,
       productGeneration: this.#productGeneration,
       flags,
       descriptorFirst: clusters.first,
       descriptorCount: clusters.count,
-      descriptorGeneration: clusters.generation
+      descriptorGeneration: clusters.generation,
+      repackedGroupOffsets: prepared.draw.repackedGroupOffsets,
+      repackedGroupBytes: prepared.draw.repackedGroupBytes
     });
   }
   #history(pageId: number): PageEvictionHistory {
@@ -2646,13 +2658,17 @@ function buildMetadataHeap(
   return bytes;
 }
 
-function initialPageBankBytes(descriptor: GeometryProductDescriptorV1, pages: readonly number[]): number {
+function initialPageBankBytes(
+  descriptor: GeometryProductDescriptorV1,
+  pages: readonly number[],
+  bankCount = 4
+): number {
   let bytes = 0;
   let largest = 16;
   for (const page of pages) {
-    const payload = Math.ceil(geometryPagePayloadBytes(descriptor, page) / 16) * 16;
+    const payload = Math.ceil(geometryPageRepackedBoundBytes(descriptor, page) / 16) * 16;
     bytes += payload;
     largest = Math.max(largest, payload);
   }
-  return Math.max(largest, Math.ceil((bytes * 1.25) / 64) * 16);
+  return Math.max(largest, Math.ceil((bytes * 1.25) / (16 * Math.max(1, bankCount))) * 16);
 }

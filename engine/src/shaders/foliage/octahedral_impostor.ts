@@ -1312,7 +1312,7 @@ ${
   useTemporal
     ? `@group(2) @binding(5) var out_seed: texture_storage_2d<rg32uint, write>;
 @group(2) @binding(6) var out_response: texture_storage_2d<rgba8unorm, write>;
-@group(2) @binding(7) var out_identity: texture_storage_2d<rgba32uint, write>;`
+@group(2) @binding(7) var out_identity: texture_storage_2d<r32uint, write>;`
     : ""
 }
 @group(2) @binding(8) var impostor_canopy_vis: texture_2d_array<f32>;
@@ -1680,7 +1680,7 @@ fn cs_impostor_shade(@builtin(global_invocation_id) id: vec3u) {
     let packed_seed = pack_temporal_seed(select(vec2f(0.0), pm.motion, pm.valid), pm.expected_depth);
     textureStore(out_seed, pixel_i, vec4u(packed_seed, 0u, 0u));
     textureStore(out_response, pixel_i, vec4f(0.0, select(0.0, 1.0, pm.valid), 1.0, select(16.0 / 255.0, 0.0, pm.valid)));
-    textureStore(out_identity, pixel_i, vec4u(${IMPOSTOR_IDENTITY_SENTINEL}u, 0u, 0u, 1u));
+    textureStore(out_identity, pixel_i, vec4u(${IMPOSTOR_IDENTITY_SENTINEL}u, 0u, 0u, 0u));
   }`
       : ""
   }

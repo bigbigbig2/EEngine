@@ -8,9 +8,9 @@ import { GEOMETRY_SOURCE_DECODE_V5_WGSL } from "../geometry_source_decode_v5.js"
 import { residentGeometryBanks } from "../resident_geometry.js";
 import { GI_WATERTIGHT_WGSL } from "./gi_watertight.js";
 
-export function giExactLeafWgsl(group: number, firstBinding: number, cachedTriangles = false): string {
+export function giExactLeafWgsl(group: number, firstBinding: number, cachedTriangles = false, bankCount = 4): string {
   return /* wgsl */ `
-${residentGeometryBanks(group, firstBinding, 4)}
+${residentGeometryBanks(group, firstBinding, bankCount)}
 @group(${group}) @binding(${firstBinding + 4}) var<storage, read> gi_leaf_directory: array<u32>;
 ${cachedTriangles ? `@group(${group}) @binding(17) var<storage, read> gi_triangle_cache: array<vec4f>;
 var<private> gi_use_triangle_cache: bool;` : ""}
@@ -54,40 +54,32 @@ fn gi_leaf_bank_u32(bank: u32, byte: u32) -> u32 {
   return (v0 >> s) | (v1 << (32u - s));
 }
 
-fn gi_leaf_tri_indices(bank: u32, byte: u32) -> vec3u {
-  let w = byte >> 2u;
-  let rem = byte & 3u;
-  let v0 = resident_bank_word(bank, w);
-  if rem == 0u {
-    return vec3u(v0 & 0xffu, (v0 >> 8u) & 0xffu, (v0 >> 16u) & 0xffu);
-  }
-  if rem == 1u {
-    return vec3u((v0 >> 8u) & 0xffu, (v0 >> 16u) & 0xffu, v0 >> 24u);
-  }
-  let v1 = resident_bank_word(bank, w + 1u);
-  if rem == 2u {
-    return vec3u((v0 >> 16u) & 0xffu, v0 >> 24u, v1 & 0xffu);
-  }
-  return vec3u(v0 >> 24u, v1 & 0xffu, (v1 >> 8u) & 0xffu);
+fn gi_leaf_tri_indices(bank: u32, triBaseWord: u32, primitive: u32) -> vec3u {
+  let w = resident_bank_word(bank, triBaseWord + primitive);
+  return vec3u(w & 0xffu, (w >> 8u) & 0xffu, (w >> 16u) & 0xffu);
 }
 
 fn gi_leaf_position_v5(
   bank: u32,
-  xyBase: u32,
-  zBase: u32,
+  posBaseWord: u32,
   isWide: bool,
-  highBase: u32,
   posOrigin: vec3i,
   posScale: f32,
   vertex: u32,
 ) -> vec3f {
-  let xy = gi_leaf_bank_u32(bank, xyBase + vertex * 4u);
-  var offset = vec3u(xy & 0xffffu, xy >> 16u, gi_leaf_bank_u16(bank, zBase + vertex * 2u));
-  if isWide {
-    let high = highBase + vertex * ${GEOMETRY_LAYOUT_V5.vertex.positionHighWidth}u;
-    let hiXY = gi_leaf_bank_u32(bank, high);
-    let hiZ = gi_leaf_bank_u16(bank, high + 4u);
-    offset |= vec3u(hiXY & 0xffffu, hiXY >> 16u, hiZ) << vec3u(16u);
+  var offset: vec3u;
+  if (!isWide) {
+    let at = posBaseWord + vertex * 2u;
+    let xy = resident_bank_word(bank, at);
+    let z = resident_bank_word(bank, at + 1u);
+    offset = vec3u(xy & 0xffffu, xy >> 16u, z & 0xffffu);
+  } else {
+    let at = posBaseWord + vertex * 3u;
+    offset = vec3u(
+      resident_bank_word(bank, at),
+      resident_bank_word(bank, at + 1u),
+      resident_bank_word(bank, at + 2u)
+    );
   }
   return vec3f(posOrigin + bitcast<vec3i>(offset)) * posScale;
 }
@@ -247,12 +239,10 @@ fn gi_exact_leaf_excluding(row: u32, asset: u32, generation: u32, origin: vec3f,
     return result;
   }
   let leafBank = gi_leaf_bank;
-  let triBase = base + meshlet.triangle_byte_offset;
+  let triBaseWord = (base + meshlet.triangle_byte_offset) >> 2u;
   let vertexByte = base + meshlet.vertex_byte_offset;
-  let xyBase = vertexByte + ${GEOMETRY_LAYOUT_V5.vertex.positionXyOffset}u * meshlet.vertex_count;
-  let zBase = vertexByte + format.position_z_offset * meshlet.vertex_count;
+  let posBaseWord = vertexByte >> 2u;
   let isWide = (meshlet.flags & ${GEOMETRY_LAYOUT_V5.meshletFlags.widePosition}u) != 0u;
-  let highBase = vertexByte + geometry_v5_high_offset(meshlet.vertex_count, format);
   let posScale = exp2(f32(format.position_step_log2));
   var closest = interval.y;
   var sourcePrimitive = 0xffffffffu;
@@ -271,10 +261,10 @@ fn gi_exact_leaf_excluding(row: u32, asset: u32, generation: u32, origin: vec3f,
       second = gi_triangle_cache[address + 1u].xyz;
       third = gi_triangle_cache[address + 2u].xyz;
     } else` : ""} {
-      let indices = gi_leaf_tri_indices(leafBank, triBase + candidate * 3u);
-      first = gi_leaf_position_v5(leafBank, xyBase, zBase, isWide, highBase, meshlet.position_origin, posScale, indices.x);
-      second = gi_leaf_position_v5(leafBank, xyBase, zBase, isWide, highBase, meshlet.position_origin, posScale, indices.y);
-      third = gi_leaf_position_v5(leafBank, xyBase, zBase, isWide, highBase, meshlet.position_origin, posScale, indices.z);
+      let indices = gi_leaf_tri_indices(leafBank, triBaseWord, candidate);
+      first = gi_leaf_position_v5(leafBank, posBaseWord, isWide, meshlet.position_origin, posScale, indices.x);
+      second = gi_leaf_position_v5(leafBank, posBaseWord, isWide, meshlet.position_origin, posScale, indices.y);
+      third = gi_leaf_position_v5(leafBank, posBaseWord, isWide, meshlet.position_origin, posScale, indices.z);
     }
     let hit = gi_watertight_intersect(first, second, third, setup, interval.x, closest);
     result.tests++;
@@ -304,7 +294,7 @@ fn gi_exact_leaf_excluding(row: u32, asset: u32, generation: u32, origin: vec3f,
     result.status = GI_LEAF_HIT;
     return result;
   }
-  corners = gi_leaf_tri_indices(leafBank, triBase + primitive * 3u);
+  corners = gi_leaf_tri_indices(leafBank, triBaseWord, primitive);
   let uv0 = frame_vertex_uv_v5(vertexByte, meshlet, format, corners.x, 0u);
   let uv1 = frame_vertex_uv_v5(vertexByte, meshlet, format, corners.y, 0u);
   let uv2 = frame_vertex_uv_v5(vertexByte, meshlet, format, corners.z, 0u);

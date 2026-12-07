@@ -3,22 +3,24 @@ import { GPU_FRAME_INSTANCE_WGSL } from "../../gpu/GpuFrameInstanceAbi.js";
 import { GPU_VISIBILITY_KEY_WGSL } from "../../gpu/GpuVisibilityKeyAbi.js";
 import { WIND_FIELD_FLAG_FIRST_ACTIVE } from "../foliage/foliage_wind.js";
 import { WINNER_INTERPOLATION_WGSL } from "../winner_interpolation.js";
-import { RESIDENT_SURFACE_READER_WGSL } from "../resident_surface_reader.js";
+import { residentSurfaceReaderWgsl } from "../resident_surface_reader.js";
 
 export const NATIVE_SURFACE_SETUP_BYTES = 128;
 
 export function nativeSurfaceSetupWgsl(options?: {
   readonly wind?: boolean;
   readonly viewProjectionExpr?: string;
+  readonly bankCount?: number;
 }): string {
   const wind = options?.wind === true;
   const vpExpr = options?.viewProjectionExpr ?? "settings.view_projection";
+  const bankCount = options?.bankCount ?? 4;
   return /* wgsl */ `
 ${GPU_INSTANCE_RECORD_WGSL}
 ${GPU_FRAME_INSTANCE_WGSL}
 ${GPU_VISIBILITY_KEY_WGSL}
 ${WINNER_INTERPOLATION_WGSL}
-${RESIDENT_SURFACE_READER_WGSL}
+${residentSurfaceReaderWgsl(bankCount)}
 struct NativePositionCorners {
   p0: vec4f,
   p1: vec4f,
@@ -40,58 +42,35 @@ fn native_geometry_setup_slot(decoded: EEngineVisibilityKeyResolveResult,
   if (any(vertices >= vec3u(count.x))) { return result; }
   result.vertices = vertices;
   let slot = decoded.instance_slot;
-  let flags = frame_instances[slot].source.flags;
+  let inst = frame_instances[slot];
+  let flags = inst.flags;
   result.flags = flags;
-  let a0 = frame_instances[slot].source.current_affine_0;
-  let a1 = frame_instances[slot].source.current_affine_1;
-  let a2 = frame_instances[slot].source.current_affine_2;
-  let transform = mat4x4f(
-    vec4f(a0.xyz, 0.0),
-    vec4f(a1.xyz, 0.0),
-    vec4f(a2.xyz, 0.0),
-    vec4f(a0.w, a1.w, a2.w, 1.0)
-  );
-  resident_v5_bank = surface_cluster.bank;
-  let v5_m = resident_v5_meshlet(surface_cluster);
-  let v5_f = resident_v5_format(surface_cluster);
-  let v5_scale = exp2(f32(v5_f.position_step_log2));
-  let position0 = frame_vertex_position_v5_scaled(surface_cluster.vertex_byte, v5_m, v5_f, v5_scale, vertices.x);
-  let position1 = frame_vertex_position_v5_scaled(surface_cluster.vertex_byte, v5_m, v5_f, v5_scale, vertices.y);
-  let position2 = frame_vertex_position_v5_scaled(surface_cluster.vertex_byte, v5_m, v5_f, v5_scale, vertices.z);
-  var w0 = (transform * vec4f(position0, 1.0)).xyz;
-  var w1 = (transform * vec4f(position1, 1.0)).xyz;
-  var w2 = (transform * vec4f(position2, 1.0)).xyz;
+  let position0 = resident_position(surface_cluster, vertices.x);
+  let position1 = resident_position(surface_cluster, vertices.y);
+  let position2 = resident_position(surface_cluster, vertices.z);
+  var w0 = hot_instance_world_position(inst, position0);
+  var w1 = hot_instance_world_position(inst, position1);
+  var w2 = hot_instance_world_position(inst, position2);
   ${
     wind
       ? `if ((flags & ${GPU_INSTANCE_FLAGS.WindAnimated}u) != 0u && foliage_wind_is_active()) {
-    let has_vc = (v5_f.mask & 32u) != 0u;
-    let wind_bits = bitcast<u32>(frame_instances[slot].source.bounds_max.w);
-    let pivot = transform[3].xyz;
-    let bmin = frame_instances[slot].source.bounds_min.xyz;
-    let bmax = frame_instances[slot].source.bounds_max.xyz;
-    w0 += foliage_wind_displace(position0, frame_vertex_normal_v5(surface_cluster.vertex_byte, v5_m, v5_f, vertices.x), w0, pivot, bmin, bmax, has_vc, select(vec4f(1.0), frame_vertex_color_v5(surface_cluster.vertex_byte, v5_m, v5_f, vertices.x), has_vc), wind_bits, false);
-    w1 += foliage_wind_displace(position1, frame_vertex_normal_v5(surface_cluster.vertex_byte, v5_m, v5_f, vertices.y), w1, pivot, bmin, bmax, has_vc, select(vec4f(1.0), frame_vertex_color_v5(surface_cluster.vertex_byte, v5_m, v5_f, vertices.y), has_vc), wind_bits, false);
-    w2 += foliage_wind_displace(position2, frame_vertex_normal_v5(surface_cluster.vertex_byte, v5_m, v5_f, vertices.z), w2, pivot, bmin, bmax, has_vc, select(vec4f(1.0), frame_vertex_color_v5(surface_cluster.vertex_byte, v5_m, v5_f, vertices.z), has_vc), wind_bits, false);
-    result.position.p0 = vec4f(w0, 1.0);
-    result.position.p1 = vec4f(w1, 1.0);
-    result.position.p2 = vec4f(w2, 1.0);
-    result.coefficients = winner_build_coefficients(${vpExpr} * result.position.p0,
-      ${vpExpr} * result.position.p1, ${vpExpr} * result.position.p2);
-  } else {
-    result.position.p0 = vec4f(w0, 1.0);
-    result.position.p1 = vec4f(w1, 1.0);
-    result.position.p2 = vec4f(w2, 1.0);
-    let obj_to_clip = frame_instances[slot].object_to_clip;
-    result.coefficients = winner_build_coefficients(obj_to_clip * vec4f(position0, 1.0),
-      obj_to_clip * vec4f(position1, 1.0), obj_to_clip * vec4f(position2, 1.0));
+    let cold_inst = source_instances[slot];
+    let has_vc = resident_has_vertex_color(surface_cluster);
+    let wind_bits = eengine_instance_wind_params_bits(cold_inst);
+    let pivot = vec3f(inst.affine_0.w, inst.affine_1.w, inst.affine_2.w);
+    let bmin = cold_inst.bounds_min.xyz;
+    let bmax = cold_inst.bounds_max.xyz;
+    w0 += foliage_wind_displace(position0, resident_normal(surface_cluster, vertices.x), w0, pivot, bmin, bmax, has_vc, select(vec4f(1.0), resident_color(surface_cluster, vertices.x), has_vc), wind_bits, false);
+    w1 += foliage_wind_displace(position1, resident_normal(surface_cluster, vertices.y), w1, pivot, bmin, bmax, has_vc, select(vec4f(1.0), resident_color(surface_cluster, vertices.y), has_vc), wind_bits, false);
+    w2 += foliage_wind_displace(position2, resident_normal(surface_cluster, vertices.z), w2, pivot, bmin, bmax, has_vc, select(vec4f(1.0), resident_color(surface_cluster, vertices.z), has_vc), wind_bits, false);
   }`
-      : `result.position.p0 = vec4f(w0, 1.0);
+      : ""
+  }
+  result.position.p0 = vec4f(w0, 1.0);
   result.position.p1 = vec4f(w1, 1.0);
   result.position.p2 = vec4f(w2, 1.0);
-  let obj_to_clip = frame_instances[slot].object_to_clip;
-  result.coefficients = winner_build_coefficients(obj_to_clip * vec4f(position0, 1.0),
-    obj_to_clip * vec4f(position1, 1.0), obj_to_clip * vec4f(position2, 1.0));`
-  }
+  result.coefficients = winner_build_coefficients(${vpExpr} * result.position.p0,
+    ${vpExpr} * result.position.p1, ${vpExpr} * result.position.p2);
   let raw = cross(result.position.p1.xyz - result.position.p0.xyz, result.position.p2.xyz - result.position.p0.xyz);
   let length2 = dot(raw, raw);
   var normal = vec3f(0.0, 0.0, 1.0);
@@ -107,43 +86,33 @@ fn native_geometry_setup(decoded: EEngineVisibilityKeyResolveResult,
   let vertices = surface_source_triangle(decoded.local_primitive);
   if (any(vertices >= vec3u(count.x))) { return result; }
   result.vertices = vertices;
-  result.flags = instance.source.flags;
-  let transform = eengine_instance_current_object_to_world(instance.source);
+  result.flags = instance.flags;
   let position0 = surface_source_vertex_position(vertices.x);
   let position1 = surface_source_vertex_position(vertices.y);
   let position2 = surface_source_vertex_position(vertices.z);
-  var w0 = (transform * vec4f(position0, 1.0)).xyz;
-  var w1 = (transform * vec4f(position1, 1.0)).xyz;
-  var w2 = (transform * vec4f(position2, 1.0)).xyz;
+  var w0 = hot_instance_world_position(instance, position0);
+  var w1 = hot_instance_world_position(instance, position1);
+  var w2 = hot_instance_world_position(instance, position2);
   ${
     wind
-      ? `if ((instance.source.flags & ${GPU_INSTANCE_FLAGS.WindAnimated}u) != 0u && foliage_wind_is_active()) {
+      ? `if ((instance.flags & ${GPU_INSTANCE_FLAGS.WindAnimated}u) != 0u && foliage_wind_is_active()) {
+    let cold_inst = source_instances[decoded.instance_slot];
     let has_vc = surface_source_has_vertex_color();
-    let wind_bits = eengine_instance_wind_params_bits(instance.source);
-    let pivot = transform[3].xyz;
-    let bmin = instance.source.bounds_min.xyz;
-    let bmax = instance.source.bounds_max.xyz;
+    let wind_bits = eengine_instance_wind_params_bits(cold_inst);
+    let pivot = vec3f(instance.affine_0.w, instance.affine_1.w, instance.affine_2.w);
+    let bmin = cold_inst.bounds_min.xyz;
+    let bmax = cold_inst.bounds_max.xyz;
     w0 += foliage_wind_displace(position0, surface_source_vertex_normal(vertices.x).xyz, w0, pivot, bmin, bmax, has_vc, select(vec4f(1.0), surface_source_vertex_color(vertices.x), has_vc), wind_bits, false);
     w1 += foliage_wind_displace(position1, surface_source_vertex_normal(vertices.y).xyz, w1, pivot, bmin, bmax, has_vc, select(vec4f(1.0), surface_source_vertex_color(vertices.y), has_vc), wind_bits, false);
     w2 += foliage_wind_displace(position2, surface_source_vertex_normal(vertices.z).xyz, w2, pivot, bmin, bmax, has_vc, select(vec4f(1.0), surface_source_vertex_color(vertices.z), has_vc), wind_bits, false);
-    result.position.p0 = vec4f(w0, 1.0);
-    result.position.p1 = vec4f(w1, 1.0);
-    result.position.p2 = vec4f(w2, 1.0);
-    result.coefficients = winner_build_coefficients(${vpExpr} * result.position.p0,
-      ${vpExpr} * result.position.p1, ${vpExpr} * result.position.p2);
-  } else {
-    result.position.p0 = vec4f(w0, 1.0);
-    result.position.p1 = vec4f(w1, 1.0);
-    result.position.p2 = vec4f(w2, 1.0);
-    result.coefficients = winner_build_coefficients(instance.object_to_clip * vec4f(position0, 1.0),
-      instance.object_to_clip * vec4f(position1, 1.0), instance.object_to_clip * vec4f(position2, 1.0));
   }`
-      : `result.position.p0 = vec4f(w0, 1.0);
+      : ""
+  }
+  result.position.p0 = vec4f(w0, 1.0);
   result.position.p1 = vec4f(w1, 1.0);
   result.position.p2 = vec4f(w2, 1.0);
-  result.coefficients = winner_build_coefficients(instance.object_to_clip * vec4f(position0, 1.0),
-    instance.object_to_clip * vec4f(position1, 1.0), instance.object_to_clip * vec4f(position2, 1.0));`
-  }
+  result.coefficients = winner_build_coefficients(${vpExpr} * result.position.p0,
+    ${vpExpr} * result.position.p1, ${vpExpr} * result.position.p2);
   let raw = cross(result.position.p1.xyz - result.position.p0.xyz, result.position.p2.xyz - result.position.p0.xyz);
   let length2 = dot(raw, raw);
   var normal = vec3f(0.0, 0.0, 1.0);
@@ -217,9 +186,7 @@ export function nativeSurfaceAttributeWgsl(
   const needTangent = needs(allKinds, [6, 12]);
   const buildAttributeBody = (instanceRef: string): string => {
     const body: string[] = [];
-    body.push(`  resident_v5_bank = surface_cluster.bank;
-  let v5_m = resident_v5_meshlet(surface_cluster);
-  let v5_f = resident_v5_format(surface_cluster);`);
+    body.push(`  let attr_mask = hot_raster_attr_mask(surface_cluster);`);
     for (const point of points) {
       body.push(`  let weights_${point.name} = ${point.weights};`);
       if (needs(point.kinds, [5, 6, 7, 8, 10, 11, 12, 13, 14])) {
@@ -233,11 +200,10 @@ export function nativeSurfaceAttributeWgsl(
         body.push(`  var ${point.name}_normal = vec4f(0.0);`);
       }
       body.push(`  {
-    let n_sign = sign(${instanceRef}.normal_x.w);
-    let normals = mat3x3f(${instanceRef}.normal_x.xyz, ${instanceRef}.normal_y, ${instanceRef}.normal_z.xyz) * n_sign;
-    let obj_n0 = frame_vertex_normal_v5(surface_cluster.vertex_byte, v5_m, v5_f, setup.vertices.x);
-    let obj_n1 = frame_vertex_normal_v5(surface_cluster.vertex_byte, v5_m, v5_f, setup.vertices.y);
-    let obj_n2 = frame_vertex_normal_v5(surface_cluster.vertex_byte, v5_m, v5_f, setup.vertices.z);`);
+    let normals = hot_instance_normal_matrix(${instanceRef});
+    let obj_n0 = resident_normal(surface_cluster, setup.vertices.x);
+    let obj_n1 = resident_normal(surface_cluster, setup.vertices.y);
+    let obj_n2 = resident_normal(surface_cluster, setup.vertices.z);`);
       if (normalPoints.length === 1) {
         // The Forge / WickedEngine: interpolate in object space first, then apply the 3x3 normal matrix ONCE (1 mat3 mul vs 3).
         const only = normalPoints[0]!;
@@ -285,9 +251,9 @@ export function nativeSurfaceAttributeWgsl(
       const tangentPoints = points.filter((point) => needs(point.kinds, [6, 12]));
       body.push("  {");
       if (hasUv0) {
-        body.push(`    let uv0_set0 = frame_vertex_uv_v5(surface_cluster.vertex_byte, v5_m, v5_f, setup.vertices.x, 0u);
-    let uv1_set0 = frame_vertex_uv_v5(surface_cluster.vertex_byte, v5_m, v5_f, setup.vertices.y, 0u);
-    let uv2_set0 = frame_vertex_uv_v5(surface_cluster.vertex_byte, v5_m, v5_f, setup.vertices.z, 0u);
+        body.push(`    let uv0_set0 = resident_uv(surface_cluster, setup.vertices.x, 0u);
+    let uv1_set0 = resident_uv(surface_cluster, setup.vertices.y, 0u);
+    let uv2_set0 = resident_uv(surface_cluster, setup.vertices.z, 0u);
     {
       let uv_c = uv0_set0 * weights_center.x + uv1_set0 * weights_center.y + uv2_set0 * weights_center.z;`);
         if (centerKinds.has(1)) {
@@ -306,16 +272,13 @@ export function nativeSurfaceAttributeWgsl(
       for (const point of tangentPoints) {
         body.push(`    var raw_tangent_${point.name} = vec4f(0.0, 0.0, 0.0, 1.0);`);
       }
-      body.push(`    let has_authored_tangent = (v5_f.mask & 4u) != 0u;
+      body.push(`    let has_authored_tangent = (attr_mask & 4u) != 0u;
     if (has_authored_tangent) {
-      let n_sign = sign(${instanceRef}.normal_x.w);
-      let a0 = ${instanceRef}.source.current_affine_0;
-      let a1 = ${instanceRef}.source.current_affine_1;
-      let a2 = ${instanceRef}.source.current_affine_2;
-      let transform = mat3x3f(a0.xyz, a1.xyz, a2.xyz);
-      let authored0 = frame_vertex_tangent_v5(surface_cluster.vertex_byte, v5_m, v5_f, setup.vertices.x);
-      let authored1 = frame_vertex_tangent_v5(surface_cluster.vertex_byte, v5_m, v5_f, setup.vertices.y);
-      let authored2 = frame_vertex_tangent_v5(surface_cluster.vertex_byte, v5_m, v5_f, setup.vertices.z);`);
+      let n_sign = hot_instance_det_sign(${instanceRef}.flags);
+      let transform = mat3x3f(${instanceRef}.affine_0.xyz, ${instanceRef}.affine_1.xyz, ${instanceRef}.affine_2.xyz);
+      let authored0 = resident_tangent(surface_cluster, setup.vertices.x);
+      let authored1 = resident_tangent(surface_cluster, setup.vertices.y);
+      let authored2 = resident_tangent(surface_cluster, setup.vertices.z);`);
       if (tangentPoints.length > 1) {
         body.push(`      let tangent0 = vec4f(transform * authored0.xyz, authored0.w * n_sign);
       let tangent1 = vec4f(transform * authored1.xyz, authored1.w * n_sign);
@@ -334,17 +297,17 @@ export function nativeSurfaceAttributeWgsl(
       var imp_uv0 = uv0_set0;
       var imp_uv1 = uv1_set0;
       var imp_uv2 = uv2_set0;
-      if ((v5_f.mask & 8u) == 0u) {
-        imp_uv0 = frame_vertex_uv_v5(surface_cluster.vertex_byte, v5_m, v5_f, setup.vertices.x, 1u);
-        imp_uv1 = frame_vertex_uv_v5(surface_cluster.vertex_byte, v5_m, v5_f, setup.vertices.y, 1u);
-        imp_uv2 = frame_vertex_uv_v5(surface_cluster.vertex_byte, v5_m, v5_f, setup.vertices.z, 1u);
+      if ((attr_mask & 8u) == 0u) {
+        imp_uv0 = resident_uv(surface_cluster, setup.vertices.x, 1u);
+        imp_uv1 = resident_uv(surface_cluster, setup.vertices.y, 1u);
+        imp_uv2 = resident_uv(surface_cluster, setup.vertices.z, 1u);
       }`);
       } else {
         body.push(`    } else {
-      let imp_uv_set = select(1u, 0u, (v5_f.mask & 8u) != 0u);
-      let imp_uv0 = frame_vertex_uv_v5(surface_cluster.vertex_byte, v5_m, v5_f, setup.vertices.x, imp_uv_set);
-      let imp_uv1 = frame_vertex_uv_v5(surface_cluster.vertex_byte, v5_m, v5_f, setup.vertices.y, imp_uv_set);
-      let imp_uv2 = frame_vertex_uv_v5(surface_cluster.vertex_byte, v5_m, v5_f, setup.vertices.z, imp_uv_set);`);
+      let imp_uv_set = select(1u, 0u, (attr_mask & 8u) != 0u);
+      let imp_uv0 = resident_uv(surface_cluster, setup.vertices.x, imp_uv_set);
+      let imp_uv1 = resident_uv(surface_cluster, setup.vertices.y, imp_uv_set);
+      let imp_uv2 = resident_uv(surface_cluster, setup.vertices.z, imp_uv_set);`);
       }
       body.push(`      let imp_duv1 = imp_uv1 - imp_uv0;
       let imp_duv2 = imp_uv2 - imp_uv0;
@@ -389,9 +352,9 @@ export function nativeSurfaceAttributeWgsl(
       }
       if (kind === 4) {
         body.push(`  {
-    let attribute0 = frame_vertex_color_v5(surface_cluster.vertex_byte, v5_m, v5_f, setup.vertices.x);
-    let attribute1 = frame_vertex_color_v5(surface_cluster.vertex_byte, v5_m, v5_f, setup.vertices.y);
-    let attribute2 = frame_vertex_color_v5(surface_cluster.vertex_byte, v5_m, v5_f, setup.vertices.z);`);
+    let attribute0 = resident_color(surface_cluster, setup.vertices.x);
+    let attribute1 = resident_color(surface_cluster, setup.vertices.y);
+    let attribute2 = resident_color(surface_cluster, setup.vertices.z);`);
         for (const point of points) {
           if (point.kinds.has(kind)) {
             body.push(`    result.${point.name}.input_${kind} = ${weighted(point, "attribute")};`);
@@ -402,9 +365,9 @@ export function nativeSurfaceAttributeWgsl(
         // Interpolate UV sets as vec2f (halves FMAs and VGPRs vs vec4f), computing x/y analytically from center + dBary.
         const uvSet = kind - 1;
         body.push(`  {
-    let uv0 = frame_vertex_uv_v5(surface_cluster.vertex_byte, v5_m, v5_f, setup.vertices.x, ${uvSet}u);
-    let uv1 = frame_vertex_uv_v5(surface_cluster.vertex_byte, v5_m, v5_f, setup.vertices.y, ${uvSet}u);
-    let uv2 = frame_vertex_uv_v5(surface_cluster.vertex_byte, v5_m, v5_f, setup.vertices.z, ${uvSet}u);
+    let uv0 = resident_uv(surface_cluster, setup.vertices.x, ${uvSet}u);
+    let uv1 = resident_uv(surface_cluster, setup.vertices.y, ${uvSet}u);
+    let uv2 = resident_uv(surface_cluster, setup.vertices.z, ${uvSet}u);
     let uv_c = uv0 * weights_center.x + uv1 * weights_center.y + uv2 * weights_center.z;`);
         if (centerKinds.has(kind)) {
           body.push(`    result.center.input_${kind} = vec4f(uv_c, 0.0, 0.0);`);

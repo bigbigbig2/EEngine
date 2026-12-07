@@ -32,6 +32,8 @@ export interface RendererDiagnosticExperiment {
   readonly nativeSurfaceBinTiming?: boolean;
   /** NativeSurface VT cost probe (timing only, altered image); see nativeSurfaceVtProbeWgsl. */
   readonly nativeVtProbe?: NativeSurfaceVtProbe;
+  /** Disable Scheme 2B HW Large-Tri MRT (routes all opaque clusters through Compute VisBuffer; parity oracle only). */
+  readonly disableScheme2B?: boolean;
 }
 
 /** Immutable Renderer capability and execution configuration. */
@@ -211,13 +213,12 @@ export function validateRendererConfig(config: RendererConfig): void {
 
 const DESKTOP_AUTO_LIMIT_THRESHOLD_BYTES = 512 * 1024 * 1024;
 const DESKTOP_AUTO_GEOMETRY_CAPACITY_BYTES = 384 * 1024 * 1024;
-const DESKTOP_AUTO_GEOMETRY_BANK_BYTES = 96 * 1024 * 1024;
 
 /**
- * R2 residency wiring: honors explicit `geometryProducts.residency.configuredCapacityBytes`,
+ * R2 / Wave 2 residency wiring: honors explicit `geometryProducts.residency.configuredCapacityBytes`,
  * bridges legacy `geometryResidency.maxResidentBytes`, and promotes unconfigured desktop
  * devices (negotiated limit >= 512 MiB) from the 128 MiB portable ceiling to a lazy-growing
- * 384 MiB (4x 96 MiB bank) ceiling without guessing physical VRAM.
+ * 384 MiB unified single-bank `geometry_pool` ceiling without guessing physical VRAM.
  */
 export function resolveRendererGeometryProductsConfig(
   limits: Readonly<{ maxBufferSize: number; maxStorageBufferBindingSize: number }>,
@@ -245,10 +246,7 @@ export function resolveRendererGeometryProductsConfig(
       ...products,
       residency: Object.freeze({
         ...residency,
-        configuredCapacityBytes: DESKTOP_AUTO_GEOMETRY_CAPACITY_BYTES,
-        ...(residency?.configuredBankBytes === undefined
-          ? { configuredBankBytes: DESKTOP_AUTO_GEOMETRY_BANK_BYTES }
-          : {})
+        configuredCapacityBytes: DESKTOP_AUTO_GEOMETRY_CAPACITY_BYTES
       })
     });
   }

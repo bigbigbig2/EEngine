@@ -1,16 +1,16 @@
 import assert from "node:assert/strict";
 import { VIRTUAL_TEXTURE_SAMPLE_WGSL, VIRTUAL_TEXTURE_FEEDBACK_WGSL } from "../../.test-dist/shaders/virtual_texture.js";
 import { GPUCommandContext } from "../../.test-dist/framegraph/GPUCommandContext.js";
-import { VT_MAX_MIP_LEVELS, VT_MIP_WORDS } from "../../.test-dist/gpu/VirtualTextureAbi.js";
+import { VT_COMPACT_WORDS } from "../../.test-dist/gpu/VirtualTextureAbi.js";
 
 export async function checkVirtualImageDemand(graphics, owner, route) {
   const device = graphics.device;
-  const uvOffset = VT_MAX_MIP_LEVELS * VT_MIP_WORDS;
+  const uvOffset = VT_COMPACT_WORDS;
   const values = new Float32Array(uvOffset + 2);
-  for (let level = 0; level < VT_MAX_MIP_LEVELS; level++) {
-    const mip = route.mips[Math.min(level, route.mips.length - 1)];
-    values.set([mip.width, mip.height, mip.base, mip.origin[0] + mip.origin[1] * 256], level * VT_MIP_WORDS);
-  }
+  const mip0 = route.mips[0];
+  const sqPot = mip0.width === mip0.height && mip0.width >= 128 && (mip0.width & (mip0.width - 1)) === 0 ? 1 : 0;
+  const packed = (route.mips.length & 31) | ((route.tailFirst & 31) << 5) | (sqPot << 10) | (((route.channel ?? 0) & 3) << 11);
+  values.set([mip0.width, mip0.height, mip0.base, packed], 0);
   const constants = device.createBuffer({ size: values.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
   device.queue.writeBuffer(constants, 0, values);
   const output = device.createBuffer({ size: 32, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
@@ -29,10 +29,9 @@ fn main() {
   // Odd/outside-domain coordinates exercise cooked repeat gutters as well as demand.
   let uv = vec2f(constants[${uvOffset}u], constants[${uvOffset + 1}u]);
   output[0] = native_vt_sample(page_table, atlas, filtering, 0u, 0u,
-    ${route.mips.length}u, ${route.tailFirst}u, 5u, true, 8.0,
+    5u, true, 8.0,
     uv, vec2f(0.0001, 0.0), vec2f(0.0, 0.0001));
-  let lookup = native_vt_lookup(page_table, 0u, 0u, ${route.mips.length}u,
-    ${route.tailFirst}u, 0u, fract(uv));
+  let lookup = native_vt_lookup(page_table, 0u, 0u, 0u, fract(uv));
   output[1] = vec4f(f32(lookup.level), f32(lookup.slot), f32(lookup.generation), 0.0);
 }` });
   const pipeline = await device.createComputePipelineAsync({ layout: "auto", compute: { module, entryPoint: "main" } });

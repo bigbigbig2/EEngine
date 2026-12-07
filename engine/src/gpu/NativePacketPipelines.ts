@@ -1,7 +1,20 @@
 import type { GraphicsContext } from "./GraphicsContext.js";
 import type { GpuNativeMaterialPublication } from "./GpuNativeMaterialPublication.js";
+import { activeGeometryBankCount } from "./GeometryProductBytePool.js";
 import {
+  NATIVE_TEMPORAL_IDENTITY_FORMAT,
+  NATIVE_TEMPORAL_SEED_FORMAT
+} from "./FinalPixelAbi.js";
+import {
+  OPAQUE_DEFERRED_RT0_FORMAT,
+  OPAQUE_DEFERRED_RT1_FORMAT,
+  OPAQUE_DEFERRED_RT2_FORMAT,
+  OPAQUE_DEFERRED_RT3_FORMAT
+} from "../shaders/deferred_surface_read.js";
+import {
+  nativePacketMrtShader,
   nativePacketVisibilityShader,
+  nativeWindVelocityShader,
   type NativePacketVisibilityShader
 } from "../shaders/native/native_packet_visibility.js";
 
@@ -13,7 +26,10 @@ export function nativePacketPipelineDescriptor(shader: NativePacketVisibilitySha
     fragment: {
       module,
       entryPoint: shader.fragmentEntryPoint,
-      targets: [{ format: "rg32uint" as GPUTextureFormat }]
+      targets: [
+        { format: "rg32uint" as GPUTextureFormat },
+        { format: NATIVE_TEMPORAL_IDENTITY_FORMAT as GPUTextureFormat }
+      ]
     },
     primitive: {
       topology: "triangle-list" as GPUPrimitiveTopology,
@@ -28,20 +44,140 @@ export function nativePacketPipelineDescriptor(shader: NativePacketVisibilitySha
   };
 }
 
+export function nativePacketDepthIdPipelineDescriptor(
+  shader: NativePacketVisibilityShader,
+  cullMode: GPUCullMode
+) {
+  const module = { code: shader.source };
+  return {
+    layout: { bindGroupLayouts: shader.groups.map((entries) => ({ entries })) },
+    vertex: { module, entryPoint: shader.vertexEntryPoint },
+    fragment: {
+      module,
+      entryPoint: shader.fragmentEntryPoint,
+      targets: [
+        { format: "rg32uint" as GPUTextureFormat },
+        { format: NATIVE_TEMPORAL_IDENTITY_FORMAT as GPUTextureFormat }
+      ]
+    },
+    primitive: {
+      topology: "triangle-list" as GPUPrimitiveTopology,
+      cullMode,
+      frontFace: "ccw" as GPUFrontFace
+    },
+    depthStencil: {
+      format: "depth32float" as GPUTextureFormat,
+      depthWriteEnabled: true,
+      depthCompare: "greater" as GPUCompareFunction
+    }
+  };
+}
+
+export function nativePacketMrtPipelineDescriptor(
+  shader: NativePacketVisibilityShader,
+  cullMode: GPUCullMode,
+  tier: "fast" | "extended"
+) {
+  const module = { code: shader.source };
+  return {
+    layout: { bindGroupLayouts: shader.groups.map((entries) => ({ entries })) },
+    vertex: { module, entryPoint: shader.vertexEntryPoint },
+    fragment: {
+      module,
+      entryPoint: shader.fragmentEntryPoint,
+      targets:
+        tier === "extended"
+          ? [
+              { format: OPAQUE_DEFERRED_RT0_FORMAT as GPUTextureFormat },
+              { format: OPAQUE_DEFERRED_RT1_FORMAT as GPUTextureFormat },
+              { format: OPAQUE_DEFERRED_RT2_FORMAT as GPUTextureFormat },
+              { format: OPAQUE_DEFERRED_RT3_FORMAT as GPUTextureFormat }
+            ]
+          : [
+              { format: OPAQUE_DEFERRED_RT0_FORMAT as GPUTextureFormat },
+              { format: OPAQUE_DEFERRED_RT1_FORMAT as GPUTextureFormat },
+              { format: OPAQUE_DEFERRED_RT2_FORMAT as GPUTextureFormat }
+            ]
+    },
+    primitive: {
+      topology: "triangle-list" as GPUPrimitiveTopology,
+      cullMode,
+      frontFace: "ccw" as GPUFrontFace
+    },
+    depthStencil: {
+      format: "depth32float" as GPUTextureFormat,
+      depthWriteEnabled: false,
+      depthCompare: "equal" as GPUCompareFunction
+    }
+  };
+}
+
+export function nativeWindVelocityPipelineDescriptor(
+  shader: NativePacketVisibilityShader,
+  cullMode: GPUCullMode
+) {
+  const module = { code: shader.source };
+  return {
+    layout: { bindGroupLayouts: shader.groups.map((entries) => ({ entries })) },
+    vertex: { module, entryPoint: shader.vertexEntryPoint },
+    fragment: {
+      module,
+      entryPoint: shader.fragmentEntryPoint,
+      targets: [{ format: NATIVE_TEMPORAL_SEED_FORMAT as GPUTextureFormat }]
+    },
+    primitive: {
+      topology: "triangle-list" as GPUPrimitiveTopology,
+      cullMode,
+      frontFace: "ccw" as GPUFrontFace
+    },
+    depthStencil: {
+      format: "depth32float" as GPUTextureFormat,
+      depthWriteEnabled: false,
+      depthCompare: "equal" as GPUCompareFunction
+    }
+  };
+}
+
 export async function prepareNativePacketPipelines(
   graphics: GraphicsContext,
-  publication: GpuNativeMaterialPublication
+  publication: GpuNativeMaterialPublication,
+  banks = activeGeometryBankCount(graphics.device)
 ): Promise<void> {
   const jobs: Promise<unknown>[] = [];
+  const provoking = !graphics.device.features.has("primitive-index" as GPUFeatureName);
   if (graphics.foliage.sampling === "fast" && publication.rasterClasses.some((route) => route.hashed)) {
     await graphics.foliageNoise.prepare();
   }
-  for (const route of publication.rasterClasses) {
+  let windSides = 0;
+  const mrtDepthRasterSides = new Map<number, number>();
+  for (const mrtClass of publication.mrtClasses) {
+    mrtDepthRasterSides.set(
+      mrtClass.rasterClass,
+      (mrtDepthRasterSides.get(mrtClass.rasterClass) ?? 0) | mrtClass.sides
+    );
+    if (mrtClass.wind) {
+      windSides |= mrtClass.sides;
+    }
+    const mrtShader = nativePacketMrtShader(mrtClass, banks, provoking);
+    for (const side of [0, 1] as const) {
+      if ((mrtClass.sides & (1 << side)) === 0) continue;
+      jobs.push(
+        graphics.render_pipelines.prepare(
+          nativePacketMrtPipelineDescriptor(mrtShader, side ? "none" : "back", mrtClass.tier)
+        )
+      );
+    }
+  }
+  for (let rasterIndex = 0; rasterIndex < publication.rasterClasses.length; rasterIndex++) {
+    const route = publication.rasterClasses[rasterIndex]!;
+    if (route.wind) {
+      windSides |= route.sides;
+    }
     const shader = nativePacketVisibilityShader(
       route.program,
       route.layoutEntries,
-      4,
-      !graphics.device.features.has("primitive-index" as GPUFeatureName),
+      banks,
+      provoking,
       undefined,
       route.hashed,
       graphics.foliage.sampling,
@@ -53,6 +189,40 @@ export async function prepareNativePacketPipelines(
       jobs.push(
         graphics.render_pipelines.prepare(
           nativePacketPipelineDescriptor(shader, side ? "none" : "back")
+        )
+      );
+    }
+    const depthSides = mrtDepthRasterSides.get(rasterIndex) ?? 0;
+    if (depthSides !== 0) {
+      const depthIdShader = nativePacketVisibilityShader(
+        route.program,
+        route.layoutEntries,
+        banks,
+        provoking,
+        undefined,
+        false,
+        graphics.foliage.sampling,
+        "instance",
+        !!route.wind,
+        "depth-id"
+      );
+      for (const side of [0, 1] as const) {
+        if ((depthSides & (1 << side)) === 0) continue;
+        jobs.push(
+          graphics.render_pipelines.prepare(
+            nativePacketDepthIdPipelineDescriptor(depthIdShader, side ? "none" : "back")
+          )
+        );
+      }
+    }
+  }
+  if (windSides !== 0) {
+    const windShader = nativeWindVelocityShader(banks, provoking);
+    for (const side of [0, 1] as const) {
+      if ((windSides & (1 << side)) === 0) continue;
+      jobs.push(
+        graphics.render_pipelines.prepare(
+          nativeWindVelocityPipelineDescriptor(windShader, side ? "none" : "back")
         )
       );
     }

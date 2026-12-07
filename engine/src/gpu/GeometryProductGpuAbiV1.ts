@@ -7,6 +7,8 @@ export const GEOMETRY_PAGE_LOCATION_RESIDENT = 1;
 export const GEOMETRY_PAGE_LOCATION_PINNED = 2;
 export const GEOMETRY_PRODUCT_GPU_PAGE_SHIFT_V1 = 18;
 export const GEOMETRY_PRODUCT_GPU_PAGE_BYTES_V1 = 1 << GEOMETRY_PRODUCT_GPU_PAGE_SHIFT_V1;
+/** AoS repacked page upper bound (1 MiB: covers worst-case 256 KiB raw SoA -> aligned AoS expansion, 0 disk recook). */
+export const GEOMETRY_PRODUCT_GPU_REPACKED_PAGE_BYTES_MAX_V1 = 1024 * 1024;
 export const GEOMETRY_PRODUCT_GPU_BANK_COUNT_MAX_V1 = 4;
 /** Low 30 bits of packed frame geometry addresses hold the bank byte offset. */
 export const GEOMETRY_PRODUCT_GPU_BANK_BYTES_MAX_V1 = 0x40000000;
@@ -98,7 +100,7 @@ export function encodeGeometryProductGpuLocationV1(
     location.bankIndex >= 4 ||
     location.byteOffset % 16 !== 0 ||
     location.payloadBytes === 0 ||
-    location.payloadBytes > GEOMETRY_PRODUCT_GPU_PAGE_BYTES_V1 ||
+    location.payloadBytes > GEOMETRY_PRODUCT_GPU_REPACKED_PAGE_BYTES_MAX_V1 ||
     location.payloadBytes % 4 !== 0 ||
     location.flags < 1 ||
     (location.flags & ~3) !== 0 ||
@@ -148,7 +150,7 @@ export function validateGeometryProductGpuLocationV1(
     productGeneration === expectedGeneration &&
     byteOffset % 16 === 0 &&
     payloadBytes > 0 &&
-    payloadBytes <= GEOMETRY_PRODUCT_GPU_PAGE_BYTES_V1 &&
+    payloadBytes <= GEOMETRY_PRODUCT_GPU_REPACKED_PAGE_BYTES_MAX_V1 &&
     payloadBytes % 4 === 0 &&
     payloadBytes <= bankByteCapacity &&
     byteOffset <= bankByteCapacity - payloadBytes;
@@ -525,7 +527,7 @@ fn eengine_geometry_product_validate_page_v1(packed: u32, byte_offset: u32, gene
   let valid = (packed & ~15u) == 0u && (flags & 1u) != 0u &&
     expected != 0u && expected != 0xffffffffu && generation == expected &&
     capacity > 0u && capacity <= EENGINE_GEOMETRY_BANK_BYTES_MAX_V1 && (capacity & 15u) == 0u &&
-    (byte_offset & 15u) == 0u && payload > 0u && payload <= 262144u && (payload & 3u) == 0u &&
+    (byte_offset & 15u) == 0u && payload > 0u && payload <= ${1024 * 1024}u && (payload & 3u) == 0u &&
     payload <= capacity && byte_offset <= capacity - payload;
   if (!valid) {
     return EEngineGeometryPageLookupV1(false, 0u, 0u, 0u, 0u, 0u, 0u, 0u);

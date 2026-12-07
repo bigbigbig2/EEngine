@@ -24,18 +24,26 @@ import {
   DEFERRED_CODEC_WGSL,
   DEFERRED_LOCAL_UNPACK_WGSL,
   DEFERRED_OCT_CODEC_WGSL,
+  DEFERRED_PACK_MRT_WGSL,
   DEFERRED_RECONSTRUCT_POSITION_WGSL,
   DEFERRED_UNPACK_WGSL,
   OPAQUE_DEFERRED_EXT_MASK,
+  OPAQUE_DEFERRED_EXT_STRIDE_BYTES,
+  OPAQUE_DEFERRED_FAST_STRIDE_BYTES,
   OPAQUE_DEFERRED_FLAG_CANOPY,
   OPAQUE_DEFERRED_FLAG_COAT,
   OPAQUE_DEFERRED_FLAG_EMISSIVE,
   OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW,
   OPAQUE_DEFERRED_FLAG_TRANSLUCENT,
   OPAQUE_DEFERRED_FLAG_VALID,
-  OPAQUE_DEFERRED_FRAME_TAG_MASK,
-  OPAQUE_DEFERRED_FRAME_TAG_SHIFT,
-  OPAQUE_DEFERRED_GBUF_LAYERS,
+  OPAQUE_DEFERRED_RT0_BINDING,
+  OPAQUE_DEFERRED_RT0_FORMAT,
+  OPAQUE_DEFERRED_RT1_BINDING,
+  OPAQUE_DEFERRED_RT1_FORMAT,
+  OPAQUE_DEFERRED_RT2_BINDING,
+  OPAQUE_DEFERRED_RT2_FORMAT,
+  OPAQUE_DEFERRED_RT3_BINDING,
+  OPAQUE_DEFERRED_RT3_FORMAT,
   OPAQUE_DEFERRED_SURFACE_STRIDE_BYTES
 } from "./deferred_surface_read.js";
 import { ENVIRONMENT_BRDF_WGSL } from "./native/native_environment_brdf.js";
@@ -53,20 +61,27 @@ import { LINEAR_REC709_TO_REC2020_WGSL } from "./working_color.js";
 
 export {
   OPAQUE_DEFERRED_EXT_MASK,
+  OPAQUE_DEFERRED_EXT_STRIDE_BYTES,
+  OPAQUE_DEFERRED_FAST_STRIDE_BYTES,
   OPAQUE_DEFERRED_FLAG_CANOPY,
   OPAQUE_DEFERRED_FLAG_COAT,
   OPAQUE_DEFERRED_FLAG_EMISSIVE,
   OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW,
   OPAQUE_DEFERRED_FLAG_TRANSLUCENT,
   OPAQUE_DEFERRED_FLAG_VALID,
-  OPAQUE_DEFERRED_GBUF_LAYERS,
+  OPAQUE_DEFERRED_RT0_BINDING,
+  OPAQUE_DEFERRED_RT0_FORMAT,
+  OPAQUE_DEFERRED_RT1_BINDING,
+  OPAQUE_DEFERRED_RT1_FORMAT,
+  OPAQUE_DEFERRED_RT2_BINDING,
+  OPAQUE_DEFERRED_RT2_FORMAT,
+  OPAQUE_DEFERRED_RT3_BINDING,
+  OPAQUE_DEFERRED_RT3_FORMAT,
   OPAQUE_DEFERRED_SURFACE_STRIDE_BYTES
 };
 
 /** 8 B/px rgba16float hardware FP16 local direct radiance texture stride (0 B when no local lights). */
 export const OPAQUE_DEFERRED_LOCAL_DIRECT_BYTES = 8;
-/** Group 0 binding slot for the 2D-array G-Buffer inside Pass 1 NativeSurface. */
-export const OPAQUE_DEFERRED_SURFACE_BINDING = 10;
 /** Local contact shadow texture array binding inside Group 1 (shared with NativeSurface). */
 const DEFERRED_LOCAL_CONTACT_SHADOW_BINDING = 26;
 /** Spatially-filtered GI screen-probe octahedral radiance atlas binding inside Group 1 (deferred Pass 2B only). */
@@ -104,9 +119,9 @@ fn native_safe_normal(value: vec3f, fallback: vec3f) -> vec3f {
 }
 `;
 
-/** Emitted into Pass 1 (NativeSurface deferred material bins) to write the 2D-array compact G-Buffer. */
+/** Emitted into Pass 1 (NativeSurface deferred material bins) to write Split Unified MRT (RT0/RT1/RT2[/RT3]). */
 export const OPAQUE_DEFERRED_PACK_WGSL = /* wgsl */ `
-${DEFERRED_CODEC_WGSL}
+${DEFERRED_PACK_MRT_WGSL}
 
 fn deferred_surface_write(
   pixel: vec2u,
@@ -118,52 +133,21 @@ fn deferred_surface_write(
   seed_meta: u32,
   receives_shadow: bool
 ) {
-  let diff_enc = sqrt(clamp(material.diffuse, vec3f(0.0), vec3f(1.0)));
-  let f0_enc = sqrt(clamp(material.specularF0, vec3f(0.0), vec3f(1.0)));
-  let has_translucency = material.translucencyWeight > 0.0;
-  let has_coat = material.coatFactor > 0.0;
-  let has_emissive = any(base_radiance > vec3f(1.0e-6));
-  let has_canopy = canopy_atten < 0.999;
-  let frame_tag = (shading_view.frame_index & ${OPAQUE_DEFERRED_FRAME_TAG_MASK}u) << ${OPAQUE_DEFERRED_FRAME_TAG_SHIFT}u;
-  let geom_oct8 = deferred_pack_oct8(geometry_normal);
-  let flags = ${OPAQUE_DEFERRED_FLAG_VALID}u |
-    frame_tag |
-    select(0u, ${OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW}u, receives_shadow) |
-    select(0u, ${OPAQUE_DEFERRED_FLAG_TRANSLUCENT}u, has_translucency) |
-    select(0u, ${OPAQUE_DEFERRED_FLAG_COAT}u, has_coat) |
-    ((seed_meta & 7u) << 3u) |
-    select(0u, ${OPAQUE_DEFERRED_FLAG_EMISSIVE}u, has_emissive) |
-    select(0u, ${OPAQUE_DEFERRED_FLAG_CANOPY}u, has_canopy) |
-    (geom_oct8 << 8u);
-
-  let g0 = vec4u(
-    pack4x8unorm(vec4f(diff_enc, clamp(material.occlusion, 0.0, 1.0))),
-    pack4x8unorm(vec4f(f0_enc, clamp(material.roughness, 0.04, 1.0))),
-    pack2x16snorm(deferred_oct_encode(mapped_normal)),
-    flags
+  let packed = deferred_pack_mrt(
+    material,
+    mapped_normal,
+    geometry_normal,
+    base_radiance,
+    canopy_atten,
+    seed_meta,
+    receives_shadow,
+    shading_view.frame_index
   );
-  textureStore(deferred_gbuf, vec2i(pixel), 0, g0);
-
-  if ((flags & ${OPAQUE_DEFERRED_EXT_MASK}u) != 0u) {
-    let packed_emissive = select(0u, deferred_pack_rgb9e5(base_radiance), has_emissive);
-    let sub_thick = clamp(material.subsurfaceThickness, 0.0, 1.0);
-    let sub_power_norm = clamp((material.subsurfacePower - 0.5) * (1.0 / 63.5), 0.0, 1.0);
-    let ext_y = select(
-      pack4x8unorm(vec4f(sub_thick, sub_power_norm, clamp(canopy_atten, 0.0, 1.0), 0.0)),
-      pack2x16snorm(deferred_oct_encode(material.coatNormal)),
-      has_coat
-    );
-    let ext_z = pack4x8unorm(vec4f(
-      clamp(material.translucency, vec3f(0.0), vec3f(1.0)),
-      clamp(material.translucencyWeight, 0.0, 1.0)
-    ));
-    let ext_w = pack4x8unorm(vec4f(
-      clamp(material.coatFactor, 0.0, 1.0),
-      clamp(material.coatRoughness, 0.04, 1.0),
-      clamp(canopy_atten, 0.0, 1.0),
-      sub_thick
-    ));
-    textureStore(deferred_gbuf, vec2i(pixel), 1, vec4u(packed_emissive, ext_y, ext_z, ext_w));
+  textureStore(deferred_rt0, vec2i(pixel), packed.rt0);
+  textureStore(deferred_rt1, vec2i(pixel), packed.rt1);
+  textureStore(deferred_rt2, vec2i(pixel), vec4u(packed.rt2, 0u, 0u));
+  if (packed.has_ext && all(pixel < textureDimensions(deferred_rt3))) {
+    textureStore(deferred_rt3, vec2i(pixel), packed.rt3);
   }
 }
 `;
@@ -272,8 +256,8 @@ fn native_surface_occlusion(pixel: vec2u, dims: vec2u, reverse_z: f32, normal: v
   if (all(ao_dims == dims)) {
     decoded = xe_decode_directional(textureLoad(ambient_occlusion, vec2i(pixel), 0).x);
   } else {
-    let pyr_dims = textureDimensions(depth_pyramid, 0);
-    let has_pyr = all(pyr_dims == ao_dims);
+    // Directional ContactAO packs [xe_encode_directional(bent, ao), bitcast<u32>(center_reverse_z)]
+    // in rg32uint -> 4 coalesced reads, 0 depth_pyramid texture slot!
     let half_pos = (vec2f(pixel) + vec2f(0.5)) * (vec2f(ao_dims) / max(vec2f(dims), vec2f(1.0))) - vec2f(0.5);
     let base = vec2i(floor(half_pos));
     let f = clamp(half_pos - vec2f(base), vec2f(0.0), vec2f(1.0));
@@ -288,27 +272,28 @@ fn native_surface_occlusion(pixel: vec2u, dims: vec2u, reverse_z: f32, normal: v
     let c1 = clamp(base + vec2i(1, 0), vec2i(0), hi);
     let c2 = clamp(base + vec2i(0, 1), vec2i(0), hi);
     let c3 = clamp(base + vec2i(1, 1), vec2i(0), hi);
-    let d0 = xe_decode_directional(textureLoad(ambient_occlusion, c0, 0).x);
-    let d1 = xe_decode_directional(textureLoad(ambient_occlusion, c1, 0).x);
-    let d2 = xe_decode_directional(textureLoad(ambient_occlusion, c2, 0).x);
-    let d3 = xe_decode_directional(textureLoad(ambient_occlusion, c3, 0).x);
-    var w = sw;
-    if (has_pyr) {
-      let z0 = textureLoad(depth_pyramid, c0, 0).y;
-      let z1 = textureLoad(depth_pyramid, c1, 0).y;
-      let z2 = textureLoad(depth_pyramid, c2, 0).y;
-      let z3 = textureLoad(depth_pyramid, c3, 0).y;
-      let r0 = abs(reverse_z - z0) / max(max(reverse_z, z0), 1.0e-6);
-      let r1 = abs(reverse_z - z1) / max(max(reverse_z, z1), 1.0e-6);
-      let r2 = abs(reverse_z - z2) / max(max(reverse_z, z2), 1.0e-6);
-      let r3 = abs(reverse_z - z3) / max(max(reverse_z, z3), 1.0e-6);
-      w = vec4f(
-        sw.x * select(0.0, 1.0 / (1.0 + (r0 * 20.0) * (r0 * 20.0)), z0 > 0.0),
-        sw.y * select(0.0, 1.0 / (1.0 + (r1 * 20.0) * (r1 * 20.0)), z1 > 0.0),
-        sw.z * select(0.0, 1.0 / (1.0 + (r2 * 20.0) * (r2 * 20.0)), z2 > 0.0),
-        sw.w * select(0.0, 1.0 / (1.0 + (r3 * 20.0) * (r3 * 20.0)), z3 > 0.0)
-      );
-    }
+    let s0 = textureLoad(ambient_occlusion, c0, 0).xy;
+    let s1 = textureLoad(ambient_occlusion, c1, 0).xy;
+    let s2 = textureLoad(ambient_occlusion, c2, 0).xy;
+    let s3 = textureLoad(ambient_occlusion, c3, 0).xy;
+    let d0 = xe_decode_directional(s0.x);
+    let d1 = xe_decode_directional(s1.x);
+    let d2 = xe_decode_directional(s2.x);
+    let d3 = xe_decode_directional(s3.x);
+    let z0 = bitcast<f32>(s0.y);
+    let z1 = bitcast<f32>(s1.y);
+    let z2 = bitcast<f32>(s2.y);
+    let z3 = bitcast<f32>(s3.y);
+    let r0 = abs(reverse_z - z0) / max(max(reverse_z, z0), 1.0e-6);
+    let r1 = abs(reverse_z - z1) / max(max(reverse_z, z1), 1.0e-6);
+    let r2 = abs(reverse_z - z2) / max(max(reverse_z, z2), 1.0e-6);
+    let r3 = abs(reverse_z - z3) / max(max(reverse_z, z3), 1.0e-6);
+    let w = vec4f(
+      sw.x * select(0.0, 1.0 / (1.0 + (r0 * 20.0) * (r0 * 20.0)), z0 > 0.0),
+      sw.y * select(0.0, 1.0 / (1.0 + (r1 * 20.0) * (r1 * 20.0)), z1 > 0.0),
+      sw.z * select(0.0, 1.0 / (1.0 + (r2 * 20.0) * (r2 * 20.0)), z2 > 0.0),
+      sw.w * select(0.0, 1.0 / (1.0 + (r3 * 20.0) * (r3 * 20.0)), z3 > 0.0)
+    );
     let wsum = w.x + w.y + w.z + w.w;
     if (wsum > 1.0e-5) {
       decoded = (d0 * w.x + d1 * w.y + d2 * w.z + d3 * w.w) / wsum;
@@ -346,11 +331,14 @@ ${XE_GTAO_DIRECTIONAL_WGSL}
 ${NATIVE_SURFACE_OCCLUSION_WGSL}
 ${DEFERRED_LOCAL_UNPACK_WGSL}
 
-// Group 0: Compact 2D-array G-Buffer, depth, and 8 B/px hardware FP16 local-direct output
+// Group 0: Split Unified MRT G-Buffer (RT0/RT1/RT2/RT3), depth, and 8 B/px FP16 local-direct output
 @group(0) @binding(0) var<uniform> settings: NativeSurfaceSettings;
-@group(0) @binding(1) var deferred_gbuf: texture_2d_array<u32>;
+@group(0) @binding(1) var deferred_rt0: texture_2d<f32>;
 @group(0) @binding(2) var scene_depth: texture_depth_2d;
 @group(0) @binding(3) var local_direct_out: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(4) var deferred_rt1: texture_2d<f32>;
+@group(0) @binding(5) var deferred_rt2: texture_2d<u32>;
+@group(0) @binding(6) var deferred_rt3: texture_2d<u32>;
 
 // Group 1: Local lighting, Local VSM, and AO
 @group(1) @binding(0) var<storage, read> node: array<u32>;
@@ -407,12 +395,12 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       return;
     }
   }
-  let g0 = textureLoad(deferred_gbuf, vec2i(pixel), 0, 0);
-  if (!deferred_is_valid_pixel(g0.w, shading_view.frame_index)) {
+  let rt2 = textureLoad(deferred_rt2, vec2i(pixel), 0).xy;
+  if (!deferred_is_valid_pixel(rt2.y, shading_view.frame_index)) {
     return;
   }
 
-  let surface = deferred_surface_unpack_local(pixel, g0);
+  let surface = deferred_surface_unpack_local(pixel, rt2);
   let direction = native_safe_normal(settings.camera_position_exposure.xyz - position, surface.mapped_normal);
   let geometry = SurfaceGeometry(surface.mapped_normal, surface.geometry_normal, position, direction);
   let occlusion = native_surface_occlusion(pixel, dims, reverse_z, surface.mapped_normal, surface.material.occlusion);
@@ -473,7 +461,7 @@ ${DEFERRED_RECONSTRUCT_POSITION_WGSL}
 ${atmosphereRuntimeWgsl().split("fn atmosphere_sqrt_safe")[0]}
 
 @group(0) @binding(0) var<uniform> settings: NativeSurfaceSettings;
-@group(0) @binding(1) var deferred_gbuf: texture_2d_array<u32>;
+@group(0) @binding(1) var deferred_rt2: texture_2d<u32>;
 @group(0) @binding(2) var scene_depth: texture_depth_2d;
 @group(0) @binding(3) var sun_shadow_out: texture_storage_2d<rgba8unorm, write>;
 
@@ -496,8 +484,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     textureStore(sun_shadow_out, vec2i(pixel), vec4f(1.0, 0.0, 0.0, 0.0));
     return;
   }
-  let g0 = textureLoad(deferred_gbuf, vec2i(pixel), 0, 0);
-  if (!deferred_is_valid_pixel(g0.w, shading_view.frame_index)) {
+  let rt2 = textureLoad(deferred_rt2, vec2i(pixel), 0).xy;
+  if (!deferred_is_valid_pixel(rt2.y, shading_view.frame_index)) {
     textureStore(sun_shadow_out, vec2i(pixel), vec4f(1.0, 0.0, 0.0, 0.0));
     return;
   }
@@ -516,11 +504,11 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     return;
   }
 
-  let receives_shadow = (g0.w & ${OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW}u) != 0u;
+  let receives_shadow = (rt2.y & ${OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW}u) != 0u;
   let position = deferred_reconstruct_position(pixel, dims, reverse_z, settings.inverse_view_projection);
   var sun_shadow = 1.0;
   if ((direct_enabled || vsm_constants.identity.z == 1u) && receives_shadow && (vsm_debug_mode || vsm_constants.depth_range.w != 0.0)) {
-    let geometry_normal = deferred_unpack_oct8((g0.w >> 8u) & 0xffffu);
+    let geometry_normal = deferred_unpack_oct8((rt2.y >> 8u) & 0xffffu);
     let view_dir = native_safe_normal(settings.camera_position_exposure.xyz - position, geometry_normal);
     let sun_face = select(geometry_normal, -geometry_normal, dot(geometry_normal, view_dir) < 0.0);
     var incident: GpuPrimitiveTypeTable;
@@ -555,7 +543,6 @@ export function opaqueDeferredEnvGiWgsl(
   const sunShadows = profile.physicalSun && profile.sunShadows === true;
   const clouds = profile.physicalSun && profile.clouds === true;
   const bendSss = profile.physicalSun && !sunShadows && profile.bendSss === true;
-  const needsDepthPyramid = profile.ambientOcclusion === "directional";
 
   return /* wgsl */ `${useF16 ? "enable f16;\n" : ""}
 ${DEFERRED_SETTINGS_AND_VIEW_WGSL}
@@ -563,7 +550,7 @@ fn saturate(value: f32) -> f32 {
   return clamp(value, 0.0, 1.0);
 }
 ${nativeLightingCoreWgsl()}
-${profile.physicalSun ? nativeSurfacePhysicalSunWgsl(sunShadows || bendSss, clouds, false) : ""}
+${profile.physicalSun ? nativeSurfacePhysicalSunWgsl(sunShadows || bendSss, clouds, false, true) : ""}
 ${NATIVE_ENVIRONMENT_SAMPLE_WGSL}
 ${ENVIRONMENT_BRDF_WGSL}
 ${SPECULAR_AMBIENT_OCCLUSION_WGSL}
@@ -574,9 +561,9 @@ ${NATIVE_DIFFUSE_AO_WGSL}
 ${LINEAR_REC709_TO_REC2020_WGSL}
 ${DEFERRED_UNPACK_WGSL}
 
-// Group 0: Compact 2D-array G-Buffer, depth, HDR, temporal response, optional SSSR, local direct, and depth pyramid
+// Group 0: Split Unified MRT G-Buffer (RT0/RT1/RT2/RT3), depth, HDR, temporal response, optional SSSR, local direct
 @group(0) @binding(0) var<uniform> settings: NativeSurfaceSettings;
-@group(0) @binding(1) var deferred_gbuf: texture_2d_array<u32>;
+@group(0) @binding(1) var deferred_rt0: texture_2d<f32>;
 @group(0) @binding(2) var scene_depth: texture_depth_2d;
 @group(0) @binding(3) var hdr: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(4) var temporal_response: texture_storage_2d<rgba8unorm, write>;
@@ -588,7 +575,9 @@ ${sssrReceiverWriteWgsl(hasCoatSssr ? 2 : 1)}`
     : ""
 }
 @group(0) @binding(7) var local_direct_in: texture_2d<f32>;
-${needsDepthPyramid ? "@group(0) @binding(8) var depth_pyramid: texture_2d<f32>;" : ""}
+@group(0) @binding(8) var deferred_rt1: texture_2d<f32>;
+@group(0) @binding(9) var deferred_rt2: texture_2d<u32>;
+@group(0) @binding(10) var deferred_rt3: texture_2d<u32>;
 
 // Group 1: Environment IBL, 1-tap Sun Shadow Mask (or BendSSS), ContactAO, and GI (zero VSM VGPRs)
 @group(1) @binding(4) var<uniform> shading_view: NativeShadingView;
@@ -723,16 +712,17 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let reverse_z = textureLoad(scene_depth, vec2i(pixel), 0);
   if (!(reverse_z > 0.0 && reverse_z <= 1.0)) {
     ${reflections ? "sssr_clear_receiver_flags(pixel.y * dims.x + pixel.x);" : ""}
+    textureStore(temporal_response, vec2i(pixel), vec4f(0.0, 1.0, 0.0, 0.0));
     return;
   }
-  let g0 = textureLoad(deferred_gbuf, vec2i(pixel), 0, 0);
-  if (!deferred_is_valid_pixel(g0.w, shading_view.frame_index)) {
-    // Valid-depth pixels absent from deferred_gbuf belong to direct/unlit Pass 1 bins,
+  let rt2 = textureLoad(deferred_rt2, vec2i(pixel), 0).xy;
+  if (!deferred_is_valid_pixel(rt2.y, shading_view.frame_index)) {
+    // Valid-depth pixels absent from deferred RT2 belong to direct/unlit Pass 1 bins,
     // which already wrote their own HDR and SSSR receiver flags (flags = 1u). Preserve them!
     return;
   }
 
-  let surface = deferred_surface_unpack_at(pixel, g0);
+  let surface = deferred_surface_unpack_at(pixel, rt2);
   let material = surface.material;
   let normal = surface.mapped_normal;
   let geometry_normal = surface.geometry_normal;

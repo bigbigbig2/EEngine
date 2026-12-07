@@ -140,33 +140,49 @@ export function selectGeometryProductResidencyProfileV1(
   if (!PROFILE_ORDER.includes(requested)) {
     throw new RangeError("Unknown Geometry Product residency profile");
   }
-  // An explicit bank target overrides the default profile ceiling. Four equal,
-  // page-aligned banks still fit the device limits and application budget.
-  const bankBytes =
-    Math.floor(
-      Math.min(
-        options.configuredBankBytes ?? PROFILE_BANK_BYTES[requested],
-        maximumBankBytes,
-        configuredCapacityBytes / GEOMETRY_PRODUCT_RESIDENCY_BANK_COUNT_V1,
-      ) / OEGPACK_V4_PAGE_BYTES,
-    ) * OEGPACK_V4_PAGE_BYTES;
+  // Wave 2 Unified Desktop Geometry Pool: when a single storage binding can hold the full
+  // capacity ceiling (Desktop maxStorageBufferBindingSize >= capacityBytes), collapse 4 banks
+  // into 1 unified `geometry_pool` (saving 3 storage buffer bindings across all geometry passes).
+  // Mobile/Core devices with 128 MiB storage binding caps transparently retain 4 banks.
+  const targetCapacity = Math.min(
+    configuredCapacityBytes,
+    options.configuredBankBytes !== undefined
+      ? options.configuredBankBytes * GEOMETRY_PRODUCT_RESIDENCY_BANK_COUNT_V1
+      : PROFILE_BANK_BYTES[requested] * GEOMETRY_PRODUCT_RESIDENCY_BANK_COUNT_V1,
+    capacityLimit
+  );
+  const useSingleBank =
+    options.configuredBankBytes === undefined &&
+    targetCapacity <= maximumBankBytes &&
+    targetCapacity >= OEGPACK_V4_PAGE_BYTES;
+  const bankCount = useSingleBank ? 1 : GEOMETRY_PRODUCT_RESIDENCY_BANK_COUNT_V1;
+  const bankBytes = useSingleBank
+    ? Math.floor(targetCapacity / OEGPACK_V4_PAGE_BYTES) * OEGPACK_V4_PAGE_BYTES
+    : Math.floor(
+        Math.min(
+          options.configuredBankBytes ?? PROFILE_BANK_BYTES[requested],
+          maximumBankBytes,
+          configuredCapacityBytes / GEOMETRY_PRODUCT_RESIDENCY_BANK_COUNT_V1
+        ) / OEGPACK_V4_PAGE_BYTES
+      ) * OEGPACK_V4_PAGE_BYTES;
   if (bankBytes < OEGPACK_V4_PAGE_BYTES) {
     return disabledPlan(normalizedLimits, requestedProfile, evidence, "configured-budget");
   }
+  const capacityBytes = bankBytes * bankCount;
+  const equivalentQuarter = capacityBytes / GEOMETRY_PRODUCT_RESIDENCY_BANK_COUNT_V1;
   const profile =
-    bankBytes > GEOMETRY_PRODUCT_BALANCED_BANK_BYTES_V1
+    equivalentQuarter > GEOMETRY_PRODUCT_BALANCED_BANK_BYTES_V1
       ? "HighEnd"
-      : bankBytes > GEOMETRY_PRODUCT_PORTABLE_BANK_BYTES_V1
+      : equivalentQuarter > GEOMETRY_PRODUCT_PORTABLE_BANK_BYTES_V1
         ? "Balanced"
         : "Portable";
-  const capacityBytes = bankBytes * GEOMETRY_PRODUCT_RESIDENCY_BANK_COUNT_V1;
   return Object.freeze({
     abiVersion: GEOMETRY_PRODUCT_RESIDENCY_PROFILE_ABI_VERSION_V1,
     enabled: true,
     requestedProfile,
     profile,
     reason: "selected",
-    bankCount: GEOMETRY_PRODUCT_RESIDENCY_BANK_COUNT_V1,
+    bankCount,
     bankBytes,
     initialBankBytes: initialBankBytes(options.initialBankBytes, bankBytes),
     maxPageLeases: pageLeases(options.maxPageLeases),
@@ -267,4 +283,16 @@ function pageLeases(value = 65536): number {
     throw new RangeError("Geometry page lease capacity is invalid");
   }
   return value;
+}
+
+/** Default unified bank count (1 on Desktop >= 128 MiB storage binding, 4 on Mobile fallback). */
+export function defaultGeometryBankCount(
+  limits: Pick<GPUSupportedLimits, "maxBufferSize" | "maxStorageBufferBindingSize" | "maxStorageBuffersPerShaderStage">
+): number {
+  const plan = selectGeometryProductResidencyProfileV1({
+    maxBufferSize: Number(limits.maxBufferSize),
+    maxStorageBufferBindingSize: Number(limits.maxStorageBufferBindingSize),
+    maxStorageBuffersPerShaderStage: Number(limits.maxStorageBuffersPerShaderStage ?? 16)
+  });
+  return plan.enabled ? plan.bankCount : 1;
 }

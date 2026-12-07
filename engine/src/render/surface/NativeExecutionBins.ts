@@ -13,12 +13,8 @@ import {
   NATIVE_EXECUTION_SHARED_BYTES,
   NATIVE_EXECUTION_WORKGROUP_SIZE,
 } from "../../shaders/native/native_execution_bins.js";
-import {
-  NATIVE_TEMPORAL_SEED_FORMAT,
-  NATIVE_TEMPORAL_SEED_VIEW_BYTES
-} from "../../gpu/FinalPixelAbi.js";
 
-export function executionLayouts(device: GPUDevice, finalPixel: boolean) {
+export function executionLayouts(_device: GPUDevice, _finalPixel: boolean) {
   const classifyDescriptor: GPUBindGroupLayoutDescriptor = {
     label: "NativeSurface/bins classify layout",
     entries: [
@@ -36,34 +32,6 @@ export function executionLayouts(device: GPUDevice, finalPixel: boolean) {
       })),
     ],
   };
-  if (finalPixel) {
-    if (device.limits.maxStorageTexturesPerShaderStage < 3) {
-      throw new RangeError("Final Pixel bin writer exceeds negotiated storage texture count");
-    }
-    classifyDescriptor.entries = [
-      ...classifyDescriptor.entries,
-      {
-        binding: 8,
-        visibility: GPUShaderStage.COMPUTE,
-        buffer: { type: "uniform", minBindingSize: NATIVE_TEMPORAL_SEED_VIEW_BYTES },
-      },
-      {
-        binding: 9,
-        visibility: GPUShaderStage.COMPUTE,
-        storageTexture: { access: "write-only", format: NATIVE_TEMPORAL_SEED_FORMAT },
-      },
-      {
-        binding: 10,
-        visibility: GPUShaderStage.COMPUTE,
-        storageTexture: { access: "write-only", format: "rgba8unorm" },
-      },
-      {
-        binding: 11,
-        visibility: GPUShaderStage.COMPUTE,
-        storageTexture: { access: "write-only", format: "rgba32uint" },
-      },
-    ];
-  }
   const finalizeDescriptor: GPUBindGroupLayoutDescriptor = {
     entries: [
       { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
@@ -108,12 +76,6 @@ export interface NativeExecutionBinsInputs {
   readonly frameInstances: GPUBuffer;
   readonly materialDirectory: GPUBuffer;
   readonly generation: number;
-  readonly temporal?: {
-    readonly view: GPUBuffer;
-    readonly seed: GPUTextureView;
-    readonly response: GPUTextureView;
-    readonly identity: GPUTextureView;
-  };
 }
 
 export interface NativeExecutionBinsPlan {
@@ -248,6 +210,12 @@ export function planNativeExecutionBins(
   });
 }
 
+export interface NativeMicroDispatchArgs {
+  readonly buffer: GPUBuffer;
+  readonly tilesOffset: number;
+  readonly denseOffset: number;
+}
+
 export interface NativeExecutionBinsBindings {
   /** Owned by this input snapshot; retire only after its encoder fence. */
   readonly settings: GPUBuffer;
@@ -309,6 +277,7 @@ export class NativeExecutionBins {
   private readonly width: number;
   private readonly height: number;
   private readonly generationWord = new Uint32Array(1);
+  private readonly mrtVtPhaseWord = new Uint32Array(1);
   private readonly finalPixel: boolean;
 
   constructor(
@@ -500,9 +469,6 @@ export class NativeExecutionBins {
       throw new Error("Only ready compact native bins have classification bindings");
     }
     this.validateGeneration(inputs.generation);
-    if (this.finalPixel !== (inputs.temporal !== undefined)) {
-      throw new Error("Native bins Seed resources must match the immutable physical profile");
-    }
     if (reusedSettings !== undefined && !this.bindingSettings.has(reusedSettings)) {
       throw new Error("Native bins cannot reuse settings from a released or different owner");
     }
@@ -527,7 +493,7 @@ export class NativeExecutionBins {
         metadataWords + this.plan.pixels,
         this.plan.pixels,
         this.plan.maxGroups,
-        0,
+        0xffffffff,
         0,
       ]);
       settings.unmap();
@@ -545,14 +511,6 @@ export class NativeExecutionBins {
           { binding: 5, resource: { buffer: this.knownBins! } },
           { binding: 6, resource: { buffer: this.scratch! } },
           { binding: 7, resource: { buffer: this.queue! } },
-          ...(inputs.temporal
-            ? [
-                { binding: 8, resource: { buffer: inputs.temporal.view } },
-                { binding: 9, resource: inputs.temporal.seed },
-                { binding: 10, resource: inputs.temporal.response },
-                { binding: 11, resource: inputs.temporal.identity },
-              ]
-            : []),
         ],
       });
       const bindings = Object.freeze({ settings, group });
@@ -578,13 +536,15 @@ export class NativeExecutionBins {
    * or aborted. Queue ordering preserves prior submitted reads. This is a small
    * CPU-authored frame context upload, never a GPU readback/control round trip.
    */
-  updateGeneration(bindings: NativeExecutionBinsBindings, generation: number): void {
+  updateGeneration(bindings: NativeExecutionBinsBindings, generation: number, mrtVtPhase = 0xffffffff): void {
     if (this.state !== "ready" || !this.bindings.has(bindings)) {
       throw new Error("Native execution generation update requires a live owner input snapshot");
     }
     this.validateGeneration(generation);
     this.generationWord[0] = generation;
     this.device.queue.writeBuffer(bindings.settings, 16, this.generationWord);
+    this.mrtVtPhaseWord[0] = mrtVtPhase >>> 0;
+    this.device.queue.writeBuffer(bindings.settings, 40, this.mrtVtPhaseWord);
   }
 
   /** Caller must ensure the last encoding that used this snapshot has retired. */
@@ -600,10 +560,11 @@ export class NativeExecutionBins {
     }
   }
 
-  encode(encoder: GPUCommandEncoder, bindings?: NativeExecutionBinsBindings, fused?: {
-    readonly pipeline: GPUComputePipeline;
-    readonly receiver: GPUBindGroup;
-  }): void {
+  encode(
+    encoder: GPUCommandEncoder,
+    bindings?: NativeExecutionBinsBindings,
+    microDispatch?: NativeMicroDispatchArgs,
+  ): void {
     if (this.state !== "ready") {
       throw new Error("Native execution bins are not ready");
     }
@@ -614,37 +575,26 @@ export class NativeExecutionBins {
       throw new Error("Native execution bins require a live matching input snapshot");
     }
     encoder.clearBuffer(this.scratch!);
-    // Index tails are not read: each consumer uses its GPU count. Every bin
-    // record, including empty bins, is overwritten by finalize on every encode.
-    const dispatch = (
-      pipeline: GPUComputePipeline,
-      group: GPUBindGroup,
-      dimensions: readonly [number, number],
-      label: string,
-    ): void => {
-      const pass = beginNativeComputePass(encoder, 186, { label: `NativeSurface/bins ${label}` });
-      pass.setPipeline(pipeline);
-      pass.setBindGroup(0, group);
-      pass.dispatchWorkgroups(dimensions[0], dimensions[1]);
-      pass.end();
-    };
-    if (fused) {
-      const pass = beginNativeComputePass(encoder, 186, { label: "NativeSurface/bins and VSM receivers" });
-      pass.setPipeline(fused.pipeline);
-      pass.setBindGroup(0, fused.receiver);
-      pass.setBindGroup(1, bindings.group);
-      pass.dispatchWorkgroups(...this.plan.tiles);
-      pass.end();
+    const classifyPass = beginNativeComputePass(encoder, 186, { label: "NativeSurface/bins classify" });
+    classifyPass.setPipeline(this.countPipeline!);
+    classifyPass.setBindGroup(0, bindings.group);
+    if (microDispatch !== undefined) {
+      classifyPass.dispatchWorkgroupsIndirect(microDispatch.buffer, microDispatch.tilesOffset);
     } else {
-      dispatch(this.countPipeline!, bindings.group, this.plan.tiles, "classify");
+      classifyPass.dispatchWorkgroups(this.plan.tiles[0], this.plan.tiles[1]);
     }
+    classifyPass.end();
     const compactPass = beginNativeComputePass(encoder, 186, { label: "NativeSurface/bins finalize and scatter" });
     compactPass.setPipeline(this.finalizePipeline!);
     compactPass.setBindGroup(0, this.finalizeGroup!);
     compactPass.dispatchWorkgroups(1, 1);
     compactPass.setPipeline(this.scatterPipeline!);
     compactPass.setBindGroup(0, this.scatterGroup!);
-    compactPass.dispatchWorkgroups(...this.plan.tiles);
+    if (microDispatch !== undefined) {
+      compactPass.dispatchWorkgroupsIndirect(microDispatch.buffer, microDispatch.tilesOffset);
+    } else {
+      compactPass.dispatchWorkgroups(...this.plan.tiles);
+    }
     compactPass.end();
   }
 

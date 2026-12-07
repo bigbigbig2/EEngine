@@ -363,12 +363,11 @@ export async function runGiG2SponzaGpu() {
     assert.ok(viewState !== undefined, "default view state must be initialized");
     const surface = viewState.surface;
     const origEncode = surface.encode.bind(surface);
+    const origResolve = surface.encodeDeferredResolve.bind(surface);
     let tileCaptureReq = null;
     let hdrCaptureReq = null;
     const hdrBytesPerRow = Math.ceil((WIDTH * 8) / 256) * 256;
-    surface.encode = (encoder) => {
-      const st = surface.preparedState;
-      origEncode(encoder);
+    const captureAfter = (encoder, st) => {
       if (hdrCaptureReq !== null && st?.hdr) {
         const cb = hdrCaptureReq;
         hdrCaptureReq = null;
@@ -410,6 +409,16 @@ export async function runGiG2SponzaGpu() {
         encoder.copyBufferToBuffer(tileBuf, 0, tileRead, 0, tileBuf.size);
         cb(true);
       }
+    };
+    surface.encode = (encoder) => {
+      const st = surface.preparedState;
+      origEncode(encoder);
+      captureAfter(encoder, st);
+    };
+    surface.encodeDeferredResolve = (encoder, resolve) => {
+      const st = surface.preparedState;
+      origResolve(encoder, resolve);
+      captureAfter(encoder, st);
     };
 
     const captureTiles = async () => {

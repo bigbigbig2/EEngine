@@ -49,6 +49,6 @@ test("one production Renderer delegates topology to Frame Program and owns submi
 
 test("frame lowering connects the reconstruction and presentation owners", () => {
   const lowering = read("render", "program", "FrameProgramLowering.ts");
-  assert.match(lowering, /initial\.fsr3\.addToGraph/u);
+  assert.match(lowering, /initial\.nativeTaa\.addToGraph/u);
   assert.match(lowering, /owners\.present\.addToGraph/u);
 });

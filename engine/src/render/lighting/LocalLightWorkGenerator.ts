@@ -270,7 +270,6 @@ export class LocalLightWorkGenerator {
             buffer: { type: "storage" }
           })
         ),
-        { binding: 7, visibility: 4, texture: { sampleType: "uint" } },
         { binding: 8, visibility: 4, texture: { sampleType: "depth" } }
       ]
     });
@@ -584,7 +583,7 @@ export class LocalLightWorkGenerator {
     command: GPUCommandContext,
     frame: LocalLightWorkFrame,
     inputs?: {
-      visibility: GPUTextureView;
+      visibility?: GPUTextureView;
       depth: GPUTextureView;
       media?: {
         readonly parameters: GPUBuffer;
@@ -642,10 +641,9 @@ export class LocalLightWorkGenerator {
     if (frame.request.mode !== 2 || frame.request.publication.ids.length === 0) {
       return;
     }
-    const visibility = inputs?.visibility ?? frame.request.visibility;
     const depth = inputs?.depth ?? frame.request.depth;
-    if (!visibility || !depth) {
-      throw new Error("LocalLightWork requires this frame's raw winner and depth");
+    if (!depth) {
+      throw new Error("LocalLightWork requires this frame's raw depth");
     }
     const group = this.bindGroups.create(this.device, {
       layout: this.pipelines.get("bounds")!.getBindGroupLayout(0),
@@ -657,7 +655,6 @@ export class LocalLightWorkGenerator {
         { binding: 4, resource: { buffer: allocation.scratch } },
         { binding: 5, resource: allocation.lookupBinding },
         { binding: 6, resource: { buffer: allocation.indirect } },
-        { binding: 7, resource: visibility },
         { binding: 8, resource: depth }
       ]
     });
@@ -790,7 +787,7 @@ export class LocalLightWorkGenerator {
     job: { frame: LocalLightWorkFrame },
     products: { parameters: GPUBuffer; lookup: GPUBuffer; data: GPUBuffer },
     inputs: {
-      visibility: ResourceId;
+      visibility?: ResourceId;
       depth: ResourceId;
       database: ResourceId;
       lookup?: ResourceId;
@@ -820,7 +817,7 @@ export class LocalLightWorkGenerator {
     const data = graph.import_resource("LocalLightWork/data", { kind: "imported" }, products.data);
     const node = graph.add("LocalLightWork/generate", job, (current, resources, context) => {
       this.encode(context.encoder as GPUCommandContext, current.frame, {
-        visibility: resolveTextureView(resources.get(inputs.visibility)),
+        visibility: inputs.visibility !== undefined ? resolveTextureView(resources.get(inputs.visibility)) : undefined,
         depth: resolveTextureView(resources.get(inputs.depth)),
         media:
           inputs.media === undefined
@@ -839,7 +836,7 @@ export class LocalLightWorkGenerator {
       });
     });
     for (const input of [
-      inputs.visibility,
+      ...(inputs.visibility === undefined ? [] : [inputs.visibility]),
       inputs.depth,
       inputs.database,
       ...(inputs.media === undefined ? [] : [inputs.media.parameters, inputs.media.volumes]),

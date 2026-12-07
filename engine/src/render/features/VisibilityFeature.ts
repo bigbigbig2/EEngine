@@ -10,12 +10,14 @@ import { ShadowGeometryWork } from "../ShadowGeometryWork.js";
 import type { ViewGeometryBudget } from "../../gpu/ViewGeometryAbi.js";
 import {
   PackedVisibilityPass,
+  type PackedVisibilityBeginOutputs,
   type PackedVisibilityInputs,
   type PackedVisibilityJob,
   type PackedVisibilityLateRecheckInputs,
   type PackedVisibilityOutputs,
   type PackedVisibilityPreparationEvidence,
   type PackedVisibilityPrepareJob,
+  type PackedVisibilityScheme2BContext,
   type PreparedPackedVisibility
 } from "../passes/PackedVisibilityPass.js";
 
@@ -31,7 +33,7 @@ export class VisibilityFeature {
     this.implementation.validatePublication(runtime, frameBudget);
   }
   async preparePipelines(
-    runtime: Readonly<{ product: boolean; hierarchyMaxDepth: number }>,
+    runtime: Readonly<{ product: boolean; hierarchyMaxDepth: number; banks?: number }>,
     previousHzb: boolean,
     lateRecheck: boolean,
     shadow: boolean
@@ -72,6 +74,26 @@ export class VisibilityFeature {
   }
   get lastPreparation(): Readonly<PackedVisibilityPreparationEvidence> | null {
     return this.implementation.lastPreparation;
+  }
+  get lastExecution() {
+    return this.implementation.lastExecution;
+  }
+
+  addBeginToGraph(
+    graph: FrameGraph,
+    job: PackedVisibilityJob,
+    inputs: PackedVisibilityInputs
+  ): PackedVisibilityBeginOutputs {
+    return this.implementation.addBeginToGraph(graph, job, inputs);
+  }
+
+  addMainDrawToGraph(
+    graph: FrameGraph,
+    job: PackedVisibilityJob,
+    begun: PackedVisibilityBeginOutputs,
+    inputs: PackedVisibilityInputs
+  ): PackedVisibilityOutputs {
+    return this.implementation.addMainDrawToGraph(graph, job, begun, inputs);
   }
 
   addToGraph(
@@ -168,12 +190,14 @@ export class VisibilityFeature {
 }
 
 export type {
+  PackedVisibilityBeginOutputs,
   PackedVisibilityInputs,
   PackedVisibilityJob,
   PackedVisibilityLateRecheckInputs,
   PackedVisibilityOutputs,
   PackedVisibilityPreparationEvidence,
   PackedVisibilityPrepareJob,
+  PackedVisibilityScheme2BContext,
   PreparedPackedVisibility,
   GeometryHierarchyView,
   GpuAssetBindings,

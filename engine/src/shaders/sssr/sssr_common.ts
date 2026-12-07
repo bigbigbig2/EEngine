@@ -83,8 +83,8 @@ fn sssr_work_guide(surface: SssrWorkSurface) -> vec4f {
 fn sssr_work_pixel(surface: SssrWorkSurface) -> vec2u {
   return vec2u(surface.pixel % frame.dimensions.x, surface.pixel / frame.dimensions.x);
 }
-fn sssr_work_identity(surface: SssrWorkSurface) -> vec4u {
-  return textureLoad(work_identity, vec2i(sssr_work_pixel(surface)), 0);
+fn sssr_work_identity(surface: SssrWorkSurface) -> u32 {
+  return textureLoad(work_identity, vec2i(sssr_work_pixel(surface)), 0).x;
 }
 ${SSSR_RECEIVER_WGSL}
 ${SSSR_COLOR_WGSL}
@@ -149,6 +149,62 @@ fn sssr_bilinear_weights(fraction: vec2f) -> vec4f {
   return vec4f((1.0 - fraction.x) * (1.0 - fraction.y),
     fraction.x * (1.0 - fraction.y), (1.0 - fraction.x) * fraction.y,
     fraction.x * fraction.y);
+}
+`;
+
+/** Compact Group 0 common layout for SSSR/temporal (omits unused receivers & depth_hierarchy to stay <= 8 Core SBs). */
+export const SSSR_TEMPORAL_COMMON_WGSL = /* wgsl */ `
+${SSSR_FRAME_WGSL}
+@group(0) @binding(0) var<uniform> frame: SssrFrame;
+@group(0) @binding(3) var<storage, read> current_exposure: array<f32>;
+@group(0) @binding(4) var<storage, read> previous_exposure: array<f32>;
+${SSSR_WORK_SURFACE_WGSL}
+@group(0) @binding(5) var<storage, read> work_surface: array<SssrWorkSurface>;
+@group(0) @binding(6) var work_identity: texture_2d<u32>;
+@group(0) @binding(7) var final_depth: texture_depth_2d;
+fn sssr_work_index(pixel: vec2u) -> u32 {
+  return pixel.y * frame.work.x + pixel.x;
+}
+fn sssr_work_clamp(pixel: vec2i) -> vec2i {
+  return clamp(pixel, vec2i(0), vec2i(frame.work.xy) - vec2i(1));
+}
+fn sssr_work_guide(surface: SssrWorkSurface) -> vec4f {
+  let packed = select(surface.base, surface.coat, frame.dimensions.w == 1u);
+  return vec4f(unpack2x16float(packed.x), unpack2x16float(packed.y));
+}
+fn sssr_work_pixel(surface: SssrWorkSurface) -> vec2u {
+  return vec2u(surface.pixel % frame.dimensions.x, surface.pixel / frame.dimensions.x);
+}
+fn sssr_work_identity(surface: SssrWorkSurface) -> u32 {
+  return textureLoad(work_identity, vec2i(sssr_work_pixel(surface)), 0).x;
+}
+${SSSR_COLOR_WGSL}
+fn sssr_finite3(value: vec3f) -> bool {
+  return all(abs(value) <= vec3f(3.402823466e38));
+}
+fn sssr_inside(uv: vec2f) -> bool {
+  return all(uv > vec2f(0.0)) && all(uv < vec2f(1.0));
+}
+fn sssr_normalize(value: vec3f) -> vec3f {
+  return value * inverseSqrt(max(dot(value, value), 1e-20));
+}
+fn sssr_project(position: vec3f, matrix: mat4x4f) -> vec3f {
+  let clip = matrix * vec4f(position, 1.0);
+  let ndc = clip.xyz / clip.w;
+  return vec3f(ndc.xy * vec2f(0.5, -0.5) + vec2f(0.5), ndc.z);
+}
+fn sssr_unproject(position: vec3f, matrix: mat4x4f) -> vec3f {
+  let clip = matrix * vec4f(position.xy * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0), position.z, 1.0);
+  return clip.xyz / clip.w;
+}
+fn sssr_linear_depth(uv: vec2f, depth: f32, inverse: mat4x4f) -> f32 {
+  return abs(sssr_unproject(vec3f(uv, depth), inverse).z);
+}
+fn sssr_uv(pixel: vec2i) -> vec2f {
+  return (vec2f(pixel) + vec2f(0.5)) / vec2f(frame.dimensions.xy);
+}
+fn sssr_luma(radiance: vec3f) -> f32 {
+  return max(dot(radiance / current_exposure[0], vec3f(0.299, 0.587, 0.114)), 0.001);
 }
 `;
 

@@ -280,8 +280,8 @@ function fixture(cold) {
             this.destroyed = true;
           },
         };
-        if (descriptor.format === "rg32uint") {
-          texture.words = new Uint32Array(descriptor.size[0] * descriptor.size[1] * 2);
+        if (descriptor.format === "rgba16uint") {
+          texture.words = new Uint16Array(descriptor.size[0] * descriptor.size[1] * 4);
         }
         textures.push(texture);
         return texture;
@@ -342,8 +342,8 @@ function fixture(cold) {
             const [x, y] = to.origin;
             const offset = from.offset ?? 0;
             for (let row = 0; row < height; row++) {
-              const source = new Uint32Array(from.buffer.bytes, offset + row * from.bytesPerRow, width * 2);
-              to.texture.words.set(source, ((y + row) * 1024 + x) * 2);
+              const source = new Uint16Array(from.buffer.bytes, offset + row * from.bytesPerRow, width * 4);
+              to.texture.words.set(source, ((y + row) * 1024 + x) * 4);
             }
           }
         });
@@ -497,9 +497,9 @@ test("new image VT NPOT baked fallback straddle, coalesced table propagation, an
       route.mips[4].base,
       route.mips[5].base,
     ]);
-    assert.equal(vt.table.words[page.id * 2], tail.slot);
-    assert.equal((vt.table.words[page.id * 2 + 1] >>> 24) & 0x7f, 5);
-    assert.equal(vt.table.words[page.id * 2 + 1] >>> 31, 0);
+    assert.equal(vt.table.words[page.id * 4], tail.slot);
+    assert.equal(vt.table.words[page.id * 4 + 3] & 0xf, 5);
+    assert.equal((vt.table.words[page.id * 4 + 3] >>> 4) & 1, 0);
     // Upload coarseLeft (mip 3, x=0): fineLeft gets direct fallback to coarseLeft (straddle=0),
     // while page (mip 2, x=2) straddles coarseLeft + coarseRight so it retains tail with straddle=1.
     vt.observe({ frame: 1, view: 0, snapshot: vt.snapshot, wanted: [coarseLeft.id], used: [] });
@@ -510,11 +510,11 @@ test("new image VT NPOT baked fallback straddle, coalesced table propagation, an
     uploadCoarse.finish();
     uploadCoarse.complete();
     await tick();
-    assert.equal(vt.table.words[fineLeft.id * 2], coarseLeft.slot);
-    assert.equal((vt.table.words[fineLeft.id * 2 + 1] >>> 24) & 0x7f, 3);
-    assert.equal(vt.table.words[fineLeft.id * 2 + 1] >>> 31, 0);
-    assert.equal(vt.table.words[page.id * 2], tail.slot);
-    assert.equal(vt.table.words[page.id * 2 + 1] >>> 31, 1);
+    assert.equal(vt.table.words[fineLeft.id * 4], coarseLeft.slot);
+    assert.equal(vt.table.words[fineLeft.id * 4 + 3] & 0xf, 3);
+    assert.equal((vt.table.words[fineLeft.id * 4 + 3] >>> 4) & 1, 0);
+    assert.equal(vt.table.words[page.id * 4], tail.slot);
+    assert.equal((vt.table.words[page.id * 4 + 3] >>> 4) & 1, 1);
     const shadowBeforeAbort = vt.table.words.slice();
     // Now observe fine page and verify abort rolls back slot, mappingGeneration, and tableShadow.
     vt.observe({ frame: 3, view: 0, snapshot: vt.snapshot, wanted: [page.id], used: [] });
@@ -529,8 +529,8 @@ test("new image VT NPOT baked fallback straddle, coalesced table propagation, an
     command.abort();
     assert.equal(pool.free.length, before);
     assert.equal(vt.mappingGeneration(), revisionBefore);
-    assert.equal(vt.tableShadow[page.id * 2], shadowBeforeAbort[page.id * 2]);
-    assert.equal(vt.tableShadow[page.id * 2 + 1], shadowBeforeAbort[page.id * 2 + 1]);
+    assert.equal(vt.tableShadow[page.id * 4], shadowBeforeAbort[page.id * 4]);
+    assert.equal(vt.tableShadow[page.id * 4 + 3], shadowBeforeAbort[page.id * 4 + 3]);
     assert.equal(page.slot, 0xffffffff);
   } finally {
     vt.destroy();

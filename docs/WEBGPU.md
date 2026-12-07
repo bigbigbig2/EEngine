@@ -54,7 +54,7 @@ WebGPU 规范规定的 **Core 保证默认下限** 较为保守，但桌面独�
 | `maxStorageTexturesPerShaderStage` | `4` | `8` 以上 | 按需协商至 `<= 8`；不假设超过 adapter 上限 |
 | `maxStorageBuffersPerShaderStage` | `8` | `10`–`16`+ | 桌面管线按需协商（如 `10`–`16`），尽量收紧以减少绑定税 |
 | `maxSampledTexturesPerShaderStage` | `16` | `32`–`64`+ | 材质 `texture_2d_array` Bank 默认控制在 `<= 16`（保最大兼容），必要时按 `adapter.limits` 扩展 |
-| `maxColorAttachmentBytesPerSample` | `32 B` | `64 B`+ | **Fast Opaque MRT 坚持 `<= 16 B`** 吃满硬件 DCC 压缩；Extended MRT 保持 `<= 32 B`（零 extra limit 依赖），仅特殊诊断按需协商 |
+| `maxColorAttachmentBytesPerSample` | `32 B` | `64 B`+ | WebGPU 规范中 `rgba8unorm` 计为 **`8 B`**（非 4 B）、`rg32uint = 8 B`、`rgba32uint = 16 B`：**Fast Opaque MRT (`RT0+RT1+RT2`) = `24 B <= 32 B Core`** 吃满硬件 DCC；Extended MRT (`+RT3`) = `40 B` 按需协商至 `min(64, adapter)`（缺失时回退至 Compute） |
 
 WebGPU 规范保证 core adapter 至少支持 BC，或同时支持 ETC2 与 ASTC；Cooker 必须生成有声明的 variant，Asset Store 再按实际启用能力选择。各现役管线按自身实际 Kernel 声明 `requiredFeatures` 与 `requiredLimits`。
 
@@ -88,6 +88,7 @@ Immediate Data 与 Transient Attachments 已进入 2026 WebGPU/WGSL 规范并在
   - `immediate_address_space`（Chrome 149–150）：配合 `setImmediates()`；
   - `buffer_view`（Chrome 153–154）：允许 `bufferView<T>()` / `bufferArrayView<T>()` 对紧凑几何/材质缓冲做零拷贝多类型视图解释；
   - `fragment_depth`（Chrome 155–156）：允许在 `@builtin(frag_depth)` 声明 `less` / `greater` 深度模式**同时保留硬件 Early-Z**。
+- **Fragment UAV 与 Early-Z 硬件铁律（波次 2 D3D12/Dawn 实测验证）**：WGSL 暂无 `[earlydepthstencil]` 属性；一旦 Fragment Shader 绑定任何 `var<storage, read_write>`（UAV，例如 VT 反馈写），D3D12/HLSL 驱动会强制退化为 **Late-Z**，导致 `depthCompare: "equal"` 硬件 Early-Z 剔除彻底失效（实测 Fast HW MRT 暴涨 `4.4×`：`2.07 → 9.06 ms`）。凡依赖 Early-Z 的硬件 MRT 着色器必须保持 **100% 无 UAV**，将稀疏反馈等副写迁至独立 Compute 探针。
 - `subgroup-size-control` 隐式依赖 `subgroups`；`texture-formats-tier2` 隐式依赖 `texture-formats-tier1`，`texture-formats-tier1` 隐式依赖 `rg11b10ufloat-renderable`。未启用 `subgroup-size-control` 时，算法必须覆盖 `subgroupMinSize..subgroupMaxSize`，不得硬编码 32/64 lanes。
 - f16 不能承载 VisibilityKey、稳定 handle、队列计数、depth comparison、world position accumulation 或 history identity；每个 f16 specialization 都要有数值误差和性能证据。
 

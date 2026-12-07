@@ -22,7 +22,7 @@ struct Reconstruction {
 }
 fn reconstruct(pixel: vec2u, receiver: SssrReceiver) -> Reconstruction {
   var result: Reconstruction;
-  let current_id = textureLoad(identity, vec2i(pixel), 0);
+  let current_id = textureLoad(identity, vec2i(pixel), 0).x;
   let uv = sssr_uv(vec2i(pixel));
   let position = sssr_unproject(vec3f(uv, sssr_depth(vec2i(pixel))), frame.inv_projection);
   let normal_base = sssr_normalize(receiver.base.xyz);
@@ -39,7 +39,7 @@ fn reconstruct(pixel: vec2u, receiver: SssrReceiver) -> Reconstruction {
       continue;
     }
     let surface = work_surface[sssr_work_index(vec2u(sample_pixel))];
-    if (surface.z <= 0.0 || any(sssr_work_identity(surface) != current_id)) {
+    if (surface.z <= 0.0 || sssr_work_identity(surface) != current_id) {
       continue;
     }
     let sample_position = sssr_unproject(vec3f(sssr_uv(vec2i(sssr_work_pixel(surface))), surface.z), frame.inv_projection);

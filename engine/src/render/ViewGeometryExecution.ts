@@ -1,7 +1,22 @@
 import {
+  nativePacketDepthIdPipelineDescriptor,
+  nativePacketMrtPipelineDescriptor,
   nativePacketPipelineDescriptor,
+  nativeWindVelocityPipelineDescriptor,
   prepareNativePacketPipelines
 } from "../gpu/NativePacketPipelines.js";
+import {
+  NATIVE_TEMPORAL_IDENTITY_FORMAT,
+  NATIVE_TEMPORAL_SKY_SENTINEL
+} from "../gpu/FinalPixelAbi.js";
+import { GpuBindGroupCache } from "../gpu/GpuBindGroupResourceCache.js";
+import {
+  NATIVE_SURFACE_WEATHER_OCCLUSION_BINDING,
+  NATIVE_SURFACE_WEATHER_UNIFORM_BINDING
+} from "../shaders/native/native_surface_weather.js";
+import { NATIVE_CANOPY_VOLUME_BINDING } from "../shaders/foliage/foliage_optics.js";
+import { nativeExecutionDispatch } from "./surface/NativeExecutionBins.js";
+import type { DeferredGbufSet } from "./surface/NativeSurface.js";
 import type { GraphicsContext } from "../gpu/GraphicsContext.js";
 import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import type { GpuRenderWorldRuntime } from "../gpu/GpuRenderWorld.js";
@@ -10,6 +25,7 @@ import type { GpuNativeMaterialPublication } from "../gpu/GpuNativeMaterialPubli
 import type { GeometryHierarchyView } from "../geometry/GeometryHierarchy.js";
 import type { ResourceHandle } from "../gpu/ResourceAccounting.js";
 import { GPU_FRAME_INSTANCE_STRIDE } from "../gpu/GpuFrameInstanceAbi.js";
+import { activeGeometryBankCount } from "../gpu/GeometryProductBytePool.js";
 import {
   GPU_INSTANCE_FLAGS,
   GPU_INSTANCE_RECORD_OFFSETS,
@@ -46,7 +62,11 @@ import {
   VIEW_GEOMETRY_CULL_INSTANCES_WGSL,
   VIEW_GEOMETRY_EMIT_SEEDS_WGSL
 } from "../shaders/view_geometry_cull.js";
-import { nativePacketVisibilityShader } from "../shaders/native/native_packet_visibility.js";
+import {
+  nativePacketMrtShader,
+  nativePacketVisibilityShader,
+  nativeWindVelocityShader
+} from "../shaders/native/native_packet_visibility.js";
 import { GEOMETRY_PAGE_DEMAND_MAX_RECORD_CAPACITY_V1 } from "../gpu/GeometryPageDemandAbiV1.js";
 import { beginNativeComputePass, beginNativeRenderPass } from "../devtools/NativeScopes.js";
 import type { OctahedralImpostorPass } from "./foliage/OctahedralImpostorPass.js";
@@ -75,7 +95,7 @@ interface PipelinePack {
   readonly ready: Promise<void>;
 }
 const packs = new WeakMap<GPUDevice, Map<string, PipelinePack>>();
-const bankProfile = (device: GPUDevice) => 4;
+const bankProfile = (device: GPUDevice, explicit?: number) => explicit ?? activeGeometryBankCount(device);
 /** Plan inputs per traversal plan page; see GeometryTraversalPlanPages. */
 const TRAVERSAL_PLAN_PAGE_INSTANCES = 1024;
 
@@ -113,7 +133,7 @@ export function viewGeometryLayoutEntries(banks: number) {
     write(9)
   ];
   const emitSeeds = [uniform(0, 128), read(1), read(2), read(3), read(4), write(5)];
-  const instance = [uniform(0, 624), uniform(1, 16), read(2), read(3), write(4)];
+  const instance = [uniform(0, 16), read(1), read(2), write(3), read(4), write(5)];
   const selection = [
     uniform(0, 256),
     uniform(1, 128),
@@ -122,9 +142,9 @@ export function viewGeometryLayoutEntries(banks: number) {
     read(4),
     write(5),
     write(6),
-    write(7)
+    write(7),
+    read(8)
   ];
-  for (let i = 0; i < banks; i++) selection.push(read(8 + i));
   const hzb: GPUBindGroupLayoutEntry[] = [
     { binding: 0, visibility: 4, texture: { sampleType: "unfilterable-float" } },
     write(1),
@@ -132,7 +152,7 @@ export function viewGeometryLayoutEntries(banks: number) {
     read(3)
   ];
   const dispatch = [write(0)];
-  const packet = [uniform(0, 32), write(1), read(2), read(3), read(4), write(5), write(6)];
+  const packet = [uniform(0, 112), write(1), read(2), read(3), read(4), write(5), write(6)];
   for (let i = 0; i < banks; i++) packet.push(read(7 + i));
   return {
     cullGroups,
@@ -176,9 +196,9 @@ export function viewGeometryStorageBuffersPerStage(banks: number) {
   );
 }
 
-function pipelinePack(graphics: GraphicsContext): PipelinePack {
+function pipelinePack(graphics: GraphicsContext, explicitBanks?: number): PipelinePack {
   const device = graphics.device,
-    banks = bankProfile(device),
+    banks = bankProfile(device, explicitBanks),
     provoking = provokingProfile(device);
   let profiles = packs.get(device);
   if (!profiles) packs.set(device, (profiles = new Map()));
@@ -296,7 +316,7 @@ function pipelinePack(graphics: GraphicsContext): PipelinePack {
     "finalize_packet"
   ].map((entry, index) =>
     compute(`Geometry/${entry}`, packetModule, entry,
-      index === 0 ? [packetLayout, dispatchLayout] : [packetLayout])
+      index === 0 || index === 4 ? [packetLayout, dispatchLayout] : [packetLayout])
   );
   const ready = Promise.all([
     cullGroups.prepare(),
@@ -339,6 +359,48 @@ interface Route {
   readonly pipeline: GPURenderPipeline;
   readonly groups: readonly GPUBindGroup[];
   readonly bin: number;
+}
+interface MrtRoute {
+  readonly pipeline: GPURenderPipeline;
+  readonly bin: number;
+  readonly group0: GPUBindGroup;
+  readonly group3: GPUBindGroup;
+  readonly group1Layout: GPUBindGroupLayout;
+  readonly group1StaticEntries: readonly GPUBindGroupEntry[];
+  readonly group1Static?: GPUBindGroup;
+  readonly needsPhysicalSun: boolean;
+  readonly needsSurfaceWeather: boolean;
+  readonly needsFoliageOptics: boolean;
+  readonly group2Layout: GPUBindGroupLayout;
+  readonly group2StaticEntries: readonly GPUBindGroupEntry[];
+  readonly group2Static?: GPUBindGroup;
+  readonly usesVt: boolean;
+}
+interface WindVelocityRoute {
+  readonly pipeline: GPURenderPipeline;
+  readonly group0: GPUBindGroup;
+  readonly bin: number;
+}
+export interface ViewGeometryScheme2BFrame {
+  readonly enable: boolean;
+  readonly mipBias?: number;
+  readonly frameIndex: number;
+  readonly lightingMode?: number;
+  readonly temporalActive?: boolean;
+  readonly vtFeedbackActive?: boolean;
+}
+export interface ViewGeometryScheme2BOptions {
+  readonly mrt: DeferredGbufSet;
+  readonly clearRt2: boolean;
+  readonly onRt2Cleared?: () => void;
+  readonly vtFeedback?: GPUBuffer;
+  readonly surfaceWeatherUniform?: GPUBuffer;
+  readonly precipitationOcclusionPacked?: GPUBuffer;
+  readonly canopyVolumeBuffer?: GPUBuffer | null;
+  readonly physicalSunBuffer?: GPUBuffer | null;
+  readonly neutralSurfaceWeatherUniform: GPUBuffer;
+  readonly neutralSurfaceWeatherOcclusion: GPUBuffer;
+  readonly neutralCanopyVolume: GPUBuffer;
 }
 interface Batch {
   readonly first: number;
@@ -383,6 +445,14 @@ export interface ViewGeometryFrame {
   readonly impostorHysteresis?: number;
   /** Lazy pass owner encoding Scope 330 indirect args + hysteresis bitmap stamp when impostors are active. */
   readonly impostorPass?: OctahedralImpostorPass;
+  /** Optional ping-pong temporal revision table stamped by `view_geometry_instances` on the main opaque view. */
+  readonly temporalRevs?: Readonly<{
+    buffer: GPUBuffer;
+    currBase: number;
+    capacity: number;
+  }>;
+  /** Optional Scheme 2B hybrid HW Large-Tri MRT + Micro-Tri VisBuffer routing settings. */
+  readonly scheme2b?: ViewGeometryScheme2BFrame;
 }
 
 export interface ViewGeometryImpostorBindings {
@@ -396,14 +466,15 @@ export interface ViewGeometryImpostorBindings {
  * No submit or same-frame visibility readback. World topology and material
  * changes recreate this owner only at a submitted retirement boundary. */
 export class ViewGeometryExecution {
-  static preparePipelines(graphics: GraphicsContext): Promise<void> {
-    return pipelinePack(graphics).ready;
+  static preparePipelines(graphics: GraphicsContext, banks?: number): Promise<void> {
+    return pipelinePack(graphics, banks).ready;
   }
   static prepareRasterPipelines(
     graphics: GraphicsContext,
-    publication: GpuNativeMaterialPublication
+    publication: GpuNativeMaterialPublication,
+    banks?: number
   ): Promise<void> {
-    return prepareNativePacketPipelines(graphics, publication);
+    return prepareNativePacketPipelines(graphics, publication, banks);
   }
 
   readonly capacity: ViewGeometryCapacity;
@@ -436,6 +507,16 @@ export class ViewGeometryExecution {
   readonly #dispatchGroup: GPUBindGroup;
   readonly demand: GeometryDemandSnapshot;
   readonly feedback: GPUBuffer;
+  /** GPU indirect dispatch arguments for micro-tri auto-skip (tilesOffset = 40, denseOffset = 52). */
+  get microDispatchArgs(): GPUBuffer {
+    return this.#dispatchArguments;
+  }
+  get hasScheme2BMrtRoutes(): boolean {
+    return this.#fastMrtRoutes.length > 0 || this.#extMrtRoutes.length > 0;
+  }
+  get visBinCount(): number {
+    return this.#visBinCount;
+  }
   get currentGeneration(): number {
     return this.#currentGeneration;
   }
@@ -465,6 +546,8 @@ export class ViewGeometryExecution {
   readonly #cullSettings: GPUBuffer;
   readonly #cullDispatch: GPUBuffer;
   readonly #emptyBitmap: GPUBuffer;
+  readonly #dummyInstanceRevs: GPUBuffer;
+  #boundInstanceRevs?: GPUBuffer;
   #visibleGroups!: GPUBuffer;
   #visibleGroupsCapacity = 0;
   #visibleSlots!: GPUBuffer;
@@ -497,15 +580,28 @@ export class ViewGeometryExecution {
   readonly #demandMask: GPUBuffer;
   #instanceGroup!: GPUBindGroup;
   readonly #packetGroup: GPUBindGroup;
+  readonly #visBinCount: number;
   readonly #routes: readonly Route[];
   readonly #rasterBundles: readonly GPURenderBundle[] | null;
+  readonly #depthIdRoutes: readonly Route[];
+  readonly #depthIdBundles: readonly GPURenderBundle[] | null;
+  readonly #fastMrtRoutes: readonly MrtRoute[];
+  readonly #extMrtRoutes: readonly MrtRoute[];
+  readonly #mrtBindGroups = new GpuBindGroupCache();
+  readonly #windVelocityRoutes: readonly WindVelocityRoute[];
+  readonly #windVelocityGroup1Layout?: GPUBindGroupLayout;
+  readonly #windVelocityGroups = new WeakMap<GPUBuffer, GPUBindGroup>();
   readonly #controlWords = new Uint32Array(VIEW_GEOMETRY_CONTROL_BYTES / 4);
   readonly #shadowFlag = new Float32Array(1);
   readonly #cullWords = new Uint32Array(VIEW_CULL_SETTINGS_WORDS);
   readonly #cullFloats = new Float32Array(this.#cullWords.buffer);
   readonly #instanceWords = new Uint32Array(4);
   readonly #packetWords = new Uint32Array(8);
+  readonly #scheme2bWords = new Uint32Array(4);
+  readonly #rasterViewportWord = new Uint32Array(1);
   readonly #rasterPayloadWords = new Uint32Array(4);
+  readonly #mrtParamWords = new Uint32Array(4);
+  readonly #mrtParamFloats = new Float32Array(this.#mrtParamWords.buffer);
   #batches: readonly Batch[] = [];
   readonly #hzbGroups = new WeakMap<GPUTextureView, WeakMap<GPUBuffer, GPUBindGroup>>();
   readonly #emptyShadowTiles: GPUBuffer;
@@ -545,7 +641,7 @@ export class ViewGeometryExecution {
       }
     }
     this.#mainForPatch = mainForPatch;
-    this.#pack = pipelinePack(graphics);
+    this.#pack = pipelinePack(graphics, product.banks.length);
     this.#pack.cullGroups.requirePrepared();
     this.#pack.prepareCullInstances.requirePrepared();
     this.#pack.prepareSnapshot.requirePrepared();
@@ -556,10 +652,12 @@ export class ViewGeometryExecution {
     this.#pack.selection.forEach((pipeline) => pipeline.requirePrepared());
     this.#pack.packet.forEach((pipeline) => pipeline.requirePrepared());
     const publication = runtime.nativeMaterials.publication;
-    const bins =
+    this.#visBinCount =
       (role === "transparent"
         ? publication.transparentRoutes.length
         : publication.rasterClasses.length) * 2;
+    const mrtBins = raster && role === "opaque" ? publication.mrtClasses.length * 2 : 0;
+    const bins = this.#visBinCount + mrtBins;
     const members = graphics.gpu_scene.geometryTraversalMembers(runtime.instanceHandle);
     const initialRecords = graphics.gpu_scene.geometryTraversalRecords(runtime.instanceHandle);
     const initialRequiredFlags = (role === "transparent" ? GPU_INSTANCE_FLAGS.Transparent : 0) >>> 0;
@@ -706,8 +804,8 @@ export class ViewGeometryExecution {
       // scratch. Its indirect consumer layouts also exclude writable args.
       this.#dispatchArguments = buffer(
         "View geometry ordered dispatch arguments",
-        48,
-        GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.INDIRECT
+        64,
+        GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC | GPUBufferUsage.INDIRECT
       );
       this.#dispatchGroup = device.createBindGroup({
         layout: this.#pack.dispatchLayout,
@@ -716,7 +814,7 @@ export class ViewGeometryExecution {
       this.#view = buffer("View LOD/frustum snapshot", 256, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
       this.#rasterView = buffer(
         "View raster snapshot",
-        160,
+        176,
         GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
       );
       this.#cullSettings = buffer(
@@ -730,6 +828,7 @@ export class ViewGeometryExecution {
         GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.INDIRECT
       );
       this.#emptyBitmap = buffer("View empty visibility bitmap", 4, GPUBufferUsage.STORAGE);
+      this.#dummyInstanceRevs = buffer("View dummy instance revisions", 16, GPUBufferUsage.STORAGE);
       this.#emptyShadowTiles = this.allocate(
         "Geometry/no shadow domain",
         SHADOW_TILE_DOMAIN_BYTES,
@@ -742,7 +841,7 @@ export class ViewGeometryExecution {
       );
       this.#packetSettings = buffer(
         "View packet settings",
-        32,
+        112,
         GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
       );
       const initialGroups = graphics.gpu_scene.instanceGroups(runtime.instanceHandle);
@@ -807,9 +906,24 @@ export class ViewGeometryExecution {
       const builtRoutes =
         raster && role === "opaque"
           ? this.createRoutes(publication, product.banks)
-          : { routes: [], bundles: null };
+          : {
+              routes: [],
+              bundles: null,
+              depthIdRoutes: [],
+              depthIdBundles: null,
+              fastMrtRoutes: [],
+              extMrtRoutes: [],
+              windVelocityRoutes: [],
+              windVelocityGroup1Layout: undefined
+            };
       this.#routes = builtRoutes.routes;
       this.#rasterBundles = builtRoutes.bundles;
+      this.#depthIdRoutes = builtRoutes.depthIdRoutes;
+      this.#depthIdBundles = builtRoutes.depthIdBundles;
+      this.#fastMrtRoutes = builtRoutes.fastMrtRoutes;
+      this.#extMrtRoutes = builtRoutes.extMrtRoutes;
+      this.#windVelocityRoutes = builtRoutes.windVelocityRoutes;
+      this.#windVelocityGroup1Layout = builtRoutes.windVelocityGroup1Layout;
       this.transparent =
         role === "opaque" && publication.transparentRoutes.length > 0
           ? new ViewGeometryExecution(
@@ -1038,7 +1152,7 @@ export class ViewGeometryExecution {
             this.#seeds,
             selectionOutput,
             this.#rejects,
-            ...product.banks
+            this.scene.instances
           ].map((buffer, index) => ({ binding: index + 2, resource: { buffer } }))
         ]
       });
@@ -1079,13 +1193,20 @@ export class ViewGeometryExecution {
     }
   }
 
-  private rebuildInstanceBindGroup(): void {
+  private rebuildInstanceBindGroup(revBuffer?: GPUBuffer): void {
     const slotSource = this.#mainForPatch !== undefined ? this.#patchSlots : this.#visibleSlots;
+    const revs = revBuffer ?? this.#boundInstanceRevs ?? this.#dummyInstanceRevs;
+    this.#boundInstanceRevs = revs;
     this.#instanceGroup = this.graphics.device.createBindGroup({
       layout: this.#pack.instanceLayout,
-      entries: [this.camera, this.#instanceSettings, this.scene.instances, slotSource, this.instances].map(
-        (value, binding) => ({ binding, resource: { buffer: value } })
-      )
+      entries: [
+        this.#instanceSettings,
+        this.scene.instances,
+        slotSource,
+        this.instances,
+        this.runtime.nativeMaterials!.publication.data,
+        revs
+      ].map((value, binding) => ({ binding, resource: { buffer: value } }))
     });
   }
 
@@ -1340,16 +1461,55 @@ export class ViewGeometryExecution {
   private createRoutes(
     publication: GpuNativeMaterialPublication,
     banks: readonly GPUBuffer[]
-  ): { routes: readonly Route[]; bundles: readonly GPURenderBundle[] | null } {
+  ): {
+    routes: readonly Route[];
+    bundles: readonly GPURenderBundle[] | null;
+    depthIdRoutes: readonly Route[];
+    depthIdBundles: readonly GPURenderBundle[] | null;
+    fastMrtRoutes: readonly MrtRoute[];
+    extMrtRoutes: readonly MrtRoute[];
+    windVelocityRoutes: readonly WindVelocityRoute[];
+    windVelocityGroup1Layout?: GPUBindGroupLayout;
+  } {
     const device = this.graphics.device,
-      routes: Route[] = [];
+      routes: Route[] = [],
+      depthIdRoutes: Route[] = [],
+      fastMrtRoutes: MrtRoute[] = [],
+      extMrtRoutes: MrtRoute[] = [],
+      windVelocityRoutes: WindVelocityRoute[] = [];
     let totalRoutes = 0;
+    let hasWindRoutes = false;
     for (const route of publication.rasterClasses) {
+      if (route.wind) hasWindRoutes = true;
       for (let side = 0; side < 2; side++) {
         if ((route.sides & (1 << side)) !== 0) totalRoutes++;
       }
     }
-    if (totalRoutes === 0) return { routes, bundles: null };
+    for (const mrtClass of publication.mrtClasses) {
+      if (mrtClass.wind) hasWindRoutes = true;
+      for (let side = 0; side < 2; side++) {
+        if ((mrtClass.sides & (1 << side)) !== 0) totalRoutes++;
+      }
+    }
+    if (totalRoutes === 0) {
+      return {
+        routes,
+        bundles: null,
+        depthIdRoutes,
+        depthIdBundles: null,
+        fastMrtRoutes,
+        extMrtRoutes,
+        windVelocityRoutes,
+        windVelocityGroup1Layout: undefined
+      };
+    }
+    const windShader = hasWindRoutes ? nativeWindVelocityShader(banks.length, this.capacity.provoking) : undefined;
+    const windVelocityGroup0Layout = windShader
+      ? this.graphics.pipeline_layouts.obtainBindGroupLayout({ entries: windShader.groups[0]! })
+      : undefined;
+    const windVelocityGroup1Layout = windShader
+      ? this.graphics.pipeline_layouts.obtainBindGroupLayout({ entries: windShader.groups[1]! })
+      : undefined;
     const stride = Math.max(256, Number(device.limits.minUniformBufferOffsetAlignment ?? 256));
     const strideWords = stride / 4;
     const routeConstants = this.allocate(
@@ -1359,6 +1519,7 @@ export class ViewGeometryExecution {
     );
     const routeConstantWords = new Uint32Array(totalRoutes * strideWords);
     let routeCursor = 0;
+    const rasterInputsByClass: Array<GPUBuffer | undefined> = [];
     for (let rasterClass = 0; rasterClass < publication.rasterClasses.length; rasterClass++) {
       const route = publication.rasterClasses[rasterClass]!;
       const shader = nativePacketVisibilityShader(
@@ -1383,6 +1544,7 @@ export class ViewGeometryExecution {
           )
         : undefined;
       if (inputs) device.queue.writeBuffer(inputs, 0, route.frameInputs);
+      rasterInputsByClass.push(inputs);
       const group1Entries: GPUBindGroupEntry[] = [];
       if (route.hashed && this.graphics.foliage.sampling === "fast") {
         group1Entries.push({ binding: 0, resource: this.graphics.foliageNoise.view });
@@ -1394,6 +1556,9 @@ export class ViewGeometryExecution {
           { binding: 2, resource: wind.textureView },
           { binding: 3, resource: wind.sampler }
         );
+      }
+      if (route.wind || route.hashed) {
+        group1Entries.push({ binding: 4, resource: { buffer: this.scene.instances } });
       }
       const common = [
         device.createBindGroup({ layout: layouts[1]!, entries: group1Entries }),
@@ -1434,14 +1599,190 @@ export class ViewGeometryExecution {
           nativePacketPipelineDescriptor(shader, side ? "none" : "back")
         );
         routes.push({ pipeline, groups: [group, ...common], bin });
+        if (route.wind && windShader) {
+          const windPipeline = this.graphics.render_pipelines.requirePrepared(
+            nativeWindVelocityPipelineDescriptor(windShader, side ? "none" : "back")
+          );
+          windVelocityRoutes.push({ pipeline: windPipeline, group0: group, bin });
+        }
       }
     }
+
+    // Scheme 2B: HW Large-Tri Depth+ID Prepass (Step 1a) & Fast/Extended MRT (Step 2a/2b).
+    const depthShadersByRaster = new Map<
+      number,
+      {
+        readonly depthIdShader: ReturnType<typeof nativePacketVisibilityShader>;
+        readonly group0Layout: GPUBindGroupLayout;
+        readonly common: readonly GPUBindGroup[];
+      }
+    >();
+    const obtainDepthRasterClass = (rasterIndex: number) => {
+      let entry = depthShadersByRaster.get(rasterIndex);
+      if (entry) return entry;
+      const route = publication.rasterClasses[rasterIndex]!;
+      const depthIdShader = nativePacketVisibilityShader(
+        route.program,
+        route.layoutEntries,
+        banks.length,
+        this.capacity.provoking,
+        undefined,
+        false,
+        this.graphics.foliage.sampling,
+        "instance",
+        !!route.wind,
+        "depth-id"
+      );
+      const layouts = depthIdShader.groups.map((entries) =>
+        this.graphics.pipeline_layouts.obtainBindGroupLayout({ entries })
+      );
+      const group1Entries: GPUBindGroupEntry[] = [];
+      if (route.wind) {
+        const wind = this.graphics.globalWind.bindings;
+        group1Entries.push(
+          { binding: 1, resource: { buffer: wind.uniformBuffer } },
+          { binding: 2, resource: wind.textureView },
+          { binding: 3, resource: wind.sampler },
+          { binding: 4, resource: { buffer: this.scene.instances } }
+        );
+      }
+      const inputs = rasterInputsByClass[rasterIndex];
+      const common = [
+        device.createBindGroup({ layout: layouts[1]!, entries: group1Entries }),
+        device.createBindGroup({
+          layout: layouts[2]!,
+          entries: [
+            { binding: 1, resource: { buffer: publication.rasterDirectory } },
+            ...(inputs
+              ? [
+                  { binding: 0, resource: { buffer: publication.rasterConstants } },
+                  { binding: 4, resource: { buffer: inputs } }
+                ]
+              : [])
+          ]
+        }),
+        device.createBindGroup({ layout: layouts[3]!, entries: route.materialEntries })
+      ];
+      entry = { depthIdShader, group0Layout: layouts[0]!, common };
+      depthShadersByRaster.set(rasterIndex, entry);
+      return entry;
+    };
+
+    for (let mrtIndex = 0; mrtIndex < publication.mrtClasses.length; mrtIndex++) {
+      const mrtClass = publication.mrtClasses[mrtIndex]!;
+      const depthMeta = obtainDepthRasterClass(mrtClass.rasterClass);
+      const mrtShader = nativePacketMrtShader(mrtClass, banks.length, this.capacity.provoking);
+      const mrtLayouts = mrtShader.groups.map((entries) =>
+        this.graphics.pipeline_layouts.obtainBindGroupLayout({ entries })
+      );
+      const mrtInputs = this.allocate(
+        "Packet Scheme 2B MRT frame inputs",
+        Math.max(16, mrtClass.program.inputCount * 16),
+        GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+      );
+      device.queue.writeBuffer(mrtInputs, 0, mrtClass.frameInputs);
+      const group1StaticEntries: GPUBindGroupEntry[] = [];
+      if (mrtClass.wind) {
+        const wind = this.graphics.globalWind.bindings;
+        group1StaticEntries.push(
+          { binding: 1, resource: { buffer: wind.uniformBuffer } },
+          { binding: 2, resource: wind.textureView },
+          { binding: 3, resource: wind.sampler }
+        );
+      }
+      if (mrtClass.wind || mrtClass.foliageOptics) {
+        group1StaticEntries.push({ binding: 4, resource: { buffer: this.scene.instances } });
+      }
+      const needsPhysicalSun = mrtClass.surfaceWeather && mrtClass.physicalSun;
+      const needsSurfaceWeather = mrtClass.surfaceWeather;
+      const needsFoliageOptics = mrtClass.foliageOptics;
+      const group1Static =
+        !needsPhysicalSun && !needsSurfaceWeather && !needsFoliageOptics
+          ? device.createBindGroup({ layout: mrtLayouts[1]!, entries: group1StaticEntries })
+          : undefined;
+      const usesVt = false;
+      const group2StaticEntries: GPUBindGroupEntry[] = [
+        { binding: 0, resource: { buffer: publication.data } },
+        { binding: 4, resource: { buffer: mrtInputs } }
+      ];
+      const group2Static = device.createBindGroup({
+        layout: mrtLayouts[2]!,
+        entries: group2StaticEntries
+      });
+      const group3 = device.createBindGroup({ layout: mrtLayouts[3]!, entries: mrtClass.materialEntries });
+      for (let side = 0; side < 2; side++) {
+        if ((mrtClass.sides & (1 << side)) === 0) continue;
+        const bin = this.#visBinCount + mrtIndex * 2 + side;
+        const offset = routeCursor * stride;
+        routeConstantWords.set([mrtClass.rasterClass, bin, mrtIndex, 0], routeCursor * strideWords);
+        routeCursor++;
+        const group0Entries: GPUBindGroupEntry[] = [
+          { binding: 0, resource: { buffer: this.payload } },
+          { binding: 1, resource: { buffer: this.refs } },
+          { binding: 2, resource: { buffer: this.resident } },
+          { binding: 3, resource: { buffer: this.instances } },
+          { binding: 4, resource: { buffer: this.#rasterView } },
+          { binding: 5, resource: { buffer: routeConstants, offset, size: 16 } },
+          { binding: 6, resource: { buffer: this.packetControl } },
+          ...banks.map((value, index) => ({ binding: 7 + index, resource: { buffer: value } }))
+        ];
+        const depthGroup0 = device.createBindGroup({ layout: depthMeta.group0Layout, entries: group0Entries });
+        const cullMode: GPUCullMode = side ? "none" : "back";
+        depthIdRoutes.push({
+          pipeline: this.graphics.render_pipelines.requirePrepared(
+            nativePacketDepthIdPipelineDescriptor(depthMeta.depthIdShader, cullMode)
+          ),
+          groups: [depthGroup0, ...depthMeta.common],
+          bin
+        });
+        const mrtGroup0 = device.createBindGroup({ layout: mrtLayouts[0]!, entries: group0Entries });
+        const mrtPipeline = this.graphics.render_pipelines.requirePrepared(
+          nativePacketMrtPipelineDescriptor(mrtShader, cullMode, mrtClass.tier)
+        );
+        const mrtRoute: MrtRoute = {
+          pipeline: mrtPipeline,
+          bin,
+          group0: mrtGroup0,
+          group3,
+          group1Layout: mrtLayouts[1]!,
+          group1StaticEntries,
+          group1Static,
+          needsPhysicalSun,
+          needsSurfaceWeather,
+          needsFoliageOptics,
+          group2Layout: mrtLayouts[2]!,
+          group2StaticEntries,
+          group2Static,
+          usesVt
+        };
+        if (mrtClass.tier === "extended") {
+          extMrtRoutes.push(mrtRoute);
+        } else {
+          fastMrtRoutes.push(mrtRoute);
+        }
+        if (mrtClass.wind && windShader && windVelocityGroup0Layout) {
+          const windPipeline = this.graphics.render_pipelines.requirePrepared(
+            nativeWindVelocityPipelineDescriptor(windShader, cullMode)
+          );
+          const windGroup0 = device.createBindGroup({
+            layout: windVelocityGroup0Layout,
+            entries: group0Entries
+          });
+          windVelocityRoutes.push({ pipeline: windPipeline, group0: windGroup0, bin });
+        }
+      }
+    }
+
     device.queue.writeBuffer(routeConstants, 0, routeConstantWords);
-    let bundles: readonly GPURenderBundle[] | null = null;
-    if (typeof device.createRenderBundleEncoder === "function") {
+    const bakeBundle = (
+      label: string,
+      colorFormats: GPUTextureFormat[],
+      list: readonly Route[]
+    ): readonly GPURenderBundle[] | null => {
+      if (typeof device.createRenderBundleEncoder !== "function" || list.length === 0) return null;
       const bundle = device.createRenderBundleEncoder({
-        label: "Geometry/indexed packet raster bundle",
-        colorFormats: ["rg32uint"],
+        label,
+        colorFormats,
         depthStencilFormat: "depth32float"
       });
       bundle.setIndexBuffer(
@@ -1450,14 +1791,33 @@ export class ViewGeometryExecution {
         this.capacity.indexWord * 4,
         this.capacity.triangleCapacity * 12
       );
-      for (const route of routes) {
+      for (const route of list) {
         bundle.setPipeline(route.pipeline);
         route.groups.forEach((group, index) => bundle.setBindGroup(index, group));
         bundle.drawIndexedIndirect(this.packetControl, (16 + route.bin * VIEW_GEOMETRY_BIN_WORDS + 6) * 4);
       }
-      bundles = Object.freeze([bundle.finish()]);
-    }
-    return { routes, bundles };
+      return Object.freeze([bundle.finish()]);
+    };
+    const bundles = bakeBundle(
+      "Geometry/indexed packet raster bundle",
+      ["rg32uint", NATIVE_TEMPORAL_IDENTITY_FORMAT],
+      routes
+    );
+    const depthIdBundles = bakeBundle(
+      "Geometry/Scheme 2B Depth+ID+VisMarker prepass bundle",
+      ["rg32uint", NATIVE_TEMPORAL_IDENTITY_FORMAT],
+      depthIdRoutes
+    );
+    return {
+      routes,
+      bundles,
+      depthIdRoutes,
+      depthIdBundles,
+      fastMrtRoutes,
+      extMrtRoutes,
+      windVelocityRoutes,
+      windVelocityGroup1Layout
+    };
   }
 
   begin(command: GPUCommandContext, frame: ViewGeometryFrame): void {
@@ -1549,30 +1909,59 @@ export class ViewGeometryExecution {
 
     this.#instanceWords[0] = slotCapacity;
     this.#instanceWords[1] = frame.generation;
-    this.#instanceWords[2] = 0;
-    this.#instanceWords[3] = 0;
+    if (!patchMode && this.role === "opaque" && frame.temporalRevs !== undefined) {
+      if (this.#boundInstanceRevs !== frame.temporalRevs.buffer) {
+        this.rebuildInstanceBindGroup(frame.temporalRevs.buffer);
+      }
+      this.#instanceWords[2] = frame.temporalRevs.capacity >>> 0;
+      this.#instanceWords[3] = frame.temporalRevs.currBase >>> 0;
+    } else {
+      this.#instanceWords[2] = 0;
+      this.#instanceWords[3] = 0;
+    }
     device.queue.writeBuffer(this.#instanceSettings, 0, this.#instanceWords);
     if (this.raster) {
       const vpW = Math.min(65535, Math.max(1, Math.round(frame.viewportWidth)));
       const vpH = Math.min(65535, Math.max(1, Math.round(frame.hierarchyView.viewportHeight)));
       const packedViewport = (vpW | (vpH << 16)) >>> 0;
+      const enable2b =
+        this.role === "opaque" && frame.scheme2b?.enable === true && this.hasScheme2BMrtRoutes;
+      const tileCapacity = Math.ceil(vpW / 8) * Math.ceil(vpH / 8);
+      const [tilesX, tilesY] = nativeExecutionDispatch(tileCapacity, maxGroupsPerDim);
       this.#packetWords[0] = this.capacity.refs;
       this.#packetWords[1] = this.capacity.bins;
-      this.#packetWords[2] = Number(device.limits.maxComputeWorkgroupsPerDimension);
+      this.#packetWords[2] = maxGroupsPerDim;
       this.#packetWords[3] = frame.generation;
       this.#packetWords[4] = this.capacity.indexWord;
       this.#packetWords[5] = this.capacity.primitiveWord;
       this.#packetWords[6] = packedViewport;
       this.#packetWords[7] = this.capacity.triangleCapacity;
       device.queue.writeBuffer(this.#packetSettings, 0, this.#packetWords);
+      encoder.copyBufferToBuffer(this.camera, 384, this.#packetSettings, 32, 64);
+      this.#scheme2bWords[0] = this.#visBinCount;
+      this.#scheme2bWords[1] = enable2b ? 1 : 0;
+      this.#scheme2bWords[2] = tilesX;
+      this.#scheme2bWords[3] = tilesY;
+      device.queue.writeBuffer(this.#packetSettings, 96, this.#scheme2bWords);
+      // Zero micro-tri auto-skip dispatch args once per frame; any Main or Recovery batch
+      // with micro_written > 0 writes non-zero (tilesX, tilesY, 1) and (ceil(w/8), ceil(h/8), 1).
+      encoder.clearBuffer(this.#dispatchArguments, 40, 24);
       encoder.copyBufferToBuffer(this.camera, 384, this.#rasterView, 0, 64);
       encoder.copyBufferToBuffer(this.camera, 128, this.#rasterView, 64, 64);
       encoder.copyBufferToBuffer(this.camera, 240, this.#rasterView, 128, 12);
+      this.#rasterViewportWord[0] = packedViewport;
+      device.queue.writeBuffer(this.#rasterView, 140, this.#rasterViewportWord);
       this.#rasterPayloadWords[0] = this.capacity.indexWord;
       this.#rasterPayloadWords[1] = this.capacity.primitiveWord;
       this.#rasterPayloadWords[2] = frame.coverageFrameIndex ?? 0;
       this.#rasterPayloadWords[3] = Number(frame.coverageTemporal ?? false);
       device.queue.writeBuffer(this.#rasterView, 144, this.#rasterPayloadWords);
+      this.#mrtParamFloats[0] = frame.scheme2b?.mipBias ?? 0;
+      this.#mrtParamWords[1] = (frame.scheme2b?.frameIndex ?? 0) >>> 0;
+      this.#mrtParamWords[2] = (frame.scheme2b?.lightingMode ?? 0) >>> 0;
+      this.#mrtParamWords[3] =
+        (frame.scheme2b?.temporalActive ? 1 : 0) | (frame.scheme2b?.vtFeedbackActive ? 2 : 0);
+      device.queue.writeBuffer(this.#rasterView, 160, this.#mrtParamWords);
     }
     const settings = new DataView(this.#settingsBytes.buffer);
     const singleBatch = this.#batches.length === 1;
@@ -1685,65 +2074,309 @@ export class ViewGeometryExecution {
     visibility: GPUTextureView,
     depth: GPUTextureView,
     recovery = false,
-    currentHzb?: GPUTextureView
+    currentHzb?: GPUTextureView,
+    instanceId?: GPUTextureView,
+    windVelocity?: Readonly<{
+      target: GPUTextureView;
+      temporalView: GPUBuffer;
+      clearFirst: boolean;
+    }>,
+    scheme2b?: ViewGeometryScheme2BOptions
   ): void {
     if (!this.raster)
       throw new Error("Light-view geometry must be consumed through its bounded selection batches");
+    if (!instanceId) {
+      throw new Error("View geometry raster requires the r32uint instance_id_tex target");
+    }
+    const scheme2bActive = scheme2b !== undefined && this.hasScheme2BMrtRoutes;
     let first = !recovery;
+    let windFirst = windVelocity?.clearFirst === true;
+    let rt2NeedsClear = scheme2b?.clearRt2 === true;
+    const windGroup1 =
+      windVelocity !== undefined &&
+      this.#windVelocityRoutes.length > 0 &&
+      this.#windVelocityGroup1Layout !== undefined
+        ? this.obtainWindVelocityGroup1(windVelocity.temporalView)
+        : undefined;
+    const encodeRouteList = (
+      pass: GPURenderPassEncoder,
+      bundles: readonly GPURenderBundle[] | null,
+      list: readonly Route[]
+    ): void => {
+      if (bundles) {
+        pass.executeBundles(bundles);
+      } else {
+        pass.setIndexBuffer(
+          this.payload,
+          "uint32",
+          this.capacity.indexWord * 4,
+          this.capacity.triangleCapacity * 12
+        );
+        for (const route of list) {
+          pass.setPipeline(route.pipeline);
+          route.groups.forEach((group, index) => pass.setBindGroup(index, group));
+          pass.drawIndexedIndirect(this.packetControl, (16 + route.bin * VIEW_GEOMETRY_BIN_WORDS + 6) * 4);
+        }
+      }
+    };
+    const encodeMrtList = (
+      pass: GPURenderPassEncoder,
+      list: readonly MrtRoute[],
+      opts: ViewGeometryScheme2BOptions
+    ): void => {
+      const device = this.graphics.device;
+      pass.setIndexBuffer(
+        this.payload,
+        "uint32",
+        this.capacity.indexWord * 4,
+        this.capacity.triangleCapacity * 12
+      );
+      for (const route of list) {
+        let group1 = route.group1Static;
+        if (!group1) {
+          const entries: GPUBindGroupEntry[] = [...route.group1StaticEntries];
+          if (route.needsPhysicalSun) {
+            if (!opts.physicalSunBuffer) {
+              throw new Error("Scheme 2B MRT surface weather requires physicalSunBuffer");
+            }
+            entries.push({ binding: 12, resource: { buffer: opts.physicalSunBuffer } });
+          }
+          if (route.needsSurfaceWeather) {
+            entries.push(
+              {
+                binding: NATIVE_SURFACE_WEATHER_UNIFORM_BINDING,
+                resource: { buffer: opts.surfaceWeatherUniform ?? opts.neutralSurfaceWeatherUniform }
+              },
+              {
+                binding: NATIVE_SURFACE_WEATHER_OCCLUSION_BINDING,
+                resource: {
+                  buffer: opts.precipitationOcclusionPacked ?? opts.neutralSurfaceWeatherOcclusion
+                }
+              }
+            );
+          }
+          if (route.needsFoliageOptics) {
+            entries.push({
+              binding: NATIVE_CANOPY_VOLUME_BINDING,
+              resource: { buffer: opts.canopyVolumeBuffer ?? opts.neutralCanopyVolume }
+            });
+          }
+          group1 = this.#mrtBindGroups.create(device, { layout: route.group1Layout, entries });
+        }
+        let group2 = route.group2Static;
+        if (!group2) {
+          if (!opts.vtFeedback) {
+            throw new Error("Scheme 2B VT MRT route requires a live vtFeedback buffer");
+          }
+          group2 = this.#mrtBindGroups.create(device, {
+            layout: route.group2Layout,
+            entries: [
+              ...route.group2StaticEntries,
+              { binding: 1, resource: { buffer: opts.vtFeedback } }
+            ]
+          });
+        }
+        pass.setPipeline(route.pipeline);
+        pass.setBindGroup(0, route.group0);
+        pass.setBindGroup(1, group1);
+        pass.setBindGroup(2, group2);
+        pass.setBindGroup(3, route.group3);
+        pass.drawIndexedIndirect(this.packetControl, (16 + route.bin * VIEW_GEOMETRY_BIN_WORDS + 6) * 4);
+      }
+    };
     this.selectBatches(
       command,
       () => {
         const encoder = command.gpu_encoder;
         this.encodePacket(encoder);
-        const draw = beginNativeRenderPass(encoder, 255, {
-          label: "Geometry/indexed packet raster",
-          colorAttachments: [
-            {
-              view: visibility,
-              loadOp: first ? "clear" : "load",
-              storeOp: "store",
-              clearValue: { r: 0xffffffff, g: 0xffffffff, b: 0, a: 0 }
+        if (scheme2bActive) {
+          // Step 1a: HW Large-Tri Depth + instance_id + MRT-flagged VisibilityKey Prepass.
+          // Marking bit 31 in VisibilityKey lets NativeExecutionBins skip 31/32 large-tri tiles
+          // while letting 1/32 rotating tiles run lossless Compute VT feedback so Step 2a/2b HW MRT
+          // stays 100% UAV-free with true D3D12/Vulkan/Metal hardware Early-Z.
+          const prepass = beginNativeRenderPass(encoder, 363, {
+            label: first ? "Geometry/Scheme 2B Depth+ID prepass" : "Geometry/Scheme 2B Depth+ID recovery",
+            colorAttachments: [
+              {
+                view: visibility,
+                loadOp: first ? "clear" : "load",
+                storeOp: "store",
+                clearValue: { r: 0xffffffff, g: 0xffffffff, b: 0, a: 0 }
+              },
+              {
+                view: instanceId,
+                loadOp: first ? "clear" : "load",
+                storeOp: "store",
+                clearValue: { r: NATIVE_TEMPORAL_SKY_SENTINEL, g: 0, b: 0, a: 0 }
+              }
+            ],
+            depthStencilAttachment: {
+              view: depth,
+              depthLoadOp: first ? "clear" : "load",
+              depthStoreOp: "store",
+              depthClearValue: 0
             }
-          ],
-          depthStencilAttachment: {
-            view: depth,
-            depthLoadOp: first ? "clear" : "load",
-            depthStoreOp: "store",
-            depthClearValue: 0
+          });
+          encodeRouteList(prepass, this.#depthIdBundles, this.#depthIdRoutes);
+          prepass.end();
+          // Step 1b: Micro-Tri / Hashed / Unlit VisBuffer + instance_id against Step 1a Depth.
+          const microPass = beginNativeRenderPass(encoder, 255, {
+            label: "Geometry/Scheme 2B Micro-Tri Visibility",
+            colorAttachments: [
+              { view: visibility, loadOp: "load", storeOp: "store" },
+              { view: instanceId, loadOp: "load", storeOp: "store" }
+            ],
+            depthStencilAttachment: {
+              view: depth,
+              depthLoadOp: "load",
+              depthStoreOp: "store"
+            }
+          });
+          encodeRouteList(microPass, this.#rasterBundles, this.#routes);
+          microPass.end();
+          // Step 2a: Fast HW Large-Tri MRT (RT0/RT1/RT2 = 16 B/sample, depth ==, Early-Z 0 overdraw).
+          if (this.#fastMrtRoutes.length > 0) {
+            const clearRt2Now = rt2NeedsClear;
+            const fastPass = beginNativeRenderPass(encoder, 364, {
+              label: "Geometry/Scheme 2B Fast HW MRT",
+              colorAttachments: [
+                { view: scheme2b.mrt.rt0View, loadOp: "load", storeOp: "store" },
+                { view: scheme2b.mrt.rt1View, loadOp: "load", storeOp: "store" },
+                {
+                  view: scheme2b.mrt.rt2View,
+                  loadOp: clearRt2Now ? "clear" : "load",
+                  storeOp: "store",
+                  clearValue: { r: 0, g: 0, b: 0, a: 0 }
+                }
+              ],
+              depthStencilAttachment: { view: depth, depthReadOnly: true }
+            });
+            encodeMrtList(fastPass, this.#fastMrtRoutes, scheme2b);
+            fastPass.end();
+            if (clearRt2Now) {
+              rt2NeedsClear = false;
+              scheme2b.onRt2Cleared?.();
+            }
           }
-        });
-        if (this.#rasterBundles) {
-          draw.executeBundles(this.#rasterBundles);
+          // Step 2b: Extended HW Large-Tri MRT (RT0..RT3 = 32 B/sample, depth ==).
+          if (this.#extMrtRoutes.length > 0) {
+            const clearRt2Now = rt2NeedsClear;
+            const extPass = beginNativeRenderPass(encoder, 365, {
+              label: "Geometry/Scheme 2B Extended HW MRT",
+              colorAttachments: [
+                { view: scheme2b.mrt.rt0View, loadOp: "load", storeOp: "store" },
+                { view: scheme2b.mrt.rt1View, loadOp: "load", storeOp: "store" },
+                {
+                  view: scheme2b.mrt.rt2View,
+                  loadOp: clearRt2Now ? "clear" : "load",
+                  storeOp: "store",
+                  clearValue: { r: 0, g: 0, b: 0, a: 0 }
+                },
+                { view: scheme2b.mrt.rt3View, loadOp: "load", storeOp: "store" }
+              ],
+              depthStencilAttachment: { view: depth, depthReadOnly: true }
+            });
+            encodeMrtList(extPass, this.#extMrtRoutes, scheme2b);
+            extPass.end();
+            if (clearRt2Now) {
+              rt2NeedsClear = false;
+              scheme2b.onRt2Cleared?.();
+            }
+          }
         } else {
-          draw.setIndexBuffer(
+          const draw = beginNativeRenderPass(encoder, 255, {
+            label: "Geometry/indexed packet raster",
+            colorAttachments: [
+              {
+                view: visibility,
+                loadOp: first ? "clear" : "load",
+                storeOp: "store",
+                clearValue: { r: 0xffffffff, g: 0xffffffff, b: 0, a: 0 }
+              },
+              {
+                view: instanceId,
+                loadOp: first ? "clear" : "load",
+                storeOp: "store",
+                clearValue: { r: NATIVE_TEMPORAL_SKY_SENTINEL, g: 0, b: 0, a: 0 }
+              }
+            ],
+            depthStencilAttachment: {
+              view: depth,
+              depthLoadOp: first ? "clear" : "load",
+              depthStoreOp: "store",
+              depthClearValue: 0
+            }
+          });
+          encodeRouteList(draw, this.#rasterBundles, this.#routes);
+          draw.end();
+        }
+        if (windVelocity !== undefined && windGroup1 !== undefined) {
+          const windPass = beginNativeRenderPass(encoder, 366, {
+            label: "Geometry/sparse wind dynamic velocity",
+            colorAttachments: [
+              {
+                view: windVelocity.target,
+                loadOp: windFirst ? "clear" : "load",
+                storeOp: "store",
+                clearValue: { r: 0, g: 0, b: 0, a: 0 }
+              }
+            ],
+            depthStencilAttachment: {
+              view: depth,
+              depthReadOnly: true
+            }
+          });
+          windPass.setIndexBuffer(
             this.payload,
             "uint32",
             this.capacity.indexWord * 4,
             this.capacity.triangleCapacity * 12
           );
-          for (const route of this.#routes) {
-            draw.setPipeline(route.pipeline);
-            route.groups.forEach((group, index) => draw.setBindGroup(index, group));
-            draw.drawIndexedIndirect(this.packetControl, (16 + route.bin * VIEW_GEOMETRY_BIN_WORDS + 6) * 4);
+          for (const route of this.#windVelocityRoutes) {
+            windPass.setPipeline(route.pipeline);
+            windPass.setBindGroup(0, route.group0);
+            windPass.setBindGroup(1, windGroup1);
+            windPass.drawIndexedIndirect(
+              this.packetControl,
+              (16 + route.bin * VIEW_GEOMETRY_BIN_WORDS + 6) * 4
+            );
           }
+          windPass.end();
+          windFirst = false;
         }
-        draw.end();
         first = false;
       },
       recovery,
       currentHzb
     );
     if (first && !recovery) {
+      const clearAttachments: GPURenderPassColorAttachment[] = [
+        {
+          view: visibility,
+          loadOp: "clear",
+          storeOp: "store",
+          clearValue: { r: 0xffffffff, g: 0xffffffff, b: 0, a: 0 }
+        },
+        {
+          view: instanceId,
+          loadOp: "clear",
+          storeOp: "store",
+          clearValue: { r: NATIVE_TEMPORAL_SKY_SENTINEL, g: 0, b: 0, a: 0 }
+        }
+      ];
+      if (rt2NeedsClear && scheme2b !== undefined) {
+        clearAttachments.push({
+          view: scheme2b.mrt.rt2View,
+          loadOp: "clear",
+          storeOp: "store",
+          clearValue: { r: 0, g: 0, b: 0, a: 0 }
+        });
+        rt2NeedsClear = false;
+        scheme2b.onRt2Cleared?.();
+      }
       const clear = beginNativeRenderPass(command, 355, {
         label: "Geometry/empty visibility clear",
-        colorAttachments: [
-          {
-            view: visibility,
-            loadOp: "clear",
-            storeOp: "store",
-            clearValue: { r: 0xffffffff, g: 0xffffffff, b: 0, a: 0 }
-          }
-        ],
+        colorAttachments: clearAttachments,
         depthStencilAttachment: {
           view: depth,
           depthLoadOp: "clear",
@@ -1753,6 +2386,39 @@ export class ViewGeometryExecution {
       });
       clear.end();
     }
+    if (windVelocity !== undefined && windFirst) {
+      const clearWind = beginNativeRenderPass(command, 355, {
+        label: "Geometry/empty dynamic velocity clear",
+        colorAttachments: [
+          {
+            view: windVelocity.target,
+            loadOp: "clear",
+            storeOp: "store",
+            clearValue: { r: 0, g: 0, b: 0, a: 0 }
+          }
+        ]
+      });
+      clearWind.end();
+    }
+  }
+
+  private obtainWindVelocityGroup1(temporalView: GPUBuffer): GPUBindGroup {
+    let group = this.#windVelocityGroups.get(temporalView);
+    if (!group) {
+      const wind = this.graphics.globalWind.bindings;
+      group = this.graphics.device.createBindGroup({
+        layout: this.#windVelocityGroup1Layout!,
+        entries: [
+          { binding: 1, resource: { buffer: wind.uniformBuffer } },
+          { binding: 2, resource: wind.textureView },
+          { binding: 3, resource: wind.sampler },
+          { binding: 4, resource: { buffer: this.scene.instances } },
+          { binding: 5, resource: { buffer: temporalView } }
+        ]
+      });
+      this.#windVelocityGroups.set(temporalView, group);
+    }
+    return group;
   }
 
   /** Every consumer finishes a batch before the next selection overwrites refs.
@@ -1862,11 +2528,14 @@ export class ViewGeometryExecution {
     pass.setBindGroup(0, this.#packetGroup);
     pass.setBindGroup(1, this.#dispatchGroup);
     pass.dispatchWorkgroups(1);
-    for (let stage = 1; stage < pipelines.length; stage++) {
+    for (let stage = 1; stage < 4; stage++) {
       pass.setPipeline(pipelines[stage]!.requirePrepared());
       const offset = stage === 1 ? 12 : stage === 3 ? 28 : 0;
       pass.dispatchWorkgroupsIndirect(this.#dispatchArguments, offset);
     }
+    pass.setPipeline(pipelines[4]!.requirePrepared());
+    pass.setBindGroup(1, this.#dispatchGroup);
+    pass.dispatchWorkgroups(1);
     pass.end();
   }
 
@@ -1918,6 +2587,7 @@ export class ViewGeometryExecution {
     }
     this.#payloadAllocation = undefined;
     this.#batches = [];
+    this.#mrtBindGroups.clear();
     this.#emptyHzb?.destroy();
   }
 }

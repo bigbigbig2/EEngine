@@ -160,8 +160,20 @@ export function geometryQueryDirectorySegments(
         );
       }
       put(at + 80, location.bankIndex);
-      const groupOffset = groups.getUint32(groupId * 16 + 4, true);
-      const payloadBytes = groups.getUint32(groupId * 16 + 8, true);
+      const pageFirstGroup = new DataView(
+        descriptor.pageRecords.buffer,
+        descriptor.pageRecords.byteOffset + pageId * 32,
+        32
+      ).getUint32(16, true);
+      const localGroup = groupId - pageFirstGroup;
+      const groupOffset =
+        location.repackedGroupOffsets !== undefined && localGroup >= 0 && localGroup < location.repackedGroupOffsets.length
+          ? location.repackedGroupOffsets[localGroup]!
+          : groups.getUint32(groupId * 16 + 4, true);
+      const payloadBytes =
+        location.repackedGroupBytes !== undefined && localGroup >= 0 && localGroup < location.repackedGroupBytes.length
+          ? location.repackedGroupBytes[localGroup]!
+          : groups.getUint32(groupId * 16 + 8, true);
       if (
         groupOffset + payloadBytes > location.payloadBytes ||
         location.bankIndex >= 4 ||

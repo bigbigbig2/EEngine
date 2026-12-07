@@ -477,8 +477,8 @@ fn main(
   @builtin(instance_index) instance_index: u32
 ) -> @builtin(position) vec4f {
   let cluster_ref = refs.refs[instance_index];
-  let cluster = resident_cluster_read(&resident_heap, cluster_ref.descriptor_slot);
-  let tri_count = (cluster.counts >> 8u) & 255u;
+  let cluster = hot_raster_cluster_read(&resident_heap, cluster_ref.descriptor_slot);
+  let tri_count = hot_raster_triangle_count(cluster);
   let tri_index = vertex_index / 3u;
   if (tri_index >= tri_count) {
     return vec4f(0.0, 0.0, 2.0, 1.0);
@@ -488,8 +488,7 @@ fn main(
   let local_vertex = select(select(tri.x, tri.y, corner == 1u), tri.z, corner == 2u);
   let pos_obj = resident_position(cluster, local_vertex);
   let instance = frame_instances[cluster_ref.instance_slot];
-  let model = eengine_instance_current_object_to_world(instance.source);
-  let world_pos = model * vec4f(pos_obj, 1.0);
+  let world_pos = vec4f(hot_instance_world_position(instance, pos_obj), 1.0);
   return occlusion_view.clip_from_world * world_pos;
 }
 `;

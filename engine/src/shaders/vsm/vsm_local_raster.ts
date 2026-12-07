@@ -8,6 +8,7 @@ import { GPU_INSTANCE_FLAGS, GPU_INSTANCE_RECORD_WGSL } from "../../gpu/GpuInsta
 import { GPU_FRAME_INSTANCE_WGSL } from "../../gpu/GpuFrameInstanceAbi.js";
 import { GPU_VISIBILITY_KEY_WGSL } from "../../gpu/GpuVisibilityKeyAbi.js";
 import { NATIVE_RASTER_DIRECTORY_WGSL } from "../../gpu/GpuNativeMaterialPublication.js";
+import { RESIDENT_CLUSTER_WGSL } from "../../gpu/ResidentClusterAbi.js";
 import { RESIDENT_GEOMETRY_WGSL, residentGeometryBanks } from "../resident_geometry.js";
 
 export const LOCAL_VSM_HALF_DRAW_ITEMS = Math.floor(LOCAL_VSM_MAX_DRAW_ITEMS / 2);
@@ -79,8 +80,7 @@ ${GPU_INSTANCE_RECORD_WGSL}
 ${GPU_FRAME_INSTANCE_WGSL}
 ${GPU_VISIBILITY_KEY_WGSL}
 ${NATIVE_RASTER_DIRECTORY_WGSL}
-${residentGeometryBanks(0, 4, 4)}
-${RESIDENT_GEOMETRY_WGSL}
+${RESIDENT_CLUSTER_WGSL}
 
 struct LocalVsmConstants {
   inverse_view_proj: mat4x4f,
@@ -192,28 +192,24 @@ fn cull_and_bin(@builtin(global_invocation_id) gid: vec3u) {
   if (inst_slot >= arrayLength(&frame_instances)) {
     return;
   }
-  let instance = frame_instances[inst_slot].source;
-  if ((instance.flags & CASTER_MASK_FLAGS) != CASTER_REQUIRED_FLAGS) {
+  let hot_inst = frame_instances[inst_slot];
+  if ((hot_inst.flags & CASTER_MASK_FLAGS) != CASTER_REQUIRED_FLAGS) {
     return;
   }
-  let cluster = resident_cluster_read(&source_heap, rec.descriptor_slot);
-  let vert_count = cluster.counts & 255u;
-  let tri_count = (cluster.counts >> 8u) & 255u;
+  let c_raster = hot_raster_cluster_read(&source_heap, rec.descriptor_slot);
+  let vert_count = hot_raster_vertex_count(c_raster);
+  let tri_count = hot_raster_triangle_count(c_raster);
   if (tri_count == 0u || vert_count == 0u) {
     return;
   }
-
-  let local_center = 0.5 * (cluster.bounds_min + cluster.bounds_max);
-  let local_radius = length(0.5 * (cluster.bounds_max - cluster.bounds_min));
-  let transform = eengine_instance_current_object_to_world(instance);
-  let center_w = (transform * vec4f(local_center, 1.0)).xyz;
-  let sx = length(transform[0].xyz);
-  let sy = length(transform[1].xyz);
-  let sz = length(transform[2].xyz);
-  let radius_w = max(local_radius * max(sx, max(sy, sz)), 0.01);
+  let c_cull = hot_cull_cluster_read(&source_heap, rec.descriptor_slot);
+  let local_center = 0.5 * (c_cull.bounds_min + c_cull.bounds_max);
+  let local_radius = length(0.5 * (c_cull.bounds_max - c_cull.bounds_min));
+  let center_w = hot_instance_world_position(hot_inst, local_center);
+  let radius_w = max(local_radius * hot_inst.conservative_scale, 0.01);
 
   var double_sided = false;
-  let mat_slot = cluster.material;
+  let mat_slot = cold_cluster_material(cold_cluster_meta_read(&source_heap, rec.descriptor_slot));
   if (mat_slot < arrayLength(&raster_directory)) {
     let mat_entry = raster_directory[mat_slot];
     double_sided = mat_entry.valid != 0u && ((mat_entry.flags & 16u) != 0u || mat_entry.raster_class != 0u);
@@ -274,7 +270,7 @@ fn cull_and_bin(@builtin(global_invocation_id) gid: vec3u) {
 `;
 
 /** Perspective hardware-clipped page rasterization shader (Mesh + VG, Reverse-Z depth32float). */
-export function vsmLocalRasterWgsl(clipDistances: boolean, binOffset: number): string {
+export function vsmLocalRasterWgsl(clipDistances: boolean, binOffset: number, bankCount = 4): string {
   const enableClip = clipDistances ? "enable clip_distances;\n" : "";
   const vsOut = clipDistances
     ? /* wgsl */ `
@@ -335,7 +331,7 @@ ${LOCAL_VSM_ABI_WGSL}
 ${GPU_INSTANCE_RECORD_WGSL}
 ${GPU_FRAME_INSTANCE_WGSL}
 ${GPU_VISIBILITY_KEY_WGSL}
-${residentGeometryBanks(0, 4, 4)}
+${residentGeometryBanks(0, 4, bankCount)}
 ${RESIDENT_GEOMETRY_WGSL}
 
 struct LocalVsmConstants {
@@ -378,8 +374,8 @@ fn vs(
   }
   let item = draw_items[item_idx];
   let rec = queue.refs[item.meshlet_index];
-  let cluster = resident_cluster_read(&source_heap, rec.descriptor_slot);
-  let tri_count = (cluster.counts >> 8u) & 255u;
+  let cluster = hot_raster_cluster_read(&source_heap, rec.descriptor_slot);
+  let tri_count = hot_raster_triangle_count(cluster);
   let tri_idx = vid / 3u;
   if (tri_idx >= tri_count) {
     out.position = vec4f(0.0, 0.0, 0.0, 0.0);
@@ -388,14 +384,13 @@ fn vs(
 
   let frame_inst = frame_instances[rec.instance_slot];
   var tri = resident_triangle(cluster, tri_idx);
-  if (frame_inst.normal_x.w < 0.0) {
+  if (hot_instance_mirrored(frame_inst.flags)) {
     tri = tri.xzy;
   }
   let corner = vid - tri_idx * 3u;
   let vert_id = select(select(tri.z, tri.y, corner == 1u), tri.x, corner == 0u);
   let local_pos = resident_position(cluster, vert_id);
-  let transform = eengine_instance_current_object_to_world(frame_inst.source);
-  let world_pos = (transform * vec4f(local_pos, 1.0)).xyz;
+  let world_pos = hot_instance_world_position(frame_inst, local_pos);
 
   let work = dirty_pages.works[item.dirty_page_index];
   let proj = face_projections[work.face];

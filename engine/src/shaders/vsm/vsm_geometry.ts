@@ -8,7 +8,7 @@ import { GPU_INSTANCE_RECORD_WGSL, GPU_INSTANCE_FLAGS } from "../../gpu/GpuInsta
 import { GPU_FRAME_INSTANCE_WGSL } from "../../gpu/GpuFrameInstanceAbi.js";
 import { GPU_VISIBILITY_KEY_WGSL } from "../../gpu/GpuVisibilityKeyAbi.js";
 import { NATIVE_RASTER_DIRECTORY_WGSL } from "../../gpu/GpuNativeMaterialPublication.js";
-import { RESIDENT_SURFACE_READER_WGSL } from "../resident_surface_reader.js";
+import { residentSurfaceReaderWgsl } from "../resident_surface_reader.js";
 import { SHADOW_BOUNDS_WGSL } from "../../gpu/GpuShadowBoundsAbi.js";
 import { VSM_MAX_CLIP_LEVELS } from "../../gpu/GpuVsmProjectionAbi.js";
 import { RESIDENT_GEOMETRY_WGSL, residentGeometryBanks } from "../resident_geometry.js";
@@ -23,42 +23,43 @@ ${RESIDENT_GEOMETRY_WGSL}
 ${windEnabled ? VSM_WPO_WEIGHT_WGSL : ""}
 fn vsm_triangle_ids(meshlet: u32, triangle: u32) -> vec3u {
   let header = prepared[meshlet];
-  let cluster = resident_cluster_read(&source_heap, header.descriptor_slot);
+  let cluster = hot_raster_cluster_read(&source_heap, header.descriptor_slot);
   var ids = resident_triangle(cluster, triangle);
   // Light view has +Z = travel = -sunDir (right x up = +Z), so sun-facing CCW
   // triangles already have area < 0 in light XY and flip to CCW in NDC under
   // vsm_atlas_position's Y inversion. Only negative-determinant mirrors flip.
-  if (frame_instances[header.instance_slot].normal_x.w < 0.0) {
+  if (hot_instance_mirrored(frame_instances[header.instance_slot].flags)) {
     ids = ids.xzy;
   }
   return ids;
 }
 fn vsm_world_vertex(meshlet: u32, vertex: u32) -> vec3f {
   let header = prepared[meshlet];
-  let instance = frame_instances[header.instance_slot].source;
-  let cluster = resident_cluster_read(&source_heap, header.descriptor_slot);
+  let hot_inst = frame_instances[header.instance_slot];
+  let cluster = hot_raster_cluster_read(&source_heap, header.descriptor_slot);
   let local_pos = resident_position(cluster, vertex);
-  let transform = eengine_instance_current_object_to_world(instance);
-  var world = (transform * vec4f(local_pos, 1.0)).xyz;
+  var world = hot_instance_world_position(hot_inst, local_pos);
   ${
     windEnabled
-      ? `let wpo_w = vsm_wpo_weight(
-    transform[3].xyz,
-    instance.flags,
+      ? `let pivot = vec3f(hot_inst.affine_0.w, hot_inst.affine_1.w, hot_inst.affine_2.w);
+  let wpo_w = vsm_wpo_weight(
+    pivot,
+    hot_inst.flags,
     constants.wpo_origin_dist,
     constants.wpo_params.y,
     constants.wpo_params.x
   );
   if (wpo_w > 0.0 && foliage_wind_is_active()) {
+    let cold_inst = source_instances[header.instance_slot];
     let has_vc = resident_has_vertex_color(cluster);
-    let wind_bits = eengine_instance_wind_params_bits(instance);
+    let wind_bits = eengine_instance_wind_params_bits(cold_inst);
     world += foliage_wind_displace(
       local_pos,
       resident_normal(cluster, vertex),
       world,
-      transform[3].xyz,
-      instance.bounds_min.xyz,
-      instance.bounds_max.xyz,
+      pivot,
+      cold_inst.bounds_min.xyz,
+      cold_inst.bounds_max.xyz,
       has_vc,
       select(vec4f(1.0), resident_color(cluster, vertex), has_vc),
       wind_bits,
@@ -142,7 +143,7 @@ fn vsm_atlas_position(light: vec3f, page: VsmPageWork) -> vec4f {
 /** Resident source validation retains full numeric/topology checks before
  * triangle dirty/backface rejection. Attributes are pulled by actual raster
  * consumers rather than copied into a worst-case source vertex arena. */
-export function vsmSourcePrepareWgsl(attributes: VsmAttributeLayout, pageWords: number): string {
+export function vsmSourcePrepareWgsl(attributes: VsmAttributeLayout, pageWords: number, bankCount = 4): string {
   return /* wgsl */ `requires unrestricted_pointer_parameters;
 ${GPU_INSTANCE_RECORD_WGSL}
 ${GPU_FRAME_INSTANCE_WGSL}
@@ -156,7 +157,7 @@ ${VSM_GEOMETRY_CONSTANTS_WGSL}
 @group(0) @binding(1) var<storage, read> frame_instances: array<EEngineFrameInstanceRecord>;
 @group(0) @binding(2) var<storage, read> source: ViewClusterQueueRead;
 @group(0) @binding(3) var<storage, read> source_heap: array<u32>;
-${Array.from({ length: 4 }, (_, i) => `@group(0) @binding(${9 + i}) var<storage, read> product_bank_${i}: array<u32>;`).join("\n")}
+${Array.from({ length: bankCount }, (_, i) => `@group(0) @binding(${9 + i}) var<storage, read> product_bank_${i}: array<u32>;`).join("\n")}
 struct PreparedSource { elements: array<VsmPreparedMeshlet>, }
 @group(0) @binding(13) var<storage, read_write> prepared: PreparedSource;
 @group(0) @binding(14) var<storage, read> directory: array<NativeRasterDirectoryEntry>;
@@ -176,7 +177,7 @@ fn vsm_valid_source_bounds(slot: u32) -> bool {
   }
   return true;
 }
-${RESIDENT_SURFACE_READER_WGSL}
+${residentSurfaceReaderWgsl(bankCount)}
 var<workgroup> counts: vec2u;
 var<workgroup> active_attributes: u32;
 var<workgroup> source_transform: mat4x4f;
@@ -205,10 +206,10 @@ fn prepare_source(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation
   if workgroupUniformLoad(&task_valid) == 0u { return; }
   let cluster_ref = source.refs[slot];
   let frame_instance = frame_instances[cluster_ref.instance_slot];
-  let inst_transform = eengine_instance_current_object_to_world(frame_instance.source);
+  let inst_pivot = vec3f(frame_instance.affine_0.w, frame_instance.affine_1.w, frame_instance.affine_2.w);
   let inst_wpo_w = vsm_wpo_weight(
-    inst_transform[3].xyz,
-    frame_instance.source.flags,
+    inst_pivot,
+    frame_instance.flags,
     constants.wpo_origin_dist,
     constants.wpo_params.y,
     constants.wpo_params.x
@@ -253,7 +254,7 @@ fn prepare_source(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation
         let target_bin = base_bin + bin_offset;
         if instance.generation != status.source_generation || material.valid == 0u ||
           target_bin >= settings.control.x ||
-          (instance.source.flags & ${GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.CastsShadow | GPU_INSTANCE_FLAGS.Transparent | GPU_INSTANCE_FLAGS.GeometryPending}u) != ${GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.CastsShadow}u {
+          (instance.flags & ${GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.CastsShadow | GPU_INSTANCE_FLAGS.Transparent | GPU_INSTANCE_FLAGS.GeometryPending}u) != ${GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.CastsShadow}u {
           atomicOr(&status.failure, 2u);
         } else {
           counts = surface_source_load(work);
@@ -261,13 +262,13 @@ fn prepare_source(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation
             counts = vec2u(0u);
             atomicOr(&status.failure, 4u);
           }
-          source_transform = eengine_instance_current_object_to_world(instance.source);
-          determinant = sign(instance.normal_x.w);
+          source_transform = hot_instance_object_to_world(instance);
+          determinant = hot_instance_det_sign(instance.flags);
           active_attributes = bin_attributes[material.raster_class];
           prepared.elements[local].counts = counts;
           prepared.elements[local].material = work.material_slot_or_range;
           prepared.elements[local].raster_bin = target_bin;
-          prepared.elements[local].flags = instance.source.flags;
+          prepared.elements[local].flags = instance.flags;
           prepared.elements[local].attributes = active_attributes;
           prepared.elements[local].source_slot = slot;
           prepared.elements[local].instance_slot = cluster_ref.instance_slot;
@@ -341,7 +342,8 @@ export function vsmTriangleStreamWgsl(
   vectors: number,
   pageWords: number,
   clipDistances: boolean,
-  windEnabled = false
+  windEnabled = false,
+  bankCount = 4
 ): string {
   return /* wgsl */ `
 ${GPU_VISIBILITY_KEY_WGSL}
@@ -361,16 +363,17 @@ ${windEnabled ? foliageWindConsumerWgsl(1, 2, 3, 4) : ""}
 @group(1) @binding(0) var<storage, read_write> indirect: array<vec4u>;
 @group(1) @binding(1) var<storage, read_write> draws: array<vec4u>;
 @group(1) @binding(5) var<storage, read_write> sw_depth: array<atomic<u32>>;
+${windEnabled ? "@group(1) @binding(6) var<storage, read> source_instances: array<EEngineInstanceRecord>;" : ""}
 @group(0) @binding(9) var<storage, read> frame_instances: array<EEngineFrameInstanceRecord>;
 @group(0) @binding(10) var<storage, read> source_heap: array<u32>;
-${residentGeometryBanks(0, 11, 4)}
+${residentGeometryBanks(0, 11, bankCount)}
 ${vsmResidentPullWgsl(windEnabled)}
 ${VSM_TRIANGLE_PAGE_MATH_WGSL}
 var<workgroup> wg_lx: array<f32, 256>;
 var<workgroup> wg_ly: array<f32, 256>;
 var<workgroup> wg_lz: array<f32, 256>;
 var<workgroup> wg_meshlet: VsmPreparedMeshlet;
-var<workgroup> wg_cluster: ResidentCluster;
+var<workgroup> wg_cluster: HotRasterCluster;
 var<workgroup> wg_transform: mat4x4f;
 var<workgroup> wg_bounds_min: vec3f;
 var<workgroup> wg_bounds_max: vec3f;
@@ -604,23 +607,23 @@ fn emit_triangles(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation
     atomicStore(&wg_rejected, 0u);
     if (header.counts.y != 0u) {
       let frame_inst = frame_instances[header.instance_slot];
-      let inst = frame_inst.source;
-      let transform = eengine_instance_current_object_to_world(inst);
+      let transform = hot_instance_object_to_world(frame_inst);
       wg_transform = transform;
-      wg_cluster = resident_cluster_read(&source_heap, header.descriptor_slot);
-      wg_mirror = select(0u, 1u, frame_inst.normal_x.w < 0.0);
+      wg_cluster = hot_raster_cluster_read(&source_heap, header.descriptor_slot);
+      wg_mirror = select(0u, 1u, hot_instance_mirrored(frame_inst.flags));
       ${
         windEnabled
-          ? `wg_wpo_w = vsm_wpo_weight(
+          ? `let cold_inst = source_instances[header.instance_slot];
+      wg_wpo_w = vsm_wpo_weight(
         transform[3].xyz,
-        inst.flags,
+        frame_inst.flags,
         constants.wpo_origin_dist,
         constants.wpo_params.y,
         constants.wpo_params.x
       );
-      wg_bounds_min = inst.bounds_min.xyz;
-      wg_bounds_max = inst.bounds_max.xyz;
-      wg_wind_bits = eengine_instance_wind_params_bits(inst);`
+      wg_bounds_min = cold_inst.bounds_min.xyz;
+      wg_bounds_max = cold_inst.bounds_max.xyz;
+      wg_wind_bits = eengine_instance_wind_params_bits(cold_inst);`
           : `wg_wpo_w = 0.0;`
       }
     }

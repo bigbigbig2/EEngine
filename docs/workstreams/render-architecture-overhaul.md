@@ -44,8 +44,15 @@ verifies:
 
 ## 状态（2026-12-07）
 
-- **当前状态（波次 1 已完成真机验收与落库，正连续推进波次 2）**：
-  - **波次 1 已闭合**（证据：`.local/validation/engine-wave1-2026-12-07/wave1-results.json`）：
+- **当前状态（波次 1 & 波次 2 均已完成真机验收，正连续推进波次 3 → 4 → 5）**：
+  - **波次 2 已闭合**（证据：`.local/validation/engine-wave2-2026-12-07/wave2-results.json`）：
+    - `warehouse_720p_0.67x`：`14.752 → 13.029 ms`（**`-1.72 ms` / 74.14 FPS**，闪烁 **`0.46%`** vs W1 `0.52%`）；
+    - `warehouse_1080p_0.67x`：`24.850 → 21.883 ms`（**`-2.97 ms` / 44.28 FPS (+10.3%)**，超越理想上限 `2.1–2.6 ms`；闪烁 **`0.44%`** vs W1 `0.50%`）；
+    - `warehouse_1080p_1.00x`：`42.226 → 37.048 ms`（**`-5.18 ms` / 27.08 FPS (+14.9%)**，触及理想上限 `4.2–5.2 ms`；闪烁 **`0.26%`**，`NativeSurface 6.244 → 0.999 ms`，`2B Fast MRT = 2.012 ms`，`2B Ext MRT = 0.831 ms`，`2B Depth+ID = 1.293 ms`，`VT Feedback = 0.065 ms`，`ImageTextureTranscoder = 0.000 ms`）；
+    - `warehouse_1080p_1.00x_sunbeam`：`53.377 → 48.531 ms`（**`-4.85 ms` / 13.07 FPS**）；
+    - `bistro_1080p_1.00x`：`8.509 → 7.690 ms`（`-0.82 ms`，`0.67×`: `7.306 → 6.665 ms`）；`sponza_1080p_1.00x`：`7.250 → 6.578 ms`（`-0.67 ms`，`0.67×`: `5.065 → 4.600 ms`）；
+    - 9 项波次 2 合约/守卫测试全 PASS，16 项真机 WebGPU Oracle（含新建 `2b-depth-equal-parity`、`virtual-texture-debug`、`streaming-vt-feedback`、`native-temporal-identity`、`vsm-n3` 等）全 PASS，5 张多场景截屏目视检查完好、0 WebGPU/控制台报错。
+  - **波次 1 已闭合**（`ca120f23` · 证据：`.local/validation/engine-wave1-2026-12-07/wave1-results.json`）：
     - `warehouse_720p_0.67x`：`16.03 → 14.75 ms`（**`-1.28 ms` / 67.42 FPS**，闪烁 **`0.52%`**）；
     - `warehouse_1080p_0.67x`：`27.53 → 24.85 ms`（**`-2.68 ms` / 40.14 FPS (+18.0%)**，闪烁 **`0.50%`**，`ContactAO = 0.205 ms`，`NativeTSR = 1.157 ms`，活跃 Scope 行数 `65 → 48` / 实际 GPU Pass 派发数 `-34+`）；
     - `warehouse_1080p_1.00x`：`44.49 → 42.23 ms`（**`-2.27 ms` / 23.57 FPS**，闪烁 **`0.27%`**，`ContactAO = 0.453 ms`，`HZB SPD = 0.194 ms`；`sunbeam-volumetric` 启用设计 §4.2 超薄 `rgba8unorm` Sun Shadow Pass 消除 Pass 2B `+2.575 ms` Turing VGPR 悬崖）；
@@ -74,8 +81,8 @@ verifies:
 | 波次 | 完整架构闭环与主设计章节 | 红队校准单波净省 (`1080p` / `0.67×`) | 施工卡链接 | 状态 | 提交 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **波次 1** | G-Buffer-First 帧序反转 + 统一 2-Pass SPD 深度金字塔 + 退 `OpaqueDirectional` & 零死功 + 1-Pass Horizon AO + 2–3 Pass Native TSR + VT 稳态修复 · [设计第 4 节](../design/eengine-render-architecture-overhaul-2026-12.md#4-波次-1-设计g-buffer-first-帧序反转统一深度金字塔单趟-horizon-ao-与-native-tsr) | **`-3.0 ~ -3.5 ms`** / **`-3.0 ~ -3.6 ms`**（实测 `-2.27` / **`-2.68 ms`**，砍 34+ Pass） | [波次 1 施工卡](#波次-1-施工卡g-buffer-first-帧序反转统一深度金字塔单趟-horizon-ao-与-native-tsr) | **已完成** | `ca120f23` |
-| **波次 2** | Pass 1 方案 2B（大三角 Early-Z + 16 B/32 B Split MRT + 微三角 VisBuffer）+ 零重烘焙 VT 修复/可选 `<=1K` 常驻 + V5 AoS 统一缓冲 + `64 B` 热实例/`32 B` 热集群 + 剥离静态 `seed/identity` · [设计第 5 节](../design/eengine-render-architecture-overhaul-2026-12.md#5-波次-2-设计pass-1-方案-2b-混合硬件-mrt--微三角-visbuffer--零重烘焙-vt-修复--v5-aos--热记录瘦身) | **`-4.2 ~ -5.2 ms`** / **`-2.1 ~ -2.6 ms`**（Pass 1 腰斩） | [波次 2 施工卡](#波次-2-施工卡pass-1-方案-2b-混合硬件-mrtvt-修复与-v5-热记录瘦身) | **进行中** | — |
-| **波次 3** | GI 5→2 缓存（退 Brick SH / 退 WRC / 1-Pass LDS 边缘稳定 / 硬件 `r8unorm` 3D SDF / 3 Scopes 合批 / 封顶 48-Pass 尖刺）+ 反射 3→1 单瓣半分辨率混合反射 · [设计第 6 节](../design/eengine-render-architecture-overhaul-2026-12.md#6-波次-3-设计2-缓存实时-gi--硬件三线性-r8unorm-3d-sdf--统一单瓣半分辨率混合反射) | **`-5.5 ~ -7.0 ms`** / **`-2.8 ~ -3.6 ms`**（砍 ~25 Pass & ~93 MiB） | [波次 3 施工卡](#波次-3-施工卡2-缓存实时-gi硬件-3d-sdf-与统一单瓣混合反射) | 蓝图已就绪（待波次 2 后授权） | — |
+| **波次 2** | Pass 1 方案 2B（大三角 Early-Z + 24 B/40 B Split MRT + 微三角 VisBuffer）+ 零重烘焙 VT 修复 + V5 紧凑 AoS 统一缓冲 + `64 B` 热实例/`32 B` 热集群 + 剥离静态 `seed/identity` · [设计第 5 节](../design/eengine-render-architecture-overhaul-2026-12.md#5-波次-2-设计pass-1-方案-2b-混合硬件-mrt--微三角-visbuffer--零重烘焙-vt-修复--v5-aos--热记录瘦身) | **`-4.2 ~ -5.2 ms`** / **`-2.1 ~ -2.6 ms`**（实测 **`-5.18`** / **`-2.97 ms`**） | [波次 2 施工卡](#波次-2-施工卡pass-1-方案-2b-混合硬件-mrtvt-修复与-v5-热记录瘦身) | **已完成** | 待落库 |
+| **波次 3** | GI 5→2 缓存（退 Brick SH / 退 WRC / 1-Pass LDS 边缘稳定 / 硬件 `r8unorm` 3D SDF / 3 Scopes 合批 / 封顶 48-Pass 尖刺）+ 反射 3→1 单瓣半分辨率混合反射 · [设计第 6 节](../design/eengine-render-architecture-overhaul-2026-12.md#6-波次-3-设计2-缓存实时-gi--硬件三线性-r8unorm-3d-sdf--统一单瓣半分辨率混合反射) | **`-5.5 ~ -7.0 ms`** / **`-2.8 ~ -3.6 ms`**（砍 ~25 Pass & ~93 MiB） | [波次 3 施工卡](#波次-3-施工卡2-缓存实时-gi硬件-3d-sdf-与统一单瓣混合反射) | **进行中** | — |
 | **波次 4** | 几何前端 Hybrid SW+HW（`<=32 px` SW 软光栅：`atomic-vec2u-min-max` 单趟 64b / Core 2-Pass 32b `SwSurvivingTri32B`；`>32 px` 非索引 `drawIndirect(384)`）+ 2 级 LDS BVH8 + 任意宽 `subgroups` 扫描 · [设计第 7 节](../design/eengine-render-architecture-overhaul-2026-12.md#7-波次-4-设计几何前端-hybrid-swhw-微三角软光栅全引擎每顶点单次变换与-2-级-subgroup-遍历) | **`-3.0 ~ -3.8 ms`** / **`-2.6 ~ -3.4 ms`**（省 ~139 MiB） | [波次 4 施工卡](#波次-4-施工卡几何前端-hybrid-swhw-微三角软光栅与-2-级-subgroup-遍历) | 蓝图已就绪（待波次 3 后授权） | — |
 | **波次 5** | 宏观反弹面光解析折叠进 Pass 2B + `bevy_solari` ReSTIR DI `O(1)`（含 `r < 0.30` 镜面 Top-2 确定性 LTC 护栏）+ Post-TSR 单趟 Separate Translucency（按需 OIT） · [设计第 8 节](../design/eengine-render-architecture-overhaul-2026-12.md#8-波次-5-设计解析反弹面光折叠bevy-bevy_solari-restir-di-o1-护栏与-post-tsr-separate-translucency) | **`-4.0 ~ -5.0 ms`** / **`-2.0 ~ -2.5 ms`**（OIT 常规 `0 B`） | [波次 5 施工卡](#波次-5-施工卡解析反弹面光restir-di-与-post-tsr-separate-translucency) | 蓝图已就绪（待波次 4 后授权） | — |
 
@@ -238,11 +245,12 @@ verifies:
 - `2026-12-07` / 全 5 波次源码级蓝图与跨波次 ABI 对齐 / 一次对齐全 5 波次 5 项共享契约（Wave 1→2 分阶段 Split Unified MRT、Wave 2↔4 共享 `64 B` 热实例 + `32 B/32 B/16 B` 三流集群与 `SW_CLUSTER_MAX_EXTENT_PX = 32.0` 谓词、Wave 2 无损 `r32uint+345KiB revTable` 身份与解析静态重投影、Wave 1/3 共享 `rg32float` SPD 深度金字塔与 `prev_lit_hdr_half`），并确立“活设计 + 分层弹性验收阀位”机制 / [主设计第 2 节](../design/eengine-render-architecture-overhaul-2026-12.md#2-跨波次统一-abi-与所有权契约waves-15-零返工对齐)
 - `2026-12-07` / 波次 1 真机校准（Turing VGPR 护栏 + ContactAO `rg16float` + 静态 Hilbert + SPD 3-Mip Pass 0） / ① `sunbeam-volumetric` 实测内联 Sun VSM 触发 Pass 2B `+2.575 ms`（`5.310 → 7.885 ms`）Turing VGPR 溢写悬崖，触发设计 §4.2 预设护栏，启用零 V5 解码超薄 `rgba8unorm` `Opaque deferred/sun shadow mask`（Scope 362，关闭太阳阴影 0 B / 0.00 ms），Pass 2B 立刻回落至 `5.602 ms`（总降 `-0.99 ms`）；② `ContactAoPass` 标量档改为 `rg16float` 打包 `[ao, center_reverse_z]` + 静态 `noiseIndex = 0`（Pass 2B 4-tap 双边上采样 0 次读深度金字塔，ContactAO 1080p 降至 `0.453 ms`、0.67× 降至 `0.205 ms`，60 Hz 沸腾归零）；③ `HierarchicalZBuffer` SPD 增设偶数 2×2 无除法快路径与 1080p Pass 0 三级无 Halo 切分，1080p SPD 从 `0.428` 骤降至 `0.194 ms`（较旧 `r32float` 10-Pass HZB 更省 `-0.105 ms`），同时记录 `rg32float` 纹理足迹对 `Geometry/first traversal` 带来的 `+0.18 ms` 影响（将在波次 4 几何前端统一解决）；④ BaseColor VT 空间 IGN 去时域化 + `VirtualTextureResidency` 空闲池保活 `readyPages` 实现全场景 `0.000 ms` 稳态转码；⑤ `NativeTSR` 对称居中 3×3 抖动窗口 + 3×3 跨度静态锁 + GI 静态微弱 reactive 死区将 1080p@0.67× 静态闪烁从 `10.77%` 压至 **`0.50%`**（优于 FSR3 `1.24%` 2.5 倍）。 / [日志](render-architecture-overhaul-log.md)
 
+- `2026-12-07` / 波次 2 真机校准（无 UAV Early-Z 铁律 + 1/32-Tile Compute VT 探针 + 4 码紧凑 V5 AoS + 88 KiB 哈希反馈板） / ① 首轮真机暴露 Fragment 绑定 `native_vt_feedback` UAV 使 D3D12 强制退化为 Late-Z（`Fast HW MRT` 暴涨 `4.4×`：`2.07 → 9.06 ms`），将 `nativePacketMrtShader` 改为 **100% 无 UAV** 并用 `VisibilityKey.y` bit 31（`VIEW_GEOMETRY_KEY_MRT_BIT`）标记大三角像素、按帧轮换 `1/32` 大三角 8×8 Tile 经现有 `NativeSurface` Compute 执行仅反馈探针（`+0.10 ms`、713/713 贴图无损常驻），`Fast HW MRT` 立刻回落至 **`2.012 ms`**；② 按 WebGPU `renderTargetPixelByteCost`（`rgba8unorm = 8 B`），Fast MRT 为 `24 B <= 32 B Core`，Extended MRT 为 `40 B` 在 `RendererCore` 协商 `maxColorAttachmentBytesPerSample: min(64, adapter)`；③ 2-bit AoS 步长升级为 `NONE / 8B / 12B / 24B`（非 wide 位置字 1 空闲 bit 16 打包精确 `tangentSign`，100% 兼容 `gi_exact_leaf`），在 Warehouse 省 ~80–110 MiB，彻底消除 `sunbeam` 384 MiB 几何池驱逐抖动（`VsmDepthBoundsPass/compute-3` 骤降 `20×`：`0.227 → 0.011 ms`）；④ 非原子 VT 反馈板缩小 `16×` 至 `88 KiB`（`22,528` words：`4096×4` 相位轮换命中 + `4096` 缺失哈希 + `2048` 回退哈希），`VirtualTextureFeedback/end/compute-1` 骤降 `10.6×`（`0.690 → 0.065 ms`）；⑤ `NativeTaaRuntime` 消除 `temporal_reproject_pixel` 内 `384 B` uniform 复制、外提 `temporal_identity_expand` 并新增 0-load `temporal_reproject_static_motion` 与 `2e-3` px 静态 1-tap 阈值。 / [日志](render-architecture-overhaul-log.md)
+
 ---
 
 ## 待验证问题
 
-- **波次 1 内部验证（已闭环）**：Pass 2B 内嵌 4-tap 半分辨率 `rg16float` `half_ao` 双边上采样达标（`ContactAO = 0.453 / 0.205 ms`）；有太阳场景 Sun VSM 实测触发 Turing VGPR 悬崖（`+2.575 ms`），已启用设计 §4.2 预设的无 V5 解码 `rgba8unorm` 太阳阴影 Pass 护栏（Scope 362）。
-- **波次 2 进入前验证**：Warehouse（713 贴图）/ Bistro / Sponza 在加载期对 `<= 1K` 贴图做常驻 `texture_2d_array` 提升的实际显存峰值与材质分箱数（波次 2 启动时测量，不阻塞波次 1）。
+- **波次 1 & 波次 2 内部验证（已闭环）**：Warehouse 713 贴图全靠修复后的 16 B 元数据 + 88 KiB 无原子哈希反馈 + `rgba16uint` 共享页表与无 UAV 硬件 8× 各向异性 MRT 即达成 `ImageTextureTranscoder = 0.000 ms`、全 8 档全面触顶波次 2 理想目标（`-5.18 ms @ 1080p` / `-2.97 ms @ 0.67×`），无需额外 `<= 1K` 常驻提升占用显存预算。
 - **波次 4 进入前验证**：本机目标 Chrome/Dawn 版本是否已暴露 `atomic-vec2u-min-max`（决定真机默认走 Spec A 单趟 64-bit 还是 Spec B 2-Pass 32-bit，两条路径均按 Bit-Exact 合同交付）。
 - **波次 5 进入前验证**：在 Turing 真机上实测无阴影 Mode A 是否触发 Pass 2A+2B 合并门禁（需净快 `>= 0.25 ms` @ 1080p）。

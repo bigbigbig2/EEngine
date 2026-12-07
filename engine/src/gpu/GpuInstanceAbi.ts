@@ -38,7 +38,13 @@ export const GPU_INSTANCE_FLAGS = Object.freeze({
   /** Multi-primitive tree follower: exits VG on the same union sphere as its master without emitting a duplicate billboard. */
   ImpostorProxyFollower: 1 << 16,
   /** Opts out of W7 dynamic surface wetness, puddles, and snow accumulation in NativeSurface. */
-  NoSurfaceWeather: 1 << 17
+  NoSurfaceWeather: 1 << 17,
+  /** Derived per-frame flag: det(M_3x3) < 0 (reflection/mirrored winding & handedness). */
+  MirrorHandedness: 1 << 18,
+  /** Derived per-frame flag: M_3x3 has non-uniform scale or shear (requires cofactor normal matrix). */
+  NonUniformScale: 1 << 19,
+  /** Derived per-frame flag: previous_from_current_affine != identity (dynamic motion). */
+  MotionNonIdentity: 1 << 20
 } as const);
 
 /** Bits replaced by an InstanceMaterialPatch; every other instance bit persists. */

@@ -80,7 +80,7 @@ export async function runNativePhase12Gpu(device) {
           const workWidth = Math.ceil(width / rate),
             workHeight = Math.ceil(height / rate);
           const packet = new Uint32Array(pixels * (sssrReceiverStride(lobes) / 4));
-          const identities = new Uint32Array(pixels * 4),
+          const identities = new Uint32Array(pixels),
             depths = new Float32Array(pixels),
             values = [];
           for (let index = 0; index < pixels; index++) {
@@ -106,7 +106,7 @@ export async function runNativePhase12Gpu(device) {
             ];
             packSssrReceiver(value, packet, index, lobes);
             values.push(referenceSssrReceiver(packet, index, lobes));
-            identities.set([Math.floor(index / 3), index % 7, 0x80000000, 0xffffffff], index * 4);
+            identities[index] = Math.floor(index / 3) + 1;
             depths[index] = empty || index % 9 === 0 ? 0 : index % 3 === 0 ? 0.75 : 0.5;
           }
           const bytes = new ArrayBuffer(544),
@@ -118,10 +118,10 @@ export async function runNativePhase12Gpu(device) {
           words.set([workWidth, workHeight, rate, 0], 20);
           const constants = buffer(544, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, bytes);
           const receiver = storage(packet.byteLength, packet),
-            identity = texture([width, height], "rgba32uint");
+            identity = texture([width, height], "r32uint");
           const depth = texture([width, height], "r32float");
           device.queue.writeTexture({ texture: depth }, depths, { bytesPerRow: width * 4 }, [width, height]);
-          device.queue.writeTexture({ texture: identity }, identities, { bytesPerRow: width * 16 }, [
+          device.queue.writeTexture({ texture: identity }, identities, { bytesPerRow: width * 4 }, [
             width,
             height
           ]);
@@ -202,9 +202,7 @@ export async function runNativePhase12Gpu(device) {
                 if (!demand) continue;
                 const matches = rate !== 2 ? 0 : candidates.filter(
                   (other) =>
-                    identities
-                      .slice(index * 4, index * 4 + 4)
-                      .every((word, channel) => word === identities[other * 4 + channel]) &&
+                    identities[index] === identities[other] &&
                     value
                       .slice(0, 3)
                       .reduce((sum, component, channel) => sum + component * values[other][channel], 0) > 0.9

@@ -32,6 +32,7 @@ function fixture({ reactive = false, compact = false, costSlice = "G" } = {}) {
     resources = [],
     calls = [];
   const device = {
+    features: new Set(),
     limits: {
       maxTextureDimension2D: 8192,
       maxStorageBufferBindingSize: 1 << 27,

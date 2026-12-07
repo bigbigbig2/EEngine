@@ -1,6 +1,6 @@
 import { geometryRootDirectory } from "../assets/geometry-product/GeometryRootDirectory.js";
 import type { GeometryProductDescriptorV1 } from "../assets/geometry-product/GeometryProductV1.js";
-import { geometryPagePayloadBytes } from "../assets/geometry-product/GeometryPagePayload.js";
+import { geometryPageRepackedBoundBytes } from "../assets/geometry-product/ResidentClusterPage.js";
 import { OffsetAllocator } from "./OffsetAllocator.js";
 import type {
   GeometryProductResidencyLimitsV1,
@@ -113,12 +113,12 @@ export function planGeometryProductCapacity(
       largest[name] = Math.max(largest[name], counts[name]);
     }
     for (let page = 0; page < counts.page; page++) {
-      const bytes = Math.ceil(geometryPagePayloadBytes(descriptor, page) / 16) * 16;
+      const bytes = Math.ceil(geometryPageRepackedBoundBytes(descriptor, page) / 16) * 16;
       payloadBytes += bytes;
       largestPage = Math.max(largestPage, bytes);
     }
     for (const page of descriptor.activationPageIds) {
-      pinned.push(Math.ceil(geometryPagePayloadBytes(descriptor, page) / 16) * 16);
+      pinned.push(Math.ceil(geometryPageRepackedBoundBytes(descriptor, page) / 16) * 16);
     }
   }
   const metadata = Object.fromEntries(
@@ -132,9 +132,10 @@ export function planGeometryProductCapacity(
   if (pinned.length > maxPageLeases) {
     throw new RangeError("Geometry pinned activation exceeds the page lease capacity");
   }
+  const bankCount = Math.max(1, maximum.bankCount);
   let bankBytes = Math.min(
     maximum.bankBytes,
-    Math.max(largestPage, Math.ceil((payloadBytes * 1.25) / 64) * 16)
+    Math.max(largestPage, Math.ceil((payloadBytes * 1.25) / (16 * bankCount)) * 16)
   );
   if (descriptors.length === 0) {
     // Unknown incremental catalogs need a small rolling window before their first publication.
@@ -143,17 +144,17 @@ export function planGeometryProductCapacity(
   // Execute the real allocator admission, including bucket selection and per-bank fit.
   for (;;) {
     const allocators = Array.from(
-      { length: 4 },
+      { length: bankCount },
       () => new OffsetAllocator(bankBytes / 16, maxPageLeases * 2 + 1)
     );
     let cursor = 0;
     let admitted = pinned.length <= maxPageLeases;
     for (const bytes of pinned) {
       let allocated = false;
-      for (let attempt = 0; attempt < 4; attempt++) {
-        const bank = (cursor + attempt) % 4;
+      for (let attempt = 0; attempt < bankCount; attempt++) {
+        const bank = (cursor + attempt) % bankCount;
         if (allocators[bank]!.allocate(bytes / 16) !== undefined) {
-          cursor = (bank + 1) % 4;
+          cursor = (bank + 1) % bankCount;
           allocated = true;
           break;
         }

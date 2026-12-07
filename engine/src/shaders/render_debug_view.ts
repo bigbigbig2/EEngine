@@ -20,7 +20,11 @@ import {
 } from "../gpu/GpuVisibilityDebugResolve.js";
 import { GPU_VISIBILITY_KEY_WGSL } from "../gpu/GpuVisibilityKeyAbi.js";
 import { VIS_MESH_CLEAR_SENTINEL } from "../render/VisibilityBufferContract.js";
-import { TEMPORAL_SEED_CODEC_WGSL } from "../gpu/FinalPixelAbi.js";
+import {
+  NATIVE_TEMPORAL_SEED_VIEW_WGSL,
+  TEMPORAL_SEED_CODEC_WGSL,
+  temporalMotionHelperWgsl
+} from "../gpu/FinalPixelAbi.js";
 import { FULLSCREEN_PASS_VERTEX_WGSL } from "./fullscreen_triangle.js";
 
 export function nativeSurfaceDebugWgsl(mode: number): string {
@@ -215,8 +219,8 @@ ${DEBUG_HASH_WGSL}
   let decoded = eengine_visibility_key_decode(textureLoad(visibility_keys, coordinate, 0).xy);
   if decoded.empty != 0u { return vec4f(0.0, 0.0, 0.0, 1.0); }
   if decoded.valid == 0u || decoded.descriptor_slot >= descriptors[0] { return vec4f(1.0, 0.0, 1.0, 1.0); }
-  let cluster = resident_cluster_read(&descriptors, decoded.descriptor_slot);
-  let hash = avalanche_hash(cluster.cluster ^ avalanche_hash(cluster.product + 0x9e3779b9u));
+  let c_meta = cold_cluster_meta_read(&descriptors, decoded.descriptor_slot);
+  let hash = avalanche_hash(c_meta.cluster_id ^ avalanche_hash(cold_cluster_product(c_meta) + 0x9e3779b9u));
   return vec4f(0.15 + vec3f(f32(hash & 255u), f32((hash >> 8u) & 255u), f32((hash >> 16u) & 255u)) / 255.0 * 0.65, 1.0);
 }
 `;
@@ -407,10 +411,11 @@ ${DEBUG_HASH_WGSL}
       frame.control.generation == 0u || instances[decoded.instance_slot].generation != frame.control.generation {
     return vec4f(1.0, 0.0, 1.0, 1.0);
   }
-  let cluster = resident_cluster_read(&descriptors, decoded.descriptor_slot);
-  if decoded.local_primitive >= ((cluster.counts >> 8u) & 255u) { return vec4f(0.5, 1.0, 0.0, 1.0); }
-  let material = instances[decoded.instance_slot].source.material_handle;
-  var hash = avalanche_hash(key.x ^ avalanche_hash(cluster.product) ^ avalanche_hash(cluster.cluster) ^ avalanche_hash(decoded.local_primitive));
+  let raster = hot_raster_cluster_read(&descriptors, decoded.descriptor_slot);
+  if decoded.local_primitive >= hot_raster_triangle_count(raster) { return vec4f(0.5, 1.0, 0.0, 1.0); }
+  let c_meta = cold_cluster_meta_read(&descriptors, decoded.descriptor_slot);
+  let material = hot_instance_material(instances[decoded.instance_slot]);
+  var hash = avalanche_hash(key.x ^ avalanche_hash(cold_cluster_product(c_meta)) ^ avalanche_hash(c_meta.cluster_id) ^ avalanche_hash(decoded.local_primitive));
   if settings.debug_mode == 1u {
     if material >= min(settings.material_capacity, arrayLength(&materials)) { return vec4f(0.5, 0.0, 1.0, 1.0); }
     if (materials[material].payload.flags & EENGINE_MATERIAL_VISIBILITY_VALID) == 0u { return vec4f(1.0); }
@@ -441,6 +446,8 @@ fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
 
 export const VELOCITY_DEBUG_WGSL = /* wgsl */ `
 ${FULLSCREEN_PASS_VERTEX_WGSL}
+${GPU_INSTANCE_RECORD_WGSL}
+${NATIVE_TEMPORAL_SEED_VIEW_WGSL}
 ${TEMPORAL_SEED_CODEC_WGSL}
 
 const PI: f32 = 3.141592653589793;
@@ -451,6 +458,16 @@ ${DEBUG_VIEW_SETTINGS_WGSL}
 @group(0) @binding(1) var temporal_mask: texture_2d<f32>;
 @group(0) @binding(2) var surface_depth: texture_depth_2d;
 @group(0) @binding(3) var<uniform> settings: DebugViewSettings;
+@group(0) @binding(4) var surface_identity: texture_2d<u32>;
+@group(0) @binding(5) var<uniform> seed_view: NativeTemporalSeedView;
+@group(0) @binding(6) var<storage, read> instance_revs: array<vec4u>;
+@group(0) @binding(7) var<storage, read> source_instances: array<EEngineInstanceRecord>;
+${temporalMotionHelperWgsl({
+  view: "seed_view",
+  dynamicVelocity: "source",
+  instanceRevs: "instance_revs",
+  sourceInstances: "source_instances"
+})}
 
 ${DEBUG_VIEW_COORDINATE_WGSL}
 
@@ -461,16 +478,23 @@ fn hue_to_rgb(hue: f32) -> vec3f {
 
 @fragment
 fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
-  let dimensions = textureDimensions(source);
+  let dimensions = textureDimensions(surface_depth);
   let coordinate = source_coordinate(position.xy, dimensions);
-  if textureLoad(surface_depth, coordinate, 0) <= 0.0 {
+  let depth_z = textureLoad(surface_depth, coordinate, 0);
+  if depth_z <= 0.0 {
     return vec4f(0.0, 0.0, 0.0, 1.0);
   }
   if textureLoad(temporal_mask, coordinate, 0).g < 0.5 {
     return vec4f(1.0, 0.1, 0.05, 1.0);
   }
-  // Production Native Seed is already current-minus-previous UV.
-  let velocity = unpack_temporal_seed(textureLoad(source, coordinate, 0).xy).motion;
+  var velocity = vec2f(0.0);
+  if seed_view.control.x != 0u {
+    let id = textureLoad(surface_identity, coordinate, 0).x;
+    velocity = temporal_reproject_pixel(vec2u(coordinate), depth_z, id).motion;
+  } else {
+    let src_coord = min(coordinate, vec2i(textureDimensions(source)) - vec2i(1));
+    velocity = unpack_temporal_seed(textureLoad(source, src_coord, 0).xy).motion;
+  }
   let magnitude = clamp(length(velocity) * 100.0, 0.0, 1.0);
   let hue = (atan2(velocity.y, velocity.x) + PI) / (2.0 * PI);
   let direction_color = hue_to_rgb(hue);

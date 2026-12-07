@@ -1,4 +1,5 @@
-import { imagePlaneConstant } from "../assets/ImageTextureProduct.js";
+import { imagePlaneConstant, imageTailFirst } from "../assets/ImageTextureProduct.js";
+import { IMAGE_PAGE_GUTTER, IMAGE_TAIL_ORIGINS } from "../assets/ImageTexturePages.js";
 import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import type { StandardMaterial } from "../material/StandardMaterial.js";
 import { compileCanonicalMaterial } from "../material/CanonicalMaterial.js";
@@ -7,11 +8,16 @@ import type { ImageTextureSource } from "../assets/ImageTextureSource.js";
 import { imageTextureResidentLayout, type ImageTextureResidentLayout } from "./ImageTextureLayout.js";
 import {
   imageGpuFormat,
+  type ImageEncodeRegion,
   type ImageRecordCommand,
   type ImageTextureTranscoder
 } from "./ImageTextureTranscoder.js";
 import { VirtualTextureResidency } from "./VirtualTextureResidency.js";
-import type { VirtualTextureRoute } from "./VirtualTextureAbi.js";
+import {
+  virtualTextureSettings,
+  type VirtualTextureRoute,
+  type VirtualTextureSettings
+} from "./VirtualTextureAbi.js";
 import type { Texture } from "../texture/Texture.js";
 import type { TextureSurfacePublication } from "./TextureSurfacePublication.js";
 import { Signal } from "../core/Signal.js";
@@ -93,6 +99,8 @@ interface ResidentSource {
 interface Entry {
   readonly product: ResidentSource;
   readonly virtual?: ReadonlyMap<number, VirtualTextureRoute>;
+  readonly promotedVirtual?: boolean;
+  readonly promotedBytes?: number;
   bootstrap?: { command: GPUCommandContext; ready: Promise<void>; complete: boolean };
   readonly slot: number;
   readonly generation: number;
@@ -160,6 +168,9 @@ export class TextureResidency {
   private readonly imageSources = new WeakMap<ImageTextureSource, ResidentSource>();
   private transcoder: ImageTextureTranscoder | undefined;
   private virtualValue: VirtualTextureResidency | null = null;
+  private readonly vtSettings: VirtualTextureSettings;
+  private readonly safeVirtualSettings: Partial<VirtualTextureSettings> | undefined;
+  private promotedBytes = 0;
   get virtualTextures(): VirtualTextureResidency | null {
     return this.virtualValue;
   }
@@ -191,8 +202,11 @@ export class TextureResidency {
   }
   constructor(
     private readonly graphics: GraphicsContext,
-    private readonly virtualSettings?: Partial<import("./VirtualTextureAbi.js").VirtualTextureSettings>
+    private readonly virtualSettings?: Partial<VirtualTextureSettings>
   ) {
+    this.safeVirtualSettings =
+      typeof virtualSettings === "object" && virtualSettings !== null ? virtualSettings : undefined;
+    this.vtSettings = virtualTextureSettings(this.safeVirtualSettings);
     this.onPublicationChanged.subscribe(() => this.advanceResidencySerial());
     if (!graphics.device.features.has("texture-compression-bc")) {
       throw new Error("PC TextureResidency requires texture-compression-bc");
@@ -263,6 +277,94 @@ export class TextureResidency {
           const layout = allocation.layout;
           const profile = source.directory.planes[layout.plane]!;
           const items = source.directory.items.filter((item) => item.plane === layout.plane);
+          if (entry.promotedVirtual && layout.plane === 0) {
+            const dir = source.directory;
+            const tailFirst = imageTailFirst(dir.width, dir.height);
+            for (let chunkStart = 0; chunkStart < items.length; chunkStart += 16) {
+              const chunkItems = items.slice(chunkStart, chunkStart + 16);
+              const leases = await source.read(
+                chunkItems.map((it) => it.id),
+                abort.signal,
+                0
+              );
+              if (leases.length !== chunkItems.length) {
+                for (const lease of leases) lease.close();
+                throw new Error("Promoted virtual image requires one lease per requested fragment");
+              }
+              for (let idx = 0; idx < chunkItems.length; idx++) {
+                const item = chunkItems[idx]!;
+                const lease = leases[idx]!;
+                try {
+                  abort.signal.throwIfAborted();
+                  if (command.closed || this.destroyed) throw new Error("Image bootstrap was cancelled");
+                  const regions: ImageEncodeRegion[] = [];
+                  if (item.mip === tailFirst) {
+                    for (let m = tailFirst; m < dir.mipCount; m++) {
+                      const origin = IMAGE_TAIL_ORIGINS[m - tailFirst]!;
+                      const mw = Math.max(1, Math.floor(dir.width / 2 ** m));
+                      const mh = Math.max(1, Math.floor(dir.height / 2 ** m));
+                      regions.push({
+                        srcX: origin[0] + IMAGE_PAGE_GUTTER,
+                        srcY: origin[1] + IMAGE_PAGE_GUTTER,
+                        width: mw,
+                        height: mh,
+                        destination: {
+                          texture: allocation.segment.texture!,
+                          mip: m,
+                          layer: allocation.layer,
+                          x: 0,
+                          y: 0
+                        }
+                      });
+                    }
+                  } else {
+                    const mipW = Math.max(1, Math.floor(dir.width / 2 ** item.mip));
+                    const mipH = Math.max(1, Math.floor(dir.height / 2 ** item.mip));
+                    const w = Math.min(item.width - 2 * IMAGE_PAGE_GUTTER, mipW - item.x);
+                    const h = Math.min(item.height - 2 * IMAGE_PAGE_GUTTER, mipH - item.y);
+                    regions.push({
+                      srcX: IMAGE_PAGE_GUTTER,
+                      srcY: IMAGE_PAGE_GUTTER,
+                      width: w,
+                      height: h,
+                      destination: {
+                        texture: allocation.segment.texture!,
+                        mip: item.mip,
+                        layer: allocation.layer,
+                        x: item.x,
+                        y: item.y
+                      }
+                    });
+                  }
+                  await batch((hidden) => {
+                    abort.signal.throwIfAborted();
+                    if (command.closed || this.destroyed) {
+                      throw new Error("Image bootstrap was cancelled before recording");
+                    }
+                    const encodeLease = lease.retain();
+                    const status = this.transcoder!.recordRegions(hidden, encodeLease, regions);
+                    if (status === "needs-drain") {
+                      encodeLease.close();
+                    }
+                    return status;
+                  });
+                  this.mipUploads += regions.length;
+                  const block = 4;
+                  const blockBytes = profile.target === "bc4-r" ? 8 : 16;
+                  let bytes = 0;
+                  for (const r of regions) {
+                    bytes += Math.ceil(r.width / block) * Math.ceil(r.height / block) * blockBytes;
+                  }
+                  this.uploadBytes += bytes;
+                  this.physicalCopyBytes += bytes;
+                  this.copyOperations += regions.length;
+                } finally {
+                  lease.close();
+                }
+              }
+            }
+            continue;
+          }
           for (const item of items) {
             const leases = await source.read([item.id], abort.signal, 0);
             if (leases.length !== 1) {
@@ -385,6 +487,132 @@ export class TextureResidency {
     if (fresh.length > this.freeSlots.length) {
       throw new RangeError("Texture logical descriptor budget exhausted");
     }
+    // Optional zero-recook <=1K POT virtual -> resident 2D array promotion (W2.2.4).
+    const promotedLayouts = new Map<string, ImageTextureResidentLayout>();
+    if (
+      this.vtSettings.promoteSmallVirtualTextures &&
+      this.vtSettings.smallPromotionBudgetBytes > 0 &&
+      this.transcoder
+    ) {
+      const unaligned = this.graphics.device.features.has("texture-compression-unaligned" as GPUFeatureName);
+      const candidates: Array<{ product: ResidentSource; layout: ImageTextureResidentLayout }> = [];
+      for (const product of fresh) {
+        const dir = product.source.directory;
+        const p0 = dir.planes[0];
+        if (!p0 || p0.mode !== "virtual" || imagePlaneConstant(p0) || p0.target === "r8") continue;
+        if (dir.width < 4 || dir.height < 4 || dir.width > 1024 || dir.height > 1024) continue;
+        if ((dir.width & (dir.width - 1)) !== 0 || (dir.height & (dir.height - 1)) !== 0) continue;
+        if (dir.planes.some((p, idx) => idx > 0 && p.mode === "virtual" && !imagePlaneConstant(p))) continue;
+        const tailFirst = imageTailFirst(dir.width, dir.height);
+        if (tailFirst >= dir.mipCount || dir.mipCount - tailFirst > IMAGE_TAIL_ORIGINS.length) continue;
+        const p0Items = dir.items.filter((it) => it.plane === 0);
+        if (p0Items.length === 0 || !p0Items.every((it) => it.kind === "image")) continue;
+        try {
+          const layout = imageTextureResidentLayout(dir, 0, this.graphics.device.limits, unaligned, true);
+          candidates.push({ product, layout });
+        } catch {
+          // Skip if device dimensions disallow.
+        }
+      }
+      candidates.sort(
+        (a, b) =>
+          a.layout.bytesPerLayer - b.layout.bytesPerLayer ||
+          Math.max(a.layout.width, a.layout.height) - Math.max(b.layout.width, b.layout.height) ||
+          a.product.identity.localeCompare(b.product.identity)
+      );
+      let budgetUsed = this.promotedBytes;
+      for (const candidate of candidates) {
+        if (budgetUsed + candidate.layout.bytesPerLayer > this.vtSettings.smallPromotionBudgetBytes) {
+          continue;
+        }
+        promotedLayouts.set(candidate.product.identity, candidate.layout);
+        budgetUsed += candidate.layout.bytesPerLayer;
+      }
+      // Guard per-material sampled-texture and 16-bank binding limits before allocation.
+      if (promotedLayouts.size > 0) {
+        const maxSampled = Number(this.graphics.device.limits.maxSampledTexturesPerShaderStage);
+        for (const [material, textures] of leaves) {
+          const graph = compileCanonicalMaterial(material).appearance;
+          const productTexture = graph.productReads?.some((read) => read.field.constant === undefined) ? 1 : 0;
+          const checkFits = (): boolean => {
+            const segKeys = new Set<string>();
+            const usedKeys = new Set<string>();
+            const vtFormats = new Set<GPUTextureFormat>();
+            for (const tex of textures) {
+              const base = this.source(tex);
+              const existing = this.entries.get(base.identity);
+              if (existing) {
+                for (const pl of existing.planes) segKeys.add(pl.segment.key);
+              } else {
+                const promo = promotedLayouts.get(base.identity);
+                if (promo) segKeys.add(segmentKey(promo));
+                for (const pl of base.planes) segKeys.add(segmentKey(pl));
+              }
+            }
+            if (segKeys.size > GPU_TEXTURE_BANK_COUNT) return false;
+            for (const sample of graph.samples) {
+              const base = this.source(sample.binding.texture);
+              const existing = this.entries.get(base.identity);
+              const promo = existing ? undefined : promotedLayouts.get(base.identity);
+              const planes = existing
+                ? existing.product.planes
+                : promo
+                  ? [promo, ...base.planes]
+                  : base.planes;
+              const mask = sample.readMask;
+              const coverageIdx = planes.findIndex((p) => p.format === "r8unorm");
+              const primaryIdx = planes.findIndex((p) => p.plane === 0);
+              if (((mask & 7) !== 0 || ((mask & 8) !== 0 && coverageIdx < 0)) && primaryIdx >= 0) {
+                usedKeys.add(segmentKey(planes[primaryIdx]!));
+              }
+              if ((mask & 8) !== 0 && coverageIdx >= 0) {
+                usedKeys.add(segmentKey(planes[coverageIdx]!));
+              }
+              if (!promo && (!existing || existing.virtual)) {
+                const image = sample.binding.texture.image_source;
+                if (image) {
+                  for (const pl of image.directory.planes) {
+                    if (pl.mode === "virtual" && !imagePlaneConstant(pl)) {
+                      vtFormats.add(imageGpuFormat(pl.semantic));
+                    }
+                  }
+                }
+              }
+            }
+            return usedKeys.size + productTexture + (vtFormats.size ? vtFormats.size + 1 : 0) + 6 <= maxSampled;
+          };
+          while (!checkFits()) {
+            let largestId: string | null = null;
+            let largestBytes = -1;
+            for (const tex of textures) {
+              const id = this.source(tex).identity;
+              const promo = promotedLayouts.get(id);
+              if (promo && promo.bytesPerLayer > largestBytes) {
+                largestBytes = promo.bytesPerLayer;
+                largestId = id;
+              }
+            }
+            if (largestId === null) break;
+            promotedLayouts.delete(largestId);
+          }
+        }
+      }
+      if (promotedLayouts.size > 0) {
+        for (let i = 0; i < fresh.length; i++) {
+          const base = fresh[i]!;
+          const promo = promotedLayouts.get(base.identity);
+          if (promo) {
+            const promotedProduct: ResidentSource = {
+              identity: base.identity,
+              source: base.source,
+              planes: [promo, ...base.planes]
+            };
+            fresh[i] = promotedProduct;
+            products.set(base.identity, promotedProduct);
+          }
+        }
+      }
+    }
     const plans: Segment[] = [];
     const assignments = new Map<string, PlaneAllocation[]>();
     const available = new Map([...this.segments].map((segment) => [segment, [...segment.free]]));
@@ -460,8 +688,10 @@ export class TextureResidency {
         used = new Set<Segment>(),
         samplers = new Set<string>();
       for (const sample of graph.samples) {
-        const product = this.source(sample.binding.texture),
-          planes = allocations.get(sample.binding.texture)!;
+        const baseProduct = this.source(sample.binding.texture);
+        const existingEntry = this.entries.get(baseProduct.identity);
+        const product = existingEntry?.product ?? products.get(baseProduct.identity) ?? baseProduct;
+        const planes = allocations.get(sample.binding.texture)!;
         if (
           (sample.readMask & 8) !== 0 &&
           product.source.directory.planes.some(
@@ -498,8 +728,11 @@ export class TextureResidency {
       const virtualFormats = new Set(
         graph.samples.flatMap((sample) => {
           const image = sample.binding.texture.image_source;
+          if (!image) return [];
+          const existing = this.entries.get(image.identity);
+          if (existing ? !existing.virtual : promotedLayouts.has(image.identity)) return [];
           return (
-            image?.directory.planes
+            image.directory.planes
               .filter((plane) => plane.mode === "virtual" && !imagePlaneConstant(plane))
               .map((plane) => imageGpuFormat(plane.semantic)) ?? []
           );
@@ -629,9 +862,64 @@ export class TextureResidency {
           label: segment.texture.label
         });
       }
+      // Group up to 3 same-dimension fresh virtual PBR sources per material into
+      // shared rgba16uint page-table rows (.r/.g/.b) before staging singletons.
+      const stagedVirtualRoutes = new Map<ImageTextureSource, ReadonlyMap<number, VirtualTextureRoute>>();
+      const freshVirtualSet = new Set<ImageTextureSource>();
       for (const product of fresh) {
-        const planes = assignments.get(product.identity)!,
-          mips = product.source.directory.mipCount;
+        if (
+          !promotedLayouts.has(product.identity) &&
+          product.source.directory.planes.some(
+            (plane) => plane.mode === "virtual" && !imagePlaneConstant(plane)
+          )
+        ) {
+          freshVirtualSet.add(product.source);
+        }
+      }
+      if (freshVirtualSet.size > 0) {
+        const vt = (this.virtualValue ??= new VirtualTextureResidency(
+          this.graphics,
+          this.safeVirtualSettings
+        ));
+        const grouped = new Set<ImageTextureSource>();
+        for (const textures of leaves.values()) {
+          const buckets = new Map<string, ImageTextureSource[]>();
+          const seenInMat = new Set<ImageTextureSource>();
+          for (const tex of textures) {
+            const src = tex.image_source;
+            if (!src || !freshVirtualSet.has(src) || grouped.has(src) || seenInMat.has(src)) continue;
+            seenInMat.add(src);
+            const dir = src.directory;
+            const p0 = dir.planes[0];
+            if (!p0 || p0.mode !== "virtual" || imagePlaneConstant(p0)) continue;
+            if (dir.planes.some((p, idx) => idx > 0 && p.mode === "virtual" && !imagePlaneConstant(p))) {
+              continue;
+            }
+            const key = `${dir.width}x${dir.height}/${dir.mipCount}/${imageTailFirst(dir.width, dir.height)}`;
+            const list = buckets.get(key) ?? [];
+            list.push(src);
+            buckets.set(key, list);
+          }
+          for (const list of buckets.values()) {
+            for (let i = 0; i + 1 < list.length; i += 3) {
+              const chunk = list.slice(i, Math.min(i + 3, list.length));
+              if (chunk.length < 2) break;
+              const routes = vt.stageGroup(chunk, command);
+              for (const [src, routeMap] of routes) {
+                stagedVirtualRoutes.set(src, routeMap);
+                grouped.add(src);
+              }
+            }
+          }
+        }
+        for (const src of freshVirtualSet) {
+          if (!grouped.has(src)) {
+            stagedVirtualRoutes.set(src, vt.stage(src, command));
+          }
+        }
+      }
+      for (const product of fresh) {
+        const planes = assignments.get(product.identity)!;
         for (const plane of planes) {
           if (!plane.segment.free.includes(plane.layer)) {
             throw new Error("Texture reservation changed after admission");
@@ -640,18 +928,15 @@ export class TextureResidency {
         if (planes.length > 0 && !this.transcoder) {
           throw new Error("Prepare image pipelines before staging scene resources");
         }
-        const virtual = product.source.directory.planes.some(
-          (plane) => plane.mode === "virtual" && !imagePlaneConstant(plane)
-        )
-          ? (this.virtualValue ??= new VirtualTextureResidency(
-              this.graphics,
-              this.virtualSettings
-            )).stage(product.source, command)
-          : undefined;
+        const promotedLayout = promotedLayouts.get(product.identity);
+        const virtual = promotedLayout ? undefined : stagedVirtualRoutes.get(product.source);
         const slot = this.freeSlots.pop()!;
         const entry: Entry = {
           product,
           ...(virtual ? { virtual } : {}),
+          ...(promotedLayout
+            ? { promotedVirtual: true, promotedBytes: promotedLayout.bytesPerLayer }
+            : {}),
           planes,
           slot,
           generation: this.generations[slot]!,
@@ -661,6 +946,9 @@ export class TextureResidency {
           minMip: 0,
           staging: command
         };
+        if (promotedLayout) {
+          this.promotedBytes += promotedLayout.bytesPerLayer;
+        }
         {
           command.onBeforeFinish.addOne(() => {
             if (!entry.bootstrap?.complete) {
@@ -1165,6 +1453,9 @@ export class TextureResidency {
     }
   }
   private freeEntry(entry: Entry): void {
+    if (entry.promotedBytes) {
+      this.promotedBytes = Math.max(0, this.promotedBytes - entry.promotedBytes);
+    }
     if (entry.virtual && this.virtualValue) {
       const virtual = this.virtualValue;
       virtual.releaseCompleted(entry.product.source);

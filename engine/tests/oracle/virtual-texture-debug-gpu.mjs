@@ -223,12 +223,11 @@ export async function runVirtualTextureDebugGpu(device) {
   const page = BufferlessPage([0, 255, 0, 255]);
   device.queue.writeTexture({ texture: atlas }, page, { bytesPerRow: 576 }, [144, 144]);
   device.queue.writeTexture({ texture: atlas, origin: [144, 0] }, BufferlessPage([0, 0, 255, 255]), { bytesPerRow: 576 }, [144, 144]);
-  const table = texture({ size: [1024, 1], format: "rg32uint", usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+  const table = texture({ size: [1024, 1], format: "rgba16uint", usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
   const tableView = table.createView({ dimension: "2d-array" });
   const sampler = device.createSampler({ minFilter: "linear", magFilter: "linear" });
-  const constants = buffer(112, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
-  const mipData = new Float32Array(16);
-  for (let mip = 0; mip < 4; mip++) mipData.set([512 >> mip, 512 >> mip, mip === 0 ? 0 : mip === 1 ? 16 : 20, 0], mip * 4);
+  const constants = buffer(16, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
+  const mipData = new Float32Array([512, 512, 0, 4 | (2 << 5) | (1 << 10)]);
   device.queue.writeBuffer(constants, 0, mipData);
   const settings = buffer(32, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
   const output = buffer(32, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST);
@@ -246,17 +245,19 @@ fn native_vt_record(page: u32, kind: u32) { result[4u + kind] += 1u; }
 ${virtualTextureSampleWgsl(diagnostic)}
 @compute @workgroup_size(1) fn main() {
   let delta = settings.parameters.x;
-  let color = native_vt_sample(page_table, atlas, filtering, 0u, 0u, 4u, 2u, 0u, true, 1.0, vec2f(0.1, 0.2), vec2f(delta, 0.0), vec2f(0.0, delta));
+  let color = native_vt_sample(page_table, atlas, filtering, 0u, 0u, 0u, true, 1.0, vec2f(0.1, 0.2), vec2f(delta, 0.0), vec2f(0.0, delta));
   result[0] = bitcast<u32>(color.r); result[1] = bitcast<u32>(color.g); result[2] = bitcast<u32>(color.b);
   result[3] = bitcast<u32>(${diagnostic ? "native_vt_debug_value" : "-1.0"});
 }`;
   const samplePipelines = [];
   for (const diagnostic of [false, true]) samplePipelines.push(await device.createComputePipelineAsync({ layout: "auto", compute: { module: device.createShaderModule({ code: shader(diagnostic) }), entryPoint: "main" } }));
   async function sample({ first, second, mode, selected = 0, delta = Math.SQRT2 / 512, diagnostic = true }) {
-    const entries = new Uint32Array(2048);
-    entries[0] = 0; entries[1] = 1 | (first << 24);
-    entries[32] = second === 2 ? 0 : 1; entries[33] = 1 | (second << 24);
-    entries[40] = 0; entries[41] = 1 | (2 << 24);
+    const packMeta = (lvl) => (1 << 5) | (lvl & 0xf);
+    const entries = new Uint16Array(4096).fill(0xffff);
+    for (let i = 0; i < 1024; i++) entries[i * 4 + 3] = 0;
+    entries.set([0, 0xffff, 0xffff, packMeta(first)], 0 * 4);
+    entries.set([second === 2 ? 0 : 1, 0xffff, 0xffff, packMeta(second)], 16 * 4);
+    entries.set([0, 0xffff, 0xffff, packMeta(2)], 20 * 4);
     device.queue.writeTexture({ texture: table }, entries, { bytesPerRow: 8192 }, [1024, 1]);
     const data = new ArrayBuffer(32), words = new Uint32Array(data), floats = new Float32Array(data);
     words[2] = mode; words[3] = selected; floats[4] = delta;

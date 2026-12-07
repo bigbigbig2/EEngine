@@ -692,7 +692,7 @@ export class GroundCoverPass {
       g2Entries.push(
         { binding: 1, visibility: GPUShaderStage.COMPUTE, storageTexture: { format: "rg32uint", access: "write-only" } },
         { binding: 2, visibility: GPUShaderStage.COMPUTE, storageTexture: { format: "rgba8unorm", access: "write-only" } },
-        { binding: 3, visibility: GPUShaderStage.COMPUTE, storageTexture: { format: "rgba32uint", access: "write-only" } }
+        { binding: 3, visibility: GPUShaderStage.COMPUTE, storageTexture: { format: "r32uint", access: "write-only" } }
       );
     }
     const group2Layout = this.device.createBindGroupLayout({

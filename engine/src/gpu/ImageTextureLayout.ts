@@ -35,11 +35,12 @@ export function imageTextureResidentLayout(
   directory: ImageTextureDirectory,
   planeIndex: number,
   limits: Pick<GPUSupportedLimits, "maxTextureDimension2D">,
-  unaligned: boolean
+  unaligned: boolean,
+  allowVirtual = false
 ): ImageTextureResidentLayout {
   checkedImageInteger(planeIndex, 0, directory.planes.length - 1);
   const plane = directory.planes[planeIndex]!;
-  if (plane.mode !== "resident") {
+  if (plane.mode !== "resident" && !(allowVirtual && plane.mode === "virtual")) {
     throw new Error("Resident texture layout requires a resident image plane");
   }
   const format = imageGpuFormat(plane.semantic);

@@ -1,11 +1,16 @@
-import { SSSR_COMMON_WGSL } from "./sssr_common.js";
-import { SSSR_INDIRECT_LAYOUT_WGSL } from "../../render/reflections/SssrAbi.js";
-import { TEMPORAL_SEED_CODEC_WGSL } from "../../gpu/FinalPixelAbi.js";
+import { SSSR_TEMPORAL_COMMON_WGSL } from "./sssr_common.js";
+import { GPU_INSTANCE_RECORD_WGSL } from "../../gpu/GpuInstanceAbi.js";
+import {
+  NATIVE_TEMPORAL_SEED_VIEW_WGSL,
+  TEMPORAL_SEED_CODEC_WGSL,
+  temporalMotionHelperWgsl
+} from "../../gpu/FinalPixelAbi.js";
 
 // V4 local fixed-cost temporal algorithm, dispatched sparsely over active 8x8 work tiles.
 export const SSSR_TEMPORAL_WGSL = /* wgsl */ `
-${SSSR_COMMON_WGSL}
-${SSSR_INDIRECT_LAYOUT_WGSL}
+${SSSR_TEMPORAL_COMMON_WGSL}
+${GPU_INSTANCE_RECORD_WGSL}
+${NATIVE_TEMPORAL_SEED_VIEW_WGSL}
 ${TEMPORAL_SEED_CODEC_WGSL}
 @group(1) @binding(0) var raw: texture_2d<f32>;
 @group(1) @binding(1) var history_signal: texture_2d<f32>;
@@ -19,7 +24,17 @@ ${TEMPORAL_SEED_CODEC_WGSL}
 @group(1) @binding(9) var statistics: texture_storage_2d<rgba16float, write>;
 @group(1) @binding(10) var<storage, read_write> debug_values: array<f32>;
 @group(1) @binding(11) var<storage, read> active_tiles: array<u32>;
-@group(1) @binding(12) var<storage, read> work_args: SssrIndirectWork;
+// Bound as uniform (128 B = 8xvec4u); word 31 (work_args_words[7].w) is SssrIndirectWork.active_tile_count.
+@group(1) @binding(12) var<uniform> work_args_words: array<vec4u, 8>;
+@group(1) @binding(13) var<uniform> seed_view: NativeTemporalSeedView;
+@group(1) @binding(14) var<storage, read> instance_revs: array<vec4u>;
+@group(1) @binding(15) var<storage, read> source_instances: array<EEngineInstanceRecord>;
+${temporalMotionHelperWgsl({
+  view: "seed_view",
+  dynamicVelocity: "temporal_seed",
+  instanceRevs: "instance_revs",
+  sourceInstances: "source_instances"
+})}
 var<workgroup> halo: array<vec4f, 100>;
 struct Candidate {
   color: vec3f,
@@ -28,7 +43,7 @@ struct Candidate {
   // Hit confidence carried with the premultiplied color (signal alpha).
   confidence: f32,
 }
-fn candidate(uv: vec2f, surface: SssrWorkSurface, guide: vec4f, expected_depth: f32) -> Candidate {
+fn candidate(uv: vec2f, surface: SssrWorkSurface, curr_id: u32, curr_full: vec4u, guide: vec4f, expected_depth: f32) -> Candidate {
   var result: Candidate;
   if (!sssr_inside(uv)) {
     return result;
@@ -43,8 +58,15 @@ fn candidate(uv: vec2f, surface: SssrWorkSurface, guide: vec4f, expected_depth: 
     }
     let old = history_surface[sssr_work_index(vec2u(pixel))];
     let old_guide = sssr_work_guide(old);
-    if (old.z <= 0.0 || old_guide.w < 0.0 ||
-        any(textureLoad(previous_identity, vec2i(sssr_work_pixel(old)), 0) != sssr_work_identity(surface))) {
+    if (old.z <= 0.0 || old_guide.w < 0.0) {
+      continue;
+    }
+    let prev_id = textureLoad(previous_identity, vec2i(sssr_work_pixel(old)), 0).x;
+    if (prev_id != curr_id) {
+      continue;
+    }
+    let prev_full = temporal_identity_expand(prev_id, seed_view.rev_control.y, seed_view.rev_control.z);
+    if (any(prev_full != curr_full)) {
       continue;
     }
     let old_depth = sssr_linear_depth(sssr_uv(vec2i(sssr_work_pixel(old))), old.z, frame.previous_inv_projection);
@@ -82,7 +104,8 @@ fn main(
   @builtin(local_invocation_index) lane: u32
 ) {
   let tile_idx = group.y * groups.x + group.x;
-  if (tile_idx >= work_args.active_tile_count) {
+  let active_tile_count = work_args_words[7].w;
+  if (tile_idx >= active_tile_count) {
     return;
   }
   let packed_tile = active_tiles[tile_idx];
@@ -112,6 +135,7 @@ fn main(
   var accepted = false;
   var reason = 1u;
   if (guide.w >= 0.0) {
+    let curr_id = sssr_work_identity(surface);
     var other_mean = vec3f(0.0);
     var other_second = vec3f(0.0);
     var other_total = 0.0;
@@ -124,7 +148,7 @@ fn main(
         let other_pixel = sssr_work_clamp(pixel + vec2i(i32(x), i32(y)) - vec2i(1));
         let other = work_surface[sssr_work_index(vec2u(other_pixel))];
         let other_guide = sssr_work_guide(other);
-        if (all(sssr_work_identity(other) == sssr_work_identity(surface)) && other_guide.w >= 0.0 &&
+        if (sssr_work_identity(other) == curr_id && other_guide.w >= 0.0 &&
             dot(sssr_normalize(guide.xyz), sssr_normalize(other_guide.xyz)) > 0.9) {
           let value = halo[(local_id.y + y) * 10u + local_id.x + x].rgb;
           other_mean += value;
@@ -156,17 +180,18 @@ fn main(
     let full_pixel = vec2i(sssr_work_pixel(surface));
     let uv = sssr_uv(full_pixel);
     let response = textureLoad(temporal_response, full_pixel, 0);
-    let disoccluded = response.y < 0.5;
+    let reproj = temporal_reproject_pixel(vec2u(full_pixel), surface.z, curr_id);
+    let disoccluded = response.y < 0.5 || !reproj.valid;
     let reset = (u32(round(response.w * 255.0)) & 16u) != 0u;
     let luminance = sssr_luma(cur_rgb);
     let moment = luminance / (1.0 + luminance);
     stats = vec4f(1.0, 1.0, moment, moment * moment);
     reason = select(2u, 3u, reset);
     if (frame.state.z != 0u && !disoccluded && !reset) {
-      let seed = unpack_temporal_seed(textureLoad(temporal_seed, full_pixel, 0).xy);
-      let expected_depth = seed.expected_depth;
-      let surface_uv = uv - seed.motion;
-      let surface_history = candidate(surface_uv, surface, guide, expected_depth);
+      let curr_full = temporal_identity_expand(curr_id, seed_view.rev_control.x, seed_view.rev_control.z);
+      let expected_depth = reproj.expected_depth;
+      let surface_uv = uv - reproj.motion;
+      let surface_history = candidate(surface_uv, surface, curr_id, curr_full, guide, expected_depth);
       var hit_history: Candidate;
       let distance = textureLoad(ray_length, pixel, 0).x;
       if (distance >= 0.0) {
@@ -175,7 +200,7 @@ fn main(
         view_ray *= (length_surface + distance) / max(length_surface, 1e-20);
         let virtual_world = (frame.inv_view * vec4f(view_ray, 1.0)).xyz;
         let hit_uv = sssr_project(virtual_world, frame.previous_view_projection).xy;
-        hit_history = candidate(hit_uv, surface, guide, expected_depth);
+        hit_history = candidate(hit_uv, surface, curr_id, curr_full, guide, expected_depth);
       }
       var selected = surface_history;
       reason = 6u;

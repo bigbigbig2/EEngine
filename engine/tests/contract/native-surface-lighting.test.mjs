@@ -153,8 +153,8 @@ test("native physical sun binds its parameters and consumes the published half L
   ]);
   const layout = nativeSurfacePhysicalSunLayoutEntries();
   assert.equal(layout[0].buffer.type, "uniform");
-  // 176 bytes: shared Hillaire EGSR 2020 physical atmosphere & celestial parameters.
-  assert.equal(layout[0].buffer.minBindingSize, 176);
+  // 208 bytes: shared Hillaire EGSR 2020 physical atmosphere, celestial & ground transmittance parameters.
+  assert.equal(layout[0].buffer.minBindingSize, 208);
   assert.equal(layout.length, 1);
 });
 

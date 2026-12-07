@@ -3,7 +3,15 @@ import {
   geometryProductGpuBudgetEvidence,
   reserveGeometryProductMetadataBytes
 } from "./GeometryProductGpuBudget.js";
-import { RESIDENT_CLUSTER_BYTES, RESIDENT_CLUSTER_WORDS } from "./ResidentClusterAbi.js";
+import {
+  COLD_CLUSTER_META_BYTES,
+  COLD_CLUSTER_META_WORDS,
+  HOT_CULL_CLUSTER_BYTES,
+  HOT_CULL_CLUSTER_WORDS,
+  HOT_RASTER_CLUSTER_BYTES,
+  HOT_RASTER_CLUSTER_WORDS,
+  RESIDENT_CLUSTER_BYTES
+} from "./ResidentClusterAbi.js";
 import type { ResidentClusterPage } from "../assets/geometry-product/ResidentClusterPage.js";
 
 export interface ResidentClusterAllocation {
@@ -14,13 +22,19 @@ export interface ResidentClusterAllocation {
   readonly topology?: OffsetAllocation;
 }
 
-/** Child of the unique device residency. Addresses remain stable through every
- * submitted reader; the page lease releases this allocation only after its
- * existing final-reader fence. No per-view descriptor copies or private submit.
- * 32MiB baseline, split into descriptor and optional topology domains. */
+/**
+ * Three-Stream Split Resident Cluster Heap inside one GPU buffer (0 extra storage bindings):
+ *   - Header (slot 0, 32 B): [descriptorCapacity, cullWordBase, coldWordBase, topologyWordBase, 0, 0, 0, 0]
+ *   - Stream 1: HotRasterCluster[capacity] (32 B / slot, 2 per 64 B cache line, at `slot * 8`)
+ *   - Stream 2: HotCullCluster[capacity]   (32 B / slot, 2 per 64 B cache line, at `cullWordBase + slot * 8`)
+ *   - Stream 3: ColdClusterMeta[capacity]  (16 B / slot, 4 per 64 B cache line, at `coldWordBase + slot * 4`)
+ *   - Optional !primitive-index topology words at `topologyWordBase`
+ */
 export class ResidentClusterHeap {
   readonly buffer: GPUBuffer;
   readonly descriptorCapacity: number;
+  readonly cullWordBase: number;
+  readonly coldWordBase: number;
   readonly topologyWordBase: number;
   readonly #descriptors: OffsetAllocator;
   readonly #topology: OffsetAllocator;
@@ -48,17 +62,20 @@ export class ResidentClusterHeap {
       throw new RangeError("Resident cluster heap cannot fit negotiated limits");
     }
     const provoking = !device.features.has("primitive-index" as GPUFeatureName);
-    // Provoking aliases cost up to 1.5KiB/cluster; primitive-index devices
-    // allocate no unused half-heap for a topology product they never consume.
-    const descriptorBytes = provoking ? bytes / 8 : bytes - 16;
+    const descriptorBytes = provoking ? bytes / 8 : bytes - 64;
     this.descriptorCapacity = Math.min(0x00ffffff, Math.floor(descriptorBytes / RESIDENT_CLUSTER_BYTES));
-    this.topologyWordBase = Math.ceil((this.descriptorCapacity * RESIDENT_CLUSTER_BYTES) / 16) * 4;
+    // All sub-arrays are 32-byte aligned (multiples of 8 words).
+    this.cullWordBase = Math.ceil((this.descriptorCapacity * HOT_RASTER_CLUSTER_WORDS) / 8) * 8;
+    this.coldWordBase =
+      this.cullWordBase + Math.ceil((this.descriptorCapacity * HOT_CULL_CLUSTER_WORDS) / 8) * 8;
+    this.topologyWordBase =
+      this.coldWordBase + Math.ceil((this.descriptorCapacity * COLD_CLUSTER_META_WORDS) / 8) * 8;
     this.#descriptors = new OffsetAllocator(this.descriptorCapacity - 1, this.descriptorCapacity * 2 + 1);
-    const topologyWords = bytes / 4 - this.topologyWordBase;
-    this.#topology = new OffsetAllocator(topologyWords, Math.min(topologyWords * 2 + 1, 262145));
-    // Share the device's negotiated metadata ledger with the product tables.
-    // Falling back to the default here would reject a legal larger heap after
-    // those tables have already reserved part of an explicit application budget.
+    const topologyWords = Math.max(0, bytes / 4 - this.topologyWordBase);
+    this.#topology = new OffsetAllocator(
+      Math.max(1, topologyWords),
+      Math.min(Math.max(3, topologyWords * 2 + 1), 262145)
+    );
     this.#releaseBudget = reserveGeometryProductMetadataBytes(
       device,
       bytes,
@@ -67,7 +84,7 @@ export class ResidentClusterHeap {
     let buffer: GPUBuffer | undefined;
     try {
       buffer = device.createBuffer({
-        label: "Geometry resident descriptors and derived draw topology",
+        label: "Geometry 3-stream split resident clusters and derived draw topology",
         size: bytes,
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
       });
@@ -75,7 +92,16 @@ export class ResidentClusterHeap {
       device.queue.writeBuffer(
         this.buffer,
         0,
-        new Uint32Array([this.descriptorCapacity, this.topologyWordBase, 0, 0])
+        new Uint32Array([
+          this.descriptorCapacity,
+          this.cullWordBase,
+          this.coldWordBase,
+          this.topologyWordBase,
+          0,
+          0,
+          0,
+          0
+        ])
       );
     } catch (error) {
       buffer?.destroy();
@@ -94,8 +120,14 @@ export class ResidentClusterHeap {
     if (this.#destroyed) {
       throw new Error("Resident cluster heap is destroyed");
     }
-    const count = page.rows.length / RESIDENT_CLUSTER_WORDS;
-    if (!Number.isInteger(count) || count < 1 || count >= this.descriptorCapacity) {
+    const count = page.rasterRows.length / HOT_RASTER_CLUSTER_WORDS;
+    if (
+      !Number.isInteger(count) ||
+      count < 1 ||
+      count >= this.descriptorCapacity ||
+      page.cullRows.length !== count * HOT_CULL_CLUSTER_WORDS ||
+      page.coldRows.length !== count * COLD_CLUSTER_META_WORDS
+    ) {
       throw new RangeError("Resident page descriptor count is invalid");
     }
     const descriptors = this.#descriptors.allocate(count);
@@ -128,17 +160,23 @@ export class ResidentClusterHeap {
       ...(topology ? { topology } : {})
     });
     try {
-      const rows = new Uint32Array(page.rows);
+      const payloadWord = payloadByte >>> 2;
+      const bankBits = (bank & 0x3) << 24;
+      const raster = new Uint32Array(page.rasterRows);
+      const cold = new Uint32Array(page.coldRows);
+      const prodLow = product & 0xffff;
       for (let cluster = 0; cluster < count; cluster++) {
-        const at = cluster * RESIDENT_CLUSTER_WORDS;
-        rows[at] = bank;
-        rows[at + 1] = rows[at + 1]! + payloadByte;
-        rows[at + 2] = rows[at + 2]! + payloadByte;
-        rows[at + 5] = product;
-        rows[at + 10] = allocation.generation;
-        rows[at + 19] = topology ? this.topologyWordBase + topology.offset + rows[at + 19]! : 0xffffffff;
+        const rAt = cluster * HOT_RASTER_CLUSTER_WORDS;
+        raster[rAt] = (raster[rAt]! + payloadWord) >>> 0;
+        raster[rAt + 1] = (raster[rAt + 1]! + payloadWord) >>> 0;
+        raster[rAt + 2] = (raster[rAt + 2]! + payloadWord) >>> 0;
+        raster[rAt + 3] = ((raster[rAt + 3]! & ~(0x3 << 24)) | bankBits) >>> 0;
+
+        const mAt = cluster * COLD_CLUSTER_META_WORDS;
+        cold[mAt] = allocation.generation >>> 0;
+        cold[mAt + 2] = topology ? (this.topologyWordBase + topology.offset + cold[mAt + 2]!) >>> 0 : 0xffffffff;
+        cold[mAt + 3] = ((cold[mAt + 3]! & 0xffff0000) | prodLow) >>> 0;
       }
-      // Both payload domains precede location/effective publication.
       if (topology) {
         this.device.queue.writeBuffer(
           this.buffer,
@@ -146,7 +184,17 @@ export class ResidentClusterHeap {
           page.topology
         );
       }
-      this.device.queue.writeBuffer(this.buffer, allocation.first * RESIDENT_CLUSTER_BYTES, rows);
+      this.device.queue.writeBuffer(this.buffer, allocation.first * HOT_RASTER_CLUSTER_BYTES, raster);
+      this.device.queue.writeBuffer(
+        this.buffer,
+        this.cullWordBase * 4 + allocation.first * HOT_CULL_CLUSTER_BYTES,
+        page.cullRows
+      );
+      this.device.queue.writeBuffer(
+        this.buffer,
+        this.coldWordBase * 4 + allocation.first * COLD_CLUSTER_META_BYTES,
+        cold
+      );
       this.#live.add(allocation);
       this.#usedDescriptors += count;
       this.#lastFailure = "none";
@@ -158,11 +206,22 @@ export class ResidentClusterHeap {
     }
   }
 
-  canAllocateAfterFree(count: number, topologyWords: number, releases: readonly ResidentClusterAllocation[]): boolean {
-    return this.#descriptors.canAllocateAfterFree(count, releases.map(value => value.descriptors)) &&
-      (topologyWords === 0 || this.#topology.canAllocateAfterFree(
-        topologyWords, releases.flatMap(value => value.topology ? [value.topology] : [])
-      ));
+  canAllocateAfterFree(
+    count: number,
+    topologyWords: number,
+    releases: readonly ResidentClusterAllocation[]
+  ): boolean {
+    return (
+      this.#descriptors.canAllocateAfterFree(
+        count,
+        releases.map((value) => value.descriptors)
+      ) &&
+      (topologyWords === 0 ||
+        this.#topology.canAllocateAfterFree(
+          topologyWords,
+          releases.flatMap((value) => (value.topology ? [value.topology] : []))
+        ))
+    );
   }
 
   release(allocation: ResidentClusterAllocation): void {

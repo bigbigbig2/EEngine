@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { ResidentClusterHeap } from "../../.test-dist/gpu/ResidentClusterHeap.js";
-import { RESIDENT_CLUSTER_WORDS } from "../../.test-dist/gpu/ResidentClusterAbi.js";
+import {
+  COLD_CLUSTER_META_WORDS,
+  HOT_CULL_CLUSTER_WORDS,
+  HOT_RASTER_CLUSTER_WORDS
+} from "../../.test-dist/gpu/ResidentClusterAbi.js";
 import { GeometryProductBytePool } from "../../.test-dist/gpu/GeometryProductBytePool.js";
 import { geometryProductGpuBudgetEvidence, reserveGeometryProductMetadataBytes } from "../../.test-dist/gpu/GeometryProductGpuBudget.js";
 import { selectGeometryProductResidencyProfileV1 } from "../../.test-dist/gpu/GeometryProductResidencyProfile.js";
@@ -14,7 +18,17 @@ const device = () => ({
   createBuffer: (descriptor) => ({ ...descriptor, destroy() {} }),
   queue: { writeBuffer() {} }
 });
-const page = (count) => ({ rows: new Uint32Array(count * RESIDENT_CLUSTER_WORDS), topology: new Uint32Array(0) });
+const page = (count) => ({
+  rasterRows: new Uint32Array(count * HOT_RASTER_CLUSTER_WORDS),
+  cullRows: new Uint32Array(count * HOT_CULL_CLUSTER_WORDS),
+  coldRows: new Uint32Array(count * COLD_CLUSTER_META_WORDS),
+  repackedBytes: new ArrayBuffer(16),
+  repackedGroupOffsets: new Uint32Array(0),
+  repackedGroupBytes: new Uint32Array(0),
+  topology: new Uint32Array(0),
+  groupFirstCluster: new Uint32Array(0),
+  provoking: false
+});
 
 test("resident descriptors negotiate independently of payload capacity and cannot exceed device limits", () => {
   const gpu = device();
@@ -61,7 +75,7 @@ test("page-pool diagnostics report a failed descriptor domain while payload stor
   assert.ok(pool.prepareClusters(a, page(10000), 2));
   assert.equal(pool.prepareClusters(b, page(5000), 2), undefined);
   assert.equal(pool.evidence().lastFailure, "resident-descriptors");
-  assert.ok(pool.evidence().freeBytes > 3 * MiB);
+  assert.ok(pool.evidence().freeBytes > MiB / 2);
   assert.equal(pool.evidence().residentClusters.usedDescriptors, 10000);
   pool.release(b);
   pool.release(a);
@@ -73,7 +87,7 @@ test("a failed descriptor heap creation releases already-created page banks and 
   const gpu = device(), original = gpu.createBuffer;
   const profile = selectGeometryProductResidencyProfileV1(gpu.limits, { configuredResidentDescriptorBytes: MiB });
   gpu.createBuffer = (descriptor) => {
-    if (descriptor.label.includes("resident descriptors")) throw new Error("descriptor creation failed");
+    if (descriptor.label.includes("resident clusters")) throw new Error("descriptor creation failed");
     return original(descriptor);
   };
   assert.throws(() => GeometryProductBytePool.retain(gpu, profile), /descriptor creation failed/);

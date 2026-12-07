@@ -34,7 +34,7 @@ const ATMOSPHERE_LUNAR_SPECTRUM_TINT: vec3f = vec3f(0.88, 0.95, 1.08);
 const ATMOSPHERE_BOTTOM_RADIUS: f32 = 6360.0;
 const ATMOSPHERE_TOP_RADIUS: f32 = 6460.0;
 
-// 176-byte aligned uniform matching packPhysicalAtmosphereUniform in PhysicalEnvironmentState.ts.
+// 208-byte aligned uniform matching packPhysicalAtmosphereUniform in PhysicalEnvironmentState.ts.
 struct PhysicalEnvironmentParameters {
   sun_direction_world: vec3f,
   world_to_unit: f32,
@@ -62,6 +62,8 @@ struct PhysicalEnvironmentParameters {
   star_intensity: f32,
   night_airglow: vec3f,
   lightning_sky_flash: f32,
+  ground_sun_transmittance: vec4f,
+  ground_moon_transmittance: vec4f,
 };
 
 struct AtmosphereMediumSample {
@@ -381,6 +383,45 @@ fn atmosphere_sun_irradiance(
 ) -> vec3f {
   return atmosphere_sun_direct_irradiance(world, environment, trans, s) +
     atmosphere_moon_direct_irradiance(world, environment, trans, s);
+}
+
+fn atmosphere_sun_irradiance_uniform(
+  world: vec3f,
+  environment: PhysicalEnvironmentParameters
+) -> vec3f {
+  let point = atmosphere_world_to_planet_radius(
+    world,
+    environment.world_to_unit,
+    environment.bottom_radius
+  );
+  let radius = atmosphere_clamp_radius(
+    length(point),
+    environment.bottom_radius,
+    environment.top_radius
+  );
+  let up = point / max(length(point), 1e-6);
+  let sin_horizon = environment.bottom_radius / radius;
+  let cos_horizon = -sqrt(max(1.0 - sin_horizon * sin_horizon, 0.0));
+  var total = vec3f(0.0);
+  if (environment.solar_disabled == 0u) {
+    let sun_dir = normalize(environment.sun_direction_world);
+    let cosine = clamp(dot(up, sun_dir), -1.0, 1.0);
+    let horizon = smoothstep(-sin_horizon * 0.004675, sin_horizon * 0.004675, cosine - cos_horizon);
+    if (horizon > 0.0) {
+      total += environment.sun_irradiance * (environment.ground_sun_transmittance.rgb * horizon) *
+        ATMOSPHERE_SUN_RADIANCE_TO_LUMINANCE * ATMOSPHERE_LUMINANCE_SCALE;
+    }
+  }
+  if (environment.moon_intensity > 0.0) {
+    let moon_dir = normalize(environment.moon_direction_world);
+    let moon_cos = clamp(dot(up, moon_dir), -1.0, 1.0);
+    let moon_horizon = smoothstep(-sin_horizon * 0.00455, sin_horizon * 0.00455, moon_cos - cos_horizon);
+    if (moon_horizon > 0.0) {
+      total += atmosphere_lunar_irradiance_scale(environment) *
+        (environment.ground_moon_transmittance.rgb * moon_horizon);
+    }
+  }
+  return total;
 }
 
 // Physical multi-step lunar single-scattering integral ported from

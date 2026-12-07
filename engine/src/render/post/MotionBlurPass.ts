@@ -20,7 +20,14 @@ import { beginNativeComputePass } from "../../devtools/NativeScopes.js";
 import type { FrameGraph } from "../../framegraph/FrameGraph.js";
 import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
-import { TEMPORAL_SEED_CODEC_WGSL } from "../../gpu/FinalPixelAbi.js";
+import {
+  NATIVE_TEMPORAL_IDENTITY_FORMAT,
+  NATIVE_TEMPORAL_SEED_VIEW_BYTES,
+  NATIVE_TEMPORAL_SEED_VIEW_WGSL,
+  TEMPORAL_SEED_CODEC_WGSL,
+  temporalMotionHelperWgsl
+} from "../../gpu/FinalPixelAbi.js";
+import { GPU_INSTANCE_RECORD_STRIDE, GPU_INSTANCE_RECORD_WGSL } from "../../gpu/GpuInstanceAbi.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import { resolveTextureView } from "../RenderTargetViews.js";
@@ -79,6 +86,8 @@ export function mcGuireCylinder(distPx: number, speedPx: number): number {
 }
 
 const WGSL = /* wgsl */ `
+${GPU_INSTANCE_RECORD_WGSL}
+${NATIVE_TEMPORAL_SEED_VIEW_WGSL}
 ${TEMPORAL_SEED_CODEC_WGSL}
 
 const TILE_K: u32 = ${MOTION_BLUR_TILE_SIZE}u;
@@ -146,6 +155,16 @@ fn clamp_velocity(v_px: vec2f, max_r: f32) -> vec3f {
 @group(0) @binding(2) var<uniform> prep_params: MotionBlurUniforms;
 @group(0) @binding(3) var prep_vel_depth_out: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(4) var prep_tile_max_out: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(5) var prep_identity: texture_2d<u32>;
+@group(0) @binding(6) var<uniform> prep_seed_view: NativeTemporalSeedView;
+@group(0) @binding(7) var<storage, read> prep_instance_revs: array<vec4u>;
+@group(0) @binding(8) var<storage, read> prep_source_instances: array<EEngineInstanceRecord>;
+${temporalMotionHelperWgsl({
+  view: "prep_seed_view",
+  dynamicVelocity: "prep_seed",
+  instanceRevs: "prep_instance_revs",
+  sourceInstances: "prep_source_instances"
+})}
 
 var<workgroup> lds_tile_vel: array<vec3f, 64>;
 
@@ -159,21 +178,28 @@ fn prep_tile_max(
   if (id.x < prep_params.quarter_width && id.y < prep_params.quarter_height) {
     valid_px = true;
     let uv = (vec2f(id.xy) + vec2f(0.5)) / vec2f(f32(prep_params.quarter_width), f32(prep_params.quarter_height));
-    let sp = clamp(
-      vec2i(uv * vec2f(f32(prep_params.seed_width), f32(prep_params.seed_height))),
-      vec2i(0),
-      vec2i(i32(prep_params.seed_width) - 1, i32(prep_params.seed_height) - 1)
-    );
     let dp = clamp(
       vec2i(uv * vec2f(f32(prep_params.depth_width), f32(prep_params.depth_height))),
       vec2i(0),
       vec2i(i32(prep_params.depth_width) - 1, i32(prep_params.depth_height) - 1)
     );
-    let raw = textureLoad(prep_seed, sp, 0).xy;
-    let motion_uv = unpack_temporal_seed(raw).motion;
+    let d = textureLoad(prep_depth, dp, 0);
+    var motion_uv = vec2f(0.0);
+    if (prep_seed_view.control.x != 0u) {
+      let id_val = textureLoad(prep_identity, dp, 0).x;
+      let reproj = temporal_reproject_pixel(vec2u(dp), d, id_val);
+      motion_uv = select(vec2f(0.0), reproj.motion, reproj.valid);
+    } else {
+      let sp = clamp(
+        vec2i(uv * vec2f(f32(prep_params.seed_width), f32(prep_params.seed_height))),
+        vec2i(0),
+        vec2i(i32(prep_params.seed_width) - 1, i32(prep_params.seed_height) - 1)
+      );
+      let raw = textureLoad(prep_seed, sp, 0).xy;
+      motion_uv = unpack_temporal_seed(raw).motion;
+    }
     let out_dims = vec2f(f32(prep_params.out_width), f32(prep_params.out_height));
     v3 = clamp_velocity(motion_uv * out_dims * prep_params.shutter_scale, prep_params.max_radius_px);
-    let d = textureLoad(prep_depth, dp, 0);
     let lin_z = linearize_reverse_z(d, prep_params.camera_near, prep_params.inv_far);
     textureStore(prep_vel_depth_out, vec2i(id.xy), vec4f(v3.x, v3.y, v3.z, lin_z));
   }
@@ -378,6 +404,10 @@ export interface MotionBlurGraphInputs {
   readonly scene: ResourceId;
   readonly depth: ResourceId;
   readonly seed: ResourceId;
+  readonly identity?: ResourceId;
+  readonly seedView?: ResourceId;
+  readonly instanceRevs?: ResourceId;
+  readonly sourceInstances?: ResourceId;
   readonly width: number;
   readonly height: number;
   readonly depthWidth: number;
@@ -404,6 +434,10 @@ export class MotionBlurPass {
   private neighborMaxPipeline?: PreparedComputePipeline;
   private gatherPipeline?: PreparedComputePipeline;
   private uniformBuffer?: GPUBuffer;
+  private dummyIdentity?: GPUTexture;
+  private dummySeedView?: GPUBuffer;
+  private dummyInstanceRevs?: GPUBuffer;
+  private dummySourceInstances?: GPUBuffer;
   private uniformSlot = 0;
   private readonly uniformData = new ArrayBuffer(UNIFORM_BYTES);
   private readonly uniformU32 = new Uint32Array(this.uniformData);
@@ -432,7 +466,11 @@ export class MotionBlurPass {
         { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "depth" } },
         { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: UNIFORM_BYTES } },
         { binding: 3, visibility: GPUShaderStage.COMPUTE, storageTexture: { format: "rgba16float", access: "write-only" } },
-        { binding: 4, visibility: GPUShaderStage.COMPUTE, storageTexture: { format: "rgba16float", access: "write-only" } }
+        { binding: 4, visibility: GPUShaderStage.COMPUTE, storageTexture: { format: "rgba16float", access: "write-only" } },
+        { binding: 5, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } },
+        { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform", minBindingSize: NATIVE_TEMPORAL_SEED_VIEW_BYTES } },
+        { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 8, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } }
       ]
     });
     this.neighborMaxLayout = this.device.createBindGroupLayout({
@@ -620,6 +658,24 @@ export class MotionBlurPass {
       const vdTex = resources.get(velDepthReady) as GPUTexture;
       const tmTex = resources.get(tileMaxReady) as GPUTexture;
       const nmTex = resources.get(neighborReady) as GPUTexture;
+      const dummies = this.obtainTemporalDummies();
+      const identityTex =
+        inputs.identity !== undefined
+          ? (() => {
+              const r = resources.get(inputs.identity) as GPUTexture & { gpu_texture?: GPUTexture };
+              return r.gpu_texture ?? r;
+            })()
+          : dummies.identity;
+      const seedViewBuf =
+        inputs.seedView !== undefined ? (resources.get(inputs.seedView) as GPUBuffer) : dummies.seedView;
+      const instanceRevsBuf =
+        inputs.instanceRevs !== undefined
+          ? (resources.get(inputs.instanceRevs) as GPUBuffer)
+          : dummies.instanceRevs;
+      const sourceInstancesBuf =
+        inputs.sourceInstances !== undefined
+          ? (resources.get(inputs.sourceInstances) as GPUBuffer)
+          : dummies.sourceInstances;
 
       const bgPrep = this.bindGroups.create(this.device, {
         label: "MotionBlur/prepTileBg",
@@ -629,7 +685,11 @@ export class MotionBlurPass {
           { binding: 1, resource: depthTex.createView({ aspect: "depth-only" }) },
           { binding: 2, resource: { buffer: u.buffer, offset: 0, size: UNIFORM_BYTES } },
           { binding: 3, resource: vdTex.createView() },
-          { binding: 4, resource: tmTex.createView() }
+          { binding: 4, resource: tmTex.createView() },
+          { binding: 5, resource: resolveTextureView(identityTex) },
+          { binding: 6, resource: { buffer: seedViewBuf, size: NATIVE_TEMPORAL_SEED_VIEW_BYTES } },
+          { binding: 7, resource: { buffer: instanceRevsBuf } },
+          { binding: 8, resource: { buffer: sourceInstancesBuf } }
         ]
       });
       const pPrep = beginNativeComputePass(context.encoder as GPUCommandContext, SCOPE_MOTION_BLUR, {
@@ -659,6 +719,10 @@ export class MotionBlurPass {
     });
     tileNode.read(inputs.seed);
     tileNode.read(inputs.depth);
+    if (inputs.identity !== undefined) tileNode.read(inputs.identity);
+    if (inputs.seedView !== undefined) tileNode.read(inputs.seedView);
+    if (inputs.instanceRevs !== undefined) tileNode.read(inputs.instanceRevs);
+    if (inputs.sourceInstances !== undefined) tileNode.read(inputs.sourceInstances);
     velDepthReady = tileNode.create("MotionBlur/velDepth", texDesc(quarterW, quarterH));
     tileMaxReady = tileNode.create("MotionBlur/tileMax", texDesc(tileW, tileH));
     neighborReady = tileNode.create("MotionBlur/neighborMax", texDesc(tileW, tileH));
@@ -711,6 +775,43 @@ export class MotionBlurPass {
     return outputHdrReady;
   }
 
+  private obtainTemporalDummies(): {
+    identity: GPUTexture;
+    seedView: GPUBuffer;
+    instanceRevs: GPUBuffer;
+    sourceInstances: GPUBuffer;
+  } {
+    if (!this.dummyIdentity) {
+      this.dummyIdentity = this.device.createTexture({
+        label: "MotionBlur/dummy identity",
+        size: [1, 1],
+        format: NATIVE_TEMPORAL_IDENTITY_FORMAT,
+        usage: GPUTextureUsage.TEXTURE_BINDING
+      });
+      this.dummySeedView = this.device.createBuffer({
+        label: "MotionBlur/dummy seed view",
+        size: NATIVE_TEMPORAL_SEED_VIEW_BYTES,
+        usage: GPUBufferUsage.UNIFORM
+      });
+      this.dummyInstanceRevs = this.device.createBuffer({
+        label: "MotionBlur/dummy instance revs",
+        size: 16,
+        usage: GPUBufferUsage.STORAGE
+      });
+      this.dummySourceInstances = this.device.createBuffer({
+        label: "MotionBlur/dummy source instances",
+        size: GPU_INSTANCE_RECORD_STRIDE,
+        usage: GPUBufferUsage.STORAGE
+      });
+    }
+    return {
+      identity: this.dummyIdentity,
+      seedView: this.dummySeedView!,
+      instanceRevs: this.dummyInstanceRevs!,
+      sourceInstances: this.dummySourceInstances!
+    };
+  }
+
   destroy(): void {
     if (this.destroyed) {
       return;
@@ -718,6 +819,14 @@ export class MotionBlurPass {
     this.destroyed = true;
     this.uniformBuffer?.destroy();
     this.uniformBuffer = undefined;
+    this.dummyIdentity?.destroy();
+    this.dummyIdentity = undefined;
+    this.dummySeedView?.destroy();
+    this.dummySeedView = undefined;
+    this.dummyInstanceRevs?.destroy();
+    this.dummyInstanceRevs = undefined;
+    this.dummySourceInstances?.destroy();
+    this.dummySourceInstances = undefined;
     this.prepTilePipeline = undefined;
     this.neighborMaxPipeline = undefined;
     this.gatherPipeline = undefined;

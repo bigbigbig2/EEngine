@@ -97,13 +97,13 @@ export class ContactAoPass {
     }
     if (this.dummyGbufTexture === null) {
       const dummy = this.device.createTexture({
-        label: "ContactAO/dummy deferred G-Buffer",
-        size: [1, 1, 2],
-        format: "rgba32uint",
+        label: "ContactAO/dummy deferred RT2",
+        size: [1, 1],
+        format: "rg32uint",
         usage: GPUTextureUsage.TEXTURE_BINDING
       });
       this.dummyGbufTexture = dummy;
-      this.dummyGbufView = dummy.createView({ dimension: "2d-array", baseArrayLayer: 0, arrayLayerCount: 2 });
+      this.dummyGbufView = createNativeTextureView(dummy);
     }
   }
 
@@ -125,7 +125,7 @@ export class ContactAoPass {
         {
           binding: 3,
           visibility: GPUShaderStage.COMPUTE,
-          texture: { sampleType: "uint", viewDimension: "2d-array" }
+          texture: { sampleType: "uint", viewDimension: "2d" }
         },
         { binding: 4, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "uint" } },
         {
@@ -211,17 +211,18 @@ export class ContactAoPass {
         this.uniformF32[35] = 0;
 
         const gbufTex =
-          input.deferredGbuf !== undefined
+          f.deferredGbuf ??
+          (input.deferredGbuf !== undefined
             ? (() => {
                 const res = resources.get(input.deferredGbuf) as GPUTexture & { gpu_texture?: GPUTexture };
                 return res.gpu_texture ?? res;
               })()
-            : f.deferredGbuf;
+            : undefined);
         const hasGbuf =
           gbufTex !== undefined &&
           gbufTex.width === input.width &&
           gbufTex.height === input.height &&
-          gbufTex.depthOrArrayLayers >= 1;
+          gbufTex.format === "rg32uint";
         this.uniformU32[36] = outW >>> 0;
         this.uniformU32[37] = outH >>> 0;
         this.uniformU32[38] = f.frameIndex >>> 0;
@@ -231,7 +232,7 @@ export class ContactAoPass {
         command.writeBuffer(uniformBuf, 0, this.uniformData, 0, CONTACT_AO_UNIFORM_BYTES);
 
         const gbufView = hasGbuf
-          ? gbufTex!.createView({ dimension: "2d-array", baseArrayLayer: 0, arrayLayerCount: gbufTex!.depthOrArrayLayers })
+          ? createNativeTextureView(gbufTex!)
           : this.dummyGbufView!;
 
         const layout = this.getLayout(profile.format);

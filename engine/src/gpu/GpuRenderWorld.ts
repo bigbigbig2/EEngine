@@ -47,6 +47,7 @@ import type { ResourceHandle as AccountingResourceHandle } from "./ResourceAccou
 import type { GeometryProductGpuBindingsV1 } from "./VirtualGeometryResidency.js";
 import { residentSamplingProfile } from "./PhysicalSamplingProfile.js";
 import { GpuNativeMaterialScene, type NativeSceneMaterialSource } from "./GpuNativeMaterialScene.js";
+import { activeGeometryBankCount } from "./GeometryProductBytePool.js";
 import type { CompiledAppearanceGraph } from "../material/AppearanceGraphCompiler.js";
 import type { TextureSurfacePublication } from "./TextureSurfacePublication.js";
 import type { Texture } from "../texture/Texture.js";
@@ -651,7 +652,8 @@ export class GpuRenderWorld {
       preparation.profile = profile;
     }
     if (preparation.ready === null) {
-      const previous = this.byScene.get(this.stagedRuntimes.get(handle)!.scene)?.nativeMaterials ?? undefined;
+      const staged = this.stagedRuntimes.get(handle)!;
+      const previous = this.byScene.get(staged.scene)?.nativeMaterials ?? undefined;
       preparation.publication = new GpuNativeMaterialScene(
         this.graphics,
         preparation.sources,
@@ -668,6 +670,7 @@ export class GpuRenderWorld {
         previous,
         bootstrapFirstFrame && previous === undefined,
         fog,
+        activeGeometryBankCount(this.graphics.device)
       );
       const publication = preparation.publication;
       this.nativeMaterialOwners.add(publication);

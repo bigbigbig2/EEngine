@@ -49,23 +49,23 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   if cluster_ref.instance_slot >= arrayLength(&instances) || cluster_ref.descriptor_slot >= resident_heap[0] {
     atomicOr(&bounds.header.invalid, 1u); return;
   }
-  let instance = instances[cluster_ref.instance_slot].source;
-  let cluster = resident_cluster_read(&resident_heap, cluster_ref.descriptor_slot);
-  if !eengine_instance_active(instance) || (instance.flags & ${GPU_INSTANCE_FLAGS.CastsShadow}u) == 0u ||
-     (instance.flags & ${GPU_INSTANCE_FLAGS.Transparent}u) != 0u {
+  let hot_inst = instances[cluster_ref.instance_slot];
+  if !hot_instance_active(hot_inst) || (hot_inst.flags & ${GPU_INSTANCE_FLAGS.CastsShadow}u) == 0u ||
+     (hot_inst.flags & ${GPU_INSTANCE_FLAGS.Transparent}u) != 0u {
     atomicOr(&bounds.header.invalid, 1u); return;
   }
-  let low = cluster.bounds_min;
-  let high = cluster.bounds_max;
-  let triangles = (cluster.counts >> 8u) & 255u;
-  let object_to_world = eengine_instance_current_object_to_world(instance);
+  let c_cull = hot_cull_cluster_read(&resident_heap, cluster_ref.descriptor_slot);
+  let low = c_cull.bounds_min;
+  let high = c_cull.bounds_max;
+  let triangles = (resident_heap[cluster_ref.descriptor_slot * HOT_RASTER_CLUSTER_WORDS + 3u] >> 8u) & 255u;
+  let object_to_world = hot_instance_object_to_world(hot_inst);
   let transform = constants.light_view * object_to_world;
   let center = (transform * vec4f((low + high) * 0.5, 1.0)).xy;
   let half_extent = (high - low) * 0.5;
   var radius = abs(transform[0].xy) * half_extent.x + abs(transform[1].xy) * half_extent.y + abs(transform[2].xy) * half_extent.z;
   let wpo_w = vsm_wpo_weight(
     object_to_world[3].xyz,
-    instance.flags,
+    hot_inst.flags,
     constants.wpo_origin_dist,
     constants.wpo_control.z,
     constants.wpo_control.y

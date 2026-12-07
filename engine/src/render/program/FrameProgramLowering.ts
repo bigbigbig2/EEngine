@@ -36,7 +36,11 @@ import { FrameGraph, FrameGraphBindingLayout, type CompiledFrameGraph } from "..
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
 import { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import { resolveTextureView } from "../RenderTargetViews.js";
-import type { VisibilityFeature, PackedVisibilityOutputs } from "../features/VisibilityFeature.js";
+import type {
+  VisibilityFeature,
+  PackedVisibilityOutputs,
+  PackedVisibilityScheme2BContext
+} from "../features/VisibilityFeature.js";
 import type { SurfacePresentPass } from "../surface/SurfacePresentPass.js";
 import type { NativeSurface, NativeSurfaceFrame } from "../surface/NativeSurface.js";
 import type { RenderDebugViewPass } from "../passes/RenderDebugViewPass.js";
@@ -176,48 +180,200 @@ function compileSceneGraph(
   const graph = new FrameGraph("Renderer/visibility-frame");
   graph.programKey = plan.key;
   graph.diagnosticLayoutKey = owners.diagnosticLayoutKey ?? "none";
-  const { result, cameraBuffer, builtHzb, windField } = lowerVisibility(plan, graph, bind, owners);
+  const bindSeed = <T extends object>(name: string, resolve: (runtime: NativeTemporalSeed) => T): T =>
+    bind(`native-temporal/${name}`, (bindings) => resolve(bindings.temporalSeed));
+  const seedProducts = owners.temporalSeed.importProducts(graph, bindSeed);
+  const seedView = graph.import_resource(
+    "Temporal/shared Seed view",
+    { kind: "imported" },
+    bindSeed("view-buffer", (owner) => owner.frame.viewBuffer)
+  );
+  const usesDeferred = frameUsesDeferredGBuffer(request);
+  const nativeFrame = bind("native-surface-frame", (bindings) => ({ bindings }));
+  const vtResources: ResourceId[] = [];
+  let vtFeedback: ResourceId | undefined;
+  if (request.virtualTextureBanks) {
+    const upload = graph.withStage("surface", "VirtualTexture", () =>
+      graph.add("VT/payload and atomic page publication", nativeFrame, (data, _resources, context) => {
+        data.bindings.virtualTextures!.encodeUploads(context.encoder as GPUCommandContext);
+      })
+    );
+    for (let index = 0; index < request.virtualTextureBanks; index++) {
+      const resource = graph.import_resource(
+        `VT/physical ${index}`,
+        { kind: "imported" },
+        bind(`vt-physical-${index}`, (bindings) => bindings.virtualTextures!.resources[index]!)
+      );
+      vtResources.push(upload.write(resource));
+    }
+    vtFeedback = upload.write(
+      graph.import_resource(
+        "VT/feedback",
+        { kind: "imported" },
+        bind("vt-feedback", (bindings) => bindings.virtualTextures!.frameFeedback)
+      )
+    );
+  }
+  const physicalEnvironmentSun = !request.physicalEnvironment
+    ? undefined
+    : graph.import_resource(
+        "physical-environment-sun",
+        { kind: "imported", label: "Physical Environment Sun" },
+        bind("physical-environment-sun", (bindings) => bindings.environment!.parameters)
+      );
+  let deferredGbufToken: ResourceId | undefined = usesDeferred
+    ? graph.import_resource(
+        "NativeSurface/deferred G-Buffer",
+        { kind: "imported", domain: "internal-full" },
+        bind("native-deferred-gbuf", () => owners.surface)
+      )
+    : undefined;
   let precipitationOcclusionDepth: ResourceId | undefined;
   let precipitationOcclusionPacked: ResourceId | undefined;
   let surfaceWeatherUniform: ResourceId | undefined;
-  if (request.precipitationOcclusion) {
-    const importedOcclusionDepth = graph.import_resource(
-      "Precipitation/OcclusionDepth",
-      { kind: "imported" },
-      bind("precipitation-occlusion-depth", (bindings) => bindings.precipitationOcclusion!.depthTexture)
-    );
-    const importedOcclusionPacked = graph.import_resource(
-      "Precipitation/OcclusionPacked",
-      { kind: "imported" },
-      bind("precipitation-occlusion-packed", (bindings) => bindings.precipitationOcclusion!.packedDepthBuffer)
-    );
-    const importedSurfaceWeather = graph.import_resource(
-      "SurfaceWeather/Uniform",
-      { kind: "imported" },
-      bind("surface-weather-uniform", (bindings) => bindings.precipitationOcclusion!.surfaceWeatherBuffer)
-    );
-    const occlusionNode = graph.withStage("precipitation-occlusion", "PrecipitationOcclusion", () =>
-      graph.add(
-        "Precipitation/top-down occlusion depth",
-        bind("precipitation-occlusion-frame", (bindings) => ({ bindings })),
-        (data, _resources, context) => {
-          const f = data.bindings;
-          if (!f.precipitationOcclusion || !f.precipitationOcclusionOwner) {
-            return;
-          }
-          f.precipitationOcclusionOwner.encode(
-            context.encoder as GPUCommandContext,
-            f.precipitationOcclusion
-          );
-        }
-      )
-    );
-    occlusionNode.read(result.frame.frameInstances);
-    occlusionNode.read(cameraBuffer);
-    precipitationOcclusionDepth = occlusionNode.write(importedOcclusionDepth);
-    precipitationOcclusionPacked = occlusionNode.write(importedOcclusionPacked);
-    surfaceWeatherUniform = occlusionNode.write(importedSurfaceWeather);
-    occlusionNode.make_side_effect();
+  const addPrecipitationOcclusion = request.precipitationOcclusion
+    ? (frameInstancesId: ResourceId, cameraBufferId: ResourceId) => {
+        const importedOcclusionDepth = graph.import_resource(
+          "Precipitation/OcclusionDepth",
+          { kind: "imported" },
+          bind("precipitation-occlusion-depth", (bindings) => bindings.precipitationOcclusion!.depthTexture)
+        );
+        const importedOcclusionPacked = graph.import_resource(
+          "Precipitation/OcclusionPacked",
+          { kind: "imported" },
+          bind("precipitation-occlusion-packed", (bindings) => bindings.precipitationOcclusion!.packedDepthBuffer)
+        );
+        const importedSurfaceWeather = graph.import_resource(
+          "SurfaceWeather/Uniform",
+          { kind: "imported" },
+          bind("surface-weather-uniform", (bindings) => bindings.precipitationOcclusion!.surfaceWeatherBuffer)
+        );
+        const occlusionNode = graph.withStage("precipitation-occlusion", "PrecipitationOcclusion", () =>
+          graph.add(
+            "Precipitation/top-down occlusion depth",
+            bind("precipitation-occlusion-frame", (bindings) => ({ bindings })),
+            (data, _resources, context) => {
+              const f = data.bindings;
+              if (!f.precipitationOcclusion || !f.precipitationOcclusionOwner) {
+                return;
+              }
+              f.precipitationOcclusionOwner.encode(
+                context.encoder as GPUCommandContext,
+                f.precipitationOcclusion
+              );
+            }
+          )
+        );
+        occlusionNode.read(frameInstancesId);
+        occlusionNode.read(cameraBufferId);
+        precipitationOcclusionDepth = occlusionNode.write(importedOcclusionDepth);
+        precipitationOcclusionPacked = occlusionNode.write(importedOcclusionPacked);
+        surfaceWeatherUniform = occlusionNode.write(importedSurfaceWeather);
+        occlusionNode.make_side_effect();
+        return { surfaceWeatherUniform, precipitationOcclusionPacked };
+      }
+    : undefined;
+  const scheme2bEnabledFor = (frame: SceneFrameBindings): boolean =>
+    usesDeferred &&
+    frame.job.prepared.execution.hasScheme2BMrtRoutes &&
+    frame.job.prepared.execution.graphics.diagnosticExperiment.disableScheme2B !== true;
+  const vtFeedbackImportId = vtFeedback;
+  const makeScheme2BContext = (
+    currentDeferredGbuf: ResourceId | undefined,
+    currentVtFeedback: ResourceId | undefined,
+    weatherIds?: { surfaceWeatherUniform?: ResourceId; precipitationOcclusionPacked?: ResourceId }
+  ): PackedVisibilityScheme2BContext | undefined =>
+    !usesDeferred
+      ? undefined
+      : {
+          resolveBegin: () => {
+            const frame = nativeFrame.bindings;
+            return {
+              enable: scheme2bEnabledFor(frame),
+              mipBias:
+                request.internalWidth < request.outputWidth
+                  ? Math.log2(request.internalWidth / request.outputWidth)
+                  : 0,
+              frameIndex: frame.frameIndex,
+              lightingMode:
+                PHYSICAL_LIGHTING_DIAGNOSTICS[
+                  frame.view.environment.scene.physical_environment.lightingDiagnostic ?? "all"
+                ],
+              temporalActive: frameTemporalPolicy(request) !== "bypass",
+              vtFeedbackActive: frame.virtualTextures?.frameFeedback !== undefined
+            };
+          },
+          resolveDraw: (resources, recovery) => {
+            const frame = nativeFrame.bindings;
+            if (!scheme2bEnabledFor(frame)) return undefined;
+            const material = frame.runtime.nativeMaterials!;
+            const hasExt =
+              material.hasDeferredExtended || frame.view.impostorAtlas.canopyVolumeBuffer !== null;
+            const acquired = owners.surface.acquireDeferredMrt(
+              request.internalWidth,
+              request.internalHeight,
+              hasExt,
+              frame.frameIndex
+            );
+            const [neutralWeatherUniform, neutralWeatherOcc] =
+              owners.surface.neutralSurfaceWeatherGpuBuffers;
+            const swId = weatherIds?.surfaceWeatherUniform ?? surfaceWeatherUniform;
+            const poId = weatherIds?.precipitationOcclusionPacked ?? precipitationOcclusionPacked;
+            return {
+              mrt: acquired.mrt,
+              clearRt2: !recovery && acquired.needsRt2Clear,
+              onRt2Cleared: !recovery
+                ? () => owners.surface.markDeferredRt2ClearedByScheme2B(frame.frameIndex)
+                : undefined,
+              vtFeedback:
+                vtFeedbackImportId !== undefined
+                  ? (resources.get(vtFeedbackImportId) as GPUBuffer)
+                  : frame.virtualTextures?.frameFeedback,
+              surfaceWeatherUniform:
+                swId !== undefined ? (resources.get(swId) as GPUBuffer) : undefined,
+              precipitationOcclusionPacked:
+                poId !== undefined ? (resources.get(poId) as GPUBuffer) : undefined,
+              canopyVolumeBuffer: frame.view.impostorAtlas.canopyVolumeBuffer,
+              physicalSunBuffer:
+                physicalEnvironmentSun !== undefined
+                  ? (resources.get(physicalEnvironmentSun) as GPUBuffer)
+                  : (frame.environment?.parameters ?? null),
+              neutralSurfaceWeatherUniform: neutralWeatherUniform,
+              neutralSurfaceWeatherOcclusion: neutralWeatherOcc,
+              neutralCanopyVolume: owners.surface.neutralCanopyVolumeGpuBuffer
+            };
+          },
+          vtResources,
+          vtFeedback: currentVtFeedback,
+          surfaceWeatherUniform: weatherIds?.surfaceWeatherUniform ?? surfaceWeatherUniform,
+          precipitationOcclusionPacked:
+            weatherIds?.precipitationOcclusionPacked ?? precipitationOcclusionPacked,
+          physicalEnvironmentSun,
+          deferredGbuf: currentDeferredGbuf
+        };
+  const { result, cameraBuffer, builtHzb, windField } = lowerVisibility(
+    plan,
+    graph,
+    bind,
+    owners,
+    {
+      instanceId: seedProducts.identity,
+      instanceRevs: seedProducts.instanceRevs,
+      dynamicVelocity: seedProducts.seed,
+      temporalView: seedView
+    },
+    {
+      makeScheme2BContext,
+      deferredGbuf: deferredGbufToken,
+      vtFeedback,
+      addPrecipitationOcclusion
+    }
+  );
+  if (result.deferredGbuf !== undefined) {
+    deferredGbufToken = result.deferredGbuf;
+  }
+  if (result.vtFeedback !== undefined) {
+    vtFeedback = result.vtFeedback;
   }
   const fogParamsResource: ResourceId | undefined = request.fog
     ? graph.import_resource(
@@ -275,56 +431,54 @@ function compileSceneGraph(
     throw new Error("Native material publication is missing");
   }
   assertTextureProduct(plan, graph, "visibility", result.frame.visibilityKey);
-  const bindSeed = <T extends object>(name: string, resolve: (runtime: NativeTemporalSeed) => T): T =>
-    bind(`native-temporal/${name}`, (bindings) => resolve(bindings.temporalSeed));
-  const seedProducts = owners.temporalSeed.importProducts(graph, bindSeed);
-  const seedView = graph.import_resource(
-    "Temporal/shared Seed view",
-    { kind: "imported" },
-    bindSeed("view-buffer", (owner) => owner.frame.viewBuffer)
-  );
+  let seed = result.frame.dynamicVelocity!;
+  let reactive = seedProducts.response;
+  let identity = result.frame.instanceId!;
+  const instanceRevs = result.frame.instanceRevs!;
   const tileFrame = bind("native-execution-tiles-frame", (bindings) => ({ bindings }));
   const tileTexture = (resource: unknown): GPUTexture => {
     const texture = resource as GPUTexture & { gpu_texture?: GPUTexture };
     return texture.gpu_texture ?? texture;
   };
   const prepareExecutionTiles = (data: { bindings: SceneFrameBindings }, resources: { get(id: ResourceId): unknown }) => {
-      const frame = data.bindings;
-      owners.surface.tiles.prepareNow({
-        width: request.internalWidth,
-        height: request.internalHeight,
-        publication: frame.runtime.nativeMaterials!.publication,
-        visibility: tileTexture(resources.get(result.frame.visibilityKey)),
-        completion: frame.job.prepared.execution.refs,
-        instances: frame.job.prepared.execution.instances,
-        generation: 1,
-        generationSource: frame.job.prepared.execution.refs,
-        temporal: {
-          seed: frame.temporalSeed.frame.seed,
-          response: frame.temporalSeed.frame.response,
-          identity: frame.temporalSeed.frame.identity,
-          viewBuffer: resources.get(seedView) as GPUBuffer
-        }
-      });
+    const frame = data.bindings;
+    const scheme2bActive = scheme2bEnabledFor(frame);
+    const mrtVtProbeActive = scheme2bActive && frame.virtualTextures?.frameFeedback !== undefined;
+    owners.surface.tiles.prepareNow({
+      width: request.internalWidth,
+      height: request.internalHeight,
+      publication: frame.runtime.nativeMaterials!.publication,
+      visibility: tileTexture(resources.get(result.frame.visibilityKey)),
+      completion: frame.job.prepared.execution.refs,
+      instances: frame.job.prepared.execution.instances,
+      generation: 1,
+      generationSource: frame.job.prepared.execution.refs,
+      mrtVtPhase: mrtVtProbeActive ? frame.frameIndex & 31 : 0xffffffff,
+      microDispatch:
+        scheme2bActive && !mrtVtProbeActive
+          ? {
+              buffer: frame.job.prepared.execution.microDispatchArgs,
+              tilesOffset: 40,
+              denseOffset: 52
+            }
+          : undefined
+    });
   };
-  let tileSeed = seedProducts.seed;
-  let tileResponse = seedProducts.response;
-  let tileIdentity = seedProducts.identity;
-  if (!plan.products.includes("shadow-demand")) {
-    const executionTiles = graph.withStage("visibility", "NativeExecutionBins", () =>
-      graph.add("NativeExecutionTiles/classify and publish", tileFrame, (data, resources, context) => {
-        prepareExecutionTiles(data, resources);
-        owners.surface.tiles.encode((context.encoder as GPUCommandContext).gpu_encoder);
-      })
-    );
-    executionTiles.read(result.frame.visibilityKey);
-    executionTiles.read(result.frame.meshletWork.records);
-    executionTiles.read(result.frame.frameInstances);
-    executionTiles.read(seedView);
-    tileSeed = executionTiles.write(seedProducts.seed);
-    tileResponse = executionTiles.write(seedProducts.response);
-    tileIdentity = executionTiles.write(seedProducts.identity);
-  }
+  const executionTilesImported = graph.import_resource(
+    "NativeExecutionTiles/bins",
+    { kind: "imported" },
+    bind("native-execution-tiles-owner", () => owners.surface.tiles)
+  );
+  const executionTiles = graph.withStage("visibility", "NativeExecutionBins", () =>
+    graph.add("NativeExecutionTiles/classify and publish", tileFrame, (data, resources, context) => {
+      prepareExecutionTiles(data, resources);
+      owners.surface.tiles.encode((context.encoder as GPUCommandContext).gpu_encoder);
+    })
+  );
+  executionTiles.read(result.frame.visibilityKey);
+  executionTiles.read(result.frame.meshletWork.records);
+  executionTiles.read(result.frame.frameInstances);
+  const executionTilesReady = executionTiles.write(executionTilesImported);
   const instances = graph.import_resource(
     "scene-instances",
     { kind: "imported", label: "published instance records" },
@@ -332,7 +486,12 @@ function compileSceneGraph(
   );
   let frameInstancesAfterShadow = result.frame.frameInstances;
   const transparentGeometryResources = request.hasTransparency
-    ? ["completion", "instances", "residentClusters", "bank0", "bank1", "bank2", "bank3"].map((name, index) =>
+    ? [
+        "completion",
+        "instances",
+        "residentClusters",
+        ...Array.from({ length: request.virtualBankCount }, (_, i) => `bank${i}`)
+      ].map((name, index) =>
         index === 1
           ? result.frame.frameInstances
           : graph.import_resource(
@@ -498,9 +657,9 @@ function compileSceneGraph(
           height: result.frame.domain.height,
           camera: cameraBuffer,
           depth: result.frame.depth,
-          visibilityKey: result.frame.visibilityKey,
+          instanceId: identity,
           instances,
-          meshletWork: result.frame.meshletWork.records,
+          frameInstances: result.frame.frameInstances,
           depthRange,
           frame: vsmFrame,
           resources: vsmOwner,
@@ -508,20 +667,11 @@ function compileSceneGraph(
           filterNoiseWordOffset: bindings.finalPixelLighting!.plan.filterNoiseOffset / 4,
           accumulate: !bindings.vsmFirstView,
           temporal: temporalFilterEnabled,
-          filterPhase: temporalFilterEnabled ? bindings.frameIndex % VSM_FILTER_NOISE_PHASES : 0,
-          executionTiles: {
-            owner: owners.surface.tiles,
-            prepare: (resources: { get(id: ResourceId): unknown }) => prepareExecutionTiles({ bindings }, resources),
-            dependencies: [result.frame.visibilityKey, result.frame.meshletWork.records, result.frame.frameInstances, seedView],
-            outputs: [tileSeed, tileResponse, tileIdentity]
-          }
+          filterPhase: temporalFilterEnabled ? bindings.frameIndex % VSM_FILTER_NOISE_PHASES : 0
         }))
       )
     );
     vsmSamplingConstants = demand.samplingConstants;
-    if (demand.executionOutputs) {
-      [tileSeed, tileResponse, tileIdentity] = demand.executionOutputs as [ResourceId, ResourceId, ResourceId];
-    }
     vsmRequested = demand.demand;
     if (plan.products.includes("shadow-allocation")) {
       if (contentVersion === null) {
@@ -794,13 +944,6 @@ function compileSceneGraph(
         bind("light-records", (bindings) => bindings.view.environment.lights.buffer_data)
       )
     : undefined;
-  const physicalEnvironmentSun = !request.physicalEnvironment
-    ? undefined
-    : graph.import_resource(
-        "physical-environment-sun",
-        { kind: "imported", label: "Physical Environment Sun" },
-        bind("physical-environment-sun", (bindings) => bindings.environment!.parameters)
-      );
   const atmosphereEnvironment = !request.physicalEnvironment
     ? undefined
     : graph.import_resource(
@@ -857,7 +1000,6 @@ function compileSceneGraph(
               data: bind("local-light-data", (bindings) => bindings.localLightWork!.data)
             },
             {
-              visibility: result.frame.visibilityKey,
               depth: result.frame.depth,
               database: lightRecords,
               lookup: finalLighting,
@@ -1074,7 +1216,6 @@ function compileSceneGraph(
     (request.debugView === undefined ||
       request.debugView === RenderDebugViewValue.None ||
       request.debugView === RenderDebugViewValue.AmbientOcclusionTemporal);
-  const usesDeferred = frameUsesDeferredGBuffer(request);
   const bindRadiometry = (
     name: string,
     resolve: (runtime: import("../temporal/GpuRadiometryPass.js").GpuRadiometryPass) => GPUBuffer
@@ -1137,13 +1278,9 @@ function compileSceneGraph(
   if (request.hasLit && !request.bootstrapShading && (lightRecords === undefined || clusters === undefined)) {
     throw new Error("Native Surface requires LocalLightWork providers");
   }
-  const nativeFrame = bind("native-surface-frame", (bindings) => ({ bindings }));
   let reflectionSurface = -1;
   let reflectionCapture = -1;
   let nativeHdr = -1;
-  let reactive = -1;
-  let seed = -1;
-  let identity = -1;
   let directionalAo: ResourceId | undefined;
   let giField: ResourceId | undefined;
   let giVisibility: ResourceId | undefined;
@@ -1154,30 +1291,6 @@ function compileSceneGraph(
   let groundCoverDepth: ResourceId | undefined;
   let bendSssMask: ResourceId | undefined;
   let localBendSssMask: ResourceId | undefined;
-  const vtResources: ResourceId[] = [];
-  let vtFeedback: ResourceId | undefined;
-  if (request.virtualTextureBanks) {
-    const upload = graph.withStage("surface", "VirtualTexture", () =>
-      graph.add("VT/payload and atomic page publication", nativeFrame, (data, _resources, context) => {
-        data.bindings.virtualTextures!.encodeUploads(context.encoder as GPUCommandContext);
-      })
-    );
-    for (let index = 0; index < request.virtualTextureBanks; index++) {
-      const resource = graph.import_resource(
-        `VT/physical ${index}`,
-        { kind: "imported" },
-        bind(`vt-physical-${index}`, (bindings) => bindings.virtualTextures!.resources[index]!)
-      );
-      vtResources.push(upload.write(resource));
-    }
-    vtFeedback = upload.write(
-      graph.import_resource(
-        "VT/feedback",
-        { kind: "imported" },
-        bind("vt-feedback", (bindings) => bindings.virtualTextures!.frameFeedback)
-      )
-    );
-  }
   const nativeLightingEntries = (
     frame: SceneFrameBindings,
     resources: { get(id: ResourceId): unknown },
@@ -1372,11 +1485,6 @@ function compileSceneGraph(
       temporalActive: frameTemporalPolicy(request) !== "bypass",
       mipBias:
         request.internalWidth < request.outputWidth ? Math.log2(request.internalWidth / request.outputWidth) : 0,
-      temporal: {
-        seed: texture(seed),
-        identity: texture(identity),
-        viewBuffer: resources.get(seedView) as GPUBuffer
-      },
       geometry: nativeWinnerGeometry(frame.job.prepared.execution, frame.runtime),
       publication: material.publication,
       routes: material.routes,
@@ -1386,21 +1494,26 @@ function compileSceneGraph(
         frame.view.environment.lights.activeLocalLightIds.length > 0 ||
         frame.view.environment.lights.directionalLights.count > 0,
       hasActiveLocalShadows: Boolean(frame.localVsm?.active),
-      hasActiveLocalContactShadows: (frame.heroContactLights?.length ?? 0) > 0
+      hasActiveLocalContactShadows: (frame.heroContactLights?.length ?? 0) > 0,
+      hasDeferredExtended:
+        material.hasDeferredExtended || frame.view.impostorAtlas.canopyVolumeBuffer !== null,
+      microDispatch:
+        scheme2bEnabledFor(frame) && frame.virtualTextures?.frameFeedback === undefined
+          ? {
+              buffer: frame.job.prepared.execution.microDispatchArgs,
+              tilesOffset: 40,
+              denseOffset: 52
+            }
+          : undefined
     };
     owners.surface.prepareFrameNow(surfaceFrame);
     return surfaceFrame;
   };
 
-  // G-Buffer-First (Wave 1): Pass 1 `NativeSurface/GBuffer` runs BEFORE ContactAO & GI so
-  // ContactAO reads real normal-mapped G-Buffer normals with zero depth-normal reconstruction artifacts.
-  let deferredGbufToken: ResourceId | undefined;
+  // G-Buffer-First (Wave 1 + Wave 2.5 Scheme 2B): Pass 1 `NativeSurface/GBuffer` shades
+  // surviving Micro-Tri / Hashed / Unlit VisBuffer pixels into the shared Split MRT (0.00 ms
+  // auto-skip when micro_written == 0), then ContactAO & GI read normal-mapped RT2 directly.
   if (usesDeferred) {
-    const gbufImport = graph.import_resource(
-      "NativeSurface/deferred G-Buffer",
-      { kind: "imported", domain: "internal-full" },
-      bind("native-deferred-gbuf", () => owners.surface)
-    );
     const gbufferNode = graph.withStage("surface-gbuffer", "NativeSurface", () =>
       graph.add("NativeSurface/GBuffer", nativeFrame, (data, resources, context) => {
         prepareNative(data, resources, false);
@@ -1470,14 +1583,13 @@ function compileSceneGraph(
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
       });
     }
-    gbufferNode.read(tileSeed);
-    gbufferNode.read(seedView);
-    gbufferNode.read(tileResponse);
-    gbufferNode.read(tileIdentity);
-    reactive = gbufferNode.write(tileResponse);
-    seed = gbufferNode.write(tileSeed);
-    identity = gbufferNode.write(tileIdentity);
-    deferredGbufToken = gbufferNode.write(gbufImport);
+    gbufferNode.read(executionTilesReady);
+    gbufferNode.read(reactive);
+    if (deferredGbufToken !== undefined) {
+      gbufferNode.read(deferredGbufToken);
+    }
+    reactive = gbufferNode.write(reactive);
+    deferredGbufToken = gbufferNode.write(deferredGbufToken!);
   }
 
   // Single-Pass Half-Res Horizon Contact AO (replaces 6-pass XeGTAO & 80 B/px AO history).
@@ -1536,11 +1648,13 @@ function compileSceneGraph(
           nearest: texture(builtHzb),
           camera: frame.view.gpu_camera_state.buffer,
           geometry: nativeWinnerGeometry(frame.job.prepared.execution, frame.runtime),
-          visibility: texture(result.frame.visibilityKey)
+          instanceId: texture(identity),
+          gbufRt2: usesDeferred ? owners.surface.preparedDeferredRt2 : undefined,
+          gbufFrameIndex: frame.frameIndex
         });
       })
     );
-    gi.read(result.frame.visibilityKey);
+    gi.read(identity);
     gi.read(windField);
     for (const id of [result.frame.depth, builtHzb, deferredGbufToken, ...vtResources]) {
       if (id !== undefined && id !== null) {
@@ -1947,13 +2061,13 @@ function compileSceneGraph(
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
       });
     }
-    native.read(tileSeed);
-    native.read(seedView);
-    native.read(tileResponse);
-    native.read(tileIdentity);
-    reactive = native.write(tileResponse);
-    seed = native.write(tileSeed);
-    identity = native.write(tileIdentity);
+    native.read(executionTilesReady);
+    native.read(reactive);
+    if (frameTemporalPolicy(request) === "bypass") {
+      native.read(seed);
+      native.read(identity);
+    }
+    reactive = native.write(reactive);
   }
   let sceneDepth = result.frame.depth;
   if (
@@ -2170,7 +2284,16 @@ function compileSceneGraph(
       ? graph.withStage("temporal-classification", "temporalSeed", () =>
           owners.temporalSeed.addClassification(
             graph,
-            { seed, response: reactive, identity, previousIdentity },
+            {
+              seed,
+              response: reactive,
+              identity,
+              previousIdentity,
+              depth: sceneDepth,
+              viewBuffer: seedView,
+              instanceRevs,
+              sourceInstances: instances
+            },
             bindSeed,
             temporalPolicy === "bypass"
           )
@@ -2189,7 +2312,7 @@ function compileSceneGraph(
           ? {
               litColor: texture(nativeHdr),
               depth: texture(sceneDepth),
-              visibility: texture(result.frame.visibilityKey),
+              instanceId: texture(identity),
               preExposure: resources.get(gpuPreviousExposure) as GPUBuffer,
             }
           : null;
@@ -2199,7 +2322,7 @@ function compileSceneGraph(
     giCap.read(nativeHdr);
     if (captureLighting) {
       giCap.read(sceneDepth);
-      giCap.read(result.frame.visibilityKey);
+      giCap.read(identity);
       giCap.read(gpuPreviousExposure);
     }
   }
@@ -2265,6 +2388,9 @@ function compileSceneGraph(
               response: texture(reactive),
               identity: texture(identity),
               previousIdentity: texture(previousIdentity!),
+              seedView: resources.get(seedView) as GPUBuffer,
+              instanceRevs: resources.get(instanceRevs) as GPUBuffer,
+              sourceInstances: resources.get(instances) as GPUBuffer,
               currentExposure: resources.get(gpuPreviousExposure) as GPUBuffer,
               previousExposure: resources.get(gpuPriorExposure) as GPUBuffer,
               camera: {
@@ -2309,6 +2435,9 @@ function compileSceneGraph(
       reactive,
       identity,
       previousIdentity!,
+      seedView,
+      instanceRevs,
+      instances,
       gpuPreviousExposure,
       gpuPriorExposure,
       reflectionEnvironment
@@ -2650,8 +2779,11 @@ function compileSceneGraph(
           depth: sceneDepth,
           seed,
           response: inlineTemporalClassify ? reactive : undefined,
-          identity: inlineTemporalClassify ? identity : undefined,
+          identity,
           previousIdentity: inlineTemporalClassify ? previousIdentity : undefined,
+          seedView,
+          instanceRevs,
+          sourceInstances: instances,
           reactiveMask: inlineTemporalClassify ? null : (finalTemporal?.output ?? temporalMask!),
           transparencyMask: finalTemporal?.transparency ?? null,
           transparentReceiver: oit?.receiver,
@@ -2759,6 +2891,10 @@ function compileSceneGraph(
         scene: mbInput,
         depth: result.frame.depth,
         seed,
+        identity,
+        seedView,
+        instanceRevs,
+        sourceInstances: instances,
         width: request.outputWidth,
         height: request.outputHeight,
         depthWidth: request.internalWidth,
@@ -2884,6 +3020,10 @@ function compileSceneGraph(
                     ? "directional"
                     : "scalar",
               velocity: seed,
+              identity,
+              seedView,
+              instanceRevs,
+              sourceInstances: instances,
               gPbr: null,
               gNormal: null,
               gAlbedo: null,
@@ -2942,7 +3082,26 @@ function lowerVisibility(
   plan: FrameProgram,
   graph: FrameGraph,
   bind: SceneBind,
-  owners: FrameProgramOwners
+  owners: FrameProgramOwners,
+  temporal: {
+    readonly instanceId: ResourceId;
+    readonly instanceRevs: ResourceId;
+    readonly dynamicVelocity: ResourceId;
+    readonly temporalView: ResourceId;
+  },
+  scheme2b?: {
+    readonly makeScheme2BContext: (
+      currentDeferredGbuf: ResourceId | undefined,
+      currentVtFeedback: ResourceId | undefined,
+      weatherIds?: { surfaceWeatherUniform?: ResourceId; precipitationOcclusionPacked?: ResourceId }
+    ) => PackedVisibilityScheme2BContext | undefined;
+    readonly deferredGbuf?: ResourceId;
+    readonly vtFeedback?: ResourceId;
+    readonly addPrecipitationOcclusion?: (
+      frameInstances: ResourceId,
+      cameraBuffer: ResourceId
+    ) => { surfaceWeatherUniform?: ResourceId; precipitationOcclusionPacked?: ResourceId };
+  }
 ): {
   result: PackedVisibilityOutputs;
   cameraBuffer: ResourceId;
@@ -3022,11 +3181,13 @@ function lowerVisibility(
     { kind: "imported", label: "GPU-selected shared frame geometry" },
     bind("frame-geometry", (bindings) => bindings.job.prepared.execution.resident)
   );
-  let result = graph.withStage("visibility", "visibility", () =>
-    owners.visibility.addToGraph(
-      graph,
-      bind("visibility-job", (bindings) => bindings.job),
-      {
+  const visJob = bind("visibility-job", (bindings) => bindings.job);
+  let weatherIds: { surfaceWeatherUniform?: ResourceId; precipitationOcclusionPacked?: ResourceId } | undefined;
+  let result: PackedVisibilityOutputs;
+  if (scheme2b?.addPrecipitationOcclusion !== undefined) {
+    const beginScheme2B = scheme2b.makeScheme2BContext(scheme2b.deferredGbuf, scheme2b.vtFeedback);
+    const begun = graph.withStage("visibility", "visibility", () =>
+      owners.visibility.addBeginToGraph(graph, visJob, {
         camera: cameraBuffer,
         counters,
         meshletWorkRecords: work,
@@ -3034,10 +3195,57 @@ function lowerVisibility(
         frameGeometry,
         previousHzb,
         windField,
-        depth
-      }
-    )
-  );
+        depth,
+        instanceId: temporal.instanceId,
+        instanceRevs: temporal.instanceRevs,
+        dynamicVelocity: temporal.dynamicVelocity,
+        temporalView: temporal.temporalView,
+        scheme2b: beginScheme2B
+      })
+    );
+    weatherIds = scheme2b.addPrecipitationOcclusion(begun.frameInstances, cameraBuffer);
+    const mainScheme2B = scheme2b.makeScheme2BContext(
+      scheme2b.deferredGbuf,
+      scheme2b.vtFeedback,
+      weatherIds
+    );
+    result = graph.withStage("visibility", "visibility", () =>
+      owners.visibility.addMainDrawToGraph(graph, visJob, begun, {
+        camera: cameraBuffer,
+        counters,
+        meshletWorkRecords: begun.meshletWorkRecords,
+        frameInstances: begun.frameInstances,
+        frameGeometry,
+        previousHzb,
+        windField,
+        depth,
+        instanceId: temporal.instanceId,
+        instanceRevs: begun.instanceRevs,
+        dynamicVelocity: temporal.dynamicVelocity,
+        temporalView: temporal.temporalView,
+        scheme2b: mainScheme2B
+      })
+    );
+  } else {
+    const mainScheme2B = scheme2b?.makeScheme2BContext(scheme2b.deferredGbuf, scheme2b.vtFeedback);
+    result = graph.withStage("visibility", "visibility", () =>
+      owners.visibility.addToGraph(graph, visJob, {
+        camera: cameraBuffer,
+        counters,
+        meshletWorkRecords: work,
+        frameInstances,
+        frameGeometry,
+        previousHzb,
+        windField,
+        depth,
+        instanceId: temporal.instanceId,
+        instanceRevs: temporal.instanceRevs,
+        dynamicVelocity: temporal.dynamicVelocity,
+        temporalView: temporal.temporalView,
+        scheme2b: mainScheme2B
+      })
+    );
+  }
   const hzbCurrent = plan.stages.includes("hzb")
     ? graph.import_resource(
         "current-hzb",
@@ -3061,6 +3269,11 @@ function lowerVisibility(
   let builtHzb = hzbBuilder?.write(hzbCurrent!);
   if (plan.request.currentHzbLateRecheck) {
     if (builtHzb === undefined) throw new Error("Late visibility recheck requires current HZB");
+    const recoveryScheme2B = scheme2b?.makeScheme2BContext(
+      result.deferredGbuf ?? scheme2b.deferredGbuf,
+      result.vtFeedback ?? scheme2b.vtFeedback,
+      weatherIds
+    );
     result = graph.withStage("visibility", "visibility", () =>
       owners.visibility.addCurrentHzbLateRecheckToGraph(
         graph,
@@ -3072,7 +3285,9 @@ function lowerVisibility(
           sourceMeshletWork: result.frame.meshletWork.records,
           visibilityKey: result.frame.visibilityKey,
           depth: result.frame.depth,
-          sourceFrame: result.frame
+          temporalView: temporal.temporalView,
+          sourceFrame: result.frame,
+          scheme2b: recoveryScheme2B
         }
       )
     );

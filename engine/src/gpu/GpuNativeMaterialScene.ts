@@ -26,6 +26,7 @@ import {
   type NativeSurfaceCostSlice
 } from "../shaders/native/native_surface.js";
 import { prepareNativePacketPipelines } from "./NativePacketPipelines.js";
+import { activeGeometryBankCount } from "./GeometryProductBytePool.js";
 import type { NativeSurfaceRoute } from "../render/surface/NativeSurface.js";
 import type { Texture } from "../texture/Texture.js";
 import type { GraphicsContext } from "./GraphicsContext.js";
@@ -220,6 +221,7 @@ export class GpuNativeMaterialScene {
   private upgrading = false;
   private upgradeError: unknown;
   private readonly budgetedPreparation: boolean;
+  private readonly geometryBankCount: number;
   private refresh: Promise<void> | undefined;
   private refreshingSnapshot: Snapshot | undefined;
 
@@ -238,9 +240,11 @@ export class GpuNativeMaterialScene {
     initialClouds = false,
     previous?: GpuNativeMaterialScene,
     bootstrapFirstFrame = false,
-    initialFog = false
+    initialFog = false,
+    geometryBankCount?: number
   ) {
     this.budgetedPreparation = bootstrapFirstFrame || previous?.budgetedPreparation === true;
+    this.geometryBankCount = geometryBankCount ?? activeGeometryBankCount(graphics.device);
     if (command.closed || command.device !== graphics.device) {
       throw new Error("Native scene publication requires its open upload transaction");
     }
@@ -531,6 +535,40 @@ export class GpuNativeMaterialScene {
     return this.materialProfiles.some((profile) => profile.wind);
   }
 
+  /** True when any opaque lit material may write Split MRT RT3 (emissive / coat / translucency / wet weather). */
+  get hasDeferredExtended(): boolean {
+    if (this.surfaceWeather) return true;
+    if ((this.prepared ?? this.candidate ?? this.active)?.publication.mrtClasses.some((m) => m.tier === "extended")) {
+      return true;
+    }
+    for (let i = 0; i < this.materialSources.length; i++) {
+      const profile = this.materialProfiles[i]!;
+      if (profile.unlit || profile.transparent) continue;
+      const { material, graph } = this.materialSources[i]!;
+      if (
+        profile.emissive ||
+        material.texture_emissive !== undefined ||
+        material.emissive_factor.r > 1e-6 ||
+        material.emissive_factor.g > 1e-6 ||
+        material.emissive_factor.b > 1e-6 ||
+        material.clearcoat_factor > 0 ||
+        material.texture_clearcoat !== undefined ||
+        material.translucency_weight > 0
+      ) {
+        return true;
+      }
+      if (
+        material.appearance_definition !== undefined &&
+        (graph.outputs.emissive !== undefined ||
+          graph.outputs.coatWeight !== undefined ||
+          graph.outputs.translucencyWeight !== undefined)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   get routes(): readonly NativeSurfaceRoute[] {
     const snapshot = this.prepared ?? this.candidate ?? this.active;
     if (snapshot === null || this.stopped) {
@@ -779,6 +817,7 @@ export class GpuNativeMaterialScene {
           ambientOcclusion: bootstrap ? "off" : this.ambientOcclusion,
           physicalSun: this.physicalSun && !profileMeta.unlit,
           wind: profileMeta.wind,
+          bankCount: this.geometryBankCount,
           costSlice: this.graphics.diagnosticExperiment.nativeCostSlice,
           ...(this.graphics.diagnosticExperiment.nativeVtProbe
             ? { vtProbe: this.graphics.diagnosticExperiment.nativeVtProbe }
@@ -1057,7 +1096,8 @@ export class GpuNativeMaterialScene {
         physicalSun: this.physicalSun && !this.materialProfiles[sourceIndex]!.unlit,
         forward: this.materialProfiles[sourceIndex]!.transparent,
         clouds: this.clouds,
-        wind: this.materialProfiles[sourceIndex]!.wind
+        wind: this.materialProfiles[sourceIndex]!.wind,
+        bankCount: this.geometryBankCount
       });
       const providers = groups.reduce((sum, group) => sum + group.filter((entry) => entry.texture).length, 0);
       const productTextures = graph.productReads?.some((read) => read.field.constant === undefined) ? 1 : 0;
@@ -1197,9 +1237,41 @@ export class GpuNativeMaterialScene {
       if (valueRevision > 0xffffffff) {
         throw new RangeError("Native material revision exhausted; republish the scene");
       }
+      const mp = this.materialProfiles[sourceIndex]!;
+      const mat = source.material;
+      const foliageOptics = foliageOpticsFor(sourceIndex);
+      const isDeferredMrtCandidate =
+        !bootstrap &&
+        !this.surfaceDiagnostic &&
+        !mp.unlit &&
+        !mp.transparent &&
+        alphaHash === undefined &&
+        (this.graphics.diagnosticExperiment.nativeCostSlice ?? "G") === "G" &&
+        !this.graphics.diagnosticExperiment.nativeVtProbe &&
+        !source.graph.productReads?.some((read) => read.field.constant === undefined);
+      const isExtendedMrt =
+        this.surfaceWeather ||
+        mp.emissive ||
+        mat.texture_emissive !== undefined ||
+        mat.emissive_factor.r > 1e-6 ||
+        mat.emissive_factor.g > 1e-6 ||
+        mat.emissive_factor.b > 1e-6 ||
+        mat.clearcoat_factor > 0 ||
+        mat.texture_clearcoat !== undefined ||
+        mat.translucency_weight > 0 ||
+        foliageOptics ||
+        (mat.appearance_definition !== undefined &&
+          (source.graph.outputs.emissive !== undefined ||
+            source.graph.outputs.coatWeight !== undefined ||
+            source.graph.outputs.translucencyWeight !== undefined));
+      // WebGPU spec renderTargetPixelByteCost: rgba8unorm=8, rg32uint=8, rgba32uint=16.
+      // Fast MRT = 24 B (always <= 32 B Core); Extended MRT = 40 B (requires >= 40 B negotiated).
+      const supportsExtendedMrt =
+        Number(this.graphics.device.limits.maxColorAttachmentBytesPerSample ?? 32) >= 40;
+      const emitMrt = isDeferredMrtCandidate && (!isExtendedMrt || supportsExtendedMrt);
       sources.push({
         materialSlot: source.materialSlot,
-        sides: this.materialProfiles[sourceIndex]!.sides,
+        sides: mp.sides,
         program,
         parameters,
         inputs,
@@ -1218,10 +1290,23 @@ export class GpuNativeMaterialScene {
         raster: {
           alphaCutoff: data[constants.length]!,
           ...(alphaHash ? { alphaHash } : {}),
-          alphaMask: this.materialProfiles[sourceIndex]!.masked,
-          hasEmissiveTexture: this.materialProfiles[sourceIndex]!.emissive,
-          wind: this.materialProfiles[sourceIndex]!.wind
-        }
+          alphaMask: mp.masked,
+          hasEmissiveTexture: mp.emissive,
+          wind: mp.wind,
+          unlit: mp.unlit
+        },
+        ...(emitMrt
+          ? {
+              mrt: {
+                tier: isExtendedMrt ? ("extended" as const) : ("fast" as const),
+                surfaceWeather: this.surfaceWeather,
+                foliageOptics,
+                physicalSun: this.physicalSun,
+                layoutEntries: bound.layoutEntries,
+                materialEntries: bound.entries
+              }
+            }
+          : {})
       });
     }
     const hasOpaqueLit = this.materialSources.some(
@@ -1325,21 +1410,24 @@ export class GpuNativeMaterialScene {
               vsmFilter: this.vsmFilter,
               layers: "shade",
               clouds: this.clouds,
-              fog: this.fog
+              fog: this.fog,
+              bankCount: this.geometryBankCount
             }),
             insertion: this.transparencyDescriptorBuilder(source.program, bindings[index]!.layoutEntries, {
               provoking: !this.graphics.device.features.has("primitive-index" as GPUFeatureName),
               unlit: true,
               physical: false,
               vsmFilter: this.vsmFilter,
-              layers: "insert"
+              layers: "insert",
+              bankCount: this.geometryBankCount
             }),
             temporal: this.transparencyDescriptorBuilder(source.program, bindings[index]!.layoutEntries, {
               provoking: !this.graphics.device.features.has("primitive-index" as GPUFeatureName),
               unlit: true,
               physical: false,
               vsmFilter: this.vsmFilter,
-              layers: "temporal"
+              layers: "temporal",
+              bankCount: this.geometryBankCount
             }),
             materialEntries: bindings[index]!.entries,
             unlit: this.materialProfiles[index]!.unlit
@@ -1387,6 +1475,7 @@ export class GpuNativeMaterialScene {
         ambientOcclusion: bootstrap ? "off" : this.ambientOcclusion,
         physicalSun: this.physicalSun && !this.materialProfiles[index]!.unlit,
         wind: this.materialProfiles[index]!.wind,
+        bankCount: this.geometryBankCount,
         costSlice: this.graphics.diagnosticExperiment.nativeCostSlice,
         ...(this.graphics.diagnosticExperiment.nativeVtProbe
           ? { vtProbe: this.graphics.diagnosticExperiment.nativeVtProbe }
@@ -1612,7 +1701,7 @@ export class GpuNativeMaterialScene {
   }
 
   private async prepareRasterProfile(snapshot: Snapshot): Promise<void> {
-    await prepareNativePacketPipelines(this.graphics, snapshot.publication);
+    await prepareNativePacketPipelines(this.graphics, snapshot.publication, this.geometryBankCount);
   }
 
   release(command: GPUCommandContext): void {

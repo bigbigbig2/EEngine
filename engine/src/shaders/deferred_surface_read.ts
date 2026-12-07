@@ -1,12 +1,18 @@
 /**
- * Shared G-Buffer codec and reader for EEngine's G-Buffer-First deferred pipeline.
+ * Shared Split Unified MRT G-Buffer codec and reader for EEngine's G-Buffer-First deferred pipeline.
  *
- * Wave 1 uses the 2-layer `rgba32uint` `2d-array` layout (Layer 0 = 16 B/px fast path,
- * Layer 1 = 16 B/px sparse extended payload). Wave 2 atomically swaps this single module
- * to Split Unified MRT (`RT0/RT1/RT2[/RT3]`) so ContactAO, DeferredResolve, GI, and
- * Reflections share one layout contract without downstream churn.
+ * Wave 2 Split Unified MRT layout (`16 B/px` Fast Path, `+16 B/px` lazy Extended Path):
+ *   - `RT0` (`rgba8unorm`, 4 B/px): `vec4f(sqrt(diffuse.rgb), occlusion)` (hardware UNORM8)
+ *   - `RT1` (`rgba8unorm`, 4 B/px): `vec4f(sqrt(F0.rgb), roughness)` (hardware UNORM8)
+ *   - `RT2` (`rg32uint`,   8 B/px): `vec2u(pack2x16snorm(oct16(mapped_normal)), flags)`
+ *   - `RT3` (`rgba32uint`, 16 B/px, LAZY): `vec4u(emissive_rgb9e5, coatN_or_sss, trans_rgba8, ext_w)`
+ *     allocated ONLY when a scene has extended materials (emissive / coat / translucency / canopy)
+ *     and written/read ONLY on the ~5-15% of pixels where `(flags & OPAQUE_DEFERRED_EXT_MASK) != 0u`.
  *
- * Layer 0 `g0.w` bit allocation (32 bits, zero overlap):
+ * Both Compute Pass 1 (micro-tri VisBuffer) and Hardware Raster MRT Pass 1 (Scheme 2B large-tri)
+ * share `deferred_pack_mrt(...)` and target the exact same `RT0/RT1/RT2[/RT3]` attachments.
+ *
+ * `RT2.y` (`flags`) bit allocation (32 bits, zero overlap):
  *   - bit  0      : OPAQUE_DEFERRED_FLAG_VALID (`0x00000001`)
  *   - bit  1      : OPAQUE_DEFERRED_FLAG_TRANSLUCENT (`0x00000002`)
  *   - bit  2      : OPAQUE_DEFERRED_FLAG_COAT (`0x00000004`)
@@ -15,12 +21,26 @@
  *   - bit  7      : OPAQUE_DEFERRED_FLAG_CANOPY (`0x00000080`)
  *   - bits 8..23  : `geom_oct8` (16-bit signed octahedral geometry normal, ~0.4 deg step)
  *   - bit  24     : OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW (`0x01000000`)
- *   - bits 25..31 : 7-bit `frame_tag` (`(frame_index & 0x7fu) << 25u`, epoch clear every 128 frames)
+ *   - bits 25..31 : 7-bit `frame_tag` (`(frame_index & 0x7fu) << 25u`, epoch clear every 128 frames on 8 B/px RT2 only)
  */
 
-/** Compact 2D-array G-Buffer total footprint: 2 x rgba32uint = 32 B/px (16 B/px active fast path). */
+/** Fast-path Split Unified MRT footprint: RT0 (4 B) + RT1 (4 B) + RT2 (8 B) = 16 B/px. */
+export const OPAQUE_DEFERRED_FAST_STRIDE_BYTES = 16;
+/** Lazy extended attachment footprint: RT3 (rgba32uint) = 16 B/px. */
+export const OPAQUE_DEFERRED_EXT_STRIDE_BYTES = 16;
+/** Maximum Split Unified MRT footprint (Fast + Extended): 32 B/px. */
 export const OPAQUE_DEFERRED_SURFACE_STRIDE_BYTES = 32;
-export const OPAQUE_DEFERRED_GBUF_LAYERS = 2;
+
+export const OPAQUE_DEFERRED_RT0_FORMAT = "rgba8unorm" as const;
+export const OPAQUE_DEFERRED_RT1_FORMAT = "rgba8unorm" as const;
+export const OPAQUE_DEFERRED_RT2_FORMAT = "rg32uint" as const;
+export const OPAQUE_DEFERRED_RT3_FORMAT = "rgba32uint" as const;
+
+/** Group 0 non-colliding storage texture bindings in Compute Pass 1 `native_surface.ts`. */
+export const OPAQUE_DEFERRED_RT0_BINDING = 3;
+export const OPAQUE_DEFERRED_RT1_BINDING = 6;
+export const OPAQUE_DEFERRED_RT2_BINDING = 9;
+export const OPAQUE_DEFERRED_RT3_BINDING = 10;
 
 export const OPAQUE_DEFERRED_FLAG_VALID = 1;
 export const OPAQUE_DEFERRED_FLAG_TRANSLUCENT = 2;
@@ -32,14 +52,14 @@ export const OPAQUE_DEFERRED_FRAME_TAG_SHIFT = 25;
 export const OPAQUE_DEFERRED_FRAME_TAG_MASK = 0x7f;
 export const OPAQUE_DEFERRED_VALID_TAG_MASK = 0xfe000001;
 
-/** Layer 1 extended payload presence bitmask (only ~5-15% of pixels touch Layer 1). */
+/** RT3 extended payload presence bitmask (only ~5-15% of pixels touch RT3). */
 export const OPAQUE_DEFERRED_EXT_MASK =
   OPAQUE_DEFERRED_FLAG_TRANSLUCENT |
   OPAQUE_DEFERRED_FLAG_COAT |
   OPAQUE_DEFERRED_FLAG_EMISSIVE |
   OPAQUE_DEFERRED_FLAG_CANOPY;
 
-/** Layer 1 mask required by Pass 2A (omits EMISSIVE which is only consumed by Pass 2B). */
+/** RT3 mask required by Pass 2A (omits EMISSIVE which is only consumed by Pass 2B). */
 export const OPAQUE_DEFERRED_LOCAL_EXT_MASK =
   OPAQUE_DEFERRED_FLAG_TRANSLUCENT |
   OPAQUE_DEFERRED_FLAG_COAT |
@@ -88,7 +108,7 @@ fn deferred_is_valid_pixel(flags: u32, frame_index: u32) -> bool {
 `;
 
 export const DEFERRED_RGB9E5_CODEC_WGSL = /* wgsl */ `
-// IEEE / DXGI shared-exponent RGB9E5 HDR codec ([0, 65408] in 1 u32 = 4 B/px) for sparse Layer 1 emissive.
+// IEEE / DXGI shared-exponent RGB9E5 HDR codec ([0, 65408] in 1 u32 = 4 B/px) for sparse RT3 emissive.
 fn deferred_pack_rgb9e5(rgb_in: vec3f) -> u32 {
   let rgb = clamp(rgb_in, vec3f(0.0), vec3f(65408.0));
   let max_c = max(rgb.x, max(rgb.y, rgb.z));
@@ -120,7 +140,80 @@ fn deferred_unpack_rgb9e5(packed: u32) -> vec3f {
 
 export const DEFERRED_CODEC_WGSL = `${DEFERRED_OCT_CODEC_WGSL}\n${DEFERRED_RGB9E5_CODEC_WGSL}`;
 
-/** Lightweight G-Buffer normal reader for ContactAO / GI (reads ONLY Layer 0 `g0.zw`, never Layer 1). */
+/**
+ * Shared pure packer returning Split Unified MRT payloads (`RT0/RT1/RT2/RT3`) for BOTH
+ * Compute Pass 1 (micro-tri VisBuffer) and HW Raster MRT Pass 1 (Scheme 2B large-tri).
+ */
+export const DEFERRED_PACK_MRT_WGSL = /* wgsl */ `
+${DEFERRED_CODEC_WGSL}
+
+struct DeferredPackedMrt {
+  rt0: vec4f,
+  rt1: vec4f,
+  rt2: vec2u,
+  rt3: vec4u,
+  has_ext: bool,
+}
+
+fn deferred_pack_mrt(
+  material: StandardMaterial,
+  mapped_normal: vec3f,
+  geometry_normal: vec3f,
+  base_radiance: vec3f,
+  canopy_atten: f32,
+  seed_meta: u32,
+  receives_shadow: bool,
+  frame_index: u32
+) -> DeferredPackedMrt {
+  let diff_enc = sqrt(clamp(material.diffuse, vec3f(0.0), vec3f(1.0)));
+  let f0_enc = sqrt(clamp(material.specularF0, vec3f(0.0), vec3f(1.0)));
+  let has_translucency = material.translucencyWeight > 0.0;
+  let has_coat = material.coatFactor > 0.0;
+  let has_emissive = any(base_radiance > vec3f(1.0e-6));
+  let has_canopy = canopy_atten < 0.999;
+  let frame_tag = (frame_index & ${OPAQUE_DEFERRED_FRAME_TAG_MASK}u) << ${OPAQUE_DEFERRED_FRAME_TAG_SHIFT}u;
+  let geom_oct8 = deferred_pack_oct8(geometry_normal);
+  let flags = ${OPAQUE_DEFERRED_FLAG_VALID}u |
+    frame_tag |
+    select(0u, ${OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW}u, receives_shadow) |
+    select(0u, ${OPAQUE_DEFERRED_FLAG_TRANSLUCENT}u, has_translucency) |
+    select(0u, ${OPAQUE_DEFERRED_FLAG_COAT}u, has_coat) |
+    ((seed_meta & 7u) << 3u) |
+    select(0u, ${OPAQUE_DEFERRED_FLAG_EMISSIVE}u, has_emissive) |
+    select(0u, ${OPAQUE_DEFERRED_FLAG_CANOPY}u, has_canopy) |
+    (geom_oct8 << 8u);
+
+  let rt0 = vec4f(diff_enc, clamp(material.occlusion, 0.0, 1.0));
+  let rt1 = vec4f(f0_enc, clamp(material.roughness, 0.04, 1.0));
+  let rt2 = vec2u(pack2x16snorm(deferred_oct_encode(mapped_normal)), flags);
+  let has_ext = (flags & ${OPAQUE_DEFERRED_EXT_MASK}u) != 0u;
+  var rt3 = vec4u(0u);
+  if (has_ext) {
+    let packed_emissive = select(0u, deferred_pack_rgb9e5(base_radiance), has_emissive);
+    let sub_thick = clamp(material.subsurfaceThickness, 0.0, 1.0);
+    let sub_power_norm = clamp((material.subsurfacePower - 0.5) * (1.0 / 63.5), 0.0, 1.0);
+    let ext_y = select(
+      pack4x8unorm(vec4f(sub_thick, sub_power_norm, clamp(canopy_atten, 0.0, 1.0), 0.0)),
+      pack2x16snorm(deferred_oct_encode(material.coatNormal)),
+      has_coat
+    );
+    let ext_z = pack4x8unorm(vec4f(
+      clamp(material.translucency, vec3f(0.0), vec3f(1.0)),
+      clamp(material.translucencyWeight, 0.0, 1.0)
+    ));
+    let ext_w = pack4x8unorm(vec4f(
+      clamp(material.coatFactor, 0.0, 1.0),
+      clamp(material.coatRoughness, 0.04, 1.0),
+      clamp(canopy_atten, 0.0, 1.0),
+      sub_thick
+    ));
+    rt3 = vec4u(packed_emissive, ext_y, ext_z, ext_w);
+  }
+  return DeferredPackedMrt(rt0, rt1, rt2, rt3, has_ext);
+}
+`;
+
+/** Lightweight Split MRT RT2 normal reader for ContactAO / GI (reads ONLY 8 B/px `RT2`, never RT0/RT1/RT3). */
 export const DEFERRED_SURFACE_READ_NORMAL_WGSL = /* wgsl */ `
 ${DEFERRED_OCT_CODEC_WGSL}
 
@@ -129,12 +222,20 @@ struct DeferredNormalSample {
   valid: bool,
 }
 
-fn deferred_read_mapped_normal(gbuf: texture_2d_array<u32>, pixel: vec2i, frame_index: u32) -> DeferredNormalSample {
-  let g0 = textureLoad(gbuf, pixel, 0, 0);
-  if (!deferred_is_valid_pixel(g0.w, frame_index)) {
+fn deferred_read_mapped_normal(rt2_tex: texture_2d<u32>, pixel: vec2i, frame_index: u32) -> DeferredNormalSample {
+  let rt2 = textureLoad(rt2_tex, pixel, 0).xy;
+  if (!deferred_is_valid_pixel(rt2.y, frame_index)) {
     return DeferredNormalSample(vec3f(0.0, 0.0, 1.0), false);
   }
-  return DeferredNormalSample(deferred_oct_decode(unpack2x16snorm(g0.z)), true);
+  return DeferredNormalSample(deferred_oct_decode(unpack2x16snorm(rt2.x)), true);
+}
+
+fn deferred_read_geom_normal(rt2_tex: texture_2d<u32>, pixel: vec2i, frame_index: u32) -> DeferredNormalSample {
+  let rt2 = textureLoad(rt2_tex, pixel, 0).xy;
+  if (!deferred_is_valid_pixel(rt2.y, frame_index)) {
+    return DeferredNormalSample(vec3f(0.0, 0.0, 1.0), false);
+  }
+  return DeferredNormalSample(deferred_unpack_oct8((rt2.y >> 8u) & 0xffffu), true);
 }
 `;
 
@@ -158,12 +259,12 @@ struct DeferredLocalSurfaceUnpacked {
   canopy_atten: f32,
 }
 
-fn deferred_surface_unpack_local(pixel: vec2u, g0: vec4u) -> DeferredLocalSurfaceUnpacked {
+fn deferred_surface_unpack_local(pixel: vec2u, rt2: vec2u) -> DeferredLocalSurfaceUnpacked {
   var out: DeferredLocalSurfaceUnpacked;
-  let diff_occ = unpack4x8unorm(g0.x);
-  let f0_r = unpack4x8unorm(g0.y);
-  let mapped = deferred_oct_decode(unpack2x16snorm(g0.z));
-  let flags = g0.w;
+  let diff_occ = textureLoad(deferred_rt0, vec2i(pixel), 0);
+  let f0_r = textureLoad(deferred_rt1, vec2i(pixel), 0);
+  let mapped = deferred_oct_decode(unpack2x16snorm(rt2.x));
+  let flags = rt2.y;
   let geom = deferred_unpack_oct8((flags >> 8u) & 0xffffu);
 
   var mat: StandardMaterial;
@@ -183,8 +284,8 @@ fn deferred_surface_unpack_local(pixel: vec2u, g0: vec4u) -> DeferredLocalSurfac
   mat.coatNormal = mapped;
 
   var canopy_atten = 1.0;
-  if ((flags & ${OPAQUE_DEFERRED_LOCAL_EXT_MASK}u) != 0u) {
-    let g1 = textureLoad(deferred_gbuf, vec2i(pixel), 1, 0);
+  if ((flags & ${OPAQUE_DEFERRED_LOCAL_EXT_MASK}u) != 0u && all(pixel < textureDimensions(deferred_rt3))) {
+    let g1 = textureLoad(deferred_rt3, vec2i(pixel), 0);
     let ext_w = unpack4x8unorm(g1.w);
     if ((flags & ${OPAQUE_DEFERRED_FLAG_CANOPY}u) != 0u) {
       canopy_atten = ext_w.z;
@@ -232,12 +333,12 @@ struct DeferredSurfaceUnpacked {
   receives_shadow: bool,
 }
 
-fn deferred_surface_unpack_at(pixel: vec2u, g0: vec4u) -> DeferredSurfaceUnpacked {
+fn deferred_surface_unpack_at(pixel: vec2u, rt2: vec2u) -> DeferredSurfaceUnpacked {
   var out: DeferredSurfaceUnpacked;
-  let diff_occ = unpack4x8unorm(g0.x);
-  let f0_r = unpack4x8unorm(g0.y);
-  let mapped = deferred_oct_decode(unpack2x16snorm(g0.z));
-  let flags = g0.w;
+  let diff_occ = textureLoad(deferred_rt0, vec2i(pixel), 0);
+  let f0_r = textureLoad(deferred_rt1, vec2i(pixel), 0);
+  let mapped = deferred_oct_decode(unpack2x16snorm(rt2.x));
+  let flags = rt2.y;
   let geom = deferred_unpack_oct8((flags >> 8u) & 0xffffu);
 
   var mat: StandardMaterial;
@@ -259,8 +360,8 @@ fn deferred_surface_unpack_at(pixel: vec2u, g0: vec4u) -> DeferredSurfaceUnpacke
   var base_radiance = vec3f(0.0);
   var canopy_atten = 1.0;
 
-  if ((flags & ${OPAQUE_DEFERRED_EXT_MASK}u) != 0u) {
-    let g1 = textureLoad(deferred_gbuf, vec2i(pixel), 1, 0);
+  if ((flags & ${OPAQUE_DEFERRED_EXT_MASK}u) != 0u && all(pixel < textureDimensions(deferred_rt3))) {
+    let g1 = textureLoad(deferred_rt3, vec2i(pixel), 0);
     let ext_w = unpack4x8unorm(g1.w);
     if ((flags & ${OPAQUE_DEFERRED_FLAG_EMISSIVE}u) != 0u) {
       base_radiance = deferred_unpack_rgb9e5(g1.x);

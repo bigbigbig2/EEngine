@@ -223,7 +223,10 @@ export class GiRenderer {
     readonly nearest?: GPUTexture;
     readonly camera: GPUBuffer;
     readonly geometry: NativeSurfaceGeometry;
-    readonly visibility: GPUTexture;
+    readonly visibility?: GPUTexture;
+    readonly instanceId?: GPUTexture;
+    readonly gbufRt2?: GPUTexture;
+    readonly gbufFrameIndex?: number;
     readonly worldSdf: GiWorldSdf;
     readonly surfaceCache: GiSurfaceCache;
     readonly generation: GiSceneGeneration;
@@ -520,7 +523,10 @@ export class GiRenderer {
     readonly nearest?: GPUTexture;
     readonly camera: GPUBuffer;
     readonly geometry: NativeSurfaceGeometry;
-    readonly visibility: GPUTexture;
+    readonly visibility?: GPUTexture;
+    readonly instanceId?: GPUTexture;
+    readonly gbufRt2?: GPUTexture;
+    readonly gbufFrameIndex?: number;
   }): void {
     void resources;
     const command = frame.command;
@@ -681,6 +687,9 @@ export class GiRenderer {
             camera: resources.camera,
             geometry: resources.geometry,
             visibility: resources.visibility,
+            instanceId: resources.instanceId,
+            gbufRt2: resources.gbufRt2,
+            gbufFrameIndex: resources.gbufFrameIndex,
             worldSdf,
             surfaceCache,
             generation,
@@ -715,6 +724,9 @@ export class GiRenderer {
         camera: resources.camera,
         geometry: resources.geometry,
         visibility: resources.visibility,
+        instanceId: resources.instanceId,
+        gbufRt2: resources.gbufRt2,
+        gbufFrameIndex: resources.gbufFrameIndex,
         worldSdf: this.worldSdf,
         surfaceCache: this.surfaceCache,
         worldRadianceCache: this.worldRadianceCache,
@@ -731,7 +743,8 @@ export class GiRenderer {
     resources: {
       readonly litColor: GPUTexture;
       readonly depth: GPUTexture;
-      readonly visibility: GPUTexture;
+      readonly instanceId?: GPUTexture;
+      readonly visibility?: GPUTexture;
       readonly preExposure: GPUBuffer;
     } | null
   ): void {

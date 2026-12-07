@@ -1,10 +1,9 @@
 import type { GlobalIlluminationProfile } from "../../render/gi/GlobalIlluminationSettings.js";
-import { GPU_VISIBILITY_KEY_WGSL } from "../../gpu/GpuVisibilityKeyAbi.js";
 import { PACKED_CAMERA_TYPE } from "../packed_camera.js";
 import { LINEAR_REC2020_TO_REC709_WGSL } from "../working_color.js";
 import { GI_SCREEN_TRACE_WGSL } from "./gi_screen_trace.js";
 import { GI_SURFACE_CACHE_LOOKUP_WGSL } from "./gi_surface_cache.js";
-import { GI_VIEW_WINNER_READER_WGSL } from "./gi_view_receiver.js";
+import { GI_VIEW_GBUF_READER_WGSL } from "./gi_view_receiver.js";
 import { giWorldEnvironmentWgsl } from "./gi_world_environment.js";
 import {
   giWorldRadianceCacheMarkWgsl,
@@ -319,7 +318,7 @@ const SHARED_STRUCTS_WGSL = sharedStructsWgsl(GI_SCREEN_PROBE_OCT_SIZE);
  * near depth silhouettes or 90-degree normal creases, writing immutable geometry & metadata. */
 export function giScreenProbePlaceWgsl(): string {
   return /* wgsl */ `
-${GI_VIEW_WINNER_READER_WGSL}
+${GI_VIEW_GBUF_READER_WGSL}
 ${SHARED_STRUCTS_WGSL}
 ${giWorldRadianceCacheMarkWgsl(1, 3)}
 
@@ -339,11 +338,6 @@ fn gi_probe_dominant_axis(n: vec3f) -> u32 {
 }
 
 fn gi_probe_neighbor_coplanar(px: vec2u, center: GiViewReceiver, cN: vec3f) -> bool {
-  let nKey = textureLoad(gi_view_keys, vec2i(px), 0).xy;
-  if all(nKey == center.key) {
-    let d = textureLoad(gi_view_depth, vec2i(px), 0);
-    return d > 0.0 && d <= 1.0;
-  }
   let r = gi_view_read_winner(px);
   if !(r.positionDepth.w > 0.0) {
     return false;
@@ -1139,14 +1133,13 @@ fn gi_screen_probe_screen_resolve(@builtin(global_invocation_id) id: vec3u) {
 `;
 }
 
-/** Post-NativeSurface capture: one triangle per footprint, with a coverage mask and reverse-depth plane. */
+/** Post-NativeSurface capture: downsamples lit HDR radiance with instance+depth continuity (zero VisBuffer dependency). */
 export function giScreenProbeCaptureLitWgsl(): string {
   return /* wgsl */ `
-${GPU_VISIBILITY_KEY_WGSL}
 ${LINEAR_REC2020_TO_REC709_WGSL}
 ${GI_LIT_HISTORY_WGSL}
 
-@group(0) @binding(0) var gi_cap_visibility: texture_2d<u32>;
+@group(0) @binding(0) var gi_cap_instance_id: texture_2d<u32>;
 @group(0) @binding(1) var gi_cap_hdr: texture_2d<f32>;
 @group(0) @binding(2) var gi_cap_depth: texture_depth_2d;
 @group(0) @binding(3) var<storage, read> gi_cap_pre_exposure: array<f32>;
@@ -1162,9 +1155,9 @@ fn gi_screen_probe_capture_lit(@builtin(global_invocation_id) id: vec3u) {
   let first = gi_lit_footprint_start(id.xy, inDims, outDims);
   let end = gi_lit_footprint_start(id.xy + 1u, inDims, outDims);
   let anchor = vec2i((first + end) / 2u);
-  let anchorKey = textureLoad(gi_cap_visibility, anchor, 0).xy;
+  let anchorId = textureLoad(gi_cap_instance_id, anchor, 0).x;
   let anchorZ = textureLoad(gi_cap_depth, anchor, 0);
-  if !eengine_visibility_key_is_valid(anchorKey) || !(anchorZ > 0.0 && anchorZ <= 1.0) {
+  if anchorId == 0xffffffffu || !(anchorZ > 0.0 && anchorZ <= 1.0) {
     textureStore(gi_cap_out, id.xy, vec4u(0u));
     return;
   }
@@ -1183,19 +1176,18 @@ fn gi_screen_probe_capture_lit(@builtin(global_invocation_id) id: vec3u) {
   for (var row = first.y; row < end.y; row++) {
     for (var column = first.x; column < end.x; column++) {
       let pixel = vec2i(i32(column), i32(row));
-      let visKey = textureLoad(gi_cap_visibility, pixel, 0).xy;
-      if !eengine_visibility_key_is_valid(visKey) {
+      let instId = textureLoad(gi_cap_instance_id, pixel, 0).x;
+      if instId == 0xffffffffu {
         continue;
       }
       let reverseZ = textureLoad(gi_cap_depth, pixel, 0);
       if !(reverseZ > 0.0 && reverseZ <= 1.0) {
         continue;
       }
-      // Accept micro-triangles on the same continuous surface plane (<= 2.5% reverse-Z delta)
-      // in addition to exact anchorKey matches so high-density VG meshes maintain full 4x4 coverage
-      // without mixing foreground silhouettes and background walls.
-      let sameTri = all(visKey == anchorKey);
-      if !sameTri && abs(reverseZ - anchorZ) > anchorZ * 0.025 {
+      // Accept same-instance surfaces within 2.5% reverse-Z so high-density VG micro-triangles
+      // and HW MRT large-tris maintain full 4x4 coverage without bleeding across distinct instances
+      // or depth silhouettes.
+      if instId != anchorId || abs(reverseZ - anchorZ) > anchorZ * 0.025 {
         continue;
       }
       var rgb = max(eengine_linear_rec2020_to_rec709(textureLoad(gi_cap_hdr, pixel, 0).rgb * invPreExp), vec3f(0.0));
@@ -2372,7 +2364,7 @@ fn gi_brick_sh_resolve(@builtin(global_invocation_id) id: vec3u) {
 
 export function giPixelTemporalResolveWgsl(): string {
   return /* wgsl */ `
-${GI_VIEW_WINNER_READER_WGSL}
+${GI_VIEW_GBUF_READER_WGSL}
 ${GI_SURFACE_CACHE_LOOKUP_WGSL}
 ${SHARED_STRUCTS_WGSL}
 
@@ -2439,11 +2431,17 @@ fn gi_pixel_temporal_resolve(@builtin(global_invocation_id) id: vec3u) {
     let p1 = min(basePx + vec2u(q1, q0), ext - vec2u(1u));
     let p2 = min(basePx + vec2u(q0, q1), ext - vec2u(1u));
     let p3 = min(basePx + vec2u(q1, q1), ext - vec2u(1u));
-    let k0 = textureLoad(gi_view_keys, vec2i(p0), 0).xy;
-    let k1 = textureLoad(gi_view_keys, vec2i(p1), 0).xy;
-    let k2 = textureLoad(gi_view_keys, vec2i(p2), 0).xy;
-    let k3 = textureLoad(gi_view_keys, vec2i(p3), 0).xy;
-    if all(k0 == k1) && all(k0 == k2) && all(k0 == k3) {
+    let k0 = gi_view_fast_key(p0);
+    let k1 = gi_view_fast_key(p1);
+    let k2 = gi_view_fast_key(p2);
+    let k3 = gi_view_fast_key(p3);
+    let d0 = textureLoad(gi_view_depth, vec2i(p0), 0);
+    let d1 = textureLoad(gi_view_depth, vec2i(p1), 0);
+    let d2 = textureLoad(gi_view_depth, vec2i(p2), 0);
+    let d3 = textureLoad(gi_view_depth, vec2i(p3), 0);
+    let sameKey = k0.x != 0xffffffffu && k0.y != 0xffffffffu && all(k0 == k1) && all(k0 == k2) && all(k0 == k3);
+    let sameDepth = d0 > 0.0 && abs(d1 - d0) <= d0 * 0.02 && abs(d2 - d0) <= d0 * 0.02 && abs(d3 - d0) <= d0 * 0.02;
+    if (sameKey && sameDepth) {
       receiver = gi_view_read_winner(p0);
     } else {
       let pArr = array<vec2u, 4>(p0, p1, p2, p3);

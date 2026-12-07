@@ -19,6 +19,7 @@ import {
   type VsmSwRasterPlan
 } from "../../gpu/GpuVsmGeometryAbi.js";
 import { vsmSourcePrepareWgsl, vsmTriangleStreamWgsl } from "../../shaders/vsm/vsm_geometry.js";
+import { activeGeometryBankCount } from "../../gpu/GeometryProductBytePool.js";
 import { VSM_ATLAS_SW_FLUSH_WGSL } from "../../shaders/vsm/vsm_atlas_raster.js";
 import {
   vsmCoverageAttributes,
@@ -46,7 +47,8 @@ export function vsmGeometryProfile(
   publication: GpuNativeMaterialPublication,
   clipDistances: boolean,
   pageWords: number,
-  mode: VsmGeometryRasterMode = "unified"
+  mode: VsmGeometryRasterMode = "unified",
+  bankCount = 4
 ) {
   const coverageFlags = publication.rasterClasses.map((route) =>
     vsmCoverageAttributes(route.program, route.hashed)
@@ -57,11 +59,13 @@ export function vsmGeometryProfile(
   );
   const attributes = vsmAttributeLayout(coverageFlags.reduce((all, mask) => all | mask, 0));
   const streamWind = mode !== "unified";
+  const sourceBankBindings = Array.from({ length: bankCount }, (_, i) => 9 + i);
+  const streamBankBindings = Array.from({ length: bankCount }, (_, i) => 11 + i);
   const sourceLayouts = [
     {
       entries: [
         uniform(0, 64),
-        ...[1, 2, 3, 9, 10, 11, 12].map((binding) => storage(binding, "read-only-storage")),
+        ...[1, 2, 3, ...sourceBankBindings].map((binding) => storage(binding, "read-only-storage")),
         storage(13, "storage"),
         storage(14, "read-only-storage"),
         storage(15, "storage"),
@@ -82,7 +86,7 @@ export function vsmGeometryProfile(
       entries: [
         uniform(0, 64),
         uniform(1, VSM_PROJECTION_CONSTANT_BYTES),
-        ...[2, 4, 9, 10, 11, 12, 13, 14].map((binding) => storage(binding, "read-only-storage")),
+        ...[2, 4, 9, 10, ...streamBankBindings].map((binding) => storage(binding, "read-only-storage")),
         ...[3, 5, 6, 7, 8].map((binding) => storage(binding, "storage"))
       ]
     },
@@ -90,11 +94,15 @@ export function vsmGeometryProfile(
   ];
   const swStorageEntry = storage(5, "storage");
   const emitGroup1Entries = streamWind
-    ? [...foliageWindConsumerLayoutEntries(2, 3, 4, GPUShaderStage.COMPUTE), swStorageEntry]
+    ? [
+        ...foliageWindConsumerLayoutEntries(2, 3, 4, GPUShaderStage.COMPUTE),
+        swStorageEntry,
+        storage(6, "read-only-storage")
+      ]
     : [swStorageEntry];
   const clearSwGroup1Entries = [swStorageEntry];
-  const sourceCode = vsmSourcePrepareWgsl(attributes, pageWords);
-  const streamCode = vsmTriangleStreamWgsl(attributes.vectors, pageWords, clipDistances, streamWind);
+  const sourceCode = vsmSourcePrepareWgsl(attributes, pageWords, bankCount);
+  const streamCode = vsmTriangleStreamWgsl(attributes.vectors, pageWords, clipDistances, streamWind, bankCount);
   const compute = (entryPoint: string): CachedComputePipelineDescriptor => ({
     label: `VSM geometry/${entryPoint}${streamWind ? "/wind" : ""}`,
     layout: {
@@ -155,7 +163,8 @@ export function vsmGeometryProfile(
         pageWords,
         clipDistances,
         route.hashed,
-        windEnabled
+        windEnabled,
+        bankCount
       );
       return (["back", "none"] as const).map(
         (cullMode): CachedRenderPipelineDescriptor => ({
@@ -189,12 +198,13 @@ export async function prepareVsmGeometryProfile(
   pageCapacity = 64,
   includeWindModes = false,
   residentSlots = pageCapacity,
-  activeMode?: VsmGeometryRasterMode
+  activeMode?: VsmGeometryRasterMode,
+  bankCount = activeGeometryBankCount(graphics.device)
 ): Promise<void> {
   const clipDistances = graphics.device.features.has("clip-distances");
   const jobs: Promise<unknown>[] = [];
   const enqueue = (mode: VsmGeometryRasterMode, cap: number) => {
-    const profile = vsmGeometryProfile(publication, clipDistances, Math.ceil(cap / 32), mode);
+    const profile = vsmGeometryProfile(publication, clipDistances, Math.ceil(cap / 32), mode, bankCount);
     jobs.push(
       ...[
         "prepare_source",
@@ -289,7 +299,8 @@ export class VsmGeometryRaster {
       input.publication,
       device.features.has("clip-distances"),
       Math.ceil(input.pageCapacity / 32),
-      mode
+      mode,
+      input.geometry.banks.length
     );
     const baseBins = input.publication.rasterClasses.length * 2;
     const bins = mode === "separated" ? baseBins * 2 : baseBins;
@@ -521,7 +532,8 @@ export class VsmGeometryRaster {
               { binding: 2, resource: { buffer: windBindings.uniformBuffer } },
               { binding: 3, resource: windBindings.textureView },
               { binding: 4, resource: windBindings.sampler },
-              { binding: 5, resource: { buffer: this.swDepth } }
+              { binding: 5, resource: { buffer: this.swDepth } },
+              { binding: 6, resource: { buffer: input.geometry.sourceInstances! } }
             ]
           : [{ binding: 5, resource: { buffer: this.swDepth } }]
       );
@@ -617,6 +629,9 @@ export class VsmGeometryRaster {
             { binding: 14, resource: wind.textureView },
             { binding: 15, resource: wind.sampler }
           );
+        }
+        if (binWind || route.hashed) {
+          group0Entries.push({ binding: 16, resource: { buffer: input.geometry.sourceInstances! } });
         }
         const group0 = makeGroup(pipeline.getBindGroupLayout(0), group0Entries);
         const frameInputs = route.program

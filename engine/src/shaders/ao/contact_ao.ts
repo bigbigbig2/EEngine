@@ -65,7 +65,7 @@ struct ContactAoUniforms {
 @group(0) @binding(0) var<uniform> params: ContactAoUniforms;
 @group(0) @binding(1) var raw_depth: texture_depth_2d;
 @group(0) @binding(2) var depth_pyramid: texture_2d<f32>;
-@group(0) @binding(3) var deferred_gbuf: texture_2d_array<u32>;
+@group(0) @binding(3) var deferred_rt2: texture_2d<u32>;
 @group(0) @binding(4) var hilbert_lut: texture_2d<u32>;
 @group(0) @binding(5) var out_ao: texture_storage_2d<${format}, write>;
 
@@ -238,7 +238,7 @@ fn main(
     // fall back to Intel XeGTAO edge-preserving 4-tap depth normal on non-deferred pixels.
     var got_gbuf_normal = false;
     if (params.extra.w != 0u) {
-      let gbuf_sample = deferred_read_mapped_normal(deferred_gbuf, at, params.extra.z);
+      let gbuf_sample = deferred_read_mapped_normal(deferred_rt2, at, params.extra.z);
       if (gbuf_sample.valid) {
         normal = contact_ao_world_to_xe_normal(gbuf_sample.mapped_normal);
         got_gbuf_normal = true;
@@ -433,7 +433,7 @@ fn main(
   }
   textureStore(out_ao, raw_coord, ${
     directional
-      ? "vec4u(xe_encode_directional(final_vis, final_bent))"
+      ? "vec4u(xe_encode_directional(final_vis, final_bent), bitcast<u32>(selected_depth), 0u, 0u)"
       : "vec4f(final_vis, selected_depth, 0.0, 1.0)"
   });
 `
@@ -450,7 +450,7 @@ fn main(
   }
   textureStore(out_ao, raw_coord, ${
     directional
-      ? "vec4u(xe_encode_directional(final_vis, bent_raw))"
+      ? "vec4u(xe_encode_directional(final_vis, bent_raw), bitcast<u32>(selected_depth), 0u, 0u)"
       : "vec4f(final_vis, selected_depth, 0.0, 1.0)"
   });
 `

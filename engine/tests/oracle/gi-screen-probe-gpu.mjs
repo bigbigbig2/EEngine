@@ -149,7 +149,7 @@ async function checkLitHistoryFootprint(device) {
     return output;
   };
   const textureInput = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST;
-  const visibility = texture("rg32uint", extent, textureInput);
+  const instanceId = texture("r32uint", extent, textureInput);
   const hdr = texture("rgba16float", extent, textureInput);
   const depth = texture("depth32float", extent, GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT);
   const history = texture("rgba32uint", [2, 2], GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC);
@@ -157,14 +157,14 @@ async function checkLitHistoryFootprint(device) {
   const exposure = device.createBuffer({ label: "GI lit history fixture exposure", size: 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
   resources.push(exposure);
   try {
-    const keys = new Uint32Array(extent[0] * extent[1] * 2);
+    const ids = new Uint32Array(extent[0] * extent[1]);
     const radiance = new Uint16Array(extent[0] * extent[1] * 4);
     for (let pixel = 0; pixel < extent[0] * extent[1]; pixel++) {
       const shaded = pixel % extent[0] >= 5;
-      keys.set([0, shaded ? 1 : 0x01000001], pixel * 2);
+      ids[pixel] = shaded ? 1 : 2;
       radiance.fill(encodeFloat16(shaded ? 0.25 : 8), pixel * 4, pixel * 4 + 4);
     }
-    device.queue.writeTexture({ texture: visibility }, keys, { bytesPerRow: extent[0] * 8 }, extent);
+    device.queue.writeTexture({ texture: instanceId }, ids, { bytesPerRow: extent[0] * 4 }, extent);
     device.queue.writeTexture({ texture: hdr }, radiance, { bytesPerRow: extent[0] * 8 }, extent);
     device.queue.writeBuffer(exposure, 0, new Float32Array([1]));
     const depthShader = device.createShaderModule({ label: "GI lit history fixture depth", code: `
@@ -210,7 +210,7 @@ async function checkLitHistoryFootprint(device) {
       pass.dispatchWorkgroups(1);
       pass.end();
     };
-    run("gi_screen_probe_capture_lit", [[0, visibility.createView()], [1, hdr.createView()], [2, depth.createView()],
+    run("gi_screen_probe_capture_lit", [[0, instanceId.createView()], [1, hdr.createView()], [2, depth.createView()],
       [3, { buffer: exposure }], [4, history.createView()]]);
     run("fixture_resolve", [[5, history.createView()], [6, verdict.createView()]]);
     device.queue.submit([commands.finish()]);
@@ -546,15 +546,14 @@ export async function runGiScreenProbeGpu() {
     giState = renderer.globalIlluminationEvidence(scene);
     assert.ok(giState !== null && giState.worldReady && giState.screens >= 1 && giState.screenBytes > 0);
 
-    // Capture NativeSurface/HDR via test-side surface.encode tap.
+    // Capture NativeSurface/HDR via test-side surface.encode / encodeDeferredResolve tap.
     const viewState = [...renderer.viewStates.values()][0];
     const surface = viewState.surface;
     const origEncode = surface.encode.bind(surface);
+    const origResolve = surface.encodeDeferredResolve.bind(surface);
     const bytesPerRow = Math.ceil((WIDTH * 8) / 256) * 256;
     let capturePending = null;
-    surface.encode = (encoder) => {
-      const state = surface.preparedState;
-      origEncode(encoder);
+    const captureAfter = (encoder, state) => {
       if (capturePending !== null && state?.hdr) {
         const hdrStaging = device.createBuffer({
           size: bytesPerRow * HEIGHT,
@@ -569,6 +568,16 @@ export async function runGiScreenProbeGpu() {
         capturePending({ hdrStaging, expStaging });
         capturePending = null;
       }
+    };
+    surface.encode = (encoder) => {
+      const state = surface.preparedState;
+      origEncode(encoder);
+      captureAfter(encoder, state);
+    };
+    surface.encodeDeferredResolve = (encoder, resolve) => {
+      const state = surface.preparedState;
+      origResolve(encoder, resolve);
+      captureAfter(encoder, state);
     };
 
     const captureHdrLinear = async () => {

@@ -387,6 +387,8 @@ export class VsmAtlasRasterPass {
           native.input.publication !== scene.publication ||
           native.input.geometry.residentClusters !== geometry.residentClusters ||
           native.input.geometry.instances !== geometry.instances ||
+          native.input.geometry.sourceInstances !== geometry.sourceInstances ||
+          native.input.geometry.banks.length !== geometry.banks.length ||
           native.input.geometry.banks.some((bank, index) => bank !== geometry.banks[index]) ||
           native.input.allocation !== resolved.get(data.allocation) ||
           native.input.pageCapacity !== pageCapacity ||

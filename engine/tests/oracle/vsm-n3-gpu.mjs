@@ -1,11 +1,10 @@
 import assert from "node:assert/strict";
-import { NativeExecutionBins, executionLayouts } from "../../.test-dist/render/surface/NativeExecutionBins.js";
+import { NativeExecutionBins } from "../../.test-dist/render/surface/NativeExecutionBins.js";
 import { VsmReceiverDemandPass } from "../../.test-dist/render/vsm/VsmReceiverDemandPass.js";
 import { VsmResources } from "../../.test-dist/render/vsm/VsmResources.js";
 import { negotiateVsmCapabilities } from "../../.test-dist/render/vsm/VsmCapabilities.js";
 import { VSM_DEFAULT_SETTINGS } from "../../.test-dist/render/vsm/VsmSettings.js";
 import { FrameGraph, FrameGraphContext } from "../../.test-dist/framegraph/FrameGraph.js";
-import { vsmExecutionTilesWgsl } from "../../.test-dist/shaders/vsm/vsm_execution_tiles.js";
 import { GPU_FRAME_INSTANCE_STRIDE, GPU_FRAME_INSTANCE_OFFSETS } from "../../.test-dist/gpu/GpuFrameInstanceAbi.js";
 import { GPU_INSTANCE_RECORD_STRIDE } from "../../.test-dist/gpu/GpuInstanceAbi.js";
 import { VIEW_GEOMETRY_CONTROL_BYTES } from "../../.test-dist/gpu/ViewGeometryAbi.js";
@@ -131,13 +130,20 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     const completion = buffer(work);
     const source = new Uint32Array(slots * GPU_INSTANCE_RECORD_STRIDE / 4);
     const instances = new Uint32Array(slots * GPU_FRAME_INSTANCE_STRIDE / 4);
+    const instancesF32 = new Float32Array(instances.buffer);
     for (let slot = 0; slot < slots; slot++) {
       const sourceWord = slot * GPU_INSTANCE_RECORD_STRIDE / 4;
+      const flags = slot === 4 ? 1 : slot === 5 ? 69 | (4 << 8) : 5 | (4 << 8);
       source[sourceWord + 1] = slot;
-      source[sourceWord + 2] = slot === 4 ? 1 : slot === 5 ? 69 | (4 << 8) : 5 | (4 << 8);
+      source[sourceWord + 2] = flags;
       const frameWord = slot * GPU_FRAME_INSTANCE_STRIDE / 4;
-      instances.set(source.subarray(sourceWord, sourceWord + GPU_INSTANCE_RECORD_STRIDE / 4), frameWord);
+      instancesF32[frameWord + 0] = 1;
+      instancesF32[frameWord + 5] = 1;
+      instancesF32[frameWord + 10] = 1;
+      instances[frameWord + GPU_FRAME_INSTANCE_OFFSETS.materialAndBin / 4] = slot;
+      instances[frameWord + GPU_FRAME_INSTANCE_OFFSETS.flags / 4] = flags;
       instances[frameWord + GPU_FRAME_INSTANCE_OFFSETS.generation / 4] = generation;
+      instancesF32[frameWord + GPU_FRAME_INSTANCE_OFFSETS.conservativeScale / 4] = 1;
     }
     const sourceBuffer = buffer(source), frameBuffer = buffer(instances);
     const camera = new Float32Array(156);
@@ -146,13 +152,17 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     const depthRange = buffer(new Float32Array([-10, 10, 0.05, 1, -10, -10, 10, 10, -10, 10, 0, 1]));
     const depth = texture({ size: [width, height], format: "depth32float", usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
     const keys = texture({ size: [width, height], format: "rg32uint", usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING });
+    const instanceIdTex = texture({ size: [width, height], format: "r32uint", usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING });
     const keyWords = new Uint32Array(width * height * 2).fill(0xffffffff);
+    const idWords = new Uint32Array(width * height);
     for (let pixel = 0; pixel < width * height; pixel++) {
       if (pixel % 11 === 0) continue;
       keyWords[pixel * 2] = pixel % slots;
       keyWords[pixel * 2 + 1] = 1 | ((pixel % 128) << 24);
+      idWords[pixel] = (pixel % slots) + 1;
     }
     device.queue.writeTexture({ texture: keys }, keyWords, { bytesPerRow: width * 8 }, [width, height]);
+    device.queue.writeTexture({ texture: instanceIdTex }, idWords, { bytesPerRow: width * 4 }, [width, height]);
     const encoder = device.createCommandEncoder();
     encoder.beginRenderPass({ colorAttachments: [], depthStencilAttachment: {
       view: depth.createView(), depthLoadOp: "clear", depthStoreOp: "store", depthClearValue: 0.5
@@ -181,10 +191,6 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     const resources = [0, 1].map(() => VsmResources.create(device, negotiateVsmCapabilities(device, { clipLevels: 10 })));
     owners.push(...receivers, ...resources);
     await Promise.all(receivers.map((owner) => owner.preparePipelines({ transparent: false, media: false })));
-    const fusedLayout = device.createBindGroupLayout(executionLayouts(device, true).classifyDescriptor);
-    const receiverLayout = receivers[1].layout;
-    const fused = await device.createComputePipelineAsync({ layout: device.createPipelineLayout({ bindGroupLayouts: [receiverLayout, fusedLayout] }),
-      compute: { module: device.createShaderModule({ code: vsmExecutionTilesWgsl() }), entryPoint: "classify" } });
     const clips = Array.from({ length: 10 }, (_, level) => { const extent = 32 * 2 ** level; return [-extent / 2, -extent / 2, extent, extent / 4096]; });
     for (const filterMode of ["stable-pcf", "soft-pcss"]) {
       for (const malformed of [false, true]) {
@@ -196,18 +202,15 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
           const imported = (name, value) => graph.import_resource(name, { kind: "imported" }, value);
           receivers[index].addToGraph(graph, {
             width, height, camera: imported("camera", cameraBuffer), instances: imported("instances", sourceBuffer),
-            meshletWork: imported("completion", completion), depthRange: imported("depth range", depthRange),
-            depth: imported("depth", depth), visibilityKey: imported("key", keys), resources: resources[index], generation,
+            frameInstances: imported("frameInstances", frameBuffer), depthRange: imported("depth range", depthRange),
+            depth: imported("depth", depth), instanceId: imported("instanceId", instanceIdTex), resources: resources[index], generation,
             frame: { lightView: identity, clipOriginExtent: clips, cameraPosition: [0, 0, 0], generation,
               projectionEpoch: generation, namespace: resources[index].namespace, settings: { ...VSM_DEFAULT_SETTINGS, filterMode } },
-            boundedFilterFootprintRadiusTexels: 16,
-            ...(index === 1 ? { executionTiles: { dependencies: [], outputs: [], prepare() {}, owner: {
-              bins: bins[index], encode(encoder, fusion) { bins[index].encode(encoder, bindings[index], fusion ? { ...fusion, pipeline: fused } : undefined); }
-            } } } : {})
+            boundedFilterFootprintRadiusTexels: 16
           });
           const compiled = graph.compile();
           const encoder = device.createCommandEncoder();
-          if (index === 0) bins[index].encode(encoder, bindings[index]);
+          bins[index].encode(encoder, bindings[index]);
           compiled.execute(new FrameGraphContext({ device, encoder: commandFor(encoder) }), undefined);
           device.queue.submit([encoder.finish()]);
           await device.queue.onSubmittedWorkDone();
@@ -237,8 +240,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         viewPhase: [phase],
         accumulate,
         width, height, camera: imported("camera", cameraBuffer), instances: imported("instances", sourceBuffer),
-        meshletWork: imported("completion", completion), depthRange: imported("range", depthRange),
-        depth: imported("depth", depth), visibilityKey: imported("key", keys), resources: resources[index], generation,
+        frameInstances: imported("frameInstances", frameBuffer), depthRange: imported("range", depthRange),
+        depth: imported("depth", depth), instanceId: imported("instanceId", instanceIdTex), resources: resources[index], generation,
         frame: { lightView: identity, clipOriginExtent: clips, cameraPosition: [0, 0, 0], generation,
           projectionEpoch: generation, namespace: resources[index].namespace, settings: { ...VSM_DEFAULT_SETTINGS, filterMode } }
       });

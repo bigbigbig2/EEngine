@@ -2,17 +2,36 @@ import {
   reserveGeometryProductGpuBytes,
   geometryProductGpuBudgetEvidence
 } from "./GeometryProductGpuBudget.js";
-import type { GeometryProductResidencyProfilePlanV1 } from "./GeometryProductResidencyProfile.js";
+import {
+  defaultGeometryBankCount,
+  type GeometryProductResidencyProfilePlanV1
+} from "./GeometryProductResidencyProfile.js";
 import { OffsetAllocator, type OffsetAllocation } from "./OffsetAllocator.js";
 import type { GPUCommandContext } from "../framegraph/GPUCommandContext.js";
 import { Signal } from "../core/Signal.js";
 import { ResidentClusterHeap, type ResidentClusterAllocation } from "./ResidentClusterHeap.js";
 import type { ResidentClusterPage } from "../assets/geometry-product/ResidentClusterPage.js";
 
-const BANK_COUNT = 4;
 const UNIT_BYTES = 16;
 const pools = new WeakMap<GPUDevice, GeometryProductBytePool>();
+const configuredBankCounts = new WeakMap<GPUDevice, number>();
 const capacityRequests = new WeakMap<GPUDevice, Signal<void>>();
+
+/** Registers the device's configured residency bank count before pool creation. */
+export function registerGeometryBankCount(device: GPUDevice, bankCount: number): void {
+  if (Number.isSafeInteger(bankCount) && bankCount >= 1 && bankCount <= 4) {
+    configuredBankCounts.set(device, bankCount);
+  }
+}
+
+/** Live byte-pool bank count on `device` (or configured / device default before pool creation). */
+export function activeGeometryBankCount(device: GPUDevice): number {
+  return (
+    pools.get(device)?.bankCount ??
+    configuredBankCounts.get(device) ??
+    defaultGeometryBankCount(device.limits)
+  );
+}
 
 export interface GeometryPageLease {
   readonly bankIndex: number;
@@ -55,6 +74,7 @@ type BindingListener = (command: GPUCommandContext, bankBytes: number) => void;
 /** Device-owned, exact-length page storage. Live offsets never move.
  * Growth is encoded once before all ordinary-frame consumers, then committed. */
 export class GeometryProductBytePool {
+  readonly bankCount: number;
   readonly residentClusters: ResidentClusterHeap;
   readonly #clusterAllocations = new Map<GeometryPageLease, ResidentClusterAllocation>();
   readonly #allocators: OffsetAllocator[];
@@ -81,14 +101,14 @@ export class GeometryProductBytePool {
     readonly device: GPUDevice,
     readonly profile: GeometryProductResidencyProfilePlanV1
   ) {
+    this.bankCount = Math.max(1, Math.min(4, profile.bankCount | 0));
     const nodes = profile.maxPageLeases * 2 + 1;
-    // Four banks, each conservatively able to hold every admitted lease.
-    const cpuBytes = BANK_COUNT * (32 + 1024 + nodes * 37);
+    const cpuBytes = this.bankCount * (32 + 1024 + nodes * 37);
     if (cpuBytes > 80 * 1024 * 1024) {
       throw new RangeError("Geometry allocator CPU metadata exceeds its 80MiB budget");
     }
     this.#allocators = Array.from(
-      { length: BANK_COUNT },
+      { length: this.bankCount },
       () => new OffsetAllocator(profile.initialBankBytes / UNIT_BYTES, nodes)
     );
     this.#active = this.#createBanks(profile.initialBankBytes);
@@ -195,8 +215,8 @@ export class GeometryProductBytePool {
       return undefined;
     }
     let nodesExhausted = false;
-    for (let attempt = 0; attempt < BANK_COUNT; attempt++) {
-      const bankIndex = (this.#cursor + attempt) % BANK_COUNT;
+    for (let attempt = 0; attempt < this.bankCount; attempt++) {
+      const bankIndex = (this.#cursor + attempt) % this.bankCount;
       const allocator = this.#allocators[bankIndex]!;
       nodesExhausted ||= allocator.availableNodes < 2;
       const allocation = allocator.allocate(bytes / UNIT_BYTES);
@@ -210,7 +230,7 @@ export class GeometryProductBytePool {
         allocation
       });
       this.#leases.add(lease);
-      this.#cursor = (bankIndex + 1) % BANK_COUNT;
+      this.#cursor = (bankIndex + 1) % this.bankCount;
       this.#lastFailure = "none";
       return lease;
     }
@@ -293,7 +313,10 @@ export class GeometryProductBytePool {
         bytes += count;
         largest = Math.max(largest, count);
       }
-      const target = Math.min(this.profile.bankBytes, Math.max(largest, Math.ceil((bytes * 1.25) / 64) * 16));
+      const target = Math.min(
+        this.profile.bankBytes,
+        Math.max(largest, Math.ceil((bytes * 1.25) / (16 * this.bankCount)) * 16)
+      );
       if (target > this.#active.bankBytes) {
         const next = this.#createBanks(target);
         for (const allocator of this.#allocators) {
@@ -333,7 +356,7 @@ export class GeometryProductBytePool {
 
   requestGrowth(bankBytes: number): void {
     let bank = -1;
-    for (let index = 0; index < BANK_COUNT; index++) {
+    for (let index = 0; index < this.bankCount; index++) {
       if (
         this.#active.resources[index]!.bytes < this.profile.bankBytes &&
         (bank < 0 || this.#active.resources[index]!.bytes < this.#active.resources[bank]!.bytes)
@@ -392,8 +415,12 @@ export class GeometryProductBytePool {
     }
     if (this.#requestedBank >= 0) {
       const bytes = this.#requestedBytes;
+      const bank = this.#requestedBank;
+      const replacingBytes = this.#active.resources[bank]!.bytes;
+      const transientBudgetCap =
+        this.bankCount === 1 ? this.profile.capacityBytes + replacingBytes : this.profile.capacityBytes;
       const ledger = geometryProductGpuBudgetEvidence(this.device);
-      if (ledger.allocatedBytes + bytes > this.profile.capacityBytes) {
+      if (ledger.allocatedBytes + bytes > transientBudgetCap) {
         this.#lastFailure = "growth-budget";
         // Retiring generations may release credit later. A permanent peak failure is explicit.
         if (this.#retired.size === 0) {
@@ -403,9 +430,8 @@ export class GeometryProductBytePool {
           this.#settleWaiters(new RangeError("Geometry growth peak exceeds the configured GPU budget"));
         }
       } else {
-        const bank = this.#requestedBank;
         const resources = [...this.#active.resources];
-        resources[bank] = this.#createBank(bytes, bank);
+        resources[bank] = this.#createBank(bytes, bank, transientBudgetCap);
         const generation = this.#generation(resources);
         const candidate = { ...generation, command, epoch: ++this.#serial };
         const previous = this.#active;
@@ -526,7 +552,7 @@ export class GeometryProductBytePool {
   #createBanks(bankBytes: number): BankGeneration {
     const resources: BankResource[] = [];
     try {
-      for (let index = 0; index < BANK_COUNT; index++) resources.push(this.#createBank(bankBytes, index));
+      for (let index = 0; index < this.bankCount; index++) resources.push(this.#createBank(bankBytes, index));
       return this.#generation(resources);
     } catch (error) {
       for (const resource of resources) {
@@ -537,8 +563,8 @@ export class GeometryProductBytePool {
     }
   }
 
-  #createBank(bytes: number, index: number): BankResource {
-    const releaseBudget = reserveGeometryProductGpuBytes(this.device, bytes, this.profile.capacityBytes);
+  #createBank(bytes: number, index: number, budgetLimit = this.profile.capacityBytes): BankResource {
+    const releaseBudget = reserveGeometryProductGpuBytes(this.device, bytes, budgetLimit);
     try {
       return {
         buffer: this.device.createBuffer({
@@ -596,7 +622,7 @@ export class GeometryProductBytePool {
 }
 
 function alignedPayload(bytes: number): number {
-  if (!Number.isSafeInteger(bytes) || bytes <= 0 || bytes > 256 * 1024 || bytes % 4 !== 0) {
+  if (!Number.isSafeInteger(bytes) || bytes <= 0 || bytes > 1024 * 1024 || bytes % 4 !== 0) {
     throw new RangeError("Geometry payload prefix is invalid");
   }
   return Math.ceil(bytes / UNIT_BYTES) * UNIT_BYTES;

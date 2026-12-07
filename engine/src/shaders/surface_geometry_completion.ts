@@ -2,13 +2,13 @@ import { GPU_INSTANCE_RECORD_WGSL } from "../gpu/GpuInstanceAbi.js";
 import { GPU_FRAME_INSTANCE_WGSL } from "../gpu/GpuFrameInstanceAbi.js";
 import { GPU_VISIBILITY_KEY_WGSL } from "../gpu/GpuVisibilityKeyAbi.js";
 import { WINNER_INTERPOLATION_WGSL } from "./winner_interpolation.js";
-import { RESIDENT_SURFACE_READER_WGSL } from "./resident_surface_reader.js";
+import { residentSurfaceReaderWgsl } from "./resident_surface_reader.js";
 
 /** Geometry owns reconstruction. The frame cache contains clips and triangle
  * addressing only; shading attributes come from immutable resident geometry,
  * after a winner has been resolved. Named corners avoid private dynamic arrays.
  * geometry_needs is a compile-time consumer dependency mask. */
-export function surfaceGeometryCompletionWgsl(needs?: number, narrow = false): string {
+export function surfaceGeometryCompletionWgsl(needs?: number, narrow = false, bankCount = 4): string {
   const staged = false;
   const required = (mask: number) => needs === undefined || (needs & mask) !== 0;
   const attributes = (corner: number): string => /* wgsl */ `
@@ -25,7 +25,7 @@ export function surfaceGeometryCompletionWgsl(needs?: number, narrow = false): s
         ? `if (geometry_needs & ((1u << 6u) | (1u << 12u))) != 0u {
       let tangent = surface_source_vertex_tangent(vertex_${corner});
       result.tangent.p${corner} = vec4f((transform * vec4f(tangent.xyz, 0.0)).xyz,
-        tangent.w * sign(instance.normal_x.w));
+        tangent.w * hot_instance_det_sign(instance.flags));
     }`
         : ""
     }
@@ -49,8 +49,9 @@ export function surfaceGeometryCompletionWgsl(needs?: number, narrow = false): s
   let vertex_${corner} = triangle[${corner}u];
   if vertex_${corner} >= count.x { return result; }
   let position_${corner} = surface_source_vertex_position(vertex_${corner});
-  if world_needed { result.position.p${corner} = transform * vec4f(position_${corner}, 1.0); }
-  let clip_${corner} = instance.object_to_clip * vec4f(position_${corner}, 1.0);
+  let world_${corner} = vec4f(hot_instance_world_position(instance, position_${corner}), 1.0);
+  if world_needed { result.position.p${corner} = world_${corner}; }
+  let clip_${corner} = settings.view_projection * world_${corner};
   { ${attributes(corner)} }
 `
     )
@@ -60,7 +61,7 @@ ${GPU_INSTANCE_RECORD_WGSL}
 ${GPU_FRAME_INSTANCE_WGSL}
 ${GPU_VISIBILITY_KEY_WGSL}
 ${WINNER_INTERPOLATION_WGSL}
-${RESIDENT_SURFACE_READER_WGSL}
+${residentSurfaceReaderWgsl(bankCount)}
 struct GeometryCorners { p0: vec4f, p1: vec4f, p2: vec4f, }
 struct GeometryCompletion {
   flags: u32,
@@ -90,8 +91,8 @@ fn geometry_complete_attributes(resolved: GeometryResolved, instance: EEngineFra
   result.position = resolved.position;
   result.world_plane = resolved.world_plane;
   result.coefficients = resolved.coefficients;
-  let transform = eengine_instance_current_object_to_world(instance.source);
-  let normals = mat3x3f(instance.normal_x.xyz, instance.normal_y, instance.normal_z.xyz) * sign(instance.normal_x.w);
+  let transform = hot_instance_object_to_world(instance);
+  let normals = hot_instance_normal_matrix(instance);
   ${[0, 1, 2].map((corner) => `{\nlet vertex_${corner} = resolved.vertices[${corner}];\n${attributes(corner)}\n}`).join("\n")}
   return result;
 }`
@@ -103,9 +104,9 @@ fn geometry_complete_resolved(decoded: EEngineVisibilityKeyResolveResult,
   let count = surface_source_load(work);
   if decoded.local_primitive >= count.y { return result; }
   let triangle = surface_source_triangle(decoded.local_primitive);
-  result.flags = instance.source.flags;
-  let transform = eengine_instance_current_object_to_world(instance.source);
-  let normals = mat3x3f(instance.normal_x.xyz, instance.normal_y, instance.normal_z.xyz) * sign(instance.normal_x.w);
+  result.flags = instance.flags;
+  let transform = hot_instance_object_to_world(instance);
+  let normals = hot_instance_normal_matrix(instance);
   let world_needed = (geometry_needs & ((1u << 5u) | (1u << 6u) | (1u << 7u) | (1u << 8u) |
     (1u << 10u) | (1u << 11u) | (1u << 12u) | (1u << 13u) | (1u << 14u))) != 0u;
   ${corners}

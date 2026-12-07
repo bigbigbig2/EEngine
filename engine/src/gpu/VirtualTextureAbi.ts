@@ -6,10 +6,20 @@ export const VT_TABLE_WIDTH = 1024;
 export const VT_FEEDBACK_CAPACITY = 65_536;
 export const VT_FEEDBACK_HEADER_WORDS = 16;
 export const VT_MIP_WORDS = 4;
+/** Compact per-VT-texture metadata footprint: [w0, h0, base0, packed_levels_tail_flags]. */
+export const VT_COMPACT_WORDS = 4;
 /** Schema4 logical dimensions reach 65536: log2(65536) + 1. */
 export const VT_MAX_MIP_LEVELS = 17;
 export const VT_FEEDBACK_MAILBOX_WORDS = 256;
+/** Non-atomic Pass 1 tile feedback slab: compact hashed 4096x4 hits + 4096 miss + 2048 fallback (88 KiB). */
+export const VT_FEEDBACK_TILE_SLOTS = 4_096 * 4;
+export const VT_FEEDBACK_MISS_SLOTS = 4_096;
+export const VT_FEEDBACK_FALLBACK_SLOTS = 2_048;
+export const VT_FEEDBACK_TILE_WORDS =
+  VT_FEEDBACK_TILE_SLOTS + VT_FEEDBACK_MISS_SLOTS + VT_FEEDBACK_FALLBACK_SLOTS;
 export const VT_MISSING = 0xffffffff;
+/** Sentinel physical slot value in the rgba16uint page table. */
+export const VT_SLOT_MISSING = 0xffff;
 export const VT_WANTED = 0x40000000;
 export const VT_USED = 0x80000000;
 export const VT_IMPORTANT = 0x20000000;
@@ -26,6 +36,10 @@ export interface VirtualTextureSettings {
   readonly prefetch: boolean;
   /** Opt-in central-screen scheduling; physical batching remains intact. */
   readonly screenPriority: boolean;
+  /** Zero-recook load-time promotion of <=1K POT virtual textures into resident 2D arrays. */
+  readonly promoteSmallVirtualTextures: boolean;
+  /** Resident VRAM cap for promoted <=1K virtual textures (default 256 MiB). */
+  readonly smallPromotionBudgetBytes: number;
 }
 export function virtualTextureSettings(input: Partial<VirtualTextureSettings> = {}): VirtualTextureSettings {
   const result = {
@@ -37,11 +51,19 @@ export function virtualTextureSettings(input: Partial<VirtualTextureSettings> = 
     copies: 128,
     prefetch: false,
     screenPriority: false,
+    promoteSmallVirtualTextures: false,
+    smallPromotionBudgetBytes: 256 * 1024 ** 2,
     ...input,
   };
   for (const [key, value] of Object.entries(result)) {
-    if (key === "prefetch" || key === "screenPriority") {
+    if (key === "prefetch" || key === "screenPriority" || key === "promoteSmallVirtualTextures") {
       if (typeof value !== "boolean") throw new TypeError(`VT ${key} must be boolean`);
+      continue;
+    }
+    if (key === "smallPromotionBudgetBytes") {
+      if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+        throw new RangeError(`VT ${key} must be a non-negative integer`);
+      }
       continue;
     }
     if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) {
@@ -52,7 +74,8 @@ export function virtualTextureSettings(input: Partial<VirtualTextureSettings> = 
     result.colorBytes + result.linearBytes + result.scalarBytes > 256 * 1024 ** 2 ||
     result.metadataBytes > 32 * 1024 ** 2 ||
     result.uploadBytes > 4 * 1024 ** 2 ||
-    result.copies > 128
+    result.copies > 128 ||
+    result.smallPromotionBudgetBytes > 512 * 1024 ** 2
   ) {
     throw new RangeError("VT settings exceed the admitted v1 working set");
   }
@@ -62,6 +85,7 @@ export function virtualTextureFeedbackLayout(
   pages: number,
   capacity = VT_FEEDBACK_CAPACITY,
   importance = false,
+  tileSlab = false,
 ) {
   if (
     !Number.isSafeInteger(pages) ||
@@ -79,6 +103,8 @@ export function virtualTextureFeedbackLayout(
   const union = used + words;
   const important = union + words;
   const queue = important + (importance ? words : 0);
+  const tileOffset = tileSlab ? queue + capacity : 0;
+  const tileWords = tileSlab ? VT_FEEDBACK_TILE_WORDS : 0;
   return Object.freeze({
     words,
     wanted,
@@ -87,7 +113,9 @@ export function virtualTextureFeedbackLayout(
     important,
     queue,
     capacity,
-    bytes: (queue + capacity) * 4,
+    tileOffset,
+    tileWords,
+    bytes: (queue + capacity + tileWords) * 4,
   });
 }
 
@@ -105,5 +133,7 @@ export interface VirtualTextureRoute {
   readonly atlasView: GPUTextureView;
   readonly tailFirst: number;
   readonly screenPriority?: boolean;
+  /** Channel slot inside rgba16uint page table: 0=.r, 1=.g, 2=.b. */
+  readonly channel?: number;
   readonly mips: readonly VirtualTextureMipRoute[];
 }

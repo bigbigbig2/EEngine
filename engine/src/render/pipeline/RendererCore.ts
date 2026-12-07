@@ -17,7 +17,12 @@ import {
 import { resolveExposureSettings, type ExposureSettings } from "../temporal/ExposureSettings.js";
 import { SssrRuntime } from "../reflections/SssrRuntime.js";
 import { SceneRefinement } from "../SceneRefinement.js";
-import { GeometryProductBytePool } from "../../gpu/GeometryProductBytePool.js";
+import {
+  activeGeometryBankCount,
+  GeometryProductBytePool,
+  registerGeometryBankCount
+} from "../../gpu/GeometryProductBytePool.js";
+import { selectGeometryProductResidencyProfileV1 } from "../../gpu/GeometryProductResidencyProfile.js";
 import { GpuModelResidency } from "../../gpu/GpuModelResidency.js";
 import { ScenePublication, ScenePublicationSupersededError } from "../../gpu/ScenePublication.js";
 import type { SceneAdmissionEvidence, SceneViewAdmission } from "../../gpu/SceneViewAdmission.js";
@@ -421,7 +426,8 @@ export class Renderer {
         localLightRecords);
     const hasTransparency = native.hasTransparency && runtime.transparentInstanceCount > 0;
     const key = `cloudgrid-${cloudsSnapshot.quality}/${cloudsSnapshot.viewDivisor ?? CLOUD_VIEW_DIVISOR_DEFAULT}/${cloudsSnapshot.viewPhaseStride ?? "auto"}/${cloudsEnabled}/${fogEnabled}/${lightShaftsEnabled}/${precipOcclusionEnabled}/${precipEnabled}/${lightningBoltPrepare}/${scene.volumetrics.heightFog.shadows}/${scene.volumetrics.heightFog.localLighting}/${scene.physical_environment.source}/${hasTransparency}/${this.weatherDiagnosticsEnabled()}/${world.identity}/${nativeProfile}/${state.format}/${state.width}x${state.height}/${lit}/${shadow}/${this._vsmSettings.dirtyPageBudget}/${vsmRasterMode}/${hasBendSss}/${prepareBendSss}/${aoEnabled ? `${ao.mode}` : "off"}/${policy}/${this.bloom_enabled}/${scene.postProcess.localExposure.enabled}/${scene.postProcess.depthOfField.enabled}/${scene.postProcess.motionBlur.enabled}/${debug}/${reflectionEnabled}/gi-${globalIllumination}/${compact}/${this.packed_visibility_hzb_enabled}/${this.packed_visibility_current_hzb_late_recheck_enabled}/${Boolean(scene.lights.environment)}/native/${lightRecords}/${localLightRecords}/visibility-${visibilityDiagnostics}`;
-    const profileKey = `${bootstrap}/${runtime.hierarchyMaxDepth}/${key}`;
+    const geometryBanks = activeGeometryBankCount(this._graphics.device);
+    const profileKey = `${bootstrap}/${runtime.hierarchyMaxDepth}/${geometryBanks}/${key}`;
     let readiness = this.scenePipelineReadiness.get(state);
     if (!readiness) {
       readiness = new Map();
@@ -450,7 +456,8 @@ export class Renderer {
         this._visibilityFeature.preparePipelines(
           {
             product: true,
-            hierarchyMaxDepth: runtime.hierarchyMaxDepth
+            hierarchyMaxDepth: runtime.hierarchyMaxDepth,
+            banks: geometryBanks
           },
           this.packed_visibility_hzb_enabled,
           this.packed_visibility_current_hzb_late_recheck_enabled,
@@ -3207,16 +3214,23 @@ export class Renderer {
       VIRTUAL_GEOMETRY_PRODUCT_REQUIRED_STORAGE_BUFFERS_PER_SHADER_STAGE,
       config.requiredLimits?.maxStorageBuffersPerShaderStage ?? 0
     );
+    const adapterColorAttachmentBytes = Number(adapter.limits.maxColorAttachmentBytesPerSample ?? 32);
+    const negotiatedColorAttachmentBytes =
+      config.requiredLimits?.maxColorAttachmentBytesPerSample !== undefined
+        ? config.requiredLimits.maxColorAttachmentBytesPerSample
+        : adapterColorAttachmentBytes >= 40
+          ? Math.min(64, adapterColorAttachmentBytes)
+          : undefined;
     const limits = {
       maxStorageBuffersPerShaderStage: minStorageBuffers,
       maxStorageBufferBindingSize: Number(adapter.limits.maxStorageBufferBindingSize),
       maxBufferSize: Number(adapter.limits.maxBufferSize),
       maxStorageTexturesPerShaderStage: Number(adapter.limits.maxStorageTexturesPerShaderStage),
       maxSampledTexturesPerShaderStage: Math.min(20, Number(adapter.limits.maxSampledTexturesPerShaderStage)),
-      ...(config.requiredLimits?.maxColorAttachmentBytesPerSample === undefined
+      ...(negotiatedColorAttachmentBytes === undefined
         ? {}
         : {
-            maxColorAttachmentBytesPerSample: config.requiredLimits.maxColorAttachmentBytesPerSample
+            maxColorAttachmentBytesPerSample: negotiatedColorAttachmentBytes
           })
     };
     for (const feature of [
@@ -3279,6 +3293,18 @@ export class Renderer {
         if (info.reason !== "destroyed") console.error("GPUDevice lost", info);
       }
     });
+    const resolvedGeometryProducts = resolveRendererGeometryProductsConfig(device.limits, config);
+    const residencyPlan = selectGeometryProductResidencyProfileV1(
+      {
+        maxBufferSize: Number(device.limits.maxBufferSize),
+        maxStorageBufferBindingSize: Number(device.limits.maxStorageBufferBindingSize),
+        maxStorageBuffersPerShaderStage: Number(device.limits.maxStorageBuffersPerShaderStage)
+      },
+      resolvedGeometryProducts?.residency
+    );
+    if (residencyPlan.enabled) {
+      registerGeometryBankCount(device, residencyPlan.bankCount);
+    }
     this._graphics = new GraphicsContext(
       device,
       this._instrumentation,
@@ -5161,6 +5187,17 @@ export class Renderer {
       if (vsmGeneration.fullInvalidate) state.seed.invalidate();
       state.exposure.prepareFrame(timeDeltaSeconds, precipFlags.exposureHold);
       const seedCamera = view.gpu_camera_state;
+      const hasImpostorsDynamic =
+        runtime.hasImpostors &&
+        this._graphics.impostorAtlas.hasLayers &&
+        scene.impostorSwitchPixels > 0 &&
+        !bootstrapShading;
+      const hasGroundCoverDynamic =
+        scene.groundCoverSurface !== null &&
+        scene.groundCoverLayers.some((l) => l.enabled) &&
+        !bootstrapShading;
+      const hasWindDynamic = hasWindMaterials;
+      const hasDynamicVelocity = hasImpostorsDynamic || hasGroundCoverDynamic || hasWindDynamic;
       state.seed.prepare(
         width,
         height,
@@ -5174,7 +5211,11 @@ export class Renderer {
           // Seed has no radiometric history in Phase3. Physical P stays GPU-owned.
           preExposure: preExposure.multiplier
         },
-        !identityHistory.readValid || cameraCut || cameraChanged
+        !identityHistory.readValid || cameraCut || cameraChanged,
+        {
+          instanceCapacity: bindings.scene.highWaterCount,
+          hasDynamicVelocity
+        }
       );
       const hasTransparency =
         (runtime.nativeMaterials?.hasTransparency ?? false) && runtime.transparentInstanceCount > 0;
@@ -5258,6 +5299,12 @@ export class Renderer {
               }
             : null,
         windMaxDisplacement: isWindSnapshotActive(scene.wind.snapshot()) ? scene.wind.maxDisplacement : 0,
+        temporalRevs: {
+          buffer: state.seed.frame.instanceRevs,
+          currBase: state.seed.frame.currRevBase,
+          capacity: state.seed.frame.revCapacity
+        },
+        hasDynamicVelocity,
         minInstancePixels: !bootstrapShading ? scene.minInstancePixels : 0,
         impostorSwitchPixels:
           runtime.hasImpostors && this._graphics.impostorAtlas.hasLayers && !bootstrapShading

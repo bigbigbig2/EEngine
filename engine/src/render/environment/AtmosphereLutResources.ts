@@ -50,7 +50,7 @@ export interface AtmosphereLutRecordOptions {
   readonly rebuildOptical?: boolean;
   /** Recompute WorldSkyView + SkyIrradiance (sun/celestial direction or irradiance changed). */
   readonly rebuildSkyView?: boolean;
-  /** Shared PhysicalEnvironmentParameters uniform buffer (176 B). */
+  /** Shared PhysicalEnvironmentParameters uniform buffer (208 B). */
   readonly parameters?: GPUBuffer;
   /** World SkyView reference altitude in km above planet bottom radius (default 0.05 km). */
   readonly referenceAltitudeKm?: number;

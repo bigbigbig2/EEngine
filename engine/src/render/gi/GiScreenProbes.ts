@@ -67,8 +67,11 @@ export interface GiScreenProbeEncodeInput {
   readonly depth: GPUTexture;
   readonly nearest: GPUTexture;
   readonly camera: GPUBuffer;
-  readonly geometry: NativeSurfaceGeometry;
-  readonly visibility: GPUTexture;
+  readonly geometry?: NativeSurfaceGeometry;
+  readonly visibility?: GPUTexture;
+  readonly instanceId?: GPUTexture;
+  readonly gbufRt2?: GPUTexture;
+  readonly gbufFrameIndex?: number;
   readonly worldSdf: GiWorldSdf;
   readonly surfaceCache: GiSurfaceCache;
   readonly worldRadianceCache?: GiWorldRadianceCache | null;
@@ -287,6 +290,7 @@ interface ScreenProbeViewResources {
   readonly paramsUniform: GPUBuffer;
   readonly pixelParamsUniform: GPUBuffer;
   readonly brickParamsUniform: GPUBuffer;
+  readonly gbufCtrlUniform: GPUBuffer;
   readonly brickMeta: GPUBuffer;
   readonly brickSh0: GPUBuffer;
   readonly brickSh1: GPUBuffer;
@@ -336,8 +340,13 @@ export class GiScreenProbes {
   private readonly brickParamsData = new ArrayBuffer(GI_BRICK_SH_PARAMS_BYTES);
   private readonly brickParamsI32 = new Int32Array(this.brickParamsData);
   private readonly brickParamsU32 = new Uint32Array(this.brickParamsData);
+  private readonly gbufCtrlData = new Uint32Array(4);
   private dummyEnvTex: GPUTexture | null = null;
   private dummyEnvView: GPUTextureView | null = null;
+  private dummyGbufRt2Tex: GPUTexture | null = null;
+  private dummyGbufRt2View: GPUTextureView | null = null;
+  private dummyInstanceIdTex: GPUTexture | null = null;
+  private dummyInstanceIdView: GPUTextureView | null = null;
   private dummyWrcResources: {
     readonly params: GPUBuffer;
     readonly meta: GPUBuffer;
@@ -750,6 +759,11 @@ export class GiScreenProbes {
       GI_BRICK_SH_PARAMS_BYTES,
       GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
     );
+    const gbufCtrlUniform = makeBuf(
+      "GI/view gbuf ctrl",
+      16,
+      GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+    );
     const brickMeta = makeBuf("GI/world brick sh meta", GI_BRICK_SH_SLOTS * 16, rw);
     const brickSh0 = makeBuf("GI/world brick sh0", GI_BRICK_SH_SLOTS * 16, rw);
     const brickSh1 = makeBuf("GI/world brick sh1", GI_BRICK_SH_SLOTS * 16, rw);
@@ -816,6 +830,7 @@ export class GiScreenProbes {
       paramsUniform,
       pixelParamsUniform,
       brickParamsUniform,
+      gbufCtrlUniform,
       brickMeta,
       brickSh0,
       brickSh1,
@@ -1070,6 +1085,7 @@ export class GiScreenProbes {
     state.paramsUniform.destroy();
     state.pixelParamsUniform.destroy();
     state.brickParamsUniform.destroy();
+    state.gbufCtrlUniform.destroy();
     state.brickMeta.destroy();
     state.brickSh0.destroy();
     state.brickSh1.destroy();
@@ -1165,8 +1181,55 @@ export class GiScreenProbes {
 
     const gx = Math.ceil(state.gridW / 8);
     const gy = Math.ceil(state.gridH / 8);
-    const visibilityView = input.visibility.createView();
     const depthView = input.depth.createView();
+    if (this.dummyGbufRt2View === null) {
+      this.dummyGbufRt2Tex = this.device.createTexture({
+        label: "GI/dummy gbuf rt2",
+        size: [1, 1],
+        format: "rg32uint",
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+      });
+      this.dummyGbufRt2View = this.dummyGbufRt2Tex.createView();
+      if (this.accounting !== undefined) {
+        this.sharedHandles.push(
+          this.accounting.created(
+            { kind: "texture", category: "resident", owner: "GI/screen probes", label: this.dummyGbufRt2Tex.label, bytes: 8 },
+            this.dummyGbufRt2Tex
+          )
+        );
+      }
+    }
+    if (this.dummyInstanceIdView === null) {
+      this.dummyInstanceIdTex = this.device.createTexture({
+        label: "GI/dummy instance id",
+        size: [1, 1],
+        format: "r32uint",
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+      });
+      this.device.queue.writeTexture(
+        { texture: this.dummyInstanceIdTex },
+        new Uint32Array([0xffffffff]),
+        { bytesPerRow: 4 },
+        [1, 1]
+      );
+      this.dummyInstanceIdView = this.dummyInstanceIdTex.createView();
+      if (this.accounting !== undefined) {
+        this.sharedHandles.push(
+          this.accounting.created(
+            { kind: "texture", category: "resident", owner: "GI/screen probes", label: this.dummyInstanceIdTex.label, bytes: 4 },
+            this.dummyInstanceIdTex
+          )
+        );
+      }
+    }
+    const gbufRt2View = input.gbufRt2 !== undefined ? input.gbufRt2.createView() : this.dummyGbufRt2View;
+    const instanceIdTex = input.instanceId ?? input.visibility;
+    const instanceIdView = instanceIdTex !== undefined ? instanceIdTex.createView() : this.dummyInstanceIdView;
+    this.gbufCtrlData[0] = (input.gbufFrameIndex ?? 0) >>> 0;
+    this.gbufCtrlData[1] = input.gbufRt2 !== undefined ? 1 : 0;
+    this.gbufCtrlData[2] = 0;
+    this.gbufCtrlData[3] = 0;
+    this.device.queue.writeBuffer(state.gbufCtrlUniform, 0, this.gbufCtrlData);
 
     // Pass 1: Probe Placement (16x16 tiles, scope 241)
     {
@@ -1174,17 +1237,10 @@ export class GiScreenProbes {
         layout: pipes.place.getBindGroupLayout(0),
         entries: [
           { binding: 0, resource: { buffer: input.camera } },
-          { binding: 1, resource: { buffer: input.geometry.instances } },
-          { binding: 2, resource: { buffer: input.geometry.residentClusters } },
-          { binding: 3, resource: { buffer: input.geometry.banks[0] } },
-          { binding: 4, resource: { buffer: input.geometry.banks[1] } },
-          { binding: 5, resource: { buffer: input.geometry.banks[2] } },
-          { binding: 6, resource: { buffer: input.geometry.banks[3] } },
-          { binding: 7, resource: visibilityView },
-          { binding: 8, resource: depthView },
-          { binding: 10, resource: { buffer: input.wind.uniformBuffer } },
-          { binding: 11, resource: input.wind.textureView },
-          { binding: 12, resource: input.wind.sampler },
+          { binding: 1, resource: gbufRt2View },
+          { binding: 2, resource: depthView },
+          { binding: 3, resource: instanceIdView },
+          { binding: 4, resource: { buffer: state.gbufCtrlUniform } },
         ],
       });
       const wrcMark = input.worldRadianceCache?.ready ? input.worldRadianceCache.markResources : null;
@@ -1426,17 +1482,10 @@ export class GiScreenProbes {
         layout: pipes.pixelTemporal.getBindGroupLayout(0),
         entries: [
           { binding: 0, resource: { buffer: input.camera } },
-          { binding: 1, resource: { buffer: input.geometry.instances } },
-          { binding: 2, resource: { buffer: input.geometry.residentClusters } },
-          { binding: 3, resource: { buffer: input.geometry.banks[0] } },
-          { binding: 4, resource: { buffer: input.geometry.banks[1] } },
-          { binding: 5, resource: { buffer: input.geometry.banks[2] } },
-          { binding: 6, resource: { buffer: input.geometry.banks[3] } },
-          { binding: 7, resource: visibilityView },
-          { binding: 8, resource: depthView },
-          { binding: 10, resource: { buffer: input.wind.uniformBuffer } },
-          { binding: 11, resource: input.wind.textureView },
-          { binding: 12, resource: input.wind.sampler },
+          { binding: 1, resource: gbufRt2View },
+          { binding: 2, resource: depthView },
+          { binding: 3, resource: instanceIdView },
+          { binding: 4, resource: { buffer: state.gbufCtrlUniform } },
         ],
       });
       // Group 1 binds ONLY the exact read-only Surface Cache subset statically referenced by
@@ -1511,7 +1560,8 @@ export class GiScreenProbes {
       readonly source: {
         readonly litColor: GPUTexture;
         readonly depth: GPUTexture;
-        readonly visibility: GPUTexture;
+        readonly instanceId?: GPUTexture;
+        readonly visibility?: GPUTexture;
         readonly preExposure: GPUBuffer;
       } | null;
     }
@@ -1524,11 +1574,15 @@ export class GiScreenProbes {
     const rollbackLitViewFrame = state.prevLitViewFrame;
     const source = input.source;
     if (source !== null) {
+      const idTex = source.instanceId ?? source.visibility;
+      if (idTex === undefined) {
+        throw new Error("GI/captureLit requires instanceId texture");
+      }
       const group = this.device.createBindGroup({
         label: "GI/screen capture prev lit g0",
         layout: pipes.captureLit.getBindGroupLayout(0),
         entries: [
-          { binding: 0, resource: source.visibility.createView() },
+          { binding: 0, resource: idTex.createView() },
           { binding: 1, resource: source.litColor.createView() },
           { binding: 2, resource: source.depth.createView() },
           { binding: 3, resource: { buffer: source.preExposure, size: 4 } },
@@ -1575,6 +1629,16 @@ export class GiScreenProbes {
       this.dummyEnvTex.destroy();
       this.dummyEnvTex = null;
       this.dummyEnvView = null;
+    }
+    if (this.dummyGbufRt2Tex !== null) {
+      this.dummyGbufRt2Tex.destroy();
+      this.dummyGbufRt2Tex = null;
+      this.dummyGbufRt2View = null;
+    }
+    if (this.dummyInstanceIdTex !== null) {
+      this.dummyInstanceIdTex.destroy();
+      this.dummyInstanceIdTex = null;
+      this.dummyInstanceIdView = null;
     }
     if (this.dummyWrcResources !== null) {
       this.dummyWrcResources.params.destroy();

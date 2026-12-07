@@ -5,6 +5,7 @@ import { stableClearSkyProbeAnchor } from "../../.test-dist/render/environment/P
 
 globalThis.GPUTextureUsage = { STORAGE_BINDING: 1, TEXTURE_BINDING: 2 };
 globalThis.GPUBufferUsage = { UNIFORM: 1, COPY_DST: 8 };
+globalThis.GPUShaderStage = { VERTEX: 1, FRAGMENT: 2, COMPUTE: 4 };
 
 test("clear-sky probe anchor absorbs sub-cell camera jitter without hiding real movement", () => {
   const a = stableClearSkyProbeAnchor([72.000001, 50.000002, 92.000003], 0.001);
@@ -28,6 +29,8 @@ async function fixture() {
   const device = {
     limits: { maxTextureDimension2D: 4096, maxComputeWorkgroupsPerDimension: 65535 },
     createSampler: () => ({}),
+    createBindGroupLayout: () => ({}),
+    createPipelineLayout: () => ({}),
     createShaderModule: (descriptor) => descriptor,
     createComputePipelineAsync: async () => ({ getBindGroupLayout: () => ({}) }),
     createBindGroup: (descriptor) => descriptor,
@@ -58,7 +61,7 @@ async function fixture() {
     },
   };
   const luts = { transmittance: {}, multiScattering: {}, worldSkyView: {} };
-  const parameters = { size: 176 };
+  const parameters = { size: 208 };
   const sampler = {};
   const snapshot = {
     lutGeneration: 1,

@@ -417,7 +417,12 @@ async function prepare(
         const draw = await prepareResidentDrawPage(registration.descriptor, pageId, bytes, drawProvoking);
         phaseMs.draw += performance.now() - phaseAt;
         const prepared = Object.freeze({ ...numeric, draw });
-        transfer.add(draw.rows.buffer);
+        transfer.add(draw.rasterRows.buffer);
+        transfer.add(draw.cullRows.buffer);
+        transfer.add(draw.coldRows.buffer);
+        transfer.add(draw.repackedBytes);
+        transfer.add(draw.repackedGroupOffsets.buffer);
+        transfer.add(draw.repackedGroupBytes.buffer);
         transfer.add(draw.topology.buffer);
         transfer.add(draw.groupFirstCluster.buffer);
         transfer.add(bytes);

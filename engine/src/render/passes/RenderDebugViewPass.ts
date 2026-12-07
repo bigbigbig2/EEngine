@@ -15,6 +15,11 @@ import {
   gpuShadingSurfaceNormalPipelineConstants
 } from "../../gpu/GpuComputeMaterialAbi.js";
 import { GPU_VISIBILITY_DEBUG_SETTINGS_SIZE } from "../../gpu/GpuVisibilityDebugResolve.js";
+import {
+  NATIVE_TEMPORAL_IDENTITY_FORMAT,
+  NATIVE_TEMPORAL_SEED_VIEW_BYTES
+} from "../../gpu/FinalPixelAbi.js";
+import { GPU_INSTANCE_RECORD_STRIDE } from "../../gpu/GpuInstanceAbi.js";
 import type { PackedVisibilityDebugSource } from "./PackedVisibilityPass.js";
 import type { XeGtaoPreparedFields } from "../ao/XeGtaoPreparationPass.js";
 import type { XeGtaoMainProducts } from "../ao/XeGtaoMainPass.js";
@@ -52,6 +57,10 @@ export type RenderDebugViewResources = {
     visibility: { spatial: ResourceId; temporal: ResourceId };
   };
   velocity: ResourceId | null;
+  identity?: ResourceId | null;
+  seedView?: ResourceId | null;
+  instanceRevs?: ResourceId | null;
+  sourceInstances?: ResourceId | null;
   gPbr: ResourceId | null;
   gNormal: ResourceId | null;
   gAlbedo: ResourceId | null;
@@ -112,6 +121,10 @@ export class RenderDebugViewPass {
   private readonly packedVisibilityPipeline: CachedRenderPipelineDescriptor;
   private readonly meshletIdPipeline: CachedRenderPipelineDescriptor;
   private readonly inactiveAmbientOcclusionPipeline: CachedRenderPipelineDescriptor;
+  private dummyIdentity?: GPUTexture;
+  private dummySeedView?: GPUBuffer;
+  private dummyInstanceRevs?: GPUBuffer;
+  private dummySourceInstances?: GPUBuffer;
 
   constructor(
     private readonly graphics: GraphicsContext,
@@ -183,7 +196,16 @@ export class RenderDebugViewPass {
         createPipeline(
           "Render debug/Velocity",
           VELOCITY_DEBUG_WGSL,
-          [uintTextureEntry(0), floatTextureEntry(1), depthTextureEntry(2), uniformEntry(3)],
+          [
+            uintTextureEntry(0),
+            floatTextureEntry(1),
+            depthTextureEntry(2),
+            uniformEntry(3),
+            uintTextureEntry(4),
+            uniformEntry(5, NATIVE_TEMPORAL_SEED_VIEW_BYTES),
+            storageBufferEntry(6),
+            storageBufferEntry(7)
+          ],
           surfaceProfile
         )
       ],
@@ -391,6 +413,29 @@ export class RenderDebugViewPass {
           bindings.push({ buffer: lookup.residentClusters }, { buffer: lookup.materials });
         }
         bindings.push({ buffer: settings });
+        if (view === RenderDebugViewValue.Velocity) {
+          const dummies = this.obtainVelocityDummies();
+          bindings.push(
+            resources.identity != null ? resolveTextureView(resolved.get(resources.identity)) : dummies.identityView,
+            {
+              buffer:
+                resources.seedView != null ? (resolved.get(resources.seedView) as GPUBuffer) : dummies.seedView,
+              size: NATIVE_TEMPORAL_SEED_VIEW_BYTES
+            },
+            {
+              buffer:
+                resources.instanceRevs != null
+                  ? (resolved.get(resources.instanceRevs) as GPUBuffer)
+                  : dummies.instanceRevs
+            },
+            {
+              buffer:
+                resources.sourceInstances != null
+                  ? (resolved.get(resources.sourceInstances) as GPUBuffer)
+                  : dummies.sourceInstances
+            }
+          );
+        }
         if (lookup && !data.meshletId) bindings.push({ buffer: lookup.instances }, { buffer: lookup.meshletWork });
         const mode = nativeSurfaceDebugMode(view) === 0 ? debugMode(view) : null;
         if (mode !== null) {
@@ -422,6 +467,12 @@ export class RenderDebugViewPass {
       }
     );
     for (const input of inputIds) builder.read(input);
+    if (view === RenderDebugViewValue.Velocity) {
+      if (resources.identity != null) builder.read(resources.identity);
+      if (resources.seedView != null) builder.read(resources.seedView);
+      if (resources.instanceRevs != null) builder.read(resources.instanceRevs);
+      if (resources.sourceInstances != null) builder.read(resources.sourceInstances);
+    }
     output = builder.create(`Render debug/${view} output`, {
       kind: "transient_texture",
       label: `Render debug/${view} rgba16float`,
@@ -433,7 +484,54 @@ export class RenderDebugViewPass {
     return output;
   }
 
-  destroy(): void {}
+  private obtainVelocityDummies(): {
+    identityView: GPUTextureView;
+    seedView: GPUBuffer;
+    instanceRevs: GPUBuffer;
+    sourceInstances: GPUBuffer;
+  } {
+    const device = this.graphics.device!;
+    if (!this.dummyIdentity) {
+      this.dummyIdentity = device.createTexture({
+        label: "RenderDebugView/dummy identity",
+        size: [1, 1],
+        format: NATIVE_TEMPORAL_IDENTITY_FORMAT,
+        usage: GPUTextureUsage.TEXTURE_BINDING
+      });
+      this.dummySeedView = device.createBuffer({
+        label: "RenderDebugView/dummy seed view",
+        size: NATIVE_TEMPORAL_SEED_VIEW_BYTES,
+        usage: GPUBufferUsage.UNIFORM
+      });
+      this.dummyInstanceRevs = device.createBuffer({
+        label: "RenderDebugView/dummy instance revs",
+        size: 16,
+        usage: GPUBufferUsage.STORAGE
+      });
+      this.dummySourceInstances = device.createBuffer({
+        label: "RenderDebugView/dummy source instances",
+        size: GPU_INSTANCE_RECORD_STRIDE,
+        usage: GPUBufferUsage.STORAGE
+      });
+    }
+    return {
+      identityView: this.dummyIdentity.createView(),
+      seedView: this.dummySeedView!,
+      instanceRevs: this.dummyInstanceRevs!,
+      sourceInstances: this.dummySourceInstances!
+    };
+  }
+
+  destroy(): void {
+    this.dummyIdentity?.destroy();
+    this.dummyIdentity = undefined;
+    this.dummySeedView?.destroy();
+    this.dummySeedView = undefined;
+    this.dummyInstanceRevs?.destroy();
+    this.dummyInstanceRevs = undefined;
+    this.dummySourceInstances?.destroy();
+    this.dummySourceInstances = undefined;
+  }
 }
 
 function inputResourceIds(

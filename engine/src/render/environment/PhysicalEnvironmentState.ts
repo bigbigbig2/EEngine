@@ -15,7 +15,7 @@ export const PHYSICAL_LIGHTING_DIAGNOSTICS = Object.freeze({
 export type PhysicalLightingDiagnostic = keyof typeof PHYSICAL_LIGHTING_DIAGNOSTICS;
 
 /** Byte length of the uniform buffer matching WGSL `PhysicalEnvironmentParameters`. */
-export const PHYSICAL_ATMOSPHERE_UNIFORM_BYTES = 176;
+export const PHYSICAL_ATMOSPHERE_UNIFORM_BYTES = 208;
 
 /** Dynamic Hillaire 2020 Earth optical profile (distances in km, coefficients in 1/km). */
 export interface AtmosphereOpticalProfile {
@@ -151,6 +151,74 @@ export function resolveAtmosphereCelestialState(
   };
 }
 
+/**
+ * Exact 64-step Hillaire 2020 ground-level optical transmittance matching
+ * `HILLAIRE_TRANSMITTANCE_WGSL` at `r = bottom + 0.0001 km`.
+ * Allows Pass 2B to evaluate physical sun/moon irradiance from the uniform buffer
+ * with zero `air_transmittance` texture/sampler slots.
+ */
+function computeGroundOpticalTransmittance(
+  optical: AtmosphereOpticalProfile,
+  muIn: number
+): readonly [number, number, number] {
+  const bottom = optical.bottomRadiusKm;
+  const top = optical.topRadiusKm;
+  const r = bottom + 0.0001;
+  const mu = Math.max(-1.0, Math.min(1.0, muIn));
+  const radial = (r - bottom) * (r + bottom);
+  if (mu < 0.0 && (r * mu) * (r * mu) - radial >= 0.0) {
+    // Below geometric horizon: evaluate at horizon limb for smoothstep continuity.
+    const sinH = bottom / r;
+    const cosH = -Math.sqrt(Math.max(1.0 - sinH * sinH, 0.0));
+    if (mu < cosH - 0.02) {
+      return [0.0, 0.0, 0.0];
+    }
+  }
+  const disc = r * r * (mu * mu - 1.0) + top * top;
+  const tMax = Math.max(-r * mu + Math.sqrt(Math.max(disc, 0.0)), 0.0);
+  if (tMax <= 0.0) {
+    return [1.0, 1.0, 1.0];
+  }
+  const dx = Math.sqrt(Math.max(1.0 - mu * mu, 0.0));
+  const dy = mu;
+  const steps = 64;
+  const dt = tMax / steps;
+  const invRay = 1.0 / optical.rayleighScaleHeightKm;
+  const invMie = 1.0 / optical.mieScaleHeightKm;
+  let tauR = 0.0;
+  let tauG = 0.0;
+  let tauB = 0.0;
+  for (let i = 0; i < steps; i++) {
+    const t = (i + 0.5) * dt;
+    const px = dx * t;
+    const py = r + dy * t;
+    const h = Math.max(Math.hypot(px, py) - bottom, 0.0);
+    const dRay = Math.exp(-h * invRay);
+    const dMie = Math.exp(-h * invMie);
+    const dOzo = Math.max(0.0, Math.min(1.0, 1.0 - Math.abs(h - 25.0) / 15.0));
+    const extR = Math.max(
+      dRay * optical.rayleighScattering[0] + dMie * optical.mieExtinction[0] + dOzo * optical.ozoneAbsorption[0],
+      1e-7
+    );
+    const extG = Math.max(
+      dRay * optical.rayleighScattering[1] + dMie * optical.mieExtinction[1] + dOzo * optical.ozoneAbsorption[1],
+      1e-7
+    );
+    const extB = Math.max(
+      dRay * optical.rayleighScattering[2] + dMie * optical.mieExtinction[2] + dOzo * optical.ozoneAbsorption[2],
+      1e-7
+    );
+    tauR += extR * dt;
+    tauG += extG * dt;
+    tauB += extB * dt;
+  }
+  return [
+    Math.max(0.0, Math.min(1.0, Math.exp(-tauR))),
+    Math.max(0.0, Math.min(1.0, Math.exp(-tauG))),
+    Math.max(0.0, Math.min(1.0, Math.exp(-tauB)))
+  ];
+}
+
 export function packPhysicalAtmosphereUniform(
   snapshot: Omit<PhysicalEnvironmentSnapshot, "generation">,
   generation: number
@@ -226,6 +294,33 @@ export function packPhysicalAtmosphereUniform(
   f32[41] = celestial.nightAirglow[1];
   f32[42] = celestial.nightAirglow[2];
   f32[43] = celestial.lightningSkyFlash;
+
+  // 176..191: Precomputed ground-level solar transmittance (eliminates Pass 2B LUT tap)
+  const sunLen = Math.hypot(
+    snapshot.sunDirectionWorld[0],
+    snapshot.sunDirectionWorld[1],
+    snapshot.sunDirectionWorld[2]
+  );
+  const sunMu = sunLen > 1e-6 ? snapshot.sunDirectionWorld[1] / sunLen : 0.0;
+  const sunTrans = computeGroundOpticalTransmittance(optical, sunMu);
+  f32[44] = sunTrans[0];
+  f32[45] = sunTrans[1];
+  f32[46] = sunTrans[2];
+  f32[47] = 0.0;
+
+  // 192..207: Precomputed ground-level lunar transmittance
+  const moonLen = Math.hypot(
+    celestial.moonDirectionWorld[0],
+    celestial.moonDirectionWorld[1],
+    celestial.moonDirectionWorld[2]
+  );
+  const moonMu = moonLen > 1e-6 ? celestial.moonDirectionWorld[1] / moonLen : 0.0;
+  const moonTrans =
+    celestial.moonIntensity > 0.0 ? computeGroundOpticalTransmittance(optical, moonMu) : ([0.0, 0.0, 0.0] as const);
+  f32[48] = moonTrans[0];
+  f32[49] = moonTrans[1];
+  f32[50] = moonTrans[2];
+  f32[51] = 0.0;
 
   return buffer;
 }

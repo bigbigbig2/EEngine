@@ -4,8 +4,16 @@ import type { GPUCommandContext } from "../../framegraph/GPUCommandContext.js";
 import type { ResourceId } from "../../framegraph/ResourceHandle.js";
 import {
   NATIVE_TEMPORAL_HASHED_COVERAGE_BIT,
-  TEMPORAL_SEED_CODEC_WGSL
+  NATIVE_TEMPORAL_IDENTITY_FORMAT,
+  NATIVE_TEMPORAL_SEED_VIEW_BYTES,
+  NATIVE_TEMPORAL_SEED_VIEW_WGSL,
+  TEMPORAL_SEED_CODEC_WGSL,
+  temporalMotionHelperWgsl
 } from "../../gpu/FinalPixelAbi.js";
+import {
+  GPU_INSTANCE_RECORD_STRIDE,
+  GPU_INSTANCE_RECORD_WGSL
+} from "../../gpu/GpuInstanceAbi.js";
 import { GpuBindGroupCache } from "../../gpu/GpuBindGroupResourceCache.js";
 import { PreparedComputePipeline } from "../../gpu/PreparedPipeline.js";
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
@@ -37,6 +45,9 @@ export interface NativeTaaGraphInput {
   readonly response?: ResourceId;
   readonly identity?: ResourceId;
   readonly previousIdentity?: ResourceId;
+  readonly seedView?: ResourceId;
+  readonly instanceRevs?: ResourceId;
+  readonly sourceInstances?: ResourceId;
   readonly reactiveMask?: ResourceId | null;
   readonly transparencyMask?: ResourceId | null;
   readonly transparentReceiver?: ResourceId;
@@ -161,6 +172,8 @@ fn inside_unit_uv(uv: vec2f) -> bool {
 // YCoCg ray-box clipping + Lottes anti-flicker modulation (Google Filament taa.mat, Apache-2.0),
 // and EEngine 128-bit identity disocclusion + foreground-shielded hashed foliage Bernoulli relaxation.
 export const NATIVE_TAA_WGSL = /* wgsl */ `
+${GPU_INSTANCE_RECORD_WGSL}
+${NATIVE_TEMPORAL_SEED_VIEW_WGSL}
 ${TEMPORAL_SEED_CODEC_WGSL}
 ${TEMPORAL_SHARED_MATH_WGSL}
 
@@ -184,6 +197,18 @@ ${TEMPORAL_SHARED_MATH_WGSL}
 // Reconstructed output (unsharpened working-linear Rec.2020 * P_t + confidence in alpha)
 @group(0) @binding(13) var output_history: texture_storage_2d<rgba16float, write>;
 
+// Analytic static reprojection + lossless per-instance revision factorization
+@group(0) @binding(14) var<uniform> seed_view: NativeTemporalSeedView;
+@group(0) @binding(15) var<storage, read> instance_revs: array<vec4u>;
+@group(0) @binding(16) var<storage, read> source_instances: array<EEngineInstanceRecord>;
+
+${temporalMotionHelperWgsl({
+  view: "seed_view",
+  dynamicVelocity: "temporal_seed",
+  instanceRevs: "instance_revs",
+  sourceInstances: "source_instances"
+})}
+
 const TILE_BORDER: i32 = 1;
 const TILE_DIM: u32 = 10u;
 const TILE_COUNT: u32 = 100u;
@@ -198,7 +223,7 @@ fn sample_history_catmull_rom(uv: vec2f) -> vec4f {
   let sample_pos = uv * res;
   // Static camera / zero-motion bit-exact 1-tap fast path (saves 4 bilinear taps + zero resampling drift).
   let nearest = floor(sample_pos) + vec2f(0.5);
-  if (all(abs(sample_pos - nearest) < vec2f(1e-4))) {
+  if (all(abs(sample_pos - nearest) < vec2f(2e-3))) {
     let exact = clamp(vec2i(floor(sample_pos)), vec2i(0), vec2i(params.output_resolution) - vec2i(1));
     return textureLoad(previous_history, exact, 0);
   }
@@ -350,16 +375,21 @@ fn main(
     filtered_ycocg = clamp(filtered_accum / filter_weight_sum, box9_min, box9_max);
   }
 
-  let center_seed = unpack_temporal_seed(textureLoad(temporal_seed, pixel, 0).xy);
-  var dilated_motion = center_seed.motion;
+  let curr_id = textureLoad(current_identity, pixel, 0).x;
+  let center_reproj = temporal_reproject_pixel(global_id.xy, center_depth, curr_id);
+  var dilated_motion = center_reproj.motion;
   if (any(nearest_offset != vec2i(0))) {
-    dilated_motion = unpack_temporal_seed(
-      textureLoad(temporal_seed, clamp_pixel(pixel + nearest_offset), 0).xy
-    ).motion;
+    let dilated_pixel = clamp_pixel(pixel + nearest_offset);
+    let dilated_id = textureLoad(current_identity, dilated_pixel, 0).x;
+    if (dilated_id == curr_id && center_reproj.has_rev && (center_reproj.curr_rev.w & 6u) == 0u && center_reproj.valid) {
+      dilated_motion = temporal_reproject_static_motion(vec2u(dilated_pixel), nearest_depth);
+    } else {
+      dilated_motion = temporal_reproject_pixel(vec2u(dilated_pixel), nearest_depth, dilated_id).motion;
+    }
   }
 
   let center_facts = textureLoad(response_or_mask, pixel, 0);
-  let center_motion_valid = center_facts.y > 0.5;
+  let center_motion_valid = center_facts.y > 0.5 && center_reproj.valid;
   var motion_valid = center_motion_valid;
   var reactive = clamp(center_facts.x, 0.0, 1.0);
   var hard_invalid = !motion_valid;
@@ -394,42 +424,45 @@ fn main(
   }
 
   let unjittered_motion = select(vec2f(0.0), dilated_motion - params.jitter_delta_uv, motion_valid);
-  let center_unjittered_motion = select(vec2f(0.0), center_seed.motion - params.jitter_delta_uv, center_motion_valid);
+  let center_unjittered_motion = select(vec2f(0.0), center_reproj.motion - params.jitter_delta_uv, center_motion_valid);
   let motion_speed_px = length(unjittered_motion * vec2f(params.resolution));
   var disocclusion_activity = 0.0;
   if (params.inline_classify != 0u) {
-    let curr_id = textureLoad(current_identity, pixel, 0);
     if ((tile_flags[center_idx] & FLAG_THRESHOLD_MASK) != 0u) {
       let cross = array<vec2i, 4>(vec2i(-1, 0), vec2i(1, 0), vec2i(0, -1), vec2i(0, 1));
       for (var i = 0u; i < 4u; i++) {
-        let neighbor_id = textureLoad(current_identity, clamp_pixel(pixel + cross[i]), 0);
-        if (neighbor_id.x != curr_id.x) {
+        let neighbor_id = textureLoad(current_identity, clamp_pixel(pixel + cross[i]), 0).x;
+        if (neighbor_id != curr_id) {
           reactive = max(reactive, 0.15);
         }
       }
     }
     if (motion_valid && params.history_valid != 0u) {
-      let id_prev_uv = uv - center_seed.motion;
+      let id_prev_uv = uv - center_reproj.motion;
       if (!inside_unit_uv(id_prev_uv)) {
         hard_invalid = true;
       } else {
         let id_coord = id_prev_uv * vec2f(params.resolution) - vec2f(0.5);
         let id_base = vec2i(floor(id_coord));
         var any_instance_match = false;
-        var revision_mutated = false;
         for (var tap = 0u; tap < 4u; tap++) {
           let tap_coord = clamp_pixel(id_base + vec2i(i32(tap & 1u), i32(tap >> 1u)));
-          let prev_id = textureLoad(previous_identity, tap_coord, 0);
-          if (prev_id.x == curr_id.x) {
+          if (textureLoad(previous_identity, tap_coord, 0).x == curr_id) {
             any_instance_match = true;
-            if (prev_id.y != curr_id.y || (prev_id.w == curr_id.w && prev_id.z != curr_id.z)) {
-              revision_mutated = true;
-            }
+            break;
           }
         }
-        if (revision_mutated) {
-          hard_invalid = true;
-        } else if (!any_instance_match && foliage_bernoulli <= 0.0 && motion_speed_px > 0.05) {
+        if (any_instance_match) {
+          let curr_full = select(
+            temporal_identity_expand(curr_id, seed_view.rev_control.x, seed_view.rev_control.z),
+            vec4u(curr_id, center_reproj.curr_rev.x, center_reproj.curr_rev.y, center_reproj.curr_rev.z),
+            center_reproj.has_rev
+          );
+          let prev_full = temporal_identity_expand(curr_id, seed_view.rev_control.y, seed_view.rev_control.z);
+          if (prev_full.y != curr_full.y || (prev_full.w == curr_full.w && prev_full.z != curr_full.z)) {
+            hard_invalid = true;
+          }
+        } else if (foliage_bernoulli <= 0.0 && motion_speed_px > 0.05) {
           disocclusion_activity = clamp(motion_speed_px, 0.5, 1.0);
         }
       }
@@ -518,6 +551,8 @@ fn main(
 // Native TSR Pass 1 (Internal Resolution): 3x3 closest-depth velocity dilation, 128-bit identity
 // disocclusion, hashed foliage Bernoulli estimation, and reactive/transparency meta packing.
 export const NATIVE_TSR_PREPARE_WGSL = /* wgsl */ `
+${GPU_INSTANCE_RECORD_WGSL}
+${NATIVE_TEMPORAL_SEED_VIEW_WGSL}
 ${TEMPORAL_SEED_CODEC_WGSL}
 ${TEMPORAL_SHARED_MATH_WGSL}
 
@@ -532,6 +567,16 @@ ${TEMPORAL_SHARED_MATH_WGSL}
 @group(0) @binding(8) var<uniform> params: NativeTaaUniforms;
 @group(0) @binding(9) var dilated_velocity_out: texture_storage_2d<rg16float, write>;
 @group(0) @binding(10) var tsr_meta_out: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(11) var<uniform> seed_view: NativeTemporalSeedView;
+@group(0) @binding(12) var<storage, read> instance_revs: array<vec4u>;
+@group(0) @binding(13) var<storage, read> source_instances: array<EEngineInstanceRecord>;
+
+${temporalMotionHelperWgsl({
+  view: "seed_view",
+  dynamicVelocity: "temporal_seed",
+  instanceRevs: "instance_revs",
+  sourceInstances: "source_instances"
+})}
 
 const TILE_BORDER: i32 = 1;
 const TILE_DIM: u32 = 10u;
@@ -610,16 +655,21 @@ fn main(
     }
   }
 
-  let center_seed = unpack_temporal_seed(textureLoad(temporal_seed, pixel, 0).xy);
-  var dilated_motion = center_seed.motion;
+  let curr_id = textureLoad(current_identity, pixel, 0).x;
+  let center_reproj = temporal_reproject_pixel(global_id.xy, center_depth, curr_id);
+  var dilated_motion = center_reproj.motion;
   if (any(nearest_offset != vec2i(0))) {
-    dilated_motion = unpack_temporal_seed(
-      textureLoad(temporal_seed, clamp_render_pixel(pixel + nearest_offset), 0).xy
-    ).motion;
+    let dilated_pixel = clamp_render_pixel(pixel + nearest_offset);
+    let dilated_id = textureLoad(current_identity, dilated_pixel, 0).x;
+    if (dilated_id == curr_id && center_reproj.has_rev && (center_reproj.curr_rev.w & 6u) == 0u && center_reproj.valid) {
+      dilated_motion = temporal_reproject_static_motion(vec2u(dilated_pixel), nearest_depth);
+    } else {
+      dilated_motion = temporal_reproject_pixel(vec2u(dilated_pixel), nearest_depth, dilated_id).motion;
+    }
   }
 
   let center_facts = textureLoad(response_or_mask, pixel, 0);
-  let center_motion_valid = center_facts.y > 0.5;
+  let center_motion_valid = center_facts.y > 0.5 && center_reproj.valid;
   var motion_valid = center_motion_valid;
   var reactive = clamp(center_facts.x, 0.0, 1.0);
   var hard_invalid = !motion_valid;
@@ -654,43 +704,46 @@ fn main(
   }
 
   let unjittered_motion = select(vec2f(0.0), dilated_motion - params.jitter_delta_uv, motion_valid);
-  let center_unjittered_motion = select(vec2f(0.0), center_seed.motion - params.jitter_delta_uv, center_motion_valid);
+  let center_unjittered_motion = select(vec2f(0.0), center_reproj.motion - params.jitter_delta_uv, center_motion_valid);
   let motion_speed_px = length(unjittered_motion * vec2f(params.output_resolution));
   var disocclusion_activity = 0.0;
 
   if (params.inline_classify != 0u) {
-    let curr_id = textureLoad(current_identity, pixel, 0);
     if ((tile_flags[center_idx] & FLAG_THRESHOLD_MASK) != 0u) {
       let cross = array<vec2i, 4>(vec2i(-1, 0), vec2i(1, 0), vec2i(0, -1), vec2i(0, 1));
       for (var i = 0u; i < 4u; i++) {
-        let neighbor_id = textureLoad(current_identity, clamp_render_pixel(pixel + cross[i]), 0);
-        if (neighbor_id.x != curr_id.x) {
+        let neighbor_id = textureLoad(current_identity, clamp_render_pixel(pixel + cross[i]), 0).x;
+        if (neighbor_id != curr_id) {
           reactive = max(reactive, 0.15);
         }
       }
     }
     if (motion_valid && params.history_valid != 0u) {
-      let id_prev_uv = uv - center_seed.motion;
+      let id_prev_uv = uv - center_reproj.motion;
       if (!inside_unit_uv(id_prev_uv)) {
         hard_invalid = true;
       } else {
         let id_coord = id_prev_uv * vec2f(params.resolution) - vec2f(0.5);
         let id_base = vec2i(floor(id_coord));
         var any_instance_match = false;
-        var revision_mutated = false;
         for (var tap = 0u; tap < 4u; tap++) {
           let tap_coord = clamp_render_pixel(id_base + vec2i(i32(tap & 1u), i32(tap >> 1u)));
-          let prev_id = textureLoad(previous_identity, tap_coord, 0);
-          if (prev_id.x == curr_id.x) {
+          if (textureLoad(previous_identity, tap_coord, 0).x == curr_id) {
             any_instance_match = true;
-            if (prev_id.y != curr_id.y || (prev_id.w == curr_id.w && prev_id.z != curr_id.z)) {
-              revision_mutated = true;
-            }
+            break;
           }
         }
-        if (revision_mutated) {
-          hard_invalid = true;
-        } else if (!any_instance_match && foliage_bernoulli <= 0.0 && motion_speed_px > 0.05) {
+        if (any_instance_match) {
+          let curr_full = select(
+            temporal_identity_expand(curr_id, seed_view.rev_control.x, seed_view.rev_control.z),
+            vec4u(curr_id, center_reproj.curr_rev.x, center_reproj.curr_rev.y, center_reproj.curr_rev.z),
+            center_reproj.has_rev
+          );
+          let prev_full = temporal_identity_expand(curr_id, seed_view.rev_control.y, seed_view.rev_control.z);
+          if (prev_full.y != curr_full.y || (prev_full.w == curr_full.w && prev_full.z != curr_full.z)) {
+            hard_invalid = true;
+          }
+        } else if (foliage_bernoulli <= 0.0 && motion_speed_px > 0.05) {
           disocclusion_activity = clamp(motion_speed_px, 0.5, 1.0);
         }
       }
@@ -758,7 +811,7 @@ fn sample_history_catmull_rom(uv: vec2f) -> vec4f {
   let res = vec2f(params.output_resolution);
   let sample_pos = uv * res;
   let nearest = floor(sample_pos) + vec2f(0.5);
-  if (all(abs(sample_pos - nearest) < vec2f(1e-4))) {
+  if (all(abs(sample_pos - nearest) < vec2f(2e-3))) {
     let exact = clamp(vec2i(floor(sample_pos)), vec2i(0), vec2i(params.output_resolution) - vec2i(1));
     return textureLoad(previous_history, exact, 0);
   }
@@ -965,6 +1018,9 @@ export class NativeTaaRuntime {
   private readonly dummyUintTexture: GPUTexture;
   private readonly dummyFloatView: GPUTextureView;
   private readonly dummyUintView: GPUTextureView;
+  private readonly dummySeedViewBuffer: GPUBuffer;
+  private readonly dummyRevsBuffer: GPUBuffer;
+  private readonly dummySourceInstancesBuffer: GPUBuffer;
   private readonly accountingHandles = new Map<GPUBuffer | GPUTexture, ResourceHandle>();
   private readonly uniformScratch = new ArrayBuffer(NATIVE_TAA_UNIFORM_BYTES);
   private readonly uniformU32 = new Uint32Array(this.uniformScratch);
@@ -1021,7 +1077,14 @@ export class NativeTaaRuntime {
             binding: 13,
             visibility: GPUShaderStage.COMPUTE,
             storageTexture: { format: "rgba16float", access: "write-only" }
-          }
+          },
+          {
+            binding: 14,
+            visibility: GPUShaderStage.COMPUTE,
+            buffer: { type: "uniform", minBindingSize: NATIVE_TEMPORAL_SEED_VIEW_BYTES }
+          },
+          { binding: 15, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+          { binding: 16, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } }
         ]
       });
     this.pipeline =
@@ -1068,7 +1131,14 @@ export class NativeTaaRuntime {
             binding: 10,
             visibility: GPUShaderStage.COMPUTE,
             storageTexture: { format: "rgba8unorm", access: "write-only" }
-          }
+          },
+          {
+            binding: 11,
+            visibility: GPUShaderStage.COMPUTE,
+            buffer: { type: "uniform", minBindingSize: NATIVE_TEMPORAL_SEED_VIEW_BYTES }
+          },
+          { binding: 12, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+          { binding: 13, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } }
         ]
       });
     this.tsrPreparePipeline =
@@ -1155,16 +1225,37 @@ export class NativeTaaRuntime {
       this.dummyUintTexture = device.createTexture({
         label: "Temporal/NativeTaa zero uint",
         size: [1, 1],
-        format: "rgba32uint",
+        format: NATIVE_TEMPORAL_IDENTITY_FORMAT,
         usage: GPUTextureUsage.TEXTURE_BINDING
       });
       created.push(this.dummyUintTexture);
+      this.dummySeedViewBuffer = device.createBuffer({
+        label: "Temporal/NativeTaa dummy seed view",
+        size: NATIVE_TEMPORAL_SEED_VIEW_BYTES,
+        usage: GPUBufferUsage.UNIFORM
+      });
+      created.push(this.dummySeedViewBuffer);
+      this.dummyRevsBuffer = device.createBuffer({
+        label: "Temporal/NativeTaa dummy revs",
+        size: 16,
+        usage: GPUBufferUsage.STORAGE
+      });
+      created.push(this.dummyRevsBuffer);
+      this.dummySourceInstancesBuffer = device.createBuffer({
+        label: "Temporal/NativeTaa dummy source instances",
+        size: GPU_INSTANCE_RECORD_STRIDE,
+        usage: GPUBufferUsage.STORAGE
+      });
+      created.push(this.dummySourceInstancesBuffer);
       this.dummyFloatView = this.dummyFloatTexture.createView();
       this.dummyUintView = this.dummyUintTexture.createView();
 
       this.track(this.uniforms, "buffer", NATIVE_TAA_UNIFORM_BYTES);
       this.track(this.dummyFloatTexture, "texture", 4);
-      this.track(this.dummyUintTexture, "texture", 16);
+      this.track(this.dummyUintTexture, "texture", 4);
+      this.track(this.dummySeedViewBuffer, "buffer", NATIVE_TEMPORAL_SEED_VIEW_BYTES);
+      this.track(this.dummyRevsBuffer, "buffer", 16);
+      this.track(this.dummySourceInstancesBuffer, "buffer", GPU_INSTANCE_RECORD_STRIDE);
     } catch (error) {
       for (const resource of created) {
         this.releaseResource(resource);
@@ -1483,16 +1574,42 @@ export class NativeTaaRuntime {
     const hasTransparency =
       input.transparencyMask !== undefined && input.transparencyMask !== null;
 
+    let identityId = input.identity;
     let previousIdentityId = input.previousIdentity;
+    let seedViewId = input.seedView;
+    let instanceRevsId = input.instanceRevs;
+    const seedBinder = input.temporalSeed
+      ? (input.bindSeed ?? ((_name, resolve) => resolve(input.temporalSeed!)))
+      : undefined;
+    if (identityId === undefined && seedBinder !== undefined) {
+      identityId = graph.import_resource(
+        "Temporal/TAA current identity",
+        { kind: "imported", domain: "internal-full" },
+        seedBinder("taa-current-identity", (owner) => owner.frame.identity)
+      );
+    }
     if (input.inlineClassify && previousIdentityId === undefined) {
-      if (!input.temporalSeed) {
+      if (!seedBinder) {
         throw new Error("NativeTaa inline classification requires the prepared NativeTemporalSeed owner");
       }
-      const seedBinder = input.bindSeed ?? ((_name, resolve) => resolve(input.temporalSeed!));
       previousIdentityId = graph.import_resource(
         "Temporal/previous identity",
         { kind: "imported", domain: "internal-full" },
         seedBinder("previous-identity", (owner) => owner.frame.previousIdentity)
+      );
+    }
+    if (seedViewId === undefined && seedBinder !== undefined) {
+      seedViewId = graph.import_resource(
+        "Temporal/TAA seed view",
+        { kind: "imported" },
+        seedBinder("taa-seed-view", (owner) => owner.frame.viewBuffer)
+      );
+    }
+    if (instanceRevsId === undefined && seedBinder !== undefined) {
+      instanceRevsId = graph.import_resource(
+        "Temporal/TAA instance revs",
+        { kind: "imported" },
+        seedBinder("taa-instance-revs", (owner) => owner.frame.instanceRevs)
       );
     }
 
@@ -1524,8 +1641,8 @@ export class NativeTaaRuntime {
               {
                 binding: 5,
                 resource:
-                  data.input.inlineClassify && data.input.identity !== undefined
-                    ? resolveTextureView(resources.get(data.input.identity))
+                  identityId !== undefined
+                    ? resolveTextureView(resources.get(identityId))
                     : runtime.dummyUintView
               },
               {
@@ -1551,7 +1668,34 @@ export class NativeTaaRuntime {
               { binding: 10, resource: { buffer: resources.get(uniformsId) as GPUBuffer } },
               { binding: 11, resource: { buffer: resources.get(data.input.preExposure) as GPUBuffer } },
               { binding: 12, resource: { buffer: resources.get(data.input.priorExposure) as GPUBuffer } },
-              { binding: 13, resource: resolveTextureView(resources.get(writtenHistory)) }
+              { binding: 13, resource: resolveTextureView(resources.get(writtenHistory)) },
+              {
+                binding: 14,
+                resource: {
+                  buffer:
+                    seedViewId !== undefined
+                      ? (resources.get(seedViewId) as GPUBuffer)
+                      : runtime.dummySeedViewBuffer
+                }
+              },
+              {
+                binding: 15,
+                resource: {
+                  buffer:
+                    instanceRevsId !== undefined
+                      ? (resources.get(instanceRevsId) as GPUBuffer)
+                      : runtime.dummyRevsBuffer
+                }
+              },
+              {
+                binding: 16,
+                resource: {
+                  buffer:
+                    data.input.sourceInstances !== undefined
+                      ? (resources.get(data.input.sourceInstances) as GPUBuffer)
+                      : runtime.dummySourceInstancesBuffer
+                }
+              }
             ]
           });
           const compute = beginNativeComputePass(command, 304, {
@@ -1578,12 +1722,15 @@ export class NativeTaaRuntime {
       pass.read(uniformsId);
       pass.read(input.preExposure);
       pass.read(input.priorExposure);
+      if (identityId !== undefined) pass.read(identityId);
+      if (seedViewId !== undefined) pass.read(seedViewId);
+      if (instanceRevsId !== undefined) pass.read(instanceRevsId);
+      if (input.sourceInstances !== undefined) pass.read(input.sourceInstances);
       if (input.inlineClassify) {
-        if (input.response === undefined || input.identity === undefined || previousIdentityId === undefined) {
+        if (input.response === undefined || identityId === undefined || previousIdentityId === undefined) {
           throw new Error("NativeTaa inline classification requires response, identity and previousIdentity");
         }
         pass.read(input.response);
-        pass.read(input.identity);
         pass.read(previousIdentityId);
         pass.make_side_effect();
       } else {
@@ -1621,8 +1768,8 @@ export class NativeTaaRuntime {
             {
               binding: 3,
               resource:
-                data.input.inlineClassify && data.input.identity !== undefined
-                  ? resolveTextureView(resources.get(data.input.identity))
+                identityId !== undefined
+                  ? resolveTextureView(resources.get(identityId))
                   : runtime.dummyUintView
             },
             {
@@ -1647,7 +1794,34 @@ export class NativeTaaRuntime {
             { binding: 7, resource: runtime.sampler },
             { binding: 8, resource: { buffer: resources.get(uniformsId) as GPUBuffer } },
             { binding: 9, resource: resolveTextureView(resources.get(dilatedVelocityId)) },
-            { binding: 10, resource: resolveTextureView(resources.get(tsrMetaId)) }
+            { binding: 10, resource: resolveTextureView(resources.get(tsrMetaId)) },
+            {
+              binding: 11,
+              resource: {
+                buffer:
+                  seedViewId !== undefined
+                    ? (resources.get(seedViewId) as GPUBuffer)
+                    : runtime.dummySeedViewBuffer
+              }
+            },
+            {
+              binding: 12,
+              resource: {
+                buffer:
+                  instanceRevsId !== undefined
+                    ? (resources.get(instanceRevsId) as GPUBuffer)
+                    : runtime.dummyRevsBuffer
+              }
+            },
+            {
+              binding: 13,
+              resource: {
+                buffer:
+                  data.input.sourceInstances !== undefined
+                    ? (resources.get(data.input.sourceInstances) as GPUBuffer)
+                    : runtime.dummySourceInstancesBuffer
+              }
+            }
           ]
         });
         const compute = beginNativeComputePass(command, 360, {
@@ -1670,12 +1844,15 @@ export class NativeTaaRuntime {
     preparePass.read(input.depth);
     preparePass.read(input.seed);
     preparePass.read(uniformsId);
+    if (identityId !== undefined) preparePass.read(identityId);
+    if (seedViewId !== undefined) preparePass.read(seedViewId);
+    if (instanceRevsId !== undefined) preparePass.read(instanceRevsId);
+    if (input.sourceInstances !== undefined) preparePass.read(input.sourceInstances);
     if (input.inlineClassify) {
-      if (input.response === undefined || input.identity === undefined || previousIdentityId === undefined) {
+      if (input.response === undefined || identityId === undefined || previousIdentityId === undefined) {
         throw new Error("NativeTSR inline classification requires response, identity and previousIdentity");
       }
       preparePass.read(input.response);
-      preparePass.read(input.identity);
       preparePass.read(previousIdentityId);
       preparePass.make_side_effect();
     } else {
@@ -1853,14 +2030,26 @@ export class NativeTaaRuntime {
     this.releaseHistory();
     this.permanentResourcesLive = false;
     const fence = this.lastFence;
-    const permanents = [this.uniforms, this.dummyFloatTexture, this.dummyUintTexture] as const;
+    const permanents = [
+      this.uniforms,
+      this.dummyFloatTexture,
+      this.dummyUintTexture,
+      this.dummySeedViewBuffer,
+      this.dummyRevsBuffer,
+      this.dummySourceInstancesBuffer
+    ] as const;
     for (const resource of permanents) {
       const handle = this.accountingHandles.get(resource);
       if (handle !== undefined) {
         this.accounting?.setRetired(handle, true);
       }
     }
-    const permanentBytes = NATIVE_TAA_UNIFORM_BYTES + 20;
+    const permanentBytes =
+      NATIVE_TAA_UNIFORM_BYTES +
+      8 +
+      NATIVE_TEMPORAL_SEED_VIEW_BYTES +
+      16 +
+      GPU_INSTANCE_RECORD_STRIDE;
     this.retiredBytes += permanentBytes;
     const releasePermanent = (): void => {
       for (const resource of permanents) {

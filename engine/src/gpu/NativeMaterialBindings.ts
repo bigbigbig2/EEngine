@@ -10,7 +10,7 @@ import {
   IMAGE_TEXTURE_SAMPLE_WGSL,
   IMAGE_TEXTURE_CAPPED_SAMPLE_WGSL,
 } from "../shaders/image_texture_sampling.js";
-import { VT_MAX_MIP_LEVELS } from "./VirtualTextureAbi.js";
+import { VT_COMPACT_WORDS } from "./VirtualTextureAbi.js";
 import type { TextureBindingSet } from "./TextureResidency.js";
 import type { TextureSurfacePublication } from "./TextureSurfacePublication.js";
 import { encodeSamplerClass, GPU_MATERIAL_VISIBILITY_SAMPLER as S } from "./GpuMaterialVisibilityAbi.js";
@@ -223,8 +223,6 @@ ${bankTextures.map((texture, slot) => `    case ${slot}u: { return image_texture
     readonly atlas?: string;
     readonly atlasSampler?: string;
     readonly metadataSlot?: number;
-    readonly levelsExpr?: string;
-    readonly tailExpr?: string;
     readonly isColor?: boolean;
     readonly linear?: boolean;
     readonly maxAniso?: number;
@@ -324,8 +322,6 @@ ${bankTextures.map((texture, slot) => `    case ${slot}u: { return image_texture
     let vtAtlas: string | undefined;
     let vtAtlasSampler: string | undefined;
     let vtMetadataSlot: number | undefined;
-    let vtLevelsExpr: string | undefined;
-    let vtTailExpr: string | undefined;
     let vtIsColor: boolean | undefined;
     let vtLinear: boolean | undefined;
     let vtMaxAniso: number | undefined;
@@ -364,37 +360,37 @@ ${bankTextures.map((texture, slot) => `    case ${slot}u: { return image_texture
           }),
         "sampler",
       );
+      // Compact 16B (4-word) per-VT-texture metadata: [w0, h0, base0, packed_meta].
+      // packed_meta = (levels & 31) | ((tail & 31) << 5) | (isSquarePot << 10) | ((channel & 3) << 11).
       const offset = constants.length;
-      const levels = constant(virtual.mips.length);
-      const tail = constant(virtual.tailFirst);
-      // Texture dimensions are instance data, not program topology. Fixed-size
-      // routes keep later sample constant offsets identical across 1..16K
-      // textures, so equal material graphs share their actual GPU program.
-      for (let level = 0; level < VT_MAX_MIP_LEVELS; level++) {
-        const mip = virtual.mips[Math.min(level, virtual.mips.length - 1)]!;
-        for (const value of [
-          mip.width,
-          mip.height,
-          mip.base,
-          mip.origin[0] + mip.origin[1] * 256,
-        ]) {
-          constant(value);
-        }
+      const mip0 = virtual.mips[0]!;
+      const w0 = mip0.width;
+      const h0 = mip0.height;
+      const base0 = mip0.base;
+      const levels = virtual.mips.length;
+      const tail = virtual.tailFirst;
+      const channel = (virtual.channel ?? 0) & 3;
+      const isSquarePot = w0 === h0 && w0 >= 128 && (w0 & (w0 - 1)) === 0 ? 1 : 0;
+      const packedMeta = (levels & 31) | ((tail & 31) << 5) | (isSquarePot << 10) | (channel << 11);
+      constant(w0);
+      constant(h0);
+      constant(base0);
+      constant(packedMeta);
+      if (constants.length - offset !== VT_COMPACT_WORDS) {
+        throw new RangeError("Compact VT metadata word count mismatch");
       }
       vtTable = table;
       vtAtlas = atlas;
       vtAtlasSampler = atlasSampler;
-      vtMetadataSlot = offset + 2;
-      vtLevelsExpr = levels;
-      vtTailExpr = tail;
+      vtMetadataSlot = offset;
       vtIsColor = isColor;
       vtLinear = filter === "linear";
       vtMaxAniso = maxAniso;
       const vtSampleFn = isColor ? "native_vt_sample_color_coord" : "native_vt_sample_data_coord";
       primarySample = `${vtSampleFn}(${table}, ${atlas}, ${atlasSampler}, material_base,
-        ${offset + 2}u, u32(${levels}), u32(${tail}),
+        ${offset}u,
         ${filter === "linear"}, ${maxAniso.toFixed(1)},
-        native_vt_coord(vec2f(native_material_constant(material_base, ${offset + 2}u), native_material_constant(material_base, ${offset + 3}u)), u32(${samplerValue}) & 15u, uv, dx, dy))`;
+        native_vt_coord(vec2f(native_material_constant(material_base, ${offset}u), native_material_constant(material_base, ${offset + 1}u)), u32(${samplerValue}) & 15u, uv, dx, dy))`;
       const transformSlot = program.sampleTransformSlots[index] ?? -1;
       if (!needsAlpha && program.textureQueries[index] === 1 && transformSlot >= 0) {
         const uvKey = `${sample.uv[0]},${sample.uv[1]}`;
@@ -402,7 +398,7 @@ ${bankTextures.map((texture, slot) => `    case ${slot}u: { return image_texture
           index,
           uvKey,
           transformSlot,
-          metadataSlot: offset + 2,
+          metadataSlot: offset,
           samplerSlot,
           shareSlot: lowSlot,
           isColor,
@@ -452,8 +448,6 @@ ${bankTextures.map((texture, slot) => `    case ${slot}u: { return image_texture
       atlas: vtAtlas,
       atlasSampler: vtAtlasSampler,
       metadataSlot: vtMetadataSlot,
-      levelsExpr: vtLevelsExpr,
-      tailExpr: vtTailExpr,
       isColor: vtIsColor,
       linear: vtLinear,
       maxAniso: vtMaxAniso,
@@ -533,23 +527,31 @@ ${bankTextures.map((texture, slot) => `    case ${slot}u: { return image_texture
       : "";
     if (plan) {
       const directSampleFn = plan.isColor ? "native_vt_sample_color_coord" : "native_vt_sample_data_coord";
+      const groupSampleFn = plan.isColor ? "native_vt_sample_color_group" : "native_vt_sample_data_group";
       const hasCoordGroup = sharedCoordLeaders.has(plan.coordLeader);
       if (hasCoordGroup && plan.coordLeader === plan.index) {
         callbacks.push(/* wgsl */ `
-fn native_material_sample_${item.index}(material_base: u32, coord: NativeVtCoord) -> vec4f {
-  var value = ${directSampleFn}(${item.table!}, ${item.atlas!}, ${item.atlasSampler!}, material_base,
-        ${item.metadataSlot!}u, u32(${item.levelsExpr!}), u32(${item.tailExpr!}),
-        ${item.linear!}, ${item.maxAniso!.toFixed(1)}, coord);
+fn native_material_sample_${item.index}(material_base: u32, coord: NativeVtCoord, grp: ptr<function, NativeVtGroupLookup>) -> vec4f {
+  var value = ${groupSampleFn}(${item.table!}, ${item.atlas!}, ${item.atlasSampler!}, material_base,
+        ${item.metadataSlot!}u,
+        ${item.linear!}, ${item.maxAniso!.toFixed(1)}, coord, grp);
   ${premulBlock}
   ${item.alphaSample}
 }`);
       } else if (hasCoordGroup) {
         callbacks.push(/* wgsl */ `
-fn native_material_sample_${item.index}(material_base: u32, c: vec2f, dx: vec2f, dy: vec2f, leader: NativeVtCoord) -> vec4f {
-  let coord = native_vt_shared_coord(material_base, ${plan.transformSlot}u, ${item.metadataSlot!}u, ${plan.samplerSlot}u, ${plan.shareSlot}u, c, dx, dy, leader);
-  var value = ${directSampleFn}(${item.table!}, ${item.atlas!}, ${item.atlasSampler!}, material_base,
-        ${item.metadataSlot!}u, u32(${item.levelsExpr!}), u32(${item.tailExpr!}),
+fn native_material_sample_${item.index}(material_base: u32, c: vec2f, dx: vec2f, dy: vec2f, leader: NativeVtCoord, grp: ptr<function, NativeVtGroupLookup>) -> vec4f {
+  var value: vec4f;
+  if ((u32(native_material_constant(material_base, ${plan.shareSlot}u)) & 1u) != 0u) {
+    value = ${groupSampleFn}(${item.table!}, ${item.atlas!}, ${item.atlasSampler!}, material_base,
+        ${item.metadataSlot!}u,
+        ${item.linear!}, ${item.maxAniso!.toFixed(1)}, leader, grp);
+  } else {
+    let coord = native_vt_transform_coord(material_base, ${plan.transformSlot}u, ${item.metadataSlot!}u, ${plan.samplerSlot}u, ${plan.shareSlot}u, c, dx, dy);
+    value = ${directSampleFn}(${item.table!}, ${item.atlas!}, ${item.atlasSampler!}, material_base,
+        ${item.metadataSlot!}u,
         ${item.linear!}, ${item.maxAniso!.toFixed(1)}, coord);
+  }
   ${premulBlock}
   ${item.alphaSample}
 }`);
@@ -558,7 +560,7 @@ fn native_material_sample_${item.index}(material_base: u32, c: vec2f, dx: vec2f,
 fn native_material_sample_${item.index}(material_base: u32, c: vec2f, dx: vec2f, dy: vec2f) -> vec4f {
   let coord = native_vt_transform_coord(material_base, ${plan.transformSlot}u, ${item.metadataSlot!}u, ${plan.samplerSlot}u, ${plan.shareSlot}u, c, dx, dy);
   var value = ${directSampleFn}(${item.table!}, ${item.atlas!}, ${item.atlasSampler!}, material_base,
-        ${item.metadataSlot!}u, u32(${item.levelsExpr!}), u32(${item.tailExpr!}),
+        ${item.metadataSlot!}u,
         ${item.linear!}, ${item.maxAniso!.toFixed(1)}, coord);
   ${premulBlock}
   ${item.alphaSample}
@@ -724,14 +726,18 @@ ${cappedSampling ? IMAGE_TEXTURE_CAPPED_SAMPLE_WGSL : ""}
           const hasCoordGroup = sharedCoordLeaders.has(plan.coordLeader);
           if (hasCoordGroup) {
             const leaderCoordVar = `vt_coord_${plan.coordLeader}_0`;
+            const leaderGrpVar = `vt_grp_${plan.coordLeader}_0`;
             if (plan.coordLeader === idx) {
               outLines.push(
                 `  let ${leaderCoordVar} = native_vt_transform_coord(material_base, ${plan.transformSlot}u, ${plan.metadataSlot}u, ${plan.samplerSlot}u, ${plan.shareSlot}u, ${base}_c, ${base}_dx, ${base}_dy);`,
               );
-              outLines.push(`  let sample_${idx}_0 = native_material_sample_${idx}(material_base, ${leaderCoordVar});`);
+              outLines.push(`  var ${leaderGrpVar}: NativeVtGroupLookup;`);
+              outLines.push(
+                `  let sample_${idx}_0 = native_material_sample_${idx}(material_base, ${leaderCoordVar}, &${leaderGrpVar});`,
+              );
             } else {
               outLines.push(
-                `  let sample_${idx}_0 = native_material_sample_${idx}(material_base, ${base}_c, ${base}_dx, ${base}_dy, ${leaderCoordVar});`,
+                `  let sample_${idx}_0 = native_material_sample_${idx}(material_base, ${base}_c, ${base}_dx, ${base}_dy, ${leaderCoordVar}, &${leaderGrpVar});`,
               );
             }
           } else {

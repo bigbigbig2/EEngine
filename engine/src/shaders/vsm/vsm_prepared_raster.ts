@@ -79,8 +79,10 @@ export function vsmPreparedRasterShader(
   pageWords: number,
   clipDistances: boolean,
   hashed = false,
-  windEnabled = false
+  windEnabled = false,
+  bankCount = 4
 ): NativeVisibilityShader {
+  const needsColdInstances = windEnabled || hashed;
   const mask = vsmCoverageAttributes(program, hashed);
   // R3: When coverage depends only on affine vertex attributes (uv0/uv1/uv2/color/object)
   // and never on world/normal/tangent, interpolate attributes directly from the vertex stage
@@ -153,7 +155,7 @@ export function vsmPreparedRasterShader(
           "output.material = fast_header.material;"
         ];
         if (hasUv01 || hasUv2 || hasColor || hasObject) {
-          lines.push("let fast_cluster = resident_cluster_read(&source_heap, fast_header.descriptor_slot);");
+          lines.push("let fast_cluster = hot_raster_cluster_read(&source_heap, fast_header.descriptor_slot);");
         }
         if (clipDistances) {
           if (hasUv01 || hasUv2 || hasColor || hasObject) {
@@ -172,7 +174,7 @@ export function vsmPreparedRasterShader(
           }
           if (hasObject) {
             lines.push(
-              "let fast_inst = frame_instances[fast_header.instance_slot].source;",
+              "let fast_inst = source_instances[fast_header.instance_slot];",
               "output.object_pos = resident_position(fast_cluster, fast_vid);",
               "output.hash_seed = alpha_hash_instance_seed(fast_header.instance_slot, fast_inst.instance_lifetime_generation);"
             );
@@ -198,7 +200,7 @@ export function vsmPreparedRasterShader(
           }
           if (hasObject) {
             lines.push(
-              "let fast_inst = frame_instances[fast_header.instance_slot].source;",
+              "let fast_inst = source_instances[fast_header.instance_slot];",
               "output.object_pos = resident_position(fast_cluster, ids.x) * fw0 + resident_position(fast_cluster, ids.y) * fw1 + resident_position(fast_cluster, ids.z) * fw2;",
               "output.hash_seed = alpha_hash_instance_seed(fast_header.instance_slot, fast_inst.instance_lifetime_generation);"
             );
@@ -220,8 +222,9 @@ ${VSM_GEOMETRY_CONSTANTS_WGSL}
 @group(0) @binding(6) var<uniform> route: vec4u;
 @group(0) @binding(7) var<storage, read> frame_instances: array<EEngineFrameInstanceRecord>;
 @group(0) @binding(8) var<storage, read> source_heap: array<u32>;
-${residentGeometryBanks(0, 9, 4)}
+${residentGeometryBanks(0, 9, bankCount)}
 ${windEnabled ? foliageWindConsumerWgsl(0, 13, 14, 15) : ""}
+${needsColdInstances ? "@group(0) @binding(16) var<storage, read> source_instances: array<EEngineInstanceRecord>;" : ""}
 ${vsmResidentPullWgsl(windEnabled)}
 ${hashed ? ALPHA_HASH_WGSL : ""}
 ${VSM_TRIANGLE_PAGE_MATH_WGSL}
@@ -348,16 +351,16 @@ fn vsm_attribute(meshlet: u32, ids: vec3u, weights: vec3f, slot: u32) -> vec4f {
 fn vsm_resident_attribute(meshlet: u32, vertex: u32, slot: u32) -> vec4f {
   let header = prepared[meshlet];
   let instance = frame_instances[header.instance_slot];
-  let cluster = resident_cluster_read(&source_heap, header.descriptor_slot);
-  let transform = eengine_instance_current_object_to_world(instance.source);
-  let determinant = sign(instance.normal_x.w);
+  let cluster = hot_raster_cluster_read(&source_heap, header.descriptor_slot);
+  let transform = hot_instance_object_to_world(instance);
+  let determinant = hot_instance_det_sign(instance.flags);
   ${attributes.world < 0 ? "" : `if (slot == ${attributes.world}u) { return vec4f(vsm_world_vertex(meshlet, vertex), 1.0); }`}
-  ${attributes.normal < 0 ? "" : `if (slot == ${attributes.normal}u) { return vec4f(mat3x3f(instance.normal_x.xyz, instance.normal_y, instance.normal_z.xyz) * determinant * resident_normal(cluster, vertex), 0.0); }`}
+  ${attributes.normal < 0 ? "" : `if (slot == ${attributes.normal}u) { return vec4f(hot_instance_normal_matrix(instance) * resident_normal(cluster, vertex), 0.0); }`}
   ${attributes.tangent < 0 ? "" : `if (slot == ${attributes.tangent}u) { let tangent = resident_tangent(cluster, vertex); return vec4f((transform * vec4f(tangent.xyz, 0.0)).xyz, tangent.w * determinant); }`}
   ${attributes.uv01 < 0 ? "" : `if (slot == ${attributes.uv01}u) { return vec4f(resident_uv(cluster, vertex, 0u), resident_uv(cluster, vertex, 1u)); }`}
   ${attributes.uv2 < 0 ? "" : `if (slot == ${attributes.uv2}u) { return vec4f(resident_uv(cluster, vertex, 2u), 0.0, 0.0); }`}
   ${attributes.color < 0 ? "" : `if (slot == ${attributes.color}u) { return resident_color(cluster, vertex); }`}
-  ${attributes.object < 0 ? "" : `if (slot == ${attributes.object}u) { return vec4f(resident_position(cluster, vertex), f32(alpha_hash_instance_seed(header.instance_slot, instance.source.instance_lifetime_generation))); }`}
+  ${attributes.object < 0 ? "" : `if (slot == ${attributes.object}u) { return vec4f(resident_position(cluster, vertex), f32(alpha_hash_instance_seed(header.instance_slot, source_instances[header.instance_slot].instance_lifetime_generation))); }`}
   return vec4f(0.0);
 }
 struct Fragment { @builtin(position) position: vec4f, @location(0) @interpolate(flat) record: vec3u, }
@@ -393,17 +396,17 @@ fn native_visibility_fragment(fragment: Fragment) {
   ${
     (mask & 4) === 0
       ? ""
-      : `let t_cluster = resident_cluster_read(&source_heap, prepared[record.meshlet].descriptor_slot);
-  let t_format = resident_v5_format(t_cluster);
+      : `let t_cluster = hot_raster_cluster_read(&source_heap, prepared[record.meshlet].descriptor_slot);
+  let t_mask = hot_raster_attr_mask(t_cluster);
   let fallback = vsm_normal(cross(select(vec3f(0.0, 0.0, 1.0), vec3f(0.0, 1.0, 0.0), abs(unflipped.z) > 0.99), unflipped), vec3f(1.0, 0.0, 0.0));
   var tangent_base = fallback;
   var tangent_w = 1.0;
-  if (t_format.mask & 4u) != 0u {
+  if (t_mask & 4u) != 0u {
     let authored_tangent = ${attribute(attributes.tangent)};
     tangent_base = vsm_normal(authored_tangent.xyz - unflipped * dot(unflipped, authored_tangent.xyz), fallback);
     tangent_w = authored_tangent.w;
   } else {
-    let t_uv_set = select(1u, 0u, (t_format.mask & 8u) != 0u);
+    let t_uv_set = select(1u, 0u, (t_mask & 8u) != 0u);
     let implicit_t = frame_implicit_tangent_v5(
       vsm_world_vertex(record.meshlet, ids.x),
       vsm_world_vertex(record.meshlet, ids.y),
@@ -455,8 +458,9 @@ fn native_visibility_fragment(fragment: Fragment) {
         read(4, g0FragVis),
         uniform(5, g0FragVis, VSM_PROJECTION_CONSTANT_BYTES),
         uniform(6, 1, 16),
-        ...[7, 8, 9, 10, 11, 12].map((binding) => read(binding, g0FragVis)),
-        ...(windEnabled ? foliageWindConsumerLayoutEntries(13, 14, 15, g0FragVis) : [])
+        ...[7, 8, ...Array.from({ length: bankCount }, (_, i) => 9 + i)].map((binding) => read(binding, g0FragVis)),
+        ...(windEnabled ? foliageWindConsumerLayoutEntries(13, 14, 15, g0FragVis) : []),
+        ...(needsColdInstances ? [read(16, g0FragVis)] : [])
       ],
       program
         ? [read(0, 2), read(1, 2), uniform(2, 2, Math.max(1, program.inputCount) * 16), uniform(3, 2, 80)]

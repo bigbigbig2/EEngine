@@ -27,10 +27,17 @@ export const NATIVE_TEMPORAL_RESPONSE_BYTES = 4;
 /** Response.z: 0 opaque, 1 threshold MASK, 0.5 hashed MASK. Mask.w stores
  * reason bits 0..4 plus this independent coverage class in normalized u8. */
 export const NATIVE_TEMPORAL_HASHED_COVERAGE_BIT = 32;
-export const NATIVE_TEMPORAL_IDENTITY_BYTES = 16;
+export const NATIVE_TEMPORAL_IDENTITY_FORMAT = "r32uint" as const;
+export const NATIVE_TEMPORAL_IDENTITY_BYTES = 4;
+export const NATIVE_TEMPORAL_INSTANCE_REV_STRIDE = 16;
+export const NATIVE_TEMPORAL_GROUND_COVER_SENTINEL = 0xfffffffd;
+export const NATIVE_TEMPORAL_IMPOSTOR_SENTINEL = 0xfffffffe;
+export const NATIVE_TEMPORAL_SKY_SENTINEL = 0xffffffff;
+/** Static-scene per-pixel footprint (response 4 B + ping-pong r32uint identity 2x4 B = 12 B/px).
+ * Lazy dynamic_velocity (+8 B/px) is allocated only when wind/groundCover/impostors are active. */
 export const NATIVE_TEMPORAL_ALLOCATION_BYTES =
-  NATIVE_TEMPORAL_SEED_BYTES + NATIVE_TEMPORAL_RESPONSE_BYTES + 2 * NATIVE_TEMPORAL_IDENTITY_BYTES;
-export const NATIVE_TEMPORAL_SEED_VIEW_BYTES = 272;
+  NATIVE_TEMPORAL_RESPONSE_BYTES + 2 * NATIVE_TEMPORAL_IDENTITY_BYTES;
+export const NATIVE_TEMPORAL_SEED_VIEW_BYTES = 384;
 export const TEMPORAL_SEED_MOTION_SCALE = 524287;
 
 const seedScratchBuffer = new ArrayBuffer(4);
@@ -109,11 +116,34 @@ fn unpack_temporal_seed(raw: vec2u) -> TemporalSeedFacts {
   return TemporalSeedFacts(vec2f(mx, my), expected_depth);
 }
 `;
+export interface NativeTemporalSeedViewOptions {
+  readonly hasDynamicVelocity?: boolean;
+  readonly currRevBase?: number;
+  readonly prevRevBase?: number;
+  readonly revCapacity?: number;
+}
+
+function mulMat4Float64(a: ArrayLike<number>, b: ArrayLike<number>): Float64Array {
+  const out = new Float64Array(16);
+  for (let col = 0; col < 4; col++) {
+    const b0 = b[col * 4]!;
+    const b1 = b[col * 4 + 1]!;
+    const b2 = b[col * 4 + 2]!;
+    const b3 = b[col * 4 + 3]!;
+    for (let row = 0; row < 4; row++) {
+      out[col * 4 + row] =
+        a[row]! * b0 + a[4 + row]! * b1 + a[8 + row]! * b2 + a[12 + row]! * b3;
+    }
+  }
+  return out;
+}
+
 export function packNativeTemporalSeedView(
   width: number,
   height: number,
   previousValid: boolean,
-  matrices: readonly [ArrayLike<number>, ArrayLike<number>, ArrayLike<number>, ArrayLike<number>]
+  matrices: readonly [ArrayLike<number>, ArrayLike<number>, ArrayLike<number>, ArrayLike<number>],
+  options?: NativeTemporalSeedViewOptions
 ): Uint8Array<ArrayBuffer> {
   for (const value of [width, height]) {
     if (!Number.isSafeInteger(value) || value < 1 || value > 0xffffffff) {
@@ -122,6 +152,7 @@ export function packNativeTemporalSeedView(
   }
   const bytes = new Uint8Array(NATIVE_TEMPORAL_SEED_VIEW_BYTES);
   const floats = new Float32Array(bytes.buffer);
+  const uints = new Uint32Array(bytes.buffer);
   matrices.forEach((matrix, index) => {
     if (matrix.length !== 16) {
       throw new RangeError("Seed cameras require complete matrices");
@@ -134,18 +165,211 @@ export function packNativeTemporalSeedView(
       floats[index * 16 + lane] = value;
     }
   });
-  new Uint32Array(bytes.buffer).set([width, height, Number(previousValid), 0], 64);
+  uints.set([width, height, Number(previousValid), Number(options?.hasDynamicVelocity ?? false)], 64);
+
+  // Float64 analytic static-reprojection matrix: prev_proj * prev_view * curr_inv_view * curr_inv_proj.
+  const [currInvProj, currInvView, prevView, prevProj] = matrices;
+  const prevViewFromCurrNdc = mulMat4Float64(prevView, mulMat4Float64(currInvView, currInvProj));
+  const prevClipFromCurrNdc = mulMat4Float64(prevProj, prevViewFromCurrNdc);
+  for (let lane = 0; lane < 16; lane++) {
+    const val = Math.fround(prevClipFromCurrNdc[lane]!);
+    floats[68 + lane] = Number.isFinite(val) ? val : 0;
+  }
+  // -row2(prev_view * curr_inv_view * curr_inv_proj)
+  for (let col = 0; col < 4; col++) {
+    const val = Math.fround(-prevViewFromCurrNdc[col * 4 + 2]!);
+    floats[84 + col] = Number.isFinite(val) ? val : 0;
+  }
+  // row3(curr_inv_proj)
+  for (let col = 0; col < 4; col++) {
+    const val = Math.fround(currInvProj[col * 4 + 3]!);
+    floats[88 + col] = Number.isFinite(val) ? val : 0;
+  }
+  uints.set(
+    [
+      (options?.currRevBase ?? 0) >>> 0,
+      (options?.prevRevBase ?? 0) >>> 0,
+      (options?.revCapacity ?? 0) >>> 0,
+      0
+    ],
+    92
+  );
   return bytes;
 }
+
 export const NATIVE_TEMPORAL_SEED_VIEW_WGSL = /* wgsl */ `
 struct NativeTemporalSeedView {
   current_inverse_projection: mat4x4f,
   current_inverse_view: mat4x4f,
   previous_view: mat4x4f,
   previous_projection: mat4x4f,
-  control: vec4u, // width, height, previous-valid, reserved
+  control: vec4u, // width, height, previous_valid, has_dynamic_velocity
+  prev_clip_from_curr_ndc: mat4x4f,
+  prev_neg_z_from_curr_ndc: vec4f,
+  curr_inv_proj_row3: vec4f,
+  rev_control: vec4u, // curr_rev_base, prev_rev_base, rev_capacity, reserved
 }
 `;
+
+/**
+ * Shared WGSL helpers for lossless r32uint + per-instance revision factorization and
+ * 4-FMA analytic static reprojection + on-the-fly rigid motion + lazy dynamic_velocity override.
+ * Caller must include `GPU_INSTANCE_RECORD_WGSL`, `NATIVE_TEMPORAL_SEED_VIEW_WGSL`, and
+ * `TEMPORAL_SEED_CODEC_WGSL` and declare the named bindings.
+ */
+export function temporalMotionHelperWgsl(bindings: {
+  readonly view: string;
+  readonly dynamicVelocity: string;
+  readonly instanceRevs: string;
+  readonly sourceInstances: string;
+}): string {
+  const { view, dynamicVelocity, instanceRevs, sourceInstances } = bindings;
+  return /* wgsl */ `
+struct TemporalReprojResult {
+  motion: vec2f,
+  expected_depth: f32,
+  valid: bool,
+  curr_rev: vec4u,
+  has_rev: bool,
+}
+
+fn temporal_identity_expand(id: u32, rev_base: u32, rev_cap: u32) -> vec4u {
+  if (id >= 1u && id < ${NATIVE_TEMPORAL_GROUND_COVER_SENTINEL}u) {
+    let slot = id - 1u;
+    if (slot < rev_cap && rev_base + slot < arrayLength(&${instanceRevs})) {
+      let rev = ${instanceRevs}[rev_base + slot];
+      return vec4u(id, rev.x, rev.y, rev.z);
+    }
+    return vec4u(id, 0u, 0u, 0u);
+  }
+  if (id == ${NATIVE_TEMPORAL_GROUND_COVER_SENTINEL}u) {
+    return vec4u(${NATIVE_TEMPORAL_GROUND_COVER_SENTINEL}u, 1u, 0u, 1u);
+  }
+  if (id == ${NATIVE_TEMPORAL_IMPOSTOR_SENTINEL}u) {
+    return vec4u(${NATIVE_TEMPORAL_IMPOSTOR_SENTINEL}u, 0u, 0u, 1u);
+  }
+  return vec4u(id, 0u, 0u, 0u);
+}
+
+fn temporal_reproject_static_motion(pixel: vec2u, depth: f32) -> vec2f {
+  let uv = (vec2f(pixel) + vec2f(0.5)) / vec2f(${view}.control.xy);
+  let ndc = uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0);
+  let ndc4 = vec4f(ndc, depth, 1.0);
+  let w_cv = dot(${view}.curr_inv_proj_row3, ndc4);
+  let inv_w = select(0.0, 1.0 / w_cv, abs(w_cv) > 1e-12);
+  let clip = (${view}.prev_clip_from_curr_ndc * ndc4) * inv_w;
+  let expected_depth = max(dot(${view}.prev_neg_z_from_curr_ndc, ndc4) * inv_w, 0.0);
+  if (
+    all(abs(clip) < vec4f(3.402823466e38)) &&
+    clip.w > 1e-6 &&
+    clip.z >= 0.0 &&
+    clip.z <= clip.w &&
+    expected_depth > 0.0
+  ) {
+    let prev_uv = clip.xy / clip.w * vec2f(0.5, -0.5) + vec2f(0.5);
+    let motion = uv - prev_uv;
+    if (all(prev_uv >= vec2f(0.0)) && all(prev_uv < vec2f(1.0)) && all(abs(motion) < vec2f(2.0))) {
+      return motion;
+    }
+  }
+  return vec2f(0.0);
+}
+
+fn temporal_reproject_pixel(pixel: vec2u, depth: f32, id: u32) -> TemporalReprojResult {
+  var result: TemporalReprojResult;
+  if (${view}.control.z == 0u || id == 0u) {
+    return result;
+  }
+  if (id == ${NATIVE_TEMPORAL_GROUND_COVER_SENTINEL}u || id == ${NATIVE_TEMPORAL_IMPOSTOR_SENTINEL}u) {
+    if (${view}.control.w != 0u) {
+      let dyn_raw = textureLoad(${dynamicVelocity}, vec2i(pixel), 0).xy;
+      let dyn_facts = unpack_temporal_seed(dyn_raw);
+      result.motion = dyn_facts.motion;
+      result.expected_depth = dyn_facts.expected_depth;
+      result.valid = dyn_facts.expected_depth > 0.0;
+    }
+    return result;
+  }
+  let uv = (vec2f(pixel) + vec2f(0.5)) / vec2f(${view}.control.xy);
+  let ndc = uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0);
+  if (id == ${NATIVE_TEMPORAL_SKY_SENTINEL}u || !(depth > 0.0 && depth <= 1.0)) {
+    let point = ${view}.current_inverse_projection * vec4f(ndc, 1.0, 1.0);
+    let direction = normalize(point.xyz / max(abs(point.w), 1e-6));
+    let world = ${view}.current_inverse_view * vec4f(direction, 0.0);
+    let clip = ${view}.previous_projection * (${view}.previous_view * world);
+    if (all(abs(clip) < vec4f(3.402823466e38)) && clip.w > 1e-6) {
+      let prev_uv = clip.xy / clip.w * vec2f(0.5, -0.5) + vec2f(0.5);
+      let motion = uv - prev_uv;
+      if (all(prev_uv >= vec2f(0.0)) && all(prev_uv < vec2f(1.0)) && all(abs(motion) < vec2f(2.0))) {
+        result.motion = motion;
+        result.expected_depth = 0.0;
+        result.valid = true;
+      }
+    }
+    return result;
+  }
+  let slot = id - 1u;
+  var rev_flags = 1u;
+  if (slot < ${view}.rev_control.z && ${view}.rev_control.x + slot < arrayLength(&${instanceRevs})) {
+    let rev = ${instanceRevs}[${view}.rev_control.x + slot];
+    result.curr_rev = rev;
+    result.has_rev = true;
+    rev_flags = rev.w;
+  }
+  if ((rev_flags & 1u) == 0u) {
+    return result;
+  }
+  if ((rev_flags & 4u) != 0u && ${view}.control.w != 0u) {
+    let dyn_raw = textureLoad(${dynamicVelocity}, vec2i(pixel), 0).xy;
+    if (dyn_raw.y != 0u) {
+      let dyn_facts = unpack_temporal_seed(dyn_raw);
+      result.motion = dyn_facts.motion;
+      result.expected_depth = dyn_facts.expected_depth;
+      result.valid = dyn_facts.expected_depth > 0.0;
+      return result;
+    }
+  }
+  let ndc4 = vec4f(ndc, depth, 1.0);
+  var clip = vec4f(0.0);
+  var expected_depth = 0.0;
+  if ((rev_flags & 2u) != 0u && slot < arrayLength(&${sourceInstances})) {
+    let v_curr_h = ${view}.current_inverse_projection * ndc4;
+    let v_curr = v_curr_h.xyz / select(1.0, v_curr_h.w, abs(v_curr_h.w) > 1e-12);
+    let world_pos = (${view}.current_inverse_view * vec4f(v_curr, 1.0)).xyz;
+    let inst = ${sourceInstances}[slot];
+    let prev_world = vec3f(
+      dot(inst.previous_from_current_affine_0.xyz, world_pos) + inst.previous_from_current_affine_0.w,
+      dot(inst.previous_from_current_affine_1.xyz, world_pos) + inst.previous_from_current_affine_1.w,
+      dot(inst.previous_from_current_affine_2.xyz, world_pos) + inst.previous_from_current_affine_2.w
+    );
+    let prev_view = ${view}.previous_view * vec4f(prev_world, 1.0);
+    clip = ${view}.previous_projection * prev_view;
+    expected_depth = max(-prev_view.z, 0.0);
+  } else {
+    let w_cv = dot(${view}.curr_inv_proj_row3, ndc4);
+    let inv_w = select(0.0, 1.0 / w_cv, abs(w_cv) > 1e-12);
+    clip = (${view}.prev_clip_from_curr_ndc * ndc4) * inv_w;
+    expected_depth = max(dot(${view}.prev_neg_z_from_curr_ndc, ndc4) * inv_w, 0.0);
+  }
+  if (
+    all(abs(clip) < vec4f(3.402823466e38)) &&
+    clip.w > 1e-6 &&
+    clip.z >= 0.0 &&
+    clip.z <= clip.w &&
+    expected_depth > 0.0
+  ) {
+    let prev_uv = clip.xy / clip.w * vec2f(0.5, -0.5) + vec2f(0.5);
+    let motion = uv - prev_uv;
+    if (all(prev_uv >= vec2f(0.0)) && all(prev_uv < vec2f(1.0)) && all(abs(motion) < vec2f(2.0))) {
+      result.motion = motion;
+      result.expected_depth = expected_depth;
+      result.valid = true;
+    }
+  }
+  return result;
+}
+`;
+}
 
 export interface LocalVsmDirectorySegment {
   readonly lightCount: number;
