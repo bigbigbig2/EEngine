@@ -152,6 +152,12 @@ state: current
     - `warehouse_1080p_0.67x`：`24.850 → 21.883 ms`（**`-2.97 ms` / `40.14 → 44.28 FPS`**，超理想 `2.1–2.6 ms`；闪烁 `0.44%`）。
     - `warehouse_1080p_1.00x`：`42.226 → 37.048 ms`（**`-5.18 ms` / `23.57 → 27.08 FPS`**，触顶理想 `4.2–5.2 ms`；闪烁 `0.26%`，`NativeSurface 6.244 → 0.999 ms`，`2B Fast MRT 2.012 ms`，`2B Ext MRT 0.831 ms`，`2B Depth+ID 1.293 ms`，`VT Feedback 0.065 ms`，`ImageTextureTranscoder 0.000 ms`）。
     - `warehouse_1080p_1.00x_sunbeam`：`53.377 → 48.531 ms`（**`-4.85 ms` / `11.76 → 13.07 FPS`**）。
-    - `bistro_1080p_0.67x`：`7.306 → 6.665 ms`（`-0.64 ms`）；`bistro_1080p_1.00x`：`8.509 → 7.690 ms`（**`-0.82 ms`**，`NativeSurface 4.101 → 3.108 ms`）。
-    - `sponza_1080p_0.67x`：`5.065 → 4.600 ms`（`-0.47 ms`）；`sponza_1080p_1.00x`：`7.250 → 6.578 ms`（**`-0.67 ms`**，`NativeSurface 3.110 → 2.207 ms`）。
-    - Warehouse（`1080p@1.00×`、`sunbeam`、`0.67×`）/ Bistro / Sponza 5 张截屏目视检查通过：掠射角 8× 各向异性锐利、环氧反射与桁架阴影干净、大小三角接缝 0 裂隙 0 缺像素。
+    - `bistro` / `sponza` **修正声明与真·全特效就绪基线**（`.local/validation/engine-wave2-2026-12-07/wave2-bistro-sponza-full.json`）：
+      - 此前波次 1 / 波次 2 自动化脚本因误读不存在的 `r._lastScene` 且带 120 帧逃生阀，导致 `bistro` 与 `sponza` 误在 `bootstrapShading === true`（`mrtClasses = 0`、无 VSM/GI/AO/SSSR）下采样截屏（上述 `7.690 / 6.578 ms` 仅反映 bootstrap 路径，作废）。
+      - 补跑真·全特效硬门禁基线（强制 `bootstrapShading === false`、`firstFullMaterialCompletedAtMs != null`、`mrtClasses > 0`、`fullQualityMs != null`、`view-settled`、`GI worldReady === true && backlog === 0` + 60 帧稳态 + 生产 Pass 非零断言）同时暴露并修复了 2 处真实隐性竞态：① `VirtualTextureFeedback` 在 `VirtualTextureResidency.enableQueryFeedback()` 异步管线编译完成前被 GI 调用 `beginQueryFeedback` 触发 `setPipeline(undefined)` 抛异常（在 `VirtualTextureFeedback.begin()` 增加 `isReady` 守卫，未就绪期间安全返回 `this.disabled`）；② `GiSceneLease.frame()` 补充 `productCountMismatch` 判定，避免流式加载阶段 `products.length !== generation.leases.length` 导致 `GiWorldSdf` 跳过资产目录构建。
+      - **修正后的 Wave 2 真·全特效基线（作为波次 3/4/5 唯一有效对照，0 报错）**：
+        - `bistro_1080p_0.67x`（GI+VSM+AO+TSR）：**`14.639 ms`**（p95 `15.434 ms` / `66.21 FPS`，`mrt=20`，`82.5` passes，`697.27 MiB`；`2B=1.772 ms`、`Deferred=2.661 ms`、`GI=4.284 ms`、`AO=0.196 ms`、`TSR=1.190 ms`）。
+        - `bistro_1080p_1.00x`（GI+VSM+AO）：**`21.113 ms`**（p95 `22.324 ms` / `46.50 FPS`，`mrt=20`，`80.3` passes，`789.89 MiB`；`2B=3.730 ms`、`Deferred=5.513 ms`、`GI=6.056 ms`、`AO=0.428 ms`）。
+        - `sponza_1080p_0.67x`（GI+VSM+AO+SSSR+TSR）：**`11.639 ms`**（p95 `12.359 ms` / `71.69 FPS`，`mrt=4`，`71.6` passes，`422.75 MiB`；`2B=1.123 ms`、`Deferred=2.270 ms`、`GI=4.718 ms`、`SSSR=0.404 ms`、`AO=0.186 ms`、`TSR=1.113 ms`）。
+        - `sponza_1080p_1.00x`（GI+VSM+AO+SSSR+TAA）：**`20.019 ms`**（p95 `20.527 ms` / `50.55 FPS`，`mrt=4`，`70.3` passes，`487.94 MiB`；`2B=2.247 ms`、`Deferred=5.036 ms`、`GI=7.705 ms`、`SSSR=0.701 ms`、`AO=0.412 ms`、`TAA=1.280 ms`）。
+      - 视觉验收：Warehouse（`1080p@1.00×`、`sunbeam`、`0.67×`）+ 全特效无 HUD 截屏 `wave2-bistro-1080p-100-full.png` & `wave2-sponza-1080p-100-full.png` 目视检查通过——太阳 VSM 投影锐利、GI 间接反弹与 ContactAO 接地自然、PBR 法线与 8× 各向异性清晰，0 报错。

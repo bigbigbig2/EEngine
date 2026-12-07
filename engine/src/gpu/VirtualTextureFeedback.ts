@@ -188,11 +188,24 @@ export class VirtualTextureFeedback<T> {
     void this.ready.catch(fail);
   }
 
+  /** True once all required compute pipelines have finished async compilation. */
+  get isReady(): boolean {
+    return (
+      !this.stopped &&
+      this.prepare !== undefined &&
+      this.finalize !== undefined &&
+      (!this.tileSlab || this.foldTiles !== null)
+    );
+  }
+
   begin(command: GPUCommandContext, frame: number, view: number, snapshot: T, pages: number): GPUBuffer {
     if (this.stopped || this.active) {
       throw new Error("VT feedback owner is stopped or has an unclosed frame");
     }
     this.lastFrame = frame;
+    if (!this.isReady) {
+      return this.disabled;
+    }
     for (const slot of this.slots) {
       if (slot.state !== "recovery") {
         continue;

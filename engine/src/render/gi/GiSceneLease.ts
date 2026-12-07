@@ -159,10 +159,13 @@ export class GiSceneLease {
     if (!this.scene.queryBindingsReadable(command)) {
       return;
     }
-    let stale = this.current !== null && !this.current.source.isCurrent(command);
+    const productCountMismatch =
+      this.current !== null && this.current.leases.length !== input.products.length;
+    let stale = this.current !== null && (!this.current.source.isCurrent(command) || productCountMismatch);
     const outside = this.current === null || !this.contains(input.window);
     if (
       stale &&
+      !productCountMismatch &&
       !outside &&
       input.allowInPlaceRefresh === true &&
       !input.trailingTransactions &&
