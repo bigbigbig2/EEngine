@@ -161,3 +161,47 @@ state: current
         - `sponza_1080p_0.67x`（GI+VSM+AO+SSSR+TSR）：**`11.639 ms`**（p95 `12.359 ms` / `71.69 FPS`，`mrt=4`，`71.6` passes，`422.75 MiB`；`2B=1.123 ms`、`Deferred=2.270 ms`、`GI=4.718 ms`、`SSSR=0.404 ms`、`AO=0.186 ms`、`TSR=1.113 ms`）。
         - `sponza_1080p_1.00x`（GI+VSM+AO+SSSR+TAA）：**`20.019 ms`**（p95 `20.527 ms` / `50.55 FPS`，`mrt=4`，`70.3` passes，`487.94 MiB`；`2B=2.247 ms`、`Deferred=5.036 ms`、`GI=7.705 ms`、`SSSR=0.701 ms`、`AO=0.412 ms`、`TAA=1.280 ms`）。
       - 视觉验收：Warehouse（`1080p@1.00×`、`sunbeam`、`0.67×`）+ 全特效无 HUD 截屏 `wave2-bistro-1080p-100-full.png` & `wave2-sponza-1080p-100-full.png` 目视检查通过——太阳 VSM 投影锐利、GI 间接反弹与 ContactAO 接地自然、PBR 法线与 8× 各向异性清晰，0 报错。
+
+---
+
+## 2026-12-07 · 波次 3 闭合（`7aaf068a` · 2 缓存实时 GI + 硬件 `r8unorm` 3D SDF + 1-Pass LDS 边缘稳定 + 共享 `PrevLitHistory` + 2-Pass 单瓣半分辨率混合反射）
+
+- **关键实施（完整架构闭环，旧 Owner 与管线原子退役）**：
+  1. **W3.1 硬件三线性 `r8unorm` 3D SDF + GPU-Owned 页表 + 退役 WRC**（`GiWorldSdf.ts`、`gi_world_sdf.ts`、`GiWorldTrace.ts`、`gi_world_trace.ts`、`GiSurfaceCache.ts`、`gi_surface_cache.ts`）：
+     - 忠实移植 FidelityFX SDK Brixelizer（`c6efa6bf` · MIT）紧砖内步进与空砖跳过至 `2 × 256×256×96 r8unorm` 硬件三线性 3D 图集（`12.00 MiB`，±0 显存）+ GPU-Owned 页表（`EMPTY` / `UNKNOWN` 哨兵实现空气 0 次 3D 纹理读 DDA 跳过）；Coarse 级扩至 `0.50 m` 覆盖 `±40.25 m`。
+     - 复用中心采样 `raw0` 的 **3-Tap 轴向砖内前向差分法线**（0 次页表读，法线纹理带宽 `-50%`），并新增仅遮挡阴影变体 `gi_world_trace_occluded` 供 `GiSurfaceCache` 太阳阴影射线使用。
+     - 采用分层命中容差（Fine `0.60×voxel = 0.06 m` / Coarse `0.48×voxel = 0.24 m`）与距离自适应起点偏置（`0.095 m` / `0.30 m`）；封顶 SurfaceCache 诞生精确射线半跨度 `min(1.25*s, 0.85) = 1.70 m`（淘汰 LOD 4 旧 `10 m` 长射）；超时 16 帧自动清理未消费 `NEW` cell；漫游诞生均摊为每 24 帧 `128` cell（95.8% 帧零诞生单趟 `GI/World`，冷启动 `<24` 帧 `2048` + 瞬移爆发 `256×16`）。
+     - 彻底删除 `GiWorldRadianceCache.ts`、`gi_world_radiance_cache.ts`、`gi-world-radiance-cache.test.mjs`、`gi_view_receiver.ts` 与 `gi-b1-view-receiver-gpu.mjs`。
+  2. **W3.2 2 缓存 GI + 1-Pass 无裙边 LDS 边缘稳定 + 3 Scope 合批 + 退役 Brick SH / 3-Pass SVGF / `GiRoughSpecular`**（`GiScreenProbes.ts`、`gi_screen_probe.ts`、`gi_screen_trace.ts`、`GiRenderer.ts`、`native_surface.ts`）：
+     - 忠实移植 AMD GPUOpen Capsaicin GI-1.0（`914b9159` · MIT）2 缓存结构与去遮挡双边边缘抛光：`Probe Setup` 直读 Split MRT `RT2 + scene_depth`（0 V5 解码，且移除 `placeProbes` 中触发 `NEW` 泛滥的 `gi_world_radiance` 调用）；以 **1-Pass `16×16` 无裙边 `10.2 KiB` LDS `gi_edge_stabilize`** 替换 3-Pass 像素降噪并经 ping-pong 实时槽直接输出 Anchor A6；合批为 `GI/World` + `GI/ScreenProbes` + 共享 `PrevLitHistory`；封顶 `lightingResponse` `totalSubSteps = 1`（`updateBudget = 8192` 换光 / `4096` 冷启动 / `2048` 稳态），根治 48-Pass 尖刺。
+     - 修复 `native_surface.ts` `sil_dc` 兜底要求天空边界（`sky_empty_cnt >= 2 && rel <= 0.65 && raw_nd >= 0.0`），根除远背景污染前景。
+     - 彻底删除 `GiRoughSpecular.ts`、`gi_rough_specular.ts`、`gi-g4a-rough-specular.test.mjs` 与 `gi-g4a-rough-specular-gpu.mjs`。
+  3. **W3.3 共享 `PrevLitHistory` + 2-Pass 统一单瓣半分辨率混合反射 + Option A Pass 2B 内联合成**（新增 `PrevLitHistory.ts`，重构 `SssrRuntime.ts`、`SssrAbi.ts`、`SssrDebug.ts`、`sssr_common.ts`、`sssr_intersect.ts`、`sssr_temporal.ts`、`OpaqueDeferredLightingPass.ts`、`opaque_deferred_lighting.ts`、`FrameProgram*.ts`、`RendererCore.ts`）：
+     - 新建 `PrevLitHistory.ts` 产出共享半分辨率 `prev_lit_hdr_half`（`rgba16float`），供 GI `screenResolve` 与反射 `Refl/Trace` 共用。
+     - 将 8-Pass 双瓣 SSSR 合并为 **2 个 Compute Pass Scopes（`Refl/Trace` + `Refl/Denoise`）**：清漆优先、基底回退单瓣，直读 Split MRT，`16 B` 紧凑 `SssrWorkSurface`，`1-Tap AerialPerspective` 3D LUT，`r >= 0.15` 内联 GI `octFiltered`，`r < 0.15` 按 `maxStorageBuffersPerShaderStage >= 11` 能力守卫走硬件 SDF 镜面回退；`Refl/Denoise` 融合 `10×10` LDS 粗糙度自适应预滤波（`r < 0.08` 旁路）与 FFX 双运动 + 无损 Identity 时域累积；在 Pass 2B 以 Option A 内联 4-Tap 双边合成并删除 `deferred_gi_eval_specular`。
+     - 彻底删除 `sssr_work_prepare.ts`、`sssr_classify.ts`、`sssr_prepare.ts`、`sssr_spatial.ts`、`sssr_composite.ts`、`reflectionReceivers`、`LobeResources[1]` 与 `SSSR/corrected opaque`。
+- **否决方案与实测回溯**：
+  - **否决 4-Tap 对角线四面体法线**：斜对角偏移在砖边界高频跨砖触发额外页表读与纹理带宽；改用复用中心 `raw0` 的 3-Tap 轴向砖内差分法线（0 页表读、`-50%` 带宽）且 `gi-sdf-trace` 法线精度达 `100%`。
+  - **否决 `fineMaxT = 4.5 m` 硬截断**：切断 Sponza 4–8 m 拱门阳光穿透，使 `gate6LightChange` 响应退化至 `0.818 s > 0.5 s`；保持 Fine 全程穿透 + Coarse `0.48×voxel` 分层容差后换光首响降至 **`0.058 s`**。
+  - **否决 `steadyCap = 32` SDF 合成限幅**：漫游期间持续滞留 `buildBacklog = 2,408` 导致每帧不断写入 SDF；恢复高效合成吞吐并将 SurfaceCache 漫游诞生改为每 24 帧均摊 `128` cell 后，95.8% 帧为零诞生单趟 `GI/World`。
+  - **否决 `gi_edge_stabilize` 采用 `14×14` 有效区 + 1 px 裙边**：浪费 38.3% Workgroup 线程；改为 `16×16` 无裙边（`10,240 B <= 16 KiB` LDS），边缘像素回退直接 `textureLoad`。
+  - **修复 `oracleViewResources()` ping-pong 陈旧槽位**：直接返回初始化期固定 `slot 0` 导致帧间读到前一帧的旧输出（`Dolly 0.115 / Pan 0.221`）；改为实时 getter 暴露当前写入槽后骤降至 **`Dolly 0.0168 / Pan 0.0470`**。
+- **验证与实测（`.local/validation/engine-wave3-2026-12-07/wave3-results.json`，NVIDIA Turing 串行，0 报错）**：
+  - 静态与合同：`tsc --noEmit`（0 错）、`npm --prefix engine run build:test`、`npm run check:docs` PASS；点名运行波次 3 直接相关 13 份 Node 单测/合同测试全部 PASS（含 `sssr`, `gi-screen-probe`, `gi-surface-cache-key`, `gi-world-sdf-scroll`, `gi-native-surface-upsample`, `gi-g5-architecture`, `gi-g7-architecture`, `gi-rigorous-overhaul`, `frame-program`, `m2-surface-directional-vt`, `opaque-deferred-lighting`, `gi-cpu-gpu-pipeline-sim`, `gi-modular-lumen`；按规则未跑全库测试）。
+  - 真机 WebGPU Oracle（严格串行，**11/11 全 PASS**，0 GPU 校验错；注：`gi-light-change` 为已退役 B1 `GiViewGather` 旧用例，现役换光收敛由 `gi-g2-sponza` `gate6LightChange` 实机验证）：
+    - `gi-sdf-trace`（`classification=100%`, `tAccuracy=100%`, `normal=100%`, `escapes=100%`, `0.1/0.2 m` 薄板 `4/4`, `misclassifiedEscape=0`）；
+    - `gi-surface-cache`（`8/9 = 88.9%`, **封闭漏光 `0.00913%`** 较波次 2 `0.115%` 优 **12×**）；
+    - `gi-screen-probe`（`back-wall`/`shaded-floor`/`litHistoryFootprint`/`historyRetirement`/`edgeSampling wrongDepth=0.000267` 全 PASS）；
+    - `gi-g2-sponza`（1920×1080 `1.00×` 全门 PASS：冷启动 `0.127 s <= 3.0 s`；黑块 `atrium 0.00% / arcade 0.025% / upper 0.257% <= 1%`；`Static CV = 0.0237` / **`Dolly p95 = 0.0168`** / `Pan p95 = 0.0470`；换光 `totalSubSteps=1` 首响 `0.058 s <= 0.5 s` / 恢复 `2.564 s <= 3.0 s`；配对 1080p **`deltaScopeP50 = 4.195 ms`** vs W2 `4.77 ms`、**`deltaScopeP95 = 5.735 ms <= 6.0 ms`**）；
+    - `gi-g3a-local-invalidation`（9/9）、`gi-g3b-local-lights`（6/6）、`gi-toggle`（`762 ms`, 0 recompile）、`multi-view`、`surface-weather-w7`（Zero-PSO 湿滑联动）、`sssr-algorithm`（2 Pass、清漆优先、4× 曝光缩放）、`sssr-production`（7/7：Option A 内联合成 `24×` 地面反射跳变、清漆优先、GI+SSSR 协同、运动/resize、8 调试视图、干净关闭）全 PASS。
+  - **三场景真·全特效就绪 Turing 实测对比（波次 2 `72d9ae70` → 波次 3，全场景验证 `bootstrapShading=false && mrtClasses>0 && giWorldReady && giBacklog=0` + 60 帧稳态，0 报错）**：
+    - `sponza_1080p_1.00x`：`20.019 → 15.915 ms`（**`-4.104 ms / -20.5%`**，`50.55 → 61.29 FPS`；GI `7.705 → 4.864 ms (-36.9%)`，Refl `0.701 → 0.553 ms (-21.1%)`，Deferred `5.036 → 4.093 ms (-18.7%)`，活跃 Pass `70.3 → 46.3 (-24.0)`，显存 `487.94 → 448.36 MiB (-39.58 MiB)`）。
+    - `sponza_1080p_0.67x`：`11.639 → 9.478 ms`（**`-2.161 ms / -18.6%`**，`71.69 → 74.05 FPS`；GI `4.718 → 3.558 ms`，Refl `0.404 → 0.324 ms`，Deferred `2.270 → 1.775 ms`，活跃 Pass `71.6 → 47.3 (-24.3)`，显存 `422.75 → 402.26 MiB (-20.49 MiB)`）。
+    - `bistro_1080p_1.00x`：`21.113 → 19.402 ms`（**`-1.711 ms / -8.1%`**，`46.50 → 50.41 FPS`，`mrt=20`；GI `6.056 → 4.324 ms (-28.6%)`，Deferred `5.513 → 5.175 ms`，活跃 Pass `80.3 → 62.7 (-17.6)`）。
+    - `bistro_1080p_0.67x`：`14.639 → 13.319 ms`（**`-1.320 ms / -9.0%`**，`66.21 → 72.02 FPS`；GI `4.284 → 2.834 ms (-33.8%)`，Deferred `2.661 → 2.489 ms`，活跃 Pass `82.5 → 64.3 (-18.2)`）。
+    - `warehouse_1080p_1.00x`：`37.048 → 34.963 ms`（**`-2.085 ms / -5.6%`**，`27.08 → 28.49 FPS`；**GI `3.949 → 2.635 ms (-33.3%)`**、**Refl `3.436 → 1.818 ms (-47.1%)`**，GI+Refl 合计 `-2.932 ms (-39.7%)`，闪烁 `>4=0.29% / >12=0.05%`）。
+    - `warehouse_1080p_1.00x_sunbeam`：`48.531 → 45.971 ms`（**`-2.560 ms / -5.3%`**；GI `4.250 → 2.692 ms (-36.7%)`，Refl `3.547 → 1.792 ms (-49.5%)`）。
+    - `warehouse_1080p_0.67x`：`21.883 → 21.239 ms`（`-0.644 ms`，`44.28 → 45.91 FPS`；GI `2.296 → 1.346 ms (-41.4%)`，Refl `1.716 → 0.924 ms (-46.2%)`，闪烁 `>4=0.48% / >12=0.15%`）。
+    - `warehouse_720p_0.67x`：`13.029 → 12.169 ms`（`-0.860 ms`，`72.07 FPS`；GI `1.445 → 0.715 ms (-50.5%)`，Refl `0.907 → 0.481 ms (-47.0%)`，闪烁 `>4=0.77% / >12=0.25%`）。
+  - **显存与净省口径说明**：波次 3 相对 P1-M1 前基线累计卸载 ~85+ MiB（其中 `reflectionReceivers` 33.2 MiB 已在 P1-M1 预先砍半）；相对波次 2 实测在 Sponza 1080p 净降 `-39.58 MiB`（`transientPool -39.59 MiB`）。Warehouse GI+Refl 基线仅 `7.39 ms`，故 `-39.7%` 提速折合整帧 `-2.09 ~ -2.56 ms`（Sponza GI 权重更高，整帧达 `-4.10 ms`），全部子系统单耗与画质指标均达标或优于设计目标。
+  - **视觉验收**：5 张 1080p 无 HUD 截屏（`wave3-warehouse-1080p-067-pallets.png`、`wave3-warehouse-1080p-100-pallets.png`、`wave3-warehouse-1080p-100-sunbeam.png`、`wave3-bistro-1080p-100-full.png`、`wave3-sponza-1080p-100-full.png`）与波次 2 同机位逐张对照完好——Bistro 与波次 2 视觉一致，Sponza 暗拱门二次反弹更干净丰富，Warehouse 环氧地坪清漆反射与光束锐利无闪烁、0 `16×16` 块状漏光与远景黑崖，0 报错。
