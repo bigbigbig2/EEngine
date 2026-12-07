@@ -239,6 +239,39 @@ fn deferred_pack_mrt(
   }
   return DeferredPackedMrt(rt0, rt1, rt2, rt3, has_ext);
 }
+
+struct DeferredPackedFastMrt {
+  rt0: vec4f,
+  rt1: vec4f,
+  rt2: vec2u,
+}
+
+fn deferred_pack_mrt_fast(
+  diffuse: vec3f,
+  specular_f0: vec3f,
+  roughness: f32,
+  occlusion: f32,
+  mapped_normal: vec3f,
+  geometry_normal: vec3f,
+  seed_meta: u32,
+  receives_shadow: bool,
+  frame_index: u32
+) -> DeferredPackedFastMrt {
+  let diff_enc = sqrt(clamp(diffuse, vec3f(0.0), vec3f(1.0)));
+  let f0_enc = sqrt(clamp(specular_f0, vec3f(0.0), vec3f(1.0)));
+  let frame_tag = (frame_index & ${OPAQUE_DEFERRED_FRAME_TAG_MASK}u) << ${OPAQUE_DEFERRED_FRAME_TAG_SHIFT}u;
+  let geom_oct8 = deferred_pack_oct8(geometry_normal);
+  let flags = ${OPAQUE_DEFERRED_FLAG_VALID}u |
+    frame_tag |
+    select(0u, ${OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW}u, receives_shadow) |
+    ((seed_meta & 7u) << 3u) |
+    (geom_oct8 << 8u);
+  return DeferredPackedFastMrt(
+    vec4f(diff_enc, clamp(occlusion, 0.0, 1.0)),
+    vec4f(f0_enc, clamp(roughness, 0.04, 1.0)),
+    vec2u(pack2x16snorm(deferred_oct_encode(mapped_normal)), flags)
+  );
+}
 `;
 
 /** Lightweight Split MRT RT2 normal reader for ContactAO / GI (reads ONLY 8 B/px `RT2`, never RT0/RT1/RT3). */

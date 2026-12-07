@@ -53,10 +53,14 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups) grid:
   let len0_sq = dot(c0, c0);
   let len1_sq = dot(c1, c1);
   let len2_sq = dot(c2, c2);
+  let xy = abs(dot(c0, c1));
+  let xz = abs(dot(c0, c2));
+  let yz = abs(dot(c1, c2));
   let max_sq = max(len0_sq, max(len1_sq, len2_sq));
   let min_sq = min(len0_sq, min(len1_sq, len2_sq));
-  let conservative_scale = sqrt(max(max_sq, 0.0));
-  let ortho_err = max(abs(dot(c0, c1)), max(abs(dot(c1, c2)), abs(dot(c2, c0))));
+  let gershgorin_sq = max(len0_sq + xy + xz, max(len1_sq + xy + yz, len2_sq + xz + yz));
+  let conservative_scale = sqrt(max(gershgorin_sq, 0.0)) * 1.0000009536743164;
+  let ortho_err = max(xy, max(yz, xz));
   let non_uniform = (max_sq - min_sq) > max_sq * 1e-4 || ortho_err > max_sq * 1e-4;
   var flags = instance.flags & ~(
     GPU_FRAME_INSTANCE_FLAG_MOTION_INVALID |

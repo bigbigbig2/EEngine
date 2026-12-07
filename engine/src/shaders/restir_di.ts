@@ -897,7 +897,8 @@ fn restir_wg_eval_mode_a(
   alpha_min: f32,
   spec_boost_w: f32,
   relaxed_hemi: bool,
-  need_top2: bool
+  need_top2: bool,
+  distinct_refl_n: bool
 ) -> vec2f {
   let info = wg_lights[idx].light_info;
   let lum = wg_lights[idx].color_luma.w;
@@ -920,13 +921,13 @@ fn restir_wg_eval_mode_a(
       dot(-to_point, normal) +
       abs(dot(right_aux.xyz, normal)) +
       abs(dot(up_inv_ry.xyz, normal));
-    let max_z_r = select(
-      max_z_n,
-      dot(-to_point, refl_n) +
+    var max_z_r = max_z_n;
+    if (need_top2 && distinct_refl_n) {
+      max_z_r =
+        dot(-to_point, refl_n) +
         abs(dot(right_aux.xyz, refl_n)) +
-        abs(dot(up_inv_ry.xyz, refl_n)),
-      need_top2
-    );
+        abs(dot(up_inv_ry.xyz, refl_n));
+    }
     let pass_phat = relaxed_hemi || max_z_n > 0.0;
     let pass_mrp = need_top2 && max_z_r > 0.0;
     if (!pass_phat && !pass_mrp) {
@@ -1055,7 +1056,8 @@ export function restirShadeHelpersWgsl(
   localShadows: boolean,
   localContactShadows: boolean,
   wgOnly = false,
-  wgCap: 16 | 32 = wgOnly ? 16 : 32
+  wgCap: 16 | 32 = wgOnly ? 16 : 32,
+  leanCoarse = false
 ): string {
   const localShadowEval = localShadows
     ? `if (shadow > 0.0 && (light_flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u && lighting_ranges.local_shadow_meta.w > 0u) {
@@ -1232,7 +1234,10 @@ fn restir_shade_preshadowed_split(
       abs(dot(right_aux.xyz, n)) +
       abs(dot(up_inv_ry.xyz, n));
     if (max_z_n <= 0.0) {
-      let max_z_coat = select(
+      ${
+        leanCoarse
+          ? "return out;"
+          : `let max_z_coat = select(
         -1.0,
         dot(-to_point, material.coatNormal) +
           abs(dot(right_aux.xyz, material.coatNormal)) +
@@ -1241,6 +1246,7 @@ fn restir_shade_preshadowed_split(
       );
       if (max_z_coat <= 0.0) {
         return out;
+      }`
       }
     }
     let u = clamp(dot(to_point, right_aux.xyz) * right_aux.w, -1.0, 1.0);
@@ -1289,17 +1295,24 @@ fn restir_shade_preshadowed_split(
       if (eval_base_spec) {
         let max_spec_f = max(ctx.spec_fresnel.x, max(ctx.spec_fresnel.y, ctx.spec_fresnel.z));
         var f_spec = f_diff;
-        if (material.roughness < 0.58 || max_spec_f > 0.08 || !eval_diffuse) {
+        if (material.roughness < 0.55 || max_spec_f > 0.08 || !eval_diffuse) {
           f_spec = ltc_eval_spec_quad(p0, p1, p2, p3, ctx.inv_m, behind);
         }
         out.base_spec = eff_radiance * ctx.spec_fresnel * (f_spec * ctx.base_attenuation);
       }
-      if (eval_coat_spec && ctx.has_coat && ctx.same_coat_normal) {
+      ${
+        leanCoarse
+          ? ""
+          : `if (eval_coat_spec && ctx.has_coat && ctx.same_coat_normal) {
         let coat_f = ltc_eval_spec_quad(p0, p1, p2, p3, ctx.coat_inv_m, behind);
         out.coat_spec = eff_radiance * (ctx.coat_fresnel * coat_f);
+      }`
       }
     }
-    if (eval_coat_spec && ctx.has_coat && !ctx.same_coat_normal) {
+    ${
+      leanCoarse
+        ? ""
+        : `if (eval_coat_spec && ctx.has_coat && !ctx.same_coat_normal) {
       let cn = material.coatNormal;
       let c0 = vec3f(dot(d0, ctx.ct1), dot(d0, ctx.ct2), dot(d0, cn));
       let c1 = vec3f(dot(d1, ctx.ct1), dot(d1, ctx.ct2), dot(d1, cn));
@@ -1309,6 +1322,7 @@ fn restir_shade_preshadowed_split(
         let coat_f = ltc_eval_spec_quad(c0, c1, c2, c3, ctx.coat_inv_m, behind);
         out.coat_spec = eff_radiance * (ctx.coat_fresnel * coat_f);
       }
+    }`
     }
   } else {
     let incident = ${pointSpotExpr};
@@ -1316,9 +1330,13 @@ fn restir_shade_preshadowed_split(
       return out;
     }
     let can_light =
-      dot(geometry.shading_normal, incident.direction) > 0.0 ||
+      dot(geometry.shading_normal, incident.direction) > 0.0${
+        leanCoarse
+          ? ";"
+          : ` ||
       material.translucencyWeight > 0.0 ||
-      (material.coatFactor > 0.0 && dot(material.coatNormal, incident.direction) > 0.0);
+      (material.coatFactor > 0.0 && dot(material.coatNormal, incident.direction) > 0.0);`
+      }
     if (!can_light) {
       return out;
     }
@@ -1328,18 +1346,26 @@ fn restir_shade_preshadowed_split(
     let base_att = response.base_attenuation;
     if (eval_diffuse) {
       let direct_diff_brdf = response.diffuse * RECIPROCAL_PI;
-      var transmitted = vec3f(0.0);
+      ${
+        leanCoarse
+          ? `out.diffuse = eff_irrad * (direct_diff_brdf * response.no_l * base_att);`
+          : `var transmitted = vec3f(0.0);
       if (response.has_subsurface) {
         let scattered = response.translucency * (response.subsurface * RECIPROCAL_PI);
         transmitted = eff_irrad * scattered * base_att;
       }
-      out.diffuse = eff_irrad * (direct_diff_brdf * response.no_l * base_att) + transmitted;
+      out.diffuse = eff_irrad * (direct_diff_brdf * response.no_l * base_att) + transmitted;`
+      }
     }
     if (eval_base_spec) {
       out.base_spec = eff_irrad * (response.no_l * base_att) * response.specular;
     }
-    if (eval_coat_spec && response.has_coat) {
+    ${
+      leanCoarse
+        ? ""
+        : `if (eval_coat_spec && response.has_coat) {
       out.coat_spec = eff_irrad * response.coat_no_l * response.coat_brdf;
+    }`
     }
   }
   let total = out.diffuse + out.base_spec + out.coat_spec;

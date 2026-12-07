@@ -909,50 +909,41 @@ fn native_visibility_fragment(fragment: NativeMrtVertex) -> NativeMrtOutput {
   native_init_constant_offset();
   let pixel = vec2u(fragment.position.xy);
   settings.source = vec4u(view.mrt_params.x, 0u, 0u, view.mrt_params.w & 1u);
-  ${
-    usesVt
-      ? `native_vt_pixel = pixel;
-  let vt_phase = view.mrt_params.y & 63u;
-  let vt_local = (pixel.x & 7u) | ((pixel.y & 7u) << 3u);
-  native_vt_feedback_active = (view.mrt_params.w & 2u) != 0u && (vt_local == vt_phase);
-  native_vt_miss_active = (view.mrt_params.w & 2u) != 0u;
-  ${
-    program.virtualTextureScreenPriority
-      ? `let vt_vp_packed = bitcast<u32>(view.camera_position.w);
-  let vt_vp_dims = vec2f(f32(vt_vp_packed & 0xffffu), f32(vt_vp_packed >> 16u));
-  native_vt_important = all(abs(vec2f(pixel) + vec2f(0.5) - vt_vp_dims * 0.5) < vt_vp_dims * 0.25);`
-      : ""
-  }`
-      : ""
-  }
+  ${usesVt ? "native_vt_pixel = pixel;" : ""}
   let entry = native_material_entry(fragment.material);
-  let pos_dx = dpdx(fragment.world_position.xyz);
-  let pos_dy = dpdy(fragment.world_position.xyz);
-  let geometric = native_safe_normal(cross(pos_dy, pos_dx), vec3f(0.0, 0.0, 1.0));
-  let unflipped = native_safe_normal(fragment.normal.xyz, geometric);
-  let flip = (fragment.flags & 16u) != 0u && dot(unflipped, view.camera_position.xyz - fragment.world_position.xyz) < 0.0;
-  let normal = select(unflipped, -unflipped, flip);
-  let world_dn_dx = dpdx(normal);
-  let world_dn_dy = dpdy(normal);
-  let spec_aa_var = min(0.18, 0.25 * (dot(world_dn_dx, world_dn_dx) + dot(world_dn_dy, world_dn_dy)));
-  ${
-    needsTangent
-      ? `let uv0_dx = dpdx(fragment.uv0);
-  let uv0_dy = dpdy(fragment.uv0);
-  let fallback_t = native_safe_normal(cross(select(vec3f(0.0, 0.0, 1.0), vec3f(0.0, 1.0, 0.0), abs(unflipped.z) > 0.99), unflipped), vec3f(1.0, 0.0, 0.0));
-  var unflipped_tangent = fallback_t;
-  var tangent_w = 1.0;
-  if (abs(fragment.tangent.w) >= 0.5) {
-    unflipped_tangent = native_safe_normal(fragment.tangent.xyz - unflipped * dot(unflipped, fragment.tangent.xyz), fallback_t);
-    tangent_w = fragment.tangent.w;
-  } else {
-    let implicit_t = frame_implicit_tangent_from_edges_v5(pos_dx, pos_dy, uv0_dx, uv0_dy, unflipped);
-    unflipped_tangent = implicit_t.xyz;
-    tangent_w = implicit_t.w;
-  }
-  let tangent = select(unflipped_tangent, -unflipped_tangent, flip);
-  let basis = mat3x3f(tangent, cross(normal, tangent) * tangent_w, normal);`
-      : ""
+  var normal = vec3f(0.0, 0.0, 1.0);
+  var geometric = vec3f(0.0, 0.0, 1.0);
+  var spec_aa_var = 0.0;
+  ${needsTangent ? "var basis = mat3x3f(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), vec3f(0.0, 0.0, 1.0));" : ""}
+  {
+    let pos_dx = dpdx(fragment.world_position.xyz);
+    let pos_dy = dpdy(fragment.world_position.xyz);
+    geometric = native_safe_normal(cross(pos_dy, pos_dx), vec3f(0.0, 0.0, 1.0));
+    let unflipped = native_safe_normal(fragment.normal.xyz, geometric);
+    let flip = (fragment.flags & 16u) != 0u && dot(unflipped, view.camera_position.xyz - fragment.world_position.xyz) < 0.0;
+    normal = select(unflipped, -unflipped, flip);
+    let world_dn_dx = dpdx(normal);
+    let world_dn_dy = dpdy(normal);
+    spec_aa_var = min(0.18, 0.25 * (dot(world_dn_dx, world_dn_dx) + dot(world_dn_dy, world_dn_dy)));
+    ${
+      needsTangent
+        ? `let uv0_dx = dpdx(fragment.uv0);
+    let uv0_dy = dpdy(fragment.uv0);
+    let fallback_t = native_safe_normal(cross(select(vec3f(0.0, 0.0, 1.0), vec3f(0.0, 1.0, 0.0), abs(unflipped.z) > 0.99), unflipped), vec3f(1.0, 0.0, 0.0));
+    var unflipped_tangent = fallback_t;
+    var tangent_w = 1.0;
+    if (abs(fragment.tangent.w) >= 0.5) {
+      unflipped_tangent = native_safe_normal(fragment.tangent.xyz - unflipped * dot(unflipped, fragment.tangent.xyz), fallback_t);
+      tangent_w = fragment.tangent.w;
+    } else {
+      let implicit_t = frame_implicit_tangent_from_edges_v5(pos_dx, pos_dy, uv0_dx, uv0_dy, unflipped);
+      unflipped_tangent = implicit_t.xyz;
+      tangent_w = implicit_t.w;
+    }
+    let tangent = select(unflipped_tangent, -unflipped_tangent, flip);
+    basis = mat3x3f(tangent, cross(normal, tangent) * tangent_w, normal);`
+        : ""
+    }
   }
   var inputs: NativeMaterialInputs;
   ${inputAssignments}
@@ -960,26 +951,47 @@ fn native_visibility_fragment(fragment: NativeMrtVertex) -> NativeMrtOutput {
   // Step 1a Depth+ID already alpha-tested masked pixels; depthCompare=="equal" preserves hardware Early-Z with zero discard.
   let base = max(${vector("baseColor", "vec3f(1.0)")}, vec3f(0.0));
   let metallic = clamp(${scalar("metallic", "0.0")}, 0.0, 1.0);
-  var material: StandardMaterial;
-  material.diffuse = base * (1.0 - metallic);
+  let base_diffuse = base * (1.0 - metallic);
   let base_roughness = clamp(${scalar("roughness", "1.0")}, 0.04, 1.0);
-  material.roughness = clamp(sqrt(base_roughness * base_roughness + spec_aa_var), 0.04, 1.0);
-  material.occlusion = clamp(${scalar("occlusion", "1.0")}, 0.0, 1.0);
+  let eff_roughness = clamp(sqrt(base_roughness * base_roughness + spec_aa_var), 0.04, 1.0);
+  let eff_occlusion = clamp(${scalar("occlusion", "1.0")}, 0.0, 1.0);
   let ior = max(${scalar("ior", "1.5")}, 1.0);
   let f0 = (ior - 1.0) / (ior + 1.0);
-  material.specularF0 = mix(vec3f(f0 * f0), base, metallic) * clamp(${scalar("specularWeight", "1.0")}, 0.0, 1.0) * max(${vector("specularColor", "vec3f(1.0)")}, vec3f(0.0));
+  let eff_specular_f0 = mix(vec3f(f0 * f0), base, metallic) * clamp(${scalar("specularWeight", "1.0")}, 0.0, 1.0) * max(${vector("specularColor", "vec3f(1.0)")}, vec3f(0.0));
+  var mapped_normal = ${hasBaseNormal ? `select(normal, native_safe_normal(basis * ${vector("normalTS", "vec3f(0.0, 0.0, 1.0)")}, normal), ${scalar("normalTSValidity", "1.0")} > 0.5)` : "normal"};
+  let receives_shadow = (fragment.flags & ${GPU_INSTANCE_FLAGS.ReceivesShadow}u) != 0u;
+  let deferred_motion_ok = (fragment.flags & GPU_FRAME_INSTANCE_FLAG_MOTION_INVALID) == 0u && entry.value_revision != 0u;
+  let deferred_seed_meta = select(0u, 1u, deferred_motion_ok) | (${masked ? "4u" : "0u"});
+  ${
+    !isExtended && !surfaceWeather && !foliageOptics
+      ? `let packed = deferred_pack_mrt_fast(
+    base_diffuse,
+    eff_specular_f0,
+    eff_roughness,
+    eff_occlusion,
+    mapped_normal,
+    normal,
+    deferred_seed_meta,
+    receives_shadow,
+    view.mrt_params.y
+  );
+  return NativeMrtOutput(packed.rt0, packed.rt1, packed.rt2);`
+      : `var material: StandardMaterial;
+  material.diffuse = base_diffuse;
+  material.roughness = eff_roughness;
+  material.occlusion = eff_occlusion;
+  material.specularF0 = eff_specular_f0;
   material.specularF90 = 1.0;
   material.energyCompensation = vec3f(1.0);
-  material.emissive = ${vector("emissive", "vec3f(0.0)")};
-  material.translucency = ${vector("translucencyColor", "vec3f(0.0)")};
-  material.translucencyWeight = clamp(${scalar("translucencyWeight", "0.0")}, 0.0, 1.0);
-  material.subsurfacePower = clamp(${scalar("subsurfacePower", "12.0")}, 0.5, 64.0);
-  material.subsurfaceThickness = clamp(${scalar("subsurfaceThickness", "0.35")}, 0.0, 1.0);
-  material.coatFactor = clamp(${scalar("coatWeight", "0.0")}, 0.0, 1.0);
-  let base_coat_roughness = clamp(${scalar("coatRoughness", "1.0")}, 0.04, 1.0);
-  material.coatRoughness = clamp(sqrt(base_coat_roughness * base_coat_roughness + spec_aa_var), 0.04, 1.0);
-  material.coatNormal = ${hasCoatNormal ? `select(normal, native_safe_normal(basis * ${vector("coatNormalTS", "vec3f(0.0, 0.0, 1.0)")}, normal), ${scalar("coatNormalTSValidity", "1.0")} > 0.5)` : "normal"};
-  var mapped_normal = ${hasBaseNormal ? `select(normal, native_safe_normal(basis * ${vector("normalTS", "vec3f(0.0, 0.0, 1.0)")}, normal), ${scalar("normalTSValidity", "1.0")} > 0.5)` : "normal"};
+  material.emissive = ${isExtended ? vector("emissive", "vec3f(0.0)") : "vec3f(0.0)"};
+  material.translucency = ${isExtended ? vector("translucencyColor", "vec3f(0.0)") : "vec3f(0.0)"};
+  material.translucencyWeight = ${isExtended ? `clamp(${scalar("translucencyWeight", "0.0")}, 0.0, 1.0)` : "0.0"};
+  material.subsurfacePower = ${isExtended ? `clamp(${scalar("subsurfacePower", "12.0")}, 0.5, 64.0)` : "12.0"};
+  material.subsurfaceThickness = ${isExtended ? `clamp(${scalar("subsurfaceThickness", "0.35")}, 0.0, 1.0)` : "0.35"};
+  material.coatFactor = ${isExtended ? `clamp(${scalar("coatWeight", "0.0")}, 0.0, 1.0)` : "0.0"};
+  let base_coat_roughness = ${isExtended ? `clamp(${scalar("coatRoughness", "1.0")}, 0.04, 1.0)` : "1.0"};
+  material.coatRoughness = ${isExtended ? "clamp(sqrt(base_coat_roughness * base_coat_roughness + spec_aa_var), 0.04, 1.0)" : "1.0"};
+  material.coatNormal = ${isExtended && hasCoatNormal ? `select(normal, native_safe_normal(basis * ${vector("coatNormalTS", "vec3f(0.0, 0.0, 1.0)")}, normal), ${scalar("coatNormalTSValidity", "1.0")} > 0.5)` : "normal"};
   let position = fragment.world_position.xyz;
   ${
     foliageOptics
@@ -1024,18 +1036,17 @@ fn native_visibility_fragment(fragment: NativeMrtVertex) -> NativeMrtOutput {
       : ""
   }
   ${
-    foliageOptics
-      ? `var canopy_atten = 1.0;
+    isExtended
+      ? `${
+          foliageOptics
+            ? `var canopy_atten = 1.0;
   if (foliage_canopy.valid > 0.5 && material.translucencyWeight > 0.01) {
     canopy_atten = mix(0.32, 1.0, foliage_canopy.canopy_ao);
   }`
-      : "let canopy_atten = 1.0;"
-  }
+            : "let canopy_atten = 1.0;"
+        }
   let lighting_mode = view.mrt_params.z;
   let base_radiance = select(vec3f(0.0), max(material.emissive, vec3f(0.0)), lighting_mode == 0u || lighting_mode == 8u);
-  let receives_shadow = (fragment.flags & ${GPU_INSTANCE_FLAGS.ReceivesShadow}u) != 0u;
-  let deferred_motion_ok = (fragment.flags & GPU_FRAME_INSTANCE_FLAG_MOTION_INVALID) == 0u && entry.value_revision != 0u;
-  let deferred_seed_meta = select(0u, 1u, deferred_motion_ok) | (${masked ? "4u" : "0u"});
   let packed = deferred_pack_mrt(
     material,
     mapped_normal,
@@ -1046,7 +1057,21 @@ fn native_visibility_fragment(fragment: NativeMrtVertex) -> NativeMrtOutput {
     receives_shadow,
     view.mrt_params.y
   );
-  return NativeMrtOutput(packed.rt0, packed.rt1, packed.rt2${isExtended ? ", packed.rt3" : ""});
+  return NativeMrtOutput(packed.rt0, packed.rt1, packed.rt2, packed.rt3);`
+      : `let packed = deferred_pack_mrt_fast(
+    material.diffuse,
+    material.specularF0,
+    material.roughness,
+    material.occlusion,
+    mapped_normal,
+    normal,
+    deferred_seed_meta,
+    receives_shadow,
+    view.mrt_params.y
+  );
+  return NativeMrtOutput(packed.rt0, packed.rt1, packed.rt2);`
+  }`
+  }
 }
 `;
   const read = (binding: number, visibility: number): GPUBindGroupLayoutEntry => ({

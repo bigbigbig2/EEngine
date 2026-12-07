@@ -692,6 +692,8 @@ export interface ViewGeometryFrame {
   readonly viewportWidth: number;
   readonly worldToClipMatrix?: ArrayLike<number>;
   readonly sse: number;
+  /** Conservative radial periphery SSE boost packed into `camera_position.w` (0 disables; forced 0 in shadow/ortho views). */
+  readonly peripherySseBoost?: number;
   readonly generation: number;
   readonly feedbackFrame: number;
   readonly coverageTemporal?: boolean;
@@ -2554,6 +2556,7 @@ export class ViewGeometryExecution {
       {
         viewportWidth: frame.viewportWidth,
         coneEnabled,
+        peripherySseBoost: shadowMode ? 0 : Math.max(0, frame.peripherySseBoost ?? 0),
         pageDemandFlags: frame.demandFlags ?? 0x1ffff,
         pageDemandMaskWordCount: maskWords
       }
@@ -2988,7 +2991,6 @@ export class ViewGeometryExecution {
       command,
       () => {
         const encoder = command.gpu_encoder;
-        this.encodeRoute(encoder, recovery);
         // Render Pass 1: HW Large-Tri Depth+ID Prepass + HW VisBuffer (merged into 1 pass!).
         // On Recovery, closer HW triangles overwrite stale Pass-1 SW VisibilityKey with MRT-flagged key + instance_id.
         const hwPass = beginNativeRenderPass(encoder, scheme2bActive ? 363 : 255, {
@@ -3142,7 +3144,8 @@ export class ViewGeometryExecution {
         first = false;
       },
       recovery,
-      currentHzb
+      currentHzb,
+      true
     );
     if (first && !recovery) {
       const clearAttachments: GPURenderPassColorAttachment[] = [
@@ -3223,7 +3226,8 @@ export class ViewGeometryExecution {
     command: GPUCommandContext,
     consume: (first: boolean) => void,
     recovery = false,
-    currentHzb?: GPUTextureView
+    currentHzb?: GPUTextureView,
+    fuseRoute = false
   ): void {
     const frame = this.#frame;
     if (!frame || this.#destroyed) throw new Error("View geometry is not frozen for this frame");
@@ -3280,6 +3284,9 @@ export class ViewGeometryExecution {
       pass.dispatchWorkgroupsIndirect(this.#dispatchArguments, VIEW_GEOMETRY_DISPATCH_OFFSETS.selectGroups);
       pass.setPipeline(this.#pack.finishGroups.requirePrepared());
       pass.dispatchWorkgroups(1);
+      if (fuseRoute) {
+        this.encodeRouteIntoPass(pass, recovery);
+      }
       pass.end();
       consume(first);
       first = false;
@@ -3311,9 +3318,11 @@ export class ViewGeometryExecution {
     this.selectBatches(
       command,
       (first) => {
-        this.encodeRoute(encoder);
         consume(first);
-      }
+      },
+      false,
+      undefined,
+      true
     );
     if (cacheableSingleBatch && frame) {
       this.#packetEncoder = encoder;
@@ -3321,8 +3330,7 @@ export class ViewGeometryExecution {
     }
   }
 
-  private encodeRoute(encoder: GPUCommandEncoder, recovery = false): void {
-    const pass = beginNativeComputePass(encoder, 249, { label: "Geometry/SW+HW cluster routing" });
+  private encodeRouteIntoPass(pass: GPUComputePassEncoder, recovery = false): void {
     pass.setBindGroup(0, recovery ? this.#routeRecoveryGroup : this.#routeGroup);
     pass.setBindGroup(1, this.#dispatchGroup);
     pass.setPipeline(this.#pack.prepareRoute.requirePrepared());
@@ -3342,7 +3350,6 @@ export class ViewGeometryExecution {
       pass.setPipeline(this.#pack.finalizeHwCull.requirePrepared());
       pass.dispatchWorkgroups(1);
     }
-    pass.end();
   }
 
   private encodeSwRasterAndMerge(

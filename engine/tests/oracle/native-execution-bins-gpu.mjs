@@ -78,7 +78,7 @@ export async function runNativeExecutionBinsGpuOracle(device) {
       for (let slot = 0; slot < slots; slot++) {
         const at = slot * GPU_FRAME_INSTANCE_STRIDE / 4;
         instances[at + GPU_FRAME_INSTANCE_OFFSETS.generation / 4] = generation;
-        instances[at + 1] = slot;
+        instances[at + GPU_FRAME_INSTANCE_OFFSETS.materialAndBin / 4] = slot;
       }
       const directory = new Uint32Array(slots * 8);
       for (let slot = 0; slot < slots; slot++) {
@@ -87,7 +87,7 @@ export async function runNativeExecutionBinsGpuOracle(device) {
       }
       if (fixture.malformed) {
         directory[(slots - 2) * 8 + 3] = 0xffffffff;
-        instances[(slots - 1) * GPU_FRAME_INSTANCE_STRIDE / 4 + 1] = slots + 3;
+        instances[(slots - 1) * GPU_FRAME_INSTANCE_STRIDE / 4 + GPU_FRAME_INSTANCE_OFFSETS.materialAndBin / 4] = slots + 3;
       }
       const keys = new Uint32Array(pixels * 2).fill(0xffffffff);
       const expected = new Int32Array(pixels).fill(-1);

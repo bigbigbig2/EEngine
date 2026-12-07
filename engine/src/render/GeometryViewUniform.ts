@@ -18,6 +18,8 @@ interface HierarchicalWorkFeatures {
   readonly pageDemandFlags?: number;
   readonly pageDemandMaskWordCount?: number;
   readonly coneEnabled?: boolean;
+  /** Conservative radial periphery SSE boost packed into `camera_position.w` (0 disables; forced 0 for ortho). */
+  readonly peripherySseBoost?: number;
   readonly previousHzb?: Readonly<{
     width: number;
     height: number;
@@ -51,6 +53,15 @@ export function packHierarchyViewUniform(
   for (let lane = 0; lane < 3; lane++) {
     data.setFloat32(HIERARCHICAL_VIEW_OFFSETS.cameraPosition + lane * 4, view.cameraPosition[lane]!, true);
   }
+  const rawPeripheryBoost = features.peripherySseBoost ?? 0;
+  if (!Number.isFinite(rawPeripheryBoost) || rawPeripheryBoost < 0) {
+    throw new RangeError("peripherySseBoost must be finite and non-negative");
+  }
+  data.setFloat32(
+    HIERARCHICAL_VIEW_OFFSETS.cameraPosition + 12,
+    view.kind === "perspective" ? rawPeripheryBoost : 0,
+    true
+  );
   for (let planeIndex = 0; planeIndex < 6; planeIndex++) {
     const plane = view.frustumPlanes[planeIndex]!;
     for (let lane = 0; lane < 4; lane++) {

@@ -113,6 +113,7 @@ export interface ScenePresetV2 {
     readonly hzbEnabled?: boolean;
     readonly currentHzbLateRecheck?: boolean;
     readonly motionSseScale?: number;
+    readonly peripherySseBoost?: number;
     readonly impostorSwitchPixels?: number;
     readonly impostorHysteresis?: number;
     readonly minInstancePixels?: number;
@@ -423,6 +424,7 @@ export function exportScenePresetV2(input: ScenePresetV2ExportInput): ScenePrese
         hzbEnabled: renderer.packed_visibility_hzb_enabled,
         currentHzbLateRecheck: renderer.packed_visibility_current_hzb_late_recheck_enabled,
         motionSseScale: roundNum(renderer.packed_visibility_motion_sse_scale, 3),
+        peripherySseBoost: roundNum(renderer.packed_visibility_periphery_sse_boost, 3),
         ...(scene
           ? {
               impostorSwitchPixels: roundNum(scene.impostorSwitchPixels, 2),
@@ -762,6 +764,9 @@ export function applyScenePresetV2(
       }
       if (geom.motionSseScale !== undefined) {
         renderer.packed_visibility_motion_sse_scale = geom.motionSseScale;
+      }
+      if (geom.peripherySseBoost !== undefined) {
+        renderer.packed_visibility_periphery_sse_boost = Math.max(0, geom.peripherySseBoost);
       }
     }
     if (scene) {

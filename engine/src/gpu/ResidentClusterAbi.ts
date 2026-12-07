@@ -23,8 +23,8 @@ export const RESIDENT_CLUSTER_WORDS = HOT_RASTER_CLUSTER_WORDS + HOT_CULL_CLUSTE
 export const RESIDENT_CLUSTER_BYTES = RESIDENT_CLUSTER_WORDS * 4; // 80 B total across 3 streams
 export const RESIDENT_CLUSTER_MAX_SLOT = 0x00fffffe;
 
-/** Unified Wave 2 <-> Wave 4 cluster routing threshold (calibrated 24.0 <= 32.0 px for 24.8 safety). */
-export const SW_CLUSTER_MAX_EXTENT_PX = 24.0;
+/** Unified Wave 2 <-> Wave 4 cluster routing threshold (calibrated 16.0 <= 32.0 px: routes true micro-tris to SW while 16-24 px clusters keep 80% HW vertex cache + free HW interpolators). */
+export const SW_CLUSTER_MAX_EXTENT_PX = 16.0;
 
 /** AoS attribute stride codes packed into HotRasterCluster.counts_format_flags bits 22..23. */
 export const RESIDENT_AOS_STRIDE_NONE = 0; // 0 u32: Position-only

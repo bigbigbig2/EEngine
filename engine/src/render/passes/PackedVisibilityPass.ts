@@ -43,6 +43,8 @@ export interface PackedVisibilityPrepareJob {
   readonly worldToClipMatrix?: ArrayLike<number>;
   readonly virtualGeometry?: GeometryProductGpuBindingsV1;
   readonly sseThreshold: number;
+  /** Conservative radial periphery SSE boost (0 disables). */
+  readonly peripherySseBoost?: number;
   readonly frameGeometryBudget?: Partial<ViewGeometryBudget>;
   readonly previousHzb: Readonly<{
     view: GPUTextureView;
@@ -315,6 +317,7 @@ export class PackedVisibilityPass {
       viewportWidth: data.width,
       worldToClipMatrix: data.worldToClipMatrix,
       sse: data.sseThreshold,
+      peripherySseBoost: data.peripherySseBoost,
       generation,
       feedbackFrame: data.demandFrameIndex ?? generation,
       coverageTemporal: data.coverageTemporal,

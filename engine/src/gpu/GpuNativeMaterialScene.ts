@@ -563,9 +563,8 @@ export class GpuNativeMaterialScene {
     return this.materialProfiles.some((profile) => profile.wind);
   }
 
-  /** True when any opaque lit material may write Split MRT RT3 (emissive / coat / translucency / wet weather). */
+  /** True when any opaque lit material may write Split MRT RT3 (emissive / coat / translucency). */
   get hasDeferredExtended(): boolean {
-    if (this.surfaceWeather) return true;
     if ((this.prepared ?? this.candidate ?? this.active)?.publication.mrtClasses.some((m) => m.tier === "extended")) {
       return true;
     }
@@ -597,9 +596,8 @@ export class GpuNativeMaterialScene {
     return false;
   }
 
-  /** True when any opaque lit material (or dynamic surface weather wetness) may write clearcoat to RT3. */
+  /** True when any opaque lit material may write clearcoat to RT3. */
   get hasDeferredCoat(): boolean {
-    if (this.surfaceWeather) return true;
     for (let i = 0; i < this.materialSources.length; i++) {
       const profile = this.materialProfiles[i]!;
       if (profile.unlit || profile.transparent) continue;
@@ -1417,7 +1415,6 @@ export class GpuNativeMaterialScene {
         !this.graphics.diagnosticExperiment.nativeVtProbe &&
         !source.graph.productReads?.some((read) => read.field.constant === undefined);
       const isExtendedMrt =
-        this.surfaceWeather ||
         mp.emissive ||
         mat.texture_emissive !== undefined ||
         mat.emissive_factor.r > 1e-6 ||

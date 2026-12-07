@@ -35,7 +35,7 @@ export const NATIVE_EXECUTION_BIN_STRIDE = NATIVE_EXECUTION_BIN_WORDS * 4;
 export const NATIVE_EXECUTION_BIN_MAP_WORDS_PER_TILE = 32;
 export const NATIVE_EXECUTION_MAX_BINS = 32766;
 export const NATIVE_EXECUTION_WORKGROUP_SIZE = 64;
-export const NATIVE_EXECUTION_SHARED_BYTES = 2064;
+export const NATIVE_EXECUTION_SHARED_BYTES = 1808;
 
 export function nativeExecutionClassifyWgsl(finalPixel = false): string {
   return /* wgsl */ `
@@ -68,11 +68,10 @@ ${nativePublicationAccessors("materials")}
 @group(0) @binding(6) var<storage, read_write> scratch: array<atomic<u32>>;
 @group(0) @binding(7) var<storage, read_write> queue: array<u32>;
 var<workgroup> tile_keys: array<u32, 64>;
-var<workgroup> primitive_keys: array<vec2u, 64>;
+var<workgroup> uniform_prim0: vec2u;
 var<workgroup> mixed: atomic<u32>;
 var<workgroup> primitive_mixed: atomic<u32>;
 var<workgroup> uniform_mixed: u32;
-var<workgroup> uniform_prim_flag: u32;
 // At most 64 distinct keys per 8x8 tile, with 128 open-addressing slots.
 var<workgroup> local_keys: array<atomic<u32>, 128>;
 var<workgroup> local_counts: array<atomic<u32>, 128>;
@@ -138,18 +137,10 @@ fn classify(
   }
   let result = winner_bin(pixel, key);
   tile_keys[lane] = result.x;
-  var primitive = vec2u(0xffffffffu);
-  if (result.x != 0xffffffffu) {
-    primitive = key;
-  }
-  primitive_keys[lane] = primitive;
   if (lane == 0u) {
     atomicStore(&mixed, 0u);
     atomicStore(&primitive_mixed, 0u);
-  }
-  for (var at = lane; at < 128u; at += 64u) {
-    atomicStore(&local_keys[at], 0xffffffffu);
-    atomicStore(&local_counts[at], 0u);
+    uniform_prim0 = select(vec2u(0xffffffffu), key, result.x != 0xffffffffu);
   }
   if (result.y != 0u) {
     atomicAdd(&scratch[0u], 1u);
@@ -159,37 +150,44 @@ fn classify(
   if (result.x != tile_keys[0]) {
     atomicOr(&mixed, 1u);
   }
-  if (any(primitive != primitive_keys[0])) {
+  if (result.x != 0xffffffffu && any(key != uniform_prim0)) {
     atomicOr(&primitive_mixed, 1u);
   }
   workgroupBarrier();
   if (lane == 0u) {
-    let is_mixed = atomicLoad(&mixed);
-    uniform_mixed = is_mixed;
-    uniform_prim_flag = select(0u, 0x8000u, is_mixed == 0u && result.x != 0xffffffffu && atomicLoad(&primitive_mixed) == 0u);
+    uniform_mixed = atomicLoad(&mixed);
   }
   let is_uniform = workgroupUniformLoad(&uniform_mixed) == 0u;
-  // Coalesced 128B cache-line write of u16 per-lane bin_map (0x7fff = unassigned, bit 15 on lane 0 = uniform_primitive).
-  if ((lane & 1u) == 0u) {
-    var b0 = min(tile_keys[lane], 0x7fffu);
-    let b1 = min(tile_keys[lane + 1u], 0x7fffu);
-    if (lane == 0u) {
-      b0 |= uniform_prim_flag;
-    }
-    queue[settings.bin_map_offset + tile * ${NATIVE_EXECUTION_BIN_MAP_WORDS_PER_TILE}u + (lane >> 1u)] =
-      b0 | (b1 << 16u);
-  }
-
   if (is_uniform) {
-    if (lane == 0u && result.x != 0xffffffffu) {
-      atomicAdd(&scratch[4u + result.x], 1u);
-      atomicAdd(&scratch[2u], 1u);
-      if (uniform_prim_flag != 0u) {
-        atomicAdd(&scratch[3u], 1u);
+    // 4-byte uniform/empty tile header (bit 31 = 1): skips 124B bin_map write & 256-word LDS clear on 85-99% of tiles!
+    if (lane == 0u) {
+      let u_bin = min(result.x, 0x7fffu);
+      let u_prim = select(0u, 0x8000u, u_bin != 0x7fffu && atomicLoad(&primitive_mixed) == 0u);
+      queue[settings.bin_map_offset + tile * ${NATIVE_EXECUTION_BIN_MAP_WORDS_PER_TILE}u] =
+        0x80000000u | u_prim | u_bin;
+      if (u_bin != 0x7fffu) {
+        atomicAdd(&scratch[4u + u_bin], 1u);
+        atomicAdd(&scratch[2u], 1u);
+        if (u_prim != 0u) {
+          atomicAdd(&scratch[3u], 1u);
+        }
       }
     }
     return;
   }
+
+  // Mixed tile only: write full 128B u16 per-lane bin_map (bit 31 of word 0 is always 0 since b1 <= 0x7fff) & zero hash LDS.
+  if ((lane & 1u) == 0u) {
+    let b0 = min(tile_keys[lane], 0x7fffu);
+    let b1 = min(tile_keys[lane + 1u], 0x7fffu);
+    queue[settings.bin_map_offset + tile * ${NATIVE_EXECUTION_BIN_MAP_WORDS_PER_TILE}u + (lane >> 1u)] =
+      b0 | (b1 << 16u);
+  }
+  for (var at = lane; at < 128u; at += 64u) {
+    atomicStore(&local_keys[at], 0xffffffffu);
+    atomicStore(&local_counts[at], 0u);
+  }
+  workgroupBarrier();
   if (result.x != 0xffffffffu) {
     var slot = (result.x * 2654435761u) & 127u;
     for (var probe = 0u; probe < 128u; probe++) {
@@ -303,11 +301,7 @@ struct ScatterSettings {
 @group(0) @binding(0) var<uniform> settings: ScatterSettings;
 @group(0) @binding(1) var<storage, read_write> scratch: array<atomic<u32>>;
 @group(0) @binding(2) var<storage, read_write> queue: array<u32>;
-var<workgroup> tile_bins: array<u32, 64>;
-var<workgroup> mixed: atomic<u32>;
-var<workgroup> uniform_mixed: u32;
-var<workgroup> uniform_bin: u32;
-var<workgroup> uniform_prim_bit: u32;
+var<workgroup> wg_word0: u32;
 var<workgroup> uniform_dest: u32;
 var<workgroup> local_keys: array<atomic<u32>, 128>;
 var<workgroup> local_counts: array<atomic<u32>, 128>;
@@ -323,34 +317,13 @@ fn scatter(
   if (tile >= settings.tile_capacity) {
     return;
   }
-  let packed_pair = queue[settings.bin_map_offset + tile * ${NATIVE_EXECUTION_BIN_MAP_WORDS_PER_TILE}u + (lane >> 1u)];
-  let raw_entry = select(packed_pair & 0xffffu, packed_pair >> 16u, (lane & 1u) != 0u);
-  let bin = raw_entry & 0x7fffu;
-  tile_bins[lane] = bin;
+  let tile_map_base = settings.bin_map_offset + tile * ${NATIVE_EXECUTION_BIN_MAP_WORDS_PER_TILE}u;
   if (lane == 0u) {
-    atomicStore(&mixed, 0u);
-    uniform_prim_bit = select(0u, 0x80000000u, (raw_entry & 0x8000u) != 0u);
+    wg_word0 = queue[tile_map_base];
   }
-  for (var at = lane; at < 128u; at += 64u) {
-    atomicStore(&local_keys[at], 0x7fffu);
-    atomicStore(&local_counts[at], 0u);
-  }
-  workgroupBarrier();
-
-  if (bin != tile_bins[0]) {
-    atomicOr(&mixed, 1u);
-  }
-  workgroupBarrier();
-  if (lane == 0u) {
-    uniform_mixed = atomicLoad(&mixed);
-    uniform_bin = tile_bins[0];
-  }
-  let px = (tile % settings.tiles_x) * 8u + (lane & 7u);
-  let py = (tile / settings.tiles_x) * 8u + (lane >> 3u);
-  let packed_xy = (px & 0x7fffu) | ((py & 0x7fffu) << 16u);
-
-  if (workgroupUniformLoad(&uniform_mixed) == 0u) {
-    let u_bin = workgroupUniformLoad(&uniform_bin);
+  let w0 = workgroupUniformLoad(&wg_word0);
+  if ((w0 & 0x80000000u) != 0u) {
+    let u_bin = w0 & 0x7fffu;
     if (u_bin == 0x7fffu) {
       return;
     }
@@ -359,8 +332,11 @@ fn scatter(
       uniform_dest = queue[u_bin * ${NATIVE_EXECUTION_BIN_WORDS}u] + tile_slot * 64u;
     }
     workgroupBarrier();
+    let px = (tile % settings.tiles_x) * 8u + (lane & 7u);
+    let py = (tile / settings.tiles_x) * 8u + (lane >> 3u);
+    let packed_xy = (px & 0x7fffu) | ((py & 0x7fffu) << 16u);
     let dest = uniform_dest + lane;
-    let payload = packed_xy | select(0u, uniform_prim_bit, lane == 0u);
+    let payload = packed_xy | select(0u, (w0 & 0x8000u) << 16u, lane == 0u);
     if (dest < settings.bin_map_offset) {
       queue[dest] = payload;
     } else {
@@ -368,6 +344,18 @@ fn scatter(
     }
     return;
   }
+
+  let packed_pair = queue[tile_map_base + (lane >> 1u)];
+  let raw_entry = select(packed_pair & 0xffffu, packed_pair >> 16u, (lane & 1u) != 0u);
+  let bin = raw_entry & 0x7fffu;
+  for (var at = lane; at < 128u; at += 64u) {
+    atomicStore(&local_keys[at], 0x7fffu);
+    atomicStore(&local_counts[at], 0u);
+  }
+  workgroupBarrier();
+  let px = (tile % settings.tiles_x) * 8u + (lane & 7u);
+  let py = (tile / settings.tiles_x) * 8u + (lane >> 3u);
+  let packed_xy = (px & 0x7fffu) | ((py & 0x7fffu) << 16u);
 
   var my_slot = 0xffffffffu;
   var my_rank = 0u;

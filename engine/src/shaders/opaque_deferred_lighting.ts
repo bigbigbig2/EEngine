@@ -264,13 +264,11 @@ fn deferred_env_ao_screen(pixel: vec2u, dims: vec2u, reverse_z: f32) -> f32 {
   return /* wgsl */ `
 @group(1) @binding(11) var ambient_occlusion: texture_2d<u32>;
 fn deferred_env_ao_directional(pixel: vec2u, dims: vec2u, reverse_z: f32, normal: vec3f) -> vec4f {
-  let ao_dims = textureDimensions(ambient_occlusion, 0);
   var decoded = vec4f(0.0, 0.0, -1.0, 1.0);
+  let ao_dims = textureDimensions(ambient_occlusion, 0);
   if (all(ao_dims == dims)) {
     decoded = xe_decode_directional(textureLoad(ambient_occlusion, vec2i(pixel), 0).x);
   } else {
-    // Directional ContactAO packs [xe_encode_directional(bent, ao), bitcast<u32>(center_reverse_z)]
-    // in rg32uint -> 4 coalesced reads, 0 depth_pyramid texture slot!
     let half_pos = (vec2f(pixel) + vec2f(0.5)) * (vec2f(ao_dims) / max(vec2f(dims), vec2f(1.0))) - vec2f(0.5);
     let base = vec2i(floor(half_pos));
     let f = clamp(half_pos - vec2f(base), vec2f(0.0), vec2f(1.0));
@@ -506,8 +504,8 @@ ${localShadows ? VSM_LOCAL_SAMPLING_WGSL : ""}
  * `vrs_quads` u32 buffer: Coarse matte/coherent quads grow from index 0 up; Fine glossy/coat/edge quads grow
  * from `max_quads - 1` down; sky-only quads are discarded completely (0 work items).
  */
-export function opaqueDeferredRestirModeAVrsClassifyWgsl(): string {
-  return /* wgsl */ `
+export function opaqueDeferredRestirModeAVrsClassifyWgsl(useSubgroups = false): string {
+  return /* wgsl */ `${useSubgroups ? "enable subgroups;\n" : ""}
 ${DEFERRED_SETTINGS_AND_VIEW_WGSL}
 ${LIGHT_DATABASE_READ_WGSL}
 ${DEFERRED_CODEC_WGSL}
@@ -589,16 +587,16 @@ fn main(
   var kind = 0u; // 0 = sky/empty, 1 = coarse 2x2, 2 = fine 1x1
   if (in_quad) {
     let full_quad = (base.x + 1u) < dims.x && (base.y + 1u) < dims.y;
+    let is_subres = dims.x < 1600u;
+    let vrs_r_min = select(0.28, 0.36, is_subres);
+    let vrs_z_tol = select(0.040, 0.025, is_subres);
     var valid_count = 0u;
     var z0 = 0.0;
     var dz_max = 0.0;
     var r_min = 1.0;
     var r_max = 0.0;
     var special_flags = 0u;
-    var n0 = vec3f(0.0, 1.0, 0.0);
-    var nd_min = 1.0;
-    var gn0 = vec3f(0.0, 1.0, 0.0);
-    var gnd_min = 1.0;
+    var rt2_q = array<vec2u, 4>(vec2u(0u), vec2u(0u), vec2u(0u), vec2u(0u));
 
     for (var q = 0u; q < 4u; q++) {
       let p = base + vec2u(q & 1u, q >> 1u);
@@ -610,20 +608,15 @@ fn main(
         let rt2 = textureLoad(deferred_rt2, vec2i(p), 0).xy;
         if (deferred_is_valid_pixel(rt2.y, shading_view.frame_index)) {
           let r = max(textureLoad(deferred_rt1, vec2i(p), 0).a, 0.04);
-          let n = deferred_oct_decode(unpack2x16snorm(rt2.x));
-          let gn = deferred_unpack_oct8((rt2.y >> 8u) & 0xffffu);
           if (valid_count == 0u) {
             z0 = rz;
-            n0 = n;
-            gn0 = gn;
           } else {
             dz_max = max(dz_max, abs(rz - z0));
-            nd_min = min(nd_min, dot(n0, n));
-            gnd_min = min(gnd_min, dot(gn0, gn));
           }
           r_min = min(r_min, r);
           r_max = max(r_max, r);
           special_flags |= rt2.y & (${OPAQUE_DEFERRED_FLAG_COAT}u | ${OPAQUE_DEFERRED_FLAG_TRANSLUCENT}u | ${OPAQUE_DEFERRED_FLAG_CANOPY}u);
+          rt2_q[q] = rt2;
           valid_count += 1u;
         }
       }
@@ -631,34 +624,64 @@ fn main(
 
     if (valid_count > 0u) {
       kind = 2u;
-      if (full_quad && valid_count == 4u && special_flags == 0u) {
-        // Classify surface discontinuity via geometry_normal (high-frequency bump maps on flat matte
-        // walls/crates stay Coarse 2x2 while real silhouettes & glossy surfaces stay Fine 1x1).
-        // Scheme E Discipline #2: tighter thresholds at sub-native renderScale (< 1600 px width).
-        let is_subres = dims.x < 1600u;
-        let vrs_r_min = select(0.28, 0.36, is_subres);
-        let vrs_z_tol = select(0.040, 0.025, is_subres);
+      let vrs_r_span = select(0.18, 0.40, r_min >= 0.45);
+      // Fast reject before octahedral normal decoding on glossy, coat, silhouette, or depth-edge quads!
+      if (
+        full_quad &&
+        valid_count == 4u &&
+        special_flags == 0u &&
+        r_min >= vrs_r_min &&
+        (r_max - r_min) <= vrs_r_span &&
+        dz_max <= z0 * vrs_z_tol
+      ) {
         let vrs_gn_min = select(0.95, 0.97, is_subres);
-        let vrs_mn_min = select(0.68, 0.78, is_subres);
-        let vrs_r_span = select(0.18, 0.40, r_min >= 0.45);
-        if (
-          r_min >= vrs_r_min &&
-          (r_max - r_min) <= vrs_r_span &&
-          dz_max <= z0 * vrs_z_tol &&
-          gnd_min >= vrs_gn_min &&
-          nd_min >= vrs_mn_min
-        ) {
-          kind = 1u;
+        let vrs_mn_min = select(
+          select(0.68, 0.55, r_min >= 0.48),
+          select(0.78, 0.70, r_min >= 0.48),
+          is_subres
+        );
+        let gn0 = deferred_unpack_oct8((rt2_q[0].y >> 8u) & 0xffffu);
+        let gnd1 = dot(gn0, deferred_unpack_oct8((rt2_q[1].y >> 8u) & 0xffffu));
+        let gnd2 = dot(gn0, deferred_unpack_oct8((rt2_q[2].y >> 8u) & 0xffffu));
+        let gnd3 = dot(gn0, deferred_unpack_oct8((rt2_q[3].y >> 8u) & 0xffffu));
+        if (min(gnd1, min(gnd2, gnd3)) >= vrs_gn_min) {
+          let n0 = deferred_oct_decode(unpack2x16snorm(rt2_q[0].x));
+          let nd1 = dot(n0, deferred_oct_decode(unpack2x16snorm(rt2_q[1].x)));
+          let nd2 = dot(n0, deferred_oct_decode(unpack2x16snorm(rt2_q[2].x)));
+          let nd3 = dot(n0, deferred_oct_decode(unpack2x16snorm(rt2_q[3].x)));
+          if (min(nd1, min(nd2, nd3)) >= vrs_mn_min) {
+            kind = 1u;
+          }
         }
       }
     }
   }
 
-  var local_off = 0u;
+  ${
+    useSubgroups
+      ? `let is_c = select(0u, 1u, kind == 1u);
+  let is_f = select(0u, 1u, kind == 2u);
+  let sg_c_tot = subgroupAdd(is_c);
+  let sg_c_off = subgroupExclusiveAdd(is_c);
+  let sg_f_tot = subgroupAdd(is_f);
+  let sg_f_off = subgroupExclusiveAdd(is_f);
+  var sg_c_base = 0u;
+  var sg_f_base = 0u;
+  if (subgroupElect()) {
+    if (sg_c_tot > 0u) { sg_c_base = atomicAdd(&wg_c_cnt, sg_c_tot); }
+    if (sg_f_tot > 0u) { sg_f_base = atomicAdd(&wg_f_cnt, sg_f_tot); }
+  }
+  let local_off = select(
+    subgroupBroadcastFirst(sg_f_base) + sg_f_off,
+    subgroupBroadcastFirst(sg_c_base) + sg_c_off,
+    kind == 1u
+  );`
+      : `var local_off = 0u;
   if (kind == 1u) {
     local_off = atomicAdd(&wg_c_cnt, 1u);
   } else if (kind == 2u) {
     local_off = atomicAdd(&wg_f_cnt, 1u);
+  }`
   }
   workgroupBarrier();
 
@@ -704,7 +727,7 @@ ${NATIVE_SURFACE_OCCLUSION_WGSL}
 ${DEFERRED_LOCAL_UNPACK_WGSL}
 ${RESTIR_DI_CORE_WGSL}
 ${restirWgCacheHelpersWgsl(16)}
-${restirShadeHelpersWgsl(false, profile.localContactShadows, true, 16)}
+${restirShadeHelpersWgsl(false, profile.localContactShadows, true, 16, true)}
 
 @group(0) @binding(0) var<uniform> settings: NativeSurfaceSettings;
 @group(0) @binding(1) var deferred_rt0: texture_2d<f32>;
@@ -1016,7 +1039,9 @@ fn main(
       glossy_w_coat = restir_glossy_weight(coat_rough);
     }
     let need_top2 = glossy_w_base > 0.0 || glossy_w_coat > 0.0;
-    let refl_n = select(mapped_normal, coat_normal, coat_factor > 0.0 && glossy_w_coat > glossy_w_base);
+    let use_coat_refl = coat_factor > 0.0 && glossy_w_coat > glossy_w_base;
+    let refl_n = select(mapped_normal, coat_normal, use_coat_refl);
+    let distinct_refl_n = use_coat_refl && dot(coat_normal, mapped_normal) < 0.999;
     let refl_dir = reflect(-view_dir, refl_n);
     let rough_min = select(roughness, min(roughness, coat_rough), coat_factor > 0.0);
     let alpha_min = rough_min * rough_min;
@@ -1047,7 +1072,8 @@ fn main(
         alpha_min,
         spec_boost_w,
         relaxed_hemi,
-        need_top2
+        need_top2,
+        distinct_refl_n
       );
       if (ev.x > 0.0) {
         w_sum += ev.x;
@@ -2511,8 +2537,13 @@ ${SSSR_WORK_SURFACE_WGSL.replace(DEFERRED_OCT_CODEC_WGSL, "")}
 @group(0) @binding(6) var<uniform> deferred_refl: DeferredReflectionParams;
 @group(0) @binding(11) var<storage, read> refl_work_surface: array<SssrWorkSurface>;
 
+// 6x6 half-res SSSR tile LDS (36 x (16 + 8) = 864 B): cuts 8x8 workgroup global reads by 7.1x when rate == 2!
+var<workgroup> wg_refl_ws: array<SssrWorkSurface, 36>;
+var<workgroup> wg_refl_rad: array<${H4}, 36>;
+
 fn deferred_sample_reflection(
   pixel: vec2u,
+  local_xy: vec2u,
   reverse_z: f32,
   target_normal: vec3f,
   target_lobe: u32
@@ -2521,7 +2552,42 @@ fn deferred_sample_reflection(
   if (work_dims.x == 0u || work_dims.y == 0u) {
     return vec4f(0.0);
   }
-  let rate_f = f32(max(deferred_refl.layout_info.y, 1u));
+  let rate_u = max(deferred_refl.layout_info.y, 1u);
+  if (rate_u == 2u) {
+    let lbase = vec2i((local_xy + vec2u(1u)) >> vec2u(1u));
+    let frac = vec2f(select(0.75, 0.25, (local_xy.x & 1u) != 0u), select(0.75, 0.25, (local_xy.y & 1u) != 0u));
+    var accum = vec4f(0.0);
+    var wsum = 0.0;
+    for (var t = 0u; t < 4u; t++) {
+      let tx = t & 1u;
+      let ty = t >> 1u;
+      let slot = u32(lbase.y + i32(ty)) * 6u + u32(lbase.x + i32(tx));
+      let ws = wg_refl_ws[slot];
+      if (!sssr_work_eligible(ws) || sssr_work_lobe(ws) != target_lobe || !(ws.z > 0.0)) {
+        continue;
+      }
+      let rel_z = abs(reverse_z - ws.z) / max(max(reverse_z, ws.z), 1.0e-6);
+      if (rel_z > 0.08) {
+        continue;
+      }
+      let n_dot = dot(sssr_work_normal(ws), target_normal);
+      if (n_dot < 0.75) {
+        continue;
+      }
+      let sw_t = select(1.0 - frac.x, frac.x, tx != 0u) * select(1.0 - frac.y, frac.y, ty != 0u);
+      let nd2 = n_dot * n_dot;
+      let nd4 = nd2 * nd2;
+      let rz25 = rel_z * 25.0;
+      let w = sw_t * (1.0 / (1.0 + rz25 * rz25)) * (nd4 * nd4);
+      accum += vec4f(wg_refl_rad[slot]) * w;
+      wsum += w;
+    }
+    if (wsum > 1.0e-5) {
+      return accum / wsum;
+    }
+    return vec4f(0.0);
+  }
+  let rate_f = f32(rate_u);
   let work_pos = (vec2f(pixel) + vec2f(0.5)) / rate_f - vec2f(0.5);
   let base = vec2i(floor(work_pos));
   let frac = clamp(work_pos - vec2f(base), vec2f(0.0), vec2f(1.0));
@@ -2587,6 +2653,11 @@ const NATIVE_GI_UNRESOLVED_SKY: f32 = 0.002;
 @group(1) @binding(18) var half_gi_spec: texture_2d<f32>;
 @group(1) @binding(19) var half_gi_meta: texture_2d<u32>;
 
+// 6x6 half-res GI tile LDS (36 x (8 + 8 + 8) = 864 B with f16): cuts 8x8 workgroup global reads by 7.1x!
+var<workgroup> wg_gi_diff: array<${H4}, 36>;
+var<workgroup> wg_gi_spec: array<${H4}, 36>;
+var<workgroup> wg_gi_meta: array<vec2u, 36>;
+
 struct HalfGiSample {
   diff_valid: ${H4},
   spec_sky: ${H4},
@@ -2594,8 +2665,7 @@ struct HalfGiSample {
 }
 
 fn deferred_upsample_half_gi(
-  pixel: vec2u,
-  dims: vec2u,
+  local_xy: vec2u,
   view_depth: f32,
   geometry_normal: vec3f
 ) -> HalfGiSample {
@@ -2606,25 +2676,22 @@ fn deferred_upsample_half_gi(
     out.conf_reactive = vec2f(0.0, 0.0);
     return out;
   }
-  let half_dims = vec2i((dims + vec2u(1u)) >> vec2u(1u));
-  let hi = half_dims - vec2i(1);
-  let hpos = (vec2f(pixel) + vec2f(0.5)) * 0.5 - vec2f(0.5);
-  let hbase = vec2i(floor(hpos));
-  let hfrac = clamp(hpos - vec2f(hbase), vec2f(0.0), vec2f(1.0));
+  let lbase = vec2i((local_xy + vec2u(1u)) >> vec2u(1u));
+  let hfrac = vec2f(select(0.75, 0.25, (local_xy.x & 1u) != 0u), select(0.75, 0.25, (local_xy.y & 1u) != 0u));
   var acc_diff = vec4f(0.0);
   var acc_spec = vec4f(0.0);
   var acc_cr = vec2f(0.0);
   var wsum = 0.0;
   var best_rel = 1.0e9;
-  var best_coord = clamp(vec2i(pixel >> vec2u(1u)), vec2i(0), hi);
+  var best_slot = 0u;
   var best_cr = vec2f(0.0);
   var has_best = false;
   let inv_z = 1.0 / max(view_depth, 0.05);
   for (var t = 0u; t < 4u; t++) {
     let tx = t & 1u;
     let ty = t >> 1u;
-    let coord = clamp(hbase + vec2i(i32(tx), i32(ty)), vec2i(0), hi);
-    let h_meta = textureLoad(half_gi_meta, coord, 0).xy;
+    let slot = u32(lbase.y + i32(ty)) * 6u + u32(lbase.x + i32(tx));
+    let h_meta = wg_gi_meta[slot];
     if (h_meta.y == 0u) {
       continue;
     }
@@ -2633,7 +2700,7 @@ fn deferred_upsample_half_gi(
     let m4 = unpack4x8unorm(h_meta.x);
     if (rel_z < best_rel) {
       best_rel = rel_z;
-      best_coord = coord;
+      best_slot = slot;
       best_cr = m4.zw;
       has_best = true;
     }
@@ -2646,8 +2713,8 @@ fn deferred_upsample_half_gi(
     let bw = select(1.0 - hfrac.x, hfrac.x, tx != 0u) * select(1.0 - hfrac.y, hfrac.y, ty != 0u);
     let w = bw * dw * nw;
     if (w > 1.0e-4) {
-      acc_diff += textureLoad(half_gi_diff, coord, 0) * w;
-      acc_spec += textureLoad(half_gi_spec, coord, 0) * w;
+      acc_diff += vec4f(wg_gi_diff[slot]) * w;
+      acc_spec += vec4f(wg_gi_spec[slot]) * w;
       acc_cr += m4.zw * w;
       wsum += w;
     }
@@ -2660,8 +2727,8 @@ fn deferred_upsample_half_gi(
     return out;
   }
   if (has_best) {
-    out.diff_valid = ${H4}(clamp(textureLoad(half_gi_diff, best_coord, 0), vec4f(0.0), vec4f(65000.0)));
-    out.spec_sky = ${H4}(clamp(textureLoad(half_gi_spec, best_coord, 0), vec4f(0.0), vec4f(65000.0)));
+    out.diff_valid = wg_gi_diff[best_slot];
+    out.spec_sky = wg_gi_spec[best_slot];
     out.conf_reactive = best_cr;
     return out;
   }
@@ -2674,8 +2741,55 @@ fn deferred_upsample_half_gi(
 }
 
 @compute @workgroup_size(8, 8)
-fn main(@builtin(global_invocation_id) id: vec3u) {
+fn main(
+  @builtin(global_invocation_id) id: vec3u,
+  @builtin(workgroup_id) wg_id: vec3u,
+  @builtin(local_invocation_id) local_id: vec3u,
+  @builtin(local_invocation_index) lid: u32
+) {
   let dims = settings.dimensions.xy;
+  ${
+    gi || reflections
+      ? `{
+    let wg_half_origin = vec2i(wg_id.xy * 4u) - vec2i(1);
+    let lx = i32(lid % 6u);
+    let ly = i32(lid / 6u);
+    ${
+      gi
+        ? `if ((settings.source_payload.x & 2u) != 0u && lid < 36u) {
+      let half_hi = vec2i((dims + vec2u(1u)) >> vec2u(1u)) - vec2i(1);
+      let gcoord = clamp(wg_half_origin + vec2i(lx, ly), vec2i(0), half_hi);
+      let gm = textureLoad(half_gi_meta, gcoord, 0).xy;
+      wg_gi_meta[lid] = gm;
+      if (gm.y != 0u) {
+        wg_gi_diff[lid] = ${H4}(clamp(textureLoad(half_gi_diff, gcoord, 0), vec4f(0.0), vec4f(65000.0)));
+        wg_gi_spec[lid] = ${H4}(clamp(textureLoad(half_gi_spec, gcoord, 0), vec4f(0.0), vec4f(65000.0)));
+      } else {
+        wg_gi_diff[lid] = ${H4}(${H}(0.0), ${H}(0.0), ${H}(0.0), ${H}(0.0));
+        wg_gi_spec[lid] = ${H4}(${H}(0.0), ${H}(0.0), ${H}(0.0), ${H}(0.0));
+      }
+    }`
+        : ""
+    }
+    ${
+      reflections
+        ? `if (deferred_refl.settings.y > 0.0 && deferred_refl.layout_info.y == 2u && deferred_refl.layout_info.z > 0u && deferred_refl.layout_info.w > 0u && lid < 36u) {
+      let rdims = deferred_refl.layout_info.zw;
+      let rcoord = clamp(wg_half_origin + vec2i(lx, ly), vec2i(0), vec2i(rdims) - vec2i(1));
+      let ws = refl_work_surface[u32(rcoord.y) * rdims.x + u32(rcoord.x)];
+      wg_refl_ws[lid] = ws;
+      if (sssr_work_eligible(ws) && ws.z > 0.0) {
+        wg_refl_rad[lid] = ${H4}(clamp(textureLoad(refl_resolved, rcoord, 0), vec4f(0.0), vec4f(65000.0)));
+      } else {
+        wg_refl_rad[lid] = ${H4}(${H}(0.0), ${H}(0.0), ${H}(0.0), ${H}(0.0));
+      }
+    }`
+        : ""
+    }
+  }
+  workgroupBarrier();`
+      : ""
+  }
   if (any(id.xy >= dims)) {
     return;
   }
@@ -2727,6 +2841,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   }
   var direction = normal;
   var view_depth = 1.0;
+  var cached_dfg = vec2f(0.0);
+  var has_cached_dfg = false;
   ${
     profile.physicalSun
       ? `var vsm_debug_active = false;
@@ -2831,6 +2947,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
           ${clouds ? "incident *= cloud_solar_world(position);" : ""}
           let base_a = max(mat_roughness * mat_roughness, 0.002);
           let sun_dfg = sample_environment_dfg(environment_dfg, environment_sampler, no_v, mat_roughness);
+          cached_dfg = sun_dfg;
+          has_cached_dfg = true;
           let spec_b = deferred_brdf_ggx(no_l, no_v, no_h, vo_h, mat_f0, base_a) *
             environment_dfg_energy_compensation(sun_dfg, mat_f0);
           let diff_brdf = mat_diffuse * RECIPROCAL_PI;
@@ -2874,7 +2992,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     ${
       gi
         ? `let geometry_normal = deferred_unpack_oct8((flags >> 8u) & 0xffffu);
-    let half_gi = deferred_upsample_half_gi(pixel, dims, view_depth, geometry_normal);
+    let half_gi = deferred_upsample_half_gi(local_id.xy, view_depth, geometry_normal);
     let gi_valid = f32(half_gi.diff_valid.a);
     let gi_sky = f32(half_gi.spec_sky.a);
     let gi_far_fade = smoothstep(34.0, 40.0, view_depth);
@@ -3042,7 +3160,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       let select_base = !select_coat && base_alpha < max_alpha && lighting_mode != 7u;
       if (select_coat || select_base) {
         let target_n = select(normal, deferred_unpack_coat_normal(rt3.y, has_translucent), select_coat);
-        let gather = deferred_sample_reflection(pixel, reverse_z, target_n, select(0u, 1u, select_coat));
+        let gather = deferred_sample_reflection(pixel, local_id.xy, reverse_z, target_n, select(0u, 1u, select_coat));
         let route_w = sssr_roughness_weight(select(base_alpha, coat_alpha, select_coat), max_alpha) * refl_strength;
         let inv_exp = 1.0 / max(settings.camera_position_exposure.w, 1.0e-20);
         let refl_709 = max(eengine_linear_rec2020_to_rec709(gather.rgb) * inv_exp, vec3f(0.0));
@@ -3059,7 +3177,10 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     let coat_radiance = coat_rad_baseline * coat_fresnel_val;
     let ao_p3 = min(ao_screen, mat_occ);
     let n_dot_v_p3 = saturate(dot(normal, direction));
-    let dfg = sample_environment_dfg(environment_dfg, environment_sampler, n_dot_v_p3, mat_roughness);
+    var dfg = cached_dfg;
+    if (!has_cached_dfg) {
+      dfg = sample_environment_dfg(environment_dfg, environment_sampler, n_dot_v_p3, mat_roughness);
+    }
     let base_specular_ao = ${directionalAo ? "eengine_specular_ao_cones(reflect(-direction, normal), bent_normal, ao_p3, mat_roughness)" : "eengine_specular_ao_lagarde(dot(normal, direction), ao_p3, mat_roughness)"};
     let spec_weight_p3 = environment_dfg_multi_scatter(dfg, mat_f0);
     let specular = radiance * spec_weight_p3 * base_specular_ao;

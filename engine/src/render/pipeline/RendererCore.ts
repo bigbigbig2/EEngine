@@ -155,9 +155,13 @@ import { GeometryPageStreamingRuntimeV1 } from "../../gpu/GeometryPageStreamingR
 import type { StandardMaterial } from "../../material/StandardMaterial.js";
 import {
   DEFAULT_RENDERER_CONFIG,
+  computeSmoothMotionSseScale,
   mergeRendererConfig,
+  resolveRenderQualityPreset,
   resolveRendererGeometryProductsConfig,
   validateRendererConfig,
+  type RenderQuality,
+  type RenderQualityPreset,
   type RendererConfig
 } from "../RendererConfig.js";
 import {
@@ -1749,6 +1753,14 @@ export class Renderer {
    */
   packed_visibility_motion_sse_scale = 2;
   packed_visibility_motion_hold_ms = 250;
+  /** Linear decay window (ms) after motion hold so LOD smoothly returns to steady SSE without a hard snap cliff. */
+  packed_visibility_motion_decay_ms = 150;
+  /** Conservative radial periphery SSE boost packed into EEngineHierarchyView.camera_position.w (0 disables). */
+  packed_visibility_periphery_sse_boost = 0;
+  private _qualityPreset: RenderQuality | undefined = undefined;
+  get quality_preset(): RenderQuality | undefined {
+    return this._qualityPreset;
+  }
   /**
    * SSE multiplier that grows while the main view keeps overflowing its packet
    * triangle payload or traversal queues, and decays once it stops (review
@@ -1889,6 +1901,9 @@ export class Renderer {
     this.setGlobalIlluminationSettings(this._rendererConfig.globalIllumination ?? {});
     this.setAmbientOcclusionSettings(this._rendererConfig.ambientOcclusion ?? {});
     this.setScreenSpaceReflectionsSettings(this._rendererConfig.screenSpaceReflections ?? {});
+    if (this._rendererConfig.quality !== undefined) {
+      this.applyQualityPresetValues(this._rendererConfig.quality, this._rendererConfig.renderScale);
+    }
   }
   /** @internal Device ownership and mutation belong to the production runtime. */
   get graphics(): GraphicsContext {
@@ -2934,6 +2949,39 @@ export class Renderer {
     this.resolutionScale = scale;
     if (this.device) this.resize(this._width, this._height, true);
   }
+
+  private applyQualityPresetValues(quality: RenderQuality, explicitRenderScale?: number): RenderQualityPreset {
+    const preset = resolveRenderQualityPreset(quality);
+    this._qualityPreset = preset.quality;
+    this.packed_visibility_sse_threshold = preset.sseThreshold;
+    this.packed_visibility_motion_sse_scale = preset.motionSseScale;
+    this.packed_visibility_periphery_sse_boost = preset.peripherySseBoost;
+    this.fsr3_enabled = preset.enableTsr;
+    this._temporalJitterEnabled = preset.enableTsr;
+    const targetScale = explicitRenderScale ?? preset.renderScale;
+    this.resolutionScale = targetScale;
+    return preset;
+  }
+
+  /** Apply a named V2-W4A quality preset (`"quality" | "balanced" | "performance"`), updating renderScale, SSE & TSR. */
+  setQualityPreset(
+    quality: RenderQuality,
+    options?: Readonly<{ preserveRenderScale?: boolean }>
+  ): RenderQualityPreset {
+    const prevScale = this.resolutionScale;
+    const preset = this.applyQualityPresetValues(
+      quality,
+      options?.preserveRenderScale ? this.resolutionScale : undefined
+    );
+    if (this.device) {
+      if (this.resolutionScale !== prevScale) {
+        this.resize(this._width, this._height, true);
+      } else {
+        this.invalidateTemporalHistory();
+      }
+    }
+    return preset;
+  }
   private initialReflectionProfile(materials: readonly StandardMaterial[]): SssrProfile {
     const settings = this._screenSpaceReflectionsSettings;
     return settings.enabled &&
@@ -3199,7 +3247,11 @@ export class Renderer {
     this.setScreenSpaceReflectionsSettings(options.config?.screenSpaceReflections ?? {});
     this.setGlobalIlluminationSettings(options.config?.globalIllumination ?? {});
     this._initializationConfig = config;
-    this.resolutionScale = config.renderScale ?? 1;
+    if (config.quality !== undefined) {
+      this.applyQualityPresetValues(config.quality, config.renderScale);
+    } else {
+      this.resolutionScale = config.renderScale ?? 1;
+    }
     let context = options.context;
     if (!context) {
       const canvas = document.createElement("canvas");
@@ -4116,12 +4168,13 @@ export class Renderer {
       this._authoredBackgroundBlur,
       this.packed_visibility_sse_threshold,
       this.packed_visibility_motion_sse_scale,
+      this.packed_visibility_periphery_sse_boost,
       this.packed_visibility_hzb_enabled,
       this.packed_visibility_current_hzb_late_recheck_enabled
     ];
   }
 
-  /** Effective SSE for this view's frame: the motion scale applies while it moves. */
+  /** Effective SSE for this view's frame: smooth motion SSE hold + linear decay back to steady state. */
   private geometrySseThreshold(view: View): number {
     const base = this.packed_visibility_sse_threshold * this.geometryOverflowScale();
     const scale = this.packed_visibility_motion_sse_scale;
@@ -4129,10 +4182,16 @@ export class Renderer {
       return base;
     }
     const movedAt = this._geometryLastMovedAt.get(view);
-    if (movedAt === undefined || performance.now() - movedAt > this.packed_visibility_motion_hold_ms) {
+    if (movedAt === undefined) {
       return base;
     }
-    return base * scale;
+    const mult = computeSmoothMotionSseScale(
+      scale,
+      performance.now() - movedAt,
+      this.packed_visibility_motion_hold_ms,
+      this.packed_visibility_motion_decay_ms
+    );
+    return base * mult;
   }
 
   /** Once per frame: x1.5 on each newly observed overflow, x0.95 decay otherwise. */
@@ -5304,6 +5363,7 @@ export class Renderer {
         worldToClipMatrix: camera.viewProjectionMatrix,
         virtualGeometry: runtime.virtualGeometry ?? undefined,
         sseThreshold: this.geometrySseThreshold(descriptor),
+        peripherySseBoost: this.packed_visibility_periphery_sse_boost,
         frameGeometryBudget:
           this._initializationConfig?.frameGeometry?.maxBytes === undefined
             ? undefined

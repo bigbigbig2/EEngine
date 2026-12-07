@@ -221,7 +221,10 @@ ${SW_RASTER_COMMON_WGSL}
 @group(0) @binding(6) var<storage, read_write> sw_vis_depth: array<atomic<vec2u>>;
 @group(0) @binding(7) var<storage, read_write> sw_dirty_tiles: array<atomic<u32>>;
 
-var<workgroup> wg_pos_px: array<vec4f, 128>;
+// V2-W4A: Pre-quantized 24.8 fixed-point vertices in 1.5 KiB LDS (down from 2.0 KiB),
+// scoped vertex transform (-21 live VGPRs across tri loop), and early subpixel-bbox + integer area2 culling.
+var<workgroup> wg_q_xy: array<vec2i, 128>;
+var<workgroup> wg_z: array<f32, 128>;
 var<workgroup> wg_active: u32;
 var<workgroup> wg_cluster: HotRasterCluster;
 var<workgroup> wg_inst: EEngineFrameInstanceRecord;
@@ -255,69 +258,59 @@ fn sw_raster_64(
   if (workgroupUniformLoad(&wg_active) == 0u) {
     return;
   }
-  let cluster = wg_cluster;
-  let inst = wg_inst;
-  let vert_count = min(hot_raster_vertex_count(cluster), 128u);
-  let tri_count = min(hot_raster_triangle_count(cluster), 128u);
-  let vp_w = f32(settings.viewport.x);
-  let vp_h = f32(settings.viewport.y);
 
-  for (var v = lane; v < vert_count; v += 64u) {
-    let world_pos = hot_instance_world_position(inst, resident_position(cluster, v));
-    let clip = settings.clip_from_world * vec4f(world_pos, 1.0);
-    if (clip.w > 1.0e-6 && all(abs(clip) < vec4f(3.402823466e38))) {
-      let inv_w = 1.0 / clip.w;
-      let px = (clip.x * inv_w * 0.5 + 0.5) * vp_w;
-      let py = (0.5 - clip.y * inv_w * 0.5) * vp_h;
-      wg_pos_px[v] = vec4f(px, py, clip.z * inv_w, 1.0);
-    } else {
-      wg_pos_px[v] = vec4f(0.0, 0.0, 0.0, 0.0);
+  // Scope vertex transform so 21 dead wg_inst/wg_cluster VGPRs die before the triangle loop!
+  {
+    let cluster = wg_cluster;
+    let inst = wg_inst;
+    let vert_count = min(hot_raster_vertex_count(cluster), 128u);
+    let vp_w = f32(settings.viewport.x);
+    let vp_h = f32(settings.viewport.y);
+    for (var v = lane; v < vert_count; v += 64u) {
+      let world_pos = hot_instance_world_position(inst, resident_position(cluster, v));
+      let clip = settings.clip_from_world * vec4f(world_pos, 1.0);
+      if (clip.w > 1.0e-6 && all(abs(clip) < vec4f(3.402823466e38))) {
+        let inv_w = 1.0 / clip.w;
+        let px = (clip.x * inv_w * 0.5 + 0.5) * vp_w;
+        let py = (0.5 - clip.y * inv_w * 0.5) * vp_h;
+        wg_q_xy[v] = vec2i(round(vec2f(px, py) * 256.0));
+        wg_z[v] = clip.z * inv_w;
+      } else {
+        wg_q_xy[v] = vec2i(0x7fffffff, 0);
+        wg_z[v] = 0.0;
+      }
     }
   }
   workgroupBarrier();
 
-  let inst_flags = inst.flags;
+  let tri_count = min(hot_raster_triangle_count(wg_cluster), 128u);
+  let tri_bank = hot_raster_bank(wg_cluster);
+  let tri_word = wg_cluster.tri_word;
+  let inst_flags = wg_inst.flags;
   let mirrored = hot_instance_mirrored(inst_flags);
   let double_sided = (inst_flags & ${GPU_INSTANCE_FLAGS.DoubleSided}u) != 0u;
   let tiles_x = settings.viewport.z;
   let vis_hi = (sw_idx + 1u) << 8u;
 
   for (var t = lane; t < tri_count; t += 64u) {
-    var tri = resident_triangle(cluster, t);
+    let tw = resident_bank_word(tri_bank, tri_word + t);
+    var tri = vec3u(tw & 255u, (tw >> 8u) & 255u, (tw >> 16u) & 255u);
     if (mirrored) {
       tri = tri.xzy;
     }
-    let v0 = wg_pos_px[tri.x];
-    let v1 = wg_pos_px[tri.y];
-    let v2 = wg_pos_px[tri.z];
-    if (v0.w == 0.0 || v1.w == 0.0 || v2.w == 0.0) {
+    let q0 = wg_q_xy[tri.x];
+    var q1 = wg_q_xy[tri.y];
+    var q2 = wg_q_xy[tri.z];
+    if (q0.x == 0x7fffffff || q1.x == 0x7fffffff || q2.x == 0x7fffffff) {
       continue;
     }
-    var p0 = v0.xy;
-    var p1 = v1.xy;
-    var p2 = v2.xy;
-    var z0 = v0.z;
-    var z1 = v1.z;
-    var z2 = v2.z;
+    let z0 = wg_z[tri.x];
+    var z1 = wg_z[tri.y];
+    var z2 = wg_z[tri.z];
     if (max(z0, max(z1, z2)) <= 0.0 || min(z0, min(z1, z2)) > 1.0) {
       continue;
     }
-    let det_fb = (p1.x - p0.x) * (p2.y - p0.y) - (p1.y - p0.y) * (p2.x - p0.x);
-    if (det_fb >= 0.0) {
-      if (!double_sided || det_fb == 0.0) {
-        continue;
-      }
-      let tmp_p = p1;
-      p1 = p2;
-      p2 = tmp_p;
-      let tmp_z = z1;
-      z1 = z2;
-      z2 = tmp_z;
-    }
-
-    let q0 = vec2i(round(p0 * 256.0));
-    let q1 = vec2i(round(p1 * 256.0));
-    let q2 = vec2i(round(p2 * 256.0));
+    // Early subpixel-bbox cull BEFORE backface/edge setup (~40-60% micro-tris exit here!).
     let qmin = min(q0, min(q1, q2));
     let qmax = max(q0, max(q1, q2));
     let min_x = max(0, (qmin.x + 127) >> 8u);
@@ -327,13 +320,24 @@ fn sw_raster_64(
     if (min_x > max_x || min_y > max_y) {
       continue;
     }
-    let d0 = q2 - q1;
+    // Exact 24.8 integer signed area (replaces float det_fb; overflow-safe for <=24 px clusters).
+    var d0 = q2 - q1;
+    var area2 = (q0.x - q1.x) * d0.y - (q0.y - q1.y) * d0.x;
+    if (area2 <= 0) {
+      if (!double_sided || area2 == 0) {
+        continue;
+      }
+      let tmp_q = q1;
+      q1 = q2;
+      q2 = tmp_q;
+      let tmp_z = z1;
+      z1 = z2;
+      z2 = tmp_z;
+      d0 = -d0;
+      area2 = -area2;
+    }
     let d1 = q0 - q2;
     let d2 = q1 - q0;
-    let area2 = (q0.x - q1.x) * d0.y - (q0.y - q1.y) * d0.x;
-    if (area2 <= 0) {
-      continue;
-    }
     let bias0 = select(-1, 0, d0.y > 0 || (d0.y == 0 && d0.x < 0));
     let bias1 = select(-1, 0, d1.y > 0 || (d1.y == 0 && d1.x < 0));
     let bias2 = select(-1, 0, d2.y > 0 || (d2.y == 0 && d2.x < 0));

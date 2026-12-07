@@ -64,6 +64,94 @@ fn hierarchy_sphere_in_frustum(
   return true;
 }
 
+struct EEngineHierarchyProjParams {
+  focal: f32,
+  w_length: f32,
+  parallel_x: f32,
+  parallel_y: f32,
+};
+
+fn hierarchy_compute_proj_params(view: ptr<uniform, EEngineHierarchyView>) -> EEngineHierarchyProjParams {
+  if ((*view).orthographic.y > 0.5) {
+    return EEngineHierarchyProjParams(0.0, 0.0, 0.0, 0.0);
+  }
+  let matrix = (*view).world_to_clip;
+  let x = vec3f(matrix[0].x, matrix[1].x, matrix[2].x) * ((*view).orthographic.z * 0.5);
+  let y = vec3f(matrix[0].y, matrix[1].y, matrix[2].y) * ((*view).sse.y * 0.5);
+  let w = vec3f(matrix[0].w, matrix[1].w, matrix[2].w);
+  let w_length = length(w);
+  if (w_length <= 1e-20) {
+    return EEngineHierarchyProjParams(0.0, 0.0, 0.0, 0.0);
+  }
+  let direction = w / w_length;
+  let parallel = vec2f(dot(x, direction), dot(y, direction));
+  let bx = x - direction * parallel.x;
+  let by = y - direction * parallel.y;
+  let xx = dot(bx, bx);
+  let yy = dot(by, by);
+  let xy = dot(bx, by);
+  let focal = sqrt(0.5 * (xx + yy + sqrt((xx - yy) * (xx - yy) + 4.0 * xy * xy)));
+  return EEngineHierarchyProjParams(focal, w_length, parallel.x, parallel.y);
+}
+
+fn hierarchy_transform_sphere_scaled(
+  local: vec4f,
+  transform: mat4x4f,
+  conservative_scale: f32
+) -> EEngineWorldSphere {
+  let center = (transform * vec4f(local.xyz, 1.0)).xyz;
+  let magnitude = abs(transform[0].xyz * local.x) + abs(transform[1].xyz * local.y) +
+    abs(transform[2].xyz * local.z) + abs(transform[3].xyz);
+  let center_error = length(magnitude * 0.00000095367431640625);
+  return EEngineWorldSphere(center, local.w * conservative_scale + center_error);
+}
+
+fn hierarchy_projected_error_fast(
+  object_error: f32,
+  sphere: EEngineWorldSphere,
+  conservative_scale: f32,
+  proj: EEngineHierarchyProjParams,
+  view: ptr<uniform, EEngineHierarchyView>
+) -> f32 {
+  if (object_error >= 3.402823466e38) { return 3.402823466e38; }
+  var world_error = 0.0;
+  if (conservative_scale > 1.0 && object_error > 3.402823466e38 / conservative_scale) {
+    world_error = 3.402823466e38;
+  } else {
+    world_error = object_error * conservative_scale;
+  }
+  if (*view).orthographic.y > 0.5 {
+    return world_error / (*view).orthographic.x * (*view).sse.y;
+  }
+  if world_error == 0.0 { return 0.0; }
+  if proj.w_length <= 1e-20 { return 3.402823466e38; }
+  let clip = (*view).world_to_clip * vec4f(sphere.center, 1.0);
+  let support = sphere.radius + world_error;
+  let minimum_w = clip.w - support * proj.w_length;
+  if minimum_w <= (*view).sse.w * proj.w_length { return 3.402823466e38; }
+  let pixel = clip.xy * vec2f((*view).orthographic.z, (*view).sse.y) * 0.5;
+  let offset = vec2f(proj.parallel_x, proj.parallel_y) * (clip.w / proj.w_length);
+  let numerator = length(pixel - offset) + support * proj.focal +
+    (length(pixel) + length(offset)) * 0.0000152587890625;
+  let first = proj.focal / minimum_w;
+  let second = numerator * proj.w_length / (minimum_w * minimum_w);
+  let gradient = length(vec2f(first, second));
+  if !(gradient >= 0.0 && gradient < 3.402823466e38) { return 3.402823466e38; }
+  var err = world_error * gradient * 1.0000152587890625;
+  // V2-W4A Conservative Radial Periphery SSE Boost (view.camera_position.w == 0.0 -> disabled / bit-exact).
+  // Uses minimum NDC radius across bounding sphere so parent BVH nodes remain strictly monotone over children.
+  let boost = (*view).camera_position.w;
+  if (boost > 0.0 && clip.w > 1e-4) {
+    let ndc_center_r = length(clip.xy / clip.w);
+    let min_viewport = max(min((*view).orthographic.z, (*view).sse.y), 1.0);
+    let sphere_ndc_r = support * gradient * (2.0 / min_viewport);
+    let min_ndc_r = max(0.0, ndc_center_r - sphere_ndc_r);
+    let edge_t = smoothstep(0.55, 1.15, min_ndc_r);
+    err /= (1.0 + boost * edge_t);
+  }
+  return err;
+}
+
 fn hierarchy_projected_error_pixels(
   object_error: f32,
   sphere: EEngineWorldSphere,
@@ -144,7 +232,7 @@ export function hierarchyShadowLodWgsl(): string {
   if (!HIERARCHY_LOD_WGSL.includes(ORTHOGRAPHIC_ERROR)) {
     throw new Error("Hierarchy LOD orthographic error kernel changed; update the shadow error splice");
   }
-  return HIERARCHY_LOD_WGSL.replace(
+  return HIERARCHY_LOD_WGSL.replaceAll(
     ORTHOGRAPHIC_ERROR,
     `if (*view).orthographic.w != 0.0 { return hierarchy_shadow_error(world_error, sphere); }
     ${ORTHOGRAPHIC_ERROR}`

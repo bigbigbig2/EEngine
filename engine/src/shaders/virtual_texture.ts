@@ -83,6 +83,10 @@ struct NativeVtGroupLookup {
   extent: vec2f,
   base0: u32,
   target_level: u32,
+  cached_uv: vec2f,
+  cached_pmax: f32,
+  cached_pmin: f32,
+  cached_aniso: f32,
 }
 struct NativeVtCoord {
   ${diagnostic ? "extent: vec2f,\n  " : ""}uv: vec2f,
@@ -166,7 +170,7 @@ fn native_vt_build_group_lookup(
   let tail_idx = min(level - min(level, vt_meta.tail), ${IMAGE_TAIL_ORIGINS.length - 1}u);
   let origin = select(vec2f(0.0), NATIVE_VT_TAIL_ORIGINS[tail_idx], level >= vt_meta.tail);
   let local = uv * used.extent - select(vec2f(used.tile) * 128.0, vec2f(0.0), level >= vt_meta.tail) + origin + 8.0;
-  return NativeVtGroupLookup(slots, generation, level, used.page, local, used.extent, vt_meta.base0, target_level);
+  return NativeVtGroupLookup(slots, generation, level, used.page, local, used.extent, vt_meta.base0, target_level, uv, -1.0, -1.0, -1.0);
 }
 fn native_vt_lookup_miss(
   table: texture_2d_array<u32>,
@@ -305,7 +309,7 @@ fn native_vt_lookup_group_miss(
   }
   ${useFastSurface ? "native_vt_record(target_info.page, 1u);" : ""}
   if (!found) {
-    return NativeVtGroupLookup(vec3u(${VT_SLOT_MISSING}u), 0u, target_level, 0u, vec2f(0.0), vec2f(1.0), vt_meta.base0, target_level);
+    return NativeVtGroupLookup(vec3u(${VT_SLOT_MISSING}u), 0u, target_level, 0u, vec2f(0.0), vec2f(1.0), vt_meta.base0, target_level, uv, -1.0, -1.0, -1.0);
   }
   let used_level = resident_level;
   var used = found_info;
@@ -703,6 +707,19 @@ fn native_vt_sample_data_group(
   grp: ptr<function, NativeVtGroupLookup>,
 ) -> vec4f {
   let vt_meta = native_vt_meta(material, metadata);
+  if (
+    settings.source.w != 0u &&
+    linear &&
+    (*grp).generation != 0u &&
+    (*grp).base0 == vt_meta.base0 &&
+    (*grp).cached_pmax == coord.pmax &&
+    (*grp).cached_pmin == coord.pmin &&
+    (*grp).cached_aniso == max_aniso &&
+    all((*grp).cached_uv == coord.uv)
+  ) {
+    let a = native_vt_extract_channel(*grp, vt_meta.channel);
+    return native_vt_physical(atlas, filtering, a, coord.dx, coord.dy, true);
+  }
   let anisotropy = select(
     1.0,
     min(ceil(coord.pmax / max(coord.pmin, 1e-30)), max_aniso),
@@ -729,8 +746,11 @@ fn native_vt_sample_data_group(
       two_levels = true;
     }
   }
-  if ((*grp).generation == 0u || (*grp).base0 != vt_meta.base0 || (*grp).target_level != level_a) {
+  if ((*grp).generation == 0u || (*grp).base0 != vt_meta.base0 || (*grp).target_level != level_a || any((*grp).cached_uv != coord.uv)) {
     *grp = native_vt_lookup_group(table, vt_meta, level_a, coord.uv);
+    (*grp).cached_pmax = coord.pmax;
+    (*grp).cached_pmin = coord.pmin;
+    (*grp).cached_aniso = max_aniso;
   }
   let a = native_vt_extract_channel(*grp, vt_meta.channel);
   let color = native_vt_physical(atlas, filtering, a, coord.dx, coord.dy, linear);
@@ -755,6 +775,19 @@ fn native_vt_sample_color_group(
   grp: ptr<function, NativeVtGroupLookup>,
 ) -> vec4f {
   let vt_meta = native_vt_meta(material, metadata);
+  if (
+    settings.source.w != 0u &&
+    linear &&
+    (*grp).generation != 0u &&
+    (*grp).base0 == vt_meta.base0 &&
+    (*grp).cached_pmax == coord.pmax &&
+    (*grp).cached_pmin == coord.pmin &&
+    (*grp).cached_aniso == max_aniso &&
+    all((*grp).cached_uv == coord.uv)
+  ) {
+    let a = native_vt_extract_channel(*grp, vt_meta.channel);
+    return native_vt_physical(atlas, filtering, a, coord.dx, coord.dy, true);
+  }
   let anisotropy = select(
     1.0,
     min(ceil(coord.pmax / max(coord.pmin, 1e-30)), max_aniso),
@@ -781,8 +814,11 @@ fn native_vt_sample_color_group(
       two_levels = true;
     }
   }
-  if ((*grp).generation == 0u || (*grp).base0 != vt_meta.base0 || (*grp).target_level != level_a) {
+  if ((*grp).generation == 0u || (*grp).base0 != vt_meta.base0 || (*grp).target_level != level_a || any((*grp).cached_uv != coord.uv)) {
     *grp = native_vt_lookup_group(table, vt_meta, level_a, coord.uv);
+    (*grp).cached_pmax = coord.pmax;
+    (*grp).cached_pmin = coord.pmin;
+    (*grp).cached_aniso = max_aniso;
   }
   let a = native_vt_extract_channel(*grp, vt_meta.channel);
   let color = native_vt_physical(atlas, filtering, a, coord.dx, coord.dy, linear);

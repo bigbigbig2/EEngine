@@ -198,13 +198,14 @@ export class GeometryDemandSnapshot {
     const x = Math.min(max, this.chunkCount),
       y = Math.ceil(this.chunkCount / x);
     if (y > max) throw new RangeError("Geometry feedback dispatch exceeds device limits");
+    // V2-W4A: Coalesce count_pages + prefix_chunks + export_pages into ONE GPUComputePassEncoder.
+    const pass = encoder.beginComputePass({ label: "Geometry/demand snapshot" });
+    pass.setBindGroup(0, this.group);
     for (let index = 0; index < this.pipelines.length; index++) {
-      const pass = encoder.beginComputePass({ label: this.pipelines[index]!.label });
       pass.setPipeline(this.pipelines[index]!.requirePrepared());
-      pass.setBindGroup(0, this.group);
       pass.dispatchWorkgroups(index === 1 ? 1 : x, index === 1 ? 1 : y);
-      pass.end();
     }
+    pass.end();
   }
 
   /** Attach even if the ring is full: an unsubmitted freeze must be rolled back. */

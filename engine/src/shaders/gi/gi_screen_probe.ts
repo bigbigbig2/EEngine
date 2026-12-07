@@ -2209,10 +2209,15 @@ struct GiPixelDenoiseParams {
 @group(2) @binding(9) var gi_out_sh1: texture_storage_2d<rgba32uint, write>;
 @group(2) @binding(10) var gi_out_meta: texture_storage_2d<rgba16float, write>;
 
-// 256 threads * (16 + 16 + 8) B = 10,240 B LDS (<= 16,384 B WebGPU Core limit).
+// 256 threads * (16 + 16 + 8) B = 10,240 B + 4x4 probe tile cache (16 * 80 B = 1,280 B) = 11,520 B <= 16 KiB Core.
 var<workgroup> wg_sh0: array<vec4u, 256>;
 var<workgroup> wg_sh1: array<vec4u, 256>;
 var<workgroup> wg_meta: array<vec2u, 256>;
+var<workgroup> wg_p_meta: array<vec4f, 16>;
+var<workgroup> wg_p_sh0: array<vec4u, 16>;
+var<workgroup> wg_p_sh1: array<vec4u, 16>;
+var<workgroup> wg_p_pos_fx: array<vec4f, 16>;
+var<workgroup> wg_p_norm_fy: array<vec4f, 16>;
 
 fn gi_edge_axis(n: vec3f) -> u32 {
   let a = abs(n);
@@ -2251,6 +2256,43 @@ fn gi_edge_stabilize(
   let ext = gi_px_params.dims.xy;
   let div = max(gi_px_params.pixelGrid.z, 1u);
   let maxHist = f32(max(gi_px_params.flags.z, 1u));
+  let probeGridU = gi_px_params.dims.zw;
+  let probeGrid = vec2i(probeGridU);
+  let tileU = max(gi_px_params.pixelGrid.w, 1u);
+  let useProbeLds = (div * 16u) <= (tileU * 2u);
+  let wgProbeBase = vec2i((wgId.xy * (16u * div)) / tileU) - vec2i(1);
+
+  // Cooperatively preload 4x4 screen probes into LDS (144x fewer textureLoads & matrix multiplies!).
+  if useProbeLds && lid < 16u {
+    let at = wgProbeBase + vec2i(i32(lid & 3u), i32(lid >> 2u));
+    var pm = vec4f(0.0);
+    var raw0 = vec4u(0u);
+    var raw1 = vec4u(0u);
+    var posFx = vec4f(0.0);
+    var normFy = vec4f(0.0, 1.0, 0.0, 0.0);
+    if all(at >= vec2i(0)) && all(at < probeGrid) {
+      pm = textureLoad(gi_probe_meta, at, 0);
+      if pm.a > 0.0 && pm.b > 0.0 {
+        raw1 = textureLoad(gi_probe_sh1, at, 0);
+        if unpack2x16float(raw1.z).y > 1e-4 {
+          raw0 = textureLoad(gi_probe_sh0, at, 0);
+          let pfc = gi_px_probe_full_px(at, pm, tileU, ext);
+          let pwp = gi_px_reconstruct_probe_world_pos(pfc, pm.b, ext);
+          let pn = gi_probe_oct_decode(pm.xy);
+          posFx = vec4f(pwp, pfc.x);
+          normFy = vec4f(pn, pfc.y);
+        } else {
+          pm.a = 0.0;
+        }
+      }
+    }
+    wg_p_meta[lid] = pm;
+    wg_p_sh0[lid] = raw0;
+    wg_p_sh1[lid] = raw1;
+    wg_p_pos_fx[lid] = posFx;
+    wg_p_norm_fy[lid] = normFy;
+  }
+  workgroupBarrier();
 
   // Default invalid sentinel in LDS for OOB/sky lanes.
   wg_sh0[lid] = vec4u(0u);
@@ -2363,8 +2405,6 @@ fn gi_edge_stabilize(
       outViewDepth = viewDepth;
 
       // Stage 1: C1 3x3 3D tangent-plane gather over 16x16 Screen Probes + quadratic-outlier-immune relief backup.
-      let probeGrid = vec2i(gi_px_params.dims.zw);
-      let tileU = max(gi_px_params.pixelGrid.w, 1u);
       let tileF = f32(tileU);
       let pCenter = clamp(vec2i(fullPx / tileU), vec2i(0), probeGrid - vec2i(1));
       let maxPlane = max(0.06, viewDepth * 0.022);
@@ -2392,26 +2432,60 @@ fn gi_edge_stabilize(
         for (var dx = -1; dx <= 1; dx++) {
           let at = pCenter + vec2i(dx, dy);
           if any(at < vec2i(0)) || any(at >= probeGrid) { continue; }
-          let pm = textureLoad(gi_probe_meta, at, 0);
-          if pm.a <= 0.0 || pm.b <= 0.0 { continue; }
-          let relD = abs(pm.b - viewDepth) / max(viewDepth, 0.1);
-          if relD >= 0.18 { continue; }
-          let pFullCenter = gi_px_probe_full_px(at, pm, tileU, ext);
-          let absDeltaPx = abs(pFullCenter - fullCenter);
-          let dRel = absDeltaPx * (1.0 / (tileF * 1.95));
-          if any(dRel >= vec2f(1.0)) { continue; }
-          let tr2 = vec2f(1.0) - dRel;
-          let sr2 = tr2 * tr2 * (vec2f(3.0) - 2.0 * tr2);
-          let wRelSpat = sr2.x * sr2.y;
-
-          let raw1 = textureLoad(gi_probe_sh1, at, 0);
-          let skyConf = unpack2x16float(raw1.z);
-          if skyConf.y <= 1e-4 { continue; }
-          let raw0 = textureLoad(gi_probe_sh0, at, 0);
+          let lxy = at - wgProbeBase;
+          let inProbeLds = useProbeLds && all(lxy >= vec2i(0)) && all(lxy < vec2i(4));
+          var pm = vec4f(0.0);
+          var raw0 = vec4u(0u);
+          var raw1 = vec4u(0u);
+          var pFullCenter = vec2f(0.0);
+          var pWorldPos = vec3f(0.0);
+          var pN = vec3f(0.0, 1.0, 0.0);
+          var skyConf = vec2f(0.0);
+          var relD = 0.0;
+          var absDeltaPx = vec2f(0.0);
+          var wRelSpat = 0.0;
+          if inProbeLds {
+            let pSlot = u32(lxy.y) * 4u + u32(lxy.x);
+            pm = wg_p_meta[pSlot];
+            if pm.a <= 0.0 || pm.b <= 0.0 { continue; }
+            relD = abs(pm.b - viewDepth) / max(viewDepth, 0.1);
+            if relD >= 0.18 { continue; }
+            let posFx = wg_p_pos_fx[pSlot];
+            let normFy = wg_p_norm_fy[pSlot];
+            pFullCenter = vec2f(posFx.w, normFy.w);
+            absDeltaPx = abs(pFullCenter - fullCenter);
+            let dRel = absDeltaPx * (1.0 / (tileF * 1.95));
+            if any(dRel >= vec2f(1.0)) { continue; }
+            let tr2 = vec2f(1.0) - dRel;
+            let sr2 = tr2 * tr2 * (vec2f(3.0) - 2.0 * tr2);
+            wRelSpat = sr2.x * sr2.y;
+            raw0 = wg_p_sh0[pSlot];
+            raw1 = wg_p_sh1[pSlot];
+            skyConf = unpack2x16float(raw1.z);
+            pWorldPos = posFx.xyz;
+            pN = normFy.xyz;
+          } else {
+            pm = textureLoad(gi_probe_meta, at, 0);
+            if pm.a <= 0.0 || pm.b <= 0.0 { continue; }
+            relD = abs(pm.b - viewDepth) / max(viewDepth, 0.1);
+            if relD >= 0.18 { continue; }
+            pFullCenter = gi_px_probe_full_px(at, pm, tileU, ext);
+            absDeltaPx = abs(pFullCenter - fullCenter);
+            let dRel = absDeltaPx * (1.0 / (tileF * 1.95));
+            if any(dRel >= vec2f(1.0)) { continue; }
+            let tr2 = vec2f(1.0) - dRel;
+            let sr2 = tr2 * tr2 * (vec2f(3.0) - 2.0 * tr2);
+            wRelSpat = sr2.x * sr2.y;
+            raw1 = textureLoad(gi_probe_sh1, at, 0);
+            skyConf = unpack2x16float(raw1.z);
+            if skyConf.y <= 1e-4 { continue; }
+            raw0 = textureLoad(gi_probe_sh0, at, 0);
+            pN = gi_probe_oct_decode(pm.xy);
+            pWorldPos = gi_px_reconstruct_probe_world_pos(pFullCenter, pm.b, ext);
+          }
           let pr = vec4f(unpack2x16float(raw0.x), unpack2x16float(raw0.y));
           let pg = vec4f(unpack2x16float(raw0.z), unpack2x16float(raw0.w));
           let pb = vec4f(unpack2x16float(raw1.x), unpack2x16float(raw1.y));
-          let pN = gi_probe_oct_decode(pm.xy);
           let nDot = dot(pN, geoN);
 
           if relD < 0.18 && nDot > -0.20 {
@@ -2430,7 +2504,6 @@ fn gi_edge_stabilize(
 
           let dTile = absDeltaPx * (1.0 / (tileF * 1.32));
           if any(dTile >= vec2f(1.0)) || nDot <= 0.60 || relD >= 0.14 { continue; }
-          let pWorldPos = gi_px_reconstruct_probe_world_pos(pFullCenter, pm.b, ext);
           let deltaP = pWorldPos - worldPos;
           let planeDist = max(abs(dot(deltaP, geoN)), abs(dot(deltaP, pN)));
           if planeDist >= maxPlane { continue; }

@@ -2458,6 +2458,9 @@ export class EngineAgentBridge {
       renderer.fsr3_enabled = args.temporal;
       renderer.temporal_jitter_enabled = args.temporal;
     }
+    if (typeof args.quality === "string") {
+      renderer.setQualityPreset(args.quality as "quality" | "balanced" | "performance");
+    }
     if (typeof args.renderScale === "number" && Number.isFinite(args.renderScale)) {
       renderer.setResolutionScale(args.renderScale);
     }
@@ -2473,6 +2476,9 @@ export class EngineAgentBridge {
     if (typeof args.sseThreshold === "number" && Number.isFinite(args.sseThreshold)) {
       renderer.packed_visibility_sse_threshold = args.sseThreshold;
     }
+    if (typeof args.peripherySseBoost === "number" && Number.isFinite(args.peripherySseBoost)) {
+      renderer.packed_visibility_periphery_sse_boost = Math.max(0, args.peripherySseBoost);
+    }
     renderer.invalidateTemporalHistory();
     return {
       ao: renderer.ambientOcclusionSettings.enabled,
@@ -2481,11 +2487,13 @@ export class EngineAgentBridge {
       shadows: renderer.shadowVisibilityEnabled,
       bloom: renderer.bloom_enabled,
       temporal: renderer.fsr3_enabled,
+      quality: renderer.quality_preset ?? null,
       renderScale: roundNum(renderer.internal_resolution_scale, 4),
       hzb: renderer.packed_visibility_hzb_enabled,
       lateHzb: renderer.packed_visibility_current_hzb_late_recheck_enabled,
       vsmBudget: renderer.vsmSettings.dirtyPageBudget,
-      sseThreshold: roundNum(renderer.packed_visibility_sse_threshold, 3)
+      sseThreshold: roundNum(renderer.packed_visibility_sse_threshold, 3),
+      peripherySseBoost: roundNum(renderer.packed_visibility_periphery_sse_boost, 3)
     };
   }
 

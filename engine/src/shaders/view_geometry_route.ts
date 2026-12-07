@@ -196,6 +196,12 @@ fn classify_cluster_ref(cluster_ref: ViewClusterRef, counts_word: u32) -> vec2u 
       if (all_behind_far || max_px.x < 0.0 || min_px.x > vp_w || max_px.y < 0.0 || min_px.y > vp_h) {
         return vec2u(0u, 0xffffffffu);
       }
+      // Conservative pixel-center subpixel AABB cull (0.0001 px rounding margin).
+      let px_min = ceil(min_px - vec2f(0.5001));
+      let px_max = floor(max_px - vec2f(0.4999));
+      if (px_min.x > px_max.x || px_min.y > px_max.y) {
+        return vec2u(0u, 0xffffffffu);
+      }
       let span = max_px - min_px;
       if (
         all_behind_near &&
@@ -307,7 +313,39 @@ fn route_and_bin_clusters(
     }
   }
 
-  if (route_kind != 0u && tri_count != 0u) {
+  ${
+    caps.subgroups
+      ? /* wgsl */ `let sg_tris = subgroupAdd(select(0u, tri_count, route_kind != 0u));
+  let sg_elected = subgroupElect();
+  if (sg_elected && sg_tris != 0u) {
+    atomicAdd(&wg_total_tris, sg_tris);
+  }
+  let first_bin = subgroupBroadcastFirst(hw_bin);
+  let all_same_bin = subgroupAll(hw_bin == first_bin);
+  let sg_cnt = subgroupAdd(select(0u, 1u, hw_bin != 0xffffffffu));
+  let sg_bin_tris = subgroupAdd(select(0u, tri_count, hw_bin != 0xffffffffu));
+  if (all_same_bin) {
+    if (sg_elected && first_bin != 0xffffffffu) {
+      if (first_bin < 64u) {
+        atomicAdd(&wg_bin_cnt[first_bin], sg_cnt);
+        atomicAdd(&wg_bin_tri[first_bin], sg_bin_tris);
+      } else {
+        let at = ${VIEW_GEOMETRY_BIN_HEADER_WORDS}u + first_bin * ${VIEW_GEOMETRY_BIN_WORDS}u;
+        atomicAdd(&bin_control[at], sg_cnt);
+        atomicAdd(&bin_control[at + 3u], sg_bin_tris);
+      }
+    }
+  } else if (hw_bin != 0xffffffffu) {
+    if (hw_bin < 64u) {
+      atomicAdd(&wg_bin_cnt[hw_bin], 1u);
+      atomicAdd(&wg_bin_tri[hw_bin], tri_count);
+    } else {
+      let at = ${VIEW_GEOMETRY_BIN_HEADER_WORDS}u + hw_bin * ${VIEW_GEOMETRY_BIN_WORDS}u;
+      atomicAdd(&bin_control[at], 1u);
+      atomicAdd(&bin_control[at + 3u], tri_count);
+    }
+  }`
+      : /* wgsl */ `if (route_kind != 0u && tri_count != 0u) {
     atomicAdd(&wg_total_tris, tri_count);
   }
   if (hw_bin != 0xffffffffu) {
@@ -319,6 +357,7 @@ fn route_and_bin_clusters(
       atomicAdd(&bin_control[at], 1u);
       atomicAdd(&bin_control[at + 3u], tri_count);
     }
+  }`
   }
   workgroupBarrier();
 
@@ -340,6 +379,12 @@ fn route_and_bin_clusters(
 fn prefix_and_finalize_queues(
   @builtin(local_invocation_index) lane: u32${subgroupScanParamsWgsl(caps)}
 ) {
+  if (lane == 0u) {
+    wg_task_valid = atomicLoad(&bin_control[15u]);
+  }
+  if (workgroupUniformLoad(&wg_task_valid) == 1u) {
+    return;
+  }
   if (lane == 0u) {
     wg_running_hw = 0u;
     wg_running_vis = 0u;
@@ -638,6 +683,8 @@ struct RouteSettings {
 var<workgroup> wg_active: u32;
 var<workgroup> wg_hw_idx: u32;
 var<workgroup> wg_bin_at: u32;
+var<workgroup> wg_inst: EEngineFrameInstanceRecord;
+var<workgroup> wg_cluster: HotRasterCluster;
 var<workgroup> wg_first_index: u32;
 var<workgroup> wg_slice_tris: u32;
 var<workgroup> wg_screen: array<vec2f, 128>;
@@ -709,6 +756,8 @@ fn cull_hw_mrt_triangles(
           wg_bin_at = bin_at;
           wg_first_index = atomicLoad(&bin_control[bin_at + ${VIEW_GEOMETRY_BIN_DRAW_WORD_OFFSET + 2}u]);
           wg_slice_tris = slice_tris;
+          wg_inst = inst;
+          wg_cluster = hot_raster_cluster_read(&resident_heap, cref.descriptor_slot);
         } else {
           ok = false;
         }
@@ -726,9 +775,8 @@ fn cull_hw_mrt_triangles(
   let bin_at = wg_bin_at;
   let first_index = wg_first_index;
   let slice_tris = wg_slice_tris;
-  let cref = hw_clusters[hw_idx];
-  let inst = instances[cref.instance_slot];
-  let cluster = hot_raster_cluster_read(&resident_heap, cref.descriptor_slot);
+  let inst = wg_inst;
+  let cluster = wg_cluster;
   let inst_flags = inst.flags;
   let vert_count = min(hot_raster_vertex_count(cluster), 128u);
   let tri_count = min(hot_raster_triangle_count(cluster), 128u);
@@ -799,7 +847,7 @@ fn cull_hw_mrt_triangles(
 @compute @workgroup_size(64)
 fn finalize_hw_cull_bins(@builtin(local_invocation_index) lane: u32) {
   let enable_2b = (settings.viewport.w & 1u) != 0u;
-  if (!enable_2b || settings.scheme2b.w == 0u) {
+  if (!enable_2b || settings.scheme2b.w == 0u || atomicLoad(&bin_control[15u]) == 1u) {
     return;
   }
   let vis_bins = settings.scheme2b.x;

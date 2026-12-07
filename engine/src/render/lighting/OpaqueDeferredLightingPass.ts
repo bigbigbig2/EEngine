@@ -403,7 +403,7 @@ export class OpaqueDeferredLightingPass {
         this.device.createBindGroupLayout({ entries: g0 }),
         this.device.createBindGroupLayout({ entries: g1 })
       ],
-      source: opaqueDeferredRestirModeAVrsClassifyWgsl()
+      source: opaqueDeferredRestirModeAVrsClassifyWgsl(this.device.features.has("subgroups"))
     };
   }
 

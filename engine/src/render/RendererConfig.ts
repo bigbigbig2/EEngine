@@ -36,8 +36,84 @@ export interface RendererDiagnosticExperiment {
   readonly disableScheme2B?: boolean;
 }
 
+export type RenderQuality = "quality" | "balanced" | "performance";
+
+export interface RenderQualityPreset {
+  readonly quality: RenderQuality;
+  readonly renderScale: number;
+  readonly sseThreshold: number;
+  readonly motionSseScale: number;
+  readonly peripherySseBoost: number;
+  readonly enableTsr: boolean;
+}
+
+/**
+ * V2-W4A Scheme D4/E quality presets.
+ * - `quality`: native `1.00×` full-rate rendering with crisp LOD (`sse = 1.0`, `peripheryBoost = 0.0`).
+ * - `balanced`: AAA `0.67×` TSR upscaled default (`1280×720 → 1920×1080`, `sse = 1.5`, `peripheryBoost = 0.35`).
+ * - `performance`: `0.58×` TSR high-FPS tier (`sse = 2.0`, `peripheryBoost = 0.60`).
+ */
+export const RENDER_QUALITY_PRESETS: Readonly<Record<RenderQuality, RenderQualityPreset>> = Object.freeze({
+  quality: Object.freeze({
+    quality: "quality",
+    renderScale: 1,
+    sseThreshold: 1,
+    motionSseScale: 1.5,
+    peripherySseBoost: 0,
+    enableTsr: true
+  }),
+  balanced: Object.freeze({
+    quality: "balanced",
+    renderScale: 0.67,
+    sseThreshold: 1.5,
+    motionSseScale: 2,
+    peripherySseBoost: 0.35,
+    enableTsr: true
+  }),
+  performance: Object.freeze({
+    quality: "performance",
+    renderScale: 0.58,
+    sseThreshold: 2,
+    motionSseScale: 2.5,
+    peripherySseBoost: 0.6,
+    enableTsr: true
+  })
+});
+
+export function resolveRenderQualityPreset(quality: RenderQuality): RenderQualityPreset {
+  const preset = RENDER_QUALITY_PRESETS[quality];
+  if (!preset) {
+    throw new RangeError(`Unknown RenderQuality preset: ${String(quality)}`);
+  }
+  return preset;
+}
+
+/** Smooth motion SSE multiplier: holds at `scale` for `holdMs`, then linearly decays to `1` over `decayMs`. */
+export function computeSmoothMotionSseScale(
+  scale: number,
+  elapsedMs: number,
+  holdMs: number,
+  decayMs: number
+): number {
+  if (!(scale > 1) || !Number.isFinite(elapsedMs) || elapsedMs < 0) {
+    return 1;
+  }
+  const safeHold = Math.max(0, holdMs);
+  if (elapsedMs <= safeHold) {
+    return scale;
+  }
+  const safeDecay = Math.max(0, decayMs);
+  if (safeDecay <= 0 || elapsedMs >= safeHold + safeDecay) {
+    return 1;
+  }
+  const t = (elapsedMs - safeHold) / safeDecay;
+  return scale + (1 - scale) * t;
+}
+
 /** Immutable Renderer capability and execution configuration. */
 export interface RendererConfig {
+  /** Optional V2-W4A quality preset (`"quality" | "balanced" | "performance"`). Explicit `renderScale` takes precedence. */
+  readonly quality?: RenderQuality;
   /** Immutable main-view foliage sampling and temporal protection. No recook. */
   readonly foliage?: Partial<FoliageSettings>;
   /** Shared across every source/world in this device epoch, never per instance. */
@@ -100,11 +176,23 @@ export interface RendererConfig {
 
 export const DEFAULT_RENDERER_CONFIG: RendererConfig = Object.freeze({ renderScale: 1, enableVsm: true });
 
+/** Recommended AAA `0.67× TSR` balanced renderer preset (V2-W4A Scheme E). */
+export const BALANCED_TSR_RENDERER_CONFIG: RendererConfig = Object.freeze({
+  quality: "balanced",
+  renderScale: 0.67,
+  enableVsm: true
+});
+
 export function mergeRendererConfig(base: RendererConfig, override?: RendererConfig): RendererConfig {
   if (!override) return base;
+  const qualityRenderScale =
+    override.quality !== undefined && override.renderScale === undefined
+      ? RENDER_QUALITY_PRESETS[override.quality]?.renderScale
+      : undefined;
   return Object.freeze({
     ...base,
     ...override,
+    ...(qualityRenderScale !== undefined ? { renderScale: qualityRenderScale } : {}),
     foliage: Object.freeze({ ...base.foliage, ...override.foliage }),
     diagnosticExperiment: Object.freeze({ ...base.diagnosticExperiment, ...override.diagnosticExperiment }),
     devtoolsBudget: override.devtoolsBudget
@@ -174,6 +262,14 @@ export function validateRendererConfig(config: RendererConfig): void {
   resolveSssrMemorySettings(config.screenSpaceReflectionsMemory);
   resolveAmbientOcclusionSettings(AMBIENT_OCCLUSION_DEFAULT_SETTINGS, config.ambientOcclusion ?? {});
   resolveExposureSettings(config.exposure);
+  if (
+    config.quality !== undefined &&
+    config.quality !== "quality" &&
+    config.quality !== "balanced" &&
+    config.quality !== "performance"
+  ) {
+    throw new RangeError(`Unknown Renderer quality preset: ${String(config.quality)}`);
+  }
   if (
     config.renderScale !== undefined &&
     (!Number.isFinite(config.renderScale) || config.renderScale <= 0 || config.renderScale > 1)
