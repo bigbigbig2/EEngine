@@ -50,7 +50,7 @@ test("native_gi_sample requires resolved probes and one geometry gate for biline
   assert.doesNotMatch(shader, /relax_score/);
   assert.match(shader, /let is_tile16 = abs\(f32\(size\.x\) \* 16\.0 - dim\.x\) <= 16\.0/);
   assert.match(shader, /\(vec2f\(pixel\) - vec2f\(8\.0\)\) \* \(1\.0 \/ 16\.0\)/);
-  assert.match(shader, /let ring9 = array<vec2i, 9>/);
+  assert.match(shader, /for \(var k = 0u; k < 9u; k\+\+\)/);
   assert.match(shader, /let gi_probe = native_gi_sample\(pixel, view_depth, geometry_normal\);/);
   assert.match(shader, /native_gi_eval_sh_l1\(gi_probe, normal\)/);
   assert.match(shader, /native_gi_reactive\(pixel, resolved_position, native_face_normal\(resolved\.world_plane\.xyz, resolved_position\)\)/);
@@ -103,7 +103,7 @@ test("Wave 3 Unified Reflections inline GI oct, HW-trilinear r8unorm SDF EMPTY/U
   assert.match(wtSrc, /GI_WORLD_TRACE_PAGE_UNKNOWN/);
 
   const nsSrc = readFileSync(new URL("../../src/shaders/native/native_surface.ts", import.meta.url), "utf8");
-  assert.match(nsSrc, /var best_crease_w = 0\.0;/, "8-ring must keep depth-guarded crease fallback");
+  assert.match(nsSrc, /let is_crease = rel <= 0\.32 && raw_nd >= -0\.25;/, "8-ring must keep depth-guarded crease fallback");
 
   const spSrc = readFileSync(new URL("../../src/shaders/gi/gi_screen_probe.ts", import.meta.url), "utf8");
   assert.match(spSrc, /let maxRel = select\(0\.06, 0\.10, nd >= 0\.90\);/, "oct temporal reprojection must preserve grazing coplanar walls while blocking foreground pillar history theft");

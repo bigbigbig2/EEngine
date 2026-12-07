@@ -205,3 +205,21 @@ state: current
     - `warehouse_720p_0.67x`：`13.029 → 12.169 ms`（`-0.860 ms`，`72.07 FPS`；GI `1.445 → 0.715 ms (-50.5%)`，Refl `0.907 → 0.481 ms (-47.0%)`，闪烁 `>4=0.77% / >12=0.25%`）。
   - **显存与净省口径说明**：波次 3 相对 P1-M1 前基线累计卸载 ~85+ MiB（其中 `reflectionReceivers` 33.2 MiB 已在 P1-M1 预先砍半）；相对波次 2 实测在 Sponza 1080p 净降 `-39.58 MiB`（`transientPool -39.59 MiB`）。Warehouse GI+Refl 基线仅 `7.39 ms`，故 `-39.7%` 提速折合整帧 `-2.09 ~ -2.56 ms`（Sponza GI 权重更高，整帧达 `-4.10 ms`），全部子系统单耗与画质指标均达标或优于设计目标。
   - **视觉验收**：5 张 1080p 无 HUD 截屏（`wave3-warehouse-1080p-067-pallets.png`、`wave3-warehouse-1080p-100-pallets.png`、`wave3-warehouse-1080p-100-sunbeam.png`、`wave3-bistro-1080p-100-full.png`、`wave3-sponza-1080p-100-full.png`）与波次 2 同机位逐张对照完好——Bistro 与波次 2 视觉一致，Sponza 暗拱门二次反弹更干净丰富，Warehouse 环氧地坪清漆反射与光束锐利无闪烁、0 `16×16` 块状漏光与远景黑崖，0 报错。
+
+---
+
+## 2026-12-07 · Pass 2B 定向 VGPR 剖析瘦身（零视觉损失、零新增 Pass/显存）
+
+- **关键实施**（`opaque_deferred_lighting.ts`、`OpaqueDeferredLightingPass.ts`、`native_surface.ts`、`native_environment_sample.ts`、`atmosphere/runtime.ts`、`GpuNativeMaterialScene.ts`、`NativeSurface.ts`、`FrameProgramLowering.ts`、`AppearanceProgramRegistry.ts`）：
+  1. **拆解 35-float `DeferredSurfaceUnpacked` + 26-float `StandardMaterial` + 18-float `DirectPhysicalResponse` + 9-float `NativeSurfaceOcclusion` 巨型结构体**：Pass 2B 改为直接解包标量 + 仅保留 `4 u32` 紧凑 `rt3`（在稀疏清漆/半透分支内按需解包）；`scalar` AO 仅保留 1 个 `f32`（`bent_normal == normal`）；新建 45 行 `atmosphereUniformSunWgsl()` 替代 777 行 `atmosphereRuntimeWgsl()` 死代码；严格划分为 3 段互不重叠寄存器寿命（Phase 1 Direct+PhysicalSun → `position/sun` 消亡；Phase 2 GI + 立即写出 `temporal_response` + IBL → `gi_probe/view_depth/geometry_normal/seed_meta` 消亡；Phase 3 单点合并 `deferred_sample_reflection` + HDR 写出）。
+  2. **消除动态索引本地数组溢出与 5× 8-load IBL 回退膨胀**：`native_gi_sample` 消除 `corners[4]`/`bilin_weights[4]`/`ring9[9]` 动态数组，C0（`total >= 0.008`）快路径早返回，合并 `crease`/`sil` 蓄水池（`-8 VGPRs`），并在 `ring9` 拒绝邻居前跳过 `native_gi_sh0/sh1` 读取；`native_gi_eval_sh_l1_channel` 采用精确恒等式 `(1 - a)(p + 1) == 4r` + `inverseSqrt`；`native_environment_sample.ts` 升级 O(1) 闭式 Mip 偏移并导出无 8-load 软回退的 `NATIVE_ENVIRONMENT_ATLAS_FAST_WGSL`；`deferred_sample_reflection` 合并清漆/基底双调用点为单点并用 `nd4*nd4` 替代 `pow(n_dot, 8.0)`。
+  3. **按场景特化清漆/半透死代码**：`GpuNativeMaterialScene` 暴露 `hasDeferredCoat`（含动态 `surfaceWeather` 湿滑守卫）与 `hasDeferredTranslucency`，经 `NativeSurface` 传给 `OpaqueDeferredLightingPass` 在无清漆或无半透场景剥离对应 BRDF/IBL/SH-L1 死分支。
+- **否决方案**：
+  - **否决工作组 LDS 协同预加载 GI + ContactAO 瓦片（v2 实验）**：虽然 `3.3 KiB` LDS 减少了 `480×270` GI 与 `960×540` AO 的 `textureLoad` 次数，但 Turing 硬件 L1 纹理缓存对小尺寸瓦片本已具备极高广播命中率，显式 LDS 双路径分支 + `workgroupBarrier()` 引入 ~15 个额外 VGPR 与屏障等待，导致 Bistro `1080p` 从 `17.298 ms` 反退至 `17.568 ms (+0.27 ms)`；立即回退保留纯零屏障寄存器瘦身方案。
+- **实测与验证（`.local/validation/pass2b-slim-2026-12-07/pass2b-v1-results.json`，0 报错）**：
+  - `tsc --noEmit`、`build:test`、`check:docs`、6 份相关单测/合同测试 `28/28` PASS；4 项真机 GPU Oracle（`gi-screen-probe`、`sssr-production`、`surface-weather-w7`、`2b-depth-equal-parity`）全 PASS（按规则未跑全库测试）。
+  - **三场景 1080p 1.00× 真·全特效实测（vs 波次 3 `7aaf068a`）**：
+    - `warehouse_1080p_1.00x`：Pass 2B **`5.536 → 3.774 ms (-1.762 ms / -31.8%)`**，整帧 **`34.963 → 32.633 ms (-2.330 ms)`**（`28.49 → 30.35 FPS`）；
+    - `bistro_1080p_1.00x`：Pass 2B **`4.401 → 2.715 ms (-1.686 ms / -38.3%)`**，整帧 **`19.402 → 17.189 ms (-2.213 ms)`**（`50.41 → 57.64 FPS`）；
+    - `sponza_1080p_1.00x`：Pass 2B **`3.409 → 1.847 ms (-1.562 ms / -45.8%)`**，整帧 **`15.915 → 14.528 ms (-1.387 ms)`**（`61.29 → 67.46 FPS`）；
+    - 3 张 1080p 无 HUD 截屏目视与波次 3 完全一致，0 报错。

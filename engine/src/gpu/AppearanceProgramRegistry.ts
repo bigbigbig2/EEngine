@@ -16,6 +16,8 @@ export interface OpaqueDeferredLightingDescriptorProfile {
   readonly localContactShadows: boolean;
   readonly ambientOcclusion: "off" | "scalar" | "directional";
   readonly reflections: "off" | "base" | "base-coat";
+  readonly hasCoat?: boolean;
+  readonly hasTranslucency?: boolean;
 }
 
 /** Explicit compute resource profile; no implicit/auto pipeline layouts. */

@@ -132,6 +132,10 @@ export interface NativeSurfaceFrame {
   /** Global dual-frame wind field bindings consumed only by wind-animated bins. */
   /** When false, skip allocating the 16 B/px RT3 extended attachment (bind 1x1 dummy). Defaults to true. */
   readonly hasDeferredExtended?: boolean;
+  /** When false, specialize Pass 2B without clearcoat BRDF/IBL/reflection VGPRs. Defaults to true. */
+  readonly hasDeferredCoat?: boolean;
+  /** When false, specialize Pass 2B without subsurface/translucency BRDF/IBL VGPRs. Defaults to true. */
+  readonly hasDeferredTranslucency?: boolean;
   readonly wind?: GlobalWindBindings;
   /** CPU-known flag: false skips Pass 2A local-light dispatch completely (0.00 ms). */
   readonly hasActiveLocalLightWork?: boolean;
@@ -250,6 +254,8 @@ export class NativeSurface {
   private gbufferEncoded = false;
   private currentFrameIndex = -1;
   private currentHasActiveSunShadows = false;
+  private currentHasDeferredCoat = true;
+  private currentHasDeferredTranslucency = true;
   private currentDepthPyramid: GPUTexture | undefined;
   private currentBendSssMask: GPUTexture | undefined;
   private currentHasActiveLocalLightWork = true;
@@ -1126,6 +1132,8 @@ export class NativeSurface {
       );
       words[3] = Number(frame.temporalActive ?? false);
       this.currentHasActiveSunShadows = frame.hasActiveSunShadows ?? true;
+      this.currentHasDeferredCoat = frame.hasDeferredCoat ?? true;
+      this.currentHasDeferredTranslucency = frame.hasDeferredTranslucency ?? true;
       this.currentDepthPyramid = frame.depthPyramid;
       this.currentBendSssMask = frame.bendSssMask;
       this.currentHasActiveLocalLightWork = frame.hasActiveLocalLightWork ?? true;
@@ -1973,6 +1981,8 @@ export class NativeSurface {
         hasActiveLocalShadows: resolve?.hasActiveLocalShadows ?? this.currentHasActiveLocalShadows,
         hasActiveLocalContactShadows:
           resolve?.hasActiveLocalContactShadows ?? this.currentHasActiveLocalContactShadows,
+        hasCoat: state.deferredGbuf.rt3 !== null && this.currentHasDeferredCoat,
+        hasTranslucency: state.deferredGbuf.rt3 !== null && this.currentHasDeferredTranslucency,
         reflectionResolved: resolve?.reflectionResolved
       });
     }

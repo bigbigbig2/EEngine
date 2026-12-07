@@ -57,6 +57,8 @@ function envProfileKey(profile: OpaqueDeferredLightingDescriptorProfile): string
   const sunShadows = profile.physicalSun && profile.sunShadows === true;
   const clouds = profile.physicalSun && profile.clouds === true;
   const bendSss = profile.physicalSun && !sunShadows && profile.bendSss === true;
+  const hasCoat = profile.hasCoat !== false;
+  const hasTranslucency = profile.hasTranslucency !== false;
   return [
     Number(profile.physicalSun),
     Number(sunShadows),
@@ -64,7 +66,9 @@ function envProfileKey(profile: OpaqueDeferredLightingDescriptorProfile): string
     Number(bendSss),
     Number(profile.globalIllumination),
     profile.ambientOcclusion,
-    profile.reflections
+    profile.reflections,
+    Number(hasCoat),
+    Number(hasTranslucency)
   ].join("/");
 }
 
@@ -598,6 +602,8 @@ export class OpaqueDeferredLightingPass {
       readonly hasActiveLocalPassWork?: boolean;
       readonly hasActiveLocalShadows?: boolean;
       readonly hasActiveLocalContactShadows?: boolean;
+      readonly hasCoat?: boolean;
+      readonly hasTranslucency?: boolean;
       readonly reflectionResolved?: SssrResolvedProduct;
     }
   ): void {
@@ -719,18 +725,24 @@ export class OpaqueDeferredLightingPass {
       frame.profile.reflections !== "off" && frame.reflectionResolved !== undefined
         ? frame.profile.reflections
         : ("off" as const);
+    const hasCoat = frame.hasCoat ?? frame.profile.hasCoat ?? true;
+    const hasTranslucency = frame.hasTranslucency ?? frame.profile.hasTranslucency ?? true;
     const envProfile: OpaqueDeferredLightingDescriptorProfile =
       sunShadows === (frame.profile.sunShadows === true) &&
       envBendSss === (frame.profile.bendSss === true) &&
       clouds === (frame.profile.clouds === true) &&
-      effectiveReflections === frame.profile.reflections
+      effectiveReflections === frame.profile.reflections &&
+      hasCoat === (frame.profile.hasCoat !== false) &&
+      hasTranslucency === (frame.profile.hasTranslucency !== false)
         ? frame.profile
         : {
             ...frame.profile,
             sunShadows,
             bendSss: envBendSss,
             clouds,
-            reflections: effectiveReflections
+            reflections: effectiveReflections,
+            hasCoat,
+            hasTranslucency
           };
     const compiledEnv = this.ensureEnvSync(envProfile);
     const reflections = effectiveReflections !== "off" && frame.reflectionResolved !== undefined;

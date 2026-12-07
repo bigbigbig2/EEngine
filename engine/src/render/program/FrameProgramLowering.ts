@@ -1480,6 +1480,8 @@ function compileSceneGraph(
       hasActiveLocalContactShadows: (frame.heroContactLights?.length ?? 0) > 0,
       hasDeferredExtended:
         material.hasDeferredExtended || frame.view.impostorAtlas.canopyVolumeBuffer !== null,
+      hasDeferredCoat: material.hasDeferredCoat,
+      hasDeferredTranslucency: material.hasDeferredTranslucency,
       microDispatch:
         scheme2bEnabledFor(frame) && frame.virtualTextures?.frameFeedback === undefined
           ? {

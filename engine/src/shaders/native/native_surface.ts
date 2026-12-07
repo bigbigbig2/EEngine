@@ -281,6 +281,7 @@ export function nativeGiDiffuseWgsl(useF16 = false): string {
   const H3 = useF16 ? "vec3<f16>" : "vec3f";
   const H4 = useF16 ? "vec4<f16>" : "vec4f";
   const l0Eps = useF16 ? "1e-4" : "1e-6";
+  const len2Eps = useF16 ? "1e-7" : "1e-20";
   const rEps = useF16 ? "1e-3" : "1e-5";
   const qEps = useF16 ? "1e-4" : "1e-6";
   return /* wgsl */ `
@@ -320,17 +321,20 @@ fn native_gi_eval_sh_l1_channel(sh: ${H4}, dir_n: ${H3}) -> ${H} {
     return ${H}(0.0);
   }
   let l1 = sh.yzw;
-  let len = length(l1);
-  let r = min(len / l0, ${H}(1.0));
+  let len2 = dot(l1, l1);
+  if len2 <= ${H}(${len2Eps}) {
+    return l0;
+  }
+  let inv_len = inverseSqrt(len2);
+  let r = min((len2 * inv_len) / l0, ${H}(1.0));
   if r <= ${H}(${rEps}) {
     return l0;
   }
-  let dir = l1 / len;
-  let q = max(${H}(0.5) * (${H}(1.0) + dot(dir, dir_n)), ${H}(0.0));
+  let q = max(${H}(0.5) * (${H}(1.0) + dot(l1, dir_n) * inv_len), ${H}(0.0));
   let p = ${H}(1.0) + ${H}(2.0) * r;
   let a = (${H}(1.0) - r) / (${H}(1.0) + r);
   let lobe = select(${H}(0.0), exp2(p * log2(q)), q > ${H}(${qEps}));
-  return l0 * (a + (${H}(1.0) - a) * (p + ${H}(1.0)) * lobe);
+  return l0 * (a + ${H}(4.0) * r * lobe);
 }
 
 fn native_gi_eval_sh_l1(probe: NativeGiProbe, dir_n: vec3f) -> vec3f {
@@ -389,28 +393,21 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
   );
   let base = vec2i(floor(grid));
   let fraction = grid - floor(grid);
-  // Full 4-corner C0 bilinear gather so diagonal edges never miss the 4th matching corner.
-  let corners = array<vec2i, 4>(
-    vec2i(0, 0),
-    vec2i(1, 0),
-    vec2i(0, 1),
-    vec2i(1, 1)
-  );
-  let bilin_weights = array<f32, 4>(
-    max((1.0 - fraction.x) * (1.0 - fraction.y), 0.01),
-    max(fraction.x * (1.0 - fraction.y), 0.01),
-    max((1.0 - fraction.x) * fraction.y, 0.01),
-    max(fraction.x * fraction.y, 0.01)
-  );
+  // Zero-array 4-corner C0 bilinear gather (avoids local-memory spill from indexed arrays on DXC/Turing).
+  let fx = fraction.x;
+  let fy = fraction.y;
   var sh_r = ${H4}(0.0);
   var sh_g = ${H4}(0.0);
   var sh_b = ${H4}(0.0);
   var vis = vec4f(0.0);
   var total = 0.0;
   for (var c = 0u; c < 4u; c++) {
-    let at = clamp(base + corners[c], vec2i(0), size - vec2i(1));
+    let dx = i32(c & 1u);
+    let dy = i32(c >> 1u);
+    let at = clamp(base + vec2i(dx, dy), vec2i(0), size - vec2i(1));
+    let bw = max(select(1.0 - fx, fx, dx != 0) * select(1.0 - fy, fy, dy != 0), 0.01);
     // Prune first using lightweight binding 19 (8 B); skip 32 B SH reads on rejected probes.
-    let weight = bilin_weights[c] * native_gi_geometry_weight(textureLoad(native_gi_meta, at, 0), view_depth, guide_normal, has_normal);
+    let weight = bw * native_gi_geometry_weight(textureLoad(native_gi_meta, at, 0), view_depth, guide_normal, has_normal);
     if weight < 1e-5 {
       continue;
     }
@@ -425,6 +422,18 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
     vis += vec4f(sky_conf.x, react_flags.x, react_flags.y, sky_conf.y) * weight;
     total += weight;
   }
+  if total >= 0.008 {
+    let inv_f = 1.0 / total;
+    let inv = ${H}(inv_f);
+    result.sh_r = sh_r * inv;
+    result.sh_g = sh_g * inv;
+    result.sh_b = sh_b * inv;
+    result.visibility = vis * inv_f;
+    result.valid = 1.0;
+    native_gi_cached_reactive = result.visibility.g;
+    native_gi_probe_ready = true;
+    return result;
+  }
   let has_c0 = total >= 1e-5;
   if has_c0 {
     let inv_f = 1.0 / total;
@@ -435,29 +444,21 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
     result.visibility = vis * inv_f;
     result.valid = 1.0;
   }
-  if total < 0.008 {
-    // C1-smooth multi-neighbor 3x3 fallback (nearest + ring8 with exact 1.56 window vanishing),
-    // reusing sh_r/sh_g/sh_b/vis in place to avoid 32 extra VGPRs of duplicate accumulators.
+  {
+    // Zero-array C1-smooth 3x3 fallback; merges crease & silhouette accumulators (-8 VGPRs).
     let nearest = clamp(vec2i(round(grid)), vec2i(0), size - vec2i(1));
     sh_r = ${H4}(0.0);
     sh_g = ${H4}(0.0);
     sh_b = ${H4}(0.0);
     vis = vec4f(0.0);
     var ring_total = 0.0;
-    var crease_dc = vec3f(0.0);
-    var crease_vis = vec4f(0.0);
-    var best_crease_w = 0.0;
-    var sil_dc = vec3f(0.0);
-    var sil_vis = vec4f(0.0);
-    var sil_w = 0.0;
+    var fb_dc = vec3f(0.0);
+    var fb_vis = vec4f(0.0);
+    var fb_w = 0.0;
+    var fb_is_crease = false;
     var sky_empty_cnt = 0u;
-    let ring9 = array<vec2i, 9>(
-      vec2i(0, 0),
-      vec2i(-1, 0), vec2i(1, 0), vec2i(0, -1), vec2i(0, 1),
-      vec2i(-1, -1), vec2i(1, -1), vec2i(-1, 1), vec2i(1, 1)
-    );
     for (var k = 0u; k < 9u; k++) {
-      let at = nearest + ring9[k];
+      let at = nearest + vec2i(i32(k % 3u) - 1, i32(k / 3u) - 1);
       if any(at < vec2i(0)) || any(at >= size) {
         continue;
       }
@@ -493,9 +494,17 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
         continue;
       }
       let rel = abs(pm.b - view_depth) / max(view_depth, 1e-3);
+      if rel > 0.65 {
+        continue;
+      }
       var raw_nd = 1.0;
       if has_normal {
         raw_nd = dot(native_gi_oct_decode(pm.xy), guide_normal);
+      }
+      let is_crease = rel <= 0.32 && raw_nd >= -0.25;
+      let is_sil = !is_crease && !fb_is_crease && raw_nd >= 0.0;
+      if !is_crease && !is_sil {
+        continue;
       }
       let raw0 = textureLoad(native_gi_sh0, at, 0);
       let raw1 = textureLoad(native_gi_sh1, at, 0);
@@ -505,23 +514,29 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
       let inv_lum = 1.0 / (lum_den * lum_den);
       let sky_conf = unpack2x16float(raw1.z);
       let react_flags = unpack2x16float(raw1.w);
-      if rel <= 0.32 && raw_nd >= -0.25 {
+      if is_crease {
         let nd_w = 0.15 + 0.85 * saturate((raw_nd + 0.25) * (1.0 / 1.25));
         let cw = ring_w * smoothstep(0.32, 0.01, rel) * exp(-rel * 12.0) * nd_w * inv_lum;
         if cw > 1e-9 {
-          crease_dc += dc * (0.85 * cw);
-          crease_vis += vec4f(sky_conf.x * 0.5, react_flags.x, react_flags.y, sky_conf.y) * cw;
-          best_crease_w += cw;
+          if !fb_is_crease {
+            fb_dc = vec3f(0.0);
+            fb_vis = vec4f(0.0);
+            fb_w = 0.0;
+            fb_is_crease = true;
+          }
+          fb_dc += dc * (0.85 * cw);
+          fb_vis += vec4f(sky_conf.x * 0.5, react_flags.x, react_flags.y, sky_conf.y) * cw;
+          fb_w += cw;
         }
-      } else if rel <= 0.65 && raw_nd >= 0.0 {
+      } else {
         // Thin-feature silhouette ambient healer (curbs, railings, wires bordering open sky):
         // bounded to rel <= 0.65 & same-facing normals + sky-border gate below so far background
         // behind a foreground silhouette can never contaminate foreground GI.
         let sw = ring_w * (1.0 / (1.0 + rel * 2.0)) * (0.25 + 0.75 * saturate(raw_nd)) * inv_lum;
         if sw > 1e-9 {
-          sil_dc += dc * sw;
-          sil_vis += vec4f(sky_conf.x, react_flags.x, react_flags.y, max(sky_conf.y, 0.55)) * sw;
-          sil_w += sw;
+          fb_dc += dc * sw;
+          fb_vis += vec4f(sky_conf.x, react_flags.x, react_flags.y, max(sky_conf.y, 0.55)) * sw;
+          fb_w += sw;
         }
       }
     }
@@ -535,13 +550,13 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
       vis *= inv_rf;
       has_fb = true;
     }
-    if best_crease_w > 1e-9 {
-      let inv_c = 1.0 / best_crease_w;
-      let dc = crease_dc * inv_c;
+    if fb_is_crease && fb_w > 1e-9 {
+      let inv_c = 1.0 / fb_w;
+      let dc = fb_dc * inv_c;
       let cr = ${H4}(${H}(dc.r), 0.0, 0.0, 0.0);
       let cg = ${H4}(${H}(dc.g), 0.0, 0.0, 0.0);
       let cb = ${H4}(${H}(dc.b), 0.0, 0.0, 0.0);
-      let cvis = crease_vis * inv_c;
+      let cvis = fb_vis * inv_c;
       if !has_fb {
         sh_r = cr;
         sh_g = cg;
@@ -556,13 +571,13 @@ fn native_gi_sample(pixel: vec2u, view_depth: f32, guide_normal: vec3f) -> Nativ
         sh_b = mix(cb, sh_b, ring_cover);
         vis = mix(cvis, vis, ring_cover_f);
       }
-    } else if !has_fb && sky_empty_cnt >= 2u && sil_w > 1e-9 {
-      let inv_s = 1.0 / sil_w;
-      let dc = sil_dc * inv_s;
+    } else if !has_fb && !fb_is_crease && sky_empty_cnt >= 2u && fb_w > 1e-9 {
+      let inv_s = 1.0 / fb_w;
+      let dc = fb_dc * inv_s;
       sh_r = ${H4}(${H}(dc.r), 0.0, 0.0, 0.0);
       sh_g = ${H4}(${H}(dc.g), 0.0, 0.0, 0.0);
       sh_b = ${H4}(${H}(dc.b), 0.0, 0.0, 0.0);
-      vis = sil_vis * inv_s;
+      vis = fb_vis * inv_s;
       has_fb = true;
     }
     if has_fb {

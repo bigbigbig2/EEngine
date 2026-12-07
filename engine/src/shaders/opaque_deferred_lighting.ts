@@ -29,7 +29,6 @@ import {
   DEFERRED_OCT_CODEC_WGSL,
   DEFERRED_PACK_MRT_WGSL,
   DEFERRED_RECONSTRUCT_POSITION_WGSL,
-  DEFERRED_UNPACK_WGSL,
   OPAQUE_DEFERRED_EXT_MASK,
   OPAQUE_DEFERRED_EXT_STRIDE_BYTES,
   OPAQUE_DEFERRED_FAST_STRIDE_BYTES,
@@ -50,16 +49,16 @@ import {
   OPAQUE_DEFERRED_SURFACE_STRIDE_BYTES
 } from "./deferred_surface_read.js";
 import { ENVIRONMENT_BRDF_WGSL } from "./native/native_environment_brdf.js";
-import { NATIVE_ENVIRONMENT_SAMPLE_WGSL } from "./native/native_environment_sample.js";
-import { nativeLightingCoreWgsl, nativeLocalLighting } from "./native/native_local_lighting.js";
-import { nativeSurfacePhysicalSunWgsl } from "./native/native_surface_lighting.js";
+import { NATIVE_ENVIRONMENT_ATLAS_FAST_WGSL } from "./native/native_environment_sample.js";
+import { nativeLocalLighting } from "./native/native_local_lighting.js";
+import { cloudBindingsWgsl } from "./clouds.js";
 import {
   DIRECTIONAL_SPECULAR_AMBIENT_OCCLUSION_WGSL,
   SPECULAR_AMBIENT_OCCLUSION_WGSL
 } from "./specular_ambient_occlusion.js";
 import { NATIVE_SURFACE_OCCLUSION_WGSL } from "./surface_occlusion.js";
 import { vsmSamplingWgsl } from "./vsm/vsm_sampling.js";
-import { atmosphereRuntimeWgsl } from "./atmosphere/runtime.js";
+import { atmosphereRuntimeWgsl, atmosphereUniformSunWgsl } from "./atmosphere/runtime.js";
 import {
   LINEAR_REC2020_TO_REC709_WGSL,
   LINEAR_REC709_TO_REC2020_WGSL
@@ -195,64 +194,58 @@ fn native_surface_occlusion(pixel: vec2u, dims: vec2u, reverse_z: f32, normal: v
 /**
  * Pass 2B AO consumer with inline 4-tap depth-weighted bilateral upsample for half-res ContactAO
  * (and zero-overhead 1:1 fast path when `ao_dims == dims`, e.g. `reference` mode).
+ * Returns compact scalar `f32` (scalar/off: 1 VGPR) or `vec4f(bent_normal, ao_screen)` (directional: 4 VGPRs)
+ * instead of the 9-VGPR `NativeSurfaceOcclusion` struct.
  */
 function deferredEnvOcclusionFunctionWgsl(aoMode: "off" | "scalar" | "directional"): string {
   if (aoMode === "off") {
     return /* wgsl */ `
-fn native_surface_occlusion(pixel: vec2u, dims: vec2u, reverse_z: f32, normal: vec3f, material_visibility: f32) -> NativeSurfaceOcclusion {
-  return NativeSurfaceOcclusion(1.0, material_visibility, material_visibility, normal, normal);
+fn deferred_env_ao_screen(pixel: vec2u, dims: vec2u, reverse_z: f32) -> f32 {
+  return 1.0;
 }
 `;
   }
   if (aoMode === "scalar") {
     return /* wgsl */ `
 @group(1) @binding(11) var ambient_occlusion: texture_2d<f32>;
-fn native_surface_occlusion(pixel: vec2u, dims: vec2u, reverse_z: f32, normal: vec3f, material_visibility: f32) -> NativeSurfaceOcclusion {
+fn deferred_env_ao_screen(pixel: vec2u, dims: vec2u, reverse_z: f32) -> f32 {
   let ao_dims = textureDimensions(ambient_occlusion, 0);
   if (all(ao_dims == dims)) {
-    let visibility = textureLoad(ambient_occlusion, vec2i(pixel), 0).x;
-    return NativeSurfaceOcclusion(visibility, material_visibility, min(visibility, material_visibility), normal, normal);
+    return textureLoad(ambient_occlusion, vec2i(pixel), 0).x;
   }
   // ContactAoPass packs [ao, center_reverse_z] into rg16float so 4-tap depth-weighted bilateral
-  // upsample touches ONLY 4 coalesced 32-bit texels (0 depth_pyramid reads, L2-resident).
+  // upsample touches ONLY 4 coalesced 32-bit texels (0 depth_pyramid reads, L1-resident).
   let half_pos = (vec2f(pixel) + vec2f(0.5)) * (vec2f(ao_dims) / max(vec2f(dims), vec2f(1.0))) - vec2f(0.5);
   let base = vec2i(floor(half_pos));
   let f = clamp(half_pos - vec2f(base), vec2f(0.0), vec2f(1.0));
   let hi = vec2i(ao_dims) - vec2i(1);
-  let sw = vec4f(
-    (1.0 - f.x) * (1.0 - f.y),
-    f.x * (1.0 - f.y),
-    (1.0 - f.x) * f.y,
-    f.x * f.y
-  );
-  let c0 = clamp(base, vec2i(0), hi);
-  let c1 = clamp(base + vec2i(1, 0), vec2i(0), hi);
-  let c2 = clamp(base + vec2i(0, 1), vec2i(0), hi);
-  let c3 = clamp(base + vec2i(1, 1), vec2i(0), hi);
-  let s0 = textureLoad(ambient_occlusion, c0, 0).xy;
-  let s1 = textureLoad(ambient_occlusion, c1, 0).xy;
-  let s2 = textureLoad(ambient_occlusion, c2, 0).xy;
-  let s3 = textureLoad(ambient_occlusion, c3, 0).xy;
+  let s0 = textureLoad(ambient_occlusion, clamp(base, vec2i(0), hi), 0).xy;
+  let s1 = textureLoad(ambient_occlusion, clamp(base + vec2i(1, 0), vec2i(0), hi), 0).xy;
+  let s2 = textureLoad(ambient_occlusion, clamp(base + vec2i(0, 1), vec2i(0), hi), 0).xy;
+  let s3 = textureLoad(ambient_occlusion, clamp(base + vec2i(1, 1), vec2i(0), hi), 0).xy;
+  let sw0 = (1.0 - f.x) * (1.0 - f.y);
+  let sw1 = f.x * (1.0 - f.y);
+  let sw2 = (1.0 - f.x) * f.y;
+  let sw3 = f.x * f.y;
   let r0 = abs(reverse_z - s0.y) / max(max(reverse_z, s0.y), 1.0e-6);
   let r1 = abs(reverse_z - s1.y) / max(max(reverse_z, s1.y), 1.0e-6);
   let r2 = abs(reverse_z - s2.y) / max(max(reverse_z, s2.y), 1.0e-6);
   let r3 = abs(reverse_z - s3.y) / max(max(reverse_z, s3.y), 1.0e-6);
-  let w0 = sw.x * select(0.0, 1.0 / (1.0 + (r0 * 20.0) * (r0 * 20.0)), s0.y > 0.0);
-  let w1 = sw.y * select(0.0, 1.0 / (1.0 + (r1 * 20.0) * (r1 * 20.0)), s1.y > 0.0);
-  let w2 = sw.z * select(0.0, 1.0 / (1.0 + (r2 * 20.0) * (r2 * 20.0)), s2.y > 0.0);
-  let w3 = sw.w * select(0.0, 1.0 / (1.0 + (r3 * 20.0) * (r3 * 20.0)), s3.y > 0.0);
+  let w0 = sw0 * select(0.0, 1.0 / (1.0 + (r0 * 20.0) * (r0 * 20.0)), s0.y > 0.0);
+  let w1 = sw1 * select(0.0, 1.0 / (1.0 + (r1 * 20.0) * (r1 * 20.0)), s1.y > 0.0);
+  let w2 = sw2 * select(0.0, 1.0 / (1.0 + (r2 * 20.0) * (r2 * 20.0)), s2.y > 0.0);
+  let w3 = sw3 * select(0.0, 1.0 / (1.0 + (r3 * 20.0) * (r3 * 20.0)), s3.y > 0.0);
   let wsum = w0 + w1 + w2 + w3;
-  var visibility = s0.x * sw.x + s1.x * sw.y + s2.x * sw.z + s3.x * sw.w;
   if (wsum > 1.0e-5) {
-    visibility = (s0.x * w0 + s1.x * w1 + s2.x * w2 + s3.x * w3) / wsum;
+    return (s0.x * w0 + s1.x * w1 + s2.x * w2 + s3.x * w3) / wsum;
   }
-  return NativeSurfaceOcclusion(visibility, material_visibility, min(visibility, material_visibility), normal, normal);
+  return s0.x * sw0 + s1.x * sw1 + s2.x * sw2 + s3.x * sw3;
 }
 `;
   }
   return /* wgsl */ `
 @group(1) @binding(11) var ambient_occlusion: texture_2d<u32>;
-fn native_surface_occlusion(pixel: vec2u, dims: vec2u, reverse_z: f32, normal: vec3f, material_visibility: f32) -> NativeSurfaceOcclusion {
+fn deferred_env_ao_directional(pixel: vec2u, dims: vec2u, reverse_z: f32, normal: vec3f) -> vec4f {
   let ao_dims = textureDimensions(ambient_occlusion, 0);
   var decoded = vec4f(0.0, 0.0, -1.0, 1.0);
   if (all(ao_dims == dims)) {
@@ -270,14 +263,10 @@ fn native_surface_occlusion(pixel: vec2u, dims: vec2u, reverse_z: f32, normal: v
       (1.0 - f.x) * f.y,
       f.x * f.y
     );
-    let c0 = clamp(base, vec2i(0), hi);
-    let c1 = clamp(base + vec2i(1, 0), vec2i(0), hi);
-    let c2 = clamp(base + vec2i(0, 1), vec2i(0), hi);
-    let c3 = clamp(base + vec2i(1, 1), vec2i(0), hi);
-    let s0 = textureLoad(ambient_occlusion, c0, 0).xy;
-    let s1 = textureLoad(ambient_occlusion, c1, 0).xy;
-    let s2 = textureLoad(ambient_occlusion, c2, 0).xy;
-    let s3 = textureLoad(ambient_occlusion, c3, 0).xy;
+    let s0 = textureLoad(ambient_occlusion, clamp(base, vec2i(0), hi), 0).xy;
+    let s1 = textureLoad(ambient_occlusion, clamp(base + vec2i(1, 0), vec2i(0), hi), 0).xy;
+    let s2 = textureLoad(ambient_occlusion, clamp(base + vec2i(0, 1), vec2i(0), hi), 0).xy;
+    let s3 = textureLoad(ambient_occlusion, clamp(base + vec2i(1, 1), vec2i(0), hi), 0).xy;
     let d0 = xe_decode_directional(s0.x);
     let d1 = xe_decode_directional(s1.x);
     let d2 = xe_decode_directional(s2.x);
@@ -310,7 +299,7 @@ fn native_surface_occlusion(pixel: vec2u, dims: vec2u, reverse_z: f32, normal: v
     let rotation = mat3x3f(settings.view_matrix[0].xyz, settings.view_matrix[1].xyz, settings.view_matrix[2].xyz);
     bent_normal = native_safe_normal(transpose(rotation) * camera_bent, normal);
   }
-  return NativeSurfaceOcclusion(decoded.w, material_visibility, min(decoded.w, material_visibility), bent_normal, normal);
+  return vec4f(bent_normal, decoded.w);
 }
 `;
 }
@@ -530,9 +519,20 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 }
 
 /**
- * Pass 2B: Dedicated high-occupancy Physical Sun Direct (consuming precomputed Sun Shadow Mask
+ * Pass 2B: Dedicated low-VGPR Physical Sun Direct (consuming precomputed Sun Shadow Mask
  * when Sun VSM is active — zero VSM VGPR pressure inside Pass 2B) + GI + IBL + 4-tap bilateral
- * ContactAO + SSSR Resolve.
+ * ContactAO + unified single-site Option A inline Reflections + HDR.
+ *
+ * Register-lifetime architecture (Turing occupancy optimization):
+ *   - Eliminates 35-float `DeferredSurfaceUnpacked`, 26-float `StandardMaterial`, 18-float
+ *     `DirectPhysicalResponse`, and 9-float `NativeSurfaceOcclusion` structs.
+ *   - Keeps compact raw `rt3: vec4u` (4 VGPRs) and unpacks coat/translucency only inside their
+ *     respective sparse branches.
+ *   - Strict 3-phase disjoint lifetimes:
+ *       Phase 1 (Direct + Physical Sun) -> `position`, `sun_shadow`, `canopy_atten` die.
+ *       Phase 2 (GI + Immediate `temporal_response` + IBL) -> `gi_probe` (17 VGPRs), `view_depth`,
+ *         `geometry_normal`, `seed_meta` die before reflection gather.
+ *       Phase 3 (Single-site `deferred_sample_reflection` + Final HDR store).
  */
 export function opaqueDeferredEnvGiWgsl(
   profile: OpaqueDeferredLightingDescriptorProfile,
@@ -541,28 +541,61 @@ export function opaqueDeferredEnvGiWgsl(
 ): string {
   const gi = profile.globalIllumination;
   const reflections = profile.reflections !== "off";
-  const hasCoatSssr = profile.reflections === "base-coat";
+  const allowCoat = profile.hasCoat !== false;
+  const allowTranslucency = profile.hasTranslucency !== false;
+  const hasCoatSssr = allowCoat && profile.reflections === "base-coat";
   const sunShadows = profile.physicalSun && profile.sunShadows === true;
   const clouds = profile.physicalSun && profile.clouds === true;
   const bendSss = profile.physicalSun && !sunShadows && profile.bendSss === true;
+  const directionalAo = profile.ambientOcclusion === "directional";
 
   return /* wgsl */ `${useF16 ? "enable f16;\n" : ""}
 ${DEFERRED_SETTINGS_AND_VIEW_WGSL}
+const PI: f32 = 3.1415926535897932384626433832795;
+const RECIPROCAL_PI: f32 = 0.318309886183790671537767526745028724;
+const EPSILON: f32 = 1e-6;
 fn saturate(value: f32) -> f32 {
   return clamp(value, 0.0, 1.0);
 }
-${nativeLightingCoreWgsl()}
-${profile.physicalSun ? nativeSurfacePhysicalSunWgsl(sunShadows || bendSss, clouds, false, true) : ""}
-${NATIVE_ENVIRONMENT_SAMPLE_WGSL}
+${
+  profile.physicalSun
+    ? /* wgsl */ `fn deferred_micro_aperture(no_l: f32, input_visibility: f32) -> f32 {
+  let visibility = clamp(input_visibility, 0.0, 1.0);
+  if (visibility == 1.0) {
+    return 1.0;
+  }
+  return clamp((clamp(no_l, 0.0, 1.0) + 0.1) * inverseSqrt(1.0000001 - visibility), 0.0, 1.0);
+}
+fn deferred_brdf_ggx(no_l: f32, no_v: f32, no_h: f32, vo_h: f32, f0: vec3f, alpha: f32) -> vec3f {
+  let alpha2 = alpha * alpha;
+  let denom = no_h * no_h * (alpha2 - 1.0) + 1.0;
+  let d = alpha2 / (PI * denom * denom);
+  let lv = no_l * sqrt(fma(no_v * no_v, 1.0 - alpha2, alpha2));
+  let ll = no_v * sqrt(fma(no_l * no_l, 1.0 - alpha2, alpha2));
+  let v = 0.5 / max(lv + ll, EPSILON);
+  let om = 1.0 - saturate(vo_h);
+  let om2 = om * om;
+  let f = f0 + (vec3f(1.0) - f0) * (om2 * om2 * om);
+  return f * (v * d);
+}
+fn deferred_finite_vec3(v: vec3f) -> bool {
+  return all(v == v) && all(abs(v) <= vec3f(3.402823e38));
+}
+${atmosphereUniformSunWgsl()}
+@group(1) @binding(12) var<uniform> native_physical_sun: PhysicalEnvironmentParameters;
+${clouds ? cloudBindingsWgsl(1, 21, true) : ""}`
+    : ""
+}
+${NATIVE_ENVIRONMENT_ATLAS_FAST_WGSL}
 ${ENVIRONMENT_BRDF_WGSL}
 ${SPECULAR_AMBIENT_OCCLUSION_WGSL}
-${profile.ambientOcclusion === "directional" ? DIRECTIONAL_SPECULAR_AMBIENT_OCCLUSION_WGSL : ""}
-${XE_GTAO_DIRECTIONAL_WGSL}
-${NATIVE_SURFACE_OCCLUSION_WGSL}
+${directionalAo ? DIRECTIONAL_SPECULAR_AMBIENT_OCCLUSION_WGSL : ""}
+${directionalAo ? XE_GTAO_DIRECTIONAL_WGSL : ""}
 ${NATIVE_DIFFUSE_AO_WGSL}
 ${LINEAR_REC709_TO_REC2020_WGSL}
 ${reflections ? LINEAR_REC2020_TO_REC709_WGSL : ""}
-${DEFERRED_UNPACK_WGSL}
+${DEFERRED_CODEC_WGSL}
+${DEFERRED_RECONSTRUCT_POSITION_WGSL}
 
 // Group 0: Split Unified MRT G-Buffer (RT0/RT1/RT2/RT3), depth, HDR, temporal response, optional inline Reflections, local direct
 @group(0) @binding(0) var<uniform> settings: NativeSurfaceSettings;
@@ -597,16 +630,12 @@ fn deferred_sample_reflection(
   let base = vec2i(floor(work_pos));
   let frac = clamp(work_pos - vec2f(base), vec2f(0.0), vec2f(1.0));
   let hi = vec2i(work_dims) - vec2i(1);
-  let sw = array<f32, 4>(
-    (1.0 - frac.x) * (1.0 - frac.y),
-    frac.x * (1.0 - frac.y),
-    (1.0 - frac.x) * frac.y,
-    frac.x * frac.y
-  );
   var accum = vec4f(0.0);
   var wsum = 0.0;
   for (var t = 0u; t < 4u; t++) {
-    let coord = clamp(base + vec2i(i32(t & 1u), i32(t >> 1u)), vec2i(0), hi);
+    let tx = t & 1u;
+    let ty = t >> 1u;
+    let coord = clamp(base + vec2i(i32(tx), i32(ty)), vec2i(0), hi);
     let ws = refl_work_surface[u32(coord.y) * work_dims.x + u32(coord.x)];
     if (!sssr_work_eligible(ws) || sssr_work_lobe(ws) != target_lobe || !(ws.z > 0.0)) {
       continue;
@@ -619,7 +648,11 @@ fn deferred_sample_reflection(
     if (n_dot < 0.75) {
       continue;
     }
-    let w = sw[t] * (1.0 / (1.0 + (rel_z * 25.0) * (rel_z * 25.0))) * pow(max(n_dot, 0.0), 8.0);
+    let sw_t = select(1.0 - frac.x, frac.x, tx != 0u) * select(1.0 - frac.y, frac.y, ty != 0u);
+    let nd2 = n_dot * n_dot;
+    let nd4 = nd2 * nd2;
+    let rz25 = rel_z * 25.0;
+    let w = sw_t * (1.0 / (1.0 + rz25 * rz25)) * (nd4 * nd4);
     accum += textureLoad(refl_resolved, coord, 0) * w;
     wsum += w;
   }
@@ -664,86 +697,195 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     return;
   }
   let rt2 = textureLoad(deferred_rt2, vec2i(pixel), 0).xy;
-  if (!deferred_is_valid_pixel(rt2.y, shading_view.frame_index)) {
+  let flags = rt2.y;
+  if (!deferred_is_valid_pixel(flags, shading_view.frame_index)) {
     // Valid-depth pixels absent from deferred RT2 belong to direct/unlit Pass 1 bins. Preserve them!
     return;
   }
 
-  let surface = deferred_surface_unpack_at(pixel, rt2);
-  let material = surface.material;
-  let normal = surface.mapped_normal;
-  let geometry_normal = surface.geometry_normal;
-  let position = deferred_reconstruct_position(pixel, dims, reverse_z, settings.inverse_view_projection);
-  let view_depth = max(-(settings.view_matrix * vec4f(position, 1.0)).z, 1e-4);
-  let direction = native_safe_normal(settings.camera_position_exposure.xyz - position, normal);
-  let geometry = SurfaceGeometry(normal, geometry_normal, position, direction);
-  let occlusion = native_surface_occlusion(pixel, dims, reverse_z, normal, material.occlusion);
+  let diff_occ = textureLoad(deferred_rt0, vec2i(pixel), 0);
+  let f0_r = textureLoad(deferred_rt1, vec2i(pixel), 0);
+  let mat_diffuse = diff_occ.rgb * diff_occ.rgb;
+  let mat_occ = diff_occ.a;
+  let mat_f0 = f0_r.rgb * f0_r.rgb;
+  let mat_roughness = max(f0_r.a, 0.04);
+  let normal = deferred_oct_decode(unpack2x16snorm(rt2.x));
+  var rt3 = vec4u(0u);
+  if ((flags & ${OPAQUE_DEFERRED_EXT_MASK}u) != 0u && all(pixel < textureDimensions(deferred_rt3))) {
+    rt3 = textureLoad(deferred_rt3, vec2i(pixel), 0);
+  }
+  let has_coat = ${allowCoat ? `(flags & ${OPAQUE_DEFERRED_FLAG_COAT}u) != 0u` : "false"};
+  let has_translucent = ${allowTranslucency ? `(flags & ${OPAQUE_DEFERRED_FLAG_TRANSLUCENT}u) != 0u` : "false"};
   let lighting_mode = shading_view.lighting_mode;
 
-  var direct = surface.base_radiance;
+  // Compact AO unpack (1 VGPR for scalar/off, 4 VGPRs for directional).
+  ${
+    directionalAo
+      ? `let ao_dir = deferred_env_ao_directional(pixel, dims, reverse_z, normal);
+  let bent_normal = ao_dir.xyz;
+  let ao_screen = ao_dir.w;`
+      : `let ao_screen = deferred_env_ao_screen(pixel, dims, reverse_z);`
+  }
+
+  // Phase 1: Reconstruct position -> Direct (Emissive + LocalDirect + Physical Sun).
+  // After this block, position/canopy/sun temporaries are dead before GI/IBL/Reflections.
+  var direct = select(vec3f(0.0), deferred_unpack_rgb9e5(rt3.x), (flags & ${OPAQUE_DEFERRED_FLAG_EMISSIVE}u) != 0u);
   if (lighting_mode == 0u || lighting_mode == 4u) {
-    let local_dims = textureDimensions(local_direct_in);
-    if (all(local_dims == dims)) {
+    if (all(textureDimensions(local_direct_in) == dims)) {
       direct += textureLoad(local_direct_in, vec2i(pixel), 0).rgb;
     }
   }
+  var direction = normal;
+  var view_depth = 1.0;
   ${
     profile.physicalSun
-      ? /* wgsl */ `
-  var vsm_debug_active = false;
-  var vsm_debug_rgb = vec3f(0.0);
+      ? `var vsm_debug_active = false;
+  var vsm_debug_rgb = vec3f(0.0);`
+      : ""
+  }
   {
-    let direct_enabled = (lighting_mode == 0u) || (lighting_mode == 4u);
+    let position = deferred_reconstruct_position(pixel, dims, reverse_z, settings.inverse_view_projection);
+    view_depth = max(-(settings.view_matrix * vec4f(position, 1.0)).z, 1e-4);
+    direction = native_safe_normal(settings.camera_position_exposure.xyz - position, normal);
+    ${
+      profile.physicalSun
+        ? /* wgsl */ `let direct_enabled = (lighting_mode == 0u) || (lighting_mode == 4u);
     let sun_active = (native_physical_sun.solar_disabled == 0u) &&
       any(native_physical_sun.sun_irradiance > vec3f(0.0)) &&
       (native_physical_sun.sun_direction_world.y > -0.15);
     let moon_active = (native_physical_sun.moon_intensity > 0.0) &&
       (native_physical_sun.moon_direction_world.y > -0.15);
-    let sun_dir = normalize(native_physical_sun.sun_direction_world);
     var sun_shadow = 1.0;
+    var run_sun = direct_enabled && (sun_active || moon_active);
     ${
       sunShadows
         ? `let shadow_sample = textureLoad(sun_shadow_mask, vec2i(pixel), 0);
     if (shadow_sample.a > 0.5) {
       vsm_debug_active = true;
       vsm_debug_rgb = shadow_sample.rgb;
-    } else if (direct_enabled && (sun_active || moon_active)) {
+      run_sun = false;
+    } else {
       sun_shadow = shadow_sample.r;
-      let sun_response = prepare_direct_physical(sun_dir, geometry, material);
-      if (direct_physical_can_contribute(sun_response)) {
-        let micro_vis = native_micro_visibility(sun_dir, occlusion);
-        let sun_vis = native_light_visibility(sun_shadow, micro_vis);
-        let sun_flags = select(0u, ${GPU_INSTANCE_FLAGS.ReceivesShadow}u, surface.receives_shadow);
-        direct += native_surface_physical_sun(sun_response, position, sun_flags, sun_vis) * surface.canopy_atten;
-      }
     }`
-        : `if (direct_enabled && (sun_active || moon_active)) {
-      ${bendSss ? `if (surface.receives_shadow) { sun_shadow = min(sun_shadow, textureLoad(bend_sss_mask, vec2i(pixel), 0).r); }` : ""}
-      let sun_response = prepare_direct_physical(sun_dir, geometry, material);
-      if (direct_physical_can_contribute(sun_response)) {
-        let micro_vis = native_micro_visibility(sun_dir, occlusion);
-        let sun_vis = native_light_visibility(sun_shadow, micro_vis);
-        let sun_flags = select(0u, ${GPU_INSTANCE_FLAGS.ReceivesShadow}u, surface.receives_shadow);
-        direct += native_surface_physical_sun(sun_response, position, sun_flags, sun_vis) * surface.canopy_atten;
-      }
+        : bendSss
+          ? `if (run_sun && (flags & ${OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW}u) != 0u) {
+      sun_shadow = min(sun_shadow, textureLoad(bend_sss_mask, vec2i(pixel), 0).r);
     }`
+          : ""
     }
-  }`
-      : ""
+    if (run_sun) {
+      let sun_dir = normalize(native_physical_sun.sun_direction_world);
+      let no_l_raw = dot(normal, sun_dir);
+      let no_l = saturate(no_l_raw);
+      let no_v = saturate(dot(normal, direction));
+      let h = normalize(sun_dir + direction);
+      let vo_h = saturate(dot(direction, h));
+      let no_h = saturate(dot(normal, h));
+      var base_atten_sun = 1.0;
+      var coat_no_l = 0.0;
+      var coat_brdf = 0.0;
+      ${
+        allowCoat
+          ? `if (has_coat) {
+        let ext_w = unpack4x8unorm(rt3.w);
+        let cf = ext_w.x;
+        let cr = max(ext_w.y, 0.04);
+        let cn = deferred_oct_decode(unpack2x16snorm(rt3.y));
+        let coat_no_h = saturate(dot(cn, h));
+        coat_no_l = saturate(dot(cn, sun_dir));
+        let coat_a = max(cr * cr, 0.002);
+        let coat_a2 = coat_a * coat_a;
+        let om = 1.0 - vo_h;
+        let om2 = om * om;
+        let c_fres = (0.04 + 0.96 * (om2 * om2 * om)) * cf;
+        let cd = coat_no_h * coat_no_h * (coat_a2 - 1.0) + 1.0;
+        coat_brdf = (coat_a2 / (PI * cd * cd)) * (0.25 / max(vo_h * vo_h, 0.0000039)) * c_fres;
+        base_atten_sun = 1.0 - c_fres;
+      }`
+          : ""
+      }
+      var has_sub = false;
+      var sub_val = 0.0;
+      var sub_thick = 0.35;
+      var sub_tint = vec3f(0.0);
+      ${
+        allowTranslucency
+          ? `if (has_translucent) {
+        let trans = unpack4x8unorm(rt3.z);
+        sub_tint = trans.rgb * trans.a;
+        has_sub = trans.a > 0.0 && any(sub_tint > vec3f(0.0));
+        if (has_sub) {
+          var sub_pow = 12.0;
+          if (!has_coat) {
+            let sub_p = unpack4x8unorm(rt3.y);
+            sub_thick = saturate(sub_p.x);
+            sub_pow = max(0.5 + sub_p.y * 63.5, 0.5);
+          } else {
+            sub_thick = saturate(unpack4x8unorm(rt3.w).w);
+          }
+          let fwd = exp2(saturate(dot(direction, -sun_dir)) * sub_pow - sub_pow);
+          let back = saturate(no_l_raw * sub_thick + (1.0 - sub_thick)) * 0.5;
+          sub_val = mix(back, 1.0, fwd) * (1.0 - sub_thick);
+        }
+      }`
+          : ""
+      }
+      if (no_l != 0.0 || (has_sub && sub_val != 0.0) || (has_coat && coat_no_l != 0.0 && coat_brdf != 0.0)) {
+        let mat_micro = deferred_micro_aperture(no_l_raw, mat_occ);
+        let scr_micro = deferred_micro_aperture(${directionalAo ? "dot(bent_normal, sun_dir)" : "no_l_raw"}, ao_screen);
+        let vis = min(saturate(sun_shadow), min(mat_micro, scr_micro));
+        let receives_shadow = (flags & ${OPAQUE_DEFERRED_FLAG_RECEIVES_SHADOW}u) != 0u;
+        if (!(${sunShadows || bendSss ? "receives_shadow && vis == 0.0" : "false"})) {
+          var incident = atmosphere_sun_irradiance_uniform(position, native_physical_sun);
+          ${clouds ? "incident *= cloud_solar_world(position);" : ""}
+          let base_a = max(mat_roughness * mat_roughness, 0.002);
+          let spec_b = deferred_brdf_ggx(no_l, no_v, no_h, vo_h, mat_f0, base_a);
+          let diff_brdf = mat_diffuse * RECIPROCAL_PI;
+          var diff_term = diff_brdf * (no_l * vis);
+          var transmitted = vec3f(0.0);
+          if (has_sub && vis > 0.0) {
+            let scattered = sub_tint * (sub_val * RECIPROCAL_PI);
+            let v2 = vis * vis;
+            diff_term = mix(scattered, diff_brdf, v2 * v2) * (no_l * vis);
+            transmitted = incident * scattered * mix(vis, 1.0, 0.15 * (1.0 - sub_thick)) * base_atten_sun;
+          }
+          let contrib = (incident * diff_term + incident * (no_l * vis) * spec_b) * base_atten_sun +
+            transmitted +
+            select(vec3f(0.0), incident * (coat_no_l * vis) * coat_brdf, has_coat);
+          if (deferred_finite_vec3(contrib)) {
+            let canopy = select(1.0, unpack4x8unorm(rt3.w).z, (flags & ${OPAQUE_DEFERRED_FLAG_CANOPY}u) != 0u);
+            direct += contrib * canopy;
+          }
+        }
+      }
+    }`
+        : ""
+    }
   }
 
-  var env = vec3f(0.0);
+  // Phase 2: GI + Immediate temporal_response + Base/Coat/Translucency Environment IBL.
+  // Keeping gi_probe strictly inside this scope frees its 17 VGPRs before Option A reflection gather.
+  var diffuse = vec3f(0.0);
+  var radiance = vec3f(0.0);
+  var coat_rad_baseline = vec3f(0.0);
+  var base_attenuation = 1.0;
+  var coat_fresnel_val = 0.0;
+  var coat_specular_ao = 1.0;
+  var base_specular_ao = 1.0;
+  var dfg = vec2f(0.0);
   var gi_reactive_val = 0.0;
-  if (lighting_mode != 1u && lighting_mode != 4u && lighting_mode != 5u && lighting_mode != 8u) {
-    let ao = occlusion.effective_visibility;
+  let eval_env = lighting_mode != 1u && lighting_mode != 4u && lighting_mode != 5u && lighting_mode != 8u;
+  if (eval_env) {
+    let ao = min(ao_screen, mat_occ);
     let n_dot_v = saturate(dot(normal, direction));
     let reflection = reflect(-direction, normal);
-    let dfg = sample_environment_dfg(environment_dfg, environment_sampler, n_dot_v, material.roughness);
-    let base_specular_ao = ${profile.ambientOcclusion === "directional" ? "eengine_specular_ao_cones(reflection, occlusion.bent_normal, ao, material.roughness)" : "eengine_specular_ao_lagarde(dot(normal, direction), ao, material.roughness)"};
+    dfg = sample_environment_dfg(environment_dfg, environment_sampler, n_dot_v, mat_roughness);
+    base_specular_ao = ${directionalAo ? "eengine_specular_ao_cones(reflection, bent_normal, ao, mat_roughness)" : "eengine_specular_ao_lagarde(dot(normal, direction), ao, mat_roughness)"};
 
     ${
       gi
-        ? `let gi_probe = native_gi_sample(pixel, view_depth, geometry_normal);
+        ? `let geometry_normal = deferred_unpack_oct8((flags >> 8u) & 0xffffu);
+    let gi_probe = native_gi_sample(pixel, view_depth, geometry_normal);
     let gi_sky = f32(gi_probe.visibility.r);
     let gi_far_fade = smoothstep(34.0, 40.0, view_depth);
     let gi_weight = gi_probe.valid * (1.0 - gi_far_fade);
@@ -751,29 +893,28 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     let gi_fallback_sky = mix(gi_sky, gi_far_sky, gi_far_fade);
     gi_reactive_val = NATIVE_GI_REACTIVE * f32(gi_probe.visibility.g);
 
-    var diffuse = vec3f(0.0);
     if (gi_weight < 0.9999) {
       var diffuse_direction = normal;
       ${
-        profile.ambientOcclusion === "directional"
-          ? `if (occlusion.screen_visibility < 1.0) {
-        diffuse_direction = native_safe_normal(normal + occlusion.bent_normal, normal);
+        directionalAo
+          ? `if (ao_screen < 1.0) {
+        diffuse_direction = native_safe_normal(normal + bent_normal, normal);
       }`
           : ""
       }
       let irradiance = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, diffuse_direction, 0u);
-      let diffuse_ao = native_diffuse_multi_bounce(ao, material.diffuse);
-      diffuse = irradiance * material.diffuse * RECIPROCAL_PI * diffuse_ao * gi_fallback_sky;
+      let diffuse_ao = native_diffuse_multi_bounce(ao, mat_diffuse);
+      diffuse = irradiance * mat_diffuse * RECIPROCAL_PI * diffuse_ao * gi_fallback_sky;
     }
     if (gi_weight > 0.0) {
       let gi_diffuse_rgb = native_gi_eval_sh_l1(gi_probe, normal);
       let contact_strength = saturate(bitcast<f32>(settings.source_payload.y));
       let gi_contact = select(
         vec3f(1.0),
-        mix(vec3f(1.0), native_diffuse_multi_bounce(occlusion.screen_visibility, material.diffuse), contact_strength),
+        mix(vec3f(1.0), native_diffuse_multi_bounce(ao_screen, mat_diffuse), contact_strength),
         contact_strength > 0.0
       );
-      let gi_diffuse = gi_diffuse_rgb * material.diffuse * occlusion.material_visibility * gi_contact;
+      let gi_diffuse = gi_diffuse_rgb * mat_diffuse * mat_occ * gi_contact;
       diffuse = select(mix(diffuse, gi_diffuse, gi_weight), gi_diffuse, gi_weight >= 0.9999);
     }
 
@@ -782,14 +923,14 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     let gi_spec_vis = smoothstep(0.06, 0.30, gi_spec_raw_vis) * gi_spec_raw_vis;
     let base_spec_occ = select(
       gi_spec_vis,
-      saturate(pow(n_dot_v + gi_spec_vis, exp2(-16.0 * material.roughness - 1.0)) - 1.0 + gi_spec_vis),
+      saturate(pow(n_dot_v + gi_spec_vis, exp2(-16.0 * mat_roughness - 1.0)) - 1.0 + gi_spec_vis),
       gi_probe.valid > 0.0
     );
     var environment_radiance = vec3f(0.0);
     if (gi_far_fade > 1.0e-4 || base_spec_occ > 1.0e-4) {
-      environment_radiance = sample_native_environment_atlas(environment_specular, environment_sampler, reflection, material.roughness);
+      environment_radiance = sample_native_environment_atlas(environment_specular, environment_sampler, reflection, mat_roughness);
     }
-    var radiance = environment_radiance * gi_far_sky;
+    radiance = environment_radiance * gi_far_sky;
     if (gi_far_fade < 0.9999) {
       if (gi_probe.valid <= 0.0) {
         radiance = mix(environment_radiance * gi_spec_vis, environment_radiance * gi_far_sky, gi_far_fade);
@@ -800,39 +941,40 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     }`
         : `var diffuse_direction = normal;
     ${
-      profile.ambientOcclusion === "directional"
-        ? `if (occlusion.screen_visibility < 1.0) {
-      diffuse_direction = native_safe_normal(normal + occlusion.bent_normal, normal);
+      directionalAo
+        ? `if (ao_screen < 1.0) {
+      diffuse_direction = native_safe_normal(normal + bent_normal, normal);
     }`
         : ""
     }
     let irradiance = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, diffuse_direction, 0u);
-    let diffuse_ao = native_diffuse_multi_bounce(ao, material.diffuse);
-    var diffuse = irradiance * material.diffuse * RECIPROCAL_PI * diffuse_ao;
-    var radiance = sample_native_environment_atlas(environment_specular, environment_sampler, reflection, material.roughness);`
+    let diffuse_ao = native_diffuse_multi_bounce(ao, mat_diffuse);
+    diffuse = irradiance * mat_diffuse * RECIPROCAL_PI * diffuse_ao;
+    radiance = sample_native_environment_atlas(environment_specular, environment_sampler, reflection, mat_roughness);`
     }
 
-    var base_attenuation = 1.0;
-    var coat_radiance = vec3f(0.0);
-    var coat_specular_ao = 1.0;
-    var coat_rad_baseline = vec3f(0.0);
-    var coat_fresnel_val = 0.0;
-    if (material.coatFactor > 0.0) {
-      let coat_n_dot_v = dot(material.coatNormal, direction);
-      let coat_fresnel = environment_clearcoat_fresnel(coat_n_dot_v, material.coatFactor);
+    ${
+      allowCoat
+        ? `if (has_coat) {
+      let ext_w = unpack4x8unorm(rt3.w);
+      let coat_factor = ext_w.x;
+      let coat_roughness = max(ext_w.y, 0.04);
+      let coat_normal = deferred_oct_decode(unpack2x16snorm(rt3.y));
+      let coat_n_dot_v = dot(coat_normal, direction);
+      let coat_fresnel = environment_clearcoat_fresnel(coat_n_dot_v, coat_factor);
       base_attenuation = 1.0 - coat_fresnel;
       coat_fresnel_val = coat_fresnel;
-      let coat_refl = reflect(-direction, material.coatNormal);
+      let coat_refl = reflect(-direction, coat_normal);
       ${
         gi
           ? `let coat_spec_occ = select(
         gi_spec_vis,
-        saturate(pow(saturate(coat_n_dot_v) + gi_spec_vis, exp2(-16.0 * material.coatRoughness - 1.0)) - 1.0 + gi_spec_vis),
+        saturate(pow(saturate(coat_n_dot_v) + gi_spec_vis, exp2(-16.0 * coat_roughness - 1.0)) - 1.0 + gi_spec_vis),
         gi_probe.valid > 0.0
       );
       var coat_env = vec3f(0.0);
       if (gi_far_fade > 1.0e-4 || coat_spec_occ > 1.0e-4) {
-        coat_env = sample_native_environment_atlas(environment_specular, environment_sampler, coat_refl, material.coatRoughness);
+        coat_env = sample_native_environment_atlas(environment_specular, environment_sampler, coat_refl, coat_roughness);
       }
       var coat_rad = coat_env * gi_far_sky;
       if (gi_far_fade < 0.9999) {
@@ -844,60 +986,88 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         }
       }
       coat_rad_baseline = coat_rad;`
-          : `coat_rad_baseline = sample_native_environment_atlas(environment_specular, environment_sampler, coat_refl, material.coatRoughness);`
+          : `coat_rad_baseline = sample_native_environment_atlas(environment_specular, environment_sampler, coat_refl, coat_roughness);`
       }
-      coat_specular_ao = ${profile.ambientOcclusion === "directional" ? "eengine_specular_ao_cones(coat_refl, occlusion.bent_normal, ao, material.coatRoughness)" : "eengine_specular_ao_lagarde(coat_n_dot_v, ao, material.coatRoughness)"};
+      coat_specular_ao = ${directionalAo ? "eengine_specular_ao_cones(coat_refl, bent_normal, ao, coat_roughness)" : "eengine_specular_ao_lagarde(coat_n_dot_v, ao, coat_roughness)"};
+    }`
+        : ""
     }
 
     ${
-      reflections
-        ? `// Wave 3 Option A: inline 4-tap joint-bilateral half-res reflection composite (zero reflection_receivers, zero HDR copy).
-    if (lighting_mode != 2u && deferred_refl.settings.y > 0.0) {
-      let max_alpha = deferred_refl.settings.x;
-      let refl_strength = deferred_refl.settings.y;
-      let allow_coat = ${hasCoatSssr ? "deferred_refl.layout_info.x != 0u" : "false"};
-      let base_alpha = material.roughness * material.roughness;
-      let coat_alpha = material.coatRoughness * material.coatRoughness;
-      let select_coat = allow_coat && material.coatFactor > 0.02 && coat_alpha < max_alpha && lighting_mode != 6u;
-      let select_base = !select_coat && base_alpha < max_alpha && lighting_mode != 7u;
-      let inv_exp = 1.0 / max(settings.camera_position_exposure.w, 1.0e-20);
-      if (select_coat) {
-        let gather = deferred_sample_reflection(pixel, reverse_z, material.coatNormal, 1u);
-        let route_w = sssr_roughness_weight(coat_alpha, max_alpha) * refl_strength;
-        let refl_709 = max(eengine_linear_rec2020_to_rec709(gather.rgb) * inv_exp, vec3f(0.0));
-        coat_rad_baseline = coat_rad_baseline * (1.0 - saturate(gather.a) * route_w) + refl_709 * route_w;
-      } else if (select_base) {
-        let gather = deferred_sample_reflection(pixel, reverse_z, normal, 0u);
-        let route_w = sssr_roughness_weight(base_alpha, max_alpha) * refl_strength;
-        let refl_709 = max(eengine_linear_rec2020_to_rec709(gather.rgb) * inv_exp, vec3f(0.0));
-        radiance = radiance * (1.0 - saturate(gather.a) * route_w) + refl_709 * route_w;
+      allowTranslucency
+        ? `if (has_translucent) {
+      let trans = unpack4x8unorm(rt3.z);
+      if (trans.a > 0.0) {
+        let sub_thick = select(unpack4x8unorm(rt3.w).w, unpack4x8unorm(rt3.y).x, !has_coat);
+        ${
+          gi
+            ? `var back_env = vec3f(0.0);
+        if (gi_weight < 0.9999) {
+          back_env = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, -normal, 0u);
+        }
+        let back_irradiance = mix(
+          back_env * gi_fallback_sky,
+          select(vec3f(0.0), native_gi_eval_sh_l1(gi_probe, -normal) * PI, gi_probe.valid > 0.0),
+          gi_weight
+        );`
+            : `let back_irradiance = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, -normal, 0u);`
+        }
+        let back_roughness = saturate(mat_roughness + saturate(sub_thick) * 0.5);
+        let view_dependent = sample_native_environment_atlas(environment_specular, environment_sampler, -direction, back_roughness);
+        let sss_attenuation = (1.0 - saturate(sub_thick)) * (0.5 * RECIPROCAL_PI);
+        diffuse += trans.rgb * trans.a * (back_irradiance + view_dependent) * sss_attenuation * mat_occ;
       }
     }`
         : ""
     }
-    coat_radiance = coat_rad_baseline * coat_fresnel_val;
+  }
 
-    if (material.translucencyWeight > 0.0) {
-      ${
-        gi
-          ? `var back_env = vec3f(0.0);
-      if (gi_weight < 0.9999) {
-        back_env = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, -normal, 0u);
+  // Write temporal_response immediately so seed_meta & gi_reactive_val die before reflections.
+  {
+    let seed_meta = (flags >> 3u) & 7u;
+    let motion_valid = (seed_meta & 1u) != 0u;
+    let cov_code = (seed_meta >> 1u) & 3u;
+    let coverage_kind = select(select(0.0, 0.5, cov_code == 1u), 1.0, cov_code >= 2u);
+    textureStore(
+      temporal_response,
+      vec2i(pixel),
+      vec4f(clamp(gi_reactive_val, 0.0, 1.0), select(0.0, 1.0, motion_valid), coverage_kind, select(16.0 / 255.0, 0.0, motion_valid))
+    );
+  }
+
+  // Phase 3: Unified single-site Option A inline 4-tap joint-bilateral reflection composite + HDR store.
+  var env = vec3f(0.0);
+  if (eval_env) {
+    ${
+      reflections
+        ? `if (lighting_mode != 2u && deferred_refl.settings.y > 0.0) {
+      let max_alpha = deferred_refl.settings.x;
+      let refl_strength = deferred_refl.settings.y;
+      let allow_coat = ${hasCoatSssr ? "deferred_refl.layout_info.x != 0u" : "false"};
+      let base_alpha = mat_roughness * mat_roughness;
+      let coat_w = select(vec2f(0.0, 1.0), unpack4x8unorm(rt3.w).xy, has_coat);
+      let coat_r = max(coat_w.y, 0.04);
+      let coat_alpha = coat_r * coat_r;
+      let select_coat = allow_coat && has_coat && coat_w.x > 0.02 && coat_alpha < max_alpha && lighting_mode != 6u;
+      let select_base = !select_coat && base_alpha < max_alpha && lighting_mode != 7u;
+      if (select_coat || select_base) {
+        let target_n = select(normal, deferred_oct_decode(unpack2x16snorm(rt3.y)), select_coat);
+        let gather = deferred_sample_reflection(pixel, reverse_z, target_n, select(0u, 1u, select_coat));
+        let route_w = sssr_roughness_weight(select(base_alpha, coat_alpha, select_coat), max_alpha) * refl_strength;
+        let inv_exp = 1.0 / max(settings.camera_position_exposure.w, 1.0e-20);
+        let refl_709 = max(eengine_linear_rec2020_to_rec709(gather.rgb) * inv_exp, vec3f(0.0));
+        let keep = 1.0 - saturate(gather.a) * route_w;
+        if (select_coat) {
+          coat_rad_baseline = coat_rad_baseline * keep + refl_709 * route_w;
+        } else {
+          radiance = radiance * keep + refl_709 * route_w;
+        }
       }
-      let back_irradiance = mix(
-        back_env * gi_fallback_sky,
-        select(vec3f(0.0), native_gi_eval_sh_l1(gi_probe, -normal) * PI, gi_probe.valid > 0.0),
-        gi_weight
-      );`
-          : `let back_irradiance = sample_native_environment_atlas_mip(environment_diffuse, environment_sampler, -normal, 0u);`
-      }
-      let back_roughness = saturate(material.roughness + saturate(material.subsurfaceThickness) * 0.5);
-      let view_dependent = sample_native_environment_atlas(environment_specular, environment_sampler, -direction, back_roughness);
-      let sss_attenuation = (1.0 - saturate(material.subsurfaceThickness)) * (0.5 * RECIPROCAL_PI);
-      diffuse += material.translucency * material.translucencyWeight *
-        (back_irradiance + view_dependent) * sss_attenuation * occlusion.material_visibility;
+    }`
+        : ""
     }
-    let specular = radiance * environment_dfg_single_scatter(dfg, material.specularF0) * base_specular_ao;
+    let coat_radiance = coat_rad_baseline * coat_fresnel_val;
+    let specular = radiance * environment_dfg_single_scatter(dfg, mat_f0) * base_specular_ao;
     if (lighting_mode == 2u) {
       env = diffuse * base_attenuation;
     } else if (lighting_mode == 3u) {
@@ -921,15 +1091,6 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       : ""
   }
   textureStore(hdr, vec2i(pixel), vec4f(output_radiance, 1.0));
-
-  let motion_valid = (surface.seed_meta & 1u) != 0u;
-  let cov_code = (surface.seed_meta >> 1u) & 3u;
-  let coverage_kind = select(select(0.0, 0.5, cov_code == 1u), 1.0, cov_code >= 2u);
-  textureStore(
-    temporal_response,
-    vec2i(pixel),
-    vec4f(clamp(gi_reactive_val, 0.0, 1.0), select(0.0, 1.0, motion_valid), coverage_kind, select(16.0 / 255.0, 0.0, motion_valid))
-  );
 }
 `;
 }

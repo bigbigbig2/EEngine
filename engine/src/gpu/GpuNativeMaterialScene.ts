@@ -569,6 +569,40 @@ export class GpuNativeMaterialScene {
     return false;
   }
 
+  /** True when any opaque lit material (or dynamic surface weather wetness) may write clearcoat to RT3. */
+  get hasDeferredCoat(): boolean {
+    if (this.surfaceWeather) return true;
+    for (let i = 0; i < this.materialSources.length; i++) {
+      const profile = this.materialProfiles[i]!;
+      if (profile.unlit || profile.transparent) continue;
+      const { material, graph } = this.materialSources[i]!;
+      if (
+        material.clearcoat_factor > 0 ||
+        material.texture_clearcoat !== undefined ||
+        (material.appearance_definition !== undefined && graph.outputs.coatWeight !== undefined)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** True when any opaque lit material may write translucency / subsurface scattering to RT3. */
+  get hasDeferredTranslucency(): boolean {
+    for (let i = 0; i < this.materialSources.length; i++) {
+      const profile = this.materialProfiles[i]!;
+      if (profile.unlit || profile.transparent) continue;
+      const { material, graph } = this.materialSources[i]!;
+      if (
+        material.translucency_weight > 0 ||
+        (material.appearance_definition !== undefined && graph.outputs.translucencyWeight !== undefined)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   get routes(): readonly NativeSurfaceRoute[] {
     const snapshot = this.prepared ?? this.candidate ?? this.active;
     if (snapshot === null || this.stopped) {
