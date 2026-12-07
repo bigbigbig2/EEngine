@@ -239,7 +239,7 @@ test("VSM source/page planning bounds all candidates and complete source chunks"
         const plan = planVsmGeometryChunks(131072, pages, 32 * 1024 * 1024, vectors, bins);
         assert.ok(plan.sourceBytes + plan.streamBytes + plan.indexBytes <= 32 * 1024 * 1024);
         assert.ok(plan.chunkSize * plan.chunkCount >= 131072);
-        assert.equal(plan.streamBytes, plan.chunkSize * (Math.ceil(pages / 32) + 1) * 4);
+        assert.equal(plan.streamBytes, plan.chunkSize * (Math.ceil(pages / 32) + 6) * 4);
         assert.equal(plan.indexBytes, plan.chunkSize * bins * 16);
         assert.ok((bins - 1) * plan.chunkSize + plan.chunkSize <= plan.indexBytes / 16);
         assert.ok(plan.chunkSize * 128 * pages <= 0xffffffff);

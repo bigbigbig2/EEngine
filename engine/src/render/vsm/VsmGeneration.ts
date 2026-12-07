@@ -20,6 +20,8 @@ export interface VsmGenerationInput {
   readonly sourceRevision?: number;
   readonly coverageChanged?: boolean;
   readonly sunDirection: readonly [number, number, number];
+  /** Optional angular hysteresis (radians); changes within this angle snap to committed sunDirection. */
+  readonly sunDirectionHysteresisRad?: number;
   readonly cameraCut: boolean;
   readonly clipOriginExtent: readonly (readonly [number, number, number, number])[];
   readonly width: number;
@@ -88,6 +90,24 @@ export class VsmGeneration {
   get currentProjectionEpoch(): number {
     return this.projectionEpoch;
   }
+  /** Snap sunDirection to the last committed direction while within angular hysteresis (prevents cache thrash & swimming). */
+  resolveSunDirection(
+    sunDirection: readonly [number, number, number],
+    hysteresisRad: number
+  ): readonly [number, number, number] {
+    const prev = this.previous?.sunDirection;
+    if (prev === undefined || !(hysteresisRad > 0)) {
+      return sunDirection;
+    }
+    const lenA = Math.hypot(sunDirection[0], sunDirection[1], sunDirection[2]);
+    const lenB = Math.hypot(prev[0], prev[1], prev[2]);
+    if (!(lenA > 1e-6) || !(lenB > 1e-6)) {
+      return sunDirection;
+    }
+    const cosAngle =
+      (sunDirection[0] * prev[0] + sunDirection[1] * prev[1] + sunDirection[2] * prev[2]) / (lenA * lenB);
+    return cosAngle >= Math.cos(hysteresisRad) ? prev : sunDirection;
+  }
   invalidate(): void {
     this.forced = true;
     this.invalidationSerial = advance(this.invalidationSerial);
@@ -120,9 +140,13 @@ export class VsmGeneration {
     const partitionChanged =
       previous !== null && (previous.partitionEpoch ?? 0) !== (input.partitionEpoch ?? 0);
     const sceneChanged = previous !== null && previous.scene !== input.scene;
+    const effectiveSun =
+      input.sunDirectionHysteresisRad && input.sunDirectionHysteresisRad > 0
+        ? this.resolveSunDirection(input.sunDirection, input.sunDirectionHysteresisRad)
+        : input.sunDirection;
     const sunChanged =
       previous !== null &&
-      input.sunDirection.some((value, i) => Math.fround(value) !== Math.fround(previous.sunDirection[i]!));
+      effectiveSun.some((value, i) => Math.fround(value) !== Math.fround(previous.sunDirection[i]!));
     const casterChanged =
       input.coverageChanged === true ||
       (previous !== null &&
@@ -213,7 +237,7 @@ export class VsmGeneration {
       state,
       input: {
         ...input,
-        sunDirection: [...input.sunDirection],
+        sunDirection: [...effectiveSun],
         clipOriginExtent: input.clipOriginExtent.map(
           (level) => [...level] as [number, number, number, number]
         )

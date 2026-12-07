@@ -62,7 +62,8 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups) grid:
     GPU_FRAME_INSTANCE_FLAG_MOTION_INVALID |
     GPU_FRAME_INSTANCE_FLAG_MIRRORED |
     GPU_FRAME_INSTANCE_FLAG_NON_UNIFORM |
-    GPU_FRAME_INSTANCE_FLAG_MOTION
+    GPU_FRAME_INSTANCE_FLAG_MOTION |
+    ${GPU_INSTANCE_FLAGS.DynamicShadowCaster}u
   );
   let motion_valid = (instance.motion_flags & ${GPU_INSTANCE_FLAGS.MotionInvalid}u) == 0u;
   if (!motion_valid) {
@@ -77,6 +78,9 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups) grid:
   let motion_non_identity = !eengine_instance_motion_identity(instance);
   if (motion_non_identity) {
     flags |= GPU_FRAME_INSTANCE_FLAG_MOTION;
+  }
+  if (motion_non_identity || instance.dynamic_revision != 0u) {
+    flags |= ${GPU_INSTANCE_FLAGS.DynamicShadowCaster}u;
   }
   let mat_slot = instance.material_handle & 0xffffu;
   records[slot] = EEngineFrameInstanceRecord(

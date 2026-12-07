@@ -44,7 +44,9 @@ export const GPU_INSTANCE_FLAGS = Object.freeze({
   /** Derived per-frame flag: M_3x3 has non-uniform scale or shear (requires cofactor normal matrix). */
   NonUniformScale: 1 << 19,
   /** Derived per-frame flag: previous_from_current_affine != identity (dynamic motion). */
-  MotionNonIdentity: 1 << 20
+  MotionNonIdentity: 1 << 20,
+  /** Derived per-frame flag: rigid-body or skinned moving shadow caster routed to VSM dynamic layer. */
+  DynamicShadowCaster: 1 << 21
 } as const);
 
 /** Bits replaced by an InstanceMaterialPatch; every other instance bit persists. */

@@ -5086,9 +5086,13 @@ export class Renderer {
         !world.vsmInitialConverged && this._vsmSettings.dirtyPageBudget < 32
           ? { ...this._vsmSettings, dirtyPageBudget: 32 }
           : this._vsmSettings;
+      const vsmSunDirection = world.generation.resolveSunDirection(
+        sunDirection,
+        this._vsmSettings.sunDirectionHysteresisRad
+      );
       const vsmPreview = vsmEnabled
         ? buildVsmDirectionalFrameConstants(
-            sunDirection,
+            vsmSunDirection,
             origin,
             extent,
             world.vsm!,
@@ -5139,7 +5143,8 @@ export class Renderer {
           instanceRevision: bindings.scene.contentRevision,
           coverageChanged: coverageChanged || materialPublication.viewDependentCoverage,
           sourceRevision: vsmSourceRevision,
-          sunDirection,
+          sunDirection: vsmSunDirection,
+          sunDirectionHysteresisRad: this._vsmSettings.sunDirectionHysteresisRad,
           cameraCut: false,
           clipOriginExtent: vsmPreview?.clipOriginExtent ?? [],
           width: Math.max(...family.map((o) => o.state.width)),

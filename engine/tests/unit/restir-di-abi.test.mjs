@@ -11,6 +11,7 @@ import {
   unpackReservoir16BCpu
 } from "../../.test-dist/shaders/restir_di.js";
 import {
+  opaqueDeferredMegaLightsDenoiseWgsl,
   opaqueDeferredRestirModeACoarseWgsl,
   opaqueDeferredRestirModeAVrsClassifyWgsl,
   opaqueDeferredRestirModeAWgsl,
@@ -196,7 +197,8 @@ test("ReSTIR DI Mode A and Mode B WGSL kernels retain ABI sentinel, visibility f
 
   const modeBInit = opaqueDeferredRestirModeBInitialWgsl();
   assert.match(modeBInit, /RESTIR_MAX_TEMPORAL_M/);
-  assert.match(modeBInit, /var<workgroup> wg_lights: array<RestirCachedLight, 16>;/);
+  assert.match(modeBInit, /var<workgroup> wg_lights: array<RestirCachedLight, 32>;/);
+  assert.match(modeBInit, /wg_tile_tuples/);
   assert.match(modeBInit, /instance_id_tex/);
   assert.match(modeBInit, /seed_view/);
   // Pass 2A-1 must stay ultra-lean: never touch RT0/RT1/RT3 or LTC LUT.
@@ -204,10 +206,16 @@ test("ReSTIR DI Mode A and Mode B WGSL kernels retain ABI sentinel, visibility f
 
   const modeBSpatial = opaqueDeferredRestirModeBSpatialWgsl({ ...baseProfile, localShadows: true });
   assert.match(modeBSpatial, /RESTIR_MAX_SPATIAL_M/);
-  assert.match(modeBSpatial, /var<workgroup> wg_lights: array<RestirCachedLight, 16>;/);
+  assert.match(modeBSpatial, /var<workgroup> wg_lights: array<RestirCachedLight, 32>;/);
+  assert.match(modeBSpatial, /mega_screen_hiz_contact_shadow/);
   assert.match(modeBSpatial, /has_chosen && s0_sh <= 0\.01/);
   assert.match(modeBSpatial, /vsm_sample_local_shadow_mode\(/);
   assert.match(modeBSpatial, /restir_glossy_weight\(/);
   assert.equal((modeBSpatial.match(/restir_shade_preshadowed_split\(/g) ?? []).length, 2, "single call site + def");
   assert.equal((modeBSpatial.match(/vsm_sample_local_shadow_mode\(/g) ?? []).length, 3, "single call site + wrapper + def");
+
+  const megaDenoise = opaqueDeferredMegaLightsDenoiseWgsl();
+  assert.match(megaDenoise, /mega_diff_in/);
+  assert.match(megaDenoise, /mega_spec_in/);
+  assert.match(megaDenoise, /local_direct_out/);
 });

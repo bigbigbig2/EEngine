@@ -20,6 +20,7 @@ import {
 } from "../../shaders/deferred_surface_read.js";
 import { GI_SCREEN_PROBE_GEOMETRY_BYTES } from "../../shaders/gi/gi_screen_probe.js";
 import {
+  reflClassifyWgsl,
   reflMirrorSdfTraceWgsl,
   reflPrepareIndirectWgsl,
   reflTraceHizWgsl
@@ -37,9 +38,9 @@ import {
   SSSR_COUNT_BYTES,
   SSSR_INDIRECT_ARGS_BYTES,
   SSSR_MIRROR_ITEM_BYTES,
-  SSSR_MIRROR_QUEUE_MAX,
   SSSR_NOISE_BYTES,
   SSSR_SPARSE_DENOISE_ARGS_OFFSET,
+  SSSR_TRACE_RAYS_ARGS_OFFSET,
   SSSR_UNIFORM_BYTES,
   SSSR_WORK_SURFACE_BYTES,
   type SssrCapacity,
@@ -128,6 +129,7 @@ export interface SssrFrameInput {
 
 type OpticalProfile = "none" | "air" | "cloud";
 type Stage =
+  | "classify"
   | "trace"
   | "traceAir"
   | "traceAirFog"
@@ -150,6 +152,7 @@ interface Workset {
   readonly rayLength: GPUTexture;
   readonly mirrorQueue: GPUBuffer;
   readonly activeTiles: GPUBuffer;
+  readonly traceQueue: GPUBuffer;
   readonly counts: GPUBuffer;
   readonly args: GPUBuffer;
   unsubmittedUploads: boolean;
@@ -170,6 +173,7 @@ interface PendingFrame {
 
 interface SssrPrograms {
   readonly traceG0Layout: GPUBindGroupLayout;
+  readonly classifyG1Layout: GPUBindGroupLayout;
   readonly traceG1Layout: GPUBindGroupLayout;
   readonly traceG2Layouts: Map<OpticalProfile, GPUBindGroupLayout>;
   readonly prepareIndirectLayout: GPUBindGroupLayout;
@@ -318,21 +322,34 @@ export class SssrRuntime {
           storage(7, false)
         ]
       });
-      const traceG1Layout = device.createBindGroupLayout({
-        label: "Refl/trace g1 work+io",
+      const classifyG1Layout = device.createBindGroupLayout({
+        label: "Refl/classify g1 work+queue",
         entries: [
           storage(0, true),
           storage(1, true),
           storage(2, true),
           storage(3, true),
+          output(4, "rgba16float"),
+          output(5, "r16float"),
+          output(6, "rgba16float"),
+          output(7, "rgba16float"),
+          storage(8, true)
+        ]
+      });
+      const traceG1Layout = device.createBindGroupLayout({
+        label: "Refl/trace g1 work+io",
+        entries: [
+          storage(0, false),
+          storage(1, false),
+          storage(2, true),
+          storage(3, true),
           storage(4, false),
-          sampled(5, "unfilterable-float"),
+          sampled(5, "float"),
           sampled(6, "unfilterable-float"),
           output(7, "rgba16float"),
           output(8, "r16float"),
-          output(9, "rgba16float"),
-          output(10, "rgba16float"),
-          storage(11, true)
+          uniform(9),
+          storage(10, true)
         ]
       });
       const traceG2Layouts = new Map<OpticalProfile, GPUBindGroupLayout>([
@@ -416,6 +433,7 @@ export class SssrRuntime {
       });
       programs = {
         traceG0Layout,
+        classifyG1Layout,
         traceG1Layout,
         traceG2Layouts,
         prepareIndirectLayout,
@@ -464,6 +482,12 @@ export class SssrRuntime {
       let code: string;
       let layout: GPUPipelineLayout | "auto";
       switch (stage) {
+        case "classify":
+          code = reflClassifyWgsl(false);
+          layout = this.device.createPipelineLayout({
+            bindGroupLayouts: [this.programs.traceG0Layout, this.programs.classifyG1Layout]
+          });
+          break;
         case "trace":
           code = reflTraceHizWgsl(false, false, false);
           layout = this.device.createPipelineLayout({
@@ -547,6 +571,7 @@ export class SssrRuntime {
     let pending = this.opticalPreparation.get(profile);
     if (!pending) {
       const stages: Stage[] = [
+        "classify",
         traceStageFor(profile),
         "prepareIndirect",
         "denoise",
@@ -831,7 +856,7 @@ export class SssrRuntime {
         set.capacity.tilesX,
         this.device.limits.maxComputeWorkgroupsPerDimension,
         48,
-        SSSR_MIRROR_QUEUE_MAX
+        set.capacity.mirrorQueueCapacity
       ],
       12
     );
@@ -845,9 +870,19 @@ export class SssrRuntime {
       ],
       16
     );
-    // 20: work (work_w, work_h, scale, has_fog)
+    // 20: work (work_w, work_h, scale, flags: bit0=has_fog | bit1=checkerboard)
+    const useCheckerboard =
+      historyValid &&
+      !input.diagnostic &&
+      input.capture?.mode !== "raw" &&
+      set.capacity.workWidth >= 16;
     uints.set(
-      [set.capacity.workWidth, set.capacity.workHeight, set.capacity.rate, Number(hasFog)],
+      [
+        set.capacity.workWidth,
+        set.capacity.workHeight,
+        set.capacity.rate,
+        (hasFog ? 1 : 0) | (useCheckerboard ? 2 : 0)
+      ],
       20
     );
     const matrices: readonly ArrayLike<number>[] = [
@@ -931,12 +966,17 @@ export class SssrRuntime {
       const rayLength = texture("ray length", "r16float");
       const mirrorQueue = buffer(
         "mirror miss queue",
-        SSSR_MIRROR_QUEUE_MAX * SSSR_MIRROR_ITEM_BYTES,
+        capacity.mirrorQueueCapacity * SSSR_MIRROR_ITEM_BYTES,
         GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
       );
       const activeTiles = buffer(
         "active tile list",
         Math.max(1, capacity.tiles) * 4,
+        GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
+      );
+      const traceQueue = buffer(
+        "compacted trace ray queue",
+        Math.max(1, capacity.workPixels) * 4,
         GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
       );
       const counts = buffer(
@@ -974,6 +1014,7 @@ export class SssrRuntime {
         rayLength,
         mirrorQueue,
         activeTiles,
+        traceQueue,
         counts,
         args
       };
@@ -1028,10 +1069,11 @@ export class SssrRuntime {
           ? "air"
           : "none";
     const traceStage = traceStageFor(opticalProfile);
+    const classifyPipe = this.programs.pipelines.classify;
     const tracePipe = this.programs.pipelines[traceStage];
     const preparePipe = this.programs.pipelines.prepareIndirect;
     const denoisePipe = this.programs.pipelines.denoise;
-    if (!tracePipe || !preparePipe || !denoisePipe) {
+    if (!classifyPipe || !tracePipe || !preparePipe || !denoisePipe) {
       throw new Error(`Unified Reflections pipeline ${traceStage} was not prepared`);
     }
 
@@ -1048,11 +1090,25 @@ export class SssrRuntime {
         { binding: 7, resource: { buffer: input.currentExposure, size: 4 } }
       ]
     });
+    const classifyG1 = this.groups.create(this.device, {
+      layout: this.programs.classifyG1Layout,
+      entries: [
+        { binding: 0, resource: { buffer: set.surfaces[write] } },
+        { binding: 1, resource: { buffer: set.activeTiles } },
+        { binding: 2, resource: { buffer: set.traceQueue } },
+        { binding: 3, resource: { buffer: set.counts } },
+        { binding: 4, resource: this.view(set.raw) },
+        { binding: 5, resource: this.view(set.rayLength) },
+        { binding: 6, resource: this.view(set.radiance[write]) },
+        { binding: 7, resource: this.view(set.statistics[write]) },
+        { binding: 8, resource: debug }
+      ]
+    });
     const traceG1 = this.groups.create(this.device, {
       layout: this.programs.traceG1Layout,
       entries: [
         { binding: 0, resource: { buffer: set.surfaces[write] } },
-        { binding: 1, resource: { buffer: set.activeTiles } },
+        { binding: 1, resource: { buffer: set.traceQueue } },
         { binding: 2, resource: { buffer: set.mirrorQueue } },
         { binding: 3, resource: { buffer: set.counts } },
         { binding: 4, resource: { buffer: this.noiseTables } },
@@ -1060,9 +1116,8 @@ export class SssrRuntime {
         { binding: 6, resource: input.prevLit.depthView },
         { binding: 7, resource: this.view(set.raw) },
         { binding: 8, resource: this.view(set.rayLength) },
-        { binding: 9, resource: this.view(set.radiance[write]) },
-        { binding: 10, resource: this.view(set.statistics[write]) },
-        { binding: 11, resource: debug }
+        { binding: 9, resource: { buffer: set.args } },
+        { binding: 10, resource: debug }
       ]
     });
     const traceG2Entries: GPUBindGroupEntry[] = [
@@ -1103,21 +1158,29 @@ export class SssrRuntime {
       ]
     });
 
-    // Pass Scope 1 (`Refl/Trace`): Work-Prepare + 48-step HiZ + 1-tap Aerial/Froxel + GI Oct + Mirror SDF Queue
+    // Pass Scope 1 (`Refl/Trace`): Classify+Compact -> Prepare -> 100%-Active-Warp Indirect HiZ -> Mirror SDF Queue
     const tracePass = beginNativeComputePass(encoder, 185, { label: "Refl/Trace" });
-    tracePass.setPipeline(tracePipe);
+    tracePass.setPipeline(classifyPipe);
     tracePass.setBindGroup(0, traceG0);
-    tracePass.setBindGroup(1, traceG1);
-    tracePass.setBindGroup(2, traceG2);
+    tracePass.setBindGroup(1, classifyG1);
     tracePass.dispatchWorkgroups(set.capacity.tilesX, set.capacity.tilesY);
 
     tracePass.setPipeline(preparePipe);
     tracePass.setBindGroup(0, prepareG0);
     tracePass.dispatchWorkgroups(1, 1, 1);
 
+    tracePass.setPipeline(tracePipe);
+    tracePass.setBindGroup(0, traceG0);
+    tracePass.setBindGroup(1, traceG1);
+    tracePass.setBindGroup(2, traceG2);
+    tracePass.dispatchWorkgroupsIndirect(set.args, SSSR_TRACE_RAYS_ARGS_OFFSET);
+
     const mirrorPipe = this.mirrorFallbackPipelineFor(input);
     const wf = input.gi?.worldFallback;
     if (mirrorPipe && wf) {
+      tracePass.setPipeline(preparePipe);
+      tracePass.setBindGroup(0, prepareG0);
+      tracePass.dispatchWorkgroups(1, 1, 1);
       const traceRes = wf.worldSdf.tracingResources;
       const cacheRes = wf.surfaceCache.lookupResources;
       const mirrorG0 = this.groups.create(this.device, {

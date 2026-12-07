@@ -691,6 +691,17 @@ export class GiWorldSdf {
     return this.backlog.length;
   }
 
+  /** True whenever World SDF still has compose/directory/table work pending for `generation`. */
+  hasPendingWork(generation: GiSceneGeneration): boolean {
+    return (
+      !this.ready ||
+      this.backlog.length > 0 ||
+      this.pendingTableResets.length > 0 ||
+      this.directoryPending !== null ||
+      this.directoryGeneration !== generation.serial
+    );
+  }
+
   get diagnostics() {
     // DIAGNOSTIC INSTRUMENT (G1 step 5): cpuMirrorComposed counts how many slots the CPU
     // mirror arrays (fineTableLocal/coarseTableLocal) hold a non-UNKNOWN value right now --

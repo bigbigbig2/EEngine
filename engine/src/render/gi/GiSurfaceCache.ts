@@ -289,6 +289,7 @@ export class GiSurfaceCache extends GiGpuOwner {
   steps = 0;
   private stepsSinceClear = 0;
   private stationarySteps = 0;
+  private staticIdleFrames = 0;
   private teleportBurstSteps = 0;
   private lastCameraX = Number.NaN;
   private lastCameraY = Number.NaN;
@@ -496,6 +497,7 @@ export class GiSurfaceCache extends GiGpuOwner {
     this.tilesCleared++;
     this.stepsSinceClear = 0;
     this.stationarySteps = 0;
+    this.staticIdleFrames = 0;
   }
 
   /** Clamps every occupied cell's indirect sample count to <= 2 (design §3.2 "失效":
@@ -510,6 +512,8 @@ export class GiSurfaceCache extends GiGpuOwner {
     pass.dispatchWorkgroups(DECAY_GROUPS);
     pass.end();
     this.environmentClamps++;
+    this.stationarySteps = 0;
+    this.staticIdleFrames = 0;
   }
 
   /** G3b (anchor A1): resets all cells' E_loc and clamps E_ind <= 2 when infinite/directional local lights change. */
@@ -523,6 +527,8 @@ export class GiSurfaceCache extends GiGpuOwner {
     pass.dispatchWorkgroups(DECAY_GROUPS);
     pass.end();
     this.localLightResets++;
+    this.stationarySteps = 0;
+    this.staticIdleFrames = 0;
   }
 
   private environmentGroup(pipeline: GPUComputePipeline, input: GiSurfaceCacheStepInput): GPUBindGroup {
@@ -539,6 +545,42 @@ export class GiSurfaceCache extends GiGpuOwner {
     return this.bindGroups.create(device, { layout: pipeline.getBindGroupLayout(2), entries: [
       { binding: 2, resource: input.authoredEnvironment ?? dummyEnvironment(device) },
     ] });
+  }
+
+  /**
+   * V2-W3 Scheme C: On converged static cameras with zero world/lighting mutations, step the
+   * `"GI/World"` surface-cache pass every 4th frame (skipping 3/4 steady frames = 0.00 ms p50).
+   */
+  canSkipStaticStep(
+    referenceCamera: readonly [number, number, number],
+    lightingResponse: number,
+    worldDynamic: boolean
+  ): boolean {
+    if (
+      this.stopped ||
+      this.stepsSinceClear < 96 ||
+      this.stationarySteps < 64 ||
+      this.teleportBurstSteps > 0 ||
+      this.pendingDirtyBoxCount > 0 ||
+      lightingResponse !== 0 ||
+      worldDynamic
+    ) {
+      this.staticIdleFrames = 0;
+      return false;
+    }
+    if (!Number.isFinite(this.lastCameraX)) {
+      this.staticIdleFrames = 0;
+      return false;
+    }
+    const dx = referenceCamera[0] - this.lastCameraX;
+    const dy = referenceCamera[1] - this.lastCameraY;
+    const dz = referenceCamera[2] - this.lastCameraZ;
+    if (dx * dx + dy * dy + dz * dz > 0.0025) {
+      this.staticIdleFrames = 0;
+      return false;
+    }
+    this.staticIdleFrames++;
+    return (this.staticIdleFrames & 3) !== 0;
   }
 
   /**
@@ -600,6 +642,7 @@ export class GiSurfaceCache extends GiGpuOwner {
     }
     if (cameraMoved || dirtyCount > 0 || respCode !== 0) {
       this.stationarySteps = 0;
+      this.staticIdleFrames = 0;
       this.lastCameraX = camX;
       this.lastCameraY = camY;
       this.lastCameraZ = camZ;
@@ -616,6 +659,9 @@ export class GiSurfaceCache extends GiGpuOwner {
       // Amortize fixed multi-bin GiExactTrace overhead into 128-cell batches every 24 walking frames
       // (320 cells/s throughput, 95.8% of walking frames stay on the 0-birth single-pass GI/World fast path).
       birthBudget = this.stepsSinceClear % 24 === 0 ? 128 : 0;
+    } else if (this.stationarySteps >= 128 && dirtyCount === 0 && respCode === 0) {
+      // V2-W3 Scheme C: converged static camera needs 0 new birth queries (eliminates 0.9-1.9 ms spikes).
+      birthBudget = 0;
     } else {
       birthBudget = (this.stationarySteps & 31) === 0 ? GI_SURFACE_CACHE_N_BIRTH_STATIONARY : 0;
     }

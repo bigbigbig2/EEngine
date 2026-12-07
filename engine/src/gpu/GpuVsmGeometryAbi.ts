@@ -71,7 +71,8 @@ export function planVsmGeometryChunks(
   }
   const pageWords = Math.ceil(pageCapacity / 32);
   const sourceStride = VSM_SOURCE_MESHLET_WORDS * 4;
-  const maskStride = (pageWords + 1) * 4;
+  // VsmSourcePages: nonempty_pairs (1) + hw_tri_count (1) + hw_tri_mask[4] (4) + bits[pageWords]
+  const maskStride = (pageWords + 6) * 4;
   const perSource = sourceStride + maskStride + bins * 16;
   const chunkSize = Math.min(
     workCapacity,
@@ -127,7 +128,7 @@ export function planVsmCompactGeometryChunks(
   }
   const pageWords = Math.ceil(pageCapacity / 32);
   const sourceStride = VSM_SOURCE_MESHLET_WORDS * 4;
-  const maskStride = (pageWords + 1) * 4;
+  const maskStride = (pageWords + 6) * 4;
   const perSource = sourceStride + maskStride + 16;
   const chunkSize = Math.min(
     workCapacity,
@@ -222,6 +223,8 @@ struct VsmPreparedMeshlet {
 }
 struct VsmSourcePages {
   nonempty_pairs: u32,
+  hw_tri_count: u32,
+  hw_tri_mask: array<u32, 4>,
   bits: array<u32, ${pageWords}>,
 }
 struct VsmSourceRange {

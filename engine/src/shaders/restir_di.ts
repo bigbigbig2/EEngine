@@ -754,8 +754,9 @@ fn restir_reconstruct_view_pos(pixel: vec2u, dims: vec2u, linear_depth: f32, inv
  * Direct-LDS readers (`restir_wg_*`) read only the needed fields straight from `wg_lights[idx]`
  * without copying the 24-VGPR `RestirCachedLight` struct by value into thread registers.
  */
-export const RESTIR_WG_CACHE_HELPERS_WGSL = /* wgsl */ `
-var<workgroup> wg_lights: array<RestirCachedLight, 16>;
+export function restirWgCacheHelpersWgsl(wgCap: 16 | 32 = 16): string {
+  return /* wgsl */ `
+var<workgroup> wg_lights: array<RestirCachedLight, ${wgCap}>;
 
 fn restir_find_wg_index(tuple: u32, wg_admitted: u32) -> u32 {
   if (tuple == RESTIR_NULL_LIGHT) {
@@ -1031,14 +1032,16 @@ fn restir_eval_phat(tuple: u32, pos: vec3f, normal: vec3f, relaxed_hemi: bool, w
   }
   if (wg_admitted > 0u) {
     let idx = restir_find_wg_index(tuple, wg_admitted);
-    if (idx >= 16u) {
-      return 0.0;
-    }
-    return restir_wg_phat(idx, pos, normal, relaxed_hemi);
+    if (idx < ${wgCap}u) {
+      return restir_wg_phat(idx, pos, normal, relaxed_hemi);
+    }${wgCap === 16 ? "\n    return 0.0;" : ""}
   }
-  return restir_cached_phat(restir_load_cached_light(tuple), pos, normal, relaxed_hemi);
+  ${wgCap === 16 ? "return 0.0;" : "return restir_cached_phat(restir_load_cached_light(tuple), pos, normal, relaxed_hemi);"}
 }
 `;
+}
+
+export const RESTIR_WG_CACHE_HELPERS_WGSL = restirWgCacheHelpersWgsl(32);
 
 /**
  * 2-Phase Disjoint-VGPR Split-Lobe Shading Helpers:
@@ -1051,7 +1054,8 @@ fn restir_eval_phat(tuple: u32, pos: vec3f, normal: vec3f, relaxed_hemi: bool, w
 export function restirShadeHelpersWgsl(
   localShadows: boolean,
   localContactShadows: boolean,
-  wgOnly = false
+  wgOnly = false,
+  wgCap: 16 | 32 = wgOnly ? 16 : 32
 ): string {
   const localShadowEval = localShadows
     ? `if (shadow > 0.0 && (light_flags & ${LIGHT_FLAG_CASTS_SHADOW}u) != 0u && lighting_ranges.local_shadow_meta.w > 0u) {
@@ -1095,7 +1099,7 @@ export function restirShadeHelpersWgsl(
   var light_shadow_id = 0u;
   var luma = 0.0;
   let kind = tuple >> 24u;
-  if (wg_idx < 16u) {
+  if (wg_idx < ${wgCap}u) {
     let info = wg_lights[wg_idx].light_info;
     light_flags = info.y;
     light_shadow_id = info.z;
@@ -1138,7 +1142,7 @@ export function restirShadeHelpersWgsl(
 
   const loadForShade = wgOnly
     ? /* wgsl */ `
-  if (wg_idx >= 16u) {
+  if (wg_idx >= ${wgCap}u) {
     return out;
   }
   let info = wg_lights[wg_idx].light_info;
@@ -1150,7 +1154,7 @@ export function restirShadeHelpersWgsl(
   let kind = tuple >> 24u;`
     : /* wgsl */ `
   var L: RestirCachedLight;
-  if (wg_idx < 16u) {
+  if (wg_idx < ${wgCap}u) {
     L = wg_lights[wg_idx];
   } else {
     L = restir_load_cached_light(tuple_in);

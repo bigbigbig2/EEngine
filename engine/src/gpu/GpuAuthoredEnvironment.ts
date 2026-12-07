@@ -16,13 +16,15 @@ import {
   ENVIRONMENT_DIFFUSE_SAMPLE_COUNT
 } from "../shaders/environment_prefilter.js";
 
+const GPU_SHADER_STAGE_COMPUTE = 0x4;
+
 const filterLayout: GPUBindGroupLayoutDescriptor = {
   entries: [
-    { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
-    { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
+    { binding: 0, visibility: GPU_SHADER_STAGE_COMPUTE, buffer: { type: "uniform" } },
+    { binding: 1, visibility: GPU_SHADER_STAGE_COMPUTE, texture: { sampleType: "unfilterable-float" } },
     {
       binding: 2,
-      visibility: GPUShaderStage.COMPUTE,
+      visibility: GPU_SHADER_STAGE_COMPUTE,
       storageTexture: { access: "write-only", format: "rgba16float" }
     }
   ]
@@ -46,10 +48,10 @@ const diffuse = descriptor(
 );
 const mip = descriptor("AuthoredIBL/source mip", PHYSICAL_SKY_MIP_WGSL, "downsample", {
   entries: [
-    { binding: 0, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
+    { binding: 0, visibility: GPU_SHADER_STAGE_COMPUTE, texture: { sampleType: "unfilterable-float" } },
     {
       binding: 1,
-      visibility: GPUShaderStage.COMPUTE,
+      visibility: GPU_SHADER_STAGE_COMPUTE,
       storageTexture: { access: "write-only", format: "rgba16float" }
     }
   ]
@@ -58,17 +60,17 @@ const dfg = descriptor("AuthoredIBL/DFG", PHYSICAL_SKY_DFG_WGSL, "dfg", {
   entries: [
     {
       binding: 0,
-      visibility: GPUShaderStage.COMPUTE,
+      visibility: GPU_SHADER_STAGE_COMPUTE,
       storageTexture: { access: "write-only", format: "rgba16float" }
     }
   ]
 });
 const atlasPipeline = descriptor("AuthoredIBL/folded atlas", OCTAHEDRAL_ATLAS_WGSL, "main", {
   entries: [
-    { binding: 0, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
+    { binding: 0, visibility: GPU_SHADER_STAGE_COMPUTE, texture: { sampleType: "unfilterable-float" } },
     {
       binding: 1,
-      visibility: GPUShaderStage.COMPUTE,
+      visibility: GPU_SHADER_STAGE_COMPUTE,
       storageTexture: { access: "write-only", format: "rgba16float" }
     }
   ]

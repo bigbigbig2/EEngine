@@ -15,6 +15,7 @@ import {
   opaqueDeferredEnvGiWgsl,
   opaqueDeferredHalfResGiWgsl,
   opaqueDeferredLocalLightWgsl,
+  opaqueDeferredMegaLightsDenoiseWgsl,
   opaqueDeferredRestirModeACoarseWgsl,
   opaqueDeferredRestirModeAVrsClassifyWgsl,
   opaqueDeferredRestirModeAWgsl,
@@ -106,6 +107,13 @@ export class OpaqueDeferredLightingPass {
   private vrsMetaBuffer: GPUBuffer | null = null;
   private restirModeBInitialPipeline: LocalPipelineEntry | null = null;
   private readonly restirModeBSpatialPipelines = new Map<string, LocalPipelineEntry>();
+  private megaLightsDenoisePipeline: LocalPipelineEntry | null = null;
+  private megaDiffTexture: GPUTexture | null = null;
+  private megaDiffView: GPUTextureView | null = null;
+  private megaSpecTexture: GPUTexture | null = null;
+  private megaSpecView: GPUTextureView | null = null;
+  private dummyDepthPyramidTexture: GPUTexture | null = null;
+  private dummyDepthPyramidView: GPUTextureView | null = null;
   private readonly sunShadowPipelines = new Map<string, LocalPipelineEntry>();
   private halfResGiPipeline: LocalPipelineEntry | null = null;
   private halfGiDiffTexture: GPUTexture | null = null;
@@ -206,7 +214,8 @@ export class OpaqueDeferredLightingPass {
         jobs.push(
           this.prepareLocal({ ...profile, localShadows: false }),
           this.prepareRestirModeBInitial(),
-          this.prepareRestirModeBSpatial(profile)
+          this.prepareRestirModeBSpatial(profile),
+          this.prepareMegaLightsDenoise()
         );
       }
     }
@@ -551,7 +560,9 @@ export class OpaqueDeferredLightingPass {
       texture(6, "uint"),
       texture(7, "uint"),
       { binding: 8, visibility: COMPUTE, storageTexture: { format: "rgba32uint", access: "write-only" } },
-      uniform(9)
+      uniform(9),
+      texture(10, "unfilterable-float"),
+      { binding: 11, visibility: COMPUTE, storageTexture: { format: "rgba16float", access: "write-only" } }
     ];
     const g1: GPUBindGroupLayoutEntry[] = [
       read(0),
@@ -728,9 +739,91 @@ export class OpaqueDeferredLightingPass {
     return entry;
   }
 
+  private buildMegaLightsDenoiseResources(): {
+    readonly layouts: GPUBindGroupLayout[];
+    readonly source: string;
+  } {
+    const uniform = (binding: number): GPUBindGroupLayoutEntry => ({
+      binding,
+      visibility: COMPUTE,
+      buffer: { type: "uniform" }
+    });
+    const texture = (binding: number, sampleType: GPUTextureSampleType): GPUBindGroupLayoutEntry => ({
+      binding,
+      visibility: COMPUTE,
+      texture: { sampleType }
+    });
+    const g0: GPUBindGroupLayoutEntry[] = [
+      uniform(0),
+      texture(1, "unfilterable-float"),
+      texture(2, "depth"),
+      { binding: 3, visibility: COMPUTE, storageTexture: { format: "rgba16float", access: "write-only" } },
+      texture(4, "unfilterable-float"),
+      texture(5, "uint"),
+      texture(6, "unfilterable-float"),
+      texture(7, "unfilterable-float"),
+      uniform(8)
+    ];
+    return {
+      layouts: [this.device.createBindGroupLayout({ entries: g0 })],
+      source: opaqueDeferredMegaLightsDenoiseWgsl()
+    };
+  }
+
+  private prepareMegaLightsDenoise(): Promise<void> {
+    if (this.megaLightsDenoisePipeline !== null) {
+      return this.megaLightsDenoisePipeline.ready;
+    }
+    const { layouts, source } = this.buildMegaLightsDenoiseResources();
+    const entry: LocalPipelineEntry = { layouts, ready: Promise.resolve() };
+    const ready = this.device
+      .createComputePipelineAsync({
+        label: "Opaque deferred MegaLights ReBLUR-lite denoise",
+        layout: this.device.createPipelineLayout({ bindGroupLayouts: layouts }),
+        compute: { module: this.device.createShaderModule({ code: source }), entryPoint: "main" }
+      })
+      .then((pipeline) => {
+        entry.pipeline = pipeline;
+      });
+    Object.assign(entry, { ready });
+    this.megaLightsDenoisePipeline = entry;
+    return ready;
+  }
+
+  private ensureMegaLightsDenoiseSync(): LocalPipelineEntry {
+    if (this.megaLightsDenoisePipeline !== null && this.megaLightsDenoisePipeline.pipeline !== undefined) {
+      return this.megaLightsDenoisePipeline;
+    }
+    const { layouts, source } = this.buildMegaLightsDenoiseResources();
+    const pipeline = this.device.createComputePipeline({
+      label: "Opaque deferred MegaLights ReBLUR-lite denoise",
+      layout: this.device.createPipelineLayout({ bindGroupLayouts: layouts }),
+      compute: { module: this.device.createShaderModule({ code: source }), entryPoint: "main" }
+    });
+    const entry: LocalPipelineEntry = { layouts, ready: Promise.resolve(), pipeline };
+    this.megaLightsDenoisePipeline = entry;
+    return entry;
+  }
+
+  private ensureDummyDepthPyramidView(): GPUTextureView {
+    if (this.dummyDepthPyramidView !== null) {
+      return this.dummyDepthPyramidView;
+    }
+    this.dummyDepthPyramidTexture = this.device.createTexture({
+      label: "Opaque deferred/dummy depth pyramid",
+      size: [1, 1],
+      format: "rg32float",
+      usage: GPUTextureUsage.TEXTURE_BINDING
+    });
+    this.dummyDepthPyramidView = createNativeTextureView(this.dummyDepthPyramidTexture);
+    return this.dummyDepthPyramidView;
+  }
+
   private ensureRestirReservoirs(width: number, height: number): {
     readonly historyView: GPUTextureView;
     readonly intermediateView: GPUTextureView;
+    readonly megaDiffView: GPUTextureView;
+    readonly megaSpecView: GPUTextureView;
     readonly resized: boolean;
   } {
     if (
@@ -738,12 +831,18 @@ export class OpaqueDeferredLightingPass {
       this.restirReservoirHistoryView !== null &&
       this.restirReservoirIntermediate !== null &&
       this.restirReservoirIntermediateView !== null &&
+      this.megaDiffTexture !== null &&
+      this.megaDiffView !== null &&
+      this.megaSpecTexture !== null &&
+      this.megaSpecView !== null &&
       this.restirReservoirSize[0] === width &&
       this.restirReservoirSize[1] === height
     ) {
       return {
         historyView: this.restirReservoirHistoryView,
         intermediateView: this.restirReservoirIntermediateView,
+        megaDiffView: this.megaDiffView,
+        megaSpecView: this.megaSpecView,
         resized: false
       };
     }
@@ -760,26 +859,53 @@ export class OpaqueDeferredLightingPass {
       format: "rgba32uint",
       usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
     });
+    this.megaDiffTexture = this.device.createTexture({
+      label: "Opaque deferred/MegaLights demod diffuse",
+      size: [width, height],
+      format: "rgba16float",
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
+    });
+    this.megaSpecTexture = this.device.createTexture({
+      label: "Opaque deferred/MegaLights specular",
+      size: [width, height],
+      format: "rgba16float",
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
+    });
     this.restirReservoirHistoryView = createNativeTextureView(this.restirReservoirHistory);
     this.restirReservoirIntermediateView = createNativeTextureView(this.restirReservoirIntermediate);
+    this.megaDiffView = createNativeTextureView(this.megaDiffTexture);
+    this.megaSpecView = createNativeTextureView(this.megaSpecTexture);
     this.restirReservoirSize = [width, height];
     this.restirHistoryValid = false;
     this.bindGroups.clear();
     return {
       historyView: this.restirReservoirHistoryView,
       intermediateView: this.restirReservoirIntermediateView,
+      megaDiffView: this.megaDiffView,
+      megaSpecView: this.megaSpecView,
       resized: true
     };
   }
 
   private destroyRestirReservoirs(): void {
-    if (this.restirReservoirHistory !== null || this.restirReservoirIntermediate !== null) {
+    if (
+      this.restirReservoirHistory !== null ||
+      this.restirReservoirIntermediate !== null ||
+      this.megaDiffTexture !== null ||
+      this.megaSpecTexture !== null
+    ) {
       this.restirReservoirHistory?.destroy();
       this.restirReservoirIntermediate?.destroy();
+      this.megaDiffTexture?.destroy();
+      this.megaSpecTexture?.destroy();
       this.restirReservoirHistory = null;
       this.restirReservoirHistoryView = null;
       this.restirReservoirIntermediate = null;
       this.restirReservoirIntermediateView = null;
+      this.megaDiffTexture = null;
+      this.megaDiffView = null;
+      this.megaSpecTexture = null;
+      this.megaSpecView = null;
       this.restirReservoirSize = [0, 0];
       this.restirHistoryValid = false;
       this.bindGroups.clear();
@@ -1473,7 +1599,8 @@ export class OpaqueDeferredLightingPass {
         this.destroyVrsBuffers();
         const compiledInit = this.ensureRestirModeBInitialSync();
         const compiledSpatial = this.ensureRestirModeBSpatialSync(localProfile);
-        const { historyView, intermediateView, resized } = this.ensureRestirReservoirs(
+        const compiledDenoise = this.ensureMegaLightsDenoiseSync();
+        const { historyView, intermediateView, megaDiffView, megaSpecView, resized } = this.ensureRestirReservoirs(
           frame.width,
           frame.height
         );
@@ -1523,19 +1650,25 @@ export class OpaqueDeferredLightingPass {
         initPass.dispatchWorkgroups(groupsX, groupsY);
         initPass.end();
 
+        const depthPyramidView =
+          frame.depthPyramid !== undefined
+            ? createNativeTextureView(frame.depthPyramid)
+            : this.ensureDummyDepthPyramidView();
         const spatialG0 = this.bindGroups.create(this.device, {
           layout: compiledSpatial.layouts[0]!,
           entries: [
             { binding: 0, resource: { buffer: frame.settings } },
             { binding: 1, resource: frame.deferredGbuf.rt0View },
             { binding: 2, resource: depthView },
-            { binding: 3, resource: createNativeTextureView(frame.deferredLocalDirect) },
+            { binding: 3, resource: megaDiffView },
             { binding: 4, resource: frame.deferredGbuf.rt1View },
             { binding: 5, resource: frame.deferredGbuf.rt2View },
             { binding: 6, resource: frame.deferredGbuf.rt3View },
             { binding: 7, resource: intermediateView },
             { binding: 8, resource: historyView },
-            { binding: 9, resource: { buffer: paramsBuf } }
+            { binding: 9, resource: { buffer: paramsBuf } },
+            { binding: 10, resource: depthPyramidView },
+            { binding: 11, resource: megaSpecView }
           ]
         });
         const spatialG1Entries: GPUBindGroupEntry[] = [
@@ -1555,6 +1688,29 @@ export class OpaqueDeferredLightingPass {
         spatialPass.setBindGroup(1, spatialG1);
         spatialPass.dispatchWorkgroups(groupsX, groupsY);
         spatialPass.end();
+
+        const shadingViewEntry = frame.lightingEntries.find((entry) => entry.binding === 4)!;
+        const denoiseG0 = this.bindGroups.create(this.device, {
+          layout: compiledDenoise.layouts[0]!,
+          entries: [
+            { binding: 0, resource: { buffer: frame.settings } },
+            { binding: 1, resource: frame.deferredGbuf.rt0View },
+            { binding: 2, resource: depthView },
+            { binding: 3, resource: createNativeTextureView(frame.deferredLocalDirect) },
+            { binding: 4, resource: frame.deferredGbuf.rt1View },
+            { binding: 5, resource: frame.deferredGbuf.rt2View },
+            { binding: 6, resource: megaDiffView },
+            { binding: 7, resource: megaSpecView },
+            { binding: 8, resource: shadingViewEntry.resource }
+          ]
+        });
+        const denoisePass = beginNativeComputePass(encoder, 374, {
+          label: "Opaque deferred/ReSTIR DI ReBLUR-lite denoise"
+        });
+        denoisePass.setPipeline(compiledDenoise.pipeline!);
+        denoisePass.setBindGroup(0, denoiseG0);
+        denoisePass.dispatchWorkgroups(groupsX, groupsY);
+        denoisePass.end();
 
         this.restirHistoryValid = true;
         if (frame.lightTopologyRevision !== undefined) {
@@ -1914,11 +2070,15 @@ export class OpaqueDeferredLightingPass {
     this.restirModeAPipelines.clear();
     this.restirModeBInitialPipeline = null;
     this.restirModeBSpatialPipelines.clear();
+    this.megaLightsDenoisePipeline = null;
     this.sunShadowPipelines.clear();
     this.halfResGiPipeline = null;
     this.envPipelines.clear();
     this.bindGroups.clear();
     this.destroyRestirReservoirs();
+    this.dummyDepthPyramidTexture?.destroy();
+    this.dummyDepthPyramidTexture = null;
+    this.dummyDepthPyramidView = null;
     this.destroyVrsBuffers();
     this.destroyHalfGiTargets();
     this.restirParamsBuffer?.destroy();

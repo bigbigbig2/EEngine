@@ -457,7 +457,8 @@ fn native_material_evaluate(base:u32,inputs:NativeMaterialInputs)->array<f32,1>{
             "Prepared triangle count changed"
           );
           if (disjoint) {
-            check(statistics[12] === statistics[9] * 2, "Disjoint triangle candidate amplification was not counted");
+            // V2-W3 hw_tri_mask compacts off-page triangles out of HW instances (eliminates 2x disjoint amplification).
+            check(statistics[12] === statistics[9], "hw_tri_mask compaction failed to eliminate disjoint triangle amplification");
           } else {
             check(statistics[12] === statistics[9], "Coherent source/page support added unexpected candidates");
           }

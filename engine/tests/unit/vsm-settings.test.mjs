@@ -187,4 +187,37 @@ test("invalid or nonfinite tuning cannot mutate the frozen live settings", () =>
   assert.ok(Object.isFrozen(VSM_DEFAULT_SETTINGS));
   assert.equal(VSM_DEFAULT_SETTINGS.depthBiasTexels, 1);
   assert.equal(VSM_DEFAULT_SETTINGS.clipTransitionRatio, 0.16);
+  assert.equal(VSM_DEFAULT_SETTINGS.sunDirectionHysteresisRad, 0.002);
+  assert.throws(() => resolveVsmSettings(VSM_DEFAULT_SETTINGS, { sunDirectionHysteresisRad: -0.01 }), RangeError);
+  assert.throws(() => resolveVsmSettings(VSM_DEFAULT_SETTINGS, { sunDirectionHysteresisRad: 0.2 }), RangeError);
+});
+
+test("sunDirectionHysteresisRad snaps sub-threshold sun drift without invalidating VSM cache", () => {
+  const owner = new VsmGeneration();
+  const base = {
+    deviceEpoch: 1,
+    scene: {},
+    sceneRevision: 1,
+    casterRevision: 1,
+    sunDirection: [0, 1, 0],
+    sunDirectionHysteresisRad: 0.002,
+    cameraCut: false,
+    clipOriginExtent: frame().clipOriginExtent,
+    width: 1280,
+    height: 720,
+  };
+  const s0 = owner.prepare(base);
+  owner.commit(s0);
+  // 0.0005 rad drift (< 0.002 rad hysteresis): snaps to [0, 1, 0], no invalidation!
+  const tinySun = [Math.sin(0.0005), Math.cos(0.0005), 0];
+  assert.deepEqual(owner.resolveSunDirection(tinySun, 0.002), [0, 1, 0]);
+  const s1 = owner.prepare({ ...base, sunDirection: tinySun });
+  assert.equal(s1.fullInvalidate, false);
+  owner.commit(s1);
+  // 0.01 rad drift (> 0.002 rad hysteresis): invalidates and adopts new direction.
+  const bigSun = [Math.sin(0.01), Math.cos(0.01), 0];
+  assert.deepEqual(owner.resolveSunDirection(bigSun, 0.002), bigSun);
+  const s2 = owner.prepare({ ...base, sunDirection: bigSun });
+  assert.equal(s2.fullInvalidate, true);
+  owner.commit(s2);
 });

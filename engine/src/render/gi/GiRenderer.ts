@@ -614,39 +614,51 @@ export class GiRenderer {
               surfaceCache.setDirtyBoxes(combinedBoxes);
             }
           }
-          let feedback: GPUBuffer | undefined;
-          if (materials.virtual) {
-            const virtualTextures = this.graphics.texture_residency.virtualTextures;
-            if (virtualTextures !== null) {
-              this.vtFeedbackStats.attempted++;
-              feedback = virtualTextures.beginQueryFeedback(command);
-              this.vtFeedbackStats.succeeded++;
-              if (this.vtFeedbackStats.firstSuccessFrame === null) {
-                this.vtFeedbackStats.firstSuccessFrame = frame.serial;
-              }
-            }
-          }
           const worldLightingResponse: 0 | 1 | 2 = input.frameIndex < this.responseUntil
             ? (this.responseUntil - input.frameIndex > LIGHTING_RESPONSE_FRAMES - LIGHTING_RESPONSE_FAST_FRAMES ? 1 : 2)
             : 0;
-          // Wave 3: coalesce World SDF compose + Surface Cache step into 1 Compute Pass Scope (`GI/World`).
-          const worldPass = command.beginComputePass({ label: "GI/World" }, 326);
-          worldSdf.compose(command, generation, input.products, refCam, view?.forward, worldPass);
-          surfaceCache.step(command, generation, {
-            query: generation.query,
-            materials,
-            worldSdf,
-            referenceCamera: refCam,
-            sunDirection: input.sunDirection,
-            sunIrradiance: input.sunIrradiance,
-            sunEpoch: this.changeSources.sunEpoch,
-            physical: input.physical,
-            authoredEnvironment: input.authoredEnvironment,
-            frameIndex: frame.serial,
-            lightingResponse: worldLightingResponse,
-            lightGrid: this.lightGrid?.resources,
-            feedback
-          }, worldPass);
+          const worldDynamic =
+            events.clear ||
+            events.environment ||
+            events.sunDirection ||
+            events.sunIntensity ||
+            lightSync.changed ||
+            g3aStep.dirtyBoxes.length > 0 ||
+            g3aStep.maskDirty ||
+            worldSdf.hasPendingWork(generation) ||
+            this.oracleEncodeHook !== null;
+          if (!surfaceCache.canSkipStaticStep(refCam, worldLightingResponse, worldDynamic)) {
+            let feedback: GPUBuffer | undefined;
+            if (materials.virtual) {
+              const virtualTextures = this.graphics.texture_residency.virtualTextures;
+              if (virtualTextures !== null) {
+                this.vtFeedbackStats.attempted++;
+                feedback = virtualTextures.beginQueryFeedback(command);
+                this.vtFeedbackStats.succeeded++;
+                if (this.vtFeedbackStats.firstSuccessFrame === null) {
+                  this.vtFeedbackStats.firstSuccessFrame = frame.serial;
+                }
+              }
+            }
+            // Wave 3: coalesce World SDF compose + Surface Cache step into 1 Compute Pass Scope (`GI/World`).
+            const worldPass = command.beginComputePass({ label: "GI/World" }, 326);
+            worldSdf.compose(command, generation, input.products, refCam, view?.forward, worldPass);
+            surfaceCache.step(command, generation, {
+              query: generation.query,
+              materials,
+              worldSdf,
+              referenceCamera: refCam,
+              sunDirection: input.sunDirection,
+              sunIrradiance: input.sunIrradiance,
+              sunEpoch: this.changeSources.sunEpoch,
+              physical: input.physical,
+              authoredEnvironment: input.authoredEnvironment,
+              frameIndex: frame.serial,
+              lightingResponse: worldLightingResponse,
+              lightGrid: this.lightGrid?.resources,
+              feedback
+            }, worldPass);
+          }
         } else {
           worldSdf?.compose(command, generation, input.products, refCam, view?.forward);
         }

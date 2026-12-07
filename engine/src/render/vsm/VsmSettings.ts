@@ -52,6 +52,9 @@ export interface VsmSettings {
   readonly localShadowFilterMode: VsmFilterMode;
   /** World-space normal offset bias multiplier (in resolved virtual texels) for local lights. */
   readonly localShadowNormalBias: number;
+  /** Minimum sun angular delta (radians) before invalidating the directional VSM cache
+   * (0 = invalidate on every f32 change; default 0.002 rad prevents 24h sky cache thrashing). */
+  readonly sunDirectionHysteresisRad: number;
 }
 
 export const VSM_DEFAULT_SETTINGS: Readonly<VsmSettings> = Object.freeze({
@@ -72,7 +75,8 @@ export const VSM_DEFAULT_SETTINGS: Readonly<VsmSettings> = Object.freeze({
   alphaTestedLodErrorScale: 1,
   localShadowsEnabled: true,
   localShadowFilterMode: "soft-pcss",
-  localShadowNormalBias: 1.5
+  localShadowNormalBias: 1.5,
+  sunDirectionHysteresisRad: 0.002
 });
 
 /** Return the active filter profile. */
@@ -171,6 +175,13 @@ export function resolveVsmSettings(current: VsmSettings, patch: Partial<VsmSetti
     next.localShadowNormalBias > 8
   ) {
     throw new RangeError("VSM localShadowNormalBias must be finite in [0, 8] shadow texels");
+  }
+  if (
+    !Number.isFinite(next.sunDirectionHysteresisRad) ||
+    next.sunDirectionHysteresisRad < 0 ||
+    next.sunDirectionHysteresisRad > 0.1
+  ) {
+    throw new RangeError("VSM sunDirectionHysteresisRad must be finite in [0, 0.1] radians");
   }
   return Object.freeze(next);
 }

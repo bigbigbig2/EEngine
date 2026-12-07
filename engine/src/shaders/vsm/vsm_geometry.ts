@@ -232,7 +232,7 @@ fn prepare_source(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation
     constants.wpo_params.y,
     constants.wpo_params.x
   );
-  let is_dynamic_wpo = inst_wpo_w > 0.0;
+  let is_dynamic_wpo = inst_wpo_w > 0.0 || (frame_instance.flags & ${GPU_INSTANCE_FLAGS.DynamicShadowCaster}u) != 0u;
   let separate = constants.wpo_params.z != 0.0;
   let box = bounds.elements[slot].light_xy;
   let margin = (max(abs(box.xy), abs(box.zw)) + vec2f(1.0)) * 0.000004;
@@ -405,6 +405,7 @@ var<workgroup> wg_mirror: u32;
 var<workgroup> wg_sw_hits: atomic<u32>;
 var<workgroup> wg_hw_hits: atomic<u32>;
 var<workgroup> wg_rejected: atomic<u32>;
+var<workgroup> wg_hw_tri_mask: array<atomic<u32>, 4>;
 var<workgroup> source_pages: array<atomic<u32>, ${pageWords}>;
 var<workgroup> wg_block_hits: atomic<u32>;
 var<workgroup> wg_has_hits: u32;
@@ -431,7 +432,7 @@ fn vsm_sw_raster_triangle(
   double_sided: bool,
   is_dynamic_layer: bool
 ) -> bool {
-  if (page_index >= settings.source.x) {
+  if (page_index >= settings.source.x || (page.flags & 16u) != 0u) {
     return false;
   }
   if (page.generation != constants.control.x || (page.flags & 2u) == 0u ||
@@ -661,6 +662,9 @@ fn emit_triangles(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation
   if (triangle < ${pageWords}u) {
     atomicStore(&source_pages[triangle], 0u);
   }
+  if (triangle < 4u) {
+    atomicStore(&wg_hw_tri_mask[triangle], 0u);
+  }
   // Cooperative LDS vertex transform: decode and transform each unique vertex once per meshlet.
   let v_count = min(count.x, 256u);
   ${windEnabled ? `let apply_wpo = wg_wpo_w > 0.0 && foliage_wind_is_active();` : ""}
@@ -724,7 +728,8 @@ fn emit_triangles(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation
             let page_work = allocation.records[page];
             if (vsm_triangle_page(a.xy, b.xy, c.xy, vsm_page_rect(page_work))) {
               var handled_sw = false;
-              if (can_sw) {
+              // V2-W3: Force coarse fallback pages (VSM_PAGE_COARSE = 16u) onto HW ROP to eliminate SW atomic spikes.
+              if (can_sw && (page_work.flags & 16u) == 0u) {
                 handled_sw = vsm_sw_raster_triangle(
                   a.xy,
                   b.xy,
@@ -747,6 +752,9 @@ fn emit_triangles(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation
         }
       }
     }
+    if (hw_hits != 0u) {
+      atomicOr(&wg_hw_tri_mask[triangle >> 5u], 1u << (triangle & 31u));
+    }
     if (sw_hits == 0u && hw_hits == 0u) {
       atomicAdd(&wg_rejected, 1u);
     }
@@ -767,8 +775,15 @@ fn emit_triangles(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation
       record.nonempty_pairs |= select(0u, 1u << (word >> 1u), bits != 0u);
       hw_page_count += countOneBits(bits);
     }
+    let m0 = atomicLoad(&wg_hw_tri_mask[0]);
+    let m1 = atomicLoad(&wg_hw_tri_mask[1]);
+    let m2 = atomicLoad(&wg_hw_tri_mask[2]);
+    let m3 = atomicLoad(&wg_hw_tri_mask[3]);
+    let hw_tri_count = countOneBits(m0) + countOneBits(m1) + countOneBits(m2) + countOneBits(m3);
+    record.hw_tri_count = hw_tri_count;
+    record.hw_tri_mask = array<u32, 4>(m0, m1, m2, m3);
     records[meshlet] = record;
-    let candidates = hw_page_count * count.y;
+    let candidates = hw_page_count * hw_tri_count;
     prepared[meshlet].reserved = candidates;
     if (candidates != 0u) {
       atomicAdd(&states[settings.control.x * 4u + bin], 1u);

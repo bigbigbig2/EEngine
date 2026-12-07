@@ -321,10 +321,13 @@ fn publish_dirty(@builtin(local_invocation_index) lane: u32) {
   let packed_budget = constants.identity.w;
   let packed_total = packed_budget >> 16u;
   let raw_static = select(packed_budget, packed_budget & 0xffffu, packed_total != 0u);
-  let static_budget = min(select(raw_static, constants.control.z, raw_static == 0u), constants.control.z);
-  let total_budget = min(select(static_budget, max(static_budget, packed_total), packed_total != 0u), constants.control.z);
   let oldest_is_dynamic = oldest_selected != 0xffffffffu && dirty_tier(oldest_selected) == 3u;
   let static_reserved = select(reserved, 0u, oldest_is_dynamic);
+  // V2-W3 Frame-0 Coarse Floor: allow Tier-0 coarse fallback pages to burst up to the allocated
+  // raster pageCapacity (total_budget) without ever overflowing VsmGeometryRaster.pageCapacity.
+  let base_static_budget = min(select(raw_static, constants.control.z, raw_static == 0u), constants.control.z);
+  let total_budget = min(select(base_static_budget, max(base_static_budget, packed_total), packed_total != 0u), constants.control.z);
+  let static_budget = min(max(base_static_budget, total.x + static_reserved), total_budget);
   let static_rem = static_budget - min(static_budget, static_reserved);
   let take0 = min(total.x, static_rem);
   let take1 = min(total.y, static_rem - take0);

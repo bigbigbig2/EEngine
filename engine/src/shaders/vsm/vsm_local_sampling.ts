@@ -213,13 +213,19 @@ fn vsm_sample_local_shadow_mode(
   let atlas_inv_size = vec2f(1.0) / max(vec2f(textureDimensions(vsm_atlas_depth)), vec2f(1.0));
 
   let filter_mode = header.info.z;
-  if (filter_mode == 0u || single_tap) {
+  if (filter_mode == 0u) {
     return local_vsm_sample_depth_bilinear(center_texel, slot_min, slot_max, atlas_inv_size, ref_depth);
   }
 
   let phase = (lighting_ranges.local_shadow_desc.w >> 8u) & 0xffu;
   let angle = local_vsm_ign(pixel_xy, phase) * 6.2831853;
   let rot = mat2x2f(cos(angle), -sin(angle), sin(angle), cos(angle));
+
+  if (single_tap) {
+    // V2-W3 MegaLights coherent 1-tap HW 2x2 bilinear compare with IGN Vogel jitter (denoised by ReBLUR-lite).
+    let off = rot * LOCAL_VSM_VOGEL_8[phase & 7u] * 1.15;
+    return local_vsm_sample_depth_bilinear(center_texel + off, slot_min, slot_max, atlas_inv_size, ref_depth);
+  }
 
   var filter_radius_texels = 1.85;
   if (filter_mode == 2u) {

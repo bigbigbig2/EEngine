@@ -248,6 +248,22 @@ fn vsm_page_at_rank(meshlet: u32, page_rank: u32) -> u32 {
   }
   return 0u;
 }
+fn vsm_hw_triangle_at_rank(meshlet: u32, rank_in: u32) -> u32 {
+  var rank = rank_in;
+  let mask = records[meshlet].hw_tri_mask;
+  for (var w = 0u; w < 4u; w++) {
+    var bits = mask[w];
+    let c = countOneBits(bits);
+    if (rank < c) {
+      for (var skip = 0u; skip < rank; skip++) {
+        bits &= bits - 1u;
+      }
+      return w * 32u + firstTrailingBit(bits);
+    }
+    rank -= c;
+  }
+  return 0u;
+}
 fn vsm_resolve_incidence(instance: u32, state: vec4u) -> VsmTrianglePage {
   var lo = 0u;
   var hi = state.z;
@@ -257,9 +273,9 @@ fn vsm_resolve_incidence(instance: u32, state: vec4u) -> VsmTrianglePage {
   }
   let source_range = indices[state.y + lo];
   let local = instance - source_range.begin;
-  let triangles = prepared[source_range.meshlet].counts.y;
-  let triangle = local % triangles;
-  let page = vsm_page_at_rank(source_range.meshlet, local / triangles);
+  let hw_tris = max(records[source_range.meshlet].hw_tri_count, 1u);
+  let triangle = vsm_hw_triangle_at_rank(source_range.meshlet, local % hw_tris);
+  let page = vsm_page_at_rank(source_range.meshlet, local / hw_tris);
   let ids = vsm_triangle_ids(source_range.meshlet, triangle);
   return VsmTrianglePage(source_range.meshlet, ids.x | (ids.y << 8u) | (ids.z << 16u), page);
 }

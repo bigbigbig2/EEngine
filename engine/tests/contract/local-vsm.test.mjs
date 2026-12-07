@@ -241,8 +241,10 @@ test("VsmSettings validates local shadow fields and NativeSurface layout obeys s
     ...baseProfile,
     localShadows: true
   });
-  assert.equal(withoutLocal[1].some((e) => e.binding === 10), false);
+  // Fused Sun VSM always binds the shared atlas depth texture at @binding(10); localShadows adds the comparison sampler.
+  assert.equal(withoutLocal[1].some((e) => e.sampler?.type === "comparison"), false);
   assert.equal(withLocal[1].some((e) => e.binding === 10 && e.texture?.sampleType === "depth"), true);
+  assert.equal(withLocal[1].some((e) => e.sampler?.type === "comparison"), true);
   const totalSampled = withLocal.reduce((acc, g) => acc + g.filter((e) => e.texture !== undefined).length, 0);
   assert.ok(totalSampled <= 16, `VT + Local VSM sampled textures ${totalSampled} must fit within 16 Core`);
 });

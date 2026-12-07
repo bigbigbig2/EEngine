@@ -36,8 +36,10 @@ import { VSM_LOCAL_ALLOCATE_WGSL } from "../../shaders/vsm/vsm_local_allocate.js
 import { VSM_LOCAL_DEMAND_WGSL } from "../../shaders/vsm/vsm_local_demand.js";
 import {
   LOCAL_VSM_HALF_DRAW_ITEMS,
+  LOCAL_VSM_MASKED_OFFSET,
   VSM_LOCAL_CLEAR_WGSL,
   VSM_LOCAL_CULL_WGSL,
+  vsmLocalMaskedRasterWgsl,
   vsmLocalRasterWgsl,
 } from "../../shaders/vsm/vsm_local_raster.js";
 import { activeGeometryBankCount } from "../../gpu/GeometryProductBytePool.js";
@@ -156,6 +158,8 @@ export class LocalVsmPass {
   private clearAtlasPipeline?: PreparedRenderPipeline;
   private rasterBackPipeline?: PreparedRenderPipeline;
   private rasterNonePipeline?: PreparedRenderPipeline;
+  private readonly maskedPipelines = new Map<string, { readonly pipeline: GPURenderPipeline; readonly frameInputsBuffer: GPUBuffer }>();
+  private maskedPublication: object | null = null;
 
   private readonly geometryStates = new Map<GPUBuffer, { main: ViewGeometryExecution; execution: ViewGeometryExecution }>();
   private readonly bindGroups = new GpuBindGroupCache();
@@ -700,6 +704,113 @@ export class LocalVsmPass {
     const [backG0, backG1] = makeRasterGroups(rasterBackPipe, "raster_back");
     const [noneG0, noneG1] = makeRasterGroups(rasterNonePipe, "raster_none");
 
+    // Lazily compile masked AlphaTest local-VSM pipelines ONLY when masked rasterClasses exist (0 cost on opaque scenes).
+    const pub = inputs.runtime.nativeMaterials?.publication ?? null;
+    if (this.maskedPublication !== pub) {
+      this.destroyMaskedPipelines(command);
+      this.maskedPublication = pub;
+    }
+    const maskedDraws: {
+      readonly pipeline: GPURenderPipeline;
+      readonly g0: GPUBindGroup;
+      readonly g1: GPUBindGroup;
+      readonly g2: GPUBindGroup;
+    }[] = [];
+    if (pub && pub.rasterClasses.length > 1) {
+      for (let classIdx = 1; classIdx < pub.rasterClasses.length; classIdx++) {
+        const route = pub.rasterClasses[classIdx]!;
+        if (!route.program) {
+          continue;
+        }
+        const hashed = Boolean(route.hashed);
+        const key = `${classIdx}:${banks.length}:${hashed ? 1 : 0}`;
+        let cached = this.maskedPipelines.get(key);
+        if (cached === undefined) {
+          const code = vsmLocalMaskedRasterWgsl(
+            route.program,
+            this.clipDistances,
+            LOCAL_VSM_MASKED_OFFSET,
+            classIdx,
+            hashed,
+            banks.length
+          );
+          const mod = this.device.createShaderModule({
+            label: `LocalVSM/raster_masked_${classIdx}`,
+            code
+          });
+          const g0Layout = this.device.createBindGroupLayout({
+            entries: [
+              { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
+              { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
+              { binding: 2, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
+              { binding: 3, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
+              ...banks.map((_, i) => ({
+                binding: 4 + i,
+                visibility: GPUShaderStage.VERTEX,
+                buffer: { type: "read-only-storage" as const }
+              }))
+            ]
+          });
+          const g1Layout = this.device.createBindGroupLayout({
+            entries: [
+              { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
+              { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
+              { binding: 2, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
+              { binding: 3, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "read-only-storage" } },
+              { binding: 4, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "read-only-storage" } },
+              { binding: 5, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } }
+            ]
+          });
+          const g2Layout = this.device.createBindGroupLayout({ entries: [...route.layoutEntries] });
+          const pipeline = this.device.createRenderPipeline({
+            label: `LocalVSM/raster_masked_${classIdx}`,
+            layout: this.device.createPipelineLayout({ bindGroupLayouts: [g0Layout, g1Layout, g2Layout] }),
+            vertex: { module: mod, entryPoint: "vs" },
+            fragment: { module: mod, entryPoint: "fs", targets: [] },
+            primitive: { topology: "triangle-list", frontFace: "ccw", cullMode: "none" },
+            depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "greater" }
+          });
+          const frameInputsBuffer = this.device.createBuffer({
+            label: `LocalVSM/masked_frame_inputs_${classIdx}`,
+            size: Math.max(16, route.frameInputs.byteLength),
+            usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+          });
+          this.device.queue.writeBuffer(frameInputsBuffer, 0, route.frameInputs);
+          cached = { pipeline, frameInputsBuffer };
+          this.maskedPipelines.set(key, cached);
+        }
+        const g0 = this.bindGroups.create(this.device, {
+          label: `LocalVSM/masked_${classIdx}_g0`,
+          layout: cached.pipeline.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: constantsBuf } },
+            { binding: 1, resource: { buffer: winnerGeo.instances } },
+            { binding: 2, resource: { buffer: winnerGeo.completion } },
+            { binding: 3, resource: { buffer: winnerGeo.residentClusters } },
+            ...banks.map((bank, i) => ({ binding: 4 + i, resource: { buffer: bank } }))
+          ]
+        });
+        const g1 = this.bindGroups.create(this.device, {
+          label: `LocalVSM/masked_${classIdx}_g1`,
+          layout: cached.pipeline.getBindGroupLayout(1),
+          entries: [
+            { binding: 0, resource: { buffer: faceProjsBuf } },
+            { binding: 1, resource: { buffer: dirtyPagesBuf } },
+            { binding: 2, resource: { buffer: drawItemsBuf } },
+            { binding: 3, resource: { buffer: pub.rasterConstants } },
+            { binding: 4, resource: { buffer: pub.rasterDirectory } },
+            { binding: 5, resource: { buffer: cached.frameInputsBuffer } }
+          ]
+        });
+        const g2 = this.bindGroups.create(this.device, {
+          label: `LocalVSM/masked_${classIdx}_g2`,
+          layout: cached.pipeline.getBindGroupLayout(2),
+          entries: [...route.materialEntries]
+        });
+        maskedDraws.push({ pipeline: cached.pipeline, g0, g1, g2 });
+      }
+    }
+
     let clearedDirty = false;
     localExecution.selectBatches(command, (first) => {
       // V2-W1: Merge per-batch reset + prepCull + indirect cull into ONE GPUComputePassEncoder.
@@ -750,6 +861,14 @@ export class LocalVsmPass {
       renderPass.setBindGroup(0, noneG0);
       renderPass.setBindGroup(1, noneG1);
       renderPass.drawIndirect(indirectArgsBuf, 32);
+
+      for (const m of maskedDraws) {
+        renderPass.setPipeline(m.pipeline);
+        renderPass.setBindGroup(0, m.g0);
+        renderPass.setBindGroup(1, m.g1);
+        renderPass.setBindGroup(2, m.g2);
+        renderPass.drawIndirect(indirectArgsBuf, 48);
+      }
       renderPass.end();
     });
 
@@ -828,9 +947,22 @@ export class LocalVsmPass {
     });
   }
 
+  private destroyMaskedPipelines(command?: GPUCommandContext): void {
+    for (const entry of this.maskedPipelines.values()) {
+      if (command) {
+        command.destroyAfterGpuDone(entry.frameInputsBuffer);
+      } else {
+        entry.frameInputsBuffer.destroy();
+      }
+    }
+    this.maskedPipelines.clear();
+    this.maskedPublication = null;
+  }
+
   releaseForRuntime(runtime: GpuRenderWorldRuntime, command: GPUCommandContext): void {
     this.committedStatic = null;
     this.bindGroups.clear();
+    this.destroyMaskedPipelines(command);
     for (const [camera, state] of this.geometryStates) {
       if (state.execution.runtime.instanceHandle !== runtime.instanceHandle) {
         continue;
@@ -843,6 +975,7 @@ export class LocalVsmPass {
   releaseForIdle(command?: GPUCommandContext): void {
     this.committedStatic = null;
     this.bindGroups.clear();
+    this.destroyMaskedPipelines(command);
     for (const [camera, state] of this.geometryStates) {
       this.geometryStates.delete(camera);
       if (command) {
@@ -858,6 +991,7 @@ export class LocalVsmPass {
     this.destroyed = true;
     this.committedStatic = null;
     this.bindGroups.clear();
+    this.destroyMaskedPipelines();
     for (const state of this.geometryStates.values()) {
       state.execution.destroy();
     }

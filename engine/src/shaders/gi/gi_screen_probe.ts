@@ -298,6 +298,13 @@ fn gi_probe_oct_decode(e: vec2f) -> vec3f {
   return normalize(v);
 }
 
+fn gi_probe_dir_bin64(dir: vec3f) -> u32 {
+  let oct = gi_probe_oct_encode(dir) * 0.5 + vec2f(0.5);
+  let bx = min(u32(clamp(oct.x, 0.0, 0.9999) * 8.0), 7u);
+  let by = min(u32(clamp(oct.y, 0.0, 0.9999) * 8.0), 7u);
+  return by * 8u + bx;
+}
+
 // Branchless orthonormal tangent basis (Duff et al. 2017) for hemisphere octahedral mapping.
 fn gi_probe_basis(n: vec3f) -> mat3x3f {
   let s = select(-1.0, 1.0, n.z >= 0.0);
@@ -437,11 +444,12 @@ fn gi_probe_surface_smooth(px: vec2u, ext: vec2u, center: GiViewReceiver) -> boo
 
 @compute @workgroup_size(8, 8)
 fn gi_screen_probe_place(@builtin(global_invocation_id) id: vec3u) {
-  if id.x == 0u && id.y == 0u {
-    gi_probe_counters[0] = 0u;
-    gi_probe_counters[1] = 0u;
-    gi_probe_counters[2] = 0u;
-    gi_probe_counters[3] = 0u;
+  if id.x < 8u && id.y < 8u {
+    let clid = id.y * 8u + id.x;
+    if clid < 4u {
+      gi_probe_counters[clid] = 0u;
+    }
+    gi_probe_counters[4u + clid] = 0u;
   }
   let grid = gi_probe_params.dims.zw;
   if any(id.xy >= grid) {
@@ -600,7 +608,8 @@ export function giScreenProbeScreenTraceWgsl(subgroups: boolean, octSize: 4 | 8 
   }
   let missSlot = subgroupBroadcastFirst(missBase) + missOff;
   if isMiss && missSlot < qLen {
-    gi_probe_ray_queue[missSlot] = GiScreenProbeQueueItem(safeOrigin, idx, rayDir, missReason);
+    gi_probe_ray_queue[missSlot] = GiScreenProbeQueueItem(safeOrigin, rayBufIdx, rayDir, missReason);
+    atomicAdd(&wg_bin_counts[gi_probe_dir_bin64(rayDir)], 1u);
   }
 
   let hitCount = subgroupAdd(select(0u, 1u, isScreenHit));
@@ -611,7 +620,12 @@ export function giScreenProbeScreenTraceWgsl(subgroups: boolean, octSize: 4 | 8 
   }
   let hitSlot = subgroupBroadcastFirst(hitBase) + hitOff;
   if isScreenHit && hitSlot < qLen {
-    gi_probe_ray_queue[qLen - 1u - hitSlot] = GiScreenProbeQueueItem(hitWorld, idx, hitNormal, bitcast<u32>(screenHitDist));
+    gi_probe_ray_queue[qLen - 1u - hitSlot] = GiScreenProbeQueueItem(hitWorld, rayBufIdx, hitNormal, bitcast<u32>(screenHitDist));
+  }
+  workgroupBarrier();
+  let binCnt = atomicLoad(&wg_bin_counts[lid]);
+  if binCnt > 0u {
+    atomicAdd(&gi_probe_counters[4u + lid], binCnt);
   }
 `
     : /* wgsl */ `
@@ -619,14 +633,20 @@ export function giScreenProbeScreenTraceWgsl(subgroups: boolean, octSize: 4 | 8 
   if isMiss {
     let missSlot = atomicAdd(&gi_probe_counters[0], 1u);
     if missSlot < qLen {
-      gi_probe_ray_queue[missSlot] = GiScreenProbeQueueItem(safeOrigin, idx, rayDir, missReason);
+      gi_probe_ray_queue[missSlot] = GiScreenProbeQueueItem(safeOrigin, rayBufIdx, rayDir, missReason);
+      atomicAdd(&wg_bin_counts[gi_probe_dir_bin64(rayDir)], 1u);
     }
   }
   if isScreenHit {
     let hitSlot = atomicAdd(&gi_probe_counters[1], 1u);
     if hitSlot < qLen {
-      gi_probe_ray_queue[qLen - 1u - hitSlot] = GiScreenProbeQueueItem(hitWorld, idx, hitNormal, bitcast<u32>(screenHitDist));
+      gi_probe_ray_queue[qLen - 1u - hitSlot] = GiScreenProbeQueueItem(hitWorld, rayBufIdx, hitNormal, bitcast<u32>(screenHitDist));
     }
+  }
+  workgroupBarrier();
+  let binCnt = atomicLoad(&wg_bin_counts[lid]);
+  if binCnt > 0u {
+    atomicAdd(&gi_probe_counters[4u + lid], binCnt);
   }
 `;
 
@@ -652,6 +672,8 @@ ${sharedStructsWgsl(octSize)}
 
 var<workgroup> wg_block_lum: array<f32, 128>;
 var<workgroup> wg_top_blocks: array<vec4u, 8>;
+var<workgroup> wg_prev_tap: array<vec2i, 40>;
+var<workgroup> wg_bin_counts: array<atomic<u32>, 64>;
 
 fn gi_probe_blue_noise(probeCoord: vec2u, rayIdx: u32, frame: u32) -> vec2f {
   if gi_probe_params.flags.z != 0u {
@@ -679,66 +701,85 @@ fn gi_screen_probe_screen_trace(
   let grid = gi_probe_params.dims.zw;
   let spp = gi_probe_params.cfg.y;
   let frame = gi_probe_params.cfg.z;
-  let totalRays = grid.x * grid.y * spp;
+  let checkerboard = (gi_probe_params.prevDims.w & 2u) != 0u;
+  let probeFrame = select(frame, frame >> 1u, checkerboard);
+  let halfW = (grid.x + 1u) >> 1u;
+  let activeProbes = select(grid.x * grid.y, halfW * grid.y, checkerboard);
+  let totalRays = activeProbes * spp;
   let idx = id.x;
+
+  atomicStore(&wg_bin_counts[lid], 0u);
+  if lid < 40u {
+    wg_prev_tap[lid] = vec2i(-1);
+  }
 
   let safeSpp = max(spp, 1u);
   let slotInWg = lid / safeSpp;
   let localRay = lid % safeSpp;
   let inBounds = idx < totalRays;
-  let probeIdx = select(0u, idx / safeSpp, inBounds);
-  let probeCoord = vec2u(probeIdx % grid.x, probeIdx / grid.x);
+  let slot = select(0u, idx / safeSpp, inBounds);
+  var probeCoord = vec2u(slot % grid.x, slot / grid.x);
+  if checkerboard {
+    let py = slot / halfW;
+    let px = (slot % halfW) * 2u + ((py ^ frame) & 1u);
+    probeCoord = vec2u(px, py);
+  }
+  let inGrid = inBounds && probeCoord.x < grid.x && probeCoord.y < grid.y;
+  let probeIdx = select(0u, probeCoord.y * grid.x + probeCoord.x, inGrid);
+  let rayBufIdx = probeIdx * safeSpp + localRay;
   var geom = GiScreenProbeGeometry(vec4f(0.0), vec4f(0.0));
-  if inBounds {
+  if inGrid {
     geom = gi_probe_geometry[probeIdx];
   }
-  let probeValid = inBounds && geom.normalValid.w > 0.5;
+  let probeValid = inGrid && geom.normalValid.w > 0.5;
 
-  // Step 1: Zero-firefly octahedral priority refresh — read 5-tap coplanar cross average of
-  // previous 8x8 coarse 2x2 block luminances so adjacent probes agree without selection bias.
-  if slotInWg < 8u && localRay < 16u {
-    let prevGrid = gi_probe_params.prevDims.xy;
-    var hasPrevGrid = false;
-    var pCenter = vec2i(0);
-    var prevClipW = 1.0;
+  // Step 1A: Hoist 5-tap gi_prev_meta coplanar validity into WG LDS (80 -> 5 loads per probe!).
+  let prevGrid = gi_probe_params.prevDims.xy;
+  if slotInWg < 8u && localRay < 5u {
     if probeValid && gi_probe_params.flags.x == 0u && prevGrid.x >= 1u && prevGrid.y >= 1u {
       let prevClip = gi_probe_params.prevViewProjection * vec4f(geom.positionDepth.xyz, 1.0);
       if prevClip.w > 0.0 {
         let prevNdc = prevClip.xyz / prevClip.w;
         let prevUv = vec2f(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
         if all(prevUv >= vec2f(0.0)) && all(prevUv <= vec2f(1.0)) {
-          pCenter = clamp(vec2i(prevUv * vec2f(prevGrid)), vec2i(0), vec2i(prevGrid) - vec2i(1));
-          prevClipW = prevClip.w;
-          hasPrevGrid = true;
+          let pCenter = clamp(vec2i(prevUv * vec2f(prevGrid)), vec2i(0), vec2i(prevGrid) - vec2i(1));
+          let offs5 = array<vec2i, 5>(
+            vec2i(0, 0),
+            vec2i(-1, 0),
+            vec2i(1, 0),
+            vec2i(0, -1),
+            vec2i(0, 1)
+          );
+          let rawCoord = pCenter + offs5[localRay];
+          if all(rawCoord >= vec2i(0)) && all(rawCoord < vec2i(prevGrid)) {
+            let pm = textureLoad(gi_prev_meta, rawCoord, 0);
+            if pm.a > 0.0 && pm.b > 0.0 {
+              let relD = abs(pm.b - prevClip.w) / max(prevClip.w, 0.1);
+              let pn = gi_probe_oct_decode(pm.xy);
+              if relD <= 0.20 && dot(pn, geom.normalValid.xyz) >= 0.85 && ((pn.z >= 0.0) == (geom.normalValid.z >= 0.0)) {
+                wg_prev_tap[slotInWg * 5u + localRay] = rawCoord;
+              }
+            }
+          }
         }
       }
     }
-    // Deterministic 5-tap coplanar cross + full 4-cell (2x2) coarse block mean:
-    // eliminates odd/even frame top0/top1 jumping and covers all 4 fine cells per block.
-    let offs5 = array<vec2i, 5>(
-      vec2i(0, 0),
-      vec2i(-1, 0),
-      vec2i(1, 0),
-      vec2i(0, -1),
-      vec2i(0, 1)
-    );
+  }
+  workgroupBarrier();
+
+  // Step 1B: Zero-firefly octahedral priority refresh using cached coplanar taps.
+  if slotInWg < 8u && localRay < 16u {
+    let tapBase = slotInWg * 5u;
     for (var bIdx = localRay; bIdx < 16u; bIdx += safeSpp) {
       var bLum = 0.0;
-      if hasPrevGrid {
+      if probeValid {
         let bx = i32(bIdx & 3u) * ${is4x4 ? "1" : "2"};
         let by = i32(bIdx >> 2u) * ${is4x4 ? "1" : "2"};
         var lSum = 0.0;
         var lCnt = 0.0;
         for (var tap = 0u; tap < 5u; tap++) {
-          let rawCoord = pCenter + offs5[tap];
-          if any(rawCoord < vec2i(0)) || any(rawCoord >= vec2i(prevGrid)) {
-            continue;
-          }
-          let pm = textureLoad(gi_prev_meta, rawCoord, 0);
-          if pm.a <= 0.0 || pm.b <= 0.0 { continue; }
-          let relD = abs(pm.b - prevClipW) / max(prevClipW, 0.1);
-          let pn = gi_probe_oct_decode(pm.xy);
-          if relD > 0.20 || dot(pn, geom.normalValid.xyz) < 0.85 || ((pn.z >= 0.0) != (geom.normalValid.z >= 0.0)) {
+          let rawCoord = wg_prev_tap[tapBase + tap];
+          if rawCoord.x < 0 {
             continue;
           }
           let baseTex = rawCoord * i32(GI_OCT_SIZE) + vec2i(bx, by);
@@ -767,8 +808,6 @@ fn gi_screen_probe_screen_trace(
           bLum = lSum / lCnt;
         }
       }
-      // Weight incoming block radiance by the exact hemisphere BRDF cosine lobe cos(theta)
-      // (Lumen-style 2D structured importance PDF = L(omega) * cos(theta)).
       let bCenterE = ((vec2f(f32(bIdx & 3u), f32(bIdx >> 2u)) + vec2f(0.5)) / 4.0) * 2.0 - vec2f(1.0);
       let bCosTheta = max(gi_hemi_oct_decode(bCenterE).z, 0.12);
       wg_block_lum[slotInWg * 16u + bIdx] = bLum * bCosTheta;
@@ -824,8 +863,8 @@ fn gi_screen_probe_screen_trace(
   var hitNormal = vec3f(0.0, 1.0, 0.0);
   var screenHitDist = 0.0;
 
-  if inBounds {
-    gi_probe_ray_samples[idx] = gi_probe_pack_unknown_sample();
+  if inGrid {
+    gi_probe_ray_samples[rayBufIdx] = gi_probe_pack_unknown_sample();
 
     if probeValid {
       let n = geom.normalValid.xyz;
@@ -839,16 +878,12 @@ fn gi_screen_probe_screen_trace(
         let top2 = (prio.w >> 8u) & 15u;
         let top3 = (prio.w >> 12u) & 15u;
         if spp >= 16u {
-          // Quality 32 spp structured importance allocation: top-4 cosine-weighted blocks receive
-          // full 2x2 (4 rays/frame, 1-frame refresh); remaining 12 blocks share the other 16 rays
-          // (3-frame full refresh, zero collisions).
           if localRay < 16u {
             let tier = localRay >> 2u;
             blockIdx = select(select(top0, top1, tier == 1u), select(top2, top3, tier == 3u), tier >= 2u);
             subIdx = localRay & 3u;
             prioBits = 128u;
           } else {
-            // Sort top-4 indices to map [0..11] cleanly into the 12 non-priority coarse blocks.
             var s0 = min(top0, top1);
             var s1 = max(top0, top1);
             var s2 = min(top2, top3);
@@ -862,7 +897,7 @@ fn gi_screen_probe_screen_trace(
             let remRays = max(spp - 16u, 1u);
             let remIdx = localRay - 16u;
             let probePhase = gi_probe_mix32((probeCoord.x * 73856093u) ^ (probeCoord.y * 19349663u)) % 12u;
-            let linearSlot = frame * remRays + probePhase + remIdx;
+            let linearSlot = probeFrame * remRays + probePhase + remIdx;
             var rawB = linearSlot % 12u;
             if rawB >= a0 { rawB += 1u; }
             if rawB >= a1 { rawB += 1u; }
@@ -875,10 +910,6 @@ fn gi_screen_probe_screen_trace(
             prioBits = 256u;
           }
         } else {
-          // Performance 8 spp structured importance allocation:
-          // On 4x4 (16 cells): top-4 cosine-weighted cells refresh every frame (1-frame period),
-          // remaining 12 cells rotate across 4 rays (3-frame complete refresh, zero crawling!).
-          // On 8x8 fallback: top-2 blocks get 2 diagonal rays/frame, remaining 14 rotate.
           if localRay < 4u {
             ${is4x4 ? `
             blockIdx = select(select(top0, top1, localRay == 1u), select(top2, top3, localRay == 3u), localRay >= 2u);
@@ -887,7 +918,7 @@ fn gi_screen_probe_screen_trace(
             let isSecond = localRay >= 2u;
             let subRay = localRay & 1u;
             blockIdx = select(top0, top1, isSecond);
-            let diagParity = (frame + probeCoord.x + probeCoord.y + select(0u, 1u, isSecond)) & 1u;
+            let diagParity = (probeFrame + probeCoord.x + probeCoord.y + select(0u, 1u, isSecond)) & 1u;
             subIdx = select(select(1u, 2u, subRay == 1u), select(0u, 3u, subRay == 1u), diagParity == 0u);
             `}
             prioBits = 128u;
@@ -906,7 +937,7 @@ fn gi_screen_probe_screen_trace(
             let remRays = max(spp - 4u, 1u);
             let remIdx = localRay - 4u;
             let probePhase = gi_probe_mix32((probeCoord.x * 73856093u) ^ (probeCoord.y * 19349663u)) % 12u;
-            let linearSlot = frame * remRays + probePhase + remIdx;
+            let linearSlot = probeFrame * remRays + probePhase + remIdx;
             var rawB = linearSlot % 12u;
             if rawB >= a0 { rawB += 1u; }
             if rawB >= a1 { rawB += 1u; }
@@ -920,7 +951,7 @@ fn gi_screen_probe_screen_trace(
             let remRays = max(spp - 4u, 1u);
             let remIdx = localRay - 4u;
             let probePhase = gi_probe_mix32((probeCoord.x * 73856093u) ^ (probeCoord.y * 19349663u)) % 14u;
-            let linearSlot = frame * remRays + probePhase + remIdx;
+            let linearSlot = probeFrame * remRays + probePhase + remIdx;
             var rawB = linearSlot % 14u;
             if rawB >= lo { rawB += 1u; }
             if rawB >= hi { rawB += 1u; }
@@ -937,12 +968,10 @@ fn gi_screen_probe_screen_trace(
           (probeCoord.x * 73856093u) ^ (probeCoord.y * 19349663u) ^ (blockIdx * 83492791u)
         );
         let subStride = select(0u, 2u, localRay >= 16u);
-        subIdx = (frame + (phaseHash & 3u) + subStride) & 3u;
+        subIdx = (probeFrame + (phaseHash & 3u) + subStride) & 3u;
       } else {
-        // Uniform full-hemisphere stratification (Brixelizer GI fill for disoccluded/uniform probes):
-        // On 4x4 (16 cells), 8 spp completes a 100% hemisphere sweep every 2 frames with zero clustering.
         let probePhase = gi_probe_mix32((probeCoord.x * 73856093u) ^ (probeCoord.y * 19349663u)) & 15u;
-        let linearSlot = frame * spp + probePhase + localRay;
+        let linearSlot = probeFrame * spp + probePhase + localRay;
         blockIdx = linearSlot & 15u;
         let cycle = linearSlot >> 4u;
         let bHash = gi_probe_mix32((probeCoord.x * 19349663u) ^ (probeCoord.y * 83492791u) ^ (blockIdx * 2654435761u));
@@ -954,7 +983,7 @@ fn gi_screen_probe_screen_trace(
       let oy = ${is4x4 ? "by" : "by * 2u + (subIdx >> 1u)"};
       let cellIdx = oy * GI_OCT_SIZE + ox;
 
-      let jitter = gi_probe_blue_noise(probeCoord, cellIdx, frame);
+      let jitter = gi_probe_blue_noise(probeCoord, cellIdx, probeFrame);
       let subPos = clamp(jitter, vec2f(0.08), vec2f(0.92));
       let octE = ((vec2f(f32(ox), f32(oy)) + subPos) / f32(GI_OCT_SIZE)) * 2.0 - vec2f(1.0);
       var localDir = gi_hemi_oct_decode(octE);
@@ -1015,9 +1044,9 @@ fn gi_screen_probe_screen_trace(
         isMiss = true;
       }
       let packedStartT = pack2x16float(vec2f(0.0, startT)) & 0xffff0000u;
-      gi_probe_ray_dirs[idx] = cellIdx | 64u | prioBits | packedStartT;
+      gi_probe_ray_dirs[rayBufIdx] = cellIdx | 64u | prioBits | packedStartT;
     } else {
-      gi_probe_ray_dirs[idx] = 0u;
+      gi_probe_ray_dirs[rayBufIdx] = 0u;
     }
   }
 ${compactEmit}
@@ -1025,32 +1054,95 @@ ${compactEmit}
 `;
 }
 
-/** Pass 2-Prep: 1-workgroup indirect dispatch argument builder (0.003 ms). */
+/** Pass 2-Prep: 1-workgroup 64-bin direction prefix sum + indirect dispatch builder. */
 export function giScreenProbePrepareWgsl(): string {
   return /* wgsl */ `
-@group(0) @binding(0) var<storage, read> gi_probe_counters: array<u32>;
+@group(0) @binding(0) var<storage, read_write> gi_probe_counters: array<u32>;
 @group(0) @binding(1) var<storage, read_write> gi_probe_indirect: array<u32>;
 
-@compute @workgroup_size(1)
-fn gi_screen_probe_prepare() {
-  let missCount = gi_probe_counters[0];
-  let hitCount = gi_probe_counters[1];
-  // Indirect args 0 (offset 0): world trace (workgroup_size 64)
-  gi_probe_indirect[0] = (missCount + 63u) / 64u;
-  gi_probe_indirect[1] = 1u;
-  gi_probe_indirect[2] = 1u;
-  gi_probe_indirect[3] = missCount;
-  // Indirect args 1 (offset 16 B): screen hit resolve (workgroup_size 64)
-  gi_probe_indirect[4] = (hitCount + 63u) / 64u;
-  gi_probe_indirect[5] = 1u;
-  gi_probe_indirect[6] = 1u;
-  gi_probe_indirect[7] = hitCount;
+var<workgroup> wg_scan: array<u32, 64>;
+
+@compute @workgroup_size(64)
+fn gi_screen_probe_prepare(@builtin(local_invocation_index) lid: u32) {
+  let count = gi_probe_counters[4u + lid];
+  wg_scan[lid] = count;
+  workgroupBarrier();
+  for (var stride = 1u; stride < 64u; stride <<= 1u) {
+    let add = select(0u, wg_scan[lid - stride], lid >= stride);
+    workgroupBarrier();
+    wg_scan[lid] += add;
+    workgroupBarrier();
+  }
+  gi_probe_counters[68u + lid] = wg_scan[lid] - count;
+
+  if lid == 0u {
+    let missCount = gi_probe_counters[0];
+    let hitCount = gi_probe_counters[1];
+    // Indirect args 0 (offset 0): miss sort & world trace (workgroup_size 64)
+    gi_probe_indirect[0] = (missCount + 63u) / 64u;
+    gi_probe_indirect[1] = 1u;
+    gi_probe_indirect[2] = 1u;
+    gi_probe_indirect[3] = missCount;
+    // Indirect args 1 (offset 16 B): screen hit resolve (workgroup_size 64)
+    gi_probe_indirect[4] = (hitCount + 63u) / 64u;
+    gi_probe_indirect[5] = 1u;
+    gi_probe_indirect[6] = 1u;
+    gi_probe_indirect[7] = hitCount;
+  }
 }
 `;
 }
 
-/** Pass 2B1: Indirect World SDF Trace (HW-trilinear r8unorm, +-40.25 m coarse) + Surface Cache Lookup (scope 242).
- * Wave 3: WRC completely retired; fine (+-8.05 m) + coarse (+-40.25 m) HW-SDF resolves all off-screen rays. */
+/** Pass 2-Sort (V2-W3): 64-bin octahedral world-ray direction scatter for L1-coherent SDF marching. */
+export function giScreenProbeSortMissesWgsl(): string {
+  return /* wgsl */ `
+${SHARED_STRUCTS_WGSL}
+
+@group(0) @binding(0) var<storage, read> gi_probe_ray_queue: array<GiScreenProbeQueueItem>;
+@group(0) @binding(1) var<storage, read_write> gi_probe_counters: array<atomic<u32>>;
+@group(0) @binding(2) var<storage, read_write> gi_probe_sorted_miss_queue: array<GiScreenProbeQueueItem>;
+
+var<workgroup> wg_bin_cnt: array<atomic<u32>, 64>;
+var<workgroup> wg_bin_base: array<u32, 64>;
+
+@compute @workgroup_size(64)
+fn gi_screen_probe_sort_misses(
+  @builtin(global_invocation_id) id: vec3u,
+  @builtin(local_invocation_index) lid: u32
+) {
+  atomicStore(&wg_bin_cnt[lid], 0u);
+  workgroupBarrier();
+
+  let missCount = atomicLoad(&gi_probe_counters[0]);
+  let qLen = arrayLength(&gi_probe_ray_queue);
+  let valid = id.x < missCount && id.x < qLen;
+  var item = GiScreenProbeQueueItem(vec3f(0.0), 0u, vec3f(0.0, 1.0, 0.0), 0u);
+  var bin = 0u;
+  var localOff = 0u;
+  if valid {
+    item = gi_probe_ray_queue[id.x];
+    bin = gi_probe_dir_bin64(item.vector);
+    localOff = atomicAdd(&wg_bin_cnt[bin], 1u);
+  }
+  workgroupBarrier();
+
+  let c = atomicLoad(&wg_bin_cnt[lid]);
+  if c > 0u {
+    wg_bin_base[lid] = atomicAdd(&gi_probe_counters[68u + lid], c);
+  }
+  workgroupBarrier();
+
+  if valid {
+    let dst = wg_bin_base[bin] + localOff;
+    if dst < qLen {
+      gi_probe_sorted_miss_queue[dst] = item;
+    }
+  }
+}
+`;
+}
+
+/** Pass 2B1: Indirect World SDF Trace (64-bin direction-sorted + 4.0 m fine-to-coarse cone) + Surface Cache Lookup (scope 242). */
 export function giScreenProbeWorldTraceWgsl(physical: boolean): string {
   return /* wgsl */ `
 ${GI_WORLD_TRACE_WGSL}
@@ -1069,7 +1161,7 @@ fn gi_screen_probe_world_trace(@builtin(global_invocation_id) id: vec3u) {
     return;
   }
   let item = gi_probe_ray_queue[id.x];
-  let hit = gi_world_trace(item.point, item.vector, 42.0);
+  let hit = gi_world_trace_cone(item.point, item.vector, 42.0, 4.0);
   if hit.kind == ${GI_WORLD_TRACE_KIND.hit}u {
     let rad = gi_world_radiance(hit.position, hit.normal);
     if rad.ready {
@@ -1240,8 +1332,10 @@ fn gi_screen_probe_oct_temporal(
   workgroupBarrier();
 
   let spp = gi_probe_params.cfg.y;
+  let checkerboard = (gi_probe_params.prevDims.w & 2u) != 0u;
+  let probeTraced = !checkerboard || (((probeCoord.x ^ probeCoord.y ^ gi_probe_params.cfg.z) & 1u) == 0u);
   let baseRay = probeIdx * spp;
-  if probeValid {
+  if probeValid && probeTraced {
     for (var rayIdx = cellLid; rayIdx < spp; rayIdx += ${octCells}u) {
       let dirInfo = gi_probe_ray_dirs[baseRay + rayIdx];
       if (dirInfo & 64u) != 0u {
@@ -1303,7 +1397,7 @@ fn gi_screen_probe_oct_temporal(
             let curSubOff = vec2f(f32(curSubCode & 15u), f32((curSubCode >> 4u) & 15u));
             let curPxF = vec2f(probeCoord) * tileF + curSubOff + vec2f(0.5);
             var pGridF = (prevPx - vec2f(anchorOff)) / tileF;
-            let isStatic = gi_probe_params.prevDims.w != 0u || all(abs(prevPx - curPxF) < vec2f(0.75));
+            let isStatic = (gi_probe_params.prevDims.w & 1u) != 0u || all(abs(prevPx - curPxF) < vec2f(0.75));
             if isStatic {
               pGridF = vec2f(probeCoord);
             }
@@ -1386,7 +1480,16 @@ fn gi_screen_probe_oct_temporal(
 
       let validCount = atomicLoad(&wg_valid_rays[pSlot]);
       let hasPrev = wg_prev_valid[pSlot] != 0u;
-      if validCount > 0u {
+      if !probeTraced {
+        if hasPrev {
+          wg_out_hist[pSlot] = wg_prev_hist[pSlot];
+          wg_out_stale[pSlot] = 0.0;
+        } else {
+          wg_out_hist[pSlot] = 0.0;
+          wg_out_stale[pSlot] = 0.0;
+          wg_expire_all[pSlot] = 1u;
+        }
+      } else if validCount > 0u {
         let responseCap = select(1.5, 6.0, lightingResponseStage >= 2u);
         let effPrev = select(wg_prev_hist[pSlot], min(wg_prev_hist[pSlot], responseCap), lightingResponse);
         wg_out_hist[pSlot] = min(select(0.0, effPrev, hasPrev) + 1.0, maxHistory);

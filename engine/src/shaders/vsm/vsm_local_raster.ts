@@ -10,8 +10,14 @@ import { GPU_VISIBILITY_KEY_WGSL } from "../../gpu/GpuVisibilityKeyAbi.js";
 import { NATIVE_RASTER_DIRECTORY_WGSL } from "../../gpu/GpuNativeMaterialPublication.js";
 import { RESIDENT_CLUSTER_WGSL } from "../../gpu/ResidentClusterAbi.js";
 import { RESIDENT_GEOMETRY_WGSL, residentGeometryBanks } from "../resident_geometry.js";
+import type { NativeMaterialProgram } from "../native/native_material.js";
+import { nativeCoverageEvaluationWgsl } from "../native/native_coverage.js";
+import { ALPHA_HASH_WGSL } from "../alpha_hash.js";
 
-export const LOCAL_VSM_HALF_DRAW_ITEMS = Math.floor(LOCAL_VSM_MAX_DRAW_ITEMS / 2);
+export const LOCAL_VSM_OPAQUE_BIN_CAPACITY = Math.floor(LOCAL_VSM_MAX_DRAW_ITEMS * 0.45);
+export const LOCAL_VSM_HALF_DRAW_ITEMS = LOCAL_VSM_OPAQUE_BIN_CAPACITY;
+export const LOCAL_VSM_MASKED_OFFSET = LOCAL_VSM_OPAQUE_BIN_CAPACITY * 2;
+export const LOCAL_VSM_MASKED_CAPACITY = LOCAL_VSM_MAX_DRAW_ITEMS - LOCAL_VSM_MASKED_OFFSET;
 
 /** Indirect per-dirty-page clear pass on shared VsmResources.atlasDepth (Reverse-Z far = 0.0). */
 export const VSM_LOCAL_CLEAR_WGSL = /* wgsl */ `
@@ -102,7 +108,9 @@ const DIRTY_FACE_HEAD_BASE: u32 = 128u;
 const DIRTY_FACE_NEXT_BASE: u32 = 256u + LOCAL_VSM_MAX_FACES * LOCAL_VSM_FACE_BITSET_WORDS;
 const BIN_BACK_OFFSET: u32 = 0u;
 const BIN_NONE_OFFSET: u32 = ${LOCAL_VSM_HALF_DRAW_ITEMS}u;
+const BIN_MASKED_OFFSET: u32 = ${LOCAL_VSM_MASKED_OFFSET}u;
 const BIN_CAPACITY: u32 = ${LOCAL_VSM_HALF_DRAW_ITEMS}u;
+const BIN_MASKED_CAPACITY: u32 = ${LOCAL_VSM_MASKED_CAPACITY}u;
 const CASTER_REQUIRED_FLAGS: u32 = ${GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.CastsShadow}u;
 const CASTER_MASK_FLAGS: u32 = ${GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.CastsShadow | GPU_INSTANCE_FLAGS.Transparent | GPU_INSTANCE_FLAGS.GeometryPending}u;
 
@@ -209,10 +217,12 @@ fn cull_and_bin(@builtin(global_invocation_id) gid: vec3u) {
   let radius_w = max(local_radius * hot_inst.conservative_scale, 0.01);
 
   var double_sided = false;
+  var is_masked = false;
   let mat_slot = cold_cluster_material(cold_cluster_meta_read(&source_heap, rec.descriptor_slot));
   if (mat_slot < arrayLength(&raster_directory)) {
     let mat_entry = raster_directory[mat_slot];
-    double_sided = mat_entry.valid != 0u && ((mat_entry.flags & 16u) != 0u || mat_entry.raster_class != 0u);
+    is_masked = mat_entry.valid != 0u && mat_entry.raster_class != 0u;
+    double_sided = mat_entry.valid != 0u && (mat_entry.flags & 16u) != 0u;
   }
 
   for (var fi = 0u; fi < active_faces; fi++) {
@@ -247,7 +257,14 @@ fn cull_and_bin(@builtin(global_invocation_id) gid: vec3u) {
       let page_v1 = (py + 1.0) * inv_axis + border_uv;
 
       if (uv_bounds.z >= page_u0 && uv_bounds.x <= page_u1 && uv_bounds.w >= page_v0 && uv_bounds.y <= page_v1) {
-        if (double_sided) {
+        if (is_masked) {
+          let dst = atomicAdd(&indirect_args[13], 1u);
+          if (dst < BIN_MASKED_CAPACITY) {
+            draw_items[BIN_MASKED_OFFSET + dst] = LocalVsmDrawItem(meshlet_idx, dirty_idx);
+            atomicAdd(&diagnostics[7], 1u);
+            atomicAdd(&diagnostics[9], 1u);
+          }
+        } else if (double_sided) {
           let dst = atomicAdd(&indirect_args[9], 1u);
           if (dst < BIN_CAPACITY) {
             draw_items[BIN_NONE_OFFSET + dst] = LocalVsmDrawItem(meshlet_idx, dirty_idx);
@@ -418,5 +435,196 @@ fn vs(
 ${fillOut}
 }
 ${fsBlock}
+`;
+}
+
+/**
+ * V2-W3 Local VSM AlphaTested perspective page rasterization shader (`raster_class > 0`).
+ * Evaluates exact `nativeCoverageEvaluationWgsl` alpha cutoff/hash in fragment shader while
+ * preserving zero-overhead 2-bin opaque fast path on non-masked scenes.
+ */
+export function vsmLocalMaskedRasterWgsl(
+  program: NativeMaterialProgram,
+  clipDistances: boolean,
+  binOffset: number,
+  targetRasterClass: number,
+  hashed = false,
+  bankCount = 4
+): string {
+  const enableClip = clipDistances ? "enable clip_distances;\n" : "";
+  const inputs = program.inputs
+    .filter((input) => input.domain !== "dynamic" && input.domain !== "nonlocal")
+    .map((input) => {
+      switch (input.name) {
+        case "uv0":
+          return "inputs.uv0 = in.uv01.xy;";
+        case "uv1":
+          return "inputs.uv1 = in.uv01.zw;";
+        case "uv2":
+          return "inputs.uv2 = in.uv2;";
+        case "vertexColor":
+          return "inputs.vertexColor = in.vcolor;";
+        case "worldPosition":
+          return "inputs.worldPosition = in.world_pos;";
+        case "position":
+          return "inputs.position = in.obj_pos;";
+        case "worldNormal":
+        case "normal":
+          return `inputs.${input.name} = normalize(in.world_normal);`;
+        case "viewDirection":
+          return "inputs.viewDirection = normalize(constants.camera_pos_fov.xyz - in.world_pos);";
+        default:
+          return "";
+      }
+    })
+    .filter(Boolean)
+    .join("\n  ");
+
+  const clipField = clipDistances ? "  @builtin(clip_distances) clip_dist: array<f32, 4>,\n" : "";
+  const boundsField = clipDistances ? "" : "  @location(6) @interpolate(flat) slot_bounds_px: vec4f,\n";
+  const boundsDiscard = clipDistances
+    ? ""
+    : `if (in.position.x < in.slot_bounds_px.x || in.position.x >= in.slot_bounds_px.z || in.position.y < in.slot_bounds_px.y || in.position.y >= in.slot_bounds_px.w) { discard; }\n  `;
+  const fillClip = clipDistances
+    ? `let x_min = (slot_x * stride) * inv_dim * 2.0 - 1.0;
+  let x_max = ((slot_x + 1.0) * stride) * inv_dim * 2.0 - 1.0;
+  let y_max = 1.0 - (slot_y * stride) * inv_dim * 2.0;
+  let y_min = 1.0 - ((slot_y + 1.0) * stride) * inv_dim * 2.0;
+  out.clip_dist = array<f32, 4>(
+    clip_out.x - x_min * clip_out.w,
+    x_max * clip_out.w - clip_out.x,
+    clip_out.y - y_min * clip_out.w,
+    y_max * clip_out.w - clip_out.y
+  );`
+    : `out.slot_bounds_px = vec4f(slot_x * stride, slot_y * stride, (slot_x + 1.0) * stride, (slot_y + 1.0) * stride);`;
+
+  return /* wgsl */ `${enableClip}
+${LOCAL_VSM_ABI_WGSL}
+${GPU_INSTANCE_RECORD_WGSL}
+${GPU_FRAME_INSTANCE_WGSL}
+${GPU_VISIBILITY_KEY_WGSL}
+${NATIVE_RASTER_DIRECTORY_WGSL}
+${residentGeometryBanks(0, 4, bankCount)}
+${RESIDENT_GEOMETRY_WGSL}
+${hashed ? ALPHA_HASH_WGSL : ""}
+
+struct LocalVsmConstants {
+  inverse_view_proj: mat4x4f,
+  camera_pos_fov: vec4f,
+  viewport_and_lights: vec4u,
+  atlas_and_frame: vec4u,
+  partition_and_flags: vec4u,
+}
+
+struct DirtyPagesRead {
+  dirty_count: u32,
+  static_dirty_count: u32,
+  dynamic_only_count: u32,
+  overflow_count: u32,
+  works: array<LocalVsmDirtyWork>,
+}
+
+@group(0) @binding(0) var<uniform> constants: LocalVsmConstants;
+@group(0) @binding(1) var<storage, read> frame_instances: array<EEngineFrameInstanceRecord>;
+@group(0) @binding(2) var<storage, read> queue: ViewClusterQueueRead;
+@group(0) @binding(3) var<storage, read> source_heap: array<u32>;
+
+@group(1) @binding(0) var<storage, read> face_projections: array<LocalVsmFaceProjection>;
+@group(1) @binding(1) var<storage, read> dirty_pages: DirtyPagesRead;
+@group(1) @binding(2) var<storage, read> draw_items: array<LocalVsmDrawItem>;
+@group(1) @binding(3) var<storage, read> material_constants: array<f32>;
+@group(1) @binding(4) var<storage, read> raster_directory: array<NativeRasterDirectoryEntry>;
+@group(1) @binding(5) var<uniform> frame_inputs: array<vec4f, ${Math.max(1, program.inputCount)}>;
+
+fn native_material_constant(base: u32, slot: u32) -> f32 { return material_constants[base + slot]; }
+${program.source.replaceAll("@group(3)", "@group(2)")}
+${nativeCoverageEvaluationWgsl(program, hashed)}
+
+struct MaskedOut {
+  @builtin(position) position: vec4f,
+${clipField}  @location(0) uv01: vec4f,
+  @location(1) uv2: vec2f,
+  @location(2) vcolor: vec4f,
+  @location(3) world_pos: vec3f,
+  @location(4) obj_pos: vec3f,
+  @location(5) world_normal: vec3f,
+${boundsField}  @location(7) @interpolate(flat) mat_slot: u32,
+}
+
+@vertex
+fn vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> MaskedOut {
+  var out: MaskedOut;
+  out.position = vec4f(2.0, 2.0, 2.0, 1.0);
+  let item_idx = ${binOffset}u + iid;
+  if (item_idx >= arrayLength(&draw_items)) { return out; }
+  let item = draw_items[item_idx];
+  let rec = queue.refs[item.meshlet_index];
+  let mat_slot = cold_cluster_material(cold_cluster_meta_read(&source_heap, rec.descriptor_slot));
+  if (mat_slot >= arrayLength(&raster_directory)) { return out; }
+  let mat_entry = raster_directory[mat_slot];
+  if (mat_entry.valid == 0u || mat_entry.raster_class != ${targetRasterClass}u) { return out; }
+
+  let cluster = hot_raster_cluster_read(&source_heap, rec.descriptor_slot);
+  let tri_count = hot_raster_triangle_count(cluster);
+  let tri_idx = vid / 3u;
+  if (tri_idx >= tri_count) { return out; }
+
+  let frame_inst = frame_instances[rec.instance_slot];
+  var tri = resident_triangle(cluster, tri_idx);
+  if (hot_instance_mirrored(frame_inst.flags)) {
+    tri = tri.xzy;
+  }
+  let corner = vid - tri_idx * 3u;
+  let vert_id = select(select(tri.z, tri.y, corner == 1u), tri.x, corner == 0u);
+  let local_pos = resident_position(cluster, vert_id);
+  let world_pos = hot_instance_world_position(frame_inst, local_pos);
+
+  let work = dirty_pages.works[item.dirty_page_index];
+  let proj = face_projections[work.face];
+  let clip = proj.light_view_proj * vec4f(world_pos, 1.0);
+
+  let axis = f32(local_vsm_mip_axis(work.mip));
+  let px = f32(work.page_xy & 0xffffu);
+  let py = f32(work.page_xy >> 16u);
+  let slot_x = f32(work.slot_xy & 0xffffu);
+  let slot_y = f32(work.slot_xy >> 16u);
+  let stride = f32(LOCAL_VSM_SLOT_STRIDE);
+  let page_size = f32(LOCAL_VSM_PAGE_SIZE);
+  let border = f32(LOCAL_VSM_BORDER);
+  let inv_dim = 1.0 / max(f32(constants.partition_and_flags.x), 1.0);
+
+  let origin_x = slot_x * stride + border;
+  let origin_y = slot_y * stride + border;
+  let sx = axis * page_size * inv_dim;
+  let sy = axis * page_size * inv_dim;
+  let ox = 2.0 * (origin_x + (0.5 * axis - px) * page_size) * inv_dim - 1.0;
+  let oy = 1.0 - 2.0 * (origin_y + (0.5 * axis - py) * page_size) * inv_dim;
+  let clip_out = vec4f(sx * clip.x + ox * clip.w, sy * clip.y + oy * clip.w, clip.z, clip.w);
+
+  out.position = clip_out;
+  ${fillClip}
+  out.uv01 = vec4f(resident_uv(cluster, vert_id, 0u), resident_uv(cluster, vert_id, 1u));
+  out.uv2 = resident_uv(cluster, vert_id, 2u);
+  out.vcolor = select(vec4f(1.0), resident_color(cluster, vert_id), resident_has_vertex_color(cluster));
+  out.world_pos = world_pos;
+  out.obj_pos = local_pos;
+  out.world_normal = hot_instance_normal_matrix(frame_inst) * resident_normal(cluster, vert_id);
+  out.mat_slot = mat_slot;
+  return out;
+}
+
+@fragment
+fn fs(in: MaskedOut) {
+  ${boundsDiscard}let entry = raster_directory[in.mat_slot];
+  var inputs: NativeMaterialInputs;
+  ${inputs}
+  let alpha = native_coverage_alpha(entry.constant_base, inputs);
+  ${
+    hashed
+      ? `let threshold = native_coverage_hash_threshold(entry.constant_base, in.obj_pos, dpdx(in.obj_pos), dpdy(in.obj_pos), 0u);
+  if (alpha < threshold) { discard; }`
+      : "if (alpha < native_coverage_cutoff(entry.constant_base)) { discard; }"
+  }
+}
 `;
 }

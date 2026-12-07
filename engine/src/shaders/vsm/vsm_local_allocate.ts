@@ -372,5 +372,11 @@ fn finalize_indirect() {
   atomicStore(&indirect_args[9], 0u);
   atomicStore(&indirect_args[10], 0u);
   atomicStore(&indirect_args[11], 0u);
+
+  // Slot 3 (words 12..15): AlphaTested Masked raster drawIndirect (0 instances on opaque scenes).
+  atomicStore(&indirect_args[12], 384u);
+  atomicStore(&indirect_args[13], 0u);
+  atomicStore(&indirect_args[14], 0u);
+  atomicStore(&indirect_args[15], 0u);
 }
 `;

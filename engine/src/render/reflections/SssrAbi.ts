@@ -19,10 +19,16 @@ export const SSSR_WORK_SURFACE_BYTES = 16;
 /** Mirror (r < 0.15) 4x2 subtile miss queue item: origin(12)+packedTile(4)+dir(12)+maskAlpha(4) = 32 B. */
 export const SSSR_MIRROR_ITEM_BYTES = 32;
 export const SSSR_MIRROR_QUEUE_MAX = 4096;
+
+/** Dynamic mirror-miss queue capacity (4x headroom over old 6.32% ceiling while bounding SDF fallback budget). */
+export function sssrMirrorQueueCapacity(tiles: number): number {
+  return Math.min(Math.max(SSSR_MIRROR_QUEUE_MAX, tiles), 16384);
+}
 export const SSSR_COUNT_BYTES = 16;
 export const SSSR_TRACE_ARGS_BYTES = 16;
 export const SSSR_SPARSE_DENOISE_ARGS_OFFSET = 16;
-export const SSSR_INDIRECT_ARGS_BYTES = 32;
+export const SSSR_TRACE_RAYS_ARGS_OFFSET = 32;
+export const SSSR_INDIRECT_ARGS_BYTES = 48;
 export const SSSR_MAX_DEPTH_MIPS = 7;
 export const SSSR_NOISE_BYTES = 819200;
 export const SSSR_SOURCE_REVISION = "c6efa6bf7f2027b3ec94f28578bb5965eabb9e55";
@@ -38,6 +44,8 @@ struct SssrIndirectWork {
   mirror_count: u32,
   sparse_denoise: SssrIndirectGrid,
   active_tile_count: u32,
+  trace_rays: SssrIndirectGrid,
+  trace_count: u32,
 }
 `;
 
@@ -58,16 +66,25 @@ struct SssrWorkSurface {
   packed_meta: u32,
 }
 
-fn sssr_pack_work_meta(alpha: f32, lobe: u32, motion_valid: bool, eligible: bool) -> u32 {
+fn sssr_pack_work_meta_traced(alpha: f32, lobe: u32, motion_valid: bool, eligible: bool, traced: bool) -> u32 {
   let a16 = pack2x16float(vec2f(clamp(alpha, 0.0, 1.0), 0.0)) & 0xffffu;
   return a16 |
     ((lobe & 1u) << 16u) |
     select(0u, 0x20000u, motion_valid) |
-    select(0u, 0x40000u, eligible);
+    select(0u, 0x40000u, eligible) |
+    select(0u, 0x80000u, traced);
+}
+
+fn sssr_pack_work_meta(alpha: f32, lobe: u32, motion_valid: bool, eligible: bool) -> u32 {
+  return sssr_pack_work_meta_traced(alpha, lobe, motion_valid, eligible, true);
 }
 
 fn sssr_work_eligible(surface: SssrWorkSurface) -> bool {
   return (surface.packed_meta & 0x40000u) != 0u;
+}
+
+fn sssr_work_traced(surface: SssrWorkSurface) -> bool {
+  return (surface.packed_meta & 0x80000u) != 0u;
 }
 
 fn sssr_work_lobe(surface: SssrWorkSurface) -> u32 {
@@ -125,6 +142,7 @@ export interface SssrCapacity {
   readonly tilesX: number;
   readonly tilesY: number;
   readonly tiles: number;
+  readonly mirrorQueueCapacity: number;
   readonly mipCount: number;
   readonly depthBytes: number;
   readonly receiverBytes: number;
@@ -173,7 +191,8 @@ export function planSssrCapacity(
   const tilesX = Math.ceil(workWidth / 8);
   const tilesY = Math.ceil(workHeight / 8);
   const tiles = tilesX * tilesY;
-  const mirrorQueueBytes = SSSR_MIRROR_QUEUE_MAX * SSSR_MIRROR_ITEM_BYTES;
+  const mirrorQueueCapacity = sssrMirrorQueueCapacity(tiles);
+  const mirrorQueueBytes = mirrorQueueCapacity * SSSR_MIRROR_ITEM_BYTES;
   if (
     !Number.isSafeInteger(pixels) ||
     pixels > 0xffffffff ||
@@ -207,13 +226,13 @@ export function planSssrCapacity(
     );
   }
   const mipCount = Math.min(SSSR_MAX_DEPTH_MIPS, Math.floor(Math.log2(Math.max(width, height))) + 1);
-  // Wave 3 single-lobe half-res footprint:
+  // Wave 3 + V2-W3 single-lobe half-res footprint:
   //   - 2 x history_radiance (rgba16float 8 B) + 2 x history_statistics (rgba16float 8 B) = 32 B/workPx
   //   - raw (rgba16float 8 B) + ray_length (r16float 2 B) = 10 B/workPx
-  //   - 2 x work_surface (16 B) = 32 B/workPx
-  //   Total: 74 B/workPx (~36.6 MiB @ 1080p half-res, zero reflection_receivers, zero corrected HDR copy, zero dual lobe).
+  //   - 2 x work_surface (16 B) + compacted trace_queue (4 B) = 36 B/workPx
+  //   Total: 78 B/workPx (~39.8 MiB @ 1080p half-res < 42 MiB ceiling).
   const ownedBytes =
-    74 * workPixels +
+    78 * workPixels +
     4 * tiles +
     mirrorQueueBytes +
     SSSR_NOISE_BYTES +
@@ -237,6 +256,7 @@ export function planSssrCapacity(
     tilesX,
     tilesY,
     tiles,
+    mirrorQueueCapacity,
     mipCount,
     depthBytes: 0,
     receiverBytes: 0,

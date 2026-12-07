@@ -937,22 +937,24 @@ export type GPUDatabaseOptions = {
   initial_data_size_bytes?: number;
 };
 
+const GPU_SHADER_STAGE_COMPUTE = 0x4;
+
 const GPU_DATABASE_UPLOAD_GROUP: GPUBindGroupLayoutDescriptor = {
   label: "",
   entries: [
     {
       binding: 0,
-      visibility: GPUShaderStage.COMPUTE,
+      visibility: GPU_SHADER_STAGE_COMPUTE,
       buffer: { type: "read-only-storage" },
     },
     {
       binding: 1,
-      visibility: GPUShaderStage.COMPUTE,
+      visibility: GPU_SHADER_STAGE_COMPUTE,
       buffer: { type: "storage" },
     },
     {
       binding: 2,
-      visibility: GPUShaderStage.COMPUTE,
+      visibility: GPU_SHADER_STAGE_COMPUTE,
       buffer: { type: "uniform" },
     },
   ],

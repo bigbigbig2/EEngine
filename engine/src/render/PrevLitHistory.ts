@@ -70,26 +70,78 @@ fn capture_prev_lit_half(@builtin(global_invocation_id) id: vec3u) {
 }
 `;
 
-const capturePipelines = new WeakMap<GPUDevice, Promise<GPUComputePipeline>>();
+export const PREV_LIT_MIP_DOWNSAMPLE_WGSL = /* wgsl */ `
+@group(0) @binding(0) var src_mip: texture_2d<f32>;
+@group(0) @binding(1) var dst_mip: texture_storage_2d<rgba16float, write>;
+
+@compute @workgroup_size(8, 8)
+fn downsample_prev_lit_mip(@builtin(global_invocation_id) id: vec3u) {
+  let dst_dims = textureDimensions(dst_mip);
+  if any(id.xy >= dst_dims) {
+    return;
+  }
+  let src_dims = textureDimensions(src_mip, 0);
+  let base = id.xy * 2u;
+  var sum_rgb = vec3f(0.0);
+  var sum_w = 0.0;
+  var valid_cnt = 0.0;
+  for (var dy = 0u; dy < 2u; dy++) {
+    for (var dx = 0u; dx < 2u; dx++) {
+      let p = min(base + vec2u(dx, dy), src_dims - vec2u(1u));
+      let s = textureLoad(src_mip, vec2i(p), 0);
+      if s.a > 0.5 {
+        let rgb = max(s.rgb, vec3f(0.0));
+        let lum = dot(rgb, vec3f(0.2126, 0.7152, 0.0722));
+        let w = 1.0 / (1.0 + lum * 0.25);
+        sum_rgb += rgb * w;
+        sum_w += w;
+        valid_cnt += 1.0;
+      }
+    }
+  }
+  let out_rgb = select(vec3f(0.0), clamp(sum_rgb / max(sum_w, 1.0e-6), vec3f(0.0), vec3f(65000.0)), valid_cnt > 0.0);
+  textureStore(dst_mip, vec2i(id.xy), vec4f(out_rgb, select(0.0, 1.0, valid_cnt > 0.0)));
+}
+`;
+
+interface PrevLitPipelines {
+  readonly capture: GPUComputePipeline;
+  readonly downsample: GPUComputePipeline;
+}
+
+const capturePipelines = new WeakMap<GPUDevice, Promise<PrevLitPipelines>>();
 
 function compileCapturePipeline(
   device: GPUDevice,
   priority = PipelineCompilationPriority.Normal
-): Promise<GPUComputePipeline> {
+): Promise<PrevLitPipelines> {
   let pending = capturePipelines.get(device);
   if (pending === undefined) {
-    const module = device.createShaderModule({ label: "Capture/previous lit half", code: PREV_LIT_CAPTURE_WGSL });
+    const capModule = device.createShaderModule({ label: "Capture/previous lit half", code: PREV_LIT_CAPTURE_WGSL });
+    const mipModule = device.createShaderModule({ label: "Capture/previous lit mip", code: PREV_LIT_MIP_DOWNSAMPLE_WGSL });
     const queue = PipelineCompilationQueue.forDevice(device);
-    pending = queue.run(
-      () =>
-        device.createComputePipelineAsync({
-          label: "Capture/previous lit half",
-          layout: "auto",
-          compute: { module, entryPoint: "capture_prev_lit_half" },
-        }),
-      "Capture/previous lit half",
-      priority
-    );
+    pending = Promise.all([
+      queue.run(
+        () =>
+          device.createComputePipelineAsync({
+            label: "Capture/previous lit half",
+            layout: "auto",
+            compute: { module: capModule, entryPoint: "capture_prev_lit_half" },
+          }),
+        "Capture/previous lit half",
+        priority
+      ),
+      queue.run(
+        () =>
+          device.createComputePipelineAsync({
+            label: "Capture/previous lit mip",
+            layout: "auto",
+            compute: { module: mipModule, entryPoint: "downsample_prev_lit_mip" },
+          }),
+        "Capture/previous lit mip",
+        priority
+      ),
+    ]).then(([capture, downsample]) => ({ capture, downsample }));
     capturePipelines.set(device, pending);
     void pending.catch(() => {
       capturePipelines.delete(device);
@@ -118,6 +170,8 @@ export interface PrevLitHistorySnapshot {
 export class PrevLitHistory {
   private hdrTex: GPUTexture | null = null;
   private hdrView: GPUTextureView | null = null;
+  private hdrMipViews: GPUTextureView[] = [];
+  private mipCount = 1;
   private depthTex: GPUTexture | null = null;
   private depthView: GPUTextureView | null = null;
   private dummyHdrTex: GPUTexture | null = null;
@@ -130,6 +184,7 @@ export class PrevLitHistory {
   private readonly bindGroups = new GpuBindGroupCache(32);
   private readonly views = new WeakMap<GPUTexture, GPUTextureView>();
   private pipeline: GPUComputePipeline | null = null;
+  private mipPipeline: GPUComputePipeline | null = null;
   private pipelinePending: Promise<void> | null = null;
   private capturedViewFrame = -2;
   private readonly capturedViewProjection = new Float32Array(16);
@@ -141,9 +196,10 @@ export class PrevLitHistory {
     private readonly accounting?: ResourceAccounting
   ) {
     this.pipelinePending = compileCapturePipeline(device)
-      .then((pipeline) => {
+      .then((pipelines) => {
         if (!this.destroyed) {
-          this.pipeline = pipeline;
+          this.pipeline = pipelines.capture;
+          this.mipPipeline = pipelines.downsample;
         }
       }, () => undefined)
       .finally(() => {
@@ -195,14 +251,22 @@ export class PrevLitHistory {
     this.releaseTextures();
     this.width = halfW;
     this.height = halfH;
+    this.mipCount = Math.min(4, Math.floor(Math.log2(Math.max(1, Math.min(halfW, halfH)))) + 1);
     this.capturedViewFrame = -2;
     this.hdrTex = this.device.createTexture({
       label: "PrevLitHistory/hdr half",
       size: [halfW, halfH],
+      mipLevelCount: this.mipCount,
       format: "rgba16float",
       usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
     });
     this.hdrView = this.hdrTex.createView();
+    this.hdrMipViews = [];
+    let hdrBytes = 0;
+    for (let m = 0; m < this.mipCount; m++) {
+      this.hdrMipViews.push(this.hdrTex.createView({ baseMipLevel: m, mipLevelCount: 1 }));
+      hdrBytes += Math.max(1, halfW >> m) * Math.max(1, halfH >> m) * 8;
+    }
     this.depthTex = this.device.createTexture({
       label: "PrevLitHistory/depth half",
       size: [halfW, halfH],
@@ -213,7 +277,7 @@ export class PrevLitHistory {
     if (this.accounting !== undefined) {
       this.handles.push(
         this.accounting.created(
-          { kind: "texture", category: "resident", owner: "GI/prev lit half", label: this.hdrTex.label, bytes: halfW * halfH * 8 },
+          { kind: "texture", category: "resident", owner: "GI/prev lit half", label: this.hdrTex.label, bytes: hdrBytes },
           this.hdrTex
         ),
         this.accounting.created(
@@ -290,7 +354,7 @@ export class PrevLitHistory {
           { binding: 1, resource: this.viewOf(input.source.litColor) },
           { binding: 2, resource: this.viewOf(input.source.depth) },
           { binding: 3, resource: { buffer: input.source.preExposure, size: 4 } },
-          { binding: 4, resource: this.hdrView! },
+          { binding: 4, resource: this.hdrMipViews[0]! },
           { binding: 5, resource: this.depthView! },
         ],
       });
@@ -298,6 +362,22 @@ export class PrevLitHistory {
       pass.setPipeline(this.pipeline);
       pass.setBindGroup(0, group);
       pass.dispatchWorkgroups(Math.ceil(this.width / 8), Math.ceil(this.height / 8));
+      if (this.mipPipeline !== null && this.mipCount > 1) {
+        pass.setPipeline(this.mipPipeline);
+        for (let m = 1; m < this.mipCount; m++) {
+          const mw = Math.max(1, this.width >> m);
+          const mh = Math.max(1, this.height >> m);
+          const mipGroup = this.bindGroups.create(this.device, {
+            layout: this.mipPipeline.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: this.hdrMipViews[m - 1]! },
+              { binding: 1, resource: this.hdrMipViews[m]! },
+            ],
+          });
+          pass.setBindGroup(0, mipGroup);
+          pass.dispatchWorkgroups(Math.ceil(mw / 8), Math.ceil(mh / 8));
+        }
+      }
       pass.end();
       this.capturedViewFrame = input.viewFrameIndex;
       for (let i = 0; i < 16; i++) {
@@ -326,6 +406,8 @@ export class PrevLitHistory {
     const oldHandles = this.handles.splice(0);
     this.hdrTex = null;
     this.hdrView = null;
+    this.hdrMipViews = [];
+    this.mipCount = 1;
     this.depthTex = null;
     this.depthView = null;
     this.width = 0;

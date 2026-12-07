@@ -53,7 +53,7 @@ ${temporalMotionHelperWgsl({
   sourceInstances: "source_instances"
 })}
 
-// 10x10 halo: 100 * (16 + 8) = 2,400 B LDS (<= 16,384 B WebGPU Core).
+// 10x10 halo: 100 * (16 + 8) = 2,400 B LDS (<= 2,560 B -> peak SM occupancy on Turing).
 var<workgroup> halo_raw: array<vec4f, 100>;
 var<workgroup> halo_surf: array<vec2u, 100>; // x = packed_normal, y = packed_meta
 
@@ -160,7 +160,8 @@ fn main(
   }
 
   let surface = work_surface[index];
-  let current = halo_raw[(local_id.y + 1u) * 10u + local_id.x + 1u];
+  let center_h = (local_id.y + 1u) * 10u + local_id.x + 1u;
+  let current = halo_raw[center_h];
   var result = current.rgb;
   var confidence = saturate(current.a);
   var stats = vec4f(0.0);
@@ -168,6 +169,7 @@ fn main(
   var reason = 1u;
 
   if (sssr_work_eligible(surface)) {
+    let is_traced = sssr_work_traced(surface);
     let curr_normal = sssr_work_normal(surface);
     let curr_alpha = sssr_work_alpha(surface);
     let curr_lobe = sssr_work_lobe(surface);
@@ -177,11 +179,17 @@ fn main(
     var other_mean = vec3f(0.0);
     var other_second = vec3f(0.0);
     var other_total = 0.0;
-    var filt_rgb = current.rgb;
-    var filt_conf = confidence;
-    var filt_w = 1.0;
+    var filt_rgb = select(vec3f(0.0), current.rgb, is_traced);
+    var filt_conf = select(0.0, confidence, is_traced);
+    var filt_w = select(0.0, 1.0, is_traced);
+    var ortho_rgb = vec3f(0.0);
+    var ortho_conf = 0.0;
+    var ortho_w = 0.0;
+    var ortho_best_w = 0.0;
+    var ortho_best_off = vec2i(0);
 
-    // Stage 1: Single 3x3 LDS pass computes both neighborhood moments AND roughness-adaptive pre-temporal bilateral filter.
+    // Stage 1: Single 3x3 LDS pass over traced neighbors computes moments, pre-temporal bilateral,
+    // and zero-extra-pass checkerboard reconstruction for untraced pixels.
     for (var y = 0u; y < 3u; y++) {
       for (var x = 0u; x < 3u; x++) {
         if (x == 1u && y == 1u) {
@@ -189,7 +197,7 @@ fn main(
         }
         let h_idx = (local_id.y + y) * 10u + local_id.x + x;
         let hs = halo_surf[h_idx];
-        if ((hs.y & 0x40000u) == 0u || ((hs.y >> 16u) & 1u) != curr_lobe) {
+        if ((hs.y & 0xc0000u) != 0xc0000u || ((hs.y >> 16u) & 1u) != curr_lobe) {
           continue;
         }
         let n_dot = dot(deferred_oct_decode(unpack2x16snorm(hs.x)), curr_normal);
@@ -199,44 +207,71 @@ fn main(
           other_mean += nbr_val.rgb;
           other_second += nbr_val.rgb * nbr_val.rgb;
           other_total += 1.0;
-          let k_spat = select(0.25, 0.50, x == 1u || y == 1u);
+          let is_ortho = x == 1u || y == 1u;
+          let k_spat = select(0.25, 0.50, is_ortho);
           let bw = k_spat * pow(max(n_dot, 0.0), 16.0) * exp(-a_diff * 14.0);
           filt_rgb += nbr_val.rgb * bw;
           filt_conf += saturate(nbr_val.a) * bw;
           filt_w += bw;
+          if (!is_traced && is_ortho) {
+            ortho_rgb += nbr_val.rgb * bw;
+            ortho_conf += saturate(nbr_val.a) * bw;
+            ortho_w += bw;
+            if (bw > ortho_best_w) {
+              ortho_best_w = bw;
+              ortho_best_off = vec2i(i32(x) - 1, i32(y) - 1);
+            }
+          }
         }
       }
     }
 
-    // Rough-surface firefly clamp (r >= 0.25 -> alpha >= 0.0625), leaving smooth mirrors untouched.
     var cur_rgb = current.rgb;
-    let rough_clamp = smoothstep(0.0625, 0.16, curr_alpha);
-    if (rough_clamp > 0.0 && other_total >= 3.0) {
-      let nbr_mean = other_mean / other_total;
-      let nbr_dev = sqrt(max(other_second / other_total - nbr_mean * nbr_mean, vec3f(0.0)));
-      let cur_luma = sssr_luma(cur_rgb, exp_cur);
-      let nbr_luma = sssr_luma(nbr_mean, exp_cur);
-      let nbr_dev_luma = sssr_luma(nbr_dev, exp_cur);
-      let firefly_cap = max(nbr_luma + 3.0 * nbr_dev_luma, nbr_luma * 4.0) + 0.0002 * exp_cur;
-      if (cur_luma > firefly_cap) {
-        cur_rgb *= mix(1.0, firefly_cap / max(cur_luma, 1e-10), rough_clamp);
+    var ray_dist = -1.0;
+    if (is_traced || !(ortho_best_w > 0.0)) {
+      ray_dist = textureLoad(ray_length, pixel, 0).x;
+    } else {
+      ray_dist = textureLoad(ray_length, sssr_work_clamp(pixel + ortho_best_off), 0).x;
+    }
+    if (!is_traced) {
+      if (ortho_w > 1e-5) {
+        cur_rgb = ortho_rgb / ortho_w;
+        confidence = ortho_conf / ortho_w;
+      } else if (filt_w > 1e-5) {
+        cur_rgb = filt_rgb / filt_w;
+        confidence = filt_conf / filt_w;
+      }
+    } else {
+      // Rough-surface firefly clamp (r >= 0.25 -> alpha >= 0.0625), leaving smooth mirrors untouched.
+      let rough_clamp = smoothstep(0.0625, 0.16, curr_alpha);
+      if (rough_clamp > 0.0 && other_total >= 2.0) {
+        let nbr_mean = other_mean / other_total;
+        let nbr_dev = sqrt(max(other_second / other_total - nbr_mean * nbr_mean, vec3f(0.0)));
+        let cur_luma = sssr_luma(cur_rgb, exp_cur);
+        let nbr_luma = sssr_luma(nbr_mean, exp_cur);
+        let nbr_dev_luma = sssr_luma(nbr_dev, exp_cur);
+        let firefly_cap = max(nbr_luma + 3.0 * nbr_dev_luma, nbr_luma * 4.0) + 0.0002 * exp_cur;
+        if (cur_luma > firefly_cap) {
+          cur_rgb *= mix(1.0, firefly_cap / max(cur_luma, 1e-10), rough_clamp);
+        }
+      }
+
+      // Roughness-adaptive pre-temporal spatial blend: 0.0 for r < 0.08 (alpha < 0.0064 -> razor-sharp mirrors!),
+      // ramps smoothly across r in [0.08, 0.25] so disoccluded rough tiles heal on frame 1 with 0 multi-frame blur.
+      let spatial_w = smoothstep(0.0064, 0.0625, curr_alpha) * 0.80;
+      if (spatial_w > 1e-3 && filt_w > 1.0) {
+        let inv_fw = 1.0 / filt_w;
+        cur_rgb = mix(cur_rgb, filt_rgb * inv_fw, spatial_w);
+        confidence = mix(confidence, filt_conf * inv_fw, spatial_w);
       }
     }
 
-    // Roughness-adaptive pre-temporal spatial blend: 0.0 for r < 0.08 (alpha < 0.0064 -> razor-sharp mirrors!),
-    // ramps smoothly across r in [0.08, 0.25] so disoccluded rough tiles heal on frame 1 with 0 multi-frame blur.
-    let spatial_w = smoothstep(0.0064, 0.0625, curr_alpha) * 0.80;
-    if (spatial_w > 1e-3 && filt_w > 1.0) {
-      let inv_fw = 1.0 / filt_w;
-      cur_rgb = mix(cur_rgb, filt_rgb * inv_fw, spatial_w);
-      confidence = mix(confidence, filt_conf * inv_fw, spatial_w);
-    }
-
     result = cur_rgb;
-    let total = other_total + 1.0;
-    let mean = (other_mean + cur_rgb) / total;
-    let second = other_second + cur_rgb * cur_rgb;
-    let deviation = sqrt(max(second / total - mean * mean, vec3f(0.0)));
+    let total = other_total + select(0.0, 1.0, is_traced);
+    let safe_total = max(total, 1.0);
+    let mean = select(cur_rgb, (other_mean + select(vec3f(0.0), cur_rgb, is_traced)) / safe_total, total > 0.0);
+    let second = other_second + select(vec3f(0.0), cur_rgb * cur_rgb, is_traced);
+    let deviation = select(vec3f(0.0), sqrt(max(second / safe_total - mean * mean, vec3f(0.0))), total > 0.0);
 
     let full_pixel = vec2i(sssr_work_pixel(surface));
     let uv = sssr_uv(full_pixel);
@@ -255,11 +290,10 @@ fn main(
       let surface_uv = uv - reproj.motion;
       let surface_history = candidate(surface_uv, curr_id, curr_full, curr_normal, curr_alpha, curr_lobe, expected_depth);
       var hit_history: Candidate;
-      let distance = textureLoad(ray_length, pixel, 0).x;
-      if (distance >= 0.0) {
+      if (ray_dist >= 0.0) {
         var view_ray = sssr_unproject(vec3f(uv, surface.z), frame.inv_projection);
         let length_surface = length(view_ray);
-        view_ray *= (length_surface + distance) / max(length_surface, 1e-20);
+        view_ray *= (length_surface + ray_dist) / max(length_surface, 1e-20);
         let virtual_world = (frame.inv_view * vec4f(view_ray, 1.0)).xyz;
         let hit_uv = sssr_project(virtual_world, frame.previous_view_projection).xy;
         hit_history = candidate(hit_uv, curr_id, curr_full, curr_normal, curr_alpha, curr_lobe, expected_depth);
@@ -274,11 +308,14 @@ fn main(
       accepted = selected.weight > 0.1;
       if (accepted) {
         let max_hist = mix(32.0, 12.0, smoothstep(0.0225, 0.16, curr_alpha));
-        let count = min(selected.statistics.y + 1.0, max_hist);
-        let history_weight = min(1.0 - 1.0 / count, 0.8 + 0.18 * frame.settings.z);
+        let count = min(selected.statistics.y + select(0.5, 1.0, is_traced), max_hist);
+        var history_weight = min(1.0 - 1.0 / count, 0.8 + 0.18 * frame.settings.z);
+        if (!is_traced && curr_alpha < 0.0225) {
+          history_weight = clamp(max(history_weight, 0.85), 0.0, 0.95);
+        }
         let sigma_mult = mix(1.5, 2.5, smoothstep(0.0225, 0.16, curr_alpha));
         let extent = sigma_mult * deviation + abs(mean) * 0.02 + vec3f(0.0001 * exp_cur);
-        let clipped = clamp(selected.color, mean - extent, mean + extent);
+        let clipped = select(selected.color, clamp(selected.color, mean - extent, mean + extent), total > 0.0);
         result = mix(cur_rgb, clipped, history_weight);
         confidence = mix(confidence, selected.confidence, history_weight);
         let moments = mix(vec2f(moment, moment * moment), selected.statistics.zw, history_weight);

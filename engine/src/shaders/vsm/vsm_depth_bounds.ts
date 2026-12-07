@@ -233,14 +233,36 @@ fn instance_bounds(@builtin(global_invocation_id) id: vec3u,
         }
         let prev_is_wpo = prior.wpo.x != 0u;
         let prev_wind_pad = bitcast<f32>(prior.wpo.y);
+        let prev_is_dyn_rigid = prior.wpo.z != 0u;
+        let curr_is_dyn_rigid =
+          has_current &&
+          (!eengine_instance_motion_identity(instance) ||
+            instance.dynamic_revision != 0u ||
+            (instance.flags & ${GPU_INSTANCE_FLAGS.DynamicShadowCaster}u) != 0u);
         let old = light_bounds_padded(prior.instance, prev_wind_pad);
         if (old.valid == 0u) { atomicOr(&damages.invalid, 1u); }
         let changed = caster_changed(prior.instance, instance);
         let stampChanged = any(prior.source != stamp);
         let wpo_membership_changed = curr_is_wpo != prev_is_wpo;
+        let dyn_rigid_membership_changed = curr_is_dyn_rigid != prev_is_dyn_rigid;
         let wind_pad_changed = abs(curr_wind_pad - prev_wind_pad) > 1e-4;
-        let static_changed = changed || stampChanged || wpo_membership_changed;
-        let dynamic_only_changed = !static_changed && curr_is_wpo && (constants.wpo_params.w != 0.0 || wind_pad_changed);
+        // When both prior & current frames classify a rigid/skinned caster as dynamic in separated mode,
+        // transform/skinning motion emits dynamic-only damage instead of re-rasterizing the static atlas.
+        let dyn_rigid_transform_only =
+          constants.wpo_params.z != 0.0 &&
+          curr_is_dyn_rigid &&
+          prev_is_dyn_rigid &&
+          !stampChanged &&
+          !wpo_membership_changed &&
+          changed &&
+          (prior.instance.flags & ${GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.CastsShadow | GPU_INSTANCE_FLAGS.AlphaTested | GPU_INSTANCE_FLAGS.DoubleSided | GPU_INSTANCE_FLAGS.Transparent | GPU_INSTANCE_FLAGS.VirtualGeometry | GPU_INSTANCE_FLAGS.GeometryPending | GPU_INSTANCE_FLAGS.WindAnimated}u) ==
+            (instance.flags & ${GPU_INSTANCE_FLAGS.Active | GPU_INSTANCE_FLAGS.CastsShadow | GPU_INSTANCE_FLAGS.AlphaTested | GPU_INSTANCE_FLAGS.DoubleSided | GPU_INSTANCE_FLAGS.Transparent | GPU_INSTANCE_FLAGS.VirtualGeometry | GPU_INSTANCE_FLAGS.GeometryPending | GPU_INSTANCE_FLAGS.WindAnimated}u) &&
+          prior.instance.geometry_record_index == instance.geometry_record_index &&
+          prior.instance.instance_lifetime_generation == instance.instance_lifetime_generation;
+        let static_changed = (changed && !dyn_rigid_transform_only) || stampChanged || wpo_membership_changed || dyn_rigid_membership_changed;
+        let dynamic_only_changed =
+          dyn_rigid_transform_only ||
+          (!static_changed && curr_is_wpo && (constants.wpo_params.w != 0.0 || wind_pad_changed));
         if ((current.caster_enabled | old.caster_enabled) != 0u && (static_changed || dynamic_only_changed)) {
           var damage_old = old.xy;
           var damage_new = current.xy;
@@ -271,10 +293,14 @@ fn instance_bounds(@builtin(global_invocation_id) id: vec3u,
         }
       }
       if (has_current) {
+        let snap_dyn_rigid =
+          !eengine_instance_motion_identity(instance) ||
+          instance.dynamic_revision != 0u ||
+          (instance.flags & ${GPU_INSTANCE_FLAGS.DynamicShadowCaster}u) != 0u;
         snapshots[id.x] = CasterSnapshot(
           instance,
           stamp,
-          vec4u(select(0u, 1u, curr_is_wpo), bitcast<u32>(curr_wind_pad), 0u, 0u)
+          vec4u(select(0u, 1u, curr_is_wpo), bitcast<u32>(curr_wind_pad), select(0u, 1u, snap_dyn_rigid), 0u)
         );
       }
     }

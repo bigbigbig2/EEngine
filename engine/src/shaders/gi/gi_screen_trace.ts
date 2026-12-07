@@ -161,8 +161,10 @@ fn gi_screen_trace(
   var mip = 0;
   var lastClearScreenT = 0.0;
   let towardCamera = direction.z > 0.0;
+  let maxSteps = select(24u, 12u, towardCamera);
+  let nearestMip0Dims = textureDimensions(nearestDepth, 0);
 
-  for (var iter = 0u; iter < 48u; iter++) {
+  for (var iter = 0u; iter < maxSteps; iter++) {
     if !all(pos.xy > vec2f(0.0)) || !all(pos.xy < vec2f(1.0)) ||
         pos.z <= 0.0 || pos.z >= 1.0 || dist >= 1.0 {
       if lastClearScreenT > 0.0 {
@@ -176,7 +178,7 @@ fn gi_screen_trace(
       }
       return res;
     }
-    let mipDims = select(vec2u(textureDimensions(nearestDepth, mip - 1)), ext, mip == 0);
+    let mipDims = select(max(nearestMip0Dims >> vec2u(u32(max(mip - 1, 0))), vec2u(1u)), ext, mip == 0);
     let cellF = pos.xy * vec2f(mipDims);
     let cell = clamp(vec2i(cellF), vec2i(0), vec2i(mipDims) - vec2i(1));
     let surfZ = gi_screen_depth_at_mip(cell, mip, fullDepth, nearestDepth);

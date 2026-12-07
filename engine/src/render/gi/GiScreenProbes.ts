@@ -30,6 +30,7 @@ import {
   giScreenProbeScreenResolveWgsl,
   giScreenProbeScreenTraceWgsl,
   giScreenProbeShSpatialWgsl,
+  giScreenProbeSortMissesWgsl,
   giScreenProbeWorldTraceWgsl,
 } from "../../shaders/gi/gi_screen_probe.js";
 import type { GiSurfaceCache } from "./GiSurfaceCache.js";
@@ -74,6 +75,7 @@ export interface GiScreenProbeEncodeInput {
 interface ScreenProbeCorePipelines {
   readonly place: GPUComputePipeline;
   readonly prepare: GPUComputePipeline;
+  readonly sortMisses: GPUComputePipeline;
   readonly screenResolve: GPUComputePipeline;
   readonly probeShSpatial2: GPUComputePipeline;
   readonly probeShSpatial3: GPUComputePipeline;
@@ -120,13 +122,15 @@ function compileCorePipelines(
     pending = Promise.all([
       compileCompute(device, "GI/screen probe place", giScreenProbePlaceWgsl(), "gi_screen_probe_place", priority),
       compileCompute(device, "GI/screen probe prepare", giScreenProbePrepareWgsl(), "gi_screen_probe_prepare", priority),
+      compileCompute(device, "GI/screen probe sort misses", giScreenProbeSortMissesWgsl(), "gi_screen_probe_sort_misses", priority),
       compileCompute(device, "GI/screen probe hit resolve", giScreenProbeScreenResolveWgsl(), "gi_screen_probe_screen_resolve", priority),
       compileCompute(device, "GI/screen probe sh spatial s2", giScreenProbeShSpatialWgsl(2), "gi_screen_probe_sh_spatial", priority),
       compileCompute(device, "GI/screen probe sh spatial s3", giScreenProbeShSpatialWgsl(3), "gi_screen_probe_sh_spatial", priority),
       compileCompute(device, "GI/edge stabilize", giEdgeStabilizeWgsl(), "gi_edge_stabilize", priority),
-    ]).then(([place, prepare, screenResolve, probeShSpatial2, probeShSpatial3, edgeStabilize]) => ({
+    ]).then(([place, prepare, sortMisses, screenResolve, probeShSpatial2, probeShSpatial3, edgeStabilize]) => ({
       place,
       prepare,
+      sortMisses,
       screenResolve,
       probeShSpatial2,
       probeShSpatial3,
@@ -236,6 +240,7 @@ interface ScreenProbeViewResources {
   readonly raySamples: GPUBuffer;
   readonly rayDirs: GPUBuffer;
   readonly rayQueue: GPUBuffer;
+  readonly sortedMissQueue: GPUBuffer;
   readonly counters: GPUBuffer;
   readonly indirectArgs: GPUBuffer;
   readonly paramsUniform: GPUBuffer;
@@ -246,6 +251,7 @@ interface ScreenProbeViewResources {
   placeG1: readonly [GPUBindGroup, GPUBindGroup] | null;
   screenTraceG1: GPUBindGroup | null;
   prepareG0: GPUBindGroup | null;
+  sortMissesG0: GPUBindGroup | null;
   octTemporalG0: readonly [GPUBindGroup, GPUBindGroup] | null;
   octSpatialShG0: readonly [GPUBindGroup, GPUBindGroup] | null;
   probeShSpatial2G0: GPUBindGroup | null;
@@ -670,7 +676,9 @@ export class GiScreenProbes {
     const raySamples = makeBuf("GI/screen probe ray samples", maxRays * GI_SCREEN_PROBE_RAY_SAMPLE_BYTES, rw);
     const rayDirs = makeBuf("GI/screen probe ray dirs", maxRays * GI_SCREEN_PROBE_RAY_DIR_BYTES, rw);
     const rayQueue = makeBuf("GI/screen probe ray queue", maxRays * GI_SCREEN_PROBE_QUEUE_ITEM_BYTES, rw);
-    const counters = makeBuf("GI/screen probe counters", 16, rw);
+    const sortedMissQueue = makeBuf("GI/screen probe sorted miss queue", maxRays * GI_SCREEN_PROBE_QUEUE_ITEM_BYTES, rw);
+    // [0..3]: missCount/hitCount/reserved; [4..67]: 64-bin dir counts; [68..131]: 64-bin dir cursors
+    const counters = makeBuf("GI/screen probe counters", 132 * 4, rw);
     const indirectArgs = makeBuf(
       "GI/screen probe indirect args",
       32,
@@ -734,6 +742,7 @@ export class GiScreenProbes {
       raySamples,
       rayDirs,
       rayQueue,
+      sortedMissQueue,
       counters,
       indirectArgs,
       paramsUniform,
@@ -744,6 +753,7 @@ export class GiScreenProbes {
       placeG1: null,
       screenTraceG1: null,
       prepareG0: null,
+      sortMissesG0: null,
       octTemporalG0: null,
       octSpatialShG0: null,
       probeShSpatial2G0: null,
@@ -795,6 +805,15 @@ export class GiScreenProbes {
       entries: [
         { binding: 0, resource: { buffer: state.counters } },
         { binding: 1, resource: { buffer: state.indirectArgs } },
+      ],
+    });
+    state.sortMissesG0 = device.createBindGroup({
+      label: "GI/screen sort misses g0",
+      layout: pipes.sortMisses.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: state.rayQueue } },
+        { binding: 1, resource: { buffer: state.counters } },
+        { binding: 2, resource: { buffer: state.sortedMissQueue } },
       ],
     });
     const makeOctTemporal = (cur: 0 | 1): GPUBindGroup => {
@@ -886,6 +905,7 @@ export class GiScreenProbes {
     state.raySamples.destroy();
     state.rayDirs.destroy();
     state.rayQueue.destroy();
+    state.sortedMissQueue.destroy();
     state.counters.destroy();
     state.indirectArgs.destroy();
     state.paramsUniform.destroy();
@@ -969,10 +989,12 @@ export class GiScreenProbes {
         }
       }
     }
+    const responseCode = u32[9]!;
+    const checkerboard = !resetHistory && responseCode !== 1 && state.gridW >= 2;
     u32[12] = state.gridW;
     u32[13] = state.gridH;
     u32[14] = hasPrevLit ? 1 : 0;
-    u32[15] = cameraStatic ? 1 : 0;
+    u32[15] = (cameraStatic ? 1 : 0) | (checkerboard ? 2 : 0);
     const prevGpuVp = input.view.gpu_previous_camera_state?.viewProjectionMatrix ?? state.prevViewProjection;
     for (let i = 0; i < 16; i++) {
       f32[16 + i] = (state.hasHistory ? prevGpuVp[i] : state.prevViewProjection[i]) ?? 0;
@@ -1139,7 +1161,7 @@ export class GiScreenProbes {
       label: "GI/screen world trace io g3",
       layout: worldTracePipe.getBindGroupLayout(3),
       entries: [
-        { binding: 0, resource: { buffer: state.rayQueue } },
+        { binding: 0, resource: { buffer: state.sortedMissQueue } },
         { binding: 1, resource: { buffer: state.counters } },
         { binding: 2, resource: { buffer: state.raySamples } },
       ],
@@ -1222,16 +1244,22 @@ export class GiScreenProbes {
     pass.setBindGroup(1, state.placeG1![cur]);
     pass.dispatchWorkgroups(gx, gy);
 
-    // 2. Structured octahedral Screen HiZ Trace + Bidirectional Compact
+    // 2. Structured octahedral Screen HiZ Trace + Bidirectional Compact (50% WGs when checkerboard active)
+    const activeProbes = checkerboard ? Math.ceil(state.gridW / 2) * state.gridH : state.gridW * state.gridH;
     pass.setPipeline(octPipes.screenTrace);
     pass.setBindGroup(0, screenTraceG0);
     pass.setBindGroup(1, state.screenTraceG1!);
-    pass.dispatchWorkgroups(Math.ceil(state.maxRays / 64));
+    pass.dispatchWorkgroups(Math.ceil((activeProbes * state.spp) / 64));
 
-    // 3. Indirect dispatch argument preparation (1 workgroup)
+    // 3. 64-bin direction prefix sum + Indirect dispatch argument preparation (1 workgroup)
     pass.setPipeline(pipes.prepare);
     pass.setBindGroup(0, state.prepareG0!);
     pass.dispatchWorkgroups(1);
+
+    // 3.5. 64-bin octahedral world-miss scatter for coherent SDF marching
+    pass.setPipeline(pipes.sortMisses);
+    pass.setBindGroup(0, state.sortMissesG0!);
+    pass.dispatchWorkgroupsIndirect(state.indirectArgs, 0);
 
     // 4. Indirect World HW-SDF Trace + Surface Cache (0 WRC)
     pass.setPipeline(worldTracePipe);
