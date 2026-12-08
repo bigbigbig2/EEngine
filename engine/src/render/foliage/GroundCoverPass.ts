@@ -2,6 +2,7 @@ import { beginNativeComputePass, beginNativeRenderPass } from "../../devtools/Na
 import type { VsmFilterMode } from "../../gpu/GpuVsmFilterAbi.js";
 import { PHYSICAL_ATMOSPHERE_UNIFORM_BYTES } from "../environment/PhysicalEnvironmentState.js";
 import type { ResourceAccounting, ResourceHandle } from "../../gpu/ResourceAccounting.js";
+import { foliageWeatherLayoutEntry, FOLIAGE_WEATHER_UNIFORM_BINDING } from "../../shaders/foliage/foliage_weather.js";
 import { foliageWindConsumerLayoutEntries } from "../../shaders/foliage/foliage_wind.js";
 import {
   GROUND_COVER_HIGH_INDEX_COUNT,
@@ -81,6 +82,7 @@ export interface GroundCoverShadeInputs {
   readonly vsmFilter: VsmFilterMode | null;
   readonly wind?: GlobalWindBindings;
   readonly bendSssTexture?: GPUTexture;
+  readonly surfaceWeather?: boolean;
   readonly temporal?: {
     readonly seedTarget: GPUTexture;
     readonly responseTarget: GPUTexture;
@@ -616,9 +618,10 @@ export class GroundCoverPass {
     physicalSun: boolean,
     hasLights: boolean,
     windEnabled: boolean,
-    bendSss: boolean
+    bendSss: boolean,
+    surfaceWeather: boolean
   ): ShadeVariant {
-    const key = `${vsmFilter ?? "none"}/${temporal}/${physicalSun}/${hasLights}/${windEnabled}/${bendSss}`;
+    const key = `${vsmFilter ?? "none"}/${temporal}/${physicalSun}/${hasLights}/${windEnabled}/${bendSss}/${surfaceWeather}`;
     const existing = this.shadeVariants.get(key);
     if (existing) return existing;
 
@@ -680,6 +683,10 @@ export class GroundCoverPass {
         { binding: 20, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } }
       );
     }
+    if (surfaceWeather) {
+      requiredLightingBindings.add(FOLIAGE_WEATHER_UNIFORM_BINDING);
+      g1Entries.push(foliageWeatherLayoutEntry(GPUShaderStage.COMPUTE));
+    }
     const group1Layout = this.device.createBindGroupLayout({
       label: `GroundCover/shadeG1-${key}`,
       entries: g1Entries
@@ -713,7 +720,8 @@ export class GroundCoverPass {
       physicalSun,
       hasLights,
       windEnabled,
-      bendSss
+      bendSss,
+      surfaceWeather
     });
     const mod = this.device.createShaderModule({
       label: `GroundCover/shade-${key}`,
@@ -1027,9 +1035,10 @@ export class GroundCoverPass {
     physicalSun: boolean,
     hasLights: boolean,
     windEnabled: boolean,
-    bendSss: boolean
+    bendSss: boolean,
+    surfaceWeather: boolean
   ): MeshShadeVariant {
-    const key = `${vsmFilter ?? "none"}/${physicalSun}/${hasLights}/${windEnabled}/${bendSss}`;
+    const key = `${vsmFilter ?? "none"}/${physicalSun}/${hasLights}/${windEnabled}/${bendSss}/${surfaceWeather}`;
     const existing = this.meshShadeVariants.get(key);
     if (existing) return existing;
 
@@ -1089,6 +1098,10 @@ export class GroundCoverPass {
         { binding: 20, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } }
       );
     }
+    if (surfaceWeather) {
+      requiredLightingBindings.add(FOLIAGE_WEATHER_UNIFORM_BINDING);
+      g1Entries.push(foliageWeatherLayoutEntry(GPUShaderStage.FRAGMENT));
+    }
     const group1Layout = this.device.createBindGroupLayout({
       label: `GroundCover/meshShadeG1-${key}`,
       entries: g1Entries
@@ -1118,7 +1131,8 @@ export class GroundCoverPass {
         physicalSun,
         hasLights,
         windEnabled,
-        bendSss
+        bendSss,
+        surfaceWeather
       })
     });
     const pipeline = this.device.createRenderPipeline({
@@ -1602,6 +1616,9 @@ export class GroundCoverPass {
     const temporal = inputs.temporal !== undefined;
     const windEnabled = inputs.wind !== undefined;
     const bendSss = inputs.bendSssTexture !== undefined;
+    const surfaceWeather =
+      inputs.surfaceWeather === true &&
+      inputs.lightingEntries.some((e) => e.binding === FOLIAGE_WEATHER_UNIFORM_BINDING);
 
     if (this.lastActiveBladeCount > 0 || (temporal && this.lastActiveMeshEntries.length > 0)) {
       const variant = this.getOrCreateShadeVariant(
@@ -1610,7 +1627,8 @@ export class GroundCoverPass {
         inputs.physicalSun,
         inputs.hasLights,
         windEnabled,
-        bendSss
+        bendSss,
+        surfaceWeather
       );
 
       const g0Entries: GPUBindGroupEntry[] = [
@@ -1693,7 +1711,8 @@ export class GroundCoverPass {
         inputs.physicalSun,
         inputs.hasLights,
         windEnabled,
-        bendSss
+        bendSss,
+        surfaceWeather
       );
       const mg0Entries: GPUBindGroupEntry[] = [
         { binding: 0, resource: { buffer: this.viewUbo! } },

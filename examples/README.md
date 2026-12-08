@@ -27,9 +27,7 @@ Bistro 与 Dungeon 默认使用低率 SSSR 和 `Fast` XeGTAO。可在「光照�
 | --- | --- | --- | --- |
 | `integrated/zorah-virtual-geometry` | 完整公开 Zorah v2（含山体）：16.27 亿唯一源面、16988 个原始节点；SSE 2、基础双方向光、WASD 漫游 | `yarn demo:zorah` | 5186 |
 | `integrated/sponza` | 完整离线 Sponza + Bistro 默认效果 + 生产 GI（性能档）；资产仅本地 | `yarn demo:sponza` | 5184 |
-| `integrated/procedural-frontier` | 方案 A+B 混合 AAA 摄影测量前哨站与高山针叶林：2.44 GiB Poly Haven CC0 扫描素材经 Blender 5.2 实例化装配 + OEGPACK V5 / BC7 / 2K SVT 压至 161.8 MiB（15.1×），含 5,056 实例、1,333 棵 8×8 Impostor 冷杉、10 层 GPU 曲叶草海与 3D 蕨类/苔藓、砖石研究站、钢构雷达塔、龙门行车与全气象 | `npm --prefix examples run prepare:procedural-frontier` → `demo:procedural-frontier` | 5197 |
-| `integrated/procedural-forest` | WickedEngine MIT 程序化四层阔叶混交林 + 全气象（W1–W7）：12 树种 8×8 64 射线 AO & `16³` 树冠体素 + 深度壳层光线步进 Impostor + 13 层 GPU 地被实时生态重算 | `npm --prefix examples run demo:procedural-forest` | 5189 |
-| `integrated/vegetation-forest` | 原版 Poly Haven 双通道 AAA 松林：4,008 整株树 + 46 树种 Impostor + 15 万+ GPU 草海/Bend SSS + M1 风/次表面 + M4 静动分离 VSM | `npm --prefix examples run demo:vegetation-forest` | 5188 |
+| `integrated/procedural-frontier` | 方案 A+B 混合 AAA 摄影测量前哨站与高山针叶林：Poly Haven CC0 扫描素材经 Blender 5.2 实拍松枝卡牌烘焙与实例化装配 + OEGPACK V5 / BC7 / WebP 压缩发布，含实时 W7 气象响应植被、1024² GPU 草海与 3D 蕨类/灌木、砖石研究站、钢构雷达塔、龙门行车与全气象 | `npm --prefix examples run prepare:procedural-frontier` → `demo:procedural-frontier` | 5197 |
 | `integrated/bistro-texture-compression` | Bistro Exterior + authored materials + BC texture product；默认 Cooked，`?mode=raw` 走浏览器 Raw cook | `yarn demo:bistro` | 5174 |
 | `integrated/dungeon-warkarma-texture-compression` | Dungeon Warkarma 离线 cook 几何与 BC 贴图；控件与渲染默认值与 Bistro 示例一致 | `yarn demo:dungeon` | 5176 |
 | `modules/hello-cube` | 普通 Mesh / Geometry + `renderer.prepare(scene)`；用户不操作 cooker / GPU publication | `yarn demo:hello-cube` | 5177 |
@@ -43,7 +41,6 @@ Bistro 与 Dungeon 默认使用低率 SSSR 和 `Fast` XeGTAO。可在「光照�
 | `modules/weather` | 离线程序化山谷、物理天空、云影与空间雾的五组预设 | `npm run demo:weather` | 5187 |
 | `modules/transparency` | 独立 K=4 OIT 材质展厅与手动层叠压力预设 | `npm run demo:transparency` | 5188 |
 | `modules/sea-island` | 程序化海岛空示例：物理天空、三层体积云、高度雾、VSM；岛体、竹林、水面、月夜按阶段接入 | `npm run demo:sea-island` | 5192 |
-| `modules/foliage-lab` | 全链路植被能力实验室：复用 18 种植被原型 + 2 层 GPU 草海，四层写实生态谷、18 物种左 3D/右八面体同框廊、1.2 km LOD/树影跑道、青蓝切换边界热力与 1万–10万株压测 | `npm run demo:foliage-lab` | 5193 |
 
 每个示例目录里的 `example.json` 只描述该示例本身（`id`/`title`/`description`/`tags`），不再有数字分类或全局排序字段。
 
@@ -75,8 +72,7 @@ yarn dev                 # 5173，一个 dev server 提供全部示例
 yarn cook:zorah          # 完整公开 Zorah，Native source receipt 校验、发布及独立验证
 yarn demo:zorah          # 5186，完整 Zorah 虚拟几何与自由漫游
 yarn demo:sponza         # 5184，离线 Sponza 综合效果
-yarn demo:procedural-forest # 5189，WickedEngine 程序化四层阔叶混交林 + 全气象（W1–W7 + 64 射线 AO Impostor）
-yarn demo:vegetation-forest # 5188，原版 Poly Haven 双通道 AAA 写实松林（M1–M4 全链路）
+yarn demo:procedural-frontier # 5197，方案 A+B 混合 AAA 摄影测量前哨站与针叶林（全气象）
 yarn demo:bistro         # 5174，只启动 Bistro 示例
 yarn demo:dungeon        # 5176，只启动 Dungeon 示例
 yarn demo:hello-cube     # 5177，只启动 Hello Cube 模块
@@ -88,8 +84,7 @@ yarn demo:hello-hdr-gltf # 5178，只启动 HDR + glTF 模块
 ```text
 http://localhost:5173/integrated/bistro-texture-compression/index.html
 http://localhost:5173/integrated/dungeon-warkarma-texture-compression/index.html
-http://localhost:5173/integrated/procedural-forest/index.html
-http://localhost:5173/integrated/vegetation-forest/index.html
+http://localhost:5173/integrated/procedural-frontier/index.html
 http://localhost:5173/modules/hello-cube/index.html
 http://localhost:5173/modules/sky-atmosphere/index.html
 ```

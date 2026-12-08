@@ -1,6 +1,0 @@
-{
-  "id": "procedural-forest",
-  "title": "Procedural Forest · WickedEngine 程序化林间步道与草甸森林",
-  "description": "忠实移植 WickedEngine wiTerrain（MIT）程序化地形、样条压路排斥、4 区域生态、各向异性树丛聚落与 pow8 草海算法，结合 CC0 写实树岩、10 树种整树 Impostor、通道 B 曲叶高草与 3D 地被、Takram 积云与 M4 静动分离 VSM。",
-  "tags": ["integrated", "forest", "procedural", "wickedengine", "vegetation", "foliage", "impostor", "ground-cover", "vsm", "clouds"]
-}

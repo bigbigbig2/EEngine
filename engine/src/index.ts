@@ -13,10 +13,6 @@ export {
   type ProceduralStandardMaterialOptions
 } from "./procedural/ProceduralMaterialBaker.js";
 export {
-  synthesizeConiferBoughAtlas,
-  type SynthesizedFoliageAtlas
-} from "./procedural/ProceduralFoliageAtlas.js";
-export {
   buildProceduralConiferTree,
   buildProceduralTerrainField,
   composeInstanceMatrix4,
@@ -266,6 +262,13 @@ export { TextureFlags } from "./texture/TextureFlags.js";
 export { SpotLight } from "./light/SpotLight.js";
 export { StandardMaterial, type TransparencyOrder } from "./material/StandardMaterial.js";
 export { AppearanceMaterialDefinition } from "./material/AppearanceMaterialDefinition.js";
+export {
+  applyTerrainAppearanceMaterial,
+  buildTerrainAppearanceGraph,
+  type TerrainAppearanceGraphOptions,
+  type TerrainCliffLayer,
+  type TerrainDetailLayer
+} from "./material/TerrainAppearanceGraph.js";
 export { AppearanceGraphBuilder, snapshotAppearanceTexture } from "./material/AppearanceGraph.js";
 export type {
   AppearanceGraph,

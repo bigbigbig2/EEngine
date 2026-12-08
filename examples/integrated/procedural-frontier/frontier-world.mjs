@@ -17,7 +17,7 @@ import {
   saturate,
   smoothstep,
   weightNorm4
-} from "../procedural-forest/wicked-terrain-port.mjs";
+} from "../../shared/terrain-noise.mjs";
 
 export const WORLD_SIZE = 220;
 export const WORLD_ORIGIN = -WORLD_SIZE * 0.5;

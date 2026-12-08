@@ -3,6 +3,7 @@ import type { VsmFilterMode } from "../../gpu/GpuVsmFilterAbi.js";
 import { NATIVE_TEMPORAL_SEED_FORMAT } from "../../gpu/FinalPixelAbi.js";
 import { beginNativeComputePass, beginNativeRenderPass } from "../../devtools/NativeScopes.js";
 import { PHYSICAL_ATMOSPHERE_UNIFORM_BYTES } from "../environment/PhysicalEnvironmentState.js";
+import { foliageWeatherLayoutEntry, FOLIAGE_WEATHER_UNIFORM_BINDING } from "../../shaders/foliage/foliage_weather.js";
 import {
   IMPOSTOR_PREPARE_INDIRECT_WGSL,
   IMPOSTOR_VIEW_EXPOSURE_OFFSET,
@@ -64,6 +65,7 @@ export interface ImpostorRenderInputs {
   readonly hasLights: boolean;
   readonly physicalSun: boolean;
   readonly vsmFilter: VsmFilterMode | null;
+  readonly surfaceWeather?: boolean;
   readonly visibilityTarget: GPUTexture;
   readonly depthTarget: GPUTexture;
   readonly colorTarget: GPUTexture;
@@ -182,11 +184,15 @@ export class OctahedralImpostorPass {
     this.ensureVisibilityResources();
     const useVsm = inputs.vsmFilter !== null && inputs.physicalSun;
     const temporal = inputs.temporal !== undefined;
+    const surfaceWeather =
+      inputs.surfaceWeather === true &&
+      inputs.lightingEntries.some((e) => e.binding === FOLIAGE_WEATHER_UNIFORM_BINDING);
     const variant = this.getOrCreateShadeVariant(
       useVsm ? inputs.vsmFilter : null,
       temporal,
       inputs.physicalSun,
-      inputs.hasLights
+      inputs.hasLights,
+      surfaceWeather
     );
 
     // Pack 432-byte ImpostorViewUniform (6 mat4x4f + 3 vec4f).
@@ -610,9 +616,10 @@ export class OctahedralImpostorPass {
     vsmFilter: VsmFilterMode | null,
     temporal: boolean,
     physicalSun: boolean,
-    hasLights: boolean
+    hasLights: boolean,
+    surfaceWeather: boolean
   ): ShadePipelineVariant {
-    const key = `${vsmFilter ?? "none"}/${temporal ? 1 : 0}/${physicalSun ? 1 : 0}/${hasLights ? 1 : 0}`;
+    const key = `${vsmFilter ?? "none"}/${temporal ? 1 : 0}/${physicalSun ? 1 : 0}/${hasLights ? 1 : 0}/${surfaceWeather ? 1 : 0}`;
     const existing = this.shadeVariants.get(key);
     if (existing) return existing;
 
@@ -654,6 +661,9 @@ export class OctahedralImpostorPass {
         { binding: 20, visibility: C, sampler: { type: "filtering" } }
       );
     }
+    if (surfaceWeather) {
+      g1Entries.push(foliageWeatherLayoutEntry(C));
+    }
     const requiredLightingBindings = new Set(g1Entries.map((e) => e.binding));
     const group1Layout = this.device.createBindGroupLayout({
       label: `OctahedralImpostorPass/shadeG1-${key}`,
@@ -684,7 +694,7 @@ export class OctahedralImpostorPass {
       label: `OctahedralImpostorPass/shadeLayout-${key}`,
       bindGroupLayouts: [group0Layout, group1Layout, group2Layout]
     });
-    const code = octahedralImpostorShadeWgsl({ vsmFilter, temporal, physicalSun, hasLights });
+    const code = octahedralImpostorShadeWgsl({ vsmFilter, temporal, physicalSun, hasLights, surfaceWeather });
     const mod = this.device.createShaderModule({
       label: `OctahedralImpostorPass/shadeShader-${key}`,
       code

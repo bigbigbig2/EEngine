@@ -37,6 +37,7 @@ import { nativeLightingCoreWgsl } from "../native/native_local_lighting.js";
 import { PRIMARY_SURFACE_MOTION_WGSL } from "../primary_surface_motion.js";
 import { vsmSamplingWgsl } from "../vsm/vsm_sampling.js";
 import { LINEAR_REC709_TO_REC2020_WGSL } from "../working_color.js";
+import { foliageWeatherWgsl } from "./foliage_weather.js";
 import { foliageWindConsumerWgsl } from "./foliage_wind.js";
 
 export const GROUND_COVER_INSTANCE_BYTES = 24;
@@ -935,6 +936,7 @@ export function groundCoverShadeWgsl(options: {
   readonly hasLights: boolean;
   readonly windEnabled: boolean;
   readonly bendSss: boolean;
+  readonly surfaceWeather?: boolean;
 }): string {
   const useVsm = options.vsmFilter !== null;
   const useTemporal = options.temporal;
@@ -942,6 +944,7 @@ export function groundCoverShadeWgsl(options: {
   const useLights = options.hasLights;
   const useWind = options.windEnabled;
   const useBend = options.bendSss;
+  const useWeather = options.surfaceWeather === true;
 
   const lightingCore = useLights
     ? `const PI: f32 = 3.1415926535897932384626433832795;
@@ -962,6 +965,7 @@ ${LINEAR_REC709_TO_REC2020_WGSL}
 ${useTemporal ? `${PRIMARY_SURFACE_MOTION_WGSL}\n${TEMPORAL_SEED_CODEC_WGSL}` : ""}
 ${useVsm ? `${FINAL_PIXEL_LIGHTING_DIRECTORY_WGSL}\n${vsmSamplingWgsl(true, options.vsmFilter!)}` : ""}
 ${useSun ? atmosphereRuntimeWgsl() : ""}
+${useWeather ? foliageWeatherWgsl() : ""}
 ${useWind ? foliageWindConsumerWgsl(3, 0, 1, 2) : ""}
 
 // Group 0: View + Compact 24B Instances + Layer Table + Visibility + Surface Albedo (2 storage buffers)
@@ -1134,7 +1138,7 @@ fn cs_ground_cover_shade(@builtin(global_invocation_id) id: vec3u) {
   let root_mix = smoothstep(0.0, 0.38, t);
   albedo = mix(mix(albedo, ground_col, root_col_blend), albedo, root_mix);
 
-  let ao = mix(layer.tip_color_root_ao.w, 1.0, pow(t, 1.35));
+  var ao = mix(layer.tip_color_root_ao.w, 1.0, pow(t, 1.35));
   // Botanical leaf cuticle optics: waxy glossy upper face vs paler matte underside
   let gc_hue = mix(vec3f(0.84, 1.00, 0.80), vec3f(1.16, 1.03, 0.72), fract(ev_curr.seed * 7.13));
   albedo *= gc_hue;
@@ -1145,17 +1149,39 @@ fn cs_ground_cover_shade(@builtin(global_invocation_id) id: vec3u) {
   let base_r_gc = clamp(layer.base_color_roughness.w, 0.14, 1.0);
   // Distance-aware Specular AA prevents sub-pixel mid/far meadow blades from firing single-pixel specular fireflies
   let spec_aa_r = mix(base_r_gc, max(base_r_gc, 0.78), smoothstep(3.0, 18.0, dist_cam));
-  let roughness = select(mix(spec_aa_r, 0.88, 0.55), spec_aa_r, is_front);
-  let spec_f0 = select(vec3f(0.012), vec3f(0.036), is_front);
+  var roughness = select(mix(spec_aa_r, 0.88, 0.55), spec_aa_r, is_front);
+  var spec_f0 = select(vec3f(0.012), vec3f(0.036), is_front);
 
   let bend_shadow = ${useBend ? "textureLoad(bend_sss_tex, pixel_i, 0).r" : "1.0"};
 
-  let no_v = saturate(dot(world_normal, view_dir));
-  let dfg = sample_environment_dfg(environment_dfg, environment_sampler, no_v, roughness);
-
   // Blades thin naturally toward tips -> stronger backlit Filament SSS glow near upper blade
   let tip_thin = mix(0.35, 1.0, t);
-  let trans_weight = saturate(layer.subsurface_color_weight.w * tip_thin);
+  var trans_weight = saturate(layer.subsurface_color_weight.w * tip_thin);
+  ${
+    useWeather
+      ? `{
+    let weather_m = ${useSun ? "max(native_physical_sun.world_to_unit * 1000.0, 1.0e-4)" : "1.0"};
+    let fw = foliage_apply_ground_cover_weather(
+      albedo,
+      roughness,
+      spec_f0,
+      ao,
+      trans_weight,
+      p_world * weather_m,
+      world_normal,
+      t
+    );
+    albedo = fw.albedo;
+    roughness = fw.roughness;
+    spec_f0 = fw.spec_f0;
+    ao = fw.ao;
+    trans_weight = fw.trans_weight;
+  }`
+      : ""
+  }
+
+  let no_v = saturate(dot(world_normal, view_dir));
+  let dfg = sample_environment_dfg(environment_dfg, environment_sampler, no_v, roughness);
 
   var mat: StandardMaterial;
   mat.diffuse = albedo;
@@ -1418,12 +1444,14 @@ export function groundCoverMeshShadeWgsl(options: {
   readonly hasLights: boolean;
   readonly windEnabled: boolean;
   readonly bendSss: boolean;
+  readonly surfaceWeather?: boolean;
 }): string {
   const useVsm = options.vsmFilter !== null;
   const useSun = options.physicalSun;
   const useLights = options.hasLights;
   const useWind = options.windEnabled;
   const useBend = options.bendSss;
+  const useWeather = options.surfaceWeather === true;
 
   const lightingCore = useLights
     ? `const PI: f32 = 3.1415926535897932384626433832795;
@@ -1444,6 +1472,7 @@ ${ENVIRONMENT_BRDF_WGSL}
 ${LINEAR_REC709_TO_REC2020_WGSL}
 ${useVsm ? `${FINAL_PIXEL_LIGHTING_DIRECTORY_WGSL}\n${vsmSamplingWgsl(true, options.vsmFilter!)}` : ""}
 ${useSun ? atmosphereRuntimeWgsl() : ""}
+${useWeather ? foliageWeatherWgsl() : ""}
 ${useWind ? foliageWindConsumerWgsl(3, 0, 1, 2) : ""}
 
 // Group 0: View + Mesh Instances + Layer Table + Surface Albedo + Bend SSS
@@ -1610,20 +1639,42 @@ fn fs_ground_cover_mesh_shade(
   let root_col_blend = layer.sss_and_root.w * (1.0 - smoothstep(0.0, 0.30, y_norm));
   albedo = mix(albedo, ground_col, root_col_blend);
 
-  let ao = mix(layer.tip_color_root_ao.w, 1.0, smoothstep(0.0, 0.50, y_norm));
+  var ao = mix(layer.tip_color_root_ao.w, 1.0, smoothstep(0.0, 0.50, y_norm));
   let base_r = clamp(layer.base_color_roughness.w, 0.14, 1.0);
   let eff_base_r = select(mix(base_r, 0.84, 0.55), base_r, is_front);
-  let roughness = sqrt(clamp(eff_base_r * eff_base_r + min(spec_aa_var * 0.5, 0.34), 0.0196, 1.0));
-  let spec_f0 = select(vec3f(0.012), vec3f(0.036), is_front);
+  var roughness = sqrt(clamp(eff_base_r * eff_base_r + min(spec_aa_var * 0.5, 0.34), 0.0196, 1.0));
+  var spec_f0 = select(vec3f(0.012), vec3f(0.036), is_front);
 
   let pixel_i = vec2i(in.clip_pos.xy);
   let pixel_u = vec2u(in.clip_pos.xy);
   let bend_shadow = ${useBend ? "textureLoad(bend_sss_tex, pixel_i, 0).r" : "1.0"};
 
+  var trans_weight = saturate(layer.subsurface_color_weight.w * mix(0.45, 1.0, y_norm));
+  ${
+    useWeather
+      ? `{
+    let weather_m = ${useSun ? "max(native_physical_sun.world_to_unit * 1000.0, 1.0e-4)" : "1.0"};
+    let fw = foliage_apply_ground_cover_weather(
+      albedo,
+      roughness,
+      spec_f0,
+      ao,
+      trans_weight,
+      p_world * weather_m,
+      world_normal,
+      y_norm
+    );
+    albedo = fw.albedo;
+    roughness = fw.roughness;
+    spec_f0 = fw.spec_f0;
+    ao = fw.ao;
+    trans_weight = fw.trans_weight;
+  }`
+      : ""
+  }
+
   let no_v = saturate(dot(world_normal, view_dir));
   let dfg = sample_environment_dfg(environment_dfg, environment_sampler, no_v, roughness);
-
-  let trans_weight = saturate(layer.subsurface_color_weight.w * mix(0.45, 1.0, y_norm));
 
   var mat: StandardMaterial;
   mat.diffuse = albedo;

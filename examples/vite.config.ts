@@ -7,13 +7,10 @@ import { imageKernelsPlugin } from "./shared/image-kernels-plugin";
 import { helloImageAssetsPlugin } from "./shared/hello-image-assets-plugin";
 import { sponzaAssets } from "./integrated/sponza/assets-plugin";
 import { zorahAssets } from "./integrated/zorah-virtual-geometry/assets-plugin";
-import { vegetationForestAssets } from "./integrated/vegetation-forest/assets-plugin";
-import { proceduralForestAssets } from "./integrated/procedural-forest/assets-plugin";
 import { proceduralFrontierAssets } from "./integrated/procedural-frontier/assets-plugin";
 import { emeraldSquareAssets } from "./integrated/emerald-square/assets-plugin";
 import { simreadyWarehouseAssets } from "./integrated/simready-warehouse/assets-plugin";
 import { livingRoomAssets } from "./modules/xegtao-living-room/assets-plugin";
-import { foliageLabAssets } from "./modules/foliage-lab/assets-plugin";
 import { readdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -47,7 +44,7 @@ function collectExamplePages(directory: string): Record<string, string> {
 export default defineConfig({
   root: examplesRoot,
   worker: { format: "es", plugins: () => [imageWorkerAssets()] },
-  plugins: [localCookedAssets(examplesRoot, ["weather", "virtual-texture", "virtual-texture-terrain"]), skyAtmosphereAssets(examplesRoot), foliageLabAssets(examplesRoot), zorahAssets(), vegetationForestAssets(examplesRoot), proceduralForestAssets(examplesRoot), proceduralFrontierAssets(examplesRoot), emeraldSquareAssets(examplesRoot), simreadyWarehouseAssets(examplesRoot), sponzaAssets(examplesRoot), imageWorkerAssets(), imageKernelsPlugin(examplesRoot), helloImageAssetsPlugin(examplesRoot), livingRoomAssets(examplesRoot), bistroLocalModel(examplesRoot), dungeonLocalModel(examplesRoot)],
+  plugins: [localCookedAssets(examplesRoot, ["weather", "virtual-texture", "virtual-texture-terrain"]), skyAtmosphereAssets(examplesRoot), zorahAssets(), proceduralFrontierAssets(examplesRoot), emeraldSquareAssets(examplesRoot), simreadyWarehouseAssets(examplesRoot), sponzaAssets(examplesRoot), imageWorkerAssets(), imageKernelsPlugin(examplesRoot), helloImageAssetsPlugin(examplesRoot), livingRoomAssets(examplesRoot), bistroLocalModel(examplesRoot), dungeonLocalModel(examplesRoot)],
   server: {
     port: 5173,
     // EENGINE_DEV_HTTPS=1 or `npm run dev:h2`: TLS + HTTP/2 (see lib/dev-https.mjs).

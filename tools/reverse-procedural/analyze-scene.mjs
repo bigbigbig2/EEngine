@@ -278,7 +278,7 @@ function analyzeMeshGeometry(gltf, buffers, meshIndex) {
 
   if (looksNaturalTree) {
     classification = "natural-procedural-candidate";
-    recommendedPrimitives = ["buildProceduralConiferTree", "synthesizeConiferBoughAtlas", "OctahedralImpostor"];
+    recommendedPrimitives = ["buildProceduralConiferTree", "BotanicalBoughAtlas", "OctahedralImpostor"];
     estimatedBuilderBytes = 420;
   } else if (looksNaturalRock) {
     classification = "natural-procedural-candidate";

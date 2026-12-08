@@ -4,7 +4,6 @@ import {
   bakeProceduralMaterialSetCpu,
   createStandardMaterialFromProceduralSet
 } from "../../.test-dist/procedural/ProceduralMaterialBaker.js";
-import { synthesizeConiferBoughAtlas } from "../../.test-dist/procedural/ProceduralFoliageAtlas.js";
 import {
   buildProceduralConiferTree,
   buildProceduralTerrainField,
@@ -128,7 +127,7 @@ test("hard-surface CAD and rock primitives produce valid outward CCW meshes and 
   }
 });
 
-test("biomechanical conifer tree encodes valid RGBA wind weights and botanical atlas has non-empty alpha coverage", () => {
+test("biomechanical conifer tree encodes valid RGBA wind weights", () => {
   const tree = buildProceduralConiferTree({ height: 14, whorlCount: 10, seed: 8100 });
   const trunkSnap = tree.trunk.snapshot();
   const folSnap = tree.foliage.snapshot();
@@ -147,18 +146,6 @@ test("biomechanical conifer tree encodes valid RGBA wind weights and botanical a
       assert.ok(col[i] >= 0 && col[i] <= 1.0001, `${label} RGBA wind weight out of [0,1]: ${col[i]}`);
     }
   }
-
-  const atlas = synthesizeConiferBoughAtlas(128, 7331);
-  assert.equal(atlas.albedo.image.color_space, 1);
-  assert.equal(atlas.normal.image.color_space, 0);
-  assert.equal(atlas.orm.image.color_space, 0);
-
-  let opaquePixels = 0;
-  for (let i = 3; i < atlas.albedoBytes.length; i += 4) {
-    if (atlas.albedoBytes[i] > 128) opaquePixels++;
-  }
-  const coverage = opaquePixels / (128 * 128);
-  assert.ok(coverage > 0.25 && coverage < 0.92, `unexpected conifer atlas alpha coverage: ${coverage.toFixed(3)}`);
 });
 
 test("CPU reference procedural PBR baker and terrain biome generator are deterministic with pad/road clearance", () => {

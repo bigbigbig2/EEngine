@@ -2290,7 +2290,14 @@ function compileSceneGraph(
         };
         const lightingEntries = request.hasLit
           ? nativeLightingEntries(frame, resources, { includeAo: false })
-          : owners.surface.absentEnvironmentEntries;
+          : [...owners.surface.absentEnvironmentEntries];
+        const hasSurfaceWeather = surfaceWeatherUniform !== undefined;
+        if (surfaceWeatherUniform !== undefined) {
+          lightingEntries.push({
+            binding: 23,
+            resource: { buffer: resources.get(surfaceWeatherUniform) as GPUBuffer }
+          });
+        }
         const physicalSun = frame.environment !== null;
         const vsmFilter =
           physicalSun && vsmSamplingConstants !== null && vsmAtlasDepth !== null ? "point" : null;
@@ -2304,6 +2311,7 @@ function compileSceneGraph(
           hasLights: request.hasLit,
           physicalSun,
           vsmFilter,
+          surfaceWeather: hasSurfaceWeather,
           wind: frame.view.globalWind.bindings,
           bendSssTexture: gcBendId !== undefined ? texture(gcBendId) : undefined,
           temporal: {
@@ -2347,7 +2355,8 @@ function compileSceneGraph(
       vsmContentVersion,
       lightingRanges,
       physicalEnvironmentSun,
-      atmosphereEnvironment
+      atmosphereEnvironment,
+      surfaceWeatherUniform
     ]) {
       if (id !== undefined && id !== null) {
         gcShadeNode.read(id);
@@ -2378,7 +2387,14 @@ function compileSceneGraph(
           const prevCam = frame.temporalSeed.previousCamera;
           const lightingEntries = request.hasLit
             ? nativeLightingEntries(frame, resources, { includeAo: false })
-            : owners.surface.absentEnvironmentEntries;
+            : [...owners.surface.absentEnvironmentEntries];
+          const hasSurfaceWeather = surfaceWeatherUniform !== undefined;
+          if (surfaceWeatherUniform !== undefined) {
+            lightingEntries.push({
+              binding: 23,
+              resource: { buffer: resources.get(surfaceWeatherUniform) as GPUBuffer }
+            });
+          }
           const physicalSun = frame.environment !== null;
           const vsmFilter =
             physicalSun && vsmSamplingConstants !== null && vsmAtlasDepth !== null ? "stable-pcf" : null;
@@ -2405,6 +2421,7 @@ function compileSceneGraph(
             hasLights: request.hasLit,
             physicalSun,
             vsmFilter,
+            surfaceWeather: hasSurfaceWeather,
             visibilityTarget: texture(impostorVis),
             depthTarget: texture(sceneDepth),
             colorTarget: texture(nativeHdr),
@@ -2444,7 +2461,8 @@ function compileSceneGraph(
       vsmContentVersion,
       lightingRanges,
       physicalEnvironmentSun,
-      atmosphereEnvironment
+      atmosphereEnvironment,
+      surfaceWeatherUniform
     ]) {
       if (id !== undefined && id !== null) {
         impostorRender.read(id);

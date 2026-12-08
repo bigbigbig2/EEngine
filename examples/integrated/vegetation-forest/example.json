@@ -1,6 +1,0 @@
-{
-  "id": "vegetation-forest",
-  "title": "Vegetation Forest · 双通道写实松林",
-  "description": "原版 Poly Haven Pine Forest 双通道 AAA 实时植被示例：整株宏观树 + 46 树种实机烘焙 Octahedral Impostor + 15 万+ GPU 程序化草海 & Bend SSS 接触阴影 + M1 全局风场/Filament 次表面 + M4 VSM 静动分离。",
-  "tags": ["integrated", "forest", "vegetation", "foliage", "impostor", "ground-cover", "vsm", "wind", "bend-sss"]
-}

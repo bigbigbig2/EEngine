@@ -38,6 +38,7 @@ import {
   CANOPY_VOLUME_GRID_DIM,
   FOLIAGE_OPTICS_COMMON_WGSL
 } from "./foliage_optics.js";
+import { foliageWeatherWgsl } from "./foliage_weather.js";
 
 export const IMPOSTOR_META_STRIDE = 64;
 export const IMPOSTOR_VIEW_UNIFORM_BYTES = 432;
@@ -1227,11 +1228,13 @@ export function octahedralImpostorShadeWgsl(options: {
   readonly temporal: boolean;
   readonly physicalSun: boolean;
   readonly hasLights: boolean;
+  readonly surfaceWeather?: boolean;
 }): string {
   const useVsm = options.vsmFilter !== null;
   const useTemporal = options.temporal;
   const useSun = options.physicalSun;
   const useLights = options.hasLights;
+  const useWeather = options.surfaceWeather === true;
   const lightingCore = useLights
     ? `const PI: f32 = 3.1415926535897932384626433832795;
 const RECIPROCAL_PI: f32 = 0.318309886183790671537767526745028724;
@@ -1255,6 +1258,7 @@ ${LINEAR_REC709_TO_REC2020_WGSL}
 ${useTemporal ? `${PRIMARY_SURFACE_MOTION_WGSL}\n${TEMPORAL_SEED_CODEC_WGSL}` : ""}
 ${useVsm ? `${FINAL_PIXEL_LIGHTING_DIRECTORY_WGSL}\n${vsmSamplingWgsl(true, options.vsmFilter!)}` : ""}
 ${useSun ? atmosphereRuntimeWgsl() : ""}
+${useWeather ? foliageWeatherWgsl() : ""}
 
 // Group 0: View + Instance/Atlas Metadata + Visibility & Depth Buffers (3 storage buffers)
 @group(0) @binding(0) var<uniform> imp_view: ImpostorViewUniform;
@@ -1487,7 +1491,7 @@ fn cs_impostor_shade(@builtin(global_invocation_id) id: vec3u) {
 
   let raw_roughness = clamp(orm.y, 0.08, 1.0);
   let metallic = saturate(orm.z);
-  let trans_weight = saturate(orm.w * imp_meta.subsurface_color.w);
+  var trans_weight = saturate(orm.w * imp_meta.subsurface_color.w);
   let is_foliage = trans_weight > 0.01;
 
   // Normalized 3D position inside prototype bounding sphere [-1, 1]^3.
@@ -1525,7 +1529,7 @@ fn cs_impostor_shade(@builtin(global_invocation_id) id: vec3u) {
   // preserves subtle sunlit cuticle micro-glint while preventing mirror plastic glare.
   let spread_var = (1.0 - normal_spread) * 0.52 + 0.18;
   let canopy_roughness = sqrt(clamp(raw_roughness * raw_roughness + spread_var, 0.42, 0.86));
-  let roughness = select(raw_roughness, canopy_roughness, is_foliage);
+  var roughness = select(raw_roughness, canopy_roughness, is_foliage);
 
   // Regional grove + per-tree + per-clump botanical color variation (bit-exact with NativeSurface).
   var tree_tint = vec3f(1.0);
@@ -1543,10 +1547,34 @@ fn cs_impostor_shade(@builtin(global_invocation_id) id: vec3u) {
   let crown_sky = mix(0.32, 1.0, sky_vis);
   let trunk_ao = mix(0.60, 1.0, canopy_ao);
   let ground_contact = mix(0.45, 1.0, smoothstep(-0.98, -0.32, rel_obj_n.y));
-  let ao = saturate(select(orm.x * trunk_ao, crown_ao * crown_sky, is_foliage) * ground_contact);
-  let diffuse_color = albedo * (1.0 - metallic);
+  var ao = saturate(select(orm.x * trunk_ao, crown_ao * crown_sky, is_foliage) * ground_contact);
   let dielectric_f0 = select(0.04, 0.024, is_foliage);
-  let spec_f0 = mix(vec3f(dielectric_f0), albedo, metallic);
+  var spec_f0 = mix(vec3f(dielectric_f0), albedo, metallic);
+  ${
+    useWeather
+      ? `{
+    let weather_m = max(imp_view.options.x * 1000.0, 1.0e-4);
+    let fw = foliage_apply_impostor_weather(
+      albedo,
+      roughness,
+      spec_f0,
+      ao,
+      trans_weight,
+      p_world * weather_m,
+      shade_normal,
+      sky_vis,
+      rel_obj_n.y,
+      is_foliage
+    );
+    albedo = fw.albedo;
+    roughness = fw.roughness;
+    spec_f0 = fw.spec_f0;
+    ao = fw.ao;
+    trans_weight = fw.trans_weight;
+  }`
+      : ""
+  }
+  let diffuse_color = albedo * (1.0 - metallic);
 
   let no_v = select(saturate(shade_ndv), max(shade_ndv, 0.14), is_foliage);
   let dfg = sample_environment_dfg(environment_dfg, environment_sampler, no_v, roughness);

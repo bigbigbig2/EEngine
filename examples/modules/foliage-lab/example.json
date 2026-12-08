@@ -1,6 +1,0 @@
-{
-  "id": "foliage-lab",
-  "title": "Foliage Lab · 全链路植被能力实验室",
-  "description": "面向 EEngine 植被系统的独立研发与展示试验场：覆盖 18 种植被全谱系 + 2 层 GPU 草海、四层写实生态谷、物种 3D vs 八面体同框陈列廊、1.2 km LOD/树影切换跑道、青蓝切换边界可视化、现状 vs AAA 生态一键对比及 1万–10万株压测。",
-  "tags": ["module", "foliage", "impostor", "ground-cover", "vsm", "wind", "lod", "diagnostics", "webgpu"]
-}

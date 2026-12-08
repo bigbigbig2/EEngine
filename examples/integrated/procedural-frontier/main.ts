@@ -19,9 +19,7 @@
  */
 
 import {
-  AppearanceGraphBuilder,
-  AppearanceMaterialDefinition,
-  type AppearanceRef,
+  applyTerrainAppearanceMaterial,
   type CookedModelImpostorBinding,
   type CoverageMipLevel,
   FirstPersonControls,
@@ -40,8 +38,7 @@ import {
   type StandardMaterial,
   WEATHER_AUTO_EXPOSURE_SETTINGS,
   type WeatherPhysicalOverrides,
-  type WeatherPresetId,
-  snapshotAppearanceTexture
+  type WeatherPresetId
 } from "../../../engine/src/index.ts";
 import { loadAssetRelease } from "../../../engine/src/loaders/loadAssetRelease.ts";
 import { globalIlluminationSettings } from "../../../engine/src/render/gi/GlobalIlluminationSettings.ts";
@@ -103,6 +100,7 @@ interface FrontierOfflineMeta {
     readonly detailMeadow?: number;
     readonly detailForest?: number;
     readonly detailTrail?: number;
+    readonly detailCliff?: number;
   };
   readonly impostorByModel: Readonly<Record<string, CookedModelImpostorBinding>>;
   readonly terrainDetailMeans?: {
@@ -1429,17 +1427,17 @@ function setViewpoint(id: ViewpointId): void {
 }
 
 /**
- * Compiles 4K/2K SVT macro terrain + 3x 2K BC7/BC5 scanned Poly Haven Detail PBR layers
- * (`aerial_grass_rock`, `forest_ground_04`, `bicolour_gravel`) via Native `AppearanceGraph`
- * with height-modulated splat blending, energy-neutral high-pass albedo, UDN detail normals,
- * and crevice micro-AO.
+ * Wires the engine-native 4-layer AAA Terrain AppearanceGraph:
+ * Macro albedo + height-modulated Meadow/Forest/Trail splat + world-space macro anti-tiling
+ * + optional Layer 4 World-Space Bi-Planar Steep-Slope Basalt Cliff Rock.
  */
 function applyTerrainDetailSplatGraph(
   terrainMat: StandardMaterial,
   detailMeadow: StandardMaterial,
   detailForest: StandardMaterial,
   detailTrail: StandardMaterial,
-  means?: FrontierOfflineMeta["terrainDetailMeans"]
+  means?: FrontierOfflineMeta["terrainDetailMeans"],
+  detailCliff?: StandardMaterial
 ): boolean {
   const macroAlbTex = terrainMat.texture_albedo;
   const splatTex = terrainMat.texture_orm;
@@ -1453,102 +1451,27 @@ function applyTerrainDetailSplatGraph(
     return false;
   }
 
-  const g = new AppearanceGraphBuilder();
-  const uv0 = g.input("uv0", 2, "surface", undefined, "uv0");
-  const zero = g.constant(0);
-  const one = g.constant(1);
-  const ch = (ref: AppearanceRef, idx: number) => g.swizzle(ref, [idx]);
-  const rgb = (ref: AppearanceRef) => g.swizzle(ref, [0, 1, 2]);
-  const xy = (ref: AppearanceRef) => g.swizzle(ref, [0, 1]);
-  const add = (a: AppearanceRef, b: AppearanceRef) => g.operation("add", a, b);
-  const sub = (a: AppearanceRef, b: AppearanceRef) => g.operation("subtract", a, b);
-  const mul = (a: AppearanceRef, b: AppearanceRef) => g.operation("multiply", a, b);
-  const clamp01 = (a: AppearanceRef) => g.operation("clamp", a, zero, one);
-
-  const macroAlb = rgb(g.texture(snapshotAppearanceTexture(macroAlbTex, "srgb-rgb", [0, 0], [1, 1]), uv0));
-  const splat = g.texture(snapshotAppearanceTexture(splatTex, "linear-rgb", [0, 0], [1, 1]), uv0);
-
-  const dMAlb = rgb(g.texture(snapshotAppearanceTexture(mAlb, "srgb-rgb", [0, 0], [58, 58]), uv0));
-  const dFAlb = rgb(g.texture(snapshotAppearanceTexture(fAlb, "srgb-rgb", [0, 0], [52, 52]), uv0));
-  const dTAlb = rgb(g.texture(snapshotAppearanceTexture(tAlb, "srgb-rgb", [0, 0], [64, 64]), uv0));
-
-  const dMNorm = rgb(
-    g.texture(snapshotAppearanceTexture(mNorm, "linear-rgb", [0, 0], [58, 58], 0, undefined, [0.5, 0.5, 1, 1]), uv0)
-  );
-  const dFNorm = rgb(
-    g.texture(snapshotAppearanceTexture(fNorm, "linear-rgb", [0, 0], [52, 52], 0, undefined, [0.5, 0.5, 1, 1]), uv0)
-  );
-  const dTNorm = rgb(
-    g.texture(snapshotAppearanceTexture(tNorm, "linear-rgb", [0, 0], [64, 64], 0, undefined, [0.5, 0.5, 1, 1]), uv0)
-  );
-
-  const invVec = (m: readonly [number, number, number] | undefined) => {
-    const [r, gr, b] = m ?? [0.16, 0.14, 0.10];
-    return g.constant([1 / Math.max(0.02, r), 1 / Math.max(0.02, gr), 1 / Math.max(0.02, b)]);
-  };
-  const ratioMin = g.constant([0.46, 0.46, 0.46]);
-  const ratioMax = g.constant([1.58, 1.58, 1.58]);
-  const ratioM = g.operation("clamp", mul(dMAlb, invVec(means?.meadow)), ratioMin, ratioMax);
-  const ratioF = g.operation("clamp", mul(dFAlb, invVec(means?.forest)), ratioMin, ratioMax);
-  const ratioT = g.operation("clamp", mul(dTAlb, invVec(means?.trail)), ratioMin, ratioMax);
-
-  const heightFromG = (r: AppearanceRef) => clamp01(mul(sub(ch(r, 1), g.constant(0.46)), g.constant(1 / 1.12)));
-  const hM = heightFromG(ratioM);
-  const hF = heightFromG(ratioF);
-  const hT = heightFromG(ratioT);
-
-  const wT = clamp01(ch(splat, 0));
-  const wF = clamp01(ch(splat, 1));
-  const wM = clamp01(sub(sub(one, wT), wF));
-
-  const boost = (w: AppearanceRef, h: AppearanceRef) => mul(w, add(g.constant(0.38), mul(h, g.constant(1.24))));
-  const bM = boost(wM, hM);
-  const bF = boost(wF, hF);
-  const bT = boost(wT, hT);
-  const invSum = g.operation("divide", one, g.operation("max", add(add(bM, bF), bT), g.constant(1e-4)));
-  const hwM = mul(bM, invSum);
-  const hwF = mul(bF, invSum);
-  const hwT = mul(bT, invSum);
-
-  const splat3 = (vM: AppearanceRef, vF: AppearanceRef, vT: AppearanceRef) =>
-    add(add(mul(vM, g.combine(hwM, hwM, hwM)), mul(vF, g.combine(hwF, hwF, hwF))), mul(vT, g.combine(hwT, hwT, hwT)));
-  const splat2 = (vM: AppearanceRef, vF: AppearanceRef, vT: AppearanceRef) =>
-    add(add(mul(vM, g.combine(hwM, hwM)), mul(vF, g.combine(hwF, hwF))), mul(vT, g.combine(hwT, hwT)));
-
-  const detailRatio = splat3(ratioM, ratioF, ratioT);
-  const detailMod = g.operation("mix", g.constant([1, 1, 1]), detailRatio, g.constant([0.85, 0.85, 0.85]));
-  g.output("baseColor", mul(macroAlb, detailMod));
-  g.output("alpha", one);
-
-  const decodeXY = (n: AppearanceRef, strength: number) =>
-    sub(mul(xy(n), g.constant([2 * strength, 2 * strength])), g.constant([strength, strength]));
-  const detXY = splat2(decodeXY(dMNorm, 1.05), decodeXY(dFNorm, 1.18), decodeXY(dTNorm, 1.35));
-  g.output("normalTS", g.combine(detXY, one));
-
-  const hBlend = add(add(mul(hM, hwM), mul(hF, hwF)), mul(hT, hwT));
-  const macroRough = add(
-    add(mul(wM, g.constant(0.88)), mul(wF, g.constant(0.85))),
-    mul(wT, g.constant(0.92))
-  );
-  const roughDelta = mul(sub(g.constant(0.50), hBlend), g.constant(0.14));
-  g.output("roughness", g.operation("clamp", add(macroRough, roughDelta), g.constant(0.68), g.constant(0.98)));
-  g.output("occlusion", g.operation("clamp", add(g.constant(0.72), mul(hBlend, g.constant(0.32))), g.constant(0.66), one));
-
-  g.output("metallic", zero);
-  g.output("emissive", g.constant([0, 0, 0]));
-  g.output("translucencyColor", g.constant([0, 0, 0]));
-  g.output("translucencyWeight", zero);
-  g.output("subsurfacePower", g.constant(12));
-  g.output("subsurfaceThickness", g.constant(0.35));
-  g.output("ior", g.constant(1.5));
-  g.output("specularWeight", one);
-  g.output("specularColor", g.constant([1, 1, 1]));
-  g.output("coatWeight", zero);
-  g.output("coatRoughness", one);
-  g.output("coatNormalTS", g.constant([0, 0, 1]));
-
-  terrainMat.texture_normal = undefined;
-  terrainMat.appearance_definition = new AppearanceMaterialDefinition(g.build());
+  const cAlb = detailCliff?.texture_albedo;
+  const cNorm = detailCliff?.texture_normal;
+  applyTerrainAppearanceMaterial(terrainMat, {
+    macroAlbedo: macroAlbTex,
+    splat: splatTex,
+    meadow: { albedo: mAlb, normal: mNorm, tileRepeat: 58, meanLinearRgb: means?.meadow, normalStrength: 1.05, roughness: 0.86 },
+    forest: { albedo: fAlb, normal: fNorm, tileRepeat: 52, meanLinearRgb: means?.forest, normalStrength: 1.18, roughness: 0.84 },
+    trail: { albedo: tAlb, normal: tNorm, tileRepeat: 64, meanLinearRgb: means?.trail, normalStrength: 1.35, roughness: 0.90 },
+    cliff: cAlb && cNorm
+      ? {
+          albedo: cAlb,
+          normal: cNorm,
+          metersPerTile: 7.5,
+          normalStrength: 1.35,
+          roughness: 0.80,
+          slopeStart: 0.84,
+          slopeEnd: 0.56,
+          albedoTint: [0.76, 0.75, 0.72]
+        }
+      : undefined
+  });
   return true;
 }
 
@@ -2517,13 +2440,16 @@ async function boot(): Promise<void> {
     const detMeadowMat = terrainMatsByKey.get("terrain_detail_meadow");
     const detForestMat = terrainMatsByKey.get("terrain_detail_forest");
     const detTrailMat = terrainMatsByKey.get("terrain_detail_trail");
-    if (mainTerrainMat && detMeadowMat && detForestMat && detTrailMat) {
+    const detCliffMat = terrainMatsByKey.get("terrain_detail_cliff");
+    const needsCliff = tIdx?.detailCliff !== undefined;
+    if (mainTerrainMat && detMeadowMat && detForestMat && detTrailMat && (!needsCliff || detCliffMat)) {
       terrainSplatApplied = applyTerrainDetailSplatGraph(
         mainTerrainMat,
         detMeadowMat,
         detForestMat,
         detTrailMat,
-        meta.terrainDetailMeans
+        meta.terrainDetailMeans,
+        detCliffMat
       );
     }
   };
@@ -2543,11 +2469,13 @@ async function boot(): Promise<void> {
           else if (materialIndex === tIdx.detailMeadow) terrainKey = "terrain_detail_meadow";
           else if (materialIndex === tIdx.detailForest) terrainKey = "terrain_detail_forest";
           else if (materialIndex === tIdx.detailTrail) terrainKey = "terrain_detail_trail";
+          else if (materialIndex === tIdx.detailCliff) terrainKey = "terrain_detail_cliff";
         } else if (
           mat.name === "main_terrain" ||
           mat.name === "terrain_detail_meadow" ||
           mat.name === "terrain_detail_forest" ||
-          mat.name === "terrain_detail_trail"
+          mat.name === "terrain_detail_trail" ||
+          mat.name === "terrain_detail_cliff"
         ) {
           terrainKey = mat.name;
         }
