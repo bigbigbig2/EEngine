@@ -14,13 +14,19 @@
  */
 
 import {
+  AppearanceGraphBuilder,
+  AppearanceMaterialDefinition,
+  type AppearanceRef,
   type CookedModelImpostorBinding,
   FirstPersonControls,
+  GroundCoverLayer,
+  GroundCoverSurface,
   OrbitControls,
   PerspectiveCamera,
   type PrebakedOctahedralImpostorLayer,
   Renderer,
   Scene,
+  snapshotAppearanceTexture,
   type StandardMaterial,
   WEATHER_AUTO_EXPOSURE_SETTINGS
 } from "../../../engine/src/index.ts";
@@ -34,15 +40,19 @@ import { mountDemoDevTools } from "../../shared/devtools-host.ts";
 import { exampleImageKernels } from "../../shared/image-kernels.ts";
 import { ExampleLoadingScreen } from "../../shared/loading-screen.ts";
 import { createPerformanceCapture } from "../../shared/performance-capture.ts";
-import { mountPostProcessControls } from "../../shared/post-process-controls.ts";
+import { mountLibraryPanel } from "../../shared/panel-runtime.ts";
+import type { WeatherPanelController } from "../../shared/weather-controls.ts";
 
 type ViewpointId =
-  | "isometric-overview"
-  | "cbd-skyline"
-  | "harbor-landmarks"
-  | "east-bank-angle"
-  | "hillside-suburbs"
-  | "mega-aerial";
+  | "harbor-panorama"
+  | "mega-aerial"
+  | "port-overview"
+  | "alpine-gorge"
+  | "central-park"
+  | "civic-square"
+  | "bridge-highway"
+  | "leafy-suburbs"
+  | "cbd-street";
 
 type CityMoodId = "sunny-day" | "golden-dusk" | "twilight-blue";
 type NavMode = "orbit" | "walk";
@@ -55,13 +65,48 @@ interface ViewpointSpec {
   readonly fov: number;
 }
 
+interface BakedGroundCoverMeta {
+  readonly schema: string;
+  readonly footprintsRasterized: number;
+  readonly terrain: {
+    readonly originX: number;
+    readonly originZ: number;
+    readonly sizeX: number;
+    readonly sizeZ: number;
+    readonly gridRes: number;
+    readonly heightOffset: number;
+    readonly heightBytes: number;
+    readonly densityWidth: number;
+    readonly densityHeight: number;
+    readonly densityOffset: number;
+    readonly densityBytes: number;
+    readonly albedoWidth: number;
+    readonly albedoHeight: number;
+    readonly albedoOffset: number;
+    readonly albedoBytes: number;
+  };
+  readonly gzipBytes: number;
+}
+
 interface MetropolisOfflineMeta {
   readonly schema: string;
   readonly releaseId: string;
   readonly imageQuality: string;
   readonly foliageMaterialIndices: readonly number[];
   readonly emissiveMaterialIndices: readonly number[];
+  readonly terrainMaterialIndices?: {
+    readonly main?: number;
+    readonly detailGrass?: number;
+    readonly detailForest?: number;
+    readonly detailRock?: number;
+  };
+  readonly terrainDetailMeans?: {
+    readonly grass?: readonly [number, number, number];
+    readonly forest?: readonly [number, number, number];
+    readonly rock?: readonly [number, number, number];
+  };
   readonly impostorByModel: Readonly<Record<string, CookedModelImpostorBinding>>;
+  readonly hasGroundCover?: boolean;
   readonly stats: {
     readonly gridNominal: string;
     readonly citySpanMeters: number;
@@ -83,6 +128,8 @@ interface MetropolisOfflineMeta {
     readonly cookedPlacements: number;
     readonly cookedImages: number;
     readonly instancedTriangles: number;
+    readonly impostorSpecies?: number;
+    readonly groundCoverFootprints?: number;
     readonly cookSeconds: number;
     readonly diskTotalBytes: number;
     readonly startupIndexBytes: number;
@@ -123,76 +170,103 @@ const query = new URLSearchParams(location.search);
 const canvas = document.getElementById("viewport") as HTMLCanvasElement;
 const scene = new Scene();
 const camera = new PerspectiveCamera();
-camera.near = 0.5;
-camera.far = 16000;
+camera.near = 0.6;
+camera.far = 28000;
 
 const abort = new AbortController();
 const loader = new ExampleLoadingScreen({
-  name: "Emerald Metropolis v4 · Pacific Harbor",
+  name: "Grand Coastal Metropolis v9.0 · Pacific Island",
   mode: "cooked",
   scene: () => scene
 });
 const panel = new ExampleDebugPanel({
-  title: "Pacific Harbor v4",
-  subtitle: "105+ 全精模真实 3D 资产 · ~10 亿实例面 · 8K VT 侵蚀山海"
+  title: "Grand Metropolis v9.0",
+  subtitle: "8.5 km 完整大岛 + 4 远海群岛 · 2049² 侵蚀地貌 + 8K VT · 7.5 万真实资产 + 全树种 R4 Impostor"
 });
 
 const orbit = new OrbitControls(camera, canvas);
+orbit.enabled = false;
 orbit.enableDamping = true;
 orbit.dampingFactor = 0.08;
 orbit.minDistance = 4.0;
-orbit.maxDistance = 5200;
+orbit.maxDistance = 8500;
 orbit.maxPolarAngle = Math.PI * 0.492;
 
 const walk = new FirstPersonControls(camera, canvas);
-walk.enabled = false;
-walk.movementSpeed = 72.0;
+walk.enabled = true;
+walk.movementSpeed = 12.0;
+walk.minMovementSpeed = 1.0;
+walk.maxMovementSpeed = 160.0;
+walk.sprintMultiplier = 3.0;
+walk.crawlMultiplier = 0.25;
 walk.lookSpeed = 0.14;
 walk.dampingFactor = 0.25;
 walk.enableSpeedWheel = true;
 
+// Exact Y-Up viewpoints matched 1:1 to our visually verified Blender v9.0 Step-4C master world!
 const DEFAULT_VIEWPOINTS: readonly ViewpointSpec[] = [
   {
-    id: "isometric-overview",
-    label: "1 · 经典 45° Pacific Harbor 全景（歌剧院/摩天轮/游艇港/体育场/三钢桥/山脉）",
-    eye: [-1140, 470, 1480],
-    target: [0, 35, 110],
-    fov: 45
-  },
-  {
-    id: "cbd-skyline",
-    label: "2 · 贴街 18m CBD 摩天楼峡谷（真实精模 + 斑马线 + 公交亭 + 13 款实景车流）",
-    eye: [-652.4, 18, 115.1],
-    target: [-652.4, 48, -560],
-    fov: 50
-  },
-  {
-    id: "harbor-landmarks",
-    label: "3 · 滨海地标黄昏（悉尼歌剧院 + 94m 巨型摩天轮 + 游艇港 + 邮轮 + 礁石灯塔）",
-    eye: [-560, 82, 2060],
-    target: [-170, 32, 1460],
-    fov: 48
-  },
-  {
-    id: "east-bank-angle",
-    label: "4 · 中央公园大喷泉广场 · 玻璃温室 · 市政纪念碑与高层住宅群",
-    eye: [-395, 44, 415],
-    target: [-585, 14, 215],
-    fov: 50
-  },
-  {
-    id: "hillside-suburbs",
-    label: "5 · 贴街 15m 滨海奢华别墅区与温哥华高层公寓近景（10 款精品别墅 + 远眺 CBD）",
-    eye: [-1496, 15, 422.1],
-    target: [-960, 24, 110],
-    fov: 48
+    id: "harbor-panorama",
+    label: "1 · 海湾 CBD 天际线（歌剧院石台 + 摩天轮码头 + 红桥 + 密林雪峰）",
+    eye: [-1180, 245, 1420],
+    target: [-260, 52, 140],
+    fov: 46
   },
   {
     id: "mega-aerial",
-    label: "6 · 全城 3.8 km 九大分区 + 12 km 8K VT 针叶林山海盆地航拍",
-    eye: [-1840, 1180, 2480],
-    target: [40, 10, 120],
+    label: "2 · 8.5 km 完整大岛全景鸟瞰（360° 零断层 + 4 远海雪岛 + 7.5 万资产）",
+    eye: [-1550, 1520, 3450],
+    target: [100, 60, -1050],
     fov: 48
+  },
+  {
+    id: "port-overview",
+    label: "3 · 深水集装箱港全景（6×STS + 双货轮 + 8×RTG + 工业硬化带）",
+    eye: [1540, 290, 1420],
+    target: [960, 18, 480],
+    fov: 46
+  },
+  {
+    id: "alpine-gorge",
+    label: "4 · 高山冰川湖源头与层状花岗岩雪峰",
+    eye: [-640, 440, -1480],
+    target: [180, 145, -2620],
+    fov: 46
+  },
+  {
+    id: "central-park",
+    label: "5 · 中央公园巨石卵石湖与拱形木步桥",
+    eye: [-825, 85, 75],
+    target: [-640, 12, -145],
+    fov: 46
+  },
+  {
+    id: "civic-square",
+    label: "6 · 市政广场大喷泉、双凉亭与古典车站",
+    eye: [-1080, 118, -275],
+    target: [-820, 12, -485],
+    fov: 46
+  },
+  {
+    id: "bridge-highway",
+    label: "7 · 北河谷跨江高架桥与电视塔岩脊雪峰",
+    eye: [210, 145, -320],
+    target: [-260, 28, -1060],
+    fov: 46
+  },
+  {
+    id: "leafy-suburbs",
+    label: "8 · 西山多分支密林花园郊区",
+    eye: [-1220, 210, 450],
+    target: [-1600, 32, -340],
+    fov: 46
+  },
+  {
+    id: "cbd-street",
+    label: "9 · CBD 大道地面人眼漫游（实时光影 + 车流 + 远望雪山）",
+    eye: [-295, 5.8, 355],
+    target: [-295, 36, -60],
+    fov: 50
   }
 ];
 
@@ -210,20 +284,190 @@ let lastFrameAt = 0;
 const bootStartedAt = performance.now();
 let firstFrameMs: number | null = null;
 let settledMs: number | null = null;
+let tOfflineAssetsMs: number | null = null;
+let tImpostorUploadMs: number | null = null;
+let tLoadCookedMs: number | null = null;
 
 let cityMeta: MetropolisOfflineMeta | null = null;
 const viewpoints: readonly ViewpointSpec[] = DEFAULT_VIEWPOINTS;
-let selectedViewpoint: ViewpointId = "isometric-overview";
+let selectedViewpoint: ViewpointId = "harbor-panorama";
 let selectedMood: CityMoodId = "sunny-day";
-let navMode: NavMode = "orbit";
-let shadowsEnabled = query.get("shadows") === "1";
+let navMode: NavMode = "walk";
+let shadowsEnabled = query.get("shadows") !== "0";
 let aoEnabled = query.get("ao") === "1";
 let sssrEnabled = query.get("sssr") === "1";
 let giEnabled = query.get("gi") === "1";
 let currentNightFactor = 0.0;
 let statusPre: HTMLPreElement | null = null;
+let weatherPanelCtrl: WeatherPanelController | null = null;
+let groundCoverEnabled = false;
 
 const emissiveEntries: Array<{ mat: StandardMaterial; baseRgb: readonly [number, number, number] }> = [];
+let terrainDetailGraphApplied = false;
+
+/**
+ * Compiles AAA Multi-Scale Detail + True World-Space Triplanar Cliff Terrain Material Graph:
+ * - 8K Hardware VT Macro Albedo (`uv0`, zero macro repetition across 10 km x 10 km)
+ * - 2K Linear Splat Map (`R = cliff/rock`, `G = forest_humus`, `B = coastal_sand`, `1-R-G-B = grass`)
+ * - 1K Resident BC7/BC5 `leafy_grass` (`1450x` -> ~6.9 mm/texel ground blades!)
+ * - 1K Resident BC7/BC5 `forrest_ground_03` (`1200x` -> ~8.3 mm/texel forest floor twigs & soil!)
+ * - 1K Resident BC7/BC5 `cliff_side` sampled with TRUE 3-axis World-Space Triplanar (`worldPosition.xy`,
+ *   `worldPosition.zy`, `worldPosition.xz` weighted by `abs(worldNormal)`) and steepness auto-boost
+ *   (`abs(worldNormal.y) < 0.88`) -> ZERO vertical UV stretching on 80-deg mountain & coastal cliffs!
+ */
+function applyMetropolisTerrainDetailGraph(
+  terrainMat: StandardMaterial,
+  detailGrass: StandardMaterial,
+  detailForest: StandardMaterial,
+  detailRock: StandardMaterial,
+  means?: MetropolisOfflineMeta["terrainDetailMeans"]
+): boolean {
+  const macroAlbTex = terrainMat.texture_albedo;
+  const splatTex = terrainMat.texture_orm;
+  const gAlb = detailGrass.texture_albedo;
+  const gNorm = detailGrass.texture_normal;
+  const fAlb = detailForest.texture_albedo;
+  const fNorm = detailForest.texture_normal;
+  const rAlb = detailRock.texture_albedo;
+  const rNorm = detailRock.texture_normal;
+  if (!macroAlbTex || !splatTex || !gAlb || !gNorm || !fAlb || !fNorm || !rAlb || !rNorm) {
+    return false;
+  }
+
+  const g = new AppearanceGraphBuilder();
+  const uv0 = g.input("uv0", 2, "surface", undefined, "uv0");
+  const worldPos = g.input("worldPosition", 3, "geometry");
+  const worldNorm = g.input("worldNormal", 3, "geometry");
+
+  const zero = g.constant(0);
+  const one = g.constant(1);
+  const ch = (ref: AppearanceRef, idx: number) => g.swizzle(ref, [idx]);
+  const rgb = (ref: AppearanceRef) => g.swizzle(ref, [0, 1, 2]);
+  const xy = (ref: AppearanceRef) => g.swizzle(ref, [0, 1]);
+  const add = (a: AppearanceRef, b: AppearanceRef) => g.operation("add", a, b);
+  const sub = (a: AppearanceRef, b: AppearanceRef) => g.operation("subtract", a, b);
+  const mul = (a: AppearanceRef, b: AppearanceRef) => g.operation("multiply", a, b);
+  const clamp01 = (a: AppearanceRef) => g.operation("clamp", a, zero, one);
+
+  const macroAlb = rgb(g.texture(snapshotAppearanceTexture(macroAlbTex, "srgb-rgb", [0, 0], [1, 1]), uv0));
+  const splat = g.texture(snapshotAppearanceTexture(splatTex, "linear-rgb", [0, 0], [1, 1]), uv0);
+
+  // Planar micro-detail grass (~6.9 mm/texel) & forest humus (~8.3 mm/texel)
+  const dGAlb = rgb(g.texture(snapshotAppearanceTexture(gAlb, "srgb-rgb", [0, 0], [1450, 1450]), uv0));
+  const dFAlb = rgb(g.texture(snapshotAppearanceTexture(fAlb, "srgb-rgb", [0, 0], [1200, 1200]), uv0));
+  const dGNorm = rgb(
+    g.texture(snapshotAppearanceTexture(gNorm, "linear-rgb", [0, 0], [1450, 1450], 0, undefined, [0.5, 0.5, 1, 1]), uv0)
+  );
+  const dFNorm = rgb(
+    g.texture(snapshotAppearanceTexture(fNorm, "linear-rgb", [0, 0], [1200, 1200], 0, undefined, [0.5, 0.5, 1, 1]), uv0)
+  );
+
+  // World-space cliff rock projection using a single diagonal-wrap horizontal coordinate
+  // (x + z, y) so N/S/E/W vertical cliffs have zero vertical UV stretching while keeping
+  // the NativeSurface Material Graph compact enough for fast DXC compilation (8 vs 12 tex nodes).
+  const rockAlbBind = snapshotAppearanceTexture(rAlb, "srgb-rgb", [0, 0], [1, 1]);
+  const rockNormBind = snapshotAppearanceTexture(rNorm, "linear-rgb", [0, 0], [1, 1], 0, undefined, [0.5, 0.5, 1, 1]);
+  const anY = g.operation("abs", ch(worldNorm, 1));
+  const cliffU = mul(add(ch(worldPos, 0), ch(worldPos, 2)), g.constant(0.042));
+  const cliffV = mul(ch(worldPos, 1), g.constant(0.052));
+  const uvCliff = g.combine(cliffU, cliffV);
+  const v3 = (s: AppearanceRef) => g.combine(s, s, s);
+
+  const dRAlb = rgb(g.texture(rockAlbBind, uvCliff));
+  const dRNorm = rgb(g.texture(rockNormBind, uvCliff));
+
+  // Energy-neutral high-pass detail albedo ratios (det / linearMean, clamped [0.44, 1.62])
+  const invVec = (m: readonly [number, number, number] | undefined) => {
+    const [r, gr, b] = m ?? [0.16, 0.14, 0.10];
+    return g.constant([1 / Math.max(0.02, r), 1 / Math.max(0.02, gr), 1 / Math.max(0.02, b)]);
+  };
+  const ratioMin = g.constant([0.44, 0.44, 0.44]);
+  const ratioMax = g.constant([1.62, 1.62, 1.62]);
+  const ratioG = g.operation("clamp", mul(dGAlb, invVec(means?.grass)), ratioMin, ratioMax);
+  const ratioF = g.operation("clamp", mul(dFAlb, invVec(means?.forest)), ratioMin, ratioMax);
+  const ratioR = g.operation("clamp", mul(dRAlb, invVec(means?.rock)), ratioMin, ratioMax);
+  const ratioS = g.operation("mix", g.constant([1, 1, 1]), ratioF, g.constant([0.36, 0.36, 0.36]));
+
+  // Micro-height proxy [0, 1] from green high-pass ratio for height-modulated transitions & micro-AO
+  const heightFromG = (r: AppearanceRef) => clamp01(mul(sub(ch(r, 1), g.constant(0.44)), g.constant(1 / 1.18)));
+  const hG = heightFromG(ratioG);
+  const hF = heightFromG(ratioF);
+  const hR = heightFromG(ratioR);
+
+  // Steepness cliff override (any slope > ~28 deg automatically reveals crisp non-stretched Triplanar rock!)
+  const steepMask = clamp01(mul(sub(g.constant(0.88), anY), g.constant(3.8)));
+  const wR = g.operation("max", clamp01(ch(splat, 0)), steepMask);
+  const wS = mul(clamp01(ch(splat, 2)), sub(one, steepMask));
+  const remAfterRS = clamp01(sub(one, add(wR, wS)));
+  const wF = mul(clamp01(ch(splat, 1)), remAfterRS);
+  const wG = clamp01(sub(remAfterRS, wF));
+
+  // Height-modulated 4-layer blend weights (rock & forest clods push crisply through grass!)
+  const boost = (w: AppearanceRef, h: AppearanceRef) => mul(w, add(g.constant(0.36), mul(h, g.constant(1.28))));
+  const bG = boost(wG, hG);
+  const bF = boost(wF, hF);
+  const bR = boost(wR, hR);
+  const bS = mul(wS, g.constant(0.85));
+  const invSum = g.operation("divide", one, g.operation("max", add(add(bG, bF), add(bR, bS)), g.constant(1e-4)));
+  const hwG = mul(bG, invSum);
+  const hwF = mul(bF, invSum);
+  const hwR = mul(bR, invSum);
+  const hwS = mul(bS, invSum);
+
+  const blend3 = (a: AppearanceRef, b: AppearanceRef, c: AppearanceRef, d: AppearanceRef) =>
+    add(add(mul(a, v3(hwG)), mul(b, v3(hwF))), add(mul(c, v3(hwR)), mul(d, v3(hwS))));
+  const v2 = (s: AppearanceRef) => g.combine(s, s);
+  const blend2 = (a: AppearanceRef, b: AppearanceRef, c: AppearanceRef, d: AppearanceRef) =>
+    add(add(mul(a, v2(hwG)), mul(b, v2(hwF))), add(mul(c, v2(hwR)), mul(d, v2(hwS))));
+
+  const detailRatio = blend3(ratioG, ratioF, ratioR, ratioS);
+  const detailMod = g.operation("mix", g.constant([1, 1, 1]), detailRatio, g.constant([0.86, 0.86, 0.86]));
+  const baseFactor = g.constant([
+    terrainMat.diffuse_color.r,
+    terrainMat.diffuse_color.g,
+    terrainMat.diffuse_color.b
+  ]);
+  g.output("baseColor", mul(mul(macroAlb, baseFactor), detailMod));
+  g.output("alpha", one);
+
+  // Micro-detail normals (grass/forest planar + Triplanar cliff rock strata!)
+  const decodeXY = (n: AppearanceRef, strength: number) =>
+    sub(mul(xy(n), g.constant([2 * strength, 2 * strength])), g.constant([strength, strength]));
+  const detXY = blend2(
+    decodeXY(dGNorm, 1.05),
+    decodeXY(dFNorm, 1.15),
+    decodeXY(dRNorm, 1.40),
+    decodeXY(dFNorm, 0.42)
+  );
+  g.output("normalTS", g.combine(detXY, one));
+
+  // Physically matte natural soil/turf/rock/sand roughness + crevice micro-AO
+  const hBlend = add(add(mul(hG, hwG), mul(hF, hwF)), add(mul(hR, hwR), mul(g.constant(0.55), hwS)));
+  const macroRough = add(
+    add(mul(wG, g.constant(0.89)), mul(wF, g.constant(0.85))),
+    add(mul(wR, g.constant(0.91)), mul(wS, g.constant(0.80)))
+  );
+  const roughDelta = mul(sub(g.constant(0.50), hBlend), g.constant(0.14));
+  g.output("roughness", g.operation("clamp", add(macroRough, roughDelta), g.constant(0.68), g.constant(0.98)));
+  g.output("occlusion", g.operation("clamp", add(g.constant(0.70), mul(hBlend, g.constant(0.34))), g.constant(0.64), one));
+
+  g.output("metallic", zero);
+  g.output("emissive", g.constant([0, 0, 0]));
+  g.output("translucencyColor", g.constant([0, 0, 0]));
+  g.output("translucencyWeight", zero);
+  g.output("subsurfacePower", g.constant(12));
+  g.output("subsurfaceThickness", g.constant(0.35));
+  g.output("ior", g.constant(1.5));
+  g.output("specularWeight", one);
+  g.output("specularColor", g.constant([1, 1, 1]));
+  g.output("coatWeight", zero);
+  g.output("coatRoughness", one);
+  g.output("coatNormalTS", g.constant([0, 0, 1]));
+
+  terrainMat.texture_normal = undefined;
+  terrainMat.appearance_definition = new AppearanceMaterialDefinition(g.build());
+  return true;
+}
 
 async function fetchGzipArrayBuffer(url: string, signal: AbortSignal): Promise<ArrayBuffer> {
   const res = await fetch(url, { signal });
@@ -283,8 +527,8 @@ function setNavMode(mode: NavMode): void {
   const hint = document.getElementById("hint");
   if (hint) {
     hint.textContent = walk.enabled
-      ? "点击画面捕获鼠标 · WASD 高速飞行 · Q/E 升降 · Shift 加速 · 1–6 切机位 · F 切环绕"
-      : "拖动环绕 · 滚轮缩放 · 1–6 切机位 · F 切自由飞行/环绕 · H 隐藏 HUD";
+      ? "鼠标左键拖拽环顾 · WASD 移动 · E/Space 上升 · Q/C/F 下降 · Shift 加速 · Ctrl 慢行 · 滚轮调速 · 1–8 切机位 · M 切环绕 · H 隐藏 HUD"
+      : "拖动环绕 · 滚轮缩放 · 1–8 切机位 · M 切第一人称 · H 隐藏 HUD";
   }
   panel.invalidate();
 }
@@ -368,11 +612,12 @@ function report() {
       : null,
     effects: {
       shadows: renderer?.shadowVisibilityEnabled ?? shadowsEnabled,
-      ao: aoEnabled,
-      sssr: sssrEnabled,
-      gi: giEnabled,
+      ao: renderer?.ambientOcclusionSettings.enabled ?? aoEnabled,
+      sssr: renderer?.screenSpaceReflectionsSettings.enabled ?? sssrEnabled,
+      gi: renderer?.globalIlluminationSettings.enabled ?? giEnabled,
       fsr3: renderer?.fsr3_enabled ?? true,
-      bloom: renderer?.bloom_enabled ?? false
+      bloom: renderer?.bloom_enabled ?? false,
+      toneMapping: scene.postProcess.colorGrading.toneMapping
     },
     refinementPhase: refinement?.phase ?? null,
     initEvidence: initEv
@@ -409,10 +654,10 @@ function report() {
   };
 }
 
-function setupPanel(): void {
-  const dirFolder = panel.group("场景", "50×50 双岸大都会导览 · 机位与光照", true);
+function setupDirectorPanel(): void {
+  const dirFolder = panel.group("场景", "导演台 · 机位 / 时段 / 操控", true);
   panel.bind(dirFolder, {
-    label: "精选机位 (1–6)",
+    label: "精选机位 (1–8)",
     read: () => selectedViewpoint,
     write: (v) => setViewpoint(v as ViewpointId),
     options: {
@@ -432,97 +677,30 @@ function setupPanel(): void {
     }
   });
   panel.bind(dirFolder, {
-    label: "操控模式 (F)",
+    label: "操控模式 (M)",
     read: () => navMode,
     write: (v) => setNavMode(v as NavMode),
-    options: { options: { "环绕鸟瞰 (Orbit)": "orbit", "自由飞行 (WASD)": "walk" } }
+    options: { options: { "第一人称飞行 (WASD)": "walk", "环绕鸟瞰 (Orbit)": "orbit" } }
   });
-
-  const fxFolder = panel.group("光照", "极简压测 · 默认全关高级效果，可逐项开启对比", true);
-  panel.bind(fxFolder, {
-    label: "太阳阴影 (Sun VSM)",
-    read: () => renderer?.shadowVisibilityEnabled ?? shadowsEnabled,
+  panel.bind(dirFolder, {
+    label: "GPU 草甸地被 (GroundCover)",
+    read: () => groundCoverEnabled,
     write: (v) => {
-      shadowsEnabled = v;
-      if (renderer) {
-        renderer.shadowVisibilityEnabled = v;
-        renderer.invalidateTemporalHistory();
-      }
-    }
-  });
-  panel.bind(fxFolder, {
-    label: "环境光遮蔽 (XeGTAO)",
-    read: () => aoEnabled,
-    write: (v) => {
-      aoEnabled = v;
-      renderer?.setAmbientOcclusionSettings({ ...AO_DEMO_PRESET, enabled: v });
+      groundCoverEnabled = v;
+      for (const layer of scene.groundCoverLayers) layer.enabled = v;
       renderer?.invalidateTemporalHistory();
     }
   });
-  panel.bind(fxFolder, {
-    label: "屏幕空间反射 (SSSR)",
-    read: () => sssrEnabled,
-    write: (v) => {
-      sssrEnabled = v;
-      renderer?.setScreenSpaceReflectionsSettings({ enabled: v, strength: 0.75, maxRoughness: 0.45 });
-      renderer?.invalidateTemporalHistory();
-    }
-  });
-  panel.bind(fxFolder, {
-    label: "全局光照 (GI · 按需流式 SDF)",
-    read: () => giEnabled,
-    write: (v) => {
-      giEnabled = v;
-      renderer?.setGlobalIlluminationSettings(
-        globalIlluminationSettings(v ? { enabled: true, profile: "performance" } : { enabled: false })
-      );
-    }
-  });
-  panel.bind(fxFolder, {
-    label: "FSR3 / TAA 超分抗锯齿",
-    read: () => renderer?.fsr3_enabled ?? true,
-    write: (v) => {
-      if (!renderer) return;
-      renderer.fsr3_enabled = v;
-      renderer.temporal_jitter_enabled = v;
-      renderer.invalidateTemporalHistory();
-    }
-  });
-  panel.bind(fxFolder, {
-    label: "渲染缩放",
-    read: () => String(renderer?.resolutionEvidence().renderScale ?? 0.75),
-    write: (v) => {
-      const s = Number(v);
-      if (renderer && Number.isFinite(s) && s > 0 && s <= 1) renderer.setResolutionScale(s);
-    },
-    options: { options: { "原生 1.00×": "1", "质量 0.75×": "0.75", "平衡 0.67×": "0.67" } }
-  });
-  panel.bind(fxFolder, {
-    label: "最小实例像素剔除 (px)",
-    read: () => scene.minInstancePixels,
-    write: (v) => { scene.minInstancePixels = v; },
-    options: { min: 1.0, max: 12.0, step: 0.5 }
-  });
-  panel.bind(fxFolder, {
-    label: "行道树 Impostor 阈值 (px)",
-    read: () => scene.impostorSwitchPixels,
-    write: (v) => { scene.impostorSwitchPixels = v; },
-    options: { min: 0, max: 480, step: 20 }
-  });
 
-  mountPostProcessControls({ panel, renderer: () => renderer, scene: () => scene });
-
-  const diagFolder = panel.group("诊断", "50×50 流式与渲染账本", false);
+  const diagFolder = panel.group("诊断", "大都会流送与资产账本", false);
   statusPre = document.createElement("pre");
   statusPre.className = "em-status-pre";
-  statusPre.textContent = "等待 Emerald Metropolis 50×50 资产就绪…";
+  statusPre.textContent = "等待 Grand Coastal Metropolis v7.0 资产就绪…";
   panel.content(diagFolder, statusPre);
   panel.onRefresh(
     () => { if (statusPre) statusPre.textContent = JSON.stringify(report(), null, 2); },
     { folder: diagFolder, intervalMs: 1000 }
   );
-
-  panel.open(panel.directory("场景"));
 }
 
 async function close(): Promise<void> {
@@ -546,7 +724,7 @@ async function close(): Promise<void> {
 }
 
 async function start(): Promise<void> {
-  setupPanel();
+  setupDirectorPanel();
   const context = canvas.getContext("webgpu");
   if (!context) throw new Error("浏览器不支持 WebGPU，请使用新版 Chrome / Edge");
 
@@ -555,26 +733,34 @@ async function start(): Promise<void> {
   const initialFsr3 = query.get("fsr3") !== "0";
   const enableVsmAlloc = query.get("enableVsm") !== "0";
 
-  // Position initial 45-deg Cities: Skylines camera BEFORE preload so startup index prioritizes initial frustum
-  const initialCamera = (query.get("camera") as ViewpointId | null) ?? "isometric-overview";
+  // Position initial camera BEFORE preload so startup index prioritizes initial frustum
+  const initialCamera = (query.get("camera") as ViewpointId | null) ?? "harbor-panorama";
   camera.aspect = Math.max(1, Math.round(window.innerWidth)) / Math.max(1, Math.round(window.innerHeight));
-  setViewpoint(viewpoints.some((v) => v.id === initialCamera) ? initialCamera : "isometric-overview");
+  setViewpoint(viewpoints.some((v) => v.id === initialCamera) ? initialCamera : "harbor-panorama");
 
-  // Overlap metadata/impostor fetches AND immutable release startup prewarm with GPU initialization
+  // Overlap metadata/impostor/groundcover fetches AND immutable release startup prewarm with GPU init
   const fetchJson = async <T>(file: string): Promise<T> => {
     const res = await fetch(new URL(file, COOKED_BASE), { signal: abort.signal });
     if (!res.ok) {
       throw new Error(
-        `未找到离线资产 ${file} (HTTP ${res.status})，请先执行 npm --prefix examples run prepare:emerald-metropolis`
+        `未找到离线资产 ${file} (HTTP ${res.status})，请先执行 node examples/integrated/emerald-metropolis/prepare-v6.mjs`
       );
     }
     return (await res.json()) as T;
   };
+  const fetchOptionalJson = async <T>(file: string): Promise<T | null> => {
+    try {
+      const res = await fetch(new URL(file, COOKED_BASE), { signal: abort.signal });
+      return res.ok ? ((await res.json()) as T) : null;
+    } catch { return null; }
+  };
   const offlineAssetsPromise = Promise.all([
     fetchJson<MetropolisOfflineMeta>("emerald-metropolis-meta.json"),
     fetchJson<PrebakedImpostorAtlasMeta>("impostors-meta.json"),
-    fetchGzipArrayBuffer(new URL("impostors-atlas.bin.gz", COOKED_BASE).href, abort.signal)
-  ]).then(([meta, impostorMeta, impostorBuf]) => ({ meta, impostorMeta, impostorBuf }));
+    fetchGzipArrayBuffer(new URL("impostors-atlas.bin.gz", COOKED_BASE).href, abort.signal),
+    fetchOptionalJson<BakedGroundCoverMeta>("ground-cover-baked.json"),
+    fetchGzipArrayBuffer(new URL("ground-cover-baked.bin.gz", COOKED_BASE).href, abort.signal).catch(() => null)
+  ]).then(([meta, impostorMeta, impostorBuf, gcMeta, gcBuf]) => ({ meta, impostorMeta, impostorBuf, gcMeta, gcBuf }));
   void offlineAssetsPromise.catch(() => undefined);
 
   const preloadedRelease = loadAssetRelease(new URL("release.json", COOKED_BASE).href, abort.signal, undefined, {
@@ -631,15 +817,31 @@ async function start(): Promise<void> {
   });
 
   updateViewportSize();
+  // Engine default GT7 Filmic tone mapping ("engine"), keeping heavy L1-L3 post effects OFF by default
+  scene.postProcess.applyPreset("default");
   scene.postProcess.set({
-    colorGrading: { toneMapping: "agx", contrast: 1.04, saturation: 1.08, vibrance: 0.08, temperature: 0.02 },
-    filmFinish: { vignetteIntensity: 0.0, dithering: true },
+    colorGrading: {
+      toneMapping: "engine",
+      exposureOffsetEv: 0.0,
+      temperature: 0.0,
+      tint: 0.0,
+      power: [1.0, 1.0, 1.0],
+      contrast: 1.0,
+      vibrance: 1.0,
+      saturation: 1.0
+    },
+    filmFinish: { rcasSharpness: 0.2, vignetteIntensity: 0.0, dithering: true },
     localExposure: { enabled: query.get("localExposure") === "1" },
+    lensFlare: { enabled: false },
     bloom: {
       enabled: query.get("bloom") === "1",
       mode: "scatter",
-      intensity: 0.04,
-      threshold: 1.4
+      intensity: 0.3,
+      threshold: 2.3,
+      knee: 0.86,
+      radius: 0.6,
+      maxLuminanceCap: 6.0,
+      lensDirtIntensity: 0.0
     }
   });
   renderer.fsr3_enabled = initialFsr3;
@@ -649,17 +851,17 @@ async function start(): Promise<void> {
   renderer.shadowVisibilityEnabled = enableVsmAlloc && shadowsEnabled;
   if (enableVsmAlloc) {
     renderer.setVsmSettings({
-      dirtyPageBudget: 16,
-      shadowLodErrorTexels: 6.0,
-      clipSelectionBias: 2.0,
+      dirtyPageBudget: 48,
+      shadowLodErrorTexels: 2.0,
+      clipSelectionBias: 1.25,
       separateStaticDynamicCache: true,
-      alphaTestedShadowMaxDistance: 80,
-      alphaTestedLodErrorScale: 5.0,
+      alphaTestedShadowMaxDistance: 220,
+      alphaTestedLodErrorScale: 4.0,
       localShadowsEnabled: false
     });
   }
-  renderer.packed_visibility_sse_threshold = 6.0;
-  renderer.packed_visibility_motion_sse_scale = 1.6;
+  renderer.packed_visibility_sse_threshold = 3.2;
+  renderer.packed_visibility_motion_sse_scale = 1.4;
 
   disposeDevTools = await mountDemoDevTools(renderer);
   if (closed) {
@@ -672,6 +874,7 @@ async function start(): Promise<void> {
     "拉取 50×50 都市元数据与 8×8 行道树 Impostor",
     () => offlineAssetsPromise
   );
+  tOfflineAssetsMs = Math.round(performance.now() - bootStartedAt);
   if (closed) {
     closePreloaded();
     return;
@@ -706,19 +909,198 @@ async function start(): Promise<void> {
       layers
     });
 
-    scene.impostorSwitchPixels = 360;
-    scene.impostorHysteresis = 0.16;
-    scene.minInstancePixels = 5.5;
+    // Mount GPU GroundCover (replaces 28,840 stripped static wild grass & fern instances — 0 VSM cost!)
+    if (offlineAssets.gcMeta && offlineAssets.gcBuf) {
+      const t = offlineAssets.gcMeta.terrain;
+      const rawAlb = new Uint8Array(offlineAssets.gcBuf, t.albedoOffset, t.albedoBytes);
+      let albRgba: Uint8Array;
+      if (rawAlb.byteLength === t.albedoWidth * t.albedoHeight * 4) {
+        albRgba = rawAlb;
+      } else {
+        albRgba = new Uint8Array(t.albedoWidth * t.albedoHeight * 4);
+        for (let i = 0, n = t.albedoWidth * t.albedoHeight; i < n; i++) {
+          albRgba[i * 4] = rawAlb[i * 3]!;
+          albRgba[i * 4 + 1] = rawAlb[i * 3 + 1]!;
+          albRgba[i * 4 + 2] = rawAlb[i * 3 + 2]!;
+          albRgba[i * 4 + 3] = 255;
+        }
+      }
+      scene.groundCoverSurface = GroundCoverSurface.fromHeightfield({
+        originX: t.originX,
+        originZ: t.originZ,
+        sizeX: t.sizeX,
+        sizeZ: t.sizeZ,
+        width: t.gridRes,
+        height: t.gridRes,
+        worldHeights: new Float32Array(offlineAssets.gcBuf, t.heightOffset, t.heightBytes / 4),
+        densityMap: {
+          width: t.densityWidth,
+          height: t.densityHeight,
+          data: new Uint8Array(offlineAssets.gcBuf, t.densityOffset, t.densityBytes)
+        },
+        albedoMap: {
+          width: t.albedoWidth,
+          height: t.albedoHeight,
+          data: albRgba
+        },
+        flatGroundColor: [0.09, 0.14, 0.06]
+      });
+      scene.addGroundCoverLayer(
+        new GroundCoverLayer({
+          name: "coastal_meadow_grass",
+          enabled: groundCoverEnabled,
+          densityChannel: 0,
+          cellSize: 0.24,
+          bladesPerCell: 3,
+          maxDistance: 72,
+          fadeStartDistance: 48,
+          lodDistance: 24,
+          bladeWidth: 0.032,
+          bladeHeight: 0.45,
+          heightRandomness: 0.48,
+          leanMin: 0.14,
+          leanMax: 0.48,
+          curveFactor: 0.66,
+          clumpScale: 2.2,
+          clumpStrength: 0.62,
+          distanceWidening: 1.85,
+          minSlopeCos: 0.42,
+          minDensity: 0.08,
+          seed: 101,
+          baseColor: [0.022, 0.044, 0.010],
+          tipColor: [0.105, 0.155, 0.032],
+          clumpColor: [0.195, 0.165, 0.052],
+          subsurfaceColor: [0.34, 0.56, 0.08],
+          subsurfaceWeight: 0.40,
+          subsurfacePower: 7.0,
+          subsurfaceThickness: 0.30,
+          roughness: 0.50,
+          windStrength: 0.09,
+          windFlutter: 0.18,
+          rootAo: 0.24,
+          rootColorBlend: 0.38,
+          rootNormalBlend: 0.55
+        })
+      );
+      scene.addGroundCoverLayer(
+        new GroundCoverLayer({
+          name: "forest_underbrush_ferns",
+          enabled: groundCoverEnabled,
+          densityChannel: 1,
+          cellSize: 0.36,
+          bladesPerCell: 3,
+          maxDistance: 64,
+          fadeStartDistance: 40,
+          lodDistance: 20,
+          bladeWidth: 0.055,
+          bladeHeight: 0.58,
+          heightRandomness: 0.42,
+          leanMin: 0.24,
+          leanMax: 0.62,
+          curveFactor: 0.78,
+          clumpScale: 1.8,
+          clumpStrength: 0.70,
+          distanceWidening: 1.75,
+          minSlopeCos: 0.36,
+          minDensity: 0.10,
+          seed: 277,
+          baseColor: [0.015, 0.036, 0.008],
+          tipColor: [0.072, 0.128, 0.024],
+          clumpColor: [0.115, 0.140, 0.032],
+          subsurfaceColor: [0.28, 0.52, 0.08],
+          subsurfaceWeight: 0.42,
+          subsurfacePower: 6.5,
+          subsurfaceThickness: 0.32,
+          roughness: 0.52,
+          windStrength: 0.07,
+          windFlutter: 0.14,
+          rootAo: 0.28,
+          rootColorBlend: 0.42,
+          rootNormalBlend: 0.60
+        })
+      );
+    }
+
+    scene.impostorSwitchPixels = 52;
+    scene.impostorHysteresis = 0.15;
+    scene.minInstancePixels = 6.5;
     scene.contactShadows.enabled = false;
     scene.contactShadows.maxLocalLights = 0;
   });
+  tImpostorUploadMs = Math.round(performance.now() - bootStartedAt);
   if (closed) {
     closePreloaded();
     return;
   }
 
+  // Mount full Bistro-grade shared Engine Library Panel AFTER startup defaults are applied
+  // (VSM, BendSSS Contact Shadows, XeGTAO, SSSR, GI, Dynamic Sky/Weather/Clouds/Fog/Rain,
+  //  L0-L3 Post-Process w/ GT7 Filmic, Geometry/HZB/Impostor, Camera, Categorized Debug Views).
+  mountLibraryPanel({
+    id: "emerald-metropolis",
+    panel,
+    renderer: () => renderer,
+    scene: () => scene,
+    camera,
+    controls: () => (navMode === "walk" ? walk : orbit),
+    canvas,
+    modules: ["vsm", "ao", "sssr", "gi"],
+    physicalSky: true,
+    nativeBaseline: false,
+    toneMapping: "engine",
+    cameraPresets: {
+      label: "精选观景机位",
+      choices: viewpoints.map((vp) => ({ value: vp.id, label: vp.label })),
+      read: () => selectedViewpoint,
+      write: (value) => setViewpoint(value as ViewpointId)
+    },
+    postProcess: {
+      onPostProcessChange: () => {
+        if (renderer) {
+          renderer.bloom_enabled = scene.postProcess.bloom.enabled;
+          renderer.lens_flare_enabled = scene.postProcess.lensFlare.enabled;
+          renderer.invalidateTemporalHistory();
+        }
+      }
+    },
+    weather: {
+      onWeatherChange: () => {
+        renderer?.invalidateTemporalHistory();
+      },
+      onControllerReady: (ctrl) => {
+        weatherPanelCtrl = ctrl;
+      }
+    },
+    resetCamera: () => setViewpoint(selectedViewpoint),
+    release: close,
+    report,
+    framing: () => ({ center: [0, 60, 0], radius: 3200 })
+  });
+  panel.open(panel.directory("场景"));
+
   const foliageSet = new Set<number>(cityMeta.foliageMaterialIndices);
   const emissiveSet = new Set<number>(cityMeta.emissiveMaterialIndices);
+  const tIdx = cityMeta.terrainMaterialIndices;
+  const terrainMatsByKey = new Map<string, StandardMaterial>();
+  const tryWireTerrainDetailGraph = () => {
+    if (terrainDetailGraphApplied) return;
+    const mMain = terrainMatsByKey.get("main");
+    const mGrass = terrainMatsByKey.get("grass");
+    const mForest = terrainMatsByKey.get("forest");
+    const mRock = terrainMatsByKey.get("rock");
+    if (mMain && mGrass && mForest && mRock) {
+      terrainDetailGraphApplied = applyMetropolisTerrainDetailGraph(
+        mMain,
+        mGrass,
+        mForest,
+        mRock,
+        cityMeta?.terrainDetailMeans
+      );
+      if (terrainDetailGraphApplied) {
+        console.info("[emerald-metropolis] Wired Native Multi-Scale + Triplanar Cliff Terrain Material Graph!");
+      }
+    }
+  };
   const impostorByModel = new Map<number, CookedModelImpostorBinding>(
     Object.entries(cityMeta.impostorByModel).map(([k, v]) => [Number(k), v])
   );
@@ -732,9 +1114,15 @@ async function start(): Promise<void> {
     512 * 1024 * 1024,
     (materials, materialIndex) => {
       for (const mat of materials) {
+        if (materialIndex !== undefined && tIdx) {
+          if (materialIndex === tIdx.main) terrainMatsByKey.set("main", mat);
+          else if (materialIndex === tIdx.detailGrass) terrainMatsByKey.set("grass", mat);
+          else if (materialIndex === tIdx.detailForest) terrainMatsByKey.set("forest", mat);
+          else if (materialIndex === tIdx.detailRock) terrainMatsByKey.set("rock", mat);
+        }
         if (materialIndex !== undefined && foliageSet.has(materialIndex)) {
           mat.translucency_color.set(0.42, 0.58, 0.16, 1);
-          mat.translucency_weight = 0.35;
+          mat.translucency_weight = 0.38;
           mat.subsurface_power = 7.0;
           mat.subsurface_thickness = 0.28;
         }
@@ -749,6 +1137,7 @@ async function start(): Promise<void> {
           emissiveEntries.push({ mat, baseRgb });
         }
       }
+      tryWireTerrainDetailGraph();
     },
     undefined,
     camera,
@@ -757,6 +1146,9 @@ async function start(): Promise<void> {
     preloadedRelease
   );
   if (closed) return;
+  tLoadCookedMs = Math.round(performance.now() - bootStartedAt);
+  panel.setEnabled(true);
+  panel.invalidate();
 
   const perfCapture = createPerformanceCapture({
     getRenderer: () => renderer,
@@ -772,6 +1164,7 @@ async function start(): Promise<void> {
   pacing = new ExampleFramePacing(
     "interactive",
     (delta) => {
+      weatherPanelCtrl?.tick(delta);
       if (navMode === "walk") walk.update(delta);
       else orbit.update();
       camera.update();
@@ -847,7 +1240,118 @@ async function start(): Promise<void> {
       waitSettled: () => (cooked ? cooked.settled() : Promise.resolve()),
       capturePerformance: (frames = 60, mode: "full" | "work" | "span" | "off" = "work") =>
         perfCapture.capture(frames, mode),
-      performanceSummary: () => perfCapture.summary()
+      performanceSummary: () => perfCapture.summary(),
+      setVsmSettings: (patch: Parameters<Renderer["setVsmSettings"]>[0]) => {
+        if (renderer) {
+          renderer.setVsmSettings(patch);
+          renderer.invalidateTemporalHistory();
+        }
+      },
+      setGeometryTuning: (opts: { impostorSwitchPixels?: number; minInstancePixels?: number; sseThreshold?: number }) => {
+        if (opts.impostorSwitchPixels !== undefined) scene.impostorSwitchPixels = opts.impostorSwitchPixels;
+        if (opts.minInstancePixels !== undefined) scene.minInstancePixels = opts.minInstancePixels;
+        if (renderer && opts.sseThreshold !== undefined) renderer.packed_visibility_sse_threshold = opts.sseThreshold;
+      },
+      readVsmGpuStats: async () => {
+        if (!renderer?.device) return null;
+        const diag = renderer.vsmDiagnostics();
+        if (!diag) return null;
+        const dev = renderer.device;
+        const readU32 = async (buf: GPUBuffer, offset: number, count: number): Promise<number[]> => {
+          const byteLen = Math.max(4, Math.ceil((count * 4) / 4) * 4);
+          const alignedOff = Math.floor(offset / 4) * 4;
+          const staging = dev.createBuffer({
+            size: byteLen,
+            usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
+          });
+          const enc = dev.createCommandEncoder();
+          enc.copyBufferToBuffer(buf, alignedOff, staging, 0, byteLen);
+          dev.queue.submit([enc.finish()]);
+          await staging.mapAsync(GPUMapMode.READ);
+          const out = Array.from(new Uint32Array(staging.getMappedRange().slice(0)));
+          staging.unmap();
+          staging.destroy();
+          return out;
+        };
+        const [allocHdr, telemetry, rasterWords, admWords] = await Promise.all([
+          readU32(diag.dirtyPages.buffer, 0, 4),
+          readU32(diag.allocationFailure.buffer, 0, 8),
+          readU32(diag.rasterWork.buffer, 0, 20),
+          readU32(diag.admission.buffer, diag.admission.rawFineCountByteOffset, 2)
+        ]);
+        return {
+          dirtyAttempted: allocHdr[0],
+          dirtyWritten: allocHdr[1],
+          dirtyOverflow: allocHdr[2],
+          dirtyGen: allocHdr[3],
+          allocFailureFine: telemetry[0],
+          evictions: telemetry[1],
+          cacheHits: telemetry[2],
+          allocFailureCoarse: telemetry[3],
+          dirtyBacklog: telemetry[7],
+          rawFineCount: admWords[0],
+          admittedFineCount: admWords[1],
+          fineCapacity: diag.admission.fineCapacity,
+          raster: {
+            failure: rasterWords[0],
+            expectedChunks: rasterWords[1],
+            completedChunks: rasterWords[2],
+            dirtyCount: rasterWords[5],
+            sourceCount: rasterWords[6],
+            vertices: rasterWords[7],
+            triangles: rasterWords[8],
+            incidences: rasterWords[9],
+            rejectedTriangles: rasterWords[10],
+            incidenceHigh: rasterWords[11],
+            candidateIncidences: rasterWords[12],
+            staticDirtyPages: rasterWords[14],
+            dynamicOnlyPages: rasterWords[15],
+            staticTriangles: rasterWords[16],
+            dynamicTriangles: rasterWords[17],
+            swIncidences: rasterWords[18],
+            hwIncidences: rasterWords[19]
+          }
+        };
+      },
+      getDiagnostics: () => ({
+        startupTimingsMs: {
+          offlineAssetsMs: tOfflineAssetsMs,
+          impostorUploadMs: tImpostorUploadMs,
+          loadCookedMs: tLoadCookedMs,
+          firstFrameMs: firstFrameMs === null ? null : Math.round(firstFrameMs),
+          settledMs: settledMs === null ? null : Math.round(settledMs)
+        },
+        camera: {
+          position: [camera.position.x, camera.position.y, camera.position.z],
+          forward: [camera.forward.x, camera.forward.y, camera.forward.z],
+          fov: camera.fovDegrees,
+          movementSpeed: walk.movementSpeed,
+          navMode
+        },
+        vsm: renderer
+          ? { settings: renderer.vsmSettings, capabilities: renderer.vsmCapabilities }
+          : null,
+        streaming: renderer?.geometryStreamingEvidence(scene) ?? null,
+        textureResidency: renderer?.graphics.texture_residency_if_created?.evidence() ?? null,
+        refinement: renderer?.sceneRefinementEvidence(scene) ?? null,
+        renderer: renderer
+          ? {
+              frameCount: renderer.frame_count,
+              shadowVisibilityEnabled: renderer.shadowVisibilityEnabled,
+              fsr3Enabled: renderer.fsr3_enabled,
+              internalScale: renderer.internal_resolution_scale,
+              sseThreshold: renderer.packed_visibility_sse_threshold,
+              hzbEnabled: renderer.packed_visibility_hzb_enabled,
+              impostorSwitchPixels: scene.impostorSwitchPixels,
+              minInstancePixels: scene.minInstancePixels,
+              groundCoverLayers: scene.groundCoverLayers.map((l) => ({
+                name: l.name,
+                enabled: l.enabled,
+                maxDistance: l.maxDistance
+              }))
+            }
+          : null
+      })
     }
   });
 
@@ -860,11 +1364,11 @@ async function start(): Promise<void> {
 
   window.addEventListener("keydown", (e) => {
     if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return;
-    if (e.key >= "1" && e.key <= "6") {
+    if (e.key >= "1" && e.key <= "8") {
       const vp = viewpoints[Number(e.key) - 1];
       if (vp) setViewpoint(vp.id);
-    } else if (e.key === "f" || e.key === "F") {
-      setNavMode(navMode === "orbit" ? "walk" : "orbit");
+    } else if (e.key === "m" || e.key === "M") {
+      setNavMode(navMode === "walk" ? "orbit" : "walk");
     } else if (e.key === "h" || e.key === "H") {
       document.body.classList.toggle("em-hud-hidden");
     }

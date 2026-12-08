@@ -42,6 +42,7 @@ Bistro 与 Dungeon 默认使用低率 SSSR 和 `Fast` XeGTAO。可在「光照�
 | `modules/weather` | 离线程序化山谷、物理天空、云影与空间雾的五组预设 | `npm run demo:weather` | 5187 |
 | `modules/transparency` | 独立 K=4 OIT 材质展厅与手动层叠压力预设 | `npm run demo:transparency` | 5188 |
 | `modules/sea-island` | 程序化海岛空示例：物理天空、三层体积云、高度雾、VSM；岛体、竹林、水面、月夜按阶段接入 | `npm run demo:sea-island` | 5192 |
+| `modules/foliage-lab` | 全链路植被能力实验室：复用 18 种植被原型 + 2 层 GPU 草海，四层写实生态谷、18 物种左 3D/右八面体同框廊、1.2 km LOD/树影跑道、青蓝切换边界热力与 1万–10万株压测 | `npm run demo:foliage-lab` | 5193 |
 
 每个示例目录里的 `example.json` 只描述该示例本身（`id`/`title`/`description`/`tags`），不再有数字分类或全局排序字段。
 
