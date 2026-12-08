@@ -609,7 +609,10 @@ fn gi_surface_cache_sample_indirect_readonly_at_lod(p: vec3f, axis: u32, lod: u3
       if ind.w < 1.0 {
         continue;
       }
-      let bw = select(1.0 - fu, fu, du == 1) * select(1.0 - fv, fv, dv == 1);
+      // Attenuate 1-2 ray newly-birthed SurfaceCache voxels so single-ray sky/dark outliers
+      // cannot stamp 150-250 px cyan/black blobs on disoccluded walls.
+      let convW = saturate((ind.w - 1.0) * (1.0 / 5.0));
+      let bw = select(1.0 - fu, fu, du == 1) * select(1.0 - fv, fv, dv == 1) * max(convW, 0.05);
       if bw <= 1e-4 {
         continue;
       }
@@ -624,8 +627,8 @@ fn gi_surface_cache_sample_indirect_readonly_at_lod(p: vec3f, axis: u32, lod: u3
 }
 
 /** G5 Anchor A2 read-only receiver irradiance entry: queries bilinearly-filtered world-space
- * indirect diffuse irradiance (D = E_ind / PI) for primary disoccluded pixels and thin edges
- * where screen probes lack valid coverage, with +-1 LOD smooth coverage fill and zero cliffs. */
+ * indirect diffuse irradiance (D = E_ind / PI) strictly for genuine screen-probe blind spots,
+ * with +-1 LOD fallback only on true misses (never forcing coarse 0.5-1.0 m cells through thin vaults). */
 fn gi_world_irradiance(p: vec3f, n: vec3f) -> GiWorldIrradianceResult {
   var result: GiWorldIrradianceResult;
   result.diffuse = vec3f(0.0);
@@ -636,23 +639,19 @@ fn gi_world_irradiance(p: vec3f, n: vec3f) -> GiWorldIrradianceResult {
   let lod = u32(clamp(floor(log2(ratio)), 0.0, 4.0));
   let axis = gi_surface_cache_axis(n);
   var sampled = gi_surface_cache_sample_indirect_readonly_at_lod(p, axis, lod);
-  if sampled.w < 0.98 && lod < 4u {
+  if sampled.w < 0.25 && lod < 4u {
     let coarse = gi_surface_cache_sample_indirect_readonly_at_lod(p, axis, lod + 1u);
-    if coarse.w > 1e-4 {
-      let rem = (1.0 - sampled.w) * coarse.w;
-      let total = sampled.w + rem;
-      if total > 1e-4 {
-        sampled = vec4f((sampled.xyz * sampled.w + coarse.xyz * rem) / total, clamp(total, 0.0, 1.0));
-      }
+    if coarse.w > sampled.w {
+      sampled = coarse;
     }
   }
-  if sampled.w < 0.5 && lod > 0u {
+  if sampled.w < 0.25 && lod > 0u {
     let fine = gi_surface_cache_sample_indirect_readonly_at_lod(p, axis, lod - 1u);
     if fine.w > sampled.w {
       sampled = fine;
     }
   }
-  if sampled.w <= 0.05 {
+  if sampled.w < 0.25 {
     return result;
   }
   result.diffuse = sampled.xyz * (1.0 / GI_SURFACE_CACHE_PI);

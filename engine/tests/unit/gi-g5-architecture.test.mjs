@@ -74,7 +74,7 @@ test("G6-P Pass 1/2A/3A/3B/5A/5B WGSL contracts & layout:auto Group 1 exact stat
   assert.match(octSpat, /@workgroup_size\(8, 8, 1\)/);
   assert.match(octSpat, /let planeDist = abs\(dot\(nPos - cPos, cN\)\);/);
   assert.match(octSpat, /if fcLen <= 0\.03 \|\| dot\(fromCenter, cN\) <= 0\.0/);
-  assert.match(octSpat, /let invOmega = 0\.5 \/ omegaSum;/);
+  assert.match(octSpat, /let invOmega = 0\.5 \/ effOmegaRad;/);
 
   const edgeStab = giEdgeStabilizeWgsl();
   assert.match(edgeStab, /fn gi_edge_stabilize\(/);

@@ -70,6 +70,14 @@ test("Whip-motion shader invariants guard GI, ReSTIR, SSSR, and NativeTSR/TAA ag
   const edgeWgsl = giEdgeStabilizeWgsl();
   assert.ok(!edgeWgsl.includes("let worldN = outCoord + vec2i(dx, dy);"));
   assert.ok(edgeWgsl.includes("worldIrr.coverage"));
+  assert.ok(
+    edgeWgsl.indexOf("relDc * invR") < edgeWgsl.indexOf("gi_world_irradiance(worldPos, geoN)"),
+    "on-screen co-depth relief gather must run before 3D SurfaceCache blind-spot fallback"
+  );
+  assert.ok(
+    !edgeWgsl.includes("curHistNorm < 0.08 || curConf < 0.40"),
+    "Stage 2 must never overwrite probe-covered moving walls with coarse SurfaceCache voxels"
+  );
 
   assert.ok(SSSR_TEMPORAL_WGSL.includes("clipped_conf"));
   assert.ok(SSSR_TEMPORAL_WGSL.includes("v_clip.w > 0.05"));

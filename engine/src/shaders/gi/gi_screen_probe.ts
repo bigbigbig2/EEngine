@@ -1244,7 +1244,7 @@ fn gi_screen_probe_screen_resolve(@builtin(global_invocation_id) id: vec3u) {
         let maxCell = vec2i(litDims) - vec2i(1);
         // relErr is already dimensionless relative linear-depth error |dz|/max(z); compare directly
         // against a distance-scaled relative tolerance with 2x2 half-res texel disambiguation.
-        let relTol = clamp(0.03 + 0.0015 * prevClip.w, 0.03, 0.12);
+        let relTol = clamp(0.025 + 0.001 * prevClip.w, 0.025, 0.08);
         var bestErr = 1e9;
         var bestCell = clamp(vec2i(litPos), vec2i(0), maxCell);
         for (var dy = 0; dy <= 1; dy++) {
@@ -1994,19 +1994,20 @@ fn gi_screen_probe_oct_spatial_sh(
   if cellLid == 0u {
     let omegaSum = wg_aux[pBaseCell].y;
     if probeValid && omegaSum > 1e-4 && hasProbeData {
-      // Keep sky-visibility renormalization capped at <= 2x (PI) to kill single-sky-ray cyan flashes,
-      // while allowing bounced wall radiance <= 4x (PI/2) so brand-new whipped walls stay well-lit.
-      let effOmegaRad = max(omegaSum, 1.57079633);
-      let effOmegaSky = max(omegaSum, 3.14159265);
+      let hasCenterHist = wg_center_hist[pSlot] > 0.0;
+      let effHist = select(0.5, wg_center_hist[pSlot], hasCenterHist);
+      let isFreshIsolated = coplanarNbrs < 2u && effHist < 3.0;
+      // Cap missing-solid-angle renormalization: <= 4x on coplanar walls, <= 1x (full 2*PI) on
+      // newly-exposed isolated corbels/bevels so 1 stray sky ray cannot flash a narrow corner bright.
+      let effOmegaRad = select(max(omegaSum, 1.57079633), max(omegaSum, 6.28318530718), isFreshIsolated);
+      let effOmegaSky = select(max(omegaSum, 3.14159265), 6.28318530718, isFreshIsolated);
       let invOmega = 0.5 / effOmegaRad;
       let sh_r = wg_sh_r[pBaseCell] * invOmega;
       let sh_g = wg_sh_g[pBaseCell] * invOmega;
       let sh_b = wg_sh_b[pBaseCell] * invOmega;
-      let skyVis = clamp(wg_aux[pBaseCell].x / effOmegaSky, 0.0, 1.0);
+      let skyVis = clamp(wg_aux[pBaseCell].x / effOmegaSky, 0.0, 1.0) * select(1.0, 0.5, isFreshIsolated);
       let coverage = saturate(omegaSum / 6.28318530718);
       let maxHistory = f32(max(gi_probe_params.flags.w, 1u));
-      let hasCenterHist = wg_center_hist[pSlot] > 0.0;
-      let effHist = select(0.5, wg_center_hist[pSlot], hasCenterHist);
       let histNorm = saturate(effHist / maxHistory);
       let staleAtten = select(1.0, 0.5, wg_center_stale[pSlot] > 0.5);
       let isolatedAtten = select(1.0, 0.55, coplanarNbrs < 2u && effHist < 4.0);
@@ -2589,54 +2590,9 @@ fn gi_edge_stabilize(
         curHistNorm *= inv;
       }
 
-      // Stage 2: Read-only SurfaceCache coverage-gap anchor & soft spike guard (scaled by continuous
-      // bilinear voxel coverage so sparse unbirthed voxels never stamp hard 3D squares on ceilings).
-      var usedWorldFallback = false;
-      if !hasCur || probeCover < 0.75 || curHistNorm < 0.08 || curConf < 0.40 {
-        let worldIrr = gi_world_irradiance(worldPos, geoN);
-        if worldIrr.ready {
-          let wDc = worldIrr.diffuse * GI_PROBE_INTERNAL_SCALE;
-          let wr = vec4f(wDc.r * 0.5, wDc.r * 0.25 * geoN);
-          let wg = vec4f(wDc.g * 0.5, wDc.g * 0.25 * geoN);
-          let wb = vec4f(wDc.b * 0.5, wDc.b * 0.25 * geoN);
-          if !hasCur {
-            cur_r = wr;
-            cur_g = wg;
-            cur_b = wb;
-            curSky = 0.0;
-            curConf = 0.45 * worldIrr.coverage;
-            hasCur = true;
-            usedWorldFallback = true;
-          } else {
-            if gi_px_params.flags.y == 0u && worldIrr.coverage >= 0.45 && (curHistNorm < 0.12 || curConf < 0.40) {
-              let worldLum = dot(max(vec3f(wr.x, wg.x, wb.x), vec3f(0.0)), vec3f(0.2126, 0.7152, 0.0722));
-              let curLum = dot(max(vec3f(cur_r.x, cur_g.x, cur_b.x), vec3f(0.0)), vec3f(0.2126, 0.7152, 0.0722));
-              let spikeCap = max(worldLum * 3.5, 0.002 * GI_PROBE_INTERNAL_SCALE);
-              if curLum > spikeCap {
-                let s = spikeCap / curLum;
-                cur_r *= s;
-                cur_g *= s;
-                cur_b *= s;
-              }
-            }
-            let probeConv = probeCover * saturate(curHistNorm * 16.0) * saturate((curConf - 0.10) / 0.45);
-            let rawCover = select(1.0 - probeConv, (1.0 - probeCover) * 0.5, gi_px_params.flags.y != 0u);
-            // Cap override on probe-covered surfaces to <= 0.30 * coverage so sparse voxel boundaries
-            // never paint hard bright/dark cubes across curved vaults during fast whips.
-            let maxOverride = select(0.75, 0.30, probeCover >= 0.65);
-            let wCover = min(rawCover, maxOverride) * worldIrr.coverage;
-            if wCover > 1e-4 {
-              cur_r = mix(cur_r, wr, wCover);
-              cur_g = mix(cur_g, wg, wCover);
-              cur_b = mix(cur_b, wb, wCover);
-              curSky = mix(curSky, 0.0, wCover * 0.25);
-              curConf = max(curConf, 0.45 * wCover);
-            }
-          }
-        }
-      }
-
-      if (!hasCur || probeCover < 0.65) && !usedWorldFallback && relW > 1e-9 {
+      // Stage 1B: On-screen co-depth relief gather BEFORE any 3D SurfaceCache voxel fallback so thin
+      // creases, arch seams, and corbels inherit clean screen-probe GI instead of through-wall voxels.
+      if (!hasCur || probeCover < 0.65) && relW > 1e-9 {
         let invR = 1.0 / relW;
         let dc = relDc * invR;
         let rr = vec4f(dc.r, 0.0, 0.0, 0.0);
@@ -2658,6 +2614,25 @@ fn gi_edge_stabilize(
           cur_b = mix(cur_b, rb, wRel);
           curSky = mix(curSky, rSky, wRel);
           curConf = max(curConf, rConf * wRel);
+        }
+      }
+
+      // Stage 2: Read-only SurfaceCache last-resort blind-spot anchor strictly when BOTH coplanar
+      // screen probes AND co-depth relief gather have zero coverage (!hasCur). Never overwrite or
+      // spike-clamp probe-covered moving walls with coarse 0.25-0.50 m SurfaceCache voxels (which
+      // project to 150-250 px cyan/black blobs and bleed exterior light through thin vaults/corbels).
+      var usedWorldFallback = false;
+      if !hasCur {
+        let worldIrr = gi_world_irradiance(worldPos, geoN);
+        if worldIrr.ready {
+          let wDc = worldIrr.diffuse * GI_PROBE_INTERNAL_SCALE;
+          cur_r = vec4f(wDc.r * 0.5, wDc.r * 0.25 * geoN);
+          cur_g = vec4f(wDc.g * 0.5, wDc.g * 0.25 * geoN);
+          cur_b = vec4f(wDc.b * 0.5, wDc.b * 0.25 * geoN);
+          curSky = 0.0;
+          curConf = 0.45 * worldIrr.coverage;
+          hasCur = true;
+          usedWorldFallback = true;
         }
       }
 
@@ -2760,13 +2735,12 @@ fn gi_edge_stabilize(
         out_b = mix(prev_b, cur_b, alpha);
         outSky = mix(prevSky, curSky, alpha);
         outConf = select(max(curConf, saturate(outHist / 3.0)), max(curConf, saturate(outHist / 5.0) * 0.85), usedWorldFallback);
-        // Signal convergence reactivity while GI warms up after disocclusion so TSR does not static-lock
-        // transient frame-1 post-whip GI; decays cleanly to 0.0 once outHist >= 6 (zero static cost).
-        let convReact = saturate((6.0 - outHist) / 5.0) * select(0.55, 0.75, usedWorldFallback);
+        // Gentle convergence reactivity while newly disoccluded GI settles (decays cleanly to 0 by outHist >= 4).
+        let convReact = saturate((4.0 - outHist) / 3.0) * select(0.25, 0.50, usedWorldFallback);
         reactivity = max(select(0.0, 0.55, lightingResponse), convReact);
       } else if hasCur {
         outHist = 1.0;
-        reactivity = max(select(0.0, 0.45, lightingResponse), 0.75);
+        reactivity = max(select(0.0, 0.45, lightingResponse), 0.40);
       } else if hasPrev && lightingResponseStage != 1u {
         let rem = prevHist * 0.75 - 1.0;
         if rem >= 1.0 {
