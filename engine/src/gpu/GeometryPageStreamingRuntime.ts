@@ -569,12 +569,26 @@ export class GeometryPageStreamingRuntimeV1 {
     cut: GeometryQueryCut,
     nowMs = performance.now(),
     consumer: object = residency,
+    forceRequeueMissing = false,
   ): number {
     if (cut.descriptor !== residency.descriptor) {
       throw new Error("Query streaming cut belongs to a different Product");
     }
     let cuts = this.#queryCuts.get(consumer);
-    if (cuts?.get(residency.productGeneration) === cut) return 0;
+    if (cuts?.get(residency.productGeneration) === cut) {
+      if (!forceRequeueMissing) {
+        return 0;
+      }
+      const hasMissing = cut.pages.some(
+        (pageId) =>
+          residency.pageLocation(pageId) === undefined ||
+          !residency.queryPageReady(pageId) ||
+          residency.pageRetirementPending(pageId)
+      );
+      if (!hasMissing) {
+        return 0;
+      }
+    }
     const requested = this.requestQueryPages(residency, cut.pages, nowMs, consumer);
     if (!cuts) this.#queryCuts.set(consumer, (cuts = new Map()));
     cuts.set(residency.productGeneration, cut);
@@ -635,7 +649,11 @@ export class GeometryPageStreamingRuntimeV1 {
     products.set(generation, next);
     const demands = [];
     for (const pageId of pages) {
-      if (residency.pageLocation(pageId) !== undefined && residency.queryPageReady(pageId)) {
+      if (
+        residency.pageLocation(pageId) !== undefined &&
+        residency.queryPageReady(pageId) &&
+        !residency.pageRetirementPending(pageId)
+      ) {
         continue;
       }
       demands.push({

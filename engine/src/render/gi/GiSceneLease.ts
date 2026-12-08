@@ -211,9 +211,13 @@ export class GiSceneLease {
       if (existingCut === undefined) {
         entry.set.encode(command, frameIndex);
         missingCuts = true;
-      } else if (!pending.requested[index] && streaming !== undefined) {
-        streaming.requestQueryCut(entry.product, existingCut, performance.now(), entry.set);
-        pending.requested[index] = true;
+      } else if (streaming !== undefined && entry.product.publicationActive) {
+        if (!pending.requested[index]) {
+          streaming.requestQueryCut(entry.product, existingCut, performance.now(), entry.set);
+          pending.requested[index] = true;
+        } else if (!entry.product.queryPagesAvailable(existingCut.pages)) {
+          streaming.requestQueryCut(entry.product, existingCut, performance.now(), entry.set, true);
+        }
       }
     }
     if (!missingCuts) {
@@ -248,6 +252,9 @@ export class GiSceneLease {
     ).then(
       () => this.tryBuild(pending),
       (error) => {
+        if (this.pending === pending) {
+          this.abandon(pending);
+        }
         this.failure = error;
       }
     );
@@ -362,6 +369,9 @@ export class GiSceneLease {
         pending.building = false;
       },
       (error) => {
+        if (this.pending === pending) {
+          this.abandon(pending);
+        }
         this.failure = error;
       }
     );
@@ -415,18 +425,42 @@ export class GiSceneLease {
       this.abandon(pending);
       return;
     }
-    const ready = pending.sets.every(({ product }, index) =>
-      cuts[index]!.pages.every((page) => product.queryPageReady(page) && product.pageLocation(page) !== undefined)
-    );
+    const ready = pending.sets.every(({ product }, index) => product.queryPagesAvailable(cuts[index]!.pages));
     if (!ready) {
+      const streaming = this.streaming();
+      if (streaming !== undefined) {
+        for (let index = 0; index < pending.sets.length; index++) {
+          const entry = pending.sets[index]!;
+          if (entry.product.publicationActive && !entry.product.queryPagesAvailable(cuts[index]!.pages)) {
+            streaming.requestQueryCut(entry.product, cuts[index]!, performance.now(), entry.set, true);
+          }
+        }
+      }
       return;
     }
     if (pending.tier === "fine" && allCoarse) {
       this.coarseSufficient = true;
     }
     const publishedTier: "coarse" | "fine" = pending.tier === "fine" && !allCoarse ? "fine" : "coarse";
-    pending.building = true;
-    const leases = pending.sets.map(({ product }, index) => product.retainQueryGeometry(undefined, undefined, cuts[index]!));
+    const leases: GeometryQueryGeometryLease[] = [];
+    try {
+      for (let index = 0; index < pending.sets.length; index++) {
+        leases.push(pending.sets[index]!.product.retainQueryGeometry(undefined, undefined, cuts[index]!));
+      }
+    } catch (error) {
+      for (const lease of leases) {
+        lease.release();
+      }
+      if (error instanceof RangeError && this.pending === pending && this.stepDownFineCut(pending)) {
+        this.abandon(pending);
+        return;
+      }
+      // Transient streaming candidate-state or page-retirement race: retry cleanly on the next frame.
+      if (!pending.sets.every(({ product }, index) => product.queryPagesAvailable(cuts[index]!.pages))) {
+        return;
+      }
+      throw error;
+    }
     const minimumIndexBytes = leases.reduce(
       (total, lease) =>
         total +
@@ -442,6 +476,7 @@ export class GiSceneLease {
       this.abandon(pending);
       return;
     }
+    pending.building = true;
     const extent = pending.window.half;
     const center = pending.window.center;
     const domain: GiSceneQueryDomain = {
@@ -509,6 +544,9 @@ export class GiSceneLease {
     })().catch((error) => {
       for (const lease of leases) {
         lease.release();
+      }
+      if (this.pending === pending) {
+        this.abandon(pending);
       }
       this.failure = error;
     });

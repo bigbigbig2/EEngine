@@ -818,7 +818,7 @@ fn gi_surface_cache_decay(@builtin(global_invocation_id) id: vec3u) {
     let lifeVal = old & 0xffffu;
     let state = (old >> 16u) & 3u;
     let queried = (old & GI_SURFACE_CACHE_QUERIED_BIT) != 0u;
-    let staleNew = state == GI_SURFACE_CACHE_STATE_NEW && !queried && lifeVal <= GI_SURFACE_CACHE_LIFE - 16u;
+    let staleNew = state == GI_SURFACE_CACHE_STATE_NEW && !queried && lifeVal <= GI_SURFACE_CACHE_LIFE - 48u;
     if (!queried && lifeVal <= 1u) || staleNew {
       atomicStore(&gi_surface_cache_keys[i], 0u);
       atomicStore(&gi_surface_cache_life[i], 0u);

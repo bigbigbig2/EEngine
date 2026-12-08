@@ -1120,12 +1120,15 @@ export class VirtualGeometryResidency {
   queryPageReady(pageId: number): boolean {
     return this.#pageInfluence.get(pageId)?.queryBytes !== undefined;
   }
+  pageRetirementPending(pageId: number): boolean {
+    return this.#requestedRetirements.has(pageId);
+  }
   /** All-or-nothing acquisition from the committed view or the exact command's
    * frame-readable candidate. Abort revokes candidate leases before slot reuse. */
-  queryPagesAvailable(pageIds: readonly number[], command: GPUCommandContext): boolean {
+  queryPagesAvailable(pageIds: readonly number[], command?: GPUCommandContext): boolean {
     if (
       this.#destroyed ||
-      command.closed ||
+      command?.closed ||
       (this.#candidateState !== undefined && this.#candidateState.command !== command)
     ) {
       return false;
@@ -1135,7 +1138,9 @@ export class VirtualGeometryResidency {
         this.queryPageReady(pageId) &&
         !this.#requestedRetirements.has(pageId) &&
         (this.#pageLocations.has(pageId) ||
-          (this.#candidateState?.pageIds.includes(pageId) === true && this.#stagedPages.has(pageId)))
+          (command !== undefined &&
+            this.#candidateState?.pageIds.includes(pageId) === true &&
+            this.#stagedPages.has(pageId)))
     );
   }
 
