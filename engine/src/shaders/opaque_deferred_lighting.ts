@@ -249,8 +249,9 @@ fn deferred_env_ao_screen(pixel: vec2u, dims: vec2u, reverse_z: f32) -> f32 {
   let r1 = abs(reverse_z - s1.y) / max(max(reverse_z, s1.y), 1.0e-6);
   let r2 = abs(reverse_z - s2.y) / max(max(reverse_z, s2.y), 1.0e-6);
   let r3 = abs(reverse_z - s3.y) / max(max(reverse_z, s3.y), 1.0e-6);
-  // Strict depth gate (r < 0.12) + neutral unoccluded fallback prevents dark background wall AO from
-  // bleeding as 2x2 black sawtooth teeth onto foreground column/arch silhouettes during camera motion.
+  // Strict depth gate (r < 0.12) keeps foreground column silhouettes free of dark background AO sawtooth,
+  // while concave creases/corbel lips (not isolated in front of far background) inherit closest valid tap
+  // instead of flashing bright unoccluded 1.0 white rims.
   let w0 = sw0 * select(0.0, 1.0 / (1.0 + (r0 * 24.0) * (r0 * 24.0)), s0.y > 0.0 && r0 < 0.12);
   let w1 = sw1 * select(0.0, 1.0 / (1.0 + (r1 * 24.0) * (r1 * 24.0)), s1.y > 0.0 && r1 < 0.12);
   let w2 = sw2 * select(0.0, 1.0 / (1.0 + (r2 * 24.0) * (r2 * 24.0)), s2.y > 0.0 && r2 < 0.12);
@@ -258,6 +259,16 @@ fn deferred_env_ao_screen(pixel: vec2u, dims: vec2u, reverse_z: f32) -> f32 {
   let wsum = w0 + w1 + w2 + w3;
   if (wsum > 1.0e-4) {
     return (s0.x * w0 + s1.x * w1 + s2.x * w2 + s3.x * w3) / wsum;
+  }
+  var best_r = 1.0e9;
+  var best_ao = 1.0;
+  let max_z = max(max(s0.y, s1.y), max(s2.y, s3.y));
+  if (s0.y > 0.0 && r0 < best_r) { best_r = r0; best_ao = s0.x; }
+  if (s1.y > 0.0 && r1 < best_r) { best_r = r1; best_ao = s1.x; }
+  if (s2.y > 0.0 && r2 < best_r) { best_r = r2; best_ao = s2.x; }
+  if (s3.y > 0.0 && r3 < best_r) { best_r = r3; best_ao = s3.x; }
+  if (best_r < 0.30 && reverse_z <= max_z * 1.12) {
+    return best_ao;
   }
   return 1.0;
 }
@@ -307,7 +318,14 @@ fn deferred_env_ao_directional(pixel: vec2u, dims: vec2u, reverse_z: f32, normal
     if (wsum > 1.0e-4) {
       decoded = (d0 * w.x + d1 * w.y + d2 * w.z + d3 * w.w) / wsum;
     } else {
-      decoded = vec4f(0.0, 0.0, -1.0, 1.0);
+      var best_r = 1.0e9;
+      var best_dec = vec4f(0.0, 0.0, -1.0, 1.0);
+      let max_z = max(max(z0, z1), max(z2, z3));
+      if (z0 > 0.0 && r0 < best_r) { best_r = r0; best_dec = d0; }
+      if (z1 > 0.0 && r1 < best_r) { best_r = r1; best_dec = d1; }
+      if (z2 > 0.0 && r2 < best_r) { best_r = r2; best_dec = d2; }
+      if (z3 > 0.0 && r3 < best_r) { best_r = r3; best_dec = d3; }
+      decoded = select(vec4f(0.0, 0.0, -1.0, 1.0), best_dec, best_r < 0.30 && reverse_z <= max_z * 1.12);
     }
   }
   var bent_normal = normal;
@@ -3079,7 +3097,7 @@ ${
 ${allowAmbientFill ? `@group(1) @binding(${NATIVE_AMBIENT_FILL_BINDING}) var<uniform> ambient_fill: AmbientFillUniform;` : ""}
 ${
   gi
-    ? /* wgsl */ `const NATIVE_GI_REACTIVE: f32 = 0.65;
+    ? /* wgsl */ `const NATIVE_GI_REACTIVE: f32 = 0.35;
 const NATIVE_GI_UNRESOLVED_SKY: f32 = 0.002;
 @group(1) @binding(17) var half_gi_diff: texture_2d<f32>;
 @group(1) @binding(18) var half_gi_spec: texture_2d<f32>;
@@ -3118,6 +3136,10 @@ fn deferred_upsample_half_gi(
   var best_slot = 0u;
   var best_cr = vec2f(0.0);
   var has_best = false;
+  var soft_rel = 1.0e9;
+  var soft_slot = 0u;
+  var soft_cr = vec2f(0.0);
+  var has_soft = false;
   let inv_z = 1.0 / max(view_depth, 0.05);
   for (var t = 0u; t < 4u; t++) {
     let tx = t & 1u;
@@ -3137,6 +3159,11 @@ fn deferred_upsample_half_gi(
       best_slot = slot;
       best_cr = m4.zw;
       has_best = true;
+    } else if (rel_z < soft_rel && rel_z < 0.18) {
+      soft_rel = rel_z;
+      soft_slot = slot;
+      soft_cr = m4.zw;
+      has_soft = true;
     }
     let nd2 = nd * nd;
     let nw = nd2 * nd2;
@@ -3162,6 +3189,12 @@ fn deferred_upsample_half_gi(
     out.diff_valid = wg_gi_diff[best_slot];
     out.spec_sky = wg_gi_spec[best_slot];
     out.conf_reactive = best_cr;
+    return out;
+  }
+  if (has_soft) {
+    out.diff_valid = wg_gi_diff[soft_slot];
+    out.spec_sky = wg_gi_spec[soft_slot];
+    out.conf_reactive = soft_cr;
     return out;
   }
   out.diff_valid = ${H4}(${H}(0.0), ${H}(0.0), ${H}(0.0), ${H}(0.0));
