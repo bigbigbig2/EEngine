@@ -1,0 +1,80 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import "../webgpu-test-globals.mjs";
+import {
+  STREAMING_CAMERA_WORDS,
+  STREAMING_CUT_ROTATION,
+  streamingCameraMotionIntensity,
+  streamingCameraState
+} from "../../.test-dist/render/pipeline/StreamingCamera.js";
+import {
+  RESTIR_DI_GLOSSY_R_MIN,
+  RESTIR_DI_GLOSSY_R_MAX
+} from "../../.test-dist/shaders/restir_di.js";
+import {
+  giScreenProbeScreenTraceWgsl,
+  giEdgeStabilizeWgsl
+} from "../../.test-dist/shaders/gi/gi_screen_probe.js";
+import { SSSR_TEMPORAL_WGSL } from "../../.test-dist/shaders/sssr/sssr_temporal.js";
+import {
+  NATIVE_TAA_WGSL,
+  NATIVE_TSR_ACCUMULATE_WGSL
+} from "../../.test-dist/render/temporal/NativeTaaRuntime.js";
+
+function makeCamera(yawRad, x = 0, y = 0, z = 0) {
+  const c = Math.cos(yawRad);
+  const s = Math.sin(yawRad);
+  const worldMatrix = new Float32Array([
+    c, 0, -s, 0,
+    0, 1, 0, 0,
+    s, 0, c, 0,
+    x, y, z, 1
+  ]);
+  const projectionMatrix = new Float32Array([
+    1, 0, 0, 0,
+    0, 1, 0, 0,
+    0, 0, 0, -1,
+    0, 0, 0.1, 0
+  ]);
+  return { worldMatrix, projectionMatrix };
+}
+
+test("StreamingCamera treats fast 45-deg whips as moving without cancelling requests and deadzones micro-nudges", () => {
+  assert.ok(STREAMING_CUT_ROTATION >= (70 * Math.PI) / 180);
+  const prev = new Float32Array(STREAMING_CAMERA_WORDS);
+  const baseCam = makeCamera(0);
+  assert.equal(streamingCameraState(undefined, baseCam, prev), "cut");
+
+  // Micro-nudge (0.05 deg) stays inside SSE motion deadzone.
+  const microCam = makeCamera((0.05 * Math.PI) / 180);
+  assert.equal(streamingCameraMotionIntensity(prev, microCam), 0);
+
+  // Fast 45-deg mouse whip stays "moving" (does NOT fire "cut" that cancels geometry streaming).
+  const whipCam = makeCamera((45 * Math.PI) / 180);
+  assert.equal(streamingCameraMotionIntensity(prev, whipCam), 1);
+  const out = new Float32Array(prev);
+  assert.equal(streamingCameraState(prev, whipCam, out), "moving");
+
+  // True 90-deg teleport snap still triggers "cut".
+  const snapCam = makeCamera((90 * Math.PI) / 180);
+  const out2 = new Float32Array(prev);
+  assert.equal(streamingCameraState(prev, snapCam, out2), "cut");
+});
+
+test("Whip-motion shader invariants guard GI, ReSTIR, SSSR, and NativeTSR/TAA against regressions", () => {
+  assert.ok(RESTIR_DI_GLOSSY_R_MIN >= 0.35 && RESTIR_DI_GLOSSY_R_MAX >= 0.5);
+
+  const traceWgsl = giScreenProbeScreenTraceWgsl(false, 4);
+  assert.ok(traceWgsl.includes("STRATIFIED_4X4"));
+
+  const edgeWgsl = giEdgeStabilizeWgsl();
+  assert.ok(!edgeWgsl.includes("let worldN = outCoord + vec2i(dx, dy);"));
+  assert.ok(edgeWgsl.includes("worldIrr.coverage"));
+
+  assert.ok(SSSR_TEMPORAL_WGSL.includes("clipped_conf"));
+  assert.ok(SSSR_TEMPORAL_WGSL.includes("v_clip.w > 0.05"));
+
+  assert.ok(NATIVE_TSR_ACCUMULATE_WGSL.includes("textureLoad(dilated_velocity, vel_px, 0)"));
+  assert.ok(NATIVE_TSR_ACCUMULATE_WGSL.includes("min(1.38"));
+  assert.ok(NATIVE_TAA_WGSL.includes("vel_decay_1x"));
+});

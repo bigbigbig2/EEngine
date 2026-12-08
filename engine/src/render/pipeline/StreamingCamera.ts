@@ -12,8 +12,29 @@ export const STREAMING_CAMERA_WORDS = 32;
  * Ordinary walking/turning is "moving" and keeps its requests.
  */
 export const STREAMING_CUT_TRANSLATION = 5;
-export const STREAMING_CUT_ROTATION = (30 * Math.PI) / 180;
+export const STREAMING_CUT_ROTATION = (75 * Math.PI) / 180;
 export const STREAMING_CUT_PROJECTION = 0.05;
+
+/** Computes normalized camera motion intensity in [0, 1] for smooth dynamic SSE scaling.
+ * Micro-nudges (< ~0.3 deg/frame and < 1 cm/frame) stay at 0 so small shakes never pop LOD. */
+export function streamingCameraMotionIntensity(
+  previous: Float32Array | undefined,
+  camera: PerspectiveCamera
+): number {
+  if (previous === undefined) {
+    return 0;
+  }
+  const world = camera.worldMatrix;
+  const moved = Math.hypot(world[12]! - previous[12]!, world[13]! - previous[13]!, world[14]! - previous[14]!);
+  const a = Math.hypot(world[8]!, world[9]!, world[10]!);
+  const b = Math.hypot(previous[8]!, previous[9]!, previous[10]!);
+  const cosine = (world[8]! * previous[8]! + world[9]! * previous[9]! + world[10]! * previous[10]!) / Math.max(1e-12, a * b);
+  const turned = Math.acos(Math.max(-1, Math.min(1, cosine)));
+  // Deadzone: 0.3 deg (~0.0052 rad) / 0.01 m; full scale at 4.0 deg (~0.070 rad) / 0.35 m.
+  const rotNorm = Math.max(0, Math.min(1, (turned - 0.0052) / (0.07 - 0.0052)));
+  const moveNorm = Math.max(0, Math.min(1, (moved - 0.01) / (0.35 - 0.01)));
+  return Math.max(rotNorm, moveNorm);
+}
 
 /**
  * Classifies this frame's camera against `previous` and writes the current
@@ -43,7 +64,7 @@ export function streamingCameraState(
     }
     if (moved > STREAMING_CUT_TRANSLATION || turned > STREAMING_CUT_ROTATION || projected > STREAMING_CUT_PROJECTION) {
       state = "cut";
-    } else if (changed || projected > 0) {
+    } else if (moved > 1e-4 || turned > 5e-4 || projected > 1e-5) {
       state = "moving";
     }
   }
@@ -54,7 +75,7 @@ export function streamingCameraState(
 
 /** Main-thread page staging budget per completed frame, by streaming phase. */
 export const STARTUP_STAGING_BUDGET_MS = 6;
-export const MOVING_STAGING_BUDGET_MS = 3;
+export const MOVING_STAGING_BUDGET_MS = 5;
 export const STABLE_STAGING_BUDGET_MS = 8;
 
 /** Coarse models admitted per streaming publication once the world draws. */

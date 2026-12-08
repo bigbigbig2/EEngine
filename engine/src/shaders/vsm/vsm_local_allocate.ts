@@ -29,11 +29,13 @@ struct DirtyPagesBuffer {
   works: array<LocalVsmDirtyWork>,
 }
 
-// Reuses draw_items buffer during allocation as transient miss queue & free-slot list:
-//   [0] = miss_count, [1] = free_count, [2] = lru_count, [3] = reserved
-//   [4 .. 4 + maxSlots*2): miss records (entry, priority)
-//   placed in upper half [131072 ..]: free slot indices + lru slot indices
+// Reuses draw_items buffer during allocation as transient miss queues & free-slot list:
+//   [0] = fine_miss_count, [1] = free_count, [2] = lru_count, [3] = coarse_miss_count (mip >= 3)
+//   [4 .. 65536): fine miss records (entry, priority), max 32766 entries
+//   [65536 .. 131072): coarse fallback miss records (mip 3/4, allocated strictly FIRST so no light leaks!)
+//   [131072 ..]: free slot indices + lru slot indices
 const SCRATCH_MISS_BASE: u32 = 4u;
+const SCRATCH_COARSE_BASE: u32 = 65536u;
 const SCRATCH_FREE_BASE: u32 = 131072u;
 const SCRATCH_LRU_BASE: u32 = 147456u;
 
@@ -209,11 +211,22 @@ fn touch_and_collect_misses(@builtin(global_invocation_id) gid: vec3u) {
     }
 
     if (!hit) {
-      let miss_idx = atomicAdd(&scratch[0], 1u);
-      if (miss_idx < 65536u) {
-        let prio = max(priority_table[entry], 1u);
-        atomicStore(&scratch[SCRATCH_MISS_BASE + miss_idx * 2u], entry);
-        atomicStore(&scratch[SCRATCH_MISS_BASE + miss_idx * 2u + 1u], prio);
+      let prio = max(priority_table[entry], 1u);
+      let local_idx = entry % LOCAL_VSM_FACE_STRIDE;
+      // Route coarse fallback mips (mip 3/4: local_idx >= 1344) into the priority-0 queue so
+      // every visible local light gets shadow coverage before fine mip-0 pages consume the 256 slots.
+      if (local_idx >= 1344u) {
+        let c_idx = atomicAdd(&scratch[3], 1u);
+        if (c_idx < 32768u) {
+          atomicStore(&scratch[SCRATCH_COARSE_BASE + c_idx * 2u], entry);
+          atomicStore(&scratch[SCRATCH_COARSE_BASE + c_idx * 2u + 1u], prio);
+        }
+      } else {
+        let miss_idx = atomicAdd(&scratch[0], 1u);
+        if (miss_idx < 32766u) {
+          atomicStore(&scratch[SCRATCH_MISS_BASE + miss_idx * 2u], entry);
+          atomicStore(&scratch[SCRATCH_MISS_BASE + miss_idx * 2u + 1u], prio);
+        }
       }
     }
   }
@@ -244,7 +257,9 @@ fn collect_free_slots(@builtin(global_invocation_id) gid: vec3u) {
 @compute @workgroup_size(64)
 fn allocate_and_emit_dirty(@builtin(global_invocation_id) gid: vec3u) {
   let miss_idx = gid.x;
-  let miss_count = min(atomicLoad(&scratch[0]), 65536u);
+  let coarse_count = min(atomicLoad(&scratch[3]), 32768u);
+  let fine_count = min(atomicLoad(&scratch[0]), 32766u);
+  let miss_count = coarse_count + fine_count;
   if (miss_idx >= miss_count) {
     return;
   }
@@ -267,7 +282,11 @@ fn allocate_and_emit_dirty(@builtin(global_invocation_id) gid: vec3u) {
     evicted = true;
   }
 
-  let entry = atomicLoad(&scratch[SCRATCH_MISS_BASE + miss_idx * 2u]);
+  let entry = select(
+    atomicLoad(&scratch[SCRATCH_MISS_BASE + (miss_idx - coarse_count) * 2u]),
+    atomicLoad(&scratch[SCRATCH_COARSE_BASE + miss_idx * 2u]),
+    miss_idx < coarse_count
+  );
   let coords = decode_entry_coords(entry);
   let face = coords.x;
   let mip = coords.y;
