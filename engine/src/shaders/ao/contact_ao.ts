@@ -124,8 +124,9 @@ fn contact_ao_sample_position(
   radius: f32
 ) -> vec3f {
   let clamped_uv = clamp(uv, vec2f(0.0), vec2f(0.999999));
-  // Near-field offsets (mip == 0, <= 10 px): sample exact full-res depth32float at texel center.
-  // Avoids same-2x2-cell min-depth aliasing that caused severe left-wall/ceiling self-occlusion.
+  // Near-field offsets (mip == 0, <= 4.5 px): sample exact full-res depth32float at texel center.
+  // Beyond 4.5 px (> 2.25 half-res texels), affine planar d_mid on half-res depth_pyramid stays
+  // self-occlusion-free with 4x better L2 locality.
   if (mip == 0u) {
     let px = clamp(vec2i(floor(clamped_uv * vec2f(full_dims))), vec2i(0), vec2i(full_dims) - vec2i(1));
     let exact_uv = (vec2f(px) + vec2f(0.5)) * params.xe.viewport.zw;
@@ -328,7 +329,7 @@ fn main(
         let offset_px = s * omega;
         let offset_len = length(offset_px);
         let mip_level = clamp(log2(max(offset_len, 1.0e-20)) - params.xe.main.w, 1.0, 5.0);
-        let mip = select(min(4u, u32(floor(mip_level + 0.5))), 0u, offset_len <= 10.0);
+        let mip = select(min(4u, u32(floor(mip_level + 0.5))), 0u, offset_len <= 4.5);
         let offset_uv = round(offset_px) * params.xe.viewport.zw;
         let uv0 = uv + offset_uv;
         let uv1 = uv - offset_uv;
@@ -399,9 +400,9 @@ fn main(
   }
   workgroupBarrier();
 
-  // Full 16x16 active tile performs plane- and normal-aware 5x5 LDS bilateral denoise
-  // (0 VRAM reads, 0 extra LDS bytes): smooths 64x64 Hilbert blue-noise cleanly on grazing
-  // flat walls while keeping 90-degree crevices and convex edges razor-sharp.
+  // Full 16x16 active tile performs plane- and normal-aware 13-tap 5x5 diamond LDS bilateral
+  // denoise (0 VRAM reads, 0 exp() SFU ops, hoisted view-ray deltas): smooths Hilbert blue-noise
+  // cleanly on grazing flat walls while keeping 90-degree crevices and convex edges razor-sharp.
   if (any(raw_coord < vec2i(0)) || any(raw_coord >= vec2i(out_dims))) {
     return;
   }
@@ -410,9 +411,11 @@ fn main(
   ${directional ? "var final_bent = bent_raw;" : ""}
   if (view_z_store > 0.0) {
     let center_uv = (vec2f(pixel) + vec2f(0.5)) * params.xe.viewport.zw;
-    let center_pos = xe_view_position(center_uv, view_z_store);
-    let plane_tol = max(0.015 * params.xe.effect.x, view_z_store * 0.008);
-    let group_origin = vec2i(group_id.xy * ${CONTACT_AO_WG_SIZE}u);
+    let center_ray = params.xe.ndc_to_view.xy * center_uv + params.xe.ndc_to_view.zw;
+    let step_ray = params.xe.ndc_to_view.xy * (f32(${rate}u) * params.xe.viewport.zw);
+    let center_pos = vec3f(center_ray * view_z_store, view_z_store);
+    let inv_plane_tol = 1.0 / max(0.015 * params.xe.effect.x, view_z_store * 0.008);
+    let inv_z_scale = 10.0 / max(view_z_store, 0.05);
     var wsum = 0.0;
     ${directional ? "var sum_val = vec4f(0.0);" : "var sum_vis = 0.0;"}
     for (var dy = -2; dy <= 2; dy++) {
@@ -421,7 +424,8 @@ fn main(
         continue;
       }
       let ny = u32(sy);
-      for (var dx = -2; dx <= 2; dx++) {
+      let max_dx = 2 - abs(dy);
+      for (var dx = -max_dx; dx <= max_dx; dx++) {
         let sx = i32(local_id.x) + dx;
         if (sx < 0 || sx >= ${CONTACT_AO_WG_SIZE}) {
           continue;
@@ -443,16 +447,14 @@ fn main(
         if (nd < 0.72) {
           continue;
         }
-        let n_coord = clamp(group_origin + vec2i(sx, sy), vec2i(0), vec2i(out_dims) - vec2i(1));
-        let n_full = min(vec2u(n_coord) * ${rate}u, full_dims - vec2u(1u));
-        let n_uv = (vec2f(n_full) + vec2f(0.5)) * params.xe.viewport.zw;
-        let n_pos = xe_view_position(n_uv, sz);
+        let n_ray = center_ray + vec2f(f32(dx), f32(dy)) * step_ray;
+        let n_pos = vec3f(n_ray * sz, sz);
         let plane_err = max(abs(dot(n_pos - center_pos, normal)), abs(dot(center_pos - n_pos, sn)));
-        let rel_plane = plane_err / max(plane_tol, 1.0e-5);
+        let rel_plane = plane_err * inv_plane_tol;
         let pw = 1.0 / (1.0 + rel_plane * rel_plane);
-        let rel_d = abs(sz - view_z_store) / max(view_z_store, 0.05);
-        let dw = 1.0 / (1.0 + (rel_d * 10.0) * (rel_d * 10.0));
-        let sw = exp(-0.22 * f32(dx * dx + dy * dy));
+        let rel_d = abs(sz - view_z_store) * inv_z_scale;
+        let dw = 1.0 / (1.0 + rel_d * rel_d);
+        let sw = 1.0 / (1.0 + 0.25 * f32(dx * dx + dy * dy));
         let nd2 = nd * nd;
         let nd4 = nd2 * nd2;
         let nd8 = nd4 * nd4;

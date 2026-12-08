@@ -77,6 +77,7 @@ function envProfileKey(profile: OpaqueDeferredLightingDescriptorProfile): string
   const hasCoat = profile.hasCoat !== false;
   const hasTranslucency = profile.hasTranslucency !== false;
   const ambientFill = profile.ambientFill !== false;
+  const debugView = profile.debugView === true;
   return [
     Number(profile.physicalSun),
     Number(sunShadows),
@@ -87,7 +88,8 @@ function envProfileKey(profile: OpaqueDeferredLightingDescriptorProfile): string
     profile.reflections,
     Number(hasCoat),
     Number(hasTranslucency),
-    Number(ambientFill)
+    Number(ambientFill),
+    Number(debugView)
   ].join("/");
 }
 
@@ -1575,6 +1577,7 @@ export class OpaqueDeferredLightingPass {
       readonly hasCoat?: boolean;
       readonly hasTranslucency?: boolean;
       readonly hasAmbientFill?: boolean;
+      readonly hasDebugView?: boolean;
       readonly reflectionResolved?: SssrResolvedProduct;
     }
   ): void {
@@ -1953,6 +1956,7 @@ export class OpaqueDeferredLightingPass {
     const hasCoat = frame.hasCoat ?? frame.profile.hasCoat ?? true;
     const hasTranslucency = frame.hasTranslucency ?? frame.profile.hasTranslucency ?? true;
     const ambientFill = frame.hasAmbientFill ?? frame.profile.ambientFill ?? false;
+    const debugView = frame.hasDebugView ?? frame.profile.debugView ?? false;
     const envProfile: OpaqueDeferredLightingDescriptorProfile =
       sunShadows === (frame.profile.sunShadows === true) &&
       envBendSss === (frame.profile.bendSss === true) &&
@@ -1960,7 +1964,8 @@ export class OpaqueDeferredLightingPass {
       effectiveReflections === frame.profile.reflections &&
       hasCoat === (frame.profile.hasCoat !== false) &&
       hasTranslucency === (frame.profile.hasTranslucency !== false) &&
-      ambientFill === (frame.profile.ambientFill !== false)
+      ambientFill === (frame.profile.ambientFill !== false) &&
+      debugView === (frame.profile.debugView === true)
         ? frame.profile
         : {
             ...frame.profile,
@@ -1970,7 +1975,8 @@ export class OpaqueDeferredLightingPass {
             reflections: effectiveReflections,
             hasCoat,
             hasTranslucency,
-            ambientFill
+            ambientFill,
+            debugView
           };
     const compiledEnv = this.ensureEnvSync(envProfile);
     const reflections = effectiveReflections !== "off" && frame.reflectionResolved !== undefined;
