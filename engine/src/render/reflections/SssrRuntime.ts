@@ -215,6 +215,8 @@ export class SssrRuntime {
   private readonly initializationFence: Promise<void>;
   private readonly opticalPreparation = new Map<string, Promise<void>>();
   private readonly scratch = new ArrayBuffer(SSSR_UNIFORM_BYTES);
+  private readonly scratchU32 = new Uint32Array(this.scratch);
+  private readonly scratchF32 = new Float32Array(this.scratch);
   private readonly previousViewProjection = new Float32Array(16);
   private readonly previousInverseProjection = new Float32Array(16);
   private readonly previousView = new Float32Array(16);
@@ -821,8 +823,8 @@ export class SssrRuntime {
 
   private packFrame(pending: PendingFrame): void {
     const { input, set, historyValid, maxAlpha, strength } = pending;
-    const uints = new Uint32Array(this.scratch);
-    const floats = new Float32Array(this.scratch);
+    const uints = this.scratchU32;
+    const floats = this.scratchF32;
     const mirrorPipe = this.mirrorFallbackPipelineFor(input);
     const hasGi = input.gi !== null && input.gi !== undefined;
     const hasFog = Boolean(input.atmosphere && input.fog?.enabled);

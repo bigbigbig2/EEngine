@@ -342,13 +342,16 @@ function invalidationReason(
 }
 
 function invalidateState(state: MutableHistoryState, reason: TemporalHistoryInvalidationReason): void {
+  const countsAsReset = state.valid || state.invalidationCount === 0;
   state.valid = false;
   state.produced = false;
   state.committedPreExposure = null;
   state.lastReadValid = false;
   state.lastReadPreExposureScale = 0;
   state.revision++;
-  state.invalidationCount++;
+  if (countsAsReset) {
+    state.invalidationCount++;
+  }
   state.lastInvalidationReason = reason;
 }
 

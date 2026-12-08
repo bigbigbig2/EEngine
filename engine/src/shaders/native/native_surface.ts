@@ -2061,10 +2061,13 @@ ${
 }
 ${
   program.virtualTextures
-    ? `  native_vt_pixel = pixel;\n  ${fastSurfaceVt ? "native_vt_feedback_active = ((pixel.x ^ settings.dimensions.z) & 7u) == 0u && ((pixel.y ^ (settings.dimensions.z >> 3u)) & 7u) == 0u;\n  native_vt_miss_active = ((pixel.x ^ settings.dimensions.z) & 1u) == 0u && ((pixel.y ^ (settings.dimensions.z >> 1u)) & 1u) == 0u;" : "native_vt_feedback_active = ((pixel.x ^ settings.dimensions.z) & 1u) == 0u && ((pixel.y ^ (settings.dimensions.z >> 1u)) & 1u) == 0u;\n  native_vt_miss_active = native_vt_feedback_active;"}
+    ? `  native_vt_pixel = pixel;
+  native_vt_frame = settings.dimensions.z;
+  ${fastSurfaceVt ? "native_vt_feedback_active = ((pixel.x ^ settings.dimensions.z) & 7u) == 0u && ((pixel.y ^ (settings.dimensions.z >> 3u)) & 7u) == 0u;\n  native_vt_miss_active = ((pixel.x ^ settings.dimensions.z) & 1u) == 0u && ((pixel.y ^ (settings.dimensions.z >> 1u)) & 1u) == 0u;" : "native_vt_feedback_active = ((pixel.x ^ settings.dimensions.z) & 1u) == 0u && ((pixel.y ^ (settings.dimensions.z >> 1u)) & 1u) == 0u;\n  native_vt_miss_active = native_vt_feedback_active;"}
   ${program.virtualTextureScreenPriority ? "native_vt_important = all(abs(vec2f(pixel) + vec2f(0.5) - vec2f(settings.dimensions.xy) * 0.5) < vec2f(settings.dimensions.xy) * 0.25);" : ""}\n`
     : ""
 }
+${evaluatorSource.includes("eengine_mip_bias_grad_scale") ? "  eengine_mip_bias_grad_scale = exp2(bitcast<f32>(settings.source.x));\n" : ""}
 ${evaluation}
 ${
   deferred

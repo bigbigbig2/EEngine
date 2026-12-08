@@ -1745,6 +1745,9 @@ export class Renderer {
   }> | null = null;
   private readonly _graphCache = new CompiledFrameGraphCache(8);
   private readonly _programCache = new FrameProgramCache(8);
+  private _vtPrevKey = "";
+  private readonly _vtPrevVp = new Float64Array(16);
+  private _vtHasPrevVp = false;
   private _hotSwapEpoch = 0;
   protected deviceEpoch = 1;
   packed_visibility_sse_threshold = 4;
@@ -3268,6 +3271,9 @@ export class Renderer {
       }
     } else {
       fence = this.device.queue.onSubmittedWorkDone();
+      if (effects?.gi) {
+        fence = Promise.all([fence, this.releaseWorldGi(scene, fence)]).then(() => undefined);
+      }
     }
     await fence;
     if (effects && this.worldStates.get(scene) === effects) {
@@ -4051,7 +4057,9 @@ export class Renderer {
     if (viewport.x + viewport.width > target.width || viewport.y + viewport.height > target.height) {
       throw new RangeError("View viewport exceeds its target");
     }
-    const scale = view === this.defaultView ? this.resolutionScale : (view.options.renderScale ?? 1);
+    const isDefaultView =
+      view === this.defaultView || (!this.defaultView && view === this.pendingDefaultView);
+    const scale = isDefaultView ? this.resolutionScale : (view.options.renderScale ?? 1);
     const width = this.alignScaledDimension(viewport.width, scale);
     const height = this.alignScaledDimension(viewport.height, scale);
     planNativeExecutionBins(this.device.limits, { width, height, bins: [] });
@@ -5109,11 +5117,7 @@ export class Renderer {
         ambientOcclusionKey === null
           ? null
           : aoRadiusCoupling.farRadiusMeters > 0
-            ? JSON.stringify([
-                ambientOcclusionKey,
-                Math.fround(aoRadiusCoupling.radiusMeters / ambientOcclusion.metersPerWorldUnit),
-                Math.fround(aoRadiusCoupling.farRadiusMeters / ambientOcclusion.metersPerWorldUnit)
-              ])
+            ? `${ambientOcclusionKey}|${Math.fround(aoRadiusCoupling.radiusMeters / ambientOcclusion.metersPerWorldUnit)}|${Math.fround(aoRadiusCoupling.farRadiusMeters / ambientOcclusion.metersPerWorldUnit)}`
             : ambientOcclusionKey;
       const effectiveAmbientOcclusionChanged = effectiveAmbientOcclusionKey !== state.aoKey;
       const effectiveReflectionSettings = giEffectiveSssrSettings(
@@ -5122,10 +5126,7 @@ export class Renderer {
         giSettings
       );
       const effectiveReflectionColorKey = reflectionEnabled
-        ? JSON.stringify([
-            screenSpaceReflectionsHistoryKey(effectiveReflectionSettings),
-            Math.fround(effectiveReflectionSettings.strength)
-          ])
+        ? `${screenSpaceReflectionsHistoryKey(effectiveReflectionSettings)}|${Math.fround(effectiveReflectionSettings.strength)}`
         : null;
       if (effectiveAmbientOcclusionChanged || effectiveReflectionColorKey !== state.reflectionColorKey) {
         state.temporal.histories.invalidateNames(["color"], "explicit");
@@ -5156,48 +5157,64 @@ export class Renderer {
         ? this._graphics.texture_residency.virtualTextures
         : null;
       if (virtualTextures && !batch.devicePrepared.has(virtualTextures)) {
-        virtualTextures.prepareFrame(
-          command,
-          frameIndex,
-          JSON.stringify(
-            batch.observations.map((o) => [
-              o.view.id,
-              o.scene.changeRevision,
-              o.state.width,
-              o.state.height,
-              this.deviceEpoch
-            ])
-          )
-        );
+        let vtFrameKey = "";
+        for (let i = 0; i < batch.observations.length; i++) {
+          const o = batch.observations[i]!;
+          if (i > 0) {
+            vtFrameKey += ";";
+          }
+          vtFrameKey += `${o.view.id},${o.scene.changeRevision},${o.state.width},${o.state.height},${this.deviceEpoch}`;
+        }
+        let vtStatic =
+          batch.observations.length === 1 &&
+          this._vtHasPrevVp &&
+          vtFrameKey === this._vtPrevKey;
+        const vtVp = batch.observations[0]?.state.camera.viewProjectionMatrix;
+        if (vtStatic && vtVp) {
+          for (let i = 0; i < 16; i++) {
+            if (Math.abs((vtVp[i] ?? 0) - this._vtPrevVp[i]!) > 1e-6) {
+              vtStatic = false;
+              break;
+            }
+          }
+        } else {
+          vtStatic = false;
+        }
+        if (!vtStatic) {
+          this._vtPrevKey = vtFrameKey;
+          if (batch.observations.length === 1 && vtVp) {
+            for (let i = 0; i < 16; i++) {
+              this._vtPrevVp[i] = vtVp[i] ?? 0;
+            }
+            this._vtHasPrevVp = true;
+          } else {
+            this._vtHasPrevVp = false;
+          }
+        }
+        const vtState = virtualTextures.state();
+        const collectFeedback =
+          !vtStatic ||
+          frameIndex < 32 ||
+          !vtState.complete ||
+          vtState.pending > 0 ||
+          (frameIndex & 3) === 0;
+        virtualTextures.prepareFrame(command, frameIndex, vtFrameKey, collectFeedback);
         batch.devicePrepared.add(virtualTextures);
       }
       const family = batch.observations.filter((o) => o.scene === scene);
       if (refinement && streaming && firstWorldView) {
+        let refKey = "";
+        for (let i = 0; i < family.length; i++) {
+          const o = family[i]!;
+          const vp = o.state.camera.viewProjectionMatrix;
+          refKey += `${o.view.id},${o.state.width},${o.state.height},${vp[0]},${vp[1]},${vp[2]},${vp[3]},${vp[4]},${vp[5]},${vp[6]},${vp[7]},${vp[8]},${vp[9]},${vp[10]},${vp[11]},${vp[12]},${vp[13]},${vp[14]},${vp[15]}|`;
+        }
+        const env = scene.physical_environment;
+        const sunDir = env.sunDirectionWorld;
+        const vs = this._vsmSettings;
+        refKey += `${scene.changeRevision}|${scene.lights.version}|${env.source}|${env.opticalRevision}|${env.celestialRevision}|${env.solarEnabled ? 1 : 0}|${sunDir[0]},${sunDir[1]},${sunDir[2]}|${runtime.shadingPublication.revision}|${world.generation.currentGeneration}|${vs.filterMode},${vs.dirtyPageBudget},${vs.depthBiasTexels},${vs.angularBiasTexels},${vs.filterRadiusTexels},${vs.lightSize},${vs.clipExtentScale},${vs.clipSelectionBias},${vs.clipTransitionRatio},${vs.shadowLodErrorTexels},${vs.debugView}|${vsmEnabled ? 1 : 0}|${width}x${height}`;
         refinement.begin(
-          JSON.stringify([
-            ...family.flatMap((observation) => [
-              observation.view.id,
-              ...observation.state.camera.viewProjectionMatrix,
-              observation.state.width,
-              observation.state.height
-            ]),
-            scene.changeRevision,
-            scene.lights.version,
-            // Track structural environment/lighting changes (source, optics, sun/celestial)
-            // rather than `physical_environment.revision`, which ticks every frame on timeSeconds
-            // and would otherwise reset SceneRefinement indefinitely and prevent view-settled.
-            scene.physical_environment.source,
-            scene.physical_environment.opticalRevision,
-            scene.physical_environment.celestialRevision,
-            scene.physical_environment.solarEnabled,
-            ...scene.physical_environment.sunDirectionWorld,
-            runtime.shadingPublication.revision,
-            world.generation.currentGeneration,
-            this._vsmSettings,
-            vsmEnabled,
-            width,
-            height
-          ]),
+          refKey,
           `${streaming.contentRevision}/${this._graphics.texture_residency.publicationRevision}/${materialPublication.revision}`,
           frameIndex
         );

@@ -53,6 +53,8 @@ export interface ResourceNode {
 export interface ResourceEntry {
   resource_id: number;
   resource_descriptor: ResourceDescriptor | null;
+  aliased_descriptor?: ResourceDescriptor | null;
+  alias_slot?: number;
   resource_version: number;
   resource: unknown;
   imported: boolean;

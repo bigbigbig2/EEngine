@@ -908,8 +908,9 @@ fn native_visibility_vertex(
 fn native_visibility_fragment(fragment: NativeMrtVertex) -> NativeMrtOutput {
   native_init_constant_offset();
   let pixel = vec2u(fragment.position.xy);
-  settings.source = vec4u(view.mrt_params.x, 0u, 0u, view.mrt_params.w & 1u);
-  ${usesVt ? "native_vt_pixel = pixel;" : ""}
+  settings.source = vec4u(view.mrt_params.x, view.mrt_params.y, 0u, view.mrt_params.w & 1u);
+  ${usesVt ? "native_vt_pixel = pixel;\n  native_vt_frame = view.mrt_params.y;" : ""}
+  ${evaluatorSource.includes("eengine_mip_bias_grad_scale") ? "eengine_mip_bias_grad_scale = exp2(bitcast<f32>(view.mrt_params.x));" : ""}
   let entry = native_material_entry(fragment.material);
   var normal = vec3f(0.0, 0.0, 1.0);
   var geometric = vec3f(0.0, 0.0, 1.0);
@@ -1190,8 +1191,8 @@ export function nativePacketVtFeedbackShader(
 ${uvSelectBlock}
       let vt_meta = vt_fb_meta(entry.constant_base, ${slot.metadataSlot}u, packed_meta);
       let coord = ${coordExpr};
-      let aniso = ${slot.linear && slot.maxAniso > 1 ? `min(ceil(coord.pmax / max(coord.pmin, 1e-30)), ${slot.maxAniso.toFixed(1)})` : "1.0"};
-      let lambda = clamp(0.5 * log2(max(coord.pmax / max(aniso, 1.0), 1e-30)) + view.jitter_and_bias.z, 0.0, f32(vt_meta.levels - 1u));
+      let aniso = ${slot.linear && slot.maxAniso > 1 ? `clamp(coord.pmax / max(coord.pmin, 1e-12), 1.0, ${slot.maxAniso.toFixed(1)})` : "1.0"};
+      let lambda = clamp(log2(max(coord.pmax / aniso, 1e-12)) + view.jitter_and_bias.z, 0.0, f32(vt_meta.levels - 1u));
       let level = u32(floor(lambda));
       let page = vt_fb_page_at(vt_meta, level, coord.uv);
       let encoded = (page & 0x00ffffffu) | ((level & 15u) << 24u) | select(0u, 0x10000000u, level >= vt_meta.tail) | imp_bit;
@@ -1251,10 +1252,12 @@ fn vt_fb_meta(material: u32, metadata: u32, packed: u32) -> VtFbMeta {
 fn vt_fb_coord(extent: vec2f, address: u32, original_uv: vec2f, source_dx: vec2f, source_dy: vec2f) -> VtFbCoord {
   let tex_dx = source_dx * extent;
   let tex_dy = source_dy * extent;
-  let len_x = dot(tex_dx, tex_dx);
-  let len_y = dot(tex_dy, tex_dy);
-  let pmax = max(len_x, len_y);
-  let pmin = min(len_x, len_y);
+  let ja = tex_dx.x * tex_dx.x + tex_dy.x * tex_dy.x;
+  let jb = tex_dx.x * tex_dx.y + tex_dy.x * tex_dy.y;
+  let jc = tex_dx.y * tex_dx.y + tex_dy.y * tex_dy.y;
+  let jdisc = sqrt(max(0.0, (ja - jc) * (ja - jc) + 4.0 * jb * jb));
+  let pmax = sqrt(max(0.0, (ja + jc + jdisc) * 0.5));
+  let pmin = sqrt(max(0.0, (ja + jc - jdisc) * 0.5));
   var uv = original_uv;
   let mode_u = address & 3u;
   let mode_v = (address >> 2u) & 3u;

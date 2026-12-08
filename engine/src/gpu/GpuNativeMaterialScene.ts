@@ -734,7 +734,8 @@ export class GpuNativeMaterialScene {
       (this.reflections === "off") !== (current.reflections === "off") &&
       (current.hasOpaqueLit || current.reflections !== "off");
     const aoMismatch = current.ambientOcclusion !== this.ambientOcclusion;
-    const structuralMismatch = reflectionMismatch || aoMismatch;
+    const diagnosticMismatch = current.surfaceDiagnostic !== this.surfaceDiagnostic;
+    const structuralMismatch = reflectionMismatch || aoMismatch || diagnosticMismatch;
     if (this.refresh) {
       return !structuralMismatch;
     }

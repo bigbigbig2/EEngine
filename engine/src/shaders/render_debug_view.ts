@@ -42,7 +42,7 @@ fn mip_color(level: f32) -> vec3f {
   if textureLoad(depth, vec2i(pixel), 0) <= 0.0 { return vec4f(0.0); }
   let sample = textureLoad(source, vec2i(pixel), 0);
   ${isNativeSurfaceRgbDebugMode(mode) ? "return vec4f(sample.rgb, 1.0);" : `
-  if sample.a <= 0.0 { return vec4f(vec3f(0.08), ${mode === DEBUG_MODE.fallbackOverlay || mode === DEBUG_MODE.pageOverlay ? "0.0" : "1.0"}); }
+  if sample.a < ${DEBUG_SIGNAL.bias - 0.5} { return vec4f(vec3f(0.08), ${mode === DEBUG_MODE.fallbackOverlay || mode === DEBUG_MODE.pageOverlay ? "0.0" : "1.0"}); }
   let edge = sample.a >= ${DEBUG_SIGNAL.border}.0;
   let value = sample.a - select(0.0, ${DEBUG_SIGNAL.border}.0, edge) - ${DEBUG_SIGNAL.bias}.0;
   if value >= ${DEBUG_SIGNAL.invalid - 1}.0 { return vec4f(1.0, 0.0, 1.0, 1.0); }

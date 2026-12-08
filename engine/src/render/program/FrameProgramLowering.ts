@@ -286,7 +286,7 @@ function compileSceneGraph(
   let hwVtLastActive = false;
   let hwVtLastSceneRev = -1;
   let hwVtLastInstRev = -1;
-  let hwVtLastViewProj: Float32Array | null = null;
+  let hwVtLastViewProj: Float64Array | null = null;
   const shouldRunHwVtFeedbackFor = (frame: SceneFrameBindings): boolean => {
     if (
       !scheme2bEnabledFor(frame) ||
@@ -310,7 +310,7 @@ function compileSceneGraph(
     }
     if (mat) {
       if (!hwVtLastViewProj) {
-        hwVtLastViewProj = new Float32Array(16);
+        hwVtLastViewProj = new Float64Array(16);
       }
       for (let i = 0; i < 16; i++) {
         hwVtLastViewProj[i] = mat[i] ?? 0;
@@ -746,11 +746,14 @@ function compileSceneGraph(
       vsmRequested = vsmAllocation.admitted;
     }
   }
-  const materialRecords = graph.import_resource(
-    "material-records",
-    { kind: "imported", label: "published material records" },
-    bind("material-records", (bindings) => bindings.runtime.materialResources.materialRecords)
-  );
+  const materialRecords =
+    vsmAllocation !== null
+      ? graph.import_resource(
+          "material-records",
+          { kind: "imported", label: "published material records" },
+          bind("material-records", (bindings) => bindings.runtime.materialResources.materialRecords)
+        )
+      : undefined;
   const needsDirectLight = plan.stages.includes("local-light-work");
   const vertexPayload = graph.import_resource(
     "vertex-payload",
@@ -909,7 +912,7 @@ function compileSceneGraph(
           meshletTriangles: meshletTriangleIndices,
           vertexData: vertexStreamData,
           geometries: geometryRecords,
-          materials: materialRecords,
+          materials: materialRecords!,
           productHeap: virtualMetadata,
           productBanks: virtualBanks,
           windField,
@@ -1023,20 +1026,14 @@ function compileSceneGraph(
         bind("environment-aerial", (bindings) => bindings.environment!.atmosphereView!.aerialPerspective)
       )
     : undefined;
-  const opticalMultiScat = request.physicalEnvironment
-    ? graph.import_resource(
-        "environment-multi-scattering",
-        { kind: "imported" },
-        bind("environment-multi-scattering", (bindings) => bindings.environment!.luts.views.multiScattering)
-      )
-    : undefined;
-  const opticalSkyIrradiance = request.physicalEnvironment
-    ? graph.import_resource(
-        "environment-sky-irradiance",
-        { kind: "imported" },
-        bind("environment-sky-irradiance", (bindings) => bindings.environment!.luts.views.irradiance)
-      )
-    : undefined;
+  const opticalSkyIrradiance =
+    request.physicalEnvironment && (request.fog || frameHasOit(request) || frameHasSeparateTranslucency(request))
+      ? graph.import_resource(
+          "environment-sky-irradiance",
+          { kind: "imported" },
+          bind("environment-sky-irradiance", (bindings) => bindings.environment!.luts.views.irradiance)
+        )
+      : undefined;
   const localTransparentFrame = bind("transparent-local-frame", (bindings) => ({ bindings }));
   const clusters =
     lightRecords === undefined
@@ -2738,7 +2735,6 @@ function compileSceneGraph(
           transmittance: atmosphereEnvironment,
           skyView: opticalSkyView,
           aerialPerspective: opticalAerial,
-          multiScattering: opticalMultiScat,
           fog:
             request.fog &&
             fogParamsResource !== undefined &&
@@ -3522,15 +3518,19 @@ function lowerVisibility(
         bind("hzb-final", (bindings) => ({
           hzb: bindings.hzb,
           depth: bindings.depth,
-          geometry: bindings.job.prepared.execution.refs
+          execution: bindings.job.prepared.execution
         })),
-        (data, _resources, context) =>
+        (data, _resources, context) => {
+          if (data.execution.skipRecoveryThisFrame) {
+            return;
+          }
           data.hzb.build(
             (context.encoder as GPUCommandContext).gpu_encoder,
             data.depth,
             undefined,
-            data.geometry
-          )
+            data.execution.refs
+          );
+        }
       )
     );
     finalHzb.read(result.frame.depth);

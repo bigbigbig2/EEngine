@@ -602,7 +602,7 @@ function emitUberResidentSampleWgsl(
     return /* wgsl */ `
 fn ${fnName}(reference: u32, sampler_idx: u32, sampler_class: u32, uv: vec2f, dx: vec2f, dy: vec2f) -> vec4f {
   let layer = i32(eengine_texture_ref_layer(reference));
-  return textureSampleGrad(${bankPairs[0]!.varName}, ${samplerPairs[0]!.varName}, uv, layer, dx, dy);
+  return textureSampleGrad(${bankPairs[0]!.varName}, ${samplerPairs[0]!.varName}, uv, layer, dx * eengine_mip_bias_grad_scale, dy * eengine_mip_bias_grad_scale);
 }`;
   }
   const emitBankGrad = (sv: string): string =>
@@ -635,7 +635,7 @@ ${samplerPairs.map((s) => `    case ${s.index}u: { return ${p}_grad_${s.index}(b
 fn ${fnName}(reference: u32, sampler_idx: u32, sampler_class: u32, uv: vec2f, dx: vec2f, dy: vec2f) -> vec4f {
   let bank = eengine_texture_ref_bank(reference);
   let layer = i32(eengine_texture_ref_layer(reference));
-  return ${p}_grad(bank, sampler_idx, uv, layer, dx, dy);
+  return ${p}_grad(bank, sampler_idx, uv, layer, dx * eengine_mip_bias_grad_scale, dy * eengine_mip_bias_grad_scale);
 }`;
   }
 
@@ -676,14 +676,16 @@ ${samplerPairs.map((s) => `    case ${s.index}u: { return ${p}_level_${s.index}(
 
   return /* wgsl */ `${dimsFn}${gradPerSampler}${levelPerSampler}
 fn ${fnName}(reference: u32, sampler_idx: u32, sampler_class: u32, uv: vec2f, dx: vec2f, dy: vec2f) -> vec4f {
+  let sdx = dx * eengine_mip_bias_grad_scale;
+  let sdy = dy * eengine_mip_bias_grad_scale;
   let bank = eengine_texture_ref_bank(reference);
   let layer = i32(eengine_texture_ref_layer(reference));
   let code = (sampler_class & EENGINE_MATERIAL_SAMPLER_MIP_MASK) >> EENGINE_MATERIAL_SAMPLER_MIP_SHIFT;
   if (code == EENGINE_MATERIAL_SAMPLER_FULL_MIP_CODE) {
-    return ${p}_grad(bank, sampler_idx, uv, layer, dx, dy);
+    return ${p}_grad(bank, sampler_idx, uv, layer, sdx, sdy);
   }
   let dims = ${p}_dims(bank, 0);
-  let footprint = max(length(dx * vec2f(dims)), length(dy * vec2f(dims)));
+  let footprint = max(length(sdx * vec2f(dims)), length(sdy * vec2f(dims)));
   let lod = max(log2(max(footprint, 1.0)), 0.0);
   let max_mip = u32(floor(log2(f32(max(dims.x, dims.y)))));
   let min_mip = select(code, 0u, code == EENGINE_MATERIAL_SAMPLER_FULL_MIP_CODE || code > max_mip);

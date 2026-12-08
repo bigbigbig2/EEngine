@@ -852,62 +852,36 @@ function normalizeRequest(request: FrameProgramRequest): FrameProgramRequest {
 
 /** Only pass/resource shape enters the key. Resource identity stays in frame bindings. */
 function structuralKey(request: FrameProgramRequest): string {
-  const base = [
-    4,
-    request.kind,
-    request.intent,
-    request.viewFamily,
-    request.outputWidth,
-    request.outputHeight,
-    request.outputFormat,
-    request.capabilityProfile,
-  ];
-  if (request.kind === "empty") return JSON.stringify(base);
-  return JSON.stringify([
-    ...base,
-    request.internalWidth,
-    request.internalHeight,
-    request.virtualGeometry,
-    request.virtualBankCount,
-    request.virtualTextureBanks ?? 0,
-    request.previousHzb,
-    request.currentHzbLateRecheck,
-    request.activeSets,
-    request.textureBankMask ?? 0xffff,
-    request.hasLit,
-    request.bootstrapShading === true,
-    request.hasOpaqueLit ?? request.hasLit,
-    !!request.hasTransparency,
-    frameHasOit(request),
-    frameHasSeparateTranslucency(request),
-    !!request.hasImpostors,
-    !!request.hasGroundCover,
-    !!request.hasBendSss,
-    !!request.hasLocalBendSss,
-    request.globalIllumination ?? "off",
-    request.reflectionProfile ?? "off",
-    request.reflectionResolution ?? "low-rate",
-    request.reflectionProfile === "base" && request.reflectionDebugLobe === 1,
-    request.aoProfile ?? "off",
-    request.shadowProfile ?? "off",
-    !!request.localShadows,
-    request.physicalEnvironment,
-    request.aerialPerspective !== false,
-    !!request.clouds,
-    !!request.fog,
-    !!request.lightShafts,
-    !!request.precipitationOcclusion,
-    !!request.precipitation,
-    !!request.lightningBolt,
-    request.environmentSource,
-    request.fsr3Enabled !== false,
-    request.bloomEnabled !== false,
-    request.lensFlareEnabled === true,
-    request.localExposureEnabled === true,
-    request.depthOfFieldEnabled === true,
-    request.motionBlurEnabled === true,
-    request.debugView ?? RenderDebugViewValue.None,
-  ]);
+  const base = `4|${request.kind}|${request.intent}|${request.viewFamily}|${request.outputWidth}|${request.outputHeight}|${request.outputFormat}|${request.capabilityProfile}`;
+  if (request.kind === "empty") {
+    return base;
+  }
+  const sets = request.activeSets;
+  let setsKey = "";
+  for (let i = 0; i < sets.length; i++) {
+    if (i > 0) {
+      setsKey += ",";
+    }
+    setsKey += sets[i]!;
+  }
+  return (
+    `${base}|${request.internalWidth}|${request.internalHeight}` +
+    `|${request.virtualGeometry ? 1 : 0}|${request.virtualBankCount}|${request.virtualTextureBanks ?? 0}` +
+    `|${request.previousHzb ? 1 : 0}|${request.currentHzbLateRecheck ? 1 : 0}|${setsKey}|${request.textureBankMask ?? 0xffff}` +
+    `|${request.hasLit ? 1 : 0}|${request.bootstrapShading === true ? 1 : 0}|${(request.hasOpaqueLit ?? request.hasLit) ? 1 : 0}` +
+    `|${request.hasTransparency ? 1 : 0}|${frameHasOit(request) ? 1 : 0}|${frameHasSeparateTranslucency(request) ? 1 : 0}` +
+    `|${request.hasImpostors ? 1 : 0}|${request.hasGroundCover ? 1 : 0}|${request.hasBendSss ? 1 : 0}|${request.hasLocalBendSss ? 1 : 0}` +
+    `|${request.globalIllumination ?? "off"}|${request.reflectionProfile ?? "off"}|${request.reflectionResolution ?? "low-rate"}` +
+    `|${request.reflectionProfile === "base" && request.reflectionDebugLobe === 1 ? 1 : 0}` +
+    `|${request.aoProfile ?? "off"}|${request.shadowProfile ?? "off"}|${request.localShadows ? 1 : 0}` +
+    `|${request.physicalEnvironment ? 1 : 0}|${request.aerialPerspective !== false ? 1 : 0}` +
+    `|${request.clouds ? 1 : 0}|${request.fog ? 1 : 0}|${request.lightShafts ? 1 : 0}` +
+    `|${request.precipitationOcclusion ? 1 : 0}|${request.precipitation ? 1 : 0}|${request.lightningBolt ? 1 : 0}` +
+    `|${request.environmentSource}|${request.fsr3Enabled !== false ? 1 : 0}|${request.bloomEnabled !== false ? 1 : 0}` +
+    `|${request.lensFlareEnabled === true ? 1 : 0}|${request.localExposureEnabled === true ? 1 : 0}` +
+    `|${request.depthOfFieldEnabled === true ? 1 : 0}|${request.motionBlurEnabled === true ? 1 : 0}` +
+    `|${request.debugView ?? RenderDebugViewValue.None}`
+  );
 }
 
 function dependencies(product: FrameProduct, request: FrameProgramRequest): readonly FrameProduct[] {

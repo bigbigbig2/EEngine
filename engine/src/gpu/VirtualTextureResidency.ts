@@ -313,6 +313,7 @@ export class VirtualTextureResidency {
   private mappingCandidate: { command: GPUCommandContext; generation: number } | null = null;
   private transcoder: ImageTextureTranscoder | null = null;
   private readonly linearPoolDemandHint = new Map<GPUTextureFormat, number>();
+  private readonly poolDemandHint = new Map<GPUTextureFormat, { sources: number; totalPages: number }>();
 
   constructor(
     private readonly graphics: GraphicsContext,
@@ -870,7 +871,7 @@ export class VirtualTextureResidency {
                 throw new RangeError("VT bootstrap tail transcode exceeded GPU scratch budget");
               }
             }
-            this.countPageUpload(page, lease.item.decodedBytes);
+            this.countPageUpload(page, VT_TILE_SIZE * VT_TILE_SIZE * 4);
           } else {
             const layout = this.pageStagingLayout(page, lease);
             if (lease.result.bytes.byteLength !== layout.rowBytes * layout.blockRows) {
@@ -918,7 +919,7 @@ export class VirtualTextureResidency {
 
   /** Called before graph execution. The graph imports these exact objects and
    * encodes upload -> Surface -> feedback on its normal command transaction. */
-  prepareFrame(command: GPUCommandContext, frame: number, key: string): void {
+  prepareFrame(command: GPUCommandContext, frame: number, key: string, collectFeedback = true): void {
     if (this.failure) throw new Error(this.failure);
     if (this.encoded || this.stopped) throw new Error("VT has an unfinished frame");
     if (key !== this.viewKey) {
@@ -941,7 +942,9 @@ export class VirtualTextureResidency {
     this.encoded = command;
     this.lastFrame = frame;
     this.snapshotShared = true;
-    this.feedbackBuffer = this.feedback.begin(command, frame, this.view, this.snapshot, this.snapshot.length);
+    this.feedbackBuffer = collectFeedback
+      ? this.feedback.begin(command, frame, this.view, this.snapshot, this.snapshot.length)
+      : this.feedback.disabledBuffer;
     command.onAborted.addOne(() => {
       this.encoded = null;
     });
@@ -1044,6 +1047,21 @@ export class VirtualTextureResidency {
     for (const [format, weight] of demand) {
       if (weight > 0) {
         this.linearPoolDemandHint.set(format, (this.linearPoolDemandHint.get(format) ?? 0) + weight);
+      }
+    }
+  }
+
+  setPoolDemandHint(demand: ReadonlyMap<GPUTextureFormat, { sources: number; totalPages: number }>): void {
+    for (const [format, info] of demand) {
+      if (info.sources <= 0 && info.totalPages <= 0) {
+        continue;
+      }
+      const prev = this.poolDemandHint.get(format);
+      if (prev) {
+        prev.sources += info.sources;
+        prev.totalPages += info.totalPages;
+      } else {
+        this.poolDemandHint.set(format, { sources: info.sources, totalPages: info.totalPages });
       }
     }
   }
@@ -1151,12 +1169,11 @@ export class VirtualTextureResidency {
       bytes += layout.stagingBytes;
     }
     if (decodedOrder.length > 0 && this.transcoder) {
-      // Budget by decoded pixel area: allow up to 4 Super-Tiles (1.2M px, 32 tiles) per frame
-      // so 1080p scenes with 528x528 Super-Tiles converge quickly to 0.00 ms steady-state transcode
-      // without dragging initial warmup across hundreds of frames.
-      const maxDecodedSuperTiles = 4;
-      const maxDecodedSuperTilePixels = 1_200_000;
-      const maxDecodedPages = Math.min(maxPages - selected.length, 32);
+      // Tight-bbox GPU upload makes each Super-Tile region transfer 7-13x smaller, allowing
+      // up to 12 Super-Tiles / 64 tiles per frame for fast AVIF cold-start convergence.
+      const maxDecodedSuperTiles = 12;
+      const maxDecodedSuperTilePixels = 3_600_000;
+      const maxDecodedPages = Math.min(maxPages - selected.length, 64);
       let decodedTilesRecorded = 0;
       let superTilesRecorded = 0;
       let superTilePixelsRecorded = 0;
@@ -1212,7 +1229,18 @@ export class VirtualTextureResidency {
           }
           break;
         }
-        const perPageDecoded = Math.round(groupUploads[0]!.lease.item.decodedBytes / groupUploads.length);
+        let minX = Infinity;
+        let minY = Infinity;
+        let maxX = 0;
+        let maxY = 0;
+        for (const r of regions) {
+          if (r.srcX < minX) minX = r.srcX;
+          if (r.srcY < minY) minY = r.srcY;
+          if (r.srcX + r.width > maxX) maxX = r.srcX + r.width;
+          if (r.srcY + r.height > maxY) maxY = r.srcY + r.height;
+        }
+        const actualUploadBytes = Math.max(0, maxX - minX) * Math.max(0, maxY - minY) * 4;
+        const perPageDecoded = Math.round(actualUploadBytes / groupUploads.length);
         for (const upload of groupUploads) {
           this.countPageUpload(upload.page, perPageDecoded);
           selected.push(upload);
@@ -1732,12 +1760,10 @@ export class VirtualTextureResidency {
         }
       }
     }
-    // Under atlas pressure (limited == true), drop behind-camera pages sooner (12 frames) instead of
-    // holding them 48 frames so 180-deg whips quickly reclaim slots for newly visible surfaces.
-    const holdWindow = query ? 1 : this.limited ? 12 : 16;
+    // Hold across 24 frames (12 under pressure) so 64-frame Halton 1/8 HW VT Feedback and
+    // TAA jitter boundary oscillations avoid unnecessary steady-state tile drop/re-request churn.
+    const holdWindow = query ? 1 : this.limited ? 12 : 24;
     for (const page of wanted) {
-      // Hold across 24+ frames (48 under pressure) so 64-frame Halton 1/8 HW VT Feedback and
-      // TAA jitter boundary oscillations never drop and re-request steady-state tiles.
       if (value.frame - page[stamp] < holdWindow) continue;
       wanted.delete(page);
       page[stamp] = -1;
@@ -2119,7 +2145,7 @@ export class VirtualTextureResidency {
     }
   }
   private canEvict(page: Page): boolean {
-    const cooldown = this.limited ? 12 : 16;
+    const cooldown = this.limited ? 12 : 24;
     return (
       !page.pinned &&
       !this.admitted.has(page) &&
@@ -2321,10 +2347,19 @@ export class VirtualTextureResidency {
     } else {
       share = Math.max(bytesPerLayer, Math.floor(budget / 2));
     }
-    const layers = Math.min(
+    const maxBudgetLayers = Math.min(
       Math.floor(Math.min(share, remaining) / bytesPerLayer),
       this.graphics.device.limits.maxTextureArrayLayers,
     );
+    const hinted = this.poolDemandHint.get(format);
+    const hintedCap =
+      hinted !== undefined
+        ? Math.max(
+            2,
+            Math.ceil((hinted.sources + Math.min(hinted.totalPages, 1536)) / 256) + 1,
+          )
+        : maxBudgetLayers;
+    const layers = Math.min(maxBudgetLayers, hintedCap);
     if (layers < 1) throw new RangeError("VT physical format budget cannot hold one atlas layer");
     const texture = this.graphics.device.createTexture({
       label: `VT/${format} atlas`,

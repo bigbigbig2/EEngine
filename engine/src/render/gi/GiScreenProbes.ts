@@ -271,6 +271,9 @@ interface ScreenProbeViewResources {
   prevViewProjection: Float32Array;
   prevCamPos: Float32Array;
   prevCamFwd: Float32Array;
+  rollbackPrevVp: Float32Array;
+  rollbackPrevCamPos: Float32Array;
+  rollbackPrevCamFwd: Float32Array;
 }
 
 /**
@@ -776,6 +779,9 @@ export class GiScreenProbes {
       prevViewProjection: new Float32Array(16),
       prevCamPos: new Float32Array(3),
       prevCamFwd: new Float32Array(3),
+      rollbackPrevVp: new Float32Array(16),
+      rollbackPrevCamPos: new Float32Array(3),
+      rollbackPrevCamFwd: new Float32Array(3),
     };
   }
 
@@ -976,9 +982,9 @@ export class GiScreenProbes {
     const rollbackPing = state.ping;
     const rollbackHasHistory = state.hasHistory;
     const rollbackHasPrevCamPose = state.hasPrevCamPose;
-    const rollbackPrevVp = new Float32Array(state.prevViewProjection);
-    const rollbackPrevCamPos = new Float32Array(state.prevCamPos);
-    const rollbackPrevCamFwd = new Float32Array(state.prevCamFwd);
+    state.rollbackPrevVp.set(state.prevViewProjection);
+    state.rollbackPrevCamPos.set(state.prevCamPos);
+    state.rollbackPrevCamFwd.set(state.prevCamFwd);
 
     const cur = state.ping;
     const prev: 0 | 1 = cur === 0 ? 1 : 0;
@@ -1377,9 +1383,9 @@ export class GiScreenProbes {
         state.ping = rollbackPing;
         state.hasHistory = rollbackHasHistory;
         state.hasPrevCamPose = rollbackHasPrevCamPose;
-        state.prevViewProjection.set(rollbackPrevVp);
-        state.prevCamPos.set(rollbackPrevCamPos);
-        state.prevCamFwd.set(rollbackPrevCamFwd);
+        state.prevViewProjection.set(state.rollbackPrevVp);
+        state.prevCamPos.set(state.rollbackPrevCamPos);
+        state.prevCamFwd.set(state.rollbackPrevCamFwd);
       },
       failed: () => {},
     });

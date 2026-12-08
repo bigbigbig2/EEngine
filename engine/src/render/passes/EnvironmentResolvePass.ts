@@ -1073,7 +1073,6 @@ export class EnvironmentResolvePass {
       transmittance?: ResourceId;
       skyView?: ResourceId;
       aerialPerspective?: ResourceId;
-      multiScattering?: ResourceId;
       fog?: {
         parameters: ResourceId;
         integrated: ResourceId;

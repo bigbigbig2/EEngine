@@ -32,6 +32,7 @@ export interface GiWorldSdfAssetDirectory {
   readonly rows: number;
   readonly mip0FallbackRows: number;
   readonly bytes: number;
+  markRetired?(): void;
   destroy(): void;
 }
 
@@ -295,8 +296,24 @@ export async function giBuildWorldSdfAssetDirectory(device: GPUDevice,
       }
     });
     await Promise.all(workers);
-    return { directory, index, pages, rows: rows.length, mip0FallbackRows, bytes: directory.size + index.size + pages.size,
-      destroy: release };
+    const markRetired = (): void => {
+      if (destroyed) {
+        return;
+      }
+      for (const handle of handles) {
+        accounting?.setRetired(handle, true);
+      }
+    };
+    return {
+      directory,
+      index,
+      pages,
+      rows: rows.length,
+      mip0FallbackRows,
+      bytes: directory.size + index.size + pages.size,
+      markRetired,
+      destroy: release
+    };
   } catch (error) {
     release();
     throw error;

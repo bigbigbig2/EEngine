@@ -77,7 +77,8 @@ async function collectCoreShaders() {
   const vtMod = await importEngineModule("shaders/virtual_texture.js");
   const portableCaps = { subgroups: false, subgroupId: false, subgroupUniformity: false };
   await safeAdd("l1_vg_cull_groups", "geometry", () => vgCull.VIEW_GEOMETRY_CULL_GROUPS_WGSL);
-  await safeAdd("l1_vg_cull_instances", "geometry", () => vgCull.VIEW_GEOMETRY_CULL_INSTANCES_WGSL);
+  await safeAdd("l1_vg_cull_instances", "geometry", () => vgCull.viewGeometryCullInstancesWgsl(portableCaps, false));
+  await safeAdd("l1_vg_cull_instances_shadow", "geometry", () => vgCull.viewGeometryCullInstancesWgsl(portableCaps, true));
   await safeAdd("l1_vg_selection", "geometry", () => vgSel.viewGeometrySelectionWgsl(4, portableCaps));
   await safeAdd("l1_vg_route", "geometry", () => vgRoute.viewGeometryRouteWgsl(portableCaps));
   await safeAdd("l1_vg_hw_cull", "geometry", () => vgRoute.viewGeometryHwCullWgsl(4, portableCaps));

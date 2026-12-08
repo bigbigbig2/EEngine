@@ -533,24 +533,52 @@ export class ImageTextureTranscoder {
     }
     const target = plane.target as ImageEncoderVariant;
     const blockBytesPerBlock = target === "bc4-r" ? 8 : 16;
+    // Validate regions against full image bounds, then upload only their tight bounding box
+    // so requesting 1 tile out of a 528x528 / 1024x1024 AVIF Super-Tile copies 82 KiB instead of 1-4 MiB.
+    let minX = item.width;
+    let minY = item.height;
+    let maxX = 0;
+    let maxY = 0;
+    for (const region of regions) {
+      checkedImageInteger(region.width, 1, item.width);
+      checkedImageInteger(region.height, 1, item.height);
+      checkedImageInteger(region.srcX, 0, item.width - region.width);
+      checkedImageInteger(region.srcY, 0, item.height - region.height);
+      if (region.srcX < minX) minX = region.srcX;
+      if (region.srcY < minY) minY = region.srcY;
+      if (region.srcX + region.width > maxX) maxX = region.srcX + region.width;
+      if (region.srcY + region.height > maxY) maxY = region.srcY + region.height;
+    }
+    const bboxW = maxX - minX;
+    const bboxH = maxY - minY;
+    const localRegions: readonly ImageEncodeRegion[] =
+      minX === 0 && minY === 0
+        ? regions
+        : regions.map((r) => ({
+            srcX: r.srcX - minX,
+            srcY: r.srcY - minY,
+            width: r.width,
+            height: r.height,
+            destination: r.destination
+          }));
     const levels = layoutRegions(
-      regions,
-      item.width,
-      item.height,
+      localRegions,
+      bboxW,
+      bboxH,
       blockBytesPerBlock,
       this.#device.limits.minStorageBufferOffsetAlignment
     );
-    for (let i = 0; i < regions.length; i++) {
-      this.#validateDestination(regions[i]!.destination, levels[i]!, plane);
+    for (let i = 0; i < localRegions.length; i++) {
+      this.#validateDestination(localRegions[i]!.destination, levels[i]!, plane);
     }
     const isBc7 = target === "bc7-rgb" || target === "bc7-rgba";
     const paramsPerRegion = isBc7 ? 5 : 1;
-    const totalUniformSlots = 1 + regions.length * paramsPerRegion;
-    const key = `reg/${item.width}/${item.height}/${isBc7 ? "bc7" : "bc45"}`;
+    const totalUniformSlots = 1 + localRegions.length * paramsPerRegion;
+    const key = `reg/${bboxW}/${bboxH}/${isBc7 ? "bc7" : "bc45"}`;
     const slot = this.#acquireSlot(
       key,
-      item.width,
-      item.height,
+      bboxW,
+      bboxH,
       levels,
       totalUniformSlots,
       isBc7,
@@ -563,9 +591,11 @@ export class ImageTextureTranscoder {
     this.#bindSlotLifecycle(command, slot);
     try {
       this.#device.queue.copyExternalImageToTexture(
-        { source: result.image, flipY: false },
+        minX > 0 || minY > 0
+          ? { source: result.image, origin: [minX, minY], flipY: false }
+          : { source: result.image, flipY: false },
         { texture: slot.upload, colorSpace: "srgb", premultipliedAlpha: false },
-        { width: item.width, height: item.height }
+        { width: bboxW, height: bboxH }
       );
       lease.close();
 
@@ -588,7 +618,7 @@ export class ImageTextureTranscoder {
       this.#device.queue.writeBuffer(slot.params, 0, paramBuffer);
 
       const encoder = command.gpu_encoder;
-      this.#encodeRestorePass(encoder, slot, item.width, item.height);
+      this.#encodeRestorePass(encoder, slot, bboxW, bboxH);
       const sourceView = slot.textures[0]!.createView({ usage: GPUTextureUsage.TEXTURE_BINDING });
 
       const pass = beginNativeComputePass(encoder, 108, {

@@ -1111,11 +1111,9 @@ async function start(): Promise<void> {
       cpuMetadataBytes: 64 * 1024 * 1024,
       metadataBytes: 64 * 1024 * 1024,
       residency: {
-        // Pre-size all 4 banks to bankBytes (4 x 96 MiB = 384 MiB on desktop, 4 x 64 MiB = 256 MiB portable)
-        // so the P2-optimized 164 MiB warehouse geometry + GI query cuts fit with zero growth copies and zero eviction.
+        // Desktop single-bank unified geometry pool when maxStorageBufferBindingSize >= capacityBytes
+        // (falls back to 4 banks automatically on 128 MiB portable devices).
         configuredCapacityBytes: geometryCapacityBytes,
-        configuredBankBytes: bankBytes,
-        initialBankBytes: bankBytes,
         queryCpuBytes: 192 * 1024 * 1024
       }
     },

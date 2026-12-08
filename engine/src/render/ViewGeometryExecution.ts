@@ -128,6 +128,7 @@ interface PipelinePack {
   readonly prepareCullInstances: PreparedComputePipeline;
   readonly prepareSnapshot: PreparedComputePipeline;
   readonly cullInstances: PreparedComputePipeline;
+  readonly cullInstancesShadow: PreparedComputePipeline;
   readonly instance: PreparedComputePipeline;
   readonly prepareLevel1: PreparedComputePipeline;
   readonly traverseLevel1: PreparedComputePipeline;
@@ -367,8 +368,12 @@ function pipelinePack(
     label: "Geometry/pre-cull indirect dispatch"
   });
   const cullInstancesModule = device.createShaderModule({
-    code: viewGeometryCullInstancesWgsl(capabilities),
+    code: viewGeometryCullInstancesWgsl(capabilities, false),
     label: "Geometry/instance pre-cull"
+  });
+  const cullInstancesShadowModule = device.createShaderModule({
+    code: viewGeometryCullInstancesWgsl(capabilities, true),
+    label: "Geometry/shadow instance pre-cull"
   });
   const instanceModule = device.createShaderModule({
     code: VIEW_GEOMETRY_INSTANCES_WGSL,
@@ -442,6 +447,12 @@ function pipelinePack(
   const cullInstances = compute(
     "Geometry/cull_instances",
     cullInstancesModule,
+    "cull_instances",
+    [cullInstancesLayout]
+  );
+  const cullInstancesShadow = compute(
+    "Geometry/cull_instances_shadow",
+    cullInstancesShadowModule,
     "cull_instances",
     [cullInstancesLayout]
   );
@@ -537,6 +548,7 @@ function pipelinePack(
     prepareCullInstances.prepare(),
     prepareSnapshot.prepare(),
     cullInstances.prepare(),
+    cullInstancesShadow.prepare(),
     instance.prepare(),
     prepareLevel1.prepare(),
     traverseLevel1.prepare(),
@@ -584,6 +596,7 @@ function pipelinePack(
     prepareCullInstances,
     prepareSnapshot,
     cullInstances,
+    cullInstancesShadow,
     instance,
     prepareLevel1,
     traverseLevel1,
@@ -726,6 +739,12 @@ export interface ViewGeometryFrame {
   }>;
   /** Optional Scheme 2B hybrid HW Large-Tri MRT + Micro-Tri VisBuffer routing settings. */
   readonly scheme2b?: ViewGeometryScheme2BFrame;
+  /** True when dynamic per-frame motion (wind, ground cover, impostors) is active. */
+  readonly hasDynamicVelocity?: boolean;
+  /** Monotonic GPU scene content revision for static-camera HZB recovery settling. */
+  readonly sceneContentRevision?: number;
+  /** Monotonic geometry streaming content revision for static-camera HZB recovery settling. */
+  readonly streamingContentRevision?: number;
 }
 
 export interface ViewGeometryImpostorBindings {
@@ -797,6 +816,9 @@ export class ViewGeometryExecution {
   }
   get fastMrtRouteCount(): number {
     return this.#fastMrtRoutes.length;
+  }
+  get skipRecoveryThisFrame(): boolean {
+    return this.#skipRecoveryThisFrame;
   }
   get extMrtRouteCount(): number {
     return this.#extMrtRoutes.length;
@@ -880,6 +902,12 @@ export class ViewGeometryExecution {
   #boundMainBitmap?: GPUBuffer;
   #settings!: GPUBuffer;
   #settingsBytes!: Uint8Array<ArrayBuffer>;
+  #settingsView!: DataView;
+  readonly #prevUnjitteredVp = new Float64Array(16);
+  #hasPrevUnjitteredVp = false;
+  #prevStaticSceneKey = "";
+  #staticHzbSettledFrames = 0;
+  #skipRecoveryThisFrame = false;
   readonly #instanceSettings: GPUBuffer;
   readonly #routeSettings: GPUBuffer;
   readonly #routeSettingsRecovery: GPUBuffer;
@@ -983,6 +1011,7 @@ export class ViewGeometryExecution {
     this.#pack.prepareCullInstances.requirePrepared();
     this.#pack.prepareSnapshot.requirePrepared();
     this.#pack.cullInstances.requirePrepared();
+    this.#pack.cullInstancesShadow.requirePrepared();
     this.#pack.instance.requirePrepared();
     this.#pack.prepareLevel1.requirePrepared();
     this.#pack.traverseLevel1.requirePrepared();
@@ -1518,6 +1547,7 @@ export class ViewGeometryExecution {
     const batchCount = Math.max(1, this.plan.batches.length);
     if (this.#settingsBytes?.length !== batchCount * 512) {
       this.#settingsBytes = new Uint8Array(batchCount * 512);
+      this.#settingsView = new DataView(this.#settingsBytes.buffer);
     }
     this.#settings = replace(
       this.#settings,
@@ -2692,8 +2722,54 @@ export class ViewGeometryExecution {
         device.queue.writeBuffer(this.#vtFeedbackView, 64, this.#vtFeedbackParamWords);
       }
     }
-    const settings = new DataView(this.#settingsBytes.buffer);
+    const settings = this.#settingsView;
     const singleBatch = this.#batches.length === 1;
+    // Static-camera HZB recovery fast path: after >= 2 settled frames with identical unjittered VP,
+    // unchanged scene/streaming/viewport/SSE revisions, and zero dynamic velocity or wind pad,
+    // Phase 1 previous-HZB occlusion is already exact, so skip Phase 3 recovery dispatches + 4 RenderPasses.
+    const vp = frame.worldToClipMatrix;
+    let canSkipRecovery = false;
+    if (
+      this.raster &&
+      this.role === "opaque" &&
+      !patchMode &&
+      !shadowMode &&
+      frame.previousHzb !== null &&
+      vp !== undefined &&
+      vp.length >= 16 &&
+      frame.sceneContentRevision !== undefined
+    ) {
+      const staticKey =
+        `${frame.sceneContentRevision}|${frame.streamingContentRevision ?? 0}|` +
+        `${frame.viewportWidth}|${frame.hierarchyView.viewportHeight}|${frame.sse}|` +
+        `${frame.previousHzb.width}x${frame.previousHzb.height}x${frame.previousHzb.mipLevelCount}|` +
+        `${this.#rolesRevision}|${this.plan.clusterBound}|${this.#batches.length}`;
+      let sameCamera = this.#hasPrevUnjitteredVp && staticKey === this.#prevStaticSceneKey;
+      if (sameCamera) {
+        for (let lane = 0; lane < 16; lane++) {
+          if (Math.abs((vp[lane] ?? 0) - this.#prevUnjitteredVp[lane]!) > 1e-6) {
+            sameCamera = false;
+            break;
+          }
+        }
+      }
+      if (sameCamera) {
+        this.#staticHzbSettledFrames = Math.min(this.#staticHzbSettledFrames + 1, 8);
+        canSkipRecovery = this.#staticHzbSettledFrames >= 2;
+      } else {
+        this.#staticHzbSettledFrames = 0;
+        this.#prevStaticSceneKey = staticKey;
+        for (let lane = 0; lane < 16; lane++) {
+          this.#prevUnjitteredVp[lane] = vp[lane] ?? 0;
+        }
+        this.#hasPrevUnjitteredVp = true;
+      }
+    } else {
+      this.#staticHzbSettledFrames = 0;
+      this.#hasPrevUnjitteredVp = false;
+      this.#prevStaticSceneKey = "";
+    }
+    this.#skipRecoveryThisFrame = canSkipRecovery;
     for (let index = 0; index < this.#batches.length; index++) {
       const batch = this.#batches[index]!;
       const batchFilter = singleBatch ? 0xffffffff : index;
@@ -2706,7 +2782,13 @@ export class ViewGeometryExecution {
         settings.setUint32(at + 16, batch.rejectionWords, true);
         settings.setUint32(at + 20, batch.rejectionCapacity, true);
         settings.setUint32(at + 24, batch.countWord, true);
-        settings.setUint32(at + 28, Number(frame.previousHzb !== null && batch.rejectionCapacity !== 0), true);
+        const hzbMode =
+          frame.previousHzb !== null && batch.rejectionCapacity !== 0
+            ? canSkipRecovery
+              ? 2
+              : 1
+            : 0;
+        settings.setUint32(at + 28, hzbMode, true);
         settings.setUint32(at + 32, frame.generation, true);
         settings.setUint32(at + 36, frame.requiredFlags ?? 0, true);
         settings.setUint32(at + 40, frame.excludedFlags ?? GPU_INSTANCE_FLAGS.Transparent, true);
@@ -2754,7 +2836,9 @@ export class ViewGeometryExecution {
       pass.setPipeline(this.#pack.prepareCullInstances.requirePrepared());
       pass.setBindGroup(0, this.#cullPrepareBindGroup!);
       pass.dispatchWorkgroups(1);
-      pass.setPipeline(this.#pack.cullInstances.requirePrepared());
+      pass.setPipeline(
+        (patchMode || shadowMode ? this.#pack.cullInstancesShadow : this.#pack.cullInstances).requirePrepared()
+      );
       pass.setBindGroup(0, this.#cullInstanceBindGroup!);
       pass.dispatchWorkgroupsIndirect(this.#cullDispatch, 0);
       pass.setPipeline(this.#pack.prepareSnapshot.requirePrepared());
@@ -2797,6 +2881,8 @@ export class ViewGeometryExecution {
         this.#packetEncoder = undefined;
         this.#packetGeneration = 0;
         this.#impostorActiveThisFrame = false;
+        this.#staticHzbSettledFrames = 0;
+        this.#skipRecoveryThisFrame = false;
       },
       failed: () => {}
     });
@@ -2820,6 +2906,9 @@ export class ViewGeometryExecution {
       throw new Error("Light-view geometry must be consumed through its bounded selection batches");
     if (!instanceId) {
       throw new Error("View geometry raster requires the r32uint instance_id_tex target");
+    }
+    if (recovery && this.#skipRecoveryThisFrame) {
+      return;
     }
     const scheme2bActive = scheme2b !== undefined && this.hasScheme2BMrtRoutes;
     let first = !recovery;
@@ -3083,7 +3172,8 @@ export class ViewGeometryExecution {
             }
           }
           // Step 2c: 1/8-Resolution UAV-Free Hardware VT Feedback (0 Group 3 textures, 0 fragment UAVs).
-          if (scheme2b.vtFeedbackTarget && this.#vtFeedbackRoutes.length > 0) {
+          // Skip redundant 2nd feedback RenderPass during HZB recovery; recovered objects receive feedback on next frame's Phase 1.
+          if (!recovery && scheme2b.vtFeedbackTarget && this.#vtFeedbackRoutes.length > 0) {
             const clearVtFb = scheme2b.vtFeedbackTarget.clearFirst && vtFbFirst;
             const vtFbPass = beginNativeRenderPass(encoder, 371, {
               label: "Geometry/HW 1/8 VT Feedback",

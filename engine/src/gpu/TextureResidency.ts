@@ -1046,12 +1046,20 @@ export class TextureResidency {
           this.safeVirtualSettings
         ));
         const linearDemand = new Map<GPUTextureFormat, number>();
+        const poolDemand = new Map<GPUTextureFormat, { sources: number; totalPages: number }>();
         for (const src of freshVirtualSet) {
           const dir = src.directory;
           const approxPages = Math.max(1, Math.ceil(dir.width / 128) * Math.ceil(dir.height / 128));
           for (const pl of dir.planes) {
             if (pl.mode !== "virtual" || imagePlaneConstant(pl)) continue;
             const fmt = imageGpuFormat(pl.semantic);
+            const entry = poolDemand.get(fmt);
+            if (entry) {
+              entry.sources += 1;
+              entry.totalPages += approxPages;
+            } else {
+              poolDemand.set(fmt, { sources: 1, totalPages: approxPages });
+            }
             if (fmt === "bc5-rg-unorm" || fmt === "bc7-rgba-unorm") {
               linearDemand.set(fmt, (linearDemand.get(fmt) ?? 0) + approxPages);
             }
@@ -1059,6 +1067,9 @@ export class TextureResidency {
         }
         if (linearDemand.size > 0) {
           vt.setLinearPoolDemandHint(linearDemand);
+        }
+        if (poolDemand.size > 0) {
+          vt.setPoolDemandHint(poolDemand);
         }
         const grouped = new Set<ImageTextureSource>();
         for (const textures of leaves.values()) {

@@ -56,6 +56,7 @@ fn native_vt_debug_hit(wanted: u32, lambda: f32, a: NativeVtLookup, b: NativeVtL
     : ""
 }
 var<private> native_vt_pixel: vec2u = vec2u(0u);
+var<private> native_vt_frame: u32 = 0u;
 const NATIVE_VT_TAIL_ORIGINS = array<vec2f, ${IMAGE_TAIL_ORIGINS.length}>(${TAIL_ORIGINS_WGSL});
 struct NativeVtMeta {
   w0: u32,
@@ -434,8 +435,17 @@ fn native_vt_physical(atlas: texture_2d_array<f32>, filtering: sampler,
     return textureSampleLevel(atlas, filtering, coordinate, layer, 0.0);
   }
   let grad_scale = hit.extent * inv_atlas;
-  return textureSampleGrad(atlas, filtering, coordinate, layer,
-    dx * grad_scale, dy * grad_scale);
+  var pdx = dx * grad_scale;
+  var pdy = dy * grad_scale;
+  // Clamp physical gradients so hardware 8x anisotropic taps stay strictly inside the 8-px tile gutter.
+  let max_grad = ${15.0 / VT_ATLAS_SIZE};
+  let gmax = max(length(pdx), length(pdy));
+  if (gmax > max_grad) {
+    let clamp_s = max_grad / gmax;
+    pdx *= clamp_s;
+    pdy *= clamp_s;
+  }
+  return textureSampleGrad(atlas, filtering, coordinate, layer, pdx, pdy);
 }
 fn native_vt_coord(
   extent: vec2f,
@@ -449,8 +459,13 @@ fn native_vt_coord(
   let dy = clamp(select(vec2f(0.0), source_dy, source_dy == source_dy), vec2f(-1e12), vec2f(1e12));
   let vx = dx * extent;
   let vy = dy * extent;
-  let pmax = max(dot(vx, vx), dot(vy, vy));
-  let pmin = min(dot(vx, vx), dot(vy, vy));
+  // True eigenvalues of J*transpose(J): screen-rotation invariant linear major/minor footprint axes.
+  let ja = vx.x * vx.x + vy.x * vy.x;
+  let jb = vx.x * vx.y + vy.x * vy.y;
+  let jc = vx.y * vx.y + vy.y * vy.y;
+  let jdisc = sqrt(max(0.0, (ja - jc) * (ja - jc) + 4.0 * jb * jb));
+  let pmax = sqrt(max(0.0, (ja + jc + jdisc) * 0.5));
+  let pmin = sqrt(max(0.0, (ja + jc - jdisc) * 0.5));
   let raw = clamp(select(vec2f(0.0), original_uv, original_uv == original_uv), vec2f(-1e12), vec2f(1e12));
   // Fast path for repeat/repeat (mode_u=1, mode_v=1 => address=5): avoids axis loop & dynamic indexing.
   if (address == 5u) {
@@ -564,10 +579,10 @@ fn native_vt_sample_coord(
   ${diagnostic ? "let extent = coord.extent;" : ""}
   let anisotropy = select(
     1.0,
-    min(ceil(coord.pmax / max(coord.pmin, 1e-30)), max_aniso),
+    clamp(coord.pmax / max(coord.pmin, 1e-12), 1.0, max_aniso),
     linear && max_aniso > 1.0,
   );
-  let lambda = clamp(0.5 * log2(max(coord.pmax / max(anisotropy, 1.0), 1e-30)), 0.0, f32(vt_meta.levels - 1u));
+  let lambda = clamp(log2(max(coord.pmax / anisotropy, 1e-12)), 0.0, f32(vt_meta.levels - 1u));
   let first = u32(select(floor(lambda + 0.5), floor(lambda), linear));
   let a = native_vt_lookup(table, material, metadata, first, coord.uv);
 ${
@@ -612,10 +627,10 @@ fn native_vt_sample_data_coord(
   let vt_meta = native_vt_meta(material, metadata);
   let anisotropy = select(
     1.0,
-    min(ceil(coord.pmax / max(coord.pmin, 1e-30)), max_aniso),
+    clamp(coord.pmax / max(coord.pmin, 1e-12), 1.0, max_aniso),
     linear && max_aniso > 1.0,
   );
-  let lambda = clamp(0.5 * log2(max(coord.pmax / max(anisotropy, 1.0), 1e-30)) + bitcast<f32>(settings.source.x), 0.0, f32(vt_meta.levels - 1u));
+  let lambda = clamp(log2(max(coord.pmax / anisotropy, 1e-12)) + bitcast<f32>(settings.source.x), 0.0, f32(vt_meta.levels - 1u));
   var level_a = 0u;
   var level_b = 0u;
   var blend = 0.0;
@@ -623,7 +638,7 @@ fn native_vt_sample_data_coord(
   if (!linear) {
     level_a = u32(floor(lambda + 0.5));
   } else if (settings.source.w != 0u) {
-    let dither = native_vt_ign(native_vt_pixel, 0u) - 0.5;
+    let dither = native_vt_ign(native_vt_pixel, native_vt_frame) - 0.5;
     level_a = u32(clamp(floor(lambda + 0.5 + dither), 0.0, f32(vt_meta.levels - 1u)));
   } else {
     let first = u32(floor(lambda));
@@ -660,10 +675,10 @@ fn native_vt_sample_color_coord(
   let vt_meta = native_vt_meta(material, metadata);
   let anisotropy = select(
     1.0,
-    min(ceil(coord.pmax / max(coord.pmin, 1e-30)), max_aniso),
+    clamp(coord.pmax / max(coord.pmin, 1e-12), 1.0, max_aniso),
     linear && max_aniso > 1.0,
   );
-  let lambda = clamp(0.5 * log2(max(coord.pmax / max(anisotropy, 1.0), 1e-30)) + bitcast<f32>(settings.source.x), 0.0, f32(vt_meta.levels - 1u));
+  let lambda = clamp(log2(max(coord.pmax / anisotropy, 1e-12)) + bitcast<f32>(settings.source.x), 0.0, f32(vt_meta.levels - 1u));
   var level_a = 0u;
   var level_b = 0u;
   var blend = 0.0;
@@ -671,7 +686,7 @@ fn native_vt_sample_color_coord(
   if (!linear) {
     level_a = u32(floor(lambda + 0.5));
   } else if (settings.source.w != 0u) {
-    let dither = native_vt_ign(native_vt_pixel, 0u) - 0.5;
+    let dither = native_vt_ign(native_vt_pixel, native_vt_frame) - 0.5;
     level_a = u32(clamp(floor(lambda + 0.5 + dither), 0.0, f32(vt_meta.levels - 1u)));
   } else {
     let first = u32(floor(lambda));
@@ -722,10 +737,10 @@ fn native_vt_sample_data_group(
   }
   let anisotropy = select(
     1.0,
-    min(ceil(coord.pmax / max(coord.pmin, 1e-30)), max_aniso),
+    clamp(coord.pmax / max(coord.pmin, 1e-12), 1.0, max_aniso),
     linear && max_aniso > 1.0,
   );
-  let lambda = clamp(0.5 * log2(max(coord.pmax / max(anisotropy, 1.0), 1e-30)) + bitcast<f32>(settings.source.x), 0.0, f32(vt_meta.levels - 1u));
+  let lambda = clamp(log2(max(coord.pmax / anisotropy, 1e-12)) + bitcast<f32>(settings.source.x), 0.0, f32(vt_meta.levels - 1u));
   var level_a = 0u;
   var level_b = 0u;
   var blend = 0.0;
@@ -733,7 +748,7 @@ fn native_vt_sample_data_group(
   if (!linear) {
     level_a = u32(floor(lambda + 0.5));
   } else if (settings.source.w != 0u) {
-    let dither = native_vt_ign(native_vt_pixel, 0u) - 0.5;
+    let dither = native_vt_ign(native_vt_pixel, native_vt_frame) - 0.5;
     level_a = u32(clamp(floor(lambda + 0.5 + dither), 0.0, f32(vt_meta.levels - 1u)));
   } else {
     let first = u32(floor(lambda));
@@ -790,10 +805,10 @@ fn native_vt_sample_color_group(
   }
   let anisotropy = select(
     1.0,
-    min(ceil(coord.pmax / max(coord.pmin, 1e-30)), max_aniso),
+    clamp(coord.pmax / max(coord.pmin, 1e-12), 1.0, max_aniso),
     linear && max_aniso > 1.0,
   );
-  let lambda = clamp(0.5 * log2(max(coord.pmax / max(anisotropy, 1.0), 1e-30)) + bitcast<f32>(settings.source.x), 0.0, f32(vt_meta.levels - 1u));
+  let lambda = clamp(log2(max(coord.pmax / anisotropy, 1e-12)) + bitcast<f32>(settings.source.x), 0.0, f32(vt_meta.levels - 1u));
   var level_a = 0u;
   var level_b = 0u;
   var blend = 0.0;
@@ -801,7 +816,7 @@ fn native_vt_sample_color_group(
   if (!linear) {
     level_a = u32(floor(lambda + 0.5));
   } else if (settings.source.w != 0u) {
-    let dither = native_vt_ign(native_vt_pixel, 0u) - 0.5;
+    let dither = native_vt_ign(native_vt_pixel, native_vt_frame) - 0.5;
     level_a = u32(clamp(floor(lambda + 0.5 + dither), 0.0, f32(vt_meta.levels - 1u)));
   } else {
     let first = u32(floor(lambda));
@@ -902,11 +917,11 @@ fn native_vt_resolve_pair(
   ${diagnostic ? "let extent = coord.extent;" : ""}
   let anisotropy = select(
     1.0,
-    min(ceil(coord.pmax / max(coord.pmin, 1e-30)), max_aniso),
+    clamp(coord.pmax / max(coord.pmin, 1e-12), 1.0, max_aniso),
     linear && max_aniso > 1.0,
   );
   let lambda = clamp(
-    0.5 * log2(max(coord.pmax / max(anisotropy, 1.0), 1e-30))${useFastSurface ? " + bitcast<f32>(settings.source.x)" : ""},
+    log2(max(coord.pmax / anisotropy, 1e-12))${useFastSurface ? " + bitcast<f32>(settings.source.x)" : ""},
     0.0,
     f32(vt_meta.levels - 1u),
   );
@@ -919,7 +934,7 @@ ${
     ? `  if (!linear) {
     level_a = u32(floor(lambda + 0.5));
   } else if (settings.source.w != 0u) {
-    let dither = native_vt_ign(native_vt_pixel, 0u) - 0.5;
+    let dither = native_vt_ign(native_vt_pixel, native_vt_frame) - 0.5;
     level_a = u32(clamp(floor(lambda + 0.5 + dither), 0.0, f32(vt_meta.levels - 1u)));
   } else {
     let first = u32(floor(lambda));
