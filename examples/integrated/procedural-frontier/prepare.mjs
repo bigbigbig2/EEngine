@@ -529,7 +529,8 @@ async function patchGlbMaterials(rawGlbBuf) {
       patchedInfo.glassNames.push(mat.name);
     } else {
       mat.alphaMode = "OPAQUE";
-      const needsTwoSided = low.includes("covered_car") || low.includes("crate_cloth");
+      const needsTwoSided =
+        low === "main_terrain" || low.includes("covered_car") || low.includes("crate_cloth");
       mat.doubleSided = needsTwoSided;
     }
   }

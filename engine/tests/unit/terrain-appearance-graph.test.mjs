@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildTerrainAppearanceGraph } from "../../.test-dist/material/TerrainAppearanceGraph.js";
+import {
+  applyTerrainAppearanceMaterial,
+  buildTerrainAppearanceGraph
+} from "../../.test-dist/material/TerrainAppearanceGraph.js";
+import { DrawSide } from "../../.test-dist/material/enums.js";
+import { StandardMaterial } from "../../.test-dist/material/StandardMaterial.js";
 import { compileAppearanceGraph } from "../../.test-dist/material/AppearanceGraphCompiler.js";
 import { lowerNativeMaterial } from "../../.test-dist/shaders/native/native_material.js";
 import { Texture } from "../../.test-dist/texture/Texture.js";
@@ -52,4 +57,23 @@ test("buildTerrainAppearanceGraph compiles 4-layer world-space bi-planar cliff r
   assert.ok(program.inputs.some((inp) => inp.name === "worldNormal"));
   assert.equal(compiled.samples.length, 12, "8 planar + 4 biplanar (XY/ZY albedo+normal) samples");
   assert.match(program.source, /native_material_sample_/, "expected lowered native texture sample calls");
+});
+
+test("applyTerrainAppearanceMaterial defaults open terrain to DrawSide.Double for VSM ridge occlusion", () => {
+  const baseOpts = {
+    macroAlbedo: makeDummyTexture("macro"),
+    splat: makeDummyTexture("splat"),
+    meadow: { albedo: makeDummyTexture("m-alb"), normal: makeDummyTexture("m-nrm") },
+    forest: { albedo: makeDummyTexture("f-alb"), normal: makeDummyTexture("f-nrm") },
+    trail: { albedo: makeDummyTexture("t-alb"), normal: makeDummyTexture("t-nrm") }
+  };
+
+  const matDefault = new StandardMaterial();
+  assert.equal(matDefault.draw_side, DrawSide.Front);
+  applyTerrainAppearanceMaterial(matDefault, baseOpts);
+  assert.equal(matDefault.draw_side, DrawSide.Double);
+
+  const matOptOut = new StandardMaterial();
+  applyTerrainAppearanceMaterial(matOptOut, { ...baseOpts, twoSidedShadows: false });
+  assert.equal(matOptOut.draw_side, DrawSide.Front);
 });

@@ -938,6 +938,7 @@ mat_main_terrain = make_pbr_material(
     arm_path=TEX_OVERRIDES["terrainSplatMap"],
     roughness=0.90,
     metallic=0.0,
+    double_sided=True,
 )
 mat_det_meadow = make_polyhaven_surface_mat("aerial_grass_rock", "terrain_detail_meadow")
 mat_det_forest = make_polyhaven_surface_mat("forest_ground_04", "terrain_detail_forest")

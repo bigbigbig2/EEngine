@@ -22,6 +22,7 @@ import {
   applyTerrainAppearanceMaterial,
   type CookedModelImpostorBinding,
   type CoverageMipLevel,
+  DrawSide,
   FirstPersonControls,
   GroundCoverLayer,
   type GroundCoverMeshPrototype,
@@ -364,15 +365,15 @@ const FRONTIER_WEATHERS: Readonly<Record<FrontierWeatherId, WeatherMeta>> = {
     id: "morningMist",
     label: "2 · 破晓林海金雾与圣光",
     timeOfDay: 7.35,
-    // Low golden dawn key perched behind the East fir ridge & watchtower lattice for volumetric god-rays
-    sunOverride: { sunAzimuthDeg: 136, sunElevationDeg: 10.5 },
+    // Golden dawn sun clearing the 16.4-deg NE mountain ridge (+3.1 deg) so crepuscular rays pour downward through the treetops & watchtower
+    sunOverride: { sunAzimuthDeg: 142, sunElevationDeg: 19.5 },
     cloudsEnabled: true,
     cloudCoverage: 0.44,
     cirrusCoverage: 0.42,
     hazeTurbidity: 1.45,
     fogEnabled: true,
     froxelEnabled: true,
-    fogDensity: 1.35,
+    fogDensity: 1.05,
     lightShaftsEnabled: true,
     precipitationEnabled: false,
     precipitationType: "rain",
@@ -394,26 +395,26 @@ const FRONTIER_WEATHERS: Readonly<Record<FrontierWeatherId, WeatherMeta>> = {
       sunStrength: 3.70,
       skyLuminanceScale: 1.75,
       fog: {
-        startDistance: 10,
-        baseHeight: 22,
-        heightFalloff: 0.032,
-        secondBaseHeight: 5.5,
-        secondHeightFalloff: 0.14,
-        secondDensity: 2.1,
+        startDistance: 12,
+        baseHeight: 20,
+        heightFalloff: 0.036,
+        secondBaseHeight: 4.8,
+        secondHeightFalloff: 0.16,
+        secondDensity: 0.55,
         froxelMaxDistance: 180,
         shadows: true,
         localLighting: false,
         noiseStrength: 0.24,
         noiseScale: 0.024,
         skyContribution: 0.85,
-        g: 0.78,
-        inscatterColor: [1.0, 0.84, 0.56],
-        inscatterExponent: 8.5
+        g: 0.70,
+        inscatterColor: [1.0, 0.86, 0.62],
+        inscatterExponent: 5.0
       },
       lightShafts: {
-        intensity: 0.36,
+        intensity: 0.34,
         decay: 0.95,
-        density: 0.86
+        density: 0.84
       }
     },
     postProcess: {
@@ -455,15 +456,15 @@ const FRONTIER_WEATHERS: Readonly<Record<FrontierWeatherId, WeatherMeta>> = {
     id: "goldenDusk",
     label: "3 · 血色余晖暮光前哨",
     timeOfDay: 17.35,
-    // True pre-sunset molten gold rim behind the left ridge + warm outpost practicals igniting
-    sunOverride: { sunAzimuthDeg: 218, sunElevationDeg: 7.2 },
+    // Low pre-sunset molten gold clearing the 9.2-deg West valley shoulder (+4.3 deg) + warm outpost practicals igniting
+    sunOverride: { sunAzimuthDeg: 248, sunElevationDeg: 13.5 },
     cloudsEnabled: true,
     cloudCoverage: 0.54,
     cirrusCoverage: 0.48,
     hazeTurbidity: 1.65,
     fogEnabled: true,
     froxelEnabled: true,
-    fogDensity: 1.15,
+    fogDensity: 1.0,
     lightShaftsEnabled: true,
     precipitationEnabled: false,
     precipitationType: "rain",
@@ -486,19 +487,19 @@ const FRONTIER_WEATHERS: Readonly<Record<FrontierWeatherId, WeatherMeta>> = {
       skyLuminanceScale: 1.95,
       fog: {
         startDistance: 12,
-        baseHeight: 24,
-        heightFalloff: 0.028,
-        secondBaseHeight: 6.0,
-        secondHeightFalloff: 0.12,
-        secondDensity: 1.55,
+        baseHeight: 22,
+        heightFalloff: 0.032,
+        secondBaseHeight: 5.0,
+        secondHeightFalloff: 0.14,
+        secondDensity: 0.65,
         froxelMaxDistance: 165,
         shadows: true,
         localLighting: true,
         noiseStrength: 0.20,
         skyContribution: 0.78,
-        g: 0.78,
+        g: 0.72,
         inscatterColor: [1.0, 0.68, 0.38],
-        inscatterExponent: 9.0
+        inscatterExponent: 5.5
       },
       lightShafts: {
         intensity: 0.34,
@@ -2520,7 +2521,12 @@ async function boot(): Promise<void> {
         ) {
           terrainKey = mat.name;
         }
-        if (terrainKey) terrainMatsByKey.set(terrainKey, mat);
+        if (terrainKey) {
+          if (terrainKey === "main_terrain") {
+            mat.draw_side = DrawSide.Double;
+          }
+          terrainMatsByKey.set(terrainKey, mat);
+        }
       }
       tryWireTerrainDetailSplat();
 

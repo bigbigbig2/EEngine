@@ -5,6 +5,7 @@ import {
   type AppearanceRef
 } from "./AppearanceGraph.js";
 import { AppearanceMaterialDefinition } from "./AppearanceMaterialDefinition.js";
+import { DrawSide } from "./enums.js";
 import type { StandardMaterial } from "./StandardMaterial.js";
 import type { Texture } from "../texture/Texture.js";
 
@@ -44,6 +45,11 @@ export interface TerrainAppearanceGraphOptions {
   readonly detailStrength?: number;
   /** Multi-frequency world-space macro anti-tiling modulation amplitude (default 0.11). */
   readonly antiTileStrength?: number;
+  /**
+   * Mark open single-sided heightfield terrain two-sided so VSM never backface-culls
+   * mountain ridges and leaks low-angle sunlight through solid earth (default true).
+   */
+  readonly twoSidedShadows?: boolean;
 }
 
 /**
@@ -306,5 +312,8 @@ export function applyTerrainAppearanceMaterial(
   const definition = new AppearanceMaterialDefinition(buildTerrainAppearanceGraph(options));
   terrainMat.texture_normal = undefined;
   terrainMat.appearance_definition = definition;
+  if (options.twoSidedShadows !== false) {
+    terrainMat.draw_side = DrawSide.Double;
+  }
   return definition;
 }
