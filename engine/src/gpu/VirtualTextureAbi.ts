@@ -51,7 +51,7 @@ export function virtualTextureSettings(
   const result = {
     colorBytes: 112 * 1024 ** 2,
     linearBytes: 112 * 1024 ** 2,
-    scalarBytes: 16 * 1024 ** 2,
+    scalarBytes: (desktopProfile ? 32 : 16) * 1024 ** 2,
     metadataBytes: 32 * 1024 ** 2,
     uploadBytes: (desktopProfile ? 16 : 4) * 1024 ** 2,
     copies: desktopProfile ? 256 : 128,

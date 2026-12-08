@@ -308,8 +308,21 @@ function fixture(cold) {
       createComputePipelineAsync: async () => ({}),
       queue: {
         writeBuffer() {},
-        writeTexture({ texture }, values) {
-          texture.words?.set(values);
+        writeTexture({ texture, origin }, values, _layout, size) {
+          if (!texture.words) return;
+          if (!origin) {
+            texture.words.set(values);
+            return;
+          }
+          const ox = origin[0] ?? 0;
+          const oy = origin[1] ?? 0;
+          const width = size?.[0] ?? Math.floor(values.length / 4);
+          const height = size?.[1] ?? 1;
+          for (let row = 0; row < height; row++) {
+            const dst = ((oy + row) * texture.width + ox) * 4;
+            const src = row * width * 4;
+            texture.words.set(values.subarray(src, src + width * 4), dst);
+          }
         },
         onSubmittedWorkDone: async () => {},
       },
@@ -869,5 +882,78 @@ test("virtual r8 exactMode uses r8unorm staging, skips constant virtual planes, 
     f.graphics.instrumentation.destroy();
     await tick();
     assert.ok(cold.leases.every((lease) => lease.closed));
+  }
+});
+
+test("staging a new VT source evicts unpinned cache pages when free list is empty and only fails when all slots are pinned", async () => {
+  const first = await source(2048, 2048);
+  const second = await source(2048, 2048);
+  const f = fixture(first);
+  // 1 layer of bc4-r-unorm = 256 physical slots total.
+  const vt = new VirtualTextureResidency(f.graphics, { scalarBytes: 2654208 });
+  try {
+    const boot1 = f.command();
+    const routes1 = vt.stage(first, boot1);
+    await vt.bootstrap(first, boot1);
+    boot1.finish();
+    boot1.complete();
+    await tick();
+
+    const pool = [...vt.pools.values()][0];
+    const tailPage = vt.snapshot.find((page) => page && page.source.source === first && page.pinned);
+    const fine = vt.snapshot.filter(
+      (page) => page && page.source.source === first && !page.pinned && page.level === tailPage.level - 1,
+    );
+    // Stream one non-pinned page into the physical pool, then exhaust remaining free slots
+    // to mirror a warmed-up pool during 07/07 background refinement.
+    vt.observe({ frame: 1, view: 0, snapshot: vt.snapshot, wanted: [fine[0].id], used: [] });
+    for (let frame = 2; frame < 20 && fine[0].slot === 0xffffffff; frame++) {
+      await tick();
+      const up = f.command();
+      vt.prepareFrame(up, frame, "");
+      vt.encodeUploads(up);
+      up.finish();
+      up.complete();
+    }
+    await tick();
+    assert.notEqual(fine[0].slot, 0xffffffff, "fine page must be resident before pool fills");
+    const savedFree = pool.free.splice(0);
+    assert.equal(pool.free.length, 0);
+
+    // Background staging must succeed by evicting the unpinned fine page and updating GPU table immediately.
+    const boot2 = f.command();
+    const routes2 = vt.stage(second, boot2);
+    assert.ok(routes2.size > 0);
+    assert.equal(fine[0].slot, 0xffffffff, "unpinned resident page must be evicted to make room for new pinned tail");
+    assert.equal(vt.evidence().evictions, 1);
+    const tableTex = f.textures.find((t) => t.format === "rgba16uint");
+    assert.equal(
+      tableTex.words[fine[0].id * 4],
+      tailPage.slot,
+      "evicted page GPU table entry must immediately point to its pinned tail fallback",
+    );
+    await vt.bootstrap(second, boot2);
+    boot2.finish();
+    boot2.complete();
+    await tick();
+
+    // Now every remaining non-pinned slot is gone (pool.free is empty and only 2 pinned tails occupy owners).
+    // Staging a third source must fail atomically with the exact protected-tails RangeError.
+    const third = await source(2048, 2048);
+    const boot3 = f.command();
+    assert.throws(
+      () => vt.stage(third, boot3),
+      /VT protected tails exceed physical pool capacity/,
+      "must still throw atomically when zero free or evictable slots remain",
+    );
+    boot3.abort();
+    pool.free.push(...savedFree);
+    assert.ok(routes1.size > 0);
+  } finally {
+    vt.destroy();
+    f.graphics.instrumentation.destroy();
+    await tick();
+    assert.ok(first.leases.every((lease) => lease.closed));
+    assert.ok(second.leases.every((lease) => lease.closed));
   }
 });
