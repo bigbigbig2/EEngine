@@ -45,6 +45,7 @@ Builds:
 import json
 import math
 import os
+import re
 import struct
 import sys
 import time
@@ -507,186 +508,320 @@ def place_instance(name, mesh_data, wx, wy, wz, yaw=0.0, pitch=0.0, roll=0.0, sc
 
 
 # ---------------------------------------------------------------------------
-# Fast Island-Preserving Photogrammetry Conifer Optimizer (Split Trunk + Canopy)
+# Official NVIDIA ORCA SpeedTree v2 Importer (Preserves Custom Bent Normals!)
 # ---------------------------------------------------------------------------
-def split_and_optimize_conifer(obj, proto_name, target_canopy_tris, sprig_scale, trunk_decimate_ratio, twig_rgba_path):
+SPEEDTREE_TEX_MANIFEST = None
+if CFG.get("speedtreeTexManifest") and os.path.exists(CFG["speedtreeTexManifest"]):
+    with open(CFG["speedtreeTexManifest"], "r", encoding="utf-8") as _f:
+        SPEEDTREE_TEX_MANIFEST = json.load(_f)
+
+# Single source of truth for per-material SpeedTree visual metadata (shared with Impostor exporter!)
+MAT_EXPORT_META = {}
+
+
+def _build_filtered_mesh_from_triangles(src_me, name, keep_tri_mask, new_materials, old_to_new_mat):
     """
-    Splits an imported Poly Haven conifer mesh into two clean meshes sharing origin (0,0,0):
-      - `<proto_name>_trunk`: decimated woody bark/trunk/dead-branches (opaque)
-      - `<proto_name>_canopy`: island-thinned intact 3D curved fir sprigs scaled around their
-        own centroids by `sprig_scale` so crown density & silhouette stay 100% lush at 10-35x fewer tris!
+    Creates a clean triangulated Blender mesh containing only triangles where `keep_tri_mask` is True,
+    preserving 100% of SpeedTree's original custom bent vertex/loop normals, UVs, and material slots.
     """
-    t0 = time.time()
+    src_me.calc_loop_triangles()
+    n_tris_all = len(src_me.loop_triangles)
+    tri_idx_keep = np.nonzero(keep_tri_mask)[0]
+    n_k = len(tri_idx_keep)
+    assert n_k > 0, f"Zero triangles kept for {name}"
+
+    all_tri_loops = np.empty(n_tris_all * 3, dtype=np.int32)
+    src_me.loop_triangles.foreach_get("loops", all_tri_loops)
+    all_tri_loops = all_tri_loops.reshape((n_tris_all, 3))
+    kept_loops = all_tri_loops[tri_idx_keep].ravel()  # (n_k * 3,)
+
+    all_tri_mats = np.empty(n_tris_all, dtype=np.int32)
+    src_me.loop_triangles.foreach_get("material_index", all_tri_mats)
+    kept_old_mats = all_tri_mats[tri_idx_keep]
+    kept_new_mats = np.array([old_to_new_mat[int(m)] for m in kept_old_mats], dtype=np.int32)
+
+    all_l_verts = np.empty(len(src_me.loops), dtype=np.int32)
+    src_me.loops.foreach_get("vertex_index", all_l_verts)
+    kept_v_old = all_l_verts[kept_loops]
+
+    used_v, remap = np.unique(kept_v_old, return_inverse=True)
+
+    all_v_co = np.empty(len(src_me.vertices) * 3, dtype=np.float32)
+    src_me.vertices.foreach_get("co", all_v_co)
+    all_v_co = all_v_co.reshape((-1, 3))
+    new_pts = all_v_co[used_v]
+
+    all_l_nrm = np.empty(len(src_me.loops) * 3, dtype=np.float32)
+    src_me.loops.foreach_get("normal", all_l_nrm)
+    all_l_nrm = all_l_nrm.reshape((-1, 3))
+    kept_nrms = all_l_nrm[kept_loops]
+
+    uv_layer = src_me.uv_layers.active
+    kept_uvs = None
+    if uv_layer is not None:
+        all_uv = np.empty(len(src_me.loops) * 2, dtype=np.float32)
+        uv_layer.data.foreach_get("uv", all_uv)
+        all_uv = all_uv.reshape((-1, 2))
+        kept_uvs = all_uv[kept_loops]
+
+    out_me = bpy.data.meshes.new(name)
+    out_me.vertices.add(len(new_pts))
+    out_me.vertices.foreach_set("co", new_pts.ravel())
+    out_me.loops.add(n_k * 3)
+    out_me.loops.foreach_set("vertex_index", remap.astype(np.int32))
+    out_me.polygons.add(n_k)
+    out_me.polygons.foreach_set("loop_start", np.arange(0, n_k * 3, 3, dtype=np.int32))
+    out_me.polygons.foreach_set("loop_total", np.full(n_k, 3, dtype=np.int32))
+    out_me.polygons.foreach_set("material_index", kept_new_mats)
+    out_me.polygons.foreach_set("use_smooth", np.ones(n_k, dtype=bool))
+
+    if kept_uvs is not None:
+        out_uv = out_me.uv_layers.new(name="UVMap")
+        out_uv.data.foreach_set("uv", kept_uvs.ravel())
+
+    for m in new_materials:
+        out_me.materials.append(m)
+
+    out_me.update()
+    try:
+        # Preserve SpeedTree's exact bent crown vertex/loop normals!
+        nrm_len = np.linalg.norm(kept_nrms, axis=1, keepdims=True)
+        unit_nrms = np.where(nrm_len > 1e-5, kept_nrms / np.maximum(1e-5, nrm_len), np.array([0.0, 0.0, 1.0], dtype=np.float32))
+        out_me.normals_split_custom_set(unit_nrms.tolist())
+    except Exception as exc:
+        print(f"  [warn] normals_split_custom_set skipped on {name}: {exc}")
+    return out_me
+
+
+def _import_speedtree_fbx_baked(fbx_path, target_height_m, center_mode="trunk_base", sink_m=0.14):
+    """Imports a SpeedTree FBX, bakes transforms, normalizes height to `target_height_m`, and grounds minZ."""
+    before = set(bpy.data.objects)
+    bpy.ops.import_scene.fbx(filepath=fbx_path)
+    new_objs = [o for o in bpy.data.objects if o not in before]
+    mesh_objs = [o for o in new_objs if o.type == "MESH"]
+    assert len(mesh_objs) > 0, f"No mesh found in SpeedTree FBX: {fbx_path}"
+    obj = mesh_objs[0]
+
+    # Bake matrix_world into mesh copy (preserving custom normals cleanly via matrix transform)
     me = obj.data.copy()
     me.transform(obj.matrix_world)
 
-    # Center XY on trunk/tree centroid and ground minZ = 0
     n_verts = len(me.vertices)
     co = np.empty(n_verts * 3, dtype=np.float32)
     me.vertices.foreach_get("co", co)
     pts = co.reshape((n_verts, 3))
-
-    # Identify twig material index
-    twig_mat_indices = {i for i, m in enumerate(me.materials) if m and "twig" in m.name.lower()}
-    assert len(twig_mat_indices) > 0, f"No twig material found in {proto_name}"
-
-    # Center XY based on trunk vertices so tree stem sits cleanly at (0, 0)
-    n_polys = len(me.polygons)
-    poly_mats = np.empty(n_polys, dtype=np.int32)
-    me.polygons.foreach_get("material_index", poly_mats)
-    is_twig_poly = np.isin(poly_mats, list(twig_mat_indices))
-
-    # Ground entire tree so lowest vertex is z = 0; center XY on bounding box center
     mn = pts.min(axis=0)
     mx = pts.max(axis=0)
-    shift = np.array([-0.5 * (mn[0] + mx[0]), -0.5 * (mn[1] + mx[1]), -mn[2]], dtype=np.float32)
-    pts += shift
+    raw_h = max(1e-4, float(mx[2] - mn[2]))
+    scale = float(target_height_m) / raw_h
+
+    if center_mode == "trunk_base":
+        z_cut = mn[2] + raw_h * 0.14
+        low_pts = pts[pts[:, 2] <= z_cut]
+        if len(low_pts) >= 4:
+            cx = float(0.5 * (low_pts[:, 0].min() + low_pts[:, 0].max()))
+            cy = float(0.5 * (low_pts[:, 1].min() + low_pts[:, 1].max()))
+        else:
+            cx = float(0.5 * (mn[0] + mx[0]))
+            cy = float(0.5 * (mn[1] + mx[1]))
+    else:
+        cx = float(0.5 * (mn[0] + mx[0]))
+        cy = float(0.5 * (mn[1] + mx[1]))
+
+    # Ground minZ = -sink_m (root flare sits cleanly into sloped terrain) and uniformly scale to real-world meters
+    pts[:, 0] = (pts[:, 0] - cx) * scale
+    pts[:, 1] = (pts[:, 1] - cy) * scale
+    pts[:, 2] = (pts[:, 2] - mn[2]) * scale - float(sink_m)
     me.vertices.foreach_set("co", pts.ravel())
     me.update()
 
-    # Wire pre-composited RGBA PNG onto twig material(s)
-    for ti in twig_mat_indices:
-        replace_material_diffuse_with_rgba(me.materials[ti], twig_rgba_path, double_sided=True)
+    remove_objects(new_objs)
+    return me, scale
 
-    # --- Extract Trunk mesh ---
-    bm_trunk = bmesh.new()
-    bm_trunk.from_mesh(me)
-    del_faces = [f for f in bm_trunk.faces if f.material_index in twig_mat_indices]
-    if del_faces:
-        bmesh.ops.delete(bm_trunk, geom=del_faces, context="FACES")
-    trunk_me = bpy.data.meshes.new(f"{proto_name}_trunk")
-    bm_trunk.to_mesh(trunk_me)
-    bm_trunk.free()
-    for m in me.materials:
-        trunk_me.materials.append(m)
-    if trunk_decimate_ratio < 0.99 and len(trunk_me.polygons) > 6000:
-        trunk_me = decimate_mesh_data(trunk_me, trunk_decimate_ratio, f"{proto_name}_trk")
 
-    # --- Extract & Island-Thin Canopy mesh (numpy vectorized union-find over vertex-connected faces!) ---
-    twig_poly_ids = np.nonzero(is_twig_poly)[0]
-    n_twig_polys = len(twig_poly_ids)
+def load_speedtree_tree_proto(
+    sp_key,
+    proto_name,
+    target_height_m,
+    leaf_tint=(0.84, 0.90, 0.82),
+    leaf_roughness=0.58,
+    alpha_cutoff=0.34,
+    sss_color=(0.30, 0.56, 0.12),
+    sss_weight=0.44,
+    sink_m=0.36,
+):
+    """
+    Loads an official NVIDIA ORCA SpeedTree HighPoly FBX, binds converted OpenGL PBR textures,
+    and splits cleanly into `<proto_name>_trunk` (opaque bark/caps) + `<proto_name>_canopy`
+    (alpha-tested leaves/cards) sharing exact (0,0,0) origin & 100% preserved SpeedTree normals.
+    """
+    t0 = time.time()
+    assert SPEEDTREE_TEX_MANIFEST is not None, "Missing speedtreeTexManifest in blender-config.json"
+    sp_info = SPEEDTREE_TEX_MANIFEST["species"][sp_key]
+    me, applied_scale = _import_speedtree_fbx_baked(sp_info["fbx"], target_height_m, center_mode="trunk_base", sink_m=sink_m)
 
-    # Read loop vertices for all polygons
-    loop_starts = np.empty(n_polys, dtype=np.int32)
-    loop_totals = np.empty(n_polys, dtype=np.int32)
-    me.polygons.foreach_get("loop_start", loop_starts)
-    me.polygons.foreach_get("loop_total", loop_totals)
-    n_loops = len(me.loops)
-    loop_verts = np.empty(n_loops, dtype=np.int32)
-    me.loops.foreach_get("vertex_index", loop_verts)
+    # Wire clean uniquely-named PBR materials from converted SpeedTree PNGs
+    slot_is_masked = []
+    slot_new_mats = []
+    for old_m in me.materials:
+        raw_name = re.sub(r"\.\d+$", "", old_m.name) if old_m else "Unknown"
+        m_info = sp_info["materials"].get(raw_name)
+        assert m_info is not None, f"Material '{raw_name}' not found in speedtree manifest for {sp_key}"
+        is_masked = bool(m_info["masked"])
+        unique_mat_name = f"st_{sp_key}_{raw_name}"
+        rough = float(leaf_roughness) if is_masked else 0.86
+        tint_rgba = (leaf_tint[0], leaf_tint[1], leaf_tint[2], 1.0) if is_masked else (1.0, 1.0, 1.0, 1.0)
+        mat = make_pbr_material(
+            unique_mat_name,
+            diffuse_path=m_info["albedo"],
+            normal_path=m_info["normal"],
+            arm_path=m_info["orm"],
+            base_color=tint_rgba,
+            roughness=rough,
+            metallic=0.0,
+            use_alpha=is_masked,
+            double_sided=is_masked,
+        )
+        if is_masked:
+            try:
+                mat.blend_method = "CLIP"
+                mat.alpha_threshold = float(alpha_cutoff)
+            except Exception:
+                pass
+        MAT_EXPORT_META[unique_mat_name] = {
+            "isFoliage": is_masked,
+            "albedoPath": m_info["albedo"],
+            "normalPath": m_info["normal"],
+            "baseColorFactor": list(tint_rgba),
+            "roughness": rough,
+            "alphaCutoff": float(alpha_cutoff) if is_masked else 0.0,
+            "sssColor": list(sss_color),
+            "sssWeight": float(sss_weight) if is_masked else 0.0,
+        }
+        slot_is_masked.append(is_masked)
+        slot_new_mats.append(mat)
 
-    # Fast vertex-based Union-Find on twig faces to find exact 8-tri sprig islands in ~0.3s!
-    # Map each vertex used in twig polys to parent = self
-    tw_starts = loop_starts[twig_poly_ids]
-    tw_totals = loop_totals[twig_poly_ids]
-    # Fast path when all polygons are triangles (glTF meshes are always triangles!)
-    if np.all(tw_totals == 3):
-        v0 = loop_verts[tw_starts]
-        v1 = loop_verts[tw_starts + 1]
-        v2 = loop_verts[tw_starts + 2]
-        # Iterative label propagation over triangles (converges in ~8 iterations for 8-tri islands!)
-        v_label = np.arange(n_verts, dtype=np.int32)
-        for _ in range(10):
-            mn_l = np.minimum(np.minimum(v_label[v0], v_label[v1]), v_label[v2])
-            changed = False
-            for vi in (v0, v1, v2):
-                mask = mn_l < v_label[vi]
-                if np.any(mask):
-                    np.minimum.at(v_label, vi, mn_l)
-                    changed = True
-            if not changed:
-                break
-        face_island = np.minimum(np.minimum(v_label[v0], v_label[v1]), v_label[v2])
-    else:
-        # Generic fallback via bmesh
-        face_island = np.arange(n_twig_polys, dtype=np.int32)
+    me.calc_loop_triangles()
+    n_tris = len(me.loop_triangles)
+    tri_mats = np.empty(n_tris, dtype=np.int32)
+    me.loop_triangles.foreach_get("material_index", tri_mats)
 
-    uniq_islands, inv_island, island_counts = np.unique(face_island, return_inverse=True, return_counts=True)
-    n_islands = len(uniq_islands)
-    keep_ratio = min(1.0, float(target_canopy_tris) / max(1.0, float(n_twig_polys)))
+    masked_slots = {i for i, flag in enumerate(slot_is_masked) if flag}
+    opaque_slots = {i for i, flag in enumerate(slot_is_masked) if not flag}
 
-    # Deterministic spatial hash thinning so kept sprigs are evenly distributed all over the crown!
-    # Compute island centroids (mean of v0 of faces in island)
-    if keep_ratio < 0.995:
-        rng = np.random.default_rng(abs(hash(proto_name)) & 0xFFFFFFFF)
-        keep_island = rng.random(n_islands) < keep_ratio
-        # Ensure at least 1 island kept
-        if not np.any(keep_island):
-            keep_island[0] = True
-        keep_twig_mask = keep_island[inv_island]
-    else:
-        keep_twig_mask = np.ones(n_twig_polys, dtype=bool)
+    trunk_mats = []
+    trunk_remap = {}
+    for i in sorted(opaque_slots):
+        if np.any(tri_mats == i):
+            trunk_remap[i] = len(trunk_mats)
+            trunk_mats.append(slot_new_mats[i])
+    canopy_mats = []
+    canopy_remap = {}
+    for i in sorted(masked_slots):
+        if np.any(tri_mats == i):
+            canopy_remap[i] = len(canopy_mats)
+            canopy_mats.append(slot_new_mats[i])
 
-    kept_poly_ids = twig_poly_ids[keep_twig_mask]
-    kept_starts = loop_starts[kept_poly_ids]
-    k_v0 = loop_verts[kept_starts]
-    k_v1 = loop_verts[kept_starts + 1]
-    k_v2 = loop_verts[kept_starts + 2]
+    trunk_mask = np.isin(tri_mats, list(trunk_remap.keys()))
+    canopy_mask = np.isin(tri_mats, list(canopy_remap.keys()))
 
-    # Collect UVs & normals from original mesh loops
-    uv_layer = me.uv_layers.active
-    all_uvs = np.empty(n_loops * 2, dtype=np.float32)
-    uv_layer.data.foreach_get("uv", all_uvs)
-    all_uvs = all_uvs.reshape((n_loops, 2))
-
-    # Build compact vertex array for kept canopy triangles
-    used_verts, remap = np.unique(np.concatenate([k_v0, k_v1, k_v2]), return_inverse=True)
-    n_k = len(kept_poly_ids)
-    new_v0 = remap[:n_k]
-    new_v1 = remap[n_k : 2 * n_k]
-    new_v2 = remap[2 * n_k :]
-    new_pts = pts[used_verts].copy()
-
-    # Scale each surviving sprig island cleanly around its own centroid by `sprig_scale`!
-    if sprig_scale > 1.001:
-        kept_islands = face_island[keep_twig_mask]
-        u_isl, inv_k = np.unique(kept_islands, return_inverse=True)
-        # Assign each used vertex its island index
-        vert_isl = np.zeros(len(used_verts), dtype=np.int32)
-        vert_isl[new_v0] = inv_k
-        vert_isl[new_v1] = inv_k
-        vert_isl[new_v2] = inv_k
-        # Compute centroid per island
-        isl_sum = np.zeros((len(u_isl), 3), dtype=np.float64)
-        isl_cnt = np.zeros(len(u_isl), dtype=np.float64)
-        np.add.at(isl_sum, vert_isl, new_pts)
-        np.add.at(isl_cnt, vert_isl, 1.0)
-        isl_cen = (isl_sum / np.maximum(1.0, isl_cnt[:, None])).astype(np.float32)
-        new_pts = isl_cen[vert_isl] + (new_pts - isl_cen[vert_isl]) * float(sprig_scale)
-
-    # Assemble clean Blender mesh for canopy
-    canopy_me = bpy.data.meshes.new(f"{proto_name}_canopy")
-    canopy_me.vertices.add(len(new_pts))
-    canopy_me.vertices.foreach_set("co", new_pts.ravel())
-    canopy_me.loops.add(n_k * 3)
-    tri_idx = np.empty(n_k * 3, dtype=np.int32)
-    tri_idx[0::3] = new_v0
-    tri_idx[1::3] = new_v1
-    tri_idx[2::3] = new_v2
-    canopy_me.loops.foreach_set("vertex_index", tri_idx)
-    canopy_me.polygons.add(n_k)
-    canopy_me.polygons.foreach_set("loop_start", np.arange(0, n_k * 3, 3, dtype=np.int32))
-    canopy_me.polygons.foreach_set("loop_total", np.full(n_k, 3, dtype=np.int32))
-    canopy_me.polygons.foreach_set("use_smooth", np.ones(n_k, dtype=bool))
-
-    new_uv_layer = canopy_me.uv_layers.new(name="UVMap")
-    tri_uvs = np.empty((n_k * 3, 2), dtype=np.float32)
-    tri_uvs[0::3] = all_uvs[kept_starts]
-    tri_uvs[1::3] = all_uvs[kept_starts + 1]
-    tri_uvs[2::3] = all_uvs[kept_starts + 2]
-    new_uv_layer.data.foreach_set("uv", tri_uvs.ravel())
-
-    first_twig_mat = me.materials[min(twig_mat_indices)]
-    canopy_me.materials.append(first_twig_mat)
-    canopy_me.update()
-
+    trunk_me = _build_filtered_mesh_from_triangles(me, f"{proto_name}_trunk", trunk_mask, trunk_mats, trunk_remap)
+    canopy_me = _build_filtered_mesh_from_triangles(me, f"{proto_name}_canopy", canopy_mask, canopy_mats, canopy_remap)
     bpy.data.meshes.remove(me)
+
     print(
-        f"  [conifer] {proto_name}: trunk={len(trunk_me.polygons)} tris, "
-        f"canopy={len(canopy_me.polygons)} tris (from {n_twig_polys}, {n_islands} sprigs, scale={sprig_scale:.2f}x) "
-        f"in {time.time() - t0:.2f}s"
+        f"  [speedtree] {proto_name} (scale={applied_scale:.2f}x -> H={target_height_m:.1f}m): "
+        f"trunk={len(trunk_me.polygons):,} tris ({len(trunk_mats)} mats), "
+        f"canopy={len(canopy_me.polygons):,} tris ({len(canopy_mats)} mats) in {time.time() - t0:.2f}s"
     )
     return trunk_me, canopy_me
+
+
+def load_speedtree_shrub_proto(sp_key, proto_name, target_height_m):
+    """Loads an official NVIDIA ORCA SpeedTree shrub (e.g. Azalea with pink flowers) as a single multi-material mesh."""
+    t0 = time.time()
+    sp_info = SPEEDTREE_TEX_MANIFEST["species"][sp_key]
+    me, applied_scale = _import_speedtree_fbx_baked(sp_info["fbx"], target_height_m, center_mode="bbox", sink_m=0.04)
+
+    new_mats = []
+    remap = {}
+    for idx_m, old_m in enumerate(me.materials):
+        raw_name = re.sub(r"\.\d+$", "", old_m.name) if old_m else "Unknown"
+        m_info = sp_info["materials"].get(raw_name)
+        if m_info is None:
+            continue
+        is_flower = "flower" in raw_name.lower()
+        unique_mat_name = f"st_{sp_key}_{raw_name}"
+        rough = 0.66 if is_flower else 0.52
+        mat = make_pbr_material(
+            unique_mat_name,
+            diffuse_path=m_info["albedo"],
+            normal_path=m_info["normal"],
+            arm_path=m_info["orm"],
+            base_color=(1.0, 0.96, 0.98, 1.0) if is_flower else (0.94, 0.98, 0.92, 1.0),
+            roughness=rough,
+            metallic=0.0,
+            use_alpha=bool(m_info["masked"]),
+            double_sided=bool(m_info["masked"]),
+        )
+        if m_info["masked"]:
+            try:
+                mat.blend_method = "CLIP"
+                mat.alpha_threshold = 0.32
+            except Exception:
+                pass
+        remap[idx_m] = len(new_mats)
+        new_mats.append(mat)
+
+    me.calc_loop_triangles()
+    tri_mats = np.empty(len(me.loop_triangles), dtype=np.int32)
+    me.loop_triangles.foreach_get("material_index", tri_mats)
+    keep_mask = np.isin(tri_mats, list(remap.keys()))
+    out_me = _build_filtered_mesh_from_triangles(me, f"proto_{proto_name}", keep_mask, new_mats, remap)
+    bpy.data.meshes.remove(me)
+    print(
+        f"  [speedtree] shrub {proto_name} (scale={applied_scale:.2f}x -> H={target_height_m:.2f}m): "
+        f"{len(out_me.polygons):,} tris ({len(new_mats)} mats) in {time.time() - t0:.2f}s"
+    )
+    return out_me
+
+
+def load_speedtree_gc_atlas_mesh(gc_key, target_height_m):
+    """
+    Imports a multi-material SpeedTree understory plant (`boston_fern` / `backyard_grass`), scales it
+    to `target_height_m`, and remaps loop UVs into its pre-baked 2x2 single-texture GroundCover atlas.
+    """
+    gc_info = SPEEDTREE_TEX_MANIFEST["groundCoverAtlases"][gc_key]
+    me, _ = _import_speedtree_fbx_baked(gc_info["fbx"], target_height_m, center_mode="bbox", sink_m=0.01)
+    quads = gc_info["quadrants"]
+
+    uv_layer = me.uv_layers.active
+    assert uv_layer is not None, f"No UV layer on SpeedTree GC mesh {gc_key}"
+    mat_names = [re.sub(r"\.\d+$", "", m.name) if m else "" for m in me.materials]
+
+    n_loops = len(me.loops)
+    all_uv = np.empty(n_loops * 2, dtype=np.float32)
+    uv_layer.data.foreach_get("uv", all_uv)
+    all_uv = all_uv.reshape((n_loops, 2))
+
+    # Map each polygon's loops into its quadrant with a 1% inner border to prevent bilinear atlas bleed
+    for poly in me.polygons:
+        mname = mat_names[poly.material_index] if poly.material_index < len(mat_names) else ""
+        qx, qy = quads.get(mname, [0, 0])
+        is_tiled_stem = "stem" in mname.lower()
+        for li in poly.loop_indices:
+            u, v = float(all_uv[li, 0]), float(all_uv[li, 1])
+            if is_tiled_stem:
+                u = u % 1.0
+                v = v % 1.0
+            else:
+                u = max(0.0, min(1.0, u))
+                v = max(0.0, min(1.0, v))
+            all_uv[li, 0] = qx * 0.5 + 0.008 + u * 0.484
+            all_uv[li, 1] = qy * 0.5 + 0.008 + v * 0.484
+    uv_layer.data.foreach_set("uv", all_uv.ravel())
+    me.update()
+    return me, gc_info["albedo"], gc_info["normal"]
 
 
 # ---------------------------------------------------------------------------
@@ -713,35 +848,53 @@ class BinaryPacker:
                 f.write(c)
 
 
-def extract_mesh_yup_arrays(me, flip_uv_v=True):
-    """Extracts triangulated Y-Up (glTF coordinates) pos/norm/uv/idx Float32/Uint32 arrays from a Blender mesh."""
-    bm = bmesh.new()
-    bm.from_mesh(me)
-    bmesh.ops.triangulate(bm, faces=bm.faces)
-    tmp_me = bpy.data.meshes.new("_tmp_extract")
-    bm.to_mesh(tmp_me)
-    bm.free()
-    tmp_me.calc_loop_triangles()
+def extract_mesh_yup_arrays(me, flip_uv_v=True, material_index_filter=None):
+    """
+    Extracts triangulated Y-Up (glTF coordinates) pos/norm/uv/idx Float32/Uint32 arrays directly from `me`
+    (preserving custom split normals without destructive bmesh roundtrips!).
+    If `material_index_filter` is set, extracts only triangles belonging to that material slot.
+    """
+    me.calc_loop_triangles()
+    n_tris_all = len(me.loop_triangles)
+    if n_tris_all == 0:
+        return (
+            np.zeros((0, 3), dtype=np.float32),
+            np.zeros((0, 3), dtype=np.float32),
+            np.zeros((0, 2), dtype=np.float32),
+            np.zeros((0,), dtype=np.uint32),
+        )
 
-    n_tris = len(tmp_me.loop_triangles)
-    uv_layer = tmp_me.uv_layers.active
-    pos = np.empty((n_tris * 3, 3), dtype=np.float32)
-    nrm = np.empty((n_tris * 3, 3), dtype=np.float32)
-    uv = np.empty((n_tris * 3, 2), dtype=np.float32)
+    all_tri_loops = np.empty(n_tris_all * 3, dtype=np.int32)
+    me.loop_triangles.foreach_get("loops", all_tri_loops)
+    all_tri_loops = all_tri_loops.reshape((n_tris_all, 3))
 
-    verts = tmp_me.vertices
-    loops = tmp_me.loops
-    uv_data = uv_layer.data if uv_layer else None
+    if material_index_filter is not None:
+        all_tri_mats = np.empty(n_tris_all, dtype=np.int32)
+        me.loop_triangles.foreach_get("material_index", all_tri_mats)
+        keep = all_tri_mats == int(material_index_filter)
+        tri_loops = all_tri_loops[keep].ravel()
+    else:
+        tri_loops = all_tri_loops.ravel()
 
-    # Fast vectorized extraction
-    tri_loops = np.empty(n_tris * 3, dtype=np.int32)
-    tmp_me.loop_triangles.foreach_get("loops", tri_loops)
-    all_l_verts = np.empty(len(loops), dtype=np.int32)
-    loops.foreach_get("vertex_index", all_l_verts)
+    n_verts_out = len(tri_loops)
+    if n_verts_out == 0:
+        return (
+            np.zeros((0, 3), dtype=np.float32),
+            np.zeros((0, 3), dtype=np.float32),
+            np.zeros((0, 2), dtype=np.float32),
+            np.zeros((0,), dtype=np.uint32),
+        )
+
+    pos = np.empty((n_verts_out, 3), dtype=np.float32)
+    nrm = np.empty((n_verts_out, 3), dtype=np.float32)
+    uv = np.empty((n_verts_out, 2), dtype=np.float32)
+
+    all_l_verts = np.empty(len(me.loops), dtype=np.int32)
+    me.loops.foreach_get("vertex_index", all_l_verts)
     tri_v_idx = all_l_verts[tri_loops]
 
-    all_v_co = np.empty(len(verts) * 3, dtype=np.float32)
-    verts.foreach_get("co", all_v_co)
+    all_v_co = np.empty(len(me.vertices) * 3, dtype=np.float32)
+    me.vertices.foreach_get("co", all_v_co)
     all_v_co = all_v_co.reshape((-1, 3))
     b_pos = all_v_co[tri_v_idx]
     # Blender Z-Up (x, y, z) -> glTF Y-Up (x, z, -y)
@@ -749,17 +902,18 @@ def extract_mesh_yup_arrays(me, flip_uv_v=True):
     pos[:, 1] = b_pos[:, 2]
     pos[:, 2] = -b_pos[:, 1]
 
-    all_l_nrm = np.empty(len(loops) * 3, dtype=np.float32)
-    loops.foreach_get("normal", all_l_nrm)
+    all_l_nrm = np.empty(len(me.loops) * 3, dtype=np.float32)
+    me.loops.foreach_get("normal", all_l_nrm)
     all_l_nrm = all_l_nrm.reshape((-1, 3))
     b_nrm = all_l_nrm[tri_loops]
     nrm[:, 0] = b_nrm[:, 0]
     nrm[:, 1] = b_nrm[:, 2]
     nrm[:, 2] = -b_nrm[:, 1]
 
-    if uv_data is not None:
-        all_uv = np.empty(len(loops) * 2, dtype=np.float32)
-        uv_data.foreach_get("uv", all_uv)
+    uv_layer = me.uv_layers.active
+    if uv_layer is not None:
+        all_uv = np.empty(len(me.loops) * 2, dtype=np.float32)
+        uv_layer.data.foreach_get("uv", all_uv)
         all_uv = all_uv.reshape((-1, 2))
         uv[:] = all_uv[tri_loops]
         if flip_uv_v:
@@ -767,8 +921,7 @@ def extract_mesh_yup_arrays(me, flip_uv_v=True):
     else:
         uv.fill(0.0)
 
-    idx = np.arange(n_tris * 3, dtype=np.uint32)
-    bpy.data.meshes.remove(tmp_me)
+    idx = np.arange(n_verts_out, dtype=np.uint32)
     return pos, nrm, uv, idx
 
 
@@ -789,6 +942,7 @@ mat_main_terrain = make_pbr_material(
 mat_det_meadow = make_polyhaven_surface_mat("aerial_grass_rock", "terrain_detail_meadow")
 mat_det_forest = make_polyhaven_surface_mat("forest_ground_04", "terrain_detail_forest")
 mat_det_trail = make_polyhaven_surface_mat("bicolour_gravel", "terrain_detail_trail")
+mat_det_cliff = make_polyhaven_surface_mat("dark_rock", "terrain_detail_cliff")
 
 CHUNKS = 4
 TERRAIN_STEP = 2  # 129x129 rendered mesh (32,768 tris = 1.72m spacing); preserves full 257x257 HEIGHTS for GroundCover!
@@ -844,11 +998,13 @@ for cz in range(CHUNKS):
         t_obj = bpy.data.objects.new(f"terrain_chunk_{cx}_{cz}", t_me)
         terrain_col.objects.link(t_obj)
 
-# 3 tiny underground 2cm carrier triangles under the apron center so EEngine cooks & streams all 3 1K Detail PBR layers
+# 4 tiny underground 2cm carrier triangles under the apron center so EEngine cooks & streams all 4 Detail PBR layers
+# (Meadow, Forest Humus, Gravel Trail, and Layer 4 World-Space Bi-Planar Steep-Slope Basalt Cliff Rock!)
 for d_name, d_mat in [
     ("terrain_detail_meadow", mat_det_meadow),
     ("terrain_detail_forest", mat_det_forest),
     ("terrain_detail_trail", mat_det_trail),
+    ("terrain_detail_cliff", mat_det_cliff),
 ]:
     c_me = bpy.data.meshes.new(f"{d_name}_carrier")
     c_me.from_pydata(
@@ -1855,65 +2011,94 @@ merge_world_objects_in_place(cable_objs, "outpost_power_cables", outpost_col)
 
 
 # ===========================================================================
-# 3. BUILD PHOTOGRAMMETRY CONIFERS, SHRUBS, CLIFFS, BOULDERS & DEADWOOD
+# 3. BUILD OFFICIAL NVIDIA ORCA SPEEDTREE FOREST, SHRUBS, CLIFFS, BOULDERS & DEADWOOD
 # ===========================================================================
-print("[assemble-frontier] 3/5 Optimizing photogrammetry conifers (Tier-1 compact), cliffs, boulders & shrubs...")
+print("[assemble-frontier] 3/5 Loading official NVIDIA ORCA SpeedTree mixed forest, flowering Azaleas, cliffs & boulders...")
 nature_col = bpy.data.collections.new("Nature")
 root_col.children.link(nature_col)
 
-# 3A. 3 Iconic Alpine Fir Prototypes (split into _trunk & _canopy for lockstep 6x6 Impostors!)
+# 3A. 4 Official NVIDIA ORCA SpeedTree HighPoly Canopy Tree Species (zero leaf decimation, preserved bent normals!)
 TREE_PROTOS = {}  # proto_name -> (trunk_me, canopy_me)
 IMPOSTOR_SPECIES = []
 
-fir_tall_objs = import_gltf_objects("fir_tree_01")
-fir_tall_map = {o.name: o for o in fir_tall_objs}
-for pkey, obj_name, tgt_tris, s_scale, trk_ratio in [
-    ("fir_tall_a", "fir_tree_01_a_LOD0", 70000, 2.95, 0.15),
-    ("fir_tall_c", "fir_tree_01_c_LOD0", 74000, 2.60, 0.20),
-]:
-    t_me, c_me = split_and_optimize_conifer(
-        fir_tall_map[obj_name],
+SPEEDTREE_TREE_SPECS = [
+    {
+        "proto": "st_white_oak",
+        "sp_key": "white_oak",
+        "height_m": 14.2,
+        "leaf_tint": (0.84, 0.90, 0.82),
+        "leaf_roughness": 0.58,
+        "alpha_cutoff": 0.34,
+        "sss_color": (0.30, 0.56, 0.12),
+        "sss_weight": 0.44,
+        "sink_m": 0.48,
+    },
+    {
+        "proto": "st_european_linden",
+        "sp_key": "european_linden",
+        "height_m": 11.8,
+        "leaf_tint": (0.60, 0.70, 0.58),
+        "leaf_roughness": 0.58,
+        "alpha_cutoff": 0.34,
+        "sss_color": (0.32, 0.56, 0.12),
+        "sss_weight": 0.44,
+        "sink_m": 0.34,
+    },
+    {
+        "proto": "st_red_maple",
+        "sp_key": "red_maple",
+        "height_m": 9.2,
+        "leaf_tint": (0.62, 0.72, 0.58),
+        "leaf_roughness": 0.58,
+        "alpha_cutoff": 0.34,
+        "sss_color": (0.30, 0.56, 0.12),
+        "sss_weight": 0.44,
+        "sink_m": 0.44,
+    },
+    {
+        "proto": "st_japanese_maple",
+        "sp_key": "japanese_maple",
+        "height_m": 6.4,
+        "leaf_tint": (0.92, 0.68, 0.56),
+        "leaf_roughness": 0.54,
+        "alpha_cutoff": 0.34,
+        "sss_color": (0.62, 0.28, 0.12),
+        "sss_weight": 0.48,
+        "sink_m": 0.30,
+    },
+]
+
+for spec in SPEEDTREE_TREE_SPECS:
+    pkey = spec["proto"]
+    t_me, c_me = load_speedtree_tree_proto(
+        spec["sp_key"],
         pkey,
-        tgt_tris,
-        s_scale,
-        trk_ratio,
-        TEX_OVERRIDES["firTallTwigRgba"],
+        target_height_m=spec["height_m"],
+        leaf_tint=spec["leaf_tint"],
+        leaf_roughness=spec["leaf_roughness"],
+        alpha_cutoff=spec["alpha_cutoff"],
+        sss_color=spec["sss_color"],
+        sss_weight=spec["sss_weight"],
+        sink_m=spec["sink_m"],
     )
     TREE_PROTOS[pkey] = (t_me, c_me)
-    IMPOSTOR_SPECIES.append((pkey, t_me, c_me, TEX_OVERRIDES["firTallTwigRgba"]))
-remove_objects(fir_tall_objs)
+    IMPOSTOR_SPECIES.append((pkey, t_me, c_me, spec["alpha_cutoff"]))
 
-fir_mid_objs = import_gltf_objects("fir_sapling_medium")
-fir_mid_map = {o.name: o for o in fir_mid_objs}
-for pkey, obj_name, tgt_tris, s_scale, trk_ratio in [
-    ("fir_mid_a", "fir_sapling_medium_a_LOD0", 48000, 2.45, 0.45),
-]:
-    t_me, c_me = split_and_optimize_conifer(
-        fir_mid_map[obj_name],
-        pkey,
-        tgt_tris,
-        s_scale,
-        trk_ratio,
-        TEX_OVERRIDES["firMidTwigRgba"],
-    )
-    TREE_PROTOS[pkey] = (t_me, c_me)
-    IMPOSTOR_SPECIES.append((pkey, t_me, c_me, TEX_OVERRIDES["firMidTwigRgba"]))
-remove_objects(fir_mid_objs)
-
-# 3B. 2 Woodland Shrub Prototypes (`shrub_02_a/c`, silhouette-preserved compact foliage!)
+# 3B. Official NVIDIA SpeedTree Wild Flowering Azalea (`st_azalea`) + 4 Poly Haven Woodland Shrubs (`shrub_02_a/b/c/d`)
 shrub_objs = import_gltf_objects("shrub_02")
 for m in bpy.data.materials:
     if "shrub_02" in m.name.lower():
         replace_material_diffuse_with_rgba(m, TEX_OVERRIDES["shrub02Rgba"], double_sided=True)
 SHRUB_PROTOS = {}
 for o in shrub_objs:
-    if o.name not in ("shrub_02_a", "shrub_02_c"):
+    if o.name not in ("shrub_02_a", "shrub_02_b", "shrub_02_c", "shrub_02_d"):
         continue
     me, _, _ = bake_world_transform_into_mesh(o, recenter_xy=True, ground_z=True)
     me = decimate_to_target(me, 4500, o.name)
     me.name = f"proto_{o.name}"
     SHRUB_PROTOS[o.name] = me
 remove_objects(shrub_objs)
+SHRUB_PROTOS["st_azalea"] = load_speedtree_shrub_proto("azalea", "st_azalea", target_height_m=1.05)
 
 # 3C. Photogrammetry Cliffs & 4 Iconic Mossy Boulders
 cliff_objs = import_gltf_objects("coastal_cliff_02")
@@ -1977,44 +2162,44 @@ for i, pl in enumerate(SCATTER["deadwood"]):
 # ===========================================================================
 print("[assemble-frontier] 4/5 Exporting Impostor source binaries & Channel-B 3D PBR GroundCover meshes...")
 
-# 4A. Impostor sources (6 conifer species -> trunk + canopy Y-Up arrays + diffuse/normal/rgba file paths)
+# 4A. Impostor sources (4 official SpeedTree species -> per-material submeshes with 1:1 PBR parity!)
 imp_packer = BinaryPacker()
 imp_items = []
-for layer_idx, (pkey, t_me, c_me, twig_rgba_path) in enumerate(IMPOSTOR_SPECIES):
+for layer_idx, (pkey, t_me, c_me, sp_alpha_cutoff) in enumerate(IMPOSTOR_SPECIES):
     submeshes = []
-    # Find trunk diffuse & normal from its first non-twig material
-    trk_mat = t_me.materials[0] if len(t_me.materials) > 0 else None
-    is_tall = pkey.startswith("fir_tall")
-    trk_tex_dir = os.path.join(os.path.dirname(MANIFEST["models"]["fir_tree_01" if is_tall else "fir_sapling_medium"]["gltfPath"]), "textures")
-    trk_diff = os.path.join(trk_tex_dir, "fir_tree_01_bark_diff_2k.jpg" if is_tall else "fir_sapling_medium_branches_diff_1k.jpg")
-    trk_norm = os.path.join(trk_tex_dir, "fir_tree_01_bark_nor_gl_2k.jpg" if is_tall else "fir_sapling_medium_branches_nor_gl_1k.jpg")
-    cnp_norm = os.path.join(trk_tex_dir, "fir_tree_01_twig_nor_gl_2k.jpg" if is_tall else "fir_sapling_medium_twigs_nor_gl_1k.jpg")
-
-    for sub_me, is_fol, alb_p, nrm_p in [
-        (t_me, False, trk_diff, trk_norm),
-        (c_me, True, twig_rgba_path, cnp_norm),
-    ]:
-        pos, nrm, uv, idx = extract_mesh_yup_arrays(sub_me, flip_uv_v=True)
-        po, pb = imp_packer.append(pos.tobytes())
-        no, nb = imp_packer.append(nrm.tobytes())
-        uo, ub = imp_packer.append(uv.tobytes())
-        io, ib = imp_packer.append(idx.tobytes())
-        submeshes.append({
-            "name": sub_me.name,
-            "isFoliage": is_fol,
-            "albedoPath": alb_p,
-            "normalPath": nrm_p,
-            "posOff": po, "posBytes": pb,
-            "normOff": no, "normBytes": nb,
-            "uvOff": uo, "uvBytes": ub,
-            "idxOff": io, "idxBytes": ib,
-        })
+    for sub_me in (t_me, c_me):
+        for mat_slot_idx, mat in enumerate(sub_me.materials):
+            if mat is None:
+                continue
+            pos, nrm, uv, idx = extract_mesh_yup_arrays(sub_me, flip_uv_v=True, material_index_filter=mat_slot_idx)
+            if len(idx) == 0:
+                continue
+            meta_m = MAT_EXPORT_META.get(mat.name, {})
+            po, pb = imp_packer.append(pos.tobytes())
+            no, nb = imp_packer.append(nrm.tobytes())
+            uo, ub = imp_packer.append(uv.tobytes())
+            io, ib = imp_packer.append(idx.tobytes())
+            submeshes.append({
+                "name": f"{sub_me.name}_{mat.name}",
+                "isFoliage": bool(meta_m.get("isFoliage", False)),
+                "albedoPath": meta_m.get("albedoPath"),
+                "normalPath": meta_m.get("normalPath"),
+                "baseColorFactor": meta_m.get("baseColorFactor", [1.0, 1.0, 1.0, 1.0]),
+                "roughness": float(meta_m.get("roughness", 0.58 if meta_m.get("isFoliage") else 0.86)),
+                "alphaCutoff": float(meta_m.get("alphaCutoff", sp_alpha_cutoff)),
+                "sssColor": meta_m.get("sssColor", [0.36, 0.64, 0.14]),
+                "sssWeight": float(meta_m.get("sssWeight", 0.46 if meta_m.get("isFoliage") else 0.0)),
+                "posOff": po, "posBytes": pb,
+                "normOff": no, "normBytes": nb,
+                "uvOff": uo, "uvBytes": ub,
+                "idxOff": io, "idxBytes": ib,
+            })
     imp_items.append({
         "layerIndex": layer_idx,
         "name": pkey,
         "trunkMeshName": t_me.name,
         "canopyMeshName": c_me.name,
-        "alphaCutoff": 0.34,
+        "alphaCutoff": float(sp_alpha_cutoff),
         "submeshes": submeshes,
     })
 
@@ -2022,7 +2207,7 @@ imp_packer.write(CFG["impostorBinOut"])
 with open(CFG["impostorJsonOut"], "w", encoding="utf-8") as f:
     json.dump({"impostors": imp_items}, f, indent=2)
 
-# 4B. Channel-B 3D PBR GroundCover Meshes (8 real Poly Haven photogrammetry understory meshes!)
+# 4B. Channel-B 3D PBR GroundCover Meshes (Hybrid SpeedTree Boston Fern + Backyard Grass & Poly Haven Understory!)
 gc_packer = BinaryPacker()
 gc_meshes_meta = []
 
@@ -2053,26 +2238,36 @@ def pack_gc_mesh(key, me, diff_path, alpha_path, norm_path, alpha_cutoff, scale_
 def model_tex_dir(mid):
     return os.path.join(os.path.dirname(MANIFEST["models"][mid]["gltfPath"]), "textures")
 
-# 1-3: Sword Ferns (`fern_02_b`, `fern_02_c`, `fern_02_a`)
+# 1: Official NVIDIA SpeedTree Boston Fern (`Boston_Fern_LowPoly.fbx`, 696 tris, 2x2 atlas with leaflets+stems+fiddleheads!)
+st_fern_me, st_fern_alb, st_fern_nrm = load_speedtree_gc_atlas_mesh("boston_fern", target_height_m=0.58)
+pack_gc_mesh("st_boston_fern", st_fern_me, st_fern_alb, None, st_fern_nrm, 0.32)
+bpy.data.meshes.remove(st_fern_me)
+
+# 2-3: Poly Haven Sword Ferns (`fern_02_b`, `fern_02_c`) complementing SpeedTree Boston Fern
 fern_objs = import_gltf_objects("fern_02")
 fern_map = {o.name: o for o in fern_objs}
 f_dir = model_tex_dir("fern_02")
 f_diff = os.path.join(f_dir, "fern_02_diff_1k.jpg")
 f_alpha = MANIFEST["models"]["fern_02"]["alphaMaps"].get("alpha")
 f_norm = os.path.join(f_dir, "fern_02_nor_gl_1k.jpg")
-for fkey, oname in [("fern_b", "fern_02_b"), ("fern_c", "fern_02_c"), ("fern_a", "fern_02_a")]:
+for fkey, oname in [("fern_b", "fern_02_b"), ("fern_c", "fern_02_c")]:
     me, _, _ = bake_world_transform_into_mesh(fern_map[oname], True, True)
     pack_gc_mesh(fkey, me, f_diff, f_alpha, f_norm, 0.30)
 remove_objects(fern_objs)
 
-# 4-5: 3D Meadow Grass Clumps (`grass_medium_01_mid_a_LOD0`, `grass_medium_01_tall_a_LOD0`)
+# 4: Official NVIDIA SpeedTree Backyard Grass Clump (`Backyard_Grass.fbx`, 540 tris, 2x2 multi-blade atlas!)
+st_grass_me, st_grass_alb, st_grass_nrm = load_speedtree_gc_atlas_mesh("backyard_grass", target_height_m=0.38)
+pack_gc_mesh("st_backyard_grass", st_grass_me, st_grass_alb, None, st_grass_nrm, 0.32)
+bpy.data.meshes.remove(st_grass_me)
+
+# 5: Poly Haven 3D Meadow Grass Clump (`grass_medium_01_mid_a_LOD0`)
 grass_objs = import_gltf_objects("grass_medium_01")
 grass_map = {o.name: o for o in grass_objs}
 g_dir = model_tex_dir("grass_medium_01")
 g_diff = os.path.join(g_dir, "grass_medium_01_diff_1k.jpg")
 g_alpha = MANIFEST["models"]["grass_medium_01"]["alphaMaps"].get("alpha")
 g_norm = os.path.join(g_dir, "grass_medium_01_nor_gl_1k.jpg")
-for gkey, oname in [("grass_tuft_mid", "grass_medium_01_mid_a_LOD0"), ("grass_tuft_tall", "grass_medium_01_tall_a_LOD0")]:
+for gkey, oname in [("grass_tuft_mid", "grass_medium_01_mid_a_LOD0")]:
     me, _, _ = bake_world_transform_into_mesh(grass_map[oname], True, True)
     pack_gc_mesh(gkey, me, g_diff, g_alpha, g_norm, 0.32)
 remove_objects(grass_objs)

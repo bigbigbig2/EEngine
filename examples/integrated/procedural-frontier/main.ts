@@ -93,6 +93,17 @@ interface FrontierOfflineMeta {
   readonly seed: number;
   readonly releaseId: string;
   readonly foliageMaterialIndices: readonly number[];
+  readonly foliageMaterialSpecs?: Readonly<
+    Record<
+      string,
+      {
+        readonly sssColor: readonly [number, number, number];
+        readonly sssWeight: number;
+        readonly windStrength: number;
+        readonly windFlutter: number;
+      }
+    >
+  >;
   readonly firMaterialIndices?: readonly number[];
   readonly glassMaterialIndices?: readonly number[];
   readonly terrainMaterialIndices?: {
@@ -1475,7 +1486,7 @@ function applyTerrainDetailSplatGraph(
   return true;
 }
 
-function rebuildLiveGroundCoverSurface(resolution = 256): number {
+function rebuildLiveGroundCoverSurface(resolution = 512): number {
   if (!liveBiomeSource) return 0;
   const t0 = performance.now();
   const s = liveBiomeSource;
@@ -1589,7 +1600,7 @@ async function mountPrebakedGroundCover(gcMeta: BakedGroundCoverMeta, gcBuf: Arr
     });
   };
 
-  // Channel R (0): Lush wild Pacific Northwest knee-high curved meadow grass blades
+  // Channel R (0): Lush wild Pacific Northwest knee-high curved meadow grass blades (extended to 48m!)
   registerLayer(
     "meadow",
     new GroundCoverLayer({
@@ -1597,9 +1608,9 @@ async function mountPrebakedGroundCover(gcMeta: BakedGroundCoverMeta, gcBuf: Arr
       densityChannel: 0,
       cellSize: 0.12,
       bladesPerCell: 4,
-      maxDistance: 42,
-      fadeStartDistance: 28,
-      lodDistance: 16,
+      maxDistance: 48,
+      fadeStartDistance: 32,
+      lodDistance: 18,
       bladeWidth: 0.024,
       bladeHeight: 0.46,
       heightRandomness: 0.48,
@@ -1608,23 +1619,62 @@ async function mountPrebakedGroundCover(gcMeta: BakedGroundCoverMeta, gcBuf: Arr
       curveFactor: 0.68,
       clumpScale: 2.2,
       clumpStrength: 0.65,
-      distanceWidening: 1.85,
-      minSlopeCos: 0.42,
-      minDensity: 0.06,
+      distanceWidening: 1.95,
+      minSlopeCos: 0.36,
+      minDensity: 0.05,
       seed: 109,
-      baseColor: [0.016, 0.032, 0.008],
-      tipColor: [0.088, 0.128, 0.026],
-      clumpColor: [0.185, 0.152, 0.052],
-      subsurfaceColor: [0.32, 0.54, 0.08],
-      subsurfaceWeight: 0.42,
+      baseColor: [0.015, 0.030, 0.008],
+      tipColor: [0.078, 0.118, 0.026],
+      clumpColor: [0.165, 0.142, 0.048],
+      subsurfaceColor: [0.30, 0.52, 0.09],
+      subsurfaceWeight: 0.40,
       subsurfacePower: 7.5,
       subsurfaceThickness: 0.30,
       roughness: 0.48,
       windStrength: 0.10,
       windFlutter: 0.20,
       rootAo: 0.22,
-      rootColorBlend: 0.34,
+      rootColorBlend: 0.36,
       rootNormalBlend: 0.52
+    })
+  );
+
+  // Mid-to-Far Woodland Bracken & Sedge Understory Carpet (0 -> 92m seamless hillside coverage: kills 42m bald slope cutoff!)
+  registerLayer(
+    "meadow",
+    new GroundCoverLayer({
+      name: "pnw_hillside_bracken_far",
+      densityChannel: 1,
+      cellSize: 0.62,
+      bladesPerCell: 2,
+      maxDistance: 92,
+      fadeStartDistance: 64,
+      lodDistance: 24,
+      bladeWidth: 0.088,
+      bladeHeight: 0.68,
+      heightRandomness: 0.52,
+      leanMin: 0.24,
+      leanMax: 0.62,
+      curveFactor: 0.78,
+      clumpScale: 3.4,
+      clumpStrength: 0.72,
+      distanceWidening: 2.15,
+      minSlopeCos: 0.24,
+      minDensity: 0.04,
+      seed: 263,
+      baseColor: [0.014, 0.028, 0.009],
+      tipColor: [0.058, 0.094, 0.024],
+      clumpColor: [0.105, 0.108, 0.036],
+      subsurfaceColor: [0.24, 0.44, 0.09],
+      subsurfaceWeight: 0.30,
+      subsurfacePower: 7.5,
+      subsurfaceThickness: 0.36,
+      roughness: 0.60,
+      windStrength: 0.08,
+      windFlutter: 0.14,
+      rootAo: 0.26,
+      rootColorBlend: 0.48,
+      rootNormalBlend: 0.58
     })
   );
 
@@ -1746,43 +1796,43 @@ async function mountPrebakedGroundCover(gcMeta: BakedGroundCoverMeta, gcBuf: Arr
     );
   };
 
-  // Channel G (1): Lush real scanned Pacific Northwest sword ferns (`fern_02_a/b/c`)
+  // Channel G (1): Official NVIDIA SpeedTree Boston Fern + Poly Haven Sword Ferns extending cleanly up hillsides!
+  addMeshSpec("st_boston_fern", "fern", {
+    densityChannel: 1, cellSize: 1.05, maxDistance: 44, fadeStartDistance: 30,
+    scale: 1.25, heightRandomness: 0.42, slopeAlign: 0.38, minDensity: 0.10, seed: 397,
+    roughness: 0.48, sssWeight: 0.50, sssColor: [0.38, 0.66, 0.12],
+    windStrength: 0.12, windFlutter: 0.18, rootAo: 0.28, rootColorBlend: 0.22, rootNormalBlend: 0.26,
+    baseTint: [0.88, 0.96, 0.80]
+  });
   addMeshSpec("fern_b", "fern", {
-    densityChannel: 1, cellSize: 0.88, maxDistance: 42, fadeStartDistance: 30,
-    scale: 1.45, heightRandomness: 0.42, slopeAlign: 0.35, minDensity: 0.08, seed: 307,
-    roughness: 0.48, sssWeight: 0.54, sssColor: [0.36, 0.64, 0.11],
-    windStrength: 0.14, windFlutter: 0.20, rootAo: 0.26, rootColorBlend: 0.20, rootNormalBlend: 0.24,
-    baseTint: [0.84, 0.94, 0.72]
+    densityChannel: 1, cellSize: 0.88, maxDistance: 52, fadeStartDistance: 36,
+    scale: 1.50, heightRandomness: 0.42, slopeAlign: 0.35, minDensity: 0.07, seed: 307,
+    roughness: 0.48, sssWeight: 0.52, sssColor: [0.34, 0.62, 0.11],
+    windStrength: 0.14, windFlutter: 0.20, rootAo: 0.26, rootColorBlend: 0.22, rootNormalBlend: 0.24,
+    baseTint: [0.80, 0.92, 0.70]
   });
   addMeshSpec("fern_c", "fern", {
-    densityChannel: 1, cellSize: 1.02, maxDistance: 38, fadeStartDistance: 26,
-    scale: 1.55, heightRandomness: 0.44, slopeAlign: 0.35, minDensity: 0.10, seed: 353,
-    roughness: 0.48, sssWeight: 0.54, sssColor: [0.36, 0.64, 0.11],
-    windStrength: 0.14, windFlutter: 0.18, rootAo: 0.26, rootColorBlend: 0.20, rootNormalBlend: 0.24,
-    baseTint: [0.80, 0.92, 0.68]
-  });
-  addMeshSpec("fern_a", "fern", {
-    densityChannel: 1, cellSize: 1.15, maxDistance: 34, fadeStartDistance: 24,
-    scale: 1.35, heightRandomness: 0.40, slopeAlign: 0.38, minDensity: 0.12, seed: 397,
-    roughness: 0.48, sssWeight: 0.52, sssColor: [0.38, 0.66, 0.12],
-    windStrength: 0.12, windFlutter: 0.18, rootAo: 0.28, rootColorBlend: 0.22, rootNormalBlend: 0.26,
-    baseTint: [0.82, 0.94, 0.70]
+    densityChannel: 1, cellSize: 1.18, maxDistance: 68, fadeStartDistance: 46,
+    scale: 1.72, heightRandomness: 0.46, slopeAlign: 0.35, minDensity: 0.08, seed: 353,
+    roughness: 0.50, sssWeight: 0.48, sssColor: [0.34, 0.60, 0.11],
+    windStrength: 0.14, windFlutter: 0.18, rootAo: 0.26, rootColorBlend: 0.24, rootNormalBlend: 0.26,
+    baseTint: [0.76, 0.88, 0.66]
   });
 
-  // Channel R (0): Real 3D meadow grass tufts (`grass_medium_01`) mixing into the procedural blade sea
+  // Channel R (0): Official NVIDIA SpeedTree Backyard Grass + Poly Haven 3D Grass Clumps mixing into the blade sea
+  addMeshSpec("st_backyard_grass", "meadow", {
+    densityChannel: 0, cellSize: 0.74, maxDistance: 34, fadeStartDistance: 24,
+    scale: 1.35, heightRandomness: 0.45, slopeAlign: 0.40, minDensity: 0.12, seed: 491,
+    roughness: 0.48, sssWeight: 0.48, sssColor: [0.38, 0.64, 0.10],
+    windStrength: 0.16, windFlutter: 0.24, rootAo: 0.26, rootColorBlend: 0.26, rootNormalBlend: 0.28,
+    baseTint: [0.92, 0.98, 0.82]
+  });
   addMeshSpec("grass_tuft_mid", "meadow", {
     densityChannel: 0, cellSize: 0.64, maxDistance: 32, fadeStartDistance: 22,
     scale: 1.85, heightRandomness: 0.44, slopeAlign: 0.42, minDensity: 0.12, seed: 443,
     roughness: 0.48, sssWeight: 0.50, sssColor: [0.36, 0.62, 0.10],
     windStrength: 0.14, windFlutter: 0.22, rootAo: 0.28, rootColorBlend: 0.26, rootNormalBlend: 0.30,
     baseTint: [0.86, 0.95, 0.70]
-  });
-  addMeshSpec("grass_tuft_tall", "meadow", {
-    densityChannel: 0, cellSize: 0.78, maxDistance: 30, fadeStartDistance: 20,
-    scale: 1.65, heightRandomness: 0.45, slopeAlign: 0.38, minDensity: 0.14, seed: 491,
-    roughness: 0.48, sssWeight: 0.50, sssColor: [0.38, 0.64, 0.10],
-    windStrength: 0.16, windFlutter: 0.24, rootAo: 0.26, rootColorBlend: 0.26, rootNormalBlend: 0.28,
-    baseTint: [0.88, 0.96, 0.72]
   });
 
   // Channel B (2): Damp creek-bank & forest floor mossy carpets (`moss_01`)
@@ -2134,7 +2184,7 @@ function setupPanel(): void {
     read: () => liveMeadowDensity,
     write: (v) => {
       liveMeadowDensity = v;
-      rebuildLiveGroundCoverSurface(256);
+      rebuildLiveGroundCoverSurface(512);
     },
     disabled: () => !gcMasterEnabled,
     options: { min: 0, max: 1.5, step: 0.05 }
@@ -2144,7 +2194,7 @@ function setupPanel(): void {
     read: () => liveFernDensity,
     write: (v) => {
       liveFernDensity = v;
-      rebuildLiveGroundCoverSurface(256);
+      rebuildLiveGroundCoverSurface(512);
     },
     disabled: () => !gcMasterEnabled,
     options: { min: 0, max: 1.5, step: 0.05 }
@@ -2154,13 +2204,13 @@ function setupPanel(): void {
     read: () => liveMossDensity,
     write: (v) => {
       liveMossDensity = v;
-      rebuildLiveGroundCoverSurface(256);
+      rebuildLiveGroundCoverSurface(512);
     },
     disabled: () => !gcMasterEnabled,
     options: { min: 0, max: 1.5, step: 0.05 }
   });
   panel.bind(ecoFolder, {
-    label: "针叶次表面透射",
+    label: "叶片次表面透射",
     read: () => needleTranslucencyWeight,
     write: (v) => {
       needleTranslucencyWeight = v;
@@ -2198,7 +2248,7 @@ function setupPanel(): void {
   });
   panel.action(ecoFolder, "随机新种子重算地被分布", () => {
     liveGrassSeed = 1 + Math.floor(Math.random() * 9998);
-    rebuildLiveGroundCoverSurface(256);
+    rebuildLiveGroundCoverSurface(512);
   });
 
   // ── 诊断 → 方案 A+B 管线指标 ──
@@ -2375,15 +2425,6 @@ async function boot(): Promise<void> {
         const a2 = a2Img.data;
         for (let p = 0; p < px; p++) {
           const o = p * 4;
-          const r = albImg.data[o]!;
-          const g = albImg.data[o + 1]!;
-          const b = albImg.data[o + 2]!;
-          // Match 3D conifer evergreen deepening (cooler deep Douglas fir green, zero lime cast) so 3D & Impostors blend 1:1
-          if (g >= r * 0.92 && g > 16) {
-            albImg.data[o] = Math.round(r * 0.72);
-            albImg.data[o + 1] = Math.round(g * 0.80);
-            albImg.data[o + 2] = Math.round(b * 0.78);
-          }
           albImg.data[o + 3] = a1[o]!;
           ndImg.data[o + 3] = a1[o + 1]!;
           ormImg.data[o + 3] = a1[o + 2]!;
@@ -2420,7 +2461,7 @@ async function boot(): Promise<void> {
     await mountPrebakedGroundCover(gcMeta, gcBuf);
     groundCoverSetupMs = performance.now() - tGc0;
 
-    scene.impostorSwitchPixels = 250;
+    scene.impostorSwitchPixels = 135;
     scene.impostorHysteresis = 0.16;
     scene.minInstancePixels = 1.5;
     scene.contactShadows.enabled = "auto";
@@ -2428,7 +2469,7 @@ async function boot(): Promise<void> {
   if (closed) return;
 
   const foliageMatSet = new Set<number>(meta.foliageMaterialIndices);
-  const firMatSet = new Set<number>(meta.firMaterialIndices ?? []);
+  const foliageSpecs = meta.foliageMaterialSpecs ?? {};
   const tIdx = meta.terrainMaterialIndices;
   const impostorByModel = new Map<number, CookedModelImpostorBinding>(
     Object.entries(meta.impostorByModel).map(([k, v]) => [Number(k), v])
@@ -2484,18 +2525,15 @@ async function boot(): Promise<void> {
       tryWireTerrainDetailSplat();
 
       if (materialIndex === undefined || !foliageMatSet.has(materialIndex)) return;
+      const spec = foliageSpecs[String(materialIndex)];
       for (const mat of materials) {
-        mat.translucency_color.set(0.36, 0.68, 0.14, 1);
-        mat.translucency_weight = needleTranslucencyWeight;
+        const sssC = spec?.sssColor ?? [0.36, 0.64, 0.14];
+        mat.translucency_color.set(sssC[0], sssC[1], sssC[2], 1);
+        mat.translucency_weight = spec?.sssWeight ?? needleTranslucencyWeight;
         mat.subsurface_power = 6.5;
         mat.subsurface_thickness = 0.30;
-        mat.wind_strength = 0.56;
-        mat.wind_flutter = 0.36;
-        if (firMatSet.has(materialIndex) || /fir/i.test(mat.name)) {
-          // Deep cool Pacific Northwest Douglas fir evergreen (zero bright yellow-lime cast)
-          mat.diffuse_color.set(0.72, 0.80, 0.78, 1);
-          mat.roughness_factor = 0.68;
-        }
+        mat.wind_strength = spec?.windStrength ?? 0.44;
+        mat.wind_flutter = spec?.windFlutter ?? 0.36;
         foliageMaterials.add(mat);
       }
     },

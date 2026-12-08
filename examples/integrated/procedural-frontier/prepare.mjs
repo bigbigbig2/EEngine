@@ -360,6 +360,91 @@ function buildNormalMipChainCpu(rgba, width, height) {
   return levels;
 }
 
+// Canonical SpeedTree & woodland foliage PBR material classifier (1:1 parity across glTF, Impostor baker & runtime!)
+function resolveFoliageMaterialSpec(matName) {
+  const low = (matName ?? "").toLowerCase();
+  const isLeafOrCard = low.includes("leaf") || low.includes("leaves") || low.includes("cards");
+  const isFlower = low.includes("flower");
+  if (low.startsWith("st_white_oak_") && isLeafOrCard) {
+    return {
+      alphaCutoff: 0.34,
+      baseColorFactor: [0.84, 0.90, 0.82, 1.0],
+      roughnessFactor: 0.58,
+      sssColor: [0.30, 0.56, 0.12],
+      sssWeight: 0.44,
+      windStrength: 0.44,
+      windFlutter: 0.36
+    };
+  }
+  if (low.startsWith("st_european_linden_") && isLeafOrCard) {
+    return {
+      alphaCutoff: 0.34,
+      baseColorFactor: [0.60, 0.70, 0.58, 1.0],
+      roughnessFactor: 0.58,
+      sssColor: [0.32, 0.56, 0.12],
+      sssWeight: 0.44,
+      windStrength: 0.46,
+      windFlutter: 0.38
+    };
+  }
+  if (low.startsWith("st_red_maple_") && isLeafOrCard) {
+    return {
+      alphaCutoff: 0.34,
+      baseColorFactor: [0.62, 0.72, 0.58, 1.0],
+      roughnessFactor: 0.58,
+      sssColor: [0.30, 0.56, 0.12],
+      sssWeight: 0.44,
+      windStrength: 0.48,
+      windFlutter: 0.40
+    };
+  }
+  if (low.startsWith("st_japanese_maple_") && isLeafOrCard) {
+    return {
+      alphaCutoff: 0.34,
+      baseColorFactor: [0.92, 0.68, 0.56, 1.0],
+      roughnessFactor: 0.54,
+      sssColor: [0.62, 0.28, 0.12],
+      sssWeight: 0.48,
+      windStrength: 0.42,
+      windFlutter: 0.38
+    };
+  }
+  if (low.startsWith("st_azalea_") && isFlower) {
+    return {
+      alphaCutoff: 0.32,
+      baseColorFactor: [1.0, 0.96, 0.98, 1.0],
+      roughnessFactor: 0.66,
+      sssColor: [0.92, 0.42, 0.55],
+      sssWeight: 0.52,
+      windStrength: 0.24,
+      windFlutter: 0.32
+    };
+  }
+  if (low.startsWith("st_azalea_") && isLeafOrCard) {
+    return {
+      alphaCutoff: 0.32,
+      baseColorFactor: [0.94, 0.98, 0.92, 1.0],
+      roughnessFactor: 0.52,
+      sssColor: [0.30, 0.58, 0.12],
+      sssWeight: 0.44,
+      windStrength: 0.24,
+      windFlutter: 0.30
+    };
+  }
+  if (low.includes("shrub_02")) {
+    return {
+      alphaCutoff: 0.30,
+      baseColorFactor: [0.76, 0.86, 0.66, 1.0],
+      roughnessFactor: 0.68,
+      sssColor: [0.32, 0.58, 0.14],
+      sssWeight: 0.42,
+      windStrength: 0.26,
+      windFlutter: 0.28
+    };
+  }
+  return null;
+}
+
 // ---------------------------------------------------------------------------
 // GLB Patcher + Resident Texture Normalizer (stamps alphaMode, Castano foliage
 // extras, strips KHR_materials_transmission, and caps non-SVT textures to 1K 8-bit)
@@ -402,28 +487,26 @@ async function patchGlbMaterials(rawGlbBuf) {
       if (Object.keys(mat.extensions).length === 0) delete mat.extensions;
     }
     const low = (mat.name ?? "").toLowerCase();
-    const isConiferFoliage = low.includes("fir_tree_01_twig") || low.includes("fir_sapling_medium_twigs");
-    const isShrubFoliage = low.includes("shrub_02");
+    const foliageSpec = resolveFoliageMaterialSpec(mat.name);
     const isChainlink = low.includes("modular_chainlink_fence_wire");
     const hasEmissive = Array.isArray(mat.emissiveFactor) && mat.emissiveFactor.some((v) => v > 0.05);
     // Only the shared architectural factory window glazing uses BLEND OIT; tiny equipment meter covers stay OPAQUE!
     const isWindowGlass = !hasEmissive && low.includes("modular_factory_facade_windows_glass");
 
-    if (isConiferFoliage || isShrubFoliage) {
+    if (foliageSpec) {
       mat.alphaMode = "MASK";
-      mat.alphaCutoff = isConiferFoliage ? 0.24 : 0.30;
+      mat.alphaCutoff = foliageSpec.alphaCutoff;
       mat.doubleSided = true;
       mat.pbrMetallicRoughness = mat.pbrMetallicRoughness ?? {};
-      // Richer Pacific Northwest dark evergreen spruce/fir albedo (eliminates washed-out pale olive crowns)
-      mat.pbrMetallicRoughness.baseColorFactor = isConiferFoliage
-        ? [0.58, 0.74, 0.50, 1.0]
-        : [0.68, 0.80, 0.54, 1.0];
-      mat.pbrMetallicRoughness.roughnessFactor = 0.74;
+      // Exact 1:1 parity with Stage 4 Impostor baker & live main.ts!
+      mat.pbrMetallicRoughness.baseColorFactor = foliageSpec.baseColorFactor;
+      mat.pbrMetallicRoughness.roughnessFactor = foliageSpec.roughnessFactor;
+      mat.pbrMetallicRoughness.metallicFactor = 0.0;
       mat.extras = {
         ...(mat.extras ?? {}),
         eengineFoliage: {
           preserveCoverage: true,
-          translucencyWeight: isConiferFoliage ? 0.54 : 0.46
+          translucencyWeight: foliageSpec.sssWeight
         }
       };
       patchedInfo.foliageNames.push(mat.name);
@@ -459,10 +542,11 @@ async function patchGlbMaterials(rawGlbBuf) {
 
   // 3. Classify every image by semantic role & screen-coverage tier (1024 / 512 / 256 power-of-two only -> <= 3 banks!)
   const HERO_RE =
-    /modular_factory_facade|outpost_asphalt|outpost_concrete|outpost_corrugated|terrain_detail|fir_tree_01_twig|fir_sapling_medium_twigs|coastal_cliff|rock_face|chainlink_wire/i;
-  const HERO_NORMAL_1K_RE = /modular_factory_facade|outpost_asphalt|terrain_detail/i;
+    /modular_factory_facade|outpost_asphalt|outpost_concrete|outpost_corrugated|terrain_detail|st_white_oak|st_european_linden|st_japanese_maple|st_red_maple|st_azalea|coastal_cliff|rock_face|rock_moss|boulder_01|chainlink_wire/i;
+  const HERO_NORMAL_1K_RE =
+    /modular_factory_facade|outpost_asphalt|terrain_detail|rock_moss|boulder_01|st_(white_oak|european_linden|japanese_maple|red_maple|azalea).*(leaf|leaves|cards|flower)/i;
   const MEDIUM_RE =
-    /outpost_steel|outpost_metal_grate|covered_car|overhead_crane|fire_escape|portable_generator|compressor|rock_moss|boulder_01|shrub_02|fir_tree_01_bark|fir_sapling_medium_branches|dead_tree|tree_stump|root_cluster|barrier|electricity_poles/i;
+    /outpost_steel|outpost_metal_grate|covered_car|overhead_crane|fire_escape|portable_generator|compressor|shrub_02|dead_tree|tree_stump|root_cluster|barrier|electricity_poles/i;
 
   const imgTargetDim = new Map();
   const imgIsLinear = new Map();
@@ -724,6 +808,38 @@ async function main() {
     return [ch(0), ch(1), ch(2), ch(3)]; // gravel, forest, rock, meadow
   };
 
+  // Bake soft broadleaf SpeedTree canopy ambient-occlusion shadows directly into the woodland floor!
+  const canopyShadow = new Float32Array(MACRO_RES * MACRO_RES);
+  canopyShadow.fill(1.0);
+  const TREE_AO_RADII = {
+    st_white_oak: 6.4,
+    st_european_linden: 4.6,
+    st_red_maple: 3.8,
+    st_japanese_maple: 3.4
+  };
+  for (const tr of scatter.trees) {
+    const cx = ((tr.x - WORLD_ORIGIN) / WORLD_SIZE) * MACRO_RES;
+    const cz = ((tr.z - WORLD_ORIGIN) / WORLD_SIZE) * MACRO_RES;
+    const radM = (TREE_AO_RADII[tr.proto] ?? (tr.isTall ? 4.8 : 3.4)) * tr.scale;
+    const radPx = (radM / WORLD_SIZE) * MACRO_RES;
+    const x0 = Math.max(0, Math.floor(cx - radPx));
+    const x1 = Math.min(MACRO_RES - 1, Math.ceil(cx + radPx));
+    const z0 = Math.max(0, Math.floor(cz - radPx));
+    const z1 = Math.min(MACRO_RES - 1, Math.ceil(cz + radPx));
+    const strength = tr.proto === "st_white_oak" ? 0.38 : 0.32;
+    for (let pz = z0; pz <= z1; pz++) {
+      const dz = (pz + 0.5 - cz) / radPx;
+      for (let px = x0; px <= x1; px++) {
+        const dx = (px + 0.5 - cx) / radPx;
+        const d2 = dx * dx + dz * dz;
+        if (d2 >= 1.0) continue;
+        const falloff = (1.0 - d2) * (1.0 - d2);
+        const idx = pz * MACRO_RES + px;
+        canopyShadow[idx] *= 1.0 - strength * falloff;
+      }
+    }
+  }
+
   for (let y = 0; y < MACRO_RES; y++) {
     const vz = (y + 0.5) / MACRO_RES;
     const ty = ((y * 3) & 511) * 512;
@@ -731,29 +847,33 @@ async function main() {
       const vx = (x + 0.5) / MACRO_RES;
       const [wG, wF, wR, wM] = sampleRegions(vx, vz);
       const tIdx = (ty + ((x * 3) & 511)) * 4;
-      const r =
-        srgbToLinear(gravelTile[tIdx]) * wG +
-        srgbToLinear(forestTile[tIdx]) * wF +
-        srgbToLinear(rockTile[tIdx]) * wR +
-        srgbToLinear(meadowTile[tIdx]) * wM;
-      const g =
-        srgbToLinear(gravelTile[tIdx + 1]) * wG +
-        srgbToLinear(forestTile[tIdx + 1]) * wF +
-        srgbToLinear(rockTile[tIdx + 1]) * wR +
-        srgbToLinear(meadowTile[tIdx + 1]) * wM;
-      const b =
-        srgbToLinear(gravelTile[tIdx + 2]) * wG +
-        srgbToLinear(forestTile[tIdx + 2]) * wF +
-        srgbToLinear(rockTile[tIdx + 2]) * wR +
-        srgbToLinear(meadowTile[tIdx + 2]) * wM;
+      // Ground-truth Pacific Northwest damp pine-needle humus + mossy turf + dark basalt gravel/cliff
+      // (eliminates washed-out yellow desert-sand hillside tone!).
+      const fR = srgbToLinear(forestTile[tIdx]) * 0.58;
+      const fG = srgbToLinear(forestTile[tIdx + 1]) * 0.64;
+      const fB = srgbToLinear(forestTile[tIdx + 2]) * 0.50;
+      const mR = srgbToLinear(meadowTile[tIdx]) * 0.56;
+      const mG = srgbToLinear(meadowTile[tIdx + 1]) * 0.78;
+      const mB = srgbToLinear(meadowTile[tIdx + 2]) * 0.52;
+      const gR = srgbToLinear(gravelTile[tIdx]) * 0.76;
+      const gG = srgbToLinear(gravelTile[tIdx + 1]) * 0.76;
+      const gB = srgbToLinear(gravelTile[tIdx + 2]) * 0.74;
+      const rR = srgbToLinear(rockTile[tIdx]) * 0.72;
+      const rG = srgbToLinear(rockTile[tIdx + 1]) * 0.74;
+      const rB = srgbToLinear(rockTile[tIdx + 2]) * 0.78;
 
-      // Deep rich Pacific Northwest forest floor & hillside contrast (eliminates washed-out tan hillsides)
-      const forestDarken = 1.0 - 0.22 * (wF + wR) - 0.10 * wM;
-      const shade = forestDarken * (0.90 + 0.12 * Math.sin(vx * 19.0 + vz * 11.0) * Math.cos(vz * 17.0 - vx * 9.0));
+      const r = gR * wG + fR * wF + rR * wR + mR * wM;
+      const g = gG * wG + fG * wF + rG * wR + mG * wM;
+      const b = gB * wG + fB * wF + rB * wR + mB * wM;
+
+      // Combine natural canopy ground-shadow AO + organic macro forest-floor tonal breakup
+      const treeAo = Math.max(0.46, canopyShadow[y * MACRO_RES + x]);
+      const macroVar = 0.88 + 0.14 * Math.sin(vx * 19.0 + vz * 11.0) * Math.cos(vz * 17.0 - vx * 9.0);
+      const shade = treeAo * macroVar;
       const o = (y * MACRO_RES + x) * 4;
-      macroRgba[o] = linearToSrgbU8(r * shade * 0.94);
-      macroRgba[o + 1] = linearToSrgbU8(g * shade * 1.02);
-      macroRgba[o + 2] = linearToSrgbU8(b * shade * 0.90);
+      macroRgba[o] = linearToSrgbU8(r * shade);
+      macroRgba[o + 1] = linearToSrgbU8(g * shade);
+      macroRgba[o + 2] = linearToSrgbU8(b * shade);
       macroRgba[o + 3] = 255;
     }
   }
@@ -791,23 +911,32 @@ async function main() {
       .toFile(terrainSplatPath)
   ]);
 
-  // Pre-composite crisp edge-bled RGBA PNGs for every foliage & chainlink fence alpha cutout!
+  // Convert official NVIDIA ORCA SpeedTree v2 DDS textures -> OpenGL glTF PBR PNGs (cached on disk!)
+  const speedtreeRoot = resolve(root, ".local/assets/nvidia-orca-speedtree/extracted/SpeedTree_v2");
+  const speedtreeTexDir = join(prepTexDir, "speedtree");
+  const speedtreeTexManifest = join(speedtreeTexDir, "speedtree-tex-manifest.json");
+  const convertStScript = join(here, "convert_speedtree_textures.py");
+  if (flags.has("--force") || flags.has("--force-speedtree") || !existsSync(speedtreeTexManifest)) {
+    console.log("[prepare:procedural-frontier] Stage 1b: Converting official NVIDIA ORCA SpeedTree DDS -> OpenGL PBR PNGs...");
+    assert.ok(existsSync(speedtreeRoot), `NVIDIA ORCA SpeedTree_v2 pack not found at ${speedtreeRoot}`);
+    assert.ok(existsSync(BLENDER_BIN), `Blender not found at ${BLENDER_BIN}`);
+    await runSubprocess(BLENDER_BIN, [
+      "--background",
+      "--python-exit-code",
+      "1",
+      "--python",
+      convertStScript,
+      "--",
+      speedtreeRoot,
+      speedtreeTexDir
+    ]);
+  }
+
+  // Pre-composite crisp edge-bled RGBA PNGs for shrub & chainlink fence alpha cutouts!
   const mTex = (id, file) => join(dirname(manifest.models[id].gltfPath), "textures", file);
   const preparedTextures = {
     terrainMacroAlbedo: terrainMacroPath,
     terrainSplatMap: terrainSplatPath,
-    firTallTwigRgba: await compositeRgbaAlphaPng(
-      mTex("fir_tree_01", "fir_tree_01_twig_diff_2k.jpg"),
-      manifest.models.fir_tree_01.alphaMaps.twig_alpha,
-      join(prepTexDir, "fir_tree_01_twig_rgba.png"),
-      1024
-    ),
-    firMidTwigRgba: await compositeRgbaAlphaPng(
-      mTex("fir_sapling_medium", "fir_sapling_medium_twigs_diff_1k.jpg"),
-      manifest.models.fir_sapling_medium.alphaMaps.twigs_alpha,
-      join(prepTexDir, "fir_sapling_medium_twigs_rgba.png"),
-      1024
-    ),
     shrub02Rgba: await compositeRgbaAlphaPng(
       mTex("shrub_02", "shrub_02_diff_1k.jpg"),
       manifest.models.shrub_02.alphaMaps.alpha,
@@ -851,6 +980,7 @@ async function main() {
         heightsBinPath,
         manifest,
         preparedTextures,
+        speedtreeTexManifest,
         utilityPoles: UTILITY_POLE_SPOTS,
         scatter,
         glbOut: rawGlbPath,
@@ -941,22 +1071,28 @@ async function main() {
 
   const gltfMaterialNames = (patchedDoc.materials ?? []).map((m) => m.name ?? "");
   const foliageMaterialIndices = [];
-  const firMaterialIndices = [];
+  const foliageMaterialSpecs = {};
   const glassMaterialIndices = [];
   const terrainMaterialIndices = {};
 
   for (let slot = 0; slot < liveMaterials.length; slot++) {
     const matName = gltfMaterialNames[liveMaterials[slot]];
-    const low = matName.toLowerCase();
-    if (low.includes("fir_tree_01_twig") || low.includes("fir_sapling_medium_twigs") || low.includes("shrub_02")) {
+    const fSpec = resolveFoliageMaterialSpec(matName);
+    if (fSpec) {
       foliageMaterialIndices.push(slot);
-      if (low.includes("fir_")) firMaterialIndices.push(slot);
+      foliageMaterialSpecs[String(slot)] = {
+        sssColor: fSpec.sssColor,
+        sssWeight: fSpec.sssWeight,
+        windStrength: fSpec.windStrength,
+        windFlutter: fSpec.windFlutter
+      };
     }
     if (patchedInfo.glassNames.includes(matName)) glassMaterialIndices.push(slot);
     if (matName === "main_terrain") terrainMaterialIndices.main = slot;
     else if (matName === "terrain_detail_meadow") terrainMaterialIndices.detailMeadow = slot;
     else if (matName === "terrain_detail_forest") terrainMaterialIndices.detailForest = slot;
     else if (matName === "terrain_detail_trail") terrainMaterialIndices.detailTrail = slot;
+    else if (matName === "terrain_detail_cliff") terrainMaterialIndices.detailCliff = slot;
   }
 
   // Map glTF mesh name -> cooked modelIndex (for exact ImpostorProxyFollower bindings!)
@@ -1007,7 +1143,7 @@ async function main() {
       pathToFileURL(resolve(root, "validation/node_modules/playwright-core/index.mjs")).href
     );
 
-    const gridSize = 6;
+    const gridSize = 8;
     const cellSize = 128;
     const atlasSize = gridSize * cellSize;
     const planeBytes = atlasSize * atlasSize * 4;
@@ -1123,18 +1259,21 @@ async function runBake(): Promise<number> {
       mat.name = sub.name;
       if (sub.albedoKey) mat.texture_albedo = await loadTexture(sub.albedoKey, true);
       if (sub.normalKey) mat.texture_normal = await loadTexture(sub.normalKey, false);
-      mat.roughness_factor = sub.isFoliage ? 0.74 : 0.88;
+      mat.roughness_factor = sub.roughness ?? (sub.isFoliage ? 0.56 : 0.86);
       mat.metallic_factor = 0.0;
+      const bcf = Array.isArray(sub.baseColorFactor) ? sub.baseColorFactor : [1, 1, 1, 1];
+      mat.diffuse_color.set(bcf[0] ?? 1, bcf[1] ?? 1, bcf[2] ?? 1, bcf[3] ?? 1);
       if (sub.isFoliage) {
-        mat.diffuse_color.set(0.58, 0.74, 0.50, 1.0);
+        // Exact 1:1 parity with patched glTF & runtime main.ts per SpeedTree species!
         mat.transparency_mode = TransparencyMode.AlphaTested;
         mat.alpha_method = "threshold";
-        mat.alpha_cutoff = 0.24;
+        mat.alpha_cutoff = sub.alphaCutoff ?? item.alphaCutoff ?? 0.34;
         mat.draw_side = DrawSide.Double;
-        mat.translucency_color.set(0.42, 0.72, 0.14, 1);
-        mat.translucency_weight = 0.54;
-        mat.subsurface_power = 7.5;
-        mat.subsurface_thickness = 0.28;
+        const sssC = Array.isArray(sub.sssColor) ? sub.sssColor : [0.36, 0.64, 0.14];
+        mat.translucency_color.set(sssC[0] ?? 0.36, sssC[1] ?? 0.64, sssC[2] ?? 0.14, 1);
+        mat.translucency_weight = sub.sssWeight ?? 0.46;
+        mat.subsurface_power = 6.5;
+        mat.subsurface_thickness = 0.30;
       }
       bakeSubmeshes.push({ geometry: geom, material: mat });
     }
@@ -1394,7 +1533,7 @@ Object.assign(window, { __runOfflineImpostorBake: runBake });
   // STAGE 5: Compact Deduplicated WebP Channel-B GroundCover Pack (8 Real 3D PBR Meshes, 5 Shared Texture Sets!)
   // -------------------------------------------------------------------------
   const tStage5 = performance.now();
-  const GC_DENSITY_RES = 256;
+  const GC_DENSITY_RES = 1024;
   const gcDensityRgba = computeFrontierGroundCoverDensityRgba({
     width: GC_DENSITY_RES,
     height: GC_DENSITY_RES,
@@ -1452,7 +1591,7 @@ Object.assign(window, { __runOfflineImpostorBake: runBake });
     const uvS = geomBin.append(uv, 4);
     const idxS = geomBin.append(idx, 4);
 
-    const texSize = gm.key.startsWith("fern") ? 512 : 256;
+    const texSize = gm.key.startsWith("st_") ? 1024 : gm.key.startsWith("fern") ? 512 : 256;
     const texKey = `${gm.diffPath}|${gm.alphaPath ?? ""}|${gm.normalPath ?? ""}|${texSize}|${gm.alphaCutoff}`;
     let textureSetIndex = texSetByKey.get(texKey);
 
@@ -1609,7 +1748,7 @@ Object.assign(window, { __runOfflineImpostorBake: runBake });
     releaseId: verifiedRelease.root.releaseId,
     glbSha256: glbHash,
     foliageMaterialIndices,
-    firMaterialIndices,
+    foliageMaterialSpecs,
     glassMaterialIndices,
     terrainMaterialIndices,
     impostorByModel,
@@ -1649,7 +1788,9 @@ Object.assign(window, { __runOfflineImpostorBake: runBake });
   );
 }
 
-main().catch((err) => {
-  console.error("[prepare:procedural-frontier] FAILED:", err);
-  process.exit(1);
-});
+main()
+  .then(() => process.exit(0))
+  .catch((err) => {
+    console.error("[prepare:procedural-frontier] FAILED:", err);
+    process.exit(1);
+  });

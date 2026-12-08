@@ -480,11 +480,39 @@ export function generateFrontierScatterPlan(terrain, seed = DEFAULT_SEED) {
     });
   }
 
-  // 2. Photogrammetry Alpine Fir Forest (3 iconic prototypes: 2 tall 14-19m + 1 mid sapling 6-9m, varied by scale/yaw/tilt)
-  const tallProtos = ["fir_tall_a", "fir_tall_c"];
-  const midProtos = ["fir_mid_a"];
+  // 2. Official NVIDIA ORCA SpeedTree Mixed Temperate Woodland (4 HighPoly botanical species):
+  //    - `st_white_oak`      (14.2m towering old-growth white oak, 13.5m spreading dome crown),
+  //    - `st_european_linden`(11.8m graceful upright woodland linden, golden-green canopy contrast),
+  //    - `st_red_maple`      (9.2m lush mid-story red maple filling lower-to-mid woodland gaps),
+  //    - `st_japanese_maple` (6.4m sculptural gnarled Japanese maple with burgundy-tipped palmate leaves).
+  const treeTrunks = []; // Compact trunk-core list so shrubs can nestle tightly underneath wide oak/maple canopies!
+
+  // Hand-curated hero SpeedTree specimens framing the outpost, road bend & East hillside (strictly outside sightlines!)
+  const heroTrees = [
+    { proto: "st_white_oak", isTall: true, x: 21.8, z: 12.0, scale: 1.02, yaw: 0.85, spacing: 4.5 },
+    { proto: "st_japanese_maple", isTall: false, x: -17.8, z: 13.5, scale: 1.05, yaw: 2.1, spacing: 2.6 },
+    { proto: "st_red_maple", isTall: false, x: 17.6, z: 4.5, scale: 0.96, yaw: 4.2, spacing: 2.8 },
+    { proto: "st_european_linden", isTall: true, x: -21.8, z: 2.0, scale: 1.04, yaw: 1.4, spacing: 3.6 }
+  ];
+  for (const ht of heroTrees) {
+    const s = terrain.sampleSurface(ht.x, ht.z);
+    occupy(ht.x, ht.z, ht.spacing * ht.scale);
+    treeTrunks.push({ x: ht.x, z: ht.z, r: 0.95 * ht.scale });
+    placements.trees.push({
+      proto: ht.proto,
+      isTall: ht.isTall,
+      x: ht.x,
+      y: s.y - 0.18 - s.slope * 1.15,
+      z: ht.z,
+      yaw: ht.yaw,
+      pitch: 0,
+      roll: 0,
+      scale: ht.scale
+    });
+  }
+
   const halfExtent = WORLD_SIZE * 0.475;
-  const gridStep = 3.45;
+  const gridStep = 4.05;
   let treeHashIdx = 1n;
 
   for (let gz = -halfExtent; gz <= halfExtent; gz += gridStep) {
@@ -495,98 +523,221 @@ export function generateFrontierScatterPlan(terrain, seed = DEFAULT_SEED) {
       const h2 = mixHash64(h1);
       const h3 = mixHash64(h2);
 
-      const x = gx + (hashU01(h0) - 0.5) * gridStep * 0.88;
-      const z = gz + (hashU01(h1) - 0.5) * gridStep * 0.88;
+      const x = gx + (hashU01(h0) - 0.5) * gridStep * 0.86;
+      const z = gz + (hashU01(h1) - 0.5) * gridStep * 0.86;
 
-      // Compound clearance (keep 4.4m buffer outside fence so boughs frame the fence tightly without clipping buildings)
+      // Compound clearance (buffer outside fence so wide broadleaf boughs frame tightly without clipping buildings)
       const padSdf = compoundSignedDistance(x, z);
-      if (padSdf < 4.4) continue;
+      if (padSdf < 3.4) continue;
 
-      // Road clearance (scenic woodland corridor with overhanging boughs from edges)
+      // Road clearance (scenic leafy canopy overarching the gravel access road)
       const roadInfo = samplePolylineDistance(ROAD_SAMPLES, x, z);
-      if (roadInfo.dist < 4.9) continue;
+      if (roadInfo.dist < 4.7) continue;
 
-      // Keep creek centerline open for light & ferns
+      // Keep creek centerline open for dappled light & ferns
       const creekInfo = samplePolylineDistance(CREEK_SAMPLES, x, z);
-      if (creekInfo.dist < 2.1) continue;
+      if (creekInfo.dist < 2.2) continue;
 
-      if (nearUtilityPole(x, z, 3.9)) continue;
-      if (blocksCameraSightline(x, z, 2.8)) continue;
+      if (nearUtilityPole(x, z, 4.0)) continue;
+      if (blocksCameraSightline(x, z, 3.0)) continue;
 
       const s = terrain.sampleSurface(x, z);
-      if (s.slope > 0.56) continue;
+      if (s.slope > 0.58) continue;
 
-      // Dense Pacific Northwest alpine conifer wall across North & East hillsides + lush groves all around
+      // Lush continuous woodland across North & East mountain amphitheater + rich groves around valley
       const grove = fbm2D(perlin, x * 0.032, z * 0.032, 3) * 0.5 + 0.5;
-      const isBackdropHill = z < -15 || x > 20;
+      const isBackdropHill = z < -12 || x > 18;
       const isMeadowPocket = x > 14 && x < 31 && z > 13 && z < 30;
       const prob = isMeadowPocket
         ? 0.20
         : isBackdropHill
-          ? 0.78 + grove * 0.20
-          : 0.64 + grove * 0.28;
+          ? 0.92 + grove * 0.08
+          : 0.76 + grove * 0.22;
       if (hashU01(h2) > prob) continue;
 
-      // Mix towering firs with abundant 6-9m saplings filling the mid-canopy layer!
-      const isEdge = padSdf < 11.5 || roadInfo.dist < 9.5 || isMeadowPocket;
-      const isTall = hashU01(h3) > (isEdge ? 0.56 : 0.42);
+      // Ecologically tiered broadleaf forest composition:
+      // - Interior & backdrop hills: stately White Oaks + tall European Lindens forming overarching canopy,
+      //   underpinned by Red Maple Young mid-story & tasteful warm bronze-burgundy Japanese Maple accents.
+      // - Edges, compound flanks, road shoulders & creek banks: richer Red Maple & Japanese Maple framing!
+      const isEdge = padSdf < 11.5 || roadInfo.dist < 9.5 || creekInfo.dist < 8.0 || isMeadowPocket;
       const h4 = mixHash64(h3);
       const h5 = mixHash64(h4);
+      const roleRoll = hashU01(h3);
+      let proto;
+      let isTall = false;
+      let baseSpacing = 2.8;
+      if (isEdge) {
+        if (roleRoll < 0.22) {
+          proto = "st_japanese_maple";
+          baseSpacing = 2.15;
+        } else if (roleRoll < 0.60) {
+          proto = "st_red_maple";
+          baseSpacing = 2.35;
+        } else if (roleRoll < 0.84 || padSdf < 5.6 || roadInfo.dist < 5.8) {
+          proto = "st_european_linden";
+          isTall = true;
+          baseSpacing = 2.90;
+        } else {
+          proto = "st_white_oak";
+          isTall = true;
+          baseSpacing = 3.75;
+        }
+      } else {
+        if (roleRoll < 0.40) {
+          proto = "st_white_oak";
+          isTall = true;
+          baseSpacing = 3.75;
+        } else if (roleRoll < 0.68) {
+          proto = "st_european_linden";
+          isTall = true;
+          baseSpacing = 2.90;
+        } else if (roleRoll < 0.90) {
+          proto = "st_red_maple";
+          baseSpacing = 2.35;
+        } else {
+          proto = "st_japanese_maple";
+          baseSpacing = 2.15;
+        }
+      }
 
-      const proto = isTall
-        ? tallProtos[Math.floor(hashU01(h4) * tallProtos.length) % tallProtos.length]
-        : midProtos[Math.floor(hashU01(h4) * midProtos.length) % midProtos.length];
+      // Extra clearance for huge spreading White Oak crowns near compound fence & road
+      if (proto === "st_white_oak" && (padSdf < 5.8 || roadInfo.dist < 5.8)) {
+        proto = "st_red_maple";
+        isTall = false;
+        baseSpacing = 2.35;
+      }
 
-      const scale = isTall ? 0.88 + hashU01(h5) * 0.42 : 0.85 + hashU01(h5) * 0.48;
-      const minSpacing = isTall ? 2.1 * scale : 1.45 * scale;
+      const scale =
+        proto === "st_white_oak"
+          ? 0.84 + hashU01(h5) * 0.34
+          : proto === "st_european_linden"
+            ? 0.86 + hashU01(h5) * 0.38
+            : proto === "st_red_maple"
+              ? 0.82 + hashU01(h5) * 0.42
+              : 0.82 + hashU01(h5) * 0.38;
+      const minSpacing = baseSpacing * scale;
       if (!canPlace(x, z, minSpacing)) continue;
       occupy(x, z, minSpacing);
+      treeTrunks.push({ x, z, r: (isTall ? 0.95 : 0.65) * scale });
 
       const h6 = mixHash64(h5);
       placements.trees.push({
         proto,
         isTall,
         x,
-        y: s.y - 0.24,
+        y: s.y - 0.18 - s.slope * 1.15,
         z,
         yaw: hashU01(h6) * Math.PI * 2,
-        pitch: (hashU01(mixHash64(h6)) - 0.5) * 0.05,
-        roll: (hashU01(mixHash64(h6 + 7n)) - 0.5) * 0.05,
+        pitch: (hashU01(mixHash64(h6)) - 0.5) * 0.04,
+        roll: (hashU01(mixHash64(h6 + 7n)) - 0.5) * 0.04,
         scale
       });
     }
   }
 
-  // 3. Real 3D Photogrammetry Woodland Shrubs (`shrub_02_a/c`) filling the lower forest edge & hillside floor!
-  const shrubProtos = ["shrub_02_a", "shrub_02_c"];
-  for (let i = 0; i < 980; i++) {
+  // 3. Dense Mid-Story Understory: Official NVIDIA SpeedTree Wild Flowering Azaleas (`st_azalea`) +
+  //    4 Real Photogrammetry Woodland Shrubs (`shrub_02_a/b/c/d`).
+  //    Uses its OWN spatial hash (checking only tree trunk cores instead of wide oak crown radii!)
+  //    so lush shrubs & blooming Azaleas wrap right underneath tree canopies, trunks, boulders & fence lines!
+  const shrubCellSize = 2.5;
+  const shrubOccupied = new Map();
+  function canPlaceShrub(x, z, radius) {
+    // Avoid colliding directly with a tree trunk base
+    for (const tr of treeTrunks) {
+      const d = tr.r + radius * 0.5;
+      const dx = x - tr.x;
+      const dz = z - tr.z;
+      if (dx * dx + dz * dz < d * d) return false;
+    }
+    const cx = Math.floor(x / shrubCellSize);
+    const cz = Math.floor(z / shrubCellSize);
+    const span = Math.ceil(radius / shrubCellSize) + 1;
+    for (let dz = -span; dz <= span; dz++) {
+      for (let dx = -span; dx <= span; dx++) {
+        const list = shrubOccupied.get(`${cx + dx},${cz + dz}`);
+        if (!list) continue;
+        for (const item of list) {
+          const minD = item.r + radius;
+          const ddx = x - item.x;
+          const ddz = z - item.z;
+          if (ddx * ddx + ddz * ddz < minD * minD) return false;
+        }
+      }
+    }
+    return true;
+  }
+  function occupyShrub(x, z, radius) {
+    const key = `${Math.floor(x / shrubCellSize)},${Math.floor(z / shrubCellSize)}`;
+    let list = shrubOccupied.get(key);
+    if (!list) {
+      list = [];
+      shrubOccupied.set(key, list);
+    }
+    list.push({ x, z, r: radius });
+  }
+
+  // Hand-curated hero flowering SpeedTree Azaleas framing the road entrance, boulders & creek banks
+  const heroShrubs = [
+    { proto: "st_azalea", x: -15.2, z: 16.0, scale: 1.12, yaw: 0.5 },
+    { proto: "st_azalea", x: -11.6, z: 18.8, scale: 0.98, yaw: 2.3 },
+    { proto: "st_azalea", x: 18.0, z: 11.4, scale: 1.15, yaw: 1.1 },
+    { proto: "st_azalea", x: 20.6, z: 15.2, scale: 1.05, yaw: 3.4 },
+    { proto: "st_azalea", x: 15.8, z: 14.5, scale: 0.95, yaw: 4.8 },
+    { proto: "st_azalea", x: -17.4, z: 17.2, scale: 1.08, yaw: 5.2 }
+  ];
+  for (const hs of heroShrubs) {
+    const s = terrain.sampleSurface(hs.x, hs.z);
+    occupyShrub(hs.x, hs.z, 0.85 * hs.scale);
+    placements.shrubs.push({
+      proto: hs.proto,
+      x: hs.x,
+      y: s.y - 0.08,
+      z: hs.z,
+      yaw: hs.yaw,
+      pitch: 0,
+      roll: 0,
+      scale: hs.scale
+    });
+  }
+
+  // Mix ~40% wild blooming SpeedTree Azaleas + ~60% deep green woodland shrubs so pink blossoms punctuate organically!
+  const shrubProtos = [
+    "st_azalea",
+    "st_azalea",
+    "st_azalea",
+    "shrub_02_a",
+    "shrub_02_b",
+    "shrub_02_c",
+    "shrub_02_d"
+  ];
+  for (let i = 0; i < 2200; i++) {
     const h0 = mixHash64(BigInt(seed + 911) + BigInt(i) * 40503n);
     const h1 = mixHash64(h0);
     const h2 = mixHash64(h1);
     const h3 = mixHash64(h2);
-    const r = 13.5 + Math.sqrt(hashU01(h0)) * 74;
+    const r = 13.0 + Math.sqrt(hashU01(h0)) * 84;
     const ang = hashU01(h1) * Math.PI * 2;
     const x = Math.cos(ang) * r;
     const z = Math.sin(ang) * r;
 
     const padSdf = compoundSignedDistance(x, z);
-    if (padSdf < 1.2) continue;
+    if (padSdf < 1.15) continue;
     const roadInfo = samplePolylineDistance(ROAD_SAMPLES, x, z);
     if (roadInfo.dist < 3.4) continue;
     if (blocksCameraSightline(x, z, 1.8)) continue;
 
     const s = terrain.sampleSurface(x, z);
-    if (s.slope > 0.48) continue;
+    if (s.slope > 0.54) continue;
 
     const proto = shrubProtos[Math.floor(hashU01(h2) * shrubProtos.length) % shrubProtos.length];
-    const scale = 0.72 + hashU01(h3) * 0.68;
-    if (!canPlace(x, z, 0.75 * scale)) continue;
-    occupy(x, z, 0.75 * scale);
+    const scale = proto === "st_azalea" ? 0.78 + hashU01(h3) * 0.56 : 0.85 + hashU01(h3) * 0.80;
+    if (!canPlaceShrub(x, z, 0.88 * scale)) continue;
+    occupyShrub(x, z, 0.88 * scale);
 
     placements.shrubs.push({
       proto,
       x,
-      y: s.y - 0.16,
+      y: s.y - (proto === "st_azalea" ? 0.08 : 0.14),
       z,
       yaw: hashU01(mixHash64(h3)) * Math.PI * 2,
       pitch: 0,
