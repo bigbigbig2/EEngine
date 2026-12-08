@@ -698,14 +698,15 @@ export class GiSurfaceCache extends GiGpuOwner {
       birthBudget = 256;
       this.teleportBurstSteps--;
     } else if (this.stationarySteps < 32) {
-      // Amortize fixed multi-bin GiExactTrace overhead into 128-cell batches every 24 walking frames
-      // (320 cells/s throughput, 95.8% of walking frames stay on the 0-birth single-pass GI/World fast path).
-      birthBudget = this.stepsSinceClear % 24 === 0 ? 128 : 0;
+      // Sustained moving-camera birth throughput (64 cells/frame avg = 3,840 cells/s while 75% of
+      // walking frames stay on the 0-birth single-pass fast path) so newly exposed corridors &
+      // colored curtains never starve or expire before birthing.
+      birthBudget = (this.stepsSinceClear & 3) === 0 ? 256 : 0;
     } else if (this.stationarySteps >= 128 && dirtyCount === 0 && respCode === 0) {
       // V2-W3 Scheme C: converged static camera needs 0 new birth queries (eliminates 0.9-1.9 ms spikes).
       birthBudget = 0;
     } else {
-      birthBudget = (this.stationarySteps & 31) === 0 ? GI_SURFACE_CACHE_N_BIRTH_STATIONARY : 0;
+      birthBudget = (this.stationarySteps & 7) === 0 ? GI_SURFACE_CACHE_N_BIRTH_STATIONARY : 0;
     }
 
     const windowSize = respCode === 1 ? GI_SURFACE_CACHE_CAPACITY : GI_SURFACE_CACHE_UPDATE_WINDOW;
