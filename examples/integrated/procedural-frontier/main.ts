@@ -1,56 +1,49 @@
 /**
- * Procedural Frontier · 遗落林地科幻前哨站（零外部资产 WebGPU Compute + 混合 AAA 标杆）
+ * Procedural Frontier · 方案 A+B 混合 AAA 林地工业前哨站与高山针叶林
  *
- * 0 bytes of external GLB / PNG / AVIF / KTX2 assets:
- * - L0 Macro World: 180m x 180m alpine valley terrain with graded outpost pad, Catmull-Rom gravel
- *   service road, 4-region slope/elevation biome weights & ecological grove scatter.
- * - L1 GPU Compute PBR Materials: 11 seamless 512²/1024² PBR material sets (33 textures: sRGB
- *   Albedo + calibrated metric Scharr Normal + ORM) baked in a single batched WebGPU Compute pass,
- *   plus a synthesized 2x2 botanical conifer bough PBR atlas and a Native AppearanceGraph 4-layer
- *   height-blended terrain splat shader.
- * - L2 Dual-Genre Procedural Geometry:
- *   - Hard-surface CAD Outpost: beveled research habitat bunker, 14.5m H-beam relay tower + Lathe
- *     parabolic dish, pressurized fuel tank farm, corrugated containers, floodlight mast & sagged
- *     Catmull-Rom power cables.
- *   - Photoreal Alpine Forest: 3 biomechanical multi-whorl conifer tree variants with RGBA wind
- *     weights & live GPU-baked Octahedral Impostors + 4 Voronoi-fractured stratified mossy boulder
- *     variants deployed via GPU-Driven `InstanceSet` + `GroundCoverLayer` knee-high curved grass.
- * - Full EEngine AAA Renderer: Surface Cache GI, XeGTAO, SSSR, VSM, Hillaire atmosphere, 64³
- *   volumetric clouds, Godot 4 Froxel mist & sun shafts, W7 surface wetness/puddles/snow, AgX grade.
+ * True AAA Hybrid Pipeline (Scheme A Compact Instanced Photogrammetry + Scheme B Procedural Ecology):
+ * - Offline Cook (`npm --prefix examples run prepare:procedural-frontier`):
+ *   2.44 GiB raw Poly Haven CC0 studio photogrammetry (modular brick factory facade, fire escape,
+ *   gantry crane, chainlink fence, utility poles, vehicles, machinery, alpine firs, mossy cliffs &
+ *   boulders, 3D ferns/moss/bark) -> Blender 5.2 instanced assembly -> native EEngine `OEGPACK V5`
+ *   Virtual Geometry + Resident BC7/BC5 + SVT terrain + 6 whole-tree `8×8 @ 128px` 64-ray AO
+ *   Octahedral Impostors + Channel-B 3D PBR GroundCover pack.
+ * - Live Runtime:
+ *   - 4K/2K SVT macro terrain + 3×2K BC7/BC5 height-blended detail splat via Native `AppearanceGraph`
+ *   - Lockstep `ImpostorProxyFollower` across 800+ instanced photogrammetry alpine firs
+ *   - Dense 5-segment curved meadow grass + 8 real scanned 3D PBR understory layers with live browser
+ *     ecological re-scatter
+ *   - Physically motivated local `SpotLight` / `PointLight` fixtures at exact Blender-exported anchors
+ *   - Full EEngine AAA Stack: Surface Cache GI, XeGTAO, SSSR, VSM, Bend Contact Shadows, Hillaire
+ *     atmosphere, 64³ clouds, Godot 4 Froxel mist & light shafts, W7 surface wetness/puddles/snow, AgX
  */
 
 import {
   AppearanceGraphBuilder,
   AppearanceMaterialDefinition,
   type AppearanceRef,
-  type BakedProceduralTextureSet,
-  DrawSide,
+  type CookedModelImpostorBinding,
+  type CoverageMipLevel,
   FirstPersonControls,
   GroundCoverLayer,
+  type GroundCoverMeshPrototype,
   GroundCoverSurface,
-  InstanceSet,
-  Mesh,
   OrbitControls,
   PerspectiveCamera,
-  ProceduralMaterialBaker,
-  type ProceduralMaterialRecipe,
+  PointLight,
+  type PrebakedOctahedralImpostorLayer,
+  type RenderDebugView,
   Renderer,
   Scene,
-  StandardMaterial,
-  TransparencyMode,
+  SpotLight,
+  type StandardMaterial,
   WEATHER_AUTO_EXPOSURE_SETTINGS,
+  WEATHER_PRESETS,
   type WeatherPresetId,
-  buildProceduralConiferTree,
-  buildProceduralTerrainField,
-  composeInstanceMatrix4,
-  createProceduralModel,
-  createStandardMaterialFromProceduralSet,
-  createStratifiedRockPart,
-  finalizeProceduralGeometry,
-  snapshotAppearanceTexture,
-  synthesizeConiferBoughAtlas
+  snapshotAppearanceTexture
 } from "../../../engine/src/index.ts";
 import { globalIlluminationSettings } from "../../../engine/src/render/gi/GlobalIlluminationSettings.ts";
+import { loadCookedScene } from "../../lib/cooked-scene.ts";
 import { AO_DEMO_PRESET } from "../../shared/ao-preset.ts";
 import { ExampleDebugPanel } from "../../shared/debug-panel.ts";
 import { mountDemoDevTools } from "../../shared/devtools-host.ts";
@@ -59,11 +52,12 @@ import { exampleImageKernels } from "../../shared/image-kernels.ts";
 import { ExampleLoadingScreen } from "../../shared/loading-screen.ts";
 import { createPerformanceCapture } from "../../shared/performance-capture.ts";
 import { mountPostProcessControls } from "../../shared/post-process-controls.ts";
-import { buildProceduralOutpost, type OutpostBuildStats, type OutpostMaterialPalette } from "./outpost-builder.ts";
+import { computeFrontierGroundCoverDensityRgba } from "./frontier-world.mjs";
 
 type ViewpointId = "hero-outpost" | "wet-apron" | "forest-canopy" | "tower-macro" | "aerial-valley";
-type FrontierWeatherId = "morningMist" | "fairCumulus" | "lightRain" | "storm" | "snowfall" | "moonlitNight";
+type FrontierWeatherId = "morningMist" | "fairCumulus" | "goldenDusk" | "lightRain" | "storm" | "moonlitNight";
 type NavMode = "orbit" | "walk";
+type GroundCoverGroupKey = "meadow" | "fern" | "moss" | "litter";
 
 interface ViewpointSpec {
   readonly id: ViewpointId;
@@ -73,50 +67,144 @@ interface ViewpointSpec {
   readonly fov: number;
 }
 
-const PAD_ELEVATION = 2.2;
+interface LightAnchorSpec {
+  readonly id: string;
+  readonly type: "spot" | "point";
+  readonly pos: readonly [number, number, number];
+  readonly target?: readonly [number, number, number];
+  readonly color: readonly [number, number, number];
+  readonly intensity: number;
+  readonly range: number;
+  readonly angleDeg?: number;
+  readonly castShadow?: boolean;
+}
 
-const VIEWPOINTS: readonly ViewpointSpec[] = [
-  {
-    id: "hero-outpost",
-    label: "1 · 林间公路远眺前哨站",
-    eye: [-22.5, PAD_ELEVATION + 4.4, 24.5],
-    target: [1.5, PAD_ELEVATION + 4.8, -4.5],
-    fov: 50
-  },
-  {
-    id: "wet-apron",
-    label: "2 · 湿润停机坪低机位",
-    eye: [-6.5, PAD_ELEVATION + 1.85, 11.8],
-    target: [2.8, PAD_ELEVATION + 4.6, -5.8],
-    fov: 52
-  },
-  {
-    id: "forest-canopy",
-    label: "3 · 针叶林缘与草海逆光",
-    eye: [24.0, PAD_ELEVATION + 2.6, 22.0],
-    target: [-2.0, PAD_ELEVATION + 4.8, -3.5],
-    fov: 52
-  },
-  {
-    id: "tower-macro",
-    label: "4 · 钢构中继塔与储罐细节",
-    eye: [16.5, PAD_ELEVATION + 6.2, 7.8],
-    target: [5.5, PAD_ELEVATION + 6.0, -4.8],
-    fov: 46
-  },
-  {
-    id: "aerial-valley",
-    label: "5 · 高山林谷鸟瞰全景",
-    eye: [-44.0, PAD_ELEVATION + 31.0, 44.0],
-    target: [0.0, PAD_ELEVATION + 2.5, -2.0],
-    fov: 50
-  }
-];
+interface FrontierOfflineMeta {
+  readonly schema: string;
+  readonly seed: number;
+  readonly releaseId: string;
+  readonly foliageMaterialIndices: readonly number[];
+  readonly firMaterialIndices?: readonly number[];
+  readonly glassMaterialIndices?: readonly number[];
+  readonly terrainMaterialIndices?: {
+    readonly main?: number;
+    readonly detailMeadow?: number;
+    readonly detailForest?: number;
+    readonly detailTrail?: number;
+  };
+  readonly impostorByModel: Readonly<Record<string, CookedModelImpostorBinding>>;
+  readonly terrainDetailMeans?: {
+    readonly meadow: readonly [number, number, number];
+    readonly forest: readonly [number, number, number];
+    readonly trail: readonly [number, number, number];
+  };
+  readonly lightAnchors: readonly LightAnchorSpec[];
+  readonly viewpoints: readonly ViewpointSpec[];
+  readonly stats: {
+    readonly worldSizeMeters: number;
+    readonly terrainGridRes: number;
+    readonly models: number;
+    readonly placements: number;
+    readonly impostorSpecies: number;
+    readonly groundCoverMeshes: number;
+    readonly totalUniqueTriangles: number;
+    readonly trees: number;
+    readonly shrubs: number;
+    readonly boulders: number;
+    readonly cliffs: number;
+    readonly deadwood: number;
+    readonly rawSourceMiB: number;
+    readonly cookedReleaseMiB: number;
+    readonly compressionRatio: number;
+  };
+}
+
+interface PrebakedImpostorAtlasMeta {
+  readonly gridSize: number;
+  readonly cellSize: number;
+  readonly atlasSize: number;
+  readonly layers: readonly {
+    readonly layerIndex: number;
+    readonly name: string;
+    readonly center: readonly [number, number, number];
+    readonly radius: number;
+    readonly alphaCutoff: number;
+    readonly subsurfaceColor: readonly [number, number, number];
+    readonly subsurfaceWeight: number;
+    readonly subsurfacePower: number;
+    readonly subsurfaceThickness: number;
+    readonly depthScale: number;
+    readonly albedoOffset: number;
+    readonly normalDepthOffset: number;
+    readonly ormSssOffset: number;
+    readonly canopyVisOffset?: number;
+    readonly canopyVolumeOffset?: number;
+    readonly canopyVolumeBytes?: number;
+    readonly planeBytes: number;
+  }[];
+}
+
+interface BakedMipMeta {
+  readonly width: number;
+  readonly height: number;
+  readonly offset: number;
+  readonly bytes: number;
+}
+
+interface BakedGroundCoverMeta {
+  readonly terrain: {
+    readonly originX: number;
+    readonly originZ: number;
+    readonly sizeX: number;
+    readonly sizeZ: number;
+    readonly gridRes: number;
+    readonly minHeight: number;
+    readonly maxHeight: number;
+    readonly heightOffset: number;
+    readonly heightBytes: number;
+    readonly densityWidth: number;
+    readonly densityHeight: number;
+    readonly densityOffset: number;
+    readonly densityBytes: number;
+    readonly albedoWidth: number;
+    readonly albedoHeight: number;
+    readonly albedoOffset: number;
+    readonly albedoBytes: number;
+    readonly liveRegionsOffset: number;
+    readonly liveRegionsBytes: number;
+    readonly liveRoadOffset: number;
+    readonly liveRoadBytes: number;
+    readonly liveCreekOffset: number;
+    readonly liveCreekBytes: number;
+    readonly livePadOffset: number;
+    readonly livePadBytes: number;
+  };
+  readonly meshes: readonly {
+    readonly key: string;
+    readonly name: string;
+    readonly alphaCutoff: number;
+    readonly posOffset: number;
+    readonly posBytes: number;
+    readonly normOffset: number;
+    readonly normBytes: number;
+    readonly uvOffset: number;
+    readonly uvBytes: number;
+    readonly idxOffset: number;
+    readonly idxBytes: number;
+    readonly albedoWidth: number;
+    readonly albedoHeight: number;
+    readonly albedoMips: readonly BakedMipMeta[];
+    readonly normalMips: readonly BakedMipMeta[] | null;
+  }[];
+}
 
 interface WeatherMeta {
   readonly id: FrontierWeatherId;
   readonly label: string;
   readonly timeOfDay: number;
+  readonly cloudCoverage?: number;
+  readonly cloudsEnabled: boolean;
+  readonly fogEnabled: boolean;
   readonly lightShaftsEnabled: boolean;
   readonly wetnessOverride?: number;
   readonly puddleOverride?: number;
@@ -124,153 +212,272 @@ interface WeatherMeta {
 }
 
 const FRONTIER_WEATHERS: Readonly<Record<FrontierWeatherId, WeatherMeta>> = {
-  morningMist: {
-    id: "morningMist",
-    label: "1 · 金色破晓雾光（微湿停机坪）",
-    timeOfDay: 6.72,
-    lightShaftsEnabled: true,
-    wetnessOverride: 0.42,
-    puddleOverride: 0.28,
-    lightScale: 0.65
-  },
   fairCumulus: {
     id: "fairCumulus",
-    label: "2 · 高山晴空斜阳",
-    timeOfDay: 16.4,
+    label: "1 · 高山斜阳林谷（默认）",
+    timeOfDay: 16.75,
+    cloudCoverage: 0.28,
+    cloudsEnabled: true,
+    fogEnabled: false,
     lightShaftsEnabled: false,
-    wetnessOverride: 0.08,
+    wetnessOverride: 0.14,
     puddleOverride: 0.0,
-    lightScale: 0.2
+    lightScale: 0.25
+  },
+  morningMist: {
+    id: "morningMist",
+    label: "2 · 太平洋西北破晓金雾",
+    timeOfDay: 7.45,
+    cloudsEnabled: true,
+    fogEnabled: true,
+    lightShaftsEnabled: true,
+    wetnessOverride: 0.36,
+    puddleOverride: 0.04,
+    lightScale: 0.68
+  },
+  goldenDusk: {
+    id: "goldenDusk",
+    label: "3 · 暮光林谷与前哨暖灯",
+    timeOfDay: 18.08,
+    cloudsEnabled: true,
+    fogEnabled: true,
+    lightShaftsEnabled: true,
+    wetnessOverride: 0.32,
+    puddleOverride: 0.06,
+    lightScale: 0.95
   },
   lightRain: {
     id: "lightRain",
-    label: "3 · 林间细雨与镜面水洼",
-    timeOfDay: 14.2,
+    label: "4 · 细雨湿润镜面反射",
+    timeOfDay: 14.0,
+    cloudsEnabled: true,
+    fogEnabled: true,
     lightShaftsEnabled: false,
-    wetnessOverride: 0.92,
-    puddleOverride: 0.72,
-    lightScale: 0.85
+    wetnessOverride: 0.90,
+    puddleOverride: 0.62,
+    lightScale: 0.90
   },
   storm: {
     id: "storm",
-    label: "4 · 雷暴闪电警戒",
-    timeOfDay: 17.4,
+    label: "5 · 林海雷暴警戒",
+    timeOfDay: 17.2,
+    cloudsEnabled: true,
+    fogEnabled: true,
     lightShaftsEnabled: false,
     wetnessOverride: 1.0,
-    puddleOverride: 0.85,
-    lightScale: 1.15
-  },
-  snowfall: {
-    id: "snowfall",
-    label: "5 · 高山飞雪与覆雪前哨",
-    timeOfDay: 10.6,
-    lightShaftsEnabled: true,
-    lightScale: 0.75
+    puddleOverride: 0.78,
+    lightScale: 1.2
   },
   moonlitNight: {
     id: "moonlitNight",
-    label: "6 · 月夜林海与探照灯",
+    label: "6 · 深夜探照灯警戒",
     timeOfDay: 22.8,
+    cloudsEnabled: true,
+    fogEnabled: true,
     lightShaftsEnabled: false,
-    wetnessOverride: 0.35,
-    puddleOverride: 0.2,
-    lightScale: 1.65
+    wetnessOverride: 0.45,
+    puddleOverride: 0.20,
+    lightScale: 1.45
   }
 };
 
+const COOKED_BASE = new URL("/__proc-frontier-cooked/", window.location.origin).href;
 const query = new URLSearchParams(window.location.search);
-const canvas = document.getElementById("viewport") as HTMLCanvasElement;
+
+const canvasElement = document.querySelector<HTMLCanvasElement>("#viewport");
+if (!canvasElement) throw new Error("Missing #viewport canvas");
+const canvas: HTMLCanvasElement = canvasElement;
+
 const scene = new Scene();
 const camera = new PerspectiveCamera({
-  aspect: Math.max(1, window.innerWidth) / Math.max(1, window.innerHeight),
-  near: 0.25,
-  far: 4000
+  fovDegrees: 46,
+  near: 0.22,
+  far: 1600,
+  aspect: Math.max(1, window.innerWidth) / Math.max(1, window.innerHeight)
 });
-camera.fovDegrees = 50;
-
 const orbit = new OrbitControls(camera, canvas);
-orbit.enableDamping = true;
-orbit.dampingFactor = 0.08;
-orbit.minDistance = 2.0;
-orbit.maxDistance = 160;
-orbit.maxPolarAngle = Math.PI * 0.49;
-
 const walk = new FirstPersonControls(camera, canvas);
+orbit.minDistance = 0.6;
+orbit.maxDistance = 260;
 walk.enabled = false;
-walk.movementSpeed = 9.0;
+walk.movementSpeed = 6.0;
 walk.enableSpeedWheel = true;
 
 const panel = new ExampleDebugPanel({
   title: "Procedural Frontier",
-  subtitle: "零外部资产 · WebGPU Compute PBR · 双题材 AAA 混合世界"
+  subtitle: "方案 A+B 混合 AAA · 摄影测量 + 实时程序化生态"
 });
 panel.setEnabled(false);
+
 const loader = new ExampleLoadingScreen({
   name: document.title,
-  mode: "procedural",
+  mode: "cooked",
   scene: () => scene
 });
 
 let renderer: Renderer | undefined;
+let cooked: Awaited<ReturnType<typeof loadCookedScene>> | undefined;
 let pacing: ExampleFramePacing | undefined;
 let disposeDevTools: (() => void) | undefined;
-let outpostStats: OutpostBuildStats | null = null;
+
+const abort = new AbortController();
+const errors: string[] = [];
+const foliageMaterials = new Set<StandardMaterial>();
+const mountedLights: { light: PointLight | SpotLight; baseIntensity: number }[] = [];
+
+const gcGroups: Record<
+  GroundCoverGroupKey,
+  { layer: GroundCoverLayer; baseCellSize: number; baseMaxDistance: number; baseFadeStart: number }[]
+> = {
+  meadow: [],
+  fern: [],
+  moss: [],
+  litter: []
+};
+
+interface LiveBiomeSource {
+  readonly originX: number;
+  readonly originZ: number;
+  readonly sizeX: number;
+  readonly sizeZ: number;
+  readonly gridRes: number;
+  readonly worldHeights: Float32Array;
+  readonly terrainAlbedo: Uint8Array;
+  readonly albedoWidth: number;
+  readonly albedoHeight: number;
+  readonly regions: Uint8Array;
+  readonly roadMask: Uint8Array;
+  readonly creekMask: Uint8Array;
+  readonly padMask: Uint8Array;
+}
+
+let liveBiomeSource: LiveBiomeSource | null = null;
+let frontierMeta: FrontierOfflineMeta | null = null;
+let viewpoints: readonly ViewpointSpec[] = [];
+let selectedViewpoint: ViewpointId = "hero-outpost";
+let selectedWeather: FrontierWeatherId = "fairCumulus";
+let navMode: NavMode = "orbit";
+let weatherPlaying = query.get("play") !== "0";
+let liveGrassSeed = 7429;
+let liveMeadowDensity = 1.0;
+let liveFernDensity = 1.0;
+let liveMossDensity = 1.0;
+let needleTranslucencyWeight = 0.54;
+let gcDistanceScale = 1.0;
+let gcDensityScale = 1.0;
+
 let ready = false;
 let closed = false;
 let failure: string | null = null;
-const errors: string[] = [];
-
 const startedAt = performance.now();
 let bootMs: number | null = null;
-let gpuMaterialBakeMs = 0;
-let foliageAtlasMs = 0;
-let geometryBuildMs = 0;
-let impostorBakeMs = 0;
-let gpuBakedTextureCount = 0;
-let gpuBakedTextureBytes = 0;
-let totalTriangles = 0;
-let treeInstanceCount = 0;
-let rockInstanceCount = 0;
+let impostorUploadMs = 0;
+let groundCoverSetupMs = 0;
+let lastRescatterMs = 0;
 let bakedImpostorCount = 0;
+let terrainSplatApplied = false;
 let smoothedFps = 0;
 let lastFrameAt = 0;
-let weatherPlaying = query.get("pause") !== "1";
-let navMode: NavMode = "orbit";
-let activeViewpoint: ViewpointId = "hero-outpost";
-let activeWeather: FrontierWeatherId = "morningMist";
-let worldSeed = Number(query.get("seed") ?? "2026") || 2026;
-const texSize = query.get("tex") === "1024" ? 1024 : 512;
-
-let frameId = 0;
-const abort = new AbortController();
-const dynamicNodes: Mesh[] = [];
-const dynamicInstanceSets: InstanceSet[] = [];
 let statusPre: HTMLPreElement | null = null;
 
-function fail(error: unknown): void {
-  const message =
-    error instanceof Error
-      ? error.stack || error.message
-      : typeof error === "object" && error !== null && "message" in error
-        ? String((error as { message: unknown }).message)
-        : String(error);
-  errors.push(message);
-  if (failure === null) {
-    failure = message;
-  }
-  console.error("[procedural-frontier]", message, error);
+function fail(err: unknown): void {
+  const msg = err instanceof Error ? err.message : String(err);
+  if (!errors.includes(msg)) errors.push(msg);
+  if (!failure) failure = msg;
+  console.error("[procedural-frontier]", err);
+  loader.fail(err);
   panel.invalidate();
 }
 
+async function fetchGzipArrayBuffer(url: string, signal: AbortSignal): Promise<ArrayBuffer> {
+  const res = await fetch(url, { signal });
+  if (!res.ok) throw new Error(`HTTP ${res.status} fetching ${url}`);
+  if (!res.body || typeof DecompressionStream === "undefined") {
+    return await res.arrayBuffer();
+  }
+  const stream = res.body.pipeThrough(new DecompressionStream("gzip"));
+  return await new Response(stream).arrayBuffer();
+}
+
 function updateViewportSize(): void {
-  const width = Math.max(1, window.innerWidth);
-  const height = Math.max(1, window.innerHeight);
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  canvas.width = Math.round(width * dpr);
-  canvas.height = Math.round(height * dpr);
-  camera.aspect = width / height;
-  camera.updateProjection();
-  renderer?.resize(canvas.width, canvas.height);
+  const w = Math.max(1, Math.round(window.innerWidth * dpr));
+  const h = Math.max(1, Math.round(window.innerHeight * dpr));
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w;
+    canvas.height = h;
+  }
+  camera.aspect = w / h;
+  camera.update();
+  renderer?.resize(w, h);
+}
+
+function applyLightScale(scale: number): void {
+  for (const item of mountedLights) {
+    item.light.intensity = item.baseIntensity * scale;
+  }
+}
+
+function resolveWeatherId(raw: string | null): FrontierWeatherId {
+  if (!raw) return "fairCumulus";
+  if (raw in FRONTIER_WEATHERS) return raw as FrontierWeatherId;
+  const alias: Record<string, FrontierWeatherId> = {
+    mist: "morningMist",
+    dawn: "morningMist",
+    sun: "fairCumulus",
+    day: "fairCumulus",
+    dusk: "goldenDusk",
+    rain: "lightRain",
+    night: "moonlitNight"
+  };
+  return alias[raw.toLowerCase()] ?? "morningMist";
+}
+
+function setWeather(id: FrontierWeatherId): void {
+  selectedWeather = id;
+  const meta = FRONTIER_WEATHERS[id];
+  const fogOverride = query.get("fog");
+  const cloudsOverride = query.get("clouds");
+  const fogEnabled = fogOverride === "1" ? true : fogOverride === "0" ? false : meta.fogEnabled;
+  const cloudsEnabled = cloudsOverride === "1" ? true : cloudsOverride === "0" ? false : meta.cloudsEnabled;
+
+  // Pacific Northwest Cascade latitude (~47°N), dramatic oblique side-key lighting across station & fir ridges
+  scene.weather.setAstronomy({
+    latitudeDeg: 47,
+    dayOfYear: 268,
+    northAzimuthDeg: 28
+  });
+  scene.weather.clearSliderOverrides();
+  scene.weather.configure({
+    cloudsEnabled,
+    cloudQuality: "balanced",
+    fogEnabled,
+    froxelEnabled: fogEnabled,
+    fogQuality: "balanced",
+    lightShaftsEnabled: fogEnabled && meta.lightShaftsEnabled,
+    precipitationEnabled: id === "lightRain" || id === "storm",
+    precipitationQuality: "balanced",
+    surfaceWeatherEnabled: true,
+    lightningEnabled: id === "storm",
+    exposureHoldEnabled: true,
+    syncFoliageWind: true,
+    timeSpeed: 0,
+    ...(meta.cloudCoverage !== undefined ? { cloudCoverage: meta.cloudCoverage } : {})
+  });
+  scene.weather.resetLightning();
+  scene.weather.setPreset(id as WeatherPresetId, { syncTimeOfDay: true, syncSurface: true });
+  scene.weather.setTimeOfDay(meta.timeOfDay);
+  if (meta.wetnessOverride !== undefined || meta.puddleOverride !== undefined) {
+    scene.weather.setInertiaState({
+      wetness: meta.wetnessOverride,
+      puddleLevel: meta.puddleOverride,
+      snowAccumulation: 0
+    });
+  }
+  applyLightScale(meta.lightScale);
+  renderer?.resetExposure();
+  renderer?.invalidateTemporalHistory();
+  panel.invalidate();
 }
 
 function setCameraPose(
@@ -278,10 +485,7 @@ function setCameraPose(
   target: readonly [number, number, number],
   fov?: number
 ): void {
-  if (fov !== undefined) {
-    camera.fovDegrees = fov;
-    camera.updateProjection();
-  }
+  if (fov !== undefined) camera.fovDegrees = fov;
   camera.position.set(eye[0], eye[1], eye[2]);
   orbit.target.set(target[0], target[1], target[2]);
   camera.lookAt(orbit.target);
@@ -294,84 +498,42 @@ function setCameraPose(
 }
 
 function setViewpoint(id: ViewpointId): void {
-  const spec = VIEWPOINTS.find((v) => v.id === id) ?? VIEWPOINTS[0]!;
-  activeViewpoint = spec.id;
+  const spec = viewpoints.find((v) => v.id === id) ?? viewpoints[0];
+  if (!spec) return;
+  selectedViewpoint = spec.id;
   setCameraPose(spec.eye, spec.target, spec.fov);
 }
 
-function setWeather(id: FrontierWeatherId): void {
-  activeWeather = id;
-  const meta = FRONTIER_WEATHERS[id];
-  scene.weather.setAstronomy({
-    latitudeDeg: 42,
-    dayOfYear: 172,
-    northAzimuthDeg: 18,
-    override: null
-  });
-  scene.weather.clearSliderOverrides();
-  scene.weather.configure({
-    cloudsEnabled: query.get("clouds") !== "0",
-    cloudQuality: "balanced",
-    fogEnabled: id !== "fairCumulus" || query.get("fog") === "1",
-    froxelEnabled: id !== "fairCumulus" || query.get("fog") === "1",
-    fogQuality: "balanced",
-    lightShaftsEnabled: meta.lightShaftsEnabled,
-    precipitationEnabled: id === "lightRain" || id === "storm" || id === "snowfall",
-    precipitationQuality: "balanced",
-    surfaceWeatherEnabled: true,
-    lightningEnabled: id === "storm",
-    exposureHoldEnabled: true,
-    syncFoliageWind: true,
-    timeSpeed: 0
-  });
-  scene.weather.resetLightning();
-  scene.weather.setPreset(id as WeatherPresetId, {
-    syncTimeOfDay: false,
-    syncSurface: true
-  });
-  scene.weather.setTimeOfDay(meta.timeOfDay);
-  if (meta.wetnessOverride !== undefined || meta.puddleOverride !== undefined) {
-    scene.weather.setInertiaState({
-      wetness: meta.wetnessOverride,
-      puddleLevel: meta.puddleOverride
-    });
-  }
-  if (outpostStats) {
-    const baseIntensities = [165, 42, 65, 36];
-    outpostStats.nightLights.forEach((light, i) => {
-      light.intensity = (baseIntensities[i] ?? 30) * meta.lightScale;
-      light.notifyChanged();
-    });
-  }
-  renderer?.resetExposure();
-  renderer?.invalidateTemporalHistory();
-  panel.invalidate();
-}
-
 /**
- * Wires a 4-layer energy-neutral height-blended detail splat shader directly in EEngine's
- * Native AppearanceGraph using our GPU-Compute-baked procedural terrain textures.
+ * Compiles 4K/2K SVT macro terrain + 3x 2K BC7/BC5 scanned Poly Haven Detail PBR layers
+ * (`aerial_grass_rock`, `forest_ground_04`, `bicolour_gravel`) via Native `AppearanceGraph`
+ * with height-modulated splat blending, energy-neutral high-pass albedo, UDN detail normals,
+ * and crevice micro-AO.
  */
-function buildProceduralTerrainMaterial(
-  macroAlbedo: StandardMaterial["texture_albedo"],
-  splatTexture: StandardMaterial["texture_orm"],
-  meadowSet: BakedProceduralTextureSet,
-  forestSet: BakedProceduralTextureSet,
-  rockSet: BakedProceduralTextureSet,
-  trailSet: BakedProceduralTextureSet
-): StandardMaterial {
-  const mat = new StandardMaterial();
-  mat.name = "procedural-frontier-terrain";
-  mat.weather_response = true;
-  if (!macroAlbedo || !splatTexture) {
-    return mat;
+function applyTerrainDetailSplatGraph(
+  terrainMat: StandardMaterial,
+  detailMeadow: StandardMaterial,
+  detailForest: StandardMaterial,
+  detailTrail: StandardMaterial,
+  means?: FrontierOfflineMeta["terrainDetailMeans"]
+): boolean {
+  const macroAlbTex = terrainMat.texture_albedo;
+  const splatTex = terrainMat.texture_orm;
+  const mAlb = detailMeadow.texture_albedo;
+  const mNorm = detailMeadow.texture_normal;
+  const fAlb = detailForest.texture_albedo;
+  const fNorm = detailForest.texture_normal;
+  const tAlb = detailTrail.texture_albedo;
+  const tNorm = detailTrail.texture_normal;
+  if (!macroAlbTex || !splatTex || !mAlb || !mNorm || !fAlb || !fNorm || !tAlb || !tNorm) {
+    return false;
   }
 
   const g = new AppearanceGraphBuilder();
   const uv0 = g.input("uv0", 2, "surface", undefined, "uv0");
   const zero = g.constant(0);
   const one = g.constant(1);
-  const ch = (ref: AppearanceRef, i: number) => g.swizzle(ref, [i]);
+  const ch = (ref: AppearanceRef, idx: number) => g.swizzle(ref, [idx]);
   const rgb = (ref: AppearanceRef) => g.swizzle(ref, [0, 1, 2]);
   const xy = (ref: AppearanceRef) => g.swizzle(ref, [0, 1]);
   const add = (a: AppearanceRef, b: AppearanceRef) => g.operation("add", a, b);
@@ -379,69 +541,75 @@ function buildProceduralTerrainMaterial(
   const mul = (a: AppearanceRef, b: AppearanceRef) => g.operation("multiply", a, b);
   const clamp01 = (a: AppearanceRef) => g.operation("clamp", a, zero, one);
 
-  const macroAlb = rgb(g.texture(snapshotAppearanceTexture(macroAlbedo, "srgb-rgb", [0, 0], [1, 1]), uv0));
-  const splat = g.texture(snapshotAppearanceTexture(splatTexture, "linear-rgb", [0, 0], [1, 1]), uv0);
+  const macroAlb = rgb(g.texture(snapshotAppearanceTexture(macroAlbTex, "srgb-rgb", [0, 0], [1, 1]), uv0));
+  const splat = g.texture(snapshotAppearanceTexture(splatTex, "linear-rgb", [0, 0], [1, 1]), uv0);
 
-  const dMeadow = rgb(g.texture(snapshotAppearanceTexture(meadowSet.albedo, "srgb-rgb", [0, 0], [44, 44]), uv0));
-  const dForest = rgb(g.texture(snapshotAppearanceTexture(forestSet.albedo, "srgb-rgb", [0, 0], [40, 40]), uv0));
-  const dRock = rgb(g.texture(snapshotAppearanceTexture(rockSet.albedo, "srgb-rgb", [0, 0], [34, 34]), uv0));
-  const dTrail = rgb(g.texture(snapshotAppearanceTexture(trailSet.albedo, "srgb-rgb", [0, 0], [52, 52]), uv0));
+  const dMAlb = rgb(g.texture(snapshotAppearanceTexture(mAlb, "srgb-rgb", [0, 0], [58, 58]), uv0));
+  const dFAlb = rgb(g.texture(snapshotAppearanceTexture(fAlb, "srgb-rgb", [0, 0], [52, 52]), uv0));
+  const dTAlb = rgb(g.texture(snapshotAppearanceTexture(tAlb, "srgb-rgb", [0, 0], [64, 64]), uv0));
 
-  const nMeadow = rgb(
-    g.texture(snapshotAppearanceTexture(meadowSet.normal, "linear-rgb", [0, 0], [44, 44], 0, undefined, [0.5, 0.5, 1, 1]), uv0)
+  const dMNorm = rgb(
+    g.texture(snapshotAppearanceTexture(mNorm, "linear-rgb", [0, 0], [58, 58], 0, undefined, [0.5, 0.5, 1, 1]), uv0)
   );
-  const nForest = rgb(
-    g.texture(snapshotAppearanceTexture(forestSet.normal, "linear-rgb", [0, 0], [40, 40], 0, undefined, [0.5, 0.5, 1, 1]), uv0)
+  const dFNorm = rgb(
+    g.texture(snapshotAppearanceTexture(fNorm, "linear-rgb", [0, 0], [52, 52], 0, undefined, [0.5, 0.5, 1, 1]), uv0)
   );
-  const nRock = rgb(
-    g.texture(snapshotAppearanceTexture(rockSet.normal, "linear-rgb", [0, 0], [34, 34], 0, undefined, [0.5, 0.5, 1, 1]), uv0)
-  );
-  const nTrail = rgb(
-    g.texture(snapshotAppearanceTexture(trailSet.normal, "linear-rgb", [0, 0], [52, 52], 0, undefined, [0.5, 0.5, 1, 1]), uv0)
+  const dTNorm = rgb(
+    g.texture(snapshotAppearanceTexture(tNorm, "linear-rgb", [0, 0], [64, 64], 0, undefined, [0.5, 0.5, 1, 1]), uv0)
   );
 
-  const invMean = (mean: readonly [number, number, number]) =>
-    g.constant([1 / Math.max(0.02, mean[0]), 1 / Math.max(0.02, mean[1]), 1 / Math.max(0.02, mean[2])]);
+  const invVec = (m: readonly [number, number, number] | undefined) => {
+    const [r, gr, b] = m ?? [0.16, 0.14, 0.10];
+    return g.constant([1 / Math.max(0.02, r), 1 / Math.max(0.02, gr), 1 / Math.max(0.02, b)]);
+  };
+  const ratioMin = g.constant([0.46, 0.46, 0.46]);
+  const ratioMax = g.constant([1.58, 1.58, 1.58]);
+  const ratioM = g.operation("clamp", mul(dMAlb, invVec(means?.meadow)), ratioMin, ratioMax);
+  const ratioF = g.operation("clamp", mul(dFAlb, invVec(means?.forest)), ratioMin, ratioMax);
+  const ratioT = g.operation("clamp", mul(dTAlb, invVec(means?.trail)), ratioMin, ratioMax);
 
-  const lo = g.constant([0.48, 0.48, 0.48]);
-  const hi = g.constant([1.56, 1.56, 1.56]);
-  const rM = g.operation("clamp", mul(dMeadow, invMean(meadowSet.linearAlbedoMean)), lo, hi);
-  const rF = g.operation("clamp", mul(dForest, invMean(forestSet.linearAlbedoMean)), lo, hi);
-  const rR = g.operation("clamp", mul(dRock, invMean(rockSet.linearAlbedoMean)), lo, hi);
-  const rT = g.operation("clamp", mul(dTrail, invMean(trailSet.linearAlbedoMean)), lo, hi);
+  const heightFromG = (r: AppearanceRef) => clamp01(mul(sub(ch(r, 1), g.constant(0.46)), g.constant(1 / 1.12)));
+  const hM = heightFromG(ratioM);
+  const hF = heightFromG(ratioF);
+  const hT = heightFromG(ratioT);
 
   const wT = clamp01(ch(splat, 0));
   const wF = clamp01(ch(splat, 1));
-  const wR = clamp01(ch(splat, 2));
-  const wM = clamp01(sub(sub(sub(one, wT), wF), wR));
+  const wM = clamp01(sub(sub(one, wT), wF));
 
-  const blend3 = (a: AppearanceRef, b: AppearanceRef, c: AppearanceRef, d: AppearanceRef) =>
-    add(
-      add(mul(a, g.combine(wM, wM, wM)), mul(b, g.combine(wF, wF, wF))),
-      add(mul(c, g.combine(wR, wR, wR)), mul(d, g.combine(wT, wT, wT)))
-    );
-  const blend2 = (a: AppearanceRef, b: AppearanceRef, c: AppearanceRef, d: AppearanceRef) =>
-    add(
-      add(mul(a, g.combine(wM, wM)), mul(b, g.combine(wF, wF))),
-      add(mul(c, g.combine(wR, wR)), mul(d, g.combine(wT, wT)))
-    );
+  const boost = (w: AppearanceRef, h: AppearanceRef) => mul(w, add(g.constant(0.38), mul(h, g.constant(1.24))));
+  const bM = boost(wM, hM);
+  const bF = boost(wF, hF);
+  const bT = boost(wT, hT);
+  const invSum = g.operation("divide", one, g.operation("max", add(add(bM, bF), bT), g.constant(1e-4)));
+  const hwM = mul(bM, invSum);
+  const hwF = mul(bF, invSum);
+  const hwT = mul(bT, invSum);
 
-  const detailRatio = blend3(rM, rF, rR, rT);
-  const detailMod = g.operation("mix", g.constant([1, 1, 1]), detailRatio, g.constant([0.86, 0.86, 0.86]));
+  const splat3 = (vM: AppearanceRef, vF: AppearanceRef, vT: AppearanceRef) =>
+    add(add(mul(vM, g.combine(hwM, hwM, hwM)), mul(vF, g.combine(hwF, hwF, hwF))), mul(vT, g.combine(hwT, hwT, hwT)));
+  const splat2 = (vM: AppearanceRef, vF: AppearanceRef, vT: AppearanceRef) =>
+    add(add(mul(vM, g.combine(hwM, hwM)), mul(vF, g.combine(hwF, hwF))), mul(vT, g.combine(hwT, hwT)));
+
+  const detailRatio = splat3(ratioM, ratioF, ratioT);
+  const detailMod = g.operation("mix", g.constant([1, 1, 1]), detailRatio, g.constant([0.85, 0.85, 0.85]));
   g.output("baseColor", mul(macroAlb, detailMod));
   g.output("alpha", one);
 
-  const decodeXY = (n: AppearanceRef, str: number) =>
-    sub(mul(xy(n), g.constant([2 * str, 2 * str])), g.constant([str, str]));
-  const detXY = blend2(decodeXY(nMeadow, 1.0), decodeXY(nForest, 1.15), decodeXY(nRock, 1.35), decodeXY(nTrail, 1.2));
+  const decodeXY = (n: AppearanceRef, strength: number) =>
+    sub(mul(xy(n), g.constant([2 * strength, 2 * strength])), g.constant([strength, strength]));
+  const detXY = splat2(decodeXY(dMNorm, 1.05), decodeXY(dFNorm, 1.18), decodeXY(dTNorm, 1.35));
   g.output("normalTS", g.combine(detXY, one));
 
-  const rough = add(
-    add(mul(wM, g.constant(0.88)), mul(wF, g.constant(0.84))),
-    add(mul(wR, g.constant(0.76)), mul(wT, g.constant(0.92)))
+  const hBlend = add(add(mul(hM, hwM), mul(hF, hwF)), mul(hT, hwT));
+  const macroRough = add(
+    add(mul(wM, g.constant(0.88)), mul(wF, g.constant(0.85))),
+    mul(wT, g.constant(0.92))
   );
-  g.output("roughness", g.operation("clamp", rough, g.constant(0.62), g.constant(0.98)));
-  g.output("occlusion", g.constant(0.90));
+  const roughDelta = mul(sub(g.constant(0.50), hBlend), g.constant(0.14));
+  g.output("roughness", g.operation("clamp", add(macroRough, roughDelta), g.constant(0.68), g.constant(0.98)));
+  g.output("occlusion", g.operation("clamp", add(g.constant(0.72), mul(hBlend, g.constant(0.32))), g.constant(0.66), one));
+
   g.output("metallic", zero);
   g.output("emissive", g.constant([0, 0, 0]));
   g.output("translucencyColor", g.constant([0, 0, 0]));
@@ -455,76 +623,401 @@ function buildProceduralTerrainMaterial(
   g.output("coatRoughness", one);
   g.output("coatNormalTS", g.constant([0, 0, 1]));
 
-  mat.appearance_definition = new AppearanceMaterialDefinition(g.build());
-  return mat;
+  terrainMat.texture_normal = undefined;
+  terrainMat.appearance_definition = new AppearanceMaterialDefinition(g.build());
+  return true;
 }
 
-const PROCEDURAL_RECIPES: readonly ProceduralMaterialRecipe[] = [
-  { id: "asphalt", kind: "asphalt_apron", size: texSize, tileMeters: [3.0, 3.0], bumpMeters: 0.012, seed: 101, wear: 0.55, tint: [0.068, 0.072, 0.078] },
-  { id: "concrete", kind: "weathered_concrete", size: texSize, tileMeters: [3.2, 3.2], bumpMeters: 0.016, seed: 102, wear: 0.52, tint: [0.27, 0.275, 0.268] },
-  { id: "alloy", kind: "anodized_alloy", size: texSize, tileMeters: [1.8, 1.8], bumpMeters: 0.008, seed: 103, wear: 0.36, tint: [0.52, 0.54, 0.57] },
-  { id: "painted_steel", kind: "painted_steel", size: texSize, tileMeters: [2.2, 2.2], bumpMeters: 0.012, seed: 105, wear: 0.48, tint: [0.68, 0.68, 0.68], aux: 2.0 },
-  { id: "corrugated", kind: "corrugated_steel", size: texSize, tileMeters: [2.4, 2.4], bumpMeters: 0.032, seed: 109, wear: 0.54, tint: [0.68, 0.68, 0.68], aux: 8.0 },
-  { id: "basalt", kind: "alpine_basalt", size: texSize, tileMeters: [2.8, 2.8], bumpMeters: 0.038, seed: 201, wear: 0.55, tint: [0.145, 0.152, 0.162], aux: 0.65 },
-  { id: "bark", kind: "conifer_bark", size: texSize, tileMeters: [1.6, 2.6], bumpMeters: 0.028, seed: 202, wear: 0.42, tint: [0.14, 0.095, 0.068] },
-  { id: "forest_floor", kind: "forest_floor", size: texSize, tileMeters: [2.4, 2.4], bumpMeters: 0.022, seed: 203, wear: 0.55, tint: [0.095, 0.078, 0.052] },
-  { id: "meadow_turf", kind: "meadow_turf", size: texSize, tileMeters: [2.4, 2.4], bumpMeters: 0.018, seed: 204, wear: 0.45, tint: [0.115, 0.155, 0.055] },
-  { id: "gravel_trail", kind: "gravel_trail", size: texSize, tileMeters: [2.2, 2.2], bumpMeters: 0.024, seed: 205, wear: 0.50, tint: [0.165, 0.145, 0.118] }
-];
+function rebuildLiveGroundCoverSurface(resolution = 256): number {
+  if (!liveBiomeSource) return 0;
+  const t0 = performance.now();
+  const s = liveBiomeSource;
+  const densityRgba = computeFrontierGroundCoverDensityRgba({
+    width: resolution,
+    height: resolution,
+    originX: s.originX,
+    originZ: s.originZ,
+    sizeX: s.sizeX,
+    sizeZ: s.sizeZ,
+    gridRes: s.gridRes,
+    regions: s.regions,
+    roadMask: s.roadMask,
+    creekMask: s.creekMask,
+    padMask: s.padMask,
+    grassSeed: liveGrassSeed,
+    meadowDensity: liveMeadowDensity,
+    fernDensity: liveFernDensity,
+    mossDensity: liveMossDensity,
+    litterDensity: 1.0
+  });
 
-function makeEmissiveMaterial(name: string, color: readonly [number, number, number], gain: number): StandardMaterial {
-  const mat = new StandardMaterial();
-  mat.name = name;
-  mat.diffuse_color.set(color[0], color[1], color[2], 1.0);
-  mat.emissive_factor.set(color[0] * gain, color[1] * gain, color[2] * gain, 1.0);
-  mat.roughness_factor = 0.25;
-  mat.metallic_factor = 0.0;
-  mat.weather_response = false;
-  return mat;
+  scene.groundCoverSurface = GroundCoverSurface.fromHeightfield({
+    originX: s.originX,
+    originZ: s.originZ,
+    sizeX: s.sizeX,
+    sizeZ: s.sizeZ,
+    width: s.gridRes,
+    height: s.gridRes,
+    worldHeights: s.worldHeights,
+    densityMap: { width: resolution, height: resolution, data: densityRgba },
+    albedoMap: { width: s.albedoWidth, height: s.albedoHeight, data: s.terrainAlbedo },
+    flatGroundColor: [0.08, 0.11, 0.05]
+  });
+  lastRescatterMs = performance.now() - t0;
+  panel.invalidate();
+  return lastRescatterMs;
 }
 
-function clearDynamicBiome(): void {
-  for (const node of dynamicNodes) {
-    scene.remove(node);
+function mountPrebakedGroundCover(gcMeta: BakedGroundCoverMeta, gcBuf: ArrayBuffer): void {
+  const t = gcMeta.terrain;
+  const worldHeights = new Float32Array(gcBuf, t.heightOffset, t.heightBytes / 4);
+  const densityData = new Uint8Array(gcBuf, t.densityOffset, t.densityBytes);
+  const albedoData = new Uint8Array(gcBuf, t.albedoOffset, t.albedoBytes);
+
+  liveBiomeSource = {
+    originX: t.originX,
+    originZ: t.originZ,
+    sizeX: t.sizeX,
+    sizeZ: t.sizeZ,
+    gridRes: t.gridRes,
+    worldHeights,
+    terrainAlbedo: albedoData,
+    albedoWidth: t.albedoWidth,
+    albedoHeight: t.albedoHeight,
+    regions: new Uint8Array(gcBuf, t.liveRegionsOffset, t.liveRegionsBytes),
+    roadMask: new Uint8Array(gcBuf, t.liveRoadOffset, t.liveRoadBytes),
+    creekMask: new Uint8Array(gcBuf, t.liveCreekOffset, t.liveCreekBytes),
+    padMask: new Uint8Array(gcBuf, t.livePadOffset, t.livePadBytes)
+  };
+
+  scene.groundCoverSurface = GroundCoverSurface.fromHeightfield({
+    originX: t.originX,
+    originZ: t.originZ,
+    sizeX: t.sizeX,
+    sizeZ: t.sizeZ,
+    width: t.gridRes,
+    height: t.gridRes,
+    worldHeights,
+    densityMap: { width: t.densityWidth, height: t.densityHeight, data: densityData },
+    albedoMap: { width: t.albedoWidth, height: t.albedoHeight, data: albedoData },
+    flatGroundColor: [0.08, 0.11, 0.05]
+  });
+
+  const registerLayer = (group: GroundCoverGroupKey, layer: GroundCoverLayer) => {
+    scene.addGroundCoverLayer(layer);
+    gcGroups[group].push({
+      layer,
+      baseCellSize: layer.cellSize,
+      baseMaxDistance: layer.maxDistance,
+      baseFadeStart: layer.fadeStartDistance
+    });
+  };
+
+  // Channel R (0): Lush wild Pacific Northwest knee-high curved meadow grass blades
+  registerLayer(
+    "meadow",
+    new GroundCoverLayer({
+      name: "pnw_meadow_tall_grass",
+      densityChannel: 0,
+      cellSize: 0.12,
+      bladesPerCell: 4,
+      maxDistance: 42,
+      fadeStartDistance: 28,
+      lodDistance: 16,
+      bladeWidth: 0.024,
+      bladeHeight: 0.46,
+      heightRandomness: 0.48,
+      leanMin: 0.16,
+      leanMax: 0.50,
+      curveFactor: 0.68,
+      clumpScale: 2.2,
+      clumpStrength: 0.65,
+      distanceWidening: 1.85,
+      minSlopeCos: 0.42,
+      minDensity: 0.06,
+      seed: 109,
+      baseColor: [0.016, 0.032, 0.008],
+      tipColor: [0.088, 0.128, 0.026],
+      clumpColor: [0.185, 0.152, 0.052],
+      subsurfaceColor: [0.32, 0.54, 0.08],
+      subsurfaceWeight: 0.42,
+      subsurfacePower: 7.5,
+      subsurfaceThickness: 0.30,
+      roughness: 0.48,
+      windStrength: 0.10,
+      windFlutter: 0.20,
+      rootAo: 0.22,
+      rootColorBlend: 0.34,
+      rootNormalBlend: 0.52
+    })
+  );
+
+  // Shorter feathery grass hugging the gravel road & concrete retaining wall verges
+  registerLayer(
+    "meadow",
+    new GroundCoverLayer({
+      name: "pnw_verge_grass",
+      densityChannel: 0,
+      cellSize: 0.16,
+      bladesPerCell: 2,
+      maxDistance: 30,
+      fadeStartDistance: 20,
+      lodDistance: 12,
+      bladeWidth: 0.022,
+      bladeHeight: 0.23,
+      heightRandomness: 0.44,
+      leanMin: 0.12,
+      leanMax: 0.42,
+      curveFactor: 0.58,
+      clumpScale: 1.6,
+      clumpStrength: 0.52,
+      distanceWidening: 1.70,
+      minSlopeCos: 0.30,
+      minDensity: 0.03,
+      seed: 211,
+      baseColor: [0.022, 0.042, 0.010],
+      tipColor: [0.102, 0.142, 0.032],
+      clumpColor: [0.195, 0.160, 0.058],
+      subsurfaceColor: [0.34, 0.56, 0.09],
+      subsurfaceWeight: 0.38,
+      subsurfacePower: 8.0,
+      subsurfaceThickness: 0.32,
+      roughness: 0.52,
+      windStrength: 0.08,
+      windFlutter: 0.16,
+      rootAo: 0.26,
+      rootColorBlend: 0.42,
+      rootNormalBlend: 0.56
+    })
+  );
+
+  // Channels R / G / B / A: 8 Real Poly Haven Photogrammetry 3D PBR Understory Meshes!
+  const meshByKey = new Map(gcMeta.meshes.map((m) => [m.key, m]));
+  const addMeshSpec = (
+    key: string,
+    group: GroundCoverGroupKey,
+    spec: {
+      readonly densityChannel: 0 | 1 | 2 | 3;
+      readonly cellSize: number;
+      readonly maxDistance: number;
+      readonly fadeStartDistance: number;
+      readonly scale: number;
+      readonly heightRandomness: number;
+      readonly slopeAlign: number;
+      readonly minDensity: number;
+      readonly seed: number;
+      readonly roughness: number;
+      readonly sssWeight: number;
+      readonly sssColor: readonly [number, number, number];
+      readonly windStrength: number;
+      readonly windFlutter: number;
+      readonly rootAo: number;
+      readonly rootColorBlend: number;
+      readonly rootNormalBlend: number;
+      readonly baseTint?: readonly [number, number, number];
+    }
+  ) => {
+    const gm = meshByKey.get(key);
+    if (!gm) return;
+    const positions = new Float32Array(gcBuf, gm.posOffset, gm.posBytes / 4);
+    const normals = new Float32Array(gcBuf, gm.normOffset, gm.normBytes / 4);
+    const uvs = new Float32Array(gcBuf, gm.uvOffset, gm.uvBytes / 4);
+    const indices = new Uint32Array(gcBuf, gm.idxOffset, gm.idxBytes / 4);
+    const albMips: CoverageMipLevel[] = gm.albedoMips.map((m) => ({
+      width: m.width,
+      height: m.height,
+      data: new Uint8Array(gcBuf, m.offset, m.bytes)
+    }));
+    const normMips: CoverageMipLevel[] | undefined = gm.normalMips
+      ? gm.normalMips.map((m) => ({
+          width: m.width,
+          height: m.height,
+          data: new Uint8Array(gcBuf, m.offset, m.bytes)
+        }))
+      : undefined;
+
+    const proto: GroundCoverMeshPrototype = {
+      name: gm.name,
+      positions,
+      normals,
+      uvs,
+      indices,
+      albedoMap: { width: gm.albedoWidth, height: gm.albedoHeight, data: albMips[0]!.data, mips: albMips },
+      normalMap: normMips
+        ? { width: normMips[0]!.width, height: normMips[0]!.height, data: normMips[0]!.data, mips: normMips }
+        : undefined,
+      alphaCutoff: gm.alphaCutoff,
+      baseScale: spec.scale,
+      slopeAlign: spec.slopeAlign
+    };
+
+    registerLayer(
+      group,
+      new GroundCoverLayer({
+        name: gm.key,
+        mesh: proto,
+        densityChannel: spec.densityChannel,
+        cellSize: spec.cellSize,
+        bladesPerCell: 1,
+        maxDistance: spec.maxDistance,
+        fadeStartDistance: spec.fadeStartDistance,
+        heightRandomness: spec.heightRandomness,
+        minSlopeCos: group === "moss" || group === "fern" ? 0.22 : 0.38,
+        minDensity: spec.minDensity,
+        seed: spec.seed,
+        baseColor: spec.baseTint ?? [1.0, 1.0, 1.0],
+        subsurfaceColor: spec.sssColor,
+        subsurfaceWeight: spec.sssWeight,
+        subsurfacePower: 7.5,
+        subsurfaceThickness: 0.34,
+        roughness: spec.roughness,
+        windStrength: spec.windStrength,
+        windFlutter: spec.windFlutter,
+        rootAo: spec.rootAo,
+        rootColorBlend: spec.rootColorBlend,
+        rootNormalBlend: spec.rootNormalBlend,
+        slopeAlign: spec.slopeAlign
+      })
+    );
+  };
+
+  // Channel G (1): Lush real scanned Pacific Northwest sword ferns (`fern_02_a/b/c`)
+  addMeshSpec("fern_b", "fern", {
+    densityChannel: 1, cellSize: 0.88, maxDistance: 42, fadeStartDistance: 30,
+    scale: 1.45, heightRandomness: 0.42, slopeAlign: 0.35, minDensity: 0.08, seed: 307,
+    roughness: 0.48, sssWeight: 0.54, sssColor: [0.36, 0.64, 0.11],
+    windStrength: 0.14, windFlutter: 0.20, rootAo: 0.26, rootColorBlend: 0.20, rootNormalBlend: 0.24,
+    baseTint: [0.84, 0.94, 0.72]
+  });
+  addMeshSpec("fern_c", "fern", {
+    densityChannel: 1, cellSize: 1.02, maxDistance: 38, fadeStartDistance: 26,
+    scale: 1.55, heightRandomness: 0.44, slopeAlign: 0.35, minDensity: 0.10, seed: 353,
+    roughness: 0.48, sssWeight: 0.54, sssColor: [0.36, 0.64, 0.11],
+    windStrength: 0.14, windFlutter: 0.18, rootAo: 0.26, rootColorBlend: 0.20, rootNormalBlend: 0.24,
+    baseTint: [0.80, 0.92, 0.68]
+  });
+  addMeshSpec("fern_a", "fern", {
+    densityChannel: 1, cellSize: 1.15, maxDistance: 34, fadeStartDistance: 24,
+    scale: 1.35, heightRandomness: 0.40, slopeAlign: 0.38, minDensity: 0.12, seed: 397,
+    roughness: 0.48, sssWeight: 0.52, sssColor: [0.38, 0.66, 0.12],
+    windStrength: 0.12, windFlutter: 0.18, rootAo: 0.28, rootColorBlend: 0.22, rootNormalBlend: 0.26,
+    baseTint: [0.82, 0.94, 0.70]
+  });
+
+  // Channel R (0): Real 3D meadow grass tufts (`grass_medium_01`) mixing into the procedural blade sea
+  addMeshSpec("grass_tuft_mid", "meadow", {
+    densityChannel: 0, cellSize: 0.64, maxDistance: 32, fadeStartDistance: 22,
+    scale: 1.85, heightRandomness: 0.44, slopeAlign: 0.42, minDensity: 0.12, seed: 443,
+    roughness: 0.48, sssWeight: 0.50, sssColor: [0.36, 0.62, 0.10],
+    windStrength: 0.14, windFlutter: 0.22, rootAo: 0.28, rootColorBlend: 0.26, rootNormalBlend: 0.30,
+    baseTint: [0.86, 0.95, 0.70]
+  });
+  addMeshSpec("grass_tuft_tall", "meadow", {
+    densityChannel: 0, cellSize: 0.78, maxDistance: 30, fadeStartDistance: 20,
+    scale: 1.65, heightRandomness: 0.45, slopeAlign: 0.38, minDensity: 0.14, seed: 491,
+    roughness: 0.48, sssWeight: 0.50, sssColor: [0.38, 0.64, 0.10],
+    windStrength: 0.16, windFlutter: 0.24, rootAo: 0.26, rootColorBlend: 0.26, rootNormalBlend: 0.28,
+    baseTint: [0.88, 0.96, 0.72]
+  });
+
+  // Channel B (2): Damp creek-bank & forest floor mossy carpets (`moss_01`)
+  addMeshSpec("moss_patch", "moss", {
+    densityChannel: 2, cellSize: 0.48, maxDistance: 30, fadeStartDistance: 22,
+    scale: 1.35, heightRandomness: 0.36, slopeAlign: 0.90, minDensity: 0.10, seed: 547,
+    roughness: 0.86, sssWeight: 0.26, sssColor: [0.24, 0.46, 0.09],
+    windStrength: 0.0, windFlutter: 0.0, rootAo: 0.38, rootColorBlend: 0.26, rootNormalBlend: 0.50,
+    baseTint: [0.68, 0.82, 0.48]
+  });
+
+  // Channel A (3): Fallen dry conifer branches & shed pine bark (`dry_branches_medium_01`, `bark_debris_01`)
+  addMeshSpec("dry_branch", "litter", {
+    densityChannel: 3, cellSize: 1.55, maxDistance: 34, fadeStartDistance: 24,
+    scale: 0.85, heightRandomness: 0.42, slopeAlign: 0.88, minDensity: 0.14, seed: 613,
+    roughness: 0.90, sssWeight: 0.0, sssColor: [0.20, 0.15, 0.10],
+    windStrength: 0.0, windFlutter: 0.0, rootAo: 0.46, rootColorBlend: 0.16, rootNormalBlend: 0.35
+  });
+  addMeshSpec("bark_debris", "litter", {
+    densityChannel: 3, cellSize: 0.95, maxDistance: 28, fadeStartDistance: 20,
+    scale: 1.05, heightRandomness: 0.38, slopeAlign: 0.92, minDensity: 0.12, seed: 677,
+    roughness: 0.90, sssWeight: 0.0, sssColor: [0.22, 0.16, 0.10],
+    windStrength: 0.0, windFlutter: 0.0, rootAo: 0.44, rootColorBlend: 0.20, rootNormalBlend: 0.42
+  });
+}
+
+function mountPhysicalLights(anchors: readonly LightAnchorSpec[]): void {
+  for (const a of anchors) {
+    if (a.type === "spot") {
+      const spot = new SpotLight();
+      spot.name = a.id;
+      spot.position.set(a.pos[0], a.pos[1], a.pos[2]);
+      if (a.target) {
+        spot.lookAt({ x: a.target[0], y: a.target[1], z: a.target[2] });
+      }
+      spot.color.set(a.color[0], a.color[1], a.color[2], 1.0);
+      spot.intensity = a.intensity;
+      spot.distance = a.range;
+      spot.angle = ((a.angleDeg ?? 55) * Math.PI) / 180;
+      spot.penumbra = 0.48;
+      spot.casts_shadow = Boolean(a.castShadow);
+      spot.updateMatrices();
+      scene.add(spot);
+      mountedLights.push({ light: spot, baseIntensity: a.intensity });
+    } else {
+      const pt = new PointLight();
+      pt.name = a.id;
+      const wallOffsetZ = a.id === "entry_wall_lamp" ? 0.55 : a.id === "garage_security_light" ? 0.35 : 0;
+      const gainTrim = a.id === "entry_wall_lamp" ? 0.42 : a.id === "garage_security_light" ? 0.58 : 1.0;
+      const finalBase = a.intensity * gainTrim;
+      pt.position.set(a.pos[0], a.pos[1], a.pos[2] + wallOffsetZ);
+      pt.color.set(a.color[0], a.color[1], a.color[2], 1.0);
+      pt.intensity = finalBase;
+      pt.distance = a.range;
+      pt.casts_shadow = Boolean(a.castShadow);
+      pt.updateMatrices();
+      scene.add(pt);
+      mountedLights.push({ light: pt, baseIntensity: finalBase });
+    }
   }
-  dynamicNodes.length = 0;
-  for (const inst of dynamicInstanceSets) {
-    scene.remove(inst);
-    inst.dispose();
-  }
-  dynamicInstanceSets.length = 0;
 }
 
 function report(): Record<string, unknown> {
   const wSnap = scene.weather.snapshot();
+  const st = frontierMeta?.stats;
   return {
-    schema: "procedural-frontier-v1",
-    mode: "zero-external-assets-webgpu-compute",
-    externalAssetBytes: 0,
-    seed: worldSeed,
-    textureResolution: texSize,
+    schema: "procedural-frontier-hybrid-v2",
+    mode: "scheme-a-plus-b-hybrid-cooked",
+    seed: frontierMeta?.seed ?? liveGrassSeed,
+    releaseId: frontierMeta?.releaseId ?? "",
     ready,
     closed,
     failure,
     errors: [...errors],
     elapsedMs: Number((performance.now() - startedAt).toFixed(1)),
     bootMs: bootMs !== null ? Number(bootMs.toFixed(1)) : null,
-    gpuMaterialBakeMs: Number(gpuMaterialBakeMs.toFixed(1)),
-    foliageAtlasMs: Number(foliageAtlasMs.toFixed(1)),
-    geometryBuildMs: Number(geometryBuildMs.toFixed(1)),
-    impostorBakeMs: Number(impostorBakeMs.toFixed(1)),
-    gpuBakedTextures: gpuBakedTextureCount,
-    gpuBakedTextureMiB: Number((gpuBakedTextureBytes / (1024 * 1024)).toFixed(2)),
+    impostorUploadMs: Number(impostorUploadMs.toFixed(1)),
+    groundCoverSetupMs: Number(groundCoverSetupMs.toFixed(1)),
+    lastRescatterMs: Number(lastRescatterMs.toFixed(1)),
     fps: Number(smoothedFps.toFixed(1)),
     frameCount: renderer?.frame_count ?? 0,
-    viewpoint: activeViewpoint,
+    viewpoint: selectedViewpoint,
     weather: wSnap.preset,
     timeOfDay: Number(wSnap.astronomy.timeOfDay.toFixed(2)),
-    treeInstances: treeInstanceCount,
-    rockInstances: rockInstanceCount,
-    outpostMeshes: outpostStats?.meshCount ?? 0,
+    models: st?.models ?? 0,
+    placements: st?.placements ?? 0,
+    trees: st?.trees ?? 0,
+    shrubs: st?.shrubs ?? 0,
+    boulders: st?.boulders ?? 0,
+    cliffs: st?.cliffs ?? 0,
     bakedImpostors: bakedImpostorCount,
-    totalUniqueTriangles: Math.round(totalTriangles)
+    groundCoverLayers: scene.groundCoverLayers.filter((l) => l.enabled).length,
+    rawSourceMiB: st?.rawSourceMiB ?? 0,
+    cookedReleaseMiB: st?.cookedReleaseMiB ?? 0,
+    compressionRatio: st?.compressionRatio ?? 1,
+    terrainSplatApplied,
+    localLights: mountedLights.length,
+    bootstrapShading: renderer?.device ? renderer.initializationEvidence(scene).bootstrapShading : true,
+    streaming: renderer?.device ? renderer.initializationEvidence(scene).streaming : null,
+    firstFullMaterialCompletedAtMs: renderer?.device ? renderer.initializationEvidence(scene).firstFullMaterialCompletedAtMs : null
   };
 }
 
@@ -539,69 +1032,127 @@ const performanceCapture = createPerformanceCapture({
   cloudsEnabled: () => scene.weather.snapshot().controls.cloudsEnabled
 });
 
-function setupPanel(rebuildForest: (newSeed: number) => void): void {
-  panel.metric("外部资产", () => "0 KB");
-  panel.metric("GPU烘焙", () => `${gpuMaterialBakeMs.toFixed(0)} ms`);
+function setupPanel(): void {
   panel.metric("FPS", () => (smoothedFps > 0 ? smoothedFps.toFixed(1) : "—"));
-  panel.metric("生态实例", () => `${treeInstanceCount} 树 / ${rockInstanceCount} 岩`);
+  panel.metric("资产压缩", () =>
+    frontierMeta ? `${frontierMeta.stats.cookedReleaseMiB} MiB (${frontierMeta.stats.compressionRatio}×)` : "—"
+  );
+  panel.metric("实例数量", () => (frontierMeta ? String(frontierMeta.stats.placements) : "—"));
+  panel.metric("整树Impostor", () => `${bakedImpostorCount} 树种`);
 
   panel.headerAction("截图 PNG", () => {
     canvas.toBlob((blob) => {
       if (!blob) return;
       const a = document.createElement("a");
       a.href = URL.createObjectURL(blob);
-      a.download = `procedural-frontier-${activeViewpoint}-${activeWeather}.png`;
+      a.download = `procedural-frontier-${selectedViewpoint}-${selectedWeather}.png`;
       a.click();
-      setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+      setTimeout(() => URL.revokeObjectURL(a.href), 1500);
     });
   });
 
-  const sceneFolder = panel.group("场景", "场景与机位", true);
-  const viewpointOptions: Record<string, string> = {};
-  for (const v of VIEWPOINTS) {
-    viewpointOptions[v.label] = v.id;
-  }
-  const weatherOptions: Record<string, string> = {};
-  for (const w of Object.values(FRONTIER_WEATHERS)) {
-    weatherOptions[w.label] = w.id;
-  }
-  panel.bind(sceneFolder, {
-    label: "电影机位",
-    read: () => activeViewpoint,
+  const camFolder = panel.group("场景", "电影机位与气象", true);
+  const vpOpts: Record<string, string> = {};
+  for (const v of viewpoints) vpOpts[v.label] = v.id;
+  panel.bind(camFolder, {
+    label: "预设机位",
+    read: () => selectedViewpoint,
     write: (v) => setViewpoint(v as ViewpointId),
-    options: { options: viewpointOptions }
+    options: { options: vpOpts }
   });
-  panel.bind(sceneFolder, {
-    label: "气象光照",
-    read: () => activeWeather,
+
+  const wOpts: Record<string, string> = {};
+  for (const w of Object.values(FRONTIER_WEATHERS)) wOpts[w.label] = w.id;
+  panel.bind(camFolder, {
+    label: "林地气象",
+    read: () => selectedWeather,
     write: (v) => setWeather(v as FrontierWeatherId),
-    options: { options: weatherOptions }
+    options: { options: wOpts }
   });
-  panel.bind(sceneFolder, {
+
+  panel.bind(camFolder, {
     label: "漫游方式",
     read: () => navMode,
     write: (v) => {
       navMode = v as NavMode;
       orbit.enabled = navMode === "orbit";
       walk.enabled = navMode === "walk";
-      if (walk.enabled) {
-        walk.lookAt(orbit.target);
-      }
+      if (walk.enabled) walk.lookAt(orbit.target);
       panel.invalidate();
     },
     options: { options: { "环绕观察 (Orbit)": "orbit", "自由穿行 (WASD)": "walk" } }
   });
-  panel.bind(sceneFolder, {
-    label: "风场与动态天气",
+
+  panel.bind(camFolder, {
+    label: "天气风场播放",
     read: () => weatherPlaying,
-    write: (v) => {
-      weatherPlaying = Boolean(v);
-      panel.invalidate();
-    }
+    write: (v) => { weatherPlaying = Boolean(v); }
   });
-  panel.action(sceneFolder, "随机新种子重建森林与岩石", () => {
-    const nextSeed = ((worldSeed * 1664525 + 1013904223) >>> 0) % 99999;
-    rebuildForest(nextSeed);
+
+  panel.bind(camFolder, {
+    label: "全局风速 (m/s)",
+    read: () => scene.weather.snapshot().controls.windSpeed ?? WEATHER_PRESETS[scene.weather.preset].wind.speedMetersPerSecond,
+    write: (v) => { scene.weather.configure({ windSpeed: v }); },
+    options: { min: 0, max: 20, step: 0.5 }
+  });
+
+  const ecoFolder = panel.group("场景", "通道 B 实时程序化地被", true);
+  panel.bind(ecoFolder, {
+    label: "草甸密度",
+    read: () => liveMeadowDensity,
+    write: (v) => { liveMeadowDensity = v; rebuildLiveGroundCoverSurface(256); },
+    options: { min: 0, max: 1.5, step: 0.05 }
+  });
+  panel.bind(ecoFolder, {
+    label: "林缘蕨类密度",
+    read: () => liveFernDensity,
+    write: (v) => { liveFernDensity = v; rebuildLiveGroundCoverSurface(256); },
+    options: { min: 0, max: 1.5, step: 0.05 }
+  });
+  panel.bind(ecoFolder, {
+    label: "苔藓密度",
+    read: () => liveMossDensity,
+    write: (v) => { liveMossDensity = v; rebuildLiveGroundCoverSurface(256); },
+    options: { min: 0, max: 1.5, step: 0.05 }
+  });
+  panel.bind(ecoFolder, {
+    label: "针叶次表面透射",
+    read: () => needleTranslucencyWeight,
+    write: (v) => {
+      needleTranslucencyWeight = v;
+      for (const m of foliageMaterials) m.translucency_weight = v;
+    },
+    options: { min: 0, max: 1, step: 0.05 }
+  });
+  panel.bind(ecoFolder, {
+    label: "地被视距倍率",
+    read: () => gcDistanceScale,
+    write: (v) => {
+      gcDistanceScale = v;
+      for (const entries of Object.values(gcGroups)) {
+        for (const e of entries) {
+          e.layer.maxDistance = Math.max(10, e.baseMaxDistance * v);
+          e.layer.fadeStartDistance = Math.max(6, e.baseFadeStart * v);
+        }
+      }
+    },
+    options: { min: 0.5, max: 1.5, step: 0.05 }
+  });
+  panel.bind(ecoFolder, {
+    label: "地被密度倍率",
+    read: () => gcDensityScale,
+    write: (v) => {
+      gcDensityScale = v;
+      const invSqrt = 1 / Math.sqrt(Math.max(0.25, v));
+      for (const entries of Object.values(gcGroups)) {
+        for (const e of entries) e.layer.cellSize = Math.max(0.11, e.baseCellSize * invSqrt);
+      }
+    },
+    options: { min: 0.5, max: 1.5, step: 0.05 }
+  });
+  panel.action(ecoFolder, "随机新种子重算地被分布", () => {
+    liveGrassSeed = 1 + Math.floor(Math.random() * 9998);
+    rebuildLiveGroundCoverSurface(256);
   });
 
   mountPostProcessControls({
@@ -610,108 +1161,72 @@ function setupPanel(rebuildForest: (newSeed: number) => void): void {
     renderer: () => renderer
   });
 
-  const diagFolder = panel.group("诊断", "零资产管线遥测", false);
+  const diagFolder = panel.group("诊断", "方案 A+B 管线指标", false);
   statusPre = document.createElement("pre");
   statusPre.className = "pf-status-pre";
-  statusPre.textContent = "等待 WebGPU Compute 烘焙…";
+  statusPre.textContent = "等待资产加载…";
   panel.content(diagFolder, statusPre);
-  panel.onRefresh(
-    () => {
-      if (statusPre) {
-        statusPre.textContent = JSON.stringify(report(), null, 2);
-      }
-    },
-    { folder: diagFolder, intervalMs: 1000 }
-  );
-
-  panel.open(panel.directory("场景"));
-  if (query.get("panel") === "0") {
-    panel.setCollapsed(true);
-  }
+  panel.onRefresh(() => {
+    if (statusPre) statusPre.textContent = JSON.stringify(report(), null, 2);
+  });
 }
 
-async function close(): Promise<void> {
-  if (closed) return;
-  closed = true;
-  abort.abort();
-  cancelAnimationFrame(frameId);
-  pacing?.setVisible(false);
-  orbit.dispose();
-  walk.dispose();
-  disposeDevTools?.();
-  panel.dispose();
-  loader.cancel();
-  clearDynamicBiome();
-  if (renderer) {
-    try {
-      renderer.destroy();
-    } catch {}
-    renderer = undefined;
-  }
-}
-
-async function start(): Promise<void> {
-  const context = canvas.getContext("webgpu");
-  if (!context) {
-    throw new Error("浏览器不支持 WebGPU，请使用新版 Chrome / Edge");
-  }
-
-  const rawScale = Number(query.get("scale") ?? "0.77");
-  const initialScale = Number.isFinite(rawScale) && rawScale >= 0.45 && rawScale <= 1 ? rawScale : 0.77;
-  const initialFsr3 = query.get("fsr3") !== "0";
-  const initialGi = query.get("gi") === "1";
-  const initialSssr = query.get("sssr") === "1";
+async function boot(): Promise<void> {
   const initialAo = query.get("ao") !== "0";
+  const initialSssr = query.get("sssr") !== "0";
+  const initialGi = query.get("gi") === "1";
+  const initialFsr3 = query.get("fsr3") !== "0";
+  const initialSse = Number(query.get("sse") ?? "2.4") || 2.4;
+
+  const rawScale = Number(query.get("scale") ?? "0.85");
+  const initialRenderScale = Number.isFinite(rawScale) && rawScale > 0.4 && rawScale <= 1 ? rawScale : 0.85;
 
   renderer = new Renderer({
     autoExposure: true,
     exposure: WEATHER_AUTO_EXPOSURE_SETTINGS,
-    renderScale: initialScale,
+    renderScale: initialRenderScale,
     enableVsm: true,
     imageTextureKernels: await exampleImageKernels(),
     enablePhysicalEnvironment: true,
     geometryResidency: {
-      maxResidentBytes: 256 * 1024 * 1024,
+      maxResidentBytes: 384 * 1024 * 1024,
       maxUploadBytes: 64 * 1024 * 1024
     },
     geometryProducts: {
       residency: {
-        configuredCapacityBytes: 256 * 1024 * 1024,
-        configuredBankBytes: 64 * 1024 * 1024
+        configuredCapacityBytes: 384 * 1024 * 1024,
+        configuredBankBytes: 96 * 1024 * 1024
       }
     },
     ambientOcclusion: {
       ...AO_DEMO_PRESET,
       enabled: initialAo,
       strength: 1.0,
-      radiusMeters: 1.15
+      radiusMeters: 1.25
     },
-    screenSpaceReflections: {
-      enabled: initialSssr,
-      strength: 0.78,
-      maxRoughness: 0.48
+    screenSpaceReflections: { enabled: initialSssr, strength: 0.78, maxRoughness: 0.48 },
+    globalIllumination: {
+      ...globalIlluminationSettings,
+      enabled: initialGi
     },
-    globalIllumination: globalIlluminationSettings(
-      initialGi ? { enabled: true, profile: "performance" } : { enabled: false }
-    ),
     requiredLimits: { maxStorageBuffersPerShaderStage: 16 }
   });
 
-  await loader.initialize(renderer, { context });
+  await loader.initialize(renderer, { context: canvas.getContext("webgpu")! });
   renderer.device.addEventListener("uncapturederror", (e) => fail(e.error));
   void renderer.device.lost.then((info) => {
-    if (!closed) {
-      fail(new Error(`WebGPU 设备丢失：${info.message}`));
-    }
+    if (!closed) fail(new Error(`WebGPU 设备丢失：${info.message}`));
   });
 
   updateViewportSize();
+
+  // Filmic AAA Pacific Northwest color grading (AgX + Local Exposure + subtle scatter Bloom)
   scene.postProcess.set({
     colorGrading: {
       toneMapping: "agx",
       contrast: 1.08,
-      saturation: 1.12,
-      vibrance: 0.14,
+      saturation: 1.08,
+      vibrance: 0.12,
       temperature: 0.03
     },
     filmFinish: {
@@ -720,400 +1235,213 @@ async function start(): Promise<void> {
     },
     localExposure: {
       enabled: query.get("localExposure") !== "0",
-      highlightContrast: 0.86,
-      shadowContrast: 0.9,
+      highlightContrast: 0.84,
+      shadowContrast: 0.88,
       detailStrength: 1.12
     },
     bloom: {
       enabled: query.get("bloom") !== "0",
       mode: "scatter",
-      intensity: 0.055,
-      threshold: 1.3
+      intensity: 0.05,
+      threshold: 1.25
     }
   });
   renderer.fsr3_enabled = initialFsr3;
   renderer.temporal_jitter_enabled = initialFsr3;
   renderer.bloom_enabled = scene.postProcess.bloom.enabled;
-  renderer.lens_flare_enabled = false;
+  renderer.lens_flare_enabled = scene.postProcess.lensFlare.enabled;
   renderer.setVsmSettings({
     dirtyPageBudget: 32,
-    shadowLodErrorTexels: 3.0,
+    shadowLodErrorTexels: 3.5,
     clipSelectionBias: 1.5,
-    wpoDisableDistance: 45,
+    wpoDisableDistance: 0,
     separateStaticDynamicCache: true,
-    alphaTestedShadowMaxDistance: 90,
-    alphaTestedLodErrorScale: 3.0
+    alphaTestedShadowMaxDistance: 85,
+    alphaTestedLodErrorScale: 3.5
   });
-  renderer.packed_visibility_sse_threshold = 2.5;
+  renderer.packed_visibility_sse_threshold = initialSse;
   renderer.packed_visibility_motion_sse_scale = 1.4;
+
+  // Optional PBR debug visualization override via `?debug=base-color|shading-normal|roughness`
+  const debugMode = query.get("debug");
+  if (debugMode && debugMode !== "none") {
+    renderer.render_debug_view = debugMode as RenderDebugView;
+  }
 
   disposeDevTools = await mountDemoDevTools(renderer);
 
-  // ---------------------------------------------------------------------------
-  // Stage 1: Single-Submission WebGPU Compute Procedural PBR Material Baking
-  // ---------------------------------------------------------------------------
-  const baked = await loader.task(
-    "materials",
-    `WebGPU Compute 并行烘焙 ${PROCEDURAL_RECIPES.length} 套 ${texSize}² 双题材 PBR 材质`,
+  const offlineAssets = await loader.task(
+    "assets",
+    "拉取方案 A+B 离线元信息、6 树种 8×8 摄影测量 Impostor 与 8 种 3D 地被包",
     async () => {
-      const baker = new ProceduralMaterialBaker(renderer!.device);
-      try {
-        return await baker.bakeBatch(PROCEDURAL_RECIPES);
-      } finally {
-        baker.dispose();
-      }
+      const fetchJson = async <T>(file: string): Promise<T> => {
+        const res = await fetch(new URL(file, COOKED_BASE), { signal: abort.signal });
+        if (!res.ok) {
+          throw new Error(
+            `未找到离线烹饪资产 ${file} (HTTP ${res.status})，请先执行 npm --prefix examples run prepare:procedural-frontier`
+          );
+        }
+        return (await res.json()) as T;
+      };
+      const [meta, impostorMeta, impostorBuf, gcMeta, gcBuf] = await Promise.all([
+        fetchJson<FrontierOfflineMeta>("frontier-offline-meta.json"),
+        fetchJson<PrebakedImpostorAtlasMeta>("impostors-meta.json"),
+        fetchGzipArrayBuffer(new URL("impostors-atlas.bin.gz", COOKED_BASE).href, abort.signal),
+        fetchJson<BakedGroundCoverMeta>("ground-cover-baked.json"),
+        fetchGzipArrayBuffer(new URL("ground-cover-baked.bin.gz", COOKED_BASE).href, abort.signal)
+      ]);
+      return { meta, impostorMeta, impostorBuf, gcMeta, gcBuf };
     }
   );
   if (closed) return;
-  gpuMaterialBakeMs = baked.bakeMs;
-  gpuBakedTextureCount = baked.totalTextures;
-  gpuBakedTextureBytes = baked.totalBytes;
 
-  const getSet = (id: string): BakedProceduralTextureSet => {
-    const s = baked.sets.get(id);
-    if (!s) {
-      throw new Error(`Missing baked procedural material set '${id}'`);
-    }
-    return s;
-  };
+  const { meta, impostorMeta, impostorBuf, gcMeta, gcBuf } = offlineAssets;
+  frontierMeta = meta;
+  liveGrassSeed = meta.seed;
+  viewpoints = meta.viewpoints.map((vp) =>
+    vp.id === "wet-apron" ? { ...vp, eye: [-7.4, 4.85, 8.6] as const } : vp
+  );
 
-  // Synthesize 2x2 botanical conifer frond PBR atlas with zero external textures.
-  const tAtlas0 = performance.now();
-  const frondAtlas = synthesizeConiferBoughAtlas(512, 7331);
-  foliageAtlasMs = performance.now() - tAtlas0;
+  mountPhysicalLights(meta.lightAnchors);
+  setupPanel();
 
-  // Assemble compact reusable material palette (vertex-color tinted variants share single GPU materials).
-  const outpostMats: OutpostMaterialPalette = {
-    asphalt: createStandardMaterialFromProceduralSet(getSet("asphalt"), { normalScale: 1.15 }),
-    concrete: createStandardMaterialFromProceduralSet(getSet("concrete"), { normalScale: 1.25 }),
-    alloy: createStandardMaterialFromProceduralSet(getSet("alloy"), { normalScale: 1.05 }),
-    paintedSteel: createStandardMaterialFromProceduralSet(getSet("painted_steel"), { normalScale: 1.15 }),
-    corrugatedSteel: createStandardMaterialFromProceduralSet(getSet("corrugated"), {
-      name: "procedural:corrugated-steel",
-      normalScale: 1.4
-    }),
-    emissiveAmber: makeEmissiveMaterial("outpost-emissive-amber", [1.0, 0.52, 0.06], 10.0),
-    emissiveCyan: makeEmissiveMaterial("outpost-emissive-cyan", [0.14, 0.85, 1.0], 8.5),
-    emissiveWarm: makeEmissiveMaterial("outpost-emissive-warm", [1.0, 0.78, 0.42], 6.5)
-  };
+  const initialWeather = resolveWeatherId(query.get("weather"));
+  const initialCam = (query.get("camera") ?? query.get("view") ?? "hero-outpost") as ViewpointId;
+  setWeather(initialWeather);
+  setViewpoint(viewpoints.some((v) => v.id === initialCam) ? initialCam : "hero-outpost");
 
-  const rockMat = createStandardMaterialFromProceduralSet(getSet("basalt"), {
-    name: "procedural:alpine-basalt-rock",
-    normalScale: 1.45,
-    occlusionStrength: 1.0
-  });
+  await loader.task("materials", "上传 6 树种 64 射线 AO 整树 Impostor 并挂载 8 层 3D PBR 地被", () => {
+    const tImp0 = performance.now();
+    const layers: PrebakedOctahedralImpostorLayer[] = impostorMeta.layers.map((l) => ({
+      center: l.center,
+      radius: l.radius,
+      alphaCutoff: l.alphaCutoff,
+      subsurfaceColor: l.subsurfaceColor,
+      subsurfaceWeight: l.subsurfaceWeight,
+      subsurfacePower: l.subsurfacePower,
+      subsurfaceThickness: l.subsurfaceThickness,
+      depthScale: l.depthScale,
+      albedoAlphaMip0: new Uint8Array(impostorBuf, l.albedoOffset, l.planeBytes),
+      normalDepthMip0: new Uint8Array(impostorBuf, l.normalDepthOffset, l.planeBytes),
+      ormSssMip0: new Uint8Array(impostorBuf, l.ormSssOffset, l.planeBytes),
+      ...(l.canopyVisOffset !== undefined
+        ? { canopyVisMip0: new Uint8Array(impostorBuf, l.canopyVisOffset, l.planeBytes) }
+        : {}),
+      ...(l.canopyVolumeOffset !== undefined && l.canopyVolumeBytes !== undefined
+        ? { canopyVolumeWords: new Uint32Array(impostorBuf, l.canopyVolumeOffset, l.canopyVolumeBytes / 4) }
+        : {})
+    }));
+    const handles = renderer!.uploadPrebakedOctahedralImpostors({
+      gridSize: impostorMeta.gridSize,
+      cellSize: impostorMeta.cellSize,
+      layers
+    });
+    bakedImpostorCount = handles.length;
+    impostorUploadMs = performance.now() - tImp0;
 
-  const barkMat = createStandardMaterialFromProceduralSet(getSet("bark"), {
-    name: "procedural:conifer-bark",
-    normalScale: 1.4,
-    occlusionStrength: 1.0
-  });
-  barkMat.wind_strength = 0.52;
-  barkMat.wind_flutter = 0.08;
-  barkMat.wind_vertex_color_weights = true;
+    const tGc0 = performance.now();
+    mountPrebakedGroundCover(gcMeta, gcBuf);
+    groundCoverSetupMs = performance.now() - tGc0;
 
-  const foliageMat = new StandardMaterial();
-  foliageMat.name = "procedural:conifer-frond";
-  foliageMat.texture_albedo = frondAtlas.albedo;
-  foliageMat.texture_normal = frondAtlas.normal;
-  foliageMat.texture_orm = frondAtlas.orm;
-  foliageMat.transparency_mode = TransparencyMode.AlphaTested;
-  foliageMat.alpha_cutoff = 0.42;
-  foliageMat.alpha_method = "threshold";
-  foliageMat.draw_side = DrawSide.Double;
-  foliageMat.roughness_factor = 0.72;
-  foliageMat.metallic_factor = 0.0;
-  foliageMat.normal_scale = 1.15;
-  foliageMat.translucency_color.set(0.45, 0.78, 0.14, 1.0);
-  foliageMat.translucency_weight = 0.48;
-  foliageMat.subsurface_power = 7.5;
-  foliageMat.subsurface_thickness = 0.28;
-  foliageMat.wind_strength = 0.56;
-  foliageMat.wind_flutter = 0.42;
-  foliageMat.wind_vertex_color_weights = true;
-
-  // ---------------------------------------------------------------------------
-  // Stage 2: Build Static Outpost Architecture + Shared Natural Prototypes
-  // ---------------------------------------------------------------------------
-  const tGeo0 = performance.now();
-  outpostStats = await loader.task("geometry", "程序化生成科幻前哨站、4 种风化巨岩与 3 种生物针叶树原型", () => {
-    return buildProceduralOutpost(scene, PAD_ELEVATION, outpostMats);
+    scene.impostorSwitchPixels = 250;
+    scene.impostorHysteresis = 0.16;
+    scene.minInstancePixels = 1.5;
+    scene.contactShadows.enabled = "auto";
   });
   if (closed) return;
 
-  // Build 4 Voronoi-fractured stratified rock prototypes & 3 biomechanical conifer prototypes.
-  const rockModels = [0, 1, 2, 3].map((idx) => {
-    const geom = finalizeProceduralGeometry(
-      `frontier-rock-proto-${idx}`,
-      createStratifiedRockPart({
-        radius: 1.45,
-        scale: [1.18 + idx * 0.08, 0.72 + (idx % 2) * 0.18, 1.02 + ((idx + 1) % 3) * 0.1],
-        subdivisions: 3,
-        fracturePlanes: 8 + idx * 2,
-        strataStrength: 0.24,
-        mossAmount: 0.52,
-        seed: 4100 + idx * 173
-      })
-    );
-    return { geom, model: createProceduralModel(geom, rockMat) };
-  });
+  const foliageMatSet = new Set<number>(meta.foliageMaterialIndices);
+  const firMatSet = new Set<number>(meta.firMaterialIndices ?? []);
+  const tIdx = meta.terrainMaterialIndices;
+  const impostorByModel = new Map<number, CookedModelImpostorBinding>(
+    Object.entries(meta.impostorByModel).map(([k, v]) => [Number(k), v])
+  );
+  const terrainMatsByKey = new Map<string, StandardMaterial>();
+  const tryWireTerrainDetailSplat = () => {
+    if (terrainSplatApplied) return;
+    const mainTerrainMat = terrainMatsByKey.get("main_terrain");
+    const detMeadowMat = terrainMatsByKey.get("terrain_detail_meadow");
+    const detForestMat = terrainMatsByKey.get("terrain_detail_forest");
+    const detTrailMat = terrainMatsByKey.get("terrain_detail_trail");
+    if (mainTerrainMat && detMeadowMat && detForestMat && detTrailMat) {
+      terrainSplatApplied = applyTerrainDetailSplatGraph(
+        mainTerrainMat,
+        detMeadowMat,
+        detForestMat,
+        detTrailMat,
+        meta.terrainDetailMeans
+      );
+    }
+  };
 
-  const treeProtos = [0, 1, 2].map((idx) => {
-    const tree = buildProceduralConiferTree({
-      height: 12.8 + idx * 2.2,
-      whorlCount: 11 + idx * 2,
-      seed: 8100 + idx * 317
-    });
-    return {
-      tree,
-      trunkModel: createProceduralModel(tree.trunk, barkMat),
-      foliageModel: createProceduralModel(tree.foliage, foliageMat)
-    };
-  });
-
-  // Live GPU-bake octahedral impostors for distant procedural conifer species.
-  const tImp0 = performance.now();
-  for (const proto of treeProtos) {
-    const handle = renderer.bakeOctahedralImpostor(
-      [
-        { geometry: proto.tree.trunk, material: barkMat },
-        { geometry: proto.tree.foliage, material: foliageMat }
-      ],
-      {
-        gridSize: 6,
-        cellSize: 128,
-        dilateIterations: 6,
-        alphaCutoff: 0.42
+  cooked = await loadCookedScene(
+    renderer,
+    scene,
+    COOKED_BASE,
+    abort.signal,
+    () => {},
+    256 * 1024 * 1024,
+    (materials, materialIndex) => {
+      for (const mat of materials) {
+        let terrainKey: string | null = null;
+        if (materialIndex !== undefined && tIdx) {
+          if (materialIndex === tIdx.main) terrainKey = "main_terrain";
+          else if (materialIndex === tIdx.detailMeadow) terrainKey = "terrain_detail_meadow";
+          else if (materialIndex === tIdx.detailForest) terrainKey = "terrain_detail_forest";
+          else if (materialIndex === tIdx.detailTrail) terrainKey = "terrain_detail_trail";
+        } else if (
+          mat.name === "main_terrain" ||
+          mat.name === "terrain_detail_meadow" ||
+          mat.name === "terrain_detail_forest" ||
+          mat.name === "terrain_detail_trail"
+        ) {
+          terrainKey = mat.name;
+        }
+        if (terrainKey) terrainMatsByKey.set(terrainKey, mat);
       }
-    );
-    proto.tree.foliage.impostor = handle;
-    bakedImpostorCount++;
+      tryWireTerrainDetailSplat();
+
+      if (materialIndex === undefined || !foliageMatSet.has(materialIndex)) return;
+      for (const mat of materials) {
+        mat.translucency_color.set(0.42, 0.72, 0.14, 1);
+        mat.translucency_weight = needleTranslucencyWeight;
+        mat.subsurface_power = 7.5;
+        mat.subsurface_thickness = 0.28;
+        mat.wind_strength = 0.56;
+        mat.wind_flutter = 0.36;
+        if (firMatSet.has(materialIndex) || /fir/i.test(mat.name)) {
+          mat.roughness_factor = 0.72;
+        }
+        foliageMaterials.add(mat);
+      }
+    },
+    undefined,
+    camera,
+    impostorByModel,
+    { geometryMetadataBytes: 192 * 1024 * 1024 }
+  );
+  if (closed) {
+    await cooked.dispose();
+    return;
   }
-  impostorBakeMs = performance.now() - tImp0;
-  scene.impostorSwitchPixels = 85;
-  scene.impostorHysteresis = 0.15;
-
-  // Mount two lush GroundCover curved meadow grass layers once (surface swaps seamlessly on seed rebuild).
-  scene.addGroundCoverLayer(
-    new GroundCoverLayer({
-      name: "frontier_tall_grass",
-      densityChannel: 0,
-      cellSize: 0.13,
-      bladesPerCell: 3,
-      maxDistance: 40,
-      fadeStartDistance: 28,
-      lodDistance: 15,
-      bladeWidth: 0.025,
-      bladeHeight: 0.46,
-      heightRandomness: 0.45,
-      leanMin: 0.14,
-      leanMax: 0.46,
-      curveFactor: 0.66,
-      clumpScale: 2.0,
-      clumpStrength: 0.62,
-      distanceWidening: 1.85,
-      minSlopeCos: 0.45,
-      minDensity: 0.08,
-      seed: 101,
-      baseColor: [0.020, 0.038, 0.008],
-      tipColor: [0.098, 0.145, 0.024],
-      clumpColor: [0.19, 0.155, 0.048],
-      subsurfaceColor: [0.34, 0.60, 0.08],
-      subsurfaceWeight: 0.44,
-      subsurfacePower: 7.5,
-      subsurfaceThickness: 0.30,
-      roughness: 0.48,
-      windStrength: 0.10,
-      windFlutter: 0.20,
-      rootAo: 0.24,
-      rootColorBlend: 0.34,
-      rootNormalBlend: 0.52
-    })
-  );
-  scene.addGroundCoverLayer(
-    new GroundCoverLayer({
-      name: "frontier_short_understory",
-      densityChannel: 1,
-      cellSize: 0.18,
-      bladesPerCell: 2,
-      maxDistance: 30,
-      fadeStartDistance: 20,
-      lodDistance: 12,
-      bladeWidth: 0.032,
-      bladeHeight: 0.24,
-      heightRandomness: 0.42,
-      leanMin: 0.22,
-      leanMax: 0.58,
-      curveFactor: 0.72,
-      clumpScale: 1.4,
-      clumpStrength: 0.52,
-      distanceWidening: 1.7,
-      minSlopeCos: 0.32,
-      minDensity: 0.10,
-      seed: 233,
-      baseColor: [0.016, 0.032, 0.007],
-      tipColor: [0.062, 0.108, 0.018],
-      clumpColor: [0.095, 0.125, 0.028],
-      subsurfaceColor: [0.28, 0.52, 0.08],
-      subsurfaceWeight: 0.38,
-      subsurfacePower: 7.5,
-      subsurfaceThickness: 0.32,
-      roughness: 0.54,
-      windStrength: 0.08,
-      windFlutter: 0.16,
-      rootAo: 0.30,
-      rootColorBlend: 0.40,
-      rootNormalBlend: 0.56
-    })
-  );
-
-  // Builds terrain + ecological tree/rock InstanceSets for a given world seed.
-  const buildBiomeForSeed = (seed: number): void => {
-    const t0 = performance.now();
-    clearDynamicBiome();
-    worldSeed = seed;
-
-    const terrain = buildProceduralTerrainField({
-      worldSizeMeters: 180,
-      gridRes: 129,
-      seed,
-      padCenter: [0, 0],
-      padRadius: 17.5,
-      padElevation: PAD_ELEVATION
-    });
-
-    const terrainMat = buildProceduralTerrainMaterial(
-      terrain.macroAlbedoTexture,
-      terrain.splatTexture,
-      getSet("meadow_turf"),
-      getSet("forest_floor"),
-      getSet("basalt"),
-      getSet("gravel_trail")
-    );
-    const terrainMesh = Mesh.from(terrain.geometry, terrainMat);
-    terrainMesh.name = `frontier-terrain-${seed}`;
-    terrainMesh.castShadow = false;
-    terrainMesh.receiveShadow = true;
-    terrainMesh.updateMatrices();
-    scene.add(terrainMesh);
-    dynamicNodes.push(terrainMesh);
-
-    scene.groundCoverSurface = GroundCoverSurface.fromHeightfield({
-      originX: terrain.originX,
-      originZ: terrain.originZ,
-      sizeX: terrain.worldSizeMeters,
-      sizeZ: terrain.worldSizeMeters,
-      width: terrain.gridRes,
-      height: terrain.gridRes,
-      worldHeights: terrain.heights,
-      densityMap: terrain.groundCoverDensity,
-      albedoMap: terrain.groundCoverAlbedo,
-      flatGroundColor: [0.085, 0.12, 0.048]
-    });
-
-    // Bucket trees by variant into GPU-Driven InstanceSets.
-    const treeBuckets: Float32Array[][] = treeProtos.map(() => []);
-    for (const placement of terrain.trees) {
-      const idx = placement.variant % treeProtos.length;
-      treeBuckets[idx]!.push(
-        composeInstanceMatrix4(
-          [placement.x, placement.y, placement.z],
-          placement.yaw,
-          placement.scale,
-          placement.tiltX,
-          placement.tiltZ
-        )
-      );
-    }
-    treeInstanceCount = terrain.trees.length;
-    treeBuckets.forEach((matsList, idx) => {
-      if (matsList.length === 0) return;
-      const packed = new Float32Array(matsList.length * 16);
-      for (let i = 0; i < matsList.length; i++) {
-        packed.set(matsList[i]!, i * 16);
-      }
-      const proto = treeProtos[idx]!;
-      const trunkSet = new InstanceSet(proto.trunkModel, { maxInstances: Math.max(16, matsList.length) });
-      trunkSet.addMany(packed);
-      const foliageSet = new InstanceSet(proto.foliageModel, { maxInstances: Math.max(16, matsList.length) });
-      foliageSet.addMany(packed);
-      scene.add(trunkSet, foliageSet);
-      dynamicInstanceSets.push(trunkSet, foliageSet);
-    });
-
-    // Bucket stratified rocks by variant into GPU-Driven InstanceSets.
-    const rockBuckets: Float32Array[][] = rockModels.map(() => []);
-    for (const placement of terrain.rocks) {
-      const idx = placement.variant % rockModels.length;
-      rockBuckets[idx]!.push(
-        composeInstanceMatrix4(
-          [placement.x, placement.y, placement.z],
-          placement.yaw,
-          placement.scale,
-          placement.tiltX,
-          placement.tiltZ
-        )
-      );
-    }
-    rockInstanceCount = terrain.rocks.length;
-    rockBuckets.forEach((matsList, idx) => {
-      if (matsList.length === 0) return;
-      const packed = new Float32Array(matsList.length * 16);
-      for (let i = 0; i < matsList.length; i++) {
-        packed.set(matsList[i]!, i * 16);
-      }
-      const rockSet = new InstanceSet(rockModels[idx]!.model, { maxInstances: Math.max(16, matsList.length) });
-      rockSet.addMany(packed);
-      scene.add(rockSet);
-      dynamicInstanceSets.push(rockSet);
-    });
-
-    const uniqueRockTris = rockModels.reduce((sum, r) => sum + r.geom.getIndexCount() / 3, 0);
-    const uniqueTreeTris = treeProtos.reduce(
-      (sum, t) => sum + (t.tree.trunk.getIndexCount() + t.tree.foliage.getIndexCount()) / 3,
-      0
-    );
-    totalTriangles =
-      (outpostStats?.triangleCount ?? 0) + terrain.geometry.getIndexCount() / 3 + uniqueRockTris + uniqueTreeTris;
-    geometryBuildMs = performance.now() - t0;
-    renderer?.invalidateTemporalHistory();
-    panel.invalidate();
-  };
-
-  buildBiomeForSeed(worldSeed);
-  geometryBuildMs = performance.now() - tGeo0;
-
-  setupPanel((nextSeed) => {
-    buildBiomeForSeed(nextSeed);
-    void renderer?.prepare(scene).catch(fail);
-  });
-
-  const qWeather = query.get("weather") as FrontierWeatherId | null;
-  setWeather(qWeather && qWeather in FRONTIER_WEATHERS ? qWeather : "morningMist");
-  const qCamera = query.get("camera") as ViewpointId | null;
-  setViewpoint(qCamera && VIEWPOINTS.some((v) => v.id === qCamera) ? qCamera : "hero-outpost");
-
-  await loader.prepare(renderer, scene);
-  if (closed) return;
-  panel.setEnabled(true);
+  tryWireTerrainDetailSplat();
+  const hudHidden = query.get("hud") === "0";
+  document.body.classList.toggle("pf-hud-hidden", hudHidden);
+  panel.setCollapsed(true);
+  panel.setEnabled(!hudHidden);
 
   pacing = new ExampleFramePacing(
     "interactive",
     (delta) => {
-      if (walk.enabled) {
-        walk.update(delta);
-      } else {
-        orbit.update();
-      }
+      if (walk.enabled) walk.update(delta);
+      else orbit.update(delta);
       camera.update();
       if (weatherPlaying) {
         scene.weather.update(delta);
       }
     },
     (now, delta) => {
-      if (!renderer || closed || failure) {
-        return false;
-      }
+      if (!renderer || closed || failure) return false;
       const before = renderer.frame_count;
       const at = performance.now();
       renderer.render(scene, camera, delta);
@@ -1123,11 +1451,7 @@ async function start(): Promise<void> {
   );
 
   renderer.onFrameAvailable.add(() => {
-    try {
-      pacing?.ready(performance.now());
-    } catch (e) {
-      fail(e);
-    }
+    try { pacing?.ready(performance.now()); } catch (e) { fail(e); }
   });
   renderer.onFrameFinished.add(() => {
     const now = performance.now();
@@ -1138,54 +1462,54 @@ async function start(): Promise<void> {
       smoothedFps = smoothedFps > 0 ? smoothedFps * 0.9 + instant * 0.1 : instant;
     }
     lastFrameAt = now;
-    if (!ready && renderer && renderer.frame_count >= 1) {
+    if (
+      !ready &&
+      renderer?.device &&
+      renderer.initializationEvidence(scene).firstFullMaterialCompletedAtMs != null &&
+      (renderer.initializationEvidence(scene).streaming?.remainingModels ?? 0) === 0
+    ) {
       ready = true;
       bootMs = now - startedAt;
       panel.invalidate();
     }
   });
 
+  updateViewportSize();
   const animate = (now: number) => {
     if (closed) return;
-    try {
-      pacing?.raf(now);
-    } catch (e) {
-      fail(e);
-    }
+    try { pacing?.raf(now); } catch (e) { fail(e); }
     frameId = requestAnimationFrame(animate);
   };
   frameId = requestAnimationFrame(animate);
 }
 
-window.addEventListener("resize", updateViewportSize, { signal: abort.signal });
-document.addEventListener(
-  "visibilitychange",
-  () => pacing?.setVisible(document.visibilityState === "visible"),
-  { signal: abort.signal }
-);
-window.addEventListener(
-  "keydown",
-  (event) => {
-    if (event.target instanceof HTMLInputElement || event.target instanceof HTMLSelectElement) {
-      return;
-    }
-    if (event.key === "1") setViewpoint("hero-outpost");
-    else if (event.key === "2") setViewpoint("wet-apron");
-    else if (event.key === "3") setViewpoint("forest-canopy");
-    else if (event.key === "4") setViewpoint("tower-macro");
-    else if (event.key === "5") setViewpoint("aerial-valley");
-    else if (event.code === "Space") {
-      event.preventDefault();
-      weatherPlaying = !weatherPlaying;
-      panel.invalidate();
-    } else if (event.key === "h" || event.key === "H") {
-      document.body.classList.toggle("pf-hud-hidden");
-    }
-  },
-  { signal: abort.signal }
-);
-window.addEventListener("pagehide", () => {
-  void close().catch(console.error);
+let frameId = 0;
+
+window.addEventListener("resize", updateViewportSize);
+window.addEventListener("keydown", (e) => {
+  if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+  const idx = Number(e.key);
+  if (idx >= 1 && idx <= viewpoints.length) {
+    setViewpoint(viewpoints[idx - 1]!.id);
+    return;
+  }
+  if (e.code === "Space") {
+    e.preventDefault();
+    weatherPlaying = !weatherPlaying;
+    panel.invalidate();
+  } else if (e.key === "h" || e.key === "H") {
+    document.body.classList.toggle("pf-hud-hidden");
+  }
+});
+
+window.addEventListener("beforeunload", () => {
+  closed = true;
+  abort.abort();
+  cancelAnimationFrame(frameId);
+  loader.cancel();
+  disposeDevTools?.();
+  void cooked?.dispose();
+  renderer?.destroy();
 });
 
 Object.assign(window, {
@@ -1194,13 +1518,20 @@ Object.assign(window, {
     setViewpoint,
     setWeather,
     setCameraPose,
-    getRenderer: () => renderer,
-    getScene: () => scene,
+    setDebugMode: (mode: string) => {
+      if (renderer) {
+        renderer.render_debug_view = mode as RenderDebugView;
+        renderer.invalidateTemporalHistory();
+      }
+    },
+    hideHud: (hide: boolean) => {
+      document.body.classList.toggle("pf-hud-hidden", hide);
+      panel.setCollapsed(true);
+      panel.setEnabled(!hide);
+    },
     performanceCapture
-  }
+  },
+  __examplePerformance: performanceCapture
 });
 
-void start().catch((e) => {
-  fail(e);
-  loader.fail(e instanceof Error ? e.message : String(e));
-});
+boot().catch(fail);

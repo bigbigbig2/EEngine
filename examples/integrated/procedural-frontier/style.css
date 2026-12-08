@@ -72,8 +72,10 @@ body {
 }
 
 body.pf-hud-hidden .pf-brand,
-body.pf-hud-hidden .pf-footer {
-  opacity: 0;
+body.pf-hud-hidden .pf-footer,
+body.pf-hud-hidden > :not(#viewport) {
+  opacity: 0 !important;
+  pointer-events: none !important;
 }
 
 .pf-status-pre {

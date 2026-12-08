@@ -19,6 +19,7 @@
     "demo:procedural-forest": "vite --config integrated/procedural-forest/vite.config.ts --host 127.0.0.1 --strictPort --open /integrated/procedural-forest/index.html",
     "typecheck:procedural-forest": "tsc --noEmit -p integrated/procedural-forest/tsconfig.json",
     "build:procedural-forest": "npm run typecheck:procedural-forest && vite build --config integrated/procedural-forest/vite.config.ts",
+    "prepare:procedural-frontier": "node integrated/procedural-frontier/prepare.mjs",
     "demo:procedural-frontier": "vite --config integrated/procedural-frontier/vite.config.ts --host 127.0.0.1 --strictPort --open /integrated/procedural-frontier/index.html",
     "typecheck:procedural-frontier": "tsc --noEmit -p integrated/procedural-frontier/tsconfig.json",
     "build:procedural-frontier": "npm run typecheck:procedural-frontier && vite build --config integrated/procedural-frontier/vite.config.ts",

@@ -1,0 +1,1411 @@
+#!/usr/bin/env node
+/**
+ * 5-Stage Offline AAA World Generator & Asset Cooker for Procedural Frontier
+ * (`examples/integrated/procedural-frontier/` — Scheme A + Scheme B Hybrid Benchmark).
+ *
+ * Usage:
+ *   npm --prefix examples run prepare:procedural-frontier
+ *   node examples/integrated/procedural-frontier/prepare.mjs --skip-blender --skip-scene-cook
+ *   node examples/integrated/procedural-frontier/prepare.mjs --skip-impostors
+ *
+ * Pipeline:
+ *   Stage 0: Ensure curated Poly Haven CC0 photogrammetry pack is cached in `.local/assets/procedural-frontier-src/`.
+ *   Stage 1: Generate deterministic 220m x 220m alpine valley terrain + 4K macro albedo + 512px splat map +
+ *            edge-bled RGBA alpha-baked foliage/fence PNGs + ecological scatter plan.
+ *   Stage 2: Run headless Blender 5.2 (`assemble-frontier.py`) to build the complete 2-story brick/steel
+ *            research outpost, gantry crane, watchtower, chainlink perimeter, power grid, cliffs, boulders,
+ *            and island-optimized photogrammetry fir forest (`frontier-scene-raw.glb` + impostor/GC binaries).
+ *   Stage 3: Patch glTF foliage Castano coverage flags & alpha modes -> run native EEngine offline cook
+ *            (`OEGPACK V5` + Resident BC7/BC5 + 4K SVT `main_terrain`) -> publish & verify AssetRelease.
+ *   Stage 4: Headless Chrome WebGPU bake of 6 photogrammetry whole-tree `8x8 @ 128px` 64-ray AO + 16³
+ *            volume Octahedral Impostors (`impostors-atlas.bin.gz` + `impostors-meta.json`).
+ *   Stage 5: Pack Channel-B `ground-cover-baked.bin.gz` (257x257 heightfield, 512x512 4-channel density
+ *            mask strictly excluding apron & road, root albedo, live rescatter fields, and 8 real scanned
+ *            Poly Haven 3D PBR understory meshes with Castano mip chains) + `frontier-offline-meta.json`.
+ */
+
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
+import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { gzipSync } from "node:zlib";
+
+// Auto-bind staged native tools dir on Windows so cookOfflineScene avoids Low-integrity repo ACLs
+const stagedNativeDir = process.env.LOCALAPPDATA
+  ? join(process.env.LOCALAPPDATA, "EEngine", "native-tools")
+  : null;
+if (!process.env.EENGINE_NATIVE_TOOL_DIR && stagedNativeDir && existsSync(stagedNativeDir)) {
+  process.env.EENGINE_NATIVE_TOOL_DIR = stagedNativeDir;
+}
+
+import { cookOfflineScene } from "../../../engine/tools/cook-offline-scene.mjs";
+import { publishScenePackage } from "../../../engine/tools/extreme-web-asset/scene-package.mjs";
+import { verifyAssetRelease } from "../../../engine/tools/offline-release-verifier.mjs";
+import { fetchAllPolyHavenAssets } from "./fetch-assets.mjs";
+import {
+  DEFAULT_SEED,
+  GRID_RES,
+  HERO_VIEWPOINTS,
+  PAD_Y,
+  UTILITY_POLE_SPOTS,
+  WORLD_ORIGIN,
+  WORLD_SIZE,
+  computeFrontierGroundCoverDensityRgba,
+  generateFrontierScatterPlan,
+  generateFrontierTerrainField
+} from "./frontier-world.mjs";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const root = resolve(here, "../../..");
+const srcRoot = resolve(root, ".local/assets/procedural-frontier-src");
+const workDir = resolve(root, ".local/assets/.cook-procedural-frontier");
+const prepTexDir = join(workDir, "prepared-textures");
+const cookOutDir = join(workDir, "release-out");
+const cookedDir = process.env.PROCEDURAL_FRONTIER_COOKED_DIR
+  ? resolve(process.env.PROCEDURAL_FRONTIER_COOKED_DIR)
+  : resolve(root, ".local/assets/procedural-frontier-cooked");
+
+const BLENDER_BIN = process.env.BLENDER_BIN ?? "D:\\blender\\blender.exe";
+
+const cliArgs = process.argv.slice(2);
+const flags = new Set(cliArgs.filter((a) => !a.includes("=")));
+const seedArg = cliArgs.find((a) => a.startsWith("--seed="));
+const WORLD_SEED = seedArg ? Math.trunc(Number(seedArg.slice("--seed=".length))) || DEFAULT_SEED : DEFAULT_SEED;
+
+const sharpRequire = createRequire(resolve(root, ".local/offline-cook-deps/package.json"));
+const sharp = sharpRequire("sharp");
+
+function sha256(bytes) {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+async function atomicWrite(targetPath, data) {
+  await mkdir(dirname(targetPath), { recursive: true });
+  const tmp = `${targetPath}.${process.pid}.partial`;
+  await writeFile(tmp, data);
+  try {
+    await rename(tmp, targetPath);
+  } catch (err) {
+    const code = err && typeof err === "object" ? err.code : "";
+    if (code === "EPERM" || code === "EBUSY" || code === "EACCES") {
+      await writeFile(targetPath, data);
+      await rm(tmp, { force: true }).catch(() => {});
+      return;
+    }
+    await rm(tmp, { force: true }).catch(() => {});
+    throw err;
+  }
+}
+
+function runSubprocess(exe, args, cwd = root) {
+  return new Promise((resolveP, rejectP) => {
+    const child = spawn(exe, args, { cwd, stdio: "inherit" });
+    child.on("error", rejectP);
+    child.on("exit", (code) => {
+      if (code === 0) resolveP();
+      else rejectP(new Error(`${exe} exited with code ${code}`));
+    });
+  });
+}
+
+async function dirSizeBytes(dir) {
+  let total = 0;
+  async function walk(cur) {
+    if (!existsSync(cur)) return;
+    const entries = await readdir(cur, { withFileTypes: true });
+    for (const e of entries) {
+      const p = join(cur, e.name);
+      if (e.isDirectory()) await walk(p);
+      else total += (await stat(p)).size;
+    }
+  }
+  await walk(dir);
+  return total;
+}
+
+class BinaryCollector {
+  constructor() {
+    this.chunks = [];
+    this.byteLength = 0;
+  }
+  append(viewOrBuf, align = 4) {
+    const pad = (align - (this.byteLength % align)) % align;
+    if (pad > 0) {
+      this.chunks.push(Buffer.alloc(pad));
+      this.byteLength += pad;
+    }
+    const buf = Buffer.isBuffer(viewOrBuf)
+      ? viewOrBuf
+      : Buffer.from(viewOrBuf.buffer, viewOrBuf.byteOffset, viewOrBuf.byteLength);
+    const offset = this.byteLength;
+    this.chunks.push(buf);
+    this.byteLength += buf.byteLength;
+    return { offset, bytes: buf.byteLength };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Image Processing Helpers (Alpha bleed, Castano coverage mips, Normal mips)
+// ---------------------------------------------------------------------------
+function bleedRgbaOverAlpha(rgba, width, height, alphaThreshold = 14, passes = 12) {
+  const cur = new Uint8Array(rgba);
+  const nxt = new Uint8Array(rgba.length);
+  const valid = new Uint8Array(width * height);
+  for (let i = 0; i < width * height; i++) {
+    if (cur[i * 4 + 3] >= alphaThreshold) valid[i] = 1;
+  }
+  const nxtValid = new Uint8Array(valid.length);
+  for (let pass = 0; pass < passes; pass++) {
+    nxt.set(cur);
+    nxtValid.set(valid);
+    let changed = false;
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const idx = y * width + x;
+        if (valid[idx]) continue;
+        let r = 0, g = 0, b = 0, wSum = 0;
+        for (let dy = -1; dy <= 1; dy++) {
+          const ny = y + dy;
+          if (ny < 0 || ny >= height) continue;
+          for (let dx = -1; dx <= 1; dx++) {
+            if (dx === 0 && dy === 0) continue;
+            const nx = x + dx;
+            if (nx < 0 || nx >= width) continue;
+            const ni = ny * width + nx;
+            if (!valid[ni]) continue;
+            const w = dx === 0 || dy === 0 ? 1.0 : 0.707;
+            r += cur[ni * 4] * w;
+            g += cur[ni * 4 + 1] * w;
+            b += cur[ni * 4 + 2] * w;
+            wSum += w;
+          }
+        }
+        if (wSum > 0) {
+          nxt[idx * 4] = Math.round(r / wSum);
+          nxt[idx * 4 + 1] = Math.round(g / wSum);
+          nxt[idx * 4 + 2] = Math.round(b / wSum);
+          nxtValid[idx] = 1;
+          changed = true;
+        }
+      }
+    }
+    cur.set(nxt);
+    valid.set(nxtValid);
+    if (!changed) break;
+  }
+  return cur;
+}
+
+async function decodeRgbaResized(filePath, size, isSrgb = true) {
+  let pipe = sharp(filePath).ensureAlpha();
+  if (size) {
+    pipe = pipe.resize(size, size, {
+      fit: "fill",
+      kernel: isSrgb ? sharp.kernel.lanczos3 : sharp.kernel.mitchell
+    });
+  }
+  const { data } = await pipe.raw().toBuffer({ resolveWithObject: true });
+  return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+}
+
+async function compositeRgbaAlphaPng(diffPath, alphaPath, outPath, size = 1024) {
+  const rgba = await decodeRgbaResized(diffPath, size, true);
+  if (alphaPath && existsSync(alphaPath)) {
+    const aRgba = await decodeRgbaResized(alphaPath, size, false);
+    let aMin = 255, aMax = 0;
+    for (let i = 3; i < aRgba.length; i += 4) {
+      if (aRgba[i] < aMin) aMin = aRgba[i];
+      if (aRgba[i] > aMax) aMax = aRgba[i];
+    }
+    const useAlphaCh = aMax - aMin > 20;
+    for (let i = 0; i < size * size; i++) {
+      rgba[i * 4 + 3] = useAlphaCh ? aRgba[i * 4 + 3] : aRgba[i * 4];
+    }
+  }
+  const bled = bleedRgbaOverAlpha(rgba, size, size, 14, 12);
+  const png = await sharp(Buffer.from(bled.buffer, bled.byteOffset, bled.byteLength), {
+    raw: { width: size, height: size, channels: 4 }
+  })
+    .png({ compressionLevel: 6 })
+    .toBuffer();
+  await atomicWrite(outPath, png);
+  return outPath;
+}
+
+function srgbToLinear(u8) {
+  const c = u8 / 255;
+  return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+}
+function linearToSrgbU8(lin) {
+  const c = Math.max(0, Math.min(1, lin));
+  const s = c <= 0.0031308 ? c * 12.92 : 1.055 * Math.pow(c, 1 / 2.4) - 0.055;
+  return Math.round(s * 255);
+}
+
+async function computeLinearMeanRgb(filePath) {
+  const rgba = await decodeRgbaResized(filePath, 256, true);
+  let r = 0, g = 0, b = 0;
+  const n = 256 * 256;
+  for (let i = 0; i < n; i++) {
+    r += srgbToLinear(rgba[i * 4]);
+    g += srgbToLinear(rgba[i * 4 + 1]);
+    b += srgbToLinear(rgba[i * 4 + 2]);
+  }
+  return [+(r / n).toFixed(4), +(g / n).toFixed(4), +(b / n).toFixed(4)];
+}
+
+function buildCoveragePreservingMipChainCpu(rgba, width, height, alphaCutoff = 0.34, maxAlphaBoost = 2.4) {
+  const levels = [{ width, height, data: rgba }];
+  const cutoff255 = Math.max(1, Math.min(254, Math.round(alphaCutoff * 255)));
+  const measureCoverage = (buf, scale = 1.0) => {
+    const px = buf.length >> 2;
+    let covered = 0;
+    for (let i = 3; i < buf.length; i += 4) {
+      if (Math.min(255, buf[i] * scale) >= cutoff255) covered++;
+    }
+    return covered / Math.max(1, px);
+  };
+  const targetCoverage = alphaCutoff > 0 ? measureCoverage(rgba, 1.0) : 1.0;
+
+  let prevW = width, prevH = height, prev = rgba;
+  while (prevW > 1 || prevH > 1) {
+    const nextW = Math.max(1, prevW >> 1);
+    const nextH = Math.max(1, prevH >> 1);
+    const next = new Uint8Array(nextW * nextH * 4);
+    for (let y = 0; y < nextH; y++) {
+      const sy0 = Math.min(prevH - 1, y * 2);
+      const sy1 = Math.min(prevH - 1, sy0 + 1);
+      for (let x = 0; x < nextW; x++) {
+        const sx0 = Math.min(prevW - 1, x * 2);
+        const sx1 = Math.min(prevW - 1, sx0 + 1);
+        const o00 = (sy0 * prevW + sx0) * 4;
+        const o10 = (sy0 * prevW + sx1) * 4;
+        const o01 = (sy1 * prevW + sx0) * 4;
+        const o11 = (sy1 * prevW + sx1) * 4;
+        const a00 = prev[o00 + 3], a10 = prev[o10 + 3], a01 = prev[o01 + 3], a11 = prev[o11 + 3];
+        const aSum = a00 + a10 + a01 + a11;
+        const dst = (y * nextW + x) * 4;
+        if (aSum > 0) {
+          const w00 = a00 / aSum, w10 = a10 / aSum, w01 = a01 / aSum, w11 = a11 / aSum;
+          next[dst] = Math.round(prev[o00] * w00 + prev[o10] * w10 + prev[o01] * w01 + prev[o11] * w11);
+          next[dst + 1] = Math.round(prev[o00 + 1] * w00 + prev[o10 + 1] * w10 + prev[o01 + 1] * w01 + prev[o11 + 1] * w11);
+          next[dst + 2] = Math.round(prev[o00 + 2] * w00 + prev[o10 + 2] * w10 + prev[o01 + 2] * w01 + prev[o11 + 2] * w11);
+        } else {
+          next[dst] = (prev[o00] + prev[o10] + prev[o01] + prev[o11]) >> 2;
+          next[dst + 1] = (prev[o00 + 1] + prev[o10 + 1] + prev[o01 + 1] + prev[o11 + 1]) >> 2;
+          next[dst + 2] = (prev[o00 + 2] + prev[o10 + 2] + prev[o01 + 2] + prev[o11 + 2]) >> 2;
+        }
+        next[dst + 3] = (aSum + 2) >> 2;
+      }
+    }
+    if (alphaCutoff > 0 && targetCoverage > 0.005 && targetCoverage < 0.995 && nextW >= 4 && nextH >= 4) {
+      let lo = 0.65, hi = maxAlphaBoost;
+      for (let iter = 0; iter < 8; iter++) {
+        const mid = 0.5 * (lo + hi);
+        if (measureCoverage(next, mid) < targetCoverage) lo = mid;
+        else hi = mid;
+      }
+      const boost = 0.5 * (lo + hi);
+      for (let i = 3; i < next.length; i += 4) next[i] = Math.min(255, Math.round(next[i] * boost));
+    }
+    levels.push({ width: nextW, height: nextH, data: next });
+    prevW = nextW;
+    prevH = nextH;
+    prev = next;
+  }
+  return levels;
+}
+
+function buildNormalMipChainCpu(rgba, width, height) {
+  const levels = [{ width, height, data: rgba }];
+  let prevW = width, prevH = height, prev = rgba;
+  while (prevW > 1 || prevH > 1) {
+    const nextW = Math.max(1, prevW >> 1);
+    const nextH = Math.max(1, prevH >> 1);
+    const next = new Uint8Array(nextW * nextH * 4);
+    for (let y = 0; y < nextH; y++) {
+      const sy0 = Math.min(prevH - 1, y * 2);
+      const sy1 = Math.min(prevH - 1, sy0 + 1);
+      for (let x = 0; x < nextW; x++) {
+        const sx0 = Math.min(prevW - 1, x * 2);
+        const sx1 = Math.min(prevW - 1, sx0 + 1);
+        let nx = 0, ny = 0, nz = 0;
+        for (const [sx, sy] of [[sx0, sy0], [sx1, sy0], [sx0, sy1], [sx1, sy1]]) {
+          const o = (sy * prevW + sx) * 4;
+          nx += prev[o] / 127.5 - 1;
+          ny += prev[o + 1] / 127.5 - 1;
+          nz += prev[o + 2] / 127.5 - 1;
+        }
+        const len = Math.max(1e-5, Math.hypot(nx, ny, nz));
+        const dst = (y * nextW + x) * 4;
+        next[dst] = Math.round(((nx / len) * 0.5 + 0.5) * 255);
+        next[dst + 1] = Math.round(((ny / len) * 0.5 + 0.5) * 255);
+        next[dst + 2] = Math.round(((nz / len) * 0.5 + 0.5) * 255);
+        next[dst + 3] = 255;
+      }
+    }
+    levels.push({ width: nextW, height: nextH, data: next });
+    prevW = nextW;
+    prevH = nextH;
+    prev = next;
+  }
+  return levels;
+}
+
+// ---------------------------------------------------------------------------
+// GLB Patcher + Resident Texture Normalizer (stamps alphaMode, Castano foliage
+// extras, strips KHR_materials_transmission, and caps non-SVT textures to 1K 8-bit)
+// ---------------------------------------------------------------------------
+async function patchGlbMaterials(rawGlbBuf) {
+  const magic = rawGlbBuf.readUInt32LE(0);
+  assert.equal(magic, 0x46546c67, "Invalid GLB magic");
+  const jsonLen = rawGlbBuf.readUInt32LE(12);
+  const jsonType = rawGlbBuf.readUInt32LE(16);
+  assert.equal(jsonType, 0x4e4f534a, "Expected JSON chunk");
+  const doc = JSON.parse(rawGlbBuf.subarray(20, 20 + jsonLen).toString("utf8"));
+  const binChunkStart = 20 + jsonLen;
+  const binLen = rawGlbBuf.readUInt32LE(binChunkStart);
+  const origBinData = rawGlbBuf.subarray(binChunkStart + 8, binChunkStart + 8 + binLen);
+
+  const patchedInfo = {
+    foliageNames: [],
+    fenceNames: [],
+    glassNames: []
+  };
+
+  // Strip transmission/volume (unsupported offline) AND specular/ior (unifies shader permutations & slashes cold startup!)
+  const STRIP_EXTENSIONS = new Set([
+    "KHR_materials_transmission",
+    "KHR_materials_volume",
+    "KHR_materials_specular",
+    "KHR_materials_ior"
+  ]);
+  if (Array.isArray(doc.extensionsUsed)) {
+    doc.extensionsUsed = doc.extensionsUsed.filter((e) => !STRIP_EXTENSIONS.has(e));
+  }
+  if (Array.isArray(doc.extensionsRequired)) {
+    doc.extensionsRequired = doc.extensionsRequired.filter((e) => !STRIP_EXTENSIONS.has(e));
+  }
+
+  for (const mat of doc.materials ?? []) {
+    if (mat.extensions) {
+      for (const ext of STRIP_EXTENSIONS) delete mat.extensions[ext];
+      if (Object.keys(mat.extensions).length === 0) delete mat.extensions;
+    }
+    const low = (mat.name ?? "").toLowerCase();
+    const isConiferFoliage = low.includes("fir_tree_01_twig") || low.includes("fir_sapling_medium_twigs");
+    const isShrubFoliage = low.includes("shrub_02");
+    const isChainlink = low.includes("modular_chainlink_fence_wire");
+    const hasEmissive = Array.isArray(mat.emissiveFactor) && mat.emissiveFactor.some((v) => v > 0.05);
+    const isWindowGlass = !hasEmissive && (low.includes("windows_glass") || low.endsWith("_glass"));
+
+    if (isConiferFoliage || isShrubFoliage) {
+      mat.alphaMode = "MASK";
+      mat.alphaCutoff = isConiferFoliage ? 0.24 : 0.30;
+      mat.doubleSided = true;
+      mat.pbrMetallicRoughness = mat.pbrMetallicRoughness ?? {};
+      // Richer Pacific Northwest dark evergreen spruce/fir albedo (eliminates washed-out pale olive crowns)
+      mat.pbrMetallicRoughness.baseColorFactor = isConiferFoliage
+        ? [0.58, 0.74, 0.50, 1.0]
+        : [0.68, 0.80, 0.54, 1.0];
+      mat.pbrMetallicRoughness.roughnessFactor = 0.74;
+      mat.extras = {
+        ...(mat.extras ?? {}),
+        eengineFoliage: {
+          preserveCoverage: true,
+          translucencyWeight: isConiferFoliage ? 0.54 : 0.46
+        }
+      };
+      patchedInfo.foliageNames.push(mat.name);
+    } else if (isChainlink) {
+      // Crisp galvanized steel diamond wire without mip-boost blotches!
+      mat.alphaMode = "MASK";
+      mat.alphaCutoff = 0.48;
+      mat.doubleSided = true;
+      mat.pbrMetallicRoughness = mat.pbrMetallicRoughness ?? {};
+      mat.pbrMetallicRoughness.baseColorFactor = [0.66, 0.68, 0.70, 1.0];
+      mat.pbrMetallicRoughness.metallicFactor = 0.68;
+      mat.pbrMetallicRoughness.roughnessFactor = 0.45;
+      patchedInfo.fenceNames.push(mat.name);
+    } else if (isWindowGlass) {
+      mat.alphaMode = "BLEND";
+      mat.doubleSided = true;
+      if (mat.pbrMetallicRoughness) {
+        mat.pbrMetallicRoughness.roughnessFactor = Math.min(0.08, mat.pbrMetallicRoughness.roughnessFactor ?? 0.05);
+      }
+      patchedInfo.glassNames.push(mat.name);
+    } else {
+      mat.alphaMode = "OPAQUE";
+      // Solid opaque architecture/rocks/props share one single-sided MaterialProgram (faster shader compile & better backface culling!)
+      const needsTwoSided = low.includes("covered_car") || low.includes("crate_cloth");
+      mat.doubleSided = needsTwoSided;
+    }
+  }
+
+  // Downsample oversized (>1024px) or 16-bit non-SVT resident images to crisp 1024x1024 8-bit
+  // so every resident BC7/BC5 item stays well below EEngine's 4 MiB encoded item limit and
+  // keeps VRAM & AssetRelease download footprint compact!
+  const imgBvIndices = new Set((doc.images ?? []).map((img) => img.bufferView).filter((v) => v !== undefined));
+  const newCollector = new BinaryCollector();
+  const newBufferViews = [];
+  let resizedCount = 0;
+
+  for (let i = 0; i < (doc.bufferViews ?? []).length; i++) {
+    const bv = doc.bufferViews[i];
+    const start = bv.byteOffset ?? 0;
+    const slice = origBinData.subarray(start, start + bv.byteLength);
+
+    if (!imgBvIndices.has(i)) {
+      const s = newCollector.append(slice, 4);
+      newBufferViews.push({ ...bv, byteOffset: s.offset, byteLength: s.bytes });
+      continue;
+    }
+
+    const imgObj = doc.images.find((im) => im.bufferView === i);
+    const imgName = (imgObj?.name ?? "").toLowerCase();
+    const isSvtTerrain = imgName.includes("terrain-macro-albedo");
+    let outBuf = slice;
+    let outMime = imgObj?.mimeType ?? "image/png";
+
+    if (!isSvtTerrain && slice.byteLength > 1.2 * 1024 * 1024) {
+      const meta = await sharp(slice).metadata();
+      const maxDim = Math.max(meta.width ?? 0, meta.height ?? 0);
+      const is16Bit = meta.depth === "ushort";
+      if (maxDim > 1024 || is16Bit) {
+        const tgtW = Math.min(1024, meta.width ?? 1024);
+        const tgtH = Math.min(1024, meta.height ?? 1024);
+        const isLinear = /nor|arm|rough|ao|splat|metal/.test(imgName);
+        const hasAlpha = meta.hasAlpha || imgName.includes("rgba");
+        let pipe = sharp(slice).resize(tgtW, tgtH, {
+          fit: "fill",
+          kernel: isLinear ? sharp.kernel.mitchell : sharp.kernel.lanczos3
+        });
+        if (hasAlpha || isLinear) {
+          outBuf = await pipe.png({ compressionLevel: 6, bitdepth: 8 }).toBuffer();
+          outMime = "image/png";
+        } else {
+          outBuf = await pipe.jpeg({ quality: 92, chromaSubsampling: "4:4:4" }).toBuffer();
+          outMime = "image/jpeg";
+        }
+        if (imgObj) imgObj.mimeType = outMime;
+        resizedCount++;
+      }
+    }
+
+    const s = newCollector.append(outBuf, 4);
+    newBufferViews.push({ ...bv, byteOffset: s.offset, byteLength: s.bytes });
+  }
+
+  doc.bufferViews = newBufferViews;
+  doc.buffers = [{ byteLength: newCollector.byteLength }];
+  const binData = Buffer.concat(newCollector.chunks);
+
+  // Re-pack GLB cleanly with 4-byte padded JSON chunk
+  let jsonBytes = Buffer.from(JSON.stringify(doc), "utf8");
+  const jsonPad = (4 - (jsonBytes.length % 4)) % 4;
+  if (jsonPad > 0) jsonBytes = Buffer.concat([jsonBytes, Buffer.alloc(jsonPad, 0x20)]);
+  const binPad = (4 - (binData.length % 4)) % 4;
+  const binPadded = binPad > 0 ? Buffer.concat([binData, Buffer.alloc(binPad, 0)]) : binData;
+
+  const totalLen = 12 + 8 + jsonBytes.length + 8 + binPadded.length;
+  const header = Buffer.alloc(12);
+  header.writeUInt32LE(0x46546c67, 0);
+  header.writeUInt32LE(2, 4);
+  header.writeUInt32LE(totalLen, 8);
+
+  const jHdr = Buffer.alloc(8);
+  jHdr.writeUInt32LE(jsonBytes.length, 0);
+  jHdr.writeUInt32LE(0x4e4f534a, 4);
+
+  const bHdr = Buffer.alloc(8);
+  bHdr.writeUInt32LE(binPadded.length, 0);
+  bHdr.writeUInt32LE(0x004e4942, 4);
+
+  return {
+    doc,
+    patchedInfo: { ...patchedInfo, resizedCount },
+    glbBytes: Buffer.concat([header, jHdr, jsonBytes, bHdr, binPadded])
+  };
+}
+
+async function readReleaseBlobJson(releaseDir, rows, shaHex) {
+  const row = rows.find((r) => r.id === shaHex);
+  assert.ok(row, `Release row missing for ${shaHex}`);
+  const shardPath = resolve(releaseDir, row.uri);
+  const shardBuf = await readFile(shardPath);
+  const offset = Number(BigInt(row.offset));
+  const slice = shardBuf.subarray(offset, offset + row.bytes);
+  return JSON.parse(slice.toString("utf8"));
+}
+
+// ===========================================================================
+// MAIN 5-STAGE PIPELINE
+// ===========================================================================
+async function main() {
+  const tAll = performance.now();
+  await mkdir(workDir, { recursive: true });
+  await mkdir(prepTexDir, { recursive: true });
+  await mkdir(cookedDir, { recursive: true });
+
+  // -------------------------------------------------------------------------
+  // STAGE 0: Ensure Poly Haven CC0 photogrammetry sources are present
+  // -------------------------------------------------------------------------
+  const manifestPath = join(srcRoot, "polyhaven-manifest.json");
+  let manifest;
+  if (!existsSync(manifestPath)) {
+    manifest = await fetchAllPolyHavenAssets();
+  } else {
+    manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+  }
+  const rawSourceBytes = await dirSizeBytes(srcRoot);
+
+  // -------------------------------------------------------------------------
+  // STAGE 1: Terrain field, 4K macro albedo, 512px splat map & RGBA alpha PNGs
+  // -------------------------------------------------------------------------
+  const tStage1 = performance.now();
+  console.log(`[prepare:procedural-frontier] Stage 1: Synthesizing 220m alpine terrain (seed=${WORLD_SEED}) & alpha-baked PNGs...`);
+  const terrain = generateFrontierTerrainField(WORLD_SEED);
+  const scatter = generateFrontierScatterPlan(terrain, WORLD_SEED);
+
+  const heightsBinPath = join(workDir, "terrain-heights.f32");
+  await atomicWrite(heightsBinPath, Buffer.from(terrain.heights.buffer, terrain.heights.byteOffset, terrain.heights.byteLength));
+
+  // Synthesize 2K/4K macro terrain albedo + 512px root albedo + 512px splat map from real Poly Haven 2K terrain textures!
+  const tTex = manifest.textures;
+  const [meadowTile, forestTile, gravelTile, rockTile, meadowMean, forestMean, trailMean] = await Promise.all([
+    decodeRgbaResized(tTex.aerial_grass_rock.maps.diffuse, 512, true),
+    decodeRgbaResized(tTex.forest_ground_04.maps.diffuse, 512, true),
+    decodeRgbaResized(tTex.bicolour_gravel.maps.diffuse, 512, true),
+    decodeRgbaResized(tTex.dark_rock.maps.diffuse, 512, true),
+    computeLinearMeanRgb(tTex.aerial_grass_rock.maps.diffuse),
+    computeLinearMeanRgb(tTex.forest_ground_04.maps.diffuse),
+    computeLinearMeanRgb(tTex.bicolour_gravel.maps.diffuse)
+  ]);
+
+  const MACRO_RES = 2048; // 10cm/texel macro + 48x-60x 2K tiled BC7/BC5 detail = <0.4cm/texel crisp relief!
+  const macroRgba = new Uint8Array(MACRO_RES * MACRO_RES * 4);
+  const SPLAT_RES = 512;
+  const splatRgba = new Uint8Array(SPLAT_RES * SPLAT_RES * 4);
+  const rootAlbRgba = new Uint8Array(SPLAT_RES * SPLAT_RES * 4);
+
+  const sampleRegions = (vx, vz) => {
+    const fx = Math.max(0, Math.min(GRID_RES - 1.0001, vx * (GRID_RES - 1)));
+    const fz = Math.max(0, Math.min(GRID_RES - 1.0001, vz * (GRID_RES - 1)));
+    const ix = Math.floor(fx), iz = Math.floor(fz);
+    const tx = fx - ix, tz = fz - iz;
+    const o00 = (iz * GRID_RES + ix) * 4;
+    const o10 = o00 + 4;
+    const o01 = o00 + GRID_RES * 4;
+    const o11 = o01 + 4;
+    const ch = (c) =>
+      ((terrain.regions[o00 + c] * (1 - tx) + terrain.regions[o10 + c] * tx) * (1 - tz) +
+        (terrain.regions[o01 + c] * (1 - tx) + terrain.regions[o11 + c] * tx) * tz) /
+      255;
+    return [ch(0), ch(1), ch(2), ch(3)]; // gravel, forest, rock, meadow
+  };
+
+  for (let y = 0; y < MACRO_RES; y++) {
+    const vz = (y + 0.5) / MACRO_RES;
+    const ty = ((y * 3) & 511) * 512;
+    for (let x = 0; x < MACRO_RES; x++) {
+      const vx = (x + 0.5) / MACRO_RES;
+      const [wG, wF, wR, wM] = sampleRegions(vx, vz);
+      const tIdx = (ty + ((x * 3) & 511)) * 4;
+      const r =
+        srgbToLinear(gravelTile[tIdx]) * wG +
+        srgbToLinear(forestTile[tIdx]) * wF +
+        srgbToLinear(rockTile[tIdx]) * wR +
+        srgbToLinear(meadowTile[tIdx]) * wM;
+      const g =
+        srgbToLinear(gravelTile[tIdx + 1]) * wG +
+        srgbToLinear(forestTile[tIdx + 1]) * wF +
+        srgbToLinear(rockTile[tIdx + 1]) * wR +
+        srgbToLinear(meadowTile[tIdx + 1]) * wM;
+      const b =
+        srgbToLinear(gravelTile[tIdx + 2]) * wG +
+        srgbToLinear(forestTile[tIdx + 2]) * wF +
+        srgbToLinear(rockTile[tIdx + 2]) * wR +
+        srgbToLinear(meadowTile[tIdx + 2]) * wM;
+
+      // Deep rich Pacific Northwest forest floor & hillside contrast (eliminates washed-out tan hillsides)
+      const forestDarken = 1.0 - 0.22 * (wF + wR) - 0.10 * wM;
+      const shade = forestDarken * (0.90 + 0.12 * Math.sin(vx * 19.0 + vz * 11.0) * Math.cos(vz * 17.0 - vx * 9.0));
+      const o = (y * MACRO_RES + x) * 4;
+      macroRgba[o] = linearToSrgbU8(r * shade * 0.94);
+      macroRgba[o + 1] = linearToSrgbU8(g * shade * 1.02);
+      macroRgba[o + 2] = linearToSrgbU8(b * shade * 0.90);
+      macroRgba[o + 3] = 255;
+    }
+  }
+
+  for (let y = 0; y < SPLAT_RES; y++) {
+    const vz = (y + 0.5) / SPLAT_RES;
+    const my = Math.min(MACRO_RES - 1, Math.floor(vz * MACRO_RES));
+    for (let x = 0; x < SPLAT_RES; x++) {
+      const vx = (x + 0.5) / SPLAT_RES;
+      const mx = Math.min(MACRO_RES - 1, Math.floor(vx * MACRO_RES));
+      const [wG, wF, wR] = sampleRegions(vx, vz);
+      const o = (y * SPLAT_RES + x) * 4;
+      // Splat texture stored in ORM (R=trail/gravel, G=forest/rock, B=rock) -> 1-R-G = meadow turf!
+      splatRgba[o] = Math.round(Math.min(1, wG) * 255);
+      splatRgba[o + 1] = Math.round(Math.min(1, wF + wR * 0.7) * 255);
+      splatRgba[o + 2] = Math.round(Math.min(1, wR) * 255);
+      splatRgba[o + 3] = 255;
+
+      const mo = (my * MACRO_RES + mx) * 4;
+      rootAlbRgba[o] = macroRgba[mo];
+      rootAlbRgba[o + 1] = macroRgba[mo + 1];
+      rootAlbRgba[o + 2] = macroRgba[mo + 2];
+      rootAlbRgba[o + 3] = 255;
+    }
+  }
+
+  const terrainMacroPath = join(prepTexDir, "terrain-macro-albedo-2k.png");
+  const terrainSplatPath = join(prepTexDir, "terrain-splat-512.png");
+  await Promise.all([
+    sharp(Buffer.from(macroRgba), { raw: { width: MACRO_RES, height: MACRO_RES, channels: 4 } })
+      .png({ compressionLevel: 6 })
+      .toFile(terrainMacroPath),
+    sharp(Buffer.from(splatRgba), { raw: { width: SPLAT_RES, height: SPLAT_RES, channels: 4 } })
+      .png({ compressionLevel: 6 })
+      .toFile(terrainSplatPath)
+  ]);
+
+  // Pre-composite crisp edge-bled RGBA PNGs for every foliage & chainlink fence alpha cutout!
+  const mTex = (id, file) => join(dirname(manifest.models[id].gltfPath), "textures", file);
+  const preparedTextures = {
+    terrainMacroAlbedo: terrainMacroPath,
+    terrainSplatMap: terrainSplatPath,
+    firTallTwigRgba: await compositeRgbaAlphaPng(
+      mTex("fir_tree_01", "fir_tree_01_twig_diff_2k.jpg"),
+      manifest.models.fir_tree_01.alphaMaps.twig_alpha,
+      join(prepTexDir, "fir_tree_01_twig_rgba.png"),
+      1024
+    ),
+    firMidTwigRgba: await compositeRgbaAlphaPng(
+      mTex("fir_sapling_medium", "fir_sapling_medium_twigs_diff_1k.jpg"),
+      manifest.models.fir_sapling_medium.alphaMaps.twigs_alpha,
+      join(prepTexDir, "fir_sapling_medium_twigs_rgba.png"),
+      1024
+    ),
+    shrub02Rgba: await compositeRgbaAlphaPng(
+      mTex("shrub_02", "shrub_02_diff_1k.jpg"),
+      manifest.models.shrub_02.alphaMaps.alpha,
+      join(prepTexDir, "shrub_02_rgba.png"),
+      1024
+    ),
+    chainlinkWireRgba: await compositeRgbaAlphaPng(
+      mTex("modular_chainlink_fence", "modular_chainlink_fence_wire_diff_1k.jpg"),
+      manifest.models.modular_chainlink_fence.alphaMaps.wire_alpha,
+      join(prepTexDir, "chainlink_wire_rgba.png"),
+      1024
+    )
+  };
+
+  console.log(
+    `[prepare:procedural-frontier] Stage 1 done in ${((performance.now() - tStage1) / 1000).toFixed(1)}s: ` +
+      `trees=${scatter.trees.length}, shrubs=${scatter.shrubs.length}, boulders=${scatter.boulders.length}, ` +
+      `cliffs=${scatter.cliffs.length}, deadwood=${scatter.deadwood.length}`
+  );
+
+  // -------------------------------------------------------------------------
+  // STAGE 2: Blender 5.2 Headless Scene & Outpost Assembly
+  // -------------------------------------------------------------------------
+  const rawGlbPath = join(workDir, "frontier-scene-raw.glb");
+  const glbPath = join(workDir, "frontier-scene.glb");
+  const impostorBinPath = join(workDir, "impostor-sources.bin");
+  const impostorJsonPath = join(workDir, "impostor-sources.json");
+  const gcBinPath = join(workDir, "gc-meshes.bin");
+  const gcJsonPath = join(workDir, "gc-meshes.json");
+  const assemblyMetaPath = join(workDir, "frontier-assembly-meta.json");
+  const blenderCfgPath = join(workDir, "blender-config.json");
+
+  await atomicWrite(
+    blenderCfgPath,
+    JSON.stringify(
+      {
+        padY: PAD_Y,
+        worldSize: WORLD_SIZE,
+        worldOrigin: WORLD_ORIGIN,
+        gridRes: GRID_RES,
+        heightsBinPath,
+        manifest,
+        preparedTextures,
+        utilityPoles: UTILITY_POLE_SPOTS,
+        scatter,
+        glbOut: rawGlbPath,
+        impostorBinOut: impostorBinPath,
+        impostorJsonOut: impostorJsonPath,
+        gcBinOut: gcBinPath,
+        gcJsonOut: gcJsonPath,
+        assemblyMetaOut: assemblyMetaPath
+      },
+      null,
+      2
+    )
+  );
+
+  const tStage2 = performance.now();
+  if (!flags.has("--skip-blender") || !existsSync(rawGlbPath) || !existsSync(assemblyMetaPath)) {
+    console.log(`[prepare:procedural-frontier] Stage 2: Running Blender 5.2 assembly (${BLENDER_BIN})...`);
+    assert.ok(existsSync(BLENDER_BIN), `Blender not found at ${BLENDER_BIN}`);
+    await runSubprocess(BLENDER_BIN, [
+      "--background",
+      "--python-exit-code",
+      "1",
+      "--python",
+      join(here, "assemble-frontier.py"),
+      "--",
+      blenderCfgPath
+    ]);
+    console.log(`[prepare:procedural-frontier] Stage 2 done in ${((performance.now() - tStage2) / 1000).toFixed(1)}s`);
+  } else {
+    console.log("[prepare:procedural-frontier] Stage 2: Reusing existing Blender output (--skip-blender).");
+  }
+
+  const assemblyMeta = JSON.parse(await readFile(assemblyMetaPath, "utf8"));
+  const rawGlbBuf = await readFile(rawGlbPath);
+  const { doc: patchedDoc, patchedInfo, glbBytes } = await patchGlbMaterials(rawGlbBuf);
+  await atomicWrite(glbPath, glbBytes);
+  const glbHash = sha256(glbBytes);
+  console.log(
+    `[prepare:procedural-frontier] Patched GLB (${(glbBytes.length / (1024 * 1024)).toFixed(1)} MiB, ` +
+      `resized=${patchedInfo.resizedCount}): foliage=${patchedInfo.foliageNames.length}, ` +
+      `fence=${patchedInfo.fenceNames.length}, glass=${patchedInfo.glassNames.length}`
+  );
+
+  // -------------------------------------------------------------------------
+  // STAGE 3: Native EEngine Offline Cook (OEGPACK V5 + Resident BC7/BC5 + SVT)
+  // -------------------------------------------------------------------------
+  const tStage3 = performance.now();
+  if (!flags.has("--skip-scene-cook") || !existsSync(join(cookOutDir, "release.json"))) {
+    console.log("[prepare:procedural-frontier] Stage 3: Running EEngine native offline cook (main_terrain SVT + BC7/BC5 --fixed)...");
+    await rm(cookOutDir, { recursive: true, force: true });
+    await cookOfflineScene({
+      input: glbPath,
+      output: cookOutDir,
+      cas: join(workDir, "cas"),
+      workers: 4,
+      prepareConcurrency: 4,
+      cookThreads: 4,
+      tiled: false,
+      virtualMaterials: ["main_terrain"],
+      cookMode: "fixed",
+      assemblyBaseBytes: 1280 * 1024 * 1024,
+      domainCapacityBytes: 1536 * 1024 * 1024,
+      memoryLimit: 4096 * 1024 * 1024,
+      assemblyMemoryBudget: 4096 * 1024 * 1024
+    });
+  } else {
+    console.log("[prepare:procedural-frontier] Stage 3: Reusing existing scene cook (--skip-scene-cook).");
+  }
+
+  await Promise.all([
+    rm(join(cookedDir, "shards"), { recursive: true, force: true }),
+    rm(join(cookedDir, "locators"), { recursive: true, force: true }),
+    rm(join(cookedDir, "release.json"), { force: true })
+  ]);
+  await publishScenePackage(cookOutDir, cookedDir);
+  const geometryCook = JSON.parse(await readFile(join(cookOutDir, "geometry-cook.json"), "utf8"));
+  const verifiedRelease = await verifyAssetRelease(cookedDir);
+  const sceneProduct = await readReleaseBlobJson(cookedDir, verifiedRelease.rows, verifiedRelease.root.scene);
+  const materialProduct = await readReleaseBlobJson(cookedDir, verifiedRelease.rows, sceneProduct.material);
+
+  const liveMaterials = [
+    ...new Set(geometryCook.prototypes.flatMap((p) => p.domains.map((d) => d.material)))
+  ].sort((a, b) => a - b);
+  assert.equal(liveMaterials.length, materialProduct.instances.length);
+  const gltfToCookedMaterial = new Map(liveMaterials.map((gltfMatIdx, slot) => [gltfMatIdx, slot]));
+
+  const gltfMaterialNames = (patchedDoc.materials ?? []).map((m) => m.name ?? "");
+  const foliageMaterialIndices = [];
+  const firMaterialIndices = [];
+  const glassMaterialIndices = [];
+  const terrainMaterialIndices = {};
+
+  for (let slot = 0; slot < liveMaterials.length; slot++) {
+    const matName = gltfMaterialNames[liveMaterials[slot]];
+    const low = matName.toLowerCase();
+    if (low.includes("fir_tree_01_twig") || low.includes("fir_sapling_medium_twigs") || low.includes("shrub_02")) {
+      foliageMaterialIndices.push(slot);
+      if (low.includes("fir_")) firMaterialIndices.push(slot);
+    }
+    if (patchedInfo.glassNames.includes(matName)) glassMaterialIndices.push(slot);
+    if (matName === "main_terrain") terrainMaterialIndices.main = slot;
+    else if (matName === "terrain_detail_meadow") terrainMaterialIndices.detailMeadow = slot;
+    else if (matName === "terrain_detail_forest") terrainMaterialIndices.detailForest = slot;
+    else if (matName === "terrain_detail_trail") terrainMaterialIndices.detailTrail = slot;
+  }
+
+  // Map glTF mesh name -> cooked modelIndex (for exact ImpostorProxyFollower bindings!)
+  const meshNameToGltfIdx = new Map();
+  (patchedDoc.meshes ?? []).forEach((m, i) => {
+    if (m.name) meshNameToGltfIdx.set(m.name, i);
+  });
+  const meshToModelIndex = new Map();
+  const modelKeyToIndex = new Map();
+  for (const proto of geometryCook.prototypes) {
+    const key = JSON.stringify(
+      proto.domains.map((d) => [d.asset, gltfToCookedMaterial.get(d.material), d.sourcePrimitive])
+    );
+    let modelIndex = modelKeyToIndex.get(key);
+    if (modelIndex === undefined) {
+      modelIndex = modelKeyToIndex.size;
+      modelKeyToIndex.set(key, modelIndex);
+    }
+    meshToModelIndex.set(proto.mesh, modelIndex);
+  }
+  assert.equal(modelKeyToIndex.size, sceneProduct.models.length);
+
+  console.log(
+    `[prepare:procedural-frontier] Stage 3 done in ${((performance.now() - tStage3) / 1000).toFixed(1)}s: ` +
+      `releaseId=${verifiedRelease.root.releaseId.slice(0, 12)}..., ${sceneProduct.models.length} models, ` +
+      `${sceneProduct.placements} placements, foliageMats=${JSON.stringify(foliageMaterialIndices)}, ` +
+      `terrainMats=${JSON.stringify(terrainMaterialIndices)}`
+  );
+
+  // -------------------------------------------------------------------------
+  // STAGE 4: Headless Chrome WebGPU Bake of 6 Photogrammetry Whole-Tree 8x8 Impostors
+  // -------------------------------------------------------------------------
+  const tStage4 = performance.now();
+  const impSourcesJson = JSON.parse(await readFile(impostorJsonPath, "utf8"));
+  let bakedImpostorMeta;
+  if (
+    !flags.has("--skip-impostors") ||
+    !existsSync(join(cookedDir, "impostors-meta.json")) ||
+    !existsSync(join(cookedDir, "impostors-atlas.bin.gz"))
+  ) {
+    console.log(
+      `[prepare:procedural-frontier] Stage 4: Baking ${impSourcesJson.impostors.length} photogrammetry whole-tree impostors (8x8 @ 128px, 64-ray AO + 16³ volume)...`
+    );
+    const { createServer } = await import(
+      pathToFileURL(resolve(root, "validation/node_modules/vite/dist/node/index.js")).href
+    );
+    const { chromium } = await import(
+      pathToFileURL(resolve(root, "validation/node_modules/playwright-core/index.mjs")).href
+    );
+
+    const gridSize = 8;
+    const cellSize = 128;
+    const atlasSize = gridSize * cellSize;
+    const planeBytes = atlasSize * atlasSize * 4;
+    const canopyVolumeBytes = 16 * 16 * 16 * 2;
+    const expectedUploadBytes = planeBytes * 4 + canopyVolumeBytes;
+    const layerBuffers = new Array(impSourcesJson.impostors.length);
+    const layerMetas = new Array(impSourcesJson.impostors.length);
+    const impGeomBuf = await readFile(impostorBinPath);
+
+    // Map unique texture disk paths to clean HTTP route IDs for the local baker server
+    const texFileMap = new Map();
+    const registerTex = (absPath) => {
+      if (!absPath || !existsSync(absPath)) return null;
+      const norm = resolve(absPath);
+      for (const [k, v] of texFileMap.entries()) {
+        if (v === norm) return k;
+      }
+      const key = `tex_${texFileMap.size}.png`;
+      texFileMap.set(key, norm);
+      return key;
+    };
+
+    const bakerJobSpec = {
+      gridSize,
+      cellSize,
+      impostors: impSourcesJson.impostors.map((sp) => ({
+        layerIndex: sp.layerIndex,
+        name: sp.name,
+        trunkMeshName: sp.trunkMeshName,
+        canopyMeshName: sp.canopyMeshName,
+        alphaCutoff: sp.alphaCutoff ?? 0.34,
+        submeshes: sp.submeshes.map((sub) => ({
+          ...sub,
+          albedoKey: registerTex(sub.albedoPath),
+          normalKey: registerTex(sub.normalPath)
+        }))
+      }))
+    };
+
+    const engineSrcRoot = resolve(root, "engine/src").replaceAll("\\", "/");
+    const bakerTsCode = `
+import {
+  DataType,
+  DrawSide,
+  Geometry,
+  Renderer,
+  StandardMaterial,
+  Texture,
+  TextureImage,
+  TransparencyMode
+} from "${engineSrcRoot}/index.ts";
+import { Attribute } from "${engineSrcRoot}/geometry/Attribute.ts";
+import { GeometryAttribute } from "${engineSrcRoot}/geometry/GeometryAttribute.ts";
+import { GeometryBuilder } from "${engineSrcRoot}/geometry/GeometryBuilder.ts";
+
+const texCache = new Map<string, Texture>();
+async function loadTexture(key: string, isSrgb: boolean): Promise<Texture> {
+  const ck = key + ":" + (isSrgb ? "s" : "l");
+  const cached = texCache.get(ck);
+  if (cached) return cached;
+  const res = await fetch("/__tex/" + key);
+  if (!res.ok) throw new Error("Failed texture fetch " + key + ": " + res.status);
+  const bmp = await createImageBitmap(await res.blob());
+  const off = new OffscreenCanvas(bmp.width, bmp.height);
+  const ctx = off.getContext("2d", { willReadFrequently: true })!;
+  ctx.drawImage(bmp, 0, 0);
+  const rgba = new Uint8Array(ctx.getImageData(0, 0, bmp.width, bmp.height).data.buffer);
+  const w = bmp.width, h = bmp.height;
+  bmp.close();
+  const img = TextureImage.fromArrayBuffer(rgba.buffer, 4, DataType.Uint8, w, h, 1);
+  img.normalized = true;
+  img.color_space = isSrgb ? 1 : 0;
+  const tex = Texture.from(img);
+  texCache.set(ck, tex);
+  return tex;
+}
+
+async function runBake(): Promise<number> {
+  const canvas = document.querySelector<HTMLCanvasElement>("#c")!;
+  const context = canvas.getContext("webgpu");
+  if (!context) throw new Error("Headless WebGPU unavailable");
+  const renderer = new Renderer({
+    enableVsm: false,
+    enablePhysicalEnvironment: false,
+    ambientOcclusion: { enabled: false },
+    screenSpaceReflections: { enabled: false },
+    globalIllumination: { enabled: false }
+  });
+  await renderer.initialize({ context });
+  renderer.resize(256, 256);
+
+  const [spec, geomBuf] = await Promise.all([
+    fetch("/__bake-spec.json").then((r) => r.json()),
+    fetch("/__imp-geom.bin").then((r) => r.arrayBuffer())
+  ]);
+
+  for (const item of spec.impostors) {
+    const bakeSubmeshes = [];
+    for (const sub of item.submeshes) {
+      const pos = new Float32Array(geomBuf, sub.posOff, sub.posBytes / 4);
+      const norm = new Float32Array(geomBuf, sub.normOff, sub.normBytes / 4);
+      const uv = new Float32Array(geomBuf, sub.uvOff, sub.uvBytes / 4);
+      const idx = new Uint32Array(geomBuf, sub.idxOff, sub.idxBytes / 4);
+      const builder = new GeometryBuilder();
+      builder.name = sub.name;
+      builder.index = Attribute.from(idx, 1, "index");
+      builder.addAttribute(Attribute.from(pos, 3, GeometryAttribute.Position));
+      builder.addAttribute(Attribute.from(norm, 3, GeometryAttribute.Normal));
+      builder.addAttribute(Attribute.from(uv, 2, GeometryAttribute.Uv0));
+      builder.computeTangents();
+      const geom = new Geometry(builder.toSourceGeometry({ sourceId: "fr-bake:" + sub.name }));
+      const mat = new StandardMaterial();
+      mat.name = sub.name;
+      if (sub.albedoKey) mat.texture_albedo = await loadTexture(sub.albedoKey, true);
+      if (sub.normalKey) mat.texture_normal = await loadTexture(sub.normalKey, false);
+      mat.roughness_factor = sub.isFoliage ? 0.74 : 0.88;
+      mat.metallic_factor = 0.0;
+      if (sub.isFoliage) {
+        mat.diffuse_color.set(0.58, 0.74, 0.50, 1.0);
+        mat.transparency_mode = TransparencyMode.AlphaTested;
+        mat.alpha_method = "threshold";
+        mat.alpha_cutoff = 0.24;
+        mat.draw_side = DrawSide.Double;
+        mat.translucency_color.set(0.42, 0.72, 0.14, 1);
+        mat.translucency_weight = 0.54;
+        mat.subsurface_power = 7.5;
+        mat.subsurface_thickness = 0.28;
+      }
+      bakeSubmeshes.push({ geometry: geom, material: mat });
+    }
+    const handle = renderer.bakeOctahedralImpostor(bakeSubmeshes, {
+      gridSize: spec.gridSize,
+      cellSize: spec.cellSize,
+      alphaCutoff: item.alphaCutoff
+    });
+    const planes = await renderer.readbackOctahedralImpostorMip0(handle);
+    const pBytes = planes.albedoAlphaMip0.byteLength;
+    const volBytes = new Uint8Array(
+      planes.canopyVolumeWords.buffer,
+      planes.canopyVolumeWords.byteOffset,
+      planes.canopyVolumeWords.byteLength
+    );
+    const combined = new Uint8Array(pBytes * 4 + volBytes.byteLength);
+    combined.set(planes.albedoAlphaMip0, 0);
+    combined.set(planes.normalDepthMip0, pBytes);
+    combined.set(planes.ormSssMip0, pBytes * 2);
+    combined.set(planes.canopyVisMip0, pBytes * 3);
+    combined.set(volBytes, pBytes * 4);
+
+    const metaHeader = encodeURIComponent(JSON.stringify({
+      layerIndex: item.layerIndex,
+      trunkMeshName: item.trunkMeshName,
+      canopyMeshName: item.canopyMeshName,
+      name: item.name,
+      center: Array.from(handle.center),
+      radius: handle.radius,
+      alphaCutoff: handle.alphaCutoff,
+      subsurfaceColor: Array.from(handle.subsurfaceColor),
+      subsurfaceWeight: handle.subsurfaceWeight,
+      subsurfacePower: handle.subsurfacePower,
+      subsurfaceThickness: handle.subsurfaceThickness,
+      depthScale: handle.depthScale
+    }));
+    const up = await fetch("/__upload-layer?idx=" + item.layerIndex + "&meta=" + metaHeader, {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: combined
+    });
+    if (!up.ok) throw new Error("Upload failed for layer " + item.layerIndex);
+  }
+  renderer.destroy();
+  return spec.impostors.length;
+}
+Object.assign(window, { __runOfflineImpostorBake: runBake });
+`;
+    const bakerDir = join(workDir, "baker-app");
+    await mkdir(bakerDir, { recursive: true });
+    await writeFile(join(bakerDir, "baker.ts"), bakerTsCode, "utf8");
+    await writeFile(
+      join(bakerDir, "baker.html"),
+      `<!doctype html><html><head><link rel="icon" href="data:,"></head><body><canvas id="c" width="256" height="256"></canvas><script type="module" src="/baker.ts"></script></body></html>`,
+      "utf8"
+    );
+
+    const bakeServerPlugin = {
+      name: "procedural-frontier-baker-io",
+      configureServer(server) {
+        server.middlewares.use((req, res, next) => {
+          const url = new URL(req.url ?? "/", "http://127.0.0.1");
+          if (url.pathname === "/favicon.ico") {
+            res.statusCode = 204;
+            res.end();
+            return;
+          }
+          if (url.pathname === "/__bake-spec.json") {
+            res.setHeader("Content-Type", "application/json");
+            res.end(JSON.stringify(bakerJobSpec));
+            return;
+          }
+          if (url.pathname === "/__imp-geom.bin") {
+            res.setHeader("Content-Type", "application/octet-stream");
+            res.end(impGeomBuf);
+            return;
+          }
+          if (url.pathname.startsWith("/__tex/")) {
+            const key = url.pathname.slice("/__tex/".length);
+            const absPath = texFileMap.get(key);
+            if (!absPath) {
+              res.statusCode = 404;
+              res.end("Not found");
+              return;
+            }
+            sharp(absPath)
+              .png({ compressionLevel: 2 })
+              .toBuffer()
+              .then((buf) => {
+                res.setHeader("Content-Type", "image/png");
+                res.end(buf);
+              })
+              .catch(() => {
+                res.statusCode = 500;
+                res.end("Decode error");
+              });
+            return;
+          }
+          if (url.pathname === "/__upload-layer" && req.method === "POST") {
+            const idx = Number(url.searchParams.get("idx"));
+            const meta = JSON.parse(decodeURIComponent(url.searchParams.get("meta") ?? "{}"));
+            const parts = [];
+            req.on("data", (c) => parts.push(c));
+            req.on("end", () => {
+              const body = Buffer.concat(parts);
+              if (body.byteLength !== expectedUploadBytes) {
+                res.statusCode = 400;
+                res.end(`Expected ${expectedUploadBytes} bytes, got ${body.byteLength}`);
+                return;
+              }
+              layerBuffers[idx] = body;
+              layerMetas[idx] = meta;
+              res.statusCode = 200;
+              res.end("ok");
+            });
+            return;
+          }
+          next();
+        });
+      }
+    };
+
+    const server = await createServer({
+      root: bakerDir,
+      configFile: false,
+      plugins: [bakeServerPlugin],
+      server: { host: "127.0.0.1", port: 0, fs: { allow: [root, bakerDir] } },
+      optimizeDeps: { noDiscovery: true },
+      logLevel: "error"
+    });
+    let browser;
+    try {
+      await server.listen();
+      const port = server.httpServer.address().port;
+      browser = await chromium.launch({
+        executablePath: "C:/Program Files/Google/Chrome/Application/chrome.exe",
+        headless: true,
+        ignoreDefaultArgs: [
+          "--enable-unsafe-swiftshader",
+          "--no-sandbox",
+          "--unsafely-disable-devtools-self-xss-warnings"
+        ]
+      });
+      const page = await browser.newPage();
+      const pageErrors = [];
+      page.on("pageerror", (e) => pageErrors.push(String(e)));
+      page.on("console", (m) => {
+        if (m.type() === "error") pageErrors.push(m.text());
+      });
+      await page.goto(`http://127.0.0.1:${port}/baker.html`, { waitUntil: "domcontentloaded" });
+      await page.waitForFunction(() => typeof window.__runOfflineImpostorBake === "function", { timeout: 60000 });
+      const count = await page.evaluate(() => window.__runOfflineImpostorBake());
+      assert.equal(count, impSourcesJson.impostors.length);
+      if (pageErrors.length > 0) throw new Error(`Offline impostor baker errors:\n${pageErrors.join("\n")}`);
+    } finally {
+      if (browser) await browser.close();
+      await server.close();
+    }
+
+    const atlasCollector = new BinaryCollector();
+    const layersOut = [];
+    for (let i = 0; i < impSourcesJson.impostors.length; i++) {
+      const buf = layerBuffers[i];
+      const m = layerMetas[i];
+      assert.ok(buf && m, `Missing baked impostor layer ${i}`);
+      const albSlice = atlasCollector.append(buf.subarray(0, planeBytes), 4);
+      const ndSlice = atlasCollector.append(buf.subarray(planeBytes, planeBytes * 2), 4);
+      const ormSlice = atlasCollector.append(buf.subarray(planeBytes * 2, planeBytes * 3), 4);
+      const visSlice = atlasCollector.append(buf.subarray(planeBytes * 3, planeBytes * 4), 4);
+      const volSlice = atlasCollector.append(buf.subarray(planeBytes * 4, expectedUploadBytes), 4);
+      layersOut.push({
+        ...m,
+        albedoOffset: albSlice.offset,
+        normalDepthOffset: ndSlice.offset,
+        ormSssOffset: ormSlice.offset,
+        canopyVisOffset: visSlice.offset,
+        canopyVolumeOffset: volSlice.offset,
+        canopyVolumeBytes,
+        planeBytes
+      });
+    }
+    const rawAtlas = Buffer.concat(atlasCollector.chunks);
+    const gzAtlas = gzipSync(rawAtlas, { level: 6 });
+    await atomicWrite(join(cookedDir, "impostors-atlas.bin.gz"), gzAtlas);
+    bakedImpostorMeta = {
+      schema: "eengine-octahedral-impostors-v2",
+      gridSize,
+      cellSize,
+      atlasSize,
+      rawBytes: rawAtlas.byteLength,
+      gzipBytes: gzAtlas.byteLength,
+      sha256Raw: sha256(rawAtlas),
+      layers: layersOut
+    };
+    await atomicWrite(join(cookedDir, "impostors-meta.json"), JSON.stringify(bakedImpostorMeta, null, 2));
+    console.log(
+      `[prepare:procedural-frontier] Stage 4 done in ${((performance.now() - tStage4) / 1000).toFixed(1)}s: ` +
+        `${layersOut.length} photogrammetry 8x8@128px 64-ray AO impostors (${(gzAtlas.byteLength / (1024 * 1024)).toFixed(2)} MiB gz)`
+    );
+  } else {
+    bakedImpostorMeta = JSON.parse(await readFile(join(cookedDir, "impostors-meta.json"), "utf8"));
+  }
+
+  // -------------------------------------------------------------------------
+  // STAGE 5: Channel-B GroundCover Pack (8 Real Poly Haven 3D PBR Meshes!)
+  // -------------------------------------------------------------------------
+  const tStage5 = performance.now();
+  const GC_DENSITY_RES = 512;
+  const gcDensityRgba = computeFrontierGroundCoverDensityRgba({
+    width: GC_DENSITY_RES,
+    height: GC_DENSITY_RES,
+    originX: WORLD_ORIGIN,
+    originZ: WORLD_ORIGIN,
+    sizeX: WORLD_SIZE,
+    sizeZ: WORLD_SIZE,
+    gridRes: GRID_RES,
+    regions: terrain.regions,
+    roadMask: terrain.roadMask,
+    creekMask: terrain.creekMask,
+    padMask: terrain.padMask,
+    grassSeed: WORLD_SEED
+  });
+
+  const gcBin = new BinaryCollector();
+  const hfSlice = gcBin.append(terrain.heights, 4);
+  const densSlice = gcBin.append(gcDensityRgba, 4);
+  const rootAlbSlice = gcBin.append(rootAlbRgba, 4);
+  const regSlice = gcBin.append(terrain.regions, 4);
+  const roadSlice = gcBin.append(terrain.roadMask, 4);
+  const creekSlice = gcBin.append(terrain.creekMask, 4);
+  const padSlice = gcBin.append(terrain.padMask, 4);
+
+  const gcSrcJson = JSON.parse(await readFile(gcJsonPath, "utf8"));
+  const gcSrcBuf = await readFile(gcBinPath);
+  const gcMeshesOut = [];
+
+  for (const gm of gcSrcJson.meshes) {
+    const pos = gcSrcBuf.subarray(gm.posOff, gm.posOff + gm.posBytes);
+    const norm = gcSrcBuf.subarray(gm.normOff, gm.normOff + gm.normBytes);
+    const uv = gcSrcBuf.subarray(gm.uvOff, gm.uvOff + gm.uvBytes);
+    const idx = gcSrcBuf.subarray(gm.idxOff, gm.idxOff + gm.idxBytes);
+
+    const posS = gcBin.append(pos, 4);
+    const normS = gcBin.append(norm, 4);
+    const uvS = gcBin.append(uv, 4);
+    const idxS = gcBin.append(idx, 4);
+
+    const texSize = gm.key.startsWith("fern") ? 512 : 256;
+    const diffRgba = await decodeRgbaResized(gm.diffPath, texSize, true);
+    if (gm.alphaPath && existsSync(gm.alphaPath)) {
+      const aRgba = await decodeRgbaResized(gm.alphaPath, texSize, false);
+      let aMin = 255, aMax = 0;
+      for (let i = 3; i < aRgba.length; i += 4) {
+        if (aRgba[i] < aMin) aMin = aRgba[i];
+        if (aRgba[i] > aMax) aMax = aRgba[i];
+      }
+      const useA = aMax - aMin > 20;
+      for (let i = 0; i < texSize * texSize; i++) {
+        diffRgba[i * 4 + 3] = useA ? aRgba[i * 4 + 3] : aRgba[i * 4];
+      }
+    }
+    const albRgba = gm.alphaCutoff > 0 ? bleedRgbaOverAlpha(diffRgba, texSize, texSize, 14, 12) : diffRgba;
+    const albMips = buildCoveragePreservingMipChainCpu(albRgba, texSize, texSize, gm.alphaCutoff, 2.4);
+    const albMipMeta = albMips.map((m) => {
+      const s = gcBin.append(m.data, 4);
+      return { width: m.width, height: m.height, offset: s.offset, bytes: s.bytes };
+    });
+
+    let normMipMeta = null;
+    if (gm.normalPath && existsSync(gm.normalPath)) {
+      const normRgba = await decodeRgbaResized(gm.normalPath, texSize, false);
+      const normMips = buildNormalMipChainCpu(normRgba, texSize, texSize);
+      normMipMeta = normMips.map((m) => {
+        const s = gcBin.append(m.data, 4);
+        return { width: m.width, height: m.height, offset: s.offset, bytes: s.bytes };
+      });
+    }
+
+    gcMeshesOut.push({
+      key: gm.key,
+      name: gm.name,
+      alphaCutoff: gm.alphaCutoff,
+      vertexCount: gm.vertexCount,
+      indexCount: gm.indexCount,
+      posOffset: posS.offset, posBytes: posS.bytes,
+      normOffset: normS.offset, normBytes: normS.bytes,
+      uvOffset: uvS.offset, uvBytes: uvS.bytes,
+      idxOffset: idxS.offset, idxBytes: idxS.bytes,
+      albedoWidth: texSize,
+      albedoHeight: texSize,
+      albedoMips: albMipMeta,
+      normalMips: normMipMeta
+    });
+  }
+
+  const rawGcBin = Buffer.concat(gcBin.chunks);
+  const gzGcBin = gzipSync(rawGcBin, { level: 6 });
+  await atomicWrite(join(cookedDir, "ground-cover-baked.bin.gz"), gzGcBin);
+  const gcBakedMeta = {
+    schema: "eengine-procedural-ground-cover-v1",
+    rawBytes: rawGcBin.byteLength,
+    gzipBytes: gzGcBin.byteLength,
+    sha256Raw: sha256(rawGcBin),
+    terrain: {
+      originX: WORLD_ORIGIN,
+      originZ: WORLD_ORIGIN,
+      sizeX: WORLD_SIZE,
+      sizeZ: WORLD_SIZE,
+      gridRes: GRID_RES,
+      minHeight: terrain.minHeight,
+      maxHeight: terrain.maxHeight,
+      heightOffset: hfSlice.offset, heightBytes: hfSlice.bytes,
+      densityWidth: GC_DENSITY_RES, densityHeight: GC_DENSITY_RES,
+      densityOffset: densSlice.offset, densityBytes: densSlice.bytes,
+      albedoWidth: SPLAT_RES, albedoHeight: SPLAT_RES,
+      albedoOffset: rootAlbSlice.offset, albedoBytes: rootAlbSlice.bytes,
+      liveRegionsOffset: regSlice.offset, liveRegionsBytes: regSlice.bytes,
+      liveRoadOffset: roadSlice.offset, liveRoadBytes: roadSlice.bytes,
+      liveCreekOffset: creekSlice.offset, liveCreekBytes: creekSlice.bytes,
+      livePadOffset: padSlice.offset, livePadBytes: padSlice.bytes
+    },
+    meshes: gcMeshesOut
+  };
+  await atomicWrite(join(cookedDir, "ground-cover-baked.json"), JSON.stringify(gcBakedMeta, null, 2));
+
+  // Build exact modelIndex -> CookedModelImpostorBinding map for all 6 photogrammetry conifers!
+  const impostorByModel = {};
+  for (const layer of bakedImpostorMeta.layers) {
+    const boundsSphere = [layer.center[0], layer.center[1], layer.center[2], layer.radius];
+    const trunkGltfMesh = meshNameToGltfIdx.get(layer.trunkMeshName);
+    const canopyGltfMesh = meshNameToGltfIdx.get(layer.canopyMeshName);
+    const trunkModelIdx = trunkGltfMesh !== undefined ? meshToModelIndex.get(trunkGltfMesh) : undefined;
+    const canopyModelIdx = canopyGltfMesh !== undefined ? meshToModelIndex.get(canopyGltfMesh) : undefined;
+    if (trunkModelIdx !== undefined && canopyModelIdx !== undefined) {
+      impostorByModel[trunkModelIdx] = { layer: layer.layerIndex, boundsSphere };
+      impostorByModel[canopyModelIdx] = { layer: layer.layerIndex, boundsSphere, follower: true };
+    }
+  }
+
+  const cookedTotalBytes = await dirSizeBytes(cookedDir);
+  const compressionRatio = rawSourceBytes > 0 ? +(rawSourceBytes / Math.max(1, cookedTotalBytes)).toFixed(1) : 1.0;
+
+  const frontierMeta = {
+    schema: "eengine-procedural-frontier-offline-v2",
+    seed: WORLD_SEED,
+    releaseId: verifiedRelease.root.releaseId,
+    glbSha256: glbHash,
+    foliageMaterialIndices,
+    firMaterialIndices,
+    glassMaterialIndices,
+    terrainMaterialIndices,
+    impostorByModel,
+    terrainDetailMeans: {
+      meadow: meadowMean,
+      forest: forestMean,
+      trail: trailMean
+    },
+    lightAnchors: assemblyMeta.lightAnchors,
+    viewpoints: HERO_VIEWPOINTS,
+    stats: {
+      worldSizeMeters: WORLD_SIZE,
+      terrainGridRes: GRID_RES,
+      models: sceneProduct.models.length,
+      placements: sceneProduct.placements,
+      impostorSpecies: bakedImpostorMeta.layers.length,
+      groundCoverMeshes: gcMeshesOut.length,
+      totalUniqueTriangles: assemblyMeta.stats.uniqueTriangles,
+      trees: assemblyMeta.stats.trees,
+      shrubs: assemblyMeta.stats.shrubs,
+      boulders: assemblyMeta.stats.boulders,
+      cliffs: assemblyMeta.stats.cliffs,
+      deadwood: assemblyMeta.stats.deadwood,
+      rawSourceMiB: +(rawSourceBytes / (1024 * 1024)).toFixed(1),
+      cookedReleaseMiB: +(cookedTotalBytes / (1024 * 1024)).toFixed(1),
+      compressionRatio
+    }
+  };
+  await atomicWrite(join(cookedDir, "frontier-offline-meta.json"), JSON.stringify(frontierMeta, null, 2));
+
+  console.log(
+    `[prepare:procedural-frontier] ALL DONE in ${((performance.now() - tAll) / 1000).toFixed(1)}s -> ${cookedDir}\n` +
+      `  releaseId=${verifiedRelease.root.releaseId.slice(0, 12)}..., models=${sceneProduct.models.length}, ` +
+      `placements=${sceneProduct.placements}, uniqueTris=${assemblyMeta.stats.uniqueTriangles.toLocaleString()}\n` +
+      `  Scheme A+B footprint: ${frontierMeta.stats.rawSourceMiB} MiB raw Poly Haven photogrammetry -> ` +
+      `${frontierMeta.stats.cookedReleaseMiB} MiB cooked OEGPACK V5 + BC7/BC5 + Impostors + GC (${compressionRatio}x compression!)`
+  );
+}
+
+main().catch((err) => {
+  console.error("[prepare:procedural-frontier] FAILED:", err);
+  process.exit(1);
+});

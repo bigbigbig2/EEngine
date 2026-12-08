@@ -27,7 +27,7 @@ Bistro 与 Dungeon 默认使用低率 SSSR 和 `Fast` XeGTAO。可在「光照�
 | --- | --- | --- | --- |
 | `integrated/zorah-virtual-geometry` | 完整公开 Zorah v2（含山体）：16.27 亿唯一源面、16988 个原始节点；SSE 2、基础双方向光、WASD 漫游 | `yarn demo:zorah` | 5186 |
 | `integrated/sponza` | 完整离线 Sponza + Bistro 默认效果 + 生产 GI（性能档）；资产仅本地 | `yarn demo:sponza` | 5184 |
-| `integrated/procedural-frontier` | 零外部资产 WebGPU Compute 双题材 AAA 标杆：14 套 GPU Compute PBR 材质 + 硬表面 CAD 科幻前哨站与钢构中继塔 + 生物力学针叶林（实时 GPU Impostor）与风化巨岩 + 曲叶草海 + GI/XeGTAO/SSSR/VSM/全气象 | `npm --prefix examples run demo:procedural-frontier` | 5197 |
+| `integrated/procedural-frontier` | 方案 A+B 混合 AAA 摄影测量前哨站与高山针叶林：2.44 GiB Poly Haven CC0 扫描素材经 Blender 5.2 实例化装配 + OEGPACK V5 / BC7 / 2K SVT 压至 161.8 MiB（15.1×），含 5,056 实例、1,333 棵 8×8 Impostor 冷杉、10 层 GPU 曲叶草海与 3D 蕨类/苔藓、砖石研究站、钢构雷达塔、龙门行车与全气象 | `npm --prefix examples run prepare:procedural-frontier` → `demo:procedural-frontier` | 5197 |
 | `integrated/procedural-forest` | WickedEngine MIT 程序化四层阔叶混交林 + 全气象（W1–W7）：12 树种 8×8 64 射线 AO & `16³` 树冠体素 + 深度壳层光线步进 Impostor + 13 层 GPU 地被实时生态重算 | `npm --prefix examples run demo:procedural-forest` | 5189 |
 | `integrated/vegetation-forest` | 原版 Poly Haven 双通道 AAA 松林：4,008 整株树 + 46 树种 Impostor + 15 万+ GPU 草海/Bend SSS + M1 风/次表面 + M4 静动分离 VSM | `npm --prefix examples run demo:vegetation-forest` | 5188 |
 | `integrated/bistro-texture-compression` | Bistro Exterior + authored materials + BC texture product；默认 Cooked，`?mode=raw` 走浏览器 Raw cook | `yarn demo:bistro` | 5174 |
