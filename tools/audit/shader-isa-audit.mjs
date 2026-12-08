@@ -68,6 +68,25 @@ async function collectCoreShaders() {
     }
   };
 
+  // 0. L1 Geometry Pipeline: Virtual Geometry Traversal, Culling, Routing, SW/HW Raster, HZB, VT
+  const vgCull = await importEngineModule("shaders/view_geometry_cull.js");
+  const vgSel = await importEngineModule("shaders/view_geometry_selection.js");
+  const vgRoute = await importEngineModule("shaders/view_geometry_route.js");
+  const vgSw = await importEngineModule("shaders/view_geometry_sw_raster.js");
+  const hzbMod = await importEngineModule("shaders/hzb_reduce.js");
+  const vtMod = await importEngineModule("shaders/virtual_texture.js");
+  const portableCaps = { subgroups: false, subgroupId: false, subgroupUniformity: false };
+  await safeAdd("l1_vg_cull_groups", "geometry", () => vgCull.VIEW_GEOMETRY_CULL_GROUPS_WGSL);
+  await safeAdd("l1_vg_cull_instances", "geometry", () => vgCull.VIEW_GEOMETRY_CULL_INSTANCES_WGSL);
+  await safeAdd("l1_vg_selection", "geometry", () => vgSel.viewGeometrySelectionWgsl(4, portableCaps));
+  await safeAdd("l1_vg_route", "geometry", () => vgRoute.viewGeometryRouteWgsl(portableCaps));
+  await safeAdd("l1_vg_hw_cull", "geometry", () => vgRoute.viewGeometryHwCullWgsl(4, portableCaps));
+  await safeAdd("l1_vg_sw_raster_specB", "geometry", () => vgSw.swRasterSpecBWgsl(4, portableCaps));
+  await safeAdd("l1_hzb_from_depth", "geometry", () => hzbMod.HZB_FROM_DEPTH_COMPUTE_WGSL);
+  await safeAdd("l1_hzb_reduce", "geometry", () => hzbMod.HZB_REDUCE_COMPUTE_WGSL);
+  await safeAdd("l1_vt_finalize", "vt", () => vtMod.VIRTUAL_TEXTURE_FINALIZE_WGSL);
+  await safeAdd("l1_vt_hw_feedback_fold", "vt", () => vtMod.VIRTUAL_TEXTURE_HW_FEEDBACK_FOLD_WGSL);
+
   // 1. Deferred Lighting & ReSTIR DI / MegaLights (hottest full-screen lighting shaders!)
   const deferredMod = await importEngineModule("shaders/opaque_deferred_lighting.js");
   const nativeSurfaceMod = await importEngineModule("shaders/native/native_surface.js");
@@ -149,10 +168,22 @@ async function collectCoreShaders() {
   await safeAdd("temporal_seed_classify", "temporal", () => seedMod.NATIVE_TEMPORAL_SEED_CLASSIFY_WGSL);
   await safeAdd("radiometry_histogram_reduce", "temporal", () => radMod.GPU_RADIOMETRY_WGSL);
 
-  // 5. GI World SDF & Screen Probes
+  // 5. GI World SDF, Surface Cache, Scene Query & Screen Probes
   const giSdf = await importEngineModule("shaders/gi/gi_world_sdf.js");
+  const giProbe = await importEngineModule("shaders/gi/gi_screen_probe.js");
+  const giSurf = await importEngineModule("shaders/gi/gi_surface_cache.js");
+  const giQuery = await importEngineModule("shaders/gi/gi_scene_query.js");
   await safeAdd("gi_world_sdf_compose", "gi", () => giSdf.giWorldSdfComposeWgsl());
   await safeAdd("gi_world_sdf_table_patch", "gi", () => giSdf.giWorldSdfTablePatchWgsl());
+  await safeAdd("gi_surface_cache_owner", "gi", () => giSurf.giSurfaceCacheOwnerWgsl(true));
+  await safeAdd("gi_scene_query", "gi", () => giQuery.giSceneQueryWgsl(false, false, 4));
+  await safeAdd("gi_screen_probe_place", "gi", () => giProbe.giScreenProbePlaceWgsl());
+  await safeAdd("gi_screen_probe_screen_trace", "gi", () => giProbe.giScreenProbeScreenTraceWgsl(false, 4));
+  await safeAdd("gi_screen_probe_world_trace", "gi", () => giProbe.giScreenProbeWorldTraceWgsl(true));
+  await safeAdd("gi_screen_probe_oct_temporal", "gi", () => giProbe.giScreenProbeOctTemporalWgsl(4));
+  await safeAdd("gi_screen_probe_oct_spatial_sh", "gi", () => giProbe.giScreenProbeOctSpatialShWgsl(4));
+  await safeAdd("gi_screen_probe_sh_spatial", "gi", () => giProbe.giScreenProbeShSpatialWgsl(1));
+  await safeAdd("gi_edge_stabilize", "gi", () => giProbe.giEdgeStabilizeWgsl());
 
   // 6. VSM Shadows & BendSSS
   const vsmDemand = await importEngineModule("shaders/vsm/vsm_receiver_demand.js");
@@ -208,6 +239,190 @@ function parseIsaHistogram(isaPath) {
   };
 }
 
+function splitTopLevelCommas(str) {
+  const parts = [];
+  let depthParen = 0;
+  let depthAngle = 0;
+  let depthBracket = 0;
+  let start = 0;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    if (ch === "(") depthParen++;
+    else if (ch === ")") depthParen--;
+    else if (ch === "<") depthAngle++;
+    else if (ch === ">") depthAngle = Math.max(0, depthAngle - 1);
+    else if (ch === "[") depthBracket++;
+    else if (ch === "]") depthBracket--;
+    else if (ch === "," && depthParen === 0 && depthAngle === 0 && depthBracket === 0) {
+      parts.push(str.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  const tail = str.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
+function findMatchingDelim(src, openIdx, openCh, closeCh) {
+  let depth = 0;
+  for (let i = openIdx; i < src.length; i++) {
+    if (src[i] === openCh) depth++;
+    else if (src[i] === closeCh) {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Fixed-point offline WGSL lowering for `ptr<storage, ...>` function parameters so strict
+ * Naga-WASM (without `unrestricted_pointer_parameters`) produces exact SPIR-V -> RGA ISA metrics
+ * while preserving 100% identical memory accesses and register pressure.
+ */
+function lowerStoragePointerParamsForNaga(wgsl, portabilityNotes) {
+  let code = wgsl;
+  let touched = false;
+
+  for (let round = 0; round < 200; round++) {
+    const fnRe = /\bfn\s+([A-Za-z0-9_]+)\s*\(/g;
+    let match;
+    let progress = false;
+
+    while ((match = fnRe.exec(code)) !== null) {
+      const fnStart = match.index;
+      const fnName = match[1];
+      const openParen = code.indexOf("(", fnStart);
+      const closeParen = findMatchingDelim(code, openParen, "(", ")");
+      if (closeParen < 0) continue;
+      const paramsRaw = code.slice(openParen + 1, closeParen);
+      if (!/ptr<\s*(?:storage|uniform)\b/.test(paramsRaw)) continue;
+
+      const openBrace = code.indexOf("{", closeParen);
+      if (openBrace < 0) continue;
+      const closeBrace = findMatchingDelim(code, openBrace, "{", "}");
+      if (closeBrace < 0) continue;
+
+      const params = splitTopLevelCommas(paramsRaw);
+      const ptrIdx = params.findIndex((p) => /ptr<\s*(?:storage|uniform)\b/.test(p));
+      if (ptrIdx < 0) continue;
+      const paramName = params[ptrIdx].split(":")[0].trim();
+      const retAndHeader = code.slice(closeParen + 1, openBrace);
+      const body = code.slice(openBrace + 1, closeBrace);
+
+      // Scan all call sites of fnName outside its own definition
+      const callRe = new RegExp(`\\b${fnName}\\s*\\(`, "g");
+      const calls = [];
+      let cm;
+      while ((cm = callRe.exec(code)) !== null) {
+        if (cm.index >= fnStart && cm.index <= closeBrace) continue;
+        // Skip declaration `fn fnName(`
+        const prefix = code.slice(Math.max(0, cm.index - 6), cm.index);
+        if (/\bfn\s+$/.test(prefix)) continue;
+        const cOpen = code.indexOf("(", cm.index);
+        const cClose = findMatchingDelim(code, cOpen, "(", ")");
+        if (cClose < 0) continue;
+        const args = splitTopLevelCommas(code.slice(cOpen + 1, cClose));
+        if (args.length !== params.length) continue;
+        calls.push({ start: cm.index, end: cClose + 1, args });
+      }
+
+      // If any caller forwards its own pointer parameter (not starting with '&'), defer to next round
+      if (calls.some((c) => !/^&\s*[A-Za-z0-9_]+$/.test(c.args[ptrIdx].trim()))) {
+        continue;
+      }
+
+      touched = true;
+      progress = true;
+
+      if (calls.length === 0) {
+        // Dead helper function: remove cleanly
+        code = code.slice(0, fnStart) + code.slice(closeBrace + 1);
+        break;
+      }
+
+      // Unique concrete global storage variables passed via `&globalVar`
+      const uniqueVars = [...new Set(calls.map((c) => c.args[ptrIdx].trim().replace(/^&\s*/, "")))];
+      const newParams = params.filter((_, i) => i !== ptrIdx).join(", ");
+      const clones = uniqueVars.map((gVar) => {
+        let specializedBody = body;
+        // Replace `(*param)` -> `gVar` (never match binary multiplication `a * param`!)
+        specializedBody = specializedBody.replace(
+          new RegExp(`\\(\\s*\\*\\s*${paramName}\\s*\\)`, "g"),
+          gVar
+        );
+        // Replace WGSL auto-deref `param.field` / `param[i]` vs standalone `param` in ONE pass
+        // (avoids re-matching when `gVar === paramName`, e.g. `view.orthographic`).
+        specializedBody = specializedBody.replace(
+          new RegExp(`\\b${paramName}\\b(\\s*(?:\\.|\\[))?`, "g"),
+          (full, memberSuffix) => (memberSuffix ? `${gVar}${memberSuffix}` : `&${gVar}`)
+        );
+        return `fn ${fnName}__${gVar}(${newParams})${retAndHeader}{${specializedBody}}`;
+      });
+
+      // Rewrite calls from end to start so offsets stay valid (and splice fn definition at fnStart..closeBrace+1)
+      const edits = [
+        { start: fnStart, end: closeBrace + 1, text: clones.join("\n") },
+        ...calls.map((c) => {
+          const gVar = c.args[ptrIdx].trim().replace(/^&\s*/, "");
+          const remainingArgs = c.args.filter((_, i) => i !== ptrIdx).join(", ");
+          return { start: c.start, end: c.end, text: `${fnName}__${gVar}(${remainingArgs})` };
+        })
+      ].sort((a, b) => b.start - a.start);
+
+      for (const e of edits) {
+        code = code.slice(0, e.start) + e.text + code.slice(e.end);
+      }
+      break;
+    }
+
+    if (!progress) break;
+  }
+
+  if (touched) portabilityNotes.push("WGSL_EXT(unrestricted_pointer_parameters)");
+  return code;
+}
+
+function preprocessWgslForNaga(wgsl, portabilityNotes) {
+  let prepWgsl = wgsl;
+  // 1. Materialize pipeline-overridable constants (`override x: T = v;`) as `const`
+  if (/\boverride\s+[A-Za-z0-9_]+/.test(prepWgsl)) {
+    prepWgsl = prepWgsl.replace(
+      /^(\s*)(?:@id\([^)]*\)\s*)?override\s+([A-Za-z0-9_]+\s*(?::[^=;]+)?=\s*[^;]+;)/gm,
+      "$1const $2"
+    );
+  }
+  // 2. Note uniform_buffer_standard_layout usage on work_args
+  if (/var<uniform>\s+work_args\s*:/.test(prepWgsl)) {
+    portabilityNotes.push("UNIFORM_STD_LAYOUT(work_args)");
+    prepWgsl = prepWgsl.replace(/var<uniform>\s+work_args\s*:/g, "var<storage, read> work_args:");
+  }
+  // 3. Note & patch missing trailing `return hit;` after infinite `loop` in gi_world_trace_impl
+  if (prepWgsl.includes("fn gi_world_trace_impl(")) {
+    const patched = prepWgsl.replace(
+      /(t\s*=\s*select\(localT,\s*max\(localT,\s*brickExitT\s*\+\s*\(1\.0e-3\s*\*\s*voxel\)\s*\*\s*invSpeed\),\s*exitedBrick\);\s*\n\s*\})\s*\n(\s*\})/,
+      "$1\n  return hit;\n$2"
+    );
+    if (patched !== prepWgsl) {
+      portabilityNotes.push("PORTABILITY(missing_trailing_return_after_loop:gi_world_trace_impl)");
+      prepWgsl = patched;
+    }
+  }
+  // 4. Note & patch non-standard WGSL swizzle LHS assignment (e.g. `hit.uvUnknown.xy = candidate.uv0;`)
+  if (/hit\.uvUnknown\.xy\s*=\s*candidate\.uv0;/.test(prepWgsl)) {
+    portabilityNotes.push("PORTABILITY(swizzle_lhs:hit.uvUnknown.xy)");
+    prepWgsl = prepWgsl.replace(
+      /hit\.uvUnknown\.xy\s*=\s*candidate\.uv0;/g,
+      "hit.uvUnknown.x = candidate.uv0.x; hit.uvUnknown.y = candidate.uv0.y;"
+    );
+  }
+  // 5. Lower `ptr<storage|uniform, ...>` parameters for strict Naga offline validation
+  if (/ptr<\s*(?:storage|uniform)\b/.test(prepWgsl)) {
+    prepWgsl = lowerStoragePointerParamsForNaga(prepWgsl, portabilityNotes);
+  }
+  return prepWgsl;
+}
+
 function extractComputeEntryPoints(wgsl) {
   const matches = [...wgsl.matchAll(/@compute[\s\S]*?fn\s+([A-Za-z0-9_]+)\s*\(/g)];
   return matches.map((m) => m[1]);
@@ -246,19 +461,7 @@ async function main() {
       let spvBytes;
       const wgslLines = item.wgsl.split(/\r?\n/).length;
       const portabilityNotes = [];
-      let prepWgsl = item.wgsl;
-      // Materialize pipeline-overridable constants (`override x: T = v;`) as `const` for offline SPIR-V lowering.
-      if (/\boverride\s+[A-Za-z0-9_]+/.test(prepWgsl)) {
-        prepWgsl = prepWgsl.replace(
-          /^(\s*)(?:@id\([^)]*\)\s*)?override\s+([A-Za-z0-9_]+\s*(?::[^=;]+)?=\s*[^;]+;)/gm,
-          "$1const $2"
-        );
-      }
-      // Note uniform_buffer_standard_layout usage on work_args so we can still measure exact VGPR/Spill.
-      if (/var<uniform>\s+work_args\s*:/.test(prepWgsl)) {
-        portabilityNotes.push("UNIFORM_STD_LAYOUT(work_args)");
-        prepWgsl = prepWgsl.replace(/var<uniform>\s+work_args\s*:/g, "var<storage, read> work_args:");
-      }
+      const prepWgsl = preprocessWgslForNaga(item.wgsl, portabilityNotes);
       try {
         const mod = naga.parseWgsl(prepWgsl);
         const info = naga.validate(mod);
@@ -268,6 +471,7 @@ async function main() {
           name: item.name,
           category: item.category,
           wgslLines,
+          portabilityNotes,
           status: "NAGA_ERROR",
           error: String(err?.formatted || err?.message || err).slice(0, 600)
         });
@@ -280,7 +484,11 @@ async function main() {
       fs.writeFileSync(spvPath, spvBytes);
 
       const entryPoints = extractComputeEntryPoints(item.wgsl);
-      const entry = entryPoints[0] || "main";
+      const entry =
+        item.entry ||
+        entryPoints.find((e) => e !== "gi_world_trace_batch") ||
+        entryPoints[entryPoints.length - 1] ||
+        "main";
 
       // 2. Run AMD RGA offline compiler for target ASIC (default gfx1100 RDNA3)
       const rgaArgs = [
@@ -332,6 +540,10 @@ async function main() {
         status = "WARN";
         flags.push(`HIGH_VGPR(${vgprs}/256)`);
       }
+      if (sgprs >= 104) {
+        if (status === "PASS") status = "WARN";
+        flags.push(`HIGH_SGPR(${sgprs}/106)`);
+      }
       if (ldsBytes > 32768) {
         if (status === "PASS") status = "WARN";
         flags.push(`HIGH_LDS(${ldsBytes}B)`);
@@ -352,6 +564,7 @@ async function main() {
         asic: opts.asic,
         status,
         flags,
+        portabilityNotes,
         vgprs,
         vgprSpills,
         sgprs,

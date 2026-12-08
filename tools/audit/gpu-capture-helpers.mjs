@@ -39,7 +39,12 @@ export function buildMcpServersConfig() {
       },
       "nvidia-nsight-graphics": {
         command: m.nsightGraphics.ngfxMcp,
-        args: ["--transport", "stdio", "--profile", "workflow", "--tool-discovery", "progressive"],
+        args: ["--transport", "stdio", "--profile", "native", "--tool-discovery", "progressive"],
+        env: {}
+      },
+      "nvidia-nsight-graphics-workflow-http": {
+        command: m.nsightGraphics.ngfxMcp,
+        args: ["--transport", "http", "--profile", "workflow", "--allow-unauthenticated", "--port", "7661"],
         env: {}
       },
       "renderdoc-mcp": {

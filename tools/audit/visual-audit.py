@@ -26,7 +26,10 @@ import flip_evaluator
 
 # ── Helpers: EXR I/O & Tonemapping ──────────────────────────────────────────
 
-def decode_ecp_channel(ch_obj):
+SCALAR_GRAY_CHANNELS = {"ao", "sun_shadow", "gi_sky_vis"}
+
+
+def decode_ecp_channel(ch_obj, ch_name=""):
     if not ch_obj or not ch_obj.get("available") or not ch_obj.get("dataBase64"):
         return None
     w = int(ch_obj["width"])
@@ -44,7 +47,13 @@ def decode_ecp_channel(ch_obj):
         raise ValueError(f"Unsupported dtype: {dtype_str}")
     if comps == 1:
         return arr.reshape((h, w))
-    return arr.reshape((h, w, comps))
+    out = arr.reshape((h, w, comps))
+    # ECP scalar channels (ao, sun_shadow, gi_sky_vis) store the scalar factor in .r
+    # (note: ao.g may carry bent-normal/confidence metadata, NOT green RGB). Always replicate .r -> RGB.
+    if ch_name in SCALAR_GRAY_CHANNELS and comps >= 3:
+        r = out[:, :, 0]
+        out = np.stack([r, r, r, out[:, :, 3] if comps >= 4 else np.ones_like(r)], axis=-1)
+    return out
 
 
 def write_multilayer_exr(path, channels_dict):
@@ -93,6 +102,7 @@ def read_exr_layers(path):
         "Glossy Indirect": "GlossInd",
         "Glossy Color": "GlossCol",
         "Ambient Occlusion": "AO",
+        "ContactAO_1m2": "ContactAO_1m2",
         "Emission": "Emit",
     }
     layers = {}
@@ -118,6 +128,12 @@ def read_exr_layers(path):
             for ch_name, ch_obj in chs.items():
                 arr = np.array(ch_obj.pixels, dtype=np.float32)
                 short = ch_name.split(".")[-1] if "." in ch_name else ch_name
+                # Blender 5.x single-channel Shader AOV parts (e.g., part='ViewLayer.ContactAO_1m2', ch='ViewLayer.ContactAO_1m2.X')
+                part_short = part_name.split(".")[-1] if "." in part_name else part_name
+                if len(ch_keys) == 1 and part_short and short in ("X", "Y", "Z", "V", "R", "Value"):
+                    layers[part_short] = arr
+                    if part_short in aliases and aliases[part_short] not in layers:
+                        layers[aliases[part_short]] = arr
                 layers[ch_name] = arr
                 if short not in layers:
                     layers[short] = arr
@@ -266,7 +282,7 @@ def cmd_pack_exr(args):
     decoded = {}
     stats = {}
     for ch_name, ch_obj in raw_channels.items():
-        arr = decode_ecp_channel(ch_obj)
+        arr = decode_ecp_channel(ch_obj, ch_name)
         if arr is None:
             stats[ch_name] = {"available": False, "reason": ch_obj.get("reason", "unavailable")}
             continue
@@ -327,22 +343,36 @@ def cmd_compare_aov(args):
     ref_layers = read_exr_layers(args.ref)
     test_layers = read_exr_layers(args.test)
 
+    # Prefer finite-radius 1.2 m ContactAO_1m2 and pure BaseColor Shader AOVs when rendered by Cycles
+    ao_ref_pass = "ContactAO_1m2" if "ContactAO_1m2" in ref_layers else "AO"
+    albedo_ref_pass = "BaseColor" if "BaseColor" in ref_layers else "DiffCol"
+
     # Canonical AOV pairs: (audit_key, cycles_pass, eengine_channel, mode, is_normal)
-    pairs = [
-        ("combined_hdr", "Combined", "linear_hdr", "HDR", False),
-        ("indirect_diffuse_gi", "DiffInd", "indirect_diffuse", "HDR", False),
-        ("indirect_specular_sssr", "GlossInd", "indirect_specular", "HDR", False),
-        ("ambient_occlusion", "AO", "ao", "LDR", False),
-        ("albedo", "DiffCol", "albedo", "LDR", False),
-        ("normal", "Normal", "normal", "LDR", True),
-        ("emissive", "Emit", "emissive", "HDR", False),
-    ]
+    if args.direct_only:
+        pairs = [
+            ("direct_lighting", "__SYNTH_DIRECT__", "linear_hdr", "HDR", False),
+            ("albedo", albedo_ref_pass, "albedo", "LDR", False),
+            ("normal", "Normal", "normal", "LDR", True),
+        ]
+    else:
+        pairs = [
+            ("combined_hdr", "Combined", "linear_hdr", "HDR", False),
+            ("indirect_diffuse_gi", "DiffInd", "indirect_diffuse", "HDR", False),
+            ("indirect_specular_sssr", "GlossInd", "indirect_specular", "HDR", False),
+            ("ambient_occlusion", ao_ref_pass, "ao", "LDR", False),
+            ("albedo", albedo_ref_pass, "albedo", "LDR", False),
+            ("normal", "Normal", "normal", "LDR", True),
+            ("emissive", "Emit", "emissive", "HDR", False),
+        ]
 
     # Note: Blender Cycles DiffInd is illumination (without DiffCol multiplied!) OR DiffInd * DiffCol = radiance!
     # In Cycles: Combined = (DiffDir + DiffInd) * DiffCol + (GlossDir + GlossInd) * GlossCol + Emit.
-    # Let's multiply DiffInd * DiffCol so it is in physical radiance (cd/m^2) matching EEngine indirect_diffuse!
     diff_col_ref = ensure_rgb(ref_layers.get("DiffCol"))
     gloss_col_ref = ensure_rgb(ref_layers.get("GlossCol"))
+    if "DiffDir" in ref_layers and "GlossDir" in ref_layers and diff_col_ref is not None:
+        dd = ensure_rgb(ref_layers["DiffDir"]) * diff_col_ref
+        gd = ensure_rgb(ref_layers["GlossDir"]) * (gloss_col_ref if gloss_col_ref is not None else 1.0)
+        ref_layers["__SYNTH_DIRECT__"] = dd + gd
 
     channel_reports = []
     microscopes_dir = os.path.join(args.out, "microscopes")
@@ -361,6 +391,12 @@ def cmd_compare_aov(args):
 
         ref_arr = ensure_rgb(ref_layers[ref_name])
         test_arr = ensure_rgb(test_layers[test_name])
+        # Guard against single-channel AO EXRs where .r is scalar AO and .g carries confidence/metadata
+        if key == "ambient_occlusion":
+            if float(np.abs(test_arr[:, :, 0] - test_arr[:, :, 1]).mean()) > 0.05 or float(np.abs(test_arr[:, :, 2]).max()) < 1e-4:
+                test_arr = np.repeat(test_arr[:, :, 0:1], 3, axis=-1)
+            if float(np.abs(ref_arr[:, :, 1]).max()) < 1e-6 and float(np.abs(ref_arr[:, :, 2]).max()) < 1e-6:
+                ref_arr = np.repeat(ref_arr[:, :, 0:1], 3, axis=-1)
 
         if ref_name == "DiffInd" and diff_col_ref is not None:
             ref_arr = ref_arr * diff_col_ref
@@ -446,7 +482,7 @@ def cmd_compare_aov(args):
 
         # Generate Top-5 1:1 256x256 microscopes for key visual channels
         tiles = extract_top_k_error_tiles(flip_err, tile_size=int(args.tile_size), top_k=int(args.top_k))
-        if key in ("combined_hdr", "indirect_diffuse_gi", "indirect_specular_sssr", "ambient_occlusion"):
+        if key in ("combined_hdr", "direct_lighting", "indirect_diffuse_gi", "indirect_specular_sssr", "ambient_occlusion", "albedo", "normal"):
             # Auto-exposure visual preview scale based on reference median for clear visual comparison
             vis_exp = 0.35 / max(float(np.percentile(ref_luma, 75)), 0.05) if mode == "HDR" else 1.0
             ref_u8 = linear_to_srgb_u8(ref_eval, exposure=vis_exp, aces=(mode == "HDR"))
@@ -512,9 +548,24 @@ def cmd_compare_aov(args):
         key=lambda x: x["flipMean"],
         reverse=True,
     )
+    by_aov = {c["aov"]: c for c in channel_reports if c.get("available")}
+    normal_deg = by_aov.get("normal", {}).get("normalAngleDegMean")
+    albedo_flip = by_aov.get("albedo", {}).get("flipMean")
+    alignment_gate = {
+        "normalAngleDegMean": normal_deg,
+        "albedoFlipMean": albedo_flip,
+        "normalPass": (normal_deg is not None and normal_deg < 1.5),
+        "albedoPass": (albedo_flip is not None and albedo_flip < 0.04),
+        "alignmentOk": (
+            normal_deg is not None and normal_deg < 1.5 and albedo_flip is not None and albedo_flip < 0.04
+        ),
+    }
     out_report = {
         "refExr": args.ref,
         "testExr": args.test,
+        "aoRefPassUsed": ao_ref_pass,
+        "directOnlyMode": bool(args.direct_only),
+        "alignmentGate": alignment_gate,
         "worstChannelRanking": [
             {
                 "aov": c["aov"],
@@ -770,6 +821,65 @@ def cmd_temporal_audit(args):
     print(json.dumps(report, indent=2))
 
 
+# ── Subcommand 4: diff-ablation (ON vs OFF linear physical delta) ───────────
+
+def cmd_diff_ablation(args):
+    os.makedirs(args.out, exist_ok=True)
+    on_layers = read_exr_layers(args.on_exr)
+    off_layers = read_exr_layers(args.off_exr)
+    ch = args.channel
+    if ch not in on_layers or ch not in off_layers:
+        raise KeyError(f"Channel '{ch}' missing from ON ({list(on_layers.keys())}) or OFF ({list(off_layers.keys())})")
+    on_arr = np.nan_to_num(ensure_rgb(on_layers[ch]), nan=0.0, posinf=65504.0, neginf=0.0)
+    off_arr = np.nan_to_num(ensure_rgb(off_layers[ch]), nan=0.0, posinf=65504.0, neginf=0.0)
+    h, w = on_arr.shape[:2]
+    off_arr = resize_to(off_arr, w, h)
+
+    delta = on_arr - off_arr
+    abs_delta_luma = 0.2126 * np.abs(delta[:, :, 0]) + 0.7152 * np.abs(delta[:, :, 1]) + 0.0722 * np.abs(delta[:, :, 2])
+    signed_luma = 0.2126 * delta[:, :, 0] + 0.7152 * delta[:, :, 1] + 0.0722 * delta[:, :, 2]
+    on_luma = 0.2126 * on_arr[:, :, 0] + 0.7152 * on_arr[:, :, 1] + 0.0722 * on_arr[:, :, 2]
+    off_luma = 0.2126 * off_arr[:, :, 0] + 0.7152 * off_arr[:, :, 1] + 0.0722 * off_arr[:, :, 2]
+
+    tiles = extract_top_k_error_tiles(abs_delta_luma, tile_size=int(args.tile_size), top_k=int(args.top_k))
+    vis_exp = 0.35 / max(float(np.percentile(on_luma, 75)), 0.05)
+    on_u8 = linear_to_srgb_u8(np.maximum(on_arr, 0.0), exposure=vis_exp, aces=True)
+    off_u8 = linear_to_srgb_u8(np.maximum(off_arr, 0.0), exposure=vis_exp, aces=True)
+    scale = max(float(np.percentile(abs_delta_luma, 99)), 1e-4)
+    heat_bgr = cv2.applyColorMap(np.clip(abs_delta_luma / scale * 255.0, 0, 255).astype(np.uint8), cv2.COLORMAP_INFERNO)
+    heat_u8 = cv2.cvtColor(heat_bgr, cv2.COLOR_BGR2RGB)
+    micro_dir = os.path.join(args.out, "ablation_microscopes")
+    os.makedirs(micro_dir, exist_ok=True)
+    for tile in tiles:
+        p = os.path.join(micro_dir, f"ablation_{args.label}_rank{tile['rank']}_x{tile['x0']}_y{tile['y0']}.png")
+        save_microscope_triptych(off_u8, on_u8, heat_u8, tile, p, f"OFF vs ON ({args.label})")
+        tile["microscopePng"] = p
+    hm_path = os.path.join(args.out, f"ablation_heat_{args.label}.png")
+    Image.fromarray(heat_u8).save(hm_path)
+
+    report = {
+        "label": args.label,
+        "channel": ch,
+        "onExr": args.on_exr,
+        "offExr": args.off_exr,
+        "onMeanLuma": round(float(on_luma.mean()), 6),
+        "offMeanLuma": round(float(off_luma.mean()), 6),
+        "onToOffEnergyRatio": round(float(on_luma.mean()) / max(float(off_luma.mean()), 1e-6), 4),
+        "signedDeltaMeanLuma": round(float(signed_luma.mean()), 6),
+        "absDeltaMeanLuma": round(float(abs_delta_luma.mean()), 6),
+        "absDeltaP95Luma": round(float(np.percentile(abs_delta_luma, 95)), 6),
+        "absDeltaP99Luma": round(float(np.percentile(abs_delta_luma, 99)), 6),
+        "pctPixelsBrightenedGt1Pct": round(float((signed_luma > 0.01 * np.maximum(off_luma, 0.01)).mean() * 100.0), 2),
+        "pctPixelsDarkenedGt1Pct": round(float((signed_luma < -0.01 * np.maximum(off_luma, 0.01)).mean() * 100.0), 2),
+        "heatmapPng": hm_path,
+        "topDeltaTiles": tiles,
+    }
+    report_path = os.path.join(args.out, f"ablation_{args.label}.json")
+    with open(report_path, "w", encoding="utf-8") as f:
+        json.dump(report, f, indent=2)
+    print(json.dumps(report, indent=2))
+
+
 def main():
     parser = argparse.ArgumentParser(description="EEngine Layer 1 & Layer 2 Visual/Temporal Audit CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -786,6 +896,7 @@ def main():
     p_cmp.add_argument("--tile-size", type=int, default=256)
     p_cmp.add_argument("--top-k", type=int, default=5)
     p_cmp.add_argument("--iqa", action="store_true", default=False)
+    p_cmp.add_argument("--direct-only", action="store_true", default=False)
 
     p_tmp = sub.add_parser("temporal-audit")
     p_tmp.add_argument("--seq-dir", required=True)
@@ -799,6 +910,15 @@ def main():
     p_tmp.add_argument("--iqa", action="store_true", default=False)
     p_tmp.add_argument("--cpu", action="store_true", default=False)
 
+    p_abl = sub.add_parser("diff-ablation")
+    p_abl.add_argument("--on", dest="on_exr", required=True)
+    p_abl.add_argument("--off", dest="off_exr", required=True)
+    p_abl.add_argument("--channel", default="linear_hdr")
+    p_abl.add_argument("--label", default="ablation")
+    p_abl.add_argument("--out", required=True)
+    p_abl.add_argument("--tile-size", type=int, default=256)
+    p_abl.add_argument("--top-k", type=int, default=5)
+
     args = parser.parse_args()
     if args.cmd == "pack-exr":
         cmd_pack_exr(args)
@@ -806,6 +926,8 @@ def main():
         cmd_compare_aov(args)
     elif args.cmd == "temporal-audit":
         cmd_temporal_audit(args)
+    elif args.cmd == "diff-ablation":
+        cmd_diff_ablation(args)
 
 
 if __name__ == "__main__":

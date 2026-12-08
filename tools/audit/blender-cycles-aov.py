@@ -38,10 +38,11 @@ def parse_args():
     parser.add_argument("--scene", choices=["gi-lab", "white-furnace", "gltf"], default="gi-lab")
     parser.add_argument("--view", default="cornell", help="Named view for gi-lab (cornell|alcove|specular|pillars|thinwall|shutter)")
     parser.add_argument("--lighting", choices=["authored", "local-only", "emissive-only"], default="authored")
-    parser.add_argument("--sun-elevation", type=float, default=52.0)
-    parser.add_argument("--sun-azimuth", type=float, default=64.0)
-    parser.add_argument("--sun-intensity", type=float, default=2.5)
+    parser.add_argument("--sun-elevation", type=float, default=48.0)
+    parser.add_argument("--sun-azimuth", type=float, default=25.0)
+    parser.add_argument("--sun-intensity", type=float, default=1.8)
     parser.add_argument("--world-radiance", type=float, default=0.08, help="Constant uniform world radiance for authored preset")
+    parser.add_argument("--contact-ao-distance", type=float, default=1.2, help="Physical radius (m) for ContactAO_1m2 Shader AOV")
     parser.add_argument("--gltf", default=None, help="Path to .glb/.gltf when --scene gltf")
     parser.add_argument("--camera-json", default=None, help="Optional JSON overriding camera {position, target, fovDegrees}")
     parser.add_argument("--width", type=int, default=1280)
@@ -115,10 +116,34 @@ def configure_cycles(scene, args):
     vl.use_pass_emit = True
     vl.use_pass_z = True
 
+    # Register physical short-range ContactAO_1m2 + pure BaseColor Shader AOVs
+    for aov_name, aov_type in (("ContactAO_1m2", "VALUE"), ("BaseColor", "COLOR")):
+        if not any(a.name == aov_name for a in vl.aovs):
+            aov = vl.aovs.add()
+            aov.name = aov_name
+            aov.type = aov_type
+
     return device_used
 
 
-def make_pbr_material(name, base_color, roughness=0.85, metallic=0.0, emissive=(0.0, 0.0, 0.0), clearcoat=0.0, clearcoat_roughness=0.1):
+def attach_contact_ao_aov(nt, distance=1.2, base_color=None):
+    """Attach physical finite-radius Cycles Ambient Occlusion + BaseColor Shader AOVs."""
+    ao_node = nt.nodes.new("ShaderNodeAmbientOcclusion")
+    ao_node.samples = 16
+    ao_node.only_local = False
+    ao_node.inputs["Distance"].default_value = float(distance)
+    aov_out = nt.nodes.new("ShaderNodeOutputAOV")
+    aov_out.aov_name = "ContactAO_1m2"
+    nt.links.new(ao_node.outputs["AO"], aov_out.inputs["Value"])
+    if base_color is not None:
+        rgb_node = nt.nodes.new("ShaderNodeRGB")
+        rgb_node.outputs["Color"].default_value = (float(base_color[0]), float(base_color[1]), float(base_color[2]), 1.0)
+        bc_out = nt.nodes.new("ShaderNodeOutputAOV")
+        bc_out.aov_name = "BaseColor"
+        nt.links.new(rgb_node.outputs["Color"], bc_out.inputs["Color"])
+
+
+def make_pbr_material(name, base_color, roughness=0.85, metallic=0.0, emissive=(0.0, 0.0, 0.0), clearcoat=0.0, clearcoat_roughness=0.1, contact_ao_distance=1.2):
     mat = bpy.data.materials.new(name=name)
     mat.use_nodes = True
     nt = mat.node_tree
@@ -140,6 +165,9 @@ def make_pbr_material(name, base_color, roughness=0.85, metallic=0.0, emissive=(
         bsdf.inputs["Coat Weight"].default_value = float(clearcoat)
         bsdf.inputs["Coat Roughness"].default_value = float(clearcoat_roughness)
     nt.links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
+    # Match EEngine G-Buffer RT0 diffuse albedo = base_color * (1 - metallic)
+    diff_albedo = tuple(float(c) * (1.0 - float(metallic)) for c in base_color)
+    attach_contact_ao_aov(nt, distance=contact_ao_distance, base_color=diff_albedo)
     return mat
 
 
@@ -254,7 +282,9 @@ def setup_camera(scene, pos_e, target_e, fov_y_deg=48.0, near=0.05, far=160.0):
 GI_LAB_VIEWS = {
     "cornell": ([-0.35, 2.65, 8.1], [0.65, 2.2, -1.6]),
     "alcove": ([3.2, 2.05, 1.35], [9.2, 1.85, -0.35]),
-    "specular": ([-5.1, 2.25, 3.65], [-8.6, 1.0, -1.5]),
+    # Note: gi-lab's default specular camera [-5.1, 2.25, 3.65] sits INSIDE the 0.36 m red wall
+    # (x in [-5.38, -5.02]). This audit pose sits cleanly inside Zone D overlooking all 5 roughness lanes.
+    "specular": ([-5.65, 2.15, 2.85], [-8.6, 0.85, -1.5]),
     "pillars": ([-2.8, 2.3, -1.8], [-0.5, 2.05, -7.8]),
     "thinwall": ([-3.2, 1.55, -7.2], [-3.2, 1.45, -10.5]),
     "shutter": ([-3.6, 3.35, 5.4], [0.5, 2.35, -0.5]),
@@ -406,6 +436,9 @@ def build_gltf(scene, args):
     if not args.gltf or not os.path.isfile(args.gltf):
         raise FileNotFoundError(f"glTF file not found: {args.gltf}")
     bpy.ops.import_scene.gltf(filepath=args.gltf)
+    for mat in bpy.data.materials:
+        if mat.use_nodes and mat.node_tree:
+            attach_contact_ao_aov(mat.node_tree, distance=args.contact_ao_distance)
     set_uniform_world(scene, (args.world_radiance, args.world_radiance, args.world_radiance))
     setup_camera(scene, (0.0, 2.0, 6.0), (0.0, 1.0, 0.0), fov_y_deg=48.0)
 
@@ -486,10 +519,16 @@ def main():
             "GlossInd",
             "GlossCol",
             "AO",
+            "ContactAO_1m2",
             "Normal",
             "Emit",
             "Depth",
         ],
+        "contactAoDistanceMeters": float(args.contact_ao_distance),
+        "sunElevationDeg": float(args.sun_elevation),
+        "sunAzimuthDeg": float(args.sun_azimuth),
+        "sunIntensity": float(args.sun_intensity),
+        "worldRadiance": float(args.world_radiance),
     }
     meta_path = os.path.join(args.out, "cycles_meta.json")
     with open(meta_path, "w", encoding="utf-8") as f:
