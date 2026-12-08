@@ -187,6 +187,8 @@ fn main(
     var ortho_w = 0.0;
     var ortho_best_w = 0.0;
     var ortho_best_off = vec2i(0);
+    var conf_min = select(1.0, confidence, is_traced);
+    var conf_max = select(0.0, confidence, is_traced);
 
     // Stage 1: Single 3x3 LDS pass over traced neighbors computes moments, pre-temporal bilateral,
     // and zero-extra-pass checkerboard reconstruction for untraced pixels.
@@ -204,14 +206,17 @@ fn main(
         let a_diff = abs(unpack2x16float(hs.y & 0xffffu).x - curr_alpha);
         if (n_dot > 0.9 && a_diff <= 0.12) {
           let nbr_val = halo_raw[h_idx];
+          let nbr_conf = saturate(nbr_val.a);
           other_mean += nbr_val.rgb;
           other_second += nbr_val.rgb * nbr_val.rgb;
           other_total += 1.0;
+          conf_min = min(conf_min, nbr_conf);
+          conf_max = max(conf_max, nbr_conf);
           let is_ortho = x == 1u || y == 1u;
           let k_spat = select(0.25, 0.50, is_ortho);
           let bw = k_spat * pow(max(n_dot, 0.0), 16.0) * exp(-a_diff * 14.0);
           nbr_filt_rgb += nbr_val.rgb * bw;
-          nbr_filt_conf += saturate(nbr_val.a) * bw;
+          nbr_filt_conf += nbr_conf * bw;
           nbr_filt_w += bw;
           if (!is_traced && is_ortho) {
             ortho_rgb += nbr_val.rgb * bw;
@@ -295,8 +300,13 @@ fn main(
         let length_surface = length(view_ray);
         view_ray *= (length_surface + ray_dist) / max(length_surface, 1e-20);
         let virtual_world = (frame.inv_view * vec4f(view_ray, 1.0)).xyz;
-        let hit_uv = sssr_project(virtual_world, frame.previous_view_projection).xy;
-        hit_history = candidate(hit_uv, curr_id, curr_full, curr_normal, curr_alpha, curr_lobe, expected_depth);
+        // Reject virtual reflection points that were behind the previous camera on >90-180 deg whips.
+        let v_clip = frame.previous_view_projection * vec4f(virtual_world, 1.0);
+        if (v_clip.w > 0.05) {
+          let v_ndc = v_clip.xy / v_clip.w;
+          let hit_uv = v_ndc * vec2f(0.5, -0.5) + vec2f(0.5);
+          hit_history = candidate(hit_uv, curr_id, curr_full, curr_normal, curr_alpha, curr_lobe, expected_depth);
+        }
       }
       var selected = surface_history;
       reason = 6u;
@@ -316,8 +326,18 @@ fn main(
         let sigma_mult = mix(1.5, 2.5, smoothstep(0.0225, 0.16, curr_alpha));
         let extent = sigma_mult * deviation + abs(mean) * 0.02 + vec3f(0.0001 * exp_cur);
         let clipped = select(selected.color, clamp(selected.color, mean - extent, mean + extent), total > 0.0);
+        // Clamp premultiplied confidence in lockstep with clipped RGB to eliminate Hit->Miss pitch-black
+        // tar smears (0,0,0,0.926) and Miss->Hit 2x energy flashes (rad,0.074).
+        let c_lo = min(conf_min, confidence);
+        let c_hi = max(conf_max, confidence);
+        var clipped_conf = select(selected.confidence, clamp(selected.confidence, c_lo, c_hi), total > 0.0);
+        let sel_max = max(selected.color.r, max(selected.color.g, selected.color.b));
+        let clip_max = max(clipped.r, max(clipped.g, clipped.b));
+        if (sel_max > 1e-4 && clip_max < sel_max) {
+          clipped_conf *= clip_max / sel_max;
+        }
         result = mix(cur_rgb, clipped, history_weight);
-        confidence = mix(confidence, selected.confidence, history_weight);
+        confidence = mix(confidence, clipped_conf, history_weight);
         let moments = mix(vec2f(moment, moment * moment), selected.statistics.zw, history_weight);
         stats = vec4f(max(moments.y - moments.x * moments.x, 0.0), count, moments);
       } else {

@@ -1485,33 +1485,33 @@ export class VirtualTextureResidency {
         }
       if (this.settings.prefetch && changed) this.updatePredictions(value.frame);
     }
+    if (!query && this.limited) {
+      let allBelow = true;
+      for (const pool of this.pools.values()) {
+        const cap = Math.max(0, pool.generations.length - pool.pinned);
+        let count = 0;
+        for (const page of this.desired) {
+          if (!page.pinned && page.pool === pool) count++;
+        }
+        if (count > Math.floor(cap * 0.85)) {
+          allBelow = false;
+          break;
+        }
+      }
+      if (allBelow) {
+        this.limitedReleaseFrames++;
+        if (this.limitedReleaseFrames >= 32) {
+          this.limited = false;
+          this.limitedReleaseFrames = 0;
+        }
+      } else {
+        this.limitedReleaseFrames = 0;
+      }
+    }
     if (changed || query || (priorityChanged && this.limited)) {
       this.reconcileDemand();
     } else {
       this.unchangedFeedbacks++;
-      if (!query && this.limited) {
-        let allBelow = true;
-        for (const pool of this.pools.values()) {
-          const cap = Math.max(0, pool.generations.length - pool.pinned);
-          let count = 0;
-          for (const page of this.desired) {
-            if (!page.pinned && page.pool === pool) count++;
-          }
-          if (count > Math.floor(cap * 0.85)) {
-            allBelow = false;
-            break;
-          }
-        }
-        if (allBelow) {
-          this.limitedReleaseFrames++;
-          if (this.limitedReleaseFrames >= 64) {
-            this.limited = false;
-            this.limitedReleaseFrames = 0;
-          }
-        } else {
-          this.limitedReleaseFrames = 0;
-        }
-      }
       // Usage/age changes can make a physical slot reclaimable even when the
       // wanted set is identical. Keep IO admission progressing in that case.
       if (this.unstartedLoads || priorityChanged) {
@@ -1674,7 +1674,9 @@ export class VirtualTextureResidency {
         }
       }
     }
-    const holdWindow = query ? 1 : this.limited ? 48 : 24;
+    // Under atlas pressure (limited == true), drop behind-camera pages sooner (12 frames) instead of
+    // holding them 48 frames so 180-deg whips quickly reclaim slots for newly visible surfaces.
+    const holdWindow = query ? 1 : this.limited ? 12 : 16;
     for (const page of wanted) {
       // Hold across 24+ frames (48 under pressure) so 64-frame Halton 1/8 HW VT Feedback and
       // TAA jitter boundary oscillations never drop and re-request steady-state tiles.
@@ -2059,7 +2061,7 @@ export class VirtualTextureResidency {
     }
   }
   private canEvict(page: Page): boolean {
-    const cooldown = this.limited ? 60 : 24;
+    const cooldown = this.limited ? 12 : 16;
     return (
       !page.pinned &&
       !this.admitted.has(page) &&

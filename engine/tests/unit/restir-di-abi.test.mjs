@@ -89,16 +89,16 @@ test("16 B/px self-contained ReSTIR reservoir pack/unpack preserves full f32 W a
   assert.ok(ndot > 0.999, `oct8 normal dot too low: ${ndot}`);
 });
 
-test("C1 [0.25, 0.35] glossy/clearcoat guardrail weight is smooth and strictly energy-conserving", () => {
+test("C1 [0.38, 0.55] glossy/semi-rough metallic guardrail weight is smooth and strictly energy-conserving", () => {
   assert.equal(glossyGuardrailWeightCpu(0.04), 1);
-  assert.equal(glossyGuardrailWeightCpu(0.25), 1);
-  assert.equal(glossyGuardrailWeightCpu(0.35), 0);
+  assert.equal(glossyGuardrailWeightCpu(0.38), 1);
+  assert.equal(glossyGuardrailWeightCpu(0.55), 0);
   assert.equal(glossyGuardrailWeightCpu(1.0), 0);
-  assert.ok(Math.abs(glossyGuardrailWeightCpu(0.30) - 0.5) < 1e-6);
+  assert.ok(Math.abs(glossyGuardrailWeightCpu(0.465) - 0.5) < 1e-6);
 
   let prev = 1.0;
   for (let i = 0; i <= 100; i++) {
-    const r = 0.25 + (i / 100) * 0.10;
+    const r = 0.38 + (i / 100) * 0.17;
     const w = glossyGuardrailWeightCpu(r);
     assert.ok(w <= prev + 1e-12, `non-monotonic at r=${r}`);
     assert.equal(w + (1 - w), 1);
@@ -197,7 +197,7 @@ test("ReSTIR DI Mode A and Mode B WGSL kernels retain ABI sentinel, visibility f
 
   const modeBInit = opaqueDeferredRestirModeBInitialWgsl();
   assert.match(modeBInit, /RESTIR_MAX_TEMPORAL_M/);
-  assert.match(modeBInit, /var<workgroup> wg_lights: array<RestirCachedLight, 32>;/);
+  assert.match(modeBInit, /var<workgroup> wg_lights: array<RestirCachedLight, 64>;/);
   assert.match(modeBInit, /wg_tile_tuples/);
   assert.match(modeBInit, /instance_id_tex/);
   assert.match(modeBInit, /seed_view/);
@@ -206,7 +206,7 @@ test("ReSTIR DI Mode A and Mode B WGSL kernels retain ABI sentinel, visibility f
 
   const modeBSpatial = opaqueDeferredRestirModeBSpatialWgsl({ ...baseProfile, localShadows: true });
   assert.match(modeBSpatial, /RESTIR_MAX_SPATIAL_M/);
-  assert.match(modeBSpatial, /var<workgroup> wg_lights: array<RestirCachedLight, 32>;/);
+  assert.match(modeBSpatial, /var<workgroup> wg_lights: array<RestirCachedLight, 64>;/);
   assert.match(modeBSpatial, /mega_screen_hiz_contact_shadow/);
   assert.match(modeBSpatial, /has_chosen && s0_sh <= 0\.01/);
   assert.match(modeBSpatial, /vsm_sample_local_shadow_mode\(/);

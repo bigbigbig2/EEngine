@@ -508,6 +508,9 @@ fn gi_world_radiance(p: vec3f, n: vec3f) -> GiWorldRadianceResult {
     if baseLod < 4u {
       readySlot = gi_surface_cache_find_ready_at_lod(p, baseAxis, baseLod + 1u);
     }
+    if readySlot < 0 && baseLod + 2u <= 4u {
+      readySlot = gi_surface_cache_find_ready_at_lod(p, baseAxis, baseLod + 2u);
+    }
     if readySlot < 0 && baseLod > 0u {
       readySlot = gi_surface_cache_find_ready_at_lod(p, baseAxis, baseLod - 1u);
     }
@@ -531,6 +534,7 @@ fn gi_world_radiance(p: vec3f, n: vec3f) -> GiWorldRadianceResult {
 
 struct GiWorldIrradianceResult {
   diffuse: vec3f,
+  coverage: f32,
   ready: bool,
 }
 
@@ -605,40 +609,53 @@ fn gi_surface_cache_sample_indirect_readonly_at_lod(p: vec3f, axis: u32, lod: u3
       if ind.w < 1.0 {
         continue;
       }
-      let bw = select(1.0 - fu, fu, du == 1) * select(1.0 - fv, fv, dv == 1);
-      let w = max(bw, 0.02);
-      acc += max(ind.xyz, vec3f(0.0)) * w;
-      wSum += w;
+      // Attenuate 1-2 ray newly-birthed SurfaceCache voxels so single-ray sky/dark outliers
+      // cannot stamp 150-250 px cyan/black blobs on disoccluded walls.
+      let convW = saturate((ind.w - 1.0) * (1.0 / 5.0));
+      let bw = select(1.0 - fu, fu, du == 1) * select(1.0 - fv, fv, dv == 1) * max(convW, 0.05);
+      if bw <= 1e-4 {
+        continue;
+      }
+      acc += max(ind.xyz, vec3f(0.0)) * bw;
+      wSum += bw;
     }
   }
   if wSum > 1e-4 {
-    return vec4f(acc / wSum, 1.0);
+    return vec4f(acc / wSum, clamp(wSum, 0.0, 1.0));
   }
   return vec4f(0.0);
 }
 
 /** G5 Anchor A2 read-only receiver irradiance entry: queries bilinearly-filtered world-space
- * indirect diffuse irradiance (D = E_ind / PI) for primary disoccluded pixels and thin edges
- * where screen probes lack valid coverage, with +-1 LOD fallback and zero direct-light double-count. */
+ * indirect diffuse irradiance (D = E_ind / PI) strictly for genuine screen-probe blind spots,
+ * with +-1 LOD fallback only on true misses (never forcing coarse 0.5-1.0 m cells through thin vaults). */
 fn gi_world_irradiance(p: vec3f, n: vec3f) -> GiWorldIrradianceResult {
   var result: GiWorldIrradianceResult;
   result.diffuse = vec3f(0.0);
+  result.coverage = 0.0;
   result.ready = false;
   let distance = length(p - gi_surface_cache_world.referenceCamera.xyz);
   let ratio = max(distance, GI_SURFACE_CACHE_D0) / GI_SURFACE_CACHE_D0;
   let lod = u32(clamp(floor(log2(ratio)), 0.0, 4.0));
   let axis = gi_surface_cache_axis(n);
   var sampled = gi_surface_cache_sample_indirect_readonly_at_lod(p, axis, lod);
-  if sampled.w < 0.5 && lod < 4u {
-    sampled = gi_surface_cache_sample_indirect_readonly_at_lod(p, axis, lod + 1u);
+  if sampled.w < 0.25 && lod < 4u {
+    let coarse = gi_surface_cache_sample_indirect_readonly_at_lod(p, axis, lod + 1u);
+    if coarse.w > sampled.w {
+      sampled = coarse;
+    }
   }
-  if sampled.w < 0.5 && lod > 0u {
-    sampled = gi_surface_cache_sample_indirect_readonly_at_lod(p, axis, lod - 1u);
+  if sampled.w < 0.25 && lod > 0u {
+    let fine = gi_surface_cache_sample_indirect_readonly_at_lod(p, axis, lod - 1u);
+    if fine.w > sampled.w {
+      sampled = fine;
+    }
   }
-  if sampled.w < 0.5 {
+  if sampled.w < 0.25 {
     return result;
   }
   result.diffuse = sampled.xyz * (1.0 / GI_SURFACE_CACHE_PI);
+  result.coverage = sampled.w;
   result.ready = true;
   return result;
 }
@@ -952,10 +969,10 @@ fn gi_surface_cache_birth_apply(@builtin(global_invocation_id) id: vec3u) {
         if lod < 4u {
           seedInd = gi_surface_cache_sample_indirect_readonly_at_lod(geometry.position, axis, lod + 1u);
         }
-        if seedInd.w < 0.5 && lod > 0u {
+        if seedInd.w < 0.25 && lod > 0u {
           seedInd = gi_surface_cache_sample_indirect_readonly_at_lod(geometry.position, axis, lod - 1u);
         }
-        if seedInd.w >= 0.5 {
+        if seedInd.w >= 0.25 {
           gi_surface_cache_write_indirect(cellIndex, seedInd.xyz, 2.0);
         }
       }

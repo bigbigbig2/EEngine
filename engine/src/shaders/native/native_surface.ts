@@ -301,7 +301,7 @@ var<private> native_gi_cached_reactive: f32 = 0.0;
 var<private> native_gi_probe_ready: bool = false;
 
 // GI history rejection as TAA reactivity.
-const NATIVE_GI_REACTIVE: f32 = 0.25;
+const NATIVE_GI_REACTIVE: f32 = 0.35;
 const NATIVE_GI_UNRESOLVED_SKY: f32 = 0.002;
 
 fn native_gi_oct_decode(e: vec2f) -> vec3f {

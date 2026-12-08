@@ -539,7 +539,14 @@ fn main(
   let trim = select(1.0, 0.70, chosen_alpha > 0.0225);
   let rnd = vec2f(raw_rnd.x * trim, raw_rnd.y);
   let reflected_view = sssr_reflection(normalize(view_origin), view_normal, chosen_alpha, rnd);
-  let ray_dir_ss = sssr_project(view_origin + reflected_view, frame.projection) - origin;
+  // Clip ray endpoint in front of camera near plane so glossy surfaces < 1 m from camera never
+  // divide by clip.w <= 0 and march 180 degrees backwards across the screen.
+  var ray_step_v = 1.0;
+  let min_z_end = min(view_origin.z * 0.5, -0.05);
+  if (view_origin.z + reflected_view.z > min_z_end && reflected_view.z > 1e-4) {
+    ray_step_v = max((min_z_end - view_origin.z) / reflected_view.z, 1e-3);
+  }
+  let ray_dir_ss = sssr_project(view_origin + reflected_view * ray_step_v, frame.projection) - origin;
   let world_dir = sssr_normalize((frame.inv_view * vec4f(reflected_view, 0.0)).xyz);
 
   let hit = sssr_march(origin, ray_dir_ss, chosen_alpha);
@@ -561,56 +568,69 @@ fn main(
       let prev_uv = vec2f(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
       if (all(prev_uv >= vec2f(0.0)) && all(prev_uv < vec2f(1.0)) && prev_ndc.z > 0.0 && prev_ndc.z <= 1.0) {
         let lit_dims = textureDimensions(prev_lit_hdr, 0);
-        let lit_cell = min(vec2u(prev_uv * vec2f(lit_dims)), lit_dims - vec2u(1u));
-        let prev_z = textureLoad(prev_lit_depth, vec2i(lit_cell), 0).x;
-        if (prev_z > 0.0) {
-          let rel_err = abs(prev_z - prev_ndc.z) / max(prev_z, prev_ndc.z);
-          let tol = clamp(prev_clip.w * 0.003, 0.025, 0.075);
-          if (rel_err * prev_clip.w <= tol) {
-            let num_mips = textureNumLevels(prev_lit_hdr);
-            var sample = textureLoad(prev_lit_hdr, vec2i(lit_cell), 0);
-            if (num_mips > 1u && chosen_alpha >= 0.01 && sample.a > 0.5) {
-              let lod = clamp(log2(max(1.0, distance * chosen_alpha * 12.0)), 0.0, f32(num_mips - 1u));
-              let prefiltered = textureSampleLevel(prev_lit_hdr, linear_sampler, prev_uv, lod);
-              if (prefiltered.a > 0.5) {
-                sample = prefiltered;
+        let lit_pos = prev_uv * vec2f(lit_dims);
+        let base_cell = vec2i(floor(lit_pos - vec2f(0.5)));
+        let max_cell = vec2i(lit_dims) - vec2i(1);
+        // rel_err is already dimensionless |dz|/max(z); compare directly against distance-scaled
+        // relative tolerance with 2x2 half-res texel disambiguation (fixes mid/far hit dropouts).
+        let rel_tol = clamp(0.03 + 0.0015 * prev_clip.w, 0.03, 0.12);
+        var best_err = 1e9;
+        var best_cell = clamp(vec2i(lit_pos), vec2i(0), max_cell);
+        for (var dy = 0; dy <= 1; dy++) {
+          for (var dx = 0; dx <= 1; dx++) {
+            let c = clamp(base_cell + vec2i(dx, dy), vec2i(0), max_cell);
+            let pz = textureLoad(prev_lit_depth, c, 0).x;
+            if (pz > 0.0) {
+              let err = abs(pz - prev_ndc.z) / max(pz, prev_ndc.z);
+              if (err < best_err) {
+                best_err = err;
+                best_cell = c;
               }
             }
-            if (sample.a > 0.5) {
-              hit_rad709 = max(sample.rgb, vec3f(0.0)) * exp_cur;
+          }
+        }
+        if (best_err <= rel_tol) {
+          let num_mips = textureNumLevels(prev_lit_hdr);
+          var sample = textureLoad(prev_lit_hdr, best_cell, 0);
+          if (num_mips > 1u && chosen_alpha >= 0.01 && sample.a > 0.5) {
+            let lod = clamp(log2(max(1.0, distance * chosen_alpha * 12.0)), 0.0, f32(num_mips - 1u));
+            let prefiltered = textureSampleLevel(prev_lit_hdr, linear_sampler, prev_uv, lod);
+            if (prefiltered.a > 0.5) {
+              sample = prefiltered;
+            }
+          }
+          if (sample.a > 0.5) {
+            hit_rad709 = max(sample.rgb, vec3f(0.0)) * exp_cur;
+            ${
+              air
+                ? `if (atmosphere.aerial_disabled == 0u && atmosphere.diagnostic_mode == 0u) {
+              let start_km = atmosphere_world_to_planet_radius(world_origin, atmosphere.world_to_unit, atmosphere.bottom_radius);
+              let end_km = atmosphere_world_to_planet_radius(hit_world, atmosphere.world_to_unit, atmosphere.bottom_radius);
+              let transport = atmosphere_aerial_lookup_offset(
+                hit.position.xy,
+                start_km,
+                end_km,
+                atmosphere.aerial_start_distance_km,
+                atmosphere,
+                air_transmittance,
+                air_aerial_lut,
+                air_sampler
+              );
+              var seg_inscatter = transport.inscattering * atmosphere.sky_luminance_scale;
+              var seg_trans = transport.transmittance;
               ${
-                air
-                  ? `if (atmosphere.aerial_disabled == 0u && atmosphere.diagnostic_mode == 0u) {
-                let start_km = atmosphere_world_to_planet_radius(world_origin, atmosphere.world_to_unit, atmosphere.bottom_radius);
-                let end_km = atmosphere_world_to_planet_radius(hit_world, atmosphere.world_to_unit, atmosphere.bottom_radius);
-                let transport = atmosphere_aerial_lookup_offset(
-                  hit.position.xy,
-                  start_km,
-                  end_km,
-                  atmosphere.aerial_start_distance_km,
-                  atmosphere,
-                  air_transmittance,
-                  air_aerial_lut,
-                  air_sampler
-                );
-                var seg_inscatter = transport.inscattering * atmosphere.sky_luminance_scale;
-                var seg_trans = transport.transmittance;
-                ${
-                  fog
-                    ? `if ((frame.work.w & 1u) != 0u && fog_is_froxel_enabled(fog_params)) {
-                  let hit_view_d = abs(sssr_unproject(hit.position, frame.inv_projection).z) * frame.physical.x;
-                  let fog_opt = fog_sample_froxel(hit.position.xy, hit_view_d, fog_params, fog_froxel_lut, air_sampler);
-                  seg_inscatter = fog_opt.inscattering + fog_opt.transmittance * seg_inscatter;
-                  seg_trans *= fog_opt.transmittance;
-                }`
-                    : ""
-                }
-                hit_rad709 = seg_inscatter * exp_cur + seg_trans * hit_rad709;
+                fog
+                  ? `if ((frame.work.w & 1u) != 0u && fog_is_froxel_enabled(fog_params)) {
+                let hit_view_d = abs(sssr_unproject(hit.position, frame.inv_projection).z) * frame.physical.x;
+                let fog_opt = fog_sample_froxel(hit.position.xy, hit_view_d, fog_params, fog_froxel_lut, air_sampler);
+                seg_inscatter = fog_opt.inscattering + fog_opt.transmittance * seg_inscatter;
+                seg_trans *= fog_opt.transmittance;
               }`
                   : ""
               }
-            } else {
-              confidence = 0.0;
+              hit_rad709 = seg_inscatter * exp_cur + seg_trans * hit_rad709;
+            }`
+                : ""
             }
           } else {
             confidence = 0.0;
@@ -631,40 +651,44 @@ fn main(
   var final_rad709_premul = hit_rad709 * confidence;
   var final_conf = confidence;
 
-  // Miss fallback: GI octFiltered for glossy/rough (r >= 0.10 -> alpha >= 0.01);
-  // 100%-screen-coverage rotating 2x2 HW-SDF queue for true mirrors (r < 0.10),
-  // carrying GI directional sky visibility in bits [8..15] and falling back cleanly to
-  // premultiplied GI octFiltered when mirror queue overflows.
-  if (final_conf < 0.05 && frame.physical.z > 0.5) {
-    let gi_oct = refl_sample_gi_oct(chosen_pixel, world_origin, abs(view_origin.z), chosen_normal, world_dir);
+  // Smooth miss fallback: blend GI octFiltered proportionally across viewport border fade
+  // (eliminates hard 0.05->1.0 border seam during whips) while keeping true mirrors on HW-SDF queue.
+  if (final_conf < 0.99 && frame.physical.z > 0.5) {
     let want_mirror_sdf =
+      final_conf < 0.05 &&
       chosen_alpha < 0.01 &&
       frame.physical.w > 0.5 &&
       (!checkerboard || ((((work_xy.x >> 1u) ^ (work_xy.y >> 1u) ^ (frame.state.x >> 1u)) & 1u) == 0u));
-    var enqueued_mirror = false;
-    if (want_mirror_sdf) {
-      let q_cap = min(frame.capacity.w, arrayLength(&mirror_queue_out));
-      let m_slot = atomicAdd(&counts[1], 1u);
-      if (m_slot < q_cap) {
-        let mirror_origin = world_origin + chosen_normal * 0.095 + world_dir * 0.025;
-        let packed_tile = (work_xy.x & 0xffffu) | ((work_xy.y & 0xffffu) << 16u);
-        let alpha16 = pack2x16float(vec2f(chosen_alpha, 0.0)) & 0xffffu;
-        let sky_vis = select(1.0, gi_oct.a, gi_oct.a >= 0.0);
-        let sky_u8 = u32(round(clamp(sky_vis, 0.0, 1.0) * 255.0)) & 0xffu;
-        mirror_queue_out[m_slot] = SssrMirrorItem(
-          mirror_origin,
-          packed_tile,
-          world_dir,
-          1u | (sky_u8 << 8u) | (alpha16 << 16u)
-        );
-        enqueued_mirror = true;
+    let need_gi_oct = want_mirror_sdf || chosen_alpha >= 0.01 || final_conf < 0.05;
+    if (need_gi_oct) {
+      let gi_oct = refl_sample_gi_oct(chosen_pixel, world_origin, abs(view_origin.z), chosen_normal, world_dir);
+      var enqueued_mirror = false;
+      if (want_mirror_sdf) {
+        let q_cap = min(frame.capacity.w, arrayLength(&mirror_queue_out));
+        let m_slot = atomicAdd(&counts[1], 1u);
+        if (m_slot < q_cap) {
+          let mirror_origin = world_origin + chosen_normal * 0.095 + world_dir * 0.025;
+          let packed_tile = (work_xy.x & 0xffffu) | ((work_xy.y & 0xffffu) << 16u);
+          let alpha16 = pack2x16float(vec2f(chosen_alpha, 0.0)) & 0xffffu;
+          let sky_vis = select(1.0, gi_oct.a, gi_oct.a >= 0.0);
+          let sky_u8 = u32(round(clamp(sky_vis, 0.0, 1.0) * 255.0)) & 0xffu;
+          mirror_queue_out[m_slot] = SssrMirrorItem(
+            mirror_origin,
+            packed_tile,
+            world_dir,
+            1u | (sky_u8 << 8u) | (alpha16 << 16u)
+          );
+          enqueued_mirror = true;
+        }
       }
-    }
-    if (!enqueued_mirror && gi_oct.a >= 0.0) {
-      final_conf = select(0.35, 1.0, chosen_alpha >= 0.01);
-      final_rad709_premul = gi_oct.rgb * (exp_cur * final_conf);
-      if (distance < 0.0) {
-        distance = 6.0;
+      if (!enqueued_mirror && gi_oct.a >= 0.0) {
+        let miss_w = 1.0 - final_conf;
+        let gi_blend = select(0.35, 1.0, chosen_alpha >= 0.01) * miss_w;
+        final_rad709_premul += gi_oct.rgb * (exp_cur * gi_blend);
+        final_conf = clamp(final_conf + gi_blend, 0.0, 1.0);
+        if (distance < 0.0) {
+          distance = 6.0;
+        }
       }
     }
   }

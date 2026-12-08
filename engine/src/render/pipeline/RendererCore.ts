@@ -195,7 +195,7 @@ import { LOCAL_VSM_BORDER, LOCAL_VSM_SLOT_STRIDE } from "../../gpu/GpuLocalVsmAb
 import { VSM_FILTER_NOISE_PHASES } from "../../gpu/GpuVsmFilterAbi.js";
 import { vsmSamplingDescriptorCount } from "../vsm/VsmSamplingPublicationPass.js";
 import { VsmInvalidationPass } from "../vsm/VsmInvalidationPass.js";
-import { STREAMING_CAMERA_WORDS, STREAMING_CUT_TRANSLATION, STREAMING_CUT_ROTATION, STREAMING_CUT_PROJECTION, streamingCameraState, STARTUP_STAGING_BUDGET_MS, MOVING_STAGING_BUDGET_MS, STABLE_STAGING_BUDGET_MS, STREAMING_PUBLICATION_MODELS, createPackedHierarchyView, packedPreviousHzb } from "./StreamingCamera.js";
+import { STREAMING_CAMERA_WORDS, STREAMING_CUT_TRANSLATION, STREAMING_CUT_ROTATION, STREAMING_CUT_PROJECTION, streamingCameraState, streamingCameraMotionIntensity, STARTUP_STAGING_BUDGET_MS, MOVING_STAGING_BUDGET_MS, STABLE_STAGING_BUDGET_MS, STREAMING_PUBLICATION_MODELS, createPackedHierarchyView, packedPreviousHzb } from "./StreamingCamera.js";
 import { renderEmptySceneFrame } from "./EmptySceneFrame.js";
 
 export interface RendererInitializeOptions {
@@ -1772,6 +1772,7 @@ export class Renderer {
   private _geometryOverflowSerial = 0;
   private _geometryOverflowFrame = -1;
   private readonly _geometryLastMovedAt = new Map<View, number>();
+  private readonly _geometryMotionIntensity = new WeakMap<View, number>();
   /** Showcase/debug hosts can disable subpixel jitter while inspecting geometry. */
   private _temporalJitterEnabled = true;
   get temporal_jitter_enabled(): boolean {
@@ -4185,8 +4186,13 @@ export class Renderer {
     if (movedAt === undefined) {
       return base;
     }
+    const intensity = this._geometryMotionIntensity.get(view) ?? 0;
+    const effectiveScale = 1 + (scale - 1) * intensity;
+    if (!(effectiveScale > 1)) {
+      return base;
+    }
     const mult = computeSmoothMotionSseScale(
-      scale,
+      effectiveScale,
       performance.now() - movedAt,
       this.packed_visibility_motion_hold_ms,
       this.packed_visibility_motion_decay_ms
@@ -4683,10 +4689,18 @@ export class Renderer {
     if (streaming) {
       const previous = this._streamingCameraMatrices.get(descriptor);
       const current = previous ?? new Float32Array(STREAMING_CAMERA_WORDS);
+      const motionIntensity = streamingCameraMotionIntensity(previous, camera);
       const cameraState = streamingCameraState(previous, camera, current);
       this._streamingCameraMatrices.set(descriptor, current);
-      if (cameraState !== "stable") {
+      if (motionIntensity > 0) {
+        const prevInt = this._geometryMotionIntensity.get(descriptor) ?? 0;
+        this._geometryMotionIntensity.set(descriptor, Math.max(motionIntensity, prevInt * 0.85));
         this._geometryLastMovedAt.set(descriptor, performance.now());
+      } else if (cameraState === "stable") {
+        const prevInt = this._geometryMotionIntensity.get(descriptor) ?? 0;
+        if (prevInt > 0) {
+          this._geometryMotionIntensity.set(descriptor, prevInt < 0.02 ? 0 : prevInt * 0.85);
+        }
       }
       streaming.updatePressure(
         {
