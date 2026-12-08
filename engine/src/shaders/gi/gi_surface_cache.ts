@@ -532,6 +532,74 @@ fn gi_world_radiance(p: vec3f, n: vec3f) -> GiWorldRadianceResult {
   return result;
 }
 
+/** 2x2 coplanar tangent-plane bilinear SurfaceCache radiance lookup for mirror SDF reflections:
+ * eliminates blocky 0.25 m voxel quantization on flat walls/ceilings while staying edge-sharp
+ * across corners and doorways via normal + plane-distance gating. */
+fn gi_world_radiance_bilinear(p: vec3f, n: vec3f) -> GiWorldRadianceResult {
+  let center = gi_world_radiance(p, n);
+  let distance = length(p - gi_surface_cache_world.referenceCamera.xyz);
+  let ratio = max(distance, GI_SURFACE_CACHE_D0) / GI_SURFACE_CACHE_D0;
+  let lod = u32(clamp(floor(log2(ratio)), 0.0, 4.0));
+  let axis = gi_surface_cache_axis(n);
+  let s = GI_SURFACE_CACHE_S0 * exp2(f32(lod));
+  let posCell = p / s;
+  let baseCell = vec3i(floor(posCell));
+  let nAxis = axis >> 1u;
+  var uAxis = 0u;
+  var vAxis = 2u;
+  if nAxis == 0u {
+    uAxis = 1u;
+    vAxis = 2u;
+  } else if nAxis == 1u {
+    uAxis = 0u;
+    vAxis = 2u;
+  } else {
+    uAxis = 0u;
+    vAxis = 1u;
+  }
+  let uF = posCell[uAxis] - 0.5;
+  let vF = posCell[vAxis] - 0.5;
+  let u0 = i32(floor(uF));
+  let v0 = i32(floor(vF));
+  let fu = uF - f32(u0);
+  let fv = vF - f32(v0);
+
+  var acc = vec3f(0.0);
+  var wSum = 0.0;
+  for (var dv = 0; dv <= 1; dv++) {
+    for (var du = 0; du <= 1; du++) {
+      var c = baseCell;
+      c[uAxis] = u0 + du;
+      c[vAxis] = v0 + dv;
+      let slot = gi_surface_cache_find_ready_readonly_cell(c, axis, lod);
+      if slot < 0 {
+        continue;
+      }
+      let geometry = gi_surface_cache_read_geometry(u32(slot));
+      if dot(geometry.normal, n) < 0.75 || abs(dot(geometry.position - p, n)) > 0.40 * s {
+        continue;
+      }
+      let bw = select(1.0 - fu, fu, du == 1) * select(1.0 - fv, fv, dv == 1);
+      if bw <= 1e-4 {
+        continue;
+      }
+      let material = gi_surface_cache_read_material(u32(slot));
+      let indirect = gi_surface_cache_read_indirect(u32(slot));
+      let localIrr = gi_surface_cache_read_local(u32(slot));
+      let sun = gi_surface_cache_unpack_sun(gi_surface_cache_sun[u32(slot)]);
+      let ndotl = max(dot(geometry.normal, gi_surface_cache_world.sunDirection.xyz), 0.0);
+      let lo = material.emission + (material.albedo / GI_SURFACE_CACHE_PI) *
+        (gi_surface_cache_world.sunIrradiance.xyz * sun.x * ndotl + localIrr.xyz + indirect.xyz);
+      acc += max(lo, vec3f(0.0)) * bw;
+      wSum += bw;
+    }
+  }
+  if wSum > 1e-4 {
+    return GiWorldRadianceResult(acc / wSum, true);
+  }
+  return center;
+}
+
 struct GiWorldIrradianceResult {
   diffuse: vec3f,
   coverage: f32,

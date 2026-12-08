@@ -470,6 +470,10 @@ fn gi_world_sdf_compose(@builtin(workgroup_id) tile: vec3u, @builtin(local_invoc
           }
           if wd0 >= 0.0 {
             nearest0 = min(nearest0, wd0);
+          } else if !fine && orthogonal && obbDist0 > 0.0 && obbDist0 < voxelSize * 1.1 {
+            // Preserve 1-Lipschitz coarse approach strictly in the 1-voxel shell outside thin
+            // anisotropically scaled slabs without turning interior air bricks non-empty.
+            nearest0 = min(nearest0, max(obbDist0, voxelSize * 0.75));
           }
         }
       }
@@ -495,6 +499,8 @@ fn gi_world_sdf_compose(@builtin(workgroup_id) tile: vec3u, @builtin(local_invoc
           }
           if wd1 >= 0.0 {
             nearest1 = min(nearest1, wd1);
+          } else if !fine && orthogonal && obbDist1 > 0.0 && obbDist1 < voxelSize * 1.1 {
+            nearest1 = min(nearest1, max(obbDist1, voxelSize * 0.75));
           }
         }
       }

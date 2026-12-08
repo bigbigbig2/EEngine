@@ -54,7 +54,7 @@ test("native_gi_sample requires resolved probes and one geometry gate for biline
   assert.match(shader, /let gi_probe = native_gi_sample\(pixel, view_depth, geometry_normal\);/);
   assert.match(shader, /native_gi_eval_sh_l1\(gi_probe, normal\)/);
   assert.match(shader, /native_gi_reactive\(pixel, resolved_position, native_face_normal\(resolved\.world_plane\.xyz, resolved_position\)\)/);
-  assert.match(shader, /let visibility = smoothstep\(0\.06, 0\.30, raw_vis\) \* raw_vis;/);
+  assert.match(shader, /let visibility = smoothstep\(0\.20, 0\.55, raw_vis\) \* raw_vis;/);
 });
 
 test("gi_screen_probe shaders include jitter-stable placement, octahedral history retirement, and parallax back-projection leak guard", () => {
